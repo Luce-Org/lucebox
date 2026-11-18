@@ -445,10 +445,10 @@ bool draft_kv_begin_step(DraftKvState & st,
                 ggml_backend_tensor_set(st.mask_swa, dst, 0, mask_bytes);
             }
         } else {
-            // Non-causal (upstream DFlash 2): per-query window, noise visible.
-            st.mask_hbuf = build_draft_swa_mask(st.cap, st.kv_total, st.q_len, committed,
+            // Non-causal (upstream DFlash 2): per-query window, noise visible up to the step width.
+            st.mask_hbuf = build_draft_swa_mask(st.cap, st.kv_total, noise_width, committed,
                                                 st.slot_pos.data(), dw.swa_window,
-                                                /*causal=*/false);
+                                                /*causal=*/false, noise_width);
             upload(st.mask_swa, st.mask_hbuf.data(), mask_bytes);
         }
     }
