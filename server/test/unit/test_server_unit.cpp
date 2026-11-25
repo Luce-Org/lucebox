@@ -985,6 +985,24 @@ TEST_CASE(ServerUnitFixture, test_tokenizer_gemma4_runs_bpe_over_the_whole_text)
     }
 }
 
+// Gemma 4's text goes to BPE in runs of newlines and runs between them, as in
+// llama.cpp, only when no merge joins a newline to another character. Here one
+// does, and BPE runs over the whole text.
+TEST_CASE(ServerUnitFixture, test_tokenizer_gemma4_keeps_merges_across_newlines) {
+    const std::string path = write_sentencepiece_tokenizer_fixture(
+        "gemma4", {"a", "x", "\n", "\nx"}, {"\n x"});
+    Tokenizer tok;
+    TEST_ASSERT(tok.load_from_gguf(path.c_str()));
+    unlink(path.c_str());
+    const auto ids = [&](const std::vector<std::string> & strs) {
+        std::vector<int32_t> out;
+        for (const auto & s : strs) out.push_back(tok.token_to_id(s));
+        return out;
+    };
+    TEST_ASSERT(tok.encode("a\nx") == ids({"a", "\nx"}));
+    TEST_ASSERT(tok.encode("a\n\nx") == ids({"a", "\n", "\nx"}));
+}
+
 TEST_CASE(ServerUnitFixture,
         test_pflash_decoded_span_covers_bpe_merged_first_token) {
     const std::string content =

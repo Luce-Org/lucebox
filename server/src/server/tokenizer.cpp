@@ -375,8 +375,22 @@ static bool is_unicode_number(uint32_t cp) {
 // classes are disjoint, so one scan isolating both equals the two splits.
 std::vector<std::string> Tokenizer::pre_split(const std::string & text) const {
     // Gemma 4's tokenizer.json replaces " " with ▁, then splits on " ", which
-    // the replacement has removed: BPE runs over the whole text.
-    if (pre_type_ == PreTokenizer::GEMMA4) return {text};
+    // the replacement has removed: BPE runs over the whole text. When no merge
+    // joins a newline to another character, BPE over each run of newlines and
+    // each run between them makes the same tokens from shorter pieces, which
+    // is how llama.cpp splits Gemma 4's text.
+    if (pre_type_ == PreTokenizer::GEMMA4) {
+        if (!split_newline_runs_) return {text};
+        std::vector<std::string> pieces;
+        for (size_t at = 0; at < text.size();) {
+            const bool newline = text[at] == '\n';
+            size_t end = at;
+            while (end < text.size() && (text[end] == '\n') == newline) ++end;
+            pieces.push_back(text.substr(at, end - at));
+            at = end;
+        }
+        return pieces;
+    }
     if (pre_type_ != PreTokenizer::DEEPSEEK3) return pre_tokenize(text);
 
     std::vector<std::string> pieces;
@@ -627,8 +641,8 @@ std::vector<int32_t> Tokenizer::bpe_encode_piece(const std::string & piece) cons
     }
 
     if (pre_type_ == PreTokenizer::GEMMA4) {
-        // The piece is a whole text, which can be a whole prompt: the loop
-        // below is quadratic in its length.
+        // The piece is a whole text or line, which can be a whole prompt: the
+        // loop below is quadratic in its length.
         bpe_merge_queued(symbols, merge_rank_);
     } else {
         // Iteratively merge the highest-priority pair until no more merges apply.
@@ -717,6 +731,7 @@ bool Tokenizer::load_from_gguf(const char * model_path) {
     control_ids_.clear();
     bos_id_ = eos_id_ = eos_chat_id_ = -1;
     pre_type_ = PreTokenizer::QWEN35;
+    split_newline_runs_ = false;
     is_sentencepiece_ = false;
 
     struct gguf_init_params params = { /*.no_alloc=*/ true, /*.ctx=*/ nullptr };
@@ -744,6 +759,10 @@ bool Tokenizer::load_from_gguf(const char * model_path) {
     }
 
     // Load merge table.
+    // Whether a merge "A B" joins a newline to another character (A ends in
+    // \n and B does not start with one, or the other way), or cannot be read
+    // as two halves: then a GEMMA4 text is not split at newline runs.
+    bool newline_join = false;
     int merges_key = gguf_find_key(gctx, "tokenizer.ggml.merges");
     if (merges_key >= 0) {
         const int n_merges = gguf_get_arr_n(gctx, merges_key);
@@ -751,6 +770,11 @@ bool Tokenizer::load_from_gguf(const char * model_path) {
             const char * merge = gguf_get_arr_str(gctx, merges_key, i);
             if (merge) {
                 merge_rank_[merge] = i;
+                const char * space = std::strchr(merge, ' ');
+                if (!space || space == merge || space[1] == '\0' || std::strchr(space + 1, ' ') ||
+                    (space[-1] == '\n') != (space[1] == '\n')) {
+                    newline_join = true;
+                }
             }
         }
     }
@@ -844,7 +868,10 @@ bool Tokenizer::load_from_gguf(const char * model_path) {
     }
     // Gemma 4 GGUFs carry no tokenizer.ggml.pre. As in llama.cpp, the gemma4
     // tokenizer model has its own pre type.
-    if (gemma4) pre_type_ = PreTokenizer::GEMMA4;
+    if (gemma4) {
+        pre_type_ = PreTokenizer::GEMMA4;
+        split_newline_runs_ = !newline_join;
+    }
 
     // Load special token IDs.
     auto get_i32 = [&](const char * key) -> int32_t {
