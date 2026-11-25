@@ -79,7 +79,8 @@ private:
     std::vector<std::string> pre_tokenize(const std::string & text) const;
 
     // The full pre-tokenizer: the isolating splits of the GGUF's pre type, if
-    // it has any, then pre_tokenize() on each piece they leave.
+    // it has any, then pre_tokenize() on each piece they leave. GEMMA4 skips
+    // both: the whole text is one piece.
     std::vector<std::string> pre_split(const std::string & text) const;
 
     // Apply BPE merges to a single pre-tokenized piece.
@@ -114,7 +115,8 @@ private:
     // Pre-tokenizer type
     // DEEPSEEK3 (`deepseek-v3`/`joyai-llm` pre): \p{N}{1,3} and
     // [一-龥぀-ゟ゠-ヿ]+ are split off before the main pattern.
-    enum class PreTokenizer { QWEN2, QWEN35, QWEN4, DEEPSEEK3 };
+    // GEMMA4 (`gemma4` tokenizer model): no split, BPE runs over the whole text.
+    enum class PreTokenizer { QWEN2, QWEN35, QWEN4, DEEPSEEK3, GEMMA4 };
     PreTokenizer pre_type_ = PreTokenizer::QWEN35;
 
     // Decode mode: SentencePiece tokens use UTF-8 with ▁ for space;

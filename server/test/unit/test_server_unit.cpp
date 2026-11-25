@@ -915,6 +915,76 @@ TEST_CASE(ServerUnitFixture, test_tokenizer_sentencepiece_byte_fallback_writes_e
     }
 }
 
+// A SentencePiece vocabulary: three control tokens, then `normal_tokens`, with
+// `merges` ranked in order.
+static std::string write_sentencepiece_tokenizer_fixture(
+        const char * model, const std::vector<std::string> & normal_tokens,
+        const std::vector<std::string> & merges) {
+    std::vector<std::string> tokens = {"<pad>", "<eos>", "<bos>"};
+    std::vector<uint32_t> types(tokens.size(), 3);
+    tokens.insert(tokens.end(), normal_tokens.begin(), normal_tokens.end());
+    types.resize(tokens.size(), 1);
+    std::vector<const char *> token_ptrs, merge_ptrs;
+    for (const auto & token : tokens) token_ptrs.push_back(token.c_str());
+    for (const auto & merge : merges) merge_ptrs.push_back(merge.c_str());
+    gguf_context * g = gguf_init_empty();
+    gguf_set_arr_str(g, "tokenizer.ggml.tokens", token_ptrs.data(), (int32_t) tokens.size());
+    gguf_set_arr_data(g, "tokenizer.ggml.token_type", GGUF_TYPE_UINT32,
+                      types.data(), (int32_t) types.size());
+    gguf_set_arr_str(g, "tokenizer.ggml.merges", merge_ptrs.data(), (int32_t) merges.size());
+    gguf_set_val_str(g, "tokenizer.ggml.model", model);
+    gguf_set_val_u32(g, "tokenizer.ggml.bos_token_id", 2);
+    gguf_set_val_u32(g, "tokenizer.ggml.eos_token_id", 1);
+    static int fixture_serial = 0;
+    const std::string path = test_tmp_path((
+        "luce_test_sentencepiece_" + std::to_string(++fixture_serial) + ".gguf").c_str()).string();
+    gguf_write_to_file(g, path.c_str(), /*only_meta=*/false);
+    gguf_free(g);
+    return path;
+}
+
+// Gemma 4's tokenizer.json replaces " " with ▁, then splits on " ", of which
+// none are left, and sets ignore_merges false: BPE runs over the whole text,
+// and only merges make tokens. The engine split the text as Qwen does,
+// so "    return" was ▁▁▁ | ▁return where Hugging Face has ▁▁▁▁ | return.
+// The expected tokens are Hugging Face's for this vocabulary and these merges.
+TEST_CASE(ServerUnitFixture, test_tokenizer_gemma4_runs_bpe_over_the_whole_text) {
+    const std::vector<std::string> vocab = {
+        "x", "y", "\n", "▁", "r", "e", "t", "u", "n", "▁▁", "▁▁▁▁", "re", "ret", "ur", "urn",
+        "return", "▁y", "▁return", "<", "b", ">", "<b>", "▁xx"};
+    const std::vector<std::string> merges = {
+        "▁ ▁", "▁▁ ▁▁", "r e", "re t", "u r", "ur n", "ret urn", "▁ y", "▁ return"};
+    for (const char * model : {"gemma4", "llama"}) {
+        const std::string path = write_sentencepiece_tokenizer_fixture(model, vocab, merges);
+        Tokenizer tok;
+        TEST_ASSERT(tok.load_from_gguf(path.c_str()));
+        unlink(path.c_str());
+        const auto ids = [&](const std::vector<std::string> & strs) {
+            std::vector<int32_t> out;
+            for (const auto & s : strs) out.push_back(tok.token_to_id(s));
+            return out;
+        };
+        if (std::strcmp(model, "gemma4") == 0) {
+            TEST_ASSERT(tok.encode("x\n    return y") == ids({"x", "\n", "▁▁▁▁", "return", "▁y"}));
+            // Of equal ranks, the leftmost pair merges first.
+            TEST_ASSERT(tok.encode("       ") == ids({"▁▁▁▁", "▁▁", "▁"}));
+            std::vector<int32_t> run(250, tok.token_to_id("▁▁▁▁"));
+            run.push_back(tok.token_to_id("▁"));
+            TEST_ASSERT(tok.encode(std::string(1001, ' ')) == run);
+            // No merge makes ▁xx or <b>.
+            TEST_ASSERT(tok.encode(" xx") == ids({"▁", "x", "x"}));
+            TEST_ASSERT(tok.encode("<b>") == ids({"<", "b", ">"}));
+        } else {
+            // Other SentencePiece vocabularies keep the Qwen split.
+            TEST_ASSERT(tok.encode("x\n    return y") ==
+                        ids({"x", "\n", "▁▁", "▁", "▁return", "▁y"}));
+        }
+        for (const std::string text : {"x\n    return y", "       ", " xx", "<b>"}) {
+            TEST_ASSERT(tok.decode(tok.encode(text)) == text);
+        }
+    }
+}
+
 TEST_CASE(ServerUnitFixture,
         test_pflash_decoded_span_covers_bpe_merged_first_token) {
     const std::string content =

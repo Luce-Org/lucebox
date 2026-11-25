@@ -15,6 +15,7 @@
 #include <cstring>
 #include <iterator>
 #include <limits>
+#include <queue>
 #include <utility>
 
 namespace luce::common {
@@ -373,6 +374,9 @@ static bool is_unicode_number(uint32_t cp) {
 // matches nothing in a run of numbers, so the run stays one piece. The two
 // classes are disjoint, so one scan isolating both equals the two splits.
 std::vector<std::string> Tokenizer::pre_split(const std::string & text) const {
+    // Gemma 4's tokenizer.json replaces " " with ▁, then splits on " ", which
+    // the replacement has removed: BPE runs over the whole text.
+    if (pre_type_ == PreTokenizer::GEMMA4) return {text};
     if (pre_type_ != PreTokenizer::DEEPSEEK3) return pre_tokenize(text);
 
     std::vector<std::string> pieces;
@@ -477,6 +481,61 @@ static std::string encode_gpt2_bpe(const std::string & text) {
     return out;
 }
 
+// Merge BPE symbols as Hugging Face's Word::merge_all does: the adjacent pair
+// with the lowest merge rank first, the leftmost of equal ranks first, until no
+// adjacent pair has a merge. The candidate pairs wait in a priority queue, so n
+// symbols take O(n log n) where rescanning every pair after each merge takes
+// O(n^2). A candidate whose pair has changed since it was queued is skipped.
+static void bpe_merge_queued(std::vector<std::string> & symbols,
+                             const std::unordered_map<std::string, int> & merge_rank) {
+    constexpr size_t kNone = SIZE_MAX;
+    const size_t n = symbols.size();
+    // A symbol keeps its slot. Merging appends the right symbol's text to the
+    // left one, empties the right one and unlinks it.
+    std::vector<size_t> prev(n), next(n);
+    for (size_t i = 0; i < n; ++i) {
+        prev[i] = i == 0 ? kNone : i - 1;
+        next[i] = i + 1 == n ? kNone : i + 1;
+    }
+    struct Candidate {
+        int rank;
+        size_t left;
+        size_t size;  // bytes of the pair when queued: a pair that changed is longer
+    };
+    const auto after = [](const Candidate & a, const Candidate & b) {
+        return a.rank != b.rank ? a.rank > b.rank : a.left > b.left;
+    };
+    std::priority_queue<Candidate, std::vector<Candidate>, decltype(after)> queue(after);
+    std::string pair;
+    const auto push = [&](size_t left) {
+        const size_t right = next[left];
+        if (right == kNone) return;
+        pair.assign(symbols[left]).append(1, ' ').append(symbols[right]);
+        const auto it = merge_rank.find(pair);
+        if (it != merge_rank.end()) {
+            queue.push({it->second, left, symbols[left].size() + symbols[right].size()});
+        }
+    };
+    for (size_t i = 0; i + 1 < n; ++i) push(i);
+    while (!queue.empty()) {
+        const Candidate top = queue.top();
+        queue.pop();
+        const size_t left = top.left;
+        if (symbols[left].empty()) continue;
+        const size_t right = next[left];
+        if (right == kNone || symbols[left].size() + symbols[right].size() != top.size) continue;
+        symbols[left] += symbols[right];
+        symbols[right].clear();
+        next[left] = next[right];
+        if (next[left] != kNone) prev[next[left]] = left;
+        if (prev[left] != kNone) push(prev[left]);
+        push(left);
+    }
+    symbols.erase(std::remove_if(symbols.begin(), symbols.end(),
+                                 [](const std::string & s) { return s.empty(); }),
+                  symbols.end());
+}
+
 // Encode a single pre-tokenized piece using BPE merges.
 std::vector<int32_t> Tokenizer::bpe_encode_piece(const std::string & piece) const {
     if (piece.empty()) return {};
@@ -504,10 +563,14 @@ std::vector<int32_t> Tokenizer::bpe_encode_piece(const std::string & piece) cons
             }
         }
 
-        // Try whole piece as single token.
-        auto it = token_to_id_.find(encoded);
-        if (it != token_to_id_.end()) {
-            return { it->second };
+        // Try whole piece as single token. Not on Gemma 4: its tokenizer.json
+        // sets ignore_merges false, so tokens come only from merges, and no
+        // merge makes 6,302 of its tokens (<table>, <unused0>, ...).
+        if (pre_type_ != PreTokenizer::GEMMA4) {
+            auto it = token_to_id_.find(encoded);
+            if (it != token_to_id_.end()) {
+                return { it->second };
+            }
         }
 
         // Split into individual UTF-8 characters as initial BPE symbols.
@@ -563,25 +626,31 @@ std::vector<int32_t> Tokenizer::bpe_encode_piece(const std::string & piece) cons
         return {};  // unknown token
     }
 
-    // Iteratively merge the highest-priority pair until no more merges apply.
-    while (symbols.size() > 1) {
-        int best_rank = std::numeric_limits<int>::max();
-        size_t best_pos = SIZE_MAX;
+    if (pre_type_ == PreTokenizer::GEMMA4) {
+        // The piece is a whole text, which can be a whole prompt: the loop
+        // below is quadratic in its length.
+        bpe_merge_queued(symbols, merge_rank_);
+    } else {
+        // Iteratively merge the highest-priority pair until no more merges apply.
+        while (symbols.size() > 1) {
+            int best_rank = std::numeric_limits<int>::max();
+            size_t best_pos = SIZE_MAX;
 
-        for (size_t i = 0; i + 1 < symbols.size(); i++) {
-            std::string pair = symbols[i] + " " + symbols[i + 1];
-            auto mit = merge_rank_.find(pair);
-            if (mit != merge_rank_.end() && mit->second < best_rank) {
-                best_rank = mit->second;
-                best_pos = i;
+            for (size_t i = 0; i + 1 < symbols.size(); i++) {
+                std::string pair = symbols[i] + " " + symbols[i + 1];
+                auto mit = merge_rank_.find(pair);
+                if (mit != merge_rank_.end() && mit->second < best_rank) {
+                    best_rank = mit->second;
+                    best_pos = i;
+                }
             }
+
+            if (best_pos == SIZE_MAX) break;  // no more merges
+
+            // Merge the best pair.
+            symbols[best_pos] = symbols[best_pos] + symbols[best_pos + 1];
+            symbols.erase(symbols.begin() + best_pos + 1);
         }
-
-        if (best_pos == SIZE_MAX) break;  // no more merges
-
-        // Merge the best pair.
-        symbols[best_pos] = symbols[best_pos] + symbols[best_pos + 1];
-        symbols.erase(symbols.begin() + best_pos + 1);
     }
 
     // Convert merged symbols to token IDs.
@@ -745,6 +814,7 @@ bool Tokenizer::load_from_gguf(const char * model_path) {
 
     // Detect tokenizer model type (sentencepiece vs bpe).
     int model_key = gguf_find_key(gctx, "tokenizer.ggml.model");
+    bool gemma4 = false;
     if (model_key >= 0) {
         const char * model = gguf_get_val_str(gctx, model_key);
         // SentencePiece models store tokens as raw UTF-8 with ▁ for space.
@@ -753,6 +823,7 @@ bool Tokenizer::load_from_gguf(const char * model_path) {
                       std::strncmp(model, "gemma", 5) == 0)) {
             is_sentencepiece_ = true;
         }
+        gemma4 = model && std::strcmp(model, "gemma4") == 0;
     }
 
     // Detect pre-tokenizer type.
@@ -771,6 +842,9 @@ bool Tokenizer::load_from_gguf(const char * model_path) {
             pre_type_ = PreTokenizer::QWEN2;
         }
     }
+    // Gemma 4 GGUFs carry no tokenizer.ggml.pre. As in llama.cpp, the gemma4
+    // tokenizer model has its own pre type.
+    if (gemma4) pre_type_ = PreTokenizer::GEMMA4;
 
     // Load special token IDs.
     auto get_i32 = [&](const char * key) -> int32_t {
@@ -814,6 +888,7 @@ bool Tokenizer::load_from_gguf(const char * model_path) {
                  pre_type_ == PreTokenizer::QWEN4         ? "qwen4"
                  : pre_type_ == PreTokenizer::QWEN35      ? "qwen35"
                  : pre_type_ == PreTokenizer::DEEPSEEK3   ? "deepseek3"
+                 : pre_type_ == PreTokenizer::GEMMA4      ? "gemma4"
                                                           : "qwen2",
                  is_sentencepiece_ ? "yes" : "no");
     return true;
