@@ -388,13 +388,16 @@ private:
     bool concurrent_disk_ = false;
     uint64_t next_capture_id_ = 1;
     struct DiskRead {
-        const void * owner = nullptr;
+        const void * owner;
         struct Result {
             std::atomic<bool> done{false};
             OwnedSnapshot snap;
         };
         std::shared_ptr<Result> result;
         std::thread reader;
+        DiskRead() : owner(nullptr) {}
+        DiskRead(DiskRead &&) = default;
+        DiskRead & operator=(DiskRead &&) = default;
     };
     std::optional<DiskRead> read_;
     std::vector<DiskRead> finished_reads_;

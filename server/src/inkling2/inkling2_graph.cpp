@@ -1003,11 +1003,18 @@ Inkling2ForwardOut inkling2_prefill_wavefront(
             K_raw = row_view_2d(c, proj, 2 * q_sz + r_sz + Hq, kv_sz);
             V_raw = row_view_2d(c, proj, 2 * q_sz + r_sz + Hq + kv_sz, kv_sz);
         } else {
-            ggml_tensor * proj = ggml_mul_mat(c, L.wqgrs, inputs[0]);
-            Q_raw = row_view_2d(c, proj, 0, q_sz);
-            Gate  = row_view_2d(c, proj, q_sz, q_sz);
-            R_raw = row_view_2d(c, proj, 2 * q_sz, r_sz);
-            Sink  = row_view_2d(c, proj, 2 * q_sz + r_sz, Hq);
+            if (L.wqgrs) {
+                ggml_tensor * proj = ggml_mul_mat(c, L.wqgrs, inputs[0]);
+                Q_raw = row_view_2d(c, proj, 0, q_sz);
+                Gate  = row_view_2d(c, proj, q_sz, q_sz);
+                R_raw = row_view_2d(c, proj, 2 * q_sz, r_sz);
+                Sink  = row_view_2d(c, proj, 2 * q_sz + r_sz, Hq);
+            } else {
+                Q_raw = ggml_mul_mat(c, L.wq, inputs[0]);
+                Gate  = ggml_mul_mat(c, L.wqkv_gate, inputs[0]);
+                R_raw = ggml_mul_mat(c, L.attn_rel, inputs[0]);
+                Sink  = ggml_mul_mat(c, L.attn_sink_proj, inputs[0]);
+            }
             if (!L.is_swa && L.wk_dyn && L.wv_dyn) {
                 ggml_tensor * kd = ggml_mul_mat(c, L.wk_dyn, inputs[1]);
                 K_raw = row_view_2d(c, kd, 0, kv_sz); k_dyn = row_view_2d(c, kd, kv_sz, (int64_t) w.sconv_kernel * Hk);
@@ -1222,9 +1229,18 @@ Inkling2ForwardOut inkling2_prefill_wavefront(
                 }
 
                 // ONE FUSED Q/Gate/R/Sink, K, V GEMM ACROSS ALL 3 LOOP PASSES!
-                ggml_tensor * qgrs_all = ggml_mul_mat(c, L.wqgrs, concat_s(in_q));
-                ggml_tensor * k_all    = ggml_mul_mat(c, (!L.is_swa && L.wk_dyn) ? L.wk_dyn : L.wk, concat_s(in_k));
-                ggml_tensor * v_all    = ggml_mul_mat(c, (!L.is_swa && L.wv_dyn) ? L.wv_dyn : L.wv, concat_s(in_v));
+                ggml_tensor * cat_q = concat_s(in_q);
+                ggml_tensor * cat_k = concat_s(in_k);
+                ggml_tensor * cat_v = concat_s(in_v);
+                ggml_tensor * qgrs_all = L.wqgrs ? ggml_mul_mat(c, L.wqgrs, cat_q) : nullptr;
+                ggml_tensor * q_all    = L.wqgrs ? nullptr : ggml_mul_mat(c, L.wq, cat_q);
+                ggml_tensor * g_all    = L.wqgrs ? nullptr : ggml_mul_mat(c, L.wqkv_gate, cat_q);
+                ggml_tensor * r_all    = L.wqgrs ? nullptr : ggml_mul_mat(c, L.attn_rel, cat_q);
+                ggml_tensor * s_all    = L.wqgrs ? nullptr : ggml_mul_mat(c, L.attn_sink_proj, cat_q);
+                ggml_tensor * k_all    = ggml_mul_mat(c, (!L.is_swa && L.wk_dyn) ? L.wk_dyn : L.wk, cat_k);
+                ggml_tensor * v_all    = ggml_mul_mat(c, (!L.is_swa && L.wv_dyn) ? L.wv_dyn : L.wv, cat_v);
+                ggml_tensor * kd_all   = (!L.is_swa && !L.wk_dyn) ? ggml_mul_mat(c, L.attn_k_conv_proj, cat_k) : nullptr;
+                ggml_tensor * vd_all   = (!L.is_swa && !L.wv_dyn) ? ggml_mul_mat(c, L.attn_v_conv_proj, cat_v) : nullptr;
 
                 ggml_tensor * ao_s[3] = {};
                 const int swa = L.is_swa ? w.swa_window : 0;
@@ -1232,17 +1248,27 @@ Inkling2ForwardOut inkling2_prefill_wavefront(
                     const auto & sd = streams[si];
                     const int il = (sd.pass == 0) ? ip : (w.n_layer_phys + (sd.pass - 1) * (w.core_end - w.core_start) + (ip - w.core_start));
                     ggml_tensor * st = cache.conv_state[il];
-                    ggml_tensor * pq = slice_s(qgrs_all, si);
-                    ggml_tensor * Q_raw = row_view_2d(c, pq, 0, q_sz);
-                    ggml_tensor * Gate  = row_view_2d(c, pq, q_sz, q_sz);
-                    ggml_tensor * R_raw = row_view_2d(c, pq, 2 * q_sz, r_sz);
-                    ggml_tensor * Sink  = row_view_2d(c, pq, 2 * q_sz + r_sz, Hq);
+                    ggml_tensor * Q_raw, * Gate, * R_raw, * Sink;
+                    if (qgrs_all) {
+                        ggml_tensor * pq = slice_s(qgrs_all, si);
+                        Q_raw = row_view_2d(c, pq, 0, q_sz);
+                        Gate  = row_view_2d(c, pq, q_sz, q_sz);
+                        R_raw = row_view_2d(c, pq, 2 * q_sz, r_sz);
+                        Sink  = row_view_2d(c, pq, 2 * q_sz + r_sz, Hq);
+                    } else {
+                        Q_raw = slice_s(q_all, si);
+                        Gate  = slice_s(g_all, si);
+                        R_raw = slice_s(r_all, si);
+                        Sink  = slice_s(s_all, si);
+                    }
                     ggml_tensor * pk = slice_s(k_all, si);
                     ggml_tensor * pv = slice_s(v_all, si);
                     ggml_tensor * K_raw = (!L.is_swa && L.wk_dyn) ? row_view_2d(c, pk, 0, kv_sz) : pk;
-                    ggml_tensor * k_dyn = (!L.is_swa && L.wk_dyn) ? row_view_2d(c, pk, kv_sz, (int64_t) w.sconv_kernel * Hk) : nullptr;
+                    ggml_tensor * k_dyn = (!L.is_swa && L.wk_dyn) ? row_view_2d(c, pk, kv_sz, (int64_t) w.sconv_kernel * Hk)
+                                                                  : (kd_all ? slice_s(kd_all, si) : nullptr);
                     ggml_tensor * V_raw = (!L.is_swa && L.wv_dyn) ? row_view_2d(c, pv, 0, kv_sz) : pv;
-                    ggml_tensor * v_dyn = (!L.is_swa && L.wv_dyn) ? row_view_2d(c, pv, kv_sz, (int64_t) w.sconv_kernel * Hk) : nullptr;
+                    ggml_tensor * v_dyn = (!L.is_swa && L.wv_dyn) ? row_view_2d(c, pv, kv_sz, (int64_t) w.sconv_kernel * Hk)
+                                                                  : (vd_all ? slice_s(vd_all, si) : nullptr);
 
                     ggml_tensor * Q = nullptr, * rt = nullptr;
                     inkling2_clip_qr_rel_table(
