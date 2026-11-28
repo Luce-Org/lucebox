@@ -24,6 +24,14 @@ Lucebox is an open-source inference engine for AMD's R9700 and Ryzen AI MAX+, on
   <sub>"Whole box" is the R9700 and the Ryzen AI MAX+ together. <a href="https://www.lucebox.com/engine">Full results</a></sub>
 </p>
 
+> [!NOTE]
+> ### About this fork (`gfx1201-rx9070xt`)
+> Upstream [Luce-Org/lucebox](https://github.com/Luce-Org/lucebox) is built primarily around the **AMD Radeon AI PRO R9700** and **Ryzen AI MAX+** hardware. This fork adapts the engine for consumer **AMD Radeon RX 9070 XT (`gfx1201`, 16 GB VRAM)** setups and local model variants:
+>
+> - **GPU `Q4_K` `get_rows` kernel** (`server/deps/llama.cpp/ggml/src/ggml-cuda/getrows.cu`): Implements `k_get_rows_q4_K` / `get_rows_cuda_q4_K` for `GGML_TYPE_Q4_K` so quantized `Q4_K` row/embedding lookups execute natively on the GPU.
+> - **Unfused Inkling 2 projection support** (`server/src/inkling2/inkling2_graph.cpp`): Adds fallback graph paths for models using separate `wq`, `wqkv_gate`, `attn_rel`, `attn_sink_proj`, `attn_k_conv_proj`, and `attn_v_conv_proj` tensors instead of fused `wqgrs` / `wk_dyn` / `wv_dyn` weights.
+> - **KV cache `DiskRead` move fix** (`server/src/server/kv/kv_cache.h`): Defines explicit default and defaulted move constructors/assignment operators for `DiskRead` to fix compilation with stricter C++ toolchains.
+
 ## Features
 
 Lucebox is fast with:
