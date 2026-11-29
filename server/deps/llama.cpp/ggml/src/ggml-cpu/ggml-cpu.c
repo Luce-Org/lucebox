@@ -301,6 +301,95 @@ static void ggml_compute_forward_ds4_indexer_mask(
     }
 }
 
+// Reference for GGML_OP_HC_BOUNDARY (ggml.h): plain F32 math over dequantised Q8_0 weights, one thread.
+// Sum orders differ from the CUDA/HIP kernels (tolerance comparison, not bitwise).
+static void ggml_compute_forward_hc_boundary(
+        const struct ggml_compute_params * params,
+        struct ggml_tensor * dst) {
+    if (params->ith != 0) return;
+    const struct ggml_tensor * inj_prev = dst->src[0];
+    const struct ggml_tensor * residual = dst->src[1];
+    const struct ggml_tensor * blk      = dst->src[2];
+    const struct ggml_tensor * gamma    = dst->src[3];
+    const struct ggml_tensor * w_down   = dst->src[4];
+    const struct ggml_tensor * w_up     = dst->src[5];
+    const struct ggml_tensor * w_inject = dst->src[6];
+    const float   eps    = ggml_get_op_params_f32(dst, 0);
+    const int64_t n_embd = ggml_get_op_params_i32(dst, 1);
+    const int64_t hc     = ggml_get_op_params_i32(dst, 2);
+    const int64_t T      = ggml_get_op_params_i32(dst, 3);
+    const int64_t lr     = ggml_get_op_params_i32(dst, 4);
+    const int64_t D      = n_embd * hc;
+    char * base = (char *) dst->data;
+    float * res_out = (float *) (base + ggml_hc_boundary_part_offset(dst, 0));
+    float * mixed   = (float *) (base + ggml_hc_boundary_part_offset(dst, 1));
+    float * inject  = (float *) (base + ggml_hc_boundary_part_offset(dst, 2));
+    char  * q8      = base + ggml_hc_boundary_part_offset(dst, 3);
+    const ggml_to_float_t to_float = ggml_get_type_traits(GGML_TYPE_Q8_0)->to_float;
+
+    float * xn   = (float *) malloc((size_t) D * sizeof(float));
+    float * wrow = (float *) malloc((size_t) D * sizeof(float));
+    float * lo   = (float *) malloc((size_t) lr * sizeof(float));
+    float * gate = (float *) malloc((size_t) D * sizeof(float));
+    const float * g = (const float *) gamma->data;
+    for (int64_t t = 0; t < T; ++t) {
+        const float * R = (const float *) residual->data + t * D;
+        float * Ro = res_out + t * D;
+        for (int64_t s = 0; s < hc; ++s) {
+            const float w = inj_prev ? 2.0f / (1.0f + expf(-((const float *) inj_prev->data)[t * hc + s] / (float) hc)) : 0.0f;
+            const float * b = blk ? (const float *) blk->data + t * n_embd : NULL;
+            double ss = 0.0;
+            for (int64_t i = 0; i < n_embd; ++i) {
+                const float r = R[s * n_embd + i] + (b ? b[i] * w : 0.0f);
+                Ro[s * n_embd + i] = r;
+                ss += (double) r * (double) r;
+            }
+            const float rs = 1.0f / sqrtf((float) (ss / (double) n_embd) + eps);
+            for (int64_t i = 0; i < n_embd; ++i) xn[s * n_embd + i] = Ro[s * n_embd + i] * rs * g[s * n_embd + i];
+        }
+        for (int64_t r = 0; r < lr; ++r) {
+            to_float((const char *) w_down->data + r * w_down->nb[1], wrow, D);
+            double acc = 0.0;
+            for (int64_t i = 0; i < D; ++i) acc += (double) wrow[i] * (double) xn[i];
+            const float x = (float) acc / (float) hc;
+            lo[r] = x / (1.0f + expf(-x));
+        }
+        if (w_inject) {
+            for (int64_t s = 0; s < hc; ++s) {
+                const float * wi = (const float *) w_inject->data + s * D;
+                double acc = 0.0;
+                for (int64_t i = 0; i < D; ++i) acc += (double) wi[i] * (double) xn[i];
+                inject[t * hc + s] = (float) acc;
+            }
+        }
+        for (int64_t i = 0; i < D; ++i) {
+            to_float((const char *) w_up->data + i * w_up->nb[1], wrow, lr);
+            double acc = 0.0;
+            for (int64_t r = 0; r < lr; ++r) acc += (double) wrow[r] * (double) lo[r];
+            gate[i] = 1.0f / (1.0f + expf(-(float) acc));
+        }
+        float * m = mixed + t * n_embd;
+        for (int64_t i = 0; i < n_embd; ++i) {
+            float sum = 0.0f;
+            for (int64_t s = 0; s < hc; ++s) sum += xn[s * n_embd + i] * gate[s * n_embd + i];
+            m[i] = sum / (float) hc;
+        }
+        // Q8_1 image: block = {half d, half s, int8 qs[32]} (ggml block_q8_1)
+        for (int64_t b = 0; b < n_embd / 32; ++b) {
+            char * blkp = q8 + (t * (n_embd / 32) + b) * 36;
+            float amax = 0.0f, sum = 0.0f;
+            for (int j = 0; j < 32; ++j) { amax = fmaxf(amax, fabsf(m[b * 32 + j])); sum += m[b * 32 + j]; }
+            const float d = amax / 127.0f;
+            ggml_fp16_t * ds = (ggml_fp16_t *) blkp;
+            ds[0] = GGML_FP32_TO_FP16(d);
+            ds[1] = GGML_FP32_TO_FP16(sum);
+            int8_t * qs = (int8_t *) (blkp + 4);
+            for (int j = 0; j < 32; ++j) qs[j] = amax == 0.0f ? 0 : (int8_t) roundf(m[b * 32 + j] / d);
+        }
+    }
+    free(xn); free(wrow); free(lo); free(gate);
+}
+
 static void ggml_compute_forward_ds4_moe_combine(
         const struct ggml_compute_params * params,
         struct ggml_tensor * dst) {
@@ -2147,6 +2236,10 @@ static void ggml_compute_forward(struct ggml_compute_params * params, struct ggm
             } break;
         case GGML_OP_HC_COMBINE_NORM:
             GGML_ABORT("GGML_OP_HC_COMBINE_NORM is only supported on the CUDA/HIP backend");
+        case GGML_OP_HC_BOUNDARY:
+            {
+                ggml_compute_forward_hc_boundary(params, tensor);
+            } break;
         case GGML_OP_GATED_RMS_NORM_F16:
             GGML_ABORT("GGML_OP_GATED_RMS_NORM_F16 is only supported on the CUDA/HIP backend");
         case GGML_OP_INKLING2_OP:
@@ -2712,6 +2805,7 @@ static int ggml_get_n_tasks(struct ggml_tensor * node, int n_threads) {
         case GGML_OP_DS4_INDEXER_MASK:
         case GGML_OP_QSA_DECODE_IDS:
         case GGML_OP_DS4_MOE_COMBINE:
+        case GGML_OP_HC_BOUNDARY:
         case GGML_OP_FLASH_ATTN_EXT:
         case GGML_OP_FLASH_ATTN_SPARSE:
         case GGML_OP_PAGED_ATTN:
