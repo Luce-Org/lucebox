@@ -164,7 +164,7 @@ static_assert(std::is_same_v<
     decltype(DeepSeek4LayerSplitAdapterConfig{}.target_path), std::string>);
 static_assert(std::is_same_v<
     decltype(Glm5BackendConfig{}.model_path), std::string>);
-static_assert(std::is_save_v<
+static_assert(std::is_same_v<
     decltype(Inkling2BackendConfig{}.model_path), std::string>);
 
 std::unique_ptr<ModelBackend> construct_backend(
