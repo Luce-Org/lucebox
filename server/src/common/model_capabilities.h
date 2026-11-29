@@ -85,8 +85,8 @@ inline constexpr ArchCapabilities kArchCapabilities[] = {
     {"deepseek4",  true,  false, true,  false,  false,   kMono,  kNever, kNever, kNever, kNever,kNever, kMono},
     {"deepseek41", false, false, true,  false,  false,   kMono,  kNever, kNever, kNever, kNever,kNever, kMono},
     {"glm5-next",  true,  false, false, false,  false,   kNever, kNever, kNever, kNever, kNever,kNever, kNever},
-    {"inkling2_loop", false, false, false, false, false, kMono,  kNever, kMono,  kNever, kNever,kNever, kNever},
-    {"inkling2",   false, false, false, false,  false,   kMono,  kNever, kMono,  kNever, kNever,kNever, kNever},
+    {"inkling2_loop", false, false, true,  false, false, kMono,  kNever, kMono,  kNever, kNever,kNever, kNever},
+    {"inkling2",   false, false, true,  false,  false,   kMono,  kNever, kMono,  kNever, kNever,kNever, kNever},
 };
 
 inline constexpr std::size_t kArchCount =
