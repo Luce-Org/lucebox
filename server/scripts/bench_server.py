@@ -52,6 +52,8 @@ def stream_chat(url: str, messages: list[dict], max_tokens: int,
     Returns dict with:
       n_tok, wall_s, ttft_s, decode_s, decode_tps, wall_tps,
       text, usage (if server returns it in final chunk).
+    Uses server token counts and decode timings when available. Missing
+    measurements retain the estimates based on observed output chunks.
     """
     body = {
         "model": "luce",
@@ -73,7 +75,7 @@ def stream_chat(url: str, messages: list[dict], max_tokens: int,
     t0 = time.perf_counter()
     t_first = 0.0
     t_last = 0.0
-    n_tok = 0
+    output_chunks = 0
     text_parts = []
     usage = None
 
@@ -99,17 +101,32 @@ def stream_chat(url: str, messages: list[dict], max_tokens: int,
             content = delta.get("content") or ""
             reasoning = delta.get("reasoning_content") or ""
             if content or reasoning:
-                if n_tok == 0:
+                if output_chunks == 0:
                     t_first = time.perf_counter()
-                n_tok += 1
+                output_chunks += 1
                 t_last = time.perf_counter()
                 if content:
                     text_parts.append(content)
 
     wall_s = time.perf_counter() - t0
-    ttft_s = (t_first - t0) if n_tok > 0 else wall_s
-    decode_s = (t_last - t_first) if n_tok > 1 else 0.0
-    decode_tps = (n_tok - 1) / decode_s if decode_s > 0 else 0.0
+    ttft_s = (t_first - t0) if output_chunks > 0 else wall_s
+    decode_s = (t_last - t_first) if output_chunks > 1 else 0.0
+    decode_tps = (output_chunks - 1) / decode_s if decode_s > 0 else 0.0
+    n_tok = output_chunks
+    if isinstance(usage, dict):
+        completion_tokens = usage.get("completion_tokens")
+        if type(completion_tokens) is int and completion_tokens >= 0:
+            n_tok = completion_tokens
+        timings = usage.get("timings")
+        if isinstance(timings, dict):
+            decode_ms = timings.get("decode_ms")
+            tokens_per_second = timings.get("decode_tokens_per_sec")
+            if all(
+                type(value) in (int, float) and 0 <= value < float("inf")
+                for value in (decode_ms, tokens_per_second)
+            ):
+                decode_s = decode_ms / 1000
+                decode_tps = tokens_per_second
     wall_tps = n_tok / wall_s if wall_s > 0 else 0.0
 
     return {
