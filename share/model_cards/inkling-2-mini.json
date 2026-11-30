@@ -3,9 +3,9 @@
   "source": "https://huggingface.co/thinkingmachines/Inkling-2-Mini",
   "verified_at": "2026-11-23",
   "download_urls": {
-    "IQ4_NL-Fast-target": "https://huggingface.co/Lucebox/Inkling-2-Mini-Fast-GGUF/resolve/main/Inkling-2-Mini-Fast-IQ4_NL.gguf",
-    "IQ4_NL-Fast-16GB-target": "https://huggingface.co/Lucebox/Inkling-2-Mini-Fast-GGUF/resolve/main/Inkling-2-Mini-Fast-IQ4_NL-16GB.gguf",
-    "DSpark-draft": "https://huggingface.co/Lucebox/Inkling-2-Mini-Fast-GGUF/resolve/main/mtp.safetensors"
+    "LuceLoop-26B-Fast-IQ4_NL": "https://huggingface.co/Lucebox/LuceLoop-26B-Fast-GGUF/resolve/main/LuceLoop-26B-Fast-IQ4_NL.gguf",
+    "LuceLoop-26B-Fast-IQ4_NL-16GB": "https://huggingface.co/Lucebox/LuceLoop-26B-Fast-GGUF/resolve/main/LuceLoop-26B-Fast-IQ4_NL-16GB.gguf",
+    "DSpark-draft": "https://huggingface.co/Lucebox/LuceLoop-26B-Fast-GGUF/resolve/main/mtp.safetensors"
   },
   "chat_codec": "inkling2",
   "thinking_marker": "<|end_message|>",
@@ -77,5 +77,5 @@
       "notes": "Mirrors qwen38-halo: keeps hip:0 (R9700) free for image generation or another LLM while serving Inkling 2 Mini on hip:1."
     }
   },
-  "notes": "Thinking Machines Lab Inkling 2 Mini (inkling2_loop, 24 physical layers -> 48 effective visits, 128 MoE top-8 with SITU, 40 SWA-1024 + 8 Global layers, bundled DSpark block-8 speculator in mtp.safetensors)."
+  "notes": "Profiles for Thinking Machines Lab's Inkling 2 Mini architecture (inkling2_loop, 24 physical layers -> 48 effective visits, 128 MoE top-8 with SITU, 40 SWA-1024 + 8 Global layers, DSpark block-8 speculator in mtp.safetensors). Download URLs point to LuceLoop 26B Fast, an independent Apache 2.0 weight-tuned derivative by Lucebox (not affiliated with Thinking Machines Lab)."
 }
