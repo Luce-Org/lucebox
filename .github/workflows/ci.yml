@@ -226,7 +226,7 @@ jobs:
       - name: Populate venv with cu128 torch + setuptools
         # First pass: install the workspace's default deps. luce declares
         # torch (which uv pulls from the pytorch-cu128 index per
-        # [tool.uv.sources]) and pflash drags in setuptools. Megakernel is
+        # [tool.uv.sources], along with its setuptools dependency). Megakernel is
         # in the optional `megakernel` extra so its build does NOT run yet.
         run: uv sync --frozen
 

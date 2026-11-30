@@ -312,7 +312,6 @@ Untagged variables are operational tuning knobs.
 | `LUCE_BENCH_SEED` | 🧪 **test/bench** Benchmark RNG seed. |
 | `LUCE_CHUNK` | 🧪 **test/bench** Generic chunk-size knob (bench/scripts). |
 | `LUCE_HAS_CURL` | 🧪 **test/bench** Whether curl is available (scripts). |
-| `LUCE_REQUIRED_ENV` | 🧪 **test/bench** Required-env assertion list (scripts). |
 | `LUCE_SERVER_VERSION` | 🧪 **test/bench** Reported server version (scripts). |
 
 ---

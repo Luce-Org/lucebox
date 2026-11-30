@@ -52,7 +52,7 @@ REPO = Path(__file__).resolve().parents[2]
         (["server/tools/export_ds4v_mmproj.py"], PY),
         (["server/tools/ds4_mix_converter/ds4_mix_converter.cpp"], CPP),
         (["server/examples/chat.py"], PY),
-        (["optimizations/pflash/tests/test_pflash.py"], PY),
+        (["optimizations/kvflash/tests/gate/scripts/kvlib.py"], PY),
         (["optimizations/megakernel/setup.py"], PY_MK),
         (["uv.lock"], PY_MK),
         # Both models run all C++/GPU/serve jobs.
