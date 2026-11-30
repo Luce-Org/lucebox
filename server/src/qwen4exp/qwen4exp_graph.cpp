@@ -215,14 +215,53 @@ struct HcPending {   // block output not yet folded into the residual (consumed 
 };
 
 static bool hc_boundary_on(ggml_backend_t backend, const Qwen4ExpWeights & w, int64_t T) {
-    return T >= 1 && T <= GGML_HC_BOUNDARY_MAX_T && !w.layers.empty() &&
-           w.layers[0].hc_attn_down && w.layers[0].hc_attn_down->type == GGML_TYPE_Q8_0 &&
-           w.layers[0].hc_attn_up   && w.layers[0].hc_attn_up->type   == GGML_TYPE_Q8_0 &&
-           w.layers[0].hc_ffn_down  && w.layers[0].hc_ffn_down->type  == GGML_TYPE_Q8_0 &&
-           w.layers[0].hc_ffn_up    && w.layers[0].hc_ffn_up->type    == GGML_TYPE_Q8_0 &&
-           w.output_hc_down         && w.output_hc_down->type         == GGML_TYPE_Q8_0 &&
-           w.output_hc_up           && w.output_hc_up->type           == GGML_TYPE_Q8_0 &&
-           ggml_backend_cuda_hc_boundary_supported(backend, w.n_embd, w.n_hc, w.layers[0].hc_attn_down->ne[1]);
+    if (T < 1 || T > GGML_HC_BOUNDARY_MAX_T || w.layers.empty() || w.n_embd <= 0 || w.n_hc <= 0) {
+        return false;
+    }
+    const int64_t D = (int64_t) w.n_embd * w.n_hc;
+    if (w.n_embd % ggml_blck_size(GGML_TYPE_Q8_1) != 0 || D % 64 != 0) {
+        return false;
+    }
+    const ggml_tensor * first_down = w.layers[0].hc_attn_down;
+    if (!first_down) {
+        return false;
+    }
+    const int64_t lr = first_down->ne[1];
+    if (lr <= 0 || lr % 32 != 0 || lr > 1024) {
+        return false;
+    }
+    if (!ggml_backend_cuda_hc_boundary_supported(backend, w.n_embd, w.n_hc, lr)) {
+        return false;
+    }
+    auto site_ok = [&](const ggml_tensor * gamma, const ggml_tensor * w_down,
+                       const ggml_tensor * w_up, const ggml_tensor * w_inject,
+                       bool need_inject) -> bool {
+        if (!gamma || gamma->type != GGML_TYPE_F32 || !ggml_is_contiguous(gamma) || ggml_nelements(gamma) != D) {
+            return false;
+        }
+        if (!w_down || w_down->type != GGML_TYPE_Q8_0 || !ggml_is_contiguous(w_down) ||
+            w_down->ne[0] != D || w_down->ne[1] != lr) {
+            return false;
+        }
+        if (!w_up || w_up->type != GGML_TYPE_Q8_0 || !ggml_is_contiguous(w_up) ||
+            w_up->ne[0] != lr || w_up->ne[1] != D) {
+            return false;
+        }
+        if (need_inject) {
+            if (!w_inject || w_inject->type != GGML_TYPE_F32 || !ggml_is_contiguous(w_inject) ||
+                w_inject->ne[0] != D || w_inject->ne[1] != w.n_hc) {
+                return false;
+            }
+        }
+        return true;
+    };
+    for (const auto & L : w.layers) {
+        if (!site_ok(L.hc_attn_norm, L.hc_attn_down, L.hc_attn_up, L.hc_attn_inject, /*need_inject=*/true) ||
+            !site_ok(L.hc_ffn_norm,  L.hc_ffn_down,  L.hc_ffn_up,  L.hc_ffn_inject,  /*need_inject=*/true)) {
+            return false;
+        }
+    }
+    return site_ok(w.output_hc_norm, w.output_hc_down, w.output_hc_up, nullptr, /*need_inject=*/false);
 }
 
 static ggml_tensor * hc_boundary(ggml_context * c, HcPending & pend, ggml_tensor *& res_hc, ggml_tensor * gamma,

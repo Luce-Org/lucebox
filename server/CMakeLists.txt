@@ -1789,7 +1789,7 @@ if(LUCE_TESTS)
             ${CMAKE_CURRENT_SOURCE_DIR}/deps/llama.cpp/ggml/src)
         target_link_libraries(test_hc_boundary PRIVATE
             ggml ${LUCE_GGML_BACKEND_TARGET} ggml-base ggml-cpu)
-        add_test(NAME test_hc_boundary COMMAND test_hc_boundary)
+        list(APPEND _raw_unit_test_targets test_hc_boundary)
     endif()
     if(LUCE_GPU_BACKEND STREQUAL "hip" AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/test/unit/test_ds4_moe_combine_cuda.cpp")
         add_executable(test_ds4_moe_combine_cuda test/unit/test_ds4_moe_combine_cuda.cpp)

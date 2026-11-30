@@ -87,5 +87,6 @@ void ggml_cuda_hc_mix_rdna4(ggml_backend_cuda_context & ctx, const ggml_cuda_hc_
 bool ggml_cuda_luce_q8_memo_on();
 
 // src1 may arrive already quantized (GGML_TYPE_Q8_1, e.g. GGML_OP_HC_BOUNDARY mixed_q8):
-// contiguous rows whose length is a multiple of MATRIX_ROW_PADDING, matching quantize_row_q8_1_cuda.
+// 2-D (ne[2] == 1 && ne[3] == 1) contiguous rows whose length is a multiple of
+// MATRIX_ROW_PADDING, matching quantize_row_q8_1_cuda.
 bool ggml_cuda_mmvq_src1_q8_1_ok(const ggml_tensor * src1);

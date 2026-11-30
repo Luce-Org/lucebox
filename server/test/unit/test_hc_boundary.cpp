@@ -395,9 +395,21 @@ int main() {
         std::printf("test_hc_boundary: GPU checks skipped (no CUDA/HIP device)\n");
     }
 
-    const bool pass = cpu_worst <= 1e-6 && (!gpu || (gpu_worst <= 1e-5 && width_ok && s2_ok));
+    const bool cpu_ok = cpu_worst <= 1e-6;
+    if (!cpu_ok) {
+        std::printf("test_hc_boundary: FAIL (CPU gate failed)\n");
+        if (gpu) ggml_backend_free(gpu);
+        ggml_backend_free(cpu);
+        return 1;
+    }
+    if (!gpu) {
+        std::printf("test_hc_boundary: SKIP (CPU gate passed, no CUDA/HIP device)\n");
+        ggml_backend_free(cpu);
+        return 77;
+    }
+    const bool pass = gpu_worst <= 1e-5 && width_ok && s2_ok;
     std::printf("test_hc_boundary: %s\n", pass ? "PASS" : "FAIL");
-    if (gpu) ggml_backend_free(gpu);
+    ggml_backend_free(gpu);
     ggml_backend_free(cpu);
     return pass ? 0 : 1;
 }

@@ -3202,6 +3202,8 @@ extern "C" {
     // (quantize_row_q8_1 arithmetic) for consumers that accept a prequantized src1.
     // residual [n_embd, hc, T], block_out [n_embd, T], inject_prev [hc, T], gamma [n_embd*hc],
     // w_down Q8_0 [n_embd*hc, lr], w_up Q8_0 [lr, n_embd*hc], w_inject F32 [n_embd*hc, hc].
+    // Shape/null contract: n_embd % 32 == 0, D = n_embd*hc with D % 64 == 0, lr % 32 == 0, lr <= 1024;
+    // inject_prev and block_out must both be NULL or both be non-NULL.
 #define GGML_HC_BOUNDARY_MAX_T 8
     GGML_API struct ggml_tensor * ggml_hc_boundary(
             struct ggml_context * ctx,

@@ -327,8 +327,9 @@ static void ggml_compute_forward_hc_boundary(
     char  * q8      = base + ggml_hc_boundary_part_offset(dst, 3);
     const ggml_to_float_t to_float = ggml_get_type_traits(GGML_TYPE_Q8_0)->to_float;
 
+    const int64_t wrow_n = D > lr ? D : lr;
     float * xn   = (float *) malloc((size_t) D * sizeof(float));
-    float * wrow = (float *) malloc((size_t) D * sizeof(float));
+    float * wrow = (float *) malloc((size_t) wrow_n * sizeof(float));
     float * lo   = (float *) malloc((size_t) lr * sizeof(float));
     float * gate = (float *) malloc((size_t) D * sizeof(float));
     const float * g = (const float *) gamma->data;

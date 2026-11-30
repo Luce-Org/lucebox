@@ -1,7 +1,7 @@
 #pragma once
 #include "common.cuh"
 
-// GGML_OP_HC_BOUNDARY: fused hyper-connection boundary (fusion-design.md K1+K2), two launches, T <= 8 rows.
+// GGML_OP_HC_BOUNDARY: fused hyper-connection boundary (K1+K2, see hc-boundary.cu), two launches, T <= 8 rows.
 void ggml_cuda_op_hc_boundary(ggml_backend_cuda_context & ctx, ggml_tensor * dst);
 
 // The kernels carry the qwen4exp HC shape as compile-time constants; everything else (T, geometry) is runtime.
