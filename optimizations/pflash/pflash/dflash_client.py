@@ -1,5 +1,6 @@
 """Subprocess client for the patched dflash daemon (with park/unpark commands)."""
 from __future__ import annotations
+from contextlib import contextmanager
 import ctypes
 import logging
 import os
@@ -9,7 +10,7 @@ import sys
 import tempfile
 import threading
 import time
-from typing import Optional
+from typing import Iterator, Optional
 
 from . import config
 
@@ -234,16 +235,24 @@ class DflashClient:
             f"dflash daemon did not emit a ready banner within {timeout:.0f}s."
             f"{memory_detail} Check the daemon's stderr." + stdout_detail)
 
-    def _send(self, cmd: str):
+    def _send(self, cmd: str) -> list[int]:
         self.proc.stdin.write(cmd.encode())
         self.proc.stdin.flush()
-        # Read until -1 sentinel
+        tokens = []
         while True:
-            b = os.read(self.r_pipe, 4)
-            if not b or len(b) < 4:
-                break
-            if struct.unpack("<i", b)[0] == -1:
-                break
+            frame = os.read(self.r_pipe, 4)
+            if len(frame) < 4:
+                while frame and len(frame) < 4:
+                    chunk = os.read(self.r_pipe, 4 - len(frame))
+                    if not chunk:
+                        break
+                    frame += chunk
+                if len(frame) < 4:
+                    raise RuntimeError("dflash daemon response ended before its -1 terminator")
+            token = struct.unpack("<i", frame)[0]
+            if token == -1:
+                return tokens
+            tokens.append(token)
 
     def free_drafter(self): self._send("free drafter\n")
     def park_draft(self):    self._send("park draft\n")
@@ -251,50 +260,31 @@ class DflashClient:
     def park_target(self):   self._send("park target\n")
     def unpark_target(self): self._send("unpark target\n")
 
+    @contextmanager
+    def _prompt_file(self, prompt_ids: list[int]) -> Iterator[str]:
+        fd, path = tempfile.mkstemp(suffix=".bin")
+        try:
+            with os.fdopen(fd, "wb") as f:
+                for token in prompt_ids:
+                    f.write(struct.pack("<i", int(token)))
+            yield path
+        finally:
+            os.unlink(path)
+
     def compress(self, prompt_ids: list[int], keep_ratio: float, drafter_gguf: str,
                  drafter_arch: str = "qwen35-0.8b") -> list[int]:
         """C++ drafter score+compress via daemon. Returns compressed token ids.
 
         Daemon command: compress <bin> <keep_x1000> <drafter_gguf> <drafter_arch>
         """
-        fd, path = tempfile.mkstemp(suffix=".bin")
-        with os.fdopen(fd, "wb") as f:
-            for t in prompt_ids:
-                f.write(struct.pack("<i", int(t)))
         keep_x1000 = int(round(keep_ratio * 1000))
-        self.proc.stdin.write(f"compress {path} {keep_x1000} {drafter_gguf} {drafter_arch}\n".encode())
-        self.proc.stdin.flush()
-        toks = []
-        while True:
-            b = os.read(self.r_pipe, 4)
-            if not b or len(b) < 4:
-                break
-            v = struct.unpack("<i", b)[0]
-            if v == -1:
-                break
-            toks.append(v)
-        os.unlink(path)
-        return toks
+        with self._prompt_file(prompt_ids) as path:
+            return self._send(f"compress {path} {keep_x1000} {drafter_gguf} {drafter_arch}\n")
 
     def generate(self, prompt_ids: list[int], n_gen: int) -> list[int]:
         """Send prompt + n_gen request, return generated token ids."""
-        fd, path = tempfile.mkstemp(suffix=".bin")
-        with os.fdopen(fd, "wb") as f:
-            for t in prompt_ids:
-                f.write(struct.pack("<i", int(t)))
-        self.proc.stdin.write(f"{path} {n_gen}\n".encode())
-        self.proc.stdin.flush()
-        toks = []
-        while True:
-            b = os.read(self.r_pipe, 4)
-            if not b or len(b) < 4:
-                break
-            v = struct.unpack("<i", b)[0]
-            if v == -1:
-                break
-            toks.append(v)
-        os.unlink(path)
-        return toks
+        with self._prompt_file(prompt_ids) as path:
+            return self._send(f"{path} {n_gen}\n")
 
     def close(self, timeout: float = 5.0):
         if self.w_pipe >= 0:

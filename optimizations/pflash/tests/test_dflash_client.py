@@ -14,7 +14,8 @@ from pflash.dflash_client import DflashClient
 
 
 def create_mock_daemon(ready: bool = True, exit_code: int | None = None,
-                       continuous_output: bool = False) -> str:
+                       continuous_output: bool = False,
+                       exit_during_request: bool = False) -> str:
     """Create a temporary Python executable that mocks the dflash daemon protocol."""
     script = tempfile.NamedTemporaryFile("w", suffix=".py", delete=False)
     if exit_code is not None:
@@ -58,9 +59,10 @@ while True:
         {stop_chatter}        break
     if stream_fd is not None:
         parts = line.strip().split()
-        if len(parts) == 2 and parts[1].isdigit():
-            # generate request: simulate returning token 42 followed by -1 sentinel
+        if parts[:1] == ["compress"] or (len(parts) == 2 and parts[1].isdigit()):
             os.write(stream_fd, struct.pack("<i", 42))
+            if {exit_during_request}:
+                sys.exit(42)
         os.write(stream_fd, struct.pack("<i", -1))
 """
     script.write(body)
@@ -217,6 +219,7 @@ class TestDflashClient(unittest.TestCase):
                 client.park_draft()
                 tokens = client.generate([101, 102], n_gen=1)
                 self.assertEqual(tokens, [42])
+                self.assertEqual(client.compress([101, 102], 0.5, "draft"), [42])
 
             self.assertEqual(client.r_pipe, -1)
             with self.assertRaises(OSError):
@@ -224,6 +227,31 @@ class TestDflashClient(unittest.TestCase):
             self.assertIsNotNone(client.proc.poll())
         finally:
             os.unlink(daemon)
+
+    def test_daemon_exit_cannot_return_partial_tokens(self):
+        daemon = create_mock_daemon(exit_during_request=True)
+        self.addCleanup(os.unlink, daemon)
+        requests = (("generate", ([101, 102], 2)),
+                    ("compress", ([101, 102], 0.5, "draft")))
+        for method, args in requests:
+            with self.subTest(method=method), tempfile.TemporaryDirectory() as directory:
+                with DflashClient(daemon, "dummy", "dummy") as client:
+                    with patch.object(tempfile, "tempdir", directory):
+                        with self.assertRaisesRegex(RuntimeError, "ended before.*terminator"):
+                            getattr(client, method)(*args)
+                self.assertEqual(os.listdir(directory), [])
+
+    def test_short_pipe_reads_preserve_token_boundaries(self):
+        daemon = create_mock_daemon()
+        self.addCleanup(os.unlink, daemon)
+        real_read = os.read
+        with DflashClient(daemon, "dummy", "dummy") as client:
+            def read_one_byte_at_a_time(fd, size):
+                return real_read(fd, 1 if fd == client.r_pipe else size)
+
+            with patch("pflash.dflash_client.os.read", side_effect=read_one_byte_at_a_time):
+                self.assertEqual(client.generate([101, 102], 1), [42])
+                self.assertEqual(client.generate([103], 1), [42])
 
     def test_shutdown_while_reader_active(self):
         daemon = create_mock_daemon(ready=True, continuous_output=True)
