@@ -308,16 +308,17 @@ public:
         Status status = Status::advanced;
         // Present only for completed: the request's first sampled token,
         // pending until the scheduler feeds it into the next decode step.
-        // Any durable preamble tokens already committed to the KV cache
-        // (e.g. KVFlash Mode 5 Think-then-Rewind-to-R) precede it.
         int32_t token = -1;
-        std::vector<int32_t> committed_tokens;
         // Present only for failed.
         std::string error;
         // A capture ending on this successfully-computed prefill boundary.
         // Capture failure does not fail generation: the scheduler invalidates
         // the reserved cache entry and continues the request cold.
         PrefixStoreEvent prefix_store;
+        // Any durable preamble tokens already committed to the KV cache
+        // (e.g. KVFlash Mode 5 Think-then-Rewind-to-R) preceding `token`.
+        // Kept at the end so existing aggregate initializers stay valid.
+        std::vector<int32_t> committed_tokens;
     };
 
     // One scheduler iteration owns both kinds of logical work. `decode` must
