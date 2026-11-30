@@ -149,6 +149,13 @@ def stream_request(args: argparse.Namespace, prompt: PromptInput) -> dict[str, A
                     done_received = True
                     break
                 event = json.loads(data)
+                provider_error = event.get("error")
+                if error is None and provider_error is not None:
+                    detail = (
+                        provider_error if isinstance(provider_error, str)
+                        else json.dumps(provider_error)
+                    )
+                    error = f"ProviderError: {detail[-500:]}"
                 if isinstance(event.get("id"), str):
                     response_id = event["id"]
                 usage = event.get("usage") or {}
@@ -176,7 +183,8 @@ def stream_request(args: argparse.Namespace, prompt: PromptInput) -> dict[str, A
                         first = first or time.perf_counter()
                         reasoning.append(thought)
     except Exception as exc:  # preserve partial timing/output for diagnosis
-        error = f"{type(exc).__name__}: {exc}"
+        if error is None:
+            error = f"{type(exc).__name__}: {exc}"
     if error is None and not done_received:
         error = "ProtocolError: stream ended before [DONE]"
     elif error is None and finish_reason is None:
