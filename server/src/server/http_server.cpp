@@ -1158,29 +1158,39 @@ const std::vector<int32_t> & ppp_tool_prefix_source(
     return compressed ? request_tokens : served_tokens;
 }
 
+static const json * non_null_request_field(const json & body, const char * name) {
+    const auto it = body.find(name);
+    return it == body.end() || it->is_null() ? nullptr : &*it;
+}
+
 // Sampler parameters. When the request omits a value, fall back to the
 // model card's sampling defaults (spec §3.3); when the card doesn't
 // supply one either, use the hard-coded default. A greedy card's values
 // apply only to a request that sets a temperature above 0.
 SamplerCfg parse_request_sampler(const json & body,
                                  const SamplingDefaults & defaults) {
+    // OpenAI-compatible sampling options accept explicit null as omission.
+    const auto nullable_float = [&body](const char * name, float fallback) {
+        const auto * value = non_null_request_field(body, name);
+        return value ? value->get<float>() : fallback;
+    };
     SamplerCfg sampler;
-    sampler.temp = body.value(
+    sampler.temp = nullable_float(
         "temperature",
         defaults.has_temperature && !defaults.greedy ? defaults.temperature : 0.0f);
     const bool card = !defaults.greedy || sampler.temp > 0.0f;
-    sampler.top_p = body.value(
+    sampler.top_p = nullable_float(
         "top_p", card && defaults.has_top_p ? defaults.top_p : 1.0f);
     sampler.top_k = body.value(
         "top_k", card && defaults.has_top_k ? defaults.top_k : 0);
-    if (body.contains("seed")) {
-        sampler.seed = body["seed"].get<uint64_t>();
+    if (const auto * seed = non_null_request_field(body, "seed")) {
+        sampler.seed = seed->get<uint64_t>();
         sampler.has_seed = true;
     }
 
     // OpenAI-style additive penalties.
-    sampler.freq_pen = body.value("frequency_penalty", 0.0f);
-    sampler.pres_pen = body.value(
+    sampler.freq_pen = nullable_float("frequency_penalty", 0.0f);
+    sampler.pres_pen = nullable_float(
         "presence_penalty",
         card && defaults.has_presence_penalty ? defaults.presence_penalty : 0.0f);
     // HuggingFace-style multiplicative repetition penalty (also used by
@@ -1206,16 +1216,17 @@ void apply_no_thinking_sampler_defaults(const json & body,
     // supplied a no-thinking value for it. A greedy card backfills only a
     // request that samples.
     if (no_thinking.greedy && !(sampler.temp > 0.0f)) return;
-    if (no_thinking.has_temperature && !body.contains("temperature")) {
+    if (no_thinking.has_temperature && !non_null_request_field(body, "temperature")) {
         sampler.temp = no_thinking.temperature;
     }
-    if (no_thinking.has_top_p && !body.contains("top_p")) {
+    if (no_thinking.has_top_p && !non_null_request_field(body, "top_p")) {
         sampler.top_p = no_thinking.top_p;
     }
     if (no_thinking.has_top_k && !body.contains("top_k")) {
         sampler.top_k = no_thinking.top_k;
     }
-    if (no_thinking.has_presence_penalty && !body.contains("presence_penalty")) {
+    if (no_thinking.has_presence_penalty &&
+        !non_null_request_field(body, "presence_penalty")) {
         sampler.pres_pen = no_thinking.presence_penalty;
     }
     if (no_thinking.has_repetition_penalty &&
