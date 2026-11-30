@@ -2,7 +2,7 @@
 #include <algorithm>
 #include <functional>
 #include <string>
-#include "../../src/common/dflash_target.h"
+#include "common/dflash/dflash_target.h"
 #include "../../src/common/kvflash_pager.h"
 #include "../../src/common/kvflash_refusals.h"
 #include "../../src/qwen35/prefill_helpers.h"
