@@ -749,8 +749,8 @@ void Qwen4ExpBackend::settle_indexer_recall() {
 }
 
 // After the prompt, before the first decode forward. Pool: chunks are the pager's. No pool (mode 1): virtual 64-token spans.
-void Qwen4ExpBackend::run_indexer_recall(std::optional<ScopedScoreHook> & keep) {
-    qwen4exp_run_indexer_recall(backend_, weights_, cache_, recall_mode_, keep);
+void Qwen4ExpBackend::run_indexer_recall(std::optional<ScopedScoreHook> & keep, int replay_from_pos) {
+    qwen4exp_run_indexer_recall(backend_, weights_, cache_, recall_mode_, keep, replay_from_pos);
 }
 
 // A pool that holds the whole context pages nothing: such a context keeps one row per position (and QSA).
@@ -1153,14 +1153,14 @@ GenerateResult Qwen4ExpBackend::run(const GenerateRequest & req, const DaemonIO 
     bool replay = false;   // the second tail pass: prompt chunks attend the pool densely
     auto tail_rewind = [&]() {
         if (!tail_snap.buf) return false;
-        run_indexer_recall(recall_hook);
+        run_indexer_recall(recall_hook, tail_pos);
         tail_log.recalled = recall_hook.has_value();
         if (!recall_hook) {   // the pool is as the first pass left it: the replay would reproduce that pass exactly
             tail_log.stage = Q4TailStage::NothingRecalled;
             drop_tail();
             return false;
         }
-        const bool ok = restore_qwen4exp_snapshot(backend_, tail_snap, cache_);
+        const bool ok = restore_qwen4exp_snapshot(backend_, tail_snap, cache_, nullptr, false, /*refill_pager=*/false);
         tail_log.stage = ok ? Q4TailStage::Rewound : Q4TailStage::RewindFailed;
         drop_tail();
         if (!ok) return false;

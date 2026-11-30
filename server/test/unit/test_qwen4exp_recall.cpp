@@ -8,6 +8,10 @@
 using namespace luce::common;
 int main() {
     // 2 layers x 2 queries x budget 3, 4 blocks per chunk, 3 chunks (blocks 0..11).
+    // Per-query max across queries of per-query layer sums:
+    //   q0: L0={0,0,1} + L1={1,1,1} -> chunk 0: 2, chunk 1: 4, chunk 2: 0
+    //   q1: L0={1,1,2} + L1={0,2,2} -> chunk 0: 1, chunk 1: 2, chunk 2: 3
+    //   max_q                       -> chunk 0: 2, chunk 1: 4, chunk 2: 3
     const std::vector<int32_t> ids = {
         0, 1, 5,    // L0 q0: chunk 0, 0, 1
         5, 6, 11,   // L0 q1: chunk 1, 1, 2
@@ -16,9 +20,7 @@ int main() {
     };
     auto v = q4_recall_chunk_votes(ids, 2, 2, 3, 4, 3);
     assert(v.size() == 3);
-    assert(v[0] == 3.f && v[1] == 6.f && v[2] == 3.f);
-    float total = 0; for (float x : v) total += x;
-    assert(total == 12.f);  // every id lands in exactly one chunk
+    assert(v[0] == 2.f && v[1] == 4.f && v[2] == 3.f);
 
     // Out-of-range ids (negative, past the last chunk) are dropped.
     auto o = q4_recall_chunk_votes({-1, 12, 99, 3}, 1, 1, 4, 4, 3);
@@ -27,8 +29,32 @@ int main() {
     // Per-query visibility: query 0 sees blocks < 2, query 1 sees blocks < 12; invisible picks (top-k padding) drop.
     const std::vector<int> visible = {2, 12};
     auto m = q4_recall_chunk_votes(ids, 2, 2, 3, 4, 3, &visible);
-    // L0 q0 keeps 0,1 (chunk 0); L1 q0 keeps none (ids 4 >= 2); q1 rows keep all.
-    assert(m[0] == 2.f + 1.f && m[1] == 2.f && m[2] == 3.f);
+    // q0: L0 keeps 0,1 (chunk 0: 2), L1 drops all 4 >= 2. q1 keeps all (0:1, 1:2, 2:3). max_q -> {2, 2, 3}.
+    assert(m[0] == 2.f && m[1] == 2.f && m[2] == 3.f);
+
+    // Multi-needle resistance to distractor drowning: 192 boilerplate queries each hit chunk 0 once (1 hit/query),
+    // while 8 distinct needle queries each hit their own needle chunk (10..17) 4 times across 2 layers.
+    // Under per-query max, every needle chunk scores 4 > 1 and clears the top-8 cut ahead of the distractor.
+    {
+        const int n_layers = 2, n_q = 200, budget = 2, bpc = 4, n_chunks = 20;
+        std::vector<int32_t> mn((size_t)n_layers * n_q * budget, -1);
+        for (int q = 0; q < 192; ++q) {
+            mn[((size_t)0 * n_q + q) * budget + 0] = 0;          // L0 hits distractor chunk 0 once
+        }
+        for (int k = 0; k < 8; ++k) {
+            const int q = 192 + k;
+            const int base = (10 + k) * bpc;
+            for (int l = 0; l < n_layers; ++l) {
+                mn[((size_t)l * n_q + q) * budget + 0] = base;
+                mn[((size_t)l * n_q + q) * budget + 1] = base + 1;
+            }
+        }
+        auto mv = q4_recall_chunk_votes(mn, n_layers, n_q, budget, bpc, n_chunks);
+        assert(mv[0] == 1.f);
+        for (int k = 0; k < 8; ++k) assert(mv[(size_t)(10 + k)] == 4.f);
+        auto top8 = q4_recall_top(q4_recall_chunk_scores(mv), 8);
+        for (int c : top8) assert(c >= 10 && c < 18);
+    }
 
     // Scores: integer votes, ties broken to the newer chunk, never overturning a vote difference.
     auto s = q4_recall_chunk_scores({3.f, 3.f, 0.f, 0.f, 4.f});

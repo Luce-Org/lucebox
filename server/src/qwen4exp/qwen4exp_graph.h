@@ -153,7 +153,8 @@ bool qwen4exp_recall_picks(ggml_backend_t backend, const Qwen4ExpWeights & w, Qw
 // Score KVFlash chunks with the QSA indexer and log (mode 1) or reselect the pool (mode 2, keeping the
 // pager's score hook in `keep` for the request's decode).
 void qwen4exp_run_indexer_recall(ggml_backend_t backend, const Qwen4ExpWeights & w, Qwen4ExpCache & cache,
-                                 int recall_mode, std::optional<ScopedScoreHook> & keep);
+                                 int recall_mode, std::optional<ScopedScoreHook> & keep,
+                                 int replay_from_pos = -1);
 
 // The cache was created with `mtp` (and a loaded sidecar).
 bool qwen4exp_verify_supported(const Qwen4ExpCache & cache);

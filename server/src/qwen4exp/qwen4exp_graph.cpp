@@ -762,6 +762,9 @@ static ggml_tensor * qsa_pooled_keys(ggml_context * c, ggml_cgraph * gf, const Q
         if (span && span->type != GGML_TYPE_F32) span = ggml_cast(c, span, GGML_TYPE_F32);
         if (t1 > pos0) {
             ggml_tensor * now = ggml_view_2d(c, kraw, idim, t1 - pos0, kraw->nb[1], 0);
+            // Match cached F16 indexer_raw precision so pooled keys are invariant to chunk cuts.
+            if (indexer_raw->type == GGML_TYPE_F16 && now->type != GGML_TYPE_F16)
+                now = ggml_cast(c, ggml_cast(c, now, GGML_TYPE_F16), GGML_TYPE_F32);
             span = span ? ggml_concat(c, span, now, 1) : now;
         }
         fresh = qwen4exp_pool_blocks(c, span, r);
@@ -4852,7 +4855,8 @@ bool qwen4exp_verify_batched_row(const Qwen4ExpBatchedDecodeWorkspace & ws, cons
 
 void qwen4exp_run_indexer_recall(ggml_backend_t backend, const Qwen4ExpWeights & w,
                                  Qwen4ExpCache & cache, int recall_mode,
-                                 std::optional<ScopedScoreHook> & keep) {
+                                 std::optional<ScopedScoreHook> & keep,
+                                 int replay_from_pos) {
     const auto t0 = std::chrono::steady_clock::now();
     KvFlashPager * pager = cache.kvflash.get();
     const int n_pos = cache.cur_pos;
@@ -4898,8 +4902,12 @@ void qwen4exp_run_indexer_recall(ggml_backend_t backend, const Qwen4ExpWeights &
     // prompt chunk so the decode's evictions take prompt chunks first. The hook stays for this request's decode.
     keep.emplace(*pager);
     pager->score_hook = [scores](int c) { return c < (int) scores.size() ? scores[(size_t) c] : 1e6f + (float) c; };
-    // ponytail: the newest chunks (the last turn) are protected by widening reselect's tail to the captured queries' span.
-    const int tail = std::min(4 + (picks.queries + chunk_tokens - 1) / chunk_tokens, pool_chunks / 2);
+    // Protect the newest chunks (the last turn) and, when rewinding for two-pass tail replay, every chunk
+    // that truncate(replay_from_pos, refill=false) will return to free_blocks_ so Pass 2 causes zero evictions.
+    const int query_tail = 4 + (picks.queries + chunk_tokens - 1) / chunk_tokens;
+    const int replay_tail = (replay_from_pos >= 0 && replay_from_pos < n_pos)
+        ? std::max(0, (n_chunks - 1) - (replay_from_pos / chunk_tokens)) : 0;
+    const int tail = std::min(std::max(query_tail, replay_tail), pool_chunks / 2);
     std::vector<uint8_t> was(n_chunks);
     for (int c = 0; c < n_chunks; ++c) was[(size_t) c] = pager->is_resident(c);
     const int events = pager->reselect(tail);

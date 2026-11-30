@@ -882,6 +882,66 @@ static void kvflash(ggml_backend_t backend) {
         std::puts("PASS KVFlash CoW host archive: cold-slot restore past the pool + CoW mutation safety");
     }
 
+    // Two-pass tail rewind residency: reselect protects the replay tail, truncate(tail_pos, refill=false)
+    // returns those tail blocks to free_blocks_ without refilling, and Pass 2 tail replay causes zero evictions
+    // of recalled chunks.
+    {
+        Qwen4ExpCache r;
+        r.max_ctx = 4096;
+        r.ctx = ggml_init({16 * ggml_tensor_overhead(), nullptr, true});
+        auto kv_t = [&]() { return ggml_new_tensor_3d(r.ctx, GGML_TYPE_F16, 8, pool, 2); };
+        r.attn_k = {kv_t(), kv_t()};
+        r.attn_v = {kv_t(), kv_t()};
+        r.ssm_state = {ggml_new_tensor_3d(r.ctx, GGML_TYPE_F32, 4, 4, 2)};
+        r.conv_state = {ggml_new_tensor_2d(r.ctx, GGML_TYPE_F32, 3, 16)};
+        r.buf = ggml_backend_alloc_ctx_tensors(r.ctx, backend);
+        CHECK(r.buf);
+        ggml_backend_buffer_clear(r.buf, 0);
+        r.kvflash = std::make_unique<KvFlashPager>();
+        r.kvflash->set_pinned_host_backing(false);
+        CHECK(r.kvflash->attach(cfg, r.attn_k, r.attn_v));
+
+        // Fill past the 512-tok (8-chunk) pool up to tail_pos=1024 (16 chunks), save point-only tail_snap,
+        // then prefill a 192-tok (3-chunk) tail to 1216 (19 chunks).
+        const int tail_pos = 1024, prompt_end = 1216;
+        for (int p = 0; p < tail_pos; ++p) CHECK(qwen4exp_kvflash_reserve(r, p, 1));
+        r.cur_pos = tail_pos;
+        Qwen4ExpSnapshot tail_snap;
+        CHECK(save_qwen4exp_snapshot(backend, backend, r, tail_snap));
+        CHECK(tail_snap.rows_in_pager);
+        for (int p = tail_pos; p < prompt_end; ++p) CHECK(qwen4exp_kvflash_reserve(r, p, 1));
+        r.cur_pos = prompt_end;
+
+        // Recall picks 4 evicted early chunks (2, 3, 4, 5) while protecting the 3 replay-tail chunks (16, 17, 18).
+        const int ct = r.kvflash->chunk_tokens();
+        const int n_chunks = (prompt_end + ct - 1) / ct;
+        // reselect(tail) protects c > cur_chunk_ - 1 - tail (i.e. tail + 1 trailing chunks).
+        const int replay_tail = (n_chunks - 1) - (tail_pos / ct);
+        CHECK(replay_tail == 2);
+        {
+            ScopedScoreHook hook(*r.kvflash);
+            r.kvflash->score_hook = [](int c) -> float {
+                if (c >= 2 && c <= 5) return 100.f;
+                return 1.f;
+            };
+            r.kvflash->reselect(replay_tail);
+            for (int c = 2; c <= 5; ++c) CHECK(r.kvflash->is_resident(c));
+
+            // Rewind without refilling freed tail slots, then replay [tail_pos..prompt_end): zero evictions!
+            const int64_t evictions_before = r.kvflash->stats().page_outs;
+            CHECK(restore_qwen4exp_snapshot(backend, tail_snap, r, nullptr, false, /*refill_pager=*/false));
+            for (int c = 2; c <= 5; ++c) CHECK(r.kvflash->is_resident(c));
+            for (int p = tail_pos; p < prompt_end; ++p) CHECK(qwen4exp_kvflash_reserve(r, p, 1));
+            r.cur_pos = prompt_end;
+            CHECK(r.kvflash->stats().page_outs == evictions_before);
+            for (int c = 2; c <= 5; ++c) CHECK(r.kvflash->is_resident(c));
+        }
+
+        free_qwen4exp_snapshot(tail_snap);
+        free_qwen4exp_cache(r);
+        std::puts("PASS KVFlash two-pass tail replay residency: zero evictions of recalled chunks");
+    }
+
     // Exercise pinned host backing (cudaMallocHost / cudaFreeHost) + async DMA CoW lifetimes on GPU when present.
 #ifdef KVFLASH_HAS_ASYNC_DMA
     if (ggml_backend_cuda_get_device_count() > 0) {

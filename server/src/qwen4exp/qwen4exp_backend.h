@@ -129,7 +129,7 @@ private:
     void settle_indexer_recall();
     // LUCE_Q4_INDEXER_RECALL after the prompt (see qwen4exp_recall.h): score the chunks with the QSA indexer and log
     // (mode 1) or also reselect the pool by those scores (mode 2, which keeps the hook in `keep` for the request).
-    void run_indexer_recall(std::optional<ScopedScoreHook> & keep);
+    void run_indexer_recall(std::optional<ScopedScoreHook> & keep, int replay_from_pos = -1);
     int kvflash_pool_for(int ctx) const;
     int plan_chunk(Qwen4ExpChunkPlan * plan = nullptr);
     int remote_layers_for(const Qwen4ExpChunkPlan & plan, size_t missing) const;

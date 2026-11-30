@@ -343,7 +343,7 @@ public:
     // pager (pins kept clipped to nothing); P at or beyond the materialized
     // length is a no-op. Valid for any P because full-attention KV at a
     // position does not depend on later tokens.
-    void truncate(int64_t P) {
+    void truncate(int64_t P, bool refill = true) {
         if (!attached()) return;
         if (P < 0) P = 0;
         if (P >= (int64_t)chunks_.size() * cfg_.chunk_tokens) return;
@@ -370,7 +370,7 @@ public:
         epoch_++;
         synchronize_paging();   // zeroing is queued on page_stream_
         if (keep <= n_blocks_) relayout_identity_(keep);
-        else                   refill_after_truncate_();
+        else if (refill)       refill_after_truncate_();
         synchronize_paging();   // recalls are queued on page_stream_
     }
 

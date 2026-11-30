@@ -1043,10 +1043,12 @@ SeqEngine::StepResult Qwen4ExpSeqEngine::step(const StepPlan & plan) {
             RecallState & rs = recall_state_[(size_t)pending.slot];
             Qwen4ExpCache & cache = *caches_[(size_t)pending.slot];
             if (rs.recall && !rs.hook) {
-                qwen4exp_run_indexer_recall(backend_, weights_, cache, recall_.mode, rs.hook);
+                const int replay_from = rs.tail_snap.buf ? rs.tail_pos : -1;
+                qwen4exp_run_indexer_recall(backend_, weights_, cache, recall_.mode, rs.hook, replay_from);
                 if (rs.tail_snap.buf) {
                     if (rs.hook.has_value()) {
-                        const bool restored = restore_qwen4exp_snapshot(backend_, rs.tail_snap, cache);
+                        const bool restored = restore_qwen4exp_snapshot(
+                            backend_, rs.tail_snap, cache, nullptr, false, /*refill_pager=*/false);
                         free_qwen4exp_snapshot(rs.tail_snap);
                         rs.tail_stage = restored ? Q4TailStage::Rewound : Q4TailStage::RewindFailed;
                         if (restored) {

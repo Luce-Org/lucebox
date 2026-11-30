@@ -617,7 +617,8 @@ bool save_qwen4exp_snapshot(ggml_backend_t backend, ggml_backend_t store, const 
 
 bool restore_qwen4exp_snapshot(ggml_backend_t backend, const Qwen4ExpSnapshot & s, Qwen4ExpCache & c,
                                const Qwen4ExpSnapshot * rows_from,
-                               bool skip_live_kv) {
+                               bool skip_live_kv,
+                               bool refill_pager) {
     if (!s.buf || !c.buf || s.cur_pos <= 0 || s.cur_pos > c.max_ctx) return false;
     if (s.rows_in_pager ? !c.kvflash || c.cur_pos < s.cur_pos
                         : s.kvflash_snap ? !c.kvflash
@@ -662,7 +663,7 @@ bool restore_qwen4exp_snapshot(ggml_backend_t backend, const Qwen4ExpSnapshot & 
     // Only a donor's leading rows are copied, so the rows past them are zero as after a whole restore.
     // Pager-held rows: drop the live positions past the snapshot instead; the point state is overwritten below.
     if (s.rows_in_pager) {
-        c.kvflash->truncate(s.cur_pos);
+        c.kvflash->truncate(s.cur_pos, refill_pager);
     } else if (skip_live_kv) {
         auto clear_tail = [](ggml_tensor * t, int64_t from_row) {
             if (!t || from_row < 0 || from_row >= t->ne[1]) return;

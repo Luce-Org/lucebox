@@ -13,24 +13,36 @@
 namespace luce::common {
 
 // Votes per chunk. `ids` is [layer][query][budget] block ids (the indexer's ggml_top_k output, layer-major); block b
-// lies in chunk b / blocks_per_chunk. A chunk's vote is the picks inside it summed over every layer and query.
+// lies in chunk b / blocks_per_chunk. For each query we sum hits across all layers, then take the max across queries:
+// V(c) = max_q sum_l |{b in topK_{l,q} : b < visible_q, floor(b / blocks_per_chunk) == c}|.
+// Per-query max prevents repeated weak hits across long/multi-needle query spans from drowning a single needle's peak.
 // `visible` (n_queries entries, optional) is each query's complete-block count: a pick at or past it is top-k padding
 // of an invisible (-inf) block and does not vote. Ids outside [0, n_chunks * blocks_per_chunk) are dropped.
 inline std::vector<float> q4_recall_chunk_votes(const std::vector<int32_t> & ids, int n_layers, int n_queries, int budget,
                                                 int blocks_per_chunk, int n_chunks,
                                                 const std::vector<int> * visible = nullptr) {
     std::vector<float> votes((size_t) std::max(0, n_chunks), 0.f);
-    if (blocks_per_chunk <= 0 || n_chunks <= 0) return votes;
-    for (int l = 0; l < n_layers; ++l) {
-        for (int q = 0; q < n_queries; ++q) {
+    if (blocks_per_chunk <= 0 || n_chunks <= 0 || n_layers <= 0 || n_queries <= 0 || budget <= 0) return votes;
+    std::vector<float> qv((size_t) n_chunks, 0.f);
+    std::vector<int> touched;
+    touched.reserve((size_t) std::min<int64_t>((int64_t) n_layers * budget, n_chunks));
+    for (int q = 0; q < n_queries; ++q) {
+        const int64_t vis = visible ? (*visible)[(size_t) q] : INT64_MAX;
+        for (int l = 0; l < n_layers; ++l) {
             const size_t row = ((size_t) l * n_queries + q) * budget;
-            const int64_t vis = visible ? (*visible)[(size_t) q] : INT64_MAX;
             for (int i = 0; i < budget && row + i < ids.size(); ++i) {
                 const int64_t b = ids[row + i];
                 if (b < 0 || b >= vis || b / blocks_per_chunk >= n_chunks) continue;
-                votes[(size_t) (b / blocks_per_chunk)] += 1.f;
+                const int c = (int) (b / blocks_per_chunk);
+                if (qv[(size_t) c] == 0.f) touched.push_back(c);
+                qv[(size_t) c] += 1.f;
             }
         }
+        for (int c : touched) {
+            if (qv[(size_t) c] > votes[(size_t) c]) votes[(size_t) c] = qv[(size_t) c];
+            qv[(size_t) c] = 0.f;
+        }
+        touched.clear();
     }
     return votes;
 }
