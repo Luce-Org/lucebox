@@ -63,6 +63,7 @@
 #include <functional>
 #include <climits>
 #include <limits>
+#include <memory>
 #include <string>
 #include <vector>
 
@@ -106,6 +107,94 @@ struct KvFlashStats {
     int64_t moved_bytes = 0;  // cumulative D2H+H2D traffic
     int64_t d2h_skipped = 0;  // page-outs whose D2H was skipped: host copy already equal to the block
     int64_t fence_points = 0; // block hand-outs that fenced the page stream (a host wait each on HIP when work is queued)
+};
+
+// Refcounted host backing buffer for one KVFlash chunk. Shared copy-on-write
+// between a live KvFlashPager and any captured KvFlashCowSnapshot so evicted
+// chunks cost zero duplicate RAM or memcpy across concurrent prefix checkpoints.
+struct KvFlashHostChunk {
+    uint8_t * data   = nullptr;
+    size_t    size   = 0;
+    bool      pinned = false;
+
+    KvFlashHostChunk() = default;
+    KvFlashHostChunk(const KvFlashHostChunk &) = delete;
+    KvFlashHostChunk & operator=(const KvFlashHostChunk &) = delete;
+    ~KvFlashHostChunk() {
+        if (!data) return;
+#ifdef KVFLASH_HAS_ASYNC_DMA
+        if (pinned) {
+            const cudaError_t err = cudaFreeHost(data);
+            if (err != cudaSuccess) {
+                std::fprintf(stderr, "[kvflash] cudaFreeHost failed: %s\n",
+                             cudaGetErrorString(err));
+            }
+            return;
+        }
+#endif
+        std::free(data);
+    }
+
+    static std::shared_ptr<KvFlashHostChunk> alloc(size_t bytes, bool want_pinned) {
+        auto buf = std::make_shared<KvFlashHostChunk>();
+        if (bytes == 0) return buf;
+#ifdef KVFLASH_HAS_ASYNC_DMA
+        if (want_pinned) {
+            void * p = nullptr;
+            const cudaError_t err = cudaMallocHost(&p, bytes);
+            if (err != cudaSuccess) {
+                std::fprintf(stderr, "[kvflash] cudaMallocHost failed: %s\n",
+                             cudaGetErrorString(err));
+                return nullptr;
+            }
+            buf->data   = static_cast<uint8_t *>(p);
+            buf->size   = bytes;
+            buf->pinned = true;
+            return buf;
+        }
+#else
+        (void)want_pinned;
+#endif
+        void * p = std::malloc(bytes);
+        if (!p) return nullptr;
+        buf->data   = static_cast<uint8_t *>(p);
+        buf->size   = bytes;
+        buf->pinned = false;
+        return buf;
+    }
+};
+
+// Copy-on-write host snapshot of a KvFlashPager's full chunk archive and exact
+// pool layout (analogous to a KVFLASH3 blob without duplicating host chunks).
+struct KvFlashCowSnapshot {
+    struct ChunkEntry {
+        std::shared_ptr<KvFlashHostChunk> host;
+        int32_t  block        = -1;
+        uint64_t lru_rank     = 0;
+        float    score        = -std::numeric_limits<float>::infinity();
+        bool     materialized = false;
+    };
+
+    int      chunk_tokens = 0;
+    int      n_head_kv    = 0;
+    size_t   k_seg_bytes  = 0;
+    size_t   v_seg_bytes  = 0;
+    size_t   chunk_bytes  = 0;
+    uint32_t k_type       = 0;
+    uint32_t v_type       = 0;
+    int      n_blocks     = 0;
+    uint64_t clock        = 0;
+    std::vector<ChunkEntry> chunks;
+    std::vector<int32_t>    free_blocks;
+
+    bool valid() const { return chunk_tokens > 0 && n_blocks > 0; }
+    size_t host_bytes() const {
+        size_t total = 0;
+        for (const auto & c : chunks) {
+            if (c.host) total += c.host->size;
+        }
+        return total;
+    }
 };
 
 class KvFlashPager {
@@ -565,13 +654,8 @@ public:
     bool page_out_(int c, bool lazy_zero) {
         if (c >= (int)chunks_.size() || chunks_[c].block < 0 || is_pinned(c)) return false;
         ChunkState & st = chunks_[c];
-        if (has_tensor_storage() && !st.on_host) {
-#ifdef KVFLASH_HAS_ASYNC_DMA
-            if (!alloc_host_buffer_(st)) return false;
-#else
-            st.host_data.resize(chunk_bytes_);
-#endif
-            stats_.host_bytes += (int64_t)chunk_bytes_;
+        if (has_tensor_storage() && (!st.on_host || st.dirty)) {
+            if (!ensure_writable_host_buffer_(st, /*copy_existing=*/false)) return false;
         }
         // A chunk recalled from host and not written since holds the bytes its host
         // copy already has (every row write goes through slot_for(), which sets dirty).
@@ -773,15 +857,11 @@ public:
     const uint8_t * host_k_seg(int c, int layer, int head) const {
         if (!has_tensor_storage() || c < 0 || c >= (int)chunks_.size()) return nullptr;
         const ChunkState & st = chunks_[(size_t)c];
-        if (st.block >= 0 || !st.on_host) return nullptr;
+        if (st.block >= 0 || !st.on_host || !st.host) return nullptr;
         if (layer < 0 || layer >= (int)attn_k_.size() || head < 0 || head >= n_head_kv_) return nullptr;
         const size_t off = (size_t)layer * n_head_kv_ * (k_seg_bytes_ + v_seg_bytes_) +
                            (size_t)head * k_seg_bytes_;
-#ifdef KVFLASH_HAS_ASYNC_DMA
-        return (const uint8_t *)st.host_data + off;
-#else
-        return st.host_data.data() + off;
-#endif
+        return st.host->data + off;
     }
 
     // Identity of chunk c's rows: a new value whenever they may have changed (a row write, a truncate through the
@@ -1048,12 +1128,8 @@ public:
                     }
                 }
             }
-        } else if (st.block < 0 && st.on_host && has_tensor_storage()) {
-#ifdef KVFLASH_HAS_ASYNC_DMA
-            std::memcpy(dst, st.host_data, chunk_bytes_);
-#else
-            std::memcpy(dst, st.host_data.data(), chunk_bytes_);
-#endif
+        } else if (st.block < 0 && st.on_host && st.host && has_tensor_storage()) {
+            std::memcpy(dst, st.host->data, chunk_bytes_);
         }
     }
     // nc x 8 bytes: u8 was_resident, u8 materialized, 2 pad, f32 score.
@@ -1156,15 +1232,11 @@ public:
             const bool materialized = lp[c * kLedgerEntry + 1] != 0;
             if (has_tensor_storage() && materialized) {
                 const uint8_t * src = kv + c * chunk_bytes_;
-#ifdef KVFLASH_HAS_ASYNC_DMA
                 if (!alloc_host_buffer_(st)) {
                     reset();   // frees the host buffers allocated so far
                     return false;
                 }
-                std::memcpy(st.host_data, src, chunk_bytes_);
-#else
-                st.host_data.assign(src, src + chunk_bytes_);
-#endif
+                std::memcpy(st.host->data, src, chunk_bytes_);
                 stats_.host_bytes += (int64_t)chunk_bytes_;
             }
             st.on_host = materialized;   // a hole stays a hole, not recallable zero KV
@@ -1199,6 +1271,138 @@ public:
         }
         if (nc > 0 && cur_chunk_ < (int)nc - 1) cur_chunk_ = (int)nc - 1;
         if (has_pending_page_in_) synchronize_paging();   // async recalls settle
+        return true;
+    }
+
+    // Export a copy-on-write host snapshot of chunks [0, max_chunks) plus exact
+    // pool layout. Evicted clean chunks share their KvFlashHostChunk with zero
+    // copies; resident dirty chunks stream asynchronously D2H with one sync and
+    // stay clean on host so subsequent evictions skip D2H.
+    KvFlashCowSnapshot export_cow_snapshot(int max_chunks = -1) {
+        KvFlashCowSnapshot snap;
+        if (!attached()) return snap;
+        synchronize_page_stream_();
+        const int nc = serialized_chunks_(max_chunks);
+        if (has_tensor_storage()) {
+            bool queued = false;
+            for (int c = 0; c < nc; ++c) {
+                ChunkState & st = chunks_[(size_t)c];
+                if (st.block >= 0 && (st.dirty || !st.on_host || !st.host)) {
+                    if (!ensure_writable_host_buffer_(st, /*copy_existing=*/false)) {
+                        if (queued) synchronize_page_stream_();
+                        return KvFlashCowSnapshot{};
+                    }
+                    copy_chunk(c, st.block, /*to_host=*/true);
+                    st.on_host = true;
+                    st.dirty   = false;
+                    stats_.moved_bytes += chunk_bytes_;
+                    queued = true;
+                }
+            }
+            if (queued) synchronize_page_stream_();
+        }
+        std::vector<int32_t> free_list(free_blocks_.begin(), free_blocks_.end());
+        for (const auto & pf : pending_free_) free_list.insert(free_list.begin(), pf.first);
+        for (int c = (int)chunks_.size() - 1; c >= nc; --c) {
+            if (chunks_[(size_t)c].block >= 0) free_list.insert(free_list.begin(), chunks_[(size_t)c].block);
+        }
+        std::vector<uint64_t> stamps;
+        for (int c = 0; c < nc; ++c) {
+            if (chunks_[(size_t)c].block >= 0) stamps.push_back(chunks_[(size_t)c].last_use);
+        }
+        std::sort(stamps.begin(), stamps.end());
+        stamps.erase(std::unique(stamps.begin(), stamps.end()), stamps.end());
+        auto rank_of = [&](uint64_t u) {
+            return (uint64_t)(std::lower_bound(stamps.begin(), stamps.end(), u) - stamps.begin()) + 1;
+        };
+        snap.chunk_tokens = cfg_.chunk_tokens;
+        snap.n_head_kv    = n_head_kv_;
+        snap.k_seg_bytes  = k_seg_bytes_;
+        snap.v_seg_bytes  = v_seg_bytes_;
+        snap.chunk_bytes  = chunk_bytes_;
+        snap.k_type       = live_k_type_();
+        snap.v_type       = live_v_type_();
+        snap.n_blocks     = n_blocks_;
+        snap.clock        = stamps.size();
+        snap.free_blocks  = std::move(free_list);
+        snap.chunks.resize((size_t)nc);
+        for (int c = 0; c < nc; ++c) {
+            const ChunkState & st = chunks_[(size_t)c];
+            auto & out = snap.chunks[(size_t)c];
+            out.host         = st.host;
+            out.block        = st.block;
+            out.lru_rank     = st.block >= 0 ? rank_of(st.last_use) : 0;
+            out.score        = st.score;
+            out.materialized = (st.block >= 0 || st.on_host);
+        }
+        return snap;
+    }
+
+    // Restore a copy-on-write snapshot into this pager (bit-exact pool layout).
+    // Evicted chunks re-attach their shared_ptr with zero memcpy; resident
+    // chunks stream asynchronously H2D into their saved blocks with one sync.
+    bool import_cow_snapshot(const KvFlashCowSnapshot & snap) {
+        if (!attached() || !snap.valid()) return false;
+        if (snap.chunk_tokens != cfg_.chunk_tokens || snap.n_head_kv != n_head_kv_ ||
+            snap.k_seg_bytes != k_seg_bytes_ || snap.v_seg_bytes != v_seg_bytes_ ||
+            snap.chunk_bytes != chunk_bytes_ || snap.k_type != live_k_type_() ||
+            snap.v_type != live_v_type_() || snap.n_blocks != n_blocks_) {
+            return false;
+        }
+        const size_t nc = snap.chunks.size();
+        std::vector<uint8_t> used((size_t)n_blocks_, 0);
+        auto take = [&](int32_t b) {
+            if (b < 0 || b >= n_blocks_ || used[(size_t)b]) return false;
+            used[(size_t)b] = 1;
+            return true;
+        };
+        size_t n_resident = 0;
+        for (size_t c = 0; c < nc; ++c) {
+            const auto & e = snap.chunks[c];
+            if (e.block >= 0) {
+                if (!e.materialized || !take(e.block)) return false;
+                ++n_resident;
+            }
+            if (has_tensor_storage() && e.materialized && (!e.host || e.host->size != chunk_bytes_)) {
+                return false;
+            }
+        }
+        if (n_resident + snap.free_blocks.size() != (size_t)n_blocks_) return false;
+        for (int32_t b : snap.free_blocks) {
+            if (!take(b)) return false;
+        }
+
+        reset();
+        chunks_.resize(nc);
+        free_blocks_ = snap.free_blocks;
+        for (size_t c = 0; c < nc; ++c) {
+            const auto & e = snap.chunks[c];
+            ChunkState & st = chunks_[c];
+            if (has_tensor_storage() && e.materialized) {
+                st.host = e.host;
+                stats_.host_bytes += (int64_t)chunk_bytes_;
+            }
+            st.on_host  = e.materialized;
+            st.dirty    = false;
+            st.ver      = ++ver_seq_;
+            st.score    = e.score;
+            st.last_use = e.lru_rank;
+            if (e.block >= 0) {
+                st.block = e.block;
+                if (st.on_host && has_tensor_storage()) {
+                    copy_chunk((int)c, e.block, /*to_host=*/false);
+                    stats_.page_ins++;
+                    stats_.moved_bytes += chunk_bytes_;
+#ifdef KVFLASH_HAS_ASYNC_DMA
+                    has_pending_page_in_ = true;
+#endif
+                }
+            }
+        }
+        clock_ = snap.clock;
+        epoch_++;
+        if (nc > 0 && cur_chunk_ < (int)nc - 1) cur_chunk_ = (int)nc - 1;
+        if (has_pending_page_in_) synchronize_paging();
         return true;
     }
 
@@ -1237,12 +1441,7 @@ private:
         uint64_t last_use = 0;
         uint64_t ver      = 0;        // chunk_version()
         float    score    = -std::numeric_limits<float>::infinity();  // QK ledger
-#ifdef KVFLASH_HAS_ASYNC_DMA
-        void *   host_data = nullptr; // pinned (cudaMallocHost) unless host_pinned is false
-        bool     host_pinned = true;  // how host_data was allocated, so it is freed the same way
-#else
-        std::vector<uint8_t> host_data;
-#endif
+        std::shared_ptr<KvFlashHostChunk> host; // refcounted host backing (pinned when pinned_host_ && async DMA)
     };
 
     bool ensure_free_block() {
@@ -1252,35 +1451,33 @@ private:
         return !v.empty() && page_out_(v[0], /*lazy_zero=*/true) && !free_blocks_.empty();
     }
 
-#ifdef KVFLASH_HAS_ASYNC_DMA
     bool alloc_host_buffer_(ChunkState & st) {
-        if (pinned_host_) {
-            const cudaError_t err = cudaMallocHost(&st.host_data, chunk_bytes_);
-            if (err != cudaSuccess) {
-                std::fprintf(stderr, "[kvflash] cudaMallocHost failed: %s\n",
-                             cudaGetErrorString(err));
-                st.host_data = nullptr;
-                return false;
-            }
-        } else if (!(st.host_data = std::malloc(chunk_bytes_))) {
-            return false;
+        auto buf = KvFlashHostChunk::alloc(chunk_bytes_, pinned_host_);
+        if (!buf) return false;
+        st.host = std::move(buf);
+        return true;
+    }
+    bool ensure_writable_host_buffer_(ChunkState & st, bool copy_existing) {
+        if (!st.host) {
+            if (!alloc_host_buffer_(st)) return false;
+            stats_.host_bytes += (int64_t)chunk_bytes_;
+            return true;
         }
-        st.host_pinned = pinned_host_;
+        if (st.host.use_count() > 1) {
+            auto fresh = KvFlashHostChunk::alloc(chunk_bytes_, pinned_host_);
+            if (!fresh) return false;
+            if (copy_existing && fresh->data && st.host->data) {
+                std::memcpy(fresh->data, st.host->data, chunk_bytes_);
+            }
+            st.host = std::move(fresh);
+        }
         return true;
     }
     void free_host_buffer_(ChunkState & st) {
-        if (!st.host_data) return;
-        if (!st.host_pinned) {
-            std::free(st.host_data);
-        } else {
-            const cudaError_t err = cudaFreeHost(st.host_data);
-            if (err != cudaSuccess) {
-                std::fprintf(stderr, "[kvflash] cudaFreeHost failed: %s\n",
-                             cudaGetErrorString(err));
-            }
-        }
-        st.host_data = nullptr;
+        st.host.reset();
     }
+
+#ifdef KVFLASH_HAS_ASYNC_DMA
 
     // True when the tensor lives in host memory (CPU backend / partial offload):
     // cudaMemcpyAsync/cudaMemsetAsync on such pointers are invalid.
@@ -1297,11 +1494,7 @@ private:
     // alloc_span(), so host_data is coherent before any H2D read starts.
     void copy_chunk(int c, int block, bool to_host) {
         ChunkState & st = chunks_[c];
-#ifdef KVFLASH_HAS_ASYNC_DMA
-        copy_block_(block, (uint8_t *)st.host_data, to_host);
-#else
-        copy_block_(block, st.host_data.data(), to_host);
-#endif
+        copy_block_(block, st.host ? st.host->data : nullptr, to_host);
     }
 
     // One pool block <-> a chunk_bytes_ host buffer (same layout as a chunk's
@@ -1444,11 +1637,7 @@ private:
 
     // Free one chunk's host backing store.
     void release_host_(ChunkState & st) {
-#ifdef KVFLASH_HAS_ASYNC_DMA
         free_host_buffer_(st);
-#else
-        std::vector<uint8_t>().swap(st.host_data);
-#endif
         st.on_host = false;
     }
 
@@ -1459,6 +1648,9 @@ private:
         if (!has_tensor_storage()) return;
         ChunkState & st = chunks_[(size_t)c];
         st.ver = ++ver_seq_;
+        if (st.block < 0 && st.on_host) {
+            if (!ensure_writable_host_buffer_(st, /*copy_existing=*/true)) return;
+        }
         size_t host_off = 0;
         for (size_t l = 0; l < attn_k_.size(); l++) {
             for (int kv = 0; kv < 2; kv++) {
@@ -1477,12 +1669,8 @@ private:
 #else
                         ggml_backend_tensor_set(t, zero_buf_.data(), off, n);
 #endif
-                    } else if (st.on_host) {
-#ifdef KVFLASH_HAS_ASYNC_DMA
-                        std::memset((uint8_t *)st.host_data + host_off + (size_t)row0 * row, 0, n);
-#else
-                        std::memset(st.host_data.data() + host_off + (size_t)row0 * row, 0, n);
-#endif
+                    } else if (st.on_host && st.host) {
+                        std::memset(st.host->data + host_off + (size_t)row0 * row, 0, n);
                     }
                     host_off += seg;
                 }

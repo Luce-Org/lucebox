@@ -111,6 +111,7 @@ public:
     void reinstate_device_state(int prefill_granule) { prefill_granule_ = std::max(prefill_granule, 1); }
 
 private:
+    friend struct Qwen4ExpPrefixTest;
     AdmitResult admit_cold(uint64_t request_id, const std::vector<int32_t> & prompt,
                            const SamplerCfg & sampler);
     // `rows`: the deeper checkpoint a state-only `checkpoint` takes its rows from.

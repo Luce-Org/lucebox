@@ -1,5 +1,6 @@
 // No arguments: CPU checks. MODEL [VERIFY_WIDTH [CHUNK [CTX]]]: GPU lifecycle.
 #include "qwen4exp/qwen4exp_backend.h"
+#include "qwen4exp/qwen4exp_seq_engine.h"
 #include "qwen4exp/qwen4exp_chunk.h"
 #include "qwen4exp/qwen4exp_graph.h"
 #include "common/snapshot_backend.h"
@@ -222,6 +223,108 @@ struct Qwen4ExpPrefixTest {
 
     // Past a KVFlash pool a snapshot holds its point state alone (its rows stay in the pager): the allowance charges
     // that, not the pool's rows.
+    static void seq_kvflash_host_cache(ggml_backend_t backend) {
+        constexpr int pool = 512;
+        constexpr int ctx_len = 4096;
+        constexpr int snap_pos = 2300;
+        KvFlashConfig cfg;
+        cfg.pool_tokens = pool;
+
+        auto make_cache = [&](Qwen4ExpCache & dst) {
+            dst.max_ctx = ctx_len;
+            dst.ctx = ggml_init({24 * ggml_tensor_overhead(), nullptr, true});
+            auto kv_t = [&]() { return ggml_new_tensor_3d(dst.ctx, GGML_TYPE_F16, 8, pool, 2); };
+            auto ir_t = [&]() { return ggml_new_tensor_2d(dst.ctx, GGML_TYPE_F16, 16, ctx_len); };
+            auto ik_t = [&]() { return ggml_new_tensor_2d(dst.ctx, GGML_TYPE_F32, 16, ctx_len / 4 + 1); };
+            dst.attn_k = {kv_t(), kv_t()};
+            dst.attn_v = {kv_t(), kv_t()};
+            dst.indexer_raw = {ir_t(), ir_t()};
+            dst.indexer_k = {ik_t(), ik_t()};
+            dst.ssm_state = {ggml_new_tensor_3d(dst.ctx, GGML_TYPE_F32, 4, 4, 2)};
+            dst.conv_state = {ggml_new_tensor_2d(dst.ctx, GGML_TYPE_F32, 3, 16)};
+            dst.buf = ggml_backend_alloc_ctx_tensors(dst.ctx, backend);
+            CHECK(dst.buf);
+            ggml_backend_buffer_clear(dst.buf, 0);
+            dst.kvflash = std::make_unique<KvFlashPager>();
+            dst.kvflash->set_pinned_host_backing(false);
+            CHECK(dst.kvflash->attach(cfg, dst.attn_k, dst.attn_v));
+        };
+
+        Qwen4ExpWeights w;
+        w.n_vocab = 256;
+        w.ple_ngram_size = 1;
+        Qwen4ExpCache c0, c1;
+        make_cache(c0);
+        make_cache(c1);
+
+        std::vector<Qwen4ExpSnapshot> snaps(Qwen4ExpSeqEngine::kPrefixCheckpoints);
+        std::vector<Qwen4ExpSnapshot> disp(Qwen4ExpSeqEngine::kPrefixCheckpoints);
+        Qwen4ExpSeqEngine engine(backend, w, {&c0, &c1}, ctx_len, 512, size_t(64) << 20);
+        engine.use_backend_snapshots(snaps.data(), disp.data());
+
+        // Past-the-pool estimate includes the CoW KVFlash archive bytes.
+        const size_t est_pool = engine.estimate_prefix_store_bytes(pool);
+        const size_t est_deep = engine.estimate_prefix_store_bytes(snap_pos);
+        CHECK(est_deep > est_pool);
+
+        // Admit a 2400-token prompt into slot 0, advance past the 512-token pool, and capture at 2300.
+        std::vector<int32_t> prompt1(2400);
+        for (size_t i = 0; i < prompt1.size(); ++i) prompt1[i] = (int32_t)((i * 7 + 3) % 251);
+        SamplerCfg sampler;
+        const auto adm1 = engine.admit(1, prompt1, sampler);
+        CHECK(adm1.status == SeqEngine::AdmitResult::Status::admitted && adm1.slot == 0);
+        for (int p = 0; p < 300; ++p) CHECK(qwen4exp_kvflash_reserve(c0, p, 1));
+        for (auto * t : c0.attn_k) ggml_backend_tensor_memset(t, 0x3a, 0, ggml_nbytes(t));
+        for (int p = 300; p < snap_pos; ++p) CHECK(qwen4exp_kvflash_reserve(c0, p, 1));
+        c0.cur_pos = snap_pos;
+        c0.indexer_blocks = snap_pos / 4;
+        for (auto * t : c0.indexer_raw) ggml_backend_tensor_memset(t, 0x2b, 0, (size_t)snap_pos * t->nb[1]);
+        ggml_backend_tensor_memset(c0.ssm_state[0], 0x5c, 0, ggml_nbytes(c0.ssm_state[0]));
+        CHECK(engine.slots_.seed_restored_prefix(0, snap_pos).ok);
+        CHECK(qwen4exp_snapshot_rows_in_pager(c0));
+
+        PrefixCaptureTicket ticket;
+        ticket.id = 1;
+        ticket.checkpoint = {1, snap_pos};
+        const auto ev = engine.capture_prefix(0, ticket);
+        CHECK(ev.status == PrefixStoreEvent::Status::saved);
+        CHECK(ev.bytes == qwen4exp_snapshot_resident_bytes(snaps[0]));
+        CHECK(!snaps[0].rows_in_pager && snaps[0].kvflash_snap && snaps[0].kvflash_snap->valid());
+        const auto expected_slot_pos = c0.kvflash_slot_pos;
+        const auto expected_ssm = bytes(c0.ssm_state[0]);
+        const auto expected_iraw = bytes(c0.indexer_raw[0]);
+
+        // Keep slot 0 active so admission #2 MUST land on cold slot 1, proving cross-slot cold restore past the pool.
+        std::vector<int32_t> prompt2 = prompt1;
+        prompt2.push_back(42);
+        PrefixStorePlan plan;
+        plan.restore = {1, snap_pos};
+        const auto adm2 = engine.admit_with_prefix(2, prompt2, sampler, plan);
+        CHECK(adm2.status == SeqEngine::AdmitResult::Status::admitted && adm2.slot == 1);
+        CHECK(adm2.prefix_store.restored.id == 1 && adm2.prefix_store.restored.tokens == snap_pos);
+        CHECK(c1.cur_pos == snap_pos && c1.indexer_blocks == snap_pos / 4);
+        CHECK(c1.kvflash_slot_pos == expected_slot_pos);
+        CHECK(bytes(c1.ssm_state[0]) == expected_ssm);
+        CHECK(bytes(c1.indexer_raw[0]) == expected_iraw);
+
+        // Allowance exhaustion refuses capture without overwriting existing checkpoints.
+        engine.prefix_allowance_ = ev.bytes;
+        PrefixCaptureTicket ticket2;
+        ticket2.id = 2;
+        ticket2.checkpoint = {2, snap_pos};
+        const auto ev_oom = engine.capture_prefix(0, ticket2);
+        CHECK(ev_oom.status == PrefixStoreEvent::Status::failed);
+        CHECK(snaps[0].buf != nullptr && snaps[1].buf == nullptr);
+
+        engine.retire(1);
+        engine.retire(0);
+        for (auto & s : snaps) free_qwen4exp_snapshot(s);
+        for (auto & s : disp) free_qwen4exp_snapshot(s);
+        free_qwen4exp_cache(c1);
+        free_qwen4exp_cache(c0);
+        std::puts("PASS Qwen4ExpSeqEngine KVFlash host cache: capture_prefix + cold cross-slot restore past pool + budget");
+    }
+
     static void pager_budget() {
         constexpr int pool = 512;
         Qwen4ExpBackend b({});
@@ -682,6 +785,178 @@ static void kvflash(ggml_backend_t backend) {
     CHECK(c.cur_pos == 300 && c.kvflash->is_identity() && c.kvflash->stats().host_bytes == 0);
     for (int p = 0; p < 300; ++p) CHECK(qwen4exp_kv_row(c, p) == p);
     for (auto [live, copy] : s.strips) CHECK(bytes(live) == bytes(copy));
+    // Self-contained CoW KVFlash snapshot past the pool: captures pager chunks + non-KV strips and restores into a
+    // brand-new cold cache bit-exact, surviving mutation and reset of the source cache via copy-on-write.
+    {
+        auto make_cache = [&](Qwen4ExpCache & dst) {
+            dst.max_ctx = 4096;
+            dst.ctx = ggml_init({24 * ggml_tensor_overhead(), nullptr, true});
+            auto kv_t = [&]() { return ggml_new_tensor_3d(dst.ctx, GGML_TYPE_F16, 8, pool, 2); };
+            auto ir_t = [&]() { return ggml_new_tensor_2d(dst.ctx, GGML_TYPE_F16, 16, dst.max_ctx); };
+            auto ik_t = [&]() { return ggml_new_tensor_2d(dst.ctx, GGML_TYPE_F32, 16, dst.max_ctx / 4 + 1); };
+            dst.attn_k = {kv_t(), kv_t()};
+            dst.attn_v = {kv_t(), kv_t()};
+            dst.indexer_raw = {ir_t(), ir_t()};
+            dst.indexer_k = {ik_t(), ik_t()};
+            dst.ssm_state = {ggml_new_tensor_3d(dst.ctx, GGML_TYPE_F32, 4, 4, 2)};
+            dst.conv_state = {ggml_new_tensor_2d(dst.ctx, GGML_TYPE_F32, 3, 16)};
+            dst.buf = ggml_backend_alloc_ctx_tensors(dst.ctx, backend);
+            CHECK(dst.buf);
+            ggml_backend_buffer_clear(dst.buf, 0);
+            dst.kvflash = std::make_unique<KvFlashPager>();
+            dst.kvflash->set_pinned_host_backing(false);
+            CHECK(dst.kvflash->attach(cfg, dst.attn_k, dst.attn_v));
+        };
+        Qwen4ExpCache c1, c2;
+        make_cache(c1);
+        make_cache(c2);
+
+        for (int p = 0; p < 300; ++p) CHECK(qwen4exp_kvflash_reserve(c1, p, 1));
+        for (auto * t : c1.attn_k) ggml_backend_tensor_memset(t, 0x4a, 0, ggml_nbytes(t));
+        for (auto * t : c1.attn_v) ggml_backend_tensor_memset(t, 0x5b, 0, ggml_nbytes(t));
+        for (int p = 300; p < 2300; ++p) CHECK(qwen4exp_kvflash_reserve(c1, p, 1));
+        c1.cur_pos = 2300;
+        c1.indexer_blocks = 2300 / 4;
+        CHECK(qwen4exp_snapshot_rows_in_pager(c1));
+        CHECK(c1.kvflash->stats().page_outs > 0);
+        // Stamp deterministic distinct bytes into resident KV, indexer_raw, indexer_k, and recurrent state.
+        for (auto * t : c1.attn_k) ggml_backend_tensor_memset(t, 0x4e, 0, ggml_nbytes(t));
+        for (auto * t : c1.attn_v) ggml_backend_tensor_memset(t, 0x5f, 0, ggml_nbytes(t));
+        for (auto * t : c1.indexer_raw) ggml_backend_tensor_memset(t, 0x2c, 0, (size_t)2300 * t->nb[1]);
+        for (auto * t : c1.indexer_k) ggml_backend_tensor_memset(t, 0x3d, 0, (size_t)c1.indexer_blocks * t->nb[1]);
+        ggml_backend_tensor_memset(c1.ssm_state[0], 0x6e, 0, ggml_nbytes(c1.ssm_state[0]));
+        ggml_backend_tensor_memset(c1.conv_state[0], 0x7f, 0, ggml_nbytes(c1.conv_state[0]));
+
+        const std::vector<int32_t> expected_slot_pos = c1.kvflash_slot_pos;
+        const auto expected_k = bytes(c1.attn_k[0]);
+        const auto expected_v = bytes(c1.attn_v[0]);
+        const auto expected_iraw = bytes(c1.indexer_raw[0]);
+        const auto expected_ik = bytes(c1.indexer_k[0]);
+        const auto expected_ssm = bytes(c1.ssm_state[0]);
+        const auto expected_conv = bytes(c1.conv_state[0]);
+        // Pick an evicted chunk and verify CoW shares its host buffer (use_count > 1) and preserves its bytes.
+        int evicted_chunk = -1;
+        for (int ch = 1; ch < c1.kvflash->n_chunks(); ++ch) {
+            if (!c1.kvflash->is_resident(ch) && c1.kvflash->host_k_seg(ch, 0, 0)) {
+                evicted_chunk = ch;
+                break;
+            }
+        }
+        CHECK(evicted_chunk >= 0);
+        const std::vector<uint8_t> expected_evicted(
+            c1.kvflash->host_k_seg(evicted_chunk, 0, 0),
+            c1.kvflash->host_k_seg(evicted_chunk, 0, 0) + c1.kvflash->k_seg_bytes());
+
+        Qwen4ExpSnapshot cold_snap;
+        CHECK(save_qwen4exp_snapshot(backend, backend, c1, cold_snap, nullptr, /*capture_pager=*/true));
+        CHECK(!cold_snap.rows_in_pager && cold_snap.kvflash_snap && cold_snap.kvflash_snap->valid());
+        CHECK(cold_snap.kvflash_snap->chunks[(size_t)evicted_chunk].host.use_count() > 1);
+        CHECK(qwen4exp_snapshot_resident_bytes(cold_snap) <=
+              qwen4exp_snapshot_bytes(backend, c1, 2300, nullptr, true, /*include_pager=*/true));
+        CHECK(export_qwen4exp_snapshot("layout", cold_snap).empty());
+        CHECK(!drop_qwen4exp_snapshot_rows(c1, cold_snap));
+
+        // Mutate (partial truncate through evicted chunk) and reset source cache c1: CoW must protect cold_snap.
+        c1.kvflash->truncate(evicted_chunk * c1.kvflash->chunk_tokens() + 1);
+        reset_qwen4exp_state(backend, c1);
+        CHECK(c1.cur_pos == 0);
+
+        // Restore into completely cold c2 and verify bit-exact parity.
+        CHECK(restore_qwen4exp_snapshot(backend, cold_snap, c2));
+        CHECK(c2.cur_pos == 2300 && c2.indexer_blocks == 2300 / 4);
+        CHECK(c2.kvflash_slot_pos == expected_slot_pos);
+        CHECK(bytes(c2.attn_k[0]) == expected_k);
+        CHECK(bytes(c2.attn_v[0]) == expected_v);
+        CHECK(bytes(c2.indexer_raw[0]) == expected_iraw);
+        CHECK(bytes(c2.indexer_k[0]) == expected_ik);
+        CHECK(bytes(c2.ssm_state[0]) == expected_ssm);
+        CHECK(bytes(c2.conv_state[0]) == expected_conv);
+        CHECK(!c2.kvflash->is_resident(evicted_chunk));
+        const uint8_t * c2_evicted = c2.kvflash->host_k_seg(evicted_chunk, 0, 0);
+        CHECK(c2_evicted != nullptr);
+        CHECK(std::memcmp(c2_evicted, expected_evicted.data(), expected_evicted.size()) == 0);
+
+        free_qwen4exp_snapshot(cold_snap);
+        free_qwen4exp_cache(c2);
+        free_qwen4exp_cache(c1);
+        std::puts("PASS KVFlash CoW host archive: cold-slot restore past the pool + CoW mutation safety");
+    }
+
+    // Exercise pinned host backing (cudaMallocHost / cudaFreeHost) + async DMA CoW lifetimes on GPU when present.
+#ifdef KVFLASH_HAS_ASYNC_DMA
+    if (ggml_backend_cuda_get_device_count() > 0) {
+        ggml_backend_t gpu = ggml_backend_cuda_init(0);
+        CHECK(gpu);
+        ggml_backend_t host_store = create_snapshot_backend(gpu);
+        CHECK(host_store);
+        auto make_gpu_cache = [&](Qwen4ExpCache & dst) {
+            dst.max_ctx = 4096;
+            dst.ctx = ggml_init({24 * ggml_tensor_overhead(), nullptr, true});
+            auto kv_t = [&]() { return ggml_new_tensor_3d(dst.ctx, GGML_TYPE_F16, 8, pool, 2); };
+            auto ir_t = [&]() { return ggml_new_tensor_2d(dst.ctx, GGML_TYPE_F16, 16, dst.max_ctx); };
+            auto ik_t = [&]() { return ggml_new_tensor_2d(dst.ctx, GGML_TYPE_F32, 16, dst.max_ctx / 4 + 1); };
+            dst.attn_k = {kv_t(), kv_t()};
+            dst.attn_v = {kv_t(), kv_t()};
+            dst.indexer_raw = {ir_t(), ir_t()};
+            dst.indexer_k = {ik_t(), ik_t()};
+            dst.ssm_state = {ggml_new_tensor_3d(dst.ctx, GGML_TYPE_F32, 4, 4, 2)};
+            dst.conv_state = {ggml_new_tensor_2d(dst.ctx, GGML_TYPE_F32, 3, 16)};
+            dst.buf = ggml_backend_alloc_ctx_tensors(dst.ctx, gpu);
+            CHECK(dst.buf);
+            ggml_backend_buffer_clear(dst.buf, 0);
+            dst.kvflash = std::make_unique<KvFlashPager>();
+            dst.kvflash->set_pinned_host_backing(true);
+            CHECK(dst.kvflash->attach(cfg, dst.attn_k, dst.attn_v));
+        };
+        Qwen4ExpCache g1, g2;
+        make_gpu_cache(g1);
+        make_gpu_cache(g2);
+        for (int p = 0; p < 300; ++p) CHECK(qwen4exp_kvflash_reserve(g1, p, 1));
+        for (auto * t : g1.attn_k) ggml_backend_tensor_memset(t, 0x41, 0, ggml_nbytes(t));
+        for (auto * t : g1.attn_v) ggml_backend_tensor_memset(t, 0x52, 0, ggml_nbytes(t));
+        for (int p = 300; p < 2300; ++p) CHECK(qwen4exp_kvflash_reserve(g1, p, 1));
+        g1.cur_pos = 2300;
+        g1.indexer_blocks = 2300 / 4;
+        for (auto * t : g1.indexer_raw) ggml_backend_tensor_memset(t, 0x29, 0, (size_t)2300 * t->nb[1]);
+        ggml_backend_tensor_memset(g1.ssm_state[0], 0x67, 0, ggml_nbytes(g1.ssm_state[0]));
+        ggml_backend_synchronize(gpu);
+
+        int ev_ch = -1;
+        for (int ch = 1; ch < g1.kvflash->n_chunks(); ++ch) {
+            if (!g1.kvflash->is_resident(ch) && g1.kvflash->host_k_seg(ch, 0, 0)) { ev_ch = ch; break; }
+        }
+        CHECK(ev_ch >= 0);
+        const auto exp_slot_pos = g1.kvflash_slot_pos;
+        const auto exp_k = bytes(g1.attn_k[0]);
+        const auto exp_ssm = bytes(g1.ssm_state[0]);
+        const std::vector<uint8_t> exp_ev(
+            g1.kvflash->host_k_seg(ev_ch, 0, 0),
+            g1.kvflash->host_k_seg(ev_ch, 0, 0) + g1.kvflash->k_seg_bytes());
+
+        Qwen4ExpSnapshot gpu_snap;
+        CHECK(save_qwen4exp_snapshot(gpu, host_store, g1, gpu_snap, nullptr, /*capture_pager=*/true));
+        CHECK(gpu_snap.kvflash_snap && gpu_snap.kvflash_snap->chunks[(size_t)ev_ch].host->pinned);
+        CHECK(gpu_snap.kvflash_snap->chunks[(size_t)ev_ch].host.use_count() > 1);
+
+        // Truncate + reset g1, then restore pinned CoW archive into cold g2 on GPU.
+        g1.kvflash->truncate(ev_ch * g1.kvflash->chunk_tokens() + 1);
+        reset_qwen4exp_state(gpu, g1);
+        CHECK(restore_qwen4exp_snapshot(gpu, gpu_snap, g2));
+        CHECK(g2.cur_pos == 2300 && g2.kvflash_slot_pos == exp_slot_pos);
+        CHECK(bytes(g2.attn_k[0]) == exp_k);
+        CHECK(bytes(g2.ssm_state[0]) == exp_ssm);
+        const uint8_t * g2_ev = g2.kvflash->host_k_seg(ev_ch, 0, 0);
+        CHECK(g2_ev != nullptr && std::memcmp(g2_ev, exp_ev.data(), exp_ev.size()) == 0);
+
+        free_qwen4exp_snapshot(gpu_snap);
+        free_qwen4exp_cache(g2);
+        free_qwen4exp_cache(g1);
+        free_snapshot_backend(host_store, gpu);
+        ggml_backend_free(gpu);
+        std::puts("PASS KVFlash pinned GPU CoW host archive: cudaMallocHost/async DMA cold-slot restore");
+    }
+#endif
+
     reset_qwen4exp_state(backend, c);
     CHECK(qwen4exp_kv_row(c, 0) < 0);
     free_qwen4exp_snapshot(s);
@@ -931,6 +1206,7 @@ int main(int argc, char ** argv) {
     free_snapshot_backend(store, backend);
     memory(backend);
     kvflash(backend);
+    Qwen4ExpPrefixTest::seq_kvflash_host_cache(backend);
     ggml_backend_free(backend);
     // test_qwen4exp_prefix_cache MODEL [width] [chunk] [ctx] [expert_gpu] [placement.csv]
     if (argc > 1) model(argv[1], argc > 2 ? std::atoi(argv[2]) : 0,

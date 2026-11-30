@@ -1467,7 +1467,7 @@ bool Qwen4ExpBackend::snapshot_save_replacing(int slot, int source) {
     for (int i = 0; i < kMaxSlots; ++i) {
         if (i == slot) continue;
         const auto & cand = snapshots_[i];
-        if (!cand.buf || cand.state_only || cand.rows_in_pager || cand.cur_pos <= 0 ||
+        if (!cand.buf || cand.state_only || cand.rows_in_pager || cand.kvflash_snap || cand.cur_pos <= 0 ||
             cand.cur_pos > cache_.cur_pos || cand.indexer_blocks > cache_.indexer_blocks) continue;
         if (cand.tokens.size() != (size_t) cand.cur_pos || cand.tokens.size() > tokens_.size()) continue;
         if (!std::equal(cand.tokens.begin(), cand.tokens.end(), tokens_.begin())) continue;

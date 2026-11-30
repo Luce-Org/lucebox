@@ -196,7 +196,8 @@ SeqEngine::AdmitResult Qwen4ExpSeqEngine::admit_cold(
 size_t Qwen4ExpSeqEngine::estimate_prefix_store_bytes(int tokens) const {
     if (caches_.empty() || !caches_[0] || tokens <= 0) return 0;
     size_t host = 0;
-    const size_t copies = qwen4exp_snapshot_bytes(store_, *caches_[0], tokens, &host);
+    const size_t copies = qwen4exp_snapshot_bytes(store_, *caches_[0], tokens, &host,
+                                                  /*rows=*/true, /*include_pager=*/true);
     if (!copies) return 0;
     return copies + host + (size_t(tokens) + std::max(0, weights_.ple_ngram_size - 1)) * sizeof(int32_t);
 }
@@ -691,15 +692,8 @@ PrefixStoreEvent Qwen4ExpSeqEngine::capture_prefix(int slot, PrefixCaptureTicket
     size_t resident = 0;
     for (size_t i = 0; i < (size_t)kPrefixCheckpoints; ++i) {
         if (i != (size_t)index && checkpoints_[i].buf)
-            resident += ggml_backend_buffer_get_size(checkpoints_[i].buf);
-        if (displaced_[i].buf) resident += ggml_backend_buffer_get_size(displaced_[i].buf);
-    }
-    // restore_prefix only fills a cold slot, which cannot take a snapshot whose rows stay in the pager: keep the
-    // checkpoint this capture would have replaced.
-    if (qwen4exp_snapshot_rows_in_pager(*caches_[(size_t)slot])) {
-        event.elapsed_us = elapsed_us();
-        event.error = "qwen4exp prefix capture past the KVFlash pool (a cold slot cannot restore it)";
-        return event;
+            resident += qwen4exp_snapshot_resident_bytes(checkpoints_[i]);
+        if (displaced_[i].buf) resident += qwen4exp_snapshot_resident_bytes(displaced_[i]);
     }
     const size_t need = estimate_prefix_store_bytes(ticket.checkpoint.tokens);
     if (!need || resident > prefix_allowance_ || need > prefix_allowance_ - resident) {
@@ -710,7 +704,8 @@ PrefixStoreEvent Qwen4ExpSeqEngine::capture_prefix(int slot, PrefixCaptureTicket
     Qwen4ExpSnapshot & s = checkpoints_[(size_t)index];
     // The checkpoint this capture replaces waits for the scheduler, which writes it to disk when it is worth keeping.
     if (s.buf) std::swap(s, displaced_[index]);
-    if (!save_qwen4exp_snapshot(backend_, store_, *caches_[(size_t)slot], s)) {
+    if (!save_qwen4exp_snapshot(backend_, store_, *caches_[(size_t)slot], s,
+                                /*ancestor=*/nullptr, /*capture_pager=*/true)) {
         // A failed capture leaves the checkpoint it would have replaced, as the scheduler's index does.
         free_qwen4exp_snapshot(s);
         std::swap(s, displaced_[index]);
@@ -721,7 +716,7 @@ PrefixStoreEvent Qwen4ExpSeqEngine::capture_prefix(int slot, PrefixCaptureTicket
     const std::vector<int32_t> & history = slots_.slot(slot).sample_history;
     s.tokens.assign(history.begin(), history.begin() + ticket.checkpoint.tokens);
     event.status = PrefixStoreEvent::Status::saved;
-    event.bytes = ggml_backend_buffer_get_size(s.buf);
+    event.bytes = qwen4exp_snapshot_resident_bytes(s);
     event.elapsed_us = elapsed_us();
     std::fprintf(stderr, "[qwen4exp-seq] saved checkpoint=%llu slot=%d tokens=%d bytes=%zu time_ms=%.1f\n",
         (unsigned long long)ticket.checkpoint.id, slot, ticket.checkpoint.tokens, event.bytes,

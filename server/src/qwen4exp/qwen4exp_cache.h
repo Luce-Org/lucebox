@@ -323,6 +323,9 @@ struct Qwen4ExpSnapshot {
     // KVFlash past the pool: `strips` is the point state alone and the rows stay in the live pager, which a restore
     // truncates to `cur_pos`. Valid only while the live cache extends `tokens` (the backend checks); no disk form.
     bool rows_in_pager = false;
+    // Self-contained KVFlash host archive (save_qwen4exp_snapshot(..., capture_pager=true)): owns attn_k/attn_v
+    // across the full logical prefix via copy-on-write chunks so any cold slot can restore past the pool.
+    std::shared_ptr<KvFlashCowSnapshot> kvflash_snap;
     int cur_pos = 0, indexer_blocks = 0, mtp_prev_pos = -1;
     int64_t kv_bucket_base = 0;
     std::vector<int32_t> ple_prev, tokens;
@@ -330,15 +333,21 @@ struct Qwen4ExpSnapshot {
 };
 
 // `rows` false: a state-only snapshot's bytes, the same at every length.
+// `include_pager` true: size a self-contained KVFlash archive past the pool (cold-slot restore).
 size_t qwen4exp_snapshot_bytes(ggml_backend_t store, const Qwen4ExpCache & c, int tokens,
-                             size_t * host_bytes = nullptr, bool rows = true);
+                             size_t * host_bytes = nullptr, bool rows = true,
+                             bool include_pager = false);
+// Total resident bytes held by a saved snapshot (buffer + any CoW KVFlash archive).
+size_t qwen4exp_snapshot_resident_bytes(const Qwen4ExpSnapshot & s);
 // True when a snapshot of `c` now would keep its rows in the live pager (KVFlash past the pool, or a relocated
 // prefix): it restores only over a live cache that still holds them, never into a cold one.
 bool qwen4exp_snapshot_rows_in_pager(const Qwen4ExpCache & c);
-// Copy `c`, which lives on `backend`, into a snapshot allocated on `store`. Past a KVFlash pool the snapshot is
-// the point state alone (rows_in_pager).
+// Copy `c`, which lives on `backend`, into a snapshot allocated on `store`. Past a KVFlash pool, `capture_pager`
+// false keeps point state alone (`rows_in_pager`, in-place truncate); `capture_pager` true exports a self-contained
+// copy-on-write pager archive plus indexer/MTP/point strips for cold-slot restore.
 bool save_qwen4exp_snapshot(ggml_backend_t backend, ggml_backend_t store, const Qwen4ExpCache & c,
-                            Qwen4ExpSnapshot & s, const Qwen4ExpSnapshot * ancestor = nullptr);
+                            Qwen4ExpSnapshot & s, const Qwen4ExpSnapshot * ancestor = nullptr,
+                            bool capture_pager = false);
 // Restore into `c`, the cache `s` was saved from or another one with the same trunk layout (a
 // concurrency slot resuming another slot's checkpoint). The MTP draft layer's state comes along
 // when both caches have the layer; a cache that has it, restored from a snapshot without it, keeps
