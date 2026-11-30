@@ -308,7 +308,10 @@ public:
         Status status = Status::advanced;
         // Present only for completed: the request's first sampled token,
         // pending until the scheduler feeds it into the next decode step.
+        // Any durable preamble tokens already committed to the KV cache
+        // (e.g. KVFlash Mode 5 Think-then-Rewind-to-R) precede it.
         int32_t token = -1;
+        std::vector<int32_t> committed_tokens;
         // Present only for failed.
         std::string error;
         // A capture ending on this successfully-computed prefill boundary.
@@ -521,13 +524,17 @@ inline std::string validate_step_result(
             output.status != PrefillStatus::failed)
             return "prefill output has an unknown status";
         if (output.status == PrefillStatus::advanced &&
-            (output.token >= 0 || !output.error.empty()))
+            (output.token >= 0 || !output.committed_tokens.empty() || !output.error.empty()))
             return "advanced prefill carries completion payload";
         if (output.status == PrefillStatus::completed &&
             (output.token < 0 || !output.error.empty()))
             return "completed prefill has invalid payload";
+        if (output.status == PrefillStatus::completed &&
+            std::any_of(output.committed_tokens.begin(), output.committed_tokens.end(),
+                        [](int32_t token) { return token < 0; }))
+            return "completed prefill burst contains an invalid token";
         if (output.status == PrefillStatus::failed &&
-            (output.token >= 0 || output.error.empty()))
+            (output.token >= 0 || !output.committed_tokens.empty() || output.error.empty()))
             return "failed prefill has invalid payload";
         const PrefixStoreEvent & store = output.prefix_store;
         if (store.status == PrefixStoreEvent::Status::none) {

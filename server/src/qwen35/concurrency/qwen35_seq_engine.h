@@ -24,6 +24,7 @@
 #include "common/adaptive_spec_width.h"
 #include "common/concurrency/seq_engine.h"
 #include "common/concurrency/kv_slot_residency.h"
+#include "common/kvflash_think_rewind.h"
 #include "common/concurrency/paged_kv_offload.h"
 #include "common/dflash/dflash2_head.h"
 #include "common/dflash/dflash_draft_kv.h"
@@ -166,6 +167,7 @@ private:
         int kv_pos = 0;
         int chunk = 0;
         bool commit = false;
+        bool tr_pushed = false;
         int res_tokens = 0;
         int prefix_res_tokens = 0;
         std::vector<int64_t> rows;
@@ -224,6 +226,9 @@ private:
     bool kvflash_take_score(int slot, std::vector<float> & out_scores,
                             double & out_ms, int & out_segs);
     bool kvflash_score_and_recall_mode4(int slot, int prompt_end);
+    void kvflash_tr_arm_at_r(int slot, int r_pos, int prompt_end,
+                             const std::vector<int> & m5_picked);
+    bool kvflash_tr_evaluate(int slot, bool is_early_eos);
     void kvflash_stop_scorer_thread();
     void fail_prefill(int slot, std::vector<PrefillOutput> & outputs,
                               const char * log_message,
@@ -312,6 +317,32 @@ private:
     std::vector<int32_t>  kvflash_active_blocks_;
     std::vector<uint8_t>  kvflash_m4_k_buf_;
     std::vector<std::vector<float>> kvflash_m4_q_tail_;
+    enum class TrPhase : uint8_t { Inactive = 0, ArmedAtR, CapturingThink, Done };
+    struct ThinkRewindSlot {
+        TrPhase              phase = TrPhase::Inactive;
+        int                  r_pos = -1;
+        int                  orig_prompt_len = 0;
+        int                  think_q_count = 0;
+        int32_t              pending_tok = -1;
+        std::mt19937_64      saved_rng{};
+        PrefixSnapshot       r_snap;
+        std::vector<int>     m5_picked;
+        std::vector<float>   q_buf;
+        std::vector<int32_t> committed_toks;
+        void clear() {
+            phase = TrPhase::Inactive;
+            r_pos = -1;
+            orig_prompt_len = 0;
+            think_q_count = 0;
+            pending_tok = -1;
+            free_prefix_snapshot(r_snap);
+            m5_picked.clear();
+            q_buf.clear();
+            committed_toks.clear();
+        }
+    };
+    int kvflash_think_rewind_n_ = 0;
+    std::vector<ThinkRewindSlot> kvflash_tr_slots_;
     std::vector<KvSlotResidency::Snapshot> kvflash_prefix_snapshots_;
     struct KvFlashScoreJob {
         int slot = -1;

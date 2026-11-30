@@ -1788,7 +1788,13 @@ void HttpServer::scheduler_loop(SeqEngine & engine) {
                     s.decode_started_at = std::chrono::steady_clock::now();
                     s.prefill_s = admit_timing(s.started_at, s.admitted_at, s.decode_started_at).prefill_s;
                 }
-                advance_slot(s, out.token);
+                for (int32_t tok : out.committed_tokens) {
+                    if (s.finished) break;
+                    advance_slot(s, tok);
+                }
+                if (!s.finished) {
+                    advance_slot(s, out.token);
+                }
                 continue;
             }
         }

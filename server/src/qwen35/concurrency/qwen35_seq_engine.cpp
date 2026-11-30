@@ -119,6 +119,12 @@ Qwen35SeqEngine::Qwen35SeqEngine(
         kvflash_slot_r_.assign(static_cast<size_t>(n_slots), -1);
         kvflash_recalled_.assign(static_cast<size_t>(n_slots), 0);
         kvflash_m4_q_tail_.resize(static_cast<size_t>(n_slots));
+        kvflash_tr_slots_.resize(static_cast<size_t>(n_slots));
+        if (b_.kvflash_prefill_reselect_ == 5) {
+            if (const char * tr_env = std::getenv("LUCE_KVFLASH_THINK_REWIND"); tr_env && *tr_env) {
+                kvflash_think_rewind_n_ = std::max(0, std::atoi(tr_env));
+            }
+        }
         kvflash_score_slots_.resize(static_cast<size_t>(n_slots));
         kvflash_prefix_snapshots_.resize(static_cast<size_t>(Qwen35Backend::PREFIX_SLOTS));
         const char * dg_env = std::getenv("LUCE_KVFLASH_DRAFTER_GPU");
@@ -323,6 +329,9 @@ Qwen35SeqEngine::Qwen35SeqEngine(
 
 Qwen35SeqEngine::~Qwen35SeqEngine() {
     kvflash_stop_scorer_thread();
+    for (ThinkRewindSlot & tr : kvflash_tr_slots_) {
+        tr.clear();
+    }
     if (b_.target_backend_) {
         ggml_backend_synchronize(b_.target_backend_);
     }
@@ -1078,6 +1087,7 @@ SeqEngine::AdmitResult Qwen35SeqEngine::admit_with_prefix(
                 kvflash_recalled_[(size_t)slot] = 0;
                 kvflash_slot_r_[(size_t)slot] = -1;
                 kvflash_m4_q_tail_[(size_t)slot].clear();
+                kvflash_tr_slots_[(size_t)slot].clear();
                 if (b_.kvflash_prefill_reselect_ == 5 && kvflash_->config().recall_chunks > 0 &&
                     (int)prompt.size() - plan.restore.tokens >= 64) {
                     const int ct = kvflash_->chunk_tokens();
@@ -1522,6 +1532,151 @@ bool Qwen35SeqEngine::kvflash_score_and_recall_mode4(
     return true;
 }
 
+void Qwen35SeqEngine::kvflash_tr_arm_at_r(
+        int slot, int r_pos, int prompt_end,
+        const std::vector<int> & m5_picked) {
+    if (!kvflash_ || kvflash_think_rewind_n_ <= 0 ||
+        b_.kvflash_prefill_reselect_ != 5 ||
+        slot < 0 || slot >= (int)kvflash_tr_slots_.size() ||
+        r_pos <= 0 || prompt_end <= r_pos || (prompt_end - r_pos) > 4096 ||
+        m5_picked.empty()) {
+        return;
+    }
+    PagedKvSequenceSnapshot seq_snap;
+    if (pool_.sequence(slots_.slot(slot).handle, seq_snap) != PagedKvStatus::Ok) {
+        return;
+    }
+    ThinkRewindSlot & tr = kvflash_tr_slots_[(size_t)slot];
+    tr.clear();
+    if (!replace_paged_target_cache(
+            b_.cache_, slot, seq_snap.block_table, (int)pool_.block_size(),
+            r_pos, tr.r_snap, nullptr, nullptr,
+            std::numeric_limits<size_t>::max())) {
+        tr.clear();
+        return;
+    }
+    tr.phase = TrPhase::ArmedAtR;
+    tr.r_pos = r_pos;
+    tr.orig_prompt_len = prompt_end;
+    tr.m5_picked = m5_picked;
+}
+
+bool Qwen35SeqEngine::kvflash_tr_evaluate(int slot, bool is_early_eos) {
+    if (!kvflash_ || b_.cache_.attn_k.empty() ||
+        slot < 0 || slot >= (int)kvflash_tr_slots_.size()) {
+        return false;
+    }
+    ThinkRewindSlot & tr = kvflash_tr_slots_[(size_t)slot];
+    if (!tr.r_snap.ctx || tr.r_pos <= 0 || tr.orig_prompt_len <= tr.r_pos) {
+        return false;
+    }
+    const int ct = kvflash_->chunk_tokens();
+    const int sealed = tr.r_pos / ct;
+    if (sealed <= 0) return false;
+
+    KvFlashQkDims d;
+    d.n_layers   = (int)b_.cache_.attn_k.size();
+    d.n_q_heads  = b_.w_.n_head;
+    d.n_kv_heads = b_.w_.n_head_kv;
+    d.head_dim   = b_.w_.n_embd_head_k;
+    if (d.n_layers <= 0 || d.n_q_heads <= 0 || d.n_kv_heads <= 0 || d.head_dim <= 0) {
+        return false;
+    }
+    const size_t qsize = (size_t)d.n_layers * (size_t)d.n_q_heads * (size_t)d.head_dim;
+    if (qsize == 0 || tr.q_buf.size() < qsize || tr.q_buf.size() % qsize != 0) {
+        return false;
+    }
+    const int nq = (int)(tr.q_buf.size() / qsize);
+    std::vector<const float *> qs((size_t)nq);
+    for (int i = 0; i < nq; ++i) qs[(size_t)i] = tr.q_buf.data() + (size_t)i * qsize;
+
+    const auto t0 = std::chrono::steady_clock::now();
+    std::vector<const uint8_t *> chunk_k_base;
+    size_t plane_bytes = 0;
+    if (!kvflash_->gather_k_planes(
+            slot, sealed, d.n_layers * d.n_kv_heads,
+            kvflash_m4_k_buf_, chunk_k_base, plane_bytes)) {
+        return false;
+    }
+    KvFlashExactKeys keys;
+    keys.n_chunks = sealed;
+    keys.chunk_tokens = ct;
+    keys.type = b_.cache_.attn_k[0]->type;
+    keys.seg = [&](int c, int l, int h) -> const uint8_t * {
+        if (c < 0 || c >= sealed || !chunk_k_base[(size_t)c]) return nullptr;
+        return chunk_k_base[(size_t)c] +
+            ((size_t)l * (size_t)d.n_kv_heads + (size_t)h) * plane_bytes;
+    };
+    std::vector<std::vector<float>> outs;
+    std::vector<KvFlashMassPlanes> planes;
+    if (!kvflash_exact_mass_scores_fast_multi(
+            keys, d, qs, outs, /*n_threads=*/0, /*tm=*/nullptr, &planes)) {
+        return false;
+    }
+    const std::vector<float> m4_scores = kvflash_select_scores(planes);
+    const double score_ms = std::chrono::duration<double, std::milli>(
+        std::chrono::steady_clock::now() - t0).count();
+
+    const int eff_pin_res = kvflash_->effective_pin_reserve_chunks(slot);
+    const KvFlashRecallGate gate = kvflash_recall_gate(
+        /*turn_found=*/true, tr.r_pos, tr.orig_prompt_len, ct,
+        kvflash_->budget_chunks(), eff_pin_res, kvflash_->config().recall_chunks);
+    if (gate.skip != KvFlashRecallSkip::None) return false;
+
+    KvFlashRecallIn rin;
+    rin.n_pool_blocks      = kvflash_->budget_chunks();
+    rin.cur_chunk          = tr.r_pos / ct;
+    rin.recall_chunks      = kvflash_->config().recall_chunks;
+    rin.unit               = b_.kvflash_select_unit_;
+    rin.reserve            = gate.reserve;
+    rin.pin_reserve_chunks = eff_pin_res;
+    rin.pinned_chunks      = kvflash_->pinned_chunks(slot);
+
+    const KvFlashThinkRewindCfg cfg;
+    const KvFlashThinkRewindPlan trp = kvflash_think_rewind_plan(
+        tr.m5_picked, m4_scores, rin, sealed, is_early_eos, cfg,
+        [&](int u) { return kvflash_->is_unit_evicted(slot, u, rin.unit); });
+
+    bool rewound = false;
+    double restore_ms = 0.0;
+    if (trp.should_rewind) {
+        const auto tr0 = std::chrono::steady_clock::now();
+        PagedKvSequenceSnapshot seq_snap;
+        std::vector<int> union_picked;
+        std::string rerr;
+        int res_tok = 0, pre_tok = 0;
+        if (kvflash_->truncate(slot, tr.r_pos) &&
+            pool_.sequence(slots_.slot(slot).handle, seq_snap) == PagedKvStatus::Ok &&
+            restore_paged_target_cache(
+                tr.r_snap, b_.cache_, slot, seq_snap.block_table,
+                (int)pool_.block_size(), nullptr,
+                std::numeric_limits<size_t>::max()) &&
+            slots_.rewind_to_prefill(slot, tr.r_pos) &&
+            kvflash_->apply_recall(
+                slot, tr.r_pos, tr.orig_prompt_len, trp.union_scores,
+                b_.kvflash_select_unit_, &union_picked, rerr) &&
+            kvflash_sync_slot_table(slot, tr.r_pos, -1, res_tok, pre_tok)) {
+            slots_.slot(slot).rng = tr.saved_rng;
+            rewound = true;
+        } else {
+            std::fprintf(stderr,
+                "[parallel-kvflash-tr] slot=%d rewind failed @R=%d (%s)\n",
+                slot, tr.r_pos, rerr.empty() ? luce_last_error() : rerr.c_str());
+        }
+        restore_ms = std::chrono::duration<double, std::milli>(
+            std::chrono::steady_clock::now() - tr0).count();
+    }
+
+    std::fprintf(stderr,
+        "[parallel-kvflash-tr] slot=%d R=%d end=%d eos=%d n_q=%d n_tq=%d "
+        "score=%.1fms restore=%.2fms top_ev=%d/%d new_ev=%d/%zu keep_m5=%d trigger=%s\n",
+        slot, tr.r_pos, tr.orig_prompt_len, is_early_eos ? 1 : 0, nq, tr.think_q_count,
+        score_ms, restore_ms, trp.top_evicted, cfg.top_k_check,
+        trp.new_evicted, trp.union_units.size(), trp.keep_m5,
+        rewound ? "YES" : "NO");
+    return rewound;
+}
+
 void Qwen35SeqEngine::kvflash_clear_slot(int slot) {
     if (!kvflash_ || slot < 0 || slot >= (int)kvflash_uploaded_epoch_.size()) return;
     if (kvflash_async_enabled_ && slot < (int)kvflash_score_slots_.size()) {
@@ -1538,6 +1693,7 @@ void Qwen35SeqEngine::kvflash_clear_slot(int slot) {
     kvflash_slot_r_[(size_t)slot] = -1;
     kvflash_recalled_[(size_t)slot] = 0;
     kvflash_m4_q_tail_[(size_t)slot].clear();
+    kvflash_tr_slots_[(size_t)slot].clear();
 }
 
 void Qwen35SeqEngine::kvflash_init_slot(
@@ -1555,6 +1711,7 @@ void Qwen35SeqEngine::kvflash_init_slot(
     kvflash_recalled_[(size_t)slot] = 0;
     kvflash_slot_r_[(size_t)slot] = -1;
     kvflash_m4_q_tail_[(size_t)slot].clear();
+    kvflash_tr_slots_[(size_t)slot].clear();
     if (b_.kvflash_prefill_reselect_ == 5 && kvflash_->config().recall_chunks > 0) {
         const int ct = kvflash_->chunk_tokens();
         const int pin_res = kvflash_->effective_pin_reserve_chunks(slot);
@@ -1625,18 +1782,29 @@ Qwen35SeqEngine::PrefillStage Qwen35SeqEngine::stage_prefill_chunk(
     if (!slots_.is_prefilling(slot)) return stage;
 
     Qwen35Slot & seq = slots_.slot(slot);
+    if (kvflash_ && slot >= 0 && slot < (int)kvflash_tr_slots_.size() &&
+        kvflash_tr_slots_[(size_t)slot].phase == TrPhase::CapturingThink) {
+        ThinkRewindSlot & tr = kvflash_tr_slots_[(size_t)slot];
+        if (!slots_.push_prefill_token(slot, tr.pending_tok)) {
+            fail_prefill(slot, prefill_outputs, "kvflash think-rewind preamble exceeded max_ctx",
+                         "kvflash think-rewind context limit");
+            return PrefillStage{};
+        }
+        stage.tr_pushed = true;
+    }
     stage.kv_pos = seq.cur_pos;
-    stage.chunk = std::min(
-        max_tokens, seq.prompt_len - stage.kv_pos);
+    stage.chunk = stage.tr_pushed
+        ? 1
+        : std::min(max_tokens, seq.prompt_len - stage.kv_pos);
     const PrefixCaptureTicket capture = slots_.slot(slot).pending_capture;
-    if (capture.valid() &&
+    if (!stage.tr_pushed && capture.valid() &&
         stage.kv_pos < capture.checkpoint.tokens) {
         // Recurrent state is only checkpoint-consistent after compute, so a
         // selected capture boundary must be the exact end of this graph slice.
         stage.chunk = std::min(
             stage.chunk, capture.checkpoint.tokens - stage.kv_pos);
     }
-    if (kvflash_) {
+    if (kvflash_ && !stage.tr_pushed) {
         const int r_pos = kvflash_slot_r_[(size_t)slot];
         if (!kvflash_recalled_[(size_t)slot] && r_pos > 0 && stage.kv_pos < r_pos) {
             stage.chunk = std::min(stage.chunk, r_pos - stage.kv_pos);
@@ -1664,6 +1832,7 @@ Qwen35SeqEngine::PrefillStage Qwen35SeqEngine::stage_prefill_chunk(
                     std::string rerr;
                     if (kvflash_->apply_recall(slot, r_pos, seq.prompt_len, scores,
                                                b_.kvflash_select_unit_, &picked, rerr)) {
+                        kvflash_tr_arm_at_r(slot, r_pos, seq.prompt_len, picked);
                         std::fprintf(stderr,
                             "[parallel-kvflash] slot=%d mode=5 R=%d end=%d segs=%d "
                             "picked=%zu units (score=%.1fms wait=%.1fms, res=%d/%d chunks)\n",
@@ -1682,12 +1851,24 @@ Qwen35SeqEngine::PrefillStage Qwen35SeqEngine::stage_prefill_chunk(
                 kvflash_->config().tail_window_chunks - 1) * kvflash_->chunk_tokens());
         stage.chunk = std::min(stage.chunk, max_evict_tok);
     }
-    if (stage.chunk <= 0) return PrefillStage{};
-    stage.commit = stage.kv_pos + stage.chunk >= seq.prompt_len;
+    if (stage.chunk <= 0) {
+        if (stage.tr_pushed) slots_.pop_prefill_token(slot);
+        return PrefillStage{};
+    }
+    stage.commit = stage.tr_pushed || (stage.kv_pos + stage.chunk >= seq.prompt_len);
+    if (stage.commit && kvflash_ && !stage.tr_pushed &&
+        slot >= 0 && slot < (int)kvflash_tr_slots_.size() &&
+        kvflash_tr_slots_[(size_t)slot].phase == TrPhase::ArmedAtR) {
+        kvflash_tr_slots_[(size_t)slot].saved_rng = seq.rng;
+    }
 
+    auto undo_tr_push = [&]() {
+        if (stage.tr_pushed) slots_.pop_prefill_token(slot);
+    };
     if (kvflash_) {
         std::string kerr;
         if (!kvflash_->ensure_capacity(slot, stage.kv_pos, stage.chunk, kerr)) {
+            undo_tr_push();
             fail_prefill(slot, prefill_outputs, kerr.c_str(),
                          "kvflash prefill residency eviction failed");
             return PrefillStage{};
@@ -1699,6 +1880,7 @@ Qwen35SeqEngine::PrefillStage Qwen35SeqEngine::stage_prefill_chunk(
         chunk = slots_.append_prefill(slot, stage.chunk);
     }
     if (!chunk.ok || chunk.rows.size() != (size_t)stage.chunk) {
+        undo_tr_push();
         fail_prefill(slot, prefill_outputs, "prefill K/V allocation failed",
                      "prefill K/V allocation failed");
         return PrefillStage{};
@@ -1708,6 +1890,7 @@ Qwen35SeqEngine::PrefillStage Qwen35SeqEngine::stage_prefill_chunk(
             chunk.new_blocks.size())) {
         // step() reports a clean failure: no rows of this chunk may stay.
         slots_.rollback_prefill(slot, stage.chunk);
+        undo_tr_push();
         fail_prefill(
             slot, prefill_outputs, "prefill block-table delta exceeds device capacity",
             "prefill block-table update failed");
@@ -1719,6 +1902,7 @@ Qwen35SeqEngine::PrefillStage Qwen35SeqEngine::stage_prefill_chunk(
             seq.sample_history.data() + stage.kv_pos, stage.chunk,
             embeddings)) {
         slots_.rollback_prefill(slot, stage.chunk);
+        undo_tr_push();
         fail_prefill(slot, prefill_outputs, "prefill embed failed",
                      "prefill embedding failed");
         return PrefillStage{};
@@ -1730,6 +1914,7 @@ Qwen35SeqEngine::PrefillStage Qwen35SeqEngine::stage_prefill_chunk(
                 stage.res_tokens, stage.prefix_res_tokens)) {
             slots_.rollback_prefill(slot, stage.chunk);
             kvflash_->truncate(slot, stage.kv_pos);
+            undo_tr_push();
             fail_prefill(slot, prefill_outputs, "kvflash prefill dense block-table upload failed",
                          "kvflash prefill block-table update failed");
             return PrefillStage{};
@@ -2879,7 +3064,12 @@ SeqEngine::StepResult Qwen35SeqEngine::step(const StepPlan & plan) {
     const std::vector<StepInput> & inputs = plan.decode;
     const int n_slots = slots_.slot_count();
 
+    std::vector<int> tr_pushed_slots;
     auto fail_step = [&](const std::string & error) {
+        for (int s : tr_pushed_slots) {
+            slots_.pop_prefill_token(s);
+        }
+        tr_pushed_slots.clear();
         result.decode.clear();
         result.prefills.clear();
         result.error = error;
@@ -3060,6 +3250,7 @@ SeqEngine::StepResult Qwen35SeqEngine::step(const StepPlan & plan) {
             return fail_step("selected prefill work made no progress");
         }
         staged_rollback.prefill(slice.slot, prefill.chunk);
+        if (prefill.tr_pushed) tr_pushed_slots.push_back(slice.slot);
         staged_rows += prefill.chunk;
         prefills.push_back(std::move(prefill));
     }
@@ -3133,26 +3324,52 @@ SeqEngine::StepResult Qwen35SeqEngine::step(const StepPlan & plan) {
     int m4_seg_idx = -1;
     int m4_q_start = -1;
     int m4_q_count = 0;
-    if (with_prefill && kvflash_ && b_.kvflash_prefill_reselect_ == 4 &&
-        b_.cache_.q_cap_all && kvflash_->config().recall_chunks > 0) {
+    if (with_prefill && kvflash_ && b_.cache_.q_cap_all &&
+        kvflash_->config().recall_chunks > 0) {
         const int ct = kvflash_->chunk_tokens();
         const int q_cap_max = b_.cache_.q_cap_all_tokens;
-        for (size_t i = 0; i < prefills.size(); ++i) {
-            const int slot = plan.prefills[i].slot;
-            const Qwen35Slot & seq = slots_.slot(slot);
-            // Capture any prefill chunk that overlaps the last q_cap_max prompt tokens
-            // so boundary splits near the assistant header still preserve the question tail.
-            if (seq.cur_pos <= seq.prompt_len - q_cap_max) continue;
-            const KvFlashRecallGate gate = kvflash_recall_gate(
-                /*turn_found=*/true, seq.prompt_len, seq.prompt_len, ct,
-                kvflash_->budget_chunks(),
-                kvflash_->effective_pin_reserve_chunks(slot),
-                kvflash_->config().recall_chunks);
-            if (gate.skip == KvFlashRecallSkip::None && segments[i].n_tokens > 0) {
-                m4_seg_idx = (int)i;
-                m4_q_count = std::min(segments[i].n_tokens, q_cap_max);
-                m4_q_start = segments[i].token_offset + segments[i].n_tokens - m4_q_count;
-                break;
+        if (b_.kvflash_prefill_reselect_ == 4) {
+            for (size_t i = 0; i < prefills.size(); ++i) {
+                const int slot = plan.prefills[i].slot;
+                const Qwen35Slot & seq = slots_.slot(slot);
+                // Capture any prefill chunk that overlaps the last q_cap_max prompt tokens
+                // so boundary splits near the assistant header still preserve the question tail.
+                if (seq.cur_pos <= seq.prompt_len - q_cap_max) continue;
+                const KvFlashRecallGate gate = kvflash_recall_gate(
+                    /*turn_found=*/true, seq.prompt_len, seq.prompt_len, ct,
+                    kvflash_->budget_chunks(),
+                    kvflash_->effective_pin_reserve_chunks(slot),
+                    kvflash_->config().recall_chunks);
+                if (gate.skip == KvFlashRecallSkip::None && segments[i].n_tokens > 0) {
+                    m4_seg_idx = (int)i;
+                    m4_q_count = std::min(segments[i].n_tokens, q_cap_max);
+                    m4_q_start = segments[i].token_offset + segments[i].n_tokens - m4_q_count;
+                    break;
+                }
+            }
+        } else if (b_.kvflash_prefill_reselect_ == 5 && kvflash_think_rewind_n_ > 0) {
+            // Pick the TR slot with the fewest captured Qs so concurrent slots in
+            // CapturingThink / ArmedAtR round-robin q_cap_all instead of slot 0
+            // starving peers (ponytail: single q_cap_all slot per step).
+            size_t best_q_size = std::numeric_limits<size_t>::max();
+            for (size_t i = 0; i < prefills.size(); ++i) {
+                const int slot = plan.prefills[i].slot;
+                const ThinkRewindSlot & tr = kvflash_tr_slots_[(size_t)slot];
+                if (segments[i].n_tokens <= 0) continue;
+                if (tr.phase == TrPhase::CapturingThink && tr.q_buf.size() < best_q_size) {
+                    best_q_size = tr.q_buf.size();
+                    m4_seg_idx = (int)i;
+                    m4_q_count = 1;
+                    m4_q_start = segments[i].token_offset + segments[i].n_tokens - 1;
+                } else if (tr.phase == TrPhase::ArmedAtR && tr.q_buf.size() < best_q_size) {
+                    const Qwen35Slot & seq = slots_.slot(slot);
+                    if (seq.cur_pos > seq.prompt_len - q_cap_max) {
+                        best_q_size = tr.q_buf.size();
+                        m4_seg_idx = (int)i;
+                        m4_q_count = std::min(segments[i].n_tokens, q_cap_max);
+                        m4_q_start = segments[i].token_offset + segments[i].n_tokens - m4_q_count;
+                    }
+                }
             }
         }
     }
@@ -3385,6 +3602,7 @@ SeqEngine::StepResult Qwen35SeqEngine::step(const StepPlan & plan) {
         seq_lens_.data(), 0, sizeof(int32_t) * seq_lens_.size());
 
     staged_rollback.commit();
+    tr_pushed_slots.clear();
     ggml_status st = GGML_STATUS_FAILED;
     {
         const Qwen35RoctxRange roctx_compute(
@@ -3492,14 +3710,31 @@ SeqEngine::StepResult Qwen35SeqEngine::step(const StepPlan & plan) {
                 rd.size, rd.n_copies, rd.stride_tensor, rd.stride_data);
             std::vector<float> q_rows;
             kvflash_regroup_queries(packed, planes_n, (size_t)nq, hd, q_rows);
-            kvflash_q_tail_append(
-                kvflash_m4_q_tail_[(size_t)slot], q_rows, planes_n * hd, T);
+            if (b_.kvflash_prefill_reselect_ == 5 && kvflash_think_rewind_n_ > 0 &&
+                slot < (int)kvflash_tr_slots_.size() &&
+                (kvflash_tr_slots_[(size_t)slot].phase == TrPhase::ArmedAtR ||
+                 kvflash_tr_slots_[(size_t)slot].phase == TrPhase::CapturingThink)) {
+                auto & tr = kvflash_tr_slots_[(size_t)slot];
+                if (tr.phase == TrPhase::ArmedAtR) {
+                    kvflash_q_tail_append(tr.q_buf, q_rows, planes_n * hd, T);
+                } else {
+                    tr.q_buf.insert(tr.q_buf.end(), q_rows.begin(), q_rows.end());
+                }
+            } else {
+                kvflash_q_tail_append(
+                    kvflash_m4_q_tail_[(size_t)slot], q_rows, planes_n * hd, T);
+            }
         }
         if (capture.valid() &&
             slots_.slot(slot).cur_pos == capture.checkpoint.tokens) {
             out.prefix_store = capture_prefix(slot, capture);
             slots_.slot(slot).pending_capture = {};
         }
+        const bool tr_active = kvflash_ && kvflash_think_rewind_n_ > 0 &&
+            b_.kvflash_prefill_reselect_ == 5 &&
+            slot < (int)kvflash_tr_slots_.size() &&
+            (kvflash_tr_slots_[(size_t)slot].phase == TrPhase::ArmedAtR ||
+             kvflash_tr_slots_[(size_t)slot].phase == TrPhase::CapturingThink);
         if (prefills[i].commit) {
             out.status = PrefillOutput::Status::completed;
             Qwen35Slot & seq = slots_.slot(slot);
@@ -3530,7 +3765,9 @@ SeqEngine::StepResult Qwen35SeqEngine::step(const StepPlan & plan) {
                 !kvflash_m4_q_tail_[(size_t)slot].empty()) {
                 kvflash_score_and_recall_mode4(slot, seq.prompt_len);
             }
-            slots_.commit_prefill(slot);
+            if (!tr_active) {
+                slots_.commit_prefill(slot);
+            }
         }
         prefill_outputs.push_back(std::move(out));
     }
@@ -3582,6 +3819,71 @@ SeqEngine::StepResult Qwen35SeqEngine::step(const StepPlan & plan) {
                 decode_outputs[p.output_idx].token = tok;
             } else {
                 prefill_outputs[p.output_idx].token = tok;
+            }
+        }
+    }
+
+    // Mode 5 Think-then-Rewind-to-R (TR64_CLEAN) post-sampling state machine.
+    // Runs after both GPU argmax/top_n and CPU need_full sampling have settled
+    // every prefill output token.
+    // ponytail: TR preamble runs <= N (default 64) tokens before Scheduler
+    // ThinkingBudget takes over (lowest budget tier is 15,872 tokens).
+    if (kvflash_ && kvflash_think_rewind_n_ > 0 && b_.kvflash_prefill_reselect_ == 5) {
+        for (size_t i = 0; i < prefills.size(); ++i) {
+            if (!prefills[i].commit) continue;
+            PrefillOutput & out = prefill_outputs[i];
+            const int slot = out.slot;
+            if (slot < 0 || slot >= (int)kvflash_tr_slots_.size()) continue;
+            ThinkRewindSlot & tr = kvflash_tr_slots_[(size_t)slot];
+            if (tr.phase == TrPhase::ArmedAtR) {
+                const int32_t first_tok = out.token;
+                if (is_eos_tok(first_tok, b_.w_)) {
+                    const bool rewound = kvflash_tr_evaluate(slot, /*is_early_eos=*/true);
+                    tr.clear();
+                    tr.phase = TrPhase::Done;
+                    if (rewound) {
+                        out.status = PrefillOutput::Status::advanced;
+                        out.token = -1;
+                    } else {
+                        slots_.commit_prefill(slot);
+                    }
+                } else {
+                    tr.phase = TrPhase::CapturingThink;
+                    tr.pending_tok = first_tok;
+                    tr.think_q_count = 0;
+                    tr.committed_toks.clear();
+                    out.status = PrefillOutput::Status::advanced;
+                    out.token = -1;
+                }
+            } else if (tr.phase == TrPhase::CapturingThink) {
+                const int32_t next_tok = out.token;
+                tr.committed_toks.push_back(tr.pending_tok);
+                tr.pending_tok = next_tok;
+                ++tr.think_q_count;
+                const bool hit_eos = is_eos_tok(next_tok, b_.w_);
+                const bool done_preamble =
+                    tr.think_q_count >= kvflash_think_rewind_n_ || hit_eos;
+                if (!done_preamble) {
+                    out.status = PrefillOutput::Status::advanced;
+                    out.token = -1;
+                } else {
+                    const bool is_early_eos =
+                        hit_eos && tr.think_q_count < kvflash_think_rewind_n_;
+                    const bool rewound = kvflash_tr_evaluate(slot, is_early_eos);
+                    if (rewound) {
+                        tr.clear();
+                        tr.phase = TrPhase::Done;
+                        out.status = PrefillOutput::Status::advanced;
+                        out.token = -1;
+                    } else {
+                        out.committed_tokens = std::move(tr.committed_toks);
+                        out.token = tr.pending_tok;
+                        out.status = PrefillOutput::Status::completed;
+                        tr.clear();
+                        tr.phase = TrPhase::Done;
+                        slots_.commit_prefill(slot);
+                    }
+                }
             }
         }
     }

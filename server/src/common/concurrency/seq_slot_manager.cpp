@@ -277,6 +277,25 @@ bool SeqSlotManager::rollback_prefill(int slot, int n_tokens) {
     return true;
 }
 
+bool SeqSlotManager::push_prefill_token(int slot, int32_t token) {
+    if (!is_prefilling(slot) || token < 0) return false;
+    SeqSlot & s = slots_[(size_t)slot];
+    if (s.cur_pos != s.prompt_len || s.prompt_len >= max_ctx_) return false;
+    s.sample_history.push_back(token);
+    ++s.prompt_len;
+    return true;
+}
+
+void SeqSlotManager::pop_prefill_token(int slot) {
+    if (!is_prefilling(slot)) return;
+    SeqSlot & s = slots_[(size_t)slot];
+    if (s.prompt_len > s.original_prompt_len &&
+        s.sample_history.size() == static_cast<size_t>(s.prompt_len)) {
+        s.sample_history.pop_back();
+        --s.prompt_len;
+    }
+}
+
 SeqSlotManager::PrefillChunk SeqSlotManager::seed_restored_prefix(
         int slot, int restored_tokens) {
     if (!is_prefilling(slot) || slots_[(size_t)slot].cur_pos != 0 ||
@@ -630,7 +649,7 @@ void SeqSlotManager::retire(int slot) {
 bool SeqSlotManager::rewind_to_prefill(int slot, int r_pos) {
     if (slot < 0 || slot >= (int)slots_.size()) return false;
     SeqSlot & s = slots_[(size_t)slot];
-    if (!s.decoding() || r_pos < 0 || r_pos > s.original_prompt_len) return false;
+    if (!(s.decoding() || s.prefilling()) || r_pos < 0 || r_pos > s.original_prompt_len) return false;
     s.cur_pos = r_pos;
     s.prompt_len = s.original_prompt_len;
     if ((int)s.sample_history.size() > s.original_prompt_len) {

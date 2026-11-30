@@ -571,6 +571,20 @@ bool KvSlotResidency::is_chunk_resident(int slot, int chunk) const {
     const auto & cs = slots_[(size_t)slot].chunks;
     return chunk >= 0 && chunk < (int)cs.size() && cs[(size_t)chunk].resident;
 }
+bool KvSlotResidency::is_unit_evicted(
+        int slot, int unit_id, int chunks_per_unit) const {
+    if (slot < 0 || slot >= (int)slots_.size() || unit_id < 0 || chunks_per_unit <= 0) {
+        return false;
+    }
+    const auto & cs = slots_[(size_t)slot].chunks;
+    const int c0 = unit_id * chunks_per_unit;
+    const int c1 = std::min((int)cs.size(), c0 + chunks_per_unit);
+    if (c0 >= c1) return false;
+    for (int c = c0; c < c1; ++c) {
+        if (cs[(size_t)c].resident) return false;
+    }
+    return true;
+}
 const uint8_t * KvSlotResidency::host_chunk_data(int slot, int chunk) const {
     if (slot < 0 || slot >= (int)slots_.size()) return nullptr;
     const auto & cs = slots_[(size_t)slot].chunks;

@@ -117,6 +117,7 @@ public:
     int effective_pin_reserve_chunks(int slot) const;
     int total_chunks(int slot) const;
     bool is_chunk_resident(int slot, int chunk) const;
+    bool is_unit_evicted(int slot, int unit_id, int chunks_per_unit) const;
     const uint8_t * host_chunk_data(int slot, int chunk) const;
     const Stats & stats(int slot) const;
 

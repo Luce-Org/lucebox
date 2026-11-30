@@ -1,6 +1,7 @@
 #include "CppUnitTestFramework.hpp"
 #include "common/concurrency/kv_slot_residency.h"
 #include "common/concurrency/seq_slot_manager.h"
+#include "common/kvflash_think_rewind.h"
 
 #include <vector>
 #include <stdexcept>
@@ -305,4 +306,139 @@ TEST_CASE(KvSlotResidencyFixture, test_post_prefill_mode4_recall_at_prompt_end) 
     res.clear(s0);
     sm.retire(s0);
     TEST_ASSERT(pool.free_block_count() == 160);
+}
+
+TEST_CASE(KvSlotResidencyFixture, test_think_rewind_unit_evicted_and_truncate_union_recall) {
+    PagedKvPool pool(/*physical_block_count=*/200, /*max_sequences=*/2, /*block_size=*/16);
+    SeqSlotManager sm(pool, /*max_ctx=*/8192);
+    sm.set_max_resident_tokens(1536);
+
+    KvSlotResidency::Config cfg;
+    cfg.per_slot_tokens = 1536;  // 24 chunks
+    cfg.chunk_tokens = 64;
+    cfg.preamble_reserve_tokens = 640;  // 10 chunks
+    cfg.recall_chunks = 4;       // 2 units of 2 chunks
+    cfg.tail_window_chunks = 2;
+    KvSlotResidency res(pool, /*backend=*/nullptr, /*tensors=*/{}, cfg);
+
+    // 36 chunks = 2304 tokens; R = 2176 (34 sealed chunks), suffix [2176..2304).
+    std::vector<int32_t> prompt(2304, 17);
+    auto ar = sm.admit(9, prompt, SamplerCfg{});
+    TEST_ASSERT(ar.status == SeqEngine::AdmitResult::Status::admitted);
+    const int s0 = ar.slot;
+    res.init_slot(s0, sm.slot(s0).handle, /*preamble_tokens=*/640);  // 10 pinned chunks (0..9)
+    std::string err;
+
+    // Prefill [0..R)
+    const int r_pos = 2176;
+    for (int pos = 0; pos < r_pos;) {
+        const int step = std::min(256, r_pos - pos);
+        TEST_ASSERT(res.ensure_capacity(s0, pos, step, err));
+        auto ch = sm.append_prefill(s0, step);
+        TEST_ASSERT(ch.ok);
+        res.on_tokens_written(s0, pos, pos + step);
+        pos += step;
+    }
+
+    // Mode 5 initial recall at R picks units 5 and 6 (chunks 10..13).
+    std::vector<float> m5_scores(34, 0.1f);
+    m5_scores[10] = m5_scores[11] = 20.0f;
+    m5_scores[12] = m5_scores[13] = 19.0f;
+    std::vector<int> m5_picked;
+    TEST_ASSERT(res.apply_recall(s0, r_pos, 2304, m5_scores, /*unit=*/2, &m5_picked, err));
+    TEST_ASSERT(m5_picked.size() == 2);
+    TEST_ASSERT(!res.is_unit_evicted(s0, m5_picked[0], 2));
+    TEST_ASSERT(res.is_unit_evicted(s0, 7, 2));  // chunks 14,15 evicted
+
+    // Suffix prefill [R..2304)
+    TEST_ASSERT(res.ensure_capacity(s0, r_pos, 128, err));
+    auto suf = sm.append_prefill(s0, 128);
+    TEST_ASSERT(suf.ok);
+    res.on_tokens_written(s0, r_pos, 2304);
+
+    // Push 4 buffered <think> preamble tokens in prefill phase.
+    for (int k = 0; k < 4; ++k) {
+        TEST_ASSERT(sm.push_prefill_token(s0, 100 + k));
+        TEST_ASSERT(res.ensure_capacity(s0, 2304 + k, 1, err));
+        auto tk = sm.append_prefill(s0, 1);
+        TEST_ASSERT(tk.ok);
+        res.on_tokens_written(s0, 2304 + k, 2304 + k + 1);
+    }
+    TEST_ASSERT(sm.slot(s0).cur_pos == 2308);
+    TEST_ASSERT(sm.slot(s0).prompt_len == 2308);
+
+    // Exact-mass scores rank evicted unit 7 (chunks 14,15) #1 -> triggers union rewind.
+    std::vector<float> m4_scores(34, 0.1f);
+    m4_scores[14] = m4_scores[15] = 50.0f;
+    const int eff_pin = res.effective_pin_reserve_chunks(s0);
+    const KvFlashRecallGate gate = kvflash_recall_gate(
+        /*turn_found=*/true, r_pos, 2304, 64,
+        res.budget_chunks(), eff_pin, cfg.recall_chunks);
+    TEST_ASSERT(gate.skip == KvFlashRecallSkip::None);
+    KvFlashRecallIn rin;
+    rin.n_pool_blocks = res.budget_chunks();
+    rin.cur_chunk = r_pos / 64;
+    rin.recall_chunks = cfg.recall_chunks;
+    rin.unit = 2;
+    rin.reserve = gate.reserve;
+    rin.pin_reserve_chunks = eff_pin;
+    rin.pinned_chunks = res.pinned_chunks(s0);
+
+    const auto trp = kvflash_think_rewind_plan(
+        m5_picked, m4_scores, rin, 34, /*is_early_eos=*/false, KvFlashThinkRewindCfg{},
+        [&](int u) { return res.is_unit_evicted(s0, u, 2); });
+    TEST_ASSERT(trp.should_rewind);
+    TEST_ASSERT(trp.keep_m5 == 1);
+
+    // Rewind to R, apply union scores, and re-prefill [R..2304).
+    TEST_ASSERT(res.truncate(s0, r_pos));
+    TEST_ASSERT(sm.rewind_to_prefill(s0, r_pos));
+    TEST_ASSERT(sm.slot(s0).cur_pos == r_pos);
+    TEST_ASSERT(sm.slot(s0).prompt_len == 2304);
+    TEST_ASSERT(sm.slot(s0).sample_history.size() == 2304);
+
+    std::vector<int> union_picked;
+    TEST_ASSERT(res.apply_recall(s0, r_pos, 2304, trp.union_scores, /*unit=*/2, &union_picked, err));
+    TEST_ASSERT(!res.is_unit_evicted(s0, 7, 2));  // evicted unit 7 is now resident!
+    TEST_ASSERT(res.ensure_capacity(s0, r_pos, 128, err));
+    auto resuf = sm.append_prefill(s0, 128);
+    TEST_ASSERT(resuf.ok);
+    res.on_tokens_written(s0, r_pos, 2304);
+    TEST_ASSERT(sm.slot(s0).cur_pos == 2304);
+    TEST_ASSERT(res.resident_chunks(s0) <= 24);
+
+    res.clear(s0);
+    sm.retire(s0);
+    TEST_ASSERT(pool.free_block_count() == 200);
+}
+
+TEST_CASE(KvSlotResidencyFixture, test_prefill_output_committed_tokens_protocol) {
+    SeqEngine::StepPlan plan;
+    plan.prefills.push_back({0, 1});
+
+    SeqEngine::StepResult ok_res;
+    SeqEngine::PrefillOutput po;
+    po.slot = 0;
+    po.status = SeqEngine::PrefillOutput::Status::completed;
+    po.committed_tokens = {10, 11, 12};
+    po.token = 13;
+    ok_res.prefills.push_back(po);
+    TEST_ASSERT(validate_step_result(plan, ok_res, 2).empty());
+
+    SeqEngine::StepResult bad_adv;
+    SeqEngine::PrefillOutput pa;
+    pa.slot = 0;
+    pa.status = SeqEngine::PrefillOutput::Status::advanced;
+    pa.committed_tokens = {10};
+    bad_adv.prefills.push_back(pa);
+    TEST_ASSERT(!validate_step_result(plan, bad_adv, 2).empty());
+
+    SeqEngine::StepResult bad_neg;
+    SeqEngine::PrefillOutput pn;
+    pn.slot = 0;
+    pn.status = SeqEngine::PrefillOutput::Status::completed;
+    pn.committed_tokens = {10, -1};
+    pn.token = 13;
+    bad_neg.prefills.push_back(pn);
+    TEST_ASSERT(!validate_step_result(plan, bad_neg, 2).empty());
 }

@@ -157,6 +157,12 @@ public:
     // after a failed forward, keeping the rewound pages reserved on the slot.
     bool rollback_prefill(int slot, int n_tokens);
 
+    // Extend a prefilling slot's pending history by one generated preamble
+    // token (e.g. KVFlash Mode 5 Think-then-Rewind-to-R) so append_prefill(1)
+    // can commit it while the slot remains in prefill phase.
+    bool push_prefill_token(int slot, int32_t token);
+    void pop_prefill_token(int slot);
+
     // Record a finished prefill and expose the slot to decode.
     // Materialize a copied checkpoint into this request's freshly-reserved
     // physical pages. Valid only before ordinary prefill has advanced. The
