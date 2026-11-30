@@ -1112,14 +1112,21 @@ int32_t Qwen35SeqEngine::sample_graph_row(
         src_logits);
 }
 
+bool Qwen35SeqEngine::block_table_delta_fits(
+        int slot, int first_block, size_t count) const {
+    if (count == 0) return true;
+    const ggml_tensor * table = b_.cache_.paged_block_table;
+    return table && slot >= 0 && slot < table->ne[1] && first_block >= 0 &&
+           (uint64_t)first_block + count <= (uint64_t)table->ne[0];
+}
+
 bool Qwen35SeqEngine::upload_block_table_delta(
         int slot, int first_block, const int32_t * blocks, size_t count) {
     if (count == 0) return true;
-    ggml_tensor * table = b_.cache_.paged_block_table;
-    if (!table || slot < 0 || slot >= table->ne[1] || first_block < 0 ||
-        (uint64_t)first_block + count > (uint64_t)table->ne[0]) {
+    if (!block_table_delta_fits(slot, first_block, count)) {
         return false;
     }
+    ggml_tensor * table = b_.cache_.paged_block_table;
     // `blocks` commonly points into a temporary PrefillChunk vector or a
     // stack-local StepAppend. Keep this tiny metadata write synchronous so
     // the backend never observes a source whose lifetime has ended.
@@ -1172,9 +1179,10 @@ Qwen35SeqEngine::PrefillStage Qwen35SeqEngine::stage_prefill_chunk(
                      "prefill K/V allocation failed");
         return PrefillStage{};
     }
-    if (!upload_block_table_delta(
-            slot, chunk.first_new_block, chunk.new_blocks.data(),
-            chunk.new_blocks.size())) {
+    if (!block_table_delta_fits(slot, chunk.first_new_block,
+                                chunk.new_blocks.size())) {
+        // step() reports a clean failure: no rows of this chunk may stay.
+        slots_.rollback_prefill(slot, stage.chunk);
         fail_prefill(
             slot, prefill_outputs, "prefill block-table delta exceeds device capacity",
             "prefill block-table update failed");
@@ -1182,9 +1190,12 @@ Qwen35SeqEngine::PrefillStage Qwen35SeqEngine::stage_prefill_chunk(
     }
 
     stage.rows = std::move(chunk.rows);
+    stage.first_new_block = chunk.first_new_block;
+    stage.new_blocks = std::move(chunk.new_blocks);
     if (!b_.w_.embedder.embed(
             seq.sample_history.data() + stage.kv_pos, stage.chunk,
             embeddings)) {
+        slots_.rollback_prefill(slot, stage.chunk);
         fail_prefill(slot, prefill_outputs, "prefill embed failed",
                      "prefill embedding failed");
         return PrefillStage{};
@@ -2372,8 +2383,21 @@ SeqEngine::StepResult Qwen35SeqEngine::step(const StepPlan & plan) {
     if ((size_t)planned_prefill_tokens +
             (size_t)chain_decode_bucket_width((int)inputs.size()) >
         embed_rows_cap_) {
+        result.state_clean = true;
         return fail_step("step exceeds the input embedding rows");
     }
+
+    // A failure before the compute (staging, graph build or alloc OOM) undoes
+    // the appends, so the scheduler can shed prefills and keep the decoders.
+    SeqSlotManager::StagedAppends staged_rollback(slots_, inputs.size(), plan.prefills.size());
+    struct PendingBlockDelta {
+        int slot;
+        int block_index;
+        int32_t block_id;
+    };
+    std::vector<PendingBlockDelta> decode_table_deltas;
+    decode_table_deltas.reserve(inputs.size());
+
     int max_kv_len = 1;
     for (const StepInput & in : inputs) {
         DecodeOutput out;
@@ -2395,14 +2419,18 @@ SeqEngine::StepResult Qwen35SeqEngine::step(const StepPlan & plan) {
             output_rows_.push_back(compact_row);
             continue;
         }
-        if (app.new_block >= 0 &&
-            !upload_block_table_delta(
-                in.slot, app.new_block_index, &app.new_block, 1)) {
-            out.error = "decode block-table entry exceeds device capacity";
-            decode_outputs.push_back(std::move(out));
-            output_rows_.push_back(compact_row);
-            continue;
+        if (app.new_block >= 0) {
+            if (!block_table_delta_fits(in.slot, app.new_block_index, 1)) {
+                slots_.rollback_step(in.slot);
+                out.error = "decode block-table entry exceeds device capacity";
+                decode_outputs.push_back(std::move(out));
+                output_rows_.push_back(compact_row);
+                continue;
+            }
+            decode_table_deltas.push_back(
+                {in.slot, app.new_block_index, app.new_block});
         }
+        staged_rollback.decode(in.slot);
         compact_row = (int)live_tokens_.size();
         live_tokens_.push_back(in.token);
         live_positions_.push_back(app.position);
@@ -2429,8 +2457,10 @@ SeqEngine::StepResult Qwen35SeqEngine::step(const StepPlan & plan) {
                     "prefill made no progress despite reserved capacity",
                     "prefill scheduler made no progress");
             }
+            result.state_clean = true;
             return fail_step("selected prefill work made no progress");
         }
+        staged_rollback.prefill(slice.slot, prefill.chunk);
         staged_rows += prefill.chunk;
         prefills.push_back(std::move(prefill));
     }
@@ -2547,6 +2577,7 @@ SeqEngine::StepResult Qwen35SeqEngine::step(const StepPlan & plan) {
         (with_prefill &&
          (!sg.paged_query_seq_ids || !sg.paged_query_positions ||
           !sg.logits_row_indices))) {
+        result.state_clean = true;
         return fail_step("packed prefill/decode graph build failed");
     }
 
@@ -2555,6 +2586,7 @@ SeqEngine::StepResult Qwen35SeqEngine::step(const StepPlan & plan) {
     if (with_decode) {
         float * dec_embed = embed_rows_ + (size_t)hidden * n_prefill;
         if (!w.embedder.embed(dec_tokens_.data(), live_count, dec_embed)) {
+            result.state_clean = true;
             return fail_step("decode embedding failed");
         }
         if (decode_bucket > live_count) {
@@ -2716,10 +2748,22 @@ SeqEngine::StepResult Qwen35SeqEngine::step(const StepPlan & plan) {
             state_slot_ids_.data(), 0,
             sizeof(int32_t) * state_slot_ids_.size());
     }
+    // Commit block-table deltas only after graph build and embeddings succeed,
+    // so any earlier clean failure leaves device state untouched.
+    for (const PendingBlockDelta & d : decode_table_deltas) {
+        upload_block_table_delta(d.slot, d.block_index, &d.block_id, 1);
+    }
+    for (size_t i = 0; i < prefills.size(); ++i) {
+        const PrefillStage & prefill = prefills[i];
+        upload_block_table_delta(
+            plan.prefills[i].slot, prefill.first_new_block,
+            prefill.new_blocks.data(), prefill.new_blocks.size());
+    }
     target_io_stage_.set(
         b_.target_backend_, b_.cache_.paged_kv_seq_lens,
         seq_lens_.data(), 0, sizeof(int32_t) * seq_lens_.size());
 
+    staged_rollback.commit();
     ggml_status st = GGML_STATUS_FAILED;
     {
         const Qwen35RoctxRange roctx_compute(

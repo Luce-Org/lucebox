@@ -56,6 +56,14 @@ struct SchedSlot {
     int n_gen_cap = 0;
     int completion_tokens = 0;
     bool client_disconnected = false;
+    bool stream_started = false;
+    // Orphaned prefix leader: client disconnected mid-prefill while other
+    // queued requests wait on this slot's in-flight cache_capture. Kept alive
+    // solely until cache_capture resolves (or all waiters leave).
+    bool capture_orphan = false;
+    int suspend_count = 0;
+    uint64_t resume_after_step = 0;
+    int mixed_shed_count = 0;
     std::optional<ResponseError> error;
     bool finished = false;
     std::vector<int32_t> gen_tokens;   // committed + pending, in order
@@ -162,6 +170,20 @@ void HttpServer::scheduler_loop(SeqEngine & engine) {
     // of the line so FIFO order survives the deferral.
     ServerJob * deferred = nullptr;
     std::chrono::steady_clock::time_point deferred_retry_at{};
+    int deferred_backfill_skips = 0;
+    constexpr int kMaxDeferredBackfill = 4;
+    // Numbers each wait of the deferred job. A backfill that came back busy
+    // is marked with it and not tried again until the deferred job is
+    // retried, so it is not retried on every step and the next candidate gets
+    // its turn.
+    uint64_t deferred_wait = 1;
+    // Jobs whose disk prefix snapshot is currently being read off-thread (or
+    // waiting for the active disk read slot). Held aside so unrelated RAM-hit
+    // or cold requests are not head-of-line blocked by SSD I/O.
+    std::vector<ServerJob *> disk_loading;
+    uint64_t scheduler_step = 0;
+    int mixed_prefill_limit = 0;
+    int mixed_prefill_token_limit = 0;
     // Requests waiting for the prefix another slot is prefilling to be
     // saved (see find_prefix_leader), oldest first. They hold no slot, so
     // the line behind them keeps moving.
@@ -291,6 +313,38 @@ void HttpServer::scheduler_loop(SeqEngine & engine) {
         }
     };
 
+    // Non-blocking immediate response delivery for un-admitted jobs (errors,
+    // n_gen_cap < 1, PFlash prep failures): flushes once without blocking and
+    // hands any remainder to `drains`, so a stalled client can never stall
+    // scheduler_loop.
+    auto drain_buffer = [&](ServerJob * job, ClientSendBuffer buf) {
+        if (job->client_disconnected.load(std::memory_order_acquire)) {
+            finish_job(job);
+            return;
+        }
+        buf.mark_progress(std::chrono::steady_clock::now());
+        bool drained = false;
+        {
+            std::lock_guard<std::mutex> lock(job->write_mu);
+            drained = buf.flush(job->fd) ? buf.empty() : true;
+        }
+        if (drained || buf.pending() > kMaxSlotSendBuffer) {
+            finish_job(job);
+        } else {
+            DrainJob d;
+            d.job = job;
+            d.fd = job->fd;
+            d.send_buffer = std::move(buf);
+            d.deadline = std::chrono::steady_clock::now() + kClientStallTimeout;
+            drains.push_back(std::move(d));
+        }
+    };
+    auto send_or_drain = [&](ServerJob * job, std::string payload) {
+        ClientSendBuffer buf;
+        buf.append(payload);
+        drain_buffer(job, std::move(buf));
+    };
+
     // Advances one slot by a single sampled token — the post-sample path
     // shared by the first (prefill-logits) token and every decode-step token.
     // Note `tok` is by value but not passthrough: the shared budget may
@@ -357,8 +411,17 @@ void HttpServer::scheduler_loop(SeqEngine & engine) {
         s.cache_capture.cancel();
         // Stop monitor-thread heartbeats before queuing terminal frames.
         stop_job_stream(s.job, &s.send_buffer);
-        const double decode_s = std::chrono::duration<double>(
-            std::chrono::steady_clock::now() - s.decode_started_at).count();
+        const auto retire_now = std::chrono::steady_clock::now();
+        double decode_s = 0.0;
+        if (s.prefilling && s.gen_tokens.empty()) {
+            if (s.prefill_s == 0.0) {
+                s.prefill_s = std::chrono::duration<double>(
+                    retire_now - s.started_at).count();
+            }
+        } else {
+            decode_s = std::chrono::duration<double>(
+                retire_now - s.decode_started_at).count();
+        }
         const int prompt_tokens = (int)req.prompt_tokens.size();
         GenTimings gen_timings{
             s.prefill_s,
@@ -370,7 +433,7 @@ void HttpServer::scheduler_loop(SeqEngine & engine) {
         };
         gen_timings.pflash = s.job->pflash_stats;
 
-        if (!s.error) {
+        if (!s.error && !s.capture_orphan) {
             PerfRecord perf;
             perf.prompt_tokens = (int)req.prompt_tokens.size();
             perf.pflash = req.client_prompt_tokens >= 0;
@@ -520,22 +583,17 @@ void HttpServer::scheduler_loop(SeqEngine & engine) {
                 /*effective_prompt_tokens=*/(int)req.prompt_tokens.size(),
             };
             if (req.stream) {
-                if (send_sse_headers(job)) {
-                    bool ok = true;
-                    for (const auto & c : emitter.emit_start()) {
-                        if (!send_job_bytes(job, c.data(), c.size())) { ok = false; break; }
-                    }
-                    if (ok) {
-                        for (const auto & c : emitter.emit_finish(0, &t, n_gen_cap)) {
-                            if (!send_job_bytes(job, c.data(), c.size())) break;
-                        }
-                    }
-                }
+                ClientSendBuffer buf;
+                buf.append(format_sse_headers());
+                for (const auto & c : emitter.emit_start()) buf.append(c);
+                for (const auto & c : emitter.emit_finish(0, &t, n_gen_cap)) buf.append(c);
+                drain_buffer(job, std::move(buf));
             } else {
+                ClientSendBuffer buf;
                 send_nonstream_response(req, job->fd, emitter, {}, n_gen_cap,
-                                        false, false, t);
+                                        false, false, t, &buf);
+                drain_buffer(job, std::move(buf));
             }
-            finish_job(job);
             return AdmissionDisposition::Retired;
         }
 
@@ -627,15 +685,16 @@ void HttpServer::scheduler_loop(SeqEngine & engine) {
             prepared_capture.cancel();
             if (job->report_admission) {
                 job->admission = RoutingAdmission::unfit;
+                finish_job(job);
             } else {
                 const ResponseError error = ResponseError::invalid_request(
                     "admission_failed", "admission failed: " + ar.error);
                 const json body = build_error_response(
                     req.format, error, req.response_id);
-                send_response(job->fd, response_error_http_status(error),
-                              "application/json", body.dump() + "\n");
+                send_or_drain(job, format_http_response(
+                    response_error_http_status(error),
+                    "application/json", body.dump() + "\n"));
             }
-            finish_job(job);
             return AdmissionDisposition::Retired;
         }
         if (ar.status == SeqEngine::AdmitResult::Status::busy) {
@@ -657,9 +716,9 @@ void HttpServer::scheduler_loop(SeqEngine & engine) {
                 "admission_failed", "admission failed: " + ar.error);
             const json body = build_error_response(
                 req.format, error, req.response_id);
-            send_response(job->fd, response_error_http_status(error),
-                          "application/json", body.dump() + "\n");
-            finish_job(job);
+            send_or_drain(job, format_http_response(
+                response_error_http_status(error),
+                "application/json", body.dump() + "\n"));
             return AdmissionDisposition::Retired;
         }
         next_request_id++;
@@ -675,15 +734,20 @@ void HttpServer::scheduler_loop(SeqEngine & engine) {
                                             req.tool_checks_pass));
         emitter->set_chat_codec(chat_codec_.get());
         emitter->set_think_tags_are_tokens(think_tags_are_tokens());
+        ClientSendBuffer init_send_buffer;
+        bool stream_started = false;
+        const auto admit_now = std::chrono::steady_clock::now();
+        init_send_buffer.mark_progress(admit_now);
         if (req.stream) {
-            bool ok = send_sse_headers(job);
-            if (ok) {
-                for (const auto & c : emitter->emit_start()) {
-                    if (!send_job_bytes(job, c.data(), c.size())) {
-                        ok = false;
-                        break;
-                    }
-                }
+            init_send_buffer.append(format_sse_headers());
+            for (const auto & c : emitter->emit_start()) {
+                init_send_buffer.append(c);
+            }
+            bool ok = false;
+            {
+                std::lock_guard<std::mutex> lock(job->write_mu);
+                ok = !job->client_disconnected.load(std::memory_order_acquire) &&
+                     init_send_buffer.flush(job->fd);
             }
             if (!ok) {
                 prepared_capture.cancel();
@@ -691,7 +755,13 @@ void HttpServer::scheduler_loop(SeqEngine & engine) {
                 finish_job(job);
                 return AdmissionDisposition::Retired;
             }
-            start_job_stream(job);
+            // Only arm monitor-thread heartbeats once HTTP/SSE headers have
+            // completely drained to the socket, preventing a heartbeat comment
+            // from interleaving into partial response headers.
+            if (init_send_buffer.empty()) {
+                start_job_stream(job);
+                stream_started = true;
+            }
         }
 
 
@@ -700,6 +770,7 @@ void HttpServer::scheduler_loop(SeqEngine & engine) {
         s.job = job;
         s.fd = job->fd;
         s.prefilling = true;
+        s.stream_started = stream_started;
         s.admission_order = next_admission_order++;
         s.started_at = started_at;
         s.decode_started_at = started_at;  // sane on prefill failure
@@ -711,7 +782,7 @@ void HttpServer::scheduler_loop(SeqEngine & engine) {
             n_gen_cap,
             engine.max_context() - (int)req.prompt_tokens.size() + 1);
         s.emitter = std::move(emitter);
-        s.send_buffer.mark_progress(std::chrono::steady_clock::now());
+        s.send_buffer = std::move(init_send_buffer);
         if (budget_active && !config_.think_close_token_ids.empty() &&
             config_.hard_limit_reply_budget > 0) {
             s.hook.close_token_ids = config_.think_close_token_ids;
@@ -937,9 +1008,44 @@ void HttpServer::scheduler_loop(SeqEngine & engine) {
             : ResponseError::internal("server_error", job->pflash_error);
         const json body = build_error_response(
             req.format, error, req.response_id);
-        send_response(job->fd, response_error_http_status(error),
-                      "application/json", body.dump() + "\n");
-        finish_job(job);
+        send_or_drain(job, format_http_response(
+            response_error_http_status(error),
+            "application/json", body.dump() + "\n"));
+    };
+
+    auto has_live_waiters = [&](int leader_idx, uint64_t leader_order, int cut) {
+        if (cut <= 0) return false;
+        for (const PrefixWaiter & w : prefix_waiters) {
+            if (w.leader == leader_idx && w.leader_order == leader_order &&
+                w.cut == cut &&
+                !w.job->client_disconnected.load(std::memory_order_acquire)) {
+                return true;
+            }
+        }
+        return false;
+    };
+
+    // Returns true when the disconnected slot stays alive as a capture_orphan
+    // to finish its shared-prefix capture for connected waiters.
+    auto handle_slot_disconnect = [&](int idx) -> bool {
+        SchedSlot & s = slots[(size_t)idx];
+        s.client_disconnected = true;
+        const bool keep_for_waiters =
+            s.prefilling && !parked(idx) && s.cache_capture.active() &&
+            has_live_waiters(idx, s.admission_order,
+                             s.cache_capture.target_tokens());
+        if (!keep_for_waiters) return false;
+        if (!s.capture_orphan) {
+            s.capture_orphan = true;
+            stop_job_stream(s.job, &s.send_buffer);
+            s.send_buffer = ClientSendBuffer{};
+            std::fprintf(stderr,
+                "[pc] %s disconnected while prefilling %d-token shared "
+                "prefix for waiting requests — finishing capture\n",
+                s.job->req.response_id.c_str(),
+                s.cache_capture.target_tokens());
+        }
+        return true;
     };
 
     while (true) {
@@ -960,30 +1066,120 @@ void HttpServer::scheduler_loop(SeqEngine & engine) {
             finish_job(it->job);
             it = prefix_waiters.erase(it);
         }
-        // Phase 1 — Admission: deferred job first (FIFO), then the queue.
+        // Drop disconnected disk-loading and deferred jobs immediately so
+        // cancelled clients never hold up the head of the queue.
+        for (auto it = disk_loading.begin(); it != disk_loading.end();) {
+            if (!(*it)->client_disconnected.load(std::memory_order_acquire)) {
+                ++it;
+                continue;
+            }
+            kv_cache_.drop_read(*it);
+            finish_job(*it);
+            it = disk_loading.erase(it);
+        }
+        if (deferred &&
+            deferred->client_disconnected.load(std::memory_order_acquire)) {
+            kv_cache_.drop_read(deferred);
+            finish_job(deferred);
+            deferred = nullptr;
+            deferred_retry_at = {};
+            ++deferred_wait;
+        }
+        // Phase 1 — Admission: ready disk-loads, deferred head (with bounded
+        // short-prompt backfill while waiting on KV backoff), ready prefix
+        // waiters, then the queue (with bounded warm-prefix ordering).
         // Blocking dequeue only when idle; between decode steps only a poll.
         // Engines reject atomically when their current slot, staging, or
         // reserved-capacity limit is reached, so policy stays model-neutral.
         auto idle_admission_deadline =
             std::chrono::steady_clock::time_point{};
-        while (live_slots < n_slots && !stopping_.load()) {
-            // A deferred job owns the front of the line, so nothing else may
-            // be admitted while its retry backoff is still running.
-            if (deferred &&
-                std::chrono::steady_clock::now() < deferred_retry_at) {
-                break;
+        bool disk_loading_checked = false;
+        bool backfill_blocked = false;
+        bool prefix_aware_blocked = false;
+        int admit_attempts = 0;
+        const int max_admit_attempts = std::max(16, n_slots * 4);
+        // The longest prompt that may backfill behind the deferred job while
+        // its backoff runs, 0 for none: shorter than half of it, within the
+        // free KV pool, a bounded number of times per deferred job.
+        const auto backfill_limit = [&](std::chrono::steady_clock::time_point now) -> size_t {
+            if (!deferred || now >= deferred_retry_at || backfill_blocked ||
+                deferred_backfill_skips >= kMaxDeferredBackfill) {
+                return 0;
             }
-            // Retry the deferred job first; it was already queued ahead of
-            // everything still in the queue.
-            ServerJob * job = deferred;
-            deferred = nullptr;
+            const auto pool_tok = engine.kv_pool_tokens();
+            if (pool_tok.total <= 0 || pool_tok.free <= 0) return 0;
+            return std::min<size_t>(deferred->req.prompt_tokens.size() / 2,
+                                    static_cast<size_t>(pool_tok.free));
+        };
+        while (live_slots < n_slots && !stopping_.load() &&
+               admit_attempts < max_admit_attempts) {
+            ++admit_attempts;
+            const auto now = std::chrono::steady_clock::now();
+            ServerJob * job = nullptr;
+            ServerJob * dequeued_prev = nullptr;
             bool woke_from_idle = false;
-            // Then the waiters whose shared prefix is ready (they were
-            // dequeued before anything still in the queue).
+            bool from_disk_loading = false;
+            bool was_deferred = false;
+            bool backfilled = false;
+            bool promoted_from_queue = false;
+
+            // 1. Poll off-thread disk prefix reads without head-of-line
+            // blocking unrelated queued requests. Behind a deferred job only
+            // the ones that may backfill.
+            if (!disk_loading_checked && !disk_loading.empty()) {
+                const size_t max_len = deferred ? backfill_limit(now)
+                                                : std::numeric_limits<size_t>::max();
+                int ready_idx = -1;
+                int first_idx = -1;
+                for (size_t i = 0; i < disk_loading.size(); ++i) {
+                    const ServerJob * cand = disk_loading[i];
+                    if (deferred && (cand->req.prompt_tokens.size() > max_len ||
+                                     cand->backfill_busy_wait == deferred_wait)) {
+                        continue;
+                    }
+                    if (first_idx < 0) first_idx = (int)i;
+                    if (kv_cache_.read_done(cand)) {
+                        ready_idx = (int)i;
+                        break;
+                    }
+                }
+                if (ready_idx < 0 && !kv_cache_.has_active_read()) {
+                    ready_idx = first_idx;  // kick off the next queued disk read
+                }
+                if (ready_idx >= 0) {
+                    job = disk_loading[(size_t)ready_idx];
+                    disk_loading.erase(disk_loading.begin() + ready_idx);
+                    from_disk_loading = true;
+                    backfilled = deferred != nullptr;
+                } else if (!deferred) {
+                    disk_loading_checked = true;
+                }
+            }
+
+            // 2. Retry the deferred job when its backoff expires; while its
+            // backoff is active, allow bounded backfilling of strictly shorter
+            // prompts that fit the currently free KV pool without starving it.
+            if (!job && deferred) {
+                if (now >= deferred_retry_at) {
+                    job = deferred;
+                    deferred = nullptr;
+                    was_deferred = true;
+                    ++deferred_wait;
+                } else if (const size_t max_short = backfill_limit(now)) {
+                    job = try_dequeue_shorter_than(max_short, 16, deferred_wait,
+                                                   &dequeued_prev);
+                    backfilled = job != nullptr;
+                    if (!job) break;
+                } else {
+                    break;
+                }
+            }
+            // 3. Waiters whose shared prefix is ready (they were dequeued
+            // before anything still in the queue).
             if (!job) job = take_ready_waiter();
             const bool fresh = job == nullptr;
             if (!job) {
-                if (live_slots == 0 && drains.empty()) {
+                if (live_slots == 0 && drains.empty() && disk_loading.empty()) {
                     // Fully idle: no stream is waiting on us, so give the
                     // scratch memory back and park in a blocking dequeue.
                     publish_live_count();
@@ -1014,13 +1210,25 @@ void HttpServer::scheduler_loop(SeqEngine & engine) {
                             : dequeue_for(std::chrono::milliseconds(5));
                     }
                     woke_from_idle = job != nullptr;
+                } else if (live_slots == 0 && drains.empty()) {
+                    // Disk read(s) in flight while idle: wake on new arrivals
+                    // or poll disk-read completion every 2 ms.
+                    job = dequeue_for(std::chrono::milliseconds(2));
                 } else {
                     // A fresh idle transition may spend its bounded batching
                     // window here; all ongoing decode paths only poll.
-                    const auto now = std::chrono::steady_clock::now();
                     if (idle_admission_deadline > now) {
                         job = dequeue_for(idle_admission_deadline - now);
                         if (!job) idle_admission_deadline = {};
+                    } else if (!prefix_aware_blocked && kv_cache_.plans(false)) {
+                        job = try_dequeue_prefix_aware(
+                            [&](const ServerJob * cand) {
+                                return prefix_cache_.fast_cached_prefix_len(
+                                    cand->req.prompt_tokens);
+                            },
+                            /*max_scan=*/16, /*max_skips=*/4, /*min_gain=*/512,
+                            &dequeued_prev);
+                        promoted_from_queue = job != nullptr && dequeued_prev != nullptr;
                     } else {
                         job = try_dequeue();
                     }
@@ -1054,10 +1262,10 @@ void HttpServer::scheduler_loop(SeqEngine & engine) {
                 const int leader = find_prefix_leader(job);
                 if (leader >= 0) {
                     const SchedSlot & l = slots[(size_t)leader];
-                    const auto now = std::chrono::steady_clock::now();
+                    const auto wnow = std::chrono::steady_clock::now();
                     if (job->parallel_started_at ==
                             std::chrono::steady_clock::time_point{}) {
-                        job->parallel_started_at = now;
+                        job->parallel_started_at = wnow;
                     }
                     PrefixWaiter w;
                     w.job = job;
@@ -1065,8 +1273,8 @@ void HttpServer::scheduler_loop(SeqEngine & engine) {
                     w.leader_order = l.admission_order;
                     w.cut = l.cache_capture.target_tokens();
                     w.leader_left = l.prompt_left;
-                    w.since = now;
-                    w.progressed_at = now;
+                    w.since = wnow;
+                    w.progressed_at = wnow;
                     std::fprintf(stderr,
                         "[pc] %s waits for the %d-token prefix %s is "
                         "prefilling (prompt %zu tokens)\n",
@@ -1079,18 +1287,37 @@ void HttpServer::scheduler_loop(SeqEngine & engine) {
             }
             const AdmissionDisposition outcome = admit_job(job);
             if (outcome == AdmissionDisposition::Loading) {
-                deferred = job;
-                deferred_retry_at = std::chrono::steady_clock::now() +
-                                    std::chrono::milliseconds(2);
-                break;  // keep decoding while the disk read runs
+                disk_loading.push_back(job);
+                if (from_disk_loading) disk_loading_checked = true;
+                continue;  // non-blocking: admit other queued jobs while SSD reads
             }
             if (outcome == AdmissionDisposition::Deferred) {
+                if (backfilled) {
+                    job->backfill_busy_wait = deferred_wait;
+                    if (from_disk_loading) {
+                        disk_loading.insert(disk_loading.begin(), job);
+                    } else {
+                        requeue_after(job, dequeued_prev);
+                    }
+                    backfill_blocked = true;
+                    break;
+                }
+                if (promoted_from_queue) {
+                    // A promoted warm-prefix job that cannot fit must not
+                    // displace the FIFO head into `deferred`: return it to its
+                    // queue spot and let the FIFO head try next.
+                    requeue_after(job, dequeued_prev, /*undo_skips=*/true);
+                    prefix_aware_blocked = true;
+                    continue;
+                }
+                if (!was_deferred) deferred_backfill_skips = 0;
                 deferred = job;
                 deferred_retry_at = std::chrono::steady_clock::now() +
                                     std::chrono::seconds(1);
                 break;  // wait for a retire to free blocks
             }
             if (outcome == AdmissionDisposition::Admitted) {
+                if (backfilled) ++deferred_backfill_skips;
                 if (woke_from_idle && n_slots > 1 &&
                     config_.admission_coalesce_ms > 0) {
                     idle_admission_deadline =
@@ -1106,6 +1333,12 @@ void HttpServer::scheduler_loop(SeqEngine & engine) {
         // Phase 2 — Idle: no slot to step, so only the drains need service.
         if (live_slots == 0) {
             service_drains();
+            if (!disk_loading.empty()) {
+                if (!drains.empty() || deferred) {
+                    std::this_thread::sleep_for(std::chrono::milliseconds(2));
+                }
+                continue;
+            }
             if (deferred) {
                 // A defensive busy response with no live sequence must not
                 // turn the worker into a tight retry loop. Real capacity
@@ -1124,17 +1357,22 @@ void HttpServer::scheduler_loop(SeqEngine & engine) {
             continue;                 // dequeue() blocks in admission
         }
 
-        // Retire cancellations before spending another model step.
+        // Retire cancellations before spending another model step — except an
+        // orphaned prefix leader whose in-flight capture is actively awaited
+        // by connected waiters (handoff completes the capture then retires).
         for (int i = 0; i < n_slots; ++i) {
             SchedSlot & s = slots[(size_t)i];
-            if (s.job && s.job->client_disconnected.load(
-                    std::memory_order_acquire)) {
-                s.client_disconnected = true;
-                s.finished = true;
-                retire_slot(i);
-            }
+            if (!s.job) continue;
+            const bool disconnected =
+                s.client_disconnected ||
+                s.job->client_disconnected.load(std::memory_order_acquire);
+            if (!disconnected) continue;
+            if (handle_slot_disconnect(i)) continue;
+            s.finished = true;
+            retire_slot(i);
         }
         if (live_slots == 0) continue;
+        ++scheduler_step;
 
         if (offload_budget) {
             int resident = 0, oldest = -1;
@@ -1148,8 +1386,11 @@ void HttpServer::scheduler_loop(SeqEngine & engine) {
             // unless the engine reports comfortable headroom — restoring then
             // cannot re-trigger eviction on the next step, and a parked
             // request behind one long resident would otherwise wait the whole
-            // generation. One resume per pass keeps the cadence bounded.
-            if (oldest >= 0 &&
+            // generation. Repeat suspensions apply a bounded step cooldown
+            // while residents remain active to suppress ping-pong thrashing.
+            const bool cooldown_clear = oldest >= 0 &&
+                (resident == 0 || scheduler_step >= slots[(size_t)oldest].resume_after_step);
+            if (cooldown_clear &&
                 (resident == 0 || engine.kv_restore_feasible(oldest))) {
                 const bool drained = resident == 0;
                 const auto oldest_state = engine.kv_offload_state(oldest);
@@ -1262,8 +1503,19 @@ void HttpServer::scheduler_loop(SeqEngine & engine) {
             if (decoders_turn) {
                 step_plan.prefills.clear();
             } else {
+                auto plan_limits = limits;
+                if (mixed_prefill_limit > 0 && !step_plan.decode.empty()) {
+                    plan_limits.max_prefill_sequences =
+                        std::min(plan_limits.max_prefill_sequences, mixed_prefill_limit);
+                    if (mixed_prefill_token_limit > 0) {
+                        plan_limits.max_prefill_tokens_total =
+                            std::min(plan_limits.max_prefill_tokens_total, mixed_prefill_token_limit);
+                        plan_limits.max_prefill_tokens_per_sequence =
+                            std::min(plan_limits.max_prefill_tokens_per_sequence, mixed_prefill_token_limit);
+                    }
+                }
                 plan_prefill_slices_into(
-                    prefill_candidates, limits, step_plan.prefills,
+                    prefill_candidates, plan_limits, step_plan.prefills,
                     prefill_round_robin_start);
             }
             long_prompt_in_step = std::any_of(step_plan.prefills.begin(), step_plan.prefills.end(),
@@ -1278,23 +1530,82 @@ void HttpServer::scheduler_loop(SeqEngine & engine) {
             for (auto & input : step_plan.decode) input.allow_speculation = false;
             if (engine.reserve_decode(step_plan)) break;
 
-            std::vector<int> residents;
+            // Drop any orphaned prefix leader directly instead of copying its
+            // KV to RAM only to retire it on the next pass (or suspending a
+            // connected client).
+            int orphan_victim = -1;
+            int64_t orphan_reclaim = -1;
+            uint64_t orphan_order = 0;
+            for (int i = 0; i < n_slots; ++i) {
+                const SchedSlot & s = slots[(size_t)i];
+                if (!s.job || !s.capture_orphan || parked(i)) continue;
+                const auto fp = engine.kv_offload_footprint(i);
+                if (orphan_victim < 0 ||
+                    fp.reclaimable_tokens > orphan_reclaim ||
+                    (fp.reclaimable_tokens == orphan_reclaim &&
+                     s.admission_order > orphan_order)) {
+                    orphan_victim = i;
+                    orphan_reclaim = fp.reclaimable_tokens;
+                    orphan_order = s.admission_order;
+                }
+            }
+            if (orphan_victim >= 0) {
+                retire_slot(orphan_victim);
+                build_plan();
+                continue;
+            }
+
+            struct ResidentCandidate {
+                int slot = -1;
+                int tier = 0;  // 0: mostly exclusive/unknown, 1: mostly shared, 2: zero reclaimable
+                int64_t reclaimable = -1;
+                uint64_t order = 0;
+            };
+            std::vector<ResidentCandidate> residents;
             size_t used_bytes = 0;
             for (int i = 0; i < n_slots; ++i) {
                 if (!slots[(size_t)i].job) continue;
                 const auto state = engine.kv_offload_state(i);
                 used_bytes += state.bytes;
-                if (!state.parked) residents.push_back(i);
+                if (!state.parked) {
+                    const auto fp = engine.kv_offload_footprint(i);
+                    int tier = 0;
+                    if (fp.reclaimable_tokens == 0) {
+                        tier = 2;
+                    } else if (fp.reclaimable_tokens > 0 && fp.total_tokens > 0 &&
+                               fp.reclaimable_tokens * 4 < fp.total_tokens) {
+                        tier = 1;
+                    }
+                    residents.push_back({
+                        i, tier, fp.reclaimable_tokens,
+                        slots[(size_t)i].admission_order});
+                }
             }
-            std::sort(residents.begin(), residents.end(), [&](int a, int b) {
-                return slots[(size_t)a].admission_order > slots[(size_t)b].admission_order;
-            });
+            std::sort(residents.begin(), residents.end(),
+                [&](const ResidentCandidate & a, const ResidentCandidate & b) {
+                    if (offload_budget) {
+                        if (a.tier != b.tier) return a.tier < b.tier;
+                        if (a.tier == 1 && a.reclaimable != b.reclaimable)
+                            return a.reclaimable > b.reclaimable;
+                    }
+                    return a.order > b.order;
+                });
+            auto record_suspend_backoff = [&](int victim) {
+                SchedSlot & vs = slots[(size_t)victim];
+                // 4, 8, 16, then 32 steps from its second suspension on.
+                if (++vs.suspend_count >= 2) {
+                    vs.resume_after_step = scheduler_step +
+                        (uint64_t(4) << std::min(vs.suspend_count - 2, 3));
+                }
+            };
             bool saved = false;
             std::string error;
             if (offload_budget && residents.size() > 1) {
                 const size_t available = offload_budget - std::min(offload_budget, used_bytes);
-                for (int victim : residents) {
+                for (const ResidentCandidate & cand : residents) {
+                    const int victim = cand.slot;
                     if (engine.offload_kv(victim, available, error)) {
+                        record_suspend_backoff(victim);
                         std::fprintf(stderr, "[parallel] slot %d suspended to RAM (%zu bytes)\n",
                                      victim, engine.kv_offload_state(victim).bytes);
                         saved = true;
@@ -1304,21 +1615,25 @@ void HttpServer::scheduler_loop(SeqEngine & engine) {
                 }
             }
             if (!saved) {
-                // No checkpoint fit the RAM cap: park the newest decoder for
-                // recompute. With recovery disabled, fail only that request
-                // before compute, then retry the remaining cohort.
-                // Prefer the newest decoder whose KV its token history can
-                // rebuild; if none can be, the newest decoder is failed below.
+                // No checkpoint fit the RAM cap: with recovery enabled, park
+                // the highest-priority recomputable decoder for recompute;
+                // otherwise fail the newest decoder before compute and retry
+                // the remaining cohort.
                 int victim = -1, fallback = -1;
-                for (int candidate : residents) {
+                for (const ResidentCandidate & cand : residents) {
+                    const int candidate = cand.slot;
                     if (slots[(size_t)candidate].prefilling) continue;
                     if (fallback < 0) fallback = candidate;
-                    if (engine.kv_recomputable(candidate)) { victim = candidate; break; }
+                    if (offload_budget && engine.kv_recomputable(candidate)) {
+                        victim = candidate;
+                        break;
+                    }
                 }
                 if (victim < 0) victim = fallback;
                 if (victim < 0) break; // engines reserve prefills at admission
                 auto & s = slots[(size_t)victim];
                 if (offload_budget && engine.evict_kv(victim, s.pending_tok, error)) {
+                    record_suspend_backoff(victim);
                     std::fprintf(stderr,
                         "[parallel] slot %d parked for KV recompute\n", victim);
                     publish_live_count();
@@ -1340,46 +1655,63 @@ void HttpServer::scheduler_loop(SeqEngine & engine) {
         const auto step_started = !step_plan.prefills.empty() && !step_plan.decode.empty()
             ? std::chrono::steady_clock::now()
             : std::chrono::steady_clock::time_point{};
-        SeqEngine::StepResult step_result = engine.step(step_plan);
-        // Long prompt work shares the time with the decoding requests, from
-        // its first chunk to its last; a short prompt (an agent's next turn,
-        // even when a prefix capture splits it in two forwards) does not hold
-        // them up. The work is every prompt still prefilling, not one: an
-        // agent's subagents arrive together, each prompt short, and the
-        // decoding requests beside them would otherwise wait for all of them.
-        if (!step_plan.prefills.empty()) {
-            const auto step_limits = engine.step_plan_limits((int)step_plan.decode.size());
-            const int long_prompt_tokens = step_limits.time_share_prompt_tokens > 0
-                ? step_limits.time_share_prompt_tokens
-                : step_limits.max_prefill_tokens_per_sequence;
-            long long prompt_work = 0;
-            for (int i = 0; i < n_slots; ++i) {
-                const SchedSlot & s = slots[(size_t)i];
-                if (s.job && s.prefilling) prompt_work += s.prompt_new;
+        // A result that breaks the step protocol fails the whole step.
+        const auto run_step = [&] {
+            SeqEngine::StepResult result = engine.step(step_plan);
+            const std::string protocol_error =
+                validate_step_result(step_plan, result, n_slots);
+            if (!protocol_error.empty()) {
+                result.decode.clear();
+                result.prefills.clear();
+                result.state_clean = false;
+                result.error = "engine step protocol violation: " + protocol_error;
             }
-            const bool long_prompt = prompt_work > long_prompt_tokens;
-            for (const PrefillSlice & slice : step_plan.prefills) {
-                SchedSlot & s = slots[(size_t)slice.slot];
-                if (s.prompt_left != std::numeric_limits<int>::max())
-                    s.prompt_left = std::max(0, s.prompt_left - slice.max_tokens);
-            }
-            if (long_prompt && !step_plan.decode.empty()) {
-                const double share = step_limits.prefill_time_share;
-                if (share > 0.0 && share < 1.0) {
-                    const auto now = std::chrono::steady_clock::now();
-                    decode_only_until = now + std::chrono::duration_cast<
-                        std::chrono::steady_clock::duration>(
-                            (now - step_started) * ((1.0 - share) / share));
+            return result;
+        };
+        SeqEngine::StepResult step_result = run_step();
+
+        // Clean mixed-step failure isolation: when a mixed prefill+decode step
+        // fails before mutating device state (e.g. mixed graph VRAM OOM), shed
+        // the prefill slices and retry decode-only so live decoding clients
+        // stay healthy instead of failing the entire batch.
+        if (!step_result.ok() && step_result.state_clean &&
+            !step_plan.decode.empty() && !step_plan.prefills.empty()) {
+            const std::vector<PrefillSlice> shed = step_plan.prefills;
+            const std::string shed_error = step_result.error;
+            std::fprintf(stderr,
+                "[parallel] mixed step failed cleanly (%s) — shedding %zu "
+                "prefill slice(s) and retrying decode-only\n",
+                shed_error.c_str(), shed.size());
+            step_plan.prefills.clear();
+            // One token per sequence: without the prefills a chain round
+            // could reserve more pages than the step that just fit.
+            for (auto & input : step_plan.decode) input.allow_speculation = false;
+            if (engine.reserve_decode(step_plan)) {
+                step_result = run_step();
+                if (step_result.ok()) {
+                    decode_only_until = std::chrono::steady_clock::now() +
+                                        std::chrono::milliseconds(50);
+                    if (shed.size() > 1) {
+                        // Try a narrower mixed batch (both sequence count and
+                        // total prefill rows) before charging any individual
+                        // prefill with a failure strike.
+                        mixed_prefill_limit =
+                            std::max(1, static_cast<int>(shed.size()) / 2);
+                        int shed_tokens = 0;
+                        for (const PrefillSlice & slice : shed) {
+                            shed_tokens += slice.max_tokens;
+                        }
+                        mixed_prefill_token_limit = std::max(1, shed_tokens / 2);
+                    } else {
+                        SchedSlot & ps = slots[(size_t)shed[0].slot];
+                        if (ps.job && ++ps.mixed_shed_count >= 3) {
+                            ps.error = to_response_error(
+                                {GenerateErrorCode::PrefillFailed, shed_error});
+                            ps.finished = true;
+                        }
+                    }
                 }
             }
-        }
-        const std::string protocol_error =
-            validate_step_result(step_plan, step_result, n_slots);
-        if (!protocol_error.empty()) {
-            step_result.decode.clear();
-            step_result.prefills.clear();
-            step_result.error =
-                "engine step protocol violation: " + protocol_error;
         }
 
         if (!step_result.ok()) {
@@ -1395,6 +1727,43 @@ void HttpServer::scheduler_loop(SeqEngine & engine) {
                 }
             }
             continue;
+        }
+        // Long prompt work shares the time with the decoding requests, from
+        // its first chunk to its last; a short prompt (an agent's next turn,
+        // even when a prefix capture splits it in two forwards) does not hold
+        // them up. The work is every prompt still prefilling, not one: an
+        // agent's subagents arrive together, each prompt short, and the
+        // decoding requests beside them would otherwise wait for all of them.
+        if (!step_plan.prefills.empty()) {
+            if (!step_plan.decode.empty()) {
+                mixed_prefill_limit = 0;
+                mixed_prefill_token_limit = 0;
+            }
+            const auto step_limits = engine.step_plan_limits((int)step_plan.decode.size());
+            const int long_prompt_tokens = step_limits.time_share_prompt_tokens > 0
+                ? step_limits.time_share_prompt_tokens
+                : step_limits.max_prefill_tokens_per_sequence;
+            long long prompt_work = 0;
+            for (int i = 0; i < n_slots; ++i) {
+                const SchedSlot & s = slots[(size_t)i];
+                if (s.job && s.prefilling) prompt_work += s.prompt_new;
+            }
+            const bool long_prompt = prompt_work > long_prompt_tokens;
+            for (const PrefillSlice & slice : step_plan.prefills) {
+                SchedSlot & s = slots[(size_t)slice.slot];
+                s.mixed_shed_count = 0;
+                if (s.prompt_left != std::numeric_limits<int>::max())
+                    s.prompt_left = std::max(0, s.prompt_left - slice.max_tokens);
+            }
+            if (long_prompt && !step_plan.decode.empty()) {
+                const double share = step_limits.prefill_time_share;
+                if (share > 0.0 && share < 1.0) {
+                    const auto now = std::chrono::steady_clock::now();
+                    decode_only_until = now + std::chrono::duration_cast<
+                        std::chrono::steady_clock::duration>(
+                            (now - step_started) * ((1.0 - share) / share));
+                }
+            }
         }
         for (const auto & out : step_result.decode) {
             if (out.slot < 0 || out.slot >= n_slots) continue;
@@ -1439,8 +1808,18 @@ void HttpServer::scheduler_loop(SeqEngine & engine) {
                 s.finished = true;
                 continue;
             }
+            if (s.capture_orphan) {
+                // Orphaned leader retires immediately once its capture lands
+                // (or prefill finishes) so waiting requests can restore it.
+                if (!s.cache_capture.active() ||
+                    out.status == PrefillStatus::completed) {
+                    s.finished = true;
+                }
+                continue;
+            }
             if (out.status == PrefillStatus::completed) {
                 s.prefilling = false;
+                s.stream_started = true;  // never re-arm prefill heartbeats after decode starts
                 publish_live_count();
                 // A prefill lane just became reusable, so the FIFO head may
                 // be admissible even though no KV blocks were retired.
@@ -1472,11 +1851,18 @@ void HttpServer::scheduler_loop(SeqEngine & engine) {
                     flush_ok = s.send_buffer.flush(s.fd);
                 }
                 if (!flush_ok) {
-                    s.client_disconnected = true;
-                    s.finished = true;
+                    if (!handle_slot_disconnect(i)) {
+                        s.finished = true;
+                    }
                     continue;
                 }
-                if (s.send_buffer.empty()) continue;
+                if (s.send_buffer.empty()) {
+                    if (s.job->req.stream && s.prefilling && !s.stream_started) {
+                        start_job_stream(s.job);
+                        s.stream_started = true;
+                    }
+                    continue;
+                }
                 if (!have_now) {
                     now = std::chrono::steady_clock::now();
                     have_now = true;
@@ -1485,8 +1871,9 @@ void HttpServer::scheduler_loop(SeqEngine & engine) {
                                               kMaxSlotSendBuffer)) {
                     std::fprintf(stderr,
                         "[parallel] slot %d client stalled — dropping stream\n", i);
-                    s.client_disconnected = true;
-                    s.finished = true;
+                    if (!handle_slot_disconnect(i)) {
+                        s.finished = true;
+                    }
                 }
             }
         }
@@ -1540,6 +1927,17 @@ void HttpServer::scheduler_loop(SeqEngine & engine) {
         finish_job(w.job);
     }
     prefix_waiters.clear();
+    for (ServerJob * loading : disk_loading) {
+        const ParsedRequest & req = loading->req;
+        const ResponseError error = ResponseError::unavailable(
+            "server_shutting_down", "server shutting down");
+        const json body = build_error_response(
+            req.format, error, req.response_id);
+        send_response(loading->fd, response_error_http_status(error),
+                      "application/json", body.dump() + "\n");
+        finish_job(loading);
+    }
+    disk_loading.clear();
     if (deferred) {
         // No response has been committed for a deferred admission.
         const ParsedRequest & req = deferred->req;

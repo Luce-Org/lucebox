@@ -128,6 +128,9 @@ public:
     bool reserve_decode(const StepPlan & plan) override;
     size_t kv_offload_capacity() const override { return offload_.capacity(); }
     KvOffloadState kv_offload_state(int slot) const override { return offload_.state(slot); }
+    KvOffloadFootprint kv_offload_footprint(int slot) const override {
+        return slots_.kv_offload_footprint(slot);
+    }
     bool offload_kv(int slot, size_t bytes, std::string & error) override {
         return offload_.suspend(slot, bytes, error);
     }
@@ -156,6 +159,8 @@ private:
         int chunk = 0;
         bool commit = false;
         std::vector<int64_t> rows;
+        int first_new_block = 0;
+        std::vector<int32_t> new_blocks;
         // Axis-major [4 x chunk] rotary positions when the slot holds images;
         // empty means the plain kv_pos + i positions.
         std::vector<int32_t> positions;
@@ -198,6 +203,7 @@ private:
     int idle_prefill_tokens_;
     int prefill_quantum_;
 
+    bool block_table_delta_fits(int slot, int first_block, size_t count) const;
     bool upload_block_table_delta(int slot, int first_block,
                                   const int32_t * blocks, size_t count);
     void fail_prefill(int slot, std::vector<PrefillOutput> & outputs,
