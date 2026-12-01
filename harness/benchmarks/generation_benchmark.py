@@ -25,6 +25,8 @@ from typing import Any
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 from math_scoring import _extract_boxed, _math_equiv
 
+DEFAULT_MAX_TOKENS = 256
+
 
 def load_cases(path: Path) -> list[dict[str, Any]]:
     cases: list[dict[str, Any]] = []
@@ -261,6 +263,7 @@ def run_case(
     gold_results = [r["gold_correct"] for r in runs if r["gold_correct"] is not None]
     return {
         "id": case["id"],
+        "max_tokens": max_tokens,
         "description": case.get("description", ""),
         "expect_contains": case.get("expect_contains", []),
         "expect_regex": case.get("expect_regex", []),
@@ -281,15 +284,25 @@ def run_case(
 
 def cmd_run(args: argparse.Namespace) -> int:
     cases = load_cases(Path(args.prompts))
+    if args.max_tokens is not None and args.max_tokens < 1:
+        raise ValueError("--max-tokens must be positive")
+    case_limits = [
+        args.max_tokens if args.max_tokens is not None else case.get("max_tokens", DEFAULT_MAX_TOKENS)
+        for case in cases
+    ]
+    for case, limit in zip(cases, case_limits, strict=True):
+        if type(limit) is not int or limit < 1:
+            raise ValueError(f"{case['id']}: max_tokens must be a positive integer")
+
     results = []
-    for case in cases:
+    for case, limit in zip(cases, case_limits, strict=True):
         print(f"[bench] {args.name}: {case['id']}", end="", flush=True)
         result = run_case(
             case=case,
             base_url=args.url,
             api_key=args.api_key,
             model=args.model,
-            max_tokens=args.max_tokens,
+            max_tokens=limit,
             temperature=args.temperature,
             timeout=args.timeout,
             repeats=args.repeats,
@@ -308,7 +321,7 @@ def cmd_run(args: argparse.Namespace) -> int:
         "model": args.model,
         "created_at": dt.datetime.now(dt.UTC).isoformat(),
         "prompts": str(Path(args.prompts)),
-        "max_tokens": args.max_tokens,
+        "max_tokens": max(case_limits, default=args.max_tokens or DEFAULT_MAX_TOKENS),
         "temperature": args.temperature,
         "repeats": args.repeats,
         "cases": results,
@@ -459,7 +472,10 @@ def build_parser() -> argparse.ArgumentParser:
     run.add_argument("--model", required=True)
     run.add_argument("--prompts", default=str(Path(__file__).with_name("prompts") / "generation_smoke.jsonl"))
     run.add_argument("--json-out", required=True)
-    run.add_argument("--max-tokens", type=int, default=256)
+    run.add_argument(
+        "--max-tokens", type=int,
+        help=f"Override every case's token budget (unconfigured cases default to {DEFAULT_MAX_TOKENS})",
+    )
     run.add_argument("--temperature", type=float, default=0.0)
     run.add_argument("--timeout", type=float, default=600.0)
     run.add_argument("--repeats", type=int, default=1)
