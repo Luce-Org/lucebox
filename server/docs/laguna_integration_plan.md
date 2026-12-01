@@ -58,7 +58,7 @@ No libllama dependency in dflash runtime. Keep ggml-only stack. (libllama+LAGUNA
    - For Laguna arch, use `LagunaTargetCache` + `build_laguna_graph` instead of qwen35 equivalents
    - Adjust per-layer-head-count in attention buffer sizing
    - PFlash drafter call unchanged (drafter is Qwen3.5-0.8B regardless of target)
-   - Cross-tokenizer mapping (Qwen3 IDs → Laguna IDs): byte-level round-trip via existing optimizations/pflash/ Python module OR port to C++ helper
+   - Cross-tokenizer mapping (Qwen3 IDs → Laguna IDs): byte-level round-trip (implemented in [`server/scripts/laguna_pflash_niah.py`](../scripts/laguna_pflash_niah.py) for benchmarking) OR port to C++ helper
 
 ## Phasing
 

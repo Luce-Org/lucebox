@@ -14,6 +14,7 @@
 
 #pragma once
 
+#include <cstddef>
 #include <cstdint>
 #include <limits>
 #include <unordered_map>
@@ -280,9 +281,10 @@ private:
 
 // The number of consecutive physical blocks in `blocks` starting at index
 // `first` (each one past the previous), at most `block_count - first`.
-inline size_t contiguous_block_run(const std::vector<uint32_t> & blocks,
-                                   size_t first, size_t block_count) {
-    size_t run = 1;
+inline std::size_t contiguous_block_run(const std::vector<uint32_t> & blocks,
+                                        std::size_t first,
+                                        std::size_t block_count) {
+    std::size_t run = 1;
     while (first + run < block_count &&
            (uint64_t)blocks[first + run] == (uint64_t)blocks[first + run - 1] + 1) {
         ++run;

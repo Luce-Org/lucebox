@@ -577,9 +577,10 @@ Draft: local Qwen3.6-27B DFlash safetensors + Qwen3-0.6B-BF16 PFlash drafter.
 
 Build: `cmake -B build-luce-sm120 -S . -DCMAKE_BUILD_TYPE=Release -DCMAKE_CUDA_ARCHITECTURES=120 -DLUCE_USER_CUDA_ARCHITECTURES=120 -DLUCE_ENABLE_BSA=ON`
 
-Final ("V4") runtime config — driven via the `optimizations/pflash/tests/bench_niah_cpp.py`
-CLI flags added in #90 plus daemon env vars (each bullet leads with the
-exact interface):
+Final ("V4") historical PFlash v1 runtime config — originally driven via the
+now-removed `optimizations/pflash/tests/bench_niah_cpp.py` harness (preserved in
+git history at commit `a0a071cb`, CLI flags added in #90) plus daemon env vars
+(each bullet leads with the exact historical interface):
 
 - `--keep-ratio=0.05` (PFlash compression target ratio)
 - `LUCE_FP_USE_BSA=1` and `LUCE_FP_ALPHA=0.70` (BSA enabled, block-selection threshold; both are daemon env vars)
@@ -589,8 +590,9 @@ exact interface):
 - `--n-gen=1024`
 
 Test set: 10 NIAH prompts at 117K tokens (margin under Qwen3.6-27B's 131K
-native RoPE limit, generated with [`optimizations/pflash/tests/niah_gen.py`](../optimizations/pflash/tests/niah_gen.py)
-at calibrated `char_per_tok`).
+native RoPE limit, generated with the historical
+`optimizations/pflash/tests/niah_gen.py` script at commit `a0a071cb` with
+calibrated `char_per_tok`).
 
 ### RTX 5090 long-ctx headline
 

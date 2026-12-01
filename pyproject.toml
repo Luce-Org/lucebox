@@ -9,7 +9,6 @@ authors = [{ name = "Lucebox" }]
 
 dependencies = [
     "luce",
-    "pflash",
 ]
 
 [project.optional-dependencies]
@@ -27,7 +26,6 @@ include = ["harness/**/*.py", "scripts/**/*.py", "conftest.py", "server/test/pyt
 extend-exclude = [
     "server/deps",
     "megakernel",
-    "pflash",
 ]
 
 [tool.ruff.lint]
@@ -39,7 +37,7 @@ select = ["F", "I", "UP", "B"]
 [tool.pytest.ini_options]
 # Repo root on sys.path so tests can import harness/, server/ helpers.
 pythonpath = ["."]
-testpaths = ["server/test/python", "harness", ".github/ci", "optimizations/pflash/tests"]
+testpaths = ["server/test/python", "harness", ".github/ci"]
 addopts = "-ra --strict-markers"
 markers = [
     "server: needs a running luce_server (use --base-url URL or --launch MODEL)",
@@ -64,11 +62,10 @@ no-build-isolation-package = ["qwen35-megakernel-bf16"]
 [tool.uv.workspace]
 # Workspace members. Keeping the list to the packages that live in this
 # repo lets `uv lock --check` / `uv sync --frozen` pass.
-members = ["server", "optimizations/megakernel", "optimizations/pflash"]
+members = ["server", "optimizations/megakernel"]
 
 [tool.uv.sources]
 luce = { workspace = true }
-pflash = { workspace = true }
 qwen35-megakernel-bf16 = { workspace = true }
 torch = { index = "pytorch-cu128" }
 
