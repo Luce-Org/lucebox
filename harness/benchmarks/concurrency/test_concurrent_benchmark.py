@@ -234,7 +234,7 @@ class BenchmarkTests(unittest.TestCase):
         self.assertFalse(record["done_received"])
         self.assertIn("before [DONE]", record["error"])
 
-    def test_stream_request_keeps_provider_errors_even_after_partial_output(self) -> None:
+    def test_level_counts_provider_errors_even_after_partial_output(self) -> None:
         args = argparse.Namespace(
             model="m", max_tokens=64, temperature=0.0, seed=1, ignore_eos=True,
             api_key="", base_url="http://localhost/v1", timeout=2.0,
@@ -251,7 +251,10 @@ class BenchmarkTests(unittest.TestCase):
                     b"\n", b"data: [DONE]\n", b"\n",
                 ]
                 with mock.patch.object(benchmark.urllib.request, "urlopen", return_value=response):
-                    record = benchmark.stream_request(args, "prompt")
+                    level = benchmark.run_level(1, args, ["prompt"], 0)
+                self.assertEqual(level["failures"], 1)
+                self.assertEqual(level["requests_ok"], 0)
+                record, = level["requests_detail"]
                 self.assertTrue(record["done_received"])
                 self.assertIsNotNone(record["error"])
                 self.assertIn("model is unavailable", record["error"])
