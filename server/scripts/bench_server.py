@@ -89,6 +89,10 @@ def stream_chat(url: str, messages: list[dict], max_tokens: int,
                 chunk = json.loads(payload)
             except json.JSONDecodeError:
                 continue
+            error = chunk.get("error")
+            if error is not None:
+                message = error.get("message") if isinstance(error, dict) else error
+                raise RuntimeError(message or "stream reported an error")
             # Extract usage from final chunk if present.
             if chunk.get("usage"):
                 usage = chunk["usage"]
