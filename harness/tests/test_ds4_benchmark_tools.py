@@ -1,7 +1,9 @@
 from __future__ import annotations
 
+import hashlib
 import http.client
 import io
+import json
 import os
 import subprocess
 import sys
@@ -173,6 +175,49 @@ class QualifierPreflightTests(unittest.TestCase):
 
 
 class ContextSummaryTests(unittest.TestCase):
+    def test_rejected_measurements_are_excluded_from_the_report(self) -> None:
+        def stream(prompt_tokens: int, content: str) -> _StreamingResponse:
+            events = [
+                {"choices": [{"delta": {"content": content}, "finish_reason": "length"}]},
+                {"usage": {"prompt_tokens": prompt_tokens, "completion_tokens": 2}},
+            ]
+            return _StreamingResponse([
+                *(f"data: {json.dumps(event)}\n".encode() for event in events),
+                b"data: [DONE]\n",
+            ])
+
+        expected_hash = hashlib.sha256(b"expected").hexdigest()
+        for actual_tokens, output in [(2047, "expected"), (2048, "different")]:
+            with (
+                self.subTest(actual_tokens=actual_tokens, output=output),
+                tempfile.TemporaryDirectory() as directory,
+            ):
+                report = Path(directory) / "report.json"
+                argv = [
+                    "context-sweep", "--model-gguf", __file__, "--tokenizer-harness", sys.executable,
+                    "--targets", "2048", "--max-tokens", "2", "--warmup", "0", "--runs", "2",
+                    "--expected-sha256", expected_hash, "--json-out", str(report),
+                ]
+                with (
+                    mock.patch.object(sys, "argv", argv),
+                    mock.patch.object(ds4_context_sweep, "TokenizerHarness") as harness,
+                    mock.patch.object(ds4_context_sweep, "fit_prompt", return_value=("prompt", {})),
+                    mock.patch.object(
+                        ds4_publication_decode_client.urllib.request,
+                        "urlopen",
+                        side_effect=[stream(2048, "expected"), stream(actual_tokens, output)],
+                    ),
+                    redirect_stdout(io.StringIO()),
+                ):
+                    harness.return_value.encode_count.return_value = 1956
+                    self.assertEqual(ds4_context_sweep.main(), 1)
+
+                group, = json.loads(report.read_text(encoding="utf-8"))["groups"]
+                self.assertEqual(group["measured_summary"]["n"], 2)
+                self.assertEqual(group["measured_summary"]["n_ok"], 1)
+                self.assertEqual(group["measured_summary"]["response_hashes"], [expected_hash])
+                self.assertEqual([row["ok"] for row in group["records"]], [True, False])
+
     def test_ok_row_without_decode_metrics_is_excluded(self) -> None:
         summary = ds4_context_sweep.summarize(
             [
