@@ -1,12 +1,13 @@
-# Local venv and Python caches — uv rebuilds inside the image.
+# Local venv and Python caches (runtime images ship native luce_server only).
 .venv/
 **/__pycache__/
 **/*.pyc
 
-# Build artefacts.
+# Build artefacts and local worktrees.
 **/build/
 **/build-*/
 server/build/
+.worktrees/
 
 # Model weights — bind-mount at runtime instead of baking into the image.
 server/models/
@@ -29,4 +30,5 @@ server/models/
 *.tmp
 *.swp
 **/*.bin
+!server/share/**/*.bin
 **/*.npy

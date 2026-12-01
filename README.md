@@ -197,20 +197,22 @@ With an RX 7900 XT or XTX next to the iGPU, add `gfx1100` to the build and set t
 
 ### Docker
 
-Prebuilt images track `main`: `:rocm` for AMD, `:cuda12` for NVIDIA. Put the model in `server/models/` and its drafter in `server/models/draft/`; `luce_server` flags like `--profile` go after the image name.
+Prebuilt images track `main`: `:rocm` for AMD, `:cuda12` for NVIDIA. Put the model in `server/models/` and its drafter in `server/models/draft/`; `luce_server` flags like `--profile` go after the image name. Mount `/opt/lucebox-hub/kv-cache` to persist the on-disk KV session cache across container restarts (or pass `--no-kv-cache`).
 
 ```bash
 docker run --rm --device /dev/kfd --device /dev/dri \
   --group-add video --group-add render --security-opt seccomp=unconfined \
   -p 8000:8080 -v "$PWD/server/models:/opt/lucebox-hub/server/models" \
+  -v "$HOME/.cache/lucebox/kv-cache:/opt/lucebox-hub/kv-cache" \
   ghcr.io/luce-org/lucebox-hub:rocm
 
 docker run --rm --gpus all -p 8000:8080 \
   -v "$PWD/server/models:/opt/lucebox-hub/server/models" \
+  -v "$HOME/.cache/lucebox/kv-cache:/opt/lucebox-hub/kv-cache" \
   ghcr.io/luce-org/lucebox-hub:cuda12
 ```
 
-For compose, see the header of [`server/scripts/entrypoint.sh`](server/scripts/entrypoint.sh).
+For environment variables and subcommands (`serve`, `devices`, `shell`), see the header of [`server/scripts/entrypoint.sh`](server/scripts/entrypoint.sh).
 
 ## Long prompts
 

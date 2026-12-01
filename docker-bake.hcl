@@ -102,22 +102,22 @@ group "all" {
 target "docker-metadata-action" {}
 
 # ── CUDA 12.8 ───────────────────────────────────────────────────────────────
-# CUDA 12.8 matches the uv-managed PyTorch cu128 stack and carries current-gen
-# consumer Blackwell sm_120 coverage. Thor/GB10 variants stay out of this
-# build matrix.
+# CUDA 12.8 on Ubuntu 24.04 (aligning GCC/CMake with Dockerfile.rocm and ci.yml)
+# with current-gen consumer Blackwell sm_120 coverage. Thor/GB10 variants stay
+# out of this build matrix.
 target "_cuda12-base" {
     context    = "."
     dockerfile = "Dockerfile"
     args = {
-        CUDA_VERSION        = "12.8.1"
-        UBUNTU_VERSION      = "22.04"
+        CUDA_VERSION      = "12.8.1"
+        UBUNTU_VERSION    = "24.04"
         LUCE_CUDA_ARCHES  = LUCE_CUDA_ARCHES
         # /props.build identity. CI passes these as env vars from the
         # workflow context; local builds rely on the variables' defaults
         # (empty strings → JSON null at /props.build.*).
-        GIT_SHA             = GIT_SHA
-        IMAGE_TAG           = IMAGE_TAG
-        BUILD_TIME          = BUILD_TIME
+        GIT_SHA           = GIT_SHA
+        IMAGE_TAG         = IMAGE_TAG
+        BUILD_TIME        = BUILD_TIME
     }
 }
 

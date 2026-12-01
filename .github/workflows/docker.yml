@@ -30,13 +30,12 @@ on:
       - server/CMakeLists.txt
       - server/cmake/**
       - server/src/**
-      - server/test/**
       - server/include/**
-      - server/scripts/**
+      - server/hip_compat/**
+      - server/share/**
+      - server/scripts/entrypoint.sh
       - server/deps/**
-      - server/pyproject.toml
-      - pyproject.toml
-      - uv.lock
+      - share/model_cards/**
   # Build-only CI guard on PRs that touch the docker surface. We never push
   # from a PR — even if we wanted to, GITHUB_TOKEN on PRs from forks lacks
   # `packages:write`. The point is to catch Dockerfile / bake-file / arch-
@@ -53,6 +52,8 @@ on:
       - .dockerignore
       - .github/workflows/docker.yml
       - server/cmake/**
+      - server/share/**
+      - server/scripts/entrypoint.sh
   # Manual trigger for one-off rebuilds or pre-release smoke tests. The
   # `push` input controls whether the resulting images land in GHCR or only
   # populate the buildx cache.

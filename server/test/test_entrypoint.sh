@@ -210,4 +210,83 @@ probe_args="$(env LUCE_DIR="$TMP_DIR" LUCE_TARGET="$TARGET" LUCE_SERVER_BIN="$FA
     bash "$ENTRYPOINT" devices 2>&1 >/dev/null)"
 grep -Fxq "PROBE_ARG=$TARGET" <<<"$probe_args" || fail "devices did not pass the target"
 
+# ── newer architectures: deepseek41, inkling2, qwen3.8, qwen4exp, paged ───
+DUAL_AMD_DS41='device hip:0 arch=gfx1201 type=discrete total_mib=32624 free_mib=32000 name=AMD Radeon AI PRO R9700
+device hip:1 arch=gfx1151 type=integrated total_mib=98304 free_mib=98000 name=AMD Radeon Graphics
+model arch=deepseek41 size_mib=93741 path=/models/ds41.gguf
+auto hip:1 fits=yes total_mib=98304 reason=first integrated GPU that fits the model'
+LUCEBOX_INKLING2='device hip:0 arch=gfx1201 type=discrete total_mib=32624 free_mib=32000 name=AMD Radeon AI PRO R9700
+model arch=inkling2_loop size_mib=16000 path=/models/LuceLoop-26B-Fast.gguf
+auto hip:0 fits=yes total_mib=32624 reason=first discrete GPU that fits the model'
+LUCEBOX_QWEN4EXP='device hip:0 arch=gfx1201 type=discrete total_mib=32624 free_mib=32000 name=AMD Radeon AI PRO R9700
+model arch=qwen4exp size_mib=78000 path=/models/Qwen3.8-Flash-Next.gguf
+auto hip:0 fits=yes total_mib=32624 reason=first discrete GPU that fits the model'
+LUCEBOX_GEMMA4='device hip:0 arch=gfx1201 type=discrete total_mib=32624 free_mib=32000 name=AMD Radeon AI PRO R9700
+model arch=gemma4 size_mib=18000 path=/models/gemma-4-26b.gguf
+auto hip:0 fits=yes total_mib=32624 reason=first discrete GPU that fits the model'
+
+mkdir -p "$TMP_DIR/drafts_multi"
+touch "$TMP_DIR/drafts_multi/DeepSeek-V4-Flash-DSpark-draft.gguf" \
+      "$TMP_DIR/drafts_multi/DeepSeek-V4.1-Flash-DSpark-draft.gguf" \
+      "$TMP_DIR/drafts_multi/dflash-draft-3.6-q8_0.gguf" \
+      "$TMP_DIR/drafts_multi/Qwen3.8-27B-DFlash2-Q8_0.gguf" \
+      "$TMP_DIR/drafts_multi/gemma-4-26b-dflash.gguf" \
+      "$TMP_DIR/drafts_multi/mtp.safetensors"
+
+# DeepSeek V4.1 prefers 4.1 DSpark, skips DDTree, and drops draft under paged serving.
+out="$(run_entrypoint FAKE_PROBE="$DUAL_AMD_DS41" LUCE_DRAFT="$TMP_DIR/drafts_multi" --)"
+[ "$(last_value "$out" --draft)" = "$TMP_DIR/drafts_multi/DeepSeek-V4.1-Flash-DSpark-draft.gguf" ] ||
+    fail "DeepSeek V4.1 did not prefer its 4.1 DSpark drafter"
+has_flag "$out" --ddtree && fail "DDTree requested for DeepSeek V4.1"
+out="$(run_entrypoint FAKE_PROBE="$DUAL_AMD_DS41" LUCE_DRAFT="$TMP_DIR/drafts_multi" -- --max-concurrency 4)"
+has_flag "$out" --draft && fail "DSpark drafter passed to concurrent DeepSeek V4.1"
+
+# Inkling 2 / LuceLoop picks mtp.safetensors (not GGUF drafts) and skips DDTree.
+out="$(run_entrypoint FAKE_PROBE="$LUCEBOX_INKLING2" LUCE_DRAFT="$TMP_DIR/drafts_multi" --)"
+[ "$(last_value "$out" --draft)" = "$TMP_DIR/drafts_multi/mtp.safetensors" ] ||
+    fail "Inkling 2 did not pick mtp.safetensors"
+has_flag "$out" --ddtree && fail "DDTree requested for Inkling 2"
+
+# Qwen 3.8 27B picks its DFlash2 draft over Qwen 3.6; paged serving keeps --draft without --ddtree.
+QWEN38_TARGET="$TMP_DIR/Qwen3.8-27B-UD-IQ4_XS.gguf"
+touch "$QWEN38_TARGET"
+out="$(run_entrypoint LUCE_TARGET="$QWEN38_TARGET" FAKE_PROBE="$DUAL_AMD_QWEN" LUCE_DRAFT="$TMP_DIR/drafts_multi" --)"
+[ "$(last_value "$out" --draft)" = "$TMP_DIR/drafts_multi/Qwen3.8-27B-DFlash2-Q8_0.gguf" ] ||
+    fail "Qwen 3.8 did not prefer its DFlash2 drafter over Qwen 3.6"
+has_flag "$out" --ddtree || fail "single-lane Qwen 3.8 missing --ddtree"
+out="$(run_entrypoint LUCE_TARGET="$QWEN38_TARGET" FAKE_PROBE="$DUAL_AMD_QWEN" LUCE_DRAFT="$TMP_DIR/drafts_multi" \
+    -- --paged-attention --max-concurrency 8)"
+[ "$(last_value "$out" --draft)" = "$TMP_DIR/drafts_multi/Qwen3.8-27B-DFlash2-Q8_0.gguf" ] ||
+    fail "paged Qwen 3.8 dropped its DFlash2 drafter"
+has_flag "$out" --ddtree && fail "DDTree passed with --paged-attention (rejected by luce_server)"
+
+# Qwen 3.8 Flash-Next (qwen4exp) does not grab unrelated DFlash GGUFs.
+out="$(run_entrypoint FAKE_PROBE="$LUCEBOX_QWEN4EXP" LUCE_DRAFT="$TMP_DIR/drafts_multi" --)"
+has_flag "$out" --draft && fail "qwen4exp picked an unrelated DFlash draft"
+
+# Gemma 4 picks its draft and does not pass --ddtree.
+GEMMA4_TARGET="$TMP_DIR/gemma-4-26b-a4b-it.gguf"
+touch "$GEMMA4_TARGET"
+out="$(run_entrypoint LUCE_TARGET="$GEMMA4_TARGET" FAKE_PROBE="$LUCEBOX_GEMMA4" LUCE_DRAFT="$TMP_DIR/drafts_multi" --)"
+[ "$(last_value "$out" --draft)" = "$TMP_DIR/drafts_multi/gemma-4-26b-dflash.gguf" ] ||
+    fail "Gemma 4 did not pick its DFlash draft"
+has_flag "$out" --ddtree && fail "DDTree requested for Gemma 4"
+
+# Qwen 3.5 ignores mtp.safetensors when no DFlash draft is present.
+mkdir -p "$TMP_DIR/drafts_mtp_only"
+touch "$TMP_DIR/drafts_mtp_only/mtp.safetensors"
+out="$(run_entrypoint FAKE_PROBE="$DUAL_AMD_QWEN" LUCE_DRAFT="$TMP_DIR/drafts_mtp_only" --)"
+has_flag "$out" --draft && fail "Qwen 3.5 picked Inkling 2's mtp.safetensors"
+
+# ── disk KV cache directory ────────────────────────────────────────────────
+has_flag "$(run_entrypoint --)" --kv-cache-dir && fail "entrypoint sets --kv-cache-dir when unset"
+out="$(run_entrypoint LUCE_KV_CACHE_DIR=/opt/lucebox-hub/kv-cache --)"
+has_pair "$out" --kv-cache-dir /opt/lucebox-hub/kv-cache || fail "LUCE_KV_CACHE_DIR not forwarded"
+out="$(run_entrypoint LUCE_KV_CACHE_DIR=/opt/lucebox-hub/kv-cache -- --no-kv-cache)"
+has_flag "$out" --kv-cache-dir && fail "LUCE_KV_CACHE_DIR forwarded alongside --no-kv-cache"
+has_flag "$out" --no-kv-cache || fail "--no-kv-cache not forwarded"
+out="$(run_entrypoint LUCE_KV_CACHE_DIR=/opt/lucebox-hub/kv-cache -- --kv-cache-dir /custom/kv)"
+[ "$(grep -Fxc "SERVER_ARG=--kv-cache-dir" <<<"$out")" = 1 ] || fail "two --kv-cache-dir flags reached luce_server"
+has_pair "$out" --kv-cache-dir /custom/kv || fail "operator --kv-cache-dir did not win"
+
 echo "entrypoint: PASS"
