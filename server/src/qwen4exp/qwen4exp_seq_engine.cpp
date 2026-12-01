@@ -73,8 +73,15 @@ Qwen4ExpSeqEngine::~Qwen4ExpSeqEngine() {
 void Qwen4ExpSeqEngine::clear_recall(int slot) {
     if (slot < 0 || slot >= (int)recall_state_.size()) return;
     RecallState & rs = recall_state_[(size_t)slot];
+    if (rs.mid_probes > 0) {
+        std::fprintf(stderr, "[q4-mid-recall] slot=%d probes=%d page_ins=%d ms=%.1f\n",
+                     slot, rs.mid_probes, rs.mid_page_ins, rs.mid_recall_ms);
+    }
     free_qwen4exp_snapshot(rs.tail_snap);
     rs.hook.reset();
+    rs.scores.clear();
+    rs.mid_probes = rs.mid_page_ins = 0;
+    rs.mid_recall_ms = 0.0;
     rs.recall = false;
     rs.tail_armed = false;
     rs.restored_pos = 0;
@@ -87,7 +94,29 @@ void Qwen4ExpSeqEngine::clear_recall(int slot) {
         caches_[(size_t)slot]->recall_capture = false;
         caches_[(size_t)slot]->pool_prompt_dense = false;
         caches_[(size_t)slot]->recall_q_n = 0;
+        caches_[(size_t)slot]->decode_recall_n = 0;
+        caches_[(size_t)slot]->decode_recall_pos0 = 0;
     }
+}
+
+void Qwen4ExpSeqEngine::maybe_mid_decode_recall(int slot, int retained) {
+    if (recall_.mode != 2 || slot < 0 || slot >= (int)caches_.size() || !caches_[(size_t)slot]) return;
+    Qwen4ExpCache & cache = *caches_[(size_t)slot];
+    if (!cache.kvflash || !cache.pool_qsa || cache.recall_queries <= 0) return;
+    const int stride = std::min(16, std::max(1, cache.recall_queries - QWEN4EXP_MTP_MAX_VERIFY));
+    cache.decode_recall_n += retained;
+    if (cache.decode_recall_n < stride) return;
+    if (q4_recall_pages(cache.cur_pos, cache.kvflash->pool_tokens())) {
+        RecallState & rs = recall_state_[(size_t)slot];
+        if (!rs.hook) rs.hook.emplace(*cache.kvflash);
+        const int prompt_chunks = (slots_.slot(slot).prompt_len + cache.kvflash->chunk_tokens() - 1) /
+                                  cache.kvflash->chunk_tokens();
+        rs.mid_page_ins += qwen4exp_mid_decode_recall(
+            backend_, weights_, cache, rs.scores, prompt_chunks, /*max_page_ins=*/8, &rs.mid_recall_ms);
+        ++rs.mid_probes;
+    }
+    cache.decode_recall_n = 0;
+    cache.decode_recall_pos0 = cache.cur_pos;
 }
 
 void Qwen4ExpSeqEngine::arm_recall(int slot) {
@@ -422,6 +451,7 @@ SeqEngine::StepResult Qwen4ExpSeqEngine::mtp_step(const StepInput & input) {
         return result;
     }
     slots_.commit_step(id);
+    maybe_mid_decode_recall(id, retained);
 
     const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
     m.draft_s += step.draft_s;
@@ -643,6 +673,7 @@ SeqEngine::StepResult Qwen4ExpSeqEngine::batched_verify_step(const StepPlan & pl
             return result;
         }
         slots_.commit_step(id);
+    maybe_mid_decode_recall(id, retained);
         ++m.steps;
         m.drafts += k;
         m.accepted += decision.n_accepted;
@@ -1019,6 +1050,7 @@ SeqEngine::StepResult Qwen4ExpSeqEngine::step(const StepPlan & plan) {
         const int slot_id = plan.decode[i].slot;
         SeqSlot & slot = slots_.slot(slot_id);
         slots_.commit_step(slot_id);
+        maybe_mid_decode_recall(slot_id, 1);
         DecodeOutput output;
         output.slot = slot_id;
         const std::vector<float> & row = logits[decode_rows[i]];
@@ -1044,7 +1076,7 @@ SeqEngine::StepResult Qwen4ExpSeqEngine::step(const StepPlan & plan) {
             Qwen4ExpCache & cache = *caches_[(size_t)pending.slot];
             if (rs.recall && !rs.hook) {
                 const int replay_from = rs.tail_snap.buf ? rs.tail_pos : -1;
-                qwen4exp_run_indexer_recall(backend_, weights_, cache, recall_.mode, rs.hook, replay_from);
+                qwen4exp_run_indexer_recall(backend_, weights_, cache, recall_.mode, rs.hook, replay_from, &rs.scores);
                 if (rs.tail_snap.buf) {
                     if (rs.hook.has_value()) {
                         const bool restored = restore_qwen4exp_snapshot(
@@ -1095,6 +1127,8 @@ SeqEngine::StepResult Qwen4ExpSeqEngine::step(const StepPlan & plan) {
                                 slot.sampler, slot.sample_history, slot.rng)
                 : (int32_t)(std::max_element(row.begin(), row.end()) - row.begin());
             slots_.commit_prefill(pending.slot);
+            cache.decode_recall_n = 0;
+            cache.decode_recall_pos0 = slot.prompt_len;
         }
         result.prefills.push_back(std::move(output));
     }

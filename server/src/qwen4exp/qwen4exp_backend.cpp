@@ -714,7 +714,7 @@ void Qwen4ExpBackend::resolve_indexer_recall() {
     };
     const int default_mode = (weights_.qsa && kvflash_pool_requested(std::getenv("LUCE_KVFLASH"))) ? 2 : 0;
     recall_mode_ = env_int("LUCE_Q4_INDEXER_RECALL", 0, 2, default_mode);
-    recall_queries_ = env_int("LUCE_Q4_RECALL_QUERIES", 2, 256, 64);
+    recall_queries_ = env_int("LUCE_Q4_RECALL_QUERIES", 2, 256, 256);
     recall_tail_ = env_int("LUCE_Q4_RECALL_TAIL", 0, kQ4RecallTailMax, kQ4RecallTailDefault);
     pool_qsa_ = env_int("LUCE_Q4_POOL_QSA", 0, 1, 1) == 1;
     if (recall_mode_ > 0 && !weights_.qsa) {

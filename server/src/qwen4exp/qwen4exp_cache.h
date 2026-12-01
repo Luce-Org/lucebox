@@ -124,6 +124,7 @@ struct Qwen4ExpBatchedDecodeWorkspace : Qwen4ExpDecodeWorkspace {
     std::vector<Qwen4ExpDecodeWorkspace> slot_qsa;
     ggml_tensor * qsa_positions = nullptr;
     ggml_tensor * qsa_chunk_rows = nullptr;      // pool_qsa: I32 [n_chunks * n_slots], per-slot pager chunk maps
+    ggml_tensor * qsa_recall_q_rows = nullptr;   // pool_qsa: I32 [rows * n_slots], per-slot mid-decode recall_q row ids
     std::vector<const Qwen4ExpCache *> caches;   // the slots the graph was built for, in order
     std::vector<int64_t> spans;                  // and their attention spans (< 0: a QSA K/V bucket); verify: per row
 };

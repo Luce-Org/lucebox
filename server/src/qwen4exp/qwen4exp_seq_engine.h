@@ -219,9 +219,13 @@ private:
         Qwen4ExpMtpPending tail_mtp;
         bool tail_mtp_live = false;
         std::optional<ScopedScoreHook> hook;
+        std::vector<float> scores;
+        int mid_probes = 0, mid_page_ins = 0;
+        double mid_recall_ms = 0.0;
     };
     void arm_recall(int slot);
     void clear_recall(int slot);
+    void maybe_mid_decode_recall(int slot, int retained);
     Q4RecallConfig recall_;
     std::vector<RecallState> recall_state_;
 };
