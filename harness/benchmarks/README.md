@@ -112,6 +112,12 @@ Prompt files are JSONL. Each line needs `id` and either `prompt` or `messages`.
 Optional `expect_contains` and `expect_regex` fields define lightweight accuracy
 checks.
 
+When invoking `generation_benchmark.py run` directly, `max_tokens` in a prompt
+sets that case's generation budget. Cases without it use 256 tokens. An explicit
+`--max-tokens` overrides every case's budget, including when the paired shell
+runner passes its `MAX_TOKENS` setting. The JSON report records the requested
+budget on each case and the highest budget at the top level.
+
 ---
 
 ## DeepSeek 4 exact-context benchmark

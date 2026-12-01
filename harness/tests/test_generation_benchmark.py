@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
+import io
 import json
 import subprocess
 import sys
 import tempfile
 import unittest
+from contextlib import redirect_stdout
 from pathlib import Path
 from typing import Any
 from unittest import mock
@@ -76,6 +78,48 @@ class RunCaseUsageTests(unittest.TestCase):
                 self.assertEqual(run["completion_tokens"], 4)
                 self.assertIsNone(run["prompt_tokens"])
                 self.assertEqual(run["token_count_source"], "approx_words")
+
+
+class PromptBudgetTests(unittest.TestCase):
+    def run_prompt_file(self, prompts: Path, *overrides: str):
+        with tempfile.TemporaryDirectory() as directory:
+            output = Path(directory) / "run.json"
+            args = generation_benchmark.build_parser().parse_args([
+                "run", "--name", "benchmark", "--url", "http://127.0.0.1:1/v1",
+                "--model", "test", "--prompts", str(prompts), "--json-out", str(output),
+                *overrides,
+            ])
+            with (
+                mock.patch.object(generation_benchmark, "post_chat", return_value=_response({})) as post,
+                redirect_stdout(io.StringIO()),
+            ):
+                self.assertEqual(generation_benchmark.cmd_run(args), 0)
+            limits = [call.kwargs["max_tokens"] for call in post.call_args_list]
+            return limits, json.loads(output.read_text(encoding="utf-8"))
+
+    def test_uses_the_shipped_math_suite_budgets(self) -> None:
+        prompts = REPO_ROOT / "harness/benchmarks/prompts/bench_math.jsonl"
+        expected = [case["max_tokens"] for case in generation_benchmark.load_cases(prompts)]
+
+        limits, report = self.run_prompt_file(prompts)
+
+        self.assertEqual(limits, expected)
+        self.assertEqual([case["max_tokens"] for case in report["cases"]], expected)
+        self.assertEqual(report["max_tokens"], max(expected))
+
+    def test_prefers_explicit_override_and_retains_default_for_unconfigured_cases(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            prompts = Path(directory) / "prompts.jsonl"
+            cases = [CASE, {**CASE, "id": "long", "max_tokens": 1024}]
+            prompts.write_text("\n".join(json.dumps(case) for case in cases), encoding="utf-8")
+
+            limits, report = self.run_prompt_file(prompts)
+            self.assertEqual(limits, [256, 1024])
+            self.assertEqual(report["max_tokens"], 1024)
+
+            limits, report = self.run_prompt_file(prompts, "--max-tokens", "512")
+            self.assertEqual(limits, [512, 512])
+            self.assertEqual(report["max_tokens"], 512)
 
 
 class CompareReportTests(unittest.TestCase):
