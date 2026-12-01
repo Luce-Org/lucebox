@@ -254,6 +254,12 @@ def main() -> int:
                 or result.get("response_sha256") == args.expected_sha256
             )
             result["expected_hash_match"] = hash_ok
+            result["ok"] = (
+                bool(result.get("ok"))
+                and int(result.get("prompt_tokens") or -1) == target
+                and int(result.get("completion_tokens") or -1) == args.max_tokens
+                and hash_ok
+            )
             records.append(result)
             print(
                 "[context-sweep] "
@@ -263,12 +269,7 @@ def main() -> int:
                 f"sha={result.get('response_sha256')} hash_ok={hash_ok}",
                 flush=True,
             )
-            if (
-                not result.get("ok")
-                or int(result.get("prompt_tokens") or -1) != target
-                or int(result.get("completion_tokens") or -1) != args.max_tokens
-                or not hash_ok
-            ):
+            if not result["ok"]:
                 failed = True
                 break
         measured_rows = [row for row in records if row["measured"]]
