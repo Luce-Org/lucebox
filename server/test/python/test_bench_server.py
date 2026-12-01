@@ -51,3 +51,46 @@ class StreamingBenchmarkTests(unittest.TestCase):
         self.assertEqual(report["wall_tps"], 0.5)
         self.assertEqual(report["decode_s"], 1)
         self.assertEqual(report["decode_tps"], 1)
+
+    def test_token_count_without_timings_uses_observed_decode_window(self):
+        report, _ = self.benchmark({"completion_tokens": 8})
+
+        self.assertEqual(report["n_tok"], 8)
+        self.assertEqual(report["wall_tps"], 2)
+        self.assertEqual(report["decode_s"], 1)
+        self.assertEqual(report["decode_tps"], 7)
+
+    def test_duration_without_rate_uses_the_server_decode_window(self):
+        report, _ = self.benchmark({
+            "completion_tokens": 8,
+            "timings": {"decode_ms": 400},
+        })
+
+        self.assertEqual(report["decode_s"], 0.4)
+        self.assertEqual(report["decode_tps"], 20)
+
+    def test_rate_without_duration_uses_observed_decode_window(self):
+        report, _ = self.benchmark({"timings": {"decode_tokens_per_sec": 20}})
+
+        self.assertEqual(report["n_tok"], 2)
+        self.assertEqual(report["decode_s"], 1)
+        self.assertEqual(report["decode_tps"], 20)
+
+    def test_invalid_usage_keeps_estimates(self):
+        for value in (True, -1, "8"):
+            with self.subTest(value=value):
+                report, _ = self.benchmark({
+                    "completion_tokens": value,
+                    "timings": {"decode_ms": value, "decode_tokens_per_sec": value},
+                })
+
+                self.assertEqual(report["n_tok"], 2)
+                self.assertEqual(report["wall_tps"], 0.5)
+                self.assertEqual(report["decode_s"], 1)
+                self.assertEqual(report["decode_tps"], 1)
+
+    def test_zero_token_count_does_not_produce_negative_rate(self):
+        report, _ = self.benchmark({"completion_tokens": 0})
+
+        self.assertEqual(report["n_tok"], 0)
+        self.assertEqual(report["decode_tps"], 0)

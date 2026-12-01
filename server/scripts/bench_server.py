@@ -52,8 +52,9 @@ def stream_chat(url: str, messages: list[dict], max_tokens: int,
     Returns dict with:
       n_tok, wall_s, ttft_s, decode_s, decode_tps, wall_tps,
       text, usage (if server returns it in final chunk).
-    Uses server token counts and decode timings when available. Missing
-    measurements retain the estimates based on observed output chunks.
+    Uses server token counts and decode timings when available. With only
+    observed timing, the decode window starts at the first output and the
+    rate excludes that first token.
     """
     body = {
         "model": "luce",
@@ -111,8 +112,9 @@ def stream_chat(url: str, messages: list[dict], max_tokens: int,
     wall_s = time.perf_counter() - t0
     ttft_s = (t_first - t0) if output_chunks > 0 else wall_s
     decode_s = (t_last - t_first) if output_chunks > 1 else 0.0
-    decode_tps = (output_chunks - 1) / decode_s if decode_s > 0 else 0.0
     n_tok = output_chunks
+    decode_tokens = None
+    decode_tps = None
     if isinstance(usage, dict):
         completion_tokens = usage.get("completion_tokens")
         if type(completion_tokens) is int and completion_tokens >= 0:
@@ -121,12 +123,15 @@ def stream_chat(url: str, messages: list[dict], max_tokens: int,
         if isinstance(timings, dict):
             decode_ms = timings.get("decode_ms")
             tokens_per_second = timings.get("decode_tokens_per_sec")
-            if all(
-                type(value) in (int, float) and 0 <= value < float("inf")
-                for value in (decode_ms, tokens_per_second)
-            ):
+            if type(decode_ms) in (int, float) and 0 <= decode_ms < float("inf"):
                 decode_s = decode_ms / 1000
+                decode_tokens = n_tok
+            if type(tokens_per_second) in (int, float) and 0 <= tokens_per_second < float("inf"):
                 decode_tps = tokens_per_second
+    if decode_tps is None:
+        if decode_tokens is None:
+            decode_tokens = max(n_tok - 1, 0)
+        decode_tps = decode_tokens / decode_s if decode_s > 0 else 0.0
     wall_tps = n_tok / wall_s if wall_s > 0 else 0.0
 
     return {
