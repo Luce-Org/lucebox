@@ -63,9 +63,9 @@ class Handler(BaseHTTPRequestHandler):
         if is_sse:
             self.send_header("Transfer-Encoding", "chunked")
             self.end_headers()
-            # Stream chunk by chunk
+            # Relay available bytes without waiting to fill the buffer.
             while True:
-                chunk = resp.read(4096)
+                chunk = resp.read1(4096)
                 if not chunk:
                     # Write terminal chunk
                     self.wfile.write(b"0\r\n\r\n")
