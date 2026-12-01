@@ -749,8 +749,9 @@ void Qwen4ExpBackend::settle_indexer_recall() {
 }
 
 // After the prompt, before the first decode forward. Pool: chunks are the pager's. No pool (mode 1): virtual 64-token spans.
-void Qwen4ExpBackend::run_indexer_recall(std::optional<ScopedScoreHook> & keep, int replay_from_pos) {
-    qwen4exp_run_indexer_recall(backend_, weights_, cache_, recall_mode_, keep, replay_from_pos);
+void Qwen4ExpBackend::run_indexer_recall(std::optional<ScopedScoreHook> & keep, int replay_from_pos,
+                                         std::vector<float> * out_scores) {
+    qwen4exp_run_indexer_recall(backend_, weights_, cache_, recall_mode_, keep, replay_from_pos, out_scores);
 }
 
 // A pool that holds the whole context pages nothing: such a context keeps one row per position (and QSA).
@@ -1080,6 +1081,7 @@ GenerateResult Qwen4ExpBackend::run(const GenerateRequest & req, const DaemonIO 
     const bool recall = recall_on && q4_recall_pages((int) req.prompt.size(), pool_tokens);
     cache_.recall_q_n = 0;
     std::optional<ScopedScoreHook> recall_hook;
+    std::vector<float> recall_scores;
     // LUCE_Q4_RECALL_TAIL (mode 2, past the pool): prefill the prompt's last recall_tail_ tokens twice. The first pass
     // captures the queries recall ranks the chunks by; the state then rolls back to the tail's start, and the second
     // pass attends to the recalled chunks, which the decode keeps.
@@ -1153,7 +1155,7 @@ GenerateResult Qwen4ExpBackend::run(const GenerateRequest & req, const DaemonIO 
     bool replay = false;   // the second tail pass: prompt chunks attend the pool densely
     auto tail_rewind = [&]() {
         if (!tail_snap.buf) return false;
-        run_indexer_recall(recall_hook, tail_pos);
+        run_indexer_recall(recall_hook, tail_pos, &recall_scores);
         tail_log.recalled = recall_hook.has_value();
         if (!recall_hook) {   // the pool is as the first pass left it: the replay would reproduce that pass exactly
             tail_log.stage = Q4TailStage::NothingRecalled;
@@ -1254,7 +1256,9 @@ GenerateResult Qwen4ExpBackend::run(const GenerateRequest & req, const DaemonIO 
         return result;
     }
 
-    if (recall && !recall_hook && tail_log.stage != Q4TailStage::NothingRecalled) run_indexer_recall(recall_hook);
+    if (recall && !recall_hook && tail_log.stage != Q4TailStage::NothingRecalled) {
+        run_indexer_recall(recall_hook, -1, &recall_scores);
+    }
     tail_log.recalled = recall_hook.has_value();
 
     std::mt19937_64 rng(request_rng_seed(req.sampler));
@@ -1336,6 +1340,14 @@ GenerateResult Qwen4ExpBackend::run(const GenerateRequest & req, const DaemonIO 
     auto on_drafts = [&](std::vector<int32_t> & draft_tokens) {
         if (decode_check_) decode_check_(true, draft_tokens, mtp_pending.h);
     };
+    const bool mid_recall_on = recall_mode_ == 2 && cache_.kvflash && cache_.pool_qsa && cache_.recall_queries > 0;
+    const int prompt_chunks = cache_.kvflash
+        ? ((int) req.prompt.size() + cache_.kvflash->chunk_tokens() - 1) / cache_.kvflash->chunk_tokens() : 0;
+    const int mid_recall_stride = std::min(16, std::max(1, cache_.recall_queries - QWEN4EXP_MTP_MAX_VERIFY));
+    cache_.decode_recall_n = 0;
+    cache_.decode_recall_pos0 = pos;
+    int mid_probes = 0, mid_page_ins = 0;
+    double mid_recall_ms = 0.0;
     while (more) {
         const int max_k = spec ? std::min(req.n_gen - (int) result.tokens.size() - 1, cache_.max_ctx - pos - 1) : 0;
         Qwen4ExpMtpStep step;
@@ -1380,7 +1392,24 @@ GenerateResult Qwen4ExpBackend::run(const GenerateRequest & req, const DaemonIO 
             logits_.swap(logits);   // the last emitted row
         }
         pos += retained;
+        if (mid_recall_on) {
+            cache_.decode_recall_n += retained;
+            if (more && cache_.decode_recall_n >= mid_recall_stride) {
+                if (q4_recall_pages(pos, pool_tokens)) {
+                    if (!recall_hook) recall_hook.emplace(*cache_.kvflash);
+                    mid_page_ins += qwen4exp_mid_decode_recall(
+                        backend_, weights_, cache_, recall_scores, prompt_chunks, /*max_page_ins=*/8, &mid_recall_ms);
+                    ++mid_probes;
+                }
+                cache_.decode_recall_n = 0;
+                cache_.decode_recall_pos0 = pos;
+            }
+        }
         if (decode_check_) decode_check_(false, mtp_pending.tok, logits_);
+    }
+    if (mid_probes > 0) {
+        std::fprintf(stderr, "[q4-mid-recall] probes=%d page_ins=%d ms=%.1f\n",
+                     mid_probes, mid_page_ins, mid_recall_ms);
     }
     if (adaptive) mtp_costs_.store(mtp_width_, decode_ctx);
     if (cancelled) {

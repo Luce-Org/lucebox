@@ -773,6 +773,8 @@ public:
     bool is_resident(int c) const {
         return c < (int)chunks_.size() && chunks_[c].block >= 0;
     }
+    bool is_evictable(int c) const { return evictable_(c); }
+    int  sink_chunks() const { return cfg_.sink_chunks; }
 
     // True while every materialized chunk still sits in its identity block
     // (chunk c in block c, nothing paged out). This is the layout contract

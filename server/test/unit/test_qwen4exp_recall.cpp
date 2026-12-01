@@ -169,6 +169,37 @@ int main() {
     // Empty inputs.
     assert(q4_recall_chunk_votes({}, 0, 0, 0, 4, 0).empty());
     assert(q4_recall_chunk_votes({}, 1, 1, 1, 0, 3) == std::vector<float>(3, 0.f));  // bad blocks_per_chunk: no votes
+
+    // Bounded mid-decode QSA page-in selection: decay, min_votes floor, evictable-cutoff, max_page_ins, and generated
+    // chunk protection.
+    {
+        // Chunks 0..7 are prompt (0 = sink), chunks 8..9 are generated.
+        // Resident: 0 (sink), 1 (score 10), 2 (score 5), 3 (score 3), 8, 9.
+        // Non-resident: 4 (fresh 12), 5 (fresh 6), 6 (fresh 6), 7 (fresh 3 < min_votes=4).
+        std::vector<float> live = {20.f, 10.f, 5.f, 3.f, 0.f, 0.f, 0.f, 0.f};
+        std::vector<float> fresh = {0.f, 0.f, 0.f, 0.f, 12.f, 6.f, 6.f, 3.f, 1.f, 2.f};
+        auto res = [](int c) { return c <= 3 || c >= 8; };
+        auto ev = [](int c) { return c >= 1 && c <= 3; };
+        // After 0.9 decay: resident evictables have scores {2.7, 4.5, 9.0}.
+        // Candidates >= min_votes (4.0): 4 (12), 6 (6, newer tie-break), 5 (6).
+        // Pairwise: 12 > 2.7 (pick 4), 6 > 4.5 (pick 6), 6 < 9.0 (stop — 5 does not beat 9.0).
+        auto picks = q4_mid_decode_picks(live, fresh, /*prompt_chunks=*/8, /*sink_chunks=*/1,
+                                         /*max_page_ins=*/8, /*decay=*/0.9f, /*min_votes=*/4.f, res, ev);
+        assert((picks == std::vector<int>{4, 6}));
+        assert(std::fabs(live[1] - 9.0f) < 1e-4f);
+        assert(std::fabs(live[4] - 12.0f) < 1e-4f);
+        assert(live[8] >= 1e6f && live[9] >= 1e6f);   // generated chunks stay protected
+
+        // max_page_ins cap limits the batch even when more candidates beat evictable victims.
+        std::vector<float> live2 = {20.f, 1.f, 1.f, 1.f, 0.f, 0.f, 0.f, 0.f};
+        auto capped = q4_mid_decode_picks(live2, fresh, 8, 1, /*max_page_ins=*/2, 0.9f, 4.f, res, ev);
+        assert((capped == std::vector<int>{4, 6}));
+
+        // No evictable victims (all resident prompt chunks pinned) -> returns empty.
+        std::vector<float> live3 = {20.f, 1.f, 1.f, 1.f, 0.f, 0.f, 0.f, 0.f};
+        auto none = q4_mid_decode_picks(live3, fresh, 8, 1, 8, 0.9f, 4.f, res, [](int) { return false; });
+        assert(none.empty());
+    }
     std::printf("test_qwen4exp_recall OK\n");
     return 0;
 }

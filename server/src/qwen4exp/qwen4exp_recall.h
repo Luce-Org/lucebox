@@ -7,6 +7,7 @@
 #include <cstdint>
 #include <cerrno>
 #include <cstdlib>
+#include <functional>
 #include <numeric>
 #include <vector>
 
@@ -45,6 +46,56 @@ inline std::vector<float> q4_recall_chunk_votes(const std::vector<int32_t> & ids
         touched.clear();
     }
     return votes;
+}
+
+// Bounded mid-decode QSA page-in selection: decay old prompt scores, merge fresh decode votes, and return up to
+// `max_page_ins` non-resident prompt chunks whose fresh vote >= min_votes and exceeds the lowest evictable resident
+// prompt chunks. Updates `live_scores` in place (generated chunks >= prompt_chunks stay protected at 1e6 + c).
+inline std::vector<int> q4_mid_decode_picks(std::vector<float> & live_scores,
+                                            const std::vector<float> & fresh_votes,
+                                            int prompt_chunks, int sink_chunks,
+                                            int max_page_ins, float decay, float min_votes,
+                                            const std::function<bool(int)> & is_resident,
+                                            const std::function<bool(int)> & is_evictable) {
+    std::vector<int> out;
+    const int n_chunks = std::max<int>((int) live_scores.size(), (int) fresh_votes.size());
+    if (n_chunks <= 0 || prompt_chunks <= sink_chunks || max_page_ins <= 0) return out;
+    const int p_lim = std::min(prompt_chunks, n_chunks);
+    const size_t old_sz = live_scores.size();
+    live_scores.resize((size_t) n_chunks, 0.f);
+    for (int c = (int) old_sz; c < n_chunks; ++c) {
+        if (c >= prompt_chunks) live_scores[(size_t) c] = 1e6f + (float) c;
+    }
+    for (int c = 0; c < p_lim; ++c) {
+        const float fv = c < (int) fresh_votes.size() ? fresh_votes[(size_t) c] : 0.f;
+        live_scores[(size_t) c] = std::max(live_scores[(size_t) c] * decay, fv);
+    }
+    for (int c = p_lim; c < n_chunks; ++c) live_scores[(size_t) c] = 1e6f + (float) c;
+
+    std::vector<float> evict_scores;
+    std::vector<int> cands;
+    for (int c = std::max(0, sink_chunks); c < p_lim; ++c) {
+        if (is_resident(c)) {
+            if (is_evictable(c)) evict_scores.push_back(live_scores[(size_t) c]);
+        } else if (c < (int) fresh_votes.size() && fresh_votes[(size_t) c] >= min_votes) {
+            cands.push_back(c);
+        }
+    }
+    if (cands.empty() || evict_scores.empty()) return out;
+    std::sort(evict_scores.begin(), evict_scores.end());
+    std::sort(cands.begin(), cands.end(), [&](int a, int b) {
+        const float va = fresh_votes[(size_t) a], vb = fresh_votes[(size_t) b];
+        return va != vb ? va > vb : a > b;
+    });
+    const int limit = std::min<int>({max_page_ins, (int) cands.size(), (int) evict_scores.size()});
+    for (int i = 0; i < limit; ++i) {
+        if (fresh_votes[(size_t) cands[(size_t) i]] > evict_scores[(size_t) i]) {
+            out.push_back(cands[(size_t) i]);
+        } else {
+            break;
+        }
+    }
+    return out;
 }
 
 // Votes plus a tie-break below one vote: equal votes go to the newer chunk.

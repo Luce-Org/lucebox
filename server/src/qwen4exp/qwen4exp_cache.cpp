@@ -386,7 +386,7 @@ void free_qwen4exp_cache(Qwen4ExpCache & c) {
     c.indexer_k.clear();
     c.indexer_raw.clear();
     c.recall_q.clear();
-    c.recall_queries = c.recall_q_n = c.recall_q_pos0 = 0;
+    c.recall_queries = c.recall_q_n = c.recall_q_pos0 = c.decode_recall_n = c.decode_recall_pos0 = 0;
     c.recall_capture = false;
     c.ssm_state.clear();
     c.conv_state.clear();
@@ -420,6 +420,8 @@ void reset_qwen4exp_state(ggml_backend_t backend, Qwen4ExpCache & c) {
     c.spec_tokens = 0;
     c.indexer_blocks = 0;
     c.recall_q_n = 0;
+    c.decode_recall_n = 0;
+    c.decode_recall_pos0 = 0;
     c.recall_capture = false;
     c.kv_bucket_base = 0;
     c.ple_prev.clear();

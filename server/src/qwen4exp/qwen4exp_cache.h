@@ -74,6 +74,7 @@ struct Qwen4ExpDecodeWorkspace {
     // -1 when it is not resident; the QSA ids are mapped through it. Null otherwise.
     ggml_tensor * chunk_rows = nullptr;
     int chunk_tokens = 0;
+    ggml_tensor * recall_q_row = nullptr;   // I32 [T]: mid-decode ring index into cache.recall_q[fi]
     // Verify: each row's dense span (0 = QSA) and its mask or M-RoPE positions input.
     std::vector<int64_t> row_spans;
     std::vector<ggml_tensor *> row_inputs;
@@ -178,6 +179,7 @@ struct Qwen4ExpCache {
     int  recall_queries = 0;
     bool recall_capture = false;
     int  recall_q_n = 0, recall_q_pos0 = 0;
+    int  decode_recall_n = 0, decode_recall_pos0 = 0;
     // A KVFlash pool with indexer rows at the full context: T=1 decode and verify rows attend through QSA over the
     // resident chunks (the indexer scores every block by position; picks outside the pool are dropped) instead of
     // densely over the pool. Set by the backend (LUCE_Q4_POOL_QSA) where the stable QSA graph is supported.

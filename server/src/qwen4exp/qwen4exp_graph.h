@@ -154,7 +154,13 @@ bool qwen4exp_recall_picks(ggml_backend_t backend, const Qwen4ExpWeights & w, Qw
 // pager's score hook in `keep` for the request's decode).
 void qwen4exp_run_indexer_recall(ggml_backend_t backend, const Qwen4ExpWeights & w, Qwen4ExpCache & cache,
                                  int recall_mode, std::optional<ScopedScoreHook> & keep,
-                                 int replay_from_pos = -1);
+                                 int replay_from_pos = -1,
+                                 std::vector<float> * out_scores = nullptr);
+// Mid-decode QSA page-in: score the recent decode queries captured in `cache.recall_q` across the full context,
+// merge into `live_scores`, and page in up to `max_page_ins` missing high-ranked prompt chunks without rewinding.
+int qwen4exp_mid_decode_recall(ggml_backend_t backend, const Qwen4ExpWeights & w, Qwen4ExpCache & cache,
+                               std::vector<float> & live_scores, int prompt_chunks,
+                               int max_page_ins = 8, double * out_ms = nullptr);
 
 // The cache was created with `mtp` (and a loaded sidecar).
 bool qwen4exp_verify_supported(const Qwen4ExpCache & cache);
