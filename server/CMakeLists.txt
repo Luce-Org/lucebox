@@ -2304,13 +2304,6 @@ if(LUCE_TESTS)
     add_test(NAME test_qwen4exp_recall COMMAND test_qwen4exp_recall)
     set_tests_properties(test_qwen4exp_recall PROPERTIES LABELS cpu)
     list(APPEND _luce_cpu_test_targets test_qwen4exp_recall)
-    add_executable(test_context_prune test/unit/test_context_prune.cpp)
-    target_include_directories(test_context_prune PRIVATE ${LUCE_SRC_INCLUDE_DIRS})
-    target_link_libraries(test_context_prune PRIVATE nlohmann_json::nlohmann_json)
-    target_compile_options(test_context_prune PRIVATE $<$<CXX_COMPILER_ID:GNU,Clang>:-UNDEBUG>)
-    add_test(NAME test_context_prune COMMAND test_context_prune)
-    set_tests_properties(test_context_prune PROPERTIES LABELS cpu)
-    list(APPEND _luce_cpu_test_targets test_context_prune)
     add_executable(test_qwen4exp_carve test/unit/test_qwen4exp_carve.cpp)
     target_include_directories(test_qwen4exp_carve PRIVATE ${LUCE_SRC_INCLUDE_DIRS})
     target_compile_options(test_qwen4exp_carve PRIVATE $<$<CXX_COMPILER_ID:GNU,Clang>:-UNDEBUG>)
@@ -2847,7 +2840,8 @@ if(LUCE_TESTS)
             test/unit/test_mmq_streamk_schedule.cpp
             test/unit/test_moe_hybrid_storage.cpp
             test/unit/test_meta_buffer_oom.cpp
-            test/unit/test_tensor_file_reader.cpp)
+            test/unit/test_tensor_file_reader.cpp
+            test/unit/test_context_prune.cpp)
         # Swap groups are POSIX only (flock, kill, sockets).
         if(NOT WIN32)
             list(APPEND _server_unit_sources test/unit/test_swap_group.cpp)

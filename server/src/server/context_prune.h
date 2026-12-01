@@ -49,8 +49,11 @@ inline bool strip_assistant_thinking(ChatMessage & m) {
     if (m.role != "assistant") return false;
     bool changed = false;
     if (!m.reasoning_content.empty()) {
+        // Keep reasoning_sent = true: an empty-but-sent reasoning field makes
+        // TurnMemory::lookup miss so the chat codec renders the stripped turn
+        // instead of replaying the remembered turn with its original <think>.
         m.reasoning_content.clear();
-        m.reasoning_sent = false;
+        m.reasoning_sent = true;
         changed = true;
     }
     const size_t close = m.content.find("</think>");
@@ -64,6 +67,7 @@ inline bool strip_assistant_thinking(ChatMessage & m) {
                 ++after;
             }
             m.content.erase(start, after - start);
+            m.reasoning_sent = true;
             changed = true;
         }
     }
@@ -86,7 +90,7 @@ inline bool middle_truncate_tool(ChatMessage & m, size_t max_chars,
     if (tail_start <= head) return false;
     const size_t omitted = tail_start - head;
     const std::string marker =
-        "\n... [" + std::to_string(omitted) + " chars omitted for context limit] ...\n";
+        "\n... [" + std::to_string(omitted) + " bytes omitted for context limit] ...\n";
     if (head + marker.size() + (m.content.size() - tail_start) >= m.content.size()) {
         return false;
     }

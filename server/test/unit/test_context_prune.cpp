@@ -1,17 +1,23 @@
-// Pure host checks of overflow-only context pruning (server/context_prune.h):
+// Unit tests for overflow-only context pruning (server/context_prune.h):
 // deterministic 32-message cut prefix invariance, thinking stripping (both
-// reasoning_content and replayed <think>...</think>), UTF-8-safe tool truncation,
-// and preservation of system/user messages. No model, backend, or GPU.
+// reasoning_content and replayed <think>...</think>), TurnMemory miss after
+// stripping, Stage 2A/2B/2C UTF-8-safe tool truncation, and preservation of
+// system/user messages.
+
+#include "CppUnitTestFramework.hpp"
+#include "server/chat_codec.h"
 #include "server/context_prune.h"
 
-#include <cassert>
-#include <cstdio>
 #include <string>
 #include <vector>
 
 using namespace luce::common;
 
-static int fake_tokens(const std::vector<ChatMessage> & msgs) {
+namespace {
+
+struct ContextPruneFixture {};
+
+int fake_tokens(const std::vector<ChatMessage> & msgs) {
     size_t chars = 0;
     for (const auto & m : msgs) {
         chars += m.content.size() + m.reasoning_content.size() + 8;
@@ -19,15 +25,15 @@ static int fake_tokens(const std::vector<ChatMessage> & msgs) {
     return (int)chars;
 }
 
-static ChatMessage make_msg(std::string role, std::string content) {
+ChatMessage make_msg(std::string role, std::string content) {
     ChatMessage m;
     m.role = std::move(role);
     m.content = std::move(content);
     return m;
 }
 
-static std::vector<ChatMessage> make_agent_history(int turns, size_t think_len, size_t tool_len,
-                                                   bool replayed_think = false) {
+std::vector<ChatMessage> make_agent_history(int turns, size_t think_len, size_t tool_len,
+                                            bool replayed_think = false) {
     std::vector<ChatMessage> msgs;
     msgs.push_back(make_msg("system", "You are a coding agent."));
     msgs.push_back(make_msg("user", "Solve the task."));
@@ -57,107 +63,155 @@ static std::vector<ChatMessage> make_agent_history(int turns, size_t think_len, 
     return msgs;
 }
 
-int main() {
-    // 1. Under budget: untouched, zero re-renders.
-    {
-        auto msgs = make_agent_history(10, 100, 100);
-        int calls = 0;
-        const int raw = fake_tokens(msgs);
-        auto st = prune_messages_to_fit(msgs, raw, raw + 100, [&](const auto & m) {
-            ++calls;
-            return fake_tokens(m);
-        });
-        assert(!st.pruned && calls == 0 && st.thinking_stripped == 0 && st.tools_truncated == 0);
+}  // namespace
+
+TEST_CASE(ContextPruneFixture, under_budget_is_untouched) {
+    auto msgs = make_agent_history(10, 100, 100);
+    int calls = 0;
+    const int raw = fake_tokens(msgs);
+    auto st = prune_messages_to_fit(msgs, raw, raw + 100, [&](const auto & m) {
+        ++calls;
+        return fake_tokens(m);
+    });
+    CHECK_FALSE(st.pruned);
+    CHECK_EQUAL(0, calls);
+    CHECK_EQUAL(0, st.thinking_stripped);
+    CHECK_EQUAL(0, st.tools_truncated);
+}
+
+TEST_CASE(ContextPruneFixture, stage1a_deterministic_cut_and_prefix_invariance) {
+    // 50 turns = 102 messages -> snapped_cut(102, 4, 32) = 96.
+    auto m1 = make_agent_history(50, 2000, 100);
+    const int raw1 = fake_tokens(m1);
+    auto st1 = prune_messages_to_fit(m1, raw1, 30000, fake_tokens);
+    CHECK_TRUE(st1.pruned);
+    CHECK_EQUAL(96, st1.cut);
+    CHECK_TRUE(st1.thinking_stripped > 0);
+    CHECK_EQUAL(0, st1.tools_truncated);
+    CHECK_TRUE(m1[2].reasoning_content.empty());
+    CHECK_TRUE(m1[2].reasoning_sent);  // stays true so TurnMemory misses
+    CHECK_EQUAL((size_t)2000, m1[96].reasoning_content.size());
+    CHECK_EQUAL(std::string("You are a coding agent."), m1[0].content);
+    CHECK_EQUAL(std::string("Solve the task."), m1[1].content);
+
+    // Next turn (51 turns = 104 messages -> snapped_cut(104, 4, 32) = 96): prefix [0, 96) matches m1!
+    auto m2 = make_agent_history(51, 2000, 100);
+    const int raw2 = fake_tokens(m2);
+    auto st2 = prune_messages_to_fit(m2, raw2, 30000, fake_tokens);
+    CHECK_TRUE(st2.pruned);
+    CHECK_EQUAL(96, st2.cut);
+    for (int i = 0; i < 96; ++i) {
+        CHECK_EQUAL(m1[(size_t)i].content, m2[(size_t)i].content);
+        CHECK_EQUAL(m1[(size_t)i].reasoning_content, m2[(size_t)i].reasoning_content);
+        CHECK_EQUAL(m1[(size_t)i].reasoning_sent, m2[(size_t)i].reasoning_sent);
     }
+}
 
-    // 2. Stage 1A: deterministic 32-message cut strips old reasoning_content while keeping
-    // recent turns' reasoning intact AND keeping [0, cut) identical across consecutive turns.
-    {
-        // 50 turns = 102 messages -> snapped_cut(102, 4, 32) = 96 (47 old assistant turns stripped,
-        // last 3 assistant turns kept with reasoning intact).
-        auto m1 = make_agent_history(50, 2000, 100);
-        const int raw1 = fake_tokens(m1);
-        auto st1 = prune_messages_to_fit(m1, raw1, 30000, fake_tokens);
-        assert(st1.pruned);
-        assert(st1.cut == 96);
-        assert(st1.thinking_stripped > 0 && st1.tools_truncated == 0);
-        assert(m1[2].reasoning_content.empty() && !m1[2].reasoning_sent);
-        assert(m1[96].reasoning_content.size() == 2000);   // recent assistant turn preserved
-        assert(m1[0].content == "You are a coding agent." && m1[1].content == "Solve the task.");
+TEST_CASE(ContextPruneFixture, stripped_turn_misses_turn_memory) {
+    TurnMemory mem(1024 * 1024);
+    ChatMessage orig;
+    orig.role = "assistant";
+    orig.content = "running step 0";
+    orig.reasoning_content = std::string(4000, 'r');
+    orig.reasoning_sent = true;
 
-        // Next turn (51 turns = 104 messages -> snapped_cut(104, 4, 32) = 96): prefix [0, 96) matches m1!
-        auto m2 = make_agent_history(51, 2000, 100);
-        const int raw2 = fake_tokens(m2);
-        auto st2 = prune_messages_to_fit(m2, raw2, 30000, fake_tokens);
-        assert(st2.pruned && st2.cut == 96);
-        for (int i = 0; i < 96; ++i) {
-            assert(m1[(size_t)i].content == m2[(size_t)i].content);
-            assert(m1[(size_t)i].reasoning_content == m2[(size_t)i].reasoning_content);
+    TurnMemory::Turn saved;
+    saved.context = "ctx";
+    saved.text = "assistant\n<think>\n" + orig.reasoning_content + "\n</think>\n\nrunning step 0";
+    saved.reasoning = orig.reasoning_content;
+    mem.remember(orig, saved);
+
+    // Unstripped message hits TurnMemory.
+    TurnMemory::Turn hit;
+    CHECK_TRUE(mem.lookup(orig, "ctx", hit));
+
+    // Stripped message keeps reasoning_sent=true with empty reasoning_content, so TurnMemory misses
+    // and cannot re-inject the original <think> reasoning.
+    CHECK_TRUE(context_prune_detail::strip_assistant_thinking(orig));
+    CHECK_TRUE(orig.reasoning_content.empty());
+    CHECK_TRUE(orig.reasoning_sent);
+    TurnMemory::Turn miss;
+    CHECK_FALSE(mem.lookup(orig, "ctx", miss));
+}
+
+TEST_CASE(ContextPruneFixture, stage1_strips_replayed_think_blocks) {
+    auto msgs = make_agent_history(40, 3000, 80, /*replayed_think=*/true);
+    const int raw = fake_tokens(msgs);
+    auto st = prune_messages_to_fit(msgs, raw, 40000, fake_tokens);
+    CHECK_TRUE(st.pruned);
+    CHECK_TRUE(st.thinking_stripped > 0);
+    CHECK_EQUAL(std::string("<tool_call>cmd</tool_call>"), msgs[2].content);
+    CHECK_EQUAL(std::string("<tool_call>cmd</tool_call>"), msgs[4].content);
+    CHECK_TRUE(msgs[2].tool_calls_replayed);
+    CHECK_TRUE(msgs[2].reasoning_sent);
+}
+
+TEST_CASE(ContextPruneFixture, stage1b_strips_recent_thinking_when_needed) {
+    auto msgs = make_agent_history(4, 10000, 100);
+    const int raw = fake_tokens(msgs);
+    auto st = prune_messages_to_fit(msgs, raw, 5000, fake_tokens);
+    CHECK_TRUE(st.pruned);
+    CHECK_EQUAL((int)msgs.size(), st.cut);
+    CHECK_EQUAL(4, st.thinking_stripped);
+    CHECK_EQUAL(0, st.tools_truncated);
+    for (const auto & m : msgs) {
+        if (m.role == "assistant") {
+            CHECK_TRUE(m.reasoning_content.empty());
+            CHECK_TRUE(m.reasoning_sent);
         }
     }
+}
 
-    // 3. Replayed tool-memory turns (<think>...</think> and open-think ...</think> in content).
-    {
-        auto msgs = make_agent_history(40, 3000, 80, /*replayed_think=*/true);
-        const int raw = fake_tokens(msgs);
-        auto st = prune_messages_to_fit(msgs, raw, 40000, fake_tokens);
-        assert(st.pruned && st.thinking_stripped > 0);
-        assert(msgs[2].content == "<tool_call>cmd</tool_call>");
-        assert(msgs[4].content == "<tool_call>cmd</tool_call>");
-        assert(msgs[2].tool_calls_replayed);
-    }
+TEST_CASE(ContextPruneFixture, stage2a_utf8_mid_codepoint_truncation) {
+    auto msgs = make_agent_history(40, 0, 8000);
+    // Prefix with 1 ASCII byte so 1536 lands inside a 3-byte UTF-8 sequence ("€" = E2 82 AC).
+    std::string utf8_tool = "x";
+    while (utf8_tool.size() < 8000) utf8_tool += "\xE2\x82\xAC";
+    msgs[3].content = utf8_tool;
+    const int raw = fake_tokens(msgs);
+    auto st = prune_messages_to_fit(msgs, raw, 180000, fake_tokens);
+    CHECK_TRUE(st.pruned);
+    CHECK_TRUE(st.tools_truncated > 0);
+    const size_t pos = msgs[3].content.find("\n... [");
+    CHECK_TRUE(pos != std::string::npos);
+    CHECK_EQUAL((size_t)0, (pos - 1) % 3);
+    const size_t end_marker = msgs[3].content.find(" bytes omitted for context limit] ...\n");
+    CHECK_TRUE(end_marker != std::string::npos);
+    const size_t tail = end_marker + std::string(" bytes omitted for context limit] ...\n").size();
+    CHECK_EQUAL((size_t)0, (msgs[3].content.size() - tail) % 3);
+    CHECK_EQUAL(std::string("You are a coding agent."), msgs[0].content);
+    CHECK_EQUAL(std::string("Solve the task."), msgs[1].content);
+}
 
-    // 4. Stage 1B: huge recent thinking falls back to stripping all assistant thinking.
-    {
-        auto msgs = make_agent_history(4, 10000, 100);
-        const int raw = fake_tokens(msgs);
-        auto st = prune_messages_to_fit(msgs, raw, 5000, fake_tokens);
-        assert(st.pruned && st.cut == (int)msgs.size() && st.thinking_stripped == 4 && st.tools_truncated == 0);
-        for (const auto & m : msgs) {
-            if (m.role == "assistant") assert(m.reasoning_content.empty());
-        }
-    }
+TEST_CASE(ContextPruneFixture, stage2b_truncates_medium_tool_outputs_preserving_latest) {
+    // 20 turns with 2500-byte tool outputs (< 4096 so Stage 2A skips them; > 1024 so Stage 2B runs).
+    auto msgs = make_agent_history(20, 0, 2500);
+    const int raw = fake_tokens(msgs);
+    auto st = prune_messages_to_fit(msgs, raw, 25000, fake_tokens);
+    CHECK_TRUE(st.pruned);
+    CHECK_TRUE(st.tools_truncated >= 18);
+    CHECK_TRUE(msgs[3].content.find("bytes omitted for context limit") != std::string::npos);
+    // Very latest tool output (last message) remains untouched in Stage 2B.
+    CHECK_EQUAL((size_t)2500, msgs.back().content.size());
+}
 
-    // 5. Stage 2A/2B: oversized old tool outputs middle-truncated with UTF-8 boundary safety;
-    // system and user messages never touched.
-    {
-        auto msgs = make_agent_history(40, 0, 8000);
-        // Put 3-byte UTF-8 characters ("€" = E2 82 AC) across the 1536-byte cut point.
-        std::string utf8_tool;
-        while (utf8_tool.size() < 8000) utf8_tool += "\xE2\x82\xAC";
-        msgs[3].content = utf8_tool;
-        const int raw = fake_tokens(msgs);
-        auto st = prune_messages_to_fit(msgs, raw, 180000, fake_tokens);
-        assert(st.pruned && st.tools_truncated > 0);
-        assert(msgs[3].content.find("chars omitted for context limit") != std::string::npos);
-        // Verify no split UTF-8 code points around the marker.
-        const size_t pos = msgs[3].content.find("\n... [");
-        assert(pos % 3 == 0);
-        const size_t tail = msgs[3].content.find("] ...\n") + 6;
-        assert((msgs[3].content.size() - tail) % 3 == 0);
-        assert(msgs[0].content == "You are a coding agent." && msgs[1].content == "Solve the task.");
-    }
+TEST_CASE(ContextPruneFixture, stage2c_recovers_single_giant_latest_tool_dump) {
+    auto msgs = make_agent_history(2, 0, 100);
+    msgs.back().content = std::string(50000, 'z');
+    const int raw = fake_tokens(msgs);
+    auto st = prune_messages_to_fit(msgs, raw, 12000, fake_tokens);
+    CHECK_TRUE(st.pruned);
+    CHECK_EQUAL(1, st.tools_truncated);
+    CHECK_TRUE(st.pruned_tokens <= 12000);
+}
 
-    // 6. Stage 2C: single giant latest tool dump recovers cleanly.
-    {
-        auto msgs = make_agent_history(2, 0, 100);
-        msgs.back().content = std::string(50000, 'z');
-        const int raw = fake_tokens(msgs);
-        auto st = prune_messages_to_fit(msgs, raw, 12000, fake_tokens);
-        assert(st.pruned && st.tools_truncated == 1 && st.pruned_tokens <= 12000);
-    }
-
-    // 7. Single giant user message is NEVER pruned -> returns pruned=false (preserves HTTP 400).
-    {
-        std::vector<ChatMessage> msgs = {
-            make_msg("system", "sys"),
-            make_msg("user", std::string(50000, 'u')),
-        };
-        const int raw = fake_tokens(msgs);
-        auto st = prune_messages_to_fit(msgs, raw, 10000, fake_tokens);
-        assert(!st.pruned && msgs[1].content.size() == 50000);
-    }
-
-    std::printf("test_context_prune OK\n");
-    return 0;
+TEST_CASE(ContextPruneFixture, giant_user_prompt_is_never_pruned) {
+    std::vector<ChatMessage> msgs = {
+        make_msg("system", "sys"),
+        make_msg("user", std::string(50000, 'u')),
+    };
+    const int raw = fake_tokens(msgs);
+    auto st = prune_messages_to_fit(msgs, raw, 10000, fake_tokens);
+    CHECK_FALSE(st.pruned);
+    CHECK_EQUAL((size_t)50000, msgs[1].content.size());
 }
