@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
-# scripts/build_image.sh — Build the cuda12 lucebox-hub image with a
-# git-derived version tag matching the Python packages' hatch-vcs scheme.
+# scripts/build_image.sh — Build a lucebox-hub Docker image (cuda12 or rocm)
+# with a git-derived version tag matching the `lucebox-v*` release scheme.
 #
-# Tagging:
+# Tagging (using cuda12 as example; rocm uses `-rocm` / `:rocm`):
 #   * Untagged tree    → lucebox-hub:cuda12 (moving)
 #                      → lucebox-hub:<short-sha>-cuda12   (pinned, from
 #                        `git describe --always`)
@@ -14,19 +14,34 @@
 #                      → lucebox-hub:0.3.0-3-gabc1234-cuda12   (-dirty suffix
 #                        appended when working tree is dirty)
 #
-# Single source of truth is the `lucebox-v*` git tag — same regex hatch-vcs
-# uses for the Python wheel version, so the image version always matches.
-#
 # Usage:
-#   scripts/build_image.sh                # build, no load (cache-fill)
-#   scripts/build_image.sh --load         # load into local docker
-#   scripts/build_image.sh --push         # push to $REGISTRY (must end in /)
+#   scripts/build_image.sh                     # build cuda12, no load (cache-fill)
+#   scripts/build_image.sh --load              # build cuda12 and load into local docker
+#   scripts/build_image.sh rocm --load         # build rocm and load into local docker
+#   VARIANT=rocm scripts/build_image.sh --load # same via env var
+#   scripts/build_image.sh --push              # push to $REGISTRY (must end in /)
 #
 # Env overrides:
+#   VARIANT=cuda12|rocm          image variant (default: cuda12)
 #   REGISTRY=ghcr.io/luce-org/   override image registry prefix
-#   LUCE_CUDA_ARCHES=120       narrow arch list (skip the multi-arch compile)
+#   LUCE_CUDA_ARCHES=120         narrow CUDA arch list (skip multi-arch compile)
+#   LUCE_HIP_ARCHES=gfx1201      narrow HIP arch list (default: gfx1151)
 
 set -euo pipefail
+
+# Optional positional variant before docker buildx bake flags.
+if [ "${1:-}" = "cuda12" ] || [ "${1:-}" = "rocm" ]; then
+    VARIANT="$1"
+    shift
+fi
+VARIANT="${VARIANT:-cuda12}"
+case "$VARIANT" in
+    cuda12|rocm) ;;
+    *)
+        echo "[build_image] unsupported VARIANT='$VARIANT' (expected cuda12 or rocm)" >&2
+        exit 2
+        ;;
+esac
 
 # Resolve to the repo root: prefer git's view (works from any subdir), else
 # fall back to one level up from this script (scripts/build_image.sh →
@@ -44,9 +59,9 @@ raw=$(git describe --tags --match 'lucebox-v*' --always --dirty 2>/dev/null || t
 VERSION="${raw#lucebox-v}"
 
 if [ -z "$VERSION" ]; then
-    echo "[build_image] no git description available — tagging :cuda12 only"
+    echo "[build_image] variant=$VARIANT no git description available — tagging :$VARIANT only"
 else
-    echo "[build_image] version=$VERSION (from git describe)"
+    echo "[build_image] variant=$VARIANT version=$VERSION (from git describe)"
 fi
 
 export VERSION
@@ -60,15 +75,16 @@ if [ -n "$REGISTRY" ] && [ "${REGISTRY: -1}" != "/" ]; then
 fi
 export REGISTRY
 export LUCE_CUDA_ARCHES="${LUCE_CUDA_ARCHES:-75;80;86;89;90;120}"
+export LUCE_HIP_ARCHES="${LUCE_HIP_ARCHES:-gfx1151}"
 
 # /props.build identity (baked into /opt/lucebox-hub/IMAGE_INFO and surfaced
 # at /props.build). All best-effort for local builds:
 #   * GIT_SHA   — `git rev-parse HEAD` (full sha; empty on a non-git tree)
 #   * BUILD_TIME — UTC ISO 8601 timestamp
-#   * IMAGE_TAG  — falls back to "cuda12" (the moving tag) unless caller
+#   * IMAGE_TAG  — falls back to "$VARIANT" (the moving tag) unless caller
 #     pre-exported one. CI replaces this with the metadata-action version.
 export GIT_SHA="${GIT_SHA:-$(git rev-parse HEAD 2>/dev/null || true)}"
 export BUILD_TIME="${BUILD_TIME:-$(date -u +%Y-%m-%dT%H:%M:%SZ)}"
-export IMAGE_TAG="${IMAGE_TAG:-${VERSION:+${VERSION}-}cuda12}"
+export IMAGE_TAG="${IMAGE_TAG:-${VERSION:+${VERSION}-}${VARIANT}}"
 
-exec docker buildx bake cuda12-local "$@"
+exec docker buildx bake "${VARIANT}-local" "$@"

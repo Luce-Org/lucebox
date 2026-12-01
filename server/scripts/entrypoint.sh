@@ -31,6 +31,8 @@
 #                             with LUCE_PREFILL_DRAFTER and all four PFlash files)
 #   LUCE_PREFILL_KEEP, LUCE_PREFILL_THRESHOLD, LUCE_PREFILL_DRAFTER
 #   LUCE_PREFIX_CACHE_SLOTS, LUCE_PREFIX_CACHE_MAX_MIB, LUCE_PREFILL_CACHE_SLOTS
+#   LUCE_KV_CACHE_DIR         on-disk KV session cache dir, or "off" (image
+#                             default: /opt/lucebox-hub/kv-cache)
 #   LUCE_QUEUE_LIMIT          requests that may wait while every slot is busy;
 #                             past them a request gets 503 (default: no limit)
 #   LUCE_DEFAULT_MAX_TOKENS, LUCE_MODEL_NAME, LUCE_THINK_MAX, LUCE_FA_WINDOW,
@@ -113,15 +115,30 @@ has_arg() {  # has_arg <flag> <args...>
     return 1
 }
 
+# ── architecture helpers ───────────────────────────────────────────────────
+is_deepseek4_arch() {
+    case "$1" in deepseek4|deepseek41) return 0 ;; *) return 1 ;; esac
+}
+is_inkling2_arch() {
+    case "$1" in inkling2|inkling2_loop) return 0 ;; *) return 1 ;; esac
+}
+arch_supports_ddtree() {
+    # Matches model_capabilities.h (empty/unknown keeps default behavior when
+    # --list-devices probe is unavailable).
+    case "$1" in qwen35|qwen35moe|laguna|"") return 0 ;; *) return 1 ;; esac
+}
+
 # ── draft ──────────────────────────────────────────────────────────────────
 # Drafts are architecture-specific (a Qwen3.6 DFlash draft crashes a Gemma
 # target and vice versa), so a draft directory is searched with the target's
-# family patterns first. DeepSeek V4 only takes its DSpark drafter.
+# family patterns first. DeepSeek V4/V4.1 take DSpark GGUFs; Inkling 2 takes
+# its mtp.safetensors DSpark speculator; Qwen3.8 Flash-Next takes MTP GGUFs.
 resolve_draft() {  # sets DRAFT_ARG
     local arch="$1"
     DRAFT_ARG=""
     : "${LUCE_DRAFT:=$LUCE_DIR/models/draft}"
     case "$LUCE_DRAFT" in none|off|"") return ;; esac
+    case "$arch" in bailingmoe3|qwen3) return ;; esac
 
     # Common host layouts link ~/models/qwen3.6-27b-dflash instead of draft/.
     if [ "$LUCE_DRAFT" = "$LUCE_DIR/models/draft" ] && [ ! -e "$LUCE_DRAFT" ]; then
@@ -144,21 +161,29 @@ resolve_draft() {  # sets DRAFT_ARG
 
     local target_name family=() generic=()
     target_name="$(basename "$LUCE_TARGET" .gguf | tr 'A-Z' 'a-z')"
-    if [ "$arch" = deepseek4 ]; then
+    local exclude=(-not -iname '*mmproj*')
+    if [ "$arch" = deepseek41 ]; then
+        family=('*4.1*dspark*.gguf' '*41*dspark*.gguf' '*dspark*.gguf')
+    elif [ "$arch" = deepseek4 ]; then
         family=('*dspark*.gguf')
+    elif is_inkling2_arch "$arch"; then
+        family=('mtp.safetensors' '*mtp*.safetensors' '*dspark*.safetensors' '*.safetensors')
+    elif [ "$arch" = qwen4exp ]; then
+        # Qwen3.8 Flash-Next auto-discovers MTP/ beside the target; only pick
+        # an explicit MTP GGUF from models/draft, never an unrelated DFlash draft.
+        family=('*mtp*.gguf')
     else
         case "$target_name" in
             *gemma-4-26b*|*gemma4-26b*) family=('*gemma*4*26b*dflash*.gguf' '*dflash*gemma*4*26b*.gguf') ;;
             *gemma-4-31b*|*gemma4-31b*) family=('*gemma*4*31b*dflash*.gguf' '*dflash*gemma*4*31b*.gguf') ;;
             *gemma-4*|*gemma4*)         family=('*gemma*4*dflash*.gguf' '*dflash*gemma*4*.gguf') ;;
+            *qwen3.8*|*qwen38*)         family=('*qwen*3.8*dflash*.gguf' 'dflash-draft-3.8-*.gguf' '*dflash2*.gguf') ;;
             *qwen3.6*|*qwen36*)         family=('dflash-draft-3.6-*.gguf' '*qwen*3.6*dflash*.gguf') ;;
         esac
         generic=('dflash-draft-*.gguf' '*dflash*.gguf' '*.gguf' 'model.safetensors' '*.safetensors')
+        exclude+=(-not -iname '*dspark*' -not -iname 'mtp.safetensors' -not -iname '*mtp*.gguf')
     fi
 
-    # Projectors are never drafts, and DSpark drafters only serve DeepSeek V4.
-    local exclude=(-not -iname '*mmproj*')
-    [ "$arch" = deepseek4 ] || exclude+=(-not -iname '*dspark*')
     local pattern file
     for pattern in "${family[@]}" "${generic[@]}"; do
         # Sorted so the pick does not depend on filesystem order.
@@ -310,9 +335,9 @@ case "$(basename "$LUCE_TARGET")" in
         fi ;;
 esac
 
-if [ "$MODEL_ARCH" = deepseek4 ] && [ "$PAGED" = 1 ]; then
+if is_deepseek4_arch "$MODEL_ARCH" && [ "$PAGED" = 1 ]; then
     DRAFT_ARG=""
-    info "DeepSeek V4 concurrent serving decodes autoregressively; not loading a DSpark drafter"
+    info "DeepSeek V4/V4.1 concurrent serving decodes autoregressively; not loading a DSpark drafter"
 else
     resolve_draft "$MODEL_ARCH"
 fi
@@ -349,11 +374,19 @@ CMD=("$LUCE_SERVER_BIN" "$LUCE_TARGET"
 [ -n "${LUCE_PREFIX_CACHE_SLOTS:-}" ] && CMD+=(--prefix-cache-slots "$LUCE_PREFIX_CACHE_SLOTS")
 [ -n "${LUCE_PREFIX_CACHE_MAX_MIB:-}" ] && CMD+=(--prefix-cache-max-mib "$LUCE_PREFIX_CACHE_MAX_MIB")
 [ -n "${LUCE_PREFILL_CACHE_SLOTS:-}" ] && CMD+=(--prefill-cache-slots "$LUCE_PREFILL_CACHE_SLOTS")
+if [ -n "${LUCE_KV_CACHE_DIR:-}" ] \
+    && ! has_arg --no-kv-cache "${ALL_ARGS[@]}" \
+    && [ -z "$(arg_value --kv-cache-dir "${ALL_ARGS[@]}")" ]; then
+    CMD+=(--kv-cache-dir "$LUCE_KV_CACHE_DIR")
+fi
 
 if [ -n "$DRAFT_ARG" ]; then
     CMD+=(--draft "$DRAFT_ARG")
-    # DeepSeek V4 verifies DSpark proposals itself; DDTree is a DFlash mode.
-    [ "$MODEL_ARCH" = deepseek4 ] || CMD+=(--ddtree --ddtree-budget "$LUCE_BUDGET")
+    # DDTree is only supported for single-lane DFlash architectures; paged
+    # attention rejects --ddtree, and DSpark/MTP/Gemma4 verify proposals directly.
+    if [ "$PAGED" = 0 ] && arch_supports_ddtree "$MODEL_ARCH"; then
+        CMD+=(--ddtree --ddtree-budget "$LUCE_BUDGET")
+    fi
 fi
 [ -n "${LUCE_DEFAULT_MAX_TOKENS:-}" ] && CMD+=(--default-max-tokens "$LUCE_DEFAULT_MAX_TOKENS")
 [ -n "${LUCE_QUEUE_LIMIT:-}" ]        && CMD+=(--queue-limit "$LUCE_QUEUE_LIMIT")
