@@ -18,6 +18,7 @@
 
 #include "http_server.h"
 #include "api_adapters.h"
+#include "context_prune.h"
 #include "image_input.h"
 #include "engine/luce_engine.h"
 #include "admission.h"
@@ -3748,6 +3749,53 @@ bool HttpServer::handle_model_request(SocketHandle fd, ParsedRequest & req,
         }
 
         if (!render_and_tokenize_request(fd, render_messages, req)) return true;
+
+        // Overflow-only context pruning (server/context_prune.h): normal turns
+        // stay untouched (preserving interleaved thinking and prefix cache hits).
+        // When a multi-turn tool/thinking history would starve the reply or hit
+        // ContextWindowExceededError, strip stale assistant thinking (and if still
+        // over budget, middle-truncate oversized tool outputs) at a deterministic
+        // 32-message boundary so subsequent turns re-lock onto prefix caching.
+        if (!count_tokens_only && !admission && encoded_images.empty() && config_.max_ctx > 0) {
+            const int raw_tokens = (int) req.prompt_tokens.size();
+            const bool pflash_will_run =
+                config_.pflash && drafter_tokenizer_ != nullptr &&
+                raw_tokens >= config_.pflash_threshold;
+            const int reply_floor = std::min(
+                std::max(config_.hard_limit_reply_budget, 1024),
+                std::max(1, config_.max_ctx / 8));
+            const int min_reply = trims_reply(/*routed=*/false, req.max_output_from_client, pflash_will_run)
+                ? std::min(req.max_output, reply_floor)
+                : req.max_output;
+            const int max_prompt = config_.max_ctx - std::max(0, min_reply);
+            if (!pflash_will_run && max_prompt > 0 && raw_tokens > max_prompt) {
+                std::vector<ChatMessage> pruned_msgs = render_messages;
+                std::string best_rendered;
+                std::vector<int32_t> best_tokens;
+                decltype(req.prompt_context) best_ctx;
+                const ContextPruneStats stats = prune_messages_to_fit(
+                    pruned_msgs, raw_tokens, max_prompt,
+                    [&](const std::vector<ChatMessage> & cand) -> int {
+                        std::string err;
+                        if (!render_messages_to_tokens(cand, req, /*add_generation_prompt=*/true,
+                                                       best_rendered, best_tokens, err, &best_ctx)) {
+                            return -1;
+                        }
+                        return (int) best_tokens.size();
+                    });
+                if (stats.pruned) {
+                    req.rendered_prompt = std::move(best_rendered);
+                    req.prompt_tokens = std::move(best_tokens);
+                    req.prompt_context = std::move(best_ctx);
+                    req.started_in_thinking = prompt_ends_in_open_think(req.rendered_prompt);
+                    std::fprintf(stderr,
+                        "[server] context-prune %s: %d -> %d tokens (max_prompt=%d, "
+                        "thinking_stripped=%d, tools_truncated=%d, cut=%d)\n",
+                        req.response_id.c_str(), stats.raw_tokens, stats.pruned_tokens,
+                        max_prompt, stats.thinking_stripped, stats.tools_truncated, stats.cut);
+                }
+            }
+        }
 
         std::string image_error;
         const ImagePrepareStatus image_status = backend_.prepare_images(

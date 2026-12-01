@@ -1,0 +1,200 @@
+// Overflow-only context pruning for multi-turn agent loops.
+//
+// Normal requests (prompt_tokens <= max_prompt_tokens) are untouched, keeping
+// native interleaved thinking (`preserve_thinking=true`) and full prefix cache
+// hit rates. Only when a request would otherwise starve the reply or fail with
+// ContextWindowExceededError do we:
+//   1. Strip stale assistant thinking (`reasoning_content` and `<think>...</think>`
+//      blocks inside replayed tool-memory turns) before a deterministic 32-message
+//      cut boundary so subsequent turns lock back onto prefix-cache hits.
+//   2. If still over budget, strip remaining assistant thinking.
+//   3. If still over budget, middle-truncate oversized `tool` outputs (UTF-8 safe)
+//      while preserving `system` and `user` messages verbatim.
+//
+// Header-only so unit tests compile without a model, backend, or GPU.
+#pragma once
+
+#include "server/chat_template.h"
+
+#include <algorithm>
+#include <cstddef>
+#include <functional>
+#include <string>
+#include <vector>
+
+namespace luce::common {
+
+struct ContextPruneStats {
+    bool pruned = false;
+    int  thinking_stripped = 0;
+    int  tools_truncated = 0;
+    int  raw_tokens = 0;
+    int  pruned_tokens = 0;
+    int  cut = 0;
+};
+
+namespace context_prune_detail {
+
+// Deterministic cut boundary snapped downward to multiples of `step` (32 msgs =
+// 16 assistant+tool turns) while leaving at least `keep_recent` trailing messages
+// untouched. Keeps the pruned prefix [0, cut) identical for up to 16 turns.
+inline int snapped_cut(int n_msgs, int keep_recent, int step = 32) {
+    if (n_msgs <= keep_recent || step <= 0) return 0;
+    return ((n_msgs - keep_recent) / step) * step;
+}
+
+// Strip `reasoning_content` and any leading `<think>...</think>` (or open-think
+// `...</think>` from replayed tool-memory turns) from an assistant message.
+inline bool strip_assistant_thinking(ChatMessage & m) {
+    if (m.role != "assistant") return false;
+    bool changed = false;
+    if (!m.reasoning_content.empty()) {
+        m.reasoning_content.clear();
+        m.reasoning_sent = false;
+        changed = true;
+    }
+    const size_t close = m.content.find("</think>");
+    if (close != std::string::npos) {
+        const size_t open = m.content.find("<think>");
+        if (open == std::string::npos || open < close) {
+            const size_t start = open != std::string::npos ? open : 0;
+            size_t after = close + 8;
+            while (after < m.content.size() &&
+                   (m.content[after] == '\n' || m.content[after] == '\r')) {
+                ++after;
+            }
+            m.content.erase(start, after - start);
+            changed = true;
+        }
+    }
+    return changed;
+}
+
+// Middle-truncate a UTF-8 string longer than `max_chars` to head + marker + tail,
+// never splitting a multi-byte UTF-8 code point.
+inline bool middle_truncate_tool(ChatMessage & m, size_t max_chars,
+                                 size_t head_chars, size_t tail_chars) {
+    if (m.role != "tool" || m.content.size() <= max_chars) return false;
+    if (head_chars + tail_chars >= m.content.size()) return false;
+    size_t head = head_chars;
+    while (head > 0 && ((unsigned char)m.content[head] & 0xC0) == 0x80) --head;
+    size_t tail_start = m.content.size() - tail_chars;
+    while (tail_start < m.content.size() &&
+           ((unsigned char)m.content[tail_start] & 0xC0) == 0x80) {
+        ++tail_start;
+    }
+    if (tail_start <= head) return false;
+    const size_t omitted = tail_start - head;
+    const std::string marker =
+        "\n... [" + std::to_string(omitted) + " chars omitted for context limit] ...\n";
+    if (head + marker.size() + (m.content.size() - tail_start) >= m.content.size()) {
+        return false;
+    }
+    std::string out;
+    out.reserve(head + marker.size() + (m.content.size() - tail_start));
+    out.append(m.content, 0, head);
+    out.append(marker);
+    out.append(m.content, tail_start, m.content.size() - tail_start);
+    m.content = std::move(out);
+    return true;
+}
+
+}  // namespace context_prune_detail
+
+// Prune `messages` in place until `render_and_count(messages) <= max_prompt_tokens`,
+// returning stats with `pruned=true` on success. Never modifies `system` or `user`
+// messages; if the prompt still exceeds `max_prompt_tokens`, returns `pruned=false`.
+inline ContextPruneStats prune_messages_to_fit(
+        std::vector<ChatMessage> & messages,
+        int raw_tokens,
+        int max_prompt_tokens,
+        const std::function<int(const std::vector<ChatMessage> &)> & render_and_count) {
+    ContextPruneStats stats;
+    stats.raw_tokens = raw_tokens;
+    stats.pruned_tokens = raw_tokens;
+    const int n = (int)messages.size();
+    if (raw_tokens <= max_prompt_tokens || max_prompt_tokens <= 0 || n < 2) {
+        return stats;
+    }
+
+    auto try_fit = [&](int cut) -> bool {
+        const int tok = render_and_count(messages);
+        if (tok < 0) return false;
+        stats.pruned_tokens = tok;
+        stats.cut = cut;
+        if (tok <= max_prompt_tokens) {
+            stats.pruned = true;
+            return true;
+        }
+        return false;
+    };
+
+    // Stage 1A: strip stale assistant thinking before a deterministic 32-message cut,
+    // preserving the most recent 4..35 messages' reasoning and locking prefix caching.
+    const int think_cut = context_prune_detail::snapped_cut(n, /*keep_recent=*/4, /*step=*/32);
+    if (think_cut > 0) {
+        int stripped = 0;
+        for (int i = 0; i < think_cut; ++i) {
+            if (context_prune_detail::strip_assistant_thinking(messages[(size_t)i])) {
+                ++stripped;
+            }
+        }
+        stats.thinking_stripped += stripped;
+        if (stripped > 0 && try_fit(think_cut)) return stats;
+    }
+
+    // Stage 1B: strip remaining historical assistant thinking if recent turns alone overflow.
+    {
+        int stripped = 0;
+        for (int i = think_cut; i < n; ++i) {
+            if (context_prune_detail::strip_assistant_thinking(messages[(size_t)i])) {
+                ++stripped;
+            }
+        }
+        stats.thinking_stripped += stripped;
+        if (stripped > 0 && try_fit(n)) return stats;
+    }
+
+    // Stage 2A: middle-truncate oversized old `tool` outputs before a deterministic cut,
+    // preserving system, user, and the most recent 8..39 messages untouched.
+    const int tool_cut = context_prune_detail::snapped_cut(n, /*keep_recent=*/8, /*step=*/32);
+    if (tool_cut > 0) {
+        int trunc = 0;
+        for (int i = 0; i < tool_cut; ++i) {
+            if (context_prune_detail::middle_truncate_tool(messages[(size_t)i], 4096, 1536, 1536)) {
+                ++trunc;
+            }
+        }
+        stats.tools_truncated += trunc;
+        if (trunc > 0 && try_fit(tool_cut)) return stats;
+    }
+
+    // Stage 2B: tighter cap on all non-final tool outputs (keep the very last turn's tool intact).
+    {
+        const int lim = std::max(0, n - 2);
+        int trunc = 0;
+        for (int i = 0; i < lim; ++i) {
+            if (context_prune_detail::middle_truncate_tool(messages[(size_t)i], 1024, 448, 448)) {
+                ++trunc;
+            }
+        }
+        stats.tools_truncated += trunc;
+        if (trunc > 0 && try_fit(lim)) return stats;
+    }
+
+    // Stage 2C: last resort for a single huge recent tool output (e.g., accidental giant dump).
+    {
+        int trunc = 0;
+        for (int i = std::max(0, n - 2); i < n; ++i) {
+            if (context_prune_detail::middle_truncate_tool(messages[(size_t)i], 8192, 3072, 3072)) {
+                ++trunc;
+            }
+        }
+        stats.tools_truncated += trunc;
+        if (trunc > 0 && try_fit(n)) return stats;
+    }
+
+    return stats;
+}
+
+}  // namespace luce::common
