@@ -1,8 +1,8 @@
 // Unit tests for overflow-only context pruning (server/context_prune.h):
-// deterministic 32-message cut prefix invariance, thinking stripping (both
-// reasoning_content and replayed <think>...</think>), TurnMemory miss after
-// stripping, Stage 2A/2B/2C UTF-8-safe tool truncation, and preservation of
-// system/user messages.
+// prefix-invariant Stage-1 thinking stripping across mega-turn trajectories,
+// TurnMemory miss after stripping, replayed <think>...</think> stripping,
+// Stage 2A coarse monotonic epochs + Stage 2A-fine/2B/2C UTF-8-safe tool
+// truncation, and preservation of system/user messages.
 
 #include "CppUnitTestFramework.hpp"
 #include "server/chat_codec.h"
@@ -79,31 +79,89 @@ TEST_CASE(ContextPruneFixture, under_budget_is_untouched) {
     CHECK_EQUAL(0, st.tools_truncated);
 }
 
-TEST_CASE(ContextPruneFixture, stage1a_deterministic_cut_and_prefix_invariance) {
-    // 50 turns = 102 messages -> snapped_cut(102, 4, 32) = 96.
-    auto m1 = make_agent_history(50, 2000, 100);
-    const int raw1 = fake_tokens(m1);
-    auto st1 = prune_messages_to_fit(m1, raw1, 30000, fake_tokens);
-    CHECK_TRUE(st1.pruned);
-    CHECK_EQUAL(96, st1.cut);
-    CHECK_TRUE(st1.thinking_stripped > 0);
-    CHECK_EQUAL(0, st1.tools_truncated);
-    CHECK_TRUE(m1[2].reasoning_content.empty());
-    CHECK_TRUE(m1[2].reasoning_sent);  // stays true so TurnMemory misses
-    CHECK_EQUAL((size_t)2000, m1[96].reasoning_content.size());
-    CHECK_EQUAL(std::string("You are a coding agent."), m1[0].content);
-    CHECK_EQUAL(std::string("Solve the task."), m1[1].content);
+TEST_CASE(ContextPruneFixture, stage1_prefix_invariance_across_many_turns_zero_jumps) {
+    // Once raw_tokens > max_prompt, Stage 1 strips thinking from all historical
+    // assistant turns [0, n). Across turns 50..130 (spanning multiple old 32-msg
+    // boundaries), every prior message [0, prev_n) stays bit-for-bit identical.
+    auto prev = make_agent_history(50, 2000, 100);
+    auto st0 = prune_messages_to_fit(prev, fake_tokens(prev), 30000, fake_tokens);
+    CHECK_TRUE(st0.pruned);
+    CHECK_EQUAL((int)prev.size(), st0.cut);
+    CHECK_EQUAL(50, st0.thinking_stripped);
+    CHECK_EQUAL(0, st0.tools_truncated);
+    CHECK_TRUE(prev[2].reasoning_content.empty());
+    CHECK_TRUE(prev[2].reasoning_sent);  // stays true so TurnMemory misses
+    CHECK_TRUE(prev[prev.size() - 2].reasoning_content.empty());
+    CHECK_EQUAL(std::string("You are a coding agent."), prev[0].content);
+    CHECK_EQUAL(std::string("Solve the task."), prev[1].content);
 
-    // Next turn (51 turns = 104 messages -> snapped_cut(104, 4, 32) = 96): prefix [0, 96) matches m1!
-    auto m2 = make_agent_history(51, 2000, 100);
-    const int raw2 = fake_tokens(m2);
-    auto st2 = prune_messages_to_fit(m2, raw2, 30000, fake_tokens);
+    for (int turns : {51, 64, 65, 96, 128, 130}) {
+        auto cur = make_agent_history(turns, 2000, 100);
+        auto st = prune_messages_to_fit(cur, fake_tokens(cur), 60000, fake_tokens);
+        CHECK_TRUE(st.pruned);
+        CHECK_EQUAL((int)cur.size(), st.cut);
+        CHECK_EQUAL(0, st.tools_truncated);
+        for (size_t i = 0; i < prev.size(); ++i) {
+            CHECK_EQUAL(prev[i].content, cur[i].content);
+            CHECK_EQUAL(prev[i].reasoning_content, cur[i].reasoning_content);
+            CHECK_EQUAL(prev[i].reasoning_sent, cur[i].reasoning_sent);
+        }
+        prev = std::move(cur);
+    }
+}
+
+TEST_CASE(ContextPruneFixture, stage2a_coarse_epochs_hold_64_turns_and_stay_monotonic) {
+    // Monotonicity of coarse_tool_cut across n = 0..600.
+    int last_cut = 0;
+    for (int n = 0; n <= 600; n += 2) {
+        const int c = context_prune_detail::coarse_tool_cut(n, 8);
+        CHECK_TRUE(c >= last_cut);
+        last_cut = c;
+    }
+    CHECK_EQUAL(32, context_prune_detail::coarse_tool_cut(40, 8));
+    CHECK_EQUAL(64, context_prune_detail::coarse_tool_cut(82, 8));
+    CHECK_EQUAL(128, context_prune_detail::coarse_tool_cut(136, 8));
+    CHECK_EQUAL(384, context_prune_detail::coarse_tool_cut(396, 8));
+    CHECK_EQUAL(384, context_prune_detail::coarse_tool_cut(518, 8));
+    CHECK_EQUAL(512, context_prune_detail::coarse_tool_cut(520, 8));
+
+    // Simulate a 200..258-turn Stage-2A session (n = 402..518): cut locks at 384
+    // for all 58 turns with exact prefix invariance on [0, prev_n).
+    auto m1 = make_agent_history(200, 0, 5000);
+    auto st1 = prune_messages_to_fit(m1, fake_tokens(m1), 900000, fake_tokens);
+    CHECK_TRUE(st1.pruned);
+    CHECK_EQUAL(384, st1.cut);
+    CHECK_TRUE(st1.tools_truncated > 0);
+    // Recent messages at/after 384 stay verbatim.
+    CHECK_EQUAL((size_t)5000, m1[385].content.size());
+
+    auto m2 = make_agent_history(258, 0, 5000);
+    auto st2 = prune_messages_to_fit(m2, fake_tokens(m2), 1100000, fake_tokens);
     CHECK_TRUE(st2.pruned);
-    CHECK_EQUAL(96, st2.cut);
-    for (int i = 0; i < 96; ++i) {
-        CHECK_EQUAL(m1[(size_t)i].content, m2[(size_t)i].content);
-        CHECK_EQUAL(m1[(size_t)i].reasoning_content, m2[(size_t)i].reasoning_content);
-        CHECK_EQUAL(m1[(size_t)i].reasoning_sent, m2[(size_t)i].reasoning_sent);
+    CHECK_EQUAL(384, st2.cut);
+    for (size_t i = 0; i < m1.size(); ++i) {
+        CHECK_EQUAL(m1[i].content, m2[i].content);
+    }
+}
+
+TEST_CASE(ContextPruneFixture, stage2a_fine_fallback_avoids_harsh_stage2b_and_is_monotonic) {
+    // 100 turns (202 msgs): coarse_tool_cut(202, 8) = 128, leaving 37 unpruned tools
+    // (37 * 8000 = 296000) which exceed budget=250000, so Stage 2A-fine extends the
+    // 4096-byte cap to snapped_cut(202, 8, 32) = 192 while keeping the latest 5 tools verbatim.
+    auto m1 = make_agent_history(100, 0, 8000);
+    auto st1 = prune_messages_to_fit(m1, fake_tokens(m1), 390000, fake_tokens);
+    CHECK_TRUE(st1.pruned);
+    CHECK_EQUAL(192, st1.cut);
+    CHECK_EQUAL((size_t)8000, m1.back().content.size());
+    CHECK_TRUE(m1[191].content.find("bytes omitted for context limit") != std::string::npos);
+
+    // At 101 turns (204 msgs), fine_tool_cut stays 192 -> exact prefix invariance.
+    auto m2 = make_agent_history(101, 0, 8000);
+    auto st2 = prune_messages_to_fit(m2, fake_tokens(m2), 390000, fake_tokens);
+    CHECK_TRUE(st2.pruned);
+    CHECK_EQUAL(192, st2.cut);
+    for (size_t i = 0; i < m1.size(); ++i) {
+        CHECK_EQUAL(m1[i].content, m2[i].content);
     }
 }
 

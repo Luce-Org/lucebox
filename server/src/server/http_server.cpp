@@ -3696,9 +3696,9 @@ bool HttpServer::handle_model_request(SocketHandle fd, ParsedRequest & req,
         // Overflow-only context pruning (server/context_prune.h): normal turns
         // stay untouched (preserving interleaved thinking and prefix cache hits).
         // When a multi-turn tool/thinking history would starve the reply or hit
-        // ContextWindowExceededError, strip stale assistant thinking (and if still
-        // over budget, middle-truncate oversized tool outputs) at a deterministic
-        // 32-message boundary so subsequent turns re-lock onto prefix caching.
+        // ContextWindowExceededError, strip stale assistant thinking (prefix-
+        // invariant across all subsequent turns) and, if still over budget,
+        // middle-truncate oversized tool outputs at coarse monotonic epochs.
         if (!count_tokens_only && !admission && encoded_images.empty() && config_.max_ctx > 0) {
             const int raw_tokens = (int) req.prompt_tokens.size();
             const bool pflash_will_run =

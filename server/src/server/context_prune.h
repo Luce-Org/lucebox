@@ -5,11 +5,12 @@
 // hit rates. Only when a request would otherwise starve the reply or fail with
 // ContextWindowExceededError do we:
 //   1. Strip stale assistant thinking (`reasoning_content` and `<think>...</think>`
-//      blocks inside replayed tool-memory turns) before a deterministic 32-message
-//      cut boundary so subsequent turns lock back onto prefix-cache hits.
-//   2. If still over budget, strip remaining assistant thinking.
-//   3. If still over budget, middle-truncate oversized `tool` outputs (UTF-8 safe)
-//      while preserving `system` and `user` messages verbatim.
+//      blocks inside replayed tool-memory turns) from all historical turns [0, n).
+//      Because this is an element-wise prefix homomorphism, [0, prev_n) stays
+//      bit-for-bit identical on every subsequent turn (1 transition, 0 jumps).
+//   2. If still over budget, middle-truncate oversized `tool` outputs (UTF-8 safe)
+//      at coarse monotonic epochs (up to 128-message / 64-turn stride) while
+//      preserving `system` and `user` messages verbatim.
 //
 // Header-only so unit tests compile without a model, backend, or GPU.
 #pragma once
@@ -35,12 +36,21 @@ struct ContextPruneStats {
 
 namespace context_prune_detail {
 
-// Deterministic cut boundary snapped downward to multiples of `step` (32 msgs =
-// 16 assistant+tool turns) while leaving at least `keep_recent` trailing messages
-// untouched. Keeps the pruned prefix [0, cut) identical for up to 16 turns.
+// Deterministic cut boundary snapped downward to multiples of `step` while
+// leaving at least `keep_recent` trailing messages untouched.
 inline int snapped_cut(int n_msgs, int keep_recent, int step = 32) {
     if (n_msgs <= keep_recent || step <= 0) return 0;
     return ((n_msgs - keep_recent) / step) * step;
+}
+
+// Monotonic coarse stride for Stage 2A tool truncation: 32 -> 64 -> 128 msgs
+// (64 turns per epoch on long sessions) so prefix-cache snapshots stay valid
+// across dozens of turns without skipping Stage 2A on shorter giant-tool runs.
+inline int coarse_tool_cut(int n_msgs, int keep_recent = 8) {
+    const int avail = n_msgs - keep_recent;
+    if (avail < 32) return 0;
+    const int step = avail >= 128 ? 128 : (avail >= 64 ? 64 : 32);
+    return snapped_cut(n_msgs, keep_recent, step);
 }
 
 // Strip `reasoning_content` and any leading `<think>...</think>` (or open-think
@@ -133,24 +143,14 @@ inline ContextPruneStats prune_messages_to_fit(
         return false;
     };
 
-    // Stage 1A: strip stale assistant thinking before a deterministic 32-message cut,
-    // preserving the most recent 4..35 messages' reasoning and locking prefix caching.
-    const int think_cut = context_prune_detail::snapped_cut(n, /*keep_recent=*/4, /*step=*/32);
-    if (think_cut > 0) {
-        int stripped = 0;
-        for (int i = 0; i < think_cut; ++i) {
-            if (context_prune_detail::strip_assistant_thinking(messages[(size_t)i])) {
-                ++stripped;
-            }
-        }
-        stats.thinking_stripped += stripped;
-        if (stripped > 0 && try_fit(think_cut)) return stats;
-    }
-
-    // Stage 1B: strip remaining historical assistant thinking if recent turns alone overflow.
+    // Stage 1: strip stale assistant thinking from all historical messages [0, n).
+    // Stripping every completed assistant turn is an element-wise prefix
+    // homomorphism: once raw_tokens > max_prompt_tokens, [0, prev_n) renders
+    // identically on every subsequent turn, avoiding periodic stride re-prefills
+    // and Stage-1A/1B backwards oscillation.
     {
         int stripped = 0;
-        for (int i = think_cut; i < n; ++i) {
+        for (int i = 0; i < n; ++i) {
             if (context_prune_detail::strip_assistant_thinking(messages[(size_t)i])) {
                 ++stripped;
             }
@@ -159,9 +159,10 @@ inline ContextPruneStats prune_messages_to_fit(
         if (stripped > 0 && try_fit(n)) return stats;
     }
 
-    // Stage 2A: middle-truncate oversized old `tool` outputs before a deterministic cut,
-    // preserving system, user, and the most recent 8..39 messages untouched.
-    const int tool_cut = context_prune_detail::snapped_cut(n, /*keep_recent=*/8, /*step=*/32);
+    // Stage 2A: middle-truncate oversized old `tool` outputs before a coarse
+    // deterministic cut (up to 128-message / 64-turn epochs), preserving system,
+    // user, and the most recent 8+ messages verbatim.
+    const int tool_cut = context_prune_detail::coarse_tool_cut(n, /*keep_recent=*/8);
     if (tool_cut > 0) {
         int trunc = 0;
         for (int i = 0; i < tool_cut; ++i) {
@@ -171,6 +172,22 @@ inline ContextPruneStats prune_messages_to_fit(
         }
         stats.tools_truncated += trunc;
         if (trunc > 0 && try_fit(tool_cut)) return stats;
+    }
+
+    // Stage 2A-fine: if oversized tools accumulated inside the current coarse
+    // epoch still overflow, extend the same 4096-byte cap to the 32-message
+    // boundary before tightening all older tools to 1024 bytes in Stage 2B.
+    // Still monotonic when `coarse_tool_cut` advances (next multiple >= fine_cut).
+    const int fine_tool_cut = context_prune_detail::snapped_cut(n, /*keep_recent=*/8, /*step=*/32);
+    if (fine_tool_cut > tool_cut) {
+        int trunc = 0;
+        for (int i = tool_cut; i < fine_tool_cut; ++i) {
+            if (context_prune_detail::middle_truncate_tool(messages[(size_t)i], 4096, 1536, 1536)) {
+                ++trunc;
+            }
+        }
+        stats.tools_truncated += trunc;
+        if (trunc > 0 && try_fit(fine_tool_cut)) return stats;
     }
 
     // Stage 2B: tighter cap on all non-final tool outputs (keep the very last turn's tool intact).
