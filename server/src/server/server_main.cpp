@@ -426,7 +426,7 @@ static void print_usage(const char * prog) {
         "Expert routing analysis:\n"
         "  --freq                       Enable expert frequency tracking + print analysis at shutdown\n"
         "  --collect-routing <path>     Log binary routing data (hidden states + expert IDs)\n"
-        "                               for MLP predictor training (see scripts/train_predictor.py)\n"
+        "                               for offline predictor training\n"
         "\n", prog, prog);
 }
 
