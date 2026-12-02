@@ -115,8 +115,11 @@ struct Qwen4ExpBatchedDecodeWorkspace : Qwen4ExpDecodeWorkspace {
     std::vector<GroupInput> groups;
     int rows = 1;   // per slot: 1 for a decode step, the verify width for a batched verify (qwen4exp_verify_batched)
     ggml_tensor * slot_ids = nullptr;            // I32 [n]: each slot's slab of Qwen4ExpSlotStates
-    // Per slot: attention mask (dense slots) and I32 [1] K/V row. A batched verify: per group, F16 [max span, rows]
+    // Per slot: attention mask (dense slots) and K/V row view of `kv_rows_buf`
+    // (one graph input across all slots so 16-slot split decode stays within
+    // GGML_SCHED_MAX_SPLIT_INPUTS). A batched verify: per group, F16 [max span, rows]
     // with a column per row (null when every row is QSA), and per slot its I32 [rows] K/V rows.
+    ggml_tensor * kv_rows_buf = nullptr;
     std::vector<ggml_tensor *> masks, kv_rows;
     // QSA slots (qsa_blocks >= 0): each one's runtime inputs and M-RoPE positions as a stable graph of its `rows` rows
     // has them, views of qsa_params (I32 [10 * rows] per slot), qsa_visibility (each QSA slot's blocks per row in

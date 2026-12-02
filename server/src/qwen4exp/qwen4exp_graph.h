@@ -263,8 +263,8 @@ bool qwen4exp_mtp_step(ggml_backend_t backend, const Qwen4ExpWeights & w, Qwen4E
 // interpreted as a common time axis. The shared workspace must outlive calls
 // and is normally owned by the sequence-engine/model instance.
 // A slot past the QSA boundary decodes as a stable T=1 QSA row inside the graph; if the
-// backend lacks those rows or more than four slots are active, each slot runs its solo forward.
-// Reference caches also use per-slot solo forwards. The server admits at most four slots.
+// backend lacks those rows or more than kQwen4ExpMaxBatchedSlots (16) slots are active, each slot runs its solo forward.
+// Reference caches also use per-slot solo forwards. The server admits up to 16 slots.
 // out_hidden, when set, receives slot `hidden_slot`'s final HC residual (n_embd * n_hc floats), as
 // qwen4exp_forward's out_hidden would, so that slot's MTP head can draft once it decodes alone; with hidden_slot < 0,
 // every slot's, slot-major.
