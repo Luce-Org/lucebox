@@ -4369,7 +4369,7 @@ Qwen4ExpForwardResult qwen4exp_forward_batched(
     upload_slot_qsa(backend, split, caches, positions, spans, 1, workspace, qsa_inputs);
     // Match solo MMVQ arithmetic regardless of the number of active slots (up to 16 on single GPU).
     const ScopedCudaGraphOverrides overrides(false, 0, false, 0, /*mmvq_batch_invariant=*/true,
-                                             /*mmvq_invariant_max_ncols=*/verify_group_rows(split));
+                                             /*mmvq_invariant_max_ncols=*/split ? 0 : kQwen4ExpMaxBatchedSlots);
     if (split && w.hot) w.hot->tick(backend, w);
     const ggml_status status = split ? ggml_backend_sched_graph_compute(workspace.sched, workspace.gf)
                                      : ggml_backend_graph_compute(backend, workspace.gf);
