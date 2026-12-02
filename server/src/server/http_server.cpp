@@ -3731,6 +3731,7 @@ bool HttpServer::handle_model_request(SocketHandle fd, ParsedRequest & req,
                     req.prompt_tokens = std::move(best_tokens);
                     req.prompt_context = std::move(best_ctx);
                     req.started_in_thinking = prompt_ends_in_open_think(req.rendered_prompt);
+                    req.context_pruned = true;
                     std::fprintf(stderr,
                         "[server] context-prune %s: %d -> %d tokens (max_prompt=%d, "
                         "thinking_stripped=%d, tools_truncated=%d, cut=%d)\n",
@@ -7047,8 +7048,9 @@ void HttpServer::remember_agent_turn(
         // The next request's turn is the generated one, from turn memory.
         if (!codec_turn_read) return;
         // A tool-checks note pass renders a conversation the client never
-        // sends back: its turn is not checkpointed.
-        if (!replay_cache || req.images || req.tool_checks_note) return;
+        // sends back; a context-pruned request rewrote prompt_tokens relative
+        // to raw req.messages. Skip agent-turn replay for both.
+        if (!replay_cache || req.images || req.tool_checks_note || req.context_pruned) return;
         if (prefix_cache_.disabled()) return;
         // Cache only stateless-equivalent prompts. Compression and token rewrites
         // need a separate replay contract.
@@ -7066,8 +7068,9 @@ void HttpServer::remember_agent_turn(
         if (messages.empty()) return;
 
         // A tool-checks note pass renders a conversation the client never sends
-        // back: its calls' text is remembered above, its turn is not checkpointed.
-        if (!replay_cache || req.images || req.tool_checks_note) return;
+        // back (its calls' text is remembered above); a context-pruned request
+        // rewrote prompt_tokens relative to raw req.messages. Skip replay.
+        if (!replay_cache || req.images || req.tool_checks_note || req.context_pruned) return;
         if (prefix_cache_.disabled()) return;
         // Cache only stateless-equivalent prompts. Compression and token rewrites
         // need a separate replay contract.
@@ -7120,6 +7123,10 @@ void HttpServer::remember_agent_turn(
     }
 
     const int canonical_end = (int) canonical_tokens.size();
+    // Never start a replay that cannot fit in max_ctx: checkpoints_.prefill
+    // restores source_slot before failing ContextOverflow, which would wipe
+    // the live KVFlash pager backing the checkpoint just saved for this turn.
+    if (config_.max_ctx > 0 && canonical_end > config_.max_ctx) return;
     // The replay saves at the end of its prefill, which every backend can do
     // whatever its snapshot granularity.
     auto reservation = prefix_cache_.reserve_inline_snap(
