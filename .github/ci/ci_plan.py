@@ -89,11 +89,6 @@ RULES = [
     # Python workspace and optimizations.
     ("optimizations/megakernel/", PY_MK, "megakernel CUDA extension"),
     ("optimizations/", PY, "Python optimizations outside the C++ engine"),
-    # Client launcher scripts and their shell test drivers are registered under
-    # ctest `-L cpu` in server/CMakeLists.txt (not pytest).
-    ("harness/clients/", PY_CPP, "client launcher scripts (covered by check-cpu shell tests)"),
-    ("harness/tests/", PY_CPP, "harness tests (including check-cpu shell drivers)"),
-    ("harness/", PY, "Python harness tooling"),
     ("scripts/", PY, "repository scripts"),
     ("conftest.py", PY, "pytest configuration"),
     ("pyproject.toml", PY_MK, "Python workspace configuration"),

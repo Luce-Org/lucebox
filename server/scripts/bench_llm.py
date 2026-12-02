@@ -20,8 +20,8 @@ import sys
 import tempfile
 from pathlib import Path
 
-# Shared math-scoring helpers (canonical copy in harness/).
-sys.path.insert(0, str(Path(__file__).resolve().parent.parent.parent / "harness"))
+# Shared math-scoring helpers (canonical copy in server/scripts/).
+sys.path.insert(0, str(Path(__file__).resolve().parent))
 from math_scoring import _extract_boxed, _math_equiv
 
 ROOT = Path(__file__).resolve().parent.parent

@@ -212,13 +212,11 @@ New PFlash flags:
 | `--prefill-upstream-key <KEY>` | Bearer token sent to the upstream. |
 | `--prefill-upstream-model <NAME>` | Model name sent on forwarded requests. |
 
-Then point OpenAI-compatible clients at `http://127.0.0.1:18080/v1`, or probe
-the server with:
+Then point OpenAI-compatible clients at `http://127.0.0.1:18080/v1`, or run the
+HTTP integration tests against it:
 
 ```bash
-python3 ../harness/client_test_runner.py probe \
-  --url http://127.0.0.1:18080 \
-  --clients all
+pytest test/python/test_server_integration.py -v --base-url http://127.0.0.1:18080
 ```
 
 On fragile external RTX links, use the same conservative NVIDIA profile as the

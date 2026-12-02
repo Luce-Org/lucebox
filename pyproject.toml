@@ -18,11 +18,16 @@ dev = ["pytest>=8", "mypy>=1.10,<2", "ruff>=0.14,<1"]
 [tool.ruff]
 target-version = "py312"
 line-length = 100
-# Staged lint adoption: the host-CLI / harness tooling is gated now. The
+# Staged lint adoption: the repo scripts and Python tests are gated now. The
 # server-internal and optimization Python (server/scripts, optimizations/*)
 # carries pre-existing style debt and is added to `include` as it is cleaned
 # up. Vendored deps stay excluded permanently (extend-exclude below).
-include = ["harness/**/*.py", "scripts/**/*.py", "conftest.py", "server/test/python/**/*.py"]
+include = [
+    "scripts/**/*.py",
+    "conftest.py",
+    "server/test/python/**/*.py",
+    "server/scripts/math_scoring.py",
+]
 extend-exclude = [
     "server/deps",
     "megakernel",
@@ -35,9 +40,9 @@ extend-exclude = [
 select = ["F", "I", "UP", "B"]
 
 [tool.pytest.ini_options]
-# Repo root on sys.path so tests can import harness/, server/ helpers.
+# Repo root on sys.path so tests can import server/ helpers.
 pythonpath = ["."]
-testpaths = ["server/test/python", "harness", ".github/ci"]
+testpaths = ["server/test/python", ".github/ci"]
 addopts = "-ra --strict-markers"
 markers = [
     "server: needs a running luce_server (use --base-url URL or --launch MODEL)",

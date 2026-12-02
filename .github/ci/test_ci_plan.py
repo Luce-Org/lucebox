@@ -45,9 +45,6 @@ REPO = Path(__file__).resolve().parents[2]
         # Markdown runs the Python lane, which holds the quick-start path check.
         (["README.md", "server/docs/DS41.md", "docs/guide.md"], PY),
         ([".github/workflows/docker.yml", "Dockerfile"], NONE),
-        (["harness/clients/run_pi.sh"], PY_CPP),
-        (["harness/clients/common.sh"], PY_CPP),
-        (["harness/tests/test_client_launcher_timeouts.sh"], PY_CPP),
         (["server/scripts/entrypoint.sh"], PY_CPP),
         (["server/tools/export_ds4v_mmproj.py"], PY),
         (["server/tools/ds4_mix_converter/ds4_mix_converter.cpp"], CPP),
@@ -84,7 +81,7 @@ def test_a_directory_rule_needs_the_whole_name() -> None:
 def test_hidden_shared_change_alongside_docs_still_runs_full_suite() -> None:
     # Negative verification: hiding a real shared engine change inside a
     # docs/python PR must expand selection to ALL so CI cannot go falsely green.
-    jobs, _ = plan(["README.md", "harness/README.md", "server/include/luce/engine.h"])
+    jobs, _ = plan(["README.md", "server/docs/DS41.md", "server/include/luce/engine.h"])
     assert jobs == ALL
 
 
