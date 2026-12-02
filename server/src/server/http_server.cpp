@@ -3761,7 +3761,7 @@ bool HttpServer::handle_model_request(SocketHandle fd, ParsedRequest & req,
             // PFlash only accepts prompts <= max_ctx (admission.h:95); prompts
             // above max_ctx cannot be compressed and must fall through to prune.
             const bool pflash_will_run =
-                config_.pflash && drafter_tokenizer_ != nullptr &&
+                http_pflash_active() &&
                 raw_tokens >= config_.pflash_threshold &&
                 raw_tokens <= config_.max_ctx;
             const int reply_floor = std::min(
@@ -6388,7 +6388,7 @@ HttpServer::PreparedPrompt HttpServer::prepare_prompt(
         return prepared;
     }
 
-    if (http_pflash_active()) {
+    if (http_pflash_active() && !req.context_pruned) {
         const int prompt_tokens = (int) req.prompt_tokens.size();
         const bool should_compress =
             prompt_tokens >= config_.pflash_threshold;

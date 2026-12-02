@@ -222,6 +222,38 @@ TEST_CASE(ContextPruneFixture, literal_close_think_in_visible_or_tool_arg_is_pre
     CHECK_EQUAL(
         std::string("<tool_call>{\"cmd\":\"grep '</think>' file.txt\"}</tool_call>"),
         call_with_tag.content);
+
+    // Gemma replayed tool call containing literal `</think>` in argument.
+    ChatMessage gemma_call;
+    gemma_call.role = "assistant";
+    gemma_call.tool_calls_replayed = true;
+    gemma_call.reasoning_sent = true;
+    gemma_call.content = "<|tool_call>call:run{cmd:<|\"|>echo '</think>'<|\"|>}<tool_call|>";
+    CHECK_FALSE(context_prune_detail::strip_assistant_thinking(gemma_call));
+    CHECK_EQUAL(
+        std::string("<|tool_call>call:run{cmd:<|\"|>echo '</think>'<|\"|>}<tool_call|>"),
+        gemma_call.content);
+
+    // Separate reasoning_content + leading literal `<think>...</think>` in visible content:
+    // clears reasoning_content while preserving the visible literal example.
+    ChatMessage separate_reasoning;
+    separate_reasoning.role = "assistant";
+    separate_reasoning.reasoning_sent = true;
+    separate_reasoning.reasoning_content = "private thought";
+    separate_reasoning.content = "<think>literal example</think>";
+    CHECK_TRUE(context_prune_detail::strip_assistant_thinking(separate_reasoning));
+    CHECK_TRUE(separate_reasoning.reasoning_content.empty());
+    CHECK_EQUAL(std::string("<think>literal example</think>"), separate_reasoning.content);
+
+    // Qwen 3.5/3.6 inline open-think turn (`OLD_REASONING</think>VISIBLE`) with reasoning_sent=false:
+    // must keep reasoning_sent=false so QwenCodec's inline split does not leak OLD_REASONING.
+    ChatMessage qwen36_inline;
+    qwen36_inline.role = "assistant";
+    qwen36_inline.reasoning_sent = false;
+    qwen36_inline.content = "OLD_REASONING</think>VISIBLE_ANSWER";
+    CHECK_FALSE(context_prune_detail::strip_assistant_thinking(qwen36_inline));
+    CHECK_FALSE(qwen36_inline.reasoning_sent);
+    CHECK_EQUAL(std::string("OLD_REASONING</think>VISIBLE_ANSWER"), qwen36_inline.content);
 }
 
 TEST_CASE(ContextPruneFixture, stage2b_marker_is_invariant_across_stage2a_epoch) {

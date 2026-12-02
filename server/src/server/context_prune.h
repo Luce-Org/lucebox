@@ -59,6 +59,7 @@ inline int coarse_tool_cut(int n_msgs, int keep_recent = 8) {
 // remembered reasoning when the client echoed content without reasoning_content.
 inline bool strip_assistant_thinking(ChatMessage & m) {
     if (m.role != "assistant") return false;
+    const bool was_reasoning_sent = m.reasoning_sent;
     bool changed = false;
     if (!m.reasoning_content.empty()) {
         // Keep reasoning_sent = true: an empty-but-sent reasoning field makes
@@ -67,30 +68,34 @@ inline bool strip_assistant_thinking(ChatMessage & m) {
         m.reasoning_content.clear();
         m.reasoning_sent = true;
         changed = true;
-    } else if (!m.reasoning_sent) {
-        // Client omitted reasoning_content; mark sent-empty so TurnMemory misses
-        // if a remembered turn carried non-empty reasoning.
-        m.reasoning_sent = true;
-        changed = true;
     }
-    size_t lead = 0;
-    while (lead < m.content.size() &&
-           (m.content[lead] == ' ' || m.content[lead] == '\t' ||
-            m.content[lead] == '\n' || m.content[lead] == '\r')) {
-        ++lead;
-    }
+    // Strip inline `<think>...</think>` only when the client did not already
+    // supply a separate reasoning field (or on raw ToolMemory replay), so a
+    // literal `<think>...</think>` example inside visible content is preserved.
     size_t strip_after = std::string::npos;
-    if (m.content.compare(lead, 7, "<think>") == 0) {
-        const size_t close = m.content.find("</think>", lead + 7);
-        if (close != std::string::npos) strip_after = close + 8;
-    } else if (m.tool_calls_replayed) {
-        // Open-think raw replay: generation started inside <think>, so the
-        // closing tag must appear before any serialized tool call markup.
-        const size_t close = m.content.find("</think>");
-        if (close != std::string::npos) {
-            const size_t call = m.content.find("<tool_call>");
-            if (call == std::string::npos || close < call) {
-                strip_after = close + 8;
+    if (!was_reasoning_sent || m.tool_calls_replayed) {
+        size_t lead = 0;
+        while (lead < m.content.size() &&
+               (m.content[lead] == ' ' || m.content[lead] == '\t' ||
+                m.content[lead] == '\n' || m.content[lead] == '\r')) {
+            ++lead;
+        }
+        if (m.content.compare(lead, 7, "<think>") == 0) {
+            const size_t close = m.content.find("</think>", lead + 7);
+            if (close != std::string::npos) strip_after = close + 8;
+        } else if (m.tool_calls_replayed) {
+            // Open-think raw replay: generation started inside <think>, so the
+            // closing tag must appear before any serialized tool call markup.
+            const size_t close = m.content.find("</think>");
+            if (close != std::string::npos) {
+                const size_t call = std::min({
+                    m.content.find("<tool_call>"),
+                    m.content.find("<|tool_call>"),
+                    m.content.find("<|call:")
+                });
+                if (call == std::string::npos || close < call) {
+                    strip_after = close + 8;
+                }
             }
         }
     }
@@ -100,6 +105,13 @@ inline bool strip_assistant_thinking(ChatMessage & m) {
             ++strip_after;
         }
         m.content.erase(0, strip_after);
+        m.reasoning_sent = true;
+        changed = true;
+    } else if (!m.reasoning_sent && m.content.find("</think>") == std::string::npos) {
+        // Client omitted reasoning_content; mark sent-empty so TurnMemory misses
+        // if a remembered turn carried non-empty reasoning. Leave reasoning_sent
+        // false when content still contains an unstripped `</think>` so Qwen
+        // 3.5/3.6's inline `OLD_REASONING</think>VISIBLE` split stays active.
         m.reasoning_sent = true;
         changed = true;
     }
