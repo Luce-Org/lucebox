@@ -55,6 +55,8 @@ inline int coarse_tool_cut(int n_msgs, int keep_recent = 8) {
 
 // Strip `reasoning_content` and any leading `<think>...</think>` (or open-think
 // `...</think>` from replayed tool-memory turns) from an assistant message.
+// Always sets `reasoning_sent = true` so TurnMemory::lookup cannot re-inject
+// remembered reasoning when the client echoed content without reasoning_content.
 inline bool strip_assistant_thinking(ChatMessage & m) {
     if (m.role != "assistant") return false;
     bool changed = false;
@@ -65,21 +67,41 @@ inline bool strip_assistant_thinking(ChatMessage & m) {
         m.reasoning_content.clear();
         m.reasoning_sent = true;
         changed = true;
+    } else if (!m.reasoning_sent) {
+        // Client omitted reasoning_content; mark sent-empty so TurnMemory misses
+        // if a remembered turn carried non-empty reasoning.
+        m.reasoning_sent = true;
+        changed = true;
     }
-    const size_t close = m.content.find("</think>");
-    if (close != std::string::npos) {
-        const size_t open = m.content.find("<think>");
-        if (open == std::string::npos || open < close) {
-            const size_t start = open != std::string::npos ? open : 0;
-            size_t after = close + 8;
-            while (after < m.content.size() &&
-                   (m.content[after] == '\n' || m.content[after] == '\r')) {
-                ++after;
+    size_t lead = 0;
+    while (lead < m.content.size() &&
+           (m.content[lead] == ' ' || m.content[lead] == '\t' ||
+            m.content[lead] == '\n' || m.content[lead] == '\r')) {
+        ++lead;
+    }
+    size_t strip_after = std::string::npos;
+    if (m.content.compare(lead, 7, "<think>") == 0) {
+        const size_t close = m.content.find("</think>", lead + 7);
+        if (close != std::string::npos) strip_after = close + 8;
+    } else if (m.tool_calls_replayed) {
+        // Open-think raw replay: generation started inside <think>, so the
+        // closing tag must appear before any serialized tool call markup.
+        const size_t close = m.content.find("</think>");
+        if (close != std::string::npos) {
+            const size_t call = m.content.find("<tool_call>");
+            if (call == std::string::npos || close < call) {
+                strip_after = close + 8;
             }
-            m.content.erase(start, after - start);
-            m.reasoning_sent = true;
-            changed = true;
         }
+    }
+    if (strip_after != std::string::npos) {
+        while (strip_after < m.content.size() &&
+               (m.content[strip_after] == '\n' || m.content[strip_after] == '\r')) {
+            ++strip_after;
+        }
+        m.content.erase(0, strip_after);
+        m.reasoning_sent = true;
+        changed = true;
     }
     return changed;
 }
@@ -159,6 +181,12 @@ inline ContextPruneStats prune_messages_to_fit(
         if (stripped > 0 && try_fit(n)) return stats;
     }
 
+    // Snapshot post-Stage-1 messages before Stage 2A mutates tool outputs so
+    // Stage 2B always computes its omitted-byte markers from original tool
+    // lengths rather than double-truncating Stage 2A's 3 KB outputs across
+    // epoch boundaries.
+    const std::vector<ChatMessage> after_stage1 = messages;
+
     // Stage 2A: middle-truncate oversized old `tool` outputs before a coarse
     // deterministic cut (up to 128-message / 64-turn epochs), preserving system,
     // user, and the most recent 8+ messages verbatim.
@@ -191,7 +219,11 @@ inline ContextPruneStats prune_messages_to_fit(
     }
 
     // Stage 2B: tighter cap on all non-final tool outputs (keep the very last turn's tool intact).
+    // Reset to `after_stage1` so omitted-byte markers reflect original tool sizes
+    // and stay invariant across Stage 2A epoch boundaries.
     {
+        messages = after_stage1;
+        stats.tools_truncated = 0;
         const int lim = std::max(0, n - 2);
         int trunc = 0;
         for (int i = 0; i < lim; ++i) {
@@ -199,7 +231,7 @@ inline ContextPruneStats prune_messages_to_fit(
                 ++trunc;
             }
         }
-        stats.tools_truncated += trunc;
+        stats.tools_truncated = trunc;
         if (trunc > 0 && try_fit(lim)) return stats;
     }
 
