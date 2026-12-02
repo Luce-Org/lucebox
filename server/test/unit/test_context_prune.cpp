@@ -190,6 +190,60 @@ TEST_CASE(ContextPruneFixture, stripped_turn_misses_turn_memory) {
     CHECK_TRUE(orig.reasoning_sent);
     TurnMemory::Turn miss;
     CHECK_FALSE(mem.lookup(orig, "ctx", miss));
+
+    // Client echo that omitted reasoning_content (reasoning_sent=false) also hits TurnMemory
+    // before stripping, and must miss after strip_assistant_thinking marks reasoning_sent=true.
+    ChatMessage echo;
+    echo.role = "assistant";
+    echo.content = "running step 0";
+    echo.reasoning_sent = false;
+    CHECK_TRUE(mem.lookup(echo, "ctx", hit));
+    CHECK_TRUE(context_prune_detail::strip_assistant_thinking(echo));
+    CHECK_TRUE(echo.reasoning_sent);
+    CHECK_FALSE(mem.lookup(echo, "ctx", miss));
+}
+
+TEST_CASE(ContextPruneFixture, literal_close_think_in_visible_or_tool_arg_is_preserved) {
+    ChatMessage prose;
+    prose.role = "assistant";
+    prose.content = "In Qwen templates the closing tag is </think> and nothing before it should vanish.";
+    prose.reasoning_sent = true;
+    CHECK_FALSE(context_prune_detail::strip_assistant_thinking(prose));
+    CHECK_EQUAL(
+        std::string("In Qwen templates the closing tag is </think> and nothing before it should vanish."),
+        prose.content);
+
+    ChatMessage call_with_tag;
+    call_with_tag.role = "assistant";
+    call_with_tag.tool_calls_replayed = true;
+    call_with_tag.reasoning_sent = true;
+    call_with_tag.content = "<tool_call>{\"cmd\":\"grep '</think>' file.txt\"}</tool_call>";
+    CHECK_FALSE(context_prune_detail::strip_assistant_thinking(call_with_tag));
+    CHECK_EQUAL(
+        std::string("<tool_call>{\"cmd\":\"grep '</think>' file.txt\"}</tool_call>"),
+        call_with_tag.content);
+}
+
+TEST_CASE(ContextPruneFixture, stage2b_marker_is_invariant_across_stage2a_epoch) {
+    // 35 turns = 72 msgs -> coarse_tool_cut(72, 8) = 64 (before 128 epoch).
+    // 36 turns = 74 msgs -> coarse_tool_cut(74, 8) = 64; compare 35 turns (cut=64)
+    // vs 34 turns (70 msgs -> coarse_tool_cut(70, 8) = 32), both forced into Stage 2B.
+    // Message 35 (index 71? Wait: msg index 41 is in [32, 64)) is untouched by 2A
+    // at 34 turns and truncated by 2A at 35 turns; Stage 2B must produce the exact
+    // same omitted-byte marker in both cases.
+    auto m1 = make_agent_history(34, 0, 8000);
+    auto st1 = prune_messages_to_fit(m1, fake_tokens(m1), 60000, fake_tokens);
+    CHECK_TRUE(st1.pruned);
+
+    auto m2 = make_agent_history(35, 0, 8000);
+    auto st2 = prune_messages_to_fit(m2, fake_tokens(m2), 60000, fake_tokens);
+    CHECK_TRUE(st2.pruned);
+
+    // Every older tool output in [0, m1.size() - 2) must match bit-for-bit,
+    // including indices [32, 64) that crossed the Stage 2A boundary.
+    for (size_t i = 0; i < m1.size() - 2; ++i) {
+        CHECK_EQUAL(m1[i].content, m2[i].content);
+    }
 }
 
 TEST_CASE(ContextPruneFixture, stage1_strips_replayed_think_blocks) {

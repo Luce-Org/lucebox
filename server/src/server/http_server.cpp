@@ -3758,9 +3758,12 @@ bool HttpServer::handle_model_request(SocketHandle fd, ParsedRequest & req,
         // middle-truncate oversized tool outputs at coarse monotonic epochs.
         if (!count_tokens_only && !admission && encoded_images.empty() && config_.max_ctx > 0) {
             const int raw_tokens = (int) req.prompt_tokens.size();
+            // PFlash only accepts prompts <= max_ctx (admission.h:95); prompts
+            // above max_ctx cannot be compressed and must fall through to prune.
             const bool pflash_will_run =
                 config_.pflash && drafter_tokenizer_ != nullptr &&
-                raw_tokens >= config_.pflash_threshold;
+                raw_tokens >= config_.pflash_threshold &&
+                raw_tokens <= config_.max_ctx;
             const int reply_floor = std::min(
                 std::max(config_.hard_limit_reply_budget, 1024),
                 std::max(1, config_.max_ctx / 8));
