@@ -370,6 +370,7 @@ jobs:
             test_model_smoke
             test_batched_gdn
             test_gdn_replay_log
+            test_ssm_conv_step_tiled
             test_kernel_qualification_core
             test_kernel_qualification_gdn
             test_kernel_qualification_moe_ds4
@@ -412,7 +413,7 @@ jobs:
           # Keep PagedAttention in ctest so DirectPath cases get fresh
           # processes for their process-cached FORCE_PARTITIONS override.
           ctest --test-dir server/build --output-on-failure \
-            -R '^(test_model_smoke\.PagedAttention\.|batched_gdn$|gdn_replay_log_preflight$|kernel_qualification_gdn$|kernel_qualification_moe_ds4$|concat_transpose$)' --no-tests=error
+            -R '^(test_model_smoke\.PagedAttention\.|batched_gdn$|gdn_replay_log_preflight$|kernel_qualification_gdn$|kernel_qualification_moe_ds4$|concat_transpose$|ssm_conv_step_tiled$)' --no-tests=error
 
       # Optional model-backed end-to-end smoke (real spec-decode on the 3090),
       # disabled by default because it builds luce_server and lazy-loads the
