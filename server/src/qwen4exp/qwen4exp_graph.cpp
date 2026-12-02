@@ -2163,7 +2163,7 @@ static void upload_stable_inputs(Qwen4ExpStableInputs & in, const Qwen4ExpDecode
     in.set(ws.inp_emb, in.emb->data(), sizeof(float) * in.emb->size());
     in.set(ws.positions, pos, sizeof(int32_t) * 4 * T);
     in.set(ws.kv_row, rows, sizeof(int32_t) * T);
-    if (ws.recall_q_row) in.set(ws.recall_q_row, rq_rows, sizeof(int32_t) * T);
+    if (ws.recall_q_row && ws.recall_q_row->buffer) in.set(ws.recall_q_row, rq_rows, sizeof(int32_t) * T);
     if (ws.ple_in) in.set(ws.ple_in, in.ple->data(), sizeof(float) * in.ple->size());
     if (ws.mask) {
         qwen4exp_causal_mask(*in.cache, m, ws.kv_bucket, in.kv_len - 1);
@@ -2892,7 +2892,8 @@ static Qwen4ExpForwardResult forward_impl(ggml_backend_t backend,
             stable_ws.chunk_rows = ggml_new_tensor_1d(ctx, GGML_TYPE_I32,
                 (cache.max_ctx + stable_ws.chunk_tokens - 1) / stable_ws.chunk_tokens);
             ggml_set_input(stable_ws.chunk_rows);
-            if (cache.recall_queries > 0 && !cache.recall_q.empty()) {
+            if (cache.recall_queries > 0 && !cache.recall_q.empty() &&
+                stable_ws.qsa_blocks > w.indexer_top_k / 4 && (!verify || row_spans.front() == 0)) {
                 stable_ws.recall_q_row = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, T);
                 ggml_set_input(stable_ws.recall_q_row);
             }
@@ -3973,7 +3974,7 @@ static void upload_slot_qsa(ggml_backend_t backend, bool split, Qwen4ExpCache * 
         }
     }
     if (ws.qsa_chunk_rows) in.set(ws.qsa_chunk_rows, in.chunk_rows.data(), in.chunk_rows.size() * sizeof(int32_t));
-    if (ws.qsa_recall_q_rows)
+    if (ws.qsa_recall_q_rows && ws.qsa_recall_q_rows->buffer)
         in.set(ws.qsa_recall_q_rows, in.recall_q_rows.data(), in.recall_q_rows.size() * sizeof(int32_t));
     in.set(ws.qsa_visibility, in.qsa_visibility.data(), in.qsa_visibility.size() * sizeof(float));
     in.set(ws.qsa_params, in.qsa_params.data(), in.qsa_params.size() * sizeof(int32_t));
