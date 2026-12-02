@@ -9881,7 +9881,8 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
                            ggml_cuda_should_use_mmq(
                                op, cc, b->ne[1], /*n_experts=*/0);
                 }
-                if (a->buffer && ggml_backend_buft_is_cuda_split(a->buffer->buft)) {
+                const bool is_cuda_split = a->buffer && ggml_backend_buft_is_cuda_split(a->buffer->buft);
+                if (is_cuda_split) {
                     if (a->ne[2] > 1 || a->ne[3] > 1) {
                         return false;
                     }
@@ -9897,6 +9898,10 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
                 }
                 if (b->type == GGML_TYPE_Q8_1) {
                     // Pre-quantized activation rows: MMVQ only (MUL_MAT_ID cross-device or MUL_MAT from GGML_OP_HC_BOUNDARY).
+                    // Row-split weights dispatch through the F32 quantizer path and cannot consume packed Q8_1 activations.
+                    if (is_cuda_split) {
+                        return false;
+                    }
                     if (op->op == GGML_OP_MUL_MAT_ID) {
                         return ggml_is_quantized(a->type) && ggml_is_contiguous(b) &&
                                b->ne[0] % MATRIX_ROW_PADDING == 0 && op->ne[2] <= MMVQ_MAX_MOE_BATCH_SIZE;

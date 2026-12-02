@@ -4575,7 +4575,10 @@ bool build_batched_verify_nodes(ggml_backend_t backend, ggml_context * ctx, cons
         HcPending pend;
         Qwen4ExpMoeRoute route;
     };
-    const int per_group = std::max(1, verify_group_rows(split) / R);
+    const int max_group_rows = !split && hc_boundary_on(backend, w, 1)
+        ? std::min(verify_group_rows(split), (int) GGML_HC_BOUNDARY_MAX_T)
+        : verify_group_rows(split);
+    const int per_group = std::max(1, max_group_rows / R);
     int n_groups = (n_slots + per_group - 1) / per_group;
     if (split && n_groups < 2 && n_slots >= 2) n_groups = 2;
     std::vector<SlotGroup> groups((size_t) n_groups);
