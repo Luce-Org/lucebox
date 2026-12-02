@@ -6331,7 +6331,8 @@ HttpServer::PreparedPrompt HttpServer::prepare_prompt(
     }
 
     if (config_.pflash &&
-        drafter_tokenizer_ != nullptr) {
+        drafter_tokenizer_ != nullptr &&
+        !req.context_pruned) {
         const int prompt_tokens = (int) req.prompt_tokens.size();
         const bool should_compress =
             prompt_tokens >= config_.pflash_threshold;
