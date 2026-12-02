@@ -3506,7 +3506,7 @@ bool HttpServer::validate_request_context(
     req.routed = routed;
     const int prompt_tokens = (int) req.prompt_tokens.size();
     const bool pflash_will_run =
-        !req.images && http_pflash_active() &&
+        !req.images && !req.context_pruned && http_pflash_active() &&
         prompt_tokens >= config_.pflash_threshold;
     if (trims_reply(routed, req.max_output_from_client, pflash_will_run)) {
         const int fitted =
@@ -6501,14 +6501,16 @@ bool HttpServer::forward_upstream(
     const std::string & upstream_model = config_.pflash_upstream_model.empty()
         ? req.model : config_.pflash_upstream_model;
 
-    if (prepared.compressed) {
-        // The compressed prompt keeps the template's generation prompt (the
-        // assistant header, in the model's own format): send it as it is.
-        const std::string compressed_text = tokenizer_.decode(prepared.tokens);
+    if (prepared.compressed || req.context_pruned) {
+        // The compressed or context-pruned prompt keeps the template's generation
+        // prompt (the assistant header, in the model's own format): send it as it is.
+        const std::string prompt_text = prepared.compressed
+            ? tokenizer_.decode(prepared.tokens)
+            : req.rendered_prompt;
 
         json body;
         body["model"] = upstream_model;
-        body["prompt"] = compressed_text;
+        body["prompt"] = prompt_text;
         body["stream"] = req.stream;
         const int effective_max_output =
             prepared.max_output > 0 ? prepared.max_output : req.max_output;
