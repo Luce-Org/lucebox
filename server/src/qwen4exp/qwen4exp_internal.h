@@ -147,16 +147,46 @@ private:
     ggml_to_float_t  to_float_    = nullptr;
 };
 
-// Small target-resident constants derived from the weights: the raw-gate parameters, QSA's head weights and the
-// hot-expert lookup tables. Each group opens a no-alloc context, creates its tensors and commits them as one weights
-// buffer; a group of views into the weight buffer is opened and never committed. free() releases every group.
+// Small derived constants built from the weights: target-resident tensors (raw-gate parameters, QSA's head weights,
+// hot-expert lookup tables) and expert-device tensors that survive a target release (output_tail, static read-ahead
+// routers). Each group opens a no-alloc context, creates its tensors and commits them as one weights buffer; a group
+// of views into the weight buffer is opened and never committed. free() releases every group.
 class Qwen4ExpDerived {
 public:
     ggml_context * open(size_t n_tensors);
     bool commit(ggml_backend_t backend);   // false: the open group is dropped and its tensors are gone
     void free();
+    size_t total_bytes() const;
 private:
     std::vector<std::pair<ggml_context *, ggml_backend_buffer_t>> blocks_;
+};
+
+// Lightweight target-tensor layout retained across a target-only release
+// (`keep_experts=true`) so reinstate skips re-parsing all GGUF shards and
+// re-scanning the 248k-token vocabulary.
+struct Qwen4ExpKeptSpan {
+    size_t        shard         = 0;
+    ggml_tensor * tensor        = nullptr;
+    uint64_t      file_offset   = 0;
+    size_t        file_size     = 0;
+    size_t        buffer_offset = 0;
+};
+
+struct Qwen4ExpKeptTargetPlan {
+    bool                          valid              = false;
+    std::string                   model_path;
+    std::string                   mtp_override;
+    std::string                   ple_override;
+    int                           mtp_vocab          = 0;
+    int                           target_device      = -1;
+    std::vector<std::string>      shard_paths;
+    std::vector<FileIdentity>     shard_identities;
+    size_t                        allocation_size    = 0;
+    std::vector<Qwen4ExpKeptSpan> target_spans;
+    size_t                        output_shard       = 0;
+    uint64_t                      output_file_offset = 0;
+    size_t                        output_file_size   = 0;
+    std::vector<int32_t>          mtp_vocab_ids;
 };
 
 struct Qwen4ExpWeights {
@@ -208,7 +238,12 @@ struct Qwen4ExpWeights {
     ggml_context *             replica_ctx       = nullptr;
     ggml_tensor *              split_hot_lut     = nullptr;
     std::string                ple_source_path;  // actual file backing ple_reader (explicit --ple or discovered shard)
-    Qwen4ExpDerived            derived;   // owns the LUTs, ahead_*, output_tail, qsa_ones, ssm_gate_ba and their views
+    Qwen4ExpDerived            derived;              // target-side derived tensors (qsa_ones, ssm_gate_ba, views, split_hot_lut, hot-dependent ahead_*)
+    Qwen4ExpDerived            expert_derived;       // expert-device persistent derived tensors (output_tail); kept across target release
+    Qwen4ExpDerived            static_ahead_derived; // expert-device static (no-hot) read-ahead routers; kept across target release
+    std::vector<ggml_tensor *> static_ahead_router;
+    std::vector<ggml_tensor *> static_ahead_ids;
+    Qwen4ExpKeptTargetPlan     kept_target_plan;
 
     CpuEmbedder           embedder;
 
@@ -341,6 +376,7 @@ std::string pick_qwen4exp_mtp_sidecar(std::vector<std::string> names);
 // of the target device).
 void free_qwen4exp_weights(Qwen4ExpWeights & w, bool keep_experts = false);
 // Release the derived constants and clear every pointer into them.
-void free_qwen4exp_derived(Qwen4ExpWeights & w);
+// With keep_experts=true, expert-device derived tensors (output_tail, static ahead_*) survive.
+void free_qwen4exp_derived(Qwen4ExpWeights & w, bool keep_experts = false);
 
 }  // namespace luce::common

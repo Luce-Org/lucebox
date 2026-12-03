@@ -17,6 +17,7 @@
 #include "deepseek4_page_layout.h"
 #include "common/dynamic_backend.h"
 #include "common/io_utils.h"
+#include "common/parallel_upload.h"
 #include "common/peer_access.h"
 #include "common/platform_env.h"
 #include "common/sampler.h"
@@ -2940,7 +2941,9 @@ bool DeepSeek4Backend::draft_swap_in() {
     }
     ggml_backend_buffer_set_usage(dev, s.usage);
     char * base = (char *) ggml_backend_buffer_get_base(dev);
-    const char * hbase = (const char *) ggml_backend_buffer_get_base(s.host);
+    const auto * hbase = (const uint8_t *) ggml_backend_buffer_get_base(s.host);
+    std::vector<UploadPiece> pieces;
+    pieces.reserve(s.tensors.size());
     for (auto & e : s.tensors) {
         if (ggml_backend_tensor_alloc(dev, e.first, base + e.second) != GGML_STATUS_SUCCESS) {
             std::fprintf(stderr, "[deepseek4] draft swap: tensor placement failed\n");
@@ -2948,7 +2951,22 @@ bool DeepSeek4Backend::draft_swap_in() {
             ggml_backend_buffer_free(dev);
             return false;
         }
-        ggml_backend_tensor_set(e.first, hbase + e.second, 0, ggml_nbytes(e.first));
+        append_upload_pieces(pieces, e.first, hbase + e.second, ggml_nbytes(e.first));
+    }
+    bool upload_ok = true;
+    try {
+        upload_pieces(pieces, 0, &upload_ok);
+    } catch (const std::exception & e) {
+        std::fprintf(stderr, "[deepseek4] draft swap: GPU weight upload threw: %s\n", e.what());
+        upload_ok = false;
+    } catch (...) {
+        upload_ok = false;
+    }
+    if (!upload_ok) {
+        std::fprintf(stderr, "[deepseek4] draft swap: GPU weight upload failed\n");
+        for (auto & placed : s.tensors) { placed.first->buffer = nullptr; placed.first->data = nullptr; }
+        ggml_backend_buffer_free(dev);
+        return false;
     }
     for (ggml_tensor * v : s.views) ggml_backend_view_init(v);
     spec_drafter_->core.buf = dev;
