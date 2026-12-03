@@ -133,8 +133,9 @@ constexpr int kQ4RecallTailDefault = 2048, kQ4RecallTailMax = (1 << 24) - 1;
 
 // --verify-width under recall (0 = adaptive). The adaptive width learns from wall-clock step costs, so verify batch
 // shapes, and with them the low bits of the KV, vary run to run; recall's top-k vote flips on those near-ties.
-// Mode 2 pins an adaptive width to 5 (two runs gave identical logs); an explicit width is the user's.
-inline int q4_recall_verify_width(int mode, int width) { return mode == 2 && width == 0 ? 5 : width; }
+// Mode 2 pins an adaptive width to 3 (matches the measured adaptive sweet spot on split-mode R9700 + Strix Halo
+// while keeping recall picks deterministic run to run); an explicit width is the user's.
+inline int q4_recall_verify_width(int mode, int width) { return mode == 2 && width == 0 ? 3 : width; }
 
 // QSA over a KVFlash pool (LUCE_Q4_POOL_QSA), each step: `rows` (n_chunks) gets chunk c's first arena row, or -1 when
 // the pool does not hold it, for the QSA ids to map through; every 4-token block of a missing chunk is hidden from each

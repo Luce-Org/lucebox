@@ -722,7 +722,7 @@ void Qwen4ExpBackend::resolve_indexer_recall() {
                      recall_mode_);
         recall_mode_ = 0;
     }
-    // Before the cache is sized, so the pin equals --verify-width 5; restored if settling drops recall to 0.
+    // Before the cache is sized, so the pin equals --verify-width 3; restored if settling drops recall to 0.
     recall_pinned_width_from_ = -1;
     if (const int w = q4_recall_verify_width(recall_mode_, cfg_.verify_width); w != cfg_.verify_width) {
         recall_pinned_width_from_ = cfg_.verify_width;

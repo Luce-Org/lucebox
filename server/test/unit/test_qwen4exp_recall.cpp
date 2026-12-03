@@ -128,9 +128,9 @@ int main() {
     assert(st.mode == 1 && st.why == nullptr);
     st = q4_recall_settle(0, 3, false);                         // off stays off, silently
     assert(st.mode == 0 && st.why == nullptr);
-    // Recall pins an adaptive MTP verify width (0) to 5; an explicit width and the other modes keep theirs.
-    assert(q4_recall_verify_width(2, 0) == 5);
-    assert(q4_recall_verify_width(2, 3) == 3 && q4_recall_verify_width(2, 1) == 1);
+    // Recall pins an adaptive MTP verify width (0) to 3; an explicit width and the other modes keep theirs.
+    assert(q4_recall_verify_width(2, 0) == 3);
+    assert(q4_recall_verify_width(2, 5) == 5 && q4_recall_verify_width(2, 1) == 1);
     assert(q4_recall_verify_width(1, 0) == 0 && q4_recall_verify_width(0, 0) == 0);
     // Pool QSA inputs: chunk 8 tokens (2 blocks), 4 chunks, 7 visible-block columns, 2 rows. Chunks 0 and 2 resident
     // (arena blocks 3 and 0), 1 and 3 not; chunk 3's second block lies past the columns.
