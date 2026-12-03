@@ -1974,6 +1974,23 @@ Qwen35SeqEngine::PrefillStage Qwen35SeqEngine::stage_prefill_chunk(
                 const double wait_ms = std::chrono::duration<double, std::milli>(
                     std::chrono::steady_clock::now() - t_wait).count();
                 if (have_scores) {
+                    // Preserve visual-patch chunks during Mode 5 recall: the
+                    // text-only 0.8B scorer sees <|image_pad|> tokens and would
+                    // otherwise under-score image spans on long multimodal prompts.
+                    if (slot < static_cast<int>(slot_images_.size()) &&
+                        slot_images_[static_cast<size_t>(slot)].payload &&
+                        slot_images_[static_cast<size_t>(slot)].rows.prompt) {
+                        const auto & img_slots =
+                            slot_images_[static_cast<size_t>(slot)].rows.prompt->slots;
+                        for (const Qwen35ImageSlot & islot : img_slots) {
+                            const int c0 = islot.begin / ct;
+                            const int c1 = (islot.begin + islot.tokens() - 1) / ct;
+                            for (int c = std::max(0, c0);
+                                 c <= c1 && c < static_cast<int>(scores.size()); ++c) {
+                                scores[(size_t)c] = std::max(scores[(size_t)c], 1e6f);
+                            }
+                        }
+                    }
                     std::vector<int> picked;
                     std::string rerr;
                     if (kvflash_->apply_recall(slot, r_pos, seq.prompt_len, scores,

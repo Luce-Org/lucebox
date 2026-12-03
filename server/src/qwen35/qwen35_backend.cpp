@@ -887,7 +887,10 @@ ModelBackend::Residency Qwen35Backend::residency() const {
         if (!m.cache.host) {
             bytes = m.cache.kv_bytes + m.cache.recurrent_bytes + m.cache.draft_feature_bytes + m.cache.other_bytes;
         }
-        if (!target_parked_) bytes += size(w_.buf);
+        if (!target_parked_) {
+            bytes += size(w_.buf);
+            if (vision_) bytes += vision_->weight_bytes();
+        }
         if (!draft_parked_) bytes += size(dw_.buf);
     }
     r.bytes.push_back(bytes);
