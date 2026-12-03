@@ -667,15 +667,17 @@ bool Qwen35Backend::init() {
             if (kvflash_is_auto && pool_tokens > 0) {
                 const int ct = KvFlashConfig{}.chunk_tokens;
                 const int min_kvf = KvFlashPager::min_pool_tokens(KvFlashConfig{});
-                const int64_t per_slot_cap = (pool_tokens / n_slots) / ct * ct;
-                if (per_slot_cap >= min_kvf &&
-                    per_slot_cap < kvflash_tokens_) {
+                const int64_t pool_aligned = (pool_tokens / ct) * ct;
+                const int64_t per_slot_cap = std::max<int64_t>(
+                    min_kvf, (pool_tokens / n_slots) / ct * ct);
+                const int64_t clamped = std::min<int64_t>(per_slot_cap, pool_aligned);
+                if (clamped >= min_kvf && clamped < kvflash_tokens_) {
                     std::fprintf(stderr,
                         "[parallel-kvflash] auto per-slot budget %d -> %lld tokens "
-                        "(%d slots fit in %lld-token pool)\n",
-                        kvflash_tokens_, (long long)per_slot_cap, n_slots,
+                        "(%d slots in %lld-token pool)\n",
+                        kvflash_tokens_, (long long)clamped, n_slots,
                         (long long)pool_tokens);
-                    kvflash_tokens_ = (int)per_slot_cap;
+                    kvflash_tokens_ = (int)clamped;
                     if (kvflash_preamble_rows_ > 0) {
                         kvflash_preamble_reserve_ = luce::common::kvflash_preamble_reserve_in_pool(
                             kvflash_tokens_, kvflash_preamble_rows_, ct);
@@ -3556,6 +3558,9 @@ bool Qwen35Backend::kvflash_load_drafter_locked() {
                       drafter_gpu, drafter_ctx_)) {
         std::fprintf(stderr, "[kvflash] drafter load failed (%s); staying on "
                              "LRU residency\n", luce_last_error());
+        // Clean up any partial backend handle created before model load failed.
+        luce::common::free_drafter(drafter_ctx_);
+        drafter_gpu_ = -1;
         kvflash_drafter_failed_ = true;
         return false;
     }

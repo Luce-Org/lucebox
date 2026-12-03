@@ -2256,7 +2256,7 @@ static int load_model(ModelOptions & model, LoadedModel & loaded, bool multi_mod
         if (ks.mode > 0) {
             sconfig.kvflash_recall_mode = "prefill-reselect=" + std::to_string(ks.mode);
         }
-    } else if (arch == "qwen35") {
+    } else if (arch == "qwen35" && !backend_placement.target.is_layer_split()) {
         sconfig.kvflash_enabled = false;
         sconfig.kvflash_pool_tokens = 0;
         sconfig.kvflash_per_slot_tokens = 0;

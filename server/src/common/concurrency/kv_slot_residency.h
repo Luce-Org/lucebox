@@ -6,6 +6,7 @@
 #include "common/pinned_transfer.h"
 #include "ggml-backend.h"
 
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <memory>
@@ -66,7 +67,9 @@ public:
     int blocks_per_chunk() const { return blocks_per_chunk_; }
     int budget_chunks() const { return budget_chunks_; }
     size_t chunk_host_bytes() const { return chunk_bytes_; }
-    size_t host_bytes_used() const { return host_bytes_used_; }
+    size_t host_bytes_used() const {
+        return live_host_bytes_ ? live_host_bytes_->load(std::memory_order_relaxed) : 0;
+    }
 
     void init_slot(int slot, PagedKvSequenceHandle handle, int preamble_tokens,
                    const uint32_t * shared_blocks = nullptr,
@@ -152,6 +155,7 @@ private:
                         std::string & error);
     int pick_victim(const SlotState & st, int sealed_chunks,
                     int cur_chunk, const std::vector<uint8_t> * keep_mask) const;
+    std::shared_ptr<std::vector<uint8_t>> alloc_host_chunk(size_t bytes);
 
     PagedKvPool & pool_;
     ggml_backend_t backend_ = nullptr;
@@ -161,7 +165,10 @@ private:
     int budget_chunks_ = 0;
     int pin_reserve_chunks_ = 0;
     size_t chunk_bytes_ = 0;
-    size_t host_bytes_used_ = 0;
+    // Exact physical host bytes across all live slots AND CoW snapshots:
+    // custom deleter decrements when the final shared_ptr owner drops it.
+    std::shared_ptr<std::atomic<size_t>> live_host_bytes_ =
+        std::make_shared<std::atomic<size_t>>(0);
     std::vector<SlotState> slots_;
     PinnedTransfer transfer_;
 };

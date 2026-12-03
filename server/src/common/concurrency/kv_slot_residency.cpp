@@ -24,16 +24,21 @@ KvSlotResidency::KvSlotResidency(
     slots_.resize(pool_.max_sequences());
 }
 
+std::shared_ptr<std::vector<uint8_t>> KvSlotResidency::alloc_host_chunk(size_t bytes) {
+    auto counter = live_host_bytes_;
+    auto * vec = new std::vector<uint8_t>(bytes, 0);
+    counter->fetch_add(bytes, std::memory_order_relaxed);
+    return std::shared_ptr<std::vector<uint8_t>>(
+        vec,
+        [counter, bytes](std::vector<uint8_t> * p) {
+            counter->fetch_sub(bytes, std::memory_order_relaxed);
+            delete p;
+        });
+}
+
 void KvSlotResidency::clear(int slot) {
     if (slot < 0 || slot >= (int)slots_.size()) return;
-    SlotState & st = slots_[(size_t)slot];
-    for (auto & c : st.chunks) {
-        if (c.host) {
-            host_bytes_used_ -= std::min(host_bytes_used_, c.host->size());
-            c.host.reset();
-        }
-    }
-    st = SlotState{};
+    slots_[(size_t)slot] = SlotState{};
 }
 
 void KvSlotResidency::detach_tensors() {
@@ -138,13 +143,14 @@ bool KvSlotResidency::evict_chunks(
         }
         const bool has_host = (ch.host && ch.host->size() == chunk_bytes_);
         const bool skip_d2h_clean = (!ch.dirty && has_host);
-        if (!skip_d2h_clean && chunk_bytes_ > 0 && backend_ && !ch.host) {
-            pending_new_host_bytes += chunk_bytes_;
+        if (!skip_d2h_clean && chunk_bytes_ > 0 && backend_) {
+            const bool need_alloc = !has_host || ch.host.use_count() > 1;
+            if (need_alloc) pending_new_host_bytes += chunk_bytes_;
         }
     }
     if (cfg_.max_host_bytes > 0 &&
         pending_new_host_bytes > 0 &&
-        host_bytes_used_ + pending_new_host_bytes > cfg_.max_host_bytes) {
+        host_bytes_used() + pending_new_host_bytes > cfg_.max_host_bytes) {
         error = "kvflash host RAM archive budget exhausted";
         return false;
     }
@@ -160,9 +166,7 @@ bool KvSlotResidency::evict_chunks(
         } else if (chunk_bytes_ > 0 && backend_) {
             const bool need_alloc = !has_host || ch.host.use_count() > 1;
             if (need_alloc) {
-                if (ch.host) host_bytes_used_ -= std::min(host_bytes_used_, ch.host->size());
-                ch.host = std::make_shared<std::vector<uint8_t>>(chunk_bytes_);
-                host_bytes_used_ += ch.host->size();
+                ch.host = alloc_host_chunk(chunk_bytes_);
             }
             d2h_list.push_back({chunk_idx, first_lb,
                 std::vector<uint32_t>(
@@ -580,9 +584,6 @@ bool KvSlotResidency::truncate(int slot, int new_pos) {
     while ((int)st.chunks.size() > keep_chunks) {
         Chunk & ch = st.chunks.back();
         if (ch.resident && st.resident_chunks > 0) --st.resident_chunks;
-        if (ch.host) {
-            host_bytes_used_ -= std::min(host_bytes_used_, ch.host->size());
-        }
         st.chunks.pop_back();
     }
     if (new_pos % cfg_.chunk_tokens != 0 && !st.chunks.empty()) {
@@ -708,7 +709,13 @@ bool KvSlotResidency::capture_snapshot(
                         return false;
                     }
                 }
-                auto buf = std::make_shared<std::vector<uint8_t>>(chunk_bytes_, 0);
+                if (cfg_.max_host_bytes > 0 &&
+                    host_bytes_used() + chunk_bytes_ > cfg_.max_host_bytes) {
+                    out = Snapshot{};
+                    error = "capture_snapshot: kvflash host RAM archive budget exhausted";
+                    return false;
+                }
+                auto buf = alloc_host_chunk(chunk_bytes_);
                 d2h_jobs.push_back({c, n_lb, std::move(blks), buf, full_chunk});
                 out.chunks[(size_t)c] = buf;
                 need_xfer = true;
@@ -737,7 +744,6 @@ bool KvSlotResidency::capture_snapshot(
             out.delta_bytes += job.dst->size();
             if (job.cache_on_slot) {
                 Chunk & ch = st.chunks[(size_t)job.c];
-                if (!ch.host) host_bytes_used_ += job.dst->size();
                 ch.host = job.dst;
                 ch.dirty = false;
             }
@@ -822,7 +828,6 @@ bool KvSlotResidency::restore_snapshot(
         const bool is_partial_last = (c == n_chunks - 1) && (snap.tokens % cfg_.chunk_tokens != 0);
         if (!is_partial_last && snap.chunks[(size_t)c]) {
             ch.host = snap.chunks[(size_t)c];
-            host_bytes_used_ += ch.host->size();
             ch.dirty = false;
         } else {
             ch.dirty = is_res;

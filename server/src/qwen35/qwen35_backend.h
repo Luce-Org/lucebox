@@ -500,6 +500,7 @@ private:
     std::unique_ptr<vision::Qwen35VisionTower> vision_;  // released while parked
     // Fixed after init(); read by prepare_images() on request threads.
     bool image_input_ = false;
+    int  image_pad_id_ = -1;
     vision::Qwen35VisionConfig vision_config_;
     // Rotary position minus KV position for the sequence being decoded.
     // Negative after an image prompt (an image spans fewer positions than

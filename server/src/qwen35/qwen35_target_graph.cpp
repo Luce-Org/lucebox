@@ -3832,10 +3832,6 @@ bool restore_paged_target_cache(
     const size_t total_blocks = blocks_for_prefix(snap.cur_pos, block_size);
     const size_t skip_blocks = std::min(shared_prefix_blocks, total_blocks);
     const bool need_kv_copy = skip_blocks < total_blocks;
-    if (snap.kv_start > 0 && (int)(skip_blocks * (size_t)block_size) < snap.kv_start) {
-        set_last_error("restore_paged_target_cache: UMA pinned prefix blocks evicted");
-        return false;
-    }
     // A state-only checkpoint takes its attention rows [0, cur_pos) from a
     // deeper whole checkpoint unless every KV block is already shared on GPU.
     if (snap.state_only) {
@@ -3854,6 +3850,11 @@ bool restore_paged_target_cache(
         kv_from = nullptr;
     }
     const PrefixSnapshot & kv = kv_from ? *kv_from : snap;
+    if (need_kv_copy && kv.kv_start > 0 &&
+        (int)(skip_blocks * (size_t)block_size) < kv.kv_start) {
+        set_last_error("restore_paged_target_cache: UMA pinned prefix blocks evicted");
+        return false;
+    }
     if (block_table.size() < total_blocks ||
         !paged_snapshot_matches(
             cache, snap, block_table, block_size, snap.cur_pos, kv_from,

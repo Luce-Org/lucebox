@@ -1164,8 +1164,8 @@ std::vector<PrefixCache::Evicted> PrefixCache::enforce_resident_budget(
     if (disabled_ || max_resident_bytes_ == 0) return evicted;
     const size_t before = resident_bytes_;
     while (resident_bytes_ > max_resident_bytes_) {
-        const int keep = find_slot_entry(keep_slot);
-        if (keep < 0) break;
+        const int keep = keep_slot >= 0 ? find_slot_entry(keep_slot) : -1;
+        if (keep_slot >= 0 && keep < 0) break;
         // Oldest unprotected leaf first, then the shallowest unprotected
         // ancestor, then the oldest pin that is a leaf; never the new entry
         // or a pinned ancestor of it.

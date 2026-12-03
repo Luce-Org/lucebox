@@ -954,8 +954,12 @@ bool Qwen35SeqEngine::short_of_blocks(const AdmitResult & result) const {
 
 void Qwen35SeqEngine::discard_prefix_store(PrefixStoreRef checkpoint) {
     const int index = checkpoint_index(checkpoint);
-    if (index < 0 ||
-        b_.prefix_snapshots_[index].cur_pos != checkpoint.tokens) {
+    if (index < 0) return;
+    // Allow cleanup when prefix_snapshots_[index] was already detached by
+    // disk eviction (ps.ctx == nullptr), while still protecting a live newer
+    // checkpoint with a different token count from a stale discard.
+    const PrefixSnapshot & ps = b_.prefix_snapshots_[index];
+    if (ps.ctx && ps.cur_pos != checkpoint.tokens) {
         return;
     }
     if (index < (int)kvflash_prefix_snapshots_.size()) {
@@ -968,7 +972,9 @@ void Qwen35SeqEngine::discard_prefix_store(PrefixStoreRef checkpoint) {
             restored_kv_tokens_[s] = 0;
         }
     }
-    free_prefix_snapshot(b_.prefix_snapshots_[index]);
+    if (ps.ctx && ps.cur_pos == checkpoint.tokens) {
+        free_prefix_snapshot(b_.prefix_snapshots_[index]);
+    }
 }
 
 size_t Qwen35SeqEngine::estimate_prefix_state_bytes(int tokens) const {
@@ -982,11 +988,15 @@ bool Qwen35SeqEngine::drop_prefix_kv(PrefixStoreRef checkpoint) {
         b_.prefix_snapshots_[index].cur_pos != checkpoint.tokens) {
         return false;
     }
-    bool dropped_kvf = false;
+    // Sparse KVFlash checkpoints beyond per_slot_tokens cannot restore as
+    // state-only backups without their own chunk archive; return false so
+    // trim_superseded frees the entry cleanly instead of retaining a dead backup.
+    if (kvflash_ && checkpoint.tokens > kvflash_->config().per_slot_tokens) {
+        return false;
+    }
     if (index < (int)kvflash_prefix_snapshots_.size() &&
         kvflash_prefix_snapshots_[(size_t)index].valid()) {
         kvflash_prefix_snapshots_[(size_t)index] = KvSlotResidency::Snapshot{};
-        dropped_kvf = true;
     }
     unpin_gpu_prefix(index);
     for (size_t s = 0; s < restored_kv_checkpoint_.size(); ++s) {
@@ -995,7 +1005,7 @@ bool Qwen35SeqEngine::drop_prefix_kv(PrefixStoreRef checkpoint) {
             restored_kv_tokens_[s] = 0;
         }
     }
-    return dropped_kvf || drop_prefix_snapshot_kv(b_.prefix_snapshots_[index]);
+    return drop_prefix_snapshot_kv(b_.prefix_snapshots_[index]);
 }
 
 bool Qwen35SeqEngine::arm_followup_capture(
@@ -1657,6 +1667,18 @@ void Qwen35SeqEngine::kvflash_tr_arm_at_r(
         m5_picked.empty()) {
         return;
     }
+    // Skip Think-then-Rewind when:
+    //  1) replaying folded generated tokens after KV recompute (rewinding to
+    //     original_prompt_len would erase tokens already sent to the client),
+    //  2) a grammar constraint is active (buffered preamble tokens would be
+    //     sampled against an unadvanced grammar state), or
+    //  3) prompt_end is at max_ctx (no room to push even one preamble token).
+    const Qwen35Slot & seq = slots_.slot(slot);
+    if (seq.original_prompt_len != prompt_end ||
+        seq.sampler.constraint != nullptr ||
+        prompt_end + 1 >= slots_.max_context()) {
+        return;
+    }
     PagedKvSequenceSnapshot seq_snap;
     if (pool_.sequence(slots_.slot(slot).handle, seq_snap) != PagedKvStatus::Ok) {
         return;
@@ -1772,6 +1794,11 @@ Qwen35SeqEngine::TrOutcome Qwen35SeqEngine::kvflash_tr_evaluate(int slot, bool i
                 b_.kvflash_select_unit_, &union_picked, rerr) &&
             kvflash_sync_slot_table(slot, tr.r_pos, -1, res_tok, pre_tok)) {
             slots_.slot(slot).rng = tr.saved_rng;
+            // Discarded think tokens at >= orig_prompt_len may have wrapped
+            // the 4K feature ring over rows < r_pos; advance the validity floor
+            // to r_pos so DFlash2 only reads fresh re-prefilled [r_pos, end).
+            slot_feature_valid_from_[(size_t)slot] = std::max(
+                slot_feature_valid_from_[(size_t)slot], tr.r_pos);
             outcome = TrOutcome::Rewound;
         } else {
             // Rewind failed after mutating/truncating slot state: fail this
@@ -3329,6 +3356,7 @@ SeqEngine::StepResult Qwen35SeqEngine::step(const StepPlan & plan) {
         }
         if (kvflash_) {
             kvflash_->on_tokens_written(in.slot, app.position, app.position + 1);
+            kvflash_mutated = true;
             int res_tok = 0, pre_tok = 0;
             if (!kvflash_sync_slot_table(in.slot, app.position + 1, -1, res_tok, pre_tok)) {
                 slots_.rollback_step(in.slot);
