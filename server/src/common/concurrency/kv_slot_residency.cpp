@@ -36,10 +36,28 @@ void KvSlotResidency::clear(int slot) {
     st = SlotState{};
 }
 
+void KvSlotResidency::detach_tensors() {
+    for (int s = 0; s < (int)slots_.size(); ++s) clear(s);
+    tensors_.clear();
+    backend_ = nullptr;
+    chunk_bytes_ = 0;
+}
+
+void KvSlotResidency::rebind_tensors(
+        ggml_backend_t backend, std::vector<PagedKvTensor> tensors) {
+    backend_ = backend;
+    tensors_ = std::move(tensors);
+    size_t per_block = 0;
+    for (const auto & t : tensors_) per_block += t.block_bytes;
+    chunk_bytes_ = per_block * (size_t)blocks_per_chunk_;
+}
+
 void KvSlotResidency::init_slot(
         int slot, PagedKvSequenceHandle handle, int preamble_tokens,
         const uint32_t * shared_blocks, uint32_t shared_block_count,
         int shared_tokens) {
+    (void)shared_blocks;
+    (void)shared_block_count;
     if (slot < 0 || slot >= (int)slots_.size()) return;
     clear(slot);
     SlotState & st = slots_[(size_t)slot];
@@ -53,14 +71,6 @@ void KvSlotResidency::init_slot(
         max_pin, (pin_rows + cfg_.chunk_tokens - 1) / cfg_.chunk_tokens);
     if (shared_tokens > 0) {
         on_tokens_written(slot, 0, shared_tokens);
-        const int shared_chunks = (int)shared_block_count / blocks_per_chunk_;
-        for (int c = 0; c < shared_chunks && c < (int)st.chunks.size(); ++c) {
-            Chunk & ch = st.chunks[(size_t)c];
-            ch.shared_pins.assign(
-                shared_blocks + (size_t)c * (size_t)blocks_per_chunk_,
-                shared_blocks + (size_t)(c + 1) * (size_t)blocks_per_chunk_);
-            ch.dirty = false;
-        }
     }
 }
 
@@ -93,14 +103,6 @@ void KvSlotResidency::on_tokens_written(int slot, int old_pos, int new_pos) {
     }
 }
 
-bool KvSlotResidency::all_pins_still_live(const std::vector<uint32_t> & pins) const {
-    if ((int)pins.size() != blocks_per_chunk_) return false;
-    for (uint32_t pb : pins) {
-        if (!pool_.is_block_pinned(pb)) return false;
-    }
-    return true;
-}
-
 bool KvSlotResidency::evict_chunks(
         SlotState & st, const std::vector<int> & chunk_indices,
         const std::vector<uint32_t> & block_table, std::string & error) {
@@ -113,25 +115,50 @@ bool KvSlotResidency::evict_chunks(
     std::vector<D2hItem> d2h_list;
     d2h_list.reserve(chunk_indices.size());
 
+    // Pre-validate every victim and check total host-RAM budget before
+    // allocating or mutating any chunk state.
+    size_t pending_new_host_bytes = 0;
     for (int chunk_idx : chunk_indices) {
-        Chunk & ch = st.chunks[(size_t)chunk_idx];
+        if (chunk_idx < 0 || chunk_idx >= (int)st.chunks.size()) {
+            error = "evict_chunks out of chunk range";
+            return false;
+        }
+        const Chunk & ch = st.chunks[(size_t)chunk_idx];
         if (!ch.resident) continue;
         const uint32_t first_lb = (uint32_t)chunk_idx * (uint32_t)blocks_per_chunk_;
         if (first_lb + (uint32_t)blocks_per_chunk_ > block_table.size()) {
             error = "evict_chunks out of block_table range";
             return false;
         }
+        for (uint32_t i = 0; i < (uint32_t)blocks_per_chunk_; ++i) {
+            if (block_table[first_lb + i] == PagedKvPool::kEvictedBlock) {
+                error = "evict_chunks encountered already-evicted block";
+                return false;
+            }
+        }
+        const bool has_host = (ch.host && ch.host->size() == chunk_bytes_);
+        const bool skip_d2h_clean = (!ch.dirty && has_host);
+        if (!skip_d2h_clean && chunk_bytes_ > 0 && backend_ && !ch.host) {
+            pending_new_host_bytes += chunk_bytes_;
+        }
+    }
+    if (cfg_.max_host_bytes > 0 &&
+        pending_new_host_bytes > 0 &&
+        host_bytes_used_ + pending_new_host_bytes > cfg_.max_host_bytes) {
+        error = "kvflash host RAM archive budget exhausted";
+        return false;
+    }
+
+    for (int chunk_idx : chunk_indices) {
+        Chunk & ch = st.chunks[(size_t)chunk_idx];
+        if (!ch.resident) continue;
+        const uint32_t first_lb = (uint32_t)chunk_idx * (uint32_t)blocks_per_chunk_;
         const bool has_host = (ch.host && ch.host->size() == chunk_bytes_);
         const bool skip_d2h_clean = (!ch.dirty && has_host);
         if (skip_d2h_clean) {
             ++st.stats.d2h_skipped;
         } else if (chunk_bytes_ > 0 && backend_) {
             const bool need_alloc = !has_host || ch.host.use_count() > 1;
-            if (cfg_.max_host_bytes > 0 && !ch.host &&
-                host_bytes_used_ + chunk_bytes_ > cfg_.max_host_bytes) {
-                error = "kvflash host RAM archive budget exhausted";
-                return false;
-            }
             if (need_alloc) {
                 if (ch.host) host_bytes_used_ -= std::min(host_bytes_used_, ch.host->size());
                 ch.host = std::make_shared<std::vector<uint8_t>>(chunk_bytes_);
@@ -189,47 +216,54 @@ bool KvSlotResidency::restore_chunks(
         SlotState & st, const std::vector<int> & chunk_indices,
         std::string & error) {
     if (chunk_indices.empty()) return true;
-    struct H2dItem {
-        int c;
+    struct PendingRestore {
+        int c = -1;
+        uint32_t first_lb = 0;
         std::vector<uint32_t> phys_blocks;
     };
-    std::vector<H2dItem> h2d_list;
-    h2d_list.reserve(chunk_indices.size());
+    std::vector<PendingRestore> pending;
+    pending.reserve(chunk_indices.size());
 
+    // Step 1: validate every target chunk and its archived host payload BEFORE
+    // mutating PagedKvPool or residency flags. Evicted shared chunks are always
+    // restored privately from their archived host bytes (prevents recycled-pin
+    // ABA attachment to an unrelated prefix checkpoint).
     for (int chunk_idx : chunk_indices) {
-        Chunk & ch = st.chunks[(size_t)chunk_idx];
+        if (chunk_idx < 0 || chunk_idx >= (int)st.chunks.size()) {
+            error = "restore_chunks out of chunk range";
+            return false;
+        }
+        const Chunk & ch = st.chunks[(size_t)chunk_idx];
         if (ch.resident) continue;
-        const uint32_t first_lb = (uint32_t)chunk_idx * (uint32_t)blocks_per_chunk_;
-        const bool pin_live = all_pins_still_live(ch.shared_pins);
-        std::vector<uint32_t> phys_blocks;
+        if (chunk_bytes_ > 0 && backend_ &&
+            (!ch.host || ch.host->size() != chunk_bytes_)) {
+            error = "restore_chunks missing host payload";
+            return false;
+        }
+        pending.push_back({chunk_idx, (uint32_t)chunk_idx * (uint32_t)blocks_per_chunk_, {}});
+    }
+    if (pending.empty()) return true;
+
+    // Step 2: allocate all physical blocks transactionally; roll back any
+    // earlier allocations if a later chunk fails.
+    for (size_t i = 0; i < pending.size(); ++i) {
         const PagedKvStatus ps = pool_.restore_logical_blocks(
-            st.handle, first_lb, (uint32_t)blocks_per_chunk_, phys_blocks,
-            pin_live ? ch.shared_pins.data() : nullptr);
+            st.handle, pending[i].first_lb, (uint32_t)blocks_per_chunk_,
+            pending[i].phys_blocks, /*shared_blocks=*/nullptr);
         if (ps != PagedKvStatus::Ok) {
+            for (size_t j = 0; j < i; ++j) {
+                (void)pool_.evict_logical_blocks(
+                    st.handle, pending[j].first_lb, (uint32_t)blocks_per_chunk_);
+            }
             error = std::string("restore_logical_blocks failed: ") + paged_kv_status_string(ps);
             return false;
         }
-        if (pin_live) {
-            ++st.stats.h2d_skipped;
-            ++st.stats.shared_reused;
-        } else if (chunk_bytes_ > 0 && backend_) {
-            if (!ch.host || ch.host->size() != chunk_bytes_) {
-                error = "restore_chunks missing host payload";
-                return false;
-            }
-            h2d_list.push_back({chunk_idx, std::move(phys_blocks)});
-        }
-        ch.resident = true;
-        ch.dirty = false;
-        ch.last_use = ++st.clock;
-        ++st.resident_chunks;
-        ++st.stats.recalls;
     }
 
-    // Single batched DMA + single GPU sync for all recalled chunks!
-    if (!h2d_list.empty()) {
+    // Step 3: single batched H2D DMA + single GPU sync for all recalled chunks.
+    if (chunk_bytes_ > 0 && backend_) {
         auto xfer = transfer_.scope(backend_);
-        for (const auto & item : h2d_list) {
+        for (const auto & item : pending) {
             const uint8_t * src = st.chunks[(size_t)item.c].host->data();
             size_t src_off = 0;
             for (const PagedKvTensor & t : tensors_) {
@@ -246,6 +280,16 @@ bool KvSlotResidency::restore_chunks(
             }
         }
         xfer.finish();
+    }
+
+    // Step 4: publish resident bits and epoch only after every block + DMA succeeded.
+    for (const auto & item : pending) {
+        Chunk & ch = st.chunks[(size_t)item.c];
+        ch.resident = true;
+        ch.dirty = false;
+        ch.last_use = ++st.clock;
+        ++st.resident_chunks;
+        ++st.stats.recalls;
     }
     ++st.epoch;
     return true;
@@ -455,8 +499,6 @@ bool KvSlotResidency::gather_k_planes(
             d2h_list.push_back({c, std::vector<uint32_t>(
                 snap.block_table.begin() + lb0,
                 snap.block_table.begin() + lb0 + blocks_per_chunk_)});
-        } else if (all_pins_still_live(ch.shared_pins) && backend_) {
-            d2h_list.push_back({c, ch.shared_pins});
         } else {
             return false;
         }
@@ -649,11 +691,6 @@ bool KvSlotResidency::capture_snapshot(
         if (!ch.resident) {
             if (ch.host && ch.host->size() == chunk_bytes_) {
                 out.chunks[(size_t)c] = ch.host;
-            } else if (all_pins_still_live(ch.shared_pins) && chunk_bytes_ > 0 && backend_) {
-                auto buf = std::make_shared<std::vector<uint8_t>>(chunk_bytes_, 0);
-                d2h_jobs.push_back({c, blocks_per_chunk_, ch.shared_pins, buf, true});
-                out.chunks[(size_t)c] = buf;
-                need_xfer = true;
             } else if (chunk_bytes_ > 0 && backend_) {
                 error = "capture_snapshot: evicted chunk missing host payload";
                 return false;

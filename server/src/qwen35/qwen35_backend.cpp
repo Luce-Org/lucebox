@@ -274,6 +274,10 @@ Qwen35Backend::Qwen35Backend(Qwen35Config cfg) : cfg_(std::move(cfg)) {}
 
 Qwen35Backend::~Qwen35Backend() { shutdown(); }
 
+int Qwen35Backend::kvflash_drafter_gpu() const {
+    return env_int_or_default("LUCE_KVFLASH_DRAFTER_GPU", cfg_.device.gpu);
+}
+
 // "auto" pool budget: device-free minus a reserve (compute buffers + drafter
 // when expected), converted at this model's pooled-KV density. Shared with MoE
 // placement so reservation and runtime allocation size the pool identically.
@@ -287,8 +291,16 @@ KvFlashAutoBudget Qwen35Backend::make_kvflash_budget(const TargetWeights & w,
     b.bytes_per_token = (int64_t)luce::kv_reservation_bytes_per_token(
         w.n_layer, w.full_attention_interval, w.n_head_kv,
         kv_k, w.n_embd_head_k, kv_v, w.n_embd_head_v);
+    // Reserve the 0.8B drafter on target_backend_ only when it actually lives
+    // on the target GPU and was not already reserved by cfg_.kv_pool_reserve_bytes
+    // (avoids double-counting colocated PFlash and over-reserving when scoring
+    // on an off-target GPU such as hip:1).
+    const bool drafter_on_target =
+        !kvflash_drafter_path_.empty() &&
+        kvflash_drafter_gpu() == cfg_.device.gpu &&
+        cfg_.kv_pool_reserve_bytes == 0;
     b.reserve_bytes   = (int64_t)(1.5 * 1073741824.0) +
-        (kvflash_drafter_path_.empty() ? 0 : (int64_t)(1.7 * 1073741824.0));
+        (drafter_on_target ? (int64_t)(1.7 * 1073741824.0) : 0);
     return b;
 }
 
@@ -631,14 +643,46 @@ bool Qwen35Backend::init() {
                 budget.reserve_bytes / 1073741824.0,
                 budget.bytes_per_token / 1024.0,
                 (long long)n_slots * one_context);
+            const char * kv_env = std::getenv("LUCE_KVFLASH");
+            const bool kvflash_is_auto =
+                kvflash_pool_requested(kv_env) && !kvflash_fixed_pool_requested(kv_env);
+            const int min_kvf = KvFlashPager::min_pool_tokens(KvFlashConfig{});
             const int64_t min_seq_tokens = kvflash_active()
-                ? (int64_t)paged_token_capacity(kvflash_tokens_)
+                ? (int64_t)paged_token_capacity(
+                      kvflash_is_auto ? min_kvf : kvflash_tokens_)
                 : one_context;
             if (pool_tokens < min_seq_tokens) {
                 set_last_error(
                     "not enough device memory for one paged sequence; "
                     "lower --max-ctx/--kvflash or set --kv-pool-tokens explicitly");
                 return false;
+            }
+        }
+        // Under --kvflash auto with concurrency, guarantee n_slots * per_slot <= pool_tokens
+        // by construction so all N concurrent users remain simultaneously resident.
+        if (kvflash_active()) {
+            const char * kv_env = std::getenv("LUCE_KVFLASH");
+            const bool kvflash_is_auto =
+                kvflash_pool_requested(kv_env) && !kvflash_fixed_pool_requested(kv_env);
+            if (kvflash_is_auto && pool_tokens > 0) {
+                const int ct = KvFlashConfig{}.chunk_tokens;
+                const int min_kvf = KvFlashPager::min_pool_tokens(KvFlashConfig{});
+                const int64_t per_slot_cap = (pool_tokens / n_slots) / ct * ct;
+                if (per_slot_cap >= min_kvf &&
+                    per_slot_cap < kvflash_tokens_) {
+                    std::fprintf(stderr,
+                        "[parallel-kvflash] auto per-slot budget %d -> %lld tokens "
+                        "(%d slots fit in %lld-token pool)\n",
+                        kvflash_tokens_, (long long)per_slot_cap, n_slots,
+                        (long long)pool_tokens);
+                    kvflash_tokens_ = (int)per_slot_cap;
+                    if (kvflash_preamble_rows_ > 0) {
+                        kvflash_preamble_reserve_ = luce::common::kvflash_preamble_reserve_in_pool(
+                            kvflash_tokens_, kvflash_preamble_rows_, ct);
+                        kvflash_preamble_rows_ = std::min(
+                            kvflash_preamble_rows_, kvflash_preamble_reserve_);
+                    }
+                }
             }
         }
         if (pool_tokens + scratch_tokens > INT32_MAX) {
@@ -669,6 +713,7 @@ bool Qwen35Backend::init() {
     layout_max_verify_tokens_ = max_verify_tokens;
     layout_ctx_alloc_ = ctx_alloc;
     layout_feat_cap_ = target_feat_cap;
+    layout_n_slots_ = n_slots;
     layout_fixed_chain_ = fixed_chain.enabled;
     if (cfg_.paged_attention) {
         const auto supported_type = [](ggml_type type) {
@@ -735,7 +780,7 @@ bool Qwen35Backend::init() {
                     cfg_.device.max_ctx);
         std::fflush(stdout);
     }
-    if (kvflash_active()) {
+    if (kvflash_active() && !seq_engine_) {
         KvFlashConfig pc;
         pc.pool_tokens = kvflash_tokens_;
         if (!kvflash_pager_.attach(pc, cache_.attn_k, cache_.attn_v)) {
@@ -796,22 +841,22 @@ void Qwen35Backend::init_feature_mirror(bool fixed_chain_enabled) {
 }
 
 // ── Residency (model switching) ─────────────────────────────────────────
-// One request at a time with a local drafter on the target GPU: the target
-// and draft weights go and come back through park()/unpark(), and the KV
-// cache, draft KV and feature mirror are freed and rebuilt with the layout
-// found at init. Prefix snapshots live in system memory and stay.
+// Supports both single-request non-paged and concurrent paged serving (with
+// DFlash2, PFlash, and concurrent KvSlotResidency Mode 5 + TF-Rewind): target
+// and draft weights go and come back through park()/unpark(), the KV cache is
+// freed and rebuilt with the exact layout init() chose, and the concurrent
+// engine detaches/rebinds its borrowed views in place so Scheduler's reference
+// stays valid. Host prefix snapshots and KVFlash CoW snapshots stay in RAM.
 
 ModelBackend::Residency Qwen35Backend::residency() const {
     Residency r;
     r.gpus.push_back(cfg_.device.gpu);
     if (typeid(*this) != typeid(Qwen35Backend)) {
         r.reason = "qwen35: not implemented for this variant";
-    } else if (concurrent_slots() > 1 || seq_engine_) {
-        r.reason = "qwen35: needs --max-concurrency 1";
-    } else if (cfg_.paged_attention) {
-        r.reason = "qwen35: paged attention is not supported";
-    } else if (kvflash_active()) {
-        r.reason = "qwen35: --kvflash pages KV rows the release would drop";
+    } else if (cfg_.paged_attention && !seq_engine_) {
+        r.reason = "qwen35: serial paged attention is not supported";
+    } else if (kvflash_active() && !seq_engine_) {
+        r.reason = "qwen35: serial --kvflash pages KV rows the release would drop";
     } else if (cfg_.remote_draft.enabled()) {
         r.reason = "qwen35: a remote draft is not supported";
     } else if (cfg_.device.is_multi_device() || tensor_parallel_ || split_gpus_) {
@@ -846,11 +891,20 @@ bool Qwen35Backend::release_gpus(const std::vector<int> & gpus, std::string & er
         return true;
     }
     const auto t0 = std::chrono::steady_clock::now();
+    // Quiesce concurrent engine first (verifies zero active slots, drains
+    // async Mode 5 scorer thread, unpins GPU prefixes, frees graphs/draft KV/
+    // feature mirrors, detaches offload/kvflash tensor pointers).
+    if (seq_engine_ && !seq_engine_->release_device_state(error)) {
+        return false;
+    }
     ggml_backend_synchronize(target_backend_);
     // park() copies a deferred snapshot (the live cache) to system memory and
     // releases the weights and the graphs built over them.
     park(ParkTarget::All);
     dflash_target_.reset();
+    // Free the 0.8B PFlash/Mode 5 drafter even when hosted on an off-target GPU
+    // (e.g. hip:1) so Mix peers have maximum unified-RAM headroom while released;
+    // reinstate() reloads it from OS page cache in <0.5 s.
     free_drafter();
     state_ladder_clear();   // its checkpoints complete the KV about to go
     draft_kv_free(draft_kv_);
@@ -875,7 +929,8 @@ bool Qwen35Backend::reinstate(std::string & error) {
     }
     const auto t_weights = std::chrono::steady_clock::now();
     if (!create_target_cache(w_, cfg_.device.max_ctx, layout_max_verify_tokens_, target_backend_, cache_,
-                             /*prefill_only=*/true, layout_ctx_alloc_, /*paged=*/false, /*n_slots=*/1,
+                             /*prefill_only=*/true, layout_ctx_alloc_,
+                             /*paged=*/cfg_.paged_attention, /*n_slots=*/layout_n_slots_,
                              layout_fixed_chain_, cfg_.cache_type_k, cfg_.cache_type_v, layout_feat_cap_)) {
         error = std::string("qwen35: cache: ") + luce_last_error();
         free_target_cache(cache_);
@@ -884,11 +939,23 @@ bool Qwen35Backend::reinstate(std::string & error) {
         return false;
     }
     const auto t_cache = std::chrono::steady_clock::now();
-    init_feature_mirror(layout_fixed_chain_);
+    if (seq_engine_) {
+        if (!seq_engine_->reinstate_device_state(error)) {
+            std::string ignore;
+            (void)seq_engine_->release_device_state(ignore);
+            free_drafter();
+            free_target_cache(cache_);
+            cache_ = TargetCache{};
+            park(ParkTarget::All);
+            return false;
+        }
+    } else {
+        init_feature_mirror(layout_fixed_chain_);
+    }
     released_ = false;
     const auto t_end = std::chrono::steady_clock::now();
     auto secs = [](auto a, auto b) { return std::chrono::duration<double>(b - a).count(); };
-    std::printf("[residency] reinstated GPU %d in %.2f s (weights %.2f s, cache %.2f s, mirror %.2f s)\n",
+    std::printf("[residency] reinstated GPU %d in %.2f s (weights %.2f s, cache %.2f s, engine %.2f s)\n",
                 cfg_.device.gpu, secs(t0, t_end), secs(t0, t_weights), secs(t_weights, t_cache),
                 secs(t_cache, t_end));
     std::fflush(stdout);
@@ -1089,6 +1156,22 @@ int32_t Qwen35Backend::apply_min_tokens_floor(int32_t tok, int generated,
 
 SeqEngine * Qwen35Backend::seq_engine() {
     return seq_engine_.get();
+}
+
+ModelBackend::KvFlashStatus Qwen35Backend::kvflash_status() const {
+    KvFlashStatus st;
+    if (!kvflash_active()) return st;
+    st.active = true;
+    st.per_slot_tokens = kvflash_tokens_;
+    st.pool_tokens = paged_kv_pool_
+        ? (int)(paged_kv_pool_->physical_block_count() * paged_kv_pool_->block_size())
+        : kvflash_tokens_;
+    st.mode = kvflash_prefill_reselect_;
+    st.think_rewind = seq_engine_ ? seq_engine_->kvflash_think_rewind_tokens() : 0;
+    if (kvflash_prefill_reselect_ == 5 && !kvflash_drafter_path_.empty()) {
+        st.scorer_gpu = kvflash_drafter_gpu();
+    }
+    return st;
 }
 
 
@@ -1881,6 +1964,9 @@ ModelBackend::CompressResult Qwen35Backend::compress(const CompressRequest & req
 
 std::vector<ModelBackend::CompressResult> Qwen35Backend::compress_batch(
         const std::vector<CompressRequest> & requests) {
+    // Serialize every drafter_ctx_ operation (PFlash compression, KVFlash
+    // Mode 5 async scoring on hip:1, and swap-group release) under one lock.
+    std::lock_guard<std::mutex> drafter_lk(drafter_mu_);
     // Parking frees the target and draft models for the drafter. Only
     // parking needs their queued work drained: a drafter beside resident
     // models allocates its own memory, and concurrent serving scores on a
@@ -1906,6 +1992,7 @@ std::vector<ModelBackend::CompressResult> Qwen35Backend::compress_batch(
         return target_ok && draft_ok;
     };
     window.loaded = [this] {
+        drafter_gpu_ = drafter_ctx_.gpu;
         // pflash + kvflash synergy: the drafter doubles as the pool's
         // Memory Indexer (tau-step reselect). Pager stays LRU without it.
         if (kvflash_active() && !kvflash_scorer_) {
@@ -1914,7 +2001,7 @@ std::vector<ModelBackend::CompressResult> Qwen35Backend::compress_batch(
                          kvflash_tau_);
         }
     };
-    window.release = [this] { free_drafter(); };
+    window.release = [this] { free_drafter_locked(); };
     window.shared_backends = {target_backend_, draft_backend_};
     window.engine_max_ctx = cfg_.device.max_ctx;
     return pflash_compress_batch(drafter_ctx_, drafter_loaded_, requests, window);
@@ -1955,7 +2042,7 @@ bool Qwen35Backend::handle_compress(const std::string & line, const DaemonIO & i
     return result.ok;
 }
 
-void Qwen35Backend::free_drafter() {
+void Qwen35Backend::free_drafter_locked() {
     if (drafter_loaded_) {
         // The kvflash DRAFTER scorer borrows drafter_ctx_; drop it first.
         // The target-QK scorer is drafter-independent and survives.
@@ -1963,8 +2050,14 @@ void Qwen35Backend::free_drafter() {
         // Drafter has its own backend — do a full free (weights + backend)
         luce::common::free_drafter(drafter_ctx_);
         drafter_loaded_ = false;
+        drafter_gpu_ = -1;
         std::printf("[drafter] freed\n"); std::fflush(stdout);
     }
+}
+
+void Qwen35Backend::free_drafter() {
+    std::lock_guard<std::mutex> lk(drafter_mu_);
+    free_drafter_locked();
 }
 
 // ── try_handle_command (arch-specific) ──────────────────────────────────
@@ -3431,7 +3524,9 @@ void Qwen35Backend::kvflash_upload_mask(int cur_pos) {
 // recency-only LRU. Loads lazily on the first reselect that needs it (and
 // re-attaches after a draft-residency release frees the drafter).
 void Qwen35Backend::kvflash_ensure_scorer() {
-    if (kvflash_scorer_ || kvflash_drafter_path_.empty() || kvflash_drafter_failed_ || !kvflash_load_drafter()) {
+    std::lock_guard<std::mutex> lk(drafter_mu_);
+    if (kvflash_scorer_ || kvflash_drafter_path_.empty() || kvflash_drafter_failed_ ||
+        !kvflash_load_drafter_locked()) {
         return;
     }
     kvflash_scorer_ = std::make_unique<KvFlashDrafterScorer>(&drafter_ctx_);
@@ -3439,17 +3534,23 @@ void Qwen35Backend::kvflash_ensure_scorer() {
 }
 
 // The residency drafter, loaded beside the target on first use; false after a failed load (not retried).
-bool Qwen35Backend::kvflash_load_drafter() {
+bool Qwen35Backend::kvflash_load_drafter_locked() {
     if (drafter_loaded_) return true;
     if (kvflash_drafter_path_.empty() || kvflash_drafter_failed_) return false;
-    ggml_backend_synchronize(target_backend_);
-    if (draft_backend_) ggml_backend_synchronize(draft_backend_);
+    const int drafter_gpu = kvflash_drafter_gpu();
+    // Only synchronize target/draft backends when sharing their GPU; an off-target
+    // hip:1 scorer thread must never touch target_backend_ while the scheduler runs.
+    if (drafter_gpu == cfg_.device.gpu && target_backend_) {
+        ggml_backend_synchronize(target_backend_);
+    }
+    if (draft_backend_ && drafter_gpu == cfg_.draft_gpu) {
+        ggml_backend_synchronize(draft_backend_);
+    }
     std::fprintf(stderr, "[kvflash] loading drafter for residency scoring: %s\n",
                  kvflash_drafter_path_.c_str());
     drafter_ctx_.asset_mode = (kvflash_prefill_reselect_ == 5)
         ? DrafterAssetMode::RequireAll
         : DrafterAssetMode::SkipAll;
-    const int drafter_gpu = env_int_or_default("LUCE_KVFLASH_DRAFTER_GPU", cfg_.device.gpu);
     std::fprintf(stderr, "[kvflash] loading residency drafter on gpu %d\n", drafter_gpu);
     if (!load_drafter(kvflash_drafter_path_, /*gpu_layers=*/999,
                       drafter_gpu, drafter_ctx_)) {
@@ -3459,8 +3560,14 @@ bool Qwen35Backend::kvflash_load_drafter() {
         return false;
     }
     drafter_loaded_ = true;
+    drafter_gpu_ = drafter_gpu;
     drafter_ctx_.engine_max_ctx = cfg_.device.max_ctx;   // scoring sessions are never sized past it
     return true;
+}
+
+bool Qwen35Backend::kvflash_load_drafter() {
+    std::lock_guard<std::mutex> lk(drafter_mu_);
+    return kvflash_load_drafter_locked();
 }
 
 bool Qwen35Backend::kvflash_score_pflash2(
@@ -3469,7 +3576,8 @@ bool Qwen35Backend::kvflash_score_pflash2(
     out.clear();
     ms_out = 0.0;
     segs_out = 0;
-    if (ids.empty() || !kvflash_load_drafter()) return false;
+    std::lock_guard<std::mutex> lk(drafter_mu_);
+    if (ids.empty() || !kvflash_load_drafter_locked()) return false;
     const auto t0 = std::chrono::steady_clock::now();
     KvFlashPFlash2Scorer::Roles roles{
         w_.im_start_id, w_.user_id, w_.newline_id, w_.im_end_id,

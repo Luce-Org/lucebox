@@ -1525,9 +1525,12 @@ json build_props_body(const ServerConfig & config,
         // the daemon is alive by construction.
         {"daemon", {{"alive", true}}},
         {"kvflash", {
-            {"enabled",     config.kvflash_enabled},
-            {"pool_tokens", config.kvflash_pool_tokens},
-            {"mode",        config.kvflash_recall_mode},
+            {"enabled",         config.kvflash_enabled},
+            {"pool_tokens",     config.kvflash_pool_tokens},
+            {"per_slot_tokens", config.kvflash_per_slot_tokens},
+            {"mode",            config.kvflash_recall_mode},
+            {"think_rewind",    config.kvflash_think_rewind},
+            {"scorer_gpu",      config.kvflash_scorer_gpu},
         }},
         {"api", {{"endpoints", kApiEndpoints}}},
         // Capability flags surfaced for clients that don't want to crack

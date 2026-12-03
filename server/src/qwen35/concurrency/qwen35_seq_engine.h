@@ -85,6 +85,12 @@ public:
     // Destroy the cached paged-tree target graph (called before freeing target
     // weights/scratch during park, compress_batch or release_scratch).
     void release_target_graphs();
+    // Swap-group residency lifecycle: quiesce async scoring and release all
+    // device views/graphs before Qwen35Backend frees its target/draft buffers,
+    // then rebind them after reinstate() rebuilds cache_ with the same layout.
+    bool release_device_state(std::string & error);
+    bool reinstate_device_state(std::string & error);
+    int  kvflash_think_rewind_tokens() const { return kvflash_think_rewind_n_; }
 
     int slot_count() const override { return slots_.slot_count(); }
     int max_context() const override { return slots_.max_context(); }
@@ -141,6 +147,10 @@ public:
         return slots_.kv_offload_footprint(slot);
     }
     bool offload_kv(int slot, size_t bytes, std::string & error) override {
+        if (kvflash_) {
+            error = "whole-slot dense KV offload is disabled under KVFlash";
+            return false;
+        }
         return offload_.suspend(slot, bytes, error);
     }
     bool restore_kv(int slot, std::string & error) override;
@@ -226,16 +236,21 @@ private:
     bool kvflash_take_score(int slot, std::vector<float> & out_scores,
                             double & out_ms, int & out_segs);
     bool kvflash_score_and_recall_mode4(int slot, int prompt_end);
+    enum class TrOutcome : uint8_t { KeepPass1 = 0, Rewound, Failed };
     void kvflash_tr_arm_at_r(int slot, int r_pos, int prompt_end,
                              const std::vector<int> & m5_picked);
-    bool kvflash_tr_evaluate(int slot, bool is_early_eos);
+    TrOutcome kvflash_tr_evaluate(int slot, bool is_early_eos);
+    void kvflash_start_scorer_thread();
     void kvflash_stop_scorer_thread();
+    bool init_slot_feature_mirrors();
+    void free_slot_feature_mirrors();
     void fail_prefill(int slot, std::vector<PrefillOutput> & outputs,
                               const char * log_message,
                               const char * client_message);
     // Stages one prompt chunk; its input embeddings go to `embeddings`.
     PrefillStage stage_prefill_chunk(int slot, int max_tokens, float * embeddings,
-                                     std::vector<PrefillOutput> & outputs);
+                                     std::vector<PrefillOutput> & outputs,
+                                     bool * kvflash_mutated = nullptr);
     // Samples logits row `logits_row` of `src_logits` for `slot`: the graph's
     // argmax when greedy, else the row's top-N candidates when they suffice,
     // else the full row read into `logits`.
@@ -415,6 +430,10 @@ private:
     std::unique_ptr<BlockingRowPool> chain_sampled_pool_;
     ggml_context *  feature_view_ctx_ = nullptr;
     std::vector<DraftFeatureMirror> slot_feature_mirrors_;
+    // Lowest logical position whose target features are valid for each slot's
+    // current occupant (0 for cold admit; plan.restore.tokens after a paged
+    // prefix restore, which omits target feature history).
+    std::vector<int> slot_feature_valid_from_;
     // Per-slot draft KV state sized for fixed_chain_.width; narrower batched
     // rounds use views of its leading noise/append rows.
     std::vector<std::unique_ptr<DraftKvState>> slot_draft_kv_;

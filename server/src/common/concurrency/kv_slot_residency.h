@@ -110,6 +110,8 @@ public:
 
     bool truncate(int slot, int new_pos);
     void clear(int slot);
+    void detach_tensors();
+    void rebind_tensors(ggml_backend_t backend, std::vector<PagedKvTensor> tensors);
 
     uint64_t epoch(int slot) const;
     int resident_chunks(int slot) const;
@@ -129,7 +131,6 @@ private:
         uint64_t last_use = 0;
         float score = -1e30f;
         bool has_score = false;
-        std::vector<uint32_t> shared_pins;
         std::shared_ptr<std::vector<uint8_t>> host;
     };
 
@@ -151,7 +152,6 @@ private:
                         std::string & error);
     int pick_victim(const SlotState & st, int sealed_chunks,
                     int cur_chunk, const std::vector<uint8_t> * keep_mask) const;
-    bool all_pins_still_live(const std::vector<uint32_t> & pins) const;
 
     PagedKvPool & pool_;
     ggml_backend_t backend_ = nullptr;

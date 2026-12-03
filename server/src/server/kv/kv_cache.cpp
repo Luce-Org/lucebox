@@ -1209,7 +1209,7 @@ void KvCache::trim_superseded(int slot) {
 void KvCache::enforce_budget(int keep_slot) {
     for (const auto & entry : index_.enforce_resident_budget(keep_slot)) {
         write_out_slot(entry, "ram eviction");
-        checkpoints_.free(Checkpoint::of_cache_slot(entry.slot));
+        free_payload(entry.slot, (int)entry.ids.size());
     }
     free_orphaned_state_backups();
 }

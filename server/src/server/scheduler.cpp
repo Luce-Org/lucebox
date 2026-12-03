@@ -100,11 +100,15 @@ enum class AdmissionDisposition {
 };
 
 // Long prompts handed to the PFlash compression thread: the scheduler
-// pushes, the compression thread pops.
+// pushes, the compression thread pops. `inflight` counts jobs queued or
+// currently running on the compression thread so swap-group release never
+// runs while PFlash is touching backend drafter/GPU state.
 struct PflashStageQueue {
     std::mutex mu;
     std::condition_variable cv;
+    std::condition_variable done_cv;
     std::deque<ServerJob *> jobs;
+    size_t inflight = 0;
     bool stop = false;
 };
 
@@ -970,9 +974,18 @@ void HttpServer::scheduler_loop(SeqEngine & engine) {
                 pflash_prepare(job);
                 job->pflash_prepared = true;
                 requeue_prepared(job);
+                {
+                    std::lock_guard<std::mutex> lk(pflash_stage.mu);
+                    if (pflash_stage.inflight > 0) --pflash_stage.inflight;
+                }
+                pflash_stage.done_cv.notify_all();
             }
         });
     }
+    auto pflash_busy = [&]() {
+        std::lock_guard<std::mutex> lk(pflash_stage.mu);
+        return pflash_stage.inflight > 0;
+    };
     auto stop_pflash_thread = [&]() {
         if (!pflash_thread.joinable()) return;
         {
@@ -1144,7 +1157,7 @@ void HttpServer::scheduler_loop(SeqEngine & engine) {
             if (!job) job = take_ready_waiter();
             const bool fresh = job == nullptr;
             if (!job) {
-                if (live_slots == 0 && drains.empty() && disk_loading.empty()) {
+                if (live_slots == 0 && drains.empty() && disk_loading.empty() && !pflash_busy()) {
                     // Fully idle: no stream is waiting on us, so give the
                     // scratch memory back and park in a blocking dequeue.
                     publish_live_count();
@@ -1176,9 +1189,15 @@ void HttpServer::scheduler_loop(SeqEngine & engine) {
                     }
                     woke_from_idle = job != nullptr;
                 } else if (live_slots == 0 && drains.empty()) {
-                    // Disk read(s) in flight while idle: wake on new arrivals
-                    // or poll disk-read completion every 2 ms.
+                    // Disk read(s) or PFlash compression in flight while idle:
+                    // wake on new arrivals or poll without running residency release.
                     job = dequeue_for(std::chrono::milliseconds(2));
+                    if (!job && pflash_busy()) {
+                        std::unique_lock<std::mutex> lk(pflash_stage.mu);
+                        pflash_stage.done_cv.wait_for(lk, std::chrono::milliseconds(2), [&] {
+                            return pflash_stage.inflight == 0;
+                        });
+                    }
                 } else {
                     // A fresh idle transition may spend its bounded batching
                     // window here; all ongoing decode paths only poll.
@@ -1209,6 +1228,7 @@ void HttpServer::scheduler_loop(SeqEngine & engine) {
                 {
                     std::lock_guard<std::mutex> lk(pflash_stage.mu);
                     pflash_stage.jobs.push_back(job);
+                    ++pflash_stage.inflight;
                 }
                 pflash_stage.cv.notify_one();
                 continue;

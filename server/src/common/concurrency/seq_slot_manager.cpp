@@ -552,8 +552,11 @@ bool SeqSlotManager::evict_for_recompute(int slot, int32_t pending_token) {
     // refusing the eviction lets the caller terminate it honestly.
     const int64_t history =
         (int64_t)s.sample_history.size() + (pending_token >= 0 ? 1 : 0);
+    const int64_t required = max_resident_tokens_ > 0
+        ? std::min<int64_t>(history, max_resident_tokens_)
+        : history;
     if (history < 1 || history > max_ctx_ ||
-        !capacity_fits_pool((uint32_t)history)) return false;
+        !capacity_fits_pool((uint32_t)required)) return false;
     if (!s.suspended() &&
         kv_.clear(s.handle) != PagedKvStatus::Ok) return false;
     try {

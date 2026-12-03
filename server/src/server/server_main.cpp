@@ -2247,6 +2247,20 @@ static int load_model(ModelOptions & model, LoadedModel & loaded, bool multi_mod
         }
         return 1;
     }
+    if (const auto ks = backend_owner->kvflash_status(); ks.active) {
+        sconfig.kvflash_enabled = true;
+        sconfig.kvflash_pool_tokens = ks.pool_tokens;
+        sconfig.kvflash_per_slot_tokens = ks.per_slot_tokens;
+        sconfig.kvflash_think_rewind = ks.think_rewind;
+        sconfig.kvflash_scorer_gpu = ks.scorer_gpu;
+        if (ks.mode > 0) {
+            sconfig.kvflash_recall_mode = "prefill-reselect=" + std::to_string(ks.mode);
+        }
+    } else if (arch == "qwen35") {
+        sconfig.kvflash_enabled = false;
+        sconfig.kvflash_pool_tokens = 0;
+        sconfig.kvflash_per_slot_tokens = 0;
+    }
     if (cluster_cfg.is_worker()) {
         // Ranks >= 1 serve no HTTP: they replay what rank 0 broadcasts.
         return luce::cluster::run_cluster_worker(cluster_cfg, std::move(backend_owner),
