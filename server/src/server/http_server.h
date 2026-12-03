@@ -304,6 +304,7 @@ struct ServerConfig {
     float       pflash_keep_ratio = 0.05f;  // fraction of tokens to keep
     std::string pflash_drafter_path;        // path to drafter GGUF (Qwen3.5-0.8B)
     int         pflash_drafter_gpu = 0;     // backend-local GPU for PFlash drafter
+    bool        pflash_drafter_off_target = false; // drafter lives on a GPU distinct from target
     bool        pflash_remote_drafter = false; // use IPC drafter for mixed backends
     RemoteDraftConfig pflash_remote;        // IPC binary/work-dir for remote PFlash drafter
     bool        pflash_skip_park = false;   // skip park/unpark for >=32GB GPUs

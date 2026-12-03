@@ -7470,6 +7470,26 @@ TEST_CASE(ServerUnitFixture, test_draft_residency_pflash_auto) {
             /*has_decode_draft=*/true,
         });
     TEST_ASSERT(action == DraftResidencyAction::ReleaseAfterUse);
+
+    action = resolve_draft_residency_action(
+        DraftResidencyPolicy::Auto,
+        DraftResidencyContext{
+            DraftResidencyUse::PFlashCompress,
+            /*low_vram_hint=*/false,
+            /*has_decode_draft=*/true,
+            /*off_target_gpu=*/true,
+        });
+    TEST_ASSERT(action == DraftResidencyAction::KeepLoaded);
+
+    action = resolve_draft_residency_action(
+        DraftResidencyPolicy::RequestScoped,
+        DraftResidencyContext{
+            DraftResidencyUse::PFlashCompress,
+            /*low_vram_hint=*/false,
+            /*has_decode_draft=*/true,
+            /*off_target_gpu=*/true,
+        });
+    TEST_ASSERT(action == DraftResidencyAction::ReleaseAfterUse);
 }
 
 TEST_CASE(ServerUnitFixture, test_draft_residency_dflash_auto_and_request_scoped) {

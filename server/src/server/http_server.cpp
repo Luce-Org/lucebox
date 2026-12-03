@@ -5501,7 +5501,8 @@ std::string HttpServer::apply_unified_view(
             call.residency_action = resolve_draft_residency_action(
                 config_.draft_residency,
                 DraftResidencyContext{DraftResidencyUse::PFlashCompress, config_.lazy_draft,
-                                      !config_.draft_path.empty()});
+                                      !config_.draft_path.empty(),
+                                      config_.pflash_drafter_off_target});
             const auto started = std::chrono::steady_clock::now();
             result = backend_.compress(call);
             compress_ms = std::chrono::duration<double, std::milli>(

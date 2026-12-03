@@ -599,7 +599,8 @@ bool Qwen35Backend::init() {
         budget.free_bytes = (int64_t)gpu_free;
         budget.bytes_per_token = kvf_budget.bytes_per_token;
         budget.reserve_bytes =
-            kvf_budget.reserve_bytes + cfg_.kv_pool_reserve_bytes;
+            kvf_budget.reserve_bytes + cfg_.kv_pool_reserve_bytes +
+            (kvflash_active() ? (int64_t)(1.0 * 1073741824.0) : 0);
         budget.fixed_cache_bytes = concurrent_fixed_cache_bytes(
             w_, cfg_.device.max_ctx, n_slots, budget.bytes_per_token,
             scratch_tokens, fixed_chain.enabled, cfg_.draft_path.has_value());
@@ -629,10 +630,19 @@ bool Qwen35Backend::init() {
                 }
             }
         } else {
+            // Under KVFlash, each slot is bounded to kvflash_tokens_ resident
+            // tokens (plus shared GPU prefix pins). Capping the auto logical
+            // pool avoids allocating multi-GiB of unreachable KV blocks that
+            // starve concurrent packed prefill and DFlash2 graphs.
+            const int logical_slot_ctx = kvflash_active()
+                ? std::min(cfg_.device.max_ctx, kvflash_tokens_ + 2048)
+                : cfg_.device.max_ctx;
             pool_tokens = paged_kv_auto_pool_tokens(
-                cfg_.device.max_ctx, n_slots, budget);
+                logical_slot_ctx, n_slots, budget);
             const int64_t one_context =
                 paged_token_capacity(cfg_.device.max_ctx);
+            const int64_t logical_slot_cap =
+                paged_token_capacity(logical_slot_ctx);
             std::fprintf(stderr,
                 "[parallel] auto KV pool: %lld tokens "
                 "(free %.2f GiB - fixed %.2f GiB - reserve %.2f GiB, "
@@ -642,7 +652,7 @@ bool Qwen35Backend::init() {
                 budget.fixed_cache_bytes / 1073741824.0,
                 budget.reserve_bytes / 1073741824.0,
                 budget.bytes_per_token / 1024.0,
-                (long long)n_slots * one_context);
+                (long long)n_slots * logical_slot_cap);
             const char * kv_env = std::getenv("LUCE_KVFLASH");
             const bool kvflash_is_auto =
                 kvflash_pool_requested(kv_env) && !kvflash_fixed_pool_requested(kv_env);
@@ -3588,7 +3598,13 @@ bool Qwen35Backend::kvflash_score_pflash2(
         w_.im_start_id, w_.user_id, w_.newline_id, w_.im_end_id,
         w_.tool_response_id, w_.assistant_id, w_.system_id};
     KvFlashPFlash2Scorer scorer(&drafter_ctx_, roles);
-    if (!scorer.score_chunks(ids, chunk_tokens, out)) return false;
+    const bool ok = scorer.score_chunks(ids, chunk_tokens, out);
+    // Reclaim temporary operator buffers on an off-target drafter backend
+    // (e.g. hip:1 sharing unified RAM with a Mix peer's keepable experts).
+    if (drafter_ctx_.backend && drafter_gpu_ != cfg_.device.gpu) {
+        ggml_backend_cuda_trim_pool(drafter_ctx_.backend);
+    }
+    if (!ok) return false;
     ms_out = std::chrono::duration<double, std::milli>(
         std::chrono::steady_clock::now() - t0).count();
     segs_out = scorer.last_segments();

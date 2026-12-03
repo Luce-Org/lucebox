@@ -2079,6 +2079,16 @@ static int load_model(ModelOptions & model, LoadedModel & loaded, bool multi_mod
             backend_placement.remote_draft,
             sconfig.pflash);
     sconfig.pflash_drafter_gpu = pflash_placement.drafter_gpu;
+    {
+        const std::vector<int> target_gpus = backend_placement.target.is_multi_device()
+            ? backend_placement.target.layer_split_gpus
+            : std::vector<int>{backend_placement.target.gpu};
+        sconfig.pflash_drafter_off_target =
+            !pflash_placement.remote_drafter &&
+            pflash_placement.drafter_gpu >= 0 &&
+            std::find(target_gpus.begin(), target_gpus.end(),
+                      pflash_placement.drafter_gpu) == target_gpus.end();
+    }
     sconfig.pflash_remote_drafter = pflash_placement.remote_drafter;
     sconfig.pflash_remote = pflash_placement.remote;
     if (sconfig.pflash_remote_drafter && backend_execution.max_concurrency > 1 &&
@@ -3268,23 +3278,35 @@ int main(int argc, char ** argv) {
             std::fprintf(stderr, "[server] swap group: %s\n", error.c_str());
             return 1;
         }
-        std::vector<int> gpus;
-        auto add = [&gpus](const DevicePlacement & d) {
+        std::vector<int> exclusive_gpus;
+        std::vector<int> drafter_gpus;
+        auto add_to = [](std::vector<int> & dst, const DevicePlacement & d) {
             const std::vector<int> ids = d.is_multi_device() ? d.layer_split_gpus : std::vector<int>{d.gpu};
             for (int g : ids) {
-                if (std::find(gpus.begin(), gpus.end(), g) == gpus.end()) gpus.push_back(g);
+                if (std::find(dst.begin(), dst.end(), g) == dst.end()) dst.push_back(g);
             }
         };
-        add(option.bargs.device);
-        if (option.draft_device_set) add(option.bargs.draft_device);
-        if (option.bargs.expert_device) add(*option.bargs.expert_device);
-        if (option.bargs.mmproj_device) add(*option.bargs.mmproj_device);
-        if (option.pflash_drafter_device) add(*option.pflash_drafter_device);
+        add_to(exclusive_gpus, option.bargs.device);
+        if (option.draft_device_set) add_to(exclusive_gpus, option.bargs.draft_device);
+        if (option.bargs.expert_device) add_to(exclusive_gpus, *option.bargs.expert_device);
+        if (option.bargs.mmproj_device) add_to(exclusive_gpus, *option.bargs.mmproj_device);
+        if (option.pflash_drafter_device) add_to(drafter_gpus, *option.pflash_drafter_device);
         for (const luce::server::SwapMember & peer : swap_group->peers()) {
-            const std::vector<int> overlap = luce::server::gpu_overlap(peer.held(), gpus);
+            // Do not evict a peer's keepable tier (e.g. Flash-Next's 72 GiB UMA
+            // experts on hip:1) solely for a small off-target PFlash drafter.
+            std::vector<int> needed = exclusive_gpus;
+            for (int g : drafter_gpus) {
+                if (std::find(peer.keepable.begin(), peer.keepable.end(), g) == peer.keepable.end() &&
+                    std::find(needed.begin(), needed.end(), g) == needed.end()) {
+                    needed.push_back(g);
+                }
+            }
+            const std::vector<int> overlap = luce::server::gpu_overlap(peer.held(), needed);
             if (overlap.empty()) continue;
-            std::fprintf(stderr, "[swap] asking %s (port %d) to release its GPUs before loading\n",
+            std::fprintf(stderr, "[swap] asking %s (port %d) to release GPU",
                          peer.model.c_str(), peer.port);
+            for (int g : overlap) std::fprintf(stderr, " %d", g);
+            std::fprintf(stderr, " before loading\n");
             if (!luce::server::SwapGroup::ask_release(peer, overlap, luce::server::kSwapReleaseTimeoutS, error)) {
                 std::fprintf(stderr, "[server] swap group: %s\n", error.c_str());
                 return 1;
