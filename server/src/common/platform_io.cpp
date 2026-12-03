@@ -23,6 +23,9 @@
 #  include <fcntl.h>
 #  include <sys/mman.h>
 #  include <sys/stat.h>
+#  if defined(__linux__)
+#    include <sys/syscall.h>
+#  endif
 #  include <unistd.h>
 #endif
 
@@ -34,9 +37,11 @@ ReadOnlyFile & ReadOnlyFile::operator=(ReadOnlyFile && o) noexcept {
         handle_ = o.handle_;
         size_ = o.size_;
         direct_ = o.direct_;
+        identity_ = o.identity_;
         o.handle_ = -1;
         o.size_ = 0;
         o.direct_ = false;
+        o.identity_ = {};
     }
     return *this;
 }
@@ -49,6 +54,25 @@ bool ReadOnlyFile::read_at(uint64_t offset, void * buf, size_t size) const {
 }
 
 #if defined(_WIN32)
+
+size_t ReadOnlyFile::direct_align() { return 4096; }
+
+bool query_file_identity_handle(intptr_t handle, FileIdentity & out) {
+    out = {};
+    HANDLE h = (HANDLE) handle;
+    LARGE_INTEGER sz{};
+    BY_HANDLE_FILE_INFORMATION fi{};
+    if (h == INVALID_HANDLE_VALUE || !GetFileSizeEx(h, &sz) || !GetFileInformationByHandle(h, &fi)) {
+        return false;
+    }
+    out.dev = (uint64_t) fi.dwVolumeSerialNumber;
+    out.ino = ((uint64_t) fi.nFileIndexHigh << 32) | (uint64_t) fi.nFileIndexLow;
+    out.size = (uint64_t) sz.QuadPart;
+    out.mtime_ns = (int64_t) ((((uint64_t) fi.ftLastWriteTime.dwHighDateTime << 32) |
+                               (uint64_t) fi.ftLastWriteTime.dwLowDateTime) * 100ull);
+    out.valid = true;
+    return true;
+}
 
 bool ReadOnlyFile::open(const std::string & path, bool direct, std::string * err) {
     close();
@@ -65,14 +89,15 @@ bool ReadOnlyFile::open(const std::string & path, bool direct, std::string * err
     }
     HANDLE h = CreateFileW(wpath.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING,
                            FILE_ATTRIBUTE_NORMAL, nullptr);
-    LARGE_INTEGER sz{};
-    if (h == INVALID_HANDLE_VALUE || !GetFileSizeEx(h, &sz)) {
+    FileIdentity id{};
+    if (h == INVALID_HANDLE_VALUE || !query_file_identity_handle((intptr_t) h, id)) {
         if (h != INVALID_HANDLE_VALUE) CloseHandle(h);
         if (err) *err = "cannot open " + path;
         return false;
     }
     handle_ = (intptr_t) h;
-    size_ = (uint64_t) sz.QuadPart;
+    size_ = id.size;
+    identity_ = id;
     return true;
 }
 
@@ -81,6 +106,7 @@ void ReadOnlyFile::close() {
     handle_ = -1;
     size_ = 0;
     direct_ = false;
+    identity_ = {};
 }
 
 int64_t ReadOnlyFile::read_upto(uint64_t offset, void * buf, size_t size) const {
@@ -104,16 +130,40 @@ int64_t ReadOnlyFile::read_upto(uint64_t offset, void * buf, size_t size) const 
     return (int64_t) done;
 }
 
+int64_t ReadOnlyFile::cached_bytes_in_range(uint64_t, size_t) const {
+    return -1;
+}
+
 void ReadOnlyFile::advise_willneed(uint64_t, size_t) const {}
 
 void advise_mapped_willneed(const void *, size_t, uint64_t, size_t) {}
 
-size_t mapped_resident_bytes(const void *, uint64_t, size_t) { return 0; }
+bool query_file_identity(const std::string & path, FileIdentity & out) {
+    out = {};
+    ReadOnlyFile f;
+    if (!f.open(path, /*direct=*/false)) return false;
+    out = f.identity();
+    return out.valid;
+}
 
-uint64_t host_available_bytes() {
+bool query_host_available_bytes(uint64_t & out) {
     MEMORYSTATUSEX st{};
     st.dwLength = sizeof(st);
-    return GlobalMemoryStatusEx(&st) ? (uint64_t) st.ullAvailPhys : 0;
+    if (!GlobalMemoryStatusEx(&st)) {
+        out = 0;
+        return false;
+    }
+    out = (uint64_t) st.ullAvailPhys;
+    return true;
+}
+
+uint64_t host_available_bytes() {
+    uint64_t out = 0;
+    return query_host_available_bytes(out) ? out : 0;
+}
+
+bool query_host_free_bytes(uint64_t & out) {
+    return query_host_available_bytes(out);
 }
 
 uint32_t host_word_load_acquire(const uint32_t * p) {
@@ -135,6 +185,67 @@ void cpu_relax() {
 
 #else  // POSIX
 
+namespace {
+
+FileIdentity file_identity_from_stat(const struct stat & st) {
+    FileIdentity id{};
+    id.dev = (uint64_t) st.st_dev;
+    id.ino = (uint64_t) st.st_ino;
+    id.size = (uint64_t) st.st_size;
+#if defined(__APPLE__)
+    id.mtime_ns = (int64_t) st.st_mtimespec.tv_sec * 1000000000LL + (int64_t) st.st_mtimespec.tv_nsec;
+#else
+    id.mtime_ns = (int64_t) st.st_mtim.tv_sec * 1000000000LL + (int64_t) st.st_mtim.tv_nsec;
+#endif
+    id.valid = true;
+    return id;
+}
+
+#if defined(__linux__)
+bool query_meminfo_cgroup_bytes(const char * fmt, uint64_t & out) {
+    out = 0;
+    bool found = false;
+    uint64_t bytes = 0;
+    if (FILE * f = std::fopen("/proc/meminfo", "r")) {
+        char line[256];
+        unsigned long long kb = 0;
+        while (std::fgets(line, sizeof(line), f)) {
+            if (std::sscanf(line, fmt, &kb) == 1) {
+                bytes = (uint64_t) kb << 10;
+                found = true;
+                break;
+            }
+        }
+        std::fclose(f);
+    }
+    uint64_t room = 0;
+    if (ggml_cuda_uma_cgroup_room_bytes(&room)) {
+        bytes = found ? std::min(bytes, room) : room;
+        found = true;
+    }
+    out = bytes;
+    return found;
+}
+#endif
+
+}  // namespace
+
+size_t ReadOnlyFile::direct_align() {
+    static const size_t align = []() -> size_t {
+        const long ps = sysconf(_SC_PAGESIZE);
+        return ps > 4096 ? (size_t) ps : (size_t) 4096;
+    }();
+    return align;
+}
+
+bool query_file_identity_handle(intptr_t handle, FileIdentity & out) {
+    out = {};
+    struct stat st{};
+    if (handle < 0 || ::fstat((int) handle, &st) != 0 || !S_ISREG(st.st_mode)) return false;
+    out = file_identity_from_stat(st);
+    return true;
+}
+
 bool ReadOnlyFile::open(const std::string & path, bool direct, std::string * err) {
     close();
     int flags = O_RDONLY | O_CLOEXEC;
@@ -147,15 +258,16 @@ bool ReadOnlyFile::open(const std::string & path, bool direct, std::string * err
     }
 #endif
     const int fd = ::open(path.c_str(), flags);
-    struct stat st;
-    if (fd < 0 || fstat(fd, &st) != 0 || !S_ISREG(st.st_mode)) {
+    FileIdentity id{};
+    if (fd < 0 || !query_file_identity_handle(fd, id)) {
         if (fd >= 0) ::close(fd);
         if (err) *err = "cannot open " + path;
         return false;
     }
     handle_ = fd;
-    size_ = (uint64_t) st.st_size;
+    size_ = id.size;
     direct_ = direct;
+    identity_ = id;
     return true;
 }
 
@@ -164,6 +276,7 @@ void ReadOnlyFile::close() {
     handle_ = -1;
     size_ = 0;
     direct_ = false;
+    identity_ = {};
 }
 
 int64_t ReadOnlyFile::read_upto(uint64_t offset, void * buf, size_t size) const {
@@ -182,6 +295,42 @@ int64_t ReadOnlyFile::read_upto(uint64_t offset, void * buf, size_t size) const 
     return (int64_t) done;
 }
 
+int64_t ReadOnlyFile::cached_bytes_in_range(uint64_t offset, size_t size) const {
+#if defined(__linux__) && defined(__NR_cachestat)
+    if (handle_ < 0) return -1;
+    if (size == 0) return 0;
+    struct kernel_cachestat_range {
+        uint64_t off;
+        uint64_t len;
+    };
+    struct kernel_cachestat {
+        uint64_t nr_cache;
+        uint64_t nr_dirty;
+        uint64_t nr_writeback;
+        uint64_t nr_evicted;
+        uint64_t nr_recently_evicted;
+    };
+    static const size_t page = (size_t) sysconf(_SC_PAGESIZE);
+    kernel_cachestat_range rng{offset, (uint64_t) size};
+    kernel_cachestat cs{};
+    if (::syscall(__NR_cachestat, (int) handle_, &rng, &cs, 0u) != 0) {
+        return -1;
+    }
+    const uint64_t p_lo = offset / (uint64_t) page;
+    const uint64_t p_hi = (offset + (uint64_t) size + (uint64_t) page - 1) / (uint64_t) page;
+    const uint64_t total_pages = p_hi > p_lo ? (p_hi - p_lo) : 1;
+    if (cs.nr_cache >= total_pages) return (int64_t) size;
+    if ((offset % (uint64_t) page) == 0 && ((uint64_t) size % (uint64_t) page) == 0) {
+        return (int64_t) std::min<uint64_t>((uint64_t) size, cs.nr_cache * (uint64_t) page);
+    }
+    const double frac = (double) cs.nr_cache / (double) total_pages;
+    return (int64_t) std::min<uint64_t>((uint64_t) size, (uint64_t) (frac * (double) size));
+#else
+    (void) offset; (void) size;
+    return -1;
+#endif
+}
+
 void ReadOnlyFile::advise_willneed(uint64_t offset, size_t size) const {
 #if defined(POSIX_FADV_WILLNEED)
     if (handle_ >= 0) (void) posix_fadvise((int) handle_, (off_t) offset, (off_t) size, POSIX_FADV_WILLNEED);
@@ -198,41 +347,33 @@ void advise_mapped_willneed(const void * map, size_t map_size, uint64_t offset, 
                    size + ((size_t) offset - start), MADV_WILLNEED);
 }
 
-size_t mapped_resident_bytes(const void * map, uint64_t offset, size_t size) {
-    if (!map || size == 0) return 0;
-    static const size_t page = (size_t) sysconf(_SC_PAGESIZE);
-    const uintptr_t start = ((uintptr_t) map + (uintptr_t) offset) / page * page;
-    const uintptr_t end = (uintptr_t) map + (uintptr_t) offset + size;
-    const size_t pages = (size_t) ((end - start + page - 1) / page);
-#if defined(__APPLE__)
-    std::vector<char> in(pages);
+bool query_file_identity(const std::string & path, FileIdentity & out) {
+    out = {};
+    struct stat st{};
+    if (::stat(path.c_str(), &st) != 0 || !S_ISREG(st.st_mode)) return false;
+    out = file_identity_from_stat(st);
+    return true;
+}
+
+bool query_host_available_bytes(uint64_t & out) {
+#if defined(__linux__)
+    return query_meminfo_cgroup_bytes("MemAvailable: %llu kB", out);
 #else
-    std::vector<unsigned char> in(pages);
+    out = 0;
+    return false;
 #endif
-    if (mincore(reinterpret_cast<void *>(start), end - start, in.data()) != 0) return 0;
-    size_t resident = 0;
-    for (size_t i = 0; i < pages; ++i) resident += (in[i] & 1) ? 1 : 0;
-    return std::min(size, resident * page);
 }
 
 uint64_t host_available_bytes() {
+    uint64_t out = 0;
+    return query_host_available_bytes(out) ? out : 0;
+}
+
+bool query_host_free_bytes(uint64_t & out) {
 #if defined(__linux__)
-    FILE * f = std::fopen("/proc/meminfo", "r");
-    if (!f) return 0;
-    char line[256];
-    unsigned long long kb = 0;
-    uint64_t bytes = 0;
-    while (std::fgets(line, sizeof(line), f)) {
-        if (std::sscanf(line, "MemAvailable: %llu kB", &kb) == 1) { bytes = (uint64_t) kb << 10; break; }
-    }
-    std::fclose(f);
-    // A container sees the host's MemAvailable: bound it by the room left
-    // under each cgroup v2 memory limit from this process's group upward.
-    uint64_t room = 0;
-    if (ggml_cuda_uma_cgroup_room_bytes(&room) && (bytes == 0 || room < bytes)) bytes = room;
-    return bytes;
+    return query_meminfo_cgroup_bytes("MemFree: %llu kB", out);
 #else
-    return 0;
+    return query_host_available_bytes(out);
 #endif
 }
 

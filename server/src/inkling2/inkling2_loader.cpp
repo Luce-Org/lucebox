@@ -5,6 +5,8 @@
 
 #include "common/gguf_kv.h"
 #include "common/gguf_mmap.h"
+#include "common/parallel_upload.h"
+#include "common/tensor_file_reader.h"
 
 #include "ggml-alloc.h"
 #include "gguf.h"
@@ -12,12 +14,14 @@
 #include <nlohmann/json.hpp>
 
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <fstream>
 #include <string>
+#include <thread>
 #include <unordered_map>
 #include <vector>
 
@@ -208,13 +212,15 @@ bool load_inkling2_gguf(const std::string & path,
 
     const size_t data_offset = gguf_get_data_offset(g);
     const int64_t n_tensors = gguf_get_n_tensors(g);
+    std::vector<TensorFileSpan> spans;
+    spans.reserve((size_t) n_tensors * 2 + 16);
     for (int64_t i = 0; i < n_tensors; ++i) {
         const char * tname = gguf_get_tensor_name(g, i);
         ggml_tensor * t = ggml_get_tensor(out.ctx, tname);
         if (!t) continue;
         const size_t off = data_offset + gguf_get_tensor_offset(g, i);
         const size_t nb  = ggml_nbytes(t);
-        ggml_backend_tensor_set(t, mm_bytes + off, 0, nb);
+        spans.push_back(TensorFileSpan{t, 0, off, nb});
     }
 
     auto req = [&](const std::string & name) -> ggml_tensor * {
@@ -233,14 +239,14 @@ bool load_inkling2_gguf(const std::string & path,
     out.output_res_query = req("output_res_query.weight");
     if (!error.empty()) { gguf_free(g); free_inkling2_weights(out); return false; }
 
-    // Set up CPU embedder copy for fast host lookup if needed (optional, GPU token_embd is resident too)
+    // Stage CPU embedder copy into the same single-pass load_tensor_spans call.
     {
         const int64_t tid = gguf_find_tensor(g, "token_embd.weight");
         if (tid >= 0) {
             const size_t off = data_offset + gguf_get_tensor_offset(g, tid);
             const size_t nb  = ggml_nbytes(out.tok_embd);
             out.embedder.tok_embd_owned.resize(nb);
-            std::memcpy(out.embedder.tok_embd_owned.data(), mm_bytes + off, nb);
+            spans.push_back(TensorFileSpan{nullptr, 0, off, nb, out.embedder.tok_embd_owned.data()});
             out.embedder.tok_embd_bytes = out.embedder.tok_embd_owned.data();
             out.embedder.tok_embd_type  = out.tok_embd->type;
             out.embedder.n_embd         = out.tok_embd->ne[0];
@@ -311,16 +317,23 @@ bool load_inkling2_gguf(const std::string & path,
     // runs 1 fused Q8_0 GEMV/GEMM instead of 4-6 tiny launches!
     // Also merge ctrl_gain | ctrl_forget -> ctrl_gf [gate_rank, 2*n_embd],
     // and stack global attn_{q,k,v}_inp_norm -> [n_embd, 3].
+    struct Q8CopySpec {
+        ggml_tensor * dst = nullptr;
+        std::vector<ggml_tensor *> srcs;
+    };
+    std::vector<Q8CopySpec> q8_copies;
+    struct DeferredConcatCopy {
+        ggml_tensor * dst = nullptr;
+        ggml_tensor * src = nullptr;
+        size_t dst_off = 0;
+        size_t nb = 0;
+    };
+    std::vector<DeferredConcatCopy> deferred_concats;
     {
         const size_t n_derived = (size_t) out.n_layer_phys * 6 + out.loop_layers.size() * 12 + 8;
         struct ggml_init_params dgp = { n_derived * ggml_tensor_overhead() + 4096, nullptr, true };
         out.derived_ctx = ggml_init(dgp);
         std::vector<ConcatSpec> concats;
-        struct Q8CopySpec {
-            ggml_tensor * dst = nullptr;
-            std::vector<ggml_tensor *> srcs;
-        };
-        std::vector<Q8CopySpec> q8_copies;
         const bool f32_ctrl = (std::getenv("LUCE_INKLING2_F32_CTRL") != nullptr &&
                                std::atoi(std::getenv("LUCE_INKLING2_F32_CTRL")) != 0);
 
@@ -395,42 +408,17 @@ bool load_inkling2_gguf(const std::string & path,
             return false;
         }
 
-        // Populate fused tensors straight from mmap (fast zero-extra-GPU-copy host upload)
+        // Append file-backed fused tensors to the single load_tensor_spans pass.
         for (const auto & cs : concats) {
             size_t dst_off = 0;
             for (ggml_tensor * s : cs.srcs) {
                 const int64_t tid = gguf_find_tensor(g, s->name);
                 const size_t nb = ggml_nbytes(s);
                 if (tid >= 0) {
-                    const size_t off = data_offset + gguf_get_tensor_offset(g, tid);
-                    ggml_backend_tensor_set(cs.dst, mm_bytes + off, dst_off, nb);
+                    spans.push_back(TensorFileSpan{cs.dst, dst_off, data_offset + gguf_get_tensor_offset(g, tid), nb});
                 } else {
-                    std::vector<uint8_t> tmp(nb);
-                    ggml_backend_tensor_get(s, tmp.data(), 0, nb);
-                    ggml_backend_tensor_set(cs.dst, tmp.data(), dst_off, nb);
+                    deferred_concats.push_back({cs.dst, s, dst_off, nb});
                 }
-                dst_off += nb;
-            }
-        }
-        // Populate Q8_0-compressed loop controller & router tensors straight from mmap
-        for (const auto & qc : q8_copies) {
-            size_t dst_off = 0;
-            for (ggml_tensor * s : qc.srcs) {
-                const int64_t tid = gguf_find_tensor(g, s->name);
-                const int64_t n_cols = s->ne[0];
-                const int64_t n_rows = ggml_nrows(s);
-                const size_t n_el = (size_t) n_cols * (size_t) n_rows;
-                std::vector<float> tmp_f32(n_el);
-                if (tid >= 0) {
-                    const size_t off = data_offset + gguf_get_tensor_offset(g, tid);
-                    std::memcpy(tmp_f32.data(), mm_bytes + off, n_el * sizeof(float));
-                } else {
-                    ggml_backend_tensor_get(s, tmp_f32.data(), 0, n_el * sizeof(float));
-                }
-                const size_t nb = (size_t) n_rows * ggml_row_size(GGML_TYPE_Q8_0, n_cols);
-                std::vector<uint8_t> tmp_q8(nb);
-                ggml_quantize_chunk(GGML_TYPE_Q8_0, tmp_f32.data(), tmp_q8.data(), 0, n_rows, n_cols, nullptr);
-                ggml_backend_tensor_set(qc.dst, tmp_q8.data(), dst_off, nb);
                 dst_off += nb;
             }
         }
@@ -499,23 +487,64 @@ bool load_inkling2_gguf(const std::string & path,
                 auto & L = out.layers[i];
                 const int64_t tid_gu = gguf_find_tensor(g, L.ffn_gate_up_exps->name);
                 const int64_t tid_dn = gguf_find_tensor(g, L.ffn_down_exps->name);
-                ggml_backend_tensor_set(L.exp_gate_up_tail, mm_bytes + data_offset + gguf_get_tensor_offset(g, tid_gu), 0, ggml_nbytes(L.exp_gate_up_tail));
-                ggml_backend_tensor_set(L.exp_down_tail,    mm_bytes + data_offset + gguf_get_tensor_offset(g, tid_dn), 0, ggml_nbytes(L.exp_down_tail));
+                spans.push_back(TensorFileSpan{
+                    L.exp_gate_up_tail, 0, data_offset + gguf_get_tensor_offset(g, tid_gu), ggml_nbytes(L.exp_gate_up_tail)});
+                spans.push_back(TensorFileSpan{
+                    L.exp_down_tail, 0, data_offset + gguf_get_tensor_offset(g, tid_dn), ggml_nbytes(L.exp_down_tail)});
             }
             if (out.output_tail) {
                 const int64_t tid_out = gguf_find_tensor(g, out.output->name);
                 const size_t row_bytes = ggml_row_size(out.output->type, out.output->ne[0]);
                 const size_t start_off = (size_t) (out.n_vocab_padded - tail_rows) * row_bytes;
-                ggml_backend_tensor_set(out.output_tail, mm_bytes + data_offset + gguf_get_tensor_offset(g, tid_out) + start_off, 0, ggml_nbytes(out.output_tail));
+                spans.push_back(TensorFileSpan{
+                    out.output_tail, 0, data_offset + gguf_get_tensor_offset(g, tid_out) + start_off, ggml_nbytes(out.output_tail)});
             }
-            std::fprintf(stderr,
-                "[inkling2] dual-GPU split ready: split_exp=%d/%d (target=%.0f%%, expert=%.0f%%) lm_head_tail=%lld expert_buf=%.2f GiB\n",
-                out.split_exp, out.n_expert,
-                100.0 * out.split_exp / out.n_expert,
-                100.0 * (out.n_expert - out.split_exp) / out.n_expert,
-                (long long) out.output_tail_rows,
-                (double) ggml_backend_buffer_get_size(out.expert_buf) / 1073741824.0);
         }
+    }
+
+    // Load trunk, CPU token_embd, fused concats, and dual-GPU expert replica
+    // in one coalesced pass across all destination devices.
+    const FileIdentity mm_id = mm.identity();
+    if (!load_tensor_spans(path, mm.data(), mm.size(), spans, &error, &mm_id)) {
+        gguf_free(g);
+        free_inkling2_weights(out);
+        return false;
+    }
+    for (const auto & dc : deferred_concats) {
+        std::vector<uint8_t> tmp(dc.nb);
+        ggml_backend_tensor_get(dc.src, tmp.data(), 0, dc.nb);
+        ggml_backend_tensor_set(dc.dst, tmp.data(), dc.dst_off, dc.nb);
+    }
+    // Populate Q8_0-compressed loop controller & router tensors straight from mmap
+    for (const auto & qc : q8_copies) {
+        size_t dst_off = 0;
+        for (ggml_tensor * s : qc.srcs) {
+            const int64_t tid = gguf_find_tensor(g, s->name);
+            const int64_t n_cols = s->ne[0];
+            const int64_t n_rows = ggml_nrows(s);
+            const size_t n_el = (size_t) n_cols * (size_t) n_rows;
+            std::vector<float> tmp_f32(n_el);
+            if (tid >= 0) {
+                const size_t off = data_offset + gguf_get_tensor_offset(g, tid);
+                std::memcpy(tmp_f32.data(), mm_bytes + off, n_el * sizeof(float));
+            } else {
+                ggml_backend_tensor_get(s, tmp_f32.data(), 0, n_el * sizeof(float));
+            }
+            const size_t nb = (size_t) n_rows * ggml_row_size(GGML_TYPE_Q8_0, n_cols);
+            std::vector<uint8_t> tmp_q8(nb);
+            ggml_quantize_chunk(GGML_TYPE_Q8_0, tmp_f32.data(), tmp_q8.data(), 0, n_rows, n_cols, nullptr);
+            ggml_backend_tensor_set(qc.dst, tmp_q8.data(), dst_off, nb);
+            dst_off += nb;
+        }
+    }
+    if (out.expert_buf) {
+        std::fprintf(stderr,
+            "[inkling2] dual-GPU split ready: split_exp=%d/%d (target=%.0f%%, expert=%.0f%%) lm_head_tail=%lld expert_buf=%.2f GiB\n",
+            out.split_exp, out.n_expert,
+            100.0 * out.split_exp / out.n_expert,
+            100.0 * (out.n_expert - out.split_exp) / out.n_expert,
+            (long long) out.output_tail_rows,
+            (double) ggml_backend_buffer_get_size(out.expert_buf) / 1073741824.0);
     }
 
     gguf_free(g);
@@ -686,16 +715,86 @@ bool load_inkling2_dspark_safetensors(const std::string & path,
     const bool f16_dspark = (std::getenv("LUCE_INKLING2_F16_DSPARK") != nullptr &&
                              std::atoi(std::getenv("LUCE_INKLING2_F16_DSPARK")) != 0);
     const ggml_type ds_lin_type = f16_dspark ? GGML_TYPE_F16 : GGML_TYPE_Q8_0;
-    auto upload_lin = [&](ggml_tensor * dst, const std::vector<float> & src, int64_t n_cols, int64_t n_rows, size_t dst_off) {
-        if (dst->type == GGML_TYPE_Q8_0) {
-            const size_t nb = (size_t) n_rows * ggml_row_size(GGML_TYPE_Q8_0, n_cols);
-            std::vector<uint8_t> q8(nb);
-            ggml_quantize_chunk(GGML_TYPE_Q8_0, src.data(), q8.data(), 0, n_rows, n_cols, nullptr);
-            ggml_backend_tensor_set(dst, q8.data(), dst_off, nb);
-        } else {
-            auto v16 = f32_to_f16_vec(src);
-            ggml_backend_tensor_set(dst, v16.data(), dst_off, v16.size() * sizeof(ggml_fp16_t));
+    // Stage converted DSpark host payloads and flush in bounded batches (~64 MiB
+    // cap) so every H2D copy streams through PinnedUploadPipeline without
+    // holding all layers simultaneously in host RAM.
+    std::vector<std::vector<uint8_t>> host_blobs;
+    std::vector<UploadPiece> dspark_pieces;
+    size_t staged_bytes = 0;
+    bool dspark_upload_failed = false;
+    auto flush_dspark = [&]() -> bool {
+        if (dspark_pieces.empty()) return !dspark_upload_failed;
+        bool ok = true;
+        try {
+            upload_pieces(dspark_pieces, 0, &ok);
+        } catch (const std::exception & e) {
+            error = std::string("inkling2_dspark: weight upload failed: ") + e.what();
+            ok = false;
+        } catch (...) {
+            error = "inkling2_dspark: weight upload failed";
+            ok = false;
         }
+        dspark_pieces.clear();
+        host_blobs.clear();
+        staged_bytes = 0;
+        if (!ok) {
+            dspark_upload_failed = true;
+            if (error.empty()) error = "inkling2_dspark: GPU weight upload failed";
+        }
+        return !dspark_upload_failed;
+    };
+    auto stage_bytes = [&](ggml_tensor * dst, size_t dst_off, const void * src, size_t nb) {
+        std::vector<uint8_t> blob(nb);
+        std::memcpy(blob.data(), src, nb);
+        host_blobs.push_back(std::move(blob));
+        dspark_pieces.push_back(UploadPiece{dst, host_blobs.back().data(), dst_off, nb});
+        staged_bytes += nb;
+    };
+    auto parallel_chunks = [](size_t total, size_t grain, auto && fn) {
+        const int n_threads = std::clamp((int) std::thread::hardware_concurrency(), 1, 16);
+        if (total < grain * 2 || n_threads <= 1) {
+            fn((size_t) 0, total);
+            return;
+        }
+        std::atomic<size_t> next{0};
+        PinnedUploadPipeline::instance().run_workers(n_threads, [&](int) {
+            for (size_t i0; (i0 = next.fetch_add(grain, std::memory_order_relaxed)) < total;) {
+                fn(i0, std::min(total, i0 + grain));
+            }
+        });
+    };
+    // Parallel CPU conversion for large linear/embedding matrices (Q8_0 or F16).
+    auto stage_lin = [&](ggml_tensor * dst, const std::vector<float> & src, int64_t n_cols, int64_t n_rows, size_t dst_off) {
+        if (dst->type == GGML_TYPE_Q8_0) {
+            const size_t rs = ggml_row_size(GGML_TYPE_Q8_0, n_cols);
+            const size_t nb = (size_t) n_rows * rs;
+            std::vector<uint8_t> q8(nb);
+            parallel_chunks((size_t) n_rows, 128, [&](size_t r0, size_t r1) {
+                ggml_quantize_chunk(GGML_TYPE_Q8_0, src.data() + r0 * (size_t) n_cols,
+                                    q8.data() + r0 * rs, 0, (int64_t) (r1 - r0), n_cols, nullptr);
+            });
+            host_blobs.push_back(std::move(q8));
+            const size_t start_idx = dspark_pieces.size();
+            append_upload_pieces(dspark_pieces, dst, host_blobs.back().data(), nb);
+            if (dst_off != 0) {
+                for (size_t k = start_idx; k < dspark_pieces.size(); ++k) {
+                    dspark_pieces[k].offset += dst_off;
+                }
+            }
+            staged_bytes += nb;
+        } else {
+            const size_t n = src.size();
+            const size_t nb = n * sizeof(ggml_fp16_t);
+            std::vector<uint8_t> v16(nb);
+            auto * out16 = reinterpret_cast<ggml_fp16_t *>(v16.data());
+            parallel_chunks(n, 65536, [&](size_t i0, size_t i1) {
+                for (size_t i = i0; i < i1; ++i) out16[i] = ggml_fp32_to_fp16(src[i]);
+            });
+            host_blobs.push_back(std::move(v16));
+            dspark_pieces.push_back(UploadPiece{dst, host_blobs.back().data(), dst_off, nb});
+            staged_bytes += nb;
+        }
+        if (staged_bytes >= ((size_t) 64 << 20)) flush_dspark();
     };
 
     ds.layers.resize(ds.n_layer);
@@ -754,20 +853,20 @@ bool load_inkling2_dspark_safetensors(const std::string & path,
         float row[4];
         for (int c = 0; c < 4; ++c) { row[c] = std::exp(tmp[r * 4 + c] - mx); sm += row[c]; }
         for (int c = 0; c < 4; ++c) row[c] /= sm;
-        ggml_backend_tensor_set(ds.fuse_alpha[r], row, 0, sizeof(row));
+        stage_bytes(ds.fuse_alpha[r], 0, row, sizeof(row));
     }
 
     if (!get_f32("mask_embed", tmp, (size_t) H)) return cleanup_fail();
-    ggml_backend_tensor_set(ds.mask_embed, tmp.data(), 0, tmp.size() * sizeof(float));
+    stage_bytes(ds.mask_embed, 0, tmp.data(), tmp.size() * sizeof(float));
     if (!get_f32("norm.weight", tmp, (size_t) H)) return cleanup_fail();
-    ggml_backend_tensor_set(ds.norm, tmp.data(), 0, tmp.size() * sizeof(float));
+    stage_bytes(ds.norm, 0, tmp.data(), tmp.size() * sizeof(float));
 
     for (int i = 0; i < ds.n_layer; ++i) {
         auto & L = ds.layers[i];
         const std::string p = "layers." + std::to_string(i) + ".";
         auto load_f32 = [&](const std::string & k, ggml_tensor * dst) {
             if (!get_f32(p + k, tmp, (size_t) ggml_nelements(dst))) return false;
-            ggml_backend_tensor_set(dst, tmp.data(), 0, tmp.size() * sizeof(float));
+            stage_bytes(dst, 0, tmp.data(), tmp.size() * sizeof(float));
             return true;
         };
         if (!load_f32("dflare_norm.weight", L.dflare_norm)) return cleanup_fail();
@@ -782,41 +881,38 @@ bool load_inkling2_dspark_safetensors(const std::string & path,
             !get_f32(p + "self_attn.k_proj.weight", tmp2, (size_t) kv_sz * H) ||
             !get_f32(p + "self_attn.v_proj.weight", tmp3, (size_t) kv_sz * H)) return cleanup_fail();
         const size_t rs_h = ggml_row_size(ds_lin_type, H);
-        upload_lin(L.wqkv, tmp,  H, q_sz,  0);
-        upload_lin(L.wqkv, tmp2, H, kv_sz, (size_t) q_sz * rs_h);
-        upload_lin(L.wqkv, tmp3, H, kv_sz, (size_t) (q_sz + kv_sz) * rs_h);
+        stage_lin(L.wqkv, tmp,  H, q_sz,  0);
+        stage_lin(L.wqkv, tmp2, H, kv_sz, (size_t) q_sz * rs_h);
+        stage_lin(L.wqkv, tmp3, H, kv_sz, (size_t) (q_sz + kv_sz) * rs_h);
 
         // Stack k_proj_ctx | v_proj_ctx -> wkv_ctx
         if (!get_f32(p + "self_attn.k_proj_ctx.weight", tmp, (size_t) kv_sz * H) ||
             !get_f32(p + "self_attn.v_proj_ctx.weight", tmp2, (size_t) kv_sz * H)) return cleanup_fail();
-        upload_lin(L.wkv_ctx, tmp,  H, kv_sz, 0);
-        upload_lin(L.wkv_ctx, tmp2, H, kv_sz, (size_t) kv_sz * rs_h);
+        stage_lin(L.wkv_ctx, tmp,  H, kv_sz, 0);
+        stage_lin(L.wkv_ctx, tmp2, H, kv_sz, (size_t) kv_sz * rs_h);
 
         if (!get_f32(p + "self_attn.o_proj.weight", tmp, (size_t) H * q_sz)) return cleanup_fail();
-        upload_lin(L.wo, tmp, q_sz, H, 0);
+        stage_lin(L.wo, tmp, q_sz, H, 0);
 
         // Stack gate_proj | up_proj -> w_gate_up
         if (!get_f32(p + "mlp.gate_proj.weight", tmp, (size_t) ds.n_ff * H) ||
             !get_f32(p + "mlp.up_proj.weight", tmp2, (size_t) ds.n_ff * H)) return cleanup_fail();
-        upload_lin(L.w_gate_up, tmp,  H, ds.n_ff, 0);
-        upload_lin(L.w_gate_up, tmp2, H, ds.n_ff, (size_t) ds.n_ff * rs_h);
+        stage_lin(L.w_gate_up, tmp,  H, ds.n_ff, 0);
+        stage_lin(L.w_gate_up, tmp2, H, ds.n_ff, (size_t) ds.n_ff * rs_h);
 
         if (!get_f32(p + "mlp.down_proj.weight", tmp, (size_t) H * ds.n_ff)) return cleanup_fail();
-        upload_lin(L.w_down, tmp, ds.n_ff, H, 0);
+        stage_lin(L.w_down, tmp, ds.n_ff, H, 0);
     }
 
     // Markov head weights
     if (!get_f32("markov_head.dflare_norm.weight", tmp, (size_t) H)) return cleanup_fail();
-    ggml_backend_tensor_set(ds.markov_dflare_norm, tmp.data(), 0, tmp.size() * sizeof(float));
+    stage_bytes(ds.markov_dflare_norm, 0, tmp.data(), tmp.size() * sizeof(float));
 
     if (!get_f32("markov_head.markov_w1.weight", tmp, (size_t) V * R)) return cleanup_fail();
-    {
-        auto w1_16 = f32_to_f16_vec(tmp);
-        ggml_backend_tensor_set(ds.markov_w1, w1_16.data(), 0, w1_16.size() * sizeof(ggml_fp16_t));
-    }
+    stage_lin(ds.markov_w1, tmp, R, V, 0);
 
     if (!get_f32("markov_head.rnn_proj.bias", tmp, (size_t) 3 * R)) return cleanup_fail();
-    ggml_backend_tensor_set(ds.rnn_bias, tmp.data(), 0, tmp.size() * sizeof(float));
+    stage_bytes(ds.rnn_bias, 0, tmp.data(), tmp.size() * sizeof(float));
 
     // Split rnn_proj.weight [3*R, 2*R + 2*H] into step [: 2*R] and ctx [2*R :]
     if (!get_f32("markov_head.rnn_proj.weight", tmp, (size_t) 3 * R * (2 * R + 2 * H))) return cleanup_fail();
@@ -830,9 +926,11 @@ bool load_inkling2_dspark_safetensors(const std::string & path,
             std::memcpy(ctx_w.data()  + (size_t) row * (2 * H), src_row + 2 * R, (size_t) (2 * H) * sizeof(float));
         }
         auto step_w16 = f32_to_f16_vec(step_w);
-        ggml_backend_tensor_set(ds.rnn_proj_step, step_w16.data(), 0, step_w16.size() * sizeof(ggml_fp16_t));
-        upload_lin(ds.rnn_proj_ctx, ctx_w, 2 * H, 3 * R, 0);
+        stage_bytes(ds.rnn_proj_step, 0, step_w16.data(), step_w16.size() * sizeof(ggml_fp16_t));
+        stage_lin(ds.rnn_proj_ctx, ctx_w, 2 * H, 3 * R, 0);
     }
+
+    if (!flush_dspark()) return cleanup_fail();
 
     // Pre-fold lm_head @ hidden_out.weight and lm_head @ hidden_out.bias on GPU (<5 ms!)
     std::vector<float> ho_w, ho_b;
@@ -865,17 +963,21 @@ bool load_inkling2_dspark_safetensors(const std::string & path,
             ggml_gallocr_free(ga);
             ggml_free(fctx);
             error = "inkling2_dspark: failed to allocate GPU fold graph";
-            return false;
+            return cleanup_fail();
         }
         ggml_backend_tensor_set(t_wt, ho_wt.data(), 0, ho_wt.size() * sizeof(float));
         ggml_backend_tensor_set(t_b,  ho_b.data(),  0, ho_b.size()  * sizeof(float));
-        ggml_backend_graph_compute(backend, gf);
+        const ggml_status fold_status = ggml_backend_graph_compute(backend, gf);
         ggml_backend_synchronize(backend);
         ggml_gallocr_free(ga);
         ggml_free(fctx);
+        if (fold_status != GGML_STATUS_SUCCESS) {
+            error = "inkling2_dspark: GPU fold graph compute failed";
+            return cleanup_fail();
+        }
     }
 
-    // Quantize a fast Q4_0 draft-only LM-head copy on GPU/CPU (2x faster DSpark base_logits;
+    // Quantize a fast Q4_0 draft-only LM-head copy on CPU (2x faster DSpark base_logits;
     // target verification still uses exact Q8_0 weights.output!)
     if (ds.lm_head_q4 && weights.output) {
         const size_t q8_row = ggml_row_size(GGML_TYPE_Q8_0, H);
@@ -884,13 +986,22 @@ bool load_inkling2_dspark_safetensors(const std::string & path,
         ggml_backend_tensor_get(weights.output, src_q8.data(), 0, src_q8.size());
         std::vector<uint8_t> dst_q4((size_t) V * q4_row);
         const auto * traits_q8 = ggml_get_type_traits(GGML_TYPE_Q8_0);
-        #pragma omp parallel for schedule(static)
-        for (int v = 0; v < V; ++v) {
-            float row_f32[4096];
-            traits_q8->to_float(src_q8.data() + (size_t) v * q8_row, row_f32, H);
-            ggml_quantize_chunk(GGML_TYPE_Q4_0, row_f32, dst_q4.data() + (size_t) v * q4_row, 0, 1, H, nullptr);
+        parallel_chunks((size_t) V, 256, [&](size_t v0, size_t v1) {
+            std::vector<float> row_f32((size_t) H);
+            for (size_t v = v0; v < v1; ++v) {
+                traits_q8->to_float(src_q8.data() + v * q8_row, row_f32.data(), H);
+                ggml_quantize_chunk(GGML_TYPE_Q4_0, row_f32.data(),
+                                    dst_q4.data() + v * q4_row, 0, 1, H, nullptr);
+            }
+        });
+        std::vector<UploadPiece> q4_pieces;
+        append_upload_pieces(q4_pieces, ds.lm_head_q4, dst_q4.data(), dst_q4.size());
+        bool q4_ok = true;
+        upload_pieces(q4_pieces, 0, &q4_ok);
+        if (!q4_ok) {
+            error = "inkling2_dspark: GPU upload of lm_head_q4 failed";
+            return cleanup_fail();
         }
-        ggml_backend_tensor_set(ds.lm_head_q4, dst_q4.data(), 0, dst_q4.size());
     }
 
     ds.loaded = true;
