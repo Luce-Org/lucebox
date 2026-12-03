@@ -148,10 +148,10 @@ PagedKvStatus PagedKvPool::reserve_capacity(
 
     SequenceState & sequence = sequences_[handle.slot];
     const uint32_t target_blocks = blocks_for_tokens(token_capacity);
-    const uint64_t resident_blocks =
-        (uint64_t)sequence.block_table.size() - sequence.evicted_block_count;
+    // Count logical blocks already indexed (including evicted chunks) so sparse
+    // KVFlash sequences reserve only future growth above current cur_pos.
     const uint64_t owned_blocks =
-        resident_blocks +
+        (uint64_t)sequence.block_table.size() +
         sequence.retry_blocks.size() +
         sequence.reserved_blocks.size();
     if (target_blocks <= owned_blocks) return PagedKvStatus::Ok;
@@ -608,10 +608,12 @@ PagedKvStatus PagedKvPool::truncate_logical_blocks(
     SequenceState & sequence = sequences_[handle.slot];
     if (new_tokens > sequence.kv_seq_len) return PagedKvStatus::InvalidArgument;
     const uint32_t keep_blocks = blocks_for_tokens(new_tokens);
-    if (new_tokens % block_size_ != 0 && keep_blocks > 0 &&
-        sequence.block_table[keep_blocks - 1] < physical_block_count_ &&
-        is_block_shared(sequence.block_table[keep_blocks - 1])) {
-        return PagedKvStatus::InvalidArgument;
+    if (new_tokens % block_size_ != 0 && keep_blocks > 0) {
+        const uint32_t tail_block = sequence.block_table[keep_blocks - 1];
+        if (tail_block == kEvictedBlock ||
+            (tail_block < physical_block_count_ && is_block_shared(tail_block))) {
+            return PagedKvStatus::InvalidArgument;
+        }
     }
     while (sequence.block_table.size() > keep_blocks) {
         const uint32_t block = sequence.block_table.back();

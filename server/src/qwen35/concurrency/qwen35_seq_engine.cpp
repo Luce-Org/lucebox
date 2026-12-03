@@ -3318,6 +3318,20 @@ SeqEngine::StepResult Qwen35SeqEngine::step(const StepPlan & plan) {
     // A failure before the compute (staging, graph build or alloc OOM) undoes
     // the appends, so the scheduler can shed prefills and keep the decoders.
     // Once KVFlash residency mutates (evictions/recalls), state_clean is false.
+    // Declared before staged_rollback so staged_rollback rewinds slots_/pool_
+    // first and kvflash_rollback then truncates KvSlotResidency chunks to match.
+    struct KvFlashStagedGuard {
+        KvSlotResidency * kvf;
+        std::vector<std::pair<int, int>> entries;
+        void record(int slot, int pos0) { if (kvf) entries.emplace_back(slot, pos0); }
+        void commit() { entries.clear(); }
+        ~KvFlashStagedGuard() {
+            if (!kvf) return;
+            for (auto it = entries.rbegin(); it != entries.rend(); ++it) {
+                (void)kvf->truncate(it->first, it->second);
+            }
+        }
+    } kvflash_rollback{kvflash_.get(), {}};
     SeqSlotManager::StagedAppends staged_rollback(slots_, inputs.size(), plan.prefills.size());
     bool kvflash_mutated = false;
 
@@ -3376,6 +3390,7 @@ SeqEngine::StepResult Qwen35SeqEngine::step(const StepPlan & plan) {
             continue;
         }
         staged_rollback.decode(in.slot);
+        kvflash_rollback.record(in.slot, app.position);
         compact_row = (int)live_tokens_.size();
         live_tokens_.push_back(in.token);
         live_positions_.push_back(app.position);
@@ -3435,6 +3450,7 @@ SeqEngine::StepResult Qwen35SeqEngine::step(const StepPlan & plan) {
             return fail_step("selected prefill work made no progress");
         }
         staged_rollback.prefill(slice.slot, prefill.chunk);
+        kvflash_rollback.record(slice.slot, prefill.kv_pos);
         if (prefill.tr_pushed) tr_pushed_slots.push_back(slice.slot);
         staged_rows += prefill.chunk;
         prefills.push_back(std::move(prefill));
@@ -3798,6 +3814,7 @@ SeqEngine::StepResult Qwen35SeqEngine::step(const StepPlan & plan) {
         seq_lens_.data(), 0, sizeof(int32_t) * seq_lens_.size());
 
     staged_rollback.commit();
+    kvflash_rollback.commit();
     tr_pushed_slots.clear();
     ggml_status st = GGML_STATUS_FAILED;
     {

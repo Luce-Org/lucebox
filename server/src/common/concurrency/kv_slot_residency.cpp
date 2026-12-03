@@ -775,9 +775,10 @@ void KvSlotResidency::build_restore_resident_mask(
         out_chunk_mask[(size_t)c] = 1;
         ++chosen;
     };
-    // Always keep chunk 0 + pinned preamble + last chunk (may be partial tail)
-    for (int c = 0; c < n_pin; ++c) pick(c);
+    // Always keep chunk 0 + last chunk (may be partial tail) + pinned preamble
+    pick(0);
     pick(n_chunks - 1);
+    for (int c = 1; c < n_pin; ++c) pick(c);
     // Keep newest previously-resident chunks up to budget_chunks_
     for (int c = n_chunks - 2; c >= n_pin && chosen < budget_chunks_; --c) {
         if (c < (int)snap.resident.size() && snap.resident[(size_t)c]) pick(c);

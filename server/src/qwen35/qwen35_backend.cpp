@@ -658,8 +658,9 @@ bool Qwen35Backend::init() {
                 kvflash_pool_requested(kv_env) && !kvflash_fixed_pool_requested(kv_env);
             const int min_kvf = KvFlashPager::min_pool_tokens(KvFlashConfig{});
             const int64_t min_seq_tokens = kvflash_active()
-                ? (int64_t)paged_token_capacity(
-                      kvflash_is_auto ? min_kvf : kvflash_tokens_)
+                ? (kvflash_is_auto
+                    ? (int64_t)n_slots * paged_token_capacity(min_kvf)
+                    : (int64_t)paged_token_capacity(kvflash_tokens_))
                 : one_context;
             if (pool_tokens < min_seq_tokens) {
                 set_last_error(
@@ -3670,25 +3671,19 @@ Qwen35Backend::KvflashRecallSetup Qwen35Backend::kvflash_recall_setup(const std:
                              kvflash_prefill_reselect_,
                              gate.skip == Skip::NoSealedChunk ? "no sealed chunk before R" : "pool too small for the recall plan");
             } else if (kvflash_prefill_reselect_ == 5) {
-                if (!kvf_ids.empty() && kvflash_load_drafter()) {
-                    const auto t_m5 = std::chrono::steady_clock::now();
-                    KvFlashPFlash2Scorer::Roles roles{
-                        w_.im_start_id, w_.user_id, w_.newline_id, w_.im_end_id,
-                        w_.tool_response_id, w_.assistant_id, w_.system_id};
-                    KvFlashPFlash2Scorer scorer(&drafter_ctx_, roles);
-                    std::vector<float> m5_scores;
-                    if (scorer.score_chunks(kvf_ids, ctk, m5_scores)) {
-                        kvflash_scores_ = std::move(m5_scores);
-                        s.m5_r = p4.r;
-                        s.m5_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_m5).count();
-                        s.apply_note = "; pflash-v3-rerank";
-                        std::fprintf(stderr, "[kvflash] prefill reselect mode=5: R5=%d (end %d, %d segs, %.1f ms%s)\n",
-                                     s.m5_r, end_abs, scorer.last_segments(), s.m5_ms, s.apply_note);
-                    } else {
-                        std::fprintf(stderr, "[kvflash] prefill reselect mode=5: pflash2 scoring failed (LRU)\n");
-                    }
+                std::vector<float> m5_scores;
+                double m5_ms = 0.0;
+                int m5_segs = 0;
+                if (!kvf_ids.empty() &&
+                    kvflash_score_pflash2(kvf_ids, ctk, m5_scores, m5_ms, m5_segs)) {
+                    kvflash_scores_ = std::move(m5_scores);
+                    s.m5_r = p4.r;
+                    s.m5_ms = m5_ms;
+                    s.apply_note = "; pflash-v3-rerank";
+                    std::fprintf(stderr, "[kvflash] prefill reselect mode=5: R5=%d (end %d, %d segs, %.1f ms%s)\n",
+                                 s.m5_r, end_abs, m5_segs, s.m5_ms, s.apply_note);
                 } else {
-                    std::fprintf(stderr, "[kvflash] prefill reselect mode=5: drafter or prompt ids unavailable (LRU)\n");
+                    std::fprintf(stderr, "[kvflash] prefill reselect mode=5: drafter scoring unavailable or failed (LRU)\n");
                 }
             } else {
                 // A turn under the same human question runs once: from the last exact scores when they cover every

@@ -962,6 +962,7 @@ SeqEngine::StepResult Qwen4ExpSeqEngine::step(const StepPlan & plan) {
             // Isolate solo prefill failures to this slot instead of failing
             // already-computed decode slots or peer prefills.
             slots_.rollback_prefill(id, pending.count);
+            segment.cache->cur_pos = segment.pos0;
             pending.failed = true;
             pending.error = !ok
                 ? "qwen4exp solo prefill forward failed"

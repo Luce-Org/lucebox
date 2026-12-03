@@ -2079,6 +2079,11 @@ static int load_model(ModelOptions & model, LoadedModel & loaded, bool multi_mod
             backend_placement.remote_draft,
             sconfig.pflash);
     sconfig.pflash_drafter_gpu = pflash_placement.drafter_gpu;
+    if (!pflash_placement.remote_drafter && pflash_placement.drafter_gpu >= 0 &&
+        !sconfig.pflash_drafter_path.empty()) {
+        const std::string gpu_s = std::to_string(pflash_placement.drafter_gpu);
+        set_environment_variable("LUCE_KVFLASH_DRAFTER_GPU", gpu_s.c_str(), /*overwrite=*/false);
+    }
     {
         const std::vector<int> target_gpus = backend_placement.target.is_multi_device()
             ? backend_placement.target.layer_split_gpus
