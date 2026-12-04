@@ -59,7 +59,7 @@ bool create_qwen4exp_cache(ggml_backend_t backend, const Qwen4ExpWeights & w,
                            int max_ctx, Qwen4ExpCache & out, bool mtp, int mtp_draft,
                            const Qwen4ExpSlotStates * slot_states, int state_slot, int remote_layers,
                            int kvflash_pool, ggml_backend_buffer_t reuse_remote_buf, int recall_queries) {
-    const Qwen4ExpCudaScope profile(w.gfx1151);
+    const Qwen4ExpCudaScope profile(w.graph_fusions());
     // The QSA cell-id kernel is exact for positions below 2^24.
     if (max_ctx <= 0 || max_ctx >= (1 << 24)) {
         std::fprintf(stderr, "[qwen4exp] cache: context %d out of range (1..%d)\n",

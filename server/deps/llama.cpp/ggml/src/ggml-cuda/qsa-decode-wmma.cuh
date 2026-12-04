@@ -18,7 +18,7 @@ typedef qd_half16 qd_frag;
 static __global__ __launch_bounds__(256) void qsa_decode_wmma_partial(
         const char * q, const char * k, const char * v, const char * mask, const char * ids,
         size_t q1, size_t q2, size_t k1, size_t k2, size_t v1, size_t v2, size_t m1, size_t i1,
-        int nk, int ns, int nh, int splits, float scale, float * partial) {
+        int nk, int ns, int nh, int gqa, int splits, float scale, float * partial) {
     const int lane = threadIdx.x & 31, w = threadIdx.x >> 5, r = lane & 15, hi = lane >> 4;
     const int kvh = blockIdx.x, query = blockIdx.y, split = blockIdx.z;
     const int * ir = (const int *) (ids + query*i1);
@@ -33,7 +33,7 @@ static __global__ __launch_bounds__(256) void qsa_decode_wmma_partial(
     const _Float16 hs = (_Float16) scale;
     for (int j = lane; j < 16*32; j += 32) {
         const int head = j/32, d = j%32;
-        const float value = head < 12 ? *(const float *) (q + query*q1 + (kvh*12+head)*q2 + (w*32+d)*4) : 0.0f;
+        const float value = head < gqa ? *(const float *) (q + query*q1 + (kvh*gqa+head)*q2 + (w*32+d)*4) : 0.0f;
         shared.query_stage[w][head][d] = __builtin_bit_cast(uint16_t, (_Float16)value*hs);
     }
     __syncthreads();
@@ -148,8 +148,8 @@ static __global__ __launch_bounds__(256) void qsa_decode_wmma_partial(
         }
         __syncthreads();
     }
-    if (r < 12) {
-        float * dst = partial + ((query*nh+kvh*12+r)*splits+split)*258;
+    if (r < gqa) {
+        float * dst = partial + ((query*nh+kvh*gqa+r)*splits+split)*258;
 #pragma unroll
         for (int t = 0; t < 2; ++t)
 #pragma unroll

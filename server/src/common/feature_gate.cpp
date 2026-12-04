@@ -98,6 +98,9 @@ std::string check_feature_compatibility(
                    "other than the target's";
         }
     }
+    if (args.ple_path.has_value() && arch != "qwen4exp") {
+        return "--ple is only supported for qwen4exp models";
+    }
 
     // ── PFlash enablement × drafter model
     if (admission.pflash_enabled &&

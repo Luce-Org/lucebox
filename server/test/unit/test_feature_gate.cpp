@@ -920,6 +920,15 @@ void test_inkling2_hip_only_and_verify_width() {
     }
 }
 
+void test_feature_gate_ple_requires_qwen4exp() {
+    BackendArgs args;
+    args.model_path = "/nonexistent/model.gguf";
+    args.ple_path = "/nonexistent/engram-Q8_0.gguf_file";
+    CHECK(gate_result(args, "qwen4exp", PlacementBackend::Hip).empty());
+    CHECK(!gate_result(args, "qwen35", PlacementBackend::Hip).empty());
+    CHECK(!gate_result(args, "deepseek41", PlacementBackend::Hip).empty());
+}
+
 };
 }  // namespace
 
@@ -953,4 +962,5 @@ TEST_CASE(FeatureGateFixture, feature_gate_suite) {
     test_deepseek41_paged_unqualified_switches();
     test_feature_gate_kvflash_requires_reading_arch();
     test_inkling2_hip_only_and_verify_width();
+    test_feature_gate_ple_requires_qwen4exp();
 }

@@ -38,22 +38,28 @@ struct Qwen4ExpCudaScope {
 struct Qwen4ExpLayer {
     // Hyper-connections (hc_count streams). Norm is [n_embd] reshaped to
     // [n_embd, hc]; down/up are the low-rank [hc_dim, hc_lr] / [hc_lr, hc_dim]
-    // mixers; inject is [hc_dim, hc].
-    ggml_tensor * hc_attn_norm   = nullptr;
-    ggml_tensor * hc_attn_down   = nullptr;
-    ggml_tensor * hc_attn_up     = nullptr;
-    ggml_tensor * hc_attn_inject = nullptr;
-    ggml_tensor * hc_ffn_norm    = nullptr;
-    ggml_tensor * hc_ffn_down    = nullptr;
-    ggml_tensor * hc_ffn_up      = nullptr;
-    ggml_tensor * hc_ffn_inject  = nullptr;
+    // mixers; inject is [hc_dim, hc]. Newer GGUFs merge down|inject into one
+    // [hc_dim, hc_lr + hc] tensor, from which down and inject are zero-copy views.
+    ggml_tensor * hc_attn_norm        = nullptr;
+    ggml_tensor * hc_attn_down        = nullptr;
+    ggml_tensor * hc_attn_up          = nullptr;
+    ggml_tensor * hc_attn_inject      = nullptr;
+    ggml_tensor * hc_attn_down_inject = nullptr;
+    ggml_tensor * hc_ffn_norm         = nullptr;
+    ggml_tensor * hc_ffn_down         = nullptr;
+    ggml_tensor * hc_ffn_up           = nullptr;
+    ggml_tensor * hc_ffn_inject       = nullptr;
+    ggml_tensor * hc_ffn_down_inject  = nullptr;
 
-    // Linear attention (gated delta net), 36 layers.
+    // Linear attention (gated delta net). Newer GGUFs merge qkv|gate and beta|alpha;
+    // attn_qkv/attn_gate and ssm_beta/ssm_alpha are zero-copy views over them.
     ggml_tensor * attn_qkv       = nullptr;  // fused q|k|v projection
     ggml_tensor * attn_gate      = nullptr;  // the output gate ("z") projection
+    ggml_tensor * attn_qkv_gate  = nullptr;  // merged [qkv | gate] when present
     ggml_tensor * ssm_conv1d     = nullptr;  // depthwise causal conv
     ggml_tensor * ssm_alpha      = nullptr;  // per-token alpha input projection
     ggml_tensor * ssm_beta       = nullptr;  // per-token beta input projection
+    ggml_tensor * ssm_beta_alpha = nullptr;  // merged [beta | alpha] when present
     ggml_tensor * ssm_alpha_beta = nullptr;  // [n_embd, 2*H_v] f32 view over alpha|beta (adjacent): one step matmul
     ggml_tensor * ssm_a          = nullptr;  // per-head -A parameter
     ggml_tensor * ssm_dt_bias    = nullptr;  // alpha bias
@@ -84,11 +90,15 @@ struct Qwen4ExpLayer {
     ggml_tensor * ple_norm_query = nullptr;
 
     // MoE FFN (all 48 layers).
-    ggml_tensor * ffn_gate_inp        = nullptr;  // router
-    ggml_tensor * ffn_gate_exps       = nullptr;
-    ggml_tensor * ffn_up_exps         = nullptr;
-    ggml_tensor * ffn_down_exps       = nullptr;
-    ggml_tensor * ffn_gate_inp_shexp  = nullptr;  // shared-expert scalar gate
+    ggml_tensor * ffn_gate_inp          = nullptr;  // router
+    ggml_tensor * ffn_gate_exps         = nullptr;
+    ggml_tensor * ffn_up_exps           = nullptr;
+    ggml_tensor * ffn_down_exps         = nullptr;
+    // Parallel dual-GPU replica split: copy of routed experts on expert_backend (null when off).
+    ggml_tensor * ffn_gate_exps_replica = nullptr;
+    ggml_tensor * ffn_up_exps_replica   = nullptr;
+    ggml_tensor * ffn_down_exps_replica = nullptr;
+    ggml_tensor * ffn_gate_inp_shexp    = nullptr;  // shared-expert scalar gate
     ggml_tensor * ffn_gate_shexp      = nullptr;
     ggml_tensor * ffn_up_shexp        = nullptr;
     ggml_tensor * ffn_down_shexp      = nullptr;
@@ -149,12 +159,14 @@ private:
 struct Qwen4ExpWeights {
     bool gfx1151 = false;  // Cache profile support at load, before any allocation.
     bool qsa = false;      // The QSA kernels run on the target device (gfx1151, RDNA4).
+    // Any supported HIP device (gfx1151 or RDNA4) takes the device-agnostic qwen4exp graph fusions;
+    // gfx1151-only kernels (WMMA, MMB, UMA) separately gate on ggml_cuda_qwen4exp_enabled().
+    bool graph_fusions() const { return gfx1151 || qsa || expert_gfx1151; }
     ggml_context *        ctx     = nullptr;  // shard 1 tensor descriptors
     // Descriptor contexts of shards 2..N (split GGUFs); `ctx` covers shard 1.
     std::vector<ggml_context *> extra_meta_ctxs;
     ggml_backend_buffer_t buf     = nullptr;
-    // Split mode: the routed expert stacks live on a second device (set by the
-    // caller before loading, not owned); everything else stays on `backend`.
+    // Split mode: routed expert stacks live on expert_backend (caller sets it before loading; not owned).
     ggml_backend_t        expert_backend = nullptr;
     ggml_backend_buffer_t expert_buf     = nullptr;
     // An integrated expert device whose carve cannot hold every stack (qwen4exp_carve.h): the stacks past the carve,
@@ -179,6 +191,14 @@ struct Qwen4ExpWeights {
     // Split mode, on the expert device: the LM head's last rows (`output`'s rows from output->ne[1] - ne[1] on), whose
     // logits that device computes beside the target's (qwen4exp_graph.cpp, build_lm_head; null: the target's all).
     ggml_tensor *              output_tail = nullptr;
+    // Parallel dual-GPU replica split (LuceLoop-style): when the whole model fits on GPU 0 and
+    // expert_backend is set, GPU 0 keeps 100% of weights for zero-hop T=1..2 decode/prefill
+    // while expert_backend holds a full replica of routed experts so T>=3 (MTP verify & batched)
+    // runs ~replica_split_pct% on GPU 0 and ~(100-replica_split_pct)% on GPU 1 concurrently.
+    bool                       replica_split     = false;
+    int                        replica_split_pct = 68;
+    ggml_context *             replica_ctx       = nullptr;
+    ggml_tensor *              split_hot_lut     = nullptr;
     Qwen4ExpDerived            derived;   // owns the LUTs, ahead_*, output_tail, qsa_ones, ssm_gate_ba and their views
 
     CpuEmbedder           embedder;
@@ -279,7 +299,8 @@ bool load_qwen4exp_gguf(const std::string & path,
                         ggml_backend_t backend,
                         Qwen4ExpWeights & out,
                         const std::string & mtp_override = "",
-                        int mtp_vocab = QWEN4EXP_MTP_VOCAB); // empty = discovery, "0" = off
+                        int mtp_vocab = QWEN4EXP_MTP_VOCAB,    // empty = discovery/embedded, "0" = off
+                        const std::string & ple_override = ""); // empty = shard discovery
 
 // Discover an MTP sidecar in the Unsloth
 // layout <repo>/<quant>/<model>.gguf -> <repo>/MTP/mtp-*.gguf is searched. Empty when there is none.

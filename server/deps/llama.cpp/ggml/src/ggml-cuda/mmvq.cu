@@ -4448,6 +4448,41 @@ static void mul_mat_vec_q_switch_ncols_dst(
             return;
         }
     }
+    if constexpr (type == GGML_TYPE_Q6_K) {
+        if (width_invariant && !has_fusion && ncols_dst >= 2 && ncols_dst <= MMVQ_INVARIANT_MAX_BATCH_SIZE) {
+#define GGML_MMVQ_Q6K_INVARIANT_LAUNCH(NC) \
+            case NC: { \
+                std::pair<dim3, dim3> dims = calc_launch_params<type>( \
+                    NC, nrows_x, nchannels_dst, nsamples_dst, warp_size, table_id, false, true, 1, 0); \
+                mul_mat_vec_q_switch_fusion<type, NC, false, 0, false, false, false, false, true, 1, 1, 1, 0>( \
+                    vx, vy, ids, fusion, dst, ncols_x, nchannels_y_fd, \
+                    stride_row_x, stride_col_y, stride_col_dst, \
+                    channel_ratio_fd, stride_channel_x, stride_channel_y, stride_channel_dst, \
+                    sample_ratio_fd, stride_sample_x, stride_sample_y, stride_sample_dst, \
+                    dims.first, dims.second, 0, ids_stride, stream); \
+            } break
+            switch (ncols_dst) {
+                GGML_MMVQ_Q6K_INVARIANT_LAUNCH(2);
+                GGML_MMVQ_Q6K_INVARIANT_LAUNCH(3);
+                GGML_MMVQ_Q6K_INVARIANT_LAUNCH(4);
+                GGML_MMVQ_Q6K_INVARIANT_LAUNCH(5);
+                GGML_MMVQ_Q6K_INVARIANT_LAUNCH(6);
+                GGML_MMVQ_Q6K_INVARIANT_LAUNCH(7);
+                GGML_MMVQ_Q6K_INVARIANT_LAUNCH(8);
+                GGML_MMVQ_Q6K_INVARIANT_LAUNCH(9);
+                GGML_MMVQ_Q6K_INVARIANT_LAUNCH(10);
+                GGML_MMVQ_Q6K_INVARIANT_LAUNCH(11);
+                GGML_MMVQ_Q6K_INVARIANT_LAUNCH(12);
+                GGML_MMVQ_Q6K_INVARIANT_LAUNCH(13);
+                GGML_MMVQ_Q6K_INVARIANT_LAUNCH(14);
+                GGML_MMVQ_Q6K_INVARIANT_LAUNCH(15);
+                GGML_MMVQ_Q6K_INVARIANT_LAUNCH(16);
+                default: GGML_ABORT("unreachable Q6_K batch-invariant width");
+            }
+#undef GGML_MMVQ_Q6K_INVARIANT_LAUNCH
+            return;
+        }
+    }
 
     if ((use_tokenwise_mm || width_invariant) && !has_ids && ncols_dst > 1 && nsamples_dst == 1) {
         constexpr int c_ncols_dst = 1;

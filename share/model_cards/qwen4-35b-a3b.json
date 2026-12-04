@@ -1,0 +1,52 @@
+{
+  "name": "Qwen4-35B-A3B",
+  "source": "https://huggingface.co/Qwen/Qwen4-35B-A3B",
+  "verified_at": "2026-12-04",
+  "max_tokens": 32768,
+  "complex_problem_max_tokens": 81920,
+  "hard_limit_reply_budget": 8192,
+  "thinking_terminator_hint": "\n\nConsidering the limited time by the user, I have to give the solution based on the thinking directly now.</think>",
+  "chat_codec": "qwen4",
+  "sampling": {
+    "temperature": 1.0,
+    "top_p": 0.95,
+    "top_k": 20,
+    "min_p": 0.0,
+    "presence_penalty": 0.0,
+    "repetition_penalty": 1.0
+  },
+  "sampling_no_thinking": {
+    "temperature": 0.7,
+    "top_p": 0.80,
+    "top_k": 20,
+    "min_p": 0.0,
+    "presence_penalty": 1.5,
+    "repetition_penalty": 1.0
+  },
+  "default_profile": [
+    "qwen4-35b-r9700-strix",
+    "qwen4-35b-r9700"
+  ],
+  "profiles": {
+    "qwen4-35b-r9700-strix": {
+      "summary": "Qwen4-35B-A3B UD-Q4_K_XL on a Lucebox (R9700 gfx1201 + Strix Halo gfx1151): LuceLoop-style parallel dual-GPU split with zero-hop R9700 T=1..2 decode/prefill and concurrent 68/32 MoE verify + 80/20 Q6_K LM-head split on Strix Halo",
+      "gpus": ["gfx1201", "gfx1151"],
+      "min_gpu_memory_gib": [30, 32],
+      "flags": {
+        "--target-device": "hip:0",
+        "--expert-device": "hip:1",
+        "--max-ctx": "auto"
+      }
+    },
+    "qwen4-35b-r9700": {
+      "summary": "Qwen4-35B-A3B UD-Q4_K_XL on a single R9700 (gfx1201) with embedded MTP and lazy engram streaming from disk/page cache (leaves Strix Halo free)",
+      "gpus": ["gfx1201"],
+      "min_gpu_memory_gib": [30],
+      "flags": {
+        "--target-device": "hip:0",
+        "--max-ctx": "auto"
+      }
+    }
+  },
+  "notes": "Thinking and non-thinking sampling from Qwen/Qwen4-35B-A3B model card. Supports reasoning_effort xhigh / high (default) / low / off with compact <think>...</think> tags and <|im_start|>tool turns. Unsloth GGUFs report general.name 'Qwen4-35B-A3B'."
+}

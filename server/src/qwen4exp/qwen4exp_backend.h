@@ -31,6 +31,7 @@ struct Qwen4ExpChunkPlan;
 struct Qwen4ExpBackendConfig {
     std::string     model_path;
     std::optional<std::string> draft_path; // MTP sidecar; absent = auto-discover
+    std::optional<std::string> ple_path;   // standalone PLE (engram) table GGUF; absent = from model shards
     int             verify_width = 0;     // 0 = adaptive, 1 = off, 2..8 = fixed
     DevicePlacement device;
     // Split mode: routed experts on this device; dense work, KV and the hot

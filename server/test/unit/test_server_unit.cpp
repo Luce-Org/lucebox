@@ -10995,6 +10995,53 @@ TEST_CASE(ServerUnitFixture, test_chat_golden_qwen38_round_trip) {
         TEST_ASSERT_MSG(got == expected, "qwen3.5 " + name + "=" + value + " -> " + got);
     }
     TEST_ASSERT(calls.tool_calls[0].id.rfind("call_", 0) == 0 && calls.tool_calls[0].id != calls.tool_calls[1].id);
+
+    // Qwen4 codec: compact <think>...</think>, <|im_start|>tool turns, effort high/low/xhigh/off,
+    // and parallel tool calls concatenated without an intervening newline.
+    const auto qwen4 = make_chat_codec("qwen4");
+    TEST_ASSERT(qwen4 && qwen4->id() == "qwen4/1");
+    TEST_ASSERT(qwen4->default_effort() == "high");
+    TEST_ASSERT(qwen4->effort_tiers() == std::vector<std::string>({"low", "high", "xhigh"}));
+    {
+        std::vector<ChatMessage> msgs;
+        ChatMessage u; u.role = "user"; u.content = "Check /a.";
+        ChatMessage a; a.role = "assistant"; a.reasoning_content = "Need to read."; a.content = "Reading.";
+        a.tool_calls.push_back({"call_1", "read", json::parse(R"({"path":"/a"})")});
+        ChatMessage tr; tr.role = "tool"; tr.content = "ok";
+        msgs.push_back(u); msgs.push_back(a); msgs.push_back(tr);
+        const nlohmann::ordered_json ordered_tools = nlohmann::ordered_json::parse(tools.dump());
+        ChatCodecInput in;
+        in.messages = &msgs;
+        in.tools = &ordered_tools;
+        in.enable_thinking = true;
+        in.add_generation_prompt = true;
+        RenderedPrompt rendered;
+        std::string err;
+        TEST_ASSERT_MSG(qwen4->render(in, rendered, err), err);
+        const std::string text = rendered.text();
+        TEST_ASSERT(text.find("<|im_start|>system\nReasoning effort is set to high.\n\n# Tools\n") == 0);
+        TEST_ASSERT(text.find("<|im_start|>assistant\n<think>Need to read.</think>Reading.<tool_call>\n<function=read>\n<parameter=path>\n/a\n</parameter>\n</function>\n</tool_call><|im_end|>\n") != std::string::npos);
+        TEST_ASSERT(text.find("<|im_start|>tool\nok\n<|im_end|>\n") != std::string::npos);
+        TEST_ASSERT(text.size() >= 29 && text.compare(text.size() - 29, 29, "<|im_start|>assistant\n<think>") == 0);
+
+        in.enable_thinking = false;
+        TEST_ASSERT_MSG(qwen4->render(in, rendered, err), err);
+        const std::string off_text = rendered.text();
+        TEST_ASSERT(off_text.find("<|im_start|>system\nReasoning effort is set to off.") == 0);
+        TEST_ASSERT(off_text.size() >= 37 && off_text.compare(off_text.size() - 37, 37, "<|im_start|>assistant\n<think></think>") == 0);
+
+        ChatMessage parsed;
+        TEST_ASSERT(qwen4->parse_turn(
+            "<think>I'm\nthinking</think>Let me check."
+            "<tool_call>\n<function=read>\n<parameter=path>\n/a\n</parameter>\n</function>\n</tool_call>"
+            "<tool_call>\n<function=read>\n<parameter=path>\n/b\n</parameter>\n</function>\n</tool_call>",
+            tools, parsed));
+        TEST_ASSERT(parsed.reasoning_content == "I'm\nthinking");
+        TEST_ASSERT(parsed.content == "Let me check.");
+        TEST_ASSERT(parsed.tool_calls.size() == 2);
+        TEST_ASSERT(parsed.tool_calls[0].arguments.dump() == R"({"path":"/a"})");
+        TEST_ASSERT(parsed.tool_calls[1].arguments.dump() == R"({"path":"/b"})");
+    }
 }
 
 // DeepSeek V4 / V4.1 against DeepSeek's encoder (encoding/encoding_dsv4.py, encoding.py): the

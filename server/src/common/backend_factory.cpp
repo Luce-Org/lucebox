@@ -284,6 +284,7 @@ std::unique_ptr<ModelBackend> construct_backend(
         Qwen4ExpBackendConfig cfg;
         cfg.model_path = model.path;
         cfg.draft_path = speculation.draft_path;
+        cfg.ple_path = model.ple_path;
         cfg.verify_width = speculation.verify_width;
         cfg.device = placement.target;
         cfg.expert_device = placement.expert;
