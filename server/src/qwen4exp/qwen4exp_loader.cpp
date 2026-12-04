@@ -243,6 +243,13 @@ bool alloc_expert_buffers(Qwen4ExpWeights & out, const std::vector<Qwen4ExpExper
 Qwen4ExpPleReader::~Qwen4ExpPleReader() { close(); }
 
 void Qwen4ExpPleReader::close() {
+#if !defined(_WIN32)
+    if (mapped_ && mapped_size_ > 0) {
+        ::munmap(mapped_, mapped_size_);
+    }
+    mapped_ = nullptr;
+    mapped_size_ = 0;
+#endif
     if (fd_ >= 0) {
 #if defined(_WIN32)
         _close(fd_);
@@ -332,6 +339,24 @@ bool Qwen4ExpPleReader::open(const std::string & path, const char * tensor_name,
         if (meta_ctx) ggml_free(meta_ctx);
         return false;
     }
+    const char * mmap_env = std::getenv("LUCE_Q4_PLE_MMAP");
+    const bool use_mmap = (mmap_env == nullptr || std::atoi(mmap_env) != 0);
+    if (use_mmap) {
+        struct stat st{};
+        if (::fstat(fd_, &st) == 0 && st.st_size > 0 && static_cast<size_t>(st.st_size) >= base_ + expected) {
+            void * p = ::mmap(nullptr, static_cast<size_t>(st.st_size), PROT_READ, MAP_SHARED, fd_, 0);
+            if (p != MAP_FAILED) {
+                mapped_ = p;
+                mapped_size_ = static_cast<size_t>(st.st_size);
+                const char * pref_env = std::getenv("LUCE_Q4_PLE_PREFAULT");
+                const bool prefault = (pref_env != nullptr && std::atoi(pref_env) != 0);
+                ::madvise(static_cast<uint8_t *>(mapped_) + base_, expected,
+                          prefault ? MADV_WILLNEED : MADV_RANDOM);
+                std::fprintf(stderr, "[qwen4exp] PLE engram table mapped (%.2f GiB, zero-syscall%s)\n",
+                             expected / 1073741824.0, prefault ? ", MADV_WILLNEED" : "");
+            }
+        }
+    }
 #endif
 
     gguf_free(gctx);
@@ -341,6 +366,37 @@ bool Qwen4ExpPleReader::open(const std::string & path, const char * tensor_name,
 
 bool Qwen4ExpPleReader::gather(const int32_t * rows, int64_t n, float * dst) const {
     if (fd_ < 0 || to_float_ == nullptr || n <= 0) return false;
+
+#if !defined(_WIN32)
+    if (mapped_ != nullptr) {
+        const uint8_t * base_ptr = static_cast<const uint8_t *>(mapped_) + base_;
+        for (int64_t i = 0; i < n; ++i) {
+            if (rows[i] < 0 || static_cast<int64_t>(rows[i]) >= n_rows_) return false;
+        }
+        if (n_threads_ == 1 || n <= 256) {
+            for (int64_t i = 0; i < n; ++i) {
+                const uint8_t * src = base_ptr + static_cast<size_t>(rows[i]) * row_size_;
+                to_float_(src, dst + static_cast<size_t>(i) * static_cast<size_t>(head_dim_), head_dim_);
+            }
+            return true;
+        }
+        const int nw = std::min<int>(n_threads_, static_cast<int>((n + 63) / 64));
+        auto map_worker = [&](int w) {
+            const int64_t begin = n * w / nw;
+            const int64_t end   = n * (w + 1) / nw;
+            for (int64_t i = begin; i < end; ++i) {
+                const uint8_t * src = base_ptr + static_cast<size_t>(rows[i]) * row_size_;
+                to_float_(src, dst + static_cast<size_t>(i) * static_cast<size_t>(head_dim_), head_dim_);
+            }
+        };
+        std::vector<std::thread> pool;
+        pool.reserve(static_cast<size_t>(nw - 1));
+        for (int w = 1; w < nw; ++w) pool.emplace_back(map_worker, w);
+        map_worker(0);
+        for (auto & th : pool) th.join();
+        return true;
+    }
+#endif
 
     std::vector<std::pair<int32_t, int32_t>> pairs;
     pairs.reserve(static_cast<size_t>(n));
@@ -644,7 +700,7 @@ static void build_qwen4exp_qsa_ones(Qwen4ExpWeights & w, ggml_backend_t backend)
 
 bool load_qwen4exp_gguf(const std::string & path, ggml_backend_t backend,
                         Qwen4ExpWeights & out, const std::string & mtp_override, int mtp_vocab,
-                        const std::string & ple_override) {
+                        const std::string & ple_override, int concurrency_hint, int ctx_hint) {
     const auto t_load_begin = std::chrono::steady_clock::now();
     out.gfx1151 = ggml_backend_cuda_qwen4exp_supported(backend);
     out.qsa = ggml_backend_cuda_qsa_supported(backend);
@@ -1094,6 +1150,7 @@ bool load_qwen4exp_gguf(const std::string & path, ggml_backend_t backend,
         // on both GPUs. Set LUCE_Q4_REPLICA_SPLIT=0 to force classic expert-offload split.
         const char * rep_env = std::getenv("LUCE_Q4_REPLICA_SPLIT");
         const bool allow_replica = (rep_env == nullptr || std::atoi(rep_env) != 0);
+        const bool force_replica = (rep_env != nullptr && std::atoi(rep_env) > 0);
         size_t total_gpu0_bytes = 0;
         for (ggml_tensor * t : wanted) {
             total_gpu0_bytes = align_up(total_gpu0_bytes, ggml_backend_buft_get_alignment(buffer_type));
@@ -1105,25 +1162,56 @@ bool load_qwen4exp_gguf(const std::string & path, ggml_backend_t backend,
         gpu0_free = std::min(gpu0_free, gpu0_dev_free);
         constexpr size_t kReplicaHeadroom = 4ull << 30;
         if (allow_replica && total_gpu0_bytes + kReplicaHeadroom <= gpu0_free) {
-            out.replica_split = true;
-            if (const char * sp = std::getenv("LUCE_Q4_SPLIT_PCT")) {
-                out.replica_split_pct = std::clamp(std::atoi(sp), 1, 99);
+            // Check whether GPU 1 also has enough free memory for BOTH the expert replica AND
+            // any remote full-attention KV caches needed for multi-user / 256K serving.
+            size_t replica_bytes = 0;
+            for (const Qwen4ExpLayer & layer : out.layers) {
+                replica_bytes = align_up(replica_bytes, ggml_backend_buft_get_alignment(expert_type));
+                replica_bytes += ggml_backend_buft_get_alloc_size(expert_type, layer.ffn_gate_exps);
+                replica_bytes = align_up(replica_bytes, ggml_backend_buft_get_alignment(expert_type));
+                replica_bytes += ggml_backend_buft_get_alloc_size(expert_type, layer.ffn_up_exps);
+                replica_bytes = align_up(replica_bytes, ggml_backend_buft_get_alignment(expert_type));
+                replica_bytes += ggml_backend_buft_get_alloc_size(expert_type, layer.ffn_down_exps);
             }
-            ggml_init_params rparams{};
-            rparams.mem_size = ggml_tensor_overhead() * (size_t) out.n_layer * 3 + 4096;
-            rparams.no_alloc = true;
-            out.replica_ctx = ggml_init(rparams);
-            if (!out.replica_ctx) return fail("failed to create expert replica context");
-            for (Qwen4ExpLayer & layer : out.layers) {
-                layer.ffn_gate_exps_replica = ggml_dup_tensor(out.replica_ctx, layer.ffn_gate_exps);
-                layer.ffn_up_exps_replica   = ggml_dup_tensor(out.replica_ctx, layer.ffn_up_exps);
-                layer.ffn_down_exps_replica = ggml_dup_tensor(out.replica_ctx, layer.ffn_down_exps);
-                if (!layer.ffn_gate_exps_replica || !layer.ffn_up_exps_replica || !layer.ffn_down_exps_replica) {
-                    return fail("failed to duplicate routed expert descriptors for replica split");
+            size_t kv_need = 0;
+            if (concurrency_hint > 1 && ctx_hint > 0 && out.full_attention_interval > 0) {
+                const size_t n_full = (size_t) (out.n_layer / out.full_attention_interval);
+                const size_t kv_per_tok = n_full * (
+                    (size_t) out.n_head_kv * (size_t) (out.n_embd_head_k + out.n_embd_head_v) * sizeof(uint16_t) +
+                    (size_t) out.indexer_head_size * sizeof(float) * 5 / 4);
+                kv_need = (size_t) concurrency_hint * (size_t) std::min<int>(ctx_hint, 262144) * kv_per_tok;
+            }
+            size_t exp_free_dev = 0, exp_free_host = 0, exp_total = 0;
+            ggml_backend_cuda_get_device_memory(ggml_backend_cuda_get_device_id(out.expert_backend), &exp_free_dev, &exp_total);
+            ggml_backend_dev_memory(ggml_backend_get_device(out.expert_backend), &exp_free_host, &exp_total);
+            const size_t exp_free = std::min(exp_free_dev, exp_free_host);
+            if (force_replica || replica_bytes + kv_need + kReplicaHeadroom <= exp_free) {
+                out.replica_split = true;
+                if (const char * sp = std::getenv("LUCE_Q4_SPLIT_PCT")) {
+                    out.replica_split_pct = std::clamp(std::atoi(sp), 1, 99);
                 }
-                ggml_format_name(layer.ffn_gate_exps_replica, "%s.replica", layer.ffn_gate_exps->name);
-                ggml_format_name(layer.ffn_up_exps_replica,   "%s.replica", layer.ffn_up_exps->name);
-                ggml_format_name(layer.ffn_down_exps_replica, "%s.replica", layer.ffn_down_exps->name);
+                ggml_init_params rparams{};
+                rparams.mem_size = ggml_tensor_overhead() * (size_t) out.n_layer * 3 + 4096;
+                rparams.no_alloc = true;
+                out.replica_ctx = ggml_init(rparams);
+                if (!out.replica_ctx) return fail("failed to create expert replica context");
+                for (Qwen4ExpLayer & layer : out.layers) {
+                    layer.ffn_gate_exps_replica = ggml_dup_tensor(out.replica_ctx, layer.ffn_gate_exps);
+                    layer.ffn_up_exps_replica   = ggml_dup_tensor(out.replica_ctx, layer.ffn_up_exps);
+                    layer.ffn_down_exps_replica = ggml_dup_tensor(out.replica_ctx, layer.ffn_down_exps);
+                    if (!layer.ffn_gate_exps_replica || !layer.ffn_up_exps_replica || !layer.ffn_down_exps_replica) {
+                        return fail("failed to duplicate routed expert descriptors for replica split");
+                    }
+                    ggml_format_name(layer.ffn_gate_exps_replica, "%s.replica", layer.ffn_gate_exps->name);
+                    ggml_format_name(layer.ffn_up_exps_replica,   "%s.replica", layer.ffn_up_exps->name);
+                    ggml_format_name(layer.ffn_down_exps_replica, "%s.replica", layer.ffn_down_exps->name);
+                }
+            } else {
+                std::fprintf(stderr,
+                    "[qwen4exp] keeping all %.2f GiB weights on GPU 0 (reserving GPU 1 for %.2f GiB remote KV cache; "
+                    "replica needs %.2f GiB, GPU 1 free %.2f GiB)\n",
+                    total_gpu0_bytes / 1073741824.0, kv_need / 1073741824.0,
+                    replica_bytes / 1073741824.0, exp_free / 1073741824.0);
             }
         } else {
             for (Qwen4ExpLayer & layer : out.layers) {

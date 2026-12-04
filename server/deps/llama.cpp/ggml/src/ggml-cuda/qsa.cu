@@ -224,7 +224,7 @@ __global__ __launch_bounds__(QSA3_MERGE_LANES) void qsa3_merge_kernel(
     }
     if (lane == QSA3_MERGE_LANES - 1) {
         int t = total;
-        while (t & 3) { ob[t] = 0xFFFFu; om[t] = 0; ++t; }
+        while (t & 3) { ob[t] = 0; om[t] = 0; ++t; }
         ucount[g] = t;
     }
 }
@@ -269,7 +269,7 @@ __global__ __launch_bounds__(256) void qsa3_union_bitmap_kernel(
     for (int b = b0; b < b1; ++b) { const unsigned m = bm[b]; if (m) { ob[pos] = (uint16_t) b; om[pos] = (uint16_t) m; ++pos; } }
     if (tid == 255) {
         int t = total;
-        while (t & 3) { ob[t] = 0xFFFFu; om[t] = 0; ++t; }
+        while (t & 3) { ob[t] = 0; om[t] = 0; ++t; }
         ucount[g] = t;
     }
 }
@@ -357,8 +357,7 @@ __global__ __launch_bounds__(256) void qsa3_attn_kernel(
         b01 = bb.x; b23 = bb.y; m01 = mm.x; m23 = mm.y;
     };
     auto blk_of = [&](const uint32_t b01, const uint32_t b23, const int j) -> int {
-        const uint32_t v = (j < 2 ? b01 : b23) >> (16 * (j & 1)) & 0xFFFFu;
-        return v == 0xFFFFu ? 0 : (int) v;
+        return (int) (((j < 2 ? b01 : b23) >> (16 * (j & 1))) & 0xFFFFu);
     };
     auto load_k = [&](const uint32_t b01, const uint32_t b23, qsa3_frag * kf) {
         const int kb = blk_of(b01, b23, r >> 2);
@@ -578,7 +577,7 @@ bool ggml_cuda_flash_attn_ext_qsa_supported(ggml_backend_cuda_context & ctx, con
     const int64_t gqa = k->ne[2] > 0 && q->ne[2] % k->ne[2] == 0 ? q->ne[2] / k->ne[2] : 0;
     if (bias != 0 || softcap != 0 || q->type != GGML_TYPE_F32 || k->type != GGML_TYPE_F16 || v->type != GGML_TYPE_F16 ||
         dst->type != GGML_TYPE_F32 || ids->type != GGML_TYPE_I32 || q->ne[0] != 256 || k->ne[0] != 256 || v->ne[0] != 256 ||
-        q->ne[1] < 1 || q->ne[1] > INT_MAX || k->ne[1] < 1 || k->ne[1] > 262140 || k->ne[1] % 4 ||
+        q->ne[1] < 1 || q->ne[1] > INT_MAX || k->ne[1] < 1 || k->ne[1] > 262144 || k->ne[1] % 4 ||
         k->ne[2] < 1 || (gqa != 8 && gqa != 12) || v->ne[2] != k->ne[2] || v->ne[1] != k->ne[1] ||
         q->ne[3] != 1 || k->ne[3] != 1 || v->ne[3] != 1 || q->nb[0] != 4 || k->nb[0] != 2 || v->nb[0] != 2 ||
         ids->nb[0] != 4 || ids->ne[1] < q->ne[1] || ids->ne[2] != 1 || ids->ne[3] != 1 || ids->ne[0] < 1 || ids->ne[0] > 2560 ||

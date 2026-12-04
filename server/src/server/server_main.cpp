@@ -253,7 +253,7 @@ static void print_usage(const char * prog) {
         "  --decode-kv-offload-mb <auto|N> RAM budget for active KV suspension (default: auto)\n"
         "                              N is MiB; 0 disables.\n"
         "  --max-concurrency <N>  Maximum concurrent decode sequences\n"
-        "                         (default: 1; qwen4exp: 2..4 full-cache slots;\n"
+        "                         (default: 1; qwen4exp: 2..10 full-cache slots;\n"
         "                          other models: N > 1 enables paged attention)\n"
         "  --admission-coalesce-ms <N>  Idle-to-busy batching window\n"
         "                               (default: 20; 0 disables)\n"

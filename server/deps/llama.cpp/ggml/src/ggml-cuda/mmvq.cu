@@ -4019,7 +4019,7 @@ bool ggml_cuda_hc_mix_rdna4_ok(const int device, const ggml_tensor * w_down, con
                                const int64_t n_embd, const int64_t T) {
 #if defined(GGML_USE_HIP)
     if (!ggml_cuda_mmvq_rdna4_twin_device(device) || w_down->type != GGML_TYPE_Q8_0 || w_up->type != GGML_TYPE_Q8_0 ||
-        T < 1 || T > 4 || (T > 1 && !ggml_cuda_mmvq_batch_invariant()) || n_embd % 32 != 0) {
+        T < 1 || T > 8 || (T > 1 && !ggml_cuda_mmvq_batch_invariant()) || n_embd % 32 != 0) {
         return false;
     }
     const int64_t K = w_down->ne[0], lr = w_down->ne[1];
@@ -4065,6 +4065,10 @@ void ggml_cuda_hc_mix_rdna4(ggml_backend_cuda_context & ctx, const ggml_cuda_hc_
         HC_MIX_RDNA4_NC(2);
         HC_MIX_RDNA4_NC(3);
         HC_MIX_RDNA4_NC(4);
+        HC_MIX_RDNA4_NC(5);
+        HC_MIX_RDNA4_NC(6);
+        HC_MIX_RDNA4_NC(7);
+        HC_MIX_RDNA4_NC(8);
         default: GGML_ABORT("hc mix rdna4: %d columns", (int) a.T);
     }
 #undef HC_MIX_RDNA4_NC

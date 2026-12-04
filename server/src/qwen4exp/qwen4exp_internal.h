@@ -133,15 +133,17 @@ public:
     bool gather(const int32_t * rows, int64_t n, float * dst) const;
 
 private:
-    int              fd_        = -1;
-    size_t           base_      = 0;   // file offset of row 0
-    size_t           row_size_  = 0;   // bytes per quantized row
-    int64_t          n_rows_    = 0;
-    int64_t          head_dim_  = 0;
-    int              n_threads_ = 4;
+    int              fd_          = -1;
+    void *           mapped_      = nullptr;  // optional POSIX MAP_SHARED view of shard 2 (zero-syscall gather)
+    size_t           mapped_size_ = 0;
+    size_t           base_        = 0;   // file offset of row 0
+    size_t           row_size_    = 0;   // bytes per quantized row
+    int64_t          n_rows_      = 0;
+    int64_t          head_dim_    = 0;
+    int              n_threads_   = 4;
     mutable std::mutex io_mutex_;   // guards the Windows seek+read pair
-    ggml_type        type_      = GGML_TYPE_COUNT;
-    ggml_to_float_t  to_float_  = nullptr;
+    ggml_type        type_        = GGML_TYPE_COUNT;
+    ggml_to_float_t  to_float_    = nullptr;
 };
 
 // Small target-resident constants derived from the weights: the raw-gate parameters, QSA's head weights and the
@@ -300,7 +302,9 @@ bool load_qwen4exp_gguf(const std::string & path,
                         Qwen4ExpWeights & out,
                         const std::string & mtp_override = "",
                         int mtp_vocab = QWEN4EXP_MTP_VOCAB,    // empty = discovery/embedded, "0" = off
-                        const std::string & ple_override = ""); // empty = shard discovery
+                        const std::string & ple_override = "",  // empty = shard discovery
+                        int concurrency_hint = 1,
+                        int ctx_hint = 0);
 
 // Discover an MTP sidecar in the Unsloth
 // layout <repo>/<quant>/<model>.gguf -> <repo>/MTP/mtp-*.gguf is searched. Empty when there is none.

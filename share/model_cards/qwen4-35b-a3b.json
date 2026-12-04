@@ -29,7 +29,7 @@
   ],
   "profiles": {
     "qwen4-35b-r9700-strix": {
-      "summary": "Qwen4-35B-A3B UD-Q4_K_XL on a Lucebox (R9700 gfx1201 + Strix Halo gfx1151): LuceLoop-style parallel dual-GPU split with zero-hop R9700 T=1..2 decode/prefill and concurrent 68/32 MoE verify + 80/20 Q6_K LM-head split on Strix Halo",
+      "summary": "Qwen4-35B-A3B UD-Q4_K_XL on a Lucebox (R9700 gfx1201 + Strix Halo gfx1151): full 256K (262,144) F16 context with Strix Halo KV overflow, LuceLoop-style 68/32 MoE verify + 80/20 Q6_K LM-head split, and zero-syscall mmap engram; add --max-concurrency 2..10 to serve up to ten concurrent users",
       "gpus": ["gfx1201", "gfx1151"],
       "min_gpu_memory_gib": [30, 32],
       "flags": {
