@@ -156,6 +156,7 @@ struct AtomicGridSync {
             } else {
                 volatile unsigned int *vgen = (volatile unsigned int *)generation;
                 while (*vgen <= my_gen) {}
+                GPU_MEMORY_FENCE();  // acquire: pairs with the last arriver's fence + atomicAdd(generation)
             }
             local_gen = my_gen + 1;
         }
