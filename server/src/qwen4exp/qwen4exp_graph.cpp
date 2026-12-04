@@ -1840,6 +1840,7 @@ struct Qwen4ExpLayerBuilder {
         ggml_tensor * cur = attn_input(il, res_hc, xn_next, inject);
         if (L.is_full_attention) {
             const int fi = full_idx[il];
+            if (cache.remote(fi) && inject) ggml_build_forward_expand(gf, inject);
             return on_cache_device(fi, [&] {
                 return build_full_attn(ctx, gf, cur, L, w,
                                        cache.attn_k[fi], cache.attn_v[fi], cache.indexer_k[fi],
@@ -4131,6 +4132,7 @@ static bool build_batched_decode_nodes(ggml_context * ctx, const Qwen4ExpWeights
 
         if (L.is_full_attention) {
             const int fi = lb.full_idx[il];
+            if (caches[0]->remote(fi) && G.inject) ggml_build_forward_expand(gf, G.inject);
             if (!G.positions) {
                 G.positions = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, 4 * n);
                 ggml_set_input(G.positions);
@@ -4668,6 +4670,7 @@ bool build_batched_verify_nodes(ggml_context * ctx, const Qwen4ExpWeights & w, Q
         ggml_tensor * cur = lb.attn_input(il, G.res_hc, G.xn_next, G.inject);
         if (L.is_full_attention) {
             const int fi = lb.full_idx[il];
+            if (caches[0]->remote(fi) && G.inject) ggml_build_forward_expand(gf, G.inject);
             if (!G.positions) {
                 G.positions = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, 4 * n);
                 ggml_set_input(G.positions);

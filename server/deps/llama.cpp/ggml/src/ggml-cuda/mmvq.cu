@@ -815,7 +815,7 @@ static bool mmid_grouped_arch_ok(int cc) {
 // down projection 24% faster, split decode up to +3%, bit-exact). RDNA3.5 runs
 // Q5_1 MMVQ with one warp per row, as the grouped kernel does, so batch-invariant
 // verify still matches decode; RDNA3.0 uses more and is left out.
-static bool mmid_grouped_selected(ggml_type type, int cc) {
+static bool mmid_grouped_selected(ggml_type type, int cc, int64_t ncols_dst = 0) {
     if (!mmid_grouped_arch_ok(cc) || !mmid_grouped_device_ok()) {
         return false;
     }
@@ -824,10 +824,14 @@ static bool mmid_grouped_selected(ggml_type type, int cc) {
         return mmid_grouped_env() && mmid_grouped_type_ok(type);
     }
 #ifdef GGML_USE_HIP
+    const bool rdna4_wide_k = ncols_dst > MMVQ_MAX_BATCH_SIZE && GGML_CUDA_CC_IS_RDNA4(cc) &&
+        (type == GGML_TYPE_Q4_K || type == GGML_TYPE_Q5_K || type == GGML_TYPE_Q6_K);
     return (type == GGML_TYPE_Q5_1 && GGML_CUDA_CC_IS_RDNA3_5(cc)) ||
            ((type == GGML_TYPE_IQ4_NL || type == GGML_TYPE_Q8_0) &&
-            (GGML_CUDA_CC_IS_RDNA4(cc) || GGML_CUDA_CC_IS_RDNA3_5(cc)));
+            (GGML_CUDA_CC_IS_RDNA4(cc) || GGML_CUDA_CC_IS_RDNA3_5(cc))) ||
+           rdna4_wide_k;
 #else
+    GGML_UNUSED(ncols_dst);
     return mmid_grouped_type_ok(type);
 #endif
 }
@@ -841,7 +845,7 @@ bool ggml_cuda_mmvq_mmid_grouped_enabled(
         return false;
     }
     return ncols_dst >= 2 && ncols_dst <= MMVQ_MAX_MOE_BATCH_SIZE &&
-        routed_pairs <= MMID_GROUPED_MAX_PAIRS && mmid_grouped_selected(type, cc);
+        routed_pairs <= MMID_GROUPED_MAX_PAIRS && mmid_grouped_selected(type, cc, ncols_dst);
 }
 
 // Ordinary MMID admission, also used to select the invariant fallback below.
