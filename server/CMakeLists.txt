@@ -2466,6 +2466,17 @@ if(LUCE_TESTS)
             ${CMAKE_CURRENT_SOURCE_DIR}/src)
         list(APPEND _raw_unit_test_targets test_seq_engine_contract)
     endif()
+    if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/test/unit/test_batching_templates.cpp")
+        # Centralized MoE vs Dense batching policy, validation, and contract tests: no GPU.
+        add_executable(test_batching_templates
+            test/unit/test_batching_templates.cpp
+            src/common/concurrency/seq_slot_manager.cpp
+            src/common/concurrency/paged_kv_pool.cpp)
+        target_include_directories(test_batching_templates PRIVATE
+            ${CMAKE_CURRENT_SOURCE_DIR}/src
+            ${CMAKE_CURRENT_SOURCE_DIR}/test)
+        list(APPEND _raw_unit_test_targets test_batching_templates)
+    endif()
     if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/test/unit/test_parallel_prefix_txn.cpp")
         # Host-only ownership tests for the scheduler/cache capture ticket.
         add_executable(test_parallel_prefix_txn

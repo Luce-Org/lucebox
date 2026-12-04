@@ -1,5 +1,7 @@
 #pragma once
 
+#include "common/concurrency/batch_step_common.h"
+#include "common/concurrency/moe_batch_policy.h"
 #include "common/concurrency/paged_kv_pool.h"
 #include "common/concurrency/seq_engine.h"
 #include "common/concurrency/seq_slot_manager.h"
@@ -93,7 +95,13 @@ public:
     // cap plus one (a fixed --verify-width, or QWEN4EXP_MTP_MAX_VERIFY when adaptive), so the scheduler keeps
     // drafting while a thinking budget is still open and hands off to single tokens only near its close.
     int max_decode_tokens() const override { return mtp_slot_ >= 0 ? caches_[(size_t) mtp_slot_]->mtp_draft + 1 : 1; }
-    void set_decode_mode(DecodeMode mode) { decode_mode_ = mode; }
+    void set_decode_mode(DecodeMode mode) {
+        decode_mode_ = mode;
+        spec_arbiter_.set_mode(
+            mode == DecodeMode::verify ? MoeBatchedSpecArbiter::Mode::verify
+            : mode == DecodeMode::plain ? MoeBatchedSpecArbiter::Mode::plain
+            : MoeBatchedSpecArbiter::Mode::measured);
+    }
 
     // Model switching (Qwen4ExpBackend::release_gpus): drops every graph workspace built over the caches, whose
     // device memory goes next. The checkpoints and each slot's bookkeeping stay. No sequence may be live.
@@ -146,10 +154,11 @@ private:
     // That width when the batched verify is this step's mode (verify_pays), else 0.
     int batched_verify_rows(const StepPlan & plan) const;
     StepResult batched_verify_step(const StepPlan & plan, int rows);
-    // Whether n decoding slots verify their drafts this step or decode a token each: the mode with more tokens per
-    // second so far at n slots, the other one every kExploreSteps steps so its rate stays current.
-    bool verify_pays(int n) const;
-    void record_mode(int n, bool verify, double tokens, double seconds);
+    // Whether n decoding slots verify their drafts this step or decode a token each: delegates to MoeBatchedSpecArbiter.
+    bool verify_pays(int n) const { return spec_arbiter_.verify_pays(n); }
+    void record_mode(int n, bool verify, double tokens, double seconds) {
+        spec_arbiter_.record(n, verify, tokens, seconds);
+    }
 
     ggml_backend_t backend_;
     ggml_backend_t store_;   // checkpoint memory: snapshot_store, else the backend
@@ -176,13 +185,16 @@ private:
         long long steps = 0, slots = 0, tokens = 0, plain_steps = 0;
         double step_s = 0.0, draft_s = 0.0, verify_s = 0.0;
     } batched_;
-    // Per count of decoding slots: each mode's decayed tokens and seconds, and the steps that chose between them.
-    struct ModeRates {
-        double verify_tokens = 0.0, verify_s = 0.0, plain_tokens = 0.0, plain_s = 0.0;
-        long long verify_steps = 0, plain_steps = 0, steps = 0;
-    };
-    std::vector<ModeRates> mode_rates_;   // [0, kQwen4ExpMaxBatchedSlots]
+    // Per count of decoding slots: EWMA throughput arbiter choosing batched verify vs plain decode.
+    MoeBatchedSpecArbiter spec_arbiter_;
     DecodeMode decode_mode_ = DecodeMode::measured;
+    // Reusable per-step validation and decode scratch (avoids hot-loop heap churn).
+    StepPlanScratch step_scratch_;
+    std::vector<int32_t> step_tokens_;
+    std::vector<int32_t> step_positions_;
+    std::vector<Qwen4ExpCache *> step_caches_;
+    std::vector<uint8_t> step_sampled_;
+    std::vector<float> step_hidden_;
     // The adaptive verify width and its costs per context range: the single-slot
     // loop's when the backend passes them (else this engine's own).
     AdaptiveSpecWidth own_mtp_width_ = qwen4exp_mtp_width_controller();

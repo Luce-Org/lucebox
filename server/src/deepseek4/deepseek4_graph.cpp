@@ -32,6 +32,7 @@
 #include "../common/moe_hybrid_types.h"
 #include "../common/moe_overlap.h"
 #include "../common/pinned_stage.h"
+#include "../common/concurrency/pinned_readback.h"
 #include "../common/host_stream_flag.h"
 
 #include "ggml.h"
@@ -7043,6 +7044,7 @@ struct Ds4FusedVerifyCache {
     void destroy() {
         for (auto & slot : slots) slot.destroy(backend, peer_backend);
         for (auto & value : extra) value.reset();
+        stage.release();
         owner_ctx = nullptr;
         backend = nullptr;
         peer_backend = nullptr;
@@ -10099,6 +10101,7 @@ struct Ds4PagedGatheredRuntime {
     const MoeHybridStorage * hybrid_identity = nullptr;
     ggml_backend_t hybrid_cpu_backend = nullptr;
     ggml_backend_t hybrid_cold_backend = nullptr;
+    PinnedReadbackBatch readback_batch;
 };
 
 // A gathered graph's scheduler buffer grows with its lanes' histories (a
@@ -10533,8 +10536,8 @@ bool deepseek4_paged_gathered_step(
     const auto read_t0 = Ds4TimingClock::now();
     ds4_fused_consume_route_diagnostics(*fg, hybrid, routing_stats, slots);
     out_argmax.resize(lanes);
-    ggml_backend_tensor_get(ex->argmax, out_argmax.data(), 0,
-                            out_argmax.size() * sizeof(int32_t));
+    rt->readback_batch.clear();
+    rt->readback_batch.add(ex->argmax, 0, out_argmax.size() * sizeof(int32_t), out_argmax.data());
 
     const uint32_t requested_logits = static_cast<uint32_t>(std::count_if(
         logit_lanes, logit_lanes + lanes,
@@ -10542,22 +10545,25 @@ bool deepseek4_paged_gathered_step(
     if (requested_logits == 0) {
         out_logits.clear();
     } else {
-        out_logits.assign((size_t) w.n_vocab * lanes, 0.0f);
+        out_logits.resize((size_t) w.n_vocab * lanes);
         const size_t row_bytes = (size_t) w.n_vocab * sizeof(float);
         if (requested_logits == lanes) {
-            ggml_backend_tensor_get(
-                fg->logits, out_logits.data(), 0,
-                out_logits.size() * sizeof(float));
+            rt->readback_batch.add(fg->logits, 0, (size_t) lanes * row_bytes, out_logits.data());
         } else {
             for (uint32_t lane = 0; lane < lanes; ++lane) {
-                if (!logit_lanes[lane]) continue;
-                ggml_backend_tensor_get(
-                    fg->logits,
-                    out_logits.data() + (size_t) lane * w.n_vocab,
-                    (size_t) lane * fg->logits->nb[1], row_bytes);
+                float * dst_row = out_logits.data() + (size_t) lane * w.n_vocab;
+                if (!logit_lanes[lane]) {
+                    std::fill_n(dst_row, w.n_vocab, 0.0f);
+                    continue;
+                }
+                rt->readback_batch.add(
+                    fg->logits, (size_t) lane * fg->logits->nb[1], row_bytes, dst_row);
             }
         }
     }
+    // ds4_fused_graph_compute already synchronized compute, so vc.stage has no
+    // uploads in flight and can coalesce all D2H readbacks into one sync.
+    rt->readback_batch.execute(backend, vc.stage, nullptr, /*already_synced_compute=*/true);
     for (uint32_t lane = 0; lane < lanes; ++lane) {
         if (slots[lane] >= 0) continue;
         if (!out_logits.empty()) {
