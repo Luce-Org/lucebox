@@ -304,7 +304,8 @@ bool load_qwen4exp_gguf(const std::string & path,
                         int mtp_vocab = QWEN4EXP_MTP_VOCAB,    // empty = discovery/embedded, "0" = off
                         const std::string & ple_override = "",  // empty = shard discovery
                         int concurrency_hint = 1,
-                        int ctx_hint = 0);
+                        int ctx_hint = 0,
+                        ggml_type kv_type = GGML_TYPE_F16);
 
 // Discover an MTP sidecar in the Unsloth
 // layout <repo>/<quant>/<model>.gguf -> <repo>/MTP/mtp-*.gguf is searched. Empty when there is none.

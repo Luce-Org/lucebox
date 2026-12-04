@@ -700,7 +700,8 @@ static void build_qwen4exp_qsa_ones(Qwen4ExpWeights & w, ggml_backend_t backend)
 
 bool load_qwen4exp_gguf(const std::string & path, ggml_backend_t backend,
                         Qwen4ExpWeights & out, const std::string & mtp_override, int mtp_vocab,
-                        const std::string & ple_override, int concurrency_hint, int ctx_hint) {
+                        const std::string & ple_override, int concurrency_hint, int ctx_hint,
+                        ggml_type kv_type) {
     const auto t_load_begin = std::chrono::steady_clock::now();
     out.gfx1151 = ggml_backend_cuda_qwen4exp_supported(backend);
     out.qsa = ggml_backend_cuda_qsa_supported(backend);
@@ -1177,7 +1178,8 @@ bool load_qwen4exp_gguf(const std::string & path, ggml_backend_t backend,
             if (concurrency_hint > 1 && ctx_hint > 0 && out.full_attention_interval > 0) {
                 const size_t n_full = (size_t) (out.n_layer / out.full_attention_interval);
                 const size_t kv_per_tok = n_full * (
-                    (size_t) out.n_head_kv * (size_t) (out.n_embd_head_k + out.n_embd_head_v) * sizeof(uint16_t) +
+                    (size_t) out.n_head_kv *
+                        (ggml_row_size(kv_type, out.n_embd_head_k) + ggml_row_size(kv_type, out.n_embd_head_v)) +
                     (size_t) out.indexer_head_size * sizeof(float) * 5 / 4);
                 kv_need = (size_t) concurrency_hint * (size_t) std::min<int>(ctx_hint, 262144) * kv_per_tok;
             }

@@ -356,7 +356,7 @@ int qwen4exp_select_chunk(ggml_backend_t backend, const Qwen4ExpWeights & w,
     };
     const int floor_rows = (w.expert_backend && !w.replica_split && !w.layers.empty() &&
                             w.on_expert_device(w.layers[0].ffn_gate_exps)) ? kQwen4ExpSplitChunkFloor
-                          : (slots > 1 || w.replica_split ? kQwen4ExpConcurrentGranule : 4096);
+                          : (slots > 1 ? kQwen4ExpConcurrentGranule : 1024);
     if (plan) {
         const size_t floor = chunk_workspace(std::min({floor_rows, max_rows, cache.max_ctx}));
         plan->available = available;
@@ -410,6 +410,21 @@ bool Qwen4ExpBackend::init() {
         std::fprintf(stderr, "[qwen4exp] --max-concurrency must be between 1 and %d\n", kQwen4ExpMaxBatchedSlots);
         return false;
     }
+    const ggml_type req_k = cfg_.cache_type_k != GGML_TYPE_COUNT ? cfg_.cache_type_k : cfg_.cache_type_v;
+    const ggml_type req_v = cfg_.cache_type_v != GGML_TYPE_COUNT ? cfg_.cache_type_v : cfg_.cache_type_k;
+    if (req_k != GGML_TYPE_COUNT) {
+        if (req_k != req_v) {
+            std::fprintf(stderr, "[qwen4exp] --cache-type-k (%s) and --cache-type-v (%s) must match\n",
+                         ggml_type_name(req_k), ggml_type_name(req_v));
+            return false;
+        }
+        if (req_k != GGML_TYPE_F16 && req_k != GGML_TYPE_Q8_0) {
+            std::fprintf(stderr, "[qwen4exp] unsupported KV cache type '%s' (supported: f16, q8_0)\n",
+                         ggml_type_name(req_k));
+            return false;
+        }
+        kv_type_ = req_k;
+    }
     // MTP stays on with concurrent slots: the first slot's cache drafts and
     // verifies whenever its request decodes alone (Qwen4ExpSeqEngine).
     backend_ = ggml_backend_cuda_init(cfg_.device.gpu);
@@ -457,7 +472,7 @@ bool Qwen4ExpBackend::load_target() {
     if (!load_qwen4exp_gguf(cfg_.model_path, backend_, weights_,
                            cfg_.verify_width == 1 ? "0" : cfg_.draft_path.value_or(""),
                            QWEN4EXP_MTP_VOCAB, cfg_.ple_path.value_or(""),
-                           cfg_.max_concurrency, ctx_hint)) {
+                           cfg_.max_concurrency, ctx_hint, kv_type_)) {
         std::fprintf(stderr, "[qwen4exp] model load failed: %s\n",
                      luce_last_error());
         return false;
@@ -483,7 +498,7 @@ bool Qwen4ExpBackend::load_target() {
             cfg_.device.max_ctx = (int) qsa_cap;
         }
         const size_t kv_per_layer = (size_t) weights_.n_head_kv *
-            (size_t) (weights_.n_embd_head_k + weights_.n_embd_head_v) * sizeof(uint16_t);
+            (ggml_row_size(kv_type_, weights_.n_embd_head_k) + ggml_row_size(kv_type_, weights_.n_embd_head_v));
         const size_t idx_per_layer = weights_.indexer_head_size > 0 && ratio > 0
             ? (size_t) weights_.indexer_head_size * sizeof(float) * (size_t) (ratio + 1) / (size_t) ratio : 0;
         const size_t layer_per_tok = kv_per_layer + idx_per_layer;
@@ -744,7 +759,7 @@ bool Qwen4ExpBackend::create_main_cache() {
     if (!create_qwen4exp_cache(backend_, weights_, cfg_.device.max_ctx, cache_, /*mtp=*/true,
             cfg_.verify_width == 0 ? QWEN4EXP_MTP_MAX_DRAFT : std::max(1, cfg_.verify_width - 1),
             slot_states_.ctx ? &slot_states_ : nullptr, 0, remote_layers_, kvflash_pool_for(cfg_.device.max_ctx),
-            take_kept_remote(0), recall_mode_ > 0 && remote_layers_ == 0 ? recall_queries_ : 0))
+            take_kept_remote(0), recall_mode_ > 0 && remote_layers_ == 0 ? recall_queries_ : 0, kv_type_))
         return false;
     cache_.pool_qsa = pool_qsa_ && qwen4exp_pool_qsa_supported(backend_, weights_, cache_);
     disk_layout_ = qwen4exp_disk_layout(cache_);
@@ -769,7 +784,7 @@ void Qwen4ExpBackend::size_kvflash_pool() {
     // a recall mode keeps at the full context beside the pool (settling may still drop them; the pool then just stays smaller).
     budget.reserve_bytes = (2ll << 30) + (int64_t) pflash_reserve(backend_, cfg_.device.max_ctx) + recall_bytes;
     budget.bytes_per_token = cfg_.max_concurrency * n_full * w.n_head_kv *
-        (int64_t) (ggml_row_size(GGML_TYPE_F16, w.n_embd_head_k) + ggml_row_size(GGML_TYPE_F16, w.n_embd_head_v));
+        (int64_t) (ggml_row_size(kv_type_, w.n_embd_head_k) + ggml_row_size(kv_type_, w.n_embd_head_v));
     kvflash_pool_ = kvflash_pool_from_env(cfg_.device.max_ctx, KvFlashConfig{}, /*scorer_expected=*/false, budget);
 }
 
@@ -908,7 +923,8 @@ bool Qwen4ExpBackend::create_seq_caches() {
         if (!create_qwen4exp_cache(backend_, weights_, cfg_.device.max_ctx, cache, mtp,
                                    mtp ? std::min(kQwen4ExpBatchedVerifyRows, cache_.mtp_draft + 1) - 1 : 1,
                                    &slot_states_, slot, remote_layers_,
-                                   kvflash_pool_for(cfg_.device.max_ctx), take_kept_remote((size_t) slot))) {
+                                   kvflash_pool_for(cfg_.device.max_ctx), take_kept_remote((size_t) slot),
+                                   0, kv_type_)) {
             return false;
         }
         cache.split_owner = &cache_;
@@ -928,8 +944,8 @@ bool Qwen4ExpBackend::start_seq_engine() {
     static_assert(Qwen4ExpSeqEngine::kPrefixCheckpoints == kMaxSlots, "one checkpoint per snapshot slot");
     seq_engine_->use_backend_snapshots(snapshots_.data(), displaced_.data());
     std::fprintf(stderr,
-        "[qwen4exp-seq] independent-slot engine enabled: %d full F16 caches, ctx=%d, chunk=%d\n",
-        cfg_.max_concurrency, cfg_.device.max_ctx, chunk_);
+        "[qwen4exp-seq] independent-slot engine enabled: %d full %s caches, ctx=%d, chunk=%d\n",
+        cfg_.max_concurrency, ggml_type_name(kv_type_), cfg_.device.max_ctx, chunk_);
     return true;
 }
 

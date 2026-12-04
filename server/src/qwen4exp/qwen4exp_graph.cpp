@@ -972,10 +972,16 @@ static ggml_tensor * build_qsa_attn(ggml_context * c, ggml_tensor * cur,
         : ggml_qsa_decode_ids(c, blocks, ggml_view_1d(c, positions, T, 0), (int) r);
 
     ggml_tensor * q3 = ggml_cont(c, ggml_permute(c, Q, 0, 2, 1, 3));       // [D, T, Hq]
-    // Only the packed prefill kernel needs contiguous K/V; the per-query kernel reads the cache through its strides,
-    // so decode must not copy the visible prefix every token.
-    ggml_tensor * Kc = packed && !ggml_is_contiguous(Kf) ? ggml_cont(c, Kf) : Kf;
-    ggml_tensor * Vc = packed && !ggml_is_contiguous(Vf) ? ggml_cont(c, Vf) : Vf;
+    // Only the packed prefill kernel needs contiguous F16 K/V; the per-query kernel reads the cache through its strides
+    // (supporting F16 and Q8_0 directly), so decode must not copy or dequantize the visible prefix every token.
+    ggml_tensor * Kc = packed
+        ? (Kf->type != GGML_TYPE_F16 ? ggml_cast(c, Kf, GGML_TYPE_F16)
+                                     : (!ggml_is_contiguous(Kf) ? ggml_cont(c, Kf) : Kf))
+        : Kf;
+    ggml_tensor * Vc = packed
+        ? (Vf->type != GGML_TYPE_F16 ? ggml_cast(c, Vf, GGML_TYPE_F16)
+                                     : (!ggml_is_contiguous(Vf) ? ggml_cont(c, Vf) : Vf))
+        : Vf;
     ggml_tensor * attn = ggml_flash_attn_ext(c, q3, Kc, Vc, nullptr, qscale, 0.0f, 0.0f);
     attn->src[5] = ids;
     if (packed) {   // prefill kernel (T >= 128); the per-query decode kernel reads K/V rows by id
@@ -1097,8 +1103,12 @@ ggml_tensor * build_full_attn(ggml_context * c, ggml_cgraph * gf, ggml_tensor * 
             v_cache = Vwrite;
         }
     } else {
-        ggml_tensor * Kt = ggml_permute(c, ggml_cast(c, K, k_cache->type), 0, 2, 1, 3);
-        ggml_tensor * Vt = ggml_permute(c, ggml_cast(c, V, v_cache->type), 0, 2, 1, 3);
+        ggml_tensor * Kt = k_cache->type == GGML_TYPE_Q8_0
+            ? ggml_permute(c, K, 0, 2, 1, 3)
+            : ggml_permute(c, ggml_cast(c, K, k_cache->type), 0, 2, 1, 3);
+        ggml_tensor * Vt = v_cache->type == GGML_TYPE_Q8_0
+            ? ggml_permute(c, V, 0, 2, 1, 3)
+            : ggml_permute(c, ggml_cast(c, V, v_cache->type), 0, 2, 1, 3);
         ggml_build_forward_expand(gf, ggml_cpy(c, Kt,
             ggml_view_3d(c, k_cache, D, T, Hk, k_cache->nb[1], k_cache->nb[2],
                          k_cache->nb[1] * (size_t) pos0)));

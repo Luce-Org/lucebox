@@ -29,21 +29,25 @@
   ],
   "profiles": {
     "qwen4-35b-r9700-strix": {
-      "summary": "Qwen4-35B-A3B UD-Q4_K_XL on a Lucebox (R9700 gfx1201 + Strix Halo gfx1151): full 256K (262,144) F16 context with Strix Halo KV overflow, LuceLoop-style 68/32 MoE verify + 80/20 Q6_K LM-head split, and zero-syscall mmap engram; add --max-concurrency 2..10 to serve up to ten concurrent users",
+      "summary": "Qwen4-35B-A3B UD-Q4_K_XL on a Lucebox (R9700 gfx1201 + Strix Halo gfx1151): full 256K (262,144) Q8_0 KV fits 100% on R9700 solo with HIP graph capture, overflows to Strix Halo cleanly for up to 10 concurrent users, with LuceLoop-style 68/32 MoE verify + 80/20 Q6_K LM-head split and zero-syscall mmap engram",
       "gpus": ["gfx1201", "gfx1151"],
       "min_gpu_memory_gib": [30, 32],
       "flags": {
         "--target-device": "hip:0",
         "--expert-device": "hip:1",
+        "--cache-type-k": "q8_0",
+        "--cache-type-v": "q8_0",
         "--max-ctx": "auto"
       }
     },
     "qwen4-35b-r9700": {
-      "summary": "Qwen4-35B-A3B UD-Q4_K_XL on a single R9700 (gfx1201) with embedded MTP and lazy engram streaming from disk/page cache (leaves Strix Halo free)",
+      "summary": "Qwen4-35B-A3B UD-Q4_K_XL on a single R9700 (gfx1201) with full 256K (262,144) Q8_0 KV cache, embedded MTP, and zero-syscall mmap engram (leaves Strix Halo free)",
       "gpus": ["gfx1201"],
       "min_gpu_memory_gib": [30],
       "flags": {
         "--target-device": "hip:0",
+        "--cache-type-k": "q8_0",
+        "--cache-type-v": "q8_0",
         "--max-ctx": "auto"
       }
     }

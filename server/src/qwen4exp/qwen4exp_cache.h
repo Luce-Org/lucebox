@@ -279,7 +279,8 @@ bool create_qwen4exp_cache(ggml_backend_t backend, const Qwen4ExpWeights & w,
                            // buffer this cache had, kept there; the remote rows are placed back in it.
                            ggml_backend_buffer_t reuse_remote_buf = nullptr,
                            // LUCE_Q4_INDEXER_RECALL: query capacity (0 = off; see Qwen4ExpCache::recall_q).
-                           int recall_queries = 0);
+                           int recall_queries = 0,
+                           ggml_type kv_type = GGML_TYPE_F16);
 
 void free_qwen4exp_cache(Qwen4ExpCache & c);
 
