@@ -255,6 +255,10 @@ public:
     // Conservative resident-byte estimate for one checkpoint. Returning zero
     // means the engine cannot safely participate in a configured byte budget.
     virtual size_t estimate_prefix_store_bytes(int) const { return 0; }
+    // False when a resident checkpoint cannot be restored by this engine right
+    // now (e.g. a dense over-pool snapshot under KVFlash without a chunk
+    // archive), so KvCache::plan falls back to the next deepest usable hit.
+    virtual bool prefix_checkpoint_restorable(PrefixStoreRef) const { return true; }
     virtual AdmitResult admit_with_prefix(
             uint64_t request_id,
             const std::vector<int32_t> & prompt,

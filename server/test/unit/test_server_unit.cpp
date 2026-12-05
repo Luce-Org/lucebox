@@ -448,6 +448,10 @@ struct HttpServerTestAccess {
     }
     static void handle_client(HttpServer & server, int fd) { server.handle_client(fd); }
     static void process_job(HttpServer & server, ServerJob * job) { server.process_job(job); }
+    static RoutingAdmission enqueue_request_and_wait(HttpServer & server, int fd, ParsedRequest req) {
+        return server.enqueue_request_and_wait(fd, std::move(req));
+    }
+    static ServerJob * dequeue(HttpServer & server) { return server.dequeue(); }
     static void broadcast_token(HttpServer & server, const std::string & text) { server.broadcast_token(text); }
 #endif
     static std::string apply_pflash_compression(
@@ -22487,12 +22491,16 @@ TEST_CASE(ServerUnitFixture, test_concurrent_post_decode_prefix_capture_and_fall
     auto backend = std::make_unique<DiskPayloadBackend>();
     DiskPayloadBackend & raw_backend = *backend;
     struct PostDecodeEngine final : SeqEngine {
+        int max_restorable_tokens = 0;
         int slot_count() const override { return 2; }
         int max_context() const override { return 2048; }
         bool supports_prefix_store() const override { return true; }
         bool prefix_store_in_backend_snapshots() const override { return true; }
         size_t estimate_prefix_store_bytes(int tokens) const override {
             return (size_t)tokens * 16;
+        }
+        bool prefix_checkpoint_restorable(PrefixStoreRef ref) const override {
+            return max_restorable_tokens <= 0 || ref.tokens <= max_restorable_tokens;
         }
         bool token_is_eos(int32_t token) const override { return token == 2; }
         StepPlanLimits step_plan_limits(int) const override { return {2, 2, 4, 2}; }
@@ -22692,5 +22700,113 @@ TEST_CASE(ServerUnitFixture, test_concurrent_post_decode_prefix_capture_and_fall
         TEST_ASSERT(!vp2.plan.capture.valid());
     }
 
+    // 8) P1-8 regression: when the deepest cached checkpoint is not restorable
+    // by the engine (e.g. an over-pool dense checkpoint under KVFlash without a
+    // chunk archive), KvCache::plan skips it and falls back to the next deepest
+    // restorable checkpoint instead of forcing cold prefill at admit time.
+    {
+        const std::vector<int> bounds = {300, 700};
+        KvPlanQuery q;
+        q.prompt = &interleaved_next;
+        q.precomputed_boundaries = &bounds;
+
+        seq_engine.max_restorable_tokens = 0;
+        KvPlan unrestricted;
+        TEST_ASSERT(kv.plan(q, unrestricted) == KvCache::PlanStatus::ready);
+        TEST_ASSERT(unrestricted.plan.restore.valid());
+        TEST_ASSERT(unrestricted.plan.restore.tokens == 700);
+        unrestricted.capture.cancel();
+
+        seq_engine.max_restorable_tokens = 512;
+        KvPlan filtered;
+        TEST_ASSERT(kv.plan(q, filtered) == KvCache::PlanStatus::ready);
+        TEST_ASSERT(filtered.plan.restore.valid());
+        TEST_ASSERT(filtered.plan.restore.tokens == 300);
+        filtered.capture.cancel();
+        seq_engine.max_restorable_tokens = 0;
+    }
+
     unlink(path.c_str());
 }
+
+#if !defined(_WIN32)
+TEST_CASE(ServerUnitFixture, test_non_streaming_disconnect_cancels_but_half_close_survives) {
+    const std::string path = write_deepseek_marker_tokenizer_fixture();
+    Tokenizer tokenizer;
+    TEST_ASSERT(tokenizer.load_from_gguf(path.c_str()));
+
+    LuceEngine engine(std::make_unique<DiskPayloadBackend>());
+    ServerConfig cfg;
+    cfg.prefix_cache_cap = 0;
+    HttpServer server(engine, tokenizer, cfg);
+
+    auto make_req = []() {
+        ParsedRequest req;
+        req.stream = false;
+        req.format = ApiFormat::OPENAI_CHAT;
+        req.response_id = "chatcmpl-disconnect-test";
+        req.model = "test-model";
+        req.prompt_tokens = {1, 2, 3};
+        req.max_output = 4;
+        return req;
+    };
+
+    // Case 1: peer starts Connected, then closes mid-flight -> client_disconnected
+    // becomes true promptly so non-streaming requests do not leak zombie slots.
+    {
+        int sp[2];
+        TEST_ASSERT(socketpair(AF_UNIX, SOCK_STREAM, 0, sp) == 0);
+        std::thread waiter([&]() {
+            (void)HttpServerTestAccess::enqueue_request_and_wait(server, sp[0], make_req());
+        });
+        ServerJob * job = HttpServerTestAccess::dequeue(server);
+        TEST_ASSERT(job != nullptr);
+        TEST_ASSERT(!job->client_disconnected.load(std::memory_order_acquire));
+
+        close(sp[1]);
+        bool saw_disconnect = false;
+        for (int i = 0; i < 40; ++i) {
+            if (job->client_disconnected.load(std::memory_order_acquire)) {
+                saw_disconnect = true;
+                break;
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(50));
+        }
+        TEST_ASSERT(saw_disconnect);
+
+        {
+            std::lock_guard<std::mutex> lk(job->mu);
+            job->done = true;
+        }
+        job->cv.notify_one();
+        waiter.join();
+        close(sp[0]);
+    }
+
+    // Case 2: polite half-close client (SHUT_WR before enqueue_request_and_wait)
+    // stays alive across monitor polls and is NOT falsely cancelled.
+    {
+        int sp[2];
+        TEST_ASSERT(socketpair(AF_UNIX, SOCK_STREAM, 0, sp) == 0);
+        TEST_ASSERT(shutdown(sp[1], SHUT_WR) == 0);
+        std::thread waiter([&]() {
+            (void)HttpServerTestAccess::enqueue_request_and_wait(server, sp[0], make_req());
+        });
+        ServerJob * job = HttpServerTestAccess::dequeue(server);
+        TEST_ASSERT(job != nullptr);
+        std::this_thread::sleep_for(std::chrono::milliseconds(400));
+        TEST_ASSERT(!job->client_disconnected.load(std::memory_order_acquire));
+
+        {
+            std::lock_guard<std::mutex> lk(job->mu);
+            job->done = true;
+        }
+        job->cv.notify_one();
+        waiter.join();
+        close(sp[0]);
+        close(sp[1]);
+    }
+
+    unlink(path.c_str());
+}
+#endif

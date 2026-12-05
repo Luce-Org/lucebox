@@ -1031,6 +1031,18 @@ bool Qwen35SeqEngine::drop_prefix_kv(PrefixStoreRef checkpoint) {
     return drop_prefix_snapshot_kv(b_.prefix_snapshots_[index]);
 }
 
+bool Qwen35SeqEngine::prefix_checkpoint_restorable(PrefixStoreRef checkpoint) const {
+    if (!kvflash_ || !checkpoint.valid()) return true;
+    if (checkpoint.tokens <= kvflash_->config().per_slot_tokens) return true;
+    const int ridx = checkpoint_index(checkpoint);
+    if (ridx < 0 || ridx >= (int)kvflash_prefix_snapshots_.size()) return false;
+    const auto & ksnap = kvflash_prefix_snapshots_[(size_t)ridx];
+    const auto & psnap = b_.prefix_snapshots_[ridx];
+    return ksnap.valid() && ksnap.tokens == checkpoint.tokens &&
+           psnap.ctx && psnap.cur_pos == checkpoint.tokens &&
+           ksnap.generation == psnap.generation;
+}
+
 bool Qwen35SeqEngine::arm_followup_capture(
         int slot, PrefixCaptureTicket ticket, int restored_tokens) {
     if (slot < 0 || slot >= slots_.slot_count() || !slots_.is_prefilling(slot)) return false;

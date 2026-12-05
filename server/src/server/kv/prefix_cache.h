@@ -95,7 +95,8 @@ public:
     std::pair<int, int> lookup_candidate(
         const std::vector<int32_t> & prompt_ids,
         int max_prefix_tokens,
-        const std::vector<int> * precomputed_boundaries = nullptr);
+        const std::vector<int> * precomputed_boundaries = nullptr,
+        const std::function<bool(int slot, int tokens)> & slot_usable = {});
 
     // Longest restorable entry that is a strict prefix of the prompt, without
     // a boundary scan, hashing or allocation. Used by prefix-aware queue
@@ -527,7 +528,8 @@ private:
         const std::vector<int32_t> & prompt_ids,
         int max_prefix_tokens,
         bool record_hit,
-        const std::vector<int> * precomputed_boundaries = nullptr);
+        const std::vector<int> * precomputed_boundaries = nullptr,
+        const std::function<bool(int slot, int tokens)> & slot_usable = {});
     bool inline_reservation_active(uint64_t id) const;
     void release_inline_reservation(uint64_t id);
     // A capture in flight writes this slot or evicts its entry

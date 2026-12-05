@@ -108,6 +108,7 @@ public:
     PrefixStoreEvent capture_slot_prefix(int slot, PrefixCaptureTicket ticket) override;
     size_t estimate_prefix_state_bytes(int tokens) const override;
     bool drop_prefix_kv(PrefixStoreRef checkpoint) override;
+    bool prefix_checkpoint_restorable(PrefixStoreRef checkpoint) const override;
 
     AdmitResult admit(uint64_t request_id,
                       const std::vector<int32_t> & prompt,

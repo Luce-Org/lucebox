@@ -431,7 +431,11 @@ KvCache::PlanStatus KvCache::plan(const KvPlanQuery & query, KvPlan & out) {
         }
         plan_boundaries = &capped_boundaries;
     }
-    const auto hit = index_.lookup_candidate(prompt, max_cut, plan_boundaries);
+    const auto slot_usable = [&](int slot, int tokens) {
+        return engine.restorable(Checkpoint::of_cache_slot(slot), tokens);
+    };
+    const auto hit = index_.lookup_candidate(
+        prompt, max_cut, plan_boundaries, slot_usable);
     int restore_kv_slot = -1;
     if (hit.first >= 0 && hit.second > 0 && hit.second <= max_cut) {
         out.restore_slot = hit.first;

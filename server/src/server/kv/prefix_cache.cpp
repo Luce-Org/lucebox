@@ -287,17 +287,19 @@ std::pair<int, int> PrefixCache::lookup(
 std::pair<int, int> PrefixCache::lookup_candidate(
         const std::vector<int32_t> & prompt_ids,
         int max_prefix_tokens,
-        const std::vector<int> * precomputed_boundaries) {
+        const std::vector<int> * precomputed_boundaries,
+        const std::function<bool(int slot, int tokens)> & slot_usable) {
     return lookup_impl(
         prompt_ids, max_prefix_tokens, /*record_hit=*/false,
-        precomputed_boundaries);
+        precomputed_boundaries, slot_usable);
 }
 
 std::pair<int, int> PrefixCache::lookup_impl(
         const std::vector<int32_t> & prompt_ids,
         int max_prefix_tokens,
         bool record_hit,
-        const std::vector<int> * precomputed_boundaries) {
+        const std::vector<int> * precomputed_boundaries,
+        const std::function<bool(int slot, int tokens)> & slot_usable) {
     if (disabled_ || max_prefix_tokens <= 0) return {-1, 0};
 
     std::vector<int> computed_boundaries;
@@ -308,7 +310,18 @@ std::pair<int, int> PrefixCache::lookup_impl(
     int best_idx = -1;
     // A state-only entry restores with the rows of a deeper resident one.
     const auto usable = [&](int idx) {
-        return !entries_[(size_t)idx].state_only || kv_source_index(idx) >= 0;
+        if (entries_[(size_t)idx].state_only) {
+            const int src = kv_source_index(idx);
+            if (src < 0) return false;
+            if (slot_usable &&
+                !slot_usable(entries_[(size_t)src].slot,
+                             (int)entries_[(size_t)src].ids.size())) {
+                return false;
+            }
+        }
+        return !slot_usable ||
+               slot_usable(entries_[(size_t)idx].slot,
+                           (int)entries_[(size_t)idx].ids.size());
     };
 
     for (int cut : boundaries) {
