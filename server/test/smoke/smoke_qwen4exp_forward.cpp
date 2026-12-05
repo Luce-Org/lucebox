@@ -409,6 +409,7 @@ int main(int argc, char ** argv) {
     int compare_chunk = 0;
     bool mtp_all = false;
     std::string draft;
+    std::string ple;
     const char * token_file = nullptr;
     int expert_gpu = -1;
     auto positive = [](const char * first, const char * last, int & n) {
@@ -429,6 +430,7 @@ int main(int argc, char ** argv) {
             if (!positive(val, val + std::strlen(val), value)) return 2;
         }
         else if (opt == "--draft" && arg + 1 < argc) draft = argv[++arg];
+        else if (opt == "--ple" && arg + 1 < argc) ple = argv[++arg];
         else if ((opt == "--tg" || opt == "--mtp" || opt == "--mtp-draft" || opt == "--chunk" || opt == "--stable") && arg + 1 < argc) {
             int & value = opt == "--tg" ? n_gen : opt == "--mtp" ? mtp_gen :
                           opt == "--mtp-draft" ? mtp_draft : opt == "--chunk" ? chunk : stable;
@@ -458,14 +460,14 @@ int main(int argc, char ** argv) {
     }
 
     Qwen4ExpWeights w;
-    // As the server's --expert-device: the routed experts on that device (split mode).
+    // As the server's --expert-device: the routed experts (or replica) on that device.
     if (expert_gpu >= 0) {
         w.expert_backend = ggml_backend_cuda_init(expert_gpu);
         if (!w.expert_backend) return 77;
         w.expert_gfx1151 = ggml_backend_cuda_qwen4exp_supported(w.expert_backend);
     }
     auto t_load0 = std::chrono::steady_clock::now();
-    if (!load_qwen4exp_gguf(path, backend, w, draft, mtp_vocab)) {
+    if (!load_qwen4exp_gguf(path, backend, w, draft, mtp_vocab, ple)) {
         std::fprintf(stderr, "[smoke] load_qwen4exp_gguf failed\n");
         ggml_backend_free(backend);
         return 1;

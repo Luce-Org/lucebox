@@ -1337,7 +1337,7 @@ static void launch_gated_delta_net(
     // scalar/grouped kernels still own; T=1 decode keeps the grouped kernel.
     // qwen4exp graphs only, as for the tiled kernel this replaces.
     const bool qwen4exp_rowsplit = ggml_cuda_qwen4exp_enabled() && active_slot_ids_d == nullptr &&
-        H == 48 && (GGML_CUDA_CC_IS_RDNA3_5(cc) || GGML_CUDA_CC_IS_RDNA4(cc)) && n_tokens >= 2;
+        (H == 32 || H == 48) && (GGML_CUDA_CC_IS_RDNA3_5(cc) || GGML_CUDA_CC_IS_RDNA4(cc)) && n_tokens >= 2;
     const bool rdna4_wide_rowsplit = GGML_CUDA_CC_IS_RDNA4(cc) && H > 0 && n_tokens >= 128;
     if (!KDA && !TREE_MODE && !WRITE_INTER &&
         persist_inter_d == nullptr &&

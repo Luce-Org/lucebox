@@ -4188,7 +4188,9 @@ void ggml_cuda_op_inkling2(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
             const int n_used     = (int) sel->ne[0];
             const int n_tokens   = (int) sel->ne[1];
             const int sel_ld     = (int) (sel->nb[1] / sizeof(int32_t));
-            inkling2_dynamic_split_routes_kernel<<<1, 128, 0, stream>>>(
+            const int n_threads  = n_expert > 128 ? 256 : 128;
+            GGML_ASSERT(n_expert <= 256);
+            inkling2_dynamic_split_routes_kernel<<<1, n_threads, 0, stream>>>(
                 (const int32_t *) sel->data, sel_ld, (int32_t *) dst->data,
                 n_used, n_tokens, n_expert, target_pct);
             break;

@@ -31,6 +31,7 @@ struct Qwen4ExpChunkPlan;
 struct Qwen4ExpBackendConfig {
     std::string     model_path;
     std::optional<std::string> draft_path; // MTP sidecar; absent = auto-discover
+    std::optional<std::string> ple_path;   // standalone PLE (engram) table GGUF; absent = from model shards
     int             verify_width = 0;     // 0 = adaptive, 1 = off, 2..8 = fixed
     DevicePlacement device;
     // Split mode: routed experts on this device; dense work, KV and the hot
@@ -39,6 +40,8 @@ struct Qwen4ExpBackendConfig {
     std::string     expert_placement_path;  // routing-stats CSV: its most-routed experts run on `device`
     int             chunk     = 0;  // auto: measured allocation budget
     int             max_concurrency = 1;
+    ggml_type       cache_type_k = GGML_TYPE_COUNT; // GGML_TYPE_COUNT = default (F16)
+    ggml_type       cache_type_v = GGML_TYPE_COUNT;
     // PFlash: the drafter scores beside the model on GPU pflash_gpu (-1: no
     // drafter), which keeps pflash_bytes plus pflash_bytes_per_token per
     // context position free on that device.
@@ -167,6 +170,7 @@ private:
     size_t snapshot_count() const { return cfg_.max_concurrency > 1 ? 2 * (size_t) cfg_.max_concurrency + 1 : 3; }
     int remote_layers_ = 0;   // split mode: full-attention layers whose cache rows and attention run on the expert device
     int kvflash_pool_ = 0;    // --kvflash: the full-attention rows each slot's cache pools (0: one per position)
+    ggml_type kv_type_ = GGML_TYPE_F16;
     int recall_mode_ = 0;      // LUCE_Q4_INDEXER_RECALL after refusals (0 off, 1 score only, 2 recall)
     int recall_queries_ = 64;  // LUCE_Q4_RECALL_QUERIES
     bool pool_qsa_ = true;     // LUCE_Q4_POOL_QSA (Qwen4ExpCache::pool_qsa where supported)

@@ -815,7 +815,7 @@ static bool mmid_grouped_arch_ok(int cc) {
 // down projection 24% faster, split decode up to +3%, bit-exact). RDNA3.5 runs
 // Q5_1 MMVQ with one warp per row, as the grouped kernel does, so batch-invariant
 // verify still matches decode; RDNA3.0 uses more and is left out.
-static bool mmid_grouped_selected(ggml_type type, int cc) {
+static bool mmid_grouped_selected(ggml_type type, int cc, int64_t ncols_dst = 0) {
     if (!mmid_grouped_arch_ok(cc) || !mmid_grouped_device_ok()) {
         return false;
     }
@@ -824,10 +824,14 @@ static bool mmid_grouped_selected(ggml_type type, int cc) {
         return mmid_grouped_env() && mmid_grouped_type_ok(type);
     }
 #ifdef GGML_USE_HIP
+    const bool rdna4_wide_k = ncols_dst > MMVQ_MAX_BATCH_SIZE && GGML_CUDA_CC_IS_RDNA4(cc) &&
+        (type == GGML_TYPE_Q4_K || type == GGML_TYPE_Q5_K || type == GGML_TYPE_Q6_K);
     return (type == GGML_TYPE_Q5_1 && GGML_CUDA_CC_IS_RDNA3_5(cc)) ||
            ((type == GGML_TYPE_IQ4_NL || type == GGML_TYPE_Q8_0) &&
-            (GGML_CUDA_CC_IS_RDNA4(cc) || GGML_CUDA_CC_IS_RDNA3_5(cc)));
+            (GGML_CUDA_CC_IS_RDNA4(cc) || GGML_CUDA_CC_IS_RDNA3_5(cc))) ||
+           rdna4_wide_k;
 #else
+    GGML_UNUSED(ncols_dst);
     return mmid_grouped_type_ok(type);
 #endif
 }
@@ -841,7 +845,7 @@ bool ggml_cuda_mmvq_mmid_grouped_enabled(
         return false;
     }
     return ncols_dst >= 2 && ncols_dst <= MMVQ_MAX_MOE_BATCH_SIZE &&
-        routed_pairs <= MMID_GROUPED_MAX_PAIRS && mmid_grouped_selected(type, cc);
+        routed_pairs <= MMID_GROUPED_MAX_PAIRS && mmid_grouped_selected(type, cc, ncols_dst);
 }
 
 // Ordinary MMID admission, also used to select the invariant fallback below.
@@ -1279,6 +1283,131 @@ static __device__ __forceinline__ void mmvq_stage_q8_1_cols(
         } else {
             for (int e = ltid; e < nints; e += nthreads) {
                 dst[e] = src[e];
+            }
+        }
+    }
+}
+
+// Eight-wave LDS-staged batch-invariant Q6_K MMVQ for RDNA3/4 (where the
+// single-column launch uses nwarps=8, warp_size=32). Stages all ncols_dst
+// Q8_1 activation columns into LDS once per 16-row block, unpacks each
+// block_q6_K once across all columns, and reduces the 8 wave partials in the
+// exact same l=0..7 + warp_reduce_sum<32> order as the 1-column kernel while
+// spreading column reductions across warps. Bit-identical to ncols_dst=1.
+template <int ncols_dst>
+__launch_bounds__(8 * 32, 1)
+static __global__ void mul_mat_vec_q6_K_invariant_lds(
+        const void * __restrict__ vx, const void * __restrict__ vy, float * __restrict__ dst,
+        const uint32_t ncols_x, const uint32_t nrows_x,
+        const uint32_t stride_row_x, const uint32_t stride_col_y, const uint32_t stride_col_dst,
+        const uint3 channel_ratio, const uint32_t stride_channel_x,
+        const uint32_t stride_channel_y, const uint32_t stride_channel_dst,
+        const uint3 sample_ratio, const uint32_t stride_sample_x,
+        const uint32_t stride_sample_y, const uint32_t stride_sample_dst) {
+    constexpr int warp_size = 32;
+    constexpr int nwarps = 8;
+    constexpr int rows_per_block = 16;
+    constexpr int ints_per_block = sizeof(block_q8_1) / sizeof(int);
+
+    const uint32_t channel_dst = blockIdx.y;
+    const uint32_t channel_x   = fastdiv(channel_dst, channel_ratio);
+    const uint32_t channel_y   = channel_dst;
+    const uint32_t sample_dst  = blockIdx.z;
+    const uint32_t sample_x    = fastdiv(sample_dst, sample_ratio);
+    const uint32_t sample_y    = sample_dst;
+
+    const int lane = (int) threadIdx.x;
+    const int warp = (int) threadIdx.y;
+    const int ltid = warp * warp_size + lane;
+
+    const int blocks_per_row_x = (int) (ncols_x / QK_K);
+    const int blocks_y         = (int) (ncols_x / QK8_1);
+    const int nints_col        = blocks_y * ints_per_block;
+
+    const block_q8_1 * y = ((const block_q8_1 *) vy) + sample_y * stride_sample_y + channel_y * stride_channel_y;
+
+    extern __shared__ int q6k_lds[];
+    int   * act_lds = q6k_lds;
+    float * red_lds = (float *) (q6k_lds + ncols_dst * nints_col);
+
+    mmvq_stage_q8_1_cols<ncols_dst>(act_lds, y, stride_col_y, 0, blocks_y, ltid, nwarps * warp_size);
+    __syncthreads();
+
+    const int iqs          = lane;
+    const int bq8_offset   = 2 * QR6_K * (iqs / (QI6_K / 2)) + (iqs % (QI6_K / 2)) / (QI6_K / 4);
+    const int scale_offset = (QI6_K / 4) * (iqs / (QI6_K / 2)) + (iqs % (QI6_K / 2)) / (QI6_K / 8);
+    const int vh_shift     = 2 * ((iqs % (QI6_K / 2)) / (QI6_K / 4));
+    const int qh_idx       = (QI6_K / 4) * (iqs / (QI6_K / 2)) + iqs % (QI6_K / 4);
+    const int qs_idx       = iqs % QI8_1;
+
+    const uint32_t kbx_base = sample_x * stride_sample_x + channel_x * stride_channel_x;
+    float * dst_base        = dst + sample_dst * stride_sample_dst + channel_dst * stride_channel_dst;
+    const uint32_t row0     = blockIdx.x * rows_per_block;
+
+    for (uint32_t rr = 0; rr < rows_per_block; ++rr) {
+        const uint32_t row = row0 + rr;
+        if (row >= nrows_x) {
+            break;
+        }
+        if (rr > 0) {
+            __syncthreads();
+        }
+
+        const uint32_t row_kbx = kbx_base + row * stride_row_x;
+        float acc[ncols_dst] = { 0.0f };
+
+        for (int kbx = warp; kbx < blocks_per_row_x; kbx += nwarps) {
+            const block_q6_K * bq6_K = (const block_q6_K *) vx + row_kbx + kbx;
+            const int vl = get_int_b2(bq6_K->ql, iqs);
+            const int vh = get_int_b2(bq6_K->qh, qh_idx) >> vh_shift;
+
+            const int8_t * scales = bq6_K->scales + scale_offset;
+            const int sc0 = scales[0];
+            const int sc1 = scales[4];
+            const float d = bq6_K->d;
+
+            const int vi0 = __vsubss4(((vl      & 0x0F0F0F0F) | (((vh     ) << 4) & 0x30303030)), 0x20202020);
+            const int vi1 = __vsubss4((((vl>>4) & 0x0F0F0F0F) | (((vh >> 4) << 4) & 0x30303030)), 0x20202020);
+
+            const int kby0 = (kbx * (QK_K / QK8_1) + bq8_offset)     * ints_per_block;
+            const int kby1 = (kbx * (QK_K / QK8_1) + bq8_offset + 2) * ints_per_block;
+
+#pragma unroll
+            for (int j = 0; j < ncols_dst; ++j) {
+                const int * ublk0 = act_lds + j * nints_col + kby0;
+                const int * ublk1 = act_lds + j * nints_col + kby1;
+
+                const int u0 = ublk0[1 + qs_idx];
+                const int u1 = ublk1[1 + qs_idx];
+
+                half2 ds0, ds1;
+                const int ds0_bits = ublk0[0];
+                const int ds1_bits = ublk1[0];
+                memcpy(&ds0, &ds0_bits, sizeof(ds0));
+                memcpy(&ds1, &ds1_bits, sizeof(ds1));
+
+                float sumf = 0.0f;
+                sumf += __low2float(ds0) * (ggml_cuda_dp4a(vi0, u0, 0) * sc0);
+                sumf += __low2float(ds1) * (ggml_cuda_dp4a(vi1, u1, 0) * sc1);
+                acc[j] += d * sumf;
+            }
+        }
+
+#pragma unroll
+        for (int j = 0; j < ncols_dst; ++j) {
+            red_lds[(warp * ncols_dst + j) * warp_size + lane] = acc[j];
+        }
+        __syncthreads();
+
+        for (int j = warp; j < ncols_dst; j += nwarps) {
+            float s = red_lds[j * warp_size + lane];
+#pragma unroll
+            for (int l = 1; l < nwarps; ++l) {
+                s += red_lds[(l * ncols_dst + j) * warp_size + lane];
+            }
+            s = warp_reduce_sum<warp_size>(s);
+            if (lane == 0) {
+                dst_base[j * stride_col_dst + row] = s;
             }
         }
     }
@@ -4019,7 +4148,7 @@ bool ggml_cuda_hc_mix_rdna4_ok(const int device, const ggml_tensor * w_down, con
                                const int64_t n_embd, const int64_t T) {
 #if defined(GGML_USE_HIP)
     if (!ggml_cuda_mmvq_rdna4_twin_device(device) || w_down->type != GGML_TYPE_Q8_0 || w_up->type != GGML_TYPE_Q8_0 ||
-        T < 1 || T > 4 || (T > 1 && !ggml_cuda_mmvq_batch_invariant()) || n_embd % 32 != 0) {
+        T < 1 || T > 8 || (T > 1 && !ggml_cuda_mmvq_batch_invariant()) || n_embd % 32 != 0) {
         return false;
     }
     const int64_t K = w_down->ne[0], lr = w_down->ne[1];
@@ -4065,6 +4194,10 @@ void ggml_cuda_hc_mix_rdna4(ggml_backend_cuda_context & ctx, const ggml_cuda_hc_
         HC_MIX_RDNA4_NC(2);
         HC_MIX_RDNA4_NC(3);
         HC_MIX_RDNA4_NC(4);
+        HC_MIX_RDNA4_NC(5);
+        HC_MIX_RDNA4_NC(6);
+        HC_MIX_RDNA4_NC(7);
+        HC_MIX_RDNA4_NC(8);
         default: GGML_ABORT("hc mix rdna4: %d columns", (int) a.T);
     }
 #undef HC_MIX_RDNA4_NC
@@ -4445,6 +4578,59 @@ static void mul_mat_vec_q_switch_ncols_dst(
             }
 #undef GGML_MMVQ_INVARIANT_LAUNCH
 #undef GGML_MMVQ_INVARIANT_LAUNCH_RPB
+            return;
+        }
+    }
+    if constexpr (type == GGML_TYPE_Q6_K) {
+        if (width_invariant && !has_fusion && ncols_dst >= 2 && ncols_dst <= MMVQ_INVARIANT_MAX_BATCH_SIZE) {
+            const int act_lds_bytes = ncols_dst * (int) (ncols_x / QK8_1) * (int) sizeof(block_q8_1);
+            const int red_lds_bytes = 8 * ncols_dst * 32 * (int) sizeof(float);
+            const int q6k_lds_bytes = act_lds_bytes + red_lds_bytes;
+            const bool use_q6k_lds =
+                warp_size == 32 &&
+                calc_nwarps(GGML_TYPE_Q6_K, 1, table_id) == 8 &&
+                ncols_x % QK_K == 0 &&
+                q6k_lds_bytes <= 65536;
+#define GGML_MMVQ_Q6K_INVARIANT_LAUNCH(NC) \
+            case NC: { \
+                if (use_q6k_lds) { \
+                    const dim3 grid((nrows_x + 15) / 16, nchannels_dst, nsamples_dst); \
+                    const dim3 block(32, 8, 1); \
+                    mul_mat_vec_q6_K_invariant_lds<NC><<<grid, block, q6k_lds_bytes, stream>>>( \
+                        vx, vy, dst, ncols_x, nrows_x, \
+                        stride_row_x, stride_col_y, stride_col_dst, \
+                        channel_ratio_fd, stride_channel_x, stride_channel_y, stride_channel_dst, \
+                        sample_ratio_fd, stride_sample_x, stride_sample_y, stride_sample_dst); \
+                } else { \
+                    std::pair<dim3, dim3> dims = calc_launch_params<type>( \
+                        NC, nrows_x, nchannels_dst, nsamples_dst, warp_size, table_id, false, true, 1, 0); \
+                    mul_mat_vec_q_switch_fusion<type, NC, false, 0, false, false, false, false, true, 1, 1, 1, 0>( \
+                        vx, vy, ids, fusion, dst, ncols_x, nchannels_y_fd, \
+                        stride_row_x, stride_col_y, stride_col_dst, \
+                        channel_ratio_fd, stride_channel_x, stride_channel_y, stride_channel_dst, \
+                        sample_ratio_fd, stride_sample_x, stride_sample_y, stride_sample_dst, \
+                        dims.first, dims.second, 0, ids_stride, stream); \
+                } \
+            } break
+            switch (ncols_dst) {
+                GGML_MMVQ_Q6K_INVARIANT_LAUNCH(2);
+                GGML_MMVQ_Q6K_INVARIANT_LAUNCH(3);
+                GGML_MMVQ_Q6K_INVARIANT_LAUNCH(4);
+                GGML_MMVQ_Q6K_INVARIANT_LAUNCH(5);
+                GGML_MMVQ_Q6K_INVARIANT_LAUNCH(6);
+                GGML_MMVQ_Q6K_INVARIANT_LAUNCH(7);
+                GGML_MMVQ_Q6K_INVARIANT_LAUNCH(8);
+                GGML_MMVQ_Q6K_INVARIANT_LAUNCH(9);
+                GGML_MMVQ_Q6K_INVARIANT_LAUNCH(10);
+                GGML_MMVQ_Q6K_INVARIANT_LAUNCH(11);
+                GGML_MMVQ_Q6K_INVARIANT_LAUNCH(12);
+                GGML_MMVQ_Q6K_INVARIANT_LAUNCH(13);
+                GGML_MMVQ_Q6K_INVARIANT_LAUNCH(14);
+                GGML_MMVQ_Q6K_INVARIANT_LAUNCH(15);
+                GGML_MMVQ_Q6K_INVARIANT_LAUNCH(16);
+                default: GGML_ABORT("unreachable Q6_K batch-invariant width");
+            }
+#undef GGML_MMVQ_Q6K_INVARIANT_LAUNCH
             return;
         }
     }

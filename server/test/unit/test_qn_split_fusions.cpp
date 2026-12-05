@@ -544,7 +544,7 @@ struct QnSplitFusionsFixture : CppUnitTestFramework::CommonFixture {
 
     // ── The whole HC low-rank gate and mix on RDNA4 (hc_mix_from_xn): the down product with SCALE and SILU, then the
     // up product with the mix reduce and the q8_1 rows of the projection that reads the mix, in two launches. Node by
-    // node is the reference; the RDNA4 GPUs must fuse at 1..4 columns (several only under batch-invariant products).
+    // node is the reference; the RDNA4 GPUs must fuse at 1..8 columns (several only under batch-invariant products).
     // The fused launches never write the SILU rows, so a graph that reads them back (lo_out) must not fuse. Without
     // cn read back the allocator may put the mix in place on xn (whole rows apart, as in the decode graphs). With
     // from_norm xn is a plain RMS_NORM and MUL (hc_mix, the MTP draft's mixes): the fusion quantizes xn itself, and
@@ -606,7 +606,7 @@ struct QnSplitFusionsFixture : CppUnitTestFramework::CommonFixture {
         };
         const Profile prof(true);
         const Invariant inv(invariant);
-        const bool fuses = ggml_backend_cuda_mmvq_twin_supported(be) && T <= 4 && (T == 1 || invariant) && !lo_out;
+        const bool fuses = ggml_backend_cuda_mmvq_twin_supported(be) && T <= 8 && (T == 1 || invariant) && !lo_out;
         check(be, name, p, {}, Expect{{GGML_CUDA_QN_HC_MIX_RDNA4, fuses ? 1 : 0}}, reset);
     }
 
@@ -1378,7 +1378,7 @@ TEST_CASE(QnSplitFusionsFixture, hc_mix_rdna4) {
     each_gpu([&](ggml_backend_t be) {
         if (!hc_supported(be)) return;
         ran = true;
-        for (int T : {1, 2, 3, 4, 8}) hc_mix_rdna4(be, T, true);
+        for (int T : {1, 2, 3, 4, 8, 9}) hc_mix_rdna4(be, T, true);
         hc_mix_rdna4(be, 3, false);
         hc_mix_rdna4(be, 3, true, /*lo_out=*/true);
         for (int T : {1, 2, 3, 4}) hc_mix_rdna4(be, T, true, /*lo_out=*/false, /*cn_out=*/false);
