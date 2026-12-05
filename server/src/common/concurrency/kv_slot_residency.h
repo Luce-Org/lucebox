@@ -50,6 +50,7 @@ public:
         std::vector<uint8_t> resident;
         std::vector<float> scores;
         std::vector<uint8_t> has_score;
+        std::vector<uint8_t> recalled;
         bool valid() const { return tokens > 0 && !chunks.empty(); }
         size_t total_bytes() const {
             size_t n = 0;
@@ -76,6 +77,8 @@ public:
                    uint32_t shared_block_count = 0, int shared_tokens = 0);
 
     void on_tokens_written(int slot, int old_pos, int new_pos);
+
+    bool would_evict(int slot, int cur_pos, int add_tokens) const;
 
     bool ensure_capacity(int slot, int cur_pos, int add_tokens,
                          std::string & error);
@@ -131,6 +134,7 @@ private:
         bool resident = false;
         bool dirty    = false;
         bool pinned   = false;
+        bool recalled = false;
         uint64_t last_use = 0;
         float score = -1e30f;
         bool has_score = false;
@@ -153,8 +157,6 @@ private:
                       std::string & error);
     bool restore_chunks(SlotState & st, const std::vector<int> & chunk_indices,
                         std::string & error);
-    int pick_victim(const SlotState & st, int sealed_chunks,
-                    int cur_chunk, const std::vector<uint8_t> * keep_mask) const;
     std::shared_ptr<std::vector<uint8_t>> alloc_host_chunk(size_t bytes);
 
     PagedKvPool & pool_;

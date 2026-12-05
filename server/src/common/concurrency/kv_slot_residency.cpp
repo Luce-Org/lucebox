@@ -209,6 +209,7 @@ bool KvSlotResidency::evict_chunks(
         }
         ch.resident = false;
         ch.dirty = false;
+        ch.recalled = false;
         --st.resident_chunks;
         ++st.stats.evictions;
     }
@@ -299,32 +300,17 @@ bool KvSlotResidency::restore_chunks(
     return true;
 }
 
-int KvSlotResidency::pick_victim(
-        const SlotState & st, int sealed_chunks, int cur_chunk,
-        const std::vector<uint8_t> * keep_mask) const {
-    const int tail_floor = std::max(0, cur_chunk - cfg_.tail_window_chunks);
-    int best = -1;
-    bool best_scored = false;
-    float best_score = std::numeric_limits<float>::infinity();
-    uint64_t best_use = std::numeric_limits<uint64_t>::max();
-    const int lim = std::min(sealed_chunks, (int)st.chunks.size());
-    for (int c = 0; c < lim; ++c) {
-        const Chunk & ch = st.chunks[(size_t)c];
-        if (!ch.resident || ch.pinned || c == 0 || c < st.pinned_chunks) continue;
-        if (c >= tail_floor && !keep_mask) continue;
-        if (keep_mask && c < (int)keep_mask->size() && (*keep_mask)[(size_t)c]) continue;
-        if (ch.has_score) {
-            if (best < 0 || !best_scored || ch.score < best_score ||
-                (ch.score == best_score && ch.last_use < best_use)) {
-                best = c; best_scored = true; best_score = ch.score; best_use = ch.last_use;
-            }
-        } else if (!best_scored) {
-            if (best < 0 || ch.last_use < best_use) {
-                best = c; best_use = ch.last_use;
-            }
-        }
-    }
-    return best;
+bool KvSlotResidency::would_evict(
+        int slot, int cur_pos, int add_tokens) const {
+    if (slot < 0 || slot >= (int)slots_.size() || add_tokens <= 0) return false;
+    const SlotState & st = slots_[(size_t)slot];
+    if (!st.active) return false;
+    const int end_pos = cur_pos + add_tokens;
+    const int new_chunks_needed =
+        (end_pos + cfg_.chunk_tokens - 1) / cfg_.chunk_tokens -
+        (cur_pos + cfg_.chunk_tokens - 1) / cfg_.chunk_tokens;
+    return new_chunks_needed > 0 &&
+           st.resident_chunks + new_chunks_needed > budget_chunks_;
 }
 
 bool KvSlotResidency::ensure_capacity(
@@ -353,10 +339,16 @@ bool KvSlotResidency::ensure_capacity(
     std::vector<int> victims;
     victims.reserve((size_t)need_evict);
     // Pick all victims upfront, then execute ONE batched D2H + GPU sync.
+    // Two-tier victim preference:
+    //   Tier 0: ordinary (!recalled) chunks by oldest last_use first so
+    //           bounded Mode-5 / TF-Rewind recalled evidence survives long
+    //           decode traces while stale window / old thinking chunks roll.
+    //   Tier 1: recalled chunks by lowest score (tie-break last_use) only if
+    //           no ordinary sealed chunk remains eligible.
     const int tail_floor = std::max(0, cur_chunk - cfg_.tail_window_chunks);
     for (int k = 0; k < need_evict; ++k) {
         int best = -1;
-        bool best_scored = false;
+        bool best_recalled = true;
         float best_score = std::numeric_limits<float>::infinity();
         uint64_t best_use = std::numeric_limits<uint64_t>::max();
         const int lim = std::min(sealed_chunks, (int)st.chunks.size());
@@ -364,14 +356,15 @@ bool KvSlotResidency::ensure_capacity(
             if (picked_mask[(size_t)c]) continue;
             const Chunk & ch = st.chunks[(size_t)c];
             if (!ch.resident || ch.pinned || c == 0 || c < st.pinned_chunks || c >= tail_floor) continue;
-            if (ch.has_score) {
-                if (best < 0 || !best_scored || ch.score < best_score ||
-                    (ch.score == best_score && ch.last_use < best_use)) {
-                    best = c; best_scored = true; best_score = ch.score; best_use = ch.last_use;
+            if (!ch.recalled) {
+                if (best < 0 || best_recalled || ch.last_use < best_use) {
+                    best = c; best_recalled = false; best_use = ch.last_use;
                 }
-            } else if (!best_scored) {
-                if (best < 0 || ch.last_use < best_use) {
-                    best = c; best_use = ch.last_use;
+            } else if (best_recalled) {
+                const float sc = ch.has_score ? ch.score : -std::numeric_limits<float>::infinity();
+                if (best < 0 || sc < best_score ||
+                    (sc == best_score && ch.last_use < best_use)) {
+                    best = c; best_recalled = true; best_score = sc; best_use = ch.last_use;
                 }
             }
         }
@@ -456,7 +449,22 @@ bool KvSlotResidency::apply_recall(
             to_restore.push_back(c);
         }
     }
-    return restore_chunks(st, to_restore, error);
+    if (!restore_chunks(st, to_restore, error)) return false;
+
+    // Mark ONLY the bounded units explicitly selected by this recall as
+    // recalled (replacing any prior recall set) so decode evicts ordinary
+    // stale/thinking chunks before sacrificing recalled evidence.
+    for (Chunk & ch : st.chunks) ch.recalled = false;
+    for (int b : picked) {
+        const int c0 = b * rin.unit;
+        const int c1 = std::min(sealed, c0 + rin.unit);
+        for (int c = std::max(0, c0); c < c1 && c < (int)st.chunks.size(); ++c) {
+            if (st.chunks[(size_t)c].resident) {
+                st.chunks[(size_t)c].recalled = true;
+            }
+        }
+    }
+    return true;
 }
 
 bool KvSlotResidency::gather_k_planes(
@@ -667,6 +675,7 @@ bool KvSlotResidency::capture_snapshot(
     out.resident.assign((size_t)n_chunks, 0);
     out.scores.assign((size_t)n_chunks, -1e30f);
     out.has_score.assign((size_t)n_chunks, 0);
+    out.recalled.assign((size_t)n_chunks, 0);
 
     bool need_xfer = false;
     struct PendingD2h {
@@ -688,6 +697,7 @@ bool KvSlotResidency::capture_snapshot(
         out.resident[(size_t)c] = ch.resident ? 1 : 0;
         out.scores[(size_t)c] = ch.score;
         out.has_score[(size_t)c] = ch.has_score ? 1 : 0;
+        out.recalled[(size_t)c] = ch.recalled ? 1 : 0;
 
         if (!ch.resident) {
             if (ch.host && ch.host->size() == chunk_bytes_) {
@@ -779,6 +789,13 @@ void KvSlotResidency::build_restore_resident_mask(
     pick(0);
     pick(n_chunks - 1);
     for (int c = 1; c < n_pin; ++c) pick(c);
+    // Preserve previously-resident recalled chunks ahead of ordinary history
+    for (int c = n_chunks - 2; c >= n_pin && chosen < budget_chunks_; --c) {
+        if (c < (int)snap.resident.size() && snap.resident[(size_t)c] &&
+            c < (int)snap.recalled.size() && snap.recalled[(size_t)c]) {
+            pick(c);
+        }
+    }
     // Keep newest previously-resident chunks up to budget_chunks_
     for (int c = n_chunks - 2; c >= n_pin && chosen < budget_chunks_; --c) {
         if (c < (int)snap.resident.size() && snap.resident[(size_t)c]) pick(c);
@@ -825,6 +842,9 @@ bool KvSlotResidency::restore_snapshot(
         if (c < (int)snap.scores.size() && c < (int)snap.has_score.size()) {
             ch.score = snap.scores[(size_t)c];
             ch.has_score = snap.has_score[(size_t)c] != 0;
+        }
+        if (c < (int)snap.recalled.size()) {
+            ch.recalled = is_res && (snap.recalled[(size_t)c] != 0);
         }
         const bool is_partial_last = (c == n_chunks - 1) && (snap.tokens % cfg_.chunk_tokens != 0);
         if (!is_partial_last && snap.chunks[(size_t)c]) {

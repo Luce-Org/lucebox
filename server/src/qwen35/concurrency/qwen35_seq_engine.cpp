@@ -497,16 +497,8 @@ bool Qwen35SeqEngine::chain_spec_input_capable(
     // resident set: when verifying eff_width tokens would cross a chunk boundary
     // requiring eviction, let this single step run AR so eviction happens before
     // the target forward (exact parity with AR residency).
-    if (kvflash_) {
-        const int ct = kvflash_->chunk_tokens();
-        const int new_chunks =
-            (slot.cur_pos + eff_width + ct - 1) / ct -
-            (slot.cur_pos + ct - 1) / ct;
-        if (new_chunks > 0 &&
-            kvflash_->resident_chunks(input.slot) + new_chunks >
-                kvflash_->budget_chunks()) {
-            return false;
-        }
+    if (kvflash_ && kvflash_->would_evict(input.slot, slot.cur_pos, eff_width)) {
+        return false;
     }
     return true;
 }
@@ -1120,7 +1112,7 @@ SeqEngine::AdmitResult Qwen35SeqEngine::admit_with_prefix(
             snap->cur_pos == plan.restore.tokens) {
             const auto & ksnap = kvflash_prefix_snapshots_[(size_t)restore_index];
             const int preamble_end = kvflash_->config().preamble_reserve_tokens > 0
-                ? kvflash_preamble_end(prompt, b_.w_.im_start_id, b_.w_.system_id) : 0;
+                ? kvflash_preamble_end(prompt, b_.w_.im_start_id, b_.w_.system_id, b_.w_.user_id) : 0;
             std::vector<uint8_t> blk_mask, chk_mask;
             kvflash_->build_restore_resident_mask(ksnap, preamble_end, blk_mask, chk_mask);
             std::vector<uint32_t> block_table;
@@ -1672,11 +1664,12 @@ void Qwen35SeqEngine::kvflash_tr_arm_at_r(
     //     original_prompt_len would erase tokens already sent to the client),
     //  2) a grammar constraint is active (buffered preamble tokens would be
     //     sampled against an unadvanced grammar state), or
-    //  3) prompt_end is at max_ctx (no room to push even one preamble token).
+    //  3) prompt_end + kvflash_think_rewind_n_ >= max_ctx (not enough room
+    //     to capture the full think-rewind preamble without hitting max_ctx).
     const Qwen35Slot & seq = slots_.slot(slot);
     if (seq.original_prompt_len != prompt_end ||
         seq.sampler.constraint != nullptr ||
-        prompt_end + 1 >= slots_.max_context()) {
+        prompt_end + kvflash_think_rewind_n_ >= slots_.max_context()) {
         return;
     }
     PagedKvSequenceSnapshot seq_snap;
@@ -1847,7 +1840,7 @@ void Qwen35SeqEngine::kvflash_init_slot(
         int shared_tokens) {
     if (!kvflash_ || slot < 0 || slot >= (int)kvflash_uploaded_epoch_.size()) return;
     const int preamble_end = kvflash_->config().preamble_reserve_tokens > 0
-        ? kvflash_preamble_end(prompt, b_.w_.im_start_id, b_.w_.system_id) : 0;
+        ? kvflash_preamble_end(prompt, b_.w_.im_start_id, b_.w_.system_id, b_.w_.user_id) : 0;
     kvflash_->init_slot(
         slot, slots_.slot(slot).handle, preamble_end,
         shared_blocks, shared_block_count, shared_tokens);
@@ -2382,7 +2375,10 @@ SeqEngine::StepResult Qwen35SeqEngine::step_chain_spec(
         Qwen35SlotManager & slots;
         std::vector<int32_t> & seq_lens;
         ggml_tensor * device_seq_lens;
+        KvSlotResidency * kvflash;
+        std::vector<uint64_t> * kvflash_uploaded_epoch;
         std::vector<int> staged_slots;
+        std::vector<std::pair<int, int>> kvflash_staged;
         std::vector<int32_t> saved_seq_lens;
         bool device_lengths_dirty = false;
         bool committed = false;
@@ -2391,11 +2387,16 @@ SeqEngine::StepResult Qwen35SeqEngine::step_chain_spec(
                 Qwen35SlotManager & slots,
                 std::vector<int32_t> & seq_lens,
                 ggml_tensor * device_seq_lens,
+                KvSlotResidency * kvflash,
+                std::vector<uint64_t> * kvflash_uploaded_epoch,
                 size_t lane_count)
             : slots(slots), seq_lens(seq_lens),
               device_seq_lens(device_seq_lens),
+              kvflash(kvflash),
+              kvflash_uploaded_epoch(kvflash_uploaded_epoch),
               saved_seq_lens(seq_lens) {
             staged_slots.reserve(lane_count);
+            kvflash_staged.reserve(lane_count);
         }
 
         ~StagedRound() {
@@ -2409,6 +2410,17 @@ SeqEngine::StepResult Qwen35SeqEngine::step_chain_spec(
                     std::abort();
                 }
             }
+            if (kvflash) {
+                for (auto it = kvflash_staged.rbegin();
+                     it != kvflash_staged.rend(); ++it) {
+                    (void)kvflash->truncate(it->first, it->second);
+                    if (kvflash_uploaded_epoch &&
+                        it->first >= 0 &&
+                        it->first < static_cast<int>(kvflash_uploaded_epoch->size())) {
+                        (*kvflash_uploaded_epoch)[static_cast<size_t>(it->first)] = 0;
+                    }
+                }
+            }
             seq_lens = saved_seq_lens;
             if (!device_lengths_dirty) return;
             ggml_backend_tensor_set(
@@ -2417,8 +2429,12 @@ SeqEngine::StepResult Qwen35SeqEngine::step_chain_spec(
         }
 
         void track(int slot) { staged_slots.push_back(slot); }
+        void track_kvflash(int slot, int orig_pos) {
+            if (kvflash) kvflash_staged.emplace_back(slot, orig_pos);
+        }
     } staged_round(
         slots_, seq_lens_, b_.cache_.paged_kv_seq_lens,
+        kvflash_.get(), &kvflash_uploaded_epoch_,
         inputs.size());
 
     // AR peers write their ordinary rows in the same target forward. Host
@@ -2446,6 +2462,7 @@ SeqEngine::StepResult Qwen35SeqEngine::step_chain_spec(
         staged_round.track(lane.slot);
         if (kvflash_) {
             kvflash_->on_tokens_written(lane.slot, append.position, append.position + 1);
+            staged_round.track_kvflash(lane.slot, append.position);
             int res_tok = 0, pre_tok = 0;
             if (!kvflash_sync_slot_table(lane.slot, append.position + 1, -1, res_tok, pre_tok)) {
                 result.error = "compact AR kvflash dense block-table update failed";

@@ -1393,7 +1393,7 @@ int Qwen35Backend::kvflash_live_cut_peek(const std::vector<int32_t> & prompt) co
 // by reset() / deserialize() and clipped by truncate(), so every path that does one of those calls this.
 int Qwen35Backend::kvflash_apply_preamble_pin(const std::vector<int32_t> * ids, bool log) {
     if (kvflash_preamble_rows_ <= 0 || !kvflash_active()) return 0;
-    if (ids) kvflash_preamble_end_ = luce::common::kvflash_preamble_end(*ids, w_.im_start_id, w_.system_id);
+    if (ids) kvflash_preamble_end_ = luce::common::kvflash_preamble_end(*ids, w_.im_start_id, w_.system_id, w_.user_id);
     const int E = kvflash_preamble_end_;
     if (log && kvflash_preamble_rows_ > 0 && E > kvflash_preamble_rows_)
         std::fprintf(stderr, "[kvflash] preamble %d tok exceeds reserve %d\n", E, kvflash_preamble_rows_);

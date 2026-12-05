@@ -170,11 +170,23 @@ inline int kvflash_preamble_reserve_in_pool(int pool_tokens, int rows, int chunk
 
 // End of the preamble: when the prompt starts with `<|im_start|>system`, the index of the next
 // `<|im_start|>` (the Qwen template puts the tool schemas inside the system block, so this is
-// system + tools); otherwise 0 (no system block, an unknown id, or no turn after it).
-inline int kvflash_preamble_end(const std::vector<int32_t> & ids, int32_t im_start, int32_t system_role) {
-    if (im_start < 0 || system_role < 0 || ids.size() < 2 || ids[0] != im_start || ids[1] != system_role) return 0;
-    for (size_t i = 2; i < ids.size(); i++)
-        if (ids[i] == im_start) return (int)i;
+// system + tools); when `user_role >= 0` and the prompt is user-first (`<|im_start|>user`),
+// the index of the next `<|im_start|>` (or `ids.size()` for a single-turn user-only prompt) so
+// opening instructions/task stay pinned (bounded downstream by the preamble reserve); otherwise 0.
+inline int kvflash_preamble_end(
+        const std::vector<int32_t> & ids, int32_t im_start, int32_t system_role,
+        int32_t user_role = -1) {
+    if (im_start < 0 || ids.size() < 2 || ids[0] != im_start) return 0;
+    if (system_role >= 0 && ids[1] == system_role) {
+        for (size_t i = 2; i < ids.size(); i++)
+            if (ids[i] == im_start) return (int)i;
+        return 0;
+    }
+    if (user_role >= 0 && ids[1] == user_role) {
+        for (size_t i = 2; i < ids.size(); i++)
+            if (ids[i] == im_start) return (int)i;
+        return (int)ids.size();
+    }
     return 0;
 }
 
