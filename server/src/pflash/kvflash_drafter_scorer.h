@@ -9,7 +9,6 @@
 #pragma once
 
 #include "common/kvflash_pflash_map.h"
-#include "common/kvflash_uq.h"
 #include "kvflash_scorer.h"
 #include "pflash_compress.h"
 #include "pflash_drafter.h"

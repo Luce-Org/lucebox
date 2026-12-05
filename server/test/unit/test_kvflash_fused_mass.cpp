@@ -3,10 +3,7 @@
 
 #include "CppUnitTestFramework.hpp"
 
-#define KVFLASH_QK_PURE_ONLY
-#include "kvflash_exact_fast.h"
-#include "kvflash_exact_mass.h"
-#include "kvflash_fused_mass.h"
+#include "kvflash_fused_mass_ref.h"
 #include "kvflash_mass_synth.h"   // the reference scorer
 #include "kvflash_fused_mass_cuda.h"
 #ifdef LUCE_HAVE_KVFLASH_FUSED_MASS
@@ -57,17 +54,13 @@ struct FSynth {
 
 double rel(double a, double b) { return std::fabs(a - b) / std::max({std::fabs(a), std::fabs(b), 1e-30}); }
 
-struct Worst { double mean = 0, planes_vs_double = 0, planes_vs_fast = 0; bool ok = false; };
+struct Worst { double mean = 0, planes_vs_double = 0; bool ok = false; };
 
-// mean: fused vs kvflash_exact_mass_scores_multi (same float dot order, double lse). planes_vs_double: top/max from the float
-// reduce vs a double recomputation from the same partials (isolates the reduce). planes_vs_fast: top/max vs the fast scorer,
-// whose AVX dot order moves a single plane's logits by rounding, so its floor is a few 1e-6.
 Worst worst_vs_reference(const FSynth & s, double floor_abs) {
     Worst w;
-    std::vector<std::vector<float>> ref, got, fast;
-    std::vector<KvFlashMassPlanes> fp, gp;
+    std::vector<std::vector<float>> ref, got;
+    std::vector<KvFlashMassPlanes> gp;
     if (!kvflash_exact_mass_scores_multi(s.keys, s.d, s.qptrs(), ref, 2)) return w;
-    if (!kvflash_exact_mass_scores_fast_multi(s.keys, s.d, s.qptrs(), fast, 2, nullptr, &fp)) return w;
     KvFlashFusedPartials parts;
     if (!kvflash_fused_partials_ref(s.keys, s.d, s.qptrs(), parts)) return w;
     kvflash_fused_reduce_ref(parts, s.d, got, gp);
@@ -98,16 +91,14 @@ Worst worst_vs_reference(const FSynth & s, double floor_abs) {
             if (top > floor_abs) w.planes_vs_double = std::max(w.planes_vs_double, rel(top, gp[(size_t)i].top[k]));
             if (ref[(size_t)i][k] > floor_abs) w.mean = std::max(w.mean, rel(ref[(size_t)i][k], got[(size_t)i][k]));
             else if (std::fabs(ref[(size_t)i][k] - got[(size_t)i][k]) > 1e-9) w.mean = 1.0;
-            if (fp[(size_t)i].top[k] > floor_abs) w.planes_vs_fast = std::max(w.planes_vs_fast, rel(fp[(size_t)i].top[k], gp[(size_t)i].top[k]));
-            if (fp[(size_t)i].max[k] > floor_abs) w.planes_vs_fast = std::max(w.planes_vs_fast, rel(fp[(size_t)i].max[k], gp[(size_t)i].max[k]));
         }
     }
     return w;
 }
 
-bool check_worst(const Worst & w, double fast_tol) {
-    std::fprintf(stderr, "mean %.3g planes(double) %.3g planes(fast) %.3g\n", w.mean, w.planes_vs_double, w.planes_vs_fast);
-    return w.ok && w.mean <= 1e-6 && w.planes_vs_double <= 1e-6 && w.planes_vs_fast <= fast_tol;
+bool check_worst(const Worst & w, double) {
+    std::fprintf(stderr, "mean %.3g planes(double) %.3g\n", w.mean, w.planes_vs_double);
+    return w.ok && w.mean <= 1e-6 && w.planes_vs_double <= 1e-6;
 }
 }  // namespace
 
@@ -154,63 +145,70 @@ TEST_CASE(KvflashFusedMassFixture, q8_reference_is_close_to_the_float_scorer) {
     CHECK(w < 0.1);
 }
 
-// The caller asks for the fused kernel before every call; after one failed run the answer stays no.
-TEST_CASE(KvflashFusedMassFixture, fused_latch_stays_off_after_the_first_failure) {
-    KvFlashFusedLatch f;
-    CHECK(!f.on());
-    f.set(true);  CHECK(f.on());
-    f.set(false); CHECK(!f.on());
-    f.set(true);  CHECK(f.on());
-    f.fail();     CHECK(!f.on());
-    f.set(true);  CHECK(!f.on());   // qwen35_backend's per-call set_fused(true) does not re-arm it
-    f.set(false); f.set(true); CHECK(!f.on());
-}
-
 #ifdef LUCE_HAVE_KVFLASH_FUSED_MASS
 namespace {
-// Device run of the fused kernel on `s` (Q8_0): chunks alternate between the pool tensors (shuffled blocks) and the device copy.
+// Device run of the production paged fused kernel on `s` (Q8_0): chunks live in
+// scattered paged blocks (block_size=16 when ct>=16, else ct).
 // Returns the worst relative difference against the CPU reference with the same numerics; -1 on a setup failure.
 double fused_gpu_worst(const FSynth & s, size_t max_partial_bytes, double floor_abs, int * tiles, int impl = 0) {
     ggml_backend_t be = ggml_backend_cuda_init(0);
     if (!be) SKIP("no CUDA/HIP device");
     const int L = s.d.n_layers, HK = s.d.n_kv_heads, D = s.d.head_dim, ct = s.ct, C = s.C, nq = (int)s.q.size();
     const int LH = L * s.d.n_q_heads, nblk = D / 32;
-    const int NB = C / 2 + 3, cap = C + 5;
-    ggml_init_params ip{ggml_tensor_overhead() * (size_t)(2 * L + 4), nullptr, true};
+    const int bs = (ct % 16 == 0) ? 16 : ct;
+    const int bpc = ct / bs;
+    const int total_phys = C * bpc + 5;
+    ggml_init_params ip{ggml_tensor_overhead() * (size_t)(L + 4), nullptr, true};
     ggml_context * ctx = ggml_init(ip);
-    std::vector<ggml_tensor *> pool, copy;
+    std::vector<ggml_tensor *> pool;
     for (int l = 0; l < L; l++) {
-        pool.push_back(ggml_new_tensor_3d(ctx, GGML_TYPE_Q8_0, D, (int64_t)NB * ct, HK));
-        copy.push_back(ggml_new_tensor_3d(ctx, GGML_TYPE_Q8_0, D, (int64_t)cap * ct, HK));
+        pool.push_back(ggml_new_tensor_3d(ctx, GGML_TYPE_Q8_0, D, (int64_t)total_phys * bs, HK));
     }
     ggml_backend_buffer_t buf = ggml_backend_alloc_ctx_tensors(ctx, be);
-    if (!buf) return -1;
-    KvFlashFusedK k;
-    k.src.resize((size_t)C);
-    int nextblk = NB - 1;
-    for (int c = 0; c < C; c++) k.src[(size_t)c] = (c % 2 == 0 && nextblk >= 0) ? nextblk-- : -1 - c;   // pool blocks in reverse, rest in the copy
-    for (int l = 0; l < L; l++)
-        for (int h = 0; h < HK; h++)
-            for (int c = 0; c < C; c++) {
-                const uint8_t * seg = s.keys.seg(c, l, h);
-                const int sc = k.src[(size_t)c];
-                ggml_tensor * t = sc >= 0 ? pool[(size_t)l] : copy[(size_t)l];
-                const size_t at = (size_t)h * t->nb[2] + (size_t)(sc >= 0 ? sc : -1 - sc) * ct * t->nb[1];
-                ggml_backend_tensor_set(t, seg, at, s.seg_bytes);
+    if (!buf) { ggml_free(ctx); ggml_backend_free(be); return -1; }
+
+    KvFlashFusedPagedK pk;
+    pk.block_size = bs;
+    pk.chunk_k2_slot.assign((size_t)C, -1);
+    pk.chunk_blocks.assign((size_t)C * (size_t)bpc, -1);
+    const size_t blk_bytes = (size_t)bs * ggml_row_size(GGML_TYPE_Q8_0, D);
+    for (int c = 0; c < C; c++) {
+        for (int b = 0; b < bpc; b++) {
+            const int32_t pb = total_phys - 1 - (c * bpc + b);   // reversed physical blocks
+            pk.chunk_blocks[(size_t)c * (size_t)bpc + (size_t)b] = pb;
+            for (int l = 0; l < L; l++) {
+                for (int h = 0; h < HK; h++) {
+                    const uint8_t * seg = s.keys.seg(c, l, h) + (size_t)b * blk_bytes;
+                    const size_t at = (size_t)h * pool[(size_t)l]->nb[2] + (size_t)pb * blk_bytes;
+                    ggml_backend_tensor_set(pool[(size_t)l], seg, at, blk_bytes);
+                }
             }
-    for (int l = 0; l < L; l++) { k.pool.push_back((const uint8_t *)pool[(size_t)l]->data); k.copy.push_back((const uint8_t *)copy[(size_t)l]->data); }
-    k.pool_nb2 = pool[0]->nb[2]; k.copy_nb2 = copy[0]->nb[2];
-    std::vector<int8_t> q8(s.q.size() * (size_t)LH * D); std::vector<float> qd(s.q.size() * (size_t)LH * nblk);
-    for (size_t i = 0; i < s.q.size(); i++) kvflash_quantize_q8_1(s.q[i].data(), LH * D, &q8[i * LH * D], &qd[i * LH * nblk]);
+        }
+    }
+    for (int l = 0; l < L; l++) pk.pool.push_back((const uint8_t *)pool[(size_t)l]->data);
+    pk.pool_nb2 = pool[0]->nb[2];
+    std::vector<int8_t> q8(s.q.size() * (size_t)LH * D);
+    std::vector<float> qd(s.q.size() * (size_t)LH * nblk);
+    std::vector<float> qsum(s.q.size() * (size_t)LH * nblk);
+    for (size_t i = 0; i < s.q.size(); i++) {
+        for (int x = 0; x < LH; x++) {
+            const size_t row = i * (size_t)LH + (size_t)x;
+            kvflash_quantize_q8_1_with_sum(
+                s.q[i].data() + (size_t)x * D, D,
+                &q8[row * D], &qd[row * nblk], &qsum[row * nblk]);
+        }
+    }
     KvFlashFusedGeom g; g.L = L; g.HK = HK; g.Hq = s.d.n_q_heads; g.D = D; g.ct = ct; g.C = C; g.nq = nq; g.impl = impl;
     KvFlashFusedWs * ws = kvflash_fused_ws_new();
     std::vector<float> om((size_t)nq * C), ot((size_t)nq * C), ox((size_t)nq * C);
     KvFlashFusedTiming tm;
     std::string err;
-    const bool ok = kvflash_fused_run(ws, g, k, q8.data(), qd.data(), max_partial_bytes, om.data(), ot.data(), ox.data(), &tm, &err);
+    const bool ok = kvflash_fused_run_paged(
+        ws, g, pk, q8.data(), qd.data(), qsum.data(),
+        max_partial_bytes, om.data(), ot.data(), ox.data(), &tm, &err);
     kvflash_fused_ws_free(ws);
     ggml_backend_buffer_free(buf); ggml_free(ctx); ggml_backend_free(be);
-    if (!ok) { std::fprintf(stderr, "fused run failed: %s\n", err.c_str()); return -1; }
+    if (!ok) { std::fprintf(stderr, "fused paged run failed: %s\n", err.c_str()); return -1; }
     if (tiles) *tiles = tm.tiles;
     KvFlashFusedPartials parts;
     if (!kvflash_fused_partials_q8_ref(s.keys, s.d, nq, q8.data(), qd.data(), parts)) return -1;
@@ -301,11 +299,15 @@ TEST_CASE(KvflashFusedMassFixture, device_failed_run_leaves_no_cuda_error_behind
         SKIP("device shares host memory: an oversized cudaMalloc is not refused");
     }
     KvFlashFusedGeom g; g.L = 1; g.HK = 1; g.Hq = 1; g.D = 256; g.ct = 64; g.C = 1; g.nq = 1 << 30;
-    KvFlashFusedK k; k.pool = {nullptr}; k.src = {0};
+    KvFlashFusedPagedK pk;
+    pk.pool = {nullptr};
+    pk.block_size = 16;
+    pk.chunk_k2_slot = {-1};
+    pk.chunk_blocks = {0, 1, 2, 3};
     KvFlashFusedWs * ws = kvflash_fused_ws_new();
-    int8_t q8 = 0; float qd = 0, o = 0;   // never read: the query buffer allocation fails first
+    int8_t q8 = 0; float qd = 0, qsum = 0, o = 0;   // never read: the query buffer allocation fails first
     std::string err;
-    CHECK(!kvflash_fused_run(ws, g, k, &q8, &qd, (size_t)1 << 30, &o, &o, &o, nullptr, &err));
+    CHECK(!kvflash_fused_run_paged(ws, g, pk, &q8, &qd, &qsum, (size_t)1 << 30, &o, &o, &o, nullptr, &err));
     CHECK(err.find("cudaMalloc") != std::string::npos);
     kvflash_fused_ws_free(ws);
     ggml_backend_free(be);
@@ -338,14 +340,17 @@ TEST_CASE(KvflashFusedMassFixture, bench_device_kernel_when_asked) {
     for (auto * t : pool)
         for (size_t off = 0; off < ggml_nbytes(t); off += blob.size())
             ggml_backend_tensor_set(t, blob.data(), off, std::min(blob.size(), ggml_nbytes(t) - off));
-    KvFlashFusedK k;
-    k.src.resize((size_t)C);
-    for (int c = 0; c < C; c++) k.src[(size_t)c] = c;
-    for (auto * t : pool) k.pool.push_back((const uint8_t *)t->data);
-    k.pool_nb2 = pool[0]->nb[2];
+    KvFlashFusedPagedK pk;
+    pk.block_size = 16;
+    pk.chunk_k2_slot.assign((size_t)C, -1);
+    pk.chunk_blocks.resize((size_t)C * 4);
+    for (int i = 0; i < C * 4; i++) pk.chunk_blocks[(size_t)i] = i;
+    for (auto * t : pool) pk.pool.push_back((const uint8_t *)t->data);
+    pk.pool_nb2 = pool[0]->nb[2];
     const size_t LH = (size_t)L * Hq;
     std::vector<int8_t> q8((size_t)nq * LH * D);
     std::vector<float> qd((size_t)nq * LH * nblk);
+    std::vector<float> qsum((size_t)nq * LH * nblk, 0.0f);
     for (auto & v : q8) v = (int8_t)((int)(rng() % 255) - 127);
     for (auto & v : qd) v = 0.01f;
     KvFlashFusedGeom g; g.L = L; g.HK = HK; g.Hq = Hq; g.D = D; g.ct = ct; g.C = C; g.nq = nq;
@@ -354,11 +359,243 @@ TEST_CASE(KvflashFusedMassFixture, bench_device_kernel_when_asked) {
     KvFlashFusedTiming tm;
     std::string err;
     for (int rep = 0; rep < 3; rep++) {
-        REQUIRE(kvflash_fused_run(ws, g, k, q8.data(), qd.data(), (size_t)256 << 20, a.data(), b.data(), c2.data(), &tm, &err));
+        REQUIRE(kvflash_fused_run_paged(ws, g, pk, q8.data(), qd.data(), qsum.data(), (size_t)256 << 20, a.data(), b.data(), c2.data(), &tm, &err));
         std::fprintf(stderr, "bench C=%d: up %.1f kernel %.1f reduce %.1f down %.1f ms, tiles %d, partials %.0f MiB\n", C, tm.up_ms, tm.kernel_ms,
                      tm.reduce_ms, tm.down_ms, tm.tiles, tm.partial_bytes / 1048576.0);
     }
     kvflash_fused_ws_free(ws);
     ggml_backend_buffer_free(buf); ggml_free(ctx); ggml_backend_free(be);
+}
+
+// Upgrade A1: paged resident Q8_0 chunks (scattered 16-tok physical blocks) +
+// on-GPU 2-bit K2 quantization & host K2 upload match reference numerics & needle recall.
+TEST_CASE(KvflashFusedMassFixture, paged_resident_and_k2_archive_match_reference) {
+    ggml_backend_t be = ggml_backend_cuda_init(0);
+    if (!be) SKIP("no CUDA/HIP device");
+
+    FSynth s;
+    const int L = 2, Hq = 24, HK = 4, D = 256, C = 24, ct = 64, bs = 16, bpc = ct / bs, nq = 6;
+    s.build(GGML_TYPE_Q8_0, L, Hq, HK, D, C, ct, nq, 77);
+    const int LH = L * Hq, nblk = D / 32;
+
+    // Allocate a paged Q8_0 K pool holding all C * bpc physical blocks in shuffled order.
+    const int total_phys = C * bpc + 7;
+    ggml_init_params ip{ggml_tensor_overhead() * (size_t)(L + 4), nullptr, true};
+    ggml_context * ctx = ggml_init(ip);
+    std::vector<ggml_tensor *> pool;
+    for (int l = 0; l < L; ++l) {
+        pool.push_back(ggml_new_tensor_3d(ctx, GGML_TYPE_Q8_0, D, (int64_t)total_phys * bs, HK));
+    }
+    ggml_backend_buffer_t buf = ggml_backend_alloc_ctx_tensors(ctx, be);
+    REQUIRE(buf != nullptr);
+
+    std::vector<int32_t> chunk_blocks((size_t)C * bpc, -1);
+    std::vector<int32_t> perm((size_t)total_phys);
+    for (int i = 0; i < total_phys; ++i) perm[(size_t)i] = total_phys - 1 - i;
+    const size_t blk_bytes = (size_t)bs * ggml_row_size(GGML_TYPE_Q8_0, D);
+    for (int c = 0; c < C; ++c) {
+        for (int b = 0; b < bpc; ++b) {
+            const int32_t pb = perm[(size_t)c * bpc + (size_t)b];
+            chunk_blocks[(size_t)c * bpc + (size_t)b] = pb;
+            for (int l = 0; l < L; ++l) {
+                for (int h = 0; h < HK; ++h) {
+                    const uint8_t * seg = s.keys.seg(c, l, h) + (size_t)b * blk_bytes;
+                    const size_t at = (size_t)h * pool[(size_t)l]->nb[2] + (size_t)pb * blk_bytes;
+                    ggml_backend_tensor_set(pool[(size_t)l], seg, at, blk_bytes);
+                }
+            }
+        }
+    }
+
+    std::vector<int8_t> q8((size_t)nq * LH * D);
+    std::vector<float>  qd((size_t)nq * LH * nblk);
+    std::vector<float>  qsum((size_t)nq * LH * nblk);
+    for (int i = 0; i < nq; ++i) {
+        for (int x = 0; x < LH; ++x) {
+            const size_t row = (size_t)i * LH + (size_t)x;
+            kvflash_quantize_q8_1_with_sum(
+                s.q[(size_t)i].data() + (size_t)x * D, D,
+                q8.data() + row * D, qd.data() + row * nblk, qsum.data() + row * nblk);
+        }
+    }
+
+    // 1) All chunks resident paged Q8_0 -> must match kvflash_fused_partials_q8_ref to <= 1e-5.
+    KvFlashFusedPagedK pk;
+    for (int l = 0; l < L; ++l) pk.pool.push_back((const uint8_t *)pool[(size_t)l]->data);
+    pk.pool_nb2 = pool[0]->nb[2];
+    pk.block_size = bs;
+    pk.chunk_k2_slot.assign((size_t)C, -1);
+    pk.chunk_blocks = chunk_blocks;
+
+    KvFlashFusedGeom g;
+    g.L = L; g.HK = HK; g.Hq = Hq; g.D = D; g.ct = ct; g.C = C; g.nq = nq;
+    KvFlashFusedWs * ws = kvflash_fused_ws_new();
+    std::vector<float> om((size_t)nq * C), ot((size_t)nq * C), ox((size_t)nq * C);
+    std::string err;
+    REQUIRE(kvflash_fused_run_paged(ws, g, pk, q8.data(), qd.data(), qsum.data(),
+                                    (size_t)128 << 20, om.data(), ot.data(), ox.data(), nullptr, &err));
+
+    KvFlashFusedPartials parts;
+    REQUIRE(kvflash_fused_partials_q8_ref(s.keys, s.d, nq, q8.data(), qd.data(), parts));
+    std::vector<std::vector<float>> ro; std::vector<KvFlashMassPlanes> rp;
+    kvflash_fused_reduce_ref(parts, s.d, ro, rp);
+    double worst = 0.0;
+    for (int i = 0; i < nq; ++i) {
+        for (int c = 0; c < C; ++c) {
+            const size_t o = (size_t)i * C + (size_t)c;
+            if (ro[(size_t)i][(size_t)c] > 1e-8) worst = std::max(worst, rel(ro[(size_t)i][(size_t)c], om[o]));
+            if (rp[(size_t)i].top[(size_t)c] > 1e-8) worst = std::max(worst, rel(rp[(size_t)i].top[(size_t)c], ot[o]));
+        }
+    }
+    std::fprintf(stderr, "paged resident Q8_0 vs ref worst %.3g\n", worst);
+    CHECK(worst <= 1e-5);
+
+    // 2) Quantize odd chunks on GPU via kvflash_k2_quantize_paged_q8 AND verify
+    //    host-quantized K2 produces matching scores on the same chunks.
+    const size_t k2_cbytes = kvflash_k2_chunk_bytes(L, HK, ct, D);
+    REQUIRE(k2_cbytes == (size_t)L * HK * ct * nblk * 12);
+    void * k2_dev = kvflash_k2_device_alloc((size_t)C * k2_cbytes, &err);
+    REQUIRE(k2_dev != nullptr);
+
+    std::vector<int32_t> ev_phys, ev_dst;
+    for (int c = 1; c < C; c += 2) {
+        for (int b = 0; b < bpc; ++b) ev_phys.push_back(chunk_blocks[(size_t)c * bpc + (size_t)b]);
+        ev_dst.push_back(c);
+        pk.chunk_k2_slot[(size_t)c] = c;
+    }
+    REQUIRE(kvflash_k2_quantize_paged_q8(ws, pk.pool, pk.pool_nb2, L, HK, D, ct, bs,
+                                         ev_phys, ev_dst, k2_dev, &err));
+    pk.k2_dev = k2_dev;
+
+    std::vector<float> om_gpu((size_t)nq * C), ot_gpu((size_t)nq * C), ox_gpu((size_t)nq * C);
+    REQUIRE(kvflash_fused_run_paged(ws, g, pk, q8.data(), qd.data(), qsum.data(),
+                                    (size_t)128 << 20, om_gpu.data(), ot_gpu.data(), ox_gpu.data(), nullptr, &err));
+
+    // Also upload host-quantized K2 for those exact same odd chunks and confirm parity.
+    void * k2_dev_host = kvflash_k2_device_alloc((size_t)C * k2_cbytes, &err);
+    REQUIRE(k2_dev_host != nullptr);
+    const size_t blks_per_plane = (size_t)ct * nblk;
+    std::vector<KvFlashK2Block> host_k2((size_t)L * HK * blks_per_plane);
+    for (int c = 1; c < C; c += 2) {
+        for (int l = 0; l < L; ++l) {
+            for (int h = 0; h < HK; ++h) {
+                const uint8_t * seg = s.keys.seg(c, l, h);
+                KvFlashK2Block * dst = host_k2.data() + ((size_t)l * HK + (size_t)h) * blks_per_plane;
+                for (size_t b = 0; b < blks_per_plane; ++b) {
+                    kvflash_k2_quantize_q8_block_host(seg + b * 34, dst[b]);
+                }
+            }
+        }
+        REQUIRE(kvflash_k2_upload_chunk(k2_dev_host, (size_t)c * k2_cbytes, host_k2.data(), k2_cbytes, &err));
+    }
+    pk.k2_dev = k2_dev_host;
+    std::vector<float> om_hst((size_t)nq * C), ot_hst((size_t)nq * C), ox_hst((size_t)nq * C);
+    REQUIRE(kvflash_fused_run_paged(ws, g, pk, q8.data(), qd.data(), qsum.data(),
+                                    (size_t)128 << 20, om_hst.data(), ot_hst.data(), ox_hst.data(), nullptr, &err));
+
+    double gpu_vs_host = 0.0;
+    for (size_t i = 0; i < ot_gpu.size(); ++i) {
+        if (ot_gpu[i] > 1e-6f) gpu_vs_host = std::max(gpu_vs_host, rel(ot_gpu[i], ot_hst[i]));
+    }
+    std::fprintf(stderr, "K2 GPU-quant vs host-quant worst rel diff %.3g\n", gpu_vs_host);
+    CHECK(gpu_vs_host <= 1e-2);
+
+    // 3) Overflow streaming across multi-tile queries: move 8 odd chunks to
+    //    overflow_chunks using only 2 disjoint scratch slots (0, 2) and force
+    //    tiles >= 2; must match ot_hst bit-for-bit (<= 1e-6).
+    std::vector<std::vector<uint8_t>> packed_host_q8;
+    KvFlashFusedPagedK pk_ov = pk;
+    pk_ov.k2_dev = k2_dev_host;
+    pk_ov.k2_dev_mut = k2_dev_host;
+    pk_ov.overflow_scratch_slots = {0, 2};
+    const size_t q8_plane_bytes = blks_per_plane * 34;
+    for (int c = 7; c < C; c += 2) {
+        std::vector<uint8_t> buf_c((size_t)L * HK * q8_plane_bytes);
+        for (int l = 0; l < L; ++l) {
+            for (int h = 0; h < HK; ++h) {
+                std::memcpy(buf_c.data() + ((size_t)l * HK + (size_t)h) * q8_plane_bytes,
+                            s.keys.seg(c, l, h), q8_plane_bytes);
+            }
+        }
+        packed_host_q8.push_back(std::move(buf_c));
+        pk_ov.chunk_k2_slot[(size_t)c] = -2;
+        pk_ov.overflow_chunks.push_back(c);
+    }
+    for (const auto & bc : packed_host_q8) pk_ov.overflow_host_q8.push_back(bc.data());
+
+    std::vector<float> om_ov((size_t)nq * C), ot_ov((size_t)nq * C), ox_ov((size_t)nq * C);
+    KvFlashFusedTiming tm_ov;
+    // Small partial budget forces >= 3 query tiles to prove cached slots are never clobbered.
+    const size_t small_partials = (size_t)LH * C * 2 * sizeof(float) * 2;
+    REQUIRE(kvflash_fused_run_paged(ws, g, pk_ov, q8.data(), qd.data(), qsum.data(),
+                                    small_partials, om_ov.data(), ot_ov.data(), ox_ov.data(), &tm_ov, &err));
+    CHECK(tm_ov.tiles >= 3);
+    double ov_diff = 0.0;
+    for (size_t i = 0; i < ot_hst.size(); ++i) {
+        if (ot_hst[i] > 1e-8f) ov_diff = std::max(ov_diff, rel(ot_hst[i], ot_ov[i]));
+        if (om_hst[i] > 1e-8f) ov_diff = std::max(ov_diff, rel(om_hst[i], om_ov[i]));
+    }
+    std::fprintf(stderr, "K2 overflow streaming (%d tiles) vs full archive worst %.3g\n", tm_ov.tiles, ov_diff);
+    CHECK(ov_diff <= 1e-6);
+
+    kvflash_k2_device_free(k2_dev_host);
+    kvflash_k2_device_free(k2_dev);
+    kvflash_fused_ws_free(ws);
+    ggml_backend_buffer_free(buf); ggml_free(ctx); ggml_backend_free(be);
+}
+
+// Regression test: mantissa-carry FP16 rounding matches IEEE RNE /
+// CUDA __float2half byte-for-byte on host and device K2 quantizers.
+TEST_CASE(KvflashFusedMassFixture, fp32_to_fp16_mantissa_carry_and_host_device_byte_parity) {
+    // Exact Q8_0 vector: scale = 0.01580810546875, 16x126 + 16x127 -> mean = 1.999725341796875
+    // Must round-to-nearest-even to 0x4000 (2.0), NOT 0x3C00 (1.0).
+    CHECK(kvflash_fp32_to_fp16(1.999725341796875f) == 0x4000u);
+    CHECK(kvflash_fp32_to_fp16(-1.999725341796875f) == 0xC000u);
+    CHECK(kvflash_fp32_to_fp16(0.0f) == 0x0000u);
+    CHECK(kvflash_fp32_to_fp16(65504.0f) == 0x7BFFu);
+
+    uint8_t q8_blk[34];
+    const uint16_t d_h = kvflash_fp32_to_fp16(0.01580810546875f);
+    std::memcpy(q8_blk, &d_h, 2);
+    for (int j = 0; j < 16; ++j) q8_blk[2 + j] = (uint8_t)(int8_t)126;
+    for (int j = 16; j < 32; ++j) q8_blk[2 + j] = (uint8_t)(int8_t)127;
+
+    KvFlashK2Block hk2{};
+    kvflash_k2_quantize_q8_block_host(q8_blk, hk2);
+    CHECK(hk2.m_f16 == 0x4000u);
+
+    ggml_backend_t be = ggml_backend_cuda_init(0);
+    if (!be) SKIP("no CUDA/HIP device");
+    const int L = 1, HK = 1, D = 32, ct = 16, bs = 16;
+    ggml_init_params ip{ggml_tensor_overhead() * 8, nullptr, true};
+    ggml_context * ctx = ggml_init(ip);
+    ggml_tensor * tk = ggml_new_tensor_3d(ctx, GGML_TYPE_Q8_0, D, ct, HK);
+    ggml_backend_buffer_t buf = ggml_backend_alloc_ctx_tensors(ctx, be);
+    REQUIRE(buf != nullptr);
+    std::vector<uint8_t> chunk_bytes((size_t)ct * 34);
+    for (int t = 0; t < ct; ++t) std::memcpy(chunk_bytes.data() + (size_t)t * 34, q8_blk, 34);
+    ggml_backend_tensor_set(tk, chunk_bytes.data(), 0, chunk_bytes.size());
+
+    std::string err;
+    void * k2_dev = kvflash_k2_device_alloc(kvflash_k2_chunk_bytes(L, HK, ct, D), &err);
+    REQUIRE(k2_dev != nullptr);
+    KvFlashFusedWs * ws = kvflash_fused_ws_new();
+    std::vector<const uint8_t *> pk = {(const uint8_t *)tk->data};
+    REQUIRE(kvflash_k2_quantize_paged_q8(
+        ws, pk, tk->nb[2], L, HK, D, ct, bs, {0}, {0}, k2_dev, &err));
+
+    std::vector<KvFlashK2Block> dk2((size_t)ct);
+    ggml_tensor tk2_alias = *tk;
+    tk2_alias.data = k2_dev;
+    tk2_alias.nb[0] = 1;
+    ggml_backend_tensor_get(&tk2_alias, dk2.data(), 0, dk2.size() * sizeof(KvFlashK2Block));
+
+    CHECK(std::memcmp(&dk2[0], &hk2, sizeof(KvFlashK2Block)) == 0);
+
+    kvflash_fused_ws_free(ws);
+    kvflash_k2_device_free(k2_dev);
+    ggml_backend_buffer_free(buf);
+    ggml_free(ctx);
+    ggml_backend_free(be);
 }
 #endif

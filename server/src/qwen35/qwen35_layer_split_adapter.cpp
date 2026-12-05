@@ -539,6 +539,7 @@ int Qwen35LayerSplitAdapter::prefill_chunk_tokens() const {
 bool Qwen35LayerSplitAdapter::prefill(const std::vector<int32_t> & prompt,
                                       int base_pos, int & last_tok) {
     if (prompt.empty()) return false;
+    if (kvflash_active()) kvflash_pager_.set_decode_start(-1);
     if (base_pos < 0 || base_pos + (int)prompt.size() > cfg_.device.max_ctx) {
         std::fprintf(stderr,
             "[target-split] prompt range [%d,%zu) exceeds max_ctx (%d)\n",
@@ -1289,6 +1290,9 @@ bool Qwen35LayerSplitAdapter::decode_ar(
         std::vector<int32_t> & out_tokens,
         const DaemonIO & io) {
     if (budget.remaining() <= 0) return true;
+    if (kvflash_active() && out_tokens.empty()) {
+        kvflash_pager_.set_decode_start(committed);
+    }
     const auto & w = shards_.front().weights;
     const int vocab = w.n_vocab;
     const bool ok = run_layer_split_ar_decode(
@@ -1337,6 +1341,9 @@ bool Qwen35LayerSplitAdapter::decode_dflash(
         std::vector<int32_t> & out_tokens, const DaemonIO & io,
         float & accept_rate_out) {
     accept_rate_out = 0.0f;
+    if (kvflash_active() && out_tokens.empty()) {
+        kvflash_pager_.set_decode_start(base_pos + (int)prompt.size());
+    }
     const bool use_remote_draft = remote_draft_.active();
     Qwen35LayerSplitDFlashTarget target(
         shards_, use_remote_draft ? nullptr : &feature_ring_,

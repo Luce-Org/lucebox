@@ -440,9 +440,15 @@ KvCache::PlanStatus KvCache::plan(const KvPlanQuery & query, KvPlan & out) {
         ? disk_.longest_prefix(prompt,
             mode == DiskPrefixCacheMode::Full ? nullptr : &scoped_lengths)
         : DiskPrefixCache::PrefixProbe{};
-    if (read_ && read_->owner != query.owner) drop_read();
-    if (probe.cur_pos > plan.restore.tokens && probe.cur_pos == probe.len &&
-        probe.cur_pos < (int)prompt.size()) {
+    const bool wants_disk = probe.cur_pos > plan.restore.tokens &&
+        probe.cur_pos == probe.len && probe.cur_pos < (int)prompt.size();
+    if (wants_disk) {
+        // Another request's disk read is already in flight: do not cancel it
+        // (the scheduler holds loading requests in a side list so unrelated
+        // RAM-hit / cold requests can proceed without head-of-line blocking).
+        if (read_ && read_->owner != query.owner) {
+            return PlanStatus::loading;
+        }
         if (!read_) {
             read_.emplace();
             read_->owner = query.owner;
@@ -634,9 +640,65 @@ void KvCache::restored(const KvPlan & plan, const PrefixStoreAdmission & prefix,
     }
 }
 
+PrefixCaptureTxn KvCache::plan_followup_capture(
+        const std::vector<int32_t> & prompt, int committed_tokens, int committed_slot) {
+    if (!engine_ || !engine_->supported() || committed_tokens <= 0 ||
+        committed_tokens >= (int)prompt.size() - 1) {
+        return {};
+    }
+    EngineCheckpoints & engine = *engine_;
+    PrefixCache::InlineReservation capture = index_.reserve_inline_snap(
+        prompt, committed_tokens, /*prefer_head=*/false, /*forced_cut=*/0,
+        committed_slot,
+        [&engine](int target_cut) { return engine.estimate_bytes(target_cut); },
+        /*reachable_from=*/0, checkpoints_.restore_point_spacing(),
+        /*learned_cut=*/false, committed_slot, nullptr);
+    if (!capture.active() || capture.slot() == committed_slot ||
+        capture.target_cut() <= committed_tokens) {
+        capture.cancel();
+        return {};
+    }
+    PrefixCaptureTicket ticket;
+    ticket.id = next_capture_id_++;
+    if (next_capture_id_ == 0) next_capture_id_ = 1;
+    ticket.checkpoint = EngineCheckpoints::ref(
+        Checkpoint::of_cache_slot(capture.slot()), capture.target_cut());
+    return PrefixCaptureTxn(std::move(capture), engine.engine(), ticket);
+}
+
+PrefixCaptureTxn KvCache::plan_post_decode_capture(
+        const std::vector<int32_t> & full_tokens, int prompt_len, int keep_slot) {
+    if (!engine_ || !engine_->supported() || prompt_len <= 0 ||
+        (int)full_tokens.size() <= prompt_len) {
+        return {};
+    }
+    EngineCheckpoints & engine = *engine_;
+    const int target = (int)full_tokens.size();
+    const std::vector<int> bounds = {target};
+    PrefixCache::InlineReservation capture = index_.reserve_inline_snap(
+        full_tokens, prompt_len, /*prefer_head=*/false, /*forced_cut=*/target,
+        keep_slot,
+        [&engine](int target_cut) { return engine.estimate_bytes(target_cut); },
+        /*reachable_from=*/0, /*restore_point_spacing=*/0,
+        /*learned_cut=*/false, keep_slot, &bounds,
+        /*credit_superseded=*/false);
+    if (!capture.active() || capture.slot() == keep_slot ||
+        capture.target_cut() != target) {
+        capture.cancel();
+        return {};
+    }
+    PrefixCaptureTicket ticket;
+    ticket.id = next_capture_id_++;
+    if (next_capture_id_ == 0) next_capture_id_ = 1;
+    ticket.checkpoint = EngineCheckpoints::ref(
+        Checkpoint::of_cache_slot(capture.slot()), capture.target_cut());
+    return PrefixCaptureTxn(std::move(capture), engine.engine(), ticket);
+}
+
 void KvCache::captured(PrefixCaptureTxn & capture, const PrefixStoreEvent & event,
                        const std::vector<int32_t> & prompt, DiskPrefixCacheMode mode,
-                       const std::function<std::string()> & aux) {
+                       const std::function<std::string()> & aux,
+                       bool trim) {
     index_.record_capture_attempt(
         event.elapsed_us, event.status == PrefixStoreEvent::Status::saved);
     using Resolution = PrefixCaptureTxn::Resolution;
@@ -682,11 +744,12 @@ void KvCache::captured(PrefixCaptureTxn & capture, const PrefixStoreEvent & even
     if (resolution == Resolution::saved) {
         // The slot holds the new checkpoint now; its entry starts with no
         // disk key, aux or agent-turn mark.
+        index_.set_dense_kv(captured_slot, !event.sparse);
         if (concurrent_disk_ && mode == DiskPrefixCacheMode::Full) {
             index_.set_disk_key(captured_slot, event.ticket.checkpoint.tokens);
             index_.set_aux(captured_slot, aux ? aux() : std::string());
         }
-        trim_superseded(captured_slot);
+        if (trim) trim_superseded(captured_slot);
     } else if (resolution == Resolution::failed) {
         std::fprintf(stderr, "[parallel-pc] capture failed checkpoint=%llu: %s\n",
                      (unsigned long long)event.ticket.checkpoint.id, event.error.c_str());
@@ -1177,7 +1240,7 @@ void KvCache::trim_superseded(int slot) {
 void KvCache::enforce_budget(int keep_slot) {
     for (const auto & entry : index_.enforce_resident_budget(keep_slot)) {
         write_out_slot(entry, "ram eviction");
-        checkpoints_.free(Checkpoint::of_cache_slot(entry.slot));
+        free_payload(entry.slot, (int)entry.ids.size());
     }
     free_orphaned_state_backups();
 }

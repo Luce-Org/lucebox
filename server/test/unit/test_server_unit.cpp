@@ -10,6 +10,7 @@
 #include "scoped_env.h"
 #include <fstream>
 
+#include "server/admit_timing.h"
 #include "server/sse_emitter.h"
 #include "server/tool_parser.h"
 #include "server/tool_checks.h"
@@ -79,11 +80,13 @@
 #include <array>
 #include <mutex>
 #include <thread>
+#include <chrono>
 #include <tuple>
 #include <vector>
 #include <limits>
 #if !defined(_WIN32)
 #include <fcntl.h>
+#include <poll.h>
 #include <sys/file.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
@@ -236,6 +239,11 @@ struct SchedulerTestHarness {
         return server.residency_release(gpus, error);
     }
     static ServerJob * try_dequeue(HttpServer & server) { return server.try_dequeue(); }
+    static ServerJob * try_dequeue_prefix_aware(
+            HttpServer & server, const std::function<int(const ServerJob *)> & score,
+            int max_scan, uint32_t max_skips, int min_gain) {
+        return server.try_dequeue_prefix_aware(score, max_scan, max_skips, min_gain);
+    }
     static void refresh_residency(HttpServer & server) { server.refresh_residency(); }
     static json residency_info(HttpServer & server) {
         std::lock_guard<std::mutex> lk(server.residency_info_mu_);
@@ -425,6 +433,23 @@ struct SchedulerTestHarness {
 
 struct HttpServerTestAccess {
     using PreparedPrompt = HttpServer::PreparedPrompt;
+#if !defined(_WIN32)
+    static void add_sse_subscriber(HttpServer & server, int fd) {
+        std::lock_guard<std::mutex> lk(server.sse_mu_);
+        server.sse_fds_.push_back(fd);
+    }
+    static size_t sse_subscribers(HttpServer & server) {
+        std::lock_guard<std::mutex> lk(server.sse_mu_);
+        return server.sse_fds_.size();
+    }
+    static size_t sse_pending(HttpServer & server) {
+        std::lock_guard<std::mutex> lk(server.sse_mu_);
+        return server.sse_pending_;
+    }
+    static void handle_client(HttpServer & server, int fd) { server.handle_client(fd); }
+    static void process_job(HttpServer & server, ServerJob * job) { server.process_job(job); }
+    static void broadcast_token(HttpServer & server, const std::string & text) { server.broadcast_token(text); }
+#endif
     static std::string apply_pflash_compression(
             HttpServer & server, const ParsedRequest & req) {
         HttpServer::PreparedPrompt prepared;
@@ -7443,6 +7468,26 @@ TEST_CASE(ServerUnitFixture, test_draft_residency_pflash_auto) {
             DraftResidencyUse::PFlashCompress,
             /*low_vram_hint=*/true,
             /*has_decode_draft=*/true,
+        });
+    TEST_ASSERT(action == DraftResidencyAction::ReleaseAfterUse);
+
+    action = resolve_draft_residency_action(
+        DraftResidencyPolicy::Auto,
+        DraftResidencyContext{
+            DraftResidencyUse::PFlashCompress,
+            /*low_vram_hint=*/false,
+            /*has_decode_draft=*/true,
+            /*off_target_gpu=*/true,
+        });
+    TEST_ASSERT(action == DraftResidencyAction::KeepLoaded);
+
+    action = resolve_draft_residency_action(
+        DraftResidencyPolicy::RequestScoped,
+        DraftResidencyContext{
+            DraftResidencyUse::PFlashCompress,
+            /*low_vram_hint=*/false,
+            /*has_decode_draft=*/true,
+            /*off_target_gpu=*/true,
         });
     TEST_ASSERT(action == DraftResidencyAction::ReleaseAfterUse);
 }
@@ -15863,6 +15908,10 @@ public:
     StepPlanLimits step_plan_limits(int) const override {
         return {2, 64, 128, 64};
     }
+    KvPoolTokens kv_pool_tokens() const override { return {pool_tokens, pool_tokens}; }
+    std::atomic<bool> busy{false};   // admissions find no KV room
+    std::atomic<int> pool_tokens{0};
+    std::atomic<int> busy_restores{0};  // restoring admissions turned away
     AdmitResult admit(uint64_t id, const std::vector<int32_t> & prompt,
                       const SamplerCfg & sampler) override {
         return admit_with_prefix(id, prompt, sampler, PrefixStorePlan{});
@@ -15875,7 +15924,8 @@ public:
         for (int i = 0; i < (int)slots_.size(); ++i) {
             if (!slots_[(size_t)i].active) { chosen = i; break; }
         }
-        if (prompt.empty() || chosen < 0) {
+        if (prompt.empty() || chosen < 0 || busy) {
+            if (busy && plan.restore.valid()) ++busy_restores;
             result.status = AdmitResult::Status::busy;
             return result;
         }
@@ -16031,6 +16081,105 @@ TEST_CASE(ServerUnitFixture, test_disk_session_concurrent_eviction_and_restore) 
     SchedulerTestHarness::flush_sessions(server);
     TEST_ASSERT(disk.stats().pending_files == 0);
     TEST_ASSERT(disk.longest_prefix({1, 300, 3, 301, 4, 9}).len == 3);
+    rm_rf(dir);
+    unlink(path.c_str());
+}
+
+// A request whose disk read finishes while another one waits for KV room
+// must not take the waiting one's place: both are answered once room frees.
+TEST_CASE(ServerUnitFixture, test_disk_read_ready_while_deferred_keeps_the_deferred_job) {
+    const std::string path = write_deepseek_marker_tokenizer_fixture();
+    Tokenizer tokenizer;
+    TEST_ASSERT(tokenizer.load_from_gguf(path.c_str()));
+    const std::string dir = test_tmp_path("luce_test_session_deferred_disk").string();
+    rm_rf(dir);
+
+    bool seeded = true, turned_away = false, served = false;
+    std::vector<std::string> wires;
+    {
+        auto backend_owner = std::make_unique<DiskCheckpointBackend>();
+        DiskCheckpointBackend & backend = *backend_owner;
+        LuceEngine engine(std::move(backend_owner));
+        ServerConfig config = disk_session_config(dir);
+        config.arch = "qwen35";
+        config.max_ctx = 64;
+        config.prefix_cache_cap = 2;  // a third conversation evicts the first to disk
+        config.concurrent_prefix_cache_max_bytes = 4096;
+        config.concurrent_prefix_cache = true;
+        config.admission_coalesce_ms = 0;
+        HttpServer server(engine, tokenizer, config);
+        DiskPrefixCache & disk = SchedulerTestHarness::disk_cache(server);
+        TEST_ASSERT(!disk.disabled());
+
+        std::vector<std::unique_ptr<ServerJob>> jobs;
+        std::vector<int> clients;
+        const auto make_job = [&](std::vector<int32_t> prompt, const char * id) {
+            int sockets[2] = {-1, -1};
+            TEST_ASSERT(socketpair(AF_UNIX, SOCK_STREAM, 0, sockets) == 0);
+            clients.push_back(sockets[1]);
+            auto job = std::make_unique<ServerJob>();
+            job->fd = sockets[0];
+            job->req.format = ApiFormat::OPENAI_CHAT;
+            job->req.prompt_tokens = std::move(prompt);
+            job->req.max_output = 1;
+            job->req.stream = false;
+            job->req.model = "scheduler-test";
+            job->req.response_id = id;
+            jobs.push_back(std::move(job));
+            return jobs.back().get();
+        };
+        const auto wait_done = [](ServerJob * job) {
+            std::unique_lock<std::mutex> lock(job->mu);
+            return job->cv.wait_for(lock, std::chrono::seconds(5), [&] { return job->done; });
+        };
+        std::thread scheduler([&] { SchedulerTestHarness::run(server, backend.engine); });
+        for (const auto & [prompt, id] : std::vector<std::pair<std::vector<int32_t>, const char *>>{
+                 {{1, 100, 3, 101, 4}, "a"}, {{1, 200, 3, 201, 4}, "b"}, {{1, 300, 3, 301, 4}, "c"}}) {
+            ServerJob * job = make_job(prompt, id);
+            SchedulerTestHarness::enqueue(server, job);
+            seeded = wait_done(job) && seeded;
+        }
+        disk.drain();
+
+        backend.engine.busy = true;
+        backend.engine.pool_tokens = 64;
+        // A long prompt is deferred; a short one backfills behind it, finds its
+        // prefix on disk and waits for the read.
+        std::vector<int32_t> long_prompt = {1, 700, 3};
+        long_prompt.insert(long_prompt.end(), 30, 701);
+        long_prompt.push_back(4);
+        ServerJob * deferred = make_job(long_prompt, "deferred");
+        SchedulerTestHarness::enqueue(server, deferred);
+        std::this_thread::sleep_for(std::chrono::milliseconds(50));
+        ServerJob * from_disk = make_job({1, 100, 3, 101, 4, 9, 2, 3, 102, 4}, "from-disk");
+        SchedulerTestHarness::enqueue(server, from_disk);
+        // Its read is done and its admission came back busy, with KV still full.
+        const auto read_by = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+        while (backend.engine.busy_restores == 0 && std::chrono::steady_clock::now() < read_by) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        }
+        turned_away = backend.engine.busy_restores > 0;
+        backend.engine.busy = false;
+        served = wait_done(from_disk) && wait_done(deferred);
+        SchedulerTestHarness::stop(server);
+        scheduler.join();
+        for (size_t i = 3; i < clients.size(); ++i) {
+            std::string wire;
+            char buf[4096];
+            for (ssize_t n; (n = ::recv(clients[i], buf, sizeof(buf), MSG_DONTWAIT)) > 0;) {
+                wire.append(buf, (size_t) n);
+            }
+            wires.push_back(std::move(wire));
+        }
+        for (const auto & job : jobs) close(job->fd);
+        for (const int fd : clients) close(fd);
+    }
+
+    TEST_ASSERT(seeded && turned_away && served);
+    for (const std::string & wire : wires) {
+        TEST_ASSERT_MSG(wire.rfind("HTTP/1.1 200 ", 0) == 0 &&
+                            wire.find("HTTP/1.1 ", 1) == std::string::npos, wire);
+    }
     rm_rf(dir);
     unlink(path.c_str());
 }
@@ -17366,13 +17515,14 @@ TEST_CASE(ServerUnitFixture, test_props_model_card_wholesale_sidecar) {
 
 TEST_CASE(ServerUnitFixture, test_kvflash_recall_mode_is_the_backends_reselect_mode) {
     using luce::server::kvflash_recall_mode;
-    TEST_ASSERT(kvflash_recall_mode("qwen35", "4", "qk", "exact") == "prefill-reselect=4");  // the default profile
-    TEST_ASSERT(kvflash_recall_mode("qwen35", "4", "lru", "exact").empty());   // --kvflash-policy lru turns recall off
-    TEST_ASSERT(kvflash_recall_mode("qwen35", "4", "qk", "pflash2").empty());  // mode 4 needs the exact scorer
-    TEST_ASSERT(kvflash_recall_mode("qwen35", "5", "qk", "exact").empty());    // retired mode
-    TEST_ASSERT(kvflash_recall_mode("qwen35", "0", "qk", "exact").empty());    // the user turned recall off
-    TEST_ASSERT(kvflash_recall_mode("qwen35", "", "qk", "exact").empty());
-    TEST_ASSERT(kvflash_recall_mode("gemma4", "4", "qk", "exact").empty());    // no recall on other architectures
+    TEST_ASSERT(kvflash_recall_mode("qwen35", "4", "drafter", "exact").empty());   // standalone mode 4 is retired
+    TEST_ASSERT(kvflash_recall_mode("qwen35", "4", "lru", "exact").empty());       // --kvflash-policy lru turns recall off
+    TEST_ASSERT(kvflash_recall_mode("qwen35", "5", "drafter", "exact") == "prefill-reselect=5");  // mode 5 (PFlash v3)
+    TEST_ASSERT(kvflash_recall_mode("qwen35", "5", "lru", "exact").empty());       // --kvflash-policy lru turns recall off
+    TEST_ASSERT(kvflash_recall_mode("qwen35", "3", "drafter", "exact").empty());   // retired mode
+    TEST_ASSERT(kvflash_recall_mode("qwen35", "0", "drafter", "exact").empty());   // the user turned recall off
+    TEST_ASSERT(kvflash_recall_mode("qwen35", "", "drafter", "exact").empty());
+    TEST_ASSERT(kvflash_recall_mode("gemma4", "5", "drafter", "exact").empty());   // no recall on other architectures
 }
 
 TEST_CASE(ServerUnitFixture, test_props_kvflash_disabled_without_the_flag) {
@@ -17394,14 +17544,14 @@ TEST_CASE(ServerUnitFixture, test_props_kvflash_reports_pool_and_recall) {
     cfg.arch                = "qwen35";
     cfg.kvflash_enabled     = true;
     cfg.kvflash_pool_tokens = 16384;
-    cfg.kvflash_recall_mode = luce::server::kvflash_recall_mode("qwen35", "4", "qk", "exact");
+    cfg.kvflash_recall_mode = luce::server::kvflash_recall_mode("qwen35", "5", "drafter", "");
     Tokenizer   tok;
     PrefixCache pc(0, tok);
     ToolMemory  tm;
     json body = build_props_body(cfg, pc, tm);
     TEST_ASSERT(body["kvflash"]["enabled"].get<bool>());
     TEST_ASSERT(body["kvflash"]["pool_tokens"].get<int>() == 16384);
-    TEST_ASSERT(body["kvflash"]["mode"].get<std::string>() == "prefill-reselect=4");
+    TEST_ASSERT(body["kvflash"]["mode"].get<std::string>() == "prefill-reselect=5");
 }
 
 TEST_CASE(ServerUnitFixture, test_props_model_card_null_on_family_fallback) {
@@ -17670,6 +17820,45 @@ TEST_CASE(ServerUnitFixture, test_usage_timings_zero_decode_no_div_by_zero) {
     // No NaN / Inf serialization leak.
     TEST_ASSERT(finish_str.find("inf") == std::string::npos);
     TEST_ASSERT(finish_str.find("nan") == std::string::npos);
+}
+
+// A request that waited for admission: the wait is queue_s, the prefill starts at the successful admit.
+// Before: prefill_s ran from the first attempt (265 s reported for a real 131 s prefill that waited 134 s).
+TEST_CASE(ServerUnitFixture, test_admit_timing_prefill_excludes_the_deferred_wait) {
+    using clk = std::chrono::steady_clock;
+    const clk::time_point t0{}, admitted = t0 + std::chrono::seconds(134), end = admitted + std::chrono::seconds(131);
+    const auto t = luce::common::admit_timing(t0, admitted, end);
+    TEST_ASSERT(t.queue_s == 134.0);
+    TEST_ASSERT(t.prefill_s == 131.0);
+    // admitted at the first attempt: no queue, prefill is the whole
+    const auto n = luce::common::admit_timing(t0, t0, t0 + std::chrono::seconds(7));
+    TEST_ASSERT(n.queue_s == 0.0 && n.prefill_s == 7.0);
+}
+
+// The wait a request reports starts when it arrives. With every slot decoding the scheduler does not dequeue, and a request
+// that then waited 30 s in the queue reported queue_ms 0: the clock used to start at the scheduler's first look at the job.
+TEST_CASE(ServerUnitFixture, test_enqueue_stamps_the_request_arrival) {
+    const std::string path = write_deepseek_marker_tokenizer_fixture();
+    Tokenizer tokenizer;
+    TEST_ASSERT(tokenizer.load_from_gguf(path.c_str()));
+    LuceEngine engine(std::make_unique<ShortInlineSnapshotBackend>());
+    ServerJob job;   // outlives the server, whose queue holds it
+    ServerConfig config;
+    HttpServer server(engine, tokenizer, config);
+    const auto before = std::chrono::steady_clock::now();
+    SchedulerTestHarness::enqueue(server, &job);
+    TEST_ASSERT(job.arrived_at >= before);
+    TEST_ASSERT(job.arrived_at <= std::chrono::steady_clock::now());
+}
+
+TEST_CASE(ServerUnitFixture, test_usage_timings_carry_queue_ms_apart_from_prefill_ms) {
+    GenTimings t;
+    t.prefill_s = 131.0;
+    t.queue_s = 134.25;
+    json j = build_timings_json(t, /*completion_tokens=*/1);
+    TEST_ASSERT(j["prefill_ms"].get<double>() == 131000.0);
+    TEST_ASSERT(j.contains("queue_ms") && j["queue_ms"].get<double>() == 134250.0);
+    TEST_ASSERT(build_timings_json(GenTimings{}, 0)["queue_ms"].get<double>() == 0.0);
 }
 
 TEST_CASE(ServerUnitFixture, test_usage_timings_reports_prefix_cache_work) {
@@ -21807,6 +21996,151 @@ TEST_CASE(ServerUnitFixture, test_dropped_note_names_declared_tools) {
     TEST_ASSERT(bare_note.find("The tools you can call here are") == std::string::npos);
 }
 
+#if !defined(_WIN32)  // socketpair(), poll(), MSG_DONTWAIT
+// ─── HTTP edge bounds: status-event fan-out ─────────────────────────────
+
+namespace {
+struct SseRig {
+    std::string tok_path = write_deepseek_marker_tokenizer_fixture();
+    Tokenizer tokenizer;
+    std::unique_ptr<LuceEngine> engine;
+    std::unique_ptr<HttpServer> server;
+    SseRig() {
+        TEST_ASSERT(tokenizer.load_from_gguf(tok_path.c_str()));
+        engine = std::make_unique<LuceEngine>(std::make_unique<MockBackend>());
+        ServerConfig config;
+        config.arch = "qwen35";
+        config.max_ctx = 4096;
+        config.prefix_cache_cap = 0;
+        server = std::make_unique<HttpServer>(*engine, tokenizer, config);
+    }
+    ~SseRig() { server.reset(); unlink(tok_path.c_str()); }
+};
+}
+
+TEST_CASE(ServerUnitFixture, test_a_stuck_status_subscriber_does_not_block_a_broadcast_to_another) {
+    SseRig rig;
+    int stuck[2], live[2];
+    TEST_ASSERT(socketpair(AF_UNIX, SOCK_STREAM, 0, stuck) == 0);
+    TEST_ASSERT(socketpair(AF_UNIX, SOCK_STREAM, 0, live) == 0);
+    // Fill the stuck subscriber's send buffer: its peer (stuck[1]) never reads.
+    const std::string chunk(4096, 'x');
+    while (send(stuck[0], chunk.data(), chunk.size(), MSG_DONTWAIT | MSG_NOSIGNAL) > 0) {}
+    HttpServerTestAccess::add_sse_subscriber(*rig.server, stuck[0]);   // first in the list
+    HttpServerTestAccess::add_sse_subscriber(*rig.server, live[0]);
+
+    const auto t0 = std::chrono::steady_clock::now();
+    std::thread broadcaster([&] { HttpServerTestAccess::broadcast_token(*rig.server, "hello"); });
+    pollfd pfd{live[1], POLLIN, 0};
+    const int ready = poll(&pfd, 1, 400);
+    const auto reached = std::chrono::steady_clock::now() - t0;
+    broadcaster.join();
+    const auto returned = std::chrono::steady_clock::now() - t0;
+    TEST_ASSERT(ready == 1);                                                   // the live subscriber got it within 400 ms
+    TEST_ASSERT(reached < std::chrono::milliseconds(400));
+    TEST_ASSERT(returned < std::chrono::milliseconds(400));                    // and the caller was not stalled
+    TEST_ASSERT(HttpServerTestAccess::sse_subscribers(*rig.server) == 1);      // the stuck one was dropped
+    close(stuck[1]);
+    close(live[1]);
+}
+
+TEST_CASE(ServerUnitFixture, test_status_subscriber_handshake_during_shutdown_closes_fd_without_registering) {
+    SseRig rig;
+    int sp[2];
+    TEST_ASSERT(socketpair(AF_UNIX, SOCK_STREAM, 0, sp) == 0);
+    // Fill the server-to-client send buffer so send_all() blocks between the
+    // sse_pending_ reservation and the registration step.
+    const std::string fill(4096, 'x');
+    while (send(sp[0], fill.data(), fill.size(), MSG_DONTWAIT | MSG_NOSIGNAL) > 0) {}
+    const char req[] = "GET /status/events HTTP/1.1\r\nHost: localhost\r\n\r\n";
+    TEST_ASSERT(send(sp[1], req, sizeof(req) - 1, MSG_NOSIGNAL) == (ssize_t)(sizeof(req) - 1));
+
+    std::thread handler([&] { HttpServerTestAccess::handle_client(*rig.server, sp[0]); });
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+    while (HttpServerTestAccess::sse_pending(*rig.server) == 0 &&
+           std::chrono::steady_clock::now() < deadline) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    }
+    TEST_ASSERT(HttpServerTestAccess::sse_pending(*rig.server) == 1);
+
+    // shutdown() runs while the handshake is in flight.
+    rig.server->shutdown();
+
+    // Drain the client side so send_all() completes and the handler reaches registration.
+    char buf[4096];
+    ssize_t n = 1;
+    while (n > 0) {
+        n = recv(sp[1], buf, sizeof(buf), 0);
+    }
+    handler.join();
+    TEST_ASSERT(n == 0);  // server closed sp[0] instead of leaking it
+    TEST_ASSERT(HttpServerTestAccess::sse_pending(*rig.server) == 0);
+    TEST_ASSERT(HttpServerTestAccess::sse_subscribers(*rig.server) == 0);
+    close(sp[1]);
+}
+
+TEST_CASE(ServerUnitFixture, test_classic_worker_reports_queue_ms_from_arrived_at) {
+    struct OkBackend : MockBackend {
+        GenerateResult generate_impl(const GenerateRequest &, const DaemonIO & io) override {
+            GenerateResult res;
+            res.tokens = {2};
+            res.prefill_s = 0.01;
+            res.decode_s = 0.02;
+            io.emit(2);
+            res.succeed();
+            return res;
+        }
+    };
+    const std::string tok_path = write_deepseek_marker_tokenizer_fixture();
+    Tokenizer tokenizer;
+    TEST_ASSERT(tokenizer.load_from_gguf(tok_path.c_str()));
+    LuceEngine engine(std::make_unique<OkBackend>());
+    ServerConfig config;
+    config.arch = "qwen35";
+    config.max_ctx = 4096;
+    config.prefix_cache_cap = 0;
+    HttpServer server(engine, tokenizer, config);
+    auto run_case = [&](std::chrono::steady_clock::time_point arrived) -> double {
+        int sp[2];
+        TEST_ASSERT(socketpair(AF_UNIX, SOCK_STREAM, 0, sp) == 0);
+        ServerJob job;
+        job.fd = sp[0];
+        job.arrived_at = arrived;
+        job.req.stream = false;
+        job.req.format = ApiFormat::OPENAI_CHAT;
+        job.req.response_id = "chatcmpl-queue-test";
+        job.req.model = "test-model";
+        job.req.prompt_tokens = {1, 2};
+        job.req.max_output = 4;
+        HttpServerTestAccess::process_job(server, &job);
+        shutdown(sp[0], SHUT_WR);
+        close(sp[0]);
+        std::string raw;
+        char buf[4096];
+        for (;;) {
+            const ssize_t n = recv(sp[1], buf, sizeof(buf), 0);
+            if (n <= 0) break;
+            raw.append(buf, (size_t) n);
+        }
+        close(sp[1]);
+        const size_t body_pos = raw.find("\r\n\r\n");
+        TEST_ASSERT(body_pos != std::string::npos);
+        const json body = json::parse(raw.substr(body_pos + 4));
+        TEST_ASSERT(body.contains("usage") && body["usage"].contains("timings"));
+        TEST_ASSERT(body["usage"]["timings"].contains("queue_ms"));
+        return body["usage"]["timings"]["queue_ms"].get<double>();
+    };
+
+    const double queued_ms = run_case(
+        std::chrono::steady_clock::now() - std::chrono::milliseconds(250));
+    TEST_ASSERT(queued_ms >= 200.0);
+
+    const double unqueued_ms = run_case(std::chrono::steady_clock::time_point{});
+    TEST_ASSERT(unqueued_ms == 0.0);
+    unlink(tok_path.c_str());
+}
+#endif
+
 TEST_CASE(ServerUnitFixture, test_inkling2_chat_boundaries_and_pflash_unified_session) {
     const std::vector<std::string> inkling_controls = {
         "<|message_system|>", "<|message_user|>", "<|message_model|>", "<|message_tool|>",
@@ -21920,4 +22254,406 @@ TEST_CASE(ServerUnitFixture, test_inkling2_chat_boundaries_and_pflash_unified_se
     TEST_ASSERT(tool_run.served_text[0].find("<|message_tool|>read_file<|content_text|>") != std::string::npos);
     TEST_ASSERT(ends_with(tool_run.served_text[0], "<|end_message|>"));
     TEST_ASSERT(tp.tokens.size() < tool_run.ids[0].size());
+}
+
+#if !defined(_WIN32)  // socketpair(), close(), unlink()
+// Prefix-leader disconnect handoff: when a prefilling slot disconnects while
+// another request is waiting on its in-flight shared-prefix capture, the
+// scheduler finishes the capture as an orphaned leader so the waiter restores
+// the newly committed checkpoint instead of restarting prefill from scratch.
+TEST_CASE(ServerUnitFixture, test_prefix_leader_disconnect_handoff_serves_waiter) {
+    const std::string path = write_deepseek_marker_tokenizer_fixture();
+    Tokenizer tokenizer;
+    TEST_ASSERT(tokenizer.load_from_gguf(path.c_str()));
+
+    struct MultiStepPrefixEngine final : SeqEngine {
+        DiskPayloadBackend & backend;
+        std::mutex mu;
+        std::condition_variable cv;
+        bool hold_first_chunk = true;
+        int prefill_steps = 0;
+        std::vector<PrefixStoreRef> restores;
+        struct Slot {
+            bool active = false;
+            int chunks_done = 0;
+            PrefixCaptureTicket capture;
+        };
+        std::vector<Slot> slots{2};
+
+        explicit MultiStepPrefixEngine(DiskPayloadBackend & b) : backend(b) {}
+        int slot_count() const override { return 2; }
+        int max_context() const override { return 64; }
+        bool supports_prefix_store() const override { return true; }
+        bool prefix_store_in_backend_snapshots() const override { return true; }
+        size_t estimate_prefix_store_bytes(int) const override { return 256; }
+        bool token_is_eos(int32_t token) const override { return token == 2; }
+        StepPlanLimits step_plan_limits(int) const override { return {2, 2, 4, 2}; }
+        AdmitResult admit(uint64_t id, const std::vector<int32_t> & p, const SamplerCfg & s) override {
+            return admit_with_prefix(id, p, s, {});
+        }
+        AdmitResult admit_with_prefix(uint64_t, const std::vector<int32_t> & prompt,
+                                      const SamplerCfg &, const PrefixStorePlan & plan) override {
+            std::lock_guard<std::mutex> lk(mu);
+            AdmitResult r;
+            int chosen = -1;
+            for (int i = 0; i < 2; ++i) if (!slots[(size_t)i].active) { chosen = i; break; }
+            if (prompt.empty() || chosen < 0) { r.status = AdmitResult::Status::busy; return r; }
+            slots[(size_t)chosen] = Slot{true, 0, {}};
+            r.status = AdmitResult::Status::admitted;
+            r.slot = chosen;
+            if (plan.restore.valid()) {
+                r.prefix_store.restore_attempted = true;
+                const int idx = (int)plan.restore.id - 1;
+                if (backend.snapshot_cur_pos(idx) == plan.restore.tokens) {
+                    r.prefix_store.restored = plan.restore;
+                    restores.push_back(plan.restore);
+                } else {
+                    r.prefix_store.invalidated = plan.restore;
+                }
+            }
+            if (!r.prefix_store.invalidated.valid() && plan.capture.valid()) {
+                slots[(size_t)chosen].capture = plan.capture;
+                r.prefix_store.capture = plan.capture;
+            }
+            cv.notify_all();
+            return r;
+        }
+        StepResult step(const StepPlan & plan) override {
+            std::unique_lock<std::mutex> lk(mu);
+            StepResult res;
+            for (const StepInput & in : plan.decode) res.decode.push_back({in.slot, 2, false, {}});
+            for (const PrefillSlice & sl : plan.prefills) {
+                Slot & s = slots[(size_t)sl.slot];
+                ++s.chunks_done;
+                ++prefill_steps;
+                PrefillOutput out;
+                out.slot = sl.slot;
+                if (hold_first_chunk && s.chunks_done == 1 && s.capture.valid()) {
+                    out.status = PrefillOutput::Status::advanced;
+                    cv.notify_all();
+                    cv.wait_for(lk, std::chrono::seconds(5), [&] { return !hold_first_chunk; });
+                } else {
+                    out.status = PrefillOutput::Status::completed;
+                    out.token = 2;
+                    if (s.capture.valid()) {
+                        const int idx = (int)s.capture.checkpoint.id - 1;
+                        backend.slots[idx] = DiskPayloadBackend::make(s.capture.checkpoint.tokens);
+                        out.prefix_store.status = PrefixStoreEvent::Status::saved;
+                        out.prefix_store.ticket = s.capture;
+                        out.prefix_store.bytes = 256;
+                        s.capture = {};
+                    }
+                }
+                res.prefills.push_back(std::move(out));
+            }
+            cv.notify_all();
+            return res;
+        }
+        void retire(int slot) override {
+            std::lock_guard<std::mutex> lk(mu);
+            slots[(size_t)slot] = Slot{};
+            cv.notify_all();
+        }
+        void discard_prefix_store(PrefixStoreRef cp) override { backend.drop((int)cp.id - 1); }
+    };
+    struct HandoffBackend : DiskPayloadBackend {
+        MultiStepPrefixEngine engine{*this};
+        SeqEngine * seq_engine() override { return &engine; }
+    };
+
+    auto backend_owner = std::make_unique<HandoffBackend>();
+    HandoffBackend & backend = *backend_owner;
+    LuceEngine engine(std::move(backend_owner));
+    ServerConfig config;
+    config.arch = "qwen35";
+    config.max_ctx = 64;
+    config.prefix_cache_cap = 4;
+    config.concurrent_prefix_cache = true;
+    config.concurrent_prefix_cache_max_bytes = 4096;
+    config.admission_coalesce_ms = 0;
+    config.shared_prefix_wait_min_tokens = 2;
+    HttpServer server(engine, tokenizer, config);
+
+    auto make_job = [&](std::vector<int32_t> prompt, const char * id, int (&fds)[2]) {
+        TEST_ASSERT(socketpair(AF_UNIX, SOCK_STREAM, 0, fds) == 0);
+        auto job = std::make_unique<ServerJob>();
+        job->fd = fds[0];
+        job->req.format = ApiFormat::OPENAI_CHAT;
+        job->req.prompt_tokens = std::move(prompt);
+        job->req.max_output = 1;
+        job->req.stream = false;
+        job->req.model = "scheduler-test";
+        job->req.response_id = id;
+        return job;
+    };
+    int lf[2]{-1, -1}, wf[2]{-1, -1};
+    auto leader = make_job({1, 100, 3, 201, 4}, "leader", lf);
+    auto waiter = make_job({1, 100, 3, 301, 4}, "waiter", wf);
+
+    std::thread sched([&] { SchedulerTestHarness::run(server, backend.engine); });
+    SchedulerTestHarness::enqueue(server, leader.get());
+    {
+        std::unique_lock<std::mutex> lk(backend.engine.mu);
+        TEST_ASSERT(backend.engine.cv.wait_for(lk, std::chrono::seconds(5),
+            [&] { return backend.engine.prefill_steps >= 1; }));
+    }
+    SchedulerTestHarness::enqueue(server, waiter.get());
+    {
+        std::lock_guard<std::mutex> lk(backend.engine.mu);
+        backend.engine.hold_first_chunk = false;
+    }
+    leader->client_disconnected.store(true, std::memory_order_release);
+    backend.engine.cv.notify_all();
+
+    {
+        std::unique_lock<std::mutex> lk(leader->mu);
+        TEST_ASSERT(leader->cv.wait_for(lk, std::chrono::seconds(5), [&] { return leader->done; }));
+    }
+    {
+        std::unique_lock<std::mutex> lk(waiter->mu);
+        TEST_ASSERT(waiter->cv.wait_for(lk, std::chrono::seconds(5), [&] { return waiter->done; }));
+    }
+    SchedulerTestHarness::stop(server);
+    sched.join();
+    for (int fd : {lf[0], lf[1], wf[0], wf[1]}) close(fd);
+    unlink(path.c_str());
+
+    TEST_ASSERT(backend.engine.restores.size() == 1);
+    TEST_ASSERT(backend.engine.restores[0].tokens == 3);
+}
+#endif  // !defined(_WIN32)
+
+// The prefix-aware queue's score: the longest resident entry that is a strict
+// prefix of the prompt; a state-only entry without its KV does not count.
+TEST_CASE(ServerUnitFixture, test_fast_cached_prefix_len_scores_restorable_strict_prefix) {
+    const std::string path = write_deepseek_marker_tokenizer_fixture();
+    Tokenizer tokenizer;
+    TEST_ASSERT(tokenizer.load_from_gguf(path.c_str()));
+
+    PrefixCache cache(4, tokenizer);
+    std::vector<int32_t> warm_prefix(600, 10);
+    warm_prefix.front() = 1;
+    warm_prefix.back() = 3;
+    cache.confirm_inline_snap(0, 600, warm_prefix, /*protect=*/false, 4096);
+
+    std::vector<int32_t> warm_prompt = warm_prefix;
+    warm_prompt.push_back(42);
+    std::vector<int32_t> cold_prompt(605, 99);
+
+    TEST_ASSERT(cache.fast_cached_prefix_len(warm_prompt) == 600);
+    TEST_ASSERT(cache.fast_cached_prefix_len(warm_prefix) == 0);
+    TEST_ASSERT(cache.fast_cached_prefix_len(cold_prompt) == 0);
+
+    cache.mark_state_only(0, 128);
+    TEST_ASSERT(cache.fast_cached_prefix_len(warm_prompt) == 0);
+
+    unlink(path.c_str());
+}
+
+// A queued job whose cached prefix beats the head's by min_gain tokens goes
+// first, the head is passed over at most max_skips times, and taking the tail
+// keeps the queue linked.
+TEST_CASE(ServerUnitFixture, test_prefix_aware_dequeue_promotes_warm_job_with_bounded_skips) {
+    const std::string path = write_deepseek_marker_tokenizer_fixture();
+    Tokenizer tokenizer;
+    TEST_ASSERT(tokenizer.load_from_gguf(path.c_str()));
+    LuceEngine engine(std::make_unique<DiskCheckpointBackend>());
+    HttpServer server(engine, tokenizer, ServerConfig{});
+
+    ServerJob head, warm, cold, warmer, late;
+    const std::map<const ServerJob *, int> cached = {
+        {&head, 0}, {&warm, 600}, {&cold, 100}, {&warmer, 1000}, {&late, 700}};
+    const auto score = [&](const ServerJob * job) { return cached.at(job); };
+    const auto next = [&] {
+        return SchedulerTestHarness::try_dequeue_prefix_aware(server, score, 16, 2, 512);
+    };
+    for (ServerJob * job : {&head, &warm, &cold}) SchedulerTestHarness::enqueue(server, job);
+    TEST_ASSERT(next() == &warm);    // 600 >= 0 + 512
+    SchedulerTestHarness::enqueue(server, &warmer);
+    TEST_ASSERT(next() == &warmer);  // the tail
+    SchedulerTestHarness::enqueue(server, &late);
+    TEST_ASSERT(next() == &head);    // skipped twice already
+    TEST_ASSERT(next() == &late);    // 700 >= 100 + 512
+    TEST_ASSERT(next() == &cold);
+    TEST_ASSERT(SchedulerTestHarness::try_dequeue(server) == nullptr);
+    unlink(path.c_str());
+}
+
+TEST_CASE(ServerUnitFixture, test_concurrent_post_decode_prefix_capture_and_fallback) {
+    const std::string path = write_deepseek_marker_tokenizer_fixture();
+    Tokenizer tokenizer;
+    TEST_ASSERT(tokenizer.load_from_gguf(path.c_str()));
+
+    auto backend = std::make_unique<DiskPayloadBackend>();
+    DiskPayloadBackend & raw_backend = *backend;
+    struct PostDecodeEngine final : SeqEngine {
+        int slot_count() const override { return 2; }
+        int max_context() const override { return 2048; }
+        bool supports_prefix_store() const override { return true; }
+        bool prefix_store_in_backend_snapshots() const override { return true; }
+        size_t estimate_prefix_store_bytes(int tokens) const override {
+            return (size_t)tokens * 16;
+        }
+        bool token_is_eos(int32_t token) const override { return token == 2; }
+        StepPlanLimits step_plan_limits(int) const override { return {2, 2, 4, 2}; }
+        AdmitResult admit(uint64_t, const std::vector<int32_t> &, const SamplerCfg &) override {
+            return {};
+        }
+        StepResult step(const StepPlan &) override { return {}; }
+        void retire(int) override {}
+    } seq_engine;
+
+    LuceEngine engine(std::move(backend));
+    ServerConfig cfg;
+    cfg.concurrent_prefix_cache = true;
+    HttpServer server(engine, tokenizer, cfg);
+    BackendCheckpoints checkpoints(raw_backend);
+    EngineCheckpoints engine_checkpoints(seq_engine, checkpoints);
+    KvCache & kv = SchedulerTestHarness::kv_cache(server);
+    kv.attach_engine(engine_checkpoints);
+
+    // Seed an existing prompt checkpoint in slot 0 (length 300).
+    std::vector<int32_t> prompt(300, 10);
+    prompt.front() = 1;
+    prompt.back() = 3;
+    raw_backend.slots[0] = DiskPayloadBackend::make(300);
+    PrefixCache & pc = SchedulerTestHarness::prefix_cache(server);
+    pc.confirm_inline_snap(0, 300, prompt, /*protect=*/false, 4800);
+
+    // Simulate 400 generated tokens committed at retire() (total 700 tokens).
+    std::vector<int32_t> full_tokens = prompt;
+    for (int i = 0; i < 400; ++i) full_tokens.push_back(20 + (i % 50));
+
+    auto post = kv.plan_post_decode_capture(full_tokens, (int)prompt.size(), /*keep_slot=*/0);
+    TEST_ASSERT(post.active());
+    const int post_slot = EngineCheckpoints::of(post.ticket().checkpoint).cache_slot();
+    TEST_ASSERT(post_slot != 0);
+    TEST_ASSERT(post.ticket().checkpoint.tokens == 700);
+
+    raw_backend.slots[post_slot] = DiskPayloadBackend::make(700);
+    PrefixStoreEvent ev;
+    ev.ticket = post.ticket();
+    ev.status = PrefixStoreEvent::Status::saved;
+    ev.bytes = 11200;
+    kv.captured(post, ev, full_tokens, DiskPrefixCacheMode::Off, {}, /*trim=*/false);
+
+    // 1) Interleaved-thinking next turn echoing prompt + generated hits full 700!
+    std::vector<int32_t> interleaved_next = full_tokens;
+    interleaved_next.push_back(99);
+    TEST_ASSERT(pc.fast_cached_prefix_len(interleaved_next) == 700);
+
+    // 2) Non-interleaved next turn that stripped <think> STILL falls back to slot 0 (300)!
+    std::vector<int32_t> stripped_next = prompt;
+    stripped_next.push_back(777);
+    TEST_ASSERT(pc.fast_cached_prefix_len(stripped_next) == 300);
+
+    // 3) P1 #10 regression: post-decode reservation with trim=false must NOT credit
+    // retained strict-prefix ancestors against max_resident_bytes.
+    {
+        PrefixCache bounded(4, tokenizer, 14000);
+        bounded.set_prunes_superseded(true);
+        std::vector<int32_t> anc(200, 10);
+        anc.front() = 1;
+        bounded.confirm_inline_snap(1, 200, anc, /*protect=*/false, 3200);
+        bounded.confirm_inline_snap(0, 300, prompt, /*protect=*/false, 4800);
+        // Total resident = 8000. Adding a 700-tok post-decode capture (8000 B) cannot
+        // fit alongside both slot 0 (4800) and slot 1 (3200) since 8000+8000=16000>14000.
+        // Without credit_superseded=false, slot 1 (3200 B) would be wrongly credited
+        // as reclaimed even though trim=false keeps it, pushing total to 16000 > 14000!
+        const std::vector<int> bounds = {700};
+        auto res = bounded.reserve_inline_snap(
+            full_tokens, 300, /*prefer_tools_boundary=*/false, /*forced_cut=*/700,
+            /*restore_source_slot=*/0, [](int) -> size_t { return 8000; },
+            /*reachable_from=*/0, /*restore_point_spacing=*/0,
+            /*forced_cut_learned=*/false, /*restore_kv_slot=*/0, &bounds,
+            /*credit_superseded=*/false);
+        if (res.active()) {
+            res.commit(full_tokens, 8000);
+            TEST_ASSERT(bounded.resident_bytes() <= bounded.max_resident_bytes());
+        }
+    }
+
+    // 4) P2 #1 regression: a state-only backup must NOT select a sparse (!dense_kv)
+    // descendant as its dense KV source.
+    {
+        PrefixCache sparse_pc(4, tokenizer, 0);
+        std::vector<int32_t> anc(200, 10);
+        anc.front() = 1;
+        sparse_pc.confirm_inline_snap(0, 200, anc, /*protect=*/false, 3200);
+        sparse_pc.mark_state_only(0, 256);
+        sparse_pc.confirm_inline_snap(1, 700, full_tokens, /*protect=*/false, 11200);
+        sparse_pc.set_dense_kv(1, false);
+        TEST_ASSERT(sparse_pc.kv_source_slot(0) == -1);
+        // Once a dense descendant exists, slot 0 selects that dense slot (2), not sparse slot 1.
+        sparse_pc.confirm_inline_snap(2, 300, prompt, /*protect=*/false, 4800);
+        sparse_pc.set_dense_kv(2, true);
+        TEST_ASSERT(sparse_pc.kv_source_slot(0) == 2);
+        // Orphan cleanup drops state-only backup whose ONLY descendant is sparse!
+        PrefixCache orphan_pc(4, tokenizer, 0);
+        orphan_pc.set_state_backup_bytes(256);
+        orphan_pc.confirm_inline_snap(0, 200, anc, /*protect=*/false, 3200);
+        orphan_pc.mark_state_only(0, 256);
+        orphan_pc.confirm_inline_snap(1, 700, full_tokens, /*protect=*/false, 11200);
+        orphan_pc.set_dense_kv(1, false);
+        const auto dropped = orphan_pc.take_orphaned_state_backups();
+        TEST_ASSERT(dropped.size() == 1 && dropped[0] == 0);
+        // Pruning behind a sparse newest checkpoint must NOT demote dense ancestors to state-only.
+        PrefixCache prune_pc(4, tokenizer, 0);
+        prune_pc.set_state_backup_bytes(256);
+        prune_pc.confirm_inline_snap(0, 200, anc, /*protect=*/false, 3200);
+        prune_pc.confirm_inline_snap(1, 300, prompt, /*protect=*/false, 4800);
+        prune_pc.confirm_inline_snap(2, 700, full_tokens, /*protect=*/false, 11200);
+        prune_pc.set_dense_kv(2, false);
+        std::vector<int> keep_state;
+        (void)prune_pc.prune_superseded_ancestors(2, nullptr, &keep_state);
+        TEST_ASSERT(keep_state.empty());
+    }
+
+    // 5) ThinkingBudget::remaining_before_forced_close() bounds committed tokens
+    // so loop closing is never delayed inside a TF-Rewind preamble burst.
+    {
+        luce::common::BudgetHook hook;
+        hook.close_token_ids = {99};
+        hook.marker_token_ids = {99};
+        hook.hard_limit_remaining = 10;
+        hook.loop_span = 4;
+        hook.loop_repeats = 2;
+        luce::common::ThinkingBudget tb(hook, 1000);
+        // First 4 tokens cannot trigger loop_repeats=2; 5th token can.
+        TEST_ASSERT(tb.remaining_before_forced_close() == 4);
+        for (int i = 0; i < 4; ++i) {
+            auto d = tb.apply(42);
+            TEST_ASSERT(!d.cut && !tb.looping());
+        }
+        // After 4 tokens, one window has count=1, so the very next token can loop.
+        TEST_ASSERT(tb.remaining_before_forced_close() == 0);
+        auto d5 = tb.apply(42);
+        TEST_ASSERT(!d5.cut && tb.looping());
+        TEST_ASSERT(tb.remaining_before_forced_close() == 0);
+    }
+
+    // 6) Deferred 1-token ArmedAtR prefill must emit a valid `advanced` PrefillOutput
+    // matching validate_step_result()'s one-output-per-selected-slice contract.
+    {
+        SeqEngine::StepPlan plan;
+        plan.prefills.push_back({0, 1});
+        plan.prefills.push_back({1, 1});
+        SeqEngine::StepResult res;
+        SeqEngine::PrefillOutput out0;
+        out0.slot = 0;
+        out0.status = SeqEngine::PrefillOutput::Status::completed;
+        out0.token = 7;
+        SeqEngine::PrefillOutput out1;
+        out1.slot = 1;
+        out1.status = SeqEngine::PrefillOutput::Status::advanced;
+        out1.token = -1;
+        res.prefills.push_back(out0);
+        res.prefills.push_back(out1);
+        TEST_ASSERT(validate_step_result(plan, res, /*slot_count=*/2).empty());
+        // Omitting the deferred slot must be rejected by validate_step_result().
+        res.prefills.pop_back();
+        TEST_ASSERT(!validate_step_result(plan, res, /*slot_count=*/2).empty());
+    }
+
+    unlink(path.c_str());
 }

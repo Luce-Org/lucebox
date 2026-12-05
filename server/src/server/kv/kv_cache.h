@@ -223,12 +223,27 @@ public:
     // the entries it supersedes are dropped.
     void captured(PrefixCaptureTxn & capture, const PrefixStoreEvent & event,
                   const std::vector<int32_t> & prompt, DiskPrefixCacheMode mode,
-                  const std::function<std::string()> & aux);
+                  const std::function<std::string()> & aux,
+                  bool trim = true);
+    PrefixCaptureTxn plan_followup_capture(const std::vector<int32_t> & prompt,
+                                           int committed_tokens, int committed_slot);
+    // Post-decode capture at retire: snapshot committed prompt+generated tokens
+    // while keeping `keep_slot` (the prompt checkpoint) as fallback if the next
+    // request strips <think> or diverges inside the generated turn.
+    PrefixCaptureTxn plan_post_decode_capture(const std::vector<int32_t> & full_tokens,
+                                              int prompt_len, int keep_slot);
     // The disk read in flight: dropped (its owner left, or another request
     // got the head of the line), reaped once done, joined at shutdown.
     void drop_read(const void * owner = nullptr);
     void reap_reads();
     void join_reads();
+    // True when `owner`'s in-flight disk read has finished and is ready to
+    // adopt into staging on the next plan() call.
+    bool read_done(const void * owner) const {
+        return read_ && read_->owner == owner &&
+               read_->result->done.load(std::memory_order_acquire);
+    }
+    bool has_active_read() const { return read_.has_value(); }
     // Dropped reads still running: an idle scheduler polls to reap them.
     bool reads_to_reap() const { return !finished_reads_.empty(); }
     ~KvCache() { join_reads(); }

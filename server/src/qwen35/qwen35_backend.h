@@ -31,17 +31,14 @@
 #include "qwen35_vision.h"
 #include "pflash/pflash_drafter.h"  // DrafterContext, load_drafter, free_drafter, drafter_score_and_compress
 #include "kvflash_pager.h"         // bounded KV residency pool
-#include "kvflash_scorer.h"        // chunk-relevance policy interface
-#include "kvflash_qk.h"            // target-QK scorer (pooled keys + query)
 #include "kvflash_prefill_reselect.h"
-#include "kvflash_m4_reuse.h"
 #include "kvflash_query_capture.h" // per-token query capture counts
-#include "kvflash_uq.h"            // LUCE_KVFLASH_UQ_QUERIES store
 
 #include "ggml.h"
 #include "ggml-backend.h"
 
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <random>
 #include <string>
@@ -50,8 +47,6 @@
 namespace luce::common {
 
 class Qwen35TensorParallelContext;
-struct KvFlashMassPlanes;
-class KvFlashGpuMass;
 class Qwen35ImagePrompt;
 struct Qwen35ImageRows;
 
@@ -216,6 +211,7 @@ public:
     // attention); null otherwise, which is what tells the server to serve
     // one request at a time through generate().
     SeqEngine * seq_engine() override;
+    KvFlashStatus kvflash_status() const override;
 
     // EOS identity of the loaded weights. Model-level, so it stays on the
     // backend and is shared by the AR decode path and the engine.
@@ -277,7 +273,6 @@ protected:
     // Protected: the MoE subclass routes its pipelined decode loops and
     // hybrid prefill through the same pager/history/reselect state.
     KvFlashPager                   kvflash_pager_;
-    std::unique_ptr<KvFlashScorer> kvflash_scorer_;
     std::vector<int32_t>           kvflash_history_;     // prompt + generated ids
     std::vector<float>             kvflash_scores_;      // latest chunk scores
     std::vector<uint16_t>          kvflash_mask_buf_;    // host mirror of slot mask
@@ -285,31 +280,16 @@ protected:
     uint64_t                       kvflash_mask_epoch_ = (uint64_t)-1;
     int                            kvflash_mask_pos_ = -1;   // decode position the cached mask was cut at
     int  kvflash_tokens_ = 0;                       // 0 = off
-    int  kvflash_tau_    = 64;
     bool kvflash_drafter_failed_ = false;           // don't retry a failed load
     bool kvflash_active() const { return kvflash_tokens_ > 0; }
     // Pool sizing inputs — shared so MoE placement reserves exactly the pool
     // runtime allocates (else placement over-reserves KV and starves experts).
     bool kvflash_scorer_expected() const {
-        return !kvflash_drafter_path_.empty() || kvflash_qk_policy_;
+        return !kvflash_drafter_path_.empty();
     }
     KvFlashAutoBudget make_kvflash_budget(const TargetWeights & w, int64_t gpu_free) const;
-    // Target-QK policy (--kvflash-policy qk): residency scored with the
-    // target's own pooled post-RoPE keys vs the current decode query
-    // (kvflash_qk.h); no drafter. Keys pool at chunk-seal time; the query
-    // comes from cache_.q_cap (graph capture_qk).
-    bool                    kvflash_qk_policy_ = false;
-    KvFlashQkPool           kvflash_qk_pool_;
-    KvFlashTargetQkScorer * kvflash_qk_scorer_ = nullptr;  // owned by kvflash_scorer_
-    int                     kvflash_qk_pooled_upto_ = 0;   // chunks pooled so far
-    // Pool keys for every chunk sealed before `committed` not pooled yet.
-    void kvflash_qk_pool_to(int committed);
-    // LUCE_KVFLASH_PREFILL_RESELECT=4: reselect the pool by exact attention mass at the last
-    // user turn (pooled prefill, qk policy only).
-    int                     kvflash_prefill_reselect_ = 0;   // 0 off, 4 exact scorer
-    // One request, prefill through decode: whatever score_hook and score ledger
-    // the prefill reselect installs is undone on every exit, so the next request
-    // (possibly another user) starts from the arm's policy hook, not this query's.
+    // LUCE_KVFLASH_PREFILL_RESELECT: 0 off (LRU), 5 Mode-5 PFlash v3 drafter recall (+ TF-Rewind).
+    int                     kvflash_prefill_reselect_ = 0;
     struct ReselectRequestScope {
         luce::common::ScopedScoreHook hook;
         std::vector<float> & scores;
@@ -318,104 +298,39 @@ protected:
         ~ReselectRequestScope() { scores.clear(); }
     };
     int                     kvflash_recall_blocks_ = 0;      // LUCE_KVFLASH_RECALL_BLOCKS (R-LRU)
-    int                     kvflash_select_queries_ = 0;     // queries kept per prefill (kQueryCaptureTokens in mode 4, else 0): selector v2, 0 = v1
-    int                     kvflash_select_unit_ = luce::common::kKvFlashRecallUnit;   // LUCE_KVFLASH_SELECT_UNIT: chunks per recall unit; budget stays 10 * k chunks
-    std::vector<float>      kvflash_q_tail_;                 // this prefill's last prompt queries, oldest first (selector v2)
-    std::vector<uint8_t>    kvflash_exact_buf_;              // pageable fallback for the bulk D2H copy of the pool K
-    ggml_backend_buffer_t   kvflash_exact_pin_ = nullptr;    // pinned host buffer for it, reused across reselects
-    bool                    kvflash_exact_pin_failed_ = false;
-    // LUCE_KVFLASH_PREAMBLE_ROWS: pool rows reserved inside LUCE_KVFLASH for the pinned
-    // system+tools preamble (tokens, chunk multiple); kvflash_preamble_rows_ = R clamped to it. 0 = off.
+    int                     kvflash_select_unit_ = luce::common::kKvFlashRecallUnit;
+    // LUCE_KVFLASH_PREAMBLE_ROWS: pool rows reserved inside LUCE_KVFLASH for the pinned preamble.
     int                     kvflash_preamble_reserve_ = 0;
     int                     kvflash_preamble_rows_ = 0;
-    int                     kvflash_preamble_end_ = 0;       // preamble end of the current request's prompt
-    // Pins the preamble chunks (ids: the full prompt, null = reuse the last end). Returns the chunks pinned.
-    void kvflash_uq_append(std::vector<const float *> & qs, int sealed, size_t qsize, size_t n_v2);
+    int                     kvflash_preamble_end_ = 0;
     int  kvflash_apply_preamble_pin(const std::vector<int32_t> * ids, bool log);
-    // LUCE_KVFLASH_UQ_QUERIES: the latest human question's last N queries, kept next to kvflash_history_.
-    int                     kvflash_uq_queries_ = 0;
-    std::vector<luce::common::KvFlashUqStore> kvflash_uq_stores_;   // LRU (front = newest), keyed by {hi, hash ids[0,hi)}
-    int                     kvflash_uq_req_hi_ = -1;         // this request's question end (-1 = none), and the key of its prefix
-    uint64_t                kvflash_uq_req_hash_ = 0;
-    std::string             kvflash_uq_miss_;                // why the store is not usable this request
-    bool                    kvflash_gpu_failed_ = false;     // the GPU scorer refused or failed once: the CPU scorer for the rest of the process
-    std::unique_ptr<KvFlashGpuMass> kvflash_gpu_mass_;       // lazily built on target_backend_, buffers reused across reselects
-    void kvflash_reset_pager();   // kvflash_pager_.reset() and the scorer's device archive, stale with it
-    KvFlashQkDims kvflash_exact_dims() const;
+    void kvflash_reset_pager();
     int kvflash_tp_degree() const { return cfg_.device.is_tensor_parallel() ? (int)cfg_.device.layer_split_gpus.size() : 1; }
-    // Same contract as kvflash_exact_scores with planes (selector v2); false = unavailable, the CPU scorer must run.
-    bool kvflash_exact_scores_gpu(int sealed, const std::vector<const float *> & qs,
-                                  std::vector<std::vector<float>> & outs, std::vector<KvFlashMassPlanes> & planes);
-    // Exact attention mass of each query over all sealed chunks (resident
-    // chunks read from the pool, host-backed ones from the pager's host copy).
-    // planes: also the per-chunk top/max plane aggregates (fast scorer only).
-    bool kvflash_exact_scores(int sealed, const std::vector<const float *> & qs,
-                              std::vector<std::vector<float>> & outs,
-                              std::vector<KvFlashMassPlanes> * planes = nullptr);
-    // Score the chunks sealed before `sealed_tokens` with the query in q_cap.
-    bool kvflash_prefill_score(int sealed_tokens, double & score_ms);
-    // do_prefill's recall decisions before its batch loop (see the definition).
     struct KvflashRecallSetup {
-        luce::common::KvFlashMode4Plan rw;   // rw.run: mode 4 rewinds the pass over [rw.r, end)
-        int    m5_r = -1;                     // single pass (mode 4 on a continuing turn): apply the pick when the prefill reaches this position
+        int    m5_r = -1;
         double m5_ms = 0.0;
         const char * apply_note = "";
-        bool   m4_track = false;              // mode 4: keep this prefill's tail queries and prompt for the next request (kvflash_m4_last_)
-        luce::common::KvFlashUqPlan uqp;
-        bool   uq_capturing = false;
-        int    uq_cut = -1;
     };
     KvflashRecallSetup kvflash_recall_setup(const std::vector<int32_t> & tokens, const std::vector<int32_t> & kvf_ids,
-                                            int kv_offset, int prompt_len, bool kvf_reselect, bool images, bool kvf_paged);
-    // The recall budget of a pick made at `committed` for a prompt ending at `end`.
+                                            int kv_offset, int prompt_len, bool kvf_reselect);
     luce::common::KvFlashRecallIn kvflash_recall_in(int committed, int end) const;
-    // What the last mode-4 request left for a turn that continues its question (kvflash_m4_reuse.h); valid only
-    // after a prefill that ran to its end.
-    luce::common::KvFlashM4Last kvflash_m4_last_;
-    bool                    kvflash_m4_single_ = true;   // LUCE_KVFLASH_M4_SINGLE=0: every mode-4 turn takes the two-pass path
-    // Select (recall / tail logic) from kvflash_scores_ and reselect the pool.
-    // The pool room kept for the rest of the prefill is derived from `end`.
     void kvflash_prefill_apply(int committed, int end, int q_tok,
                                double score_ms, const char * note);
-    // Mode 4: q_cap holds q(end-1) from the first pass over [r, end).
-    // Score, restore the scratch state at r (zero state when zero_state), truncate
-    // the pager to r, reselect. 1 = rewound (re-run [r, end)), 0 = nothing
-    // changed, -1 = fatal.
-    int kvflash_rewind_turn(const PrefixSnapshot & snap, bool zero_state, int r, int end);
-    bool                    kvflash_score_pool_recent_ = false;  // LUCE_KVFLASH_SCORE_POOL_RECENT: mode 4 scores on the recency pool
-    // Rebuild pager mapping after (re)prefill: positions [0, committed)
-    // occupy pool slots identity-mapped (prefill is contiguous).
-    // `full_prompt` (optional) supplies the real ids of the restored prefix
-    // [0, kv_offset) for the scorer history; null keeps zeros.
     void kvflash_sync_prefill(int committed, const std::vector<int32_t> & tokens,
                               int kv_offset,
                               const std::vector<int32_t> * full_prompt = nullptr);
-    // Rebuild the pager (and QK pool) from a pooled snapshot for a consuming
-    // restore (LUCE_KVFLASH_RESTORE_CONSUME=1).
     bool kvflash_restore_pooled(const PrefixSnapshot & snap,
                                 const std::vector<int32_t> & prompt);
-    bool kvflash_consume_restore_ = false;   // set around the suffix do_prefill
-    // S8a: restore the single live KVFlash session (pager + KV rows + token
-    // history) from the DeltaNet ladder checkpoint C <= LCP(prompt, history).
-    // Returns C and leaves the cache at cur_pos == C, or -1 for the cold path.
-    // Gated by LUCE_KVFLASH_SESSION (default on; =0 disables).
+    bool kvflash_consume_restore_ = false;
     int  kvflash_live_restore(const std::vector<int32_t> & prompt);
     int  kvflash_live_cut_peek(const std::vector<int32_t> & prompt) const;
-    bool kvflash_live_restore_active_ = false;   // set around the suffix do_prefill
-    int  kvflash_gen_ckpt_pos_ = -1;             // S9: G of the last generation-end rung
-    // Upload the slot-validity mask (host rebuild on epoch or decode-position change, device
-    // upload every step — the input's buffer region is reused by compute).
+    bool kvflash_live_restore_active_ = false;
+    int  kvflash_gen_ckpt_pos_ = -1;
     void kvflash_upload_mask(int cur_pos);
-    // Drafter rescore + reselect every kvflash_tau_ generated tokens.
-    void kvflash_maybe_reselect(int generated);
-    // Spec: copy the staged verify query of position new_committed - 1 into
-    // q_cap, so the next reselection reads AR's query. False when that row is
-    // not staged (q_cap is left as is).
-    // Attach the drafter scorer if a drafter path is configured and the
-    // scorer is missing (lazy-loads the drafter on first need; also heals
-    // after a residency release frees it). No-op without a path.
-    void kvflash_ensure_scorer();
+    int  kvflash_drafter_gpu() const;
     bool kvflash_load_drafter();
+    bool kvflash_score_pflash2(const std::vector<int32_t> & ids, int chunk_tokens,
+                               std::vector<float> & out, double & ms_out, int & segs_out);
 
 private:
     // ── GPU backends ─────────────────────────────────────────────────
@@ -495,15 +410,22 @@ private:
     std::unique_ptr<vision::Qwen35VisionTower> vision_;  // released while parked
     // Fixed after init(); read by prepare_images() on request threads.
     bool image_input_ = false;
+    int  image_pad_id_ = -1;
     vision::Qwen35VisionConfig vision_config_;
     // Rotary position minus KV position for the sequence being decoded.
     // Negative after an image prompt (an image spans fewer positions than
     // tokens); zero for text.
     int rope_delta_ = 0;
 
-    // ── Pflash drafter (lazy-loaded) ─────────────────────────────────
-    DrafterContext drafter_ctx_;
-    bool           drafter_loaded_ = false;
+    // ── Pflash drafter (lazy-loaded, single serialized owner) ────────
+    // Guarded by drafter_mu_ so PFlash prompt compression, KVFlash Mode 5
+    // async scoring on hip:1, and swap-group release never race on drafter_ctx_.
+    mutable std::mutex drafter_mu_;
+    DrafterContext     drafter_ctx_;
+    bool               drafter_loaded_ = false;
+    int                drafter_gpu_ = -1;
+    bool               kvflash_load_drafter_locked();
+    void               free_drafter_locked();
 
     // ── Sampler state ────────────────────────────────────────────────
     SamplerCfg      sampler_;
@@ -552,6 +474,7 @@ private:
     int  layout_max_verify_tokens_ = 0;
     int  layout_ctx_alloc_ = 0;
     int  layout_feat_cap_ = 0;
+    int  layout_n_slots_ = 1;
     bool layout_fixed_chain_ = false;
     bool released_ = false;
     void init_feature_mirror(bool fixed_chain_enabled);
