@@ -407,14 +407,33 @@ bool KvCache::plans(bool images) const {
     return !images && engine_ && engine_->supported() && !index_.disabled();
 }
 
+bool KvCache::plans_text_head(int first_image_begin) const {
+    return first_image_begin > 0 && engine_ && engine_->supported() && !index_.disabled();
+}
+
 KvCache::PlanStatus KvCache::plan(const KvPlanQuery & query, KvPlan & out) {
     const std::vector<int32_t> & prompt = *query.prompt;
     EngineCheckpoints & engine = *engine_;
     PrefixStorePlan & plan = out.plan;
-    const auto hit = index_.lookup_candidate(
-        prompt, (int)prompt.size() - 1, query.precomputed_boundaries);
+    const bool capped = query.max_prefix_tokens >= 0;
+    const int max_cut = capped
+        ? std::min((int)prompt.size() - 1, query.max_prefix_tokens)
+        : (int)prompt.size() - 1;
+    if (max_cut <= 0) return PlanStatus::ready;
+    std::vector<int> capped_boundaries;
+    const std::vector<int> * plan_boundaries = query.precomputed_boundaries;
+    if (capped) {
+        const std::vector<int> src = query.precomputed_boundaries
+            ? *query.precomputed_boundaries
+            : find_all_boundaries(prompt, index_.chat_markers());
+        for (int b : src) {
+            if (b > 0 && b <= max_cut) capped_boundaries.push_back(b);
+        }
+        plan_boundaries = &capped_boundaries;
+    }
+    const auto hit = index_.lookup_candidate(prompt, max_cut, plan_boundaries);
     int restore_kv_slot = -1;
-    if (hit.first >= 0 && hit.second > 0 && hit.second < (int)prompt.size()) {
+    if (hit.first >= 0 && hit.second > 0 && hit.second <= max_cut) {
         out.restore_slot = hit.first;
         plan.restore = EngineCheckpoints::ref(Checkpoint::of_cache_slot(hit.first), hit.second);
         // A state-only backup restores with the rows of a deeper checkpoint
@@ -436,7 +455,7 @@ KvCache::PlanStatus KvCache::plan(const KvPlanQuery & query, KvPlan & out) {
         scoped_lengths.push_back(disk_prefix_cache_fixed_boundary(
             query.disk_policy, (int)prompt.size(), disk_min_tokens_));
     }
-    const auto probe = concurrent_disk_ && mode != DiskPrefixCacheMode::Off
+    const auto probe = !capped && concurrent_disk_ && mode != DiskPrefixCacheMode::Off
         ? disk_.longest_prefix(prompt,
             mode == DiskPrefixCacheMode::Full ? nullptr : &scoped_lengths)
         : DiskPrefixCache::PrefixProbe{};
@@ -509,11 +528,15 @@ KvCache::PlanStatus KvCache::plan(const KvPlanQuery & query, KvPlan & out) {
     // path's restore_source_slot).
     const int restored_len = plan.restore.valid() ? plan.restore.tokens : 0;
     const auto reserve_capture = [&](int forced_cut, bool learned) {
+        if (capped && forced_cut > max_cut) {
+            forced_cut = 0;
+            learned = false;
+        }
         return index_.reserve_inline_snap(
             prompt, restored_len, query.prefer_head, forced_cut, out.restore_slot,
             [&engine](int target_cut) { return engine.estimate_bytes(target_cut); },
             /*reachable_from=*/0, checkpoints_.restore_point_spacing(), learned,
-            restore_kv_slot, query.precomputed_boundaries);
+            restore_kv_slot, plan_boundaries);
     };
     PrefixCache::InlineReservation capture =
         reserve_capture(query.forced_cut, query.learned_cut);
@@ -526,7 +549,8 @@ KvCache::PlanStatus KvCache::plan(const KvPlanQuery & query, KvPlan & out) {
     if (capture.active() && wait_min > 0 && query.forced_cut <= restored_len &&
         query.queued_shared_prefix) {
         const int own_cut = capture.target_cut();
-        const int shared = query.queued_shared_prefix();
+        int shared = query.queued_shared_prefix();
+        if (capped) shared = std::min(shared, max_cut);
         if (shared < own_cut && shared - restored_len >= wait_min) {
             capture.cancel();
             capture = reserve_capture(shared, false);

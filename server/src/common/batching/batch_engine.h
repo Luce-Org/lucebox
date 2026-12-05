@@ -252,8 +252,9 @@ public:
     virtual AdmitResult admit_images(uint64_t request_id,
                                      const std::vector<int32_t> & prompt,
                                      const SamplerCfg & sampler,
-                                     const ImagePromptHandle & images) {
-        (void) request_id; (void) prompt; (void) sampler; (void) images;
+                                     const ImagePromptHandle & images,
+                                     const PrefixStorePlan * prefix = nullptr) {
+        (void) request_id; (void) prompt; (void) sampler; (void) images; (void) prefix;
         AdmitResult result;
         result.status = AdmitResult::Status::failed;
         result.error = "this engine does not serve image requests";
