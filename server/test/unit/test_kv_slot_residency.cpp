@@ -3,6 +3,7 @@
 #include "common/concurrency/seq_slot_manager.h"
 #include "common/kvflash_pager.h"
 #include "common/kvflash_think_rewind.h"
+#include "ggml-cpu.h"
 #ifdef LUCE_HAVE_KVFLASH_FUSED_MASS
 #include "ggml-cuda.h"
 #endif
@@ -900,6 +901,77 @@ TEST_CASE(KvSlotResidencyFixture, test_serial_kvflash_pager_prompt_survives_long
     // Reset clears decode_start_pos_.
     pager.reset();
     TEST_ASSERT(pager.decode_start() == -1);
+}
+
+// Regression test (P0-A): snapshot_host_reserve_bytes keeps dedicated host RAM
+// headroom for live-slot evictions so prefix-cache snapshot captures cannot
+// starve active concurrent slots.
+TEST_CASE(KvSlotResidencyFixture, test_snapshot_host_reserve_protects_live_evictions) {
+    ggml_backend_t be = ggml_backend_cpu_init();
+    TEST_ASSERT(be != nullptr);
+
+    const int bs = 16, ct = 64, n_phys = 64;
+    PagedKvPool pool((uint32_t)n_phys, /*max_sequences=*/2, (uint32_t)bs);
+    SeqSlotManager sm(pool, /*max_ctx=*/4096);
+    sm.set_max_resident_tokens(512);  // 8 chunks
+
+    ggml_init_params ip{ggml_tensor_overhead() * 4, nullptr, true};
+    ggml_context * ctx = ggml_init(ip);
+    ggml_tensor * tk = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 4, (int64_t)n_phys * bs);
+    ggml_backend_buffer_t buf = ggml_backend_alloc_ctx_tensors(ctx, be);
+    TEST_ASSERT(buf != nullptr);
+
+    const size_t blk_bytes = (size_t)bs * 4 * sizeof(float);  // 256 B/block -> 1024 B/chunk
+    const size_t chunk_bytes = blk_bytes * (size_t)(ct / bs);
+    std::vector<PagedKvTensor> planes = {{tk, 0, blk_bytes}};
+
+    KvSlotResidency::Config cfg;
+    cfg.per_slot_tokens = 512;        // 8 chunks
+    cfg.chunk_tokens = ct;
+    cfg.preamble_reserve_tokens = 64; // 1 chunk
+    cfg.recall_chunks = 2;
+    cfg.tail_window_chunks = 2;
+    cfg.max_host_bytes = 10 * chunk_bytes;
+    cfg.snapshot_host_reserve_bytes = 4 * chunk_bytes;  // snapshot cap = 6 chunks
+
+    KvSlotResidency res(pool, be, planes, cfg);
+    std::vector<int32_t> prompt(1024, 7);
+    auto ar = sm.admit(1, prompt, SamplerCfg{});
+    TEST_ASSERT(ar.status == SeqEngine::AdmitResult::Status::admitted);
+    const int s0 = ar.slot;
+    res.init_slot(s0, sm.slot(s0).handle, /*preamble_tokens=*/64);
+
+    // Prefill 12 chunks (768 tokens) -> 4 chunks evicted to host (4 * chunk_bytes).
+    std::string err;
+    for (int pos = 0; pos < 768; pos += ct) {
+        TEST_ASSERT(res.ensure_capacity(s0, pos, ct, err));
+        TEST_ASSERT(sm.append_prefill(s0, ct).ok);
+        res.on_tokens_written(s0, pos, pos + ct);
+    }
+    TEST_ASSERT(res.host_bytes_used() == 4 * chunk_bytes);
+
+    // Snapshot capture needs 8 more chunks (total 12 > snapshot cap 6) -> rejected
+    // without touching the 4-chunk live-slot reserve.
+    KvSlotResidency::Snapshot snap;
+    TEST_ASSERT(!res.capture_snapshot(s0, 768, snap, err));
+    TEST_ASSERT(err.find("budget exhausted") != std::string::npos);
+    TEST_ASSERT(res.host_bytes_used() == 4 * chunk_bytes);
+
+    // Live-slot evictions continue cleanly into the reserved 4-chunk headroom
+    // (total 8 * chunk_bytes <= max_host_bytes 10 * chunk_bytes).
+    for (int pos = 768; pos < 1024; pos += ct) {
+        TEST_ASSERT(res.ensure_capacity(s0, pos, ct, err));
+        TEST_ASSERT(sm.append_prefill(s0, ct).ok);
+        res.on_tokens_written(s0, pos, pos + ct);
+    }
+    TEST_ASSERT(res.host_bytes_used() == 8 * chunk_bytes);
+
+    res.clear(s0);
+    sm.retire(s0);
+    res.detach_tensors();
+    ggml_backend_buffer_free(buf);
+    ggml_free(ctx);
+    ggml_backend_free(be);
 }
 
 #ifdef LUCE_HAVE_KVFLASH_FUSED_MASS

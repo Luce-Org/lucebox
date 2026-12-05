@@ -22661,6 +22661,23 @@ TEST_CASE(ServerUnitFixture, test_concurrent_post_decode_prefix_capture_and_fall
         // Omitting the deferred slot must be rejected by validate_step_result().
         res.prefills.pop_back();
         TEST_ASSERT(!validate_step_result(plan, res, /*slot_count=*/2).empty());
+
+        // P0-B contract: an isolated per-slot prefill failure alongside a live
+        // decode lane is a valid StepResult (must not abort unrelated live slots).
+        SeqEngine::StepPlan mixed_plan;
+        mixed_plan.decode.push_back({0, 11});
+        mixed_plan.prefills.push_back({1, 64});
+        SeqEngine::StepResult mixed_res;
+        SeqEngine::DecodeOutput dec0;
+        dec0.slot = 0;
+        dec0.token = 12;
+        mixed_res.decode.push_back(dec0);
+        SeqEngine::PrefillOutput fail1;
+        fail1.slot = 1;
+        fail1.status = SeqEngine::PrefillOutput::Status::failed;
+        fail1.error = "kvflash host RAM archive budget exhausted";
+        mixed_res.prefills.push_back(fail1);
+        TEST_ASSERT(validate_step_result(mixed_plan, mixed_res, /*slot_count=*/2).empty());
     }
 
     // 7) Vision text-head prefix caching V1: plans_text_head & max_prefix_tokens

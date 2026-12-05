@@ -118,8 +118,14 @@ Qwen35SeqEngine::Qwen35SeqEngine(
             const long long mb = std::atoll(hm_env);
             if (mb > 0) kcfg.max_host_bytes = static_cast<size_t>(mb) << 20;
         } else if (const auto avail = available_kv_offload_memory(); avail && *avail > 0) {
-            constexpr size_t kDefaultMaxHostArchiveBytes = static_cast<size_t>(32ULL << 30);
-            kcfg.max_host_bytes = std::min<size_t>(*avail / 2, kDefaultMaxHostArchiveBytes);
+            constexpr size_t kDefaultMaxHostArchiveBytes = static_cast<size_t>(64ULL << 30);
+            kcfg.max_host_bytes = std::min<size_t>((*avail * 3) / 4, kDefaultMaxHostArchiveBytes);
+        }
+        // Keep a dedicated live-slot eviction reserve so cached prefix snapshots
+        // can never exhaust max_host_bytes and starve active concurrent slots.
+        if (kcfg.max_host_bytes > 0) {
+            kcfg.snapshot_host_reserve_bytes =
+                std::min<size_t>(kcfg.max_host_bytes / 4, static_cast<size_t>(4ULL << 30));
         }
         kvflash_ = std::make_unique<KvSlotResidency>(
             pool, backend.target_backend_,
@@ -3612,6 +3618,7 @@ SeqEngine::StepResult Qwen35SeqEngine::step(const StepPlan & plan) {
     std::vector<PrefillStage> prefills;
     std::vector<size_t> staged_plan_idx;
     std::vector<int> deferred_prefill_slots;
+    std::vector<PrefillOutput> failed_prefill_outputs;
     prefills.reserve(plan.prefills.size());
     staged_plan_idx.reserve(plan.prefills.size());
     int staged_rows = 0;
@@ -3667,12 +3674,12 @@ SeqEngine::StepResult Qwen35SeqEngine::step(const StepPlan & plan) {
             continue;
         }
         const int slice_max = slice.max_tokens;
-        const size_t outputs_before = prefill_outputs.size();
+        const size_t failed_before = failed_prefill_outputs.size();
         const bool allow_defer_score =
             live_count > 0 || !prefills.empty() || (oi + 1 < prefill_order.size());
         PrefillStage prefill = stage_prefill_chunk(
             slice.slot, slice_max,
-            embed_rows_ + (size_t)w.n_embd * staged_rows, prefill_outputs,
+            embed_rows_ + (size_t)w.n_embd * staged_rows, failed_prefill_outputs,
             &kvflash_mutated, tr_qcap_active ? &armed_commit_claimed : nullptr,
             allow_defer_score);
         if (prefill.deferred) {
@@ -3680,12 +3687,15 @@ SeqEngine::StepResult Qwen35SeqEngine::step(const StepPlan & plan) {
             continue;
         }
         if (!prefill.ready) {
-            if (prefill_outputs.size() == outputs_before) {
-                fail_prefill(
-                    slice.slot, prefill_outputs,
-                    "prefill made no progress despite reserved capacity",
-                    "prefill scheduler made no progress");
+            if (failed_prefill_outputs.size() > failed_before) {
+                // stage_prefill_chunk already recorded an isolated per-slot
+                // failure; keep unrelated live decode/prefill lanes running.
+                continue;
             }
+            fail_prefill(
+                slice.slot, failed_prefill_outputs,
+                "prefill made no progress despite reserved capacity",
+                "prefill scheduler made no progress");
             result.state_clean = !kvflash_mutated;
             return fail_step("selected prefill work made no progress");
         }
@@ -3698,6 +3708,22 @@ SeqEngine::StepResult Qwen35SeqEngine::step(const StepPlan & plan) {
         staged_rows += prefill.chunk;
         prefills.push_back(std::move(prefill));
         staged_plan_idx.push_back(pi);
+    }
+
+    if (live_count == 0 && prefills.empty()) {
+        for (PrefillOutput & fout : failed_prefill_outputs) {
+            prefill_outputs.push_back(std::move(fout));
+        }
+        for (int dslot : deferred_prefill_slots) {
+            PrefillOutput dout;
+            dout.slot = dslot;
+            dout.status = PrefillOutput::Status::advanced;
+            dout.token = -1;
+            prefill_outputs.push_back(std::move(dout));
+        }
+        staged_rollback.commit();
+        kvflash_rollback.commit();
+        return result;
     }
 
     const bool with_decode = live_count > 0;
@@ -4456,6 +4482,9 @@ SeqEngine::StepResult Qwen35SeqEngine::step(const StepPlan & plan) {
                 }
             }
         }
+    }
+    for (PrefillOutput & fout : failed_prefill_outputs) {
+        prefill_outputs.push_back(std::move(fout));
     }
     for (int dslot : deferred_prefill_slots) {
         PrefillOutput dout;

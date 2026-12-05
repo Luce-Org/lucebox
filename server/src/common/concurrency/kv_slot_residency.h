@@ -30,7 +30,8 @@ public:
         int    preamble_reserve_tokens = 1152;
         int    recall_chunks           = 64;
         int    tail_window_chunks      = 4;
-        size_t max_host_bytes          = 0;            // 0 = unlimited
+        size_t max_host_bytes              = 0;            // 0 = unlimited
+        size_t snapshot_host_reserve_bytes = 0;            // headroom kept exclusively for live-slot evictions
         size_t max_k2_device_bytes     = 1536ULL << 20; // Upgrade A1: capped GPU K2 archive for TR64 scoring (0 = off)
     };
 

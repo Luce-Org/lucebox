@@ -1191,8 +1191,12 @@ bool KvSlotResidency::capture_snapshot(
                         return false;
                     }
                 }
+                const size_t snap_host_limit =
+                    (cfg_.max_host_bytes > cfg_.snapshot_host_reserve_bytes)
+                        ? (cfg_.max_host_bytes - cfg_.snapshot_host_reserve_bytes)
+                        : 0;
                 if (cfg_.max_host_bytes > 0 &&
-                    host_bytes_used() + chunk_bytes_ > cfg_.max_host_bytes) {
+                    host_bytes_used() + chunk_bytes_ > snap_host_limit) {
                     out = Snapshot{};
                     error = "capture_snapshot: kvflash host RAM archive budget exhausted";
                     return false;
