@@ -766,7 +766,7 @@ size_t raw_value_end(const std::string & text, size_t pos, const std::string & c
 // they accept and never look back, so a value cannot stretch over the next
 // call, and a reply neither reads goes to the heuristic reader.
 bool parse_qwen_calls(const std::string & text, size_t start, const nlohmann::json & tools,
-                      bool python, std::vector<ChatToolCall> & calls) {
+                      bool python, std::vector<ChatToolCall> & calls, bool allow_adjacent = false) {
     static const std::string kOpen = "<tool_call>\n<function=", kParam = "<parameter=",
                              kParamEnd = "\n</parameter>\n", kClose = "</function>\n</tool_call>";
     const auto read = [&](bool skip_quoted) {
@@ -806,7 +806,7 @@ bool parse_qwen_calls(const std::string & text, size_t start, const nlohmann::js
                 ++pos;
                 continue;
             }
-            if (at(pos, "<tool_call>")) {
+            if (allow_adjacent && at(pos, "<tool_call>")) {
                 continue;
             }
             return python_strip(text.substr(pos)).empty();
@@ -1027,7 +1027,7 @@ public:
     bool parse_tool_calls(const std::string & block, const nlohmann::json & tools,
                           ToolParseResult & out) const override {
         std::vector<ChatToolCall> calls;
-        if (!parse_qwen_calls(block, 0, tools, /*python=*/false, calls)) return false;
+        if (!parse_qwen_calls(block, 0, tools, /*python=*/false, calls, /*allow_adjacent=*/true)) return false;
         out = {};
         for (auto & call : calls) {
             out.tool_calls.push_back({new_tool_call_id(), std::move(call.name), call.arguments.dump()});
@@ -1077,7 +1077,7 @@ private:
         }
         const size_t call = rest.find("<tool_call>");
         out.content = python_strip(rest.substr(0, call));
-        return call == std::string::npos || parse_qwen_calls(rest, call, tools, /*python=*/false, out.tool_calls);
+        return call == std::string::npos || parse_qwen_calls(rest, call, tools, /*python=*/false, out.tool_calls, /*allow_adjacent=*/true);
     }
 };
 
