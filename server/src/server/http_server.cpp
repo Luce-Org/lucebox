@@ -1895,7 +1895,13 @@ HttpServer::HttpServer(luce::engine::LuceEngine & engine,
     // without per-candidate scores, an IPC drafter), a bad tool list, or an invalid recall gate fails startup.
     // Defaults: every tool's output may be paged (PFLASH_REGION_TOOLS unset = "*"; set it empty for none) and
     // recall is gated at theta 0.075 (PFLASH_RECALL_GATE; "off" = ungated recall).
-    if (config_.pflash) {
+    if (config_.pflash && kvflash_mode5_owns_drafter()) {
+        std::fprintf(stderr,
+            "[pflash-unified] bypassed: concurrent KVFlash Mode 5 owns the PFlash v3 drafter "
+            "as raw-stream scorer (avoids dropped archive evidence, duplicate drafter forwards, "
+            "and prefix-cache drift)\n");
+        std::fflush(stderr);
+    } else if (config_.pflash) {
         const auto fail = [] (const std::string & message) {
             std::fprintf(stderr, "[pflash-unified] ERROR: %s\n", message.c_str());
             std::fflush(stderr);
@@ -3504,8 +3510,7 @@ bool HttpServer::validate_request_context(
     req.routed = routed;
     const int prompt_tokens = (int) req.prompt_tokens.size();
     const bool pflash_will_run =
-        !req.images && config_.pflash &&
-        drafter_tokenizer_ != nullptr &&
+        !req.images && http_pflash_active() &&
         prompt_tokens >= config_.pflash_threshold;
     if (trims_reply(routed, req.max_output_from_client, pflash_will_run)) {
         const int fitted =
@@ -6315,8 +6320,7 @@ HttpServer::PreparedPrompt HttpServer::prepare_prompt(
         return prepared;
     }
 
-    if (config_.pflash &&
-        drafter_tokenizer_ != nullptr) {
+    if (http_pflash_active()) {
         const int prompt_tokens = (int) req.prompt_tokens.size();
         const bool should_compress =
             prompt_tokens >= config_.pflash_threshold;

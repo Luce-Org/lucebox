@@ -353,6 +353,25 @@ are allocation caps; no RAM is reserved until a request is suspended.
 
 Linux uses `MemAvailable`, bounded by the current cgroup v2 and its visible
 ancestors' remaining memory limits. Windows uses available physical RAM.
+
+#### Why HTTP PFlash rewriting is bypassed under concurrent KVFlash Mode 5
+
+When concurrent paged serving runs with `--kvflash` Mode 5 (`--kvflash-policy drafter`),
+Mode 5 owns the PFlash v3 drafter exclusively as a chunk scorer over the **raw** token
+stream, paired with Think-then-Rewind (`TF-Rewind`) + GPU-K2 exact-mass scoring over
+KVFlash's lossless Q8 host archive. HTTP Unified prompt rewriting (`--pflash on`) is
+automatically bypassed in this mode (while remaining active whenever Mode 5 is off)
+because stacking lossy prompt rewriting with KVFlash Mode 5 fails on three axes:
+
+1. **Unrecoverable amnesia:** Tokens deleted by PFlash before target prefill never enter
+   KVFlash's Q8 host archive, so `TF-Rewind` and GPU-K2 cannot recall dropped file
+   snippets, tool outputs, or needles (measured `3/5` vs `5/5` Turn-1 recall at `C=5 × 100K`).
+2. **Double drafter scoring & contention:** HTTP Unified scores the raw prompt on the
+   drafter GPU and rewrites it into a shorter stream; Mode 5 then scores the divergent
+   rewritten stream from scratch on the same drafter lock, thrashing drafter sessions
+   (`76%` Mode-5 wait and `3×` slower Turn-2 TTFT: `63.6 s` vs `20.9 s`).
+3. **Prefix-cache drift:** Rewritten prompts break prefix continuity whenever splice
+   decisions change across turns and disable concurrent disk KV caching for compressed jobs.
 Unknown memory reporting (including cgroup v1 memory control) disables
 automatic offload; an explicit MiB cap remains available. The resolved byte
 cap is logged at startup and exposed in `/props` under

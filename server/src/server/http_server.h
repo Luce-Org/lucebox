@@ -881,6 +881,24 @@ private:
         std::string pflash_failure_detail;
     };
 
+    // Concurrent KVFlash Mode 5 owns the PFlash v3 drafter exclusively as a
+    // raw-stream chunk scorer (paired with TF-Rewind + GPU-K2 over the lossless
+    // Q8 host archive). HTTP Unified prompt rewriting is bypassed while Mode 5
+    // is active because stacking them causes:
+    //  1) unrecoverable amnesia (tokens deleted before target prefill never
+    //     enter KVFlash's host archive and cannot be recalled by TF-Rewind),
+    //  2) duplicate hip:1 drafter forwards on divergent raw vs rewritten token
+    //     streams (session thrash, ~76% Mode-5 wait, 3x slower T2 TTFT),
+    //  3) prefix-cache misses and disabled disk caching on rewritten prompts.
+    bool kvflash_mode5_owns_drafter() const {
+        if (backend_.seq_engine() == nullptr) return false;
+        const auto ks = backend_.kvflash_status();
+        return ks.active && ks.mode == 5;
+    }
+    bool http_pflash_active() const {
+        return config_.pflash && drafter_tokenizer_ != nullptr &&
+               !kvflash_mode5_owns_drafter();
+    }
     // Prompt preparation keeps PFlash out of the decode path.
     PreparedPrompt prepare_prompt(const ParsedRequest & req);
     // Concurrent dense Qwen3.5 serving compresses on the scheduler's PFlash
@@ -888,8 +906,7 @@ private:
     // their paths.
     bool pflash_concurrent_serving() {
         return backend_.seq_engine() != nullptr && config_.arch == "qwen35" &&
-               config_.pflash &&
-               drafter_tokenizer_ != nullptr;
+               http_pflash_active();
     }
     std::string apply_pflash_compression(const ParsedRequest & req,
                                          PreparedPrompt & prepared);
