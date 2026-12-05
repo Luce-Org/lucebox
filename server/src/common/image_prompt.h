@@ -26,6 +26,10 @@ class ImagePromptPayload {
 public:
     virtual ~ImagePromptPayload() = default;
     virtual bool matches(const std::vector<int32_t> & tokens) const = 0;
+    // Token offset of the first image span in the expanded prompt, or -1 if
+    // unknown/unavailable. Tokens strictly before this offset are pure text
+    // and safe to match/capture in the text prefix cache without pixel aliasing.
+    virtual int first_image_begin() const { return -1; }
 };
 
 using ImagePromptHandle = std::shared_ptr<const ImagePromptPayload>;
