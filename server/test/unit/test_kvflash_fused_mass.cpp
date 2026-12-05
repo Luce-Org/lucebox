@@ -3,10 +3,7 @@
 
 #include "CppUnitTestFramework.hpp"
 
-#define KVFLASH_QK_PURE_ONLY
-#include "kvflash_exact_fast.h"
-#include "kvflash_exact_mass.h"
-#include "kvflash_fused_mass.h"
+#include "kvflash_fused_mass_ref.h"
 #include "kvflash_mass_synth.h"   // the reference scorer
 #include "kvflash_fused_mass_cuda.h"
 #ifdef LUCE_HAVE_KVFLASH_FUSED_MASS
@@ -57,17 +54,13 @@ struct FSynth {
 
 double rel(double a, double b) { return std::fabs(a - b) / std::max({std::fabs(a), std::fabs(b), 1e-30}); }
 
-struct Worst { double mean = 0, planes_vs_double = 0, planes_vs_fast = 0; bool ok = false; };
+struct Worst { double mean = 0, planes_vs_double = 0; bool ok = false; };
 
-// mean: fused vs kvflash_exact_mass_scores_multi (same float dot order, double lse). planes_vs_double: top/max from the float
-// reduce vs a double recomputation from the same partials (isolates the reduce). planes_vs_fast: top/max vs the fast scorer,
-// whose AVX dot order moves a single plane's logits by rounding, so its floor is a few 1e-6.
 Worst worst_vs_reference(const FSynth & s, double floor_abs) {
     Worst w;
-    std::vector<std::vector<float>> ref, got, fast;
-    std::vector<KvFlashMassPlanes> fp, gp;
+    std::vector<std::vector<float>> ref, got;
+    std::vector<KvFlashMassPlanes> gp;
     if (!kvflash_exact_mass_scores_multi(s.keys, s.d, s.qptrs(), ref, 2)) return w;
-    if (!kvflash_exact_mass_scores_fast_multi(s.keys, s.d, s.qptrs(), fast, 2, nullptr, &fp)) return w;
     KvFlashFusedPartials parts;
     if (!kvflash_fused_partials_ref(s.keys, s.d, s.qptrs(), parts)) return w;
     kvflash_fused_reduce_ref(parts, s.d, got, gp);
@@ -98,16 +91,14 @@ Worst worst_vs_reference(const FSynth & s, double floor_abs) {
             if (top > floor_abs) w.planes_vs_double = std::max(w.planes_vs_double, rel(top, gp[(size_t)i].top[k]));
             if (ref[(size_t)i][k] > floor_abs) w.mean = std::max(w.mean, rel(ref[(size_t)i][k], got[(size_t)i][k]));
             else if (std::fabs(ref[(size_t)i][k] - got[(size_t)i][k]) > 1e-9) w.mean = 1.0;
-            if (fp[(size_t)i].top[k] > floor_abs) w.planes_vs_fast = std::max(w.planes_vs_fast, rel(fp[(size_t)i].top[k], gp[(size_t)i].top[k]));
-            if (fp[(size_t)i].max[k] > floor_abs) w.planes_vs_fast = std::max(w.planes_vs_fast, rel(fp[(size_t)i].max[k], gp[(size_t)i].max[k]));
         }
     }
     return w;
 }
 
-bool check_worst(const Worst & w, double fast_tol) {
-    std::fprintf(stderr, "mean %.3g planes(double) %.3g planes(fast) %.3g\n", w.mean, w.planes_vs_double, w.planes_vs_fast);
-    return w.ok && w.mean <= 1e-6 && w.planes_vs_double <= 1e-6 && w.planes_vs_fast <= fast_tol;
+bool check_worst(const Worst & w, double) {
+    std::fprintf(stderr, "mean %.3g planes(double) %.3g\n", w.mean, w.planes_vs_double);
+    return w.ok && w.mean <= 1e-6 && w.planes_vs_double <= 1e-6;
 }
 }  // namespace
 
@@ -152,18 +143,6 @@ TEST_CASE(KvflashFusedMassFixture, q8_reference_is_close_to_the_float_scorer) {
     for (size_t i = 0; i < oa.size(); i++) for (size_t c = 0; c < oa[i].size(); c++) w = std::max(w, rel(oa[i][c], ob[i][c]));
     std::fprintf(stderr, "q8 vs float mean worst %.3g\n", w);
     CHECK(w < 0.1);
-}
-
-// The caller asks for the fused kernel before every call; after one failed run the answer stays no.
-TEST_CASE(KvflashFusedMassFixture, fused_latch_stays_off_after_the_first_failure) {
-    KvFlashFusedLatch f;
-    CHECK(!f.on());
-    f.set(true);  CHECK(f.on());
-    f.set(false); CHECK(!f.on());
-    f.set(true);  CHECK(f.on());
-    f.fail();     CHECK(!f.on());
-    f.set(true);  CHECK(!f.on());   // qwen35_backend's per-call set_fused(true) does not re-arm it
-    f.set(false); f.set(true); CHECK(!f.on());
 }
 
 #ifdef LUCE_HAVE_KVFLASH_FUSED_MASS

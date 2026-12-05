@@ -32,9 +32,6 @@
 #include "pflash/pflash_window.h"
 #include "pflash/kvflash_drafter_scorer.h"
 #include "common/kvflash_prefill_reselect.h"
-#include "common/kvflash_exact_mass.h"
-#include "common/kvflash_exact_fast.h"
-#include "common/kvflash_gpu_mass.h"
 
 #include "ggml-cuda.h"
 #include "ggml-backend-impl.h"
@@ -444,20 +441,15 @@ bool Qwen35Backend::init() {
     // --prefill-drafter first, then the well-known locations next to the
     // model (Spark's pattern). LRU is the fallback when nothing is found
     // (or the explicit choice via --kvflash-policy lru).
-    kvflash_qk_policy_ = kvflash_policy_is_qk();
     {
-        const char * sc = std::getenv("LUCE_KVFLASH_RESELECT_SCORER");
         std::string why;
         kvflash_prefill_reselect_ = luce::common::kvflash_reselect_mode(
-            env_int_or_default("LUCE_KVFLASH_PREFILL_RESELECT", 0), kvflash_qk_policy_, sc, &why);
+            env_int_or_default("LUCE_KVFLASH_PREFILL_RESELECT", 0), !kvflash_policy_is_lru(), nullptr, &why);
         if (!why.empty()) std::fprintf(stderr, "[kvflash] %s; reselect off\n", why.c_str());
-        kvflash_score_pool_recent_ = env_int_or_default("LUCE_KVFLASH_SCORE_POOL_RECENT", 0) == 1;
-        kvflash_m4_single_ = env_int_or_default("LUCE_KVFLASH_M4_SINGLE", 1) != 0;
         kvflash_recall_blocks_ = std::max(0, env_int_or_default("LUCE_KVFLASH_RECALL_BLOCKS", 0));
-        kvflash_select_queries_ = kvflash_prefill_reselect_ == 4 ? luce::common::kQueryCaptureTokens : 0;
         kvflash_select_unit_ = std::max(1, env_int_or_default("LUCE_KVFLASH_SELECT_UNIT", luce::common::kKvFlashRecallUnit));
     }
-    if (std::getenv("LUCE_KVFLASH") && (!kvflash_qk_policy_ || kvflash_prefill_reselect_ == 5)) {
+    if (std::getenv("LUCE_KVFLASH") && (!kvflash_policy_is_lru() || kvflash_prefill_reselect_ == 5)) {
         kvflash_drafter_path_ = kvflash_find_drafter(
             cfg_.target_path.c_str());
     }
@@ -473,9 +465,6 @@ bool Qwen35Backend::init() {
     kvflash_tokens_ = kvflash_pool_from_env(cfg_.device.max_ctx, KvFlashConfig{},
                                             kvflash_scorer_expected(),
                                             kvf_budget);
-    if (kvflash_tokens_ > 0) {
-        kvflash_tau_ = std::max(1, env_int_or_default("LUCE_KVFLASH_TAU", 64));
-    }
     // LUCE_KVFLASH_PREAMBLE_ROWS=R: R rounded up to a chunk is reserved inside the pool for the pinned preamble,
     // so the history budget is the pool minus the reserve and the pool (the decode cost) stays what --kvflash asked.
     kvflash_preamble_reserve_ = kvflash_preamble_rows_ = 0;
@@ -499,22 +488,12 @@ bool Qwen35Backend::init() {
             kvflash_preamble_rows_ = std::min(rows, reserve);
         }
     }
-    kvflash_uq_queries_ = luce::common::kvflash_uq_queries();
     {
         const int tp_degree = kvflash_tp_degree();
         const luce::common::KvflashFeaturePlan plan = luce::common::kvflash_recall_features(
-            tp_degree, {kvflash_prefill_reselect_, kvflash_uq_queries_});
+            tp_degree, {kvflash_prefill_reselect_, 0});
         if (!plan.why.empty()) std::fprintf(stderr, "[kvflash] recall disabled: %s\n", plan.why.c_str());
         kvflash_prefill_reselect_ = plan.reselect_mode;
-        kvflash_uq_queries_ = plan.uq_queries;
-        if (plan.reselect_mode == 0) kvflash_select_queries_ = 0;
-    }
-    if (kvflash_uq_queries_ > 0) {
-        const std::string why = luce::common::kvflash_uq_gate(w_.im_start_id, w_.user_id, w_.im_end_id, w_.tool_response_id);
-        if (!why.empty()) {
-            std::fprintf(stderr, "[kvflash] uq disabled: %s\n", why.c_str());
-            kvflash_uq_queries_ = 0;
-        }
     }
     // Subclass gate (e.g. MoE all-hot): may zero kvflash_tokens_ before the KV
     // cache is sized, so create_target_cache allocates full max_ctx KV.
@@ -805,25 +784,11 @@ bool Qwen35Backend::init() {
         // (without this, slot_for() waits on the host instead).
         if (!tensor_parallel_ && target_backend_ && ggml_backend_is_cuda(target_backend_))
             kvflash_pager_.set_compute_stream(ggml_backend_cuda_get_stream(target_backend_));
-        if (kvflash_qk_policy_) {
-            KvFlashQkDims qd;
-            qd.n_layers   = (int)cache_.attn_k.size();
-            qd.n_q_heads  = w_.n_head;
-            qd.n_kv_heads = w_.n_head_kv;
-            qd.head_dim   = w_.n_embd_head_k;
-            kvflash_qk_pool_.reset(qd);
-            auto qs = std::make_unique<KvFlashTargetQkScorer>(&kvflash_qk_pool_);
-            kvflash_qk_scorer_ = qs.get();
-            kvflash_scorer_ = std::move(qs);
-        }
-        std::printf("[kvflash] resident pool %d tokens (logical max_ctx %d), "
-                    "tau=%d, policy=%s\n",
-                    kvflash_tokens_, cfg_.device.max_ctx, kvflash_tau_,
-                    kvflash_qk_policy_ ? "qk (target pooled-K vs decode query)"
-                    : !kvflash_drafter_path_.empty()
-                        ? "drafter (attaches on first reselect)"
-                        : "lru (recency-only: no Qwen3.5-0.8B drafter found "
-                          "next to the model or in --prefill-drafter)");
+        std::printf("[kvflash] resident pool %d tokens (logical max_ctx %d), policy=%s\n",
+                    kvflash_tokens_, cfg_.device.max_ctx,
+                    kvflash_prefill_reselect_ == 5 && !kvflash_drafter_path_.empty()
+                        ? "mode-5 (pflash-v3 drafter recall)"
+                        : "lru (recency-only)");
         std::fflush(stdout);
     }
 
@@ -1450,7 +1415,6 @@ int Qwen35Backend::kvflash_live_restore(const std::vector<int32_t> & prompt) {
     kvflash_mask_epoch_ = (uint64_t)-1;
     kvflash_pager_.zero_free_blocks();
     kvflash_history_.resize((size_t)C);
-    if (kvflash_qk_policy_) kvflash_qk_pooled_upto_ = std::min(kvflash_qk_pooled_upto_, C / ct);
     cache_.cur_pos = C;
 
     // Re-sync the draft-side feature mirror, as restore_and_generate does.
@@ -1687,7 +1651,7 @@ ModelBackend::MemoryReport Qwen35Backend::memory_report() const {
         kvflash_history_.capacity() * sizeof(int32_t) +
         kvflash_scores_.capacity() * sizeof(float) +
         kvflash_mask_buf_.capacity() * sizeof(uint16_t) +
-        kvflash_qk_pool_.host_bytes() + feature_mirror_.staging_bytes;
+        feature_mirror_.staging_bytes;
     return report;
 }
 
@@ -2009,13 +1973,6 @@ std::vector<ModelBackend::CompressResult> Qwen35Backend::compress_batch(
     };
     window.loaded = [this] {
         drafter_gpu_ = drafter_ctx_.gpu;
-        // pflash + kvflash synergy: the drafter doubles as the pool's
-        // Memory Indexer (tau-step reselect). Pager stays LRU without it.
-        if (kvflash_active() && !kvflash_scorer_) {
-            kvflash_scorer_ = std::make_unique<KvFlashDrafterScorer>(&drafter_ctx_);
-            std::fprintf(stderr, "[kvflash] drafter scorer attached (tau=%d)\n",
-                         kvflash_tau_);
-        }
     };
     window.release = [this] { free_drafter_locked(); };
     window.shared_backends = {target_backend_, draft_backend_};
@@ -2060,9 +2017,6 @@ bool Qwen35Backend::handle_compress(const std::string & line, const DaemonIO & i
 
 void Qwen35Backend::free_drafter_locked() {
     if (drafter_loaded_) {
-        // The kvflash DRAFTER scorer borrows drafter_ctx_; drop it first.
-        // The target-QK scorer is drafter-independent and survives.
-        if (!kvflash_qk_scorer_) kvflash_scorer_.reset();
         // Drafter has its own backend — do a full free (weights + backend)
         luce::common::free_drafter(drafter_ctx_);
         drafter_loaded_ = false;
@@ -2144,8 +2098,6 @@ void Qwen35Backend::shutdown() {
     vision_.reset();  // its buffers belong to target_backend_, freed below
     if (!use_remote_draft && !draft_parked_) free_draft_weights(dw_);
     free_target_cache(cache_);
-    kvflash_gpu_mass_.reset();   // its buffers belong to target_backend_, freed below
-    if (kvflash_exact_pin_) { ggml_backend_buffer_free(kvflash_exact_pin_); kvflash_exact_pin_ = nullptr; }
     if (split_gpus_ && draft_backend_) {
         ggml_backend_free(draft_backend_);
         draft_backend_ = nullptr;
@@ -2743,7 +2695,7 @@ GenerateResult Qwen35Backend::restore_and_generate_impl(int slot,
                                cfg_.kq_stride_pad,
                                should_capture_moe_router(),
                                /*kvflash_mask=*/pool,
-                               /*capture_qk=*/pool && kvflash_qk_policy_)) {
+                               /*capture_qk=*/false)) {
             result.fail(GenerateErrorCode::BackendSpecific,
                              "restore step-graph build");
             return result;
@@ -2801,9 +2753,6 @@ GenerateResult Qwen35Backend::restore_and_generate_impl(int slot,
 // migrated from test_dflash.cpp. For now, these are stubs that produce an
 // error so the build succeeds and the interface is validated.
 // ═══════════════════════════════════════════════════════════════════════════
-
-static int kvflash_read_captured_queries(const TargetCache & cache, const KvFlashQkDims & d,
-                                        int batch_tokens, std::vector<float> & q_all);
 
 int Qwen35Backend::do_prefill(const std::vector<int32_t> & tokens,
                                const DaemonIO & io,
@@ -2898,7 +2847,7 @@ int Qwen35Backend::do_prefill(const std::vector<int32_t> & tokens,
     // Full prompt ids [0, kv_offset + prompt_len) for the gated preamble pin / user-question capture
     // (empty when the restored prefix is not known, or both features are off).
     std::vector<int32_t> kvf_ids;
-    if (kvflash_active() && (kvflash_preamble_rows_ > 0 || kvflash_uq_queries_ > 0 || kvflash_prefill_reselect_ == 5) &&
+    if (kvflash_active() && (kvflash_preamble_rows_ > 0 || kvflash_prefill_reselect_ == 5) &&
         (kv_offset == 0 || (full_prompt && (int)full_prompt->size() >= kv_offset)))
         kvf_ids = kvflash_restore_history(tokens, kv_offset, full_prompt);
     if (kvf_paged) {
@@ -2907,10 +2856,6 @@ int Qwen35Backend::do_prefill(const std::vector<int32_t> & tokens,
         prefill_ubatch = kvflash_pooled_ubatch(prefill_ubatch, kvf_chunk, kvflash_tokens_, kvflash_preamble_reserve_);
         if (!kvf_consume) {   // a consuming restore keeps the restored pager
             kvflash_reset_pager();
-            if (kvflash_qk_policy_) {
-                kvflash_qk_pool_.reset(kvflash_qk_pool_.dims());
-                kvflash_qk_pooled_upto_ = 0;
-            }
         }
         // reset() cleared the pins and a restore may have clipped them: pin on every pooled request.
         kvflash_apply_preamble_pin(&kvf_ids, true);
@@ -2983,38 +2928,16 @@ int Qwen35Backend::do_prefill(const std::vector<int32_t> & tokens,
                                                 kQwen35PrefillUbatch, 8192, turn_cut);
     }
 
-    // LUCE_KVFLASH_PREFILL_RESELECT: R becomes a batch boundary (local cut
+    // LUCE_KVFLASH_PREFILL_RESELECT=5: R becomes a batch boundary (local cut
     // copy; turn_cuts itself still drives the ladder rung and restore).
-    const bool kvf_reselect = kvf_paged && kvflash_active() && kvflash_qk_policy_ &&
-                              kvflash_prefill_reselect_ != 0 && !images;
-    const KvflashRecallSetup recall = kvflash_recall_setup(tokens, kvf_ids, kv_offset, prompt_len, kvf_reselect, images, kvf_paged);
-    const auto & rw = recall.rw;
-    const auto & uqp = recall.uqp;
-    const int m5_r = recall.m5_r, uq_cut = recall.uq_cut;
+    const bool kvf_reselect = kvf_paged && kvflash_active() &&
+                              kvflash_prefill_reselect_ == 5 && !images;
+    const KvflashRecallSetup recall = kvflash_recall_setup(tokens, kvf_ids, kv_offset, prompt_len, kvf_reselect);
+    const int m5_r = recall.m5_r;
     const double m5_ms = recall.m5_ms;
-    bool uq_capturing = recall.uq_capturing, uq_done = false;
-    int uq_got = 0;
-    std::vector<float> uq_rows;
-    const int reselect_r = rw.run ? rw.r : m5_r;
-    std::vector<int> batch_cuts = reselect_r >= 0
-        ? luce::common::kvflash_cuts_with(turn_cuts, reselect_r) : turn_cuts;
-    // The cut follows the question, not the store: identical requests get identical batch schedules.
-    if (uq_cut >= 0) batch_cuts = luce::common::kvflash_cuts_with(batch_cuts, uq_cut);
-    // The dense (non-pooled) path chunks on restore points; the question end is one more.
-    const std::vector<int> uq_dense_points = uq_cut >= 0 && !kvf_paged
-        ? luce::common::kvflash_cuts_with(restore_points, uq_cut) : std::vector<int>();
-    const std::vector<int> & chunk_points = uq_dense_points.empty() ? restore_points : uq_dense_points;
-    // The last q_keep prompt queries, oldest first, in kvflash_q_tail_: selector v2's
-    // (SELECT_QUERIES). Every mode-4 prefill keeps them: the next request may score with them before its pass.
-    const int q_keep = rw.run || recall.m4_track ? kvflash_select_queries_ : 0;
-    kvflash_q_tail_.clear();
-    // Scratch state snapshot at R (not a ladder rung), freed on every exit by the guard.
-    struct M3Scratch {
-        PrefixSnapshot snap;
-        ~M3Scratch() { free_prefix_snapshot(snap); }
-    } m3_scratch;
-    bool rw_snapped = false, rw_done = false, rw_failed = false;
-    const bool rw_zero_state = rw.run && rw.r == 0;   // R4 = 0: the state to restore is the zero state
+    std::vector<int> batch_cuts = m5_r >= 0
+        ? luce::common::kvflash_cuts_with(turn_cuts, m5_r) : turn_cuts;
+    const std::vector<int> & chunk_points = restore_points;
 
     // Pooled boundary snapshot: the last chunk-aligned batch start <= snap_pos
     // (a turn cut can start the batch that holds snap_pos off the chunk grid,
@@ -3094,29 +3017,11 @@ int Qwen35Backend::do_prefill(const std::vector<int32_t> & tokens,
         const bool with_mask = kvf_paged ||
             (cfg_.kq_stride_pad > KQ_MASK_PAD) || (n_tokens > 1);
 
-        // Single-pass mode-4 turn: refill the pool from the exact scores before this batch's
-        // slots and mask are computed from the pager state.
+        // Mode-5 recall: refill the pool before this batch's slots and mask are computed.
         if (m5_r >= 0 && kv_pos == m5_r)
             kvflash_prefill_apply(kv_pos, kv_offset + prompt_len, kv_pos - 1, m5_ms, recall.apply_note);
 
-        // Mode 4: the state at R is about to run [R, end) under the old pool;
-        // keep a scratch copy so the pass can be rewound.
         const bool is_final_batch = start + n_tokens >= prompt_len;
-        if (rw.run && !rw_done && !rw_failed && !rw_snapped && kv_pos == rw.r) {
-            if (cache_.cur_pos != kv_pos ||
-                (!rw_zero_state &&
-                 !snapshot_target_cache(w_, cache_, snap_backend_, m3_scratch.snap,
-                                        /*skip_kv=*/true, /*kvflash_blob=*/nullptr,
-                                        /*skip_target_feat=*/!cfg_.draft_path))) {
-                std::fprintf(stderr, "[kvflash] prefill reselect mode=%d: scratch snapshot @%d failed; "
-                                     "no reselect for this request\n", kvflash_prefill_reselect_, kv_pos);
-                rw_failed = true;
-            } else {
-                rw_snapped = true;
-            }
-        }
-        const bool rw_pass1 = rw.run && !rw_done && !rw_failed && rw_snapped;   // first pass over [R, end)
-        const bool rw_capture = rw_pass1 && is_final_batch;                      // its final batch: q(end-1)
 
         // kvflash pooled prefill: allocate this chunk's slots up front
         // (evicting the lowest-priority resident chunk once the pool fills).
@@ -3139,9 +3044,6 @@ int Qwen35Backend::do_prefill(const std::vector<int32_t> & tokens,
         // positions encode the complete context — critical for tool
         // definitions at prompt start to propagate into KV values that
         // decode-time windowed attention will later read.
-        // this batch reaches the turn's tail window (recall) or the UQ capture window
-        const bool q_window = (q_keep > 0 && kv_pos + n_tokens + q_keep > kv_offset + prompt_len) ||
-                              (uq_capturing && !uq_done && kv_pos < uqp.cut && kv_pos + n_tokens > uqp.win_lo);
         static const bool prefill_timing = std::getenv("LUCE_PREFILL_TIMING") != nullptr;
         const auto t_build0 = std::chrono::steady_clock::now();
         if (!build_target_step(sg_, w_, cache_, target_backend_,
@@ -3152,17 +3054,16 @@ int Qwen35Backend::do_prefill(const std::vector<int32_t> & tokens,
                                /*logits_tail_rows=*/
                                    ((is_final_batch ||
                                      (snap_slot >= 0 && snap_pos >= kv_pos + n_tokens && snap_pos < kv_pos + n_tokens + prefill_ubatch) ||
-                                     !ladder.empty() || rw.run) ? 1 : -1),
+                                     !ladder.empty()) ? 1 : -1),
                                cfg_.kq_stride_pad,
                                should_capture_moe_router(),
                                /*kvflash_mask=*/kvf_paged,
-                               /*capture_qk=*/rw_capture || q_window,
+                               /*capture_qk=*/false,
                                /*paged_attention=*/false, /*n_seqs=*/1, /*seq_slot=*/0, /*paged_max_kv_len=*/0,
                                /*n_prefill_tokens=*/0, /*prefill_segments=*/nullptr, /*n_prefill_segments=*/0,
                                /*n_logits_rows=*/0, /*compact_slots=*/false, /*top_n=*/0,
                                /*keep_base_ssm_state=*/false, /*single_replay_slot_ids=*/nullptr,
-                               /*capture_q_all=*/luce::common::kvflash_capture_q_all(
-                                   kvflash_prefill_reselect_ != 0, kvflash_uq_queries_ > 0, kvflash_tp_degree(), q_window))) {
+                               /*capture_q_all=*/false)) {
             std::fprintf(stderr, "prefill build @%d\n", kv_pos);
             return -1;
         }
@@ -3249,8 +3150,7 @@ int Qwen35Backend::do_prefill(const std::vector<int32_t> & tokens,
             std::fprintf(stderr, "prefill compute @%d failed\n", kv_pos);
             return -1;
         }
-        // The discarded first pass of mode 4 must not count in the MoE routing stats.
-        if (!rw_pass1) after_target_compute(sg_, kv_pos, n_tokens);
+        after_target_compute(sg_, kv_pos, n_tokens);
         const bool is_final_chunk = (start + n_tokens >= prompt_len);
         if (sg_.argmax_tokens) {
             int32_t last_tok = -1;
@@ -3267,79 +3167,11 @@ int Qwen35Backend::do_prefill(const std::vector<int32_t> & tokens,
         committed = kv_pos + n_tokens;
         cache_.cur_pos = committed;
 
-        // Every batch holding any of the last q_keep prompt tokens is captured;
-        // append its queries and keep the last q_keep, oldest first. A rewound turn captures in both
-        // passes: pass 1's tail is what the rewind scores with, and its rows at >= R are dropped below.
-        if (q_keep > 0 && committed + q_keep > kv_offset + prompt_len) {
-            const KvFlashQkDims d = kvflash_exact_dims();
-            std::vector<float> q_all;
-            if (kvflash_read_captured_queries(cache_, d, n_tokens, q_all) > 0) {
-                luce::common::kvflash_q_tail_append(kvflash_q_tail_, q_all, (size_t)d.n_layers * d.n_q_heads * d.head_dim, q_keep);
-            }
-        }
-
-        // LUCE_KVFLASH_UQ_QUERIES: this batch holds part of the question's window; keep those rows.
-        if (uq_capturing && !uq_done && kv_pos < uqp.cut && committed > uqp.win_lo) {
-            std::vector<float> q_all;
-            const KvFlashQkDims d = kvflash_exact_dims();
-            const int n_q = kvflash_read_captured_queries(cache_, d, n_tokens, q_all);
-            const size_t qsz = (size_t)d.n_layers * d.n_q_heads * d.head_dim;
-            const auto tk = luce::common::kvflash_uq_batch_take(kv_pos, n_tokens, n_q, uqp.win_lo, uqp.cut);
-            if (tk.count > 0 && qsz > 0) {
-                uq_rows.insert(uq_rows.end(), q_all.begin() + (long)((size_t)tk.first_row * qsz),
-                               q_all.begin() + (long)((size_t)(tk.first_row + tk.count) * qsz));
-                uq_got += tk.count;
-            }
-            if (committed >= uqp.cut) {
-                uq_done = true;
-                if (uq_got == uqp.n && uq_rows.size() == (size_t)uqp.n * qsz) {
-                    luce::common::KvFlashUqStore st;
-                    st.lo = uqp.win_lo; st.hi = uqp.cut; st.n = uqp.n; st.hash = kvflash_uq_req_hash_; st.rows = std::move(uq_rows);
-                    for (int ev : luce::common::kvflash_uq_put(kvflash_uq_stores_, std::move(st), luce::common::kKvFlashUqMaxStores))
-                        std::fprintf(stderr, "[kvflash] uq store evicted hi=%d (%zu kept)\n", ev, kvflash_uq_stores_.size());
-                } else {
-                    kvflash_uq_miss_ = "capture-incomplete";
-                }
-            }
-        }
-
-        // Mode 4: q_cap = q(end-1) under the old pool. Reselect, rewind to R and
-        // run [R, end) again under the new pool (its result replaces this one).
-        if (rw_capture) {
-            const int rc = kvflash_rewind_turn(m3_scratch.snap, rw_zero_state, rw.r,
-                                               kv_offset + prompt_len);
-            rw_done = true;
-            if (rc < 0) return -1;
-            if (rc > 0) {
-                committed = rw.r;
-                start = rw.r - kv_offset;
-                {   // pass 1's rows at >= R came from the old pool; pass 2 re-captures them
-                    const KvFlashQkDims qd = kvflash_exact_dims();
-                    luce::common::kvflash_q_tail_trim(kvflash_q_tail_, (size_t)qd.n_layers * qd.n_q_heads * qd.head_dim,
-                                                      kv_offset + prompt_len, rw.r);
-                }
-                // The rewind reaches back over the question window: its rows from the old pool are
-                // stale. They were used for the scoring just done; the second pass replaces them.
-                if (kvflash_uq_req_hi_ > 0 && luce::common::kvflash_uq_rewind_recaptures(uqp, rw.r)) {
-                    luce::common::kvflash_uq_erase(kvflash_uq_stores_, kvflash_uq_req_hi_, kvflash_uq_req_hash_);
-                    uq_rows.clear(); uq_got = 0; uq_done = false; uq_capturing = true;
-                    kvflash_uq_miss_.clear();
-                }
-                continue;
-            }
-        }
-
         // S7: batch ends are grid points, so ladder rungs coincide with them.
         if (!ladder.empty() && std::binary_search(ladder.begin(), ladder.end(), committed) &&
             !state_ladder_capture(committed)) {
             std::fprintf(stderr, "[kvflash] state ladder capture failed @%d\n", committed);
         }
-
-        // QK policy: pool the post-RoPE keys of chunks this batch sealed
-        // (they are resident — sealed inside the protected tail window).
-        // Pooled prefill only: a dense prefill has no pager mapping until
-        // kvflash_sync_prefill builds it at the end and pools every chunk.
-        if (kvf_paged && kvflash_qk_policy_) kvflash_qk_pool_to(committed);
 
         // Sync draft-side features if active.
         if (remote_draft_.active() && !draft_parked_) {
@@ -3367,14 +3199,6 @@ int Qwen35Backend::do_prefill(const std::vector<int32_t> & tokens,
         }
     }
 
-    // Mode 4: this request is what the next one may continue (never after a cancelled prefill).
-    if (recall.m4_track && committed == kv_offset + prompt_len && kvflash_uq_req_hi_ > 0) {
-        kvflash_m4_last_.uq_hi = kvflash_uq_req_hi_;
-        kvflash_m4_last_.uq_hash = kvflash_uq_req_hash_;
-        kvflash_m4_last_.ids = kvf_ids;
-        kvflash_m4_last_.q_tail = std::move(kvflash_q_tail_);
-        kvflash_m4_last_.valid = true;
-    }
     if (kvflash_active()) {
         if (kvf_paged) {
             // The pager mapping was built live during the pooled prefill;
@@ -3436,25 +3260,13 @@ void Qwen35Backend::kvflash_sync_prefill(int committed,
     // maskless qwen35moe pipelined decode reads the whole padded pool span.
     kvflash_pager_.zero_free_blocks();
     kvflash_mask_epoch_ = (uint64_t)-1;
-    if (kvflash_qk_policy_) {
-        kvflash_qk_pool_.reset(kvflash_qk_pool_.dims());
-        kvflash_qk_pooled_upto_ = 0;
-        kvflash_qk_pool_to(committed);
-    }
 }
 
-// Rebuild the pager from a pooled snapshot's blob so a suffix-only prefill can
-// continue it: resident chunks return to the pool, the rest stay host-backed.
-// QK policy: the pooled keys are not in the blob, so the resident chunks are
-// re-pooled from the restored rows; evicted chunks score as missing (0) until
-// paged back in (rebuilding them from the blob's score ledger is a follow-up).
 bool Qwen35Backend::kvflash_restore_pooled(const PrefixSnapshot & snap,
                                            const std::vector<int32_t> & prompt) {
     const int ct = kvflash_pager_.chunk_tokens();
     if (!kvflash_active() || ct <= 0 || snap.kvflash_blob.empty()) return false;
     const bool ok = kvflash_pager_.deserialize(snap.kvflash_blob.data(), snap.kvflash_blob.size());
-    // deserialize() resets the pager inside (a refused header leaves it as it was; dropping then only costs a re-upload).
-    if (kvflash_gpu_mass_) kvflash_gpu_mass_->drop_archive();
     if (!ok) {
         std::fprintf(stderr, "[kvflash] pager deserialize failed\n");
         return false;
@@ -3469,50 +3281,7 @@ bool Qwen35Backend::kvflash_restore_pooled(const PrefixSnapshot & snap,
     kvflash_scores_.clear();
     kvflash_history_ = kvflash_restore_history({}, snap.cur_pos, &prompt);
     kvflash_apply_preamble_pin(&prompt, false);
-    if (kvflash_qk_policy_) {
-        kvflash_qk_pool_.reset(kvflash_qk_pool_.dims());
-        const int sealed = snap.cur_pos / ct;
-        for (int c = 0; c < sealed; c++) {
-            const int blk = kvflash_pager_.block_of(c);
-            if (blk >= 0) kvflash_qk_pool_.pool_chunk(cache_.attn_k, blk, ct, c);
-        }
-        kvflash_qk_pooled_upto_ = sealed;
-    }
     return true;
-}
-
-// Pool post-RoPE keys for chunks sealed before `committed` (QK policy).
-// At seal time a chunk sits inside the protected tail window, so it is
-// resident; a non-resident chunk here means we were called late (e.g.
-// restored state) — it is skipped and scores missing (0) until repooled.
-void Qwen35Backend::kvflash_qk_pool_to(int committed) {
-    const int ct = kvflash_pager_.chunk_tokens();
-    const int sealed = committed / ct;
-    for (int c = kvflash_qk_pooled_upto_; c < sealed; c++) {
-        const int blk = kvflash_pager_.block_of(c);
-        if (blk < 0 || !kvflash_qk_pool_.pool_chunk(cache_.attn_k, blk, ct, c)) {
-            std::fprintf(stderr, "[kvflash-qk] pool_chunk failed for chunk %d "
-                                 "(block %d); chunk scores as missing\n", c, blk);
-        }
-    }
-    kvflash_qk_pooled_upto_ = std::max(kvflash_qk_pooled_upto_, sealed);
-}
-
-// Regroup the last n_tok tokens' queries of the batch just computed from
-// q_cap_all's [fa][head][T_alloc][hd] layout to the scorer's per-token
-// [fa][head][hd]. Returns the token count (0 when not captured).
-static int kvflash_read_captured_queries(const TargetCache & cache, const KvFlashQkDims & d,
-                                        int batch_tokens, std::vector<float> & q_all) {
-    if (!cache.q_cap_all) return 0;
-    const int T = cache.q_cap_all_tokens;
-    const int n_q = std::min(batch_tokens, T);
-    const size_t planes = (size_t)d.n_layers * d.n_q_heads;
-    // Only the n_q captured rows of each plane, not the whole 64-row tensor.
-    const auto rd = luce::common::kvflash_q_cap_all_read((size_t)T, d.head_dim, planes, (size_t)n_q);
-    std::vector<float> packed(planes * (size_t)n_q * d.head_dim);
-    ggml_backend_tensor_get_2d(cache.q_cap_all, packed.data(), 0, rd.size, rd.n_copies, rd.stride_tensor, rd.stride_data);
-    luce::common::kvflash_regroup_queries(packed, planes, (size_t)n_q, d.head_dim, q_all);
-    return n_q;
 }
 
 void Qwen35Backend::kvflash_upload_mask(int cur_pos) {
@@ -3532,21 +3301,6 @@ void Qwen35Backend::kvflash_upload_mask(int cur_pos) {
     // reused by graph execution, so a stale upload reads back as garbage.
     ggml_backend_tensor_set(sg_.attn_mask, kvflash_mask_buf_.data(), 0,
                             need * sizeof(uint16_t));
-}
-
-// Attach the drafter as the residency scorer outside the pflash compress
-// path: with `--kvflash --prefill-drafter <gguf>` but compression off, the
-// drafter would otherwise never load and the pool would silently run
-// recency-only LRU. Loads lazily on the first reselect that needs it (and
-// re-attaches after a draft-residency release frees the drafter).
-void Qwen35Backend::kvflash_ensure_scorer() {
-    std::lock_guard<std::mutex> lk(drafter_mu_);
-    if (kvflash_scorer_ || kvflash_drafter_path_.empty() || kvflash_drafter_failed_ ||
-        !kvflash_load_drafter_locked()) {
-        return;
-    }
-    kvflash_scorer_ = std::make_unique<KvFlashDrafterScorer>(&drafter_ctx_);
-    std::fprintf(stderr, "[kvflash] drafter scorer attached (tau=%d)\n", kvflash_tau_);
 }
 
 // The residency drafter, loaded beside the target on first use; false after a failed load (not retried).
@@ -3615,342 +3369,50 @@ bool Qwen35Backend::kvflash_score_pflash2(
     return true;
 }
 
-// What do_prefill decides before its batch loop: mode 4 (rewind the turn, or run it once under the same question), and the
-// user-question capture. Mode 4 runs the pass over [R, end) twice, the second time under the reselected pool; R = start
-// of the last user turn. Recall is a strict no-op while the pool holds the whole prompt plus the room reserved for the
-// rest of the prefill.
+// Mode 5 prefill recall decision before the batch loop: score with PFlash v3
+// drafter at the last user turn R, or skip when the prompt fits the pool.
 Qwen35Backend::KvflashRecallSetup Qwen35Backend::kvflash_recall_setup(const std::vector<int32_t> & tokens,
                                                                       const std::vector<int32_t> & kvf_ids,
                                                                       int kv_offset, int prompt_len,
-                                                                      bool kvf_reselect, bool images, bool kvf_paged) {
+                                                                      bool kvf_reselect) {
     KvflashRecallSetup s;
     const int end_abs = kv_offset + prompt_len, ctk = kvflash_pager_.chunk_tokens();
-    // Whatever happens below, the last mode-4 request stops being "the last one": kvflash_m4_last_ is rebuilt by
-    // this request and marked valid only when its prefill completes.
-    luce::common::KvFlashM4Last m4_prev = std::move(kvflash_m4_last_);
-    kvflash_m4_last_ = {};
-    bool uq_stored = false, m4_single = false;
-    // LUCE_KVFLASH_UQ_QUERIES: the last N queries of the latest human question. A stored copy of this
-    // session's prompt prefix is reused; otherwise the prefill cuts at the question's end and captures.
-    kvflash_uq_req_hi_ = -1;
-    kvflash_uq_miss_.clear();
-    if (kvflash_uq_queries_ > 0) {
-        if (!kvflash_active() || images || !kvflash_qk_policy_) kvflash_uq_miss_ = "uq-inactive";
-        else if (kvf_ids.empty()) kvflash_uq_miss_ = "no-prompt-ids";
-        else {
-            const auto t = luce::common::kvflash_last_human_turn(kvf_ids, w_.im_start_id, w_.user_id, w_.newline_id,
-                                                                 w_.im_end_id, w_.tool_response_id);
-            if (!t.valid()) {
-                kvflash_uq_miss_ = "no-human-turn";
-            } else {
-                kvflash_uq_req_hi_ = t.hi;
-                kvflash_uq_req_hash_ = luce::common::kvflash_uq_hash(kvf_ids, t.hi);
-                s.uqp = luce::common::kvflash_uq_plan(t, kvflash_uq_queries_, kv_offset, end_abs);
-                s.uq_cut = luce::common::kvflash_uq_cut(t, kvflash_uq_queries_, kv_offset, end_abs);
-                const int hit = luce::common::kvflash_uq_find(kvflash_uq_stores_, t.hi, kvflash_uq_req_hash_);
-                uq_stored = hit >= 0;
-                if (hit >= 0) luce::common::kvflash_uq_touch(kvflash_uq_stores_, hit);
-                else if (s.uqp.capture) s.uq_capturing = true;
-                else kvflash_uq_miss_ = "window-not-in-prefill";
-            }
+    if (!kvf_reselect || kvflash_prefill_reselect_ != 5) return s;
+    const auto p4 = luce::common::kvflash_mode4_plan(tokens, kv_offset, w_.im_start_id, w_.user_id,
+        luce::common::kvflash_max_turn_tokens(ctk, kvflash_pager_.n_pool_blocks(), kvflash_preamble_reserve_ / ctk,
+                                              luce::common::kKvFlashRecallUnit * kvflash_recall_blocks_));
+    if (!p4.run) return s;
+    const auto gate = luce::common::kvflash_recall_gate(
+        p4.run, p4.r, end_abs, ctk, kvflash_pager_.n_pool_blocks(), kvflash_preamble_reserve_ / ctk,
+        luce::common::kKvFlashRecallUnit * kvflash_recall_blocks_);
+    using Skip = luce::common::KvFlashRecallSkip;
+    if (gate.skip == Skip::Fits) {
+        std::fprintf(stderr, "[kvflash] prefill reselect mode=5: skip, fits (%d chunks + %d reserve <= %d blocks)\n",
+                     (p4.r + ctk - 1) / ctk, gate.reserve, kvflash_pager_.n_pool_blocks());
+    } else if (gate.skip != Skip::None) {
+        std::fprintf(stderr, "[kvflash] prefill reselect mode=5: skip, %s (LRU)\n",
+                     gate.skip == Skip::NoSealedChunk ? "no sealed chunk before R" : "pool too small for the recall plan");
+    } else {
+        std::vector<float> m5_scores;
+        double m5_ms = 0.0;
+        int m5_segs = 0;
+        if (!kvf_ids.empty() &&
+            kvflash_score_pflash2(kvf_ids, ctk, m5_scores, m5_ms, m5_segs)) {
+            kvflash_scores_ = std::move(m5_scores);
+            s.m5_r = p4.r;
+            s.m5_ms = m5_ms;
+            s.apply_note = "; pflash-v3-rerank";
+            std::fprintf(stderr, "[kvflash] prefill reselect mode=5: R5=%d (end %d, %d segs, %.1f ms%s)\n",
+                         s.m5_r, end_abs, m5_segs, s.m5_ms, s.apply_note);
+        } else {
+            std::fprintf(stderr, "[kvflash] prefill reselect mode=5: drafter scoring unavailable or failed (LRU)\n");
         }
-    }
-    if (kvf_reselect) {
-        auto p4 = luce::common::kvflash_mode4_plan(tokens, kv_offset, w_.im_start_id, w_.user_id,
-            luce::common::kvflash_max_turn_tokens(ctk, kvflash_pager_.n_pool_blocks(), kvflash_preamble_reserve_ / ctk,
-                                                  luce::common::kKvFlashRecallUnit * kvflash_recall_blocks_));
-        p4.r = luce::common::kvflash_uq_snap_rewind(s.uqp, p4.r);
-        const auto gate = luce::common::kvflash_recall_gate(
-            p4.run, p4.r, end_abs, ctk, kvflash_pager_.n_pool_blocks(), kvflash_preamble_reserve_ / ctk,
-            luce::common::kKvFlashRecallUnit * kvflash_recall_blocks_);
-        using Skip = luce::common::KvFlashRecallSkip;
-        if ((kvflash_prefill_reselect_ == 4 || kvflash_prefill_reselect_ == 5) && p4.run) {
-            s.m4_track = kvflash_prefill_reselect_ == 4 && kvflash_m4_single_ && (int)kvf_ids.size() == end_abs;
-            if (gate.skip == Skip::Fits) {
-                std::fprintf(stderr, "[kvflash] prefill reselect mode=%d: skip, fits (%d chunks + %d reserve <= %d blocks)\n",
-                             kvflash_prefill_reselect_, (p4.r + ctk - 1) / ctk, gate.reserve, kvflash_pager_.n_pool_blocks());
-            } else if (gate.skip != Skip::None) {
-                std::fprintf(stderr, "[kvflash] prefill reselect mode=%d: skip, %s (LRU)\n",
-                             kvflash_prefill_reselect_,
-                             gate.skip == Skip::NoSealedChunk ? "no sealed chunk before R" : "pool too small for the recall plan");
-            } else if (kvflash_prefill_reselect_ == 5) {
-                std::vector<float> m5_scores;
-                double m5_ms = 0.0;
-                int m5_segs = 0;
-                if (!kvf_ids.empty() &&
-                    kvflash_score_pflash2(kvf_ids, ctk, m5_scores, m5_ms, m5_segs)) {
-                    kvflash_scores_ = std::move(m5_scores);
-                    s.m5_r = p4.r;
-                    s.m5_ms = m5_ms;
-                    s.apply_note = "; pflash-v3-rerank";
-                    std::fprintf(stderr, "[kvflash] prefill reselect mode=5: R5=%d (end %d, %d segs, %.1f ms%s)\n",
-                                 s.m5_r, end_abs, m5_segs, s.m5_ms, s.apply_note);
-                } else {
-                    std::fprintf(stderr, "[kvflash] prefill reselect mode=5: drafter scoring unavailable or failed (LRU)\n");
-                }
-            } else {
-                // A turn under the same human question runs once: from the last exact scores when they cover every
-                // recall candidate, else after a scoring with the queries the last request left (kvflash_m4_reuse.h).
-                using Path = luce::common::KvFlashM4Path;
-                Path path = Path::Full;
-                int first_window = 0;
-                if (s.m4_track && kvflash_recall_blocks_ > 0 &&
-                    luce::common::kvflash_recall_gate(true, kv_offset, end_abs, ctk, kvflash_pager_.n_pool_blocks(), kvflash_preamble_reserve_ / ctk,
-                                                      luce::common::kKvFlashRecallUnit * kvflash_recall_blocks_).skip == Skip::None) {
-                    luce::common::KvFlashM4Ask a;
-                    a.uq_hi = kvflash_uq_req_hi_; a.uq_hash = kvflash_uq_req_hash_; a.uq_stored = uq_stored;
-                    a.kv_offset = kv_offset; a.chunk_tokens = ctk;
-                    a.first_window = first_window = luce::common::kvflash_recall_first_window(kvflash_recall_in(kv_offset, end_abs));
-                    path = luce::common::kvflash_m4_path(m4_prev, a, kvf_ids);
-                }
-                if (path == Path::Prescore) {
-                    const KvFlashQkDims & qd = kvflash_qk_pool_.dims();
-                    const size_t qsize = (size_t)qd.n_layers * qd.n_q_heads * qd.head_dim;
-                    kvflash_q_tail_ = std::move(m4_prev.q_tail);
-                    // whole queries only: the scorer would otherwise fall back to the single query in q_cap, which is not this turn's
-                    if (qsize > 0 && kvflash_q_tail_.size() % qsize == 0 && kvflash_prefill_score(kv_offset, s.m5_ms))
-                        kvflash_m4_last_.scores = kvflash_scores_;
-                    else path = Path::Full;
-                } else if (path == Path::Reuse) {
-                    kvflash_scores_ = m4_prev.scores;
-                    kvflash_m4_last_.scores = std::move(m4_prev.scores);
-                }
-                if (path == Path::Full) {
-                    s.rw = p4;
-                    std::fprintf(stderr, "[kvflash] prefill reselect mode=4: R4=%d (end %d, re-prefill %d tokens)\n",
-                                 p4.r, end_abs, end_abs - p4.r);
-                } else {
-                    m4_single = true;
-                    s.m5_r = kv_offset;
-                    s.apply_note = path == Path::Reuse ? "; reused" : "; prescore";
-                    std::fprintf(stderr, "[kvflash] prefill reselect mode=4: same question, %s @%d (end %d, prefill %d tokens once; "
-                                         "%zu chunks scored, window from chunk %d)\n",
-                                 path == Path::Reuse ? "scores reused" : "scored before the pass", kv_offset, end_abs,
-                                 end_abs - kv_offset, kvflash_m4_last_.scores.size(), first_window);
-                }
-            }
-        }
-    }
-    // The first (scoring) pass must see OFF's plain-LRU pool, not the previous request's recalled blocks:
-    // recency-reselect on every pooled request, after every restore path. A mode-4 turn that runs once has no
-    // scoring pass: it picks from the pool the last request left, so only the chunks that changed are paged.
-    if (kvf_paged && kvflash_score_pool_recent_ && !m4_single) {
-        const int64_t ins0 = kvflash_pager_.stats().page_ins;
-        const auto t_rr = std::chrono::steady_clock::now();
-        const int events = kvflash_pager_.reselect_recent();
-        const double rr_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_rr).count();
-        const int64_t ins = kvflash_pager_.stats().page_ins - ins0;
-        std::fprintf(stderr, "[kvflash] prefill reselect recent-pool @%d: %d page events; "
-                     "%d in (%.1f MiB H2D) %.1f ms\n", kv_offset, events, (int)ins,
-                     (double)ins * (double)kvflash_pager_.chunk_bytes() / 1048576.0, rr_ms);
     }
     return s;
 }
 
-// The pool block holding each of the first `sealed` chunks (-1: evicted to the host copy), and how many are resident.
-struct KvFlashResidency { std::vector<int> block; int n_resident = 0; };
-static KvFlashResidency kvflash_residency(const KvFlashPager & p, int sealed) {
-    KvFlashResidency r;
-    r.block.resize((size_t)sealed);
-    for (int c = 0; c < sealed; c++) { r.block[(size_t)c] = p.block_of(c); r.n_resident += r.block[(size_t)c] >= 0; }
-    return r;
-}
-
-KvFlashQkDims Qwen35Backend::kvflash_exact_dims() const {
-    KvFlashQkDims d;
-    d.n_layers   = (int)cache_.attn_k.size();
-    d.n_q_heads  = w_.n_head;
-    d.n_kv_heads = w_.n_head_kv;
-    d.head_dim   = w_.n_embd_head_k;
-    return d;
-}
-
-// Fast path: one bulk device-to-host copy per layer (the whole pool tensor), the fused
-// AVX2 scorer (kvflash_exact_fast.h) over it. Host-backed chunks are read in place.
-bool Qwen35Backend::kvflash_exact_scores(int sealed, const std::vector<const float *> & qs,
-                                         std::vector<std::vector<float>> & outs,
-                                         std::vector<luce::common::KvFlashMassPlanes> * planes) {
-    KvFlashPager & p = kvflash_pager_;
-    const int ct = p.chunk_tokens();
-    p.synchronize_paging();
-    const KvFlashQkDims d = kvflash_exact_dims();
-    if (ct <= 0 || sealed <= 0 || d.n_layers <= 0 || cache_.attn_k.empty()) return false;
-    const ggml_tensor * k0 = cache_.attn_k[0];
-    const auto tc0 = std::chrono::steady_clock::now();
-    const KvFlashResidency res = kvflash_residency(p, sealed);
-    const int n_res = res.n_resident;
-    // Resident K: layer l -> buf[l * layer_bytes ...]. One async D2H per layer into a persistent pinned
-    // buffer (no page faults, full PCIe rate); falls back to a pageable vector if the device has no host buffer type.
-    const size_t layer_bytes = n_res ? ggml_nbytes(k0) : 0;
-    const size_t need = layer_bytes * d.n_layers;
-    uint8_t * buf = nullptr;
-    bool pinned = false;
-    if (need) {
-        if (kvflash_exact_pin_ && ggml_backend_buffer_get_size(kvflash_exact_pin_) < need) {
-            ggml_backend_buffer_free(kvflash_exact_pin_); kvflash_exact_pin_ = nullptr;
-        }
-        if (!kvflash_exact_pin_ && !kvflash_exact_pin_failed_) {
-            ggml_backend_dev_t dev = ggml_backend_get_device(target_backend_);
-            ggml_backend_buffer_type_t bt = dev ? ggml_backend_dev_host_buffer_type(dev) : nullptr;
-            kvflash_exact_pin_ = bt ? ggml_backend_buft_alloc_buffer(bt, need) : nullptr;
-            kvflash_exact_pin_failed_ = !kvflash_exact_pin_;
-        }
-        if (kvflash_exact_pin_) { buf = (uint8_t *)ggml_backend_buffer_get_base(kvflash_exact_pin_); pinned = true; }
-        else {
-            if (kvflash_exact_buf_.size() < need) kvflash_exact_buf_.resize(need);
-            buf = kvflash_exact_buf_.data();
-        }
-        for (int l = 0; l < d.n_layers; l++) {
-            if (pinned) ggml_backend_tensor_get_async(target_backend_, cache_.attn_k[(size_t)l], buf + (size_t)l * layer_bytes, 0, layer_bytes);
-            else        ggml_backend_tensor_get(cache_.attn_k[(size_t)l], buf + (size_t)l * layer_bytes, 0, layer_bytes);
-        }
-        if (pinned) ggml_backend_synchronize(target_backend_);
-    }
-    const auto tc1 = std::chrono::steady_clock::now();
-    const std::vector<int> & blk = res.block;
-    luce::common::KvFlashExactKeys keys;
-    keys.n_chunks = sealed;
-    keys.chunk_tokens = ct;
-    keys.type = k0->type;
-    keys.seg = [&](int c, int l, int h) -> const uint8_t * {
-        const int b = blk[(size_t)c];
-        if (b < 0) return p.host_k_seg(c, l, h);
-        const ggml_tensor * t = cache_.attn_k[(size_t)l];
-        return buf + (size_t)l * layer_bytes + (size_t)b * ct * t->nb[1] + (size_t)h * t->nb[2];
-    };
-    luce::common::KvFlashExactTiming tm;
-    const bool ok = luce::common::kvflash_exact_mass_scores_fast_multi(keys, d, qs, outs, 0, &tm, planes);
-    const auto tc2 = std::chrono::steady_clock::now();
-    std::fprintf(stderr, "[kvflash] exact-scorer fast split: n_q=%d sealed=%d resident=%d copy %.1f ms (%d bulk copies, %.0f MB), math %.1f ms "
-                 "[cpu-ms summed over threads: dequant %.1f dot %.1f exp %.1f]\n", (int)qs.size(), sealed, n_res,
-                 std::chrono::duration<double, std::milli>(tc1 - tc0).count(), n_res ? d.n_layers : 0,
-                 (double)layer_bytes * (n_res ? d.n_layers : 0) / 1e6,
-                 std::chrono::duration<double, std::milli>(tc2 - tc1).count(),
-                 tm.dequant_ns.load() / 1e6, tm.dot_ns.load() / 1e6, tm.exp_ns.load() / 1e6);
-    return ok;
-}
-
-// Every pager reset goes through here (kvflash_restore_pooled, whose reset is inside deserialize(), drops it itself): the GPU scorer's device archive holds K of the old chunks, stale from now on.
 void Qwen35Backend::kvflash_reset_pager() {
     kvflash_pager_.reset();
-    if (kvflash_gpu_mass_) kvflash_gpu_mass_->drop_archive();
-}
-
-// Selector v2 on the target backend (kvflash_gpu_mass.h): the pool K tensors are graph leaves, evicted chunks are
-// staged from the pager's pinned host copies. Pool blocks no sealed chunk maps to (free, or a chunk >= sealed: this
-// turn's first pass) are masked in the graph. The first failure (alloc, free-VRAM guard, compute) is logged once and
-// sends this and every later call to the CPU scorer.
-bool Qwen35Backend::kvflash_exact_scores_gpu(int sealed, const std::vector<const float *> & qs,
-                                             std::vector<std::vector<float>> & outs,
-                                             std::vector<luce::common::KvFlashMassPlanes> & planes) {
-    if (kvflash_gpu_failed_) return false;
-    KvFlashPager & p = kvflash_pager_;
-    const int ct = p.chunk_tokens();
-    p.synchronize_paging();   // queued D2H page-outs and H2D page-ins must land before any host/pool read
-    const KvFlashQkDims d = kvflash_exact_dims();
-    std::string why;
-    if (sealed <= 0) return false;   // nothing sealed yet: the CPU scorer answers this call, the GPU scorer stays available
-    if (ct <= 0 || d.n_layers <= 0 || cache_.attn_k.empty() || !target_backend_) why = "no pooled K";
-    else {
-        if (!kvflash_gpu_mass_) kvflash_gpu_mass_ = std::make_unique<luce::common::KvFlashGpuMass>(target_backend_);
-        const KvFlashResidency res = kvflash_residency(p, sealed);
-        const std::vector<int> & blk = res.block;
-        const int n_res = res.n_resident;
-        luce::common::KvFlashGpuMassTiming tm;
-        const std::vector<ggml_tensor *> pool_k(cache_.attn_k.begin(), cache_.attn_k.end());
-        // Default: the fused kernel, with the evicted K it reads kept on the device between calls (the chunk versions say which
-        // slots are still current). Where the kernel cannot score this K, or with LUCE_KVFLASH_GPU_SCORE_FUSED=0: the logits graph,
-        // call-scoped. The graph spans every slot held, so it never gets the archive.
-        // A failed fused run latches the kernel off in the scorer: fused() is false from then on, and the archive goes with it.
-        kvflash_gpu_mass_->set_fused(env_int_or_default("LUCE_KVFLASH_GPU_SCORE_FUSED", 1) != 0 &&
-                                     luce::common::KvFlashGpuMass::fused_available(pool_k[0]->type, d.head_dim, d.n_layers));
-        const bool fused = kvflash_gpu_mass_->fused();
-        std::vector<uint64_t> ver;
-        for (int c = 0; fused && c < sealed; c++) ver.push_back(p.chunk_version(c));
-        if (kvflash_gpu_mass_->score(pool_k, blk, [&](int c, int l, int h) { return p.host_k_seg(c, l, h); },
-                                     ct, d, qs, outs, &planes, &tm, &why, fused ? &ver : nullptr)) {
-            std::fprintf(stderr, "[kvflash] gpu scorer: n_q=%d sealed=%d resident=%d gather %.1f h2d %.1f graph %.1f d2h %.1f agg %.1f total %.1f ms batches=%d peak=%.0f MiB "
-                                 "uploaded=%d of %d evicted (%d held) fused=%d\n",
-                         (int)qs.size(), sealed, n_res, tm.gather, tm.h2d, tm.graph, tm.d2h, tm.agg, tm.total, tm.batches, tm.peak_bytes / 1048576.0,
-                         tm.uploaded, sealed - n_res, tm.archived, (int)tm.fused);
-            return true;
-        }
-    }
-    if (luce::common::kvflash_gpu_failure_latches(why)) kvflash_gpu_failed_ = true;
-    std::fprintf(stderr, "[kvflash] gpu scorer unavailable: %s; using the CPU scorer%s\n", why.c_str(),
-                 kvflash_gpu_failed_ ? "" : " for this call");
-    return false;
-}
-
-// LUCE_KVFLASH_UQ_QUERIES: append the stored rows of the latest human question to the selector's queries
-// when the store's key matches this prompt (and, on the GPU scorer, the call still fits in VRAM).
-// Logs one hit or miss line per reselect.
-void Qwen35Backend::kvflash_uq_append(std::vector<const float *> & qs, int sealed, size_t qsize, size_t n_v2) {
-    const int found = luce::common::kvflash_uq_find(kvflash_uq_stores_, kvflash_uq_req_hi_, kvflash_uq_req_hash_);
-    static const luce::common::KvFlashUqStore kNone;
-    const auto & st = found >= 0 ? kvflash_uq_stores_[(size_t)found] : kNone;
-    const char * why = nullptr;
-    std::string reason;
-    if (n_v2 == 0) why = "no-v2-selector";
-    else if (kvflash_uq_req_hi_ <= 0 || st.empty() || st.rows.size() != (size_t)st.n * qsize)
-        why = kvflash_uq_miss_.empty() ? "no-store" : kvflash_uq_miss_.c_str();
-    else if (!kvflash_gpu_failed_ && target_backend_ && !cache_.attn_k.empty()) {
-        if (!kvflash_gpu_mass_) kvflash_gpu_mass_ = std::make_unique<luce::common::KvFlashGpuMass>(target_backend_);
-        const int ct = kvflash_pager_.chunk_tokens();
-        const ggml_tensor * k0 = cache_.attn_k[0];
-        const int n_ev = sealed - kvflash_residency(kvflash_pager_, sealed).n_resident;
-        size_t need = 0;
-        if (!kvflash_gpu_mass_->fits_now(kvflash_exact_dims(), k0->type, ct, (int)(k0->ne[1] / ct), n_ev,
-                                         (int)qs.size() + st.n, &need)) {
-            reason = "gpu-vram need " + std::to_string(need >> 20) + " MiB";
-            why = reason.c_str();
-        }
-    }
-    if (why) {
-        std::fprintf(stderr, "[kvflash] uq miss reason=%s\n", why);
-        return;
-    }
-    luce::common::kvflash_uq_append_queries(qs, st, qsize);
-    std::fprintf(stderr, "[kvflash] uq hit lo=%d hi=%d n=%d\n", st.lo, st.hi, st.n);
-}
-
-// LUCE_KVFLASH_PREFILL_RESELECT: score the chunks sealed before `sealed_tokens`
-// with the query held in cache_.q_cap.
-bool Qwen35Backend::kvflash_prefill_score(int sealed_tokens, double & score_ms) {
-    const int ct = kvflash_pager_.chunk_tokens();
-    const KvFlashQkDims & d = kvflash_qk_pool_.dims();
-    if (ct <= 0 || d.n_layers <= 0 || !cache_.q_cap) return false;
-    const size_t qsize = (size_t)d.n_layers * d.n_q_heads * d.head_dim;
-    if ((size_t)ggml_nelements(cache_.q_cap) != qsize) return false;
-    std::vector<float> q(qsize);
-    ggml_backend_tensor_get(cache_.q_cap, q.data(), 0, qsize * sizeof(float));
-    const int sealed = sealed_tokens / ct;
-    const auto t0 = std::chrono::steady_clock::now();
-    // Selector v2: the last kvflash_select_queries_ prompt queries of the first pass
-    // (q_cap's is the newest), max over queries of the top-plane mass.
-    const size_t n_v2 = kvflash_q_tail_.size() % qsize ? 0
-        : std::min(kvflash_q_tail_.size() / qsize, (size_t)kvflash_select_queries_);
-    bool gpu_scored = false;
-    std::vector<const float *> qs = {q.data()};
-    if (n_v2 > 0) {
-        qs.clear();
-        for (size_t o = kvflash_q_tail_.size() - n_v2 * qsize; o < kvflash_q_tail_.size(); o += qsize)
-            qs.push_back(kvflash_q_tail_.data() + o);
-    }
-    if (kvflash_uq_queries_ > 0) kvflash_uq_append(qs, sealed, qsize, n_v2);
-    std::vector<std::vector<float>> o;
-    std::vector<luce::common::KvFlashMassPlanes> planes;
-    gpu_scored = n_v2 > 0 && kvflash_exact_scores_gpu(sealed, qs, o, planes);
-    if (!gpu_scored && !kvflash_exact_scores(sealed, qs, o, n_v2 > 0 ? &planes : nullptr)) {
-        std::fprintf(stderr, "[kvflash] exact scorer failed @%d; keeping the pool\n", sealed_tokens);
-        return false;
-    }
-    kvflash_scores_ = n_v2 > 0 ? luce::common::kvflash_select_scores(planes) : std::move(o[0]);
-    if (kvflash_select_queries_ > 0)
-        std::fprintf(stderr, "[kvflash] selector v2: %zu of %d queries (max over queries, top-%d planes)\n",
-                     n_v2, kvflash_select_queries_, luce::common::kExactTopPlanes);
-    score_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
-    return true;
 }
 
 luce::common::KvFlashRecallIn Qwen35Backend::kvflash_recall_in(int committed, int end) const {
@@ -4013,74 +3475,6 @@ void Qwen35Backend::kvflash_prefill_apply(int committed, int end, int q_tok,
         std::fprintf(stderr, "[kvflash] prefill reselect picked units of %d chunks\n", kvflash_select_unit_);
     // Its own line: the pick line above is diffed across builds with only "N ms" masked.
     std::fprintf(stderr, "[kvflash] prefill reselect paging @%d: %d page events in %.1f ms\n", committed, events, paging_ms);
-}
-
-// Rewind of the pass over [r, end) (mode 4). Everything that can fail
-// without touching state (scoring) runs first. Then the state restore, which is
-// the same call live restore uses with skip_kv (or the zero state when r == 0);
-// if it fails the request errors out rather than continuing on a half-restored
-// cache.
-int Qwen35Backend::kvflash_rewind_turn(const PrefixSnapshot & snap, bool zero_state, int r, int end) {
-    const int ct = kvflash_pager_.chunk_tokens();
-    double ms = 0.0;
-    if (!kvflash_prefill_score(r, ms)) {
-        std::fprintf(stderr, "[kvflash] prefill reselect mode=%d @%d: scoring failed; "
-                             "keeping the pre-rewind result\n", kvflash_prefill_reselect_, r);
-        return 0;
-    }
-    kvflash_m4_last_.scores = kvflash_scores_;   // as scored: the pick below marks its ledger copy
-    if (zero_state) {
-        reset_recurrent_state(cache_);
-    } else if (!restore_target_cache(snap, cache_, /*skip_kv=*/true)) {
-        std::fprintf(stderr, "[kvflash] prefill reselect mode=%d @%d: state restore failed\n",
-                     kvflash_prefill_reselect_, r);
-        set_last_error("kvflash: rewind state restore failed");
-        return -1;
-    }
-    // Rows >= r are dropped; the chunk holding r keeps rows < r. kvflash_scores_
-    // is NOT cleared: the pick must survive until the re-run allocates.
-    kvflash_pager_.truncate(r);
-    kvflash_apply_preamble_pin(nullptr, false);   // truncate() below the preamble clips the pins
-    kvflash_prefill_apply(r, end, end - 1, ms, "; rewind");
-    cache_.cur_pos = r;
-    kvflash_mask_epoch_ = (uint64_t)-1;
-    if (kvflash_qk_policy_) kvflash_qk_pooled_upto_ = std::min(kvflash_qk_pooled_upto_, r / ct);
-    return 1;
-}
-
-void Qwen35Backend::kvflash_maybe_reselect(int generated) {
-    if (kvflash_tau_ <= 0 || kvflash_prefill_reselect_ == 4 || kvflash_prefill_reselect_ == 5) return;
-    // Adaptive tau: a rescore costs ~0.11 ms per history token (full 0.6B
-    // re-prefill; measured 0.9 s @8K, ~46 s bisected @256K), while decode
-    // produces ~30 tok/s. Capping rescore overhead at ~15% of decode time
-    // gives tau ~= history/45. The configured tau is the floor.
-    const int tau = std::max<int>(kvflash_tau_, (int)(kvflash_history_.size() / 45));
-    if (generated % tau != 0) return;
-    // Lazy-load the drafter only when a rescore is actually due, so the
-    // first tokens of the first request never pay the load.
-    if (!kvflash_scorer_) kvflash_ensure_scorer();
-    if (!kvflash_scorer_) return;
-    if (kvflash_qk_scorer_) {
-        // Feed the last decode step's captured query (post-RoPE/-rotation,
-        // [n_fa, n_head, head_dim] f32) before scoring.
-        if (!cache_.q_cap) return;
-        std::vector<float> q((size_t)ggml_nelements(cache_.q_cap));
-        ggml_backend_tensor_get(cache_.q_cap, q.data(), 0, q.size() * sizeof(float));
-        kvflash_qk_scorer_->set_query(q.data(), q.size());
-    }
-    if (!kvflash_scorer_->score_chunks(kvflash_history_, kvflash_pager_.chunk_tokens(), kvflash_scores_)) {
-        return;  // scorer failure -> keep LRU behavior this round
-    }
-    kvflash_pager_.score_hook = [this](int c) {
-        return c < (int)kvflash_scores_.size() ? kvflash_scores_[c] : 1e30f;
-    };
-    const int events = kvflash_pager_.reselect();
-    if (events > 0) {
-        std::fprintf(stderr, "[kvflash] reselect @gen=%d: %d page events "
-                     "(resident %d/%d blocks)\n",
-                     generated, events, kvflash_pager_.resident_blocks(),
-                     kvflash_tokens_ / kvflash_pager_.chunk_tokens());
-    }
 }
 
 bool Qwen35Backend::do_ar_decode(int committed, ThinkingBudget & budget,
@@ -4170,7 +3564,7 @@ bool Qwen35Backend::do_ar_decode(int committed, ThinkingBudget & budget,
                                cfg_.kq_stride_pad,
                                should_capture_moe_router(),
                                /*kvflash_mask=*/pool,
-                               /*capture_qk=*/pool && kvflash_qk_policy_,
+                               /*capture_qk=*/false,
                                /*paged_attention=*/paged);
         }, embed_buf, hidden, rope_pos)) {
             return false;
@@ -4282,8 +3676,6 @@ bool Qwen35Backend::do_ar_decode(int committed, ThinkingBudget & budget,
         cache_.cur_pos = committed;
         if (pool) {
             kvflash_history_.push_back(next_tok);
-            if (kvflash_qk_policy_) kvflash_qk_pool_to(committed);
-            kvflash_maybe_reselect((int)(out_tokens.size() - out_tokens_at_entry));
         }
         if (io.is_cancelled()) break;
 

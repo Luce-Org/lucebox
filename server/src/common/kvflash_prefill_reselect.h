@@ -13,16 +13,14 @@
 
 namespace luce::common {
 
-// LUCE_KVFLASH_PREFILL_RESELECT: 0 off, 4 reselect by exact attention mass, 5 reselect by PFlash v3 drafter scorer.
-// Both need the qk policy; mode 4 also needs the exact scorer. Any other value (the retired modes 1-3 included) is off.
-// A mismatch is reported in *why (cleared first).
-inline int kvflash_reselect_mode(int env_mode, bool qk_policy, const char * scorer, std::string * why) {
+// LUCE_KVFLASH_PREFILL_RESELECT: 0 off (LRU), 5 reselect by PFlash v3 drafter scorer (+ TF-Rewind).
+// Standalone modes 1-4 and LUCE_KVFLASH_RESELECT_SCORER are retired.
+inline int kvflash_reselect_mode(int env_mode, bool recall_policy, const char * scorer = nullptr, std::string * why = nullptr) {
+    (void)scorer;
     if (why) why->clear();
-    if (!qk_policy) return 0;
+    if (!recall_policy) return 0;
     if (env_mode == 5) return 5;
-    if (env_mode != 4) return 0;
-    if (scorer && std::string(scorer) == "exact") return env_mode;
-    if (why) *why = "LUCE_KVFLASH_PREFILL_RESELECT=4 needs LUCE_KVFLASH_RESELECT_SCORER=exact";
+    if (env_mode == 4 && why) *why = "LUCE_KVFLASH_PREFILL_RESELECT=4 is retired (use mode 5)";
     return 0;
 }
 
@@ -168,26 +166,36 @@ inline int kvflash_preamble_reserve_in_pool(int pool_tokens, int rows, int chunk
     return pool_tokens <= 0 || reserve >= pool_tokens ? 0 : reserve;
 }
 
-// End of the preamble: when the prompt starts with `<|im_start|>system`, the index of the next
-// `<|im_start|>` (the Qwen template puts the tool schemas inside the system block, so this is
-// system + tools); when `user_role >= 0` and the prompt is user-first (`<|im_start|>user`),
-// the index of the next `<|im_start|>` (or `ids.size()` for a single-turn user-only prompt) so
-// opening instructions/task stay pinned (bounded downstream by the preamble reserve); otherwise 0.
+// End of the preamble:
+//  - When `user_role < 0` (legacy system-only query): `<|im_start|>system ...` up to the next
+//    `<|im_start|>` (or 0 if no system block or no following turn).
+//  - When `user_role >= 0`: covers `<|im_start|>system` (if present) AND the opening
+//    `<|im_start|>user` (`USER[0]`) up to the following `<|im_start|>` (or `ids.size()` on a
+//    single-turn prompt). This handles both user-first chats AND chat templates (e.g. Qwen3.8
+//    with `reasoning_effort`) that synthesize a tiny ~25-token system block before a user turn
+//    carrying the real instructions, JSON schema, and task prompt. Bounded downstream by
+//    `preamble_reserve_tokens`.
 inline int kvflash_preamble_end(
         const std::vector<int32_t> & ids, int32_t im_start, int32_t system_role,
         int32_t user_role = -1) {
     if (im_start < 0 || ids.size() < 2 || ids[0] != im_start) return 0;
+    size_t pos = 0;
     if (system_role >= 0 && ids[1] == system_role) {
-        for (size_t i = 2; i < ids.size(); i++)
-            if (ids[i] == im_start) return (int)i;
-        return 0;
+        size_t next = 0;
+        for (size_t i = 2; i < ids.size(); i++) {
+            if (ids[i] == im_start) { next = i; break; }
+        }
+        if (next == 0) return 0;
+        pos = next;
+        if (user_role < 0) return (int)pos;
     }
-    if (user_role >= 0 && ids[1] == user_role) {
-        for (size_t i = 2; i < ids.size(); i++)
+    if (user_role >= 0 && pos + 1 < ids.size() &&
+        ids[pos] == im_start && ids[pos + 1] == user_role) {
+        for (size_t i = pos + 2; i < ids.size(); i++)
             if (ids[i] == im_start) return (int)i;
         return (int)ids.size();
     }
-    return 0;
+    return (int)pos;
 }
 
 // Why the preamble pin must stay off for the process ("" = ids present, on).

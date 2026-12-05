@@ -28,15 +28,14 @@ TEST_CASE(KvflashPrefillReselectFixture, modes_one_to_three_are_off) {
     CHECK(why.empty());
     CHECK(kvflash_reselect_mode(5, false, nullptr, &why) == 0);
 }
-TEST_CASE(KvflashPrefillReselectFixture, mode_four_needs_the_qk_policy_and_the_exact_scorer) {
+TEST_CASE(KvflashPrefillReselectFixture, mode_four_is_retired_and_mode_five_active) {
     std::string why;
-    CHECK(kvflash_reselect_mode(4, true, "exact", &why) == 4);
+    CHECK(kvflash_reselect_mode(4, true, "exact", &why) == 0);
+    CHECK(!why.empty());
+    CHECK(kvflash_reselect_mode(4, false, "exact", &why) == 0);
     CHECK(why.empty());
-    CHECK(kvflash_reselect_mode(4, false, "exact", &why) == 0);   // LRU policy: no recall, and nothing to complain about
+    CHECK(kvflash_reselect_mode(5, true, nullptr, &why) == 5);
     CHECK(why.empty());
-    CHECK(kvflash_reselect_mode(4, true, "pflash2", &why) == 0);  // the scorer must match the mode
-    CHECK(why == "LUCE_KVFLASH_PREFILL_RESELECT=4 needs LUCE_KVFLASH_RESELECT_SCORER=exact");
-    CHECK(kvflash_reselect_mode(4, true, "cosine", nullptr) == 0);   // the cosine scorer is gone
 }
 
 TEST_CASE(KvflashPrefillReselectFixture, recall_plan_keeps_features_for_one_device_and_drops_them_under_tp) {

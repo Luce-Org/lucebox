@@ -14,7 +14,6 @@
 #include "common/blocking_row_pool.h"
 #include "common/concurrency/chain_spec_shapes.h"
 #include "common/dflash/dflash2_head.h"
-#include "common/kvflash_exact_fast.h"
 #include "common/kvflash_query_capture.h"
 #include "common/sampled_verify.h"
 #include "common/sampler.h"
@@ -128,7 +127,6 @@ Qwen35SeqEngine::Qwen35SeqEngine(
         kvflash_res_tokens_.assign(static_cast<size_t>(n_slots), 0);
         kvflash_slot_r_.assign(static_cast<size_t>(n_slots), -1);
         kvflash_recalled_.assign(static_cast<size_t>(n_slots), 0);
-        kvflash_m4_q_tail_.resize(static_cast<size_t>(n_slots));
         kvflash_tr_slots_.resize(static_cast<size_t>(n_slots));
         if (b_.kvflash_prefill_reselect_ == 5) {
             if (const char * tr_env = std::getenv("LUCE_KVFLASH_THINK_REWIND"); tr_env && *tr_env) {
@@ -1134,7 +1132,6 @@ SeqEngine::AdmitResult Qwen35SeqEngine::admit_with_prefix(
                 kvflash_res_tokens_[(size_t)slot] = 0;
                 kvflash_recalled_[(size_t)slot] = 0;
                 kvflash_slot_r_[(size_t)slot] = -1;
-                kvflash_m4_q_tail_[(size_t)slot].clear();
                 kvflash_tr_slots_[(size_t)slot].clear();
                 if (b_.kvflash_prefill_reselect_ == 5 && kvflash_->config().recall_chunks > 0 &&
                     (int)prompt.size() - plan.restore.tokens >= 64) {
@@ -1559,96 +1556,6 @@ bool Qwen35SeqEngine::kvflash_take_score(
     return ok;
 }
 
-bool Qwen35SeqEngine::kvflash_score_and_recall_mode4(
-        int slot, int prompt_end) {
-    if (!kvflash_ || b_.cache_.attn_k.empty() || prompt_end <= 0 ||
-        slot < 0 || slot >= (int)kvflash_m4_q_tail_.size()) {
-        return false;
-    }
-    const int ct = kvflash_->chunk_tokens();
-    const int sealed = prompt_end / ct;
-    if (sealed <= 0) return false;
-    const KvFlashRecallGate gate = kvflash_recall_gate(
-        /*turn_found=*/true, prompt_end, prompt_end, ct,
-        kvflash_->budget_chunks(),
-        kvflash_->effective_pin_reserve_chunks(slot),
-        kvflash_->config().recall_chunks);
-    if (gate.skip != KvFlashRecallSkip::None) return false;
-
-    KvFlashQkDims d;
-    d.n_layers   = (int)b_.cache_.attn_k.size();
-    d.n_q_heads  = b_.w_.n_head;
-    d.n_kv_heads = b_.w_.n_head_kv;
-    d.head_dim   = b_.w_.n_embd_head_k;
-    if (d.n_layers <= 0 || d.n_q_heads <= 0 || d.n_kv_heads <= 0 || d.head_dim <= 0) {
-        return false;
-    }
-
-    const size_t qsize = (size_t)d.n_layers * (size_t)d.n_q_heads * (size_t)d.head_dim;
-    const auto & q_tail = kvflash_m4_q_tail_[(size_t)slot];
-    if (qsize == 0 || q_tail.size() < qsize || q_tail.size() % qsize != 0) {
-        return false;
-    }
-    const int nq = (int)(q_tail.size() / qsize);
-    std::vector<const float *> qs((size_t)nq);
-    for (int i = 0; i < nq; ++i) qs[(size_t)i] = q_tail.data() + (size_t)i * qsize;
-
-    const auto t0 = std::chrono::steady_clock::now();
-    std::vector<const uint8_t *> chunk_k_base;
-    size_t plane_bytes = 0;
-    if (!kvflash_->gather_k_planes(
-            slot, sealed, d.n_layers * d.n_kv_heads,
-            kvflash_m4_k_buf_, chunk_k_base, plane_bytes)) {
-        return false;
-    }
-    const auto t1 = std::chrono::steady_clock::now();
-
-    KvFlashExactKeys keys;
-    keys.n_chunks = sealed;
-    keys.chunk_tokens = ct;
-    keys.type = b_.cache_.attn_k[0]->type;
-    keys.seg = [&](int c, int l, int h) -> const uint8_t * {
-        if (c < 0 || c >= sealed || !chunk_k_base[(size_t)c]) return nullptr;
-        return chunk_k_base[(size_t)c] +
-            ((size_t)l * (size_t)d.n_kv_heads + (size_t)h) * plane_bytes;
-    };
-
-    std::vector<std::vector<float>> outs;
-    std::vector<KvFlashMassPlanes> planes;
-    if (!kvflash_exact_mass_scores_fast_multi(
-            keys, d, qs, outs, /*n_threads=*/0, /*tm=*/nullptr, &planes)) {
-        return false;
-    }
-    const std::vector<float> scores = kvflash_select_scores(planes);
-    const auto t2 = std::chrono::steady_clock::now();
-
-    std::vector<int> picked;
-    std::string rerr;
-    if (!kvflash_->apply_recall(
-            slot, prompt_end, prompt_end, scores,
-            b_.kvflash_select_unit_, &picked, rerr)) {
-        std::fprintf(stderr,
-            "[parallel-kvflash] slot=%d mode=4 post-prefill recall warning: %s\n",
-            slot, rerr.c_str());
-        return false;
-    }
-    int res_tok = 0, pre_tok = 0;
-    if (!kvflash_sync_slot_table(slot, prompt_end, -1, res_tok, pre_tok)) {
-        return false;
-    }
-    kvflash_m4_q_tail_[(size_t)slot].clear();
-    const auto t3 = std::chrono::steady_clock::now();
-    const double d2h_ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
-    const double score_ms = std::chrono::duration<double, std::milli>(t2 - t1).count();
-    const double recall_ms = std::chrono::duration<double, std::milli>(t3 - t2).count();
-    std::fprintf(stderr,
-        "[parallel-kvflash] slot=%d mode=4 post-prefill end=%d n_q=%d "
-        "picked=%zu units (k_d2h=%.1fms score=%.1fms recall=%.1fms, res=%d/%d chunks)\n",
-        slot, prompt_end, nq, picked.size(), d2h_ms, score_ms, recall_ms,
-        kvflash_->resident_chunks(slot), kvflash_->budget_chunks());
-    return true;
-}
-
 void Qwen35SeqEngine::kvflash_tr_arm_at_r(
         int slot, int r_pos, int prompt_end,
         const std::vector<int> & m5_picked) {
@@ -1704,15 +1611,14 @@ Qwen35SeqEngine::TrOutcome Qwen35SeqEngine::kvflash_tr_evaluate(int slot, bool i
     const int sealed = tr.r_pos / ct;
     if (sealed <= 0) return TrOutcome::KeepPass1;
 
-    KvFlashQkDims d;
-    d.n_layers   = (int)b_.cache_.attn_k.size();
-    d.n_q_heads  = b_.w_.n_head;
-    d.n_kv_heads = b_.w_.n_head_kv;
-    d.head_dim   = b_.w_.n_embd_head_k;
-    if (d.n_layers <= 0 || d.n_q_heads <= 0 || d.n_kv_heads <= 0 || d.head_dim <= 0) {
+    const int n_layers   = (int)b_.cache_.attn_k.size();
+    const int n_q_heads  = b_.w_.n_head;
+    const int n_kv_heads = b_.w_.n_head_kv;
+    const int head_dim   = b_.w_.n_embd_head_k;
+    if (n_layers <= 0 || n_q_heads <= 0 || n_kv_heads <= 0 || head_dim <= 0) {
         return TrOutcome::KeepPass1;
     }
-    const size_t qsize = (size_t)d.n_layers * (size_t)d.n_q_heads * (size_t)d.head_dim;
+    const size_t qsize = (size_t)n_layers * (size_t)n_q_heads * (size_t)head_dim;
     if (qsize == 0 || tr.q_buf.size() < qsize || tr.q_buf.size() % qsize != 0) {
         return TrOutcome::KeepPass1;
     }
@@ -1722,37 +1628,12 @@ Qwen35SeqEngine::TrOutcome Qwen35SeqEngine::kvflash_tr_evaluate(int slot, bool i
 
     const auto t0 = std::chrono::steady_clock::now();
     std::vector<float> m4_scores;
-    bool scored_gpu = false;
     KvFlashFusedTiming ftm{};
     std::string gpu_err;
-    if (kvflash_->score_exact_mass_gpu(
-            slot, sealed, d.n_layers, d.n_q_heads, d.n_kv_heads, d.head_dim,
+    if (!kvflash_->score_exact_mass_gpu(
+            slot, sealed, n_layers, n_q_heads, n_kv_heads, head_dim,
             qs, m4_scores, &ftm, &gpu_err)) {
-        scored_gpu = true;
-    } else {
-        std::vector<const uint8_t *> chunk_k_base;
-        size_t plane_bytes = 0;
-        if (!kvflash_->gather_k_planes(
-                slot, sealed, d.n_layers * d.n_kv_heads,
-                kvflash_m4_k_buf_, chunk_k_base, plane_bytes)) {
-            return TrOutcome::KeepPass1;
-        }
-        KvFlashExactKeys keys;
-        keys.n_chunks = sealed;
-        keys.chunk_tokens = ct;
-        keys.type = b_.cache_.attn_k[0]->type;
-        keys.seg = [&](int c, int l, int h) -> const uint8_t * {
-            if (c < 0 || c >= sealed || !chunk_k_base[(size_t)c]) return nullptr;
-            return chunk_k_base[(size_t)c] +
-                ((size_t)l * (size_t)d.n_kv_heads + (size_t)h) * plane_bytes;
-        };
-        std::vector<std::vector<float>> outs;
-        std::vector<KvFlashMassPlanes> planes;
-        if (!kvflash_exact_mass_scores_fast_multi(
-                keys, d, qs, outs, /*n_threads=*/0, /*tm=*/nullptr, &planes)) {
-            return TrOutcome::KeepPass1;
-        }
-        m4_scores = kvflash_select_scores(planes);
+        return TrOutcome::KeepPass1;
     }
     const double score_ms = std::chrono::duration<double, std::milli>(
         std::chrono::steady_clock::now() - t0).count();
@@ -1817,9 +1698,9 @@ Qwen35SeqEngine::TrOutcome Qwen35SeqEngine::kvflash_tr_evaluate(int slot, bool i
 
     std::fprintf(stderr,
         "[parallel-kvflash-tr] slot=%d R=%d end=%d eos=%d n_q=%d n_tq=%d "
-        "score=%.1fms(%s,k2=%d) restore=%.2fms top_ev=%d/%d new_ev=%d/%zu keep_m5=%d trigger=%s\n",
+        "score=%.1fms(gpu-k2,k2=%d) restore=%.2fms top_ev=%d/%d new_ev=%d/%zu keep_m5=%d trigger=%s\n",
         slot, tr.r_pos, tr.orig_prompt_len, is_early_eos ? 1 : 0, nq, tr.think_q_count,
-        score_ms, scored_gpu ? "gpu-k2" : "cpu", kvflash_->k2_slots_used(),
+        score_ms, kvflash_->k2_slots_used(),
         restore_ms, trp.top_evicted, cfg.top_k_check,
         trp.new_evicted, trp.union_units.size(), trp.keep_m5,
         outcome == TrOutcome::Rewound ? "YES" : (outcome == TrOutcome::Failed ? "FAIL" : "NO"));
@@ -1841,7 +1722,6 @@ void Qwen35SeqEngine::kvflash_clear_slot(int slot) {
     kvflash_res_tokens_[(size_t)slot] = 0;
     kvflash_slot_r_[(size_t)slot] = -1;
     kvflash_recalled_[(size_t)slot] = 0;
-    kvflash_m4_q_tail_[(size_t)slot].clear();
     kvflash_tr_slots_[(size_t)slot].clear();
 }
 
@@ -1859,7 +1739,6 @@ void Qwen35SeqEngine::kvflash_init_slot(
     kvflash_res_tokens_[(size_t)slot] = shared_tokens;
     kvflash_recalled_[(size_t)slot] = 0;
     kvflash_slot_r_[(size_t)slot] = -1;
-    kvflash_m4_q_tail_[(size_t)slot].clear();
     kvflash_tr_slots_[(size_t)slot].clear();
     if (b_.kvflash_prefill_reselect_ == 5 && kvflash_->config().recall_chunks > 0) {
         const int ct = kvflash_->chunk_tokens();
@@ -3451,34 +3330,8 @@ SeqEngine::StepResult Qwen35SeqEngine::step(const StepPlan & plan) {
     std::vector<PrefillStage> prefills;
     prefills.reserve(plan.prefills.size());
     int staged_rows = 0;
-    bool m4_commit_claimed = false;
     for (const PrefillSlice & slice : plan.prefills) {
-        int slice_max = slice.max_tokens;
-        // Mode 4 shares one hardware q_cap_all buffer per step. If a second
-        // long Mode 4 prefill would finish in the same step without captured Q
-        // rows yet, hold it 1 token short so it finishes cleanly on the next
-        // step and captures its own query tail.
-        if (kvflash_ && b_.kvflash_prefill_reselect_ == 4 &&
-            kvflash_->config().recall_chunks > 0 &&
-            slots_.is_prefilling(slice.slot)) {
-            const Qwen35Slot & pseq = slots_.slot(slice.slot);
-            if (pseq.cur_pos + slice_max >= pseq.prompt_len &&
-                kvflash_m4_q_tail_[(size_t)slice.slot].empty()) {
-                const KvFlashRecallGate gate = kvflash_recall_gate(
-                    /*turn_found=*/true, pseq.prompt_len, pseq.prompt_len,
-                    kvflash_->chunk_tokens(), kvflash_->budget_chunks(),
-                    kvflash_->effective_pin_reserve_chunks(slice.slot),
-                    kvflash_->config().recall_chunks);
-                if (gate.skip == KvFlashRecallSkip::None) {
-                    if (m4_commit_claimed && slice_max > 1) {
-                        slice_max = std::min(slice_max, pseq.prompt_len - pseq.cur_pos) - 1;
-                        if (slice_max < 1) slice_max = 1;
-                    } else {
-                        m4_commit_claimed = true;
-                    }
-                }
-            }
-        }
+        const int slice_max = slice.max_tokens;
         const size_t outputs_before = prefill_outputs.size();
         PrefillStage prefill = stage_prefill_chunk(
             slice.slot, slice_max,
@@ -3571,48 +3424,17 @@ SeqEngine::StepResult Qwen35SeqEngine::step(const StepPlan & plan) {
     int m4_q_start = -1;
     int m4_q_count = 0;
     if (with_prefill && kvflash_ && b_.cache_.q_cap_all &&
-        kvflash_->config().recall_chunks > 0) {
-        const int ct = kvflash_->chunk_tokens();
+        kvflash_->config().recall_chunks > 0 &&
+        b_.kvflash_prefill_reselect_ == 5 && kvflash_think_rewind_n_ > 0) {
         const int q_cap_max = b_.cache_.q_cap_all_tokens;
-        if (b_.kvflash_prefill_reselect_ == 4) {
-            // Prefer committing segments with the fewest captured Qs so peer
-            // slots in a ragged multi-prefill batch never starve each other.
-            bool best_commit = false;
-            size_t best_q_size = std::numeric_limits<size_t>::max();
-            for (size_t i = 0; i < prefills.size(); ++i) {
-                const int slot = plan.prefills[i].slot;
-                const Qwen35Slot & seq = slots_.slot(slot);
-                // Capture any prefill chunk that overlaps the last q_cap_max prompt tokens
-                // so boundary splits near the assistant header still preserve the question tail.
-                if (seq.cur_pos <= seq.prompt_len - q_cap_max) continue;
-                const KvFlashRecallGate gate = kvflash_recall_gate(
-                    /*turn_found=*/true, seq.prompt_len, seq.prompt_len, ct,
-                    kvflash_->budget_chunks(),
-                    kvflash_->effective_pin_reserve_chunks(slot),
-                    kvflash_->config().recall_chunks);
-                if (gate.skip == KvFlashRecallSkip::None && segments[i].n_tokens > 0) {
-                    const size_t qsz = kvflash_m4_q_tail_[(size_t)slot].size();
-                    const bool is_commit = prefills[i].commit;
-                    if (m4_seg_idx < 0 ||
-                        (is_commit && !best_commit) ||
-                        (is_commit == best_commit && qsz < best_q_size)) {
-                        best_commit = is_commit;
-                        best_q_size = qsz;
-                        m4_seg_idx = (int)i;
-                        m4_q_count = std::min(segments[i].n_tokens, q_cap_max);
-                        m4_q_start = segments[i].token_offset + segments[i].n_tokens - m4_q_count;
-                    }
-                }
-            }
-        } else if (b_.kvflash_prefill_reselect_ == 5 && kvflash_think_rewind_n_ > 0) {
-            // Pick the TR slot with the fewest captured Qs so concurrent slots in
-            // CapturingThink / ArmedAtR round-robin q_cap_all instead of slot 0
-            // starving peers (ponytail: single q_cap_all slot per step).
-            size_t best_q_size = std::numeric_limits<size_t>::max();
-            for (size_t i = 0; i < prefills.size(); ++i) {
-                const int slot = plan.prefills[i].slot;
-                const ThinkRewindSlot & tr = kvflash_tr_slots_[(size_t)slot];
-                if (segments[i].n_tokens <= 0) continue;
+        // Pick the TR slot with the fewest captured Qs so concurrent slots in
+        // CapturingThink / ArmedAtR round-robin q_cap_all instead of slot 0
+        // starving peers (ponytail: single q_cap_all slot per step).
+        size_t best_q_size = std::numeric_limits<size_t>::max();
+        for (size_t i = 0; i < prefills.size(); ++i) {
+            const int slot = plan.prefills[i].slot;
+            const ThinkRewindSlot & tr = kvflash_tr_slots_[(size_t)slot];
+            if (segments[i].n_tokens <= 0) continue;
                 if (tr.phase == TrPhase::CapturingThink && tr.q_buf.size() < best_q_size) {
                     best_q_size = tr.q_buf.size();
                     m4_seg_idx = (int)i;
@@ -3627,7 +3449,6 @@ SeqEngine::StepResult Qwen35SeqEngine::step(const StepPlan & plan) {
                         m4_q_start = segments[i].token_offset + segments[i].n_tokens - m4_q_count;
                     }
                 }
-            }
         }
     }
 
@@ -3978,9 +3799,6 @@ SeqEngine::StepResult Qwen35SeqEngine::step(const StepPlan & plan) {
                 } else {
                     tr.q_buf.insert(tr.q_buf.end(), q_rows.begin(), q_rows.end());
                 }
-            } else {
-                kvflash_q_tail_append(
-                    kvflash_m4_q_tail_[(size_t)slot], q_rows, planes_n * hd, T);
             }
         }
         if (capture.valid() &&
@@ -4019,10 +3837,6 @@ SeqEngine::StepResult Qwen35SeqEngine::step(const StepPlan & plan) {
                 }
             }
             ++commit_row;
-            if (kvflash_ && b_.kvflash_prefill_reselect_ == 4 &&
-                !kvflash_m4_q_tail_[(size_t)slot].empty()) {
-                kvflash_score_and_recall_mode4(slot, seq.prompt_len);
-            }
             if (!tr_active) {
                 slots_.commit_prefill(slot);
             }

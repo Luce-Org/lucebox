@@ -235,7 +235,6 @@ private:
     void kvflash_enqueue_score(int slot, const std::vector<int32_t> & prompt);
     bool kvflash_take_score(int slot, std::vector<float> & out_scores,
                             double & out_ms, int & out_segs);
-    bool kvflash_score_and_recall_mode4(int slot, int prompt_end);
     enum class TrOutcome : uint8_t { KeepPass1 = 0, Rewound, Failed };
     void kvflash_tr_arm_at_r(int slot, int r_pos, int prompt_end,
                              const std::vector<int> & m5_picked);
@@ -330,8 +329,6 @@ private:
     std::vector<int>      kvflash_slot_r_;
     std::vector<uint8_t>  kvflash_recalled_;
     std::vector<int32_t>  kvflash_active_blocks_;
-    std::vector<uint8_t>  kvflash_m4_k_buf_;
-    std::vector<std::vector<float>> kvflash_m4_q_tail_;
     enum class TrPhase : uint8_t { Inactive = 0, ArmedAtR, CapturingThink, Done };
     struct ThinkRewindSlot {
         TrPhase              phase = TrPhase::Inactive;

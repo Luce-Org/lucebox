@@ -93,16 +93,6 @@ public:
                       int recall_unit, std::vector<int> * picked_out,
                       std::string & error);
 
-    // Gather per-chunk K-plane views for exact attention-mass scoring over
-    // chunks [0, sealed): dirty resident chunks' K planes are batch-D2H'd in
-    // one sync into `resident_k_buf`, while host-backed/clean chunks point
-    // zero-copy into their host archive. `k_plane_count` is n_fa * n_head_kv
-    // (the leading K planes of `tensors_`).
-    bool gather_k_planes(int slot, int sealed, int k_plane_count,
-                         std::vector<uint8_t> & resident_k_buf,
-                         std::vector<const uint8_t *> & chunk_k_base,
-                         size_t & out_plane_bytes);
-
     // Upgrade A1: score chunks [0, sealed) directly on GPU using resident paged
     // Q8_0 K blocks + 2-bit compressed device K2 archive for evicted chunks.
     // Returns false when GPU fused scoring is unavailable (non-Q8_0 or CPU test).

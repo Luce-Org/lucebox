@@ -70,9 +70,13 @@ TEST_CASE(KvflashPinPreambleFixture, preamble_end_user_first_fallback) {
     // Single-turn user-only prompt with no trailing turn marker pins the opening user block.
     const std::vector<int32_t> single = {S, U, NL, 5, 6, END, NL};
     CHECK(kvflash_preamble_end(single, S, SYS, U) == 7);
-    // System-first prompt still pins only the system block when user_role is supplied.
-    const std::vector<int32_t> sys_first = {S, SYS, NL, 7, 8, END, NL, S, U, NL, 5, END};
-    CHECK(kvflash_preamble_end(sys_first, S, SYS, U) == 7);
+    // Synthesized tiny system block (e.g. Qwen3.8 reasoning_effort) + opening USER[0]:
+    // when user_role is supplied, pins system + USER[0] up to the first assistant turn
+    // (stopping before turn 2), bounded downstream by preamble_reserve_tokens.
+    const std::vector<int32_t> sys_plus_u0 = {
+        S, SYS, NL, 7, 8, END, NL, S, U, NL, 5, 6, END, NL, S, 105, NL, 9, END, NL, S, U, NL, 11};
+    CHECK(kvflash_preamble_end(sys_plus_u0, S, SYS) == 7);       // legacy system-only
+    CHECK(kvflash_preamble_end(sys_plus_u0, S, SYS, U) == 14);   // system + USER[0]
     // System-only with no next turn remains 0 even when user_role is supplied.
     CHECK(kvflash_preamble_end({S, SYS, NL, 7, END, NL}, S, SYS, U) == 0);
     // Reserve cap still bounds a long opening user prompt.
