@@ -62,12 +62,19 @@ Qwen35SeqEngine::Qwen35SeqEngine(
         int mixed_prefill_tokens, int long_mixed_prefill_tokens,
         int long_prefill_threshold, int idle_prefill_tokens,
         int prefill_quantum)
-    : max_prefills_(std::max(1, max_prefills)),
-      mixed_prefill_tokens_(std::max(1, mixed_prefill_tokens)),
-      long_mixed_prefill_tokens_(std::max(1, long_mixed_prefill_tokens)),
-      long_prefill_threshold_(std::max(1, long_prefill_threshold)),
-      idle_prefill_tokens_(std::max(1, idle_prefill_tokens)),
-      prefill_quantum_(std::max(1, prefill_quantum)), pool_(pool),
+    : limits_cfg_{
+          /*max_prefills=*/std::max(1, max_prefills),
+          /*idle_prefill_chunk=*/kIdlePrefillChunk,
+          /*mixed_prefill_chunk=*/512,
+          /*idle_prefill_tokens=*/std::max(1, idle_prefill_tokens),
+          /*mixed_prefill_tokens=*/std::max(1, mixed_prefill_tokens),
+          /*long_mixed_prefill_tokens=*/std::max(1, long_mixed_prefill_tokens),
+          /*long_prefill_threshold=*/std::max(1, long_prefill_threshold),
+          /*prefill_quantum=*/std::max(1, prefill_quantum),
+          /*mixed_prefill_time_share=*/0.5,
+          /*time_share_prompt_tokens=*/8192,
+      },
+      pool_(pool),
       b_(backend), slots_(pool, max_ctx),
       offload_(slots_, pool, backend.target_backend_,
                qwen_paged_kv_planes(backend.cache_, pool.block_size())),
@@ -78,15 +85,12 @@ Qwen35SeqEngine::Qwen35SeqEngine(
     seq_lens_.assign(static_cast<size_t>(n_slots), 0);
     restored_kv_checkpoint_.assign(static_cast<size_t>(n_slots), -1);
     restored_kv_tokens_.assign(static_cast<size_t>(n_slots), 0);
-    reserve_growth_.assign(static_cast<size_t>(n_slots), 0);
-    step_seen_.assign(static_cast<size_t>(n_slots), 0);
+    step_scratch_.prepare(n_slots);
+    step_scratch_.prepare_growth(n_slots);
+    chain_verify_history_scratch_.resize(static_cast<size_t>(n_slots));
     gpu_prefix_pins_.resize(static_cast<size_t>(Qwen35Backend::PREFIX_SLOTS));
 
-    embed_rows_cap_ = static_cast<size_t>(
-        std::min(max_prefills_ * kIdlePrefillChunk,
-                 std::max({idle_prefill_tokens_, mixed_prefill_tokens_,
-                           long_mixed_prefill_tokens_})) +
-        chain_decode_bucket_width(n_slots));
+    embed_rows_cap_ = dense_max_packed_embed_rows(limits_cfg_, n_slots);
     const size_t embed_bytes =
         embed_rows_cap_ * static_cast<size_t>(b_.w_.n_embd) * sizeof(float);
     if (embed_stage_.reserve(b_.target_backend_, embed_bytes)) {
@@ -117,14 +121,8 @@ Qwen35SeqEngine::Qwen35SeqEngine(
         const char * env = std::getenv("LUCE_ADAPTIVE_SPEC_WIDTH");
         adaptive_chain_width_ = !(env && env[0] == '0' && env[1] == '\0');
     }
-    for (int width : {4, 6, 8, fixed_chain_.width}) {
-        if (width >= 2 && width <= fixed_chain_.width &&
-            std::find(chain_width_choices_.begin(), chain_width_choices_.end(),
-                      width) == chain_width_choices_.end()) {
-            chain_width_choices_.push_back(width);
-        }
-    }
-    std::sort(chain_width_choices_.begin(), chain_width_choices_.end());
+    chain_width_choices_ =
+        DenseSpecBatchPolicy::normalize_verify_widths(fixed_chain_.width);
     // Batched rounds draft at most the native DFlash2 block (8) when the
     // configured block is longer. Measured on an R9700, Qwen 3.8 27B +
     // DFlash2 at block 16: 8 lanes 146 -> 189 tok/s; one lane keeps block
@@ -135,16 +133,15 @@ Qwen35SeqEngine::Qwen35SeqEngine(
     {
         const char * env = std::getenv("LUCE_BATCHED_DRAFT_WIDTH");
         const int want = env ? std::atoi(env) : 8;
-        const bool supported = want >= 2 && want < fixed_chain_.width &&
-            std::find(chain_width_choices_.begin(), chain_width_choices_.end(),
-                      want) != chain_width_choices_.end();
-        if (n_slots > 1 && supported) {
-            batched_draft_width_ = want;
+        const int resolved = DenseSpecBatchPolicy::resolve_batched_draft_cap(
+            n_slots, fixed_chain_.width, want, chain_width_choices_);
+        if (resolved > 0) {
+            batched_draft_width_ = resolved;
             std::fprintf(stderr,
                 "[parallel] batched rounds draft the verify width, at most "
                 "%d (one lane: %d)\n",
-                want, fixed_chain_.width);
-        } else if (env && want != 0 && !supported) {
+                resolved, fixed_chain_.width);
+        } else if (env && want != 0 && n_slots > 1) {
             // only the verify widths below the block have graphs
             std::fprintf(stderr,
                 "[parallel] LUCE_BATCHED_DRAFT_WIDTH=%s ignored: use 0 or a "
@@ -269,9 +266,8 @@ void Qwen35SeqEngine::release_draft_graphs() {
 
 int Qwen35SeqEngine::chain_draft_width(
         const std::vector<uint8_t> & selected) const {
-    const bool batched = batched_draft_width_ > 0 &&
-        std::count(selected.begin(), selected.end(), uint8_t{1}) >= 2;
-    return batched ? batched_draft_width_ : fixed_chain_.width;
+    return DenseSpecBatchPolicy::draft_width(
+        selected, fixed_chain_.width, batched_draft_width_);
 }
 
 void Qwen35SeqEngine::reset_slot_draft_kv(int slot) {
@@ -357,10 +353,11 @@ bool Qwen35SeqEngine::chain_spec_input_capable(
                slots_.max_context();
 }
 
-std::vector<uint8_t>
-Qwen35SeqEngine::select_chain_lanes(const StepPlan & plan) const {
-    std::vector<uint8_t> selected(plan.decode.size(), 0);
-    if (!plan.prefills.empty()) return selected;
+void
+Qwen35SeqEngine::select_chain_lanes(
+        const StepPlan & plan, std::vector<uint8_t> & selected) const {
+    selected.assign(plan.decode.size(), 0);
+    if (!plan.prefills.empty()) return;
     // Two or more lanes draft at most the batched block, so near the context
     // limit a lane qualifies when that shorter block fits; a lane alone
     // drafts the configured block and needs room for all of it.
@@ -371,12 +368,11 @@ Qwen35SeqEngine::select_chain_lanes(const StepPlan & plan) const {
                 plan.decode[i], batched_draft_width_) ? 1 : 0;
             lanes += selected[i];
         }
-        if (lanes >= 2) return selected;
+        if (lanes >= 2) return;
     }
     for (size_t i = 0; i < plan.decode.size(); ++i) {
         selected[i] = chain_spec_input_capable(plan.decode[i]) ? 1 : 0;
     }
-    return selected;
 }
 
 std::optional<Qwen35SeqEngine::PreparedChainRound>
@@ -835,12 +831,13 @@ bool Qwen35SeqEngine::drop_prefix_kv(PrefixStoreRef checkpoint) {
         drop_prefix_snapshot_kv(b_.prefix_snapshots_[index]);
 }
 
-bool Qwen35SeqEngine::arm_capture(
+bool Qwen35SeqEngine::arm_followup_capture(
         int slot, PrefixCaptureTicket ticket, int restored_tokens) {
-    if (slot < 0 || slot >= slots_.slot_count()) return false;
+    if (slot < 0 || slot >= slots_.slot_count() || !slots_.is_prefilling(slot)) return false;
     const Qwen35Slot & sequence = slots_.slot(slot);
     if (!ticket.valid() || checkpoint_index(ticket.checkpoint) < 0 ||
         ticket.checkpoint.tokens <= restored_tokens ||
+        ticket.checkpoint.tokens <= sequence.cur_pos ||
         ticket.checkpoint.tokens > sequence.prompt_len) return false;
     slots_.slot(slot).pending_capture = ticket;
     return true;
@@ -1000,7 +997,7 @@ SeqEngine::AdmitResult Qwen35SeqEngine::admit_with_prefix(
 
     const int admitted_slot = result.slot;
     if (!result.prefix_store.invalidated.valid() &&
-        arm_capture(
+        arm_followup_capture(
             admitted_slot, plan.capture,
             result.prefix_store.restored.tokens)) {
         result.prefix_store.capture = plan.capture;
@@ -1112,14 +1109,21 @@ int32_t Qwen35SeqEngine::sample_graph_row(
         src_logits);
 }
 
+bool Qwen35SeqEngine::block_table_delta_fits(
+        int slot, int first_block, size_t count) const {
+    if (count == 0) return true;
+    const ggml_tensor * table = b_.cache_.paged_block_table;
+    return table && slot >= 0 && slot < table->ne[1] && first_block >= 0 &&
+           (uint64_t)first_block + count <= (uint64_t)table->ne[0];
+}
+
 bool Qwen35SeqEngine::upload_block_table_delta(
         int slot, int first_block, const int32_t * blocks, size_t count) {
     if (count == 0) return true;
-    ggml_tensor * table = b_.cache_.paged_block_table;
-    if (!table || slot < 0 || slot >= table->ne[1] || first_block < 0 ||
-        (uint64_t)first_block + count > (uint64_t)table->ne[0]) {
+    if (!block_table_delta_fits(slot, first_block, count)) {
         return false;
     }
+    ggml_tensor * table = b_.cache_.paged_block_table;
     // `blocks` commonly points into a temporary PrefillChunk vector or a
     // stack-local StepAppend. Keep this tiny metadata write synchronous so
     // the backend never observes a source whose lifetime has ended.
@@ -1172,9 +1176,10 @@ Qwen35SeqEngine::PrefillStage Qwen35SeqEngine::stage_prefill_chunk(
                      "prefill K/V allocation failed");
         return PrefillStage{};
     }
-    if (!upload_block_table_delta(
-            slot, chunk.first_new_block, chunk.new_blocks.data(),
-            chunk.new_blocks.size())) {
+    if (!block_table_delta_fits(slot, chunk.first_new_block,
+                                chunk.new_blocks.size())) {
+        // step() reports a clean failure: no rows of this chunk may stay.
+        slots_.rollback_prefill(slot, stage.chunk);
         fail_prefill(
             slot, prefill_outputs, "prefill block-table delta exceeds device capacity",
             "prefill block-table update failed");
@@ -1182,9 +1187,12 @@ Qwen35SeqEngine::PrefillStage Qwen35SeqEngine::stage_prefill_chunk(
     }
 
     stage.rows = std::move(chunk.rows);
+    stage.first_new_block = chunk.first_new_block;
+    stage.new_blocks = std::move(chunk.new_blocks);
     if (!b_.w_.embedder.embed(
             seq.sample_history.data() + stage.kv_pos, stage.chunk,
             embeddings)) {
+        slots_.rollback_prefill(slot, stage.chunk);
         fail_prefill(slot, prefill_outputs, "prefill embed failed",
                      "prefill embedding failed");
         return PrefillStage{};
@@ -1759,37 +1767,22 @@ SeqEngine::StepResult Qwen35SeqEngine::step_chain_spec(
     }
 
     const size_t argmax_bytes = sizeof(int32_t) * static_cast<size_t>(total_rows);
-    const int32_t * posterior_ptr = static_cast<const int32_t *>(
-        target_io_stage_.get(b_.target_backend_, graph.argmax_tokens, 0, argmax_bytes));
-    if (!posterior_ptr) {
-        chain_posterior_.assign(static_cast<size_t>(total_rows), -1);
-        ggml_backend_tensor_get_async(
-            b_.target_backend_, graph.argmax_tokens, chain_posterior_.data(), 0, argmax_bytes);
-        posterior_ptr = chain_posterior_.data();
-    }
-    const int32_t * top_ids_ptr = nullptr;
-    const float * top_vals_ptr = nullptr;
+    readback_batch_.clear();
+    chain_posterior_.resize(static_cast<size_t>(total_rows));
+    readback_batch_.add(
+        graph.argmax_tokens, 0, argmax_bytes, chain_posterior_.data());
     if (have_top_n) {
-        const size_t top_id_bytes = sizeof(int32_t) * top_elems;
-        const size_t top_val_bytes = sizeof(float) * top_elems;
-        top_ids_ptr = static_cast<const int32_t *>(
-            target_io_stage_.get(b_.target_backend_, graph.top_ids, 0, top_id_bytes));
-        top_vals_ptr = static_cast<const float *>(
-            target_io_stage_.get(b_.target_backend_, graph.top_vals, 0, top_val_bytes));
-        if (!top_ids_ptr) {
-            top_ids_buf_.resize(top_elems);
-            ggml_backend_tensor_get_async(
-                b_.target_backend_, graph.top_ids, top_ids_buf_.data(), 0, top_id_bytes);
-            top_ids_ptr = top_ids_buf_.data();
-        }
-        if (!top_vals_ptr) {
-            top_vals_buf_.resize(top_elems);
-            ggml_backend_tensor_get_async(
-                b_.target_backend_, graph.top_vals, top_vals_buf_.data(), 0, top_val_bytes);
-            top_vals_ptr = top_vals_buf_.data();
-        }
+        top_ids_buf_.resize(top_elems);
+        top_vals_buf_.resize(top_elems);
+        readback_batch_.add(
+            graph.top_ids, 0, sizeof(int32_t) * top_elems, top_ids_buf_.data());
+        readback_batch_.add(
+            graph.top_vals, 0, sizeof(float) * top_elems, top_vals_buf_.data());
     }
-    ggml_backend_synchronize(b_.target_backend_);
+    readback_batch_.execute(b_.target_backend_, readback_stage_);
+    const int32_t * posterior_ptr = chain_posterior_.data();
+    const int32_t * top_ids_ptr = have_top_n ? top_ids_buf_.data() : nullptr;
+    const float * top_vals_ptr = have_top_n ? top_vals_buf_.data() : nullptr;
 
     // Sampled lanes verify by the single-lane sampled walk over their own
     // rows (sampled_verify.h); greedy lanes keep the argmax prefix.
@@ -1822,7 +1815,9 @@ SeqEngine::StepResult Qwen35SeqEngine::step_chain_spec(
             Proposal & proposal = proposals[static_cast<size_t>(lane_index)];
             Qwen35Slot & seq = slots_.slot(proposal.slot);
             const auto saved_rng = seq.rng;
-            std::vector<int32_t> history = seq.penalty_history();
+            std::vector<int32_t> & history =
+                chain_verify_history_scratch_[static_cast<size_t>(proposal.slot)];
+            seq.copy_penalty_history(history);
             const int generated = seq.generated_tokens();
             const int row_base = ar_count + lane_index * tree_width;
             const SampledVerifyWalk w = sampled_verify_walk_draws(
@@ -1870,19 +1865,22 @@ SeqEngine::StepResult Qwen35SeqEngine::step_chain_spec(
         if (chain_sampled_rows_.size() < floats) {
             chain_sampled_rows_.resize(floats);
         }
+        readback_batch_.clear();
         for (size_t k = 0; k < full_lanes.size(); ++k) {
             Proposal & proposal =
                 proposals[static_cast<size_t>(full_lanes[k])];
             const int row_base = ar_count + full_lanes[k] * tree_width;
             proposal.sampled_rows = chain_sampled_rows_.data() + k * lane_floats;
-            ggml_backend_tensor_get_async(
-                b_.target_backend_, graph.logits,
-                chain_sampled_rows_.data() + k * lane_floats,
+            readback_batch_.add(
+                graph.logits,
                 static_cast<size_t>(row_base) * static_cast<size_t>(vocab) *
                     sizeof(float),
-                sizeof(float) * lane_floats);
+                sizeof(float) * lane_floats,
+                chain_sampled_rows_.data() + k * lane_floats);
         }
-        ggml_backend_synchronize(b_.target_backend_);
+        readback_batch_.execute(
+            b_.target_backend_, readback_stage_, nullptr,
+            /*already_synced_compute=*/true);
         const auto t1 = std::chrono::steady_clock::now();
         // Lanes are independent (own rows, sampler, RNG and history), so
         // their walks run in parallel, except a lane whose sampler may take
@@ -1896,7 +1894,9 @@ SeqEngine::StepResult Qwen35SeqEngine::step_chain_spec(
                 proposals[static_cast<size_t>(
                     full_lanes[static_cast<size_t>(k)])];
             Qwen35Slot & seq = slots_.slot(proposal.slot);
-            std::vector<int32_t> history = seq.penalty_history();
+            std::vector<int32_t> & history =
+                chain_verify_history_scratch_[static_cast<size_t>(proposal.slot)];
+            seq.copy_penalty_history(history);
             const int generated = seq.generated_tokens();
             proposal.walk = sampled_verify_walk(
                 proposal.sampled_rows, vocab, tree_width,
@@ -1972,16 +1972,6 @@ SeqEngine::StepResult Qwen35SeqEngine::step_chain_spec(
         chain_feature_commit_rows_[static_cast<size_t>(lane_index)] =
             lane.slot * feature_cap + lane.position % feature_cap;
     }
-
-    const auto block_table_delta_fits = [&](int slot, int first_block,
-                                             size_t count) {
-        if (count == 0) return true;
-        const ggml_tensor * table = b_.cache_.paged_block_table;
-        return table && slot >= 0 && slot < table->ne[1] &&
-            first_block >= 0 &&
-            static_cast<uint64_t>(first_block) + count <=
-                static_cast<uint64_t>(table->ne[0]);
-    };
 
     for (int lane_index = 0; lane_index < spec_count; ++lane_index) {
         Proposal & proposal = proposals[static_cast<size_t>(lane_index)];
@@ -2288,41 +2278,11 @@ SeqEngine::StepResult Qwen35SeqEngine::step(const StepPlan & plan) {
         return std::move(result);
     };
 
-    if ((int)inputs.size() != slots_.decoding_count()) {
-        return fail_step("decode plan does not cover every live slot");
-    }
-    constexpr uint8_t kDecodeSeen = 1u;
-    constexpr uint8_t kPrefillSeen = 2u;
-    std::fill(step_seen_.begin(), step_seen_.end(), 0);
-    for (const StepInput & in : inputs) {
-        if (in.slot < 0 || in.slot >= n_slots || in.token < 0 ||
-            (step_seen_[(size_t)in.slot] & kDecodeSeen) ||
-            !slots_.slot(in.slot).decoding()) {
-            return fail_step("invalid or duplicate decode row in step plan");
-        }
-        step_seen_[(size_t)in.slot] |= kDecodeSeen;
-    }
-
     int planned_prefill_tokens = 0;
-    if (!plan.prefills.empty()) {
-        const StepPlanLimits limits = step_plan_limits((int)inputs.size());
-        if ((int)plan.prefills.size() > limits.max_prefill_sequences) {
-            return fail_step("prefill plan exceeds engine sequence capacity");
-        }
-        for (const PrefillSlice & slice : plan.prefills) {
-            if (slice.slot < 0 || slice.slot >= n_slots ||
-                slice.max_tokens <= 0 ||
-                slice.max_tokens > limits.max_prefill_tokens_per_sequence ||
-                (step_seen_[(size_t)slice.slot] & (kDecodeSeen | kPrefillSeen)) ||
-                !slots_.is_prefilling(slice.slot)) {
-                return fail_step("invalid or duplicate prefill slice in step plan");
-            }
-            step_seen_[(size_t)slice.slot] |= kPrefillSeen;
-            planned_prefill_tokens += slice.max_tokens;
-            if (planned_prefill_tokens > limits.max_prefill_tokens_total) {
-                return fail_step("prefill plan exceeds engine total-token capacity");
-            }
-        }
+    const StepPlanLimits limits = step_plan_limits((int)inputs.size());
+    if (const char * err = validate_step_plan(
+            plan, slots_, limits, b_.w_.n_vocab, step_scratch_, &planned_prefill_tokens)) {
+        return fail_step(err);
     }
     if (inputs.empty() && plan.prefills.empty()) return result;
 
@@ -2337,16 +2297,16 @@ SeqEngine::StepResult Qwen35SeqEngine::step(const StepPlan & plan) {
     const Qwen35RoctxRange roctx_service_round(
         "qwen35.service_round", service_round_metadata);
 
-    std::vector<uint8_t> chain_lanes = select_chain_lanes(plan);
+    select_chain_lanes(plan, chain_lanes_);
     const bool has_chain_lane = std::any_of(
-        chain_lanes.begin(), chain_lanes.end(),
+        chain_lanes_.begin(), chain_lanes_.end(),
         [](uint8_t selected) { return selected != 0; });
     if (has_chain_lane) {
         chain_round_t0_ = std::chrono::steady_clock::now();
         std::optional<PreparedChainRound> prepared =
-            prepare_chain_drafts(inputs, chain_lanes);
+            prepare_chain_drafts(inputs, chain_lanes_);
         if (prepared) {
-            return step_chain_spec(plan, chain_lanes, std::move(*prepared));
+            return step_chain_spec(plan, chain_lanes_, std::move(*prepared));
         }
     }
 
@@ -2372,8 +2332,16 @@ SeqEngine::StepResult Qwen35SeqEngine::step(const StepPlan & plan) {
     if ((size_t)planned_prefill_tokens +
             (size_t)chain_decode_bucket_width((int)inputs.size()) >
         embed_rows_cap_) {
+        result.state_clean = true;
         return fail_step("step exceeds the input embedding rows");
     }
+
+    // A failure before the compute (staging, graph build or alloc OOM) undoes
+    // the appends, so the scheduler can shed prefills and keep the decoders.
+    SeqSlotManager::StagedAppends staged_rollback(
+        slots_, inputs.size(), plan.prefills.size());
+    decode_table_deltas_.clear();
+
     int max_kv_len = 1;
     for (const StepInput & in : inputs) {
         DecodeOutput out;
@@ -2395,14 +2363,18 @@ SeqEngine::StepResult Qwen35SeqEngine::step(const StepPlan & plan) {
             output_rows_.push_back(compact_row);
             continue;
         }
-        if (app.new_block >= 0 &&
-            !upload_block_table_delta(
-                in.slot, app.new_block_index, &app.new_block, 1)) {
-            out.error = "decode block-table entry exceeds device capacity";
-            decode_outputs.push_back(std::move(out));
-            output_rows_.push_back(compact_row);
-            continue;
+        if (app.new_block >= 0) {
+            if (!block_table_delta_fits(in.slot, app.new_block_index, 1)) {
+                slots_.rollback_step(in.slot);
+                out.error = "decode block-table entry exceeds device capacity";
+                decode_outputs.push_back(std::move(out));
+                output_rows_.push_back(compact_row);
+                continue;
+            }
+            decode_table_deltas_.push_back(
+                {in.slot, app.new_block_index, app.new_block});
         }
+        staged_rollback.decode(in.slot);
         compact_row = (int)live_tokens_.size();
         live_tokens_.push_back(in.token);
         live_positions_.push_back(app.position);
@@ -2429,8 +2401,10 @@ SeqEngine::StepResult Qwen35SeqEngine::step(const StepPlan & plan) {
                     "prefill made no progress despite reserved capacity",
                     "prefill scheduler made no progress");
             }
+            result.state_clean = true;
             return fail_step("selected prefill work made no progress");
         }
+        staged_rollback.prefill(slice.slot, prefill.chunk);
         staged_rows += prefill.chunk;
         prefills.push_back(std::move(prefill));
     }
@@ -2460,27 +2434,26 @@ SeqEngine::StepResult Qwen35SeqEngine::step(const StepPlan & plan) {
 
     int n_prefill = 0;
     int n_commits = 0;
-    std::vector<QwenPrefillSegment> segments;
-    segments.reserve(prefills.size());
+    prefill_segments_.clear();
+    prefill_segments_.reserve(prefills.size());
     for (size_t i = 0; i < prefills.size(); ++i) {
         const PrefillStage & prefill = prefills[i];
         const int slot = plan.prefills[i].slot;
-        segments.push_back({n_prefill, prefill.chunk, slot});
+        prefill_segments_.push_back({n_prefill, prefill.chunk, slot});
         n_prefill += prefill.chunk;
         n_commits += prefill.commit ? 1 : 0;
         max_kv_len = std::max(max_kv_len, prefill.kv_pos + prefill.chunk);
         seq_lens_[(size_t)slot] = prefill.kv_pos + prefill.chunk;
     }
-    const bool with_prefill = n_prefill > 0;
-    const int n_total = n_prefill + decode_bucket;
+    const DenseBatchShape shape = plan_dense_batch_shape(
+        live_count, n_prefill, n_commits);
+    const bool with_prefill = shape.with_prefill;
+    const int n_total = shape.n_total;
     const Qwen35RoctxMetadata roctx_metadata{
-        live_count, decode_bucket, n_prefill, (int)segments.size(),
+        live_count, decode_bucket, n_prefill, (int)prefill_segments_.size(),
         n_total, max_kv_len};
     const Qwen35RoctxRange roctx_step("qwen35.concurrent_step", roctx_metadata);
-    const int gather_rows = with_prefill
-        ? (with_decode ? n_commits + decode_bucket
-                       : std::max(1, n_commits))
-        : 0;
+    const int gather_rows = shape.gather_rows;
 
     const int vocab = w.n_vocab;
     int max_top_n = 0;
@@ -2517,7 +2490,7 @@ SeqEngine::StepResult Qwen35SeqEngine::step(const StepPlan & plan) {
             /*seq_slot=*/0,
             /*paged_max_kv_len=*/max_kv_len,
             /*n_prefill_tokens=*/n_prefill,
-            segments.data(), (int)segments.size(), gather_rows,
+            prefill_segments_.data(), (int)prefill_segments_.size(), gather_rows,
             /*compact_slots=*/with_decode,
             /*top_n=*/max_top_n);
     } else {
@@ -2547,6 +2520,7 @@ SeqEngine::StepResult Qwen35SeqEngine::step(const StepPlan & plan) {
         (with_prefill &&
          (!sg.paged_query_seq_ids || !sg.paged_query_positions ||
           !sg.logits_row_indices))) {
+        result.state_clean = true;
         return fail_step("packed prefill/decode graph build failed");
     }
 
@@ -2555,6 +2529,7 @@ SeqEngine::StepResult Qwen35SeqEngine::step(const StepPlan & plan) {
     if (with_decode) {
         float * dec_embed = embed_rows_ + (size_t)hidden * n_prefill;
         if (!w.embedder.embed(dec_tokens_.data(), live_count, dec_embed)) {
+            result.state_clean = true;
             return fail_step("decode embedding failed");
         }
         if (decode_bucket > live_count) {
@@ -2565,8 +2540,8 @@ SeqEngine::StepResult Qwen35SeqEngine::step(const StepPlan & plan) {
         }
     }
 
-    const int decode_row0 = with_prefill ? n_commits : 0;
-    const int argmax_rows = with_prefill ? gather_rows : decode_bucket;
+    const int decode_row0 = shape.decode_row0;
+    const int argmax_rows = shape.argmax_rows;
     const bool have_top_n = max_top_n > 0 && sg.top_ids && sg.top_vals;
     const size_t top_elems = have_top_n
         ? (size_t)max_top_n * (size_t)argmax_rows : 0;
@@ -2574,9 +2549,8 @@ SeqEngine::StepResult Qwen35SeqEngine::step(const StepPlan & plan) {
         sizeof(int32_t) * ((size_t)4 * n_total + (size_t)n_total +
                            (with_prefill ? (size_t)2 * n_total + (size_t)gather_rows : 0) +
                            (with_decode ? (size_t)2 * decode_bucket : 0) +
-                           seq_lens_.size() + (size_t)argmax_rows + top_elems) +
-        sizeof(int64_t) * (size_t)n_total * n_head_kv +
-        sizeof(float) * top_elems + 4096;
+                           seq_lens_.size()) +
+        sizeof(int64_t) * (size_t)n_total * n_head_kv + 4096;
     target_io_stage_.reserve(b_.target_backend_, stage_bytes);
     target_io_stage_.reset();
 
@@ -2716,10 +2690,22 @@ SeqEngine::StepResult Qwen35SeqEngine::step(const StepPlan & plan) {
             state_slot_ids_.data(), 0,
             sizeof(int32_t) * state_slot_ids_.size());
     }
+    // Commit block-table deltas only after graph build and embeddings succeed,
+    // so any earlier clean failure leaves device state untouched.
+    for (const PendingBlockDelta & d : decode_table_deltas_) {
+        upload_block_table_delta(d.slot, d.block_index, &d.block_id, 1);
+    }
+    for (size_t i = 0; i < prefills.size(); ++i) {
+        const PrefillStage & prefill = prefills[i];
+        upload_block_table_delta(
+            plan.prefills[i].slot, prefill.first_new_block,
+            prefill.new_blocks.data(), prefill.new_blocks.size());
+    }
     target_io_stage_.set(
         b_.target_backend_, b_.cache_.paged_kv_seq_lens,
         seq_lens_.data(), 0, sizeof(int32_t) * seq_lens_.size());
 
+    staged_rollback.commit();
     ggml_status st = GGML_STATUS_FAILED;
     {
         const Qwen35RoctxRange roctx_compute(
@@ -2732,42 +2718,27 @@ SeqEngine::StepResult Qwen35SeqEngine::step(const StepPlan & plan) {
         return fail_step("packed prefill/decode compute failed");
     }
 
-    const size_t argmax_bytes = sizeof(int32_t) * (size_t)argmax_rows;
-    const int32_t * argmax_ptr = static_cast<const int32_t *>(
-        target_io_stage_.get(b_.target_backend_, sg.argmax_tokens, 0, argmax_bytes));
-    if (!argmax_ptr) {
-        argmax_buf_.assign((size_t)argmax_rows, -1);
-        ggml_backend_tensor_get_async(
-            b_.target_backend_, sg.argmax_tokens, argmax_buf_.data(), 0, argmax_bytes);
-        argmax_ptr = argmax_buf_.data();
-    }
-    const int32_t * top_ids_ptr = nullptr;
-    const float * top_vals_ptr = nullptr;
+    readback_batch_.clear();
+    argmax_buf_.resize((size_t)argmax_rows);
+    readback_batch_.add(
+        sg.argmax_tokens, 0, sizeof(int32_t) * (size_t)argmax_rows,
+        argmax_buf_.data());
     if (have_top_n) {
-        const size_t id_bytes = sizeof(int32_t) * top_elems;
-        const size_t val_bytes = sizeof(float) * top_elems;
-        top_ids_ptr = static_cast<const int32_t *>(
-            target_io_stage_.get(b_.target_backend_, sg.top_ids, 0, id_bytes));
-        top_vals_ptr = static_cast<const float *>(
-            target_io_stage_.get(b_.target_backend_, sg.top_vals, 0, val_bytes));
-        if (!top_ids_ptr) {
-            top_ids_buf_.resize(top_elems);
-            ggml_backend_tensor_get_async(
-                b_.target_backend_, sg.top_ids, top_ids_buf_.data(), 0, id_bytes);
-            top_ids_ptr = top_ids_buf_.data();
-        }
-        if (!top_vals_ptr) {
-            top_vals_buf_.resize(top_elems);
-            ggml_backend_tensor_get_async(
-                b_.target_backend_, sg.top_vals, top_vals_buf_.data(), 0, val_bytes);
-            top_vals_ptr = top_vals_buf_.data();
-        }
+        top_ids_buf_.resize(top_elems);
+        top_vals_buf_.resize(top_elems);
+        readback_batch_.add(
+            sg.top_ids, 0, sizeof(int32_t) * top_elems, top_ids_buf_.data());
+        readback_batch_.add(
+            sg.top_vals, 0, sizeof(float) * top_elems, top_vals_buf_.data());
     }
     {
         const Qwen35RoctxRange roctx_sync(
             "qwen35.argmax_readback", roctx_metadata);
-        ggml_backend_synchronize(b_.target_backend_);
+        readback_batch_.execute(b_.target_backend_, readback_stage_);
     }
+    const int32_t * argmax_ptr = argmax_buf_.data();
+    const int32_t * top_ids_ptr = have_top_n ? top_ids_buf_.data() : nullptr;
+    const float * top_vals_ptr = have_top_n ? top_vals_buf_.data() : nullptr;
 
     // Batch sampled rows: try GPU top_n first, then copy any remaining full
     // logits rows asynchronously with one sync and sample host-only rows in
@@ -2852,14 +2823,17 @@ SeqEngine::StepResult Qwen35SeqEngine::step(const StepPlan & plan) {
 
     if (!need_full.empty()) {
         chain_sampled_rows_.resize(need_full.size() * (size_t)vocab);
+        readback_batch_.clear();
         for (size_t k = 0; k < need_full.size(); ++k) {
-            ggml_backend_tensor_get_async(
-                b_.target_backend_, sg.logits,
-                chain_sampled_rows_.data() + k * (size_t)vocab,
+            readback_batch_.add(
+                sg.logits,
                 (size_t)need_full[k].logits_row * (size_t)vocab * sizeof(float),
-                sizeof(float) * (size_t)vocab);
+                sizeof(float) * (size_t)vocab,
+                chain_sampled_rows_.data() + k * (size_t)vocab);
         }
-        ggml_backend_synchronize(b_.target_backend_);
+        readback_batch_.execute(
+            b_.target_backend_, readback_stage_, nullptr,
+            /*already_synced_compute=*/true);
 
         std::vector<size_t> pooled;
         std::vector<size_t> on_thread;
@@ -2904,18 +2878,17 @@ SeqEngine::StepResult Qwen35SeqEngine::step(const StepPlan & plan) {
 }
 
 bool Qwen35SeqEngine::reserve_decode(const StepPlan & plan) {
-    std::fill(reserve_growth_.begin(), reserve_growth_.end(), 0);
-    const auto chains = select_chain_lanes(plan);
-    const int chain_width = chain_draft_width(chains);      // the most the round can draft and verify
-    for (size_t i = 0; i < plan.decode.size(); ++i) {
-        const int slot = plan.decode[i].slot;
-        if (slot < 0 || slot >= slots_.slot_count() ||
-            reserve_growth_[(size_t)slot]) return false;
-        reserve_growth_[(size_t)slot] = chains[i] ? chain_width : 1;
+    select_chain_lanes(plan, chain_lanes_);
+    const int chain_width = chain_draft_width(chain_lanes_);      // the most the round can draft and verify
+    const StepPlanLimits limits = step_plan_limits((int)plan.decode.size());
+    if (!build_decode_reserve_growth(
+            plan, slots_, limits, b_.w_.n_vocab, step_scratch_,
+            [&](size_t i, const StepInput &) { return chain_lanes_[i] ? chain_width : 1; })) {
+        return false;
     }
-    bool ok = slots_.reserve_decode(reserve_growth_);
+    bool ok = slots_.reserve_decode(step_scratch_.reserve_growth);
     while (!ok && evict_one_gpu_prefix()) {
-        ok = slots_.reserve_decode(reserve_growth_);
+        ok = slots_.reserve_decode(step_scratch_.reserve_growth);
     }
     return ok;
 }
