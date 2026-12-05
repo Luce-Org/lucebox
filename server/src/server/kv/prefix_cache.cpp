@@ -163,7 +163,7 @@ int PrefixCache::kv_source_index(int idx) const {
     // has one. A slot a capture in flight writes or evicts is not a source.
     for (int i = (int)entries_.size() - 1; i >= 0; --i) {
         const auto & other = entries_[(size_t)i];
-        if (i == idx || other.state_only || capture_holds(other.slot)) continue;
+        if (i == idx || other.state_only || !other.dense_kv || capture_holds(other.slot)) continue;
         if (is_strict_prefix(ids, other.ids)) return i;
     }
     return -1;
@@ -220,7 +220,7 @@ std::vector<int> PrefixCache::take_orphaned_state_backups(std::vector<int> * tok
         if (!entry.state_only) continue;
         bool extended = false;
         for (const auto & other : entries_) {
-            if (!other.state_only && is_strict_prefix(entry.ids, other.ids)) {
+            if (!other.state_only && other.dense_kv && is_strict_prefix(entry.ids, other.ids)) {
                 extended = true;
                 break;
             }
@@ -543,7 +543,8 @@ PrefixCache::InlineReservation PrefixCache::reserve_inline_snap(
         int restore_point_spacing,
         bool forced_cut_learned,
         int restore_kv_slot,
-        const std::vector<int> * precomputed_boundaries) {
+        const std::vector<int> * precomputed_boundaries,
+        bool credit_superseded) {
     if (disabled_) return {};
     // The rows this request restores with stay where they are while it is
     // planned: slot_reserved() answers for them until the plan is made.
@@ -734,7 +735,7 @@ PrefixCache::InlineReservation PrefixCache::reserve_inline_snap(
         // resident; enforce_resident_budget() evicts them after the commit.
         std::vector<bool> reclaimed(entries_.size(), false);
         size_t reclaimed_bytes = 0;
-        if (prunes_superseded_) {
+        if (prunes_superseded_ && credit_superseded) {
             for (const int i : superseded_entries(
                      prompt_ids.data(), (size_t)target_cut)) {
                 if (slot_reserved(entries_[(size_t)i].slot)) continue;
@@ -1086,7 +1087,7 @@ std::vector<int> PrefixCache::prune_superseded_ancestors(
     const auto & newest_ids = entries_[(size_t)newest].ids;
     const size_t newest_len = newest_ids.size();
     auto superseded = superseded_entries(newest_ids.data(), newest_len);
-    if (keep_state && state_backup_bytes_ > 0) {
+    if (keep_state && state_backup_bytes_ > 0 && entries_[(size_t)newest].dense_kv) {
         // Deepest first: the previous turn, then each one at least twice as
         // far behind the newest snapshot as the last one kept.
         std::sort(superseded.begin(), superseded.end(), [&](int a, int b) {
@@ -1238,6 +1239,11 @@ void PrefixCache::set_aux(int slot, std::string aux) {
 void PrefixCache::mark_agent_turn(int slot) {
     const int idx = find_slot_entry(slot);
     if (idx >= 0) entries_[(size_t)idx].agent_turn = true;
+}
+
+void PrefixCache::set_dense_kv(int slot, bool dense) {
+    const int idx = find_slot_entry(slot);
+    if (idx >= 0) entries_[(size_t)idx].dense_kv = dense;
 }
 
 bool PrefixCache::agent_turn(int slot) const {

@@ -53,6 +53,7 @@
 #include "ggml-backend.h"
 #include "fnv.h"
 #include "kvflash_pool_flag.h"
+#include "kvflash_prefill_reselect.h"
 
 #include <algorithm>
 #include <cmath>
@@ -173,6 +174,7 @@ public:
         for (int b = n_blocks_ - 1; b >= 0; b--) free_blocks_.push_back(b);
         chunks_.clear();
         pinned_.clear();   // pins belong to the previous pool geometry
+        decode_start_pos_ = -1;
         stats_ = {};
         clock_ = 0;
         has_pending_page_in_ = false;
@@ -235,6 +237,7 @@ public:
         for (int b = n_blocks_ - 1; b >= 0; b--) free_blocks_.push_back(b);
         stats_.host_bytes = 0;
         cur_chunk_ = 0;
+        decode_start_pos_ = -1;
         epoch_++;
         has_pending_page_in_ = false;
         unpin_all();   // pins are per-request; the backend re-applies them
@@ -878,19 +881,55 @@ public:
         return c >= 0 && c < (int)chunks_.size() && chunks_[c].block >= 0 && c >= cfg_.sink_chunks &&
                c <= cur_chunk_ - 1 - cfg_.tail_window_chunks && !(c >= span_lo_ && c <= span_hi_) && !is_pinned(c);
     }
-    // Up to n eviction victims, worst first: evictable chunks ordered by score
-    // (score_hook, lowest first) or by oldest use (LRU fallback); ties go to
-    // the lower chunk id.
+    // Mark the prompt/generation boundary for serial long-<think> scratchpad
+    // protection (mirrors concurrent KvSlotResidency Tier-0 eviction).
+    void set_decode_start(int pos) { decode_start_pos_ = pos; }
+    int  decode_start() const { return decode_start_pos_; }
+
+    // Up to n eviction victims, worst first: when decode_start_pos_ is set and
+    // current-turn sealed generated chunks exceed the shared Tier-0 half-pool
+    // cap, prefer the oldest generated chunks first so prompt/tool observations
+    // survive long <think> traces; otherwise order by score_hook or oldest use.
     std::vector<int> lru_victims(int n) const {
-        std::vector<std::pair<std::pair<float, uint64_t>, int>> cand;
+        const int decode_start_chunk =
+            kvflash_decode_start_chunk(decode_start_pos_, cfg_.chunk_tokens);
+        const int gen_cap = kvflash_decode_scratchpad_cap(
+            n_blocks_, cfg_.tail_window_chunks, std::max(1, n));
+        std::vector<std::pair<std::pair<float, uint64_t>, int>> gen_cand;
+        std::vector<std::pair<std::pair<float, uint64_t>, int>> other_cand;
         for (int c = 0; c < (int)chunks_.size(); c++) {
             if (!evictable_(c)) continue;
-            cand.push_back({score_hook ? std::make_pair(score_hook(c), uint64_t(0))
-                                       : std::make_pair(0.f, chunks_[c].last_use), c});
+            const auto key = score_hook ? std::make_pair(score_hook(c), uint64_t(0))
+                                        : std::make_pair(0.f, chunks_[c].last_use);
+            if (decode_start_chunk >= 0 && c >= decode_start_chunk) {
+                gen_cand.push_back({std::make_pair(0.f, chunks_[c].last_use), c});
+            } else {
+                other_cand.push_back({key, c});
+            }
         }
-        std::stable_sort(cand.begin(), cand.end(), [](const auto & a, const auto & b) { return a.first < b.first; });
+        std::stable_sort(gen_cand.begin(), gen_cand.end(),
+                         [](const auto & a, const auto & b) { return a.first < b.first; });
         std::vector<int> out;
-        for (size_t i = 0; i < cand.size() && (int)i < n; i++) out.push_back(cand[i].second);
+        out.reserve((size_t)std::max(0, n));
+        int gen_rem = (int)gen_cand.size();
+        size_t gen_taken = 0;
+        while ((int)out.size() < n && gen_taken < gen_cand.size() && gen_rem > gen_cap) {
+            out.push_back(gen_cand[gen_taken++].second);
+            --gen_rem;
+        }
+        if ((int)out.size() < n) {
+            for (size_t i = gen_taken; i < gen_cand.size(); ++i) {
+                const int c = gen_cand[i].second;
+                const auto key = score_hook ? std::make_pair(score_hook(c), uint64_t(0))
+                                            : std::make_pair(0.f, chunks_[c].last_use);
+                other_cand.push_back({key, c});
+            }
+            std::stable_sort(other_cand.begin(), other_cand.end(),
+                             [](const auto & a, const auto & b) { return a.first < b.first; });
+            for (size_t i = 0; i < other_cand.size() && (int)out.size() < n; i++) {
+                out.push_back(other_cand[i].second);
+            }
+        }
         return out;
     }
 
@@ -1540,6 +1579,7 @@ private:
     KvFlashStats stats_;
     size_t k_seg_bytes_ = 0, v_seg_bytes_ = 0, chunk_bytes_ = 0;
     int n_blocks_ = 0, n_head_kv_ = 0, cur_chunk_ = 0, row_base_ = 0;
+    int decode_start_pos_ = -1;
     int span_lo_ = INT_MAX;   // first chunk of the alloc_span in progress (INT_MAX: none)
     int span_hi_ = 0;         // its last chunk (read only while span_lo_ is set)
     bool span_warned_ = false;

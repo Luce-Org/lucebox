@@ -382,6 +382,20 @@ PagedKvStatus PagedKvPool::pin_prefix_blocks(
     return PagedKvStatus::Ok;
 }
 
+PagedKvStatus PagedKvPool::pin_physical_blocks(
+        const std::vector<uint32_t> & blocks) {
+    for (uint32_t block : blocks) {
+        if (block >= physical_block_count_ ||
+            (seq_refcounts_[block] == 0 && pin_refcounts_[block] == 0)) {
+            return PagedKvStatus::InvalidArgument;
+        }
+    }
+    for (uint32_t block : blocks) {
+        add_pin_ref(block);
+    }
+    return PagedKvStatus::Ok;
+}
+
 PagedKvStatus PagedKvPool::unpin_prefix_blocks(
         const std::vector<uint32_t> & blocks) {
     if (blocks.empty()) return PagedKvStatus::Ok;

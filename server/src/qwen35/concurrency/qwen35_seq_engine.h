@@ -91,6 +91,9 @@ public:
     bool release_device_state(std::string & error);
     bool reinstate_device_state(std::string & error);
     int  kvflash_think_rewind_tokens() const { return kvflash_think_rewind_n_; }
+    size_t kvflash_k2_device_bytes() const {
+        return kvflash_ ? kvflash_->k2_device_bytes_allocated() : 0;
+    }
 
     int slot_count() const override { return slots_.slot_count(); }
     int max_context() const override { return slots_.max_context(); }
@@ -176,6 +179,7 @@ public:
 private:
     struct PrefillStage {
         bool ready = false;
+        bool deferred = false;
         int kv_pos = 0;
         int chunk = 0;
         bool commit = false;
@@ -251,7 +255,8 @@ private:
     // Stages one prompt chunk; its input embeddings go to `embeddings`.
     PrefillStage stage_prefill_chunk(int slot, int max_tokens, float * embeddings,
                                      std::vector<PrefillOutput> & outputs,
-                                     bool * kvflash_mutated = nullptr);
+                                     bool * kvflash_mutated = nullptr,
+                                     bool * armed_commit_claimed = nullptr);
     // Samples logits row `logits_row` of `src_logits` for `slot`: the graph's
     // argmax when greedy, else the row's top-N candidates when they suffice,
     // else the full row read into `logits`.
@@ -472,6 +477,7 @@ private:
     std::vector<int32_t>     seq_lens_;
     std::vector<int> restored_kv_checkpoint_;
     std::vector<int> restored_kv_tokens_;
+    std::vector<uint64_t> restored_kv_generation_;
     std::vector<int32_t>     query_slot_ids_;
     std::vector<int32_t>     query_positions_;
     std::vector<int32_t>     logits_rows_;

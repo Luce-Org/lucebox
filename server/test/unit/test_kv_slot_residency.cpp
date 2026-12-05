@@ -1,8 +1,14 @@
 #include "CppUnitTestFramework.hpp"
 #include "common/concurrency/kv_slot_residency.h"
 #include "common/concurrency/seq_slot_manager.h"
+#include "common/kvflash_pager.h"
 #include "common/kvflash_think_rewind.h"
+#ifdef LUCE_HAVE_KVFLASH_FUSED_MASS
+#include "ggml-cuda.h"
+#endif
 
+#include <cmath>
+#include <cstring>
 #include <vector>
 #include <stdexcept>
 #define TEST_ASSERT(x) do { if (!(x)) throw std::runtime_error(std::string("line ") + std::to_string(__LINE__) + ": " #x); } while (false)
@@ -756,3 +762,279 @@ TEST_CASE(KvSlotResidencyFixture, test_recalled_chunks_survive_long_decode_and_s
     sm.retire(s1);
     TEST_ASSERT(pool.free_block_count() == 256);
 }
+
+TEST_CASE(KvSlotResidencyFixture, test_prompt_survives_long_think_decode) {
+    PagedKvPool pool(/*physical_block_count=*/256, /*max_sequences=*/2, /*block_size=*/16);
+    SeqSlotManager sm(pool, /*max_ctx=*/8192);
+    sm.set_max_resident_tokens(1024);
+
+    KvSlotResidency::Config cfg;
+    cfg.per_slot_tokens = 1024;
+    cfg.chunk_tokens = 64;
+    cfg.preamble_reserve_tokens = 128;
+    cfg.recall_chunks = 4;
+    cfg.tail_window_chunks = 2;
+    KvSlotResidency res(pool, /*backend=*/nullptr, /*tensors=*/{}, cfg);
+
+    // Case A: short prompt < budget/2 -> 100% of prompt survives 2x-budget decode.
+    {
+        std::vector<int32_t> prompt(320, 5);
+        auto ar = sm.admit(1, prompt, SamplerCfg{});
+        TEST_ASSERT(ar.status == SeqEngine::AdmitResult::Status::admitted);
+        const int s0 = ar.slot;
+        res.init_slot(s0, sm.slot(s0).handle, /*preamble_tokens=*/128);
+        std::string err;
+        TEST_ASSERT(res.ensure_capacity(s0, 0, 320, err));
+        TEST_ASSERT(sm.append_prefill(s0, 320).ok);
+        res.on_tokens_written(s0, 0, 320);
+        sm.commit_prefill(s0);
+
+        for (int i = 0; i < 1600; ++i) {
+            const int pos = sm.slot(s0).cur_pos;
+            TEST_ASSERT(res.ensure_capacity(s0, pos, 1, err, /*decode_start_pos=*/320));
+            auto app = sm.append_token(s0, 77);
+            TEST_ASSERT(app.ok);
+            res.on_tokens_written(s0, app.position, app.position + 1);
+            sm.commit_step(s0);
+        }
+        for (int c = 0; c < 5; ++c) TEST_ASSERT(res.is_chunk_resident(s0, c));
+        TEST_ASSERT(!res.is_chunk_resident(s0, 5));
+        TEST_ASSERT(!res.is_chunk_resident(s0, 8));
+        res.clear(s0);
+        sm.retire(s0);
+    }
+
+    // Case B: near-budget prompt -> pinned preamble + newest ~50% prompt + 50% <think> survive.
+    {
+        std::vector<int32_t> prompt(960, 9);
+        auto ar = sm.admit(2, prompt, SamplerCfg{});
+        TEST_ASSERT(ar.status == SeqEngine::AdmitResult::Status::admitted);
+        const int s1 = ar.slot;
+        res.init_slot(s1, sm.slot(s1).handle, /*preamble_tokens=*/128);
+        std::string err;
+        TEST_ASSERT(res.ensure_capacity(s1, 0, 960, err));
+        TEST_ASSERT(sm.append_prefill(s1, 960).ok);
+        res.on_tokens_written(s1, 0, 960);
+        sm.commit_prefill(s1);
+
+        for (int i = 0; i < 1600; ++i) {
+            const int pos = sm.slot(s1).cur_pos;
+            TEST_ASSERT(res.ensure_capacity(s1, pos, 1, err, /*decode_start_pos=*/960));
+            auto app = sm.append_token(s1, 88);
+            TEST_ASSERT(app.ok);
+            res.on_tokens_written(s1, app.position, app.position + 1);
+            sm.commit_step(s1);
+        }
+        TEST_ASSERT(res.is_chunk_resident(s1, 0));
+        TEST_ASSERT(res.is_chunk_resident(s1, 1));
+        for (int c = 9; c < 15; ++c) TEST_ASSERT(res.is_chunk_resident(s1, c));
+        TEST_ASSERT(!res.is_chunk_resident(s1, 15));
+        TEST_ASSERT(!res.is_chunk_resident(s1, 20));
+        res.clear(s1);
+        sm.retire(s1);
+    }
+
+    TEST_ASSERT(pool.free_block_count() == 256);
+}
+
+// Regression test (Astra P1 #12): serial KvFlashPager enforces the same Tier-0
+// long-<think> scratchpad cap as concurrent KvSlotResidency.
+TEST_CASE(KvSlotResidencyFixture, test_serial_kvflash_pager_prompt_survives_long_think_decode) {
+    KvFlashConfig pc;
+    pc.chunk_tokens = 64;
+    pc.pool_tokens = 1024;       // 16 chunks
+    pc.sink_chunks = 1;
+    pc.tail_window_chunks = 2;
+
+    KvFlashPager pager;
+    TEST_ASSERT(pager.attach(pc, {}, {}));
+    // Pin first 2 chunks (128 tokens) as preamble, then prefill 320-token prompt (chunks 0..4).
+    pager.pin_range(0, 128);
+    for (int p = 0; p < 320; ++p) TEST_ASSERT(pager.slot_for(p) >= 0);
+
+    // Begin decode at pos 320 -> generate 1,600 tokens (25 chunks > pool).
+    pager.set_decode_start(320);
+    for (int p = 320; p < 1920; ++p) TEST_ASSERT(pager.slot_for(p) >= 0);
+
+    // 100% of the 320-token prompt (chunks 0..4) must survive in exact residency!
+    for (int c = 0; c < 5; ++c) TEST_ASSERT(pager.is_resident(c));
+    // Early generated scratchpad chunks (5..8) were evicted instead of prompt chunks.
+    TEST_ASSERT(!pager.is_resident(5));
+    TEST_ASSERT(!pager.is_resident(8));
+
+    // Reset clears decode_start_pos_.
+    pager.reset();
+    TEST_ASSERT(pager.decode_start() == -1);
+}
+
+#ifdef LUCE_HAVE_KVFLASH_FUSED_MASS
+// Verify K2 GPU archive overflow streaming, physical-block quarantine, and
+// K2-only sparse snapshot restore + batched GPU flat-Q8 -> K2 score parity.
+TEST_CASE(KvSlotResidencyFixture, test_k2_overflow_safety_and_snapshot_restore_rehydration) {
+    ggml_backend_t be = ggml_backend_cuda_init(0);
+    if (!be) SKIP("no CUDA/HIP device");
+
+    const int L = 1, HK = 2, Hq = 8, D = 64, ct = 64, bs = 16;
+    const int total_phys_blocks = 128;  // 2,048 tokens across pool
+    PagedKvPool pool((uint32_t)total_phys_blocks, /*max_sequences=*/2, (uint32_t)bs);
+    SeqSlotManager sm(pool, /*max_ctx=*/4096);
+    sm.set_max_resident_tokens(512);    // 8 chunks resident cap
+
+    ggml_init_params ip{ggml_tensor_overhead() * 16, nullptr, true};
+    ggml_context * ctx = ggml_init(ip);
+    ggml_tensor * tk = ggml_new_tensor_3d(ctx, GGML_TYPE_Q8_0, D, (int64_t)total_phys_blocks * bs, HK);
+    ggml_tensor * tv = ggml_new_tensor_3d(ctx, GGML_TYPE_Q8_0, D, (int64_t)total_phys_blocks * bs, HK);
+    ggml_backend_buffer_t buf = ggml_backend_alloc_ctx_tensors(ctx, be);
+    TEST_ASSERT(buf != nullptr);
+
+    // Fill K/V tensors with deterministic Q8_0 data.
+    std::vector<uint8_t> init_kv(ggml_nbytes(tk), 0);
+    for (size_t i = 0; i < init_kv.size(); i += 34) {
+        const uint16_t d_h = kvflash_fp32_to_fp16(0.02f);
+        std::memcpy(&init_kv[i], &d_h, 2);
+        for (int j = 0; j < 32 && i + 2 + j < init_kv.size(); ++j) {
+            init_kv[i + 2 + j] = (uint8_t)(int8_t)((int)((i + j) % 127) - 63);
+        }
+    }
+    ggml_backend_tensor_set(tk, init_kv.data(), 0, init_kv.size());
+    ggml_backend_tensor_set(tv, init_kv.data(), 0, init_kv.size());
+
+    const size_t blk_bytes = (size_t)bs * ggml_row_size(GGML_TYPE_Q8_0, D);
+    std::vector<PagedKvTensor> planes;
+    for (int h = 0; h < HK; ++h) {
+        planes.push_back({tk, (size_t)h * tk->nb[2], blk_bytes});
+    }
+    for (int h = 0; h < HK; ++h) {
+        planes.push_back({tv, (size_t)h * tv->nb[2], blk_bytes});
+    }
+
+    // Tight K2 device budget: fits only 3 archive slots + 1 dedicated overflow slot.
+    const size_t k2_cb = kvflash_k2_chunk_bytes(L, HK, ct, D);
+    KvSlotResidency::Config cfg;
+    cfg.per_slot_tokens = 512;       // 8 chunks
+    cfg.chunk_tokens = ct;
+    cfg.preamble_reserve_tokens = 64;
+    cfg.recall_chunks = 2;
+    cfg.tail_window_chunks = 2;
+    cfg.max_k2_device_bytes = 4 * k2_cb + 512;
+
+    KvSlotResidency res(pool, be, planes, cfg);
+    res.configure_k2(L, HK, D);
+    TEST_ASSERT(res.k2_ws_healthy());
+
+    // Prefill 14 chunks (896 tokens) -> forces 6 evictions: 3 get K2 slots, 3 overflow to host.
+    std::vector<int32_t> prompt(896, 11);
+    auto ar = sm.admit(1, prompt, SamplerCfg{});
+    TEST_ASSERT(ar.status == SeqEngine::AdmitResult::Status::admitted);
+    const int s0 = ar.slot;
+    res.init_slot(s0, sm.slot(s0).handle, /*preamble_tokens=*/64);
+    std::string err;
+    for (int pos = 0; pos < 896; pos += 64) {
+        TEST_ASSERT(res.ensure_capacity(s0, pos, 64, err));
+        TEST_ASSERT(sm.append_prefill(s0, 64).ok);
+        res.on_tokens_written(s0, pos, pos + 64);
+    }
+    TEST_ASSERT(res.k2_slots_used() == 3);
+    TEST_ASSERT(res.k2_device_bytes_allocated() >= 4 * k2_cb);
+
+    // Score all 14 chunks on GPU (forces overflow streaming of the 3 unbacked evicted chunks).
+    std::vector<float> q((size_t)L * Hq * D, 0.5f);
+    std::vector<float> scores;
+    TEST_ASSERT(res.score_exact_mass_gpu(s0, 14, L, Hq, HK, D, {q.data()}, scores, nullptr, &err));
+    TEST_ASSERT(scores.size() == 14);
+    TEST_ASSERT(res.k2_slots_used() == 3);
+    res.clear(s0);
+    sm.retire(s0);
+    TEST_ASSERT(res.k2_slots_used() == 0);
+    res.detach_tensors();
+
+    // Physical-block quarantine: pin_physical_blocks must succeed even when an
+    // earlier logical block is evicted and the final block is partial, and must
+    // keep those pages out of the free pool across retire() until unpinned.
+    {
+        PagedKvPool qpool(/*physical_block_count=*/8, /*max_sequences=*/2, /*block_size=*/16);
+        PagedKvSequenceHandle h{};
+        TEST_ASSERT(qpool.acquire(101, h) == PagedKvStatus::Ok);
+        auto app = qpool.append(h, 16 * 3 + 5);  // 3 full blocks + 1 partial block
+        TEST_ASSERT(app.status == PagedKvStatus::Ok);
+        TEST_ASSERT(qpool.evict_logical_blocks(h, 0, 1) == PagedKvStatus::Ok);
+        PagedKvSequenceSnapshot seq_snap;
+        TEST_ASSERT(qpool.sequence(h, seq_snap) == PagedKvStatus::Ok);
+        TEST_ASSERT(seq_snap.block_table[0] == PagedKvPool::kEvictedBlock);
+        const std::vector<uint32_t> phys = {seq_snap.block_table[1], seq_snap.block_table[2]};
+        std::vector<uint32_t> dummy;
+        TEST_ASSERT(qpool.pin_prefix_blocks(h, 3, dummy) == PagedKvStatus::InvalidArgument);
+        TEST_ASSERT(qpool.pin_physical_blocks(phys) == PagedKvStatus::Ok);
+        TEST_ASSERT(qpool.release(h) == PagedKvStatus::Ok);
+        TEST_ASSERT(qpool.free_block_count() == 6);
+        TEST_ASSERT(qpool.unpin_prefix_blocks(phys) == PagedKvStatus::Ok);
+        TEST_ASSERT(qpool.free_block_count() == 8);
+    }
+
+    // Sparse snapshot restore + batched GPU flat-Q8 -> K2 cold-miss rehydration:
+    // scores after restore must match pre-capture GPU-evicted TR64 chunk scores.
+    {
+        PagedKvPool k2pool(/*physical_block_count=*/64, /*max_sequences=*/2, /*block_size=*/16);
+        SeqSlotManager k2sm(k2pool, /*max_ctx=*/2048);
+        k2sm.set_max_resident_tokens(512);
+        KvSlotResidency::Config k2cfg;
+        k2cfg.per_slot_tokens = 512;
+        k2cfg.chunk_tokens = 64;
+        k2cfg.tail_window_chunks = 2;
+        k2cfg.preamble_reserve_tokens = 64;
+        k2cfg.max_k2_device_bytes = 64ULL << 20;
+        KvSlotResidency k2res(k2pool, be, planes, k2cfg);
+        k2res.configure_k2(L, HK, D);
+
+        std::vector<int32_t> p(896, 5);
+        std::vector<int32_t> next_prompt(960, 5);
+        auto a0 = k2sm.admit(10, p, SamplerCfg{});
+        TEST_ASSERT(a0.status == SeqEngine::AdmitResult::Status::admitted);
+        const int sl0 = a0.slot;
+        k2res.init_slot(sl0, k2sm.slot(sl0).handle, 64);
+        int cur = 0;
+        while (cur < 896) {
+            const int step = std::min(64, 896 - cur);
+            TEST_ASSERT(k2res.ensure_capacity(sl0, cur, step, err));
+            TEST_ASSERT(k2sm.append_prefill(sl0, step).ok);
+            k2res.on_tokens_written(sl0, cur, cur + step);
+            cur += step;
+        }
+        TEST_ASSERT(k2res.k2_slots_used() > 0);
+        std::vector<float> scores_before;
+        TEST_ASSERT(k2res.score_exact_mass_gpu(sl0, 14, L, Hq, HK, D, {q.data()}, scores_before, nullptr, &err));
+        TEST_ASSERT(scores_before.size() == 14);
+
+        KvSlotResidency::Snapshot k2snap;
+        TEST_ASSERT(k2res.capture_snapshot(sl0, 896, k2snap, err));
+        k2res.clear(sl0);
+        k2sm.retire(sl0);
+        TEST_ASSERT(k2res.k2_slots_used() == 0);
+
+        std::vector<uint8_t> bm, cm;
+        k2res.build_restore_resident_mask(k2snap, 64, bm, cm);
+        auto a1 = k2sm.admit(11, next_prompt, SamplerCfg{});
+        TEST_ASSERT(a1.status == SeqEngine::AdmitResult::Status::admitted);
+        const int sl1 = a1.slot;
+        std::vector<uint32_t> bt;
+        TEST_ASSERT(k2sm.seed_evicted_prefix(sl1, 896, bm, bt));
+        TEST_ASSERT(k2res.restore_snapshot(sl1, k2sm.slot(sl1).handle, k2snap, 64, cm, bt, err));
+        TEST_ASSERT(k2res.k2_slots_used() == 0);
+
+        std::vector<float> scores_after;
+        TEST_ASSERT(k2res.score_exact_mass_gpu(sl1, 14, L, Hq, HK, D, {q.data()}, scores_after, nullptr, &err));
+        TEST_ASSERT(scores_after.size() == 14);
+        TEST_ASSERT(k2res.k2_slots_used() > 0);
+        for (int c = 0; c < 14; ++c) {
+            TEST_ASSERT(std::fabs(scores_before[(size_t)c] - scores_after[(size_t)c]) <= 1e-5f);
+        }
+        k2res.clear(sl1);
+        k2sm.retire(sl1);
+        k2res.detach_tensors();
+    }
+
+    ggml_backend_buffer_free(buf);
+    ggml_free(ctx);
+    ggml_backend_free(be);
+}
+#endif

@@ -233,6 +233,12 @@ public:
                                     uint32_t full_block_count,
                                     std::vector<uint32_t> & out_blocks);
 
+    // Pin specific already-allocated physical blocks (e.g. quarantine source
+    // pages when a GPU stream fails to drain). All-or-nothing: every block
+    // must currently hold at least one sequence or pin reference. Release via
+    // `unpin_prefix_blocks()`.
+    PagedKvStatus pin_physical_blocks(const std::vector<uint32_t> & blocks);
+
     // Release one pin reference from each physical block in `blocks`, returning
     // any block whose total refcount reaches zero to the free list.
     PagedKvStatus unpin_prefix_blocks(const std::vector<uint32_t> & blocks);

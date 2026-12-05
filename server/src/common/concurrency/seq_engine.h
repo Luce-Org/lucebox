@@ -71,6 +71,10 @@ struct PrefillCandidate {
 struct PrefillSlice {
     int slot = -1;
     int max_tokens = 0;
+    // Maximum generated tokens the engine may buffer/commit internally (e.g.
+    // TF-Rewind preamble) before handing back to the scheduler without risking
+    // a ThinkingBudget substitution or grammar divergence. -1 = unbounded.
+    int max_tr_gen_tokens = -1;
 };
 
 struct StepPlanLimits {

@@ -31,15 +31,15 @@ public:
         int    recall_chunks           = 64;
         int    tail_window_chunks      = 4;
         size_t max_host_bytes          = 0;            // 0 = unlimited
-        size_t max_k2_device_bytes     = 512ULL << 20; // Upgrade A1: capped 2-bit GPU K-archive (0 = off)
+        size_t max_k2_device_bytes     = 512ULL << 20; // Upgrade A1: capped GPU K2 archive for TR64 scoring (0 = off)
     };
 
     struct Stats {
-        uint64_t evictions     = 0;
-        uint64_t d2h_skipped   = 0;
-        uint64_t recalls       = 0;
-        uint64_t h2d_skipped   = 0;
-        uint64_t shared_reused = 0;
+        uint64_t evictions      = 0;
+        uint64_t d2h_skipped    = 0;
+        uint64_t recalls        = 0;
+        uint64_t h2d_skipped    = 0;
+        uint64_t shared_reused  = 0;
     };
 
     // CoW chunk archive for KVFlash-backed prefix cache checkpoints > per_slot_tokens.
@@ -59,7 +59,6 @@ public:
             for (const auto & p : chunks) if (p) n += p->size();
             return n;
         }
-        size_t delta_bytes = 0;  // newly D2H'd bytes not shared with prior checkpoints
     };
 
     KvSlotResidency(PagedKvPool & pool, ggml_backend_t backend,
@@ -86,7 +85,12 @@ public:
     bool would_evict(int slot, int cur_pos, int add_tokens) const;
 
     bool ensure_capacity(int slot, int cur_pos, int add_tokens,
-                         std::string & error);
+                         std::string & error, int decode_start_pos = -1);
+
+    // Optional K2 geometry hint for TF-Rewind GPU scoring. Lazily allocates
+    // the device K2 archive on the first eviction (zero VRAM if unused).
+    void configure_k2(int n_layers, int n_kv_heads, int head_dim);
+    bool k2_ws_healthy() const { return !k2_ws_poisoned_; }
 
     bool apply_recall(int slot, int r_pos, int prompt_end,
                       const std::vector<float> & chunk_scores,
@@ -102,7 +106,7 @@ public:
                               std::vector<float> & out_top_scores,
                               KvFlashFusedTiming * tm = nullptr,
                               std::string * error = nullptr);
-    size_t k2_device_bytes_allocated() const { return k2_alloc_bytes_; }
+    size_t k2_device_bytes_allocated() const;
     int    k2_slots_used() const { return k2_cap_slots_ - (int)k2_free_slots_.size(); }
 
     bool build_active_block_table(int slot, int cur_pos,
@@ -155,21 +159,25 @@ private:
         int pinned_chunks = 0;
         int resident_chunks = 0;
         uint64_t epoch = 0;
-        uint64_t clock = 0;
         std::vector<Chunk> chunks;
         Stats stats;
     };
 
-    bool evict_chunks(SlotState & st, const std::vector<int> & chunk_indices,
+    bool evict_chunks(int slot, SlotState & st, const std::vector<int> & chunk_indices,
                       const std::vector<uint32_t> & block_table,
                       std::string & error);
     bool restore_chunks(SlotState & st, const std::vector<int> & chunk_indices,
                         std::string & error);
     std::shared_ptr<std::vector<uint8_t>> alloc_host_chunk(size_t bytes);
     bool ensure_k2_ready(int n_layers, int n_kv_heads, int head_dim);
+    int32_t alloc_k2_slot(int owner_slot);
+    bool upload_host_chunk_to_device(int slot, Chunk & ch, size_t total_blks,
+                                     size_t q8_k_bytes,
+                                     std::vector<KvFlashK2Block> & tmp_k2,
+                                     bool * io_error = nullptr);
     void free_k2_device();
-    void release_chunk_k2(Chunk & ch);
-    void release_slot_k2(SlotState & st);
+    bool release_chunk_k2(Chunk & ch);
+    bool release_slot_k2(SlotState & st);
 
     PagedKvPool & pool_;
     ggml_backend_t backend_ = nullptr;
@@ -179,19 +187,26 @@ private:
     int budget_chunks_ = 0;
     int pin_reserve_chunks_ = 0;
     size_t chunk_bytes_ = 0;
-    // Upgrade A1: capped GPU 2-bit K-archive shared across all live slots.
+    uint64_t global_clock_ = 0;
+    // Upgrade A1: capped GPU 2-bit K2 archive shared across all live slots.
     KvFlashFusedWs * k2_ws_ = nullptr;
     void * k2_dev_ = nullptr;
     size_t k2_alloc_bytes_ = 0;
     size_t k2_chunk_bytes_ = 0;
     int k2_cap_slots_ = 0;
+    int32_t k2_overflow_slot_ = -1;       // dedicated TF-Rewind scratch slot
     int k2_layers_ = 0;
     int k2_kv_heads_ = 0;
     int k2_head_dim_ = 0;
+    int k2_cfg_layers_ = 0;
+    int k2_cfg_kv_heads_ = 0;
+    int k2_cfg_head_dim_ = 0;
     size_t k2_pool_nb2_ = 0;
     std::vector<const uint8_t *> k2_pool_ptrs_;
     std::vector<int32_t> k2_free_slots_;
     bool k2_init_failed_ = false;
+    bool k2_ws_poisoned_ = false;  // set if K2 GPU quant/scoring stream drain fails
+    std::vector<std::vector<uint32_t>> quarantined_pool_pins_;  // pages pinned after failed stream drain
     // Exact physical host bytes across all live slots AND CoW snapshots:
     // custom deleter decrements when the final shared_ptr owner drops it.
     std::shared_ptr<std::atomic<size_t>> live_host_bytes_ =

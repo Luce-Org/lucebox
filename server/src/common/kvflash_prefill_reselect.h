@@ -274,4 +274,18 @@ inline KvFlashRecallPlan kvflash_recall_plan(const std::vector<float> & scores, 
     return r;
 }
 
+// Shared Tier-0 decode scratchpad cap (serial KvFlashPager + concurrent KvSlotResidency):
+// When a long <think> / decode trace grows past half the resident pool, cap sealed
+// current-turn generated chunks (c >= decode_start_chunk) so prompt/tool observations
+// are not wiped from exact attention by the current turn's own scratchpad.
+inline int kvflash_decode_start_chunk(int decode_start_pos, int chunk_tokens) {
+    return (decode_start_pos > 0 && chunk_tokens > 0)
+        ? (decode_start_pos + chunk_tokens - 1) / chunk_tokens
+        : -1;
+}
+inline int kvflash_decode_scratchpad_cap(
+        int budget_chunks, int tail_window_chunks, int new_chunks_needed) {
+    return std::max(0, budget_chunks / 2 - tail_window_chunks - new_chunks_needed);
+}
+
 }  // namespace luce::common

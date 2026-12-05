@@ -506,22 +506,36 @@ void HttpServer::scheduler_loop(SeqEngine & engine) {
         // state, eliminating 100s+ re-prefills on the next turn while keeping
         // s.keep_prefix_slot (the prompt checkpoint) as fallback.
         if (!s.error && !s.client_disconnected && !s.capture_orphan &&
+            !s.degenerate_close && (!s.emitter || !s.emitter->stop_hit()) &&
             kv_cache_.plans(req.images != nullptr)) {
             constexpr size_t kMinPostDecodeTokens = 256;
             std::vector<int32_t> full_tokens;
+            const size_t prompt_len = req.prompt_tokens.size();
             if (engine.slot_committed_history(idx, full_tokens) &&
-                full_tokens.size() >= req.prompt_tokens.size() + kMinPostDecodeTokens &&
+                full_tokens.size() >= prompt_len + kMinPostDecodeTokens &&
                 std::equal(req.prompt_tokens.begin(), req.prompt_tokens.end(),
                            full_tokens.begin())) {
-                auto post = kv_cache_.plan_post_decode_capture(
-                    full_tokens, (int)req.prompt_tokens.size(), s.keep_prefix_slot);
-                if (post.active()) {
-                    const PrefixStoreEvent ev =
-                        engine.capture_slot_prefix(idx, post.ticket());
-                    kv_cache_.captured(
-                        post, ev, full_tokens, req.disk_cache_policy.mode,
-                        [&]() { return session_replay_blob(req, s.emitter.get()); },
-                        /*trim=*/false);
+                const size_t gen_n = full_tokens.size() - prompt_len;
+                // Require the engine's committed generated suffix to match the
+                // scheduler's retained gen_tokens (allowing at most the final
+                // pending AR token not yet fed back). Rejects DFlash overshoot
+                // past EOS/cap/repeat-guard and any mid-burst substitution.
+                const bool suffix_ok =
+                    gen_n <= s.gen_tokens.size() &&
+                    (gen_n == s.gen_tokens.size() || gen_n + 1 == s.gen_tokens.size()) &&
+                    std::equal(full_tokens.begin() + static_cast<ptrdiff_t>(prompt_len),
+                               full_tokens.end(), s.gen_tokens.begin());
+                if (suffix_ok) {
+                    auto post = kv_cache_.plan_post_decode_capture(
+                        full_tokens, (int)prompt_len, s.keep_prefix_slot);
+                    if (post.active()) {
+                        const PrefixStoreEvent ev =
+                            engine.capture_slot_prefix(idx, post.ticket());
+                        kv_cache_.captured(
+                            post, ev, full_tokens, req.disk_cache_policy.mode,
+                            [&]() { return session_replay_blob(req, s.emitter.get()); },
+                            /*trim=*/false);
+                    }
                 }
             }
         }
@@ -1548,6 +1562,20 @@ void HttpServer::scheduler_loop(SeqEngine & engine) {
                 plan_prefill_slices_into(
                     prefill_candidates, effective_limits, step_plan.prefills,
                     rr_start);
+                for (PrefillSlice & slice : step_plan.prefills) {
+                    const SchedSlot & ps = slots[(size_t)slice.slot];
+                    if (!ps.job) continue;
+                    // Bound any engine-internal generation buffer (e.g. TF-Rewind)
+                    // strictly below the earliest ThinkingBudget forced-close token
+                    // (and disable buffering under active grammar constraints) so
+                    // committed KV always matches emitted tokens 1-to-1.
+                    if (ps.job->req.sampler.constraint) {
+                        slice.max_tr_gen_tokens = 0;
+                    } else if (!ps.budget.settled()) {
+                        slice.max_tr_gen_tokens =
+                            ps.budget.remaining_before_forced_close();
+                    }
+                }
             }
             long_prompt_in_step = std::any_of(step_plan.prefills.begin(), step_plan.prefills.end(),
                 [&](const PrefillSlice & slice) {
@@ -1842,6 +1870,15 @@ void HttpServer::scheduler_loop(SeqEngine & engine) {
                 for (int32_t tok : out.committed_tokens) {
                     if (s.finished) break;
                     advance_slot(s, tok);
+                    if (!s.gen_tokens.empty() && s.gen_tokens.back() != tok) {
+                        // Fail-closed defense: committed engine KV holds `tok`, so never
+                        // ignore or continue past an unexpected budget substitution.
+                        s.error = to_response_error(
+                            {GenerateErrorCode::DecodeFailed,
+                             "prefill committed token diverged from budget substitution"});
+                        s.finished = true;
+                        break;
+                    }
                 }
                 if (!s.finished) {
                     advance_slot(s, out.token);

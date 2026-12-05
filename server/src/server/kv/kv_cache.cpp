@@ -680,7 +680,8 @@ PrefixCaptureTxn KvCache::plan_post_decode_capture(
         keep_slot,
         [&engine](int target_cut) { return engine.estimate_bytes(target_cut); },
         /*reachable_from=*/0, /*restore_point_spacing=*/0,
-        /*learned_cut=*/false, keep_slot, &bounds);
+        /*learned_cut=*/false, keep_slot, &bounds,
+        /*credit_superseded=*/false);
     if (!capture.active() || capture.slot() == keep_slot ||
         capture.target_cut() != target) {
         capture.cancel();
@@ -743,6 +744,7 @@ void KvCache::captured(PrefixCaptureTxn & capture, const PrefixStoreEvent & even
     if (resolution == Resolution::saved) {
         // The slot holds the new checkpoint now; its entry starts with no
         // disk key, aux or agent-turn mark.
+        index_.set_dense_kv(captured_slot, !event.sparse);
         if (concurrent_disk_ && mode == DiskPrefixCacheMode::Full) {
             index_.set_disk_key(captured_slot, event.ticket.checkpoint.tokens);
             index_.set_aux(captured_slot, aux ? aux() : std::string());

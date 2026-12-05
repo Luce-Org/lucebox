@@ -321,8 +321,8 @@ See the [current six-expert Strix Halo profile](https://www.lucebox.com/blog/dee
 | `--cache-type-k <type>` | model and backend default | K-cache type: `f16`, `bf16`, `q4_0`, `q4_1`, `q5_0`, `q5_1`, `q8_0`, or `tq3_0`. |
 | `--cache-type-v <type>` | model and backend default | V-cache type using the same choices. |
 | `--kvflash <tokens\|auto>` | off | Enable bounded KV residency. |
-| `--kvflash-policy drafter\|lru\|qk` | `drafter` | Choose the KVFlash residency policy. |
-| `--kvflash-tau <N>` | `64` | Drafter-policy reselect interval. |
+| `--kvflash-policy drafter\|lru` | `drafter` | Choose the KVFlash residency policy (`drafter` enables mode 5 PFlash v3 recall on `qwen35`; `lru` disables recall). |
+| `--kvflash-tau <N>` | `64` | Drafter-policy decode reselect interval (used by non-qwen35 models and qwen35 layer-split). |
 | `--prefix-cache-slots <N>` | `32` | In-memory prefix-cache slots; `0` disables. |
 | `--prefix-cache-max-mib <auto\|MiB>` | `auto` | Resident RAM limit for single-sequence prefix snapshots (Qwen and DeepSeek4); `auto` keeps room for three snapshots at `--max-ctx`, at most a quarter of available memory; `0` is unlimited. See [docs/PREFIX_CACHE.md](docs/PREFIX_CACHE.md#configuration). |
 | `--concurrent-prefix-cache-max-mib <MiB>` | auto | Resident RAM limit for copied concurrent paged prefix checkpoints. `auto` sizes it when the scheduler starts: 2 x `--max-concurrency` + 1 checkpoints at `--max-ctx`, at least 4096 MiB (the former default); above that, at most 1/4 of available memory. `0` is unlimited. |

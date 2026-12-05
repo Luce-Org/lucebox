@@ -487,7 +487,7 @@ int main(int argc, char ** argv) {
     if (arg_flag(argc, argv, "--qkbench")) {
         const int  L    = arg_int(argc, argv, "--qk-L", 65536);
         const int  pool = arg_int(argc, argv, "--qk-pool", 4096);
-        const char * arm = arg_str(argc, argv, "--qk-arm", "qk");   // lru|drafter|qk
+        const char * arm = arg_str(argc, argv, "--qk-arm", "drafter");   // lru|drafter
         const char * tok_path = arg_str(argc, argv, "--qk-tokens",
 #ifdef QKBENCH_FILLER_PATH
             QKBENCH_FILLER_PATH);
@@ -495,7 +495,13 @@ int main(int argc, char ** argv) {
             "/tmp/lsa-msa-64k/goldgate_xl.turn10.65536.tokens.i32");
 #endif
         const bool is_drafter = std::strcmp(arm, "drafter") == 0;
-        const bool is_qk      = std::strcmp(arm, "qk") == 0;
+        const bool is_lru     = std::strcmp(arm, "lru") == 0;
+        if (!is_drafter && !is_lru) {
+            std::fprintf(stderr,
+                "--qk-arm expects 'drafter' or 'lru' (standalone 'qk' is retired), got '%s'\n",
+                arm);
+            return 1;
+        }
 
         DrafterContext dctx;
         KvFlashDrafterScorer dscorer(&dctx);
@@ -595,7 +601,6 @@ int main(int argc, char ** argv) {
             if (is_drafter) {
                 ok = dscorer.score_chunks(hist, pc.chunk_tokens, scores);
             }
-            (void)is_qk;
             if (ok) {   // lru arm: intentional no-op (ok stays false)
                 pager.score_hook = [&scores](int c) {
                     return c < (int)scores.size() ? scores[c] : 1e30f;

@@ -205,7 +205,8 @@ public:
         // The snapshot whose rows a state-only restore source takes
         // (kv_source_slot): never a victim either.
         int restore_kv_slot = -1,
-        const std::vector<int> * precomputed_boundaries = nullptr);
+        const std::vector<int> * precomputed_boundaries = nullptr,
+        bool credit_superseded = true);
 
     // Commit an already-materialized snapshot without a reservation. Used by
     // cache import/bootstrap paths and tests.
@@ -298,6 +299,9 @@ public:
     // prefix: the next request continues it the same way.
     void mark_agent_turn(int slot);
     bool agent_turn(int slot) const;
+    // Record whether `slot` holds dense attention rows (false for sparse KVFlash
+    // chunk archives, which cannot act as dense KV sources for state-only backups).
+    void set_dense_kv(int slot, bool dense);
 
     // ── Shared prefixes ─────────────────────────────────────────────
     // The protect kind: a request's system/tools head or its shared-prefix
@@ -416,6 +420,9 @@ private:
         bool                 edit_backup = false;
         // Its payload holds no attention rows (mark_state_only).
         bool                 state_only = false;
+        // True when the entry holds dense attention rows that can supply a
+        // state-only backup (false for sparse KVFlash chunk archives).
+        bool                 dense_kv = true;
         // See set_disk_key, set_aux and mark_agent_turn.
         int                  disk_key_len = 0;
         std::string          aux;

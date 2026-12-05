@@ -337,8 +337,8 @@ static void print_usage(const char * prog) {
         "                         Default: per model family (laguna q8_0, else q4_0)\n"
 #endif
         "  --kvflash <tokens|auto>       Enable bounded KV residency\n"
-        "  --kvflash-policy <policy>     drafter, lru, or qk (default: qk on qwen35 with --kvflash, else drafter)\n"
-        "  --kvflash-tau <N>             Drafter-policy reselect interval (default: 64)\n"
+        "  --kvflash-policy <policy>     drafter or lru (default: drafter; mode 5 PFlash v3 on qwen35)\n"
+        "  --kvflash-tau <N>             Non-qwen35 drafter-policy decode reselect interval (default: 64)\n"
         "\n"
         "PFlash (speculative prefill compression):\n"
         "  --pflash on|off|auto        Compress prompts from --prefill-threshold\n"
@@ -1035,10 +1035,10 @@ static int parse_model_options(int argc, char ** argv, ModelOptions & model,
             model.kvflash_pool = argv[i];
         } else if (std::strcmp(argv[i], "--kvflash-policy") == 0 && i + 1 < argc) {
             ++i;
-            if (std::strcmp(argv[i], "drafter") != 0 && std::strcmp(argv[i], "lru") != 0 &&
-                std::strcmp(argv[i], "qk") != 0) {
-                std::fprintf(stderr, "--kvflash-policy expects 'drafter', 'lru', or 'qk', got '%s'\n",
-                             argv[i]);
+            if (std::strcmp(argv[i], "drafter") != 0 && std::strcmp(argv[i], "lru") != 0) {
+                std::fprintf(stderr,
+                    "--kvflash-policy expects 'drafter' or 'lru' (standalone 'qk' is retired), got '%s'\n",
+                    argv[i]);
                 return 1;
             }
             model.kvflash_policy = argv[i];
@@ -1667,22 +1667,33 @@ static int load_model(ModelOptions & model, LoadedModel & loaded, bool multi_mod
     }
     if (!model.adaptive_experts_tau.empty())
         set_environment_variable("LUCE_ADAPTIVE_K_TAU", model.adaptive_experts_tau.c_str(), false);
-    // The shipped KVFlash recall settings come first, so an explicit
-    // --kvflash-policy below still replaces the policy default.
+    // Apply shipped KVFlash recall defaults first, then CLI overrides, and
+    // render the startup banner from the final resolved configuration.
     if (!model.kvflash_pool.empty()) {
         const std::string arch = inspect_gguf_model_info(model.bargs.model_path.c_str()).arch;
-        std::fprintf(stderr, "[kvflash] %s\n", luce::server::kvflash_recall_banner(arch, [](const char * k) {
+        const bool preselect_from_env = [] {
+            const char * v = std::getenv("LUCE_KVFLASH_PREFILL_RESELECT");
+            return v != nullptr && *v != '\0';
+        }();
+        apply_env_defaults("KVFlash recall", luce::server::kvflash_recall_env(arch));
+        set_environment_variable("LUCE_KVFLASH", model.kvflash_pool.c_str(), true);
+        if (!model.kvflash_policy.empty())
+            set_environment_variable("LUCE_KVFLASH_POLICY", model.kvflash_policy.c_str(), true);
+        if (!model.kvflash_tau.empty())
+            set_environment_variable("LUCE_KVFLASH_TAU", model.kvflash_tau.c_str(), true);
+        std::fprintf(stderr, "[kvflash] %s\n", luce::server::kvflash_recall_banner(arch, [&](const char * k) {
+            if (!preselect_from_env && std::strcmp(k, "LUCE_KVFLASH_PREFILL_RESELECT") == 0) {
+                return std::string();
+            }
             const char * v = std::getenv(k);
             return std::string(v ? v : "");
-        }).c_str());
-        apply_env_defaults("KVFlash recall", luce::server::kvflash_recall_env(arch));
+        }, /*concurrent=*/model.bargs.max_concurrency > 1).c_str());
+    } else {
+        if (!model.kvflash_policy.empty())
+            set_environment_variable("LUCE_KVFLASH_POLICY", model.kvflash_policy.c_str(), true);
+        if (!model.kvflash_tau.empty())
+            set_environment_variable("LUCE_KVFLASH_TAU", model.kvflash_tau.c_str(), true);
     }
-    if (!model.kvflash_pool.empty())
-        set_environment_variable("LUCE_KVFLASH", model.kvflash_pool.c_str(), true);
-    if (!model.kvflash_policy.empty())
-        set_environment_variable("LUCE_KVFLASH_POLICY", model.kvflash_policy.c_str(), true);
-    if (!model.kvflash_tau.empty())
-        set_environment_variable("LUCE_KVFLASH_TAU", model.kvflash_tau.c_str(), true);
     // /props.kvflash reads the variables the backend reads, once the flags above have set them.
     if (const char * pool = std::getenv("LUCE_KVFLASH"); pool && *pool) {
         const auto env = [](const char * k) { const char * v = std::getenv(k); return std::string(v ? v : ""); };

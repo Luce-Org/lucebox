@@ -852,6 +852,7 @@ ModelBackend::Residency Qwen35Backend::residency() const {
         if (!m.cache.host) {
             bytes = m.cache.kv_bytes + m.cache.recurrent_bytes + m.cache.draft_feature_bytes + m.cache.other_bytes;
         }
+        if (seq_engine_) bytes += seq_engine_->kvflash_k2_device_bytes();
         if (!target_parked_) {
             bytes += size(w_.buf);
             if (vision_) bytes += vision_->weight_bytes();
@@ -1406,6 +1407,7 @@ int Qwen35Backend::kvflash_live_restore(const std::vector<int32_t> & prompt) {
 
     // No clear-then-restore here: the pool rows below C are the session.
     kvflash_pager_.truncate(C);
+    kvflash_pager_.set_decode_start(-1);
     kvflash_apply_preamble_pin(&prompt, false);
     if (!restore_target_cache(state_ladder_[C].snap, cache_, /*skip_kv=*/true)) {
         std::fprintf(stderr, "[kvflash] live restore: state restore @%d failed; cold prefill\n", C);
@@ -2761,6 +2763,7 @@ int Qwen35Backend::do_prefill(const std::vector<int32_t> & tokens,
                                const Qwen35ImageRows * images,
                                const std::vector<int> & restore_points,
                                const std::vector<int32_t> * full_prompt) {
+    if (kvflash_active()) kvflash_pager_.set_decode_start(-1);
     if (images && kv_offset != 0) {
         std::fprintf(stderr, "prefill: an image prompt must start at position 0\n");
         return -1;
@@ -3483,6 +3486,9 @@ bool Qwen35Backend::do_ar_decode(int committed, ThinkingBudget & budget,
                                   bool * forced_close_out,
                                   bool * degenerate_close_out) {
     const size_t out_tokens_at_entry = out_tokens.size();
+    if (kvflash_active() && out_tokens_at_entry == 0) {
+        kvflash_pager_.set_decode_start(committed);
+    }
     auto apply_budget = [&](int32_t & tok) {
         const int remaining = budget.remaining();
         const bool was_forced = budget.forced_close();
@@ -3917,6 +3923,11 @@ bool Qwen35Backend::do_spec_decode(int committed, ThinkingBudget & budget,
                                     bool * degenerate_close_out) {
     out_accept_rate = 0.0f;
     out_spec_ran    = false;
+    // Common prompt-to-decode boundary for BOTH serial DFlash speculative
+    // decode and its AR fallback paths (fresh and restored requests).
+    if (kvflash_active() && out_tokens.empty()) {
+        kvflash_pager_.set_decode_start(committed);
+    }
     // The caller's controller owns the seed, every accepted block and AR tail.
     // [TAG_DRAFT_KV] the drafter ring persists across requests but its rows
     // belong to the previous conversation; start every request empty (the

@@ -62,15 +62,34 @@ inline uint16_t kvflash_fp32_to_fp16(float f) {
     uint32_t bits = 0;
     std::memcpy(&bits, &f, sizeof(bits));
     const uint16_t sign = (uint16_t)((bits >> 16) & 0x8000u);
-    const int exp = (int)((bits >> 23) & 0xFFu) - 127;
-    const uint32_t mant = bits & 0x007FFFFFu;
-    if (exp > 15) return (uint16_t)(sign | 0x7BFFu);
-    if (exp < -14) {
-        if (exp < -24) return sign;
-        const uint32_t m = (mant | 0x00800000u) >> (uint32_t)(-14 - exp + 13);
-        return (uint16_t)(sign | (m & 0x03FFu));
+    const uint32_t abs_bits = bits & 0x7FFFFFFFu;
+    if (abs_bits >= 0x7F800000u) {
+        // Inf or NaN
+        if (abs_bits == 0x7F800000u) return (uint16_t)(sign | 0x7C00u);
+        const uint16_t nan_mant = (uint16_t)((bits & 0x007FFFFFu) >> 13);
+        return (uint16_t)(sign | 0x7E00u | (nan_mant ? nan_mant : 1u));
     }
-    return (uint16_t)(sign | ((uint16_t)(exp + 15) << 10) | (uint16_t)((mant + 0x00001000u) >> 13));
+    if (abs_bits >= 0x38800000u) {
+        // Normal fp16 range (exp >= -14): IEEE-754 round-to-nearest-even with
+        // arithmetic addition so mantissa overflow carries cleanly into exponent.
+        const uint32_t lsb = (abs_bits >> 13) & 1u;
+        const uint32_t rounded = (abs_bits - 0x38000000u) + 0x00000FFFu + lsb;
+        const uint32_t h = rounded >> 13;
+        if (h >= 0x7C00u) return (uint16_t)(sign | 0x7C00u);
+        return (uint16_t)(sign | (uint16_t)h);
+    }
+    if (abs_bits < 0x33000000u) {
+        return sign;
+    }
+    // Subnormal fp16 range: exp in [-25, -15], round-to-nearest-even.
+    const int exp = (int)(abs_bits >> 23) - 127;
+    const uint32_t shift = (uint32_t)(-14 - exp) + 13u;
+    const uint32_t sig = (abs_bits & 0x007FFFFFu) | 0x00800000u;
+    const uint32_t halfway = 1u << (shift - 1u);
+    const uint32_t rem = sig & ((1u << shift) - 1u);
+    uint32_t q = sig >> shift;
+    if (rem > halfway || (rem == halfway && (q & 1u))) ++q;
+    return (uint16_t)(sign | (uint16_t)q);
 }
 
 // Quantize one 34-byte Q8_0 block (32 elements) to a 12-byte KvFlashK2Block on host.
@@ -164,6 +183,10 @@ class KvFlashFusedWs;
 KvFlashFusedWs * kvflash_fused_ws_new();
 void kvflash_fused_ws_free(KvFlashFusedWs *);
 size_t kvflash_fused_ws_bytes(const KvFlashFusedWs *);   // device bytes the workspace holds between calls
+bool kvflash_fused_ws_drain_failed(const KvFlashFusedWs *);
+// Retries cudaDeviceSynchronize() if a prior drain failed; returns true once
+// the device is confirmed idle, false if work may still be in flight.
+bool kvflash_fused_ws_try_drain(KvFlashFusedWs *);
 
 // Whether the current device takes its memory from the host's RAM (CUDA's integrated attribute: DGX Spark GB10, Jetson).
 // There an allocation larger than the memory is not refused: the driver takes host pages until the kernel's OOM killer
@@ -184,17 +207,30 @@ struct KvFlashFusedPagedK {
     const void * k2_dev = nullptr;       // device K2 archive base (nullable when all chunks resident)
     // Per sealed chunk c in [0, C):
     //   chunk_k2_slot[c] >= 0 -> read K2 chunk at slot chunk_k2_slot[c] in k2_dev
-    //   chunk_k2_slot[c] <  0 -> read resident Q8_0 from pool via chunk_blocks[c * bpc + (t / block_size)]
-    //                            (if block < 0, chunk is treated as absent: m = -inf, s = 0)
+    //   chunk_k2_slot[c] == -1 -> read resident Q8_0 from pool via chunk_blocks[c * bpc + (t / block_size)]
+    //                             (if block < 0, chunk is treated as absent: m = -inf, s = 0)
+    //   chunk_k2_slot[c] == -2 -> internal skip sentinel (handled via overflow batches below)
     std::vector<int32_t> chunk_k2_slot;  // [C]
     std::vector<int32_t> chunk_blocks;   // [C * (ct / block_size)]
+
+    // Optional overflow streaming when a single slot has more evicted chunks
+    // than k2_dev capacity: each overflow chunk is host-quantized from Q8_0
+    // into `overflow_scratch_slots` (disjoint from chunk_k2_slot >= 0) in
+    // batches, writing directly into the same partials buffer before reduce.
+    void * k2_dev_mut = nullptr;                      // writable alias of k2_dev when overflow is used
+    std::vector<int32_t> overflow_chunks;             // chunk indices in [0, C)
+    std::vector<const uint8_t *> overflow_host_q8;    // [overflow_chunks.size()] Q8_0 K plane bases
+    std::vector<int32_t> overflow_scratch_slots;      // disjoint k2_dev slot indices for streaming
 };
 
 void * kvflash_k2_device_alloc(size_t bytes, std::string * err = nullptr);
 void   kvflash_k2_device_free(void * ptr);
+bool   kvflash_k2_device_zero(void * ptr, size_t bytes, std::string * err = nullptr,
+                              KvFlashFusedWs * ws = nullptr);
 bool   kvflash_k2_upload_chunk(void * k2_dev, size_t slot_offset_bytes,
                                const void * host_k2, size_t bytes,
-                               std::string * err = nullptr);
+                               std::string * err = nullptr,
+                               KvFlashFusedWs * ws = nullptr);
 
 // Quantize `dst_k2_slots.size()` paged Q8_0 chunks directly on GPU into `k2_dev`.
 // `phys_blocks` holds `dst_k2_slots.size() * (ct / block_size)` physical block indices.
@@ -202,7 +238,17 @@ bool kvflash_k2_quantize_paged_q8(
     KvFlashFusedWs * ws, const std::vector<const uint8_t *> & pool_k, size_t pool_nb2,
     int L, int HK, int D, int ct, int block_size,
     const std::vector<int32_t> & phys_blocks, const std::vector<int32_t> & dst_k2_slots,
-    void * k2_dev, std::string * err = nullptr);
+    void * k2_dev, std::string * err = nullptr, bool * out_synced = nullptr);
+
+// Batch-quantize flat host Q8_0 K archives (`host_q8_k[i]` has L*HK*ct*(D/32)*34 bytes,
+// matching `evict_chunks` host layout) into `dst_k2_slots[i]` on GPU using bounded
+// staging inside `ws` (<= 32 chunks / 36 MiB per batch).
+bool kvflash_k2_quantize_flat_q8(
+    KvFlashFusedWs * ws, int L, int HK, int D, int ct,
+    const std::vector<const uint8_t *> & host_q8_k,
+    const std::vector<int32_t> & dst_k2_slots,
+    void * k2_dev, std::string * err = nullptr,
+    bool * out_synced = nullptr);
 
 // Mixed resident paged Q8_0 + evicted K2 device-archive fused chunk-mass scorer.
 // `qsum` (host): [nq][L*Hq][D/32] float per-32-block query sums (from kvflash_quantize_q8_1_with_sum).
