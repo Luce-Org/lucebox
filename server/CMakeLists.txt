@@ -3370,6 +3370,16 @@ if(LUCE_TESTS)
     endif()
     if((LUCE_GPU_BACKEND STREQUAL "cuda" OR
         LUCE_GPU_BACKEND STREQUAL "hip")
+       AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/test/unit/test_ssm_conv_step_tiled.cpp")
+        luce_add_ggml_gpu_executable(
+            test_ssm_conv_step_tiled test/unit/test_ssm_conv_step_tiled.cpp)
+        add_test(NAME ssm_conv_step_tiled COMMAND test_ssm_conv_step_tiled)
+        if(TARGET check)
+            add_dependencies(check test_ssm_conv_step_tiled)
+        endif()
+    endif()
+    if((LUCE_GPU_BACKEND STREQUAL "cuda" OR
+        LUCE_GPU_BACKEND STREQUAL "hip")
        AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/test/unit/test_gdn_replay_log.cpp")
         luce_add_ggml_gpu_executable(
             test_gdn_replay_log
