@@ -30,7 +30,7 @@ Untagged variables are operational tuning knobs.
 | `LUCE_HOST` | Server bind host. |
 | `LUCE_PORT` | Server bind port. |
 | `LUCE_BIN` | 🧪 **test/bench** Path to `test_dflash` for the bench scripts. |
-| `LUCE_SERVER_BIN` | Path to `luce_server` (container entrypoint, harness). |
+| `LUCE_SERVER_BIN` | Path to `luce_server` (container entrypoint). |
 | `LUCE_BIN_AR` | Alternate/AR binary path for benchmarks. |
 | `LUCE_DIR` | Base working directory. |
 | `LUCE_SHARE_DIR` | Static/share asset directory served by the HTTP server. |

@@ -1,8 +1,8 @@
 """Shared math-scoring helpers for answer equivalence.
 
 Canonical home for ``_extract_boxed``, ``_normalize_math``, and
-``_math_equiv``.  Every harness script that scores MATH / GSM8K
-answers should import from here rather than maintaining a local copy.
+``_math_equiv``.  Benchmark scripts that score MATH / GSM8K answers
+import from here rather than maintaining a local copy.
 """
 
 from __future__ import annotations

@@ -10,7 +10,6 @@ on:
     branches: [main]
     paths:
       - 'server/**'
-      - 'harness/**'
       - 'optimizations/**'
       - 'share/model_cards/**'
       - 'pyproject.toml'

@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import unittest
 
-from harness.math_scoring import _extract_boxed, _math_equiv, _normalize_math
+from server.scripts.math_scoring import _extract_boxed, _math_equiv, _normalize_math
 
 
 class MathEquivTests(unittest.TestCase):

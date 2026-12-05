@@ -141,7 +141,7 @@ RUN cd /src/server/build \
 # of these reuses the cached CUDA layers above and only re-runs the
 # runtime stage's uv sync (~70s) instead of the full ~25-minute build.
 #
-# Host-side Python tooling (lucebox/, harness/) is intentionally not copied
+# Host-side Python tooling is intentionally not copied
 # here: this image is the server. Such tooling can layer on top later via a
 # follow-up COPY directive or a runtime bind-mount during dev.
 COPY pyproject.toml uv.lock README.md /src/
@@ -201,7 +201,7 @@ COPY --from=builder /src/optimizations/megakernel/pyproject.toml \
                    /src/optimizations/megakernel/README.md \
                    /opt/lucebox-hub/optimizations/megakernel/
 
-# Host-side Python tooling (lucebox/, harness/) is intentionally absent
+# Host-side Python tooling is intentionally absent
 # here: this image is the server base layer. Such tooling can layer on top
 # later via a follow-up COPY directive or a runtime bind-mount during dev.
 
@@ -256,7 +256,7 @@ RUN printf '%s\n%s\n' \
         > /etc/ld.so.conf.d/lucebox-ggml.conf \
     && ldconfig
 
-# Resolve Python deps for the lucebox CLI and remaining Python benchmark harness.
+# Resolve Python deps for the server scripts.
 # Megakernel is an optional extra and is intentionally skipped — its CUDA
 # extension would require nvcc + matching torch headers in this stage.
 # `--no-cache` keeps wheels from being persisted in the layer; hardlink mode
