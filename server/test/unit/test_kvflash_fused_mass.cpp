@@ -502,11 +502,12 @@ TEST_CASE(KvflashFusedMassFixture, paged_resident_and_k2_archive_match_reference
 
     // 3) Overflow streaming across multi-tile queries: move 8 odd chunks to
     //    overflow_chunks using only 2 disjoint scratch slots (0, 2) and force
-    //    tiles >= 2; must match ot_hst bit-for-bit (<= 1e-6).
+    //    tiles >= 2; must match GPU-quantized full archive (ot_gpu/om_gpu)
+    //    bit-for-bit (<= 1e-6) without CPU-vs-GPU sqrtf rounding drift.
     std::vector<std::vector<uint8_t>> packed_host_q8;
     KvFlashFusedPagedK pk_ov = pk;
-    pk_ov.k2_dev = k2_dev_host;
-    pk_ov.k2_dev_mut = k2_dev_host;
+    pk_ov.k2_dev = k2_dev;
+    pk_ov.k2_dev_mut = k2_dev;
     pk_ov.overflow_scratch_slots = {0, 2};
     const size_t q8_plane_bytes = blks_per_plane * 34;
     for (int c = 7; c < C; c += 2) {
@@ -531,9 +532,9 @@ TEST_CASE(KvflashFusedMassFixture, paged_resident_and_k2_archive_match_reference
                                     small_partials, om_ov.data(), ot_ov.data(), ox_ov.data(), &tm_ov, &err));
     CHECK(tm_ov.tiles >= 3);
     double ov_diff = 0.0;
-    for (size_t i = 0; i < ot_hst.size(); ++i) {
-        if (ot_hst[i] > 1e-8f) ov_diff = std::max(ov_diff, rel(ot_hst[i], ot_ov[i]));
-        if (om_hst[i] > 1e-8f) ov_diff = std::max(ov_diff, rel(om_hst[i], om_ov[i]));
+    for (size_t i = 0; i < ot_gpu.size(); ++i) {
+        if (ot_gpu[i] > 1e-8f) ov_diff = std::max(ov_diff, rel(ot_gpu[i], ot_ov[i]));
+        if (om_gpu[i] > 1e-8f) ov_diff = std::max(ov_diff, rel(om_gpu[i], om_ov[i]));
     }
     std::fprintf(stderr, "K2 overflow streaming (%d tiles) vs full archive worst %.3g\n", tm_ov.tiles, ov_diff);
     CHECK(ov_diff <= 1e-6);
