@@ -74,6 +74,7 @@ struct Qwen4ExpDecodeWorkspace {
     // -1 when it is not resident; the QSA ids are mapped through it. Null otherwise.
     ggml_tensor * chunk_rows = nullptr;
     int chunk_tokens = 0;
+    ggml_tensor * recall_q_row = nullptr;   // I32 [T]: mid-decode ring index into cache.recall_q[fi]
     // Verify: each row's dense span (0 = QSA) and its mask or M-RoPE positions input.
     std::vector<int64_t> row_spans;
     std::vector<ggml_tensor *> row_inputs;
@@ -114,14 +115,19 @@ struct Qwen4ExpBatchedDecodeWorkspace : Qwen4ExpDecodeWorkspace {
     std::vector<GroupInput> groups;
     int rows = 1;   // per slot: 1 for a decode step, the verify width for a batched verify (qwen4exp_verify_batched)
     ggml_tensor * slot_ids = nullptr;            // I32 [n]: each slot's slab of Qwen4ExpSlotStates
-    // Per slot: attention mask (dense slots) and I32 [1] K/V row. A batched verify: per group, F16 [max span, rows]
+    // Per slot: attention mask (dense slots) and K/V row view of `kv_rows_buf`
+    // (one graph input across all slots so 16-slot split decode stays within
+    // GGML_SCHED_MAX_SPLIT_INPUTS). A batched verify: per group, F16 [max span, rows]
     // with a column per row (null when every row is QSA), and per slot its I32 [rows] K/V rows.
+    ggml_tensor * kv_rows_buf = nullptr;
     std::vector<ggml_tensor *> masks, kv_rows;
     // QSA slots (qsa_blocks >= 0): each one's runtime inputs and M-RoPE positions as a stable graph of its `rows` rows
     // has them, views of qsa_params (I32 [10 * rows] per slot), qsa_visibility (each QSA slot's blocks per row in
     // turn) and qsa_positions (I32 [4 * rows] per slot).
     std::vector<Qwen4ExpDecodeWorkspace> slot_qsa;
     ggml_tensor * qsa_positions = nullptr;
+    ggml_tensor * qsa_chunk_rows = nullptr;      // pool_qsa: I32 [n_chunks * n_slots], per-slot pager chunk maps
+    ggml_tensor * qsa_recall_q_rows = nullptr;   // pool_qsa: I32 [rows * n_slots], per-slot mid-decode recall_q row ids
     std::vector<const Qwen4ExpCache *> caches;   // the slots the graph was built for, in order
     std::vector<int64_t> spans;                  // and their attention spans (< 0: a QSA K/V bucket); verify: per row
 };
@@ -177,6 +183,7 @@ struct Qwen4ExpCache {
     int  recall_queries = 0;
     bool recall_capture = false;
     int  recall_q_n = 0, recall_q_pos0 = 0;
+    int  decode_recall_n = 0, decode_recall_pos0 = 0;
     // A KVFlash pool with indexer rows at the full context: T=1 decode and verify rows attend through QSA over the
     // resident chunks (the indexer scores every block by position; picks outside the pool are dropped) instead of
     // densely over the pool. Set by the backend (LUCE_Q4_POOL_QSA) where the stable QSA graph is supported.
@@ -322,6 +329,9 @@ struct Qwen4ExpSnapshot {
     // KVFlash past the pool: `strips` is the point state alone and the rows stay in the live pager, which a restore
     // truncates to `cur_pos`. Valid only while the live cache extends `tokens` (the backend checks); no disk form.
     bool rows_in_pager = false;
+    // Self-contained KVFlash host archive (save_qwen4exp_snapshot(..., capture_pager=true)): owns attn_k/attn_v
+    // across the full logical prefix via copy-on-write chunks so any cold slot can restore past the pool.
+    std::shared_ptr<KvFlashCowSnapshot> kvflash_snap;
     int cur_pos = 0, indexer_blocks = 0, mtp_prev_pos = -1;
     int64_t kv_bucket_base = 0;
     std::vector<int32_t> ple_prev, tokens;
@@ -329,15 +339,21 @@ struct Qwen4ExpSnapshot {
 };
 
 // `rows` false: a state-only snapshot's bytes, the same at every length.
+// `include_pager` true: size a self-contained KVFlash archive past the pool (cold-slot restore).
 size_t qwen4exp_snapshot_bytes(ggml_backend_t store, const Qwen4ExpCache & c, int tokens,
-                             size_t * host_bytes = nullptr, bool rows = true);
+                             size_t * host_bytes = nullptr, bool rows = true,
+                             bool include_pager = false);
+// Total resident bytes held by a saved snapshot (buffer + any CoW KVFlash archive).
+size_t qwen4exp_snapshot_resident_bytes(const Qwen4ExpSnapshot & s);
 // True when a snapshot of `c` now would keep its rows in the live pager (KVFlash past the pool, or a relocated
 // prefix): it restores only over a live cache that still holds them, never into a cold one.
 bool qwen4exp_snapshot_rows_in_pager(const Qwen4ExpCache & c);
-// Copy `c`, which lives on `backend`, into a snapshot allocated on `store`. Past a KVFlash pool the snapshot is
-// the point state alone (rows_in_pager).
+// Copy `c`, which lives on `backend`, into a snapshot allocated on `store`. Past a KVFlash pool, `capture_pager`
+// false keeps point state alone (`rows_in_pager`, in-place truncate); `capture_pager` true exports a self-contained
+// copy-on-write pager archive plus indexer/MTP/point strips for cold-slot restore.
 bool save_qwen4exp_snapshot(ggml_backend_t backend, ggml_backend_t store, const Qwen4ExpCache & c,
-                            Qwen4ExpSnapshot & s, const Qwen4ExpSnapshot * ancestor = nullptr);
+                            Qwen4ExpSnapshot & s, const Qwen4ExpSnapshot * ancestor = nullptr,
+                            bool capture_pager = false);
 // Restore into `c`, the cache `s` was saved from or another one with the same trunk layout (a
 // concurrency slot resuming another slot's checkpoint). The MTP draft layer's state comes along
 // when both caches have the layer; a cache that has it, restored from a snapshot without it, keeps
@@ -349,7 +365,8 @@ bool save_qwen4exp_snapshot(ggml_backend_t backend, ggml_backend_t store, const 
 // `rows_from` is ignored for a whole snapshot.
 bool restore_qwen4exp_snapshot(ggml_backend_t backend, const Qwen4ExpSnapshot & s, Qwen4ExpCache & c,
                                const Qwen4ExpSnapshot * rows_from = nullptr,
-                               bool skip_live_kv = false);
+                               bool skip_live_kv = false,
+                               bool refill_pager = true);
 // Free the per-position rows of a whole snapshot and keep its point state and host fields (state_only). Rows below
 // the position (MTP K/V: below the carry row) and pooled blocks below indexer_blocks are final once written: no
 // forward, verify rollback or MTP catch-up writes below them, so a deeper snapshot that continued from this state

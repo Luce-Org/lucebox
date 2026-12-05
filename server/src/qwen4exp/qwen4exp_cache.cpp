@@ -151,13 +151,14 @@ bool create_qwen4exp_cache(ggml_backend_t backend, const Qwen4ExpWeights & w,
             w.n_embd_head_v, attn_rows, w.n_head_kv);
         const int il = out.full_layer_ids[i];
         const int ratio = il < (int) w.compress_ratios.size() ? w.compress_ratios[il] : 0;
-        // QSA selects blocks of positions laid out in order, which pool slots are not: a pooled cache attends densely.
-        // ponytail: recall keeps the indexer at full max_ctx (F32 raw keys, ~max_ctx * 512 B per full-attention layer).
+        // QSA selects blocks of positions laid out in order, which pool slots are not: a pooled cache attends densely
+        // unless pool_qsa is active. Pooled KVFlash recall stores indexer_raw in F16 (~max_ctx * 256 B per full-attn
+        // layer) to cut VRAM across concurrent slots; unpooled full-context QSA keeps F32 (~max_ctx * 512 B).
         if (w.indexer_head_size > 0 && ratio > 0 && (kvflash_pool == 0 || recall_queries > 0)) {
             const int64_t max_blocks = (static_cast<int64_t>(max_ctx) + ratio - 1) / ratio;
             out.indexer_k[i] = ggml_new_tensor_2d(rows, GGML_TYPE_F32,
                 w.indexer_head_size, max_blocks + 1);
-            out.indexer_raw[i] = ggml_new_tensor_2d(rows, GGML_TYPE_F32,
+            out.indexer_raw[i] = ggml_new_tensor_2d(rows, kvflash_pool > 0 ? GGML_TYPE_F16 : GGML_TYPE_F32,
                 w.indexer_head_size, max_ctx);
         }
     }
@@ -385,7 +386,7 @@ void free_qwen4exp_cache(Qwen4ExpCache & c) {
     c.indexer_k.clear();
     c.indexer_raw.clear();
     c.recall_q.clear();
-    c.recall_queries = c.recall_q_n = c.recall_q_pos0 = 0;
+    c.recall_queries = c.recall_q_n = c.recall_q_pos0 = c.decode_recall_n = c.decode_recall_pos0 = 0;
     c.recall_capture = false;
     c.ssm_state.clear();
     c.conv_state.clear();
@@ -419,6 +420,8 @@ void reset_qwen4exp_state(ggml_backend_t backend, Qwen4ExpCache & c) {
     c.spec_tokens = 0;
     c.indexer_blocks = 0;
     c.recall_q_n = 0;
+    c.decode_recall_n = 0;
+    c.decode_recall_pos0 = 0;
     c.recall_capture = false;
     c.kv_bucket_base = 0;
     c.ple_prev.clear();
@@ -433,14 +436,17 @@ namespace {
 // [0, n) of one head, which is the leading part of the same strip of a deeper
 // snapshot; the others are point state.
 template<class F>
-void snapshot_strips(const Qwen4ExpCache & c, int pos, int blocks, bool mtp, F visit) {
+void snapshot_strips(const Qwen4ExpCache & c, int pos, int blocks, bool mtp, F visit,
+                     bool include_attn_kv = true) {
     auto prefix = [&](ggml_tensor * t, int64_t rows) {
         rows = t ? std::min(rows, t->ne[1]) : 0;   // a KVFlash pool's rows
         if (rows <= 0) return;
         for (int64_t h = 0; h < t->ne[2]; ++h) visit(t, h * t->nb[2], rows * t->nb[1], true);
     };
-    for (auto * t : c.attn_k) prefix(t, pos);
-    for (auto * t : c.attn_v) prefix(t, pos);
+    if (include_attn_kv) {
+        for (auto * t : c.attn_k) prefix(t, pos);
+        for (auto * t : c.attn_v) prefix(t, pos);
+    }
     for (auto * t : c.indexer_raw) prefix(t, pos);
     for (auto * t : c.indexer_k) prefix(t, blocks);
     for (const auto * group : {&c.ssm_state, &c.conv_state, &c.ple_conv_state}) {
@@ -467,7 +473,7 @@ bool held_strips(const Qwen4ExpCache & c, const Qwen4ExpSnapshot & s, bool mtp, 
     out.clear();
     snapshot_strips(c, s.cur_pos, s.indexer_blocks, mtp, [&](ggml_tensor * t, size_t off, size_t bytes, bool rows) {
         if (!rows || !(s.state_only || s.rows_in_pager)) out.push_back({t, off, bytes, rows, nullptr});
-    });
+    }, /*include_attn_kv=*/!s.kvflash_snap);
     // A snapshot that has the draft layer, restored without it, leaves its trailing strips out.
     if (out.size() > s.strips.size() || (out.size() < s.strips.size()) != (s.mtp && !mtp)) return false;
     for (size_t i = 0; i < out.size(); ++i) {
@@ -480,11 +486,12 @@ bool held_strips(const Qwen4ExpCache & c, const Qwen4ExpSnapshot & s, bool mtp, 
 } // namespace
 
 size_t qwen4exp_snapshot_bytes(ggml_backend_t store, const Qwen4ExpCache & c, int tokens, size_t * host_bytes,
-                               bool rows) {
+                               bool rows, bool include_pager) {
     if (host_bytes) *host_bytes = 0;
     const int pos = std::clamp(tokens, 0, c.max_ctx);
     if (!pos) return 0;
     const size_t alignment = ggml_backend_buft_get_alignment(ggml_backend_get_default_buffer_type(store));
+    const bool pager_archive = include_pager && rows && c.kvflash && pos > c.kvflash->pool_tokens();
     size_t bytes = 0, count = 0;
     // The supported QSA layout pools four rows per block. Dense prefill can
     // have fewer valid blocks; this bound also covers its later completion.
@@ -492,10 +499,20 @@ size_t qwen4exp_snapshot_bytes(ggml_backend_t store, const Qwen4ExpCache & c, in
         if (per_position && !rows) return;
         bytes += (n + alignment - 1) / alignment * alignment;
         ++count;
-    });
+    }, /*include_attn_kv=*/!pager_archive);
+    if (pager_archive) {
+        const int ct = c.kvflash->chunk_tokens();
+        const size_t nc = ct > 0 ? (size_t)((pos + ct - 1) / ct) : 0;
+        bytes += nc * c.kvflash->chunk_bytes();
+    }
     if (host_bytes) *host_bytes = (2 * count + 1) * ggml_tensor_overhead() +
         count * sizeof(std::pair<ggml_tensor *, ggml_tensor *>);
     return bytes;
+}
+
+size_t qwen4exp_snapshot_resident_bytes(const Qwen4ExpSnapshot & s) {
+    return (s.buf ? ggml_backend_buffer_get_size(s.buf) : 0) +
+           (s.kvflash_snap ? s.kvflash_snap->host_bytes() : 0);
 }
 
 void free_qwen4exp_snapshot(Qwen4ExpSnapshot & s) {
@@ -509,14 +526,19 @@ bool qwen4exp_snapshot_rows_in_pager(const Qwen4ExpCache & c) {
 }
 
 bool save_qwen4exp_snapshot(ggml_backend_t backend, ggml_backend_t store, const Qwen4ExpCache & c,
-                            Qwen4ExpSnapshot & s, const Qwen4ExpSnapshot * ancestor) {
+                            Qwen4ExpSnapshot & s, const Qwen4ExpSnapshot * ancestor,
+                            bool capture_pager) {
     free_qwen4exp_snapshot(s);
     if (c.cur_pos <= 0 || (c.mtp_k && c.mtp_prev_pos != c.cur_pos - 1)) return false;
-    // Past the pool (or once paging relocated the prefix) the rows are the pager's: keep the point state alone.
-    const bool pager = qwen4exp_snapshot_rows_in_pager(c);
+    // Past the pool (or once paging relocated the prefix): capture_pager=false keeps point state alone
+    // (rows_in_pager, for in-place truncate); capture_pager=true exports a CoW pager archive plus non-KV strips.
+    const bool relocated = qwen4exp_snapshot_rows_in_pager(c);
+    const bool pager_point_only = relocated && !capture_pager;
+    const bool pager_archive    = relocated && capture_pager;
     size_t count = 0;
     snapshot_strips(c, c.cur_pos, c.indexer_blocks, true,
-                    [&](ggml_tensor *, size_t, size_t, bool rows) { count += !(pager && rows); });
+                    [&](ggml_tensor *, size_t, size_t, bool rows) { count += !(pager_point_only && rows); },
+                    /*include_attn_kv=*/!pager_archive);
     s.ctx = ggml_init({(2 * count + 1) * ggml_tensor_overhead(), nullptr, true});
     if (!s.ctx) return false;
     s.strips.reserve(count);
@@ -524,13 +546,13 @@ bool save_qwen4exp_snapshot(ggml_backend_t backend, ggml_backend_t store, const 
     std::vector<SaveMeta> metas;
     metas.reserve(count);
     snapshot_strips(c, c.cur_pos, c.indexer_blocks, true, [&](ggml_tensor * t, size_t off, size_t bytes, bool rows) {
-        if (pager && rows) return;
+        if (pager_point_only && rows) return;
         const int64_t n = bytes / ggml_type_size(t->type) * ggml_blck_size(t->type);
         auto * live = ggml_view_1d(s.ctx, t, n, off);
         auto * copy = ggml_new_tensor_1d(s.ctx, t->type, n);
         s.strips.emplace_back(live, copy);
         metas.push_back({t, off, bytes, rows});
-    });
+    }, /*include_attn_kv=*/!pager_archive);
     s.buf = ggml_backend_alloc_ctx_tensors(s.ctx, store);
     if (!s.buf) { free_qwen4exp_snapshot(s); return false; }
     if (c.remote_backend) ggml_backend_synchronize(c.remote_backend);   // its layers' last K/V writes
@@ -538,8 +560,9 @@ bool save_qwen4exp_snapshot(ggml_backend_t backend, ggml_backend_t store, const 
     // Delta snapshot save: when saving a prefix extending an existing host-RAM ancestor snapshot,
     // memcpy the shared [0, anc_bytes) KV/indexer rows in system RAM and DMA only the new tail rows from GPU.
     std::vector<RestoreStrip> anc_strips;
-    const bool can_delta = !pager && ancestor && ancestor != &s && ancestor->buf &&
+    const bool can_delta = !pager_point_only && ancestor && ancestor != &s && ancestor->buf &&
                            !ancestor->state_only && !ancestor->rows_in_pager &&
+                           (bool(ancestor->kvflash_snap) == pager_archive) &&
                            ancestor->cur_pos > 0 && ancestor->cur_pos <= c.cur_pos &&
                            ancestor->indexer_blocks <= c.indexer_blocks &&
                            ggml_backend_buffer_is_host(s.buf) && ggml_backend_buffer_is_host(ancestor->buf) &&
@@ -574,7 +597,17 @@ bool save_qwen4exp_snapshot(ggml_backend_t backend, ggml_backend_t store, const 
     }
     ggml_backend_synchronize(backend);
     if (delta_ctx) ggml_free(delta_ctx);
-    s.rows_in_pager = pager;
+    if (pager_archive) {
+        const int ct = c.kvflash->chunk_tokens();
+        const int nc = (c.cur_pos + ct - 1) / ct;
+        KvFlashCowSnapshot cow = c.kvflash->export_cow_snapshot(nc);
+        if (!cow.valid()) {
+            free_qwen4exp_snapshot(s);
+            return false;
+        }
+        s.kvflash_snap = std::make_shared<KvFlashCowSnapshot>(std::move(cow));
+    }
+    s.rows_in_pager = pager_point_only;
     s.cur_pos = c.cur_pos;
     s.indexer_blocks = c.indexer_blocks;
     s.mtp = c.mtp_k != nullptr;
@@ -586,9 +619,12 @@ bool save_qwen4exp_snapshot(ggml_backend_t backend, ggml_backend_t store, const 
 
 bool restore_qwen4exp_snapshot(ggml_backend_t backend, const Qwen4ExpSnapshot & s, Qwen4ExpCache & c,
                                const Qwen4ExpSnapshot * rows_from,
-                               bool skip_live_kv) {
+                               bool skip_live_kv,
+                               bool refill_pager) {
     if (!s.buf || !c.buf || s.cur_pos <= 0 || s.cur_pos > c.max_ctx) return false;
-    if (s.rows_in_pager ? !c.kvflash || c.cur_pos < s.cur_pos : c.kvflash && s.cur_pos > c.kvflash->pool_tokens())
+    if (s.rows_in_pager ? !c.kvflash || c.cur_pos < s.cur_pos
+                        : s.kvflash_snap ? !c.kvflash
+                                         : c.kvflash && s.cur_pos > c.kvflash->pool_tokens())
         return false;
     // A state-only snapshot's rows come from a whole snapshot at least as deep, of a prompt that extends its own.
     if (!s.state_only) {
@@ -629,7 +665,7 @@ bool restore_qwen4exp_snapshot(ggml_backend_t backend, const Qwen4ExpSnapshot & 
     // Only a donor's leading rows are copied, so the rows past them are zero as after a whole restore.
     // Pager-held rows: drop the live positions past the snapshot instead; the point state is overwritten below.
     if (s.rows_in_pager) {
-        c.kvflash->truncate(s.cur_pos);
+        c.kvflash->truncate(s.cur_pos, refill_pager);
     } else if (skip_live_kv) {
         auto clear_tail = [](ggml_tensor * t, int64_t from_row) {
             if (!t || from_row < 0 || from_row >= t->ne[1]) return;
@@ -671,16 +707,26 @@ bool restore_qwen4exp_snapshot(ggml_backend_t backend, const Qwen4ExpSnapshot & 
     c.ple_prev = s.ple_prev;
     c.spec_pos = -1;
     c.spec_tokens = 0;
-    // The restored rows sit in their identity slots; the pager maps them so.
-    if (c.kvflash && !s.rows_in_pager && !layer_split_kvflash_sync_identity(*c.kvflash, s.cur_pos, c.kvflash->pool_tokens(), "qwen4exp")) {
+    // Restore KVFlash pager state: CoW archive restores exact pool + host chunks; identity snapshots sync identity.
+    if (c.kvflash && s.kvflash_snap) {
+        if (!c.kvflash->import_cow_snapshot(*s.kvflash_snap)) {
+            reset_qwen4exp_state(backend, c);
+            return false;
+        }
+        c.kvflash_slot_pos.resize((size_t) c.kvflash->pool_tokens());
+        c.kvflash->fill_slot_pos(c.kvflash_slot_pos.data());
+    } else if (c.kvflash && !s.rows_in_pager && !layer_split_kvflash_sync_identity(*c.kvflash, s.cur_pos, c.kvflash->pool_tokens(), "qwen4exp")) {
         reset_qwen4exp_state(backend, c);
         return false;
+    } else if (c.kvflash && s.rows_in_pager) {
+        c.kvflash_slot_pos.resize((size_t) c.kvflash->pool_tokens());
+        c.kvflash->fill_slot_pos(c.kvflash_slot_pos.data());
     }
     return true;
 }
 
 bool drop_qwen4exp_snapshot_rows(const Qwen4ExpCache & c, Qwen4ExpSnapshot & s) {
-    if (!s.ctx || !s.buf || s.state_only) return false;
+    if (!s.ctx || !s.buf || s.state_only || s.rows_in_pager || s.kvflash_snap) return false;
     // Which saved strips are rows: the layout `s` was saved with, every strip of it.
     std::vector<RestoreStrip> layout;
     if (!held_strips(c, s, s.mtp, layout)) return false;
@@ -758,7 +804,7 @@ std::string qwen4exp_disk_layout(const Qwen4ExpCache & c) {
 // `take`: export_qwen4exp_snapshot's snapshot, handed over (take_qwen4exp_snapshot).
 static OwnedSnapshot qwen4exp_disk_form(const std::string & layout, const Qwen4ExpSnapshot & s,
                                         Qwen4ExpSnapshot * take) {
-    if (layout.empty() || !s.ctx || !s.buf || s.state_only || s.rows_in_pager || s.cur_pos <= 0) return {};
+    if (layout.empty() || !s.ctx || !s.buf || s.state_only || s.rows_in_pager || s.kvflash_snap || s.cur_pos <= 0) return {};
     const size_t size = ggml_backend_buffer_get_size(s.buf);
     auto * base = (uint8_t *) ggml_backend_buffer_get_base(s.buf);
     std::vector<int32_t> meta = {kQwen4ExpDiskVersion, s.cur_pos, s.indexer_blocks, s.mtp ? 1 : 0, s.mtp_prev_pos};

@@ -7,32 +7,95 @@
 #include <cstdint>
 #include <cerrno>
 #include <cstdlib>
+#include <functional>
 #include <numeric>
 #include <vector>
 
 namespace luce::common {
 
 // Votes per chunk. `ids` is [layer][query][budget] block ids (the indexer's ggml_top_k output, layer-major); block b
-// lies in chunk b / blocks_per_chunk. A chunk's vote is the picks inside it summed over every layer and query.
+// lies in chunk b / blocks_per_chunk. For each query we sum hits across all layers, then take the max across queries:
+// V(c) = max_q sum_l |{b in topK_{l,q} : b < visible_q, floor(b / blocks_per_chunk) == c}|.
+// Per-query max prevents repeated weak hits across long/multi-needle query spans from drowning a single needle's peak.
 // `visible` (n_queries entries, optional) is each query's complete-block count: a pick at or past it is top-k padding
 // of an invisible (-inf) block and does not vote. Ids outside [0, n_chunks * blocks_per_chunk) are dropped.
 inline std::vector<float> q4_recall_chunk_votes(const std::vector<int32_t> & ids, int n_layers, int n_queries, int budget,
                                                 int blocks_per_chunk, int n_chunks,
                                                 const std::vector<int> * visible = nullptr) {
     std::vector<float> votes((size_t) std::max(0, n_chunks), 0.f);
-    if (blocks_per_chunk <= 0 || n_chunks <= 0) return votes;
-    for (int l = 0; l < n_layers; ++l) {
-        for (int q = 0; q < n_queries; ++q) {
+    if (blocks_per_chunk <= 0 || n_chunks <= 0 || n_layers <= 0 || n_queries <= 0 || budget <= 0) return votes;
+    std::vector<float> qv((size_t) n_chunks, 0.f);
+    std::vector<int> touched;
+    touched.reserve((size_t) std::min<int64_t>((int64_t) n_layers * budget, n_chunks));
+    for (int q = 0; q < n_queries; ++q) {
+        const int64_t vis = visible ? (*visible)[(size_t) q] : INT64_MAX;
+        for (int l = 0; l < n_layers; ++l) {
             const size_t row = ((size_t) l * n_queries + q) * budget;
-            const int64_t vis = visible ? (*visible)[(size_t) q] : INT64_MAX;
             for (int i = 0; i < budget && row + i < ids.size(); ++i) {
                 const int64_t b = ids[row + i];
                 if (b < 0 || b >= vis || b / blocks_per_chunk >= n_chunks) continue;
-                votes[(size_t) (b / blocks_per_chunk)] += 1.f;
+                const int c = (int) (b / blocks_per_chunk);
+                if (qv[(size_t) c] == 0.f) touched.push_back(c);
+                qv[(size_t) c] += 1.f;
             }
         }
+        for (int c : touched) {
+            if (qv[(size_t) c] > votes[(size_t) c]) votes[(size_t) c] = qv[(size_t) c];
+            qv[(size_t) c] = 0.f;
+        }
+        touched.clear();
     }
     return votes;
+}
+
+// Bounded mid-decode QSA page-in selection: decay old prompt scores, merge fresh decode votes, and return up to
+// `max_page_ins` non-resident prompt chunks whose fresh vote >= min_votes and exceeds the lowest evictable resident
+// prompt chunks. Updates `live_scores` in place (generated chunks >= prompt_chunks stay protected at 1e6 + c).
+inline std::vector<int> q4_mid_decode_picks(std::vector<float> & live_scores,
+                                            const std::vector<float> & fresh_votes,
+                                            int prompt_chunks, int sink_chunks,
+                                            int max_page_ins, float decay, float min_votes,
+                                            const std::function<bool(int)> & is_resident,
+                                            const std::function<bool(int)> & is_evictable) {
+    std::vector<int> out;
+    const int n_chunks = std::max<int>((int) live_scores.size(), (int) fresh_votes.size());
+    if (n_chunks <= 0 || prompt_chunks <= sink_chunks || max_page_ins <= 0) return out;
+    const int p_lim = std::min(prompt_chunks, n_chunks);
+    const size_t old_sz = live_scores.size();
+    live_scores.resize((size_t) n_chunks, 0.f);
+    for (int c = (int) old_sz; c < n_chunks; ++c) {
+        if (c >= prompt_chunks) live_scores[(size_t) c] = 1e6f + (float) c;
+    }
+    for (int c = 0; c < p_lim; ++c) {
+        const float fv = c < (int) fresh_votes.size() ? fresh_votes[(size_t) c] : 0.f;
+        live_scores[(size_t) c] = std::max(live_scores[(size_t) c] * decay, fv);
+    }
+    for (int c = p_lim; c < n_chunks; ++c) live_scores[(size_t) c] = 1e6f + (float) c;
+
+    std::vector<float> evict_scores;
+    std::vector<int> cands;
+    for (int c = std::max(0, sink_chunks); c < p_lim; ++c) {
+        if (is_resident(c)) {
+            if (is_evictable(c)) evict_scores.push_back(live_scores[(size_t) c]);
+        } else if (c < (int) fresh_votes.size() && fresh_votes[(size_t) c] >= min_votes) {
+            cands.push_back(c);
+        }
+    }
+    if (cands.empty() || evict_scores.empty()) return out;
+    std::sort(evict_scores.begin(), evict_scores.end());
+    std::sort(cands.begin(), cands.end(), [&](int a, int b) {
+        const float va = fresh_votes[(size_t) a], vb = fresh_votes[(size_t) b];
+        return va != vb ? va > vb : a > b;
+    });
+    const int limit = std::min<int>({max_page_ins, (int) cands.size(), (int) evict_scores.size()});
+    for (int i = 0; i < limit; ++i) {
+        if (fresh_votes[(size_t) cands[(size_t) i]] > evict_scores[(size_t) i]) {
+            out.push_back(cands[(size_t) i]);
+        } else {
+            break;
+        }
+    }
+    return out;
 }
 
 // Votes plus a tie-break below one vote: equal votes go to the newer chunk.
@@ -70,8 +133,9 @@ constexpr int kQ4RecallTailDefault = 2048, kQ4RecallTailMax = (1 << 24) - 1;
 
 // --verify-width under recall (0 = adaptive). The adaptive width learns from wall-clock step costs, so verify batch
 // shapes, and with them the low bits of the KV, vary run to run; recall's top-k vote flips on those near-ties.
-// Mode 2 pins an adaptive width to 5 (two runs gave identical logs); an explicit width is the user's.
-inline int q4_recall_verify_width(int mode, int width) { return mode == 2 && width == 0 ? 5 : width; }
+// Mode 2 pins an adaptive width to 3 (matches the measured adaptive sweet spot on split-mode R9700 + Strix Halo
+// while keeping recall picks deterministic run to run); an explicit width is the user's.
+inline int q4_recall_verify_width(int mode, int width) { return mode == 2 && width == 0 ? 3 : width; }
 
 // QSA over a KVFlash pool (LUCE_Q4_POOL_QSA), each step: `rows` (n_chunks) gets chunk c's first arena row, or -1 when
 // the pool does not hold it, for the QSA ids to map through; every 4-token block of a missing chunk is hidden from each
@@ -92,10 +156,13 @@ inline void q4_pool_qsa_inputs(const Pager & pager, int chunk, int n_chunks, int
     }
 }
 
-// Bytes of one full-attention layer's recall storage (F32 raw indexer keys per position, pooled keys per block of
-// `ratio`), which a pool allocates at the full max_ctx; 0 for a layer without an indexer.
-inline int64_t q4_recall_layer_bytes(int64_t max_ctx, int64_t head_size, int64_t ratio) {
-    return head_size > 0 && ratio > 0 ? head_size * 4 * (max_ctx + (max_ctx + ratio - 1) / ratio + 1) : 0;
+// Bytes of one full-attention layer's recall storage (raw indexer keys per position — F16 when pooled, F32 otherwise —
+// plus F32 pooled keys per block of `ratio`), which a pool allocates at the full max_ctx; 0 for a layer without an indexer.
+inline int64_t q4_recall_layer_bytes(int64_t max_ctx, int64_t head_size, int64_t ratio, bool f16_raw = false) {
+    if (head_size <= 0 || ratio <= 0) return 0;
+    const int64_t raw_bytes = head_size * (f16_raw ? 2 : 4) * max_ctx;
+    const int64_t pool_bytes = head_size * 4 * ((max_ctx + ratio - 1) / ratio + 1);
+    return raw_bytes + pool_bytes;
 }
 
 // Where the two-pass tail starts, or -1 for a single pass. The prompt's last `tail` tokens (no earlier than `pos`, the
