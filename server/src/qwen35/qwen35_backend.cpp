@@ -3327,8 +3327,9 @@ bool Qwen35Backend::kvflash_load_drafter_locked() {
     std::fprintf(stderr, "[kvflash] loading residency drafter on gpu %d\n", drafter_gpu);
     if (!load_drafter(kvflash_drafter_path_, /*gpu_layers=*/999,
                       drafter_gpu, drafter_ctx_)) {
-        std::fprintf(stderr, "[kvflash] drafter load failed (%s); staying on "
-                             "LRU residency\n", luce_last_error());
+        std::fprintf(stderr, "[kvflash] WARNING: drafter load failed (%s); falling back to "
+                             "GPU-K2 QK scoring (if TF-Rewind enabled) instead of Mode 5\n",
+                             luce_last_error());
         // Clean up any partial backend handle created before model load failed.
         luce::common::free_drafter(drafter_ctx_);
         drafter_gpu_ = -1;

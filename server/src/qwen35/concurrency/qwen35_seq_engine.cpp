@@ -1657,8 +1657,7 @@ void Qwen35SeqEngine::kvflash_tr_arm_at_r(
     if (!kvflash_ || kvflash_think_rewind_n_ <= 0 ||
         b_.kvflash_prefill_reselect_ != 5 ||
         slot < 0 || slot >= (int)kvflash_tr_slots_.size() ||
-        r_pos <= 0 || prompt_end <= r_pos || (prompt_end - r_pos) > 4096 ||
-        m5_picked.empty()) {
+        r_pos <= 0 || prompt_end <= r_pos || (prompt_end - r_pos) > 4096) {
         return;
     }
     // Skip Think-then-Rewind when:
@@ -1991,6 +1990,15 @@ Qwen35SeqEngine::PrefillStage Qwen35SeqEngine::stage_prefill_chunk(
                             "kvflash recall failed");
                         return PrefillStage{};
                     }
+                } else if (kvflash_think_rewind_n_ > 0) {
+                    // Never silently degrade to pure LRU when the Mode 5 drafter
+                    // is unavailable: arm TF-Rewind with an empty Mode-5 set so
+                    // GPU-K2 QK scoring recalls the top-K evicted chunks instead.
+                    std::fprintf(stderr,
+                        "[parallel-kvflash] WARNING: slot=%d mode=5 drafter unavailable @R=%d; "
+                        "falling back to GPU-K2 QK scoring (TF-Rewind)\n",
+                        slot, r_pos);
+                    kvflash_tr_arm_at_r(slot, r_pos, seq.prompt_len, {});
                 }
             }
         }
