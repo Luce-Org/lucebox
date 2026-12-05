@@ -5319,3 +5319,8 @@ void ggml_cuda_op_mul_mat_vec_q(
 
     GGML_UNUSED_VARS(src1, dst, src1_ddf_i, src1_ncols, src1_padded_row_size);
 }
+
+bool ggml_cuda_mmvq_src1_q8_1_ok(const ggml_tensor * src1) {
+    return src1->type == GGML_TYPE_Q8_1 && ggml_is_contiguous(src1) &&
+           src1->ne[0] % MATRIX_ROW_PADDING == 0 && src1->ne[2] == 1 && src1->ne[3] == 1;
+}

@@ -40,6 +40,7 @@
 #include "ggml-cuda/small-m-qgemm.cuh"
 #include "ggml-cuda/hc-mix.cuh"
 #include "ggml-cuda/hc-cn.cuh"
+#include "ggml-cuda/hc-boundary.cuh"
 #include "ggml-cuda/gated-norm.cuh"
 #include "ggml-cuda/ple-conv.cuh"
 #include "ggml-cuda/gdn-conv.cuh"
@@ -3625,10 +3626,12 @@ static bool ggml_cuda_src0_bad_padding_clear(const ggml_tensor * src0) {
 // qtypes have no generic MMVQ path because their per-expert codebooks live in
 // an out-of-band registry, and MXFP8 has its own matvec.
 static bool ggml_cuda_mul_mat_vec_q_eligible(const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * dst) {
+    const bool src1_q8_1 = ggml_cuda_mmvq_src1_q8_1_ok(src1);
+    const int max_ncols = src1_q8_1 ? MMVQ_MAX_BATCH_SIZE : ggml_cuda_mmvq_max_ncols();
     if (!ggml_is_quantized(src0->type) || src0->type == GGML_TYPE_MXFP8 ||
         src0->type == GGML_TYPE_Q3_1_ROCMFP3_MIX || src0->type == GGML_TYPE_Q2_1_ROCMFP2_MIX ||
-        ggml_cuda_src0_bad_padding_clear(src0) || src1->type != GGML_TYPE_F32 || dst->type != GGML_TYPE_F32 ||
-        src1->ne[1] > ggml_cuda_mmvq_max_ncols()) {
+        ggml_cuda_src0_bad_padding_clear(src0) || (src1->type != GGML_TYPE_F32 && !src1_q8_1) ||
+        dst->type != GGML_TYPE_F32 || src1->ne[1] > max_ncols) {
         return false;
     }
 #ifdef ROCMFP2_AFFINE
@@ -4478,6 +4481,9 @@ static bool ggml_cuda_compute_forward(ggml_backend_cuda_context & ctx, struct gg
             break;
         case GGML_OP_INKLING2_OP:
             ggml_cuda_op_inkling2(ctx, dst);
+            break;
+        case GGML_OP_HC_BOUNDARY:
+            ggml_cuda_op_hc_boundary(ctx, dst);
             break;
 #if defined(GGML_USE_HIP)
         case GGML_OP_GATED_RMS_NORM_F16:
@@ -9800,6 +9806,10 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
                    ggml_is_contiguous(op->src[1]);
         case GGML_OP_INKLING2_OP:
             return op->src[0] != nullptr;
+        case GGML_OP_HC_BOUNDARY:
+            return ggml_cuda_hc_boundary_shape_ok(ggml_get_op_params_i32(op, 1), ggml_get_op_params_i32(op, 2),
+                                                  ggml_get_op_params_i32(op, 4)) &&
+                   ggml_cuda_info().devices[dev_ctx->device].warp_size == 32;
         case GGML_OP_DS4_MOE_COMBINE:
             // CUDA/HIP allocations are aligned, but views can start between
             // float4 boundaries. GGML folds nested views into view_offs, which
@@ -9871,7 +9881,8 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
                            ggml_cuda_should_use_mmq(
                                op, cc, b->ne[1], /*n_experts=*/0);
                 }
-                if (a->buffer && ggml_backend_buft_is_cuda_split(a->buffer->buft)) {
+                const bool is_cuda_split = a->buffer && ggml_backend_buft_is_cuda_split(a->buffer->buft);
+                if (is_cuda_split) {
                     if (a->ne[2] > 1 || a->ne[3] > 1) {
                         return false;
                     }
@@ -9886,10 +9897,17 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
                     }
                 }
                 if (b->type == GGML_TYPE_Q8_1) {
-                    // Pre-quantized activation rows: MMVQ only (see the F32 -> Q8_1 copy).
-                    return op->op == GGML_OP_MUL_MAT_ID && ggml_is_quantized(a->type) &&
-                           ggml_is_contiguous(b) && b->ne[0] % MATRIX_ROW_PADDING == 0 &&
-                           op->ne[2] <= MMVQ_MAX_MOE_BATCH_SIZE;
+                    // Pre-quantized activation rows: MMVQ only (MUL_MAT_ID cross-device or MUL_MAT from GGML_OP_HC_BOUNDARY).
+                    // Row-split weights dispatch through the F32 quantizer path and cannot consume packed Q8_1 activations.
+                    if (is_cuda_split) {
+                        return false;
+                    }
+                    if (op->op == GGML_OP_MUL_MAT_ID) {
+                        return ggml_is_quantized(a->type) && ggml_is_contiguous(b) &&
+                               b->ne[0] % MATRIX_ROW_PADDING == 0 && op->ne[2] <= MMVQ_MAX_MOE_BATCH_SIZE;
+                    }
+                    return op->op == GGML_OP_MUL_MAT && ggml_is_quantized(a->type) &&
+                           ggml_cuda_mmvq_src1_q8_1_ok(b) && b->ne[1] <= MMVQ_MAX_BATCH_SIZE;
                 }
                 if (b->type == GGML_TYPE_F16 && a->type != GGML_TYPE_F16) {
                     return false;
@@ -10609,6 +10627,27 @@ bool ggml_backend_cuda_mmb_prefill(int64_t n_tokens) {
     return ggml_cuda_mmb_prefill(n_tokens);
 #else
     GGML_UNUSED(n_tokens);
+    return false;
+#endif
+}
+
+bool ggml_backend_cuda_hc_boundary_supported(ggml_backend_t backend, int64_t n_embd, int64_t hc, int64_t lr) {
+    if (!backend || !ggml_backend_is_cuda(backend) || !ggml_cuda_hc_boundary_shape_ok(n_embd, hc, lr)) {
+        return false;
+    }
+    const int dev = ggml_backend_cuda_get_device_id(backend);
+    if (ggml_cuda_info().devices[dev].warp_size != 32) {
+        return false;
+    }
+    const char * env = std::getenv("LUCE_HC_BOUNDARY");
+    if (env != nullptr) {
+        if (std::strcmp(env, "0") == 0) return false;
+        if (std::strcmp(env, "1") == 0) return true;
+    }
+#if defined(GGML_USE_HIP)
+    const int cc = ggml_cuda_info().devices[dev].cc;
+    return GGML_CUDA_CC_IS_RDNA3_5(cc);
+#else
     return false;
 #endif
 }
