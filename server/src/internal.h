@@ -405,6 +405,9 @@ struct DraftWeights {
     ggml_tensor *          hidden_norm = nullptr;   // [hidden]
     std::vector<ggml_tensor *> aux_hidden_norms;    // optional [hidden] per captured target layer
     bool context_kv_layer_norm = false;             // Laguna DFlash: per-layer input norm before context K/V
+    // false only for upstream DFlash 2 GGUFs (dflash.attention.causal=false):
+    // noise columns fully visible + per-query sliding window over the ctx.
+    bool swa_causal = true;
     std::vector<DraftLayer> layers;                 // size = n_layer
     ggml_tensor *          out_norm    = nullptr;   // [hidden]
 
