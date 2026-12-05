@@ -405,12 +405,24 @@ int main() {
         SeqEngine::StepPlan plan;
         plan.decode.push_back({0, 7, false});
         SeqEngine::StepResult result;
+        CHECK(!result.state_clean);
         SeqEngine::DecodeOutput output;
         output.slot = 0;
         output.token = 8;
         output.committed_tokens = {9};
         result.decode.push_back(output);
         CHECK(!validate_step_result(plan, result, 1).empty());
+
+        StepValidationScratch scratch;
+        CHECK(validate_step_result(plan, result, 1, scratch) ==
+              validate_step_result(plan, result, 1));
+    }
+
+    {
+        FakeSeqEngine engine(2);
+        const auto fp = engine.kv_offload_footprint(0);
+        CHECK(fp.total_tokens == -1 && fp.reclaimable_tokens == -1);
+        CHECK(!engine.arm_followup_capture(0, PrefixCaptureTicket{}, 1));
     }
 
     std::printf("test_seq_engine_contract: %d checks passed\n", g_checks);
