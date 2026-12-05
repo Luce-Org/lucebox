@@ -85,7 +85,8 @@ public:
     bool would_evict(int slot, int cur_pos, int add_tokens) const;
 
     bool ensure_capacity(int slot, int cur_pos, int add_tokens,
-                         std::string & error, int decode_start_pos = -1);
+                         std::string & error, int decode_start_pos = -1,
+                         int protected_chunk = -1);
 
     // Optional K2 geometry hint for TF-Rewind GPU scoring. Lazily allocates
     // the device K2 archive on the first eviction (zero VRAM if unused).

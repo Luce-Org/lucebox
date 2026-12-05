@@ -352,6 +352,7 @@ private:
         std::vector<int>     m5_picked;
         std::vector<float>   q_buf;
         std::vector<int32_t> committed_toks;
+        PrefixStoreEvent     pass1_capture;
         void clear() {
             phase = TrPhase::Inactive;
             r_pos = -1;
@@ -363,6 +364,7 @@ private:
             m5_picked.clear();
             q_buf.clear();
             committed_toks.clear();
+            pass1_capture = {};
         }
     };
     int kvflash_think_rewind_n_ = 0;

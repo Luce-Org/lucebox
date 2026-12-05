@@ -416,6 +416,41 @@ TEST_CASE(KvSlotResidencyFixture, test_think_rewind_unit_evicted_and_truncate_un
     res.clear(s0);
     sm.retire(s0);
     TEST_ASSERT(pool.free_block_count() == 200);
+
+    // Non-64-aligned rewind boundary protection (both R % 16 == 0 and R % 16 != 0):
+    // protecting chunk r_pos / 64 prevents Pass-1 eviction from creating pre-R holes.
+    for (int rem : {16, 37}) {
+        auto ar = sm.admit(99, prompt, SamplerCfg{});
+        TEST_ASSERT(ar.status == SeqEngine::AdmitResult::Status::admitted);
+        const int s = ar.slot;
+        res.init_slot(s, sm.slot(s).handle, 0);
+        const int r_unaligned = 15 * 64 + rem;  // chunk 15 partial (16 or 37 tokens)
+        int pos = 0;
+        while (pos < r_unaligned) {
+            const int step = std::min(128, r_unaligned - pos);
+            TEST_ASSERT(res.ensure_capacity(s, pos, step, err));
+            TEST_ASSERT(sm.append_prefill(s, step).ok);
+            res.on_tokens_written(s, pos, pos + step);
+            pos += step;
+        }
+        const int prot_chunk = r_unaligned / 64;
+        // Advance far enough past r_unaligned to force heavy eviction (> 24 chunks resident).
+        while (pos < 2304) {
+            const int step = std::min(128, 2304 - pos);
+            TEST_ASSERT(res.ensure_capacity(s, pos, step, err, -1, prot_chunk));
+            TEST_ASSERT(sm.append_prefill(s, step).ok);
+            res.on_tokens_written(s, pos, pos + step);
+            pos += step;
+        }
+        TEST_ASSERT(res.is_chunk_resident(s, prot_chunk));
+        TEST_ASSERT(res.truncate(s, r_unaligned));
+        std::vector<int32_t> blocks;
+        int rt = 0, pt = 0;
+        TEST_ASSERT(res.build_active_block_table(s, r_unaligned, blocks, rt, pt));
+        res.clear(s);
+        sm.retire(s);
+    }
+    TEST_ASSERT(pool.free_block_count() == 200);
 }
 
 TEST_CASE(KvSlotResidencyFixture, test_prefill_output_committed_tokens_protocol) {

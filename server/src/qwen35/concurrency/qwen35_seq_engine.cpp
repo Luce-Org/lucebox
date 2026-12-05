@@ -1864,7 +1864,13 @@ void Qwen35SeqEngine::kvflash_clear_slot(int slot) {
     kvflash_res_tokens_[(size_t)slot] = 0;
     kvflash_slot_r_[(size_t)slot] = -1;
     kvflash_recalled_[(size_t)slot] = 0;
-    kvflash_tr_slots_[(size_t)slot].clear();
+    if (slot < (int)kvflash_tr_slots_.size()) {
+        const auto & p1 = kvflash_tr_slots_[(size_t)slot].pass1_capture;
+        if (p1.status == PrefixStoreEvent::Status::saved && p1.ticket.checkpoint.valid()) {
+            discard_prefix_store(p1.ticket.checkpoint);
+        }
+        kvflash_tr_slots_[(size_t)slot].clear();
+    }
 }
 
 bool Qwen35SeqEngine::kvflash_init_slot(
@@ -2117,8 +2123,17 @@ Qwen35SeqEngine::PrefillStage Qwen35SeqEngine::stage_prefill_chunk(
     };
     if (kvflash_) {
         const uint64_t ep_before = kvflash_->epoch(slot);
+        int tr_protected_chunk = -1;
+        if (slot >= 0 && slot < (int)kvflash_tr_slots_.size()) {
+            const ThinkRewindSlot & tr = kvflash_tr_slots_[(size_t)slot];
+            if ((tr.phase == TrPhase::ArmedAtR || tr.phase == TrPhase::CapturingThink) &&
+                tr.r_pos > 0 && (tr.r_pos % kvflash_->chunk_tokens()) != 0) {
+                tr_protected_chunk = tr.r_pos / kvflash_->chunk_tokens();
+            }
+        }
         std::string kerr;
-        if (!kvflash_->ensure_capacity(slot, stage.kv_pos, stage.chunk, kerr)) {
+        if (!kvflash_->ensure_capacity(slot, stage.kv_pos, stage.chunk, kerr,
+                                       /*decode_start_pos=*/-1, tr_protected_chunk)) {
             if (kvflash_mutated && kvflash_->epoch(slot) != ep_before) *kvflash_mutated = true;
             undo_tr_push();
             fail_prefill(slot, prefill_outputs, kerr.c_str(),
@@ -4165,16 +4180,24 @@ SeqEngine::StepResult Qwen35SeqEngine::step(const StepPlan & plan) {
                 }
             }
         }
-        if (capture.valid() &&
-            slots_.slot(slot).cur_pos == capture.checkpoint.tokens) {
-            out.prefix_store = capture_prefix(slot, capture);
-            slots_.slot(slot).pending_capture = {};
-        }
         const bool tr_active = kvflash_ && kvflash_think_rewind_n_ > 0 &&
             b_.kvflash_prefill_reselect_ == 5 &&
             slot < (int)kvflash_tr_slots_.size() &&
             (kvflash_tr_slots_[(size_t)slot].phase == TrPhase::ArmedAtR ||
              kvflash_tr_slots_[(size_t)slot].phase == TrPhase::CapturingThink);
+        if (capture.valid() &&
+            slots_.slot(slot).cur_pos == capture.checkpoint.tokens) {
+            PrefixStoreEvent ev = capture_prefix(slot, capture);
+            slots_.slot(slot).pending_capture = {};
+            if (tr_active && capture.checkpoint.tokens > kvflash_tr_slots_[(size_t)slot].r_pos) {
+                // Defer publishing Pass-1 captures past R until TF-Rewind resolves:
+                // publish on KeepPass1, or re-arm pending_capture on Rewound so Pass 2
+                // overwrites the reserved slot with clean post-recall KV + recurrent state.
+                kvflash_tr_slots_[(size_t)slot].pass1_capture = std::move(ev);
+            } else {
+                out.prefix_store = std::move(ev);
+            }
+        }
         if (prefills[i].commit) {
             out.status = PrefillOutput::Status::completed;
             Qwen35Slot & seq = slots_.slot(slot);
@@ -4277,20 +4300,35 @@ SeqEngine::StepResult Qwen35SeqEngine::step(const StepPlan & plan) {
                 if (is_eos_tok(first_tok, b_.w_) || sched_tr_cap == 0) {
                     const TrOutcome tr_res = kvflash_tr_evaluate(
                         slot, /*is_early_eos=*/is_eos_tok(first_tok, b_.w_));
+                    PrefixStoreEvent p1_cap = std::move(tr.pass1_capture);
                     tr.clear();
                     tr.phase = TrPhase::Done;
                     if (!kvflash_->k2_ws_healthy()) {
+                        if (p1_cap.status == PrefixStoreEvent::Status::saved &&
+                            p1_cap.ticket.checkpoint.valid()) {
+                            discard_prefix_store(p1_cap.ticket.checkpoint);
+                        }
                         result.state_clean = false;
                         return fail_step("kvflash K2 workspace poisoned during think-rewind evaluation");
                     }
                     if (tr_res == TrOutcome::Rewound) {
+                        if (p1_cap.ticket.valid()) {
+                            slots_.slot(slot).pending_capture = p1_cap.ticket;
+                        }
                         out.status = PrefillOutput::Status::advanced;
                         out.token = -1;
                     } else if (tr_res == TrOutcome::Failed) {
+                        if (p1_cap.status == PrefixStoreEvent::Status::saved &&
+                            p1_cap.ticket.checkpoint.valid()) {
+                            discard_prefix_store(p1_cap.ticket.checkpoint);
+                        }
                         out.status = PrefillOutput::Status::failed;
                         out.token = -1;
                         out.error = "kvflash think-rewind state restore failed";
                     } else {
+                        if (p1_cap.attempted()) {
+                            out.prefix_store = std::move(p1_cap);
+                        }
                         slots_.commit_prefill(slot);
                     }
                 } else {
@@ -4333,18 +4371,30 @@ SeqEngine::StepResult Qwen35SeqEngine::step(const StepPlan & plan) {
                     const bool is_early_eos =
                         hit_eos && (int)tr.committed_toks.size() < kvflash_think_rewind_n_;
                     const TrOutcome tr_res = kvflash_tr_evaluate(slot, is_early_eos);
+                    PrefixStoreEvent p1_cap = std::move(tr.pass1_capture);
                     if (!kvflash_->k2_ws_healthy()) {
+                        if (p1_cap.status == PrefixStoreEvent::Status::saved &&
+                            p1_cap.ticket.checkpoint.valid()) {
+                            discard_prefix_store(p1_cap.ticket.checkpoint);
+                        }
                         tr.clear();
                         tr.phase = TrPhase::Done;
                         result.state_clean = false;
                         return fail_step("kvflash K2 workspace poisoned during think-rewind evaluation");
                     }
                     if (tr_res == TrOutcome::Rewound) {
+                        if (p1_cap.ticket.valid()) {
+                            slots_.slot(slot).pending_capture = p1_cap.ticket;
+                        }
                         tr.clear();
                         tr.phase = TrPhase::Done;
                         out.status = PrefillOutput::Status::advanced;
                         out.token = -1;
                     } else if (tr_res == TrOutcome::Failed) {
+                        if (p1_cap.status == PrefixStoreEvent::Status::saved &&
+                            p1_cap.ticket.checkpoint.valid()) {
+                            discard_prefix_store(p1_cap.ticket.checkpoint);
+                        }
                         tr.clear();
                         tr.phase = TrPhase::Done;
                         out.committed_tokens.clear();
@@ -4352,6 +4402,9 @@ SeqEngine::StepResult Qwen35SeqEngine::step(const StepPlan & plan) {
                         out.token = -1;
                         out.error = "kvflash think-rewind state restore failed";
                     } else {
+                        if (p1_cap.attempted()) {
+                            out.prefix_store = std::move(p1_cap);
+                        }
                         out.committed_tokens = std::move(tr.committed_toks);
                         out.token = tr.pending_tok;
                         out.status = PrefillOutput::Status::completed;

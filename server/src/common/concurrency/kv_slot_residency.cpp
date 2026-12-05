@@ -604,7 +604,7 @@ bool KvSlotResidency::would_evict(
 
 bool KvSlotResidency::ensure_capacity(
         int slot, int cur_pos, int add_tokens, std::string & error,
-        int decode_start_pos) {
+        int decode_start_pos, int protected_chunk) {
     if (slot < 0 || slot >= (int)slots_.size()) return false;
     SlotState & st = slots_[(size_t)slot];
     if (!st.active || add_tokens <= 0) return true;
@@ -648,7 +648,8 @@ bool KvSlotResidency::ensure_capacity(
     if (decode_start_chunk >= 0) {
         for (int c = decode_start_chunk; c < lim; ++c) {
             const Chunk & ch = st.chunks[(size_t)c];
-            if (ch.resident && !ch.pinned && c != 0 && c >= st.pinned_chunks && c < tail_floor) {
+            if (ch.resident && !ch.pinned && c != 0 && c != protected_chunk &&
+                c >= st.pinned_chunks && c < tail_floor) {
                 ++gen_resident;
             }
         }
@@ -660,7 +661,8 @@ bool KvSlotResidency::ensure_capacity(
             for (int c = decode_start_chunk; c < lim; ++c) {
                 if (picked_mask[(size_t)c]) continue;
                 const Chunk & ch = st.chunks[(size_t)c];
-                if (!ch.resident || ch.pinned || c == 0 || c < st.pinned_chunks || c >= tail_floor) continue;
+                if (!ch.resident || ch.pinned || c == 0 || c == protected_chunk ||
+                    c < st.pinned_chunks || c >= tail_floor) continue;
                 if (best < 0 || ch.last_use < best_use) {
                     best = c; best_use = ch.last_use;
                 }
@@ -674,7 +676,8 @@ bool KvSlotResidency::ensure_capacity(
             for (int c = 0; c < lim; ++c) {
                 if (picked_mask[(size_t)c]) continue;
                 const Chunk & ch = st.chunks[(size_t)c];
-                if (!ch.resident || ch.pinned || c == 0 || c < st.pinned_chunks || c >= tail_floor) continue;
+                if (!ch.resident || ch.pinned || c == 0 || c == protected_chunk ||
+                    c < st.pinned_chunks || c >= tail_floor) continue;
                 if (!ch.recalled) {
                     if (best < 0 || best_recalled || ch.last_use < best_use) {
                         best = c; best_recalled = false; best_use = ch.last_use;
@@ -1044,6 +1047,14 @@ bool KvSlotResidency::truncate(int slot, int new_pos) {
     if (slot < 0 || slot >= (int)slots_.size() || new_pos < 0) return false;
     SlotState & st = slots_[(size_t)slot];
     if (!st.active) return false;
+    // A non-chunk-aligned rewind point must still have its partial boundary chunk
+    // resident so pre-R blocks are never holes after truncation.
+    if (new_pos % cfg_.chunk_tokens != 0) {
+        const int rc = new_pos / cfg_.chunk_tokens;
+        if (rc >= (int)st.chunks.size() || !st.chunks[(size_t)rc].resident) {
+            return false;
+        }
+    }
     if (pool_.truncate_logical_blocks(st.handle, (uint32_t)new_pos) != PagedKvStatus::Ok) {
         return false;
     }
