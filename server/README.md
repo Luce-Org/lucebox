@@ -354,24 +354,26 @@ are allocation caps; no RAM is reserved until a request is suspended.
 Linux uses `MemAvailable`, bounded by the current cgroup v2 and its visible
 ancestors' remaining memory limits. Windows uses available physical RAM.
 
-#### Why HTTP PFlash rewriting is bypassed under concurrent KVFlash Mode 5
+#### How HTTP Unified PFlash v3 cooperates with concurrent KVFlash Mode 5
 
-When concurrent paged serving runs with `--kvflash` Mode 5 (`--kvflash-policy drafter`),
-Mode 5 owns the PFlash v3 drafter exclusively as a chunk scorer over the **raw** token
-stream, paired with Think-then-Rewind (`TF-Rewind`) + GPU-K2 exact-mass scoring over
-KVFlash's lossless Q8 host archive. HTTP Unified prompt rewriting (`--pflash on`) is
-automatically bypassed in this mode (while remaining active whenever Mode 5 is off)
-because stacking lossy prompt rewriting with KVFlash Mode 5 fails on three axes:
+When concurrent paged serving runs with both `--pflash on` (using the default adaptive
+release profile: `8K` threshold, `0.45→0.24` curve, `seg-reranker.gguf`, and `ViewStore`
+multi-turn recall) and `--kvflash` Mode 5 (`--kvflash-policy drafter` + `TF-Rewind`),
+the two systems split responsibilities cleanly so the `0.8B` drafter never runs twice on
+divergent streams:
 
-1. **Unrecoverable amnesia:** Tokens deleted by PFlash before target prefill never enter
-   KVFlash's Q8 host archive, so `TF-Rewind` and GPU-K2 cannot recall dropped file
-   snippets, tool outputs, or needles (measured `3/5` vs `5/5` Turn-1 recall at `C=5 × 100K`).
-2. **Double drafter scoring & contention:** HTTP Unified scores the raw prompt on the
-   drafter GPU and rewrites it into a shorter stream; Mode 5 then scores the divergent
-   rewritten stream from scratch on the same drafter lock, thrashing drafter sessions
-   (`76%` Mode-5 wait and `3×` slower Turn-2 TTFT: `63.6 s` vs `20.9 s`).
-3. **Prefix-cache drift:** Rewritten prompts break prefix continuity whenever splice
-   decisions change across turns and disable concurrent disk KV caching for compressed jobs.
+1. **Localized prompts (`eff < 0.58`, rewritten by PFlash v3):** HTTP Unified PFlash v3
+   scores and compresses the prompt once on `hip:1` (~3–4× shorter target prefill) while
+   retaining all dropped units in `ViewStore` for Turn-2+ recall and prefix-cache reuse.
+   `Qwen35SeqEngine` skips Mode 5's duplicate `0.8B` drafter pass on compressed prompts
+   and manages KVFlash's VRAM pool directly via **GPU-K2 exact-mass `TF-Rewind`** (~60 ms,
+   zero `hip:1` drafter contention).
+2. **Diffuse prompts (`eff >= 0.58`, served whole via adaptive bypass) or `< 8K` prompts:**
+   The raw prompt is served uncompressed, and Mode 5 + `TF-Rewind` manages KVFlash's
+   lossless Q8 host archive as usual.
+3. **Avoid overriding `--prefill-keep-ratio` / `--prefill-threshold` manually** when using
+   PFlash v3 with KVFlash, as explicit overrides disable `pflash_adaptive_keep` and its
+   automatic diffuse-prompt bypass.
 Unknown memory reporting (including cgroup v1 memory control) disables
 automatic offload; an explicit MiB cap remains available. The resolved byte
 cap is logged at startup and exposed in `/props` under

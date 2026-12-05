@@ -694,6 +694,10 @@ void HttpServer::scheduler_loop(SeqEngine & engine) {
 
         // Admission only claims the slot and queues the prompt. Prefill
         // advances one chunk per engine step alongside live decode.
+        // When HTTP Unified PFlash v3 already compressed this prompt (preserving
+        // discarded units in ViewStore), skip Mode 5's duplicate 0.8B drafter
+        // forward on hip:1 and manage KVFlash's pool via GPU-K2 TF-Rewind.
+        cache_plan.plan.skip_mode5_drafter = (req.client_prompt_tokens >= 0);
         const PrefixStorePlan & requested_plan = cache_plan.plan;
         auto ar = req.images
             ? engine.admit_images(

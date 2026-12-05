@@ -232,11 +232,16 @@ private:
     int prefill_quantum_;
     bool target_is_uma_ = false;
 
+    AdmitResult admit_cold(uint64_t request_id,
+                           const std::vector<int32_t> & prompt,
+                           const SamplerCfg & sampler,
+                           bool skip_mode5_drafter);
     bool upload_block_table_delta(int slot, int first_block,
                                   const int32_t * blocks, size_t count);
     bool kvflash_init_slot(int slot, const std::vector<int32_t> & prompt,
                            const uint32_t * shared_blocks,
-                           uint32_t shared_block_count, int shared_tokens);
+                           uint32_t shared_block_count, int shared_tokens,
+                           bool skip_drafter = false);
     bool kvflash_sync_slot_table(int slot, int cur_pos, int chunk_start_pos,
                                  int & out_res_tokens, int & out_prefix_res_tokens);
     void kvflash_clear_slot(int slot);
@@ -339,6 +344,7 @@ private:
     std::vector<int>      kvflash_res_tokens_;
     std::vector<int>      kvflash_slot_r_;
     std::vector<uint8_t>  kvflash_recalled_;
+    std::vector<uint8_t>  kvflash_skip_drafter_;
     std::vector<int32_t>  kvflash_active_blocks_;
     enum class TrPhase : uint8_t { Inactive = 0, ArmedAtR, CapturingThink, Done };
     struct ThinkRewindSlot {

@@ -1895,13 +1895,7 @@ HttpServer::HttpServer(luce::engine::LuceEngine & engine,
     // without per-candidate scores, an IPC drafter), a bad tool list, or an invalid recall gate fails startup.
     // Defaults: every tool's output may be paged (PFLASH_REGION_TOOLS unset = "*"; set it empty for none) and
     // recall is gated at theta 0.075 (PFLASH_RECALL_GATE; "off" = ungated recall).
-    if (config_.pflash && kvflash_mode5_owns_drafter()) {
-        std::fprintf(stderr,
-            "[pflash-unified] bypassed: concurrent KVFlash Mode 5 owns the PFlash v3 drafter "
-            "as raw-stream scorer (avoids dropped archive evidence, duplicate drafter forwards, "
-            "and prefix-cache drift)\n");
-        std::fflush(stderr);
-    } else if (config_.pflash) {
+    if (config_.pflash) {
         const auto fail = [] (const std::string & message) {
             std::fprintf(stderr, "[pflash-unified] ERROR: %s\n", message.c_str());
             std::fflush(stderr);

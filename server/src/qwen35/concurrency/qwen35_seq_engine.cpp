@@ -128,6 +128,7 @@ Qwen35SeqEngine::Qwen35SeqEngine(
         kvflash_res_tokens_.assign(static_cast<size_t>(n_slots), 0);
         kvflash_slot_r_.assign(static_cast<size_t>(n_slots), -1);
         kvflash_recalled_.assign(static_cast<size_t>(n_slots), 0);
+        kvflash_skip_drafter_.assign(static_cast<size_t>(n_slots), 0);
         kvflash_tr_slots_.resize(static_cast<size_t>(n_slots));
         if (b_.kvflash_prefill_reselect_ == 5) {
             if (const char * tr_env = std::getenv("LUCE_KVFLASH_THINK_REWIND"); tr_env && *tr_env) {
@@ -356,6 +357,7 @@ bool Qwen35SeqEngine::reinstate_device_state(std::string & error) {
         std::fill(kvflash_res_tokens_.begin(), kvflash_res_tokens_.end(), 0);
         std::fill(kvflash_slot_r_.begin(), kvflash_slot_r_.end(), -1);
         std::fill(kvflash_recalled_.begin(), kvflash_recalled_.end(), 0);
+        std::fill(kvflash_skip_drafter_.begin(), kvflash_skip_drafter_.end(), 0);
         kvflash_start_scorer_thread();
     }
     if (fixed_chain_ready_ && !init_slot_feature_mirrors()) {
@@ -790,6 +792,14 @@ SeqEngine::AdmitResult Qwen35SeqEngine::admit(
         uint64_t request_id,
         const std::vector<int32_t> & prompt,
         const SamplerCfg & sampler) {
+    return admit_cold(request_id, prompt, sampler, /*skip_mode5_drafter=*/false);
+}
+
+SeqEngine::AdmitResult Qwen35SeqEngine::admit_cold(
+        uint64_t request_id,
+        const std::vector<int32_t> & prompt,
+        const SamplerCfg & sampler,
+        bool skip_mode5_drafter) {
     AdmitResult result = slots_.admit(request_id, prompt, sampler);
     while (short_of_blocks(result) && evict_one_gpu_prefix()) {
         result = slots_.admit(request_id, prompt, sampler);
@@ -804,7 +814,7 @@ SeqEngine::AdmitResult Qwen35SeqEngine::admit(
         clear_slot_images(result.slot);
         reset_recurrent_slot(b_.cache_, result.slot);
         reset_slot_draft_kv(result.slot);
-        kvflash_init_slot(result.slot, prompt, nullptr, 0, 0);
+        kvflash_init_slot(result.slot, prompt, nullptr, 0, 0, skip_mode5_drafter);
     }
     return result;
 }
@@ -1039,7 +1049,8 @@ bool Qwen35SeqEngine::prefix_checkpoint_restorable(PrefixStoreRef checkpoint) co
     const auto & ksnap = kvflash_prefix_snapshots_[(size_t)ridx];
     const auto & psnap = b_.prefix_snapshots_[ridx];
     return ksnap.valid() && ksnap.tokens == checkpoint.tokens &&
-           psnap.ctx && psnap.cur_pos == checkpoint.tokens &&
+           psnap.ctx && psnap.layout == PrefixSnapshot::Layout::paged &&
+           psnap.cur_pos == checkpoint.tokens &&
            ksnap.generation == psnap.generation;
 }
 
@@ -1176,6 +1187,7 @@ SeqEngine::AdmitResult Qwen35SeqEngine::admit_with_prefix(
                 kvflash_uploaded_epoch_[(size_t)slot] = 0;
                 kvflash_res_tokens_[(size_t)slot] = 0;
                 kvflash_recalled_[(size_t)slot] = 0;
+                kvflash_skip_drafter_[(size_t)slot] = plan.skip_mode5_drafter ? 1 : 0;
                 kvflash_slot_r_[(size_t)slot] = -1;
                 kvflash_tr_slots_[(size_t)slot].clear();
                 if (b_.kvflash_prefill_reselect_ == 5 && kvflash_->config().recall_chunks > 0 &&
@@ -1196,7 +1208,8 @@ SeqEngine::AdmitResult Qwen35SeqEngine::admit_with_prefix(
                             kvflash_->budget_chunks(),
                             pin_res,
                             kvflash_->config().recall_chunks);
-                        if (gate.skip == KvFlashRecallSkip::None && kvflash_async_enabled_) {
+                        if (gate.skip == KvFlashRecallSkip::None && kvflash_async_enabled_ &&
+                            !plan.skip_mode5_drafter) {
                             kvflash_enqueue_score(slot, prompt);
                         }
                     }
@@ -1243,7 +1256,7 @@ SeqEngine::AdmitResult Qwen35SeqEngine::admit_with_prefix(
                 ? gpu_prefix_pins_[static_cast<size_t>(pin_src_idx)].blocks.data()
                 : nullptr;
             restored = kvflash_init_slot(slot, prompt, sh_ptr, (uint32_t)shared_blocks_used,
-                                         plan.restore.tokens);
+                                         plan.restore.tokens, plan.skip_mode5_drafter);
         }
         const uint64_t restore_elapsed_us =
             (uint64_t)std::chrono::duration_cast<std::chrono::microseconds>(
@@ -1253,7 +1266,7 @@ SeqEngine::AdmitResult Qwen35SeqEngine::admit_with_prefix(
             discard_prefix_store(plan.restore);
             kvflash_clear_slot(slot);
             slots_.retire(slot);
-            result = admit(request_id, prompt, sampler);
+            result = admit_cold(request_id, prompt, sampler, plan.skip_mode5_drafter);
             result.prefix_store.invalidated = plan.restore;
             if (result.status != AdmitResult::Status::admitted) {
                 result.error =
@@ -1294,7 +1307,7 @@ SeqEngine::AdmitResult Qwen35SeqEngine::admit_with_prefix(
             restored_kv_generation_[(size_t)slot] = 0;
         }
         reset_recurrent_slot(b_.cache_, slot);
-        kvflash_init_slot(slot, prompt, nullptr, 0, 0);
+        kvflash_init_slot(slot, prompt, nullptr, 0, 0, plan.skip_mode5_drafter);
     }
 
     const int admitted_slot = result.slot;
@@ -1876,6 +1889,7 @@ void Qwen35SeqEngine::kvflash_clear_slot(int slot) {
     kvflash_res_tokens_[(size_t)slot] = 0;
     kvflash_slot_r_[(size_t)slot] = -1;
     kvflash_recalled_[(size_t)slot] = 0;
+    kvflash_skip_drafter_[(size_t)slot] = 0;
     if (slot < (int)kvflash_tr_slots_.size()) {
         const auto & p1 = kvflash_tr_slots_[(size_t)slot].pass1_capture;
         if (p1.status == PrefixStoreEvent::Status::saved && p1.ticket.checkpoint.valid()) {
@@ -1888,7 +1902,7 @@ void Qwen35SeqEngine::kvflash_clear_slot(int slot) {
 bool Qwen35SeqEngine::kvflash_init_slot(
         int slot, const std::vector<int32_t> & prompt,
         const uint32_t * shared_blocks, uint32_t shared_block_count,
-        int shared_tokens) {
+        int shared_tokens, bool skip_drafter) {
     if (!kvflash_ || slot < 0 || slot >= (int)kvflash_uploaded_epoch_.size()) return true;
     const int preamble_end = kvflash_->config().preamble_reserve_tokens > 0
         ? kvflash_preamble_end(prompt, b_.w_.im_start_id, b_.w_.system_id, b_.w_.user_id) : 0;
@@ -1898,6 +1912,7 @@ bool Qwen35SeqEngine::kvflash_init_slot(
     kvflash_uploaded_epoch_[(size_t)slot] = 0;
     kvflash_res_tokens_[(size_t)slot] = shared_tokens;
     kvflash_recalled_[(size_t)slot] = 0;
+    kvflash_skip_drafter_[(size_t)slot] = skip_drafter ? 1 : 0;
     kvflash_slot_r_[(size_t)slot] = -1;
     kvflash_tr_slots_[(size_t)slot].clear();
     if (b_.kvflash_prefill_reselect_ == 5 && kvflash_->config().recall_chunks > 0) {
@@ -1917,7 +1932,7 @@ bool Qwen35SeqEngine::kvflash_init_slot(
                 kvflash_->budget_chunks(),
                 pin_res,
                 kvflash_->config().recall_chunks);
-            if (gate.skip == KvFlashRecallSkip::None && kvflash_async_enabled_) {
+            if (gate.skip == KvFlashRecallSkip::None && kvflash_async_enabled_ && !skip_drafter) {
                 kvflash_enqueue_score(slot, prompt);
             }
         }
@@ -2020,8 +2035,9 @@ Qwen35SeqEngine::PrefillStage Qwen35SeqEngine::stage_prefill_chunk(
                 kvflash_->budget_chunks(),
                 kvflash_->effective_pin_reserve_chunks(slot),
                 kvflash_->config().recall_chunks);
+            const bool skip_m5 = kvflash_skip_drafter_[(size_t)slot] != 0;
             if (gate.skip == KvFlashRecallSkip::None && b_.kvflash_prefill_reselect_ == 5 &&
-                kvflash_async_enabled_ && allow_defer_score && kvflash_score_pending(slot)) {
+                !skip_m5 && kvflash_async_enabled_ && allow_defer_score && kvflash_score_pending(slot)) {
                 // Async drafter job is still running; yield this slot so other
                 // ready decode/prefill lanes do not stall behind the FIFO worker.
                 stage.deferred = true;
@@ -2029,6 +2045,18 @@ Qwen35SeqEngine::PrefillStage Qwen35SeqEngine::stage_prefill_chunk(
             }
             kvflash_recalled_[(size_t)slot] = 1;
             if (gate.skip == KvFlashRecallSkip::None && b_.kvflash_prefill_reselect_ == 5) {
+                if (skip_m5) {
+                    // HTTP Unified PFlash v3 already scored & compressed this prompt on hip:1.
+                    // Skip the duplicate drafter pass and let GPU-K2 exact-mass TF-Rewind
+                    // manage the KVFlash VRAM pool directly.
+                    if (kvflash_think_rewind_n_ > 0) {
+                        std::fprintf(stderr,
+                            "[parallel-kvflash] slot=%d pflash-coop @R=%d end=%d: skipping duplicate "
+                            "Mode-5 drafter pass, arming GPU-K2 TF-Rewind directly\n",
+                            slot, r_pos, seq.prompt_len);
+                        kvflash_tr_arm_at_r(slot, r_pos, seq.prompt_len, {});
+                    }
+                } else {
                 const auto t_wait = std::chrono::steady_clock::now();
                 std::vector<float> scores;
                 double ms = 0.0;
@@ -2083,6 +2111,7 @@ Qwen35SeqEngine::PrefillStage Qwen35SeqEngine::stage_prefill_chunk(
                         "falling back to GPU-K2 QK scoring (TF-Rewind)\n",
                         slot, r_pos);
                     kvflash_tr_arm_at_r(slot, r_pos, seq.prompt_len, {});
+                }
                 }
             }
         }
