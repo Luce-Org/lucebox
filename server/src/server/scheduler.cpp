@@ -649,13 +649,19 @@ void HttpServer::scheduler_loop(SeqEngine & engine) {
         // Unsupported engines never receive a plan, so cold fallback cannot
         // invalidate a valid entry.
         KvPlan cache_plan;
-        const bool prefix_supported = kv_cache_.plans(static_cast<bool>(req.images));
+        const int img_prefix_cap = req.images ? req.images->first_image_begin() : -1;
+        const bool prefix_supported = req.images
+            ? kv_cache_.plans_text_head(img_prefix_cap)
+            : kv_cache_.plans(false);
         if (prefix_supported) {
             KvPlanQuery query;
             query.owner = job;
             query.request_id = req.response_id.c_str();
             query.prompt = &req.prompt_tokens;
-            query.disk_policy = req.disk_cache_policy;
+            query.disk_policy = req.images
+                ? DiskPrefixCachePolicy{DiskPrefixCacheMode::Off, 0}
+                : req.disk_cache_policy;
+            query.max_prefix_tokens = img_prefix_cap;
             // The shared-prefix cut, as on the single-sequence path: found
             // once, before this request's own region joins the ring (a
             // request planned again after a disk read keeps it).
@@ -691,7 +697,8 @@ void HttpServer::scheduler_loop(SeqEngine & engine) {
         const PrefixStorePlan & requested_plan = cache_plan.plan;
         auto ar = req.images
             ? engine.admit_images(
-                  next_request_id, req.prompt_tokens, req.sampler, req.images)
+                  next_request_id, req.prompt_tokens, req.sampler, req.images,
+                  prefix_supported ? &requested_plan : nullptr)
             : prefix_supported
             ? engine.admit_with_prefix(
                   next_request_id, req.prompt_tokens, req.sampler,
@@ -1815,7 +1822,9 @@ void HttpServer::scheduler_loop(SeqEngine & engine) {
                 const ParsedRequest & captured_req = s.job->req;
                 kv_cache_.captured(
                     s.cache_capture, out.prefix_store, captured_req.prompt_tokens,
-                    captured_req.disk_cache_policy.mode,
+                    captured_req.images
+                        ? DiskPrefixCacheMode::Off
+                        : captured_req.disk_cache_policy.mode,
                     [&]() { return session_replay_blob(captured_req, nullptr); });
                 if (out.prefix_store.status == PrefixStoreEvent::Status::saved) {
                     s.keep_prefix_slot =

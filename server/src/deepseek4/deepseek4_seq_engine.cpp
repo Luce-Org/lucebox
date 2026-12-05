@@ -166,7 +166,9 @@ bool DeepSeek4SeqEngine::supports_images() const {
 
 SeqEngine::AdmitResult DeepSeek4SeqEngine::admit_images(
         uint64_t request_id, const std::vector<int32_t> & prompt,
-        const SamplerCfg & sampler, const ImagePromptHandle & images) {
+        const SamplerCfg & sampler, const ImagePromptHandle & images,
+        const PrefixStorePlan * prefix_plan) {
+    (void)prefix_plan;
     AdmitResult refused;
     refused.status = AdmitResult::Status::failed;
     // Image blocks prefill whole (V4's attend bidirectionally; V4.1's carry

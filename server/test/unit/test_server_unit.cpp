@@ -22655,5 +22655,42 @@ TEST_CASE(ServerUnitFixture, test_concurrent_post_decode_prefix_capture_and_fall
         TEST_ASSERT(!validate_step_result(plan, res, /*slot_count=*/2).empty());
     }
 
+    // 7) Vision text-head prefix caching V1: plans_text_head & max_prefix_tokens
+    // cap both lookup and capture at first_image_begin (never aliasing post-image pixels).
+    {
+        TEST_ASSERT(!kv.plans(true));
+        TEST_ASSERT(!kv.plans_text_head(0));
+        TEST_ASSERT(!kv.plans_text_head(-1));
+        TEST_ASSERT(kv.plans_text_head(300));
+
+        // Prompt matches cached 700-tok checkpoint, but an image starts at token 350:
+        // capped plan must restore slot 0 (300 <= 350), NEVER post-image slot 700!
+        std::vector<int32_t> vis_prompt = full_tokens;
+        vis_prompt.push_back(88);
+        const std::vector<int> vis_bounds = {300, 320, 700};
+        KvPlanQuery q;
+        q.prompt = &vis_prompt;
+        q.precomputed_boundaries = &vis_bounds;
+        q.max_prefix_tokens = 350;
+        KvPlan vp;
+        TEST_ASSERT(kv.plan(q, vp) == KvCache::PlanStatus::ready);
+        TEST_ASSERT(vp.plan.restore.valid());
+        TEST_ASSERT(vp.plan.restore.tokens == 300);
+        TEST_ASSERT(vp.plan.capture.valid());
+        TEST_ASSERT(vp.plan.capture.checkpoint.tokens == 320);
+        vp.capture.cancel();
+
+        // Forced cut beyond max_prefix_tokens is ignored; cap=250 finds neither 300 nor 700.
+        KvPlanQuery q2;
+        q2.prompt = &vis_prompt;
+        q2.precomputed_boundaries = &vis_bounds;
+        q2.forced_cut = 700;
+        q2.max_prefix_tokens = 250;
+        KvPlan vp2;
+        TEST_ASSERT(kv.plan(q2, vp2) == KvCache::PlanStatus::ready);
+        TEST_ASSERT(!vp2.plan.restore.valid());
+        TEST_ASSERT(!vp2.plan.capture.valid());
+    }
+
     unlink(path.c_str());
 }
