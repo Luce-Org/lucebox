@@ -494,16 +494,24 @@ KvCache::PlanStatus KvCache::plan(const KvPlanQuery & query, KvPlan & out) {
         read_.reset();
         const int pos = snap.cur_pos();
         if (!snap.empty() && disk_.adopt(std::move(snap), engine.staging())) {
-            // A pinned prefix's file: the hit keeps the pin from expiring.
-            if (shared_ && shared_->learns()) {
-                const std::vector<int32_t> key(prompt.begin(), prompt.begin() + probe.len);
-                if (const auto pin = pinned_file(key)) pins_->hit(pin->id, disk_.layout_name());
+            if (!engine.restorable(engine.staging(), pos)) {
+                engine.discard(engine.staging(), pos);
+                std::fprintf(stderr,
+                    "[disk-cache] %s: disk state pos=%d not restorable by engine, %s\n",
+                    query.request_id, pos,
+                    plan.restore.valid() ? "restoring from RAM" : "prefilling");
+            } else {
+                // A pinned prefix's file: the hit keeps the pin from expiring.
+                if (shared_ && shared_->learns()) {
+                    const std::vector<int32_t> key(prompt.begin(), prompt.begin() + probe.len);
+                    if (const auto pin = pinned_file(key)) pins_->hit(pin->id, disk_.layout_name());
+                }
+                out.disk_restore = true;
+                out.restore_slot = -1;
+                restore_kv_slot = -1;
+                plan.restore_kv = {};
+                plan.restore = EngineCheckpoints::ref(engine.staging(), pos);
             }
-            out.disk_restore = true;
-            out.restore_slot = -1;
-            restore_kv_slot = -1;
-            plan.restore_kv = {};
-            plan.restore = EngineCheckpoints::ref(engine.staging(), pos);
         } else {
             std::fprintf(stderr, "[disk-cache] %s: disk state unusable, %s\n",
                 query.request_id,

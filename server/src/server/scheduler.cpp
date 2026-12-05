@@ -1010,8 +1010,9 @@ void HttpServer::scheduler_loop(SeqEngine & engine) {
     };
     std::thread pflash_thread;
     if (pflash_concurrent) {
-        pflash_thread = std::thread([&pflash_stage, pflash_prepare,
+        pflash_thread = std::thread([this, &pflash_stage, pflash_prepare,
                                      requeue_prepared] {
+            int head_bypasses = 0;
             for (;;) {
                 ServerJob * job = nullptr;
                 {
@@ -1020,8 +1021,32 @@ void HttpServer::scheduler_loop(SeqEngine & engine) {
                         return pflash_stage.stop || !pflash_stage.jobs.empty();
                     });
                     if (pflash_stage.stop) return;
-                    job = pflash_stage.jobs.front();
-                    pflash_stage.jobs.pop_front();
+                    // Avoid head-of-line stalls where ~0.5s ViewStore continuations
+                    // queue behind ~23s cold Turn-1 PFlash compresses. Cap overtaking
+                    // at 2 consecutive picks so cold jobs never starve, and let a
+                    // disconnected head drain immediately.
+                    size_t pick = 0;
+                    const ServerJob * head = pflash_stage.jobs.front();
+                    if (!head->client_disconnected.load(std::memory_order_acquire) &&
+                        head_bypasses < 2 &&
+                        pflash_unified_views_.lineages_continued_by(
+                            head->req.prompt_tokens).empty()) {
+                        const size_t scan = std::min<size_t>(pflash_stage.jobs.size(), 8);
+                        for (size_t i = 1; i < scan; ++i) {
+                            const ServerJob * cand = pflash_stage.jobs[i];
+                            if (cand->client_disconnected.load(std::memory_order_acquire)) {
+                                continue;
+                            }
+                            if (!pflash_unified_views_.lineages_continued_by(
+                                    cand->req.prompt_tokens).empty()) {
+                                pick = i;
+                                break;
+                            }
+                        }
+                    }
+                    job = pflash_stage.jobs[pick];
+                    pflash_stage.jobs.erase(pflash_stage.jobs.begin() + (ptrdiff_t)pick);
+                    head_bypasses = (pick == 0) ? 0 : (head_bypasses + 1);
                 }
                 pflash_prepare(job);
                 job->pflash_prepared = true;

@@ -3604,7 +3604,7 @@ RoutingAdmission HttpServer::enqueue_request_and_wait(SocketHandle fd, ParsedReq
             }
             if (stream_ready) {
                 maybe_send_job_heartbeat(&job, /*peer_read_closed=*/true);
-            } else if (saw_connected) {
+            } else if (saw_connected && !job.req.stream) {
                 job.client_disconnected.store(true, std::memory_order_release);
             }
         }
