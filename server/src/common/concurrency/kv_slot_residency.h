@@ -95,7 +95,9 @@ public:
     bool apply_recall(int slot, int r_pos, int prompt_end,
                       const std::vector<float> & chunk_scores,
                       int recall_unit, std::vector<int> * picked_out,
-                      std::string & error);
+                      std::string & error,
+                      const std::vector<int> * forced_units = nullptr,
+                      size_t * restored_chunks_out = nullptr);
 
     // Upgrade A1: score chunks [0, sealed) directly on GPU using resident paged
     // Q8_0 K blocks + 2-bit compressed device K2 archive for evicted chunks.
@@ -169,12 +171,9 @@ private:
     bool restore_chunks(SlotState & st, const std::vector<int> & chunk_indices,
                         std::string & error);
     std::shared_ptr<std::vector<uint8_t>> alloc_host_chunk(size_t bytes);
-    bool ensure_k2_ready(int n_layers, int n_kv_heads, int head_dim);
+    bool ensure_k2_ready(int n_layers, int n_kv_heads, int head_dim,
+                         std::string * error = nullptr);
     int32_t alloc_k2_slot(int owner_slot);
-    bool upload_host_chunk_to_device(int slot, Chunk & ch, size_t total_blks,
-                                     size_t q8_k_bytes,
-                                     std::vector<KvFlashK2Block> & tmp_k2,
-                                     bool * io_error = nullptr);
     void free_k2_device();
     bool release_chunk_k2(Chunk & ch);
     bool release_slot_k2(SlotState & st);

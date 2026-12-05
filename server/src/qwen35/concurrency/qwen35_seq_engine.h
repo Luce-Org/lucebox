@@ -232,13 +232,14 @@ private:
 
     bool upload_block_table_delta(int slot, int first_block,
                                   const int32_t * blocks, size_t count);
-    void kvflash_init_slot(int slot, const std::vector<int32_t> & prompt,
+    bool kvflash_init_slot(int slot, const std::vector<int32_t> & prompt,
                            const uint32_t * shared_blocks,
                            uint32_t shared_block_count, int shared_tokens);
     bool kvflash_sync_slot_table(int slot, int cur_pos, int chunk_start_pos,
                                  int & out_res_tokens, int & out_prefix_res_tokens);
     void kvflash_clear_slot(int slot);
     void kvflash_enqueue_score(int slot, const std::vector<int32_t> & prompt);
+    bool kvflash_score_pending(int slot);
     bool kvflash_take_score(int slot, std::vector<float> & out_scores,
                             double & out_ms, int & out_segs);
     enum class TrOutcome : uint8_t { KeepPass1 = 0, Rewound, Failed };
@@ -256,7 +257,8 @@ private:
     PrefillStage stage_prefill_chunk(int slot, int max_tokens, float * embeddings,
                                      std::vector<PrefillOutput> & outputs,
                                      bool * kvflash_mutated = nullptr,
-                                     bool * armed_commit_claimed = nullptr);
+                                     bool * armed_commit_claimed = nullptr,
+                                     bool allow_defer_score = false);
     // Samples logits row `logits_row` of `src_logits` for `slot`: the graph's
     // argmax when greedy, else the row's top-N candidates when they suffice,
     // else the full row read into `logits`.

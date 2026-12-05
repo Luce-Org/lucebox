@@ -42,19 +42,29 @@ inline KvFlashThinkRewindPlan kvflash_think_rewind_plan(
         int sealed_chunks,
         bool is_early_eos,
         const KvFlashThinkRewindCfg & cfg,
-        const std::function<bool(int unit_id)> & is_unit_evicted) {
+        const std::function<bool(int unit_id)> & is_unit_evicted,
+        int first_chunk_override = -1) {
     KvFlashThinkRewindPlan out;
     const int unit = rin.unit;
     const int total_u = unit > 0 ? rin.recall_chunks / unit : 0;
     if (total_u <= 0 || sealed_chunks <= 0) return out;
 
-    const int first_chunk  = kvflash_recall_first_chunk(rin.pinned_chunks);
+    const int first_chunk  = first_chunk_override >= 0
+        ? first_chunk_override : kvflash_recall_first_chunk(rin.pinned_chunks);
     const int first_window = kvflash_recall_first_window(rin);
     out.m4_top = kvflash_recall_pick(m4_chunk_scores, first_window, total_u, unit, first_chunk);
     if (out.m4_top.empty()) return out;
 
+    const int first_u = std::max(1, (first_chunk + unit - 1) / unit);
+    const int max_u   = std::min(sealed_chunks, std::max(0, first_window)) / unit;
+    std::vector<int> m5_eligible;
+    m5_eligible.reserve(m5_picked.size());
+    for (int b : m5_picked) {
+        if (b >= first_u && b < max_u) m5_eligible.push_back(b);
+    }
+
     const int budget_u = std::min(total_u, (int)out.m4_top.size());
-    out.keep_m5 = std::min(budget_u / 2, (int)m5_picked.size());
+    out.keep_m5 = std::min(budget_u / 2, (int)m5_eligible.size());
 
     const int top_k = std::min(std::max(1, cfg.top_k_check), (int)out.m4_top.size());
     for (int i = 0; i < top_k; ++i) {
@@ -66,14 +76,14 @@ inline KvFlashThinkRewindPlan kvflash_think_rewind_plan(
     };
     out.union_units.reserve((size_t)budget_u);
     for (int i = 0; i < out.keep_m5; ++i) {
-        const int b = m5_picked[(size_t)i];
+        const int b = m5_eligible[(size_t)i];
         if (!has_u(b)) out.union_units.push_back(b);
     }
     for (int b : out.m4_top) {
         if ((int)out.union_units.size() >= budget_u) break;
         if (!has_u(b)) out.union_units.push_back(b);
     }
-    for (int b : m5_picked) {
+    for (int b : m5_eligible) {
         if ((int)out.union_units.size() >= budget_u) break;
         if (!has_u(b)) out.union_units.push_back(b);
     }
@@ -81,7 +91,9 @@ inline KvFlashThinkRewindPlan kvflash_think_rewind_plan(
         if (is_unit_evicted(b)) out.new_evicted++;
     }
 
-    const int req_top = is_early_eos ? cfg.early_eos_min_top_evicted : cfg.min_top_evicted;
+    const int req_top = is_early_eos
+        ? std::min(cfg.early_eos_min_top_evicted, top_k)
+        : cfg.min_top_evicted;
     out.should_rewind = (out.top_evicted >= req_top) && (out.new_evicted >= cfg.min_new_evicted);
 
     if (out.should_rewind) {

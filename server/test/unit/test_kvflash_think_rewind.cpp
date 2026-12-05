@@ -80,4 +80,33 @@ TEST_CASE(KvflashThinkRewindFixture, half_budget_union_and_early_eos_gates) {
         m5_picked, m4_scores, rin, 2000, /*early_eos=*/false, cfg, only_m5_0_ev);
     CHECK(m5_ev_plan.new_evicted == 1);
     CHECK(m5_ev_plan.should_rewind);
+
+    // Stale Mode-5 units outside [first_u, max_u) are filtered out rather than consuming budget.
+    std::vector<int> stale_m5 = {0, 1, 2, 999};  // pinned or inside tail window
+    const auto filtered = kvflash_think_rewind_plan(
+        stale_m5, m4_scores, rin, 2000, /*early_eos=*/false, cfg, is_ev);
+    CHECK(filtered.keep_m5 == 0);
+    CHECK(filtered.should_rewind);
+    CHECK(filtered.union_units.size() == 30);
+
+    // Concurrent first_chunk_override allows early units below chunk 10 when unit < 10.
+    KvFlashRecallIn low_rin = rin;
+    low_rin.pinned_chunks = 2;
+    low_rin.pin_reserve_chunks = 2;
+    std::vector<float> early_scores(2000, 0.0f);
+    early_scores[4] = early_scores[5] = 100.0f;  // unit 2 (chunks 4..5)
+    const auto low_plan = kvflash_think_rewind_plan(
+        {}, early_scores, low_rin, 2000, /*early_eos=*/false, cfg,
+        [](int u) { return u == 2; }, /*first_chunk_override=*/2);
+    CHECK(low_plan.should_rewind);
+    CHECK(!low_plan.m4_top.empty() && low_plan.m4_top[0] == 2);
+
+    // Early-EOS threshold scales to top_k when budget holds only 1 unit.
+    KvFlashRecallIn tiny_rin = rin;
+    tiny_rin.recall_chunks = 2;  // 1 unit
+    const auto tiny_eos = kvflash_think_rewind_plan(
+        {}, m4_scores, tiny_rin, 2000, /*early_eos=*/true, cfg,
+        [](int) { return true; });
+    CHECK(tiny_eos.top_evicted == 1);
+    CHECK(tiny_eos.should_rewind);
 }

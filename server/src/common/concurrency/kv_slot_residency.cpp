@@ -85,42 +85,6 @@ int32_t KvSlotResidency::alloc_k2_slot(int owner_slot) {
     return -1;
 }
 
-bool KvSlotResidency::upload_host_chunk_to_device(
-        int slot, Chunk & ch, size_t total_blks, size_t q8_k_bytes,
-        std::vector<KvFlashK2Block> & tmp_k2, bool * io_error) {
-#ifdef LUCE_HAVE_KVFLASH_FUSED_MASS
-    if (io_error) *io_error = false;
-    if (!k2_dev_ || !k2_ws_ || ch.k2_slot >= 0) return false;
-    if (!ch.host || ch.host->size() < q8_k_bytes) return false;
-    const int32_t dst = alloc_k2_slot(slot);
-    if (dst < 0) return false;
-    tmp_k2.resize(total_blks);
-    const uint8_t * ksrc = ch.host->data();
-    for (size_t blk = 0; blk < total_blks; ++blk) {
-        kvflash_k2_quantize_q8_block_host(ksrc + blk * 34, tmp_k2[blk]);
-    }
-    std::string up_err;
-    const bool ok = kvflash_k2_upload_chunk(
-        k2_dev_, (size_t)dst * k2_chunk_bytes_,
-        tmp_k2.data(), k2_chunk_bytes_, &up_err, k2_ws_);
-    if (ok) {
-        ch.k2_slot = dst;
-        return true;
-    }
-    if (kvflash_fused_ws_drain_failed(k2_ws_)) {
-        k2_ws_poisoned_ = true;
-        if (io_error) *io_error = true;
-        return false;
-    }
-    k2_free_slots_.push_back(dst);
-    return false;
-#else
-    (void)slot; (void)ch; (void)total_blks; (void)q8_k_bytes;
-    (void)tmp_k2; (void)io_error;
-    return false;
-#endif
-}
-
 bool KvSlotResidency::release_chunk_k2(Chunk & ch) {
     if (ch.k2_slot >= 0) {
         k2_free_slots_.push_back(ch.k2_slot);
@@ -187,36 +151,48 @@ void KvSlotResidency::free_k2_device() {
     }
 }
 
-bool KvSlotResidency::ensure_k2_ready(int n_layers, int n_kv_heads, int head_dim) {
+bool KvSlotResidency::ensure_k2_ready(
+        int n_layers, int n_kv_heads, int head_dim, std::string * error) {
 #ifdef LUCE_HAVE_KVFLASH_FUSED_MASS
     if (k2_dev_ && k2_ws_ && k2_layers_ == n_layers &&
         k2_kv_heads_ == n_kv_heads && k2_head_dim_ == head_dim) {
         return true;
     }
-    if (k2_init_failed_ || !backend_ || cfg_.max_k2_device_bytes == 0 ||
+    auto fail = [&](const char * msg, bool permanent) {
+        if (permanent) k2_init_failed_ = true;
+        if (error) *error = msg;
+        return false;
+    };
+    if (k2_init_failed_) return fail("K2 permanently unavailable for KV layout", false);
+    if (!backend_ || cfg_.max_k2_device_bytes == 0 ||
         n_layers <= 0 || n_layers > kFusedMaxLayers || n_kv_heads <= 0 ||
         head_dim <= 0 || head_dim % 32 != 0 || head_dim > 256 ||
         cfg_.chunk_tokens % (int)pool_.block_size() != 0) {
-        return false;
+        return fail("K2 geometry or backend unsupported", false);
     }
-    if ((int)tensors_.size() < n_layers * n_kv_heads) return false;
+    if ((int)tensors_.size() < n_layers * n_kv_heads) {
+        return fail("K2 tensor count smaller than attention planes", false);
+    }
     ggml_tensor * t0 = tensors_[0].tensor;
-    if (!t0 || t0->type != GGML_TYPE_Q8_0 || !t0->data) return false;
+    if (!t0 || t0->type != GGML_TYPE_Q8_0 || !t0->data) {
+        return fail("K2 requires Q8_0 paged KV tensors", true);
+    }
 
     const size_t cbytes = kvflash_k2_chunk_bytes(n_layers, n_kv_heads, cfg_.chunk_tokens, head_dim);
-    if (cbytes == 0) return false;
+    if (cbytes == 0) return fail("K2 zero chunk size", true);
 
     std::vector<const uint8_t *> k_ptrs((size_t)n_layers);
     for (int l = 0; l < n_layers; ++l) {
         ggml_tensor * tl = tensors_[(size_t)l * (size_t)n_kv_heads].tensor;
         if (!tl || !tl->data || tl->type != GGML_TYPE_Q8_0) {
-            k2_init_failed_ = true;
-            return false;
+            return fail("K2 layer tensor missing or non-Q8_0", true);
         }
         k_ptrs[(size_t)l] = static_cast<const uint8_t *>(tl->data);
     }
 
     // Cap device K2 archive to min(cfg_.max_k2_device_bytes, half of free VRAM above 512 MiB).
+    // Do NOT permanently latch k2_init_failed_ on transient VRAM pressure so later
+    // evaluations retry once free VRAM recovers.
     size_t budget = cfg_.max_k2_device_bytes;
     if (ggml_backend_dev_t dev = ggml_backend_get_device(backend_)) {
         size_t fr = 0, tot = 0;
@@ -230,28 +206,25 @@ bool KvSlotResidency::ensure_k2_ready(int n_layers, int n_kv_heads, int head_dim
     // Reserve dedicated K2 scratch slots for batched GPU TF-Rewind overflow streaming.
     const int total_slots = budget > cbytes ? (int)(budget / cbytes) : 0;
     if (total_slots < 2) {
-        k2_init_failed_ = true;
-        return false;
+        return fail("transient VRAM pressure: <2 K2 slots available", false);
     }
     const int ov_slots = std::min(32, std::max(1, total_slots / 16));
     const int cap_slots = total_slots - ov_slots;
     if (cap_slots <= 0) {
-        k2_init_failed_ = true;
-        return false;
+        return fail("transient VRAM pressure: 0 persistent K2 slots available", false);
     }
 
     free_k2_device();
     std::string err;
     void * dev_buf = kvflash_k2_device_alloc((size_t)(cap_slots + ov_slots) * cbytes, &err);
     if (!dev_buf) {
-        k2_init_failed_ = true;
+        if (error) *error = "transient K2 device alloc failed: " + err;
         return false;
     }
     KvFlashFusedWs * ws = kvflash_fused_ws_new();
     if (!ws) {
         kvflash_k2_device_free(dev_buf);
-        k2_init_failed_ = true;
-        return false;
+        return fail("transient K2 workspace alloc failed", false);
     }
 
     k2_pool_ptrs_ = std::move(k_ptrs);
@@ -269,7 +242,7 @@ bool KvSlotResidency::ensure_k2_ready(int n_layers, int n_kv_heads, int head_dim
     for (int i = 0; i < cap_slots; ++i) k2_free_slots_[(size_t)i] = cap_slots - 1 - i;
     return true;
 #else
-    (void)n_layers; (void)n_kv_heads; (void)head_dim;
+    (void)n_layers; (void)n_kv_heads; (void)head_dim; (void)error;
     return false;
 #endif
 }
@@ -731,8 +704,11 @@ bool KvSlotResidency::ensure_capacity(
 bool KvSlotResidency::apply_recall(
         int slot, int r_pos, int prompt_end,
         const std::vector<float> & chunk_scores, int recall_unit,
-        std::vector<int> * picked_out, std::string & error) {
+        std::vector<int> * picked_out, std::string & error,
+        const std::vector<int> * forced_units,
+        size_t * restored_chunks_out) {
     if (picked_out) picked_out->clear();
+    if (restored_chunks_out) *restored_chunks_out = 0;
     if (slot < 0 || slot >= (int)slots_.size()) return false;
     SlotState & st = slots_[(size_t)slot];
     if (!st.active) return false;
@@ -763,8 +739,22 @@ bool KvSlotResidency::apply_recall(
     const int first_chunk = std::max(1, st.pinned_chunks);
     const int first_window = kvflash_recall_first_window(rin);
     const int k_units = rin.unit > 0 ? rin.recall_chunks / rin.unit : 0;
-    const std::vector<int> picked = kvflash_recall_pick(
-        chunk_scores, first_window, k_units, rin.unit, first_chunk);
+    std::vector<int> picked;
+    if (forced_units) {
+        const int first_u = std::max(1, (first_chunk + rin.unit - 1) / rin.unit);
+        const int max_u   = std::min(sealed, std::max(0, first_window)) / rin.unit;
+        picked.reserve((size_t)k_units);
+        for (int b : *forced_units) {
+            if ((int)picked.size() >= k_units) break;
+            if (b >= first_u && b < max_u &&
+                std::find(picked.begin(), picked.end(), b) == picked.end()) {
+                picked.push_back(b);
+            }
+        }
+    } else {
+        picked = kvflash_recall_pick(
+            chunk_scores, first_window, k_units, rin.unit, first_chunk);
+    }
     if (picked_out) *picked_out = picked;
 
     std::vector<uint8_t> keep((size_t)sealed, 0);
@@ -800,6 +790,7 @@ bool KvSlotResidency::apply_recall(
         }
     }
     if (!restore_chunks(st, to_restore, error)) return false;
+    if (restored_chunks_out) *restored_chunks_out = to_restore.size();
 
     // Mark ONLY the bounded units explicitly selected by this recall as
     // recalled (replacing any prior recall set) so decode evicts ordinary
@@ -833,7 +824,7 @@ bool KvSlotResidency::score_exact_mass_gpu(
     if (slot < 0 || slot >= (int)slots_.size() || sealed <= 0 || qs.empty()) return false;
     SlotState & st = slots_[(size_t)slot];
     if (!st.active || sealed > (int)st.chunks.size()) return false;
-    if (!ensure_k2_ready(n_layers, n_kv_heads, head_dim)) return false;
+    if (!ensure_k2_ready(n_layers, n_kv_heads, head_dim, error)) return false;
 
     PagedKvSequenceSnapshot snap;
     if (pool_.sequence(st.handle, snap) != PagedKvStatus::Ok) {
@@ -858,24 +849,24 @@ bool KvSlotResidency::score_exact_mass_gpu(
     pk.chunk_k2_slot.assign((size_t)sealed, -1);
     pk.chunk_blocks.assign((size_t)sealed * (size_t)bpc, -1);
 
-    // Cold post-restore misses: batch-quantize flat host Q8_0 K directly on GPU
-    // via bounded staging instead of single-threaded CPU encodes + per-chunk syncs
-    // (cuts 700-1,000 cold misses from 1.1-2.1s to ~80-150ms).
+    // Cold post-restore misses: fill only FREE persistent K2 slots via GPU batch
+    // quantization (never evicting other active lanes' K2 slots); route any
+    // remaining misses to the dedicated batched GPU overflow scratch path.
     {
         std::vector<int> batch_chunks;
         std::vector<const uint8_t *> batch_q8;
         std::vector<int32_t> batch_dst;
-        batch_chunks.reserve((size_t)sealed);
-        batch_q8.reserve((size_t)sealed);
-        batch_dst.reserve((size_t)sealed);
-        for (int c = 0; c < sealed; ++c) {
+        batch_chunks.reserve(std::min<size_t>((size_t)sealed, k2_free_slots_.size()));
+        batch_q8.reserve(batch_chunks.capacity());
+        batch_dst.reserve(batch_chunks.capacity());
+        for (int c = 0; c < sealed && !k2_free_slots_.empty(); ++c) {
             Chunk & ch = st.chunks[(size_t)c];
             if (ch.resident || ch.k2_slot >= 0 ||
                 !ch.host || ch.host->size() < q8_k_bytes_per_chunk) {
                 continue;
             }
-            const int32_t dst = alloc_k2_slot(slot);
-            if (dst < 0) break;  // Remaining misses stream through dedicated overflow slot.
+            const int32_t dst = k2_free_slots_.back();
+            k2_free_slots_.pop_back();
             batch_chunks.push_back(c);
             batch_q8.push_back(ch.host->data());
             batch_dst.push_back(dst);
@@ -895,13 +886,12 @@ bool KvSlotResidency::score_exact_mass_gpu(
                 if (error) *error = "score_exact_mass_gpu: flat K2 GPU batch drain failed: " + berr;
                 return false;
             } else {
-                // Synced failure (e.g. staging OOM): recycle slots and fall through.
+                // Synced failure (e.g. staging OOM): recycle slots and stream via overflow.
                 for (int32_t d : batch_dst) k2_free_slots_.push_back(d);
             }
         }
     }
 
-    std::vector<KvFlashK2Block> host_k2_tmp;
     for (int c = 0; c < sealed; ++c) {
         Chunk & ch = st.chunks[(size_t)c];
         if (ch.resident) {
@@ -918,23 +908,11 @@ bool KvSlotResidency::score_exact_mass_gpu(
                 }
             }
         } else {
-            // Host Q8_0 -> K2 fallback if the GPU batch path fell back on synced staging OOM.
-            if (ch.k2_slot < 0) {
-                bool io_err = false;
-                (void)upload_host_chunk_to_device(
-                    slot, ch, total_blks_per_chunk, q8_k_bytes_per_chunk,
-                    host_k2_tmp, &io_err);
-                if (io_err) {
-                    if (error) *error = "score_exact_mass_gpu: K2 host upload drain failed";
-                    return false;
-                }
-            }
             if (ch.k2_slot >= 0) {
                 pk.chunk_k2_slot[(size_t)c] = ch.k2_slot;
             } else if (ch.host && ch.host->size() >= q8_k_bytes_per_chunk) {
-                // Single-slot evicted count exceeds total k2_dev_ capacity:
-                // stream via the dedicated overflow scratch slot so no archived chunk
-                // is dropped.
+                // Stream cold/overflow chunks via the dedicated batched GPU
+                // overflow scratch slots without evicting other active lanes.
                 pk.chunk_k2_slot[(size_t)c] = -2;
                 pk.overflow_chunks.push_back(c);
                 pk.overflow_host_q8.push_back(ch.host->data());
@@ -1115,9 +1093,9 @@ bool KvSlotResidency::is_unit_evicted(
     const int c1 = std::min((int)cs.size(), c0 + chunks_per_unit);
     if (c0 >= c1) return false;
     for (int c = c0; c < c1; ++c) {
-        if (cs[(size_t)c].resident) return false;
+        if (!cs[(size_t)c].resident) return true;
     }
-    return true;
+    return false;
 }
 const uint8_t * KvSlotResidency::host_chunk_data(int slot, int chunk) const {
     if (slot < 0 || slot >= (int)slots_.size()) return nullptr;
