@@ -22479,3 +22479,74 @@ TEST_CASE(ServerUnitFixture, test_prefix_aware_dequeue_promotes_warm_job_with_bo
     TEST_ASSERT(SchedulerTestHarness::try_dequeue(server) == nullptr);
     unlink(path.c_str());
 }
+
+TEST_CASE(ServerUnitFixture, test_concurrent_post_decode_prefix_capture_and_fallback) {
+    const std::string path = write_deepseek_marker_tokenizer_fixture();
+    Tokenizer tokenizer;
+    TEST_ASSERT(tokenizer.load_from_gguf(path.c_str()));
+
+    auto backend = std::make_unique<DiskPayloadBackend>();
+    DiskPayloadBackend & raw_backend = *backend;
+    struct PostDecodeEngine final : SeqEngine {
+        int slot_count() const override { return 2; }
+        int max_context() const override { return 2048; }
+        bool supports_prefix_store() const override { return true; }
+        bool prefix_store_in_backend_snapshots() const override { return true; }
+        size_t estimate_prefix_store_bytes(int tokens) const override {
+            return (size_t)tokens * 16;
+        }
+        bool token_is_eos(int32_t token) const override { return token == 2; }
+        StepPlanLimits step_plan_limits(int) const override { return {2, 2, 4, 2}; }
+        AdmitResult admit(uint64_t, const std::vector<int32_t> &, const SamplerCfg &) override {
+            return {};
+        }
+        StepResult step(const StepPlan &) override { return {}; }
+        void retire(int) override {}
+    } seq_engine;
+
+    LuceEngine engine(std::move(backend));
+    ServerConfig cfg;
+    cfg.concurrent_prefix_cache = true;
+    HttpServer server(engine, tokenizer, cfg);
+    BackendCheckpoints checkpoints(raw_backend);
+    EngineCheckpoints engine_checkpoints(seq_engine, checkpoints);
+    KvCache & kv = SchedulerTestHarness::kv_cache(server);
+    kv.attach_engine(engine_checkpoints);
+
+    // Seed an existing prompt checkpoint in slot 0 (length 300).
+    std::vector<int32_t> prompt(300, 10);
+    prompt.front() = 1;
+    prompt.back() = 3;
+    raw_backend.slots[0] = DiskPayloadBackend::make(300);
+    PrefixCache & pc = SchedulerTestHarness::prefix_cache(server);
+    pc.confirm_inline_snap(0, 300, prompt, /*protect=*/false, 4800);
+
+    // Simulate 400 generated tokens committed at retire() (total 700 tokens).
+    std::vector<int32_t> full_tokens = prompt;
+    for (int i = 0; i < 400; ++i) full_tokens.push_back(20 + (i % 50));
+
+    auto post = kv.plan_post_decode_capture(full_tokens, (int)prompt.size(), /*keep_slot=*/0);
+    TEST_ASSERT(post.active());
+    const int post_slot = EngineCheckpoints::of(post.ticket().checkpoint).cache_slot();
+    TEST_ASSERT(post_slot != 0);
+    TEST_ASSERT(post.ticket().checkpoint.tokens == 700);
+
+    raw_backend.slots[post_slot] = DiskPayloadBackend::make(700);
+    PrefixStoreEvent ev;
+    ev.ticket = post.ticket();
+    ev.status = PrefixStoreEvent::Status::saved;
+    ev.bytes = 11200;
+    kv.captured(post, ev, full_tokens, DiskPrefixCacheMode::Off, {}, /*trim=*/false);
+
+    // 1) Interleaved-thinking next turn echoing prompt + generated hits full 700!
+    std::vector<int32_t> interleaved_next = full_tokens;
+    interleaved_next.push_back(99);
+    TEST_ASSERT(pc.fast_cached_prefix_len(interleaved_next) == 700);
+
+    // 2) Non-interleaved next turn that stripped <think> STILL falls back to slot 0 (300)!
+    std::vector<int32_t> stripped_next = prompt;
+    stripped_next.push_back(777);
+    TEST_ASSERT(pc.fast_cached_prefix_len(stripped_next) == 300);
+
+    unlink(path.c_str());
+}

@@ -1255,6 +1255,25 @@ SeqEngine::AdmitResult Qwen35SeqEngine::admit_with_prefix(
     return result;
 }
 
+bool Qwen35SeqEngine::slot_committed_history(
+        int slot, std::vector<int32_t> & out) const {
+    out.clear();
+    if (!slots_.is_active(slot)) return false;
+    const Qwen35Slot & seq = slots_.slot(slot);
+    if (seq.parked() || !seq.staged_tokens.empty() ||
+        seq.cur_pos <= 0 || seq.cur_pos > (int)seq.sample_history.size()) {
+        return false;
+    }
+    out.assign(seq.sample_history.begin(),
+               seq.sample_history.begin() + seq.cur_pos);
+    return true;
+}
+
+PrefixStoreEvent Qwen35SeqEngine::capture_slot_prefix(
+        int slot, PrefixCaptureTicket ticket) {
+    return capture_prefix(slot, ticket);
+}
+
 PrefixStoreEvent Qwen35SeqEngine::capture_prefix(
         int slot, PrefixCaptureTicket ticket) {
     PrefixStoreEvent event;
@@ -1262,7 +1281,9 @@ PrefixStoreEvent Qwen35SeqEngine::capture_prefix(
     event.status = PrefixStoreEvent::Status::failed;
     const int checkpoint = checkpoint_index(ticket.checkpoint);
     if (!ticket.valid() || checkpoint < 0 ||
-        !slots_.is_prefilling(slot) ||
+        !slots_.is_active(slot) ||
+        slots_.slot(slot).parked() ||
+        !slots_.slot(slot).staged_tokens.empty() ||
         slots_.slot(slot).cur_pos != ticket.checkpoint.tokens) {
         event.error = "invalid prefix capture boundary";
         return event;

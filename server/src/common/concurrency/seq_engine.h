@@ -261,6 +261,10 @@ public:
     // Release engine-owned payload without touching server policy metadata.
     virtual void discard_prefix_store(PrefixStoreRef) {}
     virtual bool arm_followup_capture(int /*slot*/, PrefixCaptureTicket /*ticket*/, int /*restored_tokens*/) { return false; }
+    // Post-decode prefix capture: read the exact committed token history currently
+    // held in `slot`'s live KV/recurrent state, and snapshot it before retire().
+    virtual bool slot_committed_history(int /*slot*/, std::vector<int32_t> & /*out*/) const { return false; }
+    virtual PrefixStoreEvent capture_slot_prefix(int /*slot*/, PrefixCaptureTicket /*ticket*/) { return {}; }
     // State-only checkpoints. A checkpoint that a deeper one extends repeats
     // its attention rows: drop_prefix_kv() frees them and keeps what the
     // position alone determines, and a restore of it names the deeper

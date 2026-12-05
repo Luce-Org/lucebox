@@ -666,9 +666,38 @@ PrefixCaptureTxn KvCache::plan_followup_capture(
     return PrefixCaptureTxn(std::move(capture), engine.engine(), ticket);
 }
 
+PrefixCaptureTxn KvCache::plan_post_decode_capture(
+        const std::vector<int32_t> & full_tokens, int prompt_len, int keep_slot) {
+    if (!engine_ || !engine_->supported() || prompt_len <= 0 ||
+        (int)full_tokens.size() <= prompt_len) {
+        return {};
+    }
+    EngineCheckpoints & engine = *engine_;
+    const int target = (int)full_tokens.size();
+    const std::vector<int> bounds = {target};
+    PrefixCache::InlineReservation capture = index_.reserve_inline_snap(
+        full_tokens, prompt_len, /*prefer_head=*/false, /*forced_cut=*/target,
+        keep_slot,
+        [&engine](int target_cut) { return engine.estimate_bytes(target_cut); },
+        /*reachable_from=*/0, /*restore_point_spacing=*/0,
+        /*learned_cut=*/false, keep_slot, &bounds);
+    if (!capture.active() || capture.slot() == keep_slot ||
+        capture.target_cut() != target) {
+        capture.cancel();
+        return {};
+    }
+    PrefixCaptureTicket ticket;
+    ticket.id = next_capture_id_++;
+    if (next_capture_id_ == 0) next_capture_id_ = 1;
+    ticket.checkpoint = EngineCheckpoints::ref(
+        Checkpoint::of_cache_slot(capture.slot()), capture.target_cut());
+    return PrefixCaptureTxn(std::move(capture), engine.engine(), ticket);
+}
+
 void KvCache::captured(PrefixCaptureTxn & capture, const PrefixStoreEvent & event,
                        const std::vector<int32_t> & prompt, DiskPrefixCacheMode mode,
-                       const std::function<std::string()> & aux) {
+                       const std::function<std::string()> & aux,
+                       bool trim) {
     index_.record_capture_attempt(
         event.elapsed_us, event.status == PrefixStoreEvent::Status::saved);
     using Resolution = PrefixCaptureTxn::Resolution;
@@ -718,7 +747,7 @@ void KvCache::captured(PrefixCaptureTxn & capture, const PrefixStoreEvent & even
             index_.set_disk_key(captured_slot, event.ticket.checkpoint.tokens);
             index_.set_aux(captured_slot, aux ? aux() : std::string());
         }
-        trim_superseded(captured_slot);
+        if (trim) trim_superseded(captured_slot);
     } else if (resolution == Resolution::failed) {
         std::fprintf(stderr, "[parallel-pc] capture failed checkpoint=%llu: %s\n",
                      (unsigned long long)event.ticket.checkpoint.id, event.error.c_str());

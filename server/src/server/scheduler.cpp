@@ -58,6 +58,7 @@ struct SchedSlot {
     double queue_s = 0.0;
     int cached_prefix_tokens = 0;
     PrefixCaptureTxn cache_capture;
+    int keep_prefix_slot = -1;
     int n_gen_cap = 0;
     int completion_tokens = 0;
     bool client_disconnected = false;
@@ -500,6 +501,31 @@ void HttpServer::scheduler_loop(SeqEngine & engine) {
             idx, s.queue_s, s.prefill_s, decode_s,
             decode_s > 0.0 ? out_tokens / decode_s : 0.0);
 
+        // Post-decode prefix capture: preserve long generated turns (e.g.
+        // interleaved-thinking traces) before retire() discards live KV/GDN
+        // state, eliminating 100s+ re-prefills on the next turn while keeping
+        // s.keep_prefix_slot (the prompt checkpoint) as fallback.
+        if (!s.error && !s.client_disconnected && !s.capture_orphan &&
+            kv_cache_.plans(req.images != nullptr)) {
+            constexpr size_t kMinPostDecodeTokens = 256;
+            std::vector<int32_t> full_tokens;
+            if (engine.slot_committed_history(idx, full_tokens) &&
+                full_tokens.size() >= req.prompt_tokens.size() + kMinPostDecodeTokens &&
+                std::equal(req.prompt_tokens.begin(), req.prompt_tokens.end(),
+                           full_tokens.begin())) {
+                auto post = kv_cache_.plan_post_decode_capture(
+                    full_tokens, (int)req.prompt_tokens.size(), s.keep_prefix_slot);
+                if (post.active()) {
+                    const PrefixStoreEvent ev =
+                        engine.capture_slot_prefix(idx, post.ticket());
+                    kv_cache_.captured(
+                        post, ev, full_tokens, req.disk_cache_policy.mode,
+                        [&]() { return session_replay_blob(req, s.emitter.get()); },
+                        /*trim=*/false);
+                }
+            }
+        }
+
         engine.retire(idx);
         // A retirement may have released the blocks the head job needs.
         deferred_retry_at = {};
@@ -778,6 +804,7 @@ void HttpServer::scheduler_loop(SeqEngine & engine) {
         s.prompt_left = (int)req.prompt_tokens.size() - prefix.restored.tokens;
         s.prompt_new = s.prompt_left;
         s.cache_capture = std::move(prepared_capture);
+        s.keep_prefix_slot = cache_plan.restore_slot;
         s.n_gen_cap = std::min(
             n_gen_cap,
             engine.max_context() - (int)req.prompt_tokens.size() + 1);
@@ -1762,6 +1789,10 @@ void HttpServer::scheduler_loop(SeqEngine & engine) {
                     s.cache_capture, out.prefix_store, captured_req.prompt_tokens,
                     captured_req.disk_cache_policy.mode,
                     [&]() { return session_replay_blob(captured_req, nullptr); });
+                if (out.prefix_store.status == PrefixStoreEvent::Status::saved) {
+                    s.keep_prefix_slot =
+                        EngineCheckpoints::of(out.prefix_store.ticket.checkpoint).cache_slot();
+                }
                 if (out.prefix_store.status == PrefixStoreEvent::Status::saved &&
                     out.status != PrefillStatus::completed && out.status != PrefillStatus::failed &&
                     !s.capture_orphan && !s.cache_capture.active() &&
