@@ -186,7 +186,11 @@ private:
     Qwen4ExpWeights       weights_;
     Qwen4ExpCache         cache_;
     Qwen4ExpSlotStates    slot_states_;   // --max-concurrency > 1: every slot's recurrent state
-    int                   chunk_   = 0;
+    int                   chunk_                 = 0;
+    int                   cached_plan_chunk_     = 0;
+    size_t                cached_plan_required_  = 0;
+    int                   cached_plan_max_ctx_   = 0;
+    bool                  cached_plan_had_ahead_ = false;
     std::vector<Qwen4ExpCache> seq_caches_;
     std::unique_ptr<Qwen4ExpSeqEngine> seq_engine_;
     bool                  parked_  = false;

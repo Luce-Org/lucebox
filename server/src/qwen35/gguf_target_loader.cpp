@@ -49,6 +49,7 @@
 #include "common/gguf_inspect.h"
 #include "common/layer_split_utils.h"
 #include "common/gguf_mmap.h"
+#include "common/parallel_upload.h"
 #include "common/tensor_file_reader.h"
 #include "common/gguf_bounds.h"
 #include "glue_fusions.h"
@@ -59,6 +60,8 @@
 #include <cstdlib>
 #include <cstring>
 #include <string>
+#include <thread>
+#include <unordered_map>
 #include <vector>
 
 #if !defined(_WIN32)
@@ -1008,6 +1011,7 @@ bool load_target_gguf_partial(const std::string & path,
     const size_t    mm_len  = mm.size();
 
     std::vector<TensorFileSpan> spans;
+    std::unordered_map<const ggml_tensor *, std::pair<size_t, size_t>> tensor_file_ranges;
     size_t total = 0;
     size_t tok_embd_off = 0, tok_embd_sz = 0;
     ggml_type tok_embd_type = GGML_TYPE_COUNT;
@@ -1037,11 +1041,31 @@ bool load_target_gguf_partial(const std::string & path,
             continue;
         }
         spans.push_back({t, 0, off, sz});
+        tensor_file_ranges[t] = {off, sz};
         total += sz;
+    }
+    // Overlap cold token_embd.weight read (~521 MiB CPU-only) with GPU weight
+    // upload via a host_dst span; on reinstate from the same file identity +
+    // offset, reuse the already-owned host copy with zero disk I/O. New reads
+    // stage into a local buffer so a failed load never corrupts an existing
+    // embedder or invalidates its published pointer.
+    const bool tok_embd_reusable =
+        tok_embd_off != 0 && tok_embd_type != GGML_TYPE_COUNT && tok_embd_sz > 0 &&
+        out.embedder.tok_embd_owned.size() == tok_embd_sz &&
+        out.embedder.tok_embd_source_id == mm.identity() &&
+        out.embedder.tok_embd_source_offset == tok_embd_off;
+    std::vector<uint8_t> staged_tok_embd;
+    bool tok_embd_staged = false;
+    if (!tok_embd_reusable && tok_embd_off != 0 && tok_embd_type != GGML_TYPE_COUNT &&
+        tok_embd_sz > 0 && out.n_vocab > 0) {
+        staged_tok_embd.resize(tok_embd_sz);
+        tok_embd_staged = true;
+        spans.push_back(TensorFileSpan{nullptr, 0, tok_embd_off, tok_embd_sz, staged_tok_embd.data()});
     }
     {
         std::string read_err;
-        if (!load_tensor_spans(path, mm_addr, mm_len, spans, &read_err)) {
+        const FileIdentity mm_id = mm.identity();
+        if (!load_tensor_spans(path, mm_addr, mm_len, spans, &read_err, &mm_id)) {
             set_last_error(read_err);
             release_out_buffer();
             if (out.ctx) {
@@ -1117,15 +1141,48 @@ bool load_target_gguf_partial(const std::string & path,
                 out.gate_buf = ggml_backend_alloc_ctx_tensors(out.gate_ctx, backend);
                 if (out.gate_buf) {
                     ggml_backend_buffer_set_usage(out.gate_buf, GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
-                    std::vector<float> tmp;
+                    size_t total_floats = 0;
+                    for (int il = 0; il < (int)n_layer; il++) {
+                        if (out.layers[il].ssm_gate_ba) {
+                            total_floats += (size_t)2 * (size_t)ggml_nelements(out.layers[il].ssm_a);
+                        }
+                    }
+                    std::vector<float> host_ba(total_floats);
+                    std::vector<UploadPiece> gate_pieces;
+                    gate_pieces.reserve((size_t)n_gate);
+                    size_t pos = 0;
+                    auto read_f32 = [&](ggml_tensor * t, float * dst, size_t count) {
+                        const size_t bytes = count * sizeof(float);
+                        auto it = tensor_file_ranges.find(t);
+                        if (it != tensor_file_ranges.end() && it->second.second >= bytes &&
+                            it->second.first + bytes <= mm_len) {
+                            std::memcpy(dst, mm_addr + it->second.first, bytes);
+                        } else {
+                            ggml_backend_tensor_get(t, dst, 0, bytes);
+                        }
+                    };
                     for (int il = 0; il < (int)n_layer; il++) {
                         TargetLayer & L = out.layers[il];
                         if (!L.ssm_gate_ba) continue;
-                        const int64_t h = ggml_nelements(L.ssm_a);
-                        tmp.resize((size_t)2*h);
-                        ggml_backend_tensor_get(L.ssm_dt_bias, tmp.data(), 0, (size_t)h*sizeof(float));
-                        ggml_backend_tensor_get(L.ssm_a, tmp.data() + h, 0, (size_t)h*sizeof(float));
-                        ggml_backend_tensor_set(L.ssm_gate_ba, tmp.data(), 0, (size_t)2*h*sizeof(float));
+                        const size_t h = (size_t)ggml_nelements(L.ssm_a);
+                        read_f32(L.ssm_dt_bias, host_ba.data() + pos, h);
+                        read_f32(L.ssm_a, host_ba.data() + pos + h, h);
+                        gate_pieces.push_back(UploadPiece{
+                            L.ssm_gate_ba,
+                            reinterpret_cast<const uint8_t *>(host_ba.data() + pos),
+                            0,
+                            2 * h * sizeof(float),
+                        });
+                        pos += 2 * h;
+                    }
+                    bool gate_ok = true;
+                    upload_pieces(gate_pieces, 0, &gate_ok);
+                    if (!gate_ok) {
+                        for (int il = 0; il < (int)n_layer; il++) out.layers[il].ssm_gate_ba = nullptr;
+                        ggml_backend_buffer_free(out.gate_buf);
+                        out.gate_buf = nullptr;
+                        ggml_free(out.gate_ctx);
+                        out.gate_ctx = nullptr;
                     }
                 } else {
                     for (int il = 0; il < (int)n_layer; il++) out.layers[il].ssm_gate_ba = nullptr;
@@ -1149,10 +1206,16 @@ bool load_target_gguf_partial(const std::string & path,
         release_out_buffer();
         return false;
     }
-    out.embedder.tok_embd_owned.resize(tok_embd_sz);
-    std::memcpy(out.embedder.tok_embd_owned.data(),
-                mm_addr + tok_embd_off,
-                tok_embd_sz);
+    if (!tok_embd_reusable) {
+        if (tok_embd_staged) {
+            out.embedder.tok_embd_owned = std::move(staged_tok_embd);
+        } else {
+            out.embedder.tok_embd_owned.resize(tok_embd_sz);
+            std::memcpy(out.embedder.tok_embd_owned.data(), mm_addr + tok_embd_off, tok_embd_sz);
+        }
+        out.embedder.tok_embd_source_id     = mm.identity();
+        out.embedder.tok_embd_source_offset = tok_embd_off;
+    }
     out.embedder.tok_embd_bytes = out.embedder.tok_embd_owned.data();
     out.embedder.tok_embd_type  = tok_embd_type;
     out.embedder.n_embd         = out.n_embd;

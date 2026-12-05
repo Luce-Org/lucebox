@@ -2879,8 +2879,11 @@ bool build_deepseek4_moe_hybrid_storage_from_file(
     const std::vector<MoeLayerDesc> layer_descs = make_ds4_moe_layer_descs(w);
 
     const MoeHybridConfig cfg = cfg_override ? *cfg_override : make_ds4_moe_hybrid_config(w);
+    TensorFileReader reader;
+    const bool read_file = reader.open(path);
     const bool ok = build_moe_hybrid_storage_from_file(
-        cfg, backend, placement, layer_descs, layer_file_data, out, err);
+        cfg, backend, placement, layer_descs, layer_file_data, out, err,
+        0, true, nullptr, mmap.addr, mmap.len, -1, read_file ? &reader : nullptr);
 
     mmap.close_map();
     gguf_free(gctx);
