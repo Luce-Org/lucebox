@@ -90,6 +90,17 @@ static void test_prompt() {
     p.fill(chunk.data(), 7, 3);
     check(chunk == std::vector<int32_t>({2, 5, 6, 3, 5, 6, 4, 5, 6, 0, 0, 0}), "chunk fill is axis major");
 
+    // Replay straddling and extending past the original image prompt (evict_for_recompute / TF-Rewind).
+    // prompt_tokens = 12, p.next = 9 -> rope_delta = -3; token 11 has pos 8, tokens 12,13 have pos 9,10.
+    std::vector<int32_t> replay(4 * 4, -1);
+    p.fill(replay.data(), 10, 4);
+    check(replay == std::vector<int32_t>({
+        6, 8, 9, 10,
+        7, 8, 9, 10,
+        6, 8, 9, 10,
+        0, 0, 0,  0,
+    }), "replay past prompt synthesizes linear positions using rope_delta");
+
     std::vector<int32_t> mismatch = {1, PAD};
     check(!qwen35_expand_image_tokens(mismatch, PAD, slots, 64, error), "marker count must match image count");
     std::vector<int32_t> small = {1, PAD, PAD};
