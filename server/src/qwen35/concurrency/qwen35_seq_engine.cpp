@@ -61,13 +61,14 @@ Qwen35SeqEngine::Qwen35SeqEngine(
         int max_prefills,
         int mixed_prefill_tokens, int long_mixed_prefill_tokens,
         int long_prefill_threshold, int idle_prefill_tokens,
-        int prefill_quantum)
+        int prefill_quantum, bool target_is_uma)
     : max_prefills_(std::max(1, max_prefills)),
       mixed_prefill_tokens_(std::max(1, mixed_prefill_tokens)),
       long_mixed_prefill_tokens_(std::max(1, long_mixed_prefill_tokens)),
       long_prefill_threshold_(std::max(1, long_prefill_threshold)),
       idle_prefill_tokens_(std::max(1, idle_prefill_tokens)),
-      prefill_quantum_(std::max(1, prefill_quantum)), pool_(pool),
+      prefill_quantum_(std::max(1, prefill_quantum)),
+      target_is_uma_(target_is_uma), pool_(pool),
       b_(backend), slots_(pool, max_ctx),
       offload_(slots_, pool, backend.target_backend_,
                qwen_paged_kv_planes(backend.cache_, pool.block_size())),
@@ -117,7 +118,7 @@ Qwen35SeqEngine::Qwen35SeqEngine(
         const char * env = std::getenv("LUCE_ADAPTIVE_SPEC_WIDTH");
         adaptive_chain_width_ = !(env && env[0] == '0' && env[1] == '\0');
     }
-    for (int width : {4, 6, 8, fixed_chain_.width}) {
+    for (int width : {2, 3, 4, 6, 8, fixed_chain_.width}) {
         if (width >= 2 && width <= fixed_chain_.width &&
             std::find(chain_width_choices_.begin(), chain_width_choices_.end(),
                       width) == chain_width_choices_.end()) {
@@ -694,6 +695,10 @@ SeqEngine::AdmitResult Qwen35SeqEngine::admit_images(
 }
 
 size_t Qwen35SeqEngine::estimate_prefix_store_bytes(int tokens) const {
+    if (target_is_uma_) {
+        const int tail = std::max(1, std::min(tokens, (int)pool_.block_size()));
+        return estimate_paged_target_cache_snapshot_bytes(b_.cache_, tail);
+    }
     return estimate_paged_target_cache_snapshot_bytes(b_.cache_, tokens);
 }
 
@@ -835,12 +840,13 @@ bool Qwen35SeqEngine::drop_prefix_kv(PrefixStoreRef checkpoint) {
         drop_prefix_snapshot_kv(b_.prefix_snapshots_[index]);
 }
 
-bool Qwen35SeqEngine::arm_capture(
+bool Qwen35SeqEngine::arm_followup_capture(
         int slot, PrefixCaptureTicket ticket, int restored_tokens) {
-    if (slot < 0 || slot >= slots_.slot_count()) return false;
+    if (slot < 0 || slot >= slots_.slot_count() || !slots_.is_prefilling(slot)) return false;
     const Qwen35Slot & sequence = slots_.slot(slot);
     if (!ticket.valid() || checkpoint_index(ticket.checkpoint) < 0 ||
         ticket.checkpoint.tokens <= restored_tokens ||
+        ticket.checkpoint.tokens <= sequence.cur_pos ||
         ticket.checkpoint.tokens > sequence.prompt_len) return false;
     slots_.slot(slot).pending_capture = ticket;
     return true;
@@ -1000,7 +1006,7 @@ SeqEngine::AdmitResult Qwen35SeqEngine::admit_with_prefix(
 
     const int admitted_slot = result.slot;
     if (!result.prefix_store.invalidated.valid() &&
-        arm_capture(
+        arm_followup_capture(
             admitted_slot, plan.capture,
             result.prefix_store.restored.tokens)) {
         result.prefix_store.capture = plan.capture;
@@ -1041,10 +1047,12 @@ PrefixStoreEvent Qwen35SeqEngine::capture_prefix(
             }
         }
     }
+    const size_t uma_pin_blocks = target_is_uma_
+        ? (size_t)(ticket.checkpoint.tokens / (int)pool_.block_size()) : 0;
     if (!replace_paged_target_cache(
             b_.cache_, slot, sequence.block_table,
             (int)pool_.block_size(), ticket.checkpoint.tokens, snapshot,
-            &b_.displaced_snapshots_[checkpoint], base_kv)) {
+            &b_.displaced_snapshots_[checkpoint], base_kv, uma_pin_blocks)) {
         event.elapsed_us =
             (uint64_t)std::chrono::duration_cast<std::chrono::microseconds>(
                 std::chrono::steady_clock::now() - capture_started).count();
@@ -1055,7 +1063,12 @@ PrefixStoreEvent Qwen35SeqEngine::capture_prefix(
         return event;
     }
     // Pin full physical blocks of this checkpoint on GPU for zero-copy sharing.
-    pin_gpu_prefix(checkpoint, slot, ticket.checkpoint.tokens);
+    const bool pinned = pin_gpu_prefix(checkpoint, slot, ticket.checkpoint.tokens);
+    if (uma_pin_blocks > 0 && !pinned) {
+        free_prefix_snapshot(snapshot);
+        event.error = "UMA zero-copy prefix pin failed";
+        return event;
+    }
     if (slot >= 0 && (size_t)slot < restored_kv_checkpoint_.size()) {
         restored_kv_checkpoint_[(size_t)slot] = checkpoint;
         restored_kv_tokens_[(size_t)slot] = ticket.checkpoint.tokens;
@@ -1175,6 +1188,8 @@ Qwen35SeqEngine::PrefillStage Qwen35SeqEngine::stage_prefill_chunk(
     if (!upload_block_table_delta(
             slot, chunk.first_new_block, chunk.new_blocks.data(),
             chunk.new_blocks.size())) {
+        // step() reports a clean failure: no rows of this chunk may stay.
+        slots_.rollback_prefill(slot, stage.chunk);
         fail_prefill(
             slot, prefill_outputs, "prefill block-table delta exceeds device capacity",
             "prefill block-table update failed");
@@ -1185,6 +1200,7 @@ Qwen35SeqEngine::PrefillStage Qwen35SeqEngine::stage_prefill_chunk(
     if (!b_.w_.embedder.embed(
             seq.sample_history.data() + stage.kv_pos, stage.chunk,
             embeddings)) {
+        slots_.rollback_prefill(slot, stage.chunk);
         fail_prefill(slot, prefill_outputs, "prefill embed failed",
                      "prefill embedding failed");
         return PrefillStage{};
@@ -2372,8 +2388,14 @@ SeqEngine::StepResult Qwen35SeqEngine::step(const StepPlan & plan) {
     if ((size_t)planned_prefill_tokens +
             (size_t)chain_decode_bucket_width((int)inputs.size()) >
         embed_rows_cap_) {
+        result.state_clean = true;
         return fail_step("step exceeds the input embedding rows");
     }
+
+    // A failure before the compute (staging, graph build or alloc OOM) undoes
+    // the appends, so the scheduler can shed prefills and keep the decoders.
+    SeqSlotManager::StagedAppends staged_rollback(slots_, inputs.size(), plan.prefills.size());
+
     int max_kv_len = 1;
     for (const StepInput & in : inputs) {
         DecodeOutput out;
@@ -2398,11 +2420,13 @@ SeqEngine::StepResult Qwen35SeqEngine::step(const StepPlan & plan) {
         if (app.new_block >= 0 &&
             !upload_block_table_delta(
                 in.slot, app.new_block_index, &app.new_block, 1)) {
+            slots_.rollback_step(in.slot);
             out.error = "decode block-table entry exceeds device capacity";
             decode_outputs.push_back(std::move(out));
             output_rows_.push_back(compact_row);
             continue;
         }
+        staged_rollback.decode(in.slot);
         compact_row = (int)live_tokens_.size();
         live_tokens_.push_back(in.token);
         live_positions_.push_back(app.position);
@@ -2429,8 +2453,10 @@ SeqEngine::StepResult Qwen35SeqEngine::step(const StepPlan & plan) {
                     "prefill made no progress despite reserved capacity",
                     "prefill scheduler made no progress");
             }
+            result.state_clean = true;
             return fail_step("selected prefill work made no progress");
         }
+        staged_rollback.prefill(slice.slot, prefill.chunk);
         staged_rows += prefill.chunk;
         prefills.push_back(std::move(prefill));
     }
@@ -2547,6 +2573,7 @@ SeqEngine::StepResult Qwen35SeqEngine::step(const StepPlan & plan) {
         (with_prefill &&
          (!sg.paged_query_seq_ids || !sg.paged_query_positions ||
           !sg.logits_row_indices))) {
+        result.state_clean = true;
         return fail_step("packed prefill/decode graph build failed");
     }
 
@@ -2555,6 +2582,7 @@ SeqEngine::StepResult Qwen35SeqEngine::step(const StepPlan & plan) {
     if (with_decode) {
         float * dec_embed = embed_rows_ + (size_t)hidden * n_prefill;
         if (!w.embedder.embed(dec_tokens_.data(), live_count, dec_embed)) {
+            result.state_clean = true;
             return fail_step("decode embedding failed");
         }
         if (decode_bucket > live_count) {
@@ -2720,6 +2748,7 @@ SeqEngine::StepResult Qwen35SeqEngine::step(const StepPlan & plan) {
         b_.target_backend_, b_.cache_.paged_kv_seq_lens,
         seq_lens_.data(), 0, sizeof(int32_t) * seq_lens_.size());
 
+    staged_rollback.commit();
     ggml_status st = GGML_STATUS_FAILED;
     {
         const Qwen35RoctxRange roctx_compute(
