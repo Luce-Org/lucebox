@@ -1159,7 +1159,7 @@ SeqEngine::AdmitResult Qwen35SeqEngine::admit_with_prefix(
                 kvflash_slot_r_[(size_t)slot] = -1;
                 kvflash_tr_slots_[(size_t)slot].clear();
                 if (b_.kvflash_prefill_reselect_ == 5 && kvflash_->config().recall_chunks > 0 &&
-                    (int)prompt.size() - plan.restore.tokens >= 64) {
+                    (int)prompt.size() > plan.restore.tokens) {
                     const int ct = kvflash_->chunk_tokens();
                     const int pin_res = kvflash_->effective_pin_reserve_chunks(slot);
                     const int max_turn = kvflash_max_turn_tokens(
