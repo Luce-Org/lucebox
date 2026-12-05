@@ -65,6 +65,7 @@ struct SchedSlot {
     // O(1) sampled cut fingerprint for find_prefix_leader() rejection.
     int leader_fp_cut = 0;
     uint64_t leader_fp = 0;
+    int keep_prefix_slot = -1;
     int n_gen_cap = 0;
     int completion_tokens = 0;
     bool client_disconnected = false;
@@ -845,6 +846,56 @@ private:
             idx, s.queue_s, s.prefill_s, decode_s,
             decode_s > 0.0 ? out_tokens / decode_s : 0.0);
 
+        // Post-decode prefix capture: preserve long generated turns (e.g.
+        // interleaved-thinking traces) before retire() discards live KV/GDN
+        // state, eliminating 100s+ re-prefills on the next turn while keeping
+        // s.keep_prefix_slot (the prompt checkpoint) as fallback.
+        if (!s.error && !s.client_disconnected && !s.capture_orphan &&
+            !s.degenerate_close && (!s.emitter || !s.emitter->stop_hit()) &&
+            server_.kv_cache_.plans(req.images != nullptr)) {
+            constexpr size_t kMinPostDecodeTokens = 256;
+            std::vector<int32_t> full_tokens;
+            const size_t prompt_len = req.prompt_tokens.size();
+            if (engine_.slot_committed_history(idx, full_tokens) &&
+                full_tokens.size() >= prompt_len + kMinPostDecodeTokens &&
+                std::equal(req.prompt_tokens.begin(), req.prompt_tokens.end(),
+                           full_tokens.begin())) {
+                const size_t gen_n = full_tokens.size() - prompt_len;
+                // Require the engine's committed generated suffix to match the
+                // scheduler's retained gen_tokens (allowing at most the final
+                // pending AR token not yet fed back). Rejects DFlash overshoot
+                // past EOS/cap/repeat-guard and any mid-burst substitution.
+                const bool suffix_ok =
+                    gen_n <= s.gen_tokens.size() &&
+                    (gen_n == s.gen_tokens.size() || gen_n + 1 == s.gen_tokens.size()) &&
+                    std::equal(full_tokens.begin() + static_cast<ptrdiff_t>(prompt_len),
+                               full_tokens.end(), s.gen_tokens.begin());
+                if (suffix_ok) {
+                    auto post = server_.kv_cache_.plan_post_decode_capture(
+                        full_tokens, (int)prompt_len, s.keep_prefix_slot);
+                    if (post.active()) {
+                        // The reply goes out first: the capture is ~70 ms at 32K
+                        // and nothing the client reads depends on it. This thread
+                        // admits the next request only after it finishes.
+                        if (!s.client_disconnected) {
+                            if (s.job) {
+                                std::lock_guard<std::mutex> lock(s.job->write_mu);
+                                s.send_buffer.flush(s.fd);
+                            } else {
+                                s.send_buffer.flush(s.fd);
+                            }
+                        }
+                        const PrefixStoreEvent ev =
+                            engine_.capture_slot_prefix(idx, post.ticket());
+                        server_.kv_cache_.captured(
+                            post, ev, full_tokens, req.disk_cache_policy.mode,
+                            [&]() { return server_.session_replay_blob(req, s.emitter.get()); },
+                            /*trim=*/false);
+                    }
+                }
+            }
+        }
+
         engine_.retire(idx);
         // A retirement may have released the blocks the head job needs.
         deferred_.clear_backoff();
@@ -1315,6 +1366,7 @@ private:
         s.prompt_left = (int)req.prompt_tokens.size() - prefix.restored.tokens;
         s.prompt_new = s.prompt_left;
         s.cache_capture = std::move(prepared_capture);
+        s.keep_prefix_slot = cache_plan.restore_slot;
         s.n_gen_cap = std::min(
             n_gen_cap,
             engine_.max_context() - (int)req.prompt_tokens.size() + 1);
@@ -1935,6 +1987,10 @@ private:
                     [this, &captured_req]() {
                         return server_.session_replay_blob(captured_req, nullptr);
                     });
+                if (out.prefix_store.status == PrefixStoreEvent::Status::saved) {
+                    s.keep_prefix_slot =
+                        EngineCheckpoints::of(out.prefix_store.ticket.checkpoint).cache_slot();
+                }
                 if (out.prefix_store.status == PrefixStoreEvent::Status::saved &&
                     out.status != PrefillStatus::completed &&
                     out.status != PrefillStatus::failed &&
