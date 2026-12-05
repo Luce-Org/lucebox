@@ -22,6 +22,9 @@
 #pragma once
 
 #include "common/adaptive_spec_width.h"
+#include "common/concurrency/batch_step_common.h"
+#include "common/concurrency/dense_batch_policy.h"
+#include "common/concurrency/pinned_readback.h"
 #include "common/concurrency/seq_engine.h"
 #include "common/concurrency/paged_kv_offload.h"
 #include "common/dflash/dflash2_head.h"
@@ -45,6 +48,7 @@ namespace luce::common {
 class BlockingRowPool;
 
 class Qwen35Backend;
+struct QwenPrefillSegment;
 
 struct FixedChainConfig {
     bool enabled = false;
@@ -86,6 +90,7 @@ public:
     size_t estimate_prefix_store_bytes(int tokens) const override;
 
     void discard_prefix_store(PrefixStoreRef checkpoint) override;
+    bool arm_followup_capture(int slot, PrefixCaptureTicket ticket, int restored_tokens) override;
     size_t estimate_prefix_state_bytes(int tokens) const override;
     bool drop_prefix_kv(PrefixStoreRef checkpoint) override;
 
@@ -106,28 +111,17 @@ public:
     // next step), the decoding requests get half the time back in steps of
     // their own, with them.
     StepPlanLimits step_plan_limits(int decode_rows) const override {
-        const bool mixed = decode_rows > 0;
-        const int per_sequence = mixed ? 512 : kIdlePrefillChunk;
-        int total_cap = idle_prefill_tokens_;
-        if (mixed) {
-            total_cap = mixed_prefill_tokens_;
-            if (slots_.has_prefill_prompt_at_least(long_prefill_threshold_)) {
-                total_cap = std::max(total_cap, long_mixed_prefill_tokens_);
-            }
-        }
-        return {
-            max_prefills_,
-            per_sequence,
-            std::min(max_prefills_ * per_sequence, total_cap),
-            prefill_quantum_,
-            /*prefill_time_share=*/mixed ? 0.5 : 1.0,
-            /*time_share_prompt_tokens=*/8192,
-        };
+        return plan_dense_step_limits(
+            limits_cfg_, decode_rows,
+            slots_.has_prefill_prompt_at_least(limits_cfg_.long_prefill_threshold));
     }
 
     bool reserve_decode(const StepPlan & plan) override;
     size_t kv_offload_capacity() const override { return offload_.capacity(); }
     KvOffloadState kv_offload_state(int slot) const override { return offload_.state(slot); }
+    KvOffloadFootprint kv_offload_footprint(int slot) const override {
+        return slots_.kv_offload_footprint(slot);
+    }
     bool offload_kv(int slot, size_t bytes, std::string & error) override {
         return offload_.suspend(slot, bytes, error);
     }
@@ -156,6 +150,8 @@ private:
         int chunk = 0;
         bool commit = false;
         std::vector<int64_t> rows;
+        int first_new_block = 0;
+        std::vector<int32_t> new_blocks;
         // Axis-major [4 x chunk] rotary positions when the slot holds images;
         // empty means the plain kv_pos + i positions.
         std::vector<int32_t> positions;
@@ -191,13 +187,9 @@ private:
     // The widest prompt chunk of one sequence in a step (idle steps; mixed
     // steps take 512).
     static constexpr int kIdlePrefillChunk = 2048;
-    int max_prefills_;
-    int mixed_prefill_tokens_;
-    int long_mixed_prefill_tokens_;
-    int long_prefill_threshold_;
-    int idle_prefill_tokens_;
-    int prefill_quantum_;
+    DenseStepLimitsConfig limits_cfg_;
 
+    bool block_table_delta_fits(int slot, int first_block, size_t count) const;
     bool upload_block_table_delta(int slot, int first_block,
                                   const int32_t * blocks, size_t count);
     void fail_prefill(int slot, std::vector<PrefillOutput> & outputs,
@@ -214,8 +206,8 @@ private:
                              const ggml_tensor * src_logits,
                              const int32_t * top_ids, const float * top_vals,
                              int top_n);
-    std::vector<uint8_t> select_chain_lanes(
-        const StepPlan & plan) const;
+    void select_chain_lanes(
+        const StepPlan & plan, std::vector<uint8_t> & selected) const;
     // width: the block the round drafts (0 = the configured block).
     bool chain_spec_input_capable(const StepInput & input, int width = 0) const;
     DraftFeatureMirror * slot_feature_mirror(int slot);
@@ -247,8 +239,6 @@ private:
                              double walk_ms);
     PrefixStoreEvent capture_prefix(
         int slot, PrefixCaptureTicket ticket);
-    bool arm_capture(
-        int slot, PrefixCaptureTicket ticket, int restored_tokens);
     int checkpoint_index(PrefixStoreRef checkpoint) const;
     void unpin_gpu_prefix(int index);
     void unpin_all_gpu_prefixes();
@@ -352,11 +342,21 @@ private:
     // its captured HIP graph, without aliasing gallocr buffers across graphs.
     StepGraph paged_tree_sg_;
     PinnedStage target_io_stage_;
+    PinnedStage readback_stage_;
+    PinnedReadbackBatch readback_batch_;
     PinnedStage commit_io_stage_;
 
     // Hoisted per-step buffers (reused across step() and step_chain_spec()).
-    std::vector<int>         reserve_growth_;
-    std::vector<uint8_t>     step_seen_;   // step(): rows seen per slot
+    StepPlanScratch          step_scratch_;
+    std::vector<uint8_t>     chain_lanes_;
+    std::vector<QwenPrefillSegment> prefill_segments_;
+    struct PendingBlockDelta {
+        int slot = -1;
+        int block_index = 0;
+        int32_t block_id = -1;
+    };
+    std::vector<PendingBlockDelta> decode_table_deltas_;
+    std::vector<std::vector<int32_t>> chain_verify_history_scratch_;
     std::vector<int>         output_rows_;
     std::vector<int32_t>     live_tokens_;
     std::vector<int32_t>     live_positions_;
