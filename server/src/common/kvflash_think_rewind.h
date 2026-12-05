@@ -74,18 +74,28 @@ inline KvFlashThinkRewindPlan kvflash_think_rewind_plan(
     auto has_u = [&](int b) {
         return std::find(out.union_units.begin(), out.union_units.end(), b) != out.union_units.end();
     };
+    auto push_u = [&](int b) {
+        if ((int)out.union_units.size() >= budget_u) return;
+        if (b >= first_u && b < max_u && !has_u(b)) out.union_units.push_back(b);
+    };
     out.union_units.reserve((size_t)budget_u);
     for (int i = 0; i < out.keep_m5; ++i) {
-        const int b = m5_eligible[(size_t)i];
-        if (!has_u(b)) out.union_units.push_back(b);
+        push_u(m5_eligible[(size_t)i]);
     }
-    for (int b : out.m4_top) {
+    // For fine-grained units (<= 2 chunks = 128 tok), a key/header/symbol often
+    // lands near the end of unit b while its value/body starts at unit b + 1.
+    // Include the top exact-mass winners first, then their immediate right
+    // neighbor (b + 1) so boundary-straddling records are never truncated.
+    const size_t top_pad_n = (unit <= 2) ? std::min<size_t>(4, out.m4_top.size()) : 0;
+    for (size_t i = 0; i < top_pad_n; ++i) push_u(out.m4_top[i]);
+    for (size_t i = 0; i < top_pad_n; ++i) push_u(out.m4_top[i] + 1);
+    for (size_t i = top_pad_n; i < out.m4_top.size(); ++i) {
         if ((int)out.union_units.size() >= budget_u) break;
-        if (!has_u(b)) out.union_units.push_back(b);
+        push_u(out.m4_top[i]);
     }
     for (int b : m5_eligible) {
         if ((int)out.union_units.size() >= budget_u) break;
-        if (!has_u(b)) out.union_units.push_back(b);
+        push_u(b);
     }
     for (int b : out.union_units) {
         if (is_unit_evicted(b)) out.new_evicted++;

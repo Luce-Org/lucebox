@@ -109,4 +109,15 @@ TEST_CASE(KvflashThinkRewindFixture, half_budget_union_and_early_eos_gates) {
         [](int) { return true; });
     CHECK(tiny_eos.top_evicted == 1);
     CHECK(tiny_eos.should_rewind);
+
+    // Boundary-straddling key/value guard: top exact-mass unit b pulls b + 1 for unit <= 2
+    // even when b + 1 scored low on its own (and triggers rewind if b is resident but b + 1 is evicted).
+    std::vector<float> peak_scores(2000, 0.0f);
+    peak_scores[300 * 2] = 100.0f;  // isolated peak at unit 300 (< first_window/2=414), low score at 301
+    const auto pad_plan = kvflash_think_rewind_plan(
+        {}, peak_scores, rin, 2000, /*early_eos=*/false, cfg,
+        [](int u) { return u == 301; });
+    CHECK(pad_plan.should_rewind);
+    CHECK(std::find(pad_plan.union_units.begin(), pad_plan.union_units.end(), 300) != pad_plan.union_units.end());
+    CHECK(std::find(pad_plan.union_units.begin(), pad_plan.union_units.end(), 301) != pad_plan.union_units.end());
 }
