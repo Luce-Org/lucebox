@@ -2791,7 +2791,7 @@ static Qwen4ExpForwardResult forward_impl(ggml_backend_t backend,
         (std::getenv("LUCE_Q4_DUAL_PREFILL") != nullptr && std::atoi(std::getenv("LUCE_Q4_DUAL_PREFILL")) != 0);
     const int replica_min_t = w.replica_split ? []() {
         const char * e = std::getenv("LUCE_Q4_SPLIT_MIN_T");
-        return e ? std::max(2, std::atoi(e)) : 3;
+        return e ? std::max(2, std::atoi(e)) : 5;
     }() : 2;
     const bool moe_split = w.expert_backend != nullptr &&
         (!w.replica_split || (verify ? (n_tokens >= replica_min_t) : (n_tokens > 1 && dual_prefill)));
