@@ -166,7 +166,7 @@ void KvSlotResidency::free_k2_device() {
     k2_pool_ptrs_.clear();
     k2_chunk_bytes_ = 0;
     k2_cap_slots_ = 0;
-    k2_overflow_slot_ = -1;
+    k2_overflow_count_ = 0;
     k2_layers_ = 0;
     k2_kv_heads_ = 0;
     k2_head_dim_ = 0;
@@ -227,8 +227,14 @@ bool KvSlotResidency::ensure_k2_ready(int n_layers, int n_kv_heads, int head_dim
             budget = std::min(budget, safe);
         }
     }
-    // Reserve 1 dedicated K2 slot strictly for TF-Rewind overflow streaming.
-    const int cap_slots = budget > cbytes ? (int)((budget - cbytes) / cbytes) : 0;
+    // Reserve dedicated K2 scratch slots for batched GPU TF-Rewind overflow streaming.
+    const int total_slots = budget > cbytes ? (int)(budget / cbytes) : 0;
+    if (total_slots < 2) {
+        k2_init_failed_ = true;
+        return false;
+    }
+    const int ov_slots = std::min(32, std::max(1, total_slots / 16));
+    const int cap_slots = total_slots - ov_slots;
     if (cap_slots <= 0) {
         k2_init_failed_ = true;
         return false;
@@ -236,7 +242,7 @@ bool KvSlotResidency::ensure_k2_ready(int n_layers, int n_kv_heads, int head_dim
 
     free_k2_device();
     std::string err;
-    void * dev_buf = kvflash_k2_device_alloc((size_t)(cap_slots + 1) * cbytes, &err);
+    void * dev_buf = kvflash_k2_device_alloc((size_t)(cap_slots + ov_slots) * cbytes, &err);
     if (!dev_buf) {
         k2_init_failed_ = true;
         return false;
@@ -254,8 +260,8 @@ bool KvSlotResidency::ensure_k2_ready(int n_layers, int n_kv_heads, int head_dim
     k2_ws_ = ws;
     k2_chunk_bytes_ = cbytes;
     k2_cap_slots_ = cap_slots;
-    k2_overflow_slot_ = cap_slots;
-    k2_alloc_bytes_ = (size_t)(cap_slots + 1) * cbytes;
+    k2_overflow_count_ = ov_slots;
+    k2_alloc_bytes_ = (size_t)(cap_slots + ov_slots) * cbytes;
     k2_layers_ = n_layers;
     k2_kv_heads_ = n_kv_heads;
     k2_head_dim_ = head_dim;
@@ -939,12 +945,15 @@ bool KvSlotResidency::score_exact_mass_gpu(
     }
 
     if (!pk.overflow_chunks.empty()) {
-        if (k2_overflow_slot_ < 0) {
-            if (error) *error = "score_exact_mass_gpu: no dedicated K2 overflow scratch slot";
+        if (k2_overflow_count_ <= 0) {
+            if (error) *error = "score_exact_mass_gpu: no dedicated K2 overflow scratch slots";
             return false;
         }
         pk.k2_dev_mut = k2_dev_;
-        pk.overflow_scratch_slots.push_back(k2_overflow_slot_);
+        pk.overflow_scratch_slots.reserve((size_t)k2_overflow_count_);
+        for (int i = 0; i < k2_overflow_count_; ++i) {
+            pk.overflow_scratch_slots.push_back(k2_cap_slots_ + i);
+        }
     }
 
     const int nq = (int)qs.size();

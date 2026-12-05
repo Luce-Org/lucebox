@@ -31,7 +31,7 @@ public:
         int    recall_chunks           = 64;
         int    tail_window_chunks      = 4;
         size_t max_host_bytes          = 0;            // 0 = unlimited
-        size_t max_k2_device_bytes     = 512ULL << 20; // Upgrade A1: capped GPU K2 archive for TR64 scoring (0 = off)
+        size_t max_k2_device_bytes     = 1536ULL << 20; // Upgrade A1: capped GPU K2 archive for TR64 scoring (0 = off)
     };
 
     struct Stats {
@@ -194,7 +194,7 @@ private:
     size_t k2_alloc_bytes_ = 0;
     size_t k2_chunk_bytes_ = 0;
     int k2_cap_slots_ = 0;
-    int32_t k2_overflow_slot_ = -1;       // dedicated TF-Rewind scratch slot
+    int k2_overflow_count_ = 0;           // dedicated TF-Rewind scratch slots [k2_cap_slots_, +count)
     int k2_layers_ = 0;
     int k2_kv_heads_ = 0;
     int k2_head_dim_ = 0;

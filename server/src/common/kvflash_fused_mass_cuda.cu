@@ -725,7 +725,6 @@ public:
     std::vector<float>   host_qsum;
     std::vector<int32_t> host_chunk_k2;
     std::vector<int32_t> host_chunk_blks;
-    std::vector<KvFlashK2Block> host_ov;
     std::vector<int32_t> host_batch_k2;
     std::vector<float>   host_out;
     int8_t * q8 = nullptr; float * qd = nullptr; float * qsum = nullptr;
@@ -1169,8 +1168,6 @@ bool kvflash_fused_run_paged(
         return false;
     }
 
-    const size_t k2_blks_per_chunk = (size_t)g.L * (size_t)g.HK * (size_t)g.ct * (size_t)nblk;
-    const size_t k2_cbytes = k2_blks_per_chunk * sizeof(KvFlashK2Block);
     if (has_overflow) {
         for (size_t idx = 0; idx < k.overflow_chunks.size(); ++idx) {
             if (!k.overflow_host_q8[idx]) {
@@ -1180,9 +1177,6 @@ bool kvflash_fused_run_paged(
                 return fail("fused paged kernel: overflow chunk index out of range");
             }
         }
-        // Bound host staging to one upload batch (bcap chunks) in ws-owned storage.
-        const size_t bcap = std::min(k.overflow_scratch_slots.size(), k.overflow_chunks.size());
-        ws->host_ov.resize(bcap * k2_blks_per_chunk);
         ws->host_batch_k2.assign((size_t)g.C, -2);
     }
 
@@ -1230,9 +1224,15 @@ bool kvflash_fused_run_paged(
         }
         if (has_overflow) {
             const size_t bcap = k.overflow_scratch_slots.size();
+            std::vector<const uint8_t *> ov_q8;
+            std::vector<int32_t> ov_dst;
+            ov_q8.reserve(bcap);
+            ov_dst.reserve(bcap);
             for (size_t b0 = 0; b0 < k.overflow_chunks.size(); b0 += bcap) {
                 const size_t b1 = std::min(k.overflow_chunks.size(), b0 + bcap);
                 std::fill(ws->host_batch_k2.begin(), ws->host_batch_k2.end(), -2);
+                ov_q8.clear();
+                ov_dst.clear();
                 for (size_t j = b0; j < b1; ++j) {
                     const size_t local = j - b0;
                     const int32_t c_idx = k.overflow_chunks[j];
@@ -1240,16 +1240,14 @@ bool kvflash_fused_run_paged(
                     if (dst_slot < 0) {
                         return drain_fail("fused paged kernel: overflow scratch slot out of range");
                     }
-                    const uint8_t * src = k.overflow_host_q8[j];
-                    KvFlashK2Block * hdst = ws->host_ov.data() + local * k2_blks_per_chunk;
-                    for (size_t blk = 0; blk < k2_blks_per_chunk; ++blk) {
-                        kvflash_k2_quantize_q8_block_host(src + blk * 34, hdst[blk]);
-                    }
-                    uint8_t * dev_dst = static_cast<uint8_t *>(k.k2_dev_mut) + (size_t)dst_slot * k2_cbytes;
-                    if (!ck(cudaMemcpyAsync(dev_dst, hdst, k2_cbytes, cudaMemcpyHostToDevice, st), "h2d ov k2", err)) {
-                        return drain_fail(nullptr);
-                    }
+                    ov_q8.push_back(k.overflow_host_q8[j]);
+                    ov_dst.push_back(dst_slot);
                     ws->host_batch_k2[(size_t)c_idx] = dst_slot;
+                }
+                if (!kvflash_k2_quantize_flat_q8(
+                        ws, g.L, g.HK, g.D, g.ct, ov_q8, ov_dst,
+                        k.k2_dev_mut, err)) {
+                    return drain_fail(nullptr);
                 }
                 if (!ck(cudaMemcpyAsync(ws->chunk_k2, ws->host_batch_k2.data(), (size_t)g.C * sizeof(int32_t),
                                         cudaMemcpyHostToDevice, st), "h2d ov k2_slot", err)) {
@@ -1259,7 +1257,7 @@ bool kvflash_fused_run_paged(
                                              ws->chunk_k2, ws->chunk_blks, ws->q8, ws->qd, ws->qsum, ws->part, wmma)) {
                     return drain_fail("fused paged kernel: unsupported (D, chunk tokens)");
                 }
-                // Sync before reusing host_ov / batch_k2_slot / scratch device slots on the next batch.
+                // Sync before reusing batch_k2_slot / scratch device slots on the next batch.
                 const cudaError_t ov_le = cudaGetLastError();
                 const cudaError_t ov_se = cudaStreamSynchronize(st);
                 if (!ck(ov_le, "partials paged ov launch", err) ||
