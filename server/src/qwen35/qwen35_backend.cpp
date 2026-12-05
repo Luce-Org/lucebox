@@ -1979,6 +1979,7 @@ std::vector<ModelBackend::CompressResult> Qwen35Backend::compress_batch(
     window.release = [this] { free_drafter_locked(); };
     window.shared_backends = {target_backend_, draft_backend_};
     window.engine_max_ctx = cfg_.device.max_ctx;
+    window.engine_concurrency = concurrent_slots();
     return pflash_compress_batch(drafter_ctx_, drafter_loaded_, requests, window);
 }
 
@@ -3339,6 +3340,7 @@ bool Qwen35Backend::kvflash_load_drafter_locked() {
     drafter_loaded_ = true;
     drafter_gpu_ = drafter_gpu;
     drafter_ctx_.engine_max_ctx = cfg_.device.max_ctx;   // scoring sessions are never sized past it
+    drafter_ctx_.engine_concurrency = concurrent_slots();
     return true;
 }
 
