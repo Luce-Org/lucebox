@@ -352,9 +352,6 @@ struct DraftLayer {
     DraftConvWeights attn_conv;         // optional DFlash 2 conv around attention
     DraftConvWeights mlp_conv;          // optional DFlash 2 conv around the MLP
     bool is_swa = false;  // true for SWA layers (Qwen3.6 pattern)
-    // false only for upstream DFlash 2 GGUFs (dflash.attention.causal=false):
-    // noise columns fully visible + per-query sliding window over the ctx.
-    bool is_causal = true;
     bool attn_gate_per_head = false;
 };
 
@@ -408,6 +405,9 @@ struct DraftWeights {
     ggml_tensor *          hidden_norm = nullptr;   // [hidden]
     std::vector<ggml_tensor *> aux_hidden_norms;    // optional [hidden] per captured target layer
     bool context_kv_layer_norm = false;             // Laguna DFlash: per-layer input norm before context K/V
+    // false only for upstream DFlash 2 GGUFs (dflash.attention.causal=false):
+    // noise columns fully visible + per-query sliding window over the ctx.
+    bool swa_causal = true;
     std::vector<DraftLayer> layers;                 // size = n_layer
     ggml_tensor *          out_norm    = nullptr;   // [hidden]
 

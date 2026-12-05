@@ -179,11 +179,23 @@ bool load_draft_gguf(const std::string & path,
         if (const ggml_tensor * fc = ggml_get_tensor(meta_ctx, "fc.weight"))
             kv.fc_in = (uint32_t)fc->ne[0];
         if (target) kv.target_n_layer = target->n_layer;
+        bool meta_type_error = false;
+        auto read_opt_u32_key = [&](const char * full_key) -> std::optional<uint32_t> {
+            const int64_t id = gguf_find_key(gctx, full_key);
+            if (id < 0) return std::nullopt;
+            const gguf_type t = gguf_get_kv_type(gctx, id);
+            if (t == GGUF_TYPE_UINT32) return gguf_get_val_u32(gctx, id);
+            if (t == GGUF_TYPE_INT32) {
+                const int32_t v = gguf_get_val_i32(gctx, id);
+                if (v >= 0) return (uint32_t)v;
+            }
+            set_last_error(std::string("upstream DFlash GGUF: expected integer metadata for ") + full_key);
+            meta_type_error = true;
+            return std::nullopt;
+        };
         auto opt_u32 = [&](const char * suffix) -> std::optional<uint32_t> {
             std::snprintf(key, sizeof(key), "%s.%s", A, suffix);
-            const int64_t id = gguf_find_key(gctx, key);
-            if (id < 0) return std::nullopt;
-            return gguf_get_val_u32(gctx, id);
+            return read_opt_u32_key(key);
         };
         kv.block_size       = opt_u32("block_size");
         kv.conv_kernel_size = opt_u32("conv_kernel_size");
@@ -191,14 +203,22 @@ bool load_draft_gguf(const std::string & path,
         kv.selector_rank    = opt_u32("selector_rank");
         kv.selector_top_k   = opt_u32("selector_top_k");
         kv.sliding_window   = opt_u32("attention.sliding_window");
-        {
-            const int64_t id = gguf_find_key(gctx, "tokenizer.ggml.mask_token_id");
-            if (id >= 0) kv.mask_token_id = gguf_get_val_u32(gctx, id);
-        }
+        kv.mask_token_id    = read_opt_u32_key("tokenizer.ggml.mask_token_id");
         {
             std::snprintf(key, sizeof(key), "%s.attention.causal", A);
             const int64_t id = gguf_find_key(gctx, key);
-            if (id >= 0) kv.causal = gguf_get_val_bool(gctx, id);
+            if (id >= 0) {
+                if (gguf_get_kv_type(gctx, id) != GGUF_TYPE_BOOL) {
+                    set_last_error(std::string("upstream DFlash GGUF: expected bool metadata for ") + key);
+                    meta_type_error = true;
+                } else {
+                    kv.causal = gguf_get_val_bool(gctx, id);
+                }
+            }
+        }
+        if (meta_type_error) {
+            ggml_free(meta_ctx); out.ctx = nullptr; gguf_free(gctx);
+            return false;
         }
         {
             std::snprintf(key, sizeof(key), "%s.target_layers", A);
@@ -294,7 +314,7 @@ bool load_draft_gguf(const std::string & path,
     {
         const uint32_t mask_meta = upstream ? uhp.mask_token_id
                                             : read_u32("dflash.mask_token_id", 0);
-        if (mask_meta != 0) {
+        if (upstream || mask_meta != 0) {
             if (target && target->n_vocab > 0 && mask_meta >= (uint32_t)target->n_vocab) {
                 set_last_error("draft GGUF: dflash.mask_token_id outside the target vocab");
                 ggml_free(meta_ctx); out.ctx = nullptr; gguf_free(gctx);
@@ -738,7 +758,7 @@ bool load_draft_gguf(const std::string & path,
             if (cid >= 0 && gguf_get_kv_type(gctx, cid) == GGUF_TYPE_BOOL)
                 causal = gguf_get_val_bool(gctx, cid);
         }
-        for (DraftLayer & L : out.layers) L.is_causal = causal;
+        out.swa_causal = causal;
         if (!causal) {
             int n_nc_swa = 0;
             for (const DraftLayer & L : out.layers) n_nc_swa += L.is_swa ? 1 : 0;
@@ -918,7 +938,7 @@ bool load_draft_gguf(const std::string & path,
             "mask_id=%d window=%d causal=%d capture_ids=",
             out.block_size, out.conv_kernel_size, out.conv_group_size,
             out.selector.rank, out.selector.top_k, out.mask_token_id,
-            out.swa_window, (int)out.layers[0].is_causal);
+            out.swa_window, (int)out.swa_causal);
         for (int32_t id : out.capture_layer_ids) std::fprintf(stderr, "%d ", id);
         std::fprintf(stderr, "\n");
     }

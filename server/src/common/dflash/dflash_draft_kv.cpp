@@ -32,21 +32,11 @@ static bool draft_kv_init_impl(DraftKvState & st,
     st.kv_total   = mask_align_up(cap + dw.block_size + 1, MASK_KV_PAD);
     st.fc_in      = dw.n_target_layers * dw.n_embd;
     st.any_full = st.any_swa = false;
-    bool seen_causal_swa = false, seen_noncausal_swa = false;
     for (int i = 0; i < dw.n_layer; i++) {
-        if (dw.layers[i].is_swa && !disable_swa) {
-            st.any_swa = true;
-            (dw.layers[i].is_causal ? seen_causal_swa : seen_noncausal_swa) = true;
-        } else {
-            st.any_full = true;
-        }
+        if (dw.layers[i].is_swa && !disable_swa) st.any_swa = true;
+        else                                     st.any_full = true;
     }
-    if (seen_causal_swa && seen_noncausal_swa) {
-        std::fprintf(stderr,
-            "[draft-kv] mixed causal/non-causal SWA layers are not supported\n");
-        return false;
-    }
-    st.swa_causal = !seen_noncausal_swa;
+    st.swa_causal = dw.swa_causal;
 
     // ── persistent memory: caches + inputs (outside gallocr, stable, zeroed)
     const size_t n_mem_tensors = 2 * (size_t)dw.n_layer + 10;
