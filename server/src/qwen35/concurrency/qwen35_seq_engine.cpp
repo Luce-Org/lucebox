@@ -1721,29 +1721,39 @@ Qwen35SeqEngine::TrOutcome Qwen35SeqEngine::kvflash_tr_evaluate(int slot, bool i
     for (int i = 0; i < nq; ++i) qs[(size_t)i] = tr.q_buf.data() + (size_t)i * qsize;
 
     const auto t0 = std::chrono::steady_clock::now();
-    std::vector<const uint8_t *> chunk_k_base;
-    size_t plane_bytes = 0;
-    if (!kvflash_->gather_k_planes(
-            slot, sealed, d.n_layers * d.n_kv_heads,
-            kvflash_m4_k_buf_, chunk_k_base, plane_bytes)) {
-        return TrOutcome::KeepPass1;
+    std::vector<float> m4_scores;
+    bool scored_gpu = false;
+    KvFlashFusedTiming ftm{};
+    std::string gpu_err;
+    if (kvflash_->score_exact_mass_gpu(
+            slot, sealed, d.n_layers, d.n_q_heads, d.n_kv_heads, d.head_dim,
+            qs, m4_scores, &ftm, &gpu_err)) {
+        scored_gpu = true;
+    } else {
+        std::vector<const uint8_t *> chunk_k_base;
+        size_t plane_bytes = 0;
+        if (!kvflash_->gather_k_planes(
+                slot, sealed, d.n_layers * d.n_kv_heads,
+                kvflash_m4_k_buf_, chunk_k_base, plane_bytes)) {
+            return TrOutcome::KeepPass1;
+        }
+        KvFlashExactKeys keys;
+        keys.n_chunks = sealed;
+        keys.chunk_tokens = ct;
+        keys.type = b_.cache_.attn_k[0]->type;
+        keys.seg = [&](int c, int l, int h) -> const uint8_t * {
+            if (c < 0 || c >= sealed || !chunk_k_base[(size_t)c]) return nullptr;
+            return chunk_k_base[(size_t)c] +
+                ((size_t)l * (size_t)d.n_kv_heads + (size_t)h) * plane_bytes;
+        };
+        std::vector<std::vector<float>> outs;
+        std::vector<KvFlashMassPlanes> planes;
+        if (!kvflash_exact_mass_scores_fast_multi(
+                keys, d, qs, outs, /*n_threads=*/0, /*tm=*/nullptr, &planes)) {
+            return TrOutcome::KeepPass1;
+        }
+        m4_scores = kvflash_select_scores(planes);
     }
-    KvFlashExactKeys keys;
-    keys.n_chunks = sealed;
-    keys.chunk_tokens = ct;
-    keys.type = b_.cache_.attn_k[0]->type;
-    keys.seg = [&](int c, int l, int h) -> const uint8_t * {
-        if (c < 0 || c >= sealed || !chunk_k_base[(size_t)c]) return nullptr;
-        return chunk_k_base[(size_t)c] +
-            ((size_t)l * (size_t)d.n_kv_heads + (size_t)h) * plane_bytes;
-    };
-    std::vector<std::vector<float>> outs;
-    std::vector<KvFlashMassPlanes> planes;
-    if (!kvflash_exact_mass_scores_fast_multi(
-            keys, d, qs, outs, /*n_threads=*/0, /*tm=*/nullptr, &planes)) {
-        return TrOutcome::KeepPass1;
-    }
-    const std::vector<float> m4_scores = kvflash_select_scores(planes);
     const double score_ms = std::chrono::duration<double, std::milli>(
         std::chrono::steady_clock::now() - t0).count();
 
@@ -1807,9 +1817,10 @@ Qwen35SeqEngine::TrOutcome Qwen35SeqEngine::kvflash_tr_evaluate(int slot, bool i
 
     std::fprintf(stderr,
         "[parallel-kvflash-tr] slot=%d R=%d end=%d eos=%d n_q=%d n_tq=%d "
-        "score=%.1fms restore=%.2fms top_ev=%d/%d new_ev=%d/%zu keep_m5=%d trigger=%s\n",
+        "score=%.1fms(%s,k2=%d) restore=%.2fms top_ev=%d/%d new_ev=%d/%zu keep_m5=%d trigger=%s\n",
         slot, tr.r_pos, tr.orig_prompt_len, is_early_eos ? 1 : 0, nq, tr.think_q_count,
-        score_ms, restore_ms, trp.top_evicted, cfg.top_k_check,
+        score_ms, scored_gpu ? "gpu-k2" : "cpu", kvflash_->k2_slots_used(),
+        restore_ms, trp.top_evicted, cfg.top_k_check,
         trp.new_evicted, trp.union_units.size(), trp.keep_m5,
         outcome == TrOutcome::Rewound ? "YES" : (outcome == TrOutcome::Failed ? "FAIL" : "NO"));
     return outcome;

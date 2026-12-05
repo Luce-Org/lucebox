@@ -2,6 +2,7 @@
 
 #include "common/concurrency/paged_kv_offload.h"
 #include "common/concurrency/paged_kv_pool.h"
+#include "common/kvflash_fused_mass_cuda.h"
 #include "common/kvflash_prefill_reselect.h"
 #include "common/pinned_transfer.h"
 #include "ggml-backend.h"
@@ -29,7 +30,8 @@ public:
         int    preamble_reserve_tokens = 1152;
         int    recall_chunks           = 64;
         int    tail_window_chunks      = 4;
-        size_t max_host_bytes          = 0;  // 0 = unlimited
+        size_t max_host_bytes          = 0;            // 0 = unlimited
+        size_t max_k2_device_bytes     = 512ULL << 20; // Upgrade A1: capped 2-bit GPU K-archive (0 = off)
     };
 
     struct Stats {
@@ -62,6 +64,9 @@ public:
 
     KvSlotResidency(PagedKvPool & pool, ggml_backend_t backend,
                     std::vector<PagedKvTensor> tensors, Config cfg);
+    ~KvSlotResidency();
+    KvSlotResidency(const KvSlotResidency &) = delete;
+    KvSlotResidency & operator=(const KvSlotResidency &) = delete;
 
     const Config & config() const { return cfg_; }
     int chunk_tokens() const { return cfg_.chunk_tokens; }
@@ -97,6 +102,18 @@ public:
                          std::vector<uint8_t> & resident_k_buf,
                          std::vector<const uint8_t *> & chunk_k_base,
                          size_t & out_plane_bytes);
+
+    // Upgrade A1: score chunks [0, sealed) directly on GPU using resident paged
+    // Q8_0 K blocks + 2-bit compressed device K2 archive for evicted chunks.
+    // Returns false when GPU fused scoring is unavailable (non-Q8_0 or CPU test).
+    bool score_exact_mass_gpu(int slot, int sealed,
+                              int n_layers, int n_q_heads, int n_kv_heads, int head_dim,
+                              const std::vector<const float *> & qs,
+                              std::vector<float> & out_top_scores,
+                              KvFlashFusedTiming * tm = nullptr,
+                              std::string * error = nullptr);
+    size_t k2_device_bytes_allocated() const { return k2_alloc_bytes_; }
+    int    k2_slots_used() const { return k2_cap_slots_ - (int)k2_free_slots_.size(); }
 
     bool build_active_block_table(int slot, int cur_pos,
                                   std::vector<int32_t> & out_blocks,
@@ -135,6 +152,7 @@ private:
         bool dirty    = false;
         bool pinned   = false;
         bool recalled = false;
+        int32_t k2_slot = -1;
         uint64_t last_use = 0;
         float score = -1e30f;
         bool has_score = false;
@@ -158,6 +176,10 @@ private:
     bool restore_chunks(SlotState & st, const std::vector<int> & chunk_indices,
                         std::string & error);
     std::shared_ptr<std::vector<uint8_t>> alloc_host_chunk(size_t bytes);
+    bool ensure_k2_ready(int n_layers, int n_kv_heads, int head_dim);
+    void free_k2_device();
+    void release_chunk_k2(Chunk & ch);
+    void release_slot_k2(SlotState & st);
 
     PagedKvPool & pool_;
     ggml_backend_t backend_ = nullptr;
@@ -167,6 +189,19 @@ private:
     int budget_chunks_ = 0;
     int pin_reserve_chunks_ = 0;
     size_t chunk_bytes_ = 0;
+    // Upgrade A1: capped GPU 2-bit K-archive shared across all live slots.
+    KvFlashFusedWs * k2_ws_ = nullptr;
+    void * k2_dev_ = nullptr;
+    size_t k2_alloc_bytes_ = 0;
+    size_t k2_chunk_bytes_ = 0;
+    int k2_cap_slots_ = 0;
+    int k2_layers_ = 0;
+    int k2_kv_heads_ = 0;
+    int k2_head_dim_ = 0;
+    size_t k2_pool_nb2_ = 0;
+    std::vector<const uint8_t *> k2_pool_ptrs_;
+    std::vector<int32_t> k2_free_slots_;
+    bool k2_init_failed_ = false;
     // Exact physical host bytes across all live slots AND CoW snapshots:
     // custom deleter decrements when the final shared_ptr owner drops it.
     std::shared_ptr<std::atomic<size_t>> live_host_bytes_ =

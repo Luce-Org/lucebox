@@ -24,6 +24,127 @@ KvSlotResidency::KvSlotResidency(
     slots_.resize(pool_.max_sequences());
 }
 
+KvSlotResidency::~KvSlotResidency() {
+    free_k2_device();
+}
+
+void KvSlotResidency::release_chunk_k2(Chunk & ch) {
+    if (ch.k2_slot >= 0) {
+        k2_free_slots_.push_back(ch.k2_slot);
+        ch.k2_slot = -1;
+    }
+}
+
+void KvSlotResidency::release_slot_k2(SlotState & st) {
+    for (Chunk & ch : st.chunks) release_chunk_k2(ch);
+}
+
+void KvSlotResidency::free_k2_device() {
+    for (SlotState & st : slots_) {
+        for (Chunk & ch : st.chunks) ch.k2_slot = -1;
+    }
+    k2_free_slots_.clear();
+    k2_pool_ptrs_.clear();
+#ifdef LUCE_HAVE_KVFLASH_FUSED_MASS
+    if (k2_dev_) {
+        kvflash_k2_device_free(k2_dev_);
+        k2_dev_ = nullptr;
+    }
+    if (k2_ws_) {
+        kvflash_fused_ws_free(k2_ws_);
+        k2_ws_ = nullptr;
+    }
+#endif
+    k2_alloc_bytes_ = 0;
+    k2_chunk_bytes_ = 0;
+    k2_cap_slots_ = 0;
+    k2_layers_ = 0;
+    k2_kv_heads_ = 0;
+    k2_head_dim_ = 0;
+    k2_pool_nb2_ = 0;
+    k2_init_failed_ = false;
+}
+
+bool KvSlotResidency::ensure_k2_ready(int n_layers, int n_kv_heads, int head_dim) {
+#ifdef LUCE_HAVE_KVFLASH_FUSED_MASS
+    if (k2_dev_ && k2_ws_ && k2_layers_ == n_layers &&
+        k2_kv_heads_ == n_kv_heads && k2_head_dim_ == head_dim) {
+        return true;
+    }
+    if (k2_init_failed_ || !backend_ || cfg_.max_k2_device_bytes == 0 ||
+        n_layers <= 0 || n_layers > kFusedMaxLayers || n_kv_heads <= 0 ||
+        head_dim <= 0 || head_dim % 32 != 0 || head_dim > 256 ||
+        cfg_.chunk_tokens % (int)pool_.block_size() != 0) {
+        return false;
+    }
+    if ((int)tensors_.size() < n_layers * n_kv_heads) return false;
+    ggml_tensor * t0 = tensors_[0].tensor;
+    if (!t0 || t0->type != GGML_TYPE_Q8_0 || !t0->data) return false;
+
+    const size_t cbytes = kvflash_k2_chunk_bytes(n_layers, n_kv_heads, cfg_.chunk_tokens, head_dim);
+    if (cbytes == 0) return false;
+
+    // Cap device K2 archive to min(cfg_.max_k2_device_bytes, half of free VRAM above 512 MiB).
+    size_t budget = cfg_.max_k2_device_bytes;
+    if (ggml_backend_dev_t dev = ggml_backend_get_device(backend_)) {
+        size_t fr = 0, tot = 0;
+        ggml_backend_dev_memory(dev, &fr, &tot);
+        if (tot > 0) {
+            constexpr size_t kReserve = 512ULL << 20;
+            const size_t safe = fr > kReserve ? (fr - kReserve) / 2 : 0;
+            budget = std::min(budget, safe);
+        }
+    }
+    const int cap_slots = (int)(budget / cbytes);
+    if (cap_slots <= 0) {
+        k2_init_failed_ = true;
+        return false;
+    }
+
+    free_k2_device();
+    std::string err;
+    void * dev_buf = kvflash_k2_device_alloc((size_t)cap_slots * cbytes, &err);
+    if (!dev_buf) {
+        k2_init_failed_ = true;
+        return false;
+    }
+    KvFlashFusedWs * ws = kvflash_fused_ws_new();
+    if (!ws) {
+        kvflash_k2_device_free(dev_buf);
+        k2_init_failed_ = true;
+        return false;
+    }
+
+    k2_pool_ptrs_.resize((size_t)n_layers);
+    for (int l = 0; l < n_layers; ++l) {
+        ggml_tensor * tl = tensors_[(size_t)l * (size_t)n_kv_heads].tensor;
+        if (!tl || !tl->data || tl->type != GGML_TYPE_Q8_0) {
+            kvflash_fused_ws_free(ws);
+            kvflash_k2_device_free(dev_buf);
+            k2_pool_ptrs_.clear();
+            k2_init_failed_ = true;
+            return false;
+        }
+        k2_pool_ptrs_[(size_t)l] = static_cast<const uint8_t *>(tl->data);
+    }
+    k2_pool_nb2_ = t0->nb[2];
+    k2_dev_ = dev_buf;
+    k2_ws_ = ws;
+    k2_chunk_bytes_ = cbytes;
+    k2_cap_slots_ = cap_slots;
+    k2_alloc_bytes_ = (size_t)cap_slots * cbytes;
+    k2_layers_ = n_layers;
+    k2_kv_heads_ = n_kv_heads;
+    k2_head_dim_ = head_dim;
+    k2_free_slots_.resize((size_t)cap_slots);
+    for (int i = 0; i < cap_slots; ++i) k2_free_slots_[(size_t)i] = cap_slots - 1 - i;
+    return true;
+#else
+    (void)n_layers; (void)n_kv_heads; (void)head_dim;
+    return false;
+#endif
+}
+
 std::shared_ptr<std::vector<uint8_t>> KvSlotResidency::alloc_host_chunk(size_t bytes) {
     auto counter = live_host_bytes_;
     auto * vec = new std::vector<uint8_t>(bytes, 0);
@@ -38,11 +159,13 @@ std::shared_ptr<std::vector<uint8_t>> KvSlotResidency::alloc_host_chunk(size_t b
 
 void KvSlotResidency::clear(int slot) {
     if (slot < 0 || slot >= (int)slots_.size()) return;
+    release_slot_k2(slots_[(size_t)slot]);
     slots_[(size_t)slot] = SlotState{};
 }
 
 void KvSlotResidency::detach_tensors() {
     for (int s = 0; s < (int)slots_.size(); ++s) clear(s);
+    free_k2_device();
     tensors_.clear();
     backend_ = nullptr;
     chunk_bytes_ = 0;
@@ -50,6 +173,7 @@ void KvSlotResidency::detach_tensors() {
 
 void KvSlotResidency::rebind_tensors(
         ggml_backend_t backend, std::vector<PagedKvTensor> tensors) {
+    free_k2_device();
     backend_ = backend;
     tensors_ = std::move(tensors);
     size_t per_block = 0;
@@ -99,6 +223,7 @@ void KvSlotResidency::on_tokens_written(int slot, int old_pos, int new_pos) {
         ch.dirty = true;
         ch.pinned = (c == 0) || (c < st.pinned_chunks);
         ch.last_use = ++st.clock;
+        release_chunk_k2(ch);
     }
     const int bs = (int)pool_.block_size();
     const int old_blocks = (old_pos + bs - 1) / bs;
@@ -197,6 +322,46 @@ bool KvSlotResidency::evict_chunks(
         xfer.finish();
     }
 
+    // Upgrade A1: quantize newly evicted chunks' Q8_0 K blocks directly on GPU
+    // into the 2-bit device K2 archive BEFORE pool_.evict_logical_blocks frees them.
+#ifdef LUCE_HAVE_KVFLASH_FUSED_MASS
+    if (k2_dev_ && k2_ws_ && !k2_free_slots_.empty()) {
+        std::vector<int32_t> k2_phys;
+        std::vector<int32_t> k2_dst;
+        std::vector<int> k2_chunks;
+        k2_phys.reserve(chunk_indices.size() * (size_t)blocks_per_chunk_);
+        k2_dst.reserve(chunk_indices.size());
+        k2_chunks.reserve(chunk_indices.size());
+        for (int chunk_idx : chunk_indices) {
+            Chunk & ch = st.chunks[(size_t)chunk_idx];
+            if (!ch.resident || ch.k2_slot >= 0 || k2_free_slots_.empty()) continue;
+            const int32_t dst = k2_free_slots_.back();
+            k2_free_slots_.pop_back();
+            const uint32_t first_lb = (uint32_t)chunk_idx * (uint32_t)blocks_per_chunk_;
+            for (int i = 0; i < blocks_per_chunk_; ++i) {
+                k2_phys.push_back((int32_t)block_table[first_lb + (uint32_t)i]);
+            }
+            k2_dst.push_back(dst);
+            k2_chunks.push_back(chunk_idx);
+        }
+        if (!k2_dst.empty()) {
+            if (d2h_list.empty() && backend_) ggml_backend_synchronize(backend_);
+            std::string k2_err;
+            if (kvflash_k2_quantize_paged_q8(
+                    k2_ws_, k2_pool_ptrs_, k2_pool_nb2_,
+                    k2_layers_, k2_kv_heads_, k2_head_dim_,
+                    cfg_.chunk_tokens, (int)pool_.block_size(),
+                    k2_phys, k2_dst, k2_dev_, &k2_err)) {
+                for (size_t i = 0; i < k2_chunks.size(); ++i) {
+                    st.chunks[(size_t)k2_chunks[i]].k2_slot = k2_dst[i];
+                }
+            } else {
+                for (int32_t dst : k2_dst) k2_free_slots_.push_back(dst);
+            }
+        }
+    }
+#endif
+
     for (int chunk_idx : chunk_indices) {
         Chunk & ch = st.chunks[(size_t)chunk_idx];
         if (!ch.resident) continue;
@@ -293,6 +458,7 @@ bool KvSlotResidency::restore_chunks(
         ch.resident = true;
         ch.dirty = false;
         ch.last_use = ++st.clock;
+        release_chunk_k2(ch);
         ++st.resident_chunks;
         ++st.stats.recalls;
     }
@@ -542,6 +708,138 @@ bool KvSlotResidency::gather_k_planes(
     return true;
 }
 
+bool KvSlotResidency::score_exact_mass_gpu(
+        int slot, int sealed,
+        int n_layers, int n_q_heads, int n_kv_heads, int head_dim,
+        const std::vector<const float *> & qs,
+        std::vector<float> & out_top_scores,
+        KvFlashFusedTiming * tm,
+        std::string * error) {
+#ifdef LUCE_HAVE_KVFLASH_FUSED_MASS
+    out_top_scores.clear();
+    if (slot < 0 || slot >= (int)slots_.size() || sealed <= 0 || qs.empty()) return false;
+    SlotState & st = slots_[(size_t)slot];
+    if (!st.active || sealed > (int)st.chunks.size()) return false;
+    if (!ensure_k2_ready(n_layers, n_kv_heads, head_dim)) return false;
+
+    PagedKvSequenceSnapshot snap;
+    if (pool_.sequence(st.handle, snap) != PagedKvStatus::Ok) {
+        if (error) *error = "score_exact_mass_gpu: stale sequence handle";
+        return false;
+    }
+
+    // Ensure GPU target writes to resident K blocks are visible to k2_ws_->stream.
+    if (backend_) ggml_backend_synchronize(backend_);
+
+    const int bpc = blocks_per_chunk_;
+    const int nblk = head_dim / 32;
+    const size_t total_blks_per_chunk =
+        (size_t)n_layers * (size_t)n_kv_heads * (size_t)cfg_.chunk_tokens * (size_t)nblk;
+    const size_t q8_k_bytes_per_chunk = total_blks_per_chunk * 34;
+
+    KvFlashFusedPagedK pk;
+    pk.pool = k2_pool_ptrs_;
+    pk.pool_nb2 = k2_pool_nb2_;
+    pk.block_size = (int)pool_.block_size();
+    pk.k2_dev = k2_dev_;
+    pk.chunk_k2_slot.assign((size_t)sealed, -1);
+    pk.chunk_blocks.assign((size_t)sealed * (size_t)bpc, -1);
+
+    std::vector<KvFlashK2Block> host_k2_tmp;
+    for (int c = 0; c < sealed; ++c) {
+        Chunk & ch = st.chunks[(size_t)c];
+        if (ch.resident) {
+            const uint32_t lb0 = (uint32_t)c * (uint32_t)bpc;
+            if (lb0 + (uint32_t)bpc <= snap.block_table.size()) {
+                bool all_ok = true;
+                for (int i = 0; i < bpc; ++i) {
+                    const uint32_t pb = snap.block_table[lb0 + (uint32_t)i];
+                    if (pb == PagedKvPool::kEvictedBlock) { all_ok = false; break; }
+                    pk.chunk_blocks[(size_t)c * (size_t)bpc + (size_t)i] = (int32_t)pb;
+                }
+                if (!all_ok) {
+                    for (int i = 0; i < bpc; ++i) pk.chunk_blocks[(size_t)c * (size_t)bpc + (size_t)i] = -1;
+                }
+            }
+        } else {
+            // Lazy host Q8_0 -> K2 upload for evicted chunks restored from snapshot
+            // or evicted before the K2 device pool was initialized.
+            if (ch.k2_slot < 0 && !k2_free_slots_.empty() &&
+                ch.host && ch.host->size() >= q8_k_bytes_per_chunk) {
+                const int32_t dst = k2_free_slots_.back();
+                k2_free_slots_.pop_back();
+                host_k2_tmp.resize(total_blks_per_chunk);
+                const uint8_t * src = ch.host->data();
+                for (size_t blk = 0; blk < total_blks_per_chunk; ++blk) {
+                    kvflash_k2_quantize_q8_block_host(src + blk * 34, host_k2_tmp[blk]);
+                }
+                std::string up_err;
+                if (kvflash_k2_upload_chunk(
+                        k2_dev_, (size_t)dst * k2_chunk_bytes_,
+                        host_k2_tmp.data(), k2_chunk_bytes_, &up_err)) {
+                    ch.k2_slot = dst;
+                } else {
+                    k2_free_slots_.push_back(dst);
+                }
+            }
+            pk.chunk_k2_slot[(size_t)c] = ch.k2_slot;
+        }
+    }
+
+    const int nq = (int)qs.size();
+    const int planes = n_layers * n_q_heads;
+    std::vector<int8_t> q8((size_t)nq * (size_t)planes * (size_t)head_dim);
+    std::vector<float>  qd((size_t)nq * (size_t)planes * (size_t)nblk);
+    std::vector<float>  qsum((size_t)nq * (size_t)planes * (size_t)nblk);
+    for (int i = 0; i < nq; ++i) {
+        const float * qi = qs[(size_t)i];
+        for (int x = 0; x < planes; ++x) {
+            const size_t row = (size_t)i * (size_t)planes + (size_t)x;
+            kvflash_quantize_q8_1_with_sum(
+                qi + (size_t)x * (size_t)head_dim, head_dim,
+                q8.data() + row * (size_t)head_dim,
+                qd.data() + row * (size_t)nblk,
+                qsum.data() + row * (size_t)nblk);
+        }
+    }
+
+    KvFlashFusedGeom g;
+    g.L = n_layers;
+    g.HK = n_kv_heads;
+    g.Hq = n_q_heads;
+    g.D = head_dim;
+    g.ct = cfg_.chunk_tokens;
+    g.C = sealed;
+    g.nq = nq;
+    g.impl = 0;
+
+    std::vector<float> out_mean((size_t)nq * (size_t)sealed, 0.0f);
+    std::vector<float> out_top((size_t)nq * (size_t)sealed, 0.0f);
+    std::vector<float> out_max((size_t)nq * (size_t)sealed, 0.0f);
+    constexpr size_t kMaxPartialBytes = 128ULL << 20;
+    if (!kvflash_fused_run_paged(
+            k2_ws_, g, pk, q8.data(), qd.data(), qsum.data(),
+            kMaxPartialBytes, out_mean.data(), out_top.data(), out_max.data(),
+            tm, error)) {
+        return false;
+    }
+
+    // Match kvflash_select_scores(planes): max over queries of per-chunk top-8 plane mass.
+    out_top_scores.assign((size_t)sealed, 0.0f);
+    for (int i = 0; i < nq; ++i) {
+        const float * row = out_top.data() + (size_t)i * (size_t)sealed;
+        for (int c = 0; c < sealed; ++c) {
+            out_top_scores[(size_t)c] = std::max(out_top_scores[(size_t)c], row[c]);
+        }
+    }
+    return true;
+#else
+    (void)slot; (void)sealed; (void)n_layers; (void)n_q_heads; (void)n_kv_heads;
+    (void)head_dim; (void)qs; (void)out_top_scores; (void)tm; (void)error;
+    return false;
+#endif
+}
+
 bool KvSlotResidency::build_active_block_table(
         int slot, int cur_pos, std::vector<int32_t> & out_blocks,
         int & out_res_tokens, int & out_prefix_res_tokens,
@@ -592,10 +890,12 @@ bool KvSlotResidency::truncate(int slot, int new_pos) {
     while ((int)st.chunks.size() > keep_chunks) {
         Chunk & ch = st.chunks.back();
         if (ch.resident && st.resident_chunks > 0) --st.resident_chunks;
+        release_chunk_k2(ch);
         st.chunks.pop_back();
     }
     if (new_pos % cfg_.chunk_tokens != 0 && !st.chunks.empty()) {
         st.chunks.back().dirty = true;
+        release_chunk_k2(st.chunks.back());
     }
     ++st.epoch;
     return true;
