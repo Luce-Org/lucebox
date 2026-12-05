@@ -210,9 +210,6 @@ bool KvSlotResidency::ensure_k2_ready(
     }
     const int ov_slots = std::min(32, std::max(1, total_slots / 16));
     const int cap_slots = total_slots - ov_slots;
-    if (cap_slots <= 0) {
-        return fail("transient VRAM pressure: 0 persistent K2 slots available", false);
-    }
 
     if (k2_dev_) free_k2_device();
     std::string err;
@@ -265,6 +262,45 @@ std::shared_ptr<KvSlotResidency::HostChunkBuf> KvSlotResidency::alloc_host_chunk
             counter->fetch_sub(bytes, std::memory_order_relaxed);
             delete p;
         });
+}
+
+bool KvSlotResidency::transfer_chunks(
+        const std::vector<uint32_t> & phys_blocks,
+        const std::vector<uint8_t *> & host_chunks,
+        bool is_d2h, std::string & error) {
+    if (host_chunks.empty() || chunk_bytes_ == 0 || !backend_) return true;
+    bool fallback = true;
+    if (try_gpu_paged_transfer(phys_blocks, host_chunks, is_d2h, fallback, error)) {
+        return true;
+    }
+    if (!fallback) return false;
+    auto xfer = transfer_.scope(backend_);
+    const size_t bpc = (size_t)blocks_per_chunk_;
+    for (size_t c = 0; c < host_chunks.size(); ++c) {
+        const uint32_t * cblks = phys_blocks.data() + c * bpc;
+        size_t n_lb = 0;
+        while (n_lb < bpc && cblks[n_lb] != 0xFFFFFFFFu) ++n_lb;
+        if (is_d2h && n_lb < bpc) {
+            std::memset(host_chunks[c], 0, chunk_bytes_);
+        }
+        size_t plane_off = 0;
+        for (const PagedKvTensor & t : tensors_) {
+            if (!t.tensor || t.block_bytes == 0) continue;
+            for (size_t i = 0; i < n_lb;) {
+                size_t run = 1;
+                while (i + run < n_lb && cblks[i + run] == cblks[i] + run) ++run;
+                const size_t nbytes = run * t.block_bytes;
+                const size_t dev_off = t.offset + (size_t)cblks[i] * t.block_bytes;
+                uint8_t * hptr = host_chunks[c] + plane_off + i * t.block_bytes;
+                if (is_d2h) xfer.d2h(t.tensor, dev_off, hptr, nbytes);
+                else        xfer.h2d(t.tensor, dev_off, hptr, nbytes);
+                i += run;
+            }
+            plane_off += bpc * t.block_bytes;
+        }
+    }
+    xfer.finish();
+    return true;
 }
 
 bool KvSlotResidency::try_gpu_paged_transfer(
@@ -494,27 +530,8 @@ bool KvSlotResidency::evict_chunks(
             gpu_dsts.push_back(st.chunks[(size_t)item.c].host->data());
             gpu_blks.insert(gpu_blks.end(), item.blocks.begin(), item.blocks.end());
         }
-        bool fallback = true;
-        if (!try_gpu_paged_transfer(gpu_blks, gpu_dsts, /*is_d2h=*/true, fallback, error)) {
-            if (!fallback) return false;
-            auto xfer = transfer_.scope(backend_);
-            for (const auto & item : d2h_list) {
-                uint8_t * dst = st.chunks[(size_t)item.c].host->data();
-                size_t dst_off = 0;
-                for (const PagedKvTensor & t : tensors_) {
-                    if (!t.tensor || t.block_bytes == 0) continue;
-                    for (size_t i = 0; i < (size_t)blocks_per_chunk_;) {
-                        const size_t run = contiguous_block_run(
-                            item.blocks, i, (size_t)blocks_per_chunk_);
-                        const size_t nbytes = run * t.block_bytes;
-                        const size_t dev_off = t.offset + (size_t)item.blocks[i] * t.block_bytes;
-                        xfer.d2h(t.tensor, dev_off, dst + dst_off + i * t.block_bytes, nbytes);
-                        i += run;
-                    }
-                    dst_off += (size_t)blocks_per_chunk_ * t.block_bytes;
-                }
-            }
-            xfer.finish();
+        if (!transfer_chunks(gpu_blks, gpu_dsts, /*is_d2h=*/true, error)) {
+            return false;
         }
     }
 
@@ -657,33 +674,12 @@ bool KvSlotResidency::restore_chunks(
             gpu_srcs.push_back(st.chunks[(size_t)item.c].host->data());
             gpu_blks.insert(gpu_blks.end(), item.phys_blocks.begin(), item.phys_blocks.end());
         }
-        bool fallback = true;
-        if (!try_gpu_paged_transfer(gpu_blks, gpu_srcs, /*is_d2h=*/false, fallback, error)) {
-            if (!fallback) {
-                for (const auto & item : pending) {
-                    (void)pool_.evict_logical_blocks(
-                        st.handle, item.first_lb, (uint32_t)blocks_per_chunk_);
-                }
-                return false;
-            }
-            auto xfer = transfer_.scope(backend_);
+        if (!transfer_chunks(gpu_blks, gpu_srcs, /*is_d2h=*/false, error)) {
             for (const auto & item : pending) {
-                const uint8_t * src = st.chunks[(size_t)item.c].host->data();
-                size_t src_off = 0;
-                for (const PagedKvTensor & t : tensors_) {
-                    if (!t.tensor || t.block_bytes == 0) continue;
-                    for (size_t i = 0; i < (size_t)blocks_per_chunk_;) {
-                        const size_t run = contiguous_block_run(
-                            item.phys_blocks, i, (size_t)blocks_per_chunk_);
-                        const size_t nbytes = run * t.block_bytes;
-                        const size_t dev_off = t.offset + (size_t)item.phys_blocks[i] * t.block_bytes;
-                        xfer.h2d(t.tensor, dev_off, src + src_off + i * t.block_bytes, nbytes);
-                        i += run;
-                    }
-                    src_off += (size_t)blocks_per_chunk_ * t.block_bytes;
-                }
+                (void)pool_.evict_logical_blocks(
+                    st.handle, item.first_lb, (uint32_t)blocks_per_chunk_);
             }
-            xfer.finish();
+            return false;
         }
     }
 
@@ -1332,31 +1328,9 @@ bool KvSlotResidency::capture_snapshot(
                 gpu_blks.push_back(i < job.n_lb ? job.blocks[(size_t)i] : 0xFFFFFFFFu);
             }
         }
-        bool fallback = true;
-        if (!try_gpu_paged_transfer(gpu_blks, gpu_dsts, /*is_d2h=*/true, fallback, error)) {
-            if (!fallback) {
-                out = Snapshot{};
-                return false;
-            }
-            auto xfer = transfer_.scope(backend_);
-            for (const auto & job : d2h_jobs) {
-                if (job.n_lb < blocks_per_chunk_) {
-                    std::memset(job.dst->data(), 0, chunk_bytes_);
-                }
-                size_t dst_off = 0;
-                for (const PagedKvTensor & t : tensors_) {
-                    if (!t.tensor || t.block_bytes == 0) continue;
-                    for (size_t i = 0; i < (size_t)job.n_lb;) {
-                        const size_t run = contiguous_block_run(job.blocks, i, (size_t)job.n_lb);
-                        const size_t nbytes = run * t.block_bytes;
-                        const size_t dev_off = t.offset + (size_t)job.blocks[i] * t.block_bytes;
-                        xfer.d2h(t.tensor, dev_off, job.dst->data() + dst_off + i * t.block_bytes, nbytes);
-                        i += run;
-                    }
-                    dst_off += (size_t)blocks_per_chunk_ * t.block_bytes;
-                }
-            }
-            xfer.finish();
+        if (!transfer_chunks(gpu_blks, gpu_dsts, /*is_d2h=*/true, error)) {
+            out = Snapshot{};
+            return false;
         }
         for (const auto & job : d2h_jobs) {
             if (job.cache_on_slot) {
@@ -1467,13 +1441,6 @@ bool KvSlotResidency::restore_snapshot(
     }
 
     if (need_h2d) {
-        struct PendingH2d {
-            int n_lb;
-            std::vector<uint32_t> blks;
-            uint8_t * src;
-        };
-        std::vector<PendingH2d> h2d_jobs;
-        h2d_jobs.reserve((size_t)st.resident_chunks);
         std::vector<uint32_t> gpu_blks;
         std::vector<uint8_t *> gpu_srcs;
         gpu_blks.reserve((size_t)st.resident_chunks * (size_t)blocks_per_chunk_);
@@ -1487,34 +1454,13 @@ bool KvSlotResidency::restore_snapshot(
             }
             const int lb0 = c * blocks_per_chunk_;
             const int n_lb = std::min(blocks_per_chunk_, total_blocks - lb0);
-            std::vector<uint32_t> blks(
-                block_table.begin() + lb0,
-                block_table.begin() + lb0 + n_lb);
             for (int i = 0; i < blocks_per_chunk_; ++i) {
-                gpu_blks.push_back(i < n_lb ? blks[(size_t)i] : 0xFFFFFFFFu);
+                gpu_blks.push_back(i < n_lb ? block_table[(size_t)(lb0 + i)] : 0xFFFFFFFFu);
             }
             gpu_srcs.push_back(src->data());
-            h2d_jobs.push_back({n_lb, std::move(blks), src->data()});
         }
-        bool fallback = true;
-        if (!try_gpu_paged_transfer(gpu_blks, gpu_srcs, /*is_d2h=*/false, fallback, error)) {
-            if (!fallback) return false;
-            auto xfer = transfer_.scope(backend_);
-            for (const auto & job : h2d_jobs) {
-                size_t src_off = 0;
-                for (const PagedKvTensor & t : tensors_) {
-                    if (!t.tensor || t.block_bytes == 0) continue;
-                    for (size_t i = 0; i < (size_t)job.n_lb;) {
-                        const size_t run = contiguous_block_run(job.blks, i, (size_t)job.n_lb);
-                        const size_t nbytes = run * t.block_bytes;
-                        const size_t dev_off = t.offset + (size_t)job.blks[i] * t.block_bytes;
-                        xfer.h2d(t.tensor, dev_off, job.src + src_off + i * t.block_bytes, nbytes);
-                        i += run;
-                    }
-                    src_off += (size_t)blocks_per_chunk_ * t.block_bytes;
-                }
-            }
-            xfer.finish();
+        if (!transfer_chunks(gpu_blks, gpu_srcs, /*is_d2h=*/false, error)) {
+            return false;
         }
     }
 

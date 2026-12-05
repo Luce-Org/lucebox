@@ -308,6 +308,7 @@ private:
     PrefixStoreEvent capture_prefix(
         int slot, PrefixCaptureTicket ticket);
     int checkpoint_index(PrefixStoreRef checkpoint) const;
+    bool kvflash_snapshot_matches(PrefixStoreRef checkpoint) const;
     void unpin_gpu_prefix(int index);
     void unpin_all_gpu_prefixes();
     // Unpins the least recently used pin that is not `skip_index`; false when

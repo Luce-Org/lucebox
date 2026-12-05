@@ -951,23 +951,6 @@ void kvflash_k2_device_free(void * ptr) {
     if (ptr) (void)cudaFree(ptr);
 }
 
-bool kvflash_k2_device_zero(void * ptr, size_t bytes, std::string * err, KvFlashFusedWs * ws) {
-    if (!ptr || bytes == 0) return true;
-    if (ws) {
-        if (ws->drain_failed) {
-            if (err) *err = "kvflash_k2 zero: workspace poisoned by prior drain failure";
-            return false;
-        }
-        if (!ensure_ws_stream(ws, err)) return false;
-        if (!ck(cudaMemsetAsync(ptr, 0, bytes, ws->stream), "kvflash_k2 cudaMemsetAsync", err)) {
-            return false;
-        }
-        return sync_ws_stream(ws, "kvflash_k2 zero sync", err);
-    }
-    return ck(cudaMemset(ptr, 0, bytes), "kvflash_k2 cudaMemset", err) &&
-           ck(cudaStreamSynchronize(0), "kvflash_k2 zero sync", err);
-}
-
 bool kvflash_k2_upload_chunk(void * k2_dev, size_t slot_offset_bytes,
                              const void * host_k2, size_t bytes, std::string * err,
                              KvFlashFusedWs * ws) {
@@ -1575,21 +1558,25 @@ bool kvflash_paged_transfer_gpu(
     int cnt_c[2] = {0, 0};
     const unsigned int n_planes_u = (unsigned int)planes.size();
 
+    auto wait_and_drain_slot = [&](int s, const char * what) -> bool {
+        if (!inflight[s]) return true;
+        const cudaError_t e = cudaEventSynchronize(ws->xfer_ev[s]);
+        if (e != cudaSuccess) return drain_fail(what, e);
+        if (is_d2h) {
+            for (int i = 0; i < cnt_c[s]; ++i) {
+                std::memcpy(
+                    host_chunks[start_c[s] + i],
+                    ws->xfer_pin[s] + (size_t)i * chunk_bytes,
+                    chunk_bytes);
+            }
+        }
+        inflight[s] = false;
+        return true;
+    };
+
     for (int c0 = 0; c0 < n_chunks; c0 += batch_chunks) {
         const int bn = std::min(batch_chunks, n_chunks - c0);
-        if (inflight[cur]) {
-            ce = cudaEventSynchronize(ws->xfer_ev[cur]);
-            if (ce != cudaSuccess) return drain_fail("kvflash xfer event sync", ce);
-            if (is_d2h) {
-                for (int i = 0; i < cnt_c[cur]; ++i) {
-                    std::memcpy(
-                        host_chunks[start_c[cur] + i],
-                        ws->xfer_pin[cur] + (size_t)i * chunk_bytes,
-                        chunk_bytes);
-                }
-            }
-            inflight[cur] = false;
-        }
+        if (!wait_and_drain_slot(cur, "kvflash xfer event sync")) return false;
 
         const size_t cur_blks_bytes = (size_t)bn * (size_t)blocks_per_chunk * sizeof(uint32_t);
         std::memcpy(
@@ -1638,19 +1625,7 @@ bool kvflash_paged_transfer_gpu(
     // Drain any remaining in-flight slots in FIFO order (older first).
     const int order[2] = {n_slots == 2 ? cur : 0, n_slots == 2 ? (cur ^ 1) : 1};
     for (int k = 0; k < n_slots; ++k) {
-        const int s = order[k];
-        if (!inflight[s]) continue;
-        ce = cudaEventSynchronize(ws->xfer_ev[s]);
-        if (ce != cudaSuccess) return drain_fail("kvflash xfer final sync", ce);
-        if (is_d2h) {
-            for (int i = 0; i < cnt_c[s]; ++i) {
-                std::memcpy(
-                    host_chunks[start_c[s] + i],
-                    ws->xfer_pin[s] + (size_t)i * chunk_bytes,
-                    chunk_bytes);
-            }
-        }
-        inflight[s] = false;
+        if (!wait_and_drain_slot(order[k], "kvflash xfer final sync")) return false;
     }
     return true;
 }

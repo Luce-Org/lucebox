@@ -1047,9 +1047,7 @@ bool Qwen35SeqEngine::drop_prefix_kv(PrefixStoreRef checkpoint) {
     return drop_prefix_snapshot_kv(b_.prefix_snapshots_[index]);
 }
 
-bool Qwen35SeqEngine::prefix_checkpoint_restorable(PrefixStoreRef checkpoint) const {
-    if (!kvflash_ || !checkpoint.valid()) return true;
-    if (checkpoint.tokens <= kvflash_->config().per_slot_tokens) return true;
+bool Qwen35SeqEngine::kvflash_snapshot_matches(PrefixStoreRef checkpoint) const {
     const int ridx = checkpoint_index(checkpoint);
     if (ridx < 0 || ridx >= (int)kvflash_prefix_snapshots_.size()) return false;
     const auto & ksnap = kvflash_prefix_snapshots_[(size_t)ridx];
@@ -1058,6 +1056,12 @@ bool Qwen35SeqEngine::prefix_checkpoint_restorable(PrefixStoreRef checkpoint) co
            psnap.ctx && psnap.layout == PrefixSnapshot::Layout::paged &&
            psnap.cur_pos == checkpoint.tokens &&
            ksnap.generation == psnap.generation;
+}
+
+bool Qwen35SeqEngine::prefix_checkpoint_restorable(PrefixStoreRef checkpoint) const {
+    if (!kvflash_ || !checkpoint.valid()) return true;
+    if (checkpoint.tokens <= kvflash_->config().per_slot_tokens) return true;
+    return kvflash_snapshot_matches(checkpoint);
 }
 
 bool Qwen35SeqEngine::arm_followup_capture(
@@ -1088,16 +1092,7 @@ SeqEngine::AdmitResult Qwen35SeqEngine::admit_with_prefix(
     bool kvf_snap_restore = false;
     bool kvf_skip_restore = false;
     if (kvflash_ && plan.restore.valid()) {
-        const int ridx = checkpoint_index(plan.restore);
-        if (ridx >= 0 && ridx < (int)kvflash_prefix_snapshots_.size()) {
-            const auto & ksnap = kvflash_prefix_snapshots_[(size_t)ridx];
-            const auto & psnap = b_.prefix_snapshots_[ridx];
-            if (ksnap.valid() && ksnap.tokens == plan.restore.tokens &&
-                psnap.ctx && psnap.cur_pos == plan.restore.tokens &&
-                ksnap.generation == psnap.generation) {
-                kvf_snap_restore = true;
-            }
-        }
+        kvf_snap_restore = kvflash_snapshot_matches(plan.restore);
         if (!kvf_snap_restore && plan.restore.tokens > kvflash_->config().per_slot_tokens) {
             kvf_skip_restore = true;
         }
@@ -3687,6 +3682,12 @@ SeqEngine::StepResult Qwen35SeqEngine::step(const StepPlan & plan) {
             continue;
         }
         if (!prefill.ready) {
+            if (kvflash_ && !kvflash_->k2_ws_healthy()) {
+                // An undrained GPU transfer poisoned the shared KVFlash workspace;
+                // abort the step cleanly rather than submitting further GPU work.
+                result.state_clean = false;
+                return fail_step("kvflash gpu workspace poisoned during prefill staging");
+            }
             if (failed_prefill_outputs.size() > failed_before) {
                 // stage_prefill_chunk already recorded an isolated per-slot
                 // failure; keep unrelated live decode/prefill lanes running.

@@ -183,6 +183,9 @@ private:
                       std::string & error);
     bool restore_chunks(SlotState & st, const std::vector<int> & chunk_indices,
                         std::string & error);
+    bool transfer_chunks(const std::vector<uint32_t> & phys_blocks,
+                         const std::vector<uint8_t *> & host_chunks,
+                         bool is_d2h, std::string & error);
     bool try_gpu_paged_transfer(const std::vector<uint32_t> & phys_blocks,
                                 const std::vector<uint8_t *> & host_chunks,
                                 bool is_d2h, bool & out_fallback,

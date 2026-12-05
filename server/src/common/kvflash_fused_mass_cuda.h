@@ -225,8 +225,6 @@ struct KvFlashFusedPagedK {
 
 void * kvflash_k2_device_alloc(size_t bytes, std::string * err = nullptr);
 void   kvflash_k2_device_free(void * ptr);
-bool   kvflash_k2_device_zero(void * ptr, size_t bytes, std::string * err = nullptr,
-                              KvFlashFusedWs * ws = nullptr);
 bool   kvflash_k2_upload_chunk(void * k2_dev, size_t slot_offset_bytes,
                                const void * host_k2, size_t bytes,
                                std::string * err = nullptr,
