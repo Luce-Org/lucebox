@@ -340,6 +340,7 @@ private:
     struct ThinkRewindSlot {
         TrPhase              phase = TrPhase::Inactive;
         int                  r_pos = -1;
+        int                  deferred_arm_pos = -1;
         int                  orig_prompt_len = 0;
         int                  think_q_count = 0;
         int32_t              pending_tok = -1;
@@ -351,6 +352,7 @@ private:
         void clear() {
             phase = TrPhase::Inactive;
             r_pos = -1;
+            deferred_arm_pos = -1;
             orig_prompt_len = 0;
             think_q_count = 0;
             pending_tok = -1;

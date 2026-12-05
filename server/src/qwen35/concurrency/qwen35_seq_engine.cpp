@@ -1657,7 +1657,7 @@ void Qwen35SeqEngine::kvflash_tr_arm_at_r(
     if (!kvflash_ || kvflash_think_rewind_n_ <= 0 ||
         b_.kvflash_prefill_reselect_ != 5 ||
         slot < 0 || slot >= (int)kvflash_tr_slots_.size() ||
-        r_pos <= 0 || prompt_end <= r_pos || (prompt_end - r_pos) > 4096) {
+        r_pos <= 0 || prompt_end <= r_pos) {
         return;
     }
     // Skip Think-then-Rewind when:
@@ -1671,6 +1671,21 @@ void Qwen35SeqEngine::kvflash_tr_arm_at_r(
     if (seq.original_prompt_len != prompt_end ||
         seq.sampler.constraint != nullptr ||
         prompt_end + kvflash_think_rewind_n_ >= slots_.max_context()) {
+        return;
+    }
+    // When the last user/tool turn exceeds 4096 tokens (e.g. a single-turn
+    // long prompt or giant tool dump), defer arming TF-Rewind until ~256
+    // tokens before prompt_end so rewind replays only the final tail while
+    // still scoring every evicted chunk via GPU-K2.
+    if ((prompt_end - r_pos) > 4096) {
+        const int ct = kvflash_->chunk_tokens();
+        const int defer_r = std::max(r_pos, ((prompt_end - 256) / ct) * ct);
+        if (defer_r > r_pos && defer_r < prompt_end && (prompt_end - defer_r) <= 4096) {
+            ThinkRewindSlot & tr = kvflash_tr_slots_[(size_t)slot];
+            tr.clear();
+            tr.deferred_arm_pos = defer_r;
+            tr.m5_picked = m5_picked;
+        }
         return;
     }
     PagedKvSequenceSnapshot seq_snap;
@@ -1935,6 +1950,19 @@ Qwen35SeqEngine::PrefillStage Qwen35SeqEngine::stage_prefill_chunk(
         const int r_pos = kvflash_slot_r_[(size_t)slot];
         if (!kvflash_recalled_[(size_t)slot] && r_pos > 0 && stage.kv_pos < r_pos) {
             stage.chunk = std::min(stage.chunk, r_pos - stage.kv_pos);
+        }
+        if (slot < (int)kvflash_tr_slots_.size()) {
+            ThinkRewindSlot & tr = kvflash_tr_slots_[(size_t)slot];
+            if (tr.deferred_arm_pos > 0) {
+                if (stage.kv_pos < tr.deferred_arm_pos) {
+                    stage.chunk = std::min(stage.chunk, tr.deferred_arm_pos - stage.kv_pos);
+                } else if (stage.kv_pos == tr.deferred_arm_pos) {
+                    const int arm_pos = tr.deferred_arm_pos;
+                    std::vector<int> saved_m5 = std::move(tr.m5_picked);
+                    tr.deferred_arm_pos = -1;
+                    kvflash_tr_arm_at_r(slot, arm_pos, seq.prompt_len, saved_m5);
+                }
+            }
         }
         if (!kvflash_recalled_[(size_t)slot] && r_pos > 0 && stage.kv_pos == r_pos) {
             kvflash_recalled_[(size_t)slot] = 1;
