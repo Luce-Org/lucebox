@@ -3616,6 +3616,8 @@ SeqEngine::StepResult Qwen35SeqEngine::step(const StepPlan & plan) {
     int m4_seg_idx = -1;
     int m4_q_start = -1;
     int m4_q_count = 0;
+    bool m4_think_multi = false;
+    std::vector<uint8_t> m4_think_captured(prefills.size(), 0);
     if (with_prefill && tr_qcap_active) {
         const int q_cap_max = b_.cache_.q_cap_all_tokens;
         // Priority order for q_cap_all (single-segment hardware buffer):
@@ -3661,6 +3663,31 @@ SeqEngine::StepResult Qwen35SeqEngine::step(const StepPlan & plan) {
                     m4_q_start = segments[i].token_offset + segments[i].n_tokens - 1;
                 }
             }
+        }
+        if (armed_prio == 0 && best_think_q < std::numeric_limits<int>::max() && m4_seg_idx >= 0) {
+            // Capture every concurrent CapturingThink lane whose 1-token offset fits
+            // inside q_cap_max in one pass so C=2..10 slots do not starve each other
+            // of think queries under round-robin.
+            int span_lo = m4_q_start;
+            int span_hi = m4_q_start + 1;
+            m4_think_captured[(size_t)m4_seg_idx] = 1;
+            for (size_t i = 0; i < prefills.size(); ++i) {
+                if ((int)i == m4_seg_idx || segments[i].n_tokens <= 0) continue;
+                const int slot = plan.prefills[staged_plan_idx[i]].slot;
+                const ThinkRewindSlot & tr = kvflash_tr_slots_[(size_t)slot];
+                if (tr.phase != TrPhase::CapturingThink) continue;
+                const int tok_off = segments[i].token_offset + segments[i].n_tokens - 1;
+                const int new_lo = std::min(span_lo, tok_off);
+                const int new_hi = std::max(span_hi, tok_off + 1);
+                if (new_hi - new_lo <= q_cap_max) {
+                    span_lo = new_lo;
+                    span_hi = new_hi;
+                    m4_think_captured[i] = 1;
+                }
+            }
+            m4_q_start = span_lo;
+            m4_q_count = span_hi - span_lo;
+            m4_think_multi = true;
         }
     }
 
@@ -3982,13 +4009,42 @@ SeqEngine::StepResult Qwen35SeqEngine::step(const StepPlan & plan) {
         need_full.push_back({true, oi, out.slot, row, -1});
     }
 
+    if (m4_think_multi && m4_q_count > 0 && b_.cache_.q_cap_all &&
+        !b_.cache_.attn_k.empty() && b_.kvflash_prefill_reselect_ == 5 &&
+        kvflash_think_rewind_n_ > 0) {
+        const int T = b_.cache_.q_cap_all_tokens;
+        const int nq = std::min(m4_q_count, T);
+        const size_t planes_n = (size_t)b_.cache_.attn_k.size() * (size_t)b_.w_.n_head;
+        const size_t hd = (size_t)b_.w_.n_embd_head_k;
+        const size_t qsize = planes_n * hd;
+        const auto rd = kvflash_q_cap_all_read((size_t)T, hd, planes_n, (size_t)nq);
+        std::vector<float> packed(planes_n * (size_t)nq * hd);
+        ggml_backend_tensor_get_2d(
+            b_.cache_.q_cap_all, packed.data(), 0,
+            rd.size, rd.n_copies, rd.stride_tensor, rd.stride_data);
+        std::vector<float> q_rows;
+        kvflash_regroup_queries(packed, planes_n, (size_t)nq, hd, q_rows);
+        for (size_t i = 0; i < prefills.size(); ++i) {
+            if (!m4_think_captured[i]) continue;
+            const int slot = plan.prefills[staged_plan_idx[i]].slot;
+            const int rel = (segments[i].token_offset + segments[i].n_tokens - 1) - m4_q_start;
+            if (slot >= 0 && slot < (int)kvflash_tr_slots_.size() &&
+                kvflash_tr_slots_[(size_t)slot].phase == TrPhase::CapturingThink &&
+                rel >= 0 && rel < nq) {
+                auto & tr = kvflash_tr_slots_[(size_t)slot];
+                const auto base = q_rows.begin() + (ptrdiff_t)((size_t)rel * qsize);
+                tr.q_buf.insert(tr.q_buf.end(), base, base + (ptrdiff_t)qsize);
+            }
+        }
+    }
+
     int commit_row = 0;
     for (size_t i = 0; i < prefills.size(); ++i) {
         const int slot = plan.prefills[staged_plan_idx[i]].slot;
         PrefillOutput out;
         out.slot = slot;
         const PrefixCaptureTicket capture = slots_.slot(slot).pending_capture;
-        if ((int)i == m4_seg_idx && m4_q_count > 0 && b_.cache_.q_cap_all &&
+        if (!m4_think_multi && (int)i == m4_seg_idx && m4_q_count > 0 && b_.cache_.q_cap_all &&
             !b_.cache_.attn_k.empty()) {
             const int T = b_.cache_.q_cap_all_tokens;
             const int nq = std::min(m4_q_count, T);
@@ -4153,7 +4209,7 @@ SeqEngine::StepResult Qwen35SeqEngine::step(const StepPlan & plan) {
                 const int32_t next_tok = out.token;
                 tr.committed_toks.push_back(tr.pending_tok);
                 tr.pending_tok = next_tok;
-                if (m4_seg_idx == (int)i && m4_q_count > 0) {
+                if ((m4_think_multi ? m4_think_captured[i] != 0 : m4_seg_idx == (int)i) && m4_q_count > 0) {
                     ++tr.think_q_count;
                 }
                 const bool hit_eos = is_eos_tok(next_tok, b_.w_);
