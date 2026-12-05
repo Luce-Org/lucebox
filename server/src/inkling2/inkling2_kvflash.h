@@ -10,7 +10,7 @@
 //   Inkling 2 has no RoPE and clamps relative-position bias at rel_extent = 1024
 //   (rel_table[1024] = -sink, a query-only constant). Keeping hot_tail >= 1024 ensures
 //   every evictable cold chunk shares the exact same query-only additive bias, which
-//   cancels out of softmax chunk ranking. Thus existing KvFlashGpuMass / kvflash_fused_run
+//   cancels out of softmax chunk ranking. Thus existing kvflash_fused_run
 //   (NBLK=4, CT=64, including RDNA4 int8 WMMA) is mathematically exact out of the box.
 
 #pragma once
@@ -30,7 +30,7 @@ namespace luce::common {
 
 struct Inkling2Cache;
 class KvFlashPager;
-class KvFlashGpuMass;
+class KvFlashFusedWs;
 
 constexpr int kInkling2KvFlashChunk = 64; // Matches KvFlashPager & kvflash_fused_mass_cuda CT=64
 
@@ -213,12 +213,17 @@ private:
     std::vector<int32_t> bt_remote_;
     uint64_t             tables_epoch_ = 0;
 
-    // Mode-4 query capture + GPU scorer
+    // Mode-4 query capture + direct fused GPU scorer (zero KvFlashGpuMass dependency)
     std::vector<float>              q_tail_;
     std::vector<float>              last_scores_;
     std::vector<float>              active_hook_scores_;
     int                             active_hook_sealed_ = 0;
-    std::unique_ptr<KvFlashGpuMass> gpu_mass_;
+    KvFlashFusedWs *                fused_ws_ = nullptr;
+    ggml_context *                  score_copy_ctx_ = nullptr;
+    ggml_backend_buffer_t           score_copy_buf_ = nullptr;
+    std::vector<ggml_tensor *>      score_copy_k_;
+    int                             score_copy_cap_ = 0;
+    int                             score_copy_gpu_ = -1;
     bool                            gpu_scorer_failed_ = false;
 
     // Mode-4 exact turn rewind checkpoint

@@ -3,8 +3,9 @@
 #include "inkling2_kvflash.h"
 #include "inkling2_cache.h"
 
-#include "common/kvflash_exact_fast.h"
-#include "common/kvflash_gpu_mass.h"
+#ifdef LUCE_HAVE_KVFLASH_FUSED_MASS
+#include "common/kvflash_fused_mass_cuda.h"
+#endif
 #include "common/kvflash_pager.h"
 #include "common/kvflash_prefill_reselect.h"
 #include "common/kvflash_query_capture.h"
@@ -22,6 +23,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <functional>
 
 namespace luce::common {
 
@@ -181,10 +183,24 @@ Inkling2KvFlash::~Inkling2KvFlash() {
 }
 
 void Inkling2KvFlash::reset_scorer_() {
-    if (gpu_mass_) {
-        ScopedGpuDevice guard(scorer_gpu_);
-        gpu_mass_.reset();
+    ScopedGpuDevice guard(score_copy_gpu_ >= 0 ? score_copy_gpu_ : scorer_gpu_);
+    if (score_copy_buf_) {
+        ggml_backend_buffer_free(score_copy_buf_);
+        score_copy_buf_ = nullptr;
     }
+    if (score_copy_ctx_) {
+        ggml_free(score_copy_ctx_);
+        score_copy_ctx_ = nullptr;
+    }
+    score_copy_k_.clear();
+    score_copy_cap_ = 0;
+    score_copy_gpu_ = -1;
+#ifdef LUCE_HAVE_KVFLASH_FUSED_MASS
+    if (fused_ws_) {
+        kvflash_fused_ws_free(fused_ws_);
+        fused_ws_ = nullptr;
+    }
+#endif
 }
 
 bool Inkling2KvFlash::attach(
@@ -308,9 +324,17 @@ void Inkling2KvFlash::reset() {
         ScopedGpuDevice guard(target_gpu_);
         pager_->reset();
     }
-    if (gpu_mass_) {
-        ScopedGpuDevice guard(scorer_gpu_);
-        gpu_mass_->drop_archive();
+    if (score_copy_buf_) {
+        ScopedGpuDevice guard(score_copy_gpu_ >= 0 ? score_copy_gpu_ : scorer_gpu_);
+        ggml_backend_buffer_free(score_copy_buf_);
+        score_copy_buf_ = nullptr;
+        if (score_copy_ctx_) {
+            ggml_free(score_copy_ctx_);
+            score_copy_ctx_ = nullptr;
+        }
+        score_copy_k_.clear();
+        score_copy_cap_ = 0;
+        score_copy_gpu_ = -1;
     }
     std::fill(tier15_block_of_.begin(), tier15_block_of_.end(), -1);
     std::fill(tier15_last_use_.begin(), tier15_last_use_.end(), 0);
@@ -671,106 +695,236 @@ bool Inkling2KvFlash::score_sealed_chunks(
         qs.push_back(q_tail_.data() + (size_t) i * qsize);
     }
 
-    KvFlashQkDims dims;
-    dims.n_layers   = n_global_;
-    dims.n_q_heads  = n_head_q_;
-    dims.n_kv_heads = n_head_kv_;
-    dims.head_dim   = head_dim_;
-
     const int ct = cfg_.chunk_tokens;
-    std::vector<std::vector<float>> outs;
-    std::vector<KvFlashMassPlanes> planes;
+    const int n_planes = n_global_ * n_head_q_;
+    const int group = n_head_kv_ > 0 ? (n_head_q_ / n_head_kv_) : 0;
+    if (group <= 0 || head_dim_ <= 0) return false;
     bool scored = false;
 
-    // 1. Primary path: GPU Mode-4 scorer (KvFlashGpuMass, fused NBLK=4 CT=64 for Q8_0!)
+    // 1. Primary path: direct fused GPU exact chunk-mass scorer (kvflash_fused_run).
     //    Runs on expert_backend (Strix Halo) when Tier 1.5 is active and preferred, else target_backend.
-    if (!gpu_scorer_failed_) {
+#ifdef LUCE_HAVE_KVFLASH_FUSED_MASS
+    if (!gpu_scorer_failed_ && head_dim_ % 32 == 0 && head_dim_ <= 256 &&
+        n_global_ > 0 && n_global_ <= kFusedMaxLayers) {
         const bool use_expert = (tier15_active_ && cfg_.score_on_expert && expert_backend_ != nullptr);
         ggml_backend_t s_be = use_expert ? expert_backend_ : target_backend_;
         const int s_gpu = use_expert ? expert_gpu_ : target_gpu_;
         const auto & pool_k = use_expert ? tier15_k_ : tier0_k_;
+        const ggml_type kt = pool_k[0]->type;
+        const bool native_q8 = (kt == GGML_TYPE_Q8_0);
+        const auto * tt = ggml_get_type_traits(kt);
+        const bool can_quant_to_q8 = native_q8 || (kt == GGML_TYPE_F32) || (tt && tt->to_float != nullptr);
 
-        std::vector<int> block_of((size_t) sealed_chunks, -1);
-        std::vector<uint64_t> versions((size_t) sealed_chunks, 0);
-        // When scoring on expert_backend (Tier 1.5), resident Tier-0 chunks need a tiny host copy
-        // so host_seg can supply them to Strix's archive for exact softmax normalization Z.
-        std::vector<uint8_t> tier0_host_stage;
-        std::vector<int> tier0_stage_idx;
-        const size_t k_seg = pager_->k_seg_bytes();
-        const size_t chunk_k_bytes = (size_t) n_global_ * n_head_kv_ * k_seg;
+        if (s_be && can_quant_to_q8) {
+            std::vector<int> block_of((size_t) sealed_chunks, -1);
+            std::vector<uint8_t> tier0_host_stage;
+            std::vector<int> tier0_stage_idx;
+            const size_t k_seg = pager_->k_seg_bytes();
+            const size_t chunk_k_bytes = (size_t) n_global_ * n_head_kv_ * k_seg;
 
-        if (use_expert) {
-            tier0_stage_idx.assign((size_t) sealed_chunks, -1);
-            int n_stage = 0;
-            for (int c = 0; c < sealed_chunks; ++c) {
-                block_of[(size_t) c] = tier15_block_of_[(size_t) c];
-                versions[(size_t) c] = pager_->chunk_version(c);
-                if (block_of[(size_t) c] < 0 && pager_->block_of(c) >= 0) {
-                    tier0_stage_idx[(size_t) c] = n_stage++;
-                }
-            }
-            if (n_stage > 0) {
-                tier0_host_stage.resize((size_t) n_stage * chunk_k_bytes);
-                ScopedGpuDevice guard(target_gpu_);
+            if (use_expert || !native_q8) {
+                tier0_stage_idx.assign((size_t) sealed_chunks, -1);
+                int n_stage = 0;
                 for (int c = 0; c < sealed_chunks; ++c) {
-                    const int si = tier0_stage_idx[(size_t) c];
-                    if (si < 0) continue;
-                    const int b0 = pager_->block_of(c);
-                    uint8_t * dst = tier0_host_stage.data() + (size_t) si * chunk_k_bytes;
-                    for (int l = 0; l < n_global_; ++l) {
-                        ggml_tensor * tk = tier0_k_[(size_t) l];
-                        const size_t base = (size_t) b0 * ct * tk->nb[1];
-                        for (int h = 0; h < n_head_kv_; ++h) {
-                            ggml_backend_tensor_get(tk, dst + ((size_t) l * n_head_kv_ + h) * k_seg,
-                                                    base + (size_t) h * tk->nb[2], k_seg);
+                    if (native_q8 && use_expert) {
+                        block_of[(size_t) c] = tier15_block_of_[(size_t) c];
+                    }
+                    if (block_of[(size_t) c] < 0 && pager_->block_of(c) >= 0) {
+                        tier0_stage_idx[(size_t) c] = n_stage++;
+                    }
+                }
+                if (n_stage > 0) {
+                    tier0_host_stage.resize((size_t) n_stage * chunk_k_bytes);
+                    ScopedGpuDevice guard(target_gpu_);
+                    for (int c = 0; c < sealed_chunks; ++c) {
+                        const int si = tier0_stage_idx[(size_t) c];
+                        if (si < 0) continue;
+                        const int b0 = pager_->block_of(c);
+                        uint8_t * dst = tier0_host_stage.data() + (size_t) si * chunk_k_bytes;
+                        for (int l = 0; l < n_global_; ++l) {
+                            ggml_tensor * tk = tier0_k_[(size_t) l];
+                            const size_t base = (size_t) b0 * ct * tk->nb[1];
+                            for (int h = 0; h < n_head_kv_; ++h) {
+                                ggml_backend_tensor_get(tk, dst + ((size_t) l * n_head_kv_ + h) * k_seg,
+                                                        base + (size_t) h * tk->nb[2], k_seg);
+                            }
                         }
                     }
                 }
+            } else {
+                for (int c = 0; c < sealed_chunks; ++c) {
+                    block_of[(size_t) c] = pager_->block_of(c);
+                }
             }
-        } else {
+
+            // Collect non-resident chunks (or all chunks when converting non-Q8_0 -> Q8_0).
+            std::vector<int> upload_chunks;
+            std::vector<int> src((size_t) sealed_chunks, 0);
             for (int c = 0; c < sealed_chunks; ++c) {
-                block_of[(size_t) c] = pager_->block_of(c);
-                versions[(size_t) c] = pager_->chunk_version(c);
+                if (native_q8 && block_of[(size_t) c] >= 0) {
+                    src[(size_t) c] = block_of[(size_t) c];
+                } else {
+                    const int slot = (int) upload_chunks.size();
+                    upload_chunks.push_back(c);
+                    src[(size_t) c] = -1 - slot;
+                }
             }
-        }
 
-        auto host_seg = [&](int c, int l, int h) -> const uint8_t * {
-            if (use_expert && c >= 0 && c < sealed_chunks && tier0_stage_idx[(size_t) c] >= 0) {
-                const int si = tier0_stage_idx[(size_t) c];
-                return tier0_host_stage.data() + (size_t) si * chunk_k_bytes + ((size_t) l * n_head_kv_ + h) * k_seg;
+            ScopedGpuDevice guard(s_gpu);
+            bool copy_ok = true;
+            if (!upload_chunks.empty()) {
+                const int need_cap = (int) upload_chunks.size();
+                if (!score_copy_buf_ || score_copy_cap_ < need_cap || score_copy_gpu_ != s_gpu ||
+                    (int) score_copy_k_.size() != n_global_) {
+                    if (score_copy_buf_) { ggml_backend_buffer_free(score_copy_buf_); score_copy_buf_ = nullptr; }
+                    if (score_copy_ctx_) { ggml_free(score_copy_ctx_); score_copy_ctx_ = nullptr; }
+                    score_copy_k_.clear();
+                    score_copy_cap_ = 0;
+                    score_copy_gpu_ = -1;
+
+                    struct ggml_init_params gp = { (size_t) (n_global_ + 4) * ggml_tensor_overhead() + 4096, nullptr, true };
+                    score_copy_ctx_ = ggml_init(gp);
+                    score_copy_k_.resize((size_t) n_global_, nullptr);
+                    for (int l = 0; l < n_global_; ++l) {
+                        score_copy_k_[(size_t) l] = ggml_new_tensor_3d(
+                            score_copy_ctx_, GGML_TYPE_Q8_0, head_dim_, (int64_t) need_cap * ct, n_head_kv_);
+                    }
+                    score_copy_buf_ = ggml_backend_alloc_ctx_tensors(score_copy_ctx_, s_be);
+                    if (!score_copy_buf_) {
+                        ggml_free(score_copy_ctx_);
+                        score_copy_ctx_ = nullptr;
+                        score_copy_k_.clear();
+                        copy_ok = false;
+                    } else {
+                        score_copy_cap_ = need_cap;
+                        score_copy_gpu_ = s_gpu;
+                    }
+                }
+                if (copy_ok) {
+                    const size_t q8_row = ggml_row_size(GGML_TYPE_Q8_0, head_dim_);
+                    const size_t q8_seg = (size_t) ct * q8_row;
+                    std::vector<float> tmp_f32;
+                    std::vector<uint8_t> tmp_q8;
+                    if (!native_q8) {
+                        tmp_f32.resize((size_t) ct * head_dim_);
+                        tmp_q8.resize(q8_seg);
+                    }
+                    for (size_t u = 0; u < upload_chunks.size(); ++u) {
+                        const int c = upload_chunks[u];
+                        const bool from_t0 = (!tier0_stage_idx.empty() && tier0_stage_idx[(size_t) c] >= 0);
+                        for (int l = 0; l < n_global_; ++l) {
+                            ggml_tensor * ck = score_copy_k_[(size_t) l];
+                            const size_t dst_base = u * (size_t) ct * ck->nb[1];
+                            for (int h = 0; h < n_head_kv_; ++h) {
+                                const uint8_t * raw = from_t0
+                                    ? (tier0_host_stage.data() + (size_t) tier0_stage_idx[(size_t) c] * chunk_k_bytes +
+                                       ((size_t) l * n_head_kv_ + h) * k_seg)
+                                    : pager_->host_k_seg(c, l, h);
+                                if (!raw) { copy_ok = false; break; }
+                                const uint8_t * src_q8 = raw;
+                                if (!native_q8) {
+                                    const float * fsrc = nullptr;
+                                    if (kt == GGML_TYPE_F32) {
+                                        fsrc = reinterpret_cast<const float *>(raw);
+                                    } else {
+                                        tt->to_float(raw, tmp_f32.data(), (int64_t) ct * head_dim_);
+                                        fsrc = tmp_f32.data();
+                                    }
+                                    for (int t = 0; t < ct; ++t) {
+                                        ggml_quantize_chunk(GGML_TYPE_Q8_0, fsrc + (size_t) t * head_dim_,
+                                                            tmp_q8.data() + (size_t) t * q8_row, 0, 1, head_dim_, nullptr);
+                                    }
+                                    src_q8 = tmp_q8.data();
+                                }
+                                ggml_backend_tensor_set(ck, src_q8, dst_base + (size_t) h * ck->nb[2], q8_seg);
+                            }
+                            if (!copy_ok) break;
+                        }
+                        if (!copy_ok) break;
+                    }
+                }
             }
-            return pager_->host_k_seg(c, l, h);
-        };
 
-        ScopedGpuDevice guard(s_gpu);
-        if (!gpu_mass_) {
-            gpu_mass_ = std::make_unique<KvFlashGpuMass>(s_be);
-        }
-        const bool want_fused = (env_int_or("LUCE_KVFLASH_GPU_SCORE_FUSED", 1) != 0) &&
-                                KvFlashGpuMass::fused_available(pool_k[0]->type, dims.head_dim, dims.n_layers);
-        gpu_mass_->set_fused(want_fused);
-        const bool fused = gpu_mass_->fused();
+            if (copy_ok) {
+                if (!fused_ws_) fused_ws_ = kvflash_fused_ws_new();
+                const int nblk = head_dim_ / 32;
+                std::vector<int8_t> q8((size_t) nq * n_planes * head_dim_);
+                std::vector<float>  qd((size_t) nq * n_planes * nblk);
+                for (int i = 0; i < nq; ++i) {
+                    const float * qi = qs[(size_t) i];
+                    for (int x = 0; x < n_planes; ++x) {
+                        const float * row_f = qi + (size_t) x * head_dim_;
+                        int8_t * dst_q = q8.data() + ((size_t) i * n_planes + x) * head_dim_;
+                        float  * dst_d = qd.data() + ((size_t) i * n_planes + x) * nblk;
+                        for (int b = 0; b < nblk; ++b) {
+                            float amax = 0.0f;
+                            for (int j = 0; j < 32; ++j) amax = std::max(amax, std::fabs(row_f[b * 32 + j]));
+                            const float d_inv = amax > 0.0f ? 127.0f / amax : 0.0f;
+                            dst_d[b] = amax > 0.0f ? 1.0f / d_inv : 0.0f;
+                            for (int j = 0; j < 32; ++j) {
+                                dst_q[b * 32 + j] = amax > 0.0f ? (int8_t) std::round(row_f[b * 32 + j] * d_inv) : 0;
+                            }
+                        }
+                    }
+                }
 
-        KvFlashGpuMassTiming tm;
-        std::string why;
-        if (gpu_mass_->score(pool_k, block_of, host_seg, ct, dims, qs, outs, &planes,
-                             &tm, &why, fused ? &versions : nullptr)) {
-            scored = true;
-            if (out_used_gpu) *out_used_gpu = true;
-            if (out_used_fused) *out_used_fused = tm.fused;
-            std::fprintf(stderr,
-                "[inkling2-kvflash] gpu scorer (dev=%d): n_q=%d sealed=%d gather=%.1f h2d=%.1f "
-                "graph=%.1f d2h=%.1f total=%.1f ms uploaded=%d archived=%d fused=%d\n",
-                s_gpu, nq, sealed_chunks, tm.gather, tm.h2d, tm.graph, tm.d2h, tm.total,
-                tm.uploaded, tm.archived, (int) tm.fused);
-        } else {
-            if (kvflash_gpu_failure_latches(why)) gpu_scorer_failed_ = true;
-            std::fprintf(stderr, "[inkling2-kvflash] gpu scorer fallback to CPU: %s\n", why.c_str());
+                KvFlashFusedGeom g;
+                g.L = n_global_; g.HK = n_head_kv_; g.Hq = n_head_q_;
+                g.D = head_dim_; g.ct = ct; g.C = sealed_chunks; g.nq = nq; g.impl = 0;
+
+                KvFlashFusedK fk;
+                fk.pool.resize((size_t) n_global_);
+                for (int l = 0; l < n_global_; ++l) {
+                    fk.pool[(size_t) l] = static_cast<const uint8_t *>(
+                        native_q8 ? pool_k[(size_t) l]->data : score_copy_k_[(size_t) l]->data);
+                }
+                fk.pool_nb2 = native_q8 ? pool_k[0]->nb[2] : score_copy_k_[0]->nb[2];
+                if (!upload_chunks.empty()) {
+                    fk.copy.resize((size_t) n_global_);
+                    for (int l = 0; l < n_global_; ++l) {
+                        fk.copy[(size_t) l] = static_cast<const uint8_t *>(score_copy_k_[(size_t) l]->data);
+                    }
+                    fk.copy_nb2 = score_copy_k_[0]->nb[2];
+                }
+                fk.src = std::move(src);
+
+                std::vector<float> out_mean((size_t) nq * sealed_chunks, 0.0f);
+                std::vector<float> out_top((size_t) nq * sealed_chunks, 0.0f);
+                std::vector<float> out_max((size_t) nq * sealed_chunks, 0.0f);
+                KvFlashFusedTiming ftm;
+                std::string why;
+                constexpr size_t kMaxPartialBytes = 128ULL << 20;
+                if (kvflash_fused_run(fused_ws_, g, fk, q8.data(), qd.data(), kMaxPartialBytes,
+                                      out_mean.data(), out_top.data(), out_max.data(), &ftm, &why)) {
+                    out_chunk_scores.assign((size_t) sealed_chunks, 0.0f);
+                    for (int i = 0; i < nq; ++i) {
+                        const float * row = out_top.data() + (size_t) i * sealed_chunks;
+                        for (int c = 0; c < sealed_chunks; ++c) {
+                            out_chunk_scores[(size_t) c] = std::max(out_chunk_scores[(size_t) c], row[c]);
+                        }
+                    }
+                    scored = true;
+                    if (out_used_gpu) *out_used_gpu = true;
+                    if (out_used_fused) *out_used_fused = native_q8;
+                    std::fprintf(stderr,
+                        "[inkling2-kvflash] fused gpu scorer (dev=%d): n_q=%d sealed=%d up=%.1f "
+                        "kernel=%.1f reduce=%.1f down=%.1f ms uploaded=%zu native_q8=%d\n",
+                        s_gpu, nq, sealed_chunks, ftm.up_ms, ftm.kernel_ms, ftm.reduce_ms, ftm.down_ms,
+                        upload_chunks.size(), (int) native_q8);
+                } else {
+                    gpu_scorer_failed_ = true;
+                    std::fprintf(stderr, "[inkling2-kvflash] fused gpu scorer fallback to CPU: %s\n", why.c_str());
+                }
+            }
         }
     }
+#endif
 
-    // 2. CPU exact fallback (kvflash_exact_mass_scores_fast_multi)
+    // 2. Self-contained exact CPU fallback (zero dependency on deleted kvflash_exact_fast.h).
     if (!scored) {
+        const ggml_type kt = tier0_k_[0]->type;
+        const auto * tt = ggml_get_type_traits(kt);
+        if (kt != GGML_TYPE_F32 && (!tt || !tt->to_float)) return false;
         const size_t k_seg = pager_->k_seg_bytes();
         const size_t layer_bytes = (size_t) pager_->n_pool_blocks() * n_head_kv_ * k_seg;
         std::vector<uint8_t> pool_host((size_t) n_global_ * layer_bytes);
@@ -788,22 +942,87 @@ bool Inkling2KvFlash::score_sealed_chunks(
                 }
             }
         }
-        KvFlashExactKeys keys;
-        keys.n_chunks     = sealed_chunks;
-        keys.chunk_tokens = ct;
-        keys.type         = tier0_k_[0]->type;
-        keys.seg = [&](int c, int l, int h) -> const uint8_t * {
+
+        const float scale = 1.0f / std::sqrt((float) head_dim_);
+        std::vector<float> rows((size_t) ct * head_dim_);
+        std::vector<float> part_m((size_t) nq * n_planes * sealed_chunks, -INFINITY);
+        std::vector<float> part_s((size_t) nq * n_planes * sealed_chunks, 0.0f);
+        for (int c = 0; c < sealed_chunks; ++c) {
             const int b = pager_->block_of(c);
-            if (b >= 0) {
-                return pool_host.data() + (size_t) l * layer_bytes + ((size_t) b * n_head_kv_ + h) * k_seg;
+            for (int l = 0; l < n_global_; ++l) {
+                for (int hk = 0; hk < n_head_kv_; ++hk) {
+                    const uint8_t * p = (b >= 0)
+                        ? (pool_host.data() + (size_t) l * layer_bytes + ((size_t) b * n_head_kv_ + hk) * k_seg)
+                        : pager_->host_k_seg(c, l, hk);
+                    if (!p) continue;
+                    const float * kr = nullptr;
+                    if (kt == GGML_TYPE_F32) {
+                        kr = reinterpret_cast<const float *>(p);
+                    } else {
+                        tt->to_float(p, rows.data(), (int64_t) ct * head_dim_);
+                        kr = rows.data();
+                    }
+                    for (int i = 0; i < nq; ++i) {
+                        for (int g = 0; g < group; ++g) {
+                            const int x = l * n_head_q_ + hk * group + g;
+                            const float * q = qs[(size_t) i] + (size_t) x * head_dim_;
+                            float mx = -INFINITY, sum = 0.0f;
+                            for (int t = 0; t < ct; ++t) {
+                                float dot = 0.0f;
+                                const float * krow = kr + (size_t) t * head_dim_;
+                                for (int d = 0; d < head_dim_; ++d) dot += q[d] * krow[d];
+                                const float lgt = dot * scale;
+                                if (lgt > mx) { sum *= std::exp(mx - lgt); mx = lgt; }
+                                sum += std::exp(lgt - mx);
+                            }
+                            const size_t idx = ((size_t) i * n_planes + x) * sealed_chunks + c;
+                            part_m[idx] = mx;
+                            part_s[idx] = sum;
+                        }
+                    }
+                }
             }
-            return pager_->host_k_seg(c, l, h);
-        };
-        scored = kvflash_exact_mass_scores_fast_multi(keys, dims, qs, outs, 0, nullptr, &planes);
+        }
+        constexpr int kTopPlanes = 8;
+        const int top_k = std::min(kTopPlanes, n_planes);
+        out_chunk_scores.assign((size_t) sealed_chunks, 0.0f);
+        std::vector<float> row_M((size_t) n_planes, -INFINITY);
+        std::vector<float> row_Z((size_t) n_planes, 0.0f);
+        std::vector<float> masses((size_t) n_planes, 0.0f);
+        for (int i = 0; i < nq; ++i) {
+            for (int x = 0; x < n_planes; ++x) {
+                float M = -INFINITY;
+                for (int c = 0; c < sealed_chunks; ++c) {
+                    const size_t idx = ((size_t) i * n_planes + x) * sealed_chunks + c;
+                    if (part_s[idx] > 0.0f) M = std::max(M, part_m[idx]);
+                }
+                float Z = 0.0f;
+                if (M > -INFINITY) {
+                    for (int c = 0; c < sealed_chunks; ++c) {
+                        const size_t idx = ((size_t) i * n_planes + x) * sealed_chunks + c;
+                        if (part_s[idx] > 0.0f) Z += part_s[idx] * std::exp(part_m[idx] - M);
+                    }
+                }
+                row_M[(size_t) x] = M;
+                row_Z[(size_t) x] = Z;
+            }
+            for (int c = 0; c < sealed_chunks; ++c) {
+                for (int x = 0; x < n_planes; ++x) {
+                    const size_t idx = ((size_t) i * n_planes + x) * sealed_chunks + c;
+                    masses[(size_t) x] = (row_M[(size_t) x] > -INFINITY && row_Z[(size_t) x] > 0.0f && part_s[idx] > 0.0f)
+                        ? (part_s[idx] * std::exp(part_m[idx] - row_M[(size_t) x])) / row_Z[(size_t) x]
+                        : 0.0f;
+                }
+                std::partial_sort(masses.begin(), masses.begin() + top_k, masses.end(), std::greater<float>());
+                float top_sum = 0.0f;
+                for (int k = 0; k < top_k; ++k) top_sum += masses[(size_t) k];
+                out_chunk_scores[(size_t) c] = std::max(out_chunk_scores[(size_t) c], top_sum / (float) top_k);
+            }
+        }
+        scored = true;
     }
 
-    if (!scored || planes.empty()) return false;
-    out_chunk_scores = kvflash_select_scores(planes);
+    if (!scored || out_chunk_scores.empty()) return false;
     last_scores_ = out_chunk_scores;
     return true;
 }
