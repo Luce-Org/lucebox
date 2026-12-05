@@ -43,13 +43,24 @@ public:
         uint64_t shared_reused  = 0;
     };
 
+    // Uninitialized host byte buffer for archived KV chunks: avoids zero-filling
+    // hundreds of MB of fresh pages immediately before D2H overwrites every byte.
+    struct HostChunkBuf {
+        std::unique_ptr<uint8_t[]> ptr;
+        size_t nbytes = 0;
+        uint8_t * data() { return ptr.get(); }
+        const uint8_t * data() const { return ptr.get(); }
+        size_t size() const { return nbytes; }
+        bool empty() const { return nbytes == 0 || !ptr; }
+    };
+
     // CoW chunk archive for KVFlash-backed prefix cache checkpoints > per_slot_tokens.
     // Ancestor chunks are shared zero-copy via shared_ptr across multi-turn snapshots.
     struct Snapshot {
         int tokens = 0;
         uint64_t generation = 0;
         int pinned_chunks = 0;
-        std::vector<std::shared_ptr<std::vector<uint8_t>>> chunks;
+        std::vector<std::shared_ptr<HostChunkBuf>> chunks;
         std::vector<uint8_t> resident;
         std::vector<float> scores;
         std::vector<uint8_t> has_score;
@@ -154,7 +165,7 @@ private:
         uint64_t last_use = 0;
         float score = -1e30f;
         bool has_score = false;
-        std::shared_ptr<std::vector<uint8_t>> host;
+        std::shared_ptr<HostChunkBuf> host;
     };
 
     struct SlotState {
@@ -172,7 +183,11 @@ private:
                       std::string & error);
     bool restore_chunks(SlotState & st, const std::vector<int> & chunk_indices,
                         std::string & error);
-    std::shared_ptr<std::vector<uint8_t>> alloc_host_chunk(size_t bytes);
+    bool try_gpu_paged_transfer(const std::vector<uint32_t> & phys_blocks,
+                                const std::vector<uint8_t *> & host_chunks,
+                                bool is_d2h, bool & out_fallback,
+                                std::string & error);
+    std::shared_ptr<HostChunkBuf> alloc_host_chunk(size_t bytes, bool zero_init = false);
     bool ensure_k2_ready(int n_layers, int n_kv_heads, int head_dim,
                          std::string * error = nullptr);
     int32_t alloc_k2_slot(int owner_slot);

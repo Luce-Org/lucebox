@@ -1144,4 +1144,247 @@ TEST_CASE(KvSlotResidencyFixture, test_k2_overflow_safety_and_snapshot_restore_r
     ggml_free(ctx);
     ggml_backend_free(be);
 }
+
+TEST_CASE(KvSlotResidencyFixture, test_gpu_coalesced_paged_transfer_parity_and_partial_tail) {
+    ggml_backend_t be = ggml_backend_cuda_init(0);
+    if (!be) return;
+
+    // Heterogeneous plane block_bytes: 4352 (16B-aligned), 2304 (16B-aligned),
+    // 100 (4B-aligned), and 34 (2B-aligned) to cover all copy_block_bytes paths.
+    constexpr int bpc = 4;
+    constexpr int pool_blocks = 96;
+    constexpr int n_chunks = 20;  // 80 blocks
+    const size_t plane_bbs[4] = {4352, 2304, 100, 34};
+    size_t chunk_bytes = 0;
+    for (size_t bb : plane_bbs) chunk_bytes += bb * (size_t)bpc;
+
+    ggml_init_params ip{ggml_tensor_overhead() * 16, nullptr, true};
+    ggml_context * ctx = ggml_init(ip);
+    std::vector<ggml_tensor *> tensors;
+    for (size_t bb : plane_bbs) {
+        tensors.push_back(ggml_new_tensor_1d(ctx, GGML_TYPE_I8, (int64_t)(bb * pool_blocks)));
+    }
+    ggml_backend_buffer_t buf = ggml_backend_alloc_ctx_tensors(ctx, be);
+    TEST_ASSERT(buf != nullptr);
+
+    // Fill every plane & physical block with deterministic unique bytes.
+    std::vector<std::vector<uint8_t>> orig_planes(4);
+    for (int p = 0; p < 4; ++p) {
+        const size_t total = plane_bbs[p] * (size_t)pool_blocks;
+        orig_planes[(size_t)p].resize(total);
+        for (size_t i = 0; i < total; ++i) {
+            orig_planes[(size_t)p][i] = (uint8_t)(((p + 1) * 53 + i * 17 + (i >> 8) * 31) & 0xFFu);
+        }
+        ggml_backend_tensor_set(tensors[(size_t)p], orig_planes[(size_t)p].data(), 0, total);
+    }
+
+    // Fragmented block table (stride 7 mod 80, all unique) + partial last chunk (2 of 4 blocks).
+    std::vector<uint32_t> phys_d2h((size_t)n_chunks * (size_t)bpc, 0xFFFFFFFFu);
+    std::vector<uint32_t> phys_h2d((size_t)n_chunks * (size_t)bpc, 0xFFFFFFFFu);
+    for (int c = 0; c < n_chunks; ++c) {
+        const int n_lb = (c == n_chunks - 1) ? 2 : bpc;
+        for (int b = 0; b < n_lb; ++b) {
+            const int idx = c * bpc + b;
+            phys_d2h[(size_t)idx] = (uint32_t)((idx * 7) % 80);
+            phys_h2d[(size_t)idx] = (uint32_t)(16 + ((idx * 11) % 80));
+        }
+    }
+
+    std::vector<KvFlashPlaneDesc> descs;
+    size_t coff = 0;
+    for (int p = 0; p < 4; ++p) {
+        descs.push_back({static_cast<uint8_t *>(tensors[(size_t)p]->data), plane_bbs[p], coff});
+        coff += plane_bbs[p] * (size_t)bpc;
+    }
+
+    // Pre-fill host buffers with 0xCC sentinel so partial-tail zeroing is verified.
+    std::vector<std::vector<uint8_t>> host_bufs((size_t)n_chunks, std::vector<uint8_t>(chunk_bytes, 0xCCu));
+    std::vector<uint8_t *> host_ptrs((size_t)n_chunks);
+    for (int c = 0; c < n_chunks; ++c) host_ptrs[(size_t)c] = host_bufs[(size_t)c].data();
+
+    KvFlashFusedWs * ws = kvflash_fused_ws_new();
+    TEST_ASSERT(ws != nullptr);
+    bool unsupported = true;
+    bool synced = false;
+    std::string err;
+
+    // 1) Coalesced GPU D2H gather
+    ggml_backend_synchronize(be);
+    TEST_ASSERT(kvflash_paged_transfer_gpu(
+        ws, descs, bpc, chunk_bytes, phys_d2h.data(), host_ptrs.data(),
+        n_chunks, /*is_d2h=*/true, &unsupported, &err, &synced));
+    TEST_ASSERT(!unsupported);
+    TEST_ASSERT(synced);
+
+    for (int c = 0; c < n_chunks; ++c) {
+        size_t off = 0;
+        for (int p = 0; p < 4; ++p) {
+            const size_t bb = plane_bbs[p];
+            for (int b = 0; b < bpc; ++b) {
+                const uint32_t pb = phys_d2h[(size_t)c * (size_t)bpc + (size_t)b];
+                const uint8_t * got = host_bufs[(size_t)c].data() + off + (size_t)b * bb;
+                if (pb == 0xFFFFFFFFu) {
+                    for (size_t i = 0; i < bb; ++i) TEST_ASSERT(got[i] == 0u);
+                } else {
+                    const uint8_t * exp = orig_planes[(size_t)p].data() + (size_t)pb * bb;
+                    TEST_ASSERT(std::memcmp(got, exp, bb) == 0);
+                }
+            }
+            off += bb * (size_t)bpc;
+        }
+    }
+
+    // 2) Wipe device pool to 0xA5 sentinel, then coalesced GPU H2D scatter into phys_h2d.
+    std::vector<std::vector<uint8_t>> wiped(4);
+    for (int p = 0; p < 4; ++p) {
+        wiped[(size_t)p].assign(plane_bbs[p] * (size_t)pool_blocks, 0xA5u);
+        ggml_backend_tensor_set(tensors[(size_t)p], wiped[(size_t)p].data(), 0, wiped[(size_t)p].size());
+    }
+    ggml_backend_synchronize(be);
+    TEST_ASSERT(kvflash_paged_transfer_gpu(
+        ws, descs, bpc, chunk_bytes, phys_h2d.data(), host_ptrs.data(),
+        n_chunks, /*is_d2h=*/false, &unsupported, &err, &synced));
+    TEST_ASSERT(!unsupported);
+    TEST_ASSERT(synced);
+
+    // Read back entire device pool and verify exact scatter + untouched sentinel blocks.
+    std::vector<uint8_t> touched((size_t)pool_blocks, 0);
+    for (int c = 0; c < n_chunks; ++c) {
+        for (int b = 0; b < bpc; ++b) {
+            const uint32_t dst_pb = phys_h2d[(size_t)c * (size_t)bpc + (size_t)b];
+            if (dst_pb != 0xFFFFFFFFu) touched[dst_pb] = 1;
+        }
+    }
+    for (int p = 0; p < 4; ++p) {
+        const size_t bb = plane_bbs[p];
+        std::vector<uint8_t> readback(bb * (size_t)pool_blocks, 0);
+        ggml_backend_tensor_get(tensors[(size_t)p], readback.data(), 0, readback.size());
+        for (int c = 0; c < n_chunks; ++c) {
+            for (int b = 0; b < bpc; ++b) {
+                const uint32_t src_pb = phys_d2h[(size_t)c * (size_t)bpc + (size_t)b];
+                const uint32_t dst_pb = phys_h2d[(size_t)c * (size_t)bpc + (size_t)b];
+                if (dst_pb == 0xFFFFFFFFu) continue;
+                TEST_ASSERT(std::memcmp(
+                    readback.data() + (size_t)dst_pb * bb,
+                    orig_planes[(size_t)p].data() + (size_t)src_pb * bb, bb) == 0);
+            }
+        }
+        for (int pb = 0; pb < pool_blocks; ++pb) {
+            if (touched[(size_t)pb]) continue;
+            for (size_t i = 0; i < bb; ++i) {
+                TEST_ASSERT(readback[(size_t)pb * bb + i] == 0xA5u);
+            }
+        }
+    }
+
+    kvflash_fused_ws_free(ws);
+    ggml_backend_buffer_free(buf);
+    ggml_free(ctx);
+
+    // 3) Multi-batch double-buffered pipeline (> 16 MiB total -> 2 slots, 3 batches).
+    {
+        constexpr int mb_planes = 8;
+        constexpr int mb_bpc = 4;
+        constexpr size_t mb_bb = 65536;  // 64 KiB/blk -> 2 MiB/chunk (8 chunks/16MiB slot)
+        constexpr int mb_pool = 80;
+        constexpr int mb_chunks = 19;    // 38 MiB -> 3 batches (8 + 8 + 3)
+        constexpr size_t mb_cbytes = (size_t)mb_planes * (size_t)mb_bpc * mb_bb;
+
+        ggml_init_params mip{ggml_tensor_overhead() * 16, nullptr, true};
+        ggml_context * mctx = ggml_init(mip);
+        std::vector<ggml_tensor *> mtensors;
+        for (int p = 0; p < mb_planes; ++p) {
+            mtensors.push_back(ggml_new_tensor_1d(mctx, GGML_TYPE_I8, (int64_t)(mb_bb * mb_pool)));
+        }
+        ggml_backend_buffer_t mbuf = ggml_backend_alloc_ctx_tensors(mctx, be);
+        TEST_ASSERT(mbuf != nullptr);
+
+        // Stamp unique 4-byte header + trailer in every (plane, block).
+        std::vector<uint8_t> tmp(mb_bb * (size_t)mb_pool, 0);
+        for (int p = 0; p < mb_planes; ++p) {
+            for (int pb = 0; pb < mb_pool; ++pb) {
+                uint32_t tag = (uint32_t)((p << 16) | pb);
+                std::memcpy(tmp.data() + (size_t)pb * mb_bb, &tag, 4);
+                uint32_t tail = tag ^ 0xA55A1234u;
+                std::memcpy(tmp.data() + (size_t)(pb + 1) * mb_bb - 4, &tail, 4);
+            }
+            ggml_backend_tensor_set(mtensors[(size_t)p], tmp.data(), 0, tmp.size());
+        }
+
+        std::vector<KvFlashPlaneDesc> mdescs;
+        for (int p = 0; p < mb_planes; ++p) {
+            mdescs.push_back({static_cast<uint8_t *>(mtensors[(size_t)p]->data),
+                              mb_bb, (size_t)p * (size_t)mb_bpc * mb_bb});
+        }
+        std::vector<uint32_t> mphys_src((size_t)mb_chunks * (size_t)mb_bpc);
+        std::vector<uint32_t> mphys_dst((size_t)mb_chunks * (size_t)mb_bpc);
+        for (int i = 0; i < mb_chunks * mb_bpc; ++i) {
+            mphys_src[(size_t)i] = (uint32_t)((i * 9) % mb_pool);
+            mphys_dst[(size_t)i] = (uint32_t)(((i * 13) + 3) % mb_pool);
+        }
+        std::vector<std::unique_ptr<uint8_t[]>> mbufs((size_t)mb_chunks);
+        std::vector<uint8_t *> mptrs((size_t)mb_chunks);
+        for (int c = 0; c < mb_chunks; ++c) {
+            mbufs[(size_t)c].reset(new uint8_t[mb_cbytes]);
+            mptrs[(size_t)c] = mbufs[(size_t)c].get();
+        }
+        KvFlashFusedWs * mws = kvflash_fused_ws_new();
+        ggml_backend_synchronize(be);
+        bool munsup = true, msynced = false;
+        std::string merr;
+        TEST_ASSERT(kvflash_paged_transfer_gpu(
+            mws, mdescs, mb_bpc, mb_cbytes, mphys_src.data(), mptrs.data(),
+            mb_chunks, /*is_d2h=*/true, &munsup, &merr, &msynced));
+        TEST_ASSERT(!munsup && msynced);
+
+        // Verify D2H tags across all 19 chunks (3 double-buffered batches)
+        for (int c = 0; c < mb_chunks; ++c) {
+            for (int p = 0; p < mb_planes; ++p) {
+                for (int b = 0; b < mb_bpc; ++b) {
+                    const uint32_t pb = mphys_src[(size_t)c * (size_t)mb_bpc + (size_t)b];
+                    const uint32_t exp = (uint32_t)((p << 16) | pb);
+                    const uint8_t * ptr = mptrs[(size_t)c] +
+                        ((size_t)p * (size_t)mb_bpc + (size_t)b) * mb_bb;
+                    uint32_t got_h = 0, got_t = 0;
+                    std::memcpy(&got_h, ptr, 4);
+                    std::memcpy(&got_t, ptr + mb_bb - 4, 4);
+                    TEST_ASSERT(got_h == exp);
+                    TEST_ASSERT(got_t == (exp ^ 0xA55A1234u));
+                }
+            }
+        }
+
+        // Wipe device and H2D scatter all 19 chunks back into mphys_dst
+        std::fill(tmp.begin(), tmp.end(), 0);
+        for (int p = 0; p < mb_planes; ++p) {
+            ggml_backend_tensor_set(mtensors[(size_t)p], tmp.data(), 0, tmp.size());
+        }
+        ggml_backend_synchronize(be);
+        TEST_ASSERT(kvflash_paged_transfer_gpu(
+            mws, mdescs, mb_bpc, mb_cbytes, mphys_dst.data(), mptrs.data(),
+            mb_chunks, /*is_d2h=*/false, &munsup, &merr, &msynced));
+        TEST_ASSERT(!munsup && msynced);
+
+        for (int p = 0; p < mb_planes; ++p) {
+            ggml_backend_tensor_get(mtensors[(size_t)p], tmp.data(), 0, tmp.size());
+            for (int c = 0; c < mb_chunks; ++c) {
+                for (int b = 0; b < mb_bpc; ++b) {
+                    const uint32_t spb = mphys_src[(size_t)c * (size_t)mb_bpc + (size_t)b];
+                    const uint32_t dpb = mphys_dst[(size_t)c * (size_t)mb_bpc + (size_t)b];
+                    const uint32_t exp = (uint32_t)((p << 16) | spb);
+                    uint32_t got_h = 0, got_t = 0;
+                    std::memcpy(&got_h, tmp.data() + (size_t)dpb * mb_bb, 4);
+                    std::memcpy(&got_t, tmp.data() + (size_t)(dpb + 1) * mb_bb - 4, 4);
+                    TEST_ASSERT(got_h == exp);
+                    TEST_ASSERT(got_t == (exp ^ 0xA55A1234u));
+                }
+            }
+        }
+        kvflash_fused_ws_free(mws);
+        ggml_backend_buffer_free(mbuf);
+        ggml_free(mctx);
+    }
+
+    ggml_backend_free(be);
+}
 #endif
