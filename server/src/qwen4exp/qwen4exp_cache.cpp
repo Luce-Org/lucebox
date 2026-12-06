@@ -559,14 +559,15 @@ bool save_qwen4exp_snapshot(ggml_backend_t backend, ggml_backend_t store, const 
                             Qwen4ExpSnapshot & s, const Qwen4ExpSnapshot * ancestor,
                             bool capture_pager) {
     free_qwen4exp_snapshot(s);
-    if (c.cur_pos <= 0 || (c.mtp_k && c.mtp_prev_pos != c.cur_pos - 1)) return false;
+    if (c.cur_pos <= 0 || (c.mtp_k && c.mtp_prev_pos >= 0 && c.mtp_prev_pos != c.cur_pos - 1)) return false;
+    const bool save_mtp = c.mtp_k != nullptr && c.mtp_prev_pos >= 0;
     // Past the pool (or once paging relocated the prefix): capture_pager=false keeps point state alone
     // (rows_in_pager, for in-place truncate); capture_pager=true exports a CoW pager archive plus non-KV strips.
     const bool relocated = qwen4exp_snapshot_rows_in_pager(c);
     const bool pager_point_only = relocated && !capture_pager;
     const bool pager_archive    = relocated && capture_pager;
     size_t count = 0;
-    snapshot_strips(c, c.cur_pos, c.indexer_blocks, true,
+    snapshot_strips(c, c.cur_pos, c.indexer_blocks, save_mtp,
                     [&](ggml_tensor *, size_t, size_t, bool rows) { count += !(pager_point_only && rows); },
                     /*include_attn_kv=*/!pager_archive);
     s.ctx = ggml_init({(2 * count + 1) * ggml_tensor_overhead(), nullptr, true});
@@ -575,7 +576,7 @@ bool save_qwen4exp_snapshot(ggml_backend_t backend, ggml_backend_t store, const 
     struct SaveMeta { ggml_tensor * t; size_t off; size_t bytes; bool rows; };
     std::vector<SaveMeta> metas;
     metas.reserve(count);
-    snapshot_strips(c, c.cur_pos, c.indexer_blocks, true, [&](ggml_tensor * t, size_t off, size_t bytes, bool rows) {
+    snapshot_strips(c, c.cur_pos, c.indexer_blocks, save_mtp, [&](ggml_tensor * t, size_t off, size_t bytes, bool rows) {
         if (pager_point_only && rows) return;
         const int64_t n = bytes / ggml_type_size(t->type) * ggml_blck_size(t->type);
         auto * live = ggml_view_1d(s.ctx, t, n, off);
@@ -597,7 +598,7 @@ bool save_qwen4exp_snapshot(ggml_backend_t backend, ggml_backend_t store, const 
                            ancestor->cur_pos > 0 && ancestor->cur_pos <= c.cur_pos &&
                            ancestor->indexer_blocks <= c.indexer_blocks &&
                            host_store && ggml_backend_buffer_is_host(ancestor->buf) &&
-                           held_strips(c, *ancestor, ancestor->mtp && c.mtp_k != nullptr, anc_strips);
+                           held_strips(c, *ancestor, ancestor->mtp && save_mtp, anc_strips);
     if (host_store) {
         // Double-buffered pinned host DMA routed to each strip's owning backend
         // (target vs. remote expert device), avoiding device-mismatch sync
@@ -655,8 +656,8 @@ bool save_qwen4exp_snapshot(ggml_backend_t backend, ggml_backend_t store, const 
     s.rows_in_pager = pager_point_only;
     s.cur_pos = c.cur_pos;
     s.indexer_blocks = c.indexer_blocks;
-    s.mtp = c.mtp_k != nullptr;
-    s.mtp_prev_pos = c.mtp_prev_pos;
+    s.mtp = save_mtp;
+    s.mtp_prev_pos = save_mtp ? c.mtp_prev_pos : -1;
     s.kv_bucket_base = c.kv_bucket_base;
     s.ple_prev = c.ple_prev;
     return true;
