@@ -1,22 +1,22 @@
 // Unit tests for the centralized MoE vs Dense/Hybrid-Dense batching templates:
-//   - common/concurrency/batch_step_common.h
-//   - common/concurrency/moe_batch_policy.h
-//   - common/concurrency/dense_batch_policy.h
-//   - common/concurrency/pinned_readback.h
+//   - common/batching/batch_step_common.h
+//   - common/batching/moe_batch_policy.h
+//   - common/batching/dense_batch_policy.h
+//   - common/batching/pinned_readback.h
 //   - M1/M2 zero-alloc primitives (StepValidationScratch, copy_penalty_history)
-//   - SeqEngine contract conformance for both MoE and Dense template tracks.
+//   - BatchEngine contract conformance for both MoE and Dense template tracks.
 
-#include "common/concurrency/batch_step_common.h"
-#include "common/concurrency/dense_batch_policy.h"
-#include "common/concurrency/moe_batch_policy.h"
-#include "common/concurrency/paged_kv_pool.h"
-#include "common/concurrency/pinned_readback.h"
-#include "common/concurrency/seq_slot_manager.h"
+#include "common/batching/batch_step_common.h"
+#include "common/batching/dense_batch_policy.h"
+#include "common/batching/moe_batch_policy.h"
+#include "common/batching/paged_kv_pool.h"
+#include "common/batching/pinned_readback.h"
+#include "common/batching/batch_slot_manager.h"
 #include "ggml.h"
 #include "ggml-backend.h"
 #include "ggml-cpu.h"
 #include "host_check.h"
-#include "seq_engine_contract.h"
+#include "batch_engine_contract.h"
 
 #include <cstdio>
 #include <cstring>
@@ -32,7 +32,7 @@ namespace {
 
 void test_step_plan_validation_and_scratch() {
     PagedKvPool pool(/*physical_block_count=*/64, /*max_sequences=*/4, /*block_size=*/16);
-    SeqSlotManager slots(pool, /*max_ctx=*/64);
+    BatchSlotManager slots(pool, /*max_ctx=*/64);
     StepPlanScratch scratch;
     const SamplerCfg greedy{};
 
@@ -40,9 +40,9 @@ void test_step_plan_validation_and_scratch() {
     const auto a0 = slots.admit(1, {10, 11}, greedy);
     const auto a1 = slots.admit(2, {20, 21, 22, 23}, greedy);
     const auto a2 = slots.admit(3, {30, 31, 32, 33}, greedy);
-    CHECK(a0.status == SeqEngine::AdmitResult::Status::admitted && a0.slot == 0);
-    CHECK(a1.status == SeqEngine::AdmitResult::Status::admitted && a1.slot == 1);
-    CHECK(a2.status == SeqEngine::AdmitResult::Status::admitted && a2.slot == 2);
+    CHECK(a0.status == BatchEngine::AdmitResult::Status::admitted && a0.slot == 0);
+    CHECK(a1.status == BatchEngine::AdmitResult::Status::admitted && a1.slot == 1);
+    CHECK(a2.status == BatchEngine::AdmitResult::Status::admitted && a2.slot == 2);
 
     const auto chunk0 = slots.append_prefill(0, 2);
     CHECK(chunk0.ok);
@@ -64,7 +64,7 @@ void test_step_plan_validation_and_scratch() {
 
     // Valid mixed plan.
     {
-        SeqEngine::StepPlan valid;
+        BatchEngine::StepPlan valid;
         valid.decode = {{0, 42}};
         valid.prefills = {{1, 4}, {2, 2}};
         int prefill_total = -1;
@@ -80,7 +80,7 @@ void test_step_plan_validation_and_scratch() {
     // Exhaustive malformed plan rejection table.
     struct BadCase {
         const char * name;
-        SeqEngine::StepPlan plan;
+        BatchEngine::StepPlan plan;
     };
     std::vector<BadCase> bad_cases = {
         {"missing_decoding_slot", {{}, {{1, 2}}}},
@@ -117,17 +117,17 @@ void test_step_plan_validation_and_scratch() {
         // reserve_decode helper must also reject and preserve pool free blocks.
         CHECK(!build_decode_reserve_growth(
             bc.plan, slots, limits, kVocab, scratch,
-            [](size_t, const SeqEngine::StepInput &) { return 1; }));
+            [](size_t, const BatchEngine::StepInput &) { return 1; }));
         CHECK(pool.free_block_count() == free_before);
     }
 
     // Valid reserve growth build (e.g. speculative width W=4 for slot 0).
     {
-        SeqEngine::StepPlan valid;
+        BatchEngine::StepPlan valid;
         valid.decode = {{0, 12}};
         CHECK(build_decode_reserve_growth(
             valid, slots, limits, kVocab, scratch,
-            [](size_t, const SeqEngine::StepInput &) { return 4; }));
+            [](size_t, const BatchEngine::StepInput &) { return 4; }));
         CHECK(scratch.reserve_growth.size() == 4);
         CHECK(scratch.reserve_growth[0] == 4);
         CHECK(scratch.reserve_growth[1] == 0);
@@ -373,8 +373,8 @@ void test_dense_batch_policy() {
 void test_validate_step_result_scratch_and_stack_parity() {
     StepValidationScratch scratch;
 
-    auto check_parity = [&](const SeqEngine::StepPlan & plan,
-                            const SeqEngine::StepResult & result,
+    auto check_parity = [&](const BatchEngine::StepPlan & plan,
+                            const BatchEngine::StepResult & result,
                             int slot_count,
                             const char * expected_substr) {
         const std::string via_default = validate_step_result(plan, result, slot_count);
@@ -392,7 +392,7 @@ void test_validate_step_result_scratch_and_stack_parity() {
 
     // Fatal result with/without partial payload.
     {
-        SeqEngine::StepResult fatal;
+        BatchEngine::StepResult fatal;
         fatal.error = "boom";
         check_parity({}, fatal, 8, nullptr);
         fatal.decode.push_back({0, 1, false, {}});
@@ -401,15 +401,15 @@ void test_validate_step_result_scratch_and_stack_parity() {
 
     // Valid mixed plan/result across both stack (<= 128) and heap (> 128) slot counts.
     for (int n_slots : {5, 128, 200}) {
-        SeqEngine::StepPlan plan;
+        BatchEngine::StepPlan plan;
         plan.decode = {{0, 10, true}, {n_slots - 1, 11, false}};
         plan.prefills = {{1, 4}, {n_slots - 2, 2}};
 
-        SeqEngine::StepResult ok;
+        BatchEngine::StepResult ok;
         ok.decode = {{0, 20, false, "", {15, 16}}, {n_slots - 1, 21, false, ""}};
         ok.prefills = {
-            {1, SeqEngine::PrefillOutput::Status::advanced, -1, {}},
-            {n_slots - 2, SeqEngine::PrefillOutput::Status::completed, 22, {}},
+            {1, BatchEngine::PrefillOutput::Status::advanced, -1, {}},
+            {n_slots - 2, BatchEngine::PrefillOutput::Status::completed, 22, {}},
         };
         check_parity(plan, ok, n_slots, nullptr);
 
@@ -417,12 +417,12 @@ void test_validate_step_result_scratch_and_stack_parity() {
         if (n_slots == 200) {
             const uint8_t * ptr = scratch.flags.data();
             const size_t cap = scratch.flags.capacity();
-            SeqEngine::StepPlan small_plan;
+            BatchEngine::StepPlan small_plan;
             small_plan.decode = {{0, 10, true}};
             small_plan.prefills = {{1, 4}};
-            SeqEngine::StepResult small_ok;
+            BatchEngine::StepResult small_ok;
             small_ok.decode = {{0, 20, false, "", {15, 16}}};
-            small_ok.prefills = {{1, SeqEngine::PrefillOutput::Status::advanced, -1, {}}};
+            small_ok.prefills = {{1, BatchEngine::PrefillOutput::Status::advanced, -1, {}}};
             check_parity(small_plan, small_ok, 8, nullptr);
             check_parity(plan, ok, 200, nullptr);
             CHECK(scratch.flags.data() == ptr && scratch.flags.capacity() == cap);
@@ -486,7 +486,7 @@ void test_validate_step_result_scratch_and_stack_parity() {
         }
         {
             auto bad_res = ok;
-            bad_res.prefills.push_back({1, SeqEngine::PrefillOutput::Status::advanced, -1, {}});
+            bad_res.prefills.push_back({1, BatchEngine::PrefillOutput::Status::advanced, -1, {}});
             check_parity(plan, bad_res, n_slots, "duplicate prefill");
         }
         {
@@ -513,7 +513,7 @@ void test_validate_step_result_scratch_and_stack_parity() {
 }
 
 void test_copy_penalty_history_reuse_and_parity() {
-    SeqSlot slot;
+    BatchSlot slot;
     slot.original_prompt_len = 3;
     slot.sample_history = {100, 101, 102};  // 3 prompt tokens, 0 generated
     slot.sampler.rep_window = 4;
@@ -628,8 +628,8 @@ void test_pinned_readback_batch_cpu() {
     ggml_free(ctx);
 }
 
-// Minimal template-backed fake engines to exercise SeqEngine contract end-to-end.
-class TemplateBackedFakeEngine final : public SeqEngine {
+// Minimal template-backed fake engines to exercise BatchEngine contract end-to-end.
+class TemplateBackedFakeEngine final : public BatchEngine {
 public:
     enum class Kind { moe, dense };
 
@@ -699,7 +699,7 @@ public:
             (void)shape;
         }
 
-        SeqSlotManager::StagedAppends staged(
+        BatchSlotManager::StagedAppends staged(
             slots_, plan.decode.size(), plan.prefills.size());
         for (const StepInput & in : plan.decode) {
             const auto app = slots_.append_token(in.slot, in.token);
@@ -710,7 +710,7 @@ public:
             staged.decode(in.slot);
         }
         for (const PrefillSlice & s : plan.prefills) {
-            const SeqSlot & before = slots_.slot(s.slot);
+            const BatchSlot & before = slots_.slot(s.slot);
             const int take = std::min(s.max_tokens, before.prompt_len - before.cur_pos);
             const auto chunk = slots_.append_prefill(s.slot, take);
             if (!chunk.ok) {
@@ -753,27 +753,27 @@ private:
     Kind kind_;
     int n_vocab_;
     PagedKvPool pool_;
-    SeqSlotManager slots_;
+    BatchSlotManager slots_;
     StepPlanScratch scratch_;
     MoeBatchedSpecArbiter arbiter_;
     DenseStepLimitsConfig dense_cfg_;
 };
 
-void test_seq_engine_contract_for_both_tracks() {
+void test_batch_engine_contract_for_both_tracks() {
     TemplateBackedFakeEngine moe_engine(TemplateBackedFakeEngine::Kind::moe, 2, 64, 128);
-    const auto moe_violations = check_seq_engine_contract(moe_engine);
+    const auto moe_violations = check_batch_engine_contract(moe_engine);
     CHECK(moe_violations.empty());
 
     TemplateBackedFakeEngine dense_engine(TemplateBackedFakeEngine::Kind::dense, 2, 64, 128);
-    const auto dense_violations = check_seq_engine_contract(dense_engine);
+    const auto dense_violations = check_batch_engine_contract(dense_engine);
     CHECK(dense_violations.empty());
 
     // Verify clean mixed-step StagedAppends rollback leaves slot state & KV pool unchanged.
     TemplateBackedFakeEngine clean_engine(TemplateBackedFakeEngine::Kind::dense, 2, 64, 128);
     const auto a0 = clean_engine.admit(1, {10, 11}, SamplerCfg{});
     const auto a1 = clean_engine.admit(2, {20, 21, 22, 23}, SamplerCfg{});
-    CHECK(a0.status == SeqEngine::AdmitResult::Status::admitted);
-    CHECK(a1.status == SeqEngine::AdmitResult::Status::admitted);
+    CHECK(a0.status == BatchEngine::AdmitResult::Status::admitted);
+    CHECK(a1.status == BatchEngine::AdmitResult::Status::admitted);
     CHECK(clean_engine.step({{}, {{a0.slot, 2}}}).ok());
 
     const auto tokens_before = clean_engine.kv_pool_tokens();
@@ -803,7 +803,7 @@ int main() {
     test_validate_step_result_scratch_and_stack_parity();
     test_copy_penalty_history_reuse_and_parity();
     test_pinned_readback_batch_cpu();
-    test_seq_engine_contract_for_both_tracks();
+    test_batch_engine_contract_for_both_tracks();
     std::printf("test_batching_templates: %d checks passed\n", g_checks);
     return 0;
 }

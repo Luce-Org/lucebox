@@ -3,7 +3,7 @@
 #include "CppUnitTestFramework.hpp"
 #include "server/http_server.h"
 #include "engine/luce_engine.h"
-#include "common/concurrency/seq_engine.h"
+#include "common/batching/batch_engine.h"
 #include "gguf.h"
 
 #if !defined(_WIN32)
@@ -77,7 +77,7 @@ json response_body(const std::string & response, int status = 200) {
     return json::parse(response.substr(boundary + 4));
 }
 
-class HeldEngine final : public SeqEngine {
+class HeldEngine final : public BatchEngine {
 public:
     int slot_count() const override { return 2; }
     int max_context() const override { return 64; }
@@ -323,7 +323,7 @@ public:
 
 struct RoutedBackend : ModelBackend {
     HeldEngine engine;
-    SeqEngine * seq_engine() override { return &engine; }
+    BatchEngine * batch_engine() override { return &engine; }
     void print_ready_banner() const override {}
     bool park(ParkTarget) override { return true; }
     bool unpark(ParkTarget) override { return true; }
@@ -340,10 +340,10 @@ struct RoutedBackend : ModelBackend {
     void shutdown() override {}
 };
 
-// Exercises the existing ModelBackend::generate path without a SeqEngine.
+// Exercises the existing ModelBackend::generate path without a BatchEngine.
 // The gate models work boundaries where real backends poll DaemonIO cancellation.
 struct HeldSingleBackend final : RoutedBackend {
-    SeqEngine * seq_engine() override { return nullptr; }
+    BatchEngine * batch_engine() override { return nullptr; }
     GenerateResult generate_impl(const GenerateRequest & req, const DaemonIO & io) override {
         std::unique_lock<std::mutex> lock(mu);
         ++calls;

@@ -14,7 +14,7 @@
 #include "luce.h"
 #include "internal.h"
 #include "qwen35/qwen35_backend.h"
-#include "seq_engine_contract.h"
+#include "batch_engine_contract.h"
 
 #include "ggml.h"
 #include "ggml-alloc.h"
@@ -125,7 +125,7 @@ static bool write_generate_tokens(const std::string & path,
     return (bool)f;
 }
 
-static int run_seq_engine_contract(const char * gguf_path, int slots) {
+static int run_batch_engine_contract(const char * gguf_path, int slots) {
     if (slots < 2 || slots > 64) {
         std::fprintf(stderr, "slots must be in [2, 64], got %d\n", slots);
         return 2;
@@ -153,7 +153,7 @@ static int run_seq_engine_contract(const char * gguf_path, int slots) {
         return 1;
     }
 
-    SeqEngine * engine = backend.seq_engine();
+    BatchEngine * engine = backend.batch_engine();
     if (!engine) {
         std::fprintf(stderr,
                      "seq-engine backend did not expose a concurrent engine\n");
@@ -161,7 +161,7 @@ static int run_seq_engine_contract(const char * gguf_path, int slots) {
     }
 
     const std::vector<std::string> violations =
-        check_seq_engine_contract(*engine);
+        check_batch_engine_contract(*engine);
     for (const std::string & violation : violations) {
         std::fprintf(stderr, "seq-engine contract: %s\n", violation.c_str());
     }
@@ -182,7 +182,7 @@ int main(int argc, char ** argv) {
             return 2;
         }
         const int slots = argc == 4 ? std::atoi(argv[3]) : 4;
-        return run_seq_engine_contract(argv[2], slots);
+        return run_batch_engine_contract(argv[2], slots);
     }
 
     if (argc < 5) {

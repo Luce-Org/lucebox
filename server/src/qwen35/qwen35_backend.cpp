@@ -1,6 +1,6 @@
 #include "qwen35_backend.h"
 #include "qwen35_image_request.h"
-#include "concurrency/qwen35_seq_engine.h"
+#include "qwen35/batching/qwen35_batch_engine.h"
 #include "common/chain_rollback_policy.h"
 #include "common/adaptive_spec_width.h"
 #include "common/spec_acceptance.h"
@@ -686,7 +686,7 @@ bool Qwen35Backend::init() {
             fixed_chain.scratch_base = (int)pool_tokens;
             const int64_t dead_scratch_row = pool_tokens +
                 (int64_t)n_slots * fixed_chain.scratch_stride;
-            seq_engine_ = std::make_unique<Qwen35SeqEngine>(
+            batch_engine_ = std::make_unique<Qwen35BatchEngine>(
                 *this, *paged_kv_pool_, cfg_.device.max_ctx,
                 dead_scratch_row, fixed_chain,
                 max_concurrent_prefills, mixed_prefill_tokens,
@@ -790,7 +790,7 @@ ModelBackend::Residency Qwen35Backend::residency() const {
     r.gpus.push_back(cfg_.device.gpu);
     if (typeid(*this) != typeid(Qwen35Backend)) {
         r.reason = "qwen35: not implemented for this variant";
-    } else if (concurrent_slots() > 1 || seq_engine_) {
+    } else if (concurrent_slots() > 1 || batch_engine_) {
         r.reason = "qwen35: needs --max-concurrency 1";
     } else if (cfg_.paged_attention) {
         r.reason = "qwen35: paged attention is not supported";
@@ -1033,7 +1033,7 @@ void Qwen35Backend::end_paged_sequence() {
 
 // ── Concurrent slot serving (--max-concurrency N) ──────────────────────
 //
-// The engine lives in concurrency/qwen35_seq_engine.cpp; what stays here is the
+// The engine lives in batching/qwen35_batch_engine.cpp; what stays here is the
 // model-level policy it borrows — EOS identity and the min-tokens floor,
 // both shared with the AR decode path.
 
@@ -1071,8 +1071,8 @@ int32_t Qwen35Backend::apply_min_tokens_floor(int32_t tok, int generated,
     return alt;
 }
 
-SeqEngine * Qwen35Backend::seq_engine() {
-    return seq_engine_.get();
+BatchEngine * Qwen35Backend::batch_engine() {
+    return batch_engine_.get();
 }
 
 
@@ -1097,7 +1097,7 @@ bool Qwen35Backend::park(ParkTarget target) {
             remote_draft_.close();
         } else {
             step_graph_destroy(draft_sg_);
-            if (seq_engine_) seq_engine_->release_draft_graphs();
+            if (batch_engine_) batch_engine_->release_draft_graphs();
             draft_kv_free(draft_kv_);
             free_draft_weights(dw_);
         }
@@ -1105,7 +1105,7 @@ bool Qwen35Backend::park(ParkTarget target) {
         std::printf("[park] draft released\n"); std::fflush(stdout);
     }
     if (want_target_model && !target_parked_) {
-        if (seq_engine_) seq_engine_->release_target_graphs();
+        if (batch_engine_) batch_engine_->release_target_graphs();
         step_graph_destroy(sg_);
         step_graph_destroy(proj_sg_);
         dflash2_selector_graph_invalidate();
@@ -1191,7 +1191,7 @@ bool Qwen35Backend::unpark(ParkTarget target) {
         // A reloaded drafter can select different target capture layers.
         // Rebuild any retained target graph against the refreshed mapping.
         step_graph_free(sg_);
-        if (seq_engine_) seq_engine_->release_target_graphs();
+        if (batch_engine_) batch_engine_->release_target_graphs();
         draft_parked_ = false;
         std::printf("[unpark] draft restored\n"); std::fflush(stdout);
     }
@@ -1493,7 +1493,7 @@ bool Qwen35Backend::restore_target_cache_from_snapshot(int slot, int kv_slot) {
 }
 
 bool Qwen35Backend::state_only_snapshots() const {
-    // Concurrent serving keeps its checkpoints through the SeqEngine
+    // Concurrent serving keeps its checkpoints through the BatchEngine
     // (drop_prefix_kv). A KVFlash pool keeps state-only rungs of its own
     // beside the live cache (state_ladder_), and its pooled snapshots carry
     // the pool layout of their own position. Tensor-parallel and split-GPU
@@ -1875,7 +1875,7 @@ std::vector<ModelBackend::CompressResult> Qwen35Backend::compress_batch(
     window.park = [&] {
         was_target_parked = target_parked_;
         was_draft_parked = draft_parked_;
-        if (seq_engine_) seq_engine_->release_target_graphs();
+        if (batch_engine_) batch_engine_->release_target_graphs();
         step_graph_destroy(sg_);
         if (!target_parked_) park(ParkTarget::TargetModel);
         if (!draft_parked_)  park(ParkTarget::DraftModel);
@@ -2001,7 +2001,7 @@ DFlashTarget * Qwen35Backend::dflash_target() {
 
 void Qwen35Backend::shutdown() {
     const bool use_remote_draft = cfg_.remote_draft.enabled();
-    seq_engine_.reset();
+    batch_engine_.reset();
     end_paged_sequence();
     free_drafter();
     step_graph_destroy(sg_);
@@ -2041,7 +2041,7 @@ void Qwen35Backend::shutdown() {
 void Qwen35Backend::release_scratch() {
     // Target graph allocator: grows during large prefill batches, not needed
     // between requests. Will be lazily recreated on next build_target_step().
-    if (seq_engine_) seq_engine_->release_target_graphs();
+    if (batch_engine_) batch_engine_->release_target_graphs();
     if (sg_.alloc) {
         ggml_gallocr_free(sg_.alloc);
         sg_.alloc = nullptr;
