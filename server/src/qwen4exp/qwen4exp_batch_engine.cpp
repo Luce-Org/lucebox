@@ -1192,6 +1192,7 @@ BatchEngine::StepResult Qwen4ExpBatchEngine::step(const StepPlan & plan) {
         PrefillOutput output;
         output.slot = pending.slot;
         if (pending.failed) {
+            slots_.slot(pending.slot).pending_capture = {};
             slots_.rollback_prefill(pending.slot, pending.count);
             clear_lookahead(pending.slot);
             clear_recall(pending.slot);
@@ -1200,13 +1201,17 @@ BatchEngine::StepResult Qwen4ExpBatchEngine::step(const StepPlan & plan) {
             result.prefills.push_back(std::move(output));
             continue;
         }
-        const PrefixCaptureTicket capture = slots_.slot(pending.slot).pending_capture;
-        if (capture.valid() &&
-            slots_.slot(pending.slot).cur_pos == capture.checkpoint.tokens) {
-            output.prefix_store = capture_prefix(pending.slot, capture);
-            slots_.slot(pending.slot).pending_capture = {};
-        }
-        if (pending.complete) {
+        auto maybe_capture = [&] {
+            const PrefixCaptureTicket capture = slots_.slot(pending.slot).pending_capture;
+            if (capture.valid() &&
+                slots_.slot(pending.slot).cur_pos == capture.checkpoint.tokens) {
+                output.prefix_store = capture_prefix(pending.slot, capture);
+                slots_.slot(pending.slot).pending_capture = {};
+            }
+        };
+        if (!pending.complete) {
+            maybe_capture();
+        } else {
             BatchSlot & slot = slots_.slot(pending.slot);
             RecallState & rs = recall_state_[(size_t)pending.slot];
             Qwen4ExpCache & cache = *caches_[(size_t)pending.slot];
@@ -1250,6 +1255,7 @@ BatchEngine::StepResult Qwen4ExpBatchEngine::step(const StepPlan & plan) {
                                 cache.cur_pos = p;
                             }
                             if (replay_failed) {
+                                slots_.slot(pending.slot).pending_capture = {};
                                 slots_.rollback_prefill(pending.slot, pending.count);
                                 clear_lookahead(pending.slot);
                                 clear_recall(pending.slot);
@@ -1272,6 +1278,7 @@ BatchEngine::StepResult Qwen4ExpBatchEngine::step(const StepPlan & plan) {
                              pending.slot, q4_tail_outcome(rs.tail_path, rs.tail_stage), status,
                              (int)rs.hook.has_value(), slot.prompt_len, rs.restored_pos, pool_tokens, recall_.tail);
             }
+            maybe_capture();
             output.status = PrefillOutput::Status::completed;
             const std::vector<float> & row = logits[pending.segment];
             output.token = slot.sampler.needs_logit_processing()

@@ -1504,7 +1504,10 @@ static ggml_tensor * build_linear_attn_slots(ggml_context * c, ggml_cgraph * gf,
     ggml_build_forward_expand(gf, qkv);
 
     // As in a T=1 step, the recurrence applies sigmoid(beta) and softplus(alpha + dt_bias) * A to the raw projections
-    // when the loader built [dt_bias | A] (the same expressions as the ops).
+    // when the loader built [dt_bias | A] (the same expressions as the ops). Stacked p.ab yields strided 2D views
+    // when S >= 2, whereas ggml_gated_delta_net_active_inplace and elementwise ops require contiguous inputs.
+    if (!ggml_is_contiguous(beta))  beta  = ggml_cont(c, beta);
+    if (!ggml_is_contiguous(alpha)) alpha = ggml_cont(c, alpha);
     const bool raw_gates = L.ssm_gate_ba != nullptr;
     ggml_tensor * gate;
     if (raw_gates) {

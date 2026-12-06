@@ -519,7 +519,7 @@ bool Qwen4ExpBackend::load_target() {
                     cfg_.device.max_ctx = cap;
                 }
             }
-        } else if (remote_layers_ == 0 && layer_per_tok > 0) {
+        } else if (kvflash_pool_ == 0 && remote_layers_ == 0 && layer_per_tok > 0) {
             // Pre-size remote full-attention layers on the expert device when GPU 0 cannot hold all slots' KV + headroom.
             const size_t per_layer_all_slots = (size_t) cfg_.max_concurrency * (size_t) cfg_.device.max_ctx * layer_per_tok;
             const size_t mtp_kv = weights_.mtp_eh_proj
@@ -556,7 +556,7 @@ bool Qwen4ExpBackend::load_target() {
     // that cover it, while that device holds them; the context shrinks once none can move. Explicit --max-ctx with an
     // expert device also overflows full-attention layers when GPU 0 needs room.
     for (;;) {
-        const bool can_overflow = weights_.expert_backend && kvflash_pool_for(cfg_.device.max_ctx) == 0 &&
+        const bool can_overflow = weights_.expert_backend && kvflash_pool_ == 0 &&
             remote_layers_ < (int) cache_.full_layer_ids.size();
         const bool need_plan = cfg_.device.fit_ctx || can_overflow;
         Qwen4ExpChunkPlan plan;
@@ -576,7 +576,7 @@ bool Qwen4ExpBackend::load_target() {
         if (fit) {
             search.fits = ctx;
             search.spare = plan.available - plan.required - snapshots;
-        } else if (const int remote = remote_layers_for(plan, missing); remote > remote_layers_) {
+        } else if (const int remote = can_overflow ? remote_layers_for(plan, missing) : remote_layers_; remote > remote_layers_) {
             remote_layers_ = remote;
             if (!move_qwen4exp_attention(weights_, remote_layers_)) {
                 std::fprintf(stderr, "[qwen4exp] moving attention to the expert device failed\n");
