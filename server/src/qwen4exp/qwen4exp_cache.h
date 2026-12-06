@@ -10,11 +10,13 @@
 
 #include "common/kvflash_pager.h"
 #include "common/owned_snapshot.h"
+#include "common/pinned_transfer.h"
 
 #include "ggml.h"
 #include "ggml-alloc.h"
 #include "ggml-backend.h"
 
+#include <limits>
 #include <memory>
 #include <vector>
 #include <utility>
@@ -74,6 +76,7 @@ struct Qwen4ExpDecodeWorkspace {
     // -1 when it is not resident; the QSA ids are mapped through it. Null otherwise.
     ggml_tensor * chunk_rows = nullptr;
     int chunk_tokens = 0;
+    ggml_tensor * recall_q_row = nullptr;   // I32 [T]: mid-decode ring index into cache.recall_q[fi]
     // Verify: each row's dense span (0 = QSA) and its mask or M-RoPE positions input.
     std::vector<int64_t> row_spans;
     std::vector<ggml_tensor *> row_inputs;
@@ -127,8 +130,16 @@ struct Qwen4ExpBatchedDecodeWorkspace : Qwen4ExpDecodeWorkspace {
     // turn) and qsa_positions (I32 [4 * rows] per slot).
     std::vector<Qwen4ExpDecodeWorkspace> slot_qsa;
     ggml_tensor * qsa_positions = nullptr;
+    ggml_tensor * qsa_chunk_rows = nullptr;      // pool_qsa: I32 [n_chunks * n_slots], per-slot pager chunk maps
+    ggml_tensor * qsa_recall_q_rows = nullptr;   // pool_qsa: I32 [rows * n_slots], per-slot mid-decode recall_q row ids
     std::vector<const Qwen4ExpCache *> caches;   // the slots the graph was built for, in order
     std::vector<int64_t> spans;                  // and their attention spans (< 0: a QSA K/V bucket); verify: per row
+    // Reused host scratch for batched decode / verify (cleared with the workspace).
+    std::vector<float> scratch_emb;
+    std::vector<float> scratch_ple;
+    std::vector<int32_t> scratch_i32;
+    std::vector<ggml_fp16_t> scratch_mask;
+    std::vector<int64_t> scratch_spans;
 };
 
 // Recurrent state of every concurrency slot, stacked per linear layer, so one
@@ -159,6 +170,18 @@ struct Qwen4ExpCache {
 
     int       max_ctx  = 0;
     int       cur_pos  = 0;
+    // High-water marks of rows written since the cache's KV/indexer buffers
+    // were last zeroed, so restore_qwen4exp_snapshot clears only the dirty
+    // tail instead of the full max_ctx buffer (several GiB at 256K).
+    // create_qwen4exp_cache sets them once it has zeroed the buffers; until
+    // then every row may be dirty.
+    int       kv_dirty_rows        = std::numeric_limits<int>::max();
+    int       indexer_dirty_blocks = std::numeric_limits<int>::max();
+
+    // Reusable double-buffered pinned host DMA pipelines for snapshot save and
+    // restore on the target backend and optional remote expert backend.
+    mutable PinnedTransfer local_transfer;
+    mutable PinnedTransfer remote_transfer;
 
     std::vector<int> full_layer_ids;    // size = 12
     std::vector<int> linear_layer_ids;  // size = 36
@@ -182,6 +205,7 @@ struct Qwen4ExpCache {
     int  recall_queries = 0;
     bool recall_capture = false;
     int  recall_q_n = 0, recall_q_pos0 = 0;
+    int  decode_recall_n = 0, decode_recall_pos0 = 0;
     // A KVFlash pool with indexer rows at the full context: T=1 decode and verify rows attend through QSA over the
     // resident chunks (the indexer scores every block by position; picks outside the pool are dropped) instead of
     // densely over the pool. Set by the backend (LUCE_Q4_POOL_QSA) where the stable QSA graph is supported.
@@ -313,9 +337,11 @@ int32_t qwen4exp_kv_row(const Qwen4ExpCache & c, int64_t pos);
 void qwen4exp_causal_mask(const Qwen4ExpCache & c, ggml_fp16_t * row, int64_t cols, int64_t q);
 
 // Prefix-sized copies, in the memory of the `store` backend they were saved to:
-// the device's own, or system memory (create_snapshot_backend). Live strip views
-// remain valid until the cache is freed; callers must release snapshots first.
-// No verify scratch is retained.
+// the device's own, or system memory (create_snapshot_backend). The copies outlive
+// the cache they were saved from (a release of the target device frees and rebuilds
+// the caches and keeps the snapshots); each strip's live view does not, so nothing
+// reads it after the save: the functions below take strip places from the cache
+// they are given. No verify scratch is retained.
 struct Qwen4ExpSnapshot {
     ggml_context * ctx = nullptr;
     ggml_backend_buffer_t buf = nullptr;
@@ -328,6 +354,9 @@ struct Qwen4ExpSnapshot {
     // KVFlash past the pool: `strips` is the point state alone and the rows stay in the live pager, which a restore
     // truncates to `cur_pos`. Valid only while the live cache extends `tokens` (the backend checks); no disk form.
     bool rows_in_pager = false;
+    // Self-contained KVFlash host archive (save_qwen4exp_snapshot(..., capture_pager=true)): owns attn_k/attn_v
+    // across the full logical prefix via copy-on-write chunks so any cold slot can restore past the pool.
+    std::shared_ptr<KvFlashCowSnapshot> kvflash_snap;
     int cur_pos = 0, indexer_blocks = 0, mtp_prev_pos = -1;
     int64_t kv_bucket_base = 0;
     std::vector<int32_t> ple_prev, tokens;
@@ -335,15 +364,21 @@ struct Qwen4ExpSnapshot {
 };
 
 // `rows` false: a state-only snapshot's bytes, the same at every length.
+// `include_pager` true: size a self-contained KVFlash archive past the pool (cold-slot restore).
 size_t qwen4exp_snapshot_bytes(ggml_backend_t store, const Qwen4ExpCache & c, int tokens,
-                             size_t * host_bytes = nullptr, bool rows = true);
+                             size_t * host_bytes = nullptr, bool rows = true,
+                             bool include_pager = false);
+// Total resident bytes held by a saved snapshot (buffer + any CoW KVFlash archive).
+size_t qwen4exp_snapshot_resident_bytes(const Qwen4ExpSnapshot & s);
 // True when a snapshot of `c` now would keep its rows in the live pager (KVFlash past the pool, or a relocated
 // prefix): it restores only over a live cache that still holds them, never into a cold one.
 bool qwen4exp_snapshot_rows_in_pager(const Qwen4ExpCache & c);
-// Copy `c`, which lives on `backend`, into a snapshot allocated on `store`. Past a KVFlash pool the snapshot is
-// the point state alone (rows_in_pager).
+// Copy `c`, which lives on `backend`, into a snapshot allocated on `store`. Past a KVFlash pool, `capture_pager`
+// false keeps point state alone (`rows_in_pager`, in-place truncate); `capture_pager` true exports a self-contained
+// copy-on-write pager archive plus indexer/MTP/point strips for cold-slot restore.
 bool save_qwen4exp_snapshot(ggml_backend_t backend, ggml_backend_t store, const Qwen4ExpCache & c,
-                            Qwen4ExpSnapshot & s, const Qwen4ExpSnapshot * ancestor = nullptr);
+                            Qwen4ExpSnapshot & s, const Qwen4ExpSnapshot * ancestor = nullptr,
+                            bool capture_pager = false);
 // Restore into `c`, the cache `s` was saved from or another one with the same trunk layout (a
 // concurrency slot resuming another slot's checkpoint). The MTP draft layer's state comes along
 // when both caches have the layer; a cache that has it, restored from a snapshot without it, keeps
@@ -355,12 +390,13 @@ bool save_qwen4exp_snapshot(ggml_backend_t backend, ggml_backend_t store, const 
 // `rows_from` is ignored for a whole snapshot.
 bool restore_qwen4exp_snapshot(ggml_backend_t backend, const Qwen4ExpSnapshot & s, Qwen4ExpCache & c,
                                const Qwen4ExpSnapshot * rows_from = nullptr,
-                               bool skip_live_kv = false);
+                               bool skip_live_kv = false,
+                               bool refill_pager = true);
 // Free the per-position rows of a whole snapshot and keep its point state and host fields (state_only). Rows below
 // the position (MTP K/V: below the carry row) and pooled blocks below indexer_blocks are final once written: no
 // forward, verify rollback or MTP catch-up writes below them, so a deeper snapshot that continued from this state
 // holds the same bytes. `c`: the cache `s` was saved from, or one with its layout. False, with `s` unchanged, when
-// `s` is not whole, does not match `c` or the allocation fails.
+// `s` is not whole (state-only, or its rows in the pager), does not match `c` or the allocation fails.
 bool drop_qwen4exp_snapshot_rows(const Qwen4ExpCache & c, Qwen4ExpSnapshot & s);
 void free_qwen4exp_snapshot(Qwen4ExpSnapshot & s);
 
