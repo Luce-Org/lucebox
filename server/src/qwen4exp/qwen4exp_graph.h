@@ -109,6 +109,34 @@ bool qwen4exp_can_batch(const Qwen4ExpWeights & w,
                        const Qwen4ExpForwardSegment * segments, int n_segments, bool use_qsa,
                        bool qsa_rows = false);
 
+// One independent prompt segment for packed multi-slot prefill (qwen4exp_prefill_batched).
+struct Qwen4ExpPrefillRequest {
+    Qwen4ExpCache * cache = nullptr;
+    const int32_t * tokens = nullptr;
+    int n_tokens = 0;
+    int pos0 = 0;
+    const Qwen4ExpInputs * inputs = nullptr;   // optional pre-gathered inputs (lookahead)
+    bool mtp_prefill = false;                  // fill MTP draft K/V and return last trunk hidden row
+    bool need_logits = true;                   // false for non-final chunks (skips LM head)
+    bool recall_capture = false;               // append indexer queries into cache->recall_q
+};
+
+// Packed multi-slot prefill: runs `n_reqs` independent prompt segments through
+// the 48-layer trunk in a single graph so dense projections and MoE routed
+// experts are read once per group instead of once per sequence. On classic
+// expert-offload split, segments are balanced into 2 interleaved groups for
+// GPU0/GPU1 pipeline overlap even when individual prompts are < 1024 tokens.
+// On success: every cache's cur_pos, ple_prev, dirty counters, and indexer_blocks
+// are advanced; out_logits[s] has n_vocab floats when reqs[s].need_logits is true
+// (else empty); out_hidden[s] (when out_hidden != nullptr and reqs[s].mtp_prefill)
+// receives the final HC residual row (n_embd * n_hc floats).
+bool qwen4exp_prefill_batched(ggml_backend_t backend,
+                              const Qwen4ExpWeights & w,
+                              const Qwen4ExpPrefillRequest * reqs,
+                              int n_reqs,
+                              std::vector<std::vector<float>> & out_logits,
+                              std::vector<std::vector<float>> * out_hidden = nullptr);
+
 // Run the trunk. `tokens` has n_tokens entries, processed as one contiguous
 // single-sequence span at positions [pos0, pos0 + n_tokens). On success the
 // cache is advanced to pos0 + n_tokens and out_logits holds n_vocab floats
