@@ -26,6 +26,7 @@
 #include <cstdint>
 #include <functional>
 #include <limits>
+#include <optional>
 #include <vector>
 
 namespace luce::common {
@@ -149,6 +150,17 @@ struct Qwen4ExpRecallPicks {
 };
 bool qwen4exp_recall_picks(ggml_backend_t backend, const Qwen4ExpWeights & w, Qwen4ExpCache & cache,
                            Qwen4ExpRecallPicks & out);
+// Score KVFlash chunks with the QSA indexer and log (mode 1) or reselect the pool (mode 2, keeping the
+// pager's score hook in `keep` for the request's decode).
+void qwen4exp_run_indexer_recall(ggml_backend_t backend, const Qwen4ExpWeights & w, Qwen4ExpCache & cache,
+                                 int recall_mode, std::optional<ScopedScoreHook> & keep,
+                                 int replay_from_pos = -1,
+                                 std::vector<float> * out_scores = nullptr);
+// Mid-decode QSA page-in: score the recent decode queries captured in `cache.recall_q` across the full context,
+// merge into `live_scores`, and page in up to `max_page_ins` missing high-ranked prompt chunks without rewinding.
+int qwen4exp_mid_decode_recall(ggml_backend_t backend, const Qwen4ExpWeights & w, Qwen4ExpCache & cache,
+                               std::vector<float> & live_scores, int prompt_chunks,
+                               int max_page_ins = 8, double * out_ms = nullptr);
 
 // The cache was created with `mtp` (and a loaded sidecar).
 bool qwen4exp_verify_supported(const Qwen4ExpCache & cache);
@@ -251,8 +263,8 @@ bool qwen4exp_mtp_step(ggml_backend_t backend, const Qwen4ExpWeights & w, Qwen4E
 // interpreted as a common time axis. The shared workspace must outlive calls
 // and is normally owned by the sequence-engine/model instance.
 // A slot past the QSA boundary decodes as a stable T=1 QSA row inside the graph; if the
-// backend lacks those rows or more than four slots are active, each slot runs its solo forward.
-// Reference caches also use per-slot solo forwards. The server admits at most four slots.
+// backend lacks those rows or more than kQwen4ExpMaxBatchedSlots (10) slots are active, each slot runs its solo forward.
+// Reference caches also use per-slot solo forwards. The server admits up to 10 slots.
 // out_hidden, when set, receives slot `hidden_slot`'s final HC residual (n_embd * n_hc floats), as
 // qwen4exp_forward's out_hidden would, so that slot's MTP head can draft once it decodes alone; with hidden_slot < 0,
 // every slot's, slot-major.

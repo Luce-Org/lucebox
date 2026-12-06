@@ -132,7 +132,8 @@ private:
     void settle_indexer_recall();
     // LUCE_Q4_INDEXER_RECALL after the prompt (see qwen4exp_recall.h): score the chunks with the QSA indexer and log
     // (mode 1) or also reselect the pool by those scores (mode 2, which keeps the hook in `keep` for the request).
-    void run_indexer_recall(std::optional<ScopedScoreHook> & keep);
+    void run_indexer_recall(std::optional<ScopedScoreHook> & keep, int replay_from_pos = -1,
+                            std::vector<float> * out_scores = nullptr);
     int kvflash_pool_for(int ctx) const;
     int plan_chunk(Qwen4ExpChunkPlan * plan = nullptr);
     int remote_layers_for(const Qwen4ExpChunkPlan & plan, size_t missing) const;
@@ -172,7 +173,8 @@ private:
     int kvflash_pool_ = 0;    // --kvflash: the full-attention rows each slot's cache pools (0: one per position)
     ggml_type kv_type_ = GGML_TYPE_F16;
     int recall_mode_ = 0;      // LUCE_Q4_INDEXER_RECALL after refusals (0 off, 1 score only, 2 recall)
-    int recall_queries_ = 64;  // LUCE_Q4_RECALL_QUERIES
+    int recall_pinned_width_from_ = -1; // original cfg_.verify_width when recall_mode_=2 pinned it (-1: not pinned)
+    int recall_queries_ = 256; // LUCE_Q4_RECALL_QUERIES
     bool pool_qsa_ = true;     // LUCE_Q4_POOL_QSA (Qwen4ExpCache::pool_qsa where supported)
     int recall_tail_ = kQ4RecallTailDefault;   // LUCE_Q4_RECALL_TAIL (mode 2 only)
     size_t snapshot_budget_ = SIZE_MAX; // with snapshots on the target, auto chunk reserves and enforces this allowance

@@ -493,7 +493,7 @@ bool Qwen4ExpBackend::load_target() {
     for (int il = 0; il < weights_.n_layer; ++il) {
         if (weights_.layers[il].is_full_attention) ++n_full_layers;
     }
-    if (kvflash_pool_ == 0 && n_full_layers > 0) {
+    if (kvflash_pool_for(cfg_.device.max_ctx) == 0 && n_full_layers > 0) {
         const int ratio = weights_.compress_ratios.empty() ? 1 :
             std::max(1, *std::max_element(weights_.compress_ratios.begin(), weights_.compress_ratios.end()));
         const bool qsa_active = weights_.qsa && ratio > 1;
@@ -556,7 +556,7 @@ bool Qwen4ExpBackend::load_target() {
     // that cover it, while that device holds them; the context shrinks once none can move. Explicit --max-ctx with an
     // expert device also overflows full-attention layers when GPU 0 needs room.
     for (;;) {
-        const bool can_overflow = weights_.expert_backend && kvflash_pool_ == 0 &&
+        const bool can_overflow = weights_.expert_backend && kvflash_pool_for(cfg_.device.max_ctx) == 0 &&
             remote_layers_ < (int) cache_.full_layer_ids.size();
         const bool need_plan = cfg_.device.fit_ctx || can_overflow;
         Qwen4ExpChunkPlan plan;
@@ -669,10 +669,10 @@ bool Qwen4ExpBackend::load_target() {
     }
     if (cache_.kvflash) {
         std::printf("[kvflash] resident pool %d tokens over %zu full-attn layers per slot (logical max_ctx %d, %d "
-                    "slots, prompt forwards <= %d rows), policy=lru%s\n",
+                    "slots, prompt forwards <= %d rows), policy=%s\n",
                     cache_.kvflash->pool_tokens(), cache_.full_layer_ids.size(), cache_.max_ctx,
                     cfg_.max_concurrency, qwen4exp_max_forward_rows(cache_),
-                    kvflash_policy_is_lru() ? "" : " (qwen4exp has no residency scorer yet)");
+                    recall_mode_ == 2 ? "qsa-recall" : (kvflash_policy_is_lru() ? "lru" : "lru (qwen4exp has no residency scorer yet)"));
     } else if (kvflash_pool_ > 0) {
         std::printf("[kvflash] pool %d holds the whole %d-token context: one row per position\n",
                     kvflash_pool_, cache_.max_ctx);
@@ -774,22 +774,33 @@ bool Qwen4ExpBackend::create_main_cache() {
 // memory). It holds the full-attention layers' F16 K/V; the MTP draft layer keeps one row per position.
 void Qwen4ExpBackend::size_kvflash_pool() {
     const Qwen4ExpWeights & w = weights_;
-    int64_t n_full = 0, recall_bytes = 0;
+    int64_t n_full = 0, recall_bytes_f16 = 0, recall_bytes_f32 = 0;
     for (int il = 0; il < w.n_layer; ++il) {
         n_full += w.layers[il].is_full_attention;
-        if (recall_mode_ > 0 && w.layers[il].is_full_attention)
-            recall_bytes += q4_recall_layer_bytes(cfg_.device.max_ctx, w.indexer_head_size,
-                                                  il < (int) w.compress_ratios.size() ? w.compress_ratios[il] : 0);
+        if (recall_mode_ > 0 && w.layers[il].is_full_attention) {
+            const int ratio = il < (int) w.compress_ratios.size() ? w.compress_ratios[il] : 0;
+            recall_bytes_f16 += q4_recall_layer_bytes(cfg_.device.max_ctx, w.indexer_head_size, ratio, /*f16_raw=*/true);
+            recall_bytes_f32 += q4_recall_layer_bytes(cfg_.device.max_ctx, w.indexer_head_size, ratio, /*f16_raw=*/false);
+        }
     }
+    recall_bytes_f16 *= cfg_.max_concurrency;
+    recall_bytes_f32 *= cfg_.max_concurrency;
     KvFlashAutoBudget budget;
     budget.free_bytes = (int64_t) qwen4exp_free_memory(backend_);
     // The decode graphs and a prompt chunk, which the planner sizes after, and a PFlash drafter on this GPU.
     // No cache yet: the drafter's per-token room is counted at the configured context. recall_bytes: the indexer rows
     // a recall mode keeps at the full context beside the pool (settling may still drop them; the pool then just stays smaller).
-    budget.reserve_bytes = (2ll << 30) + (int64_t) pflash_reserve(backend_, cfg_.device.max_ctx) + recall_bytes;
+    const int64_t base_reserve = (2ll << 30) + (int64_t) pflash_reserve(backend_, cfg_.device.max_ctx);
+    budget.reserve_bytes = base_reserve + recall_bytes_f16;
     budget.bytes_per_token = cfg_.max_concurrency * n_full * w.n_head_kv *
         (int64_t) (ggml_row_size(kv_type_, w.n_embd_head_k) + ggml_row_size(kv_type_, w.n_embd_head_v));
     kvflash_pool_ = kvflash_pool_from_env(cfg_.device.max_ctx, KvFlashConfig{}, /*scorer_expected=*/false, budget);
+    // If auto sized up to full context under F16 raw-key savings, kvflash_pool_for() disables paging and allocates
+    // F32 raw keys; re-size with F32 reserve so auto does not overcommit when full context only fits with F16.
+    if (kvflash_pool_ >= cfg_.device.max_ctx && recall_bytes_f32 > recall_bytes_f16) {
+        budget.reserve_bytes = base_reserve + recall_bytes_f32;
+        kvflash_pool_ = kvflash_pool_from_env(cfg_.device.max_ctx, KvFlashConfig{}, /*scorer_expected=*/false, budget);
+    }
 }
 
 // LUCE_Q4_INDEXER_RECALL (0 off, 1 score only, 2 recall), LUCE_Q4_RECALL_QUERIES and LUCE_Q4_RECALL_TAIL. An invalid value
@@ -802,22 +813,20 @@ void Qwen4ExpBackend::resolve_indexer_recall() {
             std::fprintf(stderr, "[q4-recall] %s=\"%s\" is not an integer in [%d, %d]; using %d\n", name, v, lo, hi, r.value);
         return r.value;
     };
-    recall_mode_ = env_int("LUCE_Q4_INDEXER_RECALL", 0, 2, 0);
-    recall_queries_ = env_int("LUCE_Q4_RECALL_QUERIES", 2, 256, 64);
+    const int default_mode = (weights_.qsa && kvflash_pool_requested(std::getenv("LUCE_KVFLASH"))) ? 2 : 0;
+    recall_mode_ = env_int("LUCE_Q4_INDEXER_RECALL", 0, 2, default_mode);
+    recall_queries_ = env_int("LUCE_Q4_RECALL_QUERIES", 2, 256, 256);
     recall_tail_ = env_int("LUCE_Q4_RECALL_TAIL", 0, kQ4RecallTailMax, kQ4RecallTailDefault);
     pool_qsa_ = env_int("LUCE_Q4_POOL_QSA", 0, 1, 1) == 1;
-    if (recall_mode_ > 0 && cfg_.max_concurrency > 1) {   // ponytail: serial path only (no seq engine)
-        std::fprintf(stderr, "[q4-recall] LUCE_Q4_INDEXER_RECALL=%d refused with --max-concurrency %d (serial engine only); "
-                     "running with 0\n", recall_mode_, cfg_.max_concurrency);
-        recall_mode_ = 0;
-    }
     if (recall_mode_ > 0 && !weights_.qsa) {
         std::fprintf(stderr, "[q4-recall] LUCE_Q4_INDEXER_RECALL=%d refused: this model has no QSA indexer; running with 0\n",
                      recall_mode_);
         recall_mode_ = 0;
     }
-    // Before the cache is sized, so the pin equals --verify-width 5. ponytail: a later settle to score only keeps the pin.
+    // Before the cache is sized, so the pin equals --verify-width 3; restored if settling drops recall to 0.
+    recall_pinned_width_from_ = -1;
     if (const int w = q4_recall_verify_width(recall_mode_, cfg_.verify_width); w != cfg_.verify_width) {
+        recall_pinned_width_from_ = cfg_.verify_width;
         std::fprintf(stderr, "[q4-recall] LUCE_Q4_INDEXER_RECALL=2 pins the MTP verify width to %d (the adaptive width "
                      "varies with step timings, which changes recall's picks run to run; --verify-width overrides)\n", w);
         cfg_.verify_width = w;
@@ -831,66 +840,19 @@ void Qwen4ExpBackend::settle_indexer_recall() {
     if (s.why)
         std::fprintf(stderr, "[q4-recall] LUCE_Q4_INDEXER_RECALL=%d: %s; running with %d\n", recall_mode_, s.why, s.mode);
     recall_mode_ = s.mode;
+    if (recall_mode_ == 0 && recall_pinned_width_from_ >= 0) {
+        cfg_.verify_width = recall_pinned_width_from_;
+        recall_pinned_width_from_ = -1;
+    }
     if (cache_.pool_qsa)
         std::fprintf(stderr, "[q4-recall] prompt chunks, decode and verify attend the KVFlash pool through QSA (resident blocks only; the "
                      "replayed tail densely; LUCE_Q4_POOL_QSA=0: dense over the pool)\n");
 }
 
 // After the prompt, before the first decode forward. Pool: chunks are the pager's. No pool (mode 1): virtual 64-token spans.
-void Qwen4ExpBackend::run_indexer_recall(std::optional<ScopedScoreHook> & keep) {
-    const auto t0 = std::chrono::steady_clock::now();
-    KvFlashPager * pager = cache_.kvflash.get();
-    const int n_pos = cache_.cur_pos;
-    const int chunk_tokens = pager ? pager->chunk_tokens() : 64;
-    const int pool_chunks = pager ? pager->pool_tokens() / chunk_tokens : 0;
-    if (pager && !q4_recall_pages(n_pos, pager->pool_tokens())) return;   // nothing paged out: nothing to recall
-    Qwen4ExpRecallPicks picks;
-    if (!qwen4exp_recall_picks(backend_, weights_, cache_, picks)) {
-        if (picks.graph_failed) std::fprintf(stderr, "[q4-recall] FAILED: the pick graph did not allocate or compute (%d positions)\n", n_pos);
-        else std::fprintf(stderr, "[q4-recall] skipped: no captured queries, or %d positions hold no more blocks than the top-k budget\n", n_pos);
-        return;
-    }
-    const int bpc = chunk_tokens / picks.ratio, n_chunks = (n_pos + chunk_tokens - 1) / chunk_tokens;
-    if (chunk_tokens % picks.ratio != 0) {
-        std::fprintf(stderr, "[q4-recall] chunk of %d tokens is not a multiple of the %d-token block; skipping\n",
-                     chunk_tokens, picks.ratio);
-        return;
-    }
-    std::vector<int> visible((size_t) picks.queries);   // query t sees the blocks complete at its own position
-    for (int t = 0; t < picks.queries; ++t) visible[(size_t) t] = (picks.pos0 + t + 1) / picks.ratio;
-    const std::vector<float> votes = q4_recall_chunk_votes(picks.ids, picks.layers, picks.queries, picks.budget, bpc,
-                                                           n_chunks, &visible);
-    const std::vector<float> scores = q4_recall_chunk_scores(votes);
-    double total = 0;
-    for (float v : votes) total += v;
-    const std::vector<int> top = q4_recall_top(scores, pool_chunks > 0 ? pool_chunks : 8);
-    std::string top_s;
-    for (size_t i = 0; i < top.size() && i < 8; ++i) {
-        char b[48];
-        std::snprintf(b, sizeof b, "%s%d:%d", i ? "," : "", top[i], (int) votes[(size_t) top[i]]);
-        top_s += b;
-    }
-    int nonres = 0;
-    for (int c : top) nonres += !(pager && pager->is_resident(c));
-    char resid[48] = "n/a";
-    if (pager) std::snprintf(resid, sizeof resid, "%d/%d", nonres, pool_chunks);
-    const auto ms = [&] { return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count(); };
-    std::fprintf(stderr, "[q4-recall] n_chunks=%d pool_chunks=%d top=[%s] nonresident_in_top=%s votes_total=%.0f ms=%.1f\n",
-                 n_chunks, pool_chunks, top_s.c_str(), resid, total, ms());
-    if (recall_mode_ < 2 || !pager) return;
-
-    // Mode 2: rank every chunk (resident or paged out) by votes. Chunks past the prompt (generated ones) outrank every
-    // prompt chunk so the decode's evictions take prompt chunks first. The hook stays for this request's decode.
-    keep.emplace(*pager);
-    pager->score_hook = [scores](int c) { return c < (int) scores.size() ? scores[(size_t) c] : 1e6f + (float) c; };
-    // ponytail: the newest chunks (the last turn) are protected by widening reselect's tail to the captured queries' span.
-    const int tail = std::min(4 + (picks.queries + chunk_tokens - 1) / chunk_tokens, pool_chunks / 2);
-    std::vector<uint8_t> was(n_chunks);
-    for (int c = 0; c < n_chunks; ++c) was[(size_t) c] = pager->is_resident(c);
-    const int events = pager->reselect(tail);
-    int page_ins = 0;
-    for (int c = 0; c < n_chunks; ++c) page_ins += !was[(size_t) c] && pager->is_resident(c);
-    std::fprintf(stderr, "[q4-recall] reselect tail=%d page_ins=%d page_events=%d ms=%.1f\n", tail, page_ins, events, ms());
+void Qwen4ExpBackend::run_indexer_recall(std::optional<ScopedScoreHook> & keep, int replay_from_pos,
+                                         std::vector<float> * out_scores) {
+    qwen4exp_run_indexer_recall(backend_, weights_, cache_, recall_mode_, keep, replay_from_pos, out_scores);
 }
 
 // A pool that holds the whole context pages nothing: such a context keeps one row per position (and QSA).
@@ -928,9 +890,10 @@ bool Qwen4ExpBackend::create_seq_caches() {
                                    mtp ? std::min(kQwen4ExpBatchedVerifyRows, cache_.mtp_draft + 1) - 1 : 1,
                                    &slot_states_, slot, remote_layers_,
                                    kvflash_pool_for(cfg_.device.max_ctx), take_kept_remote((size_t) slot),
-                                   0, kv_type_)) {
+                                   recall_mode_ > 0 && remote_layers_ == 0 ? recall_queries_ : 0, kv_type_)) {
             return false;
         }
+        cache.pool_qsa = pool_qsa_ && qwen4exp_pool_qsa_supported(backend_, weights_, cache);
         cache.split_owner = &cache_;
     }
     return true;
@@ -943,7 +906,8 @@ bool Qwen4ExpBackend::start_batch_engine() {
     for (Qwen4ExpCache & cache : seq_caches_) caches.push_back(&cache);
     batch_engine_ = std::make_unique<Qwen4ExpBatchEngine>(
         backend_, weights_, std::move(caches), cfg_.device.max_ctx, chunk_, snapshot_budget_,
-        cfg_.verify_width, &mtp_width_, &mtp_costs_, snap_backend_, prompt_lookup_on() ? &lookup_policy_ : nullptr);
+        cfg_.verify_width, &mtp_width_, &mtp_costs_, snap_backend_, prompt_lookup_on() ? &lookup_policy_ : nullptr,
+        Qwen4ExpRecallConfig{recall_mode_, recall_queries_, recall_tail_});
     // Its checkpoints are this backend's snapshots, which the disk session cache writes and reads.
     static_assert(Qwen4ExpBatchEngine::kPrefixCheckpoints == kMaxSlots, "one checkpoint per snapshot slot");
     batch_engine_->use_backend_snapshots(snapshots_.data(), displaced_.data());
@@ -1220,6 +1184,7 @@ GenerateResult Qwen4ExpBackend::run(const GenerateRequest & req, const DaemonIO 
     const bool recall = recall_on && q4_recall_pages((int) req.prompt.size(), pool_tokens);
     cache_.recall_q_n = 0;
     std::optional<ScopedScoreHook> recall_hook;
+    std::vector<float> recall_scores;
     // LUCE_Q4_RECALL_TAIL (mode 2, past the pool): prefill the prompt's last recall_tail_ tokens twice. The first pass
     // captures the queries recall ranks the chunks by; the state then rolls back to the tail's start, and the second
     // pass attends to the recalled chunks, which the decode keeps.
@@ -1293,14 +1258,14 @@ GenerateResult Qwen4ExpBackend::run(const GenerateRequest & req, const DaemonIO 
     bool replay = false;   // the second tail pass: prompt chunks attend the pool densely
     auto tail_rewind = [&]() {
         if (!tail_snap.buf) return false;
-        run_indexer_recall(recall_hook);
+        run_indexer_recall(recall_hook, tail_pos, &recall_scores);
         tail_log.recalled = recall_hook.has_value();
         if (!recall_hook) {   // the pool is as the first pass left it: the replay would reproduce that pass exactly
             tail_log.stage = Q4TailStage::NothingRecalled;
             drop_tail();
             return false;
         }
-        const bool ok = restore_qwen4exp_snapshot(backend_, tail_snap, cache_);
+        const bool ok = restore_qwen4exp_snapshot(backend_, tail_snap, cache_, nullptr, false, /*refill_pager=*/false);
         tail_log.stage = ok ? Q4TailStage::Rewound : Q4TailStage::RewindFailed;
         drop_tail();
         if (!ok) return false;
@@ -1394,7 +1359,9 @@ GenerateResult Qwen4ExpBackend::run(const GenerateRequest & req, const DaemonIO 
         return result;
     }
 
-    if (recall && !recall_hook && tail_log.stage != Q4TailStage::NothingRecalled) run_indexer_recall(recall_hook);
+    if (recall && !recall_hook && tail_log.stage != Q4TailStage::NothingRecalled) {
+        run_indexer_recall(recall_hook, -1, &recall_scores);
+    }
     tail_log.recalled = recall_hook.has_value();
 
     std::mt19937_64 rng(request_rng_seed(req.sampler));
@@ -1476,6 +1443,14 @@ GenerateResult Qwen4ExpBackend::run(const GenerateRequest & req, const DaemonIO 
     auto on_drafts = [&](std::vector<int32_t> & draft_tokens) {
         if (decode_check_) decode_check_(true, draft_tokens, mtp_pending.h);
     };
+    const bool mid_recall_on = recall_mode_ == 2 && cache_.kvflash && cache_.pool_qsa && cache_.recall_queries > 0;
+    const int prompt_chunks = cache_.kvflash
+        ? ((int) req.prompt.size() + cache_.kvflash->chunk_tokens() - 1) / cache_.kvflash->chunk_tokens() : 0;
+    const int mid_recall_stride = std::min(16, std::max(1, cache_.recall_queries - QWEN4EXP_MTP_MAX_VERIFY));
+    cache_.decode_recall_n = 0;
+    cache_.decode_recall_pos0 = pos;
+    int mid_probes = 0, mid_page_ins = 0;
+    double mid_recall_ms = 0.0;
     while (more) {
         const int max_k = spec ? std::min(req.n_gen - (int) result.tokens.size() - 1, cache_.max_ctx - pos - 1) : 0;
         Qwen4ExpMtpStep step;
@@ -1520,7 +1495,24 @@ GenerateResult Qwen4ExpBackend::run(const GenerateRequest & req, const DaemonIO 
             logits_.swap(logits);   // the last emitted row
         }
         pos += retained;
+        if (mid_recall_on) {
+            cache_.decode_recall_n += retained;
+            if (more && cache_.decode_recall_n >= mid_recall_stride) {
+                if (q4_recall_pages(pos, pool_tokens)) {
+                    if (!recall_hook) recall_hook.emplace(*cache_.kvflash);
+                    mid_page_ins += qwen4exp_mid_decode_recall(
+                        backend_, weights_, cache_, recall_scores, prompt_chunks, /*max_page_ins=*/8, &mid_recall_ms);
+                    ++mid_probes;
+                }
+                cache_.decode_recall_n = 0;
+                cache_.decode_recall_pos0 = pos;
+            }
+        }
         if (decode_check_) decode_check_(false, mtp_pending.tok, logits_);
+    }
+    if (mid_probes > 0) {
+        std::fprintf(stderr, "[q4-mid-recall] probes=%d page_ins=%d ms=%.1f\n",
+                     mid_probes, mid_page_ins, mid_recall_ms);
     }
     if (adaptive) mtp_costs_.store(mtp_width_, decode_ctx);
     if (cancelled) {
@@ -1607,7 +1599,7 @@ bool Qwen4ExpBackend::snapshot_save_replacing(int slot, int source) {
     for (int i = 0; i < kMaxSlots; ++i) {
         if (i == slot) continue;
         const auto & cand = snapshots_[i];
-        if (!cand.buf || cand.state_only || cand.rows_in_pager || cand.cur_pos <= 0 ||
+        if (!cand.buf || cand.state_only || cand.rows_in_pager || cand.kvflash_snap || cand.cur_pos <= 0 ||
             cand.cur_pos > cache_.cur_pos || cand.indexer_blocks > cache_.indexer_blocks) continue;
         if (cand.tokens.size() != (size_t) cand.cur_pos || cand.tokens.size() > tokens_.size()) continue;
         if (!std::equal(cand.tokens.begin(), cand.tokens.end(), tokens_.begin())) continue;
