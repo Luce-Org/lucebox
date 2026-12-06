@@ -325,6 +325,112 @@ bool run(ggml_backend_t be, const Qwen4ExpWeights & w, const Case & cs, bool cop
     return ok;
 }
 
+// Regression test for build_batched_decode_nodes -> build_linear_attn_slots with stacked Qwen4ExpSlotStates
+// (G.ids != nullptr) and fused p.ab (ssm_alpha_beta + ssm_gate_ba) across n >= 2 slots: p.ab yields strided
+// 2D alpha/beta views that must be made contiguous before ggml_reshape_4d in build_linear_attn_slots.
+bool test_batched_slot_states_ab(ggml_backend_t be, std::mt19937 & rng) {
+    Qwen4ExpWeights w;
+    w.gfx1151 = ggml_backend_cuda_qwen4exp_supported(be);
+    w.n_layer = 2;
+    w.n_embd = 64;
+    w.n_hc = 4;
+    w.n_vocab = 64;
+    w.ssm_d_state = 128;
+    w.ssm_n_group = 1;
+    w.ssm_d_inner = 512;
+    w.linear_value_heads = 4;
+    w.ssm_d_conv = 4;
+    w.n_expert = 2;
+    w.n_expert_used = 1;
+    w.n_ff_exp = 32;
+    w.compress_ratios = {0, 4};
+    constexpr int64_t hc_lr = 16, n_ff_shexp = 32;
+    w.layers.resize(2);
+    Qwen4ExpLayer & L = w.layers[0];
+    L.is_full_attention = false;
+
+    const int64_t H = w.n_embd, hc_dim = w.n_hc * H, conv_ch = 2 * w.ssm_n_group * w.ssm_d_state + w.ssm_d_inner;
+    const int64_t D = w.n_embd_head_k, idim = w.indexer_head_size;
+    ggml_context * ctx = ggml_init({64 * ggml_tensor_overhead(), nullptr, true});
+    auto t2 = [&](int64_t a, int64_t b, ggml_type tp = GGML_TYPE_F32) { return ggml_new_tensor_2d(ctx, tp, a, b); };
+    auto t3 = [&](int64_t a, int64_t b, int64_t c, ggml_type tp = GGML_TYPE_F32) {
+        return ggml_new_tensor_3d(ctx, tp, a, b, c);
+    };
+    auto t1 = [&](int64_t a) { return ggml_new_tensor_1d(ctx, GGML_TYPE_F32, a); };
+
+    w.output = t2(H, w.n_vocab);
+    w.output_hc_norm = t1(hc_dim);
+    w.output_hc_down = t2(hc_dim, hc_lr);
+    w.output_hc_up = t2(hc_lr, hc_dim);
+
+    L.hc_attn_norm = t1(hc_dim);
+    L.hc_attn_down = t2(hc_dim, hc_lr);
+    L.hc_attn_up = t2(hc_lr, hc_dim);
+    L.hc_attn_inject = t2(hc_dim, w.n_hc);
+    L.hc_ffn_norm = t1(hc_dim);
+    L.hc_ffn_down = t2(hc_dim, hc_lr);
+    L.hc_ffn_up = t2(hc_lr, hc_dim);
+    L.hc_ffn_inject = t2(hc_dim, w.n_hc);
+
+    L.attn_qkv = t2(H, conv_ch);
+    L.attn_gate = t2(H, w.ssm_d_inner);
+    L.ssm_alpha_beta = t2(H, 2 * w.linear_value_heads);
+    L.ssm_gate_ba = t1(2 * w.linear_value_heads);
+    L.ssm_alpha = t2(H, w.linear_value_heads);
+    L.ssm_beta = t2(H, w.linear_value_heads);
+    L.ssm_dt_bias = t1(w.linear_value_heads);
+    L.ssm_a = t1(w.linear_value_heads);
+    L.ssm_conv1d = t2(w.ssm_d_conv, conv_ch);
+    L.ssm_norm = t1(w.ssm_d_state);
+    L.ssm_out = t2(w.ssm_d_inner, H);
+
+    L.ffn_gate_inp = t2(H, w.n_expert);
+    L.ffn_gate_inp_shexp = t2(H, 1);
+    L.ffn_gate_exps = t3(H, w.n_ff_exp, w.n_expert);
+    L.ffn_up_exps = t3(H, w.n_ff_exp, w.n_expert);
+    L.ffn_down_exps = t3(w.n_ff_exp, H, w.n_expert);
+    L.ffn_gate_shexp = t2(H, n_ff_shexp);
+    L.ffn_up_shexp = t2(H, n_ff_shexp);
+    L.ffn_down_shexp = t2(n_ff_shexp, H);
+
+    Qwen4ExpLayer & F = w.layers[1];
+    F = L;
+    F.is_full_attention = true;
+    F.wq = t2(H, 2 * D * w.n_head);
+    F.wk = t2(H, D * w.n_head_kv);
+    F.wv = t2(H, D * w.n_head_kv);
+    F.wo = t2(D * w.n_head, H);
+    F.q_norm = t1(D);
+    F.k_norm = t1(D);
+    F.indexer_q_proj = t2(H, idim * w.indexer_n_head);
+    F.indexer_k_proj = t2(H, idim);
+    F.indexer_q_norm = t1(idim);
+    F.indexer_k_norm = t1(idim);
+
+    ggml_backend_buffer_t buf = ggml_backend_alloc_ctx_tensors(ctx, be);
+    CHECK(buf);
+    for (ggml_tensor * t = ggml_get_first_tensor(ctx); t; t = ggml_get_next_tensor(ctx, t)) {
+        fill(t, rng, 0.05f, 0.1f);
+    }
+
+    Qwen4ExpSlotStates slot_states;
+    CHECK(create_qwen4exp_slot_states(be, w, 4, slot_states));
+    Qwen4ExpCache cache;
+    CHECK(create_qwen4exp_cache(be, w, 128, cache, false, 1, &slot_states, 0));
+
+    bool ok = true;
+    for (int n_slots : {2, 4}) {
+        const Qwen4ExpGraphMemory mem = qwen4exp_batched_graph_memory(be, w, cache, n_slots, 0, false);
+        CHECK(mem.graph != SIZE_MAX);
+        std::printf("batched-slot-states-ab n_slots=%d graph=%zu OK\n", n_slots, mem.graph);
+    }
+    free_qwen4exp_cache(cache);
+    free_qwen4exp_slot_states(slot_states);
+    ggml_backend_buffer_free(buf);
+    ggml_free(ctx);
+    return ok;
+}
+
 }  // namespace
 
 int main() {
@@ -355,6 +461,8 @@ int main() {
                 ++cases;
             }
         }
+        ok &= test_batched_slot_states_ab(be, rng);
+        ++cases;
     }
     ggml_backend_free(be);
     std::printf("batched-verify-qsa: %d cases, %s\n", cases, ok ? "PASS" : "FAIL");

@@ -459,6 +459,58 @@ struct Qwen4ExpPrefixTest {
         std::puts("PASS Qwen4ExpBatchEngine arm_followup_capture validation + LookaheadJob cancellation/pruning");
     }
 
+    // Regression test for failed prefill with pending_capture at prompt_len:
+    // a failed prefill must clear pending_capture, emit PrefillOutput::Status::failed, and
+    // leave output.prefix_store.status == none (satisfying validate_step_result).
+    static void batch_engine_step_failure_clears_capture(ggml_backend_t backend) {
+        constexpr int ctx_len = 256;
+        Qwen4ExpCache c0;
+        c0.max_ctx = ctx_len;
+        c0.ctx = ggml_init({16 * ggml_tensor_overhead(), nullptr, true});
+        auto kv_t = [&]() { return ggml_new_tensor_3d(c0.ctx, GGML_TYPE_F16, 8, ctx_len, 2); };
+        c0.attn_k = {kv_t()};
+        c0.attn_v = {kv_t()};
+        c0.ssm_state = {ggml_new_tensor_3d(c0.ctx, GGML_TYPE_F32, 4, 4, 2)};
+        c0.conv_state = {ggml_new_tensor_2d(c0.ctx, GGML_TYPE_F32, 3, 16)};
+        c0.buf = ggml_backend_alloc_ctx_tensors(c0.ctx, backend);
+        CHECK(c0.buf);
+        ggml_backend_buffer_clear(c0.buf, 0);
+        c0.kv_dirty_rows = c0.indexer_dirty_blocks = 0;
+
+        Qwen4ExpWeights w;
+        w.n_vocab = 256;
+        w.ple_ngram_size = 1;
+        std::vector<Qwen4ExpSnapshot> snaps(Qwen4ExpBatchEngine::kPrefixCheckpoints);
+        std::vector<Qwen4ExpSnapshot> disp(Qwen4ExpBatchEngine::kPrefixCheckpoints);
+        Qwen4ExpBatchEngine engine(backend, w, {&c0}, ctx_len, /*prefill_granule=*/64, /*prefix_allowance=*/size_t(8) << 20);
+        engine.use_backend_snapshots(snaps.data(), disp.data());
+
+        std::vector<int32_t> prompt(64, 7);
+        PrefixStorePlan plan;
+        plan.capture = {1, {1, 64}};
+        const auto adm = engine.admit_with_prefix(20, prompt, SamplerCfg{}, plan);
+        CHECK(adm.status == BatchEngine::AdmitResult::Status::admitted && adm.slot == 0);
+        CHECK(adm.prefix_store.capture == plan.capture);
+
+        BatchEngine::StepPlan step_plan;
+        step_plan.prefills.push_back({0, 64});
+        CHECK(engine.reserve_decode(step_plan));
+        const auto res = engine.step(step_plan);
+        CHECK(res.ok());
+        CHECK(res.prefills.size() == 1);
+        CHECK(res.prefills[0].status == BatchEngine::PrefillOutput::Status::failed);
+        CHECK(res.prefills[0].prefix_store.status == PrefixStoreEvent::Status::none);
+        CHECK(validate_step_result(step_plan, res, engine.slot_count()).empty());
+        CHECK(!engine.slots_.slot(0).pending_capture.valid());
+        CHECK(!snaps[0].buf);
+
+        engine.retire(0);
+        for (auto & s : snaps) free_qwen4exp_snapshot(s);
+        for (auto & s : disp) free_qwen4exp_snapshot(s);
+        free_qwen4exp_cache(c0);
+        std::puts("PASS Qwen4ExpBatchEngine failed prefill clears pending_capture and satisfies validate_step_result");
+    }
+
     static void pager_budget() {
         constexpr int pool = 512;
         Qwen4ExpBackend b({});
@@ -1577,6 +1629,7 @@ int main(int argc, char ** argv) {
     kvflash_pager_restore_keeps_dirty_rows(backend);
     Qwen4ExpPrefixTest::seq_kvflash_host_cache(backend);
     Qwen4ExpPrefixTest::batch_engine_followup_and_lookahead(backend);
+    Qwen4ExpPrefixTest::batch_engine_step_failure_clears_capture(backend);
     ggml_backend_free(backend);
     // test_qwen4exp_prefix_cache MODEL [width] [chunk] [ctx] [expert_gpu] [placement.csv]
     if (argc > 1) model(argv[1], argc > 2 ? std::atoi(argv[2]) : 0,
