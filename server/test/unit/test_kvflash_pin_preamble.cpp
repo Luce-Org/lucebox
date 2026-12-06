@@ -56,12 +56,31 @@ TEST_CASE(KvflashPinPreambleFixture, preamble_end_system_with_tools_first) {
     CHECK(kvflash_preamble_end(ids, S, SYS) == 8);
 }
 TEST_CASE(KvflashPinPreambleFixture, preamble_end_no_system_is_zero) {
-    CHECK(kvflash_preamble_end({S, U, NL, 5, END, NL}, S, SYS) == 0);   // user first
+    CHECK(kvflash_preamble_end({S, U, NL, 5, END, NL}, S, SYS) == 0);   // user first (no user_role)
     CHECK(kvflash_preamble_end({}, S, SYS) == 0);                       // empty
     CHECK(kvflash_preamble_end({7, S, SYS, NL, 1, S, U}, S, SYS) == 0); // system not at the start
     CHECK(kvflash_preamble_end({S, SYS, NL, 7, END, NL}, S, SYS) == 0); // system only: no next turn
     CHECK(kvflash_preamble_end({S, SYS, NL, 7, S, U}, -1, SYS) == 0);   // unknown ids
     CHECK(kvflash_preamble_end({S, SYS, NL, 7, S, U}, S, -1) == 0);
+}
+TEST_CASE(KvflashPinPreambleFixture, preamble_end_user_first_fallback) {
+    // User-first multi-turn prompt (e.g. Terminus-2): pin USER[0] only, not later turns.
+    const std::vector<int32_t> multi = {S, U, NL, 5, 6, END, NL, S, 105, NL, 9, END, NL, S, U, NL, 11};
+    CHECK(kvflash_preamble_end(multi, S, SYS, U) == 7);
+    // Single-turn user-only prompt with no trailing turn marker pins the opening user block.
+    const std::vector<int32_t> single = {S, U, NL, 5, 6, END, NL};
+    CHECK(kvflash_preamble_end(single, S, SYS, U) == 7);
+    // Synthesized tiny system block (e.g. Qwen3.8 reasoning_effort) + opening USER[0]:
+    // when user_role is supplied, pins system + USER[0] up to the first assistant turn
+    // (stopping before turn 2), bounded downstream by preamble_reserve_tokens.
+    const std::vector<int32_t> sys_plus_u0 = {
+        S, SYS, NL, 7, 8, END, NL, S, U, NL, 5, 6, END, NL, S, 105, NL, 9, END, NL, S, U, NL, 11};
+    CHECK(kvflash_preamble_end(sys_plus_u0, S, SYS) == 7);       // legacy system-only
+    CHECK(kvflash_preamble_end(sys_plus_u0, S, SYS, U) == 14);   // system + USER[0]
+    // System-only with no next turn remains 0 even when user_role is supplied.
+    CHECK(kvflash_preamble_end({S, SYS, NL, 7, END, NL}, S, SYS, U) == 0);
+    // Reserve cap still bounds a long opening user prompt.
+    CHECK(kvflash_preamble_pin_rows(kvflash_preamble_end(multi, S, SYS, U), 4) == 4);
 }
 
 // ---- reserve sizing -----------------------------------------------------------

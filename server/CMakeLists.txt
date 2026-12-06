@@ -682,6 +682,7 @@ add_library(luce_common STATIC
     src/common/concurrency/paged_kv_pool.cpp
     src/common/concurrency/seq_slot_manager.cpp
     src/common/concurrency/paged_kv_offload.cpp
+    src/common/concurrency/kv_slot_residency.cpp
     src/common/layer_split_backend.cpp
     src/common/layer_split_runtime.cpp
     src/qwen35/graph_builders.cpp
@@ -2749,6 +2750,7 @@ if(LUCE_TESTS)
             test/unit/test_model_routing.cpp
             test/unit/test_luce_engine.cpp
             test/unit/test_paged_kv_offload.cpp
+            test/unit/test_kv_slot_residency.cpp
             test/unit/test_anchor_params.cpp
             test/unit/test_derived_scalars.cpp
             test/unit/test_adaptive_spec_width.cpp
@@ -2799,17 +2801,13 @@ if(LUCE_TESTS)
             test/unit/test_pooled_snapshot_blob.cpp
             test/unit/test_kvflash_placement.cpp
             test/unit/test_kvflash_pool_sizing.cpp
-            test/unit/test_kvflash_qk.cpp
             test/unit/test_kvflash_pflash_map.cpp
-            test/unit/test_kvflash_exact_mass.cpp
             test/unit/test_kvflash_fused_mass.cpp
-            test/unit/test_kvflash_gpu_mass.cpp
-            test/unit/test_kvflash_uq.cpp
             test/unit/test_kvflash_pager_recall.cpp
             test/unit/test_kvflash_pager_reselect_fence.cpp
             test/unit/test_kvflash_pager_clean_evict.cpp
             test/unit/test_kvflash_prefill_reselect.cpp
-            test/unit/test_kvflash_m4_reuse.cpp
+            test/unit/test_kvflash_think_rewind.cpp
             test/unit/test_kvflash_pin_preamble.cpp
             test/unit/test_qwen35moe_routing_stats.cpp
             test/unit/test_qwen35moe_expert_placement.cpp

@@ -31,6 +31,7 @@ struct DraftResidencyContext {
     DraftResidencyUse use = DraftResidencyUse::PFlashCompress;
     bool low_vram_hint = false;
     bool has_decode_draft = false;
+    bool off_target_gpu = false;
 };
 
 inline const char * draft_residency_policy_name(DraftResidencyPolicy policy) {
@@ -71,8 +72,13 @@ inline DraftResidencyAction resolve_draft_residency_action(
 
     switch (ctx.use) {
     case DraftResidencyUse::PFlashCompress:
-        // Auto releases the pflash drafter after scoring: resident drafter starves target prefill on 24GB cards; lazy reload costs ~2s.
-        return DraftResidencyAction::ReleaseAfterUse;
+        // Auto keeps an off-target drafter (e.g. hip:1) loaded across prompts:
+        // it uses zero target VRAM, avoids per-prompt reload + session offload
+        // thrash, and is shared with KVFlash Mode 5. A colocated drafter still
+        // releases after scoring so it does not starve target prefill on 24GB cards.
+        return ctx.off_target_gpu
+            ? DraftResidencyAction::KeepLoaded
+            : DraftResidencyAction::ReleaseAfterUse;
     case DraftResidencyUse::DFlashDecode:
         // DFlash draft is latency-sensitive; keep it resident unless the
         // operator explicitly opted into the low-VRAM/request-scoped path.

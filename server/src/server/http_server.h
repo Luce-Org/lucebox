@@ -107,7 +107,17 @@ HeartbeatSendResult try_send_sse_heartbeat(SocketHandle fd, size_t & offset);
 }
 
 // ─── Server configuration ───────────────────────────────────────────────
+// Deadlines for reading one HTTP request (milliseconds). Fields exist so a
+// test can run them in under a second; the defaults are the production values.
+struct HttpReadLimits {
+    int first_byte_ms = 60000;     // connect -> first request byte (idle connections)
+    int header_ms     = 60000;     // first byte -> complete headers
+    int body_idle_ms  = 60000;     // no body bytes for this long
+    int body_total_ms = 600000;    // headers complete -> full body
+};
+
 struct ServerConfig {
+    HttpReadLimits http_read;
     std::string host        = "0.0.0.0";
     int         port        = 8080;
     int         max_tokens  = 4096;     // default max output tokens (legacy alias for default_max_tokens)
@@ -239,9 +249,12 @@ struct ServerConfig {
     // /props introspection inputs — captured at startup by server_main so
     // the /props handler doesn't need to crack open BackendArgs or env.
     // /props.kvflash: set by server_main from --kvflash; recall is on when the mode is not empty.
-    bool        kvflash_enabled     = false;
-    int         kvflash_pool_tokens = 0;       // 0 = off or "auto" (sized by the backend)
-    std::string kvflash_recall_mode;           // launch_profiles.h kvflash_recall_mode
+    bool        kvflash_enabled         = false;
+    int         kvflash_pool_tokens     = 0;       // 0 = off or "auto" (sized by the backend)
+    int         kvflash_per_slot_tokens = 0;       // resolved per-slot resident budget
+    int         kvflash_think_rewind    = 0;       // Snapshot TF-Rewind preamble tokens (0 = off)
+    int         kvflash_scorer_gpu      = -1;      // GPU running Mode 5 drafter scorer (-1 = none/target)
+    std::string kvflash_recall_mode;               // launch_profiles.h kvflash_recall_mode
     std::string arch;                  // detected model arch (qwen35/36, laguna, gemma4, ...)
     std::string model_path;            // bargs.model_path
     std::string draft_path;            // bargs.draft_path (empty if no draft)
@@ -291,6 +304,7 @@ struct ServerConfig {
     float       pflash_keep_ratio = 0.05f;  // fraction of tokens to keep
     std::string pflash_drafter_path;        // path to drafter GGUF (Qwen3.5-0.8B)
     int         pflash_drafter_gpu = 0;     // backend-local GPU for PFlash drafter
+    bool        pflash_drafter_off_target = false; // drafter lives on a GPU distinct from target
     bool        pflash_remote_drafter = false; // use IPC drafter for mixed backends
     RemoteDraftConfig pflash_remote;        // IPC binary/work-dir for remote PFlash drafter
     bool        pflash_skip_park = false;   // skip park/unpark for >=32GB GPUs
@@ -867,6 +881,14 @@ private:
         std::string pflash_failure_detail;
     };
 
+    // HTTP Unified PFlash v3 cooperates with concurrent KVFlash Mode 5:
+    // PFlash v3 scores and compresses localized prompts once on the drafter
+    // (preserving dropped spans in ViewStore for Turn-2+ recall) while
+    // Qwen35SeqEngine skips Mode 5's duplicate drafter pass on rewritten
+    // prompts and manages the KVFlash VRAM pool via GPU-K2 TF-Rewind.
+    bool http_pflash_active() const {
+        return config_.pflash && drafter_tokenizer_ != nullptr;
+    }
     // Prompt preparation keeps PFlash out of the decode path.
     PreparedPrompt prepare_prompt(const ParsedRequest & req);
     // Concurrent dense Qwen3.5 serving compresses on the scheduler's PFlash
@@ -874,8 +896,7 @@ private:
     // their paths.
     bool pflash_concurrent_serving() {
         return backend_.seq_engine() != nullptr && config_.arch == "qwen35" &&
-               config_.pflash &&
-               drafter_tokenizer_ != nullptr;
+               http_pflash_active();
     }
     std::string apply_pflash_compression(const ParsedRequest & req,
                                          PreparedPrompt & prepared);
@@ -992,6 +1013,21 @@ private:
 
     // Non-blocking dequeue used for admission polling between decode steps.
     ServerJob * try_dequeue();
+    // Bounded prefix-aware dequeue: scans up to `max_scan` queued jobs when at
+    // least two jobs wait and the head has been skipped fewer than `max_skips`
+    // times, promoting a later job whose warm-prefix score beats the head by at
+    // least `min_gain` tokens. Falls back to strict FIFO otherwise.
+    ServerJob * try_dequeue_prefix_aware(
+        const std::function<int(const ServerJob *)> & score_fn,
+        int max_scan, uint32_t max_skips, int min_gain);
+    // Bounded backfill dequeue: returns the first queued non-image job within
+    // `max_scan` whose prompt is at most `max_prompt_tokens` long and that did
+    // not come back busy in deferred wait `wait`, or null.
+    ServerJob * try_dequeue_shorter_than(size_t max_prompt_tokens, int max_scan,
+                                         uint64_t wait);
+    // Return a job to the front of the queue (used when a backfilled job
+    // turns out busy).
+    void requeue_front(ServerJob * job);
     // The head of the queue whatever residency says. Only for the shutdown
     // drain, which answers the job without running it.
     ServerJob * take_queued_job();
@@ -1029,7 +1065,8 @@ private:
         std::string body;
         std::string user_agent;
     };
-    bool read_http_request(SocketHandle fd, HttpRequest & out);
+    int read_http_request(SocketHandle fd, HttpRequest & out);
+    void send_busy_503(SocketHandle fd);
 
     // Route request to appropriate parser.
     bool route_request(SocketHandle fd, const HttpRequest & hr);
@@ -1080,6 +1117,7 @@ private:
     bool send_error(SocketHandle fd, int status, const std::string & message);
     // --queue-limit reached: 503 with Retry-After, in the request's API shape.
     void send_queue_full(SocketHandle fd, const ParsedRequest & req);
+    std::string format_sse_headers() const;
     bool send_sse_headers(ServerJob * job);
 
     // Send raw bytes with stall detection.
@@ -1150,6 +1188,9 @@ private:
     // SSE client connections for /status/events push.
     std::mutex             sse_mu_;
     std::vector<SocketHandle> sse_fds_;
+    size_t                 sse_pending_ = 0;   // reserved slots, under sse_mu_
+    std::mutex             sse_send_mu_;   // serializes fan-out/heartbeat/shutdown (see sse_fanout)
+    void sse_fanout(const std::string & event);
 
     // Broadcast current status to all SSE clients. Removes dead fds.
     void broadcast_status();
@@ -1159,6 +1200,7 @@ private:
 
     // Send SSE heartbeat comment to prune disconnected clients.
     void sse_heartbeat();
+    void sse_drop_closed_at_cap();
 
     // Resolve and cache path to share/status.html.
     std::string status_html_path_;
@@ -1299,13 +1341,14 @@ struct ServerJob {
     // The learned shared-prefix cut, found at the first admission attempt
     // (before the request's own region joins the ring); -1 until then.
     int           shared_prefix_cut = -1;
-    // First concurrent-scheduler attempt; retained across busy deferrals so
-    // server-side prefill/elapsed telemetry does not erase queueing delay.
-    std::chrono::steady_clock::time_point parallel_started_at{};
+    // When enqueue() took the request: its queue wait and its elapsed time count from here.
+    std::chrono::steady_clock::time_point arrived_at{};
     // Concurrent PFlash (scheduler.cpp): the job came back from the
     // compression thread. When it was compressed, req.prompt_tokens holds the
     // served prompt and req.client_prompt_tokens the client prompt's size.
     bool          pflash_prepared = false;
+    uint32_t      queue_skips = 0;  // prefix-aware reorder skips (anti-starvation)
+    uint64_t      backfill_busy_wait = 0;  // deferred wait it backfilled busy in
     nlohmann::json pflash_stats;          // usage.timings.pflash
     int           pflash_error_status = 0; // prompt preparation failed
     std::string   pflash_error;

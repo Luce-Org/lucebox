@@ -71,6 +71,10 @@ struct PrefillCandidate {
 struct PrefillSlice {
     int slot = -1;
     int max_tokens = 0;
+    // Maximum generated tokens the engine may buffer/commit internally (e.g.
+    // TF-Rewind preamble) before handing back to the scheduler without risking
+    // a ThinkingBudget substitution or grammar divergence. -1 = unbounded.
+    int max_tr_gen_tokens = -1;
 };
 
 struct StepPlanLimits {
@@ -232,8 +236,9 @@ public:
     virtual AdmitResult admit_images(uint64_t request_id,
                                      const std::vector<int32_t> & prompt,
                                      const SamplerCfg & sampler,
-                                     const ImagePromptHandle & images) {
-        (void) request_id; (void) prompt; (void) sampler; (void) images;
+                                     const ImagePromptHandle & images,
+                                     const PrefixStorePlan * prefix = nullptr) {
+        (void) request_id; (void) prompt; (void) sampler; (void) images; (void) prefix;
         AdmitResult result;
         result.status = AdmitResult::Status::failed;
         result.error = "this engine does not serve image requests";
@@ -250,6 +255,10 @@ public:
     // Conservative resident-byte estimate for one checkpoint. Returning zero
     // means the engine cannot safely participate in a configured byte budget.
     virtual size_t estimate_prefix_store_bytes(int) const { return 0; }
+    // False when a resident checkpoint cannot be restored by this engine right
+    // now (e.g. a dense over-pool snapshot under KVFlash without a chunk
+    // archive), so KvCache::plan falls back to the next deepest usable hit.
+    virtual bool prefix_checkpoint_restorable(PrefixStoreRef) const { return true; }
     virtual AdmitResult admit_with_prefix(
             uint64_t request_id,
             const std::vector<int32_t> & prompt,
@@ -260,6 +269,11 @@ public:
 
     // Release engine-owned payload without touching server policy metadata.
     virtual void discard_prefix_store(PrefixStoreRef) {}
+    virtual bool arm_followup_capture(int /*slot*/, PrefixCaptureTicket /*ticket*/, int /*restored_tokens*/) { return false; }
+    // Post-decode prefix capture: read the exact committed token history currently
+    // held in `slot`'s live KV/recurrent state, and snapshot it before retire().
+    virtual bool slot_committed_history(int /*slot*/, std::vector<int32_t> & /*out*/) const { return false; }
+    virtual PrefixStoreEvent capture_slot_prefix(int /*slot*/, PrefixCaptureTicket /*ticket*/) { return {}; }
     // State-only checkpoints. A checkpoint that a deeper one extends repeats
     // its attention rows: drop_prefix_kv() frees them and keeps what the
     // position alone determines, and a restore of it names the deeper
@@ -314,6 +328,10 @@ public:
         // Capture failure does not fail generation: the scheduler invalidates
         // the reserved cache entry and continues the request cold.
         PrefixStoreEvent prefix_store;
+        // Any durable preamble tokens already committed to the KV cache
+        // (e.g. KVFlash Mode 5 Think-then-Rewind-to-R) preceding `token`.
+        // Kept at the end so existing aggregate initializers stay valid.
+        std::vector<int32_t> committed_tokens;
     };
 
     // One scheduler iteration owns both kinds of logical work. `decode` must
@@ -333,8 +351,13 @@ public:
         // no usable row output. Validation
         // failures occur before mutation; a device/build/compute failure may
         // leave backend state partially advanced, so the caller must retire
-        // every live sequence before invoking step() again.
+        // every live sequence before invoking step() again — unless
+        // `state_clean` is true, meaning the engine guarantees no live slot's
+        // device or host state was mutated (e.g. pre-compute staging/graph
+        // allocation failure cleanly rolled back), allowing the scheduler to
+        // shed prefills and retry decode-only.
         std::string error;
+        bool state_clean = false;
 
         bool ok() const { return error.empty(); }
     };
@@ -366,6 +389,18 @@ public:
         size_t bytes = 0;        // checkpoint payload bytes (0 when recompute)
     };
     virtual KvOffloadState kv_offload_state(int) const { return {}; }
+
+    // Physical KV pool footprint for offload victim ranking: `total_tokens`
+    // counts all blocks held by the slot (including shared prefix blocks);
+    // `reclaimable_tokens` counts only exclusive blocks immediately returned
+    // to the free list if this slot is suspended or evicted. Negative values
+    // mean the engine does not report per-slot block sharing (fall back to
+    // admission order).
+    struct KvOffloadFootprint {
+        int64_t total_tokens = -1;
+        int64_t reclaimable_tokens = -1;
+    };
+    virtual KvOffloadFootprint kv_offload_footprint(int) const { return {}; }
 
     // Suspend in place: retain the slot, sampler, recurrent/draft state and
     // request identity, but save paged KV to bounded host RAM and release its
@@ -503,13 +538,17 @@ inline std::string validate_step_result(
             output.status != PrefillStatus::failed)
             return "prefill output has an unknown status";
         if (output.status == PrefillStatus::advanced &&
-            (output.token >= 0 || !output.error.empty()))
+            (output.token >= 0 || !output.committed_tokens.empty() || !output.error.empty()))
             return "advanced prefill carries completion payload";
         if (output.status == PrefillStatus::completed &&
             (output.token < 0 || !output.error.empty()))
             return "completed prefill has invalid payload";
+        if (output.status == PrefillStatus::completed &&
+            std::any_of(output.committed_tokens.begin(), output.committed_tokens.end(),
+                        [](int32_t token) { return token < 0; }))
+            return "completed prefill burst contains an invalid token";
         if (output.status == PrefillStatus::failed &&
-            (output.token >= 0 || output.error.empty()))
+            (output.token >= 0 || !output.committed_tokens.empty() || output.error.empty()))
             return "failed prefill has invalid payload";
         const PrefixStoreEvent & store = output.prefix_store;
         if (store.status == PrefixStoreEvent::Status::none) {

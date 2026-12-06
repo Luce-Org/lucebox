@@ -150,6 +150,9 @@ struct KvPlanQuery {
     // Optional precomputed chat boundaries for `*prompt` (avoids rescanning
     // the prompt in lookup_candidate and reserve_inline_snap).
     const std::vector<int> * precomputed_boundaries = nullptr;
+    // Optional inclusive upper bound on prefix lookup/capture cuts (e.g. first
+    // image span start for vision text-head caching). -1 = uncapped.
+    int max_prefix_tokens = -1;
 };
 
 class KvCache {
@@ -200,6 +203,9 @@ public:
     // RAM slots are on, and it has no images (tokens alone do not identify
     // an image).
     bool plans(bool images) const;
+    // Whether a vision request can safely reuse/capture its pure-text head
+    // strictly before `first_image_begin` (RAM-only, no pixel aliasing).
+    bool plans_text_head(int first_image_begin) const;
     enum class PlanStatus { ready, loading };
     // match and admit for the engine: the deepest RAM entry, a deeper disk
     // state (read off this thread: loading until it is in, then adopted
@@ -223,12 +229,27 @@ public:
     // the entries it supersedes are dropped.
     void captured(PrefixCaptureTxn & capture, const PrefixStoreEvent & event,
                   const std::vector<int32_t> & prompt, DiskPrefixCacheMode mode,
-                  const std::function<std::string()> & aux);
+                  const std::function<std::string()> & aux,
+                  bool trim = true);
+    PrefixCaptureTxn plan_followup_capture(const std::vector<int32_t> & prompt,
+                                           int committed_tokens, int committed_slot);
+    // Post-decode capture at retire: snapshot committed prompt+generated tokens
+    // while keeping `keep_slot` (the prompt checkpoint) as fallback if the next
+    // request strips <think> or diverges inside the generated turn.
+    PrefixCaptureTxn plan_post_decode_capture(const std::vector<int32_t> & full_tokens,
+                                              int prompt_len, int keep_slot);
     // The disk read in flight: dropped (its owner left, or another request
     // got the head of the line), reaped once done, joined at shutdown.
     void drop_read(const void * owner = nullptr);
     void reap_reads();
     void join_reads();
+    // True when `owner`'s in-flight disk read has finished and is ready to
+    // adopt into staging on the next plan() call.
+    bool read_done(const void * owner) const {
+        return read_ && read_->owner == owner &&
+               read_->result->done.load(std::memory_order_acquire);
+    }
+    bool has_active_read() const { return read_.has_value(); }
     // Dropped reads still running: an idle scheduler polls to reap them.
     bool reads_to_reap() const { return !finished_reads_.empty(); }
     ~KvCache() { join_reads(); }
