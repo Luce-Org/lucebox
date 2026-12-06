@@ -8,6 +8,10 @@
 using namespace luce::common;
 int main() {
     // 2 layers x 2 queries x budget 3, 4 blocks per chunk, 3 chunks (blocks 0..11).
+    // Per-query max across queries of per-query layer sums:
+    //   q0: L0={0,0,1} + L1={1,1,1} -> chunk 0: 2, chunk 1: 4, chunk 2: 0
+    //   q1: L0={1,1,2} + L1={0,2,2} -> chunk 0: 1, chunk 1: 2, chunk 2: 3
+    //   max_q                       -> chunk 0: 2, chunk 1: 4, chunk 2: 3
     const std::vector<int32_t> ids = {
         0, 1, 5,    // L0 q0: chunk 0, 0, 1
         5, 6, 11,   // L0 q1: chunk 1, 1, 2
@@ -16,9 +20,7 @@ int main() {
     };
     auto v = q4_recall_chunk_votes(ids, 2, 2, 3, 4, 3);
     assert(v.size() == 3);
-    assert(v[0] == 3.f && v[1] == 6.f && v[2] == 3.f);
-    float total = 0; for (float x : v) total += x;
-    assert(total == 12.f);  // every id lands in exactly one chunk
+    assert(v[0] == 2.f && v[1] == 4.f && v[2] == 3.f);
 
     // Out-of-range ids (negative, past the last chunk) are dropped.
     auto o = q4_recall_chunk_votes({-1, 12, 99, 3}, 1, 1, 4, 4, 3);
@@ -27,8 +29,32 @@ int main() {
     // Per-query visibility: query 0 sees blocks < 2, query 1 sees blocks < 12; invisible picks (top-k padding) drop.
     const std::vector<int> visible = {2, 12};
     auto m = q4_recall_chunk_votes(ids, 2, 2, 3, 4, 3, &visible);
-    // L0 q0 keeps 0,1 (chunk 0); L1 q0 keeps none (ids 4 >= 2); q1 rows keep all.
-    assert(m[0] == 2.f + 1.f && m[1] == 2.f && m[2] == 3.f);
+    // q0: L0 keeps 0,1 (chunk 0: 2), L1 drops all 4 >= 2. q1 keeps all (0:1, 1:2, 2:3). max_q -> {2, 2, 3}.
+    assert(m[0] == 2.f && m[1] == 2.f && m[2] == 3.f);
+
+    // Multi-needle resistance to distractor drowning: 192 boilerplate queries each hit chunk 0 once (1 hit/query),
+    // while 8 distinct needle queries each hit their own needle chunk (10..17) 4 times across 2 layers.
+    // Under per-query max, every needle chunk scores 4 > 1 and clears the top-8 cut ahead of the distractor.
+    {
+        const int n_layers = 2, n_q = 200, budget = 2, bpc = 4, n_chunks = 20;
+        std::vector<int32_t> mn((size_t)n_layers * n_q * budget, -1);
+        for (int q = 0; q < 192; ++q) {
+            mn[((size_t)0 * n_q + q) * budget + 0] = 0;          // L0 hits distractor chunk 0 once
+        }
+        for (int k = 0; k < 8; ++k) {
+            const int q = 192 + k;
+            const int base = (10 + k) * bpc;
+            for (int l = 0; l < n_layers; ++l) {
+                mn[((size_t)l * n_q + q) * budget + 0] = base;
+                mn[((size_t)l * n_q + q) * budget + 1] = base + 1;
+            }
+        }
+        auto mv = q4_recall_chunk_votes(mn, n_layers, n_q, budget, bpc, n_chunks);
+        assert(mv[0] == 1.f);
+        for (int k = 0; k < 8; ++k) assert(mv[(size_t)(10 + k)] == 4.f);
+        auto top8 = q4_recall_top(q4_recall_chunk_scores(mv), 8);
+        for (int c : top8) assert(c >= 10 && c < 18);
+    }
 
     // Scores: integer votes, ties broken to the newer chunk, never overturning a vote difference.
     auto s = q4_recall_chunk_scores({3.f, 3.f, 0.f, 0.f, 4.f});
@@ -73,8 +99,9 @@ int main() {
     assert((q4_prefill_cuts({500, 900}, 400, 994, 936, 600) == std::vector<int>{500, 600, 900, 936, 994}));
     assert((q4_prefill_cuts({500, 900}, 600, 994, -1, -1) == std::vector<int>{500, 900, 994}));
     assert((q4_prefill_cuts({}, 950, -1, 936, 600) == std::vector<int>{}));   // cuts at or before pos add nothing
-    // Recall storage per full-attention layer: 640 B per position at the 4-token block (512 raw + 128 pooled), plus one block.
+    // Recall storage per full-attention layer: 640 B/pos F32 raw (384 B/pos F16 raw under KVFlash), plus one pooled block.
     assert(q4_recall_layer_bytes(131072, 128, 4) == 640LL * 131072 + 512);
+    assert(q4_recall_layer_bytes(131072, 128, 4, true) == 384LL * 131072 + 512);
     assert(q4_recall_layer_bytes(131072, 128, 0) == 0 && q4_recall_layer_bytes(131072, 0, 4) == 0);   // no indexer
     // The [q4-tail] line names what ran: a planned two-pass run reports how far it got, every other path is itself.
     using S = Q4TailStage;
@@ -101,9 +128,9 @@ int main() {
     assert(st.mode == 1 && st.why == nullptr);
     st = q4_recall_settle(0, 3, false);                         // off stays off, silently
     assert(st.mode == 0 && st.why == nullptr);
-    // Recall pins an adaptive MTP verify width (0) to 5; an explicit width and the other modes keep theirs.
-    assert(q4_recall_verify_width(2, 0) == 5);
-    assert(q4_recall_verify_width(2, 3) == 3 && q4_recall_verify_width(2, 1) == 1);
+    // Recall pins an adaptive MTP verify width (0) to 3; an explicit width and the other modes keep theirs.
+    assert(q4_recall_verify_width(2, 0) == 3);
+    assert(q4_recall_verify_width(2, 5) == 5 && q4_recall_verify_width(2, 1) == 1);
     assert(q4_recall_verify_width(1, 0) == 0 && q4_recall_verify_width(0, 0) == 0);
     // Pool QSA inputs: chunk 8 tokens (2 blocks), 4 chunks, 7 visible-block columns, 2 rows. Chunks 0 and 2 resident
     // (arena blocks 3 and 0), 1 and 3 not; chunk 3's second block lies past the columns.
@@ -142,6 +169,37 @@ int main() {
     // Empty inputs.
     assert(q4_recall_chunk_votes({}, 0, 0, 0, 4, 0).empty());
     assert(q4_recall_chunk_votes({}, 1, 1, 1, 0, 3) == std::vector<float>(3, 0.f));  // bad blocks_per_chunk: no votes
+
+    // Bounded mid-decode QSA page-in selection: decay, min_votes floor, evictable-cutoff, max_page_ins, and generated
+    // chunk protection.
+    {
+        // Chunks 0..7 are prompt (0 = sink), chunks 8..9 are generated.
+        // Resident: 0 (sink), 1 (score 10), 2 (score 5), 3 (score 3), 8, 9.
+        // Non-resident: 4 (fresh 12), 5 (fresh 6), 6 (fresh 6), 7 (fresh 3 < min_votes=4).
+        std::vector<float> live = {20.f, 10.f, 5.f, 3.f, 0.f, 0.f, 0.f, 0.f};
+        std::vector<float> fresh = {0.f, 0.f, 0.f, 0.f, 12.f, 6.f, 6.f, 3.f, 1.f, 2.f};
+        auto res = [](int c) { return c <= 3 || c >= 8; };
+        auto ev = [](int c) { return c >= 1 && c <= 3; };
+        // After 0.9 decay: resident evictables have scores {2.7, 4.5, 9.0}.
+        // Candidates >= min_votes (4.0): 4 (12), 6 (6, newer tie-break), 5 (6).
+        // Pairwise: 12 > 2.7 (pick 4), 6 > 4.5 (pick 6), 6 < 9.0 (stop — 5 does not beat 9.0).
+        auto picks = q4_mid_decode_picks(live, fresh, /*prompt_chunks=*/8, /*sink_chunks=*/1,
+                                         /*max_page_ins=*/8, /*decay=*/0.9f, /*min_votes=*/4.f, res, ev);
+        assert((picks == std::vector<int>{4, 6}));
+        assert(std::fabs(live[1] - 9.0f) < 1e-4f);
+        assert(std::fabs(live[4] - 12.0f) < 1e-4f);
+        assert(live[8] >= 1e6f && live[9] >= 1e6f);   // generated chunks stay protected
+
+        // max_page_ins cap limits the batch even when more candidates beat evictable victims.
+        std::vector<float> live2 = {20.f, 1.f, 1.f, 1.f, 0.f, 0.f, 0.f, 0.f};
+        auto capped = q4_mid_decode_picks(live2, fresh, 8, 1, /*max_page_ins=*/2, 0.9f, 4.f, res, ev);
+        assert((capped == std::vector<int>{4, 6}));
+
+        // No evictable victims (all resident prompt chunks pinned) -> returns empty.
+        std::vector<float> live3 = {20.f, 1.f, 1.f, 1.f, 0.f, 0.f, 0.f, 0.f};
+        auto none = q4_mid_decode_picks(live3, fresh, 8, 1, 8, 0.9f, 4.f, res, [](int) { return false; });
+        assert(none.empty());
+    }
     std::printf("test_qwen4exp_recall OK\n");
     return 0;
 }
