@@ -197,7 +197,7 @@ The HTTP test checks eight responses (four near 2K and four near 16K) against
 solo requests, including planted-fact recall, and reports aggregate prefill
 and decode rates from `usage.timings`. GPU probes:
 `smoke_qwen4exp_batched MODEL.gguf 2050 3072 1` and
-`test_qwen4exp_seq_engine MODEL.gguf 32768` check logits, cache/indexer state,
+`test_qwen4exp_batch_engine MODEL.gguf 32768` check logits, cache/indexer state,
 contract/soak, the QSA boundary, and distinct concurrent token streams.
 
 ## Layout

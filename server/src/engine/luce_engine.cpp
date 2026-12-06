@@ -33,8 +33,8 @@ bool LuceEngine::start_serving(ServingLoops loops, bool allow_concurrent) {
         return false;
     }
 
-    common::SeqEngine *seq_engine =
-        allow_concurrent ? backend_->seq_engine() : nullptr;
+    common::BatchEngine *seq_engine =
+        allow_concurrent ? backend_->batch_engine() : nullptr;
     request_stop_ = std::move(loops.request_stop);
 
     try {

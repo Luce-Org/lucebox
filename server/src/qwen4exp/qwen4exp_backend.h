@@ -14,7 +14,7 @@
 #include "qwen4exp_cache.h"
 #include "qwen4exp_mtp.h"
 #include "qwen4exp_recall.h"
-#include "qwen4exp_seq_engine.h"
+#include "qwen4exp_batch_engine.h"
 
 #include "ggml.h"
 #include "ggml-backend.h"
@@ -112,7 +112,7 @@ public:
     bool pflash_gives_candidate_scores() const override { return true; }
 
     void shutdown() override;
-    SeqEngine * seq_engine() override { return seq_engine_.get(); }
+    BatchEngine * batch_engine() override { return batch_engine_.get(); }
 
 private:
     friend struct Qwen4ExpPrefixTest;
@@ -133,7 +133,7 @@ private:
     int kvflash_pool_for(int ctx) const;
     int plan_chunk(Qwen4ExpChunkPlan * plan = nullptr);
     int remote_layers_for(const Qwen4ExpChunkPlan & plan, size_t missing) const;
-    bool start_seq_engine(); // no-op at --max-concurrency 1
+    bool start_batch_engine(); // no-op at --max-concurrency 1
     bool create_seq_caches();
     // Residency: what the model holds on its GPUs. `experts` is the split mode's release of the target device only,
     // which keeps the routed expert stacks on the expert device.
@@ -188,7 +188,7 @@ private:
     Qwen4ExpSlotStates    slot_states_;   // --max-concurrency > 1: every slot's recurrent state
     int                   chunk_   = 0;
     std::vector<Qwen4ExpCache> seq_caches_;
-    std::unique_ptr<Qwen4ExpSeqEngine> seq_engine_;
+    std::unique_ptr<Qwen4ExpBatchEngine> batch_engine_;
     bool                  parked_  = false;
     DrafterContext        drafter_ctx_;          // PFlash drafter, loaded at the first compress
     bool                  drafter_loaded_ = false;

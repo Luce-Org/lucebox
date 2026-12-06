@@ -3250,7 +3250,7 @@ bool DeepSeek4Backend::init() {
                      "[deepseek4-moe-tp] in-memory routing stats enabled\n");
     }
     if (cfg_.paged_attention) {
-        seq_engine_ = std::make_unique<DeepSeek4SeqEngine>(
+        batch_engine_ = std::make_unique<DeepSeek4BatchEngine>(
             *this, *paged_cache_.pool, max_ctx,
             paged_cache_.plan.max_blocks_per_sequence);
         std::fprintf(stderr,
@@ -6372,7 +6372,7 @@ void DeepSeek4Backend::shutdown() {
     for (int i = 0; i < PREFIX_SLOTS; i++) {
         snapshot_free(i);
     }
-    seq_engine_.reset();
+    batch_engine_.reset();
     free_deepseek4_paged_cache(paged_cache_);
     for (auto & cache : image_staging_caches_) free_deepseek4_cache(*cache);
     image_staging_caches_.clear();

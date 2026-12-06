@@ -24,7 +24,7 @@
 #include "admit_timing.h"
 #include "common/platform_env.h"
 #include "luce.h"
-#include "common/concurrency/seq_engine.h"
+#include "common/batching/batch_engine.h"
 #include "common/model_capabilities.h"
 #include "response_error.h"
 #include "sse_emitter.h"
@@ -1849,7 +1849,7 @@ HttpServer::HttpServer(luce::engine::LuceEngine & engine,
     }
     config_.image_input_enabled = backend_.supports_images() &&
         config_.pflash_upstream_base.empty() &&
-        (!backend_.seq_engine() || backend_.seq_engine()->supports_images());
+        (!backend_.batch_engine() || backend_.batch_engine()->supports_images());
     if (backend_.supports_images() && !config_.image_input_enabled) {
         std::fprintf(stderr,
             "[server] WARNING: a vision projector is loaded but image input is off: it is "
@@ -2246,7 +2246,7 @@ bool HttpServer::start_worker() {
     // The load's slots and KV pool, before the first request can read them
     // and before the serving thread, the engine's one caller, starts. The
     // one-request worker has one slot whose cache holds the whole context.
-    if (SeqEngine * engine = allow_concurrent ? backend_.seq_engine() : nullptr) {
+    if (BatchEngine * engine = allow_concurrent ? backend_.batch_engine() : nullptr) {
         load_.configure(engine->slot_count(), engine->kv_pool_tokens().total);
     } else {
         load_.configure(1, config_.max_ctx);
@@ -2254,7 +2254,7 @@ bool HttpServer::start_worker() {
     luce::engine::LuceEngine::ServingLoops loops;
     loops.serial = [this]() { worker_loop(); };
     loops.concurrent =
-        [this](SeqEngine & engine) { scheduler_loop(engine); };
+        [this](BatchEngine & engine) { scheduler_loop(engine); };
     loops.request_stop = [this]() {
         request_stop();
         queue_cv_.notify_all();
@@ -2275,7 +2275,7 @@ int HttpServer::run(const std::vector<HttpServer *> & models) {
         std::unordered_set<std::string> names;
         std::unordered_set<ModelBackend *> backends;
         for (HttpServer * model : models) {
-            SeqEngine * engine = model ? model->backend_.seq_engine() : nullptr;
+            BatchEngine * engine = model ? model->backend_.batch_engine() : nullptr;
             if (!model || (engine && engine->slot_count() < 1) ||
                 model->engine_.is_serving() ||
                 !model->config_.pflash_upstream_base.empty() ||
@@ -2287,7 +2287,7 @@ int HttpServer::run(const std::vector<HttpServer *> & models) {
             }
         }
         for (HttpServer * model : models) {
-            SeqEngine * engine = model->backend_.seq_engine();
+            BatchEngine * engine = model->backend_.batch_engine();
             models_.push_back({model, engine ? engine->slot_count() : 1});
             // CORS belongs to the one listener even when a peer formats output.
             model->config_.enable_cors = config_.enable_cors;
@@ -2301,7 +2301,7 @@ int HttpServer::run(const std::vector<HttpServer *> & models) {
     size_t explicit_bytes = 0, automatic_models = 0;
     for (auto * model : budget_models) {
         const size_t requested = model->config_.decode_kv_offload_bytes;
-        auto * engine = model->backend_.seq_engine();
+        auto * engine = model->backend_.batch_engine();
         if (requested == luce::common::kAutoKvOffloadBytes) {
             if (engine && engine->slot_count() > 1 && engine->kv_offload_capacity()) ++automatic_models;
         } else {
@@ -2314,7 +2314,7 @@ int HttpServer::run(const std::vector<HttpServer *> & models) {
     for (auto * model : budget_models) {
         auto & budget = model->config_.decode_kv_offload_bytes;
         if (budget != luce::common::kAutoKvOffloadBytes) continue;
-        auto * engine = model->backend_.seq_engine();
+        auto * engine = model->backend_.batch_engine();
         budget = engine && engine->slot_count() > 1
             ? luce::common::auto_kv_offload_budget(engine->kv_offload_capacity(),
                 available, explicit_bytes, automatic_models) : 0;
@@ -2833,7 +2833,7 @@ json HttpServer::model_routing_status() {
         props["load"] = server.load_.to_json();
         models.push_back({{"id", server.config_.model_name},
             {"capacity", model.capacity}, {"in_flight", model.in_flight},
-            {"execution_mode", server.backend_.seq_engine() ? "batched" : "single-request"},
+            {"execution_mode", server.backend_.batch_engine() ? "batched" : "single-request"},
             {"target_device", server.config_.target_device},
             {"draft_device", server.config_.draft_device},
             {"max_context", server.config_.max_ctx},
