@@ -3221,7 +3221,7 @@ void apply_request_reasoning(
     const auto codec = model_chat_codec(config);
 
     auto apply_reasoning_effort = [&](const std::string & effort) {
-        if (effort == "none") {
+        if (effort == "none" || effort == "off") {
             enable_thinking = false;
             normalized_effort.clear();
             effort_set = true;

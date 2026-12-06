@@ -58,8 +58,9 @@ void free_qwen4exp_slot_states(Qwen4ExpSlotStates & s) {
 bool create_qwen4exp_cache(ggml_backend_t backend, const Qwen4ExpWeights & w,
                            int max_ctx, Qwen4ExpCache & out, bool mtp, int mtp_draft,
                            const Qwen4ExpSlotStates * slot_states, int state_slot, int remote_layers,
-                           int kvflash_pool, ggml_backend_buffer_t reuse_remote_buf, int recall_queries) {
-    const Qwen4ExpCudaScope profile(w.gfx1151);
+                           int kvflash_pool, ggml_backend_buffer_t reuse_remote_buf, int recall_queries,
+                           ggml_type kv_type) {
+    const Qwen4ExpCudaScope profile(w.graph_fusions());
     // The QSA cell-id kernel is exact for positions below 2^24.
     if (max_ctx <= 0 || max_ctx >= (1 << 24)) {
         std::fprintf(stderr, "[qwen4exp] cache: context %d out of range (1..%d)\n",
@@ -74,7 +75,11 @@ bool create_qwen4exp_cache(ggml_backend_t backend, const Qwen4ExpWeights & w,
                      kvflash_pool, max_ctx, remote_layers);
         return false;
     }
-    constexpr ggml_type kv_type = GGML_TYPE_F16;
+    if (kv_type != GGML_TYPE_F16 && kv_type != GGML_TYPE_Q8_0) {
+        std::fprintf(stderr, "[qwen4exp] cache: unsupported kv_type '%s' (supported: f16, q8_0)\n",
+                     ggml_type_name(kv_type));
+        return false;
+    }
 
     out.full_layer_ids.clear();
     out.linear_layer_ids.clear();
@@ -255,6 +260,9 @@ bool create_qwen4exp_cache(ggml_backend_t backend, const Qwen4ExpWeights & w,
         free_qwen4exp_cache(out);
         return false;
     }
+    // Masked bucket suffixes (attn_k/attn_v/mtp_k/mtp_v/indexer_raw) are read by stable FlashAttention: a dirty
+    // NaN/Inf bit pattern in uninitialized VRAM poisons softmax/attention (0 * NaN = NaN). Zero the cache buffer once.
+    ggml_backend_buffer_clear(out.buf, 0);
     if (out.spec_slot0) {
         const int32_t slab = 0;
         ggml_backend_tensor_set(out.spec_slot0, &slab, 0, sizeof slab);
@@ -269,7 +277,6 @@ bool create_qwen4exp_cache(ggml_backend_t backend, const Qwen4ExpWeights & w,
             free_qwen4exp_cache(out);
             return false;
         }
-        ggml_backend_buffer_clear(out.buf, 0);
     }
 
     // Stable scoring converts the whole bucket, including its masked suffix.
