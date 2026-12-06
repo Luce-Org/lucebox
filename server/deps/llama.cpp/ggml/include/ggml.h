@@ -3726,6 +3726,19 @@ extern "C" {
             struct ggml_tensor  * state,
             struct ggml_tensor  * active_slot_ids);
 
+    // Compact-batch in-place recurrence with shared strided gates (op_params[12] = 1,
+    // CUDA/HIP only): scalar g and beta may be strided [1, H, T, S] views sharing
+    // one layout (as in ggml_gated_delta_net_shared_gates).
+    GGML_API struct ggml_tensor * ggml_gated_delta_net_active_shared_gates(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * q,
+            struct ggml_tensor  * k,
+            struct ggml_tensor  * v,
+            struct ggml_tensor  * g,
+            struct ggml_tensor  * beta,
+            struct ggml_tensor  * state,
+            struct ggml_tensor  * active_slot_ids);
+
     // dflash extension: ggml_gated_delta_net (inplace = false) or
     // ggml_gated_delta_net_inplace (inplace = true) whose scalar gates g and
     // beta may be strided [1, H, T, S] views sharing one layout (the two

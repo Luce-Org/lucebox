@@ -646,12 +646,14 @@ BatchEngine::StepResult Qwen4ExpBatchEngine::batched_verify_step(const StepPlan 
     const int n = (int)plan.decode.size();
     const int k = rows - 1;
     const size_t hd = (size_t)weights_.n_embd * weights_.n_hc;
-    std::vector<Qwen4ExpCache *> caches((size_t)n);
-    std::vector<int32_t> tokens((size_t)n * rows), positions((size_t)n);
-    std::vector<std::vector<int32_t>> drafts;
-    std::vector<const int32_t *> draft_tok((size_t)n);
-    std::vector<const float *> draft_h((size_t)n);
-    std::vector<int> draft_n((size_t)n), draft_pos((size_t)n);
+    std::array<Qwen4ExpCache *, kQwen4ExpMaxBatchedSlots> caches{};
+    std::array<int32_t, kQwen4ExpMaxBatchedSlots> positions{};
+    std::array<const int32_t *, kQwen4ExpMaxBatchedSlots> draft_tok{};
+    std::array<const float *, kQwen4ExpMaxBatchedSlots> draft_h{};
+    std::array<int, kQwen4ExpMaxBatchedSlots> draft_n{}, draft_pos{};
+    std::vector<int32_t> & tokens = verify_tokens_scratch_;
+    tokens.resize((size_t)n * rows);
+    std::vector<std::vector<int32_t>> & drafts = verify_drafts_scratch_;
     for (int s = 0; s < n; ++s) {
         const StepInput & input = plan.decode[(size_t)s];
         Qwen4ExpCache & cache = *caches_[(size_t)input.slot];
@@ -686,7 +688,7 @@ BatchEngine::StepResult Qwen4ExpBatchEngine::batched_verify_step(const StepPlan 
     // argmax sampler, else the step's largest candidate count first and the whole row on demand. One count serves
     // every slot (the graph takes one top-k): sample_logits_top draws exactly from any count at least its sampler's
     // sample_logits_top_n, and reads the whole row when the candidates do not settle the draw.
-    std::vector<Qwen4ExpRows> how((size_t)n);
+    std::array<Qwen4ExpRows, kQwen4ExpMaxBatchedSlots> how{};
     Qwen4ExpRowOutputs out;
     for (int s = 0; s < n; ++s) {
         const SamplerCfg & sampler = slots_.slot(plan.decode[(size_t)s].slot).sampler;
@@ -694,14 +696,15 @@ BatchEngine::StepResult Qwen4ExpBatchEngine::batched_verify_step(const StepPlan 
         if (how[(size_t)s] == Qwen4ExpRows::lazy)
             out.top_n = std::max(out.top_n, sample_logits_top_n(sampler, weights_.n_vocab));
     }
-    std::vector<float> hidden;
+    std::vector<float> & hidden = verify_hidden_scratch_;
+    hidden.clear();
     if (!qwen4exp_verify_batched(backend_, weights_, caches.data(), tokens.data(), positions.data(), n, rows,
                                  verify_workspace_, out, hidden).ok ||
         out.greedy.size() != (size_t)n * rows || hidden.size() != hd * n * rows) {
         result.error = "qwen4exp batched verify failed";
         return result;
     }
-    std::vector<float> row_logits;
+    std::vector<float> & row_logits = verify_row_logits_scratch_;
     int row_read = -1;   // the row row_logits holds
     const auto t_verify = std::chrono::steady_clock::now();
     long long emitted_total = 0;
@@ -1005,18 +1008,15 @@ BatchEngine::StepResult Qwen4ExpBatchEngine::step(const StepPlan & plan) {
     const bool rate_plain = verify_w > 0;
     const auto plain_t0 = std::chrono::steady_clock::now();
 
-    struct PendingPrefill {
-        int slot;
-        int count;
-        bool complete;
-        bool failed = false;
-        std::string error;
-        size_t segment;
-    };
-    std::vector<PendingPrefill> pending_prefills;
-    std::vector<Qwen4ExpForwardSegment> forward_segments;
-    std::vector<size_t> decode_rows;
-    std::vector<int> decode_positions;
+    std::vector<PendingPrefill> & pending_prefills = pending_prefills_scratch_;
+    std::vector<Qwen4ExpForwardSegment> & forward_segments = forward_segments_scratch_;
+    std::vector<size_t> & decode_rows = decode_rows_scratch_;
+    std::vector<int> & decode_positions = decode_positions_scratch_;
+    pending_prefills.clear();
+    forward_segments.clear();
+    decode_rows.clear();
+    decode_positions.clear();
+    pending_prefills.reserve(plan.prefills.size());
     forward_segments.reserve(plan.decode.size() + plan.prefills.size());
     decode_rows.reserve(plan.decode.size());
     decode_positions.reserve(plan.decode.size());
@@ -1067,45 +1067,58 @@ BatchEngine::StepResult Qwen4ExpBatchEngine::step(const StepPlan & plan) {
         pending_prefills.push_back({slice.slot, count, complete, false, {}, segment_index});
     }
 
-    std::vector<std::vector<float>> logits;
-    std::vector<int32_t> greedy;   // the batched decode's picks, when its greedy rows stayed on the device
+    std::vector<std::vector<float>> & logits = logits_scratch_;
+    std::vector<int32_t> & greedy = greedy_scratch_;   // the batched decode's picks, when its greedy rows stayed on the device
+    greedy.clear();
     if (!plan.decode.empty()) {
-        std::vector<int32_t> tokens;
-        std::vector<int32_t> positions;
-        std::vector<Qwen4ExpCache *> caches;
+        std::vector<int32_t> & tokens = dec_tokens_scratch_;
+        std::vector<int32_t> & positions = dec_positions_scratch_;
+        std::vector<Qwen4ExpCache *> & caches = dec_caches_scratch_;
+        tokens.clear();
+        positions.clear();
+        caches.clear();
         tokens.reserve(plan.decode.size());
         positions.reserve(plan.decode.size());
         caches.reserve(plan.decode.size());
-        bool drafting = false;
+        int draft_count = 0;
+        int single_draft_idx = -1;
         for (size_t i = 0; i < plan.decode.size(); ++i) {
             tokens.push_back(plan.decode[i].token);
             positions.push_back(decode_positions[i]);
             caches.push_back(caches_[(size_t) plan.decode[i].slot]);
-            drafting = drafting || mtp_[(size_t)plan.decode[i].slot].live;
+            if (mtp_[(size_t)plan.decode[i].slot].live) {
+                ++draft_count;
+                single_draft_idx = (int)i;
+            }
         }
+        const int hidden_slot = draft_count == 1 ? single_draft_idx : -1;
         // The drafting slots' trunk rows keep their draft layers caught up for their next verify.
-        std::vector<float> hidden;
-        std::vector<uint8_t> sampled(plan.decode.size());
+        std::vector<float> & hidden = dec_hidden_scratch_;
+        std::vector<uint8_t> & sampled = dec_sampled_scratch_;
+        hidden.clear();
+        sampled.resize(plan.decode.size());
         for (size_t i = 0; i < plan.decode.size(); ++i)
             sampled[i] = slots_.slot(plan.decode[i].slot).sampler.needs_logit_processing() ? 1 : 0;
         const auto forward = qwen4exp_forward_batched(
             backend_, weights_, caches.data(), tokens.data(), positions.data(),
-            (int)tokens.size(), decode_workspace_, logits, -1,
-            drafting ? &hidden : nullptr, &greedy, sampled.data());
+            (int)tokens.size(), decode_workspace_, logits, hidden_slot,
+            draft_count > 0 ? &hidden : nullptr, &greedy, sampled.data());
         if (!forward.ok || logits.size() != tokens.size() || (!greedy.empty() && greedy.size() != tokens.size()))
             return fail("qwen4exp batched decode forward failed");
         const size_t hd = (size_t)weights_.n_embd * weights_.n_hc;
-        for (size_t i = 0; drafting && i < plan.decode.size(); ++i) {
+        const size_t expected_hidden = (size_t)(draft_count == 1 ? 1 : plan.decode.size()) * hd;
+        for (size_t i = 0; draft_count > 0 && i < plan.decode.size(); ++i) {
             const int id = plan.decode[i].slot;
             MtpState & m = mtp_[(size_t)id];
             if (!m.live) continue;
             Qwen4ExpMtpPending & pending = m.pending;
             pending.tok.push_back(tokens[i]);
-            if (hidden.size() != hd * plan.decode.size()) {
+            if (hidden.size() != expected_hidden) {
                 m.live = false;   // no trunk row: this request decodes without drafts from here on
             } else {
-                pending.h.insert(pending.h.end(), hidden.begin() + (std::ptrdiff_t)(i * hd),
-                                 hidden.begin() + (std::ptrdiff_t)((i + 1) * hd));
+                const size_t row_off = (draft_count == 1 ? 0 : i) * hd;
+                pending.h.insert(pending.h.end(), hidden.begin() + (std::ptrdiff_t)row_off,
+                                 hidden.begin() + (std::ptrdiff_t)(row_off + hd));
                 if (pending.tok.size() >= kMtpPendingPairs &&
                     !qwen4exp_mtp_catch_up(backend_, weights_, *caches_[(size_t)id], pending, 0))
                     return fail("qwen4exp MTP catch-up failed");
@@ -1159,17 +1172,15 @@ BatchEngine::StepResult Qwen4ExpBatchEngine::step(const StepPlan & plan) {
             return fail("qwen4exp forward returned malformed logits");
     }
     staged_rollback.commit();
-    if (!forward_segments.empty()) {
-        ggml_backend_synchronize(backend_);
-        for (size_t i = 0; i < plan.decode.size(); ++i) {
-            const Qwen4ExpForwardSegment & segment = forward_segments[i];
-            segment.cache->cur_pos = segment.pos0 + segment.n_tokens;
-        }
-        for (size_t i = 0; i < pending_prefills.size(); ++i) {
-            if (pending_prefills[i].failed) continue;
-            const Qwen4ExpForwardSegment & segment = forward_segments[plan.decode.size() + i];
-            segment.cache->cur_pos = segment.pos0 + segment.n_tokens;
-        }
+    // All preceding decode/prefill forward calls synchronized via compute_and_queue_reads().
+    for (size_t i = 0; i < plan.decode.size(); ++i) {
+        const Qwen4ExpForwardSegment & segment = forward_segments[i];
+        segment.cache->cur_pos = segment.pos0 + segment.n_tokens;
+    }
+    for (size_t i = 0; i < pending_prefills.size(); ++i) {
+        if (pending_prefills[i].failed) continue;
+        const Qwen4ExpForwardSegment & segment = forward_segments[plan.decode.size() + i];
+        segment.cache->cur_pos = segment.pos0 + segment.n_tokens;
     }
 
     result.decode.reserve(plan.decode.size());

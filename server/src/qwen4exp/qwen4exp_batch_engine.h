@@ -240,6 +240,26 @@ private:
     std::vector<uint8_t> slot_seen_;   // reserve_decode/step: rows seen per slot
     std::vector<int> staged_decode_;
     std::vector<std::pair<int, int>> staged_prefill_;
+    struct PendingPrefill {
+        int slot;
+        int count;
+        bool complete;
+        bool failed = false;
+        std::string error;
+        size_t segment;
+    };
+    std::vector<PendingPrefill> pending_prefills_scratch_;
+    std::vector<Qwen4ExpForwardSegment> forward_segments_scratch_;
+    std::vector<size_t> decode_rows_scratch_;
+    std::vector<int> decode_positions_scratch_;
+    std::vector<std::vector<float>> logits_scratch_;
+    std::vector<int32_t> greedy_scratch_, dec_tokens_scratch_, dec_positions_scratch_;
+    std::vector<Qwen4ExpCache *> dec_caches_scratch_;
+    std::vector<float> dec_hidden_scratch_;
+    std::vector<uint8_t> dec_sampled_scratch_;
+    std::vector<int32_t> verify_tokens_scratch_;
+    std::vector<std::vector<int32_t>> verify_drafts_scratch_;
+    std::vector<float> verify_hidden_scratch_, verify_row_logits_scratch_;
     struct RecallState {
         bool recall = false;
         bool tail_armed = false;

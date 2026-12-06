@@ -7279,6 +7279,22 @@ struct ggml_tensor * ggml_gated_delta_net_active_inplace(
     return result;
 }
 
+struct ggml_tensor * ggml_gated_delta_net_active_shared_gates(
+        struct ggml_context * ctx,
+        struct ggml_tensor  * q,
+        struct ggml_tensor  * k,
+        struct ggml_tensor  * v,
+        struct ggml_tensor  * g,
+        struct ggml_tensor  * beta,
+        struct ggml_tensor  * state,
+        struct ggml_tensor  * active_slot_ids) {
+    GGML_ASSERT(active_slot_ids != NULL);
+    struct ggml_tensor * result = ggml_gated_delta_net_impl(
+        ctx, q, k, v, g, beta, state, active_slot_ids, true);
+    ggml_set_op_params_i32(result, 1, 1);
+    return result;
+}
+
 // dflash: shared strided gates (see ggml.h). op_params[12] = 1.
 struct ggml_tensor * ggml_gated_delta_net_shared_gates(
         struct ggml_context * ctx,

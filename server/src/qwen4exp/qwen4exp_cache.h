@@ -140,6 +140,13 @@ struct Qwen4ExpBatchedDecodeWorkspace : Qwen4ExpDecodeWorkspace {
     std::vector<int32_t> scratch_i32;
     std::vector<ggml_fp16_t> scratch_mask;
     std::vector<int64_t> scratch_spans;
+    std::vector<uint8_t> scratch_qsa_slot;
+    std::vector<int32_t> scratch_ple_rows;
+    std::vector<uint64_t> scratch_ple_ctx;
+    std::vector<std::vector<int32_t>> scratch_ple_next;
+    std::vector<float> scratch_qsa_vis, scratch_slot_qsa_vis;
+    std::vector<int32_t> scratch_qsa_params, scratch_qsa_i32, scratch_qsa_chunk_rows, scratch_qsa_recall_rows;
+    std::vector<int32_t> scratch_slot_qsa_params, scratch_slot_chunk_rows;
 };
 
 // Recurrent state of every concurrency slot, stacked per linear layer, so one
