@@ -318,7 +318,9 @@ class QwenCodec final : public ChatCodec {
 public:
     explicit QwenCodec(QwenVersion version)
         : version_(version),
-          id_(version == QwenVersion::k38 ? "qwen3.8/1" : version == QwenVersion::k36 ? "qwen3.6/1" : "qwen3.5/1") {}
+          id_(version == QwenVersion::k38 ? "qwen3.8/1"
+            : version == QwenVersion::k36 ? "qwen3.6/1"
+                                          : "qwen3.5/1") {}
     const std::string & id() const override { return id_; }
     // The template trims content and reasoning.
     std::vector<std::string> tool_call_openers() const override { return {"<tool_call>"}; }
@@ -764,7 +766,7 @@ size_t raw_value_end(const std::string & text, size_t pos, const std::string & c
 // they accept and never look back, so a value cannot stretch over the next
 // call, and a reply neither reads goes to the heuristic reader.
 bool parse_qwen_calls(const std::string & text, size_t start, const nlohmann::json & tools,
-                      bool python, std::vector<ChatToolCall> & calls) {
+                      bool python, std::vector<ChatToolCall> & calls, bool allow_adjacent = false) {
     static const std::string kOpen = "<tool_call>\n<function=", kParam = "<parameter=",
                              kParamEnd = "\n</parameter>\n", kClose = "</function>\n</tool_call>";
     const auto read = [&](bool skip_quoted) {
@@ -802,6 +804,9 @@ bool parse_qwen_calls(const std::string & text, size_t start, const nlohmann::js
             calls.push_back(std::move(call));
             if (at(pos, "\n<tool_call>")) {
                 ++pos;
+                continue;
+            }
+            if (allow_adjacent && at(pos, "<tool_call>")) {
                 continue;
             }
             return python_strip(text.substr(pos)).empty();
@@ -870,6 +875,211 @@ bool QwenCodec::parse_turn(const std::string & turn, size_t close, const nlohman
     return call == std::string::npos ||
            parse_qwen_calls(rest, call, tools, version_ == QwenVersion::k35, out.tool_calls);
 }
+
+// Qwen4 (`qwen4/1`): separate from Qwen3.5/3.6/3.8. Emits a dedicated leading system turn with
+// `Reasoning effort is set to <effort>.` (xhigh / high / low / off), compact `<think>...</think>`
+// and `<tool_call>...</tool_call>` control tokens (type=3 in Qwen4 GGUFs), and `<|im_start|>tool\n` turns.
+const char kQwen4ToolsHeader[] =
+    "# Tools\n\nYou may call one or more functions to assist with the user query.\n\n"
+    "You are provided with function signatures within <tools></tools> XML tags:\n<tools>\n";
+const char kQwen4ToolsFooterBefore[] =
+    "</tools>\n\nIf you choose to call a function, use exactly this format:\n";
+const char kQwen4ToolsFooterMiddle[] =
+    "\n<function={function-name}>\n<parameter={parameter-name}>\n{parameter-value}\n"
+    "</parameter>\n</function>\n";
+
+class Qwen4Codec final : public ChatCodec {
+public:
+    const std::string & id() const override {
+        static const std::string kId = "qwen4/1";
+        return kId;
+    }
+    std::vector<std::string> tool_call_openers() const override { return {"<tool_call>"}; }
+    std::string template_effort(const std::string & tier) const override {
+        if (tier == "low" || tier == "minimal") return "low";
+        if (tier == "x-high" || tier == "xhigh" || tier == "max") return "xhigh";
+        return "high";
+    }
+    std::string default_effort() const override { return "high"; }
+    std::vector<std::string> effort_tiers() const override { return {"low", "high", "xhigh"}; }
+
+    bool render(const ChatCodecInput & input, RenderedPrompt & out, std::string & error) const override {
+        out = RenderedPrompt();
+        if (!input.messages || input.messages->empty()) {
+            error = "No messages provided.";
+            return false;
+        }
+        const auto & messages = *input.messages;
+        out.messages.assign(messages.size(), MessageLayout());
+        out.markup = {"<think>", "</think>", "<tool_call>", "</tool_call>", "<tool_response>", "</tool_response>"};
+        PromptWriter w(out);
+        const auto open = [&](const std::string & role) {
+            w.control("<|im_start|>");
+            w.text(role);
+        };
+        const auto close = [&]() {
+            w.control("<|im_end|>");
+            w.text("\n");
+        };
+
+        const std::string effort = !input.enable_thinking
+            ? std::string("off")
+            : (input.reasoning_effort.empty() ? std::string("high") : template_effort(input.reasoning_effort));
+        const bool has_tools = input.tools && input.tools->is_array() && !input.tools->empty();
+        if (has_tools) out.tools.begin = w.at();
+        open("system\n");
+        w.text("Reasoning effort is set to " + effort + ".");
+        if (has_tools) {
+            w.text("\n\n");
+            w.text(kQwen4ToolsHeader);
+            for (const auto & tool : openai_tool_definitions(*input.tools)) {
+                w.data(python_json_dumps(tool));
+                w.text("\n");
+            }
+            w.text(kQwen4ToolsFooterBefore);
+            w.control("<tool_call>");
+            w.text(kQwen4ToolsFooterMiddle);
+            w.control("</tool_call>");
+        }
+        close();
+        if (has_tools) out.tools.end = w.at();
+
+        size_t last_user = messages.size();
+        for (size_t i = messages.size(); i-- > 0;) {
+            if (messages[i].role == "user") { last_user = i; break; }
+        }
+        const bool preserve = input.preserve_thinking != 0;
+
+        for (size_t i = 0; i < messages.size(); ++i) {
+            const ChatMessage & message = messages[i];
+            MessageLayout & layout = out.messages[i];
+            const std::string role_name = message.role == "developer" ? std::string("system") : message.role;
+            layout.turn.begin = w.at();
+            if (role_name == "system" || role_name == "user") {
+                open(role_name + "\n");
+                w.content(message.content, input.image_marker, layout.content);
+                close();
+            } else if (role_name == "assistant" && message.tool_calls_replayed) {
+                open("assistant\n");
+                w.generated_text(message.content, layout.content);
+                close();
+            } else if (role_name == "assistant") {
+                const bool shows_thinking = preserve || (last_user < messages.size() && i >= last_user);
+                TurnMemory::Turn generated;
+                if (shows_thinking && input.memory && input.memory->lookup(message, w.context(), generated)) {
+                    w.control("<|im_start|>");
+                    const size_t role_line = generated.text.find('\n') + 1;
+                    w.generated(generated, message.content, role_line,
+                                generated.text.compare(role_line, std::strlen("<think>"), "<think>") == 0,
+                                layout.content);
+                    close();
+                    layout.turn.end = w.at();
+                    continue;
+                }
+                const std::string reasoning = shows_thinking ? python_strip(message.reasoning_content) : std::string();
+                const std::string content = python_strip(message.content);
+                open("assistant\n");
+                w.control("<think>");
+                w.data(reasoning);
+                w.control("</think>");
+                w.content(content, input.image_marker, layout.content);
+                for (const auto & call : message.tool_calls) {
+                    w.control("<tool_call>");
+                    w.text("\n<function=");
+                    w.data(call.name);
+                    w.text(">\n");
+                    if (call.arguments.is_object()) {
+                        for (auto it = call.arguments.begin(); it != call.arguments.end(); ++it) {
+                            w.text("<parameter=");
+                            w.data(it.key());
+                            w.text(">\n");
+                            const auto & value = it.value();
+                            if (value.is_string()) w.data(value.get<std::string>());
+                            else w.data(python_json_dumps(value));
+                            w.text("\n</parameter>\n");
+                        }
+                    }
+                    w.text("</function>\n");
+                    w.control("</tool_call>");
+                }
+                close();
+            } else if (role_name == "tool") {
+                open("tool\n");
+                w.content(message.content, input.image_marker, layout.content);
+                w.text("\n");
+                close();
+            } else {
+                error = "Unexpected message role.";
+                return false;
+            }
+            layout.turn.end = w.at();
+        }
+
+        if (input.add_generation_prompt) {
+            out.context = w.context();
+            open("assistant\n");
+            w.control("<think>");
+            if (!input.enable_thinking) w.control("</think>");
+        }
+        return true;
+    }
+
+    bool parse_tool_calls(const std::string & block, const nlohmann::json & tools,
+                          ToolParseResult & out) const override {
+        std::vector<ChatToolCall> calls;
+        if (!parse_qwen_calls(block, 0, tools, /*python=*/false, calls, /*allow_adjacent=*/true)) return false;
+        out = {};
+        for (auto & call : calls) {
+            out.tool_calls.push_back({new_tool_call_id(), std::move(call.name), call.arguments.dump()});
+        }
+        return true;
+    }
+
+    bool parse_turn(const std::string & turn, const nlohmann::json & tools,
+                    ChatMessage & out) const override {
+        return parse_turn(turn, turn.find("</think>"), tools, out);
+    }
+
+    bool generated_turn(const std::string & rendered, const std::vector<int32_t> & prompt_tokens,
+                        const std::vector<int32_t> & generated, const Tokenizer & tokenizer,
+                        const nlohmann::json & tools, ChatMessage & message,
+                        TurnMemory::Turn & turn) const override {
+        static const std::string kRole = "<|im_start|>assistant\n";
+        const size_t role = rendered.rfind(kRole);
+        const int32_t im_start = tokenizer.token_to_id("<|im_start|>");
+        const auto start = std::find(prompt_tokens.rbegin(), prompt_tokens.rend(), im_start);
+        if (role == std::string::npos || im_start < 0 || start == prompt_tokens.rend()) return false;
+        turn.tokens.assign(start.base(), prompt_tokens.end());
+        turn.tokens.insert(turn.tokens.end(), generated.begin(), generated.end());
+        turn.text = rendered.substr(role + std::strlen("<|im_start|>")) + tokenizer.decode(generated);
+        if (tokenizer.decode(turn.tokens) != turn.text) return false;
+        const size_t role_line = std::strlen("assistant\n");
+        const size_t close = think_close_at(turn.text, turn.tokens, tokenizer);
+        turn.think_end = close;
+        if (!parse_turn(turn.text.substr(role_line), close == std::string::npos ? close : close - role_line, tools,
+                        message)) {
+            return false;
+        }
+        turn.reasoning = message.reasoning_content;
+        return true;
+    }
+
+private:
+    bool parse_turn(const std::string & turn, size_t close, const nlohmann::json & tools,
+                    ChatMessage & out) const {
+        out = {};
+        out.role = "assistant";
+        std::string rest = turn;
+        if (starts_with(turn, "<think>")) {
+            if (close == std::string::npos) return false;
+            out.reasoning_content = python_strip(turn.substr(7, close - 7));
+            rest = turn.substr(close + 8);
+        }
+        const size_t call = rest.find("<tool_call>");
+        out.content = python_strip(rest.substr(0, call));
+        return call == std::string::npos || parse_qwen_calls(rest, call, tools, /*python=*/false, out.tool_calls, /*allow_adjacent=*/true);
+    }
+};
 
 
 // DeepSeek V4 and V4.1: encoding/encoding_dsv4.py in deepseek-ai/DeepSeek-V4-Flash-0731
@@ -1778,6 +1988,7 @@ std::string lucebox_effort_tier(const std::string & word) {
 std::string ChatCodec::effort_tier(const std::string & word) const { return lucebox_effort_tier(word); }
 
 std::unique_ptr<ChatCodec> make_chat_codec(const std::string & name) {
+    if (name == "qwen4") return std::make_unique<Qwen4Codec>();
     if (name == "qwen3.8") return std::make_unique<QwenCodec>(QwenVersion::k38);
     if (name == "qwen3.6") return std::make_unique<QwenCodec>(QwenVersion::k36);
     if (name == "qwen3.5") return std::make_unique<QwenCodec>(QwenVersion::k35);
@@ -1798,7 +2009,7 @@ std::string default_chat_codec_for_arch(const std::string & arch) {
 }
 
 const std::vector<std::string> & chat_codec_names() {
-    static const std::vector<std::string> kNames = {"qwen3.8", "qwen3.6", "qwen3.5", "deepseek4.1", "deepseek4", "inkling2"};
+    static const std::vector<std::string> kNames = {"qwen4", "qwen3.8", "qwen3.6", "qwen3.5", "deepseek4.1", "deepseek4", "inkling2"};
     return kNames;
 }
 

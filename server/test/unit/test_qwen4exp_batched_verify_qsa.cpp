@@ -339,7 +339,7 @@ int main() {
             ggml_backend_free(be);
             return 77;
         }
-        const Qwen4ExpCudaScope profile(w.gfx1151);
+        const Qwen4ExpCudaScope profile(w.graph_fusions());
         // The first QSA position is 2051 (513 complete blocks). A QSA slot beside a dense one, with its rows across
         // a 256-key bucket edge; a slot crossing the boundary beside a QSA slot that completes a block mid-step; one
         // dense row then QSA rows beside the first all-QSA step; eight rows completing two blocks; four two-row slots;

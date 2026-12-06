@@ -16,9 +16,9 @@
 #include <random>
 #include <vector>
 
-static constexpr int D = 256, HK = 2, HQ = 12 * HK, R = 4;
+static constexpr int D = 256, HK = 2, R = 4;
 
-struct Case { int T, pos0, budget, ctx; bool mask; };
+struct Case { int T, pos0, budget, ctx; bool mask; int gqa = 12; };
 
 // build_qsa_attn's packed layouts: keys [16 dims, 4 keys, 16 dim chunks, block], values [4 keys, 256 dims, block].
 static ggml_tensor * pack_keys(ggml_context * c, ggml_tensor * keys) {
@@ -38,6 +38,7 @@ static constexpr int CHUNK = 64;
 static bool run(ggml_backend_t be, const Case & cs, std::mt19937 & rng,
                 const std::vector<int32_t> * chunk_map = nullptr, uint64_t * hash_out = nullptr) {
     const int T = cs.T, kv_len = cs.pos0 + T;
+    const int gqa = cs.gqa, HQ = gqa * HK;
     const bool packed = T >= 128;
     if (chunk_map && cs.mask) return false;
     const int rows = chunk_map ? (int) chunk_map->size() * CHUNK : cs.ctx;   // K/V rows of the cache tensor
@@ -123,7 +124,7 @@ static bool run(ggml_backend_t be, const Case & cs, std::mt19937 & rng,
     std::vector<double> s(n_ids), o(D);
     for (int t = 0; t < T; ++t) {
         for (int h = 0; h < HQ; ++h) {
-            const int kvh = h / 12;
+            const int kvh = h / gqa;
             double m = -INFINITY;
             for (int j = 0; j < n_ids; ++j) {
                 const int key = cells[(size_t) t * n_ids + j];
@@ -160,8 +161,8 @@ static bool run(ggml_backend_t be, const Case & cs, std::mt19937 & rng,
     }
     if (hash_out) *hash_out = hash;
     const bool pass = std::isfinite(max_err) && max_err < 1e-2;
-    std::printf("qsa-attn %-7s%s T=%-3d pos=%-4d budget=%-3d mask=%d max_abs_err=%.2e hash=%016llx %s\n",
-                packed ? "prefill" : "decode", chunk_map ? " paged" : "", T, cs.pos0, budget, cs.mask ? 1 : 0, max_err,
+    std::printf("qsa-attn %-7s%s gqa=%-2d T=%-3d pos=%-4d budget=%-3d mask=%d max_abs_err=%.2e hash=%016llx %s\n",
+                packed ? "prefill" : "decode", chunk_map ? " paged" : "", gqa, T, cs.pos0, budget, cs.mask ? 1 : 0, max_err,
                 (unsigned long long) hash, pass ? "OK" : "FAIL");
     return pass;
 }
@@ -179,11 +180,14 @@ int main() {
     int cases = 0;
     // Prefill: dense-regime enumeration, group and block tails, the budget crossing, past the budget, masked.
     // Decode: short dense-regime rows, past the budget, one row, the largest decode batch, masked.
+    // Both GQA=12 (Qwen3.8-Flash-Next, 24/2) and GQA=8 (Qwen4-35B-A3B, 16/2).
     for (const Case & cs : std::vector<Case>{
-            {128, 0, 512, 4096, false}, {130, 1001, 512, 4096, false}, {300, 1900, 512, 4096, false},
-            {257, 3000, 512, 8192, false}, {256, 6001, 512, 8192, true},
-            {5, 10, 512, 4096, false}, {1, 3000, 512, 4096, false}, {2, 4095, 512, 8192, false},
-            {127, 2100, 512, 4096, false}, {8, 6000, 512, 8192, true}}) {
+            {128, 0, 512, 4096, false, 12}, {130, 1001, 512, 4096, false, 12}, {300, 1900, 512, 4096, false, 12},
+            {257, 3000, 512, 8192, false, 12}, {256, 6001, 512, 8192, true, 12},
+            {5, 10, 512, 4096, false, 12}, {1, 3000, 512, 4096, false, 12}, {2, 4095, 512, 8192, false, 12},
+            {127, 2100, 512, 4096, false, 12}, {8, 6000, 512, 8192, true, 12},
+            {128, 0, 512, 4096, false, 8}, {257, 3000, 512, 8192, false, 8}, {256, 6001, 512, 8192, true, 8},
+            {1, 3000, 512, 4096, false, 8}, {8, 6000, 512, 8192, true, 8}}) {
         ok &= run(gpu, cs, rng);
         ++cases;
     }
