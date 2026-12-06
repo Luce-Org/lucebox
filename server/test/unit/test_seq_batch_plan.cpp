@@ -185,6 +185,60 @@ int main() {
     duplicate_plan.decode.push_back({0, 8});
     CHECK(!validate_step_result(duplicate_plan, good, 2).empty());
 
+    // Zero-alloc plan_prefill_slices_in_place(): exact parity with
+    // plan_prefill_slices() and no capacity reallocation after warmup.
+    {
+        std::vector<PrefillCandidate> scratch;
+        std::vector<PrefillSlice> out;
+        scratch.reserve(16);
+        out.reserve(16);
+        const PrefillCandidate * scratch_ptr = scratch.data();
+        const size_t scratch_cap = scratch.capacity();
+        const PrefillSlice * out_ptr = out.data();
+        const size_t out_cap = out.capacity();
+
+        auto check_in_place = [&](const std::vector<PrefillCandidate> & cands,
+                                  const StepPlanLimits & lim,
+                                  size_t rr) {
+            const auto expected = plan_prefill_slices(cands, lim, rr);
+            scratch = cands;
+            plan_prefill_slices_in_place(scratch, lim, out, rr);
+            CHECK(out.size() == expected.size());
+            for (size_t i = 0; i < expected.size(); ++i) {
+                CHECK(out[i].slot == expected[i].slot);
+                CHECK(out[i].max_tokens == expected[i].max_tokens);
+            }
+            CHECK(scratch.data() == scratch_ptr && scratch.capacity() == scratch_cap);
+            CHECK(out.data() == out_ptr && out.capacity() == out_cap);
+        };
+
+        check_in_place(pending, idle_limits, 0);
+        StepPlanLimits m1{2, 256, 301, 512};
+        check_in_place(pending, m1, 0);
+        check_in_place(pending, m1, 1);
+        StepPlanLimits m2{2, 256, 200, 512};
+        check_in_place(pending, m2, 0);
+        check_in_place(pending, m2, 1);
+        StepPlanLimits pm{8, 512, 2048, 512};
+        check_in_place(packed, pm, 0);
+        check_in_place(packed, pm, 4);
+        check_in_place({}, pm, 0);
+        check_in_place(pending, large_limits, 0);
+    }
+
+    // StepValidationScratch parity and capacity preservation.
+    {
+        StepValidationScratch val_scratch;
+        CHECK(validate_step_result(work, good, 2, val_scratch).empty());
+        const uint8_t * ptr = val_scratch.flags.data();
+        const size_t cap = val_scratch.flags.capacity();
+        CHECK(validate_step_result(work, missing_decode, 2, val_scratch) ==
+              validate_step_result(work, missing_decode, 2));
+        CHECK(validate_step_result(work, bad_decode, 2, val_scratch) ==
+              validate_step_result(work, bad_decode, 2));
+        CHECK(val_scratch.flags.data() == ptr && val_scratch.flags.capacity() == cap);
+    }
+
     std::printf("test_seq_batch_plan: %d checks passed\n", g_checks);
     return 0;
 }
