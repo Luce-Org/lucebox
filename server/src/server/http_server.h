@@ -249,9 +249,12 @@ struct ServerConfig {
     // /props introspection inputs — captured at startup by server_main so
     // the /props handler doesn't need to crack open BackendArgs or env.
     // /props.kvflash: set by server_main from --kvflash; recall is on when the mode is not empty.
-    bool        kvflash_enabled     = false;
-    int         kvflash_pool_tokens = 0;       // 0 = off or "auto" (sized by the backend)
-    std::string kvflash_recall_mode;           // launch_profiles.h kvflash_recall_mode
+    bool        kvflash_enabled         = false;
+    int         kvflash_pool_tokens     = 0;       // 0 = off or "auto" (sized by the backend)
+    int         kvflash_per_slot_tokens = 0;       // resolved per-slot resident budget
+    int         kvflash_think_rewind    = 0;       // Snapshot TF-Rewind preamble tokens (0 = off)
+    int         kvflash_scorer_gpu      = -1;      // GPU running Mode 5 drafter scorer (-1 = none/target)
+    std::string kvflash_recall_mode;               // launch_profiles.h kvflash_recall_mode
     std::string arch;                  // detected model arch (qwen35/36, laguna, gemma4, ...)
     std::string model_path;            // bargs.model_path
     std::string draft_path;            // bargs.draft_path (empty if no draft)
@@ -301,6 +304,7 @@ struct ServerConfig {
     float       pflash_keep_ratio = 0.05f;  // fraction of tokens to keep
     std::string pflash_drafter_path;        // path to drafter GGUF (Qwen3.5-0.8B)
     int         pflash_drafter_gpu = 0;     // backend-local GPU for PFlash drafter
+    bool        pflash_drafter_off_target = false; // drafter lives on a GPU distinct from target
     bool        pflash_remote_drafter = false; // use IPC drafter for mixed backends
     RemoteDraftConfig pflash_remote;        // IPC binary/work-dir for remote PFlash drafter
     bool        pflash_skip_park = false;   // skip park/unpark for >=32GB GPUs
@@ -877,6 +881,14 @@ private:
         std::string pflash_failure_detail;
     };
 
+    // HTTP Unified PFlash v3 cooperates with concurrent KVFlash Mode 5:
+    // PFlash v3 scores and compresses localized prompts once on the drafter
+    // (preserving dropped spans in ViewStore for Turn-2+ recall) while
+    // Qwen35BatchEngine skips Mode 5's duplicate drafter pass on rewritten
+    // prompts and manages the KVFlash VRAM pool via GPU-K2 TF-Rewind.
+    bool http_pflash_active() const {
+        return config_.pflash && drafter_tokenizer_ != nullptr;
+    }
     // Prompt preparation keeps PFlash out of the decode path.
     PreparedPrompt prepare_prompt(const ParsedRequest & req);
     // Concurrent dense Qwen3.5 serving compresses on the scheduler's PFlash
@@ -884,8 +896,7 @@ private:
     // their paths.
     bool pflash_concurrent_serving() {
         return backend_.batch_engine() != nullptr && config_.arch == "qwen35" &&
-               config_.pflash &&
-               drafter_tokenizer_ != nullptr;
+               http_pflash_active();
     }
     std::string apply_pflash_compression(const ParsedRequest & req,
                                          PreparedPrompt & prepared);

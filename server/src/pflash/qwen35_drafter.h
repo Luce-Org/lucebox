@@ -112,6 +112,7 @@ struct Qwen35DrafterState {
     // Longest prompt a scoring session is sized for (pflash_session_ctx_limit of ctx_train and the engine's max
     // context, DrafterContext::engine_max_ctx); set at every scoring call. 0 = no limit.
     int session_ctx_limit = 0;
+    int session_limit_hint = 0;  // concurrency hint from DrafterContext::engine_concurrency
     ggml_context *        head_ctx = nullptr;
     ggml_backend_buffer_t head_buf = nullptr;
     ggml_tensor *         head_wq  = nullptr;  // [hidden, n_head * head_dim], query rows only

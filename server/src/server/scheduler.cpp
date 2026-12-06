@@ -62,6 +62,7 @@ struct SchedSlot {
     double queue_s = 0.0;
     int cached_prefix_tokens = 0;
     PrefixCaptureTxn cache_capture;
+    int keep_prefix_slot = -1;
     int n_gen_cap = 0;
     int completion_tokens = 0;
     bool client_disconnected = false;
@@ -104,11 +105,15 @@ enum class AdmissionDisposition {
 };
 
 // Long prompts handed to the PFlash compression thread: the scheduler
-// pushes, the compression thread pops.
+// pushes, the compression thread pops. `inflight` counts jobs queued or
+// currently running on the compression thread so swap-group release never
+// runs while PFlash is touching backend drafter/GPU state.
 struct PflashStageQueue {
     std::mutex mu;
     std::condition_variable cv;
+    std::condition_variable done_cv;
     std::deque<ServerJob *> jobs;
+    size_t inflight = 0;
     bool stop = false;
 };
 
@@ -518,6 +523,7 @@ private:
     void start_pflash_worker() {
         if (!pflash_concurrent_) return;
         pflash_thread_ = std::thread([this] {
+            int head_bypasses = 0;
             for (;;) {
                 ServerJob * job = nullptr;
                 {
@@ -526,14 +532,48 @@ private:
                         return pflash_stage_.stop || !pflash_stage_.jobs.empty();
                     });
                     if (pflash_stage_.stop) return;
-                    job = pflash_stage_.jobs.front();
-                    pflash_stage_.jobs.pop_front();
+                    // Avoid head-of-line stalls where ~0.5s ViewStore continuations
+                    // queue behind ~23s cold Turn-1 PFlash compresses. Cap overtaking
+                    // at 2 consecutive picks so cold jobs never starve, and let a
+                    // disconnected head drain immediately.
+                    size_t pick = 0;
+                    const ServerJob * head = pflash_stage_.jobs.front();
+                    if (!head->client_disconnected.load(std::memory_order_acquire) &&
+                        head_bypasses < 2 &&
+                        server_.pflash_unified_views_.lineages_continued_by(
+                            head->req.prompt_tokens).empty()) {
+                        const size_t scan = std::min<size_t>(pflash_stage_.jobs.size(), 8);
+                        for (size_t i = 1; i < scan; ++i) {
+                            const ServerJob * cand = pflash_stage_.jobs[i];
+                            if (cand->client_disconnected.load(std::memory_order_acquire)) {
+                                continue;
+                            }
+                            if (!server_.pflash_unified_views_.lineages_continued_by(
+                                    cand->req.prompt_tokens).empty()) {
+                                pick = i;
+                                break;
+                            }
+                        }
+                    }
+                    job = pflash_stage_.jobs[pick];
+                    pflash_stage_.jobs.erase(pflash_stage_.jobs.begin() + (ptrdiff_t)pick);
+                    head_bypasses = (pick == 0) ? 0 : (head_bypasses + 1);
                 }
                 pflash_prepare(job);
                 job->pflash_prepared = true;
                 requeue_prepared(job);
+                {
+                    std::lock_guard<std::mutex> lk(pflash_stage_.mu);
+                    if (pflash_stage_.inflight > 0) --pflash_stage_.inflight;
+                }
+                pflash_stage_.done_cv.notify_all();
             }
         });
+    }
+
+    bool pflash_busy() {
+        std::lock_guard<std::mutex> lk(pflash_stage_.mu);
+        return pflash_stage_.inflight > 0;
     }
 
     void stop_pflash_worker() {
@@ -827,6 +867,47 @@ private:
             idx, s.queue_s, s.prefill_s, decode_s,
             decode_s > 0.0 ? out_tokens / decode_s : 0.0);
 
+        // Post-decode prefix capture: preserve long generated turns (e.g.
+        // interleaved-thinking traces) before retire() discards live KV/GDN
+        // state, eliminating 100s+ re-prefills on the next turn while keeping
+        // s.keep_prefix_slot (the prompt checkpoint) as fallback.
+        if (!s.error && !s.client_disconnected && !s.capture_orphan &&
+            !s.degenerate_close && (!s.emitter || !s.emitter->stop_hit()) &&
+            server_.kv_cache_.plans(req.images != nullptr)) {
+            constexpr size_t kMinPostDecodeTokens = 256;
+            std::vector<int32_t> full_tokens;
+            const size_t prompt_len = req.prompt_tokens.size();
+            if (engine_.slot_committed_history(idx, full_tokens) &&
+                full_tokens.size() >= prompt_len + kMinPostDecodeTokens &&
+                std::equal(req.prompt_tokens.begin(), req.prompt_tokens.end(),
+                           full_tokens.begin())) {
+                const size_t gen_n = full_tokens.size() - prompt_len;
+                // Require the engine's committed generated suffix to match the
+                // scheduler's retained gen_tokens (allowing at most the final
+                // pending AR token not yet fed back). Rejects DFlash overshoot
+                // past EOS/cap/repeat-guard and any mid-burst substitution.
+                const bool suffix_ok =
+                    gen_n <= s.gen_tokens.size() &&
+                    (gen_n == s.gen_tokens.size() || gen_n + 1 == s.gen_tokens.size()) &&
+                    std::equal(full_tokens.begin() + static_cast<ptrdiff_t>(prompt_len),
+                               full_tokens.end(), s.gen_tokens.begin());
+                if (suffix_ok) {
+                    auto post = server_.kv_cache_.plan_post_decode_capture(
+                        full_tokens, (int)prompt_len, s.keep_prefix_slot);
+                    if (post.active()) {
+                        const PrefixStoreEvent ev =
+                            engine_.capture_slot_prefix(idx, post.ticket());
+                        server_.kv_cache_.captured(
+                            post, ev, full_tokens, req.disk_cache_policy.mode,
+                            [this, &req, &s]() {
+                                return server_.session_replay_blob(req, s.emitter.get());
+                            },
+                            /*trim=*/false);
+                    }
+                }
+            }
+        }
+
         engine_.retire(idx);
         // A retirement may have released the blocks the head job needs.
         deferred_.clear_backoff();
@@ -990,7 +1071,7 @@ private:
         }
 
         // 4. Dequeue a fresh job from the queue (blocking only when fully idle).
-        if (live_slots_ == 0 && drains_.empty() && disk_loading_.empty()) {
+        if (live_slots_ == 0 && drains_.empty() && disk_loading_.empty() && !pflash_busy()) {
             // Fully idle: no stream is waiting on us, so give the scratch
             // memory back and park in a blocking dequeue.
             publish_live_count();
@@ -1027,9 +1108,15 @@ private:
         }
 
         if (live_slots_ == 0 && drains_.empty()) {
-            // Disk read(s) in flight while idle: wake on new arrivals
-            // or poll disk-read completion every 2 ms.
+            // Disk read(s) or PFlash compression in flight while idle:
+            // wake on new arrivals or poll without running residency release.
             cand.job = server_.dequeue_for(std::chrono::milliseconds(2));
+            if (!cand.job && pflash_busy()) {
+                std::unique_lock<std::mutex> lk(pflash_stage_.mu);
+                pflash_stage_.done_cv.wait_for(lk, std::chrono::milliseconds(2), [this] {
+                    return pflash_stage_.inflight == 0;
+                });
+            }
             if (cand.job) cand.source = JobSource::FreshQueue;
             return cand;
         }
@@ -1134,14 +1221,19 @@ private:
         // Unsupported engines never receive a plan, so cold fallback cannot
         // invalidate a valid entry.
         KvPlan cache_plan;
-        const bool prefix_supported =
-            server_.kv_cache_.plans(static_cast<bool>(req.images));
+        const int img_prefix_cap = req.images ? req.images->first_image_begin() : -1;
+        const bool prefix_supported = req.images
+            ? server_.kv_cache_.plans_text_head(img_prefix_cap)
+            : server_.kv_cache_.plans(false);
         if (prefix_supported) {
             KvPlanQuery query;
             query.owner = job;
             query.request_id = req.response_id.c_str();
             query.prompt = &req.prompt_tokens;
-            query.disk_policy = req.disk_cache_policy;
+            query.disk_policy = req.images
+                ? DiskPrefixCachePolicy{DiskPrefixCacheMode::Off, 0}
+                : req.disk_cache_policy;
+            query.max_prefix_tokens = img_prefix_cap;
             // The shared-prefix cut, as on the single-sequence path: found
             // once, before this request's own region joins the ring.
             const auto boundaries = find_all_boundaries(
@@ -1175,10 +1267,15 @@ private:
 
         // Admission only claims the slot and queues the prompt. Prefill
         // advances one chunk per engine step alongside live decode.
+        // When HTTP Unified PFlash v3 already compressed this prompt (preserving
+        // discarded units in ViewStore), skip Mode 5's duplicate 0.8B drafter
+        // forward on hip:1 and manage KVFlash's pool via GPU-K2 TF-Rewind.
+        cache_plan.plan.skip_mode5_drafter = (req.client_prompt_tokens >= 0);
         const PrefixStorePlan & requested_plan = cache_plan.plan;
         auto ar = req.images
             ? engine_.admit_images(
-                  next_request_id_, req.prompt_tokens, req.sampler, req.images)
+                  next_request_id_, req.prompt_tokens, req.sampler, req.images,
+                  prefix_supported ? &requested_plan : nullptr)
             : prefix_supported
             ? engine_.admit_with_prefix(
                   next_request_id_, req.prompt_tokens, req.sampler,
@@ -1304,6 +1401,7 @@ private:
         s.prompt_left = (int)req.prompt_tokens.size() - prefix.restored.tokens;
         s.prompt_new = s.prompt_left;
         s.cache_capture = std::move(prepared_capture);
+        s.keep_prefix_slot = cache_plan.restore_slot;
         s.n_gen_cap = std::min(
             n_gen_cap,
             engine_.max_context() - (int)req.prompt_tokens.size() + 1);
@@ -1352,6 +1450,7 @@ private:
                 {
                     std::lock_guard<std::mutex> lk(pflash_stage_.mu);
                     pflash_stage_.jobs.push_back(job);
+                    ++pflash_stage_.inflight;
                 }
                 pflash_stage_.cv.notify_one();
                 continue;
@@ -1640,6 +1739,20 @@ private:
             plan_prefill_slices_in_place(
                 prefill_candidates_, effective_limits, step_plan_.prefills,
                 rr_start);
+            for (PrefillSlice & slice : step_plan_.prefills) {
+                const SchedSlot & ps = slots_[(size_t)slice.slot];
+                if (!ps.job) continue;
+                // Bound any engine-internal generation buffer (e.g. TF-Rewind)
+                // strictly below the earliest ThinkingBudget forced-close token
+                // (and disable buffering under active grammar constraints) so
+                // committed KV always matches emitted tokens 1-to-1.
+                if (ps.job->req.sampler.constraint) {
+                    slice.max_tr_gen_tokens = 0;
+                } else if (!ps.budget.settled()) {
+                    slice.max_tr_gen_tokens =
+                        ps.budget.remaining_before_forced_close();
+                }
+            }
         }
         long_prompt_in_step_ = std::any_of(
             step_plan_.prefills.begin(), step_plan_.prefills.end(),
@@ -1907,10 +2020,17 @@ private:
                 const ParsedRequest & captured_req = s.job->req;
                 server_.kv_cache_.captured(
                     s.cache_capture, out.prefix_store, captured_req.prompt_tokens,
-                    captured_req.disk_cache_policy.mode,
+                    captured_req.images
+                        ? DiskPrefixCacheMode::Off
+                        : captured_req.disk_cache_policy.mode,
                     [this, &captured_req]() {
                         return server_.session_replay_blob(captured_req, nullptr);
                     });
+                if (out.prefix_store.status == PrefixStoreEvent::Status::saved) {
+                    s.keep_prefix_slot =
+                        EngineCheckpoints::of(out.prefix_store.ticket.checkpoint)
+                            .cache_slot();
+                }
                 if (out.prefix_store.status == PrefixStoreEvent::Status::saved &&
                     out.status != PrefillStatus::completed &&
                     out.status != PrefillStatus::failed &&
@@ -1961,7 +2081,22 @@ private:
                     s.prefill_s = admit_timing(
                         s.started_at, s.admitted_at, s.decode_started_at).prefill_s;
                 }
-                advance_slot(s, out.token);
+                for (int32_t tok : out.committed_tokens) {
+                    if (s.finished) break;
+                    advance_slot(s, tok);
+                    if (!s.gen_tokens.empty() && s.gen_tokens.back() != tok) {
+                        // Fail-closed defense: committed engine KV holds `tok`, so never
+                        // ignore or continue past an unexpected budget substitution.
+                        s.error = to_response_error(
+                            {GenerateErrorCode::DecodeFailed,
+                             "prefill committed token diverged from budget substitution"});
+                        s.finished = true;
+                        break;
+                    }
+                }
+                if (!s.finished) {
+                    advance_slot(s, out.token);
+                }
             }
         }
     }

@@ -24,9 +24,11 @@
 #include "common/adaptive_spec_width.h"
 #include "common/batching/batch_step_common.h"
 #include "common/batching/dense_batch_policy.h"
+#include "common/batching/kv_slot_residency.h"
 #include "common/batching/pinned_readback.h"
 #include "common/batching/batch_engine.h"
 #include "common/batching/paged_kv_offload.h"
+#include "common/kvflash_think_rewind.h"
 #include "common/dflash/dflash2_head.h"
 #include "common/dflash/dflash_draft_kv.h"
 #include "common/dflash/dflash_feature_ring.h"
@@ -37,10 +39,14 @@
 
 #include <algorithm>
 #include <chrono>
+#include <condition_variable>
 #include <cstdint>
+#include <deque>
 #include <map>
 #include <memory>
+#include <mutex>
 #include <optional>
+#include <thread>
 #include <vector>
 
 namespace luce::common {
@@ -71,7 +77,9 @@ public:
                     int long_mixed_prefill_tokens = 4096,
                     int long_prefill_threshold = 768,
                     int idle_prefill_tokens = 4096,
-                    int prefill_quantum = 512);
+                    int prefill_quantum = 512,
+                    bool target_is_uma = false,
+                    int kvflash_tokens = 0);
     ~Qwen35BatchEngine() override;
 
     // Destroy every graph that captures draft-weight tensors. Qwen35Backend
@@ -81,6 +89,15 @@ public:
     // Destroy the cached paged-tree target graph (called before freeing target
     // weights/scratch during park, compress_batch or release_scratch).
     void release_target_graphs();
+    // Swap-group residency lifecycle: quiesce async scoring and release all
+    // device views/graphs before Qwen35Backend frees its target/draft buffers,
+    // then rebind them after reinstate() rebuilds cache_ with the same layout.
+    bool release_device_state(std::string & error);
+    bool reinstate_device_state(std::string & error);
+    int  kvflash_think_rewind_tokens() const { return kvflash_think_rewind_n_; }
+    size_t kvflash_k2_device_bytes() const {
+        return kvflash_ ? kvflash_->k2_device_bytes_allocated() : 0;
+    }
 
     int slot_count() const override { return slots_.slot_count(); }
     int max_context() const override { return slots_.max_context(); }
@@ -91,8 +108,11 @@ public:
 
     void discard_prefix_store(PrefixStoreRef checkpoint) override;
     bool arm_followup_capture(int slot, PrefixCaptureTicket ticket, int restored_tokens) override;
+    bool slot_committed_history(int slot, std::vector<int32_t> & out) const override;
+    PrefixStoreEvent capture_slot_prefix(int slot, PrefixCaptureTicket ticket) override;
     size_t estimate_prefix_state_bytes(int tokens) const override;
     bool drop_prefix_kv(PrefixStoreRef checkpoint) override;
+    bool prefix_checkpoint_restorable(PrefixStoreRef checkpoint) const override;
 
     AdmitResult admit(uint64_t request_id,
                       const std::vector<int32_t> & prompt,
@@ -123,6 +143,10 @@ public:
         return slots_.kv_offload_footprint(slot);
     }
     bool offload_kv(int slot, size_t bytes, std::string & error) override {
+        if (kvflash_) {
+            error = "whole-slot dense KV offload is disabled under KVFlash";
+            return false;
+        }
         return offload_.suspend(slot, bytes, error);
     }
     bool restore_kv(int slot, std::string & error) override;
@@ -135,7 +159,8 @@ public:
     AdmitResult admit_images(uint64_t request_id,
                              const std::vector<int32_t> & prompt,
                              const SamplerCfg & sampler,
-                             const ImagePromptHandle & images) override;
+                             const ImagePromptHandle & images,
+                             const PrefixStorePlan * prefix = nullptr) override;
 
     bool token_is_eos(int32_t token) const override;
     int max_decode_tokens() const override {
@@ -146,9 +171,13 @@ public:
 private:
     struct PrefillStage {
         bool ready = false;
+        bool deferred = false;
         int kv_pos = 0;
         int chunk = 0;
         bool commit = false;
+        bool tr_pushed = false;
+        int res_tokens = 0;
+        int prefix_res_tokens = 0;
         std::vector<int64_t> rows;
         int first_new_block = 0;
         std::vector<int32_t> new_blocks;
@@ -189,15 +218,41 @@ private:
     static constexpr int kIdlePrefillChunk = 2048;
     DenseStepLimitsConfig limits_cfg_;
 
+    AdmitResult admit_cold(uint64_t request_id,
+                           const std::vector<int32_t> & prompt,
+                           const SamplerCfg & sampler,
+                           bool skip_mode5_drafter);
     bool block_table_delta_fits(int slot, int first_block, size_t count) const;
     bool upload_block_table_delta(int slot, int first_block,
                                   const int32_t * blocks, size_t count);
+    bool kvflash_init_slot(int slot, const std::vector<int32_t> & prompt,
+                           const uint32_t * shared_blocks,
+                           uint32_t shared_block_count, int shared_tokens,
+                           bool skip_drafter = false);
+    bool kvflash_sync_slot_table(int slot, int cur_pos, int chunk_start_pos,
+                                 int & out_res_tokens, int & out_prefix_res_tokens);
+    void kvflash_clear_slot(int slot);
+    void kvflash_enqueue_score(int slot, const std::vector<int32_t> & prompt);
+    bool kvflash_score_pending(int slot);
+    bool kvflash_take_score(int slot, std::vector<float> & out_scores,
+                            double & out_ms, int & out_segs);
+    enum class TrOutcome : uint8_t { KeepPass1 = 0, Rewound, Failed };
+    void kvflash_tr_arm_at_r(int slot, int r_pos, int prompt_end,
+                             const std::vector<int> & m5_picked);
+    TrOutcome kvflash_tr_evaluate(int slot, bool is_early_eos);
+    void kvflash_start_scorer_thread();
+    void kvflash_stop_scorer_thread();
+    bool init_slot_feature_mirrors();
+    void free_slot_feature_mirrors();
     void fail_prefill(int slot, std::vector<PrefillOutput> & outputs,
                               const char * log_message,
                               const char * client_message);
     // Stages one prompt chunk; its input embeddings go to `embeddings`.
     PrefillStage stage_prefill_chunk(int slot, int max_tokens, float * embeddings,
-                                     std::vector<PrefillOutput> & outputs);
+                                     std::vector<PrefillOutput> & outputs,
+                                     bool * kvflash_mutated = nullptr,
+                                     bool * armed_commit_claimed = nullptr,
+                                     bool allow_defer_score = false);
     // Samples logits row `logits_row` of `src_logits` for `slot`: the graph's
     // argmax when greedy, else the row's top-N candidates when they suffice,
     // else the full row read into `logits`.
@@ -240,6 +295,7 @@ private:
     PrefixStoreEvent capture_prefix(
         int slot, PrefixCaptureTicket ticket);
     int checkpoint_index(PrefixStoreRef checkpoint) const;
+    bool kvflash_snapshot_matches(PrefixStoreRef checkpoint) const;
     void unpin_gpu_prefix(int index);
     void unpin_all_gpu_prefixes();
     // Unpins the least recently used pin that is not `skip_index`; false when
@@ -271,6 +327,67 @@ private:
     Qwen35Backend & b_;
     Qwen35SlotManager  slots_;
     PagedKvOffload offload_;
+    std::unique_ptr<KvSlotResidency> kvflash_;
+    std::vector<uint64_t> kvflash_uploaded_epoch_;
+    std::vector<int>      kvflash_res_tokens_;
+    std::vector<int>      kvflash_slot_r_;
+    std::vector<uint8_t>  kvflash_recalled_;
+    std::vector<uint8_t>  kvflash_skip_drafter_;
+    std::vector<int32_t>  kvflash_active_blocks_;
+    enum class TrPhase : uint8_t { Inactive = 0, ArmedAtR, CapturingThink, Done };
+    struct ThinkRewindSlot {
+        TrPhase              phase = TrPhase::Inactive;
+        int                  r_pos = -1;
+        int                  deferred_arm_pos = -1;
+        int                  orig_prompt_len = 0;
+        int                  think_q_count = 0;
+        int32_t              pending_tok = -1;
+        std::mt19937_64      saved_rng{};
+        PrefixSnapshot       r_snap;
+        std::vector<int>     m5_picked;
+        std::vector<float>   q_buf;
+        std::vector<int32_t> committed_toks;
+        PrefixStoreEvent     pass1_capture;
+        void clear() {
+            phase = TrPhase::Inactive;
+            r_pos = -1;
+            deferred_arm_pos = -1;
+            orig_prompt_len = 0;
+            think_q_count = 0;
+            pending_tok = -1;
+            free_prefix_snapshot(r_snap);
+            m5_picked.clear();
+            q_buf.clear();
+            committed_toks.clear();
+            pass1_capture = {};
+        }
+    };
+    int kvflash_think_rewind_n_ = 0;
+    std::vector<ThinkRewindSlot> kvflash_tr_slots_;
+    std::vector<KvSlotResidency::Snapshot> kvflash_prefix_snapshots_;
+    struct KvFlashScoreJob {
+        int slot = -1;
+        uint64_t gen = 0;
+        int chunk_tokens = 64;
+        std::vector<int32_t> prompt;
+    };
+    struct KvFlashScoreSlot {
+        uint64_t gen = 0;
+        bool pending = false;
+        bool ready = false;
+        bool ok = false;
+        double ms = 0.0;
+        int segs = 0;
+        std::vector<float> scores;
+    };
+    std::mutex kvflash_score_mu_;
+    std::condition_variable kvflash_score_cv_;
+    std::deque<KvFlashScoreJob> kvflash_score_q_;
+    std::vector<KvFlashScoreSlot> kvflash_score_slots_;
+    std::thread kvflash_score_thread_;
+    bool kvflash_score_stop_ = false;
+    bool kvflash_async_enabled_ = false;
+    bool target_is_uma_ = false;
     int64_t         scratch_row_ = 0;
     FixedChainConfig fixed_chain_;
     bool            fixed_chain_ready_ = false;
@@ -320,6 +437,10 @@ private:
     std::unique_ptr<BlockingRowPool> chain_sampled_pool_;
     ggml_context *  feature_view_ctx_ = nullptr;
     std::vector<DraftFeatureMirror> slot_feature_mirrors_;
+    // Lowest logical position whose target features are valid for each slot's
+    // current occupant (0 for cold admit; plan.restore.tokens after a paged
+    // prefix restore, which omits target feature history).
+    std::vector<int> slot_feature_valid_from_;
     // Per-slot draft KV state sized for fixed_chain_.width; narrower batched
     // rounds use views of its leading noise/append rows.
     std::vector<std::unique_ptr<DraftKvState>> slot_draft_kv_;
@@ -369,6 +490,7 @@ private:
     std::vector<int32_t>     seq_lens_;
     std::vector<int> restored_kv_checkpoint_;
     std::vector<int> restored_kv_tokens_;
+    std::vector<uint64_t> restored_kv_generation_;
     std::vector<int32_t>     query_slot_ids_;
     std::vector<int32_t>     query_positions_;
     std::vector<int32_t>     logits_rows_;

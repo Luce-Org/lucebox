@@ -1525,9 +1525,12 @@ json build_props_body(const ServerConfig & config,
         // the daemon is alive by construction.
         {"daemon", {{"alive", true}}},
         {"kvflash", {
-            {"enabled",     config.kvflash_enabled},
-            {"pool_tokens", config.kvflash_pool_tokens},
-            {"mode",        config.kvflash_recall_mode},
+            {"enabled",         config.kvflash_enabled},
+            {"pool_tokens",     config.kvflash_pool_tokens},
+            {"per_slot_tokens", config.kvflash_per_slot_tokens},
+            {"mode",            config.kvflash_recall_mode},
+            {"think_rewind",    config.kvflash_think_rewind},
+            {"scorer_gpu",      config.kvflash_scorer_gpu},
         }},
         {"api", {{"endpoints", kApiEndpoints}}},
         // Capability flags surfaced for clients that don't want to crack
@@ -1976,7 +1979,8 @@ HttpServer::HttpServer(luce::engine::LuceEngine & engine,
         // they leave the RAM store and at shutdown, read on a RAM miss, so neither a restart nor an eviction turns a
         // shortened conversation cold. Their identity is the disk cache's (model, template, context) and the paging
         // rules' version; the directory starts with a dot, so the KV cache's scan skips it.
-        if (!disk_cache_.disabled()) {
+        if (!disk_cache_.disabled() &&
+            config_.disk_cache_policy.mode != DiskPrefixCacheMode::Off) {
             std::string identity;
             for (uint8_t b : compute_disk_cache_salt(config_)) {
                 char hex_byte[3];
@@ -3501,8 +3505,7 @@ bool HttpServer::validate_request_context(
     req.routed = routed;
     const int prompt_tokens = (int) req.prompt_tokens.size();
     const bool pflash_will_run =
-        !req.images && config_.pflash &&
-        drafter_tokenizer_ != nullptr &&
+        !req.images && http_pflash_active() &&
         prompt_tokens >= config_.pflash_threshold;
     if (trims_reply(routed, req.max_output_from_client, pflash_will_run)) {
         const int fitted =
@@ -3564,6 +3567,13 @@ RoutingAdmission HttpServer::enqueue_request_and_wait(SocketHandle fd, ParsedReq
     job.req = std::move(req);
     job.report_admission = report_admission;
     job.waiting = waiting;
+    // A polite client that half-closes immediately after sending its request
+    // (`write + shutdown(SHUT_WR)`) is already ReadClosed on entry. Track
+    // whether the peer started Connected so a later Connected -> ReadClosed
+    // transition while no SSE prefill heartbeat is active cancels the job
+    // instead of leaking a zombie slot until generation completes.
+    bool saw_connected =
+        http_detail::inspect_peer_socket(fd) == http_detail::PeerSocketState::Connected;
     enqueue(&job);
 
     // The worker can spend minutes in prefill before its first token. Keep the
@@ -3580,10 +3590,24 @@ RoutingAdmission HttpServer::enqueue_request_and_wait(SocketHandle fd, ParsedReq
         const auto peer_state = http_detail::inspect_peer_socket(fd);
         if (peer_state == http_detail::PeerSocketState::Disconnected) {
             job.client_disconnected.store(true, std::memory_order_release);
+        } else if (peer_state == http_detail::PeerSocketState::Connected) {
+            saw_connected = true;
+            maybe_send_job_heartbeat(&job, /*peer_read_closed=*/false);
         } else {
-            maybe_send_job_heartbeat(
-                &job,
-                peer_state == http_detail::PeerSocketState::ReadClosed);
+            // PeerSocketState::ReadClosed: probe with 1s SSE heartbeats when a
+            // prefill stream is open; otherwise a Connected -> ReadClosed
+            // transition means the peer closed mid-flight (e.g. non-streaming
+            // timeout or queued request abort).
+            bool stream_ready = false;
+            {
+                std::lock_guard<std::mutex> wlock(job.write_mu);
+                stream_ready = job.stream_ready;
+            }
+            if (stream_ready) {
+                maybe_send_job_heartbeat(&job, /*peer_read_closed=*/true);
+            } else if (saw_connected && !job.req.stream) {
+                job.client_disconnected.store(true, std::memory_order_release);
+            }
         }
         lock.lock();
     }
@@ -5498,7 +5522,8 @@ std::string HttpServer::apply_unified_view(
             call.residency_action = resolve_draft_residency_action(
                 config_.draft_residency,
                 DraftResidencyContext{DraftResidencyUse::PFlashCompress, config_.lazy_draft,
-                                      !config_.draft_path.empty()});
+                                      !config_.draft_path.empty(),
+                                      config_.pflash_drafter_off_target});
             const auto started = std::chrono::steady_clock::now();
             result = backend_.compress(call);
             compress_ms = std::chrono::duration<double, std::milli>(
@@ -6311,8 +6336,7 @@ HttpServer::PreparedPrompt HttpServer::prepare_prompt(
         return prepared;
     }
 
-    if (config_.pflash &&
-        drafter_tokenizer_ != nullptr) {
+    if (http_pflash_active()) {
         const int prompt_tokens = (int) req.prompt_tokens.size();
         const bool should_compress =
             prompt_tokens >= config_.pflash_threshold;

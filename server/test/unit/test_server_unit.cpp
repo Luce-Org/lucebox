@@ -448,6 +448,10 @@ struct HttpServerTestAccess {
     }
     static void handle_client(HttpServer & server, int fd) { server.handle_client(fd); }
     static void process_job(HttpServer & server, ServerJob * job) { server.process_job(job); }
+    static RoutingAdmission enqueue_request_and_wait(HttpServer & server, int fd, ParsedRequest req) {
+        return server.enqueue_request_and_wait(fd, std::move(req));
+    }
+    static ServerJob * dequeue(HttpServer & server) { return server.dequeue(); }
     static void broadcast_token(HttpServer & server, const std::string & text) { server.broadcast_token(text); }
 #endif
     static std::string apply_pflash_compression(
@@ -7468,6 +7472,26 @@ TEST_CASE(ServerUnitFixture, test_draft_residency_pflash_auto) {
             DraftResidencyUse::PFlashCompress,
             /*low_vram_hint=*/true,
             /*has_decode_draft=*/true,
+        });
+    TEST_ASSERT(action == DraftResidencyAction::ReleaseAfterUse);
+
+    action = resolve_draft_residency_action(
+        DraftResidencyPolicy::Auto,
+        DraftResidencyContext{
+            DraftResidencyUse::PFlashCompress,
+            /*low_vram_hint=*/false,
+            /*has_decode_draft=*/true,
+            /*off_target_gpu=*/true,
+        });
+    TEST_ASSERT(action == DraftResidencyAction::KeepLoaded);
+
+    action = resolve_draft_residency_action(
+        DraftResidencyPolicy::RequestScoped,
+        DraftResidencyContext{
+            DraftResidencyUse::PFlashCompress,
+            /*low_vram_hint=*/false,
+            /*has_decode_draft=*/true,
+            /*off_target_gpu=*/true,
         });
     TEST_ASSERT(action == DraftResidencyAction::ReleaseAfterUse);
 }
@@ -17495,13 +17519,14 @@ TEST_CASE(ServerUnitFixture, test_props_model_card_wholesale_sidecar) {
 
 TEST_CASE(ServerUnitFixture, test_kvflash_recall_mode_is_the_backends_reselect_mode) {
     using luce::server::kvflash_recall_mode;
-    TEST_ASSERT(kvflash_recall_mode("qwen35", "4", "qk", "exact") == "prefill-reselect=4");  // the default profile
-    TEST_ASSERT(kvflash_recall_mode("qwen35", "4", "lru", "exact").empty());   // --kvflash-policy lru turns recall off
-    TEST_ASSERT(kvflash_recall_mode("qwen35", "4", "qk", "pflash2").empty());  // mode 4 needs the exact scorer
-    TEST_ASSERT(kvflash_recall_mode("qwen35", "5", "qk", "exact").empty());    // retired mode
-    TEST_ASSERT(kvflash_recall_mode("qwen35", "0", "qk", "exact").empty());    // the user turned recall off
-    TEST_ASSERT(kvflash_recall_mode("qwen35", "", "qk", "exact").empty());
-    TEST_ASSERT(kvflash_recall_mode("gemma4", "4", "qk", "exact").empty());    // no recall on other architectures
+    TEST_ASSERT(kvflash_recall_mode("qwen35", "4", "drafter", "exact").empty());   // standalone mode 4 is retired
+    TEST_ASSERT(kvflash_recall_mode("qwen35", "4", "lru", "exact").empty());       // --kvflash-policy lru turns recall off
+    TEST_ASSERT(kvflash_recall_mode("qwen35", "5", "drafter", "exact") == "prefill-reselect=5");  // mode 5 (PFlash v3)
+    TEST_ASSERT(kvflash_recall_mode("qwen35", "5", "lru", "exact").empty());       // --kvflash-policy lru turns recall off
+    TEST_ASSERT(kvflash_recall_mode("qwen35", "3", "drafter", "exact").empty());   // retired mode
+    TEST_ASSERT(kvflash_recall_mode("qwen35", "0", "drafter", "exact").empty());   // the user turned recall off
+    TEST_ASSERT(kvflash_recall_mode("qwen35", "", "drafter", "exact").empty());
+    TEST_ASSERT(kvflash_recall_mode("gemma4", "5", "drafter", "exact").empty());   // no recall on other architectures
 }
 
 TEST_CASE(ServerUnitFixture, test_props_kvflash_disabled_without_the_flag) {
@@ -17523,14 +17548,14 @@ TEST_CASE(ServerUnitFixture, test_props_kvflash_reports_pool_and_recall) {
     cfg.arch                = "qwen35";
     cfg.kvflash_enabled     = true;
     cfg.kvflash_pool_tokens = 16384;
-    cfg.kvflash_recall_mode = luce::server::kvflash_recall_mode("qwen35", "4", "qk", "exact");
+    cfg.kvflash_recall_mode = luce::server::kvflash_recall_mode("qwen35", "5", "drafter", "");
     Tokenizer   tok;
     PrefixCache pc(0, tok);
     ToolMemory  tm;
     json body = build_props_body(cfg, pc, tm);
     TEST_ASSERT(body["kvflash"]["enabled"].get<bool>());
     TEST_ASSERT(body["kvflash"]["pool_tokens"].get<int>() == 16384);
-    TEST_ASSERT(body["kvflash"]["mode"].get<std::string>() == "prefill-reselect=4");
+    TEST_ASSERT(body["kvflash"]["mode"].get<std::string>() == "prefill-reselect=5");
 }
 
 TEST_CASE(ServerUnitFixture, test_props_model_card_null_on_family_fallback) {
@@ -20778,6 +20803,38 @@ TEST_CASE(ServerUnitFixture, test_unified_shortened_chat_survives_a_restart_thro
     TEST_ASSERT_MSG(lost.prepared[1].compressed &&
                     !lost.prepared[1].pflash_stats["unified"].value("continued", true),
                     lost.prepared[1].pflash_stats.dump());
+
+    // Populated .pflash-views directory with --disk-prefix-cache off: do not index, read, or write disk views.
+    rm_rf(dir);
+    const std::string views_dir = dir + "/.pflash-views";
+    size_t seeded_files = 0;
+    UnifiedOptions off_populated;
+    off_populated.disk_dir = dir;
+    off_populated.restart_at = 1;
+    off_populated.before_restart = [&] (ServerConfig & cfg) {
+        for (const auto & entry : std::filesystem::directory_iterator(views_dir)) {
+            if (entry.is_regular_file()) ++seeded_files;
+        }
+        TEST_ASSERT(seeded_files > 0);
+        cfg.disk_cache_policy.mode = DiskPrefixCacheMode::Off;
+    };
+    const auto off_run = run_unified_session({turn1, turn1, turn2}, nullptr, nullptr, 64, unified_fruit_score, 0, 0.3f,
+                                             nullptr, 65536, off_populated);
+    TEST_ASSERT_MSG(off_run.unified.value("disk_views", -1) == 0, off_run.unified.dump());
+    TEST_ASSERT_MSG(off_run.unified["counts"].value("disk_view", 0) == 0, off_run.unified.dump());
+    TEST_ASSERT_MSG(!off_run.prepared[1].pflash_stats["unified"].value("disk_view", false) &&
+                    off_run.calls_after[1] == off_run.calls_after[0] + 1,
+                    off_run.prepared[1].pflash_stats.dump());
+    TEST_ASSERT_MSG(off_run.prepared[2].pflash_stats["unified"].value("continued", false) &&
+                    !off_run.prepared[2].pflash_stats["unified"].value("disk_view", false),
+                    off_run.prepared[2].pflash_stats.dump());
+    TEST_ASSERT(off_run.served_text[2].find("Line 60: plain filler text here mango") != std::string::npos);
+    size_t after_files = 0;
+    for (const auto & entry : std::filesystem::directory_iterator(views_dir)) {
+        if (entry.is_regular_file()) ++after_files;
+    }
+    TEST_ASSERT(after_files == seeded_files);
+    rm_rf(dir);
 }
 
 TEST_CASE(ServerUnitFixture, test_unified_one_line_paste_is_paged_inline) {
@@ -23153,4 +23210,349 @@ TEST_CASE(ServerUnitFixture, test_arm_followup_capture_arms_deep_capture_after_f
     TEST_ASSERT(backend.engine.armed_target_tokens > 3);
     TEST_ASSERT(backend.engine.saved_events >= 2);
 }
+
+TEST_CASE(ServerUnitFixture, test_concurrent_post_decode_prefix_capture_and_fallback) {
+    const std::string path = write_deepseek_marker_tokenizer_fixture();
+    Tokenizer tokenizer;
+    TEST_ASSERT(tokenizer.load_from_gguf(path.c_str()));
+
+    auto backend = std::make_unique<DiskPayloadBackend>();
+    DiskPayloadBackend & raw_backend = *backend;
+    struct PostDecodeEngine final : BatchEngine {
+        int max_restorable_tokens = 0;
+        int slot_count() const override { return 2; }
+        int max_context() const override { return 2048; }
+        bool supports_prefix_store() const override { return true; }
+        bool prefix_store_in_backend_snapshots() const override { return true; }
+        size_t estimate_prefix_store_bytes(int tokens) const override {
+            return (size_t)tokens * 16;
+        }
+        bool prefix_checkpoint_restorable(PrefixStoreRef ref) const override {
+            return max_restorable_tokens <= 0 || ref.tokens <= max_restorable_tokens;
+        }
+        bool token_is_eos(int32_t token) const override { return token == 2; }
+        StepPlanLimits step_plan_limits(int) const override { return {2, 2, 4, 2}; }
+        AdmitResult admit(uint64_t, const std::vector<int32_t> &, const SamplerCfg &) override {
+            return {};
+        }
+        StepResult step(const StepPlan &) override { return {}; }
+        void retire(int) override {}
+    } batch_engine;
+
+    LuceEngine engine(std::move(backend));
+    ServerConfig cfg;
+    cfg.concurrent_prefix_cache = true;
+    HttpServer server(engine, tokenizer, cfg);
+    BackendCheckpoints checkpoints(raw_backend);
+    EngineCheckpoints engine_checkpoints(batch_engine, checkpoints);
+    KvCache & kv = SchedulerTestHarness::kv_cache(server);
+    kv.attach_engine(engine_checkpoints);
+
+    // Seed an existing prompt checkpoint in slot 0 (length 300).
+    std::vector<int32_t> prompt(300, 10);
+    prompt.front() = 1;
+    prompt.back() = 3;
+    raw_backend.slots[0] = DiskPayloadBackend::make(300);
+    PrefixCache & pc = SchedulerTestHarness::prefix_cache(server);
+    pc.confirm_inline_snap(0, 300, prompt, /*protect=*/false, 4800);
+
+    // Simulate 400 generated tokens committed at retire() (total 700 tokens).
+    std::vector<int32_t> full_tokens = prompt;
+    for (int i = 0; i < 400; ++i) full_tokens.push_back(20 + (i % 50));
+
+    auto post = kv.plan_post_decode_capture(full_tokens, (int)prompt.size(), /*keep_slot=*/0);
+    TEST_ASSERT(post.active());
+    const int post_slot = EngineCheckpoints::of(post.ticket().checkpoint).cache_slot();
+    TEST_ASSERT(post_slot != 0);
+    TEST_ASSERT(post.ticket().checkpoint.tokens == 700);
+
+    raw_backend.slots[post_slot] = DiskPayloadBackend::make(700);
+    PrefixStoreEvent ev;
+    ev.ticket = post.ticket();
+    ev.status = PrefixStoreEvent::Status::saved;
+    ev.bytes = 11200;
+    kv.captured(post, ev, full_tokens, DiskPrefixCacheMode::Off, {}, /*trim=*/false);
+
+    // 1) Interleaved-thinking next turn echoing prompt + generated hits full 700!
+    std::vector<int32_t> interleaved_next = full_tokens;
+    interleaved_next.push_back(99);
+    TEST_ASSERT(pc.fast_cached_prefix_len(interleaved_next) == 700);
+
+    // 2) Non-interleaved next turn that stripped <think> STILL falls back to slot 0 (300)!
+    std::vector<int32_t> stripped_next = prompt;
+    stripped_next.push_back(777);
+    TEST_ASSERT(pc.fast_cached_prefix_len(stripped_next) == 300);
+
+    // 3) P1 #10 regression: post-decode reservation with trim=false must NOT credit
+    // retained strict-prefix ancestors against max_resident_bytes.
+    {
+        PrefixCache bounded(4, tokenizer, 14000);
+        bounded.set_prunes_superseded(true);
+        std::vector<int32_t> anc(200, 10);
+        anc.front() = 1;
+        bounded.confirm_inline_snap(1, 200, anc, /*protect=*/false, 3200);
+        bounded.confirm_inline_snap(0, 300, prompt, /*protect=*/false, 4800);
+        // Total resident = 8000. Adding a 700-tok post-decode capture (8000 B) cannot
+        // fit alongside both slot 0 (4800) and slot 1 (3200) since 8000+8000=16000>14000.
+        // Without credit_superseded=false, slot 1 (3200 B) would be wrongly credited
+        // as reclaimed even though trim=false keeps it, pushing total to 16000 > 14000!
+        const std::vector<int> bounds = {700};
+        auto res = bounded.reserve_inline_snap(
+            full_tokens, 300, /*prefer_tools_boundary=*/false, /*forced_cut=*/700,
+            /*restore_source_slot=*/0, [](int) -> size_t { return 8000; },
+            /*reachable_from=*/0, /*restore_point_spacing=*/0,
+            /*forced_cut_learned=*/false, /*restore_kv_slot=*/0, &bounds,
+            /*credit_superseded=*/false);
+        if (res.active()) {
+            res.commit(full_tokens, 8000);
+            TEST_ASSERT(bounded.resident_bytes() <= bounded.max_resident_bytes());
+        }
+    }
+
+    // 4) P2 #1 regression: a state-only backup must NOT select a sparse (!dense_kv)
+    // descendant as its dense KV source.
+    {
+        PrefixCache sparse_pc(4, tokenizer, 0);
+        std::vector<int32_t> anc(200, 10);
+        anc.front() = 1;
+        sparse_pc.confirm_inline_snap(0, 200, anc, /*protect=*/false, 3200);
+        sparse_pc.mark_state_only(0, 256);
+        sparse_pc.confirm_inline_snap(1, 700, full_tokens, /*protect=*/false, 11200);
+        sparse_pc.set_dense_kv(1, false);
+        TEST_ASSERT(sparse_pc.kv_source_slot(0) == -1);
+        // Once a dense descendant exists, slot 0 selects that dense slot (2), not sparse slot 1.
+        sparse_pc.confirm_inline_snap(2, 300, prompt, /*protect=*/false, 4800);
+        sparse_pc.set_dense_kv(2, true);
+        TEST_ASSERT(sparse_pc.kv_source_slot(0) == 2);
+        // Orphan cleanup drops state-only backup whose ONLY descendant is sparse!
+        PrefixCache orphan_pc(4, tokenizer, 0);
+        orphan_pc.set_state_backup_bytes(256);
+        orphan_pc.confirm_inline_snap(0, 200, anc, /*protect=*/false, 3200);
+        orphan_pc.mark_state_only(0, 256);
+        orphan_pc.confirm_inline_snap(1, 700, full_tokens, /*protect=*/false, 11200);
+        orphan_pc.set_dense_kv(1, false);
+        const auto dropped = orphan_pc.take_orphaned_state_backups();
+        TEST_ASSERT(dropped.size() == 1 && dropped[0] == 0);
+        // Pruning behind a sparse newest checkpoint must NOT demote dense ancestors to state-only.
+        PrefixCache prune_pc(4, tokenizer, 0);
+        prune_pc.set_state_backup_bytes(256);
+        prune_pc.confirm_inline_snap(0, 200, anc, /*protect=*/false, 3200);
+        prune_pc.confirm_inline_snap(1, 300, prompt, /*protect=*/false, 4800);
+        prune_pc.confirm_inline_snap(2, 700, full_tokens, /*protect=*/false, 11200);
+        prune_pc.set_dense_kv(2, false);
+        std::vector<int> keep_state;
+        (void)prune_pc.prune_superseded_ancestors(2, nullptr, &keep_state);
+        TEST_ASSERT(keep_state.empty());
+    }
+
+    // 5) ThinkingBudget::remaining_before_forced_close() bounds committed tokens
+    // so loop closing is never delayed inside a TF-Rewind preamble burst.
+    {
+        luce::common::BudgetHook hook;
+        hook.close_token_ids = {99};
+        hook.marker_token_ids = {99};
+        hook.hard_limit_remaining = 10;
+        hook.loop_span = 4;
+        hook.loop_repeats = 2;
+        luce::common::ThinkingBudget tb(hook, 1000);
+        // First 4 tokens cannot trigger loop_repeats=2; 5th token can.
+        TEST_ASSERT(tb.remaining_before_forced_close() == 4);
+        for (int i = 0; i < 4; ++i) {
+            auto d = tb.apply(42);
+            TEST_ASSERT(!d.cut && !tb.looping());
+        }
+        // After 4 tokens, one window has count=1, so the very next token can loop.
+        TEST_ASSERT(tb.remaining_before_forced_close() == 0);
+        auto d5 = tb.apply(42);
+        TEST_ASSERT(!d5.cut && tb.looping());
+        TEST_ASSERT(tb.remaining_before_forced_close() == 0);
+    }
+
+    // 6) Deferred 1-token ArmedAtR prefill must emit a valid `advanced` PrefillOutput
+    // matching validate_step_result()'s one-output-per-selected-slice contract.
+    {
+        BatchEngine::StepPlan plan;
+        plan.prefills.push_back({0, 1});
+        plan.prefills.push_back({1, 1});
+        BatchEngine::StepResult res;
+        BatchEngine::PrefillOutput out0;
+        out0.slot = 0;
+        out0.status = BatchEngine::PrefillOutput::Status::completed;
+        out0.token = 7;
+        BatchEngine::PrefillOutput out1;
+        out1.slot = 1;
+        out1.status = BatchEngine::PrefillOutput::Status::advanced;
+        out1.token = -1;
+        res.prefills.push_back(out0);
+        res.prefills.push_back(out1);
+        TEST_ASSERT(validate_step_result(plan, res, /*slot_count=*/2).empty());
+        // Omitting the deferred slot must be rejected by validate_step_result().
+        res.prefills.pop_back();
+        TEST_ASSERT(!validate_step_result(plan, res, /*slot_count=*/2).empty());
+
+        // P0-B contract: an isolated per-slot prefill failure alongside a live
+        // decode lane is a valid StepResult (must not abort unrelated live slots).
+        BatchEngine::StepPlan mixed_plan;
+        mixed_plan.decode.push_back({0, 11});
+        mixed_plan.prefills.push_back({1, 64});
+        BatchEngine::StepResult mixed_res;
+        BatchEngine::DecodeOutput dec0;
+        dec0.slot = 0;
+        dec0.token = 12;
+        mixed_res.decode.push_back(dec0);
+        BatchEngine::PrefillOutput fail1;
+        fail1.slot = 1;
+        fail1.status = BatchEngine::PrefillOutput::Status::failed;
+        fail1.error = "kvflash host RAM archive budget exhausted";
+        mixed_res.prefills.push_back(fail1);
+        TEST_ASSERT(validate_step_result(mixed_plan, mixed_res, /*slot_count=*/2).empty());
+    }
+
+    // 7) Vision text-head prefix caching V1: plans_text_head & max_prefix_tokens
+    // cap both lookup and capture at first_image_begin (never aliasing post-image pixels).
+    {
+        TEST_ASSERT(!kv.plans(true));
+        TEST_ASSERT(!kv.plans_text_head(0));
+        TEST_ASSERT(!kv.plans_text_head(-1));
+        TEST_ASSERT(kv.plans_text_head(300));
+
+        // Prompt matches cached 700-tok checkpoint, but an image starts at token 350:
+        // capped plan must restore slot 0 (300 <= 350), NEVER post-image slot 700!
+        std::vector<int32_t> vis_prompt = full_tokens;
+        vis_prompt.push_back(88);
+        const std::vector<int> vis_bounds = {300, 320, 700};
+        KvPlanQuery q;
+        q.prompt = &vis_prompt;
+        q.precomputed_boundaries = &vis_bounds;
+        q.max_prefix_tokens = 350;
+        KvPlan vp;
+        TEST_ASSERT(kv.plan(q, vp) == KvCache::PlanStatus::ready);
+        TEST_ASSERT(vp.plan.restore.valid());
+        TEST_ASSERT(vp.plan.restore.tokens == 300);
+        TEST_ASSERT(vp.plan.capture.valid());
+        TEST_ASSERT(vp.plan.capture.checkpoint.tokens == 320);
+        vp.capture.cancel();
+
+        // Forced cut beyond max_prefix_tokens is ignored; cap=250 finds neither 300 nor 700.
+        KvPlanQuery q2;
+        q2.prompt = &vis_prompt;
+        q2.precomputed_boundaries = &vis_bounds;
+        q2.forced_cut = 700;
+        q2.max_prefix_tokens = 250;
+        KvPlan vp2;
+        TEST_ASSERT(kv.plan(q2, vp2) == KvCache::PlanStatus::ready);
+        TEST_ASSERT(!vp2.plan.restore.valid());
+        TEST_ASSERT(!vp2.plan.capture.valid());
+    }
+
+    // 8) P1-8 regression: when the deepest cached checkpoint is not restorable
+    // by the engine (e.g. an over-pool dense checkpoint under KVFlash without a
+    // chunk archive), KvCache::plan skips it and falls back to the next deepest
+    // restorable checkpoint instead of forcing cold prefill at admit time.
+    {
+        const std::vector<int> bounds = {300, 700};
+        KvPlanQuery q;
+        q.prompt = &interleaved_next;
+        q.precomputed_boundaries = &bounds;
+
+        batch_engine.max_restorable_tokens = 0;
+        KvPlan unrestricted;
+        TEST_ASSERT(kv.plan(q, unrestricted) == KvCache::PlanStatus::ready);
+        TEST_ASSERT(unrestricted.plan.restore.valid());
+        TEST_ASSERT(unrestricted.plan.restore.tokens == 700);
+        unrestricted.capture.cancel();
+
+        batch_engine.max_restorable_tokens = 512;
+        KvPlan filtered;
+        TEST_ASSERT(kv.plan(q, filtered) == KvCache::PlanStatus::ready);
+        TEST_ASSERT(filtered.plan.restore.valid());
+        TEST_ASSERT(filtered.plan.restore.tokens == 300);
+        filtered.capture.cancel();
+        batch_engine.max_restorable_tokens = 0;
+    }
+
+    unlink(path.c_str());
+}
+
+#if !defined(_WIN32)
+TEST_CASE(ServerUnitFixture, test_non_streaming_disconnect_cancels_but_half_close_survives) {
+    const std::string path = write_deepseek_marker_tokenizer_fixture();
+    Tokenizer tokenizer;
+    TEST_ASSERT(tokenizer.load_from_gguf(path.c_str()));
+
+    LuceEngine engine(std::make_unique<DiskPayloadBackend>());
+    ServerConfig cfg;
+    cfg.prefix_cache_cap = 0;
+    HttpServer server(engine, tokenizer, cfg);
+
+    auto make_req = []() {
+        ParsedRequest req;
+        req.stream = false;
+        req.format = ApiFormat::OPENAI_CHAT;
+        req.response_id = "chatcmpl-disconnect-test";
+        req.model = "test-model";
+        req.prompt_tokens = {1, 2, 3};
+        req.max_output = 4;
+        return req;
+    };
+
+    // Case 1: peer starts Connected, then closes mid-flight -> client_disconnected
+    // becomes true promptly so non-streaming requests do not leak zombie slots.
+    {
+        int sp[2];
+        TEST_ASSERT(socketpair(AF_UNIX, SOCK_STREAM, 0, sp) == 0);
+        std::thread waiter([&]() {
+            (void)HttpServerTestAccess::enqueue_request_and_wait(server, sp[0], make_req());
+        });
+        ServerJob * job = HttpServerTestAccess::dequeue(server);
+        TEST_ASSERT(job != nullptr);
+        TEST_ASSERT(!job->client_disconnected.load(std::memory_order_acquire));
+
+        close(sp[1]);
+        bool saw_disconnect = false;
+        for (int i = 0; i < 40; ++i) {
+            if (job->client_disconnected.load(std::memory_order_acquire)) {
+                saw_disconnect = true;
+                break;
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(50));
+        }
+        TEST_ASSERT(saw_disconnect);
+
+        {
+            std::lock_guard<std::mutex> lk(job->mu);
+            job->done = true;
+        }
+        job->cv.notify_one();
+        waiter.join();
+        close(sp[0]);
+    }
+
+    // Case 2: polite half-close client (SHUT_WR before enqueue_request_and_wait)
+    // stays alive across monitor polls and is NOT falsely cancelled.
+    {
+        int sp[2];
+        TEST_ASSERT(socketpair(AF_UNIX, SOCK_STREAM, 0, sp) == 0);
+        TEST_ASSERT(shutdown(sp[1], SHUT_WR) == 0);
+        std::thread waiter([&]() {
+            (void)HttpServerTestAccess::enqueue_request_and_wait(server, sp[0], make_req());
+        });
+        ServerJob * job = HttpServerTestAccess::dequeue(server);
+        TEST_ASSERT(job != nullptr);
+        std::this_thread::sleep_for(std::chrono::milliseconds(400));
+        TEST_ASSERT(!job->client_disconnected.load(std::memory_order_acquire));
+
+        {
+            std::lock_guard<std::mutex> lk(job->mu);
+            job->done = true;
+        }
+        job->cv.notify_one();
+        waiter.join();
+        close(sp[0]);
+        close(sp[1]);
+    }
+
+    unlink(path.c_str());
+}
+#endif
 #endif  // !defined(_WIN32)

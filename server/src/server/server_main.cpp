@@ -337,8 +337,8 @@ static void print_usage(const char * prog) {
         "                         Default: per model family (laguna q8_0, else q4_0)\n"
 #endif
         "  --kvflash <tokens|auto>       Enable bounded KV residency\n"
-        "  --kvflash-policy <policy>     drafter, lru, or qk (default: qk on qwen35 with --kvflash, else drafter)\n"
-        "  --kvflash-tau <N>             Drafter-policy reselect interval (default: 64)\n"
+        "  --kvflash-policy <policy>     drafter or lru (default: drafter; mode 5 PFlash v3 on qwen35)\n"
+        "  --kvflash-tau <N>             Non-qwen35 drafter-policy decode reselect interval (default: 64)\n"
         "\n"
         "PFlash (speculative prefill compression):\n"
         "  --pflash on|off|auto        Compress prompts from --prefill-threshold\n"
@@ -1035,10 +1035,10 @@ static int parse_model_options(int argc, char ** argv, ModelOptions & model,
             model.kvflash_pool = argv[i];
         } else if (std::strcmp(argv[i], "--kvflash-policy") == 0 && i + 1 < argc) {
             ++i;
-            if (std::strcmp(argv[i], "drafter") != 0 && std::strcmp(argv[i], "lru") != 0 &&
-                std::strcmp(argv[i], "qk") != 0) {
-                std::fprintf(stderr, "--kvflash-policy expects 'drafter', 'lru', or 'qk', got '%s'\n",
-                             argv[i]);
+            if (std::strcmp(argv[i], "drafter") != 0 && std::strcmp(argv[i], "lru") != 0) {
+                std::fprintf(stderr,
+                    "--kvflash-policy expects 'drafter' or 'lru' (standalone 'qk' is retired), got '%s'\n",
+                    argv[i]);
                 return 1;
             }
             model.kvflash_policy = argv[i];
@@ -1667,22 +1667,33 @@ static int load_model(ModelOptions & model, LoadedModel & loaded, bool multi_mod
     }
     if (!model.adaptive_experts_tau.empty())
         set_environment_variable("LUCE_ADAPTIVE_K_TAU", model.adaptive_experts_tau.c_str(), false);
-    // The shipped KVFlash recall settings come first, so an explicit
-    // --kvflash-policy below still replaces the policy default.
+    // Apply shipped KVFlash recall defaults first, then CLI overrides, and
+    // render the startup banner from the final resolved configuration.
     if (!model.kvflash_pool.empty()) {
         const std::string arch = inspect_gguf_model_info(model.bargs.model_path.c_str()).arch;
-        std::fprintf(stderr, "[kvflash] %s\n", luce::server::kvflash_recall_banner(arch, [](const char * k) {
+        const bool preselect_from_env = [] {
+            const char * v = std::getenv("LUCE_KVFLASH_PREFILL_RESELECT");
+            return v != nullptr && *v != '\0';
+        }();
+        apply_env_defaults("KVFlash recall", luce::server::kvflash_recall_env(arch));
+        set_environment_variable("LUCE_KVFLASH", model.kvflash_pool.c_str(), true);
+        if (!model.kvflash_policy.empty())
+            set_environment_variable("LUCE_KVFLASH_POLICY", model.kvflash_policy.c_str(), true);
+        if (!model.kvflash_tau.empty())
+            set_environment_variable("LUCE_KVFLASH_TAU", model.kvflash_tau.c_str(), true);
+        std::fprintf(stderr, "[kvflash] %s\n", luce::server::kvflash_recall_banner(arch, [&](const char * k) {
+            if (!preselect_from_env && std::strcmp(k, "LUCE_KVFLASH_PREFILL_RESELECT") == 0) {
+                return std::string();
+            }
             const char * v = std::getenv(k);
             return std::string(v ? v : "");
-        }).c_str());
-        apply_env_defaults("KVFlash recall", luce::server::kvflash_recall_env(arch));
+        }, /*concurrent=*/model.bargs.max_concurrency > 1).c_str());
+    } else {
+        if (!model.kvflash_policy.empty())
+            set_environment_variable("LUCE_KVFLASH_POLICY", model.kvflash_policy.c_str(), true);
+        if (!model.kvflash_tau.empty())
+            set_environment_variable("LUCE_KVFLASH_TAU", model.kvflash_tau.c_str(), true);
     }
-    if (!model.kvflash_pool.empty())
-        set_environment_variable("LUCE_KVFLASH", model.kvflash_pool.c_str(), true);
-    if (!model.kvflash_policy.empty())
-        set_environment_variable("LUCE_KVFLASH_POLICY", model.kvflash_policy.c_str(), true);
-    if (!model.kvflash_tau.empty())
-        set_environment_variable("LUCE_KVFLASH_TAU", model.kvflash_tau.c_str(), true);
     // /props.kvflash reads the variables the backend reads, once the flags above have set them.
     if (const char * pool = std::getenv("LUCE_KVFLASH"); pool && *pool) {
         const auto env = [](const char * k) { const char * v = std::getenv(k); return std::string(v ? v : ""); };
@@ -1695,12 +1706,39 @@ static int load_model(ModelOptions & model, LoadedModel & loaded, bool multi_mod
     // KVFlash can use this drafter even when prefill compression is off.
     if (!model.sconfig.pflash_drafter_path.empty())
         set_environment_variable("LUCE_KVFLASH_DRAFTER", model.sconfig.pflash_drafter_path.c_str(), true);
+    if (model.pflash_drafter_device && model.pflash_drafter_device->gpu >= 0) {
+        const std::string gpu_s = std::to_string(model.pflash_drafter_device->gpu);
+        set_environment_variable("LUCE_KVFLASH_DRAFTER_GPU", gpu_s.c_str(), true);
+    }
     auto & bargs = model.bargs;
     auto & sconfig = model.sconfig;
     if (const char * refusal = pflash_drafter_device_refusal(
             bargs.device, model.target_device_auto, model.pflash_drafter_device)) {
         std::fprintf(stderr, "[server] --prefill-drafter-device %s\n", refusal);
         return 2;
+    }
+    if (!sconfig.pflash && sconfig.kvflash_enabled && !sconfig.pflash_drafter_path.empty() &&
+        model.pflash_comps.complete()) {
+        // KVFlash Mode 5 can use the four PFlash v3 assets even when prefill compression is off.
+        std::string gguf_err;
+        if (luce::common::validate_pflash_component_ggufs(
+                sconfig.pflash_drafter_path, model.pflash_comps.scoring_head,
+                model.pflash_comps.segment_probe, model.pflash_comps.request_probe,
+                model.pflash_comps.seg_reranker, gguf_err)) {
+            const auto release_env = luce::server::pflash_release_env(model.pflash_comps);
+            if (!release_env.empty()) {
+                apply_env_defaults("KVFlash PFlash assets", release_env);
+            }
+        } else if (sconfig.kvflash_recall_mode == "prefill-reselect=5") {
+            std::fprintf(stderr,
+                "[server] KVFlash mode 5: PFlash GGUF contract check failed (%s)\n",
+                gguf_err.c_str());
+            return 2;
+        } else {
+            std::fprintf(stderr,
+                "[server] KVFlash PFlash assets skipped: GGUF contract check failed (%s)\n",
+                gguf_err.c_str());
+        }
     }
     if (sconfig.pflash) {
         const bool drafter_beside_target = pflash_drafter_beside_target(
@@ -2052,6 +2090,21 @@ static int load_model(ModelOptions & model, LoadedModel & loaded, bool multi_mod
             backend_placement.remote_draft,
             sconfig.pflash);
     sconfig.pflash_drafter_gpu = pflash_placement.drafter_gpu;
+    if (!pflash_placement.remote_drafter && pflash_placement.drafter_gpu >= 0 &&
+        !sconfig.pflash_drafter_path.empty()) {
+        const std::string gpu_s = std::to_string(pflash_placement.drafter_gpu);
+        set_environment_variable("LUCE_KVFLASH_DRAFTER_GPU", gpu_s.c_str(), /*overwrite=*/false);
+    }
+    {
+        const std::vector<int> target_gpus = backend_placement.target.is_multi_device()
+            ? backend_placement.target.layer_split_gpus
+            : std::vector<int>{backend_placement.target.gpu};
+        sconfig.pflash_drafter_off_target =
+            !pflash_placement.remote_drafter &&
+            pflash_placement.drafter_gpu >= 0 &&
+            std::find(target_gpus.begin(), target_gpus.end(),
+                      pflash_placement.drafter_gpu) == target_gpus.end();
+    }
     sconfig.pflash_remote_drafter = pflash_placement.remote_drafter;
     sconfig.pflash_remote = pflash_placement.remote;
     if (sconfig.pflash_remote_drafter && backend_execution.max_concurrency > 1 &&
@@ -2219,6 +2272,20 @@ static int load_model(ModelOptions & model, LoadedModel & loaded, bool multi_mod
                                      model_kv_cache_bytes(model));
         }
         return 1;
+    }
+    if (const auto ks = backend_owner->kvflash_status(); ks.active) {
+        sconfig.kvflash_enabled = true;
+        sconfig.kvflash_pool_tokens = ks.pool_tokens;
+        sconfig.kvflash_per_slot_tokens = ks.per_slot_tokens;
+        sconfig.kvflash_think_rewind = ks.think_rewind;
+        sconfig.kvflash_scorer_gpu = ks.scorer_gpu;
+        if (ks.mode > 0) {
+            sconfig.kvflash_recall_mode = "prefill-reselect=" + std::to_string(ks.mode);
+        }
+    } else if (arch == "qwen35" && !backend_placement.target.is_layer_split()) {
+        sconfig.kvflash_enabled = false;
+        sconfig.kvflash_pool_tokens = 0;
+        sconfig.kvflash_per_slot_tokens = 0;
     }
     if (cluster_cfg.is_worker()) {
         // Ranks >= 1 serve no HTTP: they replay what rank 0 broadcasts.
@@ -3227,23 +3294,35 @@ int main(int argc, char ** argv) {
             std::fprintf(stderr, "[server] swap group: %s\n", error.c_str());
             return 1;
         }
-        std::vector<int> gpus;
-        auto add = [&gpus](const DevicePlacement & d) {
+        std::vector<int> exclusive_gpus;
+        std::vector<int> drafter_gpus;
+        auto add_to = [](std::vector<int> & dst, const DevicePlacement & d) {
             const std::vector<int> ids = d.is_multi_device() ? d.layer_split_gpus : std::vector<int>{d.gpu};
             for (int g : ids) {
-                if (std::find(gpus.begin(), gpus.end(), g) == gpus.end()) gpus.push_back(g);
+                if (std::find(dst.begin(), dst.end(), g) == dst.end()) dst.push_back(g);
             }
         };
-        add(option.bargs.device);
-        if (option.draft_device_set) add(option.bargs.draft_device);
-        if (option.bargs.expert_device) add(*option.bargs.expert_device);
-        if (option.bargs.mmproj_device) add(*option.bargs.mmproj_device);
-        if (option.pflash_drafter_device) add(*option.pflash_drafter_device);
+        add_to(exclusive_gpus, option.bargs.device);
+        if (option.draft_device_set) add_to(exclusive_gpus, option.bargs.draft_device);
+        if (option.bargs.expert_device) add_to(exclusive_gpus, *option.bargs.expert_device);
+        if (option.bargs.mmproj_device) add_to(exclusive_gpus, *option.bargs.mmproj_device);
+        if (option.pflash_drafter_device) add_to(drafter_gpus, *option.pflash_drafter_device);
         for (const luce::server::SwapMember & peer : swap_group->peers()) {
-            const std::vector<int> overlap = luce::server::gpu_overlap(peer.held(), gpus);
+            // Do not evict a peer's keepable tier (e.g. Flash-Next's 72 GiB UMA
+            // experts on hip:1) solely for a small off-target PFlash drafter.
+            std::vector<int> needed = exclusive_gpus;
+            for (int g : drafter_gpus) {
+                if (std::find(peer.keepable.begin(), peer.keepable.end(), g) == peer.keepable.end() &&
+                    std::find(needed.begin(), needed.end(), g) == needed.end()) {
+                    needed.push_back(g);
+                }
+            }
+            const std::vector<int> overlap = luce::server::gpu_overlap(peer.held(), needed);
             if (overlap.empty()) continue;
-            std::fprintf(stderr, "[swap] asking %s (port %d) to release its GPUs before loading\n",
+            std::fprintf(stderr, "[swap] asking %s (port %d) to release GPU",
                          peer.model.c_str(), peer.port);
+            for (int g : overlap) std::fprintf(stderr, " %d", g);
+            std::fprintf(stderr, " before loading\n");
             if (!luce::server::SwapGroup::ask_release(peer, overlap, luce::server::kSwapReleaseTimeoutS, error)) {
                 std::fprintf(stderr, "[server] swap group: %s\n", error.c_str());
                 return 1;

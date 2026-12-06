@@ -33,11 +33,13 @@ int BatchSlotManager::decoding_count() const {
 }
 
 uint32_t BatchSlotManager::decode_headroom_capacity(int logical_tokens) const {
+    const uint64_t cap = max_resident_tokens_ > 0
+        ? static_cast<uint64_t>(std::min(max_ctx_, max_resident_tokens_))
+        : static_cast<uint64_t>(max_ctx_);
     const uint64_t extended =
         static_cast<uint64_t>(std::max(0, logical_tokens)) +
         kv_.block_size();
-    return static_cast<uint32_t>(std::min<uint64_t>(
-        static_cast<uint64_t>(max_ctx_), extended));
+    return static_cast<uint32_t>(std::min<uint64_t>(cap, extended));
 }
 
 bool BatchSlotManager::capacity_fits_pool(uint32_t token_capacity) const {
@@ -123,13 +125,15 @@ BatchEngine::AdmitResult BatchSlotManager::admit(
         return r;
     }
     const int prompt_len = static_cast<int>(prompt.size());
+    const int resident_prompt_len = max_resident_tokens_ > 0
+        ? std::min(prompt_len, max_resident_tokens_) : prompt_len;
 
     // A prompt larger than the whole pool can NEVER be admitted; waiting
     // for other sequences to drain would stall the queue forever and then
     // fail anyway. Hard-fail it up front instead of reporting busy.
     const uint64_t pool_capacity =
         (uint64_t)kv_.physical_block_count() * kv_.block_size();
-    if ((uint64_t)prompt_len > pool_capacity) {
+    if ((uint64_t)resident_prompt_len > pool_capacity) {
         r.status = AdmitStatus::capacity_exceeded;
         r.error = "prompt needs " + std::to_string(prompt_len) +
                   " KV tokens but the pool holds " +
@@ -162,15 +166,15 @@ BatchEngine::AdmitResult BatchSlotManager::admit(
 
     PagedKvSequenceHandle handle;
     uint32_t reservation_capacity =
-        decode_headroom_capacity(prompt_len);
+        decode_headroom_capacity(resident_prompt_len);
     if (!capacity_fits_pool(reservation_capacity)) {
         // The prompt itself fits, but this physical pool can never hold its
         // following page. Preserve useful prompt-only behavior and report
         // decode exhaustion later if the sequence reaches that boundary.
-        reservation_capacity = static_cast<uint32_t>(prompt_len);
+        reservation_capacity = static_cast<uint32_t>(resident_prompt_len);
     }
     const uint32_t max_pre_shared =
-        static_cast<uint32_t>(prompt_len) / kv_.block_size();
+        static_cast<uint32_t>(resident_prompt_len) / kv_.block_size();
     const uint32_t discount_blocks = std::min(pre_shared_blocks, max_pre_shared);
     uint32_t acquire_capacity = reservation_capacity;
     if (discount_blocks > 0) {
@@ -267,6 +271,25 @@ bool BatchSlotManager::rollback_prefill(int slot, int n_tokens) {
     }
     s.cur_pos -= n_tokens;
     return true;
+}
+
+bool BatchSlotManager::push_prefill_token(int slot, int32_t token) {
+    if (!is_prefilling(slot) || token < 0) return false;
+    BatchSlot & s = slots_[(size_t)slot];
+    if (s.cur_pos != s.prompt_len || s.prompt_len >= max_ctx_) return false;
+    s.sample_history.push_back(token);
+    ++s.prompt_len;
+    return true;
+}
+
+void BatchSlotManager::pop_prefill_token(int slot) {
+    if (!is_prefilling(slot)) return;
+    BatchSlot & s = slots_[(size_t)slot];
+    if (s.prompt_len > s.original_prompt_len &&
+        s.sample_history.size() == static_cast<size_t>(s.prompt_len)) {
+        s.sample_history.pop_back();
+        --s.prompt_len;
+    }
 }
 
 BatchSlotManager::PrefillChunk BatchSlotManager::seed_restored_prefix(
@@ -450,15 +473,23 @@ bool BatchSlotManager::reserve_decode(const std::vector<int> & growth) {
             tokens > max_ctx_ - s.cur_pos) return false;
         uint32_t owned = 0;
         if (kv_.owned_block_count(s.handle, owned) != PagedKvStatus::Ok) return false;
-        const uint64_t extent = static_cast<uint64_t>(s.cur_pos) + tokens;
+        const uint64_t cap = max_resident_tokens_ > 0
+            ? static_cast<uint64_t>(std::min(max_ctx_, max_resident_tokens_))
+            : static_cast<uint64_t>(max_ctx_);
+        const uint64_t extent = std::min<uint64_t>(
+            static_cast<uint64_t>(s.cur_pos) + tokens, cap);
         const uint64_t needed = (extent + kv_.block_size() - 1) / kv_.block_size();
         if (needed > owned) additional += needed - owned;
     }
     if (additional > kv_.free_block_count()) return false;
     for (size_t i = 0; i < slots_.size(); ++i) {
         const BatchSlot & s = slots_[i];
-        if (growth[i] && kv_.reserve_capacity(s.handle,
-                static_cast<uint32_t>(s.cur_pos + growth[i])) != PagedKvStatus::Ok) {
+        const uint64_t cap = max_resident_tokens_ > 0
+            ? static_cast<uint64_t>(std::min(max_ctx_, max_resident_tokens_))
+            : static_cast<uint64_t>(max_ctx_);
+        const uint32_t res_cap = static_cast<uint32_t>(std::min<uint64_t>(
+            static_cast<uint64_t>(s.cur_pos) + growth[i], cap));
+        if (growth[i] && kv_.reserve_capacity(s.handle, res_cap) != PagedKvStatus::Ok) {
             return false; // preflight makes a capacity failure impossible
         }
     }
@@ -475,17 +506,20 @@ bool BatchSlotManager::detach_kv(int slot) {
 }
 
 uint32_t BatchSlotManager::resume_token_capacity(const BatchSlot & s) const {
+    const int cap = max_resident_tokens_ > 0
+        ? std::min(max_ctx_, max_resident_tokens_) : max_ctx_;
+    const int eff_prompt = std::min(s.prompt_len, cap);
     if (s.recomputing()) {
         // Re-prefill replays the folded history and then decodes, so reserve
         // the same rolling headroom an admission would.
-        const uint32_t headroom = decode_headroom_capacity(s.prompt_len);
+        const uint32_t headroom = decode_headroom_capacity(eff_prompt);
         return capacity_fits_pool(headroom) ? headroom
-                                            : (uint32_t)s.prompt_len;
+                                            : (uint32_t)eff_prompt;
     }
     // A partial prefill must retain its entire prompt reservation. A decoder
     // must have at least one next-token row, or restoring it cannot progress.
     return static_cast<uint32_t>(
-        std::max(s.prompt_len, std::min(max_ctx_, s.cur_pos + 1)));
+        std::max(eff_prompt, std::min(cap, s.cur_pos + 1)));
 }
 
 bool BatchSlotManager::attach_kv(int slot) {
@@ -518,8 +552,11 @@ bool BatchSlotManager::evict_for_recompute(int slot, int32_t pending_token) {
     // refusing the eviction lets the caller terminate it honestly.
     const int64_t history =
         (int64_t)s.sample_history.size() + (pending_token >= 0 ? 1 : 0);
+    const int64_t required = max_resident_tokens_ > 0
+        ? std::min<int64_t>(history, max_resident_tokens_)
+        : history;
     if (history < 1 || history > max_ctx_ ||
-        !capacity_fits_pool((uint32_t)history)) return false;
+        !capacity_fits_pool((uint32_t)required)) return false;
     if (!s.suspended() &&
         kv_.clear(s.handle) != PagedKvStatus::Ok) return false;
     try {
@@ -609,6 +646,37 @@ void BatchSlotManager::retire(int slot) {
     if (history.capacity() > kMaxRetainedHistory) history = {};
     s = BatchSlot{};
     s.sample_history = std::move(history);
+}
+
+bool BatchSlotManager::rewind_to_prefill(int slot, int r_pos) {
+    if (slot < 0 || slot >= (int)slots_.size()) return false;
+    BatchSlot & s = slots_[(size_t)slot];
+    if (!(s.decoding() || s.prefilling()) || r_pos < 0 || r_pos > s.original_prompt_len) return false;
+    s.cur_pos = r_pos;
+    s.prompt_len = s.original_prompt_len;
+    if ((int)s.sample_history.size() > s.original_prompt_len) {
+        s.sample_history.resize((size_t)s.original_prompt_len);
+    }
+    s.staged_tokens.clear();
+    s.phase = BatchSlotPhase::prefill;
+    return true;
+}
+
+bool BatchSlotManager::seed_evicted_prefix(
+        int slot, int restored_tokens,
+        const std::vector<uint8_t> & resident_mask,
+        std::vector<uint32_t> & out_block_table) {
+    if (!is_prefilling(slot) || slots_[(size_t)slot].cur_pos != 0 ||
+        restored_tokens <= 0 || restored_tokens >= slots_[(size_t)slot].prompt_len) {
+        return false;
+    }
+    BatchSlot & s = slots_[(size_t)slot];
+    if (kv_.seed_evicted_prefix(s.handle, static_cast<uint32_t>(restored_tokens),
+                                resident_mask, out_block_table) != PagedKvStatus::Ok) {
+        return false;
+    }
+    s.cur_pos = restored_tokens;
+    return true;
 }
 
 }  // namespace luce::common
