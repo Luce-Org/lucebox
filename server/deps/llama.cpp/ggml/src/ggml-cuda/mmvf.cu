@@ -7,7 +7,151 @@
 
 #include <algorithm>
 #include <climits>
+#include <cstdint>
 #include <cstdlib>
+
+#if defined(GGML_USE_HIP)
+static constexpr int MMVF_1WAVE_WAVES = 2;
+
+static bool mmvf_1wave_f32_eligible(
+        const int device, const int64_t ncols, const int64_t stride_row, const int64_t stride_col_y,
+        const int64_t stride_channel_x, const int64_t stride_channel_y,
+        const int64_t stride_sample_x, const int64_t stride_sample_y,
+        const void * x, const void * y) {
+    const auto & info = ggml_cuda_info().devices[device];
+    return GGML_CUDA_CC_IS_RDNA4(info.cc) && info.warp_size == 32 &&
+        ncols >= 4 && ncols % 4 == 0 && stride_row % 4 == 0 && stride_col_y % 4 == 0 &&
+        stride_channel_x % 4 == 0 && stride_channel_y % 4 == 0 &&
+        stride_sample_x % 4 == 0 && stride_sample_y % 4 == 0 &&
+        (((uintptr_t) x) & 15) == 0 && (((uintptr_t) y) & 15) == 0;
+}
+
+static bool mmvf_1wave_bf16_eligible(
+        const int device, const int64_t ncols, const int64_t stride_row, const int64_t stride_col_y,
+        const int64_t stride_channel_x, const int64_t stride_channel_y,
+        const int64_t stride_sample_x, const int64_t stride_sample_y,
+        const void * x, const void * y) {
+    const auto & info = ggml_cuda_info().devices[device];
+    return GGML_CUDA_CC_IS_RDNA4(info.cc) && info.warp_size == 32 &&
+        ncols >= 8 && ncols % 8 == 0 && stride_row % 8 == 0 && stride_col_y % 4 == 0 &&
+        stride_channel_x % 8 == 0 && stride_channel_y % 4 == 0 &&
+        stride_sample_x % 8 == 0 && stride_sample_y % 4 == 0 &&
+        (((uintptr_t) x) & 15) == 0 && (((uintptr_t) y) & 15) == 0;
+}
+
+template <int ncols_dst>
+__device__ __forceinline__ void mul_mat_vec_f_1wave_f32_row(
+        const float * __restrict__ x_row,
+        const float * __restrict__ y_base,
+        float * __restrict__ dst_col,
+        const int row,
+        const int ncols4,
+        const int stride_col_y4,
+        const int stride_col_dst) {
+    const int lane = threadIdx.x;
+    const float4 * __restrict__ x4 = (const float4 *) x_row;
+    const float4 * __restrict__ y4 = (const float4 *) y_base;
+    float sumf[ncols_dst] = {0.0f};
+#pragma unroll 8
+    for (int col4 = lane; col4 < ncols4; col4 += 32) {
+        const float4 tmpx = x4[col4];
+#pragma unroll
+        for (int j = 0; j < ncols_dst; ++j) {
+            const float4 tmpy = y4[j * stride_col_y4 + col4];
+            ggml_cuda_mad(sumf[j], tmpx.x, tmpy.x);
+            ggml_cuda_mad(sumf[j], tmpx.y, tmpy.y);
+            ggml_cuda_mad(sumf[j], tmpx.z, tmpy.z);
+            ggml_cuda_mad(sumf[j], tmpx.w, tmpy.w);
+        }
+    }
+#pragma unroll
+    for (int j = 0; j < ncols_dst; ++j) {
+        const float sum = warp_reduce_sum<32>(sumf[j]);
+        if (lane == j) {
+            dst_col[j * stride_col_dst + row] = sum;
+        }
+    }
+}
+
+template <int ncols_dst, int c_waves>
+__launch_bounds__(32 * c_waves, 1)
+static __global__ void mul_mat_vec_f_1wave_f32(
+        const float * __restrict__ x, const float * __restrict__ y, float * __restrict__ dst,
+        const int ncols4, const int nrows, const int stride_row, const int stride_col_y4, const int stride_col_dst,
+        const uint3 channel_ratio, const int stride_channel_x, const int stride_channel_y, const int stride_channel_dst,
+        const uint3 sample_ratio, const int stride_sample_x, const int stride_sample_y, const int stride_sample_dst) {
+    const int row = (int) blockIdx.x * c_waves + (int) threadIdx.y;
+    if (row >= nrows) {
+        return;
+    }
+    const int channel_dst = blockIdx.y;
+    const int sample_dst  = blockIdx.z;
+    const int channel_x   = fastdiv((uint32_t) channel_dst, channel_ratio);
+    const int sample_x    = fastdiv((uint32_t) sample_dst, sample_ratio);
+
+    const float * x_row  = x + (int64_t) sample_x * stride_sample_x + (int64_t) channel_x * stride_channel_x + (int64_t) row * stride_row;
+    const float * y_base = y + (int64_t) sample_dst * stride_sample_y + (int64_t) channel_dst * stride_channel_y;
+    float * dst_col      = dst + (int64_t) sample_dst * stride_sample_dst + (int64_t) channel_dst * stride_channel_dst;
+    mul_mat_vec_f_1wave_f32_row<ncols_dst>(x_row, y_base, dst_col, row, ncols4, stride_col_y4, stride_col_dst);
+}
+
+template <int ncols_dst, int c_waves>
+__launch_bounds__(32 * c_waves, 1)
+static __global__ void mul_mat_vec_f_1wave_bf16(
+        const nv_bfloat16 * __restrict__ x, const float * __restrict__ y, float * __restrict__ dst,
+        const int ncols8, const int nrows, const int stride_row, const int stride_col_y4, const int stride_col_dst,
+        const uint3 channel_ratio, const int stride_channel_x, const int stride_channel_y, const int stride_channel_dst,
+        const uint3 sample_ratio, const int stride_sample_x, const int stride_sample_y, const int stride_sample_dst) {
+    const int row = (int) blockIdx.x * c_waves + (int) threadIdx.y;
+    if (row >= nrows) {
+        return;
+    }
+    const int lane        = threadIdx.x;
+    const int channel_dst = blockIdx.y;
+    const int sample_dst  = blockIdx.z;
+    const int channel_x   = fastdiv((uint32_t) channel_dst, channel_ratio);
+    const int sample_x    = fastdiv((uint32_t) sample_dst, sample_ratio);
+
+    const uint4 * __restrict__ x8  = (const uint4 *) (x + (int64_t) sample_x * stride_sample_x + (int64_t) channel_x * stride_channel_x + (int64_t) row * stride_row);
+    const float4 * __restrict__ y4 = (const float4 *) (y + (int64_t) sample_dst * stride_sample_y + (int64_t) channel_dst * stride_channel_y);
+    float * dst_col                = dst + (int64_t) sample_dst * stride_sample_dst + (int64_t) channel_dst * stride_channel_dst;
+
+    float sumf[ncols_dst] = {0.0f};
+#pragma unroll 8
+    for (int col8 = lane; col8 < ncols8; col8 += 32) {
+        const uint4 tmpx = x8[col8];
+        const nv_bfloat16 * bx = reinterpret_cast<const nv_bfloat16 *>(&tmpx);
+        const float x0 = ggml_cuda_cast<float>(bx[0]);
+        const float x1 = ggml_cuda_cast<float>(bx[1]);
+        const float x2 = ggml_cuda_cast<float>(bx[2]);
+        const float x3 = ggml_cuda_cast<float>(bx[3]);
+        const float x4 = ggml_cuda_cast<float>(bx[4]);
+        const float x5 = ggml_cuda_cast<float>(bx[5]);
+        const float x6 = ggml_cuda_cast<float>(bx[6]);
+        const float x7 = ggml_cuda_cast<float>(bx[7]);
+#pragma unroll
+        for (int j = 0; j < ncols_dst; ++j) {
+            const float4 tmpy0 = y4[j * stride_col_y4 + 2 * col8 + 0];
+            const float4 tmpy1 = y4[j * stride_col_y4 + 2 * col8 + 1];
+            ggml_cuda_mad(sumf[j], x0, tmpy0.x);
+            ggml_cuda_mad(sumf[j], x1, tmpy0.y);
+            ggml_cuda_mad(sumf[j], x2, tmpy0.z);
+            ggml_cuda_mad(sumf[j], x3, tmpy0.w);
+            ggml_cuda_mad(sumf[j], x4, tmpy1.x);
+            ggml_cuda_mad(sumf[j], x5, tmpy1.y);
+            ggml_cuda_mad(sumf[j], x6, tmpy1.z);
+            ggml_cuda_mad(sumf[j], x7, tmpy1.w);
+        }
+    }
+#pragma unroll
+    for (int j = 0; j < ncols_dst; ++j) {
+        const float sum = warp_reduce_sum<32>(sumf[j]);
+        if (lane == j) {
+            dst_col[j * stride_col_dst + row] = sum;
+        }
+    }
+}
+#endif // defined(GGML_USE_HIP)
 
 // On HIP the K loops below are unrolled (the "K-loop unroll" pragmas) so the
 // loads of several stride-block_size trips issue back to back instead of
@@ -491,12 +635,62 @@ void launch_mul_mat_vec_f_cuda(
 
     const int device = ggml_cuda_get_device();
     const int warp_size = ggml_cuda_info().devices[device].warp_size;
+    const bool has_fusion = fusion.gate != nullptr || fusion.x_bias != nullptr || fusion.gate_bias != nullptr;
+
+#if defined(GGML_USE_HIP)
+    if constexpr (!is_multi_token_id && std::is_same_v<T, float> && std::is_same_v<type_acc, float>) {
+        if (!ids && !has_fusion && mmvf_1wave_f32_eligible(
+                device, ncols, stride_row, stride_col_y,
+                stride_channel_x, stride_channel_y, stride_sample_x, stride_sample_y, x, y)) {
+            if (nrows <= 512 && nchannels_dst == 1 && nsamples_or_ntokens == 1) {
+                const dim3 grid(nrows, 1, 1);
+                const dim3 block(32, 1, 1);
+                mul_mat_vec_f_1wave_f32<ncols_dst, 1><<<grid, block, 0, stream>>>(
+                    (const float *) x, y, dst,
+                    (int) (ncols / 4), (int) nrows, (int) stride_row, (int) (stride_col_y / 4), (int) stride_col_dst,
+                    channel_ratio_fd, (int) stride_channel_x, (int) stride_channel_y, (int) stride_channel_dst,
+                    sample_ratio_fd, (int) stride_sample_x, (int) stride_sample_y, (int) stride_sample_dst);
+            } else {
+                const dim3 grid((nrows + MMVF_1WAVE_WAVES - 1) / MMVF_1WAVE_WAVES, nchannels_dst, nsamples_or_ntokens);
+                const dim3 block(32, MMVF_1WAVE_WAVES, 1);
+                mul_mat_vec_f_1wave_f32<ncols_dst, MMVF_1WAVE_WAVES><<<grid, block, 0, stream>>>(
+                    (const float *) x, y, dst,
+                    (int) (ncols / 4), (int) nrows, (int) stride_row, (int) (stride_col_y / 4), (int) stride_col_dst,
+                    channel_ratio_fd, (int) stride_channel_x, (int) stride_channel_y, (int) stride_channel_dst,
+                    sample_ratio_fd, (int) stride_sample_x, (int) stride_sample_y, (int) stride_sample_dst);
+            }
+            return;
+        }
+    }
+    if constexpr (!is_multi_token_id && std::is_same_v<T, nv_bfloat16> && std::is_same_v<type_acc, float>) {
+        if (!ids && !has_fusion && mmvf_1wave_bf16_eligible(
+                device, ncols, stride_row, stride_col_y,
+                stride_channel_x, stride_channel_y, stride_sample_x, stride_sample_y, x, y)) {
+            if (nrows <= 512 && nchannels_dst == 1 && nsamples_or_ntokens == 1) {
+                const dim3 grid(nrows, 1, 1);
+                const dim3 block(32, 1, 1);
+                mul_mat_vec_f_1wave_bf16<ncols_dst, 1><<<grid, block, 0, stream>>>(
+                    (const nv_bfloat16 *) x, y, dst,
+                    (int) (ncols / 8), (int) nrows, (int) stride_row, (int) (stride_col_y / 4), (int) stride_col_dst,
+                    channel_ratio_fd, (int) stride_channel_x, (int) stride_channel_y, (int) stride_channel_dst,
+                    sample_ratio_fd, (int) stride_sample_x, (int) stride_sample_y, (int) stride_sample_dst);
+            } else {
+                const dim3 grid((nrows + MMVF_1WAVE_WAVES - 1) / MMVF_1WAVE_WAVES, nchannels_dst, nsamples_or_ntokens);
+                const dim3 block(32, MMVF_1WAVE_WAVES, 1);
+                mul_mat_vec_f_1wave_bf16<ncols_dst, MMVF_1WAVE_WAVES><<<grid, block, 0, stream>>>(
+                    (const nv_bfloat16 *) x, y, dst,
+                    (int) (ncols / 8), (int) nrows, (int) stride_row, (int) (stride_col_y / 4), (int) stride_col_dst,
+                    channel_ratio_fd, (int) stride_channel_x, (int) stride_channel_y, (int) stride_channel_dst,
+                    sample_ratio_fd, (int) stride_sample_x, (int) stride_sample_y, (int) stride_sample_dst);
+            }
+            return;
+        }
+    }
+#endif // defined(GGML_USE_HIP)
 
     const int64_t block_size_best = ggml_cuda_mmvf_block_size(
         device, ncols, nrows, ncols_dst,
         std::is_same_v<T, half> && std::is_same_v<type_acc, half>);
-
-    const bool has_fusion = fusion.gate != nullptr || fusion.x_bias != nullptr || fusion.gate_bias != nullptr;
 
     const int nbytes_shared = warp_size*sizeof(float) + (has_fusion ? warp_size*sizeof(float) : 0);
     const dim3 block_nums(nrows, nchannels_dst, nsamples_or_ntokens);
@@ -1174,9 +1368,36 @@ static __global__ void mul_mat_vec_f_twin(const mmvf_twin_args a, const mmvf_twi
     p.dst[tid*p.stride_col_dst + row] = sumf[tid];
 }
 
+template <int ncols_dst, int c_waves>
+__launch_bounds__(32 * c_waves, 1)
+static __global__ void mul_mat_vec_f_1wave_f32_twin(
+        const mmvf_twin_args a, const mmvf_twin_args b, const int nrows_a, const int nrows) {
+    const int idx = (int) blockIdx.x * c_waves + (int) threadIdx.y;
+    if (idx >= nrows) {
+        return;
+    }
+    const bool second = idx >= nrows_a;
+    const int row     = second ? idx - nrows_a : idx;
+    const mmvf_twin_args p = second ? b : a;
+    const float * x_row = p.x + (int64_t) row * p.stride_row;
+    mul_mat_vec_f_1wave_f32_row<ncols_dst>(x_row, p.y, p.dst, row, p.ncols2 / 2, p.stride_col_y2 / 2, p.stride_col_dst);
+}
+
 template <int ncols_dst>
 static void mul_mat_vec_f_twin_launch(const mmvf_twin_args & a, const mmvf_twin_args & b, int nrows_a, int nrows,
-                                      int block_size, cudaStream_t stream) {
+                                      int block_size, bool use_1wave, cudaStream_t stream) {
+    if (use_1wave) {
+        if (nrows <= 512) {
+            const dim3 grid(nrows, 1, 1);
+            const dim3 block(32, 1, 1);
+            mul_mat_vec_f_1wave_f32_twin<ncols_dst, 1><<<grid, block, 0, stream>>>(a, b, nrows_a, nrows);
+        } else {
+            const dim3 grid((nrows + MMVF_1WAVE_WAVES - 1) / MMVF_1WAVE_WAVES, 1, 1);
+            const dim3 block(32, MMVF_1WAVE_WAVES, 1);
+            mul_mat_vec_f_1wave_f32_twin<ncols_dst, MMVF_1WAVE_WAVES><<<grid, block, 0, stream>>>(a, b, nrows_a, nrows);
+        }
+        return;
+    }
     const dim3 grid(nrows, 1, 1);
     switch (block_size) {
         case  32: mul_mat_vec_f_twin<ncols_dst,  32><<<grid,  32, 0, stream>>>(a, b, nrows_a); break;
@@ -1189,6 +1410,12 @@ static void mul_mat_vec_f_twin_launch(const mmvf_twin_args & a, const mmvf_twin_
         case 256: mul_mat_vec_f_twin<ncols_dst, 256><<<grid, 256, 0, stream>>>(a, b, nrows_a); break;
         default: GGML_ABORT("mmvf twin: block size %d", block_size);
     }
+}
+
+static bool mmvf_twin_1wave_ok(int device, const ggml_tensor * mm) {
+    return mmvf_1wave_f32_eligible(
+        device, mm->src[0]->ne[0], mm->src[0]->nb[1] / sizeof(float), mm->src[1]->nb[1] / sizeof(float),
+        0, 0, 0, 0, mm->src[0]->data, mm->src[1]->data);
 }
 
 static mmvf_twin_args mmvf_twin_args_of(const ggml_tensor * mm) {
@@ -1206,7 +1433,7 @@ static mmvf_twin_args mmvf_twin_args_of(const ggml_tensor * mm) {
 bool ggml_cuda_mmvf_twin_ok(int device, const ggml_tensor * a, const ggml_tensor * b) {
     const int cc = ggml_cuda_info().devices[device].cc;
     const int64_t T = a->src[1]->ne[1];
-    if (T < 1 || T > 4 || b->src[1]->ne[1] != T) return false;
+    if (T < 1 || T > MMVF_MAX_BATCH_SIZE || b->src[1]->ne[1] != T) return false;
     for (const ggml_tensor * mm : {a, b}) {
         const ggml_tensor * w = mm->src[0];
         const ggml_tensor * y = mm->src[1];
@@ -1219,6 +1446,10 @@ bool ggml_cuda_mmvf_twin_ok(int device, const ggml_tensor * a, const ggml_tensor
             return false;
         }
     }
+    const bool a1 = mmvf_twin_1wave_ok(device, a);
+    const bool b1 = mmvf_twin_1wave_ok(device, b);
+    if (a1 && b1) return true;
+    if (a1 != b1) return false;
     return ggml_cuda_mmvf_block_size(device, a->src[0]->ne[0], a->src[0]->ne[1], T, false) ==
            ggml_cuda_mmvf_block_size(device, b->src[0]->ne[0], b->src[0]->ne[1], T, false);
 }
@@ -1228,13 +1459,18 @@ void ggml_cuda_mul_mat_vec_f_twin(ggml_backend_cuda_context & ctx, ggml_tensor *
     const int T = (int) a->src[1]->ne[1];
     const int nrows_a = (int) a->src[0]->ne[1];
     const int nrows = nrows_a + (int) b->src[0]->ne[1];
-    const int bs = ggml_cuda_mmvf_block_size(ctx.device, a->src[0]->ne[0], a->src[0]->ne[1], T, false);
+    const bool use_1wave = mmvf_twin_1wave_ok(ctx.device, a) && mmvf_twin_1wave_ok(ctx.device, b);
+    const int bs = use_1wave ? 64 : ggml_cuda_mmvf_block_size(ctx.device, a->src[0]->ne[0], a->src[0]->ne[1], T, false);
     const mmvf_twin_args pa = mmvf_twin_args_of(a), pb = mmvf_twin_args_of(b);
     switch (T) {
-        case 1: mul_mat_vec_f_twin_launch<1>(pa, pb, nrows_a, nrows, bs, ctx.stream()); break;
-        case 2: mul_mat_vec_f_twin_launch<2>(pa, pb, nrows_a, nrows, bs, ctx.stream()); break;
-        case 3: mul_mat_vec_f_twin_launch<3>(pa, pb, nrows_a, nrows, bs, ctx.stream()); break;
-        case 4: mul_mat_vec_f_twin_launch<4>(pa, pb, nrows_a, nrows, bs, ctx.stream()); break;
+        case 1: mul_mat_vec_f_twin_launch<1>(pa, pb, nrows_a, nrows, bs, use_1wave, ctx.stream()); break;
+        case 2: mul_mat_vec_f_twin_launch<2>(pa, pb, nrows_a, nrows, bs, use_1wave, ctx.stream()); break;
+        case 3: mul_mat_vec_f_twin_launch<3>(pa, pb, nrows_a, nrows, bs, use_1wave, ctx.stream()); break;
+        case 4: mul_mat_vec_f_twin_launch<4>(pa, pb, nrows_a, nrows, bs, use_1wave, ctx.stream()); break;
+        case 5: mul_mat_vec_f_twin_launch<5>(pa, pb, nrows_a, nrows, bs, use_1wave, ctx.stream()); break;
+        case 6: mul_mat_vec_f_twin_launch<6>(pa, pb, nrows_a, nrows, bs, use_1wave, ctx.stream()); break;
+        case 7: mul_mat_vec_f_twin_launch<7>(pa, pb, nrows_a, nrows, bs, use_1wave, ctx.stream()); break;
+        case 8: mul_mat_vec_f_twin_launch<8>(pa, pb, nrows_a, nrows, bs, use_1wave, ctx.stream()); break;
         default: GGML_ABORT("mmvf twin: %d columns", T);
     }
     CUDA_CHECK(cudaGetLastError());

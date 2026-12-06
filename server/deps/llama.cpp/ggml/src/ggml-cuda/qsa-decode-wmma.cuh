@@ -60,39 +60,44 @@ static __global__ __launch_bounds__(256) void qsa_decode_wmma_partial(
             keys[j] = key;
         }
         qd_float8 scores = {};
+        qd_frag kf[2] = {};
+        const int key_k = keys[r];
+        if (key_k >= 0 && key_k < nk) {
+            if constexpr (KV_Q8_0) {
+                const block_q8_0 * blk = (const block_q8_0 *) (k + key_k*k1 + kvh*k2) + w;
+                const float d = __half2float(blk->d);
 #pragma unroll
-        for (int t = 0; t < 2; ++t) {
-            qd_frag kf = {};
-            const int key = keys[r];
-            if (key >= 0 && key < nk) {
-                if constexpr (KV_Q8_0) {
-                    const block_q8_0 * blk = (const block_q8_0 *) (k + key*k1 + kvh*k2) + w;
-                    const float d = __half2float(blk->d);
+                for (int t = 0; t < 2; ++t) {
 #if defined(RDNA4)
                     _Float16 vals[8];
 #pragma unroll
                     for (int e = 0; e < 8; ++e) {
                         vals[e] = (_Float16) (d * (float) blk->qs[16*t + 8*hi + e]);
                     }
-                    kf = __builtin_bit_cast(qd_frag, vals);
+                    kf[t] = __builtin_bit_cast(qd_frag, vals);
 #else
                     _Float16 vals[16];
 #pragma unroll
                     for (int e = 0; e < 16; ++e) {
                         vals[e] = (_Float16) (d * (float) blk->qs[16*t + e]);
                     }
-                    kf = __builtin_bit_cast(qd_half16, vals);
-#endif
-                } else {
-                    const uint16_t * src = (const uint16_t *) (k + key*k1 + kvh*k2) + 32*w+16*t;
-#if defined(RDNA4)
-                    kf = __builtin_bit_cast(qd_frag, *(const uint4 *)(src+8*hi));
-#else
-                    kf = __builtin_bit_cast(qd_half16, (uint4[2]){*(const uint4 *)src, *(const uint4 *)(src+8)});
+                    kf[t] = __builtin_bit_cast(qd_half16, vals);
 #endif
                 }
+            } else {
+                const uint16_t * src = (const uint16_t *) (k + key_k*k1 + kvh*k2) + 32*w;
+#if defined(RDNA4)
+                kf[0] = __builtin_bit_cast(qd_frag, *(const uint4 *)(src+8*hi));
+                kf[1] = __builtin_bit_cast(qd_frag, *(const uint4 *)(src+16+8*hi));
+#else
+                kf[0] = __builtin_bit_cast(qd_half16, (uint4[2]){*(const uint4 *)src, *(const uint4 *)(src+8)});
+                kf[1] = __builtin_bit_cast(qd_half16, (uint4[2]){*(const uint4 *)(src+16), *(const uint4 *)(src+24)});
+#endif
             }
-            scores = qd_wmma(kf, qf[t], scores);
+        }
+#pragma unroll
+        for (int t = 0; t < 2; ++t) {
+            scores = qd_wmma(kf[t], qf[t], scores);
         }
         shared.scores[w][lane*2] = make_float4(scores[0],scores[1],scores[2],scores[3]);
         shared.scores[w][lane*2+1] = make_float4(scores[4],scores[5],scores[6],scores[7]);
@@ -144,9 +149,10 @@ static __global__ __launch_bounds__(256) void qsa_decode_wmma_partial(
         const qd_half16 pf = __builtin_bit_cast(qd_half16, (uint4[2]){
             *(const uint4 *)&probabilities[r][0], *(const uint4 *)&probabilities[r][8]});
 #endif
+#if defined(RDNA4)
+        qd_frag vf[2];
 #pragma unroll
         for (int t = 0; t < 2; ++t) {
-#if defined(RDNA4)
             uint16_t values[8];
 #pragma unroll
             for (int j = 0; j < 8; ++j) {
@@ -162,8 +168,17 @@ static __global__ __launch_bounds__(256) void qsa_decode_wmma_partial(
                     values[j] = key >= 0 && key < nk ? *((const uint16_t *)(v+key*v1+kvh*v2)+32*w+16*t+r) : 0;
                 }
             }
-            const qd_frag vf = __builtin_bit_cast(qd_frag,values);
+            vf[t] = __builtin_bit_cast(qd_frag,values);
+        }
+#pragma unroll
+        for (int t = 0; t < 2; ++t) {
+#pragma unroll
+            for (int e = 0; e < 8; ++e) { output[t][e] *= alpha; }
+            output[t] = qd_wmma(vf[t],pf,output[t]);
+        }
 #else
+#pragma unroll
+        for (int t = 0; t < 2; ++t) {
             uint16_t values[16];
 #pragma unroll
             for (int j = 0; j < 16; ++j) {
@@ -180,11 +195,11 @@ static __global__ __launch_bounds__(256) void qsa_decode_wmma_partial(
                 }
             }
             const qd_half16 vf = __builtin_bit_cast(qd_half16,values);
-#endif
 #pragma unroll
             for (int e = 0; e < 8; ++e) { output[t][e] *= alpha; }
             output[t] = qd_wmma(vf,pf,output[t]);
         }
+#endif
         __syncthreads();
     }
     if (r < gqa) {

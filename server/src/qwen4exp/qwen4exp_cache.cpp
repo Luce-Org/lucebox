@@ -260,6 +260,9 @@ bool create_qwen4exp_cache(ggml_backend_t backend, const Qwen4ExpWeights & w,
         free_qwen4exp_cache(out);
         return false;
     }
+    // Masked bucket suffixes (attn_k/attn_v/mtp_k/mtp_v/indexer_raw) are read by stable FlashAttention: a dirty
+    // NaN/Inf bit pattern in uninitialized VRAM poisons softmax/attention (0 * NaN = NaN). Zero the cache buffer once.
+    ggml_backend_buffer_clear(out.buf, 0);
     if (out.spec_slot0) {
         const int32_t slab = 0;
         ggml_backend_tensor_set(out.spec_slot0, &slab, 0, sizeof slab);
@@ -274,7 +277,6 @@ bool create_qwen4exp_cache(ggml_backend_t backend, const Qwen4ExpWeights & w,
             free_qwen4exp_cache(out);
             return false;
         }
-        ggml_backend_buffer_clear(out.buf, 0);
     }
 
     // Stable scoring converts the whole bucket, including its masked suffix.

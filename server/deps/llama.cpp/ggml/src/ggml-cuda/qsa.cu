@@ -733,3 +733,127 @@ static void qsa_prefill_run(ggml_backend_cuda_context & ctx, ggml_tensor * dst, 
                               nullptr, 0, 0, (float *) dst->data, dst->nb[1], dst->nb[2], ctx.stream());
 #endif
 }
+
+static __device__ __forceinline__ double qsa_pool_rope_theta_fp64(int32_t p, float theta_scale, int exp_int) {
+    if (exp_int == 0) {
+        return (double) p;
+    }
+    if (exp_int < 0) {
+        return (double) p * pow((double) theta_scale, (double) exp_int);
+    }
+    double base = (double) theta_scale;
+    double r = 1.0;
+    int e = exp_int;
+    while (e) {
+        if (e & 1) { r *= base; }
+        base *= base;
+        e >>= 1;
+    }
+    return (double) p * r;
+}
+
+static __device__ __forceinline__ void qsa_pool_rope_yarn(
+        const double theta_extrap, const float freq_scale, const float corr_v0, const float corr_v1,
+        const int64_t i0, const float ext_factor, float mscale, float & cos_theta, float & sin_theta) {
+    double theta_interp = (double) freq_scale * theta_extrap;
+    double theta = theta_interp;
+    if (ext_factor != 0.0f) {
+        const float y = (i0 / 2 - corr_v0) / max(0.001f, corr_v1 - corr_v0);
+        const float ramp_mix = (1.0f - min(1.0f, max(0.0f, y))) * ext_factor;
+        theta = theta_interp * (1.0 - ramp_mix) + theta_extrap * ramp_mix;
+        mscale *= 1.0f + 0.1f * logf(1.0f / freq_scale);
+    }
+    const double TAU = 6.2831853071795864769;
+    theta -= TAU * floor(theta * (1.0 / TAU));
+    cos_theta = cosf((float) theta) * mscale;
+    sin_theta = sinf((float) theta) * mscale;
+}
+
+static __global__ void __launch_bounds__(256) qsa_pool_norm_rope_set_kernel(
+        const ggml_cuda_qsa_pool_norm_rope_set_args a) {
+    const int tid = (int) threadIdx.x;
+    __shared__ float s_sum[32];
+    __shared__ float row[256];
+
+    float x = 0.0f;
+    if (tid < a.ncols) {
+        const int32_t r0 = a.raw_ids[0];
+        const int32_t r1 = a.raw_ids[1];
+        const int32_t r2 = a.raw_ids[2];
+        const int32_t r3 = a.raw_ids[3];
+        const float v0 = r0 >= 0 ? a.raw_cache[(int64_t) r0 * a.raw_stride + tid] : 0.0f;
+        const float v1 = r1 >= 0 ? a.raw_cache[(int64_t) r1 * a.raw_stride + tid] : 0.0f;
+        const float v2 = r2 >= 0 ? a.raw_cache[(int64_t) r2 * a.raw_stride + tid] : 0.0f;
+        const float v3 = r3 >= 0 ? a.raw_cache[(int64_t) r3 * a.raw_stride + tid] : 0.0f;
+        {
+#pragma clang fp contract(off)
+            x = (((v0 + v1) + v2) + v3) * 0.25f;
+        }
+    }
+
+    float tmp;
+    {
+#pragma clang fp contract(off)
+        tmp = x * x;
+    }
+    tmp = block_reduce<block_reduce_method::SUM, 256>(tmp, s_sum);
+    const float mean = tmp / a.ncols;
+    const float scale = rsqrtf(mean + a.eps);
+    if (tid < a.ncols) {
+        row[tid] = scale * x * a.gamma[tid];
+    }
+    __syncthreads();
+
+    const int32_t dst_row = a.dst_row[0];
+    if (dst_row < 0) {
+        return;
+    }
+    float * dr = a.dst_cache + (int64_t) dst_row * a.dst_stride;
+    const int j = tid;
+    if (j < a.ncols / 2) {
+        const int i0 = 2 * j;
+        if (i0 >= a.n_dims) {
+            dr[i0 + 0] = row[i0 + 0];
+            dr[i0 + 1] = row[i0 + 1];
+        } else {
+            const int sect_dims = a.sec0 + a.sec1 + a.sec2 + a.sec3;
+            const int sec_w = a.sec1 + a.sec0;
+            const int sector = j % sect_dims;
+            double theta_base = 0.0;
+            if (a.is_imrope) {
+                if (sector % 3 == 1 && sector < 3 * a.sec1) {
+                    theta_base = qsa_pool_rope_theta_fp64(a.pos[1], a.theta_scale, j);
+                } else if (sector % 3 == 2 && sector < 3 * a.sec2) {
+                    theta_base = qsa_pool_rope_theta_fp64(a.pos[2], a.theta_scale, j);
+                } else if (sector % 3 == 0 && sector < 3 * a.sec0) {
+                    theta_base = qsa_pool_rope_theta_fp64(a.pos[0], a.theta_scale, j);
+                } else {
+                    theta_base = qsa_pool_rope_theta_fp64(a.pos[3], a.theta_scale, j);
+                }
+            } else {
+                if (sector < a.sec0) {
+                    theta_base = qsa_pool_rope_theta_fp64(a.pos[0], a.theta_scale, j);
+                } else if (sector < sec_w) {
+                    theta_base = qsa_pool_rope_theta_fp64(a.pos[1], a.theta_scale, j);
+                } else if (sector < sec_w + a.sec2) {
+                    theta_base = qsa_pool_rope_theta_fp64(a.pos[2], a.theta_scale, j);
+                } else {
+                    theta_base = qsa_pool_rope_theta_fp64(a.pos[3], a.theta_scale, j);
+                }
+            }
+            float cos_theta = 0.0f, sin_theta = 0.0f;
+            qsa_pool_rope_yarn(theta_base, a.freq_scale, a.corr_v0, a.corr_v1, i0, a.ext_factor, a.attn_factor,
+                               cos_theta, sin_theta);
+            const float x0 = row[j];
+            const float x1 = row[j + a.n_dims / 2];
+            dr[j]                = x0 * cos_theta - x1 * sin_theta;
+            dr[j + a.n_dims / 2] = x0 * sin_theta + x1 * cos_theta;
+        }
+    }
+}
+
+void ggml_cuda_qsa_pool_norm_rope_set(ggml_backend_cuda_context & ctx, const ggml_cuda_qsa_pool_norm_rope_set_args & a) {
+    GGML_ASSERT(a.ncols <= 256 && a.ncols % 2 == 0);
+    qsa_pool_norm_rope_set_kernel<<<1, 256, 0, ctx.stream()>>>(a);
+    CUDA_CHECK(cudaGetLastError());
+}

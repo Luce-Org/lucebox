@@ -6,6 +6,44 @@ static __global__ __launch_bounds__(256) void qsa_decode_merge(
         const float * partial, float * out, int splits) {
     const int row = blockIdx.x, d = threadIdx.x;
     const float * src = partial + row*splits*258;
+    if (splits <= 64) {
+        __shared__ float factor_s[64];
+        __shared__ float max_s;
+        __shared__ float sum_s;
+        if (d < 32) {
+            float m = -INFINITY;
+            for (int s = d; s < splits; s += 32) {
+                m = fmaxf(m, src[s*258 + 256]);
+            }
+#pragma unroll
+            for (int off = 16; off > 0; off >>= 1) {
+                m = fmaxf(m, __shfl_xor(m, off, 32));
+            }
+            if (d == 0) max_s = m;
+        }
+        __syncthreads();
+        if (d < splits) {
+            const float count = src[d*258 + 257];
+            factor_s[d] = count > 0.0f ? expf(src[d*258 + 256] - max_s) : 0.0f;
+        }
+        __syncthreads();
+        if (d == 0) {
+            float sum = 0.0f;
+            for (int s = 0; s < splits; ++s) {
+                sum += src[s*258 + 257] * factor_s[s];
+            }
+            sum_s = sum;
+        }
+        __syncthreads();
+        float value = 0.0f;
+#pragma unroll 4
+        for (int s = 0; s < splits; ++s) {
+            value += src[s*258 + d] * factor_s[s];
+        }
+        const float sum = sum_s;
+        out[row*256 + d] = sum > 0.0f ? value/sum : 0.0f;
+        return;
+    }
     float maximum = -INFINITY;
     for (int s = 0; s < splits; ++s) { maximum = fmaxf(maximum, src[s*258 + 256]); }
     float sum = 0.0f, value = 0.0f;
