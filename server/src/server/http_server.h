@@ -996,6 +996,7 @@ private:
     // iteration-level scheduler. Admission is claim-only; this baseline
     // drains its pending prefill between decode iterations, then advances
     // active slots together in one batched step.
+    class BatchScheduler;
     void scheduler_loop(BatchEngine & engine);
     // Automatic concurrent prefix budget for `slots` checkpoints of `per_checkpoint` bytes.
     size_t concurrent_prefix_budget(size_t per_checkpoint, int slots) const;

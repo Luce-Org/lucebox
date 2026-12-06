@@ -1,4 +1,5 @@
 #include "common/batching/batch_engine.h"
+#include "server/scheduler_state.h"
 #include "host_check.h"
 
 #include <cstdio>
@@ -237,6 +238,95 @@ int main() {
         CHECK(validate_step_result(work, bad_decode, 2, val_scratch) ==
               validate_step_result(work, bad_decode, 2));
         CHECK(val_scratch.flags.data() == ptr && val_scratch.flags.capacity() == cap);
+    }
+
+    // Scheduler state helpers: JobSource, DeferredHead, victim ranking, cooldown.
+    {
+        CHECK(job_source_is_fresh(JobSource::FreshQueue));
+        CHECK(job_source_is_fresh(JobSource::FreshWokeFromIdle));
+        CHECK(job_source_is_fresh(JobSource::PromotedPrefix));
+        CHECK(!job_source_is_fresh(JobSource::BackfilledQueue));
+        CHECK(!job_source_is_fresh(JobSource::DiskLoading));
+        CHECK(!job_source_is_fresh(JobSource::BackfilledDisk));
+        CHECK(!job_source_is_fresh(JobSource::DeferredRetry));
+        CHECK(!job_source_is_fresh(JobSource::ReadyWaiter));
+
+        CHECK(job_source_is_backfilled(JobSource::BackfilledQueue));
+        CHECK(job_source_is_backfilled(JobSource::BackfilledDisk));
+        CHECK(!job_source_is_backfilled(JobSource::DiskLoading));
+        CHECK(job_source_from_disk(JobSource::DiskLoading));
+        CHECK(job_source_from_disk(JobSource::BackfilledDisk));
+        CHECK(!job_source_from_disk(JobSource::BackfilledQueue));
+        CHECK(job_source_woke_from_idle(JobSource::FreshWokeFromIdle));
+        CHECK(job_source_was_deferred(JobSource::DeferredRetry));
+        CHECK(job_source_promoted_from_queue(JobSource::PromotedPrefix));
+
+        int job_a = 1, job_b = 2;
+        DeferredHead<int> dh;
+        const auto t0 = std::chrono::steady_clock::now();
+        const auto t1 = t0 + std::chrono::seconds(1);
+        const BatchEngine::KvPoolTokens pool{4096, 600};
+
+        CHECK(!dh.active());
+        CHECK(dh.backfill_limit(t0, 2000, pool, false) == 0);
+
+        dh.defer(&job_a, /*was_deferred=*/false, t1);
+        CHECK(dh.active() && !dh.ready(t0) && dh.ready(t1));
+        CHECK(dh.backfill_limit(t0, 2000, pool, false) == 600);
+        CHECK(dh.backfill_limit(t0, 800, pool, false) == 400);
+        CHECK(dh.backfill_limit(t0, 2000, pool, /*backfill_blocked=*/true) == 0);
+        CHECK(dh.backfill_limit(t1, 2000, pool, false) == 0);
+
+        for (int i = 0; i < DeferredHead<int>::kMaxBackfillSkips; ++i) {
+            dh.record_backfill_admitted();
+        }
+        CHECK(dh.backfill_limit(t0, 2000, pool, false) == 0);
+
+        // Re-deferring same head keeps backfill_skips; deferring a new job resets it.
+        const uint64_t ep1 = dh.wait_epoch;
+        CHECK(dh.take_ready(t0) == nullptr);
+        CHECK(dh.take_ready(t1) == &job_a);
+        CHECK(dh.wait_epoch == ep1 + 1);
+        dh.defer(&job_a, /*was_deferred=*/true, t1 + std::chrono::seconds(1));
+        CHECK(dh.backfill_skips == DeferredHead<int>::kMaxBackfillSkips);
+        dh.clear_backoff();
+        CHECK(dh.ready(t0));
+        CHECK(dh.drop() == &job_a);
+        CHECK(!dh.active() && dh.wait_epoch == ep1 + 2);
+        dh.defer(&job_b, /*was_deferred=*/false, t1);
+        CHECK(dh.backfill_skips == 0);
+
+        // Resident victim classification & ranking.
+        CHECK(classify_resident_tier({/*total=*/1000, /*reclaimable=*/0}) == 2);
+        CHECK(classify_resident_tier({/*total=*/1000, /*reclaimable=*/100}) == 1);
+        CHECK(classify_resident_tier({/*total=*/1000, /*reclaimable=*/500}) == 0);
+        CHECK(classify_resident_tier({/*total=*/1000, /*reclaimable=*/-1}) == 0);
+
+        std::vector<ResidentCandidate> victims{
+            {/*slot=*/0, /*tier=*/2, /*reclaimable=*/0, /*order=*/10},
+            {/*slot=*/1, /*tier=*/1, /*reclaimable=*/80, /*order=*/8},
+            {/*slot=*/2, /*tier=*/1, /*reclaimable=*/200, /*order=*/5},
+            {/*slot=*/3, /*tier=*/0, /*reclaimable=*/400, /*order=*/3},
+            {/*slot=*/4, /*tier=*/0, /*reclaimable=*/400, /*order=*/7},
+        };
+        rank_resident_victims(victims, /*offload_budget_enabled=*/true);
+        CHECK(victims[0].slot == 4);  // tier 0, newest order
+        CHECK(victims[1].slot == 3);  // tier 0, older order
+        CHECK(victims[2].slot == 2);  // tier 1, higher reclaimable
+        CHECK(victims[3].slot == 1);  // tier 1, lower reclaimable
+        CHECK(victims[4].slot == 0);  // tier 2, zero reclaimable
+
+        rank_resident_victims(victims, /*offload_budget_enabled=*/false);
+        CHECK(victims[0].slot == 0 && victims[4].slot == 3);  // pure newest-order
+
+        // Suspend cooldown backoff: 0, then 4, 8, 16, 32, 32.
+        CHECK(suspend_cooldown_steps(0) == 0);
+        CHECK(suspend_cooldown_steps(1) == 0);
+        CHECK(suspend_cooldown_steps(2) == 4);
+        CHECK(suspend_cooldown_steps(3) == 8);
+        CHECK(suspend_cooldown_steps(4) == 16);
+        CHECK(suspend_cooldown_steps(5) == 32);
+        CHECK(suspend_cooldown_steps(9) == 32);
     }
 
     std::printf("test_batch_plan: %d checks passed\n", g_checks);
