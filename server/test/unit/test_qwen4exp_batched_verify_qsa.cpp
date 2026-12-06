@@ -414,15 +414,43 @@ bool test_batched_slot_states_ab(ggml_backend_t be, std::mt19937 & rng) {
     }
 
     Qwen4ExpSlotStates slot_states;
-    CHECK(create_qwen4exp_slot_states(be, w, 4, slot_states));
+    CHECK(create_qwen4exp_slot_states(be, w, 10, slot_states));
     Qwen4ExpCache cache;
     CHECK(create_qwen4exp_cache(be, w, 128, cache, false, 1, &slot_states, 0));
 
     bool ok = true;
-    for (int n_slots : {2, 4}) {
+    for (int n_slots : {2, 4, 10}) {
         const Qwen4ExpGraphMemory mem = qwen4exp_batched_graph_memory(be, w, cache, n_slots, 0, false);
         CHECK(mem.graph != SIZE_MAX);
         std::printf("batched-slot-states-ab n_slots=%d graph=%zu OK\n", n_slots, mem.graph);
+    }
+    if (ggml_backend_cuda_get_device_count() > 1) {
+        if (ggml_backend_t expert_be = ggml_backend_cuda_init(1)) {
+            ggml_context * expert_ctx = ggml_init({8 * ggml_tensor_overhead(), nullptr, true});
+            auto et3 = [&](int64_t a, int64_t b, int64_t c) {
+                return ggml_new_tensor_3d(expert_ctx, GGML_TYPE_F32, a, b, c);
+            };
+            L.ffn_gate_exps = et3(H, w.n_ff_exp, w.n_expert);
+            L.ffn_up_exps = et3(H, w.n_ff_exp, w.n_expert);
+            L.ffn_down_exps = et3(w.n_ff_exp, H, w.n_expert);
+            F.ffn_gate_exps = L.ffn_gate_exps;
+            F.ffn_up_exps = L.ffn_up_exps;
+            F.ffn_down_exps = L.ffn_down_exps;
+            ggml_backend_buffer_t expert_buf = ggml_backend_alloc_ctx_tensors(expert_ctx, expert_be);
+            CHECK(expert_buf);
+            for (ggml_tensor * t = ggml_get_first_tensor(expert_ctx); t; t = ggml_get_next_tensor(expert_ctx, t)) {
+                fill(t, rng, 0.05f, 0.1f);
+            }
+            w.expert_backend = expert_be;
+            w.expert_buf = expert_buf;
+            w.expert_gfx1151 = ggml_backend_cuda_qwen4exp_supported(expert_be);
+            const Qwen4ExpGraphMemory mem = qwen4exp_batched_graph_memory(be, w, cache, 10, 0, false);
+            CHECK(mem.graph != SIZE_MAX);
+            std::printf("batched-slot-states-ab split n_slots=10 graph=%zu OK\n", mem.graph);
+            ggml_backend_buffer_free(expert_buf);
+            ggml_free(expert_ctx);
+            ggml_backend_free(expert_be);
+        }
     }
     free_qwen4exp_cache(cache);
     free_qwen4exp_slot_states(slot_states);
