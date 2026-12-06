@@ -12996,6 +12996,201 @@ TEST_CASE(ServerUnitFixture, test_scheduler_short_prompts_do_not_stall_a_long_on
     TEST_ASSERT(longest <= 4);
 }
 
+// Regression test: an empty step plan produced by KV reservation recovery
+// must not erase the short-first anti-starvation streak, or short prompts get
+// another full 4-step preferential window ahead of a waiting long prompt.
+TEST_CASE(ServerUnitFixture, test_scheduler_empty_plan_preserves_short_first_streak) {
+    class EmptyPlanShortFirstEngine final : public BatchEngine {
+    public:
+        int slot_count() const override { return 2; }
+        int max_context() const override { return 4096; }
+        bool token_is_eos(int32_t) const override { return false; }
+        StepPlanLimits step_plan_limits(int) const override {
+            return {2, 16, 32, 16, /*prefill_time_share=*/0.5, 0};
+        }
+        AdmitResult admit(uint64_t, const std::vector<int32_t> & prompt,
+                          const SamplerCfg &) override {
+            AdmitResult result;
+            for (int i = 0; i < 2; ++i) {
+                if (!slots_[(size_t)i].active) {
+                    slots_[(size_t)i] = {true, false, (int)prompt.size()};
+                    result.status = AdmitResult::Status::admitted;
+                    result.slot = i;
+                    return result;
+                }
+            }
+            result.status = AdmitResult::Status::busy;
+            return result;
+        }
+        bool reserve_decode(const StepPlan & plan) override {
+            if (!injected_empty_plan_ && short_only_steps_ == 4 &&
+                !plan.decode.empty()) {
+                return false;
+            }
+            if (!injected_empty_plan_ && short_only_steps_ == 4 &&
+                plan.decode.empty() && plan.prefills.empty()) {
+                injected_empty_plan_ = true;
+            }
+            return true;
+        }
+        KvOffloadState kv_offload_state(int slot) const override {
+            const bool p = slots_[(size_t)slot].parked;
+            return {p, false, p ? 64u : 0u};
+        }
+        bool offload_kv(int slot, size_t, std::string &) override {
+            if (slot != 0 || !slots_[0].active || slots_[0].parked) return false;
+            slots_[0].parked = true;
+            return true;
+        }
+        bool kv_restore_feasible(int slot) const override {
+            return slots_[(size_t)slot].parked;
+        }
+        bool restore_kv(int slot, std::string &) override {
+            if (!slots_[(size_t)slot].parked) return false;
+            slots_[(size_t)slot].parked = false;
+            return true;
+        }
+        StepResult step(const StepPlan & plan) override {
+            StepResult result;
+            for (const StepInput & input : plan.decode) {
+                result.decode.push_back({input.slot, 7, false, {}});
+            }
+            bool had_long = false;
+            for (const PrefillSlice & slice : plan.prefills) {
+                Slot & slot = slots_[(size_t)slice.slot];
+                slot.remaining -= std::min(slot.remaining, slice.max_tokens);
+                if (slice.slot == 0) had_long = true;
+                PrefillOutput out;
+                out.slot = slice.slot;
+                out.status = slot.remaining == 0 ? PrefillOutput::Status::completed
+                                                 : PrefillOutput::Status::advanced;
+                if (slot.remaining == 0) out.token = 7;
+                result.prefills.push_back(out);
+            }
+            if (!plan.prefills.empty()) {
+                if (had_long) {
+                    short_only_steps_ = 0;
+                } else {
+                    ++short_only_steps_;
+                }
+            }
+            std::unique_lock<std::mutex> lock(mu_);
+            std::vector<int> chunk_slots;
+            for (const PrefillSlice & slice : plan.prefills) {
+                chunk_slots.push_back(slice.slot);
+            }
+            prompt_slots.push_back(std::move(chunk_slots));
+            stepped_.notify_all();
+            released_.wait(lock, [&] { return !held_; });
+            return result;
+        }
+        void retire(int slot) override { slots_[(size_t)slot] = {}; }
+
+        void hold() { std::lock_guard<std::mutex> lock(mu_); held_ = true; }
+        void release() {
+            { std::lock_guard<std::mutex> lock(mu_); held_ = false; }
+            released_.notify_all();
+        }
+        bool wait_steps(size_t n) {
+            std::unique_lock<std::mutex> lock(mu_);
+            return stepped_.wait_for(lock, std::chrono::seconds(10),
+                                     [&] { return prompt_slots.size() >= n; });
+        }
+
+        std::vector<std::vector<int>> prompt_slots;
+        bool injected_empty_plan() const { return injected_empty_plan_; }
+
+    private:
+        struct Slot { bool active = false; bool parked = false; int remaining = 0; };
+        std::array<Slot, 2> slots_{};
+        int short_only_steps_ = 0;
+        bool injected_empty_plan_ = false;
+        std::mutex mu_;
+        std::condition_variable stepped_, released_;
+        bool held_ = false;
+    };
+
+    struct EmptyPlanBackend : MockBackend {
+        EmptyPlanShortFirstEngine engine;
+        BatchEngine * batch_engine() override { return &engine; }
+    };
+
+    const std::string path = write_deepseek_marker_tokenizer_fixture();
+    Tokenizer tokenizer;
+    TEST_ASSERT(tokenizer.load_from_gguf(path.c_str()));
+    auto backend_owner = std::make_unique<EmptyPlanBackend>();
+    EmptyPlanBackend & backend = *backend_owner;
+    LuceEngine engine(std::move(backend_owner));
+    ServerConfig config;
+    config.arch = "qwen35";
+    config.max_ctx = 4096;
+    config.prefix_cache_cap = 0;
+    config.admission_coalesce_ms = 0;
+    config.decode_kv_offload_bytes = 1024;
+    HttpServer server(engine, tokenizer, config);
+
+    constexpr int kShort = 9;
+    std::vector<int> fds;
+    std::vector<ServerJob> jobs(kShort + 1);
+    for (int i = 0; i <= kShort; ++i) {
+        int sockets[2] = {-1, -1};
+        TEST_ASSERT(socketpair(AF_UNIX, SOCK_STREAM, 0, sockets) == 0);
+        fds.push_back(sockets[0]);
+        fds.push_back(sockets[1]);
+        ServerJob & job = jobs[(size_t)i];
+        job.fd = sockets[0];
+        job.req.format = ApiFormat::OPENAI_CHAT;
+        job.req.prompt_tokens.assign(i ? 4 : 128, 100);
+        // Short #4 (i == 4) decodes 1 extra token so reserve_decode() can
+        // trigger an empty plan right after the 4th short-first step.
+        job.req.max_output = (i == 4) ? 2 : 1;
+        job.req.stream = false;
+        job.req.model = "scheduler-test";
+        job.req.response_id = i ? ("short-" + std::to_string(i)) : "document";
+    }
+
+    backend.engine.hold();
+    SchedulerTestHarness::enqueue(server, &jobs[0]);
+    std::thread scheduler([&] { SchedulerTestHarness::run(server, backend.engine); });
+    const bool started = backend.engine.wait_steps(1);
+    for (int i = 1; i <= kShort; ++i) {
+        SchedulerTestHarness::enqueue(server, &jobs[(size_t)i]);
+    }
+    backend.engine.release();
+
+    bool done = started;
+    if (started) {
+        for (ServerJob & job : jobs) {
+            std::unique_lock<std::mutex> lock(job.mu);
+            done &= job.cv.wait_for(lock, std::chrono::seconds(10),
+                                    [&] { return job.done; });
+        }
+    }
+    SchedulerTestHarness::stop(server);
+    scheduler.join();
+    for (const int fd : fds) close(fd);
+    unlink(path.c_str());
+
+    TEST_ASSERT(started);
+    TEST_ASSERT(done);
+    TEST_ASSERT(backend.engine.injected_empty_plan());
+
+    int last_doc_step = -1;
+    for (int i = 0; i < (int)backend.engine.prompt_slots.size(); ++i) {
+        const auto & s = backend.engine.prompt_slots[(size_t)i];
+        if (std::find(s.begin(), s.end(), 0) != s.end()) last_doc_step = i;
+    }
+    int run = 0, longest = 0;
+    for (int i = 0; i < last_doc_step; ++i) {
+        const auto & s = backend.engine.prompt_slots[(size_t)i];
+        if (s.empty()) continue;
+        const bool doc = std::find(s.begin(), s.end(), 0) != s.end();
+        run = doc ? 0 : run + 1;
+        longest = std::max(longest, run);
+    }
+    TEST_ASSERT(longest == 4);
+}
+
 // Every decode step verifies a drafted chain of 8 positions; the first step
 // accepts 4 of them, the second 2.
 class SpecRoundEngine final : public BatchEngine {
@@ -15225,6 +15420,143 @@ TEST_CASE(ServerUnitFixture, test_shared_prefix_pinned_on_restore_by_another_con
         TEST_ASSERT(!SchedulerTestHarness::unpin(server, pin_id));
         TEST_ASSERT(SchedulerTestHarness::pins(server).size() == 0);
     }
+    rm_rf(dir);
+    unlink(path.c_str());
+}
+
+// Regression test: KvCache's EngineCheckpoints adapter must outlive
+// BatchScheduler so the final shutdown flush after stop_serving() can estimate
+// and persist pending shared-prefix pins without dereferencing a dead stack
+// object from the joined worker thread.
+TEST_CASE(ServerUnitFixture, test_scheduler_shutdown_flush_uses_live_engine_checkpoints) {
+    constexpr size_t kBytesPerToken = 1234;
+    class ShutdownPinEngine final : public BatchEngine {
+    public:
+        std::function<void()> on_step_complete;
+        std::atomic<int> estimate_calls{0};
+
+        int slot_count() const override { return 2; }
+        int max_context() const override { return 4096; }
+        bool token_is_eos(int32_t) const override { return false; }
+        bool supports_prefix_store() const override { return true; }
+        bool prefix_store_in_backend_snapshots() const override { return true; }
+        size_t estimate_prefix_store_bytes(int tokens) const override {
+            const_cast<ShutdownPinEngine *>(this)->estimate_calls.fetch_add(
+                1, std::memory_order_relaxed);
+            return static_cast<size_t>(tokens) * kBytesPerToken;
+        }
+        StepPlanLimits step_plan_limits(int) const override { return {1, 64, 64, 64}; }
+        AdmitResult admit(uint64_t, const std::vector<int32_t> &,
+                          const SamplerCfg &) override {
+            AdmitResult r;
+            r.status = AdmitResult::Status::admitted;
+            r.slot = 0;
+            return r;
+        }
+        AdmitResult admit_with_prefix(uint64_t, const std::vector<int32_t> &,
+                                      const SamplerCfg &,
+                                      const PrefixStorePlan & plan) override {
+            AdmitResult r;
+            r.status = AdmitResult::Status::admitted;
+            r.slot = 0;
+            if (plan.restore.valid()) {
+                r.prefix_store.restore_attempted = true;
+                r.prefix_store.restored = plan.restore;
+            }
+            return r;
+        }
+        StepResult step(const StepPlan & plan) override {
+            StepResult res;
+            for (const PrefillSlice & slice : plan.prefills) {
+                PrefillOutput out;
+                out.slot = slice.slot;
+                out.status = PrefillOutput::Status::completed;
+                out.token = 7;
+                res.prefills.push_back(out);
+            }
+            if (on_step_complete) on_step_complete();
+            return res;
+        }
+        void retire(int) override {}
+    };
+
+    struct ShutdownPinBackend : DiskPayloadBackend {
+        ShutdownPinEngine engine;
+        BatchEngine * batch_engine() override { return &engine; }
+    };
+
+    const std::string path = write_deepseek_marker_tokenizer_fixture();
+    Tokenizer tokenizer;
+    TEST_ASSERT(tokenizer.load_from_gguf(path.c_str()));
+    const std::string dir = test_tmp_path("luce_test_shutdown_pin_flush").string();
+    rm_rf(dir);
+
+    const std::vector<int32_t> first = {1, 100, 3, 101};
+    PrefixCache markers_only(1, tokenizer, 0);
+    const auto bounds = find_all_boundaries({1, 100, 3, 101, 4, 102},
+                                            markers_only.chat_markers());
+    TEST_ASSERT(!bounds.empty() && bounds.front() < 4);
+    const int cut = bounds.front();
+    const std::vector<int32_t> head(first.begin(), first.begin() + cut);
+
+    {
+        auto backend_owner = std::make_unique<ShutdownPinBackend>();
+        auto & backend = *backend_owner;
+        LuceEngine engine(std::move(backend_owner));
+        ServerConfig cfg = disk_session_config(dir);
+        cfg.concurrent_prefix_cache = true;
+        cfg.admission_coalesce_ms = 0;
+        HttpServer server(engine, tokenizer, cfg);
+
+        // Seed a resident shared-prefix entry in slot 0 from conversation 1.
+        PrefixCache & cache = SchedulerTestHarness::prefix_cache(server);
+        backend.slots[0] = DiskPayloadBackend::make(cut);
+        cache.confirm_inline_snap(0, cut, first, /*protect=*/true, 64);
+        SchedulerTestHarness::set_slot_tokens(server, 0, head);
+
+        // Stop the scheduler right as the restoring step finishes so the worker
+        // exits without running an idle flush_pins(), leaving a pending pin with a
+        // disk key for the post-join shutdown flush.
+        backend.engine.on_step_complete = [&] { SchedulerTestHarness::stop(server); };
+
+        int sockets[2] = {-1, -1};
+        TEST_ASSERT(socketpair(AF_UNIX, SOCK_STREAM, 0, sockets) == 0);
+        ServerJob job;
+        job.fd = sockets[0];
+        job.req.format = ApiFormat::OPENAI_CHAT;
+        job.req.prompt_tokens = {1, 100, 3, 201, 4, 202};  // different conversation
+        job.req.max_output = 1;
+        job.req.stream = false;
+        job.req.model = "shutdown-pin-test";
+        job.req.response_id = "resp-other";
+
+        SchedulerTestHarness::enqueue(server, &job);
+        std::thread scheduler([&] { SchedulerTestHarness::run(server, backend.engine); });
+        bool done = false;
+        {
+            std::unique_lock<std::mutex> lock(job.mu);
+            done = job.cv.wait_for(lock, std::chrono::seconds(10),
+                                   [&] { return job.done; });
+        }
+        SchedulerTestHarness::stop(server);
+        scheduler.join();  // BatchScheduler is now destroyed and thread stack gone.
+        close(sockets[0]);
+        close(sockets[1]);
+        TEST_ASSERT(done);
+
+        // Pending pin has not been flushed to disk yet; flush_sessions() must
+        // still safely invoke EngineCheckpoints::estimate_bytes() after join.
+        TEST_ASSERT(SchedulerTestHarness::pins(server).size() == 0);
+        backend.engine.estimate_calls.store(0, std::memory_order_relaxed);
+        SchedulerTestHarness::flush_sessions(server);
+
+        TEST_ASSERT(backend.engine.estimate_calls.load(std::memory_order_relaxed) >= 1);
+        const auto pins = SchedulerTestHarness::pins(server).list();
+        TEST_ASSERT(pins.size() == 1);
+        TEST_ASSERT(pins[0].files.size() == 1);
+        TEST_ASSERT(pins[0].files[0].bytes == static_cast<size_t>(cut) * kBytesPerToken);
+    }
+
     rm_rf(dir);
     unlink(path.c_str());
 }
