@@ -58,6 +58,10 @@ inline bool job_source_promoted_from_queue(JobSource src) {
     return src == JobSource::PromotedPrefix;
 }
 
+inline bool job_source_is_ready_waiter(JobSource src) {
+    return src == JobSource::ReadyWaiter;
+}
+
 // Admission-deferred head job (KV pool blocks/slots exhausted). Kept at the
 // head of the line so FIFO order survives backoff, while allowing bounded
 // short-prompt backfill when free KV pool tokens can serve smaller requests
