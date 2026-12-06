@@ -626,6 +626,80 @@ static void copies(ggml_backend_t backend, ggml_backend_t store) {
                 store == backend ? "device" : "system");
 }
 
+// Regression test for C > 4 cross-slot follow-up capture: an MTP-capable cache whose
+// mtp_prev_pos == -1 (e.g. after restoring a non-MTP slot's snapshot) must save without
+// MTP strips (!s.mtp && s.mtp_prev_pos == -1), restore cleanly, and support delta-save
+// with both non-MTP and MTP ancestors, while mtp_prev_pos >= 0 && != cur_pos - 1 is refused.
+static void save_without_mtp_when_untracked(ggml_backend_t backend, ggml_backend_t store) {
+    CHECK(backend && store);
+    Qwen4ExpCache c;
+    make_small_cache(backend, c, 8);
+    unsigned char value = 1;
+    for (auto * t = ggml_get_first_tensor(c.ctx); t; t = ggml_get_next_tensor(c.ctx, t)) {
+        ggml_backend_tensor_memset(t, value++, 0, ggml_nbytes(t));
+    }
+
+    // Save an MTP-enabled snapshot at pos=16 as an optional delta ancestor.
+    c.cur_pos = 16; c.indexer_blocks = 4; c.mtp_prev_pos = 15; c.ple_prev = {3, 4};
+    Qwen4ExpSnapshot s_mtp;
+    CHECK(save_qwen4exp_snapshot(backend, store, c, s_mtp) && s_mtp.mtp && s_mtp.mtp_prev_pos == 15);
+
+    // Now simulate an MTP-capable slot resuming a non-MTP checkpoint: mtp_prev_pos == -1.
+    c.mtp_prev_pos = -1;
+    Qwen4ExpSnapshot s_nomtp;
+    CHECK(save_qwen4exp_snapshot(backend, store, c, s_nomtp));
+    CHECK(!s_nomtp.mtp && s_nomtp.mtp_prev_pos == -1 && s_nomtp.cur_pos == 16);
+    CHECK(s_nomtp.strips.size() < s_mtp.strips.size());
+    for (auto [live, copy] : s_nomtp.strips) CHECK(bytes(live) == bytes(copy));
+
+    scribble(c);
+    CHECK(restore_qwen4exp_snapshot(backend, s_nomtp, c));
+    CHECK(c.cur_pos == 16 && c.indexer_blocks == 4 && c.mtp_prev_pos == -1);
+    for (auto [live, copy] : s_nomtp.strips) CHECK(bytes(live) == bytes(copy));
+
+    // Advance further with mtp_prev_pos == -1 and delta-save against both non-MTP and MTP ancestors.
+    for (auto * t : {c.attn_k[0], c.attn_v[0]}) {
+        for (int64_t h = 0; h < t->ne[2]; ++h) {
+            ggml_backend_tensor_memset(t, 0x2a, (size_t)h * t->nb[2] + 16 * t->nb[1], 12 * t->nb[1]);
+        }
+    }
+    ggml_backend_tensor_memset(c.indexer_raw[0], 0x3b, 16 * c.indexer_raw[0]->nb[1], 12 * c.indexer_raw[0]->nb[1]);
+    ggml_backend_tensor_memset(c.indexer_k[0], 0x4c, 4 * c.indexer_k[0]->nb[1], 3 * c.indexer_k[0]->nb[1]);
+    ggml_backend_tensor_memset(c.ssm_state[0], 0x5d, 0, ggml_nbytes(c.ssm_state[0]));
+    c.cur_pos = 28; c.indexer_blocks = 7; c.mtp_prev_pos = -1;
+
+    Qwen4ExpSnapshot s_deep, s_deep_mtp_anc;
+    CHECK(save_qwen4exp_snapshot(backend, store, c, s_deep, &s_nomtp));
+    CHECK(!s_deep.mtp && s_deep.mtp_prev_pos == -1 && s_deep.cur_pos == 28);
+    CHECK(save_qwen4exp_snapshot(backend, store, c, s_deep_mtp_anc, &s_mtp));
+    CHECK(!s_deep_mtp_anc.mtp && s_deep_mtp_anc.mtp_prev_pos == -1 && s_deep_mtp_anc.cur_pos == 28);
+    CHECK(s_deep.strips.size() == s_deep_mtp_anc.strips.size());
+    for (size_t i = 0; i < s_deep.strips.size(); ++i) {
+        CHECK(bytes(s_deep.strips[i].second) == bytes(s_deep_mtp_anc.strips[i].second));
+    }
+
+    scribble(c);
+    CHECK(restore_qwen4exp_snapshot(backend, s_deep, c));
+    CHECK(c.cur_pos == 28 && c.indexer_blocks == 7 && c.mtp_prev_pos == -1);
+    for (auto [live, copy] : s_deep.strips) CHECK(bytes(live) == bytes(copy));
+
+    // Genuinely incomplete MTP state (mtp_prev_pos >= 0 && != cur_pos - 1) must still fail.
+    Qwen4ExpSnapshot s_bad;
+    c.mtp_prev_pos = 0;
+    CHECK(!save_qwen4exp_snapshot(backend, store, c, s_bad));
+    c.mtp_prev_pos = 26;
+    CHECK(!save_qwen4exp_snapshot(backend, store, c, s_bad));
+
+    free_qwen4exp_snapshot(s_bad);
+    free_qwen4exp_snapshot(s_deep_mtp_anc);
+    free_qwen4exp_snapshot(s_deep);
+    free_qwen4exp_snapshot(s_nomtp);
+    free_qwen4exp_snapshot(s_mtp);
+    free_qwen4exp_cache(c);
+    std::printf("PASS save_qwen4exp_snapshot without MTP strips when mtp_prev_pos < 0 (%s memory)\n",
+                store == backend ? "device" : "system");
+}
+
 // Tracked dirty-tail restore: only clears [s.cur_pos, kv_dirty_rows) and the
 // indexer scratch row instead of zeroing the entire max_ctx buffer.
 static void dirty_tail_tracked(ggml_backend_t backend, ggml_backend_t store) {
@@ -1611,6 +1685,7 @@ int main(int argc, char ** argv) {
     auto backend = argc > 1 ? ggml_backend_cuda_init(0) : ggml_backend_cpu_init();
     CHECK(backend);
     copies(backend, backend);
+    save_without_mtp_when_untracked(backend, backend);
     dirty_tail_tracked(backend, backend);
     state_backup(backend, backend);
     disk_form(backend, backend);
@@ -1618,6 +1693,7 @@ int main(int argc, char ** argv) {
     const ggml_backend_t store = create_snapshot_backend(backend);
     if (store != backend) {
         copies(backend, store);
+        save_without_mtp_when_untracked(backend, store);
         dirty_tail_tracked(backend, store);
         state_backup(backend, store);
         disk_form(backend, store);
