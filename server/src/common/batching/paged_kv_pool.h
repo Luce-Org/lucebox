@@ -192,6 +192,14 @@ public:
                               uint32_t token_count,
                               bool only_first_last_slots = false);
 
+    // Zero-alloc variant of append() writing flat physical rows and newly
+    // entered blocks into caller-owned scratch vectors (preserving capacity).
+    PagedKvStatus append_rows_into(PagedKvSequenceHandle handle,
+                                   uint32_t token_count,
+                                   std::vector<int64_t> & out_rows,
+                                   std::vector<int32_t> & out_new_blocks,
+                                   int & out_first_new_block);
+
     // Reverse the most recent `token_count` appended rows. Pages made
     // invisible by the rewind stay owned as private reservations, so the
     // same append receives the same physical rows on retry. On failure the

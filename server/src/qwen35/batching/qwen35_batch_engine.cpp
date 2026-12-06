@@ -83,6 +83,9 @@ Qwen35BatchEngine::Qwen35BatchEngine(
       scratch_row_(scratch_row),
       fixed_chain_(fixed_chain) {
     const int n_slots = slots_.slot_count();
+    if (n_slots > 1) {
+        normalize_dense_step_limits(limits_cfg_, n_slots);
+    }
     slot_draft_kv_.resize(static_cast<size_t>(n_slots));
     slot_feature_valid_from_.assign(static_cast<size_t>(n_slots), 0);
     seq_lens_.assign(static_cast<size_t>(n_slots), 0);
@@ -222,19 +225,21 @@ Qwen35BatchEngine::Qwen35BatchEngine(
         }
     }
 
-    if (fixed_chain_ready_ && n_slots <= 6 && fixed_chain_.width == 8) {
-        const int cap = b_.cache_.target_feat_cap;
+    if (fixed_chain_ready_ && n_slots <= 10 && fixed_chain_.width == 8) {
         bool draft_states_ready = true;
         for (int slot = 0; slot < n_slots; ++slot) {
             draft_states_ready =
                 ensure_slot_draft_kv(slot) && draft_states_ready;
         }
-        if (draft_states_ready && n_slots >= 5) {
+        int max_dummies = 0;
+        for (int k = 1; k <= n_slots; ++k) {
+            max_dummies = std::max(
+                max_dummies, chain_draft_bucket_width(k) - k);
+        }
+        for (int d = 0; draft_states_ready && d < max_dummies; ++d) {
             auto dummy = std::make_unique<DraftKvState>();
-            const int draft_cap = dflash_draft_context_cap(
-                cap, b_.cfg_.draft_ctx_max);
             if (draft_kv_init_batched(
-                    *dummy, b_.dw_, b_.draft_backend_, draft_cap)) {
+                    *dummy, b_.dw_, b_.draft_backend_, /*cap=*/1)) {
                 dummy_draft_kv_.push_back(std::move(dummy));
             } else {
                 draft_kv_free(*dummy);
@@ -244,8 +249,9 @@ Qwen35BatchEngine::Qwen35BatchEngine(
 
         if (draft_states_ready) {
             std::fprintf(stderr,
-                "[parallel-chain] preallocated C=%d/W8 draft states\n",
-                n_slots);
+                "[parallel-chain] preallocated C=%d/W8 draft states "
+                "(%d cap=1 dummies)\n",
+                n_slots, max_dummies);
         } else {
             std::fprintf(stderr,
                 "[parallel-chain] C=%d/W8 draft-state preallocation incomplete; "
@@ -392,16 +398,14 @@ Qwen35BatchEngine::~Qwen35BatchEngine() {
 }
 
 void Qwen35BatchEngine::release_target_graphs() {
-    step_graph_destroy(paged_tree_sg_);
+    paged_tree_sg_cache_.release_all();
+    target_step_sg_cache_.release_all();
     dflash2_selector_cache_.release();
 }
 
 void Qwen35BatchEngine::release_draft_graphs() {
     dflash2_selector_cache_.release();
-    for (std::unique_ptr<DraftKvBatchGraph> & g : batch_draft_graphs_) {
-        if (g) draft_kv_batch_free(*g);
-    }
-    batch_draft_graphs_.clear();
+    batch_draft_graph_cache_.release_all();
     for (std::unique_ptr<DraftKvState> & state : dummy_draft_kv_) {
         if (state) draft_kv_free(*state);
     }
@@ -464,29 +468,51 @@ DraftKvState * Qwen35BatchEngine::ensure_slot_draft_kv(int slot) {
 StepGraph * Qwen35BatchEngine::acquire_paged_tree_graph(
         int tree_width, int tree_bucket, int max_prefix,
         int ar_count, int top_n, bool & rebuilt) {
-    const ggml_cgraph * before = paged_tree_sg_.gf;
-    auto try_build = [&]() {
-        return build_target_step_paged_tree(
-            paged_tree_sg_, b_.w_, b_.cache_, b_.target_backend_,
-            tree_width, tree_bucket, max_prefix,
-            fixed_chain_.scratch_base, fixed_chain_.scratch_stride,
-            b_.cfg_.kq_stride_pad, ar_count, top_n);
+    rebuilt = false;
+    const TargetCache & cache = b_.cache_;
+    if (!cache.paged_block_table || cache.paged_block_table->ne[0] <= 0) {
+        return nullptr;
+    }
+    const int64_t table_capacity =
+        cache.paged_block_table->ne[0] * PAGED_BLOCK_SIZE;
+    const int64_t logical_capacity =
+        std::min<int64_t>(cache.max_ctx, table_capacity);
+    if (logical_capacity < 1 || logical_capacity > INT32_MAX) {
+        return nullptr;
+    }
+    const int64_t requested = std::min<int64_t>(
+        std::max<int64_t>(1, max_prefix), logical_capacity);
+    const int paged_launch_kv_len = static_cast<int>(
+        std::min<int64_t>(((requested + 255) / 256) * 256,
+                          logical_capacity));
+    const TargetPagedTreeGraphKey key{
+        &b_.w_, &b_.cache_, b_.target_backend_,
+        tree_width, tree_bucket, paged_launch_kv_len,
+        fixed_chain_.scratch_base, fixed_chain_.scratch_stride,
+        ar_count, top_n,
     };
-    if (!try_build()) {
-        // Reclaim cold DFlash2 selector and batched-draft graph caches before
+    auto try_acquire = [&]() {
+        return paged_tree_sg_cache_.acquire_or_build(
+            key, b_.target_backend_,
+            [&](StepGraph & sg) {
+                return build_target_step_paged_tree(
+                    sg, b_.w_, b_.cache_, b_.target_backend_,
+                    tree_width, tree_bucket, paged_launch_kv_len,
+                    fixed_chain_.scratch_base, fixed_chain_.scratch_stride,
+                    b_.cfg_.kq_stride_pad, ar_count, top_n);
+            },
+            &rebuilt);
+    };
+    StepGraph * sg = try_acquire();
+    if (!sg) {
+        // Reclaim cold DFlash2 selector, draft, and packed-step caches before
         // failing a target-side graph allocation under VRAM pressure.
         dflash2_selector_cache_.release();
-        for (std::unique_ptr<DraftKvBatchGraph> & g : batch_draft_graphs_) {
-            if (g) draft_kv_batch_free(*g);
-        }
-        batch_draft_graphs_.clear();
-        if (!try_build()) {
-            rebuilt = false;
-            return nullptr;
-        }
+        batch_draft_graph_cache_.release_all();
+        target_step_sg_cache_.release_all();
+        sg = try_acquire();
     }
-    rebuilt = paged_tree_sg_.gf != before;
-    return &paged_tree_sg_;
+    return sg;
 }
 
 bool Qwen35BatchEngine::chain_spec_input_capable(
@@ -536,16 +562,20 @@ Qwen35BatchEngine::select_chain_lanes(
     }
 }
 
-std::optional<Qwen35BatchEngine::PreparedChainRound>
-Qwen35BatchEngine::prepare_chain_drafts(
+bool Qwen35BatchEngine::prepare_chain_drafts(
         const std::vector<StepInput> & inputs,
-        const std::vector<uint8_t> & selected) {
+        const std::vector<uint8_t> & selected,
+        PreparedChainRound & round) {
     if (selected.size() != inputs.size() || !fixed_chain_ready_ ||
         fixed_chain_.width <= 1 || fixed_chain_.width != b_.dw_.block_size) {
-        return std::nullopt;
+        return false;
     }
-    PreparedChainRound round;
-    round.drafts.resize(inputs.size());
+    if (round.drafts.size() < inputs.size()) {
+        round.drafts.resize(inputs.size());
+    }
+    for (size_t i = 0; i < inputs.size(); ++i) {
+        round.drafts[i].tokens.clear();
+    }
     // The round's width comes from the controller of the verify graph bucket
     // its lanes fill. Two or more lanes draft exactly that width (at most
     // batched_draft_width_) on the unified per-slot DraftKvState using leading
@@ -567,15 +597,10 @@ Qwen35BatchEngine::prepare_chain_drafts(
     const DraftWeights & dw = b_.dw_;
     std::vector<std::unique_ptr<DraftKvState>> & dummies = dummy_draft_kv_;
 
-    struct Lane {
-        size_t input_index = 0;
-        int slot = -1;
-        int32_t root = -1;
-        DraftKvState * state = nullptr;
-        DraftFeatureMirror * mirror = nullptr;
-    };
-    std::vector<Lane> lanes;
-    lanes.reserve(inputs.size());
+    draft_lanes_scratch_.clear();
+    if (draft_lanes_scratch_.capacity() < inputs.size()) {
+        draft_lanes_scratch_.reserve(inputs.size());
+    }
     const int hidden = b_.w_.n_embd;
 
     // Cache the constant mask-token embedding once so each lane only embeds
@@ -586,7 +611,7 @@ Qwen35BatchEngine::prepare_chain_drafts(
         const int32_t mask_id = b_.w_.mask_token_id;
         if (!b_.w_.embedder.embed(&mask_id, 1, mask_embed_.data())) {
             mask_embed_.clear();
-            return std::nullopt;
+            return false;
         }
         mask_embed_token_id_ = mask_id;
     }
@@ -595,7 +620,7 @@ Qwen35BatchEngine::prepare_chain_drafts(
         if (b_.draft_backend_) {
             ggml_backend_synchronize(b_.draft_backend_);
         }
-        for (const Lane & lane : lanes) {
+        for (const ChainDraftLane & lane : draft_lanes_scratch_) {
             if (lane.state) draft_kv_reset(*lane.state);
         }
         for (const std::unique_ptr<DraftKvState> & state : dummies) {
@@ -608,38 +633,36 @@ Qwen35BatchEngine::prepare_chain_drafts(
         const StepInput & input = inputs[i];
         if (!chain_spec_input_capable(input, draft_width)) {
             reset_lanes();
-            return std::nullopt;
+            return false;
         }
         DraftKvState * state = ensure_slot_draft_kv(input.slot);
         DraftFeatureMirror * mirror = slot_feature_mirror(input.slot);
         if (!state || !mirror) {
             if (state) draft_kv_reset(*state);
             reset_lanes();
-            return std::nullopt;
+            return false;
         }
-        lanes.push_back({i, input.slot, input.token, state, mirror});
+        draft_lanes_scratch_.push_back({i, input.slot, input.token, state, mirror});
     }
-    if (lanes.empty()) return round;
+    if (draft_lanes_scratch_.empty()) return true;
 
     const int bucket = chain_draft_bucket_width(
-        static_cast<int>(lanes.size()));
-    const int dummy_count = bucket - static_cast<int>(lanes.size());
-    const int cap = dflash_draft_context_cap(
-        lanes.front().mirror->cap, b_.cfg_.draft_ctx_max);
+        static_cast<int>(draft_lanes_scratch_.size()));
+    const int dummy_count = bucket - static_cast<int>(draft_lanes_scratch_.size());
     while (static_cast<int>(dummies.size()) < dummy_count) {
         auto dummy = std::make_unique<DraftKvState>();
         if (!draft_kv_init_batched(
-                *dummy, dw, b_.draft_backend_, cap)) {
+                *dummy, dw, b_.draft_backend_, /*cap=*/1)) {
             draft_kv_free(*dummy);
             reset_lanes();
-            return std::nullopt;
+            return false;
         }
         dummies.push_back(std::move(dummy));
     }
 
     // Reserve one PinnedStage slice pool covering all bucket lanes' append
     // metadata, masks, and input embeddings so uploads issue asynchronously.
-    const DraftKvState & ref_state = *lanes.front().state;
+    const DraftKvState & ref_state = *draft_lanes_scratch_.front().state;
     const size_t per_lane_embed_bytes =
         sizeof(float) * static_cast<size_t>(hidden) * static_cast<size_t>(draft_width);
     const size_t per_lane_mask_bytes =
@@ -652,13 +675,13 @@ Qwen35BatchEngine::prepare_chain_drafts(
         b_.draft_backend_, per_lane_meta * static_cast<size_t>(bucket));
     draft_io_stage_.reset();
 
-    std::vector<float> embed_fallback;
     auto upload_lane_embed = [&](DraftKvState * state, int32_t root_token) -> bool {
         float * pinned = static_cast<float *>(draft_io_stage_.take(per_lane_embed_bytes));
         float * dst = pinned;
         if (!dst) {
-            embed_fallback.resize(static_cast<size_t>(hidden) * static_cast<size_t>(draft_width));
-            dst = embed_fallback.data();
+            draft_embed_fallback_scratch_.resize(
+                static_cast<size_t>(hidden) * static_cast<size_t>(draft_width));
+            dst = draft_embed_fallback_scratch_.data();
         }
         if (!b_.w_.embedder.embed(&root_token, 1, dst)) return false;
         const size_t row_bytes = sizeof(float) * static_cast<size_t>(hidden);
@@ -676,114 +699,93 @@ Qwen35BatchEngine::prepare_chain_drafts(
         return true;
     };
 
-    for (const Lane & lane : lanes) {
+    for (const ChainDraftLane & lane : draft_lanes_scratch_) {
         if (!draft_kv_begin_step(
                 *lane.state, dw, b_.draft_backend_, *lane.mirror,
                 slots_.slot(lane.slot).cur_pos, draft_width, active_a_step,
                 /*defer_sync=*/true, &draft_io_stage_) ||
             !upload_lane_embed(lane.state, lane.root)) {
             reset_lanes();
-            return std::nullopt;
+            return false;
         }
     }
 
-    std::vector<DraftKvState *> batch_states;
-    std::vector<int32_t> real_roots;
-    batch_states.reserve(static_cast<size_t>(bucket));
-    real_roots.reserve(lanes.size());
-    for (const Lane & lane : lanes) {
-        batch_states.push_back(lane.state);
-        real_roots.push_back(lane.root);
+    draft_batch_states_scratch_.clear();
+    draft_real_roots_scratch_.clear();
+    if (draft_batch_states_scratch_.capacity() < static_cast<size_t>(bucket)) {
+        draft_batch_states_scratch_.reserve(static_cast<size_t>(bucket));
+    }
+    if (draft_real_roots_scratch_.capacity() < draft_lanes_scratch_.size()) {
+        draft_real_roots_scratch_.reserve(draft_lanes_scratch_.size());
+    }
+    for (const ChainDraftLane & lane : draft_lanes_scratch_) {
+        draft_batch_states_scratch_.push_back(lane.state);
+        draft_real_roots_scratch_.push_back(lane.root);
     }
 
     for (int i = 0; i < dummy_count; ++i) {
         DraftKvState * dummy = dummies[static_cast<size_t>(i)].get();
         if (!draft_kv_begin_step(
-                *dummy, dw, b_.draft_backend_, *lanes.front().mirror, 1,
+                *dummy, dw, b_.draft_backend_, *draft_lanes_scratch_.front().mirror, 1,
                 draft_width, active_a_step, /*defer_sync=*/true,
                 &draft_io_stage_) ||
-            !upload_lane_embed(dummy, lanes.front().root)) {
+            !upload_lane_embed(dummy, draft_lanes_scratch_.front().root)) {
             reset_lanes();
-            return std::nullopt;
+            return false;
         }
-        batch_states.push_back(dummy);
+        draft_batch_states_scratch_.push_back(dummy);
     }
 
     // One copy-stream sync after queuing feature copies for every lane.
-    if (!sync_feature_ring_copy_stream(lanes.front().mirror->device)) {
+    if (!sync_feature_ring_copy_stream(draft_lanes_scratch_.front().mirror->device)) {
         reset_lanes();
-        return std::nullopt;
+        return false;
     }
 
-    // Find or allocate a cached DraftKvBatchGraph matching (lane_states, width, a_step).
-    DraftKvBatchGraph * draft_graph = nullptr;
-    for (auto it = batch_draft_graphs_.begin(); it != batch_draft_graphs_.end(); ++it) {
-        DraftKvBatchGraph & g = **it;
-        if (draft_kv_batch_reusable(g, dw, b_.draft_backend_, batch_states,
-                                    draft_width, active_a_step)) {
-            if (it + 1 != batch_draft_graphs_.end()) {
-                auto found = std::move(*it);
-                batch_draft_graphs_.erase(it);
-                batch_draft_graphs_.push_back(std::move(found));
-            }
-            draft_graph = batch_draft_graphs_.back().get();
-            break;
-        }
-    }
+    DraftKvBatchGraph * draft_graph = batch_draft_graph_cache_.acquire_and_compute(
+        dw, b_.draft_backend_, draft_batch_states_scratch_,
+        draft_width, active_a_step);
     if (!draft_graph) {
-        constexpr size_t kMaxDraftGraphs = 6;
-        if (batch_draft_graphs_.size() >= kMaxDraftGraphs) {
-            draft_kv_batch_free(*batch_draft_graphs_.front());
-            batch_draft_graphs_.erase(batch_draft_graphs_.begin());
-        }
-        batch_draft_graphs_.push_back(std::make_unique<DraftKvBatchGraph>());
-        draft_graph = batch_draft_graphs_.back().get();
+        // Under VRAM pressure, reclaim target/selector caches and retry once.
+        dflash2_selector_cache_.release();
+        paged_tree_sg_cache_.release_all();
+        target_step_sg_cache_.release_all();
+        draft_graph = batch_draft_graph_cache_.acquire_and_compute(
+            dw, b_.draft_backend_, draft_batch_states_scratch_,
+            draft_width, active_a_step);
     }
-
-    bool drafted = draft_kv_batch_compute_device(
-        *draft_graph, dw, b_.draft_backend_,
-        batch_states, draft_width, active_a_step);
-    // A graph that could not be allocated (build failed: no gf) may fit once
-    // the coldest cached shapes give their buffers back.
-    while (!drafted && !draft_graph->gf && batch_draft_graphs_.size() > 1) {
-        draft_kv_batch_free(*batch_draft_graphs_.front());
-        batch_draft_graphs_.erase(batch_draft_graphs_.begin());
-        drafted = draft_kv_batch_compute_device(
-            *draft_graph, dw, b_.draft_backend_,
-            batch_states, draft_width, active_a_step);
-    }
-    if (!drafted || draft_graph->hidden_by_lane.size() < lanes.size()) {
+    if (!draft_graph || draft_graph->hidden_by_lane.size() < draft_lanes_scratch_.size()) {
         reset_lanes();
-        return std::nullopt;
+        return false;
     }
 
     // Only pass the real lanes (skip dummy padding lanes) and keep their
     // hidden tensors on-device straight into the lm_head + selector graphs.
-    std::vector<ggml_tensor *> real_hidden_tensors(
+    draft_real_hidden_scratch_.assign(
         draft_graph->hidden_by_lane.begin(),
-        draft_graph->hidden_by_lane.begin() + static_cast<std::ptrdiff_t>(lanes.size()));
-    std::vector<std::vector<int32_t>> proposals;
+        draft_graph->hidden_by_lane.begin() +
+            static_cast<std::ptrdiff_t>(draft_lanes_scratch_.size()));
     if (!dflash2_select_chains_batched_device(
             dflash2_selector_cache_, dw, b_.draft_backend_, b_.w_.output,
-            real_hidden_tensors, draft_width, real_roots, proposals) ||
-        proposals.size() != lanes.size()) {
+            draft_real_hidden_scratch_, draft_width,
+            draft_real_roots_scratch_, draft_proposals_scratch_) ||
+        draft_proposals_scratch_.size() != draft_lanes_scratch_.size()) {
         reset_lanes();
-        return std::nullopt;
+        return false;
     }
 
-    for (size_t lane_index = 0; lane_index < lanes.size(); ++lane_index) {
-        const Lane & lane = lanes[lane_index];
-        std::vector<int32_t> & tokens = proposals[lane_index];
+    for (size_t lane_index = 0; lane_index < draft_lanes_scratch_.size(); ++lane_index) {
+        const ChainDraftLane & lane = draft_lanes_scratch_[lane_index];
+        const std::vector<int32_t> & tokens = draft_proposals_scratch_[lane_index];
         if (tokens.size() != static_cast<size_t>(draft_width) ||
             tokens.front() != lane.root) {
             reset_lanes();
-            return std::nullopt;
+            return false;
         }
-        PreparedChainDraft & prepared =
-            round.drafts[lane.input_index];
-        prepared.tokens = std::move(tokens);
+        PreparedChainDraft & prepared = round.drafts[lane.input_index];
+        prepared.tokens.assign(tokens.begin(), tokens.end());
     }
-    return round;
+    return true;
 }
 
 bool Qwen35BatchEngine::token_is_eos(int32_t token) const {
@@ -1554,20 +1556,22 @@ bool Qwen35BatchEngine::block_table_delta_fits(
 }
 
 bool Qwen35BatchEngine::upload_block_table_delta(
-        int slot, int first_block, const int32_t * blocks, size_t count) {
+        int slot, int first_block, const int32_t * blocks, size_t count,
+        PinnedStage * stage) {
     if (count == 0) return true;
     if (!block_table_delta_fits(slot, first_block, count)) {
         return false;
     }
     ggml_tensor * table = b_.cache_.paged_block_table;
-    // `blocks` commonly points into a temporary PrefillChunk vector or a
-    // stack-local StepAppend. Keep this tiny metadata write synchronous so
-    // the backend never observes a source whose lifetime has ended.
-    ggml_backend_tensor_set(
-        table, blocks,
+    const size_t offset =
         (size_t)slot * table->nb[1] +
-            (size_t)first_block * sizeof(int32_t),
-        count * sizeof(int32_t));
+        (size_t)first_block * sizeof(int32_t);
+    const size_t bytes = count * sizeof(int32_t);
+    if (stage) {
+        stage->set(b_.target_backend_, table, blocks, offset, bytes);
+    } else {
+        ggml_backend_tensor_set(table, blocks, offset, bytes);
+    }
     return true;
 }
 
@@ -1952,7 +1956,8 @@ bool Qwen35BatchEngine::kvflash_init_slot(
 
 bool Qwen35BatchEngine::kvflash_sync_slot_table(
         int slot, int cur_pos, int chunk_start_pos,
-        int & out_res_tokens, int & out_prefix_res_tokens) {
+        int & out_res_tokens, int & out_prefix_res_tokens,
+        PinnedStage * stage) {
     if (!kvflash_) return true;
     if (!kvflash_->build_active_block_table(
             slot, cur_pos, kvflash_active_blocks_,
@@ -1963,7 +1968,7 @@ bool Qwen35BatchEngine::kvflash_sync_slot_table(
     if (ep != kvflash_uploaded_epoch_[(size_t)slot]) {
         if (!upload_block_table_delta(
                 slot, 0, kvflash_active_blocks_.data(),
-                kvflash_active_blocks_.size())) {
+                kvflash_active_blocks_.size(), stage)) {
             return false;
         }
         kvflash_uploaded_epoch_[(size_t)slot] = ep;
@@ -1985,14 +1990,15 @@ void Qwen35BatchEngine::fail_prefill(
     prefill_outputs.push_back(std::move(out));
 }
 
-Qwen35BatchEngine::PrefillStage Qwen35BatchEngine::stage_prefill_chunk(
+void Qwen35BatchEngine::stage_prefill_chunk(
         int slot, int max_tokens, float * embeddings,
         std::vector<PrefillOutput> & prefill_outputs,
+        PrefillStage & stage,
         bool * kvflash_mutated,
         bool * armed_commit_claimed,
         bool allow_defer_score) {
-    PrefillStage stage;
-    if (!slots_.is_prefilling(slot)) return stage;
+    stage.reset();
+    if (!slots_.is_prefilling(slot)) return;
 
     Qwen35Slot & seq = slots_.slot(slot);
     if (kvflash_ && slot >= 0 && slot < (int)kvflash_tr_slots_.size() &&
@@ -2001,7 +2007,8 @@ Qwen35BatchEngine::PrefillStage Qwen35BatchEngine::stage_prefill_chunk(
         if (!slots_.push_prefill_token(slot, tr.pending_tok)) {
             fail_prefill(slot, prefill_outputs, "kvflash think-rewind preamble exceeded max_ctx",
                          "kvflash think-rewind context limit");
-            return PrefillStage{};
+            stage.reset();
+            return;
         }
         stage.tr_pushed = true;
     }
@@ -2045,7 +2052,7 @@ Qwen35BatchEngine::PrefillStage Qwen35BatchEngine::stage_prefill_chunk(
                 // Async drafter job is still running; yield this slot so other
                 // ready decode/prefill lanes do not stall behind the FIFO worker.
                 stage.deferred = true;
-                return stage;
+                return;
             }
             kvflash_recalled_[(size_t)slot] = 1;
             if (gate.skip == KvFlashRecallSkip::None && b_.kvflash_prefill_reselect_ == 5) {
@@ -2104,7 +2111,8 @@ Qwen35BatchEngine::PrefillStage Qwen35BatchEngine::stage_prefill_chunk(
                             slot, prefill_outputs,
                             ("kvflash mode 5 recall failed: " + rerr).c_str(),
                             "kvflash recall failed");
-                        return PrefillStage{};
+                        stage.reset();
+                        return;
                     }
                 } else if (kvflash_think_rewind_n_ > 0) {
                     // Never silently degrade to pure LRU when the Mode 5 drafter
@@ -2134,7 +2142,8 @@ Qwen35BatchEngine::PrefillStage Qwen35BatchEngine::stage_prefill_chunk(
     }
     if (stage.chunk <= 0) {
         if (stage.tr_pushed) slots_.pop_prefill_token(slot);
-        return PrefillStage{};
+        stage.reset();
+        return;
     }
     // Single hardware q_cap_all buffer: allow at most one ArmedAtR lane with an
     // empty q_buf to commit its final prompt slice per step so every lane gets
@@ -2149,7 +2158,7 @@ Qwen35BatchEngine::PrefillStage Qwen35BatchEngine::stage_prefill_chunk(
                     stage.chunk -= 1;
                 } else {
                     stage.deferred = true;
-                    return stage;
+                    return;
                 }
             } else {
                 *armed_commit_claimed = true;
@@ -2183,35 +2192,36 @@ Qwen35BatchEngine::PrefillStage Qwen35BatchEngine::stage_prefill_chunk(
             undo_tr_push();
             fail_prefill(slot, prefill_outputs, kerr.c_str(),
                          "kvflash prefill residency eviction failed");
-            return PrefillStage{};
+            stage.reset();
+            return;
         }
         if (kvflash_mutated && kvflash_->epoch(slot) != ep_before) *kvflash_mutated = true;
     }
-    Qwen35SlotManager::PrefillChunk chunk =
-        slots_.append_prefill(slot, stage.chunk);
-    while (!chunk.ok && evict_one_gpu_prefix()) {
-        chunk = slots_.append_prefill(slot, stage.chunk);
+    bool append_ok = slots_.append_prefill_into(
+        slot, stage.chunk, stage.rows, stage.new_blocks, stage.first_new_block);
+    while (!append_ok && evict_one_gpu_prefix()) {
+        append_ok = slots_.append_prefill_into(
+            slot, stage.chunk, stage.rows, stage.new_blocks, stage.first_new_block);
     }
-    if (!chunk.ok || chunk.rows.size() != (size_t)stage.chunk) {
+    if (!append_ok || stage.rows.size() != (size_t)stage.chunk) {
         undo_tr_push();
         fail_prefill(slot, prefill_outputs, "prefill K/V allocation failed",
                      "prefill K/V allocation failed");
-        return PrefillStage{};
+        stage.reset();
+        return;
     }
-    if (!kvflash_ && !block_table_delta_fits(slot, chunk.first_new_block,
-                                             chunk.new_blocks.size())) {
+    if (!kvflash_ && !block_table_delta_fits(slot, stage.first_new_block,
+                                             stage.new_blocks.size())) {
         // step() reports a clean failure: no rows of this chunk may stay.
         slots_.rollback_prefill(slot, stage.chunk);
         undo_tr_push();
         fail_prefill(
             slot, prefill_outputs, "prefill block-table delta exceeds device capacity",
             "prefill block-table update failed");
-        return PrefillStage{};
+        stage.reset();
+        return;
     }
 
-    stage.rows = std::move(chunk.rows);
-    stage.first_new_block = chunk.first_new_block;
-    stage.new_blocks = std::move(chunk.new_blocks);
     if (!b_.w_.embedder.embed(
             seq.sample_history.data() + stage.kv_pos, stage.chunk,
             embeddings)) {
@@ -2219,7 +2229,8 @@ Qwen35BatchEngine::PrefillStage Qwen35BatchEngine::stage_prefill_chunk(
         undo_tr_push();
         fail_prefill(slot, prefill_outputs, "prefill embed failed",
                      "prefill embedding failed");
-        return PrefillStage{};
+        stage.reset();
+        return;
     }
     if (kvflash_) {
         kvflash_->on_tokens_written(slot, stage.kv_pos, stage.kv_pos + stage.chunk);
@@ -2232,7 +2243,8 @@ Qwen35BatchEngine::PrefillStage Qwen35BatchEngine::stage_prefill_chunk(
             undo_tr_push();
             fail_prefill(slot, prefill_outputs, "kvflash prefill dense block-table upload failed",
                          "kvflash prefill block-table update failed");
-            return PrefillStage{};
+            stage.reset();
+            return;
         }
     } else {
         stage.res_tokens = stage.kv_pos + stage.chunk;
@@ -2246,7 +2258,6 @@ Qwen35BatchEngine::PrefillStage Qwen35BatchEngine::stage_prefill_chunk(
         images.rows.prompt->positions.fill(stage.positions.data(), stage.kv_pos, stage.chunk);
     }
     stage.ready = true;
-    return stage;
 }
 
 namespace {
@@ -2441,38 +2452,13 @@ void Qwen35BatchEngine::observe_chain_width(
 
 BatchEngine::StepResult Qwen35BatchEngine::step_chain_spec(
         const StepPlan & plan, const std::vector<uint8_t> & selected,
-        PreparedChainRound && prepared_round) {
+        PreparedChainRound & prepared_round) {
     StepResult result;
     const std::vector<StepInput> & inputs = plan.decode;
     if (!plan.prefills.empty() || selected.size() != inputs.size()) {
         result.error = "invalid fixed chain round";
         return result;
     }
-
-    struct Proposal {
-        size_t input_index = 0;
-        int slot = -1;
-        std::vector<int32_t> tokens;
-        size_t accepted = 0;
-        size_t verified = 0;  // target-verified prefix before policy clamps
-        int32_t pending = -1;
-        // A sampled lane: is_sampled marks it for stats & sampled_verify_next;
-        // sampled_rows is non-null only when full logits rows were copied back
-        // (GPU top_n settled lanes leave sampled_rows null).
-        bool is_sampled = false;
-        const float * sampled_rows = nullptr;
-        SampledVerifyWalk walk;
-        Qwen35SlotManager::StepAppend append;
-        int seq_len = -1;
-    };
-    struct ArLane {
-        size_t input_index = 0;
-        int slot = -1;
-        int32_t token = -1;
-        int position = -1;
-        int64_t physical_row = -1;
-        int32_t pending = -1;
-    };
 
     const int full_width = fixed_chain_.width;
     const int hidden = b_.w_.n_embd;
@@ -2484,12 +2470,13 @@ BatchEngine::StepResult Qwen35BatchEngine::step_chain_spec(
         return value ? std::max(0, std::atoi(value)) : 0;
     }();
 
-    std::vector<Proposal> proposals;
-    std::vector<ArLane> ar_lanes;
-    std::vector<int> proposal_for_input(inputs.size(), -1);
-    std::vector<int> ar_for_input(inputs.size(), -1);
-    proposals.reserve(inputs.size());
-    ar_lanes.reserve(inputs.size());
+    size_t n_proposals = 0;
+    chain_ar_lanes_scratch_.clear();
+    if (chain_ar_lanes_scratch_.capacity() < inputs.size()) {
+        chain_ar_lanes_scratch_.reserve(inputs.size());
+    }
+    chain_proposal_for_input_scratch_.assign(inputs.size(), -1);
+    chain_ar_for_input_scratch_.assign(inputs.size(), -1);
 
     for (size_t i = 0; i < inputs.size(); ++i) {
         const StepInput & input = inputs[i];
@@ -2498,29 +2485,34 @@ BatchEngine::StepResult Qwen35BatchEngine::step_chain_spec(
                 result.error = "prepared DFlash2 chain round is incomplete";
                 return result;
             }
-            PreparedChainDraft & prepared = prepared_round.drafts[i];
+            const PreparedChainDraft & prepared = prepared_round.drafts[i];
             if (prepared.tokens.size() < 2 ||
                 prepared.tokens.size() > static_cast<size_t>(full_width) ||
                 prepared.tokens.front() != input.token) {
                 result.error = "prepared DFlash2 chain is invalid";
                 return result;
             }
-            Proposal proposal;
+            if (chain_proposals_scratch_.size() <= n_proposals) {
+                chain_proposals_scratch_.resize(n_proposals + 1);
+            }
+            ChainProposal & proposal = chain_proposals_scratch_[n_proposals];
+            proposal.reset();
             proposal.input_index = i;
             proposal.slot = input.slot;
-            proposal.tokens = std::move(prepared.tokens);
-            proposal_for_input[i] = static_cast<int>(proposals.size());
-            proposals.push_back(std::move(proposal));
+            proposal.tokens.assign(prepared.tokens.begin(), prepared.tokens.end());
+            chain_proposal_for_input_scratch_[i] = static_cast<int>(n_proposals);
+            ++n_proposals;
         } else {
-            ArLane lane;
+            ChainArLane lane;
             lane.input_index = i;
             lane.slot = input.slot;
             lane.token = input.token;
-            ar_for_input[i] = static_cast<int>(ar_lanes.size());
-            ar_lanes.push_back(lane);
+            chain_ar_for_input_scratch_[i] =
+                static_cast<int>(chain_ar_lanes_scratch_.size());
+            chain_ar_lanes_scratch_.push_back(lane);
         }
     }
-    if (proposals.empty()) {
+    if (n_proposals == 0) {
         result.error = "fixed chain round has no speculative lanes";
         return result;
     }
@@ -2531,9 +2523,9 @@ BatchEngine::StepResult Qwen35BatchEngine::step_chain_spec(
         ggml_tensor * device_seq_lens;
         KvSlotResidency * kvflash;
         std::vector<uint64_t> * kvflash_uploaded_epoch;
-        std::vector<int> staged_slots;
-        std::vector<std::pair<int, int>> kvflash_staged;
-        std::vector<int32_t> saved_seq_lens;
+        std::vector<int> & staged_slots;
+        std::vector<std::pair<int, int>> & kvflash_staged;
+        std::vector<int32_t> & saved_seq_lens;
         bool device_lengths_dirty = false;
         bool committed = false;
 
@@ -2543,14 +2535,26 @@ BatchEngine::StepResult Qwen35BatchEngine::step_chain_spec(
                 ggml_tensor * device_seq_lens,
                 KvSlotResidency * kvflash,
                 std::vector<uint64_t> * kvflash_uploaded_epoch,
+                std::vector<int> & staged_slots_buf,
+                std::vector<std::pair<int, int>> & kvflash_staged_buf,
+                std::vector<int32_t> & saved_seq_lens_buf,
                 size_t lane_count)
             : slots(slots), seq_lens(seq_lens),
               device_seq_lens(device_seq_lens),
               kvflash(kvflash),
               kvflash_uploaded_epoch(kvflash_uploaded_epoch),
-              saved_seq_lens(seq_lens) {
-            staged_slots.reserve(lane_count);
-            kvflash_staged.reserve(lane_count);
+              staged_slots(staged_slots_buf),
+              kvflash_staged(kvflash_staged_buf),
+              saved_seq_lens(saved_seq_lens_buf) {
+            staged_slots.clear();
+            kvflash_staged.clear();
+            if (staged_slots.capacity() < lane_count) {
+                staged_slots.reserve(lane_count);
+            }
+            if (kvflash_staged.capacity() < lane_count) {
+                kvflash_staged.reserve(lane_count);
+            }
+            saved_seq_lens.assign(seq_lens.begin(), seq_lens.end());
         }
 
         ~StagedRound() {
@@ -2575,7 +2579,7 @@ BatchEngine::StepResult Qwen35BatchEngine::step_chain_spec(
                     }
                 }
             }
-            seq_lens = saved_seq_lens;
+            seq_lens.assign(saved_seq_lens.begin(), saved_seq_lens.end());
             if (!device_lengths_dirty) return;
             ggml_backend_tensor_set(
                 device_seq_lens, seq_lens.data(), 0,
@@ -2589,11 +2593,14 @@ BatchEngine::StepResult Qwen35BatchEngine::step_chain_spec(
     } staged_round(
         slots_, seq_lens_, b_.cache_.paged_kv_seq_lens,
         kvflash_.get(), &kvflash_uploaded_epoch_,
-        inputs.size());
+        staged_round_slots_scratch_, staged_round_kvflash_scratch_,
+        staged_round_seq_lens_scratch_, inputs.size());
+
+    decode_table_deltas_.clear();
 
     // AR peers write their ordinary rows in the same target forward. Host
     // history and positions remain staged until every promotion succeeds.
-    for (ArLane & lane : ar_lanes) {
+    for (ChainArLane & lane : chain_ar_lanes_scratch_) {
         if (kvflash_) {
             const auto & s = slots_.slot(lane.slot);
             const int prompt_end = s.original_prompt_len > 0 ? s.original_prompt_len : s.prompt_len;
@@ -2624,19 +2631,20 @@ BatchEngine::StepResult Qwen35BatchEngine::step_chain_spec(
                 result.error = "compact AR kvflash dense block-table update failed";
                 return result;
             }
-        } else if (append.new_block >= 0 &&
-            !upload_block_table_delta(
-                lane.slot, append.new_block_index,
-                &append.new_block, 1)) {
-            result.error = "compact AR block-table update failed";
-            return result;
+        } else if (append.new_block >= 0) {
+            if (!block_table_delta_fits(lane.slot, append.new_block_index, 1)) {
+                result.error = "compact AR block-table update failed";
+                return result;
+            }
+            decode_table_deltas_.push_back(
+                {lane.slot, append.new_block_index, append.new_block});
         }
         lane.position = append.position;
         lane.physical_row = append.physical_row;
     }
 
-    const int spec_count = static_cast<int>(proposals.size());
-    const int ar_count = static_cast<int>(ar_lanes.size());
+    const int spec_count = static_cast<int>(n_proposals);
+    const int ar_count = static_cast<int>(chain_ar_lanes_scratch_.size());
     const int tree_bucket = chain_decode_bucket_width(spec_count);
     // prepare_chain_drafts chose the width from this bucket's controller.
     // Controllers are keyed by the verify graph bucket: the graph is built
@@ -2645,7 +2653,9 @@ BatchEngine::StepResult Qwen35BatchEngine::step_chain_spec(
     // A lane alone drafted the full block; a narrower round verifies its
     // leading prefix, which is the same chain truncated.
     const int tree_width = prepared_round.width;
-    for (Proposal & proposal : proposals) {
+    for (int lane_index = 0; lane_index < spec_count; ++lane_index) {
+        ChainProposal & proposal =
+            chain_proposals_scratch_[static_cast<size_t>(lane_index)];
         if (tree_width < 2 ||
             proposal.tokens.size() < static_cast<size_t>(tree_width)) {
             result.error = "prepared DFlash2 chain is shorter than its width";
@@ -2657,7 +2667,9 @@ BatchEngine::StepResult Qwen35BatchEngine::step_chain_spec(
     const int total_rows = ar_count + tree_rows_count;
 
     int max_prefix = 1;
-    for (const Proposal & proposal : proposals) {
+    for (int lane_index = 0; lane_index < spec_count; ++lane_index) {
+        const ChainProposal & proposal =
+            chain_proposals_scratch_[static_cast<size_t>(lane_index)];
         if (kvflash_) {
             int res_tok = 0, pre_tok = 0;
             if (!kvflash_sync_slot_table(
@@ -2671,21 +2683,23 @@ BatchEngine::StepResult Qwen35BatchEngine::step_chain_spec(
                 max_prefix, slots_.slot(proposal.slot).cur_pos);
         }
     }
-    for (const ArLane & lane : ar_lanes) {
+    for (const ChainArLane & lane : chain_ar_lanes_scratch_) {
         const int eff = kvflash_ ? kvflash_res_tokens_[(size_t)lane.slot] : (lane.position + 1);
         max_prefix = std::max(max_prefix, eff);
     }
 
     int max_top_n = 0;
     if (gpu_argmax_enabled()) {
-        for (const Proposal & proposal : proposals) {
+        for (int lane_index = 0; lane_index < spec_count; ++lane_index) {
+            const ChainProposal & proposal =
+                chain_proposals_scratch_[static_cast<size_t>(lane_index)];
             const Qwen35Slot & seq = slots_.slot(proposal.slot);
             if (seq.sampler.needs_logit_processing()) {
                 max_top_n = std::max(
                     max_top_n, sample_logits_top_n(seq.sampler, vocab));
             }
         }
-        for (const ArLane & lane : ar_lanes) {
+        for (const ChainArLane & lane : chain_ar_lanes_scratch_) {
             const Qwen35Slot & seq = slots_.slot(lane.slot);
             if (seq.sampler.needs_logit_processing()) {
                 max_top_n = std::max(
@@ -2717,7 +2731,7 @@ BatchEngine::StepResult Qwen35BatchEngine::step_chain_spec(
     seq_lens_.assign(static_cast<size_t>(n_slots), 0);
 
     for (int lane_index = 0; lane_index < ar_count; ++lane_index) {
-        const ArLane & lane = ar_lanes[static_cast<size_t>(lane_index)];
+        const ChainArLane & lane = chain_ar_lanes_scratch_[static_cast<size_t>(lane_index)];
         chain_mapped_slots_[static_cast<size_t>(lane_index)] = lane.slot;
         chain_state_slots_[static_cast<size_t>(lane_index)] = lane.slot;
         chain_tokens_[static_cast<size_t>(lane_index)] = lane.token;
@@ -2733,8 +2747,8 @@ BatchEngine::StepResult Qwen35BatchEngine::step_chain_spec(
     }
 
     for (int lane_index = 0; lane_index < spec_count; ++lane_index) {
-        const Proposal & proposal =
-            proposals[static_cast<size_t>(lane_index)];
+        const ChainProposal & proposal =
+            chain_proposals_scratch_[static_cast<size_t>(lane_index)];
         const int tree_base = lane_index * tree_width;
         const int row_base = ar_count + tree_base;
         const int mapped_lane = ar_count + lane_index;
@@ -2800,7 +2814,8 @@ BatchEngine::StepResult Qwen35BatchEngine::step_chain_spec(
                            chain_query_positions_.size() + seq_lens_.size() +
                            static_cast<size_t>(total_rows) + top_elems) +
         sizeof(int64_t) * chain_write_rows_.size() +
-        sizeof(float) * top_elems + 4096;
+        sizeof(float) * top_elems +
+        decode_table_deltas_.size() * 64 + 4096;
     target_io_stage_.reserve(b_.target_backend_, stage_bytes);
     target_io_stage_.reset();
 
@@ -2842,6 +2857,10 @@ BatchEngine::StepResult Qwen35BatchEngine::step_chain_spec(
     target_io_stage_.set(
         b_.target_backend_, graph.kv_write_rows, chain_write_rows_.data(), 0,
         sizeof(int64_t) * chain_write_rows_.size());
+    for (const PendingBlockDelta & d : decode_table_deltas_) {
+        upload_block_table_delta(
+            d.slot, d.block_index, &d.block_id, 1, &target_io_stage_);
+    }
     target_io_stage_.set(
         b_.target_backend_, b_.cache_.paged_kv_seq_lens, seq_lens_.data(), 0,
         sizeof(int32_t) * seq_lens_.size());
@@ -2856,6 +2875,7 @@ BatchEngine::StepResult Qwen35BatchEngine::step_chain_spec(
         ggml_backend_graph_compute(b_.target_backend_, graph.gf);
     ggml_backend_cuda_set_mmq_splitk_scope(false);
     if (verify_status != GGML_STATUS_SUCCESS) {
+        ggml_backend_synchronize(b_.target_backend_);
         result.error = "fixed chain target compute failed";
         return result;
     }
@@ -2886,27 +2906,29 @@ BatchEngine::StepResult Qwen35BatchEngine::step_chain_spec(
     // full-vocab access (e.g. pure top_p without top_k).
     const size_t lane_floats =
         static_cast<size_t>(tree_width) * static_cast<size_t>(vocab);
-    std::vector<int> top_lanes;
-    std::vector<int> full_lanes;
+    chain_top_lanes_scratch_.clear();
+    chain_full_lanes_scratch_.clear();
     for (int lane_index = 0; lane_index < spec_count; ++lane_index) {
-        Proposal & proposal = proposals[static_cast<size_t>(lane_index)];
+        ChainProposal & proposal =
+            chain_proposals_scratch_[static_cast<size_t>(lane_index)];
         const SamplerCfg & cfg = slots_.slot(proposal.slot).sampler;
         if (!cfg.needs_logit_processing()) continue;
         proposal.is_sampled = true;
         if (have_top_n && sample_logits_top_n(cfg, vocab) > 0) {
-            top_lanes.push_back(lane_index);
+            chain_top_lanes_scratch_.push_back(lane_index);
         } else {
-            full_lanes.push_back(lane_index);
+            chain_full_lanes_scratch_.push_back(lane_index);
         }
     }
     double readback_ms = 0.0;
     double walk_ms = 0.0;
-    if (!top_lanes.empty()) {
+    if (!chain_top_lanes_scratch_.empty()) {
         const auto t_top0 = std::chrono::steady_clock::now();
-        std::vector<uint8_t> top_fallback(top_lanes.size(), 0);
+        chain_top_fallback_scratch_.assign(chain_top_lanes_scratch_.size(), 0);
         const auto run_top_walk = [&](int k) {
-            const int lane_index = top_lanes[static_cast<size_t>(k)];
-            Proposal & proposal = proposals[static_cast<size_t>(lane_index)];
+            const int lane_index = chain_top_lanes_scratch_[static_cast<size_t>(k)];
+            ChainProposal & proposal =
+                chain_proposals_scratch_[static_cast<size_t>(lane_index)];
             Qwen35Slot & seq = slots_.slot(proposal.slot);
             const auto saved_rng = seq.rng;
             std::vector<int32_t> & history =
@@ -2932,38 +2954,40 @@ BatchEngine::StepResult Qwen35BatchEngine::step_chain_spec(
                 });
             if (w.accepted <= 0) {
                 seq.rng = saved_rng;
-                top_fallback[static_cast<size_t>(k)] = 1;
+                chain_top_fallback_scratch_[static_cast<size_t>(k)] = 1;
             } else {
                 proposal.walk = w;
                 proposal.verified = static_cast<size_t>(w.accepted);
             }
         };
-        if (top_lanes.size() >= 2) {
+        if (chain_top_lanes_scratch_.size() >= 2) {
             if (!chain_sampled_pool_) {
                 chain_sampled_pool_ = std::make_unique<BlockingRowPool>();
             }
             chain_sampled_pool_->run_custom(
-                static_cast<int>(top_lanes.size()), run_top_walk);
+                static_cast<int>(chain_top_lanes_scratch_.size()), run_top_walk);
         } else {
             run_top_walk(0);
         }
-        for (size_t k = 0; k < top_lanes.size(); ++k) {
-            if (top_fallback[k]) full_lanes.push_back(top_lanes[k]);
+        for (size_t k = 0; k < chain_top_lanes_scratch_.size(); ++k) {
+            if (chain_top_fallback_scratch_[k]) {
+                chain_full_lanes_scratch_.push_back(chain_top_lanes_scratch_[k]);
+            }
         }
         walk_ms += std::chrono::duration<double, std::milli>(
             std::chrono::steady_clock::now() - t_top0).count();
     }
-    if (!full_lanes.empty()) {
+    if (!chain_full_lanes_scratch_.empty()) {
         const auto t0 = std::chrono::steady_clock::now();
-        const size_t floats = full_lanes.size() * lane_floats;
+        const size_t floats = chain_full_lanes_scratch_.size() * lane_floats;
         if (chain_sampled_rows_.size() < floats) {
             chain_sampled_rows_.resize(floats);
         }
         readback_batch_.clear();
-        for (size_t k = 0; k < full_lanes.size(); ++k) {
-            Proposal & proposal =
-                proposals[static_cast<size_t>(full_lanes[k])];
-            const int row_base = ar_count + full_lanes[k] * tree_width;
+        for (size_t k = 0; k < chain_full_lanes_scratch_.size(); ++k) {
+            ChainProposal & proposal =
+                chain_proposals_scratch_[static_cast<size_t>(chain_full_lanes_scratch_[k])];
+            const int row_base = ar_count + chain_full_lanes_scratch_[k] * tree_width;
             proposal.sampled_rows = chain_sampled_rows_.data() + k * lane_floats;
             readback_batch_.add(
                 graph.logits,
@@ -2984,9 +3008,9 @@ BatchEngine::StepResult Qwen35BatchEngine::step_chain_spec(
         // floor would replace ends the walk, so the floor rewrites it once,
         // as the pending token.
         const auto walk = [&](int k) {
-            Proposal & proposal =
-                proposals[static_cast<size_t>(
-                    full_lanes[static_cast<size_t>(k)])];
+            ChainProposal & proposal =
+                chain_proposals_scratch_[static_cast<size_t>(
+                    chain_full_lanes_scratch_[static_cast<size_t>(k)])];
             Qwen35Slot & seq = slots_.slot(proposal.slot);
             std::vector<int32_t> & history =
                 chain_verify_history_scratch_[static_cast<size_t>(proposal.slot)];
@@ -3001,26 +3025,27 @@ BatchEngine::StepResult Qwen35BatchEngine::step_chain_spec(
                 });
             proposal.verified = static_cast<size_t>(proposal.walk.accepted);
         };
-        std::vector<int> pooled;
-        std::vector<int> on_thread;
-        for (size_t k = 0; k < full_lanes.size(); ++k) {
-            const Proposal & proposal =
-                proposals[static_cast<size_t>(full_lanes[k])];
+        chain_pooled_scratch_.clear();
+        chain_on_thread_scratch_.clear();
+        for (size_t k = 0; k < chain_full_lanes_scratch_.size(); ++k) {
+            const ChainProposal & proposal =
+                chain_proposals_scratch_[static_cast<size_t>(chain_full_lanes_scratch_[k])];
             const bool host_only = sample_logits_host_only(
                 slots_.slot(proposal.slot).sampler, vocab);
-            (host_only ? pooled : on_thread).push_back(static_cast<int>(k));
+            (host_only ? chain_pooled_scratch_ : chain_on_thread_scratch_).push_back(
+                static_cast<int>(k));
         }
-        if (pooled.size() >= 2) {
+        if (chain_pooled_scratch_.size() >= 2) {
             if (!chain_sampled_pool_) {
                 chain_sampled_pool_ = std::make_unique<BlockingRowPool>();
             }
             chain_sampled_pool_->run_custom(
-                static_cast<int>(pooled.size()),
-                [&](int j) { walk(pooled[static_cast<size_t>(j)]); });
+                static_cast<int>(chain_pooled_scratch_.size()),
+                [&](int j) { walk(chain_pooled_scratch_[static_cast<size_t>(j)]); });
         } else {
-            for (int k : pooled) walk(k);
+            for (int k : chain_pooled_scratch_) walk(k);
         }
-        for (int k : on_thread) walk(k);
+        for (int k : chain_on_thread_scratch_) walk(k);
         const auto t2 = std::chrono::steady_clock::now();
         readback_ms +=
             std::chrono::duration<double, std::milli>(t1 - t0).count();
@@ -3028,7 +3053,8 @@ BatchEngine::StepResult Qwen35BatchEngine::step_chain_spec(
     }
 
     for (int lane_index = 0; lane_index < spec_count; ++lane_index) {
-        Proposal & proposal = proposals[static_cast<size_t>(lane_index)];
+        ChainProposal & proposal =
+            chain_proposals_scratch_[static_cast<size_t>(lane_index)];
         const int row_base = ar_count + lane_index * tree_width;
         const int32_t * lane_posterior =
             posterior_ptr + static_cast<size_t>(row_base);
@@ -3062,13 +3088,15 @@ BatchEngine::StepResult Qwen35BatchEngine::step_chain_spec(
     const int feature_cap = b_.cache_.target_feat_cap;
 
     for (int lane_index = 0; lane_index < ar_count; ++lane_index) {
-        const ArLane & lane = ar_lanes[static_cast<size_t>(lane_index)];
+        const ChainArLane & lane =
+            chain_ar_lanes_scratch_[static_cast<size_t>(lane_index)];
         chain_feature_commit_rows_[static_cast<size_t>(lane_index)] =
             lane.slot * feature_cap + lane.position % feature_cap;
     }
 
     for (int lane_index = 0; lane_index < spec_count; ++lane_index) {
-        Proposal & proposal = proposals[static_cast<size_t>(lane_index)];
+        ChainProposal & proposal =
+            chain_proposals_scratch_[static_cast<size_t>(lane_index)];
         if (kvflash_) {
             const auto & s = slots_.slot(proposal.slot);
             const int prompt_end = s.original_prompt_len > 0 ? s.original_prompt_len : s.prompt_len;
@@ -3080,14 +3108,14 @@ BatchEngine::StepResult Qwen35BatchEngine::step_chain_spec(
                 return result;
             }
         }
-        proposal.append = slots_.append_tokens(
+        bool append_ok = slots_.append_tokens_into(
             proposal.slot, proposal.tokens.data(),
-            static_cast<int>(proposal.accepted));
-        while (!proposal.append.ok && proposal.append.busy &&
+            static_cast<int>(proposal.accepted), proposal.append);
+        while (!append_ok && proposal.append.busy &&
                evict_one_gpu_prefix()) {
-            proposal.append = slots_.append_tokens(
+            append_ok = slots_.append_tokens_into(
                 proposal.slot, proposal.tokens.data(),
-                static_cast<int>(proposal.accepted));
+                static_cast<int>(proposal.accepted), proposal.append);
         }
         const Qwen35SlotManager::StepAppend & append = proposal.append;
         if (!append.ok ||
@@ -3123,10 +3151,29 @@ BatchEngine::StepResult Qwen35BatchEngine::step_chain_spec(
 
     // Previous step's commit_io_stage_ copies already finished before the
     // verify ggml_backend_synchronize() above, so resetting here is race-free.
+    size_t commit_table_bytes = 0;
+    if (kvflash_) {
+        const size_t per_slot_bytes =
+            ((static_cast<size_t>(
+                  kvflash_->budget_chunks() * kvflash_->blocks_per_chunk() + 8) *
+              sizeof(int32_t) + 63) & ~size_t(63));
+        commit_table_bytes = static_cast<size_t>(spec_count) * per_slot_bytes;
+    } else {
+        for (int lane_index = 0; lane_index < spec_count; ++lane_index) {
+            const ChainProposal & proposal =
+                chain_proposals_scratch_[static_cast<size_t>(lane_index)];
+            if (!proposal.append.new_blocks.empty()) {
+                commit_table_bytes +=
+                    ((proposal.append.new_blocks.size() * sizeof(int32_t) + 63) &
+                     ~size_t(63));
+            }
+        }
+    }
     const size_t commit_stage_bytes =
         sizeof(int32_t) * (chain_accepted_prefixes_.size() + chain_commit_slots_.size() +
                            chain_feature_commit_rows_.size() + seq_lens_.size()) +
-        sizeof(int64_t) * chain_commit_rows_.size() + 1024;
+        sizeof(int64_t) * chain_commit_rows_.size() +
+        commit_table_bytes + 1024;
     commit_io_stage_.reserve(b_.target_backend_, commit_stage_bytes);
     commit_io_stage_.reset();
 
@@ -3239,13 +3286,16 @@ BatchEngine::StepResult Qwen35BatchEngine::step_chain_spec(
         return result;
     }
 
-    for (const Proposal & proposal : proposals) {
+    for (int lane_index = 0; lane_index < spec_count; ++lane_index) {
+        const ChainProposal & proposal =
+            chain_proposals_scratch_[static_cast<size_t>(lane_index)];
         if (kvflash_) {
             kvflash_->on_tokens_written(
                 proposal.slot, proposal.append.position, proposal.seq_len);
             int res_tok = 0, pre_tok = 0;
             if (!kvflash_sync_slot_table(
-                    proposal.slot, proposal.seq_len, -1, res_tok, pre_tok)) {
+                    proposal.slot, proposal.seq_len, -1, res_tok, pre_tok,
+                    &commit_io_stage_)) {
                 std::fprintf(stderr,
                     "[parallel] validated chain kvflash dense block-table upload failed\n");
                 std::abort();
@@ -3255,7 +3305,8 @@ BatchEngine::StepResult Qwen35BatchEngine::step_chain_spec(
             if (!upload_block_table_delta(
                     proposal.slot, proposal.append.first_new_block,
                     proposal.append.new_blocks.data(),
-                    proposal.append.new_blocks.size())) {
+                    proposal.append.new_blocks.size(),
+                    &commit_io_stage_)) {
                 std::fprintf(stderr,
                     "[parallel] validated chain block-table upload failed\n");
                 std::abort();
@@ -3272,7 +3323,8 @@ BatchEngine::StepResult Qwen35BatchEngine::step_chain_spec(
     }
     staged_round.committed = true;
     for (int lane_index = 0; lane_index < spec_count; ++lane_index) {
-        Proposal & proposal = proposals[static_cast<size_t>(lane_index)];
+        ChainProposal & proposal =
+            chain_proposals_scratch_[static_cast<size_t>(lane_index)];
         const int row_base = ar_count + lane_index * tree_width;
         const int graph_row = row_base + static_cast<int>(proposal.accepted) - 1;
         if (proposal.is_sampled) {
@@ -3324,17 +3376,20 @@ BatchEngine::StepResult Qwen35BatchEngine::step_chain_spec(
                 graph.logits, top_ids_ptr, top_vals_ptr, have_top_n ? max_top_n : 0);
         }
         if (proposal.pending < 0) {
+            ggml_backend_synchronize(b_.target_backend_);
             result.error = "fixed chain sampling failed";
             return result;
         }
     }
     for (int lane_index = 0; lane_index < ar_count; ++lane_index) {
-        ArLane & lane = ar_lanes[static_cast<size_t>(lane_index)];
+        ChainArLane & lane =
+            chain_ar_lanes_scratch_[static_cast<size_t>(lane_index)];
         lane.pending = sample_graph_row(
             lane.slot, lane_index,
             posterior_ptr[static_cast<size_t>(lane_index)], logits_buf_,
             graph.logits, top_ids_ptr, top_vals_ptr, have_top_n ? max_top_n : 0);
         if (lane.pending < 0) {
+            ggml_backend_synchronize(b_.target_backend_);
             result.error = "compact AR sampling failed";
             return result;
         }
@@ -3347,7 +3402,9 @@ BatchEngine::StepResult Qwen35BatchEngine::step_chain_spec(
         sampled.clear();
         // Model acceptance, not the committed length: the room and
         // min-token clamps are serving policy, not rejections.
-        for (const Proposal & proposal : proposals) {
+        for (int lane_index = 0; lane_index < spec_count; ++lane_index) {
+            const ChainProposal & proposal =
+                chain_proposals_scratch_[static_cast<size_t>(lane_index)];
             accepted.push_back(proposal.verified);
             sampled.push_back(proposal.is_sampled ? 1 : 0);
         }
@@ -3365,8 +3422,9 @@ BatchEngine::StepResult Qwen35BatchEngine::step_chain_spec(
         DecodeOutput output;
         output.slot = inputs[i].slot;
         if (selected[i]) {
-            Proposal & proposal =
-                proposals[static_cast<size_t>(proposal_for_input[i])];
+            ChainProposal & proposal =
+                chain_proposals_scratch_[static_cast<size_t>(
+                    chain_proposal_for_input_scratch_[i])];
             output.token = proposal.pending;
             output.committed_tokens.assign(
                 proposal.tokens.begin() + 1,
@@ -3375,7 +3433,8 @@ BatchEngine::StepResult Qwen35BatchEngine::step_chain_spec(
             output.spec_accepted = static_cast<int>(proposal.verified);
         } else {
             output.token =
-                ar_lanes[static_cast<size_t>(ar_for_input[i])].pending;
+                chain_ar_lanes_scratch_[static_cast<size_t>(
+                    chain_ar_for_input_scratch_[i])].pending;
         }
         result.decode.push_back(std::move(output));
     }
@@ -3389,12 +3448,12 @@ BatchEngine::StepResult Qwen35BatchEngine::step(const StepPlan & plan) {
     const std::vector<StepInput> & inputs = plan.decode;
     const int n_slots = slots_.slot_count();
 
-    std::vector<int> tr_pushed_slots;
+    tr_pushed_slots_scratch_.clear();
     auto fail_step = [&](const std::string & error) {
-        for (int s : tr_pushed_slots) {
+        for (int s : tr_pushed_slots_scratch_) {
             slots_.pop_prefill_token(s);
         }
-        tr_pushed_slots.clear();
+        tr_pushed_slots_scratch_.clear();
         result.decode.clear();
         result.prefills.clear();
         result.error = error;
@@ -3431,15 +3490,12 @@ BatchEngine::StepResult Qwen35BatchEngine::step(const StepPlan & plan) {
         [](uint8_t selected) { return selected != 0; });
     if (has_chain_lane) {
         chain_round_t0_ = std::chrono::steady_clock::now();
-        std::optional<PreparedChainRound> prepared =
-            prepare_chain_drafts(inputs, chain_lanes_);
-        if (prepared) {
-            return step_chain_spec(plan, chain_lanes_, std::move(*prepared));
+        if (prepare_chain_drafts(inputs, chain_lanes_, prepared_chain_round_scratch_)) {
+            return step_chain_spec(plan, chain_lanes_, prepared_chain_round_scratch_);
         }
     }
 
     const TargetWeights & w = b_.w_;
-    StepGraph & sg = b_.sg_;
     const int hidden = w.n_embd;
     const int n_head_kv = w.n_head_kv;
 
@@ -3471,7 +3527,12 @@ BatchEngine::StepResult Qwen35BatchEngine::step(const StepPlan & plan) {
     // first and kvflash_rollback then truncates KvSlotResidency chunks to match.
     struct KvFlashStagedGuard {
         KvSlotResidency * kvf;
-        std::vector<std::pair<int, int>> entries;
+        std::vector<std::pair<int, int>> & entries;
+        explicit KvFlashStagedGuard(KvSlotResidency * kvf,
+                                    std::vector<std::pair<int, int>> & buf)
+            : kvf(kvf), entries(buf) {
+            entries.clear();
+        }
         void record(int slot, int pos0) { if (kvf) entries.emplace_back(slot, pos0); }
         void commit() { entries.clear(); }
         ~KvFlashStagedGuard() {
@@ -3480,9 +3541,10 @@ BatchEngine::StepResult Qwen35BatchEngine::step(const StepPlan & plan) {
                 (void)kvf->truncate(it->first, it->second);
             }
         }
-    } kvflash_rollback{kvflash_.get(), {}};
+    } kvflash_rollback{kvflash_.get(), kvflash_rollback_scratch_};
     BatchSlotManager::StagedAppends staged_rollback(
-        slots_, inputs.size(), plan.prefills.size());
+        slots_, staged_decode_scratch_, staged_prefill_scratch_,
+        inputs.size(), plan.prefills.size());
     decode_table_deltas_.clear();
     bool kvflash_mutated = false;
 
@@ -3565,12 +3627,13 @@ BatchEngine::StepResult Qwen35BatchEngine::step(const StepPlan & plan) {
         output_rows_.push_back(compact_row);
     }
 
-    std::vector<PrefillStage> prefills;
-    std::vector<size_t> staged_plan_idx;
-    std::vector<int> deferred_prefill_slots;
-    std::vector<PrefillOutput> failed_prefill_outputs;
-    prefills.reserve(plan.prefills.size());
-    staged_plan_idx.reserve(plan.prefills.size());
+    size_t n_staged_prefills = 0;
+    staged_plan_idx_scratch_.clear();
+    deferred_prefill_slots_scratch_.clear();
+    failed_prefill_outputs_scratch_.clear();
+    if (staged_plan_idx_scratch_.capacity() < plan.prefills.size()) {
+        staged_plan_idx_scratch_.reserve(plan.prefills.size());
+    }
     int staged_rows = 0;
     const bool tr_qcap_active = kvflash_ && b_.cache_.q_cap_all &&
         kvflash_->config().recall_chunks > 0 &&
@@ -3578,8 +3641,10 @@ BatchEngine::StepResult Qwen35BatchEngine::step(const StepPlan & plan) {
     // Stage CapturingThink lanes contiguously first at offsets [0..k-1] so regular
     // prefills cannot separate them beyond q_cap_all_tokens, and defer them when an
     // ArmedAtR lane with an empty q_buf will claim q_cap_all in this step.
-    std::vector<size_t> prefill_order;
-    prefill_order.reserve(plan.prefills.size());
+    prefill_order_scratch_.clear();
+    if (prefill_order_scratch_.capacity() < plan.prefills.size()) {
+        prefill_order_scratch_.reserve(plan.prefills.size());
+    }
     bool armed_needs_qcap = false;
     const int q_cap_max_stage = tr_qcap_active ? b_.cache_.q_cap_all_tokens : 0;
     if (tr_qcap_active) {
@@ -3587,7 +3652,7 @@ BatchEngine::StepResult Qwen35BatchEngine::step(const StepPlan & plan) {
             const int slot = plan.prefills[pi].slot;
             if (slot >= 0 && slot < (int)kvflash_tr_slots_.size() &&
                 kvflash_tr_slots_[(size_t)slot].phase == TrPhase::CapturingThink) {
-                prefill_order.push_back(pi);
+                prefill_order_scratch_.push_back(pi);
             }
         }
         for (size_t pi = 0; pi < plan.prefills.size(); ++pi) {
@@ -3595,7 +3660,7 @@ BatchEngine::StepResult Qwen35BatchEngine::step(const StepPlan & plan) {
             const bool is_think = slot >= 0 && slot < (int)kvflash_tr_slots_.size() &&
                 kvflash_tr_slots_[(size_t)slot].phase == TrPhase::CapturingThink;
             if (!is_think) {
-                prefill_order.push_back(pi);
+                prefill_order_scratch_.push_back(pi);
                 if (slot >= 0 && slot < (int)kvflash_tr_slots_.size() &&
                     slots_.is_prefilling(slot)) {
                     const ThinkRewindSlot & tr = kvflash_tr_slots_[(size_t)slot];
@@ -3608,32 +3673,37 @@ BatchEngine::StepResult Qwen35BatchEngine::step(const StepPlan & plan) {
             }
         }
     } else {
-        for (size_t pi = 0; pi < plan.prefills.size(); ++pi) prefill_order.push_back(pi);
+        for (size_t pi = 0; pi < plan.prefills.size(); ++pi) prefill_order_scratch_.push_back(pi);
     }
     bool armed_commit_claimed = false;
     int think_staged = 0;
     const int live_count = (int)live_tokens_.size();
-    for (size_t oi = 0; oi < prefill_order.size(); ++oi) {
-        const size_t pi = prefill_order[oi];
+    for (size_t oi = 0; oi < prefill_order_scratch_.size(); ++oi) {
+        const size_t pi = prefill_order_scratch_[oi];
         const PrefillSlice & slice = plan.prefills[pi];
         const bool is_think = tr_qcap_active && slice.slot >= 0 &&
             slice.slot < (int)kvflash_tr_slots_.size() &&
             kvflash_tr_slots_[(size_t)slice.slot].phase == TrPhase::CapturingThink;
         if (is_think && (armed_needs_qcap || think_staged >= q_cap_max_stage)) {
-            deferred_prefill_slots.push_back(slice.slot);
+            deferred_prefill_slots_scratch_.push_back(slice.slot);
             continue;
         }
         const int slice_max = slice.max_tokens;
-        const size_t failed_before = failed_prefill_outputs.size();
+        const size_t failed_before = failed_prefill_outputs_scratch_.size();
         const bool allow_defer_score =
-            live_count > 0 || !prefills.empty() || (oi + 1 < prefill_order.size());
-        PrefillStage prefill = stage_prefill_chunk(
+            live_count > 0 || n_staged_prefills > 0 || (oi + 1 < prefill_order_scratch_.size());
+        if (prefills_scratch_.size() <= n_staged_prefills) {
+            prefills_scratch_.resize(n_staged_prefills + 1);
+        }
+        PrefillStage & prefill = prefills_scratch_[n_staged_prefills];
+        stage_prefill_chunk(
             slice.slot, slice_max,
-            embed_rows_ + (size_t)w.n_embd * staged_rows, failed_prefill_outputs,
+            embed_rows_ + (size_t)w.n_embd * staged_rows,
+            failed_prefill_outputs_scratch_, prefill,
             &kvflash_mutated, tr_qcap_active ? &armed_commit_claimed : nullptr,
             allow_defer_score);
         if (prefill.deferred) {
-            deferred_prefill_slots.push_back(slice.slot);
+            deferred_prefill_slots_scratch_.push_back(slice.slot);
             continue;
         }
         if (!prefill.ready) {
@@ -3643,13 +3713,13 @@ BatchEngine::StepResult Qwen35BatchEngine::step(const StepPlan & plan) {
                 result.state_clean = false;
                 return fail_step("kvflash gpu workspace poisoned during prefill staging");
             }
-            if (failed_prefill_outputs.size() > failed_before) {
+            if (failed_prefill_outputs_scratch_.size() > failed_before) {
                 // stage_prefill_chunk already recorded an isolated per-slot
                 // failure; keep unrelated live decode/prefill lanes running.
                 continue;
             }
             fail_prefill(
-                slice.slot, failed_prefill_outputs,
+                slice.slot, failed_prefill_outputs_scratch_,
                 "prefill made no progress despite reserved capacity",
                 "prefill scheduler made no progress");
             result.state_clean = !kvflash_mutated;
@@ -3658,19 +3728,19 @@ BatchEngine::StepResult Qwen35BatchEngine::step(const StepPlan & plan) {
         staged_rollback.prefill(slice.slot, prefill.chunk);
         kvflash_rollback.record(slice.slot, prefill.kv_pos);
         if (prefill.tr_pushed) {
-            tr_pushed_slots.push_back(slice.slot);
+            tr_pushed_slots_scratch_.push_back(slice.slot);
             ++think_staged;
         }
         staged_rows += prefill.chunk;
-        prefills.push_back(std::move(prefill));
-        staged_plan_idx.push_back(pi);
+        ++n_staged_prefills;
+        staged_plan_idx_scratch_.push_back(pi);
     }
 
-    if (live_count == 0 && prefills.empty()) {
-        for (PrefillOutput & fout : failed_prefill_outputs) {
+    if (live_count == 0 && n_staged_prefills == 0) {
+        for (PrefillOutput & fout : failed_prefill_outputs_scratch_) {
             prefill_outputs.push_back(std::move(fout));
         }
-        for (int dslot : deferred_prefill_slots) {
+        for (int dslot : deferred_prefill_slots_scratch_) {
             PrefillOutput dout;
             dout.slot = dslot;
             dout.status = PrefillOutput::Status::advanced;
@@ -3708,10 +3778,12 @@ BatchEngine::StepResult Qwen35BatchEngine::step(const StepPlan & plan) {
     int n_prefill = 0;
     int n_commits = 0;
     prefill_segments_.clear();
-    prefill_segments_.reserve(prefills.size());
-    for (size_t i = 0; i < prefills.size(); ++i) {
-        const PrefillStage & prefill = prefills[i];
-        const int slot = plan.prefills[staged_plan_idx[i]].slot;
+    if (prefill_segments_.capacity() < n_staged_prefills) {
+        prefill_segments_.reserve(n_staged_prefills);
+    }
+    for (size_t i = 0; i < n_staged_prefills; ++i) {
+        const PrefillStage & prefill = prefills_scratch_[i];
+        const int slot = plan.prefills[staged_plan_idx_scratch_[i]].slot;
         prefill_segments_.push_back({n_prefill, prefill.chunk, slot});
         n_prefill += prefill.chunk;
         n_commits += prefill.commit ? 1 : 0;
@@ -3737,9 +3809,9 @@ BatchEngine::StepResult Qwen35BatchEngine::step(const StepPlan & plan) {
                 max_top_n = std::max(max_top_n, sample_logits_top_n(cfg, vocab));
             }
         }
-        for (size_t i = 0; i < prefills.size(); ++i) {
-            if (!prefills[i].commit) continue;
-            const SamplerCfg & cfg = slots_.slot(plan.prefills[staged_plan_idx[i]].slot).sampler;
+        for (size_t i = 0; i < n_staged_prefills; ++i) {
+            if (!prefills_scratch_[i].commit) continue;
+            const SamplerCfg & cfg = slots_.slot(plan.prefills[staged_plan_idx_scratch_[i]].slot).sampler;
             if (cfg.needs_logit_processing()) {
                 max_top_n = std::max(max_top_n, sample_logits_top_n(cfg, vocab));
             }
@@ -3750,7 +3822,7 @@ BatchEngine::StepResult Qwen35BatchEngine::step(const StepPlan & plan) {
     int m4_q_start = -1;
     int m4_q_count = 0;
     bool m4_think_multi = false;
-    std::vector<uint8_t> m4_think_captured(prefills.size(), 0);
+    m4_think_captured_scratch_.assign(n_staged_prefills, 0);
     if (with_prefill && tr_qcap_active) {
         const int q_cap_max = b_.cache_.q_cap_all_tokens;
         // Priority order for q_cap_all (single-segment hardware buffer):
@@ -3763,14 +3835,14 @@ BatchEngine::StepResult Qwen35BatchEngine::step(const StepPlan & plan) {
         int best_think_q = std::numeric_limits<int>::max();
         int armed_prio = 0;  // 2 = committing+empty, 1 = in_tail+empty
         size_t best_armed_q = std::numeric_limits<size_t>::max();
-        for (size_t i = 0; i < prefills.size(); ++i) {
-            const int slot = plan.prefills[staged_plan_idx[i]].slot;
+        for (size_t i = 0; i < n_staged_prefills; ++i) {
+            const int slot = plan.prefills[staged_plan_idx_scratch_[i]].slot;
             const ThinkRewindSlot & tr = kvflash_tr_slots_[(size_t)slot];
             if (prefill_segments_[i].n_tokens <= 0) continue;
             if (tr.phase == TrPhase::ArmedAtR) {
                 const Qwen35Slot & seq = slots_.slot(slot);
                 const bool in_tail = seq.cur_pos > seq.prompt_len - q_cap_max;
-                if (prefills[i].commit && tr.q_buf.empty() && armed_prio < 2) {
+                if (prefills_scratch_[i].commit && tr.q_buf.empty() && armed_prio < 2) {
                     armed_prio = 2;
                     m4_seg_idx = (int)i;
                     m4_q_count = std::min(prefill_segments_[i].n_tokens, q_cap_max);
@@ -3801,10 +3873,10 @@ BatchEngine::StepResult Qwen35BatchEngine::step(const StepPlan & plan) {
             // of think queries under round-robin.
             int span_lo = m4_q_start;
             int span_hi = m4_q_start + 1;
-            m4_think_captured[(size_t)m4_seg_idx] = 1;
-            for (size_t i = 0; i < prefills.size(); ++i) {
+            m4_think_captured_scratch_[(size_t)m4_seg_idx] = 1;
+            for (size_t i = 0; i < n_staged_prefills; ++i) {
                 if ((int)i == m4_seg_idx || prefill_segments_[i].n_tokens <= 0) continue;
-                const int slot = plan.prefills[staged_plan_idx[i]].slot;
+                const int slot = plan.prefills[staged_plan_idx_scratch_[i]].slot;
                 const ThinkRewindSlot & tr = kvflash_tr_slots_[(size_t)slot];
                 if (tr.phase != TrPhase::CapturingThink) continue;
                 const int tok_off = prefill_segments_[i].token_offset + prefill_segments_[i].n_tokens - 1;
@@ -3813,7 +3885,7 @@ BatchEngine::StepResult Qwen35BatchEngine::step(const StepPlan & plan) {
                 if (new_hi - new_lo <= q_cap_max) {
                     span_lo = new_lo;
                     span_hi = new_hi;
-                    m4_think_captured[i] = 1;
+                    m4_think_captured_scratch_[i] = 1;
                 }
             }
             m4_q_start = span_lo;
@@ -3822,60 +3894,120 @@ BatchEngine::StepResult Qwen35BatchEngine::step(const StepPlan & plan) {
         }
     }
 
-    bool built = false;
-    if (with_prefill) {
-        built = build_target_step(
-            sg, w, b_.cache_, b_.target_backend_,
-            /*kv_start=*/0, /*n_tokens=*/n_total,
-            /*with_mask=*/false, /*capture=*/fixed_chain_ready_,
-            /*capture_delta_intermediate=*/false,
-            /*fa_window=*/0, /*logits_tail_rows=*/0,
-            b_.cfg_.kq_stride_pad,
-            /*capture_moe_router=*/false,
-            /*kvflash_mask=*/false,
-            /*capture_qk=*/m4_seg_idx >= 0,
-            /*paged_attention=*/true,
-            /*n_seqs=*/with_decode ? decode_bucket : 1,
-            /*seq_slot=*/0,
-            /*paged_max_kv_len=*/max_kv_len,
-            /*n_prefill_tokens=*/n_prefill,
-            prefill_segments_.data(), (int)prefill_segments_.size(), gather_rows,
-            /*compact_slots=*/with_decode,
-            /*top_n=*/max_top_n,
-            /*keep_base_ssm_state=*/false,
-            /*single_replay_slot_ids=*/nullptr,
-            /*capture_q_all=*/m4_seg_idx >= 0,
-            m4_q_start, m4_q_count);
-    } else {
-        built = build_target_step(
-            sg, w, b_.cache_, b_.target_backend_,
-            /*kv_start=*/0, /*n_tokens=*/decode_bucket,
-            /*with_mask=*/false, /*capture=*/fixed_chain_ready_,
-            /*capture_delta_intermediate=*/false,
-            /*fa_window=*/0, /*logits_tail_rows=*/0,
-            b_.cfg_.kq_stride_pad,
-            /*capture_moe_router=*/false,
-            /*kvflash_mask=*/false,
-            /*capture_qk=*/false,
-            /*paged_attention=*/true,
-            /*n_seqs=*/decode_bucket,
-            /*seq_slot=*/0,
-            /*paged_max_kv_len=*/max_kv_len,
-            /*n_prefill_tokens=*/0,
-            /*prefill_segments=*/nullptr,
-            /*n_prefill_segments=*/0,
-            /*n_logits_rows=*/0,
-            /*compact_slots=*/true,
-            /*top_n=*/max_top_n);
+    int launch_kv_len = max_kv_len;
+    if (b_.cache_.paged_block_table && b_.cache_.paged_block_table->ne[0] > 0) {
+        const int64_t table_cap =
+            b_.cache_.paged_block_table->ne[0] * PAGED_BLOCK_SIZE;
+        const int64_t logical_cap =
+            std::min<int64_t>(b_.cache_.max_ctx, table_cap);
+        if (logical_cap >= 1 && logical_cap <= INT32_MAX) {
+            const int64_t req_kv = std::min<int64_t>(
+                std::max<int64_t>(1, max_kv_len), logical_cap);
+            launch_kv_len = static_cast<int>(
+                std::min<int64_t>(((req_kv + 255) / 256) * 256, logical_cap));
+        }
     }
-    if (!built || !sg.kv_write_rows ||
-        (fixed_chain_ready_ && !sg.target_feat_rows) ||
+    TargetStepCacheKey & skey = target_step_key_scratch_;
+    skey.w = &w;
+    skey.cache = &b_.cache_;
+    skey.backend = b_.target_backend_;
+    skey.n_tokens = with_prefill ? n_total : decode_bucket;
+    skey.with_mask = false;
+    skey.capture = fixed_chain_ready_;
+    skey.capture_delta_intermediate = false;
+    skey.fa_window = 0;
+    skey.logits_tail_rows = 0;
+    skey.kq_stride_pad = b_.cfg_.kq_stride_pad;
+    skey.kvflash_mask = false;
+    skey.capture_qk = with_prefill && (m4_seg_idx >= 0);
+    skey.paged_attention = true;
+    skey.n_seqs = with_prefill ? (with_decode ? decode_bucket : 1) : decode_bucket;
+    skey.seq_slot = 0;
+    skey.paged_max_kv_len = launch_kv_len;
+    skey.n_prefill_tokens = with_prefill ? n_prefill : 0;
+    skey.prefill_segments.clear();
+    if (with_prefill) {
+        if (skey.prefill_segments.capacity() < prefill_segments_.size()) {
+            skey.prefill_segments.reserve(prefill_segments_.size());
+        }
+        for (const QwenPrefillSegment & seg : prefill_segments_) {
+            skey.prefill_segments.emplace_back(seg.seq_slot, seg.n_tokens);
+        }
+    }
+    skey.n_logits_rows = with_prefill ? gather_rows : 0;
+    skey.compact_slots = with_prefill ? with_decode : true;
+    skey.top_n = max_top_n;
+    skey.capture_q_all = with_prefill && (m4_seg_idx >= 0);
+    skey.capture_q_all_start = with_prefill ? m4_q_start : -1;
+    skey.capture_q_all_count = with_prefill ? m4_q_count : 0;
+
+    auto try_acquire_step = [&]() -> StepGraph * {
+        return target_step_sg_cache_.acquire_or_build(
+            skey, b_.target_backend_,
+            [&](StepGraph & cand_sg) {
+                if (with_prefill) {
+                    return build_target_step(
+                        cand_sg, w, b_.cache_, b_.target_backend_,
+                        /*kv_start=*/0, /*n_tokens=*/n_total,
+                        /*with_mask=*/false, /*capture=*/fixed_chain_ready_,
+                        /*capture_delta_intermediate=*/false,
+                        /*fa_window=*/0, /*logits_tail_rows=*/0,
+                        b_.cfg_.kq_stride_pad,
+                        /*capture_moe_router=*/false,
+                        /*kvflash_mask=*/false,
+                        /*capture_qk=*/m4_seg_idx >= 0,
+                        /*paged_attention=*/true,
+                        /*n_seqs=*/with_decode ? decode_bucket : 1,
+                        /*seq_slot=*/0,
+                        /*paged_max_kv_len=*/launch_kv_len,
+                        /*n_prefill_tokens=*/n_prefill,
+                        prefill_segments_.data(), (int)prefill_segments_.size(),
+                        gather_rows,
+                        /*compact_slots=*/with_decode,
+                        /*top_n=*/max_top_n,
+                        /*keep_base_ssm_state=*/false,
+                        /*single_replay_slot_ids=*/nullptr,
+                        /*capture_q_all=*/m4_seg_idx >= 0,
+                        m4_q_start, m4_q_count);
+                }
+                return build_target_step(
+                    cand_sg, w, b_.cache_, b_.target_backend_,
+                    /*kv_start=*/0, /*n_tokens=*/decode_bucket,
+                    /*with_mask=*/false, /*capture=*/fixed_chain_ready_,
+                    /*capture_delta_intermediate=*/false,
+                    /*fa_window=*/0, /*logits_tail_rows=*/0,
+                    b_.cfg_.kq_stride_pad,
+                    /*capture_moe_router=*/false,
+                    /*kvflash_mask=*/false,
+                    /*capture_qk=*/false,
+                    /*paged_attention=*/true,
+                    /*n_seqs=*/decode_bucket,
+                    /*seq_slot=*/0,
+                    /*paged_max_kv_len=*/launch_kv_len,
+                    /*n_prefill_tokens=*/0,
+                    /*prefill_segments=*/nullptr,
+                    /*n_prefill_segments=*/0,
+                    /*n_logits_rows=*/0,
+                    /*compact_slots=*/true,
+                    /*top_n=*/max_top_n);
+            });
+    };
+    StepGraph * sg_ptr = try_acquire_step();
+    if (!sg_ptr) {
+        dflash2_selector_cache_.release();
+        batch_draft_graph_cache_.release_all();
+        paged_tree_sg_cache_.release_all();
+        sg_ptr = try_acquire_step();
+    }
+    if (!sg_ptr || !sg_ptr->kv_write_rows ||
+        (fixed_chain_ready_ && !sg_ptr->target_feat_rows) ||
         (with_prefill &&
-         (!sg.paged_query_seq_ids || !sg.paged_query_positions ||
-          !sg.logits_row_indices))) {
+         (!sg_ptr->paged_query_seq_ids || !sg_ptr->paged_query_positions ||
+          !sg_ptr->logits_row_indices))) {
         result.state_clean = !kvflash_mutated;
         return fail_step("packed prefill/decode graph build failed");
     }
+    StepGraph & sg = *sg_ptr;
 
     // The prompt rows are already in place (stage_prefill_chunk). Only embed
     // the live decode rows and zero-fill any padding rows in the bucket.
@@ -3898,12 +4030,24 @@ BatchEngine::StepResult Qwen35BatchEngine::step(const StepPlan & plan) {
     const bool have_top_n = max_top_n > 0 && sg.top_ids && sg.top_vals;
     const size_t top_elems = have_top_n
         ? (size_t)max_top_n * (size_t)argmax_rows : 0;
+    size_t block_table_stage_bytes = 0;
+    if (!kvflash_) {
+        block_table_stage_bytes += decode_table_deltas_.size() * 64;
+        for (size_t i = 0; i < n_staged_prefills; ++i) {
+            const PrefillStage & prefill = prefills_scratch_[i];
+            if (!prefill.new_blocks.empty()) {
+                block_table_stage_bytes +=
+                    ((prefill.new_blocks.size() * sizeof(int32_t) + 63) & ~size_t(63));
+            }
+        }
+    }
     const size_t stage_bytes =
         sizeof(int32_t) * ((size_t)4 * n_total + (size_t)n_total +
                            (with_prefill ? (size_t)2 * n_total + (size_t)gather_rows : 0) +
                            (with_decode ? (size_t)2 * decode_bucket : 0) +
                            seq_lens_.size()) +
-        sizeof(int64_t) * (size_t)n_total * n_head_kv + 4096;
+        sizeof(int64_t) * (size_t)n_total * n_head_kv +
+        block_table_stage_bytes + 4096;
     target_io_stage_.reserve(b_.target_backend_, stage_bytes);
     target_io_stage_.reset();
 
@@ -3913,7 +4057,8 @@ BatchEngine::StepResult Qwen35BatchEngine::step(const StepPlan & plan) {
 
     pos_buf_.assign((size_t)4 * n_total, 0);
     int token_offset = 0;
-    for (const PrefillStage & prefill : prefills) {
+    for (size_t i = 0; i < n_staged_prefills; ++i) {
+        const PrefillStage & prefill = prefills_scratch_[i];
         if (prefill.positions.empty()) {
             fill_qwen35_mrope_positions(
                 pos_buf_.data(), n_total, token_offset,
@@ -3946,9 +4091,9 @@ BatchEngine::StepResult Qwen35BatchEngine::step(const StepPlan & plan) {
         const int dead_row = cap * n_slots;
         feature_rows_.assign(static_cast<size_t>(n_total), dead_row);
         token_offset = 0;
-        for (size_t i = 0; i < prefills.size(); ++i) {
-            const PrefillStage & prefill = prefills[i];
-            const int slot = plan.prefills[staged_plan_idx[i]].slot;
+        for (size_t i = 0; i < n_staged_prefills; ++i) {
+            const PrefillStage & prefill = prefills_scratch_[i];
+            const int slot = plan.prefills[staged_plan_idx_scratch_[i]].slot;
             for (int row = 0; row < prefill.chunk; ++row) {
                 feature_rows_[static_cast<size_t>(token_offset + row)] =
                     slot * cap + (prefill.kv_pos + row) % cap;
@@ -3969,7 +4114,8 @@ BatchEngine::StepResult Qwen35BatchEngine::step(const StepPlan & plan) {
 
     rows_buf_.resize((size_t)n_total * n_head_kv);
     token_offset = 0;
-    for (const PrefillStage & prefill : prefills) {
+    for (size_t i = 0; i < n_staged_prefills; ++i) {
+        const PrefillStage & prefill = prefills_scratch_[i];
         std::memcpy(
             rows_buf_.data() + token_offset, prefill.rows.data(),
             sizeof(int64_t) * static_cast<size_t>(prefill.chunk));
@@ -3993,11 +4139,13 @@ BatchEngine::StepResult Qwen35BatchEngine::step(const StepPlan & plan) {
         query_slot_ids_.assign((size_t)n_total, -1);
         query_positions_.assign((size_t)n_total, -1);
         logits_rows_.clear();
-        logits_rows_.reserve((size_t)gather_rows);
+        if (logits_rows_.capacity() < (size_t)gather_rows) {
+            logits_rows_.reserve((size_t)gather_rows);
+        }
         token_offset = 0;
-        for (size_t i = 0; i < prefills.size(); ++i) {
-            const PrefillStage & prefill = prefills[i];
-            const int slot = plan.prefills[staged_plan_idx[i]].slot;
+        for (size_t i = 0; i < n_staged_prefills; ++i) {
+            const PrefillStage & prefill = prefills_scratch_[i];
+            const int slot = plan.prefills[staged_plan_idx_scratch_[i]].slot;
             for (int row = 0; row < prefill.chunk; ++row) {
                 query_slot_ids_[(size_t)(token_offset + row)] = slot;
                 query_positions_[(size_t)(token_offset + row)] =
@@ -4048,13 +4196,16 @@ BatchEngine::StepResult Qwen35BatchEngine::step(const StepPlan & plan) {
     // so any earlier clean failure leaves device state untouched.
     if (!kvflash_) {
         for (const PendingBlockDelta & d : decode_table_deltas_) {
-            upload_block_table_delta(d.slot, d.block_index, &d.block_id, 1);
-        }
-        for (size_t i = 0; i < prefills.size(); ++i) {
-            const PrefillStage & prefill = prefills[i];
             upload_block_table_delta(
-                plan.prefills[staged_plan_idx[i]].slot, prefill.first_new_block,
-                prefill.new_blocks.data(), prefill.new_blocks.size());
+                d.slot, d.block_index, &d.block_id, 1, &target_io_stage_);
+        }
+        for (size_t i = 0; i < n_staged_prefills; ++i) {
+            const PrefillStage & prefill = prefills_scratch_[i];
+            upload_block_table_delta(
+                plan.prefills[staged_plan_idx_scratch_[i]].slot,
+                prefill.first_new_block,
+                prefill.new_blocks.data(), prefill.new_blocks.size(),
+                &target_io_stage_);
         }
     }
     target_io_stage_.set(
@@ -4063,7 +4214,7 @@ BatchEngine::StepResult Qwen35BatchEngine::step(const StepPlan & plan) {
 
     staged_rollback.commit();
     kvflash_rollback.commit();
-    tr_pushed_slots.clear();
+    tr_pushed_slots_scratch_.clear();
     ggml_status st = GGML_STATUS_FAILED;
     {
         const Qwen35RoctxRange roctx_compute(
@@ -4101,14 +4252,7 @@ BatchEngine::StepResult Qwen35BatchEngine::step(const StepPlan & plan) {
     // Batch sampled rows: try GPU top_n first, then copy any remaining full
     // logits rows asynchronously with one sync and sample host-only rows in
     // parallel.
-    struct PendingSample {
-        bool is_decode = true;
-        size_t output_idx = 0;
-        int slot = -1;
-        int logits_row = -1;
-        int32_t token = -1;
-    };
-    std::vector<PendingSample> need_full;
+    need_full_scratch_.clear();
     for (size_t oi = 0; oi < inputs.size(); ++oi) {
         DecodeOutput & out = decode_outputs[oi];
         if (out.failed) continue;
@@ -4134,7 +4278,7 @@ BatchEngine::StepResult Qwen35BatchEngine::step(const StepPlan & plan) {
                 continue;
             }
         }
-        need_full.push_back({true, oi, out.slot, row, -1});
+        need_full_scratch_.push_back({true, oi, out.slot, row, -1});
     }
 
     if (m4_think_multi && m4_q_count > 0 && b_.cache_.q_cap_all &&
@@ -4152,9 +4296,9 @@ BatchEngine::StepResult Qwen35BatchEngine::step(const StepPlan & plan) {
             rd.size, rd.n_copies, rd.stride_tensor, rd.stride_data);
         std::vector<float> q_rows;
         kvflash_regroup_queries(packed, planes_n, (size_t)nq, hd, q_rows);
-        for (size_t i = 0; i < prefills.size(); ++i) {
-            if (!m4_think_captured[i]) continue;
-            const int slot = plan.prefills[staged_plan_idx[i]].slot;
+        for (size_t i = 0; i < n_staged_prefills; ++i) {
+            if (!m4_think_captured_scratch_[i]) continue;
+            const int slot = plan.prefills[staged_plan_idx_scratch_[i]].slot;
             const int rel = (prefill_segments_[i].token_offset + prefill_segments_[i].n_tokens - 1) - m4_q_start;
             if (slot >= 0 && slot < (int)kvflash_tr_slots_.size() &&
                 kvflash_tr_slots_[(size_t)slot].phase == TrPhase::CapturingThink &&
@@ -4167,8 +4311,8 @@ BatchEngine::StepResult Qwen35BatchEngine::step(const StepPlan & plan) {
     }
 
     int commit_row = 0;
-    for (size_t i = 0; i < prefills.size(); ++i) {
-        const int slot = plan.prefills[staged_plan_idx[i]].slot;
+    for (size_t i = 0; i < n_staged_prefills; ++i) {
+        const int slot = plan.prefills[staged_plan_idx_scratch_[i]].slot;
         PrefillOutput out;
         out.slot = slot;
         const PrefixCaptureTicket capture = slots_.slot(slot).pending_capture;
@@ -4215,7 +4359,7 @@ BatchEngine::StepResult Qwen35BatchEngine::step(const StepPlan & plan) {
                 out.prefix_store = std::move(ev);
             }
         }
-        if (prefills[i].commit) {
+        if (prefills_scratch_[i].commit) {
             out.status = PrefillOutput::Status::completed;
             Qwen35Slot & seq = slots_.slot(slot);
             if (!seq.sampler.needs_logit_processing()) {
@@ -4236,7 +4380,7 @@ BatchEngine::StepResult Qwen35BatchEngine::step(const StepPlan & plan) {
                         t, seq.generated_tokens(),
                         (size_t)commit_row * (size_t)vocab * sizeof(float));
                 } else {
-                    need_full.push_back(
+                    need_full_scratch_.push_back(
                         {false, prefill_outputs.size(), slot, commit_row, -1});
                 }
             }
@@ -4248,13 +4392,13 @@ BatchEngine::StepResult Qwen35BatchEngine::step(const StepPlan & plan) {
         prefill_outputs.push_back(std::move(out));
     }
 
-    if (!need_full.empty()) {
-        chain_sampled_rows_.resize(need_full.size() * (size_t)vocab);
+    if (!need_full_scratch_.empty()) {
+        chain_sampled_rows_.resize(need_full_scratch_.size() * (size_t)vocab);
         readback_batch_.clear();
-        for (size_t k = 0; k < need_full.size(); ++k) {
+        for (size_t k = 0; k < need_full_scratch_.size(); ++k) {
             readback_batch_.add(
                 sg.logits,
-                (size_t)need_full[k].logits_row * (size_t)vocab * sizeof(float),
+                (size_t)need_full_scratch_[k].logits_row * (size_t)vocab * sizeof(float),
                 sizeof(float) * (size_t)vocab,
                 chain_sampled_rows_.data() + k * (size_t)vocab);
         }
@@ -4262,34 +4406,34 @@ BatchEngine::StepResult Qwen35BatchEngine::step(const StepPlan & plan) {
             b_.target_backend_, readback_stage_, nullptr,
             /*already_synced_compute=*/true);
 
-        std::vector<size_t> pooled;
-        std::vector<size_t> on_thread;
-        for (size_t k = 0; k < need_full.size(); ++k) {
+        step_pooled_scratch_.clear();
+        step_on_thread_scratch_.clear();
+        for (size_t k = 0; k < need_full_scratch_.size(); ++k) {
             const bool host_only = sample_logits_host_only(
-                slots_.slot(need_full[k].slot).sampler, vocab);
-            (host_only ? pooled : on_thread).push_back(k);
+                slots_.slot(need_full_scratch_[k].slot).sampler, vocab);
+            (host_only ? step_pooled_scratch_ : step_on_thread_scratch_).push_back(k);
         }
         const auto sample_one = [&](size_t k) {
-            PendingSample & p = need_full[k];
+            PendingSample & p = need_full_scratch_[k];
             Qwen35Slot & seq = slots_.slot(p.slot);
             const auto hist = seq.penalty_history_view();
             p.token = sample_logits(
                 chain_sampled_rows_.data() + k * (size_t)vocab,
                 vocab, seq.sampler, hist.data, hist.size, seq.rng);
         };
-        if (pooled.size() >= 2) {
+        if (step_pooled_scratch_.size() >= 2) {
             if (!chain_sampled_pool_) {
                 chain_sampled_pool_ = std::make_unique<BlockingRowPool>();
             }
             chain_sampled_pool_->run_custom(
-                static_cast<int>(pooled.size()),
-                [&](int j) { sample_one(pooled[static_cast<size_t>(j)]); });
+                static_cast<int>(step_pooled_scratch_.size()),
+                [&](int j) { sample_one(step_pooled_scratch_[static_cast<size_t>(j)]); });
         } else {
-            for (size_t k : pooled) sample_one(k);
+            for (size_t k : step_pooled_scratch_) sample_one(k);
         }
-        for (size_t k : on_thread) sample_one(k);
+        for (size_t k : step_on_thread_scratch_) sample_one(k);
 
-        for (const PendingSample & p : need_full) {
+        for (const PendingSample & p : need_full_scratch_) {
             Qwen35Slot & seq = slots_.slot(p.slot);
             const int32_t tok = b_.apply_min_tokens_floor(
                 p.token, seq.generated_tokens(),
@@ -4308,13 +4452,13 @@ BatchEngine::StepResult Qwen35BatchEngine::step(const StepPlan & plan) {
     // ponytail: TR preamble runs <= N (default 64) tokens before Scheduler
     // ThinkingBudget takes over (lowest budget tier is 15,872 tokens).
     if (kvflash_ && kvflash_think_rewind_n_ > 0 && b_.kvflash_prefill_reselect_ == 5) {
-        for (size_t i = 0; i < prefills.size(); ++i) {
-            if (!prefills[i].commit) continue;
+        for (size_t i = 0; i < n_staged_prefills; ++i) {
+            if (!prefills_scratch_[i].commit) continue;
             PrefillOutput & out = prefill_outputs[i];
             const int slot = out.slot;
             if (slot < 0 || slot >= (int)kvflash_tr_slots_.size()) continue;
             ThinkRewindSlot & tr = kvflash_tr_slots_[(size_t)slot];
-            const int sched_tr_cap = plan.prefills[staged_plan_idx[i]].max_tr_gen_tokens;
+            const int sched_tr_cap = plan.prefills[staged_plan_idx_scratch_[i]].max_tr_gen_tokens;
             if (tr.phase == TrPhase::ArmedAtR) {
                 const int32_t first_tok = out.token;
                 if (is_eos_tok(first_tok, b_.w_) || sched_tr_cap == 0) {
@@ -4363,7 +4507,7 @@ BatchEngine::StepResult Qwen35BatchEngine::step(const StepPlan & plan) {
                 const int32_t next_tok = out.token;
                 tr.committed_toks.push_back(tr.pending_tok);
                 tr.pending_tok = next_tok;
-                if ((m4_think_multi ? m4_think_captured[i] != 0 : m4_seg_idx == (int)i) && m4_q_count > 0) {
+                if ((m4_think_multi ? m4_think_captured_scratch_[i] != 0 : m4_seg_idx == (int)i) && m4_q_count > 0) {
                     ++tr.think_q_count;
                 }
                 const bool hit_eos = is_eos_tok(next_tok, b_.w_);
@@ -4436,10 +4580,10 @@ BatchEngine::StepResult Qwen35BatchEngine::step(const StepPlan & plan) {
             }
         }
     }
-    for (PrefillOutput & fout : failed_prefill_outputs) {
+    for (PrefillOutput & fout : failed_prefill_outputs_scratch_) {
         prefill_outputs.push_back(std::move(fout));
     }
-    for (int dslot : deferred_prefill_slots) {
+    for (int dslot : deferred_prefill_slots_scratch_) {
         PrefillOutput dout;
         dout.slot = dslot;
         dout.status = PrefillOutput::Status::advanced;

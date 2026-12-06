@@ -153,6 +153,12 @@ public:
     // admitted prompt is guaranteed not to wait on another sequence.
     PrefillChunk append_prefill(int slot, int n_tokens);
 
+    // Zero-alloc variant writing directly into caller-owned scratch vectors.
+    bool append_prefill_into(int slot, int n_tokens,
+                             std::vector<int64_t> & out_rows,
+                             std::vector<int32_t> & out_new_blocks,
+                             int & out_first_new_block);
+
     // Rewind the most recent `n_tokens` prefill rows on a prefilling slot
     // after a failed forward, keeping the rewound pages reserved on the slot.
     bool rollback_prefill(int slot, int n_tokens);
@@ -195,6 +201,8 @@ public:
 
     StepAppend append_tokens(int slot, const int32_t * fed_tokens,
                              int n_tokens);
+    bool append_tokens_into(int slot, const int32_t * fed_tokens,
+                            int n_tokens, StepAppend & out);
 
     // Allocate decode cache rows and stage the fed tokens. Both history and
     // cur_pos wait for commit_step().
@@ -209,7 +217,18 @@ public:
     // compute leaves every slot as it was (StepResult::state_clean).
     class StagedAppends {
     public:
-        StagedAppends(BatchSlotManager & slots, size_t decode, size_t prefills) : slots_(slots) {
+        StagedAppends(BatchSlotManager & slots, size_t decode, size_t prefills)
+            : slots_(slots), decode_(owned_decode_), prefill_(owned_prefill_) {
+            decode_.reserve(decode);
+            prefill_.reserve(prefills);
+        }
+        StagedAppends(BatchSlotManager & slots,
+                      std::vector<int> & decode_scratch,
+                      std::vector<std::pair<int, int>> & prefill_scratch,
+                      size_t decode, size_t prefills)
+            : slots_(slots), decode_(decode_scratch), prefill_(prefill_scratch) {
+            decode_.clear();
+            prefill_.clear();
             decode_.reserve(decode);
             prefill_.reserve(prefills);
         }
@@ -228,8 +247,10 @@ public:
 
     private:
         BatchSlotManager & slots_;
-        std::vector<int> decode_;
-        std::vector<std::pair<int, int>> prefill_;
+        std::vector<int> owned_decode_;
+        std::vector<std::pair<int, int>> owned_prefill_;
+        std::vector<int> & decode_;
+        std::vector<std::pair<int, int>> & prefill_;
         bool committed_ = false;
     };
 
@@ -310,6 +331,7 @@ private:
     };
 
     std::unique_ptr<SlotKv> owned_kv_;   // set by the PagedKvPool & constructor
+    PagedKvPool * pool_ = nullptr;       // non-null when constructed from PagedKvPool
     SlotKv & kv_;
     int max_ctx_ = 0;
     int max_resident_tokens_ = 0;

@@ -7,13 +7,13 @@
 namespace luce::common {
 
 BatchSlotManager::BatchSlotManager(PagedKvPool & pool, int max_ctx)
-    : owned_kv_(std::make_unique<PoolSlotKv>(pool)), kv_(*owned_kv_), max_ctx_(max_ctx) {
+    : owned_kv_(std::make_unique<PoolSlotKv>(pool)), pool_(&pool), kv_(*owned_kv_), max_ctx_(max_ctx) {
     slots_.assign(pool.max_sequences(), BatchSlot{});
     topups_.reserve(slots_.size());
 }
 
 BatchSlotManager::BatchSlotManager(SlotKv & kv, int max_ctx)
-    : kv_(kv), max_ctx_(max_ctx) {
+    : pool_(nullptr), kv_(kv), max_ctx_(max_ctx) {
     slots_.assign(kv.max_sequences(), BatchSlot{});
     topups_.reserve(slots_.size());
 }
@@ -217,43 +217,70 @@ BatchEngine::AdmitResult BatchSlotManager::admit(
     return r;
 }
 
-BatchSlotManager::PrefillChunk BatchSlotManager::append_prefill(
-        int slot, int n_tokens) {
-    PrefillChunk out;
-    if (!is_prefilling(slot) || n_tokens < 1) return out;
+bool BatchSlotManager::append_prefill_into(
+        int slot, int n_tokens,
+        std::vector<int64_t> & out_rows,
+        std::vector<int32_t> & out_new_blocks,
+        int & out_first_new_block) {
+    out_rows.clear();
+    out_new_blocks.clear();
+    out_first_new_block = -1;
+    if (!is_prefilling(slot) || n_tokens < 1) return false;
 
     BatchSlot & s = slots_[(size_t)slot];
     if (s.cur_pos > s.prompt_len ||
         n_tokens > s.prompt_len - s.cur_pos) {
-        return out;
+        return false;
     }
 
-    PagedKvAppendResult app = kv_.append(s.handle, (uint32_t)n_tokens);
-    if (!app) {
-        // Admission reserved the whole prompt. Treat exhaustion here as a
-        // broken invariant, not a retryable condition: retrying a batch of
-        // all-prefill slots without any decoder able to retire would livelock.
-        if (app.status == PagedKvStatus::BlocksExhausted) {
-            std::fprintf(stderr,
-                "[parallel] reserved prefill capacity missing for slot %d\n",
-                slot);
-        }
-        return out;
-    }
-
-    out.rows.reserve(app.write_slots.size());
-    for (const PagedKvWriteSlot & write : app.write_slots) {
-        out.rows.push_back((int64_t)write.physical_token_index);
-        if (write.block_offset == 0) {
-            if (out.first_new_block < 0) {
-                out.first_new_block =
-                    (int)(write.logical_position / kv_.block_size());
+    if (pool_) {
+        const PagedKvStatus status = pool_->append_rows_into(
+            s.handle, static_cast<uint32_t>(n_tokens),
+            out_rows, out_new_blocks, out_first_new_block);
+        if (status != PagedKvStatus::Ok) {
+            if (status == PagedKvStatus::BlocksExhausted) {
+                std::fprintf(stderr,
+                    "[parallel] reserved prefill capacity missing for slot %d\n",
+                    slot);
             }
-            out.new_blocks.push_back((int32_t)write.physical_block);
+            return false;
+        }
+    } else {
+        PagedKvAppendResult app = kv_.append(s.handle, static_cast<uint32_t>(n_tokens));
+        if (!app) {
+            // Admission reserved the whole prompt. Treat exhaustion here as a
+            // broken invariant, not a retryable condition: retrying a batch of
+            // all-prefill slots without any decoder able to retire would livelock.
+            if (app.status == PagedKvStatus::BlocksExhausted) {
+                std::fprintf(stderr,
+                    "[parallel] reserved prefill capacity missing for slot %d\n",
+                    slot);
+            }
+            return false;
+        }
+
+        out_rows.reserve(app.write_slots.size());
+        const uint32_t bsz = kv_.block_size();
+        for (const PagedKvWriteSlot & write : app.write_slots) {
+            out_rows.push_back(static_cast<int64_t>(write.physical_token_index));
+            if (write.block_offset == 0) {
+                if (out_first_new_block < 0) {
+                    out_first_new_block =
+                        static_cast<int>(write.logical_position / bsz);
+                }
+                out_new_blocks.push_back(static_cast<int32_t>(write.physical_block));
+            }
         }
     }
     s.cur_pos += n_tokens;
-    out.ok = true;
+    return true;
+}
+
+BatchSlotManager::PrefillChunk BatchSlotManager::append_prefill(
+        int slot, int n_tokens) {
+    PrefillChunk out;
+    out.ok = append_prefill_into(
+        slot, n_tokens, out.rows, out.new_blocks, out.first_new_block);
     return out;
 }
 
@@ -337,48 +364,73 @@ void BatchSlotManager::commit_prefill(int slot) {
     s.phase = BatchSlotPhase::decode;
 }
 
-BatchSlotManager::StepAppend BatchSlotManager::append_tokens(
-        int slot, const int32_t * fed_tokens, int n_tokens) {
-    StepAppend out;
+bool BatchSlotManager::append_tokens_into(
+        int slot, const int32_t * fed_tokens, int n_tokens, StepAppend & out) {
+    out.ok = false;
+    out.busy = false;
+    out.physical_row = -1;
+    out.physical_rows.clear();
+    out.count = 0;
+    out.position = -1;
+    out.new_block = -1;
+    out.new_block_index = -1;
+    out.new_blocks.clear();
+    out.first_new_block = -1;
+
     if (!is_active(slot) || !slots_[(size_t)slot].decoding() ||
-        !fed_tokens || n_tokens < 1) return out;
+        !fed_tokens || n_tokens < 1) return false;
     BatchSlot & s = slots_[(size_t)slot];
     if (!s.staged_tokens.empty() || s.cur_pos > max_ctx_ ||
         n_tokens > max_ctx_ - s.cur_pos) {
-        return out;
+        return false;
     }
-    PagedKvAppendResult app = kv_.append(
-        s.handle, static_cast<uint32_t>(n_tokens));
-    if (!app || app.token_count != static_cast<uint32_t>(n_tokens)) {
-        out.busy = app.status == PagedKvStatus::BlocksExhausted;
-        return out;
-    }
-    if (app.write_slots.size() != static_cast<size_t>(n_tokens) ||
-        app.write_slots.front().logical_position !=
-            static_cast<uint32_t>(s.cur_pos) ||
-        app.write_slots.back().logical_position !=
-            static_cast<uint32_t>(s.cur_pos + n_tokens - 1)) {
-        const PagedKvStatus rollback =
-            kv_.rollback_append(s.handle, static_cast<uint32_t>(n_tokens));
-        if (rollback != PagedKvStatus::Ok) {
-            std::fprintf(stderr,
-                "[parallel] slot %d failed to roll back invalid append: %s\n",
-                slot, paged_kv_status_string(rollback));
+    if (pool_) {
+        const PagedKvStatus status = pool_->append_rows_into(
+            s.handle, static_cast<uint32_t>(n_tokens),
+            out.physical_rows, out.new_blocks, out.first_new_block);
+        if (status != PagedKvStatus::Ok ||
+            out.physical_rows.size() != static_cast<size_t>(n_tokens)) {
+            out.busy = status == PagedKvStatus::BlocksExhausted;
+            out.physical_rows.clear();
+            out.new_blocks.clear();
+            out.first_new_block = -1;
+            return false;
         }
-        return out;
-    }
-
-    out.physical_rows.reserve(app.write_slots.size());
-    for (const PagedKvWriteSlot & write : app.write_slots) {
-        out.physical_rows.push_back(
-            static_cast<int64_t>(write.physical_token_index));
-        if (write.block_offset == 0) {
-            if (out.first_new_block < 0) {
-                out.first_new_block = static_cast<int>(
-                    write.logical_position / kv_.block_size());
+    } else {
+        PagedKvAppendResult app = kv_.append(
+            s.handle, static_cast<uint32_t>(n_tokens));
+        if (!app || app.token_count != static_cast<uint32_t>(n_tokens)) {
+            out.busy = app.status == PagedKvStatus::BlocksExhausted;
+            return false;
+        }
+        if (app.write_slots.size() != static_cast<size_t>(n_tokens) ||
+            app.write_slots.front().logical_position !=
+                static_cast<uint32_t>(s.cur_pos) ||
+            app.write_slots.back().logical_position !=
+                static_cast<uint32_t>(s.cur_pos + n_tokens - 1)) {
+            const PagedKvStatus rollback =
+                kv_.rollback_append(s.handle, static_cast<uint32_t>(n_tokens));
+            if (rollback != PagedKvStatus::Ok) {
+                std::fprintf(stderr,
+                    "[parallel] slot %d failed to roll back invalid append: %s\n",
+                    slot, paged_kv_status_string(rollback));
             }
-            out.new_blocks.push_back(
-                static_cast<int32_t>(write.physical_block));
+            return false;
+        }
+
+        out.physical_rows.reserve(app.write_slots.size());
+        const uint32_t bsz = kv_.block_size();
+        for (const PagedKvWriteSlot & write : app.write_slots) {
+            out.physical_rows.push_back(
+                static_cast<int64_t>(write.physical_token_index));
+            if (write.block_offset == 0) {
+                if (out.first_new_block < 0) {
+                    out.first_new_block = static_cast<int>(
+                        write.logical_position / bsz);
+                }
+                out.new_blocks.push_back(
+                    static_cast<int32_t>(write.physical_block));
+            }
         }
     }
     s.staged_tokens.assign(fed_tokens, fed_tokens + n_tokens);
@@ -390,6 +442,13 @@ BatchSlotManager::StepAppend BatchSlotManager::append_tokens(
         out.new_block = out.new_blocks.front();
         out.new_block_index = out.first_new_block;
     }
+    return true;
+}
+
+BatchSlotManager::StepAppend BatchSlotManager::append_tokens(
+        int slot, const int32_t * fed_tokens, int n_tokens) {
+    StepAppend out;
+    append_tokens_into(slot, fed_tokens, n_tokens, out);
     return out;
 }
 

@@ -33,6 +33,7 @@
 #include "common/dflash/dflash_draft_kv.h"
 #include "common/dflash/dflash_feature_ring.h"
 #include "common/pinned_stage.h"
+#include "common/sampled_verify.h"
 #include "common/step_graph.h"
 #include "qwen35_slot_manager.h"
 #include "../qwen35_image_request.h"
@@ -131,9 +132,15 @@ public:
     // next step), the decoding requests get half the time back in steps of
     // their own, with them.
     StepPlanLimits step_plan_limits(int decode_rows) const override {
+        int active_prefills = 0;
+        const int n_slots = slots_.slot_count();
+        for (int s = 0; s < n_slots; ++s) {
+            if (slots_.is_prefilling(s)) ++active_prefills;
+        }
         return plan_dense_step_limits(
             limits_cfg_, decode_rows,
-            slots_.has_prefill_prompt_at_least(limits_cfg_.long_prefill_threshold));
+            slots_.has_prefill_prompt_at_least(limits_cfg_.long_prefill_threshold),
+            active_prefills);
     }
 
     bool reserve_decode(const StepPlan & plan) override;
@@ -179,11 +186,26 @@ private:
         int res_tokens = 0;
         int prefix_res_tokens = 0;
         std::vector<int64_t> rows;
-        int first_new_block = 0;
+        int first_new_block = -1;
         std::vector<int32_t> new_blocks;
         // Axis-major [4 x chunk] rotary positions when the slot holds images;
         // empty means the plain kv_pos + i positions.
         std::vector<int32_t> positions;
+
+        void reset() {
+            ready = false;
+            deferred = false;
+            kv_pos = 0;
+            chunk = 0;
+            commit = false;
+            tr_pushed = false;
+            res_tokens = 0;
+            prefix_res_tokens = 0;
+            rows.clear();
+            first_new_block = -1;
+            new_blocks.clear();
+            positions.clear();
+        }
     };
 
     // Per-slot image state: the payload (kept alive for re-prefill after
@@ -213,6 +235,60 @@ private:
         int width = 0;  // verify width, chosen once before drafting
     };
 
+    struct TargetStepCacheKey {
+        const TargetWeights * w = nullptr;
+        const TargetCache * cache = nullptr;
+        ggml_backend_t backend = nullptr;
+        int n_tokens = 0;
+        bool with_mask = false;
+        bool capture = false;
+        bool capture_delta_intermediate = false;
+        int fa_window = 0;
+        int logits_tail_rows = 0;
+        int kq_stride_pad = 0;
+        bool kvflash_mask = false;
+        bool capture_qk = false;
+        bool paged_attention = false;
+        int n_seqs = 1;
+        int seq_slot = 0;
+        int paged_max_kv_len = 0;
+        int n_prefill_tokens = 0;
+        std::vector<std::pair<int, int>> prefill_segments;
+        int n_logits_rows = 0;
+        bool compact_slots = false;
+        int top_n = 0;
+        bool capture_q_all = false;
+        int capture_q_all_start = -1;
+        int capture_q_all_count = 0;
+
+        bool operator==(const TargetStepCacheKey & o) const {
+            return w == o.w &&
+                   cache == o.cache &&
+                   backend == o.backend &&
+                   n_tokens == o.n_tokens &&
+                   with_mask == o.with_mask &&
+                   capture == o.capture &&
+                   capture_delta_intermediate == o.capture_delta_intermediate &&
+                   fa_window == o.fa_window &&
+                   logits_tail_rows == o.logits_tail_rows &&
+                   kq_stride_pad == o.kq_stride_pad &&
+                   kvflash_mask == o.kvflash_mask &&
+                   capture_qk == o.capture_qk &&
+                   paged_attention == o.paged_attention &&
+                   n_seqs == o.n_seqs &&
+                   seq_slot == o.seq_slot &&
+                   paged_max_kv_len == o.paged_max_kv_len &&
+                   n_prefill_tokens == o.n_prefill_tokens &&
+                   prefill_segments == o.prefill_segments &&
+                   n_logits_rows == o.n_logits_rows &&
+                   compact_slots == o.compact_slots &&
+                   top_n == o.top_n &&
+                   capture_q_all == o.capture_q_all &&
+                   capture_q_all_start == o.capture_q_all_start &&
+                   capture_q_all_count == o.capture_q_all_count;
+        }
+    };
+
     // The widest prompt chunk of one sequence in a step (idle steps; mixed
     // steps take 512).
     static constexpr int kIdlePrefillChunk = 2048;
@@ -224,13 +300,15 @@ private:
                            bool skip_mode5_drafter);
     bool block_table_delta_fits(int slot, int first_block, size_t count) const;
     bool upload_block_table_delta(int slot, int first_block,
-                                  const int32_t * blocks, size_t count);
+                                  const int32_t * blocks, size_t count,
+                                  PinnedStage * stage = nullptr);
     bool kvflash_init_slot(int slot, const std::vector<int32_t> & prompt,
                            const uint32_t * shared_blocks,
                            uint32_t shared_block_count, int shared_tokens,
                            bool skip_drafter = false);
     bool kvflash_sync_slot_table(int slot, int cur_pos, int chunk_start_pos,
-                                 int & out_res_tokens, int & out_prefix_res_tokens);
+                                 int & out_res_tokens, int & out_prefix_res_tokens,
+                                 PinnedStage * stage = nullptr);
     void kvflash_clear_slot(int slot);
     void kvflash_enqueue_score(int slot, const std::vector<int32_t> & prompt);
     bool kvflash_score_pending(int slot);
@@ -247,12 +325,13 @@ private:
     void fail_prefill(int slot, std::vector<PrefillOutput> & outputs,
                               const char * log_message,
                               const char * client_message);
-    // Stages one prompt chunk; its input embeddings go to `embeddings`.
-    PrefillStage stage_prefill_chunk(int slot, int max_tokens, float * embeddings,
-                                     std::vector<PrefillOutput> & outputs,
-                                     bool * kvflash_mutated = nullptr,
-                                     bool * armed_commit_claimed = nullptr,
-                                     bool allow_defer_score = false);
+    // Stages one prompt chunk into `stage`; its input embeddings go to `embeddings`.
+    void stage_prefill_chunk(int slot, int max_tokens, float * embeddings,
+                             std::vector<PrefillOutput> & outputs,
+                             PrefillStage & stage,
+                             bool * kvflash_mutated = nullptr,
+                             bool * armed_commit_claimed = nullptr,
+                             bool allow_defer_score = false);
     // Samples logits row `logits_row` of `src_logits` for `slot`: the graph's
     // argmax when greedy, else the row's top-N candidates when they suffice,
     // else the full row read into `logits`.
@@ -273,12 +352,13 @@ private:
         int ar_count, int top_n, bool & rebuilt);
     // The longest block a round with these selected lanes drafts.
     int chain_draft_width(const std::vector<uint8_t> & selected) const;
-    std::optional<PreparedChainRound> prepare_chain_drafts(
+    bool prepare_chain_drafts(
         const std::vector<StepInput> & inputs,
-        const std::vector<uint8_t> & selected);
+        const std::vector<uint8_t> & selected,
+        PreparedChainRound & round);
     StepResult step_chain_spec(
         const StepPlan & plan, const std::vector<uint8_t> & selected,
-        PreparedChainRound && prepared);
+        PreparedChainRound & prepared);
     // Verify width for one batched chain round. Each verify graph bucket
     // keeps its own AdaptiveSpecWidth: a round's cost depends on the graph's
     // rows (bucket lanes x width), while the width that maximizes committed
@@ -445,7 +525,7 @@ private:
     // rounds use views of its leading noise/append rows.
     std::vector<std::unique_ptr<DraftKvState>> slot_draft_kv_;
     std::vector<std::unique_ptr<DraftKvState>> dummy_draft_kv_;
-    std::vector<std::unique_ptr<DraftKvBatchGraph>> batch_draft_graphs_;
+    DraftKvBatchGraphCache batch_draft_graph_cache_{16};
     DFlash2BatchSelectorCache dflash2_selector_cache_;
     // Rounds with two or more lanes draft a shorter block than the configured
     // one: a long block pays for itself only when one request decodes alone
@@ -458,10 +538,11 @@ private:
     int32_t mask_embed_token_id_ = -1;
     PinnedStage draft_io_stage_;
 
-    // Dedicated paged-tree target graph with its own gallocr so mixed
-    // prefill+decode steps on b_.sg_ never clobber the active verify graph or
-    // its captured HIP graph, without aliasing gallocr buffers across graphs.
-    StepGraph paged_tree_sg_;
+    // Multi-shape LRU StepGraph caches for paged-tree verify and packed
+    // prefill/decode steps (leaves b_.sg_ untouched for single-seq paths).
+    StepGraphCache<TargetPagedTreeGraphKey> paged_tree_sg_cache_{6};
+    StepGraphCache<TargetStepCacheKey> target_step_sg_cache_{6};
+    TargetStepCacheKey target_step_key_scratch_;
     PinnedStage target_io_stage_;
     PinnedStage readback_stage_;
     PinnedReadbackBatch readback_batch_;
@@ -534,6 +615,100 @@ private:
     std::vector<const ggml_tensor *> chain_conv_inputs_;
     std::vector<ggml_tensor *>       chain_conv_states_;
     std::vector<ggml_tensor *>       chain_caches_;
+
+    // Hoisted scratch buffers for prepare_chain_drafts(), step_chain_spec(), and step().
+    struct ChainDraftLane {
+        size_t input_index = 0;
+        int slot = -1;
+        int32_t root = -1;
+        DraftKvState * state = nullptr;
+        DraftFeatureMirror * mirror = nullptr;
+    };
+    PreparedChainRound                   prepared_chain_round_scratch_;
+    std::vector<ChainDraftLane>          draft_lanes_scratch_;
+    std::vector<float>                   draft_embed_fallback_scratch_;
+    std::vector<DraftKvState *>          draft_batch_states_scratch_;
+    std::vector<int32_t>                 draft_real_roots_scratch_;
+    std::vector<ggml_tensor *>           draft_real_hidden_scratch_;
+    std::vector<std::vector<int32_t>>    draft_proposals_scratch_;
+
+    struct ChainProposal {
+        size_t input_index = 0;
+        int slot = -1;
+        std::vector<int32_t> tokens;
+        size_t accepted = 0;
+        size_t verified = 0;
+        int32_t pending = -1;
+        bool is_sampled = false;
+        const float * sampled_rows = nullptr;
+        SampledVerifyWalk walk{};
+        Qwen35SlotManager::StepAppend append;
+        int seq_len = -1;
+
+        void reset() {
+            input_index = 0;
+            slot = -1;
+            tokens.clear();
+            accepted = 0;
+            verified = 0;
+            pending = -1;
+            is_sampled = false;
+            sampled_rows = nullptr;
+            walk = {};
+            append.ok = false;
+            append.busy = false;
+            append.physical_row = -1;
+            append.physical_rows.clear();
+            append.count = 0;
+            append.position = -1;
+            append.new_block = -1;
+            append.new_block_index = -1;
+            append.new_blocks.clear();
+            append.first_new_block = -1;
+            seq_len = -1;
+        }
+    };
+    struct ChainArLane {
+        size_t input_index = 0;
+        int slot = -1;
+        int32_t token = -1;
+        int position = -1;
+        int64_t physical_row = -1;
+        int32_t pending = -1;
+    };
+    std::vector<ChainProposal>           chain_proposals_scratch_;
+    std::vector<ChainArLane>             chain_ar_lanes_scratch_;
+    std::vector<int>                     chain_proposal_for_input_scratch_;
+    std::vector<int>                     chain_ar_for_input_scratch_;
+    std::vector<int>                     staged_round_slots_scratch_;
+    std::vector<std::pair<int, int>>     staged_round_kvflash_scratch_;
+    std::vector<int32_t>                 staged_round_seq_lens_scratch_;
+    std::vector<int>                     chain_top_lanes_scratch_;
+    std::vector<int>                     chain_full_lanes_scratch_;
+    std::vector<uint8_t>                 chain_top_fallback_scratch_;
+    std::vector<int>                     chain_pooled_scratch_;
+    std::vector<int>                     chain_on_thread_scratch_;
+
+    struct PendingSample {
+        bool is_decode = true;
+        size_t output_idx = 0;
+        int slot = -1;
+        int logits_row = -1;
+        int32_t token = -1;
+    };
+    std::vector<int>                     tr_pushed_slots_scratch_;
+    std::vector<std::pair<int, int>>     kvflash_rollback_scratch_;
+    std::vector<int>                     staged_decode_scratch_;
+    std::vector<std::pair<int, int>>     staged_prefill_scratch_;
+    std::vector<PrefillStage>            prefills_scratch_;
+    std::vector<size_t>                  staged_plan_idx_scratch_;
+    std::vector<int>                     deferred_prefill_slots_scratch_;
+    std::vector<PrefillOutput>           failed_prefill_outputs_scratch_;
+    std::vector<size_t>                  prefill_order_scratch_;
+    std::vector<uint8_t>                 m4_think_captured_scratch_;
+    std::vector<PendingSample>           need_full_scratch_;
+    std::vector<size_t>                  step_pooled_scratch_;
+    std::vector<size_t>                  step_on_thread_scratch_;
 };
 
 }  // namespace luce::common

@@ -38,13 +38,41 @@ struct DenseStepLimitsConfig {
     int time_share_prompt_tokens = 8192;
 };
 
+inline void normalize_dense_step_limits(
+        DenseStepLimitsConfig & cfg,
+        int slot_count) {
+    if (slot_count > 1 && cfg.max_prefills == 8) {
+        cfg.max_prefills = std::max(cfg.max_prefills, slot_count);
+    }
+    // On discrete GPUs with multi-slot headroom (slot_count >= 4, non-UMA
+    // budgets), avoid fragmenting long prompts into tiny 512-token chunks or
+    // stalling behind 50% decode pauses once a short prompt enters decode.
+    if (slot_count >= 4 &&
+        cfg.mixed_prefill_tokens >= 1024 &&
+        cfg.idle_prefill_tokens >= 2048) {
+        if (cfg.mixed_prefill_chunk == 512) {
+            cfg.mixed_prefill_chunk = 1024;
+        }
+        if (cfg.mixed_prefill_tokens == 1024) {
+            cfg.mixed_prefill_tokens = std::min(cfg.idle_prefill_tokens, 2048);
+        }
+        if (cfg.long_mixed_prefill_tokens <= 1536) {
+            cfg.long_mixed_prefill_tokens = std::min(cfg.idle_prefill_tokens, 3072);
+        }
+        if (cfg.mixed_prefill_time_share <= 0.5) {
+            cfg.mixed_prefill_time_share = 0.75;
+        }
+    }
+}
+
 inline StepPlanLimits plan_dense_step_limits(
         const DenseStepLimitsConfig & cfg,
         int decode_rows,
-        bool has_long_prefill) {
+        bool has_long_prefill,
+        int active_prefills = 0) {
     const int max_prefills = std::max(1, cfg.max_prefills);
     const bool mixed = decode_rows > 0;
-    const int per_sequence = std::max(
+    int per_sequence = std::max(
         1, mixed ? cfg.mixed_prefill_chunk : cfg.idle_prefill_chunk);
     int total_cap = std::max(1, cfg.idle_prefill_tokens);
     if (mixed) {
@@ -52,6 +80,12 @@ inline StepPlanLimits plan_dense_step_limits(
         if (has_long_prefill) {
             total_cap = std::max(total_cap, cfg.long_mixed_prefill_tokens);
         }
+    }
+    if (!mixed && active_prefills == 1) {
+        per_sequence = std::max(per_sequence, cfg.idle_prefill_tokens);
+    } else if (mixed && active_prefills == 1 && has_long_prefill) {
+        per_sequence = std::max(
+            per_sequence, std::min(total_cap, cfg.idle_prefill_chunk));
     }
     return {
         max_prefills,
@@ -68,8 +102,10 @@ inline StepPlanLimits plan_dense_step_limits(
 inline size_t dense_max_packed_embed_rows(
         const DenseStepLimitsConfig & cfg,
         int slot_count) {
+    const int max_per_seq = std::max({
+        1, cfg.idle_prefill_chunk, cfg.mixed_prefill_chunk, cfg.idle_prefill_tokens});
     const int max_prefill_total = std::min(
-        std::max(1, cfg.max_prefills) * std::max(1, cfg.idle_prefill_chunk),
+        std::max(1, cfg.max_prefills) * max_per_seq,
         std::max({cfg.idle_prefill_tokens,
                   cfg.mixed_prefill_tokens,
                   cfg.long_mixed_prefill_tokens}));
