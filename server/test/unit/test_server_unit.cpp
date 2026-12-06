@@ -20803,6 +20803,38 @@ TEST_CASE(ServerUnitFixture, test_unified_shortened_chat_survives_a_restart_thro
     TEST_ASSERT_MSG(lost.prepared[1].compressed &&
                     !lost.prepared[1].pflash_stats["unified"].value("continued", true),
                     lost.prepared[1].pflash_stats.dump());
+
+    // Populated .pflash-views directory with --disk-prefix-cache off: do not index, read, or write disk views.
+    rm_rf(dir);
+    const std::string views_dir = dir + "/.pflash-views";
+    size_t seeded_files = 0;
+    UnifiedOptions off_populated;
+    off_populated.disk_dir = dir;
+    off_populated.restart_at = 1;
+    off_populated.before_restart = [&] (ServerConfig & cfg) {
+        for (const auto & entry : std::filesystem::directory_iterator(views_dir)) {
+            if (entry.is_regular_file()) ++seeded_files;
+        }
+        TEST_ASSERT(seeded_files > 0);
+        cfg.disk_cache_policy.mode = DiskPrefixCacheMode::Off;
+    };
+    const auto off_run = run_unified_session({turn1, turn1, turn2}, nullptr, nullptr, 64, unified_fruit_score, 0, 0.3f,
+                                             nullptr, 65536, off_populated);
+    TEST_ASSERT_MSG(off_run.unified.value("disk_views", -1) == 0, off_run.unified.dump());
+    TEST_ASSERT_MSG(off_run.unified["counts"].value("disk_view", 0) == 0, off_run.unified.dump());
+    TEST_ASSERT_MSG(!off_run.prepared[1].pflash_stats["unified"].value("disk_view", false) &&
+                    off_run.calls_after[1] == off_run.calls_after[0] + 1,
+                    off_run.prepared[1].pflash_stats.dump());
+    TEST_ASSERT_MSG(off_run.prepared[2].pflash_stats["unified"].value("continued", false) &&
+                    !off_run.prepared[2].pflash_stats["unified"].value("disk_view", false),
+                    off_run.prepared[2].pflash_stats.dump());
+    TEST_ASSERT(off_run.served_text[2].find("Line 60: plain filler text here mango") != std::string::npos);
+    size_t after_files = 0;
+    for (const auto & entry : std::filesystem::directory_iterator(views_dir)) {
+        if (entry.is_regular_file()) ++after_files;
+    }
+    TEST_ASSERT(after_files == seeded_files);
+    rm_rf(dir);
 }
 
 TEST_CASE(ServerUnitFixture, test_unified_one_line_paste_is_paged_inline) {

@@ -1979,7 +1979,8 @@ HttpServer::HttpServer(luce::engine::LuceEngine & engine,
         // they leave the RAM store and at shutdown, read on a RAM miss, so neither a restart nor an eviction turns a
         // shortened conversation cold. Their identity is the disk cache's (model, template, context) and the paging
         // rules' version; the directory starts with a dot, so the KV cache's scan skips it.
-        if (!disk_cache_.disabled()) {
+        if (!disk_cache_.disabled() &&
+            config_.disk_cache_policy.mode != DiskPrefixCacheMode::Off) {
             std::string identity;
             for (uint8_t b : compute_disk_cache_salt(config_)) {
                 char hex_byte[3];

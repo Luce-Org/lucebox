@@ -747,8 +747,8 @@ bool Qwen35Backend::init() {
                 kvflash_tokens_);
             if (fixed_chain.enabled) {
                 std::fprintf(stderr,
-                    "[parallel-chain] fixed DFlash2 width=%d, "
-                    "same-device paged full-attention greedy lanes\n",
+                    "[parallel-chain] DFlash2 block size=%d (maximum verify width), "
+                    "same-device paged full attention\n",
                     fixed_chain.width);
             }
             std::printf("[parallel] %d decode slots, up to %d packed prefills "
