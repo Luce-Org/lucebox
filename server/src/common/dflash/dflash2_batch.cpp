@@ -4,7 +4,11 @@
 #include "ddtree.h"
 #include "geometric_draft_topk_cuda.h"
 #include "pinned_stage.h"
+#include "step_graph.h"
 #include "ggml-alloc.h"
+#ifdef LUCE_HAVE_DRAFT_TOPK
+#include "ggml-cuda.h"
+#endif
 
 #include <algorithm>
 #include <cmath>
@@ -16,7 +20,7 @@
 
 namespace luce::common {
 
-constexpr size_t kMaxCachedGraphs = 6;
+constexpr size_t kMaxCachedGraphs = 10;
 
 struct ProjectionGraph {
     const DraftWeights * dw = nullptr;
@@ -27,12 +31,14 @@ struct ProjectionGraph {
     ggml_context * ctx = nullptr;
     ggml_cgraph * gf = nullptr;
     ggml_gallocr_t galloc = nullptr;
+    bool owns_galloc = true;
     ggml_tensor * inp_hidden = nullptr;
     ggml_tensor * logits = nullptr;
     ggml_tensor * hproj = nullptr;
+    std::vector<ggml_tensor *> owned_tensors;
 
     ~ProjectionGraph() {
-        if (galloc) {
+        if (owns_galloc && galloc) {
             ggml_gallocr_free(galloc);
         }
         if (ctx) {
@@ -51,13 +57,15 @@ struct BatchedSelectorGraph {
     ggml_context * ctx = nullptr;
     ggml_cgraph * gf = nullptr;
     ggml_gallocr_t galloc = nullptr;
+    bool owns_galloc = true;
     ggml_tensor * inp_succ = nullptr;
     ggml_tensor * inp_pred = nullptr;
     ggml_tensor * succ = nullptr;
     ggml_tensor * pred = nullptr;
+    std::vector<ggml_tensor *> owned_tensors;
 
     ~BatchedSelectorGraph() {
-        if (galloc) {
+        if (owns_galloc && galloc) {
             ggml_gallocr_free(galloc);
         }
         if (ctx) {
@@ -70,7 +78,15 @@ struct DFlash2BatchSelectorCache::Impl {
     uint64_t generation = 0;
     std::vector<std::unique_ptr<ProjectionGraph>> projections;
     std::vector<std::unique_ptr<BatchedSelectorGraph>> selectors;
+    ggml_gallocr_t shared_proj_alloc = nullptr;
+    ggml_backend_buffer_type_t shared_proj_buft = nullptr;
+    const ProjectionGraph * active_proj = nullptr;
+    ggml_gallocr_t shared_sel_alloc = nullptr;
+    ggml_backend_buffer_type_t shared_sel_buft = nullptr;
+    const BatchedSelectorGraph * active_sel = nullptr;
     PinnedStage stage;
+    std::vector<uint8_t> view_buf;
+    std::vector<int32_t> selected_tokens_flat;
     std::vector<float> candidate_log_probs;
     std::vector<int32_t> candidate_ids;
     std::vector<int32_t> predecessor_ids;
@@ -78,9 +94,25 @@ struct DFlash2BatchSelectorCache::Impl {
     std::vector<float> successor_codes;
     std::vector<float> predecessor_codes;
 
+    ~Impl() {
+        release();
+    }
+
     void release() {
+        active_proj = nullptr;
+        active_sel = nullptr;
         projections.clear();
         selectors.clear();
+        if (shared_proj_alloc) {
+            ggml_gallocr_free(shared_proj_alloc);
+            shared_proj_alloc = nullptr;
+        }
+        shared_proj_buft = nullptr;
+        if (shared_sel_alloc) {
+            ggml_gallocr_free(shared_sel_alloc);
+            shared_sel_alloc = nullptr;
+        }
+        shared_sel_buft = nullptr;
         stage.release();
     }
 
@@ -96,34 +128,91 @@ namespace {
 
 using SelectorCache = DFlash2BatchSelectorCache::Impl;
 
-// Allocate a new graph's buffers for `cached`, the cache it joins: past
-// capacity its coldest entry goes first, and while the device cannot hold the
-// new graph the coldest cached ones are freed and the allocation retried, so
-// graphs kept for other shapes never stop a new shape from fitting.
+// Allocate a new graph's buffers using its pool's shared gallocr (NEVER shared
+// between ProjectionGraph and BatchedSelectorGraph, since finish_batched_selection
+// reads projection.hproj after BatchedSelectorGraph computes).
+// Collects owned_tensors BEFORE the first ggml_gallocr_alloc_graph so switching
+// cached shapes cleanly resets only shared_alloc-owned tensors via
+// rebind_shared_graph().
 template <typename Graph>
 bool alloc_cached_graph(std::vector<std::unique_ptr<Graph>> & cached,
-                        Graph & graph, ggml_backend_t backend) {
-    if (cached.size() >= kMaxCachedGraphs) cached.erase(cached.begin());
+                        ggml_gallocr_t & shared_alloc,
+                        ggml_backend_buffer_type_t & shared_buft,
+                        const Graph * & active_graph,
+                        Graph & graph,
+                        ggml_backend_t backend) {
+    ggml_backend_buffer_type_t buft =
+        ggml_backend_get_default_buffer_type(backend);
+    if (!buft) return false;
+    if (shared_alloc && shared_buft != buft) {
+        active_graph = nullptr;
+        cached.clear();
+        ggml_gallocr_free(shared_alloc);
+        shared_alloc = nullptr;
+        shared_buft = nullptr;
+    }
+    if (!shared_alloc) {
+        shared_alloc = ggml_gallocr_new(buft);
+        if (!shared_alloc) return false;
+        shared_buft = buft;
+    }
+    if (cached.size() >= kMaxCachedGraphs) {
+        if (cached.front().get() == active_graph) {
+            active_graph = nullptr;
+        }
+        cached.erase(cached.begin());
+    }
+    graph.owns_galloc = false;
+    graph.galloc = shared_alloc;
+    collect_graph_owned_tensors(graph.gf, graph.owned_tensors);
     for (;;) {
-        graph.galloc =
-            ggml_gallocr_new(ggml_backend_get_default_buffer_type(backend));
-        if (graph.galloc && ggml_gallocr_alloc_graph(graph.galloc, graph.gf)) {
+        if (rebind_shared_graph(shared_alloc, graph.gf, graph.owned_tensors)) {
+            active_graph = &graph;
             return true;
         }
-        if (graph.galloc) ggml_gallocr_free(graph.galloc);
-        graph.galloc = nullptr;
-        if (cached.empty()) return false;
+        if (cached.empty()) {
+            active_graph = nullptr;
+            graph.galloc = nullptr;
+            return false;
+        }
+        if (cached.front().get() == active_graph) {
+            active_graph = nullptr;
+        }
         cached.erase(cached.begin());
     }
 }
 
-// The cached graph `match` accepts, moved to the hot end; null when none does.
+// The cached graph `match` accepts, moved to the hot end and rebound onto the
+// pool's shared gallocr if another graph was active; null when none does.
 template <typename Graph, typename Match>
-Graph * find_cached_graph(std::vector<std::unique_ptr<Graph>> & cached, Match match) {
+Graph * find_cached_graph(std::vector<std::unique_ptr<Graph>> & cached,
+                          ggml_gallocr_t shared_alloc,
+                          const Graph * & active_graph,
+                          Match match) {
     for (auto it = cached.begin(); it != cached.end(); ++it) {
         if (match(**it)) {
             std::rotate(it, it + 1, cached.end());
-            return cached.back().get();
+            Graph * hit = cached.back().get();
+            if (hit != active_graph) {
+                if (!shared_alloc) return nullptr;
+                bool ok = rebind_shared_graph(
+                    shared_alloc, hit->gf, hit->owned_tensors);
+                while (!ok && cached.size() > 1) {
+                    if (cached.front().get() == active_graph) {
+                        active_graph = nullptr;
+                    }
+                    cached.erase(cached.begin());
+                    ok = rebind_shared_graph(
+                        shared_alloc, hit->gf, hit->owned_tensors);
+                }
+                if (!ok) {
+                    active_graph = nullptr;
+                    cached.pop_back();
+                    return nullptr;
+                }
+                active_graph = hit;
+            }
+            return hit;
         }
     }
     return nullptr;
@@ -132,10 +221,12 @@ Graph * find_cached_graph(std::vector<std::unique_ptr<Graph>> & cached, Match ma
 ProjectionGraph * ensure_projection_graph(
         SelectorCache & cache, const DraftWeights & dw,
         ggml_backend_t backend, ggml_tensor * lm_head, int n_positions) {
-    if (ProjectionGraph * hit = find_cached_graph(cache.projections, [&](const ProjectionGraph & g) {
-            return g.dw == &dw && g.backend == backend && g.lm_head == lm_head &&
-                   g.n_positions == n_positions;
-        })) {
+    if (ProjectionGraph * hit = find_cached_graph(
+            cache.projections, cache.shared_proj_alloc, cache.active_proj,
+            [&](const ProjectionGraph & g) {
+                return g.dw == &dw && g.backend == backend && g.lm_head == lm_head &&
+                       g.n_positions == n_positions;
+            })) {
         return hit;
     }
     const DraftSelectorWeights & selector = dw.selector;
@@ -168,7 +259,9 @@ ProjectionGraph * ensure_projection_graph(
     ggml_set_output(graph->hproj);
     ggml_build_forward_expand(graph->gf, graph->logits);
     ggml_build_forward_expand(graph->gf, graph->hproj);
-    if (!alloc_cached_graph(cache.projections, *graph, backend)) {
+    if (!alloc_cached_graph(
+            cache.projections, cache.shared_proj_alloc, cache.shared_proj_buft,
+            cache.active_proj, *graph, backend)) {
         std::fprintf(stderr,
             "dflash2_select_chains_batched: projection graph alloc failed\n");
         return nullptr;
@@ -184,10 +277,12 @@ ProjectionGraph * ensure_projection_graph(
 BatchedSelectorGraph * ensure_selector_graph(
         SelectorCache & cache, const DraftWeights & dw,
         ggml_backend_t backend, int n_lanes, int n_cand, int K) {
-    if (BatchedSelectorGraph * hit = find_cached_graph(cache.selectors, [&](const BatchedSelectorGraph & g) {
-            return g.dw == &dw && g.backend == backend && g.n_lanes == n_lanes &&
-                   g.n_cand == n_cand && g.K == K;
-        })) {
+    if (BatchedSelectorGraph * hit = find_cached_graph(
+            cache.selectors, cache.shared_sel_alloc, cache.active_sel,
+            [&](const BatchedSelectorGraph & g) {
+                return g.dw == &dw && g.backend == backend && g.n_lanes == n_lanes &&
+                       g.n_cand == n_cand && g.K == K;
+            })) {
         return hit;
     }
     const DraftSelectorWeights & selector = dw.selector;
@@ -225,7 +320,9 @@ BatchedSelectorGraph * ensure_selector_graph(
     ggml_set_output(graph->pred);
     ggml_build_forward_expand(graph->gf, graph->succ);
     ggml_build_forward_expand(graph->gf, graph->pred);
-    if (!alloc_cached_graph(cache.selectors, *graph, backend)) {
+    if (!alloc_cached_graph(
+            cache.selectors, cache.shared_sel_alloc, cache.shared_sel_buft,
+            cache.active_sel, *graph, backend)) {
         std::fprintf(stderr,
             "dflash2_select_chains_batched: selector graph alloc failed\n");
         return nullptr;
@@ -311,6 +408,62 @@ bool finish_batched_selection(
     }
 
     const int vocab = static_cast<int>(lm_head->ne[1]);
+#ifdef LUCE_HAVE_DRAFT_TOPK
+    auto is_dense_row_major_2d = [](const ggml_tensor * t) -> bool {
+        return t && t->data && ggml_is_contiguous(t) &&
+               t->nb[0] == ggml_type_size(t->type) &&
+               t->nb[1] == ggml_row_size(t->type, t->ne[0]);
+    };
+    if (ggml_backend_is_cuda(backend) &&
+        is_dense_row_major_2d(projection.logits) &&
+        projection.logits->type == GGML_TYPE_F32 &&
+        is_dense_row_major_2d(projection.hproj) &&
+        projection.hproj->type == GGML_TYPE_F32 &&
+        is_dense_row_major_2d(selector.pred_cb) &&
+        is_dense_row_major_2d(selector.succ_cb)) {
+        auto to_cb_dtype = [](ggml_type t, DFlash2CodebookDtype & out) -> bool {
+            if (t == GGML_TYPE_F32)  { out = DFlash2CodebookDtype::F32;  return true; }
+            if (t == GGML_TYPE_F16)  { out = DFlash2CodebookDtype::F16;  return true; }
+            if (t == GGML_TYPE_BF16) { out = DFlash2CodebookDtype::BF16; return true; }
+            return false;
+        };
+        DFlash2CodebookDtype pred_dtype{};
+        DFlash2CodebookDtype succ_dtype{};
+        if (to_cb_dtype(selector.pred_cb->type, pred_dtype) &&
+            to_cb_dtype(selector.succ_cb->type, succ_dtype)) {
+            void * stream = ggml_backend_cuda_get_stream(backend);
+            const size_t total_out = (size_t) n_lanes * (size_t) q_len;
+            cache.selected_tokens_flat.resize(total_out);
+            if (geometric_select_dflash2_chains_cuda(
+                    projection.logits->data,
+                    projection.hproj->data,
+                    selector.pred_cb->data,
+                    selector.succ_cb->data,
+                    pred_dtype,
+                    succ_dtype,
+                    n_lanes,
+                    q_len,
+                    vocab,
+                    static_cast<int>(selector.pred_cb->ne[1]),
+                    rank,
+                    K,
+                    last_tokens.data(),
+                    cache.selected_tokens_flat.data(),
+                    stream)) {
+                draft_tokens.resize((size_t) n_lanes);
+                for (int lane = 0; lane < n_lanes; ++lane) {
+                    draft_tokens[(size_t) lane].resize((size_t) q_len);
+                    std::memcpy(
+                        draft_tokens[(size_t) lane].data(),
+                        cache.selected_tokens_flat.data() + (size_t) lane * (size_t) q_len,
+                        sizeof(int32_t) * (size_t) q_len);
+                }
+                return true;
+            }
+        }
+    }
+#endif
+
     cache.candidate_log_probs.resize((size_t) n_positions * (size_t) K);
     cache.candidate_ids.resize((size_t) n_positions * (size_t) K);
     bool have_top_k = false;
@@ -388,10 +541,9 @@ bool finish_batched_selection(
     }
     ggml_backend_synchronize(backend);
 
-    draft_tokens.assign(
-        (size_t) n_lanes,
-        std::vector<int32_t>((size_t) q_len));
+    draft_tokens.resize((size_t) n_lanes);
     for (int lane = 0; lane < n_lanes; ++lane) {
+        draft_tokens[(size_t) lane].resize((size_t) q_len);
         draft_tokens[(size_t) lane][0] = last_tokens[(size_t) lane];
         int predecessor_row = lane;
         for (int depth = 0; depth < n_cand; ++depth) {
@@ -453,9 +605,9 @@ bool dflash2_select_chains_batched_device(
         int q_len,
         const std::vector<int32_t> & last_tokens,
         std::vector<std::vector<int32_t>> & draft_tokens) {
-    draft_tokens.clear();
     const int n_lanes = static_cast<int>(hidden_by_lane.size());
     if (!validate_common_inputs(dw, backend, lm_head, n_lanes, q_len, last_tokens)) {
+        draft_tokens.clear();
         return false;
     }
     const int n_cand = q_len - 1;
@@ -463,6 +615,7 @@ bool dflash2_select_chains_batched_device(
     for (ggml_tensor * t : hidden_by_lane) {
         if (!t || t->type != GGML_TYPE_F32 ||
             t->ne[0] != hdim || t->ne[1] < q_len || !ggml_is_contiguous(t)) {
+            draft_tokens.clear();
             return false;
         }
     }
@@ -474,18 +627,24 @@ bool dflash2_select_chains_batched_device(
     cache.sync_generation(dflash2_selector_graph_generation());
     ProjectionGraph * projection = ensure_projection_graph(
         cache, dw, backend, lm_head, n_positions);
-    if (!projection) return false;
+    if (!projection) {
+        draft_tokens.clear();
+        return false;
+    }
 
     // Copy rows 1..q_len-1 of each real lane straight on-device on `backend`'s
     // stream (no host round-trip, no cross-stream sync).
     const size_t view_mem = ggml_tensor_overhead() * (size_t)(2 * n_lanes + 4);
-    std::vector<uint8_t> view_buf(view_mem);
+    cache.view_buf.resize(view_mem);
     ggml_init_params vp{};
-    vp.mem_size = view_buf.size();
-    vp.mem_buffer = view_buf.data();
+    vp.mem_size = cache.view_buf.size();
+    vp.mem_buffer = cache.view_buf.data();
     vp.no_alloc = true;
     ggml_context * vctx = ggml_init(vp);
-    if (!vctx) return false;
+    if (!vctx) {
+        draft_tokens.clear();
+        return false;
+    }
 
     const size_t row_bytes = (size_t) hdim * sizeof(float);
     const size_t lane_bytes = (size_t) n_cand * row_bytes;
@@ -502,8 +661,12 @@ bool dflash2_select_chains_batched_device(
     }
     ggml_free(vctx);
 
-    return finish_batched_selection(
-        cache, *projection, dw, backend, lm_head, n_lanes, q_len, last_tokens, draft_tokens);
+    if (!finish_batched_selection(
+            cache, *projection, dw, backend, lm_head, n_lanes, q_len, last_tokens, draft_tokens)) {
+        draft_tokens.clear();
+        return false;
+    }
+    return true;
 }
 
 }  // namespace luce::common

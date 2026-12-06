@@ -232,6 +232,24 @@ private:
         std::make_shared<std::atomic<size_t>>(0);
     std::vector<SlotState> slots_;
     PinnedTransfer transfer_;
+
+    // Reusable per-call scratch vectors (single-threaded scheduler contract).
+    struct D2hItemScratch {
+        int c = -1;
+        uint32_t first_lb = 0;
+    };
+    std::vector<KvFlashPlaneDesc> planes_scratch_;
+    std::vector<D2hItemScratch> d2h_list_scratch_;
+    std::vector<uint32_t> gpu_blks_scratch_;
+    std::vector<uint8_t *> gpu_dsts_scratch_;
+    std::vector<int32_t> k2_phys_scratch_;
+    std::vector<int32_t> k2_dst_scratch_;
+    std::vector<int> k2_chunks_scratch_;
+    std::vector<uint8_t> picked_mask_scratch_;
+    std::vector<int> victims_scratch_;
+    std::vector<uint8_t> recall_keep_scratch_;
+    std::vector<int> to_evict_scratch_;
+    std::vector<int> to_restore_scratch_;
 };
 
 }  // namespace luce::common

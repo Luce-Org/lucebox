@@ -63,6 +63,9 @@ struct SchedSlot {
     int cached_prefix_tokens = 0;
     PrefixCaptureTxn cache_capture;
     int keep_prefix_slot = -1;
+    // O(1) sampled cut fingerprint for find_prefix_leader() rejection.
+    int leader_fp_cut = 0;
+    uint64_t leader_fp = 0;
     int n_gen_cap = 0;
     int completion_tokens = 0;
     bool client_disconnected = false;
@@ -159,6 +162,32 @@ int resolve_degenerate_repeat_guard() {
         return (f && std::atoi(f) > 0) ? 32 : 0;
     }();
     return repeat_guard;
+}
+
+inline uint64_t mix_cut_u64(uint64_t x) {
+    x += 0x9e3779b97f4a7c15ULL;
+    x = (x ^ (x >> 30)) * 0xbf58476d1ce4e5b9ULL;
+    x = (x ^ (x >> 27)) * 0x94d049bb133111ebULL;
+    return x ^ (x >> 31);
+}
+
+inline uint64_t leader_cut_fingerprint(const int32_t * ids, int cut) {
+    if (cut <= 0) return 0;
+    const int probes[8] = {
+        0,
+        std::min(cut - 1, 1),
+        cut / 4,
+        cut / 2,
+        static_cast<int>((static_cast<int64_t>(cut) * 3) / 4),
+        std::max(0, cut - 17),
+        std::max(0, cut - 2),
+        cut - 1,
+    };
+    uint64_t h = mix_cut_u64(static_cast<uint64_t>(cut));
+    for (int p : probes) {
+        h = mix_cut_u64(h ^ static_cast<uint32_t>(ids[p]));
+    }
+    return h;
 }
 
 }  // namespace
@@ -623,12 +652,19 @@ private:
         }
         int leader = -1, best_cut = 0;
         for (int i = 0; i < n_slots_; ++i) {
-            const SchedSlot & s = slots_[(size_t)i];
+            SchedSlot & s = slots_[(size_t)i];
             if (!s.job || !s.prefilling || parked(i)) continue;
             const int cut = s.cache_capture.target_tokens();
             const std::vector<int32_t> & other = s.job->req.prompt_tokens;
             if (cut < min_tokens || cut <= best_cut ||
-                cut >= (int)prompt.size() || cut > (int)other.size() ||
+                cut >= (int)prompt.size() || cut > (int)other.size()) {
+                continue;
+            }
+            if (s.leader_fp_cut != cut) {
+                s.leader_fp = leader_cut_fingerprint(other.data(), cut);
+                s.leader_fp_cut = cut;
+            }
+            if (leader_cut_fingerprint(prompt.data(), cut) != s.leader_fp ||
                 !std::equal(prompt.begin(), prompt.begin() + cut,
                             other.begin())) {
                 continue;
@@ -1426,8 +1462,10 @@ private:
         bool disk_loading_checked = false;
         bool backfill_blocked = false;
         bool prefix_aware_blocked = false;
+        bool admitted_ready_waiter = false;
         int admit_attempts = 0;
-        const int max_admit_attempts = std::max(16, n_slots_ * 4);
+        const int max_admit_attempts =
+            std::max(16, n_slots_ * 4 + static_cast<int>(prefix_waiters_.size()));
 
         while (live_slots_ < n_slots_ && !server_.stopping_.load() &&
                admit_attempts < max_admit_attempts) {
@@ -1517,7 +1555,12 @@ private:
                 if (job_source_is_backfilled(cand.source)) {
                     deferred_.record_backfill_admitted();
                 }
-                if (job_source_woke_from_idle(cand.source) && n_slots_ > 1 &&
+                if (job_source_is_ready_waiter(cand.source)) {
+                    admitted_ready_waiter = true;
+                    idle_admission_deadline = {};
+                }
+                if (!admitted_ready_waiter &&
+                    job_source_woke_from_idle(cand.source) && n_slots_ > 1 &&
                     server_.config_.admission_coalesce_ms > 0) {
                     idle_admission_deadline =
                         std::chrono::steady_clock::now() +

@@ -172,6 +172,10 @@ private:
     std::vector<uint8_t> logit_lanes_;
     std::vector<float> step_logits_;
     std::vector<int32_t> step_argmax_;
+    std::vector<int64_t> prefill_rows_scratch_;
+    std::vector<int32_t> prefill_blocks_scratch_;
+    std::vector<int> staged_decode_scratch_;
+    std::vector<std::pair<int, int>> staged_prefill_scratch_;
 };
 
 } // namespace luce::common

@@ -313,8 +313,10 @@ bool KvSlotResidency::try_gpu_paged_transfer(
         !k2_ws_healthy()) {
         return false;
     }
-    std::vector<KvFlashPlaneDesc> planes;
-    planes.reserve(tensors_.size());
+    planes_scratch_.clear();
+    if (planes_scratch_.capacity() < tensors_.size()) {
+        planes_scratch_.reserve(tensors_.size());
+    }
     size_t chunk_off = 0;
     bool any_device = false;
     for (const PagedKvTensor & t : tensors_) {
@@ -325,7 +327,7 @@ bool KvSlotResidency::try_gpu_paged_transfer(
             return false;
         }
         any_device = true;
-        planes.push_back({
+        planes_scratch_.push_back({
             static_cast<uint8_t *>(t.tensor->data) + t.offset,
             t.block_bytes,
             chunk_off,
@@ -346,7 +348,7 @@ bool KvSlotResidency::try_gpu_paged_transfer(
     bool synced = true;
     std::string gpu_err;
     if (kvflash_paged_transfer_gpu(
-            k2_ws_, planes, blocks_per_chunk_, chunk_bytes_,
+            k2_ws_, planes_scratch_, blocks_per_chunk_, chunk_bytes_,
             phys_blocks.data(), host_chunks.data(), (int)host_chunks.size(),
             is_d2h, &unsupported, &gpu_err, &synced)) {
         out_fallback = false;
@@ -457,13 +459,10 @@ bool KvSlotResidency::evict_chunks(
         int slot, SlotState & st, const std::vector<int> & chunk_indices,
         const std::vector<uint32_t> & block_table, std::string & error) {
     if (chunk_indices.empty()) return true;
-    struct D2hItem {
-        int c;
-        uint32_t first_lb;
-        std::vector<uint32_t> blocks;
-    };
-    std::vector<D2hItem> d2h_list;
-    d2h_list.reserve(chunk_indices.size());
+    d2h_list_scratch_.clear();
+    if (d2h_list_scratch_.capacity() < chunk_indices.size()) {
+        d2h_list_scratch_.reserve(chunk_indices.size());
+    }
 
     // Pre-validate every victim and check total host-RAM budget before
     // allocating or mutating any chunk state.
@@ -513,24 +512,29 @@ bool KvSlotResidency::evict_chunks(
             if (need_alloc) {
                 ch.host = alloc_host_chunk(chunk_bytes_);
             }
-            d2h_list.push_back({chunk_idx, first_lb,
-                std::vector<uint32_t>(
-                    block_table.begin() + first_lb,
-                    block_table.begin() + first_lb + blocks_per_chunk_)});
+            d2h_list_scratch_.push_back({chunk_idx, first_lb});
         }
     }
 
     // Single batched DMA + single GPU sync for all victims!
-    if (!d2h_list.empty()) {
-        std::vector<uint32_t> gpu_blks;
-        std::vector<uint8_t *> gpu_dsts;
-        gpu_blks.reserve(d2h_list.size() * (size_t)blocks_per_chunk_);
-        gpu_dsts.reserve(d2h_list.size());
-        for (const auto & item : d2h_list) {
-            gpu_dsts.push_back(st.chunks[(size_t)item.c].host->data());
-            gpu_blks.insert(gpu_blks.end(), item.blocks.begin(), item.blocks.end());
+    if (!d2h_list_scratch_.empty()) {
+        gpu_blks_scratch_.clear();
+        gpu_dsts_scratch_.clear();
+        const size_t need_blks = d2h_list_scratch_.size() * (size_t)blocks_per_chunk_;
+        if (gpu_blks_scratch_.capacity() < need_blks) {
+            gpu_blks_scratch_.reserve(need_blks);
         }
-        if (!transfer_chunks(gpu_blks, gpu_dsts, /*is_d2h=*/true, error)) {
+        if (gpu_dsts_scratch_.capacity() < d2h_list_scratch_.size()) {
+            gpu_dsts_scratch_.reserve(d2h_list_scratch_.size());
+        }
+        for (const auto & item : d2h_list_scratch_) {
+            gpu_dsts_scratch_.push_back(st.chunks[(size_t)item.c].host->data());
+            gpu_blks_scratch_.insert(
+                gpu_blks_scratch_.end(),
+                block_table.begin() + item.first_lb,
+                block_table.begin() + item.first_lb + blocks_per_chunk_);
+        }
+        if (!transfer_chunks(gpu_blks_scratch_, gpu_dsts_scratch_, /*is_d2h=*/true, error)) {
             return false;
         }
     }
@@ -542,12 +546,13 @@ bool KvSlotResidency::evict_chunks(
         ensure_k2_ready(k2_cfg_layers_, k2_cfg_kv_heads_, k2_cfg_head_dim_);
     }
     if (k2_dev_ && k2_ws_) {
-        std::vector<int32_t> k2_phys;
-        std::vector<int32_t> k2_dst;
-        std::vector<int> k2_chunks;
-        k2_phys.reserve(chunk_indices.size() * (size_t)blocks_per_chunk_);
-        k2_dst.reserve(chunk_indices.size());
-        k2_chunks.reserve(chunk_indices.size());
+        k2_phys_scratch_.clear();
+        k2_dst_scratch_.clear();
+        k2_chunks_scratch_.clear();
+        const size_t need_k2_phys = chunk_indices.size() * (size_t)blocks_per_chunk_;
+        if (k2_phys_scratch_.capacity() < need_k2_phys) k2_phys_scratch_.reserve(need_k2_phys);
+        if (k2_dst_scratch_.capacity() < chunk_indices.size()) k2_dst_scratch_.reserve(chunk_indices.size());
+        if (k2_chunks_scratch_.capacity() < chunk_indices.size()) k2_chunks_scratch_.reserve(chunk_indices.size());
         for (int chunk_idx : chunk_indices) {
             Chunk & ch = st.chunks[(size_t)chunk_idx];
             if (!ch.resident || ch.k2_slot >= 0) continue;
@@ -555,22 +560,22 @@ bool KvSlotResidency::evict_chunks(
             if (dst < 0) continue;
             const uint32_t first_lb = (uint32_t)chunk_idx * (uint32_t)blocks_per_chunk_;
             for (int i = 0; i < blocks_per_chunk_; ++i) {
-                k2_phys.push_back((int32_t)block_table[first_lb + (uint32_t)i]);
+                k2_phys_scratch_.push_back((int32_t)block_table[first_lb + (uint32_t)i]);
             }
-            k2_dst.push_back(dst);
-            k2_chunks.push_back(chunk_idx);
+            k2_dst_scratch_.push_back(dst);
+            k2_chunks_scratch_.push_back(chunk_idx);
         }
-        if (!k2_dst.empty()) {
-            if (d2h_list.empty() && backend_) ggml_backend_synchronize(backend_);
+        if (!k2_dst_scratch_.empty()) {
+            if (d2h_list_scratch_.empty() && backend_) ggml_backend_synchronize(backend_);
             std::string k2_err;
             bool quant_synced = false;
             if (kvflash_k2_quantize_paged_q8(
                     k2_ws_, k2_pool_ptrs_, k2_pool_nb2_,
                     k2_layers_, k2_kv_heads_, k2_head_dim_,
                     cfg_.chunk_tokens, (int)pool_.block_size(),
-                    k2_phys, k2_dst, k2_dev_, &k2_err, &quant_synced)) {
-                for (size_t i = 0; i < k2_chunks.size(); ++i) {
-                    st.chunks[(size_t)k2_chunks[i]].k2_slot = k2_dst[i];
+                    k2_phys_scratch_, k2_dst_scratch_, k2_dev_, &k2_err, &quant_synced)) {
+                for (size_t i = 0; i < k2_chunks_scratch_.size(); ++i) {
+                    st.chunks[(size_t)k2_chunks_scratch_[i]].k2_slot = k2_dst_scratch_[i];
                 }
             } else if (!quant_synced) {
                 // Stream drain failed: quarantine BOTH destination k2_dst slots and
@@ -578,8 +583,8 @@ bool KvSlotResidency::evict_chunks(
                 // succeeds even with earlier evicted blocks or a partial tail block,
                 // preventing slot retirement from recycling pages still being read).
                 std::vector<uint32_t> pin_blks;
-                pin_blks.reserve(k2_phys.size());
-                for (int32_t pb : k2_phys) {
+                pin_blks.reserve(k2_phys_scratch_.size());
+                for (int32_t pb : k2_phys_scratch_) {
                     if (pb >= 0) pin_blks.push_back((uint32_t)pb);
                 }
                 if (!pin_blks.empty() &&
@@ -590,7 +595,7 @@ bool KvSlotResidency::evict_chunks(
                 error = "evict_chunks: k2 quantization stream sync failed: " + k2_err;
                 return false;
             } else {
-                for (int32_t dst : k2_dst) k2_free_slots_.push_back(dst);
+                for (int32_t dst : k2_dst_scratch_) k2_free_slots_.push_back(dst);
             }
         }
     }
@@ -666,15 +671,16 @@ bool KvSlotResidency::restore_chunks(
 
     // Step 3: single batched H2D DMA + single GPU sync for all recalled chunks.
     if (chunk_bytes_ > 0 && backend_) {
-        std::vector<uint32_t> gpu_blks;
-        std::vector<uint8_t *> gpu_srcs;
-        gpu_blks.reserve(pending.size() * (size_t)blocks_per_chunk_);
-        gpu_srcs.reserve(pending.size());
+        gpu_blks_scratch_.clear();
+        gpu_dsts_scratch_.clear();
+        const size_t need_blks = pending.size() * (size_t)blocks_per_chunk_;
+        if (gpu_blks_scratch_.capacity() < need_blks) gpu_blks_scratch_.reserve(need_blks);
+        if (gpu_dsts_scratch_.capacity() < pending.size()) gpu_dsts_scratch_.reserve(pending.size());
         for (const auto & item : pending) {
-            gpu_srcs.push_back(st.chunks[(size_t)item.c].host->data());
-            gpu_blks.insert(gpu_blks.end(), item.phys_blocks.begin(), item.phys_blocks.end());
+            gpu_dsts_scratch_.push_back(st.chunks[(size_t)item.c].host->data());
+            gpu_blks_scratch_.insert(gpu_blks_scratch_.end(), item.phys_blocks.begin(), item.phys_blocks.end());
         }
-        if (!transfer_chunks(gpu_blks, gpu_srcs, /*is_d2h=*/false, error)) {
+        if (!transfer_chunks(gpu_blks_scratch_, gpu_dsts_scratch_, /*is_d2h=*/false, error)) {
             for (const auto & item : pending) {
                 (void)pool_.evict_logical_blocks(
                     st.handle, item.first_lb, (uint32_t)blocks_per_chunk_);
@@ -733,9 +739,11 @@ bool KvSlotResidency::ensure_capacity(
 
     const int need_evict = st.resident_chunks + new_chunks_needed - budget_chunks_;
     if (need_evict <= 0) return true;
-    std::vector<uint8_t> picked_mask((size_t)std::max(0, sealed_chunks), 0);
-    std::vector<int> victims;
-    victims.reserve((size_t)need_evict);
+    picked_mask_scratch_.assign((size_t)std::max(0, sealed_chunks), 0);
+    victims_scratch_.clear();
+    if (victims_scratch_.capacity() < (size_t)need_evict) {
+        victims_scratch_.reserve((size_t)need_evict);
+    }
     // Pick all victims upfront, then execute ONE batched D2H + GPU sync.
     // Three-tier victim preference:
     //   Tier 0 (decode scratchpad cap): when generating past half the pool
@@ -767,7 +775,7 @@ bool KvSlotResidency::ensure_capacity(
         if (decode_start_chunk >= 0 && gen_resident > gen_cap) {
             uint64_t best_use = std::numeric_limits<uint64_t>::max();
             for (int c = decode_start_chunk; c < lim; ++c) {
-                if (picked_mask[(size_t)c]) continue;
+                if (picked_mask_scratch_[(size_t)c]) continue;
                 const Chunk & ch = st.chunks[(size_t)c];
                 if (!ch.resident || ch.pinned || c == 0 || c == protected_chunk ||
                     c < st.pinned_chunks || c >= tail_floor) continue;
@@ -782,7 +790,7 @@ bool KvSlotResidency::ensure_capacity(
             float best_score = std::numeric_limits<float>::infinity();
             uint64_t best_use = std::numeric_limits<uint64_t>::max();
             for (int c = 0; c < lim; ++c) {
-                if (picked_mask[(size_t)c]) continue;
+                if (picked_mask_scratch_[(size_t)c]) continue;
                 const Chunk & ch = st.chunks[(size_t)c];
                 if (!ch.resident || ch.pinned || c == 0 || c == protected_chunk ||
                     c < st.pinned_chunks || c >= tail_floor) continue;
@@ -806,10 +814,10 @@ bool KvSlotResidency::ensure_capacity(
             error = "kvflash per-slot budget exhausted (no evictable sealed chunk)";
             return false;
         }
-        picked_mask[(size_t)best] = 1;
-        victims.push_back(best);
+        picked_mask_scratch_[(size_t)best] = 1;
+        victims_scratch_.push_back(best);
     }
-    return evict_chunks(slot, st, victims, snap.block_table, error);
+    return evict_chunks(slot, st, victims_scratch_, snap.block_table, error);
 }
 
 bool KvSlotResidency::apply_recall(
@@ -868,13 +876,13 @@ bool KvSlotResidency::apply_recall(
     }
     if (picked_out) *picked_out = picked;
 
-    std::vector<uint8_t> keep((size_t)sealed, 0);
-    for (int c = 0; c < std::min(sealed, std::max(1, st.pinned_chunks)); ++c) keep[(size_t)c] = 1;
-    for (int c = std::max(0, first_window); c < sealed; ++c) keep[(size_t)c] = 1;
+    recall_keep_scratch_.assign((size_t)sealed, 0);
+    for (int c = 0; c < std::min(sealed, std::max(1, st.pinned_chunks)); ++c) recall_keep_scratch_[(size_t)c] = 1;
+    for (int c = std::max(0, first_window); c < sealed; ++c) recall_keep_scratch_[(size_t)c] = 1;
     for (int b : picked) {
         const int c0 = b * rin.unit;
         const int c1 = std::min(sealed, c0 + rin.unit);
-        for (int c = std::max(0, c0); c < c1; ++c) keep[(size_t)c] = 1;
+        for (int c = std::max(0, c0); c < c1; ++c) recall_keep_scratch_[(size_t)c] = 1;
     }
 
     PagedKvSequenceSnapshot snap;
@@ -883,25 +891,29 @@ bool KvSlotResidency::apply_recall(
         return false;
     }
 
-    std::vector<int> to_evict;
-    to_evict.reserve((size_t)budget_chunks_);
+    to_evict_scratch_.clear();
+    if (to_evict_scratch_.capacity() < (size_t)budget_chunks_) {
+        to_evict_scratch_.reserve((size_t)budget_chunks_);
+    }
     for (int c = 0; c < sealed && c < (int)st.chunks.size(); ++c) {
-        if (st.chunks[(size_t)c].resident && !keep[(size_t)c]) {
-            to_evict.push_back(c);
+        if (st.chunks[(size_t)c].resident && !recall_keep_scratch_[(size_t)c]) {
+            to_evict_scratch_.push_back(c);
         }
     }
-    if (!evict_chunks(slot, st, to_evict, snap.block_table, error)) return false;
+    if (!evict_chunks(slot, st, to_evict_scratch_, snap.block_table, error)) return false;
 
-    std::vector<int> to_restore;
+    to_restore_scratch_.clear();
     const int room = std::max(0, budget_chunks_ - gate.reserve - st.resident_chunks);
-    to_restore.reserve((size_t)room);
-    for (int c = 0; c < sealed && c < (int)st.chunks.size() && (int)to_restore.size() < room; ++c) {
-        if (keep[(size_t)c] && !st.chunks[(size_t)c].resident) {
-            to_restore.push_back(c);
+    if (to_restore_scratch_.capacity() < (size_t)room) {
+        to_restore_scratch_.reserve((size_t)room);
+    }
+    for (int c = 0; c < sealed && c < (int)st.chunks.size() && (int)to_restore_scratch_.size() < room; ++c) {
+        if (recall_keep_scratch_[(size_t)c] && !st.chunks[(size_t)c].resident) {
+            to_restore_scratch_.push_back(c);
         }
     }
-    if (!restore_chunks(st, to_restore, error)) return false;
-    if (restored_chunks_out) *restored_chunks_out = to_restore.size();
+    if (!restore_chunks(st, to_restore_scratch_, error)) return false;
+    if (restored_chunks_out) *restored_chunks_out = to_restore_scratch_.size();
 
     // Mark ONLY the bounded units explicitly selected by this recall as
     // recalled (replacing any prior recall set) so decode evicts ordinary
@@ -1318,17 +1330,18 @@ bool KvSlotResidency::capture_snapshot(
     }
 
     if (need_xfer) {
-        std::vector<uint32_t> gpu_blks;
-        std::vector<uint8_t *> gpu_dsts;
-        gpu_blks.reserve(d2h_jobs.size() * (size_t)blocks_per_chunk_);
-        gpu_dsts.reserve(d2h_jobs.size());
+        gpu_blks_scratch_.clear();
+        gpu_dsts_scratch_.clear();
+        const size_t need_blks = d2h_jobs.size() * (size_t)blocks_per_chunk_;
+        if (gpu_blks_scratch_.capacity() < need_blks) gpu_blks_scratch_.reserve(need_blks);
+        if (gpu_dsts_scratch_.capacity() < d2h_jobs.size()) gpu_dsts_scratch_.reserve(d2h_jobs.size());
         for (const auto & job : d2h_jobs) {
-            gpu_dsts.push_back(job.dst->data());
+            gpu_dsts_scratch_.push_back(job.dst->data());
             for (int i = 0; i < blocks_per_chunk_; ++i) {
-                gpu_blks.push_back(i < job.n_lb ? job.blocks[(size_t)i] : 0xFFFFFFFFu);
+                gpu_blks_scratch_.push_back(i < job.n_lb ? job.blocks[(size_t)i] : 0xFFFFFFFFu);
             }
         }
-        if (!transfer_chunks(gpu_blks, gpu_dsts, /*is_d2h=*/true, error)) {
+        if (!transfer_chunks(gpu_blks_scratch_, gpu_dsts_scratch_, /*is_d2h=*/true, error)) {
             out = Snapshot{};
             return false;
         }
@@ -1441,10 +1454,13 @@ bool KvSlotResidency::restore_snapshot(
     }
 
     if (need_h2d) {
-        std::vector<uint32_t> gpu_blks;
-        std::vector<uint8_t *> gpu_srcs;
-        gpu_blks.reserve((size_t)st.resident_chunks * (size_t)blocks_per_chunk_);
-        gpu_srcs.reserve((size_t)st.resident_chunks);
+        gpu_blks_scratch_.clear();
+        gpu_dsts_scratch_.clear();
+        const size_t need_blks = (size_t)st.resident_chunks * (size_t)blocks_per_chunk_;
+        if (gpu_blks_scratch_.capacity() < need_blks) gpu_blks_scratch_.reserve(need_blks);
+        if (gpu_dsts_scratch_.capacity() < (size_t)st.resident_chunks) {
+            gpu_dsts_scratch_.reserve((size_t)st.resident_chunks);
+        }
         for (int c = 0; c < n_chunks; ++c) {
             if (!st.chunks[(size_t)c].resident) continue;
             const auto & src = snap.chunks[(size_t)c];
@@ -1455,11 +1471,11 @@ bool KvSlotResidency::restore_snapshot(
             const int lb0 = c * blocks_per_chunk_;
             const int n_lb = std::min(blocks_per_chunk_, total_blocks - lb0);
             for (int i = 0; i < blocks_per_chunk_; ++i) {
-                gpu_blks.push_back(i < n_lb ? block_table[(size_t)(lb0 + i)] : 0xFFFFFFFFu);
+                gpu_blks_scratch_.push_back(i < n_lb ? block_table[(size_t)(lb0 + i)] : 0xFFFFFFFFu);
             }
-            gpu_srcs.push_back(src->data());
+            gpu_dsts_scratch_.push_back(src->data());
         }
-        if (!transfer_chunks(gpu_blks, gpu_srcs, /*is_d2h=*/false, error)) {
+        if (!transfer_chunks(gpu_blks_scratch_, gpu_dsts_scratch_, /*is_d2h=*/false, error)) {
             return false;
         }
     }

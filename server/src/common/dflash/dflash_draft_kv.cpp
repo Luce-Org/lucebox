@@ -1,4 +1,5 @@
 #include "dflash_draft_kv.h"
+#include "step_graph.h"
 
 #include <algorithm>
 #include <cstdio>
@@ -13,6 +14,71 @@ static inline int mask_align_up(int x, int a) { return ((x + a - 1) / a) * a; }
 
 static constexpr uint16_t F16_ZERO    = 0x0000;
 static constexpr uint16_t F16_NEG_INF = 0xFC00;
+
+static void draft_kv_reset_mask_buffers(DraftKvState & st) {
+    st.mask_full_lo = st.mask_full_hi = -1;
+    st.mask_full_noise_width = -1;
+    st.mask_swa_lo = st.mask_swa_hi = -1;
+    st.last_mask_lo = st.last_mask_hi = -1;
+    st.last_mask_width = -1;
+    st.mask_initialized = false;
+    if (st.kv_total > 0 && st.q_len > 0) {
+        const size_t total_elems = (size_t)st.kv_total * (size_t)st.q_len;
+        st.mask_hbuf.assign(total_elems, F16_NEG_INF);
+        const size_t bytes = sizeof(uint16_t) * total_elems;
+        if (st.mask_full && st.mask_full->buffer) {
+            ggml_backend_tensor_set(st.mask_full, st.mask_hbuf.data(), 0, bytes);
+        }
+        if (st.mask_swa && st.mask_swa->buffer) {
+            ggml_backend_tensor_set(st.mask_swa, st.mask_hbuf.data(), 0, bytes);
+        }
+    }
+}
+
+void draft_kv_fill_step_masks(int cap,
+                              int q_len,
+                              int kv_total,
+                              int swa_window,
+                              int committed,
+                              int lo,
+                              int noise_width,
+                              uint16_t * out_mask_full,
+                              uint16_t * out_mask_swa) {
+    if (cap <= 0 || q_len <= 0 || kv_total <= 0 || committed <= 0 ||
+        noise_width <= 0 || noise_width > q_len) {
+        return;
+    }
+    const int win = std::min(committed, cap);
+    const int eff_win = (swa_window > 0 && win > swa_window) ? swa_window : win;
+    const int swa_lo = std::max(lo, committed - eff_win);
+
+    if (out_mask_full) {
+        const size_t elems = (size_t)kv_total * (size_t)noise_width;
+        std::fill_n(out_mask_full, elems, F16_NEG_INF);
+        for (int q = 0; q < noise_width; ++q) {
+            uint16_t * row = out_mask_full + (size_t)q * (size_t)kv_total;
+            for (int p = lo; p < committed; ++p) {
+                row[(size_t)(p % cap)] = F16_ZERO;
+            }
+            for (int j = 0; j < noise_width; ++j) {
+                row[(size_t)(cap + j)] = F16_ZERO;
+            }
+        }
+    }
+    if (out_mask_swa) {
+        const size_t elems = (size_t)kv_total * (size_t)noise_width;
+        std::fill_n(out_mask_swa, elems, F16_NEG_INF);
+        for (int q = 0; q < noise_width; ++q) {
+            uint16_t * row = out_mask_swa + (size_t)q * (size_t)kv_total;
+            for (int p = swa_lo; p < committed; ++p) {
+                row[(size_t)(p % cap)] = F16_ZERO;
+            }
+            for (int j = 0; j <= q; ++j) {
+                row[(size_t)(cap + j)] = F16_ZERO;
+            }
+        }
+    }
+}
 
 static bool draft_kv_init_impl(DraftKvState & st,
                                const DraftWeights & dw,
@@ -71,6 +137,9 @@ static bool draft_kv_init_impl(DraftKvState & st,
     // Zero everything: empty/pad cache slots are read by FA (masked -inf) and
     // must be finite; pad feature rows must be finite for the trash-slot rows.
     ggml_backend_buffer_clear(st.mem_buf, 0);
+    // Override zero-init on mask buffers with F16_NEG_INF (0xFC00) so any
+    // unmasked-later or inactive rows/columns stay strictly masked.
+    draft_kv_reset_mask_buffers(st);
 
     // Static lane state used by both single-lane and batched graphs.
     std::vector<int32_t> nrows((size_t)st.q_len);
@@ -151,9 +220,7 @@ bool draft_kv_init_batched(DraftKvState & st,
 void draft_kv_reset(DraftKvState & st) {
     std::fill(st.slot_pos.begin(), st.slot_pos.end(), -1);
     st.next_pos = 0;
-    st.mask_full_lo = st.mask_full_hi = -1;
-    st.mask_full_noise_width = -1;
-    st.mask_swa_lo = st.mask_swa_hi = -1;
+    draft_kv_reset_mask_buffers(st);
 }
 
 void draft_kv_free(DraftKvState & st) {
@@ -170,9 +237,13 @@ void draft_kv_free(DraftKvState & st) {
     st.slot_pos.clear();
     st.mask_full_row0.clear();
     st.mask_swa_row0.clear();
+    st.mask_hbuf.clear();
     st.mask_full_lo = st.mask_full_hi = -1;
     st.mask_full_noise_width = -1;
     st.mask_swa_lo = st.mask_swa_hi = -1;
+    st.last_mask_lo = st.last_mask_hi = -1;
+    st.last_mask_width = -1;
+    st.mask_initialized = false;
     st.next_pos = 0;
     st.built_for = nullptr;
 }
@@ -326,129 +397,144 @@ bool draft_kv_begin_step(DraftKvState & st,
     for (int i = 0; i < noise_width; i++) pq[i] = committed + i;
     upload(st.pos_q, pq, sizeof(int32_t) * (size_t)noise_width);
 
-    // masks: maintain row-0 templates incrementally and upload only the active
-    // noise_width rows.
-    const size_t mask_elems = (size_t)st.kv_total * (size_t)noise_width;
-    const size_t mask_bytes = sizeof(uint16_t) * mask_elems;
-    const size_t row_bytes  = sizeof(uint16_t) * (size_t)st.kv_total;
-    if (st.mask_full) {
-        const bool incremental =
-            st.mask_full_row0.size() == (size_t)st.kv_total &&
-            st.mask_full_lo >= 0 && lo >= st.mask_full_lo &&
-            committed >= st.mask_full_hi &&
-            (lo - st.mask_full_lo) + (committed - st.mask_full_hi) < st.cap / 2;
-        if (incremental) {
-            for (int64_t p = st.mask_full_lo; p < lo; ++p) {
-                const int s = (int)(p % st.cap);
-                const int32_t cur = st.slot_pos[(size_t)s];
-                if (cur < lo || cur >= committed) st.mask_full_row0[(size_t)s] = F16_NEG_INF;
-            }
-            for (int64_t p = st.mask_full_hi; p < committed; ++p) {
-                const int s = (int)(p % st.cap);
-                const int32_t cur = st.slot_pos[(size_t)s];
-                if (cur >= lo && cur < committed) st.mask_full_row0[(size_t)s] = F16_ZERO;
-            }
-            if (st.mask_full_noise_width != noise_width) {
-                for (int j = 0; j < st.q_len; ++j) {
-                    st.mask_full_row0[(size_t)(st.cap + j)] =
-                        j < noise_width ? F16_ZERO : F16_NEG_INF;
+    // masks: skip H2D copies completely when (lo, committed, noise_width) is
+    // unchanged; otherwise update row-0 templates incrementally and upload
+    // only the active noise_width rows (keeping F16_NEG_INF everywhere outside
+    // active columns/rows).
+    const bool masks_unchanged =
+        st.mask_initialized &&
+        n_new == 0 &&
+        st.last_mask_lo == lo &&
+        st.last_mask_hi == committed &&
+        st.last_mask_width == noise_width;
+    if (!masks_unchanged) {
+        const size_t mask_elems = (size_t)st.kv_total * (size_t)noise_width;
+        const size_t mask_bytes = sizeof(uint16_t) * mask_elems;
+        const size_t row_bytes  = sizeof(uint16_t) * (size_t)st.kv_total;
+        if (st.mask_full) {
+            const bool incremental =
+                st.mask_full_row0.size() == (size_t)st.kv_total &&
+                st.mask_full_lo >= 0 && lo >= st.mask_full_lo &&
+                committed >= st.mask_full_hi &&
+                (lo - st.mask_full_lo) + (committed - st.mask_full_hi) < st.cap / 2;
+            if (incremental) {
+                for (int64_t p = st.mask_full_lo; p < lo; ++p) {
+                    const int s = (int)(p % st.cap);
+                    const int32_t cur = st.slot_pos[(size_t)s];
+                    if (cur < lo || cur >= committed) st.mask_full_row0[(size_t)s] = F16_NEG_INF;
+                }
+                for (int64_t p = st.mask_full_hi; p < committed; ++p) {
+                    const int s = (int)(p % st.cap);
+                    const int32_t cur = st.slot_pos[(size_t)s];
+                    if (cur >= lo && cur < committed) st.mask_full_row0[(size_t)s] = F16_ZERO;
+                }
+                if (st.mask_full_noise_width != noise_width) {
+                    for (int j = 0; j < st.q_len; ++j) {
+                        st.mask_full_row0[(size_t)(st.cap + j)] =
+                            j < noise_width ? F16_ZERO : F16_NEG_INF;
+                    }
+                }
+            } else {
+                st.mask_full_row0.assign((size_t)st.kv_total, F16_NEG_INF);
+                for (int s = 0; s < st.cap; s++) {
+                    const int32_t p = st.slot_pos[(size_t)s];
+                    if (p >= lo && p < committed) st.mask_full_row0[(size_t)s] = F16_ZERO;
+                }
+                for (int j = 0; j < noise_width; j++) {
+                    st.mask_full_row0[(size_t)(st.cap + j)] = F16_ZERO;
                 }
             }
-        } else {
-            st.mask_full_row0.assign((size_t)st.kv_total, F16_NEG_INF);
-            for (int s = 0; s < st.cap; s++) {
-                const int32_t p = st.slot_pos[(size_t)s];
-                if (p >= lo && p < committed) st.mask_full_row0[(size_t)s] = F16_ZERO;
-            }
-            for (int j = 0; j < noise_width; j++) {
-                st.mask_full_row0[(size_t)(st.cap + j)] = F16_ZERO;
-            }
-        }
-        st.mask_full_lo = lo;
-        st.mask_full_hi = committed;
-        st.mask_full_noise_width = noise_width;
+            st.mask_full_lo = lo;
+            st.mask_full_hi = committed;
+            st.mask_full_noise_width = noise_width;
 
-        void * pinned = stage ? stage->take(mask_bytes) : nullptr;
-        if (pinned) {
-            uint16_t * dst = static_cast<uint16_t *>(pinned);
-            for (int q = 0; q < noise_width; ++q) {
-                std::memcpy(dst + (size_t)q * (size_t)st.kv_total,
-                            st.mask_full_row0.data(), row_bytes);
-            }
-            ggml_backend_tensor_set_async(backend, st.mask_full, pinned, 0, mask_bytes);
-        } else {
-            st.mask_hbuf.resize(mask_elems);
-            for (int q = 0; q < noise_width; ++q) {
-                std::memcpy(st.mask_hbuf.data() + (size_t)q * (size_t)st.kv_total,
-                            st.mask_full_row0.data(), row_bytes);
-            }
-            ggml_backend_tensor_set(st.mask_full, st.mask_hbuf.data(), 0, mask_bytes);
-        }
-    }
-    if (st.mask_swa) {
-        // The window is anchored at `committed` for ALL noise rows on purpose:
-        // this replicates the legacy one-shot drafter graph, which windows the
-        // ctx via a single view [ctx_len - swa_window, ctx_len) shared by every
-        // query row. A per-row lower bound would change the trained drafter's
-        // attention pattern (and measured acceptance).
-        const int eff_win = (dw.swa_window > 0 && win > dw.swa_window)
-                                ? dw.swa_window : win;
-        const int swa_lo = committed - eff_win;
-        const bool incremental =
-            st.mask_swa_row0.size() == (size_t)st.kv_total &&
-            st.mask_swa_lo >= 0 && swa_lo >= st.mask_swa_lo &&
-            committed >= st.mask_swa_hi &&
-            (swa_lo - st.mask_swa_lo) + (committed - st.mask_swa_hi) < st.cap / 2;
-        if (incremental) {
-            for (int64_t p = st.mask_swa_lo; p < swa_lo; ++p) {
-                const int s = (int)(p % st.cap);
-                const int32_t cur = st.slot_pos[(size_t)s];
-                if (cur < swa_lo || cur >= committed) st.mask_swa_row0[(size_t)s] = F16_NEG_INF;
-            }
-            for (int64_t p = st.mask_swa_hi; p < committed; ++p) {
-                const int s = (int)(p % st.cap);
-                const int32_t cur = st.slot_pos[(size_t)s];
-                if (cur >= swa_lo && cur < committed) st.mask_swa_row0[(size_t)s] = F16_ZERO;
-            }
-        } else {
-            st.mask_swa_row0.assign((size_t)st.kv_total, F16_NEG_INF);
-            for (int s = 0; s < st.cap; s++) {
-                const int32_t p = st.slot_pos[(size_t)s];
-                if (p >= swa_lo && p < committed) st.mask_swa_row0[(size_t)s] = F16_ZERO;
+            void * pinned = stage ? stage->take(mask_bytes) : nullptr;
+            if (pinned) {
+                uint16_t * dst = static_cast<uint16_t *>(pinned);
+                for (int q = 0; q < noise_width; ++q) {
+                    std::memcpy(dst + (size_t)q * (size_t)st.kv_total,
+                                st.mask_full_row0.data(), row_bytes);
+                }
+                ggml_backend_tensor_set_async(backend, st.mask_full, pinned, 0, mask_bytes);
+            } else {
+                st.mask_hbuf.resize(mask_elems);
+                for (int q = 0; q < noise_width; ++q) {
+                    std::memcpy(st.mask_hbuf.data() + (size_t)q * (size_t)st.kv_total,
+                                st.mask_full_row0.data(), row_bytes);
+                }
+                ggml_backend_tensor_set(st.mask_full, st.mask_hbuf.data(), 0, mask_bytes);
             }
         }
-        st.mask_swa_lo = swa_lo;
-        st.mask_swa_hi = committed;
+        if (st.mask_swa) {
+            // The window is anchored at `committed` for ALL noise rows on purpose:
+            // this replicates the legacy one-shot drafter graph, which windows the
+            // ctx via a single view [ctx_len - swa_window, ctx_len) shared by every
+            // query row. A per-row lower bound would change the trained drafter's
+            // attention pattern (and measured acceptance).
+            const int eff_win = (dw.swa_window > 0 && win > dw.swa_window)
+                                    ? dw.swa_window : win;
+            const int swa_lo = std::max(lo, committed - eff_win);
+            const bool incremental =
+                st.mask_swa_row0.size() == (size_t)st.kv_total &&
+                st.mask_swa_lo >= 0 && swa_lo >= st.mask_swa_lo &&
+                committed >= st.mask_swa_hi &&
+                (swa_lo - st.mask_swa_lo) + (committed - st.mask_swa_hi) < st.cap / 2;
+            if (incremental) {
+                for (int64_t p = st.mask_swa_lo; p < swa_lo; ++p) {
+                    const int s = (int)(p % st.cap);
+                    const int32_t cur = st.slot_pos[(size_t)s];
+                    if (cur < swa_lo || cur >= committed) st.mask_swa_row0[(size_t)s] = F16_NEG_INF;
+                }
+                for (int64_t p = st.mask_swa_hi; p < committed; ++p) {
+                    const int s = (int)(p % st.cap);
+                    const int32_t cur = st.slot_pos[(size_t)s];
+                    if (cur >= swa_lo && cur < committed) st.mask_swa_row0[(size_t)s] = F16_ZERO;
+                }
+            } else {
+                st.mask_swa_row0.assign((size_t)st.kv_total, F16_NEG_INF);
+                for (int s = 0; s < st.cap; s++) {
+                    const int32_t p = st.slot_pos[(size_t)s];
+                    if (p >= swa_lo && p < committed) st.mask_swa_row0[(size_t)s] = F16_ZERO;
+                }
+            }
+            st.mask_swa_lo = swa_lo;
+            st.mask_swa_hi = committed;
 
-        void * pinned = stage ? stage->take(mask_bytes) : nullptr;
-        uint16_t * dst = pinned
-            ? static_cast<uint16_t *>(pinned)
-            : (st.mask_hbuf.resize(mask_elems), st.mask_hbuf.data());
-        for (int q = 0; q < noise_width; ++q) {
-            uint16_t * row = dst + (size_t)q * (size_t)st.kv_total;
-            std::memcpy(row, st.mask_swa_row0.data(), row_bytes);
-            for (int j = 0; j <= q; ++j) row[st.cap + j] = F16_ZERO;
+            void * pinned = stage ? stage->take(mask_bytes) : nullptr;
+            uint16_t * dst = pinned
+                ? static_cast<uint16_t *>(pinned)
+                : (st.mask_hbuf.resize(mask_elems), st.mask_hbuf.data());
+            for (int q = 0; q < noise_width; ++q) {
+                uint16_t * row = dst + (size_t)q * (size_t)st.kv_total;
+                std::memcpy(row, st.mask_swa_row0.data(), row_bytes);
+                for (int j = 0; j <= q; ++j) row[st.cap + j] = F16_ZERO;
+            }
+            if (pinned) {
+                ggml_backend_tensor_set_async(backend, st.mask_swa, pinned, 0, mask_bytes);
+            } else {
+                ggml_backend_tensor_set(st.mask_swa, dst, 0, mask_bytes);
+            }
         }
-        if (pinned) {
-            ggml_backend_tensor_set_async(backend, st.mask_swa, pinned, 0, mask_bytes);
-        } else {
-            ggml_backend_tensor_set(st.mask_swa, dst, 0, mask_bytes);
-        }
+        st.last_mask_lo = lo;
+        st.last_mask_hi = committed;
+        st.last_mask_width = noise_width;
+        st.mask_initialized = true;
     }
     return true;
 }
 
 void draft_kv_batch_free(DraftKvBatchGraph & batch) {
-    if (batch.galloc) {
+    if (batch.owns_galloc && batch.galloc) {
         ggml_gallocr_free(batch.galloc);
-        batch.galloc = nullptr;
     }
+    batch.galloc = nullptr;
     if (batch.g_ctx) {
         ggml_free(batch.g_ctx);
         batch.g_ctx = nullptr;
     }
     batch.gf = nullptr;
     batch.hidden_by_lane.clear();
+    batch.owned_tensors.clear();
     batch.lane_states.clear();
     batch.meta_arena.clear();
     batch.n_lanes = 0;
@@ -482,9 +568,11 @@ static bool draft_kv_batch_build(
         else if (lane_a != active_a_step) return false;
     }
 
+    ggml_gallocr_t external_galloc = (!batch.owns_galloc) ? batch.galloc : nullptr;
     draft_kv_batch_free(batch);
-    constexpr size_t graph_nodes_per_lane = 4096;
-    constexpr size_t shared_graph_nodes = 2048;
+    const size_t graph_nodes_per_lane = std::max<size_t>(
+        768, static_cast<size_t>(std::max(1, dw.n_layer)) * 96);
+    constexpr size_t shared_graph_nodes = 1024;
     const size_t n_lanes_size = lane_states.size();
     if (n_lanes_size >
         (static_cast<size_t>(std::numeric_limits<int>::max()) -
@@ -588,8 +676,20 @@ static bool draft_kv_batch_build(
         batch.hidden_by_lane.push_back(output.hidden_states);
     }
 
-    batch.galloc =
-        ggml_gallocr_new(ggml_backend_get_default_buffer_type(backend));
+    if (ggml_used_mem(batch.g_ctx) > batch.meta_arena.size() ||
+        ggml_graph_n_nodes(batch.gf) > static_cast<int>(graph_capacity)) {
+        draft_kv_batch_free(batch);
+        return false;
+    }
+
+    if (external_galloc) {
+        batch.galloc = external_galloc;
+        collect_graph_owned_tensors(batch.gf, batch.owned_tensors);
+    } else {
+        batch.owns_galloc = true;
+        batch.galloc =
+            ggml_gallocr_new(ggml_backend_get_default_buffer_type(backend));
+    }
     if (!batch.galloc ||
         !ggml_gallocr_alloc_graph(batch.galloc, batch.gf)) {
         std::fprintf(stderr,
@@ -682,6 +782,180 @@ bool draft_kv_batch_compute(
     }
     ggml_backend_synchronize(backend);
     return true;
+}
+
+DraftKvBatchGraphCache::DraftKvBatchGraphCache(size_t capacity)
+    : cap_(capacity) {}
+
+DraftKvBatchGraphCache::~DraftKvBatchGraphCache() {
+    release_all();
+}
+
+DraftKvBatchGraphCache::DraftKvBatchGraphCache(
+        DraftKvBatchGraphCache && other) noexcept
+    : cap_(other.cap_),
+      shared_galloc_(other.shared_galloc_),
+      shared_buft_(other.shared_buft_),
+      active_entry_(other.active_entry_),
+      entries_(std::move(other.entries_)) {
+    other.shared_galloc_ = nullptr;
+    other.shared_buft_ = nullptr;
+    other.active_entry_ = nullptr;
+}
+
+DraftKvBatchGraphCache & DraftKvBatchGraphCache::operator=(
+        DraftKvBatchGraphCache && other) noexcept {
+    if (this != &other) {
+        release_all();
+        cap_ = other.cap_;
+        shared_galloc_ = other.shared_galloc_;
+        shared_buft_ = other.shared_buft_;
+        active_entry_ = other.active_entry_;
+        entries_ = std::move(other.entries_);
+        other.shared_galloc_ = nullptr;
+        other.shared_buft_ = nullptr;
+        other.active_entry_ = nullptr;
+    }
+    return *this;
+}
+
+void DraftKvBatchGraphCache::release_all() {
+    active_entry_ = nullptr;
+    for (Entry & entry : entries_) {
+        draft_kv_batch_free(entry.batch);
+    }
+    entries_.clear();
+    if (shared_galloc_) {
+        ggml_gallocr_free(shared_galloc_);
+        shared_galloc_ = nullptr;
+    }
+    shared_buft_ = nullptr;
+}
+
+size_t DraftKvBatchGraphCache::size() const {
+    return entries_.size();
+}
+
+size_t DraftKvBatchGraphCache::capacity() const {
+    return cap_;
+}
+
+void DraftKvBatchGraphCache::set_capacity(size_t cap) {
+    cap_ = cap;
+    if (cap_ == 0) {
+        release_all();
+        return;
+    }
+    while (entries_.size() > cap_) {
+        if (active_entry_ == &entries_.back()) {
+            active_entry_ = nullptr;
+        }
+        draft_kv_batch_free(entries_.back().batch);
+        entries_.pop_back();
+    }
+}
+
+DraftKvBatchGraph * DraftKvBatchGraphCache::acquire_and_compute(
+        const DraftWeights & dw,
+        ggml_backend_t backend,
+        const std::vector<DraftKvState *> & states,
+        int width,
+        int a_step) {
+    if (!backend || states.empty() || cap_ == 0) {
+        return nullptr;
+    }
+    ggml_backend_buffer_type_t buft =
+        ggml_backend_get_default_buffer_type(backend);
+    if (!buft) return nullptr;
+    if (shared_galloc_ && shared_buft_ != buft) {
+        release_all();
+    }
+    if (!shared_galloc_) {
+        shared_galloc_ = ggml_gallocr_new(buft);
+        if (!shared_galloc_) return nullptr;
+        shared_buft_ = buft;
+    }
+
+    for (auto it = entries_.begin(); it != entries_.end(); ++it) {
+        if (draft_kv_batch_reusable(
+                it->batch, dw, backend, states, width, a_step)) {
+            if (it != entries_.begin()) {
+                entries_.splice(entries_.begin(), entries_, it);
+            }
+            Entry & entry = entries_.front();
+            entry.batch.owns_galloc = false;
+            entry.batch.galloc = shared_galloc_;
+            if (&entry != active_entry_) {
+                bool ok = rebind_shared_graph(
+                    shared_galloc_, entry.batch.gf, entry.batch.owned_tensors);
+                while (!ok && entries_.size() > 1) {
+                    if (active_entry_ == &entries_.back()) {
+                        active_entry_ = nullptr;
+                    }
+                    draft_kv_batch_free(entries_.back().batch);
+                    entries_.pop_back();
+                    ok = rebind_shared_graph(
+                        shared_galloc_, entry.batch.gf, entry.batch.owned_tensors);
+                }
+                if (!ok) {
+                    active_entry_ = nullptr;
+                    draft_kv_batch_free(entry.batch);
+                    entries_.pop_front();
+                    return nullptr;
+                }
+                active_entry_ = &entry;
+            }
+            if (ggml_backend_graph_compute(backend, entry.batch.gf) !=
+                GGML_STATUS_SUCCESS) {
+                std::fprintf(stderr,
+                    "[draft-kv-batch] graph compute failed lanes=%d\n",
+                    entry.batch.n_lanes);
+                return nullptr;
+            }
+            return &entry.batch;
+        }
+    }
+
+    while (entries_.size() >= cap_) {
+        if (active_entry_ == &entries_.back()) {
+            active_entry_ = nullptr;
+        }
+        draft_kv_batch_free(entries_.back().batch);
+        entries_.pop_back();
+    }
+
+    entries_.emplace_front();
+    Entry & entry = entries_.front();
+    const int q_len = width > 0 ? width : dw.block_size;
+    entry.batch.owns_galloc = false;
+    entry.batch.galloc = shared_galloc_;
+    bool built = draft_kv_batch_build(
+        entry.batch, dw, backend, states, q_len, a_step);
+    while (!built && entries_.size() > 1) {
+        active_entry_ = nullptr;
+        draft_kv_batch_free(entries_.back().batch);
+        entries_.pop_back();
+        entry.batch.owns_galloc = false;
+        entry.batch.galloc = shared_galloc_;
+        built = draft_kv_batch_build(
+            entry.batch, dw, backend, states, q_len, a_step);
+    }
+    if (!built) {
+        active_entry_ = nullptr;
+        draft_kv_batch_free(entry.batch);
+        entries_.pop_front();
+        return nullptr;
+    }
+
+    active_entry_ = &entry;
+    if (ggml_backend_graph_compute(backend, entry.batch.gf) !=
+        GGML_STATUS_SUCCESS) {
+        std::fprintf(stderr,
+            "[draft-kv-batch] graph compute failed lanes=%d\n",
+            entry.batch.n_lanes);
+        return nullptr;
+    }
+    return &entry.batch;
 }
 
 }  // namespace luce::common
