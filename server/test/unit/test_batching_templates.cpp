@@ -368,6 +368,41 @@ void test_dense_batch_policy() {
     CHECK(DenseSpecBatchPolicy::draft_width(1, 16, 8) == 16);
     CHECK(DenseSpecBatchPolicy::draft_width(2, 16, 8) == 8);
     CHECK(DenseSpecBatchPolicy::draft_width(std::vector<uint8_t>{1, 0, 1}, 16, 8) == 8);
+
+    // Lone-prefill chunk uncapping in plan_dense_step_limits().
+    {
+        // Idle lone prefill uncaps per_sequence to idle_prefill_tokens (4096).
+        const StepPlanLimits lone_idle = plan_dense_step_limits(cfg, /*decode_rows=*/0, false, /*active_prefills=*/1);
+        CHECK(lone_idle.max_prefill_tokens_per_sequence == 4096);
+        CHECK(lone_idle.max_prefill_tokens_total == 4096);
+        // Two idle prefills remain at idle_prefill_chunk (2048).
+        const StepPlanLimits two_idle = plan_dense_step_limits(cfg, /*decode_rows=*/0, false, /*active_prefills=*/2);
+        CHECK(two_idle.max_prefill_tokens_per_sequence == 2048);
+        CHECK(two_idle.max_prefill_tokens_total == 4096);
+        // Mixed lone long prefill scales up to min(total_cap, idle_prefill_chunk).
+        const StepPlanLimits lone_mixed_long = plan_dense_step_limits(cfg, /*decode_rows=*/2, true, /*active_prefills=*/1);
+        CHECK(lone_mixed_long.max_prefill_tokens_per_sequence == 2048);
+        CHECK(lone_mixed_long.max_prefill_tokens_total == 4096);
+    }
+
+    // normalize_dense_step_limits() scaling for C=10 and non-default overrides.
+    {
+        DenseStepLimitsConfig norm_cfg;
+        normalize_dense_step_limits(norm_cfg, /*slot_count=*/10);
+        CHECK(norm_cfg.max_prefills == 10);
+        CHECK(norm_cfg.mixed_prefill_chunk == 1024);
+        CHECK(norm_cfg.mixed_prefill_time_share == 0.75);
+        // Custom explicit max_prefills override is preserved.
+        DenseStepLimitsConfig custom;
+        custom.max_prefills = 4;
+        normalize_dense_step_limits(custom, /*slot_count=*/10);
+        CHECK(custom.max_prefills == 4);
+        // Small slot_count=1 does not upscale max_prefills.
+        DenseStepLimitsConfig solo;
+        normalize_dense_step_limits(solo, /*slot_count=*/1);
+        CHECK(solo.max_prefills == 8);
+        CHECK(solo.mixed_prefill_chunk == 512);
+    }
 }
 
 void test_validate_step_result_scratch_and_stack_parity() {

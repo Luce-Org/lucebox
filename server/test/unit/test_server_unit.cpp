@@ -23555,4 +23555,325 @@ TEST_CASE(ServerUnitFixture, test_non_streaming_disconnect_cancels_but_half_clos
     unlink(path.c_str());
 }
 #endif
+
+TEST_CASE(ServerUnitFixture, test_prefix_cache_structural_index_parity) {
+    // Verify select_inline_evict_victim() with colliding lengths, shared ancestors,
+    // protected, skip, and held masks.
+    {
+        std::vector<std::vector<int32_t>> ids = {
+            {1, 10},                // 0: ancestor of 1, 2
+            {1, 10, 20},            // 1: ancestor of 2 (edit backup)
+            {1, 10, 20, 30},        // 2: leaf (len=4)
+            {2, 10, 20, 30},        // 3: same len=4 leaf, distinct root
+            {3, 10, 20, 30},        // 4: same len=4 leaf, distinct root
+            {4, 10},                // 5: same len=2 leaf, distinct root
+        };
+        std::vector<const std::vector<int32_t> *> ptrs;
+        for (const auto & v : ids) ptrs.push_back(&v);
+        std::vector<bool> prot = {true, false, false, false, false, false};
+        std::vector<bool> held = {false, false, false, true, false, false};
+        // Backup 1 is behind leaf 2; skipping leaf 2 spares backup 1 and evicts leaf 4 (3 is held).
+        TEST_ASSERT(select_inline_evict_victim(ptrs, &prot, /*skip_index=*/-1, &held) == 1);
+        TEST_ASSERT(select_inline_evict_victim(ptrs, &prot, /*skip_index=*/2, &held) == 4);
+    }
+
+    const std::string path = write_deepseek_marker_tokenizer_fixture();
+    Tokenizer tokenizer;
+    TEST_ASSERT(tokenizer.load_from_gguf(path.c_str()));
+
+    PrefixCache cache(16, tokenizer);
+    std::vector<std::vector<int32_t>> stored;
+    std::vector<int> slots;
+
+    // Populate 14 entries across 4 conversation trees with varying depths and shared prefixes.
+    const std::vector<int32_t> sys_a = {1, 100, 101, 102, 3};
+    const std::vector<int32_t> sys_b = {1, 200, 201, 202, 3};
+    for (int t = 0; t < 4; ++t) {
+        std::vector<int32_t> conv = sys_a;
+        for (int k = 0; k <= t; ++k) {
+            conv.push_back(1000 + k);
+            conv.push_back(4);
+        }
+        stored.push_back(conv);
+        slots.push_back(t);
+        cache.confirm_inline_snap(t, static_cast<int>(conv.size()), conv, t == 0, 100);
+    }
+    for (int t = 0; t < 4; ++t) {
+        std::vector<int32_t> conv = sys_b;
+        for (int k = 0; k <= t; ++k) {
+            conv.push_back(2000 + k);
+            conv.push_back(4);
+        }
+        stored.push_back(conv);
+        slots.push_back(4 + t);
+        cache.confirm_inline_snap(4 + t, static_cast<int>(conv.size()), conv, false, 100);
+    }
+    // Same-length distinct prefixes (colliding lengths in structural bucket).
+    for (int j = 0; j < 6; ++j) {
+        std::vector<int32_t> flat = {1, 3000 + j, 3001 + j, 3002 + j, 4};
+        stored.push_back(flat);
+        slots.push_back(8 + j);
+        cache.confirm_inline_snap(8 + j, static_cast<int>(flat.size()), flat, false, 100);
+    }
+
+    // Check lookup_candidate() & fast_cached_prefix_len() against exact brute-force longest prefix.
+    // Note: lookup_candidate's `precomputed_boundaries` is an optional hint only and does not
+    // filter candidate matches; lookup_candidate returns the longest matching cached prefix <= max_prefix_tokens.
+    auto check_query = [&](const std::vector<int32_t> & query,
+                           const std::vector<int> & bounds,
+                           int max_prefix_tokens = -1) {
+        const int cap = max_prefix_tokens >= 0
+            ? max_prefix_tokens
+            : static_cast<int>(query.size());
+        int best_slot = -1;
+        int best_len = 0;
+        for (size_t i = 0; i < stored.size(); ++i) {
+            const auto & e = stored[i];
+            if (e.size() > query.size()) continue;
+            if (static_cast<int>(e.size()) > cap) continue;
+            if (!std::equal(e.begin(), e.end(), query.begin())) continue;
+            const int len = static_cast<int>(e.size());
+            if (len > best_len) {
+                best_len = len;
+                best_slot = slots[i];
+            }
+        }
+        const auto got = cache.lookup_candidate(
+            query, cap,
+            bounds.empty() ? nullptr : &bounds);
+        TEST_ASSERT(got.second == best_len);
+        if (best_len > 0) TEST_ASSERT(got.first == best_slot);
+
+        // fast_cached_prefix_len requires strict prefix (< query.size()).
+        int best_strict = 0;
+        for (size_t i = 0; i < stored.size(); ++i) {
+            const auto & e = stored[i];
+            if (e.size() < query.size() &&
+                std::equal(e.begin(), e.end(), query.begin())) {
+                best_strict = std::max(best_strict, static_cast<int>(e.size()));
+            }
+        }
+        TEST_ASSERT(cache.fast_cached_prefix_len(query) == best_strict);
+    };
+
+    // Exact boundary hits, capped max_prefix_tokens probes, and misses.
+    {
+        auto q1 = stored[3];
+        q1.push_back(999);
+        check_query(q1, {static_cast<int>(stored[1].size()),
+                         static_cast<int>(stored[3].size())});
+        // max_prefix_tokens caps the candidate down to an earlier turn boundary.
+        check_query(q1, {}, static_cast<int>(stored[1].size()));
+        // Unmatched prompt.
+        check_query({1, 99999, 4}, {3});
+        // Same-length colliding bucket lookups.
+        for (int j = 0; j < 6; ++j) {
+            auto qf = stored[8 + (size_t)j];
+            qf.push_back(42);
+            check_query(qf, {static_cast<int>(stored[8 + (size_t)j].size())});
+        }
+    }
+
+    // Reserve + evict when cache is full (16 slots) and verify victim is always valid.
+    for (int j = 0; j < 2; ++j) {
+        std::vector<int32_t> extra = {1, 4000 + j, 4001, 4002, 4};
+        cache.confirm_inline_snap(14 + j, static_cast<int>(extra.size()), extra, false, 100);
+    }
+    {
+        std::vector<int32_t> new_turn = {1, 5000, 3, 5001, 4};
+        auto res = cache.reserve_inline_snap(
+            new_turn, /*restored_prefix_len=*/0, /*prefer_tools_boundary=*/false,
+            /*forced_cut=*/3);
+        TEST_ASSERT(res.active());
+        // Slot 0 was protected; eviction must not pick slot 0.
+        TEST_ASSERT(res.slot() != 0);
+        res.cancel();
+    }
+
+    unlink(path.c_str());
+}
+
+TEST_CASE(ServerUnitFixture, test_scheduler_ready_waiter_wave_coalescing) {
+    const std::string path = write_deepseek_marker_tokenizer_fixture();
+    Tokenizer tokenizer;
+    TEST_ASSERT(tokenizer.load_from_gguf(path.c_str()));
+
+    struct CoalesceEngine final : BatchEngine {
+        DiskPayloadBackend & backend;
+        std::mutex mu;
+        std::condition_variable cv;
+        bool hold_leader_first_chunk = true;
+        int prefill_steps = 0;
+        int max_waiter_batch = 0;
+        struct Slot {
+            bool active = false;
+            int remaining = 0;
+            PrefixCaptureTicket capture;
+        };
+        std::array<Slot, 10> slots{};
+
+        explicit CoalesceEngine(DiskPayloadBackend & b) : backend(b) {}
+        int slot_count() const override { return 10; }
+        int max_context() const override { return 64; }
+        bool supports_prefix_store() const override { return true; }
+        bool prefix_store_in_backend_snapshots() const override { return true; }
+        size_t estimate_prefix_store_bytes(int) const override { return 128; }
+        bool token_is_eos(int32_t token) const override { return token == 2; }
+        StepPlanLimits step_plan_limits(int) const override { return {10, 8, 80, 4}; }
+
+        AdmitResult admit(uint64_t id, const std::vector<int32_t> & p, const SamplerCfg & s) override {
+            return admit_with_prefix(id, p, s, {});
+        }
+        AdmitResult admit_with_prefix(uint64_t, const std::vector<int32_t> & prompt,
+                                      const SamplerCfg &, const PrefixStorePlan & plan) override {
+            std::lock_guard<std::mutex> lk(mu);
+            int chosen = -1;
+            for (int i = 0; i < 10; ++i) {
+                if (!slots[(size_t)i].active) { chosen = i; break; }
+            }
+            if (prompt.empty() || chosen < 0) return {AdmitResult::Status::busy, -1, {}};
+            slots[(size_t)chosen] = Slot{true, static_cast<int>(prompt.size()), {}};
+            AdmitResult r;
+            r.status = AdmitResult::Status::admitted;
+            r.slot = chosen;
+            if (plan.restore.valid()) {
+                r.prefix_store.restore_attempted = true;
+                const int idx = static_cast<int>(plan.restore.id) - 1;
+                if (backend.snapshot_cur_pos(idx) == plan.restore.tokens) {
+                    r.prefix_store.restored = plan.restore;
+                    slots[(size_t)chosen].remaining = std::max(
+                        1, static_cast<int>(prompt.size()) - plan.restore.tokens);
+                } else {
+                    r.prefix_store.invalidated = plan.restore;
+                }
+            }
+            if (!r.prefix_store.invalidated.valid() && plan.capture.valid()) {
+                slots[(size_t)chosen].capture = plan.capture;
+                r.prefix_store.capture = plan.capture;
+            }
+            cv.notify_all();
+            return r;
+        }
+        StepResult step(const StepPlan & plan) override {
+            std::unique_lock<std::mutex> lk(mu);
+            StepResult res;
+            for (const auto & d : plan.decode) res.decode.push_back({d.slot, 2, false, {}});
+            if (plan.prefills.size() > 1) {
+                max_waiter_batch = std::max(max_waiter_batch, static_cast<int>(plan.prefills.size()));
+            }
+            for (const auto & sl : plan.prefills) {
+                Slot & s = slots[(size_t)sl.slot];
+                ++prefill_steps;
+                if (sl.slot == 0 && hold_leader_first_chunk) {
+                    cv.notify_all();
+                    cv.wait_for(lk, std::chrono::seconds(5), [&] { return !hold_leader_first_chunk; });
+                }
+                s.remaining -= std::min(s.remaining, sl.max_tokens);
+                PrefillOutput out;
+                out.slot = sl.slot;
+                if (s.remaining <= 0) {
+                    out.status = PrefillOutput::Status::completed;
+                    out.token = 2;
+                    if (s.capture.valid()) {
+                        const int idx = static_cast<int>(s.capture.checkpoint.id) - 1;
+                        backend.slots[idx] = DiskPayloadBackend::make(s.capture.checkpoint.tokens);
+                        out.prefix_store.status = PrefixStoreEvent::Status::saved;
+                        out.prefix_store.ticket = s.capture;
+                        out.prefix_store.bytes = 128;
+                        s.capture = {};
+                    }
+                } else {
+                    out.status = PrefillOutput::Status::advanced;
+                }
+                res.prefills.push_back(std::move(out));
+            }
+            cv.notify_all();
+            return res;
+        }
+        void retire(int slot) override {
+            std::lock_guard<std::mutex> lk(mu);
+            slots[(size_t)slot] = Slot{};
+            cv.notify_all();
+        }
+        void discard_prefix_store(PrefixStoreRef cp) override {
+            backend.drop(static_cast<int>(cp.id) - 1);
+        }
+    };
+    struct CoalesceBackend final : DiskPayloadBackend {
+        CoalesceEngine engine{*this};
+        BatchEngine * batch_engine() override { return &engine; }
+    };
+
+    auto backend_owner = std::make_unique<CoalesceBackend>();
+    CoalesceBackend & backend = *backend_owner;
+    LuceEngine engine(std::move(backend_owner));
+    ServerConfig config;
+    config.arch = "qwen35";
+    config.max_ctx = 64;
+    config.prefix_cache_cap = 16;
+    config.concurrent_prefix_cache = true;
+    config.concurrent_prefix_cache_max_bytes = 8192;
+    config.admission_coalesce_ms = 0;
+    config.shared_prefix_wait_min_tokens = 2;
+    HttpServer server(engine, tokenizer, config);
+
+    auto make_job = [&](std::vector<int32_t> prompt, const char * id, int (&fds)[2]) {
+        TEST_ASSERT(socketpair(AF_UNIX, SOCK_STREAM, 0, fds) == 0);
+        auto job = std::make_unique<ServerJob>();
+        job->fd = fds[0];
+        job->req.format = ApiFormat::OPENAI_CHAT;
+        job->req.prompt_tokens = std::move(prompt);
+        job->req.max_output = 1;
+        job->req.stream = false;
+        job->req.model = "scheduler-test";
+        job->req.response_id = id;
+        return job;
+    };
+
+    int fds[10][2];
+    for (auto & pair : fds) { pair[0] = -1; pair[1] = -1; }
+    std::vector<std::unique_ptr<ServerJob>> jobs;
+    jobs.push_back(make_job({1, 100, 3, 201, 202, 203, 204, 4}, "leader", fds[0]));
+    for (int i = 1; i <= 9; ++i) {
+        jobs.push_back(make_job({1, 100, 3, 300 + i, 4}, "waiter", fds[i]));
+    }
+
+    struct SchedGuard {
+        HttpServer & srv;
+        std::thread & t;
+        ~SchedGuard() {
+            SchedulerTestHarness::stop(srv);
+            if (t.joinable()) t.join();
+        }
+    };
+    std::thread sched([&] { SchedulerTestHarness::run(server, backend.engine); });
+    SchedGuard guard{server, sched};
+
+    SchedulerTestHarness::enqueue(server, jobs[0].get());
+    {
+        std::unique_lock<std::mutex> lk(backend.engine.mu);
+        TEST_ASSERT(backend.engine.cv.wait_for(lk, std::chrono::seconds(5),
+            [&] { return backend.engine.prefill_steps >= 1; }));
+    }
+    for (int i = 1; i <= 9; ++i) {
+        SchedulerTestHarness::enqueue(server, jobs[(size_t)i].get());
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(30));
+    {
+        std::lock_guard<std::mutex> lk(backend.engine.mu);
+        backend.engine.hold_leader_first_chunk = false;
+        backend.engine.cv.notify_all();
+    }
+    for (auto & j : jobs) {
+        std::unique_lock<std::mutex> lk(j->mu);
+        TEST_ASSERT(j->cv.wait_for(lk, std::chrono::seconds(5), [&] { return j->done; }));
+    }
+    SchedulerTestHarness::stop(server);
+    sched.join();
+    for (auto & pair : fds) { close(pair[0]); close(pair[1]); }
+    unlink(path.c_str());
+
+    // All 9 ReadyWaiters must drain into a single 9-lane prefill wave together!
+    TEST_ASSERT(backend.engine.max_waiter_batch == 9);
+}
 #endif  // !defined(_WIN32)
