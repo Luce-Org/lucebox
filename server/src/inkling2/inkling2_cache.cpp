@@ -61,6 +61,25 @@ static void free_dspark_workspace(Inkling2DSparkWorkspace & ws, ggml_backend_t t
     ws.rb_built = false;
 }
 
+static void free_tree_slot_graphs(Inkling2TreeCache & tc, ggml_backend_t target_backend) {
+    for (auto & kv : tc.draft_graphs) {
+        auto & g = kv.second;
+        if (g.alloc) { ggml_gallocr_free(g.alloc); g.alloc = nullptr; }
+        if (g.ctx)   { retire_cuda_graph_arena(target_backend, g.ctx, nullptr, 0); ggml_free(g.ctx); g.ctx = nullptr; }
+    }
+    tc.draft_graphs.clear();
+    if (tc.commit_graph.alloc) { ggml_gallocr_free(tc.commit_graph.alloc); tc.commit_graph.alloc = nullptr; }
+    if (tc.commit_graph.ctx)   { retire_cuda_graph_arena(target_backend, tc.commit_graph.ctx, nullptr, 0); ggml_free(tc.commit_graph.ctx); tc.commit_graph.ctx = nullptr; }
+    tc.commit_graph.gf = nullptr;
+    tc.commit_graph.built = false;
+    for (auto & g : tc.prefix_store_graphs) {
+        if (g.alloc) { ggml_gallocr_free(g.alloc); g.alloc = nullptr; }
+        if (g.ctx)   { retire_cuda_graph_arena(target_backend, g.ctx, nullptr, 0); ggml_free(g.ctx); g.ctx = nullptr; }
+        g.gf = nullptr;
+        g.built = false;
+    }
+}
+
 static void free_tree_cache(Inkling2TreeCache & tc,
                             ggml_backend_t target_backend,
                             ggml_backend_t expert_backend) {
@@ -84,22 +103,7 @@ static void free_tree_cache(Inkling2TreeCache & tc,
         }
     }
     tc.phase_graphs.clear();
-    for (auto & kv : tc.draft_graphs) {
-        auto & g = kv.second;
-        if (g.alloc) { ggml_gallocr_free(g.alloc); g.alloc = nullptr; }
-        if (g.ctx)   { retire_cuda_graph_arena(target_backend, g.ctx, nullptr, 0); ggml_free(g.ctx); g.ctx = nullptr; }
-    }
-    tc.draft_graphs.clear();
-    if (tc.commit_graph.alloc) { ggml_gallocr_free(tc.commit_graph.alloc); tc.commit_graph.alloc = nullptr; }
-    if (tc.commit_graph.ctx)   { retire_cuda_graph_arena(target_backend, tc.commit_graph.ctx, nullptr, 0); ggml_free(tc.commit_graph.ctx); tc.commit_graph.ctx = nullptr; }
-    tc.commit_graph.gf = nullptr;
-    tc.commit_graph.built = false;
-    for (auto & g : tc.prefix_store_graphs) {
-        if (g.alloc) { ggml_gallocr_free(g.alloc); g.alloc = nullptr; }
-        if (g.ctx)   { retire_cuda_graph_arena(target_backend, g.ctx, nullptr, 0); ggml_free(g.ctx); g.ctx = nullptr; }
-        g.gf = nullptr;
-        g.built = false;
-    }
+    free_tree_slot_graphs(tc, target_backend);
     if (tc.alias_ctx) { ggml_free(tc.alias_ctx); tc.alias_ctx = nullptr; }
     tc.planes.clear();
     tc.prefix_k.clear();
@@ -756,6 +760,11 @@ void reset_inkling2_cache(Inkling2Cache & cache) {
     cache.dspark_ctx_pos = 0;
     cache.tree.prefix_len = 0;
     cache.tree.draft_pref_start = 0;
+    if (cache.tree.is_slot_view) {
+        // Release per-slot cached draft/commit/prefix-store graph allocators when a slot
+        // is retired or reused so idle slots do not pin ~100 MiB/slot on hip:0.
+        free_tree_slot_graphs(cache.tree, cache.target_backend);
+    }
     if (cache.kvflash) cache.kvflash->reset();
     if (!cache.buf && !cache.tree.is_slot_view) return;
 

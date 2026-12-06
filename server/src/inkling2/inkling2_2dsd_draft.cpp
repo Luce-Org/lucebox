@@ -262,6 +262,19 @@ bool inkling2_2dsd_draft_batch(
     const int64_t kv_span = std::min<int64_t>(tc.draft_cap, ((kv_used + 255) / 256) * 256);
 
     const auto key = std::make_tuple(L_b, S_b, kv_span);
+    // Evict stale kv_span graphs for the same (L_b, S_b) so growing sequences do not
+    // accumulate redundant base_logits [vocab, 7, L_b] gallocr buffers per slot.
+    if (tc.draft_graphs.find(key) == tc.draft_graphs.end()) {
+        for (auto it = tc.draft_graphs.begin(); it != tc.draft_graphs.end(); ) {
+            if (std::get<0>(it->first) == L_b && std::get<1>(it->first) == S_b) {
+                if (it->second.alloc) { ggml_gallocr_free(it->second.alloc); it->second.alloc = nullptr; }
+                if (it->second.ctx)   { ggml_free(it->second.ctx); it->second.ctx = nullptr; }
+                it = tc.draft_graphs.erase(it);
+            } else {
+                ++it;
+            }
+        }
+    }
     auto & g = tc.draft_graphs[key];
 
     if (!g.built) {

@@ -891,6 +891,9 @@ bool Inkling2KvFlash::score_sealed_chunks(
                     std::fprintf(stderr, "[inkling2-kvflash] fused gpu scorer fallback to CPU: %s\n", why.c_str());
                 }
             }
+            // Release transient scorer GPU buffers immediately so multi-slot concurrency
+            // does not pin O(N_slots * sealed_chunks) VRAM on the target GPU.
+            reset_scorer_();
         }
     }
 #endif
