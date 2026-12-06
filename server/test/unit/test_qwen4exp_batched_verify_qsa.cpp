@@ -217,7 +217,7 @@ std::vector<float> verify_rows(ggml_backend_t be, const Qwen4ExpWeights & w, Qwe
     }
     Graph g(be);
     Qwen4ExpBatchedDecodeWorkspace ws;
-    build_slot_qsa(g.ctx, spans, R, ws);
+    build_slot_qsa(g.ctx, caches, spans, R, ws);
     std::vector<Qwen4ExpDecodeWorkspace> copies;
     if (copied && ws.qsa_params) {
         copies = slot_qsa_views(g.ctx, spans, R, ggml_cont(g.ctx, ws.qsa_params), ggml_cont(g.ctx, ws.qsa_visibility),
