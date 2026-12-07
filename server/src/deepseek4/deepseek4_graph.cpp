@@ -32,7 +32,7 @@
 #include "../common/moe_hybrid_types.h"
 #include "../common/moe_overlap.h"
 #include "../common/pinned_stage.h"
-#include "../common/concurrency/pinned_readback.h"
+#include "../common/batching/pinned_readback.h"
 #include "../common/host_stream_flag.h"
 
 #include "ggml.h"

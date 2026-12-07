@@ -20,7 +20,7 @@ namespace {
 static_assert(!std::is_copy_constructible_v<LuceEngine>);
 static_assert(!std::is_move_constructible_v<LuceEngine>);
 
-class FakeSeqEngine final : public SeqEngine {
+class FakeBatchEngine final : public BatchEngine {
 public:
     int slot_count() const override { return 1; }
     int max_context() const override { return 1024; }
@@ -54,8 +54,8 @@ public:
                                  const DaemonIO &) override {
         return {};
     }
-    SeqEngine * seq_engine() override {
-        return concurrent_ ? &seq_engine_ : nullptr;
+    BatchEngine * batch_engine() override {
+        return concurrent_ ? &batch_engine_ : nullptr;
     }
     bool snapshot_save(int) override { return true; }
     void snapshot_free(int) override {}
@@ -77,7 +77,7 @@ private:
     bool concurrent_;
     std::atomic<bool> * destroyed_;
     std::atomic<int> * shutdown_calls_;
-    FakeSeqEngine seq_engine_;
+    FakeBatchEngine batch_engine_;
 };
 
 struct ServingProbe {
@@ -90,7 +90,7 @@ struct ServingProbe {
     LuceEngine::ServingLoops loops() {
         LuceEngine::ServingLoops result;
         result.serial = [this] { run(false); };
-        result.concurrent = [this](SeqEngine &) { run(true); };
+        result.concurrent = [this](BatchEngine &) { run(true); };
         result.request_stop = [this] {
             std::lock_guard<std::mutex> lock(mutex);
             stopped = true;
@@ -173,7 +173,7 @@ struct LuceEngineFixture : CommonFixture {
         LuceEngine engine(std::make_unique<FakeBackend>(false));
         LuceEngine::ServingLoops loops;
         loops.serial = [&] { finished.set_value_at_thread_exit(); };
-        loops.concurrent = [](SeqEngine &) {};
+        loops.concurrent = [](BatchEngine &) {};
         loops.request_stop = [&] { ++stops; };
         REQUIRE(engine.start_serving(loops, false));
         REQUIRE(completion.wait_for(std::chrono::seconds(1)) ==

@@ -191,7 +191,7 @@ switches are documented in [PFlash configuration](PFLASH_CONFIGURATION.md).
 - `LUCE_QWEN35_MASK_FULL_WIDTH` - qwen35/prefill_helpers.h
 - `LUCE_ADAPTIVE_K_DENSE` - mmid_adaptive_k.h
 - `LUCE_ADAPTIVE_K_TAU` - mmid_adaptive_k.h
-- `LUCE_ADAPTIVE_SPEC_WIDTH` - adaptive_spec_width.h, qwen35_seq_engine.cpp
+- `LUCE_ADAPTIVE_SPEC_WIDTH` - adaptive_spec_width.h, qwen35_batch_engine.cpp
 - `LUCE_ADAPTIVE_WIDTH_MIN` - adaptive_verify_width.h
 - `LUCE_ADAPTIVE_WIDTH_THETA` - adaptive_verify_width.h
 - `LUCE_ARGS` - scripts/entrypoint.sh (extra `luce_server` flags, split on whitespace)
@@ -430,7 +430,7 @@ switches are documented in [PFlash configuration](PFLASH_CONFIGURATION.md).
 - `LUCE_QWEN35_SPEC_STEP_RATIO` - qwen35_backend.cpp (adaptive policy spec/plain step-time ratio override)
 - `LUCE_ROCMFP3_WIDE_TWO_PASS` - rocmfp3_mix.cu
 - `LUCE_ROCMFP3_ROW3` - rocmfp3_mix.cu (KILL SWITCH: =0 restores two-row tiles on gfx1151)
-- `LUCE_SAMPLED_VERIFY` - sampled_verify.h, laguna_backend.cpp, qwen35_backend.cpp, qwen35_seq_engine.cpp (KILL SWITCH: =0 sends sampled qwen35 requests back to AR decode; =1 opts Laguna in)
+- `LUCE_SAMPLED_VERIFY` - sampled_verify.h, laguna_backend.cpp, qwen35_backend.cpp, qwen35_batch_engine.cpp (KILL SWITCH: =0 sends sampled qwen35 requests back to AR decode; =1 opts Laguna in)
 - `LUCE_SHARE_DIR` - http_server.cpp
 - `LUCE_SINGLE_CHAIN_CHECKPOINT_F32` - chain_rollback_policy.h
 - `LUCE_SINGLE_CHAIN_ROLLBACK_DIAG` - chain_rollback_policy.h

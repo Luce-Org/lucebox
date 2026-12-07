@@ -22,7 +22,7 @@
 #include "deepseek4_image_prompt.h"
 #include "deepseek4_image_assembly.h"
 #include "deepseek4_image_admission.h"
-#include "deepseek4_seq_engine.h"
+#include "deepseek4_batch_engine.h"
 
 #include "ggml.h"
 #include "ggml-backend.h"
@@ -143,7 +143,7 @@ public:
     void free_drafter() override;
 
     void shutdown() override;
-    SeqEngine * seq_engine() override { return seq_engine_.get(); }
+    BatchEngine * batch_engine() override { return batch_engine_.get(); }
 
     const MoeHybridRoutingStats * get_routing_stats() const override {
         return routing_stats_.get();
@@ -184,7 +184,7 @@ private:
     DeepSeek4Weights       w_;
     DeepSeek4Cache         cache_;
     DeepSeek4PagedCache    paged_cache_;
-    std::unique_ptr<DeepSeek4SeqEngine> seq_engine_;
+    std::unique_ptr<DeepSeek4BatchEngine> batch_engine_;
     bool                   parked_       = false;
     bool                   image_capable_ = false;
     bool                   cache_has_images_ = false;
@@ -501,7 +501,7 @@ private:
     MoeExpertComputeRuntime            expert_runtime_;
     std::shared_ptr<MoeHybridRoutingStats> routing_stats_;
     std::string                       routing_stats_out_path_;
-    friend class DeepSeek4SeqEngine;
+    friend class DeepSeek4BatchEngine;
 };
 
 }  // namespace luce::common
