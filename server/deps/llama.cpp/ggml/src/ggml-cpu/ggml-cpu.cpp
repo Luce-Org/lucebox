@@ -491,6 +491,7 @@ static bool ggml_backend_cpu_device_supports_op(ggml_backend_dev_t dev, const st
             return ggml_get_op_params_i32(op, 2) != 1 &&
                    ggml_get_op_params_i32(op, 10) == 0 &&
                    ggml_get_op_params_i32(op, 11) == 0 &&
+                   ggml_get_op_params_i32(op, 12) == 0 &&
                    op->src[6] == nullptr && op->src[7] == nullptr &&
                    op->src[9] == nullptr;
         case GGML_OP_OUT_PROD:

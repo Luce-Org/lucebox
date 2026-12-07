@@ -217,7 +217,7 @@ std::vector<float> verify_rows(ggml_backend_t be, const Qwen4ExpWeights & w, Qwe
     }
     Graph g(be);
     Qwen4ExpBatchedDecodeWorkspace ws;
-    build_slot_qsa(g.ctx, spans, R, ws);
+    build_slot_qsa(g.ctx, caches, spans, R, ws);
     std::vector<Qwen4ExpDecodeWorkspace> copies;
     if (copied && ws.qsa_params) {
         copies = slot_qsa_views(g.ctx, spans, R, ggml_cont(g.ctx, ws.qsa_params), ggml_cont(g.ctx, ws.qsa_visibility),
@@ -266,7 +266,10 @@ std::vector<float> verify_rows(ggml_backend_t be, const Qwen4ExpWeights & w, Qwe
         ggml_backend_tensor_set(mask, m.data(), 0, ggml_nbytes(mask));
     }
     Qwen4ExpStableInputs qsa_inputs;
-    upload_slot_qsa(be, false, caches, pos0, spans, R, ws, qsa_inputs);
+    qsa_inputs.backend = be;
+    qsa_inputs.split = false;
+    upload_slot_qsa(caches, pos0, spans, R, ws, qsa_inputs);
+    qsa_inputs.finish();
     {
         const ScopedCudaGraphOverrides invariant(false, 0, false, 0, /*mmvq_batch_invariant=*/true);
         CHECK(ggml_backend_graph_compute(be, g.gf) == GGML_STATUS_SUCCESS);
@@ -322,6 +325,361 @@ bool run(ggml_backend_t be, const Qwen4ExpWeights & w, const Case & cs, bool cop
     return ok;
 }
 
+// Regression test for build_batched_decode_nodes -> build_linear_attn_slots with stacked Qwen4ExpSlotStates
+// (G.ids != nullptr) and fused p.ab (ssm_alpha_beta + ssm_gate_ba) across n >= 2 slots: p.ab yields strided
+// 2D alpha/beta views that must be made contiguous before ggml_reshape_4d in build_linear_attn_slots.
+bool test_batched_slot_states_ab(ggml_backend_t be, std::mt19937 & rng) {
+    Qwen4ExpWeights w;
+    w.gfx1151 = ggml_backend_cuda_qwen4exp_supported(be);
+    w.n_layer = 2;
+    w.n_embd = 64;
+    w.n_hc = 4;
+    w.n_vocab = 64;
+    w.ssm_d_state = 128;
+    w.ssm_n_group = 1;
+    w.ssm_d_inner = 512;
+    w.linear_value_heads = 4;
+    w.ssm_d_conv = 4;
+    w.n_expert = 2;
+    w.n_expert_used = 1;
+    w.n_ff_exp = 32;
+    w.compress_ratios = {0, 4};
+    constexpr int64_t hc_lr = 16, n_ff_shexp = 32;
+    w.layers.resize(2);
+    Qwen4ExpLayer & L = w.layers[0];
+    L.is_full_attention = false;
+
+    const int64_t H = w.n_embd, hc_dim = w.n_hc * H, conv_ch = 2 * w.ssm_n_group * w.ssm_d_state + w.ssm_d_inner;
+    const int64_t D = w.n_embd_head_k, idim = w.indexer_head_size;
+    ggml_context * ctx = ggml_init({64 * ggml_tensor_overhead(), nullptr, true});
+    auto t2 = [&](int64_t a, int64_t b, ggml_type tp = GGML_TYPE_F32) { return ggml_new_tensor_2d(ctx, tp, a, b); };
+    auto t3 = [&](int64_t a, int64_t b, int64_t c, ggml_type tp = GGML_TYPE_F32) {
+        return ggml_new_tensor_3d(ctx, tp, a, b, c);
+    };
+    auto t1 = [&](int64_t a) { return ggml_new_tensor_1d(ctx, GGML_TYPE_F32, a); };
+
+    w.output = t2(H, w.n_vocab);
+    w.output_hc_norm = t1(hc_dim);
+    w.output_hc_down = t2(hc_dim, hc_lr);
+    w.output_hc_up = t2(hc_lr, hc_dim);
+
+    L.hc_attn_norm = t1(hc_dim);
+    L.hc_attn_down = t2(hc_dim, hc_lr);
+    L.hc_attn_up = t2(hc_lr, hc_dim);
+    L.hc_attn_inject = t2(hc_dim, w.n_hc);
+    L.hc_ffn_norm = t1(hc_dim);
+    L.hc_ffn_down = t2(hc_dim, hc_lr);
+    L.hc_ffn_up = t2(hc_lr, hc_dim);
+    L.hc_ffn_inject = t2(hc_dim, w.n_hc);
+
+    L.attn_qkv = t2(H, conv_ch);
+    L.attn_gate = t2(H, w.ssm_d_inner);
+    L.ssm_alpha_beta = t2(H, 2 * w.linear_value_heads);
+    L.ssm_gate_ba = t1(2 * w.linear_value_heads);
+    L.ssm_alpha = t2(H, w.linear_value_heads);
+    L.ssm_beta = t2(H, w.linear_value_heads);
+    L.ssm_dt_bias = t1(w.linear_value_heads);
+    L.ssm_a = t1(w.linear_value_heads);
+    L.ssm_conv1d = t2(w.ssm_d_conv, conv_ch);
+    L.ssm_norm = t1(w.ssm_d_state);
+    L.ssm_out = t2(w.ssm_d_inner, H);
+
+    L.ffn_gate_inp = t2(H, w.n_expert);
+    L.ffn_gate_inp_shexp = t2(H, 1);
+    L.ffn_gate_exps = t3(H, w.n_ff_exp, w.n_expert);
+    L.ffn_up_exps = t3(H, w.n_ff_exp, w.n_expert);
+    L.ffn_down_exps = t3(w.n_ff_exp, H, w.n_expert);
+    L.ffn_gate_shexp = t2(H, n_ff_shexp);
+    L.ffn_up_shexp = t2(H, n_ff_shexp);
+    L.ffn_down_shexp = t2(n_ff_shexp, H);
+
+    Qwen4ExpLayer & F = w.layers[1];
+    F = L;
+    F.is_full_attention = true;
+    F.wq = t2(H, 2 * D * w.n_head);
+    F.wk = t2(H, D * w.n_head_kv);
+    F.wv = t2(H, D * w.n_head_kv);
+    F.wo = t2(D * w.n_head, H);
+    F.q_norm = t1(D);
+    F.k_norm = t1(D);
+    F.indexer_q_proj = t2(H, idim * w.indexer_n_head);
+    F.indexer_k_proj = t2(H, idim);
+    F.indexer_q_norm = t1(idim);
+    F.indexer_k_norm = t1(idim);
+
+    ggml_backend_buffer_t buf = ggml_backend_alloc_ctx_tensors(ctx, be);
+    CHECK(buf);
+    for (ggml_tensor * t = ggml_get_first_tensor(ctx); t; t = ggml_get_next_tensor(ctx, t)) {
+        fill(t, rng, 0.05f, 0.1f);
+    }
+
+    Qwen4ExpSlotStates slot_states;
+    CHECK(create_qwen4exp_slot_states(be, w, 10, slot_states));
+    Qwen4ExpCache cache;
+    CHECK(create_qwen4exp_cache(be, w, 128, cache, false, 1, &slot_states, 0));
+
+    bool ok = true;
+    for (int n_slots : {2, 4, 10}) {
+        const Qwen4ExpGraphMemory mem = qwen4exp_batched_graph_memory(be, w, cache, n_slots, 0, false);
+        CHECK(mem.graph != SIZE_MAX);
+        std::printf("batched-slot-states-ab n_slots=%d graph=%zu OK\n", n_slots, mem.graph);
+    }
+    if (ggml_backend_cuda_get_device_count() > 1) {
+        if (ggml_backend_t expert_be = ggml_backend_cuda_init(1)) {
+            ggml_context * expert_ctx = ggml_init({8 * ggml_tensor_overhead(), nullptr, true});
+            auto et3 = [&](int64_t a, int64_t b, int64_t c) {
+                return ggml_new_tensor_3d(expert_ctx, GGML_TYPE_F32, a, b, c);
+            };
+            L.ffn_gate_exps = et3(H, w.n_ff_exp, w.n_expert);
+            L.ffn_up_exps = et3(H, w.n_ff_exp, w.n_expert);
+            L.ffn_down_exps = et3(w.n_ff_exp, H, w.n_expert);
+            F.ffn_gate_exps = L.ffn_gate_exps;
+            F.ffn_up_exps = L.ffn_up_exps;
+            F.ffn_down_exps = L.ffn_down_exps;
+            ggml_backend_buffer_t expert_buf = ggml_backend_alloc_ctx_tensors(expert_ctx, expert_be);
+            CHECK(expert_buf);
+            for (ggml_tensor * t = ggml_get_first_tensor(expert_ctx); t; t = ggml_get_next_tensor(expert_ctx, t)) {
+                fill(t, rng, 0.05f, 0.1f);
+            }
+            w.expert_backend = expert_be;
+            w.expert_buf = expert_buf;
+            w.expert_gfx1151 = ggml_backend_cuda_qwen4exp_supported(expert_be);
+            const Qwen4ExpGraphMemory mem = qwen4exp_batched_graph_memory(be, w, cache, 10, 0, false);
+            CHECK(mem.graph != SIZE_MAX);
+            std::printf("batched-slot-states-ab split n_slots=10 graph=%zu OK\n", mem.graph);
+            ggml_backend_buffer_free(expert_buf);
+            ggml_free(expert_ctx);
+            ggml_backend_free(expert_be);
+        }
+    }
+    free_qwen4exp_cache(cache);
+    free_qwen4exp_slot_states(slot_states);
+    ggml_backend_buffer_free(buf);
+    ggml_free(ctx);
+    return ok;
+}
+
+// Parity test for qwen4exp_prefill_batched vs sequential solo qwen4exp_forward
+// across ragged multi-slot lengths (n_reqs=4 and n_reqs=10), continuation
+// chunks (pos0 > 0), mixed need_logits, and dual-GPU expert_offload (n_groups=2).
+bool test_packed_prefill_parity(ggml_backend_t be, std::mt19937 & rng) {
+    Qwen4ExpWeights w;
+    w.n_layer = 2;
+    w.n_embd = 64;
+    w.n_hc = 4;
+    w.n_vocab = 64;
+    w.n_expert = 4;
+    w.n_expert_used = 2;
+    w.n_ff_exp = 32;
+    w.ssm_d_state = 128;
+    w.ssm_n_group = 1;
+    w.linear_value_heads = 4;
+    w.ssm_d_inner = 512;
+    w.ssm_d_conv = 4;
+    w.compress_ratios = {0, 4};
+    w.rms_eps = 1e-6f;
+    w.qsa = false;
+    w.gfx1151 = ggml_backend_cuda_qwen4exp_supported(be);
+    w.layers.resize(2);
+
+    constexpr int64_t hc_lr = 16;
+    const int64_t H = w.n_embd, hc_dim = H * w.n_hc, D = w.n_embd_head_k;
+    const int64_t conv_ch = 2 * w.ssm_n_group * w.ssm_d_state + w.ssm_d_inner;
+    const int64_t n_ff_shexp = 32;
+
+    ggml_context * ctx = ggml_init({128 * ggml_tensor_overhead(), nullptr, true});
+    CHECK(ctx);
+    auto t1 = [&](int64_t a) { return ggml_new_tensor_1d(ctx, GGML_TYPE_F32, a); };
+    auto t2 = [&](int64_t a, int64_t b) { return ggml_new_tensor_2d(ctx, GGML_TYPE_F32, a, b); };
+    auto t3 = [&](int64_t a, int64_t b, int64_t c) { return ggml_new_tensor_3d(ctx, GGML_TYPE_F32, a, b, c); };
+
+    w.output = t2(H, w.n_vocab);
+    w.output_hc_norm = t1(hc_dim);
+    w.output_hc_down = t2(hc_dim, hc_lr);
+    w.output_hc_up = t2(hc_lr, hc_dim);
+
+    Qwen4ExpLayer & L = w.layers[0];
+    L.hc_attn_norm = t1(hc_dim);
+    L.hc_attn_down = t2(hc_dim, hc_lr);
+    L.hc_attn_up = t2(hc_lr, hc_dim);
+    L.hc_attn_inject = t2(hc_dim, w.n_hc);
+    L.hc_ffn_norm = t1(hc_dim);
+    L.hc_ffn_down = t2(hc_dim, hc_lr);
+    L.hc_ffn_up = t2(hc_lr, hc_dim);
+    L.hc_ffn_inject = t2(hc_dim, w.n_hc);
+
+    L.attn_qkv = t2(H, conv_ch);
+    L.attn_gate = t2(H, w.ssm_d_inner);
+    L.ssm_alpha_beta = t2(H, 2 * w.linear_value_heads);
+    L.ssm_gate_ba = t1(2 * w.linear_value_heads);
+    L.ssm_alpha = t2(H, w.linear_value_heads);
+    L.ssm_beta = t2(H, w.linear_value_heads);
+    L.ssm_dt_bias = t1(w.linear_value_heads);
+    L.ssm_a = t1(w.linear_value_heads);
+    L.ssm_conv1d = t2(w.ssm_d_conv, conv_ch);
+    L.ssm_norm = t1(w.ssm_d_state);
+    L.ssm_out = t2(w.ssm_d_inner, H);
+
+    L.ffn_gate_inp = t2(H, w.n_expert);
+    L.ffn_gate_inp_shexp = t2(H, 1);
+    L.ffn_gate_exps = t3(H, w.n_ff_exp, w.n_expert);
+    L.ffn_up_exps = t3(H, w.n_ff_exp, w.n_expert);
+    L.ffn_down_exps = t3(w.n_ff_exp, H, w.n_expert);
+    L.ffn_gate_shexp = t2(H, n_ff_shexp);
+    L.ffn_up_shexp = t2(H, n_ff_shexp);
+    L.ffn_down_shexp = t2(n_ff_shexp, H);
+
+    Qwen4ExpLayer & F = w.layers[1];
+    F = L;
+    F.is_full_attention = true;
+    F.wq = t2(H, 2 * D * w.n_head);
+    F.wk = t2(H, D * w.n_head_kv);
+    F.wv = t2(H, D * w.n_head_kv);
+    F.wo = t2(D * w.n_head, H);
+    F.q_norm = t1(D);
+    F.k_norm = t1(D);
+
+    ggml_backend_buffer_t buf = ggml_backend_alloc_ctx_tensors(ctx, be);
+    CHECK(buf);
+    for (ggml_tensor * t = ggml_get_first_tensor(ctx); t; t = ggml_get_next_tensor(ctx, t)) {
+        fill(t, rng, 0.05f, 0.1f);
+    }
+    // Keep ssm_a negative and ssm_gate_ba consistent with [dt_bias | a].
+    {
+        std::vector<float> a((size_t) w.linear_value_heads, -0.5f);
+        std::vector<float> dt((size_t) w.linear_value_heads, 0.1f);
+        std::vector<float> ba((size_t) 2 * w.linear_value_heads);
+        for (int64_t i = 0; i < w.linear_value_heads; ++i) {
+            ba[(size_t) i] = dt[(size_t) i];
+            ba[(size_t) (w.linear_value_heads + i)] = a[(size_t) i];
+        }
+        ggml_backend_tensor_set(L.ssm_a, a.data(), 0, a.size() * sizeof(float));
+        ggml_backend_tensor_set(L.ssm_dt_bias, dt.data(), 0, dt.size() * sizeof(float));
+        ggml_backend_tensor_set(L.ssm_gate_ba, ba.data(), 0, ba.size() * sizeof(float));
+    }
+
+    auto run_case = [&](const char * label, const std::vector<int> & lens1,
+                        const std::vector<int> & lens2) -> bool {
+        const int S = (int) lens1.size();
+        std::vector<Qwen4ExpCache> ref_c((size_t) S), bat_c((size_t) S);
+        for (int s = 0; s < S; ++s) {
+            CHECK(create_qwen4exp_cache(be, w, 384, ref_c[(size_t) s], false, 1));
+            CHECK(create_qwen4exp_cache(be, w, 384, bat_c[(size_t) s], false, 1));
+            if (s > 0) bat_c[(size_t) s].split_owner = &bat_c[0];
+        }
+        std::uniform_real_distribution<float> dist(-0.25f, 0.25f);
+        auto make_inputs = [&](int n) {
+            Qwen4ExpInputs in;
+            in.ok = true;
+            in.emb.resize((size_t) H * (size_t) n);
+            for (float & v : in.emb) v = dist(rng);
+            return in;
+        };
+
+        // Round 1 (pos0 = 0): odd slots skip logits (need_logits = false), even slots request logits.
+        std::vector<std::vector<int32_t>> toks1((size_t) S);
+        std::vector<Qwen4ExpInputs> ins1((size_t) S);
+        std::vector<Qwen4ExpPrefillRequest> reqs1((size_t) S);
+        std::vector<std::vector<float>> ref_logits1((size_t) S), bat_logits1;
+        for (int s = 0; s < S; ++s) {
+            toks1[(size_t) s].assign((size_t) lens1[(size_t) s], 1 + s);
+            ins1[(size_t) s] = make_inputs(lens1[(size_t) s]);
+            CHECK(qwen4exp_forward(be, w, ref_c[(size_t) s], toks1[(size_t) s].data(), lens1[(size_t) s], 0,
+                                   ref_logits1[(size_t) s], nullptr, false, false, &ins1[(size_t) s]).ok);
+            reqs1[(size_t) s] = {&bat_c[(size_t) s], toks1[(size_t) s].data(), lens1[(size_t) s], 0,
+                                 &ins1[(size_t) s], false, (s % 2 == 0), false};
+        }
+        CHECK(qwen4exp_prefill_batched(be, w, reqs1.data(), S, bat_logits1));
+        CHECK((int) bat_logits1.size() == S);
+        float max_diff1 = 0.0f;
+        for (int s = 0; s < S; ++s) {
+            CHECK(bat_c[(size_t) s].cur_pos == lens1[(size_t) s]);
+            if (s % 2 == 0) {
+                CHECK(bat_logits1[(size_t) s].size() == (size_t) w.n_vocab);
+                for (int v = 0; v < w.n_vocab; ++v) {
+                    max_diff1 = std::max(max_diff1, std::fabs(bat_logits1[(size_t) s][(size_t) v] -
+                                                              ref_logits1[(size_t) s][(size_t) v]));
+                }
+            } else {
+                CHECK(bat_logits1[(size_t) s].empty());
+            }
+        }
+        CHECK(max_diff1 < 2e-3f);
+
+        // Round 2 (pos0 > 0 continuation, all need_logits = true): checks KV + GDN state parity across chunks!
+        std::vector<std::vector<int32_t>> toks2((size_t) S);
+        std::vector<Qwen4ExpInputs> ins2((size_t) S);
+        std::vector<Qwen4ExpPrefillRequest> reqs2((size_t) S);
+        std::vector<std::vector<float>> ref_logits2((size_t) S), bat_logits2;
+        for (int s = 0; s < S; ++s) {
+            toks2[(size_t) s].assign((size_t) lens2[(size_t) s], 20 + s);
+            ins2[(size_t) s] = make_inputs(lens2[(size_t) s]);
+            CHECK(qwen4exp_forward(be, w, ref_c[(size_t) s], toks2[(size_t) s].data(), lens2[(size_t) s],
+                                   lens1[(size_t) s], ref_logits2[(size_t) s], nullptr, false, false,
+                                   &ins2[(size_t) s]).ok);
+            reqs2[(size_t) s] = {&bat_c[(size_t) s], toks2[(size_t) s].data(), lens2[(size_t) s],
+                                 lens1[(size_t) s], &ins2[(size_t) s], false, true, false};
+        }
+        CHECK(qwen4exp_prefill_batched(be, w, reqs2.data(), S, bat_logits2));
+        float max_diff2 = 0.0f;
+        for (int s = 0; s < S; ++s) {
+            CHECK(bat_c[(size_t) s].cur_pos == lens1[(size_t) s] + lens2[(size_t) s]);
+            CHECK(bat_logits2[(size_t) s].size() == (size_t) w.n_vocab);
+            for (int v = 0; v < w.n_vocab; ++v) {
+                max_diff2 = std::max(max_diff2, std::fabs(bat_logits2[(size_t) s][(size_t) v] -
+                                                          ref_logits2[(size_t) s][(size_t) v]));
+            }
+        }
+        CHECK(max_diff2 < 2e-3f);
+        std::printf("packed-prefill-parity %s S=%d max_diff1=%.2e max_diff2=%.2e OK\n",
+                    label, S, max_diff1, max_diff2);
+        for (int s = 0; s < S; ++s) {
+            free_qwen4exp_cache(ref_c[(size_t) s]);
+            free_qwen4exp_cache(bat_c[(size_t) s]);
+        }
+        return true;
+    };
+
+    bool ok = true;
+    ok &= run_case("mono-c4", {3, 7, 15, 29}, {5, 1, 11, 4});
+    ok &= run_case("mono-c2-ge256", {260, 272}, {8, 12});
+    ok &= run_case("mono-c10", {2, 4, 6, 8, 10, 12, 14, 16, 18, 20}, {3, 5, 2, 7, 1, 9, 4, 6, 8, 2});
+
+    if (ggml_backend_cuda_get_device_count() > 1) {
+        if (ggml_backend_t expert_be = ggml_backend_cuda_init(1)) {
+            ggml_context * expert_ctx = ggml_init({8 * ggml_tensor_overhead(), nullptr, true});
+            auto et3 = [&](int64_t a, int64_t b, int64_t c) {
+                return ggml_new_tensor_3d(expert_ctx, GGML_TYPE_F32, a, b, c);
+            };
+            L.ffn_gate_exps = et3(H, w.n_ff_exp, w.n_expert);
+            L.ffn_up_exps = et3(H, w.n_ff_exp, w.n_expert);
+            L.ffn_down_exps = et3(w.n_ff_exp, H, w.n_expert);
+            F.ffn_gate_exps = L.ffn_gate_exps;
+            F.ffn_up_exps = L.ffn_up_exps;
+            F.ffn_down_exps = L.ffn_down_exps;
+            ggml_backend_buffer_t expert_buf = ggml_backend_alloc_ctx_tensors(expert_ctx, expert_be);
+            CHECK(expert_buf);
+            for (ggml_tensor * t = ggml_get_first_tensor(expert_ctx); t; t = ggml_get_next_tensor(expert_ctx, t)) {
+                fill(t, rng, 0.05f, 0.1f);
+            }
+            w.expert_backend = expert_be;
+            w.expert_buf = expert_buf;
+            w.expert_gfx1151 = ggml_backend_cuda_qwen4exp_supported(expert_be);
+            ok &= run_case("split-c10-2groups", {2, 4, 6, 8, 10, 12, 14, 16, 18, 20},
+                           {3, 5, 2, 7, 1, 9, 4, 6, 8, 2});
+            w.expert_backend = nullptr;
+            w.expert_buf = nullptr;
+            ggml_backend_buffer_free(expert_buf);
+            ggml_free(expert_ctx);
+            ggml_backend_free(expert_be);
+        }
+    }
+
+    ggml_backend_buffer_free(buf);
+    ggml_free(ctx);
+    return ok;
+}
+
 }  // namespace
 
 int main() {
@@ -352,6 +710,10 @@ int main() {
                 ++cases;
             }
         }
+        ok &= test_batched_slot_states_ab(be, rng);
+        ++cases;
+        ok &= test_packed_prefill_parity(be, rng);
+        ++cases;
     }
     ggml_backend_free(be);
     std::printf("batched-verify-qsa: %d cases, %s\n", cases, ok ? "PASS" : "FAIL");

@@ -26,6 +26,7 @@
 #include <cstdint>
 #include <functional>
 #include <limits>
+#include <optional>
 #include <vector>
 
 namespace luce::common {
@@ -108,6 +109,34 @@ bool qwen4exp_can_batch(const Qwen4ExpWeights & w,
                        const Qwen4ExpForwardSegment * segments, int n_segments, bool use_qsa,
                        bool qsa_rows = false);
 
+// One independent prompt segment for packed multi-slot prefill (qwen4exp_prefill_batched).
+struct Qwen4ExpPrefillRequest {
+    Qwen4ExpCache * cache = nullptr;
+    const int32_t * tokens = nullptr;
+    int n_tokens = 0;
+    int pos0 = 0;
+    const Qwen4ExpInputs * inputs = nullptr;   // optional pre-gathered inputs (lookahead)
+    bool mtp_prefill = false;                  // fill MTP draft K/V and return last trunk hidden row
+    bool need_logits = true;                   // false for non-final chunks (skips LM head)
+    bool recall_capture = false;               // append indexer queries into cache->recall_q
+};
+
+// Packed multi-slot prefill: runs `n_reqs` independent prompt segments through
+// the 48-layer trunk in a single graph so dense projections and MoE routed
+// experts are read once per group instead of once per sequence. On classic
+// expert-offload split, segments are balanced into 2 interleaved groups for
+// GPU0/GPU1 pipeline overlap even when individual prompts are < 1024 tokens.
+// On success: every cache's cur_pos, ple_prev, dirty counters, and indexer_blocks
+// are advanced; out_logits[s] has n_vocab floats when reqs[s].need_logits is true
+// (else empty); out_hidden[s] (when out_hidden != nullptr and reqs[s].mtp_prefill)
+// receives the final HC residual row (n_embd * n_hc floats).
+bool qwen4exp_prefill_batched(ggml_backend_t backend,
+                              const Qwen4ExpWeights & w,
+                              const Qwen4ExpPrefillRequest * reqs,
+                              int n_reqs,
+                              std::vector<std::vector<float>> & out_logits,
+                              std::vector<std::vector<float>> * out_hidden = nullptr);
+
 // Run the trunk. `tokens` has n_tokens entries, processed as one contiguous
 // single-sequence span at positions [pos0, pos0 + n_tokens). On success the
 // cache is advanced to pos0 + n_tokens and out_logits holds n_vocab floats
@@ -149,6 +178,17 @@ struct Qwen4ExpRecallPicks {
 };
 bool qwen4exp_recall_picks(ggml_backend_t backend, const Qwen4ExpWeights & w, Qwen4ExpCache & cache,
                            Qwen4ExpRecallPicks & out);
+// Score KVFlash chunks with the QSA indexer and log (mode 1) or reselect the pool (mode 2, keeping the
+// pager's score hook in `keep` for the request's decode).
+void qwen4exp_run_indexer_recall(ggml_backend_t backend, const Qwen4ExpWeights & w, Qwen4ExpCache & cache,
+                                 int recall_mode, std::optional<ScopedScoreHook> & keep,
+                                 int replay_from_pos = -1,
+                                 std::vector<float> * out_scores = nullptr);
+// Mid-decode QSA page-in: score the recent decode queries captured in `cache.recall_q` across the full context,
+// merge into `live_scores`, and page in up to `max_page_ins` missing high-ranked prompt chunks without rewinding.
+int qwen4exp_mid_decode_recall(ggml_backend_t backend, const Qwen4ExpWeights & w, Qwen4ExpCache & cache,
+                               std::vector<float> & live_scores, int prompt_chunks,
+                               int max_page_ins = 8, double * out_ms = nullptr);
 
 // The cache was created with `mtp` (and a loaded sidecar).
 bool qwen4exp_verify_supported(const Qwen4ExpCache & cache);
@@ -251,8 +291,8 @@ bool qwen4exp_mtp_step(ggml_backend_t backend, const Qwen4ExpWeights & w, Qwen4E
 // interpreted as a common time axis. The shared workspace must outlive calls
 // and is normally owned by the sequence-engine/model instance.
 // A slot past the QSA boundary decodes as a stable T=1 QSA row inside the graph; if the
-// backend lacks those rows or more than four slots are active, each slot runs its solo forward.
-// Reference caches also use per-slot solo forwards. The server admits at most four slots.
+// backend lacks those rows or more than kQwen4ExpMaxBatchedSlots (10) slots are active, each slot runs its solo forward.
+// Reference caches also use per-slot solo forwards. The server admits up to 10 slots.
 // out_hidden, when set, receives slot `hidden_slot`'s final HC residual (n_embd * n_hc floats), as
 // qwen4exp_forward's out_hidden would, so that slot's MTP head can draft once it decodes alone; with hidden_slot < 0,
 // every slot's, slot-major.

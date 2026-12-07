@@ -156,13 +156,14 @@ bool create_qwen4exp_cache(ggml_backend_t backend, const Qwen4ExpWeights & w,
             w.n_embd_head_v, attn_rows, w.n_head_kv);
         const int il = out.full_layer_ids[i];
         const int ratio = il < (int) w.compress_ratios.size() ? w.compress_ratios[il] : 0;
-        // QSA selects blocks of positions laid out in order, which pool slots are not: a pooled cache attends densely.
-        // ponytail: recall keeps the indexer at full max_ctx (F32 raw keys, ~max_ctx * 512 B per full-attention layer).
+        // QSA selects blocks of positions laid out in order, which pool slots are not: a pooled cache attends densely
+        // unless pool_qsa is active. Pooled KVFlash recall stores indexer_raw in F16 (~max_ctx * 256 B per full-attn
+        // layer) to cut VRAM across concurrent slots; unpooled full-context QSA keeps F32 (~max_ctx * 512 B).
         if (w.indexer_head_size > 0 && ratio > 0 && (kvflash_pool == 0 || recall_queries > 0)) {
             const int64_t max_blocks = (static_cast<int64_t>(max_ctx) + ratio - 1) / ratio;
             out.indexer_k[i] = ggml_new_tensor_2d(rows, GGML_TYPE_F32,
                 w.indexer_head_size, max_blocks + 1);
-            out.indexer_raw[i] = ggml_new_tensor_2d(rows, GGML_TYPE_F32,
+            out.indexer_raw[i] = ggml_new_tensor_2d(rows, kvflash_pool > 0 ? GGML_TYPE_F16 : GGML_TYPE_F32,
                 w.indexer_head_size, max_ctx);
         }
     }
@@ -261,8 +262,12 @@ bool create_qwen4exp_cache(ggml_backend_t backend, const Qwen4ExpWeights & w,
         return false;
     }
     // Masked bucket suffixes (attn_k/attn_v/mtp_k/mtp_v/indexer_raw) are read by stable FlashAttention: a dirty
-    // NaN/Inf bit pattern in uninitialized VRAM poisons softmax/attention (0 * NaN = NaN). Zero the cache buffer once.
+    // NaN/Inf bit pattern in uninitialized VRAM poisons softmax/attention (0 * NaN = NaN). Zero the cache buffer once
+    // at cache creation so restore_qwen4exp_snapshot only needs to zero the dirty suffix [s.cur_pos, kv_dirty_rows).
     ggml_backend_buffer_clear(out.buf, 0);
+    if (out.remote_buf && !reuse_remote_buf) {
+        ggml_backend_buffer_clear(out.remote_buf, 0);
+    }
     if (out.spec_slot0) {
         const int32_t slab = 0;
         ggml_backend_tensor_set(out.spec_slot0, &slab, 0, sizeof slab);
@@ -280,13 +285,17 @@ bool create_qwen4exp_cache(ggml_backend_t backend, const Qwen4ExpWeights & w,
     }
 
     // Stable scoring converts the whole bucket, including its masked suffix.
-    for (ggml_tensor * t : out.indexer_k) {
-        if (t) ggml_backend_tensor_memset(t, 0, 0, ggml_nbytes(t));
+    if (reuse_remote_buf) {
+        for (ggml_tensor * t : out.indexer_k) {
+            if (t) ggml_backend_tensor_memset(t, 0, 0, ggml_nbytes(t));
+        }
     }
 
     out.max_ctx = max_ctx;
     out.cur_pos = 0;
     out.indexer_blocks = 0;
+    out.kv_dirty_rows = reuse_remote_buf ? static_cast<int>(attn_rows) : 0;
+    out.indexer_dirty_blocks = reuse_remote_buf ? max_ctx : 0;
     out.input_ring.enabled = qwen4exp_uma_ring_supported(backend);
     if (out.input_ring.enabled) {
         std::fprintf(stderr,
@@ -337,6 +346,12 @@ void clear_qwen4exp_batched_decode_workspace(Qwen4ExpBatchedDecodeWorkspace & wo
     workspace = {};
 }
 
+// A tensor of the expert GPU's layers, whose copies go through its own stream.
+static bool on_remote_buf(const Qwen4ExpCache & c, const ggml_tensor * t) {
+    const ggml_tensor * base = t && t->view_src ? t->view_src : t;
+    return c.remote_backend && c.remote_buf && base && base->buffer == c.remote_buf;
+}
+
 // Every retained graph of the cache: the stable T=1 decode graph, the verify graph per width and the MTP graphs.
 static void clear_retained_graphs(Qwen4ExpCache & c) {
     clear_qwen4exp_decode_workspace(c.decode_workspace);
@@ -354,6 +369,8 @@ static void clear_position_bound_graphs(Qwen4ExpCache & c) {
 }
 
 void free_qwen4exp_cache(Qwen4ExpCache & c) {
+    c.local_transfer.release();
+    c.remote_transfer.release();
     clear_retained_graphs(c);
     c.kvflash.reset();   // waits for its page work on the rows freed below
     c.kvflash_slot_pos.clear();
@@ -392,7 +409,7 @@ void free_qwen4exp_cache(Qwen4ExpCache & c) {
     c.indexer_k.clear();
     c.indexer_raw.clear();
     c.recall_q.clear();
-    c.recall_queries = c.recall_q_n = c.recall_q_pos0 = 0;
+    c.recall_queries = c.recall_q_n = c.recall_q_pos0 = c.decode_recall_n = c.decode_recall_pos0 = 0;
     c.recall_capture = false;
     c.ssm_state.clear();
     c.conv_state.clear();
@@ -403,6 +420,8 @@ void free_qwen4exp_cache(Qwen4ExpCache & c) {
     c.ple_prev.clear();
     c.cur_pos = 0;
     c.max_ctx = 0;
+    c.kv_dirty_rows = std::numeric_limits<int>::max();
+    c.indexer_dirty_blocks = std::numeric_limits<int>::max();
 }
 
 void reset_qwen4exp_state(ggml_backend_t backend, Qwen4ExpCache & c) {
@@ -411,6 +430,11 @@ void reset_qwen4exp_state(ggml_backend_t backend, Qwen4ExpCache & c) {
     ggml_backend_synchronize(backend);
     clear_position_bound_graphs(c);
     if (c.kvflash) c.kvflash->reset();
+    // Preserve high-water dirty row bounds across state resets (KV tensors are
+    // intentionally left intact here so restore_qwen4exp_snapshot knows what
+    // suffix may still hold non-zero rows).
+    if (c.cur_pos > c.kv_dirty_rows) c.kv_dirty_rows = c.cur_pos;
+    if (c.indexer_blocks > c.indexer_dirty_blocks) c.indexer_dirty_blocks = c.indexer_blocks;
     for (ggml_tensor * t : c.ssm_state) {
         if (t) ggml_backend_tensor_memset(t, 0, 0, ggml_nbytes(t));
     }
@@ -426,6 +450,8 @@ void reset_qwen4exp_state(ggml_backend_t backend, Qwen4ExpCache & c) {
     c.spec_tokens = 0;
     c.indexer_blocks = 0;
     c.recall_q_n = 0;
+    c.decode_recall_n = 0;
+    c.decode_recall_pos0 = 0;
     c.recall_capture = false;
     c.kv_bucket_base = 0;
     c.ple_prev.clear();
@@ -440,14 +466,17 @@ namespace {
 // [0, n) of one head, which is the leading part of the same strip of a deeper
 // snapshot; the others are point state.
 template<class F>
-void snapshot_strips(const Qwen4ExpCache & c, int pos, int blocks, bool mtp, F visit) {
+void snapshot_strips(const Qwen4ExpCache & c, int pos, int blocks, bool mtp, F visit,
+                     bool include_attn_kv = true) {
     auto prefix = [&](ggml_tensor * t, int64_t rows) {
         rows = t ? std::min(rows, t->ne[1]) : 0;   // a KVFlash pool's rows
         if (rows <= 0) return;
         for (int64_t h = 0; h < t->ne[2]; ++h) visit(t, h * t->nb[2], rows * t->nb[1], true);
     };
-    for (auto * t : c.attn_k) prefix(t, pos);
-    for (auto * t : c.attn_v) prefix(t, pos);
+    if (include_attn_kv) {
+        for (auto * t : c.attn_k) prefix(t, pos);
+        for (auto * t : c.attn_v) prefix(t, pos);
+    }
     for (auto * t : c.indexer_raw) prefix(t, pos);
     for (auto * t : c.indexer_k) prefix(t, blocks);
     for (const auto * group : {&c.ssm_state, &c.conv_state, &c.ple_conv_state}) {
@@ -474,7 +503,7 @@ bool held_strips(const Qwen4ExpCache & c, const Qwen4ExpSnapshot & s, bool mtp, 
     out.clear();
     snapshot_strips(c, s.cur_pos, s.indexer_blocks, mtp, [&](ggml_tensor * t, size_t off, size_t bytes, bool rows) {
         if (!rows || !(s.state_only || s.rows_in_pager)) out.push_back({t, off, bytes, rows, nullptr});
-    });
+    }, /*include_attn_kv=*/!s.kvflash_snap);
     // A snapshot that has the draft layer, restored without it, leaves its trailing strips out.
     if (out.size() > s.strips.size() || (out.size() < s.strips.size()) != (s.mtp && !mtp)) return false;
     for (size_t i = 0; i < out.size(); ++i) {
@@ -487,11 +516,12 @@ bool held_strips(const Qwen4ExpCache & c, const Qwen4ExpSnapshot & s, bool mtp, 
 } // namespace
 
 size_t qwen4exp_snapshot_bytes(ggml_backend_t store, const Qwen4ExpCache & c, int tokens, size_t * host_bytes,
-                               bool rows) {
+                               bool rows, bool include_pager) {
     if (host_bytes) *host_bytes = 0;
     const int pos = std::clamp(tokens, 0, c.max_ctx);
     if (!pos) return 0;
     const size_t alignment = ggml_backend_buft_get_alignment(ggml_backend_get_default_buffer_type(store));
+    const bool pager_archive = include_pager && rows && c.kvflash && pos > c.kvflash->pool_tokens();
     size_t bytes = 0, count = 0;
     // The supported QSA layout pools four rows per block. Dense prefill can
     // have fewer valid blocks; this bound also covers its later completion.
@@ -499,10 +529,20 @@ size_t qwen4exp_snapshot_bytes(ggml_backend_t store, const Qwen4ExpCache & c, in
         if (per_position && !rows) return;
         bytes += (n + alignment - 1) / alignment * alignment;
         ++count;
-    });
+    }, /*include_attn_kv=*/!pager_archive);
+    if (pager_archive) {
+        const int ct = c.kvflash->chunk_tokens();
+        const size_t nc = ct > 0 ? (size_t)((pos + ct - 1) / ct) : 0;
+        bytes += nc * c.kvflash->chunk_bytes();
+    }
     if (host_bytes) *host_bytes = (2 * count + 1) * ggml_tensor_overhead() +
         count * sizeof(std::pair<ggml_tensor *, ggml_tensor *>);
     return bytes;
+}
+
+size_t qwen4exp_snapshot_resident_bytes(const Qwen4ExpSnapshot & s) {
+    return (s.buf ? ggml_backend_buffer_get_size(s.buf) : 0) +
+           (s.kvflash_snap ? s.kvflash_snap->host_bytes() : 0);
 }
 
 void free_qwen4exp_snapshot(Qwen4ExpSnapshot & s) {
@@ -516,28 +556,34 @@ bool qwen4exp_snapshot_rows_in_pager(const Qwen4ExpCache & c) {
 }
 
 bool save_qwen4exp_snapshot(ggml_backend_t backend, ggml_backend_t store, const Qwen4ExpCache & c,
-                            Qwen4ExpSnapshot & s, const Qwen4ExpSnapshot * ancestor) {
+                            Qwen4ExpSnapshot & s, const Qwen4ExpSnapshot * ancestor,
+                            bool capture_pager) {
     free_qwen4exp_snapshot(s);
-    if (c.cur_pos <= 0 || (c.mtp_k && c.mtp_prev_pos != c.cur_pos - 1)) return false;
-    // Past the pool (or once paging relocated the prefix) the rows are the pager's: keep the point state alone.
-    const bool pager = qwen4exp_snapshot_rows_in_pager(c);
+    if (c.cur_pos <= 0 || (c.mtp_k && c.mtp_prev_pos >= 0 && c.mtp_prev_pos != c.cur_pos - 1)) return false;
+    const bool save_mtp = c.mtp_k != nullptr && c.mtp_prev_pos >= 0;
+    // Past the pool (or once paging relocated the prefix): capture_pager=false keeps point state alone
+    // (rows_in_pager, for in-place truncate); capture_pager=true exports a CoW pager archive plus non-KV strips.
+    const bool relocated = qwen4exp_snapshot_rows_in_pager(c);
+    const bool pager_point_only = relocated && !capture_pager;
+    const bool pager_archive    = relocated && capture_pager;
     size_t count = 0;
-    snapshot_strips(c, c.cur_pos, c.indexer_blocks, true,
-                    [&](ggml_tensor *, size_t, size_t, bool rows) { count += !(pager && rows); });
+    snapshot_strips(c, c.cur_pos, c.indexer_blocks, save_mtp,
+                    [&](ggml_tensor *, size_t, size_t, bool rows) { count += !(pager_point_only && rows); },
+                    /*include_attn_kv=*/!pager_archive);
     s.ctx = ggml_init({(2 * count + 1) * ggml_tensor_overhead(), nullptr, true});
     if (!s.ctx) return false;
     s.strips.reserve(count);
     struct SaveMeta { ggml_tensor * t; size_t off; size_t bytes; bool rows; };
     std::vector<SaveMeta> metas;
     metas.reserve(count);
-    snapshot_strips(c, c.cur_pos, c.indexer_blocks, true, [&](ggml_tensor * t, size_t off, size_t bytes, bool rows) {
-        if (pager && rows) return;
+    snapshot_strips(c, c.cur_pos, c.indexer_blocks, save_mtp, [&](ggml_tensor * t, size_t off, size_t bytes, bool rows) {
+        if (pager_point_only && rows) return;
         const int64_t n = bytes / ggml_type_size(t->type) * ggml_blck_size(t->type);
         auto * live = ggml_view_1d(s.ctx, t, n, off);
         auto * copy = ggml_new_tensor_1d(s.ctx, t->type, n);
         s.strips.emplace_back(live, copy);
         metas.push_back({t, off, bytes, rows});
-    });
+    }, /*include_attn_kv=*/!pager_archive);
     s.buf = ggml_backend_alloc_ctx_tensors(s.ctx, store);
     if (!s.buf) { free_qwen4exp_snapshot(s); return false; }
     if (c.remote_backend) ggml_backend_synchronize(c.remote_backend);   // its layers' last K/V writes
@@ -545,47 +591,73 @@ bool save_qwen4exp_snapshot(ggml_backend_t backend, ggml_backend_t store, const 
     // Delta snapshot save: when saving a prefix extending an existing host-RAM ancestor snapshot,
     // memcpy the shared [0, anc_bytes) KV/indexer rows in system RAM and DMA only the new tail rows from GPU.
     std::vector<RestoreStrip> anc_strips;
-    const bool can_delta = !pager && ancestor && ancestor != &s && ancestor->buf &&
+    const bool host_store = ggml_backend_buffer_is_host(s.buf);
+    const bool can_delta = !pager_point_only && ancestor && ancestor != &s && ancestor->buf &&
                            !ancestor->state_only && !ancestor->rows_in_pager &&
+                           (bool(ancestor->kvflash_snap) == pager_archive) &&
                            ancestor->cur_pos > 0 && ancestor->cur_pos <= c.cur_pos &&
                            ancestor->indexer_blocks <= c.indexer_blocks &&
-                           ggml_backend_buffer_is_host(s.buf) && ggml_backend_buffer_is_host(ancestor->buf) &&
-                           held_strips(c, *ancestor, ancestor->mtp && c.mtp_k != nullptr, anc_strips);
-    ggml_context * delta_ctx = can_delta ? ggml_init({(2 * count + 2) * ggml_tensor_overhead(), nullptr, true}) : nullptr;
-    for (size_t i = 0; i < s.strips.size(); ++i) {
-        auto [live, copy] = s.strips[i];
-        const auto & m = metas[i];
-        bool did_delta = false;
-        if (can_delta && delta_ctx && m.rows) {
-            for (const auto & a : anc_strips) {
-                if (a.rows && a.t == m.t && a.off == m.off && a.bytes > 0 && a.bytes <= m.bytes &&
-                    a.src && a.src->type == copy->type) {
-                    std::memcpy(copy->data, a.src->data, a.bytes);
-                    const size_t tail = m.bytes - a.bytes;
-                    if (tail > 0) {
-                        const int64_t tn = tail / ggml_type_size(m.t->type) * ggml_blck_size(m.t->type);
-                        auto * d_live = ggml_view_1d(delta_ctx, m.t, tn, m.off + a.bytes);
-                        auto * d_copy = ggml_view_1d(delta_ctx, copy, tn, a.bytes);
-                        d_live->buffer = m.t->buffer;
-                        d_copy->buffer = copy->buffer;
-                        ggml_backend_tensor_copy_async(backend, store, d_live, d_copy);
+                           host_store && ggml_backend_buffer_is_host(ancestor->buf) &&
+                           held_strips(c, *ancestor, ancestor->mtp && save_mtp, anc_strips);
+    if (host_store) {
+        // Double-buffered pinned host DMA routed to each strip's owning backend
+        // (target vs. remote expert device), avoiding device-mismatch sync
+        // fallbacks and pageable-memory stalls on ROCm/HIP.
+        ggml_backend_synchronize(backend);
+        c.local_transfer.begin(backend);
+        if (c.remote_backend) c.remote_transfer.begin(c.remote_backend);
+        for (size_t i = 0; i < s.strips.size(); ++i) {
+            auto [live, copy] = s.strips[i];
+            (void) live;
+            const auto & m = metas[i];
+            PinnedTransfer & xfer = on_remote_buf(c, m.t) ? c.remote_transfer : c.local_transfer;
+            bool did_delta = false;
+            if (can_delta && m.rows) {
+                for (const auto & a : anc_strips) {
+                    if (a.rows && a.t == m.t && a.off == m.off && a.bytes > 0 && a.bytes <= m.bytes &&
+                        a.src && a.src->type == copy->type) {
+                        std::memcpy(copy->data, a.src->data, a.bytes);
+                        const size_t tail = m.bytes - a.bytes;
+                        if (tail > 0) {
+                            xfer.d2h(m.t, m.off + a.bytes,
+                                     static_cast<uint8_t *>(copy->data) + a.bytes, tail);
+                        }
+                        did_delta = true;
+                        break;
                     }
-                    did_delta = true;
-                    break;
                 }
             }
+            if (!did_delta) {
+                xfer.d2h(m.t, m.off, copy->data, m.bytes);
+            }
         }
-        if (!did_delta) {
-            ggml_backend_tensor_copy_async(backend, store, live, copy);
+        c.local_transfer.finish();
+        if (c.remote_backend) c.remote_transfer.finish();
+    } else {
+        for (size_t i = 0; i < s.strips.size(); ++i) {
+            auto [live, copy] = s.strips[i];
+            const auto & m = metas[i];
+            ggml_backend_t strip_backend = on_remote_buf(c, m.t) ? c.remote_backend : backend;
+            ggml_backend_tensor_copy_async(strip_backend, store, live, copy);
         }
+        ggml_backend_synchronize(backend);
+        if (c.remote_backend) ggml_backend_synchronize(c.remote_backend);
     }
-    ggml_backend_synchronize(backend);
-    if (delta_ctx) ggml_free(delta_ctx);
-    s.rows_in_pager = pager;
+    if (pager_archive) {
+        const int ct = c.kvflash->chunk_tokens();
+        const int nc = (c.cur_pos + ct - 1) / ct;
+        KvFlashCowSnapshot cow = c.kvflash->export_cow_snapshot(nc);
+        if (!cow.valid()) {
+            free_qwen4exp_snapshot(s);
+            return false;
+        }
+        s.kvflash_snap = std::make_shared<KvFlashCowSnapshot>(std::move(cow));
+    }
+    s.rows_in_pager = pager_point_only;
     s.cur_pos = c.cur_pos;
     s.indexer_blocks = c.indexer_blocks;
-    s.mtp = c.mtp_k != nullptr;
-    s.mtp_prev_pos = c.mtp_prev_pos;
+    s.mtp = save_mtp;
+    s.mtp_prev_pos = save_mtp ? c.mtp_prev_pos : -1;
     s.kv_bucket_base = c.kv_bucket_base;
     s.ple_prev = c.ple_prev;
     return true;
@@ -593,9 +665,12 @@ bool save_qwen4exp_snapshot(ggml_backend_t backend, ggml_backend_t store, const 
 
 bool restore_qwen4exp_snapshot(ggml_backend_t backend, const Qwen4ExpSnapshot & s, Qwen4ExpCache & c,
                                const Qwen4ExpSnapshot * rows_from,
-                               bool skip_live_kv) {
+                               bool skip_live_kv,
+                               bool refill_pager) {
     if (!s.buf || !c.buf || s.cur_pos <= 0 || s.cur_pos > c.max_ctx) return false;
-    if (s.rows_in_pager ? !c.kvflash || c.cur_pos < s.cur_pos : c.kvflash && s.cur_pos > c.kvflash->pool_tokens())
+    if (s.rows_in_pager ? !c.kvflash || c.cur_pos < s.cur_pos
+                        : s.kvflash_snap ? !c.kvflash
+                                         : c.kvflash && s.cur_pos > c.kvflash->pool_tokens())
         return false;
     // A state-only snapshot's rows come from a whole snapshot at least as deep, of a prompt that extends its own.
     if (!s.state_only) {
@@ -626,8 +701,6 @@ bool restore_qwen4exp_snapshot(ggml_backend_t backend, const Qwen4ExpSnapshot & 
         });
         if (!covered) return false;
     }
-    ggml_context * views = ggml_init({2 * target.size() * ggml_tensor_overhead(), nullptr, true});
-    if (!views) return false;
     ggml_backend_synchronize(backend); // finish rollback before clearing its source/destination buffer
     if (c.remote_backend) ggml_backend_synchronize(c.remote_backend);
     clear_position_bound_graphs(c);
@@ -635,30 +708,81 @@ bool restore_qwen4exp_snapshot(ggml_backend_t backend, const Qwen4ExpSnapshot & 
     // states are not in c.buf; the snapshot rewrites this slot's slabs in full.
     // Only a donor's leading rows are copied, so the rows past them are zero as after a whole restore.
     // Pager-held rows: drop the live positions past the snapshot instead; the point state is overwritten below.
-    if (s.rows_in_pager) {
-        c.kvflash->truncate(s.cur_pos);
-    } else if (skip_live_kv) {
-        auto clear_tail = [](ggml_tensor * t, int64_t from_row) {
-            if (!t || from_row < 0 || from_row >= t->ne[1]) return;
-            const size_t row_bytes = (size_t) (t->ne[1] - from_row) * t->nb[1];
-            for (int64_t h = 0; h < t->ne[2]; ++h) {
-                ggml_backend_tensor_memset(t, 0, (size_t) h * t->nb[2] + (size_t) from_row * t->nb[1], row_bytes);
-            }
-        };
-        for (auto * t : c.attn_k) clear_tail(t, s.cur_pos);
-        for (auto * t : c.attn_v) clear_tail(t, s.cur_pos);
-        for (auto * t : c.indexer_raw) clear_tail(t, s.cur_pos);
-        for (auto * t : c.indexer_k) clear_tail(t, s.indexer_blocks);
-        if (mtp) {
-            clear_tail(c.mtp_k, std::max(0, s.cur_pos - 1));
-            clear_tail(c.mtp_v, std::max(0, s.cur_pos - 1));
+    auto clear_rows_range = [](ggml_tensor * t, int64_t from_row, int64_t to_row) {
+        if (!t) return;
+        from_row = std::max<int64_t>(0, from_row);
+        to_row = std::min<int64_t>(to_row, t->ne[1]);
+        if (from_row >= to_row) return;
+        const size_t row_bytes = (size_t) (to_row - from_row) * t->nb[1];
+        for (int64_t h = 0; h < t->ne[2]; ++h) {
+            ggml_backend_tensor_memset(
+                t, 0, (size_t) h * t->nb[2] + (size_t) from_row * t->nb[1], row_bytes);
         }
+    };
+    if (s.rows_in_pager) {
+        c.kvflash->truncate(s.cur_pos, refill_pager);
     } else {
-        ggml_backend_buffer_clear(c.buf, 0);
-        if (c.remote_buf) ggml_backend_buffer_clear(c.remote_buf, 0);
+        // Rows at or above the high-water dirty bounds are already zero from
+        // initial buffer clear; zero only the written suffix past the snapshot
+        // instead of clearing the entire max_ctx buffer (several GiB at 256K).
+        const int64_t dirty_rows = std::max(c.kv_dirty_rows, c.cur_pos);
+        const int64_t dirty_kv_end = (dirty_rows + 3) & ~int64_t(3);
+        const int64_t dirty_blocks = std::max(c.indexer_dirty_blocks, c.indexer_blocks);
+        if (!s.kvflash_snap) {
+            for (auto * t : c.attn_k) clear_rows_range(t, s.cur_pos, dirty_kv_end);
+            for (auto * t : c.attn_v) clear_rows_range(t, s.cur_pos, dirty_kv_end);
+        }
+        for (auto * t : c.indexer_raw) clear_rows_range(t, s.cur_pos, dirty_rows);
+        for (auto * t : c.indexer_k) {
+            if (!t) continue;
+            clear_rows_range(t, s.indexer_blocks, std::min<int64_t>(dirty_blocks, t->ne[1] - 1));
+            if (dirty_rows > 0 || dirty_blocks > 0) {
+                clear_rows_range(t, t->ne[1] - 1, t->ne[1]);  // permanent decode scratch row
+            }
+        }
+        const int64_t mtp_from = mtp ? std::max(0, s.cur_pos - 1) : 0;
+        clear_rows_range(c.mtp_k, mtp_from, dirty_kv_end);
+        clear_rows_range(c.mtp_v, mtp_from, dirty_kv_end);
+        if (!mtp && c.mtp_prev_hidden) {
+            ggml_backend_tensor_memset(c.mtp_prev_hidden, 0, 0, ggml_nbytes(c.mtp_prev_hidden));
+        }
     }
+
+    bool used_local_xfer = false;
+    bool used_remote_xfer = false;
+    bool used_async_local = false;
+    bool used_async_remote = false;
+    ggml_context * views = nullptr;
+
     for (const RestoreStrip & strip : target) {
         if (skip_live_kv && strip.rows) continue;
+        const bool remote = on_remote_buf(c, strip.t);
+        const bool src_is_host = strip.src && strip.src->buffer &&
+                                 ggml_backend_buffer_is_host(strip.src->buffer);
+        if (src_is_host) {
+            if (remote) {
+                if (!used_remote_xfer) {
+                    c.remote_transfer.begin(c.remote_backend);
+                    used_remote_xfer = true;
+                }
+                c.remote_transfer.h2d(strip.t, strip.off, strip.src->data, strip.bytes);
+            } else {
+                if (!used_local_xfer) {
+                    c.local_transfer.begin(backend);
+                    used_local_xfer = true;
+                }
+                c.local_transfer.h2d(strip.t, strip.off, strip.src->data, strip.bytes);
+            }
+            continue;
+        }
+        if (!views) {
+            views = ggml_init({2 * target.size() * ggml_tensor_overhead(), nullptr, true});
+            if (!views) {
+                if (used_local_xfer) c.local_transfer.finish();
+                if (used_remote_xfer) c.remote_transfer.finish();
+                return false;
+            }
+        }
         const int64_t n = (int64_t) (strip.bytes / ggml_type_size(strip.t->type)) * ggml_blck_size(strip.t->type);
         ggml_tensor * live = ggml_view_1d(views, strip.t, n, strip.off);
         ggml_backend_view_init(live);
@@ -667,41 +791,65 @@ bool restore_qwen4exp_snapshot(ggml_backend_t backend, const Qwen4ExpSnapshot & 
             src = ggml_view_1d(views, strip.src, n, 0);
             ggml_backend_view_init(src);
         }
-        ggml_backend_tensor_copy_async(backend, backend, src, live);
+        ggml_backend_t dst_backend = remote ? c.remote_backend : backend;
+        ggml_backend_tensor_copy_async(backend, dst_backend, src, live);
+        if (remote) used_async_remote = true;
+        else        used_async_local = true;
     }
-    ggml_backend_synchronize(backend);
-    ggml_free(views);
+    if (used_local_xfer) c.local_transfer.finish();
+    if (used_remote_xfer) c.remote_transfer.finish();
+    if (used_async_local) ggml_backend_synchronize(backend);
+    if (used_async_remote) ggml_backend_synchronize(c.remote_backend);
+    if (views) ggml_free(views);
     c.cur_pos = s.cur_pos;
     c.indexer_blocks = s.indexer_blocks;
+    // The dirty tail was cleared above. A pager-held restore clears nothing:
+    // the pager drops its rows, the indexer and draft rows stay written.
+    if (!s.rows_in_pager) {
+        c.kv_dirty_rows = s.cur_pos;
+        c.indexer_dirty_blocks = s.indexer_blocks;
+    }
     c.mtp_prev_pos = mtp ? s.mtp_prev_pos : -1;   // no draft state: its request decodes without drafts
     c.kv_bucket_base = s.kv_bucket_base;
     c.ple_prev = s.ple_prev;
     c.spec_pos = -1;
     c.spec_tokens = 0;
-    // The restored rows sit in their identity slots; the pager maps them so.
-    if (c.kvflash && !s.rows_in_pager && !layer_split_kvflash_sync_identity(*c.kvflash, s.cur_pos, c.kvflash->pool_tokens(), "qwen4exp")) {
+    // Restore KVFlash pager state: CoW archive restores exact pool + host chunks; identity snapshots sync identity.
+    if (c.kvflash && s.kvflash_snap) {
+        c.kv_dirty_rows = std::max(c.kv_dirty_rows, c.kvflash->pool_tokens());
+        if (!c.kvflash->import_cow_snapshot(*s.kvflash_snap)) {
+            reset_qwen4exp_state(backend, c);
+            return false;
+        }
+        c.kvflash_slot_pos.resize((size_t) c.kvflash->pool_tokens());
+        c.kvflash->fill_slot_pos(c.kvflash_slot_pos.data());
+    } else if (c.kvflash && !s.rows_in_pager && !layer_split_kvflash_sync_identity(*c.kvflash, s.cur_pos, c.kvflash->pool_tokens(), "qwen4exp")) {
         reset_qwen4exp_state(backend, c);
         return false;
+    } else if (c.kvflash && s.rows_in_pager) {
+        c.kvflash_slot_pos.resize((size_t) c.kvflash->pool_tokens());
+        c.kvflash->fill_slot_pos(c.kvflash_slot_pos.data());
     }
     return true;
 }
 
 bool drop_qwen4exp_snapshot_rows(const Qwen4ExpCache & c, Qwen4ExpSnapshot & s) {
-    if (!s.ctx || !s.buf || s.state_only) return false;
+    if (!s.ctx || !s.buf || s.state_only || s.rows_in_pager || s.kvflash_snap) return false;
     // Which saved strips are rows: the layout `s` was saved with, every strip of it.
     std::vector<RestoreStrip> layout;
     if (!held_strips(c, s, s.mtp, layout)) return false;
     size_t count = 0;
     for (const RestoreStrip & strip : layout) count += !strip.rows;
-    // The point strips under the same views, in a buffer of their own: a ggml buffer cannot give back part of itself.
+    // The point strips, in a buffer of their own: a ggml buffer cannot give back part of itself. Their views are of
+    // `c`'s tensors (held_strips), never the ones `s` kept, whose cache may be freed (Qwen4ExpSnapshot).
     Qwen4ExpSnapshot kept;
     kept.ctx = ggml_init({(2 * count + 1) * ggml_tensor_overhead(), nullptr, true});
     if (!kept.ctx) return false;
     kept.strips.reserve(count);
     for (size_t i = 0; i < layout.size(); ++i) {
         if (layout[i].rows) continue;
-        const auto [live, copy] = s.strips[i];
-        kept.strips.emplace_back(ggml_view_1d(kept.ctx, live->view_src, ggml_nelements(copy), live->view_offs),
+        const ggml_tensor * copy = s.strips[i].second;
+        kept.strips.emplace_back(ggml_view_1d(kept.ctx, layout[i].t, ggml_nelements(copy), layout[i].off),
                                  ggml_new_tensor_1d(kept.ctx, copy->type, ggml_nelements(copy)));
     }
     kept.buf = ggml_backend_alloc_ctx_tensors_from_buft(kept.ctx, ggml_backend_buffer_get_type(s.buf));
@@ -765,7 +913,7 @@ std::string qwen4exp_disk_layout(const Qwen4ExpCache & c) {
 // `take`: export_qwen4exp_snapshot's snapshot, handed over (take_qwen4exp_snapshot).
 static OwnedSnapshot qwen4exp_disk_form(const std::string & layout, const Qwen4ExpSnapshot & s,
                                         Qwen4ExpSnapshot * take) {
-    if (layout.empty() || !s.ctx || !s.buf || s.state_only || s.rows_in_pager || s.cur_pos <= 0) return {};
+    if (layout.empty() || !s.ctx || !s.buf || s.state_only || s.rows_in_pager || s.kvflash_snap || s.cur_pos <= 0) return {};
     const size_t size = ggml_backend_buffer_get_size(s.buf);
     auto * base = (uint8_t *) ggml_backend_buffer_get_base(s.buf);
     std::vector<int32_t> meta = {kQwen4ExpDiskVersion, s.cur_pos, s.indexer_blocks, s.mtp ? 1 : 0, s.mtp_prev_pos};

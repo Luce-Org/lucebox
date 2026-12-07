@@ -315,9 +315,12 @@ static bool run_qsa_boundary(Qwen4ExpBatchEngine & engine, ggml_backend_t backen
         for (int s = 0; s < N; ++s)
             if (prefilled(s)) plan.decode.push_back({s, next[s]});
         const StepPlanLimits limits = engine.step_plan_limits((int) plan.decode.size());
-        for (int s = 0; s < N && (int) plan.prefills.size() < limits.max_prefill_sequences; ++s) {
+        int prefill_budget = limits.max_prefill_tokens_total;
+        for (int s = 0; s < N && (int) plan.prefills.size() < limits.max_prefill_sequences && prefill_budget > 0; ++s) {
             if (prefilled(s)) continue;
-            plan.prefills.push_back({s, slice == 4 ? 2 : limits.max_prefill_tokens_per_sequence});
+            const int req_toks = std::min(prefill_budget, slice == 4 ? 2 : limits.max_prefill_tokens_per_sequence);
+            plan.prefills.push_back({s, req_toks});
+            prefill_budget -= req_toks;
         }
         ok = check_step(plan);
     }
@@ -545,8 +548,13 @@ static RunResult run_requests(Qwen4ExpBatchEngine & engine, const std::vector<Re
         for (int i = 0; i < n; ++i)
             if (state[(size_t) i] == 1) plan.decode.push_back({r.slots[(size_t) i], next[(size_t) i]});
         const StepPlanLimits limits = engine.step_plan_limits((int) plan.decode.size());
-        for (int i = 0; i < n && (int) plan.prefills.size() < limits.max_prefill_sequences; ++i)
-            if (state[(size_t) i] == 0) plan.prefills.push_back({r.slots[(size_t) i], limits.max_prefill_tokens_per_sequence});
+        int prefill_budget = limits.max_prefill_tokens_total;
+        for (int i = 0; i < n && (int) plan.prefills.size() < limits.max_prefill_sequences && prefill_budget > 0; ++i) {
+            if (state[(size_t) i] != 0) continue;
+            const int req_toks = std::min(prefill_budget, limits.max_prefill_tokens_per_sequence);
+            plan.prefills.push_back({r.slots[(size_t) i], req_toks});
+            prefill_budget -= req_toks;
+        }
         if (plan.decode.empty() && plan.prefills.empty()) return r;
         if (!engine.reserve_decode(plan)) break;
         const auto result = engine.step(plan);
