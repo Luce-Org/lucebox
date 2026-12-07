@@ -27,7 +27,9 @@
 #include "ggml-alloc.h"
 #include "ggml-backend.h"
 
+#include <cstddef>
 #include <cstdint>
+#include <list>
 #include <vector>
 
 namespace luce::common {
@@ -79,6 +81,10 @@ struct DraftKvState {
     int                   mask_full_noise_width = -1;
     int64_t               mask_swa_lo = -1;
     int64_t               mask_swa_hi = -1;
+    int64_t               last_mask_lo = -1;
+    int64_t               last_mask_hi = -1;
+    int                   last_mask_width = -1;
+    bool                  mask_initialized = false;
     std::vector<uint16_t> mask_hbuf;
     std::vector<int32_t>  i32_hbuf;
 };
@@ -142,7 +148,46 @@ struct DraftKvBatchGraph {
     ggml_context * g_ctx = nullptr;
     ggml_cgraph * gf = nullptr;
     ggml_gallocr_t galloc = nullptr;
+    bool owns_galloc = true;
     std::vector<ggml_tensor *> hidden_by_lane;
+    std::vector<ggml_tensor *> owned_tensors;
+};
+
+// LRU cache of DraftKvBatchGraph instances sharing a single ggml_gallocr_t.
+// Each entry records its gallocr-owned tensors before first allocation so
+// switching active graphs resets only shared_galloc_-owned tensors and
+// reserves/binds via rebind_shared_graph().
+class DraftKvBatchGraphCache {
+public:
+    explicit DraftKvBatchGraphCache(size_t capacity = 16);
+    ~DraftKvBatchGraphCache();
+    DraftKvBatchGraphCache(DraftKvBatchGraphCache && other) noexcept;
+    DraftKvBatchGraphCache & operator=(DraftKvBatchGraphCache && other) noexcept;
+    DraftKvBatchGraphCache(const DraftKvBatchGraphCache &) = delete;
+    DraftKvBatchGraphCache & operator=(const DraftKvBatchGraphCache &) = delete;
+
+    DraftKvBatchGraph * acquire_and_compute(
+        const DraftWeights & dw,
+        ggml_backend_t backend,
+        const std::vector<DraftKvState *> & states,
+        int width = 0,
+        int a_step = 0);
+
+    void release_all();
+    size_t size() const;
+    size_t capacity() const;
+    void set_capacity(size_t cap);
+
+private:
+    struct Entry {
+        DraftKvBatchGraph batch;
+    };
+
+    size_t cap_ = 16;
+    ggml_gallocr_t shared_galloc_ = nullptr;
+    ggml_backend_buffer_type_t shared_buft_ = nullptr;
+    const Entry * active_entry_ = nullptr;
+    std::list<Entry> entries_;
 };
 
 void draft_kv_batch_free(DraftKvBatchGraph & batch);

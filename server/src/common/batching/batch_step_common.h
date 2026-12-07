@@ -27,11 +27,13 @@ struct StepPlanScratch {
 
     void prepare(int slot_count) {
         const size_t n = slot_count > 0 ? static_cast<size_t>(slot_count) : 0;
+        if (seen.capacity() < n) seen.reserve(n);
         seen.assign(n, 0);
     }
 
     void prepare_growth(int slot_count) {
         const size_t n = slot_count > 0 ? static_cast<size_t>(slot_count) : 0;
+        if (reserve_growth.capacity() < n) reserve_growth.reserve(n);
         reserve_growth.assign(n, 0);
     }
 };

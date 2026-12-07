@@ -220,6 +220,74 @@ PagedKvAppendResult PagedKvPool::append(PagedKvSequenceHandle handle,
     return result;
 }
 
+PagedKvStatus PagedKvPool::append_rows_into(
+        PagedKvSequenceHandle handle,
+        uint32_t token_count,
+        std::vector<int64_t> & out_rows,
+        std::vector<int32_t> & out_new_blocks,
+        int & out_first_new_block,
+        std::optional<uint32_t> expected_start_pos) {
+    out_rows.clear();
+    out_new_blocks.clear();
+    out_first_new_block = -1;
+
+    const PagedKvStatus status = validate(handle);
+    if (status != PagedKvStatus::Ok) {
+        return status;
+    }
+    SequenceState & sequence = sequences_[handle.slot];
+    if (expected_start_pos && sequence.kv_seq_len != *expected_start_pos) {
+        return PagedKvStatus::InvalidArgument;
+    }
+    if (token_count == 0) {
+        return PagedKvStatus::Ok;
+    }
+    if (token_count > std::numeric_limits<uint32_t>::max() -
+                          sequence.kv_seq_len) {
+        return PagedKvStatus::InvalidArgument;
+    }
+
+    const uint32_t old_kv_seq_len = sequence.kv_seq_len;
+    // Copy-on-write invariant: never append into a partially filled shared block.
+    if (old_kv_seq_len % block_size_ != 0) {
+        const uint32_t partial_block =
+            sequence.block_table[old_kv_seq_len / block_size_];
+        if (is_block_shared(partial_block)) {
+            return PagedKvStatus::InvalidArgument;
+        }
+    }
+    const uint32_t new_kv_seq_len = old_kv_seq_len + token_count;
+    const PagedKvStatus ext_status =
+        extend_block_table(sequence, blocks_for_tokens(new_kv_seq_len));
+    if (ext_status != PagedKvStatus::Ok) return ext_status;
+
+    out_rows.reserve(token_count);
+    uint32_t pos = old_kv_seq_len;
+    uint32_t remaining = token_count;
+    while (remaining > 0) {
+        const uint32_t logical_block = pos / block_size_;
+        const uint32_t block_offset = pos % block_size_;
+        const uint32_t physical_block = sequence.block_table[logical_block];
+        if (block_offset == 0) {
+            if (out_first_new_block < 0) {
+                out_first_new_block = static_cast<int>(logical_block);
+            }
+            out_new_blocks.push_back(static_cast<int32_t>(physical_block));
+        }
+        const uint32_t take = std::min(remaining, block_size_ - block_offset);
+        const int64_t base_row =
+            static_cast<int64_t>(physical_block) * block_size_ + block_offset;
+        for (uint32_t i = 0; i < take; ++i) {
+            out_rows.push_back(base_row + static_cast<int64_t>(i));
+        }
+        pos += take;
+        remaining -= take;
+    }
+
+    sequence.kv_seq_len = new_kv_seq_len;
+    return PagedKvStatus::Ok;
+}
+
 PagedKvStatus PagedKvPool::rollback_append(
         PagedKvSequenceHandle handle, uint32_t token_count) {
     const PagedKvStatus status = validate(handle);
@@ -371,12 +439,21 @@ PagedKvStatus PagedKvPool::pin_prefix_blocks(
 PagedKvStatus PagedKvPool::unpin_prefix_blocks(
         const std::vector<uint32_t> & blocks) {
     if (blocks.empty()) return PagedKvStatus::Ok;
-    std::vector<uint32_t> sorted(blocks.begin(), blocks.end());
-    std::sort(sorted.begin(), sorted.end());
-    for (size_t i = 0; i < sorted.size(); ) {
+    uint32_t stack_buf[256];
+    std::vector<uint32_t> heap_buf;
+    uint32_t * sorted = stack_buf;
+    const size_t n = blocks.size();
+    if (n <= 256) {
+        std::copy(blocks.begin(), blocks.end(), stack_buf);
+    } else {
+        heap_buf.assign(blocks.begin(), blocks.end());
+        sorted = heap_buf.data();
+    }
+    std::sort(sorted, sorted + n);
+    for (size_t i = 0; i < n; ) {
         const uint32_t block = sorted[i];
         size_t j = i + 1;
-        while (j < sorted.size() && sorted[j] == block) ++j;
+        while (j < n && sorted[j] == block) ++j;
         const size_t req_count = j - i;
         if (block >= physical_block_count_ || pin_refcounts_[block] < req_count) {
             return PagedKvStatus::InvalidArgument;

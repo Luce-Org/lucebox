@@ -17,6 +17,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <limits>
+#include <optional>
 #include <unordered_map>
 #include <vector>
 
@@ -159,6 +160,18 @@ public:
     PagedKvAppendResult append(PagedKvSequenceHandle handle,
                               uint32_t token_count,
                               bool only_first_last_slots = false);
+
+    // Zero-alloc variant of append() writing flat physical rows and newly
+    // entered blocks into caller-owned scratch vectors (preserving capacity).
+    // When `expected_start_pos` is set, rejects with InvalidArgument before
+    // mutating the sequence if `kv_seq_len != *expected_start_pos`.
+    PagedKvStatus append_rows_into(
+        PagedKvSequenceHandle handle,
+        uint32_t token_count,
+        std::vector<int64_t> & out_rows,
+        std::vector<int32_t> & out_new_blocks,
+        int & out_first_new_block,
+        std::optional<uint32_t> expected_start_pos = std::nullopt);
 
     // Reverse the most recent `token_count` appended rows. Pages made
     // invisible by the rewind stay owned as private reservations, so the

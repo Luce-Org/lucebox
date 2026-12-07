@@ -519,11 +519,28 @@ bool Qwen35Backend::init() {
     // Paged mode sizes the KV cache to whole blocks; otherwise KVFlash
     // decides the allocation (0 = full max_ctx).
     const int n_slots = concurrent_slots();
+    ggml_backend_dev_t target_dev =
+        target_backend_ ? ggml_backend_get_device(target_backend_) : nullptr;
+    bool discrete_gpu =
+        target_dev &&
+        ggml_backend_dev_type(target_dev) == GGML_BACKEND_DEVICE_TYPE_GPU &&
+        std::getenv("GGML_CUDA_ENABLE_UNIFIED_MEMORY") == nullptr;
+    if (discrete_gpu && cfg_.device.gpu >= 0) {
+        cudaDeviceProp prop{};
+        if (cudaGetDeviceProperties(&prop, cfg_.device.gpu) == cudaSuccess) {
+            if (prop.integrated != 0) discrete_gpu = false;
+        } else {
+            (void)cudaGetLastError();
+        }
+    }
+    const bool multi_slot_discrete = n_slots >= 4 && discrete_gpu;
     const int max_concurrent_prefills = n_slots > 1
         ? std::clamp(
-              env_int_or_default("LUCE_MAX_CONCURRENT_PREFILLS", 8),
-              1, std::min(n_slots, 8))
+              env_int_or_default("LUCE_MAX_CONCURRENT_PREFILLS", n_slots),
+              1, n_slots)
         : 1;
+    const int mixed_prefill_chunk = multi_slot_discrete ? 1024 : 512;
+    const double mixed_prefill_time_share = multi_slot_discrete ? 0.75 : 0.5;
     const int mixed_prefill_tokens = std::max(
         1, env_int_or_default("LUCE_MIXED_PREFILL_TOKENS", 2048));
     const int long_mixed_prefill_tokens = std::max(
@@ -691,7 +708,8 @@ bool Qwen35Backend::init() {
                 dead_scratch_row, fixed_chain,
                 max_concurrent_prefills, mixed_prefill_tokens,
                 long_mixed_prefill_tokens, long_prefill_threshold,
-                idle_prefill_tokens, prefill_quantum);
+                idle_prefill_tokens, prefill_quantum,
+                mixed_prefill_chunk, mixed_prefill_time_share);
             if (fixed_chain.enabled) {
                 std::fprintf(stderr,
                     "[parallel-chain] fixed DFlash2 width=%d, "
@@ -699,12 +717,13 @@ bool Qwen35Backend::init() {
                     fixed_chain.width);
             }
             std::printf("[parallel] %d decode slots, up to %d packed prefills "
-                        "(mixed short/long %d/%d at >=%d tokens, "
+                        "(mixed short/long %d/%d chunk %d share %.2f at >=%d tokens, "
                         "idle %d, quantum %d), "
                         "pool %u blocks x %u tokens"
                         " (%lld shared tokens, per-seq max_ctx %d)\n",
                         n_slots, max_concurrent_prefills,
                         mixed_prefill_tokens, long_mixed_prefill_tokens,
+                        mixed_prefill_chunk, mixed_prefill_time_share,
                         long_prefill_threshold, idle_prefill_tokens, prefill_quantum,
                         paged_kv_pool_->physical_block_count(),
                         paged_kv_pool_->block_size(),

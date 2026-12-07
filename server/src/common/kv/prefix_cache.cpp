@@ -13,17 +13,29 @@
 
 namespace luce::common {
 
+// ─── Fast structural prefix hashing ───────────────────────────────────────
+
+static inline uint64_t prefix_hash64_step(uint64_t h, int32_t tok) {
+    h ^= static_cast<uint64_t>(static_cast<uint32_t>(tok)) + 0x9e3779b97f4a7c15ULL;
+    h *= 0xbf58476d1ce4e5b9ULL;
+    h ^= h >> 27;
+    return h;
+}
+
+static uint64_t prefix_rolling_hash64(const int32_t * ids, int len) {
+    uint64_t h = 0;
+    for (int i = 0; i < len; ++i) {
+        h = prefix_hash64_step(h, ids[i]);
+    }
+    return h;
+}
+
 // ─── Prefix-aware eviction ──────────────────────────────────────────────
 
 // True iff `a` is a strict (shorter) prefix of b[0, b_len).
 static bool is_strict_prefix(const std::vector<int32_t> & a,
                              const int32_t * b, size_t b_len) {
     return a.size() < b_len && std::equal(a.begin(), a.end(), b);
-}
-
-static bool is_strict_prefix(const std::vector<int32_t> & a,
-                             const std::vector<int32_t> & b) {
-    return is_strict_prefix(a, b.data(), b.size());
 }
 
 int select_inline_evict_victim(const std::vector<const std::vector<int32_t> *> & ids_lru,
@@ -42,46 +54,167 @@ int select_inline_evict_victim(const std::vector<const std::vector<int32_t> *> &
         return i == skip_index ||
                (held_lru && i < (int)held_lru->size() && (*held_lru)[(size_t)i]);
     };
-    auto is_ancestor = [&](int i) {
-        for (int j = 0; j < n; j++) {
-            if (j == i) continue;
-            if (is_strict_prefix(*ids_lru[i], *ids_lru[j])) return true;
+
+    // Precompute prefix-tree relationships (is_ancestor, has_ancestor,
+    // behind_served) without O(N^2 * L) full-vector std::equal() scans.
+    std::vector<bool> is_ancestor((size_t)n, false);
+    std::vector<bool> has_ancestor((size_t)n, false);
+    std::vector<bool> behind_served((size_t)n, false);
+
+    if (n > 1) {
+        struct EntryMeta {
+            size_t len;
+            uint64_t hash64;
+            int idx;
+        };
+        std::vector<EntryMeta> metas((size_t)n);
+        std::vector<size_t> uniq_lens;
+        uniq_lens.reserve((size_t)n);
+        size_t max_len = 0;
+        for (int i = 0; i < n; ++i) {
+            const size_t l = ids_lru[(size_t)i]->size();
+            metas[(size_t)i] = {l, 0, i};
+            uniq_lens.push_back(l);
+            if (l > max_len) max_len = l;
         }
-        return false;
-    };
-    auto has_ancestor = [&](int i) {
-        for (int j = 0; j < n; j++) {
-            if (j == i) continue;
-            if (is_strict_prefix(*ids_lru[j], *ids_lru[i])) return true;
+        std::sort(uniq_lens.begin(), uniq_lens.end());
+        uniq_lens.erase(std::unique(uniq_lens.begin(), uniq_lens.end()), uniq_lens.end());
+
+        if (uniq_lens.size() > 1) {
+            for (int i = 0; i < n; ++i) {
+                const auto & vec = *ids_lru[(size_t)i];
+                // Entries at max_len can never be strict prefixes of any other entry.
+                if (vec.size() < max_len) {
+                    metas[(size_t)i].hash64 =
+                        prefix_rolling_hash64(vec.data(), (int)vec.size());
+                }
+            }
+            std::vector<EntryMeta> buckets = metas;
+            std::sort(buckets.begin(), buckets.end(),
+                [](const EntryMeta & a, const EntryMeta & b) {
+                    if (a.len != b.len) return a.len < b.len;
+                    if (a.hash64 != b.hash64) return a.hash64 < b.hash64;
+                    return a.idx < b.idx;
+                });
+
+            std::vector<int> desc_order((size_t)n);
+            for (int i = 0; i < n; ++i) desc_order[(size_t)i] = i;
+            std::sort(desc_order.begin(), desc_order.end(),
+                [&](int a, int b) { return metas[(size_t)a].len > metas[(size_t)b].len; });
+
+            std::vector<int> parent_of((size_t)n, -1);
+            std::vector<uint64_t> prefix_hashes(uniq_lens.size(), 0);
+
+            auto find_bucket = [&](size_t len, uint64_t h) -> std::pair<int, int> {
+                auto it = std::lower_bound(buckets.begin(), buckets.end(),
+                    EntryMeta{len, h, -1},
+                    [](const EntryMeta & a, const EntryMeta & b) {
+                        if (a.len != b.len) return a.len < b.len;
+                        return a.hash64 < b.hash64;
+                    });
+                const int start = (int)(it - buckets.begin());
+                int end = start;
+                while (end < n && buckets[(size_t)end].len == len &&
+                       buckets[(size_t)end].hash64 == h) {
+                    ++end;
+                }
+                return {start, end};
+            };
+
+            // Process entries longest-to-shortest and link each entry to its
+            // deepest strict-prefix ancestor (parent_of[j]). Because strict
+            // prefix is transitive, walking parent_of covers all ancestor/
+            // descendant relationships in O(N * L) hash steps and O(N)
+            // std::equal() checks.
+            for (int j : desc_order) {
+                const size_t len_j = metas[(size_t)j].len;
+                auto it_m = std::lower_bound(uniq_lens.begin(), uniq_lens.end(), len_j);
+                const int m_count = (int)(it_m - uniq_lens.begin());
+                if (m_count <= 0) continue;
+
+                const auto & vec_j = *ids_lru[(size_t)j];
+                const size_t max_prefix_len = uniq_lens[(size_t)(m_count - 1)];
+                uint64_t h = 0;
+                int m = 0;
+                if (uniq_lens[0] == 0) {
+                    prefix_hashes[0] = 0;
+                    m = 1;
+                }
+                for (size_t p = 0; p < max_prefix_len; ++p) {
+                    h = prefix_hash64_step(h, vec_j[p]);
+                    if (m < m_count && p + 1 == uniq_lens[(size_t)m]) {
+                        prefix_hashes[(size_t)m] = h;
+                        ++m;
+                    }
+                }
+
+                for (int k = m_count - 1; k >= 0; --k) {
+                    const size_t cand_len = uniq_lens[(size_t)k];
+                    const auto range = find_bucket(cand_len, prefix_hashes[(size_t)k]);
+                    int matched_parent = -1;
+                    for (int b = range.first; b < range.second; ++b) {
+                        const int i = buckets[(size_t)b].idx;
+                        const auto & vec_i = *ids_lru[(size_t)i];
+                        if (std::equal(vec_i.begin(), vec_i.end(), vec_j.begin())) {
+                            is_ancestor[(size_t)i] = true;
+                            if (matched_parent < 0) matched_parent = i;
+                        }
+                    }
+                    if (matched_parent >= 0) {
+                        has_ancestor[(size_t)j] = true;
+                        parent_of[(size_t)j] = matched_parent;
+                        break;
+                    }
+                }
+            }
+
+            if (skip_index >= 0 && skip_index < n) {
+                int p = parent_of[(size_t)skip_index];
+                while (p >= 0) {
+                    const size_t p_len = metas[(size_t)p].len;
+                    const uint64_t p_hash = metas[(size_t)p].hash64;
+                    const auto range = find_bucket(p_len, p_hash);
+                    if (range.second - range.first == 1) {
+                        behind_served[(size_t)p] = true;
+                    } else {
+                        const auto & vec_p = *ids_lru[(size_t)p];
+                        for (int b = range.first; b < range.second; ++b) {
+                            const int idx = buckets[(size_t)b].idx;
+                            if (idx == p ||
+                                std::equal(vec_p.begin(), vec_p.end(),
+                                           ids_lru[(size_t)idx]->begin())) {
+                                behind_served[(size_t)idx] = true;
+                            }
+                        }
+                    }
+                    p = parent_of[(size_t)p];
+                }
+            }
         }
-        return false;
-    };
+    }
+
     // A turn kept between a conversation's head and its newest snapshot only
     // serves an edit of the last message: it goes first. Not the ones behind
     // skip_index: that conversation is being served, and its way back is
     // worth more than the leaf of one that is not (they go once no such
     // leaf is left, below).
-    auto behind_served = [&](int i) {
-        return skip_index >= 0 && skip_index < n && i != skip_index &&
-               is_strict_prefix(*ids_lru[i], *ids_lru[skip_index]);
-    };
     for (int i = 0; i < n; i++) {
-        if (is_skipped(i) || is_protected(i) || behind_served(i)) continue;
-        if (is_ancestor(i) && has_ancestor(i)) return i;
+        if (is_skipped(i) || is_protected(i) || behind_served[(size_t)i]) continue;
+        if (is_ancestor[(size_t)i] && has_ancestor[(size_t)i]) return i;
     }
     // Oldest-first scan: prefer an unprotected leaf so sticky tools pins
     // survive. skip_index (the in-flight restore source) is never a victim.
     int oldest_protected_leaf = -1;
     for (int i = 0; i < n; i++) {
         if (is_skipped(i)) continue;
-        if (is_ancestor(i)) continue;
+        if (is_ancestor[(size_t)i]) continue;
         if (!is_protected(i)) return i;  // oldest unprotected leaf
         if (oldest_protected_leaf < 0) oldest_protected_leaf = i;
     }
     // No other conversation has a leaf to give: the served one's own turns.
     for (int i = 0; i < n; i++) {
-        if (is_skipped(i) || is_protected(i) || !behind_served(i)) continue;
-        if (is_ancestor(i) && has_ancestor(i)) return i;
+        if (is_skipped(i) || is_protected(i) || !behind_served[(size_t)i]) continue;
+        if (is_ancestor[(size_t)i] && has_ancestor[(size_t)i]) return i;
     }
     if (skip_index >= 0) {
         // No unprotected leaf outside the restore source — e.g. a linearly
@@ -93,7 +226,7 @@ int select_inline_evict_victim(const std::vector<const std::vector<int32_t> *> &
         int shallowest_ancestor = -1;
         for (int i = 0; i < n; i++) {
             if (is_skipped(i) || is_protected(i)) continue;
-            if (!is_ancestor(i)) continue;
+            if (!is_ancestor[(size_t)i]) continue;
             if (shallowest_ancestor < 0 ||
                 ids_lru[i]->size() < ids_lru[(size_t)shallowest_ancestor]->size()) {
                 shallowest_ancestor = i;
@@ -140,7 +273,31 @@ PrefixCache::PrefixCache(int cap, const Tokenizer & tokenizer,
     }
 }
 
-// ── LRU helpers ─────────────────────────────────────────────────────────
+// ── LRU & structural index helpers ──────────────────────────────────────
+
+void PrefixCache::ensure_len_index() const {
+    if (!len_index_dirty_) return;
+    len_index_.clear();
+    len_index_.reserve(entries_.size());
+    for (int i = 0; i < (int)entries_.size(); ++i) {
+        const LruEntry & e = entries_[(size_t)i];
+        len_index_.push_back({(int)e.ids.size(), i, e.fp64, e.rolling_hash64});
+    }
+    std::sort(len_index_.begin(), len_index_.end(),
+        [](const LenIndexEntry & a, const LenIndexEntry & b) {
+            if (a.len != b.len) return a.len < b.len;
+            return a.idx < b.idx;
+        });
+    len_index_dirty_ = false;
+}
+
+bool PrefixCache::is_strict_prefix_entry(int anc_idx, int desc_idx) const {
+    const LruEntry & anc = entries_[(size_t)anc_idx];
+    const LruEntry & desc = entries_[(size_t)desc_idx];
+    if (anc.ids.size() >= desc.ids.size()) return false;
+    if (anc.fp64 != prefix_fp64(desc.ids.data(), (int)anc.ids.size())) return false;
+    return std::equal(anc.ids.begin(), anc.ids.end(), desc.ids.begin());
+}
 
 int PrefixCache::find_entry(const PrefixHash & h) const {
     for (int i = 0; i < (int)entries_.size(); i++) {
@@ -158,13 +315,12 @@ int PrefixCache::find_slot_entry(int slot) const {
 
 int PrefixCache::kv_source_index(int idx) const {
     if (idx < 0 || idx >= (int)entries_.size() || !entries_[(size_t)idx].state_only) return -1;
-    const auto & ids = entries_[(size_t)idx].ids;
     // Most recently used first: the live conversation's own snapshot when it
     // has one. A slot a capture in flight writes or evicts is not a source.
     for (int i = (int)entries_.size() - 1; i >= 0; --i) {
         const auto & other = entries_[(size_t)i];
         if (i == idx || other.state_only || capture_holds(other.slot)) continue;
-        if (is_strict_prefix(ids, other.ids)) return i;
+        if (is_strict_prefix_entry(idx, i)) return i;
     }
     return -1;
 }
@@ -176,15 +332,37 @@ int PrefixCache::kv_source_slot(int slot) const {
 
 int PrefixCache::fast_cached_prefix_len(
         const std::vector<int32_t> & prompt_ids) const {
-    if (disabled()) return 0;
-    int best = 0;
-    for (int i = 0; i < (int)entries_.size(); ++i) {
-        const LruEntry & e = entries_[(size_t)i];
-        if ((int)e.ids.size() <= best || !is_strict_prefix(e.ids, prompt_ids)) continue;
-        if (e.state_only && kv_source_index(i) < 0) continue;
-        best = (int)e.ids.size();
+    if (disabled() || entries_.empty() || prompt_ids.size() <= 1) return 0;
+    const int limit = (int)prompt_ids.size() - 1;
+    ensure_len_index();
+    auto end_it = std::upper_bound(
+        len_index_.begin(), len_index_.end(), limit,
+        [](int val, const LenIndexEntry & e) { return val < e.len; });
+    int cur_pos = static_cast<int>(end_it - len_index_.begin());
+    int cached_fp_len = -1;
+    uint64_t cached_fp = 0;
+    while (cur_pos > 0) {
+        const int group_len = len_index_[(size_t)(cur_pos - 1)].len;
+        int group_start = cur_pos - 1;
+        while (group_start > 0 && len_index_[(size_t)(group_start - 1)].len == group_len) {
+            --group_start;
+        }
+        if (group_len <= 0) break;
+        if (cached_fp_len != group_len) {
+            cached_fp_len = group_len;
+            cached_fp = prefix_fp64(prompt_ids.data(), group_len);
+        }
+        for (int k = group_start; k < cur_pos; ++k) {
+            const LenIndexEntry & ie = len_index_[(size_t)k];
+            if (ie.fp64 != cached_fp) continue;
+            const LruEntry & e = entries_[(size_t)ie.idx];
+            if (!std::equal(e.ids.begin(), e.ids.end(), prompt_ids.begin())) continue;
+            if (e.state_only && kv_source_index(ie.idx) < 0) continue;
+            return group_len;
+        }
+        cur_pos = group_start;
     }
-    return best;
+    return 0;
 }
 
 int PrefixCache::tokens(int slot) const {
@@ -219,8 +397,9 @@ std::vector<int> PrefixCache::take_orphaned_state_backups(std::vector<int> * tok
         const auto & entry = entries_[(size_t)i];
         if (!entry.state_only) continue;
         bool extended = false;
-        for (const auto & other : entries_) {
-            if (!other.state_only && is_strict_prefix(entry.ids, other.ids)) {
+        for (int j = 0; j < (int)entries_.size(); ++j) {
+            const auto & other = entries_[(size_t)j];
+            if (!other.state_only && is_strict_prefix_entry(i, j)) {
                 extended = true;
                 break;
             }
@@ -252,6 +431,7 @@ void PrefixCache::erase_inline_entry(int idx) {
     resident_bytes_count_.store(
         (uint64_t)resident_bytes_, std::memory_order_relaxed);
     entries_.erase(entries_.begin() + idx);
+    len_index_dirty_ = true;
     entries_size_count_.fetch_sub(1, std::memory_order_relaxed);
 }
 
@@ -260,6 +440,7 @@ void PrefixCache::move_to_end(int idx) {
     auto e = std::move(entries_[idx]);
     entries_.erase(entries_.begin() + idx);
     entries_.push_back(std::move(e));
+    len_index_dirty_ = true;
 }
 
 int PrefixCache::find_full_entry(const PrefixHash & h) const {
@@ -298,12 +479,18 @@ std::pair<int, int> PrefixCache::lookup_impl(
         int max_prefix_tokens,
         bool record_hit,
         const std::vector<int> * precomputed_boundaries) {
-    if (disabled_ || max_prefix_tokens <= 0) return {-1, 0};
+    (void)precomputed_boundaries;
+    if (disabled_ || max_prefix_tokens <= 0 || entries_.empty()) return {-1, 0};
 
-    std::vector<int> computed_boundaries;
-    const std::vector<int> & boundaries = precomputed_boundaries
-        ? *precomputed_boundaries
-        : (computed_boundaries = find_all_boundaries(prompt_ids, markers_));
+    const int limit = std::min<int>((int)prompt_ids.size(), max_prefix_tokens);
+    if (limit <= 0) return {-1, 0};
+
+    ensure_len_index();
+    auto end_it = std::upper_bound(
+        len_index_.begin(), len_index_.end(), limit,
+        [](int val, const LenIndexEntry & e) { return val < e.len; });
+    if (end_it == len_index_.begin()) return {-1, 0};
+
     int best_slot = -1, best_len = 0;
     int best_idx = -1;
     // A state-only entry restores with the rows of a deeper resident one.
@@ -311,43 +498,56 @@ std::pair<int, int> PrefixCache::lookup_impl(
         return !entries_[(size_t)idx].state_only || kv_source_index(idx) >= 0;
     };
 
-    for (int cut : boundaries) {
-        if (cut > max_prefix_tokens) continue;
-        auto key = hash_prefix(prompt_ids.data(), cut);
-        int idx = find_entry(key);
-        if (idx >= 0) {
-            const int committed = (int)entries_[idx].ids.size();
-            if (committed != cut) {
-                // Slot was refreshed in-place at a deeper boundary; a shallow
-                // hash→slot entry would restore the wrong cur_pos.
-                std::fprintf(stderr,
-                    "[pc] lookup stale slot=%d key_cut=%d committed=%d — evicting\n",
-                    entries_[idx].slot, cut, committed);
-                erase_inline_entry(idx);
+    // Scan indexed lengths from longest (<= limit) down to shortest. Entries
+    // within each length group are ordered by ascending `idx`, so iterating a
+    // group forward picks the oldest usable match and stops immediately once
+    // the longest matching prefix is found.
+    int cur_pos = static_cast<int>(end_it - len_index_.begin());
+    int cached_fp_len = -1;
+    uint64_t cached_fp = 0;
+    int fp_collisions = 0;
+    std::vector<uint64_t> prompt_rolling;
+
+    while (cur_pos > 0) {
+        const int group_len = len_index_[(size_t)(cur_pos - 1)].len;
+        int group_start = cur_pos - 1;
+        while (group_start > 0 && len_index_[(size_t)(group_start - 1)].len == group_len) {
+            --group_start;
+        }
+        if (group_len <= 0) break;
+
+        if (cached_fp_len != group_len) {
+            cached_fp_len = group_len;
+            cached_fp = prefix_fp64(prompt_ids.data(), group_len);
+        }
+
+        for (int k = group_start; k < cur_pos; ++k) {
+            const LenIndexEntry & ie = len_index_[(size_t)k];
+            if (ie.fp64 != cached_fp) continue;
+            if (!prompt_rolling.empty() &&
+                ie.rolling_hash64 != prompt_rolling[(size_t)group_len - 1]) {
                 continue;
             }
-            if (cut > best_len && usable(idx)) {
-                best_slot = entries_[idx].slot;
-                best_len = cut;
-                best_idx = idx;
+            const auto & e = entries_[(size_t)ie.idx];
+            if (!std::equal(e.ids.begin(), e.ids.end(), prompt_ids.begin())) {
+                if (++fp_collisions >= 2 && prompt_rolling.empty()) {
+                    prompt_rolling.resize((size_t)group_len);
+                    uint64_t h = 0;
+                    for (int p = 0; p < group_len; ++p) {
+                        h = prefix_hash64_step(h, prompt_ids[(size_t)p]);
+                        prompt_rolling[(size_t)p] = h;
+                    }
+                }
+                continue;
             }
+            if (!usable(ie.idx)) continue;
+            best_slot = e.slot;
+            best_len = group_len;
+            best_idx = ie.idx;
+            break;
         }
-    }
-
-    // Match committed entry prefixes directly. Required for PPP mid-message
-    // pin_end cuts that are not chat-template boundaries.
-    for (int i = 0; i < (int)entries_.size(); ++i) {
-        const auto & e = entries_[(size_t)i];
-        const int len = (int)e.ids.size();
-        if (len <= best_len || len > (int)prompt_ids.size() ||
-            len > max_prefix_tokens) continue;
-        if (!std::equal(e.ids.begin(), e.ids.end(), prompt_ids.begin())) {
-            continue;
-        }
-        if (!usable(i)) continue;
-        best_slot = e.slot;
-        best_len = len;
-        best_idx = i;
+        if (best_idx >= 0) break;
+        cur_pos = group_start;
     }
 
     if (best_idx >= 0 && record_hit)
@@ -760,9 +960,7 @@ PrefixCache::InlineReservation PrefixCache::reserve_inline_snap(
         if (!fits(planned_victim)) {
             const auto is_leaf = [&](int candidate) {
                 for (int i = 0; i < (int)entries_.size(); ++i) {
-                    if (i != candidate &&
-                        is_strict_prefix(entries_[(size_t)candidate].ids,
-                                         entries_[(size_t)i].ids)) {
+                    if (i != candidate && is_strict_prefix_entry(candidate, i)) {
                         return false;
                     }
                 }
@@ -771,9 +969,7 @@ PrefixCache::InlineReservation PrefixCache::reserve_inline_snap(
             const auto is_middle = [&](int candidate) {
                 if (is_leaf(candidate)) return false;
                 for (int i = 0; i < (int)entries_.size(); ++i) {
-                    if (i != candidate &&
-                        is_strict_prefix(entries_[(size_t)i].ids,
-                                         entries_[(size_t)candidate].ids)) {
+                    if (i != candidate && is_strict_prefix_entry(i, candidate)) {
                         return true;
                     }
                 }
@@ -843,7 +1039,9 @@ PrefixCache::InlineReservation PrefixCache::reserve_inline_snap(
                             entry.slot == restore_source_slot) continue;
                         if (slot_reserved(entry.slot) ||
                             slot_credited(entry.slot)) continue;
-                        if (is_strict_prefix(entry.ids, prompt_ids.data(),
+                        if (entry.ids.size() < (size_t)target_cut &&
+                            entry.fp64 == prefix_fp64(prompt_ids.data(), (int)entry.ids.size()) &&
+                            is_strict_prefix(entry.ids, prompt_ids.data(),
                                              (size_t)target_cut)) continue;
                         const bool leaf = is_leaf(i);
                         if (pass == 0 ? !(entry.edit_backup && !leaf) : !leaf)
@@ -928,8 +1126,13 @@ void PrefixCache::replace_inline_entry(
     const auto key = hash_prefix(prompt_ids.data(), target_cut);
     std::vector<int32_t> ids(
         prompt_ids.begin(), prompt_ids.begin() + target_cut);
+    const uint64_t fp64 = prefix_fp64(ids.data(), target_cut);
+    const uint64_t rolling_hash64 = prefix_rolling_hash64(ids.data(), target_cut);
     entries_.push_back(
         {key, slot, std::move(ids), protect, resident_bytes});
+    entries_.back().fp64 = fp64;
+    entries_.back().rolling_hash64 = rolling_hash64;
+    len_index_dirty_ = true;
     if (protect) {
         const auto boundaries = find_all_boundaries(prompt_ids, markers_);
         int len = (int)prompt_ids.size();
@@ -1065,7 +1268,11 @@ std::vector<int> PrefixCache::superseded_entries(
     int shallowest = -1;
     for (int i = 0; i < (int)entries_.size(); ++i) {
         const auto & entry = entries_[(size_t)i];
-        if (!is_strict_prefix(entry.ids, ids, len)) continue;
+        if (entry.ids.size() >= len ||
+            entry.fp64 != prefix_fp64(ids, (int)entry.ids.size()) ||
+            !is_strict_prefix(entry.ids, ids, len)) {
+            continue;
+        }
         if (shallowest < 0 ||
             entry.ids.size() < entries_[(size_t)shallowest].ids.size()) {
             shallowest = i;
@@ -1191,7 +1398,7 @@ bool PrefixCache::persist_on_evict(int slot) const {
     if (entry.state_only) return false;  // not a whole state
     if (!entry.edit_backup || entry.protect) return true;
     for (int i = 0; i < (int)entries_.size(); ++i) {
-        if (i != idx && is_strict_prefix(entry.ids, entries_[(size_t)i].ids)) {
+        if (i != idx && is_strict_prefix_entry(idx, i)) {
             return false;  // its conversation's deeper snapshot is resident
         }
     }
@@ -1335,6 +1542,8 @@ void PrefixCache::mark_all_cleared() {
     if (disabled_) return;
     int n = (int)entries_.size();
     entries_.clear();
+    len_index_.clear();
+    len_index_dirty_ = true;
     entries_size_count_.store(0, std::memory_order_relaxed);
     resident_bytes_ = 0;
     resident_bytes_count_.store(0, std::memory_order_relaxed);

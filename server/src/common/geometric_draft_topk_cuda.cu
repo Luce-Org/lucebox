@@ -4,10 +4,13 @@
 #include "geometric_draft_topk_cuda.h"
 
 #include <cuda_runtime.h>
+#include <cuda_fp16.h>
 #include <cfloat>
+#include <climits>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 
 namespace luce::common {
 
@@ -16,6 +19,8 @@ namespace {
 constexpr int kMaxK    = 16;    // ddtree_K is 8, the DFlash 2 selector uses 16; K>kMaxK → CPU fallback
 constexpr int kBlock   = 256;   // threads per block (power of two for the reduction)
 constexpr int kMaxSplit = 128;  // max vocab splits per position (combine-block cap)
+constexpr int kSelBlock = 64;   // threads per lane block for fused DFlash2 selector
+constexpr int kMaxSelectorRank = 2048;
 
 // The workload is tiny in rows (n_positions ~ 15) but huge in vocab (~152k),
 // so it is purely DRAM-bandwidth bound: ~9 MB to read per call. We 
@@ -116,15 +121,18 @@ __global__ void geometric_draft_topk_partial(const float * __restrict__ logits,
         // Tail elements past the last full float4 (only when vocab % 4 != 0);
         // the last split owns them so no id is scanned twice.
         if (s == split - 1) {
-            for (int j = (vocab4 << 2) + tid; j < vocab; j += kBlock)
-                LUCE_TOPK_CONSUME(li[j], j);
+            for (int64_t j = (static_cast<int64_t>(vocab4) << 2) + tid;
+                 j < vocab; j += kBlock) {
+                LUCE_TOPK_CONSUME(li[j], static_cast<int>(j));
+            }
         }
     } else {
-        const int chunk = (vocab + split - 1) / split;
-        const int begin = s * chunk;
-        const int end   = min(begin + chunk, vocab);
-        for (int j = begin + tid; j < end; j += kBlock)
-            LUCE_TOPK_CONSUME(li[j], j);
+        const int64_t chunk = (static_cast<int64_t>(vocab) + split - 1) / split;
+        const int64_t begin = static_cast<int64_t>(s) * chunk;
+        const int64_t end   = min(begin + chunk, static_cast<int64_t>(vocab));
+        for (int64_t j = begin + tid; j < end; j += kBlock) {
+            LUCE_TOPK_CONSUME(li[j], static_cast<int>(j));
+        }
     }
 
     // ---- block reduction over kBlock threads ------------------------------
@@ -254,12 +262,18 @@ struct Scratch {
     int       device   = -1;
     size_t    cap       = 0;       // output elements (n_positions*K)
     size_t    part_cap  = 0;       // partial-list elements (n_positions*split*kMaxK)
+    size_t    sel_lanes_cap = 0;   // selector last_tokens capacity
+    size_t    sel_out_cap   = 0;   // selector out_tokens capacity
     float *   d_lp      = nullptr;
     int32_t * d_ids     = nullptr;
     float *   d_pmax    = nullptr; // [n_positions*split]
     float *   d_psum    = nullptr; // [n_positions*split]
     float *   d_pv      = nullptr; // [n_positions*split*kMaxK]
     int32_t * d_pi      = nullptr; // [n_positions*split*kMaxK]
+    int32_t * d_last_tokens = nullptr;
+    int32_t * d_out_tokens  = nullptr;
+    int32_t * h_pinned_last = nullptr;
+    int32_t * h_pinned_out  = nullptr;
 
     Scratch() = default;
     Scratch(const Scratch &) = delete;
@@ -269,24 +283,34 @@ struct Scratch {
     void reset() {
         if (device < 0) return;
         int previous = -1;
-        cudaGetDevice(&previous);
-        if (previous != device) cudaSetDevice(device);
-        if (d_lp) cudaFree(d_lp);
+        (void)cudaGetDevice(&previous);
+        if (previous != device) (void)cudaSetDevice(device);
+        if (d_lp) (void)cudaFree(d_lp);
         d_lp = nullptr;
-        if (d_ids) cudaFree(d_ids);
+        if (d_ids) (void)cudaFree(d_ids);
         d_ids = nullptr;
-        if (d_pmax) cudaFree(d_pmax);
+        if (d_pmax) (void)cudaFree(d_pmax);
         d_pmax = nullptr;
-        if (d_psum) cudaFree(d_psum);
+        if (d_psum) (void)cudaFree(d_psum);
         d_psum = nullptr;
-        if (d_pv) cudaFree(d_pv);
+        if (d_pv) (void)cudaFree(d_pv);
         d_pv = nullptr;
-        if (d_pi) cudaFree(d_pi);
+        if (d_pi) (void)cudaFree(d_pi);
         d_pi = nullptr;
-        if (previous >= 0 && previous != device) cudaSetDevice(previous);
+        if (d_last_tokens) (void)cudaFree(d_last_tokens);
+        d_last_tokens = nullptr;
+        if (d_out_tokens) (void)cudaFree(d_out_tokens);
+        d_out_tokens = nullptr;
+        if (h_pinned_last) (void)cudaFreeHost(h_pinned_last);
+        h_pinned_last = nullptr;
+        if (h_pinned_out) (void)cudaFreeHost(h_pinned_out);
+        h_pinned_out = nullptr;
+        if (previous >= 0 && previous != device) (void)cudaSetDevice(previous);
         device = -1;
         cap = 0;
         part_cap = 0;
+        sel_lanes_cap = 0;
+        sel_out_cap = 0;
     }
 };
 thread_local Scratch scratch;
@@ -314,10 +338,193 @@ fail:
     return false;
 }
 
+bool ensure_selector_scratch(int device, size_t n_lanes, size_t n_out) {
+    if (scratch.device != device) return false;
+    if (scratch.sel_lanes_cap < n_lanes) {
+        if (scratch.d_last_tokens) (void)cudaFree(scratch.d_last_tokens);
+        scratch.d_last_tokens = nullptr;
+        if (scratch.h_pinned_last) (void)cudaFreeHost(scratch.h_pinned_last);
+        scratch.h_pinned_last = nullptr;
+        scratch.sel_lanes_cap = 0;
+        if (cudaMalloc(&scratch.d_last_tokens, n_lanes * sizeof(int32_t)) != cudaSuccess ||
+            cudaMallocHost(&scratch.h_pinned_last, n_lanes * sizeof(int32_t)) != cudaSuccess) {
+            if (scratch.d_last_tokens) (void)cudaFree(scratch.d_last_tokens);
+            scratch.d_last_tokens = nullptr;
+            if (scratch.h_pinned_last) (void)cudaFreeHost(scratch.h_pinned_last);
+            scratch.h_pinned_last = nullptr;
+            return false;
+        }
+        scratch.sel_lanes_cap = n_lanes;
+    }
+    if (scratch.sel_out_cap < n_out) {
+        if (scratch.d_out_tokens) (void)cudaFree(scratch.d_out_tokens);
+        scratch.d_out_tokens = nullptr;
+        if (scratch.h_pinned_out) (void)cudaFreeHost(scratch.h_pinned_out);
+        scratch.h_pinned_out = nullptr;
+        scratch.sel_out_cap = 0;
+        if (cudaMalloc(&scratch.d_out_tokens, n_out * sizeof(int32_t)) != cudaSuccess ||
+            cudaMallocHost(&scratch.h_pinned_out, n_out * sizeof(int32_t)) != cudaSuccess) {
+            if (scratch.d_out_tokens) (void)cudaFree(scratch.d_out_tokens);
+            scratch.d_out_tokens = nullptr;
+            if (scratch.h_pinned_out) (void)cudaFreeHost(scratch.h_pinned_out);
+            scratch.h_pinned_out = nullptr;
+            return false;
+        }
+        scratch.sel_out_cap = n_out;
+    }
+    return true;
+}
+
+struct CodebookReaderF32 {
+    __device__ __forceinline__ static float load(const void * ptr, size_t idx) {
+        return reinterpret_cast<const float *>(ptr)[idx];
+    }
+};
+
+struct CodebookReaderF16 {
+    __device__ __forceinline__ static float load(const void * ptr, size_t idx) {
+        return __half2float(reinterpret_cast<const __half *>(ptr)[idx]);
+    }
+};
+
+struct CodebookReaderBF16 {
+    __device__ __forceinline__ static float load(const void * ptr, size_t idx) {
+        const uint16_t raw = reinterpret_cast<const uint16_t *>(ptr)[idx];
+        return __uint_as_float(static_cast<uint32_t>(raw) << 16);
+    }
+};
+
+template <typename PredReader, typename SuccReader>
+__global__ void dflash2_select_chains_kernel(
+        const float * __restrict__ d_lp,
+        const int32_t * __restrict__ d_ids,
+        const float * __restrict__ d_hproj,
+        const void * __restrict__ d_pred_cb,
+        const void * __restrict__ d_succ_cb,
+        const int32_t * __restrict__ d_last_tokens,
+        int32_t * __restrict__ d_out_tokens,
+        int n_cand,
+        int q_len,
+        int codebook_vocab,
+        int rank,
+        int K) {
+    const int lane = blockIdx.x;
+    const int tid = threadIdx.x;
+
+    __shared__ float s_ph[kMaxSelectorRank];
+    __shared__ float s_scores[kMaxK];
+    __shared__ int32_t s_cand_ids[kMaxK];
+    __shared__ int32_t s_prev_tok;
+
+    if (tid == 0) {
+        const int32_t root = d_last_tokens[lane];
+        d_out_tokens[(size_t)lane * q_len + 0] = root;
+        s_prev_tok = root;
+    }
+    __syncthreads();
+
+    for (int depth = 0; depth < n_cand; ++depth) {
+        const size_t position = (size_t)lane * (size_t)n_cand + (size_t)depth;
+        const int32_t prev_tok = s_prev_tok;
+        const float * __restrict__ hid = d_hproj + position * (size_t)rank;
+
+        for (int r = tid; r < rank; r += blockDim.x) {
+            const float p = (prev_tok >= 0 && prev_tok < codebook_vocab)
+                ? PredReader::load(d_pred_cb, (size_t)prev_tok * (size_t)rank + (size_t)r)
+                : 0.0f;
+            s_ph[r] = p * hid[r];
+        }
+        if (tid < K) {
+            s_cand_ids[tid] = d_ids[position * (size_t)K + (size_t)tid];
+        }
+        __syncthreads();
+
+        if (tid < K) {
+            const size_t candidate_row = position * (size_t)K + (size_t)tid;
+            const int32_t cand_tok = s_cand_ids[tid];
+            float correction = 0.0f;
+            if (cand_tok >= 0 && cand_tok < codebook_vocab) {
+                const size_t base = (size_t)cand_tok * (size_t)rank;
+                for (int r = 0; r < rank; ++r) {
+                    correction += s_ph[r] * SuccReader::load(d_succ_cb, base + (size_t)r);
+                }
+            }
+            s_scores[tid] = d_lp[candidate_row] + correction;
+        }
+        __syncthreads();
+
+        if (tid == 0) {
+            float best_score = -INFINITY;
+            int best_candidate = -1;
+            for (int c = 0; c < K; ++c) {
+                const int32_t cid = s_cand_ids[c];
+                const float sc = s_scores[c];
+                if (cid >= 0 && cid < codebook_vocab && isfinite(sc) &&
+                    (best_candidate < 0 || sc > best_score)) {
+                    best_score = sc;
+                    best_candidate = c;
+                }
+            }
+            const int32_t chosen =
+                best_candidate >= 0 ? s_cand_ids[best_candidate] : -1;
+            d_out_tokens[(size_t)lane * q_len + depth + 1] = chosen;
+            s_prev_tok = chosen;
+        }
+        __syncthreads();
+    }
+}
+
+bool check_device_ptr(const void * ptr, int & out_dev) {
+    if (!ptr) return false;
+    cudaPointerAttributes attr{};
+    if (cudaPointerGetAttributes(&attr, ptr) != cudaSuccess) {
+        (void)cudaGetLastError();
+        return false;
+    }
+    if (attr.type != cudaMemoryTypeDevice) return false;
+    out_dev = attr.device;
+    return true;
+}
+
 inline int pow2_ceil(int x) {
     int p = 1;
     while (p < x) p <<= 1;
     return p;
+}
+
+bool launch_topk_kernels(const float * lp_in,
+                         int n_positions,
+                         int vocab,
+                         int K,
+                         float inv_t,
+                         int split,
+                         cudaStream_t stream) {
+    const dim3 grid1(n_positions, split);
+    const int comb_block = pow2_ceil(split);
+    const bool use_vec = (vocab % 4 == 0) &&
+                         (reinterpret_cast<uintptr_t>(lp_in) % 16 == 0);
+#define LUCE_TOPK_LAUNCH(KV, VEC)                                                         \
+    geometric_draft_topk_partial<KV, VEC><<<grid1, kBlock, 0, stream>>>(                  \
+        lp_in, vocab, inv_t, split,                                                       \
+        scratch.d_pmax, scratch.d_psum, scratch.d_pv, scratch.d_pi);                      \
+    geometric_draft_topk_combine<KV><<<n_positions, comb_block, 0, stream>>>(             \
+        scratch.d_pmax, scratch.d_psum, scratch.d_pv, scratch.d_pi,                       \
+        split, scratch.d_lp, scratch.d_ids);
+#define LUCE_TOPK_CASE(KV)                                                                \
+    case KV:                                                                              \
+        if (use_vec) { LUCE_TOPK_LAUNCH(KV, true) }                                       \
+        else         { LUCE_TOPK_LAUNCH(KV, false) }                                      \
+        break;
+    bool launched = true;
+    switch (K) {
+        LUCE_TOPK_CASE(1) LUCE_TOPK_CASE(2) LUCE_TOPK_CASE(3) LUCE_TOPK_CASE(4)
+        LUCE_TOPK_CASE(5) LUCE_TOPK_CASE(6) LUCE_TOPK_CASE(7) LUCE_TOPK_CASE(8)
+        LUCE_TOPK_CASE(12) LUCE_TOPK_CASE(16)
+        default: launched = false; break;
+    }
+#undef LUCE_TOPK_CASE
+#undef LUCE_TOPK_LAUNCH
+    return launched;
 }
 
 // Choose how many blocks to split each position's vocab scan across. The work
@@ -348,21 +555,24 @@ bool geometric_extract_draft_topk_cuda(const void * d_logits,
                              int32_t * out_token_ids,
                              float temperature) {
     if (!d_logits || !out_log_probs || !out_token_ids || n_positions <= 0 ||
-        vocab <= 0 || K > vocab || !geometric_draft_topk_cuda_supports_k(K)) {
+        vocab <= 0 || vocab > INT_MAX - kMaxSplit || K > vocab ||
+        !geometric_draft_topk_cuda_supports_k(K) ||
+        static_cast<int64_t>(n_positions) > INT_MAX / kMaxSplit ||
+        static_cast<int64_t>(n_positions) > INT_MAX / kMaxK) {
         return false;
     }
 
     cudaPointerAttributes attr{};
     if (cudaPointerGetAttributes(&attr, d_logits) != cudaSuccess) {
-        cudaGetLastError();  // clear the error so we don't poison the next CUDA call
+        (void)cudaGetLastError();  // clear the error so we don't poison the next CUDA call
         return false;
     }
     if (attr.type != cudaMemoryTypeDevice) return false;
 
     int prev = 0;
-    cudaGetDevice(&prev);
+    (void)cudaGetDevice(&prev);
     const int dev = attr.device;
-    if (dev != prev) cudaSetDevice(dev);
+    if (dev != prev) (void)cudaSetDevice(dev);
 
     static const bool kProfile = std::getenv("LUCE_TOPK_PROFILE") != nullptr;
     bool ok = false;
@@ -372,41 +582,13 @@ bool geometric_extract_draft_topk_cuda(const void * d_logits,
     if (ensure_scratch(dev, n, n_parts)) {
         const float inv_t = 1.0f / fmaxf(1e-3f, temperature);
         cudaEvent_t e_k0, e_k1, e_c1;
-        if (kProfile) { cudaEventCreate(&e_k0); cudaEventCreate(&e_k1); cudaEventCreate(&e_c1); cudaEventRecord(e_k0); }
+        if (kProfile) { (void)cudaEventCreate(&e_k0); (void)cudaEventCreate(&e_k1); (void)cudaEventCreate(&e_c1); (void)cudaEventRecord(e_k0); }
 
-        const dim3 grid1(n_positions, split);
-        const int  comb_block = pow2_ceil(split);
-        const float * lp_in = static_cast<const float *>(d_logits);
-        // float4 loads are safe only when every row base is 16-byte aligned:
-        // the tensor base aligned and a vocab stride that is a multiple of 4.
-        const bool use_vec = (vocab % 4 == 0) &&
-                             (reinterpret_cast<uintptr_t>(lp_in) % 16 == 0);
-#define LUCE_TOPK_LAUNCH(KV, VEC)                                                             \
-            geometric_draft_topk_partial<KV, VEC><<<grid1, kBlock>>>(                                     \
-                lp_in, vocab, inv_t, split,                                                     \
-                scratch.d_pmax, scratch.d_psum, scratch.d_pv, scratch.d_pi);           \
-            geometric_draft_topk_combine<KV><<<n_positions, comb_block>>>(                                \
-                scratch.d_pmax, scratch.d_psum, scratch.d_pv, scratch.d_pi,            \
-                split, scratch.d_lp, scratch.d_ids);
-#define LUCE_TOPK_CASE(KV)                                                                    \
-            case KV:                                                                            \
-                if (use_vec) { LUCE_TOPK_LAUNCH(KV, true) }                                   \
-                else         { LUCE_TOPK_LAUNCH(KV, false) }                                  \
-                break;
-        // K values without an instantiated kernel must fail loud so the
-        // caller falls back to the CPU path; the old silent default returned
-        // success with uninitialized scratch as token ids.
-        bool launched = true;
-        switch (K) {
-            LUCE_TOPK_CASE(1) LUCE_TOPK_CASE(2) LUCE_TOPK_CASE(3) LUCE_TOPK_CASE(4)
-            LUCE_TOPK_CASE(5) LUCE_TOPK_CASE(6) LUCE_TOPK_CASE(7) LUCE_TOPK_CASE(8)
-            LUCE_TOPK_CASE(12) LUCE_TOPK_CASE(16)
-            default: launched = false; break;
-        }
-#undef LUCE_TOPK_CASE
-#undef LUCE_TOPK_LAUNCH
+        const bool launched = launch_topk_kernels(
+            static_cast<const float *>(d_logits),
+            n_positions, vocab, K, inv_t, split, nullptr);
 
-        if (kProfile) cudaEventRecord(e_k1);
+        if (kProfile) (void)cudaEventRecord(e_k1);
         if (launched && cudaGetLastError() == cudaSuccess && cudaDeviceSynchronize() == cudaSuccess) {
             const cudaError_t e1 = cudaMemcpy(out_log_probs, scratch.d_lp,
                                               n * sizeof(float), cudaMemcpyDeviceToHost);
@@ -415,17 +597,177 @@ bool geometric_extract_draft_topk_cuda(const void * d_logits,
             ok = (e1 == cudaSuccess && e2 == cudaSuccess);
         }
         if (kProfile) {
-            cudaEventRecord(e_c1); cudaEventSynchronize(e_c1);
+            (void)cudaEventRecord(e_c1); (void)cudaEventSynchronize(e_c1);
             float k_ms = 0, c_ms = 0;
-            cudaEventElapsedTime(&k_ms, e_k0, e_k1);
-            cudaEventElapsedTime(&c_ms, e_k1, e_c1);
+            (void)cudaEventElapsedTime(&k_ms, e_k0, e_k1);
+            (void)cudaEventElapsedTime(&c_ms, e_k1, e_c1);
             std::fprintf(stderr, "[topk] kernels=%.3f ms  sync+copy=%.3f ms (n_pos=%d vocab=%d split=%d)\n",
                          k_ms, c_ms, n_positions, vocab, split);
-            cudaEventDestroy(e_k0); cudaEventDestroy(e_k1); cudaEventDestroy(e_c1);
+            (void)cudaEventDestroy(e_k0); (void)cudaEventDestroy(e_k1); (void)cudaEventDestroy(e_c1);
         }
     }
-    if (!ok) cudaGetLastError();
-    if (dev != prev) cudaSetDevice(prev);
+    if (!ok) (void)cudaGetLastError();
+    if (dev != prev) (void)cudaSetDevice(prev);
+    return ok;
+}
+
+bool geometric_select_dflash2_chains_cuda(
+    const void * d_logits,
+    const void * d_hproj,
+    const void * d_pred_cb,
+    const void * d_succ_cb,
+    DFlash2CodebookDtype pred_dtype,
+    DFlash2CodebookDtype succ_dtype,
+    int n_lanes,
+    int q_len,
+    int vocab,
+    int codebook_vocab,
+    int rank,
+    int K,
+    const int32_t * last_tokens,
+    int32_t * out_draft_tokens,
+    void * stream) {
+    auto valid_cb_dtype = [](DFlash2CodebookDtype dt) -> bool {
+        return dt == DFlash2CodebookDtype::F32 ||
+               dt == DFlash2CodebookDtype::F16 ||
+               dt == DFlash2CodebookDtype::BF16;
+    };
+    if (!d_logits || !d_hproj || !d_pred_cb || !d_succ_cb ||
+        !last_tokens || !out_draft_tokens ||
+        !valid_cb_dtype(pred_dtype) || !valid_cb_dtype(succ_dtype) ||
+        n_lanes <= 0 || q_len < 2 || vocab <= 0 ||
+        vocab > INT_MAX - kMaxSplit || codebook_vocab <= 0 ||
+        rank <= 0 || rank > kMaxSelectorRank ||
+        K > vocab || !geometric_draft_topk_cuda_supports_k(K)) {
+        return false;
+    }
+
+    const int64_t n_cand64 = static_cast<int64_t>(q_len) - 1;
+    const int64_t n_positions64 = static_cast<int64_t>(n_lanes) * n_cand64;
+    const int64_t total_out64 = static_cast<int64_t>(n_lanes) * static_cast<int64_t>(q_len);
+    if (n_positions64 <= 0 ||
+        n_positions64 > INT_MAX / kMaxSplit ||
+        n_positions64 > INT_MAX / kMaxK ||
+        total_out64 <= 0 ||
+        total_out64 > INT_MAX) {
+        return false;
+    }
+
+    int dev = -1;
+    int dev_hproj = -1;
+    int dev_pred = -1;
+    int dev_succ = -1;
+    if (!check_device_ptr(d_logits, dev) ||
+        !check_device_ptr(d_hproj, dev_hproj) ||
+        !check_device_ptr(d_pred_cb, dev_pred) ||
+        !check_device_ptr(d_succ_cb, dev_succ) ||
+        dev_hproj != dev || dev_pred != dev || dev_succ != dev) {
+        return false;
+    }
+
+    int prev = 0;
+    (void)cudaGetDevice(&prev);
+    if (dev != prev) (void)cudaSetDevice(dev);
+
+    const int n_cand = static_cast<int>(n_cand64);
+    const int n_positions = static_cast<int>(n_positions64);
+    const int split = pick_split(vocab, n_positions);
+    const size_t n_topk = (size_t)n_positions * (size_t)K;
+    const size_t n_parts = (size_t)n_positions * (size_t)split;
+    const size_t total_out = static_cast<size_t>(total_out64);
+    bool ok = false;
+    bool stream_queued = false;
+    cudaStream_t cu_stream = static_cast<cudaStream_t>(stream);
+
+    if (ensure_scratch(dev, n_topk, n_parts) &&
+        ensure_selector_scratch(dev, (size_t)n_lanes, total_out)) {
+        std::memcpy(scratch.h_pinned_last, last_tokens,
+                    (size_t)n_lanes * sizeof(int32_t));
+        const cudaError_t e_h2d = cudaMemcpyAsync(
+            scratch.d_last_tokens, scratch.h_pinned_last,
+            (size_t)n_lanes * sizeof(int32_t),
+            cudaMemcpyHostToDevice, cu_stream);
+        if (e_h2d == cudaSuccess) {
+            stream_queued = true;
+        }
+
+        const bool topk_ok = (e_h2d == cudaSuccess) &&
+            launch_topk_kernels(
+                static_cast<const float *>(d_logits),
+                n_positions, vocab, K, 1.0f, split, cu_stream) &&
+            (cudaGetLastError() == cudaSuccess);
+
+        bool sel_launched = false;
+        if (topk_ok) {
+            auto launch_sel = [&](auto pred_tag, auto succ_tag) {
+                using PredR = decltype(pred_tag);
+                using SuccR = decltype(succ_tag);
+                dflash2_select_chains_kernel<PredR, SuccR>
+                    <<<n_lanes, kSelBlock, 0, cu_stream>>>(
+                        scratch.d_lp,
+                        scratch.d_ids,
+                        static_cast<const float *>(d_hproj),
+                        d_pred_cb,
+                        d_succ_cb,
+                        scratch.d_last_tokens,
+                        scratch.d_out_tokens,
+                        n_cand,
+                        q_len,
+                        codebook_vocab,
+                        rank,
+                        K);
+                sel_launched = true;
+            };
+            auto dispatch_succ = [&](auto pred_tag) {
+                switch (succ_dtype) {
+                    case DFlash2CodebookDtype::F32:  launch_sel(pred_tag, CodebookReaderF32{});  break;
+                    case DFlash2CodebookDtype::F16:  launch_sel(pred_tag, CodebookReaderF16{});  break;
+                    case DFlash2CodebookDtype::BF16: launch_sel(pred_tag, CodebookReaderBF16{}); break;
+                    default: break;
+                }
+            };
+            switch (pred_dtype) {
+                case DFlash2CodebookDtype::F32:  dispatch_succ(CodebookReaderF32{});  break;
+                case DFlash2CodebookDtype::F16:  dispatch_succ(CodebookReaderF16{});  break;
+                case DFlash2CodebookDtype::BF16: dispatch_succ(CodebookReaderBF16{}); break;
+                default: break;
+            }
+        }
+
+        if (sel_launched && cudaGetLastError() == cudaSuccess) {
+            const cudaError_t e_d2h = cudaMemcpyAsync(
+                scratch.h_pinned_out, scratch.d_out_tokens,
+                total_out * sizeof(int32_t),
+                cudaMemcpyDeviceToHost, cu_stream);
+            if (e_d2h == cudaSuccess && cudaStreamSynchronize(cu_stream) == cudaSuccess) {
+                stream_queued = false;
+                bool tokens_valid = true;
+                for (int lane = 0; lane < n_lanes && tokens_valid; ++lane) {
+                    const size_t base = (size_t)lane * (size_t)q_len;
+                    for (int depth = 1; depth < q_len; ++depth) {
+                        const int32_t tok = scratch.h_pinned_out[base + (size_t)depth];
+                        if (tok < 0 || tok >= vocab || tok >= codebook_vocab) {
+                            tokens_valid = false;
+                            break;
+                        }
+                    }
+                }
+                if (tokens_valid) {
+                    std::memcpy(out_draft_tokens, scratch.h_pinned_out,
+                                total_out * sizeof(int32_t));
+                    ok = true;
+                }
+            }
+        }
+    }
+
+    if (!ok) {
+        if (stream_queued) {
+            (void)cudaStreamSynchronize(cu_stream);
+        }
+        (void)cudaGetLastError();
+    }
+    if (dev != prev) (void)cudaSetDevice(prev);
     return ok;
 }
 

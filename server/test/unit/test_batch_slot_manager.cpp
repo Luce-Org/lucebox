@@ -802,6 +802,48 @@ int main() {
         CHECK(mgr.kv_restore_feasible(b.slot));   // alone: resumes immediately
     }
 
+    // Zero-alloc append_prefill_into() parity and vector capacity preservation.
+    {
+        PagedKvPool ref_pool(16, 2, /*block_size=*/16);
+        PagedKvPool fast_pool(16, 2, /*block_size=*/16);
+        BatchSlotManager ref_mgr(ref_pool, 64);
+        BatchSlotManager fast_mgr(fast_pool, 64);
+
+        const std::vector<int32_t> prompt = prompt_tokens(34);
+        auto ref_a = ref_mgr.admit(1, prompt, greedy_sampler());
+        auto fast_a = fast_mgr.admit(1, prompt, greedy_sampler());
+        CHECK(is_admitted(ref_a) && is_admitted(fast_a));
+
+        std::vector<int64_t> rows;
+        std::vector<int32_t> new_blocks;
+        rows.reserve(64);
+        new_blocks.reserve(8);
+        const int64_t * rows_ptr = rows.data();
+        const size_t rows_cap = rows.capacity();
+        const int32_t * blocks_ptr = new_blocks.data();
+        const size_t blocks_cap = new_blocks.capacity();
+
+        for (int take : {10, 6, 18}) {
+            const auto ref_chunk = ref_mgr.append_prefill(ref_a.slot, take);
+            int first_new_block = 999;
+            const bool ok = fast_mgr.append_prefill_into(
+                fast_a.slot, take, rows, new_blocks, first_new_block);
+            CHECK(ref_chunk.ok && ok);
+            CHECK(rows == ref_chunk.rows);
+            CHECK(new_blocks == ref_chunk.new_blocks);
+            CHECK(first_new_block == ref_chunk.first_new_block);
+            CHECK(rows.data() == rows_ptr && rows.capacity() == rows_cap);
+            CHECK(new_blocks.data() == blocks_ptr && new_blocks.capacity() == blocks_cap);
+        }
+
+        // Over-budget or inactive slot returns false cleanly.
+        int dummy_first = -1;
+        CHECK(!fast_mgr.append_prefill_into(fast_a.slot, 1, rows, new_blocks, dummy_first));
+        CHECK(!fast_mgr.append_prefill_into(1, 1, rows, new_blocks, dummy_first));
+        fast_mgr.commit_prefill(fast_a.slot);
+        CHECK(!fast_mgr.append_prefill_into(fast_a.slot, 1, rows, new_blocks, dummy_first));
+    }
+
     std::printf("OK test_batch_slot_manager (%d checks)\n", g_checks);
     return 0;
 }

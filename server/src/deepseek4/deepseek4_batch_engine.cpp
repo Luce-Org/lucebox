@@ -613,7 +613,9 @@ BatchEngine::StepResult DeepSeek4BatchEngine::step(const StepPlan & plan) {
     result.decode.reserve(inputs.size());
     result.prefills.reserve(plan.prefills.size());
 
-    BatchSlotManager::StagedAppends staged_rollback(slots_, inputs.size(), plan.prefills.size());
+    BatchSlotManager::StagedAppends staged_rollback(
+        slots_, staged_decode_scratch_, staged_prefill_scratch_,
+        inputs.size(), plan.prefills.size());
 
     for (const StepInput & input : inputs) {
         DecodeOutput out;
@@ -679,17 +681,21 @@ BatchEngine::StepResult DeepSeek4BatchEngine::step(const StepPlan & plan) {
         const BatchSlot & before = slots_.slot(slice.slot);
         const int remaining = before.prompt_len - before.cur_pos;
         const int n_rows = std::min(slice.max_tokens, remaining);
-        BatchSlotManager::PrefillChunk chunk =
-            slots_.append_prefill(slice.slot, n_rows);
-        if (n_rows < 1 || !chunk.ok || chunk.rows.size() != (size_t) n_rows) {
+        int first_new_block = -1;
+        if (n_rows < 1 ||
+            !slots_.append_prefill_into(
+                slice.slot, n_rows,
+                prefill_rows_scratch_, prefill_blocks_scratch_,
+                first_new_block) ||
+            prefill_rows_scratch_.size() != (size_t)n_rows) {
             fail_prefill(slice.slot, result.prefills,
                          "DeepSeek4 prefill K/V append failed");
             continue;
         }
         bool blocks_ok = true;
-        for (size_t i = 0; i < chunk.new_blocks.size(); ++i) {
-            blocks_ok = set_block(slice.slot, chunk.first_new_block + (int) i,
-                                  chunk.new_blocks[i]) && blocks_ok;
+        for (size_t i = 0; i < prefill_blocks_scratch_.size(); ++i) {
+            blocks_ok = set_block(slice.slot, first_new_block + (int) i,
+                                  prefill_blocks_scratch_[i]) && blocks_ok;
         }
         if (!blocks_ok) {
             slots_.rollback_prefill(slice.slot, n_rows);

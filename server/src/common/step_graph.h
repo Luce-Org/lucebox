@@ -12,9 +12,13 @@
 #include "ggml.h"
 #include "ggml-alloc.h"
 
+#include <cstddef>
+#include <list>
 #include <memory>
 #include <optional>
 #include <tuple>
+#include <unordered_set>
+#include <utility>
 #include <vector>
 
 namespace luce::common {
@@ -31,6 +35,8 @@ struct StepGraph {
     ggml_context *  ctx = nullptr;
     ggml_cgraph *   gf  = nullptr;
     ggml_gallocr_t  alloc = nullptr;
+    bool            owns_alloc = true;
+    bool            use_own_meta_arena = false;
     ggml_context * commit_ctx = nullptr;
     ggml_backend_buffer_t commit_buffer = nullptr;
     std::optional<TargetPagedTreeGraphKey> paged_tree_key;
@@ -119,7 +125,69 @@ struct StepGraph {
     std::vector<DeltaNetCapture> delta_captures;
     ggml_tensor * tree_features = nullptr;
     std::vector<ggml_tensor *> moe_selected;
+
+    // Tensors and views owned by a shared ggml_gallocr_t (populated before the
+    // first ggml_gallocr_alloc_graph so switching active cached graphs can
+    // reset their data/buffer pointers without touching persistent tensors).
+    std::vector<ggml_tensor *> owned_tensors;
 };
+
+// Collect all tensors and views in `gf` whose root backing tensor is not yet
+// allocated (root->data == nullptr && root->buffer == nullptr). Must be called
+// BEFORE the first ggml_gallocr_alloc_graph() on `gf`.
+inline void collect_graph_owned_tensors(
+        const ggml_cgraph * gf,
+        std::vector<ggml_tensor *> & out) {
+    out.clear();
+    if (!gf) return;
+    ggml_cgraph * cg = const_cast<ggml_cgraph *>(gf);
+    const int n_nodes = ggml_graph_n_nodes(cg);
+    ggml_tensor ** nodes = ggml_graph_nodes(cg);
+    std::unordered_set<ggml_tensor *> seen;
+    seen.reserve(static_cast<size_t>(n_nodes) * 2 + 16);
+    auto visit = [&](ggml_tensor * t) {
+        if (!t || seen.count(t)) return;
+        ggml_tensor * root = t;
+        while (root->view_src) {
+            root = root->view_src;
+        }
+        if (root->data == nullptr && root->buffer == nullptr) {
+            for (ggml_tensor * cur = t; cur != nullptr; cur = cur->view_src) {
+                if (seen.insert(cur).second) {
+                    out.push_back(cur);
+                }
+            }
+        }
+    };
+    for (int i = 0; i < n_nodes; ++i) {
+        ggml_tensor * node = nodes[i];
+        if (!node) continue;
+        for (int j = 0; j < GGML_MAX_SRC; ++j) {
+            visit(node->src[j]);
+        }
+        visit(node);
+    }
+}
+
+// Reset gallocr-owned tensor pointers, recompute `gf`'s liveness/offset plan
+// inside `shared_alloc`, and bind tensors. Calling ggml_gallocr_reserve()
+// explicitly avoids reusing another topology's liveness plan when two graphs
+// share node/leaf counts and also guarantees safe retry after an OOM failure
+// left `shared_alloc`'s backing buffer null.
+inline bool rebind_shared_graph(
+        ggml_gallocr_t shared_alloc,
+        ggml_cgraph * gf,
+        const std::vector<ggml_tensor *> & owned_tensors) {
+    if (!shared_alloc || !gf) return false;
+    for (ggml_tensor * t : owned_tensors) {
+        t->data = nullptr;
+        t->buffer = nullptr;
+    }
+    if (!ggml_gallocr_reserve(shared_alloc, gf)) {
+        return false;
+    }
+    return ggml_gallocr_alloc_graph(shared_alloc, gf);
+}
 
 // Reset the per-call graph state (ctx + graph + tensor handles) but KEEP the
 // persistent CUDA buffer in `sg.alloc` alive across steps.
@@ -165,14 +233,16 @@ inline void step_graph_free(StepGraph & sg) {
     sg.delta_captures.clear();
     sg.tree_features = nullptr;
     sg.moe_selected.clear();
+    sg.owned_tensors.clear();
     sg.paged_tree_key.reset();
     sg.paged_decode_key.reset();
     sg.step_arena_gen = 0;
 }
 
-// Full cleanup: release the persistent gallocr + its CUDA buffer.
+// Full cleanup: release the persistent gallocr + its CUDA buffer (when owned).
 inline void step_graph_destroy(StepGraph & sg) {
-    if (sg.alloc) { ggml_gallocr_free(sg.alloc); sg.alloc = nullptr; }
+    if (sg.owns_alloc && sg.alloc) { ggml_gallocr_free(sg.alloc); }
+    sg.alloc = nullptr;
     step_graph_free(sg);
     sg.paged_tree_meta_arena.reset();
     sg.paged_tree_meta_arena_size = 0;
@@ -180,5 +250,197 @@ inline void step_graph_destroy(StepGraph & sg) {
     sg.meta_arena.shrink_to_fit();
     sg.alloc_reserved_ctx = 0;
 }
+
+// LRU cache of StepGraph instances sharing a single ggml_gallocr_t.
+// Each cached entry owns an independent metadata arena (use_own_meta_arena = true)
+// and records its gallocr-owned tensors before first allocation so switching
+// active graphs resets only shared_alloc_-owned tensors and reserves/binds
+// via rebind_shared_graph().
+template <typename KeyT>
+class StepGraphCache {
+public:
+    explicit StepGraphCache(size_t capacity = 6) : cap_(capacity) {}
+    ~StepGraphCache() { release_all(); }
+
+    StepGraphCache(const StepGraphCache &) = delete;
+    StepGraphCache & operator=(const StepGraphCache &) = delete;
+
+    StepGraphCache(StepGraphCache && other) noexcept
+        : cap_(other.cap_),
+          shared_alloc_(other.shared_alloc_),
+          shared_buft_(other.shared_buft_),
+          active_entry_(other.active_entry_),
+          entries_(std::move(other.entries_)) {
+        other.shared_alloc_ = nullptr;
+        other.shared_buft_ = nullptr;
+        other.active_entry_ = nullptr;
+    }
+
+    StepGraphCache & operator=(StepGraphCache && other) noexcept {
+        if (this != &other) {
+            release_all();
+            cap_ = other.cap_;
+            shared_alloc_ = other.shared_alloc_;
+            shared_buft_ = other.shared_buft_;
+            active_entry_ = other.active_entry_;
+            entries_ = std::move(other.entries_);
+            other.shared_alloc_ = nullptr;
+            other.shared_buft_ = nullptr;
+            other.active_entry_ = nullptr;
+        }
+        return *this;
+    }
+
+    template <typename BuildFn>
+    StepGraph * acquire_or_build(const KeyT & key,
+                                 ggml_backend_t backend,
+                                 BuildFn && build_fn,
+                                 bool * out_rebuilt = nullptr) {
+        if (out_rebuilt) *out_rebuilt = false;
+        if (!backend || cap_ == 0) return nullptr;
+
+        ggml_backend_buffer_type_t buft =
+            ggml_backend_get_default_buffer_type(backend);
+        if (!buft) return nullptr;
+        if (shared_alloc_ && shared_buft_ != buft) {
+            release_all();
+        }
+        if (!shared_alloc_) {
+            shared_alloc_ = ggml_gallocr_new(buft);
+            if (!shared_alloc_) return nullptr;
+            shared_buft_ = buft;
+        }
+
+        for (auto it = entries_.begin(); it != entries_.end(); ++it) {
+            if (it->key == key) {
+                if (it != entries_.begin()) {
+                    entries_.splice(entries_.begin(), entries_, it);
+                }
+                Entry & entry = entries_.front();
+                entry.sg.owns_alloc = false;
+                entry.sg.alloc = shared_alloc_;
+                if (&entry != active_entry_) {
+                    active_entry_ = nullptr;
+                    bool ok = rebind_shared_graph(
+                        shared_alloc_, entry.sg.gf, entry.sg.owned_tensors);
+                    while (!ok && entries_.size() > 1) {
+                        step_graph_destroy(entries_.back().sg);
+                        entries_.pop_back();
+                        ok = rebind_shared_graph(
+                            shared_alloc_, entry.sg.gf, entry.sg.owned_tensors);
+                    }
+                    if (!ok) {
+                        step_graph_destroy(entry.sg);
+                        entries_.pop_front();
+                        return nullptr;
+                    }
+                    active_entry_ = &entry;
+                }
+                return &entry.sg;
+            }
+        }
+
+        while (entries_.size() >= cap_) {
+            if (active_entry_ == &entries_.back()) {
+                active_entry_ = nullptr;
+            }
+            step_graph_destroy(entries_.back().sg);
+            entries_.pop_back();
+        }
+
+        entries_.emplace_front();
+        Entry & entry = entries_.front();
+        entry.key = key;
+        entry.sg.owns_alloc = false;
+        entry.sg.use_own_meta_arena = true;
+        entry.sg.alloc = shared_alloc_;
+
+        auto run_build = [&]() -> bool {
+            active_entry_ = nullptr;
+            step_graph_free(entry.sg);
+            entry.sg.owns_alloc = false;
+            entry.sg.use_own_meta_arena = true;
+            entry.sg.alloc = shared_alloc_;
+            if (!build_fn(entry.sg) || !entry.sg.gf) {
+                return false;
+            }
+            if (entry.sg.owned_tensors.empty()) {
+                collect_graph_owned_tensors(entry.sg.gf, entry.sg.owned_tensors);
+                if (!rebind_shared_graph(
+                        shared_alloc_, entry.sg.gf, entry.sg.owned_tensors)) {
+                    return false;
+                }
+            }
+            return true;
+        };
+
+        bool built = run_build();
+        while (!built && entries_.size() > 1) {
+            active_entry_ = nullptr;
+            step_graph_destroy(entries_.back().sg);
+            entries_.pop_back();
+            built = run_build();
+        }
+        if (!built) {
+            active_entry_ = nullptr;
+            step_graph_destroy(entry.sg);
+            entries_.pop_front();
+            return nullptr;
+        }
+
+        entry.sg.owns_alloc = false;
+        entry.sg.alloc = shared_alloc_;
+        active_entry_ = &entry;
+        if (out_rebuilt) *out_rebuilt = true;
+        return &entry.sg;
+    }
+
+    void release_all() {
+        active_entry_ = nullptr;
+        for (Entry & entry : entries_) {
+            step_graph_destroy(entry.sg);
+        }
+        entries_.clear();
+        if (shared_alloc_) {
+            ggml_gallocr_free(shared_alloc_);
+            shared_alloc_ = nullptr;
+        }
+        shared_buft_ = nullptr;
+    }
+
+    size_t size() const { return entries_.size(); }
+    size_t capacity() const { return cap_; }
+
+    void set_capacity(size_t cap) {
+        cap_ = cap;
+        if (cap_ == 0) {
+            release_all();
+            return;
+        }
+        while (entries_.size() > cap_) {
+            if (active_entry_ == &entries_.back()) {
+                active_entry_ = nullptr;
+            }
+            step_graph_destroy(entries_.back().sg);
+            entries_.pop_back();
+        }
+    }
+
+    const KeyT * active_key() const {
+        return active_entry_ ? &active_entry_->key : nullptr;
+    }
+
+private:
+    struct Entry {
+        KeyT key{};
+        StepGraph sg;
+    };
+
+    size_t cap_ = 6;
+    ggml_gallocr_t shared_alloc_ = nullptr;
+    ggml_backend_buffer_type_t shared_buft_ = nullptr;
+    const Entry * active_entry_ = nullptr;
+    std::list<Entry> entries_;
+};
 
 }  // namespace luce::common
