@@ -30,6 +30,8 @@
 #include <cstring>
 #include <exception>
 #include <filesystem>
+#include <memory>
+#include <mutex>
 #include <stdexcept>
 #include <string>
 #include <thread>
@@ -262,62 +264,37 @@ void Qwen4ExpPleReader::close() {
     to_float_ = nullptr;
 }
 
-bool Qwen4ExpPleReader::open(const std::string & path, const char * tensor_name,
-                             int n_threads, std::string & out_error) {
-    ggml_context * meta_ctx = nullptr;
-    gguf_init_params params{};
-    params.no_alloc = true;
-    params.ctx = &meta_ctx;
-    gguf_context * gctx = gguf_init_from_file(path.c_str(), params);
-    if (!gctx) {
-        out_error = "qwen4exp: shard 2 gguf_init_from_file failed: " + path;
+bool Qwen4ExpPleReader::open_at(const std::string & path, size_t file_offset, int64_t head_dim,
+                                int64_t n_rows, ggml_type type, size_t file_size,
+                                int n_threads, std::string & out_error) {
+    close();
+    if (head_dim <= 0 || n_rows <= 0) {
+        out_error = "qwen4exp: invalid shard-2 PLE tensor shape";
         return false;
     }
-    const int64_t tid = gguf_find_tensor(gctx, tensor_name);
-    if (tid < 0) {
-        out_error = std::string("qwen4exp: shard 2 missing tensor ") + tensor_name;
-        gguf_free(gctx);
-        if (meta_ctx) ggml_free(meta_ctx);
-        return false;
-    }
-    type_ = gguf_get_tensor_type(gctx, tid);
-    const size_t data_offset = gguf_get_data_offset(gctx);
-    base_ = data_offset + gguf_get_tensor_offset(gctx, tid);
-
-    const ggml_tensor * t = ggml_get_tensor(meta_ctx, tensor_name);
-    if (!t) {
-        out_error = "qwen4exp: shard 2 tensor descriptor missing";
-        gguf_free(gctx);
-        if (meta_ctx) ggml_free(meta_ctx);
-        return false;
-    }
-    head_dim_ = t->ne[0];
-    n_rows_   = t->ne[1];
-
-    const ggml_type_traits * traits = ggml_get_type_traits(type_);
+    const ggml_type_traits * traits = ggml_get_type_traits(type);
     if (!traits || !traits->to_float) {
         out_error = std::string("qwen4exp: no F32 dequantizer for shard-2 type ") +
-                    ggml_type_name(type_);
-        gguf_free(gctx);
-        if (meta_ctx) ggml_free(meta_ctx);
+                    ggml_type_name(type);
         return false;
     }
-    to_float_ = traits->to_float;
-    row_size_ = ggml_row_size(type_, head_dim_);
-
-    const size_t expected = static_cast<size_t>(n_rows_) * row_size_;
-    const size_t file_size = gguf_get_tensor_size(gctx, tid);
+    const size_t row_size = ggml_row_size(type, head_dim);
+    const size_t expected = static_cast<size_t>(n_rows) * row_size;
     if (expected != file_size) {
         char message[256];
         std::snprintf(message, sizeof(message),
             "qwen4exp: shard-2 row math mismatch: %lld rows * %zu B = %zu, tensor says %zu",
-            static_cast<long long>(n_rows_), row_size_, expected, file_size);
+            static_cast<long long>(n_rows), row_size, expected, file_size);
         out_error = message;
-        gguf_free(gctx);
-        if (meta_ctx) ggml_free(meta_ctx);
         return false;
     }
 
+    type_      = type;
+    base_      = file_offset;
+    head_dim_  = head_dim;
+    n_rows_    = n_rows;
+    to_float_  = traits->to_float;
+    row_size_  = row_size;
     n_threads_ = std::max(1, n_threads);
 
 #if defined(_WIN32)
@@ -325,8 +302,6 @@ bool Qwen4ExpPleReader::open(const std::string & path, const char * tensor_name,
     if (fd_ < 0) {
         out_error = "qwen4exp: open shard 2 failed on Windows";
         to_float_ = nullptr;
-        gguf_free(gctx);
-        if (meta_ctx) ggml_free(meta_ctx);
         return false;
     }
     // _lseeki64 + _read cannot be interleaved across threads on one descriptor.
@@ -336,8 +311,6 @@ bool Qwen4ExpPleReader::open(const std::string & path, const char * tensor_name,
     if (fd_ < 0) {
         out_error = "qwen4exp: open shard 2 failed: " + std::string(std::strerror(errno));
         to_float_ = nullptr;
-        gguf_free(gctx);
-        if (meta_ctx) ggml_free(meta_ctx);
         return false;
     }
     const char * mmap_env = std::getenv("LUCE_Q4_PLE_MMAP");
@@ -367,10 +340,44 @@ bool Qwen4ExpPleReader::open(const std::string & path, const char * tensor_name,
         }
     }
 #endif
+    return true;
+}
 
+bool Qwen4ExpPleReader::open(const std::string & path, const char * tensor_name,
+                             int n_threads, std::string & out_error) {
+    ggml_context * meta_ctx = nullptr;
+    gguf_init_params params{};
+    params.no_alloc = true;
+    params.ctx = &meta_ctx;
+    gguf_context * gctx = gguf_init_from_file(path.c_str(), params);
+    if (!gctx) {
+        out_error = "qwen4exp: shard 2 gguf_init_from_file failed: " + path;
+        return false;
+    }
+    const int64_t tid = gguf_find_tensor(gctx, tensor_name);
+    if (tid < 0) {
+        out_error = std::string("qwen4exp: shard 2 missing tensor ") + tensor_name;
+        gguf_free(gctx);
+        if (meta_ctx) ggml_free(meta_ctx);
+        return false;
+    }
+    const ggml_type type = gguf_get_tensor_type(gctx, tid);
+    const size_t data_offset = gguf_get_data_offset(gctx);
+    const size_t file_offset = data_offset + gguf_get_tensor_offset(gctx, tid);
+    const ggml_tensor * t = ggml_get_tensor(meta_ctx, tensor_name);
+    if (!t) {
+        out_error = "qwen4exp: shard 2 tensor descriptor missing";
+        gguf_free(gctx);
+        if (meta_ctx) ggml_free(meta_ctx);
+        return false;
+    }
+    const int64_t head_dim = t->ne[0];
+    const int64_t n_rows   = t->ne[1];
+    const size_t file_size = gguf_get_tensor_size(gctx, tid);
     gguf_free(gctx);
     if (meta_ctx) ggml_free(meta_ctx);
-    return true;
+
+    return open_at(path, file_offset, head_dim, n_rows, type, file_size, n_threads, out_error);
 }
 
 bool Qwen4ExpPleReader::gather(const int32_t * rows, int64_t n, float * dst) const {
@@ -648,63 +655,6 @@ static bool build_qwen4exp_split_aliases(Qwen4ExpWeights & w, std::string & erro
     return true;
 }
 
-// [dt_bias | A] per linear layer, so decode and verify steps hand the raw alpha/beta projections to the recurrence
-// (ggml_gated_delta_net_set_raw_gates) instead of running the add, softplus, mul and sigmoid kernels. Without it the
-// graph keeps those ops.
-static void build_qwen4exp_gate_ba(
-        Qwen4ExpWeights & w,
-        ggml_backend_t backend,
-        const std::unordered_map<const ggml_tensor *, std::pair<const uint8_t *, size_t>> & mapped_src) {
-    std::vector<Qwen4ExpLayer *> linear;
-    for (Qwen4ExpLayer & L : w.layers) {
-        if (L.is_full_attention || !L.ssm_dt_bias || !L.ssm_a) continue;
-        const int64_t H = ggml_nelements(L.ssm_dt_bias);
-        if (L.ssm_dt_bias->type != GGML_TYPE_F32 || L.ssm_a->type != GGML_TYPE_F32 || ggml_nelements(L.ssm_a) != H ||
-            !ggml_is_contiguous(L.ssm_dt_bias) || !ggml_is_contiguous(L.ssm_a)) return;
-        linear.push_back(&L);
-    }
-    if (linear.empty()) return;
-    ggml_context * ctx = w.derived.open(linear.size());
-    size_t total_floats = 0;
-    for (Qwen4ExpLayer * L : linear) {
-        L->ssm_gate_ba = ctx ? ggml_new_tensor_1d(ctx, GGML_TYPE_F32, 2 * ggml_nelements(L->ssm_dt_bias)) : nullptr;
-        if (L->ssm_gate_ba) total_floats += 2 * (size_t) ggml_nelements(L->ssm_dt_bias);
-    }
-    if (!w.derived.commit(backend)) {
-        for (Qwen4ExpLayer * L : linear) L->ssm_gate_ba = nullptr;
-        return;
-    }
-    std::vector<float> host_ba(total_floats);
-    std::vector<UploadPiece> gate_pieces;
-    gate_pieces.reserve(linear.size());
-    size_t pos = 0;
-    auto read_f32 = [&](ggml_tensor * t, float * dst, size_t count) {
-        const size_t bytes = count * sizeof(float);
-        auto it = mapped_src.find(t);
-        if (it != mapped_src.end() && it->second.first != nullptr && it->second.second >= bytes) {
-            std::memcpy(dst, it->second.first, bytes);
-        } else {
-            ggml_backend_tensor_get(t, dst, 0, bytes);
-        }
-    };
-    for (Qwen4ExpLayer * L : linear) {
-        const size_t H = (size_t) ggml_nelements(L->ssm_dt_bias);
-        read_f32(L->ssm_dt_bias, host_ba.data() + pos, H);
-        read_f32(L->ssm_a, host_ba.data() + pos + H, H);
-        gate_pieces.push_back(UploadPiece{
-            L->ssm_gate_ba,
-            reinterpret_cast<const uint8_t *>(host_ba.data() + pos),
-            0,
-            2 * H * sizeof(float),
-        });
-        pos += 2 * H;
-    }
-    bool gate_ok = true;
-    upload_pieces(gate_pieces, 0, &gate_ok);
-    if (!gate_ok) {
-        for (Qwen4ExpLayer * L : linear) L->ssm_gate_ba = nullptr;
-    }
-}
 
 // One [n_embd, 2*H_v] view over ssm_alpha and ssm_beta per linear layer, when the weight buffer holds them back to back
 // (GGUF table order, alpha first): decode and verify steps project both with one matmul. Each MMVF row has its own
@@ -735,18 +685,6 @@ static void build_qwen4exp_alpha_beta(Qwen4ExpWeights & w) {
     // HIP only: CUDA routes the two 48-row products and the stacked 96-row one to different kernels at 4+ columns.
     (void) w;
 #endif
-}
-
-// QSA scores weigh every indexer head by 1.0: one ones tensor serves every layer and row count up to 128, instead of
-// building the constant in each graph.
-static void build_qwen4exp_qsa_ones(Qwen4ExpWeights & w, ggml_backend_t backend) {
-    if (w.indexer_n_head <= 0) return;
-    ggml_context * ctx = w.derived.open(1);
-    ggml_tensor * t = ctx ? ggml_new_tensor_2d(ctx, GGML_TYPE_F32, w.indexer_n_head, 128) : nullptr;
-    if (!w.derived.commit(backend)) return;
-    const std::vector<float> ones((size_t) ggml_nelements(t), 1.0f);
-    ggml_backend_tensor_set(t, ones.data(), 0, ggml_nbytes(t));
-    w.qsa_ones = t;
 }
 
 bool qwen4exp_validate_ple_table(int64_t table_head_dim,
@@ -799,6 +737,7 @@ bool qwen4exp_validate_ple_table(int64_t table_head_dim,
     }
     return true;
 }
+
 
 static bool build_qwen4exp_mtp_subset(Qwen4ExpWeights & out, ggml_backend_t backend, int mtp_vocab,
                                       const std::vector<int32_t> & vocab_ids,
@@ -884,9 +823,79 @@ static bool build_qwen4exp_target_derived(
         const std::unordered_map<const ggml_tensor *, std::pair<const uint8_t *, size_t>> & mapped_src,
         std::string & error) {
     if (!build_qwen4exp_split_aliases(out, error)) return false;
-    build_qwen4exp_gate_ba(out, backend, mapped_src);
+
+    std::vector<UploadPiece> pieces;
+    std::vector<float> host_ba;
+    std::vector<Qwen4ExpLayer *> gate_linear;
+    for (Qwen4ExpLayer & L : out.layers) {
+        if (L.is_full_attention || !L.ssm_dt_bias || !L.ssm_a) continue;
+        const int64_t H = ggml_nelements(L.ssm_dt_bias);
+        if (L.ssm_dt_bias->type != GGML_TYPE_F32 || L.ssm_a->type != GGML_TYPE_F32 ||
+            ggml_nelements(L.ssm_a) != H ||
+            !ggml_is_contiguous(L.ssm_dt_bias) || !ggml_is_contiguous(L.ssm_a)) {
+            gate_linear.clear();
+            break;
+        }
+        gate_linear.push_back(&L);
+    }
+    if (!gate_linear.empty()) {
+        ggml_context * ctx = out.derived.open(gate_linear.size());
+        size_t total_floats = 0;
+        for (Qwen4ExpLayer * L : gate_linear) {
+            L->ssm_gate_ba = ctx ? ggml_new_tensor_1d(ctx, GGML_TYPE_F32, 2 * ggml_nelements(L->ssm_dt_bias)) : nullptr;
+            if (L->ssm_gate_ba) total_floats += 2 * (size_t) ggml_nelements(L->ssm_dt_bias);
+        }
+        if (!out.derived.commit(backend)) {
+            for (Qwen4ExpLayer * L : gate_linear) L->ssm_gate_ba = nullptr;
+            gate_linear.clear();
+        } else {
+            host_ba.resize(total_floats);
+            pieces.reserve(gate_linear.size() + 2);
+            size_t pos = 0;
+            auto read_f32 = [&](ggml_tensor * t, float * dst, size_t count) {
+                const size_t bytes = count * sizeof(float);
+                auto it = mapped_src.find(t);
+                if (it != mapped_src.end() && it->second.first != nullptr && it->second.second >= bytes) {
+                    std::memcpy(dst, it->second.first, bytes);
+                } else {
+                    ggml_backend_tensor_get(t, dst, 0, bytes);
+                }
+            };
+            for (Qwen4ExpLayer * L : gate_linear) {
+                const size_t H = (size_t) ggml_nelements(L->ssm_dt_bias);
+                read_f32(L->ssm_dt_bias, host_ba.data() + pos, H);
+                read_f32(L->ssm_a, host_ba.data() + pos + H, H);
+                pieces.push_back(UploadPiece{
+                    L->ssm_gate_ba,
+                    reinterpret_cast<const uint8_t *>(host_ba.data() + pos),
+                    0,
+                    2 * H * sizeof(float),
+                });
+                pos += 2 * H;
+            }
+        }
+    }
+
     build_qwen4exp_alpha_beta(out);
-    build_qwen4exp_qsa_ones(out, backend);
+
+    std::vector<float> qsa_ones_host;
+    if (out.indexer_n_head > 0) {
+        ggml_context * ctx = out.derived.open(1);
+        out.qsa_ones = ctx ? ggml_new_tensor_2d(ctx, GGML_TYPE_F32, out.indexer_n_head, 128) : nullptr;
+        if (!out.derived.commit(backend)) {
+            out.qsa_ones = nullptr;
+        } else {
+            qsa_ones_host.assign((size_t) ggml_nelements(out.qsa_ones), 1.0f);
+            pieces.push_back(UploadPiece{
+                out.qsa_ones,
+                reinterpret_cast<const uint8_t *>(qsa_ones_host.data()),
+                0,
+                ggml_nbytes(out.qsa_ones),
+            });
+        }
+    }
+
+    std::vector<int32_t> split_lut_host;
     if (out.replica_split) {
         const int split_exp = std::clamp((out.n_expert * out.replica_split_pct + 50) / 100, 1, out.n_expert - 1);
         ggml_context * lctx = out.derived.open(1);
@@ -895,9 +904,28 @@ static bool build_qwen4exp_target_derived(
             error = "failed to allocate replica split_hot_lut";
             return false;
         }
-        std::vector<int32_t> lut((size_t) out.n_expert, -1);
-        for (int e = 0; e < split_exp; ++e) lut[(size_t) e] = e;
-        ggml_backend_tensor_set(out.split_hot_lut, lut.data(), 0, lut.size() * sizeof(int32_t));
+        split_lut_host.assign((size_t) out.n_expert, -1);
+        for (int e = 0; e < split_exp; ++e) split_lut_host[(size_t) e] = e;
+        pieces.push_back(UploadPiece{
+            out.split_hot_lut,
+            reinterpret_cast<const uint8_t *>(split_lut_host.data()),
+            0,
+            split_lut_host.size() * sizeof(int32_t),
+        });
+    }
+
+    if (!pieces.empty()) {
+        bool ok = true;
+        upload_pieces(pieces, 0, &ok);
+        if (!ok) {
+            for (Qwen4ExpLayer * L : gate_linear) L->ssm_gate_ba = nullptr;
+            out.qsa_ones = nullptr;
+            if (out.replica_split) {
+                out.split_hot_lut = nullptr;
+                error = "failed to upload replica split_hot_lut";
+                return false;
+            }
+        }
     }
     return true;
 }
@@ -951,9 +979,11 @@ bool load_qwen4exp_gguf(const std::string & path, ggml_backend_t backend,
     // Fast reinstate path: target-only release (`keep_experts=true`) kept the
     // expert stacks, ggml tensor descriptors, PLE reader, CPU token_embd copy,
     // and target span layout. Skip re-parsing all 5 GGUF shards and 248k-token
-    // BPE tables when every shard's file identity matches, overlap MTP CPU
-    // embedding dequantization with weight upload, and stream MTP tables
-    // through PinnedUploadPipeline.
+    // BPE tables when every shard's file identity matches (via ReadOnlyFile
+    // without mmap unless LUCE_NO_PREAD=1), read output.weight MTP rows and
+    // ssm_dt_bias/ssm_a via ReadOnlyFile::read_at() concurrently with MTP CPU
+    // embedding dequantization while load_sharded_tensor_spans() streams the
+    // trunk over PCIe, then consolidate MTP + derived uploads into one pass.
     if (out.kept_expert_buf != nullptr && out.kept_target_plan.valid &&
         layout_matches &&
         out.ctx != nullptr && !out.embedder.tok_embd_owned.empty() &&
@@ -971,14 +1001,36 @@ bool load_qwen4exp_gguf(const std::string & path, ggml_backend_t backend,
             return false;
         };
 
-        std::vector<GgufMmap> mmaps(plan.shard_paths.size());
+        const char * no_pread_env = std::getenv("LUCE_NO_PREAD");
+        const bool use_mmap_fallback = (no_pread_env && *no_pread_env && std::strcmp(no_pread_env, "0") != 0);
+
+        std::vector<ReadOnlyFile> files;
+        std::vector<GgufMmap> mmaps;
+        std::vector<uint64_t> shard_sizes(plan.shard_paths.size(), 0);
         bool identities_match = true;
-        for (size_t s = 0; s < plan.shard_paths.size(); ++s) {
-            std::string mmap_error;
-            if (!mmaps[s].open(plan.shard_paths[s], mmap_error)) return fail_fast(mmap_error);
-            if (mmaps[s].identity() != plan.shard_identities[s]) {
-                identities_match = false;
-                break;
+        if (use_mmap_fallback) {
+            mmaps.resize(plan.shard_paths.size());
+            for (size_t s = 0; s < plan.shard_paths.size(); ++s) {
+                std::string mmap_error;
+                if (!mmaps[s].open(plan.shard_paths[s], mmap_error)) return fail_fast(mmap_error);
+                if (mmaps[s].identity() != plan.shard_identities[s]) {
+                    identities_match = false;
+                    break;
+                }
+                shard_sizes[s] = mmaps[s].size();
+            }
+        } else {
+            files.resize(plan.shard_paths.size());
+            for (size_t s = 0; s < plan.shard_paths.size(); ++s) {
+                std::string open_err;
+                if (!files[s].open(plan.shard_paths[s], /*direct=*/false, &open_err)) {
+                    return fail_fast(open_err);
+                }
+                if (files[s].identity() != plan.shard_identities[s]) {
+                    identities_match = false;
+                    break;
+                }
+                shard_sizes[s] = files[s].size();
             }
         }
 
@@ -1003,8 +1055,8 @@ bool load_qwen4exp_gguf(const std::string & path, ggml_backend_t backend,
                     size_t dev_free = 0, dev_total = 0;
                     ggml_backend_cuda_get_device_memory(target_dev_id, &dev_free, &dev_total);
                     if (dev_total >= plan.allocation_size) {
-                        for (int attempt = 0; attempt < 20 && !out.buf; ++attempt) {
-                            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+                        for (int attempt = 0; attempt < 100 && !out.buf; ++attempt) {
+                            std::this_thread::sleep_for(std::chrono::milliseconds(1));
                             ggml_backend_cuda_trim_pool(backend);
                             out.buf = ggml_backend_alloc_buffer(backend, plan.allocation_size);
                         }
@@ -1025,40 +1077,32 @@ bool load_qwen4exp_gguf(const std::string & path, ggml_backend_t backend,
             std::vector<TensorFileSource> sources(plan.shard_paths.size());
             for (size_t s = 0; s < plan.shard_paths.size(); ++s) {
                 sources[s].path = plan.shard_paths[s];
-                sources[s].mapping = mmaps[s].data();
-                sources[s].mapping_size = mmaps[s].size();
-                sources[s].expected_identity = mmaps[s].identity();
+                sources[s].mapping = use_mmap_fallback ? mmaps[s].data() : nullptr;
+                sources[s].mapping_size = use_mmap_fallback ? mmaps[s].size() : 0;
+                sources[s].expected_identity = plan.shard_identities[s];
             }
             std::vector<ShardedTensorSpan> spans;
             spans.reserve(plan.target_spans.size());
             uint64_t total_bytes = 0;
             for (const Qwen4ExpKeptSpan & sp : plan.target_spans) {
-                if (sp.shard >= mmaps.size() ||
+                if (sp.shard >= shard_sizes.size() ||
                     sp.file_offset + sp.file_size < sp.file_offset ||
-                    sp.file_offset + sp.file_size > mmaps[sp.shard].size()) {
+                    sp.file_offset + sp.file_size > shard_sizes[sp.shard]) {
                     return fail_fast("truncated tensor data for " + std::string(sp.tensor->name));
                 }
                 spans.push_back(ShardedTensorSpan{sp.shard, sp.tensor, 0, sp.file_offset, sp.file_size});
                 total_bytes += sp.file_size;
             }
 
-            // Overlap pure-RAM MTP F32 embedding dequantization with GPU weight upload.
-            std::vector<float> mtp_embeddings;
-            std::atomic<bool> mtp_embed_failed{false};
-            std::thread mtp_embed_thread;
-            struct ThreadJoinGuard {
-                std::thread & th;
-                ~ThreadJoinGuard() { if (th.joinable()) th.join(); }
-            } mtp_guard{mtp_embed_thread};
-
+            // Validate MTP output.weight bounds and gate_ba source bounds up front.
             const bool have_mtp = out.mtp_eh_proj != nullptr && !plan.mtp_vocab_ids.empty();
+            const int64_t nv = have_mtp ? (int64_t) plan.mtp_vocab_ids.size() : 0;
+            const size_t rb = (have_mtp && out.output) ? ggml_row_size(out.output->type, out.n_embd) : 0;
             if (have_mtp) {
-                const int64_t nv = (int64_t) plan.mtp_vocab_ids.size();
-                const size_t rb = out.output ? ggml_row_size(out.output->type, out.n_embd) : 0;
                 if (!out.output || out.output->ne[0] != out.n_embd || out.output->ne[1] < out.n_vocab ||
-                    plan.output_shard >= mmaps.size() ||
+                    plan.output_shard >= shard_sizes.size() ||
                     plan.output_file_offset + plan.output_file_size < plan.output_file_offset ||
-                    plan.output_file_offset + plan.output_file_size > mmaps[plan.output_shard].size()) {
+                    plan.output_file_offset + plan.output_file_size > shard_sizes[plan.output_shard]) {
                     return fail_fast("MTP subset output source invalid");
                 }
                 for (int32_t id : plan.mtp_vocab_ids) {
@@ -1067,39 +1111,154 @@ bool load_qwen4exp_gguf(const std::string & path, ggml_backend_t backend,
                         return fail_fast("MTP subset token id out of output.weight range");
                     }
                 }
-                try {
-                    mtp_embeddings.resize((size_t) nv * (size_t) out.n_embd);
-                } catch (...) {
-                    return fail_fast("MTP subset embedding buffer allocation failed");
+            }
+
+            bool gate_ba_valid = !plan.gate_ba_sources.empty();
+            size_t total_ba_floats = 0;
+            for (const Qwen4ExpKeptGateBaSource & src : plan.gate_ba_sources) {
+                if (src.layer_index >= out.layers.size()) { gate_ba_valid = false; break; }
+                const Qwen4ExpLayer & L = out.layers[src.layer_index];
+                if (L.is_full_attention || !L.ssm_dt_bias || !L.ssm_a) { gate_ba_valid = false; break; }
+                const int64_t H = ggml_nelements(L.ssm_dt_bias);
+                const size_t need_bytes = (size_t) H * sizeof(float);
+                if (L.ssm_dt_bias->type != GGML_TYPE_F32 || L.ssm_a->type != GGML_TYPE_F32 ||
+                    ggml_nelements(L.ssm_a) != H ||
+                    !ggml_is_contiguous(L.ssm_dt_bias) || !ggml_is_contiguous(L.ssm_a) ||
+                    src.dt_shard >= shard_sizes.size() || src.a_shard >= shard_sizes.size() ||
+                    src.dt_size != need_bytes || src.a_size != need_bytes ||
+                    src.dt_offset + src.dt_size < src.dt_offset ||
+                    src.dt_offset + src.dt_size > shard_sizes[src.dt_shard] ||
+                    src.a_offset + src.a_size < src.a_offset ||
+                    src.a_offset + src.a_size > shard_sizes[src.a_shard]) {
+                    gate_ba_valid = false;
+                    break;
                 }
-                out.embedder.tok_embd_bytes = out.embedder.tok_embd_owned.data();
+                total_ba_floats += 2 * (size_t) H;
+            }
+
+            // Concurrently with trunk PCIe upload:
+            // 1) read ssm_dt_bias + ssm_a into host_ba via ReadOnlyFile::read_at()
+            // 2) read output.weight MTP rows into mtp_output_rows via coalesced ReadOnlyFile::read_at()
+            // 3) dequantize mtp_embeddings on worker threads
+            std::vector<uint8_t> mtp_output_rows;
+            std::vector<float> mtp_embeddings;
+            std::vector<float> host_ba;
+            std::atomic<bool> prep_failed{false};
+            std::string prep_err;
+            std::mutex prep_err_mu;
+            auto record_prep_error = [&](const std::string & msg) {
+                std::lock_guard<std::mutex> lk(prep_err_mu);
+                if (prep_err.empty()) prep_err = msg;
+                prep_failed.store(true, std::memory_order_relaxed);
+            };
+            std::thread prep_thread;
+            struct ThreadJoinGuard {
+                std::thread & th;
+                ~ThreadJoinGuard() { if (th.joinable()) th.join(); }
+            } prep_guard{prep_thread};
+
+            if (have_mtp) out.embedder.tok_embd_bytes = out.embedder.tok_embd_owned.data();
+            if (have_mtp || gate_ba_valid) {
                 try {
-                    mtp_embed_thread = std::thread([&, nv]() {
+                    prep_thread = std::thread([&]() {
                         try {
-                            std::atomic<int64_t> next_batch{0};
-                            const int n = std::clamp((int) std::thread::hardware_concurrency() / 2, 1, 16);
-                            PinnedUploadPipeline::instance().run_workers(n, [&](int) {
-                                for (int64_t begin; (begin = next_batch.fetch_add(256)) < nv;) {
-                                    const int count = (int) std::min<int64_t>(256, nv - begin);
-                                    if (!out.embedder.embed(plan.mtp_vocab_ids.data() + begin, count,
-                                                            mtp_embeddings.data() + (size_t) begin * (size_t) out.n_embd)) {
-                                        mtp_embed_failed.store(true, std::memory_order_relaxed);
+                            if (gate_ba_valid) {
+                                host_ba.resize(total_ba_floats);
+                                size_t pos = 0;
+                                for (const Qwen4ExpKeptGateBaSource & src : plan.gate_ba_sources) {
+                                    const size_t H = src.dt_size / sizeof(float);
+                                    if (use_mmap_fallback) {
+                                        std::memcpy(host_ba.data() + pos,
+                                                    static_cast<const uint8_t *>(mmaps[src.dt_shard].data()) + src.dt_offset,
+                                                    src.dt_size);
+                                        std::memcpy(host_ba.data() + pos + H,
+                                                    static_cast<const uint8_t *>(mmaps[src.a_shard].data()) + src.a_offset,
+                                                    src.a_size);
+                                    } else {
+                                        if (!files[src.dt_shard].read_at(src.dt_offset, host_ba.data() + pos, src.dt_size) ||
+                                            !files[src.a_shard].read_at(src.a_offset, host_ba.data() + pos + H, src.a_size)) {
+                                            record_prep_error("failed to read ssm_dt_bias/ssm_a: " +
+                                                              std::string(std::strerror(errno)));
+                                            return;
+                                        }
                                     }
+                                    pos += 2 * H;
                                 }
-                            });
+                            }
+                            if (have_mtp) {
+                                mtp_output_rows.resize((size_t) nv * rb);
+                                mtp_embeddings.resize((size_t) nv * (size_t) out.n_embd);
+
+                                std::thread io_thread([&]() {
+                                    try {
+                                        if (use_mmap_fallback) {
+                                            const uint8_t * src_base =
+                                                static_cast<const uint8_t *>(mmaps[plan.output_shard].data()) +
+                                                plan.output_file_offset;
+                                            for (int64_t i = 0; i < nv; ++i) {
+                                                std::memcpy(mtp_output_rows.data() + (size_t) i * rb,
+                                                            src_base + (size_t) plan.mtp_vocab_ids[(size_t) i] * rb,
+                                                            rb);
+                                            }
+                                        } else {
+                                            constexpr size_t kMaxRunBytes = 4u << 20;
+                                            const size_t max_run_rows = std::max<size_t>(1, kMaxRunBytes / std::max<size_t>(1, rb));
+                                            int64_t i = 0;
+                                            while (i < nv) {
+                                                const int64_t start_i = i;
+                                                const int32_t start_id = plan.mtp_vocab_ids[(size_t) i];
+                                                ++i;
+                                                while (i < nv &&
+                                                       (size_t) (i - start_i) < max_run_rows &&
+                                                       plan.mtp_vocab_ids[(size_t) i] == plan.mtp_vocab_ids[(size_t) i - 1] + 1) {
+                                                    ++i;
+                                                }
+                                                const size_t run_rows = (size_t) (i - start_i);
+                                                const uint64_t off = plan.output_file_offset + (uint64_t) start_id * rb;
+                                                if (!files[plan.output_shard].read_at(
+                                                        off, mtp_output_rows.data() + (size_t) start_i * rb,
+                                                        run_rows * rb)) {
+                                                    record_prep_error("failed to read output.weight MTP rows: " +
+                                                                      std::string(std::strerror(errno)));
+                                                    return;
+                                                }
+                                            }
+                                        }
+                                    } catch (...) {
+                                        record_prep_error("MTP output row read failed");
+                                    }
+                                });
+                                struct IoGuard {
+                                    std::thread & t;
+                                    ~IoGuard() { if (t.joinable()) t.join(); }
+                                } io_guard{io_thread};
+
+                                std::atomic<int64_t> next_batch{0};
+                                const int n = std::clamp((int) std::thread::hardware_concurrency() / 2, 1, 8);
+                                PinnedUploadPipeline::instance().run_workers(n, [&](int) {
+                                    for (int64_t begin; (begin = next_batch.fetch_add(256)) < nv;) {
+                                        const int count = (int) std::min<int64_t>(256, nv - begin);
+                                        if (!out.embedder.embed(plan.mtp_vocab_ids.data() + begin, count,
+                                                                mtp_embeddings.data() + (size_t) begin * (size_t) out.n_embd)) {
+                                            record_prep_error("MTP subset embedding gather failed");
+                                        }
+                                    }
+                                });
+                            }
                         } catch (...) {
-                            mtp_embed_failed.store(true, std::memory_order_relaxed);
+                            record_prep_error("MTP/derived prep failed");
                         }
                     });
                 } catch (...) {
-                    return fail_fast("failed to launch MTP embedding worker");
+                    return fail_fast("failed to launch MTP/derived prep worker");
                 }
             }
 
             std::string load_err;
             const bool load_ok = load_sharded_tensor_spans(sources, spans, &load_err);
-            if (mtp_embed_thread.joinable()) mtp_embed_thread.join();
+            if (prep_thread.joinable()) prep_thread.join();
             if (!load_ok) return fail_fast(load_err.empty() ? "weight upload failed" : load_err);
+            if (prep_failed.load()) return fail_fast(prep_err.empty() ? "MTP/derived prep failed" : prep_err);
 
             const auto t_upload_end = std::chrono::steady_clock::now();
             {
@@ -1109,30 +1268,116 @@ bool load_qwen4exp_gguf(const std::string & path, ggml_backend_t backend,
             }
 
             out.embedder.tok_embd_bytes = out.embedder.tok_embd_owned.data();
+
+            // Allocate MTP vocab buffer + derived buffers and upload everything in one consolidated pass.
+            std::vector<UploadPiece> consolidated_pieces;
             if (have_mtp) {
-                if (mtp_embed_failed.load()) return fail_fast("MTP subset embedding gather failed");
-                const uint8_t * output_bytes =
-                    static_cast<const uint8_t *>(mmaps[plan.output_shard].data()) + plan.output_file_offset;
-                std::string mtp_err;
-                if (!build_qwen4exp_mtp_subset(out, backend, mtp_vocab, plan.mtp_vocab_ids,
-                                               output_bytes, plan.output_file_size, &mtp_embeddings, mtp_err)) {
-                    return fail_fast(mtp_err);
+                out.mtp_vocab_ids = plan.mtp_vocab_ids;
+                ggml_init_params vp{ggml_tensor_overhead() * 2 + 1024, nullptr, true};
+                out.mtp_vocab_ctx = ggml_init(vp);
+                if (!out.mtp_vocab_ctx) return fail_fast("MTP subset metadata allocation failed");
+                out.mtp_output = ggml_new_tensor_2d(out.mtp_vocab_ctx, out.output->type, out.n_embd, nv);
+                out.mtp_embd   = ggml_new_tensor_2d(out.mtp_vocab_ctx, GGML_TYPE_F32, out.n_embd, nv);
+                out.mtp_vocab_buf = ggml_backend_alloc_ctx_tensors(out.mtp_vocab_ctx, backend);
+                if (!out.mtp_vocab_buf) return fail_fast("MTP subset buffer allocation failed");
+                ggml_backend_buffer_set_usage(out.mtp_vocab_buf, GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
+                append_upload_pieces(consolidated_pieces, out.mtp_output, mtp_output_rows.data(), (size_t) nv * rb);
+                append_upload_pieces(consolidated_pieces, out.mtp_embd,
+                                     reinterpret_cast<const uint8_t *>(mtp_embeddings.data()),
+                                     (size_t) nv * (size_t) out.n_embd * sizeof(float));
+            }
+
+            std::vector<Qwen4ExpLayer *> gate_layers;
+            if (gate_ba_valid && !host_ba.empty()) {
+                ggml_context * ctx = out.derived.open(plan.gate_ba_sources.size());
+                for (const Qwen4ExpKeptGateBaSource & src : plan.gate_ba_sources) {
+                    Qwen4ExpLayer & L = out.layers[src.layer_index];
+                    L.ssm_gate_ba = ctx ? ggml_new_tensor_1d(ctx, GGML_TYPE_F32, 2 * ggml_nelements(L.ssm_dt_bias)) : nullptr;
+                    gate_layers.push_back(&L);
+                }
+                if (!out.derived.commit(backend)) {
+                    for (Qwen4ExpLayer * L : gate_layers) L->ssm_gate_ba = nullptr;
+                    gate_layers.clear();
+                } else {
+                    size_t pos = 0;
+                    for (Qwen4ExpLayer * L : gate_layers) {
+                        const size_t H = (size_t) ggml_nelements(L->ssm_dt_bias);
+                        consolidated_pieces.push_back(UploadPiece{
+                            L->ssm_gate_ba,
+                            reinterpret_cast<const uint8_t *>(host_ba.data() + pos),
+                            0,
+                            2 * H * sizeof(float),
+                        });
+                        pos += 2 * H;
+                    }
                 }
             }
 
-            const auto t_mtp_end = std::chrono::steady_clock::now();
-            {
-                std::unordered_map<const ggml_tensor *, std::pair<const uint8_t *, size_t>> mapped_src;
-                mapped_src.reserve(plan.target_spans.size());
-                for (const Qwen4ExpKeptSpan & sp : plan.target_spans) {
-                    mapped_src[sp.tensor] = {
-                        static_cast<const uint8_t *>(mmaps[sp.shard].data()) + sp.file_offset,
-                        sp.file_size,
-                    };
+            std::vector<float> qsa_ones_host;
+            if (out.indexer_n_head > 0) {
+                ggml_context * ctx = out.derived.open(1);
+                out.qsa_ones = ctx ? ggml_new_tensor_2d(ctx, GGML_TYPE_F32, out.indexer_n_head, 128) : nullptr;
+                if (!out.derived.commit(backend)) {
+                    out.qsa_ones = nullptr;
+                } else {
+                    qsa_ones_host.assign((size_t) ggml_nelements(out.qsa_ones), 1.0f);
+                    consolidated_pieces.push_back(UploadPiece{
+                        out.qsa_ones,
+                        reinterpret_cast<const uint8_t *>(qsa_ones_host.data()),
+                        0,
+                        ggml_nbytes(out.qsa_ones),
+                    });
                 }
-                std::string derived_err;
-                if (!build_qwen4exp_target_derived(out, backend, mapped_src, derived_err)) {
-                    return fail_fast(derived_err);
+            }
+
+            std::vector<int32_t> split_lut_host;
+            if (out.replica_split) {
+                const int split_exp = std::clamp((out.n_expert * out.replica_split_pct + 50) / 100, 1, out.n_expert - 1);
+                ggml_context * lctx = out.derived.open(1);
+                out.split_hot_lut = lctx ? ggml_new_tensor_1d(lctx, GGML_TYPE_I32, out.n_expert) : nullptr;
+                if (!out.split_hot_lut || !out.derived.commit(backend)) {
+                    return fail_fast("failed to allocate replica split_hot_lut");
+                }
+                split_lut_host.assign((size_t) out.n_expert, -1);
+                for (int e = 0; e < split_exp; ++e) split_lut_host[(size_t) e] = e;
+                consolidated_pieces.push_back(UploadPiece{
+                    out.split_hot_lut,
+                    reinterpret_cast<const uint8_t *>(split_lut_host.data()),
+                    0,
+                    split_lut_host.size() * sizeof(int32_t),
+                });
+            }
+
+            if (!consolidated_pieces.empty()) {
+                bool upload_ok = true;
+                upload_pieces(consolidated_pieces, 0, &upload_ok);
+                if (!upload_ok) {
+                    if (have_mtp) return fail_fast("MTP subset weight upload failed");
+                    if (out.replica_split) return fail_fast("failed to upload replica split_hot_lut");
+                    for (Qwen4ExpLayer * L : gate_layers) L->ssm_gate_ba = nullptr;
+                    out.qsa_ones = nullptr;
+                }
+            }
+            if (have_mtp) {
+                std::fprintf(stderr, "[qwen4exp-mtp] subset budget=%d rows=%lld head_bytes=%zu embedding_bytes=%zu\n",
+                             mtp_vocab, (long long) nv, ggml_nbytes(out.mtp_output), ggml_nbytes(out.mtp_embd));
+            }
+            const auto t_mtp_end = std::chrono::steady_clock::now();
+
+            {
+                std::string alias_err;
+                if (!build_qwen4exp_split_aliases(out, alias_err)) return fail_fast(alias_err);
+            }
+            build_qwen4exp_alpha_beta(out);
+            if (!out.ple_reader.available() && plan.has_ple) {
+                std::string reader_error;
+                const bool ple_ok = plan.ple_file_size > 0
+                    ? out.ple_reader.open_at(plan.ple_path, plan.ple_file_offset,
+                                             plan.ple_head_dim, plan.ple_n_rows, plan.ple_type,
+                                             plan.ple_file_size, 32, reader_error)
+                    : out.ple_reader.open(plan.ple_path, kPleTensor, 32, reader_error);
+                if (!ple_ok) {
+                    return fail_fast(reader_error);
                 }
             }
 
@@ -1906,24 +2151,55 @@ bool load_qwen4exp_gguf(const std::string & path, ggml_backend_t backend,
     // The PLE lookup table is served lazily from --ple when supplied, else from
     // whichever shard holds it (ISTA-DASLab and Unsloth isolate it in shard 2;
     // bartowski-style splits keep it in shard 1; single-file models in `path`).
+    bool has_ple = false;
+    std::string ple_path;
+    size_t ple_shard = 0;
+    uint64_t ple_file_offset = 0;
+    int64_t ple_head_dim = 0;
+    int64_t ple_n_rows = 0;
+    ggml_type ple_type = GGML_TYPE_COUNT;
+    size_t ple_file_size = 0;
     if (!out.ple_layer_ids.empty()) {
-        std::string ple_path = ple_override;
-        if (ple_path.empty()) {
-            for (const ShardSource & shard : shards) {
-                if (gguf_find_tensor(shard.gctx, kPleTensor) >= 0) {
-                    ple_path = shard.path;
+        std::string reader_error;
+        if (!ple_override.empty()) {
+            ple_path = ple_override;
+            // A 2,048-token prefill gathers ~49k random rows of the n-gram table from disk; with 4 readers the cold
+            // preads alone took ~0.8 s of TTFT. 32 keep the NVMe queue full (gather() reads a decode step serially).
+            if (!out.ple_reader.open(ple_path, kPleTensor, 32, reader_error)) {
+                return fail(reader_error);
+            }
+            has_ple = true;
+        } else {
+            int64_t ple_tid = -1;
+            for (size_t s = 0; s < shards.size(); ++s) {
+                const int64_t tid = gguf_find_tensor(shards[s].gctx, kPleTensor);
+                if (tid >= 0) {
+                    ple_shard = s;
+                    ple_tid = tid;
                     break;
                 }
             }
-        }
-        if (ple_path.empty()) {
-            ple_path = shards.front().path;
-        }
-        std::string reader_error;
-        // A 2,048-token prefill gathers ~49k random rows of the n-gram table from disk; with 4 readers the cold
-        // preads alone took ~0.8 s of TTFT. 32 keep the NVMe queue full (gather() reads a decode step serially).
-        if (!out.ple_reader.open(ple_path, kPleTensor, 32, reader_error)) {
-            return fail(reader_error);
+            if (ple_tid < 0) {
+                return fail(std::string("missing tensor ") + kPleTensor);
+            }
+            const ggml_tensor * ple_t = ggml_get_tensor(shards[ple_shard].meta, kPleTensor);
+            if (!ple_t) {
+                return fail("shard PLE tensor descriptor missing");
+            }
+            ple_path        = shards[ple_shard].path;
+            ple_type        = gguf_get_tensor_type(shards[ple_shard].gctx, ple_tid);
+            ple_file_offset = gguf_get_data_offset(shards[ple_shard].gctx) +
+                              gguf_get_tensor_offset(shards[ple_shard].gctx, ple_tid);
+            ple_head_dim    = ple_t->ne[0];
+            ple_n_rows      = ple_t->ne[1];
+            ple_file_size   = gguf_get_tensor_size(shards[ple_shard].gctx, ple_tid);
+            has_ple         = true;
+            // A 2,048-token prefill gathers ~49k random rows of the n-gram table from disk; with 4 readers the cold
+            // preads alone took ~0.8 s of TTFT. 32 keep the NVMe queue full (gather() reads a decode step serially).
+            if (!out.ple_reader.open_at(ple_path, ple_file_offset, ple_head_dim, ple_n_rows,
+                                        ple_type, ple_file_size, 32, reader_error)) {
+                return fail(reader_error);
+            }
         }
         if (!qwen4exp_validate_ple_table(out.ple_reader.head_dim(), out.ple_reader.n_rows(),
                                          out.ple_head_dim, out.ple_head_offsets,
@@ -1978,8 +2254,19 @@ bool load_qwen4exp_gguf(const std::string & path, ggml_backend_t backend,
         }
         out.kept_target_plan.allocation_size = allocation_size;
         out.kept_target_plan.mtp_vocab_ids = out.mtp_vocab_ids;
+        out.kept_target_plan.has_ple = has_ple;
+        out.kept_target_plan.ple_path = ple_path;
+        out.kept_target_plan.ple_shard = ple_shard;
+        out.kept_target_plan.ple_file_offset = ple_file_offset;
+        out.kept_target_plan.ple_head_dim = ple_head_dim;
+        out.kept_target_plan.ple_n_rows = ple_n_rows;
+        out.kept_target_plan.ple_type = ple_type;
+        out.kept_target_plan.ple_file_size = ple_file_size;
         out.kept_target_plan.target_spans.reserve(allocations.size());
+        std::unordered_map<const ggml_tensor *, const TensorAllocation *> alloc_by_tensor;
+        alloc_by_tensor.reserve(allocations.size());
         for (const TensorAllocation & a : allocations) {
+            alloc_by_tensor[a.tensor] = &a;
             if (a.on_expert) continue;
             out.kept_target_plan.target_spans.push_back(Qwen4ExpKeptSpan{
                 a.shard, a.tensor, a.file_offset, a.file_size, a.buffer_offset,
@@ -1988,6 +2275,19 @@ bool load_qwen4exp_gguf(const std::string & path, ggml_backend_t backend,
                 out.kept_target_plan.output_shard = a.shard;
                 out.kept_target_plan.output_file_offset = a.file_offset;
                 out.kept_target_plan.output_file_size = a.file_size;
+            }
+        }
+        for (size_t il = 0; il < out.layers.size(); ++il) {
+            const Qwen4ExpLayer & L = out.layers[il];
+            if (L.is_full_attention || !L.ssm_dt_bias || !L.ssm_a) continue;
+            auto it_dt = alloc_by_tensor.find(L.ssm_dt_bias);
+            auto it_a  = alloc_by_tensor.find(L.ssm_a);
+            if (it_dt != alloc_by_tensor.end() && it_a != alloc_by_tensor.end()) {
+                out.kept_target_plan.gate_ba_sources.push_back(Qwen4ExpKeptGateBaSource{
+                    il,
+                    it_dt->second->shard, it_dt->second->file_offset, it_dt->second->file_size,
+                    it_a->second->shard,  it_a->second->file_offset,  it_a->second->file_size,
+                });
             }
         }
         if (out.replica_split) {

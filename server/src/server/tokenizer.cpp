@@ -648,6 +648,11 @@ bool Tokenizer::load_from_gguf(const char * model_path) {
     pre_type_ = PreTokenizer::QWEN35;
     is_sentencepiece_ = false;
 
+    if (!model_path || !*model_path) {
+        std::fprintf(stderr, "[tokenizer] failed to open GGUF: (null)\n");
+        return false;
+    }
+
     struct gguf_init_params params = { /*.no_alloc=*/ true, /*.ctx=*/ nullptr };
     struct gguf_context * gctx = gguf_init_from_file(model_path, params);
     if (!gctx) {
@@ -657,15 +662,25 @@ bool Tokenizer::load_from_gguf(const char * model_path) {
 
     // Load token strings.
     int tokens_key = gguf_find_key(gctx, "tokenizer.ggml.tokens");
-    if (tokens_key < 0) {
+    if (tokens_key < 0 ||
+        gguf_get_kv_type(gctx, tokens_key) != GGUF_TYPE_ARRAY ||
+        gguf_get_arr_type(gctx, tokens_key) != GGUF_TYPE_STRING) {
         std::fprintf(stderr, "[tokenizer] missing tokenizer.ggml.tokens in %s\n",
                      model_path);
         gguf_free(gctx);
         return false;
     }
 
-    const int n_vocab = gguf_get_arr_n(gctx, tokens_key);
+    const size_t n_vocab_sz = gguf_get_arr_n(gctx, tokens_key);
+    if (n_vocab_sz > static_cast<size_t>(std::numeric_limits<int>::max())) {
+        std::fprintf(stderr, "[tokenizer] invalid tokenizer.ggml.tokens count (%zu) in %s\n",
+                     n_vocab_sz, model_path);
+        gguf_free(gctx);
+        return false;
+    }
+    const int n_vocab = static_cast<int>(n_vocab_sz);
     id_to_token_.resize(n_vocab);
+    token_to_id_.reserve(n_vocab_sz);
     for (int i = 0; i < n_vocab; i++) {
         const char * tok = gguf_get_arr_str(gctx, tokens_key, i);
         id_to_token_[i] = tok ? tok : "";
@@ -674,8 +689,14 @@ bool Tokenizer::load_from_gguf(const char * model_path) {
 
     // Load merge table.
     int merges_key = gguf_find_key(gctx, "tokenizer.ggml.merges");
-    if (merges_key >= 0) {
-        const int n_merges = gguf_get_arr_n(gctx, merges_key);
+    if (merges_key >= 0 &&
+        gguf_get_kv_type(gctx, merges_key) == GGUF_TYPE_ARRAY &&
+        gguf_get_arr_type(gctx, merges_key) == GGUF_TYPE_STRING) {
+        const size_t n_merges_sz = gguf_get_arr_n(gctx, merges_key);
+        const int n_merges = n_merges_sz > static_cast<size_t>(std::numeric_limits<int>::max())
+            ? std::numeric_limits<int>::max()
+            : static_cast<int>(n_merges_sz);
+        merge_rank_.reserve(static_cast<size_t>(n_merges));
         for (int i = 0; i < n_merges; i++) {
             const char * merge = gguf_get_arr_str(gctx, merges_key, i);
             if (merge) {
@@ -688,10 +709,15 @@ bool Tokenizer::load_from_gguf(const char * model_path) {
     // GGUF token_type: 1=normal, 3=control, 4=user-defined, 5=unused
     // Types 3 and 4 are "special" tokens matched as whole strings before BPE.
     int type_key = gguf_find_key(gctx, "tokenizer.ggml.token_type");
-    if (type_key >= 0) {
-        const int n_types = gguf_get_arr_n(gctx, type_key);
-        for (int i = 0; i < n_types && i < n_vocab; i++) {
-            uint32_t ttype = ((const uint32_t *)gguf_get_arr_data(gctx, type_key))[i];
+    if (type_key >= 0 &&
+        gguf_get_kv_type(gctx, type_key) == GGUF_TYPE_ARRAY &&
+        (gguf_get_arr_type(gctx, type_key) == GGUF_TYPE_INT32 ||
+         gguf_get_arr_type(gctx, type_key) == GGUF_TYPE_UINT32)) {
+        const size_t n_types_sz = gguf_get_arr_n(gctx, type_key);
+        const int n_types = static_cast<int>(std::min<size_t>(n_types_sz, static_cast<size_t>(n_vocab)));
+        const uint32_t * types = static_cast<const uint32_t *>(gguf_get_arr_data(gctx, type_key));
+        for (int i = 0; i < n_types; i++) {
+            const uint32_t ttype = types[i];
             if (ttype == 3 || ttype == 4) {
                 const std::string & tok = id_to_token_[i];
                 if (!tok.empty()) {
@@ -713,8 +739,8 @@ bool Tokenizer::load_from_gguf(const char * model_path) {
             };
             const std::string open = "<｜", close = "｜>";
             size_t repaired = 0;
-            for (int i = 0; i < n_types && i < n_vocab; i++) {
-                const uint32_t ttype = ((const uint32_t *)gguf_get_arr_data(gctx, type_key))[i];
+            for (int i = 0; i < n_types; i++) {
+                const uint32_t ttype = types[i];
                 if (ttype == 3 || ttype == 4) continue;
                 const std::string & tok = id_to_token_[i];
                 bool marker = tok.size() > open.size() + close.size() &&
@@ -741,28 +767,30 @@ bool Tokenizer::load_from_gguf(const char * model_path) {
                      added_tokens_.size());
     }
 
+    auto get_str = [&](const char * key) -> const char * {
+        int k = gguf_find_key(gctx, key);
+        if (k < 0 || gguf_get_kv_type(gctx, k) != GGUF_TYPE_STRING) return nullptr;
+        return gguf_get_val_str(gctx, k);
+    };
+
     // Detect tokenizer model type (sentencepiece vs bpe).
-    int model_key = gguf_find_key(gctx, "tokenizer.ggml.model");
-    if (model_key >= 0) {
-        const char * model = gguf_get_val_str(gctx, model_key);
+    if (const char * model = get_str("tokenizer.ggml.model")) {
         // SentencePiece models store tokens as raw UTF-8 with ▁ for space.
         // GPT-2/BPE models use byte-level Unicode encoding.
-        if (model && (std::strcmp(model, "llama") == 0 ||
-                      std::strncmp(model, "gemma", 5) == 0)) {
+        if (std::strcmp(model, "llama") == 0 ||
+            std::strncmp(model, "gemma", 5) == 0) {
             is_sentencepiece_ = true;
         }
     }
 
     // Detect pre-tokenizer type.
-    int pre_key = gguf_find_key(gctx, "tokenizer.ggml.pre");
-    if (pre_key >= 0) {
-        const char * pre = gguf_get_val_str(gctx, pre_key);
-        if (pre && std::strcmp(pre, "qwen4") == 0) {
+    if (const char * pre = get_str("tokenizer.ggml.pre")) {
+        if (std::strcmp(pre, "qwen4") == 0) {
             pre_type_ = PreTokenizer::QWEN4;
-        } else if (pre && std::strcmp(pre, "qwen35") == 0) {
+        } else if (std::strcmp(pre, "qwen35") == 0) {
             pre_type_ = PreTokenizer::QWEN35;
-        } else if (pre && (std::strcmp(pre, "deepseek-v3") == 0 ||
-                           std::strcmp(pre, "joyai-llm") == 0)) {
+        } else if (std::strcmp(pre, "deepseek-v3") == 0 ||
+                   std::strcmp(pre, "joyai-llm") == 0) {
             // llama.cpp's DEEPSEEK3_LLM / JOYAI_LLM pre types.
             pre_type_ = PreTokenizer::DEEPSEEK3;
         } else {
@@ -774,14 +802,16 @@ bool Tokenizer::load_from_gguf(const char * model_path) {
     auto get_i32 = [&](const char * key) -> int32_t {
         int k = gguf_find_key(gctx, key);
         if (k < 0) return -1;
-        return (int32_t)gguf_get_val_u32(gctx, k);
+        const enum gguf_type t = gguf_get_kv_type(gctx, k);
+        if (t == GGUF_TYPE_UINT32) return (int32_t)gguf_get_val_u32(gctx, k);
+        if (t == GGUF_TYPE_INT32)  return gguf_get_val_i32(gctx, k);
+        return -1;
     };
 
     bos_id_ = get_i32("tokenizer.ggml.bos_token_id");
     eos_id_ = get_i32("tokenizer.ggml.eos_token_id");
     eos_chat_id_ = get_i32("tokenizer.ggml.eot_token_id");
-    const int arch_key = gguf_find_key(gctx, "general.architecture");
-    const char * arch = arch_key >= 0 ? gguf_get_val_str(gctx, arch_key) : nullptr;
+    const char * arch = get_str("general.architecture");
     if (eos_chat_id_ < 0 && arch && std::strcmp(arch, "laguna") == 0) {
         // Laguna GGUFs ship only the EOS token; the backend ends a turn at
         // </assistant> (laguna_target_loader.cpp), and so must the server.

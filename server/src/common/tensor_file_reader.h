@@ -100,6 +100,13 @@ public:
                              const std::vector<ShardedTensorSpan> & spans,
                              std::string * err = nullptr);
 
+    // Discrete-GPU Mode::Auto O_DIRECT policy: uses MemAvailable (and cgroup
+    // limit via query_host_available_bytes()) rather than MemFree so warm clean
+    // page-cache pages do not falsely force O_DIRECT.
+    static bool discrete_gpu_auto_direct(uint64_t discrete_bytes,
+                                         bool have_avail,
+                                         uint64_t avail_bytes);
+
 private:
     bool read_window(uint64_t aligned_lo, uint64_t aligned_hi, uint64_t raw_end,
                      bool auto_direct, uint8_t * slab, bool allow_direct_buf, int & out_errno) const;

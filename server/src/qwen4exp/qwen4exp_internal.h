@@ -11,6 +11,7 @@
 #include "ggml-cuda.h"
 #include "common/gguf_mmap.h"
 #include "common/moe_hybrid_routing_stats.h"
+#include "common/parallel_upload.h"
 #include "qwen4exp_hot.h"
 
 #include <cstdint>
@@ -121,6 +122,10 @@ public:
     // `n_threads` bounds the pread worker pool.
     bool open(const std::string & path, const char * tensor_name,
               int n_threads, std::string & out_error);
+    // Open directly from pre-resolved GGUF tensor metadata without re-parsing the shard.
+    bool open_at(const std::string & path, size_t file_offset, int64_t head_dim,
+                 int64_t n_rows, ggml_type type, size_t file_size,
+                 int n_threads, std::string & out_error);
     void close();
 
     bool available() const { return fd_ >= 0; }
@@ -172,6 +177,16 @@ struct Qwen4ExpKeptSpan {
     size_t        buffer_offset = 0;
 };
 
+struct Qwen4ExpKeptGateBaSource {
+    size_t   layer_index  = 0;
+    size_t   dt_shard     = 0;
+    uint64_t dt_offset    = 0;
+    size_t   dt_size      = 0;
+    size_t   a_shard      = 0;
+    uint64_t a_offset     = 0;
+    size_t   a_size       = 0;
+};
+
 struct Qwen4ExpKeptTargetPlan {
     bool                          valid              = false;
     std::string                   model_path;
@@ -187,6 +202,15 @@ struct Qwen4ExpKeptTargetPlan {
     uint64_t                      output_file_offset = 0;
     size_t                        output_file_size   = 0;
     std::vector<int32_t>          mtp_vocab_ids;
+    std::vector<Qwen4ExpKeptGateBaSource> gate_ba_sources;
+    bool                          has_ple            = false;
+    std::string                   ple_path;
+    size_t                        ple_shard          = 0;
+    uint64_t                      ple_file_offset    = 0;
+    int64_t                       ple_head_dim       = 0;
+    int64_t                       ple_n_rows         = 0;
+    ggml_type                     ple_type           = GGML_TYPE_COUNT;
+    size_t                        ple_file_size      = 0;
 };
 
 struct Qwen4ExpWeights {

@@ -333,7 +333,9 @@ int64_t ReadOnlyFile::cached_bytes_in_range(uint64_t offset, size_t size) const 
 
 void ReadOnlyFile::advise_willneed(uint64_t offset, size_t size) const {
 #if defined(POSIX_FADV_WILLNEED)
-    if (handle_ >= 0) (void) posix_fadvise((int) handle_, (off_t) offset, (off_t) size, POSIX_FADV_WILLNEED);
+    if (handle_ >= 0 && size > 0) {
+        (void) posix_fadvise((int) handle_, (off_t) offset, (off_t) size, POSIX_FADV_WILLNEED);
+    }
 #else
     (void) offset; (void) size;
 #endif

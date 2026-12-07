@@ -88,6 +88,7 @@ struct Inkling2DSparkWorkspace {
 };
 
 struct Inkling2Cache {
+    ggml_backend_t        target_backend = nullptr;
     ggml_context *        ctx = nullptr;
     ggml_backend_buffer_t buf = nullptr;
 

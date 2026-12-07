@@ -112,16 +112,20 @@ struct ReadBatch {
 };
 
 // Sorts spans by (source_index, file_offset), pre-splits spans larger than
-// `max_payload`, and coalesces nearby spans within the same shard (gap <=
-// kCoalesceGapBytes) into direct-aligned read batches whose total aligned
-// window fits inside `max_window`. Adjacent (slab_offset, dst) copies merge.
+// `max_payload`, applies a post-sort 4 MiB first-slab ramp on the first two
+// batches when `max_payload == 16 MiB`, and coalesces nearby spans within the
+// same shard (gap <= kCoalesceGapBytes) into direct-aligned read batches whose
+// total aligned window fits inside `max_window`. Adjacent (slab_offset, dst)
+// copies merge.
 std::vector<ReadBatch> plan_read_batches(const std::vector<const ShardedTensorSpan *> & spans,
                                          size_t max_payload,
                                          size_t max_window) {
+    if (spans.empty() || max_payload == 0 || max_window == 0) return {};
     const size_t align = ReadOnlyFile::direct_align();
     std::vector<SubSpan> subs;
     subs.reserve(spans.size());
     for (const ShardedTensorSpan * s : spans) {
+        if (!s || s->size == 0 || (!s->tensor && !s->host_dst)) continue;
         uint8_t * base = s->tensor
             ? (static_cast<uint8_t *>(s->tensor->data) + s->tensor_offset)
             : static_cast<uint8_t *>(s->host_dst);
@@ -144,22 +148,54 @@ std::vector<ReadBatch> plan_read_batches(const std::vector<const ShardedTensorSp
         return a.dst < b.dst;
     });
 
+    constexpr size_t kSixteenMiB    = (size_t) 16 << 20;
+    constexpr size_t kRampPayload   = (size_t) 4 << 20;
+    constexpr size_t kRampBatches   = 2;
+    const size_t ramp_window = kRampPayload + 2 * align;
+    const bool ramp_enabled  = (max_payload == kSixteenMiB) && (max_window >= ramp_window);
+
     std::vector<ReadBatch> batches;
     size_t i = 0;
     while (i < subs.size()) {
+        const bool in_ramp = ramp_enabled && batches.size() < kRampBatches;
+        const size_t batch_max_payload = in_ramp ? kRampPayload : max_payload;
+        const size_t batch_max_window  = in_ramp ? ramp_window  : max_window;
+
+        if (subs[i].size > batch_max_payload) {
+            const size_t take = batch_max_payload;
+            SubSpan rem = subs[i];
+            rem.file_offset += take;
+            rem.dst         += take;
+            rem.size        -= take;
+            subs[i].size     = take;
+
+            // Keep `subs` sorted by (source_index, file_offset, dst) when
+            // overlapping spans share the original file_offset.
+            subs.insert(subs.begin() + (ptrdiff_t) (i + 1), rem);
+            for (size_t j = i + 1; j + 1 < subs.size(); ++j) {
+                if (subs[j].source_index != subs[j + 1].source_index) break;
+                if (subs[j].file_offset < subs[j + 1].file_offset) break;
+                if (subs[j].file_offset == subs[j + 1].file_offset && subs[j].dst <= subs[j + 1].dst) break;
+                std::swap(subs[j], subs[j + 1]);
+            }
+        }
+
         const size_t begin = i;
         const size_t src_idx = subs[i].source_index;
         const uint64_t lo = subs[i].file_offset & ~(uint64_t) (align - 1);
         uint64_t raw_end = subs[i].file_offset + subs[i].size;
+        size_t payload_bytes = subs[i].size;
         ++i;
         while (i < subs.size()) {
             if (subs[i].source_index != src_idx) break;  // never coalesce across shards
+            if (in_ramp && payload_bytes + subs[i].size > batch_max_payload) break;
             const uint64_t gap = subs[i].file_offset > raw_end ? subs[i].file_offset - raw_end : 0;
             if (gap > kCoalesceGapBytes) break;
             const uint64_t cand_end = std::max(raw_end, subs[i].file_offset + subs[i].size);
             const uint64_t cand_hi = (cand_end + align - 1) & ~(uint64_t) (align - 1);
-            if (cand_hi - lo > max_window) break;
+            if (cand_hi - lo > batch_max_window) break;
             raw_end = cand_end;
+            payload_bytes += subs[i].size;
             ++i;
         }
         ReadBatch b;
@@ -321,11 +357,15 @@ bool TensorFileReader::read_window(uint64_t aligned_lo, uint64_t aligned_hi, uin
     }
 
     // Buffered coalesced pread (discrete GPU fitting in host RAM, Mode::Buffered,
-    // or filesystem without O_DIRECT).
-    const int64_t cbytes = buffered_.cached_bytes_in_range(aligned_lo, need_end);
-    if (cbytes >= 0) {
-        cachestat_seen_.store(true, std::memory_order_relaxed);
-        cached_bytes_.fetch_add((uint64_t) cbytes, std::memory_order_relaxed);
+    // or filesystem without O_DIRECT). Skip per-batch cachestat(2) syscalls in
+    // Mode::Auto (auto_direct == false) to avoid ~450-900 extra syscalls per
+    // load, while preserving cachestat(2) telemetry in Mode::Buffered.
+    if (mode_ == Mode::Buffered) {
+        const int64_t cbytes = buffered_.cached_bytes_in_range(aligned_lo, need_end);
+        if (cbytes >= 0) {
+            cachestat_seen_.store(true, std::memory_order_relaxed);
+            cached_bytes_.fetch_add((uint64_t) cbytes, std::memory_order_relaxed);
+        }
     }
     cache_touched_.fetch_add(1, std::memory_order_relaxed);
     if (buffered_.read_at(aligned_lo, slab, need_end)) {
@@ -334,6 +374,16 @@ bool TensorFileReader::read_window(uint64_t aligned_lo, uint64_t aligned_hi, uin
     }
     out_errno = errno;
     return false;
+}
+
+bool TensorFileReader::discrete_gpu_auto_direct(uint64_t discrete_bytes,
+                                                bool have_avail,
+                                                uint64_t avail_bytes) {
+    if (!have_avail) return false;
+    constexpr uint64_t kMinHeadroomBytes = (uint64_t) 16 << 30;
+    return discrete_bytes > avail_bytes / 2 ||
+           avail_bytes <= kMinHeadroomBytes ||
+           discrete_bytes > avail_bytes - kMinHeadroomBytes;
 }
 
 bool TensorFileReader::load_sources(const std::vector<const TensorFileReader *> & sources,
@@ -456,25 +506,19 @@ bool TensorFileReader::load_sources(const std::vector<const TensorFileReader *> 
     // Per-destination O_DIRECT policy in Auto mode:
     // - HostDirect and integrated GPUs: auto_direct = true (avoid page-cache churn).
     // - Discrete GPUs: buffered while unique planned read windows fit within
-    //   half of available host RAM, >= 16 GiB MemAvailable headroom, and >= 4 GiB
-    //   MemFree headroom (cgroup-bounded); otherwise auto_direct = true.
+    //   half of available host RAM and >= 16 GiB MemAvailable headroom
+    //   (cgroup-bounded via query_host_available_bytes()); otherwise auto_direct = true.
+    //   (MemFree is intentionally excluded because clean page-cache pages from
+    //   warm swap peers are reclaimable without forcing O_DIRECT.)
     std::vector<const std::vector<ReadBatch> *> discrete_batch_lists;
     for (const DestGroup & dg : groups) {
         if (dg.is_gpu && !dg.integrated) discrete_batch_lists.push_back(&dg.batches);
     }
     if (!discrete_batch_lists.empty()) {
-        uint64_t avail = 0, free_now = 0;
+        uint64_t avail = 0;
         const bool have_avail = query_host_available_bytes(avail);
-        const bool have_free = query_host_free_bytes(free_now);
         const uint64_t discrete_bytes = unique_batch_window_bytes(discrete_batch_lists);
-        constexpr uint64_t kMinHeadroomBytes = (uint64_t) 16 << 30;
-        constexpr uint64_t kMinFreeHeadroom  = (uint64_t) 4 << 30;
-        const bool avail_tight = have_avail && (discrete_bytes > avail / 2 ||
-                                                avail <= kMinHeadroomBytes ||
-                                                discrete_bytes > avail - kMinHeadroomBytes);
-        const bool free_tight = have_free && (free_now <= kMinFreeHeadroom ||
-                                              discrete_bytes > free_now - kMinFreeHeadroom);
-        const bool discrete_direct = avail_tight || free_tight;
+        const bool discrete_direct = discrete_gpu_auto_direct(discrete_bytes, have_avail, avail);
         for (DestGroup & dg : groups) {
             if (dg.is_gpu && !dg.integrated) dg.auto_direct = discrete_direct;
         }

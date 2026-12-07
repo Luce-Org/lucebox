@@ -1,6 +1,8 @@
 #include "inkling2_cache.h"
 
+#include "common/gpu_runtime_compat.h"
 #include "ggml-cpu.h"
+#include "ggml-cuda.h"
 
 #include <algorithm>
 #include <cstdio>
@@ -49,6 +51,7 @@ bool create_inkling2_cache(ggml_backend_t target_backend,
                            int fixed_remote_split_pos,
                            size_t extra_target_reserve) {
     free_inkling2_cache(out);
+    out.target_backend = target_backend;
     out.max_ctx = std::max(2048, max_ctx);
     out.kv_type = (kv_type == GGML_TYPE_F16 || kv_type == GGML_TYPE_Q8_0) ? kv_type : GGML_TYPE_Q8_0;
     // SWA ring capacity: must hold at least swa_window + max_chunk + verify slack without overwrite
@@ -184,14 +187,47 @@ bool create_inkling2_cache(ggml_backend_t target_backend,
 void reset_inkling2_cache(Inkling2Cache & cache) {
     cache.cur_pos = 0;
     cache.dspark_ctx_pos = 0;
-    if (cache.buf) {
-        // Zero conv states & last_taps_dev (KV slots are masked by kv_len/pos so only conv needs zeroing)
-        for (ggml_tensor * st : cache.conv_state) {
-            if (st) ggml_backend_tensor_memset(st, 0, 0, ggml_nbytes(st));
+    if (!cache.buf) return;
+
+    // Zero conv states & last_taps_dev selectively (KV slots are masked by kv_len/pos; never clear cache.buf).
+#if defined(GGML_USE_CUDA) || defined(GGML_USE_HIP)
+    if (cache.target_backend && ggml_backend_is_cuda(cache.target_backend)) {
+        const int dev = ggml_backend_cuda_get_device_id(cache.target_backend);
+        void * raw_stream = ggml_backend_cuda_enter_stream(cache.target_backend);
+        if (dev >= 0 && raw_stream) {
+            cudaError_t err = cudaSetDevice(dev);
+            cudaStream_t stream = static_cast<cudaStream_t>(raw_stream);
+            for (ggml_tensor * st : cache.conv_state) {
+                if (err != cudaSuccess) break;
+                if (st && st->data) {
+                    const size_t nbytes = ggml_nbytes(st);
+                    if (nbytes > 0) {
+                        err = cudaMemsetAsync(st->data, 0, nbytes, stream);
+                    }
+                }
+            }
+            if (err == cudaSuccess && cache.last_taps_dev && cache.last_taps_dev->data) {
+                const size_t nbytes = ggml_nbytes(cache.last_taps_dev);
+                if (nbytes > 0) {
+                    err = cudaMemsetAsync(cache.last_taps_dev->data, 0, nbytes, stream);
+                }
+            }
+            if (err == cudaSuccess) {
+                err = cudaStreamSynchronize(stream);
+            }
+            if (err == cudaSuccess) {
+                return;
+            }
+            std::fprintf(stderr, "[inkling2] async cache reset failed (%s); falling back to sync memset\n",
+                         cudaGetErrorString(err));
         }
-        if (cache.last_taps_dev) {
-            ggml_backend_tensor_memset(cache.last_taps_dev, 0, 0, ggml_nbytes(cache.last_taps_dev));
-        }
+    }
+#endif
+    for (ggml_tensor * st : cache.conv_state) {
+        if (st) ggml_backend_tensor_memset(st, 0, 0, ggml_nbytes(st));
+    }
+    if (cache.last_taps_dev) {
+        ggml_backend_tensor_memset(cache.last_taps_dev, 0, 0, ggml_nbytes(cache.last_taps_dev));
     }
 }
 
@@ -218,6 +254,7 @@ void free_inkling2_cache(Inkling2Cache & cache) {
     cache.conv_state.clear();
     cache.conv_ring.clear();
     cache.last_taps_dev = nullptr;
+    cache.target_backend = nullptr;
     cache.cur_pos = 0;
     cache.dspark_ctx_pos = 0;
 }

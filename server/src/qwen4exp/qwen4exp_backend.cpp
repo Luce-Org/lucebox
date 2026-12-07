@@ -200,20 +200,11 @@ static void load_qwen4exp_output_tail(Qwen4ExpWeights & w, ggml_backend_t target
 
 // Split mode: hot expert slots for `budget` bytes on the target (Qwen4ExpHotSet), started from the routing-stats CSV
 // when one is given, and the expert device's read-ahead.
-static bool load_qwen4exp_hot_experts(ggml_backend_t backend, Qwen4ExpWeights & w, const std::string & csv,
+static bool load_qwen4exp_hot_experts(ggml_backend_t backend, Qwen4ExpWeights & w, const MoeHybridRoutingStats * stats,
                                       uint64_t budget) {
-    MoeHybridRoutingStats stats;
-    if (!csv.empty()) {
-        std::string err;
-        if (!MoeHybridRoutingStats::load_csv(csv.c_str(), stats, &err) ||
-            !stats.matches(w.n_layer, w.n_expert, w.n_expert_used)) {
-            std::fprintf(stderr, "[qwen4exp] hot experts: %s: %s\n", csv.c_str(), err.empty() ? "shape mismatch" : err.c_str());
-            return false;
-        }
-    }
     if (budget > 0) {
         auto hot = std::make_unique<Qwen4ExpHotSet>();
-        if (hot->init(backend, w, budget, csv.empty() ? nullptr : &stats)) {
+        if (hot->init(backend, w, budget, stats)) {
             w.hot = std::move(hot);
         } else {
             std::fprintf(stderr, "[qwen4exp] hot experts: no room for a slot per layer (%.2f GiB)\n",
@@ -225,8 +216,9 @@ static bool load_qwen4exp_hot_experts(ggml_backend_t backend, Qwen4ExpWeights & 
 }
 
 // Split mode: the last `layers` full-attention layers run their attention on the expert device, beside their cache
-// rows (Qwen4ExpCache::remote_layers), so their projection, norm and indexer weights move there. Layers moved before
-// stay; the target's copies stay in its weights buffer.
+// rows (Qwen4ExpCache::remote_layers), so their projection, norm and indexer weights move there into
+// w.expert_derived (surviving target-only release/reinstate). Layers moved before stay; the target's copies stay
+// in its weights buffer.
 static bool move_qwen4exp_attention(Qwen4ExpWeights & w, int layers) {
     const ggml_backend_buffer_type_t expert = ggml_backend_get_default_buffer_type(w.expert_backend);
     std::vector<ggml_tensor **> fields;
@@ -240,15 +232,22 @@ static bool move_qwen4exp_attention(Qwen4ExpWeights & w, int layers) {
         }
     }
     if (fields.empty()) return true;
-    ggml_context * ctx = w.derived.open(fields.size());
+    ggml_context * ctx = w.expert_derived.open(fields.size());
     std::vector<ggml_tensor *> moved;
     for (ggml_tensor ** f : fields) moved.push_back(ctx ? ggml_dup_tensor(ctx, *f) : nullptr);
-    if (!ctx || !w.derived.commit(w.expert_backend)) return false;
-    std::vector<uint8_t> bytes;
+    if (!ctx || !w.expert_derived.commit(w.expert_backend)) return false;
+    std::vector<std::vector<uint8_t>> buffers(fields.size());
+    std::vector<UploadPiece> pieces;
+    pieces.reserve(fields.size());
     for (size_t i = 0; i < fields.size(); ++i) {   // through the host: the two GPUs need not reach each other
-        bytes.resize(ggml_nbytes(*fields[i]));
-        ggml_backend_tensor_get(*fields[i], bytes.data(), 0, bytes.size());
-        ggml_backend_tensor_set(moved[i], bytes.data(), 0, bytes.size());
+        buffers[i].resize(ggml_nbytes(*fields[i]));
+        ggml_backend_tensor_get(*fields[i], buffers[i].data(), 0, buffers[i].size());
+        append_upload_pieces(pieces, moved[i], buffers[i].data(), buffers[i].size());
+    }
+    bool upload_ok = true;
+    upload_pieces(pieces, 0, &upload_ok);
+    if (!upload_ok) return false;
+    for (size_t i = 0; i < fields.size(); ++i) {
         *fields[i] = moved[i];
     }
     return true;
@@ -778,19 +777,63 @@ bool Qwen4ExpBackend::load_hot_experts() {
     if (!weights_.experts_offloaded() || chunk_ <= 0)
         return true;
     if (cfg_.expert_placement_path.empty() || cfg_.max_concurrency > 1)
-        return load_qwen4exp_hot_experts(backend_, weights_, std::string(), 0);
+        return load_qwen4exp_hot_experts(backend_, weights_, nullptr, 0);
+
+    // Load & cache parsed MoeHybridRoutingStats across release/reinstate (skip CSV re-parse unless changed).
+    FileIdentity cur_id;
+    const bool have_id = query_file_identity(cfg_.expert_placement_path, cur_id);
+    if (!have_id) cached_routing_stats_valid_ = false;
+    if (!cached_routing_stats_valid_ || cur_id != cached_routing_stats_id_ ||
+        !cached_routing_stats_.matches(weights_.n_layer, weights_.n_expert, weights_.n_expert_used)) {
+        MoeHybridRoutingStats stats;
+        std::string err;
+        if (!MoeHybridRoutingStats::load_csv(cfg_.expert_placement_path.c_str(), stats, &err) ||
+            !stats.matches(weights_.n_layer, weights_.n_expert, weights_.n_expert_used)) {
+            std::fprintf(stderr, "[qwen4exp] hot experts: %s: %s\n",
+                         cfg_.expert_placement_path.c_str(), err.empty() ? "shape mismatch" : err.c_str());
+            return false;
+        }
+        cached_routing_stats_ = std::move(stats);
+        cached_routing_stats_id_ = cur_id;
+        cached_routing_stats_valid_ = true;
+    }
+
     Qwen4ExpChunkPlan room;
-    room.rows = chunk_;
-    plan_chunk(&room);
+    int cached_chunk = 0;
+    size_t cached_snap = SIZE_MAX;
+    size_t cached_req = 0;
+    if (try_cached_plan(/*has_hot=*/false, cached_chunk, cached_snap, &cached_req) &&
+        cached_chunk == chunk_ && cached_req > 0) {
+        const size_t free_now = qwen4exp_free_memory(backend_);
+        const size_t reserved = pflash_reserve(backend_);
+        room.available = free_now > reserved ? free_now - reserved : 0;
+        room.chunk_bytes = cached_req;
+    } else {
+        room.rows = chunk_;
+        plan_chunk(&room);
+    }
     const size_t needed = room.chunk_bytes == 0 || room.chunk_bytes == SIZE_MAX ? SIZE_MAX
                         : room.chunk_bytes + room.chunk_bytes / 9 + kQwen4ExpHotExpertMargin;   // the plan's 10%
     const uint64_t spare = needed < room.available ? room.available - needed : 0;
     const uint64_t budget = std::min<uint64_t>(expert_budget_bytes_from_env(UINT64_MAX), spare);
+    last_hot_budget_ = budget;
     std::fprintf(stderr, "[qwen4exp] hot experts: %.2f GiB beside a %d-row prompt chunk (available %.2f GiB)\n",
                  (double) budget / (1ull << 30), chunk_, (double) room.available / (1ull << 30));
-    if (!load_qwen4exp_hot_experts(backend_, weights_, cfg_.expert_placement_path, budget)) return false;
-    if (!weights_.hot) return true;
-    chunk_ = plan_chunk();   // the decode and verify graphs grew with the hot experts' lanes
+    const bool prev_has_ahead = !weights_.ahead_router.empty();
+    if (!load_qwen4exp_hot_experts(backend_, weights_, &cached_routing_stats_, budget)) return false;
+    if (!weights_.hot) {
+        const bool cur_has_ahead = !weights_.ahead_router.empty();
+        if (cur_has_ahead != prev_has_ahead) {
+            if (!try_cached_plan(/*has_hot=*/false, chunk_, snapshot_budget_)) {
+                chunk_ = plan_chunk();
+            }
+            return chunk_ > 0;
+        }
+        return true;
+    }
+    if (!try_cached_plan(/*has_hot=*/true, chunk_, snapshot_budget_)) {
+        chunk_ = plan_chunk();   // the decode and verify graphs grew with the hot experts' lanes
+    }
     return chunk_ > 0;
 }
 
@@ -799,6 +842,38 @@ bool Qwen4ExpBackend::load_hot_experts() {
 size_t Qwen4ExpBackend::pflash_reserve(ggml_backend_t device, int ctx) const {
     if (cfg_.pflash_gpu < 0 || !device || ggml_backend_cuda_get_device_id(device) != cfg_.pflash_gpu) return 0;
     return cfg_.pflash_bytes + (size_t) std::max(0, ctx < 0 ? cache_.max_ctx : ctx) * cfg_.pflash_bytes_per_token;
+}
+
+bool Qwen4ExpBackend::try_cached_plan(bool has_hot, int & out_chunk, size_t & out_snapshot_budget,
+                                      size_t * out_required) const {
+    const CachedChunkPlan & c = has_hot ? cached_plan_hot_ : cached_plan_no_hot_;
+    if (!c.valid || c.chunk <= 0 || c.required == 0) return false;
+    const bool snap_on_device = (snap_backend_ == backend_);
+    const bool cur_has_hot = (weights_.hot != nullptr);
+    const int cur_hot_slots = weights_.hot ? weights_.hot->slots : 0;
+    const int cur_hot_lanes = weights_.hot ? weights_.hot->lanes : 0;
+    const bool cur_has_ahead = !weights_.ahead_router.empty();
+    const bool cur_explicit = (cfg_.chunk > 0);
+    if (c.max_ctx != cache_.max_ctx ||
+        c.max_concurrency != cfg_.max_concurrency ||
+        c.snap_on_device != snap_on_device ||
+        c.has_hot != has_hot ||
+        c.has_hot != cur_has_hot ||
+        c.hot_slots != cur_hot_slots ||
+        c.hot_lanes != cur_hot_lanes ||
+        c.has_ahead != cur_has_ahead ||
+        c.remote_layers != remote_layers_ ||
+        c.explicit_chunk != cur_explicit) {
+        return false;
+    }
+    const size_t free_now = qwen4exp_free_memory(backend_);
+    const size_t reserved = pflash_reserve(backend_);
+    const size_t available = free_now > reserved ? free_now - reserved : 0;
+    if (available - available / 10 < c.required) return false;
+    out_chunk = c.chunk;
+    out_snapshot_budget = snap_on_device ? c.snapshot_budget : SIZE_MAX;
+    if (out_required) *out_required = c.required;
+    return true;
 }
 
 // The prompt chunk, measured against free memory unless --chunk sets it (concurrent serving measures either way,
@@ -826,13 +901,22 @@ int Qwen4ExpBackend::plan_chunk(Qwen4ExpChunkPlan * plan) {
                                           restore_point_spacing(),
                                           &fit_required);
     const int chosen = cfg_.chunk > 0 && fit > 0 ? explicit_chunk : fit;
-    if ((!plan || plan->rows == 0) && cfg_.chunk <= 0 && chosen > 0 && fit_required > 0 &&
-        cfg_.max_concurrency == 1 && snap_backend_ != backend_ && !weights_.hot &&
-        cfg_.expert_placement_path.empty()) {
-        cached_plan_chunk_ = chosen;
-        cached_plan_required_ = fit_required;
-        cached_plan_max_ctx_ = cache_.max_ctx;
-        cached_plan_had_ahead_ = !weights_.ahead_router.empty();
+    if ((!plan || plan->rows == 0) && chosen > 0 && fit_required > 0) {
+        CachedChunkPlan & entry = weights_.hot ? cached_plan_hot_ : cached_plan_no_hot_;
+        entry.valid           = true;
+        entry.chunk           = chosen;
+        entry.required        = fit_required;
+        entry.snapshot_budget = (snap_backend_ == backend_) ? snapshot_budget_ : SIZE_MAX;
+        entry.max_ctx         = cache_.max_ctx;
+        entry.max_concurrency = cfg_.max_concurrency;
+        entry.snap_on_device  = (snap_backend_ == backend_);
+        entry.has_hot         = (weights_.hot != nullptr);
+        entry.hot_slots       = weights_.hot ? weights_.hot->slots : 0;
+        entry.hot_lanes       = weights_.hot ? weights_.hot->lanes : 0;
+        entry.hot_budget      = weights_.hot ? last_hot_budget_ : 0;
+        entry.has_ahead       = !weights_.ahead_router.empty();
+        entry.remote_layers   = remote_layers_;
+        entry.explicit_chunk  = (cfg_.chunk > 0);
     }
     return chosen;
 }
@@ -1154,6 +1238,8 @@ void Qwen4ExpBackend::release_device_state(bool keep_experts) {
         t = now;
         return s;
     };
+    if (backend_) ggml_backend_synchronize(backend_);
+    if (!keep_experts && weights_.expert_backend) ggml_backend_synchronize(weights_.expert_backend);
     snapshot_flush_deferred();   // a deferred snapshot is the live cache: save it before the cache goes
     tokens_.clear();             // the serial path's cache no longer holds them
     logits_.clear();
@@ -1176,12 +1262,17 @@ void Qwen4ExpBackend::release_device_state(bool keep_experts) {
     free_qwen4exp_slot_states(slot_states_);
     slot_states_ = {};
     const double s_caches = lap();
-    if (remote_layers_ > 0) weights_.kept_target_plan.valid = false;
     free_qwen4exp_weights(weights_, keep_experts);
     const double s_weights = lap();
     // The pools' cached blocks, retained graphs and the weight shadows keyed by the freed weights' addresses.
-    ggml_backend_cuda_trim_pool(backend_);
-    if (weights_.expert_backend) ggml_backend_cuda_trim_pool(weights_.expert_backend);
+    if (backend_) {
+        ggml_backend_cuda_trim_pool(backend_); // also frees the bf16 weight shadows keyed by the freed weights' addresses
+        ggml_backend_synchronize(backend_);
+    }
+    if (weights_.expert_backend) {
+        ggml_backend_cuda_trim_pool(weights_.expert_backend);
+        if (!keep_experts) ggml_backend_synchronize(weights_.expert_backend);
+    }
     std::fprintf(stderr, "[qwen4exp] release stages: engine %.2f, caches %.2f, weights %.2f, pools %.2f s\n",
                  s_engine, s_caches, s_weights, lap());
 }
@@ -1207,9 +1298,13 @@ bool Qwen4ExpBackend::release_gpus(const std::vector<int> & gpus, std::string & 
     if (held_ == Held::all) {
         release_device_state(/*keep_experts=*/want == Held::experts);
     } else {   // experts -> none
+        if (weights_.expert_backend) ggml_backend_synchronize(weights_.expert_backend);
         free_qwen4exp_weights(weights_, /*keep_experts=*/false);
         free_kept_remote_bufs();
-        if (weights_.expert_backend) ggml_backend_cuda_trim_pool(weights_.expert_backend);
+        if (weights_.expert_backend) {
+            ggml_backend_cuda_trim_pool(weights_.expert_backend);
+            ggml_backend_synchronize(weights_.expert_backend);
+        }
     }
     held_ = want;
     std::fprintf(stderr, "[qwen4exp] released %s in %.2f s\n",
@@ -1255,23 +1350,12 @@ bool Qwen4ExpBackend::reinstate(std::string & error) {
     // Reattach retained static read-ahead routers before chunk planning so the
     // memory probe and cached-plan parity check match the actual decode/verify
     // graph that will run after load_hot_experts().
-    if (!weights_.hot && cfg_.expert_placement_path.empty() && !weights_.static_ahead_router.empty()) {
+    if (!weights_.hot && (cfg_.expert_placement_path.empty() || cfg_.max_concurrency > 1) &&
+        !weights_.static_ahead_router.empty()) {
         weights_.ahead_router = weights_.static_ahead_router;
         weights_.ahead_ids = weights_.static_ahead_ids;
     }
-    if (cached_plan_chunk_ > 0 && cached_plan_required_ > 0 && cfg_.max_concurrency == 1 &&
-        snap_backend_ != backend_ && !weights_.hot && cfg_.expert_placement_path.empty() &&
-        cached_plan_max_ctx_ == cache_.max_ctx &&
-        cached_plan_had_ahead_ == !weights_.ahead_router.empty()) {
-        const size_t free_now = qwen4exp_free_memory(backend_);
-        const size_t reserved = pflash_reserve(backend_);
-        const size_t available = free_now > reserved ? free_now - reserved : 0;
-        if (available >= cached_plan_required_ + available / 10) {
-            chunk_ = cached_plan_chunk_;
-        } else {
-            chunk_ = plan_chunk();
-        }
-    } else {
+    if (!try_cached_plan(/*has_hot=*/false, chunk_, snapshot_budget_)) {
         chunk_ = plan_chunk();
     }
     if (chunk_ <= 0) return fail("insufficient prefill memory at the fitted context");

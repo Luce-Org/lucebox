@@ -675,3 +675,49 @@ TEST_CASE(TensorFileReaderFixture, worker_pool_propagates_exceptions_cleanly) {
     pipe.run_workers(4, [&](int tid) { sum.fetch_add(tid + 1, std::memory_order_relaxed); });
     CHECK(sum.load() == 10);
 }
+
+// (a) Discrete-GPU Mode::Auto O_DIRECT policy uses MemAvailable (cgroup-bounded)
+// rather than MemFree, so warm clean page-cache pages from swap peers do not
+// falsely force O_DIRECT, while Mode::Buffered preserves cachestat telemetry.
+TEST_CASE(TensorFileReaderFixture, discrete_gpu_auto_direct_uses_mem_available_and_buffered_cachestat) {
+    constexpr uint64_t GiB = (uint64_t) 1 << 30;
+
+    // Unknown host availability -> stay buffered.
+    CHECK(!TensorFileReader::discrete_gpu_auto_direct(15 * GiB, /*have_avail=*/false, 0));
+
+    // Warm swap peer scenario (e.g. Flash-Next holding 72 GiB on iGPU, MemAvailable = 48 GiB,
+    // MemFree may be low, loading 14.33 GiB discrete target): ample MemAvailable headroom
+    // (> 2x and > 16 GiB reserve) -> stays buffered (false).
+    CHECK(!TensorFileReader::discrete_gpu_auto_direct(15 * GiB, /*have_avail=*/true, 48 * GiB));
+
+    // Exceeds half of MemAvailable -> O_DIRECT.
+    CHECK(TensorFileReader::discrete_gpu_auto_direct(25 * GiB, /*have_avail=*/true, 48 * GiB));
+
+    // Leaves less than 16 GiB MemAvailable headroom -> O_DIRECT.
+    CHECK(TensorFileReader::discrete_gpu_auto_direct(15 * GiB, /*have_avail=*/true, 30 * GiB));
+
+    // Tight cgroup/MemAvailable <= 16 GiB -> O_DIRECT even for small payloads.
+    CHECK(TensorFileReader::discrete_gpu_auto_direct(1 * GiB, /*have_avail=*/true, 16 * GiB));
+    CHECK(TensorFileReader::discrete_gpu_auto_direct(1 * GiB, /*have_avail=*/true, 0));
+
+    // Mode::Buffered preserves cachestat(2) telemetry when supported by the kernel.
+    const size_t sz = (size_t) 1 << 20;
+    PatternFile file(sz);
+    REQUIRE(file.ok);
+    BackendPtr backend(ggml_backend_cpu_init(), ggml_backend_free);
+    ContextPtr ctx(ggml_init({1u << 16, nullptr, true}), ggml_free);
+    REQUIRE(backend && ctx);
+    ggml_tensor * t = ggml_new_tensor_1d(ctx.get(), GGML_TYPE_I8, (int64_t) sz);
+    BufferPtr buf(ggml_backend_alloc_ctx_tensors(ctx.get(), backend.get()), ggml_backend_buffer_free);
+    REQUIRE(buf != nullptr);
+
+    TensorFileReader reader;
+    std::string err;
+    REQUIRE(reader.open(file.path, &err, TensorFileReader::Mode::Buffered));
+    REQUIRE(reader.load({{t, 0, 0, sz}}, &err));
+    CHECK(reader.used_buffered());
+    CHECK(!reader.used_direct());
+    if (reader.cachestat_available()) {
+        CHECK(reader.cached_bytes() <= reader.window_bytes());
+    }
+}

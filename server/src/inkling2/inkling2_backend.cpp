@@ -177,18 +177,26 @@ bool Inkling2Backend::load_all() {
     return true;
 }
 
-void Inkling2Backend::release_device_state() {
+void Inkling2Backend::release_device_state(bool keep_plan) {
+    if (backend_) ggml_backend_synchronize(backend_);
+    if (expert_backend_) ggml_backend_synchronize(expert_backend_);
     last_logits_.clear();
     free_drafter();
     free_inkling2_cache(cache_);
-    free_inkling2_weights(weights_);
-    if (backend_) ggml_backend_cuda_trim_pool(backend_);
-    if (expert_backend_) ggml_backend_cuda_trim_pool(expert_backend_);
+    free_inkling2_weights(weights_, keep_plan);
+    if (backend_) {
+        ggml_backend_cuda_trim_pool(backend_);
+        ggml_backend_synchronize(backend_);
+    }
+    if (expert_backend_) {
+        ggml_backend_cuda_trim_pool(expert_backend_);
+        ggml_backend_synchronize(expert_backend_);
+    }
 }
 
 void Inkling2Backend::release_all() {
     for (auto & s : snapshots_) free_snapshot(s);
-    release_device_state();
+    release_device_state(/*keep_plan=*/false);
 }
 
 bool Inkling2Backend::init() {
@@ -226,7 +234,7 @@ bool Inkling2Backend::park(ParkTarget target) {
     if (parked_) return true;
     // Prefix snapshots live in host RAM: they survive a park, as they survive
     // release_gpus, so a PFlash pass does not drop the prefix cache.
-    release_device_state();
+    release_device_state(/*keep_plan=*/true);
     parked_ = true;
     return true;
 }
@@ -295,20 +303,23 @@ bool Inkling2Backend::release_gpus(const std::vector<int> & gpus, std::string & 
         if (hit_drafter) free_drafter();
         return true;
     }
-    release_device_state();
+    release_device_state(/*keep_plan=*/true);
     released_ = true;
     return true;
 }
 
 bool Inkling2Backend::reinstate(std::string & error) {
     if (!released_) return true;
+    const auto t0 = std::chrono::steady_clock::now();
     if (!load_all()) {
-        release_device_state();
+        release_device_state(/*keep_plan=*/false);
         released_ = true;
         error = "inkling2: reinstate load failed";
         return false;
     }
     released_ = false;
+    const double secs = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+    std::fprintf(stderr, "[inkling2] reinstated in %.2f s\n", secs);
     return true;
 }
 
