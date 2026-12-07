@@ -18,6 +18,7 @@ import struct
 import subprocess
 import sys
 import tempfile
+from contextlib import ExitStack
 from pathlib import Path
 
 # Shared math-scoring helpers (canonical copy in server/scripts/).
@@ -101,8 +102,25 @@ def _require_file(path: str, label: str):
         raise FileNotFoundError(f"{label} not found: {path}")
 
 
-def _run_checked(cmd, timeout: int, label: str) -> subprocess.CompletedProcess:
-    r = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
+def _run_checked(cmd, timeout: int, label: str, stream_path: Path | None = None) -> subprocess.CompletedProcess:
+    with ExitStack() as stack:
+        inherit = {}
+        if stream_path is not None:
+            stream = stack.enter_context(stream_path.open("wb"))
+            fd = stream.fileno()
+            if os.name == "nt":
+                import msvcrt
+
+                fd = msvcrt.get_osfhandle(fd)
+                startup = subprocess.STARTUPINFO()
+                startup.lpAttributeList = {"handle_list": [fd]}
+                os.set_handle_inheritable(fd, True)
+                stack.callback(os.set_handle_inheritable, fd, False)
+                inherit["startupinfo"] = startup
+            else:
+                inherit["pass_fds"] = (fd,)
+            cmd = [*cmd, f"--stream-fd={fd}"]
+        r = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout, **inherit)
     if r.returncode != 0:
         tail = (r.stderr or r.stdout or "<no output>").strip()[-2000:]
         raise RuntimeError(f"{label} exited {r.returncode}: {tail}")
@@ -117,12 +135,13 @@ def tokenize(tok, p, path: Path):
     return len(ids)
 
 
-def run_ar(path: Path, n_gen: int = N_GEN):
-    out_bin = TMPDIR / "ar_out.bin"
+def run_ar(path: Path, n_gen: int = N_GEN, *, stream_path: Path | None = None):
+    out_bin = (stream_path.parent if stream_path else TMPDIR) / "ar_out.bin"
     r = _run_checked(
         [TEST_GENERATE, TARGET, str(path), str(n_gen), str(out_bin)],
         timeout=300,
         label="test_generate",
+        stream_path=stream_path,
     )
     m = re.search(r"(\d+\.\d+)\s+tok/s", r.stdout)
     if not m:
@@ -139,9 +158,9 @@ def _auto_max_ctx(n_prompt, n_gen: int = N_GEN):
     return ((n_prompt + n_gen + pad + 255) // 256) * 256
 
 
-def run_df(path: Path, n_prompt, n_gen: int = N_GEN):
+def run_df(path: Path, n_prompt, n_gen: int = N_GEN, *, stream_path: Path | None = None):
     max_ctx = _auto_max_ctx(n_prompt, n_gen)
-    out_bin = TMPDIR / f"df_out.bin"
+    out_bin = (stream_path.parent if stream_path else TMPDIR) / "df_out.bin"
     cmd = [
         TEST_DFLASH,
         TARGET,
@@ -156,7 +175,7 @@ def run_df(path: Path, n_prompt, n_gen: int = N_GEN):
     ]
     if SAMP:
         cmd.append(f"--samp={SAMP}")
-    r = _run_checked(cmd, timeout=300, label="test_dflash")
+    r = _run_checked(cmd, timeout=300, label="test_dflash", stream_path=stream_path)
     tps = re.search(r"(\d+(?:\.\d+)?)\s+tok/s", r.stdout)
     al = re.search(r"avg commit/step=(\d+(?:\.\d+)?)", r.stdout)
     if not (tps and al):
@@ -267,6 +286,36 @@ def score_gsm(output_bin: Path, gold_answer: str, tok) -> tuple[bool, str]:
 
 
 
+def _compare_greedy_streams(ar_path, df_path, budget, stop_ids):
+    with ar_path.open("rb") as ar, df_path.open("rb") as df:
+        for index in range(budget):
+            left, right = ar.read(4), df.read(4)
+            if len(left) != 4 or len(right) != 4:
+                return {
+                    "status": "incomplete", "token_index": index,
+                    "reason": f"expected 4 bytes per ID, got AR={len(left)} DFlash={len(right)}",
+                }
+            ar_id = struct.unpack("<i", left)[0]
+            df_id = struct.unpack("<i", right)[0]
+            if ar_id < 0 or df_id < 0:
+                return {"status": "incomplete", "token_index": index,
+                        "reason": f"invalid token ID: AR={ar_id} DFlash={df_id}"}
+            if ar_id != df_id:
+                return {"status": "divergent", "token_index": index, "ar_id": ar_id, "dflash_id": df_id}
+            if ar_id in stop_ids:
+                break
+    return {"status": "matched"}
+
+
+def _record_parity(summary, prompt, event):
+    status = event["status"]
+    summary[status] += 1
+    if status != "matched":
+        detail = {"prompt": prompt, **event}
+        summary["details"].append(detail)
+        print(f"  parity: {json.dumps(detail)}", flush=True)
+
+
 def main():
     global DRAFT, BUDGET
 
@@ -277,7 +326,14 @@ def main():
                         help="Wrap prompts in chat template with enable_thinking=False")
     parser.add_argument("--bench", nargs="+", choices=["HumanEval", "GSM8K", "Math500"],
                         help="Run only specified benchmarks (default: all)")
+    parser.add_argument(
+        "--check-greedy-parity", action="store_true",
+        help="Compare emitted token IDs (zero-based index) and fail on divergent or incomplete runs. "
+             "Leave off when measuring throughput.",
+    )
     args = parser.parse_args()
+    if args.check_greedy_parity and SAMP:
+        parser.error("--check-greedy-parity requires greedy decoding; unset LUCE_SAMP")
     BUDGET = args.budget
 
     DRAFT = _resolve_draft()
@@ -292,11 +348,26 @@ def main():
     print(f"[bench] tokenizer = {TOKENIZER}", flush=True)
     print(f"[bench] budget    = {BUDGET}", flush=True)
 
+    if args.check_greedy_parity:
+        with tempfile.TemporaryDirectory(prefix="greedy-parity-", dir=TMPDIR) as tmp:
+            return _run_benchmarks(args, parser, Path(tmp))
+    return _run_benchmarks(args, parser, TMPDIR)
+
+
+def _run_benchmarks(args, parser, work_dir):
     from datasets import load_dataset
     from transformers import AutoTokenizer
     tok = AutoTokenizer.from_pretrained(TOKENIZER, trust_remote_code=True)
 
     bench_filter = set(args.bench) if args.bench else None
+    ar_stream = df_stream = None
+    stop_ids = set()
+    if args.check_greedy_parity:
+        ar_stream, df_stream = work_dir / "ar.stream", work_dir / "dflash.stream"
+        eos = tok.eos_token_id
+        stop_ids.update(eos if isinstance(eos, (list, tuple)) else [eos])
+        stop_ids.add(tok.get_vocab().get("<|im_end|>"))
+        stop_ids.discard(None)
 
     if args.no_thinking and not getattr(tok, "chat_template", None):
         parser.error(
@@ -329,15 +400,22 @@ def main():
 
         ar_tps, df_tps, df_al = [], [], []
         n_score_correct, n_scored = 0, 0
+        parity = {"matched": 0, "divergent": 0, "incomplete": 0, "skipped": 0, "details": []}
         for i, (p, gold) in enumerate(zip(prompt_list, gold_list)):
-            path = TMPDIR / f"b_{name}_{i:02d}.bin"
+            path = work_dir / f"b_{name}_{i:02d}.bin"
             n = tokenize(tok, _wrap_prompt(p), path)
             if n == 0 or n > 3500:
+                parity["skipped"] += 1
                 continue
             try:
-                ar = run_ar(path, gen)
-                df, al, df_bin = run_df(path, n, gen)
+                ar = run_ar(path, gen, stream_path=ar_stream)
+                df, al, df_bin = run_df(path, n, gen, stream_path=df_stream)
+                if args.check_greedy_parity:
+                    event = _compare_greedy_streams(ar_stream, df_stream, gen, stop_ids)
+                    _record_parity(parity, i + 1, event)
             except Exception as e:
+                if args.check_greedy_parity:
+                    _record_parity(parity, i + 1, {"status": "incomplete", "reason": str(e)})
                 print(f"  [{i+1:02d}/{N_SAMPLE}] n_tok={n:4d}  FAILED: {e}", flush=True)
                 continue
 
@@ -368,6 +446,10 @@ def main():
         summary = f"  {name} mean: AR={ar_m:.2f}  DFlash={df_m:.2f}  AL={al_m:.2f}  {results[name]['speedup']:.2f}x"
         if score_str:
             summary += f"  score={score_str} ({n_score_correct/n_scored*100:.0f}%)"
+        if args.check_greedy_parity:
+            results[name]["parity"] = parity
+            summary += (f"  parity: {parity['matched']} matched, {parity['divergent']} divergent,"
+                        f" {parity['incomplete']} incomplete, {parity['skipped']} skipped")
         print(summary, flush=True)
 
     print("\n[bench] === SUMMARY ===")
@@ -379,7 +461,12 @@ def main():
     with open(out_json, "w") as f:
         json.dump(results, f, indent=2)
     print(f"[bench] wrote {out_json}", flush=True)
+    if args.check_greedy_parity:
+        checks = [r["parity"] for r in results.values()]
+        if not any(p["matched"] for p in checks) or any(p["divergent"] or p["incomplete"] for p in checks):
+            return 1
+    return 0
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())
