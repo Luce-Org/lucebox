@@ -97,8 +97,10 @@ def bench_cli(tmp_path, monkeypatch):
 
 
 def test_greedy_parity_report(bench_cli, capsys):
+    budget = runpy.run_module("server.scripts.bench_llm")["N_GEN"]
+    prefix = ids(7) * budget
     status, report = bench_cli([
-        (ids(7) * 256 + ids(1), ids(7) * 256 + ids(2)),  # beyond budget
+        (prefix + ids(1), prefix + ids(2)),               # beyond budget
         (ids(7, 99, 1), ids(7, 99)),                     # shared EOS
         (ids(98), ids(98, 1)),                           # shared chat end
         (ids(41, 12, 73), ids(41, 12, 91)),               # first mismatch
