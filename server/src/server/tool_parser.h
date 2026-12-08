@@ -67,10 +67,14 @@ public:
     // True when text[from, to) holds more `open` than `close` tags. `to` must
     // not decrease between calls.
     bool open_before(size_t to);
+    // Reset nesting depth at a new forward-moving start position `from`,
+    // reusing cached delimiter positions when they are still at or past `from`.
+    void reset(size_t from);
 
 private:
     const std::string & text_;
     std::string open_, close_;
+    size_t floor_open_, floor_close_;
     size_t next_open_, next_close_;
     long depth_ = 0;
 };

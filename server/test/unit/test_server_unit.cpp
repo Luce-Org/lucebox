@@ -7064,6 +7064,29 @@ TEST_CASE(ServerUnitFixture, test_qwen4exp_template_effort_mapping) {
     TEST_ASSERT(qwen4exp_template_effort("max") == "xhigh");
 }
 
+// reasoning_effort="off" disables thinking only for codecs that advertise it (Qwen4);
+// Qwen3.8 and Qwen3.5 keep their existing fallback behavior.
+TEST_CASE(ServerUnitFixture, test_reasoning_effort_off_scoped_to_qwen4) {
+    auto resolve_with = [](const char * arch, const char * codec, const json & body) {
+        ServerConfig config = deepseek_reasoning_test_config();
+        config.arch = arch;
+        config.chat_codec = codec;
+        ParsedRequest req;
+        req.max_output = 1000;
+        apply_request_reasoning(body, config, req);
+        return req;
+    };
+    const json off_body = {{"reasoning_effort", "off"}};
+    const ParsedRequest q4 = resolve_with("qwen4exp", "qwen4", off_body);
+    TEST_ASSERT(!q4.thinking_enabled && !q4.thinking_opt_in && q4.reasoning_effort.empty());
+
+    const ParsedRequest q38 = resolve_with("qwen4exp", "qwen3.8", off_body);
+    TEST_ASSERT(q38.thinking_enabled && q38.thinking_opt_in && q38.reasoning_effort == "high");
+
+    const ParsedRequest q35 = resolve_with("qwen35", "qwen3.5", off_body);
+    TEST_ASSERT(q35.thinking_enabled && q35.thinking_opt_in && q35.reasoning_effort == "high");
+}
+
 // The Jinja path hands the reasoning effort to the template only when one is set (templates default it themselves).
 TEST_CASE(ServerUnitFixture, test_jinja_render_passes_reasoning_effort) {
     const std::string tmpl = "{% if reasoning_effort is defined %}{{ reasoning_effort }}{% else %}unset{% endif %}";
@@ -7786,11 +7809,13 @@ TEST_CASE(ServerUnitFixture, test_qwen4exp_qsa_batch_boundary) {
     TEST_ASSERT(!qwen4exp_can_batch(w, spans, 2, true, true));
     TEST_ASSERT(!qwen4exp_can_batch(w, spans, 2, false));
     spans[0].n_tokens = 1;
-    Qwen4ExpForwardSegment rows[5] = {spans[0], spans[1], spans[0], spans[1], spans[0]};
+    Qwen4ExpForwardSegment rows[kQwen4ExpMaxBatchedSlots + 1];
+    for (int i = 0; i <= kQwen4ExpMaxBatchedSlots; ++i) rows[i] = (i & 1) ? spans[1] : spans[0];
     TEST_ASSERT(qwen4exp_can_batch(w, rows, 4, true));
     TEST_ASSERT(qwen4exp_can_batch(w, rows, 3, true));
-    TEST_ASSERT(!qwen4exp_can_batch(w, rows, 5, true)); // batch-invariant MMID ceiling
-    TEST_ASSERT(!qwen4exp_can_batch(w, rows, 5, false));
+    TEST_ASSERT(qwen4exp_can_batch(w, rows, kQwen4ExpMaxBatchedSlots, true));
+    TEST_ASSERT(!qwen4exp_can_batch(w, rows, kQwen4ExpMaxBatchedSlots + 1, true));
+    TEST_ASSERT(!qwen4exp_can_batch(w, rows, kQwen4ExpMaxBatchedSlots + 1, false));
     w.indexer_top_k = 1024;
     spans[0].pos0 = 1026;
     spans[0].n_tokens = 1;
@@ -7908,6 +7933,21 @@ TEST_CASE(ServerUnitFixture, test_qwen4exp_mtp_sidecar_pick) {
                 "mtp-a-Q8_0.gguf");
     TEST_ASSERT(pick_qwen4exp_mtp_sidecar({"mtp-.gguf", "mtp-x.bin", "Qwen3.8-Flash-Next.gguf"}).empty());
     TEST_ASSERT(pick_qwen4exp_mtp_sidecar({}).empty());
+}
+
+TEST_CASE(ServerUnitFixture, test_qwen4exp_ple_table_validation) {
+    std::string err;
+    const std::vector<int64_t> offsets = {0, 1000};
+    const std::vector<int64_t> vocabs  = {1000, 500};
+    TEST_ASSERT(qwen4exp_validate_ple_table(32, 1500, 32, offsets, vocabs, err));
+    // Mismatched row width (wider or narrower than trunk's ple_head_dim) must fail at load time.
+    TEST_ASSERT(!qwen4exp_validate_ple_table(64, 1500, 32, offsets, vocabs, err));
+    TEST_ASSERT(!qwen4exp_validate_ple_table(16, 1500, 32, offsets, vocabs, err));
+    // Table with fewer rows than offset + vocab_size must fail.
+    TEST_ASSERT(!qwen4exp_validate_ple_table(32, 1499, 32, offsets, vocabs, err));
+    // Negative offset or zero vocab size must fail.
+    TEST_ASSERT(!qwen4exp_validate_ple_table(32, 2000, 32, {-1, 0}, vocabs, err));
+    TEST_ASSERT(!qwen4exp_validate_ple_table(32, 2000, 32, offsets, {0, 500}, err));
 }
 
 // The Qwen report adds up the live cache and each snapshot from the buffers
@@ -10547,6 +10587,49 @@ TEST_CASE(ServerUnitFixture, test_chat_codec_tags_in_request_text_stay_text) {
     const PromptSpan content = prompt.messages[1].content;
     TEST_ASSERT_MSG(content.begin == replayed.rfind("Done.") && content.end == content.begin + 5, replayed);
 
+    // Qwen4Codec::generated_turn splits at the structural <tool_call> control token,
+    // so literal mentions of "<tool_call>" in ordinary text stay content and do not prevent replay.
+    {
+        const auto q4 = make_chat_codec("qwen4");
+        const int32_t tc_open  = t.token_to_id("<tool_call>");
+        const int32_t tc_close = t.token_to_id("</tool_call>");
+        TEST_ASSERT(tc_open >= 0 && tc_close >= 0);
+        const nlohmann::ordered_json q4_tools = nlohmann::ordered_json::parse(
+            R"([{"type":"function","function":{"name":"read","parameters":{"type":"object","properties":{"path":{"type":"string"}}}}}])");
+        const json q4_tools_plain = json::parse(q4_tools.dump());
+        std::vector<ChatMessage> q4_msgs = {{"user", "Explain tool calls"}};
+        ChatCodecInput q4_in;
+        q4_in.messages = &q4_msgs;
+        q4_in.tools = &q4_tools;
+        q4_in.enable_thinking = true;
+        RenderedPrompt q4_prompt;
+        TEST_ASSERT(q4->render(q4_in, q4_prompt, error));
+
+        // Case 1: literal "<tool_call>" spelled with ordinary text tokens only (no control token).
+        const std::string literal_reply = "The <tool_call> tag starts a call.";
+        std::vector<int32_t> gen1 = {think_close};
+        const auto lit_ids = t.encode(literal_reply, false, {}, {{0, literal_reply.size()}}, {tc_open, tc_close});
+        gen1.insert(gen1.end(), lit_ids.begin(), lit_ids.end());
+        ChatMessage m1;
+        TurnMemory::Turn t1;
+        TEST_ASSERT(q4->generated_turn(q4_prompt.text(), q4_prompt.tokens(t), gen1, t, q4_tools_plain, m1, t1));
+        TEST_ASSERT_MSG(m1.content == literal_reply, m1.content);
+        TEST_ASSERT(m1.tool_calls.empty());
+
+        // Case 2: literal "<tool_call>" before a real structural <tool_call> control token.
+        std::vector<int32_t> gen2 = gen1;
+        gen2.push_back(tc_open);
+        const auto call_body = t.encode("\n<function=read>\n<parameter=path>\n/a\n</parameter>\n</function>\n");
+        gen2.insert(gen2.end(), call_body.begin(), call_body.end());
+        gen2.push_back(tc_close);
+        ChatMessage m2;
+        TurnMemory::Turn t2;
+        TEST_ASSERT(q4->generated_turn(q4_prompt.text(), q4_prompt.tokens(t), gen2, t, q4_tools_plain, m2, t2));
+        TEST_ASSERT_MSG(m2.content == literal_reply, m2.content);
+        TEST_ASSERT(m2.tool_calls.size() == 1 && m2.tool_calls[0].name == "read");
+        TEST_ASSERT(m2.tool_calls[0].arguments.dump() == R"({"path":"/a"})");
+    }
+
     // DeepSeek shows the tags in message text as text too.
     ChatGoldenTokenizer ds("", {"<｜begin▁of▁sentence｜>", "<｜end▁of▁sentence｜>"},
                            {"<｜User｜>", "<｜Assistant｜>", "<｜System｜>", "<think>", "</think>", "｜DSML｜"});
@@ -10995,6 +11078,53 @@ TEST_CASE(ServerUnitFixture, test_chat_golden_qwen38_round_trip) {
         TEST_ASSERT_MSG(got == expected, "qwen3.5 " + name + "=" + value + " -> " + got);
     }
     TEST_ASSERT(calls.tool_calls[0].id.rfind("call_", 0) == 0 && calls.tool_calls[0].id != calls.tool_calls[1].id);
+
+    // Qwen4 codec: compact <think>...</think>, <|im_start|>tool turns, effort high/low/xhigh/off,
+    // and parallel tool calls concatenated without an intervening newline.
+    const auto qwen4 = make_chat_codec("qwen4");
+    TEST_ASSERT(qwen4 && qwen4->id() == "qwen4/1");
+    TEST_ASSERT(qwen4->default_effort() == "high");
+    TEST_ASSERT(qwen4->effort_tiers() == std::vector<std::string>({"low", "high", "xhigh"}));
+    {
+        std::vector<ChatMessage> msgs;
+        ChatMessage u; u.role = "user"; u.content = "Check /a.";
+        ChatMessage a; a.role = "assistant"; a.reasoning_content = "Need to read."; a.content = "Reading.";
+        a.tool_calls.push_back({"call_1", "read", json::parse(R"({"path":"/a"})")});
+        ChatMessage tr; tr.role = "tool"; tr.content = "ok";
+        msgs.push_back(u); msgs.push_back(a); msgs.push_back(tr);
+        const nlohmann::ordered_json ordered_tools = nlohmann::ordered_json::parse(tools.dump());
+        ChatCodecInput in;
+        in.messages = &msgs;
+        in.tools = &ordered_tools;
+        in.enable_thinking = true;
+        in.add_generation_prompt = true;
+        RenderedPrompt rendered;
+        std::string err;
+        TEST_ASSERT_MSG(qwen4->render(in, rendered, err), err);
+        const std::string text = rendered.text();
+        TEST_ASSERT(text.find("<|im_start|>system\nReasoning effort is set to high.\n\n# Tools\n") == 0);
+        TEST_ASSERT(text.find("<|im_start|>assistant\n<think>Need to read.</think>Reading.<tool_call>\n<function=read>\n<parameter=path>\n/a\n</parameter>\n</function>\n</tool_call><|im_end|>\n") != std::string::npos);
+        TEST_ASSERT(text.find("<|im_start|>tool\nok\n<|im_end|>\n") != std::string::npos);
+        TEST_ASSERT(text.size() >= 29 && text.compare(text.size() - 29, 29, "<|im_start|>assistant\n<think>") == 0);
+
+        in.enable_thinking = false;
+        TEST_ASSERT_MSG(qwen4->render(in, rendered, err), err);
+        const std::string off_text = rendered.text();
+        TEST_ASSERT(off_text.find("<|im_start|>system\nReasoning effort is set to off.") == 0);
+        TEST_ASSERT(off_text.size() >= 37 && off_text.compare(off_text.size() - 37, 37, "<|im_start|>assistant\n<think></think>") == 0);
+
+        ChatMessage parsed;
+        TEST_ASSERT(qwen4->parse_turn(
+            "<think>I'm\nthinking</think>Let me check."
+            "<tool_call>\n<function=read>\n<parameter=path>\n/a\n</parameter>\n</function>\n</tool_call>"
+            "<tool_call>\n<function=read>\n<parameter=path>\n/b\n</parameter>\n</function>\n</tool_call>",
+            tools, parsed));
+        TEST_ASSERT(parsed.reasoning_content == "I'm\nthinking");
+        TEST_ASSERT(parsed.content == "Let me check.");
+        TEST_ASSERT(parsed.tool_calls.size() == 2);
+        TEST_ASSERT(parsed.tool_calls[0].arguments.dump() == R"({"path":"/a"})");
+        TEST_ASSERT(parsed.tool_calls[1].arguments.dump() == R"({"path":"/b"})");
+    }
 }
 
 // DeepSeek V4 / V4.1 against DeepSeek's encoder (encoding/encoding_dsv4.py, encoding.py): the
@@ -14573,6 +14703,62 @@ TEST_CASE(ServerUnitFixture, test_disk_session_compressed_snapshot_keeps_ram_reu
     }
     rm_rf(dir);
     unlink(path.c_str());
+}
+
+// Disk prefix cache identity must include the standalone --ple table so restarting
+// with a different shape-compatible PLE file never restores stale KV/recurrent state.
+TEST_CASE(ServerUnitFixture, test_disk_session_ple_path_changes_identity) {
+    const std::string tok_path = write_deepseek_marker_tokenizer_fixture();
+    Tokenizer tokenizer;
+    TEST_ASSERT(tokenizer.load_from_gguf(tok_path.c_str()));
+    const std::string dir = test_tmp_path("luce_test_session_ple_salt").string();
+    const std::string model_file = test_tmp_path("luce_test_ple_model.gguf").string();
+    const std::string ple_a = test_tmp_path("luce_test_ple_a.gguf").string();
+    const std::string ple_b = test_tmp_path("luce_test_ple_b.gguf").string();
+    rm_rf(dir);
+    {
+        std::ofstream(model_file, std::ios::binary) << "MODEL_BYTES_V1";
+        std::ofstream(ple_a, std::ios::binary) << "PLE_TABLE_A_CONTENT";
+        std::ofstream(ple_b, std::ios::binary) << "PLE_TABLE_B_CONTENT";
+    }
+    const std::vector<int32_t> prompt = {1, 100, 3, 101, 4};
+    {
+        auto owner = std::make_unique<DiskPayloadBackend>();
+        auto & backend = *owner;
+        LuceEngine engine(std::move(owner));
+        ServerConfig config = disk_session_config(dir);
+        config.model_path = model_file;
+        config.ple_path = ple_a;
+        HttpServer server(engine, tokenizer, config);
+        TEST_ASSERT(commit_turn(server, backend, prompt) >= 0);
+        SchedulerTestHarness::flush_sessions(server);
+        TEST_ASSERT(SchedulerTestHarness::disk_cache(server).longest_prefix(prompt).len == 5);
+    }
+    {
+        // Same trunk + same PLE file -> disk cache hit.
+        auto owner = std::make_unique<DiskPayloadBackend>();
+        LuceEngine engine(std::move(owner));
+        ServerConfig config = disk_session_config(dir);
+        config.model_path = model_file;
+        config.ple_path = ple_a;
+        HttpServer server(engine, tokenizer, config);
+        TEST_ASSERT(SchedulerTestHarness::disk_cache(server).longest_prefix(prompt).len == 5);
+    }
+    {
+        // Same trunk + different PLE file -> disk cache miss.
+        auto owner = std::make_unique<DiskPayloadBackend>();
+        LuceEngine engine(std::move(owner));
+        ServerConfig config = disk_session_config(dir);
+        config.model_path = model_file;
+        config.ple_path = ple_b;
+        HttpServer server(engine, tokenizer, config);
+        TEST_ASSERT(SchedulerTestHarness::disk_cache(server).longest_prefix(prompt).len == 0);
+    }
+    rm_rf(dir);
+    unlink(model_file.c_str());
+    unlink(ple_a.c_str());
+    unlink(ple_b.c_str());
+    unlink(tok_path.c_str());
 }
 
 TEST_CASE(ServerUnitFixture, test_disk_session_failed_init_keeps_ram_cache_working) {

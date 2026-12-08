@@ -188,6 +188,8 @@ public:
     // Whether chat_template_kwargs.drop_thinking (the encoder's option)
     // sets whether earlier thinking shows.
     virtual bool drop_thinking_kwarg() const { return false; }
+    // Whether reasoning_effort="off" disables thinking (as Qwen4's template spells it).
+    virtual bool off_disables_thinking() const { return false; }
     // The tiers the model's API takes, as /props lists them.
     virtual std::vector<std::string> effort_tiers() const {
         return {"low", "medium", "high", "x-high", "max"};
@@ -226,7 +228,7 @@ std::string lucebox_effort_tier(const std::string & word);
 // message as text, and the emitter and turn memory split at the token.
 int32_t think_close_token(const Tokenizer & tokenizer);
 
-// The codec named `name` ("qwen3.8", "qwen3.6", "qwen3.5", "deepseek4.1", "deepseek4"), or null for an
+// The codec named `name` ("qwen4", "qwen3.8", "qwen3.6", "qwen3.5", "deepseek4.1", "deepseek4"), or null for an
 // unknown name.
 std::unique_ptr<ChatCodec> make_chat_codec(const std::string & name);
 const std::vector<std::string> & chat_codec_names();

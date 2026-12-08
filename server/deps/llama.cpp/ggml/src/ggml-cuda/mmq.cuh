@@ -5305,6 +5305,14 @@ void mul_mat_q_case(ggml_backend_cuda_context & ctx, const mmq_args & args, cuda
         return (raw[0] == '0' && raw[1] == '\0') ? 0 : 1;
     }();
     int requested_mmq_x = 0;  // 0: automatic selection
+    if constexpr (type == GGML_TYPE_Q4_K || type == GGML_TYPE_Q5_K || type == GGML_TYPE_Q6_K) {
+        if (GGML_CUDA_CC_IS_RDNA4(cc) && args.expert_bounds != nullptr &&
+            args.nchannels_x > 0 && args.ncols_max >= 64) {
+            const int64_t routes_per_expert =
+                (args.ncols_y + args.nchannels_x - 1) / args.nchannels_x;
+            requested_mmq_x = (routes_per_expert <= 48) ? 48 : 64;
+        }
+    }
     if (requested_mmq_x == 0 && adaptive_moe_x_mode != 0 &&
         cc == GGML_CUDA_CC_OFFSET_AMD + 0x1151 &&
         args.expert_bounds != nullptr && args.nchannels_x > 0) {

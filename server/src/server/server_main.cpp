@@ -146,6 +146,7 @@ static void print_usage(const char * prog) {
         "                       Gemma and Laguna; DSpark for DeepSeek4; MTP for Qwen4Exp).\n"
         "                       Qwen4Exp auto-discovers <model repo>/MTP/mtp-*.gguf.\n"
         "  --no-draft           Disable draft model and speculative decoding (target only)\n"
+        "  --ple <path>         Standalone per-layer n-gram (engram) table GGUF (qwen4exp)\n"
         "  --mmproj <path>      Vision projector GGUF: enables image input (Qwen3.5/3.8, DS4V)\n"
         "  --mmproj-device hip:N  Run the DS4V image encoder on another GPU (one-GPU layout)\n"
         "  --text-encoder <path> Qwen3.5-9B GGUF for a moss-image (text-to-image) model,\n"
@@ -165,7 +166,7 @@ static void print_usage(const char * prog) {
         "  --host <addr>        Bind address (default: 0.0.0.0)\n"
         "  --max-ctx <N|auto>   Max context length (default: 8192). auto: the model's\n"
         "                       trained context, lowered to what the devices hold\n"
-        "                       (Qwen3.8-Flash-Next)\n"
+        "                       (Qwen3.8-Flash-Next, Qwen4)\n"
         "  --max-tokens <N>     Default max output tokens (legacy alias for\n"
         "                       --default-max-tokens; loses to --default-max-tokens\n"
         "                       when both are passed)\n"
@@ -181,9 +182,9 @@ static void print_usage(const char * prog) {
         "                                 --list-devices. Env: LUCE_TARGET_DEVICE\n"
         "  --draft-device <backend:gpu>   Draft device (default: auto:0; DeepSeek4\n"
         "                                 and --target-device auto: the target GPU)\n"
-        "  --expert-device <backend:gpu>  DeepSeek4, Qwen3.8-Flash-Next: keep dense work\n"
-        "                                 and hot experts on the target and run the\n"
-        "                                 remaining routed experts on this GPU in process\n"
+        "  --expert-device <backend:gpu>  DeepSeek4, Qwen3.8-Flash-Next, Qwen4: keep dense\n"
+        "                                 work and hot/replica experts on the target and\n"
+        "                                 run remaining/split routed experts on this GPU\n"
         "  --draft-ipc-bin <path>         Remote backend IPC daemon for mixed backends\n"
         "  --draft-ipc-work-dir <path>    Remote draft IPC scratch directory\n"
         "  --draft-ipc-ring-cap <N>       Remote draft feature ring capacity\n"
@@ -252,7 +253,7 @@ static void print_usage(const char * prog) {
         "  --decode-kv-offload-mb <auto|N> RAM budget for active KV suspension (default: auto)\n"
         "                              N is MiB; 0 disables.\n"
         "  --max-concurrency <N>  Maximum concurrent decode sequences\n"
-        "                         (default: 1; qwen4exp: 2..4 full-cache slots;\n"
+        "                         (default: 1; qwen4exp: 2..10 full-cache slots;\n"
         "                          other models: N > 1 enables paged attention)\n"
         "  --admission-coalesce-ms <N>  Idle-to-busy batching window\n"
         "                               (default: 20; 0 disables)\n"
@@ -410,9 +411,9 @@ static void print_usage(const char * prog) {
         "                               Receives structured tool calls and schemas.\n"
         "                               An empty file is ignored.\n"
         "  --chat-codec <name>          Render the model's official template to tokens\n"
-        "                               (qwen3.8: Qwen3.8 27B and Flash-Next; qwen3.6:\n"
-        "                               Qwen3.6; qwen3.5: Qwen3.5; deepseek4.1,\n"
-        "                               deepseek4: DeepSeek V4.1 and V4 Flash).\n"
+        "                               (qwen4: Qwen4; qwen3.8: Qwen3.8 27B and\n"
+        "                               Flash-Next; qwen3.6: Qwen3.6; qwen3.5: Qwen3.5;\n"
+        "                               deepseek4.1, deepseek4: DeepSeek V4.1 and V4 Flash).\n"
         "                               Default: the\n"
         "                               model card's codec, else the arch's; none: the\n"
         "                               built-in renderer (Gemma 4, Laguna and\n"
@@ -591,6 +592,12 @@ static int parse_model_options(int argc, char ** argv, ModelOptions & model,
         } else if (std::strcmp(argv[i], "--no-draft") == 0) {
             bargs.draft_path = std::nullopt;
             bargs.fast_rollback = false;
+        } else if (std::strcmp(argv[i], "--ple") == 0) {
+            if (i + 1 >= argc || argv[i + 1][0] == '\0') {
+                std::fprintf(stderr, "[server] --ple needs a per-layer embedding GGUF path\n");
+                return 2;
+            }
+            bargs.ple_path = argv[++i];
         } else if (std::strcmp(argv[i], "--mmproj") == 0) {
             if (i + 1 >= argc) {
                 std::fprintf(stderr, "[server] --mmproj needs a projector GGUF path\n");
@@ -2271,6 +2278,9 @@ static int load_model(ModelOptions & model, LoadedModel & loaded, bool multi_mod
         /*repo_root_hint=*/"");
 
     // The model card names the codec of the model's official template; without one, the arch's codec applies.
+    if (!card.chat_codec.empty() && make_chat_codec(card.chat_codec)) {
+        sconfig.card_chat_codec = card.chat_codec;
+    }
     if (!chat_codec_set && sconfig.chat_template_src.empty()) {
         const std::string name = !card.chat_codec.empty() ? card.chat_codec : default_chat_codec_for_arch(general_arch);
         if (make_chat_codec(name)) {
@@ -2627,6 +2637,9 @@ static int load_model(ModelOptions & model, LoadedModel & loaded, bool multi_mod
     sconfig.arch         = arch;
     sconfig.model_path   = backend_model.path;
     sconfig.draft_path   = backend_speculation.draft_path.value_or("");
+    const std::string resolved_ple = backend->effective_ple_path();
+    sconfig.ple_path     = (!resolved_ple.empty() && resolved_ple != sconfig.model_path)
+        ? resolved_ple : backend_model.ple_path.value_or("");
     sconfig.fa_window    = backend_cache.fa_window;
     sconfig.ddtree_budget = backend_speculation.ddtree_budget;
     sconfig.speculative_enabled = backend_speculation.ddtree_mode;
