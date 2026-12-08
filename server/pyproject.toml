@@ -23,7 +23,7 @@ dependencies = [
 dev = ["pytest>=8"]
 
 # No installable Python package — scripts are invoked directly via
-# `.venv/bin/python scripts/bench_he.py …`. Declared as a virtual project so
+# `.venv/bin/python scripts/run.py …`. Declared as a virtual project so
 # uv resolves deps but skips wheel building.
 [tool.uv]
 package = false

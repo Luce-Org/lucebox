@@ -100,7 +100,6 @@ RULES = [
     ("server/tools/export_ds4v_mmproj.py", PY, "DS4V mmproj exporter (covered by test_export_ds4v_mmproj.py)"),
     ("server/tools/ds4_mix_converter/", CPP, "DS4 mix converter (compiled into test_ds4_mix_fitter)"),
     ("server/tools/", NONE, "standalone engine tools CI does not build"),
-    ("server/eval/", NONE, "evaluation scripts CI does not run"),
     ("server/examples/chat.py", PY, "chat CLI example (covered by test_chat_stream.py)"),
     ("server/examples/", NONE, "example programs CI does not build"),
     ("Dockerfile", NONE, "container files (covered by docker.yml)"),
