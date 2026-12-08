@@ -49,13 +49,16 @@ bool DeepSeek4BatchEngine::token_is_eos(int32_t token) const {
 
 StepPlanLimits DeepSeek4BatchEngine::step_plan_limits(
         int decode_rows) const {
-    // The gathered graph accepts at most six independent sequences. A live
-    // decoder owns one row. Concurrent prompts advance four rows per turn;
-    // a lone prompt can use all sixteen rows without delaying another request.
-    // Each gathered lane reads earlier rows in graph order.
-    // Heterogeneous execution keeps one prompt token per lane.
-    const int available = std::max(
-        0, DEEPSEEK4_MAX_PAGED_SEQUENCES - decode_rows);
+    // The gathered graph accepts at most DEEPSEEK4_MAX_PAGED_SEQUENCES
+    // independent sequences (bounded to MoeStreamedMailbox::kMaxTokens when
+    // streamed experts are active). A live decoder owns one row. Concurrent
+    // prompts advance four rows per turn; a lone prompt can use all sixteen
+    // rows without delaying another request. Each gathered lane reads earlier
+    // rows in graph order. Heterogeneous execution keeps one prompt token per
+    // lane.
+    const int max_sequences = deepseek4_max_paged_sequences(
+        b_.moe_hybrid_ && b_.moe_hybrid_->streams_cold_experts());
+    const int available = std::max(0, max_sequences - decode_rows);
     if (b_.moe_hybrid_) return {available, 1, available, 1};
     const int rows = std::max(0, DEEPSEEK4_MAX_GATHERED_ROWS - decode_rows);
     const int sequences = std::min(available, rows);

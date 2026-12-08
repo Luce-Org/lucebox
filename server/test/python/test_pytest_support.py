@@ -21,7 +21,7 @@ def suite(pytester, monkeypatch):
 
 
 @pytest.mark.parametrize("cli, env, expected", [
-    ("1", "invalid", 1), (None, "64", 64),
+    ("1", "invalid", 1), (None, "10", 10),
 ])
 def test_concurrency_cli_overrides_environment(suite, monkeypatch, cli, env, expected):
     monkeypatch.setenv("LUCE_MAX_CONCURRENCY", env)
@@ -31,6 +31,13 @@ def test_concurrency_cli_overrides_environment(suite, monkeypatch, cli, env, exp
     """)
     args = ["--max-concurrency", cli] if cli is not None else []
     suite.runpytest_subprocess(*args).assert_outcomes(passed=1)
+
+
+@pytest.mark.parametrize("bad_value", ["0", "11"])
+def test_concurrency_rejects_out_of_range_values(suite, bad_value):
+    result = suite.runpytest_subprocess(f"--max-concurrency={bad_value}")
+    assert result.ret != 0
+    assert "must be in [1, 10]" in result.stderr.str()
 
 
 @pytest.mark.parametrize("fail_first_module", [False, True])

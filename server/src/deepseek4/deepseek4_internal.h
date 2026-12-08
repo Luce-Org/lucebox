@@ -767,10 +767,11 @@ bool import_deepseek4_paged_slot(const DeepSeek4Cache & src, int n_tokens,
                                  std::string & error);
 void reset_deepseek4_paged_slot(DeepSeek4PagedCache & c, uint32_t slot);
 void free_deepseek4_paged_cache(DeepSeek4PagedCache & c);
-// Exact gathered-reference decode for up to six independent lanes. Inputs are
-// lane-major; negative slots are inactive padding lanes. `logit_lanes` marks
-// the lanes that need full host logits. `out_logits` is empty when none do;
-// otherwise it is [n_vocab, lanes], with unrequested rows zeroed.
+// Exact gathered-reference decode for up to DEEPSEEK4_MAX_PAGED_SEQUENCES
+// independent lanes. Inputs are lane-major; negative slots are inactive padding
+// lanes. `logit_lanes` marks the lanes that need full host logits. `out_logits`
+// is empty when none do; otherwise it is [n_vocab, lanes], with unrequested
+// rows zeroed.
 bool deepseek4_paged_gathered_step(
     ggml_backend_t backend, int device, const DeepSeek4Weights & w,
     DeepSeek4PagedCache & cache, const float * embeddings,

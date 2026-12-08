@@ -449,7 +449,7 @@ void test_feature_gate_paged_attention_allows_fixed_local_chains() {
     CHECK(!gate_result(draft, "qwen35", PlacementBackend::Cuda).empty());
 
     BackendArgs concurrent_chain = draft;
-    concurrent_chain.max_concurrency = 16;
+    concurrent_chain.max_concurrency = LUCE_MAX_CONCURRENCY;
     CHECK(gate_result(
         concurrent_chain, "qwen35", PlacementBackend::Cuda).empty());
     CHECK(gate_result(
@@ -539,16 +539,17 @@ void test_feature_gate_parallel_and_kv_pool_rules() {
         BackendArgs qwen = dense;
         for (int ctx : {8192, 32768}) {
             qwen.device.max_ctx = ctx;
-            for (int slots : {1, 2, 3, 4, 8, 10}) {
+            for (int slots = 1; slots <= LUCE_MAX_CONCURRENCY; ++slots) {
                 qwen.max_concurrency = slots;
                 CHECK(gate_result(qwen, "qwen4exp", backend).empty());
             }
         }
-        qwen.max_concurrency = 11;
-        CHECK(gate_result(qwen, "qwen4exp", backend).find("at most 10") != std::string::npos);
+        qwen.max_concurrency = LUCE_MAX_CONCURRENCY + 1;
+        CHECK(gate_result(qwen, "qwen4exp", backend)
+                  .find("at most " + std::to_string(LUCE_MAX_CONCURRENCY)) != std::string::npos);
         qwen.max_concurrency = 0;
         CHECK(!gate_result(qwen, "qwen4exp", backend).empty());
-        qwen.max_concurrency = 4;
+        qwen.max_concurrency = LUCE_MAX_CONCURRENCY;
         qwen.device.max_ctx = 0;
         CHECK(!gate_result(qwen, "qwen4exp", backend).empty());
         qwen.device.max_ctx = 32768;
@@ -576,11 +577,12 @@ void test_feature_gate_parallel_and_kv_pool_rules() {
     parallel.max_concurrency = 3;
     CHECK(gate_result(parallel, "qwen35", PlacementBackend::Cuda).empty());
 
-    // 64 slots is the top of the supported range.
-    parallel.max_concurrency = 64;
+    // LUCE_MAX_CONCURRENCY (10) slots is the unified ceiling across models.
+    parallel.max_concurrency = LUCE_MAX_CONCURRENCY;
     CHECK(gate_result(parallel, "qwen35", PlacementBackend::Cuda).empty());
-    parallel.max_concurrency = 65;
-    CHECK(!gate_result(parallel, "qwen35", PlacementBackend::Cuda).empty());
+    parallel.max_concurrency = LUCE_MAX_CONCURRENCY + 1;
+    CHECK(gate_result(parallel, "qwen35", PlacementBackend::Cuda)
+              .find("at most " + std::to_string(LUCE_MAX_CONCURRENCY)) != std::string::npos);
 
     // PFlash runs beside paged decode only in concurrent dense Qwen3.5
     // serving; single-request paged serving still rejects it.
@@ -650,7 +652,7 @@ void test_feature_gate_parallel_and_kv_pool_rules() {
     CHECK(gate_result(pool, "qwen35", PlacementBackend::Cuda).empty());
 
     BackendArgs chain_pool = paged;
-    chain_pool.max_concurrency = 16;
+    chain_pool.max_concurrency = LUCE_MAX_CONCURRENCY;
     chain_pool.draft_path = "/nonexistent/draft.gguf";
     const long long chain_scratch =
         (long long)chain_pool.max_concurrency * paged_token_capacity(16);

@@ -8882,8 +8882,20 @@ static void test_paged_lone_prompt_limits() {
     TEST_ASSERT(single.size() == 1 && single[0].max_tokens == 16);
 
     backend.moe_hybrid_ = std::make_unique<MoeHybridStorage>();
+    TEST_ASSERT(engine.step_plan_limits(0).max_prefill_sequences == 10);
+    TEST_ASSERT(engine.step_plan_limits(8).max_prefill_sequences == 2);
+    TEST_ASSERT(engine.step_plan_limits(10).max_prefill_sequences == 0);
     single = plan_prefill_slices({{second.slot, 1}}, engine.step_plan_limits(0));
     TEST_ASSERT(single.size() == 1 && single[0].max_tokens == 1);
+
+    // Streamed-expert hybrid placements (such as ds41-halo) cap steps at the
+    // mailbox row limit (8 rows).
+    backend.moe_hybrid_->layers.resize(1);
+    backend.moe_hybrid_->layers[0].n_streamed = 1;
+    TEST_ASSERT(backend.moe_hybrid_->streams_cold_experts());
+    TEST_ASSERT(engine.step_plan_limits(0).max_prefill_sequences == 8);
+    TEST_ASSERT(engine.step_plan_limits(8).max_prefill_sequences == 0);
+    TEST_ASSERT(engine.step_plan_limits(9).max_prefill_sequences == 0);
 }
 
 // Paged prefix checkpoints: a staged prompt stops at its capture cut, the
