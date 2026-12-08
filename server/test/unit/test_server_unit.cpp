@@ -7279,6 +7279,194 @@ TEST_CASE(ServerUnitFixture, test_qwen_template_toggles_remain_renderer_only) {
     TEST_ASSERT(explicit_effort.thinking_opt_in);
 }
 
+TEST_CASE(ServerUnitFixture, test_default_reasoning_effort_applies_without_overriding_client) {
+    TEST_ASSERT(ServerConfig::is_valid_reasoning_effort("none"));
+    TEST_ASSERT(ServerConfig::is_valid_reasoning_effort("low"));
+    TEST_ASSERT(ServerConfig::is_valid_reasoning_effort("medium"));
+    TEST_ASSERT(ServerConfig::is_valid_reasoning_effort("high"));
+    TEST_ASSERT(ServerConfig::is_valid_reasoning_effort("x-high"));
+    TEST_ASSERT(ServerConfig::is_valid_reasoning_effort("max"));
+    TEST_ASSERT(!ServerConfig::is_valid_reasoning_effort(""));
+    TEST_ASSERT(!ServerConfig::is_valid_reasoning_effort("auto"));
+    TEST_ASSERT(!ServerConfig::is_valid_reasoning_effort("turbo"));
+
+    ServerConfig config = deepseek_reasoning_test_config();
+    config.arch = "qwen35";
+    config.default_reasoning_effort = "high";
+
+    // No thinking/reasoning field -> server default applies.
+    {
+        ParsedRequest req;
+        req.max_output = 2048;
+        apply_request_reasoning(json::object(), config, req);
+        TEST_ASSERT(req.thinking_enabled);
+        TEST_ASSERT(req.thinking_opt_in);
+        TEST_ASSERT(req.reasoning_effort == "high");
+        TEST_ASSERT(req.per_req_phase1_cap == config.effort_tiers.high);
+    }
+
+    // Claude Code's adaptive thinking leaves the choice to the server default.
+    {
+        ParsedRequest req;
+        req.max_output = 2048;
+        apply_request_reasoning({{"thinking", {{"type", "adaptive"}}}}, config, req);
+        TEST_ASSERT(req.thinking_enabled);
+        TEST_ASSERT(req.reasoning_effort == "high");
+    }
+
+    // Explicit client reasoning_effort overrides the server default.
+    {
+        ParsedRequest req;
+        req.max_output = 2048;
+        apply_request_reasoning({{"reasoning_effort", "low"}}, config, req);
+        TEST_ASSERT(req.thinking_enabled);
+        TEST_ASSERT(req.reasoning_effort == "low");
+        TEST_ASSERT(req.per_req_phase1_cap == config.effort_tiers.low);
+    }
+
+    // Explicit client disable (reasoning_effort="none", thinking.type="disabled",
+    // chat_template_kwargs.enable_thinking=false) overrides the server default.
+    const json client_disables[] = {
+        {{"reasoning_effort", "none"}},
+        {{"thinking", {{"type", "disabled"}}}},
+        {{"chat_template_kwargs", {{"enable_thinking", false}}}},
+    };
+    for (const auto & body : client_disables) {
+        ParsedRequest req;
+        req.max_output = 2048;
+        apply_request_reasoning(body, config, req);
+        TEST_ASSERT(!req.thinking_enabled);
+        TEST_ASSERT(req.reasoning_effort.empty());
+        TEST_ASSERT(!req.thinking_opt_in);
+    }
+
+    // Server default "none" disables thinking even on models that think by default (qwen4exp),
+    // while still honoring an explicit client opt-in.
+    ServerConfig flash_cfg = deepseek_reasoning_test_config();
+    flash_cfg.arch = "qwen4exp";
+    flash_cfg.default_reasoning_effort = "none";
+    {
+        ParsedRequest req;
+        req.max_output = 2048;
+        apply_request_reasoning(json::object(), flash_cfg, req);
+        TEST_ASSERT(!req.thinking_enabled);
+        TEST_ASSERT(req.reasoning_effort.empty());
+        TEST_ASSERT(!req.thinking_opt_in);
+    }
+    {
+        ParsedRequest req;
+        req.max_output = 2048;
+        apply_request_reasoning({{"reasoning_effort", "high"}}, flash_cfg, req);
+        TEST_ASSERT(req.thinking_enabled);
+        TEST_ASSERT(req.thinking_opt_in);
+        TEST_ASSERT(!req.reasoning_effort.empty());
+    }
+
+    // /props reports reasoning.default as null when unset and the tier when set.
+    Tokenizer tok;
+    PrefixCache pc(0, tok);
+    ToolMemory tm;
+    ServerConfig unset_cfg;
+    unset_cfg.arch = "deepseek4";
+    TEST_ASSERT(build_props_body(unset_cfg, pc, tm)["reasoning"]["default"].is_null());
+    unset_cfg.default_reasoning_effort = "none";
+    TEST_ASSERT(build_props_body(unset_cfg, pc, tm)["reasoning"]["default"] == "none");
+    unset_cfg.default_reasoning_effort = "high";
+    TEST_ASSERT(build_props_body(unset_cfg, pc, tm)["reasoning"]["default"] == "high");
+
+    // Finding 2: Anthropic /v1/messages output_config.effort overrides the server default.
+    {
+        ServerConfig max_cfg = deepseek_reasoning_test_config();
+        max_cfg.arch = "qwen35";
+        max_cfg.default_reasoning_effort = "max";
+        ParsedRequest req;
+        req.format = ApiFormat::ANTHROPIC;
+        req.max_output = 2048;
+        const json body = {
+            {"thinking", {{"type", "adaptive"}}},
+            {"output_config", {{"effort", "low"}}},
+        };
+        apply_request_reasoning(body, max_cfg, req);
+        TEST_ASSERT(req.thinking_enabled);
+        TEST_ASSERT(req.thinking_opt_in);
+        TEST_ASSERT(req.reasoning_effort == "low");
+        TEST_ASSERT(req.per_req_phase1_cap == max_cfg.effort_tiers.low);
+    }
+    // Explicit thinking.type="disabled" still wins over output_config.effort.
+    {
+        ServerConfig max_cfg = deepseek_reasoning_test_config();
+        max_cfg.arch = "qwen35";
+        max_cfg.default_reasoning_effort = "max";
+        ParsedRequest req;
+        req.format = ApiFormat::ANTHROPIC;
+        req.max_output = 2048;
+        const json body = {
+            {"thinking", {{"type", "disabled"}}},
+            {"output_config", {{"effort", "low"}}},
+        };
+        apply_request_reasoning(body, max_cfg, req);
+        TEST_ASSERT(!req.thinking_enabled);
+        TEST_ASSERT(req.reasoning_effort.empty());
+        TEST_ASSERT(!req.thinking_opt_in);
+    }
+
+    // Finding 4: Valid thinking.reply_budget keeps model-default thinking enabled even when --reasoning-effort none is set.
+    {
+        ParsedRequest req;
+        req.max_output = 2048;
+        apply_request_reasoning({{"thinking", {{"reply_budget", 50}}}}, flash_cfg, req);
+        TEST_ASSERT(req.thinking_enabled);
+        TEST_ASSERT(req.thinking_opt_in);
+        TEST_ASSERT(req.per_req_reply_budget == 50);
+    }
+    {
+        ParsedRequest req;
+        req.max_output = 2048;
+        apply_request_reasoning({{"thinking", {{"reply_budget", -1}}}}, flash_cfg, req);
+        TEST_ASSERT(!req.thinking_enabled);
+        TEST_ASSERT(req.per_req_reply_budget == -1);
+    }
+
+    // Finding 3: PFlash passthrough forwards the server default when the client omitted reasoning controls.
+    {
+        ParsedRequest req;
+        req.max_output = 2048;
+        req.raw_body = {{"model", "m"}, {"messages", {{{"role", "user"}, {"content", "hi"}}}}};
+        apply_request_reasoning(req.raw_body, flash_cfg, req);
+        const json forwarded =
+            http_detail::pflash_passthrough_body(flash_cfg, req, "upstream-m", 0);
+        TEST_ASSERT(forwarded["model"] == "upstream-m");
+        TEST_ASSERT(forwarded["reasoning_effort"] == "none");
+    }
+    {
+        ParsedRequest req;
+        req.max_output = 2048;
+        req.raw_body = {
+            {"model", "m"},
+            {"chat_template_kwargs", {{"enable_thinking", true}}},
+            {"messages", {{{"role", "user"}, {"content", "hi"}}}},
+        };
+        apply_request_reasoning(req.raw_body, flash_cfg, req);
+        const json forwarded =
+            http_detail::pflash_passthrough_body(flash_cfg, req, "upstream-m", 0);
+        TEST_ASSERT(!forwarded.contains("reasoning_effort"));
+        TEST_ASSERT(forwarded["chat_template_kwargs"]["enable_thinking"] == true);
+    }
+    {
+        ParsedRequest req;
+        req.max_output = 2048;
+        req.raw_body = {
+            {"model", "m"},
+            {"reasoning_effort", "low"},
+            {"messages", {{{"role", "user"}, {"content", "hi"}}}},
+        };
+        apply_request_reasoning(req.raw_body, flash_cfg, req);
+        const json forwarded =
+            http_detail::pflash_passthrough_body(flash_cfg, req, "upstream-m", 0);
+        TEST_ASSERT(forwarded["reasoning_effort"] == "low");
+    }
+}
+
 TEST_CASE(ServerUnitFixture, test_pflash_placement_same_backend_local) {
     DevicePlacement target;
     target.backend = compiled_placement_backend();
@@ -10455,6 +10643,62 @@ TEST_CASE(ServerUnitFixture, test_chat_codec_tool_checks_keep_tool_order) {
     const std::string prompt = tok.tokenizer.decode(backend.prompts.front());
     TEST_ASSERT_MSG(prompt.find("\"properties\": {\"path\": {\"type\": \"string\"}, \"offset\"") != std::string::npos,
                     prompt);
+}
+
+TEST_CASE(ServerUnitFixture, test_default_reasoning_effort_applies_with_tool_checks) {
+    ChatGoldenTokenizer tok("", kQwenControlTokens, kQwenUserDefinedTokens);
+    const auto corpus = read_chat_golden<nlohmann::ordered_json>("cases.json");
+    auto backend_owner = std::make_unique<ScriptedReplyBackend>();
+    ScriptedReplyBackend & backend = *backend_owner;
+    backend.reply = tok.tokenizer.encode("Done.");
+    backend.reply.push_back(tok.tokenizer.eos_chat_id());
+    LuceEngine engine(std::move(backend_owner));
+    ServerConfig config;
+    config.arch = "qwen35";
+    config.max_ctx = 32768;
+    config.prefix_cache_cap = 0;
+    config.chat_codec = "qwen3.8";
+    config.default_reasoning_effort = "none";
+    TEST_ASSERT(config.tool_checks);
+    HttpServer server(engine, tok.tokenizer, config);
+    server.set_chat_format(chat_format_for_arch(config.arch));
+    TEST_ASSERT(SchedulerTestHarness::start_worker(server));
+
+    const auto run_chat = [&](const nlohmann::ordered_json & body) -> std::string {
+        const size_t before = backend.prompts.size();
+        int sockets[2] = {-1, -1};
+        TEST_ASSERT(socketpair(AF_UNIX, SOCK_STREAM, 0, sockets) == 0);
+        TEST_ASSERT(SchedulerTestHarness::route_body(server, sockets[0], "/v1/chat/completions", body.dump()));
+        close(sockets[0]);
+        char buf[4096];
+        while (read(sockets[1], buf, sizeof(buf)) > 0) {}
+        close(sockets[1]);
+        TEST_ASSERT(backend.prompts.size() > before);
+        return tok.tokenizer.decode(backend.prompts[before]);
+    };
+
+    // Without explicit reasoning fields, tool checks must honor --reasoning-effort none.
+    const std::string default_none_prompt = run_chat({
+        {"model", "test"},
+        {"max_tokens", 64},
+        {"tools", corpus["tools"]},
+        {"messages", {{{"role", "user"}, {"content", "Read /a."}}}},
+    });
+    TEST_ASSERT_MSG(
+        default_none_prompt.find("<|im_start|>assistant\n<think>\n\n</think>\n\n") != std::string::npos,
+        default_none_prompt);
+
+    // An explicit client choice still overrides --reasoning-effort none under tool checks.
+    const std::string explicit_high_prompt = run_chat({
+        {"model", "test"},
+        {"max_tokens", 64},
+        {"reasoning_effort", "high"},
+        {"tools", corpus["tools"]},
+        {"messages", {{{"role", "user"}, {"content", "Read /a."}}}},
+    });
+    TEST_ASSERT_MSG(
+        explicit_high_prompt.find("<|im_start|>assistant\n<think>\n\n</think>\n\n") == std::string::npos,
+        explicit_high_prompt);
 }
 
 // The template's tags spelled in what a request carries (a file in a tool

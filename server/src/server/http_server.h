@@ -209,6 +209,17 @@ struct ServerConfig {
     // (--reasoning-effort-<tier>) override individual tiers.
     EffortTiers effort_tiers;
 
+    // Server-level default reasoning effort (--reasoning-effort <tier>):
+    // "none", "low", "medium", "high", "x-high", or "max". Empty leaves
+    // reasoning at the model/request default. Never overrides a request that
+    // specifies its own reasoning or thinking control.
+    std::string default_reasoning_effort;
+
+    static bool is_valid_reasoning_effort(const std::string & value) {
+        return value == "none" || value == "low" || value == "medium" ||
+               value == "high" || value == "x-high" || value == "max";
+    }
+
     // Sampler defaults from the model card (spec §3.3). Used to fill
     // values the request body did not specify. has_* fields distinguish
     // "card supplied a value" from "C++ default". HttpServer reads these
@@ -561,7 +572,7 @@ std::vector<PFlashTokenSpan> pflash_complement_token_spans(
 // ─── Parsed request ─────────────────────────────────────────────────────
 
 struct ParsedRequest {
-    ApiFormat                  format;
+    ApiFormat                  format = ApiFormat::OPENAI_CHAT;
     std::vector<int32_t>      prompt_tokens;  // tokenized prompt
     ImagePromptHandle         images;
     std::string               rendered_prompt;
@@ -619,6 +630,8 @@ struct ParsedRequest {
     // overrides. Bare chat-template toggles remain renderer-only. When true,
     // the response includes a `finish_details` block.
     bool                      thinking_opt_in = false;
+    // True when apply_request_reasoning applied config.default_reasoning_effort.
+    bool                      default_reasoning_applied = false;
     // Per-request thinking-budget envelope (spec §4). Populated from
     // `thinking.budget_tokens` and `thinking.reply_budget`, or selected
     // from server-configured effort tiers when `reasoning.effort` is set.
@@ -727,6 +740,14 @@ int resolve_max_output_tokens(const json & body, int default_max_tokens);
 void apply_request_reasoning(const json & body,
                              const ServerConfig & config,
                              ParsedRequest & req);
+
+namespace http_detail {
+// Forwarded OpenAI chat payload for uncompressed PFlash proxy passthrough.
+json pflash_passthrough_body(const ServerConfig & config,
+                             const ParsedRequest & req,
+                             const std::string & upstream_model,
+                             int effective_max_output);
+}  // namespace http_detail
 
 // Sticky tools-boundary pinning is part of PPP and must follow its master
 // toggle. Kept as a small policy helper so the disabled path is testable.
