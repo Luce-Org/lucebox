@@ -8,7 +8,6 @@ from unittest.mock import Mock
 
 import pytest
 
-
 # sys.executable stands in for both native binaries. The target argument is
 # this script, so the remaining positional arguments match each binary's CLI.
 BACKEND = """\
