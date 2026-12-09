@@ -1437,7 +1437,9 @@ json build_props_body(const ServerConfig & config,
         }},
         {"reasoning", {
             {"supported",         reasoning_supported},
-            {"default",           nullptr},
+            {"default",           config.default_reasoning_effort.empty()
+                                      ? json(nullptr)
+                                      : json(config.default_reasoning_effort)},
             {"supported_efforts", reasoning_efforts},
         }},
         // `model_card`: 1:1 with the on-disk sidecar JSON when one was
@@ -2939,6 +2941,22 @@ std::string output_constraint_grammar(const nlohmann::ordered_json & schema,
     });
 }
 
+json pflash_passthrough_body(
+        const ServerConfig & config, const ParsedRequest & req,
+        const std::string & upstream_model, int effective_max_output) {
+    json body = req.raw_body;
+    body["model"] = upstream_model;
+    if (effective_max_output > 0 && effective_max_output < req.max_output) {
+        body["max_tokens"] = effective_max_output;
+        body.erase("max_completion_tokens");
+        body.erase("max_output_tokens");
+    }
+    if (req.default_reasoning_applied && !config.default_reasoning_effort.empty()) {
+        body["reasoning_effort"] = config.default_reasoning_effort;
+    }
+    return body;
+}
+
 }  // namespace http_detail
 
 std::shared_ptr<const ConstraintVocab> HttpServer::output_constraint_vocab() {
@@ -3173,6 +3191,7 @@ void apply_request_reasoning(
     int request_reply_budget = -1;
     int effort_phase1_cap = -1;
     bool effort_set = false;
+    bool client_chose_thinking = false;
     std::string normalized_effort;
 
     req.thinking_opt_in = enable_thinking;
@@ -3207,6 +3226,7 @@ void apply_request_reasoning(
     };
 
     if (body.contains("reasoning") && body["reasoning"].is_object()) {
+        client_chose_thinking = true;
         const auto & reasoning = body["reasoning"];
         if (reasoning.contains("effort")) {
             apply_reasoning_effort(reasoning.value("effort", "high"));
@@ -3219,30 +3239,45 @@ void apply_request_reasoning(
         if (!codec || !codec->integer_effort() || !value.is_number_integer()) return;
         const int64_t effort = value.get<int64_t>();
         if (effort < 1 || effort > 100) return;
+        client_chose_thinking = true;
         apply_reasoning_effort("high");
         normalized_effort = std::to_string(effort);
     };
     if (!effort_set && body.contains("reasoning_effort") &&
         body["reasoning_effort"].is_string()) {
+        client_chose_thinking = true;
         apply_reasoning_effort(body["reasoning_effort"].get<std::string>());
     }
     if (!effort_set && body.contains("reasoning_effort")) apply_integer_effort(body["reasoning_effort"]);
+    if (!effort_set && req.format == ApiFormat::ANTHROPIC &&
+        body.contains("output_config") && body["output_config"].is_object() &&
+        body["output_config"].contains("effort") &&
+        body["output_config"]["effort"].is_string()) {
+        client_chose_thinking = true;
+        apply_reasoning_effort(body["output_config"]["effort"].get<std::string>());
+    }
     if (body.contains("thinking") && body["thinking"].is_object()) {
         const auto & thinking = body["thinking"];
         // "adaptive" (Claude Code's default) leaves thinking to the model: the
         // same as no thinking field.
         if (thinking.contains("type") && thinking.value("type", "") != "adaptive") {
+            client_chose_thinking = true;
             const bool enabled = thinking.value("type", "") == "enabled";
             enable_thinking = enabled;
             req.thinking_opt_in = enabled;
         }
         if (thinking.contains("budget_tokens") &&
             thinking["budget_tokens"].is_number_integer()) {
+            client_chose_thinking = true;
             request_budget_tokens = thinking["budget_tokens"].get<int>();
         }
         if (thinking.contains("reply_budget") &&
             thinking["reply_budget"].is_number_integer()) {
-            request_reply_budget = thinking["reply_budget"].get<int>();
+            const int reply_budget = thinking["reply_budget"].get<int>();
+            if (reply_budget >= 0) {
+                client_chose_thinking = true;
+                request_reply_budget = reply_budget;
+            }
         }
     }
     if (body.contains("chat_template_kwargs") &&
@@ -3250,14 +3285,17 @@ void apply_request_reasoning(
         const auto & kwargs = body["chat_template_kwargs"];
         if (!effort_set && kwargs.contains("reasoning_effort") &&
             kwargs["reasoning_effort"].is_string()) {
+            client_chose_thinking = true;
             apply_reasoning_effort(
                 kwargs["reasoning_effort"].get<std::string>());
         }
         if (!effort_set && kwargs.contains("reasoning_effort")) apply_integer_effort(kwargs["reasoning_effort"]);
         if (kwargs.contains("thinking") && kwargs["thinking"].is_boolean()) {
+            client_chose_thinking = true;
             enable_thinking = kwargs["thinking"].get<bool>();
         }
         if (kwargs.contains("enable_thinking")) {
+            client_chose_thinking = true;
             enable_thinking = kwargs["enable_thinking"].get<bool>();
         }
         if (kwargs.contains("preserve_thinking") &&
@@ -3269,6 +3307,13 @@ void apply_request_reasoning(
             kwargs["drop_thinking"].is_boolean()) {
             req.preserve_thinking = kwargs["drop_thinking"].get<bool>() ? 0 : 1;
         }
+    }
+    // Server-level default (--reasoning-effort) when the request omits any
+    // explicit thinking or reasoning control.
+    req.default_reasoning_applied =
+        !client_chose_thinking && !config.default_reasoning_effort.empty();
+    if (req.default_reasoning_applied) {
+        apply_reasoning_effort(config.default_reasoning_effort);
     }
     // The template's effort when thinking is on without one (DeepSeek: high).
     // Only API-style thinking.type="enabled" also selects the high budget
@@ -3917,7 +3962,10 @@ bool HttpServer::serve_with_tool_checks(SocketHandle fd, ParsedRequest & req,
     namespace tc = tool_checks;
     const auto started = std::chrono::steady_clock::now();
     const bool stream = req.raw_body.value("stream", false);
-    const json request = tc::agent_request(req.raw_body, tc::kEffort);
+    const std::string tool_effort = config_.default_reasoning_effort.empty()
+        ? std::string(tc::kEffort)
+        : config_.default_reasoning_effort;
+    const json request = tc::agent_request(req.raw_body, tool_effort);
     const json & messages = request["messages"];
 
     // A routed request reports admission before any byte goes out, so its
@@ -6430,15 +6478,10 @@ bool HttpServer::forward_upstream(
                 return job->client_disconnected.load(std::memory_order_acquire);
             });
     } else {
-        json body = req.raw_body;
-        body["model"] = upstream_model;
         const int effective_max_output =
             prepared.max_output > 0 ? prepared.max_output : req.max_output;
-        if (effective_max_output > 0 && effective_max_output < req.max_output) {
-            body["max_tokens"] = effective_max_output;
-            body.erase("max_completion_tokens");
-            body.erase("max_output_tokens");
-        }
+        const json body = http_detail::pflash_passthrough_body(
+            config_, req, upstream_model, effective_max_output);
 
         std::fprintf(stderr,
             "[pflash-proxy] passthrough → %s/chat/completions  model=%s\n",

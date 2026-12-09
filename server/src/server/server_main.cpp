@@ -320,6 +320,8 @@ static void print_usage(const char * prog) {
         "                             so the model gets that budget to write the\n"
         "                             visible answer. Mirrors ds4_eval.c's\n"
         "                             hard_limit_reply_budget. 0 disables. (default: 4096)\n"
+        "  --reasoning-effort <tier>       Default reasoning effort when a request omits one\n"
+        "                                  (none, low, medium, high, x-high, max; default: model)\n"
         "  --reasoning-effort-low <N>      Phase-1 budget when request asks effort=low\n"
         "  --reasoning-effort-medium <N>   Phase-1 budget when request asks effort=medium\n"
         "  --reasoning-effort-high <N>     Phase-1 budget when request asks effort=high\n"
@@ -1064,6 +1066,17 @@ static int parse_model_options(int argc, char ** argv, ModelOptions & model,
         } else if (std::strcmp(argv[i], "--hard-limit-reply-budget") == 0 && i + 1 < argc) {
             sconfig.hard_limit_reply_budget = std::atoi(argv[++i]);
             cli_set.hard_limit_reply_budget = true;
+        } else if (std::strcmp(argv[i], "--reasoning-effort") == 0 ||
+                   std::strncmp(argv[i], "--reasoning-effort=", 19) == 0) {
+            const char * value = argv[i][18] == '=' ? argv[i] + 19 : (i + 1 < argc ? argv[++i] : "");
+            if (!ServerConfig::is_valid_reasoning_effort(value)) {
+                std::fprintf(stderr,
+                    "[server] --reasoning-effort takes none, low, medium, high, x-high, or max, not '%s'\n",
+                    value);
+                print_usage(argv[0]);
+                return 1;
+            }
+            sconfig.default_reasoning_effort = value;
         } else if (std::strcmp(argv[i], "--reasoning-effort-low") == 0 && i + 1 < argc) {
             sconfig.effort_tiers.low = std::atoi(argv[++i]);
             cli_set.effort_low = true;
