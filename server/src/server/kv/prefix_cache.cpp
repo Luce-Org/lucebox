@@ -174,6 +174,19 @@ int PrefixCache::kv_source_slot(int slot) const {
     return source < 0 ? -1 : entries_[(size_t)source].slot;
 }
 
+int PrefixCache::fast_cached_prefix_len(
+        const std::vector<int32_t> & prompt_ids) const {
+    if (disabled()) return 0;
+    int best = 0;
+    for (int i = 0; i < (int)entries_.size(); ++i) {
+        const LruEntry & e = entries_[(size_t)i];
+        if ((int)e.ids.size() <= best || !is_strict_prefix(e.ids, prompt_ids)) continue;
+        if (e.state_only && kv_source_index(i) < 0) continue;
+        best = (int)e.ids.size();
+    }
+    return best;
+}
+
 int PrefixCache::tokens(int slot) const {
     const int idx = find_slot_entry(slot);
     return idx < 0 ? 0 : (int)entries_[(size_t)idx].ids.size();
@@ -615,10 +628,26 @@ PrefixCache::InlineReservation PrefixCache::reserve_inline_snap(
         return {};
     }
 
-    const auto key = hash_prefix(prompt_ids.data(), target_cut);
-    if (find_entry(key) >= 0) return {};
-    for (const auto & active : active_reservations_) {
-        if (active.key == key) return {};
+    auto already_present = [&](const PrefixHash & h) {
+        if (find_entry(h) >= 0) return true;
+        for (const auto & active : active_reservations_) {
+            if (active.key == h) return true;
+        }
+        return false;
+    };
+    auto key = hash_prefix(prompt_ids.data(), target_cut);
+    if (already_present(key)) {
+        if (!prefer_tools_boundary) return {};
+        // Another request already cached or is capturing the shared system+tools head:
+        // fall back to this conversation's deeper boundary so its next turn hits.
+        const int deep_cut = select_inline_snapshot_boundary(
+            candidates, std::max(restored_prefix_len, target_cut),
+            /*prefer_head=*/false, reachable_from);
+        if (deep_cut <= target_cut) return {};
+        target_cut = deep_cut;
+        forced = false;
+        key = hash_prefix(prompt_ids.data(), target_cut);
+        if (already_present(key)) return {};
     }
 
     const bool protect = prefer_tools_boundary &&
@@ -1135,8 +1164,8 @@ std::vector<PrefixCache::Evicted> PrefixCache::enforce_resident_budget(
     if (disabled_ || max_resident_bytes_ == 0) return evicted;
     const size_t before = resident_bytes_;
     while (resident_bytes_ > max_resident_bytes_) {
-        const int keep = find_slot_entry(keep_slot);
-        if (keep < 0) break;
+        const int keep = keep_slot >= 0 ? find_slot_entry(keep_slot) : -1;
+        if (keep_slot >= 0 && keep < 0) break;
         // Oldest unprotected leaf first, then the shallowest unprotected
         // ancestor, then the oldest pin that is a leaf; never the new entry
         // or a pinned ancestor of it.

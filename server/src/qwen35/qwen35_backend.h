@@ -42,6 +42,7 @@
 #include "ggml-backend.h"
 
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <random>
 #include <string>
@@ -216,6 +217,7 @@ public:
     // attention); null otherwise, which is what tells the server to serve
     // one request at a time through generate().
     SeqEngine * seq_engine() override;
+    KvFlashStatus kvflash_status() const override;
 
     // EOS identity of the loaded weights. Model-level, so it stays on the
     // backend and is shared by the AR decode path and the engine.
@@ -415,7 +417,10 @@ protected:
     // scorer is missing (lazy-loads the drafter on first need; also heals
     // after a residency release frees it). No-op without a path.
     void kvflash_ensure_scorer();
+    int  kvflash_drafter_gpu() const;
     bool kvflash_load_drafter();
+    bool kvflash_score_pflash2(const std::vector<int32_t> & ids, int chunk_tokens,
+                               std::vector<float> & out, double & ms_out, int & segs_out);
 
 private:
     // ── GPU backends ─────────────────────────────────────────────────
@@ -495,15 +500,22 @@ private:
     std::unique_ptr<vision::Qwen35VisionTower> vision_;  // released while parked
     // Fixed after init(); read by prepare_images() on request threads.
     bool image_input_ = false;
+    int  image_pad_id_ = -1;
     vision::Qwen35VisionConfig vision_config_;
     // Rotary position minus KV position for the sequence being decoded.
     // Negative after an image prompt (an image spans fewer positions than
     // tokens); zero for text.
     int rope_delta_ = 0;
 
-    // ── Pflash drafter (lazy-loaded) ─────────────────────────────────
-    DrafterContext drafter_ctx_;
-    bool           drafter_loaded_ = false;
+    // ── Pflash drafter (lazy-loaded, single serialized owner) ────────
+    // Guarded by drafter_mu_ so PFlash prompt compression, KVFlash Mode 5
+    // async scoring on hip:1, and swap-group release never race on drafter_ctx_.
+    mutable std::mutex drafter_mu_;
+    DrafterContext     drafter_ctx_;
+    bool               drafter_loaded_ = false;
+    int                drafter_gpu_ = -1;
+    bool               kvflash_load_drafter_locked();
+    void               free_drafter_locked();
 
     // ── Sampler state ────────────────────────────────────────────────
     SamplerCfg      sampler_;
@@ -552,6 +564,7 @@ private:
     int  layout_max_verify_tokens_ = 0;
     int  layout_ctx_alloc_ = 0;
     int  layout_feat_cap_ = 0;
+    int  layout_n_slots_ = 1;
     bool layout_fixed_chain_ = false;
     bool released_ = false;
     void init_feature_mirror(bool fixed_chain_enabled);
