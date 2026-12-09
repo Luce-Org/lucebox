@@ -253,6 +253,16 @@ struct ModelBackend {
     // and stays valid until shutdown().
     virtual SeqEngine * seq_engine() { return nullptr; }
 
+    struct KvFlashStatus {
+        bool active = false;
+        int  per_slot_tokens = 0;
+        int  pool_tokens = 0;
+        int  mode = 0;
+        int  think_rewind = 0;
+        int  scorer_gpu = -1;
+    };
+    virtual KvFlashStatus kvflash_status() const { return {}; }
+
     // ── Snapshots ────────────────────────────────────────────────────
     // Snapshots are right-sized to cur_pos and live in system RAM on
     // discrete GPUs. Hybrid models also copy their full recurrent state, so

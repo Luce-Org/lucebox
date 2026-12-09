@@ -92,6 +92,9 @@ struct PrefixStoreEvent {
     std::string error;
     // Actual committed payload size. Present only for `saved`.
     size_t bytes = 0;
+    // True when the checkpoint stores a sparse KVFlash chunk archive rather than
+    // a dense attention slab (cannot serve as a dense KV source for state-only backups).
+    bool sparse = false;
     // Wall time spent in the capture attempt, including a failed copy.
     uint64_t elapsed_us = 0;
 

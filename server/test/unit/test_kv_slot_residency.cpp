@@ -1,0 +1,1040 @@
+#include "CppUnitTestFramework.hpp"
+#include "common/concurrency/kv_slot_residency.h"
+#include "common/concurrency/seq_slot_manager.h"
+#include "common/kvflash_pager.h"
+#include "common/kvflash_think_rewind.h"
+#ifdef LUCE_HAVE_KVFLASH_FUSED_MASS
+#include "ggml-cuda.h"
+#endif
+
+#include <cmath>
+#include <cstring>
+#include <vector>
+#include <stdexcept>
+#define TEST_ASSERT(x) do { if (!(x)) throw std::runtime_error(std::string("line ") + std::to_string(__LINE__) + ": " #x); } while (false)
+
+
+using namespace luce::common;
+
+namespace {
+struct KvSlotResidencyFixture {};
+}  // namespace
+
+TEST_CASE(KvSlotResidencyFixture, test_ten_64k_agents_admit_into_160k_pool_bounded) {
+    // 163,840 tokens = 10,240 blocks of 16 tokens; 10 slots x 16,384 resident cap.
+    PagedKvPool pool(/*physical_block_count=*/10240, /*max_sequences=*/10, /*block_size=*/16);
+    SeqSlotManager sm(pool, /*max_ctx=*/131072);
+    sm.set_max_resident_tokens(16384);
+
+    std::vector<int32_t> prompt(65536, 42);
+    SamplerCfg sampler;
+    for (int i = 0; i < 10; ++i) {
+        auto ar = sm.admit((uint64_t)(i + 1), prompt, sampler);
+        TEST_ASSERT(ar.status == SeqEngine::AdmitResult::Status::admitted);
+    }
+    TEST_ASSERT(pool.active_sequence_count() == 10);
+}
+
+TEST_CASE(KvSlotResidencyFixture, test_evict_recall_dense_block_table_and_shared_pin) {
+    // Small pool: 160 blocks = 2,560 tokens, 2 slots, per-slot budget = 1,024 tokens (16 chunks of 64).
+    PagedKvPool pool(/*physical_block_count=*/160, /*max_sequences=*/2, /*block_size=*/16);
+    SeqSlotManager sm(pool, /*max_ctx=*/8192);
+    sm.set_max_resident_tokens(1024);
+
+    KvSlotResidency::Config cfg;
+    cfg.per_slot_tokens = 1024;
+    cfg.chunk_tokens = 64;
+    cfg.preamble_reserve_tokens = 128;  // 2 pinned preamble chunks
+    cfg.recall_chunks = 4;              // 2 units of 2 chunks
+    cfg.tail_window_chunks = 2;
+    KvSlotResidency res(pool, /*backend=*/nullptr, /*tensors=*/{}, cfg);
+
+    // Admit slot 0 with a 1,536-token (24-chunk) prompt (> 16-chunk budget).
+    std::vector<int32_t> prompt(1536, 7);
+    auto ar = sm.admit(1, prompt, SamplerCfg{});
+    TEST_ASSERT(ar.status == SeqEngine::AdmitResult::Status::admitted);
+    const int s0 = ar.slot;
+    res.init_slot(s0, sm.slot(s0).handle, /*preamble_tokens=*/128);
+    TEST_ASSERT(res.pinned_chunks(s0) == 2);
+
+    // Prefill in 256-token chunks up to r_pos = 1408 (22 sealed chunks).
+    std::string err;
+    for (int pos = 0; pos < 1408;) {
+        const int step = std::min(256, 1408 - pos);
+        TEST_ASSERT(res.ensure_capacity(s0, pos, step, err));
+        auto ch = sm.append_prefill(s0, step);
+        TEST_ASSERT(ch.ok);
+        res.on_tokens_written(s0, pos, pos + step);
+        pos += step;
+    }
+    TEST_ASSERT(res.resident_chunks(s0) <= 16);
+    TEST_ASSERT(res.is_chunk_resident(s0, 0));
+    TEST_ASSERT(res.is_chunk_resident(s0, 1));
+    TEST_ASSERT(res.stats(s0).evictions >= 6);
+
+    // Pin the first 2 chunks in PagedKvPool (#1079 style) and verify eviction skips them.
+    std::vector<uint32_t> pinned;
+    TEST_ASSERT(pool.pin_prefix_blocks(sm.slot(s0).handle, 8, pinned) == PagedKvStatus::Ok);
+
+    // Evict chunk 10 & 11 explicitly (already evicted if LRU, or guarantee via extra prefill) and score unit 5 (chunks 10,11) highest.
+    // Candidate floor is kvflash_recall_first_chunk(2) == 10; tail window is [16..22).
+    std::vector<float> scores(22, 0.1f);
+    scores[10] = 9.0f;
+    scores[11] = 9.0f;
+    std::vector<int> picked;
+    TEST_ASSERT(res.apply_recall(s0, /*r_pos=*/1408, /*prompt_end=*/1536, scores, /*unit=*/2, &picked, err));
+    TEST_ASSERT(!picked.empty());
+    TEST_ASSERT(picked[0] == 5);
+    TEST_ASSERT(res.is_chunk_resident(s0, 10));
+    TEST_ASSERT(res.is_chunk_resident(s0, 11));
+
+    // Dense active block table has zero evicted (-1) holes and strictly <= budget tokens.
+    std::vector<int32_t> active;
+    int res_toks = 0, prefix_res = 0;
+    TEST_ASSERT(res.build_active_block_table(s0, 1408, active, res_toks, prefix_res, 1408));
+    TEST_ASSERT(res_toks <= 1024);
+    TEST_ASSERT(res_toks == prefix_res);
+    TEST_ASSERT((int)active.size() * 16 == res_toks);
+    for (int32_t pb : active) { TEST_ASSERT(pb >= 0 && pb < 160); }
+
+    // Finish prefill + decode 1 token, then verify Think-Rewind back to r_pos=1408.
+    TEST_ASSERT(res.ensure_capacity(s0, 1408, 128, err));
+    auto tail = sm.append_prefill(s0, 128);
+    TEST_ASSERT(tail.ok);
+    res.on_tokens_written(s0, 1408, 1536);
+    sm.commit_prefill(s0);
+    TEST_ASSERT(res.truncate(s0, 1408));
+    TEST_ASSERT(sm.rewind_to_prefill(s0, 1408));
+    TEST_ASSERT(sm.is_prefilling(s0));
+    TEST_ASSERT(sm.slot(s0).cur_pos == 1408);
+
+    pool.unpin_prefix_blocks(pinned);
+    res.clear(s0);
+    sm.retire(s0);
+    TEST_ASSERT(pool.free_block_count() == 160);
+}
+
+TEST_CASE(KvSlotResidencyFixture, test_cow_snapshot_capture_and_bounded_restore) {
+    PagedKvPool pool(/*physical_block_count=*/160, /*max_sequences=*/2, /*block_size=*/16);
+    SeqSlotManager sm(pool, /*max_ctx=*/8192);
+    sm.set_max_resident_tokens(1024);
+
+    KvSlotResidency::Config cfg;
+    cfg.per_slot_tokens = 1024;
+    cfg.chunk_tokens = 64;
+    cfg.preamble_reserve_tokens = 128;
+    cfg.recall_chunks = 4;
+    cfg.tail_window_chunks = 2;
+    KvSlotResidency res(pool, /*backend=*/nullptr, /*tensors=*/{}, cfg);
+
+    // Slot 0 prefills 1,420 tokens (> 1,024 budget, unaligned tail!).
+    std::vector<int32_t> p1(1420, 7);
+    auto ar0 = sm.admit(1, p1, SamplerCfg{});
+    TEST_ASSERT(ar0.status == SeqEngine::AdmitResult::Status::admitted);
+    const int s0 = ar0.slot;
+    res.init_slot(s0, sm.slot(s0).handle, /*preamble_tokens=*/128);
+    std::string err;
+    for (int pos = 0; pos < 1420;) {
+        const int step = std::min(256, 1420 - pos);
+        TEST_ASSERT(res.ensure_capacity(s0, pos, step, err));
+        auto ch = sm.append_prefill(s0, step);
+        TEST_ASSERT(ch.ok);
+        res.on_tokens_written(s0, pos, pos + step);
+        pos += step;
+    }
+
+    KvSlotResidency::Snapshot snap;
+    TEST_ASSERT(res.capture_snapshot(s0, 1420, snap, err));
+    TEST_ASSERT(snap.valid());
+    TEST_ASSERT(snap.tokens == 1420);
+    TEST_ASSERT((int)snap.chunks.size() == 23);
+
+    // Retire slot 0 and restore into slot 1 for a 1,548-token follow-up turn!
+    res.clear(s0);
+    sm.retire(s0);
+    std::vector<int32_t> p2(1548, 7);
+    auto ar1 = sm.admit(2, p2, SamplerCfg{});
+    TEST_ASSERT(ar1.status == SeqEngine::AdmitResult::Status::admitted);
+    const int s1 = ar1.slot;
+    std::vector<uint8_t> blk_mask, chk_mask;
+    res.build_restore_resident_mask(snap, 128, blk_mask, chk_mask);
+    std::vector<uint32_t> block_table;
+    TEST_ASSERT(sm.seed_evicted_prefix(s1, 1420, blk_mask, block_table));
+    TEST_ASSERT(res.restore_snapshot(s1, sm.slot(s1).handle, snap, 128, chk_mask, block_table, err));
+    TEST_ASSERT(res.resident_chunks(s1) <= 16);
+    TEST_ASSERT(sm.slot(s1).cur_pos == 1420);
+
+    // Append remaining 128 tokens and verify dense active block table is valid & bounded.
+    TEST_ASSERT(res.ensure_capacity(s1, 1420, 128, err));
+    auto tail = sm.append_prefill(s1, 128);
+    TEST_ASSERT(tail.ok);
+    res.on_tokens_written(s1, 1420, 1548);
+    std::vector<int32_t> active;
+    int res_toks = 0, pre_toks = 0;
+    TEST_ASSERT(res.build_active_block_table(s1, 1548, active, res_toks, pre_toks, 1420));
+    TEST_ASSERT(res_toks <= 1024);
+    TEST_ASSERT(res_toks - pre_toks == 128);
+
+    res.clear(s1);
+    sm.retire(s1);
+    TEST_ASSERT(pool.free_block_count() == 160);
+}
+
+TEST_CASE(KvSlotResidencyFixture, test_dynamic_pin_reserve_and_low_chunk_recall) {
+    // 1) Dynamic pin_reserve_chunks charges only actually pinned preamble chunks,
+    //    not the full 4096-token ceiling (zero tail waste).
+    {
+        PagedKvPool pool(/*physical_block_count=*/2048, /*max_sequences=*/2, /*block_size=*/16);
+        SeqSlotManager sm(pool, /*max_ctx=*/32768);
+        sm.set_max_resident_tokens(16384);
+
+        KvSlotResidency::Config cfg;
+        cfg.per_slot_tokens = 16384;
+        cfg.chunk_tokens = 64;
+        cfg.preamble_reserve_tokens = 4096;  // 64-chunk ceiling
+        cfg.recall_chunks = 60;
+        cfg.tail_window_chunks = 4;
+        KvSlotResidency res(pool, /*backend=*/nullptr, /*tensors=*/{}, cfg);
+
+        std::vector<int32_t> p(2048, 3);
+        auto a0 = sm.admit(1, p, SamplerCfg{});
+        auto a1 = sm.admit(2, p, SamplerCfg{});
+        TEST_ASSERT(a0.status == SeqEngine::AdmitResult::Status::admitted);
+        TEST_ASSERT(a1.status == SeqEngine::AdmitResult::Status::admitted);
+        res.init_slot(a0.slot, sm.slot(a0.slot).handle, /*preamble_tokens=*/1595);
+        res.init_slot(a1.slot, sm.slot(a1.slot).handle, /*preamble_tokens=*/0);
+        TEST_ASSERT(res.pinned_chunks(a0.slot) == 25);
+        TEST_ASSERT(res.effective_pin_reserve_chunks(a0.slot) == 25);
+        TEST_ASSERT(res.pinned_chunks(a1.slot) == 0);
+        TEST_ASSERT(res.effective_pin_reserve_chunks(a1.slot) == 0);
+        res.clear(a0.slot);
+        res.clear(a1.slot);
+        sm.retire(a0.slot);
+        sm.retire(a1.slot);
+    }
+
+    // 2) Close the [64, 640) dead zone: with pinned_chunks < 10 and unit < 10,
+    //    chunks [pinned_chunks..9] are eligible for recall instead of unrecallable.
+    {
+        PagedKvPool pool(/*physical_block_count=*/160, /*max_sequences=*/2, /*block_size=*/16);
+        SeqSlotManager sm(pool, /*max_ctx=*/8192);
+        sm.set_max_resident_tokens(1024);
+
+        KvSlotResidency::Config cfg;
+        cfg.per_slot_tokens = 1024;
+        cfg.chunk_tokens = 64;
+        cfg.preamble_reserve_tokens = 256;  // 4-chunk cap, only 2 chunks actually pinned
+        cfg.recall_chunks = 4;
+        cfg.tail_window_chunks = 2;
+        KvSlotResidency res(pool, /*backend=*/nullptr, /*tensors=*/{}, cfg);
+
+        std::vector<int32_t> prompt(1536, 7);
+        auto ar = sm.admit(10, prompt, SamplerCfg{});
+        TEST_ASSERT(ar.status == SeqEngine::AdmitResult::Status::admitted);
+        const int s0 = ar.slot;
+        res.init_slot(s0, sm.slot(s0).handle, /*preamble_tokens=*/128);
+        TEST_ASSERT(res.pinned_chunks(s0) == 2);
+        TEST_ASSERT(res.effective_pin_reserve_chunks(s0) == 2);
+
+        std::string err;
+        for (int pos = 0; pos < 1408;) {
+            const int step = std::min(256, 1408 - pos);
+            TEST_ASSERT(res.ensure_capacity(s0, pos, step, err));
+            auto ch = sm.append_prefill(s0, step);
+            TEST_ASSERT(ch.ok);
+            res.on_tokens_written(s0, pos, pos + step);
+            pos += step;
+        }
+        TEST_ASSERT(!res.is_chunk_resident(s0, 2));
+        TEST_ASSERT(!res.is_chunk_resident(s0, 3));
+
+        // Score unit 1 (chunks 2, 3 — inside old [64, 640) dead zone) highest.
+        std::vector<float> scores(22, 0.1f);
+        scores[2] = 9.0f;
+        scores[3] = 9.0f;
+        std::vector<int> picked;
+        TEST_ASSERT(res.apply_recall(s0, /*r_pos=*/1408, /*prompt_end=*/1536, scores, /*unit=*/2, &picked, err));
+        TEST_ASSERT(!picked.empty());
+        TEST_ASSERT(picked[0] == 1);
+        TEST_ASSERT(res.is_chunk_resident(s0, 2));
+        TEST_ASSERT(res.is_chunk_resident(s0, 3));
+
+        res.clear(s0);
+        sm.retire(s0);
+        TEST_ASSERT(pool.free_block_count() == 160);
+    }
+}
+
+TEST_CASE(KvSlotResidencyFixture, test_post_prefill_mode4_recall_at_prompt_end) {
+    // Post-prefill recall (r_pos == prompt_end, Graffioh Mode 4 Fix #2):
+    // single-pass prefill exceeds budget, then apply_recall(slot, end, end, ...)
+    // recalls the highest-scoring evicted chunks into the resident pool before decode.
+    PagedKvPool pool(/*physical_block_count=*/160, /*max_sequences=*/2, /*block_size=*/16);
+    SeqSlotManager sm(pool, /*max_ctx=*/8192);
+    sm.set_max_resident_tokens(1024);
+
+    KvSlotResidency::Config cfg;
+    cfg.per_slot_tokens = 1024;  // 16 chunks
+    cfg.chunk_tokens = 64;
+    cfg.preamble_reserve_tokens = 256;
+    cfg.recall_chunks = 4;       // 2 units of 2 chunks
+    cfg.tail_window_chunks = 2;
+    KvSlotResidency res(pool, /*backend=*/nullptr, /*tensors=*/{}, cfg);
+
+    std::vector<int32_t> prompt(1408, 11);  // 22 sealed chunks (> 16 budget)
+    auto ar = sm.admit(3, prompt, SamplerCfg{});
+    TEST_ASSERT(ar.status == SeqEngine::AdmitResult::Status::admitted);
+    const int s0 = ar.slot;
+    res.init_slot(s0, sm.slot(s0).handle, /*preamble_tokens=*/128);  // 2 pinned chunks
+    std::string err;
+    for (int pos = 0; pos < 1408;) {
+        const int step = std::min(256, 1408 - pos);
+        TEST_ASSERT(res.ensure_capacity(s0, pos, step, err));
+        auto ch = sm.append_prefill(s0, step);
+        TEST_ASSERT(ch.ok);
+        res.on_tokens_written(s0, pos, pos + step);
+        pos += step;
+    }
+    TEST_ASSERT(!res.is_chunk_resident(s0, 4));
+    TEST_ASSERT(!res.is_chunk_resident(s0, 5));
+
+    // Score evicted unit 2 (chunks 4, 5) highest and apply post-prefill recall at prompt_end.
+    std::vector<float> scores(22, 0.1f);
+    scores[4] = scores[5] = 25.0f;
+    std::vector<int> picked;
+    TEST_ASSERT(res.apply_recall(s0, /*r_pos=*/1408, /*prompt_end=*/1408, scores, /*unit=*/2, &picked, err));
+    TEST_ASSERT(!picked.empty());
+    TEST_ASSERT(picked[0] == 2);
+    TEST_ASSERT(res.is_chunk_resident(s0, 4));
+    TEST_ASSERT(res.is_chunk_resident(s0, 5));
+    TEST_ASSERT(res.resident_chunks(s0) <= 16);
+
+    res.clear(s0);
+    sm.retire(s0);
+    TEST_ASSERT(pool.free_block_count() == 160);
+}
+
+TEST_CASE(KvSlotResidencyFixture, test_think_rewind_unit_evicted_and_truncate_union_recall) {
+    PagedKvPool pool(/*physical_block_count=*/200, /*max_sequences=*/2, /*block_size=*/16);
+    SeqSlotManager sm(pool, /*max_ctx=*/8192);
+    sm.set_max_resident_tokens(1536);
+
+    KvSlotResidency::Config cfg;
+    cfg.per_slot_tokens = 1536;  // 24 chunks
+    cfg.chunk_tokens = 64;
+    cfg.preamble_reserve_tokens = 640;  // 10 chunks
+    cfg.recall_chunks = 4;       // 2 units of 2 chunks
+    cfg.tail_window_chunks = 2;
+    KvSlotResidency res(pool, /*backend=*/nullptr, /*tensors=*/{}, cfg);
+
+    // 36 chunks = 2304 tokens; R = 2176 (34 sealed chunks), suffix [2176..2304).
+    std::vector<int32_t> prompt(2304, 17);
+    auto ar = sm.admit(9, prompt, SamplerCfg{});
+    TEST_ASSERT(ar.status == SeqEngine::AdmitResult::Status::admitted);
+    const int s0 = ar.slot;
+    res.init_slot(s0, sm.slot(s0).handle, /*preamble_tokens=*/640);  // 10 pinned chunks (0..9)
+    std::string err;
+
+    // Prefill [0..R)
+    const int r_pos = 2176;
+    for (int pos = 0; pos < r_pos;) {
+        const int step = std::min(256, r_pos - pos);
+        TEST_ASSERT(res.ensure_capacity(s0, pos, step, err));
+        auto ch = sm.append_prefill(s0, step);
+        TEST_ASSERT(ch.ok);
+        res.on_tokens_written(s0, pos, pos + step);
+        pos += step;
+    }
+
+    // Mode 5 initial recall at R picks units 5 and 6 (chunks 10..13).
+    std::vector<float> m5_scores(34, 0.1f);
+    m5_scores[10] = m5_scores[11] = 20.0f;
+    m5_scores[12] = m5_scores[13] = 19.0f;
+    std::vector<int> m5_picked;
+    TEST_ASSERT(res.apply_recall(s0, r_pos, 2304, m5_scores, /*unit=*/2, &m5_picked, err));
+    TEST_ASSERT(m5_picked.size() == 2);
+    TEST_ASSERT(!res.is_unit_evicted(s0, m5_picked[0], 2));
+    TEST_ASSERT(res.is_unit_evicted(s0, 7, 2));  // chunks 14,15 evicted
+
+    // Suffix prefill [R..2304)
+    TEST_ASSERT(res.ensure_capacity(s0, r_pos, 128, err));
+    auto suf = sm.append_prefill(s0, 128);
+    TEST_ASSERT(suf.ok);
+    res.on_tokens_written(s0, r_pos, 2304);
+
+    // Push 4 buffered <think> preamble tokens in prefill phase.
+    for (int k = 0; k < 4; ++k) {
+        TEST_ASSERT(sm.push_prefill_token(s0, 100 + k));
+        TEST_ASSERT(res.ensure_capacity(s0, 2304 + k, 1, err));
+        auto tk = sm.append_prefill(s0, 1);
+        TEST_ASSERT(tk.ok);
+        res.on_tokens_written(s0, 2304 + k, 2304 + k + 1);
+    }
+    TEST_ASSERT(sm.slot(s0).cur_pos == 2308);
+    TEST_ASSERT(sm.slot(s0).prompt_len == 2308);
+
+    // Exact-mass scores rank evicted unit 7 (chunks 14,15) #1 -> triggers union rewind.
+    std::vector<float> m4_scores(34, 0.1f);
+    m4_scores[14] = m4_scores[15] = 50.0f;
+    const int eff_pin = res.effective_pin_reserve_chunks(s0);
+    const KvFlashRecallGate gate = kvflash_recall_gate(
+        /*turn_found=*/true, r_pos, 2304, 64,
+        res.budget_chunks(), eff_pin, cfg.recall_chunks);
+    TEST_ASSERT(gate.skip == KvFlashRecallSkip::None);
+    KvFlashRecallIn rin;
+    rin.n_pool_blocks = res.budget_chunks();
+    rin.cur_chunk = r_pos / 64;
+    rin.recall_chunks = cfg.recall_chunks;
+    rin.unit = 2;
+    rin.reserve = gate.reserve;
+    rin.pin_reserve_chunks = eff_pin;
+    rin.pinned_chunks = res.pinned_chunks(s0);
+
+    const auto trp = kvflash_think_rewind_plan(
+        m5_picked, m4_scores, rin, 34, /*is_early_eos=*/false, KvFlashThinkRewindCfg{},
+        [&](int u) { return res.is_unit_evicted(s0, u, 2); });
+    TEST_ASSERT(trp.should_rewind);
+    TEST_ASSERT(trp.keep_m5 == 1);
+
+    // Rewind to R, apply union scores, and re-prefill [R..2304).
+    TEST_ASSERT(res.truncate(s0, r_pos));
+    TEST_ASSERT(sm.rewind_to_prefill(s0, r_pos));
+    TEST_ASSERT(sm.slot(s0).cur_pos == r_pos);
+    TEST_ASSERT(sm.slot(s0).prompt_len == 2304);
+    TEST_ASSERT(sm.slot(s0).sample_history.size() == 2304);
+
+    std::vector<int> union_picked;
+    TEST_ASSERT(res.apply_recall(s0, r_pos, 2304, trp.union_scores, /*unit=*/2, &union_picked, err));
+    TEST_ASSERT(!res.is_unit_evicted(s0, 7, 2));  // evicted unit 7 is now resident!
+    TEST_ASSERT(res.ensure_capacity(s0, r_pos, 128, err));
+    auto resuf = sm.append_prefill(s0, 128);
+    TEST_ASSERT(resuf.ok);
+    res.on_tokens_written(s0, r_pos, 2304);
+    TEST_ASSERT(sm.slot(s0).cur_pos == 2304);
+    TEST_ASSERT(res.resident_chunks(s0) <= 24);
+
+    res.clear(s0);
+    sm.retire(s0);
+    TEST_ASSERT(pool.free_block_count() == 200);
+}
+
+TEST_CASE(KvSlotResidencyFixture, test_prefill_output_committed_tokens_protocol) {
+    SeqEngine::StepPlan plan;
+    plan.prefills.push_back({0, 1});
+
+    SeqEngine::StepResult ok_res;
+    SeqEngine::PrefillOutput po;
+    po.slot = 0;
+    po.status = SeqEngine::PrefillOutput::Status::completed;
+    po.committed_tokens = {10, 11, 12};
+    po.token = 13;
+    ok_res.prefills.push_back(po);
+    TEST_ASSERT(validate_step_result(plan, ok_res, 2).empty());
+
+    SeqEngine::StepResult bad_adv;
+    SeqEngine::PrefillOutput pa;
+    pa.slot = 0;
+    pa.status = SeqEngine::PrefillOutput::Status::advanced;
+    pa.committed_tokens = {10};
+    bad_adv.prefills.push_back(pa);
+    TEST_ASSERT(!validate_step_result(plan, bad_adv, 2).empty());
+
+    SeqEngine::StepResult bad_neg;
+    SeqEngine::PrefillOutput pn;
+    pn.slot = 0;
+    pn.status = SeqEngine::PrefillOutput::Status::completed;
+    pn.committed_tokens = {10, -1};
+    pn.token = 13;
+    bad_neg.prefills.push_back(pn);
+    TEST_ASSERT(!validate_step_result(plan, bad_neg, 2).empty());
+}
+
+TEST_CASE(KvSlotResidencyFixture, test_prefix_pin_aba_restores_privately) {
+    // Pool of 96 blocks (1,536 tokens), 2 slots, per-slot budget 768 tokens (12 chunks).
+    PagedKvPool pool(/*physical_block_count=*/96, /*max_sequences=*/2, /*block_size=*/16);
+    SeqSlotManager sm(pool, /*max_ctx=*/4096);
+    sm.set_max_resident_tokens(768);
+
+    KvSlotResidency::Config cfg;
+    cfg.per_slot_tokens = 768;
+    cfg.chunk_tokens = 64;
+    cfg.preamble_reserve_tokens = 64;  // only chunk 0 pinned
+    cfg.recall_chunks = 4;             // 2 units of 2 chunks
+    cfg.tail_window_chunks = 2;
+    KvSlotResidency res(pool, /*backend=*/nullptr, /*tensors=*/{}, cfg);
+
+    // Seed slot 0 with a 256-token (4-chunk, 16-block) shared prefix pinned in pool.
+    std::vector<int32_t> p_seed(256, 5);
+    auto a_seed = sm.admit(1, p_seed, SamplerCfg{});
+    TEST_ASSERT(a_seed.status == SeqEngine::AdmitResult::Status::admitted);
+    TEST_ASSERT(sm.append_prefill(a_seed.slot, 256).ok);
+    std::vector<uint32_t> orig_pinned;
+    TEST_ASSERT(pool.pin_prefix_blocks(sm.slot(a_seed.slot).handle, 16, orig_pinned) == PagedKvStatus::Ok);
+    sm.retire(a_seed.slot);
+
+    // Admit slot 0 sharing orig_pinned blocks, then grow past budget so chunk 2 & 3 evict.
+    std::vector<int32_t> p0(1024, 5);
+    auto a0 = sm.admit(2, p0, SamplerCfg{}, /*shared_prefix_blocks=*/16);
+    TEST_ASSERT(a0.status == SeqEngine::AdmitResult::Status::admitted);
+    const int s0 = a0.slot;
+    TEST_ASSERT(sm.seed_shared_prefix(s0, orig_pinned.data(), 16, 256).ok);
+    res.init_slot(s0, sm.slot(s0).handle, /*preamble_tokens=*/64,
+                  orig_pinned.data(), 16, 256);
+
+    std::string err;
+    for (int pos = 256; pos < 960;) {
+        const int step = std::min(128, 960 - pos);
+        TEST_ASSERT(res.ensure_capacity(s0, pos, step, err));
+        TEST_ASSERT(sm.append_prefill(s0, step).ok);
+        res.on_tokens_written(s0, pos, pos + step);
+        pos += step;
+    }
+    TEST_ASSERT(!res.is_chunk_resident(s0, 2));
+    TEST_ASSERT(!res.is_chunk_resident(s0, 3));
+
+    // Unpin original prefix and have a DIFFERENT request allocate & pin those
+    // recycled block IDs (ABA setup).
+    pool.unpin_prefix_blocks(orig_pinned);
+    std::vector<int32_t> p_other(256, 99);
+    auto a1 = sm.admit(3, p_other, SamplerCfg{});
+    TEST_ASSERT(a1.status == SeqEngine::AdmitResult::Status::admitted);
+    TEST_ASSERT(sm.append_prefill(a1.slot, 256).ok);
+    std::vector<uint32_t> foreign_pinned;
+    TEST_ASSERT(pool.pin_prefix_blocks(sm.slot(a1.slot).handle, 16, foreign_pinned) == PagedKvStatus::Ok);
+
+    // Recall chunks 2 & 3 on slot 0: must restore PRIVATELY (never reattach foreign_pinned).
+    std::vector<float> scores(15, 0.1f);
+    scores[2] = scores[3] = 99.0f;
+    std::vector<int> picked;
+    TEST_ASSERT(res.apply_recall(s0, /*r_pos=*/960, /*prompt_end=*/1024, scores, /*unit=*/2, &picked, err));
+    TEST_ASSERT(res.is_chunk_resident(s0, 2));
+    TEST_ASSERT(res.is_chunk_resident(s0, 3));
+    TEST_ASSERT(res.stats(s0).shared_reused == 0);
+
+    PagedKvSequenceSnapshot snap0;
+    TEST_ASSERT(pool.sequence(sm.slot(s0).handle, snap0) == PagedKvStatus::Ok);
+    for (int lb = 8; lb < 16; ++lb) {
+        const uint32_t pb = snap0.block_table[(size_t)lb];
+        TEST_ASSERT(pb != PagedKvPool::kEvictedBlock);
+        for (uint32_t fpb : foreign_pinned) {
+            TEST_ASSERT(pb != fpb);
+        }
+    }
+
+    pool.unpin_prefix_blocks(foreign_pinned);
+    res.clear(s0);
+    sm.retire(s0);
+    sm.retire(a1.slot);
+    TEST_ASSERT(pool.free_block_count() == 96);
+}
+
+TEST_CASE(KvSlotResidencyFixture, test_evict_for_recompute_uses_bounded_resident_cap) {
+    // Pool holds 1,536 tokens (96 blocks), max_ctx is 4,096, resident cap is 1,024.
+    // A 2,048-token sequence exceeds pool_tokens but fits max_resident_tokens,
+    // so evict_for_recompute must succeed under bounded KVFlash residency.
+    PagedKvPool pool(/*physical_block_count=*/96, /*max_sequences=*/2, /*block_size=*/16);
+    SeqSlotManager sm(pool, /*max_ctx=*/4096);
+    sm.set_max_resident_tokens(1024);
+
+    KvSlotResidency::Config cfg;
+    cfg.per_slot_tokens = 1024;
+    cfg.chunk_tokens = 64;
+    cfg.preamble_reserve_tokens = 64;
+    cfg.recall_chunks = 4;
+    cfg.tail_window_chunks = 2;
+    KvSlotResidency res(pool, /*backend=*/nullptr, /*tensors=*/{}, cfg);
+
+    std::vector<int32_t> prompt(2048, 13);
+    auto ar = sm.admit(1, prompt, SamplerCfg{});
+    TEST_ASSERT(ar.status == SeqEngine::AdmitResult::Status::admitted);
+    const int s0 = ar.slot;
+    res.init_slot(s0, sm.slot(s0).handle, /*preamble_tokens=*/64);
+
+    std::string err;
+    for (int pos = 0; pos < 2048;) {
+        const int step = std::min(256, 2048 - pos);
+        TEST_ASSERT(res.ensure_capacity(s0, pos, step, err));
+        TEST_ASSERT(sm.append_prefill(s0, step).ok);
+        res.on_tokens_written(s0, pos, pos + step);
+        pos += step;
+    }
+    sm.commit_prefill(s0);
+    TEST_ASSERT(sm.evict_for_recompute(s0, /*pending_token=*/42));
+    res.clear(s0);
+    TEST_ASSERT(sm.slot(s0).recomputing());
+    TEST_ASSERT(sm.resume_recompute(s0));
+
+    sm.retire(s0);
+    TEST_ASSERT(pool.free_block_count() == 96);
+}
+
+TEST_CASE(KvSlotResidencyFixture, test_detach_and_rebind_tensors_lifecycle) {
+    PagedKvPool pool(/*physical_block_count=*/64, /*max_sequences=*/2, /*block_size=*/16);
+    KvSlotResidency::Config cfg;
+    cfg.per_slot_tokens = 512;
+    cfg.chunk_tokens = 64;
+    KvSlotResidency res(pool, /*backend=*/nullptr, /*tensors=*/{}, cfg);
+    res.detach_tensors();
+    res.rebind_tensors(/*backend=*/nullptr, /*tensors=*/{});
+    TEST_ASSERT(res.host_bytes_used() == 0);
+}
+
+TEST_CASE(KvSlotResidencyFixture, test_user_first_short_prompt_survives_long_decode) {
+    // Regression for Terminus-2 user-first prompts (no system role):
+    // a 905-token opening user prompt must stay pinned across long decode
+    // well past per_slot_tokens.
+    PagedKvPool pool(/*physical_block_count=*/256, /*max_sequences=*/2, /*block_size=*/16);
+    SeqSlotManager sm(pool, /*max_ctx=*/8192);
+    sm.set_max_resident_tokens(2048);
+
+    KvSlotResidency::Config cfg;
+    cfg.per_slot_tokens = 2048;         // 32 chunks
+    cfg.chunk_tokens = 64;
+    cfg.preamble_reserve_tokens = 1024; // 16 chunks
+    cfg.recall_chunks = 4;
+    cfg.tail_window_chunks = 2;
+    KvSlotResidency res(pool, /*backend=*/nullptr, /*tensors=*/{}, cfg);
+
+    constexpr int32_t kImStart = 100, kSys = 101, kUser = 102, kAsst = 103;
+    std::vector<int32_t> prompt(905, 7);
+    prompt[0] = kImStart;
+    prompt[1] = kUser;
+    prompt[900] = kImStart;
+    prompt[901] = kAsst;
+
+    const int preamble_end = kvflash_preamble_end(prompt, kImStart, kSys, kUser);
+    TEST_ASSERT(preamble_end == 900);
+
+    auto ar = sm.admit(1, prompt, SamplerCfg{});
+    TEST_ASSERT(ar.status == SeqEngine::AdmitResult::Status::admitted);
+    const int s0 = ar.slot;
+    res.init_slot(s0, sm.slot(s0).handle, preamble_end);
+    TEST_ASSERT(res.pinned_chunks(s0) == 15);  // ceil(900 / 64)
+
+    std::string err;
+    TEST_ASSERT(res.ensure_capacity(s0, 0, 905, err));
+    TEST_ASSERT(sm.append_prefill(s0, 905).ok);
+    res.on_tokens_written(s0, 0, 905);
+    sm.commit_prefill(s0);
+
+    // Decode 3,000 tokens (well past the 2,048-token budget).
+    for (int i = 0; i < 3000; ++i) {
+        const int pos = sm.slot(s0).cur_pos;
+        TEST_ASSERT(res.ensure_capacity(s0, pos, 1, err));
+        auto app = sm.append_token(s0, 42);
+        TEST_ASSERT(app.ok);
+        res.on_tokens_written(s0, app.position, app.position + 1);
+        sm.commit_step(s0);
+    }
+
+    // All 15 chunks covering the opening user prompt must still be resident.
+    for (int c = 0; c < 15; ++c) {
+        TEST_ASSERT(res.is_chunk_resident(s0, c));
+    }
+    TEST_ASSERT(res.resident_chunks(s0) <= res.budget_chunks());
+
+    res.clear(s0);
+    sm.retire(s0);
+    TEST_ASSERT(pool.free_block_count() == 256);
+}
+
+TEST_CASE(KvSlotResidencyFixture, test_recalled_chunks_survive_long_decode_and_snapshot_restore) {
+    // Regression for inverted decode eviction priority:
+    // Mode-5 / TF-Rewind sets has_score=true on all sealed chunks, but only
+    // explicitly picked units are marked `recalled`. Long decode must evict
+    // ordinary (!recalled) stale/thinking chunks BEFORE sacrificing recalled
+    // chunks, and Snapshot capture/restore must preserve `recalled` priority.
+    PagedKvPool pool(/*physical_block_count=*/256, /*max_sequences=*/2, /*block_size=*/16);
+    SeqSlotManager sm(pool, /*max_ctx=*/8192);
+    sm.set_max_resident_tokens(1024);
+
+    KvSlotResidency::Config cfg;
+    cfg.per_slot_tokens = 1024;        // 16 chunks
+    cfg.chunk_tokens = 64;
+    cfg.preamble_reserve_tokens = 128; // 2 chunks pinned
+    cfg.recall_chunks = 4;             // 2 units of 2 chunks
+    cfg.tail_window_chunks = 2;
+    KvSlotResidency res(pool, /*backend=*/nullptr, /*tensors=*/{}, cfg);
+
+    std::vector<int32_t> prompt(1536, 11);  // 24 chunks
+    auto ar = sm.admit(1, prompt, SamplerCfg{});
+    TEST_ASSERT(ar.status == SeqEngine::AdmitResult::Status::admitted);
+    const int s0 = ar.slot;
+    res.init_slot(s0, sm.slot(s0).handle, /*preamble_tokens=*/128);
+
+    std::string err;
+    for (int pos = 0; pos < 1408;) {
+        const int step = std::min(128, 1408 - pos);
+        TEST_ASSERT(res.ensure_capacity(s0, pos, step, err));
+        TEST_ASSERT(sm.append_prefill(s0, step).ok);
+        res.on_tokens_written(s0, pos, pos + step);
+        pos += step;
+    }
+
+    // Mode 5 / TF-Rewind recall at r_pos=1408 (22 sealed chunks):
+    // unit 2 (chunks 4,5) and unit 4 (chunks 8,9) win recall; all 22 chunks
+    // get has_score=true (including non-picked window chunks).
+    std::vector<float> scores(22, 0.1f);
+    scores[4] = scores[5] = 50.0f;
+    scores[8] = scores[9] = 40.0f;
+    std::vector<int> picked;
+    TEST_ASSERT(res.apply_recall(s0, /*r_pos=*/1408, /*prompt_end=*/1536,
+                                 scores, /*unit=*/2, &picked, err));
+    TEST_ASSERT(picked.size() == 2);
+    TEST_ASSERT(res.is_chunk_resident(s0, 4));
+    TEST_ASSERT(res.is_chunk_resident(s0, 5));
+    TEST_ASSERT(res.is_chunk_resident(s0, 8));
+    TEST_ASSERT(res.is_chunk_resident(s0, 9));
+
+    // Finish remaining prefill [1408, 1536).
+    TEST_ASSERT(res.ensure_capacity(s0, 1408, 128, err));
+    TEST_ASSERT(sm.append_prefill(s0, 128).ok);
+    res.on_tokens_written(s0, 1408, 1536);
+    sm.commit_prefill(s0);
+
+    // Decode 2,048 tokens (32 new chunks — 2x the full 16-chunk budget!).
+    for (int i = 0; i < 2048; ++i) {
+        const int pos = sm.slot(s0).cur_pos;
+        const bool expected_evict = res.would_evict(s0, pos, 1);
+        const uint64_t ev_before = res.stats(s0).evictions;
+        TEST_ASSERT(res.ensure_capacity(s0, pos, 1, err));
+        TEST_ASSERT((res.stats(s0).evictions > ev_before) == expected_evict);
+        auto app = sm.append_token(s0, 77);
+        TEST_ASSERT(app.ok);
+        res.on_tokens_written(s0, app.position, app.position + 1);
+        sm.commit_step(s0);
+    }
+
+    // Both pinned chunks (0,1) AND all 4 recalled chunks (4,5,8,9) must survive,
+    // while stale prompt/thinking chunks rolled out.
+    TEST_ASSERT(res.is_chunk_resident(s0, 0));
+    TEST_ASSERT(res.is_chunk_resident(s0, 1));
+    TEST_ASSERT(res.is_chunk_resident(s0, 4));
+    TEST_ASSERT(res.is_chunk_resident(s0, 5));
+    TEST_ASSERT(res.is_chunk_resident(s0, 8));
+    TEST_ASSERT(res.is_chunk_resident(s0, 9));
+    TEST_ASSERT(!res.is_chunk_resident(s0, 24));  // oldest generated chunk evicted
+    TEST_ASSERT(!res.is_chunk_resident(s0, 30));  // older generated thinking chunk evicted
+
+    // Snapshot capture + restore into slot 1 must preserve `recalled` chunks
+    // and keep protecting them across further decode.
+    KvSlotResidency::Snapshot snap;
+    const int snap_tokens = sm.slot(s0).cur_pos;
+    TEST_ASSERT(res.capture_snapshot(s0, snap_tokens, snap, err));
+    TEST_ASSERT(snap.recalled.size() == snap.chunks.size());
+    TEST_ASSERT(snap.recalled[4] == 1 && snap.recalled[5] == 1);
+    TEST_ASSERT(snap.recalled[8] == 1 && snap.recalled[9] == 1);
+    TEST_ASSERT(snap.recalled[24] == 0);
+
+    std::vector<uint8_t> blk_mask, chk_mask;
+    res.build_restore_resident_mask(snap, /*preamble_tokens=*/128, blk_mask, chk_mask);
+    TEST_ASSERT(chk_mask[4] == 1 && chk_mask[5] == 1);
+    TEST_ASSERT(chk_mask[8] == 1 && chk_mask[9] == 1);
+
+    std::vector<int32_t> prompt2((size_t)snap_tokens + 64, 11);
+    auto ar1 = sm.admit(2, prompt2, SamplerCfg{});
+    TEST_ASSERT(ar1.status == SeqEngine::AdmitResult::Status::admitted);
+    const int s1 = ar1.slot;
+    std::vector<uint32_t> bt1;
+    TEST_ASSERT(sm.seed_evicted_prefix(s1, snap_tokens, blk_mask, bt1));
+    TEST_ASSERT(res.restore_snapshot(s1, sm.slot(s1).handle, snap, 128, chk_mask, bt1, err));
+    TEST_ASSERT(res.ensure_capacity(s1, snap_tokens, 64, err));
+    TEST_ASSERT(sm.append_prefill(s1, 64).ok);
+    res.on_tokens_written(s1, snap_tokens, snap_tokens + 64);
+    sm.commit_prefill(s1);
+
+    for (int i = 0; i < 1024; ++i) {
+        const int pos = sm.slot(s1).cur_pos;
+        TEST_ASSERT(res.ensure_capacity(s1, pos, 1, err));
+        auto app = sm.append_token(s1, 88);
+        TEST_ASSERT(app.ok);
+        res.on_tokens_written(s1, app.position, app.position + 1);
+        sm.commit_step(s1);
+    }
+    TEST_ASSERT(res.is_chunk_resident(s1, 4));
+    TEST_ASSERT(res.is_chunk_resident(s1, 5));
+    TEST_ASSERT(res.is_chunk_resident(s1, 8));
+    TEST_ASSERT(res.is_chunk_resident(s1, 9));
+
+    res.clear(s0);
+    res.clear(s1);
+    sm.retire(s0);
+    sm.retire(s1);
+    TEST_ASSERT(pool.free_block_count() == 256);
+}
+
+TEST_CASE(KvSlotResidencyFixture, test_prompt_survives_long_think_decode) {
+    PagedKvPool pool(/*physical_block_count=*/256, /*max_sequences=*/2, /*block_size=*/16);
+    SeqSlotManager sm(pool, /*max_ctx=*/8192);
+    sm.set_max_resident_tokens(1024);
+
+    KvSlotResidency::Config cfg;
+    cfg.per_slot_tokens = 1024;
+    cfg.chunk_tokens = 64;
+    cfg.preamble_reserve_tokens = 128;
+    cfg.recall_chunks = 4;
+    cfg.tail_window_chunks = 2;
+    KvSlotResidency res(pool, /*backend=*/nullptr, /*tensors=*/{}, cfg);
+
+    // Case A: short prompt < budget/2 -> 100% of prompt survives 2x-budget decode.
+    {
+        std::vector<int32_t> prompt(320, 5);
+        auto ar = sm.admit(1, prompt, SamplerCfg{});
+        TEST_ASSERT(ar.status == SeqEngine::AdmitResult::Status::admitted);
+        const int s0 = ar.slot;
+        res.init_slot(s0, sm.slot(s0).handle, /*preamble_tokens=*/128);
+        std::string err;
+        TEST_ASSERT(res.ensure_capacity(s0, 0, 320, err));
+        TEST_ASSERT(sm.append_prefill(s0, 320).ok);
+        res.on_tokens_written(s0, 0, 320);
+        sm.commit_prefill(s0);
+
+        for (int i = 0; i < 1600; ++i) {
+            const int pos = sm.slot(s0).cur_pos;
+            TEST_ASSERT(res.ensure_capacity(s0, pos, 1, err, /*decode_start_pos=*/320));
+            auto app = sm.append_token(s0, 77);
+            TEST_ASSERT(app.ok);
+            res.on_tokens_written(s0, app.position, app.position + 1);
+            sm.commit_step(s0);
+        }
+        for (int c = 0; c < 5; ++c) TEST_ASSERT(res.is_chunk_resident(s0, c));
+        TEST_ASSERT(!res.is_chunk_resident(s0, 5));
+        TEST_ASSERT(!res.is_chunk_resident(s0, 8));
+        res.clear(s0);
+        sm.retire(s0);
+    }
+
+    // Case B: near-budget prompt -> pinned preamble + newest ~50% prompt + 50% <think> survive.
+    {
+        std::vector<int32_t> prompt(960, 9);
+        auto ar = sm.admit(2, prompt, SamplerCfg{});
+        TEST_ASSERT(ar.status == SeqEngine::AdmitResult::Status::admitted);
+        const int s1 = ar.slot;
+        res.init_slot(s1, sm.slot(s1).handle, /*preamble_tokens=*/128);
+        std::string err;
+        TEST_ASSERT(res.ensure_capacity(s1, 0, 960, err));
+        TEST_ASSERT(sm.append_prefill(s1, 960).ok);
+        res.on_tokens_written(s1, 0, 960);
+        sm.commit_prefill(s1);
+
+        for (int i = 0; i < 1600; ++i) {
+            const int pos = sm.slot(s1).cur_pos;
+            TEST_ASSERT(res.ensure_capacity(s1, pos, 1, err, /*decode_start_pos=*/960));
+            auto app = sm.append_token(s1, 88);
+            TEST_ASSERT(app.ok);
+            res.on_tokens_written(s1, app.position, app.position + 1);
+            sm.commit_step(s1);
+        }
+        TEST_ASSERT(res.is_chunk_resident(s1, 0));
+        TEST_ASSERT(res.is_chunk_resident(s1, 1));
+        for (int c = 9; c < 15; ++c) TEST_ASSERT(res.is_chunk_resident(s1, c));
+        TEST_ASSERT(!res.is_chunk_resident(s1, 15));
+        TEST_ASSERT(!res.is_chunk_resident(s1, 20));
+        res.clear(s1);
+        sm.retire(s1);
+    }
+
+    TEST_ASSERT(pool.free_block_count() == 256);
+}
+
+// Regression test (Astra P1 #12): serial KvFlashPager enforces the same Tier-0
+// long-<think> scratchpad cap as concurrent KvSlotResidency.
+TEST_CASE(KvSlotResidencyFixture, test_serial_kvflash_pager_prompt_survives_long_think_decode) {
+    KvFlashConfig pc;
+    pc.chunk_tokens = 64;
+    pc.pool_tokens = 1024;       // 16 chunks
+    pc.sink_chunks = 1;
+    pc.tail_window_chunks = 2;
+
+    KvFlashPager pager;
+    TEST_ASSERT(pager.attach(pc, {}, {}));
+    // Pin first 2 chunks (128 tokens) as preamble, then prefill 320-token prompt (chunks 0..4).
+    pager.pin_range(0, 128);
+    for (int p = 0; p < 320; ++p) TEST_ASSERT(pager.slot_for(p) >= 0);
+
+    // Begin decode at pos 320 -> generate 1,600 tokens (25 chunks > pool).
+    pager.set_decode_start(320);
+    for (int p = 320; p < 1920; ++p) TEST_ASSERT(pager.slot_for(p) >= 0);
+
+    // 100% of the 320-token prompt (chunks 0..4) must survive in exact residency!
+    for (int c = 0; c < 5; ++c) TEST_ASSERT(pager.is_resident(c));
+    // Early generated scratchpad chunks (5..8) were evicted instead of prompt chunks.
+    TEST_ASSERT(!pager.is_resident(5));
+    TEST_ASSERT(!pager.is_resident(8));
+
+    // Reset clears decode_start_pos_.
+    pager.reset();
+    TEST_ASSERT(pager.decode_start() == -1);
+}
+
+#ifdef LUCE_HAVE_KVFLASH_FUSED_MASS
+// Verify K2 GPU archive overflow streaming, physical-block quarantine, and
+// K2-only sparse snapshot restore + batched GPU flat-Q8 -> K2 score parity.
+TEST_CASE(KvSlotResidencyFixture, test_k2_overflow_safety_and_snapshot_restore_rehydration) {
+    ggml_backend_t be = ggml_backend_cuda_init(0);
+    if (!be) SKIP("no CUDA/HIP device");
+
+    const int L = 1, HK = 2, Hq = 8, D = 64, ct = 64, bs = 16;
+    const int total_phys_blocks = 128;  // 2,048 tokens across pool
+    PagedKvPool pool((uint32_t)total_phys_blocks, /*max_sequences=*/2, (uint32_t)bs);
+    SeqSlotManager sm(pool, /*max_ctx=*/4096);
+    sm.set_max_resident_tokens(512);    // 8 chunks resident cap
+
+    ggml_init_params ip{ggml_tensor_overhead() * 16, nullptr, true};
+    ggml_context * ctx = ggml_init(ip);
+    ggml_tensor * tk = ggml_new_tensor_3d(ctx, GGML_TYPE_Q8_0, D, (int64_t)total_phys_blocks * bs, HK);
+    ggml_tensor * tv = ggml_new_tensor_3d(ctx, GGML_TYPE_Q8_0, D, (int64_t)total_phys_blocks * bs, HK);
+    ggml_backend_buffer_t buf = ggml_backend_alloc_ctx_tensors(ctx, be);
+    TEST_ASSERT(buf != nullptr);
+
+    // Fill K/V tensors with deterministic Q8_0 data.
+    std::vector<uint8_t> init_kv(ggml_nbytes(tk), 0);
+    for (size_t i = 0; i < init_kv.size(); i += 34) {
+        const uint16_t d_h = kvflash_fp32_to_fp16(0.02f);
+        std::memcpy(&init_kv[i], &d_h, 2);
+        for (int j = 0; j < 32 && i + 2 + j < init_kv.size(); ++j) {
+            init_kv[i + 2 + j] = (uint8_t)(int8_t)((int)((i + j) % 127) - 63);
+        }
+    }
+    ggml_backend_tensor_set(tk, init_kv.data(), 0, init_kv.size());
+    ggml_backend_tensor_set(tv, init_kv.data(), 0, init_kv.size());
+
+    const size_t blk_bytes = (size_t)bs * ggml_row_size(GGML_TYPE_Q8_0, D);
+    std::vector<PagedKvTensor> planes;
+    for (int h = 0; h < HK; ++h) {
+        planes.push_back({tk, (size_t)h * tk->nb[2], blk_bytes});
+    }
+    for (int h = 0; h < HK; ++h) {
+        planes.push_back({tv, (size_t)h * tv->nb[2], blk_bytes});
+    }
+
+    // Tight K2 device budget: fits only 3 archive slots + 1 dedicated overflow slot.
+    const size_t k2_cb = kvflash_k2_chunk_bytes(L, HK, ct, D);
+    KvSlotResidency::Config cfg;
+    cfg.per_slot_tokens = 512;       // 8 chunks
+    cfg.chunk_tokens = ct;
+    cfg.preamble_reserve_tokens = 64;
+    cfg.recall_chunks = 2;
+    cfg.tail_window_chunks = 2;
+    cfg.max_k2_device_bytes = 4 * k2_cb + 512;
+
+    KvSlotResidency res(pool, be, planes, cfg);
+    res.configure_k2(L, HK, D);
+    TEST_ASSERT(res.k2_ws_healthy());
+
+    // Prefill 14 chunks (896 tokens) -> forces 6 evictions: 3 get K2 slots, 3 overflow to host.
+    std::vector<int32_t> prompt(896, 11);
+    auto ar = sm.admit(1, prompt, SamplerCfg{});
+    TEST_ASSERT(ar.status == SeqEngine::AdmitResult::Status::admitted);
+    const int s0 = ar.slot;
+    res.init_slot(s0, sm.slot(s0).handle, /*preamble_tokens=*/64);
+    std::string err;
+    for (int pos = 0; pos < 896; pos += 64) {
+        TEST_ASSERT(res.ensure_capacity(s0, pos, 64, err));
+        TEST_ASSERT(sm.append_prefill(s0, 64).ok);
+        res.on_tokens_written(s0, pos, pos + 64);
+    }
+    TEST_ASSERT(res.k2_slots_used() == 3);
+    TEST_ASSERT(res.k2_device_bytes_allocated() >= 4 * k2_cb);
+
+    // Score all 14 chunks on GPU (forces overflow streaming of the 3 unbacked evicted chunks).
+    std::vector<float> q((size_t)L * Hq * D, 0.5f);
+    std::vector<float> scores;
+    TEST_ASSERT(res.score_exact_mass_gpu(s0, 14, L, Hq, HK, D, {q.data()}, scores, nullptr, &err));
+    TEST_ASSERT(scores.size() == 14);
+    TEST_ASSERT(res.k2_slots_used() == 3);
+    res.clear(s0);
+    sm.retire(s0);
+    TEST_ASSERT(res.k2_slots_used() == 0);
+    res.detach_tensors();
+
+    // Physical-block quarantine: pin_physical_blocks must succeed even when an
+    // earlier logical block is evicted and the final block is partial, and must
+    // keep those pages out of the free pool across retire() until unpinned.
+    {
+        PagedKvPool qpool(/*physical_block_count=*/8, /*max_sequences=*/2, /*block_size=*/16);
+        PagedKvSequenceHandle h{};
+        TEST_ASSERT(qpool.acquire(101, h) == PagedKvStatus::Ok);
+        auto app = qpool.append(h, 16 * 3 + 5);  // 3 full blocks + 1 partial block
+        TEST_ASSERT(app.status == PagedKvStatus::Ok);
+        TEST_ASSERT(qpool.evict_logical_blocks(h, 0, 1) == PagedKvStatus::Ok);
+        PagedKvSequenceSnapshot seq_snap;
+        TEST_ASSERT(qpool.sequence(h, seq_snap) == PagedKvStatus::Ok);
+        TEST_ASSERT(seq_snap.block_table[0] == PagedKvPool::kEvictedBlock);
+        const std::vector<uint32_t> phys = {seq_snap.block_table[1], seq_snap.block_table[2]};
+        std::vector<uint32_t> dummy;
+        TEST_ASSERT(qpool.pin_prefix_blocks(h, 3, dummy) == PagedKvStatus::InvalidArgument);
+        TEST_ASSERT(qpool.pin_physical_blocks(phys) == PagedKvStatus::Ok);
+        TEST_ASSERT(qpool.release(h) == PagedKvStatus::Ok);
+        TEST_ASSERT(qpool.free_block_count() == 6);
+        TEST_ASSERT(qpool.unpin_prefix_blocks(phys) == PagedKvStatus::Ok);
+        TEST_ASSERT(qpool.free_block_count() == 8);
+    }
+
+    // Sparse snapshot restore + batched GPU flat-Q8 -> K2 cold-miss rehydration:
+    // scores after restore must match pre-capture GPU-evicted TR64 chunk scores.
+    {
+        PagedKvPool k2pool(/*physical_block_count=*/64, /*max_sequences=*/2, /*block_size=*/16);
+        SeqSlotManager k2sm(k2pool, /*max_ctx=*/2048);
+        k2sm.set_max_resident_tokens(512);
+        KvSlotResidency::Config k2cfg;
+        k2cfg.per_slot_tokens = 512;
+        k2cfg.chunk_tokens = 64;
+        k2cfg.tail_window_chunks = 2;
+        k2cfg.preamble_reserve_tokens = 64;
+        k2cfg.max_k2_device_bytes = 64ULL << 20;
+        KvSlotResidency k2res(k2pool, be, planes, k2cfg);
+        k2res.configure_k2(L, HK, D);
+
+        std::vector<int32_t> p(896, 5);
+        std::vector<int32_t> next_prompt(960, 5);
+        auto a0 = k2sm.admit(10, p, SamplerCfg{});
+        TEST_ASSERT(a0.status == SeqEngine::AdmitResult::Status::admitted);
+        const int sl0 = a0.slot;
+        k2res.init_slot(sl0, k2sm.slot(sl0).handle, 64);
+        int cur = 0;
+        while (cur < 896) {
+            const int step = std::min(64, 896 - cur);
+            TEST_ASSERT(k2res.ensure_capacity(sl0, cur, step, err));
+            TEST_ASSERT(k2sm.append_prefill(sl0, step).ok);
+            k2res.on_tokens_written(sl0, cur, cur + step);
+            cur += step;
+        }
+        TEST_ASSERT(k2res.k2_slots_used() > 0);
+        std::vector<float> scores_before;
+        TEST_ASSERT(k2res.score_exact_mass_gpu(sl0, 14, L, Hq, HK, D, {q.data()}, scores_before, nullptr, &err));
+        TEST_ASSERT(scores_before.size() == 14);
+
+        KvSlotResidency::Snapshot k2snap;
+        TEST_ASSERT(k2res.capture_snapshot(sl0, 896, k2snap, err));
+        k2res.clear(sl0);
+        k2sm.retire(sl0);
+        TEST_ASSERT(k2res.k2_slots_used() == 0);
+
+        std::vector<uint8_t> bm, cm;
+        k2res.build_restore_resident_mask(k2snap, 64, bm, cm);
+        auto a1 = k2sm.admit(11, next_prompt, SamplerCfg{});
+        TEST_ASSERT(a1.status == SeqEngine::AdmitResult::Status::admitted);
+        const int sl1 = a1.slot;
+        std::vector<uint32_t> bt;
+        TEST_ASSERT(k2sm.seed_evicted_prefix(sl1, 896, bm, bt));
+        TEST_ASSERT(k2res.restore_snapshot(sl1, k2sm.slot(sl1).handle, k2snap, 64, cm, bt, err));
+        TEST_ASSERT(k2res.k2_slots_used() == 0);
+
+        std::vector<float> scores_after;
+        TEST_ASSERT(k2res.score_exact_mass_gpu(sl1, 14, L, Hq, HK, D, {q.data()}, scores_after, nullptr, &err));
+        TEST_ASSERT(scores_after.size() == 14);
+        TEST_ASSERT(k2res.k2_slots_used() > 0);
+        for (int c = 0; c < 14; ++c) {
+            TEST_ASSERT(std::fabs(scores_before[(size_t)c] - scores_after[(size_t)c]) <= 1e-5f);
+        }
+        k2res.clear(sl1);
+        k2sm.retire(sl1);
+        k2res.detach_tensors();
+    }
+
+    ggml_backend_buffer_free(buf);
+    ggml_free(ctx);
+    ggml_backend_free(be);
+}
+#endif
