@@ -407,7 +407,15 @@ void HttpServer::scheduler_loop(SeqEngine & engine) {
             auto final_chunks =
                 s.emitter->emit_finish(
                     s.completion_tokens, &gen_timings,
-                    s.n_gen_cap, is_eos, s.degenerate_close);
+                    s.n_gen_cap, is_eos, s.degenerate_close,
+                    s.budget.forced_close());
+            if (req.dropped_tool_call_out && s.emitter->dropped_tool_call()) {
+                *req.dropped_tool_call_out = true;
+            }
+            if (req.finalized_tool_calls_out && req.finalized_tool_calls_set) {
+                *req.finalized_tool_calls_out = s.emitter->tool_calls();
+                *req.finalized_tool_calls_set = true;
+            }
             for (const auto & chunk : final_chunks) {
                 s.send_buffer.append(chunk);
             }
@@ -505,12 +513,7 @@ void HttpServer::scheduler_loop(SeqEngine & engine) {
 
         if (n_gen_cap < 1) {
             // Degenerate ask: reply with an empty completion, no slot needed.
-            SseEmitter emitter(req.format, req.response_id, req.model,
-                               usage_prompt_tokens(req), req.tools,
-                               &tool_memory_, req.stop_sequences,
-                               req.started_in_thinking,
-                               tool_checks::tool_calls_allowed(
-                                   req.tool_choice, req.tool_checks_pass));
+            auto emitter = make_sse_emitter(req, usage_prompt_tokens(req));
             GenTimings t{
                 0.0,
                 0.0,
@@ -522,17 +525,17 @@ void HttpServer::scheduler_loop(SeqEngine & engine) {
             if (req.stream) {
                 if (send_sse_headers(job)) {
                     bool ok = true;
-                    for (const auto & c : emitter.emit_start()) {
+                    for (const auto & c : emitter->emit_start()) {
                         if (!send_job_bytes(job, c.data(), c.size())) { ok = false; break; }
                     }
                     if (ok) {
-                        for (const auto & c : emitter.emit_finish(0, &t, n_gen_cap)) {
+                        for (const auto & c : emitter->emit_finish(0, &t, n_gen_cap)) {
                             if (!send_job_bytes(job, c.data(), c.size())) break;
                         }
                     }
                 }
             } else {
-                send_nonstream_response(req, job->fd, emitter, {}, n_gen_cap,
+                send_nonstream_response(req, job->fd, *emitter, {}, n_gen_cap,
                                         false, false, t);
             }
             finish_job(job);
@@ -667,14 +670,7 @@ void HttpServer::scheduler_loop(SeqEngine & engine) {
 
         // Commit response bytes only after admission. A busy routed request
         // can still try another model; no tokenizer/model identity is on wire.
-        auto emitter = std::make_unique<SseEmitter>(
-            req.format, req.response_id, req.model,
-            usage_prompt_tokens(req), req.tools, chat_codec_ ? nullptr : &tool_memory_,
-            req.stop_sequences, req.started_in_thinking,
-            tool_checks::tool_calls_allowed(req.tool_choice,
-                                            req.tool_checks_pass));
-        emitter->set_chat_codec(chat_codec_.get());
-        emitter->set_think_tags_are_tokens(think_tags_are_tokens());
+        auto emitter = make_sse_emitter(req, usage_prompt_tokens(req));
         if (req.stream) {
             bool ok = send_sse_headers(job);
             if (ok) {

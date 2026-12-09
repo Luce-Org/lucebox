@@ -56,6 +56,29 @@ std::string new_tool_call_id();
 // The parameter schemas (`properties`) of declared tool `name`; {} if none.
 json tool_parameter_properties(const json & tools, const std::string & name);
 
+// True when `tools` is empty/null or contains a declared tool named `name`.
+bool is_tool_allowed(const json & tools, const std::string & name);
+
+// Coerce a raw parameter string `val` for parameter `key` using schema `props`
+// (from tool_parameter_properties). When `python_literals` is true (Qwen 3.5),
+// Python's True/False/None are also recognized for boolean/null types.
+json coerce_tool_param_value(const std::string & val, const std::string & key,
+                             const json & props, bool python_literals = false);
+
+// Canonical Qwen parameter value conversion shared by ChatCodec and SseEmitter:
+// respects type lists (e.g. ["string", "integer"]), anyOf/oneOf/allOf, enum,
+// and const constraints.
+nlohmann::ordered_json qwen_parameter_value(const std::string & text,
+                                            const json & properties,
+                                            const std::string & key,
+                                            bool python_literals = false);
+
+// True only when qwen_parameter_value() is guaranteed to emit a JSON string
+// for any value of `key` under `properties` (safe to stream string fragments
+// before the closing tag arrives).
+bool qwen_schema_guarantees_string(const json & properties,
+                                   const std::string & key);
+
 // Whether a tool-call value quotes a call that is still open. A value is raw
 // text in the XML-like formats and may hold a whole call (a command that
 // writes a test of a tool-call parser): a close tag inside that quoted call is

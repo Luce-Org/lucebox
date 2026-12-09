@@ -369,36 +369,54 @@ json fresh_calls(const json & messages, const json & reply) {
     return fresh;
 }
 
-std::string as_sse(const json & response) {
+std::string as_sse(const json & response, bool include_reasoning, bool include_role) {
     const json id = response.value("id", json(""));
     const json created = response.value("created", json(0));
     const json model = response.value("model", json(""));
     auto event = [](const json & data) { return "data: " + data.dump() + "\n\n"; };
-    auto chunk = [&](json delta, json finish) {
+    auto chunk = [&](json delta, json finish, const json * finish_details = nullptr) {
+        json choice = {
+            {"index", 0},
+            {"delta", std::move(delta)},
+            {"finish_reason", std::move(finish)},
+        };
+        if (finish_details && !finish_details->is_null()) {
+            choice["finish_details"] = *finish_details;
+        }
         return event({
             {"id", id}, {"object", "chat.completion.chunk"}, {"created", created},
             {"model", model},
-            {"choices", json::array({{{"index", 0}, {"delta", std::move(delta)},
-                                      {"finish_reason", std::move(finish)}}})},
+            {"choices", json::array({std::move(choice)})},
         });
     };
 
-    std::string out = chunk({{"role", "assistant"}}, nullptr);
+    std::string out;
+    if (include_role) {
+        out += chunk({{"role", "assistant"}}, nullptr);
+    }
     json finish = "stop";
+    json finish_details;
+    bool has_finish_details = false;
     if (response.contains("choices") && response["choices"].is_array() &&
         !response["choices"].empty()) {
         const json & choice = response["choices"][0];
         const json message = choice.value("message", json::object());
         const std::string reasoning = string_field(message, "reasoning_content");
         const std::string content = text_of(message.value("content", json()));
-        if (!reasoning.empty()) out += chunk({{"reasoning_content", reasoning}}, nullptr);
+        if (include_reasoning && !reasoning.empty()) {
+            out += chunk({{"reasoning_content", reasoning}}, nullptr);
+        }
         if (!content.empty()) out += chunk({{"content", content}}, nullptr);
         json calls = calls_of(message);
         for (size_t i = 0; i < calls.size(); ++i) calls[i]["index"] = (int) i;
         if (!calls.empty()) out += chunk({{"tool_calls", std::move(calls)}}, nullptr);
         if (choice.contains("finish_reason")) finish = choice["finish_reason"];
+        if (choice.contains("finish_details") && !choice["finish_details"].is_null()) {
+            finish_details = choice["finish_details"];
+            has_finish_details = true;
+        }
     }
-    out += chunk(json::object(), finish);
+    out += chunk(json::object(), finish, has_finish_details ? &finish_details : nullptr);
     if (response.contains("usage")) {
         out += event({
             {"id", id}, {"object", "chat.completion.chunk"}, {"created", created},
