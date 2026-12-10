@@ -8,7 +8,7 @@ find_package(Threads REQUIRED)
 set(S ${CMAKE_CURRENT_SOURCE_DIR}/../src)
 set(J ${CMAKE_CURRENT_SOURCE_DIR}/../deps/llama.cpp/common)
 add_library(lucebox_vulkan_core STATIC
- qwen2_backend.cpp lfm2_backend.cpp
+ qwen2_backend.cpp lfm2_backend.cpp pflash_pool_shim.cpp
  ${S}/engine/luce_engine.cpp ${S}/errors.cpp ${S}/common/daemon_loop.cpp ${S}/common/sampler.cpp
  ${S}/common/gbnf.cpp ${S}/common/output_constraint.cpp
  ${S}/common/concurrency/paged_kv_offload.cpp
@@ -37,6 +37,9 @@ add_library(lucebox_vulkan_core STATIC
  ${S}/pflash/kvflash_drafter_scorer.cpp
  ${J}/jinja/lexer.cpp ${J}/jinja/parser.cpp ${J}/jinja/runtime.cpp
  ${J}/jinja/value.cpp ${J}/jinja/string.cpp ${J}/jinja/caps.cpp ${J}/unicode.cpp)
+# pflash_window.cpp calls a CUDA/HIP-only ggml symbol; see pflash_pool_shim.h.
+set_source_files_properties(${S}/pflash/pflash_window.cpp PROPERTIES
+    COMPILE_OPTIONS "-include;${CMAKE_CURRENT_SOURCE_DIR}/pflash_pool_shim.h")
 target_include_directories(lucebox_vulkan_core PUBLIC ${S} ${S}/common ${S}/server ${J} ${CMAKE_CURRENT_SOURCE_DIR}/../include ${CMAKE_CURRENT_SOURCE_DIR})
 target_link_libraries(lucebox_vulkan_core PUBLIC ggml ggml-vulkan ggml-base nlohmann_json::nlohmann_json Threads::Threads)
 add_executable(lucebox-vulkan main.cpp)
