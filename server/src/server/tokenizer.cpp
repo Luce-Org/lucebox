@@ -757,7 +757,9 @@ bool Tokenizer::load_from_gguf(const char * model_path) {
     int pre_key = gguf_find_key(gctx, "tokenizer.ggml.pre");
     if (pre_key >= 0) {
         const char * pre = gguf_get_val_str(gctx, pre_key);
-        if (pre && std::strcmp(pre, "qwen35") == 0) {
+        if (pre && std::strcmp(pre, "qwen4") == 0) {
+            pre_type_ = PreTokenizer::QWEN4;
+        } else if (pre && std::strcmp(pre, "qwen35") == 0) {
             pre_type_ = PreTokenizer::QWEN35;
         } else if (pre && (std::strcmp(pre, "deepseek-v3") == 0 ||
                            std::strcmp(pre, "joyai-llm") == 0)) {
@@ -807,9 +809,10 @@ bool Tokenizer::load_from_gguf(const char * model_path) {
 
     std::fprintf(stderr, "[tokenizer] loaded vocab=%d merges=%zu bos=%d eos=%d eot=%d pre=%s sp=%s\n",
                  n_vocab, merge_rank_.size(), bos_id_, eos_id_, eos_chat_id_,
-                 pre_type_ == PreTokenizer::QWEN35      ? "qwen35"
-                 : pre_type_ == PreTokenizer::DEEPSEEK3 ? "deepseek3"
-                                                        : "qwen2",
+                 pre_type_ == PreTokenizer::QWEN4         ? "qwen4"
+                 : pre_type_ == PreTokenizer::QWEN35      ? "qwen35"
+                 : pre_type_ == PreTokenizer::DEEPSEEK3   ? "deepseek3"
+                                                          : "qwen2",
                  is_sentencepiece_ ? "yes" : "no");
     return true;
 }

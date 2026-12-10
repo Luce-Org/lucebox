@@ -1311,6 +1311,7 @@ static std::string build_stall_tool_prefix(const json & tools,
 // template does; its request rules (the reasoning controls) hold either way.
 static std::unique_ptr<ChatCodec> model_chat_codec(const ServerConfig & config) {
     if (!config.chat_codec.empty()) return make_chat_codec(config.chat_codec);
+    if (!config.card_chat_codec.empty()) return make_chat_codec(config.card_chat_codec);
     return make_chat_codec(default_chat_codec_for_arch(config.arch.empty() ? "qwen35" : config.arch));
 }
 
@@ -1669,6 +1670,9 @@ static std::array<uint8_t, 16> compute_disk_cache_salt(const ServerConfig & cfg)
     }
     append_file_identity(buf, cfg.model_path, /*content=*/true);
     append_file_identity(buf, cfg.draft_path, /*content=*/false);
+    if (!cfg.ple_path.empty()) {
+        append_file_identity(buf, cfg.ple_path, /*content=*/true);
+    }
 
     uint8_t digest[20];
     sha1_hash(buf.data(), buf.size(), digest);
@@ -3202,7 +3206,7 @@ void apply_request_reasoning(
     const auto codec = model_chat_codec(config);
 
     auto apply_reasoning_effort = [&](const std::string & effort) {
-        if (effort == "none") {
+        if (effort == "none" || (effort == "off" && codec && codec->off_disables_thinking())) {
             enable_thinking = false;
             normalized_effort.clear();
             effort_set = true;

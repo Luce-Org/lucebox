@@ -342,6 +342,92 @@ bool luce_mmq_twin(ggml_backend_cuda_context & ctx, const mmq_args & args, cudaS
     return true;
 }
 
+static __global__ void mmq_zero_tail_ids_kernel(
+        int32_t * __restrict__ ids_src1,
+        int32_t * __restrict__ ids_dst,
+        const int32_t * __restrict__ expert_bounds,
+        const int n_experts,
+        const int64_t ne_get_rows,
+        const int64_t mmq_x_pad) {
+    const int32_t n_valid = expert_bounds[n_experts];
+    for (int64_t i = n_valid + threadIdx.x; i < ne_get_rows; i += blockDim.x) {
+        ids_src1[i] = 0;
+    }
+    const int64_t dst_end = ne_get_rows + mmq_x_pad;
+    for (int64_t i = n_valid + threadIdx.x; i < dst_end; i += blockDim.x) {
+        ids_dst[i] = 0;
+    }
+}
+
+static __global__ void __launch_bounds__(288, 2) mmq_gather_q8_1_by_ids_kernel(
+        const uint4 * __restrict__ src_u4,
+        uint4 * __restrict__ dst_u4,
+        const int32_t * __restrict__ ids_src1,
+        const int64_t n_unique,
+        const int64_t n_routes,
+        const int n_k_blocks) {
+    static_assert(sizeof(block_q8_1_mmq) == 9 * sizeof(uint4), "block_q8_1_mmq must be 144 bytes");
+    __shared__ int sh_tok[32];
+    const int tid = threadIdx.x;
+    const int64_t r0 = (int64_t) blockIdx.x * 32;
+    if (tid < 32) {
+        const int64_t r = r0 + tid;
+        sh_tok[tid] = (r < n_routes) ? ids_src1[r] : 0;
+    }
+    __syncthreads();
+
+    const int sub_r = tid / 9;
+    const int q_idx = tid - sub_r * 9;
+    const int64_t r = r0 + sub_r;
+    if (r >= n_routes) {
+        return;
+    }
+    const int tok = sh_tok[sub_r];
+    const int kb0 = (int) blockIdx.y * 4;
+    const int kb_end = min(kb0 + 4, n_k_blocks);
+    for (int kb = kb0; kb < kb_end; ++kb) {
+        const uint4 * s = src_u4 + ((int64_t) kb * n_unique + tok) * 9;
+        uint4 * d = dst_u4 + ((int64_t) kb * n_routes + r) * 9;
+        d[q_idx] = s[q_idx];
+    }
+}
+
+static __global__ void mmq_zero_masked_dst_kernel(
+        const int32_t * __restrict__ ids,
+        const int32_t * __restrict__ expert_bounds,
+        float * __restrict__ dst,
+        float * __restrict__ dst_pair,
+        const int n_experts,
+        const int64_t ne01,
+        const int64_t n_expert_used,
+        const int64_t ne12,
+        const int si1,
+        const int64_t s1,
+        const int64_t s2) {
+    const int64_t ne_get_rows = ne12 * n_expert_used;
+    if ((int64_t) expert_bounds[n_experts] == ne_get_rows) {
+        return;
+    }
+    for (int64_t route = blockIdx.x; route < ne_get_rows; route += gridDim.x) {
+        const int64_t tok  = route / n_expert_used;
+        const int64_t slot = route % n_expert_used;
+        const int32_t exp_id = ids[tok * si1 + slot];
+        if (exp_id < 0 || exp_id >= n_experts) {
+            const int64_t off = tok * s2 + slot * s1;
+            float * col0 = dst + off;
+            for (int64_t r = threadIdx.x; r < ne01; r += blockDim.x) {
+                col0[r] = 0.0f;
+            }
+            if (dst_pair) {
+                float * col1 = dst_pair + off;
+                for (int64_t r = threadIdx.x; r < ne01; r += blockDim.x) {
+                    col1[r] = 0.0f;
+                }
+            }
+        }
+    }
+}
+
 }  // namespace
 
 static void ggml_cuda_mul_mat_q_switch_type(ggml_backend_cuda_context & ctx, const mmq_args & args, cudaStream_t stream) {
@@ -350,7 +436,10 @@ static void ggml_cuda_mul_mat_q_switch_type(ggml_backend_cuda_context & ctx, con
         args.type_x == GGML_TYPE_Q3_1_ROCMFP3_MIX;
     GGML_ASSERT(!is_mix_type || (args.mix_codebooks && args.mix_modes));
     ++g_mmq_launch_count;
-    if (lucebox_mmq_big_tile_take(args.type_x, args.ncols_dst)) {
+    const bool skip_routed_big =
+        args.expert_bounds != nullptr &&
+        (args.type_x == GGML_TYPE_Q4_K || args.type_x == GGML_TYPE_Q5_K || args.type_x == GGML_TYPE_Q6_K);
+    if (!skip_routed_big && lucebox_mmq_big_tile_take(args.type_x, args.ncols_dst)) {
         switch (args.type_x) {
             case GGML_TYPE_IQ4_XS: mul_mat_q_case_big_iq4_xs(ctx, &args, stream); return;
             case GGML_TYPE_Q4_K:   mul_mat_q_case_big_q4_k  (ctx, &args, stream); return;
@@ -684,21 +773,20 @@ static void ggml_cuda_mul_mat_q_impl(
     ggml_cuda_pool_alloc<int32_t> ids_dst(ctx.pool(), ne_get_rows + mmq_x_pad);
     ggml_cuda_pool_alloc<int32_t> expert_bounds(ctx.pool(), ne02 + 1);
 
+    const int si1 = ids->nb[1] / ggml_element_size(ids);
     {
         // The sorter compacts negative (masked) owner routes out of the expert
-        // ranges. Quantization still visits these fixed-capacity arrays, so
-        // make the unused tail point at token zero instead of stale pool data.
-        CUDA_CHECK(cudaMemsetAsync(ids_src1.get(), 0,
-                                   ne_get_rows * sizeof(int32_t), stream));
-        CUDA_CHECK(cudaMemsetAsync(ids_dst.get(), 0,
-                                   (ne_get_rows + mmq_x_pad) * sizeof(int32_t),
-                                   stream));
+        // ranges. Only the unused tail past expert_bounds[ne02] (plus mmq_x_pad
+        // on ids_dst) needs zeroing, avoiding two full-buffer memsets.
         GGML_ASSERT(ids->nb[0] == ggml_element_size(ids));
-        const int si1  = ids->nb[1] / ggml_element_size(ids);
         const int sis1 = nb12 / nb11;
 
         ggml_cuda_launch_mm_ids_helper((const int32_t *) ids->data, ids_src1.get(), ids_dst.get(), expert_bounds.get(),
-            ne02, ne12, n_expert_used, ne11, si1, sis1, stream);
+            ne02, ne12, n_expert_used, ne11, si1, sis1, stream, (int) mmq_x_pad);
+        if (ne02 > 1024) {
+            mmq_zero_tail_ids_kernel<<<1, 256, 0, stream>>>(
+                ids_src1.get(), ids_dst.get(), expert_bounds.get(), ne02, ne_get_rows, mmq_x_pad);
+        }
         CUDA_CHECK(cudaGetLastError());
     }
 
@@ -722,6 +810,20 @@ static void ggml_cuda_mul_mat_q_impl(
         if (use_native_mxfp4) {
             quantize_mmq_mxfp4_cuda(src1_d, ids_src1.get(), src1_q8_1.get(), src0->type, ne10, s11, s12, s13,
                                     ne10_padded, ne11_flat, ne12_flat, ne13_flat, stream);
+        } else if (ne11 == 1 && ne13 == 1 && nb12 == nb11 && ne02 <= 1024 && ne_get_rows >= 2 * ne12 && ne12 >= 32) {
+            const int n_k_blocks = (int) (ne10_padded / (4 * QK8_1));
+            const size_t nbytes_unique = (size_t) ne12 * n_k_blocks * sizeof(block_q8_1_mmq);
+            ggml_cuda_pool_alloc<char> src1_q8_unique(ctx.pool(), nbytes_unique);
+            quantize_mmq_q8_1_cuda(src1_d, nullptr, src1_q8_unique.get(), src0->type, ne10, s11, s12, s13,
+                                   ne10_padded, ne12, 1, 1, stream);
+            const dim3 gather_grid((unsigned) ((ne_get_rows + 31) / 32), (unsigned) ((n_k_blocks + 3) / 4), 1);
+            mmq_gather_q8_1_by_ids_kernel<<<gather_grid, 288, 0, stream>>>(
+                reinterpret_cast<const uint4 *>(src1_q8_unique.get()),
+                reinterpret_cast<uint4 *>(src1_q8_1.get()),
+                ids_src1.get(),
+                ne12,
+                ne_get_rows,
+                n_k_blocks);
         } else {
             quantize_mmq_q8_1_cuda(src1_d, ids_src1.get(), src1_q8_1.get(), src0->type, ne10, s11, s12, s13,
                                    ne10_padded, ne11_flat, ne12_flat, ne13_flat, stream);
@@ -744,16 +846,30 @@ static void ggml_cuda_mul_mat_q_impl(
         ne03, ne13, s03, s13, s3,
         use_stream_k, ncols_max};
 
-    // Negative expert IDs represent masked owner routes. The compact MMID
-    // kernels intentionally do not write those destination columns, so clear
-    // the output before dispatch to make their contribution exactly zero.
-    CUDA_CHECK(cudaMemsetAsync(dst_d, 0, ggml_nbytes(dst), stream));
+    // Negative expert IDs represent masked owner routes. When all routes are
+    // valid (expert_bounds[ne02] == ne_get_rows), mul_mat_q overwrites every
+    // element of dst (and dst_pair), so only masked route columns need zeroing.
+    const bool fast_dst_zero = (s1 == ne01 && s2 == ne1 * s1) &&
+        (!dst_pair || (dst_pair->nb[1] == dst->nb[1] && dst_pair->nb[2] == dst->nb[2]));
+    if (fast_dst_zero) {
+        const int zero_blocks = (int) std::min<int64_t>(ne_get_rows, 64);
+        if (zero_blocks > 0) {
+            mmq_zero_masked_dst_kernel<<<zero_blocks, 256, 0, stream>>>(
+                (const int32_t *) ids->data, expert_bounds.get(),
+                dst_d, src0_pair ? (float *) dst_pair->data : nullptr,
+                ne02, ne01, n_expert_used, ne12, si1, s1, s2);
+        }
+    } else {
+        CUDA_CHECK(cudaMemsetAsync(dst_d, 0, ggml_nbytes(dst), stream));
+    }
     ggml_cuda_mul_mat_q_switch_type(ctx, args, stream);
     if (src0_pair) {
         mmq_args pair_args = args;
         pair_args.x = (const char *) src0_pair->data;
         pair_args.dst = (float *) dst_pair->data;
-        CUDA_CHECK(cudaMemsetAsync(pair_args.dst, 0, ggml_nbytes(dst_pair), stream));
+        if (!fast_dst_zero) {
+            CUDA_CHECK(cudaMemsetAsync(pair_args.dst, 0, ggml_nbytes(dst_pair), stream));
+        }
         if (src0_pair->type == GGML_TYPE_Q2_1_ROCMFP2_MIX) {
             const void * pair_codebooks = nullptr;
             const uint8_t * pair_modes = nullptr;
