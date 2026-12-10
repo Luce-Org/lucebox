@@ -413,12 +413,12 @@ public:
             for (int l = 0; l < L; l++) {
                 ggml_tensor * qv = ggml_view_4d(ctx, q_all, D, G, HK, m, q_all->nb[1], G * q_all->nb[1], q_all->nb[3],
                                                 (size_t)l * q_all->nb[2] + (size_t)n0 * q_all->nb[3]);
-                ggml_tensor * qr = ggml_reshape_3d(ctx, ggml_cont(ctx, ggml_permute(ctx, qv, 0, 1, 3, 2)), D, G * m, HK);
+                ggml_tensor * qr = ggml_reshape_3d(ctx, ggml_cont(ctx, ggml_permute(ctx, qv, 0, 1, 3, 2)), D, (int64_t)G * m, HK);
                 ggml_tensor * lg = ggml_mul_mat(ctx, pool_k[(size_t)l], qr);                       // [NB*ct, G*m, HK]
                 if (A) lg = ggml_concat(ctx, lg, ggml_mul_mat(ctx, ak_[(size_t)l], qr), 0);        // [T, G*m, HK]
                 lg = ggml_add(ctx, lg, b_t);
                 ggml_tensor * sm = ggml_soft_max_ext(ctx, lg, nullptr, 1.0f / std::sqrt((float)D), 0.0f);
-                ggml_tensor * mm = ggml_sum_rows(ctx, ggml_reshape_4d(ctx, sm, ct, NBT, G * m, HK));   // [1, NBT, G*m, HK]
+                ggml_tensor * mm = ggml_sum_rows(ctx, ggml_reshape_4d(ctx, sm, ct, NBT, (int64_t)G * m, HK));   // [1, NBT, G*m, HK]
                 ggml_tensor * mp = ggml_permute(ctx, ggml_reshape_4d(ctx, mm, NBT, G, m, HK), 2, 0, 3, 1);   // [G, HK, NBT, m]
                 ggml_tensor * dst = ggml_view_4d(ctx, o_t, G, HK, NBT, m, G * sizeof(float), o_t->nb[1], o_t->nb[2], (size_t)l * HQ * sizeof(float));
                 ggml_build_forward_expand(gf, ggml_cpy(ctx, mp, dst));

@@ -2026,7 +2026,7 @@ static int build_pipelined_layers(Qwen4ExpLayerBuilder & lb, int64_t pos0, int64
             ggml_set_input(st.mask);
         }
         if (lb.has_ple) {
-            st.ple_in = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, w.ple_head_dim * w.ple_n_heads, st.T);
+            st.ple_in = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, (int64_t) w.ple_head_dim * w.ple_n_heads, st.T);
             ggml_set_input(st.ple_in);
         }
         st.res_hc = repeat_dim1(ctx, ggml_reshape_3d(ctx, st.inp_emb, w.n_embd, 1, st.T), w.n_hc);
@@ -4092,7 +4092,7 @@ static bool build_batched_decode_nodes(ggml_context * ctx, const Qwen4ExpWeights
     ggml_set_input(ws.inp_emb);
     ws.ple_in = nullptr;
     if (has_ple) {
-        ws.ple_in = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, w.ple_head_dim * w.ple_n_heads, T);
+        ws.ple_in = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, (int64_t) w.ple_head_dim * w.ple_n_heads, T);
         ggml_set_input(ws.ple_in);
     }
     ws.masks.clear();
