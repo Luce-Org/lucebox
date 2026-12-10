@@ -607,6 +607,9 @@ struct ParsedRequest {
     // (tool_checks::with_note). The client never sends that conversation
     // back, so the pass keeps no checkpoint and no generated turn of it.
     bool                      tool_checks_note = false;
+    // Overflow context pruning (context_prune.h) rewrote prompt_tokens relative
+    // to req.messages; agent-turn replay must not re-render raw req.messages.
+    bool                      context_pruned = false;
     // A tool-checks pass waits in its request's place among the waiting,
     // held from the --queue-limit gate (EngineLoad). Null otherwise.
     EngineLoad::Place *       tool_checks_place = nullptr;

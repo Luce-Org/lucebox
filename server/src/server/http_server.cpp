@@ -18,6 +18,7 @@
 
 #include "http_server.h"
 #include "api_adapters.h"
+#include "context_prune.h"
 #include "image_input.h"
 #include "engine/luce_engine.h"
 #include "admission.h"
@@ -3517,7 +3518,7 @@ bool HttpServer::validate_request_context(
     req.routed = routed;
     const int prompt_tokens = (int) req.prompt_tokens.size();
     const bool pflash_will_run =
-        !req.images && config_.pflash &&
+        !req.images && !req.context_pruned && config_.pflash &&
         drafter_tokenizer_ != nullptr &&
         prompt_tokens >= config_.pflash_threshold;
     if (trims_reply(routed, req.max_output_from_client, pflash_will_run)) {
@@ -3740,6 +3741,57 @@ bool HttpServer::handle_model_request(SocketHandle fd, ParsedRequest & req,
         }
 
         if (!render_and_tokenize_request(fd, render_messages, req)) return true;
+
+        // Overflow-only context pruning (server/context_prune.h): normal turns
+        // stay untouched (preserving interleaved thinking and prefix cache hits).
+        // When a multi-turn tool/thinking history would starve the reply or hit
+        // ContextWindowExceededError, strip stale assistant thinking (prefix-
+        // invariant across all subsequent turns) and, if still over budget,
+        // middle-truncate oversized tool outputs at coarse monotonic epochs.
+        if (!count_tokens_only && !admission && encoded_images.empty() && config_.max_ctx > 0) {
+            const int raw_tokens = (int) req.prompt_tokens.size();
+            // PFlash only accepts prompts <= max_ctx (admission.h:95); prompts
+            // above max_ctx cannot be compressed and must fall through to prune.
+            const bool pflash_will_run =
+                config_.pflash && drafter_tokenizer_ != nullptr &&
+                raw_tokens >= config_.pflash_threshold &&
+                raw_tokens <= config_.max_ctx;
+            const int reply_floor = std::min(
+                std::max(config_.hard_limit_reply_budget, 1024),
+                std::max(1, config_.max_ctx / 8));
+            const int min_reply = trims_reply(/*routed=*/false, req.max_output_from_client, pflash_will_run)
+                ? std::min(req.max_output, reply_floor)
+                : req.max_output;
+            const int max_prompt = config_.max_ctx - std::max(0, min_reply);
+            if (!pflash_will_run && max_prompt > 0 && raw_tokens > max_prompt) {
+                std::vector<ChatMessage> pruned_msgs = render_messages;
+                std::string best_rendered;
+                std::vector<int32_t> best_tokens;
+                decltype(req.prompt_context) best_ctx;
+                const ContextPruneStats stats = prune_messages_to_fit(
+                    pruned_msgs, raw_tokens, max_prompt,
+                    [&](const std::vector<ChatMessage> & cand) -> int {
+                        std::string err;
+                        if (!render_messages_to_tokens(cand, req, /*add_generation_prompt=*/true,
+                                                       best_rendered, best_tokens, err, &best_ctx)) {
+                            return -1;
+                        }
+                        return (int) best_tokens.size();
+                    });
+                if (stats.pruned) {
+                    req.rendered_prompt = std::move(best_rendered);
+                    req.prompt_tokens = std::move(best_tokens);
+                    req.prompt_context = std::move(best_ctx);
+                    req.started_in_thinking = prompt_ends_in_open_think(req.rendered_prompt);
+                    req.context_pruned = true;
+                    std::fprintf(stderr,
+                        "[server] context-prune %s: %d -> %d tokens (max_prompt=%d, "
+                        "thinking_stripped=%d, tools_truncated=%d, cut=%d)\n",
+                        req.response_id.c_str(), stats.raw_tokens, stats.pruned_tokens,
+                        max_prompt, stats.thinking_stripped, stats.tools_truncated, stats.cut);
+                }
+            }
+        }
 
         std::string image_error;
         const ImagePrepareStatus image_status = backend_.prepare_images(
@@ -6331,7 +6383,8 @@ HttpServer::PreparedPrompt HttpServer::prepare_prompt(
     }
 
     if (config_.pflash &&
-        drafter_tokenizer_ != nullptr) {
+        drafter_tokenizer_ != nullptr &&
+        !req.context_pruned) {
         const int prompt_tokens = (int) req.prompt_tokens.size();
         const bool should_compress =
             prompt_tokens >= config_.pflash_threshold;
@@ -6444,14 +6497,16 @@ bool HttpServer::forward_upstream(
     const std::string & upstream_model = config_.pflash_upstream_model.empty()
         ? req.model : config_.pflash_upstream_model;
 
-    if (prepared.compressed) {
-        // The compressed prompt keeps the template's generation prompt (the
-        // assistant header, in the model's own format): send it as it is.
-        const std::string compressed_text = tokenizer_.decode(prepared.tokens);
+    if (prepared.compressed || req.context_pruned) {
+        // The compressed or context-pruned prompt keeps the template's generation
+        // prompt (the assistant header, in the model's own format): send it as it is.
+        const std::string prompt_text = prepared.compressed
+            ? tokenizer_.decode(prepared.tokens)
+            : req.rendered_prompt;
 
         json body;
         body["model"] = upstream_model;
-        body["prompt"] = compressed_text;
+        body["prompt"] = prompt_text;
         body["stream"] = req.stream;
         const int effective_max_output =
             prepared.max_output > 0 ? prepared.max_output : req.max_output;
@@ -7046,8 +7101,9 @@ void HttpServer::remember_agent_turn(
         // The next request's turn is the generated one, from turn memory.
         if (!codec_turn_read) return;
         // A tool-checks note pass renders a conversation the client never
-        // sends back: its turn is not checkpointed.
-        if (!replay_cache || req.images || req.tool_checks_note) return;
+        // sends back; a context-pruned request rewrote prompt_tokens relative
+        // to raw req.messages. Skip agent-turn replay for both.
+        if (!replay_cache || req.images || req.tool_checks_note || req.context_pruned) return;
         if (prefix_cache_.disabled()) return;
         // Cache only stateless-equivalent prompts. Compression and token rewrites
         // need a separate replay contract.
@@ -7065,8 +7121,9 @@ void HttpServer::remember_agent_turn(
         if (messages.empty()) return;
 
         // A tool-checks note pass renders a conversation the client never sends
-        // back: its calls' text is remembered above, its turn is not checkpointed.
-        if (!replay_cache || req.images || req.tool_checks_note) return;
+        // back (its calls' text is remembered above); a context-pruned request
+        // rewrote prompt_tokens relative to raw req.messages. Skip replay.
+        if (!replay_cache || req.images || req.tool_checks_note || req.context_pruned) return;
         if (prefix_cache_.disabled()) return;
         // Cache only stateless-equivalent prompts. Compression and token rewrites
         // need a separate replay contract.
@@ -7119,6 +7176,10 @@ void HttpServer::remember_agent_turn(
     }
 
     const int canonical_end = (int) canonical_tokens.size();
+    // Never start a replay that cannot fit in max_ctx: checkpoints_.prefill
+    // restores source_slot before failing ContextOverflow, which would wipe
+    // the live KVFlash pager backing the checkpoint just saved for this turn.
+    if (config_.max_ctx > 0 && canonical_end > config_.max_ctx) return;
     // The replay saves at the end of its prefill, which every backend can do
     // whatever its snapshot granularity.
     auto reservation = prefix_cache_.reserve_inline_snap(
