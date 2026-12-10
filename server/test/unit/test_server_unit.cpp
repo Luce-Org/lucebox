@@ -6724,6 +6724,19 @@ TEST_CASE(ServerUnitFixture, test_parse_request_sampler_tells_no_seed_from_seed_
         {{"temperature", 1.0f}, {"seed", max_seed}}, defaults)) == max_seed);
 }
 
+TEST_CASE(ServerUnitFixture, test_parse_request_sampler_rejects_wrong_non_null_types) {
+    for (const char * field : {"temperature", "top_p", "frequency_penalty",
+                              "presence_penalty", "seed"}) {
+        bool threw = false;
+        try {
+            parse_request_sampler({{field, "invalid"}}, SamplingDefaults{});
+        } catch (const json::type_error &) {
+            threw = true;
+        }
+        TEST_ASSERT(threw);
+    }
+}
+
 // ═══════════════════════════════════════════════════════════════════════
 // sampling_no_thinking: per-card sampler defaults for requests whose final
 // thinking state resolves to OFF (e.g. Qwen3.8-Flash-Next's instruct-mode
@@ -6829,6 +6842,34 @@ TEST_CASE(ServerUnitFixture, test_sampler_defaults_no_thinking_applied_when_thin
     TEST_ASSERT(sampler.top_k == 20);
     TEST_ASSERT(std::fabs(sampler.pres_pen - 1.5f) < 0.001f);
     TEST_ASSERT(std::fabs(sampler.rep_pen - 1.0f) < 0.001f);
+}
+
+TEST_CASE(ServerUnitFixture, test_null_sampler_fields_use_thinking_mode_defaults) {
+    const ServerConfig config = qwen4exp_dual_sampling_config();
+    const json body = {
+        {"temperature", nullptr},
+        {"top_p", nullptr},
+        {"frequency_penalty", nullptr},
+        {"presence_penalty", nullptr},
+        {"seed", nullptr},
+    };
+
+    const SamplerCfg on_sampler = resolve_request_sampler(body, config);
+    TEST_ASSERT(on_sampler.temp == config.sampler_defaults.temperature);
+    TEST_ASSERT(on_sampler.top_p == config.sampler_defaults.top_p);
+    TEST_ASSERT(on_sampler.pres_pen == config.sampler_defaults.presence_penalty);
+    TEST_ASSERT(on_sampler.freq_pen == 0.0f);
+    TEST_ASSERT(!on_sampler.has_seed);
+
+    json thinking_off = body;
+    thinking_off["chat_template_kwargs"] = {{"enable_thinking", false}};
+    thinking_off["seed"] = 0;
+    const SamplerCfg off_sampler = resolve_request_sampler(thinking_off, config);
+    TEST_ASSERT(off_sampler.temp == config.sampler_defaults_no_thinking.temperature);
+    TEST_ASSERT(off_sampler.top_p == config.sampler_defaults_no_thinking.top_p);
+    TEST_ASSERT(off_sampler.pres_pen == config.sampler_defaults_no_thinking.presence_penalty);
+    TEST_ASSERT(off_sampler.freq_pen == 0.0f);
+    TEST_ASSERT(off_sampler.has_seed && off_sampler.seed == 0);
 }
 
 TEST_CASE(ServerUnitFixture, test_sampler_explicit_fields_win_in_both_thinking_modes) {
