@@ -16,18 +16,23 @@ add_library(lucebox_vulkan_core STATIC
  ${S}/common/pflash_drafter_ipc.cpp ${S}/common/backend_ipc.cpp
  ${S}/server/http_server.cpp ${S}/server/api_adapters.cpp ${S}/server/image_input.cpp
  ${S}/server/scheduler.cpp ${S}/server/tokenizer.cpp
+ ${S}/server/residency.cpp ${S}/server/swap_group.cpp
  ${S}/server/chat_template.cpp ${S}/server/chat_codec.cpp ${S}/server/tool_parser.cpp
  ${S}/server/tool_hint.cpp ${S}/server/tool_checks.cpp
  ${S}/server/tool_memory.cpp ${S}/server/response_error.cpp
- ${S}/server/sse_emitter.cpp ${S}/server/prefix_cache.cpp ${S}/server/pin_friendly_prompt.cpp
- ${S}/server/disk_prefix_cache.cpp ${S}/server/freeze_history.cpp
+ ${S}/server/sse_emitter.cpp ${S}/server/pin_friendly_prompt.cpp
+ ${S}/server/kv/chat_boundaries.cpp ${S}/server/kv/checkpoint_store.cpp ${S}/server/kv/cuts.cpp
+ ${S}/server/kv/kv_cache.cpp ${S}/server/kv/shared_prefixes.cpp ${S}/server/kv/prefix_pins.cpp
+ ${S}/server/kv/prefix_hash.cpp ${S}/server/kv/prefix_cache.cpp
+ ${S}/server/kv/disk_prefix_cache.cpp ${S}/server/kv/disk_store.cpp
  ${S}/server/prompt_normalize.cpp ${S}/server/model_card.cpp
  ${S}/server/json_schema_grammar.cpp ${S}/server/pflash_unified.cpp
- ${S}/pflash/anchor_scan.cpp ${S}/pflash/pflash_selection.cpp ${S}/pflash/pflash_fold.cpp
- ${S}/pflash/pflash_request_probe.cpp ${S}/pflash/pflash_request_stage2.cpp
+ ${S}/pflash/pflash_selection.cpp
+ ${S}/pflash/pflash_request_probe.cpp
  ${S}/pflash/pflash_query_candidates.cpp ${S}/pflash/pflash_scoring_resume.cpp
- ${S}/pflash/pflash_session_offload.cpp ${S}/pflash/pflash_ident_query.cpp
+ ${S}/pflash/pflash_session_offload.cpp
  ${S}/pflash/pflash_drafter.cpp ${S}/pflash/pflash_compress.cpp
+ ${S}/pflash/pflash_seg_kcos.cpp ${S}/pflash/pflash_seg_reranker.cpp ${S}/pflash/pflash_window.cpp
  ${S}/pflash/qwen35_drafter.cpp ${S}/pflash/qwen35_loader.cpp
  ${S}/pflash/kvflash_drafter_scorer.cpp
  ${J}/jinja/lexer.cpp ${J}/jinja/parser.cpp ${J}/jinja/runtime.cpp
