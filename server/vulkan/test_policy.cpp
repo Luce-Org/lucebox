@@ -25,6 +25,13 @@ static void sampler_cases() {
     request_case("explicit greedy defaults", {{"temperature",0},{"presence_penalty",0},{"frequency_penalty",0},{"stream",false},{"n",1},{"max_tokens",96}}, false);
 }
 static void optional_cases() {
+    for (const json & body : {
+        json{{"grammar","root ::= \"x\""}},
+        json{{"extra_body",{{"grammar","root ::= \"x\""}}}},
+        json{{"output_format",{{"type","json_object"}}}},
+        json{{"text",{{"format",{{"type","json_object"}}}}}}
+    }) request_case("reject upstream constraint alias "+body.dump(),body,true);
+    request_case("null grammar is absent", {{"grammar",nullptr},{"extra_body",{{"grammar",nullptr}}}}, false);
     request_case("empty tools", {{"tools",json::array()}}, false);
     request_case("disabled logprobs", {{"logprobs",false}}, false);
     request_case("null response format", {{"response_format",nullptr}}, false);

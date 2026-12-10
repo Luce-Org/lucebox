@@ -31,7 +31,7 @@ add_library(lucebox_vulkan_core STATIC
  ${S}/pflash/pflash_request_probe.cpp
  ${S}/pflash/pflash_query_candidates.cpp ${S}/pflash/pflash_scoring_resume.cpp
  ${S}/pflash/pflash_session_offload.cpp
- ${S}/pflash/pflash_drafter.cpp ${S}/pflash/pflash_compress.cpp
+ ${S}/pflash/pflash_compress.cpp
  ${S}/pflash/pflash_seg_kcos.cpp ${S}/pflash/pflash_seg_reranker.cpp ${S}/pflash/pflash_window.cpp
  pflash_drafter_unavailable.cpp
  ${S}/pflash/kvflash_drafter_scorer.cpp
@@ -41,11 +41,24 @@ add_library(lucebox_vulkan_core STATIC
 set_source_files_properties(${S}/pflash/pflash_window.cpp PROPERTIES
     COMPILE_OPTIONS "-include;${CMAKE_CURRENT_SOURCE_DIR}/pflash_pool_shim.h")
 target_include_directories(lucebox_vulkan_core PUBLIC ${S} ${S}/common ${S}/server ${J} ${CMAKE_CURRENT_SOURCE_DIR}/../include ${CMAKE_CURRENT_SOURCE_DIR})
+target_compile_definitions(lucebox_vulkan_core PRIVATE LUCE_VULKAN_ISOLATED=1)
 target_link_libraries(lucebox_vulkan_core PUBLIC ggml ggml-vulkan ggml-base nlohmann_json::nlohmann_json Threads::Threads)
 add_executable(lucebox-vulkan main.cpp)
 target_link_libraries(lucebox-vulkan PRIVATE lucebox_vulkan_core)
 enable_testing()
 include(cpu_tests.cmake)
+add_executable(test-vulkan-pflash-unavailable test_pflash_unavailable.cpp)
+target_link_libraries(test-vulkan-pflash-unavailable PRIVATE lucebox_vulkan_core)
+target_link_options(test-vulkan-pflash-unavailable PRIVATE -Wl,--wrap=ggml_backend_dev_count)
+file(MAKE_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR}/fixtures)
+add_test(NAME vulkan_pflash_unavailable COMMAND test-vulkan-pflash-unavailable ${CMAKE_CURRENT_BINARY_DIR}/fixtures)
+add_executable(test-vulkan-server-integration test_server_integration.cpp)
+target_link_libraries(test-vulkan-server-integration PRIVATE lucebox_vulkan_core)
+add_test(NAME vulkan_server_integration COMMAND test-vulkan-server-integration ${CMAKE_CURRENT_BINARY_DIR}/fixtures)
+find_package(Python3 COMPONENTS Interpreter REQUIRED)
+add_test(NAME vulkan_shim_isolation COMMAND ${Python3_EXECUTABLE}
+    ${CMAKE_CURRENT_SOURCE_DIR}/test_shim_isolation.py ${CMAKE_CXX_COMPILER}
+    ${luce_vulkan_ggml_SOURCE_DIR}/ggml/include ${CMAKE_CURRENT_BINARY_DIR})
 # Explicitly opt in on a monitored Vulkan host; CPU-only CTest stays GPU-free.
 add_executable(test-vulkan-kquants test_kquants.cpp)
 target_link_libraries(test-vulkan-kquants PRIVATE ggml ggml-vulkan ggml-base)

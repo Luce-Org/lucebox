@@ -1,6 +1,7 @@
 #pragma once
 #include <nlohmann/json.hpp>
 #include <string>
+#include <utility>
 
 namespace luce::common {
 // This is a runtime capability limit, not a property of the LFM architecture.
@@ -22,7 +23,16 @@ inline bool unsupported_lfm_vulkan_request(const std::string & runtime_backend,
     // values (including malformed types), rather than silently ignoring them.
     if (body.contains("tools") && (!body["tools"].is_array() || !body["tools"].empty())) return true;
     if (body.contains("logprobs") && (!body["logprobs"].is_boolean() || body["logprobs"].get<bool>())) return true;
-    if (body.contains("response_format") && !body["response_format"].is_null()) return true;
+    // Current server callers also accept grammar and output-format aliases.
+    // Keep all constraint entry points inside the same LFM-only envelope.
+    for (const char * key : {"response_format", "output_format", "grammar"}) {
+        if (body.contains(key) && !body[key].is_null()) return true;
+    }
+    for (const auto & alias : {std::pair{"extra_body", "grammar"}, std::pair{"text", "format"}}) {
+        const auto nested = body.find(alias.first);
+        if (nested != body.end() && nested->is_object() && nested->contains(alias.second) &&
+            !(*nested)[alias.second].is_null()) return true;
+    }
     for (const char * key : {"tool_choice", "functions", "function_call", "top_logprobs", "logit_bias", "repetition_penalty", "repeat_penalty", "rep_pen"}) {
         if (body.contains(key)) return true;
     }

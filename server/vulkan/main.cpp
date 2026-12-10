@@ -1,6 +1,6 @@
 #include "lfm2_backend.h"
 #include "qwen2_backend.h"
-#include "startup_policy.h"
+#include "server_config.h"
 #include "gguf.h"
 #include "engine/luce_engine.h"
 #include "server/http_server.h"
@@ -48,19 +48,7 @@ int main(int argc, char ** argv) {
         auto backend = lfm ? make_lfm2_vulkan(argv[1], ctx, chunk, flash)
                            : make_qwen2_vulkan(argv[1], ctx, chunk, flash);
         luce::engine::LuceEngine engine(std::move(backend));
-        ServerConfig cfg;
-        cfg.host = "127.0.0.1"; cfg.port = port;
-        cfg.model_name = lfm ? "lfm2.5-8b-a1b-vulkan" : "qwen2.5-vulkan";
-        cfg.model_path = argv[1]; cfg.arch = arch;
-        cfg.runtime_backend = lfm ? "native_lfm2_vulkan" : "native_qwen2_vulkan";
-        cfg.target_device = "vulkan:0"; cfg.kv_cache_k = "f16"; cfg.kv_cache_v = "f16";
-        cfg.max_ctx = ctx; cfg.chunk = chunk;
-        cfg.prefix_cache_cap = 0; cfg.prefill_cache_cap = 0; cfg.shared_prefix = SharedPrefixMode::off;
-        cfg.decode_kv_offload_bytes = 0; cfg.default_max_tokens = 1024;
-        cfg.max_tokens = 1024; cfg.hard_limit_reply_budget = 0;
-        cfg.sampler_defaults.temperature = 0;
-        cfg.chat_template_src = chat_template.source;
-        cfg.chat_template_path = chat_template.path;
+        const auto cfg = vulkan_server_config(argv[1], arch, port, ctx, chunk, chat_template);
         HttpServer http(engine, tokenizer, cfg);
         // Qwen/LFM use the GGUF Jinja template (cfg.chat_template_src) or a
         // chat codec; ChatFormat::QWEN3 was removed upstream (codec-only archs).
