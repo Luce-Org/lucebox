@@ -2145,6 +2145,89 @@ static std::string concat(const std::vector<std::string> & chunks) {
     return out;
 }
 
+TEST_CASE(ServerUnitFixture, test_openai_stream_include_usage) {
+    struct Case {
+        json request;
+        bool final_usage;
+        bool null_usage_on_deltas;
+    };
+    const Case cases[] = {
+        {json::object(), true, false},
+        {{{"stream_options", nullptr}}, true, false},
+        {{{"stream_options", {{"include_usage", false}}}}, false, false},
+        {{{"stream_options", {{"include_usage", true}}}}, true, true},
+    };
+    const json response = {
+        {"id", "test_id_001"}, {"created", 1}, {"model", "test-model"},
+        {"choices", json::array({{
+            {"message", {{"role", "assistant"}, {"content", "hello"}}},
+            {"finish_reason", "stop"},
+        }})},
+        {"usage", {{"prompt_tokens", 10}, {"completion_tokens", 1}, {"total_tokens", 11}}},
+    };
+
+    for (const auto & c : cases) {
+        const auto include_usage = openai_stream_include_usage(c.request);
+        auto emitter = make_emitter(ApiFormat::OPENAI_CHAT);
+        emitter.set_openai_stream_usage(include_usage);
+        const std::string start = concat(emitter.emit_start());
+        const std::string tokens = concat(emitter.emit_token("hello"));
+        const std::string generated = start + tokens + concat(emitter.emit_finish(1));
+        const std::string replayed = tool_checks::as_sse(response, include_usage);
+
+        for (const auto & wire : {generated, replayed}) {
+            size_t pos = 0;
+            int usage_count = 0;
+            std::string text;
+            std::string finish_reason;
+            while (wire.compare(pos, 6, "data: ") == 0) {
+                const size_t end = wire.find("\n\n", pos);
+                TEST_ASSERT(end != std::string::npos);
+                const auto payload = wire.substr(pos + 6, end - pos - 6);
+                if (payload == "[DONE]") break;
+                const auto chunk = json::parse(payload);
+                if (chunk.at("choices").empty()) {
+                    ++usage_count;
+                    TEST_ASSERT(chunk.at("usage").at("total_tokens") == 11);
+                } else {
+                    TEST_ASSERT(chunk.contains("usage") == c.null_usage_on_deltas);
+                    if (c.null_usage_on_deltas) TEST_ASSERT(chunk.at("usage").is_null());
+                    const auto & choice = chunk.at("choices").at(0);
+                    text += choice.at("delta").value("content", "");
+                    if (choice.at("finish_reason").is_string()) {
+                        finish_reason = choice.at("finish_reason").get<std::string>();
+                    }
+                }
+                pos = end + 2;
+            }
+            TEST_ASSERT(wire.substr(pos) == "data: [DONE]\n\n");
+            TEST_ASSERT(text == "hello");
+            TEST_ASSERT(finish_reason == "stop");
+            TEST_ASSERT(usage_count == (c.final_usage ? 1 : 0));
+        }
+    }
+}
+
+TEST_CASE(ServerUnitFixture, test_openai_include_usage_does_not_affect_other_formats) {
+    for (const auto format : {ApiFormat::ANTHROPIC, ApiFormat::RESPONSES}) {
+        auto emitter = make_emitter(format);
+        emitter.set_openai_stream_usage(false);
+        emitter.emit_start();
+        emitter.emit_token("hello");
+        TEST_ASSERT(concat(emitter.emit_finish(1)).find("\"usage\"") != std::string::npos);
+    }
+}
+
+TEST_CASE(ServerUnitFixture, test_openai_include_usage_false_with_zero_output) {
+    auto emitter = make_emitter(ApiFormat::OPENAI_CHAT);
+    emitter.set_openai_stream_usage(false);
+    emitter.emit_start();
+    const auto chunks = emitter.emit_finish(0, nullptr, 0);
+    TEST_ASSERT(chunks.size() == 2);
+    TEST_ASSERT(chunks.front().find("\"finish_reason\":\"length\"") != std::string::npos);
+    TEST_ASSERT(chunks.back() == "data: [DONE]\n\n");
+}
+
 // ═══════════════════════════════════════════════════════════════════════
 // UTF-8 utility tests
 // ═══════════════════════════════════════════════════════════════════════
