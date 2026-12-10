@@ -55,7 +55,7 @@ int main(int argc, char ** argv) {
         cfg.runtime_backend = lfm ? "native_lfm2_vulkan" : "native_qwen2_vulkan";
         cfg.target_device = "vulkan:0"; cfg.kv_cache_k = "f16"; cfg.kv_cache_v = "f16";
         cfg.max_ctx = ctx; cfg.chunk = chunk;
-        cfg.prefix_cache_cap = 0; cfg.prefill_cache_cap = 0; cfg.ppp_enabled = false;
+        cfg.prefix_cache_cap = 0; cfg.prefill_cache_cap = 0; cfg.shared_prefix = SharedPrefixMode::off;
         cfg.decode_kv_offload_bytes = 0; cfg.default_max_tokens = 1024;
         cfg.max_tokens = 1024; cfg.hard_limit_reply_budget = 0;
         cfg.sampler_defaults.temperature = 0;
