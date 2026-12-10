@@ -3,6 +3,7 @@
 #include "qwen4exp_graph.h"
 #include "qwen4exp_recall.h"
 
+#include "common/concurrency/moe_batch_policy.h"
 #include "common/moe_hybrid_routing_stats.h"
 #include "common/peer_access.h"
 #include "common/sampler.h"
@@ -224,7 +225,7 @@ int qwen4exp_select_chunk(ggml_backend_t backend, const Qwen4ExpWeights & w,
     for (const ggml_tensor * t : cache.spec_conv) rollback += ggml_nbytes(t);
     const size_t mtp_state = draft_kv + rollback;
     const bool mtp = qwen4exp_verify_supported(cache);
-    const bool slot_mtp = mtp && slots <= 4;
+    const bool slot_mtp = mtp && MoeSpecBufferPolicy::slot_keeps_mtp(1, slots);
     const int verify_rows = std::min(kQwen4ExpBatchedVerifyRows, cache.mtp_draft + 1);
     const size_t slot_state = (state > mtp_state ? state - mtp_state : 0) +
         (slot_mtp ? draft_kv + rollback / (size_t) (cache.mtp_draft + 1) * (size_t) verify_rows : 0);
@@ -918,12 +919,17 @@ bool Qwen4ExpBackend::create_seq_caches() {
     seq_caches_.resize((size_t)cfg_.max_concurrency - 1);
     int state_slot = 1;
     for (Qwen4ExpCache & cache : seq_caches_) {
+        const int slot = state_slot++;
         // With MTP, each slot drafts and verifies up to 4 slots; above 4 slots, slot 0 keeps solo MTP
         // while secondary slots decode cleanly in the batched graph to save ~8+ GiB of target VRAM.
-        const bool mtp = cfg_.max_concurrency <= 4 && cfg_.verify_width != 1 && qwen4exp_verify_supported(cache_);
-        const int slot = state_slot++;
+        const bool mtp = MoeSpecBufferPolicy::slot_keeps_mtp(slot, cfg_.max_concurrency) &&
+                         cfg_.verify_width != 1 && qwen4exp_verify_supported(cache_);
+        const int draft_cap = mtp
+            ? std::max(1, MoeSpecBufferPolicy::slot_mtp_draft_cap(
+                              slot, cfg_.max_concurrency, cache_.mtp_draft, kQwen4ExpBatchedVerifyRows))
+            : 1;
         if (!create_qwen4exp_cache(backend_, weights_, cfg_.device.max_ctx, cache, mtp,
-                                   mtp ? std::min(kQwen4ExpBatchedVerifyRows, cache_.mtp_draft + 1) - 1 : 1,
+                                   draft_cap,
                                    &slot_states_, slot, remote_layers_,
                                    kvflash_pool_for(cfg_.device.max_ctx), take_kept_remote((size_t) slot),
                                    0, kv_type_)) {

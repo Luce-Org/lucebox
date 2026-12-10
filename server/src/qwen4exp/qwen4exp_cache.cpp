@@ -333,6 +333,7 @@ void clear_qwen4exp_decode_workspace(Qwen4ExpDecodeWorkspace & workspace) {
 
 void clear_qwen4exp_batched_decode_workspace(Qwen4ExpBatchedDecodeWorkspace & workspace) {
     clear_qwen4exp_decode_workspace(workspace);
+    workspace.readback_stage.release();
     workspace = {};
 }
 

@@ -50,7 +50,7 @@ Qwen4ExpSeqEngine::Qwen4ExpSeqEngine(
                 qwen4exp_verify_supported(*caches_[0]) ? 0 : -1),
       verify_width_(verify_width),
       mtp_(caches_.size()),
-      mode_rates_((size_t)kQwen4ExpMaxBatchedSlots + 1),
+      spec_arbiter_(kQwen4ExpMaxBatchedSlots),
       mtp_width_(mtp_width ? mtp_width : &own_mtp_width_),
       mtp_costs_(mtp_costs ? mtp_costs : &own_mtp_costs_),
       lookup_policy_(verify_width == 0 ? lookup_policy : nullptr),
@@ -207,6 +207,18 @@ bool Qwen4ExpSeqEngine::restore_prefix(int slot, const std::vector<int32_t> & pr
     return true;
 }
 
+bool Qwen4ExpSeqEngine::arm_followup_capture(
+        int slot, PrefixCaptureTicket ticket, int restored_tokens) {
+    if (slot < 0 || slot >= slots_.slot_count() || !slots_.is_prefilling(slot)) return false;
+    const SeqSlot & seq = slots_.slot(slot);
+    if (!ticket.valid() || checkpoint_index(ticket.checkpoint) < 0 ||
+        ticket.checkpoint.tokens <= restored_tokens ||
+        ticket.checkpoint.tokens <= seq.cur_pos ||
+        ticket.checkpoint.tokens > seq.prompt_len) return false;
+    slots_.slot(slot).pending_capture = ticket;
+    return true;
+}
+
 SeqEngine::AdmitResult Qwen4ExpSeqEngine::admit_with_prefix(
         uint64_t request_id, const std::vector<int32_t> & prompt,
         const SamplerCfg & sampler, const PrefixStorePlan & plan) {
@@ -232,12 +244,8 @@ SeqEngine::AdmitResult Qwen4ExpSeqEngine::admit_with_prefix(
         result.prefix_store.restore_attempted = true;
         result.prefix_store.restore_elapsed_us = elapsed_us;
     }
-    const SeqSlot & seq = slots_.slot(slot);
-    if (!result.prefix_store.invalidated.valid() && plan.capture.valid() &&
-        checkpoint_index(plan.capture.checkpoint) >= 0 &&
-        plan.capture.checkpoint.tokens > seq.cur_pos &&
-        plan.capture.checkpoint.tokens <= seq.prompt_len) {
-        slots_.slot(slot).pending_capture = plan.capture;
+    if (!result.prefix_store.invalidated.valid() &&
+        arm_followup_capture(slot, plan.capture, result.prefix_store.restored.tokens)) {
         result.prefix_store.capture = plan.capture;
     }
     return result;
@@ -409,41 +417,10 @@ bool Qwen4ExpSeqEngine::sample_verify_row(SeqSlot & slot, int32_t fed, const Qwe
     return !token_is_eos(token);
 }
 
-namespace {
-// A mode's tokens and seconds decay by this per step it runs (~10 steps of memory): lower follows a change of load
-// sooner and lets a few slow steps swing the choice.
-constexpr double kModeDecay = 0.9;
-// The mode not chosen runs every kExploreSteps steps so its rate stays current: lower measures it more often and
-// spends more steps in the slower mode.
-constexpr long long kExploreSteps = 32;
-// Batched verify steps before the plain mode's first measurement (verify usually pays, so it is measured first).
-constexpr long long kVerifyFirstSteps = 4;
-}  // namespace
-
-bool Qwen4ExpSeqEngine::verify_pays(int n) const {
-    if (n < 0 || n >= (int)mode_rates_.size()) return false;
-    const ModeRates & r = mode_rates_[(size_t)n];
-    if (r.verify_steps < kVerifyFirstSteps) return true;
-    if (r.plain_steps == 0) return false;
-    const bool better = r.verify_tokens * r.plain_s >= r.plain_tokens * r.verify_s;
-    return better != (r.steps % kExploreSteps == kExploreSteps - 1);
-}
-
-void Qwen4ExpSeqEngine::record_mode(int n, bool verify, double tokens, double seconds) {
-    if (n < 0 || n >= (int)mode_rates_.size() || seconds <= 0.0) return;
-    ModeRates & r = mode_rates_[(size_t)n];
-    double & t = verify ? r.verify_tokens : r.plain_tokens;
-    double & s = verify ? r.verify_s : r.plain_s;
-    t = t * kModeDecay + tokens;
-    s = s * kModeDecay + seconds;
-    ++(verify ? r.verify_steps : r.plain_steps);
-    ++r.steps;
-}
-
 int Qwen4ExpSeqEngine::batched_verify_rows(const StepPlan & plan) const {
     if (decode_mode_ == DecodeMode::plain) return 0;
     const int rows = batched_verify_width(plan);
-    return rows > 0 && (decode_mode_ == DecodeMode::verify || verify_pays((int)plan.decode.size())) ? rows : 0;
+    return rows > 0 && (decode_mode_ == DecodeMode::verify || spec_arbiter_.verify_pays((int)plan.decode.size())) ? rows : 0;
 }
 
 int Qwen4ExpSeqEngine::batched_verify_width(const StepPlan & plan) const {
@@ -614,7 +591,7 @@ SeqEngine::StepResult Qwen4ExpSeqEngine::batched_verify_step(const StepPlan & pl
     batched_.slots += n;
     batched_.tokens += emitted_total;
     batched_.step_s += step_s;
-    record_mode(n, true, (double)emitted_total, step_s);
+    spec_arbiter_.record(n, true, (double)emitted_total, step_s);
     batched_.draft_s += std::chrono::duration<double>(t_draft - t0).count();
     batched_.verify_s += std::chrono::duration<double>(t_verify - t_draft).count();
     return result;
@@ -748,42 +725,25 @@ StepPlanLimits Qwen4ExpSeqEngine::step_plan_limits(int decode_rows) const {
 }
 
 bool Qwen4ExpSeqEngine::reserve_decode(const StepPlan & plan) {
-    if ((int)plan.decode.size() != slots_.decoding_count()) return false;
-    std::vector<int> growth((size_t)slot_count(), 0);
-    std::vector<uint8_t> assigned((size_t)slot_count(), 0);
-    for (const StepInput & input : plan.decode) {
-        if (input.slot < 0 || input.slot >= slot_count() ||
-            input.token < 0 || input.token >= weights_.n_vocab ||
-            growth[(size_t)input.slot] != 0 ||
-            !slots_.slot(input.slot).decoding()) return false;
-        growth[(size_t)input.slot] = 1;
-        assigned[(size_t)input.slot] = 1;
-    }
-    if (mtp_eligible(plan)) {
-        const int slot = plan.decode[0].slot;
-        growth[(size_t)slot] = std::max(1, std::min(caches_[(size_t)slot]->mtp_draft + 1,
-                                                    max_context() - slots_.slot(slot).cur_pos));
-    } else if (const int rows = batched_verify_rows(plan)) {
-        for (const StepInput & input : plan.decode) growth[(size_t)input.slot] = rows;
-    }
     const StepPlanLimits limits = step_plan_limits((int)plan.decode.size());
-    if (plan.prefills.size() > (size_t)limits.max_prefill_sequences) return false;
-    int prefill_total = 0;
-    for (const PrefillSlice & slice : plan.prefills) {
-        if (slice.slot < 0 || slice.slot >= slot_count() ||
-            slice.max_tokens < 1 ||
-            slice.max_tokens > limits.max_prefill_tokens_per_sequence ||
-            (prefill_total += slice.max_tokens) > limits.max_prefill_tokens_total ||
-            assigned[(size_t)slice.slot] ||
-            !slots_.is_prefilling(slice.slot)) return false;
-        assigned[(size_t)slice.slot] = 1;
+    const bool solo_mtp = mtp_eligible(plan);
+    const int verify_rows = solo_mtp ? 0 : batched_verify_rows(plan);
+    if (!build_decode_reserve_growth(
+            plan, slots_, limits, weights_.n_vocab, step_scratch_,
+            [&](size_t, const StepInput & input) {
+                if (solo_mtp) {
+                    return std::max(1, std::min(caches_[(size_t)input.slot]->mtp_draft + 1,
+                                                max_context() - slots_.slot(input.slot).cur_pos));
+                }
+                return verify_rows > 0 ? verify_rows : 1;
+            })) {
+        return false;
     }
-    return slots_.reserve_decode(growth);
+    return slots_.reserve_decode(step_scratch_.reserve_growth);
 }
 
 SeqEngine::StepResult Qwen4ExpSeqEngine::step(const StepPlan & plan) {
     StepResult result;
-    const int n = slot_count();
     auto fail = [&result](const char * message) -> StepResult {
         result.decode.clear();
         result.prefills.clear();
@@ -791,46 +751,33 @@ SeqEngine::StepResult Qwen4ExpSeqEngine::step(const StepPlan & plan) {
         return std::move(result);
     };
 
-    if (!backend_ ||
-        (int)plan.decode.size() != slots_.decoding_count())
-        return fail("qwen4exp decode plan does not cover live slots");
+    if (!backend_) return fail("qwen4exp backend is not initialized");
     // A replaced checkpoint the scheduler did not claim after the last step (a capture it could not match) goes now.
     for (int i = 0; i < kPrefixCheckpoints; ++i) free_qwen4exp_snapshot(displaced_[i]);
 
-    std::vector<uint8_t> seen((size_t)n, 0);
+    const StepPlanLimits limits = step_plan_limits((int)plan.decode.size());
+    if (const char * err = validate_step_plan(plan, slots_, limits, weights_.n_vocab, step_scratch_)) {
+        return fail(err);
+    }
     for (const StepInput & input : plan.decode) {
-        if (input.slot < 0 || input.slot >= n || input.token < 0 ||
-            input.token >= weights_.n_vocab || seen[(size_t)input.slot] ||
-            !slots_.slot(input.slot).decoding() ||
-            !caches_[(size_t)input.slot] ||
+        if (!caches_[(size_t)input.slot] ||
             caches_[(size_t)input.slot]->cur_pos !=
                 slots_.slot(input.slot).cur_pos ||
             slots_.slot(input.slot).cur_pos >= max_context())
             return fail("invalid or duplicate qwen4exp decode row");
-        seen[(size_t)input.slot] = 1;
     }
-    const StepPlanLimits limits = step_plan_limits((int)plan.decode.size());
-    if (plan.prefills.size() > (size_t)limits.max_prefill_sequences)
-        return fail("qwen4exp prefill plan exceeds available slots");
     for (const PrefillSlice & slice : plan.prefills) {
-        const int remaining = slice.slot >= 0 && slice.slot < n &&
-            slots_.is_prefilling(slice.slot)
-            ? slots_.slot(slice.slot).prompt_len - slots_.slot(slice.slot).cur_pos
-            : 0;
-        if (slice.slot < 0 || slice.slot >= n || slice.max_tokens < 1 ||
-            slice.max_tokens > limits.max_prefill_tokens_per_sequence ||
-            remaining <= 0 ||
-            seen[(size_t)slice.slot] || !slots_.is_prefilling(slice.slot) ||
+        const int remaining = slots_.slot(slice.slot).prompt_len - slots_.slot(slice.slot).cur_pos;
+        if (remaining <= 0 ||
             !caches_[(size_t)slice.slot] ||
             caches_[(size_t)slice.slot]->cur_pos !=
                 slots_.slot(slice.slot).cur_pos)
             return fail("invalid qwen4exp prefill slice");
-        seen[(size_t)slice.slot] = 1;
     }
     if (plan.decode.empty() && plan.prefills.empty()) return result;
     if (mtp_eligible(plan)) return mtp_step(plan.decode[0]);
     if (const int rows = batched_verify_rows(plan)) return batched_verify_step(plan, rows);
-    // A step that could have verified drafts: its time and tokens rate the plain mode (verify_pays), once it succeeded.
+    // A step that could have verified drafts: its time and tokens rate the plain mode (spec_arbiter_), once it succeeded.
     const bool rate_plain = batched_verify_width(plan) > 0;
     const auto plain_t0 = std::chrono::steady_clock::now();
 
@@ -849,9 +796,14 @@ SeqEngine::StepResult Qwen4ExpSeqEngine::step(const StepPlan & plan) {
     decode_rows.reserve(plan.decode.size());
     decode_positions.reserve(plan.decode.size());
 
+    SeqSlotManager::StagedAppends staged_rollback(slots_, plan.decode.size(), plan.prefills.size());
     for (const StepInput & input : plan.decode) {
         const auto appended = slots_.append_token(input.slot, input.token);
-        if (!appended.ok) return fail("qwen4exp decode reservation failed");
+        if (!appended.ok) {
+            result.state_clean = true;
+            return fail("qwen4exp decode reservation failed");
+        }
+        staged_rollback.decode(input.slot);
         segment_tokens.emplace_back(1, input.token);
         decode_positions.push_back(appended.position);
         decode_rows.push_back(forward_segments.size());
@@ -862,15 +814,21 @@ SeqEngine::StepResult Qwen4ExpSeqEngine::step(const StepPlan & plan) {
     for (const PrefillSlice & slice : plan.prefills) {
         const SeqSlot & before = slots_.slot(slice.slot);
         const int count = prefill_segment(slice.slot, slice.max_tokens);
-        if (count <= 0) return fail("qwen4exp prefill made no progress");
+        if (count <= 0) {
+            result.state_clean = true;
+            return fail("qwen4exp prefill made no progress");
+        }
         const int pos = before.cur_pos;
         segment_tokens.emplace_back(
             before.sample_history.begin() + pos,
             before.sample_history.begin() + pos + count);
         const SeqSlotManager::PrefillChunk appended =
             slots_.append_prefill(slice.slot, count);
-        if (!appended.ok || appended.rows.size() != (size_t) count)
+        if (!appended.ok || appended.rows.size() != (size_t) count) {
+            result.state_clean = true;
             return fail("qwen4exp prefill reservation failed");
+        }
+        staged_rollback.prefill(slice.slot, count);
         const size_t segment_index = forward_segments.size();
         forward_segments.push_back({
             caches_[(size_t) slice.slot], segment_tokens.back().data(),
@@ -879,6 +837,7 @@ SeqEngine::StepResult Qwen4ExpSeqEngine::step(const StepPlan & plan) {
                               slots_.slot(slice.slot).prompt_len;
         pending_prefills.push_back({slice.slot, complete, segment_index});
     }
+    staged_rollback.commit();
 
     std::vector<std::vector<float>> logits;
     std::vector<int32_t> greedy;   // the batched decode's picks, when its greedy rows stayed on the device
@@ -987,7 +946,7 @@ SeqEngine::StepResult Qwen4ExpSeqEngine::step(const StepPlan & plan) {
     if (rate_plain) {
         ggml_backend_synchronize(backend_);
         const double s = std::chrono::duration<double>(std::chrono::steady_clock::now() - plain_t0).count();
-        record_mode((int)plan.decode.size(), false, (double)plan.decode.size(), s);
+        spec_arbiter_.record((int)plan.decode.size(), false, (double)plan.decode.size(), s);
         ++batched_.plain_steps;
     }
     return result;
@@ -1027,8 +986,9 @@ void Qwen4ExpSeqEngine::retire(int slot) {
             1e3 * batched_.draft_s / (double)batched_.steps, 1e3 * batched_.verify_s / (double)batched_.steps,
             (unsigned long long)verify_workspace_.builds, (unsigned long long)verify_workspace_.replays,
             batched_.plain_steps);
-        for (int k = 2; k < (int)mode_rates_.size(); ++k) {
-            const ModeRates & r = mode_rates_[(size_t)k];
+        const auto & rates = spec_arbiter_.rates();
+        for (int k = 2; k < (int)rates.size(); ++k) {
+            const auto & r = rates[(size_t)k];
             if (r.steps == 0) continue;
             std::fprintf(stderr, "[qwen4exp-mtp] %d at once: verify %.1f tok/s (%lld steps), plain %.1f tok/s (%lld)\n",
                 k, r.verify_s > 0 ? r.verify_tokens / r.verify_s : 0.0, r.verify_steps,
