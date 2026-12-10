@@ -33,7 +33,7 @@ add_library(lucebox_vulkan_core STATIC
  ${S}/pflash/pflash_session_offload.cpp
  ${S}/pflash/pflash_drafter.cpp ${S}/pflash/pflash_compress.cpp
  ${S}/pflash/pflash_seg_kcos.cpp ${S}/pflash/pflash_seg_reranker.cpp ${S}/pflash/pflash_window.cpp
- ${S}/pflash/qwen35_drafter.cpp ${S}/pflash/qwen35_loader.cpp
+ pflash_drafter_unavailable.cpp
  ${S}/pflash/kvflash_drafter_scorer.cpp
  ${J}/jinja/lexer.cpp ${J}/jinja/parser.cpp ${J}/jinja/runtime.cpp
  ${J}/jinja/value.cpp ${J}/jinja/string.cpp ${J}/jinja/caps.cpp ${J}/unicode.cpp)
