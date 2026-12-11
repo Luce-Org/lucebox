@@ -210,6 +210,80 @@ static ggml_tensor * hc_norm_xn(ggml_context * c, ggml_tensor * fused,
         (size_t) n_embd * hc * nt * sizeof(float));
 }
 
+// Fused HC boundary (GGML_OP_HC_BOUNDARY, K1/K2): the pending combine, stream norm, down/up/mix and inject GEMV
+// in two launches with F32 activations (no Q8 rounding of xn/lo). Decode and verify rows only (T <= 8) on single-GPU
+// RDNA3.5 (gfx1151) by default (LUCE_HC_BOUNDARY=0 disables, =1 forces on any supported CUDA/HIP device).
+struct HcPending {   // block output not yet folded into the residual (consumed by the next boundary)
+    ggml_tensor * inject    = nullptr;
+    ggml_tensor * block_out = nullptr;
+};
+
+static bool hc_boundary_on(ggml_backend_t backend, const Qwen4ExpWeights & w, int64_t T) {
+    if (T < 1 || T > GGML_HC_BOUNDARY_MAX_T || w.layers.empty() || w.n_embd <= 0 || w.n_hc <= 0) {
+        return false;
+    }
+    const int64_t D = (int64_t) w.n_embd * w.n_hc;
+    if (w.n_embd % ggml_blck_size(GGML_TYPE_Q8_1) != 0 || D % 64 != 0) {
+        return false;
+    }
+    const ggml_tensor * first_down = w.layers[0].hc_attn_down;
+    if (!first_down) {
+        return false;
+    }
+    const int64_t lr = first_down->ne[1];
+    if (lr <= 0 || lr % 32 != 0 || lr > 1024) {
+        return false;
+    }
+    if (!ggml_backend_cuda_hc_boundary_supported(backend, w.n_embd, w.n_hc, lr)) {
+        return false;
+    }
+    auto site_ok = [&](const ggml_tensor * gamma, const ggml_tensor * w_down,
+                       const ggml_tensor * w_up, const ggml_tensor * w_inject,
+                       bool need_inject) -> bool {
+        if (!gamma || gamma->type != GGML_TYPE_F32 || !ggml_is_contiguous(gamma) || ggml_nelements(gamma) != D) {
+            return false;
+        }
+        if (!w_down || w_down->type != GGML_TYPE_Q8_0 || !ggml_is_contiguous(w_down) ||
+            w_down->ne[0] != D || w_down->ne[1] != lr) {
+            return false;
+        }
+        if (!w_up || w_up->type != GGML_TYPE_Q8_0 || !ggml_is_contiguous(w_up) ||
+            w_up->ne[0] != lr || w_up->ne[1] != D) {
+            return false;
+        }
+        if (need_inject) {
+            if (!w_inject || w_inject->type != GGML_TYPE_F32 || !ggml_is_contiguous(w_inject) ||
+                w_inject->ne[0] != D || w_inject->ne[1] != w.n_hc) {
+                return false;
+            }
+        }
+        return true;
+    };
+    for (const auto & L : w.layers) {
+        if (!site_ok(L.hc_attn_norm, L.hc_attn_down, L.hc_attn_up, L.hc_attn_inject, /*need_inject=*/true) ||
+            !site_ok(L.hc_ffn_norm,  L.hc_ffn_down,  L.hc_ffn_up,  L.hc_ffn_inject,  /*need_inject=*/true)) {
+            return false;
+        }
+    }
+    return site_ok(w.output_hc_norm, w.output_hc_down, w.output_hc_up, nullptr, /*need_inject=*/false);
+}
+
+static ggml_tensor * hc_boundary(ggml_context * c, HcPending & pend, ggml_tensor *& res_hc, ggml_tensor * gamma,
+                                 ggml_tensor * w_down, ggml_tensor * w_up, ggml_tensor * w_inject,
+                                 ggml_tensor ** inject, ggml_tensor ** mixed_q8, float eps) {
+    ggml_tensor * p = ggml_hc_boundary(c, pend.inject, res_hc, pend.block_out, gamma, w_down, w_up, w_inject, eps);
+    pend = {};
+    res_hc = ggml_hc_boundary_res(c, p);
+    if (inject)   *inject   = ggml_hc_boundary_inject(c, p);
+    if (mixed_q8) *mixed_q8 = ggml_hc_boundary_mixed_q8(c, p);
+    return ggml_hc_boundary_mixed(c, p);
+}
+
+// mm(w, x) reading the producer's Q8_1 image when the weight is Q8_0 (mmvq skips quantize_row_q8_1_cuda).
+static ggml_tensor * mm_q8(ggml_context * c, ggml_tensor * w, ggml_tensor * x, ggml_tensor * x_q8) {
+    return mm(c, w, x_q8 && w->type == GGML_TYPE_Q8_0 ? x_q8 : x);
+}
+
 // ── MoE FFN: 512 experts top-10 (softmax), gated shared expert ──────────
 
 // Un-combined MoE outputs, for folding the combine into the next HC_COMBINE_NORM (ggml_hc_combine_norm_moe).
@@ -569,10 +643,11 @@ struct Qwen4ExpLinearProj {
 
 // step_rows: the rows are decode or verify rows (each computed as a T=1 forward computes it), whatever their count.
 static Qwen4ExpLinearProj linear_attn_proj(ggml_context * c, ggml_cgraph * gf, ggml_tensor * cur,
-                                           const Qwen4ExpLayer & L, bool step_rows = false) {
+                                           const Qwen4ExpLayer & L, bool step_rows = false,
+                                           ggml_tensor * cur_q8 = nullptr) {
     Qwen4ExpLinearProj p;
-    p.qkv = mm(c, L.attn_qkv, cur);
-    p.z   = mm(c, L.attn_gate, cur);
+    p.qkv = mm_q8(c, L.attn_qkv, cur, cur_q8);
+    p.z   = mm_q8(c, L.attn_gate, cur, cur_q8);
     // Next to each other in the graph (z is otherwise placed after the recurrence): two products of the same
     // activations, which RDNA4 runs as one launch (GGML_CUDA_QN_MMVQ_TWIN).
     ggml_build_forward_expand(gf, p.qkv);
@@ -783,9 +858,10 @@ static ggml_tensor * linear_attn_rows(ggml_context * c, ggml_cgraph * gf, const 
 ggml_tensor * build_linear_attn(ggml_context * c, ggml_cgraph * gf, ggml_tensor * cur,
                                 const Qwen4ExpLayer & L, const Qwen4ExpWeights & w,
                                 ggml_tensor * ssm_state, ggml_tensor * conv_state, ggml_tensor * spec_slot0 = nullptr,
-                                ggml_tensor ** spec_log = nullptr, ggml_tensor * spec_conv = nullptr) {
-    return linear_attn_rows(c, gf, linear_attn_proj(c, gf, cur, L), L, w, ssm_state, conv_state,
-                            spec_slot0, spec_log, spec_conv, /*project=*/true);
+                                ggml_tensor ** spec_log = nullptr, ggml_tensor * spec_conv = nullptr,
+                                ggml_tensor * cur_q8 = nullptr) {
+    return linear_attn_rows(c, gf, linear_attn_proj(c, gf, cur, L, /*step_rows=*/false, cur_q8), L, w,
+                            ssm_state, conv_state, spec_slot0, spec_log, spec_conv, /*project=*/true);
 }
 
 // ── Full attention: dense GQA (12 layers) ───────────────────────────────
@@ -1099,17 +1175,18 @@ ggml_tensor * build_full_attn(ggml_context * c, ggml_cgraph * gf, ggml_tensor * 
                               // LUCE_Q4_INDEXER_RECALL: write the raw indexer keys by position (`positions`) rather than
                               // by kv_row, and copy this forward's indexer queries into `recall_q` ([idim, nih, >= T]).
                               bool raw_by_pos = false, ggml_tensor * recall_q = nullptr,
-                              const Qwen4ExpQsaRow * pool_prompt = nullptr) {
+                              const Qwen4ExpQsaRow * pool_prompt = nullptr,
+                              ggml_tensor * cur_q8 = nullptr) {
     const int64_t D      = w.n_embd_head_k;   // 256
     const int64_t Hq     = w.n_head;          // 24
     const int64_t Hk     = w.n_head_kv;       // 2
     int64_t T            = cur->ne[1];
 
     // wq holds [q | gate] interleaved per head
-    ggml_tensor * qfull = mm(c, L.wq, cur);   // [2*D*Hq, T]
+    ggml_tensor * qfull = mm_q8(c, L.wq, cur, cur_q8);   // [2*D*Hq, T]
     const size_t  qe    = ggml_element_size(qfull);
-    ggml_tensor * k_proj = mm(c, L.wk, cur);
-    ggml_tensor * v_proj = mm(c, L.wv, cur);
+    ggml_tensor * k_proj = mm_q8(c, L.wk, cur, cur_q8);
+    ggml_tensor * v_proj = mm_q8(c, L.wv, cur, cur_q8);
     if (gf && T <= QWEN4EXP_MTP_MAX_VERIFY) {
         if (!kv_only) ggml_build_forward_expand(gf, qfull);
         ggml_build_forward_expand(gf, k_proj);
@@ -1801,6 +1878,7 @@ struct Qwen4ExpLayerBuilder {
     const Qwen4ExpWeights & w;
     Qwen4ExpCache & cache;
     bool verify, split, has_ple;
+    bool hcb = false;   // fused GGML_OP_HC_BOUNDARY decode/verify boundaries (single-GPU T <= 8)
     std::vector<ggml_tensor *> & expert_nodes;          // split mode: pinned to the expert device
     const std::vector<Qwen4ExpAttnRow> * rows = nullptr;   // verify: each row's T=1 attention inputs
     const Qwen4ExpDecodeWorkspace * qsa_ws = nullptr;   // stable QSA: the graph's runtime QSA inputs
@@ -1845,9 +1923,18 @@ struct Qwen4ExpLayerBuilder {
     }
 
     // The HC mix into layer il's attention input, from the previous layer's fused norm when xn_next holds it
-    // (consumed). `inject` receives the mix's injection.
-    ggml_tensor * attn_input(int il, ggml_tensor * res_hc, ggml_tensor *& xn_next, ggml_tensor *& inject) {
+    // (consumed), or via GGML_OP_HC_BOUNDARY when hcb is active. `inject` receives the mix's injection.
+    ggml_tensor * attn_input(int il, ggml_tensor *& res_hc, ggml_tensor *& xn_next, ggml_tensor *& inject,
+                             HcPending * pend = nullptr, ggml_tensor ** cur_q8 = nullptr) {
         const Qwen4ExpLayer & L = w.layers[il];
+        if (hcb) {
+            HcPending empty;
+            HcPending & p = pend ? *pend : empty;
+            xn_next = nullptr;
+            return hc_boundary(ctx, p, res_hc, L.hc_attn_norm, L.hc_attn_down, L.hc_attn_up, L.hc_attn_inject,
+                               &inject, cur_q8, w.rms_eps);
+        }
+        if (cur_q8) *cur_q8 = nullptr;
         ggml_tensor * cur = xn_next != nullptr
             ? hc_mix_from_xn(ctx, gf, xn_next, L.hc_attn_down, L.hc_attn_up, L.hc_attn_inject, &inject, w.n_embd, w.n_hc)
             : hc_mix(ctx, gf, res_hc, L.hc_attn_norm, L.hc_attn_down, L.hc_attn_up, L.hc_attn_inject, &inject,
@@ -1858,14 +1945,15 @@ struct Qwen4ExpLayerBuilder {
 
     // Attention half of layer il: PLE, the HC mix into the attention input (attn_input), and the attention.
     ggml_tensor * attn_half(int il, const Qwen4ExpLayerInputs & b, ggml_tensor *& res_hc, ggml_tensor *& xn_next,
-                            ggml_tensor *& inject) {
+                            ggml_tensor *& inject, HcPending * pend = nullptr) {
         const Qwen4ExpLayer & L = w.layers[il];
         if (L.is_ple && has_ple) {
             res_hc = build_ple(ctx, gf, res_hc, b.ple_in, L, w, cache.ple_conv_state[ple_idx[il]],
                                verify ? cache.spec_ple : nullptr);
             xn_next = nullptr;   // PLE changed the residual; the norm must rerun
         }
-        ggml_tensor * cur = attn_input(il, res_hc, xn_next, inject);
+        ggml_tensor * cur_q8 = nullptr;
+        ggml_tensor * cur = attn_input(il, res_hc, xn_next, inject, pend, &cur_q8);
         if (L.is_full_attention) {
             const int fi = full_idx[il];
             if (cache.remote(fi) && inject) ggml_build_forward_expand(gf, inject);
@@ -1883,14 +1971,14 @@ struct Qwen4ExpLayerBuilder {
                                                           cache.recall_q[fi]->ne[2] - cache.recall_q_n,
                                                           cache.recall_q[fi]->nb[1], cache.recall_q[fi]->nb[2],
                                                           (size_t) cache.recall_q_n * cache.recall_q[fi]->nb[2])
-                                           : nullptr, pool_prompt);
+                                           : nullptr, pool_prompt, cur_q8);
             });
         }
         const int li = lin_idx[il];
         return build_linear_attn(ctx, gf, cur, L, w, cache.ssm_state[li], cache.conv_state[li],
                                  verify ? cache.spec_slot0 : nullptr,
                                  verify ? &spec_log->at((size_t) li) : nullptr,
-                                 verify ? cache.spec_conv[li] : nullptr);
+                                 verify ? cache.spec_conv[li] : nullptr, cur_q8);
     }
 
     // The last layer's FFN runs on the output row only. Upstream selects output rows before the final HC/FFN, so its
@@ -1906,6 +1994,11 @@ struct Qwen4ExpLayerBuilder {
     // HC combine of the attention output into the FFN norm, and the HC mix into the MoE input.
     ggml_tensor * ffn_input(int il, ggml_tensor * cur, ggml_tensor *& inject, ggml_tensor *& res_hc, int64_t layer_T) {
         const Qwen4ExpLayer & L = w.layers[il];
+        if (hcb) {
+            HcPending p{ inject, cur };
+            return hc_boundary(ctx, p, res_hc, L.hc_ffn_norm, L.hc_ffn_down, L.hc_ffn_up, L.hc_ffn_inject,
+                               &inject, nullptr, w.rms_eps);
+        }
         ggml_tensor * ffn_fused = hc_combine_norm(ctx, inject, res_hc, cur,
             L.hc_ffn_norm, w.n_embd, w.n_hc, layer_T, w.rms_eps);
         res_hc = hc_norm_res(ctx, ffn_fused, w.n_embd, w.n_hc, layer_T);
@@ -1917,10 +2010,16 @@ struct Qwen4ExpLayerBuilder {
     // HC combine of the MoE output into the residual, fused with the next layer's attention norm (left in xn_next)
     // unless that layer starts with PLE. Returns the new residual.
     ggml_tensor * ffn_output(int il, ggml_tensor * moe_out, ggml_tensor * inject, ggml_tensor * res_hc,
-                             int64_t layer_T, ggml_tensor *& xn_next) {
+                             int64_t layer_T, ggml_tensor *& xn_next, HcPending * pend = nullptr) {
         if (next_is_ple(il)) {
+            if (pend) *pend = {};
             xn_next = nullptr;
             return hc_combine(ctx, res_hc, moe_out, inject, w.n_embd, w.n_hc, layer_T);
+        }
+        if (hcb && pend) {
+            *pend = { inject, moe_out };
+            xn_next = nullptr;
+            return res_hc;
         }
         ggml_tensor * gamma = (il + 1 < w.n_layer) ? w.layers[il + 1].hc_attn_norm : w.output_hc_norm;
         ggml_tensor * f = hc_combine_norm(ctx, inject, res_hc, moe_out,
@@ -1931,18 +2030,18 @@ struct Qwen4ExpLayerBuilder {
 
     // FFN half of layer il: ffn_input, the MoE and ffn_output. Returns the new residual.
     ggml_tensor * ffn_half(int il, ggml_tensor * cur, ggml_tensor * inject, ggml_tensor * res_hc, int64_t layer_T,
-                           ggml_tensor *& xn_next) {
+                           ggml_tensor *& xn_next, HcPending * pend = nullptr) {
         const Qwen4ExpLayer & L = w.layers[il];
         ggml_tensor * x = ffn_input(il, cur, inject, res_hc, layer_T);
         // Prefill: the MoE combine runs inside the next HC_COMBINE_NORM (one kernel fewer; last-bit numerics change
         // from FMA contraction in the new kernel, covered by the long-prompt quality gate). Not at T=1: it cost ~1.7% decode.
         Qwen4ExpMoeParts moe_parts;
-        const bool fold = !split && !next_is_ple(il) && ggml_backend_cuda_mmb_prefill(layer_T);
+        const bool fold = !hcb && !split && !next_is_ple(il) && ggml_backend_cuda_mmb_prefill(layer_T);
         x = build_moe(ctx, x, L, w, fold ? &moe_parts : nullptr, split ? &expert_nodes : nullptr,
                       (layer_T <= QWEN4EXP_MTP_MAX_VERIFY || w.replica_split) ? gf : nullptr,
                       (split && !w.replica_split) ? &read_ahead : nullptr,
                       verify || layer_T == 1);
-        if (!fold) return ffn_output(il, x, inject, res_hc, layer_T, xn_next);
+        if (!fold) return ffn_output(il, x, inject, res_hc, layer_T, xn_next, pend);
         ggml_tensor * gamma = (il + 1 < w.n_layer)
             ? w.layers[il + 1].hc_attn_norm : w.output_hc_norm;
         ggml_tensor * f = ggml_hc_combine_norm_moe(ctx, inject, res_hc, moe_parts.down, moe_parts.weights,
@@ -1951,8 +2050,14 @@ struct Qwen4ExpLayerBuilder {
         return hc_norm_res(ctx, f, w.n_embd, w.n_hc, layer_T);
     }
 
-    // The output head's HC mix, from the last layer's fused norm when xn_next holds it.
-    ggml_tensor * output_mix(ggml_tensor * res_hc, ggml_tensor * xn_next) const {
+    // The output head's HC mix, from the last layer's fused norm when xn_next holds it (or consuming pend under hcb).
+    ggml_tensor * output_mix(ggml_tensor *& res_hc, ggml_tensor * xn_next, HcPending * pend = nullptr) const {
+        if (hcb) {
+            HcPending empty;
+            HcPending & p = pend ? *pend : empty;
+            return hc_boundary(ctx, p, res_hc, w.output_hc_norm, w.output_hc_down, w.output_hc_up, nullptr,
+                               nullptr, nullptr, w.rms_eps);
+        }
         return xn_next != nullptr
             ? hc_mix_from_xn(ctx, gf, xn_next, w.output_hc_down, w.output_hc_up, nullptr, nullptr, w.n_embd, w.n_hc)
             : hc_mix(ctx, gf, res_hc, w.output_hc_norm, w.output_hc_down, w.output_hc_up, nullptr, nullptr,
@@ -2976,6 +3081,7 @@ static Qwen4ExpForwardResult forward_impl(ggml_backend_t backend,
     std::vector<ggml_tensor *> expert_nodes;   // split mode: pinned to the expert device
     std::vector<Qwen4ExpAttnRow> rows;         // verify: each row's T=1 attention inputs
     Qwen4ExpLayerBuilder lb(ctx, gf, w, cache, verify, moe_split, has_ple, expert_nodes);
+    lb.hcb = !split && (verify || T == 1) && hc_boundary_on(backend, w, T);
     lb.rows = verify ? &rows : nullptr;
     lb.qsa_ws = stable_qsa ? &stable_ws : nullptr;
     // A pool's prompt chunk: the pager's chunk table and the per-block hide, shared by every stream (the forward's
@@ -3001,6 +3107,7 @@ static Qwen4ExpForwardResult forward_impl(ggml_backend_t backend,
     std::vector<Qwen4ExpStream> streams;
     int pipeline_blocks = cache.indexer_blocks;
     Qwen4ExpBranch branch;   // single stream: the last layer's every-row attention output, for the MTP hidden
+    HcPending final_out_pend;
 
     if (pipeline) {
         pipeline_blocks = build_pipelined_layers(lb, pos0, T, out_hidden != nullptr, streams, emb_rows, res_hc, xn_next);
@@ -3059,20 +3166,23 @@ static Qwen4ExpForwardResult forward_impl(ggml_backend_t backend,
 
         const Qwen4ExpLayerInputs layer_in = { pos0, graph_kv_len, cache.indexer_blocks, qsa, positions, mask, ple_in,
                                                kv_row };
+        HcPending pend;
         for (int il = 0; il < w.n_layer; ++il) {
             ggml_tensor * inject = nullptr;
-            ggml_tensor * cur = lb.attn_half(il, layer_in, res_hc, xn_next, inject);
+            ggml_tensor * cur = lb.attn_half(il, layer_in, res_hc, xn_next, inject, &pend);
             int64_t layer_T = T;
             if (!verify && il == w.n_layer - 1 && T > 1) {
                 if (out_hidden) branch = { cur, inject, res_hc };   // every row's FFN half, for the MTP hidden only
                 lb.last_row(cur, inject, res_hc, T);
                 layer_T = 1;
             }
-            res_hc = lb.ffn_half(il, cur, inject, res_hc, layer_T, xn_next);
+            res_hc = lb.ffn_half(il, cur, inject, res_hc, layer_T, xn_next, &pend);
         }
+        // Output mix consumes any pending final-layer combine and updates res_hc for out_hidden.
+        final_out_pend = pend;
     }
 
-    ggml_tensor * final = lb.output_mix(res_hc, xn_next);
+    ggml_tensor * final = lb.output_mix(res_hc, xn_next, &final_out_pend);
     ggml_tensor * last = final->ne[1] > 1 && !verify
         ? ggml_view_2d(ctx, final, w.n_embd, 1, final->nb[1], (size_t) (final->ne[1] - 1) * final->nb[1])
         : final;
@@ -4124,7 +4234,7 @@ static MoeSplitPlan qwen4exp_batched_split_plan(const Qwen4ExpWeights & w, const
 // The multi-slot decode graph's nodes and inputs, in `ctx` and `ws`; nothing is allocated. Each slot's rows run the
 // layer pieces a solo decode step runs (Qwen4ExpLayerBuilder), with the attention, the recurrence and PLE's
 // convolution against the slot's own cache.
-static bool build_batched_decode_nodes(ggml_context * ctx, const Qwen4ExpWeights & w,
+static bool build_batched_decode_nodes(ggml_backend_t backend, ggml_context * ctx, const Qwen4ExpWeights & w,
         Qwen4ExpCache * const * caches, int n_slots, bool has_ple, bool use_qsa,
         const std::vector<int64_t> & spans, bool with_hidden, const MoeSplitPlan & split_plan,
         Qwen4ExpBatchedDecodeWorkspace & ws) {
@@ -4186,20 +4296,24 @@ static bool build_batched_decode_nodes(ggml_context * ctx, const Qwen4ExpWeights
         int s0 = 0, n = 0;
         ggml_tensor * res_hc = nullptr, * xn_next = nullptr, * inject = nullptr;
         ggml_tensor * positions = nullptr, * remote_positions = nullptr, * ids = nullptr, * routed = nullptr;
+        HcPending pend;
         Qwen4ExpMoeRoute route;
     };
     const int n_groups = std::clamp(split_plan.n_groups, 1, std::max(1, n_slots));
     std::vector<SlotGroup> groups((size_t) n_groups);
+    int64_t max_gn = 0;
     for (int g = 0, s0 = 0; g < n_groups; ++g) {
         SlotGroup & G = groups[(size_t) g];
         G.s0 = s0;
         G.n = n_slots / n_groups + (g < n_slots % n_groups ? 1 : 0);
         s0 += G.n;
+        max_gn = std::max<int64_t>(max_gn, G.n);
         ggml_tensor * emb = ggml_view_2d(ctx, ws.inp_emb, w.n_embd, G.n, ws.inp_emb->nb[1],
                                          (size_t) G.s0 * ws.inp_emb->nb[1]);
         G.res_hc = repeat_dim1(ctx, ggml_reshape_3d(ctx, emb, w.n_embd, 1, G.n), w.n_hc);
         if (ws.slot_ids) G.ids = ggml_view_1d(ctx, ws.slot_ids, G.n, (size_t) G.s0 * ws.slot_ids->nb[0]);
     }
+    lb.hcb = !split_plan.use_multi_backend_sched && hc_boundary_on(backend, w, max_gn);
 
     // A group's attention half on the target, and its FFN: the router and shared expert when the routed experts run
     // on the expert device, else the whole FFN half.
@@ -4225,7 +4339,8 @@ static bool build_batched_decode_nodes(ggml_context * ctx, const Qwen4ExpWeights
             G.res_hc = rows;
             G.xn_next = nullptr;
         }
-        ggml_tensor * cur = lb.attn_input(il, G.res_hc, G.xn_next, G.inject);
+        ggml_tensor * cur_q8 = nullptr;
+        ggml_tensor * cur = lb.attn_input(il, G.res_hc, G.xn_next, G.inject, &G.pend, &cur_q8);
 
         if (L.is_full_attention) {
             const int fi = lb.full_idx[il];
@@ -4269,9 +4384,9 @@ static bool build_batched_decode_nodes(ggml_context * ctx, const Qwen4ExpWeights
                     }
                     if (ws.qsa_params) qsa_ptrs = slot_qsa_remote.data();
                 }
-                ggml_tensor * qfull = mm(ctx, L.wq, cur);
-                ggml_tensor * kraw = mm(ctx, L.wk, cur);
-                ggml_tensor * vraw = mm(ctx, L.wv, cur);
+                ggml_tensor * qfull = mm_q8(ctx, L.wq, cur, cur_q8);
+                ggml_tensor * kraw = mm_q8(ctx, L.wk, cur, cur_q8);
+                ggml_tensor * vraw = mm_q8(ctx, L.wv, cur, cur_q8);
                 if (gf && cur->ne[1] <= QWEN4EXP_MTP_MAX_VERIFY) {
                     ggml_build_forward_expand(gf, qfull);
                     ggml_build_forward_expand(gf, kraw);
@@ -4285,7 +4400,7 @@ static bool build_batched_decode_nodes(ggml_context * ctx, const Qwen4ExpWeights
             // Dense input projections are batched; with stacked slot states the conv and
             // recurrence run once for the group, else each slot's sees one row and its own state.
             const int li = lb.lin_idx[il];
-            const Qwen4ExpLinearProj p = linear_attn_proj(ctx, gf, cur, L, /*step_rows=*/true);
+            const Qwen4ExpLinearProj p = linear_attn_proj(ctx, gf, cur, L, /*step_rows=*/true, cur_q8);
             ggml_tensor * qkv = p.qkv, * z = p.z;
             ggml_tensor * beta = p.beta ? p.beta : ggml_view_2d(ctx, p.ab, w.linear_value_heads, n, p.ab->nb[1],
                                                                 (size_t) w.linear_value_heads * sizeof(float));
@@ -4305,7 +4420,7 @@ static bool build_batched_decode_nodes(ggml_context * ctx, const Qwen4ExpWeights
             cur = mm(ctx, L.ssm_out, rows);
         }
         if (!split_moe || !qwen4exp_split_layer(L, w)) {
-            G.res_hc = lb.ffn_half(il, cur, G.inject, G.res_hc, n, G.xn_next);
+            G.res_hc = lb.ffn_half(il, cur, G.inject, G.res_hc, n, G.xn_next, &G.pend);
             return;
         }
         cur = lb.ffn_input(il, cur, G.inject, G.res_hc, n);
@@ -4338,12 +4453,22 @@ static bool build_batched_decode_nodes(ggml_context * ctx, const Qwen4ExpWeights
         }
     }
 
-    ggml_tensor * xn_next = nullptr, * res_hc = nullptr;
-    for (const SlotGroup & G : groups) {
-        xn_next = !G.xn_next ? nullptr : xn_next ? ggml_concat(ctx, xn_next, G.xn_next, 2) : G.xn_next;
-        res_hc = res_hc ? ggml_concat(ctx, res_hc, G.res_hc, 2) : G.res_hc;
+    ggml_tensor * mixed = nullptr, * res_hc = nullptr;
+    if (lb.hcb) {
+        for (SlotGroup & G : groups) {
+            ggml_tensor * m = lb.output_mix(G.res_hc, G.xn_next, &G.pend);
+            mixed = mixed ? ggml_concat(ctx, mixed, m, 1) : m;
+            res_hc = res_hc ? ggml_concat(ctx, res_hc, G.res_hc, 2) : G.res_hc;
+        }
+    } else {
+        ggml_tensor * xn_next = nullptr;
+        for (const SlotGroup & G : groups) {
+            xn_next = !G.xn_next ? nullptr : xn_next ? ggml_concat(ctx, xn_next, G.xn_next, 2) : G.xn_next;
+            res_hc = res_hc ? ggml_concat(ctx, res_hc, G.res_hc, 2) : G.res_hc;
+        }
+        mixed = lb.output_mix(res_hc, xn_next);
     }
-    ws.logits = build_lm_head(ctx, gf, w, lb.output_mix(res_hc, xn_next),
+    ws.logits = build_lm_head(ctx, gf, w, mixed,
                               split_plan.split_lm_head ? &ws.expert_nodes : nullptr);
     ggml_set_output(ws.logits);
     ggml_build_forward_expand(gf, ws.logits);
@@ -4371,7 +4496,7 @@ static bool build_batched_decode_graph(ggml_backend_t backend, const Qwen4ExpWei
         const std::vector<int64_t> & spans, bool with_hidden, const MoeSplitPlan & split_plan,
         Qwen4ExpBatchedDecodeWorkspace & ws) {
     ggml_context * ctx = graph_context(&ws, backend, w, caches[0]->max_ctx, /*verify=*/true);
-    if (!ctx || !build_batched_decode_nodes(ctx, w, caches, n_slots, has_ple, use_qsa, spans, with_hidden,
+    if (!ctx || !build_batched_decode_nodes(backend, ctx, w, caches, n_slots, has_ple, use_qsa, spans, with_hidden,
                                             split_plan, ws)) {
         return false;
     }
@@ -4409,7 +4534,7 @@ Qwen4ExpGraphMemory qwen4exp_batched_graph_memory(ggml_backend_t backend, const 
     std::vector<Qwen4ExpCache *> caches((size_t) n_slots, &cache);
     Qwen4ExpBatchedDecodeWorkspace plan;
     const MoeSplitPlan split_plan = qwen4exp_batched_split_plan(w, cache, n_slots, 1, false);
-    if (build_batched_decode_nodes(ctx, w, caches.data(), n_slots,
+    if (build_batched_decode_nodes(backend, ctx, w, caches.data(), n_slots,
             w.ple_reader.available() && !cache.ple_layer_ids.empty(), w.qsa,
             std::vector<int64_t>((size_t) n_slots, batched_span(cache, pos, qsa)), /*with_hidden=*/true,
             split_plan, plan)) {
@@ -4747,7 +4872,7 @@ ggml_tensor * build_full_attn_verify(ggml_context * c, ggml_cgraph * gf, ggml_te
 // decode step's do); each group runs a solo verify's layer pieces over its rows, with each slot's attention rows,
 // recurrence and PLE convolution against the slot's own cache. `spans`: each row's (verify_row_spans). top_n > 0 adds
 // each row's top_n candidates.
-bool build_batched_verify_nodes(ggml_context * ctx, const Qwen4ExpWeights & w, Qwen4ExpCache * const * caches,
+bool build_batched_verify_nodes(ggml_backend_t backend, ggml_context * ctx, const Qwen4ExpWeights & w, Qwen4ExpCache * const * caches,
         int n_slots, int R, bool has_ple, const std::vector<int64_t> & spans, int top_n,
         const MoeSplitPlan & split_plan, Qwen4ExpBatchedDecodeWorkspace & ws) {
     const bool split_moe = split_plan.split_moe_experts;
@@ -4788,18 +4913,24 @@ bool build_batched_verify_nodes(ggml_context * ctx, const Qwen4ExpWeights & w, Q
         // Its dense rows' masks (one input; null when every row is QSA), and their copy on the expert device for the
         // layers that run there: the rows' views of it do not cross on their own (a split takes at most 30 inputs).
         ggml_tensor * mask = nullptr, * mask_remote = nullptr;
+        HcPending pend;
         Qwen4ExpMoeRoute route;
     };
-    const int per_group = std::max(1, verify_group_rows(offload_groups) / R);
+    const int max_group_rows = !split_plan.use_multi_backend_sched && hc_boundary_on(backend, w, 1)
+        ? std::min(verify_group_rows(offload_groups), (int) GGML_HC_BOUNDARY_MAX_T)
+        : verify_group_rows(offload_groups);
+    const int per_group = std::max(1, max_group_rows / R);
     int n_groups = (n_slots + per_group - 1) / per_group;
     if (offload_groups && n_groups < 2 && n_slots >= 2) n_groups = 2;
     std::vector<SlotGroup> groups((size_t) n_groups);
+    int64_t max_gn = 0;
     for (int g = 0, s0 = 0; g < n_groups; ++g) {
         SlotGroup & G = groups[(size_t) g];
         G.s0 = s0;
         G.ns = n_slots / n_groups + (g < n_slots % n_groups ? 1 : 0);
         s0 += G.ns;
         const int64_t n = (int64_t) G.ns * R;
+        max_gn = std::max(max_gn, n);
         int64_t span = 0;
         for (int64_t r = (int64_t) G.s0 * R; r < (int64_t) (G.s0 + G.ns) * R; ++r)
             span = std::max(span, spans[(size_t) r]);
@@ -4812,6 +4943,7 @@ bool build_batched_verify_nodes(ggml_context * ctx, const Qwen4ExpWeights & w, Q
                                          (size_t) G.s0 * R * ws.inp_emb->nb[1]);
         G.res_hc = repeat_dim1(ctx, ggml_reshape_3d(ctx, emb, w.n_embd, 1, n), w.n_hc);
     }
+    lb.hcb = !split_plan.use_multi_backend_sched && hc_boundary_on(backend, w, max_gn);
 
     auto stage_r = [&](SlotGroup & G, int il) {
         const Qwen4ExpLayer & L = w.layers[il];
@@ -4831,7 +4963,8 @@ bool build_batched_verify_nodes(ggml_context * ctx, const Qwen4ExpWeights & w, Q
             G.res_hc = rows;
             G.xn_next = nullptr;
         }
-        ggml_tensor * cur = lb.attn_input(il, G.res_hc, G.xn_next, G.inject);
+        ggml_tensor * cur_q8 = nullptr;
+        ggml_tensor * cur = lb.attn_input(il, G.res_hc, G.xn_next, G.inject, &G.pend, &cur_q8);
         if (L.is_full_attention) {
             const int fi = lb.full_idx[il];
             if (caches[0]->remote(fi) && G.inject) ggml_build_forward_expand(gf, G.inject);
@@ -4854,9 +4987,9 @@ bool build_batched_verify_nodes(ggml_context * ctx, const Qwen4ExpWeights & w, Q
                     }
                     if (ws.qsa_params) qsa = slot_qsa_remote.data();
                 }
-                ggml_tensor * qfull = mm(ctx, L.wq, cur);
-                ggml_tensor * kraw = mm(ctx, L.wk, cur);
-                ggml_tensor * vraw = mm(ctx, L.wv, cur);
+                ggml_tensor * qfull = mm_q8(ctx, L.wq, cur, cur_q8);
+                ggml_tensor * kraw = mm_q8(ctx, L.wk, cur, cur_q8);
+                ggml_tensor * vraw = mm_q8(ctx, L.wv, cur, cur_q8);
                 if (gf && cur->ne[1] <= QWEN4EXP_MTP_MAX_VERIFY) {
                     ggml_build_forward_expand(gf, qfull);
                     ggml_build_forward_expand(gf, kraw);
@@ -4870,7 +5003,7 @@ bool build_batched_verify_nodes(ggml_context * ctx, const Qwen4ExpWeights & w, Q
             // The input projections run over the group's rows; each slot's conv and recurrence over its own rows and
             // state (writing every row's state to its rollback rows), as its solo verify runs them.
             const int li = lb.lin_idx[il];
-            const Qwen4ExpLinearProj p = linear_attn_proj(ctx, gf, cur, L, /*step_rows=*/true);
+            const Qwen4ExpLinearProj p = linear_attn_proj(ctx, gf, cur, L, /*step_rows=*/true, cur_q8);
             // ssm_out runs once over the group's gated-norm rows (a solo verify's R rows take its F32 path too: the
             // fused F16 one starts at 512 rows).
             ggml_tensor * rows = nullptr;
@@ -4884,7 +5017,7 @@ bool build_batched_verify_nodes(ggml_context * ctx, const Qwen4ExpWeights & w, Q
             cur = ggml_reshape_2d(ctx, mm(ctx, L.ssm_out, rows), w.n_embd, n);
         }
         if (!split_moe || !qwen4exp_split_layer(L, w)) {
-            G.res_hc = lb.ffn_half(il, cur, G.inject, G.res_hc, n, G.xn_next);
+            G.res_hc = lb.ffn_half(il, cur, G.inject, G.res_hc, n, G.xn_next, &G.pend);
             return;
         }
         cur = lb.ffn_input(il, cur, G.inject, G.res_hc, n);
@@ -4922,7 +5055,7 @@ bool build_batched_verify_nodes(ggml_context * ctx, const Qwen4ExpWeights & w, Q
     ggml_tensor * res_hc = nullptr;
     for (SlotGroup & G : groups) {
         Qwen4ExpBatchedDecodeWorkspace::GroupInput out{G.positions, G.s0 * R, G.ns * R};
-        out.logits = build_lm_head(ctx, gf, w, lb.output_mix(G.res_hc, G.xn_next),
+        out.logits = build_lm_head(ctx, gf, w, lb.output_mix(G.res_hc, G.xn_next, &G.pend),
                                    group_split_lm_head ? &ws.expert_nodes : nullptr);
         out.greedy = ggml_argmax(ctx, out.logits);
         if (top_n > 0) {
@@ -4979,7 +5112,7 @@ Qwen4ExpGraphMemory qwen4exp_batched_verify_graph_memory(ggml_backend_t backend,
     std::vector<int32_t> positions((size_t) n_slots, pos);
     Qwen4ExpBatchedDecodeWorkspace plan;
     const MoeSplitPlan split_plan = qwen4exp_batched_split_plan(w, cache, n_slots, rows, /*is_verify=*/true);
-    if (build_batched_verify_nodes(ctx, w, caches.data(), n_slots, rows,
+    if (build_batched_verify_nodes(backend, ctx, w, caches.data(), n_slots, rows,
             w.ple_reader.available() && !cache.ple_layer_ids.empty(),
             verify_row_spans(w, caches.data(), positions.data(), n_slots, rows), kPlanTopN, split_plan, plan)) {
         memory.graph = 0;
@@ -5064,7 +5197,7 @@ Qwen4ExpForwardResult qwen4exp_verify_batched(ggml_backend_t backend, const Qwen
         std::equal(ws.caches.begin(), ws.caches.end(), caches);
     if (!replay) {
         ggml_context * ctx = graph_context(&ws, backend, w, caches[0]->max_ctx, /*verify=*/true);
-        if (!ctx || !build_batched_verify_nodes(ctx, w, caches, n_slots, R, has_ple, spans, top_n, desired_split, ws)) {
+        if (!ctx || !build_batched_verify_nodes(backend, ctx, w, caches, n_slots, R, has_ple, spans, top_n, desired_split, ws)) {
             clear_qwen4exp_batched_decode_workspace(ws);
             return result;
         }
