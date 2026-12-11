@@ -834,6 +834,48 @@ TEST_CASE(ServerUnitFixture, test_tokenizer_deepseek_isolates_digits_and_cjk) {
     }
 }
 
+// A SentencePiece vocabulary (Gemma 4's) writes a character it has no token for as
+// <0xNN> tokens, one per UTF-8 byte, as Hugging Face's byte_fallback does: "a b"
+// (no-break space) is a | <0xC2> | <0xA0> | b. The engine wrote the first byte only.
+TEST_CASE(ServerUnitFixture, test_tokenizer_sentencepiece_byte_fallback_writes_every_byte) {
+    std::vector<std::string> tokens = {"<pad>", "<eos>", "<bos>", "a", "b", "\xE2\x96\x81"};
+    std::vector<uint32_t> types = {3, 3, 3, 1, 1, 1};
+    for (int byte = 0; byte < 256; ++byte) {
+        char buf[8];
+        std::snprintf(buf, sizeof(buf), "<0x%02X>", byte);
+        tokens.push_back(buf);
+        types.push_back(6);  // byte
+    }
+    std::vector<const char *> token_ptrs;
+    for (const auto & token : tokens) token_ptrs.push_back(token.c_str());
+    gguf_context * g = gguf_init_empty();
+    gguf_set_arr_str(g, "tokenizer.ggml.tokens", token_ptrs.data(), (int32_t) tokens.size());
+    gguf_set_arr_data(g, "tokenizer.ggml.token_type", GGUF_TYPE_UINT32,
+                      types.data(), (int32_t) types.size());
+    gguf_set_val_str(g, "tokenizer.ggml.model", "gemma4");
+    gguf_set_val_u32(g, "tokenizer.ggml.bos_token_id", 2);
+    gguf_set_val_u32(g, "tokenizer.ggml.eos_token_id", 1);
+    const std::string path = test_tmp_path("luce_test_sentencepiece_bytes.gguf").string();
+    gguf_write_to_file(g, path.c_str(), /*only_meta=*/false);
+    gguf_free(g);
+
+    Tokenizer tok;
+    TEST_ASSERT(tok.load_from_gguf(path.c_str()));
+    unlink(path.c_str());
+    const auto ids = [&](const std::vector<std::string> & strs) {
+        std::vector<int32_t> out;
+        for (const auto & s : strs) out.push_back(tok.token_to_id(s));
+        return out;
+    };
+    // U+00A0 is two bytes in UTF-8, U+3000 three and U+1F600 four.
+    TEST_ASSERT(tok.encode("a\xC2\xA0" "b") == ids({"a", "<0xC2>", "<0xA0>", "b"}));
+    TEST_ASSERT(tok.encode("a\xE3\x80\x80" "b") == ids({"a", "<0xE3>", "<0x80>", "<0x80>", "b"}));
+    TEST_ASSERT(tok.encode("\xF0\x9F\x98\x80") == ids({"<0xF0>", "<0x9F>", "<0x98>", "<0x80>"}));
+    for (const std::string text : {"a\xC2\xA0" "b", "a\xE3\x80\x80" "b", "\xF0\x9F\x98\x80"}) {
+        TEST_ASSERT(tok.decode(tok.encode(text)) == text);
+    }
+}
+
 TEST_CASE(ServerUnitFixture,
         test_pflash_decoded_span_covers_bpe_merged_first_token) {
     const std::string content =
@@ -2143,6 +2185,89 @@ static std::string concat(const std::vector<std::string> & chunks) {
     std::string out;
     for (const auto & c : chunks) out += c;
     return out;
+}
+
+TEST_CASE(ServerUnitFixture, test_openai_stream_include_usage) {
+    struct Case {
+        json request;
+        bool final_usage;
+        bool null_usage_on_deltas;
+    };
+    const Case cases[] = {
+        {json::object(), true, false},
+        {{{"stream_options", nullptr}}, true, false},
+        {{{"stream_options", {{"include_usage", false}}}}, false, false},
+        {{{"stream_options", {{"include_usage", true}}}}, true, true},
+    };
+    const json response = {
+        {"id", "test_id_001"}, {"created", 1}, {"model", "test-model"},
+        {"choices", json::array({{
+            {"message", {{"role", "assistant"}, {"content", "hello"}}},
+            {"finish_reason", "stop"},
+        }})},
+        {"usage", {{"prompt_tokens", 10}, {"completion_tokens", 1}, {"total_tokens", 11}}},
+    };
+
+    for (const auto & c : cases) {
+        const auto include_usage = openai_stream_include_usage(c.request);
+        auto emitter = make_emitter(ApiFormat::OPENAI_CHAT);
+        emitter.set_openai_stream_usage(include_usage);
+        const std::string start = concat(emitter.emit_start());
+        const std::string tokens = concat(emitter.emit_token("hello"));
+        const std::string generated = start + tokens + concat(emitter.emit_finish(1));
+        const std::string replayed = tool_checks::as_sse(response, include_usage);
+
+        for (const auto & wire : {generated, replayed}) {
+            size_t pos = 0;
+            int usage_count = 0;
+            std::string text;
+            std::string finish_reason;
+            while (wire.compare(pos, 6, "data: ") == 0) {
+                const size_t end = wire.find("\n\n", pos);
+                TEST_ASSERT(end != std::string::npos);
+                const auto payload = wire.substr(pos + 6, end - pos - 6);
+                if (payload == "[DONE]") break;
+                const auto chunk = json::parse(payload);
+                if (chunk.at("choices").empty()) {
+                    ++usage_count;
+                    TEST_ASSERT(chunk.at("usage").at("total_tokens") == 11);
+                } else {
+                    TEST_ASSERT(chunk.contains("usage") == c.null_usage_on_deltas);
+                    if (c.null_usage_on_deltas) TEST_ASSERT(chunk.at("usage").is_null());
+                    const auto & choice = chunk.at("choices").at(0);
+                    text += choice.at("delta").value("content", "");
+                    if (choice.at("finish_reason").is_string()) {
+                        finish_reason = choice.at("finish_reason").get<std::string>();
+                    }
+                }
+                pos = end + 2;
+            }
+            TEST_ASSERT(wire.substr(pos) == "data: [DONE]\n\n");
+            TEST_ASSERT(text == "hello");
+            TEST_ASSERT(finish_reason == "stop");
+            TEST_ASSERT(usage_count == (c.final_usage ? 1 : 0));
+        }
+    }
+}
+
+TEST_CASE(ServerUnitFixture, test_openai_include_usage_does_not_affect_other_formats) {
+    for (const auto format : {ApiFormat::ANTHROPIC, ApiFormat::RESPONSES}) {
+        auto emitter = make_emitter(format);
+        emitter.set_openai_stream_usage(false);
+        emitter.emit_start();
+        emitter.emit_token("hello");
+        TEST_ASSERT(concat(emitter.emit_finish(1)).find("\"usage\"") != std::string::npos);
+    }
+}
+
+TEST_CASE(ServerUnitFixture, test_openai_include_usage_false_with_zero_output) {
+    auto emitter = make_emitter(ApiFormat::OPENAI_CHAT);
+    emitter.set_openai_stream_usage(false);
+    emitter.emit_start();
+    const auto chunks = emitter.emit_finish(0, nullptr, 0);
+    TEST_ASSERT(chunks.size() == 2);
+    TEST_ASSERT(chunks.front().find("\"finish_reason\":\"length\"") != std::string::npos);
+    TEST_ASSERT(chunks.back() == "data: [DONE]\n\n");
 }
 
 // ═══════════════════════════════════════════════════════════════════════
@@ -6724,6 +6849,19 @@ TEST_CASE(ServerUnitFixture, test_parse_request_sampler_tells_no_seed_from_seed_
         {{"temperature", 1.0f}, {"seed", max_seed}}, defaults)) == max_seed);
 }
 
+TEST_CASE(ServerUnitFixture, test_parse_request_sampler_rejects_wrong_non_null_types) {
+    for (const char * field : {"temperature", "top_p", "frequency_penalty",
+                              "presence_penalty", "seed"}) {
+        bool threw = false;
+        try {
+            parse_request_sampler({{field, "invalid"}}, SamplingDefaults{});
+        } catch (const json::type_error &) {
+            threw = true;
+        }
+        TEST_ASSERT(threw);
+    }
+}
+
 // ═══════════════════════════════════════════════════════════════════════
 // sampling_no_thinking: per-card sampler defaults for requests whose final
 // thinking state resolves to OFF (e.g. Qwen3.8-Flash-Next's instruct-mode
@@ -6829,6 +6967,34 @@ TEST_CASE(ServerUnitFixture, test_sampler_defaults_no_thinking_applied_when_thin
     TEST_ASSERT(sampler.top_k == 20);
     TEST_ASSERT(std::fabs(sampler.pres_pen - 1.5f) < 0.001f);
     TEST_ASSERT(std::fabs(sampler.rep_pen - 1.0f) < 0.001f);
+}
+
+TEST_CASE(ServerUnitFixture, test_null_sampler_fields_use_thinking_mode_defaults) {
+    const ServerConfig config = qwen4exp_dual_sampling_config();
+    const json body = {
+        {"temperature", nullptr},
+        {"top_p", nullptr},
+        {"frequency_penalty", nullptr},
+        {"presence_penalty", nullptr},
+        {"seed", nullptr},
+    };
+
+    const SamplerCfg on_sampler = resolve_request_sampler(body, config);
+    TEST_ASSERT(on_sampler.temp == config.sampler_defaults.temperature);
+    TEST_ASSERT(on_sampler.top_p == config.sampler_defaults.top_p);
+    TEST_ASSERT(on_sampler.pres_pen == config.sampler_defaults.presence_penalty);
+    TEST_ASSERT(on_sampler.freq_pen == 0.0f);
+    TEST_ASSERT(!on_sampler.has_seed);
+
+    json thinking_off = body;
+    thinking_off["chat_template_kwargs"] = {{"enable_thinking", false}};
+    thinking_off["seed"] = 0;
+    const SamplerCfg off_sampler = resolve_request_sampler(thinking_off, config);
+    TEST_ASSERT(off_sampler.temp == config.sampler_defaults_no_thinking.temperature);
+    TEST_ASSERT(off_sampler.top_p == config.sampler_defaults_no_thinking.top_p);
+    TEST_ASSERT(off_sampler.pres_pen == config.sampler_defaults_no_thinking.presence_penalty);
+    TEST_ASSERT(off_sampler.freq_pen == 0.0f);
+    TEST_ASSERT(off_sampler.has_seed && off_sampler.seed == 0);
 }
 
 TEST_CASE(ServerUnitFixture, test_sampler_explicit_fields_win_in_both_thinking_modes) {
@@ -7064,6 +7230,29 @@ TEST_CASE(ServerUnitFixture, test_qwen4exp_template_effort_mapping) {
     TEST_ASSERT(qwen4exp_template_effort("max") == "xhigh");
 }
 
+// reasoning_effort="off" disables thinking only for codecs that advertise it (Qwen4);
+// Qwen3.8 and Qwen3.5 keep their existing fallback behavior.
+TEST_CASE(ServerUnitFixture, test_reasoning_effort_off_scoped_to_qwen4) {
+    auto resolve_with = [](const char * arch, const char * codec, const json & body) {
+        ServerConfig config = deepseek_reasoning_test_config();
+        config.arch = arch;
+        config.chat_codec = codec;
+        ParsedRequest req;
+        req.max_output = 1000;
+        apply_request_reasoning(body, config, req);
+        return req;
+    };
+    const json off_body = {{"reasoning_effort", "off"}};
+    const ParsedRequest q4 = resolve_with("qwen4exp", "qwen4", off_body);
+    TEST_ASSERT(!q4.thinking_enabled && !q4.thinking_opt_in && q4.reasoning_effort.empty());
+
+    const ParsedRequest q38 = resolve_with("qwen4exp", "qwen3.8", off_body);
+    TEST_ASSERT(q38.thinking_enabled && q38.thinking_opt_in && q38.reasoning_effort == "high");
+
+    const ParsedRequest q35 = resolve_with("qwen35", "qwen3.5", off_body);
+    TEST_ASSERT(q35.thinking_enabled && q35.thinking_opt_in && q35.reasoning_effort == "high");
+}
+
 // The Jinja path hands the reasoning effort to the template only when one is set (templates default it themselves).
 TEST_CASE(ServerUnitFixture, test_jinja_render_passes_reasoning_effort) {
     const std::string tmpl = "{% if reasoning_effort is defined %}{{ reasoning_effort }}{% else %}unset{% endif %}";
@@ -7277,6 +7466,194 @@ TEST_CASE(ServerUnitFixture, test_qwen_template_toggles_remain_renderer_only) {
     TEST_ASSERT(explicit_effort.reasoning_effort == "max");
     TEST_ASSERT(explicit_effort.per_req_phase1_cap == 500);
     TEST_ASSERT(explicit_effort.thinking_opt_in);
+}
+
+TEST_CASE(ServerUnitFixture, test_default_reasoning_effort_applies_without_overriding_client) {
+    TEST_ASSERT(ServerConfig::is_valid_reasoning_effort("none"));
+    TEST_ASSERT(ServerConfig::is_valid_reasoning_effort("low"));
+    TEST_ASSERT(ServerConfig::is_valid_reasoning_effort("medium"));
+    TEST_ASSERT(ServerConfig::is_valid_reasoning_effort("high"));
+    TEST_ASSERT(ServerConfig::is_valid_reasoning_effort("x-high"));
+    TEST_ASSERT(ServerConfig::is_valid_reasoning_effort("max"));
+    TEST_ASSERT(!ServerConfig::is_valid_reasoning_effort(""));
+    TEST_ASSERT(!ServerConfig::is_valid_reasoning_effort("auto"));
+    TEST_ASSERT(!ServerConfig::is_valid_reasoning_effort("turbo"));
+
+    ServerConfig config = deepseek_reasoning_test_config();
+    config.arch = "qwen35";
+    config.default_reasoning_effort = "high";
+
+    // No thinking/reasoning field -> server default applies.
+    {
+        ParsedRequest req;
+        req.max_output = 2048;
+        apply_request_reasoning(json::object(), config, req);
+        TEST_ASSERT(req.thinking_enabled);
+        TEST_ASSERT(req.thinking_opt_in);
+        TEST_ASSERT(req.reasoning_effort == "high");
+        TEST_ASSERT(req.per_req_phase1_cap == config.effort_tiers.high);
+    }
+
+    // Claude Code's adaptive thinking leaves the choice to the server default.
+    {
+        ParsedRequest req;
+        req.max_output = 2048;
+        apply_request_reasoning({{"thinking", {{"type", "adaptive"}}}}, config, req);
+        TEST_ASSERT(req.thinking_enabled);
+        TEST_ASSERT(req.reasoning_effort == "high");
+    }
+
+    // Explicit client reasoning_effort overrides the server default.
+    {
+        ParsedRequest req;
+        req.max_output = 2048;
+        apply_request_reasoning({{"reasoning_effort", "low"}}, config, req);
+        TEST_ASSERT(req.thinking_enabled);
+        TEST_ASSERT(req.reasoning_effort == "low");
+        TEST_ASSERT(req.per_req_phase1_cap == config.effort_tiers.low);
+    }
+
+    // Explicit client disable (reasoning_effort="none", thinking.type="disabled",
+    // chat_template_kwargs.enable_thinking=false) overrides the server default.
+    const json client_disables[] = {
+        {{"reasoning_effort", "none"}},
+        {{"thinking", {{"type", "disabled"}}}},
+        {{"chat_template_kwargs", {{"enable_thinking", false}}}},
+    };
+    for (const auto & body : client_disables) {
+        ParsedRequest req;
+        req.max_output = 2048;
+        apply_request_reasoning(body, config, req);
+        TEST_ASSERT(!req.thinking_enabled);
+        TEST_ASSERT(req.reasoning_effort.empty());
+        TEST_ASSERT(!req.thinking_opt_in);
+    }
+
+    // Server default "none" disables thinking even on models that think by default (qwen4exp),
+    // while still honoring an explicit client opt-in.
+    ServerConfig flash_cfg = deepseek_reasoning_test_config();
+    flash_cfg.arch = "qwen4exp";
+    flash_cfg.default_reasoning_effort = "none";
+    {
+        ParsedRequest req;
+        req.max_output = 2048;
+        apply_request_reasoning(json::object(), flash_cfg, req);
+        TEST_ASSERT(!req.thinking_enabled);
+        TEST_ASSERT(req.reasoning_effort.empty());
+        TEST_ASSERT(!req.thinking_opt_in);
+    }
+    {
+        ParsedRequest req;
+        req.max_output = 2048;
+        apply_request_reasoning({{"reasoning_effort", "high"}}, flash_cfg, req);
+        TEST_ASSERT(req.thinking_enabled);
+        TEST_ASSERT(req.thinking_opt_in);
+        TEST_ASSERT(!req.reasoning_effort.empty());
+    }
+
+    // /props reports reasoning.default as null when unset and the tier when set.
+    Tokenizer tok;
+    PrefixCache pc(0, tok);
+    ToolMemory tm;
+    ServerConfig unset_cfg;
+    unset_cfg.arch = "deepseek4";
+    TEST_ASSERT(build_props_body(unset_cfg, pc, tm)["reasoning"]["default"].is_null());
+    unset_cfg.default_reasoning_effort = "none";
+    TEST_ASSERT(build_props_body(unset_cfg, pc, tm)["reasoning"]["default"] == "none");
+    unset_cfg.default_reasoning_effort = "high";
+    TEST_ASSERT(build_props_body(unset_cfg, pc, tm)["reasoning"]["default"] == "high");
+
+    // Finding 2: Anthropic /v1/messages output_config.effort overrides the server default.
+    {
+        ServerConfig max_cfg = deepseek_reasoning_test_config();
+        max_cfg.arch = "qwen35";
+        max_cfg.default_reasoning_effort = "max";
+        ParsedRequest req;
+        req.format = ApiFormat::ANTHROPIC;
+        req.max_output = 2048;
+        const json body = {
+            {"thinking", {{"type", "adaptive"}}},
+            {"output_config", {{"effort", "low"}}},
+        };
+        apply_request_reasoning(body, max_cfg, req);
+        TEST_ASSERT(req.thinking_enabled);
+        TEST_ASSERT(req.thinking_opt_in);
+        TEST_ASSERT(req.reasoning_effort == "low");
+        TEST_ASSERT(req.per_req_phase1_cap == max_cfg.effort_tiers.low);
+    }
+    // Explicit thinking.type="disabled" still wins over output_config.effort.
+    {
+        ServerConfig max_cfg = deepseek_reasoning_test_config();
+        max_cfg.arch = "qwen35";
+        max_cfg.default_reasoning_effort = "max";
+        ParsedRequest req;
+        req.format = ApiFormat::ANTHROPIC;
+        req.max_output = 2048;
+        const json body = {
+            {"thinking", {{"type", "disabled"}}},
+            {"output_config", {{"effort", "low"}}},
+        };
+        apply_request_reasoning(body, max_cfg, req);
+        TEST_ASSERT(!req.thinking_enabled);
+        TEST_ASSERT(req.reasoning_effort.empty());
+        TEST_ASSERT(!req.thinking_opt_in);
+    }
+
+    // Finding 4: Valid thinking.reply_budget keeps model-default thinking enabled even when --reasoning-effort none is set.
+    {
+        ParsedRequest req;
+        req.max_output = 2048;
+        apply_request_reasoning({{"thinking", {{"reply_budget", 50}}}}, flash_cfg, req);
+        TEST_ASSERT(req.thinking_enabled);
+        TEST_ASSERT(req.thinking_opt_in);
+        TEST_ASSERT(req.per_req_reply_budget == 50);
+    }
+    {
+        ParsedRequest req;
+        req.max_output = 2048;
+        apply_request_reasoning({{"thinking", {{"reply_budget", -1}}}}, flash_cfg, req);
+        TEST_ASSERT(!req.thinking_enabled);
+        TEST_ASSERT(req.per_req_reply_budget == -1);
+    }
+
+    // Finding 3: PFlash passthrough forwards the server default when the client omitted reasoning controls.
+    {
+        ParsedRequest req;
+        req.max_output = 2048;
+        req.raw_body = {{"model", "m"}, {"messages", {{{"role", "user"}, {"content", "hi"}}}}};
+        apply_request_reasoning(req.raw_body, flash_cfg, req);
+        const json forwarded =
+            http_detail::pflash_passthrough_body(flash_cfg, req, "upstream-m", 0);
+        TEST_ASSERT(forwarded["model"] == "upstream-m");
+        TEST_ASSERT(forwarded["reasoning_effort"] == "none");
+    }
+    {
+        ParsedRequest req;
+        req.max_output = 2048;
+        req.raw_body = {
+            {"model", "m"},
+            {"chat_template_kwargs", {{"enable_thinking", true}}},
+            {"messages", {{{"role", "user"}, {"content", "hi"}}}},
+        };
+        apply_request_reasoning(req.raw_body, flash_cfg, req);
+        const json forwarded =
+            http_detail::pflash_passthrough_body(flash_cfg, req, "upstream-m", 0);
+        TEST_ASSERT(!forwarded.contains("reasoning_effort"));
+        TEST_ASSERT(forwarded["chat_template_kwargs"]["enable_thinking"] == true);
+    }
+    {
+        ParsedRequest req;
+        req.max_output = 2048;
+        req.raw_body = {
+            {"model", "m"},
+            {"reasoning_effort", "low"},
+            {"messages", {{{"role", "user"}, {"content", "hi"}}}},
+        };
+        apply_request_reasoning(req.raw_body, flash_cfg, req);
+        const json forwarded =
+            http_detail::pflash_passthrough_body(flash_cfg, req, "upstream-m", 0);
+        TEST_ASSERT(forwarded["reasoning_effort"] == "low");
+    }
 }
 
 TEST_CASE(ServerUnitFixture, test_pflash_placement_same_backend_local) {
@@ -7786,11 +8163,13 @@ TEST_CASE(ServerUnitFixture, test_qwen4exp_qsa_batch_boundary) {
     TEST_ASSERT(!qwen4exp_can_batch(w, spans, 2, true, true));
     TEST_ASSERT(!qwen4exp_can_batch(w, spans, 2, false));
     spans[0].n_tokens = 1;
-    Qwen4ExpForwardSegment rows[5] = {spans[0], spans[1], spans[0], spans[1], spans[0]};
+    Qwen4ExpForwardSegment rows[kQwen4ExpMaxBatchedSlots + 1];
+    for (int i = 0; i <= kQwen4ExpMaxBatchedSlots; ++i) rows[i] = (i & 1) ? spans[1] : spans[0];
     TEST_ASSERT(qwen4exp_can_batch(w, rows, 4, true));
     TEST_ASSERT(qwen4exp_can_batch(w, rows, 3, true));
-    TEST_ASSERT(!qwen4exp_can_batch(w, rows, 5, true)); // batch-invariant MMID ceiling
-    TEST_ASSERT(!qwen4exp_can_batch(w, rows, 5, false));
+    TEST_ASSERT(qwen4exp_can_batch(w, rows, kQwen4ExpMaxBatchedSlots, true));
+    TEST_ASSERT(!qwen4exp_can_batch(w, rows, kQwen4ExpMaxBatchedSlots + 1, true));
+    TEST_ASSERT(!qwen4exp_can_batch(w, rows, kQwen4ExpMaxBatchedSlots + 1, false));
     w.indexer_top_k = 1024;
     spans[0].pos0 = 1026;
     spans[0].n_tokens = 1;
@@ -7908,6 +8287,21 @@ TEST_CASE(ServerUnitFixture, test_qwen4exp_mtp_sidecar_pick) {
                 "mtp-a-Q8_0.gguf");
     TEST_ASSERT(pick_qwen4exp_mtp_sidecar({"mtp-.gguf", "mtp-x.bin", "Qwen3.8-Flash-Next.gguf"}).empty());
     TEST_ASSERT(pick_qwen4exp_mtp_sidecar({}).empty());
+}
+
+TEST_CASE(ServerUnitFixture, test_qwen4exp_ple_table_validation) {
+    std::string err;
+    const std::vector<int64_t> offsets = {0, 1000};
+    const std::vector<int64_t> vocabs  = {1000, 500};
+    TEST_ASSERT(qwen4exp_validate_ple_table(32, 1500, 32, offsets, vocabs, err));
+    // Mismatched row width (wider or narrower than trunk's ple_head_dim) must fail at load time.
+    TEST_ASSERT(!qwen4exp_validate_ple_table(64, 1500, 32, offsets, vocabs, err));
+    TEST_ASSERT(!qwen4exp_validate_ple_table(16, 1500, 32, offsets, vocabs, err));
+    // Table with fewer rows than offset + vocab_size must fail.
+    TEST_ASSERT(!qwen4exp_validate_ple_table(32, 1499, 32, offsets, vocabs, err));
+    // Negative offset or zero vocab size must fail.
+    TEST_ASSERT(!qwen4exp_validate_ple_table(32, 2000, 32, {-1, 0}, vocabs, err));
+    TEST_ASSERT(!qwen4exp_validate_ple_table(32, 2000, 32, offsets, {0, 500}, err));
 }
 
 // The Qwen report adds up the live cache and each snapshot from the buffers
@@ -10457,6 +10851,62 @@ TEST_CASE(ServerUnitFixture, test_chat_codec_tool_checks_keep_tool_order) {
                     prompt);
 }
 
+TEST_CASE(ServerUnitFixture, test_default_reasoning_effort_applies_with_tool_checks) {
+    ChatGoldenTokenizer tok("", kQwenControlTokens, kQwenUserDefinedTokens);
+    const auto corpus = read_chat_golden<nlohmann::ordered_json>("cases.json");
+    auto backend_owner = std::make_unique<ScriptedReplyBackend>();
+    ScriptedReplyBackend & backend = *backend_owner;
+    backend.reply = tok.tokenizer.encode("Done.");
+    backend.reply.push_back(tok.tokenizer.eos_chat_id());
+    LuceEngine engine(std::move(backend_owner));
+    ServerConfig config;
+    config.arch = "qwen35";
+    config.max_ctx = 32768;
+    config.prefix_cache_cap = 0;
+    config.chat_codec = "qwen3.8";
+    config.default_reasoning_effort = "none";
+    TEST_ASSERT(config.tool_checks);
+    HttpServer server(engine, tok.tokenizer, config);
+    server.set_chat_format(chat_format_for_arch(config.arch));
+    TEST_ASSERT(SchedulerTestHarness::start_worker(server));
+
+    const auto run_chat = [&](const nlohmann::ordered_json & body) -> std::string {
+        const size_t before = backend.prompts.size();
+        int sockets[2] = {-1, -1};
+        TEST_ASSERT(socketpair(AF_UNIX, SOCK_STREAM, 0, sockets) == 0);
+        TEST_ASSERT(SchedulerTestHarness::route_body(server, sockets[0], "/v1/chat/completions", body.dump()));
+        close(sockets[0]);
+        char buf[4096];
+        while (read(sockets[1], buf, sizeof(buf)) > 0) {}
+        close(sockets[1]);
+        TEST_ASSERT(backend.prompts.size() > before);
+        return tok.tokenizer.decode(backend.prompts[before]);
+    };
+
+    // Without explicit reasoning fields, tool checks must honor --reasoning-effort none.
+    const std::string default_none_prompt = run_chat({
+        {"model", "test"},
+        {"max_tokens", 64},
+        {"tools", corpus["tools"]},
+        {"messages", {{{"role", "user"}, {"content", "Read /a."}}}},
+    });
+    TEST_ASSERT_MSG(
+        default_none_prompt.find("<|im_start|>assistant\n<think>\n\n</think>\n\n") != std::string::npos,
+        default_none_prompt);
+
+    // An explicit client choice still overrides --reasoning-effort none under tool checks.
+    const std::string explicit_high_prompt = run_chat({
+        {"model", "test"},
+        {"max_tokens", 64},
+        {"reasoning_effort", "high"},
+        {"tools", corpus["tools"]},
+        {"messages", {{{"role", "user"}, {"content", "Read /a."}}}},
+    });
+    TEST_ASSERT_MSG(
+        explicit_high_prompt.find("<|im_start|>assistant\n<think>\n\n</think>\n\n") == std::string::npos,
+        explicit_high_prompt);
+}
+
 // The template's tags spelled in what a request carries (a file in a tool
 // result, earlier reasoning, a call's arguments, a tool's description) stay
 // text, each one alone, as Hugging Face's sanitize_control_tokens writes them.
@@ -10546,6 +10996,49 @@ TEST_CASE(ServerUnitFixture, test_chat_codec_tags_in_request_text_stay_text) {
     const std::string replayed = prompt.text();
     const PromptSpan content = prompt.messages[1].content;
     TEST_ASSERT_MSG(content.begin == replayed.rfind("Done.") && content.end == content.begin + 5, replayed);
+
+    // Qwen4Codec::generated_turn splits at the structural <tool_call> control token,
+    // so literal mentions of "<tool_call>" in ordinary text stay content and do not prevent replay.
+    {
+        const auto q4 = make_chat_codec("qwen4");
+        const int32_t tc_open  = t.token_to_id("<tool_call>");
+        const int32_t tc_close = t.token_to_id("</tool_call>");
+        TEST_ASSERT(tc_open >= 0 && tc_close >= 0);
+        const nlohmann::ordered_json q4_tools = nlohmann::ordered_json::parse(
+            R"([{"type":"function","function":{"name":"read","parameters":{"type":"object","properties":{"path":{"type":"string"}}}}}])");
+        const json q4_tools_plain = json::parse(q4_tools.dump());
+        std::vector<ChatMessage> q4_msgs = {{"user", "Explain tool calls"}};
+        ChatCodecInput q4_in;
+        q4_in.messages = &q4_msgs;
+        q4_in.tools = &q4_tools;
+        q4_in.enable_thinking = true;
+        RenderedPrompt q4_prompt;
+        TEST_ASSERT(q4->render(q4_in, q4_prompt, error));
+
+        // Case 1: literal "<tool_call>" spelled with ordinary text tokens only (no control token).
+        const std::string literal_reply = "The <tool_call> tag starts a call.";
+        std::vector<int32_t> gen1 = {think_close};
+        const auto lit_ids = t.encode(literal_reply, false, {}, {{0, literal_reply.size()}}, {tc_open, tc_close});
+        gen1.insert(gen1.end(), lit_ids.begin(), lit_ids.end());
+        ChatMessage m1;
+        TurnMemory::Turn t1;
+        TEST_ASSERT(q4->generated_turn(q4_prompt.text(), q4_prompt.tokens(t), gen1, t, q4_tools_plain, m1, t1));
+        TEST_ASSERT_MSG(m1.content == literal_reply, m1.content);
+        TEST_ASSERT(m1.tool_calls.empty());
+
+        // Case 2: literal "<tool_call>" before a real structural <tool_call> control token.
+        std::vector<int32_t> gen2 = gen1;
+        gen2.push_back(tc_open);
+        const auto call_body = t.encode("\n<function=read>\n<parameter=path>\n/a\n</parameter>\n</function>\n");
+        gen2.insert(gen2.end(), call_body.begin(), call_body.end());
+        gen2.push_back(tc_close);
+        ChatMessage m2;
+        TurnMemory::Turn t2;
+        TEST_ASSERT(q4->generated_turn(q4_prompt.text(), q4_prompt.tokens(t), gen2, t, q4_tools_plain, m2, t2));
+        TEST_ASSERT_MSG(m2.content == literal_reply, m2.content);
+        TEST_ASSERT(m2.tool_calls.size() == 1 && m2.tool_calls[0].name == "read");
+        TEST_ASSERT(m2.tool_calls[0].arguments.dump() == R"({"path":"/a"})");
+    }
 
     // DeepSeek shows the tags in message text as text too.
     ChatGoldenTokenizer ds("", {"<｜begin▁of▁sentence｜>", "<｜end▁of▁sentence｜>"},
@@ -10995,6 +11488,53 @@ TEST_CASE(ServerUnitFixture, test_chat_golden_qwen38_round_trip) {
         TEST_ASSERT_MSG(got == expected, "qwen3.5 " + name + "=" + value + " -> " + got);
     }
     TEST_ASSERT(calls.tool_calls[0].id.rfind("call_", 0) == 0 && calls.tool_calls[0].id != calls.tool_calls[1].id);
+
+    // Qwen4 codec: compact <think>...</think>, <|im_start|>tool turns, effort high/low/xhigh/off,
+    // and parallel tool calls concatenated without an intervening newline.
+    const auto qwen4 = make_chat_codec("qwen4");
+    TEST_ASSERT(qwen4 && qwen4->id() == "qwen4/1");
+    TEST_ASSERT(qwen4->default_effort() == "high");
+    TEST_ASSERT(qwen4->effort_tiers() == std::vector<std::string>({"low", "high", "xhigh"}));
+    {
+        std::vector<ChatMessage> msgs;
+        ChatMessage u; u.role = "user"; u.content = "Check /a.";
+        ChatMessage a; a.role = "assistant"; a.reasoning_content = "Need to read."; a.content = "Reading.";
+        a.tool_calls.push_back({"call_1", "read", json::parse(R"({"path":"/a"})")});
+        ChatMessage tr; tr.role = "tool"; tr.content = "ok";
+        msgs.push_back(u); msgs.push_back(a); msgs.push_back(tr);
+        const nlohmann::ordered_json ordered_tools = nlohmann::ordered_json::parse(tools.dump());
+        ChatCodecInput in;
+        in.messages = &msgs;
+        in.tools = &ordered_tools;
+        in.enable_thinking = true;
+        in.add_generation_prompt = true;
+        RenderedPrompt rendered;
+        std::string err;
+        TEST_ASSERT_MSG(qwen4->render(in, rendered, err), err);
+        const std::string text = rendered.text();
+        TEST_ASSERT(text.find("<|im_start|>system\nReasoning effort is set to high.\n\n# Tools\n") == 0);
+        TEST_ASSERT(text.find("<|im_start|>assistant\n<think>Need to read.</think>Reading.<tool_call>\n<function=read>\n<parameter=path>\n/a\n</parameter>\n</function>\n</tool_call><|im_end|>\n") != std::string::npos);
+        TEST_ASSERT(text.find("<|im_start|>tool\nok\n<|im_end|>\n") != std::string::npos);
+        TEST_ASSERT(text.size() >= 29 && text.compare(text.size() - 29, 29, "<|im_start|>assistant\n<think>") == 0);
+
+        in.enable_thinking = false;
+        TEST_ASSERT_MSG(qwen4->render(in, rendered, err), err);
+        const std::string off_text = rendered.text();
+        TEST_ASSERT(off_text.find("<|im_start|>system\nReasoning effort is set to off.") == 0);
+        TEST_ASSERT(off_text.size() >= 37 && off_text.compare(off_text.size() - 37, 37, "<|im_start|>assistant\n<think></think>") == 0);
+
+        ChatMessage parsed;
+        TEST_ASSERT(qwen4->parse_turn(
+            "<think>I'm\nthinking</think>Let me check."
+            "<tool_call>\n<function=read>\n<parameter=path>\n/a\n</parameter>\n</function>\n</tool_call>"
+            "<tool_call>\n<function=read>\n<parameter=path>\n/b\n</parameter>\n</function>\n</tool_call>",
+            tools, parsed));
+        TEST_ASSERT(parsed.reasoning_content == "I'm\nthinking");
+        TEST_ASSERT(parsed.content == "Let me check.");
+        TEST_ASSERT(parsed.tool_calls.size() == 2);
+        TEST_ASSERT(parsed.tool_calls[0].arguments.dump() == R"({"path":"/a"})");
+        TEST_ASSERT(parsed.tool_calls[1].arguments.dump() == R"({"path":"/b"})");
+    }
 }
 
 // DeepSeek V4 / V4.1 against DeepSeek's encoder (encoding/encoding_dsv4.py, encoding.py): the
@@ -14573,6 +15113,62 @@ TEST_CASE(ServerUnitFixture, test_disk_session_compressed_snapshot_keeps_ram_reu
     }
     rm_rf(dir);
     unlink(path.c_str());
+}
+
+// Disk prefix cache identity must include the standalone --ple table so restarting
+// with a different shape-compatible PLE file never restores stale KV/recurrent state.
+TEST_CASE(ServerUnitFixture, test_disk_session_ple_path_changes_identity) {
+    const std::string tok_path = write_deepseek_marker_tokenizer_fixture();
+    Tokenizer tokenizer;
+    TEST_ASSERT(tokenizer.load_from_gguf(tok_path.c_str()));
+    const std::string dir = test_tmp_path("luce_test_session_ple_salt").string();
+    const std::string model_file = test_tmp_path("luce_test_ple_model.gguf").string();
+    const std::string ple_a = test_tmp_path("luce_test_ple_a.gguf").string();
+    const std::string ple_b = test_tmp_path("luce_test_ple_b.gguf").string();
+    rm_rf(dir);
+    {
+        std::ofstream(model_file, std::ios::binary) << "MODEL_BYTES_V1";
+        std::ofstream(ple_a, std::ios::binary) << "PLE_TABLE_A_CONTENT";
+        std::ofstream(ple_b, std::ios::binary) << "PLE_TABLE_B_CONTENT";
+    }
+    const std::vector<int32_t> prompt = {1, 100, 3, 101, 4};
+    {
+        auto owner = std::make_unique<DiskPayloadBackend>();
+        auto & backend = *owner;
+        LuceEngine engine(std::move(owner));
+        ServerConfig config = disk_session_config(dir);
+        config.model_path = model_file;
+        config.ple_path = ple_a;
+        HttpServer server(engine, tokenizer, config);
+        TEST_ASSERT(commit_turn(server, backend, prompt) >= 0);
+        SchedulerTestHarness::flush_sessions(server);
+        TEST_ASSERT(SchedulerTestHarness::disk_cache(server).longest_prefix(prompt).len == 5);
+    }
+    {
+        // Same trunk + same PLE file -> disk cache hit.
+        auto owner = std::make_unique<DiskPayloadBackend>();
+        LuceEngine engine(std::move(owner));
+        ServerConfig config = disk_session_config(dir);
+        config.model_path = model_file;
+        config.ple_path = ple_a;
+        HttpServer server(engine, tokenizer, config);
+        TEST_ASSERT(SchedulerTestHarness::disk_cache(server).longest_prefix(prompt).len == 5);
+    }
+    {
+        // Same trunk + different PLE file -> disk cache miss.
+        auto owner = std::make_unique<DiskPayloadBackend>();
+        LuceEngine engine(std::move(owner));
+        ServerConfig config = disk_session_config(dir);
+        config.model_path = model_file;
+        config.ple_path = ple_b;
+        HttpServer server(engine, tokenizer, config);
+        TEST_ASSERT(SchedulerTestHarness::disk_cache(server).longest_prefix(prompt).len == 0);
+    }
+    rm_rf(dir);
+    unlink(model_file.c_str());
+    unlink(ple_a.c_str());
+    unlink(ple_b.c_str());
+    unlink(tok_path.c_str());
 }
 
 TEST_CASE(ServerUnitFixture, test_disk_session_failed_init_keeps_ram_cache_working) {
@@ -18918,6 +19514,77 @@ TEST_CASE(ServerUnitFixture, test_ignore_eos_at_cap_finishes_as_length) {
         }
     }
 }
+
+#if !defined(_WIN32)  // socketpair()
+// A non-streamed reply that matched a stop sequence ended there, as when streamed, even at
+// max_tokens: "stop", and the stream's "end_turn" for Anthropic, not "length" / "max_tokens".
+// The serial path cuts the reply at the stop sequence once generated, so the reply can run
+// on to the cap; under continuous batching the stop sequence can end on the cap token.
+TEST_CASE(ServerUnitFixture, test_nonstream_stop_sequence_at_cap_finishes_as_stop) {
+    const std::string path = write_thinking_tool_tokenizer_fixture();
+    Tokenizer tokenizer;
+    TEST_ASSERT(tokenizer.load_from_gguf(path.c_str()));
+    unlink(path.c_str());
+    std::string failures;
+    struct Case { bool concurrent; bool anthropic; };
+    for (const Case c : {Case{false, false}, Case{false, true}, Case{true, false}, Case{true, true}}) {
+        const bool concurrent = c.concurrent, anthropic = c.anthropic;
+        // No end of turn: the reply runs to max_tokens.
+        const std::vector<int32_t> reply =
+            tokenizer.encode(concurrent ? "Hello END" : "Hello END and more text");
+        std::unique_ptr<MockBackend> backend_owner;
+        if (concurrent) {
+            auto seq_backend = std::make_unique<ScriptedReplySeqBackend>();
+            seq_backend->engine.eos = tokenizer.eos_chat_id();
+            seq_backend->engine.reply = reply;
+            backend_owner = std::move(seq_backend);
+        } else {
+            auto serial_backend = std::make_unique<ScriptedReplyBackend>();
+            serial_backend->reply = reply;
+            backend_owner = std::move(serial_backend);
+        }
+        LuceEngine engine(std::move(backend_owner));
+        ServerConfig config;
+        config.arch = "qwen35";
+        config.max_ctx = 4096;
+        config.prefix_cache_cap = 0;
+        config.admission_coalesce_ms = 0;
+        HttpServer server(engine, tokenizer, config);
+        TEST_ASSERT(SchedulerTestHarness::start_worker(server));
+
+        json body = {
+            {"model", "test"},
+            {"messages", json::array({{{"role", "user"}, {"content", "Say hello."}}})},
+            {"max_tokens", (int) reply.size()},
+            {"chat_template_kwargs", {{"enable_thinking", false}}},
+            {"tool_checks", false},
+        };
+        body[anthropic ? "stop_sequences" : "stop"] = json::array({"END"});
+        int sockets[2] = {-1, -1};
+        TEST_ASSERT(socketpair(AF_UNIX, SOCK_STREAM, 0, sockets) == 0);
+        TEST_ASSERT(SchedulerTestHarness::route(
+            server, sockets[0], anthropic ? "/v1/messages" : "/v1/chat/completions", body));
+        close(sockets[0]);
+        std::string wire;
+        char buf[4096];
+        ssize_t n = 0;
+        while ((n = read(sockets[1], buf, sizeof(buf))) > 0) wire.append(buf, (size_t) n);
+        close(sockets[1]);
+        const size_t body_at = wire.find("\r\n\r\n");
+        TEST_ASSERT_MSG(body_at != std::string::npos, wire);
+        const json response = json::parse(wire.substr(body_at + 4));
+        const bool ok = anthropic
+            ? response["stop_reason"] == "end_turn" && response["content"][0]["text"] == "Hello "
+            : response["choices"][0]["finish_reason"] == "stop" &&
+                  response["choices"][0]["message"]["content"] == "Hello ";
+        if (!ok) {
+            failures += std::string(concurrent ? "concurrent" : "serial") + ", " +
+                        (anthropic ? "anthropic" : "openai") + ": " + response.dump() + "\n";
+        }
+    }
+    TEST_ASSERT_MSG(failures.empty(), failures);
+}
+#endif  // !defined(_WIN32)
 
 TEST_CASE(ServerUnitFixture, test_parse_function_calls_empty_invoke_zero_args) {
     json tools = json::array({

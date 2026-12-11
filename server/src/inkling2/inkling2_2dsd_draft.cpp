@@ -2,6 +2,8 @@
 
 #include "inkling2_2dsd_draft.h"
 
+#include "common/step_graph.h"
+
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
@@ -219,6 +221,7 @@ bool inkling2_2dsd_commit_prefix_kv_from_feats(
 
     const bool ok = (ggml_backend_graph_compute(target_backend, gf) == GGML_STATUS_SUCCESS);
     ggml_gallocr_free(ga);
+    retire_cuda_graph_arena(target_backend, sc, nullptr, 0);
     ggml_free(sc);
     if (ok) cache.dspark_ctx_pos = pos0 + n_tokens;
     return ok;

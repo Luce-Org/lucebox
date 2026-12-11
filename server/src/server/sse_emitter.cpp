@@ -125,6 +125,14 @@ void set_responses_status(json & response, bool hit_output_cap) {
     }
 }
 
+std::optional<bool> openai_stream_include_usage(const json & request) {
+    const auto options = request.find("stream_options");
+    if (options == request.end() || !options->is_object()) return std::nullopt;
+    const auto usage = options->find("include_usage");
+    if (usage == options->end() || !usage->is_boolean()) return std::nullopt;
+    return usage->get<bool>();
+}
+
 // ─── Constructor ────────────────────────────────────────────────────────
 
 SseEmitter::SseEmitter(ApiFormat format,
@@ -295,6 +303,7 @@ std::string SseEmitter::format_openai_delta(const json & delta, const char * fin
             {"finish_reason", finish ? json(finish) : json(nullptr)}
         }})}
     };
+    if (openai_include_usage_ == true) chunk["usage"] = nullptr;
     return sse_data(chunk.dump());
 }
 
@@ -1211,25 +1220,26 @@ std::vector<std::string> SseEmitter::emit_finish(int completion_tokens,
     case ApiFormat::OPENAI_CHAT: {
         // Finish reason chunk
         out.push_back(format_openai_delta(json::object(), fr.c_str()));
-        // Usage chunk — includes timings sub-object when caller supplied
-        // generation wall-clock breakdown (see spec §6.3).
-        json usage_body = {
-            {"prompt_tokens", prompt_tokens_},
-            {"completion_tokens", completion_tokens},
-            {"total_tokens", prompt_tokens_ + completion_tokens}
-        };
-        if (timings) {
-            // OpenAI's field for the prompt tokens a cache served.
-            usage_body["prompt_tokens_details"] = {{"cached_tokens", timings->cached_prefix_tokens}};
-            usage_body["timings"] = build_timings_json(*timings, completion_tokens);
+        // Preserve Lucebox's usage chunk when the caller omits the option.
+        if (openai_include_usage_.value_or(true)) {
+            json usage_body = {
+                {"prompt_tokens", prompt_tokens_},
+                {"completion_tokens", completion_tokens},
+                {"total_tokens", prompt_tokens_ + completion_tokens}
+            };
+            if (timings) {
+                // OpenAI's field for the prompt tokens a cache served.
+                usage_body["prompt_tokens_details"] = {{"cached_tokens", timings->cached_prefix_tokens}};
+                usage_body["timings"] = build_timings_json(*timings, completion_tokens);
+            }
+            json usage = {
+                {"id", request_id_}, {"object", "chat.completion.chunk"},
+                {"created", created_at_}, {"model", model_name_},
+                {"choices", json::array()},
+                {"usage", usage_body}
+            };
+            out.push_back(sse_data(usage.dump()));
         }
-        json usage = {
-            {"id", request_id_}, {"object", "chat.completion.chunk"},
-            {"created", created_at_}, {"model", model_name_},
-            {"choices", json::array()},
-            {"usage", usage_body}
-        };
-        out.push_back(sse_data(usage.dump()));
         out.push_back(sse_data("[DONE]"));
         break;
     }

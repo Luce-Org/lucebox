@@ -444,13 +444,14 @@ bool load_inkling2_gguf(const std::string & path,
     }
 
     // ─── Dual-GPU R9700 + Strix Halo Split Placement ────────────────────
-    // Replicate experts + LM-head tail onto expert_backend (Strix Halo, 96 GiB GTT):
-    //   - T=1 decode runs 100% on R9700 (zero PCIe hops!)
-    //   - T>=2 DSpark verify & prefill splits experts 74% R9700 / 26% Strix concurrently!
-    //   - LM-head tail (21% of vocab rows) runs concurrently on Strix!
+    // Replicate experts onto expert_backend (Strix Halo, 96 GiB GTT):
+    //   - T=1 decode & small verify batches run 100% on R9700 (zero PCIe hops!)
+    //   - Default 75% R9700 (split_exp=96/128) / 25% Strix Halo balances the ~3:1
+    //     GDDR6 (640 GB/s) vs LPDDR5X (210-256 GB/s) bandwidth ratio on large verify batches.
+    //   - Keep 100% of LM_HEAD on R9700 (lm_head_tail=0) so slow hip:1 never
+    //     stalls final logits projection or adds extra scheduler splits/PCIe logits copy.
     if (expert_backend) {
-        // Default 74% R9700 / 26% Strix Halo balances bandwidth & keeps Strix cooler under sustained load.
-        int split_pct = 74;
+        int split_pct = 75;
         if (const char * env_pct = std::getenv("LUCE_INKLING2_SPLIT_PCT")) {
             const int v = std::atoi(env_pct);
             if (v >= 0 && v <= 100) split_pct = v;
@@ -468,13 +469,9 @@ bool load_inkling2_gguf(const std::string & path,
         for (int e = 0; e < split_exp; ++e) lut[e] = e;
         ggml_backend_tensor_set(out.split_hot_lut, lut.data(), 0, lut.size() * sizeof(int32_t));
 
-        // 21% of LM-head rows on Strix (rounded to 64 rows) balances R9700 (580 GB/s) & Strix (210 GB/s)
-        const bool both_rdna4_rows =
-            out.output->type == GGML_TYPE_Q8_0 &&
-            ggml_backend_cuda_rdna4_rows_device(ggml_backend_cuda_get_device_id(target_backend)) &&
-            ggml_backend_cuda_rdna4_rows_device(ggml_backend_cuda_get_device_id(expert_backend));
-        const int64_t tail_rows = both_rdna4_rows ? ((out.n_vocab_padded * 21) / 100 / 64) * 64 : 0;
-        out.output_tail_rows = tail_rows;
+        // Keep 100% of LM_HEAD on target GPU so expert_backend never stalls final logits.
+        out.output_tail = nullptr;
+        out.output_tail_rows = 0;
 
         const size_t n_exp_t = (size_t) out.n_layer_phys * 2 + 4;
         struct ggml_init_params egp = { n_exp_t * ggml_tensor_overhead() + 4096, nullptr, true };
@@ -488,9 +485,6 @@ bool load_inkling2_gguf(const std::string & path,
             L.exp_down_tail = ggml_new_tensor_3d(
                 out.expert_ctx, L.ffn_down_exps->type,
                 L.ffn_down_exps->ne[0], L.ffn_down_exps->ne[1], L.ffn_down_exps->ne[2]);
-        }
-        if (tail_rows > 0) {
-            out.output_tail = ggml_new_tensor_2d(out.expert_ctx, out.output->type, out.output->ne[0], tail_rows);
         }
 
         out.expert_buf = ggml_backend_alloc_ctx_tensors(out.expert_ctx, expert_backend);
@@ -508,12 +502,6 @@ bool load_inkling2_gguf(const std::string & path,
                 const int64_t tid_dn = gguf_find_tensor(g, L.ffn_down_exps->name);
                 ggml_backend_tensor_set(L.exp_gate_up_tail, mm_bytes + data_offset + gguf_get_tensor_offset(g, tid_gu), 0, ggml_nbytes(L.exp_gate_up_tail));
                 ggml_backend_tensor_set(L.exp_down_tail,    mm_bytes + data_offset + gguf_get_tensor_offset(g, tid_dn), 0, ggml_nbytes(L.exp_down_tail));
-            }
-            if (out.output_tail) {
-                const int64_t tid_out = gguf_find_tensor(g, out.output->name);
-                const size_t row_bytes = ggml_row_size(out.output->type, out.output->ne[0]);
-                const size_t start_off = (size_t) (out.n_vocab_padded - tail_rows) * row_bytes;
-                ggml_backend_tensor_set(out.output_tail, mm_bytes + data_offset + gguf_get_tensor_offset(g, tid_out) + start_off, 0, ggml_nbytes(out.output_tail));
             }
             std::fprintf(stderr,
                 "[inkling2] dual-GPU split ready: split_exp=%d/%d (target=%.0f%%, expert=%.0f%%) lm_head_tail=%lld expert_buf=%.2f GiB\n",

@@ -1,6 +1,8 @@
 #pragma once
 
+#if defined(GGML_USE_CUDA) || defined(GGML_USE_HIP)
 #include "ggml-cuda.h"
+#endif
 
 namespace luce::common {
 
@@ -22,6 +24,7 @@ public:
           override_ds4_mix_(ds4_mix_mmv_max_tokens > 0),
           batch_invariant_(mmvq_batch_invariant),
           override_invariant_width_(mmvq_invariant_max_ncols > 0) {
+#if defined(GGML_USE_CUDA) || defined(GGML_USE_HIP)
         if (batch_invariant_) {
             previous_batch_invariant_ =
                 ggml_backend_cuda_set_mmvq_batch_invariant(true);
@@ -47,9 +50,15 @@ public:
             previous_ds4_mix_max_tokens_ =
                 ggml_backend_cuda_set_ds4_mix_mmv_max_tokens_override(ds4_mix_mmv_max_tokens);
         }
+#else
+        (void) mmvq_max_ncols;
+        (void) ds4_mix_mmv_max_tokens;
+        (void) mmvq_invariant_max_ncols;
+#endif
     }
 
     ~ScopedCudaGraphOverrides() {
+#if defined(GGML_USE_CUDA) || defined(GGML_USE_HIP)
         if (override_invariant_width_) {
             ggml_backend_cuda_set_mmvq_invariant_max_ncols(previous_invariant_width_);
         }
@@ -71,6 +80,7 @@ public:
             ggml_backend_cuda_set_graphs_disabled_override(
                 previous_graphs_disabled_);
         }
+#endif
     }
 
     ScopedCudaGraphOverrides(const ScopedCudaGraphOverrides &) = delete;

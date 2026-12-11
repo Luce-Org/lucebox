@@ -9,7 +9,6 @@ authors = [{ name = "Lucebox" }]
 
 dependencies = [
     "luce",
-    "pflash",
 ]
 
 [project.optional-dependencies]
@@ -19,15 +18,18 @@ dev = ["pytest>=8", "mypy>=1.10,<2", "ruff>=0.14,<1"]
 [tool.ruff]
 target-version = "py312"
 line-length = 100
-# Staged lint adoption: the host-CLI / harness tooling is gated now. The
+# Staged lint adoption: the repo scripts and Python tests are gated now. The
 # server-internal and optimization Python (server/scripts, optimizations/*)
 # carries pre-existing style debt and is added to `include` as it is cleaned
 # up. Vendored deps stay excluded permanently (extend-exclude below).
-include = ["harness/**/*.py", "scripts/**/*.py", "conftest.py", "server/test/python/**/*.py"]
+include = [
+    "scripts/**/*.py",
+    "conftest.py",
+    "server/test/python/**/*.py",
+]
 extend-exclude = [
     "server/deps",
     "megakernel",
-    "pflash",
 ]
 
 [tool.ruff.lint]
@@ -37,9 +39,9 @@ extend-exclude = [
 select = ["F", "I", "UP", "B"]
 
 [tool.pytest.ini_options]
-# Repo root on sys.path so tests can import harness/, server/ helpers.
+# Repo root on sys.path so tests can import server/ helpers.
 pythonpath = ["."]
-testpaths = ["server/test/python", "harness", ".github/ci", "optimizations/pflash/tests"]
+testpaths = ["server/test/python", ".github/ci"]
 addopts = "-ra --strict-markers"
 markers = [
     "server: needs a running luce_server (use --base-url URL or --launch MODEL)",
@@ -64,11 +66,10 @@ no-build-isolation-package = ["qwen35-megakernel-bf16"]
 [tool.uv.workspace]
 # Workspace members. Keeping the list to the packages that live in this
 # repo lets `uv lock --check` / `uv sync --frozen` pass.
-members = ["server", "optimizations/megakernel", "optimizations/pflash"]
+members = ["server", "optimizations/megakernel"]
 
 [tool.uv.sources]
 luce = { workspace = true }
-pflash = { workspace = true }
 qwen35-megakernel-bf16 = { workspace = true }
 torch = { index = "pytorch-cu128" }
 

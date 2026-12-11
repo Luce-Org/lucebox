@@ -4,6 +4,7 @@
 #include "inkling2_2dsd_graph.h"
 #include "inkling2_2dsd_draft.h"
 
+#include "common/step_graph.h"
 #include "ggml-cuda.h"
 
 #include <algorithm>
@@ -119,7 +120,7 @@ static ggml_tensor * make_tree_sconv(
     res->src[4] = meta;
     res->src[5] = dyn_taps;
     res->src[6] = addend;
-    set_op_i32(res, 0, 33);
+    set_op_i32(res, 0, 44);
     set_op_i32(res, 1, chan_offset);
     set_op_i32(res, 2, head_dim_dyn);
     set_op_i32(res, 3, m_stride);
@@ -144,7 +145,7 @@ static ggml_tensor * make_tree_sconv_kv_write(
     res->src[5] = dyn_taps;
     res->src[6] = tree_kv;
     res->src[7] = prev_dep;
-    set_op_i32(res, 0, 34);
+    set_op_i32(res, 0, 45);
     set_op_i32(res, 1, chan_offset);
     set_op_i32(res, 2, head_dim);
     set_op_i32(res, 3, n_head_kv);
@@ -1358,6 +1359,7 @@ bool inkling2_2dsd_prefill_chunk(
         if (tail_n > 0) cache.dspark_ctx_pos = pos0 + n_tokens;
     }
     ggml_gallocr_free(ga);
+    retire_cuda_graph_arena(target_backend, c, nullptr, 0);
     ggml_free(c);
     return ok;
 }
@@ -1593,6 +1595,7 @@ bool inkling2_2dsd_prefill_wavefront(
             ggml_backend_tensor_set(inp_meta, meta,            0, sizeof(meta));
             const bool ok = (ggml_backend_graph_compute(target_backend, gf) == GGML_STATUS_SUCCESS);
             ggml_gallocr_free(ga);
+            retire_cuda_graph_arena(target_backend, c, nullptr, 0);
             ggml_free(c);
             if (!ok) { free_ring(); return false; }
         }
@@ -1865,6 +1868,7 @@ bool inkling2_2dsd_prefill_wavefront(
             }
             const bool ok = (ggml_backend_graph_compute(target_backend, gf) == GGML_STATUS_SUCCESS);
             ggml_gallocr_free(ga);
+            retire_cuda_graph_arena(target_backend, c, nullptr, 0);
             ggml_free(c);
             if (!ok) { free_ring(); return false; }
         }
@@ -2156,6 +2160,7 @@ bool inkling2_2dsd_prefill_wavefront(
                 }
             }
             ggml_gallocr_free(ga);
+            retire_cuda_graph_arena(target_backend, c, nullptr, 0);
             ggml_free(c);
             if (!ok) { free_ring(); return false; }
         }

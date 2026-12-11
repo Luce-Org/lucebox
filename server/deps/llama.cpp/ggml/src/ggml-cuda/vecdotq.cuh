@@ -117,6 +117,16 @@ static __device__ __forceinline__ int2 get_int_from_table_16(const int & q4, con
 #endif
 }
 
+static __device__ __forceinline__ int2 ggml_cuda_iq4_nl_decode_16(const uint32_t aux_q4) {
+#if defined(GGML_USE_HIP)
+    return make_int2(
+        (int) ggml_cuda_iq4_nl_decode4(aux_q4),
+        (int) ggml_cuda_iq4_nl_decode4(aux_q4 >> 4));
+#else
+    return get_int_from_table_16((int) aux_q4, kvalues_iq4nl);
+#endif
+}
+
 static __device__ __forceinline__ uint32_t unpack_ksigns(const uint8_t v) {
     // v is a 7 bit int, with the 8th sign being encodable as popcnt
     // with xor we can "correct" the bit instead of having to mask
@@ -1014,9 +1024,14 @@ static __device__ __forceinline__ float vec_dot_q6_K_q8_1_impl_mmvq(
 
         const int vih = ((vh >> (4*i)) << 4) & 0x30303030;
 
+#if defined(GGML_USE_HIP)
+        const int dot_q = ggml_cuda_dp4a(vil | vih, u[i], ggml_cuda_dp4a((int) 0xE0E0E0E0u, u[i], 0));
+        sumf += d8[i] * (dot_q * sc); // SIMD dot product
+#else
         const int vi = __vsubss4((vil | vih), 0x20202020); // vi = (vil | vih) - 32
 
         sumf += d8[i] * (ggml_cuda_dp4a(vi, u[i], 0) * sc); // SIMD dot product
+#endif // defined(GGML_USE_HIP)
     }
 
     return d*sumf;
@@ -1262,6 +1277,22 @@ static __device__ __forceinline__ float vec_dot_q4_K_q8_1(
     v[0] = q4[0];
     v[1] = q4[4];
 
+#if defined(GGML_USE_HIP)
+    const uint4 hdr = *reinterpret_cast<const uint4 *>(bq4_K);
+    half2 dm4;
+    memcpy(&dm4, &hdr.x, sizeof(dm4));
+    const int j = bq8_offset >> 1;
+    const int sh = (j & 1) << 4;
+    const uint32_t w0 = (hdr.y >> sh) & 0xFFFFu;
+    const uint32_t w1 = (hdr.z >> sh) & 0xFFFFu;
+    const uint32_t w2 = (hdr.w >> sh) & 0xFFFFu;
+    const uint32_t mask_lo = -(uint32_t)(j < 2);
+    const uint16_t aux[2] = {
+        (uint16_t) ((mask_lo & (w0 & 0x3f3fu)) | (~mask_lo & ((w2 & 0x0f0fu) | ((w0 & 0xc0c0u) >> 2)))),
+        (uint16_t) ((mask_lo & (w1 & 0x3f3fu)) | (~mask_lo & (((w2 >> 4) & 0x0f0fu) | ((w1 & 0xc0c0u) >> 2))))
+    };
+#else
+    const half2 dm4 = bq4_K->dm;
     const uint16_t * scales = (const uint16_t *)bq4_K->scales;
     uint16_t aux[2];
     const int j = bq8_offset/2;
@@ -1272,9 +1303,11 @@ static __device__ __forceinline__ float vec_dot_q4_K_q8_1(
         aux[0] = ((scales[j+2] >> 0) & 0x0f0f) | ((scales[j-2] & 0xc0c0) >> 2);
         aux[1] = ((scales[j+2] >> 4) & 0x0f0f) | ((scales[j-0] & 0xc0c0) >> 2);
     }
+#endif
     const uint8_t * sc = (const uint8_t *)aux;
     const uint8_t * m  = sc + 2;
 
+#pragma unroll
     for (int i = 0; i < QR4_K; ++i) {
         const block_q8_1 * bq8i = bq8_1 + bq8_offset + i;
         d8[i] = __low2float(bq8i->ds);
@@ -1284,7 +1317,7 @@ static __device__ __forceinline__ float vec_dot_q4_K_q8_1(
         u[2*i+1] = q8[4];
     }
 
-    return vec_dot_q4_K_q8_1_impl_vmmq(v, u, sc, m, bq4_K->dm, d8);
+    return vec_dot_q4_K_q8_1_impl_vmmq(v, u, sc, m, dm4, d8);
 }
 
 static __device__ __forceinline__ float vec_dot_q5_K_q8_1(
@@ -1307,6 +1340,22 @@ static __device__ __forceinline__ float vec_dot_q5_K_q8_1(
     vh[0] = qh[0] >> bq8_offset;
     vh[1] = qh[4] >> bq8_offset;
 
+#if defined(GGML_USE_HIP)
+    const uint4 hdr = *reinterpret_cast<const uint4 *>(bq5_K);
+    half2 dm5;
+    memcpy(&dm5, &hdr.x, sizeof(dm5));
+    const int j = bq8_offset >> 1;
+    const int sh = (j & 1) << 4;
+    const uint32_t w0 = (hdr.y >> sh) & 0xFFFFu;
+    const uint32_t w1 = (hdr.z >> sh) & 0xFFFFu;
+    const uint32_t w2 = (hdr.w >> sh) & 0xFFFFu;
+    const uint32_t mask_lo = -(uint32_t)(j < 2);
+    const uint16_t aux[2] = {
+        (uint16_t) ((mask_lo & (w0 & 0x3f3fu)) | (~mask_lo & ((w2 & 0x0f0fu) | ((w0 & 0xc0c0u) >> 2)))),
+        (uint16_t) ((mask_lo & (w1 & 0x3f3fu)) | (~mask_lo & (((w2 >> 4) & 0x0f0fu) | ((w1 & 0xc0c0u) >> 2))))
+    };
+#else
+    const half2 dm5 = bq5_K->dm;
     const uint16_t * scales = (const uint16_t *)bq5_K->scales;
     uint16_t aux[2];
     const int j = bq8_offset/2;
@@ -1317,6 +1366,7 @@ static __device__ __forceinline__ float vec_dot_q5_K_q8_1(
         aux[0] = ((scales[j+2] >> 0) & 0x0f0f) | ((scales[j-2] & 0xc0c0) >> 2);
         aux[1] = ((scales[j+2] >> 4) & 0x0f0f) | ((scales[j-0] & 0xc0c0) >> 2);
     }
+#endif
     const uint8_t * sc = (const uint8_t *)aux;
     const uint8_t * m  = sc + 2;
 
@@ -1330,7 +1380,7 @@ static __device__ __forceinline__ float vec_dot_q5_K_q8_1(
         u[2*i+1] = q8[4];
     }
 
-    return vec_dot_q5_K_q8_1_impl_vmmq(vl, vh, u, sc, m, bq5_K->dm, d8);
+    return vec_dot_q5_K_q8_1_impl_vmmq(vl, vh, u, sc, m, dm5, d8);
 }
 
 static __device__ __forceinline__ float vec_dot_q6_K_q8_1(

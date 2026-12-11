@@ -544,7 +544,7 @@ struct QnSplitFusionsFixture : CppUnitTestFramework::CommonFixture {
 
     // ── The whole HC low-rank gate and mix on RDNA4 (hc_mix_from_xn): the down product with SCALE and SILU, then the
     // up product with the mix reduce and the q8_1 rows of the projection that reads the mix, in two launches. Node by
-    // node is the reference; the RDNA4 GPUs must fuse at 1..4 columns (several only under batch-invariant products).
+    // node is the reference; the RDNA4 GPUs must fuse at 1..8 columns (several only under batch-invariant products).
     // The fused launches never write the SILU rows, so a graph that reads them back (lo_out) must not fuse. Without
     // cn read back the allocator may put the mix in place on xn (whole rows apart, as in the decode graphs). With
     // from_norm xn is a plain RMS_NORM and MUL (hc_mix, the MTP draft's mixes): the fusion quantizes xn itself, and
@@ -606,7 +606,7 @@ struct QnSplitFusionsFixture : CppUnitTestFramework::CommonFixture {
         };
         const Profile prof(true);
         const Invariant inv(invariant);
-        const bool fuses = ggml_backend_cuda_mmvq_twin_supported(be) && T <= 4 && (T == 1 || invariant) && !lo_out;
+        const bool fuses = ggml_backend_cuda_mmvq_twin_supported(be) && T <= 8 && (T == 1 || invariant) && !lo_out;
         check(be, name, p, {}, Expect{{GGML_CUDA_QN_HC_MIX_RDNA4, fuses ? 1 : 0}}, reset);
     }
 
@@ -1248,7 +1248,42 @@ TEST_CASE(QnSplitFusionsFixture, router_topk) {
         router_topk(be, 512, 10, 1, 0, true, true);
         router_topk(be, 512, 10, 3, 1, false, true);
         router_topk(be, 256, 8, 3, 2, false, true);
+        router_topk(be, 256, 8, 3, 2, true, true);
         router_topk(be, 512, 10, 3, 2, false, false);   // outside the profile: untouched
+
+        // Targeted 256-expert wave32 router edge cases:
+        // Row 0: finite ties crossing the k=8 cutoff (bitonic tie order selects expert 6, not 0).
+        // Row 1: NaN logit poisons softmax (must stay in [0, 255] and never index lut[256]).
+        // Row 2: +Inf logit poisons softmax (same in-range requirement).
+        {
+            constexpr int NE = 256, K = 8, T = 3;
+            Pattern p;
+            ggml_tensor * logits = p.input(GGML_TYPE_F32, NE, T);
+            ggml_tensor * lut0 = p.input(GGML_TYPE_I32, 1, NE);
+            ggml_tensor * lut1 = p.input(GGML_TYPE_I32, 1, NE);
+            ggml_tensor * probs = ggml_soft_max(p.ctx, logits);
+            ggml_tensor * sel = ggml_argsort_top_k(p.ctx, probs, K);
+            ggml_tensor * probs3 = ggml_reshape_3d(p.ctx, probs, 1, NE, T);
+            ggml_tensor * wsel = ggml_reshape_2d(p.ctx, ggml_get_rows(p.ctx, probs3, sel), K, T);
+            wsel = ggml_div(p.ctx, wsel, ggml_clamp(p.ctx, ggml_sum_rows(p.ctx, wsel), 6.103515625e-5f, INFINITY));
+            ggml_tensor * flat = ggml_reshape_1d(p.ctx, ggml_is_contiguous(sel) ? sel : ggml_cont(p.ctx, sel), (int64_t) K * T);
+            p.output(ggml_reshape_2d(p.ctx, ggml_get_rows(p.ctx, lut0, flat), K, T));
+            p.output(ggml_reshape_2d(p.ctx, ggml_get_rows(p.ctx, lut1, flat), K, T));
+            p.output(wsel);
+            REQUIRE(p.alloc(be));
+            std::vector<float> hl((size_t) NE * T, 0.0f);
+            for (int e : {1, 3, 5, 7, 9, 11, 13}) hl[(size_t) e] = 2.0f;
+            hl[(size_t) NE + 5] = std::numeric_limits<float>::quiet_NaN();
+            hl[(size_t) 2 * NE + 7] = std::numeric_limits<float>::infinity();
+            std::vector<int32_t> t0(NE), t1(NE);
+            for (int e = 0; e < NE; ++e) { t0[(size_t) e] = e; t1[(size_t) e] = NE - 1 - e; }
+            p.set(logits, hl.data());
+            p.set(lut0, t0.data());
+            p.set(lut1, t1.data());
+            const Profile prof(true);
+            check(be, "router_topk 256 edge cases (cutoff tie + NaN + Inf)", p, {},
+                  Expect{{GGML_CUDA_QN_ROUTER_TOPK, 1u}, {GGML_CUDA_QN_ROUTE_NORM, 0}});
+        }
     });
 }
 
@@ -1378,7 +1413,7 @@ TEST_CASE(QnSplitFusionsFixture, hc_mix_rdna4) {
     each_gpu([&](ggml_backend_t be) {
         if (!hc_supported(be)) return;
         ran = true;
-        for (int T : {1, 2, 3, 4, 8}) hc_mix_rdna4(be, T, true);
+        for (int T : {1, 2, 3, 4, 8, 9}) hc_mix_rdna4(be, T, true);
         hc_mix_rdna4(be, 3, false);
         hc_mix_rdna4(be, 3, true, /*lo_out=*/true);
         for (int T : {1, 2, 3, 4}) hc_mix_rdna4(be, T, true, /*lo_out=*/false, /*cn_out=*/false);
@@ -1394,6 +1429,22 @@ TEST_CASE(QnSplitFusionsFixture, mmvq_twin) {
         mmvq_twin(be, 2, 10240, 6144, false);
         mmvq_twin(be, 4, 10240, 512, true);
         mmvq_twin(be, 4, 1023, 513, true);
+        // 4-projection twin fusion on the same activations (covers prevs[3] bounds).
+        {
+            const int K = 2560;
+            Pattern p;
+            ggml_tensor * x = p.input(GGML_TYPE_F32, K, 1);
+            for (int m = 0; m < 4; ++m) {
+                ggml_tensor * w = p.input(GGML_TYPE_Q8_0, K, 512);
+                p.output(ggml_mul_mat(p.ctx, w, x));
+            }
+            REQUIRE(p.alloc(be));
+            p.fill_rest();
+            const Profile prof(true);
+            const Invariant inv(true);
+            const bool fuses = ggml_backend_cuda_mmvq_twin_supported(be);
+            check(be, "mmvq_twin 4-way", p, {}, GGML_CUDA_QN_MMVQ_TWIN, fuses ? 1 : 0);
+        }
     });
 }
 
@@ -1874,4 +1925,101 @@ TEST_CASE(QnSplitFusionsFixture, peer_copy_hops) {
             std::printf("%s: %d hops summed\n", name.c_str(), steps);
         }
     }
+}
+
+// Two sequential dense SET_ROWS into different-offset overlapping views of one buffer
+// targeting the same physical row must not fuse concurrently (the second write must win).
+TEST_CASE(QnSplitFusionsFixture, set_rows_dual_overlapping_views) {
+    each_gpu([&](ggml_backend_t be) {
+        constexpr int D = 64, R = 8;
+        ggml_init_params ip{ 4u << 20, nullptr, true };
+        ggml_context * ctx = ggml_init(ip);
+        REQUIRE(ctx != nullptr);
+        ggml_tensor * backing = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, D, R);
+        ggml_tensor * val_a = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, D, 1);
+        ggml_tensor * val_b = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, D, 1);
+        ggml_tensor * idx_a = ggml_new_tensor_1d(ctx, GGML_TYPE_I64, 1);
+        ggml_tensor * idx_b = ggml_new_tensor_1d(ctx, GGML_TYPE_I64, 1);
+        ggml_backend_buffer_t buf = ggml_backend_alloc_ctx_tensors(ctx, be);
+        REQUIRE(buf != nullptr);
+
+        // view_a starts at row 0, view_b starts at row 1 (different data pointers, overlapping ranges).
+        // Writing row 3 of view_a and row 2 of view_b both address physical row 3.
+        ggml_tensor * view_a = ggml_view_2d(ctx, backing, D, R - 1, backing->nb[1], 0);
+        ggml_tensor * view_b = ggml_view_2d(ctx, backing, D, R - 1, backing->nb[1], backing->nb[1]);
+        ggml_tensor * sr_a = ggml_set_rows(ctx, view_a, val_a, idx_a);
+        ggml_tensor * sr_b = ggml_set_rows(ctx, view_b, val_b, idx_b);
+        ggml_cgraph * gf = ggml_new_graph(ctx);
+        ggml_build_forward_expand(gf, sr_a);
+        ggml_build_forward_expand(gf, sr_b);
+
+        std::vector<float> zero((size_t) D * R, 0.0f);
+        std::vector<float> a_vals(D, 1.0f), b_vals(D, 2.0f);
+        const int64_t ia = 3, ib = 2;
+        ggml_backend_tensor_set(val_a, a_vals.data(), 0, ggml_nbytes(val_a));
+        ggml_backend_tensor_set(val_b, b_vals.data(), 0, ggml_nbytes(val_b));
+        ggml_backend_tensor_set(idx_a, &ia, 0, sizeof(ia));
+        ggml_backend_tensor_set(idx_b, &ib, 0, sizeof(ib));
+
+        for (int iter = 0; iter < 16; ++iter) {
+            ggml_backend_tensor_set(backing, zero.data(), 0, ggml_nbytes(backing));
+            REQUIRE(ggml_backend_graph_compute(be, gf) == GGML_STATUS_SUCCESS);
+            std::vector<float> got((size_t) D * R);
+            ggml_backend_tensor_get(backing, got.data(), 0, ggml_nbytes(backing));
+            for (int d = 0; d < D; ++d) {
+                CHECK_EQUAL(got[(size_t) 3 * D + d], 2.0f);
+            }
+        }
+        ggml_backend_buffer_free(buf);
+        ggml_free(ctx);
+    });
+}
+
+// Odd output-row counts (nrows_x = 513) in RDNA4 ungrouped (T=2) and grouped (T=5)
+// K-quant MUL_MAT_ID (Q4_K/Q5_K/Q6_K) with the last expert selected must match single-token
+// execution without reading past the allocation.
+TEST_CASE(QnSplitFusionsFixture, mmid_grouped_odd_rows_k_quants) {
+    each_gpu([&](ggml_backend_t be) {
+        constexpr int K = 512, N = 513, NE = 8, K_USED = 2;
+        for (int T : {2, 5}) {
+            for (ggml_type wtype : {GGML_TYPE_Q4_K, GGML_TYPE_Q5_K, GGML_TYPE_Q6_K}) {
+                Pattern p;
+                ggml_tensor * w = p.input(wtype, K, N, NE);
+                ggml_tensor * x = p.input(GGML_TYPE_F32, K, 1, T);
+                ggml_tensor * ids = p.input(GGML_TYPE_I32, K_USED, T);
+                p.output(ggml_mul_mat_id(p.ctx, w, x, ids));
+                REQUIRE(p.alloc(be));
+                p.fill_rest();
+                // Select the final expert (NE - 1) on every token to exercise the end-of-buffer boundary.
+                std::vector<int32_t> h_ids((size_t) K_USED * T);
+                for (int t = 0; t < T; ++t) {
+                    h_ids[(size_t) t * K_USED + 0] = NE - 1;
+                    h_ids[(size_t) t * K_USED + 1] = (t % (NE - 1));
+                }
+                p.set(ids, h_ids.data());
+                const Profile prof(true);
+                const Invariant inv(true);
+                check(be, std::string("mmid odd rows T=") + std::to_string(T) + " " + ggml_type_name(wtype),
+                      p, {}, Expect{});
+            }
+        }
+    });
+}
+
+// Q8_0 RDNA4 single-column multi-wave matvec (shape 2: rows <= 1024, nb == 64)
+// must apply fused bias in its epilogue and match unfused MUL_MAT + ADD bit-for-bit.
+TEST_CASE(QnSplitFusionsFixture, q8_rdna4_bias_fusion) {
+    each_gpu([&](ggml_backend_t be) {
+        constexpr int K = 2048, N = 512;
+        Pattern p;
+        ggml_tensor * w = p.input(GGML_TYPE_Q8_0, K, N);
+        ggml_tensor * x = p.input(GGML_TYPE_F32, K, 1);
+        ggml_tensor * b = p.input(GGML_TYPE_F32, N);
+        p.output(ggml_add(p.ctx, ggml_mul_mat(p.ctx, w, x), b));
+        REQUIRE(p.alloc(be));
+        p.fill_rest();
+        const bool rdna4 = ggml_backend_cuda_mmvq_twin_supported(be);
+        check(be, "q8_rdna4_bias_fusion N=512 K=2048", p, {},
+              rdna4 ? Expect{{GGML_CUDA_QN_MMVQ_BIAS, 1}} : Expect{});
+    });
 }
