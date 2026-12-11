@@ -465,6 +465,9 @@ GGML_BACKEND_API bool ggml_backend_cuda_mmvq_twin_supported(ggml_backend_t backe
 GGML_BACKEND_API bool ggml_backend_cuda_mmb_f16_input_ok(const struct ggml_tensor * w, int64_t n_tokens);
 // True when MMB serves this qwen4exp prefill batch on gfx1151.
 GGML_BACKEND_API bool ggml_backend_cuda_mmb_prefill(int64_t n_tokens);
+// True when GGML_OP_HC_BOUNDARY should route qwen4exp decode/verify boundaries on this backend
+// (default on for RDNA3.5 / gfx1151; LUCE_HC_BOUNDARY=0 disables, =1 forces on any supported CUDA/HIP device).
+GGML_BACKEND_API bool ggml_backend_cuda_hc_boundary_supported(ggml_backend_t backend, int64_t n_embd, int64_t hc, int64_t lr);
 
 // Integrated GPUs only. While on, a buffer allocation on `device` that would
 // leave less than `carve_reserve` bytes free in the carve goes to locked host
