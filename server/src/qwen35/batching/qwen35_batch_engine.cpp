@@ -264,7 +264,7 @@ Qwen35BatchEngine::Qwen35BatchEngine(
     // Start the async Mode 5 scorer thread last so no constructor exception
     // can unwind over a joinable std::thread.
     if (kvflash_) {
-        kvflash_start_scorer_thread();
+        kvflash_start_scorer_thread(/*preload_drafter=*/true);
         std::fprintf(stderr,
             "[parallel-kvflash] enabled: per_slot=%d tok (%d chunks), "
             "preamble_reserve=%d tok, recall=%d chunks, host_cap=%.1f GiB "
@@ -369,7 +369,9 @@ bool Qwen35BatchEngine::reinstate_device_state(std::string & error) {
         std::fill(kvflash_slot_r_.begin(), kvflash_slot_r_.end(), -1);
         std::fill(kvflash_recalled_.begin(), kvflash_recalled_.end(), 0);
         std::fill(kvflash_skip_drafter_.begin(), kvflash_skip_drafter_.end(), 0);
-        kvflash_start_scorer_thread();
+        // Short requests after a swap do not need the residency drafter.
+        // The worker loads it on the first recall that actually needs scoring.
+        kvflash_start_scorer_thread(/*preload_drafter=*/false);
     }
     if (fixed_chain_ready_ && !init_slot_feature_mirrors()) {
         error = "qwen35: failed to rebuild slot feature mirrors on reinstate";
@@ -1524,12 +1526,12 @@ bool Qwen35BatchEngine::upload_block_table_delta(
     return true;
 }
 
-void Qwen35BatchEngine::kvflash_start_scorer_thread() {
+void Qwen35BatchEngine::kvflash_start_scorer_thread(bool preload_drafter) {
     if (!kvflash_ || kvflash_score_thread_.joinable()) return;
     const int drafter_gpu = b_.kvflash_drafter_gpu();
     if (b_.kvflash_prefill_reselect_ != 5 ||
         drafter_gpu == b_.cfg_.device.gpu ||
-        !b_.kvflash_load_drafter()) {
+        (preload_drafter && !b_.kvflash_load_drafter())) {
         kvflash_async_enabled_ = false;
         return;
     }

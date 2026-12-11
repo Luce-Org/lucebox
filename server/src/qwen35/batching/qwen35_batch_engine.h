@@ -319,7 +319,7 @@ private:
     void kvflash_tr_arm_at_r(int slot, int r_pos, int prompt_end,
                              const std::vector<int> & m5_picked);
     TrOutcome kvflash_tr_evaluate(int slot, bool is_early_eos);
-    void kvflash_start_scorer_thread();
+    void kvflash_start_scorer_thread(bool preload_drafter);
     void kvflash_stop_scorer_thread();
     bool init_slot_feature_mirrors();
     void free_slot_feature_mirrors();
