@@ -87,7 +87,7 @@ struct Synth {
         for (int j = 0; j < n_hot; j++) {
             SynthRng r{1234567ull + (uint64_t)j};
             double nn = 0;
-            for (float & x : v[(size_t)j]) { x = r.next(); nn += x * x; }
+            for (float & x : v[(size_t)j]) { x = r.next(); nn += (double)x * x; }
             for (float & x : v[(size_t)j]) x /= (float)std::sqrt(nn);
         }
         pool_img.assign((size_t)c.L, std::vector<uint8_t>((size_t)c.HK * c.NB * c.CT * RB, 0));
@@ -123,7 +123,7 @@ struct Synth {
                 if (n % 8 != j % 8) continue;
                 const int l = j % c.L, h = j % c.HK;
                 for (int g = 0; g < c.G; g++)
-                    for (int d = 0; d < c.D; d++) q[((size_t)l * HQ + h * c.G + g) * c.D + d] += 8.0f * v[(size_t)j][(size_t)d];
+                    for (int d = 0; d < c.D; d++) q[((size_t)l * HQ + (size_t)h * c.G + g) * c.D + d] += 8.0f * v[(size_t)j][(size_t)d];
             }
         });
     }

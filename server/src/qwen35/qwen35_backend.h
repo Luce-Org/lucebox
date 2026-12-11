@@ -25,6 +25,7 @@
 #include <map>
 #include "common/dflash/dflash_feature_ring.h"
 #include "common/dflash/dflash_draft_kv.h"
+#include "common/dflash/dflash2_head.h"
 #include "common/concurrency/paged_kv_pool.h"
 #include "concurrency/qwen35_seq_engine.h"
 #include "internal.h"         // TargetWeights, TargetCache, DraftWeights, PrefixSnapshot
@@ -459,6 +460,8 @@ private:
     // [TAG_DRAFT_KV] drafter context-KV ring cache (lazy-init; kill with
     // LUCE_DRAFT_KV=0). Shared module: common/dflash/dflash_draft_kv.h.
     DraftKvState draft_kv_;
+    DFlash2BatchSelectorCache dflash2_selector_cache_;
+    PinnedStage  draft_stage_;
     DFlashDraftIpcClient remote_draft_;
 
     // ── Prefix cache (snapshots) ─────────────────────────────────────

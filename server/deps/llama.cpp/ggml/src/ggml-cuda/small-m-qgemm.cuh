@@ -219,6 +219,12 @@ small_m_qgemm_wmma_kernel(
             } else if constexpr (WTYPE == 1) {
                 const block_q5_K * bp = reinterpret_cast<const block_q5_K *>(W_row) + ks;
                 const float d = __half2float(bp->dm.x), dmin = __half2float(bp->dm.y);
+                const uint32_t * sc32 = reinterpret_cast<const uint32_t *>(bp->scales);
+                const uint32_t sw0 = sc32[0], sw1 = sc32[1], sw2 = sc32[2];
+                const uint32_t sc_lo4 = sw0 & 0x3F3F3F3Fu;
+                const uint32_t mn_lo4 = sw1 & 0x3F3F3F3Fu;
+                const uint32_t sc_hi4 = (sw2 & 0x0F0F0F0Fu) | ((sw0 & 0xC0C0C0C0u) >> 2);
+                const uint32_t mn_hi4 = ((sw2 >> 4) & 0x0F0F0F0Fu) | ((sw1 & 0xC0C0C0C0u) >> 2);
                 const uint32_t qha0 = *reinterpret_cast<const uint32_t *>(bp->qh + hi * 8 + 0);
                 const uint32_t qha1 = *reinterpret_cast<const uint32_t *>(bp->qh + hi * 8 + 4);
                 const uint32_t qhb0 = *reinterpret_cast<const uint32_t *>(bp->qh + 16 + hi * 8 + 0);
@@ -238,9 +244,13 @@ small_m_qgemm_wmma_kernel(
                 };
 #pragma unroll
                 for (int j = 0; j < 4; ++j) {
-                    uint8_t sc0, mn0, sc1, mn1;
-                    get_scale_min_k4(2 * j + 0, bp->scales, sc0, mn0);
-                    get_scale_min_k4(2 * j + 1, bp->scales, sc1, mn1);
+                    const int sh0 = (j < 2) ? (16 * j) : (16 * (j - 2));
+                    const uint32_t scw = (j < 2) ? sc_lo4 : sc_hi4;
+                    const uint32_t mnw = (j < 2) ? mn_lo4 : mn_hi4;
+                    const uint32_t sc0 = (scw >> (sh0 + 0)) & 0xFFu;
+                    const uint32_t mn0 = (mnw >> (sh0 + 0)) & 0xFFu;
+                    const uint32_t sc1 = (scw >> (sh0 + 8)) & 0xFFu;
+                    const uint32_t mn1 = (mnw >> (sh0 + 8)) & 0xFFu;
                     const float ds0 = d * (float)sc0, dm0 = dmin * (float)mn0;
                     const float ds1 = d * (float)sc1, dm1 = dmin * (float)mn1;
                     const uint8_t * qs = bp->qs + j * 32;
@@ -386,17 +396,22 @@ small_m_qgemm_wmma_kernel(
                 for (int ib = 0; ib < 8; ++ib) {
                     const float dl = d_base * (float)(1 + 2 * ((bp->scales[ib >> 1] >> (4 * (ib & 1))) & 0x0Fu));
                     const uint32_t qh = (uint32_t)bp->qh[ib];
-                    const uint8_t * qs = bp->qs + 8 * ib;
-                    const uint8_t * sg = bp->signs + 4 * ib;
+                    const uint16_t * qs16 = reinterpret_cast<const uint16_t *>(bp->qs + 8 * ib);
+                    const uint16_t * sg16 = reinterpret_cast<const uint16_t *>(bp->signs + 4 * ib);
+                    const uint32_t sg32 = (uint32_t)sg16[0] | ((uint32_t)sg16[1] << 16);
 
-                    const uint32_t g0_lo = iq3s_grid[qs[2 * hi + 0] | ((qh << (8 - 2 * hi)) & 256u)];
-                    const uint32_t g0_hi = iq3s_grid[qs[2 * hi + 1] | ((qh << (7 - 2 * hi)) & 256u)];
-                    smq_wmma_step<N_TILES>(acc, smq_unpack_grid8(g0_lo, g0_hi, dl, sg[hi]), X_tile + (2 * ib + 0) * 16, X_TILE_STRIDE, hi);
+                    const uint32_t qa = (uint32_t)qs16[hi];
+                    const uint32_t g0_lo = iq3s_grid[(qa & 0xFFu) | ((qh << (8 - 2 * hi)) & 256u)];
+                    const uint32_t g0_hi = iq3s_grid[(qa >>    8) | ((qh << (7 - 2 * hi)) & 256u)];
+                    smq_wmma_step<N_TILES>(acc, smq_unpack_grid8(g0_lo, g0_hi, dl, (sg32 >> (8 * hi)) & 0xFFu),
+                                           X_tile + (2 * ib + 0) * 16, X_TILE_STRIDE, hi);
 
                     const int il1 = 2 + hi;
-                    const uint32_t g1_lo = iq3s_grid[qs[2 * il1 + 0] | ((qh << (8 - 2 * il1)) & 256u)];
-                    const uint32_t g1_hi = iq3s_grid[qs[2 * il1 + 1] | ((qh << (7 - 2 * il1)) & 256u)];
-                    smq_wmma_step<N_TILES>(acc, smq_unpack_grid8(g1_lo, g1_hi, dl, sg[il1]), X_tile + (2 * ib + 1) * 16, X_TILE_STRIDE, hi);
+                    const uint32_t qb = (uint32_t)qs16[il1];
+                    const uint32_t g1_lo = iq3s_grid[(qb & 0xFFu) | ((qh << (8 - 2 * il1)) & 256u)];
+                    const uint32_t g1_hi = iq3s_grid[(qb >>    8) | ((qh << (7 - 2 * il1)) & 256u)];
+                    smq_wmma_step<N_TILES>(acc, smq_unpack_grid8(g1_lo, g1_hi, dl, (sg32 >> (8 * il1)) & 0xFFu),
+                                           X_tile + (2 * ib + 1) * 16, X_TILE_STRIDE, hi);
                 }
             } else if constexpr (WTYPE == 7) {
                 const block_iq3_xxs * bp = reinterpret_cast<const block_iq3_xxs *>(W_row) + ks;
@@ -407,16 +422,18 @@ small_m_qgemm_wmma_kernel(
                     const uint16_t * gas = gas_base + 2 * ib;
                     const uint32_t aux32 = (uint32_t)gas[0] | ((uint32_t)gas[1] << 16);
                     const float dl = d_base * (0.5f + (float)(aux32 >> 28));
-                    const uint8_t * q3 = bp->qs + 8 * ib;
+                    const uint16_t * q3_16 = reinterpret_cast<const uint16_t *>(bp->qs + 8 * ib);
 
-                    const uint32_t g0_lo = iq3xxs_grid[q3[2 * hi + 0]];
-                    const uint32_t g0_hi = iq3xxs_grid[q3[2 * hi + 1]];
+                    const uint32_t qa = (uint32_t)q3_16[hi];
+                    const uint32_t g0_lo = iq3xxs_grid[qa & 0xFFu];
+                    const uint32_t g0_hi = iq3xxs_grid[qa >>    8];
                     const uint32_t s0 = smq_ksign_iq2xs((aux32 >> (7 * hi)) & 127u);
                     smq_wmma_step<N_TILES>(acc, smq_unpack_grid8(g0_lo, g0_hi, dl, s0), X_tile + (2 * ib + 0) * 16, X_TILE_STRIDE, hi);
 
                     const int il1 = 2 + hi;
-                    const uint32_t g1_lo = iq3xxs_grid[q3[2 * il1 + 0]];
-                    const uint32_t g1_hi = iq3xxs_grid[q3[2 * il1 + 1]];
+                    const uint32_t qb = (uint32_t)q3_16[il1];
+                    const uint32_t g1_lo = iq3xxs_grid[qb & 0xFFu];
+                    const uint32_t g1_hi = iq3xxs_grid[qb >>    8];
                     const uint32_t s1 = smq_ksign_iq2xs((aux32 >> (7 * il1)) & 127u);
                     smq_wmma_step<N_TILES>(acc, smq_unpack_grid8(g1_lo, g1_hi, dl, s1), X_tile + (2 * ib + 1) * 16, X_TILE_STRIDE, hi);
                 }
@@ -425,11 +442,17 @@ small_m_qgemm_wmma_kernel(
                 const float d_base = __half2float(bp->d);
                 const uint16_t sh = bp->scales_h;
                 auto unpack_iq4 = [](const uint32_t q0, const uint32_t q1, const int shift, const float dl) -> uint4 {
+#if defined(__HIP_DEVICE_COMPILE__)
+                    const uint32_t v0 = ggml_cuda_iq4_nl_decode4((q0 >> shift) & 0x0F0F0F0Fu);
+                    const uint32_t v1 = ggml_cuda_iq4_nl_decode4((q1 >> shift) & 0x0F0F0F0Fu);
+                    return smq_unpack_i8_8(v0, v1, dl);
+#else
                     return make_uint4(
                         smq_pack_bf2(dl * (float)kvalues_iq4nl[(q0 >> ( 0 + shift)) & 0xFu], dl * (float)kvalues_iq4nl[(q0 >> ( 8 + shift)) & 0xFu]),
                         smq_pack_bf2(dl * (float)kvalues_iq4nl[(q0 >> (16 + shift)) & 0xFu], dl * (float)kvalues_iq4nl[(q0 >> (24 + shift)) & 0xFu]),
                         smq_pack_bf2(dl * (float)kvalues_iq4nl[(q1 >> ( 0 + shift)) & 0xFu], dl * (float)kvalues_iq4nl[(q1 >> ( 8 + shift)) & 0xFu]),
                         smq_pack_bf2(dl * (float)kvalues_iq4nl[(q1 >> (16 + shift)) & 0xFu], dl * (float)kvalues_iq4nl[(q1 >> (24 + shift)) & 0xFu]));
+#endif
                 };
 #pragma unroll
                 for (int ib = 0; ib < 8; ++ib) {
@@ -512,10 +535,9 @@ static bool ggml_cuda_small_m_qgemm_supported(const int cc, const ggml_tensor * 
     // Strictly-winning per-architecture dispatch (microbench-verified on gfx1201 + gfx1151):
     if (is_r4) {
         if (t == GGML_TYPE_IQ2_S || t == GGML_TYPE_IQ2_XS || t == GGML_TYPE_Q3_K ||
-            t == GGML_TYPE_IQ3_XXS || t == GGML_TYPE_IQ3_S) {
+            t == GGML_TYPE_IQ3_XXS || t == GGML_TYPE_IQ3_S || t == GGML_TYPE_IQ4_XS) {
             return true;
         }
-        if (t == GGML_TYPE_IQ4_XS && M <= 8192 && K >= 8192) return true; // down_proj [17408,5120] 1.09x
         if (M <= 1024 && (t == GGML_TYPE_Q8_0 || t == GGML_TYPE_Q5_K || t == GGML_TYPE_Q4_K)) return true;
         return false;
     }

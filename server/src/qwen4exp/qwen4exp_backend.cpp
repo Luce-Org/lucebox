@@ -431,8 +431,9 @@ int qwen4exp_select_chunk(ggml_backend_t backend, const Qwen4ExpWeights & w,
     };
     const int floor_rows = w.experts_offloaded() ? kQwen4ExpSplitChunkFloor
                           : (slots > 1 ? kQwen4ExpConcurrentGranule : 1024);
+    const int check_floor = (plan && plan->rows > 0) ? std::min(floor_rows, plan->rows) : floor_rows;
     if (plan) {
-        const size_t floor = chunk_workspace(std::min({floor_rows, max_rows, cache.max_ctx}));
+        const size_t floor = chunk_workspace(std::min({check_floor, max_rows, cache.max_ctx}));
         plan->available = available;
         plan->required = floor == SIZE_MAX ? SIZE_MAX : fixed + floor + available / 10;
         // Every slot's attention and indexer rows on the target; only this cache adds the MTP draft layer's.
@@ -452,8 +453,8 @@ int qwen4exp_select_chunk(ggml_backend_t backend, const Qwen4ExpWeights & w,
               backend, cache,
               std::min(cache.max_ctx, restore_point_spacing()))
         : 0;
-    const int reserved_rows = !snapshot_budget ? floor_rows
-        : qwen4exp_reserved_rows(cache.max_ctx, available, fixed, chunk_workspace, floor_rows,
+    const int reserved_rows = !snapshot_budget ? check_floor
+        : qwen4exp_reserved_rows(cache.max_ctx, available, fixed, chunk_workspace, check_floor,
                                  std::min(kQwen4ExpPreferredChunk, max_rows), std::min(*snapshot_budget, snapshot_keep));
     const int chunk = qwen4exp_fit_chunk(cache.max_ctx, available, fixed, chunk_workspace, snapshot_budget,
                                          reserved_rows, max_rows, min_snapshot);
@@ -812,13 +813,21 @@ bool Qwen4ExpBackend::load_hot_experts() {
         room.rows = chunk_;
         plan_chunk(&room);
     }
-    const size_t needed = room.chunk_bytes == 0 || room.chunk_bytes == SIZE_MAX ? SIZE_MAX
-                        : room.chunk_bytes + room.chunk_bytes / 9 + kQwen4ExpHotExpertMargin;   // the plan's 10%
+    // Reserve explicit headroom for the planner's 10% safety band, hot-set graph growth, and HIP graph executable
+    // allocations outside ggml buffers (when GGML_CUDA_DISABLE_GRAPHS is unset).
+    const size_t hip_graph_reserve = std::getenv("GGML_CUDA_DISABLE_GRAPHS") == nullptr ? (512ull << 20) : 0;
+    const size_t headroom = std::max(room.chunk_bytes / 9, room.available / 10);
+    const size_t margin = kQwen4ExpHotExpertMargin + hip_graph_reserve;
+    const size_t needed = room.chunk_bytes == 0 || room.chunk_bytes == SIZE_MAX ||
+                          room.chunk_bytes > SIZE_MAX - headroom - margin
+                        ? SIZE_MAX
+                        : room.chunk_bytes + headroom + margin;
     const uint64_t spare = needed < room.available ? room.available - needed : 0;
     const uint64_t budget = std::min<uint64_t>(expert_budget_bytes_from_env(UINT64_MAX), spare);
     last_hot_budget_ = budget;
-    std::fprintf(stderr, "[qwen4exp] hot experts: %.2f GiB beside a %d-row prompt chunk (available %.2f GiB)\n",
-                 (double) budget / (1ull << 30), chunk_, (double) room.available / (1ull << 30));
+    std::fprintf(stderr, "[qwen4exp] hot experts: %.2f GiB beside a %d-row prompt chunk (available %.2f GiB, graph reserve %.2f GiB)\n",
+                 (double) budget / (1ull << 30), chunk_, (double) room.available / (1ull << 30),
+                 (double) (margin) / (1ull << 30));
     const bool prev_has_ahead = !weights_.ahead_router.empty();
     if (!load_qwen4exp_hot_experts(backend_, weights_, &cached_routing_stats_, budget)) return false;
     if (!weights_.hot) {
@@ -832,7 +841,21 @@ bool Qwen4ExpBackend::load_hot_experts() {
         return true;
     }
     if (!try_cached_plan(/*has_hot=*/true, chunk_, snapshot_budget_)) {
-        chunk_ = plan_chunk();   // the decode and verify graphs grew with the hot experts' lanes
+        Qwen4ExpChunkPlan after;
+        after.rows = chunk_;
+        const int replanned = plan_chunk(&after);   // the decode and verify graphs grew with the hot experts' lanes
+        const bool explicit_over_budget =
+            cfg_.chunk > 0 &&
+            (after.chunk_bytes == 0 || after.chunk_bytes == SIZE_MAX ||
+             after.chunk_bytes + after.available / 10 > after.available);
+        if (replanned <= 0 || explicit_over_budget) {
+            std::fprintf(stderr, "[qwen4exp] hot experts: re-plan failed after graph growth, disabling hot set to preserve context/chunk\n");
+            weights_.hot.reset();
+            ggml_backend_cuda_trim_pool(backend_);
+            chunk_ = plan_chunk();
+            return chunk_ > 0;
+        }
+        chunk_ = replanned;
     }
     return chunk_ > 0;
 }
@@ -901,11 +924,21 @@ int Qwen4ExpBackend::plan_chunk(Qwen4ExpChunkPlan * plan) {
                                           restore_point_spacing(),
                                           &fit_required);
     const int chosen = cfg_.chunk > 0 && fit > 0 ? explicit_chunk : fit;
-    if ((!plan || plan->rows == 0) && chosen > 0 && fit_required > 0) {
+    size_t cache_required = 0;
+    if (chosen > 0) {
+        if (cfg_.chunk <= 0) {
+            if (fit_required > 0) cache_required = fit_required;
+        } else if (plan && plan->rows == chosen &&
+                   plan->chunk_bytes > 0 && plan->chunk_bytes != SIZE_MAX &&
+                   plan->chunk_bytes + plan->available / 10 <= plan->available) {
+            cache_required = plan->chunk_bytes;
+        }
+    }
+    if (cache_required > 0) {
         CachedChunkPlan & entry = weights_.hot ? cached_plan_hot_ : cached_plan_no_hot_;
         entry.valid           = true;
         entry.chunk           = chosen;
-        entry.required        = fit_required;
+        entry.required        = cache_required;
         entry.snapshot_budget = (snap_backend_ == backend_) ? snapshot_budget_ : SIZE_MAX;
         entry.max_ctx         = cache_.max_ctx;
         entry.max_concurrency = cfg_.max_concurrency;

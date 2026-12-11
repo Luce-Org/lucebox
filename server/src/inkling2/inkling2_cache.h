@@ -17,6 +17,7 @@
 namespace luce::common {
 
 constexpr int kInkling2MaxVerify = 8; // 1 anchor + up to 7 DSpark drafts
+constexpr int kInkling2SplitMinT = 512; // min T to split experts across Dual-GPU when target holds all experts
 
 struct Inkling2GraphWorkspace {
     ggml_context *       ctx     = nullptr;
@@ -60,11 +61,7 @@ struct Inkling2DSparkStoreSlot {
     bool           built = false;
 };
 
-struct Inkling2DSparkWorkspace {
-    // Per-retained-count context-store graphs (1..8) -> ZERO graph rebuilds & ZERO HIP graph churn!
-    std::array<Inkling2DSparkStoreSlot, kInkling2MaxVerify + 1> store;
-
-    // Draft block-8 + 7-step fused RNN Markov chain graph (1 graph, <1.2 ms!)
+struct Inkling2DSparkDraftSlot {
     ggml_context * ctx_draft   = nullptr;
     ggml_gallocr_t alloc_draft = nullptr;
     ggml_cgraph *  gf_draft    = nullptr;
@@ -78,6 +75,14 @@ struct Inkling2DSparkWorkspace {
     int64_t        draft_kv_span = 0;
     int            draft_n_spec  = 0;
     bool           draft_built   = false;
+};
+
+struct Inkling2DSparkWorkspace {
+    // Per-retained-count context-store graphs (1..8) -> ZERO graph rebuilds & ZERO HIP graph churn!
+    std::array<Inkling2DSparkStoreSlot, kInkling2MaxVerify + 1> store;
+
+    // 3 persistent draft graph slots keyed by bucket {1, 3, 7} -> fast vw=2..4 & zero rebuild churn!
+    std::array<Inkling2DSparkDraftSlot, 3> draft_slots;
 
     // Conv-state rollback graph (1 launch restores all 48 slots from verify ring!)
     ggml_context * ctx_rb      = nullptr;
@@ -88,7 +93,8 @@ struct Inkling2DSparkWorkspace {
 };
 
 struct Inkling2Cache {
-    ggml_backend_t        target_backend = nullptr;
+    ggml_backend_t        target_backend = nullptr; // not owned (used for graph invalidation / sync)
+    ggml_backend_t        expert_backend = nullptr; // not owned (used for split graph invalidation / sync)
     ggml_context *        ctx = nullptr;
     ggml_backend_buffer_t buf = nullptr;
 
@@ -150,6 +156,8 @@ bool create_inkling2_cache(ggml_backend_t target_backend,
 
 void reset_inkling2_cache(Inkling2Cache & cache);
 void free_inkling2_cache(Inkling2Cache & cache);
-void free_inkling2_workspace(Inkling2GraphWorkspace & ws);
+void free_inkling2_workspace(Inkling2GraphWorkspace & ws,
+                             ggml_backend_t target_backend = nullptr,
+                             ggml_backend_t expert_backend = nullptr);
 
 } // namespace luce::common

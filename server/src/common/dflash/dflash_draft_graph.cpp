@@ -3,12 +3,81 @@
 
 #include "ggml-alloc.h"
 #include "ggml-backend.h"
+#if defined(GGML_USE_CUDA) || defined(GGML_USE_HIP)
+#include "ggml-backend-impl.h"
+#include "ggml-cuda.h"
+#endif
 
 #include <cstdint>
 #include <cstdio>
 #include <vector>
 
 namespace luce::common {
+
+void retire_cuda_graph_arena(
+        ggml_backend_t backend,
+        ggml_context * ctx,
+        const void * arena_data,
+        size_t arena_size) {
+#if defined(GGML_USE_CUDA) || defined(GGML_USE_HIP)
+    if (!backend) {
+        return;
+    }
+    const void * ctx_buf = ctx ? ggml_get_mem_buffer(ctx) : nullptr;
+    const size_t ctx_sz  = ctx ? ggml_get_mem_size(ctx) : 0;
+    const bool has_arena = arena_data != nullptr && arena_size > 0;
+    const bool has_distinct_ctx =
+        ctx_buf != nullptr && ctx_sz > 0 &&
+        (!has_arena || ctx_buf != arena_data || ctx_sz != arena_size);
+    if (!has_arena && !has_distinct_ctx) {
+        return;
+    }
+    auto retire_be = [&](ggml_backend_t be) {
+        if (!be || !ggml_backend_is_cuda(be)) {
+            return;
+        }
+        if (has_arena) {
+            ggml_backend_cuda_graph_invalidate_range(be, arena_data, arena_size);
+        }
+        if (has_distinct_ctx) {
+            ggml_backend_cuda_graph_invalidate_range(be, ctx_buf, ctx_sz);
+        }
+    };
+    if (ggml_backend_is_cuda(backend)) {
+        retire_be(backend);
+    } else if (ggml_backend_is_meta(backend)) {
+        const size_t n_backends = ggml_backend_meta_n_backends(backend);
+        for (size_t i = 0; i < n_backends; ++i) {
+            retire_be(ggml_backend_meta_simple_backend(backend, i));
+        }
+    }
+#else
+    (void) backend;
+    (void) ctx;
+    (void) arena_data;
+    (void) arena_size;
+#endif
+}
+
+void step_graph_invalidate(StepGraph & sg, ggml_backend_t backend) {
+    ggml_backend_t target = backend ? backend : sg.graph_backend;
+    if (!target) {
+        return;
+    }
+    const void * arena_data = !sg.meta_arena.empty()
+        ? static_cast<const void *>(sg.meta_arena.data())
+        : static_cast<const void *>(sg.paged_tree_meta_arena.get());
+    const size_t arena_size = !sg.meta_arena.empty()
+        ? sg.meta_arena.size()
+        : sg.paged_tree_meta_arena_size;
+    retire_cuda_graph_arena(target, sg.ctx, arena_data, arena_size);
+    if (!sg.meta_arena.empty() && sg.paged_tree_meta_arena &&
+        sg.paged_tree_meta_arena_size > 0) {
+        retire_cuda_graph_arena(
+            target, nullptr,
+            sg.paged_tree_meta_arena.get(), sg.paged_tree_meta_arena_size);
+    }
+}
 
 // Minimum alignment required by ggml flash_attn_ext for mask rows.
 static constexpr int MASK_KV_PAD = 32;
@@ -39,7 +108,12 @@ static bool build_draft_graph_internal(
     bool pad_masked = false) {
 
     const size_t arena_sz = 32u * 1024 * 1024;
-    if (sg.meta_arena.size() < arena_sz) sg.meta_arena.resize(arena_sz);
+    if (sg.meta_arena.size() < arena_sz) {
+        if (!sg.meta_arena.empty()) {
+            step_graph_invalidate(sg);
+        }
+        sg.meta_arena.resize(arena_sz);
+    }
     ggml_init_params ip{};
     ip.mem_size   = sg.meta_arena.size();
     ip.mem_buffer = sg.meta_arena.data();
@@ -186,6 +260,7 @@ bool build_draft_step(
     }
 
     step_graph_free(sg);
+    sg.graph_backend = backend;
 
     if (!sg.alloc) {
         sg.alloc = ggml_gallocr_new(ggml_backend_get_default_buffer_type(backend));

@@ -117,6 +117,16 @@ static __device__ __forceinline__ int2 get_int_from_table_16(const int & q4, con
 #endif
 }
 
+static __device__ __forceinline__ int2 ggml_cuda_iq4_nl_decode_16(const uint32_t aux_q4) {
+#if defined(GGML_USE_HIP)
+    return make_int2(
+        (int) ggml_cuda_iq4_nl_decode4(aux_q4),
+        (int) ggml_cuda_iq4_nl_decode4(aux_q4 >> 4));
+#else
+    return get_int_from_table_16((int) aux_q4, kvalues_iq4nl);
+#endif
+}
+
 static __device__ __forceinline__ uint32_t unpack_ksigns(const uint8_t v) {
     // v is a 7 bit int, with the 8th sign being encodable as popcnt
     // with xor we can "correct" the bit instead of having to mask

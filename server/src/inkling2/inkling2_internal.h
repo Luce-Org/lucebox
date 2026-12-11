@@ -185,7 +185,7 @@ struct Inkling2KeptPlan {
     int                        expert_device          = -1;
     ggml_backend_buffer_type_t target_buft            = nullptr;
     ggml_backend_buffer_type_t expert_buft            = nullptr;
-    int                        split_pct              = 74;
+    int                        split_pct              = 75;
     int                        split_exp              = 0;
     bool                       f32_ctrl               = false;
     FileIdentity               file_id{};

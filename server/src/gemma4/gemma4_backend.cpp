@@ -287,7 +287,7 @@ int Gemma4Backend::do_prefill(const std::vector<int32_t> & tokens,
         }
     }
 
-    std::vector<float> embed(chunk * hidden);
+    std::vector<float> embed((size_t) chunk * hidden);
     std::vector<float> logits;
 
     int pos = 0;
