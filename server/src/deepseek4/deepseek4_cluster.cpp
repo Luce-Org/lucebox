@@ -596,15 +596,10 @@ bool ds4_cluster_split_draft_vocab(const Ds4ClusterRuntime * rt) {
 
 bool ds4_cluster_fused_graph_available(const Ds4ClusterRuntime * rt) {
     if (!rt || !rt->comm || rt->comm->size() <= 1) return false;
-    if (ds4_cluster_dense_mode(*rt)) {
-        static bool warned = false;
-        if (!warned) {
-            warned = true;
-            std::fprintf(stderr,
-                         "[deepseek4-cluster] heterogeneous dense-owner split: using the "
-                         "per-layer path (the fused whole-model graph assumes dense work "
-                         "on every rank)\n");
-        }
+    // Dense-owner split: rank 0 alone runs whole layers, and an explicit bf16
+    // dtype keeps rank 1's sums on RCCL, where the graph's would not go.
+    if (ds4_cluster_dense_mode(*rt) && (!ds4_cluster_is_dense_owner(*rt) ||
+                                        rt->cfg->allreduce_dtype == cluster::AllreduceDType::BF16)) {
         return false;
     }
     if (!ds4_cluster_ingraph_allreduce_enabled()) return false;
@@ -623,7 +618,7 @@ bool ds4_cluster_fused_graph_available(const Ds4ClusterRuntime * rt) {
         }
     }
     static bool logged = false;
-    if (!logged) {
+    if (!logged && !ds4_cluster_dense_mode(*rt)) {
         logged = true;
         std::fprintf(stderr,
                      "[deepseek4-cluster] fused whole-model graph with an "
@@ -702,7 +697,8 @@ static void ds4_cluster_allreduce_graph_callback(void * user, void * data,
         rt->telemetry.allreduce_bytes += (uint64_t) n * 2u;
         return;
     }
-    if (rt->fast && rt->fast->ok() && rt->fast->submit((float *) data, n, stream)) {
+    if (rt->fast && rt->fast->ok() &&
+        rt->fast->submit((float *) data, n, stream, /*exact=*/ds4_cluster_dense_mode(*rt))) {
         rt->telemetry.allreduce_calls += 1;
         rt->telemetry.allreduce_bytes += (uint64_t) n * sizeof(float);
         return;

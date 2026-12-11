@@ -211,6 +211,7 @@ bool ds4_cluster_prefill_pipeline_enabled(const std::vector<int> & bands);
 // expert is replicated, and expert ownership is a function of the expert id
 // alone. Replicated experts are owned per token slot, which the fused graph's
 // per-expert owner LUT cannot express, so they fall back to the per-layer path.
+// In a dense-owner split only rank 0 may: the other rank runs no whole layer.
 bool ds4_cluster_fused_graph_available(const Ds4ClusterRuntime * rt);
 
 // In-graph all-reduce (default). LUCE_CLUSTER_NO_INGRAPH_ALLREDUCE=1 falls back

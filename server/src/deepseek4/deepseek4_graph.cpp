@@ -11017,6 +11017,10 @@ bool deepseek4_step_layer_range(
     // carries one in-graph all-reduce per MoE layer once the communicator is
     // attached; otherwise the per-layer loop below reduces host-side.
     const bool cluster_mode = cache.cluster_rt != nullptr;
+    // Dense-owner split (--cluster-dense-rank): rank 0 runs the layers as a
+    // single box does and sends each one's FFN input; the expert-only rank
+    // keeps no residual of its own.
+    const bool dense_split = cluster_mode && ds4_cluster_dense_mode(*cache.cluster_rt);
     const bool cluster_fused_ok =
         !cluster_mode || ds4_cluster_fused_graph_available(cache.cluster_rt);
     const bool fused_hybrid_ready =
@@ -11042,14 +11046,18 @@ bool deepseek4_step_layer_range(
         (!moe_hybrid || fused_hybrid_ready) &&
         n_tokens >= 2 && fused_verify_width_ok && verify_hooks &&
         layer_begin == 0 && is_last_shard && out_logits &&
-        ds4_backend_is_gpu(backend) && ds4_fused_verify_enabled();
+        ds4_backend_is_gpu(backend) && ds4_fused_verify_enabled() &&
+        // Both ranks of a dense-owner split run the same chunks, and one has
+        // this graph: it decides none, only runs a verify batch that neither
+        // rank splits (decode_tokenwise_verify).
+        (!dense_split || (w.hc_staggered_pre && verify_hooks->all_logits_out && allow_decode_graph_reuse));
     // Fused verify has many preconditions and declining any of them is
     // invisible: the request still decodes, still reports a healthy acceptance
     // rate, and only the throughput differs. Name the failed condition once so
     // a slow DSpark run can be attributed from the log instead of guessed at.
     // (No run has yet tripped this on gfx1151 — it is here so that the next
     // "spec decode is slow" report starts from evidence.)
-    if (ds4_fused_verify_enabled() && !fused_verify_candidate &&
+    if (ds4_fused_verify_enabled() && !fused_verify_candidate && !dense_split &&
         n_tokens >= 2 && layer_begin == 0 && is_last_shard) {
         static bool warned = false;
         if (!warned) {
@@ -11234,10 +11242,6 @@ bool deepseek4_step_layer_range(
         "ds4.layer_range",
         {roctx_phase, n_tokens, layer_begin, layer_end, device});
 
-    // Dense-owner split (--cluster-dense-rank): rank 0 runs the layers as a
-    // single box does and sends each one's FFN input; the expert-only rank
-    // keeps no residual of its own.
-    const bool dense_split = cluster_mode && ds4_cluster_dense_mode(*cache.cluster_rt);
     if (dense_split && ds4_cluster_is_expert_only_rank(*cache.cluster_rt)) {
         return ds4_expert_only_step(backend, w, cache, moe_hybrid, n_tokens, kv_start,
                                     layer_begin, layer_end, out_logits, verify_hooks, telemetry);
@@ -11442,6 +11446,15 @@ bool deepseek4_step_layer_range(
             scratch.hash_expert_ids, embed, n_tokens, kv_start, *out_logits, token_ids,
             fused_graph_hooks, telemetry, fused_hybrid_ready ? moe_hybrid : nullptr,
             routing_stats);
+        if (dense_split && cache.cluster_rt->fast && cache.cluster_rt->fast->failed()) {
+            cache.cluster_rt->node_error = "fast reduce stalled";   // no sum came back
+        }
+        static bool path_told[2] = {};
+        if (dense_split && vrc >= 0 && !path_told[vrc > 0]) {
+            path_told[vrc > 0] = true;
+            std::fprintf(stderr, "[deepseek4-cluster] rank 0 decodes %s\n", vrc > 0
+                ? "through the fused graph" : "layer by layer: the fused graph could not be built");
+        }
         if (cluster_mode && !cache.cluster_rt->node_error.empty()) {
             std::fprintf(stderr, "[deepseek4-cluster] in-graph collective failed: %s\n",
                          cache.cluster_rt->node_error.c_str());
@@ -11463,8 +11476,9 @@ bool deepseek4_step_layer_range(
         // above because the fused graph models that boundary explicitly. If
         // graph construction was unavailable, fail closed instead of running
         // an unsafe dynamic batch or silently degrading into q=3 + q=1.
-        if ((first_chunk > 0 && first_chunk < n_tokens) ||
-            n_tokens > DS4_CONSERVATIVE_VERIFY_MAX_TOKENS) {
+        // (A dense-owner split's chunks are all safe on the per-layer path.)
+        if (!dense_split && ((first_chunk > 0 && first_chunk < n_tokens) ||
+                             n_tokens > DS4_CONSERVATIVE_VERIFY_MAX_TOKENS)) {
             std::fprintf(stderr,
                          "[ds4-fused-verify] safe graph unavailable for q=%d\n",
                          n_tokens);
