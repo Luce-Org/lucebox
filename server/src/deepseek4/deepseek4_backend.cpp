@@ -5315,10 +5315,10 @@ int DeepSeek4Backend::do_prefill(const std::vector<int32_t> & tokens,
     };
     // The bands of a pass that a pass sized to the device left for the next.
     std::vector<int> pass_rest;
-    // Dense-owner split: only rank 0 sees a client cancel, and every chunk is
+    // Cluster: only rank 0 sees a client cancel, and every chunk is
     // collective, so the prompt is read to the end; the cancel reaches the
-    // other rank in the first Decision or the seed flags, as in decode.
-    const bool whole_prompt = cluster_ && ds4_cluster_dense_mode(*cluster_);
+    // other ranks in the first Decision or the seed flags, as in decode.
+    const bool whole_prompt = cluster_ != nullptr;
     for (int i = 0; i < n_total;) {
         if (!whole_prompt && io.is_cancelled()) return pos;
 
@@ -6025,9 +6025,9 @@ GenerateResult DeepSeek4Backend::generate_from_state(
     }
     result.prefill_s = elapsed_s(t0);
 
-    // Dense-owner split: the other rank goes on to decode; the cancel travels
-    // in the first Decision or the seed flags (do_prefill).
-    if (out_io.is_cancelled() && !(cluster_ && ds4_cluster_dense_mode(*cluster_))) {
+    // Cluster: the other ranks go on to decode; the cancel travels in the
+    // first Decision or the seed flags (do_prefill).
+    if (out_io.is_cancelled() && !cluster_) {
         result.succeed();
         maybe_save_routing_stats();
         return result;
