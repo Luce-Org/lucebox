@@ -26076,3 +26076,93 @@ TEST_CASE(ServerUnitFixture, test_scheduler_ready_waiter_wave_coalescing) {
     TEST_ASSERT(backend.engine.max_waiter_batch == 9);
 }
 #endif  // !defined(_WIN32)
+
+struct PrefixSnapshotEngine final : BatchEngine {
+    int slot_count() const override { return 2; }
+    int max_context() const override { return 2048; }
+    bool supports_prefix_store() const override { return true; }
+    bool prefix_store_in_backend_snapshots() const override { return true; }
+    size_t estimate_prefix_store_bytes(int tokens) const override {
+        return (size_t)tokens * 16;
+    }
+    bool token_is_eos(int32_t token) const override { return token == 2; }
+    StepPlanLimits step_plan_limits(int) const override { return {2, 2, 4, 2}; }
+    AdmitResult admit(uint64_t, const std::vector<int32_t> &, const SamplerCfg &) override {
+        return {};
+    }
+    StepResult step(const StepPlan &) override { return {}; }
+    void retire(int) override {}
+};
+
+TEST_CASE(ServerUnitFixture, test_vision_text_head_prefix_bound) {
+    const std::string path = write_deepseek_marker_tokenizer_fixture();
+    Tokenizer tokenizer;
+    TEST_ASSERT(tokenizer.load_from_gguf(path.c_str()));
+
+    auto backend = std::make_unique<DiskPayloadBackend>();
+    DiskPayloadBackend & raw_backend = *backend;
+    PrefixSnapshotEngine seq_engine;
+
+    LuceEngine engine(std::move(backend));
+    ServerConfig cfg;
+    cfg.concurrent_prefix_cache = true;
+    HttpServer server(engine, tokenizer, cfg);
+    BackendCheckpoints checkpoints(raw_backend);
+    EngineCheckpoints engine_checkpoints(seq_engine, checkpoints);
+    KvCache & kv = SchedulerTestHarness::kv_cache(server);
+    kv.attach_engine(engine_checkpoints);
+
+    // Seed an existing prompt checkpoint in slot 0 (length 300).
+    std::vector<int32_t> prompt(300, 10);
+    prompt.front() = 1;
+    prompt.back() = 3;
+    raw_backend.slots[0] = DiskPayloadBackend::make(300);
+    PrefixCache & pc = SchedulerTestHarness::prefix_cache(server);
+    pc.confirm_inline_snap(0, 300, prompt, /*protect=*/false, 4800);
+
+    // Seed a matching checkpoint beyond the first image boundary.
+    std::vector<int32_t> full_tokens = prompt;
+    for (int i = 0; i < 400; ++i) full_tokens.push_back(20 + (i % 50));
+
+    raw_backend.slots[1] = DiskPayloadBackend::make(700);
+    pc.confirm_inline_snap(1, 700, full_tokens, false, 11200);
+
+    // Vision text-head prefix caching V1: plans_text_head & max_prefix_tokens
+    // cap both lookup and capture at first_image_begin (never aliasing post-image pixels).
+    {
+        TEST_ASSERT(!kv.plans(true));
+        TEST_ASSERT(!kv.plans_text_head(0));
+        TEST_ASSERT(!kv.plans_text_head(-1));
+        TEST_ASSERT(kv.plans_text_head(300));
+
+        // Prompt matches cached 700-tok checkpoint, but an image starts at token 350:
+        // capped plan must restore slot 0 (300 <= 350), NEVER post-image slot 700!
+        std::vector<int32_t> vis_prompt = full_tokens;
+        vis_prompt.push_back(88);
+        const std::vector<int> vis_bounds = {300, 320, 700};
+        KvPlanQuery q;
+        q.prompt = &vis_prompt;
+        q.precomputed_boundaries = &vis_bounds;
+        q.max_prefix_tokens = 350;
+        KvPlan vp;
+        TEST_ASSERT(kv.plan(q, vp) == KvCache::PlanStatus::ready);
+        TEST_ASSERT(vp.plan.restore.valid());
+        TEST_ASSERT(vp.plan.restore.tokens == 300);
+        TEST_ASSERT(vp.plan.capture.valid());
+        TEST_ASSERT(vp.plan.capture.checkpoint.tokens == 320);
+        vp.capture.cancel();
+
+        // Forced cut beyond max_prefix_tokens is ignored; cap=250 finds neither 300 nor 700.
+        KvPlanQuery q2;
+        q2.prompt = &vis_prompt;
+        q2.precomputed_boundaries = &vis_bounds;
+        q2.forced_cut = 700;
+        q2.max_prefix_tokens = 250;
+        KvPlan vp2;
+        TEST_ASSERT(kv.plan(q2, vp2) == KvCache::PlanStatus::ready);
+        TEST_ASSERT(!vp2.plan.restore.valid());
+        TEST_ASSERT(!vp2.plan.capture.valid());
+    }
+
+    unlink(path.c_str());
+}

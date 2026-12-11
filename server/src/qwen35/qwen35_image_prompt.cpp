@@ -75,9 +75,23 @@ void qwen35_overwrite_image_rows(const Qwen35ImageSlot & slot, const float * row
 }
 
 void Qwen35RopePositions::fill(int32_t * out, int first, int count) const {
-    std::copy_n(temporal.begin() + first, count, out);
-    std::copy_n(height.begin() + first, count, out + count);
-    std::copy_n(width.begin() + first, count, out + 2 * count);
+    const int n = (int) temporal.size();
+    const int rope_delta = next - n;
+    for (int i = 0; i < count; ++i) {
+        const int p = first + i;
+        if (p >= 0 && p < n) {
+            out[i]             = temporal[(size_t) p];
+            out[count + i]     = height[(size_t) p];
+            out[2 * count + i] = width[(size_t) p];
+        } else {
+            // Generated/replayed tokens past the original image prompt advance
+            // linearly across all 3 spatial-temporal axes by logical_pos + delta.
+            const int32_t pos = p + rope_delta;
+            out[i]             = pos;
+            out[count + i]     = pos;
+            out[2 * count + i] = pos;
+        }
+    }
     std::fill_n(out + 3 * count, count, 0);
 }
 

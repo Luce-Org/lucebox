@@ -144,7 +144,8 @@ public:
     AdmitResult admit_images(uint64_t request_id,
                              const std::vector<int32_t> & prompt,
                              const SamplerCfg & sampler,
-                             const ImagePromptHandle & images) override;
+                             const ImagePromptHandle & images,
+                             const PrefixStorePlan * prefix = nullptr) override;
 
     bool token_is_eos(int32_t token) const override;
     int max_decode_tokens() const override {
