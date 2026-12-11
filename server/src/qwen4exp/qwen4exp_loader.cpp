@@ -30,6 +30,7 @@
 #include <cstring>
 #include <exception>
 #include <filesystem>
+#include <functional>
 #include <memory>
 #include <mutex>
 #include <stdexcept>
@@ -739,18 +740,25 @@ bool qwen4exp_validate_ple_table(int64_t table_head_dim,
 }
 
 
+struct MtpOutputSource {
+    const uint8_t *      bytes       = nullptr;
+    const ReadOnlyFile * file        = nullptr;
+    uint64_t             file_offset = 0;
+    size_t               size        = 0;
+};
+
 static bool build_qwen4exp_mtp_subset(Qwen4ExpWeights & out, ggml_backend_t backend, int mtp_vocab,
                                       const std::vector<int32_t> & vocab_ids,
-                                      const uint8_t * output_bytes, size_t output_span_size,
-                                      const std::vector<float> * precomputed_embeddings,
+                                      const MtpOutputSource & output_src,
                                       std::string & err_out) {
-    if (!output_bytes || !out.output || out.output->ne[0] != out.n_embd || out.output->ne[1] < out.n_vocab) {
+    if ((!output_src.bytes && !output_src.file) || !out.output ||
+        out.output->ne[0] != out.n_embd || out.output->ne[1] < out.n_vocab) {
         err_out = "MTP subset output source missing or mismatched";
         return false;
     }
     const size_t rb = ggml_row_size(out.output->type, out.n_embd);
     for (int32_t id : vocab_ids) {
-        if (id < 0 || id >= out.output->ne[1] || (size_t) (id + 1) * rb > output_span_size) {
+        if (id < 0 || id >= out.output->ne[1] || (size_t) (id + 1) * rb > output_src.size) {
             err_out = "MTP subset token id out of output.weight range";
             return false;
         }
@@ -776,28 +784,48 @@ static bool build_qwen4exp_mtp_subset(Qwen4ExpWeights & out, ggml_backend_t back
 
     // Gathered on several threads into host arrays, then uploaded via upload_pieces().
     std::vector<uint8_t> rows((size_t) nv * rb);
-    std::vector<float> local_embeddings;
-    if (!precomputed_embeddings) {
-        local_embeddings.resize((size_t) nv * (size_t) out.n_embd);
-    }
-    const float * embed_ptr = precomputed_embeddings ? precomputed_embeddings->data() : local_embeddings.data();
+    std::vector<float> embeddings((size_t) nv * (size_t) out.n_embd);
     std::atomic<int64_t> next_batch{0};
+    std::atomic<bool> io_failed{false};
     std::atomic<bool> embed_failed{false};
     const int n = std::clamp((int) std::thread::hardware_concurrency(), 1, 16);
     PinnedUploadPipeline::instance().run_workers(n, [&](int) {
-        for (int64_t begin; (begin = next_batch.fetch_add(256)) < nv;) {
+        for (int64_t begin; !io_failed.load(std::memory_order_relaxed) &&
+                            (begin = next_batch.fetch_add(256)) < nv;) {
             const int count = (int) std::min<int64_t>(256, nv - begin);
-            for (int i = 0; i < count; ++i) {
-                std::memcpy(rows.data() + (size_t) (begin + i) * rb,
-                            output_bytes + (size_t) out.mtp_vocab_ids[begin + i] * rb, rb);
+            if (output_src.bytes) {
+                for (int i = 0; i < count; ++i) {
+                    std::memcpy(rows.data() + (size_t) (begin + i) * rb,
+                                output_src.bytes + (size_t) out.mtp_vocab_ids[(size_t) (begin + i)] * rb, rb);
+                }
+            } else {
+                int i = 0;
+                while (i < count) {
+                    const int start_i = i;
+                    const int32_t start_id = out.mtp_vocab_ids[(size_t) (begin + i)];
+                    ++i;
+                    while (i < count &&
+                           out.mtp_vocab_ids[(size_t) (begin + i)] == out.mtp_vocab_ids[(size_t) (begin + i - 1)] + 1) {
+                        ++i;
+                    }
+                    const size_t run_rows = (size_t) (i - start_i);
+                    const uint64_t off = output_src.file_offset + (uint64_t) start_id * rb;
+                    if (!output_src.file->read_at(off, rows.data() + (size_t) (begin + start_i) * rb, run_rows * rb)) {
+                        io_failed.store(true, std::memory_order_relaxed);
+                        return;
+                    }
+                }
             }
-            if (!precomputed_embeddings &&
-                !out.embedder.embed(out.mtp_vocab_ids.data() + begin, count,
-                                    local_embeddings.data() + (size_t) begin * (size_t) out.n_embd)) {
+            if (!out.embedder.embed(out.mtp_vocab_ids.data() + begin, count,
+                                    embeddings.data() + (size_t) begin * (size_t) out.n_embd)) {
                 embed_failed.store(true, std::memory_order_relaxed);
             }
         }
     });
+    if (io_failed.load()) {
+        err_out = "failed to read output.weight MTP rows";
+        return false;
+    }
     if (embed_failed.load()) {
         err_out = "MTP subset embedding gather failed";
         return false;
@@ -805,7 +833,7 @@ static bool build_qwen4exp_mtp_subset(Qwen4ExpWeights & out, ggml_backend_t back
     std::vector<UploadPiece> mtp_pieces;
     append_upload_pieces(mtp_pieces, out.mtp_output, rows.data(), rows.size());
     append_upload_pieces(mtp_pieces, out.mtp_embd,
-                         reinterpret_cast<const uint8_t *>(embed_ptr),
+                         reinterpret_cast<const uint8_t *>(embeddings.data()),
                          (size_t) nv * (size_t) out.n_embd * sizeof(float));
     bool mtp_upload_ok = true;
     upload_pieces(mtp_pieces, 0, &mtp_upload_ok);
@@ -820,7 +848,7 @@ static bool build_qwen4exp_mtp_subset(Qwen4ExpWeights & out, ggml_backend_t back
 
 static bool build_qwen4exp_target_derived(
         Qwen4ExpWeights & out, ggml_backend_t backend,
-        const std::unordered_map<const ggml_tensor *, std::pair<const uint8_t *, size_t>> & mapped_src,
+        const std::function<bool(const ggml_tensor *, void *, size_t)> & read_host_bytes,
         std::string & error) {
     if (!build_qwen4exp_split_aliases(out, error)) return false;
 
@@ -854,10 +882,7 @@ static bool build_qwen4exp_target_derived(
             size_t pos = 0;
             auto read_f32 = [&](ggml_tensor * t, float * dst, size_t count) {
                 const size_t bytes = count * sizeof(float);
-                auto it = mapped_src.find(t);
-                if (it != mapped_src.end() && it->second.first != nullptr && it->second.second >= bytes) {
-                    std::memcpy(dst, it->second.first, bytes);
-                } else {
+                if (!read_host_bytes || !read_host_bytes(t, dst, bytes)) {
                     ggml_backend_tensor_get(t, dst, 0, bytes);
                 }
             };
@@ -978,12 +1003,10 @@ bool load_qwen4exp_gguf(const std::string & path, ggml_backend_t backend,
 
     // Fast reinstate path: target-only release (`keep_experts=true`) kept the
     // expert stacks, ggml tensor descriptors, PLE reader, CPU token_embd copy,
-    // and target span layout. Skip re-parsing all 5 GGUF shards and 248k-token
-    // BPE tables when every shard's file identity matches (via ReadOnlyFile
-    // without mmap unless LUCE_NO_PREAD=1), read output.weight MTP rows and
-    // ssm_dt_bias/ssm_a via ReadOnlyFile::read_at() concurrently with MTP CPU
-    // embedding dequantization while load_sharded_tensor_spans() streams the
-    // trunk over PCIe, then consolidate MTP + derived uploads into one pass.
+    // and target span layout. Skip re-parsing all GGUF shards and BPE tables
+    // when every shard's file identity matches (via ReadOnlyFile without mmap
+    // unless LUCE_NO_PREAD=1), then reuse build_qwen4exp_mtp_subset() and
+    // build_qwen4exp_target_derived().
     if (out.kept_expert_buf != nullptr && out.kept_target_plan.valid &&
         layout_matches &&
         out.ctx != nullptr && !out.embedder.tok_embd_owned.empty() &&
@@ -1001,8 +1024,7 @@ bool load_qwen4exp_gguf(const std::string & path, ggml_backend_t backend,
             return false;
         };
 
-        const char * no_pread_env = std::getenv("LUCE_NO_PREAD");
-        const bool use_mmap_fallback = (no_pread_env && *no_pread_env && std::strcmp(no_pread_env, "0") != 0);
+        const bool use_mmap_fallback = pread_disabled();
 
         std::vector<ReadOnlyFile> files;
         std::vector<GgufMmap> mmaps;
@@ -1040,31 +1062,8 @@ bool load_qwen4exp_gguf(const std::string & path, ggml_backend_t backend,
             out.kept_expert_buf = nullptr;
             out.kept_expert_host_buf = nullptr;
 
-            // Fast reinstate skips GGUF re-parsing, so on Linux ROCm/HIP it can
-            // reach hipMalloc microseconds after an outgoing swap peer called
-            // hipFree while AMDGPU KFD is still draining its async BO unmap
-            // queue (~4-15 ms). Trim and try allocating immediately; only wait
-            // briefly on Linux HIP when reclaim can plausibly satisfy the shortfall.
-            {
-                if (target_dev_id >= 0) {
-                    ggml_backend_cuda_trim_pool(backend);
-                }
-                out.buf = ggml_backend_alloc_buffer(backend, plan.allocation_size);
-#if defined(__linux__) && defined(GGML_USE_HIP)
-                if (!out.buf && target_dev_id >= 0) {
-                    size_t dev_free = 0, dev_total = 0;
-                    ggml_backend_cuda_get_device_memory(target_dev_id, &dev_free, &dev_total);
-                    if (dev_total >= plan.allocation_size) {
-                        for (int attempt = 0; attempt < 100 && !out.buf; ++attempt) {
-                            std::this_thread::sleep_for(std::chrono::milliseconds(1));
-                            ggml_backend_cuda_trim_pool(backend);
-                            out.buf = ggml_backend_alloc_buffer(backend, plan.allocation_size);
-                        }
-                    }
-                }
-#endif
-                if (!out.buf) return fail_fast("weight buffer allocation failed");
-            }
+            out.buf = alloc_backend_buffer_with_kfd_retry(backend, plan.allocation_size, target_dev_id);
+            if (!out.buf) return fail_fast("weight buffer allocation failed");
             ggml_backend_buffer_set_usage(out.buf, GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
             char * base = static_cast<char *>(ggml_backend_buffer_get_base(out.buf));
             for (const Qwen4ExpKeptSpan & sp : plan.target_spans) {
@@ -1094,172 +1093,10 @@ bool load_qwen4exp_gguf(const std::string & path, ggml_backend_t backend,
                 total_bytes += sp.file_size;
             }
 
-            // Validate MTP output.weight bounds and gate_ba source bounds up front.
-            const bool have_mtp = out.mtp_eh_proj != nullptr && !plan.mtp_vocab_ids.empty();
-            const int64_t nv = have_mtp ? (int64_t) plan.mtp_vocab_ids.size() : 0;
-            const size_t rb = (have_mtp && out.output) ? ggml_row_size(out.output->type, out.n_embd) : 0;
-            if (have_mtp) {
-                if (!out.output || out.output->ne[0] != out.n_embd || out.output->ne[1] < out.n_vocab ||
-                    plan.output_shard >= shard_sizes.size() ||
-                    plan.output_file_offset + plan.output_file_size < plan.output_file_offset ||
-                    plan.output_file_offset + plan.output_file_size > shard_sizes[plan.output_shard]) {
-                    return fail_fast("MTP subset output source invalid");
-                }
-                for (int32_t id : plan.mtp_vocab_ids) {
-                    if (id < 0 || id >= out.output->ne[1] ||
-                        (size_t) (id + 1) * rb > plan.output_file_size) {
-                        return fail_fast("MTP subset token id out of output.weight range");
-                    }
-                }
-            }
-
-            bool gate_ba_valid = !plan.gate_ba_sources.empty();
-            size_t total_ba_floats = 0;
-            for (const Qwen4ExpKeptGateBaSource & src : plan.gate_ba_sources) {
-                if (src.layer_index >= out.layers.size()) { gate_ba_valid = false; break; }
-                const Qwen4ExpLayer & L = out.layers[src.layer_index];
-                if (L.is_full_attention || !L.ssm_dt_bias || !L.ssm_a) { gate_ba_valid = false; break; }
-                const int64_t H = ggml_nelements(L.ssm_dt_bias);
-                const size_t need_bytes = (size_t) H * sizeof(float);
-                if (L.ssm_dt_bias->type != GGML_TYPE_F32 || L.ssm_a->type != GGML_TYPE_F32 ||
-                    ggml_nelements(L.ssm_a) != H ||
-                    !ggml_is_contiguous(L.ssm_dt_bias) || !ggml_is_contiguous(L.ssm_a) ||
-                    src.dt_shard >= shard_sizes.size() || src.a_shard >= shard_sizes.size() ||
-                    src.dt_size != need_bytes || src.a_size != need_bytes ||
-                    src.dt_offset + src.dt_size < src.dt_offset ||
-                    src.dt_offset + src.dt_size > shard_sizes[src.dt_shard] ||
-                    src.a_offset + src.a_size < src.a_offset ||
-                    src.a_offset + src.a_size > shard_sizes[src.a_shard]) {
-                    gate_ba_valid = false;
-                    break;
-                }
-                total_ba_floats += 2 * (size_t) H;
-            }
-
-            // Concurrently with trunk PCIe upload:
-            // 1) read ssm_dt_bias + ssm_a into host_ba via ReadOnlyFile::read_at()
-            // 2) read output.weight MTP rows into mtp_output_rows via coalesced ReadOnlyFile::read_at()
-            // 3) dequantize mtp_embeddings on worker threads
-            std::vector<uint8_t> mtp_output_rows;
-            std::vector<float> mtp_embeddings;
-            std::vector<float> host_ba;
-            std::atomic<bool> prep_failed{false};
-            std::string prep_err;
-            std::mutex prep_err_mu;
-            auto record_prep_error = [&](const std::string & msg) {
-                std::lock_guard<std::mutex> lk(prep_err_mu);
-                if (prep_err.empty()) prep_err = msg;
-                prep_failed.store(true, std::memory_order_relaxed);
-            };
-            std::thread prep_thread;
-            struct ThreadJoinGuard {
-                std::thread & th;
-                ~ThreadJoinGuard() { if (th.joinable()) th.join(); }
-            } prep_guard{prep_thread};
-
-            if (have_mtp) out.embedder.tok_embd_bytes = out.embedder.tok_embd_owned.data();
-            if (have_mtp || gate_ba_valid) {
-                try {
-                    prep_thread = std::thread([&]() {
-                        try {
-                            if (gate_ba_valid) {
-                                host_ba.resize(total_ba_floats);
-                                size_t pos = 0;
-                                for (const Qwen4ExpKeptGateBaSource & src : plan.gate_ba_sources) {
-                                    const size_t H = src.dt_size / sizeof(float);
-                                    if (use_mmap_fallback) {
-                                        std::memcpy(host_ba.data() + pos,
-                                                    static_cast<const uint8_t *>(mmaps[src.dt_shard].data()) + src.dt_offset,
-                                                    src.dt_size);
-                                        std::memcpy(host_ba.data() + pos + H,
-                                                    static_cast<const uint8_t *>(mmaps[src.a_shard].data()) + src.a_offset,
-                                                    src.a_size);
-                                    } else {
-                                        if (!files[src.dt_shard].read_at(src.dt_offset, host_ba.data() + pos, src.dt_size) ||
-                                            !files[src.a_shard].read_at(src.a_offset, host_ba.data() + pos + H, src.a_size)) {
-                                            record_prep_error("failed to read ssm_dt_bias/ssm_a: " +
-                                                              std::string(std::strerror(errno)));
-                                            return;
-                                        }
-                                    }
-                                    pos += 2 * H;
-                                }
-                            }
-                            if (have_mtp) {
-                                mtp_output_rows.resize((size_t) nv * rb);
-                                mtp_embeddings.resize((size_t) nv * (size_t) out.n_embd);
-
-                                std::thread io_thread([&]() {
-                                    try {
-                                        if (use_mmap_fallback) {
-                                            const uint8_t * src_base =
-                                                static_cast<const uint8_t *>(mmaps[plan.output_shard].data()) +
-                                                plan.output_file_offset;
-                                            for (int64_t i = 0; i < nv; ++i) {
-                                                std::memcpy(mtp_output_rows.data() + (size_t) i * rb,
-                                                            src_base + (size_t) plan.mtp_vocab_ids[(size_t) i] * rb,
-                                                            rb);
-                                            }
-                                        } else {
-                                            constexpr size_t kMaxRunBytes = 4u << 20;
-                                            const size_t max_run_rows = std::max<size_t>(1, kMaxRunBytes / std::max<size_t>(1, rb));
-                                            int64_t i = 0;
-                                            while (i < nv) {
-                                                const int64_t start_i = i;
-                                                const int32_t start_id = plan.mtp_vocab_ids[(size_t) i];
-                                                ++i;
-                                                while (i < nv &&
-                                                       (size_t) (i - start_i) < max_run_rows &&
-                                                       plan.mtp_vocab_ids[(size_t) i] == plan.mtp_vocab_ids[(size_t) i - 1] + 1) {
-                                                    ++i;
-                                                }
-                                                const size_t run_rows = (size_t) (i - start_i);
-                                                const uint64_t off = plan.output_file_offset + (uint64_t) start_id * rb;
-                                                if (!files[plan.output_shard].read_at(
-                                                        off, mtp_output_rows.data() + (size_t) start_i * rb,
-                                                        run_rows * rb)) {
-                                                    record_prep_error("failed to read output.weight MTP rows: " +
-                                                                      std::string(std::strerror(errno)));
-                                                    return;
-                                                }
-                                            }
-                                        }
-                                    } catch (...) {
-                                        record_prep_error("MTP output row read failed");
-                                    }
-                                });
-                                struct IoGuard {
-                                    std::thread & t;
-                                    ~IoGuard() { if (t.joinable()) t.join(); }
-                                } io_guard{io_thread};
-
-                                std::atomic<int64_t> next_batch{0};
-                                const int n = std::clamp((int) std::thread::hardware_concurrency() / 2, 1, 8);
-                                PinnedUploadPipeline::instance().run_workers(n, [&](int) {
-                                    for (int64_t begin; (begin = next_batch.fetch_add(256)) < nv;) {
-                                        const int count = (int) std::min<int64_t>(256, nv - begin);
-                                        if (!out.embedder.embed(plan.mtp_vocab_ids.data() + begin, count,
-                                                                mtp_embeddings.data() + (size_t) begin * (size_t) out.n_embd)) {
-                                            record_prep_error("MTP subset embedding gather failed");
-                                        }
-                                    }
-                                });
-                            }
-                        } catch (...) {
-                            record_prep_error("MTP/derived prep failed");
-                        }
-                    });
-                } catch (...) {
-                    return fail_fast("failed to launch MTP/derived prep worker");
-                }
-            }
-
             std::string load_err;
-            const bool load_ok = load_sharded_tensor_spans(sources, spans, &load_err);
-            if (prep_thread.joinable()) prep_thread.join();
-            if (!load_ok) return fail_fast(load_err.empty() ? "weight upload failed" : load_err);
-            if (prep_failed.load()) return fail_fast(prep_err.empty() ? "MTP/derived prep failed" : prep_err);
-
+            if (!load_sharded_tensor_spans(sources, spans, &load_err)) {
+                return fail_fast(load_err.empty() ? "weight upload failed" : load_err);
+            }
             const auto t_upload_end = std::chrono::steady_clock::now();
             {
                 const double s = std::chrono::duration<double>(t_upload_end - t_upload_begin).count();
@@ -1269,106 +1106,59 @@ bool load_qwen4exp_gguf(const std::string & path, ggml_backend_t backend,
 
             out.embedder.tok_embd_bytes = out.embedder.tok_embd_owned.data();
 
-            // Allocate MTP vocab buffer + derived buffers and upload everything in one consolidated pass.
-            std::vector<UploadPiece> consolidated_pieces;
-            if (have_mtp) {
-                out.mtp_vocab_ids = plan.mtp_vocab_ids;
-                ggml_init_params vp{ggml_tensor_overhead() * 2 + 1024, nullptr, true};
-                out.mtp_vocab_ctx = ggml_init(vp);
-                if (!out.mtp_vocab_ctx) return fail_fast("MTP subset metadata allocation failed");
-                out.mtp_output = ggml_new_tensor_2d(out.mtp_vocab_ctx, out.output->type, out.n_embd, nv);
-                out.mtp_embd   = ggml_new_tensor_2d(out.mtp_vocab_ctx, GGML_TYPE_F32, out.n_embd, nv);
-                out.mtp_vocab_buf = ggml_backend_alloc_ctx_tensors(out.mtp_vocab_ctx, backend);
-                if (!out.mtp_vocab_buf) return fail_fast("MTP subset buffer allocation failed");
-                ggml_backend_buffer_set_usage(out.mtp_vocab_buf, GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
-                append_upload_pieces(consolidated_pieces, out.mtp_output, mtp_output_rows.data(), (size_t) nv * rb);
-                append_upload_pieces(consolidated_pieces, out.mtp_embd,
-                                     reinterpret_cast<const uint8_t *>(mtp_embeddings.data()),
-                                     (size_t) nv * (size_t) out.n_embd * sizeof(float));
-            }
-
-            std::vector<Qwen4ExpLayer *> gate_layers;
-            if (gate_ba_valid && !host_ba.empty()) {
-                ggml_context * ctx = out.derived.open(plan.gate_ba_sources.size());
-                for (const Qwen4ExpKeptGateBaSource & src : plan.gate_ba_sources) {
-                    Qwen4ExpLayer & L = out.layers[src.layer_index];
-                    L.ssm_gate_ba = ctx ? ggml_new_tensor_1d(ctx, GGML_TYPE_F32, 2 * ggml_nelements(L.ssm_dt_bias)) : nullptr;
-                    gate_layers.push_back(&L);
+            if (out.mtp_eh_proj && !plan.mtp_vocab_ids.empty()) {
+                if (plan.output_shard >= shard_sizes.size() ||
+                    plan.output_file_offset > shard_sizes[plan.output_shard] ||
+                    plan.output_file_size > shard_sizes[plan.output_shard] - plan.output_file_offset) {
+                    return fail_fast("MTP subset output source invalid");
                 }
-                if (!out.derived.commit(backend)) {
-                    for (Qwen4ExpLayer * L : gate_layers) L->ssm_gate_ba = nullptr;
-                    gate_layers.clear();
+                MtpOutputSource output_src;
+                if (use_mmap_fallback) {
+                    output_src.bytes = static_cast<const uint8_t *>(mmaps[plan.output_shard].data()) +
+                                       plan.output_file_offset;
                 } else {
-                    size_t pos = 0;
-                    for (Qwen4ExpLayer * L : gate_layers) {
-                        const size_t H = (size_t) ggml_nelements(L->ssm_dt_bias);
-                        consolidated_pieces.push_back(UploadPiece{
-                            L->ssm_gate_ba,
-                            reinterpret_cast<const uint8_t *>(host_ba.data() + pos),
-                            0,
-                            2 * H * sizeof(float),
-                        });
-                        pos += 2 * H;
-                    }
+                    output_src.file = &files[plan.output_shard];
+                    output_src.file_offset = plan.output_file_offset;
                 }
-            }
-
-            std::vector<float> qsa_ones_host;
-            if (out.indexer_n_head > 0) {
-                ggml_context * ctx = out.derived.open(1);
-                out.qsa_ones = ctx ? ggml_new_tensor_2d(ctx, GGML_TYPE_F32, out.indexer_n_head, 128) : nullptr;
-                if (!out.derived.commit(backend)) {
-                    out.qsa_ones = nullptr;
-                } else {
-                    qsa_ones_host.assign((size_t) ggml_nelements(out.qsa_ones), 1.0f);
-                    consolidated_pieces.push_back(UploadPiece{
-                        out.qsa_ones,
-                        reinterpret_cast<const uint8_t *>(qsa_ones_host.data()),
-                        0,
-                        ggml_nbytes(out.qsa_ones),
-                    });
+                output_src.size = plan.output_file_size;
+                std::string mtp_err;
+                if (!build_qwen4exp_mtp_subset(out, backend, mtp_vocab, plan.mtp_vocab_ids,
+                                               output_src, mtp_err)) {
+                    return fail_fast(mtp_err);
                 }
-            }
-
-            std::vector<int32_t> split_lut_host;
-            if (out.replica_split) {
-                const int split_exp = std::clamp((out.n_expert * out.replica_split_pct + 50) / 100, 1, out.n_expert - 1);
-                ggml_context * lctx = out.derived.open(1);
-                out.split_hot_lut = lctx ? ggml_new_tensor_1d(lctx, GGML_TYPE_I32, out.n_expert) : nullptr;
-                if (!out.split_hot_lut || !out.derived.commit(backend)) {
-                    return fail_fast("failed to allocate replica split_hot_lut");
-                }
-                split_lut_host.assign((size_t) out.n_expert, -1);
-                for (int e = 0; e < split_exp; ++e) split_lut_host[(size_t) e] = e;
-                consolidated_pieces.push_back(UploadPiece{
-                    out.split_hot_lut,
-                    reinterpret_cast<const uint8_t *>(split_lut_host.data()),
-                    0,
-                    split_lut_host.size() * sizeof(int32_t),
-                });
-            }
-
-            if (!consolidated_pieces.empty()) {
-                bool upload_ok = true;
-                upload_pieces(consolidated_pieces, 0, &upload_ok);
-                if (!upload_ok) {
-                    if (have_mtp) return fail_fast("MTP subset weight upload failed");
-                    if (out.replica_split) return fail_fast("failed to upload replica split_hot_lut");
-                    for (Qwen4ExpLayer * L : gate_layers) L->ssm_gate_ba = nullptr;
-                    out.qsa_ones = nullptr;
-                }
-            }
-            if (have_mtp) {
-                std::fprintf(stderr, "[qwen4exp-mtp] subset budget=%d rows=%lld head_bytes=%zu embedding_bytes=%zu\n",
-                             mtp_vocab, (long long) nv, ggml_nbytes(out.mtp_output), ggml_nbytes(out.mtp_embd));
             }
             const auto t_mtp_end = std::chrono::steady_clock::now();
 
             {
-                std::string alias_err;
-                if (!build_qwen4exp_split_aliases(out, alias_err)) return fail_fast(alias_err);
+                struct GateSrc { size_t shard; uint64_t off; size_t size; };
+                std::unordered_map<const ggml_tensor *, GateSrc> gate_src;
+                gate_src.reserve(plan.gate_ba_sources.size() * 2);
+                for (const Qwen4ExpKeptGateBaSource & s : plan.gate_ba_sources) {
+                    if (s.layer_index >= out.layers.size()) continue;
+                    const Qwen4ExpLayer & L = out.layers[s.layer_index];
+                    if (L.ssm_dt_bias) gate_src[L.ssm_dt_bias] = {s.dt_shard, s.dt_offset, s.dt_size};
+                    if (L.ssm_a)       gate_src[L.ssm_a]       = {s.a_shard,  s.a_offset,  s.a_size};
+                }
+                auto read_host = [&](const ggml_tensor * t, void * dst, size_t bytes) -> bool {
+                    auto it = gate_src.find(t);
+                    if (it == gate_src.end()) return false;
+                    const GateSrc & gs = it->second;
+                    if (gs.shard >= shard_sizes.size() || gs.size < bytes ||
+                        gs.off > shard_sizes[gs.shard] || bytes > shard_sizes[gs.shard] - gs.off) {
+                        return false;
+                    }
+                    if (use_mmap_fallback) {
+                        std::memcpy(dst, static_cast<const uint8_t *>(mmaps[gs.shard].data()) + gs.off, bytes);
+                        return true;
+                    }
+                    return files[gs.shard].read_at(gs.off, dst, bytes);
+                };
+                std::string derived_err;
+                if (!build_qwen4exp_target_derived(out, backend, read_host, derived_err)) {
+                    return fail_fast(derived_err);
+                }
             }
-            build_qwen4exp_alpha_beta(out);
+
             if (!out.ple_reader.available() && plan.has_ple) {
                 std::string reader_error;
                 const bool ple_ok = plan.ple_file_size > 0
@@ -2119,15 +1909,13 @@ bool load_qwen4exp_gguf(const std::string & path, ggml_backend_t backend,
             }
         }
         const std::vector<int32_t> vocab_ids = qwen4exp_mtp_vocab_ids(out.n_vocab, mtp_vocab, required);
-        const uint8_t * output_bytes = nullptr;
-        size_t output_span_size = 0;
+        MtpOutputSource output_src;
         for (const auto & a : allocations) if (a.tensor == out.output) {
-            output_bytes = static_cast<const uint8_t *>(mmaps[a.shard].data()) + a.file_offset;
-            output_span_size = a.file_size;
+            output_src.bytes = static_cast<const uint8_t *>(mmaps[a.shard].data()) + a.file_offset;
+            output_src.size = a.file_size;
         }
         std::string mtp_err;
-        if (!build_qwen4exp_mtp_subset(out, backend, mtp_vocab, vocab_ids,
-                                       output_bytes, output_span_size, nullptr, mtp_err)) {
+        if (!build_qwen4exp_mtp_subset(out, backend, mtp_vocab, vocab_ids, output_src, mtp_err)) {
             return fail(mtp_err);
         }
     }
@@ -2142,8 +1930,14 @@ bool load_qwen4exp_gguf(const std::string & path, ggml_backend_t backend,
                 a.file_size,
             };
         }
+        auto read_host = [&](const ggml_tensor * t, void * dst, size_t bytes) -> bool {
+            auto it = mapped_src.find(t);
+            if (it == mapped_src.end() || !it->second.first || it->second.second < bytes) return false;
+            std::memcpy(dst, it->second.first, bytes);
+            return true;
+        };
         std::string derived_err;
-        if (!build_qwen4exp_target_derived(out, backend, mapped_src, derived_err)) {
+        if (!build_qwen4exp_target_derived(out, backend, read_host, derived_err)) {
             return fail(derived_err);
         }
     }
@@ -2153,7 +1947,6 @@ bool load_qwen4exp_gguf(const std::string & path, ggml_backend_t backend,
     // bartowski-style splits keep it in shard 1; single-file models in `path`).
     bool has_ple = false;
     std::string ple_path;
-    size_t ple_shard = 0;
     uint64_t ple_file_offset = 0;
     int64_t ple_head_dim = 0;
     int64_t ple_n_rows = 0;
@@ -2170,6 +1963,7 @@ bool load_qwen4exp_gguf(const std::string & path, ggml_backend_t backend,
             }
             has_ple = true;
         } else {
+            size_t ple_shard = 0;
             int64_t ple_tid = -1;
             for (size_t s = 0; s < shards.size(); ++s) {
                 const int64_t tid = gguf_find_tensor(shards[s].gctx, kPleTensor);
@@ -2256,7 +2050,6 @@ bool load_qwen4exp_gguf(const std::string & path, ggml_backend_t backend,
         out.kept_target_plan.mtp_vocab_ids = out.mtp_vocab_ids;
         out.kept_target_plan.has_ple = has_ple;
         out.kept_target_plan.ple_path = ple_path;
-        out.kept_target_plan.ple_shard = ple_shard;
         out.kept_target_plan.ple_file_offset = ple_file_offset;
         out.kept_target_plan.ple_head_dim = ple_head_dim;
         out.kept_target_plan.ple_n_rows = ple_n_rows;

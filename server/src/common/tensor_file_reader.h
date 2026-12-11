@@ -130,6 +130,9 @@ bool load_sharded_tensor_spans(const std::vector<TensorFileSource> & sources,
                                const std::vector<ShardedTensorSpan> & spans,
                                std::string * err = nullptr);
 
+// True when LUCE_NO_PREAD is set to a non-empty value other than "0".
+bool pread_disabled();
+
 // Convenience single-file wrapper around load_sharded_tensor_spans().
 // `mapping` is optional (may be nullptr if mapping_size == 0).
 bool load_tensor_spans(const std::string & path, const void * mapping, size_t mapping_size,

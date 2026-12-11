@@ -80,9 +80,13 @@ uint64_t host_available_bytes();
 // Same as host_available_bytes(), distinguishing a real 0 (cgroup full) from unknown.
 bool query_host_available_bytes(uint64_t & out);
 
-// Immediately free physical RAM that does not require kernel page-cache
-// reclaim (Linux MemFree bounded by cgroup; falls back to available elsewhere).
-bool query_host_free_bytes(uint64_t & out);
+// Allocates `size` bytes (rounded up to direct_align()) of anonymous pages
+// marked MADV_DONTFORK (and optionally MADV_HUGEPAGE) on Linux so O_DIRECT
+// and GPU host-registration cannot suffer fork() CoW faults. Returns nullptr
+// where unsupported or on failure. Release with free_direct_anon_pages().
+void * alloc_direct_anon_pages(size_t size, size_t * out_mapped_size = nullptr,
+                               bool hugepage = false, std::string * err = nullptr);
+void free_direct_anon_pages(void * ptr, size_t mapped_size);
 
 // Hint that [offset, offset + size) of a read-only mapping of `map_size`
 // bytes at `map` will be read soon; no-op where unsupported.

@@ -206,14 +206,12 @@ private:
         bool     has_hot         = false;
         int      hot_slots       = 0;
         int      hot_lanes       = 0;
-        uint64_t hot_budget      = 0;
         bool     has_ahead       = false;
         int      remote_layers   = 0;
         bool     explicit_chunk  = false;
     };
     CachedChunkPlan       cached_plan_no_hot_;
     CachedChunkPlan       cached_plan_hot_;
-    uint64_t              last_hot_budget_       = 0;
     MoeHybridRoutingStats cached_routing_stats_;
     FileIdentity          cached_routing_stats_id_;
     bool                  cached_routing_stats_valid_ = false;

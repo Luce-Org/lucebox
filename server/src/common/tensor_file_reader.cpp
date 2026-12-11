@@ -20,10 +20,6 @@
 #include <utility>
 #include <vector>
 
-#if defined(__linux__)
-#include <sys/mman.h>
-#endif
-
 namespace luce::common {
 
 namespace {
@@ -44,7 +40,7 @@ bool whole_writes_only(const ggml_tensor * t) {
 }
 
 // Direct-aligned bounce buffer for HostDirect (CPU / managed UMA) readers.
-// On Linux uses shared anonymous mmap + MADV_DONTFORK so O_DIRECT reads are
+// Uses alloc_direct_anon_pages() (MADV_DONTFORK on Linux) so O_DIRECT reads are
 // safe even if another thread calls fork() concurrently (IPC daemon launch).
 struct AlignedScratch {
     uint8_t * ptr         = nullptr;
@@ -56,9 +52,7 @@ struct AlignedScratch {
     ~AlignedScratch() { release(); }
 
     void release() {
-#if defined(__linux__)
-        if (mmapped && ptr) ::munmap(ptr, size);
-#endif
+        if (mmapped && ptr) free_direct_anon_pages(ptr, size);
         ptr = nullptr;
         size = 0;
         mmapped = false;
@@ -69,27 +63,19 @@ struct AlignedScratch {
     uint8_t * ensure(size_t need) {
         if (ptr && size >= need) return ptr;
         release();
-        const size_t align = ReadOnlyFile::direct_align();
-#if defined(__linux__)
-        const size_t rounded = (need + align - 1) & ~(align - 1);
-        void * p = ::mmap(nullptr, rounded, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS, -1, 0);
-        if (p != MAP_FAILED) {
+        size_t mapped = 0;
+        if (void * p = alloc_direct_anon_pages(need, &mapped)) {
             ptr = static_cast<uint8_t *>(p);
-            size = rounded;
+            size = mapped;
             mmapped = true;
             direct_safe = true;
-#if defined(MADV_DONTFORK)
-            (void) ::madvise(p, rounded, MADV_DONTFORK);
-#endif
             return ptr;
         }
-#endif
+        const size_t align = ReadOnlyFile::direct_align();
         vec.resize(need + align);
         const uintptr_t aligned = ((uintptr_t) vec.data() + align - 1) & ~(uintptr_t) (align - 1);
         ptr = reinterpret_cast<uint8_t *>(aligned);
         size = need;
-        mmapped = false;
-        direct_safe = false;
         return ptr;
     }
 };
@@ -112,11 +98,9 @@ struct ReadBatch {
 };
 
 // Sorts spans by (source_index, file_offset), pre-splits spans larger than
-// `max_payload`, applies a post-sort 4 MiB first-slab ramp on the first two
-// batches when `max_payload == 16 MiB`, and coalesces nearby spans within the
-// same shard (gap <= kCoalesceGapBytes) into direct-aligned read batches whose
-// total aligned window fits inside `max_window`. Adjacent (slab_offset, dst)
-// copies merge.
+// `max_payload`, and coalesces nearby spans within the same shard
+// (gap <= kCoalesceGapBytes) into direct-aligned read batches whose total
+// aligned window fits inside `max_window`. Adjacent (slab_offset, dst) copies merge.
 std::vector<ReadBatch> plan_read_batches(const std::vector<const ShardedTensorSpan *> & spans,
                                          size_t max_payload,
                                          size_t max_window) {
@@ -148,54 +132,21 @@ std::vector<ReadBatch> plan_read_batches(const std::vector<const ShardedTensorSp
         return a.dst < b.dst;
     });
 
-    constexpr size_t kSixteenMiB    = (size_t) 16 << 20;
-    constexpr size_t kRampPayload   = (size_t) 4 << 20;
-    constexpr size_t kRampBatches   = 2;
-    const size_t ramp_window = kRampPayload + 2 * align;
-    const bool ramp_enabled  = (max_payload == kSixteenMiB) && (max_window >= ramp_window);
-
     std::vector<ReadBatch> batches;
-    size_t i = 0;
-    while (i < subs.size()) {
-        const bool in_ramp = ramp_enabled && batches.size() < kRampBatches;
-        const size_t batch_max_payload = in_ramp ? kRampPayload : max_payload;
-        const size_t batch_max_window  = in_ramp ? ramp_window  : max_window;
-
-        if (subs[i].size > batch_max_payload) {
-            const size_t take = batch_max_payload;
-            SubSpan rem = subs[i];
-            rem.file_offset += take;
-            rem.dst         += take;
-            rem.size        -= take;
-            subs[i].size     = take;
-
-            // Keep `subs` sorted by (source_index, file_offset, dst) when
-            // overlapping spans share the original file_offset.
-            subs.insert(subs.begin() + (ptrdiff_t) (i + 1), rem);
-            for (size_t j = i + 1; j + 1 < subs.size(); ++j) {
-                if (subs[j].source_index != subs[j + 1].source_index) break;
-                if (subs[j].file_offset < subs[j + 1].file_offset) break;
-                if (subs[j].file_offset == subs[j + 1].file_offset && subs[j].dst <= subs[j + 1].dst) break;
-                std::swap(subs[j], subs[j + 1]);
-            }
-        }
-
+    for (size_t i = 0; i < subs.size();) {
         const size_t begin = i;
         const size_t src_idx = subs[i].source_index;
         const uint64_t lo = subs[i].file_offset & ~(uint64_t) (align - 1);
         uint64_t raw_end = subs[i].file_offset + subs[i].size;
-        size_t payload_bytes = subs[i].size;
         ++i;
         while (i < subs.size()) {
             if (subs[i].source_index != src_idx) break;  // never coalesce across shards
-            if (in_ramp && payload_bytes + subs[i].size > batch_max_payload) break;
             const uint64_t gap = subs[i].file_offset > raw_end ? subs[i].file_offset - raw_end : 0;
             if (gap > kCoalesceGapBytes) break;
             const uint64_t cand_end = std::max(raw_end, subs[i].file_offset + subs[i].size);
             const uint64_t cand_hi = (cand_end + align - 1) & ~(uint64_t) (align - 1);
-            if (cand_hi - lo > batch_max_window) break;
+            if (cand_hi - lo > max_window) break;
             raw_end = cand_end;
-            payload_bytes += subs[i].size;
             ++i;
         }
         ReadBatch b;
@@ -298,6 +249,15 @@ bool validate_destination_spans(const std::vector<ShardedTensorSpan> & spans, st
     return true;
 }
 
+std::vector<ShardedTensorSpan> to_sharded_spans(const std::vector<TensorFileSpan> & spans) {
+    std::vector<ShardedTensorSpan> out;
+    out.reserve(spans.size());
+    for (const TensorFileSpan & s : spans) {
+        out.push_back(ShardedTensorSpan{0, s.tensor, s.tensor_offset, s.file_offset, s.size, s.host_dst});
+    }
+    return out;
+}
+
 }  // namespace
 
 bool TensorFileReader::read_window(uint64_t aligned_lo, uint64_t aligned_hi, uint64_t raw_end,
@@ -307,68 +267,46 @@ bool TensorFileReader::read_window(uint64_t aligned_lo, uint64_t aligned_hi, uin
     const size_t need_end = (size_t) (raw_end - aligned_lo);
     const bool has_direct = allow_direct_buf && direct_.is_open();
 
-    // Strict O_DIRECT (Mode::Direct): skip cachestat so direct-read tests
-    // always bypass the page cache.
+    bool try_direct = false;
+    int64_t resident_bytes = -1;
     if (mode_ == Mode::Direct && has_direct) {
-        const int64_t got = direct_.read_upto(aligned_lo, slab, read_len);
-        if (got >= 0 && (size_t) got >= need_end) {
-            direct_bytes_.fetch_add(need_end, std::memory_order_relaxed);
-            return true;
-        }
-        cache_touched_.fetch_add(1, std::memory_order_relaxed);
-        if (buffered_.read_at(aligned_lo, slab, need_end)) {
-            buffered_bytes_.fetch_add(need_end, std::memory_order_relaxed);
-            return true;
-        }
-        out_errno = errno;
-        return false;
-    }
-
-    // Per-destination O_DIRECT (host/managed, integrated GPU, or discrete GPU
-    // under host RAM pressure): query cachestat(2) (zero readahead) and serve
-    // buffered only when >=90% resident; otherwise stream straight via O_DIRECT.
-    if (auto_direct && mode_ == Mode::Auto && has_direct) {
+        // Strict O_DIRECT: skip cachestat so direct-read tests always bypass page cache.
+        try_direct = true;
+    } else if (auto_direct && mode_ == Mode::Auto && has_direct) {
+        // Query cachestat(2) (zero readahead): serve buffered only when >=90% resident.
         const int64_t cbytes = buffered_.cached_bytes_in_range(aligned_lo, need_end);
         if (cbytes >= 0) {
             cachestat_seen_.store(true, std::memory_order_relaxed);
             if ((size_t) cbytes >= need_end - need_end / 10) {
-                cache_touched_.fetch_add(1, std::memory_order_relaxed);
-                if (buffered_.read_at(aligned_lo, slab, need_end)) {
-                    cached_bytes_.fetch_add((uint64_t) cbytes, std::memory_order_relaxed);
-                    buffered_bytes_.fetch_add(need_end, std::memory_order_relaxed);
-                    return true;
-                }
-                out_errno = errno;
-                return false;
+                resident_bytes = cbytes;
+            } else {
+                try_direct = true;
             }
+        } else {
+            try_direct = true;
         }
+    } else if (mode_ == Mode::Buffered) {
+        // Preserve cachestat(2) telemetry in Mode::Buffered; skip extra syscalls in Auto buffered.
+        const int64_t cbytes = buffered_.cached_bytes_in_range(aligned_lo, need_end);
+        if (cbytes >= 0) {
+            cachestat_seen_.store(true, std::memory_order_relaxed);
+            resident_bytes = cbytes;
+        }
+    }
+
+    if (try_direct) {
         const int64_t got = direct_.read_upto(aligned_lo, slab, read_len);
         if (got >= 0 && (size_t) got >= need_end) {
             direct_bytes_.fetch_add(need_end, std::memory_order_relaxed);
             return true;
         }
-        cache_touched_.fetch_add(1, std::memory_order_relaxed);
-        if (buffered_.read_at(aligned_lo, slab, need_end)) {
-            buffered_bytes_.fetch_add(need_end, std::memory_order_relaxed);
-            return true;
-        }
-        out_errno = errno;
-        return false;
     }
 
-    // Buffered coalesced pread (discrete GPU fitting in host RAM, Mode::Buffered,
-    // or filesystem without O_DIRECT). Skip per-batch cachestat(2) syscalls in
-    // Mode::Auto (auto_direct == false) to avoid ~450-900 extra syscalls per
-    // load, while preserving cachestat(2) telemetry in Mode::Buffered.
-    if (mode_ == Mode::Buffered) {
-        const int64_t cbytes = buffered_.cached_bytes_in_range(aligned_lo, need_end);
-        if (cbytes >= 0) {
-            cachestat_seen_.store(true, std::memory_order_relaxed);
-            cached_bytes_.fetch_add((uint64_t) cbytes, std::memory_order_relaxed);
-        }
-    }
     cache_touched_.fetch_add(1, std::memory_order_relaxed);
     if (buffered_.read_at(aligned_lo, slab, need_end)) {
+        if (resident_bytes > 0) {
+            cached_bytes_.fetch_add((uint64_t) resident_bytes, std::memory_order_relaxed);
+        }
         buffered_bytes_.fetch_add(need_end, std::memory_order_relaxed);
         return true;
     }
@@ -551,6 +489,29 @@ bool TensorFileReader::load_sources(const std::vector<const TensorFileReader *> 
             AlignedScratch scratch;
             std::vector<std::pair<double, size_t>> order;
             order.reserve(groups.size());
+
+            auto claim_group = [&](size_t g, bool nonblocking, size_t & out_bi,
+                                   PinnedUploadPipeline::Slab & out_slab) -> bool {
+                if (!groups[g].is_gpu) {
+                    out_bi = cursors[g].fetch_add(1, std::memory_order_relaxed);
+                    return out_bi < groups[g].batches.size();
+                }
+                bool busy = false;
+                std::string acq_err;
+                PinnedUploadPipeline::Slab cand =
+                    pipe.acquire_slab(groups[g].device, &acq_err, nonblocking ? &busy : nullptr);
+                if (!cand) {
+                    if (!busy) {
+                        record_error(acq_err.empty() ? "failed to acquire pinned upload slab" : acq_err);
+                    }
+                    return false;
+                }
+                out_bi = cursors[g].fetch_add(1, std::memory_order_relaxed);
+                if (out_bi >= groups[g].batches.size()) return false;
+                out_slab = std::move(cand);
+                return true;
+            };
+
             while (!failed.load(std::memory_order_relaxed)) {
                 order.clear();
                 for (size_t g = 0; g < groups.size(); ++g) {
@@ -568,88 +529,39 @@ bool TensorFileReader::load_sources(const std::vector<const TensorFileReader *> 
 
                 if (order.size() > 1) {
                     for (const auto & item : order) {
-                        const size_t g = item.second;
-                        if (!groups[g].is_gpu) {
-                            const size_t idx = cursors[g].fetch_add(1, std::memory_order_relaxed);
-                            if (idx < groups[g].batches.size()) {
-                                chosen_g = g;
-                                bi = idx;
-                                break;
-                            }
-                            continue;
+                        if (claim_group(item.second, /*nonblocking=*/true, bi, slab)) {
+                            chosen_g = item.second;
+                            break;
                         }
-                        bool busy = false;
-                        std::string acq_err;
-                        PinnedUploadPipeline::Slab cand = pipe.try_acquire_slab(groups[g].device, busy, &acq_err);
-                        if (cand.index >= 0) {
-                            const size_t idx = cursors[g].fetch_add(1, std::memory_order_relaxed);
-                            if (idx < groups[g].batches.size()) {
-                                chosen_g = g;
-                                bi = idx;
-                                slab = cand;
-                                break;
-                            }
-                            pipe.release_slab(cand);
-                        } else if (!busy) {
-                            record_error(acq_err.empty() ? "failed to acquire pinned upload slab" : acq_err);
-                            return;
-                        }
+                        if (failed.load(std::memory_order_relaxed)) return;
                     }
                 }
-
                 if (chosen_g == groups.size()) {
-                    const size_t g = order[0].second;
-                    if (groups[g].is_gpu) {
-                        std::string acq_err;
-                        slab = pipe.acquire_slab(groups[g].device, &acq_err);
-                        if (slab.index < 0) {
-                            record_error(acq_err.empty() ? "failed to acquire pinned upload slab" : acq_err);
-                            return;
-                        }
-                        bi = cursors[g].fetch_add(1, std::memory_order_relaxed);
-                        if (bi >= groups[g].batches.size()) {
-                            pipe.release_slab(slab);
-                            continue;
-                        }
-                        chosen_g = g;
-                    } else {
-                        bi = cursors[g].fetch_add(1, std::memory_order_relaxed);
-                        if (bi >= groups[g].batches.size()) continue;
-                        chosen_g = g;
+                    if (!claim_group(order[0].second, /*nonblocking=*/false, bi, slab)) {
+                        if (failed.load(std::memory_order_relaxed)) return;
+                        continue;
                     }
+                    chosen_g = order[0].second;
                 }
 
                 DestGroup & dg = groups[chosen_g];
                 ReadBatch & b = dg.batches[bi];
+                uint8_t * buf = dg.is_gpu ? slab.ptr : scratch.ensure((size_t) (b.aligned_hi - b.aligned_lo));
                 int read_errno = 0;
+                if (!sources[b.source_index]->read_window(b.aligned_lo, b.aligned_hi, b.raw_end,
+                                                          dg.auto_direct, buf,
+                                                          dg.is_gpu ? true : scratch.direct_safe, read_errno)) {
+                    record_error(std::string("failed to read weights of tensor ") +
+                                 b.first_name + ": " + std::strerror(read_errno));
+                    return;
+                }
                 if (dg.is_gpu) {
-                    struct SlabGuard {
-                        PinnedUploadPipeline & p;
-                        PinnedUploadPipeline::Slab & s;
-                        ~SlabGuard() { if (s.index >= 0) p.release_slab(s); }
-                    } slab_guard{pipe, slab};
-                    if (!sources[b.source_index]->read_window(b.aligned_lo, b.aligned_hi, b.raw_end,
-                                                              dg.auto_direct, slab.ptr,
-                                                              /*allow_direct_buf=*/true, read_errno)) {
-                        record_error(std::string("failed to read weights of tensor ") +
-                                     b.first_name + ": " + std::strerror(read_errno));
-                        return;
-                    }
                     std::string sub_err;
                     if (!pipe.submit(slab, dg.session, std::move(b.copies), &sub_err)) {
                         record_error(sub_err.empty() ? "GPU weight upload failed" : sub_err);
                         return;
                     }
                 } else {
-                    const size_t read_len = (size_t) (b.aligned_hi - b.aligned_lo);
-                    uint8_t * buf = scratch.ensure(read_len);
-                    if (!sources[b.source_index]->read_window(b.aligned_lo, b.aligned_hi, b.raw_end,
-                                                              dg.auto_direct, buf,
-                                                              scratch.direct_safe, read_errno)) {
-                        record_error(std::string("failed to read weights of tensor ") +
-                                     b.first_name + ": " + std::strerror(read_errno));
-                        return;
-                    }
                     for (const PinnedSlabCopy & c : b.copies) {
                         std::memcpy(c.dst, buf + c.slab_offset, c.size);
                     }
@@ -719,6 +631,11 @@ bool TensorFileReader::load_sources(const std::vector<const TensorFileReader *> 
     return !failed.load();
 }
 
+bool pread_disabled() {
+    const char * off = std::getenv("LUCE_NO_PREAD");
+    return off && *off && std::strcmp(off, "0") != 0;
+}
+
 bool TensorFileReader::open(const std::string & path, std::string * err, Mode mode) {
     buffered_.close();
     direct_.close();
@@ -730,7 +647,7 @@ bool TensorFileReader::open(const std::string & path, std::string * err, Mode mo
     cachestat_seen_.store(false, std::memory_order_relaxed);
 
     // Existing kill switch: loaders then fall back to copying out of their mapping.
-    if (const char * off = std::getenv("LUCE_NO_PREAD"); off && *off && std::strcmp(off, "0") != 0) {
+    if (pread_disabled()) {
         if (err) *err = "threaded weight reads disabled (LUCE_NO_PREAD)";
         return false;
     }
@@ -763,12 +680,7 @@ bool TensorFileReader::load(const std::vector<TensorFileSpan> & spans, std::stri
         if (err) *err = "weight file is not open";
         return false;
     }
-    std::vector<ShardedTensorSpan> sharded;
-    sharded.reserve(spans.size());
-    for (const TensorFileSpan & s : spans) {
-        sharded.push_back(ShardedTensorSpan{0, s.tensor, s.tensor_offset, s.file_offset, s.size, s.host_dst});
-    }
-    return load_sources({this}, sharded, err);
+    return load_sources({this}, to_sharded_spans(spans), err);
 }
 
 bool load_sharded_tensor_spans(const std::vector<TensorFileSource> & sources,
@@ -847,15 +759,14 @@ bool load_sharded_tensor_spans(const std::vector<TensorFileSource> & sources,
                               : (any_direct ? "direct" : "buffered");
         char shard_buf[32] = "";
         if (used_shards > 1) std::snprintf(shard_buf, sizeof(shard_buf), " (%zu shards)", used_shards);
+        char cache_buf[32] = "";
         if (any_cachestat && total_window > 0) {
-            std::fprintf(stderr, "[load] %.2f GiB%s in %.2f s (%.2f GB/s) pipelined (%s), %.0f%% cached\n",
-                         total_wanted / 1073741824.0, shard_buf, s, s > 0 ? total_wanted / s / 1e9 : 0.0,
-                         mode_str, 100.0 * (double) total_cached / (double) total_window);
-        } else {
-            std::fprintf(stderr, "[load] %.2f GiB%s in %.2f s (%.2f GB/s) pipelined (%s)\n",
-                         total_wanted / 1073741824.0, shard_buf, s, s > 0 ? total_wanted / s / 1e9 : 0.0,
-                         mode_str);
+            std::snprintf(cache_buf, sizeof(cache_buf), ", %.0f%% cached",
+                          100.0 * (double) total_cached / (double) total_window);
         }
+        std::fprintf(stderr, "[load] %.2f GiB%s in %.2f s (%.2f GB/s) pipelined (%s)%s\n",
+                     total_wanted / 1073741824.0, shard_buf, s, s > 0 ? total_wanted / s / 1e9 : 0.0,
+                     mode_str, cache_buf);
         return true;
     }
 
@@ -903,17 +814,17 @@ bool load_sharded_tensor_spans(const std::vector<TensorFileSource> & sources,
 bool load_tensor_spans(const std::string & path, const void * mapping, size_t mapping_size,
                        const std::vector<TensorFileSpan> & spans, std::string * err,
                        const FileIdentity * expected_identity) {
-    TensorFileSource src;
-    src.path = path;
-    src.mapping = mapping;
-    src.mapping_size = mapping_size;
-    if (expected_identity) src.expected_identity = *expected_identity;
-    std::vector<ShardedTensorSpan> sharded;
-    sharded.reserve(spans.size());
+    TensorFileSource src{path, mapping, mapping_size, expected_identity ? *expected_identity : FileIdentity{}};
+    return load_sharded_tensor_spans({src}, to_sharded_spans(spans), err);
+}
+
+std::vector<ShardedTensorSpan> to_sharded_spans(const std::vector<TensorFileSpan> & spans) {
+    std::vector<ShardedTensorSpan> out;
+    out.reserve(spans.size());
     for (const TensorFileSpan & s : spans) {
-        sharded.push_back(ShardedTensorSpan{0, s.tensor, s.tensor_offset, s.file_offset, s.size, s.host_dst});
+        out.push_back(ShardedTensorSpan{0, s.tensor, s.tensor_offset, s.file_offset, s.size, s.host_dst});
     }
-    return load_sharded_tensor_spans({src}, sharded, err);
+    return out;
 }
 
 }  // namespace luce::common

@@ -643,10 +643,9 @@ TEST_CASE(TensorFileReaderFixture, rejects_replaced_file_identity_mismatch) {
     mapped_src.mapping_size = mm_a.size();
     mapped_src.expected_identity = id_a;
     ggml_backend_buffer_clear(buf.get(), 0);
-    const char * no_pread = std::getenv("LUCE_NO_PREAD");
-    const bool pread_disabled = (no_pread && *no_pread && std::strcmp(no_pread, "0") != 0);
+    const bool no_pread = pread_disabled();
     const bool mapped_ok = load_sharded_tensor_spans({mapped_src}, {ShardedTensorSpan{0, t, 0, 0, 4096}}, &err);
-    if (!pread_disabled) {
+    if (!no_pread) {
         CHECK(!mapped_ok);
     } else if (mapped_ok) {
         std::vector<uint8_t> got(4096);

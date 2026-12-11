@@ -1,6 +1,6 @@
 #include "inkling2_cache.h"
 
-#include "common/gpu_runtime_compat.h"
+#include "common/parallel_upload.h"
 #include "common/step_graph.h"
 #include "ggml-cpu.h"
 #include "ggml-cuda.h"
@@ -213,45 +213,9 @@ void reset_inkling2_cache(Inkling2Cache & cache) {
     if (!cache.buf) return;
 
     // Zero conv states & last_taps_dev selectively (KV slots are masked by kv_len/pos; never clear cache.buf).
-#if defined(GGML_USE_CUDA) || defined(GGML_USE_HIP)
-    if (cache.target_backend && ggml_backend_is_cuda(cache.target_backend)) {
-        const int dev = ggml_backend_cuda_get_device_id(cache.target_backend);
-        void * raw_stream = ggml_backend_cuda_enter_stream(cache.target_backend);
-        if (dev >= 0 && raw_stream) {
-            cudaError_t err = cudaSetDevice(dev);
-            cudaStream_t stream = static_cast<cudaStream_t>(raw_stream);
-            for (ggml_tensor * st : cache.conv_state) {
-                if (err != cudaSuccess) break;
-                if (st && st->data) {
-                    const size_t nbytes = ggml_nbytes(st);
-                    if (nbytes > 0) {
-                        err = cudaMemsetAsync(st->data, 0, nbytes, stream);
-                    }
-                }
-            }
-            if (err == cudaSuccess && cache.last_taps_dev && cache.last_taps_dev->data) {
-                const size_t nbytes = ggml_nbytes(cache.last_taps_dev);
-                if (nbytes > 0) {
-                    err = cudaMemsetAsync(cache.last_taps_dev->data, 0, nbytes, stream);
-                }
-            }
-            if (err == cudaSuccess) {
-                err = cudaStreamSynchronize(stream);
-            }
-            if (err == cudaSuccess) {
-                return;
-            }
-            std::fprintf(stderr, "[inkling2] async cache reset failed (%s); falling back to sync memset\n",
-                         cudaGetErrorString(err));
-        }
-    }
-#endif
-    for (ggml_tensor * st : cache.conv_state) {
-        if (st) ggml_backend_tensor_memset(st, 0, 0, ggml_nbytes(st));
-    }
-    if (cache.last_taps_dev) {
-        ggml_backend_tensor_memset(cache.last_taps_dev, 0, 0, ggml_nbytes(cache.last_taps_dev));
-    }
+    std::vector<ggml_tensor *> to_zero = cache.conv_state;
+    if (cache.last_taps_dev) to_zero.push_back(cache.last_taps_dev);
+    (void) zero_backend_tensors_async(cache.target_backend, to_zero);
 }
 
 void free_inkling2_cache(Inkling2Cache & cache) {

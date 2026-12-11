@@ -162,9 +162,13 @@ uint64_t host_available_bytes() {
     return query_host_available_bytes(out) ? out : 0;
 }
 
-bool query_host_free_bytes(uint64_t & out) {
-    return query_host_available_bytes(out);
+void * alloc_direct_anon_pages(size_t, size_t * out_mapped_size, bool, std::string * err) {
+    if (out_mapped_size) *out_mapped_size = 0;
+    if (err) *err = "anonymous direct pages are not supported on this platform";
+    return nullptr;
 }
+
+void free_direct_anon_pages(void *, size_t) {}
 
 uint32_t host_word_load_acquire(const uint32_t * p) {
     const uint32_t v = *(const volatile uint32_t *) p;
@@ -200,33 +204,6 @@ FileIdentity file_identity_from_stat(const struct stat & st) {
     id.valid = true;
     return id;
 }
-
-#if defined(__linux__)
-bool query_meminfo_cgroup_bytes(const char * fmt, uint64_t & out) {
-    out = 0;
-    bool found = false;
-    uint64_t bytes = 0;
-    if (FILE * f = std::fopen("/proc/meminfo", "r")) {
-        char line[256];
-        unsigned long long kb = 0;
-        while (std::fgets(line, sizeof(line), f)) {
-            if (std::sscanf(line, fmt, &kb) == 1) {
-                bytes = (uint64_t) kb << 10;
-                found = true;
-                break;
-            }
-        }
-        std::fclose(f);
-    }
-    uint64_t room = 0;
-    if (ggml_cuda_uma_cgroup_room_bytes(&room)) {
-        bytes = found ? std::min(bytes, room) : room;
-        found = true;
-    }
-    out = bytes;
-    return found;
-}
-#endif
 
 }  // namespace
 
@@ -358,10 +335,30 @@ bool query_file_identity(const std::string & path, FileIdentity & out) {
 }
 
 bool query_host_available_bytes(uint64_t & out) {
-#if defined(__linux__)
-    return query_meminfo_cgroup_bytes("MemAvailable: %llu kB", out);
-#else
     out = 0;
+#if defined(__linux__)
+    bool found = false;
+    uint64_t bytes = 0;
+    if (FILE * f = std::fopen("/proc/meminfo", "r")) {
+        char line[256];
+        unsigned long long kb = 0;
+        while (std::fgets(line, sizeof(line), f)) {
+            if (std::sscanf(line, "MemAvailable: %llu kB", &kb) == 1) {
+                bytes = (uint64_t) kb << 10;
+                found = true;
+                break;
+            }
+        }
+        std::fclose(f);
+    }
+    uint64_t room = 0;
+    if (ggml_cuda_uma_cgroup_room_bytes(&room)) {
+        bytes = found ? std::min(bytes, room) : room;
+        found = true;
+    }
+    out = bytes;
+    return found;
+#else
     return false;
 #endif
 }
@@ -371,11 +368,43 @@ uint64_t host_available_bytes() {
     return query_host_available_bytes(out) ? out : 0;
 }
 
-bool query_host_free_bytes(uint64_t & out) {
+void * alloc_direct_anon_pages(size_t size, size_t * out_mapped_size, bool hugepage, std::string * err) {
+    if (out_mapped_size) *out_mapped_size = 0;
 #if defined(__linux__)
-    return query_meminfo_cgroup_bytes("MemFree: %llu kB", out);
+    if (size == 0) return nullptr;
+    const size_t align = ReadOnlyFile::direct_align();
+    const size_t rounded = (size + align - 1) & ~(align - 1);
+    void * mem = ::mmap(nullptr, rounded, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (mem == MAP_FAILED) {
+        if (err) *err = "mmap failed for direct anonymous pages";
+        return nullptr;
+    }
+#if defined(MADV_HUGEPAGE)
+    if (hugepage) (void) ::madvise(mem, rounded, MADV_HUGEPAGE);
 #else
-    return query_host_available_bytes(out);
+    (void) hugepage;
+#endif
+#if defined(MADV_DONTFORK)
+    if (::madvise(mem, rounded, MADV_DONTFORK) != 0) {
+        if (err) *err = "madvise(MADV_DONTFORK) failed for direct anonymous pages";
+        ::munmap(mem, rounded);
+        return nullptr;
+    }
+#endif
+    if (out_mapped_size) *out_mapped_size = rounded;
+    return mem;
+#else
+    (void) size; (void) hugepage;
+    if (err) *err = "anonymous direct pages are not supported on this platform";
+    return nullptr;
+#endif
+}
+
+void free_direct_anon_pages(void * ptr, size_t mapped_size) {
+#if defined(__linux__)
+    if (ptr && mapped_size > 0) ::munmap(ptr, mapped_size);
+#else
+    (void) ptr; (void) mapped_size;
 #endif
 }
 

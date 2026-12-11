@@ -205,7 +205,6 @@ struct Qwen4ExpKeptTargetPlan {
     std::vector<Qwen4ExpKeptGateBaSource> gate_ba_sources;
     bool                          has_ple            = false;
     std::string                   ple_path;
-    size_t                        ple_shard          = 0;
     uint64_t                      ple_file_offset    = 0;
     int64_t                       ple_head_dim       = 0;
     int64_t                       ple_n_rows         = 0;

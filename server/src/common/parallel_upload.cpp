@@ -8,6 +8,7 @@
 #include <algorithm>
 #include <atomic>
 #include <cerrno>
+#include <chrono>
 #include <climits>
 #include <condition_variable>
 #include <cstdint>
@@ -327,6 +328,7 @@ struct PinnedUploadPipeline::Impl {
 
             const size_t total = slab_count * slab_capacity;
             void * mem = nullptr;
+            size_t mapped_size = 0;
             bool registered_mmap = false;
 #if defined(__linux__)
             // Anonymous mmap + MADV_HUGEPAGE + verified MADV_DONTFORK + memset
@@ -334,32 +336,17 @@ struct PinnedUploadPipeline::Impl {
             // (no VM_IO/VM_PFNMAP) so O_DIRECT pin_user_pages_fast succeeds on
             // ROCm/AMDGPU without -EFAULT, and MADV_DONTFORK prevents fork()
             // CoW from corrupting O_DIRECT reads or KFD GPUVM pins.
-            mem = ::mmap(nullptr, total, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
-            if (mem == MAP_FAILED) {
-                mem = nullptr;
-                init_error = "mmap failed for pinned upload slabs";
-            } else {
-#if defined(MADV_HUGEPAGE)
-                (void) ::madvise(mem, total, MADV_HUGEPAGE);
-#endif
-#if defined(MADV_DONTFORK)
-                if (::madvise(mem, total, MADV_DONTFORK) != 0) {
-                    init_error = "madvise(MADV_DONTFORK) failed for pinned upload slabs";
-                    ::munmap(mem, total);
+            mem = alloc_direct_anon_pages(total, &mapped_size, /*hugepage=*/true, &init_error);
+            if (mem) {
+                std::memset(mem, 0, total);
+                ce = cudaHostRegister(mem, total, cudaHostRegisterDefault);
+                if (ce != cudaSuccess) {
+                    init_error = cuda_err_text("cudaHostRegister", ce);
+                    (void) cudaGetLastError();
+                    free_direct_anon_pages(mem, mapped_size);
                     mem = nullptr;
-                }
-#endif
-                if (mem) {
-                    std::memset(mem, 0, total);
-                    ce = cudaHostRegister(mem, total, cudaHostRegisterDefault);
-                    if (ce != cudaSuccess) {
-                        init_error = cuda_err_text("cudaHostRegister", ce);
-                        (void) cudaGetLastError();
-                        ::munmap(mem, total);
-                        mem = nullptr;
-                    } else {
-                        registered_mmap = true;
-                    }
+                } else {
+                    registered_mmap = true;
                 }
             }
 #else
@@ -386,9 +373,7 @@ struct PinnedUploadPipeline::Impl {
                 slab_base = nullptr;
                 if (registered_mmap) {
                     (void) cudaHostUnregister(mem);
-#if defined(__linux__)
-                    ::munmap(mem, total);
-#endif
+                    free_direct_anon_pages(mem, mapped_size);
                 } else {
                     (void) cudaFreeHost(mem);
                 }
@@ -506,111 +491,6 @@ struct PinnedUploadPipeline::Impl {
         }
     };
 
-    // Persistent worker pool for reader/packer threads. Re-entrant callers
-    // (e.g. a second device group running in parallel) cleanly spawn local
-    // threads without blocking on the pool. Both paths enforce the same cap
-    // and propagate worker exceptions without terminating the process.
-    struct WorkerPool {
-        static constexpr int kMaxPoolThreads = 15;  // + calling thread = 16
-        std::mutex                       mu;
-        std::condition_variable          work_cv;
-        std::condition_variable          done_cv;
-        std::vector<std::thread>         threads;
-        bool                             busy       = false;
-        uint64_t                         generation = 0;
-        int                              active     = 0;
-        int                              remaining  = 0;
-        const std::function<void(int)> * fn            = nullptr;
-        std::exception_ptr               first_exc;
-        int                              first_exc_tid = INT_MAX;
-
-        void ensure_threads(int need) {
-            need = std::min(need, kMaxPoolThreads);
-            while ((int) threads.size() < need) {
-                const int tid = (int) threads.size() + 1;  // worker 0 is the caller
-                threads.emplace_back([this, tid]() {
-                    uint64_t seen = 0;
-                    for (;;) {
-                        const std::function<void(int)> * task = nullptr;
-                        {
-                            std::unique_lock<std::mutex> lk(mu);
-                            work_cv.wait(lk, [&] { return generation != seen; });
-                            seen = generation;
-                            if (tid < active) task = fn;
-                        }
-                        if (task) {
-                            std::exception_ptr caught;
-                            try {
-                                (*task)(tid);
-                            } catch (...) {
-                                caught = std::current_exception();
-                            }
-                            std::lock_guard<std::mutex> lk(mu);
-                            if (caught && (!first_exc || tid < first_exc_tid)) {
-                                first_exc = caught;
-                                first_exc_tid = tid;
-                            }
-                            if (--remaining == 0) done_cv.notify_one();
-                        }
-                    }
-                });
-            }
-        }
-
-        void run(int workers, const std::function<void(int)> & task) {
-            const int clamped = std::clamp(workers, 1, kMaxPoolThreads + 1);
-            if (clamped <= 1) {
-                task(0);
-                return;
-            }
-            bool use_pool = false;
-            {
-                std::lock_guard<std::mutex> lk(mu);
-                if (!busy) {
-                    try {
-                        ensure_threads(clamped - 1);
-                        busy = true;
-                        use_pool = true;
-                        active = clamped;
-                        remaining = clamped - 1;
-                        fn = &task;
-                        first_exc = nullptr;
-                        first_exc_tid = INT_MAX;
-                        ++generation;
-                    } catch (...) {
-                        // Fall through to local-thread path if pool growth fails.
-                        use_pool = false;
-                    }
-                }
-            }
-            if (use_pool) {
-                work_cv.notify_all();
-                std::exception_ptr caller_exc;
-                try {
-                    task(0);
-                } catch (...) {
-                    caller_exc = std::current_exception();
-                }
-                std::exception_ptr worker_exc;
-                {
-                    std::unique_lock<std::mutex> lk(mu);
-                    done_cv.wait(lk, [&] { return remaining == 0; });
-                    worker_exc = first_exc;
-                    first_exc = nullptr;
-                    first_exc_tid = INT_MAX;
-                    fn = nullptr;
-                    active = 0;
-                    busy = false;
-                }
-                if (caller_exc) std::rethrow_exception(caller_exc);
-                if (worker_exc) std::rethrow_exception(worker_exc);
-                return;
-            }
-
-            run_local_threads(clamped, task);
-        }
-    };
-
     // 8 slabs x (16 MiB + 2 * direct_align) = ~128 MiB per active GPU device.
     // Keeps 8 concurrent NVMe reader threads fed without stalling on slab reuse
     // or cross-device contention.
@@ -618,9 +498,8 @@ struct PinnedUploadPipeline::Impl {
     size_t slab_payload  = kSlabPayload;
     size_t slab_capacity = kSlabPayload + 2 * ReadOnlyFile::direct_align();
 
-    std::mutex                                    rings_mu;
+    std::mutex                                           rings_mu;
     std::unordered_map<int, std::unique_ptr<DeviceRing>> rings;
-    WorkerPool                                    pool;
 
     DeviceRing * get_or_init_ring(int device, std::string * err) {
         if (std::getenv("GGML_CUDA_NO_PINNED") != nullptr) {
@@ -689,74 +568,57 @@ std::shared_ptr<PinnedUploadSession> PinnedUploadPipeline::create_session(int de
     return session;
 }
 
-PinnedUploadPipeline::Slab PinnedUploadPipeline::acquire_slab(int device, std::string * err) {
+void PinnedUploadPipeline::Slab::reset() noexcept {
+    if (index >= 0 && device >= 0) {
+        PinnedUploadPipeline::instance().release_slab(*this);
+    } else {
+        clear_handle();
+    }
+}
+
+PinnedUploadPipeline::Slab PinnedUploadPipeline::acquire_slab(int device, std::string * err, bool * busy_out) {
+    if (busy_out) *busy_out = false;
     Impl::DeviceRing * ring = impl_->get_or_init_ring(device, err);
     if (!ring) return {};
 
     Impl::FreeSlot slot;
     {
         std::unique_lock<std::mutex> lk(ring->free_mu);
-        ring->free_cv.wait(lk, [&] {
-            return !ring->free_empty() || ring->faulted.load(std::memory_order_acquire);
-        });
-        if (ring->faulted.load(std::memory_order_acquire)) {
-            if (err) *err = ring->fault_error.empty() ? "pinned upload ring faulted" : ring->fault_error;
-            return {};
+        if (!busy_out) {
+            ring->free_cv.wait(lk, [&] {
+                return !ring->free_empty() || ring->faulted.load(std::memory_order_acquire);
+            });
         }
-        slot = ring->free_pop_front();
-    }
-    if (slot.pending_event) {
-        cudaError_t ce = cudaSetDevice(device);
-        if (ce == cudaSuccess) ce = cudaEventSynchronize(slot.pending_event);
-        if (ce != cudaSuccess) {
-            (void) cudaGetLastError();
-            // Do not recycle a slab whose prior DMA completion could not be
-            // confirmed; quarantine it and fault the ring so waiters wake.
-            const std::string msg = cuda_err_text("cudaEventSynchronize", ce);
-            ring->mark_faulted(msg);
-            if (err) *err = msg;
-            return {};
-        }
-    }
-    return Slab{device, slot.index,
-                ring->slab_base + (size_t) slot.index * ring->slab_capacity,
-                ring->slab_capacity};
-}
-
-PinnedUploadPipeline::Slab PinnedUploadPipeline::try_acquire_slab(int device, bool & busy_out, std::string * err) {
-    busy_out = false;
-    Impl::DeviceRing * ring = impl_->get_or_init_ring(device, err);
-    if (!ring) return {};
-
-    Impl::FreeSlot slot;
-    {
-        std::lock_guard<std::mutex> lk(ring->free_mu);
         if (ring->faulted.load(std::memory_order_acquire)) {
             if (err) *err = ring->fault_error.empty() ? "pinned upload ring faulted" : ring->fault_error;
             return {};
         }
         if (ring->free_empty()) {
-            busy_out = true;
+            *busy_out = true;
             return {};
         }
         slot = ring->free_pop_front();
     }
     if (slot.pending_event) {
         cudaError_t ce = cudaSetDevice(device);
-        if (ce == cudaSuccess) ce = cudaEventQuery(slot.pending_event);
-        if (ce == cudaErrorNotReady) {
+        if (ce == cudaSuccess) {
+            ce = busy_out ? cudaEventQuery(slot.pending_event) : cudaEventSynchronize(slot.pending_event);
+        }
+        if (busy_out && ce == cudaErrorNotReady) {
             (void) cudaGetLastError();
             {
                 std::lock_guard<std::mutex> lk(ring->free_mu);
                 ring->free_push_front(slot);
             }
             ring->free_cv.notify_one();
-            busy_out = true;
+            *busy_out = true;
             return {};
         }
         if (ce != cudaSuccess) {
             (void) cudaGetLastError();
-            const std::string msg = cuda_err_text("cudaEventQuery", ce);
+            // Do not recycle a slab whose prior DMA completion could not be
+            // confirmed; quarantine it and fault the ring so waiters wake.
+            const std::string msg = cuda_err_text(busy_out ? "cudaEventQuery" : "cudaEventSynchronize", ce);
             ring->mark_faulted(msg);
             if (err) *err = msg;
             return {};
@@ -768,7 +630,10 @@ PinnedUploadPipeline::Slab PinnedUploadPipeline::try_acquire_slab(int device, bo
 }
 
 void PinnedUploadPipeline::release_slab(Slab & slab) {
-    if (slab.index < 0 || slab.device < 0) return;
+    if (slab.index < 0 || slab.device < 0) {
+        slab.clear_handle();
+        return;
+    }
     if (Impl::DeviceRing * ring = impl_->find_ring(slab.device)) {
         {
             std::lock_guard<std::mutex> lk(ring->free_mu);
@@ -776,7 +641,7 @@ void PinnedUploadPipeline::release_slab(Slab & slab) {
         }
         ring->free_cv.notify_one();
     }
-    slab = {};
+    slab.clear_handle();
 }
 
 bool PinnedUploadPipeline::submit(Slab & slab, const std::shared_ptr<PinnedUploadSession> & session,
@@ -797,7 +662,7 @@ bool PinnedUploadPipeline::submit(Slab & slab, const std::shared_ptr<PinnedUploa
     Impl::DeviceRing * ring = impl_->find_ring(slab.device);
     if (!ring) {
         if (err) *err = "pinned ring not initialized for device " + std::to_string(slab.device);
-        slab = {};
+        slab.clear_handle();
         return false;
     }
     if (ring->faulted.load(std::memory_order_acquire)) {
@@ -831,7 +696,7 @@ bool PinnedUploadPipeline::submit(Slab & slab, const std::shared_ptr<PinnedUploa
         session->has_submitted = true;
     }
     ring->ready_cv.notify_one();
-    slab = {};
+    slab.clear_handle();
     return true;
 }
 
@@ -884,7 +749,7 @@ bool PinnedUploadPipeline::synchronize(int device, const std::shared_ptr<PinnedU
 }
 
 void PinnedUploadPipeline::run_workers(int workers, const std::function<void(int)> & fn) {
-    impl_->pool.run(workers, fn);
+    run_local_threads(std::clamp(workers, 1, 16), fn);
 }
 
 // ── upload_pieces ─────────────────────────────────────────────────────────
@@ -944,27 +809,6 @@ static void prefetch(const std::vector<const UploadPiece *> & pieces) {
     prefetch_sorted_ranges(ranges);
 }
 
-static void run_group(std::vector<const UploadPiece *> order, int threads, bool preserve_order = false) {
-    if (preserve_order) {
-        for (const UploadPiece * p : order) {
-            ggml_backend_tensor_set(p->tensor, p->src, p->offset, p->size);
-        }
-        return;
-    }
-    // Largest first, so the long copies start early and the tail is short.
-    std::stable_sort(order.begin(), order.end(),
-                     [](const UploadPiece * a, const UploadPiece * b) { return a->size > b->size; });
-    std::atomic<size_t> next{0};
-    auto work = [&]() {
-        for (size_t i; (i = next.fetch_add(1, std::memory_order_relaxed)) < order.size();) {
-            const UploadPiece & p = *order[i];
-            ggml_backend_tensor_set(p.tensor, p.src, p.offset, p.size);
-        }
-    };
-    threads = std::max(1, std::min<int>(threads, (int) order.size()));
-    PinnedUploadPipeline::instance().run_workers(threads, [&](int) { work(); });
-}
-
 static bool has_overlapping_destinations(const std::vector<const UploadPiece *> & pieces) {
     if (pieces.size() <= 1) return false;
     std::vector<std::pair<uintptr_t, uintptr_t>> dsts;
@@ -980,25 +824,36 @@ static bool has_overlapping_destinations(const std::vector<const UploadPiece *> 
     return false;
 }
 
-static void run_host_direct_group(std::vector<const UploadPiece *> order, int threads) {
-    if (has_overlapping_destinations(order)) {
-        // Preserve caller submission order when destination byte ranges overlap.
-        for (const UploadPiece * p : order) {
-            std::memcpy(static_cast<uint8_t *>(p->tensor->data) + p->offset, p->src, p->size);
-        }
+template <typename CopyFn>
+static void run_piece_group(std::vector<const UploadPiece *> order, int threads,
+                            bool preserve_order, CopyFn && copy_one) {
+    if (preserve_order) {
+        for (const UploadPiece * p : order) copy_one(*p);
         return;
     }
-    prefetch(order);
-
+    // Largest first, so the long copies start early and the tail is short.
     std::stable_sort(order.begin(), order.end(),
                      [](const UploadPiece * a, const UploadPiece * b) { return a->size > b->size; });
     std::atomic<size_t> next{0};
     threads = std::max(1, std::min<int>(threads, (int) order.size()));
     PinnedUploadPipeline::instance().run_workers(threads, [&](int) {
         for (size_t i; (i = next.fetch_add(1, std::memory_order_relaxed)) < order.size();) {
-            const UploadPiece & p = *order[i];
-            std::memcpy(static_cast<uint8_t *>(p.tensor->data) + p.offset, p.src, p.size);
+            copy_one(*order[i]);
         }
+    });
+}
+
+static void run_group(std::vector<const UploadPiece *> order, int threads, bool preserve_order = false) {
+    run_piece_group(std::move(order), threads, preserve_order, [](const UploadPiece & p) {
+        ggml_backend_tensor_set(p.tensor, p.src, p.offset, p.size);
+    });
+}
+
+static void run_host_direct_group(std::vector<const UploadPiece *> order, int threads) {
+    const bool overlaps = has_overlapping_destinations(order);
+    if (!overlaps) prefetch(order);
+    run_piece_group(std::move(order), threads, overlaps, [](const UploadPiece & p) {
+        std::memcpy(static_cast<uint8_t *>(p.tensor->data) + p.offset, p.src, p.size);
     });
 }
 
@@ -1090,15 +945,10 @@ static bool run_device_pipelined(int device, std::vector<const UploadPiece *> pi
             std::vector<PinnedSlabCopy> copies;
             copies.reserve(b.end - b.begin);
             PinnedUploadPipeline::Slab slab = pipe.acquire_slab(device);
-            if (slab.index < 0) {
+            if (!slab) {
                 failed.store(true, std::memory_order_relaxed);
                 return;
             }
-            struct SlabGuard {
-                PinnedUploadPipeline & p;
-                PinnedUploadPipeline::Slab & s;
-                ~SlabGuard() { if (s.index >= 0) p.release_slab(s); }
-            } slab_guard{pipe, slab};
             size_t pos = 0;
             for (size_t k = b.begin; k < b.end; ++k) {
                 const FlatPiece & m = flat[k];
@@ -1214,6 +1064,111 @@ size_t upload_pieces(const std::vector<UploadPiece> & pieces, int threads, bool 
         throw std::runtime_error("GPU weight upload failed");
     }
     return total;
+}
+
+// ── Shared GPU allocation retry & async buffer/tensor zeroing ─────────────
+
+namespace {
+
+template <typename AllocFn>
+ggml_backend_buffer_t alloc_with_kfd_retry(ggml_backend_t backend, size_t min_bytes,
+                                           int device_id, AllocFn && fn) {
+    if (!backend) return nullptr;
+    if (device_id < 0 && ggml_backend_is_cuda(backend)) {
+        device_id = ggml_backend_cuda_get_device_id(backend);
+    }
+    if (device_id >= 0) ggml_backend_cuda_trim_pool(backend);
+    ggml_backend_buffer_t buf = fn();
+#if defined(__linux__) && defined(GGML_USE_HIP)
+    if (!buf && device_id >= 0) {
+        size_t dev_free = 0, dev_total = 0;
+        ggml_backend_cuda_get_device_memory(device_id, &dev_free, &dev_total);
+        if (dev_total >= min_bytes) {
+            for (int attempt = 0; attempt < 100 && !buf; ++attempt) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(1));
+                ggml_backend_cuda_trim_pool(backend);
+                buf = fn();
+            }
+        }
+    }
+#else
+    (void) min_bytes;
+#endif
+    return buf;
+}
+
+bool async_zero_device_spans(ggml_backend_t backend,
+                             const std::pair<void *, size_t> * spans,
+                             size_t count,
+                             const char * label) {
+    if (!backend || !ggml_backend_is_cuda(backend)) return false;
+    const int dev = ggml_backend_cuda_get_device_id(backend);
+    if (dev < 0) return false;
+    void * raw_stream = ggml_backend_cuda_enter_stream(backend);
+    cudaError_t ce = cudaSetDevice(dev);
+    cudaStream_t stream = raw_stream ? static_cast<cudaStream_t>(raw_stream) : cudaStreamPerThread;
+    for (size_t i = 0; i < count && ce == cudaSuccess; ++i) {
+        if (spans[i].first && spans[i].second > 0) {
+            ce = cudaMemsetAsync(spans[i].first, 0, spans[i].second, stream);
+        }
+    }
+    if (ce == cudaSuccess) ce = cudaStreamSynchronize(stream);
+    if (ce != cudaSuccess) {
+        (void) cudaGetLastError();
+        std::fprintf(stderr, "[loader] %s failed (%s)\n", label, cudaGetErrorString(ce));
+        return false;
+    }
+    return true;
+}
+
+}  // namespace
+
+ggml_backend_buffer_t alloc_backend_buffer_with_kfd_retry(
+        ggml_backend_t backend, size_t size, int device_id) {
+    return size ? alloc_with_kfd_retry(backend, size, device_id,
+                                       [&] { return ggml_backend_alloc_buffer(backend, size); })
+                : nullptr;
+}
+
+ggml_backend_buffer_t alloc_ctx_tensors_with_kfd_retry(
+        ggml_context * ctx, ggml_backend_t backend, size_t min_bytes) {
+    return ctx ? alloc_with_kfd_retry(backend, min_bytes, -1,
+                                      [&] { return ggml_backend_alloc_ctx_tensors(ctx, backend); })
+               : nullptr;
+}
+
+bool zero_backend_tensors_async(ggml_backend_t backend, const std::vector<ggml_tensor *> & tensors) {
+    if (tensors.empty()) return true;
+    if (backend && ggml_backend_is_cuda(backend)) {
+        std::vector<std::pair<void *, size_t>> spans;
+        spans.reserve(tensors.size());
+        for (ggml_tensor * t : tensors) {
+            if (t && t->data) spans.emplace_back(t->data, ggml_nbytes(t));
+        }
+        if (async_zero_device_spans(backend, spans.data(), spans.size(), "async tensor zero")) {
+            return true;
+        }
+    }
+    for (ggml_tensor * t : tensors) {
+        if (t) ggml_backend_tensor_memset(t, 0, 0, ggml_nbytes(t));
+    }
+    return true;
+}
+
+bool clear_backend_buffer_async(ggml_backend_t backend, ggml_backend_buffer_t buf) {
+    if (!buf) return true;
+    if (backend && ggml_backend_is_cuda(backend)) {
+        const std::pair<void *, size_t> span{
+            ggml_backend_buffer_get_base(buf),
+            ggml_backend_buffer_get_size(buf),
+        };
+        if (span.first && span.second > 0) {
+            return async_zero_device_spans(backend, &span, 1, "async buffer clear");
+        }
+        return true;
+    }
+    ggml_backend_buffer_clear(buf, 0);
+    return true;
 }
 
 }  // namespace luce::common

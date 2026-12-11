@@ -17,6 +17,7 @@
 #pragma once
 
 #include "ggml.h"
+#include "ggml-backend.h"
 
 #include <atomic>
 #include <condition_variable>
@@ -96,28 +97,60 @@ public:
     size_t slab_payload_bytes() const;
     size_t slab_capacity_bytes() const;
 
-    // A pinned slab lease held by a producer thread for `device`; must be
-    // passed to submit() or release_slab() so the ring never leaks slots.
+    // Move-only RAII lease on a pinned slab for `device`. Automatically returns
+    // the slot to `device`'s ring on destruction unless moved or passed to submit().
     struct Slab {
         int       device   = -1;
         int       index    = -1;
         uint8_t * ptr      = nullptr;
         size_t    capacity = 0;
+
+        Slab() = default;
+        Slab(int dev, int idx, uint8_t * p, size_t cap) noexcept
+            : device(dev), index(idx), ptr(p), capacity(cap) {}
+        ~Slab() { reset(); }
+
+        Slab(const Slab &) = delete;
+        Slab & operator=(const Slab &) = delete;
+
+        Slab(Slab && o) noexcept
+            : device(o.device), index(o.index), ptr(o.ptr), capacity(o.capacity) {
+            o.clear_handle();
+        }
+        Slab & operator=(Slab && o) noexcept {
+            if (this != &o) {
+                reset();
+                device = o.device;
+                index = o.index;
+                ptr = o.ptr;
+                capacity = o.capacity;
+                o.clear_handle();
+            }
+            return *this;
+        }
+
+        explicit operator bool() const noexcept { return index >= 0; }
+        void reset() noexcept;
+
+    private:
+        friend class PinnedUploadPipeline;
+        void clear_handle() noexcept {
+            device = -1;
+            index = -1;
+            ptr = nullptr;
+            capacity = 0;
+        }
     };
 
     // Creates a per-caller upload session with its own completion fence event
     // for `device`. Returns nullptr and sets *err on ring/event init failure.
     std::shared_ptr<PinnedUploadSession> create_session(int device, std::string * err = nullptr);
 
-    // Acquires the oldest free slab (FIFO) from `device`'s own ring, waiting
-    // on its prior completion event if still in flight. Returns index < 0 and
-    // sets *err if initialization, ring fault, or cudaEventSynchronize fails.
-    Slab acquire_slab(int device, std::string * err = nullptr);
-
-    // Non-blocking variant of acquire_slab(): if `device`'s ring has no free
-    // slab right now, sets *busy_out = true and returns an invalid slab without
-    // blocking so shared reader threads can serve other devices first.
-    Slab try_acquire_slab(int device, bool & busy_out, std::string * err = nullptr);
+    // Acquires the oldest free slab (FIFO) from `device`'s own ring.
+    // When `busy_out == nullptr` (blocking), waits on the ring and its prior
+    // completion event. When `busy_out != nullptr` (non-blocking), sets
+    // *busy_out = true and returns an empty Slab if no slab is immediately ready.
+    Slab acquire_slab(int device, std::string * err = nullptr, bool * busy_out = nullptr);
 
     // Returns an unused slab (e.g. on producer read error) without queuing DMA.
     void release_slab(Slab & slab);
@@ -136,8 +169,7 @@ public:
     bool synchronize(int device, const std::shared_ptr<PinnedUploadSession> & session,
                      std::string * err = nullptr);
 
-    // Runs `fn(worker_idx)` on up to `workers` threads (using a persistent
-    // worker pool when idle; falls back to local threads if called concurrently).
+    // Runs `fn(worker_idx)` on up to `workers` threads (clamped to [1, 16]).
     void run_workers(int workers, const std::function<void(int)> & fn);
 
 private:
@@ -169,5 +201,22 @@ size_t upload_pieces(const std::vector<UploadPiece> & pieces, int threads = 0, b
 
 // LUCE_LOAD_THREADS, else min(16, hardware threads).
 int upload_threads();
+
+// Allocates a backend buffer (or all tensors in `ctx`), trimming the CUDA/HIP
+// pool first and retrying briefly on Linux HIP while AMDGPU KFD drains
+// asynchronous BO unmaps from a recently-evicted swap peer.
+ggml_backend_buffer_t alloc_backend_buffer_with_kfd_retry(
+    ggml_backend_t backend, size_t size, int device_id = -1);
+ggml_backend_buffer_t alloc_ctx_tensors_with_kfd_retry(
+    ggml_context * ctx, ggml_backend_t backend, size_t min_bytes = 0);
+
+// Batches cudaMemsetAsync + one cudaStreamSynchronize on `backend`'s stream
+// (falling back to synchronous ggml_backend_tensor_memset on non-GPU backends
+// or async memset failure).
+bool zero_backend_tensors_async(ggml_backend_t backend, const std::vector<ggml_tensor *> & tensors);
+
+// Clears an entire backend buffer asynchronously on CUDA/HIP (returning false
+// on GPU error) or via ggml_backend_buffer_clear on non-GPU backends.
+bool clear_backend_buffer_async(ggml_backend_t backend, ggml_backend_buffer_t buf);
 
 }  // namespace luce::common

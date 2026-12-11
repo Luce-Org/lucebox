@@ -824,7 +824,6 @@ bool Qwen4ExpBackend::load_hot_experts() {
                         : room.chunk_bytes + headroom + margin;
     const uint64_t spare = needed < room.available ? room.available - needed : 0;
     const uint64_t budget = std::min<uint64_t>(expert_budget_bytes_from_env(UINT64_MAX), spare);
-    last_hot_budget_ = budget;
     std::fprintf(stderr, "[qwen4exp] hot experts: %.2f GiB beside a %d-row prompt chunk (available %.2f GiB, graph reserve %.2f GiB)\n",
                  (double) budget / (1ull << 30), chunk_, (double) room.available / (1ull << 30),
                  (double) (margin) / (1ull << 30));
@@ -946,7 +945,6 @@ int Qwen4ExpBackend::plan_chunk(Qwen4ExpChunkPlan * plan) {
         entry.has_hot         = (weights_.hot != nullptr);
         entry.hot_slots       = weights_.hot ? weights_.hot->slots : 0;
         entry.hot_lanes       = weights_.hot ? weights_.hot->lanes : 0;
-        entry.hot_budget      = weights_.hot ? last_hot_budget_ : 0;
         entry.has_ahead       = !weights_.ahead_router.empty();
         entry.remote_layers   = remote_layers_;
         entry.explicit_chunk  = (cfg_.chunk > 0);

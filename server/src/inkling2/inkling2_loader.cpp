@@ -127,36 +127,84 @@ void free_inkling2_weights(Inkling2Weights & w, bool keep_plan) {
     }
 }
 
-template <typename AllocFn>
-static ggml_backend_buffer_t alloc_with_kfd_retry(ggml_backend_t backend, size_t min_bytes, int device_id, AllocFn && fn) {
-    if (!backend) return nullptr;
-    if (device_id < 0 && ggml_backend_is_cuda(backend)) device_id = ggml_backend_cuda_get_device_id(backend);
-    if (device_id >= 0) ggml_backend_cuda_trim_pool(backend);
-    ggml_backend_buffer_t buf = fn();
-#if defined(__linux__) && defined(GGML_USE_HIP)
-    if (!buf && device_id >= 0) {
-        size_t dev_free = 0, dev_total = 0;
-        ggml_backend_cuda_get_device_memory(device_id, &dev_free, &dev_total);
-        if (dev_total >= min_bytes) {
-            for (int attempt = 0; attempt < 100 && !buf; ++attempt) {
-                std::this_thread::sleep_for(std::chrono::milliseconds(1));
-                ggml_backend_cuda_trim_pool(backend);
-                buf = fn();
-            }
+template <typename Entry>
+static ggml_backend_buffer_t alloc_and_bind_entries(
+        ggml_backend_t backend, int device_id, size_t alloc_size,
+        const std::vector<Entry> & entries, std::string & error, const char * label) {
+    ggml_backend_buffer_t buf = alloc_backend_buffer_with_kfd_retry(backend, alloc_size, device_id);
+    if (!buf) {
+        error = std::string("inkling2_loader: failed to allocate ") + label;
+        return nullptr;
+    }
+    ggml_backend_buffer_set_usage(buf, GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
+    char * base = static_cast<char *>(ggml_backend_buffer_get_base(buf));
+    for (const auto & e : entries) {
+        if (ggml_backend_tensor_alloc(buf, e.tensor, base + e.buffer_offset) != GGML_STATUS_SUCCESS) {
+            ggml_backend_buffer_free(buf);
+            error = std::string("inkling2_loader: failed to bind tensor in ") + label;
+            return nullptr;
         }
     }
-#else
-    (void)min_bytes;
-#endif
     return buf;
 }
 
-static ggml_backend_buffer_t alloc_backend_buffer_with_kfd_retry(ggml_backend_t backend, size_t size, int device_id = -1) {
-    return size ? alloc_with_kfd_retry(backend, size, device_id, [&] { return ggml_backend_alloc_buffer(backend, size); }) : nullptr;
+template <typename Entry>
+static ggml_backend_buffer_t alloc_and_bind_ctx(
+        ggml_context * ctx, ggml_backend_t backend, ggml_backend_buffer_type_t buft,
+        int device_id, bool is_meta, std::vector<Entry> & entries, size_t & out_alloc_size,
+        std::string & error, const char * label) {
+    out_alloc_size = 0;
+    if (is_meta) {
+        ggml_backend_buffer_t buf = alloc_ctx_tensors_with_kfd_retry(ctx, backend);
+        if (!buf) error = std::string("inkling2_loader: failed to allocate ") + label;
+        return buf;
+    }
+    const size_t align = ggml_backend_buft_get_alignment(buft);
+    if (entries.empty()) {
+        for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != nullptr; t = ggml_get_next_tensor(ctx, t)) {
+            Entry e{};
+            e.tensor = t;
+            entries.push_back(std::move(e));
+        }
+    }
+    for (auto & e : entries) {
+        out_alloc_size = align_up_size(out_alloc_size, align);
+        e.buffer_offset = out_alloc_size;
+        out_alloc_size += ggml_backend_buft_get_alloc_size(buft, e.tensor);
+    }
+    return alloc_and_bind_entries(backend, device_id, out_alloc_size, entries, error, label);
 }
 
-static ggml_backend_buffer_t alloc_ctx_tensors_with_kfd_retry(ggml_context * ctx, ggml_backend_t backend, size_t min_bytes = 0) {
-    return ctx ? alloc_with_kfd_retry(backend, min_bytes, -1, [&] { return ggml_backend_alloc_ctx_tensors(ctx, backend); }) : nullptr;
+static void clear_inkling2_expert_split(Inkling2Weights & out) {
+    out.expert_backend = nullptr;
+    out.split_exp = 0;
+    out.output_tail = nullptr;
+    out.output_tail_rows = 0;
+    for (auto & L : out.layers) {
+        L.exp_gate_up_tail = nullptr;
+        L.exp_down_tail = nullptr;
+    }
+}
+
+static void log_inkling2_dual_gpu_ready(const Inkling2Weights & out) {
+    if (!out.expert_buf) return;
+    std::fprintf(stderr,
+        "[inkling2] dual-GPU split ready: split_exp=%d/%d (target=%.0f%%, expert=%.0f%%) lm_head_tail=%lld expert_buf=%.2f GiB\n",
+        out.split_exp, out.n_expert,
+        100.0 * out.split_exp / out.n_expert,
+        100.0 * (out.n_expert - out.split_exp) / out.n_expert,
+        (long long) out.output_tail_rows,
+        (double) ggml_backend_buffer_get_size(out.expert_buf) / 1073741824.0);
+}
+
+static bool reset_dspark_state(Inkling2Weights & weights) {
+    auto & ds = weights.dspark;
+    weights.dspark_kept_plan = {};
+    if (ds.buf) { ggml_backend_buffer_free(ds.buf); ds.buf = nullptr; }
+    if (ds.ctx) { ggml_free(ds.ctx); ds.ctx = nullptr; }
+    ds.layers.clear();
+    ds.loaded = false;
+    return false;
 }
 
 static bool upload_inkling2_derived_extras(
@@ -219,17 +267,16 @@ bool load_inkling2_gguf(const std::string & path,
         }
     }
 
-    int req_split_exp = 0;
-    if (expert_backend) {
-        req_split_exp = (24 /*unused*/);
-        if (out.n_expert > 0) {
-            req_split_exp = (out.n_expert * split_pct) / 100;
-            if (const char * env = std::getenv("LUCE_INKLING2_SPLIT_EXP")) {
-                const int v = std::atoi(env);
-                if (v >= 0 && v <= out.n_expert) req_split_exp = v;
-            }
+    auto resolve_split_exp = [&](int n_expert) {
+        if (!expert_backend || n_expert <= 0) return 0;
+        int v = (n_expert * split_pct) / 100;
+        if (const char * env = std::getenv("LUCE_INKLING2_SPLIT_EXP")) {
+            const int parsed = std::atoi(env);
+            if (parsed >= 0 && parsed <= n_expert) v = parsed;
         }
-    }
+        return v;
+    };
+    const int req_split_exp = resolve_split_exp(out.n_expert);
 
     // ── 0. Fast zero-reparse reinstate when Inkling2KeptPlan & FileIdentity match ─
     if (out.kept_plan.valid && out.ctx != nullptr && out.ctx == out.kept_plan.ctx_ptr &&
@@ -248,44 +295,27 @@ bool load_inkling2_gguf(const std::string & path,
             query_file_identity(path, file_id) &&
             file_id == kp.file_id) {
             auto fail_fast = [&](const std::string & msg) {
-                error = msg;
+                if (!msg.empty()) error = msg;
                 free_inkling2_weights(out, /*keep_plan=*/false);
                 return false;
             };
 
-            const char * no_pread_env = std::getenv("LUCE_NO_PREAD");
-            const bool use_mmap_fallback =
-                (no_pread_env && *no_pread_env && std::strcmp(no_pread_env, "0") != 0);
-
+            const bool use_mmap_fallback = pread_disabled();
             out.model_path = path;
             out.model_file_id = file_id;
 
-            out.buf = alloc_backend_buffer_with_kfd_retry(target_backend, kp.buf_allocation_size, target_dev);
-            if (!out.buf) {
-                return fail_fast("inkling2_loader: failed to allocate model weight buffer on target device");
-            }
-            ggml_backend_buffer_set_usage(out.buf, GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
-            char * buf_base = static_cast<char *>(ggml_backend_buffer_get_base(out.buf));
+            out.buf = alloc_and_bind_entries(target_backend, target_dev, kp.buf_allocation_size,
+                                             kp.trunk_spans, error, "model weight buffer");
+            if (!out.buf) return fail_fast("");
+
+            out.derived_buf = alloc_and_bind_entries(target_backend, target_dev, kp.derived_allocation_size,
+                                                     kp.derived_allocs, error, "derived fused weights buffer");
+            if (!out.derived_buf) return fail_fast("");
 
             std::vector<TensorFileSpan> spans;
             spans.reserve(kp.trunk_spans.size() + kp.derived_file_spans.size() + kp.expert_spans.size() + 1);
             for (const auto & sp : kp.trunk_spans) {
-                if (ggml_backend_tensor_alloc(out.buf, sp.tensor, buf_base + sp.buffer_offset) != GGML_STATUS_SUCCESS) {
-                    return fail_fast("inkling2_loader: failed to bind trunk tensor on reinstate");
-                }
                 spans.push_back(TensorFileSpan{sp.tensor, sp.tensor_offset, sp.file_offset, sp.file_size});
-            }
-
-            out.derived_buf = alloc_backend_buffer_with_kfd_retry(target_backend, kp.derived_allocation_size, target_dev);
-            if (!out.derived_buf) {
-                return fail_fast("inkling2_loader: failed to allocate derived fused weights buffer");
-            }
-            ggml_backend_buffer_set_usage(out.derived_buf, GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
-            char * derived_base = static_cast<char *>(ggml_backend_buffer_get_base(out.derived_buf));
-            for (const auto & da : kp.derived_allocs) {
-                if (ggml_backend_tensor_alloc(out.derived_buf, da.tensor, derived_base + da.buffer_offset) != GGML_STATUS_SUCCESS) {
-                    return fail_fast("inkling2_loader: failed to bind derived tensor on reinstate");
-                }
             }
             for (const auto & ds : kp.derived_file_spans) {
                 spans.push_back(TensorFileSpan{ds.tensor, ds.tensor_offset, ds.file_offset, ds.file_size});
@@ -306,18 +336,12 @@ bool load_inkling2_gguf(const std::string & path,
             // Dual-GPU expert replica (with single-GPU fallback if expert_buf OOMs).
             if (expert_backend && kp.has_expert_ctx && out.expert_ctx != nullptr &&
                 out.expert_ctx == kp.expert_ctx_ptr && !expert_buft_is_meta) {
-                out.expert_buf = alloc_backend_buffer_with_kfd_retry(
-                    expert_backend, kp.expert_allocation_size, expert_dev);
+                std::string expert_err;
+                out.expert_buf = alloc_and_bind_entries(expert_backend, expert_dev, kp.expert_allocation_size,
+                                                        kp.expert_spans, expert_err, "expert replica buffer");
                 if (!out.expert_buf) {
                     std::fprintf(stderr, "[inkling2] warning: failed to allocate expert_backend replica; falling back to single-GPU\n");
-                    out.expert_backend = nullptr;
-                    out.split_exp = 0;
-                    out.output_tail = nullptr;
-                    out.output_tail_rows = 0;
-                    for (auto & L : out.layers) {
-                        L.exp_gate_up_tail = nullptr;
-                        L.exp_down_tail = nullptr;
-                    }
+                    clear_inkling2_expert_split(out);
                 } else {
                     out.expert_backend = expert_backend;
                     out.split_pct = kp.split_pct;
@@ -329,33 +353,19 @@ bool load_inkling2_gguf(const std::string & path,
                         if (i < kp.saved_exp_gate_up_tail.size()) out.layers[i].exp_gate_up_tail = kp.saved_exp_gate_up_tail[i];
                         if (i < kp.saved_exp_down_tail.size())    out.layers[i].exp_down_tail    = kp.saved_exp_down_tail[i];
                     }
-                    char * exp_base = static_cast<char *>(ggml_backend_buffer_get_base(out.expert_buf));
                     for (const auto & es : kp.expert_spans) {
-                        if (ggml_backend_tensor_alloc(out.expert_buf, es.tensor, exp_base + es.buffer_offset) != GGML_STATUS_SUCCESS) {
-                            return fail_fast("inkling2_loader: failed to bind expert replica tensor on reinstate");
-                        }
                         spans.push_back(TensorFileSpan{es.tensor, es.tensor_offset, es.file_offset, es.file_size});
                     }
                 }
             } else {
-                out.expert_backend = nullptr;
-                out.split_exp = 0;
-                out.output_tail = nullptr;
-                out.output_tail_rows = 0;
-                for (auto & L : out.layers) {
-                    L.exp_gate_up_tail = nullptr;
-                    L.exp_down_tail = nullptr;
-                }
+                clear_inkling2_expert_split(out);
             }
 
             GgufMmap fallback_mm;
             const void * fallback_ptr = nullptr;
             size_t fallback_len = 0;
             if (use_mmap_fallback) {
-                if (!fallback_mm.open(path, error)) {
-                    free_inkling2_weights(out, /*keep_plan=*/false);
-                    return false;
-                }
+                if (!fallback_mm.open(path, error)) return fail_fast("");
                 if (fallback_mm.identity() != file_id) {
                     return fail_fast("inkling2_loader: GGUF changed on disk during reinstate: " + path);
                 }
@@ -363,23 +373,8 @@ bool load_inkling2_gguf(const std::string & path,
                 fallback_len = fallback_mm.size();
             }
 
-            std::vector<ShardedTensorSpan> sharded_spans;
-            sharded_spans.reserve(spans.size());
-            for (const TensorFileSpan & s : spans) {
-                sharded_spans.push_back(ShardedTensorSpan{
-                    0, s.tensor, s.tensor_offset, s.file_offset, s.size, s.host_dst
-                });
-            }
-            TensorFileSource src;
-            src.path = path;
-            src.mapping = fallback_ptr;
-            src.mapping_size = fallback_len;
-            src.expected_identity = file_id;
-
-            const bool spans_ok = load_sharded_tensor_spans({src}, sharded_spans, &error);
-            if (!spans_ok) {
-                free_inkling2_weights(out, /*keep_plan=*/false);
-                return false;
+            if (!load_tensor_spans(path, fallback_ptr, fallback_len, spans, &error, &file_id)) {
+                return fail_fast("");
             }
 
             if (!tok_embd_reusable && kp.tok_embd_size > 0 && out.tok_embd) {
@@ -399,15 +394,7 @@ bool load_inkling2_gguf(const std::string & path,
                 return fail_fast("inkling2_loader: derived/Q8 upload failed on reinstate");
             }
 
-            if (out.expert_buf) {
-                std::fprintf(stderr,
-                    "[inkling2] dual-GPU split ready: split_exp=%d/%d (target=%.0f%%, expert=%.0f%%) lm_head_tail=%lld expert_buf=%.2f GiB\n",
-                    out.split_exp, out.n_expert,
-                    100.0 * out.split_exp / out.n_expert,
-                    100.0 * (out.n_expert - out.split_exp) / out.n_expert,
-                    (long long) out.output_tail_rows,
-                    (double) ggml_backend_buffer_get_size(out.expert_buf) / 1073741824.0);
-            }
+            log_inkling2_dual_gpu_ready(out);
             return true;
         }
     }
@@ -527,44 +514,21 @@ bool load_inkling2_gguf(const std::string & path,
     const int64_t n_tensors = gguf_get_n_tensors(g);
     std::vector<Inkling2KeptSpan> trunk_kept_spans;
     size_t buf_alloc_size = 0;
-    if (target_buft_is_meta) {
-        out.buf = alloc_ctx_tensors_with_kfd_retry(out.ctx, target_backend);
-        if (!out.buf) {
-            gguf_free(g);
-            free_inkling2_weights(out, /*keep_plan=*/false);
-            error = "inkling2_loader: failed to allocate model weight buffer on target device";
-            return false;
-        }
-    } else {
-        const size_t align = ggml_backend_buft_get_alignment(target_buft);
-        trunk_kept_spans.reserve((size_t)n_tensors);
+    if (!target_buft_is_meta) {
+        trunk_kept_spans.reserve((size_t) n_tensors);
         for (int64_t i = 0; i < n_tensors; ++i) {
-            const char * tname = gguf_get_tensor_name(g, i);
-            ggml_tensor * t = ggml_get_tensor(out.ctx, tname);
+            ggml_tensor * t = ggml_get_tensor(out.ctx, gguf_get_tensor_name(g, i));
             if (!t) continue;
-            buf_alloc_size = align_up_size(buf_alloc_size, align);
-            const size_t off = data_offset + gguf_get_tensor_offset(g, i);
-            const size_t nb  = ggml_nbytes(t);
-            trunk_kept_spans.push_back(Inkling2KeptSpan{t, 0, off, nb, buf_alloc_size});
-            buf_alloc_size += ggml_backend_buft_get_alloc_size(target_buft, t);
+            trunk_kept_spans.push_back(Inkling2KeptSpan{
+                t, 0, data_offset + gguf_get_tensor_offset(g, i), ggml_nbytes(t), 0});
         }
-        out.buf = alloc_backend_buffer_with_kfd_retry(target_backend, buf_alloc_size, target_dev);
-        if (!out.buf) {
-            gguf_free(g);
-            free_inkling2_weights(out, /*keep_plan=*/false);
-            error = "inkling2_loader: failed to allocate model weight buffer on target device";
-            return false;
-        }
-        ggml_backend_buffer_set_usage(out.buf, GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
-        char * buf_base = static_cast<char *>(ggml_backend_buffer_get_base(out.buf));
-        for (const auto & sp : trunk_kept_spans) {
-            if (ggml_backend_tensor_alloc(out.buf, sp.tensor, buf_base + sp.buffer_offset) != GGML_STATUS_SUCCESS) {
-                gguf_free(g);
-                free_inkling2_weights(out, /*keep_plan=*/false);
-                error = "inkling2_loader: failed to bind model weight tensor on target device";
-                return false;
-            }
-        }
+    }
+    out.buf = alloc_and_bind_ctx(out.ctx, target_backend, target_buft, target_dev, target_buft_is_meta,
+                                 trunk_kept_spans, buf_alloc_size, error, "model weight buffer");
+    if (!out.buf) {
+        gguf_free(g);
+        free_inkling2_weights(out, /*keep_plan=*/false);
+        return false;
     }
 
     // Memory-map GGUF and upload tensors cleanly
@@ -784,38 +748,13 @@ bool load_inkling2_gguf(const std::string & path,
             out.split_hot_lut = ggml_new_tensor_2d(out.derived_ctx, GGML_TYPE_I32, 1, out.n_expert);
         }
 
-        if (target_buft_is_meta) {
-            out.derived_buf = alloc_ctx_tensors_with_kfd_retry(out.derived_ctx, target_backend);
-            if (!out.derived_buf) {
-                gguf_free(g);
-                free_inkling2_weights(out, /*keep_plan=*/false);
-                error = "inkling2_loader: failed to allocate derived fused weights buffer";
-                return false;
-            }
-        } else {
-            const size_t d_align = ggml_backend_buft_get_alignment(target_buft);
-            for (ggml_tensor * t = ggml_get_first_tensor(out.derived_ctx); t != nullptr; t = ggml_get_next_tensor(out.derived_ctx, t)) {
-                derived_alloc_size = align_up_size(derived_alloc_size, d_align);
-                derived_allocs.push_back(Inkling2KeptAlloc{t, derived_alloc_size});
-                derived_alloc_size += ggml_backend_buft_get_alloc_size(target_buft, t);
-            }
-            out.derived_buf = alloc_backend_buffer_with_kfd_retry(target_backend, derived_alloc_size, target_dev);
-            if (!out.derived_buf) {
-                gguf_free(g);
-                free_inkling2_weights(out, /*keep_plan=*/false);
-                error = "inkling2_loader: failed to allocate derived fused weights buffer";
-                return false;
-            }
-            ggml_backend_buffer_set_usage(out.derived_buf, GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
-            char * d_base = static_cast<char *>(ggml_backend_buffer_get_base(out.derived_buf));
-            for (const auto & da : derived_allocs) {
-                if (ggml_backend_tensor_alloc(out.derived_buf, da.tensor, d_base + da.buffer_offset) != GGML_STATUS_SUCCESS) {
-                    gguf_free(g);
-                    free_inkling2_weights(out, /*keep_plan=*/false);
-                    error = "inkling2_loader: failed to bind derived fused tensor";
-                    return false;
-                }
-            }
+        out.derived_buf = alloc_and_bind_ctx(out.derived_ctx, target_backend, target_buft, target_dev,
+                                             target_buft_is_meta, derived_allocs, derived_alloc_size,
+                                             error, "derived fused weights buffer");
+        if (!out.derived_buf) {
+            gguf_free(g);
+            free_inkling2_weights(out, /*keep_plan=*/false);
+            return false;
         }
 
         // Append file-backed fused tensors to the single load_tensor_spans pass.
@@ -865,11 +804,7 @@ bool load_inkling2_gguf(const std::string & path,
     int cold_req_split_exp = 0;
     if (expert_backend) {
         out.split_pct = split_pct;
-        int split_exp = (out.n_expert * split_pct) / 100;
-        if (const char * env = std::getenv("LUCE_INKLING2_SPLIT_EXP")) {
-            const int v = std::atoi(env);
-            if (v >= 0 && v <= out.n_expert) split_exp = v;
-        }
+        const int split_exp = resolve_split_exp(out.n_expert);
         cold_req_split_exp = split_exp;
         out.split_exp = split_exp;
         out.target_has_all_experts = true;
@@ -885,6 +820,7 @@ bool load_inkling2_gguf(const std::string & path,
         struct ggml_init_params egp = { n_exp_t * ggml_tensor_overhead() + 4096, nullptr, true };
         out.expert_ctx = ggml_init(egp);
 
+        expert_kept_spans.reserve((size_t) out.n_layer_phys * 2);
         for (int i = 0; i < out.n_layer_phys; ++i) {
             auto & L = out.layers[i];
             L.exp_gate_up_tail = ggml_new_tensor_3d(
@@ -893,67 +829,29 @@ bool load_inkling2_gguf(const std::string & path,
             L.exp_down_tail = ggml_new_tensor_3d(
                 out.expert_ctx, L.ffn_down_exps->type,
                 L.ffn_down_exps->ne[0], L.ffn_down_exps->ne[1], L.ffn_down_exps->ne[2]);
+            const int64_t tid_gu = gguf_find_tensor(g, L.ffn_gate_up_exps->name);
+            const int64_t tid_dn = gguf_find_tensor(g, L.ffn_down_exps->name);
+            expert_kept_spans.push_back(Inkling2KeptSpan{
+                L.exp_gate_up_tail, 0, data_offset + gguf_get_tensor_offset(g, tid_gu),
+                ggml_nbytes(L.exp_gate_up_tail), 0});
+            expert_kept_spans.push_back(Inkling2KeptSpan{
+                L.exp_down_tail, 0, data_offset + gguf_get_tensor_offset(g, tid_dn),
+                ggml_nbytes(L.exp_down_tail), 0});
         }
 
-        if (expert_buft_is_meta) {
-            out.expert_buf = alloc_ctx_tensors_with_kfd_retry(out.expert_ctx, expert_backend);
-        } else {
-            const size_t e_align = ggml_backend_buft_get_alignment(expert_buft);
-            expert_kept_spans.reserve((size_t)out.n_layer_phys * 2 + 1);
-            for (int i = 0; i < out.n_layer_phys; ++i) {
-                auto & L = out.layers[i];
-                const int64_t tid_gu = gguf_find_tensor(g, L.ffn_gate_up_exps->name);
-                const int64_t tid_dn = gguf_find_tensor(g, L.ffn_down_exps->name);
-                expert_alloc_size = align_up_size(expert_alloc_size, e_align);
-                expert_kept_spans.push_back(Inkling2KeptSpan{
-                    L.exp_gate_up_tail, 0, data_offset + gguf_get_tensor_offset(g, tid_gu),
-                    ggml_nbytes(L.exp_gate_up_tail), expert_alloc_size
-                });
-                expert_alloc_size += ggml_backend_buft_get_alloc_size(expert_buft, L.exp_gate_up_tail);
-                expert_alloc_size = align_up_size(expert_alloc_size, e_align);
-                expert_kept_spans.push_back(Inkling2KeptSpan{
-                    L.exp_down_tail, 0, data_offset + gguf_get_tensor_offset(g, tid_dn),
-                    ggml_nbytes(L.exp_down_tail), expert_alloc_size
-                });
-                expert_alloc_size += ggml_backend_buft_get_alloc_size(expert_buft, L.exp_down_tail);
-            }
-            out.expert_buf = alloc_backend_buffer_with_kfd_retry(expert_backend, expert_alloc_size, expert_dev);
-        }
+        std::string expert_err;
+        out.expert_buf = alloc_and_bind_ctx(out.expert_ctx, expert_backend, expert_buft, expert_dev,
+                                            expert_buft_is_meta, expert_kept_spans, expert_alloc_size,
+                                            expert_err, "expert replica buffer");
         if (!out.expert_buf) {
             std::fprintf(stderr, "[inkling2] warning: failed to allocate expert_backend replica; falling back to single-GPU\n");
             if (out.expert_ctx) { ggml_free(out.expert_ctx); out.expert_ctx = nullptr; }
             expert_kept_spans.clear();
             expert_alloc_size = 0;
-            out.expert_backend = nullptr;
-            out.split_exp = 0;
-            out.output_tail = nullptr;
-            out.output_tail_rows = 0;
-            for (auto & L : out.layers) {
-                L.exp_gate_up_tail = nullptr;
-                L.exp_down_tail = nullptr;
-            }
+            clear_inkling2_expert_split(out);
         } else {
-            if (!expert_buft_is_meta) {
-                char * e_base = static_cast<char *>(ggml_backend_buffer_get_base(out.expert_buf));
-                for (const auto & es : expert_kept_spans) {
-                    if (ggml_backend_tensor_alloc(out.expert_buf, es.tensor, e_base + es.buffer_offset) != GGML_STATUS_SUCCESS) {
-                        gguf_free(g);
-                        free_inkling2_weights(out, /*keep_plan=*/false);
-                        error = "inkling2_loader: failed to bind expert replica tensor";
-                        return false;
-                    }
-                    spans.push_back(TensorFileSpan{es.tensor, es.tensor_offset, es.file_offset, es.file_size});
-                }
-            } else {
-                for (int i = 0; i < out.n_layer_phys; ++i) {
-                    auto & L = out.layers[i];
-                    const int64_t tid_gu = gguf_find_tensor(g, L.ffn_gate_up_exps->name);
-                    const int64_t tid_dn = gguf_find_tensor(g, L.ffn_down_exps->name);
-                    spans.push_back(TensorFileSpan{
-                        L.exp_gate_up_tail, 0, data_offset + gguf_get_tensor_offset(g, tid_gu), ggml_nbytes(L.exp_gate_up_tail)});
-                    spans.push_back(TensorFileSpan{
-                        L.exp_down_tail, 0, data_offset + gguf_get_tensor_offset(g, tid_dn), ggml_nbytes(L.exp_down_tail)});
-                }
+            for (const auto & es : expert_kept_spans) {
+                spans.push_back(TensorFileSpan{es.tensor, es.tensor_offset, es.file_offset, es.file_size});
             }
         }
     }
@@ -1032,15 +930,7 @@ bool load_inkling2_gguf(const std::string & path,
         return false;
     }
 
-    if (out.expert_buf) {
-        std::fprintf(stderr,
-            "[inkling2] dual-GPU split ready: split_exp=%d/%d (target=%.0f%%, expert=%.0f%%) lm_head_tail=%lld expert_buf=%.2f GiB\n",
-            out.split_exp, out.n_expert,
-            100.0 * out.split_exp / out.n_expert,
-            100.0 * (out.n_expert - out.split_exp) / out.n_expert,
-            (long long) out.output_tail_rows,
-            (double) ggml_backend_buffer_get_size(out.expert_buf) / 1073741824.0);
-    }
+    log_inkling2_dual_gpu_ready(out);
 
     // Record Inkling2KeptPlan for zero-reparse fast reinstate.
     out.kept_plan = {};
@@ -1130,27 +1020,12 @@ bool load_inkling2_dspark_safetensors(const std::string & path,
             dp.target_identity == weights.model_file_id &&
             query_file_identity(path, ds_file_id) &&
             ds_file_id == dp.file_id) {
-            ds.buf = alloc_backend_buffer_with_kfd_retry(backend, dp.allocation_size, target_dev);
-            if (!ds.buf) {
-                error = "inkling2_dspark: failed to allocate draft weight buffer on reinstate";
-                weights.dspark_kept_plan = {};
-                if (ds.ctx) { ggml_free(ds.ctx); ds.ctx = nullptr; }
-                ds.layers.clear();
-                return false;
-            }
-            ggml_backend_buffer_set_usage(ds.buf, GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
-            char * base = static_cast<char *>(ggml_backend_buffer_get_base(ds.buf));
+            ds.buf = alloc_and_bind_entries(backend, target_dev, dp.allocation_size, dp.tensors,
+                                            error, "draft weight buffer");
+            if (!ds.buf) return reset_dspark_state(weights);
             std::vector<UploadPiece> pieces;
             pieces.reserve(dp.tensors.size() * 2);
             for (const auto & tp : dp.tensors) {
-                if (ggml_backend_tensor_alloc(ds.buf, tp.tensor, base + tp.buffer_offset) != GGML_STATUS_SUCCESS) {
-                    error = "inkling2_dspark: failed to bind draft tensor on reinstate";
-                    ggml_backend_buffer_free(ds.buf); ds.buf = nullptr;
-                    weights.dspark_kept_plan = {};
-                    if (ds.ctx) { ggml_free(ds.ctx); ds.ctx = nullptr; }
-                    ds.layers.clear();
-                    return false;
-                }
                 append_upload_pieces(pieces, tp.tensor, tp.data.data(), tp.data.size());
             }
             bool ok = true;
@@ -1165,11 +1040,7 @@ bool load_inkling2_dspark_safetensors(const std::string & path,
             }
             if (!ok) {
                 if (error.empty()) error = "inkling2_dspark: reinstate GPU upload failed";
-                ggml_backend_buffer_free(ds.buf); ds.buf = nullptr;
-                weights.dspark_kept_plan = {};
-                if (ds.ctx) { ggml_free(ds.ctx); ds.ctx = nullptr; }
-                ds.layers.clear();
-                return false;
+                return reset_dspark_state(weights);
             }
             ds.loaded = true;
             std::fprintf(stderr,
@@ -1179,9 +1050,7 @@ bool load_inkling2_dspark_safetensors(const std::string & path,
         }
     }
 
-    weights.dspark_kept_plan = {};
-    if (ds.ctx) { ggml_free(ds.ctx); ds.ctx = nullptr; }
-    ds.layers.clear();
+    reset_dspark_state(weights);
 
     GgufMmap mm;
     if (!mm.open(path, error) || mm.size() < 16) {
@@ -1392,16 +1261,17 @@ bool load_inkling2_dspark_safetensors(const std::string & path,
     };
     // Parallel CPU conversion for large linear/embedding matrices (Q8_0 or F16).
     auto stage_lin = [&](ggml_tensor * dst, const std::vector<float> & src, int64_t n_cols, int64_t n_rows, size_t dst_off) {
-        if (dst->type == GGML_TYPE_Q8_0) {
-            const size_t rs = ggml_row_size(GGML_TYPE_Q8_0, n_cols);
-            const size_t nb = (size_t) n_rows * rs;
-            uint8_t * dst_ptr = nullptr;
-            if (auto * kv = keep_tensor_data(dst)) {
-                dst_ptr = kv->data() + dst_off;
-            } else {
-                host_blobs.emplace_back(nb);
-                dst_ptr = host_blobs.back().data();
-            }
+        const bool is_q8 = (dst->type == GGML_TYPE_Q8_0);
+        const size_t rs = is_q8 ? ggml_row_size(GGML_TYPE_Q8_0, n_cols) : 0;
+        const size_t nb = is_q8 ? (size_t) n_rows * rs : src.size() * sizeof(ggml_fp16_t);
+        uint8_t * dst_ptr = nullptr;
+        if (auto * kv = keep_tensor_data(dst)) {
+            dst_ptr = kv->data() + dst_off;
+        } else {
+            host_blobs.emplace_back(nb);
+            dst_ptr = host_blobs.back().data();
+        }
+        if (is_q8) {
             parallel_chunks((size_t) n_rows, 128, [&](size_t r0, size_t r1) {
                 ggml_quantize_chunk(GGML_TYPE_Q8_0, src.data() + r0 * (size_t) n_cols,
                                     dst_ptr + r0 * rs, 0, (int64_t) (r1 - r0), n_cols, nullptr);
@@ -1413,24 +1283,14 @@ bool load_inkling2_dspark_safetensors(const std::string & path,
                     dspark_pieces[k].offset += dst_off;
                 }
             }
-            staged_bytes += nb;
         } else {
-            const size_t n = src.size();
-            const size_t nb = n * sizeof(ggml_fp16_t);
-            uint8_t * dst_ptr = nullptr;
-            if (auto * kv = keep_tensor_data(dst)) {
-                dst_ptr = kv->data() + dst_off;
-            } else {
-                host_blobs.emplace_back(nb);
-                dst_ptr = host_blobs.back().data();
-            }
             auto * out16 = reinterpret_cast<ggml_fp16_t *>(dst_ptr);
-            parallel_chunks(n, 65536, [&](size_t i0, size_t i1) {
+            parallel_chunks(src.size(), 65536, [&](size_t i0, size_t i1) {
                 for (size_t i = i0; i < i1; ++i) out16[i] = ggml_fp32_to_fp16(src[i]);
             });
             dspark_pieces.push_back(UploadPiece{dst, dst_ptr, dst_off, nb});
-            staged_bytes += nb;
         }
+        staged_bytes += nb;
         if (staged_bytes >= ((size_t) 64 << 20)) flush_dspark();
     };
 
@@ -1464,47 +1324,12 @@ bool load_inkling2_dspark_safetensors(const std::string & path,
     }
 
     size_t ds_alloc_size = 0;
-    if (target_buft_is_meta) {
-        ds.buf = alloc_ctx_tensors_with_kfd_retry(ds.ctx, backend);
-        if (!ds.buf) {
-            error = "inkling2_dspark: failed to allocate draft weight buffer";
-            ggml_free(ds.ctx); ds.ctx = nullptr;
-            return false;
-        }
-    } else {
-        const size_t ds_align = ggml_backend_buft_get_alignment(target_buft);
-        for (ggml_tensor * t = ggml_get_first_tensor(ds.ctx); t != nullptr; t = ggml_get_next_tensor(ds.ctx, t)) {
-            ds_alloc_size = align_up_size(ds_alloc_size, ds_align);
-            kept_index[t] = kept_tensors.size();
-            kept_tensors.push_back(Inkling2DSparkKeptTensor{t, ds_alloc_size, {}});
-            ds_alloc_size += ggml_backend_buft_get_alloc_size(target_buft, t);
-        }
-        ds.buf = alloc_backend_buffer_with_kfd_retry(backend, ds_alloc_size, target_dev);
-        if (!ds.buf) {
-            error = "inkling2_dspark: failed to allocate draft weight buffer";
-            ggml_free(ds.ctx); ds.ctx = nullptr;
-            return false;
-        }
-        ggml_backend_buffer_set_usage(ds.buf, GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
-        char * ds_base = static_cast<char *>(ggml_backend_buffer_get_base(ds.buf));
-        for (const auto & kt : kept_tensors) {
-            if (ggml_backend_tensor_alloc(ds.buf, kt.tensor, ds_base + kt.buffer_offset) != GGML_STATUS_SUCCESS) {
-                error = "inkling2_dspark: failed to bind draft tensor";
-                ggml_backend_buffer_free(ds.buf); ds.buf = nullptr;
-                ggml_free(ds.ctx); ds.ctx = nullptr;
-                return false;
-            }
-        }
-    }
+    ds.buf = alloc_and_bind_ctx(ds.ctx, backend, target_buft, target_dev, target_buft_is_meta,
+                                kept_tensors, ds_alloc_size, error, "draft weight buffer");
+    if (!ds.buf) return reset_dspark_state(weights);
+    for (size_t i = 0; i < kept_tensors.size(); ++i) kept_index[kept_tensors[i].tensor] = i;
 
-    auto cleanup_fail = [&]() -> bool {
-        weights.dspark_kept_plan = {};
-        if (ds.buf) { ggml_backend_buffer_free(ds.buf); ds.buf = nullptr; }
-        if (ds.ctx) { ggml_free(ds.ctx); ds.ctx = nullptr; }
-        ds.layers.clear();
-        ds.loaded = false;
-        return false;
-    };
+    auto cleanup_fail = [&]() -> bool { return reset_dspark_state(weights); };
 
     std::vector<float> tmp, tmp2, tmp3;
     // 1. fuse_weight [4, 4] -> softmax per row -> fuse_alpha[0..3]
