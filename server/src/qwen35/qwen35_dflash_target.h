@@ -7,6 +7,7 @@
 #pragma once
 
 #include "common/dflash/dflash_target.h"
+#include "common/pinned_stage.h"
 #include "internal.h"         // TargetWeights, TargetCache, DraftWeights
 #include "step_graph.h"
 #include "graph_builders.h"
@@ -15,6 +16,7 @@
 
 #include "ggml.h"
 #include "ggml-backend.h"
+#include "ggml-cuda.h"
 #include "ggml-cuda-gdn-chain.h"
 
 #include <vector>
@@ -109,6 +111,13 @@ public:
     // commit (gdn_single_commit.h) stays inert there.
     void set_ddtree_mode(bool enabled) { ddtree_mode_ = enabled; }
 
+    // Allow rollback_to() to remain asynchronous on backend_'s stream when all
+    // subsequent drafter & verify consumers run on the same stream.
+    void set_async_rollback_on_stream(bool enabled) { async_rollback_on_stream_ = enabled; }
+
+    // Release cached verify/replay graphs and pinned staging buffers.
+    void release_scratch();
+
 private:
     TargetWeights & w_;
     TargetCache & cache_;
@@ -120,6 +129,7 @@ private:
     KvFlashPager * pager_ = nullptr;
     bool fast_rollback_ = false;
     bool ddtree_mode_ = false;
+    bool async_rollback_on_stream_ = false;
     const int * rope_offset_ = nullptr;
     int rope_offset() const { return rope_offset_ ? *rope_offset_ : 0; }
 
@@ -174,6 +184,18 @@ private:
 
     // LM-head projection graph (lazily built).
     StepGraph proj_sg_;
+    // Parity-split verify graph + small replay graph so SWAP_SNAPSHOT parity
+    // flips and rare replay steps never evict a captured HIP graph.
+    StepGraph sg_swapped_;
+    StepGraph replay_sg_;
+    StepGraph * active_sg_ = nullptr;
+    PinnedStage verify_stage_;
+    std::vector<float>   embed_scratch_;
+    std::vector<int32_t> pos_scratch_;
+    std::vector<int64_t> kv_rows_scratch_;
+    std::vector<int32_t> feat_rows_scratch_;
+    std::vector<int32_t> argmax_scratch_;
+    std::vector<ggml_cuda_copy_desc> copy_descs_scratch_;
 };
 
 }  // namespace luce::common

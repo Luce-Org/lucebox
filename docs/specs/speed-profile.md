@@ -72,9 +72,8 @@ AR decode, and different GEMM shapes reduce in a different order. IEEE FP is
 non-associative, so when the top-2 logits sit within epsilon the argmax tie can flip —
 one token diverges and everything after it follows. See
 `server/src/qwen35/qwen35_backend.cpp` ("different GPU batch sizes → FP-nondeterministic
-state divergence → different greedy output") and `server/eval/README.md`, which runs an
-identical `baseline_2` config precisely because "cache-induced divergence and intrinsic
-noise are indistinguishable."
+state divergence → different greedy output"), which is why cache-induced divergence and
+intrinsic noise are otherwise indistinguishable.
 
 So the gate runs a **determinism control**: a second, identical-config AR pass (reusing
 the AR baseline run — no extra GPU cost). For each prompt:

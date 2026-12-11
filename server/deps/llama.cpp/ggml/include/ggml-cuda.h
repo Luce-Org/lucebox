@@ -452,6 +452,7 @@ enum ggml_cuda_qn_fusion {
     GGML_CUDA_QN_HC_CN_ADD,      // the layer output's ADD (split hot + cold experts) folded into the next HC_COMBINE_NORM
     GGML_CUDA_QN_MMVF_TWIN,      // two F32-weight products (the GDN step's HC inject and alpha/beta gates) in one launch
     GGML_CUDA_QN_GDN_CONV_SLOTS, // the batched decode's GDN conv (history gather and write-back by slot id) in one launch
+    GGML_CUDA_QN_MMVQ_BIAS,      // Q8_0 RDNA4 single-column matvec with fused bias in its epilogue
     GGML_CUDA_QN_COUNT,
 };
 GGML_BACKEND_API size_t ggml_backend_cuda_get_qn_fusion_count(enum ggml_cuda_qn_fusion kind);

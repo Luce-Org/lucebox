@@ -19,6 +19,9 @@ on:
       - '.github/workflows/speed-profile.yml'
   workflow_dispatch:
 
+permissions:
+  contents: read
+
 # Share the single physical 3090 with the existing gpu-tests job so two runs never
 # fight over the GPU. cancel-in-progress=false: let a queued profile finish rather
 # than killing it mid-measurement.

@@ -30,7 +30,6 @@ Laguna-XS.2 Q4_K_M (33B total MoE) · RTX 3090 · 60% of experts resident on GPU
 
   60% of the experts on the GPU keeps 85% of the full-GPU decode speed.
   (residency = share of expert weight on GPU; the % column is throughput.)
-  reproduce: python -m spark.bench --bin ../../server/build/test_dflash ...
 ```
 
 > A 33B-total mixture-of-experts only fires ~8 of 256 experts per token, but a naive hot/cold offload still pays for it: pick the wrong experts to keep resident and you hit the CPU tier a third of the time. Spark exploits **activation sparsity** as a product: it calibrates the hot set from the traffic you actually serve, then a bounded GPU cache swaps the long tail in and out so cold-misses fall to ~zero, all inside a fixed VRAM budget.
@@ -75,8 +74,7 @@ coarse-grain case Spark ships today.
 
 Single RTX 3090, Laguna-XS.2 Q4_K_M. Calibrated from a 333-chunk / ~171K-token
 corpus of real Claude Code sessions; cold-hit rates validated on 60 held-out
-sessions. Decode tok/s reproduce with [`spark/bench.py`](spark/bench.py); full
-methodology in [RESULTS.md](RESULTS.md).
+sessions. Full methodology in [RESULTS.md](RESULTS.md).
 
 | Config (60% resident) | decode tok/s | % of all-GPU speed | cold-hit | VRAM |
 |---|---:|---:|---:|---:|
@@ -131,80 +129,26 @@ auto-tunes from its own traffic:
 
 ```bash
 luce_server <model.gguf> --spark                   # use the card, auto-size everything
-luce_server <model.gguf> --spark --spark-vram 14   # cap total VRAM at 14 GiB
+luce_server <model.gguf> --spark --spark-vram 14   # target ~14 GiB total VRAM
 ```
 
-The only knob is `--spark-vram <GiB>`: the total VRAM Spark may use. From that
-target it sizes everything itself. It fits the non-expert weights, the KV cache
-and a safety margin, pins as many calibrated-hot experts as the rest allows, and
-carves an auto-sized cache ring out of the budget (you never set a slot count).
-Omit it and Spark sizes to the whole card.
+The main knob is `--spark-vram <GiB>`: a total VRAM sizing target for Spark's auto-budgeting. From that
+target it estimates non-expert weights, KV cache, and overhead, pins as many calibrated-hot experts as the remaining budget allows, and
+carves an auto-sized cache ring out of the budget (you don't need to set a slot count; passing an explicit `--spark-slots N` overrides the cache size and can exceed the target).
+Omit `--spark-vram` and Spark sizes to the whole card.
 
 That one flag aside, `--spark`:
 - enables the **bounded expert cache** (auto-tunes the working set at serve time),
 - **auto-loads** a learned placement profile from `<model>.gguf.spark.csv` if present,
+- **bootstraps** a profile before opening HTTP on backends that support it (`laguna`, `qwen35moe`) by replaying up to 150 local Claude Code/Codex history chunks when no `.spark.csv` exists yet,
 - keeps **persisting** that profile after every request from live routing.
 
-First boot starts uniform and warms the cache within a session; each restart
-loads a better profile and starts warmer. No corpus, no CSV juggling, no env
-vars. Verified on RTX 3090 for **both** Laguna-XS.2 and Qwen3.6-35B-A3B:
+If no profile and no usable local history are found, first boot starts with uniform placement and warms the cache within a session; each restart
+loads a better profile and starts warmer. No manual corpus or CSV juggling. Verified on RTX 3090 for **both** Laguna-XS.2 and Qwen3.6-35B-A3B:
 `--spark-vram 13`/`15` holds peak VRAM at 11.6/13.8 GiB, the profile is written
 and reloaded (`source=hotness:...`), and generation stays coherent under offload.
 (`--spark-slots N` forces an explicit cache size if you ever want to override the
 auto-sizing.)
-
-The offline pipeline below is for **bootstrapping** a profile before first serve
-(e.g. from your own Claude Code and Codex session history) and for
-**evaluation**. It is optional.
-
-## Bootstrapping / eval pipeline
-
-The tooling here drives the luce daemon (`test_dflash`); build it from
-[`../../server/`](../../server/) first.
-
-```bash
-cd optimizations/spark
-uv sync                                   # tokenizers (+ gguf/torch optional extras)
-
-# 0. one tokenizer, extracted from the GGUF (gpt2 byte-level BPE)
-python -m spark.tokenizer --gguf laguna-xs2-Q4_K_M.gguf --out laguna_tok.json
-
-# 1. corpus from your agent sessions, by session split. Pulls Claude Code
-#    (~/.claude/projects) and Codex (~/.codex/sessions) by default; --source
-#    claude|codex|both to pick.
-python -m spark.extract_sessions --source both --out-dir ./corpus
-
-# 2. calibrate the placement profile (routing is placement-independent, so a
-#    high budget calibrates fast)
-python -m spark.calibrate \
-    --bin ../../server/build/test_dflash --gguf laguna-xs2-Q4_K_M.gguf \
-    --tok laguna_tok.json --corpus corpus/train.jsonl --out-profile spark_profile.csv
-
-# 3. validate on held-out sessions: uniform vs calibrated vs + cache
-python -m spark.validate --bin ../../server/build/test_dflash \
-    --gguf laguna-xs2-Q4_K_M.gguf --tok laguna_tok.json \
-    --corpus corpus/test.jsonl --budget-pct 60                       # uniform
-python -m spark.validate ... --budget-pct 60 --hotness spark_profile.csv        # calibrated
-python -m spark.validate ... --budget-pct 60 --hotness spark_profile.csv --cache-slots 32
-```
-
-## Reproduce the decode numbers
-
-```
-python -m spark.bench --bin ../../server/build/test_dflash \
-    --gguf laguna-xs2-Q4_K_M.gguf --tok laguna_tok.json \
-    --hotness laguna-xs2-Q4_K_M.gguf.spark.csv --budget-pct 48 --cache-slots 32
-```
-
-Reports steady-state decode tok/s and asserts the single-graph hybrid path is
-token-for-token identical to all-GPU at full residency. On an RTX 3090,
-laguna-xs2 Q4_K_M: all-GPU 119 tok/s, single-graph @100% 118.8 (128/128 exact),
-Spark offload @~60% residency 99 tok/s (83% of all-GPU). This is the same
-`LagunaBackend` decode path that `luce_server --spark` runs.
-
-Deploy: run the daemon with `LUCE_EXPERT_BUDGET_PCT=60
-LUCE_LAGUNA_HOTNESS=spark_profile.csv` and, for the cache,
-`LUCE_LAGUNA_EXPERT_CACHE=1 LUCE_LAGUNA_CACHE_SLOTS=32`.
 
 ## Engine knobs
 
@@ -214,7 +158,7 @@ engine additions. All on the daemon process.
 | Env var | Purpose |
 |---|---|
 | `LUCE_EXPERT_BUDGET_PCT` | hot-tier VRAM budget (% of experts resident) |
-| `LUCE_LAGUNA_HOTNESS` | placement profile CSV from `spark.calibrate` |
+| `LUCE_LAGUNA_HOTNESS` | placement profile CSV |
 | `LUCE_LAGUNA_NEXT_PLACEMENT_OUT` | accumulate + dump a routing profile (calibration) |
 | `LUCE_LAGUNA_EXPERT_CACHE` / `_CACHE_SLOTS` | enable the bounded cache + slots/layer |
 | `LUCE_LAGUNA_GPU_REMAP` | unified GPU FFN the cache serves through |
@@ -249,7 +193,7 @@ What we built:
 @software{luce_spark_2026,
   title  = {Luce Spark: traffic-calibrated hot/cold expert residency for MoE inference on consumer GPUs},
   author = {Lucebox},
-  url    = {https://github.com/Luce-Org/lucebox-hub/tree/main/optimizations/spark},
+  url    = {https://github.com/Luce-Org/lucebox/tree/main/optimizations/spark},
   year   = {2026}
 }
 

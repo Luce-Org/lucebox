@@ -218,7 +218,7 @@ inline bool kvflash_exact_mass_scores_fast_multi(
                     const uint8_t * p = keys.seg(c, l, hk);
                     if (!p) { absent = true; break; }
                     for (int h = 0; h < N; h++)
-                        qg[(size_t)h] = qs[(size_t)(h / group)] + ((size_t)l * d.n_q_heads + hk * group + h % group) * D;
+                        qg[(size_t)h] = qs[(size_t)(h / group)] + ((size_t)l * d.n_q_heads + (size_t)hk * group + h % group) * D;
                     const size_t row_bytes = q4 ? (size_t)(D / 32) * 18 : (keys.type == GGML_TYPE_F32 ? (size_t)D * 4 : (size_t)ggml_row_size(keys.type, D));
                     auto load_row = [&](int t, float * dst) -> const float * {
                         const uint8_t * src = p + (size_t)t * row_bytes;
@@ -255,7 +255,7 @@ inline bool kvflash_exact_mass_scores_fast_multi(
                     const auto e0 = tm ? clk::now() : clk::time_point();
                     for (int h = 0; h < N; h++) {
                         const float * x = &logit[(size_t)h * ct];
-                        double & dst = lse[((size_t)c * nq + h / group) * LH + (size_t)l * d.n_q_heads + hk * group + h % group];
+                        double & dst = lse[((size_t)c * nq + h / group) * LH + (size_t)l * d.n_q_heads + (size_t)hk * group + h % group];
 #ifdef KVFLASH_FAST_X86
                         dst = avx ? fastmass::lse_avx2(x, ct) : fastmass::lse_scalar(x, ct);
 #else

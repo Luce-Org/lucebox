@@ -298,12 +298,15 @@ __device__ __forceinline__ void mmb_dq_q4k_stripe(uint4 q, uint4 meta, int slice
         const uint32_t sc = i < 4 ? byte(i) & 63 : (byte(i + 4) & 15) | ((byte(i - 4) >> 6) << 4);
         const uint32_t mn = i < 4 ? byte(i + 4) & 63 : (byte(i + 4) >> 4) | ((byte(i) >> 6) << 4);
         const float ds = d * sc, ms = dm * mn;
+        uint32_t packed[8];
 #pragma unroll
         for (int j = 0; j < 4; ++j) {
             const uint32_t v = words[j] >> (4 * half);
-            out[16*half + 2*j]     = q4x_pack2(ds * (v & 15) - ms, ds * ((v >> 8) & 15) - ms);
-            out[16*half + 2*j + 1] = q4x_pack2(ds * ((v >> 16) & 15) - ms, ds * ((v >> 24) & 15) - ms);
+            packed[2 * j]     = q4x_pack2(ds * (v & 15) - ms, ds * ((v >> 8) & 15) - ms);
+            packed[2 * j + 1] = q4x_pack2(ds * ((v >> 16) & 15) - ms, ds * ((v >> 24) & 15) - ms);
         }
+        *(uint4 *)(out + 16 * half + 0) = make_uint4(packed[0], packed[1], packed[2], packed[3]);
+        *(uint4 *)(out + 16 * half + 4) = make_uint4(packed[4], packed[5], packed[6], packed[7]);
     }
 }
 
@@ -311,6 +314,7 @@ __device__ __forceinline__ void mmb_dq_q4k_stripe(uint4 q, uint4 meta, int slice
 __device__ __forceinline__ void mmb_dq_q51_one(const uint32_t * w, uint32_t * out) {
     const uint32_t dm = w[0], high = w[1];
     const float d = mmb_h2f((uint16_t)dm), m = mmb_h2f((uint16_t)(dm >> 16));
+    uint32_t lo_p[8], hi_p[8];
 #pragma unroll
     for (int j = 0; j < 4; ++j) {
         const uint32_t q = w[2 + j];
@@ -321,11 +325,15 @@ __device__ __forceinline__ void mmb_dq_q51_one(const uint32_t * w, uint32_t * ou
             const int upper = ((q >> (8 * lane + 4)) & 15) | (((high >> (16 + 4 * j + lane)) & 1) << 4);
             lo[lane] = d * low + m; hi[lane] = d * upper + m;
         }
-        out[2*j] = q4x_pack2(lo[0],lo[1]);
-        out[2*j + 1] = q4x_pack2(lo[2],lo[3]);
-        out[8 + 2*j] = q4x_pack2(hi[0],hi[1]);
-        out[8 + 2*j + 1] = q4x_pack2(hi[2],hi[3]);
+        lo_p[2 * j]     = q4x_pack2(lo[0], lo[1]);
+        lo_p[2 * j + 1] = q4x_pack2(lo[2], lo[3]);
+        hi_p[2 * j]     = q4x_pack2(hi[0], hi[1]);
+        hi_p[2 * j + 1] = q4x_pack2(hi[2], hi[3]);
     }
+    *(uint4 *)(out + 0)  = make_uint4(lo_p[0], lo_p[1], lo_p[2], lo_p[3]);
+    *(uint4 *)(out + 4)  = make_uint4(lo_p[4], lo_p[5], lo_p[6], lo_p[7]);
+    *(uint4 *)(out + 8)  = make_uint4(hi_p[0], hi_p[1], hi_p[2], hi_p[3]);
+    *(uint4 *)(out + 12) = make_uint4(hi_p[4], hi_p[5], hi_p[6], hi_p[7]);
 }
 
 __device__ __forceinline__ void mmb_dq_q51_pair(uint4 a, uint4 b, uint4 c, uint32_t * out) {
