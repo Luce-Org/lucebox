@@ -15,6 +15,7 @@
 
 #include <atomic>
 #include <chrono>
+#include <csignal>
 #include <thread>
 #include <cstdio>
 #include <cstdlib>
@@ -39,6 +40,19 @@ constexpr int kExitProtocol    = 5;
 constexpr int    kSelftestIters  = 1000;
 constexpr size_t kSelftestSmallN = 64u * 1024u / sizeof(float);
 constexpr size_t kSelftestLargeN = 16u * 1024u * 1024u / sizeof(float);
+
+// How often an idle worker looks for a stop signal.
+constexpr uint32_t kIdlePollMs = 250;
+
+std::atomic<bool> g_stop{false};
+
+// SIGINT, SIGTERM or SIGHUP: leave between requests, when no GPU waits on the
+// head. A second SIGINT or SIGTERM quits at once.
+void on_stop_signal(int) {
+    g_stop.store(true);
+    std::signal(SIGINT, SIG_DFL);
+    std::signal(SIGTERM, SIG_DFL);
+}
 
 uint64_t now_us() {
     return (uint64_t) std::chrono::duration_cast<std::chrono::microseconds>(
@@ -161,10 +175,16 @@ bool apply_backend_op(WorkerState & st, const BackendOpMsg & op) {
 
 void worker_watchdog_loop(WorkerState & st) {
     constexpr int kPeriodMs = 250;
+    bool told = false;
     while (!st.watchdog_stop.load()) {
         std::this_thread::sleep_for(std::chrono::milliseconds(kPeriodMs));
         if (st.watchdog_stop.load()) break;
         if (!st.request_in_flight.load()) continue;
+        if (g_stop.load() && !told) {
+            told = true;
+            std::fprintf(stderr, "[cluster] worker %d: stopping after this request; "
+                         "a second signal quits at once\n", st.cfg.rank);
+        }
         std::string err;
         const bool head_gone = !st.control.alive();
         const bool async_failed = st.comm && st.comm->async_error(&err);
@@ -418,10 +438,24 @@ int run_cluster_worker(const ClusterConfig & cfg,
 
     // ── Main loop ─────────────────────────────────────────────────────
     int exit_code = kExitOk;
+    std::signal(SIGINT, on_stop_signal);
+    std::signal(SIGTERM, on_stop_signal);
+#ifdef SIGHUP
+    if (std::signal(SIGHUP, on_stop_signal) == SIG_IGN) std::signal(SIGHUP, SIG_IGN);   // nohup
+#endif
     for (;;) {
         Frame frame;
         if (!st.hooks->take_pending_frame(frame)) {
-            if (!st.control.recv(frame, st.cfg.timeout_ms, &err)) {
+            // A request already here is still served: the head waits on it.
+            const bool stop = g_stop.load();
+            if (!st.control.recv(frame, stop ? 0 : kIdlePollMs, &err)) {
+                if (stop) {
+                    std::fprintf(stderr, "[cluster] worker %d: stopping after %llu request(s)\n",
+                                 st.cfg.rank, (unsigned long long) st.requests_served);
+                    st.control.close();   // before the slow teardown: the head starts no new request
+                    if (st.comm) st.comm->abort();
+                    break;
+                }
                 // Idle periods between requests are unbounded; a recv deadline
                 // is only fatal when the heartbeat says the head is gone.
                 if (st.control.alive()) continue;
