@@ -39,4 +39,35 @@ bool geometric_extract_draft_topk_cuda(const void * d_logits,
                              float temperature = 1.0f,
                              void * stream = nullptr);
 
+enum class DFlash2CodebookDtype : int {
+    F32  = 0,
+    F16  = 1,
+    BF16 = 2,
+};
+
+// Fused device-side DFlash2 top-K + greedy chain path selector.
+// Consumes on-device d_logits [n_lanes * (q_len - 1), vocab] F32,
+// d_hproj [n_lanes * (q_len - 1), rank] F32, d_pred_cb [codebook_vocab, rank],
+// d_succ_cb [codebook_vocab, rank], and host last_tokens [n_lanes] on `stream`,
+// writing [n_lanes, q_len] selected tokens to `out_draft_tokens` (host buffer)
+// with a single stream synchronization and single tiny D2H copy.
+// Returns false if inputs/types/dimensions are unsupported or any device call
+// fails, allowing the caller to fall back to the CPU path.
+bool geometric_select_dflash2_chains_cuda(
+    const void * d_logits,
+    const void * d_hproj,
+    const void * d_pred_cb,
+    const void * d_succ_cb,
+    DFlash2CodebookDtype pred_dtype,
+    DFlash2CodebookDtype succ_dtype,
+    int n_lanes,
+    int q_len,
+    int vocab,
+    int codebook_vocab,
+    int rank,
+    int K,
+    const int32_t * last_tokens,
+    int32_t * out_draft_tokens,
+    void * stream = nullptr);
+
 }  // namespace luce::common

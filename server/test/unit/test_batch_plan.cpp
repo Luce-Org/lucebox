@@ -260,6 +260,8 @@ int main() {
         CHECK(job_source_woke_from_idle(JobSource::FreshWokeFromIdle));
         CHECK(job_source_was_deferred(JobSource::DeferredRetry));
         CHECK(job_source_promoted_from_queue(JobSource::PromotedPrefix));
+        CHECK(job_source_is_ready_waiter(JobSource::ReadyWaiter));
+        CHECK(!job_source_is_ready_waiter(JobSource::FreshQueue));
 
         int job_a = 1, job_b = 2;
         DeferredHead<int> dh;

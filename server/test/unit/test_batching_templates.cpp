@@ -368,6 +368,36 @@ void test_dense_batch_policy() {
     CHECK(DenseSpecBatchPolicy::draft_width(1, 16, 8) == 16);
     CHECK(DenseSpecBatchPolicy::draft_width(2, 16, 8) == 8);
     CHECK(DenseSpecBatchPolicy::draft_width(std::vector<uint8_t>{1, 0, 1}, 16, 8) == 8);
+
+    // Lone-prefill chunk uncapping in plan_dense_step_limits().
+    {
+        // Idle lone prefill uncaps per_sequence to idle_prefill_tokens (4096).
+        const StepPlanLimits lone_idle = plan_dense_step_limits(cfg, /*decode_rows=*/0, false, /*active_prefills=*/1);
+        CHECK(lone_idle.max_prefill_tokens_per_sequence == 4096);
+        CHECK(lone_idle.max_prefill_tokens_total == 4096);
+        // Two idle prefills remain at idle_prefill_chunk (2048).
+        const StepPlanLimits two_idle = plan_dense_step_limits(cfg, /*decode_rows=*/0, false, /*active_prefills=*/2);
+        CHECK(two_idle.max_prefill_tokens_per_sequence == 2048);
+        CHECK(two_idle.max_prefill_tokens_total == 4096);
+        // Mixed lone long prefill scales up to min(total_cap, idle_prefill_chunk).
+        const StepPlanLimits lone_mixed_long = plan_dense_step_limits(cfg, /*decode_rows=*/2, true, /*active_prefills=*/1);
+        CHECK(lone_mixed_long.max_prefill_tokens_per_sequence == 2048);
+        CHECK(lone_mixed_long.max_prefill_tokens_total == 4096);
+    }
+
+    // dense_max_packed_embed_rows() accounts for C=10 discrete configs and lone-prefill uncapping.
+    {
+        DenseStepLimitsConfig c10_cfg;
+        c10_cfg.max_prefills = 10;
+        c10_cfg.mixed_prefill_chunk = 1024;
+        c10_cfg.mixed_prefill_time_share = 0.75;
+        CHECK(dense_max_packed_embed_rows(c10_cfg, /*slot_count=*/10) ==
+              4096u + static_cast<size_t>(chain_decode_bucket_width(10)));
+        const StepPlanLimits mixed_c10 = plan_dense_step_limits(c10_cfg, /*decode_rows=*/2, false, /*active_prefills=*/2);
+        CHECK(mixed_c10.max_prefill_sequences == 10);
+        CHECK(mixed_c10.max_prefill_tokens_per_sequence == 1024);
+        CHECK(mixed_c10.prefill_time_share == 0.75);
+    }
 }
 
 void test_validate_step_result_scratch_and_stack_parity() {

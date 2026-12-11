@@ -712,3 +712,106 @@ TEST_CASE(PagedKvPoolFixture, exclusive_block_count_tracks_shared_and_pinned_blo
     CHECK(pool.exclusive_block_count(b, excl) == PagedKvStatus::StaleHandle);
     CHECK(pool.free_block_count() == 10);
 }
+
+TEST_CASE(PagedKvPoolFixture, append_rows_into_parity_and_capacity_reuse) {
+    // Parity across block boundaries against append(), plus capacity reuse.
+    const uint32_t lengths[] = {0, 1, 15, 16, 17, 32, 33};
+    std::vector<int64_t> rows;
+    std::vector<int32_t> new_blocks;
+    rows.reserve(64);
+    new_blocks.reserve(16);
+    const int64_t * rows_ptr = rows.data();
+    const size_t rows_cap = rows.capacity();
+    const int32_t * blocks_ptr = new_blocks.data();
+    const size_t blocks_cap = new_blocks.capacity();
+
+    for (uint32_t length : lengths) {
+        PagedKvPool ref_pool(8, 2, 16);
+        PagedKvPool fast_pool(8, 2, 16);
+        const auto ref_h = acquire(ref_pool, 100 + length);
+        const auto fast_h = acquire(fast_pool, 100 + length);
+
+        const auto ref_res = ref_pool.append(ref_h, length);
+        int first_new_block = 999;
+        const auto fast_st = fast_pool.append_rows_into(
+            fast_h, length, rows, new_blocks, first_new_block);
+        CHECK(ref_res.status == PagedKvStatus::Ok);
+        CHECK(fast_st == PagedKvStatus::Ok);
+        CHECK(rows.size() == ref_res.write_slots.size());
+        for (size_t i = 0; i < rows.size(); ++i) {
+            CHECK(rows[i] == static_cast<int64_t>(ref_res.write_slots[i].physical_token_index));
+        }
+
+        const auto ref_snap = sequence(ref_pool, ref_h);
+        const auto fast_snap = sequence(fast_pool, fast_h);
+        CHECK(fast_snap.kv_seq_len == ref_snap.kv_seq_len);
+        CHECK(fast_snap.block_table == ref_snap.block_table);
+        if (length == 0) {
+            CHECK(new_blocks.empty());
+            CHECK(first_new_block == -1);
+        } else {
+            CHECK(first_new_block == 0);
+            CHECK(new_blocks.size() == ref_snap.block_table.size());
+            for (size_t i = 0; i < new_blocks.size(); ++i) {
+                CHECK(new_blocks[i] == static_cast<int32_t>(ref_snap.block_table[i]));
+            }
+        }
+        CHECK(rows.data() == rows_ptr && rows.capacity() == rows_cap);
+        CHECK(new_blocks.data() == blocks_ptr && new_blocks.capacity() == blocks_cap);
+    }
+
+    // Incremental delta append + failure preservation.
+    PagedKvPool pool(4, 2, 16);
+    const auto h = acquire(pool, 777);
+    int first_new = -1;
+    CHECK(pool.append_rows_into(h, 10, rows, new_blocks, first_new) == PagedKvStatus::Ok);
+    CHECK(first_new == 0 && new_blocks.size() == 1 && new_blocks[0] == 0);
+    // Remaining 6 tokens in block 0: no new blocks.
+    CHECK(pool.append_rows_into(h, 6, rows, new_blocks, first_new) == PagedKvStatus::Ok);
+    CHECK(first_new == -1 && new_blocks.empty());
+    CHECK(rows.size() == 6 && rows.front() == 10 && rows.back() == 15);
+    // Failure on expected_start_pos mismatch leaves pool state unchanged.
+    CHECK(state_unchanged(pool, h, [&] {
+        CHECK(pool.append_rows_into(h, 4, rows, new_blocks, first_new, /*expected_start_pos=*/15u) ==
+              PagedKvStatus::InvalidArgument);
+    }));
+    // Failure on BlocksExhausted leaves pool state unchanged.
+    CHECK(state_unchanged(pool, h, [&] {
+        CHECK(pool.append_rows_into(h, 64, rows, new_blocks, first_new) ==
+              PagedKvStatus::BlocksExhausted);
+    }));
+    CHECK(pool.release(h) == PagedKvStatus::Ok);
+    CHECK(pool.append_rows_into(h, 1, rows, new_blocks, first_new) ==
+          PagedKvStatus::StaleHandle);
+}
+
+TEST_CASE(PagedKvPoolFixture, unpin_prefix_blocks_stack_and_heap_paths) {
+    // Exercise both stack buffer (<= 256 blocks) and heap fallback (> 256 blocks),
+    // including duplicate refcount validation.
+    for (uint32_t n_blocks : {32u, 256u, 300u}) {
+        PagedKvPool pool(/*physical_block_count=*/n_blocks, /*max_sequences=*/2, /*block_size=*/4);
+        const auto h = acquire(pool, 1);
+        CHECK(pool.append(h, n_blocks * 4).status == PagedKvStatus::Ok);
+        std::vector<uint32_t> pin_a, pin_b;
+        CHECK(pool.pin_prefix_blocks(h, n_blocks, pin_a) == PagedKvStatus::Ok);
+        CHECK(pool.pin_prefix_blocks(h, n_blocks, pin_b) == PagedKvStatus::Ok);
+        CHECK(pool.release(h) == PagedKvStatus::Ok);
+        CHECK(pool.free_block_count() == 0);
+        CHECK(pool.pinned_only_block_count() == n_blocks);
+
+        // Over-unpinning a duplicated entry fails atomically without altering refcounts.
+        std::vector<uint32_t> bad = pin_a;
+        bad.push_back(pin_a.front());
+        bad.push_back(pin_a.front());
+        CHECK(pool.unpin_prefix_blocks(bad) == PagedKvStatus::InvalidArgument);
+        CHECK(pool.pinned_only_block_count() == n_blocks);
+
+        CHECK(pool.unpin_prefix_blocks(pin_a) == PagedKvStatus::Ok);
+        CHECK(pool.pinned_only_block_count() == n_blocks);
+        CHECK(pool.free_block_count() == 0);
+
+        CHECK(pool.unpin_prefix_blocks(pin_b) == PagedKvStatus::Ok);
+        CHECK(pool.pinned_only_block_count() == 0);
+        CHECK(pool.free_block_count() == n_blocks);
+    }
+}

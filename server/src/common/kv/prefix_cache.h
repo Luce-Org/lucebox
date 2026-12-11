@@ -427,8 +427,18 @@ private:
         int                  capture_len = 0;
         PrefixHash           capture_hash{};
         bool                 pinned = false;
+        uint64_t             fp64 = 0;            // O(1) sampled fingerprint of ids
+        uint64_t             rolling_hash64 = 0;  // full 64-bit rolling hash of ids
     };
     std::vector<LruEntry> entries_;
+    struct LenIndexEntry {
+        int      len = 0;
+        int      idx = -1;
+        uint64_t fp64 = 0;
+        uint64_t rolling_hash64 = 0;
+    };
+    mutable std::vector<LenIndexEntry> len_index_;
+    mutable bool len_index_dirty_ = true;
     int next_slot_ = 0;
     // Captures in flight, one per prefilling request. Each holds its slot (a
     // free one, or its budget victim's) and its estimated bytes until it
@@ -502,6 +512,8 @@ private:
     std::atomic<int64_t> full_entries_size_count_{0};  // mirrors full_entries_.size()
 
     // Helpers
+    void ensure_len_index() const;
+    bool is_strict_prefix_entry(int anc_idx, int desc_idx) const;
     int find_entry(const PrefixHash & h) const;
     int find_slot_entry(int slot) const;
     // Index of the dense entry that extends state-only entries_[idx]; -1 when none.

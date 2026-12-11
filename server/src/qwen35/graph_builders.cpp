@@ -474,9 +474,10 @@ bool build_target_step(
                 &w, &cache, backend, n_seqs, launch_kv, capture,
                 top_n, logits_tail_rows, kq_stride_pad,
             };
+            const bool use_own_arena = sg.use_own_meta_arena || !sg.owns_alloc;
             if (sg.gf && sg.paged_decode_key &&
                 *sg.paged_decode_key == *decode_cache_key &&
-                sg.step_arena_gen == g_step_arena_gen &&
+                (use_own_arena || sg.step_arena_gen == g_step_arena_gen) &&
                 sg.alloc != nullptr) {
                 return true;
             }
@@ -588,11 +589,11 @@ bool build_target_step(
             n_prefill_segments, graph_capacity)) {
         return false;
     }
-    // Persistent thread_local arena: rebuilt step graphs land at identical
-    // addresses, keeping the ggml-cuda CUDA-graph cache key (nodes[0]) and
-    // every node property stable across AR decode steps -> captured graph
-    // replays instead of re-launching every kernel. Pairs with the
-    // step-invariant set_rows KV write (kv_write_rows) below.
+    // Persistent thread_local arena for single-graph callers: rebuilt step
+    // graphs land at identical addresses for CUDA-graph replay. Cached graphs
+    // (use_own_meta_arena == true) keep an independent per-entry arena so
+    // switching cached topologies never clobbers another entry's metadata.
+    const bool use_own_arena = sg.use_own_meta_arena || !sg.owns_alloc;
     ggml_init_params ip{};
     ip.no_alloc = true;
     if (causal_cache_key) {
@@ -607,6 +608,25 @@ bool build_target_step(
         }
         ip.mem_size   = sg.meta_arena.size();
         ip.mem_buffer = sg.meta_arena.data();
+    } else if (use_own_arena) {
+        const size_t std_graph_cap =
+            std::max<size_t>(graph_capacity, n_tokens > 512 ? 65536 : 32768);
+        const size_t want_arena = std::max<size_t>(
+            32u * 1024 * 1024,
+            ggml_graph_overhead_custom(std_graph_cap, false) +
+                std_graph_cap * 6 * ggml_tensor_overhead() +
+                16u * 1024 * 1024);
+        ip.mem_size = want_arena;
+        if (!sg.paged_tree_meta_arena || sg.paged_tree_meta_arena_size < ip.mem_size) {
+            if (!invalidated && sg.paged_tree_meta_arena &&
+                sg.paged_tree_meta_arena_size > 0) {
+                step_graph_invalidate(sg, backend);
+            }
+            sg.paged_tree_meta_arena.reset(
+                new uint8_t[ip.mem_size], std::default_delete<uint8_t[]>());
+            sg.paged_tree_meta_arena_size = ip.mem_size;
+        }
+        ip.mem_buffer = sg.paged_tree_meta_arena.get();
     } else {
         ip.mem_size   = 512 * 1024 * 1024;
         if (g_step_arena_size < ip.mem_size) {
@@ -888,7 +908,15 @@ bool build_target_step(
     if (!sg.alloc) {
         sg.alloc = ggml_gallocr_new(ggml_backend_get_default_buffer_type(backend));
     }
-    if (!ggml_gallocr_alloc_graph(sg.alloc, sg.gf)) return false;
+    if (!sg.owns_alloc) {
+        // specla_hld is uploaded once at build time into gallocr storage and
+        // would be overwritten when another cached graph rebinds `sg.alloc`.
+        if (sg.specla_hld) return false;
+        collect_graph_owned_tensors(sg.gf, sg.owned_tensors);
+        if (!rebind_shared_graph(sg.alloc, sg.gf, sg.owned_tensors)) return false;
+    } else {
+        if (!ggml_gallocr_alloc_graph(sg.alloc, sg.gf)) return false;
+    }
     if (sg.gf) {
         sg.gf->uid = ggml_graph_next_uid();
     }
@@ -898,7 +926,7 @@ bool build_target_step(
     }
     if (decode_cache_key) {
         sg.paged_decode_key = decode_cache_key;
-        sg.step_arena_gen = g_step_arena_gen;
+        sg.step_arena_gen = use_own_arena ? 0 : g_step_arena_gen;
     } else if (causal_cache_key) {
         sg.causal_step_key = causal_cache_key;
     }
@@ -1008,7 +1036,13 @@ bool build_target_step_tree(
     if (!sg.alloc) {
         sg.alloc = ggml_gallocr_new(ggml_backend_get_default_buffer_type(backend));
     }
-    if (!ggml_gallocr_alloc_graph(sg.alloc, sg.gf)) return false;
+    if (!sg.owns_alloc) {
+        if (sg.specla_hld) return false;
+        collect_graph_owned_tensors(sg.gf, sg.owned_tensors);
+        if (!rebind_shared_graph(sg.alloc, sg.gf, sg.owned_tensors)) return false;
+    } else {
+        if (!ggml_gallocr_alloc_graph(sg.alloc, sg.gf)) return false;
+    }
     if (sg.gf) {
         sg.gf->uid = ggml_graph_next_uid();
     }
@@ -1205,7 +1239,14 @@ bool build_target_step_paged_tree(
         sg.alloc = ggml_gallocr_new(
             ggml_backend_get_default_buffer_type(backend));
     }
-    if (!ggml_gallocr_alloc_graph(sg.alloc, sg.gf) ||
+    bool alloc_ok = false;
+    if (!sg.owns_alloc) {
+        collect_graph_owned_tensors(sg.gf, sg.owned_tensors);
+        alloc_ok = rebind_shared_graph(sg.alloc, sg.gf, sg.owned_tensors);
+    } else {
+        alloc_ok = ggml_gallocr_alloc_graph(sg.alloc, sg.gf);
+    }
+    if (!alloc_ok ||
         !detail::target_paged_tree_uploads_ready(sg)) {
         return false;
     }

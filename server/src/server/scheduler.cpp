@@ -62,6 +62,9 @@ struct SchedSlot {
     double queue_s = 0.0;
     int cached_prefix_tokens = 0;
     PrefixCaptureTxn cache_capture;
+    // O(1) sampled cut fingerprint for find_prefix_leader() rejection.
+    int leader_fp_cut = 0;
+    uint64_t leader_fp = 0;
     int n_gen_cap = 0;
     int completion_tokens = 0;
     bool client_disconnected = false;
@@ -583,12 +586,19 @@ private:
         }
         int leader = -1, best_cut = 0;
         for (int i = 0; i < n_slots_; ++i) {
-            const SchedSlot & s = slots_[(size_t)i];
+            SchedSlot & s = slots_[(size_t)i];
             if (!s.job || !s.prefilling || parked(i)) continue;
             const int cut = s.cache_capture.target_tokens();
             const std::vector<int32_t> & other = s.job->req.prompt_tokens;
             if (cut < min_tokens || cut <= best_cut ||
-                cut >= (int)prompt.size() || cut > (int)other.size() ||
+                cut >= (int)prompt.size() || cut > (int)other.size()) {
+                continue;
+            }
+            if (s.leader_fp_cut != cut) {
+                s.leader_fp = luce::common::prefix_fp64(other.data(), cut);
+                s.leader_fp_cut = cut;
+            }
+            if (luce::common::prefix_fp64(prompt.data(), cut) != s.leader_fp ||
                 !std::equal(prompt.begin(), prompt.begin() + cut,
                             other.begin())) {
                 continue;
@@ -1323,8 +1333,10 @@ private:
         bool disk_loading_checked = false;
         bool backfill_blocked = false;
         bool prefix_aware_blocked = false;
+        bool admitted_ready_waiter = false;
         int admit_attempts = 0;
-        const int max_admit_attempts = std::max(16, n_slots_ * 4);
+        const int max_admit_attempts =
+            std::max(16, n_slots_ * 4 + static_cast<int>(prefix_waiters_.size()));
 
         while (live_slots_ < n_slots_ && !server_.stopping_.load() &&
                admit_attempts < max_admit_attempts) {
@@ -1413,7 +1425,12 @@ private:
                 if (job_source_is_backfilled(cand.source)) {
                     deferred_.record_backfill_admitted();
                 }
-                if (job_source_woke_from_idle(cand.source) && n_slots_ > 1 &&
+                if (job_source_is_ready_waiter(cand.source)) {
+                    admitted_ready_waiter = true;
+                    idle_admission_deadline = {};
+                }
+                if (!admitted_ready_waiter &&
+                    job_source_woke_from_idle(cand.source) && n_slots_ > 1 &&
                     server_.config_.admission_coalesce_ms > 0) {
                     idle_admission_deadline =
                         std::chrono::steady_clock::now() +
