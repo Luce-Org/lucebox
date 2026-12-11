@@ -37,7 +37,7 @@
 #include "common/paged_attention_config.h"
 #include "common/prefill_attention_mode.h"
 #include "deepseek4_image_spans.h"
-#include "common/concurrency/paged_kv_pool.h"
+#include "common/batching/paged_kv_pool.h"
 #include "deepseek4_paged_cache.h"
 #include "deepseek4_engram.h"
 

@@ -3,7 +3,7 @@
 // LUCE_DS4_SPEC=0 ROCR_VISIBLE_DEVICES=1 \
 //   test_ds4_paged_prefill_model target.gguf
 #include "deepseek4/deepseek4_backend.h"
-#include "seq_engine_contract.h"
+#include "batch_engine_contract.h"
 #include "server/tokenizer.h"
 
 #include <algorithm>
@@ -15,25 +15,25 @@
 using namespace luce::common;
 
 static std::vector<std::vector<int32_t>> generate(
-        SeqEngine & engine, const std::vector<std::vector<int32_t>> & prompts,
+        BatchEngine & engine, const std::vector<std::vector<int32_t>> & prompts,
         int count) {
     std::vector<int> slots, remaining;
     std::vector<int32_t> pending(prompts.size(), -1);
     std::vector<std::vector<int32_t>> tokens(prompts.size());
     struct Retire {
-        SeqEngine & engine;
+        BatchEngine & engine;
         std::vector<int> & slots;
         ~Retire() { for (int slot : slots) engine.retire(slot); }
     } retire{engine, slots};
     for (size_t i = 0; i < prompts.size(); ++i) {
         const auto a = engine.admit(100+i, prompts[i], SamplerCfg{});
-        if (a.status != SeqEngine::AdmitResult::Status::admitted)
+        if (a.status != BatchEngine::AdmitResult::Status::admitted)
             throw std::runtime_error("generation admit failed: " + a.error);
         slots.push_back(a.slot);
         remaining.push_back((int)prompts[i].size());
     }
     for (int iteration = 0; iteration < 1024; ++iteration) {
-        SeqEngine::StepPlan plan;
+        BatchEngine::StepPlan plan;
         bool done = true;
         for (size_t i = 0; i < slots.size(); ++i) {
             if ((int)tokens[i].size() < count) done = false;
@@ -56,12 +56,12 @@ static std::vector<std::vector<int32_t>> generate(
         if (!result.ok() || !error.empty()) throw std::runtime_error(result.error + error);
         for (const auto & out : result.prefills) {
             const auto i = std::find(slots.begin(), slots.end(), out.slot)-slots.begin();
-            if (out.status == SeqEngine::PrefillOutput::Status::failed)
+            if (out.status == BatchEngine::PrefillOutput::Status::failed)
                 throw std::runtime_error(out.error);
             const auto slice = std::find_if(plan.prefills.begin(), plan.prefills.end(),
                 [&](const PrefillSlice & s) { return s.slot == out.slot; });
             remaining[i] -= slice->max_tokens;
-            if (out.status == SeqEngine::PrefillOutput::Status::completed) {
+            if (out.status == BatchEngine::PrefillOutput::Status::completed) {
                 pending[i] = out.token;
                 tokens[i].push_back(out.token);
             }
@@ -80,13 +80,13 @@ static std::vector<std::vector<int32_t>> generate(
 // Rebuild the exact generated prefix in chronological prefill chunks, then
 // check one ordinary decode step. This isolates target batch-shape arithmetic
 // from draft proposals, acceptance, and speculative rollback.
-static void check_prefill_parity(SeqEngine & engine,
+static void check_prefill_parity(BatchEngine & engine,
         const std::vector<std::vector<int32_t>> & prompts,
         const std::vector<std::vector<int32_t>> & ar) {
     for (int index : {53, 129}) {
         std::vector<int> slots, remaining;
         struct Retire {
-            SeqEngine & engine;
+            BatchEngine & engine;
             std::vector<int> & slots;
             ~Retire() { for (int slot : slots) engine.retire(slot); }
         } retire{engine, slots};
@@ -94,7 +94,7 @@ static void check_prefill_parity(SeqEngine & engine,
             auto prefix = prompts[i];
             prefix.insert(prefix.end(), ar[i].begin(), ar[i].begin()+index-1);
             const auto a = engine.admit(500+i, prefix, SamplerCfg{});
-            if (a.status != SeqEngine::AdmitResult::Status::admitted)
+            if (a.status != BatchEngine::AdmitResult::Status::admitted)
                 throw std::runtime_error("prefix reconstruction admit failed: " + a.error);
             slots.push_back(a.slot);
             remaining.push_back((int)prefix.size());
@@ -102,7 +102,7 @@ static void check_prefill_parity(SeqEngine & engine,
         bool ready = false;
         while (!ready) {
             ready = std::all_of(remaining.begin(), remaining.end(), [](int n) { return n <= 4; });
-            SeqEngine::StepPlan plan;
+            BatchEngine::StepPlan plan;
             for (size_t i = 0; i < slots.size(); ++i) {
                 const int n = ready ? remaining[i] : std::min(4, remaining[i]-1);
                 if (n > 0) { plan.prefills.push_back({slots[i], n}); remaining[i] -= n; }
@@ -111,10 +111,10 @@ static void check_prefill_parity(SeqEngine & engine,
             const auto error = validate_step_result(plan, result, engine.slot_count());
             if (!result.ok() || !error.empty()) throw std::runtime_error(result.error + error);
             for (const auto & out : result.prefills)
-                if (out.status == SeqEngine::PrefillOutput::Status::failed)
+                if (out.status == BatchEngine::PrefillOutput::Status::failed)
                     throw std::runtime_error(out.error);
         }
-        SeqEngine::StepPlan plan;
+        BatchEngine::StepPlan plan;
         for (size_t i = 0; i < slots.size(); ++i)
             plan.decode.push_back({slots[i], ar[i][index-1], false});
         const auto result = engine.step(plan);
@@ -148,7 +148,7 @@ int main(int argc, char ** argv) {
     config.max_ctx = 512;
     config.kv_pool_tokens = 2048;
     DeepSeek4Backend backend(config);
-    if (!backend.init() || !backend.seq_engine()) return 1;
+    if (!backend.init() || !backend.batch_engine()) return 1;
     Tokenizer tokenizer;
     if (!tokenizer.load_from_gguf(argv[1])) return 1;
     const char * tasks[] = {
@@ -161,8 +161,8 @@ int main(int argc, char ** argv) {
         std::vector<std::vector<int32_t>> prompts;
         for (const auto * task : tasks) prompts.push_back(tokenizer.encode(
             std::string("[bos][user]")+task+"[assistant]</think>"));
-        const auto ar = generate(*backend.seq_engine(), prompts, 140);
-        check_prefill_parity(*backend.seq_engine(), prompts, ar);
+        const auto ar = generate(*backend.batch_engine(), prompts, 140);
+        check_prefill_parity(*backend.batch_engine(), prompts, ar);
     } catch (const std::exception & e) {
         std::fprintf(stderr, "FAIL: %s\n", e.what());
         return 1;

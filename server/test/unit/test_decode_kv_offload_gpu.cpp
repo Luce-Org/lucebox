@@ -5,7 +5,7 @@
 #include "model_test_paths.h"
 #include "common/backend_factory.h"
 #include "common/model_backend.h"
-#include "common/concurrency/seq_engine.h"
+#include "common/batching/batch_engine.h"
 #include "server/tokenizer.h"
 #include "ggml-cuda.h"
 
@@ -40,26 +40,26 @@ SamplerCfg replay_sampler(bool speculative = false) {
 // Both the recovered slot and a fresh admission replay the same tokens with
 // identical graph shapes. Greedy sampling with penalties also checks that
 // replay does not duplicate the history used by the sampler.
-Transcript replay_continuation(SeqEngine & engine, int slot, bool speculative) {
+Transcript replay_continuation(BatchEngine & engine, int slot, bool speculative) {
     Transcript transcript;
     auto & tokens = transcript.tokens;
     for (int round = 0; tokens.empty(); ++round) {
         GPU_OFFLOAD_CHECK(round < engine.max_context());
-        SeqEngine::StepPlan plan;
+        BatchEngine::StepPlan plan;
         plan.prefills = plan_prefill_slices({{slot, 0}}, engine.step_plan_limits(0), 0);
         GPU_OFFLOAD_CHECK(engine.reserve_decode(plan));
         const auto result = engine.step(plan);
         GPU_OFFLOAD_CHECK(result.ok());
         GPU_OFFLOAD_CHECK(validate_step_result(plan, result, engine.slot_count()).empty());
         for (const auto & output : result.prefills) {
-            GPU_OFFLOAD_CHECK(output.status != SeqEngine::PrefillOutput::Status::failed);
-            if (output.status == SeqEngine::PrefillOutput::Status::completed) {
+            GPU_OFFLOAD_CHECK(output.status != BatchEngine::PrefillOutput::Status::failed);
+            if (output.status == BatchEngine::PrefillOutput::Status::completed) {
                 tokens.push_back(output.token);
             }
         }
     }
     while (tokens.size() < 33) {
-        SeqEngine::StepPlan plan;
+        BatchEngine::StepPlan plan;
         plan.decode.push_back({slot, tokens.back(), speculative});
         GPU_OFFLOAD_CHECK(engine.reserve_decode(plan));
         const auto result = engine.step(plan);
@@ -77,10 +77,10 @@ Transcript replay_continuation(SeqEngine & engine, int slot, bool speculative) {
     return transcript;
 }
 
-Transcript continue_request(SeqEngine & engine, const std::vector<int32_t> & prompt,
+Transcript continue_request(BatchEngine & engine, const std::vector<int32_t> & prompt,
                             Recovery recovery, bool speculative) {
     struct Retire {
-        SeqEngine & engine;
+        BatchEngine & engine;
         ~Retire() { for (int i = 0; i < engine.slot_count(); ++i) engine.retire(i); }
     } cleanup{engine};
     const bool recompute = recovery == Recovery::recompute ||
@@ -90,21 +90,21 @@ Transcript continue_request(SeqEngine & engine, const std::vector<int32_t> & pro
     sampler.seed = 12345;
     const auto a = engine.admit(1, prompt, sampler);
     const auto b = engine.admit(2, prompt, sampler);
-    GPU_OFFLOAD_CHECK(a.status == SeqEngine::AdmitResult::Status::admitted);
-    GPU_OFFLOAD_CHECK(b.status == SeqEngine::AdmitResult::Status::admitted);
+    GPU_OFFLOAD_CHECK(a.status == BatchEngine::AdmitResult::Status::admitted);
+    GPU_OFFLOAD_CHECK(b.status == BatchEngine::AdmitResult::Status::admitted);
     GPU_OFFLOAD_CHECK(a.slot == 0 && b.slot == 1);
     std::array<int32_t, 2> pending{-1, -1};
     std::array<int, 2> positions{(int)prompt.size(), (int)prompt.size()};
     std::array<bool, 2> prefill{true, true};
     Transcript transcript;
-    auto run = [&](const SeqEngine::StepPlan & plan) {
+    auto run = [&](const BatchEngine::StepPlan & plan) {
         if (!engine.reserve_decode(plan)) return false;
         const auto result = engine.step(plan);
         GPU_OFFLOAD_CHECK(result.ok());
         GPU_OFFLOAD_CHECK(validate_step_result(plan, result, 2).empty());
         for (const auto & output : result.prefills) {
-            GPU_OFFLOAD_CHECK(output.status != SeqEngine::PrefillOutput::Status::failed);
-            if (output.status == SeqEngine::PrefillOutput::Status::completed) {
+            GPU_OFFLOAD_CHECK(output.status != BatchEngine::PrefillOutput::Status::failed);
+            if (output.status == BatchEngine::PrefillOutput::Status::completed) {
                 prefill[(size_t)output.slot] = false;
                 pending[(size_t)output.slot] = output.token;
                 if (output.slot == b.slot) transcript.tokens.push_back(output.token);
@@ -126,7 +126,7 @@ Transcript continue_request(SeqEngine & engine, const std::vector<int32_t> & pro
     };
     for (int round = 0; prefill[0] || prefill[1]; ++round) {
         GPU_OFFLOAD_CHECK(round < 1024);
-        SeqEngine::StepPlan plan;
+        BatchEngine::StepPlan plan;
         std::vector<PrefillCandidate> candidates;
         for (int slot = 0; slot < 2; ++slot) {
             if (prefill[(size_t)slot]) candidates.push_back({slot, (uint64_t)slot});
@@ -141,7 +141,7 @@ Transcript continue_request(SeqEngine & engine, const std::vector<int32_t> & pro
     // while A consumes the released pages before completing.
     for (int round = 0; ; ++round) {
         GPU_OFFLOAD_CHECK(round < 1024);
-        SeqEngine::StepPlan plan;
+        BatchEngine::StepPlan plan;
         for (int slot = 0; slot < 2; ++slot) plan.decode.push_back({slot, pending[(size_t)slot], speculative});
         if (!run(plan)) {
             for (auto & input : plan.decode) input.allow_speculation = false;
@@ -169,7 +169,7 @@ Transcript continue_request(SeqEngine & engine, const std::vector<int32_t> & pro
         // A consumes the physical pages formerly owned by B; B's per-slot
         // recurrent/compressor/draft state must stay untouched throughout.
         while (positions[(size_t)a.slot] < 640) {
-            SeqEngine::StepPlan plan;
+            BatchEngine::StepPlan plan;
             plan.decode.push_back({a.slot, pending[(size_t)a.slot], speculative});
             GPU_OFFLOAD_CHECK(run(plan));
         }
@@ -188,7 +188,7 @@ Transcript continue_request(SeqEngine & engine, const std::vector<int32_t> & pro
     // The control and candidate execute identical B-only shapes from the
     // same logical state, even though its physical block IDs have changed.
     for (int round = 0; round < 32; ++round) {
-        SeqEngine::StepPlan plan;
+        BatchEngine::StepPlan plan;
         plan.decode.push_back({b.slot, pending[(size_t)b.slot], speculative});
         GPU_OFFLOAD_CHECK(run(plan));
     }
@@ -215,7 +215,7 @@ std::unique_ptr<ModelBackend> paged_backend(const std::string & model, const std
         throw std::runtime_error(failure->message);
     }
     auto backend = create_backend(std::get<BackendPlan>(prepared));
-    GPU_OFFLOAD_CHECK(backend && backend->seq_engine());
+    GPU_OFFLOAD_CHECK(backend && backend->batch_engine());
     return backend;
 }
 
@@ -237,12 +237,12 @@ void check_model(std::string_view model_env, bool speculative, bool recompute = 
     Tokenizer tokenizer;
     GPU_OFFLOAD_CHECK(tokenizer.load_from_gguf(model.c_str()));
     const auto prompt = repeated_prompt(tokenizer, "The quick brown fox jumps over the lazy dog. ");
-    auto & engine = *backend->seq_engine();
+    auto & engine = *backend->batch_engine();
     if (recompute) {
         for (Recovery recovery : {Recovery::recompute, Recovery::checkpoint_recompute}) {
             const auto resumed = continue_request(engine, prompt, recovery, speculative);
             const auto fresh = engine.admit(3, resumed.replay_prompt, replay_sampler(speculative));
-            GPU_OFFLOAD_CHECK(fresh.status == SeqEngine::AdmitResult::Status::admitted);
+            GPU_OFFLOAD_CHECK(fresh.status == BatchEngine::AdmitResult::Status::admitted);
             const auto control = replay_continuation(engine, fresh.slot, speculative);
             engine.retire(fresh.slot);
             GPU_OFFLOAD_CHECK(control.tokens == resumed.tokens);
@@ -276,14 +276,14 @@ TEST_CASE(DecodeKvOffloadGpuFixture, QwenAdoptedCheckpointIgnoresStalePrefixPin)
     GPU_OFFLOAD_CHECK(tokenizer.load_from_gguf(model.c_str()));
     const auto a = repeated_prompt(tokenizer, "The quick brown fox jumps over the lazy dog. ");
     const auto b = repeated_prompt(tokenizer, "Seven green parrots sang loudly above the harbor at dawn. ");
-    auto & engine = *backend->seq_engine();
+    auto & engine = *backend->batch_engine();
     constexpr int kTokens = 96;                            // six whole 16-token pages
     constexpr int kStaging = ModelBackend::kMaxSlots - 1;  // where disk hits land
     const auto ref = [](int slot) { return PrefixStoreRef{(uint64_t)slot + 1, kTokens}; };
     const auto run = [&](uint64_t id, const std::vector<int32_t> & prompt,
                          const PrefixStorePlan & plan) {
         const auto admitted = engine.admit_with_prefix(id, prompt, SamplerCfg{}, plan);
-        GPU_OFFLOAD_CHECK(admitted.status == SeqEngine::AdmitResult::Status::admitted);
+        GPU_OFFLOAD_CHECK(admitted.status == BatchEngine::AdmitResult::Status::admitted);
         GPU_OFFLOAD_CHECK(admitted.prefix_store.restored == plan.restore);
         auto transcript = replay_continuation(engine, admitted.slot, false);
         engine.retire(admitted.slot);

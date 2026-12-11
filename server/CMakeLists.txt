@@ -588,7 +588,7 @@ add_library(luce_common STATIC
     src/qwen4exp/qwen4exp_loader.cpp
     src/qwen4exp/qwen4exp_cache.cpp
     src/qwen4exp/qwen4exp_graph.cpp
-    src/qwen4exp/qwen4exp_seq_engine.cpp
+    src/qwen4exp/qwen4exp_batch_engine.cpp
     src/qwen4exp/qwen4exp_backend.cpp
     src/qwen4exp/qwen4exp_hot.cpp
     src/inkling2/inkling2_loader.cpp
@@ -630,7 +630,7 @@ add_library(luce_common STATIC
     src/deepseek4/deepseek4_snapshot.cpp
     src/deepseek4/deepseek4_roctx.cpp
     src/deepseek4/deepseek4_paged_cache.cpp
-    src/deepseek4/deepseek4_seq_engine.cpp
+    src/deepseek4/deepseek4_batch_engine.cpp
     src/deepseek4/deepseek4_backend.cpp
     src/deepseek4/deepseek4_daemon.cpp
     src/deepseek4/deepseek4_layer_split_adapter.cpp
@@ -679,9 +679,9 @@ add_library(luce_common STATIC
     src/common/dflash/dflash_draft_kv.cpp
     src/common/draft_swa.cpp
     src/common/dflash/dflash_spec_decode.cpp
-    src/common/concurrency/paged_kv_pool.cpp
-    src/common/concurrency/seq_slot_manager.cpp
-    src/common/concurrency/paged_kv_offload.cpp
+    src/common/batching/paged_kv_pool.cpp
+    src/common/batching/batch_slot_manager.cpp
+    src/common/batching/paged_kv_offload.cpp
     src/common/layer_split_backend.cpp
     src/common/layer_split_runtime.cpp
     src/qwen35/graph_builders.cpp
@@ -713,7 +713,7 @@ add_library(luce_common STATIC
     src/qwen35/qwen35_image_prompt.cpp
     src/qwen35/qwen35_vision.cpp
     src/qwen35/qwen35_tensor_parallel.cpp
-    src/qwen35/concurrency/qwen35_seq_engine.cpp
+    src/qwen35/batching/qwen35_batch_engine.cpp
     src/qwen35/qwen35_layer_split_adapter.cpp
     src/qwen35/qwen35_dflash_target.cpp
     src/qwen35/qwen35_layer_split_dflash_target.cpp
@@ -758,17 +758,17 @@ add_library(luce_common STATIC
     src/server/pflash_unified.cpp
     src/server/response_error.cpp
     src/server/sse_emitter.cpp
-    src/server/kv/chat_boundaries.cpp
-    src/server/kv/checkpoint_store.cpp
-    src/server/kv/cuts.cpp
-    src/server/kv/kv_cache.cpp
-    src/server/kv/shared_prefixes.cpp
-    src/server/kv/prefix_pins.cpp
-    src/server/kv/prefix_hash.cpp
-    src/server/kv/prefix_cache.cpp
+    src/common/kv/chat_boundaries.cpp
+    src/common/kv/checkpoint_store.cpp
+    src/common/kv/cuts.cpp
+    src/common/kv/kv_cache.cpp
+    src/common/kv/shared_prefixes.cpp
+    src/common/kv/prefix_pins.cpp
+    src/common/kv/prefix_hash.cpp
+    src/common/kv/prefix_cache.cpp
     src/server/pin_friendly_prompt.cpp
-    src/server/kv/disk_prefix_cache.cpp
-    src/server/kv/disk_store.cpp
+    src/common/kv/disk_prefix_cache.cpp
+    src/common/kv/disk_store.cpp
     # ── Jinja chat-template engine (vendored under deps/llama.cpp/common/) ──
     # Used by render_chat_template_jinja() to support --chat-template-file
     # in luce_server. Mirrors llama.cpp's common_chat_template plumbing.
@@ -1174,9 +1174,10 @@ if(LUCE_TESTS)
     # script tests) set the label at their add_test site.
     set(_luce_cpu_ctest_names
         deepseek4_unit
-        test_seq_slot_manager
-        test_seq_engine_contract
-        test_seq_batch_plan
+        test_batch_slot_manager
+        test_batch_engine_contract
+        test_batch_plan
+        test_batching_templates
         test_client_send_buffer
         test_ds4_mix_fitter
         test_ds4v_image_assembly
@@ -1194,6 +1195,7 @@ if(LUCE_TESTS)
         test_cluster_unit
         test_platform_compat
         test_paged_kv_pool
+        test_batching_dst
         test_blocking_row_pool
         test_rope_tail
         test_kernel_qualification_core
@@ -2373,10 +2375,10 @@ if(LUCE_TESTS)
         target_include_directories(smoke_qwen4exp_batched PRIVATE ${LUCE_SRC_INCLUDE_DIRS} ${CMAKE_CURRENT_SOURCE_DIR}/test)
         target_link_libraries(smoke_qwen4exp_batched PRIVATE luce_common ggml ${LUCE_GGML_BACKEND_TARGET})
     endif()
-    if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/test/unit/test_qwen4exp_seq_engine.cpp")
-        add_executable(test_qwen4exp_seq_engine test/unit/test_qwen4exp_seq_engine.cpp)
-        target_include_directories(test_qwen4exp_seq_engine PRIVATE ${LUCE_SRC_INCLUDE_DIRS} ${CMAKE_CURRENT_SOURCE_DIR}/test)
-        target_link_libraries(test_qwen4exp_seq_engine PRIVATE luce_common ggml ${LUCE_GGML_BACKEND_TARGET})
+    if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/test/unit/test_qwen4exp_batch_engine.cpp")
+        add_executable(test_qwen4exp_batch_engine test/unit/test_qwen4exp_batch_engine.cpp)
+        target_include_directories(test_qwen4exp_batch_engine PRIVATE ${LUCE_SRC_INCLUDE_DIRS} ${CMAKE_CURRENT_SOURCE_DIR}/test)
+        target_link_libraries(test_qwen4exp_batch_engine PRIVATE luce_common ggml ${LUCE_GGML_BACKEND_TARGET})
     endif()
     if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/test/unit/test_vs_oracle.cpp")
         add_executable(test_vs_oracle test/unit/test_vs_oracle.cpp)
@@ -2448,7 +2450,7 @@ if(LUCE_TESTS)
             test/unit/test_deepseek4_page_layout.cpp
             test/unit/test_deepseek4_paged_cache.cpp
             src/deepseek4/deepseek4_paged_cache.cpp
-            src/common/concurrency/paged_kv_pool.cpp)
+            src/common/batching/paged_kv_pool.cpp)
         target_compile_definitions(test_paged_kv_pool PRIVATE LUCE_DS4_PLAN_ONLY=1)
         target_include_directories(test_paged_kv_pool PRIVATE
             ${CMAKE_CURRENT_SOURCE_DIR}/src)
@@ -2466,22 +2468,45 @@ if(LUCE_TESTS)
         find_package(Threads REQUIRED)
         target_link_libraries(test_ds4_engram PRIVATE Threads::Threads)
     endif()
-    if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/test/unit/test_seq_slot_manager.cpp")
+    if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/test/unit/test_batch_slot_manager.cpp")
         # Host-side slot bookkeeping test (concurrent serving): no GPU.
-        add_executable(test_seq_slot_manager
-            test/unit/test_seq_slot_manager.cpp
-            src/common/concurrency/seq_slot_manager.cpp
-            src/common/concurrency/paged_kv_pool.cpp)
-        target_include_directories(test_seq_slot_manager PRIVATE
+        add_executable(test_batch_slot_manager
+            test/unit/test_batch_slot_manager.cpp
+            src/common/batching/batch_slot_manager.cpp
+            src/common/batching/paged_kv_pool.cpp)
+        target_include_directories(test_batch_slot_manager PRIVATE
             ${CMAKE_CURRENT_SOURCE_DIR}/src)
-        list(APPEND _raw_unit_test_targets test_seq_slot_manager)
+        list(APPEND _raw_unit_test_targets test_batch_slot_manager)
     endif()
-    if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/test/unit/test_seq_engine_contract.cpp")
-        # SeqEngine conformance checker + the fakes that prove it bites: no GPU.
-        add_executable(test_seq_engine_contract test/unit/test_seq_engine_contract.cpp)
-        target_include_directories(test_seq_engine_contract PRIVATE
+    if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/test/unit/test_batching_dst.cpp")
+        # Tier 0 deterministic simulation test over PagedKvPool, BatchSlotManager,
+        # plan_prefill_slices_in_place, StagedAppends, and BasicPrefixCaptureTxn: pure CPU.
+        add_executable(test_batching_dst
+            test/unit/test_batching_dst.cpp
+            src/common/batching/batch_slot_manager.cpp
+            src/common/batching/paged_kv_pool.cpp)
+        target_include_directories(test_batching_dst PRIVATE
             ${CMAKE_CURRENT_SOURCE_DIR}/src)
-        list(APPEND _raw_unit_test_targets test_seq_engine_contract)
+    endif()
+    if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/test/unit/test_batch_engine_contract.cpp")
+        # BatchEngine conformance checker + the fakes that prove it bites: no GPU.
+        add_executable(test_batch_engine_contract test/unit/test_batch_engine_contract.cpp)
+        target_include_directories(test_batch_engine_contract PRIVATE
+            ${CMAKE_CURRENT_SOURCE_DIR}/src)
+        list(APPEND _raw_unit_test_targets test_batch_engine_contract)
+    endif()
+    if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/test/unit/test_batching_templates.cpp")
+        # Centralized MoE vs Dense batching policy, validation, and contract tests: CPU only.
+        add_executable(test_batching_templates
+            test/unit/test_batching_templates.cpp
+            src/common/batching/batch_slot_manager.cpp
+            src/common/batching/paged_kv_pool.cpp)
+        target_include_directories(test_batching_templates PRIVATE
+            ${CMAKE_CURRENT_SOURCE_DIR}/src
+            ${CMAKE_CURRENT_SOURCE_DIR}/test
+            ${CMAKE_CURRENT_SOURCE_DIR}/deps/llama.cpp/ggml/include)
+        target_link_libraries(test_batching_templates PRIVATE ggml)
+        list(APPEND _raw_unit_test_targets test_batching_templates)
     endif()
     if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/test/unit/test_parallel_prefix_txn.cpp")
         # Host-only ownership tests for the scheduler/cache capture ticket.
@@ -2534,12 +2559,12 @@ if(LUCE_TESTS)
             luce_common ggml ${LUCE_GGML_BACKEND_TARGET})
         list(APPEND _raw_unit_test_targets test_draft_swa_multilane)
     endif()
-    if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/test/unit/test_seq_batch_plan.cpp")
+    if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/test/unit/test_batch_plan.cpp")
         # Pure-host tests for model-neutral token-budget/FIFO planning.
-        add_executable(test_seq_batch_plan test/unit/test_seq_batch_plan.cpp)
-        target_include_directories(test_seq_batch_plan PRIVATE
+        add_executable(test_batch_plan test/unit/test_batch_plan.cpp)
+        target_include_directories(test_batch_plan PRIVATE
             ${CMAKE_CURRENT_SOURCE_DIR}/src)
-        list(APPEND _raw_unit_test_targets test_seq_batch_plan)
+        list(APPEND _raw_unit_test_targets test_batch_plan)
     endif()
     if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/test/unit/test_tool_checks.cpp")
         # Tool-use check decisions on OpenAI chat JSON: no model, no GPU.
@@ -3095,6 +3120,7 @@ if(LUCE_TESTS)
         test_rms_norm_hip
         test_rope_tail
         test_paged_kv_pool
+        test_batching_dst
         test_ds4_engram
         test_ggml_host_mailbox_cuda
         test_rocmfp3_mix_registry

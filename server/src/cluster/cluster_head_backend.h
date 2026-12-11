@@ -80,7 +80,7 @@ public:
     bool is_target_parked() const override;
     common::GenerateResult generate_impl(const common::GenerateRequest & req,
                                          const common::DaemonIO & io) override;
-    common::SeqEngine * seq_engine() override { return nullptr; }
+    common::BatchEngine * batch_engine() override { return nullptr; }
     MemoryReport memory_report() const override { return inner_->memory_report(); }
     int snapshot_granularity() const override { return inner_->snapshot_granularity(); }
     size_t snapshot_bytes_estimate(int tokens) const override {

@@ -8,6 +8,7 @@
 #include "qwen4exp_internal.h"
 #include "qwen4exp_mtp.h"
 
+#include "common/batching/moe_batch_policy.h"
 #include "common/kvflash_pager.h"
 #include "common/owned_snapshot.h"
 
@@ -116,12 +117,14 @@ struct Qwen4ExpBatchedDecodeWorkspace : Qwen4ExpDecodeWorkspace {
     ggml_tensor * slot_ids = nullptr;            // I32 [n]: each slot's slab of Qwen4ExpSlotStates
     // Per slot: attention mask (dense slots) and I32 [1] K/V row. A batched verify: per group, F16 [max span, rows]
     // with a column per row (null when every row is QSA), and per slot its I32 [rows] K/V rows.
-    // Batched decode packs masks and kv_rows into single inputs (mask_all / kv_rows_all) so multi-GPU splits stay
-    // well within GGML_SCHED_MAX_SPLIT_INPUTS even at 10 concurrent slots.
+    // Batched decode packs kv_rows into kv_rows_all [n_slots] and dense masks into a ragged 1-D F16 mask_all
+    // (0 bytes for QSA slots) so multi-GPU splits stay O(1) well under GGML_SCHED_MAX_SPLIT_INPUTS even at 10 slots.
     std::vector<ggml_tensor *> masks, kv_rows;
     ggml_tensor * kv_rows_all = nullptr;
     ggml_tensor * mask_all = nullptr;
-    int64_t mask_all_span = 0;
+    RaggedSlotMaskLayout mask_layout;
+    RaggedSlotMetaStaging meta_staging;
+    MoeSplitPlan split_plan;
     // QSA slots (qsa_blocks >= 0): each one's runtime inputs and M-RoPE positions as a stable graph of its `rows` rows
     // has them, views of qsa_params (I32 [10 * rows] per slot), qsa_visibility (each QSA slot's blocks per row in
     // turn) and qsa_positions (I32 [4 * rows] per slot).

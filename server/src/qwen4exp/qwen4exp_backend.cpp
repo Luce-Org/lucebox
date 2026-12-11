@@ -3,6 +3,7 @@
 #include "qwen4exp_graph.h"
 #include "qwen4exp_recall.h"
 
+#include "common/batching/moe_batch_policy.h"
 #include "common/moe_hybrid_routing_stats.h"
 #include "common/peer_access.h"
 #include "common/sampler.h"
@@ -224,7 +225,7 @@ int qwen4exp_select_chunk(ggml_backend_t backend, const Qwen4ExpWeights & w,
     for (const ggml_tensor * t : cache.spec_conv) rollback += ggml_nbytes(t);
     const size_t mtp_state = draft_kv + rollback;
     const bool mtp = qwen4exp_verify_supported(cache);
-    const bool slot_mtp = mtp && slots <= 4;
+    const bool slot_mtp = mtp && MoeSpecBufferPolicy::slot_keeps_mtp(1, slots);
     const int verify_rows = std::min(kQwen4ExpBatchedVerifyRows, cache.mtp_draft + 1);
     const size_t slot_state = (state > mtp_state ? state - mtp_state : 0) +
         (slot_mtp ? draft_kv + rollback / (size_t) (cache.mtp_draft + 1) * (size_t) verify_rows : 0);
@@ -312,7 +313,7 @@ int qwen4exp_select_chunk(ggml_backend_t backend, const Qwen4ExpWeights & w,
                          slots * decode + verify + draft + batched;
     std::fprintf(stderr, "[qwen4exp] chunk-runtime mtp=%d decode=%zu verify=%zu draft=%zu batched=%zu scratch=%zu host=%zu\n",
         (int) mtp, decode, verify, draft, batched, runtime_scratch, runtime_host);
-    // The largest chunk. Concurrent serving prefills in fixed granules (see Qwen4ExpSeqEngine): on one GPU a
+    // The largest chunk. Concurrent serving prefills in fixed granules (see Qwen4ExpBatchEngine): on one GPU a
     // 2048-row granule halves a live stream's stall behind a long prompt for about 3% of prompt throughput; with the
     // experts on a second GPU it would cost 12%, so that placement keeps one pipeline stream's rows. Split mode: the
     // expert device's MoE id helper bounds a chunk (hot experts only take the memory the largest chunk leaves).
@@ -335,7 +336,7 @@ int qwen4exp_select_chunk(ggml_backend_t backend, const Qwen4ExpWeights & w,
             inputs = std::max(inputs, m.inputs);
             mask = std::max(mask, m.mask);
             // m.host: two chunks' host inputs, the running chunk's and its lookahead's. With concurrent slots the
-            // seq engine can also hold every other slot's finished lookahead (Qwen4ExpSeqEngine::prompt_inputs).
+            // batch engine can also hold every other slot's finished lookahead (Qwen4ExpBatchEngine::prompt_inputs).
             host = std::max(host, slots > 1 ? m.host / 2 * (size_t) (slots + 1) : m.host);
             scratch = std::max(scratch, m.scratch);
             return true;
@@ -426,7 +427,7 @@ bool Qwen4ExpBackend::init() {
         kv_type_ = req_k;
     }
     // MTP stays on with concurrent slots: the first slot's cache drafts and
-    // verifies whenever its request decodes alone (Qwen4ExpSeqEngine).
+    // verifies whenever its request decodes alone (Qwen4ExpBatchEngine).
     backend_ = ggml_backend_cuda_init(cfg_.device.gpu);
     if (!backend_) {
         std::fprintf(stderr, "[qwen4exp] backend init failed for GPU %d\n", cfg_.device.gpu);
@@ -662,7 +663,7 @@ bool Qwen4ExpBackend::load_target() {
         std::fprintf(stderr, "[qwen4exp] insufficient prefill memory at the configured context\n");
         return false;
     }
-    if (!start_seq_engine()) {
+    if (!start_batch_engine()) {
         std::fprintf(stderr, "[qwen4exp] full-cache slot allocation failed\n");
         return false;
     }
@@ -766,7 +767,7 @@ void Qwen4ExpBackend::release_target() {
         free_qwen4exp_snapshot(displaced_[i]);
     }
     tokens_.clear(); logits_.clear();
-    seq_engine_.reset();
+    batch_engine_.reset();
     for (Qwen4ExpCache & cache : seq_caches_) free_qwen4exp_cache(cache);
     seq_caches_.clear();
     free_qwen4exp_cache(cache_);
@@ -941,12 +942,17 @@ bool Qwen4ExpBackend::create_seq_caches() {
     seq_caches_.resize((size_t)cfg_.max_concurrency - 1);
     int state_slot = 1;
     for (Qwen4ExpCache & cache : seq_caches_) {
+        const int slot = state_slot++;
         // With MTP, each slot drafts and verifies up to 4 slots; above 4 slots, slot 0 keeps solo MTP
         // while secondary slots decode cleanly in the batched graph to save ~8+ GiB of target VRAM.
-        const bool mtp = cfg_.max_concurrency <= 4 && cfg_.verify_width != 1 && qwen4exp_verify_supported(cache_);
-        const int slot = state_slot++;
+        const bool mtp = MoeSpecBufferPolicy::slot_keeps_mtp(slot, cfg_.max_concurrency) &&
+                         cfg_.verify_width != 1 && qwen4exp_verify_supported(cache_);
+        const int draft_cap = mtp
+            ? std::max(1, MoeSpecBufferPolicy::slot_mtp_draft_cap(
+                              slot, cfg_.max_concurrency, cache_.mtp_draft, kQwen4ExpBatchedVerifyRows))
+            : 1;
         if (!create_qwen4exp_cache(backend_, weights_, cfg_.device.max_ctx, cache, mtp,
-                                   mtp ? std::min(kQwen4ExpBatchedVerifyRows, cache_.mtp_draft + 1) - 1 : 1,
+                                   draft_cap,
                                    &slot_states_, slot, remote_layers_,
                                    kvflash_pool_for(cfg_.device.max_ctx), take_kept_remote((size_t) slot),
                                    0, kv_type_)) {
@@ -957,17 +963,17 @@ bool Qwen4ExpBackend::create_seq_caches() {
     return true;
 }
 
-bool Qwen4ExpBackend::start_seq_engine() {
+bool Qwen4ExpBackend::start_batch_engine() {
     if (cfg_.max_concurrency <= 1) return true;
     if (!create_seq_caches()) return false;
     std::vector<Qwen4ExpCache *> caches{&cache_};
     for (Qwen4ExpCache & cache : seq_caches_) caches.push_back(&cache);
-    seq_engine_ = std::make_unique<Qwen4ExpSeqEngine>(
+    batch_engine_ = std::make_unique<Qwen4ExpBatchEngine>(
         backend_, weights_, std::move(caches), cfg_.device.max_ctx, chunk_, snapshot_budget_,
         cfg_.verify_width, &mtp_width_, &mtp_costs_, snap_backend_, prompt_lookup_on() ? &lookup_policy_ : nullptr);
     // Its checkpoints are this backend's snapshots, which the disk session cache writes and reads.
-    static_assert(Qwen4ExpSeqEngine::kPrefixCheckpoints == kMaxSlots, "one checkpoint per snapshot slot");
-    seq_engine_->use_backend_snapshots(snapshots_.data(), displaced_.data());
+    static_assert(Qwen4ExpBatchEngine::kPrefixCheckpoints == kMaxSlots, "one checkpoint per snapshot slot");
+    batch_engine_->use_backend_snapshots(snapshots_.data(), displaced_.data());
     std::fprintf(stderr,
         "[qwen4exp-seq] independent-slot engine enabled: %d full %s caches, ctx=%d, chunk=%d\n",
         cfg_.max_concurrency, ggml_type_name(kv_type_), cfg_.device.max_ctx, chunk_);
@@ -1079,7 +1085,7 @@ void Qwen4ExpBackend::release_device_state(bool keep_experts) {
     tokens_.clear();             // the serial path's cache no longer holds them
     logits_.clear();
     free_drafter();
-    if (seq_engine_) seq_engine_->release_device_state();
+    if (batch_engine_) batch_engine_->release_device_state();
     const double s_engine = lap();
     free_kept_remote_bufs();
     auto free_cache = [&](Qwen4ExpCache & cache) {
@@ -1182,7 +1188,7 @@ bool Qwen4ExpBackend::reinstate(std::string & error) {
     lap("hot");
     if (cfg_.max_concurrency > 1) {
         if (!create_seq_caches()) return fail("full-cache slot allocation failed");
-        if (seq_engine_) seq_engine_->reinstate_device_state(chunk_);
+        if (batch_engine_) batch_engine_->reinstate_device_state(chunk_);
     }
     lap("slots");
     if (chunk_ != frozen_chunk) {

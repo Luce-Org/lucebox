@@ -10,14 +10,15 @@
 #include "scoped_env.h"
 #include <fstream>
 
+#include "server/admit_timing.h"
 #include "server/sse_emitter.h"
 #include "server/tool_parser.h"
 #include "server/tool_checks.h"
 #include "server/model_card.h"
 #include "server/response_error.h"
-#include "server/kv/prefix_cache.h"
+#include "common/kv/prefix_cache.h"
 #include "server/pin_friendly_prompt.h"
-#include "server/kv/disk_prefix_cache.h"
+#include "common/kv/disk_prefix_cache.h"
 #include "server/utf8_utils.h"
 #include "server/api_types.h"
 #include "server/http_server.h"
@@ -29,9 +30,8 @@
 #include "common/cuda_graph_overrides.h"
 #include "engine/luce_engine.h"
 #include "server/chat_template.h"
-#include "common/concurrency/seq_engine.h"
+#include "common/batching/batch_engine.h"
 #include "common/sampler.h"
-#include "common/concurrency/seq_engine.h"
 #include "common/backend_precision.h"
 #include "common/backend_ipc.h"
 #include "common/pflash_drafter_ipc.h"
@@ -79,11 +79,13 @@
 #include <array>
 #include <mutex>
 #include <thread>
+#include <chrono>
 #include <tuple>
 #include <vector>
 #include <limits>
 #if !defined(_WIN32)
 #include <fcntl.h>
+#include <poll.h>
 #include <sys/file.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
@@ -236,13 +238,18 @@ struct SchedulerTestHarness {
         return server.residency_release(gpus, error);
     }
     static ServerJob * try_dequeue(HttpServer & server) { return server.try_dequeue(); }
+    static ServerJob * try_dequeue_prefix_aware(
+            HttpServer & server, const std::function<int(const ServerJob *)> & score,
+            int max_scan, uint32_t max_skips, int min_gain) {
+        return server.try_dequeue_prefix_aware(score, max_scan, max_skips, min_gain);
+    }
     static void refresh_residency(HttpServer & server) { server.refresh_residency(); }
     static json residency_info(HttpServer & server) {
         std::lock_guard<std::mutex> lk(server.residency_info_mu_);
         return server.residency_info_;
     }
 
-    static void run(HttpServer & server, SeqEngine & engine) {
+    static void run(HttpServer & server, BatchEngine & engine) {
         server.scheduler_loop(engine);
     }
 
@@ -440,6 +447,23 @@ struct SchedulerTestHarness {
 
 struct HttpServerTestAccess {
     using PreparedPrompt = HttpServer::PreparedPrompt;
+#if !defined(_WIN32)
+    static void add_sse_subscriber(HttpServer & server, int fd) {
+        std::lock_guard<std::mutex> lk(server.sse_mu_);
+        server.sse_fds_.push_back(fd);
+    }
+    static size_t sse_subscribers(HttpServer & server) {
+        std::lock_guard<std::mutex> lk(server.sse_mu_);
+        return server.sse_fds_.size();
+    }
+    static size_t sse_pending(HttpServer & server) {
+        std::lock_guard<std::mutex> lk(server.sse_mu_);
+        return server.sse_pending_;
+    }
+    static void handle_client(HttpServer & server, int fd) { server.handle_client(fd); }
+    static void process_job(HttpServer & server, ServerJob * job) { server.process_job(job); }
+    static void broadcast_token(HttpServer & server, const std::string & text) { server.broadcast_token(text); }
+#endif
     static std::string apply_pflash_compression(
             HttpServer & server, const ParsedRequest & req) {
         HttpServer::PreparedPrompt prepared;
@@ -10268,7 +10292,7 @@ TEST_CASE(ServerUnitFixture, test_thinking_tool_turn_replays_as_generated) {
 
 // The concurrent engine samples `reply` for every request: the token that
 // ends each prompt's prefill, then one token per decode step.
-class ScriptedReplyEngine final : public SeqEngine {
+class ScriptedReplyEngine final : public BatchEngine {
 public:
     int32_t eos = -1;
     std::vector<int32_t> reply;
@@ -10308,7 +10332,7 @@ private:
 
 struct ScriptedReplySeqBackend : MockBackend {
     ScriptedReplyEngine engine;
-    SeqEngine * seq_engine() override { return &engine; }
+    BatchEngine * batch_engine() override { return &engine; }
 };
 
 // Under continuous batching too, the thinking tool-call turn comes back on the
@@ -12080,7 +12104,7 @@ TEST_CASE(ServerUnitFixture, test_props_memory_report) {
 }
 
 #if !defined(_WIN32)
-class SchedulerPrefixEngine final : public SeqEngine {
+class SchedulerPrefixEngine final : public BatchEngine {
 public:
     SchedulerPrefixEngine() : slots_(2) {}
 
@@ -12233,7 +12257,7 @@ private:
 
 struct SchedulerPrefixBackend : MockBackend {
     SchedulerPrefixEngine engine;
-    SeqEngine * seq_engine() override { return &engine; }
+    BatchEngine * batch_engine() override { return &engine; }
 };
 
 // Concurrent serving: two requests admitted together both capture, and a
@@ -12625,7 +12649,7 @@ TEST_CASE(ServerUnitFixture,
 // A long prompt shares the time with a decoding request: after each of its
 // chunks the decoder steps alone for as long as the chunk took. Prompt steps
 // here take 40 ms and decode steps 2 ms.
-class TimeShareEngine final : public SeqEngine {
+class TimeShareEngine final : public BatchEngine {
 public:
     explicit TimeShareEngine(int long_prompt_tokens = 0)
         : long_prompt_tokens_(long_prompt_tokens) {}
@@ -12702,7 +12726,7 @@ private:
 struct TimeShareBackend : MockBackend {
     explicit TimeShareBackend(int long_prompt_tokens = 0) : engine(long_prompt_tokens) {}
     TimeShareEngine engine;
-    SeqEngine * seq_engine() override { return &engine; }
+    BatchEngine * batch_engine() override { return &engine; }
 };
 
 // A chat that decodes, then prompts (128 tokens each: 8 chunks) beside it.
@@ -12917,7 +12941,7 @@ TEST_CASE(ServerUnitFixture, test_scheduler_runs_a_short_prompt_before_a_long_on
 
 // An engine that thinks in a loop of 10, 11, 12 and answers (EOS) once the
 // close marker is fed back. It bursts four tokens when allowed.
-class LoopingThinkerEngine final : public SeqEngine {
+class LoopingThinkerEngine final : public BatchEngine {
 public:
     int slot_count() const override { return 1; }
     int max_context() const override { return 4096; }
@@ -12966,7 +12990,7 @@ private:
 
 struct LoopingThinkerBackend : MockBackend {
     LoopingThinkerEngine engine;
-    SeqEngine * seq_engine() override { return &engine; }
+    BatchEngine * batch_engine() override { return &engine; }
 };
 
 // Runs one greedy thinking request whose thinking loops through the
@@ -13127,7 +13151,7 @@ TEST_CASE(ServerUnitFixture, test_scheduler_short_prompts_do_not_stall_a_long_on
 
 // Every decode step verifies a drafted chain of 8 positions; the first step
 // accepts 4 of them, the second 2.
-class SpecRoundEngine final : public SeqEngine {
+class SpecRoundEngine final : public BatchEngine {
 public:
     int slot_count() const override { return 1; }
     int max_context() const override { return 4096; }
@@ -13166,7 +13190,7 @@ public:
 
 struct SpecRoundBackend : MockBackend {
     SpecRoundEngine engine;
-    SeqEngine * seq_engine() override { return &engine; }
+    BatchEngine * batch_engine() override { return &engine; }
 };
 
 // A request the parallel scheduler decoded with drafted rounds reports, in
@@ -16471,7 +16495,7 @@ namespace {
 // slots (as Qwen's paged checkpoints do): a capture replaces the slot's
 // payload and leaves the old one displaced; restoring checkpoint 64 reads
 // the disk staging slot.
-class DiskCheckpointEngine final : public SeqEngine {
+class DiskCheckpointEngine final : public BatchEngine {
 public:
     explicit DiskCheckpointEngine(DiskPayloadBackend & backend)
         : backend_(backend), slots_(2) {}
@@ -16487,6 +16511,10 @@ public:
     StepPlanLimits step_plan_limits(int) const override {
         return {2, 64, 128, 64};
     }
+    KvPoolTokens kv_pool_tokens() const override { return {pool_tokens, pool_tokens}; }
+    std::atomic<bool> busy{false};   // admissions find no KV room
+    std::atomic<int> pool_tokens{0};
+    std::atomic<int> busy_restores{0};  // restoring admissions turned away
     AdmitResult admit(uint64_t id, const std::vector<int32_t> & prompt,
                       const SamplerCfg & sampler) override {
         return admit_with_prefix(id, prompt, sampler, PrefixStorePlan{});
@@ -16499,7 +16527,8 @@ public:
         for (int i = 0; i < (int)slots_.size(); ++i) {
             if (!slots_[(size_t)i].active) { chosen = i; break; }
         }
-        if (prompt.empty() || chosen < 0) {
+        if (prompt.empty() || chosen < 0 || busy) {
+            if (busy && plan.restore.valid()) ++busy_restores;
             result.status = AdmitResult::Status::busy;
             return result;
         }
@@ -16573,7 +16602,7 @@ private:
 
 struct DiskCheckpointBackend : DiskPayloadBackend {
     DiskCheckpointEngine engine{*this};
-    SeqEngine * seq_engine() override { return &engine; }
+    BatchEngine * batch_engine() override { return &engine; }
 };
 
 }  // namespace
@@ -16655,6 +16684,105 @@ TEST_CASE(ServerUnitFixture, test_disk_session_concurrent_eviction_and_restore) 
     SchedulerTestHarness::flush_sessions(server);
     TEST_ASSERT(disk.stats().pending_files == 0);
     TEST_ASSERT(disk.longest_prefix({1, 300, 3, 301, 4, 9}).len == 3);
+    rm_rf(dir);
+    unlink(path.c_str());
+}
+
+// A request whose disk read finishes while another one waits for KV room
+// must not take the waiting one's place: both are answered once room frees.
+TEST_CASE(ServerUnitFixture, test_disk_read_ready_while_deferred_keeps_the_deferred_job) {
+    const std::string path = write_deepseek_marker_tokenizer_fixture();
+    Tokenizer tokenizer;
+    TEST_ASSERT(tokenizer.load_from_gguf(path.c_str()));
+    const std::string dir = test_tmp_path("luce_test_session_deferred_disk").string();
+    rm_rf(dir);
+
+    bool seeded = true, turned_away = false, served = false;
+    std::vector<std::string> wires;
+    {
+        auto backend_owner = std::make_unique<DiskCheckpointBackend>();
+        DiskCheckpointBackend & backend = *backend_owner;
+        LuceEngine engine(std::move(backend_owner));
+        ServerConfig config = disk_session_config(dir);
+        config.arch = "qwen35";
+        config.max_ctx = 64;
+        config.prefix_cache_cap = 2;  // a third conversation evicts the first to disk
+        config.concurrent_prefix_cache_max_bytes = 4096;
+        config.concurrent_prefix_cache = true;
+        config.admission_coalesce_ms = 0;
+        HttpServer server(engine, tokenizer, config);
+        DiskPrefixCache & disk = SchedulerTestHarness::disk_cache(server);
+        TEST_ASSERT(!disk.disabled());
+
+        std::vector<std::unique_ptr<ServerJob>> jobs;
+        std::vector<int> clients;
+        const auto make_job = [&](std::vector<int32_t> prompt, const char * id) {
+            int sockets[2] = {-1, -1};
+            TEST_ASSERT(socketpair(AF_UNIX, SOCK_STREAM, 0, sockets) == 0);
+            clients.push_back(sockets[1]);
+            auto job = std::make_unique<ServerJob>();
+            job->fd = sockets[0];
+            job->req.format = ApiFormat::OPENAI_CHAT;
+            job->req.prompt_tokens = std::move(prompt);
+            job->req.max_output = 1;
+            job->req.stream = false;
+            job->req.model = "scheduler-test";
+            job->req.response_id = id;
+            jobs.push_back(std::move(job));
+            return jobs.back().get();
+        };
+        const auto wait_done = [](ServerJob * job) {
+            std::unique_lock<std::mutex> lock(job->mu);
+            return job->cv.wait_for(lock, std::chrono::seconds(5), [&] { return job->done; });
+        };
+        std::thread scheduler([&] { SchedulerTestHarness::run(server, backend.engine); });
+        for (const auto & [prompt, id] : std::vector<std::pair<std::vector<int32_t>, const char *>>{
+                 {{1, 100, 3, 101, 4}, "a"}, {{1, 200, 3, 201, 4}, "b"}, {{1, 300, 3, 301, 4}, "c"}}) {
+            ServerJob * job = make_job(prompt, id);
+            SchedulerTestHarness::enqueue(server, job);
+            seeded = wait_done(job) && seeded;
+        }
+        disk.drain();
+
+        backend.engine.busy = true;
+        backend.engine.pool_tokens = 64;
+        // A long prompt is deferred; a short one backfills behind it, finds its
+        // prefix on disk and waits for the read.
+        std::vector<int32_t> long_prompt = {1, 700, 3};
+        long_prompt.insert(long_prompt.end(), 30, 701);
+        long_prompt.push_back(4);
+        ServerJob * deferred = make_job(long_prompt, "deferred");
+        SchedulerTestHarness::enqueue(server, deferred);
+        std::this_thread::sleep_for(std::chrono::milliseconds(50));
+        ServerJob * from_disk = make_job({1, 100, 3, 101, 4, 9, 2, 3, 102, 4}, "from-disk");
+        SchedulerTestHarness::enqueue(server, from_disk);
+        // Its read is done and its admission came back busy, with KV still full.
+        const auto read_by = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+        while (backend.engine.busy_restores == 0 && std::chrono::steady_clock::now() < read_by) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        }
+        turned_away = backend.engine.busy_restores > 0;
+        backend.engine.busy = false;
+        served = wait_done(from_disk) && wait_done(deferred);
+        SchedulerTestHarness::stop(server);
+        scheduler.join();
+        for (size_t i = 3; i < clients.size(); ++i) {
+            std::string wire;
+            char buf[4096];
+            for (ssize_t n; (n = ::recv(clients[i], buf, sizeof(buf), MSG_DONTWAIT)) > 0;) {
+                wire.append(buf, (size_t) n);
+            }
+            wires.push_back(std::move(wire));
+        }
+        for (const auto & job : jobs) close(job->fd);
+        for (const int fd : clients) close(fd);
+    }
+
+    TEST_ASSERT(seeded && turned_away && served);
+    for (const std::string & wire : wires) {
+        TEST_ASSERT_MSG(wire.rfind("HTTP/1.1 200 ", 0) == 0 &&
+                            wire.find("HTTP/1.1 ", 1) == std::string::npos, wire);
+    }
     rm_rf(dir);
     unlink(path.c_str());
 }
@@ -17702,7 +17830,7 @@ struct AllowanceBackend : MockBackend {
 struct AllowancePrefixBackend : MockBackend {
     size_t allowance = 0;
     SchedulerPrefixEngine engine;
-    SeqEngine * seq_engine() override { return &engine; }
+    BatchEngine * batch_engine() override { return &engine; }
     size_t snapshot_allowance_bytes() const override { return allowance; }
 };
 
@@ -18294,6 +18422,45 @@ TEST_CASE(ServerUnitFixture, test_usage_timings_zero_decode_no_div_by_zero) {
     // No NaN / Inf serialization leak.
     TEST_ASSERT(finish_str.find("inf") == std::string::npos);
     TEST_ASSERT(finish_str.find("nan") == std::string::npos);
+}
+
+// A request that waited for admission: the wait is queue_s, the prefill starts at the successful admit.
+// Before: prefill_s ran from the first attempt (265 s reported for a real 131 s prefill that waited 134 s).
+TEST_CASE(ServerUnitFixture, test_admit_timing_prefill_excludes_the_deferred_wait) {
+    using clk = std::chrono::steady_clock;
+    const clk::time_point t0{}, admitted = t0 + std::chrono::seconds(134), end = admitted + std::chrono::seconds(131);
+    const auto t = luce::common::admit_timing(t0, admitted, end);
+    TEST_ASSERT(t.queue_s == 134.0);
+    TEST_ASSERT(t.prefill_s == 131.0);
+    // admitted at the first attempt: no queue, prefill is the whole
+    const auto n = luce::common::admit_timing(t0, t0, t0 + std::chrono::seconds(7));
+    TEST_ASSERT(n.queue_s == 0.0 && n.prefill_s == 7.0);
+}
+
+// The wait a request reports starts when it arrives. With every slot decoding the scheduler does not dequeue, and a request
+// that then waited 30 s in the queue reported queue_ms 0: the clock used to start at the scheduler's first look at the job.
+TEST_CASE(ServerUnitFixture, test_enqueue_stamps_the_request_arrival) {
+    const std::string path = write_deepseek_marker_tokenizer_fixture();
+    Tokenizer tokenizer;
+    TEST_ASSERT(tokenizer.load_from_gguf(path.c_str()));
+    LuceEngine engine(std::make_unique<ShortInlineSnapshotBackend>());
+    ServerJob job;   // outlives the server, whose queue holds it
+    ServerConfig config;
+    HttpServer server(engine, tokenizer, config);
+    const auto before = std::chrono::steady_clock::now();
+    SchedulerTestHarness::enqueue(server, &job);
+    TEST_ASSERT(job.arrived_at >= before);
+    TEST_ASSERT(job.arrived_at <= std::chrono::steady_clock::now());
+}
+
+TEST_CASE(ServerUnitFixture, test_usage_timings_carry_queue_ms_apart_from_prefill_ms) {
+    GenTimings t;
+    t.prefill_s = 131.0;
+    t.queue_s = 134.25;
+    json j = build_timings_json(t, /*completion_tokens=*/1);
+    TEST_ASSERT(j["prefill_ms"].get<double>() == 131000.0);
+    TEST_ASSERT(j.contains("queue_ms") && j["queue_ms"].get<double>() == 134250.0);
+    TEST_ASSERT(build_timings_json(GenTimings{}, 0)["queue_ms"].get<double>() == 0.0);
 }
 
 TEST_CASE(ServerUnitFixture, test_usage_timings_reports_prefix_cache_work) {
@@ -19745,7 +19912,7 @@ TEST_CASE(ServerUnitFixture, test_emitter_suppresses_malformed_multiline_tool_bu
 
 TEST_CASE(ServerUnitFixture,
           test_concurrent_scheduler_burst_stops_at_eos) {
-    SeqEngine::DecodeOutput burst;
+    BatchEngine::DecodeOutput burst;
     burst.slot = 0;
     burst.committed_tokens = {101, 2, 103};
     burst.token = 104;
@@ -22228,7 +22395,7 @@ TEST_CASE(ServerUnitFixture, test_unified_distinct_tokenizers_keep_lines_whole) 
 
 // PFlash on the concurrent scheduler. The engine counts the steps that ran
 // while the drafter scored.
-class PflashStageEngine final : public SeqEngine {
+class PflashStageEngine final : public BatchEngine {
 public:
     explicit PflashStageEngine(const std::atomic<bool> & scoring) : scoring_(scoring) {}
     int slot_count() const override { return 2; }
@@ -22290,7 +22457,7 @@ private:
 struct PflashStageBackend : MockPflashBudgetBackend {
     std::atomic<bool> scoring{false};
     PflashStageEngine engine{scoring};
-    SeqEngine * seq_engine() override { return &engine; }
+    BatchEngine * batch_engine() override { return &engine; }
     CompressResult compress(const CompressRequest & request) override {
         scoring = true;
         std::this_thread::sleep_for(std::chrono::milliseconds(50));
@@ -22507,6 +22674,151 @@ TEST_CASE(ServerUnitFixture, test_dropped_note_names_declared_tools) {
     TEST_ASSERT(!bare_note.empty());
     TEST_ASSERT(bare_note.find("The tools you can call here are") == std::string::npos);
 }
+
+#if !defined(_WIN32)  // socketpair(), poll(), MSG_DONTWAIT
+// ─── HTTP edge bounds: status-event fan-out ─────────────────────────────
+
+namespace {
+struct SseRig {
+    std::string tok_path = write_deepseek_marker_tokenizer_fixture();
+    Tokenizer tokenizer;
+    std::unique_ptr<LuceEngine> engine;
+    std::unique_ptr<HttpServer> server;
+    SseRig() {
+        TEST_ASSERT(tokenizer.load_from_gguf(tok_path.c_str()));
+        engine = std::make_unique<LuceEngine>(std::make_unique<MockBackend>());
+        ServerConfig config;
+        config.arch = "qwen35";
+        config.max_ctx = 4096;
+        config.prefix_cache_cap = 0;
+        server = std::make_unique<HttpServer>(*engine, tokenizer, config);
+    }
+    ~SseRig() { server.reset(); unlink(tok_path.c_str()); }
+};
+}
+
+TEST_CASE(ServerUnitFixture, test_a_stuck_status_subscriber_does_not_block_a_broadcast_to_another) {
+    SseRig rig;
+    int stuck[2], live[2];
+    TEST_ASSERT(socketpair(AF_UNIX, SOCK_STREAM, 0, stuck) == 0);
+    TEST_ASSERT(socketpair(AF_UNIX, SOCK_STREAM, 0, live) == 0);
+    // Fill the stuck subscriber's send buffer: its peer (stuck[1]) never reads.
+    const std::string chunk(4096, 'x');
+    while (send(stuck[0], chunk.data(), chunk.size(), MSG_DONTWAIT | MSG_NOSIGNAL) > 0) {}
+    HttpServerTestAccess::add_sse_subscriber(*rig.server, stuck[0]);   // first in the list
+    HttpServerTestAccess::add_sse_subscriber(*rig.server, live[0]);
+
+    const auto t0 = std::chrono::steady_clock::now();
+    std::thread broadcaster([&] { HttpServerTestAccess::broadcast_token(*rig.server, "hello"); });
+    pollfd pfd{live[1], POLLIN, 0};
+    const int ready = poll(&pfd, 1, 400);
+    const auto reached = std::chrono::steady_clock::now() - t0;
+    broadcaster.join();
+    const auto returned = std::chrono::steady_clock::now() - t0;
+    TEST_ASSERT(ready == 1);                                                   // the live subscriber got it within 400 ms
+    TEST_ASSERT(reached < std::chrono::milliseconds(400));
+    TEST_ASSERT(returned < std::chrono::milliseconds(400));                    // and the caller was not stalled
+    TEST_ASSERT(HttpServerTestAccess::sse_subscribers(*rig.server) == 1);      // the stuck one was dropped
+    close(stuck[1]);
+    close(live[1]);
+}
+
+TEST_CASE(ServerUnitFixture, test_status_subscriber_handshake_during_shutdown_closes_fd_without_registering) {
+    SseRig rig;
+    int sp[2];
+    TEST_ASSERT(socketpair(AF_UNIX, SOCK_STREAM, 0, sp) == 0);
+    // Fill the server-to-client send buffer so send_all() blocks between the
+    // sse_pending_ reservation and the registration step.
+    const std::string fill(4096, 'x');
+    while (send(sp[0], fill.data(), fill.size(), MSG_DONTWAIT | MSG_NOSIGNAL) > 0) {}
+    const char req[] = "GET /status/events HTTP/1.1\r\nHost: localhost\r\n\r\n";
+    TEST_ASSERT(send(sp[1], req, sizeof(req) - 1, MSG_NOSIGNAL) == (ssize_t)(sizeof(req) - 1));
+
+    std::thread handler([&] { HttpServerTestAccess::handle_client(*rig.server, sp[0]); });
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+    while (HttpServerTestAccess::sse_pending(*rig.server) == 0 &&
+           std::chrono::steady_clock::now() < deadline) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    }
+    TEST_ASSERT(HttpServerTestAccess::sse_pending(*rig.server) == 1);
+
+    // shutdown() runs while the handshake is in flight.
+    rig.server->shutdown();
+
+    // Drain the client side so send_all() completes and the handler reaches registration.
+    char buf[4096];
+    ssize_t n = 1;
+    while (n > 0) {
+        n = recv(sp[1], buf, sizeof(buf), 0);
+    }
+    handler.join();
+    TEST_ASSERT(n == 0);  // server closed sp[0] instead of leaking it
+    TEST_ASSERT(HttpServerTestAccess::sse_pending(*rig.server) == 0);
+    TEST_ASSERT(HttpServerTestAccess::sse_subscribers(*rig.server) == 0);
+    close(sp[1]);
+}
+
+TEST_CASE(ServerUnitFixture, test_classic_worker_reports_queue_ms_from_arrived_at) {
+    struct OkBackend : MockBackend {
+        GenerateResult generate_impl(const GenerateRequest &, const DaemonIO & io) override {
+            GenerateResult res;
+            res.tokens = {2};
+            res.prefill_s = 0.01;
+            res.decode_s = 0.02;
+            io.emit(2);
+            res.succeed();
+            return res;
+        }
+    };
+    const std::string tok_path = write_deepseek_marker_tokenizer_fixture();
+    Tokenizer tokenizer;
+    TEST_ASSERT(tokenizer.load_from_gguf(tok_path.c_str()));
+    LuceEngine engine(std::make_unique<OkBackend>());
+    ServerConfig config;
+    config.arch = "qwen35";
+    config.max_ctx = 4096;
+    config.prefix_cache_cap = 0;
+    HttpServer server(engine, tokenizer, config);
+    auto run_case = [&](std::chrono::steady_clock::time_point arrived) -> double {
+        int sp[2];
+        TEST_ASSERT(socketpair(AF_UNIX, SOCK_STREAM, 0, sp) == 0);
+        ServerJob job;
+        job.fd = sp[0];
+        job.arrived_at = arrived;
+        job.req.stream = false;
+        job.req.format = ApiFormat::OPENAI_CHAT;
+        job.req.response_id = "chatcmpl-queue-test";
+        job.req.model = "test-model";
+        job.req.prompt_tokens = {1, 2};
+        job.req.max_output = 4;
+        HttpServerTestAccess::process_job(server, &job);
+        shutdown(sp[0], SHUT_WR);
+        close(sp[0]);
+        std::string raw;
+        char buf[4096];
+        for (;;) {
+            const ssize_t n = recv(sp[1], buf, sizeof(buf), 0);
+            if (n <= 0) break;
+            raw.append(buf, (size_t) n);
+        }
+        close(sp[1]);
+        const size_t body_pos = raw.find("\r\n\r\n");
+        TEST_ASSERT(body_pos != std::string::npos);
+        const json body = json::parse(raw.substr(body_pos + 4));
+        TEST_ASSERT(body.contains("usage") && body["usage"].contains("timings"));
+        TEST_ASSERT(body["usage"]["timings"].contains("queue_ms"));
+        return body["usage"]["timings"]["queue_ms"].get<double>();
+    };
+
+    const double queued_ms = run_case(
+        std::chrono::steady_clock::now() - std::chrono::milliseconds(250));
+    TEST_ASSERT(queued_ms >= 200.0);
+
+    const double unqueued_ms = run_case(std::chrono::steady_clock::time_point{});
+    TEST_ASSERT(unqueued_ms == 0.0);
+    unlink(tok_path.c_str());
+}
+#endif
 
 TEST_CASE(ServerUnitFixture, test_inkling2_chat_boundaries_and_pflash_unified_session) {
     const std::vector<std::string> inkling_controls = {
@@ -24191,3 +24503,923 @@ TEST_CASE(ServerUnitFixture, test_responses_sdk_and_finish_details_edge_cases) {
         TEST_ASSERT(fd["total_tokens"] == 5);
     }
 }
+
+#if !defined(_WIN32)  // socketpair(), close(), unlink()
+// Prefix-leader disconnect handoff: when a prefilling slot disconnects while
+// another request is waiting on its in-flight shared-prefix capture, the
+// scheduler finishes the capture as an orphaned leader so the waiter restores
+// the newly committed checkpoint instead of restarting prefill from scratch.
+TEST_CASE(ServerUnitFixture, test_prefix_leader_disconnect_handoff_serves_waiter) {
+    const std::string path = write_deepseek_marker_tokenizer_fixture();
+    Tokenizer tokenizer;
+    TEST_ASSERT(tokenizer.load_from_gguf(path.c_str()));
+
+    struct MultiStepPrefixEngine final : BatchEngine {
+        DiskPayloadBackend & backend;
+        std::mutex mu;
+        std::condition_variable cv;
+        bool hold_first_chunk = true;
+        int prefill_steps = 0;
+        std::vector<PrefixStoreRef> restores;
+        struct Slot {
+            bool active = false;
+            int chunks_done = 0;
+            PrefixCaptureTicket capture;
+        };
+        std::vector<Slot> slots{2};
+
+        explicit MultiStepPrefixEngine(DiskPayloadBackend & b) : backend(b) {}
+        int slot_count() const override { return 2; }
+        int max_context() const override { return 64; }
+        bool supports_prefix_store() const override { return true; }
+        bool prefix_store_in_backend_snapshots() const override { return true; }
+        size_t estimate_prefix_store_bytes(int) const override { return 256; }
+        bool token_is_eos(int32_t token) const override { return token == 2; }
+        StepPlanLimits step_plan_limits(int) const override { return {2, 2, 4, 2}; }
+        AdmitResult admit(uint64_t id, const std::vector<int32_t> & p, const SamplerCfg & s) override {
+            return admit_with_prefix(id, p, s, {});
+        }
+        AdmitResult admit_with_prefix(uint64_t, const std::vector<int32_t> & prompt,
+                                      const SamplerCfg &, const PrefixStorePlan & plan) override {
+            std::lock_guard<std::mutex> lk(mu);
+            AdmitResult r;
+            int chosen = -1;
+            for (int i = 0; i < 2; ++i) if (!slots[(size_t)i].active) { chosen = i; break; }
+            if (prompt.empty() || chosen < 0) { r.status = AdmitResult::Status::busy; return r; }
+            slots[(size_t)chosen] = Slot{true, 0, {}};
+            r.status = AdmitResult::Status::admitted;
+            r.slot = chosen;
+            if (plan.restore.valid()) {
+                r.prefix_store.restore_attempted = true;
+                const int idx = (int)plan.restore.id - 1;
+                if (backend.snapshot_cur_pos(idx) == plan.restore.tokens) {
+                    r.prefix_store.restored = plan.restore;
+                    restores.push_back(plan.restore);
+                } else {
+                    r.prefix_store.invalidated = plan.restore;
+                }
+            }
+            if (!r.prefix_store.invalidated.valid() && plan.capture.valid()) {
+                slots[(size_t)chosen].capture = plan.capture;
+                r.prefix_store.capture = plan.capture;
+            }
+            cv.notify_all();
+            return r;
+        }
+        StepResult step(const StepPlan & plan) override {
+            std::unique_lock<std::mutex> lk(mu);
+            StepResult res;
+            for (const StepInput & in : plan.decode) res.decode.push_back({in.slot, 2, false, {}});
+            for (const PrefillSlice & sl : plan.prefills) {
+                Slot & s = slots[(size_t)sl.slot];
+                ++s.chunks_done;
+                ++prefill_steps;
+                PrefillOutput out;
+                out.slot = sl.slot;
+                if (hold_first_chunk && s.chunks_done == 1 && s.capture.valid()) {
+                    out.status = PrefillOutput::Status::advanced;
+                    cv.notify_all();
+                    cv.wait_for(lk, std::chrono::seconds(5), [&] { return !hold_first_chunk; });
+                } else {
+                    out.status = PrefillOutput::Status::completed;
+                    out.token = 2;
+                    if (s.capture.valid()) {
+                        const int idx = (int)s.capture.checkpoint.id - 1;
+                        backend.slots[idx] = DiskPayloadBackend::make(s.capture.checkpoint.tokens);
+                        out.prefix_store.status = PrefixStoreEvent::Status::saved;
+                        out.prefix_store.ticket = s.capture;
+                        out.prefix_store.bytes = 256;
+                        s.capture = {};
+                    }
+                }
+                res.prefills.push_back(std::move(out));
+            }
+            cv.notify_all();
+            return res;
+        }
+        void retire(int slot) override {
+            std::lock_guard<std::mutex> lk(mu);
+            slots[(size_t)slot] = Slot{};
+            cv.notify_all();
+        }
+        void discard_prefix_store(PrefixStoreRef cp) override { backend.drop((int)cp.id - 1); }
+    };
+    struct HandoffBackend : DiskPayloadBackend {
+        MultiStepPrefixEngine engine{*this};
+        BatchEngine * batch_engine() override { return &engine; }
+    };
+
+    auto backend_owner = std::make_unique<HandoffBackend>();
+    HandoffBackend & backend = *backend_owner;
+    LuceEngine engine(std::move(backend_owner));
+    ServerConfig config;
+    config.arch = "qwen35";
+    config.max_ctx = 64;
+    config.prefix_cache_cap = 4;
+    config.concurrent_prefix_cache = true;
+    config.concurrent_prefix_cache_max_bytes = 4096;
+    config.admission_coalesce_ms = 0;
+    config.shared_prefix_wait_min_tokens = 2;
+    HttpServer server(engine, tokenizer, config);
+
+    auto make_job = [&](std::vector<int32_t> prompt, const char * id, int (&fds)[2]) {
+        TEST_ASSERT(socketpair(AF_UNIX, SOCK_STREAM, 0, fds) == 0);
+        auto job = std::make_unique<ServerJob>();
+        job->fd = fds[0];
+        job->req.format = ApiFormat::OPENAI_CHAT;
+        job->req.prompt_tokens = std::move(prompt);
+        job->req.max_output = 1;
+        job->req.stream = false;
+        job->req.model = "scheduler-test";
+        job->req.response_id = id;
+        return job;
+    };
+    int lf[2]{-1, -1}, wf[2]{-1, -1};
+    auto leader = make_job({1, 100, 3, 201, 4}, "leader", lf);
+    auto waiter = make_job({1, 100, 3, 301, 4}, "waiter", wf);
+
+    std::thread sched([&] { SchedulerTestHarness::run(server, backend.engine); });
+    SchedulerTestHarness::enqueue(server, leader.get());
+    {
+        std::unique_lock<std::mutex> lk(backend.engine.mu);
+        TEST_ASSERT(backend.engine.cv.wait_for(lk, std::chrono::seconds(5),
+            [&] { return backend.engine.prefill_steps >= 1; }));
+    }
+    SchedulerTestHarness::enqueue(server, waiter.get());
+    {
+        std::lock_guard<std::mutex> lk(backend.engine.mu);
+        backend.engine.hold_first_chunk = false;
+    }
+    leader->client_disconnected.store(true, std::memory_order_release);
+    backend.engine.cv.notify_all();
+
+    {
+        std::unique_lock<std::mutex> lk(leader->mu);
+        TEST_ASSERT(leader->cv.wait_for(lk, std::chrono::seconds(5), [&] { return leader->done; }));
+    }
+    {
+        std::unique_lock<std::mutex> lk(waiter->mu);
+        TEST_ASSERT(waiter->cv.wait_for(lk, std::chrono::seconds(5), [&] { return waiter->done; }));
+    }
+    SchedulerTestHarness::stop(server);
+    sched.join();
+    for (int fd : {lf[0], lf[1], wf[0], wf[1]}) close(fd);
+    unlink(path.c_str());
+
+    TEST_ASSERT(backend.engine.restores.size() == 1);
+    TEST_ASSERT(backend.engine.restores[0].tokens == 3);
+}
+#endif  // !defined(_WIN32)
+
+// The prefix-aware queue's score: the longest resident entry that is a strict
+// prefix of the prompt; a state-only entry without its KV does not count.
+TEST_CASE(ServerUnitFixture, test_fast_cached_prefix_len_scores_restorable_strict_prefix) {
+    const std::string path = write_deepseek_marker_tokenizer_fixture();
+    Tokenizer tokenizer;
+    TEST_ASSERT(tokenizer.load_from_gguf(path.c_str()));
+
+    PrefixCache cache(4, tokenizer);
+    std::vector<int32_t> warm_prefix(600, 10);
+    warm_prefix.front() = 1;
+    warm_prefix.back() = 3;
+    cache.confirm_inline_snap(0, 600, warm_prefix, /*protect=*/false, 4096);
+
+    std::vector<int32_t> warm_prompt = warm_prefix;
+    warm_prompt.push_back(42);
+    std::vector<int32_t> cold_prompt(605, 99);
+
+    TEST_ASSERT(cache.fast_cached_prefix_len(warm_prompt) == 600);
+    TEST_ASSERT(cache.fast_cached_prefix_len(warm_prefix) == 0);
+    TEST_ASSERT(cache.fast_cached_prefix_len(cold_prompt) == 0);
+
+    cache.mark_state_only(0, 128);
+    TEST_ASSERT(cache.fast_cached_prefix_len(warm_prompt) == 0);
+
+    unlink(path.c_str());
+}
+
+// A queued job whose cached prefix beats the head's by min_gain tokens goes
+// first, the head is passed over at most max_skips times, and taking the tail
+// keeps the queue linked.
+TEST_CASE(ServerUnitFixture, test_prefix_aware_dequeue_promotes_warm_job_with_bounded_skips) {
+    const std::string path = write_deepseek_marker_tokenizer_fixture();
+    Tokenizer tokenizer;
+    TEST_ASSERT(tokenizer.load_from_gguf(path.c_str()));
+    LuceEngine engine(std::make_unique<DiskCheckpointBackend>());
+    HttpServer server(engine, tokenizer, ServerConfig{});
+
+    ServerJob head, warm, cold, warmer, late;
+    const std::map<const ServerJob *, int> cached = {
+        {&head, 0}, {&warm, 600}, {&cold, 100}, {&warmer, 1000}, {&late, 700}};
+    const auto score = [&](const ServerJob * job) { return cached.at(job); };
+    const auto next = [&] {
+        return SchedulerTestHarness::try_dequeue_prefix_aware(server, score, 16, 2, 512);
+    };
+    for (ServerJob * job : {&head, &warm, &cold}) SchedulerTestHarness::enqueue(server, job);
+    TEST_ASSERT(next() == &warm);    // 600 >= 0 + 512
+    SchedulerTestHarness::enqueue(server, &warmer);
+    TEST_ASSERT(next() == &warmer);  // the tail
+    SchedulerTestHarness::enqueue(server, &late);
+    TEST_ASSERT(next() == &head);    // skipped twice already
+    TEST_ASSERT(next() == &late);    // 700 >= 100 + 512
+    TEST_ASSERT(next() == &cold);
+    TEST_ASSERT(SchedulerTestHarness::try_dequeue(server) == nullptr);
+    unlink(path.c_str());
+}
+
+#if !defined(_WIN32)
+// A warm-prefix promotion that returns busy must return to its original queue
+// slot and let the FIFO head admit instead of stalling the head behind `deferred`.
+TEST_CASE(ServerUnitFixture, test_busy_prefix_promotion_falls_back_to_fifo_head) {
+    const std::string path = write_deepseek_marker_tokenizer_fixture();
+    Tokenizer tokenizer;
+    TEST_ASSERT(tokenizer.load_from_gguf(path.c_str()));
+
+    struct PromoBusyEngine final : BatchEngine {
+        DiskPayloadBackend & backend;
+        std::mutex mu;
+        std::condition_variable cv;
+        bool hold_slot0 = true;
+        bool capture_saved = false;
+        bool block_decode_step = false;
+        bool inside_decode_step = false;
+        bool warm_tried_busy_before_cold = false;
+        size_t max_admit_len = 2000;
+        std::vector<size_t> admitted_lens;
+        std::array<bool, 2> active{false, false};
+        std::array<PrefixCaptureTicket, 2> captures{};
+
+        explicit PromoBusyEngine(DiskPayloadBackend & b) : backend(b) {}
+        int slot_count() const override { return 2; }
+        int max_context() const override { return 2048; }
+        bool supports_prefix_store() const override { return true; }
+        bool prefix_store_in_backend_snapshots() const override { return true; }
+        size_t estimate_prefix_store_bytes(int) const override { return 256; }
+        KvPoolTokens kv_pool_tokens() const override { return {2048, 700}; }
+        bool token_is_eos(int32_t token) const override { return token == 2; }
+        StepPlanLimits step_plan_limits(int) const override { return {2, 2048, 2048}; }
+        AdmitResult admit(uint64_t, const std::vector<int32_t> & prompt,
+                          const SamplerCfg &) override {
+            return admit_with_prefix(0, prompt, {}, {});
+        }
+        AdmitResult admit_with_prefix(uint64_t, const std::vector<int32_t> & prompt,
+                                      const SamplerCfg &,
+                                      const PrefixStorePlan & plan) override {
+            std::lock_guard<std::mutex> lk(mu);
+            if (prompt.size() > max_admit_len) {
+                if (prompt.size() == 1000 && admitted_lens.size() == 1) {
+                    warm_tried_busy_before_cold = true;
+                }
+                return {AdmitResult::Status::busy, -1, "KV headroom occupied"};
+            }
+            for (int i = 0; i < 2; ++i) {
+                if (active[(size_t)i]) continue;
+                active[(size_t)i] = true;
+                admitted_lens.push_back(prompt.size());
+                AdmitResult r;
+                r.status = AdmitResult::Status::admitted;
+                r.slot = i;
+                if (plan.restore.valid()) {
+                    r.prefix_store.restore_attempted = true;
+                    const int idx = (int)plan.restore.id - 1;
+                    if (backend.snapshot_cur_pos(idx) == plan.restore.tokens) {
+                        r.prefix_store.restored = plan.restore;
+                    } else {
+                        r.prefix_store.invalidated = plan.restore;
+                    }
+                }
+                if (!r.prefix_store.invalidated.valid() && plan.capture.valid()) {
+                    captures[(size_t)i] = plan.capture;
+                    r.prefix_store.capture = plan.capture;
+                }
+                cv.notify_all();
+                return r;
+            }
+            return {AdmitResult::Status::busy, -1, {}};
+        }
+        StepResult step(const StepPlan & plan) override {
+            std::unique_lock<std::mutex> lk(mu);
+            if (!plan.decode.empty() && block_decode_step) {
+                inside_decode_step = true;
+                cv.notify_all();
+                cv.wait(lk, [&] { return !block_decode_step; });
+                inside_decode_step = false;
+            }
+            StepResult res;
+            for (const auto & s : plan.prefills) {
+                PrefillOutput o;
+                o.slot = s.slot;
+                o.status = PrefillOutput::Status::completed;
+                o.token = (s.slot == 0 && hold_slot0) ? 1 : 2;
+                if (captures[(size_t)s.slot].valid()) {
+                    const int idx = (int)captures[(size_t)s.slot].checkpoint.id - 1;
+                    backend.slots[idx] = DiskPayloadBackend::make(
+                        captures[(size_t)s.slot].checkpoint.tokens);
+                    o.prefix_store.status = PrefixStoreEvent::Status::saved;
+                    o.prefix_store.ticket = captures[(size_t)s.slot];
+                    o.prefix_store.bytes = 256;
+                    captures[(size_t)s.slot] = {};
+                    capture_saved = true;
+                    cv.notify_all();
+                }
+                res.prefills.push_back(o);
+            }
+            for (const auto & d : plan.decode) {
+                res.decode.push_back({d.slot, (d.slot == 0 && hold_slot0) ? 1 : 2, false, {}});
+            }
+            lk.unlock();
+            std::this_thread::sleep_for(std::chrono::milliseconds(2));
+            return res;
+        }
+        void retire(int slot) override {
+            std::lock_guard<std::mutex> lk(mu);
+            active[(size_t)slot] = false;
+            captures[(size_t)slot] = {};
+            cv.notify_all();
+        }
+        void discard_prefix_store(PrefixStoreRef cp) override { backend.drop((int)cp.id - 1); }
+    };
+    struct PromoBusyBackend final : DiskPayloadBackend {
+        PromoBusyEngine engine{*this};
+        BatchEngine * batch_engine() override { return &engine; }
+    };
+
+    auto backend_owned = std::make_unique<PromoBusyBackend>();
+    PromoBusyBackend & backend = *backend_owned;
+    LuceEngine engine(std::move(backend_owned));
+    ServerConfig config;
+    config.prefix_cache_cap = 4;
+    config.admission_coalesce_ms = 0;
+    HttpServer server(engine, tokenizer, config);
+    auto make_job = [&](const std::string & id, std::vector<int32_t> prompt) {
+        auto job = std::make_unique<ServerJob>();
+        int fds[2];
+        TEST_ASSERT(socketpair(AF_UNIX, SOCK_STREAM, 0, fds) == 0);
+        job->fd = fds[0];
+        job->req.response_id = id;
+        job->req.model = "m";
+        job->req.stream = false;
+        job->req.prompt_tokens = std::move(prompt);
+        job->req.max_output = 10000;
+        return std::pair{std::move(job), fds[1]};
+    };
+    std::vector<int32_t> shared_prefix(520, 10);
+    shared_prefix.front() = 1;
+    shared_prefix.back() = 3;
+    std::vector<int32_t> seed_prompt = shared_prefix;
+    seed_prompt.push_back(42);
+    std::vector<int32_t> cold_prompt(600, 99);
+    cold_prompt.front() = 1;
+    std::vector<int32_t> warm_prompt = shared_prefix;
+    warm_prompt.resize(1000, 77);
+    auto [seed, seed_peer] = make_job("seed", seed_prompt);
+    auto [cold, cold_peer] = make_job("cold", cold_prompt);
+    auto [warm, warm_peer] = make_job("warm", warm_prompt);
+
+    std::thread sched([&] { SchedulerTestHarness::run(server, backend.engine); });
+    struct SchedGuard {
+        HttpServer & srv;
+        std::thread & t;
+        ~SchedGuard() {
+            SchedulerTestHarness::stop(srv);
+            if (t.joinable()) t.join();
+        }
+    } sched_guard{server, sched};
+
+    // 1. Seed a 520-token prefix in RAM cache while keeping slot 0 decoding,
+    //    then pause inside slot 0's decode step so both cold and warm are in
+    //    the queue before the next admission pass runs.
+    SchedulerTestHarness::enqueue(server, seed.get());
+    {
+        std::unique_lock<std::mutex> lk(backend.engine.mu);
+        TEST_ASSERT(backend.engine.cv.wait_for(lk, std::chrono::seconds(5),
+            [&] { return backend.engine.capture_saved; }));
+        backend.engine.max_admit_len = 700;  // cold_head (600) fits; warm (1000) is busy
+        backend.engine.block_decode_step = true;
+        TEST_ASSERT(backend.engine.cv.wait_for(lk, std::chrono::seconds(5),
+            [&] { return backend.engine.inside_decode_step; }));
+    }
+
+    // 2. Enqueue cold_head (600 > 1000/2, so cannot backfill) then warm (1000).
+    SchedulerTestHarness::enqueue(server, cold.get());
+    SchedulerTestHarness::enqueue(server, warm.get());
+    {
+        std::lock_guard<std::mutex> lk(backend.engine.mu);
+        backend.engine.block_decode_step = false;
+        backend.engine.cv.notify_all();
+    }
+
+    // cold_head MUST finish while slot 0 is still held and warm is busy.
+    {
+        std::unique_lock<std::mutex> lk(cold->mu);
+        TEST_ASSERT(cold->cv.wait_for(lk, std::chrono::seconds(5),
+            [&] { return cold->done; }));
+    }
+    {
+        std::lock_guard<std::mutex> lk(backend.engine.mu);
+        backend.engine.max_admit_len = 2000;
+        backend.engine.hold_slot0 = false;
+    }
+    for (ServerJob * j : {seed.get(), warm.get()}) {
+        std::unique_lock<std::mutex> lk(j->mu);
+        TEST_ASSERT(j->cv.wait_for(lk, std::chrono::seconds(5), [&] { return j->done; }));
+    }
+    SchedulerTestHarness::stop(server);
+    sched.join();
+    for (int fd : {seed->fd, seed_peer, cold->fd, cold_peer, warm->fd, warm_peer}) close(fd);
+    unlink(path.c_str());
+
+    TEST_ASSERT(backend.engine.warm_tried_busy_before_cold);
+    TEST_ASSERT(backend.engine.admitted_lens.size() == 3);
+    TEST_ASSERT(backend.engine.admitted_lens[1] == 600);
+    TEST_ASSERT(backend.engine.admitted_lens[2] == 1000);
+}
+
+// When a clean mixed prefill+decode step fails with multiple prefills, the
+// scheduler narrows mixed prefill concurrency so each slice can succeed alone
+// instead of failing both after 3 sheds.
+TEST_CASE(ServerUnitFixture, test_clean_mixed_step_failure_shrinks_prefill_batch_before_failing) {
+    const std::string path = write_deepseek_marker_tokenizer_fixture();
+    Tokenizer tokenizer;
+    TEST_ASSERT(tokenizer.load_from_gguf(path.c_str()));
+
+    struct NarrowMixedEngine final : BatchEngine {
+        std::mutex mu;
+        std::condition_variable cv;
+        bool hold_decoder = true;
+        bool block_decode_step = false;
+        bool inside_decode_step = false;
+        int decode_steps = 0;
+        int multi_prefill_sheds = 0;
+        std::array<bool, 3> active{false, false, false};
+
+        int slot_count() const override { return 3; }
+        int max_context() const override { return 64; }
+        bool token_is_eos(int32_t token) const override { return token == 2; }
+        StepPlanLimits step_plan_limits(int) const override { return {2, 64, 128}; }
+        AdmitResult admit(uint64_t, const std::vector<int32_t> &, const SamplerCfg &) override {
+            std::lock_guard<std::mutex> lk(mu);
+            for (int i = 0; i < 3; ++i) {
+                if (active[(size_t)i]) continue;
+                active[(size_t)i] = true;
+                cv.notify_all();
+                return {AdmitResult::Status::admitted, i, {}};
+            }
+            return {AdmitResult::Status::busy, -1, {}};
+        }
+        StepResult step(const StepPlan & plan) override {
+            std::unique_lock<std::mutex> lk(mu);
+            if (!plan.decode.empty() && block_decode_step) {
+                inside_decode_step = true;
+                cv.notify_all();
+                cv.wait(lk, [&] { return !block_decode_step; });
+                inside_decode_step = false;
+            }
+            StepResult res;
+            if (!plan.decode.empty() && plan.prefills.size() > 1) {
+                ++multi_prefill_sheds;
+                res.error = "two mixed prefills exceed scratch";
+                res.state_clean = true;
+                cv.notify_all();
+                return res;
+            }
+            for (const auto & s : plan.prefills) {
+                res.prefills.push_back({s.slot, PrefillOutput::Status::completed,
+                                        s.slot == 0 ? 1 : 2, {}});
+            }
+            for (const auto & d : plan.decode) {
+                if (d.slot == 0) ++decode_steps;
+                res.decode.push_back({d.slot, (d.slot == 0 && hold_decoder) ? 1 : 2, false, {}});
+            }
+            cv.notify_all();
+            lk.unlock();
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+            return res;
+        }
+        void retire(int slot) override {
+            std::lock_guard<std::mutex> lk(mu);
+            active[(size_t)slot] = false;
+            cv.notify_all();
+        }
+    };
+    struct NarrowMixedBackend final : DiskPayloadBackend {
+        NarrowMixedEngine engine;
+        BatchEngine * batch_engine() override { return &engine; }
+    };
+
+    auto backend_owned = std::make_unique<NarrowMixedBackend>();
+    NarrowMixedBackend & backend = *backend_owned;
+    LuceEngine engine(std::move(backend_owned));
+    ServerConfig config;
+    config.prefix_cache_cap = 0;
+    config.admission_coalesce_ms = 0;
+    HttpServer server(engine, tokenizer, config);
+    auto make_job = [&](const std::string & id) {
+        auto job = std::make_unique<ServerJob>();
+        int fds[2];
+        TEST_ASSERT(socketpair(AF_UNIX, SOCK_STREAM, 0, fds) == 0);
+        job->fd = fds[0];
+        job->req.response_id = id;
+        job->req.model = "m";
+        job->req.stream = false;
+        job->req.prompt_tokens = {1, 3, 4};
+        job->req.max_output = 1000;
+        return std::pair{std::move(job), fds[1]};
+    };
+    auto [dec, dec_peer] = make_job("dec");
+    auto [p1, p1_peer] = make_job("p1");
+    auto [p2, p2_peer] = make_job("p2");
+
+    std::thread sched([&] { SchedulerTestHarness::run(server, backend.engine); });
+    struct SchedGuard {
+        HttpServer & srv;
+        std::thread & t;
+        ~SchedGuard() {
+            SchedulerTestHarness::stop(srv);
+            if (t.joinable()) t.join();
+        }
+    } sched_guard{server, sched};
+
+    auto read_all = [](int fd) {
+        std::string out;
+        char buf[512];
+        for (;;) {
+            ssize_t n = recv(fd, buf, sizeof(buf), 0);
+            if (n <= 0) break;
+            out.append(buf, (size_t)n);
+        }
+        return out;
+    };
+
+    SchedulerTestHarness::enqueue(server, dec.get());
+    {
+        std::unique_lock<std::mutex> lk(backend.engine.mu);
+        TEST_ASSERT(backend.engine.cv.wait_for(lk, std::chrono::seconds(5),
+            [&] { return backend.engine.decode_steps >= 1; }));
+        backend.engine.block_decode_step = true;
+        TEST_ASSERT(backend.engine.cv.wait_for(lk, std::chrono::seconds(5),
+            [&] { return backend.engine.inside_decode_step; }));
+    }
+    SchedulerTestHarness::enqueue(server, p1.get());
+    SchedulerTestHarness::enqueue(server, p2.get());
+    {
+        std::lock_guard<std::mutex> lk(backend.engine.mu);
+        backend.engine.block_decode_step = false;
+        backend.engine.cv.notify_all();
+    }
+    for (ServerJob * j : {p1.get(), p2.get()}) {
+        std::unique_lock<std::mutex> lk(j->mu);
+        TEST_ASSERT(j->cv.wait_for(lk, std::chrono::seconds(5), [&] { return j->done; }));
+    }
+    {
+        std::lock_guard<std::mutex> lk(backend.engine.mu);
+        backend.engine.hold_decoder = false;
+    }
+    {
+        std::unique_lock<std::mutex> lk(dec->mu);
+        TEST_ASSERT(dec->cv.wait_for(lk, std::chrono::seconds(5), [&] { return dec->done; }));
+    }
+    SchedulerTestHarness::stop(server);
+    sched.join();
+    for (int fd : {dec->fd, p1->fd, p2->fd}) close(fd);
+    TEST_ASSERT(read_all(p1_peer).rfind("HTTP/1.1 200 ", 0) == 0);
+    TEST_ASSERT(read_all(p2_peer).rfind("HTTP/1.1 200 ", 0) == 0);
+    TEST_ASSERT(read_all(dec_peer).rfind("HTTP/1.1 200 ", 0) == 0);
+    for (int fd : {dec_peer, p1_peer, p2_peer}) close(fd);
+    unlink(path.c_str());
+    TEST_ASSERT(backend.engine.multi_prefill_sheds >= 1);
+}
+
+// #1104 shared scheduler behavior: leader-SRPT prefill ordering prioritizes a
+// prefix leader with waiting followers first, then shorter remaining prompts
+// ahead of longer ones.
+TEST_CASE(ServerUnitFixture, test_leader_srpt_prefill_order_prioritizes_leader_and_shorter_remaining) {
+    const std::string path = write_deepseek_marker_tokenizer_fixture();
+    Tokenizer tokenizer;
+    TEST_ASSERT(tokenizer.load_from_gguf(path.c_str()));
+
+    struct SrptEngine final : BatchEngine {
+        DiskPayloadBackend & backend;
+        std::mutex mu;
+        std::condition_variable cv;
+        bool hold_leader_first_chunk = true;
+        int prefill_steps = 0;
+        std::vector<int> step_slots;
+        struct Slot {
+            bool active = false;
+            int remaining = 0;
+            PrefixCaptureTicket capture;
+        };
+        std::vector<Slot> slots{4};
+
+        explicit SrptEngine(DiskPayloadBackend & b) : backend(b) {}
+        int slot_count() const override { return 4; }
+        int max_context() const override { return 64; }
+        bool supports_prefix_store() const override { return true; }
+        bool prefix_store_in_backend_snapshots() const override { return true; }
+        size_t estimate_prefix_store_bytes(int) const override { return 256; }
+        bool token_is_eos(int32_t token) const override { return token == 2; }
+        // 1 prefill slice per step of up to 4 tokens so step_slots records exact order.
+        StepPlanLimits step_plan_limits(int) const override { return {1, 4, 4, 4}; }
+        AdmitResult admit(uint64_t id, const std::vector<int32_t> & p, const SamplerCfg & s) override {
+            return admit_with_prefix(id, p, s, {});
+        }
+        AdmitResult admit_with_prefix(uint64_t, const std::vector<int32_t> & prompt,
+                                      const SamplerCfg &, const PrefixStorePlan & plan) override {
+            std::lock_guard<std::mutex> lk(mu);
+            int chosen = -1;
+            for (int i = 0; i < 4; ++i) if (!slots[(size_t)i].active) { chosen = i; break; }
+            if (prompt.empty() || chosen < 0) return {AdmitResult::Status::busy, -1, {}};
+            slots[(size_t)chosen] = Slot{true, (int)prompt.size(), {}};
+            AdmitResult r;
+            r.status = AdmitResult::Status::admitted;
+            r.slot = chosen;
+            if (plan.restore.valid()) {
+                r.prefix_store.restore_attempted = true;
+                const int idx = (int)plan.restore.id - 1;
+                if (backend.snapshot_cur_pos(idx) == plan.restore.tokens) {
+                    r.prefix_store.restored = plan.restore;
+                    slots[(size_t)chosen].remaining = std::max(1, (int)prompt.size() - plan.restore.tokens);
+                } else {
+                    r.prefix_store.invalidated = plan.restore;
+                }
+            }
+            if (!r.prefix_store.invalidated.valid() && plan.capture.valid()) {
+                slots[(size_t)chosen].capture = plan.capture;
+                r.prefix_store.capture = plan.capture;
+            }
+            cv.notify_all();
+            return r;
+        }
+        StepResult step(const StepPlan & plan) override {
+            std::unique_lock<std::mutex> lk(mu);
+            StepResult res;
+            for (const auto & d : plan.decode) res.decode.push_back({d.slot, 2, false, {}});
+            for (const auto & sl : plan.prefills) {
+                Slot & s = slots[(size_t)sl.slot];
+                step_slots.push_back(sl.slot);
+                ++prefill_steps;
+                if (sl.slot == 0 && hold_leader_first_chunk) {
+                    cv.notify_all();
+                    cv.wait_for(lk, std::chrono::seconds(5), [&] { return !hold_leader_first_chunk; });
+                }
+                s.remaining -= std::min(s.remaining, sl.max_tokens);
+                PrefillOutput out;
+                out.slot = sl.slot;
+                if (s.remaining <= 0) {
+                    out.status = PrefillOutput::Status::completed;
+                    out.token = 2;
+                    if (s.capture.valid()) {
+                        const int idx = (int)s.capture.checkpoint.id - 1;
+                        backend.slots[idx] = DiskPayloadBackend::make(s.capture.checkpoint.tokens);
+                        out.prefix_store.status = PrefixStoreEvent::Status::saved;
+                        out.prefix_store.ticket = s.capture;
+                        out.prefix_store.bytes = 256;
+                        s.capture = {};
+                    }
+                } else {
+                    out.status = PrefillOutput::Status::advanced;
+                }
+                res.prefills.push_back(std::move(out));
+            }
+            cv.notify_all();
+            return res;
+        }
+        void retire(int slot) override {
+            std::lock_guard<std::mutex> lk(mu);
+            slots[(size_t)slot] = Slot{};
+            cv.notify_all();
+        }
+        void discard_prefix_store(PrefixStoreRef cp) override { backend.drop((int)cp.id - 1); }
+    };
+    struct SrptBackend final : DiskPayloadBackend {
+        SrptEngine engine{*this};
+        BatchEngine * batch_engine() override { return &engine; }
+    };
+
+    auto backend_owner = std::make_unique<SrptBackend>();
+    SrptBackend & backend = *backend_owner;
+    LuceEngine engine(std::move(backend_owner));
+    ServerConfig config;
+    config.arch = "qwen35";
+    config.max_ctx = 64;
+    config.prefix_cache_cap = 4;
+    config.concurrent_prefix_cache = true;
+    config.concurrent_prefix_cache_max_bytes = 4096;
+    config.admission_coalesce_ms = 0;
+    config.shared_prefix_wait_min_tokens = 2;
+    HttpServer server(engine, tokenizer, config);
+
+    auto make_job = [&](std::vector<int32_t> prompt, const char * id, int (&fds)[2]) {
+        TEST_ASSERT(socketpair(AF_UNIX, SOCK_STREAM, 0, fds) == 0);
+        auto job = std::make_unique<ServerJob>();
+        job->fd = fds[0];
+        job->req.format = ApiFormat::OPENAI_CHAT;
+        job->req.prompt_tokens = std::move(prompt);
+        job->req.max_output = 1;
+        job->req.stream = false;
+        job->req.model = "scheduler-test";
+        job->req.response_id = id;
+        return job;
+    };
+    int f0[2]{-1,-1}, f1[2]{-1,-1}, f2[2]{-1,-1}, f3[2]{-1,-1};
+    // Leader (slot 0, 12 tokens -> rem 8 after chunk 1): captures prefix {1, 100, 3}.
+    std::vector<int32_t> p_leader = {1, 100, 3, 201, 202, 203, 204, 205, 206, 207, 208, 4};
+    // Long cold prompt (slot 1, 12 tokens): arrives BEFORE short cold prompt.
+    std::vector<int32_t> p_long = {1, 500, 501, 502, 503, 504, 505, 506, 507, 508, 509, 4};
+    // Short cold prompt (slot 2, 6 tokens): arrives AFTER p_long, still > 4 so fits_one_step is false.
+    std::vector<int32_t> p_short = {1, 600, 601, 602, 603, 4};
+    // Waiter on leader's prefix (waits in prefix_waiters until leader finishes capture).
+    std::vector<int32_t> p_waiter = {1, 100, 3, 701, 702, 4};
+
+    auto j_leader = make_job(p_leader, "leader", f0);
+    auto j_long   = make_job(p_long, "long", f1);
+    auto j_short  = make_job(p_short, "short", f2);
+    auto j_waiter = make_job(p_waiter, "waiter", f3);
+
+    struct SchedGuard {
+        HttpServer & srv;
+        std::thread & t;
+        ~SchedGuard() {
+            SchedulerTestHarness::stop(srv);
+            if (t.joinable()) t.join();
+        }
+    };
+
+    std::thread sched([&] { SchedulerTestHarness::run(server, backend.engine); });
+    SchedGuard sched_guard{server, sched};
+    SchedulerTestHarness::enqueue(server, j_leader.get());
+    {
+        std::unique_lock<std::mutex> lk(backend.engine.mu);
+        TEST_ASSERT(backend.engine.cv.wait_for(lk, std::chrono::seconds(5),
+            [&] { return backend.engine.prefill_steps >= 1; }));
+    }
+    // Leader (slot 0) is paused inside step() chunk 1. Enqueue long (12),
+    // short (6), and waiter (binds to leader=slot 0) before releasing chunk 1,
+    // so all three enter the cohort together ahead of chunk 2.
+    SchedulerTestHarness::enqueue(server, j_long.get());
+    SchedulerTestHarness::enqueue(server, j_short.get());
+    SchedulerTestHarness::enqueue(server, j_waiter.get());
+    std::this_thread::sleep_for(std::chrono::milliseconds(30));
+    {
+        std::lock_guard<std::mutex> lk(backend.engine.mu);
+        backend.engine.hold_leader_first_chunk = false;
+        backend.engine.cv.notify_all();
+    }
+    for (ServerJob * j : {j_leader.get(), j_long.get(), j_short.get(), j_waiter.get()}) {
+        std::unique_lock<std::mutex> lk(j->mu);
+        TEST_ASSERT(j->cv.wait_for(lk, std::chrono::seconds(5), [&] { return j->done; }));
+    }
+    SchedulerTestHarness::stop(server);
+    sched.join();
+    for (int fd : {f0[0], f0[1], f1[0], f1[1], f2[0], f2[1], f3[0], f3[1]}) close(fd);
+    unlink(path.c_str());
+
+    // Leader (slot 0) must finish its 2nd/3rd chunks before cold prompts despite rem=8 > rem=6,
+    // and then short cold (slot 2, rem=6) must run before long cold (slot 1, rem=12).
+    const auto & s = backend.engine.step_slots;
+    auto first_slot1 = std::find(s.begin(), s.end(), 1);
+    auto first_slot2 = std::find(s.begin(), s.end(), 2);
+    TEST_ASSERT(first_slot2 != s.end() && first_slot1 != s.end());
+    TEST_ASSERT(first_slot2 < first_slot1);
+    // Leader (slot 0) ran its remaining chunks before slot 2 started.
+    TEST_ASSERT(s.size() >= 4 && s[0] == 0 && s[1] == 0 && s[2] == 0);
+}
+
+// #1104 shared scheduler behavior: once an intermediate prefill chunk saves a
+// prefix capture, the scheduler calls KvCache::plan_followup_capture() and
+// BatchEngine::arm_followup_capture() for deeper turn boundaries.
+TEST_CASE(ServerUnitFixture, test_arm_followup_capture_arms_deep_capture_after_first_capture) {
+    const std::string path = write_deepseek_marker_tokenizer_fixture();
+    Tokenizer tokenizer;
+    TEST_ASSERT(tokenizer.load_from_gguf(path.c_str()));
+
+    struct FollowupEngine final : BatchEngine {
+        DiskPayloadBackend & backend;
+        std::mutex mu;
+        std::condition_variable cv;
+        int arm_calls = 0;
+        int armed_restored_tokens = 0;
+        int armed_target_tokens = 0;
+        int saved_events = 0;
+        int prefill_chunks = 0;
+        PrefixCaptureTicket active_capture;
+        bool active = false;
+
+        explicit FollowupEngine(DiskPayloadBackend & b) : backend(b) {}
+        int slot_count() const override { return 2; }
+        int max_context() const override { return 64; }
+        bool supports_prefix_store() const override { return true; }
+        bool prefix_store_in_backend_snapshots() const override { return true; }
+        size_t estimate_prefix_store_bytes(int) const override { return 256; }
+        bool token_is_eos(int32_t token) const override { return token == 2; }
+        StepPlanLimits step_plan_limits(int) const override { return {1, 3, 3, 3}; }
+        AdmitResult admit(uint64_t id, const std::vector<int32_t> & p, const SamplerCfg & s) override {
+            return admit_with_prefix(id, p, s, {});
+        }
+        AdmitResult admit_with_prefix(uint64_t, const std::vector<int32_t> & prompt,
+                                      const SamplerCfg &, const PrefixStorePlan & plan) override {
+            std::lock_guard<std::mutex> lk(mu);
+            if (active || prompt.empty()) return {AdmitResult::Status::busy, -1, {}};
+            active = true;
+            active_capture = plan.capture;
+            AdmitResult r;
+            r.status = AdmitResult::Status::admitted;
+            r.slot = 0;
+            r.prefix_store.capture = plan.capture;
+            return r;
+        }
+        bool arm_followup_capture(int slot, PrefixCaptureTicket ticket, int restored_tokens) override {
+            std::lock_guard<std::mutex> lk(mu);
+            if (slot != 0 || !ticket.valid()) return false;
+            ++arm_calls;
+            armed_restored_tokens = restored_tokens;
+            armed_target_tokens = ticket.checkpoint.tokens;
+            active_capture = ticket;
+            return true;
+        }
+        StepResult step(const StepPlan & plan) override {
+            std::lock_guard<std::mutex> lk(mu);
+            StepResult res;
+            for (const auto & d : plan.decode) res.decode.push_back({d.slot, 2, false, {}});
+            for (const auto & sl : plan.prefills) {
+                ++prefill_chunks;
+                PrefillOutput out;
+                out.slot = sl.slot;
+                // Prompt has 10 tokens; chunks of 3 complete on chunk 4 (tokens 3, 6, 9, 10).
+                out.status = prefill_chunks >= 4
+                    ? PrefillOutput::Status::completed
+                    : PrefillOutput::Status::advanced;
+                if (out.status == PrefillOutput::Status::completed) out.token = 2;
+                if (active_capture.valid() &&
+                    prefill_chunks * 3 >= active_capture.checkpoint.tokens) {
+                    const int idx = (int)active_capture.checkpoint.id - 1;
+                    backend.slots[idx] = DiskPayloadBackend::make(active_capture.checkpoint.tokens);
+                    out.prefix_store.status = PrefixStoreEvent::Status::saved;
+                    out.prefix_store.ticket = active_capture;
+                    out.prefix_store.bytes = 256;
+                    active_capture = {};
+                    ++saved_events;
+                }
+                res.prefills.push_back(std::move(out));
+            }
+            cv.notify_all();
+            return res;
+        }
+        void retire(int) override {
+            std::lock_guard<std::mutex> lk(mu);
+            active = false;
+            active_capture = {};
+        }
+        void discard_prefix_store(PrefixStoreRef cp) override { backend.drop((int)cp.id - 1); }
+    };
+    struct FollowupBackend final : DiskPayloadBackend {
+        FollowupEngine engine{*this};
+        BatchEngine * batch_engine() override { return &engine; }
+    };
+
+    auto backend_owner = std::make_unique<FollowupBackend>();
+    FollowupBackend & backend = *backend_owner;
+    LuceEngine engine(std::move(backend_owner));
+    ServerConfig config;
+    config.arch = "qwen35";
+    config.max_ctx = 64;
+    config.prefix_cache_cap = 4;
+    config.concurrent_prefix_cache = true;
+    config.concurrent_prefix_cache_max_bytes = 4096;
+    config.admission_coalesce_ms = 0;
+    HttpServer server(engine, tokenizer, config);
+
+    int fds[2]{-1, -1};
+    TEST_ASSERT(socketpair(AF_UNIX, SOCK_STREAM, 0, fds) == 0);
+    auto job = std::make_unique<ServerJob>();
+    job->fd = fds[0];
+    job->req.format = ApiFormat::OPENAI_CHAT;
+    // Tools declared -> first capture prefers the head boundary (3), then
+    // plan_followup_capture + arm_followup_capture arms the deeper boundary (10).
+    job->req.tools = json::array({{{"type", "function"}, {"function", {{"name", "ls"}}}}});
+    // Boundaries at {3, 5, 8, 10}: first capture at 3 triggers follow-up capture at 10.
+    job->req.prompt_tokens = {1, 100, 3, 101, 4, 102, 2, 3, 103, 4};
+    job->req.max_output = 1;
+    job->req.stream = false;
+    job->req.model = "scheduler-test";
+    job->req.response_id = "followup";
+
+    std::thread sched([&] { SchedulerTestHarness::run(server, backend.engine); });
+    SchedulerTestHarness::enqueue(server, job.get());
+    {
+        std::unique_lock<std::mutex> lk(job->mu);
+        TEST_ASSERT(job->cv.wait_for(lk, std::chrono::seconds(5), [&] { return job->done; }));
+    }
+    SchedulerTestHarness::stop(server);
+    sched.join();
+    close(fds[0]);
+    close(fds[1]);
+    unlink(path.c_str());
+
+    TEST_ASSERT(backend.engine.arm_calls >= 1);
+    TEST_ASSERT(backend.engine.armed_restored_tokens == 3);
+    TEST_ASSERT(backend.engine.armed_target_tokens > 3);
+    TEST_ASSERT(backend.engine.saved_events >= 2);
+}
+#endif  // !defined(_WIN32)

@@ -1,5 +1,5 @@
 // Concurrent scheduler for --max-concurrency serving: the worker thread's
-// iteration-level loop over a backend's SeqEngine decode slots.
+// iteration-level loop over a backend's BatchEngine decode slots.
 //
 // Split from http_server.cpp: this TU owns non-blocking admission (one
 // prefill chunk per engine step, fused with the live decode batch), FIFO
@@ -10,10 +10,10 @@
 
 #include "admit_timing.h"
 #include "http_server.h"
-#include "common/concurrency/seq_engine.h"
+#include "common/batching/batch_engine.h"
 #include "common/output_constraint.h"
 #include "common/spec_acceptance.h"
-#include "server/kv/parallel_prefix_txn.h"
+#include "common/kv/parallel_prefix_txn.h"
 #include "response_error.h"
 
 #include <algorithm>
@@ -85,7 +85,7 @@ struct SchedSlot {
     bool degenerate_close = false;
     bool loop_close_armed = false;
     // Speculative verifier positions over the request's rounds (see
-    // SeqEngine::DecodeOutput), for its /status perf record.
+    // BatchEngine::DecodeOutput), for its /status perf record.
     luce::common::SpecAcceptanceStats acceptance;
 };
 
@@ -111,7 +111,7 @@ struct PflashStageQueue {
 
 }  // namespace
 
-void HttpServer::scheduler_loop(SeqEngine & engine) {
+void HttpServer::scheduler_loop(BatchEngine & engine) {
     // The engine's checkpoint ids are Checkpoint ids; payloads in backend
     // snapshot slots go through checkpoints_.
     EngineCheckpoints engine_checkpoints(engine, checkpoints_);
@@ -247,7 +247,7 @@ void HttpServer::scheduler_loop(SeqEngine & engine) {
             const SchedSlot & s = slots[(size_t)i];
             if (!s.job) continue;
             const auto state = offload_budget ? engine.kv_offload_state(i)
-                                             : SeqEngine::KvOffloadState{};
+                                             : BatchEngine::KvOffloadState{};
             parked_count += state.parked;
             bytes += state.bytes;
             if (s.prefilling && !state.parked) ++prefilling;
@@ -617,7 +617,7 @@ void HttpServer::scheduler_loop(SeqEngine & engine) {
                 req.max_output, live_slots);
         }
 
-        // KvCache owns token policy; SeqEngine owns checkpoint payloads.
+        // KvCache owns token policy; BatchEngine owns checkpoint payloads.
         // Unsupported engines never receive a plan, so cold fallback cannot
         // invalidate a valid entry.
         KvPlan cache_plan;
@@ -676,13 +676,13 @@ void HttpServer::scheduler_loop(SeqEngine & engine) {
         const PrefixStoreAdmission & prefix = ar.prefix_store;
         const std::string prefix_protocol_error = kv_cache_.admitted(
             cache_plan, prefix,
-            ar.status == SeqEngine::AdmitResult::Status::admitted,
+            ar.status == BatchEngine::AdmitResult::Status::admitted,
             req.response_id.c_str());
         PrefixCaptureTxn & prepared_capture = cache_plan.capture;
         if (!prefix_protocol_error.empty()) {
-            if (ar.status == SeqEngine::AdmitResult::Status::admitted)
+            if (ar.status == BatchEngine::AdmitResult::Status::admitted)
                 engine.retire(ar.slot);
-            ar.status = SeqEngine::AdmitResult::Status::failed;
+            ar.status = BatchEngine::AdmitResult::Status::failed;
             ar.error = "prefix admission protocol violation: " +
                 prefix_protocol_error;
         }
@@ -691,7 +691,7 @@ void HttpServer::scheduler_loop(SeqEngine & engine) {
         // Invalid restore cleanup deliberately precedes the status handling
         // below. Every non-admitted outcome releases the untouched capture
         // reservation so the next request can plan its own.
-        if (ar.status == SeqEngine::AdmitResult::Status::capacity_exceeded) {
+        if (ar.status == BatchEngine::AdmitResult::Status::capacity_exceeded) {
             prepared_capture.cancel();
             if (job->report_admission) {
                 job->admission = RoutingAdmission::unfit;
@@ -707,7 +707,7 @@ void HttpServer::scheduler_loop(SeqEngine & engine) {
             }
             return AdmissionDisposition::Retired;
         }
-        if (ar.status == SeqEngine::AdmitResult::Status::busy) {
+        if (ar.status == BatchEngine::AdmitResult::Status::busy) {
             prepared_capture.cancel();
             // A routed prompt the drafter already scored waits for this
             // model rather than being scored again for another.
@@ -718,7 +718,7 @@ void HttpServer::scheduler_loop(SeqEngine & engine) {
             }
             return AdmissionDisposition::Deferred;
         }
-        if (ar.status != SeqEngine::AdmitResult::Status::admitted) {
+        if (ar.status != BatchEngine::AdmitResult::Status::admitted) {
             prepared_capture.cancel();
             std::fprintf(stderr, "[server] admit failed: %s\n",
                          ar.error.c_str());
@@ -884,7 +884,7 @@ void HttpServer::scheduler_loop(SeqEngine & engine) {
     // Exits on stopping_ (checked after admission), leaving the teardown
     // below to answer every client still parked in a slot, drain, or queue.
     // Hoisted per-iteration buffers — capacity persists across iterations.
-    SeqEngine::StepPlan step_plan;
+    BatchEngine::StepPlan step_plan;
     step_plan.decode.reserve((size_t)n_slots);
     step_plan.prefills.reserve((size_t)n_slots);
     std::vector<PrefillCandidate> prefill_candidates;
@@ -1687,7 +1687,7 @@ void HttpServer::scheduler_loop(SeqEngine & engine) {
             : std::chrono::steady_clock::time_point{};
         // A result that breaks the step protocol fails the whole step.
         const auto run_step = [&] {
-            SeqEngine::StepResult result = engine.step(step_plan);
+            BatchEngine::StepResult result = engine.step(step_plan);
             const std::string protocol_error =
                 validate_step_result(step_plan, result, n_slots, validation_scratch);
             if (!protocol_error.empty()) {
@@ -1698,7 +1698,7 @@ void HttpServer::scheduler_loop(SeqEngine & engine) {
             }
             return result;
         };
-        SeqEngine::StepResult step_result = run_step();
+        BatchEngine::StepResult step_result = run_step();
 
         // Clean mixed-step failure isolation: when a mixed prefill+decode step
         // fails before mutating device state (e.g. mixed graph VRAM OOM), shed
@@ -1820,7 +1820,7 @@ void HttpServer::scheduler_loop(SeqEngine & engine) {
                     (int)(s.gen_tokens.size() - generated), room);
             }
         }
-        using PrefillStatus = SeqEngine::PrefillOutput::Status;
+        using PrefillStatus = BatchEngine::PrefillOutput::Status;
         for (const auto & out : step_result.prefills) {
             if (out.slot < 0 || out.slot >= n_slots) continue;
             SchedSlot & s = slots[(size_t)out.slot];

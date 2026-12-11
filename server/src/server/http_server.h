@@ -16,18 +16,18 @@
 #include "socket_handle.h"
 #include "client_send_buffer.h"
 #include "common/model_backend.h"
-#include "common/concurrency/paged_kv_offload.h"
+#include "common/batching/paged_kv_offload.h"
 #include "common/output_constraint.h"
 #include "common/spec_acceptance.h"
 #include "tokenizer.h"
-#include "server/kv/shared_prefixes.h"
+#include "common/kv/shared_prefixes.h"
 #include "chat_template.h"
 #include "chat_codec.h"
 #include "tool_memory.h"
 #include "tool_checks.h"
-#include "server/kv/prefix_cache.h"
-#include "server/kv/disk_prefix_cache.h"
-#include "kv/kv_cache.h"
+#include "common/kv/prefix_cache.h"
+#include "common/kv/disk_prefix_cache.h"
+#include "common/kv/kv_cache.h"
 #include "api_types.h"
 #include "placement/draft_residency.h"
 #include "placement/remote_draft_config.h"
@@ -931,7 +931,7 @@ private:
     // thread (scheduler.cpp), for prompts up to --max-ctx; other engines keep
     // their paths.
     bool pflash_concurrent_serving() {
-        return backend_.seq_engine() != nullptr && config_.arch == "qwen35" &&
+        return backend_.batch_engine() != nullptr && config_.arch == "qwen35" &&
                config_.pflash &&
                drafter_tokenizer_ != nullptr;
     }
@@ -1040,11 +1040,11 @@ private:
         ServerJob * job, const ParsedRequest & req, SseEmitter & emitter,
         GenerationOutputState & output, DaemonIO & io);
 
-    // Worker thread, concurrent mode (the backend exposes a SeqEngine):
+    // Worker thread, concurrent mode (the backend exposes a BatchEngine):
     // iteration-level scheduler. Admission is claim-only; this baseline
     // drains its pending prefill between decode iterations, then advances
     // active slots together in one batched step.
-    void scheduler_loop(SeqEngine & engine);
+    void scheduler_loop(BatchEngine & engine);
     // Automatic concurrent prefix budget for `slots` checkpoints of `per_checkpoint` bytes.
     size_t concurrent_prefix_budget(size_t per_checkpoint, int slots) const;
 

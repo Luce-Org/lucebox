@@ -33,7 +33,7 @@
 #include "common/peer_access.h"
 #include "common/platform_env.h"
 #include "placement/placement_backend.h"
-#include "seq_engine_contract.h"
+#include "batch_engine_contract.h"
 #include "server/launch_profiles.h"
 #include "server/tokenizer.h"
 
@@ -237,7 +237,7 @@ struct Seq {
 // One case's sequences on the engine; live slots are retired at the end.
 class Run {
 public:
-    Run(SeqEngine & engine, const Prompts & prompts) : engine_(engine), prompts_(prompts) {}
+    Run(BatchEngine & engine, const Prompts & prompts) : engine_(engine), prompts_(prompts) {}
     ~Run() {
         for (const Seq & s : seqs_) {
             if (s.live) engine_.retire(s.slot);
@@ -247,7 +247,7 @@ public:
     // Admit prompt p; with want_slot >= 0 the case needs it in that slot.
     int admit(int p, int want_slot = -1) {
         const auto a = engine_.admit(next_id_++, prompts_[(size_t) p], SamplerCfg{});
-        if (a.status != SeqEngine::AdmitResult::Status::admitted) {
+        if (a.status != BatchEngine::AdmitResult::Status::admitted) {
             throw std::runtime_error("admit failed: " + a.error);
         }
         if (want_slot >= 0 && a.slot != want_slot) {
@@ -270,7 +270,7 @@ public:
     // every decoding sequence each time, so the list holds all of them.
     void run(const std::vector<int> & lanes, int count) {
         for (int i = 0; i < kMaxSteps; ++i) {
-            SeqEngine::StepPlan plan;
+            BatchEngine::StepPlan plan;
             bool done = true;
             for (int s : lanes) {
                 const Seq & seq = seqs_[(size_t) s];
@@ -294,7 +294,7 @@ private:
         throw std::runtime_error("output for a slot this case does not hold");
     }
 
-    void step(const SeqEngine::StepPlan & plan) {
+    void step(const BatchEngine::StepPlan & plan) {
         const auto result = engine_.step(plan);
         const auto error = validate_step_result(plan, result, engine_.slot_count());
         if (!result.ok() || !error.empty()) throw std::runtime_error(result.error + error);
@@ -306,15 +306,15 @@ private:
             s.pending = out.token;
         }
         for (const auto & out : result.prefills) {
-            if (out.status == SeqEngine::PrefillOutput::Status::failed) throw std::runtime_error(out.error);
-            if (out.status != SeqEngine::PrefillOutput::Status::completed) continue;
+            if (out.status == BatchEngine::PrefillOutput::Status::failed) throw std::runtime_error(out.error);
+            if (out.status != BatchEngine::PrefillOutput::Status::completed) continue;
             Seq & s = by_slot(out.slot);
             s.tokens.push_back(out.token);
             s.pending = out.token;
         }
     }
 
-    SeqEngine & engine_;
+    BatchEngine & engine_;
     const Prompts & prompts_;
     std::vector<Seq> seqs_;
     uint64_t next_id_ = 1;
@@ -401,7 +401,7 @@ int main(int argc, char ** argv) {
     if (argc == 5) set_environment_variable("LUCE_DS4_HOTNESS_CSV", argv[4], true);
 
     std::unique_ptr<ModelBackend> backend = load_backend(*profile, argv[1], argv[2], argv[3]);
-    SeqEngine * engine = backend ? backend->seq_engine() : nullptr;
+    BatchEngine * engine = backend ? backend->batch_engine() : nullptr;
     if (!engine || engine->slot_count() < kSlots) {
         std::printf("FAIL setup: no paged DeepSeek V4.1 engine with %d slots\n", kSlots);
         return 1;

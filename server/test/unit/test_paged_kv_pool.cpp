@@ -1,7 +1,7 @@
 // Unit tests for PagedKvPool (paged_kv_pool.h). No ggml, no GPU.
 
 #include "CppUnitTestFramework.hpp"
-#include "common/concurrency/paged_kv_pool.h"
+#include "common/batching/paged_kv_pool.h"
 #include "../../src/common/paged_attention_config.h"
 
 #include <initializer_list>
@@ -673,4 +673,42 @@ TEST_CASE(PagedKvPoolFixture, shared_prefix_overlapping_pins) {
     CHECK(pool.unpin_prefix_blocks(pin2) == PagedKvStatus::Ok);
     CHECK(pool.free_block_count() == 10);
     CHECK(pool.pinned_only_block_count() == 0);
+}
+
+TEST_CASE(PagedKvPoolFixture, exclusive_block_count_tracks_shared_and_pinned_blocks) {
+    PagedKvPool pool(/*physical_block_count=*/10, /*max_sequences=*/3, /*block_size=*/16);
+    const auto a = acquire(pool, 1);
+    CHECK(pool.append(a, 48).status == PagedKvStatus::Ok);  // 3 blocks: 0, 1, 2
+    uint32_t excl = 99;
+    CHECK(pool.exclusive_block_count(a, excl) == PagedKvStatus::Ok);
+    CHECK(excl == 3);
+
+    // Pin blocks 0, 1: only block 2 remains exclusive to `a`.
+    std::vector<uint32_t> pinned;
+    CHECK(pool.pin_prefix_blocks(a, 2, pinned) == PagedKvStatus::Ok);
+    CHECK(pool.exclusive_block_count(a, excl) == PagedKvStatus::Ok);
+    CHECK(excl == 1);
+
+    // `b` shares blocks 0, 1 zero-copy with 0 private blocks -> 0 exclusive.
+    const auto b = acquire(pool, 2);
+    CHECK(pool.seed_shared_prefix(b, pinned.data(), 2, 32) == PagedKvStatus::Ok);
+    CHECK(pool.exclusive_block_count(b, excl) == PagedKvStatus::Ok);
+    CHECK(excl == 0);
+
+    // Unpinning while both `a` and `b` hold blocks 0, 1 still leaves them shared.
+    CHECK(pool.unpin_prefix_blocks(pinned) == PagedKvStatus::Ok);
+    CHECK(pool.exclusive_block_count(a, excl) == PagedKvStatus::Ok && excl == 1);
+    CHECK(pool.exclusive_block_count(b, excl) == PagedKvStatus::Ok && excl == 0);
+
+    // Once `a` releases, `b` becomes sole owner of blocks 0, 1 -> 2 exclusive.
+    CHECK(pool.release(a) == PagedKvStatus::Ok);
+    CHECK(pool.exclusive_block_count(b, excl) == PagedKvStatus::Ok && excl == 2);
+
+    // Private reserved blocks also count as exclusive.
+    CHECK(pool.reserve_capacity(b, 64) == PagedKvStatus::Ok);  // +2 reserved blocks
+    CHECK(pool.exclusive_block_count(b, excl) == PagedKvStatus::Ok && excl == 4);
+
+    CHECK(pool.release(b) == PagedKvStatus::Ok);
+    CHECK(pool.exclusive_block_count(b, excl) == PagedKvStatus::StaleHandle);
+    CHECK(pool.free_block_count() == 10);
 }

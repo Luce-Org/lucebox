@@ -17,7 +17,7 @@
 #include "common/backend_ipc.h"
 #include "common/dspark_head.h"
 #include "common/layer_split_backend.h"
-#include "server/kv/disk_prefix_cache.h"
+#include "common/kv/disk_prefix_cache.h"
 #include "deepseek4/deepseek4_snapshot.h"
 #include "common/layer_split_runtime.h"
 #include "common/layer_split_utils.h"
@@ -8857,16 +8857,16 @@ static void test_hc_scratch_shape_capacity() {
 static void test_paged_lone_prompt_limits() {
     DeepSeek4Backend backend{DeepSeek4BackendConfig{}};
     PagedKvPool pool(32, 6, 16);
-    DeepSeek4SeqEngine engine(backend, pool, 256, 16);
+    DeepSeek4BatchEngine engine(backend, pool, 256, 16);
     TEST_ASSERT(engine.step_plan_limits(0).max_prefill_tokens_per_sequence == 4);
 
     const auto first = engine.admit(1, std::vector<int32_t>(32, 1), SamplerCfg{});
-    TEST_ASSERT(first.status == SeqEngine::AdmitResult::Status::admitted);
+    TEST_ASSERT(first.status == BatchEngine::AdmitResult::Status::admitted);
     auto single = plan_prefill_slices({{first.slot, 0}}, engine.step_plan_limits(0));
     TEST_ASSERT(single.size() == 1 && single[0].max_tokens == 16);
 
     const auto second = engine.admit(2, std::vector<int32_t>(64, 1), SamplerCfg{});
-    TEST_ASSERT(second.status == SeqEngine::AdmitResult::Status::admitted);
+    TEST_ASSERT(second.status == BatchEngine::AdmitResult::Status::admitted);
     auto shared = plan_prefill_slices(
         {{first.slot, 0}, {second.slot, 1}}, engine.step_plan_limits(0));
     TEST_ASSERT(shared.size() == 2 && shared[0].max_tokens == 4 &&
@@ -8929,9 +8929,9 @@ static void test_paged_prefix_checkpoints() {
         return;
     }
     PagedKvPool pool(32, 2, 16);
-    DeepSeek4SeqEngine engine(backend, pool, ctx, 16);
+    DeepSeek4BatchEngine engine(backend, pool, ctx, 16);
     TEST_ASSERT(engine.supports_prefix_store());
-    using Status = SeqEngine::AdmitResult::Status;
+    using Status = BatchEngine::AdmitResult::Status;
     std::vector<int32_t> prompt(80);
     std::iota(prompt.begin(), prompt.end(), 1);
 
@@ -8973,12 +8973,12 @@ static void test_paged_prefix_checkpoints() {
     engine.save_capture(*pending);
     TEST_ASSERT(pending->staged.stop() == pending->staged.prefix);
     // Reported with the slot's next prefill output, never a failed one.
-    std::vector<SeqEngine::PrefillOutput> outputs(1);
+    std::vector<BatchEngine::PrefillOutput> outputs(1);
     outputs[0].slot = admitted.slot;
-    outputs[0].status = SeqEngine::PrefillOutput::Status::failed;
+    outputs[0].status = BatchEngine::PrefillOutput::Status::failed;
     engine.report_captures(outputs);
     TEST_ASSERT(!outputs[0].prefix_store.attempted());
-    outputs[0].status = SeqEngine::PrefillOutput::Status::advanced;
+    outputs[0].status = BatchEngine::PrefillOutput::Status::advanced;
     engine.report_captures(outputs);
     const PrefixStoreEvent & event = outputs[0].prefix_store;
     TEST_ASSERT(event.status == PrefixStoreEvent::Status::saved && event.ticket == plan.capture);

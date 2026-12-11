@@ -72,7 +72,7 @@ limit or a promise that every sequence will fit in the KV pool.
   primary and then the remaining models; without it, only the primary serves.
   This is preference with capacity fallback, not round-robin.
 - The listener reserves an available model slot. Its scheduler then calls
-  `SeqEngine::admit` on the worker thread, which atomically checks actual
+  `BatchEngine::admit` on the worker thread, which atomically checks actual
   slots, prompt KV reservation and existing decoders' headroom. The listener
   never reads a live KV pool from another thread or estimates free VRAM.
 - A busy engine returns the request before any SSE header, output or prefill.
@@ -135,7 +135,7 @@ Raw KV copying cannot implement this handoff.
 
 Active SSD suspension is not a small extension of the existing prefix cache:
 `Qwen35Backend::snapshot_save` rejects paged attention, DeepSeek4's paged path
-cannot export/adopt its monolithic snapshots, and `SeqEngine` has no active
+cannot export/adopt its monolithic snapshots, and `BatchEngine` has no active
 sequence suspend/restore API. Those contracts must exist before eviction can
 safely preserve a streaming request.
 
@@ -162,7 +162,7 @@ it does not import the planning, synthesis or benchmark workflows.
 `test_model_routing.cpp` exercises real HTTP with deterministic host backends:
 independent workers, distinct tokenizers/defaults, primary preference, slot and
 KV fallback, permanent rejection, queue overflow/drain, cancellation and
-shutdown. `test_seq_slot_manager` verifies the real pool's atomic reservation
+shutdown. `test_batch_slot_manager` verifies the real pool's atomic reservation
 and permanent-capacity result. Hardware qualification is reported in the PR;
 these host checks alone do not establish numerical GPU correctness, long-context
 survival, a latency improvement or production readiness.
