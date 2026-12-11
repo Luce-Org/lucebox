@@ -108,11 +108,15 @@ enum class AdmissionDisposition {
 };
 
 // Long prompts handed to the PFlash compression thread: the scheduler
-// pushes, the compression thread pops.
+// pushes, the compression thread pops. `inflight` counts jobs queued or
+// currently running on the compression thread so swap-group release never
+// runs while PFlash is touching backend drafter/GPU state.
 struct PflashStageQueue {
     std::mutex mu;
     std::condition_variable cv;
+    std::condition_variable done_cv;
     std::deque<ServerJob *> jobs;
+    size_t inflight = 0;
     bool stop = false;
 };
 
@@ -469,7 +473,8 @@ private:
     // ── PFlash Staging Thread ───────────────────────────────────────────────
 
     bool pflash_wants(const ServerJob * job) const {
-        if (!pflash_concurrent_ || job->pflash_prepared || job->req.images) {
+        if (!pflash_concurrent_ || job->pflash_prepared || job->req.images ||
+            job->req.context_pruned) {
             return false;
         }
         return (int)job->req.prompt_tokens.size() >= server_.config_.pflash_threshold;
@@ -522,6 +527,7 @@ private:
     void start_pflash_worker() {
         if (!pflash_concurrent_) return;
         pflash_thread_ = std::thread([this] {
+            int head_bypasses = 0;
             for (;;) {
                 ServerJob * job = nullptr;
                 {
@@ -530,14 +536,48 @@ private:
                         return pflash_stage_.stop || !pflash_stage_.jobs.empty();
                     });
                     if (pflash_stage_.stop) return;
-                    job = pflash_stage_.jobs.front();
-                    pflash_stage_.jobs.pop_front();
+                    // Avoid head-of-line stalls where ~0.5s ViewStore continuations
+                    // queue behind ~23s cold Turn-1 PFlash compresses. Cap overtaking
+                    // at 2 consecutive picks so cold jobs never starve, and let a
+                    // disconnected head drain immediately.
+                    size_t pick = 0;
+                    const ServerJob * head = pflash_stage_.jobs.front();
+                    if (!head->client_disconnected.load(std::memory_order_acquire) &&
+                        head_bypasses < 2 &&
+                        server_.pflash_unified_views_.lineages_continued_by(
+                            head->req.prompt_tokens).empty()) {
+                        const size_t scan = std::min<size_t>(pflash_stage_.jobs.size(), 8);
+                        for (size_t i = 1; i < scan; ++i) {
+                            const ServerJob * cand = pflash_stage_.jobs[i];
+                            if (cand->client_disconnected.load(std::memory_order_acquire)) {
+                                continue;
+                            }
+                            if (!server_.pflash_unified_views_.lineages_continued_by(
+                                    cand->req.prompt_tokens).empty()) {
+                                pick = i;
+                                break;
+                            }
+                        }
+                    }
+                    job = pflash_stage_.jobs[pick];
+                    pflash_stage_.jobs.erase(pflash_stage_.jobs.begin() + (ptrdiff_t)pick);
+                    head_bypasses = (pick == 0) ? 0 : (head_bypasses + 1);
                 }
                 pflash_prepare(job);
                 job->pflash_prepared = true;
                 requeue_prepared(job);
+                {
+                    std::lock_guard<std::mutex> lk(pflash_stage_.mu);
+                    if (pflash_stage_.inflight > 0) --pflash_stage_.inflight;
+                }
+                pflash_stage_.done_cv.notify_all();
             }
         });
+    }
+
+    bool pflash_busy() {
+        std::lock_guard<std::mutex> lk(pflash_stage_.mu);
+        return pflash_stage_.inflight > 0;
     }
 
     void stop_pflash_worker() {
@@ -1059,7 +1099,7 @@ private:
         }
 
         // 4. Dequeue a fresh job from the queue (blocking only when fully idle).
-        if (live_slots_ == 0 && drains_.empty() && disk_loading_.empty()) {
+        if (live_slots_ == 0 && drains_.empty() && disk_loading_.empty() && !pflash_busy()) {
             // Fully idle: no stream is waiting on us, so give the scratch
             // memory back and park in a blocking dequeue.
             publish_live_count();
@@ -1096,9 +1136,14 @@ private:
         }
 
         if (live_slots_ == 0 && drains_.empty()) {
-            // Disk read(s) in flight while idle: wake on new arrivals
-            // or poll disk-read completion every 2 ms.
+            // Disk reads or PFlash compression may still be in flight.
             cand.job = server_.dequeue_for(std::chrono::milliseconds(2));
+            if (!cand.job && pflash_busy()) {
+                std::unique_lock<std::mutex> lk(pflash_stage_.mu);
+                pflash_stage_.done_cv.wait_for(lk, std::chrono::milliseconds(2), [this] {
+                    return pflash_stage_.inflight == 0;
+                });
+            }
             if (cand.job) cand.source = JobSource::FreshQueue;
             return cand;
         }
@@ -1417,6 +1462,7 @@ private:
                 {
                     std::lock_guard<std::mutex> lk(pflash_stage_.mu);
                     pflash_stage_.jobs.push_back(job);
+                    ++pflash_stage_.inflight;
                 }
                 pflash_stage_.cv.notify_one();
                 continue;
