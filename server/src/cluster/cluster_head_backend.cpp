@@ -317,8 +317,9 @@ void ClusterHeadBackend::watchdog_loop() {
     while (!watchdog_stop_.load()) {
         std::this_thread::sleep_for(std::chrono::milliseconds(kWatchdogPeriodMs));
         if (watchdog_stop_.load()) break;
-        // Only meaningful while a forward can be blocked in a collective.
-        if (!request_in_flight_.load() || fatal_) continue;
+        // Between requests too: a worker that died there would otherwise show
+        // only when the next request fails on it.
+        if (fatal_) continue;
 
         std::string err;
         const std::vector<int> dead = control_.dead_ranks();
@@ -329,9 +330,9 @@ void ClusterHeadBackend::watchdog_loop() {
         if (!dead.empty()) {
             reason = "rank";
             for (int r : dead) reason += " " + std::to_string(r);
-            reason += " stopped responding during a request";
+            reason += " stopped responding";
         } else {
-            reason = "communicator error during a request: " + err;
+            reason = "communicator error: " + err;
         }
         request_fatal_exit(reason, dead.empty() ? kAbortCodeCollective : kAbortCodeControl,
                            last_report_.request_id);
