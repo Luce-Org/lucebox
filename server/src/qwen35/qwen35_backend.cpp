@@ -5485,13 +5485,9 @@ bool Qwen35Backend::do_spec_decode(int committed, ThinkingBudget & budget,
             }
 
             // Sampled path: tree rollback for the accepted prefix, then the
-            // bonus. next_token was drawn from the target's row after the
-            // accepted path. After a walk that kept a few drafts it seeds the
-            // next step as its root, as on the greedy fast path, and the next
-            // tree verify draws the token after it. That saves a one-token
-            // forward but commits one token fewer this step, so it pays only
-            // once the walk kept more than verify_cost / forward_cost - 1
-            // drafts. Shorter walks commit the bonus with that forward.
+            // bonus. After a walk that kept a few drafts, next_token seeds the
+            // next step as its root (as on the greedy fast path) instead of
+            // costing a one-token forward; shorter walks keep the forward.
             std::vector<int> accepted_committed(accepted.begin(),
                                                 accepted.begin() + accepted_emitted);
             if (!target->rollback_to_tree(committed, tree, accepted_committed)) {
@@ -5503,10 +5499,7 @@ bool Qwen35Backend::do_spec_decode(int committed, ThinkingBudget & budget,
             int total_emitted = accepted_emitted;
             int bonus_last_tok = -1;
             std::vector<float> bonus_logits;
-            // Measured on Qwen3.5-9B on an RTX 3060 Ti: 3 was fastest; 2 was
-            // about 4% slower on code and math, and deferring every step
-            // lost 4% on prose.
-            constexpr int kSampledTreeDeferMinDrafts = 3;
+            constexpr int kSampledTreeDeferMinDrafts = 3;   // fastest on a 9B, RTX 3060 Ti
             const bool defer_bonus =
                 accepted_emitted - 1 >= kSampledTreeDeferMinDrafts;
             const bool can_commit_bonus =
@@ -5561,8 +5554,7 @@ bool Qwen35Backend::do_spec_decode(int committed, ThinkingBudget & budget,
                 last_tok = next_token;
             }
 
-            // Sync what was committed: the accepted path, plus the bonus
-            // unless it was deferred.
+            // Sync the accepted path, plus the bonus unless it was deferred.
             if (feature_mirror_.target_feat && !draft_parked_) {
                 if (!sync_local_draft_features(committed, total_emitted)) {
                     step_graph_destroy(draft_sg);
