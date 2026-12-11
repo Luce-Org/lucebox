@@ -3983,13 +3983,307 @@ bool create_socket_pair(SocketHandle pair[2]) {
 
 }  // namespace
 
+struct HttpServer::InnerSseAccumulator {
+    HttpServer * server = nullptr;
+    InnerStreamSink * sink = nullptr;
+    bool prev_pass_streamed_reasoning = false;
+    bool this_pass_streamed_reasoning = false;
+    bool headers_done = false;
+    bool is_sse = false;
+    int parsed_status = 500;
+    std::string hdr_buf;
+    std::string sse_line_buf;
+    std::string non_sse_body;
+    bool saw_sse_error = false;
+    std::string sse_error_body;
+    bool saw_done = false;
+    std::string reasoning;
+    std::string content;
+    std::vector<json> tool_calls;
+    std::vector<bool> tool_call_seen;
+    json finish_reason = "stop";
+    json finish_details;
+    bool has_finish_details = false;
+    json usage;
+    bool has_usage = false;
+
+    InnerSseAccumulator(HttpServer * srv, InnerStreamSink * s)
+        : server(srv), sink(s),
+          prev_pass_streamed_reasoning(s && s->reasoning_streamed) {}
+
+    bool emit_outer_chunk(const json & delta) {
+        if (!sink || !sink->outer_write_mu || sink->outer_fd == kInvalidSocket) return false;
+        std::lock_guard<std::mutex> lk(*sink->outer_write_mu);
+        if (sink->outer_disconnected &&
+            sink->outer_disconnected->load(std::memory_order_acquire)) {
+            return false;
+        }
+        json chunk = {
+            {"id", sink->outer_id},
+            {"object", "chat.completion.chunk"},
+            {"created", sink->outer_created},
+            {"model", sink->outer_model},
+            {"choices", json::array({{
+                {"index", 0},
+                {"delta", delta},
+                {"finish_reason", nullptr},
+            }})},
+        };
+        if (sink->include_usage == true) chunk["usage"] = nullptr;
+        const std::string frame = "data: " + wire_json(chunk) + "\n\n";
+        if (!server->send_all(sink->outer_fd, frame.data(), frame.size())) {
+            if (sink->outer_disconnected) {
+                sink->outer_disconnected->store(true, std::memory_order_release);
+            }
+            return false;
+        }
+        return true;
+    }
+
+    bool process_sse_line(std::string & line) {
+        if (!line.empty() && line.back() == '\r') line.pop_back();
+        if (line.empty() || line[0] == ':' || line.rfind("data:", 0) != 0) return true;
+        size_t off = 5;
+        if (off < line.size() && line[off] == ' ') ++off;
+        std::string_view payload(line.data() + off, line.size() - off);
+        if (payload == "[DONE]") {
+            saw_done = true;
+            return true;
+        }
+        json ev = json::parse(payload.begin(), payload.end(), nullptr, false);
+        if (ev.is_discarded() || !ev.is_object()) return true;
+        if (ev.contains("error")) {
+            saw_sse_error = true;
+            sse_error_body = wire_json(ev);
+            return true;
+        }
+        if (ev.contains("choices") && ev["choices"].is_array() && !ev["choices"].empty()) {
+            const json & ch0 = ev["choices"][0];
+            if (ch0.is_object()) {
+                if (ch0.contains("delta") && ch0["delta"].is_object()) {
+                    const json & delta = ch0["delta"];
+                    if (delta.contains("reasoning_content") &&
+                        delta["reasoning_content"].is_string()) {
+                        const std::string & rc =
+                            delta["reasoning_content"].get_ref<const std::string &>();
+                        if (!rc.empty()) {
+                            reasoning += rc;
+                            if (!sink->role_emitted) {
+                                if (!emit_outer_chunk(json{{"role", "assistant"}})) return false;
+                                sink->role_emitted = true;
+                            }
+                            if (prev_pass_streamed_reasoning && !this_pass_streamed_reasoning) {
+                                if (!emit_outer_chunk(json{{"reasoning_content", "\n\n"}})) {
+                                    return false;
+                                }
+                            }
+                            if (!emit_outer_chunk(json{{"reasoning_content", rc}})) return false;
+                            this_pass_streamed_reasoning = true;
+                            sink->reasoning_streamed = true;
+                        }
+                    }
+                    if (delta.contains("content") && delta["content"].is_string()) {
+                        content += delta["content"].get_ref<const std::string &>();
+                    }
+                    if (delta.contains("tool_calls") && delta["tool_calls"].is_array()) {
+                        for (const auto & tc_d : delta["tool_calls"]) {
+                            if (!tc_d.is_object()) continue;
+                            int idx = 0;
+                            if (tc_d.contains("index")) {
+                                const json & iv = tc_d["index"];
+                                if (!iv.is_number_integer()) continue;
+                                if (iv.is_number_unsigned()) {
+                                    const uint64_t u = iv.get<uint64_t>();
+                                    if (u >= 1024) continue;
+                                    idx = static_cast<int>(u);
+                                } else {
+                                    const int64_t s = iv.get<int64_t>();
+                                    if (s < 0 || s >= 1024) continue;
+                                    idx = static_cast<int>(s);
+                                }
+                            }
+                            if ((size_t) idx >= tool_calls.size()) {
+                                tool_calls.resize(
+                                    (size_t) idx + 1,
+                                    json{{"id", ""},
+                                         {"type", "function"},
+                                         {"function", {{"name", ""}, {"arguments", ""}}}});
+                                tool_call_seen.resize((size_t) idx + 1, false);
+                            }
+                            tool_call_seen[(size_t) idx] = true;
+                            json & dst = tool_calls[(size_t) idx];
+                            if (tc_d.contains("id") && tc_d["id"].is_string()) {
+                                const auto & id_val = tc_d["id"].get_ref<const std::string &>();
+                                if (!id_val.empty()) dst["id"] = id_val;
+                            }
+                            if (tc_d.contains("type") && tc_d["type"].is_string()) {
+                                const auto & ty = tc_d["type"].get_ref<const std::string &>();
+                                if (!ty.empty()) dst["type"] = ty;
+                            }
+                            if (tc_d.contains("function") && tc_d["function"].is_object()) {
+                                const json & fn = tc_d["function"];
+                                if (fn.contains("name") && fn["name"].is_string()) {
+                                    dst["function"]["name"].get_ref<std::string &>() +=
+                                        fn["name"].get_ref<const std::string &>();
+                                }
+                                if (fn.contains("arguments") && fn["arguments"].is_string()) {
+                                    dst["function"]["arguments"].get_ref<std::string &>() +=
+                                        fn["arguments"].get_ref<const std::string &>();
+                                }
+                            }
+                        }
+                    }
+                }
+                if (ch0.contains("finish_reason") && !ch0["finish_reason"].is_null()) {
+                    finish_reason = ch0["finish_reason"];
+                }
+                if (ch0.contains("finish_details") && !ch0["finish_details"].is_null()) {
+                    finish_details = ch0["finish_details"];
+                    has_finish_details = true;
+                }
+            }
+        }
+        if (ev.contains("usage") && !ev["usage"].is_null()) {
+            usage = ev["usage"];
+            has_usage = true;
+        }
+        return true;
+    }
+
+    bool feed_sse_bytes(const char * data, size_t len) {
+        sse_line_buf.append(data, len);
+        size_t start = 0;
+        for (;;) {
+            const size_t nl = sse_line_buf.find('\n', start);
+            if (nl == std::string::npos) break;
+            std::string line = sse_line_buf.substr(start, nl - start);
+            start = nl + 1;
+            if (!process_sse_line(line)) return false;
+        }
+        if (start > 0) sse_line_buf.erase(0, start);
+        return true;
+    }
+
+    bool feed_chunk(const char * data, size_t len) {
+        if (!headers_done) {
+            hdr_buf.append(data, len);
+            const size_t hend = hdr_buf.find("\r\n\r\n");
+            if (hend == std::string::npos) return true;
+            headers_done = true;
+            parsed_status = hdr_buf.size() > 12 && hdr_buf.rfind("HTTP/1.1 ", 0) == 0
+                ? std::atoi(hdr_buf.c_str() + 9) : 500;
+            std::string remainder = hdr_buf.substr(hend + 4);
+            hdr_buf.clear();
+            if (parsed_status != 200) {
+                is_sse = false;
+                non_sse_body = std::move(remainder);
+                return true;
+            }
+            is_sse = true;
+            if (sink->on_stream_open) sink->on_stream_open();
+            if (sink->outer_disconnected &&
+                sink->outer_disconnected->load(std::memory_order_acquire)) {
+                return false;
+            }
+            return remainder.empty() || feed_sse_bytes(remainder.data(), remainder.size());
+        }
+        if (!is_sse) {
+            non_sse_body.append(data, len);
+            return true;
+        }
+        return feed_sse_bytes(data, len);
+    }
+
+    void finish_eof() {
+        if (headers_done && is_sse && !sse_line_buf.empty()) {
+            process_sse_line(sse_line_buf);
+            sse_line_buf.clear();
+        }
+    }
+
+    void finalize_response(int & status, std::string & body, bool dropped_here,
+                           const std::vector<ToolCall> & finalized_calls,
+                           bool finalized_calls_set) {
+        if (!headers_done) {
+            status = 500;
+            body.clear();
+            return;
+        }
+        if (!is_sse) {
+            status = parsed_status;
+            body = std::move(non_sse_body);
+            return;
+        }
+        if (saw_sse_error) {
+            status = 500;
+            body = std::move(sse_error_body);
+            return;
+        }
+        if (!saw_done) {
+            status = 500;
+            body.clear();
+            return;
+        }
+        json message = {
+            {"role", "assistant"},
+            {"content", content},
+        };
+        if (!reasoning.empty()) {
+            message["reasoning_content"] = reasoning;
+            message["reasoning"] = reasoning;
+            message["reasoning_details"] = json::array({
+                {{"type", "reasoning.text"}, {"text", reasoning}},
+            });
+        }
+        if (finalized_calls_set) {
+            if (!finalized_calls.empty()) {
+                json tc_arr = json::array();
+                for (const auto & tc : finalized_calls) {
+                    tc_arr.push_back({
+                        {"id", tc.id},
+                        {"type", "function"},
+                        {"function", {
+                            {"name", tc.name},
+                            {"arguments", tc.arguments},
+                        }},
+                    });
+                }
+                message["tool_calls"] = std::move(tc_arr);
+            }
+        } else if (!dropped_here) {
+            json tc_arr = json::array();
+            for (size_t i = 0; i < tool_calls.size(); ++i) {
+                if (tool_call_seen[i]) tc_arr.push_back(std::move(tool_calls[i]));
+            }
+            if (!tc_arr.empty()) message["tool_calls"] = std::move(tc_arr);
+        }
+        json choice = {
+            {"index", 0},
+            {"message", std::move(message)},
+            {"finish_reason", finish_reason},
+        };
+        if (has_finish_details) choice["finish_details"] = finish_details;
+        json response = {
+            {"id", sink->outer_id},
+            {"object", "chat.completion"},
+            {"created", sink->outer_created},
+            {"model", sink->outer_model},
+            {"choices", json::array({std::move(choice)})},
+        };
+        if (has_usage) response["usage"] = usage;
+        status = 200;
+        body = wire_json(response);
+    }
+};
+
 bool HttpServer::inner_chat_completion(const json & request, RoutingAdmission * admission,
                                        int & status, std::string & body,
                                        SocketHandle client_fd, bool * dropped_tool_call,
                                        bool note_pass,
                                        const nlohmann::ordered_json * ordered_tools,
                                        const std::string & client,
-                                       EngineLoad::Place * waiting) {
+                                       EngineLoad::Place * waiting,
+                                       InnerStreamSink * stream_sink) {
     SocketHandle pair[2];
     if (!create_socket_pair(pair)) {
         status = 500;
@@ -3997,39 +4291,88 @@ bool HttpServer::inner_chat_completion(const json & request, RoutingAdmission * 
         return true;
     }
     std::string raw;
-    std::thread reader([&raw, in = pair[1], client_fd] {
-        char buf[65536];
-        for (;;) {
-            // The client leaving ends the inner request too: shutting the pair
-            // down reads as a disconnect to the job waiting on it, which the
-            // scheduler retires instead of generating for nobody.
-            struct pollfd pfd = {in, POLLIN, 0};
-            const int ready = ::poll(&pfd, 1, (int) kClientMonitorInterval.count());
-            if (ready < 0 && sock_is_eintr(sock_errno())) continue;
-            if (ready == 0) {
-                if (client_fd != kInvalidSocket &&
-                    http_detail::inspect_peer_socket(client_fd) ==
-                        http_detail::PeerSocketState::Disconnected) {
+    InnerSseAccumulator acc(this, stream_sink);
+
+    std::thread reader([&] {
+        const SocketHandle in = pair[1];
+        try {
+            char buf[65536];
+            auto last_client_check = std::chrono::steady_clock::now();
+            for (;;) {
+                if (stream_sink && stream_sink->outer_disconnected &&
+                    stream_sink->outer_disconnected->load(std::memory_order_acquire)) {
                     ::shutdown(in, SHUT_RDWR);
                     break;
                 }
-                continue;
+                // The client leaving ends the inner request too: shutting the pair
+                // down reads as a disconnect to the job waiting on it, which the
+                // scheduler retires instead of generating for nobody. Check on a
+                // wall-clock timer regardless of poll ready so Phase 2 held tokens
+                // never starve disconnect detection.
+                int poll_ms = (int) kClientMonitorInterval.count();
+                if (client_fd != kInvalidSocket) {
+                    const auto now = std::chrono::steady_clock::now();
+                    const auto elapsed = now - last_client_check;
+                    if (elapsed >= kClientMonitorInterval) {
+                        if (http_detail::inspect_peer_socket(client_fd) ==
+                            http_detail::PeerSocketState::Disconnected) {
+                            if (stream_sink && stream_sink->outer_disconnected) {
+                                stream_sink->outer_disconnected->store(
+                                    true, std::memory_order_release);
+                            }
+                            ::shutdown(in, SHUT_RDWR);
+                            break;
+                        }
+                        last_client_check = now;
+                    } else {
+                        const auto rem = std::chrono::duration_cast<std::chrono::milliseconds>(
+                            kClientMonitorInterval - elapsed).count();
+                        poll_ms = (int) (std::max<int64_t>)(1, rem);
+                    }
+                }
+                struct pollfd pfd = {in, POLLIN, 0};
+                const int ready = ::poll(&pfd, 1, poll_ms);
+                if (ready < 0 && sock_is_eintr(sock_errno())) continue;
+                if (ready == 0) continue;
+                const ssize_t n = ::recv(in, buf, sizeof(buf), 0);
+                if (n > 0) {
+                    if (!stream_sink) {
+                        raw.append(buf, (size_t) n);
+                    } else if (!acc.feed_chunk(buf, (size_t) n)) {
+                        ::shutdown(in, SHUT_RDWR);
+                        break;
+                    }
+                } else if (n == 0 || !sock_is_eintr(sock_errno())) {
+                    if (stream_sink) acc.finish_eof();
+                    break;
+                }
             }
-            const ssize_t n = ::recv(in, buf, sizeof(buf), 0);
-            if (n > 0) raw.append(buf, (size_t) n);
-            else if (n == 0 || !sock_is_eintr(sock_errno())) break;
+        } catch (const std::exception & e) {
+            acc.saw_sse_error = true;
+            acc.sse_error_body = wire_json(json{{"error", {{"message", e.what()}, {"type", "server_error"}}}});
+            ::shutdown(in, SHUT_RDWR);
+        } catch (...) {
+            acc.saw_sse_error = true;
+            acc.sse_error_body = R"({"error":{"message":"inner stream reader error","type":"server_error"}})";
+            ::shutdown(in, SHUT_RDWR);
         }
     });
     RoutingAdmission outcome = RoutingAdmission::handled;
+    bool dropped_here = false;
+    auto finalized_calls = std::make_shared<std::vector<ToolCall>>();
+    auto finalized_calls_set = std::make_shared<bool>(false);
     try {
         ParsedRequest inner;
         bool count_only = false;
         inner.raw_body = request;
-        inner.output_format = http_detail::request_output_format(request.dump());
+        if (stream_sink) inner.raw_body["stream"] = true;
+        inner.output_format = http_detail::request_output_format(inner.raw_body.dump());
         parse_endpoint_request("/v1/chat/completions", inner.raw_body, inner, count_only);
         inner.client = client;
         auto dropped = std::make_shared<bool>(false);
         inner.dropped_tool_call_out = dropped;
+        inner.finalized_tool_calls_out = finalized_calls;
+        inner.finalized_tool_calls_set = finalized_calls_set;
         if (ordered_tools && ordered_tools->is_array() && inner.raw_body.contains("tools") &&
             json(*ordered_tools) == inner.raw_body["tools"]) {
             inner.ordered_tools = *ordered_tools;
@@ -4038,7 +4381,8 @@ bool HttpServer::inner_chat_completion(const json & request, RoutingAdmission * 
         inner.tool_checks_note = note_pass;
         inner.tool_checks_place = waiting;
         handle_model_request(pair[0], inner, false, admission ? &outcome : nullptr);
-        if (dropped_tool_call) *dropped_tool_call = *dropped;
+        dropped_here = *dropped;
+        if (dropped_tool_call) *dropped_tool_call = dropped_here;
     } catch (const std::exception & e) {
         send_error(pair[0], 500, e.what());
     }
@@ -4050,9 +4394,13 @@ bool HttpServer::inner_chat_completion(const json & request, RoutingAdmission * 
         *admission = outcome;
         if (outcome != RoutingAdmission::handled) return false;
     }
-    const size_t head_end = raw.find("\r\n\r\n");
-    status = raw.size() > 12 && raw.rfind("HTTP/1.1 ", 0) == 0 ? std::atoi(raw.c_str() + 9) : 500;
-    body = head_end == std::string::npos ? raw : raw.substr(head_end + 4);
+    if (!stream_sink) {
+        const size_t head_end = raw.find("\r\n\r\n");
+        status = raw.size() > 12 && raw.rfind("HTTP/1.1 ", 0) == 0 ? std::atoi(raw.c_str() + 9) : 500;
+        body = head_end == std::string::npos ? raw : raw.substr(head_end + 4);
+        return true;
+    }
+    acc.finalize_response(status, body, dropped_here, *finalized_calls, *finalized_calls_set);
     return true;
 }
 
@@ -4062,33 +4410,103 @@ bool HttpServer::serve_with_tool_checks(SocketHandle fd, ParsedRequest & req,
     namespace tc = tool_checks;
     const auto started = std::chrono::steady_clock::now();
     const bool stream = req.raw_body.value("stream", false);
+    const auto include_usage = stream
+        ? openai_stream_include_usage(req.raw_body) : std::nullopt;
     const std::string tool_effort = config_.default_reasoning_effort.empty()
         ? std::string(tc::kEffort)
         : config_.default_reasoning_effort;
     const json request = tc::agent_request(req.raw_body, tool_effort);
     const json & messages = request["messages"];
+    const std::string outer_id = req.response_id;
+    const int64_t outer_created = std::chrono::duration_cast<std::chrono::seconds>(
+        std::chrono::system_clock::now().time_since_epoch()).count();
+    const std::string outer_model = config_.model_name;
 
-    // A routed request reports admission before any byte goes out, so its
-    // stream opens after the first pass; otherwise it opens now.
+    std::mutex outer_write_mu;
+    std::atomic<bool> outer_disconnected{false};
+    bool stream_opened = false;
     std::unique_ptr<SseKeepAlive> keepalive;
     auto open_stream = [&] {
-        if (!stream || keepalive) return;
-        std::string header = "HTTP/1.1 200 OK\r\n";
-        if (config_.enable_cors) header += "Access-Control-Allow-Origin: *\r\n";
-        header += "Content-Type: text/event-stream\r\nCache-Control: no-cache\r\n"
-                  "Connection: keep-alive\r\n\r\n";
-        send_all(fd, header.data(), header.size());
-        keepalive = std::make_unique<SseKeepAlive>([this, fd] {
-            return send_all(fd, kSseHeartbeat, sizeof(kSseHeartbeat) - 1);
-        });
+        if (!stream) return;
+        {
+            std::lock_guard<std::mutex> lock(outer_write_mu);
+            if (stream_opened) return;
+            stream_opened = true;
+            std::string header = "HTTP/1.1 200 OK\r\n";
+            if (config_.enable_cors) header += "Access-Control-Allow-Origin: *\r\n";
+            header += "Content-Type: text/event-stream\r\nCache-Control: no-cache\r\n"
+                      "Connection: keep-alive\r\n\r\n";
+            if (!send_all(fd, header.data(), header.size())) {
+                outer_disconnected.store(true, std::memory_order_release);
+                return;
+            }
+        }
+        keepalive = std::make_unique<SseKeepAlive>(
+            [this, fd, &outer_write_mu, &outer_disconnected] {
+                std::lock_guard<std::mutex> lock(outer_write_mu);
+                if (outer_disconnected.load(std::memory_order_acquire)) return false;
+                if (!send_all(fd, kSseHeartbeat, sizeof(kSseHeartbeat) - 1)) {
+                    outer_disconnected.store(true, std::memory_order_release);
+                    return false;
+                }
+                return true;
+            });
     };
+
+    // Direct (non-routed) requests open the outer stream immediately so queued
+    // requests still receive keep-alive heartbeats before admission; routed
+    // requests defer until admission succeeds to preserve 0-byte busy failover.
     if (!admission) open_stream();
+
+    InnerStreamSink sink;
+    sink.outer_fd = fd;
+    sink.outer_id = outer_id;
+    sink.outer_created = outer_created;
+    sink.outer_model = outer_model;
+    sink.outer_write_mu = &outer_write_mu;
+    sink.outer_disconnected = &outer_disconnected;
+    sink.on_stream_open = open_stream;
+    sink.include_usage = include_usage;
+
+    // Accumulate completion/reasoning usage across all passes in a multi-pass
+    // tool-checks turn (both streaming and non-streaming) while keeping
+    // prompt_tokens on the selected pass's basis so prompt_tokens_details and
+    // usage.timings stay consistent.
+    int passes_completed = 0;
+    int total_completion_tokens = 0;
+    int total_reasoning_tokens = 0;
+    int total_content_tokens = 0;
+    auto record_pass_usage = [&](const json & pass_resp) {
+        ++passes_completed;
+        if (pass_resp.contains("usage") && pass_resp["usage"].is_object()) {
+            const json & u = pass_resp["usage"];
+            if (u.contains("completion_tokens") && u["completion_tokens"].is_number_integer()) {
+                total_completion_tokens += u["completion_tokens"].get<int>();
+            }
+            if (u.contains("completion_tokens_details") && u["completion_tokens_details"].is_object() &&
+                u["completion_tokens_details"].contains("reasoning_tokens") &&
+                u["completion_tokens_details"]["reasoning_tokens"].is_number_integer()) {
+                total_reasoning_tokens += u["completion_tokens_details"]["reasoning_tokens"].get<int>();
+            }
+        }
+        if (pass_resp.contains("choices") && pass_resp["choices"].is_array() &&
+            !pass_resp["choices"].empty() && pass_resp["choices"][0].is_object() &&
+            pass_resp["choices"][0].contains("finish_details") &&
+            pass_resp["choices"][0]["finish_details"].is_object()) {
+            const json & fd_obj = pass_resp["choices"][0]["finish_details"];
+            if (fd_obj.contains("content_tokens") && fd_obj["content_tokens"].is_number_integer()) {
+                total_content_tokens += fd_obj["content_tokens"].get<int>();
+            }
+        }
+    };
 
     // A pass that fails leaves the reply it would have replaced. A note pass
     // (the default) keeps no checkpoint or turn of its own.
     auto pass = [&](const json & body, json & response, bool * dropped = nullptr,
                     bool note_pass = true) {
-        if (http_detail::inspect_peer_socket(fd) == http_detail::PeerSocketState::Disconnected) {
+        if (outer_disconnected.load(std::memory_order_acquire) ||
+            http_detail::inspect_peer_socket(fd) == http_detail::PeerSocketState::Disconnected) {
+            outer_disconnected.store(true, std::memory_order_release);
             return false;
         }
         int status = 0;
@@ -4096,13 +4514,17 @@ bool HttpServer::serve_with_tool_checks(SocketHandle fd, ParsedRequest & req,
         bool dropped_here = false;
         if (!inner_chat_completion(body, nullptr, status, raw, fd, &dropped_here,
                                    note_pass, &req.ordered_tools, req.client,
-                                   &waiting) ||
+                                   &waiting, stream ? &sink : nullptr) ||
             status != 200) {
             return false;
         }
         if (dropped) *dropped = dropped_here;
         response = json::parse(raw, nullptr, false);
-        return !response.is_discarded() && tc::reply_message(response) != nullptr;
+        if (response.is_discarded() || tc::reply_message(response) == nullptr) {
+            return false;
+        }
+        record_pass_usage(response);
+        return true;
     };
 
     int status = 0;
@@ -4110,24 +4532,32 @@ bool HttpServer::serve_with_tool_checks(SocketHandle fd, ParsedRequest & req,
     bool dropped_call = false;
     if (!inner_chat_completion(request, admission, status, raw, fd, &dropped_call,
                                /*note_pass=*/false, &req.ordered_tools, req.client,
-                               &waiting)) {
+                               &waiting, stream ? &sink : nullptr)) {
         return true;
     }
     json response = json::parse(raw, nullptr, false);
     json * reply = status == 200 && !response.is_discarded() ? tc::reply_message(response) : nullptr;
     if (!reply) {
         load_.leave(waiting);  // before the reply: the client's next request may follow it
-        if (keepalive) {
-            keepalive->stop();
-            raw.erase(raw.find_last_not_of(" \r\n") + 1);
-            const std::string error = "data: " + raw + "\n\ndata: [DONE]\n\n";
-            send_all(fd, error.data(), error.size());
+        if (keepalive) keepalive->stop();
+        if (stream_opened) {
+            if (!outer_disconnected.load(std::memory_order_acquire)) {
+                const size_t last_non_ws = raw.find_last_not_of(" \r\n");
+                if (last_non_ws == std::string::npos) {
+                    raw = R"({"error":{"message":"inner stream ended unexpectedly","type":"server_error"}})";
+                } else {
+                    raw.erase(last_non_ws + 1);
+                }
+                const std::string error = "data: " + raw + "\n\ndata: [DONE]\n\n";
+                send_all(fd, error.data(), error.size());
+            }
         } else {
             send_response(fd, status ? status : 500, "application/json", raw);
         }
         return true;
     }
     open_stream();
+    record_pass_usage(response);
 
     // An empty reply (the model ended its turn with no text and no call, often
     // inside its thinking) gives the agent nothing to run, and agents take it
@@ -4228,11 +4658,36 @@ bool HttpServer::serve_with_tool_checks(SocketHandle fd, ParsedRequest & req,
                  (long long) std::chrono::duration_cast<std::chrono::milliseconds>(
                      std::chrono::steady_clock::now() - started).count());
 
+    if (passes_completed > 1) {
+        if (response.contains("usage") && response["usage"].is_object()) {
+            json & u = response["usage"];
+            const int pt = u.value("prompt_tokens", 0);
+            u["completion_tokens"] = total_completion_tokens;
+            u["total_tokens"] = pt + total_completion_tokens;
+            u["completion_tokens_details"] = {{"reasoning_tokens", total_reasoning_tokens}};
+        }
+        if (response.contains("choices") && response["choices"].is_array() &&
+            !response["choices"].empty() && response["choices"][0].is_object() &&
+            response["choices"][0].contains("finish_details") &&
+            response["choices"][0]["finish_details"].is_object()) {
+            json & fd_obj = response["choices"][0]["finish_details"];
+            fd_obj["thinking_tokens"] = total_reasoning_tokens;
+            fd_obj["content_tokens"] = total_content_tokens;
+            fd_obj["total_tokens"] = total_reasoning_tokens + total_content_tokens;
+        }
+    }
+
     load_.leave(waiting);
-    if (keepalive) {
-        keepalive->stop();
-        const std::string events = tc::as_sse(response, openai_stream_include_usage(req.raw_body));
-        send_all(fd, events.data(), events.size());
+    if (keepalive) keepalive->stop();
+    if (stream_opened) {
+        if (!outer_disconnected.load(std::memory_order_acquire)) {
+            const std::string events = tc::as_sse(
+                response,
+                /*include_reasoning=*/!sink.reasoning_streamed,
+                /*include_role=*/!sink.role_emitted,
+                include_usage);
+            send_all(fd, events.data(), events.size());
+        }
     } else {
         send_response(fd, 200, "application/json", wire_json(response) + "\n");
     }
@@ -7403,7 +7858,7 @@ void HttpServer::configure_generation_io(
             output.visible_output_seen = true;
             broadcast_token(text);
         }
-        if (!req.stream || text.empty()) return true;
+        if (!req.stream) return true;
 
         for (const auto & chunk : emitter.emit_token(text, delivery == TokenDelivery::kThinkTag)) {
             if (!send_job_bytes(job, chunk.data(), chunk.size())) {
@@ -7415,6 +7870,24 @@ void HttpServer::configure_generation_io(
         // markers never terminate generation.
         return delivery == TokenDelivery::kThinkTag || !emitter.stop_hit();
     };
+}
+
+std::unique_ptr<SseEmitter> HttpServer::make_sse_emitter(
+        const ParsedRequest & req, int prompt_tokens) {
+    auto emitter = std::make_unique<SseEmitter>(
+        req.format, req.response_id, req.model,
+        prompt_tokens, req.tools,
+        chat_codec_ ? nullptr : &tool_memory_,
+        req.stop_sequences,
+        req.started_in_thinking,
+        tool_checks::tool_calls_allowed(req.tool_choice, req.tool_checks_pass));
+    emitter->set_chat_codec(chat_codec_.get());
+    emitter->set_think_tags_are_tokens(think_tags_are_tokens());
+    emitter->set_thinking_opt_in(req.thinking_opt_in);
+    if (req.stream) {
+        emitter->set_openai_stream_usage(openai_stream_include_usage(req.raw_body));
+    }
+    return emitter;
 }
 
 bool HttpServer::deliver_generation_token(
@@ -7429,10 +7902,8 @@ bool HttpServer::deliver_generation_token(
     if (delivery == TokenDelivery::kSkip) return true;
 
     // Non-stream replay counts every non-skipped token, including tokens
-    // whose decoded text is empty. Keep concurrent usage accounting aligned;
-    // streaming still has no frame to send for an empty string.
-    if (text.empty() && req.stream) return true;
-
+    // whose decoded text is empty. Keep streaming token-count accounting
+    // identical even when an empty piece produces no SSE chunks.
     const auto chunks = emitter.emit_token(text, delivery == TokenDelivery::kThinkTag);
     if (req.stream && !chunks.empty()) {
         // Disable silent-prefill heartbeats only once there is a real frame
@@ -7452,16 +7923,11 @@ void HttpServer::send_nonstream_response(
         const GenTimings & gen_timings,
         ClientSendBuffer * send_buffer,
         const luce::common::SpecAcceptanceStats * acceptance) {
-    CompletionTokenCounts counts;
-    counts.total = (int) gen_tokens.size();
     const bool is_eos = !request_ignores_eos(req) && !gen_tokens.empty() &&
         (gen_tokens.back() == tokenizer_.eos_id() ||
          gen_tokens.back() == tokenizer_.eos_chat_id());
-    emitter.emit_finish(counts.total, nullptr, n_gen_cap, is_eos);
-    const int first_content = emitter.first_content_token_index();
-    const int emitted = emitter.emit_token_count();
-    counts.reasoning = first_content < 0 ? emitted : first_content;
-    counts.content = first_content < 0 ? 0 : emitted - first_content;
+    emitter.emit_finish((int) gen_tokens.size(), nullptr, n_gen_cap, is_eos);
+    const CompletionTokenCounts counts = emitter_token_counts(emitter, (int) gen_tokens.size());
 
     GenerateResult result;
     result.tokens = gen_tokens;
@@ -7478,6 +7944,10 @@ void HttpServer::send_nonstream_response(
     // only readable now.
     if (req.dropped_tool_call_out && emitter.dropped_tool_call()) {
         *req.dropped_tool_call_out = true;
+    }
+    if (req.finalized_tool_calls_out && req.finalized_tool_calls_set) {
+        *req.finalized_tool_calls_out = emitter.tool_calls();
+        *req.finalized_tool_calls_set = true;
     }
 
     const std::string body = wire_json(response) + "\n";
@@ -7589,16 +8059,8 @@ void HttpServer::process_job(ServerJob * job) {
     }
 
     // Create SSE emitter for streaming state machine.
-    SseEmitter emitter(req.format, req.response_id, req.model,
-                       (int)req.prompt_tokens.size(), req.tools,
-                       chat_codec_ ? nullptr : &tool_memory_,
-                       req.stop_sequences,
-                       req.started_in_thinking,
-                       tool_checks::tool_calls_allowed(req.tool_choice,
-                                                       req.tool_checks_pass));
-    emitter.set_chat_codec(chat_codec_.get());
-    emitter.set_think_tags_are_tokens(think_tags_are_tokens());
-    if (req.stream) emitter.set_openai_stream_usage(openai_stream_include_usage(req.raw_body));
+    auto emitter_ptr = make_sse_emitter(req, usage_prompt_tokens(req));
+    SseEmitter & emitter = *emitter_ptr;
 
     // Emit initial SSE events only for local generation. The upstream owns
     // the proxied event sequence.
@@ -7865,7 +8327,15 @@ void HttpServer::process_job(ServerJob * job) {
          result.tokens.back() == tokenizer_.eos_chat_id());
     if (req.stream && !client_disconnected) {
         auto final_chunks = emitter.emit_finish(
-            completion_tokens, &gen_timings, n_gen_cap, is_eos, result.degenerate_decode_close);
+            completion_tokens, &gen_timings, n_gen_cap, is_eos,
+            result.degenerate_decode_close, result.budget_forced_close);
+        if (req.dropped_tool_call_out && emitter.dropped_tool_call()) {
+            *req.dropped_tool_call_out = true;
+        }
+        if (req.finalized_tool_calls_out && req.finalized_tool_calls_set) {
+            *req.finalized_tool_calls_out = emitter.tool_calls();
+            *req.finalized_tool_calls_set = true;
+        }
         remember_agent_turn(
             req, prepared, cache, result, emitter, completion_tokens,
             visible_output_seen, client_disconnected,
@@ -7883,6 +8353,10 @@ void HttpServer::process_job(ServerJob * job) {
         // only readable now.
         if (req.dropped_tool_call_out && emitter.dropped_tool_call()) {
             *req.dropped_tool_call_out = true;
+        }
+        if (req.finalized_tool_calls_out && req.finalized_tool_calls_set) {
+            *req.finalized_tool_calls_out = emitter.tool_calls();
+            *req.finalized_tool_calls_set = true;
         }
         remember_agent_turn(
             req, prepared, cache, result, emitter, completion_tokens,
