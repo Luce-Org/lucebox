@@ -429,7 +429,7 @@ GenerateResult ClusterHeadBackend::run_request(const GenerateRequest & req, cons
 
     RequestEndMsg end;
     end.request_id = request_id;
-    end.steps = (uint32_t) result.tokens.size();
+    end.steps = (uint32_t) (result.tokens.size() + result.cluster_unsent);
     end.status = result.ok() ? 0 : (int32_t) result.error->code;
     if (!control_.broadcast(make_frame(end), &err)) {
         request_fatal_exit("RequestEnd broadcast: " + err, kAbortCodeControl, request_id);

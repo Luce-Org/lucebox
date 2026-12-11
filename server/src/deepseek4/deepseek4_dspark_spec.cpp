@@ -1826,16 +1826,15 @@ bool run_deepseek4_dspark_spec_decode(
             out_tokens.push_back(t);
             if (sampling) sampling->history.push_back(t);
             n_generated++;
-            if (on_token && !on_token(t)) stop_requested = true;
+            if (on_token && !stop_requested && !on_token(t)) stop_requested = true;
             hit_eos = target.is_eos(t);
-            if (stop_requested || hit_eos) {
-                // A cluster head's local stop must not change what the ranks
-                // keep: the workers keep the whole accepted block, so the head
-                // does too (an EOS is seen by every rank at the same token).
-                if (!(cluster_spec && stop_requested && !hit_eos)) {
-                    accept = i;
-                    bonus = t;
-                }
+            // A cluster head's local stop must not change what the ranks
+            // keep or count: the workers keep the whole accepted block, so the
+            // head does too, without emitting the rest (an EOS is seen by
+            // every rank at the same token).
+            if (hit_eos || (stop_requested && !cluster_spec)) {
+                accept = i;
+                bonus = t;
                 break;
             }
         }
