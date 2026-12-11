@@ -1044,6 +1044,7 @@ private:
     // iteration-level scheduler. Admission is claim-only; this baseline
     // drains its pending prefill between decode iterations, then advances
     // active slots together in one batched step.
+    class BatchScheduler;
     void scheduler_loop(BatchEngine & engine);
     // Automatic concurrent prefix budget for `slots` checkpoints of `per_checkpoint` bytes.
     size_t concurrent_prefix_budget(size_t per_checkpoint, int slots) const;
@@ -1200,6 +1201,9 @@ private:
     // (declared before disk_cache_, which reads and adopts through it).
     BackendCheckpoints checkpoints_;
     DiskPrefixCache  disk_cache_;
+    // Concurrent-serving checkpoint adapter; declared before kv_cache_ so it
+    // outlives BatchScheduler across stop_serving() -> flush_sessions_to_disk().
+    std::optional<EngineCheckpoints> engine_checkpoints_;
     // Writing a checkpoint out when it leaves RAM, for both serving paths.
     KvCache          kv_cache_;
 

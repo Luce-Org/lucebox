@@ -10,6 +10,7 @@
 
 #include "admit_timing.h"
 #include "http_server.h"
+#include "scheduler_state.h"
 #include "common/batching/batch_engine.h"
 #include "common/output_constraint.h"
 #include "common/spec_acceptance.h"
@@ -17,17 +18,19 @@
 #include "response_error.h"
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <condition_variable>
 #include <cstdio>
 #include <cstdlib>
 #include <deque>
 #include <limits>
-#include <atomic>
 #include <memory>
 #include <mutex>
 #include <optional>
 #include <thread>
+#include <utility>
+#include <vector>
 
 namespace luce::common {
 
@@ -89,10 +92,10 @@ struct SchedSlot {
     luce::common::SpecAcceptanceStats acceptance;
 };
 
-// Outcome of one admission attempt. The three cases differ in who owns the
-// job afterwards: Admitted hands it to a slot, Deferred hands it back to the
-// caller to retry at the head of the line, Retired means the job is already
-// answered and holds nothing.
+// Outcome of one admission attempt. The cases differ in who owns the job
+// afterwards: Admitted hands it to a slot, Deferred hands it back to the
+// caller to retry at the head of the line, Loading parks it in disk_loading,
+// and Retired means the job is already answered and holds nothing.
 enum class AdmissionDisposition {
     Admitted,  // job owns an engine slot and its first token is on the wire
     Deferred,  // engine had no room; caller keeps the job and retries it first
@@ -109,113 +112,37 @@ struct PflashStageQueue {
     bool stop = false;
 };
 
-}  // namespace
+// Requests waiting for the prefix another slot is prefilling to be
+// saved (see find_prefix_leader), oldest first. They hold no slot, so
+// the line behind them keeps moving.
+struct PrefixWaiter {
+    ServerJob * job = nullptr;
+    int leader = -1;
+    uint64_t leader_order = 0;
+    int cut = 0;
+    int leader_left = 0;
+    std::chrono::steady_clock::time_point since{};
+    std::chrono::steady_clock::time_point progressed_at{};
+};
 
-void HttpServer::scheduler_loop(BatchEngine & engine) {
-    // The engine's checkpoint ids are Checkpoint ids; payloads in backend
-    // snapshot slots go through checkpoints_.
-    EngineCheckpoints engine_checkpoints(engine, checkpoints_);
-    const int n_slots = engine.slot_count();
-    // State-only backups are the engine's on this path (0: it keeps none).
-    prefix_cache_.set_state_backup_bytes(
-        engine_checkpoints.supported()
-            ? engine_checkpoints.estimate_state_bytes(engine.max_context()) : 0);
-    if (config_.concurrent_prefix_cache) {
-        if (!engine_checkpoints.supported()) {
-            prefix_cache_.disable();
-            std::fprintf(stderr,
-                "[pc] concurrent prefix cache disabled: engine does not support prefix store\n");
-        } else if (backend_.snapshot_allowance_bytes() == 0) {
-            prefix_cache_.disable();
-            std::fprintf(stderr,
-                "[pc] concurrent prefix cache disabled: backend snapshot allowance is 0 bytes\n");
-        } else if (config_.concurrent_prefix_cache_max_bytes == ServerConfig::kPrefixCacheBudgetAuto) {
-            const size_t per = engine_checkpoints.estimate_bytes(engine.max_context());
-            if (per > 0) {
-                const size_t bytes = concurrent_prefix_budget(per, n_slots);
-                if (bytes == 0) {
-                    prefix_cache_.disable();
-                    std::fprintf(stderr,
-                        "[pc] concurrent prefix cache disabled: concurrent prefix budget is 0 bytes\n");
-                } else {
-                    prefix_cache_.set_max_resident_bytes(bytes);
-                    std::fprintf(stderr,
-                        "[pc] concurrent prefix budget (auto): %zu MiB = %d slots, %zu MiB per "
-                        "checkpoint at %d tokens\n",
-                        bytes / (1024 * 1024), n_slots, per / (1024 * 1024), engine.max_context());
-                }
-            } else {
-                prefix_cache_.disable();
-                std::fprintf(stderr,
-                    "[pc] concurrent prefix cache disabled: estimated checkpoint size is 0 bytes\n");
-            }
-        } else {
-            const size_t configured = config_.concurrent_prefix_cache_max_bytes;
-            const size_t allowance = backend_.snapshot_allowance_bytes();
-            const size_t bytes = std::min(configured, allowance);
-            if (bytes == 0) {
-                prefix_cache_.disable();
-                std::fprintf(stderr,
-                    "[pc] concurrent prefix cache disabled: %s\n",
-                    allowance == 0 ? "backend snapshot allowance is 0 bytes"
-                                   : "configured budget is 0 bytes");
-            } else {
-                if (bytes < configured) {
-                    std::fprintf(stderr,
-                        "[pc] concurrent prefix budget clamped to backend allowance: %zu MiB (configured %zu MiB)\n",
-                        bytes / (1024 * 1024), configured / (1024 * 1024));
-                }
-                prefix_cache_.set_max_resident_bytes(bytes);
-            }
-        }
-    }
-    std::vector<SchedSlot> slots((size_t)n_slots);
-    uint64_t next_request_id = 1;
-    uint64_t next_admission_order = 0;
-    // Admission-deferred job (pool blocks/slots exhausted). Kept at the head
-    // of the line so FIFO order survives the deferral.
-    ServerJob * deferred = nullptr;
-    std::chrono::steady_clock::time_point deferred_retry_at{};
-    int deferred_backfill_skips = 0;
-    constexpr int kMaxDeferredBackfill = 4;
-    // Numbers each wait of the deferred job. A backfill that came back busy
-    // is marked with it and not tried again until the deferred job is
-    // retried, so it is not retried on every step and the next candidate gets
-    // its turn.
-    uint64_t deferred_wait = 1;
-    // Jobs whose disk prefix snapshot is currently being read off-thread (or
-    // waiting for the active disk read slot). Held aside so unrelated RAM-hit
-    // or cold requests are not head-of-line blocked by SSD I/O.
-    std::vector<ServerJob *> disk_loading;
-    uint64_t scheduler_step = 0;
-    int mixed_prefill_limit = 0;
-    int mixed_prefill_token_limit = 0;
-    // Requests waiting for the prefix another slot is prefilling to be
-    // saved (see find_prefix_leader), oldest first. They hold no slot, so
-    // the line behind them keeps moving.
-    struct PrefixWaiter {
-        ServerJob * job = nullptr;
-        int leader = -1;
-        uint64_t leader_order = 0;
-        int cut = 0;
-        int leader_left = 0;
-        std::chrono::steady_clock::time_point since{};
-        std::chrono::steady_clock::time_point progressed_at{};
-    };
-    std::vector<PrefixWaiter> prefix_waiters;
-    // A leader that prefills nothing for this long (parked, or starved by
-    // longer prompts) releases its waiters to prefill on their own.
-    constexpr auto kPrefixLeaderStall = std::chrono::seconds(30);
+// Final payloads of retired slots still draining to their sockets. The
+// job is signalled done only once its bytes are out (or the deadline /
+// hard error gives up) because the parked client thread closes the fd
+// the moment it wakes.
+struct DrainJob {
+    ServerJob * job = nullptr;
+    SocketHandle fd = kInvalidSocket;
+    ClientSendBuffer send_buffer;
+    std::chrono::steady_clock::time_point deadline{};
+};
 
-    // The cache plans this engine's checkpoints; whether the disk cache
-    // takes part is logged there.
-    kv_cache_.attach_engine(engine_checkpoints);
-    // Pins: disk marks checked against the catalog, and the pins with no KV
-    // for these settings queued to warm at idle.
-    kv_cache_.load_pins(
-        shared_prefix_ram_cap(engine_checkpoints.estimate_bytes(engine.max_context())),
-        engine.max_context());
+struct AdmissionCandidate {
+    ServerJob * job = nullptr;
+    ServerJob * dequeued_prev = nullptr;
+    JobSource source = JobSource::None;
+};
 
+int resolve_degenerate_repeat_guard() {
     // Degenerate-run guard shared with do_ar_decode: explicit env override,
     // else 32 when the min-tokens floor is active, else off.
     static const int repeat_guard = [] {
@@ -226,77 +153,261 @@ void HttpServer::scheduler_loop(BatchEngine & engine) {
         const char * f = std::getenv("LUCE_MIN_TOKENS");
         return (f && std::atoi(f) > 0) ? 32 : 0;
     }();
+    return repeat_guard;
+}
+
+}  // namespace
+
+// Iteration-level continuous-batching scheduler driving one BatchEngine on the
+// serving thread. Owns per-slot state, deferred-head backoff, off-thread disk
+// prefix reads, shared-prefix waiters, KV residency suspend/resume, non-blocking
+// socket drains, and optional concurrent PFlash prompt compression.
+class HttpServer::BatchScheduler {
+public:
+    BatchScheduler(HttpServer & server, BatchEngine & engine)
+        : server_(server),
+          engine_(engine),
+          engine_checkpoints_(
+              server.engine_checkpoints_.emplace(engine, server.checkpoints_)),
+          n_slots_(engine.slot_count()),
+          slots_((size_t)n_slots_),
+          offload_budget_(server.config_.decode_kv_offload_bytes),
+          max_decode_tokens_(engine.max_decode_tokens()),
+          pflash_concurrent_(server.pflash_concurrent_serving()) {
+        configure_prefix_cache();
+
+        // The cache plans this engine's checkpoints; whether the disk cache
+        // takes part is logged there.
+        server_.kv_cache_.attach_engine(engine_checkpoints_);
+        // Pins: disk marks checked against the catalog, and the pins with no KV
+        // for these settings queued to warm at idle.
+        server_.kv_cache_.load_pins(
+            server_.shared_prefix_ram_cap(
+                engine_checkpoints_.estimate_bytes(engine_.max_context())),
+            engine_.max_context());
+        server_.publish_memory_report();
+
+        // Hoisted per-iteration buffers — capacity persists across iterations.
+        step_plan_.decode.reserve((size_t)n_slots_);
+        step_plan_.prefills.reserve((size_t)n_slots_);
+        prefill_candidates_.reserve((size_t)n_slots_);
+        validation_scratch_.flags.reserve((size_t)n_slots_);
+        residents_.reserve((size_t)n_slots_);
+
+        start_pflash_worker();
+    }
+
+    ~BatchScheduler() { stop_pflash_worker(); }
+
+    BatchScheduler(const BatchScheduler &) = delete;
+    BatchScheduler & operator=(const BatchScheduler &) = delete;
+
+    // Main scheduler loop. Every iteration walks the same five phases:
+    //
+    //   1. Admit    — fill every available slot (disk loads, deferred/backfill,
+    //                 ready waiters, queue). Prefills advance inside later steps.
+    //   2. Idle     — nothing live: service drains and loop back, where the
+    //                 admission phase parks in the blocking dequeue.
+    //   3. Step     — restore parked KV when feasible, plan/reserve the resident
+    //                 cohort, and execute one batched engine step.
+    //   4. Flush    — non-blocking write of buffered chunks; stalled readers drop.
+    //   5. Reap     — service drains and retire finished slots so blocks are free.
+    void run() {
+        while (true) {
+            reap_disconnected_waiters();
+            admit_phase();
+            if (server_.stopping_.load()) break;
+
+            if (live_slots_ == 0) {
+                idle_phase();
+                continue;
+            }
+
+            retire_disconnected_slots();
+            if (live_slots_ == 0) continue;
+
+            ++scheduler_step_;
+            residency_phase();
+            if (!plan_and_reserve_step()) continue;
+
+            if (!execute_and_commit_step()) continue;
+            flush_live_slots();
+            reap_finished_slots();
+        }
+        shutdown();
+    }
+
+private:
+    static constexpr auto kPrefixLeaderStall = std::chrono::seconds(30);
+    static constexpr size_t kMaxSlotSendBuffer = 1u << 20;
+    static constexpr auto kClientStallTimeout = std::chrono::seconds(30);
+    static constexpr int kShortFirstSteps = 4;
+
+    HttpServer & server_;
+    BatchEngine & engine_;
+    EngineCheckpoints & engine_checkpoints_;
+    int n_slots_ = 0;
+    std::vector<SchedSlot> slots_;
+    uint64_t next_request_id_ = 1;
+    uint64_t next_admission_order_ = 0;
+
+    DeferredHead<ServerJob> deferred_;
+    // Jobs whose disk prefix snapshot is currently being read off-thread (or
+    // waiting for the active disk read slot). Held aside so unrelated RAM-hit
+    // or cold requests are not head-of-line blocked by SSD I/O.
+    std::vector<ServerJob *> disk_loading_;
+    std::vector<PrefixWaiter> prefix_waiters_;
+    std::vector<DrainJob> drains_;
+
+    uint64_t scheduler_step_ = 0;
+    int mixed_prefill_limit_ = 0;
+    int mixed_prefill_token_limit_ = 0;
 
     // Cached live-slot count — incremented on admit, decremented on retire.
-    // Replaces the O(n_slots) scan that was called 2-3× per iteration.
-    int live_slots = 0;
+    int live_slots_ = 0;
+    int published_live_count_ = -1;
+    int published_prefill_count_ = -1;
+    int published_parked_count_ = -1;
+    size_t published_offloaded_bytes_ = 0;
+    size_t offload_budget_ = 0;
 
-    // Capture tickets are never reused during this scheduler run.
+    // Hoisted per-step planning, validation, and victim-ranking scratch.
+    BatchEngine::StepPlan step_plan_;
+    std::vector<PrefillCandidate> prefill_candidates_;
+    StepValidationScratch validation_scratch_;
+    std::vector<ResidentCandidate> residents_;
+    size_t prefill_round_robin_start_ = 0;
 
-    int published_live_count = -1;
-    int published_prefill_count = -1, published_parked_count = -1;
-    size_t published_offloaded_bytes = 0;
-    const size_t offload_budget = config_.decode_kv_offload_bytes;
-    auto parked = [&](int slot) {
-        return offload_budget && engine.kv_offload_state(slot).parked;
-    };
-    auto publish_live_count = [&]() {
+    // Decode-turn time-sharing and short-prompt anti-starvation state.
+    std::chrono::steady_clock::time_point decode_only_until_{};
+    int max_decode_tokens_ = 0;
+    int short_first_steps_ = 0;
+    bool held_long_prompts_ = false;
+    bool long_prompt_waiting_ = false;
+    bool long_prompt_in_step_ = false;
+
+    // Concurrent PFlash compression stage.
+    bool pflash_concurrent_ = false;
+    PflashStageQueue pflash_stage_;
+    std::thread pflash_thread_;
+
+    // ── Setup & Status Helpers ──────────────────────────────────────────────
+
+    void configure_prefix_cache() {
+        // State-only backups are the engine's on this path (0: it keeps none).
+        server_.prefix_cache_.set_state_backup_bytes(
+            engine_checkpoints_.supported()
+                ? engine_checkpoints_.estimate_state_bytes(engine_.max_context()) : 0);
+        if (!server_.config_.concurrent_prefix_cache) return;
+
+        if (!engine_checkpoints_.supported()) {
+            server_.prefix_cache_.disable();
+            std::fprintf(stderr,
+                "[pc] concurrent prefix cache disabled: engine does not support prefix store\n");
+            return;
+        }
+        if (server_.backend_.snapshot_allowance_bytes() == 0) {
+            server_.prefix_cache_.disable();
+            std::fprintf(stderr,
+                "[pc] concurrent prefix cache disabled: backend snapshot allowance is 0 bytes\n");
+            return;
+        }
+        if (server_.config_.concurrent_prefix_cache_max_bytes ==
+            ServerConfig::kPrefixCacheBudgetAuto) {
+            const size_t per = engine_checkpoints_.estimate_bytes(engine_.max_context());
+            if (per > 0) {
+                const size_t bytes = server_.concurrent_prefix_budget(per, n_slots_);
+                if (bytes == 0) {
+                    server_.prefix_cache_.disable();
+                    std::fprintf(stderr,
+                        "[pc] concurrent prefix cache disabled: concurrent prefix budget is 0 bytes\n");
+                } else {
+                    server_.prefix_cache_.set_max_resident_bytes(bytes);
+                    std::fprintf(stderr,
+                        "[pc] concurrent prefix budget (auto): %zu MiB = %d slots, %zu MiB per "
+                        "checkpoint at %d tokens\n",
+                        bytes / (1024 * 1024), n_slots_, per / (1024 * 1024),
+                        engine_.max_context());
+                }
+            } else {
+                server_.prefix_cache_.disable();
+                std::fprintf(stderr,
+                    "[pc] concurrent prefix cache disabled: estimated checkpoint size is 0 bytes\n");
+            }
+            return;
+        }
+
+        const size_t configured = server_.config_.concurrent_prefix_cache_max_bytes;
+        const size_t allowance = server_.backend_.snapshot_allowance_bytes();
+        const size_t bytes = std::min(configured, allowance);
+        if (bytes == 0) {
+            server_.prefix_cache_.disable();
+            std::fprintf(stderr,
+                "[pc] concurrent prefix cache disabled: %s\n",
+                allowance == 0 ? "backend snapshot allowance is 0 bytes"
+                               : "configured budget is 0 bytes");
+        } else {
+            if (bytes < configured) {
+                std::fprintf(stderr,
+                    "[pc] concurrent prefix budget clamped to backend allowance: %zu MiB (configured %zu MiB)\n",
+                    bytes / (1024 * 1024), configured / (1024 * 1024));
+            }
+            server_.prefix_cache_.set_max_resident_bytes(bytes);
+        }
+    }
+
+    bool parked(int slot) const {
+        return offload_budget_ && engine_.kv_offload_state(slot).parked;
+    }
+
+    void publish_live_count() {
         int prefilling = 0, parked_count = 0;
         size_t bytes = 0;
-        for (int i = 0; i < n_slots; ++i) {
-            const SchedSlot & s = slots[(size_t)i];
+        for (int i = 0; i < n_slots_; ++i) {
+            const SchedSlot & s = slots_[(size_t)i];
             if (!s.job) continue;
-            const auto state = offload_budget ? engine.kv_offload_state(i)
-                                             : BatchEngine::KvOffloadState{};
+            const auto state = offload_budget_ ? engine_.kv_offload_state(i)
+                                               : BatchEngine::KvOffloadState{};
             parked_count += state.parked;
             bytes += state.bytes;
             if (s.prefilling && !state.parked) ++prefilling;
         }
-        if (live_slots == published_live_count &&
-            prefilling == published_prefill_count &&
-            parked_count == published_parked_count && bytes == published_offloaded_bytes) return;
-        published_live_count = live_slots;
-        published_prefill_count = prefilling;
-        published_parked_count = parked_count;
-        published_offloaded_bytes = bytes;
-        if (live_slots > 0) {
-            status_.set_concurrent_requests(live_slots, prefilling, parked_count, bytes);
-        } else status_.set_idle();
-        broadcast_status();
-    };
+        if (live_slots_ == published_live_count_ &&
+            prefilling == published_prefill_count_ &&
+            parked_count == published_parked_count_ &&
+            bytes == published_offloaded_bytes_) {
+            return;
+        }
+        published_live_count_ = live_slots_;
+        published_prefill_count_ = prefilling;
+        published_parked_count_ = parked_count;
+        published_offloaded_bytes_ = bytes;
+        if (live_slots_ > 0) {
+            server_.status_.set_concurrent_requests(
+                live_slots_, prefilling, parked_count, bytes);
+        } else {
+            server_.status_.set_idle();
+        }
+        server_.broadcast_status();
+    }
 
-    auto finish_job = [this](ServerJob * job) {
-        stop_job_stream(job);
+    void finish_job(ServerJob * job) {
+        server_.stop_job_stream(job);
         {
             std::lock_guard<std::mutex> lk(job->mu);
             job->done = true;
             job->cv.notify_one();
         }
-        publish_memory_report();
-    };
-    publish_memory_report();
+        server_.publish_memory_report();
+    }
 
-    // A stalled reader may buffer at most this much before being dropped.
-    constexpr size_t kMaxSlotSendBuffer = 1u << 20;
-    constexpr auto kClientStallTimeout = std::chrono::seconds(30);
+    // ── Non-blocking Drain Helpers ──────────────────────────────────────────
 
-    // Final payloads of retired slots still draining to their sockets. The
-    // job is signalled done only once its bytes are out (or the deadline /
-    // hard error gives up) because the parked client thread closes the fd
-    // the moment it wakes.
-    struct DrainJob {
-        ServerJob * job = nullptr;
-        SocketHandle fd = kInvalidSocket;
-        ClientSendBuffer send_buffer;
-        std::chrono::steady_clock::time_point deadline{};
-    };
-    std::vector<DrainJob> drains;
-
-    auto service_drains = [&]() {
-        if (drains.empty()) return;
+    void service_drains() {
+        if (drains_.empty()) return;
         const auto now = std::chrono::steady_clock::now();
-        for (size_t i = 0; i < drains.size();) {
-            DrainJob & d = drains[i];
+        for (size_t i = 0; i < drains_.size();) {
+            DrainJob & d = drains_[i];
             const size_t pending_before = d.send_buffer.pending();
             bool ok = false;
             if (d.job) {
@@ -306,24 +417,23 @@ void HttpServer::scheduler_loop(BatchEngine & engine) {
                 ok = d.send_buffer.flush(d.fd);
             }
             if (d.send_buffer.pending() < pending_before) {
-                d.deadline = std::chrono::steady_clock::now() +
-                             kClientStallTimeout;
+                d.deadline = std::chrono::steady_clock::now() + kClientStallTimeout;
             }
             if (!ok || d.send_buffer.empty() || now > d.deadline) {
                 finish_job(d.job);
-                drains[i] = std::move(drains.back());
-                drains.pop_back();
+                drains_[i] = std::move(drains_.back());
+                drains_.pop_back();
                 continue;
             }
             ++i;
         }
-    };
+    }
 
     // Non-blocking immediate response delivery for un-admitted jobs (errors,
     // n_gen_cap < 1, PFlash prep failures): flushes once without blocking and
-    // hands any remainder to `drains`, so a stalled client can never stall
+    // hands any remainder to `drains_`, so a stalled client can never stall
     // scheduler_loop.
-    auto drain_buffer = [&](ServerJob * job, ClientSendBuffer buf) {
+    void drain_buffer(ServerJob * job, ClientSendBuffer buf) {
         if (job->client_disconnected.load(std::memory_order_acquire)) {
             finish_job(job);
             return;
@@ -342,35 +452,241 @@ void HttpServer::scheduler_loop(BatchEngine & engine) {
             d.fd = job->fd;
             d.send_buffer = std::move(buf);
             d.deadline = std::chrono::steady_clock::now() + kClientStallTimeout;
-            drains.push_back(std::move(d));
+            drains_.push_back(std::move(d));
         }
-    };
-    auto send_or_drain = [&](ServerJob * job, std::string payload) {
+    }
+
+    void send_or_drain(ServerJob * job, std::string payload) {
         ClientSendBuffer buf;
         buf.append(payload);
         drain_buffer(job, std::move(buf));
-    };
+    }
+
+    // ── PFlash Staging Thread ───────────────────────────────────────────────
+
+    bool pflash_wants(const ServerJob * job) const {
+        if (!pflash_concurrent_ || job->pflash_prepared || job->req.images) {
+            return false;
+        }
+        return (int)job->req.prompt_tokens.size() >= server_.config_.pflash_threshold;
+    }
+
+    void pflash_prepare(ServerJob * job) {
+        if (job->client_disconnected.load(std::memory_order_acquire)) return;
+        const auto started = std::chrono::steady_clock::now();
+        const int raw_tokens = (int)job->req.prompt_tokens.size();
+        HttpServer::PreparedPrompt prepared = server_.prepare_prompt(job->req);
+        if (prepared.error_status != 0) {
+            job->pflash_error_status = prepared.error_status;
+            job->pflash_error = std::move(prepared.error);
+            return;
+        }
+        job->pflash_stats = std::move(prepared.pflash_stats);
+        if (prepared.max_output > 0) {
+            job->req.max_output = prepared.max_output;
+        }
+        if (prepared.compressed) {
+            job->req.client_prompt_tokens = raw_tokens;
+            job->req.prompt_tokens = std::move(prepared.tokens);
+            // A view's generation prompt is where its next turn branches off.
+            if (job->req.pin_end_token <= 0 && prepared.snapshot_cut > 0) {
+                job->req.pin_end_token = prepared.snapshot_cut;
+            }
+            // A compressed prompt is not raw history: never persist it.
+            job->req.disk_cache_policy.mode = DiskPrefixCacheMode::Off;
+        }
+        std::fprintf(stderr,
+            "[pflash-concurrent] %s: %d -> %zu tokens in %.2fs\n",
+            job->req.response_id.c_str(), raw_tokens,
+            job->req.prompt_tokens.size(),
+            std::chrono::duration<double>(
+                std::chrono::steady_clock::now() - started).count());
+    }
+
+    // Prepared jobs return to the head of the queue, behind the prepared
+    // ones already waiting there, so they keep their order.
+    void requeue_prepared(ServerJob * job) {
+        std::lock_guard<std::mutex> lk(server_.queue_mu_);
+        ServerJob ** link = &server_.queue_head_;
+        while (*link && (*link)->pflash_prepared) link = &(*link)->next;
+        job->next = *link;
+        *link = job;
+        if (!job->next) server_.queue_tail_ = job;
+        server_.queue_cv_.notify_one();
+    }
+
+    void start_pflash_worker() {
+        if (!pflash_concurrent_) return;
+        pflash_thread_ = std::thread([this] {
+            for (;;) {
+                ServerJob * job = nullptr;
+                {
+                    std::unique_lock<std::mutex> lk(pflash_stage_.mu);
+                    pflash_stage_.cv.wait(lk, [this] {
+                        return pflash_stage_.stop || !pflash_stage_.jobs.empty();
+                    });
+                    if (pflash_stage_.stop) return;
+                    job = pflash_stage_.jobs.front();
+                    pflash_stage_.jobs.pop_front();
+                }
+                pflash_prepare(job);
+                job->pflash_prepared = true;
+                requeue_prepared(job);
+            }
+        });
+    }
+
+    void stop_pflash_worker() {
+        if (!pflash_thread_.joinable()) return;
+        {
+            std::lock_guard<std::mutex> lk(pflash_stage_.mu);
+            pflash_stage_.stop = true;
+        }
+        pflash_stage_.cv.notify_all();
+        pflash_thread_.join();
+    }
+
+    // No response bytes are committed before admission, so a failed
+    // preparation answers like a failed admission.
+    void fail_preparation(ServerJob * job) {
+        if (job->report_admission && job->pflash_error_status == 400) {
+            job->admission = RoutingAdmission::unfit;
+            finish_job(job);
+            return;
+        }
+        const ParsedRequest & req = job->req;
+        std::fprintf(stderr, "[server] request failed: %s\n",
+                     job->pflash_error.c_str());
+        const ResponseError error = job->pflash_error_status == 400
+            ? ResponseError::invalid_request("invalid_request", job->pflash_error)
+            : job->pflash_error_status == 503
+            ? ResponseError::unavailable("unavailable", job->pflash_error)
+            : ResponseError::internal("server_error", job->pflash_error);
+        const json body = build_error_response(
+            req.format, error, req.response_id);
+        send_or_drain(job, server_.format_http_response(
+            response_error_http_status(error),
+            "application/json", body.dump() + "\n"));
+    }
+
+    // ── Shared-Prefix Waiters & Disconnect Handoff ──────────────────────────
+
+    // The slot whose prefill will save the deepest prefix of this prompt, at
+    // least shared_prefix_wait_min_tokens past what the prompt restores now
+    // and short of the whole prompt; -1 when no live capture is worth the wait.
+    int find_prefix_leader(const ServerJob * job) {
+        const int min_tokens = server_.config_.shared_prefix_wait_min_tokens;
+        const std::vector<int32_t> & prompt = job->req.prompt_tokens;
+        if (min_tokens <= 0 || job->req.images ||
+            !engine_checkpoints_.supported() || server_.prefix_cache_.disabled()) {
+            return -1;
+        }
+        int leader = -1, best_cut = 0;
+        for (int i = 0; i < n_slots_; ++i) {
+            const SchedSlot & s = slots_[(size_t)i];
+            if (!s.job || !s.prefilling || parked(i)) continue;
+            const int cut = s.cache_capture.target_tokens();
+            const std::vector<int32_t> & other = s.job->req.prompt_tokens;
+            if (cut < min_tokens || cut <= best_cut ||
+                cut >= (int)prompt.size() || cut > (int)other.size() ||
+                !std::equal(prompt.begin(), prompt.begin() + cut,
+                            other.begin())) {
+                continue;
+            }
+            leader = i;
+            best_cut = cut;
+        }
+        if (leader < 0) return -1;
+        const int restorable = server_.prefix_cache_.lookup_candidate(
+            prompt, (int)prompt.size() - 1).second;
+        return best_cut - restorable >= min_tokens ? leader : -1;
+    }
+
+    // The oldest waiter whose wait is over: its leader saved the prefix (or
+    // gave up on it), stopped prefilling, stalled, or its client left.
+    ServerJob * take_ready_waiter() {
+        const auto now = std::chrono::steady_clock::now();
+        for (auto it = prefix_waiters_.begin(); it != prefix_waiters_.end(); ++it) {
+            PrefixWaiter & w = *it;
+            const SchedSlot & leader = slots_[(size_t)w.leader];
+            const char * reason = nullptr;
+            if (w.job->client_disconnected.load(std::memory_order_acquire)) {
+                reason = "client left";
+            } else if (!leader.job || leader.admission_order != w.leader_order ||
+                       !leader.prefilling ||
+                       leader.cache_capture.target_tokens() != w.cut) {
+                reason = "prefix capture resolved";
+            } else if (leader.prompt_left != w.leader_left) {
+                w.leader_left = leader.prompt_left;
+                w.progressed_at = now;
+            } else if (now - w.progressed_at > kPrefixLeaderStall) {
+                reason = "leader stalled";
+            }
+            if (!reason) continue;
+            ServerJob * job = w.job;
+            std::fprintf(stderr,
+                "[pc] %s waited %.1fs for a %d-token shared prefix: %s\n",
+                job->req.response_id.c_str(),
+                std::chrono::duration<double>(now - w.since).count(),
+                w.cut, reason);
+            prefix_waiters_.erase(it);
+            return job;
+        }
+        return nullptr;
+    }
+
+    bool has_live_waiters(int leader_idx, uint64_t leader_order, int cut) const {
+        if (cut <= 0) return false;
+        for (const PrefixWaiter & w : prefix_waiters_) {
+            if (w.leader == leader_idx && w.leader_order == leader_order &&
+                w.cut == cut &&
+                !w.job->client_disconnected.load(std::memory_order_acquire)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    // Returns true when the disconnected slot stays alive as a capture_orphan
+    // to finish its shared-prefix capture for connected waiters.
+    bool handle_slot_disconnect(int idx) {
+        SchedSlot & s = slots_[(size_t)idx];
+        s.client_disconnected = true;
+        const bool keep_for_waiters =
+            s.prefilling && !parked(idx) && s.cache_capture.active() &&
+            has_live_waiters(idx, s.admission_order,
+                             s.cache_capture.target_tokens());
+        if (!keep_for_waiters) return false;
+        if (!s.capture_orphan) {
+            s.capture_orphan = true;
+            server_.stop_job_stream(s.job, &s.send_buffer);
+            s.send_buffer = ClientSendBuffer{};
+            std::fprintf(stderr,
+                "[pc] %s disconnected while prefilling %d-token shared "
+                "prefix for waiting requests — finishing capture\n",
+                s.job->req.response_id.c_str(),
+                s.cache_capture.target_tokens());
+        }
+        return true;
+    }
+
+    // ── Slot Advancement & Retirement ───────────────────────────────────────
 
     // Advances one slot by a single sampled token — the post-sample path
     // shared by the first (prefill-logits) token and every decode-step token.
-    // Note `tok` is by value but not passthrough: the shared budget may
-    // substitute a close token, and that substitute is what gets
-    // recorded, emitted, and fed back. Appends to gen_tokens, streams the
-    // delta into send_buffer, and parks the token in pending_tok as the next
-    // step's input for this slot. Sets s.finished — but never retires the
-    // slot — on EOS, gen cap, stop-sequence hit, or degenerate repetition.
-    auto advance_slot = [&](SchedSlot & s, int32_t tok) {
+    void advance_slot(SchedSlot & s, int32_t tok) {
+        const int repeat_guard = resolve_degenerate_repeat_guard();
         tok = s.budget.apply(tok).token;
         // The grammar moves with the token fed back, the budget's included.
         if (OutputConstraint * constraint = s.job->req.sampler.constraint.get()) {
             constraint->accept(tok);
         }
         s.gen_tokens.push_back(tok);
-        const bool cont = deliver_generation_token(
+        const bool cont = server_.deliver_generation_token(
             s.job, s.job->req, *s.emitter, tok, s.completion_tokens,
             s.send_buffer);
         s.pending_tok = tok;
-        if (!cont || (!request_ignores_eos(s.job->req) && engine.token_is_eos(tok)) ||
+        if (!cont || (!request_ignores_eos(s.job->req) && engine_.token_is_eos(tok)) ||
             (int)s.gen_tokens.size() >= s.n_gen_cap) {
             s.finished = true;
             return;
@@ -408,15 +724,15 @@ void HttpServer::scheduler_loop(BatchEngine & engine) {
                 }
             }
         }
-    };
+    }
 
-    auto retire_slot = [&](int idx) {
-        SchedSlot & s = slots[(size_t)idx];
+    void retire_slot(int idx) {
+        SchedSlot & s = slots_[(size_t)idx];
         if (!s.job) return;
         const ParsedRequest & req = s.job->req;
         s.cache_capture.cancel();
         // Stop monitor-thread heartbeats before queuing terminal frames.
-        stop_job_stream(s.job, &s.send_buffer);
+        server_.stop_job_stream(s.job, &s.send_buffer);
         const auto retire_now = std::chrono::steady_clock::now();
         double decode_s = 0.0;
         if (s.prefilling && s.gen_tokens.empty()) {
@@ -453,7 +769,7 @@ void HttpServer::scheduler_loop(BatchEngine & engine) {
                 ? (double)s.completion_tokens / decode_s : 0.0;
             perf.spec_decode = s.acceptance.offered() > 0;
             perf.accept_rate = s.acceptance.rate();
-            status_.record_perf(perf);
+            server_.status_.record_perf(perf);
         }
 
         if (s.error) {
@@ -466,14 +782,14 @@ void HttpServer::scheduler_loop(BatchEngine & engine) {
                 } else {
                     const json body = build_error_response(
                         req.format, *s.error, req.response_id);
-                    s.send_buffer.append(format_http_response(
+                    s.send_buffer.append(server_.format_http_response(
                         response_error_http_status(*s.error),
                         "application/json", body.dump() + "\n"));
                 }
             }
         } else if (req.stream && !s.client_disconnected) {
-            const bool is_eos = !request_ignores_eos(req) && !s.gen_tokens.empty() &&
-                engine.token_is_eos(s.gen_tokens.back());
+            const bool is_eos = !request_ignores_eos(req) &&
+                !s.gen_tokens.empty() && engine_.token_is_eos(s.gen_tokens.back());
             auto final_chunks =
                 s.emitter->emit_finish(
                     s.completion_tokens, &gen_timings,
@@ -490,15 +806,18 @@ void HttpServer::scheduler_loop(BatchEngine & engine) {
                 s.send_buffer.append(chunk);
             }
         } else if (!req.stream && !s.client_disconnected) {
-            send_nonstream_response(req, s.fd, *s.emitter, s.gen_tokens,
-                                    s.n_gen_cap, s.budget.forced_close(),
-                                    s.degenerate_close, gen_timings,
-                                    &s.send_buffer, &s.acceptance);
+            server_.send_nonstream_response(
+                req, s.fd, *s.emitter, s.gen_tokens,
+                s.n_gen_cap, s.budget.forced_close(),
+                s.degenerate_close, gen_timings,
+                &s.send_buffer, &s.acceptance);
         }
         // Before the reply goes out, which the client's next request follows.
         if (!s.error && !s.client_disconnected) {
-            remember_codec_turn(req, s.gen_tokens);
-            if (s.completion_tokens > 0) remember_tool_turn(req, s.gen_tokens, *s.emitter);
+            server_.remember_codec_turn(req, s.gen_tokens);
+            if (s.completion_tokens > 0) {
+                server_.remember_tool_turn(req, s.gen_tokens, *s.emitter);
+            }
         }
 
         const double elapsed_s = std::chrono::duration<double>(
@@ -516,14 +835,15 @@ void HttpServer::scheduler_loop(BatchEngine & engine) {
             idx, s.queue_s, s.prefill_s, decode_s,
             decode_s > 0.0 ? out_tokens / decode_s : 0.0);
 
-        engine.retire(idx);
+        engine_.retire(idx);
         // A retirement may have released the blocks the head job needs.
-        deferred_retry_at = {};
+        deferred_.clear_backoff();
         // Before the reply goes out: the client's next request finds the
         // slot free.
-        live_slots--;
-        load_.vacate(req.tool_checks_pass ? s.job->waiting : nullptr, live_slots,
-                     engine.kv_pool_tokens().free);
+        live_slots_--;
+        server_.load_.vacate(
+            req.tool_checks_pass ? s.job->waiting : nullptr,
+            live_slots_, engine_.kv_pool_tokens().free);
 
         // Hand any undrained bytes to the drain list; the job stays parked
         // until they are out (or the drain gives up).
@@ -540,7 +860,7 @@ void HttpServer::scheduler_loop(BatchEngine & engine) {
             finish_job(s.job);
         } else if (s.send_buffer.pending() > kMaxSlotSendBuffer) {
             // Non-streaming output is materialized only at retirement, after
-            // the live-slot cap check.  Do not park an oversized final
+            // the live-slot cap check. Do not park an oversized final
             // response in drains when the client cannot accept it now.
             std::fprintf(stderr,
                 "[parallel] slot %d final response exceeds client buffer "
@@ -551,30 +871,226 @@ void HttpServer::scheduler_loop(BatchEngine & engine) {
             d.job = s.job;
             d.fd = s.fd;
             d.send_buffer = std::move(s.send_buffer);
-            d.deadline = std::chrono::steady_clock::now() +
-                         kClientStallTimeout;
-            drains.push_back(std::move(d));
+            d.deadline = std::chrono::steady_clock::now() + kClientStallTimeout;
+            drains_.push_back(std::move(d));
         }
         s = SchedSlot{};
         publish_live_count();
-    };
+    }
 
-    auto admit_job = [&](ServerJob * job) -> AdmissionDisposition {
+    // ── Phase 1: Waiter Cleanup & Admission ─────────────────────────────────
+
+    void reap_disconnected_waiters() {
+        server_.kv_cache_.reap_reads();
+        // Decode grows the slots' KV every step; parking and resuming move it.
+        server_.load_.publish(live_slots_, engine_.kv_pool_tokens().free);
+        // A waiter whose client left is finished now, even while every slot
+        // is busy and nothing is admitted: the scheduler took it off the
+        // queue, so nothing else would notice.
+        for (auto it = prefix_waiters_.begin(); it != prefix_waiters_.end();) {
+            if (!it->job->client_disconnected.load(std::memory_order_acquire)) {
+                ++it;
+                continue;
+            }
+            std::fprintf(stderr,
+                "[pc] %s stopped waiting for a shared prefix: client left\n",
+                it->job->req.response_id.c_str());
+            finish_job(it->job);
+            it = prefix_waiters_.erase(it);
+        }
+        // Drop disconnected disk-loading and deferred jobs immediately so
+        // cancelled clients never hold up the head of the queue.
+        for (auto it = disk_loading_.begin(); it != disk_loading_.end();) {
+            if (!(*it)->client_disconnected.load(std::memory_order_acquire)) {
+                ++it;
+                continue;
+            }
+            server_.kv_cache_.drop_read(*it);
+            finish_job(*it);
+            it = disk_loading_.erase(it);
+        }
+        if (deferred_.active() &&
+            deferred_.job->client_disconnected.load(std::memory_order_acquire)) {
+            ServerJob * dropped = deferred_.drop();
+            server_.kv_cache_.drop_read(dropped);
+            finish_job(dropped);
+        }
+    }
+
+    size_t current_backfill_limit(std::chrono::steady_clock::time_point now,
+                                  bool backfill_blocked) const {
+        if (!deferred_.active()) return 0;
+        return deferred_.backfill_limit(
+            now, deferred_.job->req.prompt_tokens.size(),
+            engine_.kv_pool_tokens(), backfill_blocked);
+    }
+
+    AdmissionCandidate next_admission_candidate(
+        std::chrono::steady_clock::time_point now,
+        std::chrono::steady_clock::time_point & idle_admission_deadline,
+        bool & disk_loading_checked,
+        bool backfill_blocked,
+        bool prefix_aware_blocked) {
+        AdmissionCandidate cand;
+
+        // 1. Poll off-thread disk prefix reads without head-of-line
+        // blocking unrelated queued requests. Behind a deferred job only
+        // the ones that may backfill.
+        if (!disk_loading_checked && !disk_loading_.empty()) {
+            const size_t max_len = deferred_.active()
+                ? current_backfill_limit(now, backfill_blocked)
+                : std::numeric_limits<size_t>::max();
+            int ready_idx = -1;
+            int first_idx = -1;
+            for (size_t i = 0; i < disk_loading_.size(); ++i) {
+                const ServerJob * item = disk_loading_[i];
+                if (deferred_.active() &&
+                    (item->req.prompt_tokens.size() > max_len ||
+                     item->backfill_busy_wait == deferred_.wait_epoch)) {
+                    continue;
+                }
+                if (first_idx < 0) first_idx = (int)i;
+                if (server_.kv_cache_.read_done(item)) {
+                    ready_idx = (int)i;
+                    break;
+                }
+            }
+            if (ready_idx < 0 && !server_.kv_cache_.has_active_read()) {
+                ready_idx = first_idx;  // kick off the next queued disk read
+            }
+            if (ready_idx >= 0) {
+                cand.job = disk_loading_[(size_t)ready_idx];
+                disk_loading_.erase(disk_loading_.begin() + ready_idx);
+                cand.source = deferred_.active() ? JobSource::BackfilledDisk
+                                                 : JobSource::DiskLoading;
+                return cand;
+            }
+            if (!deferred_.active()) {
+                disk_loading_checked = true;
+            }
+        }
+
+        // 2. Retry the deferred job when its backoff expires; while its
+        // backoff is active, allow bounded backfilling of strictly shorter
+        // prompts that fit the currently free KV pool without starving it.
+        if (deferred_.active()) {
+            if (ServerJob * ready_deferred = deferred_.take_ready(now)) {
+                cand.job = ready_deferred;
+                cand.source = JobSource::DeferredRetry;
+                return cand;
+            }
+            if (const size_t max_short = current_backfill_limit(now, backfill_blocked)) {
+                cand.job = server_.try_dequeue_shorter_than(
+                    max_short, 16, deferred_.wait_epoch, &cand.dequeued_prev);
+                if (cand.job) {
+                    cand.source = JobSource::BackfilledQueue;
+                }
+            }
+            return cand;  // either backfilled job or empty (stop admitting)
+        }
+
+        // 3. Waiters whose shared prefix is ready (they were dequeued
+        // before anything still in the queue).
+        if (ServerJob * waiter = take_ready_waiter()) {
+            cand.job = waiter;
+            cand.source = JobSource::ReadyWaiter;
+            return cand;
+        }
+
+        // 4. Dequeue a fresh job from the queue (blocking only when fully idle).
+        if (live_slots_ == 0 && drains_.empty() && disk_loading_.empty()) {
+            // Fully idle: no stream is waiting on us, so give the scratch
+            // memory back and park in a blocking dequeue.
+            publish_live_count();
+            server_.backend_.release_scratch();
+            // Prefixes pinned while busy reach disk now, and the catalog's
+            // timed save and expiry run.
+            server_.kv_cache_.flush_pins();
+            // Then the pins with no KV here are warmed, one at a time, once
+            // the server has been idle for a moment.
+            const bool can_warm =
+                !server_.residency_released_.load(std::memory_order_acquire);
+            if (can_warm && server_.kv_cache_.warm_pending() &&
+                server_.config_.shared_prefix_warm_grace_ms > 0) {
+                cand.job = server_.dequeue_for(
+                    std::chrono::milliseconds(
+                        server_.config_.shared_prefix_warm_grace_ms));
+            }
+            while (can_warm && !cand.job && !server_.stopping_.load() &&
+                   server_.kv_cache_.warm_pending() &&
+                   !server_.has_pending_jobs() &&
+                   server_.kv_cache_.warm_next_on_engine([this] {
+                       return server_.has_pending_jobs() || server_.stopping_.load();
+                   })) {
+                server_.backend_.release_scratch();
+                server_.publish_memory_report();
+            }
+            if (!cand.job) {
+                cand.job = !server_.kv_cache_.reads_to_reap()
+                    ? server_.dequeue()
+                    : server_.dequeue_for(std::chrono::milliseconds(5));
+            }
+            if (cand.job) cand.source = JobSource::FreshWokeFromIdle;
+            return cand;
+        }
+
+        if (live_slots_ == 0 && drains_.empty()) {
+            // Disk read(s) in flight while idle: wake on new arrivals
+            // or poll disk-read completion every 2 ms.
+            cand.job = server_.dequeue_for(std::chrono::milliseconds(2));
+            if (cand.job) cand.source = JobSource::FreshQueue;
+            return cand;
+        }
+
+        // A fresh idle transition may spend its bounded batching window here;
+        // all ongoing decode paths only poll.
+        if (idle_admission_deadline > now) {
+            cand.job = server_.dequeue_for(idle_admission_deadline - now);
+            if (!cand.job) {
+                idle_admission_deadline = {};
+            } else {
+                cand.source = JobSource::FreshQueue;
+            }
+            return cand;
+        }
+
+        if (!prefix_aware_blocked && server_.kv_cache_.plans(false)) {
+            cand.job = server_.try_dequeue_prefix_aware(
+                [this](const ServerJob * item) {
+                    return server_.prefix_cache_.fast_cached_prefix_len(
+                        item->req.prompt_tokens);
+                },
+                /*max_scan=*/16, /*max_skips=*/4, /*min_gain=*/512,
+                &cand.dequeued_prev);
+            if (cand.job) {
+                cand.source = cand.dequeued_prev != nullptr
+                    ? JobSource::PromotedPrefix
+                    : JobSource::FreshQueue;
+            }
+            return cand;
+        }
+
+        cand.job = server_.try_dequeue();
+        if (cand.job) cand.source = JobSource::FreshQueue;
+        return cand;
+    }
+
+    AdmissionDisposition admit_job(ServerJob * job) {
         const ParsedRequest & req = job->req;
         const auto started_at = job->arrived_at;
         // Everything before this attempt is queue_ms: the HTTP queue, Deferred retries,
-        // a shared-prefix wait and PFlash compression (its own compress_ms is in
-        // timings.pflash). This attempt, if it is admitted, is where prefill starts.
+        // a shared-prefix wait and PFlash compression. This attempt, if admitted,
+        // is where prefill starts.
         const auto attempt_at = std::chrono::steady_clock::now();
 
         // Same thinking-budget n_gen math as the classic worker loop.
         const bool budget_active = req.thinking_opt_in;
         const int effective_think_ceiling = (req.per_req_phase1_cap >= 0)
             ? req.per_req_phase1_cap
-            : config_.think_max_tokens;
+            : server_.config_.think_max_tokens;
         const int eff_reply_for_n_gen = luce::common::reply_reserve_within(
             req.per_req_reply_budget >= 0 ? req.per_req_reply_budget
-                                          : config_.hard_limit_reply_budget,
+                                          : server_.config_.hard_limit_reply_budget,
             req.max_output);
         const int n_gen_cap = budget_active
             ? (std::min)(effective_think_ceiling + eff_reply_for_n_gen,
@@ -583,7 +1099,7 @@ void HttpServer::scheduler_loop(BatchEngine & engine) {
 
         if (n_gen_cap < 1) {
             // Degenerate ask: reply with an empty completion, no slot needed.
-            auto emitter = make_sse_emitter(req, usage_prompt_tokens(req));
+            auto emitter = server_.make_sse_emitter(req, usage_prompt_tokens(req));
             GenTimings t{
                 0.0,
                 0.0,
@@ -594,14 +1110,14 @@ void HttpServer::scheduler_loop(BatchEngine & engine) {
             };
             if (req.stream) {
                 ClientSendBuffer buf;
-                buf.append(format_sse_headers());
+                buf.append(server_.format_sse_headers());
                 for (const auto & c : emitter->emit_start()) buf.append(c);
                 for (const auto & c : emitter->emit_finish(0, &t, n_gen_cap)) buf.append(c);
                 drain_buffer(job, std::move(buf));
             } else {
                 ClientSendBuffer buf;
-                send_nonstream_response(req, job->fd, *emitter, {}, n_gen_cap,
-                                        false, false, t, &buf);
+                server_.send_nonstream_response(
+                    req, job->fd, *emitter, {}, n_gen_cap, false, false, t, &buf);
                 drain_buffer(job, std::move(buf));
             }
             return AdmissionDisposition::Retired;
@@ -614,14 +1130,15 @@ void HttpServer::scheduler_loop(BatchEngine & engine) {
                 "max_tokens=%d live=%d parallel\n",
                 req.response_id.c_str(), api_format_name(req.format),
                 req.stream ? "true" : "false", req.prompt_tokens.size(),
-                req.max_output, live_slots);
+                req.max_output, live_slots_);
         }
 
         // KvCache owns token policy; BatchEngine owns checkpoint payloads.
         // Unsupported engines never receive a plan, so cold fallback cannot
         // invalidate a valid entry.
         KvPlan cache_plan;
-        const bool prefix_supported = kv_cache_.plans(static_cast<bool>(req.images));
+        const bool prefix_supported =
+            server_.kv_cache_.plans(static_cast<bool>(req.images));
         if (prefix_supported) {
             KvPlanQuery query;
             query.owner = job;
@@ -629,31 +1146,32 @@ void HttpServer::scheduler_loop(BatchEngine & engine) {
             query.prompt = &req.prompt_tokens;
             query.disk_policy = req.disk_cache_policy;
             // The shared-prefix cut, as on the single-sequence path: found
-            // once, before this request's own region joins the ring (a
-            // request planned again after a disk read keeps it).
+            // once, before this request's own region joins the ring.
             const auto boundaries = find_all_boundaries(
-                req.prompt_tokens, prefix_cache_.chat_markers());
+                req.prompt_tokens, server_.prefix_cache_.chat_markers());
             query.precomputed_boundaries = &boundaries;
-            query.prefer_head = shared_prefixes_.prefers_head(boundaries, !req.tools.empty());
+            query.prefer_head =
+                server_.shared_prefixes_.prefers_head(boundaries, !req.tools.empty());
             query.forced_cut = req.pin_end_token;
             if (query.prefer_head && query.forced_cut <= 0) {
                 if (job->shared_prefix_cut < 0) {
-                    job->shared_prefix_cut = shared_prefixes_.cut(req.prompt_tokens, boundaries);
+                    job->shared_prefix_cut =
+                        server_.shared_prefixes_.cut(req.prompt_tokens, boundaries);
                     if (job->shared_prefix_cut > 0) {
                         std::fprintf(stderr, "[shared-prefix] %s cut=%d prompt=%zu\n",
                                      req.response_id.c_str(), job->shared_prefix_cut,
                                      req.prompt_tokens.size());
                     }
-                    kv_cache_.remember_prefix(req.prompt_tokens, boundaries);
+                    server_.kv_cache_.remember_prefix(req.prompt_tokens, boundaries);
                 }
                 query.forced_cut = job->shared_prefix_cut;
                 query.learned_cut = query.forced_cut > 0;
             }
-            query.queued_shared_prefix = [&]() {
-                return queued_shared_prefix(req.prompt_tokens);
+            query.queued_shared_prefix = [this, &req]() {
+                return server_.queued_shared_prefix(req.prompt_tokens);
             };
-            query.shared_prefix_min_tokens = config_.shared_prefix_wait_min_tokens;
-            if (kv_cache_.plan(query, cache_plan) == KvCache::PlanStatus::loading) {
+            query.shared_prefix_min_tokens = server_.config_.shared_prefix_wait_min_tokens;
+            if (server_.kv_cache_.plan(query, cache_plan) == KvCache::PlanStatus::loading) {
                 return AdmissionDisposition::Loading;
             }
         }
@@ -662,31 +1180,30 @@ void HttpServer::scheduler_loop(BatchEngine & engine) {
         // advances one chunk per engine step alongside live decode.
         const PrefixStorePlan & requested_plan = cache_plan.plan;
         auto ar = req.images
-            ? engine.admit_images(
-                  next_request_id, req.prompt_tokens, req.sampler, req.images)
+            ? engine_.admit_images(
+                  next_request_id_, req.prompt_tokens, req.sampler, req.images)
             : prefix_supported
-            ? engine.admit_with_prefix(
-                  next_request_id, req.prompt_tokens, req.sampler,
+            ? engine_.admit_with_prefix(
+                  next_request_id_, req.prompt_tokens, req.sampler,
                   requested_plan)
-            : engine.admit_bounded(
-                  next_request_id, req.prompt_tokens, req.sampler,
-                  (std::min)(n_gen_cap, engine.max_context() -
+            : engine_.admit_bounded(
+                  next_request_id_, req.prompt_tokens, req.sampler,
+                  (std::min)(n_gen_cap, engine_.max_context() -
                                             (int)req.prompt_tokens.size() + 1));
 
         const PrefixStoreAdmission & prefix = ar.prefix_store;
-        const std::string prefix_protocol_error = kv_cache_.admitted(
+        const std::string prefix_protocol_error = server_.kv_cache_.admitted(
             cache_plan, prefix,
             ar.status == BatchEngine::AdmitResult::Status::admitted,
             req.response_id.c_str());
         PrefixCaptureTxn & prepared_capture = cache_plan.capture;
         if (!prefix_protocol_error.empty()) {
             if (ar.status == BatchEngine::AdmitResult::Status::admitted)
-                engine.retire(ar.slot);
+                engine_.retire(ar.slot);
             ar.status = BatchEngine::AdmitResult::Status::failed;
             ar.error = "prefix admission protocol violation: " +
                 prefix_protocol_error;
         }
-
 
         // Invalid restore cleanup deliberately precedes the status handling
         // below. Every non-admitted outcome releases the untouched capture
@@ -701,7 +1218,7 @@ void HttpServer::scheduler_loop(BatchEngine & engine) {
                     "admission_failed", "admission failed: " + ar.error);
                 const json body = build_error_response(
                     req.format, error, req.response_id);
-                send_or_drain(job, format_http_response(
+                send_or_drain(job, server_.format_http_response(
                     response_error_http_status(error),
                     "application/json", body.dump() + "\n"));
             }
@@ -726,23 +1243,23 @@ void HttpServer::scheduler_loop(BatchEngine & engine) {
                 "admission_failed", "admission failed: " + ar.error);
             const json body = build_error_response(
                 req.format, error, req.response_id);
-            send_or_drain(job, format_http_response(
+            send_or_drain(job, server_.format_http_response(
                 response_error_http_status(error),
                 "application/json", body.dump() + "\n"));
             return AdmissionDisposition::Retired;
         }
-        next_request_id++;
-        kv_cache_.restored(cache_plan, prefix, req.prompt_tokens, req.client);
+        next_request_id_++;
+        server_.kv_cache_.restored(cache_plan, prefix, req.prompt_tokens, req.client);
 
         // Commit response bytes only after admission. A busy routed request
         // can still try another model; no tokenizer/model identity is on wire.
-        auto emitter = make_sse_emitter(req, usage_prompt_tokens(req));
+        auto emitter = server_.make_sse_emitter(req, usage_prompt_tokens(req));
         ClientSendBuffer init_send_buffer;
         bool stream_started = false;
         const auto admit_now = std::chrono::steady_clock::now();
         init_send_buffer.mark_progress(admit_now);
         if (req.stream) {
-            init_send_buffer.append(format_sse_headers());
+            init_send_buffer.append(server_.format_sse_headers());
             for (const auto & c : emitter->emit_start()) {
                 init_send_buffer.append(c);
             }
@@ -754,7 +1271,7 @@ void HttpServer::scheduler_loop(BatchEngine & engine) {
             }
             if (!ok) {
                 prepared_capture.cancel();
-                engine.retire(ar.slot);
+                engine_.retire(ar.slot);
                 finish_job(job);
                 return AdmissionDisposition::Retired;
             }
@@ -762,19 +1279,18 @@ void HttpServer::scheduler_loop(BatchEngine & engine) {
             // completely drained to the socket, preventing a heartbeat comment
             // from interleaving into partial response headers.
             if (init_send_buffer.empty()) {
-                start_job_stream(job);
+                server_.start_job_stream(job);
                 stream_started = true;
             }
         }
 
-
-        SchedSlot & s = slots[(size_t)ar.slot];
+        SchedSlot & s = slots_[(size_t)ar.slot];
         s = SchedSlot{};
         s.job = job;
         s.fd = job->fd;
         s.prefilling = true;
         s.stream_started = stream_started;
-        s.admission_order = next_admission_order++;
+        s.admission_order = next_admission_order_++;
         s.started_at = started_at;
         s.admitted_at = attempt_at;
         s.queue_s = admit_timing(started_at, attempt_at, attempt_at).queue_s;
@@ -785,486 +1301,64 @@ void HttpServer::scheduler_loop(BatchEngine & engine) {
         s.cache_capture = std::move(prepared_capture);
         s.n_gen_cap = std::min(
             n_gen_cap,
-            engine.max_context() - (int)req.prompt_tokens.size() + 1);
+            engine_.max_context() - (int)req.prompt_tokens.size() + 1);
         s.emitter = std::move(emitter);
         s.send_buffer = std::move(init_send_buffer);
-        if (budget_active && !config_.think_close_token_ids.empty() &&
-            config_.hard_limit_reply_budget > 0) {
-            s.hook.close_token_ids = config_.think_close_token_ids;
-            s.hook.marker_token_ids = config_.think_marker_token_ids;
+        if (budget_active && !server_.config_.think_close_token_ids.empty() &&
+            server_.config_.hard_limit_reply_budget > 0) {
+            s.hook.close_token_ids = server_.config_.think_close_token_ids;
+            s.hook.marker_token_ids = server_.config_.think_marker_token_ids;
             s.hook.hard_limit_remaining = eff_reply_for_n_gen;
-            s.hook.loop_repeats = config_.thinking_loop_repeats;
+            s.hook.loop_repeats = server_.config_.thinking_loop_repeats;
         }
         s.budget = luce::common::ThinkingBudget(s.hook, s.n_gen_cap);
-        live_slots++;
-        load_.seat(job->waiting, live_slots, engine.kv_pool_tokens().free);
+        live_slots_++;
+        server_.load_.seat(job->waiting, live_slots_, engine_.kv_pool_tokens().free);
         publish_live_count();
         return AdmissionDisposition::Admitted;
-    };
-
-    // The slot whose prefill will save the deepest prefix of this prompt, at
-    // least shared_prefix_wait_min_tokens past what the prompt restores now
-    // and short of the whole prompt; -1 when no live capture is worth the
-    // wait. Subagents launched together share their system prompt and tools:
-    // the first one admitted saves them, the others restore them instead of
-    // prefilling the same tokens beside it.
-    auto find_prefix_leader = [&](const ServerJob * job) {
-        const int min_tokens = config_.shared_prefix_wait_min_tokens;
-        const std::vector<int32_t> & prompt = job->req.prompt_tokens;
-        if (min_tokens <= 0 || job->req.images ||
-            !engine_checkpoints.supported() || prefix_cache_.disabled()) {
-            return -1;
-        }
-        int leader = -1, best_cut = 0;
-        for (int i = 0; i < n_slots; ++i) {
-            const SchedSlot & s = slots[(size_t)i];
-            if (!s.job || !s.prefilling || parked(i)) continue;
-            const int cut = s.cache_capture.target_tokens();
-            const std::vector<int32_t> & other = s.job->req.prompt_tokens;
-            if (cut < min_tokens || cut <= best_cut ||
-                cut >= (int)prompt.size() || cut > (int)other.size() ||
-                !std::equal(prompt.begin(), prompt.begin() + cut,
-                            other.begin())) {
-                continue;
-            }
-            leader = i;
-            best_cut = cut;
-        }
-        if (leader < 0) return -1;
-        const int restorable = prefix_cache_.lookup_candidate(
-            prompt, (int)prompt.size() - 1).second;
-        return best_cut - restorable >= min_tokens ? leader : -1;
-    };
-    // The oldest waiter whose wait is over: its leader saved the prefix (or
-    // gave up on it), stopped prefilling, stalled, or its client left.
-    auto take_ready_waiter = [&]() -> ServerJob * {
-        const auto now = std::chrono::steady_clock::now();
-        for (auto it = prefix_waiters.begin(); it != prefix_waiters.end(); ++it) {
-            PrefixWaiter & w = *it;
-            const SchedSlot & leader = slots[(size_t)w.leader];
-            const char * reason = nullptr;
-            if (w.job->client_disconnected.load(std::memory_order_acquire)) {
-                reason = "client left";
-            } else if (!leader.job || leader.admission_order != w.leader_order ||
-                       !leader.prefilling ||
-                       leader.cache_capture.target_tokens() != w.cut) {
-                reason = "prefix capture resolved";
-            } else if (leader.prompt_left != w.leader_left) {
-                w.leader_left = leader.prompt_left;
-                w.progressed_at = now;
-            } else if (now - w.progressed_at > kPrefixLeaderStall) {
-                reason = "leader stalled";
-            }
-            if (!reason) continue;
-            ServerJob * job = w.job;
-            std::fprintf(stderr,
-                "[pc] %s waited %.1fs for a %d-token shared prefix: %s\n",
-                job->req.response_id.c_str(),
-                std::chrono::duration<double>(now - w.since).count(),
-                w.cut, reason);
-            prefix_waiters.erase(it);
-            return job;
-        }
-        return nullptr;
-    };
-
-    // Scheduler loop. Every iteration walks the same five phases:
-    //
-    //   1. Admit    — fill every available slot (deferred first, then the
-    //                 queue). Their prefills advance inside later steps.
-    //   2. Idle     — nothing live: service drains and loop back, where the
-    //                 admission phase parks in the blocking dequeue.
-    //   3. Step     — advance one pending prefill chunk alongside every
-    //                 decoding slot in one engine pass.
-    //   4. Flush    — non-blocking write of the buffered chunks; readers that
-    //                 stall or overflow their buffer are dropped.
-    //   5. Reap     — service drains, then retire whatever finished this
-    //                 iteration so its blocks are free for the next admit.
-    //
-    // Exits on stopping_ (checked after admission), leaving the teardown
-    // below to answer every client still parked in a slot, drain, or queue.
-    // Hoisted per-iteration buffers — capacity persists across iterations.
-    BatchEngine::StepPlan step_plan;
-    step_plan.decode.reserve((size_t)n_slots);
-    step_plan.prefills.reserve((size_t)n_slots);
-    std::vector<PrefillCandidate> prefill_candidates;
-    prefill_candidates.reserve((size_t)n_slots);
-    StepValidationScratch validation_scratch;
-    validation_scratch.flags.reserve((size_t)n_slots);
-    size_t prefill_round_robin_start = 0;
-    // The decoding requests' turn beside a long prompt
-    // (StepPlanLimits::prefill_time_share): no prompt chunk joins a step that
-    // has them until it ends.
-    std::chrono::steady_clock::time_point decode_only_until{};
-    // Longest burst a decode output carries (0: unknown, no bursts while a
-    // thinking budget can still replace a token).
-    const int max_decode_tokens = engine.max_decode_tokens();
-    // Steps in a row that ran short prompts while longer ones waited. After
-    // kShortFirstSteps, the longer ones join the next step: short prompts
-    // arriving one after another (agents' next turns) cannot stall them.
-    constexpr int kShortFirstSteps = 4;
-    int short_first_steps = 0;
-    bool held_long_prompts = false, long_prompt_waiting = false, long_prompt_in_step = false;
-
-    // PFlash. A prompt over the compression threshold leaves the line for
-    // the compression thread: live slots keep decoding while the drafter
-    // scores it, and it comes back to the head of the queue with the prompt
-    // to serve. That thread owns what prompt preparation touches (the
-    // drafter, the chat-view store); the prefix cache stays with this
-    // thread, which measures the prompt's restorable prefix before the
-    // hand-off.
-    const bool pflash_concurrent = pflash_concurrent_serving();
-    PflashStageQueue pflash_stage;
-    auto pflash_wants = [&](const ServerJob * job) {
-        if (!pflash_concurrent || job->pflash_prepared || job->req.images) {
-            return false;
-        }
-        return (int)job->req.prompt_tokens.size() >= config_.pflash_threshold;
-    };
-    auto pflash_prepare = [this](ServerJob * job) {
-        if (job->client_disconnected.load(std::memory_order_acquire)) return;
-        const auto started = std::chrono::steady_clock::now();
-        const int raw_tokens = (int)job->req.prompt_tokens.size();
-        PreparedPrompt prepared = prepare_prompt(job->req);
-        if (prepared.error_status != 0) {
-            job->pflash_error_status = prepared.error_status;
-            job->pflash_error = std::move(prepared.error);
-            return;
-        }
-        job->pflash_stats = std::move(prepared.pflash_stats);
-        if (prepared.max_output > 0) {
-            job->req.max_output = prepared.max_output;
-        }
-        if (prepared.compressed) {
-            job->req.client_prompt_tokens = raw_tokens;
-            job->req.prompt_tokens = std::move(prepared.tokens);
-            // A view's generation prompt is where its next turn branches off.
-            if (job->req.pin_end_token <= 0 && prepared.snapshot_cut > 0) {
-                job->req.pin_end_token = prepared.snapshot_cut;
-            }
-            // A compressed prompt is not raw history: never persist it.
-            job->req.disk_cache_policy.mode = DiskPrefixCacheMode::Off;
-        }
-        std::fprintf(stderr,
-            "[pflash-concurrent] %s: %d -> %zu tokens in %.2fs\n",
-            job->req.response_id.c_str(), raw_tokens,
-            job->req.prompt_tokens.size(),
-            std::chrono::duration<double>(
-                std::chrono::steady_clock::now() - started).count());
-    };
-    // Prepared jobs return to the head of the queue, behind the prepared
-    // ones already waiting there, so they keep their order.
-    auto requeue_prepared = [this](ServerJob * job) {
-        std::lock_guard<std::mutex> lk(queue_mu_);
-        ServerJob ** link = &queue_head_;
-        while (*link && (*link)->pflash_prepared) link = &(*link)->next;
-        job->next = *link;
-        *link = job;
-        if (!job->next) queue_tail_ = job;
-        queue_cv_.notify_one();
-    };
-    std::thread pflash_thread;
-    if (pflash_concurrent) {
-        pflash_thread = std::thread([&pflash_stage, pflash_prepare,
-                                     requeue_prepared] {
-            for (;;) {
-                ServerJob * job = nullptr;
-                {
-                    std::unique_lock<std::mutex> lk(pflash_stage.mu);
-                    pflash_stage.cv.wait(lk, [&] {
-                        return pflash_stage.stop || !pflash_stage.jobs.empty();
-                    });
-                    if (pflash_stage.stop) return;
-                    job = pflash_stage.jobs.front();
-                    pflash_stage.jobs.pop_front();
-                }
-                pflash_prepare(job);
-                job->pflash_prepared = true;
-                requeue_prepared(job);
-            }
-        });
     }
-    auto stop_pflash_thread = [&]() {
-        if (!pflash_thread.joinable()) return;
-        {
-            std::lock_guard<std::mutex> lk(pflash_stage.mu);
-            pflash_stage.stop = true;
-        }
-        pflash_stage.cv.notify_all();
-        pflash_thread.join();
-    };
-    struct StopOnExit {
-        decltype(stop_pflash_thread) & stop;
-        ~StopOnExit() { stop(); }
-    } pflash_thread_guard{stop_pflash_thread};
-    // No response bytes are committed before admission, so a failed
-    // preparation answers like a failed admission.
-    auto fail_preparation = [&](ServerJob * job) {
-        if (job->report_admission && job->pflash_error_status == 400) {
-            job->admission = RoutingAdmission::unfit;
-            finish_job(job);
-            return;
-        }
-        const ParsedRequest & req = job->req;
-        std::fprintf(stderr, "[server] request failed: %s\n",
-                     job->pflash_error.c_str());
-        const ResponseError error = job->pflash_error_status == 400
-            ? ResponseError::invalid_request("invalid_request", job->pflash_error)
-            : job->pflash_error_status == 503
-            ? ResponseError::unavailable("unavailable", job->pflash_error)
-            : ResponseError::internal("server_error", job->pflash_error);
-        const json body = build_error_response(
-            req.format, error, req.response_id);
-        send_or_drain(job, format_http_response(
-            response_error_http_status(error),
-            "application/json", body.dump() + "\n"));
-    };
 
-    auto has_live_waiters = [&](int leader_idx, uint64_t leader_order, int cut) {
-        if (cut <= 0) return false;
-        for (const PrefixWaiter & w : prefix_waiters) {
-            if (w.leader == leader_idx && w.leader_order == leader_order &&
-                w.cut == cut &&
-                !w.job->client_disconnected.load(std::memory_order_acquire)) {
-                return true;
-            }
-        }
-        return false;
-    };
-
-    // Returns true when the disconnected slot stays alive as a capture_orphan
-    // to finish its shared-prefix capture for connected waiters.
-    auto handle_slot_disconnect = [&](int idx) -> bool {
-        SchedSlot & s = slots[(size_t)idx];
-        s.client_disconnected = true;
-        const bool keep_for_waiters =
-            s.prefilling && !parked(idx) && s.cache_capture.active() &&
-            has_live_waiters(idx, s.admission_order,
-                             s.cache_capture.target_tokens());
-        if (!keep_for_waiters) return false;
-        if (!s.capture_orphan) {
-            s.capture_orphan = true;
-            stop_job_stream(s.job, &s.send_buffer);
-            s.send_buffer = ClientSendBuffer{};
-            std::fprintf(stderr,
-                "[pc] %s disconnected while prefilling %d-token shared "
-                "prefix for waiting requests — finishing capture\n",
-                s.job->req.response_id.c_str(),
-                s.cache_capture.target_tokens());
-        }
-        return true;
-    };
-
-    while (true) {
-        kv_cache_.reap_reads();
-        // Decode grows the slots' KV every step; parking and resuming move it.
-        load_.publish(live_slots, engine.kv_pool_tokens().free);
-        // A waiter whose client left is finished now, even while every slot
-        // is busy and nothing is admitted: the scheduler took it off the
-        // queue, so nothing else would notice.
-        for (auto it = prefix_waiters.begin(); it != prefix_waiters.end();) {
-            if (!it->job->client_disconnected.load(std::memory_order_acquire)) {
-                ++it;
-                continue;
-            }
-            std::fprintf(stderr,
-                "[pc] %s stopped waiting for a shared prefix: client left\n",
-                it->job->req.response_id.c_str());
-            finish_job(it->job);
-            it = prefix_waiters.erase(it);
-        }
-        // Drop disconnected disk-loading and deferred jobs immediately so
-        // cancelled clients never hold up the head of the queue.
-        for (auto it = disk_loading.begin(); it != disk_loading.end();) {
-            if (!(*it)->client_disconnected.load(std::memory_order_acquire)) {
-                ++it;
-                continue;
-            }
-            kv_cache_.drop_read(*it);
-            finish_job(*it);
-            it = disk_loading.erase(it);
-        }
-        if (deferred &&
-            deferred->client_disconnected.load(std::memory_order_acquire)) {
-            kv_cache_.drop_read(deferred);
-            finish_job(deferred);
-            deferred = nullptr;
-            deferred_retry_at = {};
-            ++deferred_wait;
-        }
-        // Phase 1 — Admission: ready disk-loads, deferred head (with bounded
-        // short-prompt backfill while waiting on KV backoff), ready prefix
-        // waiters, then the queue (with bounded warm-prefix ordering).
-        // Blocking dequeue only when idle; between decode steps only a poll.
-        // Engines reject atomically when their current slot, staging, or
-        // reserved-capacity limit is reached, so policy stays model-neutral.
-        auto idle_admission_deadline =
-            std::chrono::steady_clock::time_point{};
+    void admit_phase() {
+        auto idle_admission_deadline = std::chrono::steady_clock::time_point{};
         bool disk_loading_checked = false;
         bool backfill_blocked = false;
         bool prefix_aware_blocked = false;
         int admit_attempts = 0;
-        const int max_admit_attempts = std::max(16, n_slots * 4);
-        // The longest prompt that may backfill behind the deferred job while
-        // its backoff runs, 0 for none: shorter than half of it, within the
-        // free KV pool, a bounded number of times per deferred job.
-        const auto backfill_limit = [&](std::chrono::steady_clock::time_point now) -> size_t {
-            if (!deferred || now >= deferred_retry_at || backfill_blocked ||
-                deferred_backfill_skips >= kMaxDeferredBackfill) {
-                return 0;
-            }
-            const auto pool_tok = engine.kv_pool_tokens();
-            if (pool_tok.total <= 0 || pool_tok.free <= 0) return 0;
-            return std::min<size_t>(deferred->req.prompt_tokens.size() / 2,
-                                    static_cast<size_t>(pool_tok.free));
-        };
-        while (live_slots < n_slots && !stopping_.load() &&
+        const int max_admit_attempts = std::max(16, n_slots_ * 4);
+
+        while (live_slots_ < n_slots_ && !server_.stopping_.load() &&
                admit_attempts < max_admit_attempts) {
             ++admit_attempts;
             const auto now = std::chrono::steady_clock::now();
-            ServerJob * job = nullptr;
-            ServerJob * dequeued_prev = nullptr;
-            bool woke_from_idle = false;
-            bool from_disk_loading = false;
-            bool was_deferred = false;
-            bool backfilled = false;
-            bool promoted_from_queue = false;
-
-            // 1. Poll off-thread disk prefix reads without head-of-line
-            // blocking unrelated queued requests. Behind a deferred job only
-            // the ones that may backfill.
-            if (!disk_loading_checked && !disk_loading.empty()) {
-                const size_t max_len = deferred ? backfill_limit(now)
-                                                : std::numeric_limits<size_t>::max();
-                int ready_idx = -1;
-                int first_idx = -1;
-                for (size_t i = 0; i < disk_loading.size(); ++i) {
-                    const ServerJob * cand = disk_loading[i];
-                    if (deferred && (cand->req.prompt_tokens.size() > max_len ||
-                                     cand->backfill_busy_wait == deferred_wait)) {
-                        continue;
-                    }
-                    if (first_idx < 0) first_idx = (int)i;
-                    if (kv_cache_.read_done(cand)) {
-                        ready_idx = (int)i;
-                        break;
-                    }
-                }
-                if (ready_idx < 0 && !kv_cache_.has_active_read()) {
-                    ready_idx = first_idx;  // kick off the next queued disk read
-                }
-                if (ready_idx >= 0) {
-                    job = disk_loading[(size_t)ready_idx];
-                    disk_loading.erase(disk_loading.begin() + ready_idx);
-                    from_disk_loading = true;
-                    backfilled = deferred != nullptr;
-                } else if (!deferred) {
-                    disk_loading_checked = true;
-                }
-            }
-
-            // 2. Retry the deferred job when its backoff expires; while its
-            // backoff is active, allow bounded backfilling of strictly shorter
-            // prompts that fit the currently free KV pool without starving it.
-            if (!job && deferred) {
-                if (now >= deferred_retry_at) {
-                    job = deferred;
-                    deferred = nullptr;
-                    was_deferred = true;
-                    ++deferred_wait;
-                } else if (const size_t max_short = backfill_limit(now)) {
-                    job = try_dequeue_shorter_than(max_short, 16, deferred_wait,
-                                                   &dequeued_prev);
-                    backfilled = job != nullptr;
-                    if (!job) break;
-                } else {
-                    break;
-                }
-            }
-            // 3. Waiters whose shared prefix is ready (they were dequeued
-            // before anything still in the queue).
-            if (!job) job = take_ready_waiter();
-            const bool fresh = job == nullptr;
-            if (!job) {
-                if (live_slots == 0 && drains.empty() && disk_loading.empty()) {
-                    // Fully idle: no stream is waiting on us, so give the
-                    // scratch memory back and park in a blocking dequeue.
-                    publish_live_count();
-                    backend_.release_scratch();
-                    // Prefixes pinned while busy reach disk now, and the
-                    // catalog's timed save and expiry run.
-                    kv_cache_.flush_pins();
-                    // Then the pins with no KV here are warmed, one at a
-                    // time, once the server has been idle for a moment. A
-                    // request arriving during a warm waits for its current
-                    // engine step (KvCache::warm_next_on_engine).
-                    // A released model has no caches to warm (residency.cpp).
-                    const bool can_warm = !residency_released_.load(std::memory_order_acquire);
-                    if (can_warm && kv_cache_.warm_pending() && config_.shared_prefix_warm_grace_ms > 0) {
-                        job = dequeue_for(
-                            std::chrono::milliseconds(config_.shared_prefix_warm_grace_ms));
-                    }
-                    while (can_warm && !job && !stopping_.load() && kv_cache_.warm_pending() &&
-                           !has_pending_jobs() &&
-                           kv_cache_.warm_next_on_engine([this] {
-                               return has_pending_jobs() || stopping_.load();
-                           })) {
-                        backend_.release_scratch();
-                        publish_memory_report();
-                    }
-                    if (!job) {
-                        job = !kv_cache_.reads_to_reap() ? dequeue()
-                            : dequeue_for(std::chrono::milliseconds(5));
-                    }
-                    woke_from_idle = job != nullptr;
-                } else if (live_slots == 0 && drains.empty()) {
-                    // Disk read(s) in flight while idle: wake on new arrivals
-                    // or poll disk-read completion every 2 ms.
-                    job = dequeue_for(std::chrono::milliseconds(2));
-                } else {
-                    // A fresh idle transition may spend its bounded batching
-                    // window here; all ongoing decode paths only poll.
-                    if (idle_admission_deadline > now) {
-                        job = dequeue_for(idle_admission_deadline - now);
-                        if (!job) idle_admission_deadline = {};
-                    } else if (!prefix_aware_blocked && kv_cache_.plans(false)) {
-                        job = try_dequeue_prefix_aware(
-                            [&](const ServerJob * cand) {
-                                return prefix_cache_.fast_cached_prefix_len(
-                                    cand->req.prompt_tokens);
-                            },
-                            /*max_scan=*/16, /*max_skips=*/4, /*min_gain=*/512,
-                            &dequeued_prev);
-                        promoted_from_queue = job != nullptr && dequeued_prev != nullptr;
-                    } else {
-                        job = try_dequeue();
-                    }
-                }
-            }
+            AdmissionCandidate cand = next_admission_candidate(
+                now, idle_admission_deadline, disk_loading_checked,
+                backfill_blocked, prefix_aware_blocked);
+            ServerJob * job = cand.job;
             if (!job) break;  // queue empty: go decode what is already live
+
             if (job->client_disconnected.load(std::memory_order_acquire)) {
-                kv_cache_.drop_read(job);
+                server_.kv_cache_.drop_read(job);
                 finish_job(job);
                 continue;
             }
             if (pflash_wants(job)) {
-                job->req.pflash_cached_prefix = restorable_prefix_tokens(
+                job->req.pflash_cached_prefix = server_.restorable_prefix_tokens(
                     job->req.prompt_tokens, job->req.disk_cache_policy);
                 {
-                    std::lock_guard<std::mutex> lk(pflash_stage.mu);
-                    pflash_stage.jobs.push_back(job);
+                    std::lock_guard<std::mutex> lk(pflash_stage_.mu);
+                    pflash_stage_.jobs.push_back(job);
                 }
-                pflash_stage.cv.notify_one();
+                pflash_stage_.cv.notify_one();
                 continue;
             }
             if (job->pflash_error_status != 0) {
                 fail_preparation(job);
                 continue;
             }
-            if (fresh) {
+            if (job_source_is_fresh(cand.source)) {
                 const int leader = find_prefix_leader(job);
                 if (leader >= 0) {
-                    const SchedSlot & l = slots[(size_t)leader];
+                    const SchedSlot & l = slots_[(size_t)leader];
                     const auto wnow = std::chrono::steady_clock::now();
                     PrefixWaiter w;
                     w.job = job;
@@ -1280,87 +1374,89 @@ void HttpServer::scheduler_loop(BatchEngine & engine) {
                         job->req.response_id.c_str(), w.cut,
                         l.job->req.response_id.c_str(),
                         job->req.prompt_tokens.size());
-                    prefix_waiters.push_back(w);
+                    prefix_waiters_.push_back(w);
                     continue;
                 }
             }
+
             const AdmissionDisposition outcome = admit_job(job);
             if (outcome == AdmissionDisposition::Loading) {
-                disk_loading.push_back(job);
-                if (from_disk_loading) disk_loading_checked = true;
+                disk_loading_.push_back(job);
+                if (job_source_from_disk(cand.source)) disk_loading_checked = true;
                 continue;  // non-blocking: admit other queued jobs while SSD reads
             }
             if (outcome == AdmissionDisposition::Deferred) {
-                if (backfilled) {
-                    job->backfill_busy_wait = deferred_wait;
-                    if (from_disk_loading) {
-                        disk_loading.insert(disk_loading.begin(), job);
+                if (job_source_is_backfilled(cand.source)) {
+                    job->backfill_busy_wait = deferred_.wait_epoch;
+                    if (job_source_from_disk(cand.source)) {
+                        disk_loading_.insert(disk_loading_.begin(), job);
                     } else {
-                        requeue_after(job, dequeued_prev);
+                        server_.requeue_after(job, cand.dequeued_prev);
                     }
                     backfill_blocked = true;
                     break;
                 }
-                if (promoted_from_queue) {
+                if (job_source_promoted_from_queue(cand.source)) {
                     // A promoted warm-prefix job that cannot fit must not
-                    // displace the FIFO head into `deferred`: return it to its
+                    // displace the FIFO head into `deferred_`: return it to its
                     // queue spot and let the FIFO head try next.
-                    requeue_after(job, dequeued_prev, /*undo_skips=*/true);
+                    server_.requeue_after(job, cand.dequeued_prev, /*undo_skips=*/true);
                     prefix_aware_blocked = true;
                     continue;
                 }
-                if (!was_deferred) deferred_backfill_skips = 0;
-                deferred = job;
-                deferred_retry_at = std::chrono::steady_clock::now() +
-                                    std::chrono::seconds(1);
+                deferred_.defer(
+                    job, job_source_was_deferred(cand.source),
+                    std::chrono::steady_clock::now() + std::chrono::seconds(1));
                 break;  // wait for a retire to free blocks
             }
             if (outcome == AdmissionDisposition::Admitted) {
-                if (backfilled) ++deferred_backfill_skips;
-                if (woke_from_idle && n_slots > 1 &&
-                    config_.admission_coalesce_ms > 0) {
+                if (job_source_is_backfilled(cand.source)) {
+                    deferred_.record_backfill_admitted();
+                }
+                if (job_source_woke_from_idle(cand.source) && n_slots_ > 1 &&
+                    server_.config_.admission_coalesce_ms > 0) {
                     idle_admission_deadline =
                         std::chrono::steady_clock::now() +
                         std::chrono::milliseconds(
-                            config_.admission_coalesce_ms);
+                            server_.config_.admission_coalesce_ms);
                 }
                 continue;  // fill the remaining slots before step()
             }
         }
-        if (stopping_.load()) break;
+    }
 
-        // Phase 2 — Idle: no slot to step, so only the drains need service.
-        if (live_slots == 0) {
-            service_drains();
-            if (!disk_loading.empty()) {
-                if (!drains.empty() || deferred) {
-                    std::this_thread::sleep_for(std::chrono::milliseconds(2));
-                }
-                continue;
+    // ── Phase 2: Idle & Pre-Step Cancellations ──────────────────────────────
+
+    void idle_phase() {
+        service_drains();
+        if (!disk_loading_.empty()) {
+            if (!drains_.empty() || deferred_.active()) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(2));
             }
-            if (deferred) {
-                // A defensive busy response with no live sequence must not
-                // turn the worker into a tight retry loop. Real capacity
-                // releases clear deferred_retry_at in retire_slot().
-                const auto now = std::chrono::steady_clock::now();
-                if (deferred_retry_at > now) {
-                    std::this_thread::sleep_until(std::min(
-                        deferred_retry_at, now + std::chrono::milliseconds(5)));
-                }
-                continue;
-            }
-            if (!drains.empty()) {
-                std::this_thread::sleep_for(std::chrono::milliseconds(5));
-                continue;             // keep draining; don't block in dequeue
-            }
-            continue;                 // dequeue() blocks in admission
+            return;
         }
+        if (deferred_.active()) {
+            // A defensive busy response with no live sequence must not turn
+            // the worker into a tight retry loop. Real capacity releases clear
+            // deferred_.retry_at in retire_slot().
+            const auto now = std::chrono::steady_clock::now();
+            if (deferred_.retry_at > now) {
+                std::this_thread::sleep_until(std::min(
+                    deferred_.retry_at, now + std::chrono::milliseconds(5)));
+            }
+            return;
+        }
+        if (!drains_.empty()) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        }
+    }
 
-        // Retire cancellations before spending another model step — except an
-        // orphaned prefix leader whose in-flight capture is actively awaited
-        // by connected waiters (handoff completes the capture then retires).
-        for (int i = 0; i < n_slots; ++i) {
-            SchedSlot & s = slots[(size_t)i];
+    // Retire cancellations before spending another model step — except an
+    // orphaned prefix leader whose in-flight capture is actively awaited
+    // by connected waiters (handoff completes the capture then retires).
+    void retire_disconnected_slots() {
+        for (int i = 0; i < n_slots_; ++i) {
+            SchedSlot & s = slots_[(size_t)i];
             if (!s.job) continue;
             const bool disconnected =
                 s.client_disconnected ||
@@ -1370,434 +1466,414 @@ void HttpServer::scheduler_loop(BatchEngine & engine) {
             s.finished = true;
             retire_slot(i);
         }
-        if (live_slots == 0) continue;
-        ++scheduler_step;
+    }
 
-        if (offload_budget) {
-            int resident = 0, oldest = -1;
-            for (int i = 0; i < n_slots; ++i) {
-                if (!slots[(size_t)i].job) continue;
-                if (!parked(i)) { ++resident; continue; }
-                if (oldest < 0 || slots[(size_t)i].admission_order <
-                                  slots[(size_t)oldest].admission_order) oldest = i;
-            }
-            // Drain resident requests before restoring the oldest parked slot,
-            // unless the engine reports comfortable headroom — restoring then
-            // cannot re-trigger eviction on the next step, and a parked
-            // request behind one long resident would otherwise wait the whole
-            // generation. One resume per pass keeps the cadence bounded.
-            // Repeat suspensions apply a bounded step cooldown while residents
-            // remain active to suppress ping-pong thrashing.
-            const bool cooldown_clear = oldest >= 0 &&
-                (resident == 0 || scheduler_step >= slots[(size_t)oldest].resume_after_step);
-            if (cooldown_clear &&
-                (resident == 0 || engine.kv_restore_feasible(oldest))) {
-                const bool drained = resident == 0;
-                const auto oldest_state = engine.kv_offload_state(oldest);
-                std::string error;
-                if (engine.restore_kv(oldest, error)) {
-                    auto & s = slots[(size_t)oldest];
-                    if (oldest_state.recompute) {
-                        s.prefilling = true;
-                        s.prompt_left = std::numeric_limits<int>::max();
-                        s.prompt_new = std::numeric_limits<int>::max();
-                        s.pending_tok = -1;
-                        std::fprintf(stderr,
-                            "[parallel] slot %d resumed via re-prefill\n",
-                            oldest);
-                    } else {
-                        std::fprintf(stderr,
-                            "[parallel] slot %d resumed from RAM\n", oldest);
-                    }
-                    publish_live_count();
-                } else if (!error.empty() && !oldest_state.recompute &&
-                           engine.evict_kv(oldest,
-                               slots[(size_t)oldest].pending_tok, error)) {
-                    // A checkpoint copy that fails for a real reason does not
-                    // self-heal: drop the payload and park for recompute,
-                    // keeping the request alive through its retained history.
-                    std::fprintf(stderr,
-                        "[parallel] slot %d checkpoint lost; parked for recompute\n",
-                        oldest);
-                    publish_live_count();
-                } else if (drained || !error.empty()) {
-                    // Capacity failure (empty error) with an empty cohort
-                    // means the request cannot fit even alone; recompute
-                    // cannot help either, so this remains legitimately fatal.
-                    // A real restore error that evict_kv could not convert to
-                    // recompute leaves no recovery path — also fatal, rather
-                    // than retrying a broken checkpoint every pass.
-                    auto & s = slots[(size_t)oldest];
-                    s.error = to_response_error({GenerateErrorCode::DecodeFailed,
-                        error.empty()
-                            ? "parked request cannot fit its KV state and next token in the pool"
-                            : error});
-                    retire_slot(oldest);
-                }
-                // A feasibility hint is not a reservation. Even when restore
-                // cannot proceed, let residents advance and release capacity.
+    // ── Phase 3a: Residency Restore ─────────────────────────────────────────
+
+    void residency_phase() {
+        if (!offload_budget_) return;
+        int resident = 0, oldest = -1;
+        for (int i = 0; i < n_slots_; ++i) {
+            if (!slots_[(size_t)i].job) continue;
+            if (!parked(i)) { ++resident; continue; }
+            if (oldest < 0 || slots_[(size_t)i].admission_order <
+                              slots_[(size_t)oldest].admission_order) {
+                oldest = i;
             }
         }
-
-        // Phase 3 — Build the resident cohort. Parked requests retain their
-        // socket/emitter and pending token, but never enter a device graph.
-        // A slot whose thinking loops closes it at its next single-token
-        // step: the close replaces that token, never one inside a burst.
-        const auto arm_loop_close = [&](int i) {
-            SchedSlot & s = slots[(size_t)i];
-            if (!s.budget.looping() || s.loop_close_armed) return;
-            s.budget.arm_loop_close();
-            s.loop_close_armed = true;
-            std::fprintf(stderr,
-                "[parallel] %s thinking repeats itself after %zu tokens: "
-                "closing it\n", s.job->req.response_id.c_str(),
-                s.gen_tokens.size());
-        };
-        auto build_plan = [&]() {
-            step_plan.decode.clear();
-            prefill_candidates.clear();
-            for (int i = 0; i < n_slots; ++i) {
-                const auto & s = slots[(size_t)i];
-                if (!s.job || parked(i)) continue;
-                if (!s.prefilling) {
-                    // A grammar masks one position at a time: no bursts.
-                    // While thinking, a burst must not reach the token the
-                    // budget replaces: none closes inside it.
-                    const bool budget_clear = s.budget.settled() ||
-                        (max_decode_tokens > 0 &&
-                         !s.budget.needs_ar_tail(max_decode_tokens));
-                    if (!budget_clear) arm_loop_close(i);
-                    step_plan.decode.push_back(
-                        {i, s.pending_tok,
-                         budget_clear && !s.job->req.sampler.constraint});
-                } else {
-                    prefill_candidates.push_back({i, s.admission_order});
-                }
-            }
-            if (prefill_candidates.empty()) {
-                step_plan.prefills.clear();
-                long_prompt_waiting = false;
-                held_long_prompts = false;
-                long_prompt_in_step = false;
-                return;
-            }
-            const bool decoders_turn = !step_plan.decode.empty() &&
-                std::chrono::steady_clock::now() < decode_only_until;
-            const auto limits = engine.step_plan_limits((int)step_plan.decode.size());
-            // Prompts that finish in one step go first, without the longer
-            // ones: a question asked beside a long document answers after one
-            // short forward, not after the document's next chunk.
-            const auto fits_one_step = [&](const PrefillCandidate & c) {
-                return slots[(size_t)c.slot].prompt_left <= limits.max_prefill_tokens_per_sequence;
-            };
-            long_prompt_waiting =
-                !std::all_of(prefill_candidates.begin(), prefill_candidates.end(), fits_one_step);
-            held_long_prompts = !decoders_turn && long_prompt_waiting &&
-                short_first_steps < kShortFirstSteps &&
-                std::any_of(prefill_candidates.begin(), prefill_candidates.end(), fits_one_step);
-            if (held_long_prompts) {
-                prefill_candidates.erase(std::remove_if(prefill_candidates.begin(), prefill_candidates.end(),
-                    [&](const PrefillCandidate & c) { return !fits_one_step(c); }),
-                    prefill_candidates.end());
-            }
-            if (decoders_turn) {
-                step_plan.prefills.clear();
+        // Drain resident requests before restoring the oldest parked slot,
+        // unless the engine reports comfortable headroom. Repeat suspensions
+        // apply a bounded step cooldown while residents remain active.
+        const bool cooldown_clear = oldest >= 0 &&
+            (resident == 0 || scheduler_step_ >= slots_[(size_t)oldest].resume_after_step);
+        if (!cooldown_clear || (resident != 0 && !engine_.kv_restore_feasible(oldest))) {
+            return;
+        }
+        const bool drained = resident == 0;
+        const auto oldest_state = engine_.kv_offload_state(oldest);
+        std::string error;
+        if (engine_.restore_kv(oldest, error)) {
+            auto & s = slots_[(size_t)oldest];
+            if (oldest_state.recompute) {
+                s.prefilling = true;
+                s.prompt_left = std::numeric_limits<int>::max();
+                s.prompt_new = std::numeric_limits<int>::max();
+                s.pending_tok = -1;
+                std::fprintf(stderr,
+                    "[parallel] slot %d resumed via re-prefill\n", oldest);
             } else {
-                auto effective_limits = limits;
-                if (mixed_prefill_limit > 0 && !step_plan.decode.empty()) {
-                    effective_limits.max_prefill_sequences =
-                        std::min(effective_limits.max_prefill_sequences, mixed_prefill_limit);
-                    if (mixed_prefill_token_limit > 0) {
-                        effective_limits.max_prefill_tokens_total =
-                            std::min(effective_limits.max_prefill_tokens_total, mixed_prefill_token_limit);
-                        effective_limits.max_prefill_tokens_per_sequence =
-                            std::min(effective_limits.max_prefill_tokens_per_sequence, mixed_prefill_token_limit);
-                    }
-                }
-                // Leader-first + SRPT priority: unblock prefix_waiters in 1x prefill time,
-                // and drive closest-to-done prefills to completion instead of stalling all
-                // slots in lockstep. Idle long-prefill waves concentrate across only enough
-                // slots to saturate max_prefill_tokens_total (same GPU tok/s, ~2x lower mean TTFT).
-                size_t rr_start = prefill_round_robin_start;
-                const bool anti_starve_long = !held_long_prompts && long_prompt_waiting && short_first_steps >= kShortFirstSteps;
-                if (prefill_candidates.size() > 1 && !anti_starve_long) {
-                    auto is_prefix_leader = [&](int slot_idx) {
-                        for (const auto & w : prefix_waiters) {
-                            if (w.leader == slot_idx) return true;
-                        }
-                        return false;
-                    };
-                    for (auto & c : prefill_candidates) {
-                        const uint64_t tier = is_prefix_leader(c.slot) ? 0ULL : 1ULL;
-                        const uint64_t rem = (uint64_t)std::max(0, slots[(size_t)c.slot].prompt_left);
-                        c.order = (tier << 56) | ((rem & 0xFFFFFFULL) << 32) |
-                                  (c.order & 0xFFFFFFFFULL);
-                    }
-                    if (step_plan.decode.empty() && long_prompt_waiting) {
-                        const int needed = std::max(
-                            1,
-                            (effective_limits.max_prefill_tokens_total +
-                             effective_limits.max_prefill_tokens_per_sequence - 1) /
-                                effective_limits.max_prefill_tokens_per_sequence);
-                        effective_limits.max_prefill_sequences = std::min(
-                            effective_limits.max_prefill_sequences, needed);
-                        rr_start = 0;
-                    }
-                }
-                plan_prefill_slices_in_place(
-                    prefill_candidates, effective_limits, step_plan.prefills,
-                    rr_start);
+                std::fprintf(stderr,
+                    "[parallel] slot %d resumed from RAM\n", oldest);
             }
-            long_prompt_in_step = std::any_of(step_plan.prefills.begin(), step_plan.prefills.end(),
-                [&](const PrefillSlice & slice) {
-                    return slots[(size_t)slice.slot].prompt_left > limits.max_prefill_tokens_per_sequence;
-                });
+            publish_live_count();
+        } else if (!error.empty() && !oldest_state.recompute &&
+                   engine_.evict_kv(oldest, slots_[(size_t)oldest].pending_tok, error)) {
+            // A checkpoint copy that fails for a real reason does not
+            // self-heal: drop the payload and park for recompute.
+            std::fprintf(stderr,
+                "[parallel] slot %d checkpoint lost; parked for recompute\n",
+                oldest);
+            publish_live_count();
+        } else if (drained || !error.empty()) {
+            auto & s = slots_[(size_t)oldest];
+            s.error = to_response_error({GenerateErrorCode::DecodeFailed,
+                error.empty()
+                    ? "parked request cannot fit its KV state and next token in the pool"
+                    : error});
+            retire_slot(oldest);
+        }
+    }
+
+    // ── Phase 3b: Cohort Planning & KV Reservation ──────────────────────────
+
+    void arm_loop_close(int idx) {
+        SchedSlot & s = slots_[(size_t)idx];
+        if (!s.budget.looping() || s.loop_close_armed) return;
+        s.budget.arm_loop_close();
+        s.loop_close_armed = true;
+        std::fprintf(stderr,
+            "[parallel] %s thinking repeats itself after %zu tokens: "
+            "closing it\n", s.job->req.response_id.c_str(),
+            s.gen_tokens.size());
+    }
+
+    void build_step_plan() {
+        step_plan_.decode.clear();
+        prefill_candidates_.clear();
+        for (int i = 0; i < n_slots_; ++i) {
+            const auto & s = slots_[(size_t)i];
+            if (!s.job || parked(i)) continue;
+            if (!s.prefilling) {
+                // A grammar masks one position at a time: no bursts.
+                // While thinking, a burst must not reach the token the
+                // budget replaces: none closes inside it.
+                const bool budget_clear = s.budget.settled() ||
+                    (max_decode_tokens_ > 0 &&
+                     !s.budget.needs_ar_tail(max_decode_tokens_));
+                if (!budget_clear) arm_loop_close(i);
+                step_plan_.decode.push_back(
+                    {i, s.pending_tok,
+                     budget_clear && !s.job->req.sampler.constraint});
+            } else {
+                prefill_candidates_.push_back({i, s.admission_order});
+            }
+        }
+        if (prefill_candidates_.empty()) {
+            step_plan_.prefills.clear();
+            long_prompt_waiting_ = false;
+            held_long_prompts_ = false;
+            long_prompt_in_step_ = false;
+            return;
+        }
+        const bool decoders_turn = !step_plan_.decode.empty() &&
+            std::chrono::steady_clock::now() < decode_only_until_;
+        const auto limits = engine_.step_plan_limits((int)step_plan_.decode.size());
+        const auto fits_one_step = [&](const PrefillCandidate & c) {
+            return slots_[(size_t)c.slot].prompt_left <=
+                   limits.max_prefill_tokens_per_sequence;
         };
-        build_plan();
-        while (!engine.reserve_decode(step_plan)) {
-            // A speculative burst is optional. Try a one-token round before
-            // suspending a request to make room for a wider accepted chain.
-            for (auto & input : step_plan.decode) input.allow_speculation = false;
-            if (engine.reserve_decode(step_plan)) break;
+        long_prompt_waiting_ = !std::all_of(
+            prefill_candidates_.begin(), prefill_candidates_.end(), fits_one_step);
+        held_long_prompts_ = !decoders_turn && long_prompt_waiting_ &&
+            short_first_steps_ < kShortFirstSteps &&
+            std::any_of(prefill_candidates_.begin(), prefill_candidates_.end(),
+                        fits_one_step);
+        if (held_long_prompts_) {
+            prefill_candidates_.erase(
+                std::remove_if(prefill_candidates_.begin(), prefill_candidates_.end(),
+                    [&](const PrefillCandidate & c) { return !fits_one_step(c); }),
+                prefill_candidates_.end());
+        }
+        if (decoders_turn) {
+            step_plan_.prefills.clear();
+        } else {
+            auto effective_limits = limits;
+            if (mixed_prefill_limit_ > 0 && !step_plan_.decode.empty()) {
+                effective_limits.max_prefill_sequences =
+                    std::min(effective_limits.max_prefill_sequences, mixed_prefill_limit_);
+                if (mixed_prefill_token_limit_ > 0) {
+                    effective_limits.max_prefill_tokens_total = std::min(
+                        effective_limits.max_prefill_tokens_total,
+                        mixed_prefill_token_limit_);
+                    effective_limits.max_prefill_tokens_per_sequence = std::min(
+                        effective_limits.max_prefill_tokens_per_sequence,
+                        mixed_prefill_token_limit_);
+                }
+            }
+            // Leader-first + SRPT priority: unblock prefix_waiters in 1x prefill time,
+            // and drive closest-to-done prefills to completion instead of stalling all
+            // slots in lockstep.
+            size_t rr_start = prefill_round_robin_start_;
+            const bool anti_starve_long =
+                !held_long_prompts_ && long_prompt_waiting_ &&
+                short_first_steps_ >= kShortFirstSteps;
+            if (prefill_candidates_.size() > 1 && !anti_starve_long) {
+                auto is_prefix_leader = [this](int slot_idx) {
+                    for (const auto & w : prefix_waiters_) {
+                        if (w.leader == slot_idx) return true;
+                    }
+                    return false;
+                };
+                for (auto & c : prefill_candidates_) {
+                    const uint64_t tier = is_prefix_leader(c.slot) ? 0ULL : 1ULL;
+                    const uint64_t rem =
+                        (uint64_t)std::max(0, slots_[(size_t)c.slot].prompt_left);
+                    c.order = (tier << 56) | ((rem & 0xFFFFFFULL) << 32) |
+                              (c.order & 0xFFFFFFFFULL);
+                }
+                if (step_plan_.decode.empty() && long_prompt_waiting_) {
+                    const int needed = std::max(
+                        1,
+                        (effective_limits.max_prefill_tokens_total +
+                         effective_limits.max_prefill_tokens_per_sequence - 1) /
+                            effective_limits.max_prefill_tokens_per_sequence);
+                    effective_limits.max_prefill_sequences =
+                        std::min(effective_limits.max_prefill_sequences, needed);
+                    rr_start = 0;
+                }
+            }
+            plan_prefill_slices_in_place(
+                prefill_candidates_, effective_limits, step_plan_.prefills,
+                rr_start);
+        }
+        long_prompt_in_step_ = std::any_of(
+            step_plan_.prefills.begin(), step_plan_.prefills.end(),
+            [&](const PrefillSlice & slice) {
+                return slots_[(size_t)slice.slot].prompt_left >
+                       limits.max_prefill_tokens_per_sequence;
+            });
+    }
 
-            // Drop any orphaned prefix leader directly instead of copying its
-            // KV to RAM only to retire it on the next pass (or suspending a
-            // connected client).
-            int orphan_victim = -1;
-            int64_t orphan_reclaim = -1;
-            uint64_t orphan_order = 0;
-            for (int i = 0; i < n_slots; ++i) {
-                const SchedSlot & s = slots[(size_t)i];
-                if (!s.job || !s.capture_orphan || parked(i)) continue;
-                const auto fp = engine.kv_offload_footprint(i);
-                if (orphan_victim < 0 ||
-                    fp.reclaimable_tokens > orphan_reclaim ||
-                    (fp.reclaimable_tokens == orphan_reclaim &&
-                     s.admission_order > orphan_order)) {
-                    orphan_victim = i;
-                    orphan_reclaim = fp.reclaimable_tokens;
-                    orphan_order = s.admission_order;
-                }
+    int find_orphan_eviction_victim() const {
+        int orphan_victim = -1;
+        int64_t orphan_reclaim = -1;
+        uint64_t orphan_order = 0;
+        for (int i = 0; i < n_slots_; ++i) {
+            const SchedSlot & s = slots_[(size_t)i];
+            if (!s.job || !s.capture_orphan || parked(i)) continue;
+            const auto fp = engine_.kv_offload_footprint(i);
+            if (orphan_victim < 0 ||
+                fp.reclaimable_tokens > orphan_reclaim ||
+                (fp.reclaimable_tokens == orphan_reclaim &&
+                 s.admission_order > orphan_order)) {
+                orphan_victim = i;
+                orphan_reclaim = fp.reclaimable_tokens;
+                orphan_order = s.admission_order;
             }
-            if (orphan_victim >= 0) {
-                retire_slot(orphan_victim);
-                build_plan();
-                continue;
-            }
+        }
+        return orphan_victim;
+    }
 
-            struct ResidentCandidate {
-                int slot = -1;
-                int tier = 0;  // 0: mostly exclusive/unknown, 1: mostly shared, 2: zero reclaimable
-                int64_t reclaimable = -1;
-                uint64_t order = 0;
-            };
-            std::vector<ResidentCandidate> residents;
-            size_t used_bytes = 0;
-            for (int i = 0; i < n_slots; ++i) {
-                if (!slots[(size_t)i].job) continue;
-                const auto state = engine.kv_offload_state(i);
-                used_bytes += state.bytes;
-                if (!state.parked) {
-                    const auto fp = engine.kv_offload_footprint(i);
-                    int tier = 0;
-                    if (fp.reclaimable_tokens == 0) {
-                        tier = 2;
-                    } else if (fp.reclaimable_tokens > 0 && fp.total_tokens > 0 &&
-                               fp.reclaimable_tokens * 4 < fp.total_tokens) {
-                        tier = 1;
-                    }
-                    residents.push_back({
-                        i, tier, fp.reclaimable_tokens,
-                        slots[(size_t)i].admission_order});
-                }
+    void record_suspend_backoff(int victim) {
+        SchedSlot & vs = slots_[(size_t)victim];
+        const uint64_t cooldown = suspend_cooldown_steps(++vs.suspend_count);
+        if (cooldown > 0) {
+            vs.resume_after_step = scheduler_step_ + cooldown;
+        }
+    }
+
+    // Attempts to free KV pool capacity by suspending, parking for recompute,
+    // or failing one resident victim. Returns false when no decoder victim exists.
+    bool evict_or_suspend_for_reserve() {
+        residents_.clear();
+        size_t used_bytes = 0;
+        for (int i = 0; i < n_slots_; ++i) {
+            if (!slots_[(size_t)i].job) continue;
+            const auto state = engine_.kv_offload_state(i);
+            used_bytes += state.bytes;
+            if (!state.parked) {
+                const auto fp = engine_.kv_offload_footprint(i);
+                residents_.push_back({
+                    i, classify_resident_tier(fp), fp.reclaimable_tokens,
+                    slots_[(size_t)i].admission_order});
             }
-            std::sort(residents.begin(), residents.end(),
-                [&](const ResidentCandidate & a, const ResidentCandidate & b) {
-                    if (offload_budget) {
-                        if (a.tier != b.tier) return a.tier < b.tier;
-                        if (a.tier == 1 && a.reclaimable != b.reclaimable)
-                            return a.reclaimable > b.reclaimable;
-                    }
-                    return a.order > b.order;
-                });
-            auto record_suspend_backoff = [&](int victim) {
-                SchedSlot & vs = slots[(size_t)victim];
-                // 4, 8, 16, then 32 steps from its second suspension on.
-                if (++vs.suspend_count >= 2) {
-                    vs.resume_after_step = scheduler_step +
-                        (uint64_t(4) << std::min(vs.suspend_count - 2, 3));
-                }
-            };
-            bool saved = false;
-            std::string error;
-            if (offload_budget && residents.size() > 1) {
-                const size_t available = offload_budget - std::min(offload_budget, used_bytes);
-                for (const ResidentCandidate & cand : residents) {
-                    const int victim = cand.slot;
-                    if (engine.offload_kv(victim, available, error)) {
-                        record_suspend_backoff(victim);
-                        std::fprintf(stderr, "[parallel] slot %d suspended to RAM (%zu bytes)\n",
-                                     victim, engine.kv_offload_state(victim).bytes);
-                        saved = true;
-                        publish_live_count();
-                        break;
-                    }
-                }
-            }
-            if (!saved) {
-                // No checkpoint fit the RAM cap: with recovery enabled, park
-                // the highest-priority recomputable decoder for recompute;
-                // otherwise fail the newest decoder before compute and retry
-                // the remaining cohort.
-                int victim = -1, fallback = -1;
-                for (const ResidentCandidate & cand : residents) {
-                    const int candidate = cand.slot;
-                    if (slots[(size_t)candidate].prefilling) continue;
-                    if (fallback < 0) fallback = candidate;
-                    if (offload_budget && engine.kv_recomputable(candidate)) {
-                        victim = candidate;
-                        break;
-                    }
-                }
-                if (victim < 0) victim = fallback;
-                if (victim < 0) break; // engines reserve prefills at admission
-                auto & s = slots[(size_t)victim];
-                if (offload_budget && engine.evict_kv(victim, s.pending_tok, error)) {
+        }
+        rank_resident_victims(residents_, offload_budget_ != 0);
+
+        bool saved = false;
+        std::string error;
+        if (offload_budget_ && residents_.size() > 1) {
+            const size_t available =
+                offload_budget_ - std::min(offload_budget_, used_bytes);
+            for (const ResidentCandidate & cand : residents_) {
+                const int victim = cand.slot;
+                if (engine_.offload_kv(victim, available, error)) {
                     record_suspend_backoff(victim);
                     std::fprintf(stderr,
-                        "[parallel] slot %d parked for KV recompute\n", victim);
+                        "[parallel] slot %d suspended to RAM (%zu bytes)\n",
+                        victim, engine_.kv_offload_state(victim).bytes);
+                    saved = true;
                     publish_live_count();
-                } else {
-                    s.error = to_response_error({GenerateErrorCode::DecodeFailed,
-                        error.empty()
-                            ? "paged KV pool cannot fit the request's next decode token"
-                            : "paged KV growth could not be preserved: " + error});
-                    retire_slot(victim);
+                    break;
                 }
             }
-            build_plan();
         }
-        if (!prefill_candidates.empty()) ++prefill_round_robin_start;
-        if (step_plan.decode.empty() && step_plan.prefills.empty()) continue;
-        if (held_long_prompts) ++short_first_steps;
-        else if (long_prompt_in_step || !long_prompt_waiting) short_first_steps = 0;
+        if (saved) return true;
 
-        const auto step_started = !step_plan.prefills.empty() && !step_plan.decode.empty()
-            ? std::chrono::steady_clock::now()
-            : std::chrono::steady_clock::time_point{};
-        // A result that breaks the step protocol fails the whole step.
-        const auto run_step = [&] {
-            BatchEngine::StepResult result = engine.step(step_plan);
-            const std::string protocol_error =
-                validate_step_result(step_plan, result, n_slots, validation_scratch);
-            if (!protocol_error.empty()) {
-                result.decode.clear();
-                result.prefills.clear();
-                result.state_clean = false;
-                result.error = "engine step protocol violation: " + protocol_error;
+        // No checkpoint fit the RAM cap: with recovery enabled, park the
+        // highest-priority recomputable decoder for recompute; otherwise fail
+        // the newest decoder before compute and retry the remaining cohort.
+        int victim = -1, fallback = -1;
+        for (const ResidentCandidate & cand : residents_) {
+            const int candidate = cand.slot;
+            if (slots_[(size_t)candidate].prefilling) continue;
+            if (fallback < 0) fallback = candidate;
+            if (offload_budget_ && engine_.kv_recomputable(candidate)) {
+                victim = candidate;
+                break;
             }
-            return result;
-        };
-        BatchEngine::StepResult step_result = run_step();
+        }
+        if (victim < 0) victim = fallback;
+        if (victim < 0) return false;  // engines reserve prefills at admission
 
-        // Clean mixed-step failure isolation: when a mixed prefill+decode step
-        // fails before mutating device state (e.g. mixed graph VRAM OOM), shed
-        // the prefill slices and retry decode-only so live decoding clients
-        // stay healthy instead of failing the entire batch.
-        if (!step_result.ok() && step_result.state_clean &&
-            !step_plan.decode.empty() && !step_plan.prefills.empty()) {
-            const std::vector<PrefillSlice> shed = step_plan.prefills;
-            const std::string shed_error = step_result.error;
+        auto & s = slots_[(size_t)victim];
+        if (offload_budget_ && engine_.evict_kv(victim, s.pending_tok, error)) {
+            record_suspend_backoff(victim);
             std::fprintf(stderr,
-                "[parallel] mixed step failed cleanly (%s) — shedding %zu "
-                "prefill slice(s) and retrying decode-only\n",
-                shed_error.c_str(), shed.size());
-            step_plan.prefills.clear();
-            // One token per sequence: without the prefills a chain round
-            // could reserve more pages than the step that just fit.
-            for (auto & input : step_plan.decode) input.allow_speculation = false;
-            if (engine.reserve_decode(step_plan)) {
-                step_result = run_step();
-                if (step_result.ok()) {
-                    decode_only_until = std::chrono::steady_clock::now() +
-                                        std::chrono::milliseconds(50);
-                    if (shed.size() > 1) {
-                        // Try a narrower mixed batch (both sequence count and
-                        // total prefill rows) before charging any individual
-                        // prefill with a failure strike.
-                        mixed_prefill_limit =
-                            std::max(1, static_cast<int>(shed.size()) / 2);
-                        int shed_tokens = 0;
-                        for (const PrefillSlice & slice : shed) {
-                            shed_tokens += slice.max_tokens;
-                        }
-                        mixed_prefill_token_limit = std::max(1, shed_tokens / 2);
-                    } else {
-                        SchedSlot & ps = slots[(size_t)shed[0].slot];
-                        if (ps.job && ++ps.mixed_shed_count >= 3) {
-                            ps.error = to_response_error(
-                                {GenerateErrorCode::PrefillFailed, shed_error});
-                            ps.finished = true;
-                        }
-                    }
-                }
-            }
+                "[parallel] slot %d parked for KV recompute\n", victim);
+            publish_live_count();
+        } else {
+            s.error = to_response_error({GenerateErrorCode::DecodeFailed,
+                error.empty()
+                    ? "paged KV pool cannot fit the request's next decode token"
+                    : "paged KV growth could not be preserved: " + error});
+            retire_slot(victim);
         }
+        return true;
+    }
 
-        if (!step_result.ok()) {
-            const std::string & error = step_result.error;
-            std::fprintf(stderr,
-                "[parallel] engine step failed: %s — "
-                "failing all live requests\n", error.c_str());
-            for (int i = 0; i < n_slots; i++) {
-                if (slots[(size_t)i].job) {
-                    slots[(size_t)i].error = ResponseError::internal(
-                        "engine_step_failed", error);
-                    retire_slot(i);
-                }
+    bool plan_and_reserve_step() {
+        build_step_plan();
+        while (!engine_.reserve_decode(step_plan_)) {
+            // A speculative burst is optional. Try a one-token round before
+            // suspending a request to make room for a wider accepted chain.
+            for (auto & input : step_plan_.decode) input.allow_speculation = false;
+            if (engine_.reserve_decode(step_plan_)) break;
+
+            // Drop any orphaned prefix leader directly instead of copying its
+            // KV to RAM only to retire it on the next pass.
+            const int orphan_victim = find_orphan_eviction_victim();
+            if (orphan_victim >= 0) {
+                retire_slot(orphan_victim);
+                build_step_plan();
+                continue;
             }
-            continue;
+            if (!evict_or_suspend_for_reserve()) break;
+            build_step_plan();
         }
-        // Long prompt work shares the time with the decoding requests, from
-        // its first chunk to its last; a short prompt (an agent's next turn,
-        // even when a prefix capture splits it in two forwards) does not hold
-        // them up. The work is every prompt still prefilling, not one: an
-        // agent's subagents arrive together, each prompt short, and the
-        // decoding requests beside them would otherwise wait for all of them.
-        if (!step_plan.prefills.empty()) {
-            if (!step_plan.decode.empty()) {
-                mixed_prefill_limit = 0;
-                mixed_prefill_token_limit = 0;
+        if (!prefill_candidates_.empty()) ++prefill_round_robin_start_;
+        if (step_plan_.decode.empty() && step_plan_.prefills.empty()) {
+            return false;
+        }
+        if (held_long_prompts_) {
+            ++short_first_steps_;
+        } else if (long_prompt_in_step_ || !long_prompt_waiting_) {
+            short_first_steps_ = 0;
+        }
+        return true;
+    }
+
+    // ── Phase 3c: Step Execution, Shedding & Commit ─────────────────────────
+
+    BatchEngine::StepResult run_validated_step() {
+        BatchEngine::StepResult result = engine_.step(step_plan_);
+        const std::string protocol_error =
+            validate_step_result(step_plan_, result, n_slots_, validation_scratch_);
+        if (!protocol_error.empty()) {
+            result.decode.clear();
+            result.prefills.clear();
+            result.state_clean = false;
+            result.error = "engine step protocol violation: " + protocol_error;
+        }
+        return result;
+    }
+
+    // Clean mixed-step failure isolation: when a mixed prefill+decode step
+    // fails before mutating device state (e.g. mixed graph VRAM OOM), shed
+    // the prefill slices and retry decode-only so live decoding clients stay
+    // healthy instead of failing the entire batch.
+    void try_mixed_step_shedding(BatchEngine::StepResult & step_result) {
+        if (step_result.ok() || !step_result.state_clean ||
+            step_plan_.decode.empty() || step_plan_.prefills.empty()) {
+            return;
+        }
+        const std::vector<PrefillSlice> shed = step_plan_.prefills;
+        const std::string shed_error = step_result.error;
+        std::fprintf(stderr,
+            "[parallel] mixed step failed cleanly (%s) — shedding %zu "
+            "prefill slice(s) and retrying decode-only\n",
+            shed_error.c_str(), shed.size());
+        step_plan_.prefills.clear();
+        // One token per sequence: without the prefills a chain round could
+        // reserve more pages than the step that just fit.
+        for (auto & input : step_plan_.decode) input.allow_speculation = false;
+        if (!engine_.reserve_decode(step_plan_)) return;
+
+        step_result = run_validated_step();
+        if (!step_result.ok()) return;
+
+        decode_only_until_ =
+            std::chrono::steady_clock::now() + std::chrono::milliseconds(50);
+        if (shed.size() > 1) {
+            // Try a narrower mixed batch (both sequence count and total
+            // prefill rows) before charging any individual prefill a strike.
+            mixed_prefill_limit_ =
+                std::max(1, static_cast<int>(shed.size()) / 2);
+            int shed_tokens = 0;
+            for (const PrefillSlice & slice : shed) {
+                shed_tokens += slice.max_tokens;
             }
-            const auto step_limits = engine.step_plan_limits((int)step_plan.decode.size());
-            const int long_prompt_tokens = step_limits.time_share_prompt_tokens > 0
-                ? step_limits.time_share_prompt_tokens
-                : step_limits.max_prefill_tokens_per_sequence;
-            long long prompt_work = 0;
-            for (int i = 0; i < n_slots; ++i) {
-                const SchedSlot & s = slots[(size_t)i];
-                if (s.job && s.prefilling) prompt_work += s.prompt_new;
-            }
-            const bool long_prompt = prompt_work > long_prompt_tokens;
-            for (const PrefillSlice & slice : step_plan.prefills) {
-                SchedSlot & s = slots[(size_t)slice.slot];
-                s.mixed_shed_count = 0;
-                if (s.prompt_left != std::numeric_limits<int>::max())
-                    s.prompt_left = std::max(0, s.prompt_left - slice.max_tokens);
-            }
-            if (long_prompt && !step_plan.decode.empty()) {
-                const double share = step_limits.prefill_time_share;
-                if (share > 0.0 && share < 1.0) {
-                    const auto now = std::chrono::steady_clock::now();
-                    decode_only_until = now + std::chrono::duration_cast<
-                        std::chrono::steady_clock::duration>(
-                            (now - step_started) * ((1.0 - share) / share));
-                }
+            mixed_prefill_token_limit_ = std::max(1, shed_tokens / 2);
+        } else {
+            SchedSlot & ps = slots_[(size_t)shed[0].slot];
+            if (ps.job && ++ps.mixed_shed_count >= 3) {
+                ps.error = to_response_error(
+                    {GenerateErrorCode::PrefillFailed, shed_error});
+                ps.finished = true;
             }
         }
+    }
+
+    void update_prefill_time_share(
+        std::chrono::steady_clock::time_point step_started) {
+        if (step_plan_.prefills.empty()) return;
+        if (!step_plan_.decode.empty()) {
+            mixed_prefill_limit_ = 0;
+            mixed_prefill_token_limit_ = 0;
+        }
+        const auto step_limits =
+            engine_.step_plan_limits((int)step_plan_.decode.size());
+        const int long_prompt_tokens = step_limits.time_share_prompt_tokens > 0
+            ? step_limits.time_share_prompt_tokens
+            : step_limits.max_prefill_tokens_per_sequence;
+        long long prompt_work = 0;
+        for (int i = 0; i < n_slots_; ++i) {
+            const SchedSlot & s = slots_[(size_t)i];
+            if (s.job && s.prefilling) prompt_work += s.prompt_new;
+        }
+        const bool long_prompt = prompt_work > long_prompt_tokens;
+        for (const PrefillSlice & slice : step_plan_.prefills) {
+            SchedSlot & s = slots_[(size_t)slice.slot];
+            s.mixed_shed_count = 0;
+            if (s.prompt_left != std::numeric_limits<int>::max()) {
+                s.prompt_left = std::max(0, s.prompt_left - slice.max_tokens);
+            }
+        }
+        if (long_prompt && !step_plan_.decode.empty()) {
+            const double share = step_limits.prefill_time_share;
+            if (share > 0.0 && share < 1.0) {
+                const auto now = std::chrono::steady_clock::now();
+                decode_only_until_ = now + std::chrono::duration_cast<
+                    std::chrono::steady_clock::duration>(
+                        (now - step_started) * ((1.0 - share) / share));
+            }
+        }
+    }
+
+    void commit_decode_outputs(const BatchEngine::StepResult & step_result) {
         for (const auto & out : step_result.decode) {
-            if (out.slot < 0 || out.slot >= n_slots) continue;
-            SchedSlot & s = slots[(size_t)out.slot];
+            if (out.slot < 0 || out.slot >= n_slots_) continue;
+            SchedSlot & s = slots_[(size_t)out.slot];
             if (!s.job) continue;
             if (out.failed) {
                 s.error = to_response_error(
@@ -1812,36 +1888,43 @@ void HttpServer::scheduler_loop(BatchEngine & engine) {
                 advance_slot(s, token);
                 return !s.finished;
             });
-            // Capped as the single-lane decode caps it: positions past the
-            // output budget, or past an EOS, could not be used.
             if (out.spec_offered > 0) {
                 s.acceptance.record_chain(
                     out.spec_accepted, out.spec_offered,
                     (int)(s.gen_tokens.size() - generated), room);
             }
         }
+    }
+
+    void commit_prefill_outputs(const BatchEngine::StepResult & step_result) {
         using PrefillStatus = BatchEngine::PrefillOutput::Status;
         for (const auto & out : step_result.prefills) {
-            if (out.slot < 0 || out.slot >= n_slots) continue;
-            SchedSlot & s = slots[(size_t)out.slot];
+            if (out.slot < 0 || out.slot >= n_slots_) continue;
+            SchedSlot & s = slots_[(size_t)out.slot];
             if (!s.job) continue;
             if (out.prefix_store.attempted()) {
                 const ParsedRequest & captured_req = s.job->req;
-                kv_cache_.captured(
+                server_.kv_cache_.captured(
                     s.cache_capture, out.prefix_store, captured_req.prompt_tokens,
                     captured_req.disk_cache_policy.mode,
-                    [&]() { return session_replay_blob(captured_req, nullptr); });
+                    [this, &captured_req]() {
+                        return server_.session_replay_blob(captured_req, nullptr);
+                    });
                 if (out.prefix_store.status == PrefixStoreEvent::Status::saved &&
-                    out.status != PrefillStatus::completed && out.status != PrefillStatus::failed &&
+                    out.status != PrefillStatus::completed &&
+                    out.status != PrefillStatus::failed &&
                     !s.capture_orphan && !s.cache_capture.active() &&
                     !captured_req.images) {
-                    const int committed_tok = out.prefix_store.ticket.checkpoint.tokens;
+                    const int committed_tok =
+                        out.prefix_store.ticket.checkpoint.tokens;
                     const int committed_slot =
-                        EngineCheckpoints::of(out.prefix_store.ticket.checkpoint).cache_slot();
-                    auto followup = kv_cache_.plan_followup_capture(
+                        EngineCheckpoints::of(out.prefix_store.ticket.checkpoint)
+                            .cache_slot();
+                    auto followup = server_.kv_cache_.plan_followup_capture(
                         captured_req.prompt_tokens, committed_tok, committed_slot);
                     if (followup.active() &&
-                        engine.arm_followup_capture(out.slot, followup.ticket(), committed_tok)) {
+                        engine_.arm_followup_capture(
+                            out.slot, followup.ticket(), committed_tok)) {
                         s.cache_capture = std::move(followup);
                     } else {
                         followup.cancel();
@@ -1869,149 +1952,157 @@ void HttpServer::scheduler_loop(BatchEngine & engine) {
                 publish_live_count();
                 // A prefill lane just became reusable, so the FIFO head may
                 // be admissible even though no KV blocks were retired.
-                deferred_retry_at = {};
-                // Recompute continues the same generation. Keep its original
-                // timing boundary so decode wall time includes parking and
-                // replay, matching the full response's completion-token count.
+                deferred_.clear_backoff();
+                // Recompute continues the same generation: keep its original
+                // timing boundary when gen_tokens is already non-empty.
                 if (s.gen_tokens.empty()) {
                     s.decode_started_at = std::chrono::steady_clock::now();
                     s.prefill_s = admit_timing(
                         s.started_at, s.admitted_at, s.decode_started_at).prefill_s;
                 }
                 advance_slot(s, out.token);
+            }
+        }
+    }
+
+    bool execute_and_commit_step() {
+        const auto step_started =
+            !step_plan_.prefills.empty() && !step_plan_.decode.empty()
+                ? std::chrono::steady_clock::now()
+                : std::chrono::steady_clock::time_point{};
+
+        BatchEngine::StepResult step_result = run_validated_step();
+        try_mixed_step_shedding(step_result);
+
+        if (!step_result.ok()) {
+            const std::string & error = step_result.error;
+            std::fprintf(stderr,
+                "[parallel] engine step failed: %s — "
+                "failing all live requests\n", error.c_str());
+            for (int i = 0; i < n_slots_; i++) {
+                if (slots_[(size_t)i].job) {
+                    slots_[(size_t)i].error = ResponseError::internal(
+                        "engine_step_failed", error);
+                    retire_slot(i);
+                }
+            }
+            return false;
+        }
+
+        update_prefill_time_share(step_started);
+        commit_decode_outputs(step_result);
+        commit_prefill_outputs(step_result);
+        return true;
+    }
+
+    // ── Phase 4 & 5: Non-blocking Flush & Reap ──────────────────────────────
+
+    void flush_live_slots() {
+        std::chrono::steady_clock::time_point now{};
+        bool have_now = false;
+        for (int i = 0; i < n_slots_; i++) {
+            SchedSlot & s = slots_[(size_t)i];
+            if (!s.job || s.client_disconnected || s.send_buffer.empty()) continue;
+            bool flush_ok = false;
+            {
+                std::lock_guard<std::mutex> lock(s.job->write_mu);
+                flush_ok = s.send_buffer.flush(s.fd);
+            }
+            if (!flush_ok) {
+                if (!handle_slot_disconnect(i)) {
+                    s.finished = true;
+                }
                 continue;
             }
-        }
-        // Phase 4 — Non-blocking flush of every live slot's chunks. Progress
-        // resets the stall clock; a reader that makes no progress for 30 s
-        // or lets the buffer hit the cap is dropped (its slot retires).
-        {
-            std::chrono::steady_clock::time_point now{};
-            bool have_now = false;
-            for (int i = 0; i < n_slots; i++) {
-                SchedSlot & s = slots[(size_t)i];
-                if (!s.job || s.client_disconnected || s.send_buffer.empty()) continue;
-                bool flush_ok = false;
-                {
-                    std::lock_guard<std::mutex> lock(s.job->write_mu);
-                    flush_ok = s.send_buffer.flush(s.fd);
+            if (s.send_buffer.empty()) {
+                if (s.job->req.stream && s.prefilling && !s.stream_started) {
+                    server_.start_job_stream(s.job);
+                    s.stream_started = true;
                 }
-                if (!flush_ok) {
-                    if (!handle_slot_disconnect(i)) {
-                        s.finished = true;
-                    }
-                    continue;
-                }
-                if (s.send_buffer.empty()) {
-                    if (s.job->req.stream && s.prefilling && !s.stream_started) {
-                        start_job_stream(s.job);
-                        s.stream_started = true;
-                    }
-                    continue;
-                }
-                if (!have_now) {
-                    now = std::chrono::steady_clock::now();
-                    have_now = true;
-                }
-                if (s.send_buffer.should_drop(now, kClientStallTimeout,
-                                              kMaxSlotSendBuffer)) {
-                    std::fprintf(stderr,
-                        "[parallel] slot %d client stalled — dropping stream\n", i);
-                    if (!handle_slot_disconnect(i)) {
-                        s.finished = true;
-                    }
+                continue;
+            }
+            if (!have_now) {
+                now = std::chrono::steady_clock::now();
+                have_now = true;
+            }
+            if (s.send_buffer.should_drop(now, kClientStallTimeout,
+                                          kMaxSlotSendBuffer)) {
+                std::fprintf(stderr,
+                    "[parallel] slot %d client stalled — dropping stream\n", i);
+                if (!handle_slot_disconnect(i)) {
+                    s.finished = true;
                 }
             }
         }
-        // Phase 5 — Reap: finish the drains, then hand back the blocks of
-        // every slot that ended this iteration so the next admit can use them.
+    }
+
+    void reap_finished_slots() {
         service_drains();
-        for (int i = 0; i < n_slots; i++) {
-            if (slots[(size_t)i].job && slots[(size_t)i].finished) {
+        for (int i = 0; i < n_slots_; i++) {
+            if (slots_[(size_t)i].job && slots_[(size_t)i].finished) {
                 retire_slot(i);
             }
         }
     }
 
-    // A prompt still being compressed returns to the queue below; the ones
-    // not started yet are answered here.
-    stop_pflash_thread();
-    for (ServerJob * waiting : pflash_stage.jobs) {
-        const ParsedRequest & req = waiting->req;
+    // ── Shutdown ────────────────────────────────────────────────────────────
+
+    void fail_shutdown_job(ServerJob * job) {
+        const ParsedRequest & req = job->req;
         const ResponseError error = ResponseError::unavailable(
             "server_shutting_down", "server shutting down");
         const json body = build_error_response(
             req.format, error, req.response_id);
-        send_response(waiting->fd, response_error_http_status(error),
+        server_.send_response(job->fd, response_error_http_status(error),
                       "application/json", body.dump() + "\n");
-        finish_job(waiting);
+        finish_job(job);
     }
-    pflash_stage.jobs.clear();
 
-    kv_cache_.join_reads();
+    void shutdown() {
+        // A prompt still being compressed returns to the queue below; the ones
+        // not started yet are answered here.
+        stop_pflash_worker();
+        for (ServerJob * waiting : pflash_stage_.jobs) {
+            fail_shutdown_job(waiting);
+        }
+        pflash_stage_.jobs.clear();
 
-    // Shutdown: unblock every parked client thread.
-    for (int i = 0; i < n_slots; i++) {
-        if (slots[(size_t)i].job) {
-            slots[(size_t)i].error = ResponseError::unavailable(
-                "server_shutting_down", "server shutting down");
-            retire_slot(i);
+        server_.kv_cache_.join_reads();
+
+        // Shutdown: unblock every parked client thread.
+        for (int i = 0; i < n_slots_; i++) {
+            if (slots_[(size_t)i].job) {
+                slots_[(size_t)i].error = ResponseError::unavailable(
+                    "server_shutting_down", "server shutting down");
+                retire_slot(i);
+            }
+        }
+        service_drains();
+        for (DrainJob & d : drains_) finish_job(d.job);
+        drains_.clear();
+
+        for (const PrefixWaiter & w : prefix_waiters_) {
+            fail_shutdown_job(w.job);
+        }
+        prefix_waiters_.clear();
+        for (ServerJob * loading : disk_loading_) {
+            fail_shutdown_job(loading);
+        }
+        disk_loading_.clear();
+        if (ServerJob * d = deferred_.drop()) {
+            fail_shutdown_job(d);
+        }
+        // Drain the raw queue before returning so run() does not hit its
+        // client-shutdown timeout.
+        while (ServerJob * queued = server_.take_queued_job()) {
+            fail_shutdown_job(queued);
         }
     }
-    service_drains();
-    for (DrainJob & d : drains) finish_job(d.job);
-    drains.clear();
-    // Neither has a response committed: both are answered like the queue.
-    for (const PrefixWaiter & w : prefix_waiters) {
-        const ParsedRequest & req = w.job->req;
-        const ResponseError error = ResponseError::unavailable(
-            "server_shutting_down", "server shutting down");
-        const json body = build_error_response(
-            req.format, error, req.response_id);
-        send_response(w.job->fd, response_error_http_status(error),
-                      "application/json", body.dump() + "\n");
-        finish_job(w.job);
-    }
-    prefix_waiters.clear();
-    for (ServerJob * loading : disk_loading) {
-        const ParsedRequest & req = loading->req;
-        const ResponseError error = ResponseError::unavailable(
-            "server_shutting_down", "server shutting down");
-        const json body = build_error_response(
-            req.format, error, req.response_id);
-        send_response(loading->fd, response_error_http_status(error),
-                      "application/json", body.dump() + "\n");
-        finish_job(loading);
-    }
-    disk_loading.clear();
-    if (deferred) {
-        // No response has been committed for a deferred admission.
-        const ParsedRequest & req = deferred->req;
-        const ResponseError error = ResponseError::unavailable(
-            "server_shutting_down", "server shutting down");
-        const json body = build_error_response(
-            req.format, error, req.response_id);
-        send_response(deferred->fd, response_error_http_status(error),
-                      "application/json", body.dump() + "\n");
-        finish_job(deferred);
-    }
-    // Jobs that never reached admission are still parked in their client
-    // threads too. Drain the raw queue before returning so run() does not hit
-    // its client-shutdown timeout and the destructor never has to wake threads
-    // after the server/backend teardown has already started.
-    // A queued residency operation or a released model stops admission, not
-    // this drain.
-    while (ServerJob * queued = take_queued_job()) {
-        const ParsedRequest & req = queued->req;
-        const ResponseError error = ResponseError::unavailable(
-            "server_shutting_down", "server shutting down");
-        const json body = build_error_response(
-            req.format, error, req.response_id);
-        send_response(queued->fd, response_error_http_status(error),
-                      "application/json", body.dump() + "\n");
-        finish_job(queued);
-    }
-}
+};
 
+void HttpServer::scheduler_loop(BatchEngine & engine) {
+    BatchScheduler scheduler(*this, engine);
+    scheduler.run();
+}
 
 }  // namespace luce::common
