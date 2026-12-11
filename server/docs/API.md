@@ -176,7 +176,7 @@ tools and the Anthropic and Responses endpoints are served as before.
 | `tool_choice` | string/object | — | Tool choice; `required` or a named function forces a tool call | ✅ |
 | `logit_bias` | object | — | Per-token logit adjustments | ❌ TODO |
 | `user` | string | — | End-user identifier (tracking) | ❌ TODO |
-| `stream_options` | object | — | Streaming options (e.g. include_usage) | ❌ TODO 🔴 |
+| `stream_options` | object | — | For locally generated chats, set `include_usage` to `false` to omit the final usage chunk. `true` includes the chunk and sets `usage: null` on other chunks. Omitting the option keeps Lucebox's existing final usage chunk. | ✅ `include_usage` |
 
 ### Response Fields
 
@@ -400,7 +400,6 @@ support causes errors or silent feature degradation.
 | Feature | Used By | Notes |
 |---------|---------|-------|
 | **`metadata`** | Claude Code (Anthropic) | Request metadata for tracing. Accept and ignore. |
-| **`stream_options`** | Some OpenAI clients | `{"include_usage": true}` — usage in final streaming chunk. |
 | **Input validation** | — | Clamp penalty ranges [-2,2], reject invalid params with 400. |
 | **`previous_response_id`** | Codex (Responses API) | Multi-turn response chaining (we handle via `input` already). |
 

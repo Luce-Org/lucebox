@@ -166,6 +166,8 @@ struct ModelBackend {
     // Print the "[<arch>-daemon] ready ..." banner on stdout.
     virtual void print_ready_banner() const = 0;
     virtual int prefill_chunk_size() const { return 0; }
+    // File backing the external/shard PLE table when distinct from model_path (qwen4exp).
+    virtual std::string effective_ple_path() const { return {}; }
     // The context one sequence can hold, from a backend that can fit it to
     // its devices (DevicePlacement::fit_ctx); 0 from one that cannot.
     virtual int context_limit() const { return 0; }

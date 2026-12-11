@@ -18,6 +18,7 @@
 
 #include "http_server.h"
 #include "api_adapters.h"
+#include "context_prune.h"
 #include "image_input.h"
 #include "engine/luce_engine.h"
 #include "admission.h"
@@ -1158,29 +1159,39 @@ const std::vector<int32_t> & ppp_tool_prefix_source(
     return compressed ? request_tokens : served_tokens;
 }
 
+static const json * non_null_request_field(const json & body, const char * name) {
+    const auto it = body.find(name);
+    return it == body.end() || it->is_null() ? nullptr : &*it;
+}
+
 // Sampler parameters. When the request omits a value, fall back to the
 // model card's sampling defaults (spec §3.3); when the card doesn't
 // supply one either, use the hard-coded default. A greedy card's values
 // apply only to a request that sets a temperature above 0.
 SamplerCfg parse_request_sampler(const json & body,
                                  const SamplingDefaults & defaults) {
+    // OpenAI-compatible sampling options accept explicit null as omission.
+    const auto nullable_float = [&body](const char * name, float fallback) {
+        const auto * value = non_null_request_field(body, name);
+        return value ? value->get<float>() : fallback;
+    };
     SamplerCfg sampler;
-    sampler.temp = body.value(
+    sampler.temp = nullable_float(
         "temperature",
         defaults.has_temperature && !defaults.greedy ? defaults.temperature : 0.0f);
     const bool card = !defaults.greedy || sampler.temp > 0.0f;
-    sampler.top_p = body.value(
+    sampler.top_p = nullable_float(
         "top_p", card && defaults.has_top_p ? defaults.top_p : 1.0f);
     sampler.top_k = body.value(
         "top_k", card && defaults.has_top_k ? defaults.top_k : 0);
-    if (body.contains("seed")) {
-        sampler.seed = body["seed"].get<uint64_t>();
+    if (const auto * seed = non_null_request_field(body, "seed")) {
+        sampler.seed = seed->get<uint64_t>();
         sampler.has_seed = true;
     }
 
     // OpenAI-style additive penalties.
-    sampler.freq_pen = body.value("frequency_penalty", 0.0f);
-    sampler.pres_pen = body.value(
+    sampler.freq_pen = nullable_float("frequency_penalty", 0.0f);
+    sampler.pres_pen = nullable_float(
         "presence_penalty",
         card && defaults.has_presence_penalty ? defaults.presence_penalty : 0.0f);
     // HuggingFace-style multiplicative repetition penalty (also used by
@@ -1206,16 +1217,17 @@ void apply_no_thinking_sampler_defaults(const json & body,
     // supplied a no-thinking value for it. A greedy card backfills only a
     // request that samples.
     if (no_thinking.greedy && !(sampler.temp > 0.0f)) return;
-    if (no_thinking.has_temperature && !body.contains("temperature")) {
+    if (no_thinking.has_temperature && !non_null_request_field(body, "temperature")) {
         sampler.temp = no_thinking.temperature;
     }
-    if (no_thinking.has_top_p && !body.contains("top_p")) {
+    if (no_thinking.has_top_p && !non_null_request_field(body, "top_p")) {
         sampler.top_p = no_thinking.top_p;
     }
     if (no_thinking.has_top_k && !body.contains("top_k")) {
         sampler.top_k = no_thinking.top_k;
     }
-    if (no_thinking.has_presence_penalty && !body.contains("presence_penalty")) {
+    if (no_thinking.has_presence_penalty &&
+        !non_null_request_field(body, "presence_penalty")) {
         sampler.pres_pen = no_thinking.presence_penalty;
     }
     if (no_thinking.has_repetition_penalty &&
@@ -1311,6 +1323,7 @@ static std::string build_stall_tool_prefix(const json & tools,
 // template does; its request rules (the reasoning controls) hold either way.
 static std::unique_ptr<ChatCodec> model_chat_codec(const ServerConfig & config) {
     if (!config.chat_codec.empty()) return make_chat_codec(config.chat_codec);
+    if (!config.card_chat_codec.empty()) return make_chat_codec(config.card_chat_codec);
     return make_chat_codec(default_chat_codec_for_arch(config.arch.empty() ? "qwen35" : config.arch));
 }
 
@@ -1669,6 +1682,9 @@ static std::array<uint8_t, 16> compute_disk_cache_salt(const ServerConfig & cfg)
     }
     append_file_identity(buf, cfg.model_path, /*content=*/true);
     append_file_identity(buf, cfg.draft_path, /*content=*/false);
+    if (!cfg.ple_path.empty()) {
+        append_file_identity(buf, cfg.ple_path, /*content=*/true);
+    }
 
     uint8_t digest[20];
     sha1_hash(buf.data(), buf.size(), digest);
@@ -3202,7 +3218,7 @@ void apply_request_reasoning(
     const auto codec = model_chat_codec(config);
 
     auto apply_reasoning_effort = [&](const std::string & effort) {
-        if (effort == "none") {
+        if (effort == "none" || (effort == "off" && codec && codec->off_disables_thinking())) {
             enable_thinking = false;
             normalized_effort.clear();
             effort_set = true;
@@ -3513,7 +3529,7 @@ bool HttpServer::validate_request_context(
     req.routed = routed;
     const int prompt_tokens = (int) req.prompt_tokens.size();
     const bool pflash_will_run =
-        !req.images && config_.pflash &&
+        !req.images && !req.context_pruned && config_.pflash &&
         drafter_tokenizer_ != nullptr &&
         prompt_tokens >= config_.pflash_threshold;
     if (trims_reply(routed, req.max_output_from_client, pflash_will_run)) {
@@ -3737,6 +3753,57 @@ bool HttpServer::handle_model_request(SocketHandle fd, ParsedRequest & req,
 
         if (!render_and_tokenize_request(fd, render_messages, req)) return true;
 
+        // Overflow-only context pruning (server/context_prune.h): normal turns
+        // stay untouched (preserving interleaved thinking and prefix cache hits).
+        // When a multi-turn tool/thinking history would starve the reply or hit
+        // ContextWindowExceededError, strip stale assistant thinking (prefix-
+        // invariant across all subsequent turns) and, if still over budget,
+        // middle-truncate oversized tool outputs at coarse monotonic epochs.
+        if (!count_tokens_only && !admission && encoded_images.empty() && config_.max_ctx > 0) {
+            const int raw_tokens = (int) req.prompt_tokens.size();
+            // PFlash only accepts prompts <= max_ctx (admission.h:95); prompts
+            // above max_ctx cannot be compressed and must fall through to prune.
+            const bool pflash_will_run =
+                config_.pflash && drafter_tokenizer_ != nullptr &&
+                raw_tokens >= config_.pflash_threshold &&
+                raw_tokens <= config_.max_ctx;
+            const int reply_floor = std::min(
+                std::max(config_.hard_limit_reply_budget, 1024),
+                std::max(1, config_.max_ctx / 8));
+            const int min_reply = trims_reply(/*routed=*/false, req.max_output_from_client, pflash_will_run)
+                ? std::min(req.max_output, reply_floor)
+                : req.max_output;
+            const int max_prompt = config_.max_ctx - std::max(0, min_reply);
+            if (!pflash_will_run && max_prompt > 0 && raw_tokens > max_prompt) {
+                std::vector<ChatMessage> pruned_msgs = render_messages;
+                std::string best_rendered;
+                std::vector<int32_t> best_tokens;
+                decltype(req.prompt_context) best_ctx;
+                const ContextPruneStats stats = prune_messages_to_fit(
+                    pruned_msgs, raw_tokens, max_prompt,
+                    [&](const std::vector<ChatMessage> & cand) -> int {
+                        std::string err;
+                        if (!render_messages_to_tokens(cand, req, /*add_generation_prompt=*/true,
+                                                       best_rendered, best_tokens, err, &best_ctx)) {
+                            return -1;
+                        }
+                        return (int) best_tokens.size();
+                    });
+                if (stats.pruned) {
+                    req.rendered_prompt = std::move(best_rendered);
+                    req.prompt_tokens = std::move(best_tokens);
+                    req.prompt_context = std::move(best_ctx);
+                    req.started_in_thinking = prompt_ends_in_open_think(req.rendered_prompt);
+                    req.context_pruned = true;
+                    std::fprintf(stderr,
+                        "[server] context-prune %s: %d -> %d tokens (max_prompt=%d, "
+                        "thinking_stripped=%d, tools_truncated=%d, cut=%d)\n",
+                        req.response_id.c_str(), stats.raw_tokens, stats.pruned_tokens,
+                        max_prompt, stats.thinking_stripped, stats.tools_truncated, stats.cut);
+                }
+            }
+        }
+
         std::string image_error;
         const ImagePrepareStatus image_status = backend_.prepare_images(
                 req.prompt_tokens, std::move(encoded_images),
@@ -3945,6 +4012,7 @@ bool HttpServer::inner_chat_completion(const json & request, RoutingAdmission * 
                     {"finish_reason", nullptr},
                 }})},
             };
+            if (stream_sink->include_usage == true) chunk["usage"] = nullptr;
             const std::string frame = "data: " + wire_json(chunk) + "\n\n";
             if (!send_all(stream_sink->outer_fd, frame.data(), frame.size())) {
                 if (stream_sink->outer_disconnected) {
@@ -4312,6 +4380,8 @@ bool HttpServer::serve_with_tool_checks(SocketHandle fd, ParsedRequest & req,
     namespace tc = tool_checks;
     const auto started = std::chrono::steady_clock::now();
     const bool stream = req.raw_body.value("stream", false);
+    const auto include_usage = stream
+        ? openai_stream_include_usage(req.raw_body) : std::nullopt;
     const std::string tool_effort = config_.default_reasoning_effort.empty()
         ? std::string(tc::kEffort)
         : config_.default_reasoning_effort;
@@ -4366,6 +4436,7 @@ bool HttpServer::serve_with_tool_checks(SocketHandle fd, ParsedRequest & req,
     sink.outer_write_mu = &outer_write_mu;
     sink.outer_disconnected = &outer_disconnected;
     sink.on_stream_open = open_stream;
+    sink.include_usage = include_usage;
 
     // Accumulate completion/reasoning usage across all passes in a multi-pass
     // tool-checks turn (both streaming and non-streaming) while keeping
@@ -4572,7 +4643,8 @@ bool HttpServer::serve_with_tool_checks(SocketHandle fd, ParsedRequest & req,
             const std::string events = tc::as_sse(
                 response,
                 /*include_reasoning=*/!sink.reasoning_streamed,
-                /*include_role=*/!sink.role_emitted);
+                /*include_role=*/!sink.role_emitted,
+                include_usage);
             send_all(fd, events.data(), events.size());
         }
     } else {
@@ -6769,7 +6841,8 @@ HttpServer::PreparedPrompt HttpServer::prepare_prompt(
     }
 
     if (config_.pflash &&
-        drafter_tokenizer_ != nullptr) {
+        drafter_tokenizer_ != nullptr &&
+        !req.context_pruned) {
         const int prompt_tokens = (int) req.prompt_tokens.size();
         const bool should_compress =
             prompt_tokens >= config_.pflash_threshold;
@@ -6882,14 +6955,16 @@ bool HttpServer::forward_upstream(
     const std::string & upstream_model = config_.pflash_upstream_model.empty()
         ? req.model : config_.pflash_upstream_model;
 
-    if (prepared.compressed) {
-        // The compressed prompt keeps the template's generation prompt (the
-        // assistant header, in the model's own format): send it as it is.
-        const std::string compressed_text = tokenizer_.decode(prepared.tokens);
+    if (prepared.compressed || req.context_pruned) {
+        // The compressed or context-pruned prompt keeps the template's generation
+        // prompt (the assistant header, in the model's own format): send it as it is.
+        const std::string prompt_text = prepared.compressed
+            ? tokenizer_.decode(prepared.tokens)
+            : req.rendered_prompt;
 
         json body;
         body["model"] = upstream_model;
-        body["prompt"] = compressed_text;
+        body["prompt"] = prompt_text;
         body["stream"] = req.stream;
         const int effective_max_output =
             prepared.max_output > 0 ? prepared.max_output : req.max_output;
@@ -7484,8 +7559,9 @@ void HttpServer::remember_agent_turn(
         // The next request's turn is the generated one, from turn memory.
         if (!codec_turn_read) return;
         // A tool-checks note pass renders a conversation the client never
-        // sends back: its turn is not checkpointed.
-        if (!replay_cache || req.images || req.tool_checks_note) return;
+        // sends back; a context-pruned request rewrote prompt_tokens relative
+        // to raw req.messages. Skip agent-turn replay for both.
+        if (!replay_cache || req.images || req.tool_checks_note || req.context_pruned) return;
         if (prefix_cache_.disabled()) return;
         // Cache only stateless-equivalent prompts. Compression and token rewrites
         // need a separate replay contract.
@@ -7503,8 +7579,9 @@ void HttpServer::remember_agent_turn(
         if (messages.empty()) return;
 
         // A tool-checks note pass renders a conversation the client never sends
-        // back: its calls' text is remembered above, its turn is not checkpointed.
-        if (!replay_cache || req.images || req.tool_checks_note) return;
+        // back (its calls' text is remembered above); a context-pruned request
+        // rewrote prompt_tokens relative to raw req.messages. Skip replay.
+        if (!replay_cache || req.images || req.tool_checks_note || req.context_pruned) return;
         if (prefix_cache_.disabled()) return;
         // Cache only stateless-equivalent prompts. Compression and token rewrites
         // need a separate replay contract.
@@ -7557,6 +7634,10 @@ void HttpServer::remember_agent_turn(
     }
 
     const int canonical_end = (int) canonical_tokens.size();
+    // Never start a replay that cannot fit in max_ctx: checkpoints_.prefill
+    // restores source_slot before failing ContextOverflow, which would wipe
+    // the live KVFlash pager backing the checkpoint just saved for this turn.
+    if (config_.max_ctx > 0 && canonical_end > config_.max_ctx) return;
     // The replay saves at the end of its prefill, which every backend can do
     // whatever its snapshot granularity.
     auto reservation = prefix_cache_.reserve_inline_snap(
@@ -7762,6 +7843,9 @@ std::unique_ptr<SseEmitter> HttpServer::make_sse_emitter(
     emitter->set_chat_codec(chat_codec_.get());
     emitter->set_think_tags_are_tokens(think_tags_are_tokens());
     emitter->set_thinking_opt_in(req.thinking_opt_in);
+    if (req.stream) {
+        emitter->set_openai_stream_usage(openai_stream_include_usage(req.raw_body));
+    }
     return emitter;
 }
 

@@ -114,7 +114,7 @@ private:
     // Pre-tokenizer type
     // DEEPSEEK3 (`deepseek-v3`/`joyai-llm` pre): \p{N}{1,3} and
     // [一-龥぀-ゟ゠-ヿ]+ are split off before the main pattern.
-    enum class PreTokenizer { QWEN2, QWEN35, DEEPSEEK3 };
+    enum class PreTokenizer { QWEN2, QWEN35, QWEN4, DEEPSEEK3 };
     PreTokenizer pre_type_ = PreTokenizer::QWEN35;
 
     // Decode mode: SentencePiece tokens use UTF-8 with ▁ for space;

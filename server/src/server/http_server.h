@@ -256,6 +256,7 @@ struct ServerConfig {
     std::string arch;                  // detected model arch (qwen35/36, laguna, gemma4, ...)
     std::string model_path;            // bargs.model_path
     std::string draft_path;            // bargs.draft_path (empty if no draft)
+    std::string ple_path;              // bargs.ple_path (empty if embedded in model shards)
     std::string tokenizer_id;          // tokenizer name from GGUF metadata (best-effort)
     std::string kv_cache_k;            // effective KV K type ("q4_0", "tq3_0", "f16", ...)
     std::string kv_cache_v;            // effective KV V type
@@ -339,6 +340,9 @@ struct ServerConfig {
     // Chat codec (chat_codec.h) rendering the model's official template to
     // tokens, e.g. "qwen3.8". Empty: chat_template_src, the built-in renderer, or the arch's codec when it has no built-in renderer.
     std::string chat_codec;
+    // Model card's declared chat codec (retained even when --chat-template-file
+    // overrides rendering, so request rules like reasoning_effort follow the model).
+    std::string card_chat_codec;
 
     // Expert frequency tracking (--freq): print frequency analysis at shutdown.
     bool        freq_tracking = false;
@@ -608,6 +612,9 @@ struct ParsedRequest {
     // (tool_checks::with_note). The client never sends that conversation
     // back, so the pass keeps no checkpoint and no generated turn of it.
     bool                      tool_checks_note = false;
+    // Overflow context pruning (context_prune.h) rewrote prompt_tokens relative
+    // to req.messages; agent-turn replay must not re-render raw req.messages.
+    bool                      context_pruned = false;
     // A tool-checks pass waits in its request's place among the waiting,
     // held from the --queue-limit gate (EngineLoad). Null otherwise.
     EngineLoad::Place *       tool_checks_place = nullptr;
@@ -864,6 +871,7 @@ private:
         std::function<void()> on_stream_open;
         bool role_emitted = false;
         bool reasoning_streamed = false;
+        std::optional<bool> include_usage;
     };
 
     bool inner_chat_completion(const json & request, RoutingAdmission * admission,

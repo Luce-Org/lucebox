@@ -580,6 +580,19 @@ static bool grouped_supported_device() {
 #endif
 }
 
+static bool grouped_rdna4_device() {
+#if defined(__HIP_PLATFORM_AMD__)
+    cudaDeviceProp prop{};
+    if (cudaGetDeviceProperties(&prop, 0) != cudaSuccess) {
+        return false;
+    }
+    const std::string arch = prop.gcnArchName;
+    return arch.rfind("gfx12", 0) == 0;
+#else
+    return false;
+#endif
+}
+
 struct CombineRun {
     std::vector<float> output;
     double average_us = 0.0;
@@ -977,10 +990,13 @@ int main(int argc, char ** argv) {
     output_parity = output_parity && offset == legacy.size() && compared_cases == 109;
     const size_t masked_case_bytes = (size_t) 128 * 8 * 32 * sizeof(float);
     const bool masked_fused_zero = masked_fused.size() == masked_case_bytes;
+    // On RDNA4 (gfx12), Q4_K / Q5_K / Q6_K fuse fused_ds4 gate+up+GLU into one
+    // grouped launch instead of two (3 types x 5 widths = 15 fewer launches).
+    const size_t expected_grouped = grouped_rdna4_device() ? 120 : 135;
     const bool pass = legacy_status == 0 && grouped_status == 0 &&
         masked_fused_status == 0 && masked_fused_zero &&
         output_parity && grouped_dispatch && legacy_grouped == 0 &&
-        grouped_grouped == 135;
+        grouped_grouped == expected_grouped;
     if (pass) {
         std::remove(legacy_path.c_str());
         std::remove(grouped_path.c_str());

@@ -266,7 +266,9 @@ std::vector<float> verify_rows(ggml_backend_t be, const Qwen4ExpWeights & w, Qwe
         ggml_backend_tensor_set(mask, m.data(), 0, ggml_nbytes(mask));
     }
     Qwen4ExpStableInputs qsa_inputs;
-    upload_slot_qsa(be, false, caches, pos0, spans, R, ws, qsa_inputs);
+    qsa_inputs.backend = be;
+    upload_slot_qsa(caches, pos0, spans, R, ws, qsa_inputs);
+    qsa_inputs.finish();
     {
         const ScopedCudaGraphOverrides invariant(false, 0, false, 0, /*mmvq_batch_invariant=*/true);
         CHECK(ggml_backend_graph_compute(be, g.gf) == GGML_STATUS_SUCCESS);
@@ -339,7 +341,7 @@ int main() {
             ggml_backend_free(be);
             return 77;
         }
-        const Qwen4ExpCudaScope profile(w.gfx1151);
+        const Qwen4ExpCudaScope profile(w.graph_fusions());
         // The first QSA position is 2051 (513 complete blocks). A QSA slot beside a dense one, with its rows across
         // a 256-key bucket edge; a slot crossing the boundary beside a QSA slot that completes a block mid-step; one
         // dense row then QSA rows beside the first all-QSA step; eight rows completing two blocks; four two-row slots;

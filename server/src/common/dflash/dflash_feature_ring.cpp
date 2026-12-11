@@ -181,10 +181,29 @@ static bool convert_bf16_feature_to_storage(DraftFeatureMirror & mirror,
                                             const void * src,
                                             int src_device,
                                             void * dst,
-                                            size_t elems) {
+                                            size_t elems,
+                                            cudaStream_t explicit_stream = nullptr) {
     if (mirror.storage_type == GGML_TYPE_BF16) {
+        if (explicit_stream && src_device == mirror.device) {
+            cudaError_t err = cudaSetDevice(mirror.device);
+            if (feature_cuda_failed("cudaSetDevice", err)) return false;
+            err = cudaMemcpyAsync(dst, src, elems * sizeof(ggml_bf16_t),
+                                  cudaMemcpyDeviceToDevice, explicit_stream);
+            return !feature_cuda_failed("cudaMemcpyAsync", err);
+        }
         return copy_peer_async(dst, mirror.device, src, src_device,
                                elems * sizeof(ggml_bf16_t));
+    }
+
+    if (mirror.storage_type == GGML_TYPE_F32 && src_device == mirror.device) {
+        if (auto to_f32 = ggml_get_to_fp32_cuda(GGML_TYPE_BF16)) {
+            cudaStream_t stream = explicit_stream ? explicit_stream : luce_copy_stream(mirror.device);
+            cudaError_t err = cudaSetDevice(mirror.device);
+            if (feature_cuda_failed("cudaSetDevice", err)) return false;
+            to_f32(src, static_cast<float *>(dst), static_cast<int64_t>(elems), stream);
+            err = cudaGetLastError();
+            return !feature_cuda_failed("bf16_to_fp32_cuda", err);
+        }
     }
 
     const size_t blck = (size_t)ggml_blck_size(mirror.storage_type);
@@ -233,8 +252,17 @@ static bool copy_feature_to_f32(DraftFeatureMirror & mirror,
                                 const void * src,
                                 int src_device,
                                 float * dst,
-                                size_t elems) {
+                                size_t elems,
+                                void * explicit_stream = nullptr) {
     if (mirror.storage_type == GGML_TYPE_F32) {
+        if (explicit_stream && src_device == mirror.device) {
+            cudaError_t err = cudaSetDevice(mirror.device);
+            if (feature_cuda_failed("cudaSetDevice", err)) return false;
+            err = cudaMemcpyAsync(dst, src, elems * sizeof(float),
+                                  cudaMemcpyDeviceToDevice,
+                                  static_cast<cudaStream_t>(explicit_stream));
+            return !feature_cuda_failed("cudaMemcpyAsync", err);
+        }
         return copy_peer_async(dst, mirror.device, src, src_device,
                                elems * sizeof(float));
     }
@@ -251,7 +279,11 @@ static bool copy_feature_to_f32(DraftFeatureMirror & mirror,
     }
     cudaError_t err = cudaSetDevice(mirror.device);
     if (feature_cuda_failed("cudaSetDevice", err)) return false;
-    to_f32(src, dst, (int64_t)elems, luce_copy_stream(mirror.device));
+    cudaStream_t stream = (explicit_stream && src_device == mirror.device)
+        ? static_cast<cudaStream_t>(explicit_stream)
+        : luce_copy_stream(mirror.device);
+    if (!stream) return false;
+    to_f32(src, dst, (int64_t)elems, stream);
     err = cudaGetLastError();
     if (feature_cuda_failed("to_fp32_cuda", err)) return false;
     return true;
@@ -350,7 +382,9 @@ bool draft_feature_mirror_sync_range(const ggml_tensor * src_target_feat,
                                      int src_cap,
                                      DraftFeatureMirror & mirror,
                                      int start_pos,
-                                     int n_tokens) {
+                                     int n_tokens,
+                                     void * explicit_stream,
+                                     bool sync) {
     if (!src_target_feat || !mirror.target_feat || mirror.cap <= 0 || src_cap <= 0) return false;
     if (n_tokens <= 0) return true;
     if (n_tokens > mirror.cap) return false;
@@ -446,6 +480,17 @@ bool draft_feature_mirror_sync_range(const ggml_tensor * src_target_feat,
         return true;
     }
 
+    const bool same_dev_stream =
+        explicit_stream != nullptr &&
+        mirror.device == mirror.target_device &&
+        src_target_feat->type == GGML_TYPE_BF16 &&
+        src_stride == (size_t) fc_in * sizeof(ggml_bf16_t) &&
+        (mirror.storage_type == GGML_TYPE_BF16 ||
+         (mirror.storage_type == GGML_TYPE_F32 &&
+          dst_stride == (size_t) fc_in * sizeof(float) &&
+          ggml_get_to_fp32_cuda(GGML_TYPE_BF16) != nullptr));
+    cudaStream_t cu_stream = same_dev_stream ? static_cast<cudaStream_t>(explicit_stream) : nullptr;
+
     int done = 0;
     while (done < n_tokens) {
         const int src_slot = (start_pos + done) % src_cap;
@@ -458,12 +503,19 @@ bool draft_feature_mirror_sync_range(const ggml_tensor * src_target_feat,
             (const char *)src_target_feat->data + (size_t)src_slot * src_stride;
         void * dst =
             (char *)mirror.target_feat->data + (size_t)dst_slot * dst_stride;
-        if (!convert_bf16_feature_to_storage(mirror, src, mirror.target_device, dst, elems)) {
+        if (!convert_bf16_feature_to_storage(mirror, src, mirror.target_device, dst, elems, cu_stream)) {
             return false;
         }
         cudaError_t err = cudaGetLastError();
         if (feature_cuda_failed("cudaGetLastError", err)) return false;
         done += run;
+    }
+    if (cu_stream) {
+        if (sync && cudaStreamSynchronize(cu_stream) != cudaSuccess) {
+            std::fprintf(stderr, "[dflash-feature] explicit stream sync failed\n");
+            return false;
+        }
+        return true;
     }
     // Wait for this call's copies only; a device-wide sync would fail while
     // another model's thread captures a graph.
@@ -573,7 +625,8 @@ bool copy_feature_ring_range_to_tensor(
     ggml_tensor * dst,
     int start_pos,
     int n_tokens,
-    bool sync) {
+    bool sync,
+    void * explicit_stream) {
     if (!feature_ring.target_feat || !dst || feature_ring.cap <= 0) return false;
     if (n_tokens <= 0 || n_tokens > feature_ring.cap) return false;
 
@@ -592,7 +645,9 @@ bool copy_feature_ring_range_to_tensor(
             src_stride == row_bytes && dst_stride == row_bytes) {
             cudaError_t err = cudaSetDevice(feature_ring.device);
             if (feature_cuda_failed("cudaSetDevice", err)) return false;
-            cudaStream_t stream = luce_copy_stream(feature_ring.device);
+            cudaStream_t stream = explicit_stream
+                ? static_cast<cudaStream_t>(explicit_stream)
+                : luce_copy_stream(feature_ring.device);
             if (!stream) return false;
             err = cudaMemcpyAsync(dst_base, src_base, row_bytes * (size_t)run,
                                   cudaMemcpyDeviceToDevice, stream);
@@ -605,7 +660,9 @@ bool copy_feature_ring_range_to_tensor(
             if (!to_f32) return false;
             cudaError_t err = cudaSetDevice(feature_ring.device);
             if (feature_cuda_failed("cudaSetDevice", err)) return false;
-            cudaStream_t stream = luce_copy_stream(feature_ring.device);
+            cudaStream_t stream = explicit_stream
+                ? static_cast<cudaStream_t>(explicit_stream)
+                : luce_copy_stream(feature_ring.device);
             if (!stream) return false;
             to_f32(src_base, (float *)dst_base,
                    (int64_t)run * (int64_t)fc_in, stream);
@@ -618,14 +675,20 @@ bool copy_feature_ring_range_to_tensor(
                         src_base + (size_t)i * src_stride,
                         feature_ring.device,
                         (float *)(dst_base + (size_t)i * dst_stride),
-                        (size_t)fc_in)) {
+                        (size_t)fc_in,
+                        explicit_stream)) {
                     return false;
                 }
             }
         }
         done += run;
     }
-    return !sync || sync_feature_ring_copy_stream(feature_ring.device);
+    if (!sync) return true;
+    if (explicit_stream) {
+        cudaError_t err = cudaStreamSynchronize(static_cast<cudaStream_t>(explicit_stream));
+        return !feature_cuda_failed("cudaStreamSynchronize", err);
+    }
+    return sync_feature_ring_copy_stream(feature_ring.device);
 }
 
 bool sync_feature_ring_copy_stream(int device) {

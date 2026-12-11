@@ -585,35 +585,56 @@ struct rope_norm_args {
 // One head row of the fused chain, called by every thread of a 256-thread block (it holds two block barriers):
 // rms_norm_f32<256, true>'s reduction (one column per thread, block_reduce), (scale * x) * gamma into LDS, then this
 // thread's pair j rotated with rope_multi's FMA form (rot) or copied (pair && !rot).
-static __device__ __forceinline__ void norm_rope_row(const float * xr, float * dr, const float * g, const int ne00,
-        const int n_dims, const float eps, const int j, const bool pair, const bool rot, const float cos_theta,
-        const float sin_theta, float * s_sum, float * row) {
+template <bool trailing_sync = true>
+static __device__ __forceinline__ void norm_rope_row_loaded(const float xi, const float gi, const float * xr, float * dr,
+        const float * g, const int ne00, const int n_dims, const float eps, const int j, const bool pair,
+        const bool rot, const float cos_theta, const float sin_theta, float * s_sum, float * row) {
     const int tid = threadIdx.x;
-    float tmp = 0.0f;
-    for (int col = tid; col < ne00; col += 256) {
-        const float xi = xr[col];
-        tmp += xi * xi;
+    const bool active = tid < ne00;
+    float tmp = active ? xi * xi : 0.0f;
+    tmp = warp_reduce_sum(tmp);
+    if ((tid & 31) == 0) {
+        s_sum[tid >> 5] = tmp;
     }
-    tmp = block_reduce<block_reduce_method::SUM, 256>(tmp, s_sum);
+    __syncthreads();
+    tmp = ((s_sum[0] + s_sum[4]) + (s_sum[2] + s_sum[6])) + ((s_sum[1] + s_sum[5]) + (s_sum[3] + s_sum[7]));
     const float mean  = tmp / ne00;
     const float scale = rsqrtf(mean + eps);
-    for (int col = tid; col < ne00; col += 256) {
-        row[col] = scale * xr[col] * g[col];
+    const float val = active ? scale * xi * gi : 0.0f;
+    if (active) {
+        if ((n_dims & 1) == 0 && tid >= n_dims) {
+            dr[tid] = val;
+        } else {
+            row[tid] = val;
+        }
     }
     __syncthreads();
     if (pair) {
-        const int i0 = 2 * j;
-        if (!rot) {
-            dr[i0 + 0] = row[i0 + 0];
-            dr[i0 + 1] = row[i0 + 1];
-        } else {
+        if (rot) {
             const float x0 = row[j];
             const float x1 = row[j + n_dims/2];
             dr[j]            = fmaf(x0, cos_theta, -__fmul_rn(x1, sin_theta));
             dr[j + n_dims/2] = fmaf(x1, cos_theta, __fmul_rn(x0, sin_theta));
+        } else if ((n_dims & 1) != 0) {
+            const int i0 = 2 * j;
+            dr[i0 + 0] = row[i0 + 0];
+            dr[i0 + 1] = row[i0 + 1];
         }
     }
-    __syncthreads();
+    if constexpr (trailing_sync) {
+        __syncthreads();
+    }
+}
+
+template <bool trailing_sync = true>
+static __device__ __forceinline__ void norm_rope_row(const float * xr, float * dr, const float * g, const int ne00,
+        const int n_dims, const float eps, const int j, const bool pair, const bool rot, const float cos_theta,
+        const float sin_theta, float * s_sum, float * row) {
+    const int tid = threadIdx.x;
+    const bool active = tid < ne00;
+    const float xi = active ? xr[tid] : 0.0f;
+    const float gi = active ? g[tid] : 0.0f;
+    norm_rope_row_loaded<trailing_sync>(xi, gi, xr, dr, g, ne00, n_dims, eps, j, pair, rot, cos_theta, sin_theta, s_sum, row);
 }
 
 template <bool forward, bool has_ff, bool use_tab>
@@ -659,14 +680,17 @@ static __global__ void __launch_bounds__(256) rope_multi_rows_norm(const float *
     __shared__ float s_sum[32];
     __shared__ float row[256];
     const int  j    = threadIdx.x, i0 = 2 * j;
-    const bool pair = j < ne00 / 2, rot = pair && i0 < n_dims;
+    const bool active = j < ne00, pair = j < ne00 / 2, rot = pair && i0 < n_dims;
+    const float * xr = x + i1 * s01 + i2 * s02 + i3 * s03;
+    const float * g  = na.gamma + (na.gamma_heads > 1 ? (int64_t) i1 * ne00 : 0);
+    const float xi = active ? xr[j] : 0.0f;
+    const float gi = active ? g[j] : 0.0f;
     float cos_theta = 0.0f, sin_theta = 0.0f;
     if (rot) {
         rope_multi_cs<forward, has_ff>(i0, pos, i2, ne02, freq_scale, ext_factor, attn_factor, corr_dims,
             theta_scale, freq_factors, sections, is_imrope, cos_theta, sin_theta);
     }
-    const float * g = na.gamma + (na.gamma_heads > 1 ? (int64_t) i1 * ne00 : 0);
-    norm_rope_row(x + i1 * s01 + i2 * s02 + i3 * s03, dst + i1 * s1 + i2 * s2 + i3 * s3, g, ne00, n_dims, na.eps, j,
+    norm_rope_row_loaded<false>(xi, gi, xr, dst + i1 * s1 + i2 * s2 + i3 * s3, g, ne00, n_dims, na.eps, j,
         pair, rot, cos_theta, sin_theta, s_sum, row);
 }
 

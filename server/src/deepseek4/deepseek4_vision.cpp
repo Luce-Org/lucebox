@@ -332,7 +332,7 @@ Tensor * unfold(ggml_context * c,Tensor * x,PatchGrid grid,int channels) {
     x=ggml_pad(c,x,(3-grid.width%3)%3,(3-grid.height%3)%3,0,0);
     auto kernel=ggml_new_tensor_4d(c,GGML_TYPE_F32,3,3,channels,1);
     auto out=ggml_im2col(c,kernel,x,3,3,0,0,1,1,true,GGML_TYPE_F32);
-    return ggml_reshape_2d(c,out,channels*9,((grid.width+2)/3)*((grid.height+2)/3));
+    return ggml_reshape_2d(c,out,(int64_t)channels*9,(int64_t)((grid.width+2)/3)*((grid.height+2)/3));
 }
 }
 std::string projector_mismatch(const VisionConfig & projector,bool model_is_v41,

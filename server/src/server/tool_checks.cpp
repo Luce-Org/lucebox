@@ -369,7 +369,8 @@ json fresh_calls(const json & messages, const json & reply) {
     return fresh;
 }
 
-std::string as_sse(const json & response, bool include_reasoning, bool include_role) {
+std::string as_sse(const json & response, bool include_reasoning, bool include_role,
+                   std::optional<bool> include_usage) {
     const json id = response.value("id", json(""));
     const json created = response.value("created", json(0));
     const json model = response.value("model", json(""));
@@ -383,11 +384,13 @@ std::string as_sse(const json & response, bool include_reasoning, bool include_r
         if (finish_details && !finish_details->is_null()) {
             choice["finish_details"] = *finish_details;
         }
-        return event({
+        json data = {
             {"id", id}, {"object", "chat.completion.chunk"}, {"created", created},
             {"model", model},
             {"choices", json::array({std::move(choice)})},
-        });
+        };
+        if (include_usage == true) data["usage"] = nullptr;
+        return event(data);
     };
 
     std::string out;
@@ -417,7 +420,7 @@ std::string as_sse(const json & response, bool include_reasoning, bool include_r
         }
     }
     out += chunk(json::object(), finish, has_finish_details ? &finish_details : nullptr);
-    if (response.contains("usage")) {
+    if (include_usage.value_or(true) && response.contains("usage")) {
         out += event({
             {"id", id}, {"object", "chat.completion.chunk"}, {"created", created},
             {"model", model}, {"choices", json::array()}, {"usage", response["usage"]},
