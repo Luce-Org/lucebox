@@ -407,7 +407,7 @@ the largest single measured operation. A failed capture increments
 
 ```json
 "reasoning": {
-  "default":         null | "low" | "medium" | "high" | "x-high" | "max",
+  "default":         null | "none" | "low" | "medium" | "high" | "x-high" | "max",
   "supported":       true,
   "supported_efforts": ["low", "medium", "high", "x-high", "max"]
 }
@@ -419,13 +419,18 @@ Reasoning capability:
   `thinking:{type:"enabled"}` request fields. When `false`, those
   fields are silently ignored (and the rest of this section can be
   ignored).
-- `supported_efforts` — the full set of effort tier values the
-  server will recognize. luce_server always lists all five
-  (`low`, `medium`, `high`, `x-high`, `max`); other servers may
-  list a subset.
-- `default` — when set, the effort tier the server will apply if
-  a request enables thinking without specifying `effort`. `null`
-  means no default (request must specify).
+- `supported_efforts` — the effort words the active chat codec
+  natively exposes (Qwen codecs list all five: `low`, `medium`,
+  `high`, `x-high`, `max`; DeepSeek codecs list `low`, `high`, `max`;
+  when no codec is active the list is empty). Request controls and
+  `--reasoning-effort` still accept all five Lucebox budget tiers
+  plus `none`, mapping intermediate tiers (`medium`, `x-high`) to
+  their configured budget tier and the codec's closest native word.
+- `default` — configured via `--reasoning-effort`. Applied when a
+  request omits explicit reasoning or thinking controls (`"none"`
+  disables thinking by default; `"low"`..`"max"` enables thinking at
+  that budget tier). `null` leaves thinking at the model's own
+  default. Any explicit client control overrides `default`.
 
 See [`docs/specs/thinking-budget.md`](thinking-budget.md) §4 for
 the per-tier semantics.

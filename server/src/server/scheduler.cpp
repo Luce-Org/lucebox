@@ -585,6 +585,8 @@ void HttpServer::scheduler_loop(SeqEngine & engine) {
 
     auto admit_job = [&](ServerJob * job) -> AdmissionDisposition {
         const ParsedRequest & req = job->req;
+        const auto include_usage = req.stream
+            ? openai_stream_include_usage(req.raw_body) : std::nullopt;
         const auto started_at = job->arrived_at;
         // Everything before this attempt is queue_ms: the HTTP queue, Deferred retries, a shared-prefix wait and PFlash
         // compression (its own compress_ms is in timings.pflash). This attempt, if it is admitted, is where prefill starts.
@@ -621,6 +623,7 @@ void HttpServer::scheduler_loop(SeqEngine & engine) {
                 /*effective_prompt_tokens=*/(int)req.prompt_tokens.size(),
             };
             if (req.stream) {
+                emitter.set_openai_stream_usage(include_usage);
                 ClientSendBuffer buf;
                 buf.append(format_sse_headers());
                 for (const auto & c : emitter.emit_start()) buf.append(c);
@@ -788,6 +791,7 @@ void HttpServer::scheduler_loop(SeqEngine & engine) {
         const auto admit_now = std::chrono::steady_clock::now();
         init_send_buffer.mark_progress(admit_now);
         if (req.stream) {
+            emitter->set_openai_stream_usage(include_usage);
             init_send_buffer.append(format_sse_headers());
             for (const auto & c : emitter->emit_start()) {
                 init_send_buffer.append(c);
@@ -961,7 +965,8 @@ void HttpServer::scheduler_loop(SeqEngine & engine) {
     const bool pflash_concurrent = pflash_concurrent_serving();
     PflashStageQueue pflash_stage;
     auto pflash_wants = [&](const ServerJob * job) {
-        if (!pflash_concurrent || job->pflash_prepared || job->req.images) {
+        if (!pflash_concurrent || job->pflash_prepared || job->req.images ||
+            job->req.context_pruned) {
             return false;
         }
         return (int)job->req.prompt_tokens.size() >= config_.pflash_threshold;

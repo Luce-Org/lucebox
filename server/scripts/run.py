@@ -8,7 +8,7 @@ Tokens print live as they are committed by the spec-decode loop.
 Auto-applies the Qwen3.5/3.6 chat template unless --raw is passed.
 
 Default target is Qwen3.6-27B-Q4_K_M.gguf. Override with `--target` or the
-`LUCE_TARGET` env var (also honored by bench_he.py / bench_llm.py).
+`LUCE_TARGET` env var.
 The HF tokenizer repo defaults to `Qwen/Qwen3.6-27B` and can be overridden via
 the `LUCE_TOKENIZER` env var.
 """
@@ -199,18 +199,17 @@ def main():
                "--fast-rollback", "--ddtree", f"--ddtree-budget={args.budget}",
                f"--max-ctx={max_ctx}",
                f"--stream-fd={stream_fd_val}"]
+        # Forward diagnostics as they arrive. Piping stderr without draining it
+        # can block the decoder before it writes anything to the token pipe.
         if sys.platform == "win32":
             proc = subprocess.Popen(cmd, env=env, close_fds=False,
-                                    stdout=sys.stderr,
-                                    stderr=subprocess.PIPE)
+                                    stdout=sys.stderr)
         else:
             proc = subprocess.Popen(cmd, pass_fds=(w,), env=env,
-                                    stdout=sys.stderr,
-                                    stderr=subprocess.PIPE)
+                                    stdout=sys.stderr)
         os.close(w)
 
         generated = 0
-        buffer = b""
         try:
             while True:
                 b = os.read(r, 4)
@@ -228,10 +227,10 @@ def main():
             return
         finally:
             proc.wait()
-            err = proc.stderr.read()
-            if err:
-                sys.stderr.buffer.write(err)
-                sys.stderr.flush()
+            os.close(r)
+        if proc.returncode:
+            code = proc.returncode
+            sys.exit(code if code > 0 else 128 - code)
         print(file=sys.stderr, flush=True)
         print(f"[run] generated {generated} tokens", file=sys.stderr, flush=True)
 

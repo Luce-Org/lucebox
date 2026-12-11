@@ -1572,6 +1572,12 @@ if(LUCE_TESTS)
         target_link_libraries(test_fattn_mma256 PRIVATE ggml-cpu)
         list(APPEND _raw_unit_test_targets test_fattn_mma256)
 
+        if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/test/unit/test_fattn_rdna_maskless_causal.cpp")
+            luce_add_ggml_gpu_executable(test_fattn_rdna_maskless_causal test/unit/test_fattn_rdna_maskless_causal.cpp)
+            target_compile_definitions(test_fattn_rdna_maskless_causal PRIVATE GGML_USE_HIP)
+            list(APPEND _raw_unit_test_targets test_fattn_rdna_maskless_causal)
+        endif()
+
         # Sparse-mask flash attention (ggml_flash_attn_ext_set_sparse_mask): skipping the KV tiles every query masks
         # out is bit-identical over the DFlash drafter's ring layouts.
         luce_add_ggml_gpu_executable(test_fattn_sparse_mask_gpu test/unit/test_fattn_sparse_mask_gpu.cpp)
@@ -2663,51 +2669,6 @@ if(LUCE_TESTS)
         set_tests_properties(server_unit_entrypoint PROPERTIES LABELS cpu)
     endif()
 
-    set(_pi_timeout_test "${CMAKE_CURRENT_SOURCE_DIR}/../harness/tests/test_run_pi_timeout.sh")
-    set(_pi_launcher "${CMAKE_CURRENT_SOURCE_DIR}/../harness/clients/run_pi.sh")
-    if(UNIX AND EXISTS "${_pi_timeout_test}" AND EXISTS "${_pi_launcher}")
-        add_test(
-            NAME server_unit_pi_harness_timeout
-            COMMAND bash "${_pi_timeout_test}" "${_pi_launcher}")
-        set_tests_properties(server_unit_pi_harness_timeout PROPERTIES LABELS cpu)
-    endif()
-    unset(_pi_timeout_test)
-    unset(_pi_launcher)
-
-    set(_omp_config_test
-        "${CMAKE_CURRENT_SOURCE_DIR}/../harness/tests/test_run_omp_config.sh")
-    set(_omp_launcher "${CMAKE_CURRENT_SOURCE_DIR}/../harness/clients/run_omp.sh")
-    if(UNIX AND EXISTS "${_omp_config_test}" AND EXISTS "${_omp_launcher}")
-        add_test(
-            NAME server_unit_omp_harness_config
-            COMMAND bash "${_omp_config_test}" "${_omp_launcher}")
-        set_tests_properties(server_unit_omp_harness_config PROPERTIES LABELS cpu)
-    endif()
-    unset(_omp_config_test)
-    unset(_omp_launcher)
-
-    set(_backend_pair_summary_test
-        "${CMAKE_CURRENT_SOURCE_DIR}/../harness/tests/test_summarize_backend_pair.py")
-    find_program(_harness_python3 python3)
-    if(_harness_python3 AND EXISTS "${_backend_pair_summary_test}")
-        add_test(
-            NAME server_unit_backend_pair_summary
-            COMMAND "${_harness_python3}" "${_backend_pair_summary_test}")
-        set_tests_properties(server_unit_backend_pair_summary PROPERTIES LABELS cpu)
-    endif()
-    unset(_backend_pair_summary_test)
-    unset(_harness_python3 CACHE)
-
-    set(_client_timeout_test
-        "${CMAKE_CURRENT_SOURCE_DIR}/../harness/tests/test_client_launcher_timeouts.sh")
-    if(UNIX AND EXISTS "${_client_timeout_test}")
-        add_test(
-            NAME server_unit_client_harness_timeouts
-            COMMAND bash "${_client_timeout_test}")
-        set_tests_properties(server_unit_client_harness_timeouts PROPERTIES LABELS cpu)
-    endif()
-    unset(_client_timeout_test)
-
     add_executable(test_ggml_meta_split_layout test/unit/test_ggml_meta_split_layout.cpp)
     target_include_directories(test_ggml_meta_split_layout PRIVATE
         ${CMAKE_CURRENT_SOURCE_DIR}/deps/llama.cpp/ggml/include
@@ -2766,6 +2727,15 @@ if(LUCE_TESTS)
                 LABELS gpu SKIP_RETURN_CODE 77
                 FIXTURES_REQUIRED gdn_single_commit_gpu_digest)
         endforeach()
+        foreach(_gdn_parts kr ksr)
+            add_test(NAME gdn_single_commit_gpu_${_gdn_parts}_nographs
+                COMMAND test_gdn_single_commit_gpu --parts ${_gdn_parts}
+                        --digest-expect ${_gdn_commit_digest})
+            set_tests_properties(gdn_single_commit_gpu_${_gdn_parts}_nographs PROPERTIES
+                LABELS gpu SKIP_RETURN_CODE 77
+                ENVIRONMENT "GGML_CUDA_DISABLE_GRAPHS=1"
+                FIXTURES_REQUIRED gdn_single_commit_gpu_digest)
+        endforeach()
         unset(_gdn_parts)
         unset(_gdn_commit_digest)
     endif()
@@ -2808,6 +2778,7 @@ if(LUCE_TESTS)
             test/unit/test_tool_call_tags.cpp
             test/unit/test_gbnf.cpp
             test/unit/test_ds4_spec_sampling.cpp
+            test/unit/test_inkling2_top_cands.cpp
             test/unit/test_penalty_history.cpp
             test/unit/test_chain_sampled_verify.cpp
             test/unit/test_ds4_env.cpp
@@ -2860,7 +2831,8 @@ if(LUCE_TESTS)
             test/unit/test_mmq_streamk_schedule.cpp
             test/unit/test_moe_hybrid_storage.cpp
             test/unit/test_meta_buffer_oom.cpp
-            test/unit/test_tensor_file_reader.cpp)
+            test/unit/test_tensor_file_reader.cpp
+            test/unit/test_context_prune.cpp)
         # Swap groups are POSIX only (flock, kill, sockets).
         if(NOT WIN32)
             list(APPEND _server_unit_sources test/unit/test_swap_group.cpp)
@@ -3409,6 +3381,16 @@ if(LUCE_TESTS)
         list(APPEND _luce_cpu_test_targets test_batched_gdn)
         if(TARGET check)
             add_dependencies(check test_batched_gdn)
+        endif()
+    endif()
+    if((LUCE_GPU_BACKEND STREQUAL "cuda" OR
+        LUCE_GPU_BACKEND STREQUAL "hip")
+       AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/test/unit/test_ssm_conv_step_tiled.cpp")
+        luce_add_ggml_gpu_executable(
+            test_ssm_conv_step_tiled test/unit/test_ssm_conv_step_tiled.cpp)
+        add_test(NAME ssm_conv_step_tiled COMMAND test_ssm_conv_step_tiled)
+        if(TARGET check)
+            add_dependencies(check test_ssm_conv_step_tiled)
         endif()
     endif()
     if((LUCE_GPU_BACKEND STREQUAL "cuda" OR

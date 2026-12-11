@@ -360,7 +360,8 @@ static size_t include_following_tool_call_close(const std::string & text,
 
 QuotedCall::QuotedCall(const std::string & text, size_t from, std::string open, std::string close)
     : text_(text), open_(std::move(open)), close_(std::move(close)),
-      next_open_(text.find(open_, from)), next_close_(text.find(close_, from)) {}
+      floor_open_(text.find(open_, from)), floor_close_(text.find(close_, from)),
+      next_open_(floor_open_), next_close_(floor_close_) {}
 
 bool QuotedCall::open_before(size_t to) {
     for (; next_open_ != std::string::npos && next_open_ + open_.size() <= to;
@@ -372,6 +373,18 @@ bool QuotedCall::open_before(size_t to) {
         --depth_;
     }
     return depth_ > 0;
+}
+
+void QuotedCall::reset(size_t from) {
+    if (floor_open_ != std::string::npos && floor_open_ < from) {
+        floor_open_ = text_.find(open_, from);
+    }
+    if (floor_close_ != std::string::npos && floor_close_ < from) {
+        floor_close_ = text_.find(close_, from);
+    }
+    next_open_ = floor_open_;
+    next_close_ = floor_close_;
+    depth_ = 0;
 }
 
 static bool is_ws(char c) {

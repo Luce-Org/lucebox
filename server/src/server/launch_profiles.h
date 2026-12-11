@@ -62,13 +62,22 @@ struct LaunchProfile {
     std::vector<LaunchProfileEnv> env;
 };
 
+// Long flag name without any `--flag=value` suffix.
+inline std::string_view launch_flag_name(std::string_view token) {
+    if (token.rfind("--", 0) != 0) return token;
+    const size_t eq = token.find('=');
+    return eq == std::string_view::npos ? token : token.substr(0, eq);
+}
+
 // Flags that select the same setting. A profile's --target-device yields to
 // an explicit --target-devices as well as to an explicit --target-device.
 inline bool launch_flags_overlap(const std::string & a, const std::string & b) {
-    auto target = [](const std::string & f) {
+    const std::string_view fa = launch_flag_name(a);
+    const std::string_view fb = launch_flag_name(b);
+    auto target = [](std::string_view f) {
         return f == "--target-device" || f == "--target-devices";
     };
-    return a == b || (target(a) && target(b));
+    return fa == fb || (target(fa) && target(fb));
 }
 
 // The profiles of one model card, and the ones it applies by default.

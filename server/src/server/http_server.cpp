@@ -18,6 +18,7 @@
 
 #include "http_server.h"
 #include "api_adapters.h"
+#include "context_prune.h"
 #include "image_input.h"
 #include "engine/luce_engine.h"
 #include "admission.h"
@@ -1159,29 +1160,39 @@ const std::vector<int32_t> & ppp_tool_prefix_source(
     return compressed ? request_tokens : served_tokens;
 }
 
+static const json * non_null_request_field(const json & body, const char * name) {
+    const auto it = body.find(name);
+    return it == body.end() || it->is_null() ? nullptr : &*it;
+}
+
 // Sampler parameters. When the request omits a value, fall back to the
 // model card's sampling defaults (spec §3.3); when the card doesn't
 // supply one either, use the hard-coded default. A greedy card's values
 // apply only to a request that sets a temperature above 0.
 SamplerCfg parse_request_sampler(const json & body,
                                  const SamplingDefaults & defaults) {
+    // OpenAI-compatible sampling options accept explicit null as omission.
+    const auto nullable_float = [&body](const char * name, float fallback) {
+        const auto * value = non_null_request_field(body, name);
+        return value ? value->get<float>() : fallback;
+    };
     SamplerCfg sampler;
-    sampler.temp = body.value(
+    sampler.temp = nullable_float(
         "temperature",
         defaults.has_temperature && !defaults.greedy ? defaults.temperature : 0.0f);
     const bool card = !defaults.greedy || sampler.temp > 0.0f;
-    sampler.top_p = body.value(
+    sampler.top_p = nullable_float(
         "top_p", card && defaults.has_top_p ? defaults.top_p : 1.0f);
     sampler.top_k = body.value(
         "top_k", card && defaults.has_top_k ? defaults.top_k : 0);
-    if (body.contains("seed")) {
-        sampler.seed = body["seed"].get<uint64_t>();
+    if (const auto * seed = non_null_request_field(body, "seed")) {
+        sampler.seed = seed->get<uint64_t>();
         sampler.has_seed = true;
     }
 
     // OpenAI-style additive penalties.
-    sampler.freq_pen = body.value("frequency_penalty", 0.0f);
-    sampler.pres_pen = body.value(
+    sampler.freq_pen = nullable_float("frequency_penalty", 0.0f);
+    sampler.pres_pen = nullable_float(
         "presence_penalty",
         card && defaults.has_presence_penalty ? defaults.presence_penalty : 0.0f);
     // HuggingFace-style multiplicative repetition penalty (also used by
@@ -1207,16 +1218,17 @@ void apply_no_thinking_sampler_defaults(const json & body,
     // supplied a no-thinking value for it. A greedy card backfills only a
     // request that samples.
     if (no_thinking.greedy && !(sampler.temp > 0.0f)) return;
-    if (no_thinking.has_temperature && !body.contains("temperature")) {
+    if (no_thinking.has_temperature && !non_null_request_field(body, "temperature")) {
         sampler.temp = no_thinking.temperature;
     }
-    if (no_thinking.has_top_p && !body.contains("top_p")) {
+    if (no_thinking.has_top_p && !non_null_request_field(body, "top_p")) {
         sampler.top_p = no_thinking.top_p;
     }
     if (no_thinking.has_top_k && !body.contains("top_k")) {
         sampler.top_k = no_thinking.top_k;
     }
-    if (no_thinking.has_presence_penalty && !body.contains("presence_penalty")) {
+    if (no_thinking.has_presence_penalty &&
+        !non_null_request_field(body, "presence_penalty")) {
         sampler.pres_pen = no_thinking.presence_penalty;
     }
     if (no_thinking.has_repetition_penalty &&
@@ -1312,6 +1324,7 @@ static std::string build_stall_tool_prefix(const json & tools,
 // template does; its request rules (the reasoning controls) hold either way.
 static std::unique_ptr<ChatCodec> model_chat_codec(const ServerConfig & config) {
     if (!config.chat_codec.empty()) return make_chat_codec(config.chat_codec);
+    if (!config.card_chat_codec.empty()) return make_chat_codec(config.card_chat_codec);
     return make_chat_codec(default_chat_codec_for_arch(config.arch.empty() ? "qwen35" : config.arch));
 }
 
@@ -1438,7 +1451,9 @@ json build_props_body(const ServerConfig & config,
         }},
         {"reasoning", {
             {"supported",         reasoning_supported},
-            {"default",           nullptr},
+            {"default",           config.default_reasoning_effort.empty()
+                                      ? json(nullptr)
+                                      : json(config.default_reasoning_effort)},
             {"supported_efforts", reasoning_efforts},
         }},
         // `model_card`: 1:1 with the on-disk sidecar JSON when one was
@@ -1671,6 +1686,9 @@ static std::array<uint8_t, 16> compute_disk_cache_salt(const ServerConfig & cfg)
     }
     append_file_identity(buf, cfg.model_path, /*content=*/true);
     append_file_identity(buf, cfg.draft_path, /*content=*/false);
+    if (!cfg.ple_path.empty()) {
+        append_file_identity(buf, cfg.ple_path, /*content=*/true);
+    }
 
     uint8_t digest[20];
     sha1_hash(buf.data(), buf.size(), digest);
@@ -2976,6 +2994,22 @@ std::string output_constraint_grammar(const nlohmann::ordered_json & schema,
     });
 }
 
+json pflash_passthrough_body(
+        const ServerConfig & config, const ParsedRequest & req,
+        const std::string & upstream_model, int effective_max_output) {
+    json body = req.raw_body;
+    body["model"] = upstream_model;
+    if (effective_max_output > 0 && effective_max_output < req.max_output) {
+        body["max_tokens"] = effective_max_output;
+        body.erase("max_completion_tokens");
+        body.erase("max_output_tokens");
+    }
+    if (req.default_reasoning_applied && !config.default_reasoning_effort.empty()) {
+        body["reasoning_effort"] = config.default_reasoning_effort;
+    }
+    return body;
+}
+
 }  // namespace http_detail
 
 std::shared_ptr<const ConstraintVocab> HttpServer::output_constraint_vocab() {
@@ -3210,6 +3244,7 @@ void apply_request_reasoning(
     int request_reply_budget = -1;
     int effort_phase1_cap = -1;
     bool effort_set = false;
+    bool client_chose_thinking = false;
     std::string normalized_effort;
 
     req.thinking_opt_in = enable_thinking;
@@ -3220,7 +3255,7 @@ void apply_request_reasoning(
     const auto codec = model_chat_codec(config);
 
     auto apply_reasoning_effort = [&](const std::string & effort) {
-        if (effort == "none") {
+        if (effort == "none" || (effort == "off" && codec && codec->off_disables_thinking())) {
             enable_thinking = false;
             normalized_effort.clear();
             effort_set = true;
@@ -3244,6 +3279,7 @@ void apply_request_reasoning(
     };
 
     if (body.contains("reasoning") && body["reasoning"].is_object()) {
+        client_chose_thinking = true;
         const auto & reasoning = body["reasoning"];
         if (reasoning.contains("effort")) {
             apply_reasoning_effort(reasoning.value("effort", "high"));
@@ -3256,30 +3292,45 @@ void apply_request_reasoning(
         if (!codec || !codec->integer_effort() || !value.is_number_integer()) return;
         const int64_t effort = value.get<int64_t>();
         if (effort < 1 || effort > 100) return;
+        client_chose_thinking = true;
         apply_reasoning_effort("high");
         normalized_effort = std::to_string(effort);
     };
     if (!effort_set && body.contains("reasoning_effort") &&
         body["reasoning_effort"].is_string()) {
+        client_chose_thinking = true;
         apply_reasoning_effort(body["reasoning_effort"].get<std::string>());
     }
     if (!effort_set && body.contains("reasoning_effort")) apply_integer_effort(body["reasoning_effort"]);
+    if (!effort_set && req.format == ApiFormat::ANTHROPIC &&
+        body.contains("output_config") && body["output_config"].is_object() &&
+        body["output_config"].contains("effort") &&
+        body["output_config"]["effort"].is_string()) {
+        client_chose_thinking = true;
+        apply_reasoning_effort(body["output_config"]["effort"].get<std::string>());
+    }
     if (body.contains("thinking") && body["thinking"].is_object()) {
         const auto & thinking = body["thinking"];
         // "adaptive" (Claude Code's default) leaves thinking to the model: the
         // same as no thinking field.
         if (thinking.contains("type") && thinking.value("type", "") != "adaptive") {
+            client_chose_thinking = true;
             const bool enabled = thinking.value("type", "") == "enabled";
             enable_thinking = enabled;
             req.thinking_opt_in = enabled;
         }
         if (thinking.contains("budget_tokens") &&
             thinking["budget_tokens"].is_number_integer()) {
+            client_chose_thinking = true;
             request_budget_tokens = thinking["budget_tokens"].get<int>();
         }
         if (thinking.contains("reply_budget") &&
             thinking["reply_budget"].is_number_integer()) {
-            request_reply_budget = thinking["reply_budget"].get<int>();
+            const int reply_budget = thinking["reply_budget"].get<int>();
+            if (reply_budget >= 0) {
+                client_chose_thinking = true;
+                request_reply_budget = reply_budget;
+            }
         }
     }
     if (body.contains("chat_template_kwargs") &&
@@ -3287,14 +3338,17 @@ void apply_request_reasoning(
         const auto & kwargs = body["chat_template_kwargs"];
         if (!effort_set && kwargs.contains("reasoning_effort") &&
             kwargs["reasoning_effort"].is_string()) {
+            client_chose_thinking = true;
             apply_reasoning_effort(
                 kwargs["reasoning_effort"].get<std::string>());
         }
         if (!effort_set && kwargs.contains("reasoning_effort")) apply_integer_effort(kwargs["reasoning_effort"]);
         if (kwargs.contains("thinking") && kwargs["thinking"].is_boolean()) {
+            client_chose_thinking = true;
             enable_thinking = kwargs["thinking"].get<bool>();
         }
         if (kwargs.contains("enable_thinking")) {
+            client_chose_thinking = true;
             enable_thinking = kwargs["enable_thinking"].get<bool>();
         }
         if (kwargs.contains("preserve_thinking") &&
@@ -3306,6 +3360,13 @@ void apply_request_reasoning(
             kwargs["drop_thinking"].is_boolean()) {
             req.preserve_thinking = kwargs["drop_thinking"].get<bool>() ? 0 : 1;
         }
+    }
+    // Server-level default (--reasoning-effort) when the request omits any
+    // explicit thinking or reasoning control.
+    req.default_reasoning_applied =
+        !client_chose_thinking && !config.default_reasoning_effort.empty();
+    if (req.default_reasoning_applied) {
+        apply_reasoning_effort(config.default_reasoning_effort);
     }
     // The template's effort when thinking is on without one (DeepSeek: high).
     // Only API-style thinking.type="enabled" also selects the high budget
@@ -3505,7 +3566,7 @@ bool HttpServer::validate_request_context(
     req.routed = routed;
     const int prompt_tokens = (int) req.prompt_tokens.size();
     const bool pflash_will_run =
-        !req.images && http_pflash_active() &&
+        !req.images && !req.context_pruned && http_pflash_active() &&
         prompt_tokens >= config_.pflash_threshold;
     if (trims_reply(routed, req.max_output_from_client, pflash_will_run)) {
         const int fitted =
@@ -3749,6 +3810,57 @@ bool HttpServer::handle_model_request(SocketHandle fd, ParsedRequest & req,
 
         if (!render_and_tokenize_request(fd, render_messages, req)) return true;
 
+        // Overflow-only context pruning (server/context_prune.h): normal turns
+        // stay untouched (preserving interleaved thinking and prefix cache hits).
+        // When a multi-turn tool/thinking history would starve the reply or hit
+        // ContextWindowExceededError, strip stale assistant thinking (prefix-
+        // invariant across all subsequent turns) and, if still over budget,
+        // middle-truncate oversized tool outputs at coarse monotonic epochs.
+        if (!count_tokens_only && !admission && encoded_images.empty() && config_.max_ctx > 0) {
+            const int raw_tokens = (int) req.prompt_tokens.size();
+            // PFlash only accepts prompts <= max_ctx (admission.h:95); prompts
+            // above max_ctx cannot be compressed and must fall through to prune.
+            const bool pflash_will_run =
+                config_.pflash && drafter_tokenizer_ != nullptr &&
+                raw_tokens >= config_.pflash_threshold &&
+                raw_tokens <= config_.max_ctx;
+            const int reply_floor = std::min(
+                std::max(config_.hard_limit_reply_budget, 1024),
+                std::max(1, config_.max_ctx / 8));
+            const int min_reply = trims_reply(/*routed=*/false, req.max_output_from_client, pflash_will_run)
+                ? std::min(req.max_output, reply_floor)
+                : req.max_output;
+            const int max_prompt = config_.max_ctx - std::max(0, min_reply);
+            if (!pflash_will_run && max_prompt > 0 && raw_tokens > max_prompt) {
+                std::vector<ChatMessage> pruned_msgs = render_messages;
+                std::string best_rendered;
+                std::vector<int32_t> best_tokens;
+                decltype(req.prompt_context) best_ctx;
+                const ContextPruneStats stats = prune_messages_to_fit(
+                    pruned_msgs, raw_tokens, max_prompt,
+                    [&](const std::vector<ChatMessage> & cand) -> int {
+                        std::string err;
+                        if (!render_messages_to_tokens(cand, req, /*add_generation_prompt=*/true,
+                                                       best_rendered, best_tokens, err, &best_ctx)) {
+                            return -1;
+                        }
+                        return (int) best_tokens.size();
+                    });
+                if (stats.pruned) {
+                    req.rendered_prompt = std::move(best_rendered);
+                    req.prompt_tokens = std::move(best_tokens);
+                    req.prompt_context = std::move(best_ctx);
+                    req.started_in_thinking = prompt_ends_in_open_think(req.rendered_prompt);
+                    req.context_pruned = true;
+                    std::fprintf(stderr,
+                        "[server] context-prune %s: %d -> %d tokens (max_prompt=%d, "
+                        "thinking_stripped=%d, tools_truncated=%d, cut=%d)\n",
+                        req.response_id.c_str(), stats.raw_tokens, stats.pruned_tokens,
+                        max_prompt, stats.thinking_stripped, stats.tools_truncated, stats.cut);
+                }
+            }
+        }
+
         std::string image_error;
         const ImagePrepareStatus image_status = backend_.prepare_images(
                 req.prompt_tokens, std::move(encoded_images),
@@ -3974,7 +4086,10 @@ bool HttpServer::serve_with_tool_checks(SocketHandle fd, ParsedRequest & req,
     namespace tc = tool_checks;
     const auto started = std::chrono::steady_clock::now();
     const bool stream = req.raw_body.value("stream", false);
-    const json request = tc::agent_request(req.raw_body, tc::kEffort);
+    const std::string tool_effort = config_.default_reasoning_effort.empty()
+        ? std::string(tc::kEffort)
+        : config_.default_reasoning_effort;
+    const json request = tc::agent_request(req.raw_body, tool_effort);
     const json & messages = request["messages"];
 
     // A routed request reports admission before any byte goes out, so its
@@ -4140,7 +4255,7 @@ bool HttpServer::serve_with_tool_checks(SocketHandle fd, ParsedRequest & req,
     load_.leave(waiting);
     if (keepalive) {
         keepalive->stop();
-        const std::string events = tc::as_sse(response);
+        const std::string events = tc::as_sse(response, openai_stream_include_usage(req.raw_body));
         send_all(fd, events.data(), events.size());
     } else {
         send_response(fd, 200, "application/json", wire_json(response) + "\n");
@@ -6336,7 +6451,7 @@ HttpServer::PreparedPrompt HttpServer::prepare_prompt(
         return prepared;
     }
 
-    if (http_pflash_active()) {
+    if (http_pflash_active() && !req.context_pruned) {
         const int prompt_tokens = (int) req.prompt_tokens.size();
         const bool should_compress =
             prompt_tokens >= config_.pflash_threshold;
@@ -6449,14 +6564,16 @@ bool HttpServer::forward_upstream(
     const std::string & upstream_model = config_.pflash_upstream_model.empty()
         ? req.model : config_.pflash_upstream_model;
 
-    if (prepared.compressed) {
-        // The compressed prompt keeps the template's generation prompt (the
-        // assistant header, in the model's own format): send it as it is.
-        const std::string compressed_text = tokenizer_.decode(prepared.tokens);
+    if (prepared.compressed || req.context_pruned) {
+        // The compressed or context-pruned prompt keeps the template's generation
+        // prompt (the assistant header, in the model's own format): send it as it is.
+        const std::string prompt_text = prepared.compressed
+            ? tokenizer_.decode(prepared.tokens)
+            : req.rendered_prompt;
 
         json body;
         body["model"] = upstream_model;
-        body["prompt"] = compressed_text;
+        body["prompt"] = prompt_text;
         body["stream"] = req.stream;
         const int effective_max_output =
             prepared.max_output > 0 ? prepared.max_output : req.max_output;
@@ -6487,15 +6604,10 @@ bool HttpServer::forward_upstream(
                 return job->client_disconnected.load(std::memory_order_acquire);
             });
     } else {
-        json body = req.raw_body;
-        body["model"] = upstream_model;
         const int effective_max_output =
             prepared.max_output > 0 ? prepared.max_output : req.max_output;
-        if (effective_max_output > 0 && effective_max_output < req.max_output) {
-            body["max_tokens"] = effective_max_output;
-            body.erase("max_completion_tokens");
-            body.erase("max_output_tokens");
-        }
+        const json body = http_detail::pflash_passthrough_body(
+            config_, req, upstream_model, effective_max_output);
 
         std::fprintf(stderr,
             "[pflash-proxy] passthrough → %s/chat/completions  model=%s\n",
@@ -7056,8 +7168,9 @@ void HttpServer::remember_agent_turn(
         // The next request's turn is the generated one, from turn memory.
         if (!codec_turn_read) return;
         // A tool-checks note pass renders a conversation the client never
-        // sends back: its turn is not checkpointed.
-        if (!replay_cache || req.images || req.tool_checks_note) return;
+        // sends back; a context-pruned request rewrote prompt_tokens relative
+        // to raw req.messages. Skip agent-turn replay for both.
+        if (!replay_cache || req.images || req.tool_checks_note || req.context_pruned) return;
         if (prefix_cache_.disabled()) return;
         // Cache only stateless-equivalent prompts. Compression and token rewrites
         // need a separate replay contract.
@@ -7075,8 +7188,9 @@ void HttpServer::remember_agent_turn(
         if (messages.empty()) return;
 
         // A tool-checks note pass renders a conversation the client never sends
-        // back: its calls' text is remembered above, its turn is not checkpointed.
-        if (!replay_cache || req.images || req.tool_checks_note) return;
+        // back (its calls' text is remembered above); a context-pruned request
+        // rewrote prompt_tokens relative to raw req.messages. Skip replay.
+        if (!replay_cache || req.images || req.tool_checks_note || req.context_pruned) return;
         if (prefix_cache_.disabled()) return;
         // Cache only stateless-equivalent prompts. Compression and token rewrites
         // need a separate replay contract.
@@ -7129,6 +7243,10 @@ void HttpServer::remember_agent_turn(
     }
 
     const int canonical_end = (int) canonical_tokens.size();
+    // Never start a replay that cannot fit in max_ctx: checkpoints_.prefill
+    // restores source_slot before failing ContextOverflow, which would wipe
+    // the live KVFlash pager backing the checkpoint just saved for this turn.
+    if (config_.max_ctx > 0 && canonical_end > config_.max_ctx) return;
     // The replay saves at the end of its prefill, which every backend can do
     // whatever its snapshot granularity.
     auto reservation = prefix_cache_.reserve_inline_snap(
@@ -7503,6 +7621,7 @@ void HttpServer::process_job(ServerJob * job) {
                                                        req.tool_checks_pass));
     emitter.set_chat_codec(chat_codec_.get());
     emitter.set_think_tags_are_tokens(think_tags_are_tokens());
+    if (req.stream) emitter.set_openai_stream_usage(openai_stream_include_usage(req.raw_body));
 
     // Emit initial SSE events only for local generation. The upstream owns
     // the proxied event sequence.
