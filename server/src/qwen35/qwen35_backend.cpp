@@ -5484,8 +5484,10 @@ bool Qwen35Backend::do_spec_decode(int committed, ThinkingBudget & budget,
                 continue;
             }
 
-            // Sampled path keeps the distribution-preserving bonus replay but
-            // still needs tree rollback for the accepted prefix first.
+            // Sampled path: tree rollback for the accepted prefix, then the
+            // bonus. After a walk that kept a few drafts, next_token seeds the
+            // next step as its root (as on the greedy fast path) instead of
+            // costing a one-token forward; shorter walks keep the forward.
             std::vector<int> accepted_committed(accepted.begin(),
                                                 accepted.begin() + accepted_emitted);
             if (!target->rollback_to_tree(committed, tree, accepted_committed)) {
@@ -5497,8 +5499,11 @@ bool Qwen35Backend::do_spec_decode(int committed, ThinkingBudget & budget,
             int total_emitted = accepted_emitted;
             int bonus_last_tok = -1;
             std::vector<float> bonus_logits;
+            constexpr int kSampledTreeDeferMinDrafts = 3;   // fastest on a 9B, RTX 3060 Ti
+            const bool defer_bonus =
+                accepted_emitted - 1 >= kSampledTreeDeferMinDrafts;
             const bool can_commit_bonus =
-                !hit_eos && !io.is_cancelled() && next_token >= 0 &&
+                !defer_bonus && !hit_eos && !io.is_cancelled() && next_token >= 0 &&
                 total_emitted < need_commit_budget;
             if (can_commit_bonus) {
                 const int bonus_pos = committed + total_emitted;
@@ -5549,7 +5554,7 @@ bool Qwen35Backend::do_spec_decode(int committed, ThinkingBudget & budget,
                 last_tok = next_token;
             }
 
-            // Sampled path commits the bonus in-step, so sync accepted+bonus.
+            // Sync the accepted path, plus the bonus unless it was deferred.
             if (feature_mirror_.target_feat && !draft_parked_) {
                 if (!sync_local_draft_features(committed, total_emitted)) {
                     step_graph_destroy(draft_sg);
@@ -5561,7 +5566,8 @@ bool Qwen35Backend::do_spec_decode(int committed, ThinkingBudget & budget,
             cache_.cur_pos = committed;
             n_generated += total_emitted;
             n_draft_steps++;
-            if (hit_eos || io.is_cancelled() || budget.remaining() <= 0 || last_tok < 0) {
+            if (hit_eos || io.is_cancelled() || budget.remaining() <= 0 || last_tok < 0 ||
+                (defer_bonus && target->is_eos(last_tok))) {
                 break;
             }
             continue;
