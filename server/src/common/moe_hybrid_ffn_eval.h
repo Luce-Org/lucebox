@@ -333,6 +333,10 @@ inline constexpr bool moe_cold_input_first_policy_enabled(
     return has_backend_input && enabled && !batched_peer_copies;
 }
 bool moe_expert_major_prefill_enabled(int n_tokens);
+// True when every layer's hot-only batch of n_tokens rows rounds an f32 input
+// to F16 (the WMMA kernels), so that an F16 one gives the same output.
+bool moe_hot_only_prefill_reads_f16(ggml_backend_t backend, const MoeHybridStorage & storage, int n_tokens,
+                                    int n_expert_used);
 // LUCE_DS4_SPLIT_DEVICE_JOIN=1: a split (reduced secondary stack) heterogeneous
 // prefill publishes both owners' partials into the device join tensors instead
 // of combining them on the host. Callers and the FFN must agree on it.

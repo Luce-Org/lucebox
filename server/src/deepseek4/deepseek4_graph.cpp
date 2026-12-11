@@ -8176,6 +8176,15 @@ static bool eval_ds4_layer_range_hybrid_ffn(
     ggml_build_forward_expand(gf, normed);
     ggml_build_forward_expand(gf, probs);
     ggml_tensor * probs_pair = build_ds4_next_layer_router(ctx, gf, inp, probs, w, hybrid, layer);
+    // Dense-owner split: the other rank may take the input as F16.
+    ggml_tensor * normed_sent = normed;
+    if (dense_owner && (size_t) n_embd * (size_t) n_tokens >= cluster_rt->ffn_input_f16_min) {
+        ggml_tensor * f16 = ds4_cluster_f16_scratch(*cluster_rt, backend, ctx, n_embd, n_tokens);
+        if (!f16) { ggml_free(ctx); return false; }
+        ggml_set_output(normed);   // read after this graph
+        normed_sent = ggml_cpy(ctx, normed, f16);
+        ggml_build_forward_expand(gf, normed_sent);
+    }
     // LUCE_DS4_DEVICE_TOPK=1: each token's top route_width + 2 candidates
     // (and the native set when protected experts are in play) come from the
     // device; the host orders them exactly as ds4_select_routed_experts would.
@@ -8439,7 +8448,7 @@ static bool eval_ds4_layer_range_hybrid_ffn(
         // This rank's experts need not wait for a large one to be out, where
         // the routing arena, which holds it, persists.
         std::string send_err;
-        if (!ds4_cluster_broadcast_ffn_input(*cluster_rt, backend, normed_host, normed,
+        if (!ds4_cluster_broadcast_ffn_input(*cluster_rt, backend, normed_host, normed_sent,
                                              (size_t) n_embd * (size_t) n_tokens,
                                              selected, weights, &send_err,
                                              /*aside=*/persistent_owner_alloc) ||
@@ -10929,9 +10938,18 @@ static bool ds4_expert_only_ffn(
         if (normed.empty() && rt.scratch_f32) {
             if (moe_expert_major_prefill_enabled(n_tokens)) {
                 view_ctx = ds4_band_view_ctx();
-                normed_dev = view_ctx ? ggml_view_2d(view_ctx, rt.scratch_f32, n_embd, n_tokens,
-                                                     sizeof(float) * (size_t) n_embd, 0) : nullptr;
+                normed_dev = n_normed >= rt.ffn_input_f16_min
+                    ? ds4_cluster_f16_scratch(rt, backend, view_ctx, n_embd, n_tokens)
+                    : view_ctx ? ggml_view_2d(view_ctx, rt.scratch_f32, n_embd, n_tokens,
+                                              sizeof(float) * (size_t) n_embd, 0) : nullptr;
                 if (normed_dev && ggml_backend_view_init(normed_dev) != GGML_STATUS_SUCCESS) normed_dev = nullptr;
+            }
+            if (!normed_dev && n_normed >= rt.ffn_input_f16_min) {
+                // It crossed as F16, which only the packed expert batch reads.
+                std::fprintf(stderr, "[deepseek4-cluster] layer %d: an F16 FFN input of %d tokens has "
+                             "no F16 path here\n", layer, n_tokens);
+                if (view_ctx) ggml_free(view_ctx);
+                return false;
             }
             if (!normed_dev) {
                 normed.resize(n_normed);

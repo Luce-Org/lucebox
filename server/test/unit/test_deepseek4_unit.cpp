@@ -9456,7 +9456,7 @@ static Ds4PairStart ds4_cluster_pair_start(const DeepSeek4BackendConfig cfg[2],
 // adds 1 for the fast reduce's sizes.
 static constexpr size_t kDs4StartupGathers = 6;
 static constexpr size_t kDs4DenseStartupGathers = kDs4StartupGathers + 1;
-static constexpr size_t kDs4ForwardPlanSettings = 20;
+static constexpr size_t kDs4ForwardPlanGathers = 20 + 1;   // its settings, and the FFN input's F16
 
 // The dense-mode forward plan: equal settings agree; a differing prefill
 // mode, --chunk, drafter presence, --ds4-expert-top-k or --max-ctx is
@@ -9478,8 +9478,8 @@ static void test_cluster_dense_forward_plan_agreement() {
         const Ds4PairStart s = ds4_cluster_pair_start(cfg, dense, none);
         TEST_ASSERT(s.first[0] && s.first[1] && s.second[0] && s.second[1]);
         TEST_ASSERT(s.calls[0] == s.calls[1]);
-        TEST_ASSERT(gathers(s, 0) == kDs4DenseStartupGathers + kDs4ForwardPlanSettings);
-        TEST_ASSERT(s.calls[0].size() == 2 * (kDs4DenseStartupGathers + kDs4ForwardPlanSettings));
+        TEST_ASSERT(gathers(s, 0) == kDs4DenseStartupGathers + kDs4ForwardPlanGathers);
+        TEST_ASSERT(s.calls[0].size() == 2 * (kDs4DenseStartupGathers + kDs4ForwardPlanGathers));
     }
     struct Refusal { const char * setting; size_t index; };
     const Refusal refusals[] = {{"--ds4-prefill", 1}, {"--chunk", 2}, {"DSpark drafter (--draft)", 4},

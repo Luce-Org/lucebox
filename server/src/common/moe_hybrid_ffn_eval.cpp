@@ -2922,6 +2922,18 @@ static int grouped_fp2_down_prefill_mode() {
     return mode;
 }
 
+bool moe_hot_only_prefill_reads_f16(ggml_backend_t backend, const MoeHybridStorage & storage, int n_tokens,
+                                    int n_expert_used) {
+    if (!moe_expert_major_prefill_enabled(n_tokens) || std::getenv("LUCE_MOE_GROUPED_MMID_PREFILL")) return false;
+    return std::all_of(storage.layers.begin(), storage.layers.end(), [&](const MoeHybridLayerStorage & s) {
+        // The grouped path of eval_moe_owner_expert_major_batched; the other one's input is f32.
+        return s.gate_hot && s.gate_hot->type == GGML_TYPE_Q2_0_ROCMFP2 && s.up_hot->type == GGML_TYPE_Q2_0_ROCMFP2 &&
+               (s.down_hot->type == GGML_TYPE_Q3_0_ROCMFPX ||
+                (s.down_hot->type == GGML_TYPE_Q2_0_ROCMFP2 && grouped_fp2_down_prefill_mode() >= 2)) &&
+               ggml_backend_cuda_mix_wmma_f16_src1_supported(backend, s.gate_hot, n_tokens, n_expert_used);
+    });
+}
+
 static bool eval_moe_owner_expert_major_batched(
     ggml_backend_t                  backend,
     const MoeHybridConfig &         cfg,
