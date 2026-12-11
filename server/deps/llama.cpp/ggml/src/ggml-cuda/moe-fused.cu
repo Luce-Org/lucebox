@@ -520,7 +520,7 @@ static __global__ void k_wake_hold(const uint32_t * post, uint32_t * seen, const
     const long long t0 = wall_clock64();
     uint32_t p = __hip_atomic_load(post, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM);
     while (p == s && wall_clock64() - t0 < max_ticks) {
-        __builtin_amdgcn_s_sleep(2);
+        __builtin_amdgcn_s_sleep(12);
         p = __hip_atomic_load(post, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM);
     }
     __hip_atomic_store(seen, p, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM);

@@ -170,9 +170,11 @@ BackendPreparation BackendPlanBuilder::resolve(
     plan.speculation_.use_feature_mirror = args.use_feature_mirror;
 
     plan.execution_.stream_fd = args.stream_fd;
-    // Resolve qwen4exp auto sizing after weights and the configured cache load.
-    plan.execution_.chunk =
-        plan.model_.metadata.arch == "qwen4exp" && !args.chunk_set ? 0 : args.chunk;
+    // Resolve qwen4exp/inkling2 auto chunk sizing after weights and the configured cache load.
+    const bool arch_auto_chunk =
+        plan.model_.metadata.arch == "qwen4exp" ||
+        arch_is_inkling2_family(plan.model_.metadata.arch);
+    plan.execution_.chunk = arch_auto_chunk && !args.chunk_set ? 0 : args.chunk;
     plan.execution_.max_concurrency = args.max_concurrency;
     plan.execution_.prefill_mode = args.ds4_prefill_mode;
     plan.execution_.expert_top_k = args.ds4_expert_top_k;

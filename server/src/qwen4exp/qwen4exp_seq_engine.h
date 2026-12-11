@@ -51,7 +51,7 @@ struct Qwen4ExpRow;
 // (qwen4exp_verify_batched; rows is kQwen4ExpBatchedVerifyRows, or fewer when the caches' draft cap is lower), so the
 // experts a step reads serve every slot's drafts, or decode one token each in the batched graph, which still returns
 // each slot's final HC residual, so the draft layers stay caught up and drafting resumes. The step takes the mode
-// that has committed more tokens per second at that many slots (verify_pays), unless a test forces one
+// that has committed more tokens per second at that many slots (spec_arbiter_), unless a test forces one
 // (set_decode_mode). Every pick is computed where the multi-slot rows compute it, so a request's text does not depend
 // on the other requests or the mode. The draft layer's state sits in the cache (K/V, mtp_prev_hidden at
 // mtp_prev_pos) at every prompt-chunk boundary, where prefix snapshots capture it.
@@ -152,8 +152,8 @@ private:
     // The rows per slot a batched verify of this plan could run (every decoding slot drafts, nothing prefills, and
     // the graph serves their rows), else 0.
     int batched_verify_width(const StepPlan & plan) const;
-    // That width when the batched verify is this step's mode (spec_arbiter_), else 0.
-    int batched_verify_rows(const StepPlan & plan) const;
+    // `width` (batched_verify_width) when the batched verify is this step's mode (spec_arbiter_), else 0.
+    int batched_verify_rows(const StepPlan & plan, int width) const;
     StepResult batched_verify_step(const StepPlan & plan, int rows);
 
     ggml_backend_t backend_;

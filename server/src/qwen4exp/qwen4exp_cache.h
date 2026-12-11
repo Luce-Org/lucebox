@@ -9,10 +9,8 @@
 #include "qwen4exp_mtp.h"
 
 #include "common/concurrency/moe_batch_policy.h"
-#include "common/concurrency/pinned_readback.h"
 #include "common/kvflash_pager.h"
 #include "common/owned_snapshot.h"
-#include "common/pinned_stage.h"
 
 #include "ggml.h"
 #include "ggml-alloc.h"
@@ -127,8 +125,6 @@ struct Qwen4ExpBatchedDecodeWorkspace : Qwen4ExpDecodeWorkspace {
     RaggedSlotMaskLayout mask_layout;
     RaggedSlotMetaStaging meta_staging;
     MoeSplitPlan split_plan;
-    PinnedStage readback_stage;
-    PinnedReadbackBatch readback_batch;
     // QSA slots (qsa_blocks >= 0): each one's runtime inputs and M-RoPE positions as a stable graph of its `rows` rows
     // has them, views of qsa_params (I32 [10 * rows] per slot), qsa_visibility (each QSA slot's blocks per row in
     // turn) and qsa_positions (I32 [4 * rows] per slot).
@@ -136,6 +132,12 @@ struct Qwen4ExpBatchedDecodeWorkspace : Qwen4ExpDecodeWorkspace {
     ggml_tensor * qsa_positions = nullptr;
     std::vector<const Qwen4ExpCache *> caches;   // the slots the graph was built for, in order
     std::vector<int64_t> spans;                  // and their attention spans (< 0: a QSA K/V bucket); verify: per row
+    // Reused host scratch for batched decode / verify (cleared with the workspace).
+    std::vector<float> scratch_emb;
+    std::vector<float> scratch_ple;
+    std::vector<int32_t> scratch_i32;
+    std::vector<ggml_fp16_t> scratch_mask;
+    std::vector<int64_t> scratch_spans;
 };
 
 // Recurrent state of every concurrency slot, stacked per linear layer, so one

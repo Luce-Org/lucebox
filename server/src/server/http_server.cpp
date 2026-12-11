@@ -4231,7 +4231,7 @@ bool HttpServer::serve_with_tool_checks(SocketHandle fd, ParsedRequest & req,
     load_.leave(waiting);
     if (keepalive) {
         keepalive->stop();
-        const std::string events = tc::as_sse(response);
+        const std::string events = tc::as_sse(response, openai_stream_include_usage(req.raw_body));
         send_all(fd, events.data(), events.size());
     } else {
         send_response(fd, 200, "application/json", wire_json(response) + "\n");
@@ -7598,6 +7598,7 @@ void HttpServer::process_job(ServerJob * job) {
                                                        req.tool_checks_pass));
     emitter.set_chat_codec(chat_codec_.get());
     emitter.set_think_tags_are_tokens(think_tags_are_tokens());
+    if (req.stream) emitter.set_openai_stream_usage(openai_stream_include_usage(req.raw_body));
 
     // Emit initial SSE events only for local generation. The upstream owns
     // the proxied event sequence.

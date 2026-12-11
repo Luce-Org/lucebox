@@ -556,10 +556,13 @@ static void ggml_cuda_mul_mat_q_impl(
     GGML_ASSERT(!ids || ids->type  == GGML_TYPE_I32); // Optional, used for batched GGML_MUL_MAT_ID.
     GGML_ASSERT((src0_pair == nullptr) == (dst_pair == nullptr));
     if (src0_pair) {
-        GGML_ASSERT(src0_pair->type == src0->type);
+        GGML_ASSERT(ggml_cuda_mmq_pair_compatible(src0_pair->type, src0->type));
+        GGML_ASSERT(src0_pair->nb[0] == ggml_type_size(src0_pair->type));
         GGML_ASSERT(dst_pair->type == dst->type);
         GGML_ASSERT(ggml_are_same_shape(src0_pair, src0));
-        GGML_ASSERT(ggml_are_same_stride(src0_pair, src0));
+        GGML_ASSERT(src0_pair->type == src0->type
+            ? ggml_are_same_stride(src0_pair, src0)
+            : (ggml_is_contiguous(src0_pair) && ggml_is_contiguous(src0)));
         GGML_ASSERT(ggml_are_same_shape(dst_pair, dst));
         GGML_ASSERT(ggml_are_same_stride(dst_pair, dst));
     }
@@ -733,6 +736,10 @@ static void ggml_cuda_mul_mat_q_impl(
         if (src0_pair) {
             mmq_args pair_args = args;
             pair_args.x = (const char *) src0_pair->data;
+            pair_args.type_x = src0_pair->type;
+            pair_args.stride_row_x = src0_pair->nb[1] / ggml_type_size(src0_pair->type);
+            pair_args.stride_channel_x = src0_pair->nb[2] / ggml_type_size(src0_pair->type);
+            pair_args.stride_sample_x = src0_pair->nb[3] / ggml_type_size(src0_pair->type);
             pair_args.dst = (float *) dst_pair->data;
             if (src0_pair->type == GGML_TYPE_Q2_1_ROCMFP2_MIX) {
                 const void * pair_codebooks = nullptr;
@@ -866,6 +873,10 @@ static void ggml_cuda_mul_mat_q_impl(
     if (src0_pair) {
         mmq_args pair_args = args;
         pair_args.x = (const char *) src0_pair->data;
+        pair_args.type_x = src0_pair->type;
+        pair_args.stride_row_x = src0_pair->nb[1] / ggml_type_size(src0_pair->type);
+        pair_args.stride_channel_x = src0_pair->nb[2] / ggml_type_size(src0_pair->type);
+        pair_args.stride_sample_x = src0_pair->nb[3] / ggml_type_size(src0_pair->type);
         pair_args.dst = (float *) dst_pair->data;
         if (!fast_dst_zero) {
             CUDA_CHECK(cudaMemsetAsync(pair_args.dst, 0, ggml_nbytes(dst_pair), stream));

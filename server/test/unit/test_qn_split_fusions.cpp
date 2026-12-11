@@ -2005,3 +2005,21 @@ TEST_CASE(QnSplitFusionsFixture, mmid_grouped_odd_rows_k_quants) {
         }
     });
 }
+
+// Q8_0 RDNA4 single-column multi-wave matvec (shape 2: rows <= 1024, nb == 64)
+// must apply fused bias in its epilogue and match unfused MUL_MAT + ADD bit-for-bit.
+TEST_CASE(QnSplitFusionsFixture, q8_rdna4_bias_fusion) {
+    each_gpu([&](ggml_backend_t be) {
+        constexpr int K = 2048, N = 512;
+        Pattern p;
+        ggml_tensor * w = p.input(GGML_TYPE_Q8_0, K, N);
+        ggml_tensor * x = p.input(GGML_TYPE_F32, K, 1);
+        ggml_tensor * b = p.input(GGML_TYPE_F32, N);
+        p.output(ggml_add(p.ctx, ggml_mul_mat(p.ctx, w, x), b));
+        REQUIRE(p.alloc(be));
+        p.fill_rest();
+        const bool rdna4 = ggml_backend_cuda_mmvq_twin_supported(be);
+        check(be, "q8_rdna4_bias_fusion N=512 K=2048", p, {},
+              rdna4 ? Expect{{GGML_CUDA_QN_MMVQ_BIAS, 1}} : Expect{});
+    });
+}

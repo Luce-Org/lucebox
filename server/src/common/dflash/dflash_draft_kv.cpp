@@ -1,4 +1,7 @@
 #include "dflash_draft_kv.h"
+#include "step_graph.h"
+#include "ggml-cuda.h"
+#include "ggml-impl.h"
 
 #include <algorithm>
 #include <cstdio>
@@ -129,6 +132,10 @@ static bool draft_kv_init_impl(DraftKvState & st,
         std::fprintf(stderr, "[draft-kv] graph alloc failed\n");
         return false;
     }
+    st.graph_backend = backend;
+    if (st.gf) {
+        st.gf->uid = ggml_graph_next_uid();
+    }
 
     return true;
 }
@@ -153,10 +160,13 @@ void draft_kv_reset(DraftKvState & st) {
     st.next_pos = 0;
     st.mask_full_lo = st.mask_full_hi = -1;
     st.mask_full_noise_width = -1;
+    st.mask_full_uploaded = false;
     st.mask_swa_lo = st.mask_swa_hi = -1;
 }
 
 void draft_kv_free(DraftKvState & st) {
+    retire_cuda_graph_arena(st.graph_backend, st.g_ctx, st.meta_arena);
+    st.graph_backend = nullptr;
     if (st.galloc)  { ggml_gallocr_free(st.galloc); st.galloc = nullptr; }
     if (st.g_ctx)   { ggml_free(st.g_ctx); st.g_ctx = nullptr; }
     st.gf = nullptr;
@@ -172,6 +182,7 @@ void draft_kv_free(DraftKvState & st) {
     st.mask_swa_row0.clear();
     st.mask_full_lo = st.mask_full_hi = -1;
     st.mask_full_noise_width = -1;
+    st.mask_full_uploaded = false;
     st.mask_swa_lo = st.mask_swa_hi = -1;
     st.next_pos = 0;
     st.built_for = nullptr;
@@ -203,7 +214,11 @@ static bool draft_kv_bulk_append(DraftKvState & st,
             return false;
         }
 
-        bool ok = copy_feature_ring_range_to_tensor(ring, feat, start, c);
+        void * be_stream = (ring.device == ggml_backend_cuda_get_device_id(backend))
+            ? ggml_backend_cuda_enter_stream(backend)
+            : nullptr;
+        bool ok = copy_feature_ring_range_to_tensor(
+            ring, feat, start, c, /*sync=*/be_stream == nullptr, be_stream);
         if (!ok) std::fprintf(stderr, "[draft-kv] bulk: ring copy failed (start=%d n=%d ring_cap=%d fc_in=%d ring_type=%d)\n",
                               start, c, ring.cap, st.fc_in, (int)ring.storage_type);
         if (ok) {
@@ -303,11 +318,17 @@ bool draft_kv_begin_step(DraftKvState & st,
             ap_rows[i] = st.trash_slot;
         }
     }
-    if (n_new > 0 &&
-        !copy_feature_ring_range_to_tensor(
-            ring, st.ap_feat, (int)start, n_new, /*sync=*/!defer_sync)) {
-        std::fprintf(stderr, "[draft-kv] feature copy failed\n");
-        return false;
+    if (n_new > 0) {
+        void * be_stream = (!defer_sync && ring.device == ggml_backend_cuda_get_device_id(backend))
+            ? ggml_backend_cuda_enter_stream(backend)
+            : nullptr;
+        const bool ok_feat = copy_feature_ring_range_to_tensor(
+            ring, st.ap_feat, (int)start, n_new,
+            /*sync=*/!defer_sync && be_stream == nullptr, be_stream);
+        if (!ok_feat) {
+            std::fprintf(stderr, "[draft-kv] feature copy failed\n");
+            return false;
+        }
     }
     auto upload = [&](ggml_tensor * t, const void * src, size_t bytes) {
         if (stage) {
@@ -331,6 +352,19 @@ bool draft_kv_begin_step(DraftKvState & st,
     const size_t mask_bytes = sizeof(uint16_t) * mask_elems;
     const size_t row_bytes  = sizeof(uint16_t) * (size_t)st.kv_total;
     if (st.mask_full) {
+        // Once the full-context ring is saturated (committed >= cap), every
+        // ring slot [0..cap-1] stays F16_ZERO continuously, so if noise_width
+        // is unchanged and mask_full was already uploaded, skip the 132 KB H2D.
+        const bool full_ring_static =
+            st.mask_full_uploaded &&
+            st.mask_full_noise_width == noise_width &&
+            st.mask_full_lo >= 0 &&
+            (st.mask_full_hi - st.mask_full_lo) == st.cap &&
+            (committed - lo) == st.cap;
+        if (full_ring_static) {
+            st.mask_full_lo = lo;
+            st.mask_full_hi = committed;
+        } else {
         const bool incremental =
             st.mask_full_row0.size() == (size_t)st.kv_total &&
             st.mask_full_lo >= 0 && lo >= st.mask_full_lo &&
@@ -382,6 +416,8 @@ bool draft_kv_begin_step(DraftKvState & st,
                             st.mask_full_row0.data(), row_bytes);
             }
             ggml_backend_tensor_set(st.mask_full, st.mask_hbuf.data(), 0, mask_bytes);
+        }
+        st.mask_full_uploaded = true;
         }
     }
     if (st.mask_swa) {
@@ -438,6 +474,7 @@ bool draft_kv_begin_step(DraftKvState & st,
 }
 
 void draft_kv_batch_free(DraftKvBatchGraph & batch) {
+    retire_cuda_graph_arena(batch.backend, batch.g_ctx, batch.meta_arena);
     if (batch.galloc) {
         ggml_gallocr_free(batch.galloc);
         batch.galloc = nullptr;
@@ -602,6 +639,9 @@ static bool draft_kv_batch_build(
     batch.a_step = active_a_step;
     batch.built_for = &dw;
     batch.backend = backend;
+    if (batch.gf) {
+        batch.gf->uid = ggml_graph_next_uid();
+    }
     batch.lane_states = lane_states;
     std::fprintf(stderr,
         "[draft-kv-batch] packed backbone ready lanes=%d q_len=%d a_step=%d "

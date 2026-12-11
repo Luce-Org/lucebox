@@ -1431,9 +1431,9 @@ static ggml_tensor * build_linear_attn_projected(ggml_context * c, ggml_cgraph *
     ggml_tensor * hist = ggml_reshape_3d(c, conv_state, kernel - 1, conv_channels, 1);
     ggml_tensor * qkv_t = ggml_transpose(c, qkv);
     ggml_tensor * conv_input = ggml_concat(c, hist, qkv_t, 0);
-    ggml_tensor * new_hist = ggml_cont(c, ggml_view_3d(c, conv_input,
+    ggml_tensor * new_hist = ggml_view_3d(c, conv_input,
         kernel - 1, conv_channels, 1, conv_input->nb[1], conv_input->nb[2],
-        conv_input->nb[0]));
+        conv_input->nb[0]);
     ggml_build_forward_expand(gf, ggml_cpy(c, new_hist,
         ggml_reshape_3d(c, conv_state, kernel - 1, conv_channels, 1)));
 
@@ -2026,7 +2026,7 @@ static int build_pipelined_layers(Qwen4ExpLayerBuilder & lb, int64_t pos0, int64
             ggml_set_input(st.mask);
         }
         if (lb.has_ple) {
-            st.ple_in = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, w.ple_head_dim * w.ple_n_heads, st.T);
+            st.ple_in = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, (int64_t) w.ple_head_dim * w.ple_n_heads, st.T);
             ggml_set_input(st.ple_in);
         }
         st.res_hc = repeat_dim1(ctx, ggml_reshape_3d(ctx, st.inp_emb, w.n_embd, 1, st.T), w.n_hc);
@@ -2293,10 +2293,13 @@ struct Qwen4ExpRowTensors {
     int top_n = 0;
 };
 
-// One whole-tensor read into host memory sized for it.
+// One whole-tensor or sub-range read into host memory sized for it (`size == 0` reads the whole tensor).
 struct Qwen4ExpRead {
     const ggml_tensor * t;
     void * dst;
+    size_t offset = 0;
+    size_t size = 0;
+    size_t bytes() const { return size ? size : ggml_nbytes(t); }
 };
 
 // With out_rows and a graph that built its row outputs (t.greedy): the rows' top candidates when asked for, their
@@ -2327,7 +2330,7 @@ static std::vector<Qwen4ExpRead> plan_forward_outputs(const Qwen4ExpRowTensors &
 static void read_forward_outputs(const Qwen4ExpRowTensors & t, std::vector<float> & out_logits,
                                  Qwen4ExpRowOutputs * out_rows) {
     for (const Qwen4ExpRead & r : plan_forward_outputs(t, out_logits, out_rows)) {
-        ggml_backend_tensor_get(r.t, r.dst, 0, ggml_nbytes(r.t));
+        ggml_backend_tensor_get(r.t, r.dst, r.offset, r.bytes());
     }
 }
 
@@ -2341,27 +2344,29 @@ struct Qwen4ExpPinnedReads {
     void queue(ggml_backend_t backend, ggml_backend_buffer_t & buf, std::vector<Qwen4ExpRead> rs) {
         reads = std::move(rs);
         size_t need = 0;
-        for (const Qwen4ExpRead & r : reads) need += qwen4exp_stage_bytes(ggml_nbytes(r.t));
+        for (const Qwen4ExpRead & r : reads) need += qwen4exp_stage_bytes(r.bytes());
         char * base = qwen4exp_pinned(backend, buf, need);
         ggml_backend_buffer_type_t device = ggml_backend_get_default_buffer_type(backend);
         size_t off = 0;
         staged.assign(reads.size(), nullptr);
         for (size_t i = 0; i < reads.size(); ++i) {
             const ggml_tensor * t = reads[i].t;
+            const size_t nbytes = reads[i].bytes();
             const ggml_backend_buffer_t tb = t->view_src ? t->view_src->buffer : t->buffer;
             if (!base || !tb || ggml_backend_buffer_get_type(tb) != device) continue;
-            ggml_backend_tensor_get_async(backend, t, base + off, 0, ggml_nbytes(t));
+            ggml_backend_tensor_get_async(backend, t, base + off, reads[i].offset, nbytes);
             staged[i] = base + off;
-            off += qwen4exp_stage_bytes(ggml_nbytes(t));
+            off += qwen4exp_stage_bytes(nbytes);
         }
     }
 
     void finish() {
         for (size_t i = 0; i < reads.size(); ++i) {
+            const size_t nbytes = reads[i].bytes();
             if (staged[i]) {
-                std::memcpy(reads[i].dst, staged[i], ggml_nbytes(reads[i].t));
+                std::memcpy(reads[i].dst, staged[i], nbytes);
             } else {
-                ggml_backend_tensor_get(reads[i].t, reads[i].dst, 0, ggml_nbytes(reads[i].t));
+                ggml_backend_tensor_get(reads[i].t, reads[i].dst, reads[i].offset, nbytes);
             }
         }
         reads.clear();
@@ -2371,6 +2376,32 @@ struct Qwen4ExpPinnedReads {
 // The longest an expert device's idle hold after a split forward lasts (ggml_backend_cuda_hold). The next forward's
 // first use of the device ends it, about 5 ms later (below); the bound only ends a hold that no forward soon follows.
 constexpr int kIdleHoldUs = 8000;
+
+// Run `gf` split across `sched` (null: on `backend` alone), queue `rs` for readback behind it, and wait for the
+// devices. In split mode, holds the expert device awake between decode/verify steps.
+static ggml_status compute_and_queue_reads(ggml_backend_t backend, ggml_backend_sched_t sched, ggml_cgraph * gf,
+                                           Qwen4ExpPinnedReads & reads, ggml_backend_buffer_t & host_out,
+                                           std::vector<Qwen4ExpRead> rs) {
+    if (!sched) {
+        const ggml_status status = ggml_backend_graph_compute_async(backend, gf);
+        if (status == GGML_STATUS_SUCCESS) reads.queue(backend, host_out, std::move(rs));
+        ggml_backend_synchronize(backend);
+        return status;
+    }
+    const ggml_status status = ggml_backend_sched_graph_compute_async(sched, gf);
+    if (status == GGML_STATUS_SUCCESS) {
+        reads.queue(backend, host_out, std::move(rs));
+        // The expert devices idle from their last layer through the LM head, the host's step and the next
+        // draft (~5 ms); after that long an idle device runs its next three layers' expert reads slow (Strix
+        // Halo). A held wave keeps it awake until the next forward uses it.
+        for (int i = 0; i < ggml_backend_sched_get_n_backends(sched); ++i) {
+            ggml_backend_t b = ggml_backend_sched_get_backend(sched, i);
+            if (b != backend && ggml_backend_is_cuda(b)) ggml_backend_cuda_hold(b, kIdleHoldUs);
+        }
+    }
+    ggml_backend_sched_synchronize(sched);
+    return status;
+}
 
 // Replay a retained graph with this forward's inputs and read its logits (and hidden rows). A failed compute drops
 // the graph.
@@ -2382,38 +2413,18 @@ static bool run_stable_graph(Qwen4ExpStableInputs & in, Qwen4ExpDecodeWorkspace 
     in.stage_size = in.stage ? ggml_backend_buffer_get_size(ws.host_in) : 0;
     upload_stable_inputs(in, ws);
     ws.host_in_need = in.stage_need;
+    std::vector<Qwen4ExpRead> rs = plan_forward_outputs({ws.logits, ws.greedy, ws.top_ids, ws.top_vals, ws.top_n},
+                                                        out_logits, out_rows);
+    if (out_hidden && ws.hidden) {
+        out_hidden->resize((size_t) ggml_nelements(ws.hidden));
+        rs.push_back({ws.hidden, out_hidden->data()});
+    }
     ggml_status status;
     Qwen4ExpPinnedReads reads;
-    auto queue_reads = [&] {
-        std::vector<Qwen4ExpRead> rs = plan_forward_outputs({ws.logits, ws.greedy, ws.top_ids, ws.top_vals, ws.top_n},
-                                                            out_logits, out_rows);
-        if (out_hidden && ws.hidden) {
-            out_hidden->resize((size_t) ggml_nelements(ws.hidden));
-            rs.push_back({ws.hidden, out_hidden->data()});
-        }
-        reads.queue(in.backend, ws.host_out, std::move(rs));
-    };
     {   // verify: as built, with batch-invariant matmul columns (see forward_impl)
         ScopedCudaGraphOverrides invariant(false, 0, false, 0, /*mmvq_batch_invariant=*/verify);
-        if (in.split) {
-            ggml_backend_sched_t sched = ws.sched ? ws.sched : short_sched;
-            status = ggml_backend_sched_graph_compute_async(sched, ws.gf);
-            if (status == GGML_STATUS_SUCCESS) queue_reads();
-            // The expert devices idle from their last layer through the LM head, the host's step and the next
-            // draft (~5 ms); after that long an idle device runs its next three layers' expert reads slow (Strix
-            // Halo). A held wave keeps it awake until the next forward uses it.
-            if (status == GGML_STATUS_SUCCESS) {
-                for (int i = 0; i < ggml_backend_sched_get_n_backends(sched); ++i) {
-                    ggml_backend_t b = ggml_backend_sched_get_backend(sched, i);
-                    if (b != in.backend && ggml_backend_is_cuda(b)) ggml_backend_cuda_hold(b, kIdleHoldUs);
-                }
-            }
-            ggml_backend_sched_synchronize(sched);
-        } else {
-            status = ggml_backend_graph_compute_async(in.backend, ws.gf);
-            if (status == GGML_STATUS_SUCCESS) queue_reads();
-            ggml_backend_synchronize(in.backend);
-        }
+        ggml_backend_sched_t sched = in.split ? (ws.sched ? ws.sched : short_sched) : nullptr;
+        status = compute_and_queue_reads(in.backend, sched, ws.gf, reads, ws.host_out, std::move(rs));
     }
     if (status != GGML_STATUS_SUCCESS) {
         std::fprintf(stderr, "[qwen4exp] stable graph compute failed\n");
@@ -2895,11 +2906,24 @@ static Qwen4ExpForwardResult forward_impl(ggml_backend_t backend,
     if (!measure && verify && stable_ws.ctx && stable_workspace_stale(stable_ws, backend, w, cache.max_ctx)) {
         clear_qwen4exp_decode_workspace(stable_ws);
     }
-    const int64_t stable_kv_bucket = stable_qsa
-        ? qwen4exp_kv_bucket(cache.max_ctx, kv_len, true)
-        : use_stable_graph && !verify
+    const int64_t raw_kv_bucket = stable_qsa ? qwen4exp_kv_bucket(cache.max_ctx, kv_len, true) : 0;
+    const int64_t qsa_pad = !measure && stable_qsa
+        ? (pos0 >= 4100 ? (kv_len >= 8192 ? 1024 : 512) : (kv_len <= 4096 ? 256 : 0))
+        : 0;
+    const int64_t qsa_hi_floor = std::min<int64_t>(cache.max_ctx, 4608);
+    // Pad QSA verify/decode buckets ahead so mid-generation token advances (e.g. 113,640 -> 113,768) do not rebuild
+    // every verify width; keep kv_bucket >= kv_len always, <= 4096 when kv_len <= 4096 (for bitonic top-k), and
+    // >= 4608 when pos0 >= 4100 (so min_valid > 1024 and radix top-k never falls back to 1024-entry bitonic).
+    const int64_t stable_kv_bucket = !stable_qsa
+        ? (use_stable_graph && !verify
             ? qwen4exp_stable_kv_span(cache.kv_bucket_base, qwen4exp_attn_cap(cache), kv_len)
-            : 0;
+            : 0)
+        : kv_len <= 4096
+            ? qwen4exp_kv_bucket(cache.max_ctx, std::min<int64_t>({cache.max_ctx, (int64_t) 4096, kv_len + qsa_pad}), true)
+            : pos0 >= 4100
+                ? std::max<int64_t>(qsa_hi_floor,
+                    qwen4exp_kv_bucket(cache.max_ctx, std::min<int64_t>(cache.max_ctx, kv_len + qsa_pad), true))
+                : raw_kv_bucket;
     Qwen4ExpStableInputs stable_in;
     stable_in.backend = backend;
     stable_in.cache = &cache;
@@ -2925,8 +2949,12 @@ static Qwen4ExpForwardResult forward_impl(ggml_backend_t backend,
         (!split || stable_ws.sched || stable_ws.split_gen == split_owner(cache).split_short_gen) &&
         (verify ? stable_ws.row_spans == row_spans
                 : qwen4exp_attn_rows(cache, kv_len) <= stable_ws.kv_bucket && stable_ws.next_pos == pos0) &&
-        (!stable_qsa || (stable_ws.kv_bucket == stable_kv_bucket &&
-                        stable_ws.qsa_budget == w.indexer_top_k / 4 && cache.indexer_blocks == pos0 / 4))) {
+        (!stable_qsa || (kv_len <= stable_ws.kv_bucket &&
+                         (kv_len <= 4096 ? (stable_ws.kv_bucket <= 4096 && stable_ws.kv_bucket - raw_kv_bucket <= 512)
+                                         : pos0 >= 4100 ? (stable_ws.kv_bucket >= qsa_hi_floor &&
+                                                           stable_ws.kv_bucket - raw_kv_bucket <= (kv_len >= 8192 ? 1024 : 512))
+                                                        : stable_ws.kv_bucket == raw_kv_bucket) &&
+                         stable_ws.qsa_budget == w.indexer_top_k / 4 && cache.indexer_blocks == pos0 / 4))) {
         if (split && w.hot) w.hot->tick(backend, w);   // hot expert swaps go live between graphs
         if (!run_stable_graph(stable_in, stable_ws, split_owner(cache).split_sched_short, verify, out_logits, out_hidden,
                               out_rows)) {
@@ -3645,7 +3673,8 @@ bool mtp_rank_slots(ggml_backend_t backend, const Qwen4ExpWeights & w, Qwen4ExpC
         spans[(size_t) s] = qwen4exp_draft_kv_bucket(caches[s]->max_ctx, (int64_t) pos[s] + 1);
         max_span = std::max(max_span, spans[(size_t) s]);
     }
-    const bool same = ws.gf && ws.backend == backend && ws.model == &w && ws.spans == spans &&
+    const bool same = ws.gf && ws.backend == backend && ws.model == &w &&
+                      ws.spans == spans &&
                       ws.caches.size() == (size_t) n &&
                       std::equal(ws.caches.begin(), ws.caches.end(), caches);
     if (!same) {
@@ -3686,8 +3715,9 @@ bool mtp_rank_slots(ggml_backend_t backend, const Qwen4ExpWeights & w, Qwen4ExpC
     for (int s = 0; s < n; ++s) {
         ints[(size_t) s] = ints[(size_t) (n + s)] = ints[(size_t) (2 * n + s)] = ints[(size_t) (4 * n + s)] = pos[s];
     }
-    std::vector<ggml_fp16_t> m((size_t) (max_span * n), ggml_fp32_to_fp16(-INFINITY));
-    for (int s = 0; s < n; ++s) std::fill_n(m.begin() + s * max_span, pos[s] + 1, ggml_fp32_to_fp16(0.0f));
+    const int64_t mask_cols = ws.mask->ne[0];
+    std::vector<ggml_fp16_t> m((size_t) (mask_cols * n), ggml_fp32_to_fp16(-INFINITY));
+    for (int s = 0; s < n; ++s) std::fill_n(m.begin() + s * mask_cols, pos[s] + 1, ggml_fp32_to_fp16(0.0f));
     const size_t pos_bytes = ggml_nbytes(ws.positions), row_bytes = ggml_nbytes(ws.kv_row);
     const size_t mask_bytes = ggml_nbytes(ws.mask);
     char * staging = qwen4exp_pinned(backend, ws.host_in, qwen4exp_stage_bytes(pos_bytes) +
@@ -4040,14 +4070,12 @@ static void build_slot_qsa(ggml_context * ctx, const std::vector<int64_t> & span
 
 // The graph's QSA inputs: each QSA slot's for its R rows from positions[s], as its stable graph has them
 // (fill_stable_qsa), and its rows' M-RoPE positions (slot_qsa_views). The inputs are written whole: a slot's views of
-// them need not be in the graph. `in` keeps the host copies, which outlive the uploads.
-static void upload_slot_qsa(ggml_backend_t backend, bool split, Qwen4ExpCache * const * caches,
+// them need not be in the graph. `in` keeps the host copies, which outlive the uploads, and the caller calls in.finish().
+static void upload_slot_qsa(Qwen4ExpCache * const * caches,
                             const int32_t * positions, const std::vector<int64_t> & spans, int R,
                             const Qwen4ExpBatchedDecodeWorkspace & ws, Qwen4ExpStableInputs & in) {
     if (!ws.qsa_params) return;
     const size_t n_slots = ws.slot_qsa.size();
-    in.backend = backend;
-    in.split = split;
     in.qsa_params.assign((size_t) 10 * R * n_slots, 0);
     in.i32.assign((size_t) 4 * R * n_slots, 0);
     Qwen4ExpStableInputs slot;
@@ -4071,9 +4099,6 @@ static void upload_slot_qsa(ggml_backend_t backend, bool split, Qwen4ExpCache * 
     in.set(ws.qsa_visibility, in.qsa_visibility.data(), in.qsa_visibility.size() * sizeof(float));
     in.set(ws.qsa_params, in.qsa_params.data(), in.qsa_params.size() * sizeof(int32_t));
     in.set(ws.qsa_positions, in.i32.data(), in.i32.size() * sizeof(int32_t));
-    // Split mode queues those uploads on the target stream, and the scheduler's copy of an input to the expert
-    // device (the attention layers placed there) does not wait for it.
-    in.finish();
 }
 
 static MoeSplitPlan qwen4exp_batched_split_plan(const Qwen4ExpWeights & w, const Qwen4ExpCache & cache,
@@ -4114,7 +4139,7 @@ static bool build_batched_decode_nodes(ggml_context * ctx, const Qwen4ExpWeights
     ggml_set_input(ws.inp_emb);
     ws.ple_in = nullptr;
     if (has_ple) {
-        ws.ple_in = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, w.ple_head_dim * w.ple_n_heads, T);
+        ws.ple_in = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, (int64_t) w.ple_head_dim * w.ple_n_heads, T);
         ggml_set_input(ws.ple_in);
     }
     ws.masks.clear();
@@ -4445,29 +4470,29 @@ Qwen4ExpForwardResult qwen4exp_forward_batched(
     const int64_t ple_heads = w.ple_n_heads;
     const int64_t ple_row_size = w.ple_head_dim * ple_heads;
 
-    std::vector<float> emb((size_t) w.n_embd * n_slots);
+    std::vector<float> & emb = workspace.scratch_emb;
+    emb.resize((size_t) w.n_embd * n_slots);
     if (!w.embedder.embed(tokens, n_slots, emb.data())) {
         std::fprintf(stderr, "[qwen4exp] batched CPU embedding failed\n");
         return result;
     }
 
-    std::vector<float> ple_data(has_ple ? (size_t) ple_row_size * n_slots : 0);
+    std::vector<float> & ple_data = workspace.scratch_ple;
+    ple_data.resize(has_ple ? (size_t) ple_row_size * n_slots : 0);
     std::vector<std::vector<int32_t>> next_prev((size_t) n_slots);
     if (has_ple) {
         const int64_t ng = w.ple_ngram_size;
         std::vector<int32_t> ple_rows((size_t) ple_heads * n_slots);
+        std::vector<uint64_t> ctx((size_t) ng);
         for (int s = 0; s < n_slots; ++s) {
             const std::vector<int32_t> & prev = caches[s]->ple_prev;
-            std::vector<int32_t> seq = prev;
-            seq.push_back(tokens[s]);
             const int64_t pos = (int64_t) prev.size();
-            std::vector<uint64_t> ctx((size_t) ng);
             ctx[0] = (uint64_t) tokens[s];
             bool cut = false;
             for (int64_t j = 1; j < ng; ++j) {
                 if (cut || pos - j < 0) { ctx[j] = (uint64_t) w.ple_eos_token_id; cut = true; }
                 else {
-                    const int32_t id = seq[(size_t) (pos - j)];
+                    const int32_t id = prev[(size_t) (pos - j)];
                     if (id < 0 || id == w.ple_eos_token_id) cut = true;
                     ctx[j] = cut ? (uint64_t) w.ple_eos_token_id : (uint64_t) id;
                 }
@@ -4484,6 +4509,7 @@ Qwen4ExpForwardResult qwen4exp_forward_batched(
             }
             const size_t keep = (size_t) std::min<int64_t>(ng - 1, prev.size() + 1);
             const size_t total = prev.size() + 1;
+            next_prev[s].reserve(keep);
             for (size_t k = total - keep; k < total; ++k)
                 next_prev[s].push_back(k < prev.size() ? prev[k] : tokens[s]);
         }
@@ -4493,7 +4519,8 @@ Qwen4ExpForwardResult qwen4exp_forward_batched(
         }
     }
 
-    std::vector<int64_t> spans((size_t) n_slots);
+    std::vector<int64_t> & spans = workspace.scratch_spans;
+    spans.resize((size_t) n_slots);
     for (int s = 0; s < n_slots; ++s) {
         if (!qwen4exp_kvflash_reserve(*caches[s], positions[s], 1)) return result;
         // A QSA slot's graph pools as it goes, from the already-pooled prefix.
@@ -4506,33 +4533,51 @@ Qwen4ExpForwardResult qwen4exp_forward_batched(
     const bool replay = workspace.gf && !stable_workspace_stale(workspace, backend, w, caches[0]->max_ctx) &&
         workspace.spans == spans && (workspace.hidden != nullptr) == with_hidden &&
         workspace.split_plan == desired_split &&
-        workspace.caches == std::vector<const Qwen4ExpCache *>(caches, caches + n_slots);
+        workspace.caches.size() == (size_t) n_slots &&
+        std::equal(workspace.caches.begin(), workspace.caches.end(), caches);
     if (!replay && !build_batched_decode_graph(backend, w, caches, n_slots, has_ple, w.qsa,
                                                spans, with_hidden, desired_split, workspace)) return result;
     ++(replay ? workspace.replays : workspace.builds);
 
     const bool use_sched = workspace.split_plan.use_multi_backend_sched;
-    ggml_backend_tensor_set(workspace.inp_emb, emb.data(), 0, emb.size() * sizeof(float));
-    if (workspace.ple_in) ggml_backend_tensor_set(workspace.ple_in, ple_data.data(), 0, ple_data.size() * sizeof(float));
+
+    // Stage all inputs into pinned host memory so every H2D upload queues
+    // asynchronously on the backend stream without per-tensor host stalls.
+    size_t pos_elems = 0;
+    for (const auto & G : workspace.groups) if (G.positions) pos_elems += (size_t) 4 * G.n;
+    const size_t ids_elems = workspace.slot_ids ? (size_t) n_slots : 0;
+    workspace.scratch_i32.assign(pos_elems + ids_elems, 0);
+    workspace.meta_staging.resize_for(n_slots, workspace.mask_layout);
+
+    Qwen4ExpStableInputs in;
+    in.backend = backend;
+    in.split = use_sched;
+    in.stage = qwen4exp_pinned(backend, workspace.host_in, workspace.host_in_need);
+    in.stage_size = in.stage ? ggml_backend_buffer_get_size(workspace.host_in) : 0;
+
+    in.set(workspace.inp_emb, emb.data(), emb.size() * sizeof(float));
+    if (workspace.ple_in) in.set(workspace.ple_in, ple_data.data(), ple_data.size() * sizeof(float));
+    size_t i32_off = 0;
     for (const auto & G : workspace.groups) {
         if (!G.positions) continue;
-        std::vector<int32_t> p((size_t) 4 * G.n, 0);
+        int32_t * p = workspace.scratch_i32.data() + i32_off;
         for (int j = 0; j < G.n; ++j)
             for (int section = 0; section < 3; ++section) p[(size_t) section * G.n + j] = positions[G.s0 + j];
-        ggml_backend_tensor_set(G.positions, p.data(), 0, p.size() * sizeof(int32_t));
+        in.set(G.positions, p, (size_t) 4 * G.n * sizeof(int32_t));
+        i32_off += (size_t) 4 * G.n;
     }
     if (workspace.slot_ids) {
-        std::vector<int32_t> ids((size_t) n_slots);
+        int32_t * ids = workspace.scratch_i32.data() + i32_off;
         for (int s = 0; s < n_slots; ++s) ids[(size_t) s] = caches[s]->state_slot;
-        ggml_backend_tensor_set(workspace.slot_ids, ids.data(), 0, ids.size() * sizeof(int32_t));
+        in.set(workspace.slot_ids, ids, (size_t) n_slots * sizeof(int32_t));
+        i32_off += (size_t) n_slots;
     }
-    workspace.meta_staging.resize_for(n_slots, workspace.mask_layout);
     if (workspace.kv_rows_all) {
         for (int s = 0; s < n_slots; ++s) {
             workspace.meta_staging.kv_rows[(size_t) s] = qwen4exp_kv_row(*caches[s], positions[s]);
         }
-        ggml_backend_tensor_set(workspace.kv_rows_all, workspace.meta_staging.kv_rows.data(), 0,
-                                workspace.meta_staging.kv_rows.size() * sizeof(int32_t));
+        in.set(workspace.kv_rows_all, workspace.meta_staging.kv_rows.data(),
+               workspace.meta_staging.kv_rows.size() * sizeof(int32_t));
     }
     if (workspace.mask_all && workspace.mask_layout.has_masks()) {
         auto * mask_dst = reinterpret_cast<ggml_fp16_t *>(workspace.meta_staging.mask_f16.data());
@@ -4541,33 +4586,25 @@ Qwen4ExpForwardResult qwen4exp_forward_batched(
             if (off < 0) continue;
             qwen4exp_causal_mask(*caches[s], mask_dst + off, workspace.mask_layout.slot_spans[(size_t) s], positions[s]);
         }
-        ggml_backend_tensor_set(workspace.mask_all, mask_dst, 0,
-                                workspace.meta_staging.mask_f16.size() * sizeof(ggml_fp16_t));
+        in.set(workspace.mask_all, mask_dst,
+               workspace.meta_staging.mask_f16.size() * sizeof(ggml_fp16_t));
     }
-    Qwen4ExpStableInputs qsa_inputs;
-    upload_slot_qsa(backend, use_sched, caches, positions, spans, 1, workspace, qsa_inputs);
-    // Match solo MMVQ arithmetic regardless of the number of active slots (up to 16 columns on RDNA4).
-    const ScopedCudaGraphOverrides overrides(false, 0, false, 0, /*mmvq_batch_invariant=*/true,
-                                             workspace.split_plan.mmvq_invariant_max_ncols);
-    if (use_sched && w.hot) w.hot->tick(backend, w);
-    const ggml_status status = use_sched ? ggml_backend_sched_graph_compute(workspace.sched, workspace.gf)
-                                         : ggml_backend_graph_compute(backend, workspace.gf);
-    if (status != GGML_STATUS_SUCCESS) {
-        std::fprintf(stderr, "[qwen4exp] batched graph compute failed\n");
-        clear_qwen4exp_batched_decode_workspace(workspace);
-        return result;
-    }
+    upload_slot_qsa(caches, positions, spans, 1, workspace, in);
+    in.finish();
+    workspace.host_in_need = in.stage_need;
+
     out_logits.resize((size_t) n_slots);
     const size_t row_bytes = (size_t) w.n_vocab * sizeof(float);
-    workspace.readback_batch.clear();
+    std::vector<Qwen4ExpRead> rs;
+    rs.reserve((size_t) n_slots + 2);
     if (out_greedy && workspace.greedy) {
         out_greedy->resize((size_t) n_slots);
-        workspace.readback_batch.add(workspace.greedy, 0, (size_t) n_slots * sizeof(int32_t), out_greedy->data());
+        rs.push_back({workspace.greedy, out_greedy->data()});
     }
     for (int s = 0; s < n_slots; ++s) {
         if (out_greedy && !out_greedy->empty() && logits_rows && !logits_rows[s]) continue;
         out_logits[(size_t) s].resize((size_t) w.n_vocab);
-        workspace.readback_batch.add(workspace.logits, (size_t) s * row_bytes, row_bytes, out_logits[(size_t) s].data());
+        rs.push_back({workspace.logits, out_logits[(size_t) s].data(), (size_t) s * row_bytes, row_bytes});
     }
     if (out_hidden) {
         const size_t hd = (size_t) w.n_embd * w.n_hc;
@@ -4575,16 +4612,30 @@ Qwen4ExpForwardResult qwen4exp_forward_batched(
             out_hidden->clear();
         } else if (hidden_slot < 0) {   // every slot's row
             out_hidden->resize(hd * (size_t) n_slots);
-            workspace.readback_batch.add(workspace.hidden, 0, out_hidden->size() * sizeof(float), out_hidden->data());
+            rs.push_back({workspace.hidden, out_hidden->data()});
         } else {
             out_hidden->resize(hd);
-            workspace.readback_batch.add(workspace.hidden, (size_t) hidden_slot * hd * sizeof(float),
-                                         hd * sizeof(float), out_hidden->data());
+            rs.push_back({workspace.hidden, out_hidden->data(),
+                          (size_t) hidden_slot * hd * sizeof(float), hd * sizeof(float)});
         }
     }
-    workspace.readback_batch.execute(backend, workspace.readback_stage,
-                                     use_sched ? workspace.sched : nullptr,
-                                     /*already_synced_compute=*/true);
+
+    ggml_status status;
+    Qwen4ExpPinnedReads reads;
+    {
+        // Match solo MMVQ arithmetic regardless of the number of active slots (up to 16 columns on RDNA4).
+        const ScopedCudaGraphOverrides overrides(false, 0, false, 0, /*mmvq_batch_invariant=*/true,
+                                                 workspace.split_plan.mmvq_invariant_max_ncols);
+        if (use_sched && w.hot) w.hot->tick(backend, w);
+        status = compute_and_queue_reads(backend, use_sched ? workspace.sched : nullptr, workspace.gf, reads,
+                                         workspace.host_out, std::move(rs));
+    }
+    if (status != GGML_STATUS_SUCCESS) {
+        std::fprintf(stderr, "[qwen4exp] batched graph compute failed\n");
+        clear_qwen4exp_batched_decode_workspace(workspace);
+        return result;
+    }
+    reads.finish();
     if (has_ple) {
         for (int s = 0; s < n_slots; ++s) caches[s]->ple_prev = std::move(next_prev[s]);
     }
@@ -4974,8 +5025,12 @@ Qwen4ExpForwardResult qwen4exp_verify_batched(ggml_backend_t backend, const Qwen
 
     // Each slot's embeddings and PLE rows (as its solo verify prepares them), and its rows' PLE n-gram tails for the
     // rollback to keep.
-    std::vector<float> emb, ple;
+    std::vector<float> & emb = ws.scratch_emb;
+    std::vector<float> & ple = ws.scratch_ple;
+    emb.clear();
+    ple.clear();
     emb.reserve((size_t) w.n_embd * T);
+    if (has_ple) ple.reserve((size_t) w.ple_head_dim * w.ple_n_heads * T);
     for (int s = 0; s < n_slots; ++s) {
         Qwen4ExpCache & cache = *caches[s];
         const int32_t * tok = tokens + (size_t) s * R;
@@ -5005,7 +5060,8 @@ Qwen4ExpForwardResult qwen4exp_verify_batched(ggml_backend_t backend, const Qwen
     const bool replay = ws.gf && ws.rows == R && ws.top_n == top_n &&
         !stable_workspace_stale(ws, backend, w, caches[0]->max_ctx) &&
         ws.split_plan == desired_split &&
-        ws.spans == spans && ws.caches == std::vector<const Qwen4ExpCache *>(caches, caches + n_slots);
+        ws.spans == spans && ws.caches.size() == (size_t) n_slots &&
+        std::equal(ws.caches.begin(), ws.caches.end(), caches);
     if (!replay) {
         ggml_context * ctx = graph_context(&ws, backend, w, caches[0]->max_ctx, /*verify=*/true);
         if (!ctx || !build_batched_verify_nodes(ctx, w, caches, n_slots, R, has_ple, spans, top_n, desired_split, ws)) {
@@ -5028,68 +5084,95 @@ Qwen4ExpForwardResult qwen4exp_verify_batched(ggml_backend_t backend, const Qwen
     const bool use_sched = ws.split_plan.use_multi_backend_sched;
     const bool offload_groups = ws.split_plan.split_moe_experts && w.experts_offloaded();
 
-    ggml_backend_tensor_set(ws.inp_emb, emb.data(), 0, emb.size() * sizeof(float));
-    if (ws.ple_in) ggml_backend_tensor_set(ws.ple_in, ple.data(), 0, ple.size() * sizeof(float));
+    const size_t hd = (size_t) w.n_embd * w.n_hc;
+    if ((size_t) ggml_nelements(ws.hidden) != hd * (size_t) T) return result;
+
+    // Stage all inputs into pinned host memory so every H2D upload runs asynchronously.
+    size_t pos_elems = 0;
+    for (const auto & G : ws.groups) if (G.positions) pos_elems += (size_t) 4 * G.n;
+    const size_t kv_elems = (size_t) n_slots * R;
+    ws.scratch_i32.assign(pos_elems + kv_elems, 0);
+    size_t mask_elems = 0;
+    for (size_t g = 0; g < ws.groups.size(); ++g) {
+        if (ws.masks[g]) mask_elems += (size_t) (ws.masks[g]->ne[0] * ws.groups[g].n);
+    }
+    ws.scratch_mask.assign(mask_elems, ggml_fp32_to_fp16(-INFINITY));
+
+    Qwen4ExpStableInputs in;
+    in.backend = backend;
+    in.split = use_sched;
+    in.stage = qwen4exp_pinned(backend, ws.host_in, ws.host_in_need);
+    in.stage_size = in.stage ? ggml_backend_buffer_get_size(ws.host_in) : 0;
+
+    in.set(ws.inp_emb, emb.data(), emb.size() * sizeof(float));
+    if (ws.ple_in) in.set(ws.ple_in, ple.data(), ple.size() * sizeof(float));
+    size_t i32_off = 0;
     for (const auto & G : ws.groups) {
         if (!G.positions) continue;
-        std::vector<int32_t> p((size_t) 4 * G.n, 0);
+        int32_t * p = ws.scratch_i32.data() + i32_off;
         for (int j = 0; j < G.n; ++j) {
             const int r = G.s0 + j;
             for (int section = 0; section < 3; ++section) p[(size_t) section * G.n + j] = positions[r / R] + r % R;
         }
-        ggml_backend_tensor_set(G.positions, p.data(), 0, p.size() * sizeof(int32_t));
+        in.set(G.positions, p, (size_t) 4 * G.n * sizeof(int32_t));
+        i32_off += (size_t) 4 * G.n;
     }
     for (int s = 0; s < n_slots; ++s) {
-        std::vector<int32_t> rows((size_t) R);
-        for (int j = 0; j < R; ++j) rows[(size_t) j] = qwen4exp_kv_row(*caches[s], positions[s] + j);
-        ggml_backend_tensor_set(ws.kv_rows[(size_t) s], rows.data(), 0, rows.size() * sizeof(int32_t));
+        int32_t * rows_dst = ws.scratch_i32.data() + i32_off;
+        for (int j = 0; j < R; ++j) rows_dst[(size_t) j] = qwen4exp_kv_row(*caches[s], positions[s] + j);
+        in.set(ws.kv_rows[(size_t) s], rows_dst, (size_t) R * sizeof(int32_t));
+        i32_off += (size_t) R;
     }
+    size_t mask_off = 0;
     for (size_t g = 0; g < ws.groups.size(); ++g) {
         // Column j: dense row G.s0 + j's causal mask over its span; past the span, and for a QSA row, nothing reads.
         const auto & G = ws.groups[g];
         ggml_tensor * m = ws.masks[g];
         if (!m) continue;
         const int64_t cols = m->ne[0];
-        std::vector<ggml_fp16_t> mask((size_t) (cols * G.n), ggml_fp32_to_fp16(-INFINITY));
+        ggml_fp16_t * mask_dst = ws.scratch_mask.data() + mask_off;
         for (int j = 0; j < G.n; ++j) {
             const int r = G.s0 + j;
             if (spans[(size_t) r] < 0) continue;
-            qwen4exp_causal_mask(*caches[r / R], mask.data() + (size_t) j * cols, spans[(size_t) r],
+            qwen4exp_causal_mask(*caches[r / R], mask_dst + (size_t) j * cols, spans[(size_t) r],
                                  positions[r / R] + r % R);
         }
-        ggml_backend_tensor_set(m, mask.data(), 0, mask.size() * sizeof(ggml_fp16_t));
+        in.set(m, mask_dst, (size_t) (cols * G.n) * sizeof(ggml_fp16_t));
+        mask_off += (size_t) (cols * G.n);
     }
-    Qwen4ExpStableInputs qsa_inputs;
-    upload_slot_qsa(backend, use_sched, caches, positions, spans, R, ws, qsa_inputs);
-    const ScopedCudaGraphOverrides overrides(false, 0, false, 0, /*mmvq_batch_invariant=*/true,
-                                             /*mmvq_invariant_max_ncols=*/verify_group_rows(offload_groups));
-    if (use_sched && w.hot) w.hot->tick(backend, w);
-    const ggml_status status = use_sched ? ggml_backend_sched_graph_compute(ws.sched, ws.gf)
-                                         : ggml_backend_graph_compute(backend, ws.gf);
+    upload_slot_qsa(caches, positions, spans, R, ws, in);
+    in.finish();
+    ws.host_in_need = in.stage_need;
+
+    out.greedy.resize((size_t) T);
+    out.top_vals.resize((size_t) T * top_n);
+    out.top_ids.resize((size_t) T * top_n);
+    hidden.resize(hd * (size_t) T);
+    std::vector<Qwen4ExpRead> rs;
+    rs.reserve(ws.groups.size() * (top_n > 0 ? 3 : 1) + 1);
+    for (const auto & G : ws.groups) {
+        rs.push_back({G.greedy, out.greedy.data() + G.s0});
+        if (top_n == 0) continue;
+        rs.push_back({G.top_vals, out.top_vals.data() + (size_t) G.s0 * top_n});
+        rs.push_back({G.top_ids, out.top_ids.data() + (size_t) G.s0 * top_n});
+    }
+    rs.push_back({ws.hidden, hidden.data()});
+
+    ggml_status status;
+    Qwen4ExpPinnedReads reads;
+    {
+        const ScopedCudaGraphOverrides overrides(false, 0, false, 0, /*mmvq_batch_invariant=*/true,
+                                                 /*mmvq_invariant_max_ncols=*/verify_group_rows(offload_groups));
+        if (use_sched && w.hot) w.hot->tick(backend, w);
+        status = compute_and_queue_reads(backend, use_sched ? ws.sched : nullptr, ws.gf, reads, ws.host_out,
+                                         std::move(rs));
+    }
     if (status != GGML_STATUS_SUCCESS) {
         std::fprintf(stderr, "[qwen4exp] batched verify compute failed\n");
         clear_qwen4exp_batched_decode_workspace(ws);
         return result;
     }
-    const size_t hd = (size_t) w.n_embd * w.n_hc;
-    if ((size_t) ggml_nelements(ws.hidden) != hd * (size_t) T) return result;
-    out.greedy.resize((size_t) T);
-    out.top_vals.resize((size_t) T * top_n);
-    out.top_ids.resize((size_t) T * top_n);
-    hidden.resize(hd * (size_t) T);
-    ws.readback_batch.clear();
-    for (const auto & G : ws.groups) {
-        ws.readback_batch.add(G.greedy, 0, (size_t) G.n * sizeof(int32_t), out.greedy.data() + G.s0);
-        if (top_n == 0) continue;
-        ws.readback_batch.add(G.top_vals, 0, (size_t) G.n * top_n * sizeof(float),
-                              out.top_vals.data() + (size_t) G.s0 * top_n);
-        ws.readback_batch.add(G.top_ids, 0, (size_t) G.n * top_n * sizeof(int32_t),
-                              out.top_ids.data() + (size_t) G.s0 * top_n);
-    }
-    ws.readback_batch.add(ws.hidden, 0, hidden.size() * sizeof(float), hidden.data());
-    ws.readback_batch.execute(backend, ws.readback_stage,
-                              use_sched ? ws.sched : nullptr,
-                              /*already_synced_compute=*/true);
+    reads.finish();
     out.on_device = true;
     const size_t n_linear = caches[0]->linear_layer_ids.size();
     for (int s = 0; s < n_slots; ++s) {

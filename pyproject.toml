@@ -26,7 +26,6 @@ include = [
     "scripts/**/*.py",
     "conftest.py",
     "server/test/python/**/*.py",
-    "server/scripts/math_scoring.py",
 ]
 extend-exclude = [
     "server/deps",
