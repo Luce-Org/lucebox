@@ -79,6 +79,7 @@ struct DraftKvState {
     int                   mask_full_noise_width = -1;
     int64_t               mask_swa_lo = -1;
     int64_t               mask_swa_hi = -1;
+    bool                  swa_causal = true; // false: upstream DFlash 2 non-causal SWA masks
     std::vector<uint16_t> mask_hbuf;
     std::vector<int32_t>  i32_hbuf;
 };
