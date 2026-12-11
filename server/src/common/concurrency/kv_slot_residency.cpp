@@ -4,6 +4,7 @@
 #include <cstdio>
 #include <cstring>
 #include <limits>
+#include <type_traits>
 
 namespace luce::common {
 
@@ -358,16 +359,7 @@ bool KvSlotResidency::try_gpu_paged_transfer(
     }
     out_fallback = false;
     if (!synced) {
-        std::vector<uint32_t> pin_blks;
-        pin_blks.reserve(phys_blocks.size());
-        for (uint32_t pb : phys_blocks) {
-            if (pb != 0xFFFFFFFFu) pin_blks.push_back(pb);
-        }
-        if (!pin_blks.empty() &&
-            pool_.pin_physical_blocks(pin_blks) == PagedKvStatus::Ok) {
-            quarantined_pool_pins_.push_back(std::move(pin_blks));
-        }
-        k2_ws_poisoned_ = true;
+        quarantine_blocks(phys_blocks);
     }
     error = gpu_err.empty() ? "kvflash_paged_transfer_gpu failed" : gpu_err;
     return false;
@@ -375,6 +367,31 @@ bool KvSlotResidency::try_gpu_paged_transfer(
     (void)phys_blocks; (void)host_chunks; (void)is_d2h; (void)error;
     return false;
 #endif
+}
+
+int KvSlotResidency::compute_pinned_chunks(int preamble_tokens) const {
+    const int pin_rows = kvflash_preamble_pin_rows(
+        preamble_tokens, pin_reserve_chunks_ * cfg_.chunk_tokens);
+    const int max_pin = std::max(0, budget_chunks_ - cfg_.tail_window_chunks - 2);
+    return std::min(max_pin, (pin_rows + cfg_.chunk_tokens - 1) / cfg_.chunk_tokens);
+}
+
+template <typename T>
+void KvSlotResidency::quarantine_blocks(const std::vector<T> & blocks) {
+    std::vector<uint32_t> pin_blks;
+    pin_blks.reserve(blocks.size());
+    for (T pb : blocks) {
+        if constexpr (std::is_signed_v<T>) {
+            if (pb >= 0) pin_blks.push_back(static_cast<uint32_t>(pb));
+        } else {
+            if (pb != 0xFFFFFFFFu) pin_blks.push_back(pb);
+        }
+    }
+    if (!pin_blks.empty() &&
+        pool_.pin_physical_blocks(pin_blks) == PagedKvStatus::Ok) {
+        quarantined_pool_pins_.push_back(std::move(pin_blks));
+    }
+    k2_ws_poisoned_ = true;
 }
 
 void KvSlotResidency::clear(int slot) {
@@ -403,21 +420,14 @@ void KvSlotResidency::rebind_tensors(
 
 void KvSlotResidency::init_slot(
         int slot, PagedKvSequenceHandle handle, int preamble_tokens,
-        const uint32_t * shared_blocks, uint32_t shared_block_count,
         int shared_tokens) {
-    (void)shared_blocks;
-    (void)shared_block_count;
     if (slot < 0 || slot >= (int)slots_.size()) return;
     clear(slot);
     SlotState & st = slots_[(size_t)slot];
     st.active = true;
     st.handle = handle;
     st.epoch = 1;
-    const int pin_rows = kvflash_preamble_pin_rows(
-        preamble_tokens, pin_reserve_chunks_ * cfg_.chunk_tokens);
-    const int max_pin = std::max(0, budget_chunks_ - cfg_.tail_window_chunks - 2);
-    st.pinned_chunks = std::min(
-        max_pin, (pin_rows + cfg_.chunk_tokens - 1) / cfg_.chunk_tokens);
+    st.pinned_chunks = compute_pinned_chunks(preamble_tokens);
     if (shared_tokens > 0) {
         on_tokens_written(slot, 0, shared_tokens);
     }
@@ -577,16 +587,7 @@ bool KvSlotResidency::evict_chunks(
                 // exact source pool blocks (pinned by physical ID so quarantine
                 // succeeds even with earlier evicted blocks or a partial tail block,
                 // preventing slot retirement from recycling pages still being read).
-                std::vector<uint32_t> pin_blks;
-                pin_blks.reserve(k2_phys.size());
-                for (int32_t pb : k2_phys) {
-                    if (pb >= 0) pin_blks.push_back((uint32_t)pb);
-                }
-                if (!pin_blks.empty() &&
-                    pool_.pin_physical_blocks(pin_blks) == PagedKvStatus::Ok) {
-                    quarantined_pool_pins_.push_back(std::move(pin_blks));
-                }
-                k2_ws_poisoned_ = true;
+                quarantine_blocks(k2_phys);
                 error = "evict_chunks: k2 quantization stream sync failed: " + k2_err;
                 return false;
             } else {
@@ -653,7 +654,7 @@ bool KvSlotResidency::restore_chunks(
     for (size_t i = 0; i < pending.size(); ++i) {
         const PagedKvStatus ps = pool_.restore_logical_blocks(
             st.handle, pending[i].first_lb, (uint32_t)blocks_per_chunk_,
-            pending[i].phys_blocks, /*shared_blocks=*/nullptr);
+            pending[i].phys_blocks);
         if (ps != PagedKvStatus::Ok) {
             for (size_t j = 0; j < i; ++j) {
                 (void)pool_.evict_logical_blocks(
@@ -1082,16 +1083,7 @@ bool KvSlotResidency::score_exact_mass_gpu(
         tm, error);
     if (!run_ok) {
         if (kvflash_fused_ws_drain_failed(k2_ws_)) {
-            std::vector<uint32_t> pin_blks;
-            pin_blks.reserve(pk.chunk_blocks.size());
-            for (int32_t pb : pk.chunk_blocks) {
-                if (pb >= 0) pin_blks.push_back((uint32_t)pb);
-            }
-            if (!pin_blks.empty() &&
-                pool_.pin_physical_blocks(pin_blks) == PagedKvStatus::Ok) {
-                quarantined_pool_pins_.push_back(std::move(pin_blks));
-            }
-            k2_ws_poisoned_ = true;
+            quarantine_blocks(pk.chunk_blocks);
         }
         return false;
     }
@@ -1354,11 +1346,7 @@ void KvSlotResidency::build_restore_resident_mask(
     out_block_mask.assign((size_t)total_blocks, 0);
     if (n_chunks == 0) return;
 
-    const int pin_rows = kvflash_preamble_pin_rows(
-        preamble_tokens, pin_reserve_chunks_ * cfg_.chunk_tokens);
-    const int max_pin = std::max(0, budget_chunks_ - cfg_.tail_window_chunks - 2);
-    const int n_pin = std::min(
-        n_chunks, std::max(1, std::min(max_pin, (pin_rows + cfg_.chunk_tokens - 1) / cfg_.chunk_tokens)));
+    const int n_pin = std::min(n_chunks, std::max(1, compute_pinned_chunks(preamble_tokens)));
 
     int chosen = 0;
     auto pick = [&](int c) {
@@ -1402,11 +1390,7 @@ bool KvSlotResidency::restore_snapshot(
     st.active = true;
     st.handle = handle;
     st.epoch = 1;
-    const int pin_rows = kvflash_preamble_pin_rows(
-        preamble_tokens, pin_reserve_chunks_ * cfg_.chunk_tokens);
-    const int max_pin = std::max(0, budget_chunks_ - cfg_.tail_window_chunks - 2);
-    st.pinned_chunks = std::min(
-        max_pin, (pin_rows + cfg_.chunk_tokens - 1) / cfg_.chunk_tokens);
+    st.pinned_chunks = compute_pinned_chunks(preamble_tokens);
 
     const int bs = (int)pool_.block_size();
     const int total_blocks = (snap.tokens + bs - 1) / bs;

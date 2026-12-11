@@ -127,9 +127,6 @@ public:
     bool is_block_shared(uint32_t block) const {
         return block_refcount(block) > 1;
     }
-    bool is_block_pinned(uint32_t block) const {
-        return block < physical_block_count_ && pin_refcounts_[block] > 0;
-    }
 
     // Evict `count` sealed logical blocks starting at `first_lb`: releases
     // sequence refs (preserving shared/pinned blocks) and marks entries with
@@ -138,12 +135,10 @@ public:
                                        uint32_t first_lb, uint32_t count);
 
     // Restore `count` evicted logical blocks starting at `first_lb`: allocates
-    // fresh physical blocks (or re-attaches still-pinned `shared_reattach[i]`
-    // blocks zero-copy) and writes the resulting physical IDs to `out_blocks`.
+    // fresh physical blocks and writes the resulting physical IDs to `out_blocks`.
     PagedKvStatus restore_logical_blocks(PagedKvSequenceHandle handle,
                                          uint32_t first_lb, uint32_t count,
-                                         std::vector<uint32_t> & out_blocks,
-                                         const uint32_t * shared_reattach = nullptr);
+                                         std::vector<uint32_t> & out_blocks);
 
     // Truncate sequence logical length back to `new_tokens` (e.g. Think-Rewind),
     // releasing all blocks strictly beyond `blocks_for_tokens(new_tokens)`.

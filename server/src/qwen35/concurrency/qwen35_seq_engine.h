@@ -239,9 +239,11 @@ private:
     bool upload_block_table_delta(int slot, int first_block,
                                   const int32_t * blocks, size_t count);
     bool kvflash_init_slot(int slot, const std::vector<int32_t> & prompt,
-                           const uint32_t * shared_blocks,
-                           uint32_t shared_block_count, int shared_tokens,
-                           bool skip_drafter = false);
+                           int shared_tokens = 0, bool skip_drafter = false);
+    void kvflash_arm_mode5_slot(int slot, const std::vector<int32_t> & prompt,
+                                int res_tokens, int min_r_pos, bool skip_drafter);
+    void reset_restored_kv_slot(int slot);
+    void invalidate_restored_kv_checkpoint(int checkpoint, int also_slot = -1);
     bool kvflash_sync_slot_table(int slot, int cur_pos, int chunk_start_pos,
                                  int & out_res_tokens, int & out_prefix_res_tokens);
     void kvflash_clear_slot(int slot);

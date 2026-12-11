@@ -2,7 +2,9 @@
 // Lives strictly under server/test/unit/ (production exact-mass CPU scorers are retired).
 #pragma once
 
+#include "common/kvflash_fused_mass_cuda.h"
 #include "ggml.h"
+#include "ggml-backend.h"
 
 #include <algorithm>
 #include <atomic>
@@ -174,6 +176,106 @@ inline void kvflash_fused_reduce_ref(const KvFlashFusedPartials & p, const KvFla
             planes[(size_t)i].top[(size_t)c] = (float)(s / std::min(K, LH));
         }
     }
+}
+
+// Test-only standalone IEEE-754 fp16 <-> fp32 helpers and host K2 quantizer.
+inline float kvflash_fp16_to_fp32(uint16_t h) {
+    const uint32_t sign = (uint32_t)(h & 0x8000u) << 16;
+    const uint32_t exp  = (h >> 10) & 0x1Fu;
+    const uint32_t mant = h & 0x03FFu;
+    uint32_t bits = 0;
+    if (exp == 0) {
+        if (mant == 0) {
+            bits = sign;
+        } else {
+            uint32_t m = mant;
+            int e = -14;
+            while ((m & 0x0400u) == 0) { m <<= 1; --e; }
+            m &= 0x03FFu;
+            bits = sign | ((uint32_t)(e + 127) << 23) | (m << 13);
+        }
+    } else if (exp == 31) {
+        bits = sign | 0x7F800000u | (mant << 13);
+    } else {
+        bits = sign | ((exp + 112u) << 23) | (mant << 13);
+    }
+    float out = 0.0f;
+    std::memcpy(&out, &bits, sizeof(out));
+    return out;
+}
+
+inline uint16_t kvflash_fp32_to_fp16(float f) {
+    uint32_t bits = 0;
+    std::memcpy(&bits, &f, sizeof(bits));
+    const uint16_t sign = (uint16_t)((bits >> 16) & 0x8000u);
+    const uint32_t abs_bits = bits & 0x7FFFFFFFu;
+    if (abs_bits >= 0x7F800000u) {
+        if (abs_bits == 0x7F800000u) return (uint16_t)(sign | 0x7C00u);
+        const uint16_t nan_mant = (uint16_t)((bits & 0x007FFFFFu) >> 13);
+        return (uint16_t)(sign | 0x7E00u | (nan_mant ? nan_mant : 1u));
+    }
+    if (abs_bits >= 0x38800000u) {
+        const uint32_t lsb = (abs_bits >> 13) & 1u;
+        const uint32_t rounded = (abs_bits - 0x38000000u) + 0x00000FFFu + lsb;
+        const uint32_t h = rounded >> 13;
+        if (h >= 0x7C00u) return (uint16_t)(sign | 0x7C00u);
+        return (uint16_t)(sign | (uint16_t)h);
+    }
+    if (abs_bits < 0x33000000u) {
+        return sign;
+    }
+    const int exp = (int)(abs_bits >> 23) - 127;
+    const uint32_t shift = (uint32_t)(-14 - exp) + 13u;
+    const uint32_t sig = (abs_bits & 0x007FFFFFu) | 0x00800000u;
+    const uint32_t halfway = 1u << (shift - 1u);
+    const uint32_t rem = sig & ((1u << shift) - 1u);
+    uint32_t q = sig >> shift;
+    if (rem > halfway || (rem == halfway && (q & 1u))) ++q;
+    return (uint16_t)(sign | (uint16_t)q);
+}
+
+inline void kvflash_k2_quantize_q8_block_host(const uint8_t * q8_34b, KvFlashK2Block & out) {
+    uint16_t dh = 0;
+    std::memcpy(&dh, q8_34b, 2);
+    const float d8 = kvflash_fp16_to_fp32(dh);
+    float vals[32];
+    float mean = 0.0f;
+    for (int j = 0; j < 32; ++j) {
+        vals[j] = d8 * (float)(int8_t)q8_34b[2 + j];
+        mean += vals[j];
+    }
+    mean *= (1.0f / 32.0f);
+    float var = 0.0f;
+    for (int j = 0; j < 32; ++j) {
+        const float diff = vals[j] - mean;
+        var += diff * diff;
+    }
+    const float std_dev = std::sqrt(var * (1.0f / 32.0f));
+    const float step = std_dev > 1e-8f ? 0.502f * std_dev : 0.0f;
+    const float inv_step = step > 0.0f ? 1.0f / step : 0.0f;
+    out.d_f16 = kvflash_fp32_to_fp16(step);
+    out.m_f16 = kvflash_fp32_to_fp16(mean);
+    for (int i = 0; i < 8; ++i) {
+        uint8_t packed = 0;
+        for (int k = 0; k < 4; ++k) {
+            const float v = (vals[i * 4 + k] - mean) * inv_step;
+            const uint8_t u = (step == 0.0f) ? 1u
+                : (v < -2.0f ? 0u : (v < 0.0f ? 1u : (v < 2.0f ? 2u : 3u)));
+            packed |= (uint8_t)(u << (2 * k));
+        }
+        out.q[i] = packed;
+    }
+}
+
+inline bool kvflash_k2_upload_chunk(
+        ggml_tensor * k2_tensor, size_t slot_offset_bytes,
+        const void * host_k2, size_t bytes) {
+    if (!k2_tensor || !host_k2 || bytes == 0 ||
+        slot_offset_bytes + bytes > ggml_nbytes(k2_tensor)) {
+        return false;
+    }
+    ggml_backend_tensor_set(k2_tensor, host_k2, slot_offset_bytes, bytes);
+    return true;
 }
 
 }  // namespace luce::common

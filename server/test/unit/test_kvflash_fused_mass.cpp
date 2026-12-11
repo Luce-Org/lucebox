@@ -472,8 +472,11 @@ TEST_CASE(KvflashFusedMassFixture, paged_resident_and_k2_archive_match_reference
                                     (size_t)128 << 20, om_gpu.data(), ot_gpu.data(), ox_gpu.data(), nullptr, &err));
 
     // Also upload host-quantized K2 for those exact same odd chunks and confirm parity.
-    void * k2_dev_host = kvflash_k2_device_alloc((size_t)C * k2_cbytes, &err);
-    REQUIRE(k2_dev_host != nullptr);
+    ggml_init_params k2_ip{ggml_tensor_overhead() * 4, nullptr, true};
+    ggml_context * k2_ctx = ggml_init(k2_ip);
+    ggml_tensor * tk2_host = ggml_new_tensor_1d(k2_ctx, GGML_TYPE_I8, (int64_t)((size_t)C * k2_cbytes));
+    ggml_backend_buffer_t k2_buf = ggml_backend_alloc_ctx_tensors(k2_ctx, be);
+    REQUIRE(k2_buf != nullptr);
     const size_t blks_per_plane = (size_t)ct * nblk;
     std::vector<KvFlashK2Block> host_k2((size_t)L * HK * blks_per_plane);
     for (int c = 1; c < C; c += 2) {
@@ -486,9 +489,9 @@ TEST_CASE(KvflashFusedMassFixture, paged_resident_and_k2_archive_match_reference
                 }
             }
         }
-        REQUIRE(kvflash_k2_upload_chunk(k2_dev_host, (size_t)c * k2_cbytes, host_k2.data(), k2_cbytes, &err));
+        REQUIRE(kvflash_k2_upload_chunk(tk2_host, (size_t)c * k2_cbytes, host_k2.data(), k2_cbytes));
     }
-    pk.k2_dev = k2_dev_host;
+    pk.k2_dev = tk2_host->data;
     std::vector<float> om_hst((size_t)nq * C), ot_hst((size_t)nq * C), ox_hst((size_t)nq * C);
     REQUIRE(kvflash_fused_run_paged(ws, g, pk, q8.data(), qd.data(), qsum.data(),
                                     (size_t)128 << 20, om_hst.data(), ot_hst.data(), ox_hst.data(), nullptr, &err));
@@ -539,7 +542,8 @@ TEST_CASE(KvflashFusedMassFixture, paged_resident_and_k2_archive_match_reference
     std::fprintf(stderr, "K2 overflow streaming (%d tiles) vs full archive worst %.3g\n", tm_ov.tiles, ov_diff);
     CHECK(ov_diff <= 1e-6);
 
-    kvflash_k2_device_free(k2_dev_host);
+    ggml_backend_buffer_free(k2_buf);
+    ggml_free(k2_ctx);
     kvflash_k2_device_free(k2_dev);
     kvflash_fused_ws_free(ws);
     ggml_backend_buffer_free(buf); ggml_free(ctx); ggml_backend_free(be);

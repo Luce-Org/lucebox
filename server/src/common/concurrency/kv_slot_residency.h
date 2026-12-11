@@ -39,8 +39,6 @@ public:
         uint64_t evictions      = 0;
         uint64_t d2h_skipped    = 0;
         uint64_t recalls        = 0;
-        uint64_t h2d_skipped    = 0;
-        uint64_t shared_reused  = 0;
     };
 
     // Uninitialized host byte buffer for archived KV chunks: avoids zero-filling
@@ -89,8 +87,7 @@ public:
     }
 
     void init_slot(int slot, PagedKvSequenceHandle handle, int preamble_tokens,
-                   const uint32_t * shared_blocks = nullptr,
-                   uint32_t shared_block_count = 0, int shared_tokens = 0);
+                   int shared_tokens = 0);
 
     void on_tokens_written(int slot, int old_pos, int new_pos);
 
@@ -178,6 +175,9 @@ private:
         Stats stats;
     };
 
+    int compute_pinned_chunks(int preamble_tokens) const;
+    template <typename T>
+    void quarantine_blocks(const std::vector<T> & blocks);
     bool evict_chunks(int slot, SlotState & st, const std::vector<int> & chunk_indices,
                       const std::vector<uint32_t> & block_table,
                       std::string & error);

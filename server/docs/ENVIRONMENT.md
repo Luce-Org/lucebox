@@ -139,7 +139,7 @@ switches are documented in [PFlash configuration](PFLASH_CONFIGURATION.md).
 | `LUCE_KVFLASH_SELECT_UNIT` | 2 with `--kvflash` on qwen35, else 10 | Chunks per recall unit; total recall budget stays 10 x `LUCE_KVFLASH_RECALL_BLOCKS` chunks. |
 | `LUCE_KVFLASH_PREAMBLE_ROWS` | 2048 with `--kvflash` on qwen35, else 0 | Pool rows (rounded up to a chunk) reserved inside `--kvflash N` for the pinned system+user[0] preamble, bounded dynamically to the actual preamble size. `0` turns the pin off. |
 | `LUCE_KVFLASH_THINK_REWIND` | 0 | Mode 5 Think-then-Rewind-to-R: number of buffered `<think>` queries captured before verifying residency with fused paged GPU exact attention mass over `prompt_tail + <think>` queries (e.g. `64`; `0` off). On trigger, restores the bit-exact snapshot at `R`, applies the Mode 5 union exact-mass plan, and re-prefills `[R..prompt_end)`. Requires `LUCE_KVFLASH_PREFILL_RESELECT=5`. |
-| `LUCE_KVFLASH_MAX_HOST_MB` | `min(MemAvailable/2, 32768)` | Hard cap (MiB) on the concurrent KVFlash host-RAM archive and CoW prefix snapshots (`KvSlotResidency::Config::max_host_bytes`). |
+| `LUCE_KVFLASH_MAX_HOST_MB` | `min(avail*3/4, 64 GiB)` | Hard cap (MiB) on the concurrent KVFlash host-RAM archive and CoW prefix snapshots (`KvSlotResidency::Config::max_host_bytes`). |
 | `LUCE_KVFLASH_DRAFTER_GPU` | `--prefill-drafter-device` or target GPU | Optional device index override for the Mode 5 residency drafter when `--prefill-drafter-device` is not passed on the CLI. |
 
 ## Full inventory (generated)
@@ -149,13 +149,12 @@ switches are documented in [PFlash configuration](PFLASH_CONFIGURATION.md).
 - `LUCE_CHUNKED` - qwen35_target_graph.cpp
 - `LUCE_DRAFT_FP16` - draft_safetensors_loader.cpp
 - `LUCE_DRAFT_SWA` - server_main.cpp
+- `LUCE_KVFLASH_DRAFTER_GPU` - qwen35_backend.cpp, server_main.cpp
+- `LUCE_KVFLASH_MAX_HOST_MB` - qwen35/concurrency/qwen35_seq_engine.cpp
 - `LUCE_KVFLASH_PREAMBLE_ROWS` - kvflash_prefill_reselect.h
 - `LUCE_KVFLASH_PREFILL_RESELECT` - qwen35_backend.cpp
 - `LUCE_KVFLASH_RECALL_BLOCKS` - qwen35_backend.cpp
-- `LUCE_KVFLASH_RESELECT_SCORER` - qwen35_backend.cpp
-- `LUCE_KVFLASH_SCORE_POOL_RECENT` - qwen35_backend.cpp
 - `LUCE_KVFLASH_SELECT_UNIT` - qwen35_backend.cpp
-- `LUCE_KVFLASH_GPU_SCORE_FUSED` - qwen35_backend.cpp
 - `LUCE_KVFLASH_THINK_REWIND` - qwen35_backend.cpp, qwen35/concurrency/qwen35_seq_engine.cpp
 - `LUCE_KVFLASH_UQ_QUERIES` - kvflash_query_capture.h
 - `LUCE_KV_F16` - kv_quant.cpp

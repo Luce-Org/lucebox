@@ -571,7 +571,7 @@ PagedKvStatus PagedKvPool::evict_logical_blocks(
 
 PagedKvStatus PagedKvPool::restore_logical_blocks(
         PagedKvSequenceHandle handle, uint32_t first_lb, uint32_t count,
-        std::vector<uint32_t> & out_blocks, const uint32_t * shared_reattach) {
+        std::vector<uint32_t> & out_blocks) {
     const PagedKvStatus status = validate(handle);
     if (status != PagedKvStatus::Ok) return status;
     out_blocks.clear();
@@ -583,11 +583,7 @@ PagedKvStatus PagedKvPool::restore_logical_blocks(
     }
     uint32_t need_fresh = 0;
     for (uint32_t i = 0; i < count; ++i) {
-        if (sequence.block_table[first_lb + i] != kEvictedBlock) continue;
-        const bool can_reattach = shared_reattach &&
-            shared_reattach[i] < physical_block_count_ &&
-            pin_refcounts_[shared_reattach[i]] > 0;
-        if (!can_reattach) ++need_fresh;
+        if (sequence.block_table[first_lb + i] == kEvictedBlock) ++need_fresh;
     }
     const uint64_t avail = (uint64_t)sequence.retry_blocks.size() +
         sequence.reserved_blocks.size() + free_blocks_.size();
@@ -597,13 +593,7 @@ PagedKvStatus PagedKvPool::restore_logical_blocks(
     for (uint32_t i = 0; i < count; ++i) {
         uint32_t & entry = sequence.block_table[first_lb + i];
         if (entry == kEvictedBlock) {
-            const bool can_reattach = shared_reattach &&
-                shared_reattach[i] < physical_block_count_ &&
-                pin_refcounts_[shared_reattach[i]] > 0;
-            if (can_reattach) {
-                entry = shared_reattach[i];
-                add_seq_ref(entry);
-            } else if (!sequence.retry_blocks.empty()) {
+            if (!sequence.retry_blocks.empty()) {
                 entry = sequence.retry_blocks.back();
                 sequence.retry_blocks.pop_back();
             } else if (!sequence.reserved_blocks.empty()) {

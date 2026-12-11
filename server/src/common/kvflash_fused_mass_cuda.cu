@@ -35,174 +35,17 @@ __device__ __forceinline__ int dp4a_i8(int a, int b, int c) {
 #endif
 }
 
-struct KPtrs {
-    const uint8_t * pool[kFusedMaxLayers];
-    const uint8_t * copy[kFusedMaxLayers];
-    size_t pool_nb2, copy_nb2;
-};
-
 struct PartArgs {
     int L, HK, Hq, G, D, nblk, ct, C, nq;   // nq = queries in this tile
     int q0;                                 // first query of the tile (offset into q8/qd)
     int planes;
 };
 
-template <int NBLK, int CT>
-__global__ void partials_kernel(KPtrs kp, PartArgs a, const int * __restrict__ src, const int8_t * __restrict__ q8,
-                                const float * __restrict__ qd, float * __restrict__ part) {
-    __shared__ __align__(16) int   sq[kCpb][CT * NBLK * 8];
-    __shared__ float               sd[kCpb][CT * NBLK];
-    const int l = blockIdx.z, hk = blockIdx.y, c0 = blockIdx.x * kCpb;
-    const int nc = min(kCpb, a.C - c0);
-    for (int cc = 0; cc < nc; cc++) {
-        const int s = src[c0 + cc];
-        const uint8_t * base = s >= 0 ? kp.pool[l] + (size_t)hk * kp.pool_nb2 + (size_t)s * CT * NBLK * 34
-                                      : kp.copy[l] + (size_t)hk * kp.copy_nb2 + (size_t)(-1 - s) * CT * NBLK * 34;
-        for (int blk = threadIdx.x; blk < CT * NBLK; blk += blockDim.x) {
-            const uint8_t * bp = base + (size_t)blk * 34;
-            const unsigned short dh = (unsigned short)bp[0] | ((unsigned short)bp[1] << 8);
-            sd[cc][blk] = __half2float(__ushort_as_half(dh));
-            int * dst = &sq[cc][blk * 8];
-#pragma unroll
-            for (int i = 0; i < 8; i++)
-                dst[i] = (int)bp[2 + 4 * i] | ((int)bp[3 + 4 * i] << 8) | ((int)bp[4 + 4 * i] << 16) | ((int)bp[5 + 4 * i] << 24);
-        }
-    }
-    __syncthreads();
-    const int P = a.nq * a.G;
-    const float scale = 1.4426950408889634f / sqrtf((float)(NBLK * 32));
-    for (int p = threadIdx.x; p < P; p += blockDim.x) {
-        const int i = p / a.G, g = p - i * a.G;
-        const int x = l * a.Hq + hk * a.G + g;
-        const size_t qi = ((size_t)(a.q0 + i) * a.planes + x);
-        const int4 * qp = reinterpret_cast<const int4 *>(q8 + qi * (NBLK * 32));
-        int qv[NBLK * 8];
-        float qs[NBLK];
-#pragma unroll
-        for (int b = 0; b < NBLK; b++) {
-            const int4 v0 = qp[2 * b], v1 = qp[2 * b + 1];
-            qv[b * 8 + 0] = v0.x; qv[b * 8 + 1] = v0.y; qv[b * 8 + 2] = v0.z; qv[b * 8 + 3] = v0.w;
-            qv[b * 8 + 4] = v1.x; qv[b * 8 + 5] = v1.y; qv[b * 8 + 6] = v1.z; qv[b * 8 + 7] = v1.w;
-            qs[b] = qd[qi * NBLK + b];
-        }
-        for (int cc = 0; cc < nc; cc++) {
-            float mx = -INFINITY, sum = 0.0f;
-#pragma unroll 2
-            for (int t = 0; t < CT; t++) {
-                float acc = 0.0f;
-#pragma unroll
-                for (int b = 0; b < NBLK; b++) {
-                    const int4 * kv = reinterpret_cast<const int4 *>(&sq[cc][(t * NBLK + b) * 8]);
-                    const int4 k0 = kv[0], k1 = kv[1];
-                    int isum = 0;
-                    isum = dp4a_i8(k0.x, qv[b * 8 + 0], isum); isum = dp4a_i8(k0.y, qv[b * 8 + 1], isum);
-                    isum = dp4a_i8(k0.z, qv[b * 8 + 2], isum); isum = dp4a_i8(k0.w, qv[b * 8 + 3], isum);
-                    isum = dp4a_i8(k1.x, qv[b * 8 + 4], isum); isum = dp4a_i8(k1.y, qv[b * 8 + 5], isum);
-                    isum = dp4a_i8(k1.z, qv[b * 8 + 6], isum); isum = dp4a_i8(k1.w, qv[b * 8 + 7], isum);
-                    acc += (sd[cc][t * NBLK + b] * qs[b]) * (float)isum;
-                }
-                const float lgt = acc * scale;
-                if (lgt > mx) { sum *= exp2f(mx - lgt); mx = lgt; }
-                sum += exp2f(lgt - mx);
-            }
-            float * o = part + (((size_t)i * a.planes + x) * a.C + (c0 + cc)) * 2;
-            o[0] = mx;
-            o[1] = sum;
-        }
-    }
-}
-
 #if defined(__HIP_PLATFORM_AMD__) && (defined(__gfx1200__) || defined(__gfx1201__))
 #  define LUCE_FUSED_WMMA 1
 typedef int v2i_t __attribute__((ext_vector_type(2)));
 typedef int v8i_t __attribute__((ext_vector_type(8)));
 #endif
-
-template <int NBLK, int CT>
-__global__ void partials_wmma_kernel(KPtrs kp, PartArgs a, const int * __restrict__ src, const int8_t * __restrict__ q8,
-                                     const float * __restrict__ qd, float * __restrict__ part) {
-#ifdef LUCE_FUSED_WMMA
-    constexpr int RS = NBLK * 8 + 4;
-    __shared__ __align__(16) int   sq[kCpb][CT * RS];
-    __shared__ __align__(16) float sd[kCpb][NBLK * CT];
-    const int l = blockIdx.z, hk = blockIdx.y, c0 = blockIdx.x * kCpb;
-    const int nc = min(kCpb, a.C - c0);
-    for (int cc = 0; cc < nc; cc++) {
-        const int s = src[c0 + cc];
-        const uint8_t * base = s >= 0 ? kp.pool[l] + (size_t)hk * kp.pool_nb2 + (size_t)s * CT * NBLK * 34
-                                      : kp.copy[l] + (size_t)hk * kp.copy_nb2 + (size_t)(-1 - s) * CT * NBLK * 34;
-        for (int blk = threadIdx.x; blk < CT * NBLK; blk += blockDim.x) {
-            const uint8_t * bp = base + (size_t)blk * 34;
-            const int t = blk / NBLK, b = blk - t * NBLK;
-            const unsigned short dh = (unsigned short)bp[0] | ((unsigned short)bp[1] << 8);
-            sd[cc][b * CT + t] = __half2float(__ushort_as_half(dh));
-            int * dst = &sq[cc][t * RS + b * 8];
-#pragma unroll
-            for (int i = 0; i < 8; i++)
-                dst[i] = (int)bp[2 + 4 * i] | ((int)bp[3 + 4 * i] << 8) | ((int)bp[4 + 4 * i] << 16) | ((int)bp[5 + 4 * i] << 24);
-        }
-    }
-    __syncthreads();
-    const int P = a.nq * a.G, ngroups = (P + 15) / 16;
-    const int lane = threadIdx.x & 31, wave = threadIdx.x >> 5, nwaves = blockDim.x >> 5, n = lane & 15, h = lane >> 4;
-    const float scale = 1.4426950408889634f / sqrtf((float)(NBLK * 32));
-    for (int grp = wave; grp < ngroups; grp += nwaves) {
-        const int p = min(grp * 16 + n, P - 1);
-        const bool store = h == 0 && grp * 16 + n < P;
-        const int i = p / a.G, g = p - i * a.G;
-        const int x = l * a.Hq + hk * a.G + g;
-        const size_t qi = ((size_t)(a.q0 + i) * a.planes + x);
-        const int2 * qp = reinterpret_cast<const int2 *>(q8 + qi * (NBLK * 32));
-        v2i_t qa[NBLK][2];
-        float qs[NBLK];
-#pragma unroll
-        for (int b = 0; b < NBLK; b++) {
-#pragma unroll
-            for (int s2 = 0; s2 < 2; s2++) { const int2 v = qp[b * 4 + s2 * 2 + h]; qa[b][s2] = v2i_t{v.x, v.y}; }
-            qs[b] = qd[qi * NBLK + b];
-        }
-        for (int cc = 0; cc < nc; cc++) {
-            float lg[CT / 2];
-#pragma unroll
-            for (int tile = 0; tile < CT / 16; tile++) {
-                float acc[8];
-#pragma unroll
-                for (int r = 0; r < 8; r++) acc[r] = 0.0f;
-#pragma unroll
-                for (int b = 0; b < NBLK; b++) {
-                    v8i_t z = {0, 0, 0, 0, 0, 0, 0, 0};
-#pragma unroll
-                    for (int s2 = 0; s2 < 2; s2++) {
-                        const int2 kv = *reinterpret_cast<const int2 *>(&sq[cc][(tile * 16 + n) * RS + b * 8 + s2 * 4 + h * 2]);
-                        z = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(true, v2i_t{kv.x, kv.y}, true, qa[b][s2], z, false);
-                    }
-                    const float4 d0 = *reinterpret_cast<const float4 *>(&sd[cc][b * CT + tile * 16 + h * 8]);
-                    const float4 d1 = *reinterpret_cast<const float4 *>(&sd[cc][b * CT + tile * 16 + h * 8 + 4]);
-                    const float dk[8] = {d0.x, d0.y, d0.z, d0.w, d1.x, d1.y, d1.z, d1.w};
-#pragma unroll
-                    for (int r = 0; r < 8; r++) acc[r] += (dk[r] * qs[b]) * (float)z[r];
-                }
-#pragma unroll
-                for (int r = 0; r < 8; r++) lg[tile * 8 + r] = acc[r] * scale;
-            }
-            float mx = lg[0];
-#pragma unroll
-            for (int r = 1; r < CT / 2; r++) mx = fmaxf(mx, lg[r]);
-            float sum = 0.0f;
-#pragma unroll
-            for (int r = 0; r < CT / 2; r++) sum += exp2f(lg[r] - mx);
-            const float mo = __shfl_xor(mx, 16), so = __shfl_xor(sum, 16);
-            const float M = fmaxf(mx, mo);
-            sum = sum * exp2f(mx - M) + so * exp2f(mo - M);
-            if (store) {
-                float * o = part + (((size_t)i * a.planes + x) * a.C + (c0 + cc)) * 2;
-                o[0] = M;
-                o[1] = sum;
-            }
-        }
-    }
-#endif
-}
 
 // 1 when this device's code object was compiled with the WMMA body (LUCE_FUSED_WMMA), 0 when partials_paged_wmma_kernel is empty in it.
 __global__ void wmma_compiled_kernel(int * out) {
@@ -317,6 +160,68 @@ __global__ void quantize_flat_q8_to_k2_kernel(
     }
 }
 
+template <int NBLK, int CT, int ROW_STRIDE, bool TRANSPOSE_DM>
+__device__ __forceinline__ int load_paged_chunks_to_shmem(
+        const PagedKPtrs & kp, const PartArgs & a,
+        const int32_t * __restrict__ chunk_k2_slot,
+        const int32_t * __restrict__ chunk_blocks,
+        int l, int hk, int c0, int nc,
+        int * __restrict__ sq_base,
+        float * __restrict__ sd_base,
+        float * __restrict__ sm_base,
+        uint8_t * __restrict__ absent) {
+    const size_t row_bytes = (size_t)NBLK * 34;
+    int active_chunks = 0;
+    for (int cc = 0; cc < nc; cc++) {
+        const int k2s = chunk_k2_slot[c0 + cc];
+        if (k2s == -2) {
+            if (threadIdx.x == 0) absent[cc] = 2;
+            continue;
+        }
+        ++active_chunks;
+        int * sq_cc = sq_base + cc * (CT * ROW_STRIDE);
+        float * sd_cc = sd_base + cc * (CT * NBLK);
+        float * sm_cc = sm_base + cc * (CT * NBLK);
+        if (k2s >= 0) {
+            if (threadIdx.x == 0) absent[cc] = 0;
+            const KvFlashK2Block * base =
+                kp.k2_dev + (((size_t)k2s * a.L + l) * a.HK + hk) * (size_t)(CT * NBLK);
+            for (int blk = threadIdx.x; blk < CT * NBLK; blk += blockDim.x) {
+                const int t = blk / NBLK, b = blk - t * NBLK;
+                const int dm_idx = TRANSPOSE_DM ? (b * CT + t) : blk;
+                const KvFlashK2Block kb = base[blk];
+                sd_cc[dm_idx] = __half2float(__ushort_as_half(kb.d_f16));
+                sm_cc[dm_idx] = __half2float(__ushort_as_half(kb.m_f16));
+                int * dst = &sq_cc[t * ROW_STRIDE + b * 8];
+#pragma unroll
+                for (int i = 0; i < 8; i++) dst[i] = unpack_k2_byte_to_i8x4(kb.q[i]);
+            }
+        } else {
+            const int32_t * blks = chunk_blocks + (size_t)(c0 + cc) * kp.bpc;
+            const bool is_abs = (blks[0] < 0);
+            if (threadIdx.x == 0) absent[cc] = is_abs ? 1 : 0;
+            if (!is_abs) {
+                const uint8_t * head_base = kp.pool[l] + (size_t)hk * kp.pool_nb2;
+                for (int blk = threadIdx.x; blk < CT * NBLK; blk += blockDim.x) {
+                    const int t = blk / NBLK, b = blk - t * NBLK;
+                    const int dm_idx = TRANSPOSE_DM ? (b * CT + t) : blk;
+                    const int phys = blks[t / kp.block_size];
+                    const int local_t = t % kp.block_size;
+                    const uint8_t * bp = head_base + ((size_t)phys * kp.block_size + local_t) * row_bytes + (size_t)b * 34;
+                    const unsigned short dh = (unsigned short)bp[0] | ((unsigned short)bp[1] << 8);
+                    sd_cc[dm_idx] = __half2float(__ushort_as_half(dh));
+                    sm_cc[dm_idx] = 0.0f;
+                    int * dst = &sq_cc[t * ROW_STRIDE + b * 8];
+#pragma unroll
+                    for (int i = 0; i < 8; i++)
+                        dst[i] = (int)bp[2 + 4 * i] | ((int)bp[3 + 4 * i] << 8) | ((int)bp[4 + 4 * i] << 16) | ((int)bp[5 + 4 * i] << 24);
+                }
+            }
+        }
+    }
+    return active_chunks;
+}
+
 template <int NBLK, int CT>
 __global__ void partials_paged_kernel(
         PagedKPtrs kp, PartArgs a,
@@ -333,51 +238,9 @@ __global__ void partials_paged_kernel(
 
     const int l = blockIdx.z, hk = blockIdx.y, c0 = blockIdx.x * kCpb;
     const int nc = min(kCpb, a.C - c0);
-    const size_t row_bytes = (size_t)NBLK * 34;
-
-    int active_chunks = 0;
-    for (int cc = 0; cc < nc; cc++) {
-        const int k2s = chunk_k2_slot[c0 + cc];
-        if (k2s == -2) {
-            if (threadIdx.x == 0) absent[cc] = 2;
-            continue;
-        }
-        ++active_chunks;
-        if (k2s >= 0) {
-            if (threadIdx.x == 0) absent[cc] = 0;
-            const KvFlashK2Block * base =
-                kp.k2_dev + (((size_t)k2s * a.L + l) * a.HK + hk) * (size_t)(CT * NBLK);
-            for (int blk = threadIdx.x; blk < CT * NBLK; blk += blockDim.x) {
-                const KvFlashK2Block kb = base[blk];
-                sd[cc][blk] = __half2float(__ushort_as_half(kb.d_f16));
-                sm[cc][blk] = __half2float(__ushort_as_half(kb.m_f16));
-                int * dst = &sq[cc][blk * 8];
-#pragma unroll
-                for (int i = 0; i < 8; i++) dst[i] = unpack_k2_byte_to_i8x4(kb.q[i]);
-            }
-        } else {
-            const int32_t * blks = chunk_blocks + (size_t)(c0 + cc) * kp.bpc;
-            const bool is_abs = (blks[0] < 0);
-            if (threadIdx.x == 0) absent[cc] = is_abs ? 1 : 0;
-            if (!is_abs) {
-                const uint8_t * head_base = kp.pool[l] + (size_t)hk * kp.pool_nb2;
-                for (int blk = threadIdx.x; blk < CT * NBLK; blk += blockDim.x) {
-                    const int t = blk / NBLK;
-                    const int b = blk - t * NBLK;
-                    const int phys = blks[t / kp.block_size];
-                    const int local_t = t % kp.block_size;
-                    const uint8_t * bp = head_base + ((size_t)phys * kp.block_size + local_t) * row_bytes + (size_t)b * 34;
-                    const unsigned short dh = (unsigned short)bp[0] | ((unsigned short)bp[1] << 8);
-                    sd[cc][blk] = __half2float(__ushort_as_half(dh));
-                    sm[cc][blk] = 0.0f;
-                    int * dst = &sq[cc][blk * 8];
-#pragma unroll
-                    for (int i = 0; i < 8; i++)
-                        dst[i] = (int)bp[2 + 4 * i] | ((int)bp[3 + 4 * i] << 8) | ((int)bp[4 + 4 * i] << 16) | ((int)bp[5 + 4 * i] << 24);
-                }
-            }
-        }
-    }
+    const int active_chunks = load_paged_chunks_to_shmem<NBLK, CT, NBLK * 8, false>(
+        kp, a, chunk_k2_slot, chunk_blocks, l, hk, c0, nc,
+        &sq[0][0], &sd[0][0], &sm[0][0], absent);
     if (active_chunks == 0) return;
     __syncthreads();
 
@@ -450,51 +313,9 @@ __global__ void partials_paged_wmma_kernel(
 
     const int l = blockIdx.z, hk = blockIdx.y, c0 = blockIdx.x * kCpb;
     const int nc = min(kCpb, a.C - c0);
-    const size_t row_bytes = (size_t)NBLK * 34;
-
-    int active_chunks = 0;
-    for (int cc = 0; cc < nc; cc++) {
-        const int k2s = chunk_k2_slot[c0 + cc];
-        if (k2s == -2) {
-            if (threadIdx.x == 0) absent[cc] = 2;
-            continue;
-        }
-        ++active_chunks;
-        if (k2s >= 0) {
-            if (threadIdx.x == 0) absent[cc] = 0;
-            const KvFlashK2Block * base =
-                kp.k2_dev + (((size_t)k2s * a.L + l) * a.HK + hk) * (size_t)(CT * NBLK);
-            for (int blk = threadIdx.x; blk < CT * NBLK; blk += blockDim.x) {
-                const int t = blk / NBLK, b = blk - t * NBLK;
-                const KvFlashK2Block kb = base[blk];
-                sd[cc][b * CT + t] = __half2float(__ushort_as_half(kb.d_f16));
-                sm[cc][b * CT + t] = __half2float(__ushort_as_half(kb.m_f16));
-                int * dst = &sq[cc][t * RS + b * 8];
-#pragma unroll
-                for (int i = 0; i < 8; i++) dst[i] = unpack_k2_byte_to_i8x4(kb.q[i]);
-            }
-        } else {
-            const int32_t * blks = chunk_blocks + (size_t)(c0 + cc) * kp.bpc;
-            const bool is_abs = (blks[0] < 0);
-            if (threadIdx.x == 0) absent[cc] = is_abs ? 1 : 0;
-            if (!is_abs) {
-                const uint8_t * head_base = kp.pool[l] + (size_t)hk * kp.pool_nb2;
-                for (int blk = threadIdx.x; blk < CT * NBLK; blk += blockDim.x) {
-                    const int t = blk / NBLK, b = blk - t * NBLK;
-                    const int phys = blks[t / kp.block_size];
-                    const int local_t = t % kp.block_size;
-                    const uint8_t * bp = head_base + ((size_t)phys * kp.block_size + local_t) * row_bytes + (size_t)b * 34;
-                    const unsigned short dh = (unsigned short)bp[0] | ((unsigned short)bp[1] << 8);
-                    sd[cc][b * CT + t] = __half2float(__ushort_as_half(dh));
-                    sm[cc][b * CT + t] = 0.0f;
-                    int * dst = &sq[cc][t * RS + b * 8];
-#pragma unroll
-                    for (int i = 0; i < 8; i++)
-                        dst[i] = (int)bp[2 + 4 * i] | ((int)bp[3 + 4 * i] << 8) | ((int)bp[4 + 4 * i] << 16) | ((int)bp[5 + 4 * i] << 24);
-                }
-            }
-        }
-    }
+    const int active_chunks = load_paged_chunks_to_shmem<NBLK, CT, RS, true>(
+        kp, a, chunk_k2_slot, chunk_blocks, l, hk, c0, nc,
+        &sq[0][0], &sd[0][0], &sm[0][0], absent);
     if (active_chunks == 0) return;
     __syncthreads();
 
@@ -592,21 +413,6 @@ static bool dispatch_partials_paged(
     return false;
 }
 
-template <int NBLK, int CT>
-static void launch_partials(dim3 grid, int threads, cudaStream_t st, const KPtrs & kp, const PartArgs & a, const int * src, const int8_t * q8,
-                            const float * qd, float * part, bool wmma) {
-    if (wmma) partials_wmma_kernel<NBLK, CT><<<grid, threads, 0, st>>>(kp, a, src, q8, qd, part);
-    else      partials_kernel<NBLK, CT><<<grid, threads, 0, st>>>(kp, a, src, q8, qd, part);
-}
-
-static bool dispatch_partials(int nblk, int ct, dim3 grid, int threads, cudaStream_t st, const KPtrs & kp, const PartArgs & a, const int * src,
-                              const int8_t * q8, const float * qd, float * part, bool wmma) {
-#define KV_CASE(NB, CT) if (nblk == NB && ct == CT) { launch_partials<NB, CT>(grid, threads, st, kp, a, src, q8, qd, part, wmma); return true; }
-    KV_CASE(8, 64) KV_CASE(8, 32) KV_CASE(8, 16) KV_CASE(4, 64) KV_CASE(4, 32) KV_CASE(4, 16) KV_CASE(2, 64) KV_CASE(2, 16)
-#undef KV_CASE
-    return false;
-}
-
 // per (query, plane): M = max local max over chunks that hold keys, Z = sum s * exp(m - M)
 __global__ void plane_reduce_kernel(const float * __restrict__ part, int C, int planes, float * __restrict__ mz) {
     const size_t row = blockIdx.x;   // i * planes + x
@@ -661,7 +467,7 @@ __global__ void chunk_aggregate_kernel(const float * __restrict__ part, const fl
 }
 
 // Whether the code object loaded for the current device holds the WMMA body. The arch name alone does not say: a build
-// for gfx12-generic runs on a gfx1201 card with an empty partials_wmma_kernel, which would launch without an error and
+// for gfx12-generic runs on a gfx1201 card with an empty partials_paged_wmma_kernel, which would launch without an error and
 // leave the partials unwritten. Asked once per device; any failure means no.
 bool device_code_has_wmma(int dev) {
     static std::atomic<int> known[64];   // 0 not asked, 1 yes, 2 no
@@ -705,7 +511,7 @@ bool ck(cudaError_t e, const char * what, std::string * err) {
 class KvFlashFusedWs {
 public:
     ~KvFlashFusedWs() {
-        for (void * p : {(void *)q8, (void *)qd, (void *)qsum, (void *)src,
+        for (void * p : {(void *)q8, (void *)qd, (void *)qsum,
                          (void *)chunk_k2, (void *)chunk_blks,
                          (void *)q_phys, (void *)q_dst, (void *)flat_q8,
                          (void *)part, (void *)mz, (void *)out,
@@ -726,7 +532,6 @@ public:
     // Workspace-owned host staging for every async H2D/D2H transfer so a failed
     // drain never leaves DMA pointing at destroyed caller/local vectors.
     std::vector<uint8_t> host_in;
-    std::vector<int>     host_src;
     std::vector<int32_t> host_q_phys;
     std::vector<int32_t> host_q_dst;
     std::vector<int8_t>  host_q8;
@@ -737,12 +542,11 @@ public:
     std::vector<int32_t> host_batch_k2;
     std::vector<float>   host_out;
     int8_t * q8 = nullptr; float * qd = nullptr; float * qsum = nullptr;
-    int * src = nullptr;
     int32_t * chunk_k2 = nullptr; int32_t * chunk_blks = nullptr;
     int32_t * q_phys = nullptr; int32_t * q_dst = nullptr;
     uint8_t * flat_q8 = nullptr;
     float * part = nullptr; float * mz = nullptr; float * out = nullptr;
-    size_t q8_b = 0, qd_b = 0, qsum_b = 0, src_b = 0;
+    size_t q8_b = 0, qd_b = 0, qsum_b = 0;
     size_t chunk_k2_b = 0, chunk_blks_b = 0, q_phys_b = 0, q_dst_b = 0, flat_q8_b = 0;
     size_t part_b = 0, mz_b = 0, out_b = 0;
     // Coalesced paged KV pack/unpack + double-buffered pinned DMA staging.
@@ -837,7 +641,7 @@ void kvflash_fused_ws_free(KvFlashFusedWs * w) {
     delete w;
 }
 size_t kvflash_fused_ws_bytes(const KvFlashFusedWs * w) {
-    return w ? w->q8_b + w->qd_b + w->qsum_b + w->src_b + w->chunk_k2_b + w->chunk_blks_b +
+    return w ? w->q8_b + w->qd_b + w->qsum_b + w->chunk_k2_b + w->chunk_blks_b +
                w->q_phys_b + w->q_dst_b + w->flat_q8_b + w->part_b + w->mz_b + w->out_b +
                w->xfer_planes_b + w->xfer_dev_b[0] + w->xfer_dev_b[1] +
                w->xfer_blks_b[0] + w->xfer_blks_b[1] : 0;
@@ -861,85 +665,6 @@ bool kvflash_fused_device_shares_host_memory() {
 #endif
 }
 
-bool kvflash_fused_run(KvFlashFusedWs * ws, const KvFlashFusedGeom & g, const KvFlashFusedK & k, const int8_t * q8, const float * qd,
-                       size_t max_partial_bytes, float * out_mean, float * out_top, float * out_max, KvFlashFusedTiming * tm,
-                       std::string * err) {
-    using clk = std::chrono::steady_clock;
-    auto ms = [](clk::time_point a, clk::time_point b) { return std::chrono::duration<double, std::milli>(b - a).count(); };
-    auto fail = [&](const char * m) { if (err) *err = m; return false; };
-    const int nblk = g.D / 32, G = g.Hq / std::max(g.HK, 1), planes = g.L * g.Hq;
-    if (!ws || g.L <= 0 || g.L > kFusedMaxLayers || g.HK <= 0 || g.Hq % g.HK || g.D % 32 || nblk > 8 || g.ct <= 0 || g.C <= 0 || g.nq <= 0)
-        return fail("fused kernel: unsupported geometry");
-    if (ws->drain_failed) return fail("fused kernel: workspace poisoned by prior drain failure");
-    if ((int)k.pool.size() != g.L || (int)k.src.size() != g.C) return fail("fused kernel: bad K sources");
-    bool any_copy = false;
-    for (int s : k.src) any_copy |= s < 0;
-    if (any_copy && (int)k.copy.size() != g.L) return fail("fused kernel: device copy missing");
-    KPtrs kp{};
-    for (int l = 0; l < g.L; l++) { kp.pool[l] = k.pool[(size_t)l]; kp.copy[l] = any_copy ? k.copy[(size_t)l] : nullptr; }
-    kp.pool_nb2 = k.pool_nb2; kp.copy_nb2 = k.copy_nb2;
-
-    const bool wmma = g.impl == 2 || (g.impl == 0 && device_has_wmma());
-    if (wmma && !device_has_wmma()) return fail("fused kernel: int8 WMMA needs gfx12");
-    const size_t per_q = (size_t)planes * g.C * 2 * sizeof(float);
-    int tile = (int)std::min<size_t>((size_t)g.nq, std::max<size_t>(max_partial_bytes / per_q, 1));
-    if (tile < g.nq && tile > 8) tile -= tile % 8;
-    if (!ensure_ws_stream(ws, err)) return false;
-    const size_t q8_n = (size_t)g.nq * planes * g.D;
-    const size_t qd_n = (size_t)g.nq * planes * nblk;
-    if (!ws->grow(ws->q8, ws->q8_b, q8_n, err) || !ws->grow(ws->qd, ws->qd_b, qd_n * sizeof(float), err) ||
-        !ws->grow(ws->src, ws->src_b, (size_t)g.C * sizeof(int), err) || !ws->grow(ws->part, ws->part_b, (size_t)tile * per_q, err) ||
-        !ws->grow(ws->mz, ws->mz_b, (size_t)tile * planes * 2 * sizeof(float), err) || !ws->grow(ws->out, ws->out_b, (size_t)3 * g.nq * g.C * sizeof(float), err))
-        return false;
-    ws->host_q8.assign(q8, q8 + q8_n);
-    ws->host_qd.assign(qd, qd + qd_n);
-    ws->host_src = k.src;
-    ws->host_out.resize((size_t)3 * g.nq * g.C);
-    cudaStream_t st = ws->stream;
-    const auto t0 = clk::now();
-    if (!ck(cudaMemcpyAsync(ws->q8, ws->host_q8.data(), q8_n, cudaMemcpyHostToDevice, st), "h2d q8", err) ||
-        !ck(cudaMemcpyAsync(ws->qd, ws->host_qd.data(), qd_n * sizeof(float), cudaMemcpyHostToDevice, st), "h2d qd", err) ||
-        !ck(cudaMemcpyAsync(ws->src, ws->host_src.data(), (size_t)g.C * sizeof(int), cudaMemcpyHostToDevice, st), "h2d src", err) ||
-        !sync_ws_stream(ws, "sync up", err)) {
-        (void)drain_ws_stream(ws);
-        return false;
-    }
-    const double t_up = ms(t0, clk::now());
-    double t_kernel = 0, t_reduce = 0;
-    int tiles = 0;
-    for (int q0 = 0; q0 < g.nq; q0 += tile, tiles++) {
-        const int nqt = std::min(tile, g.nq - q0);
-        PartArgs a{g.L, g.HK, g.Hq, G, g.D, nblk, g.ct, g.C, nqt, q0, planes};
-        const int P = nqt * G;
-        const int threads = wmma ? std::min(12, (P + 15) / 16) * 32 : std::min(256, (P + 31) / 32 * 32);
-        const auto ta = clk::now();
-        dim3 grid((g.C + kCpb - 1) / kCpb, g.HK, g.L);
-        if (!dispatch_partials(nblk, g.ct, grid, threads, st, kp, a, ws->src, ws->q8, ws->qd, ws->part, wmma)) return fail("fused kernel: unsupported (D, chunk tokens)");
-        if (!ck(cudaGetLastError(), "partials launch", err) || !sync_ws_stream(ws, "partials", err)) return false;
-        const auto tb = clk::now();
-        plane_reduce_kernel<<<nqt * planes, 256, 0, st>>>(ws->part, g.C, planes, ws->mz);
-        dim3 g2((g.C + 127) / 128, nqt);
-        chunk_aggregate_kernel<<<g2, 128, 0, st>>>(ws->part, ws->mz, g.C, planes, nqt, q0, g.nq, ws->out);
-        if (!ck(cudaGetLastError(), "reduce launch", err) || !sync_ws_stream(ws, "reduce", err)) return false;
-        t_kernel += ms(ta, tb); t_reduce += ms(tb, clk::now());
-    }
-    const auto td = clk::now();
-    const size_t n_floats = (size_t)g.nq * g.C;
-    if (!ck(cudaMemcpyAsync(ws->host_out.data(), ws->out, 3 * n_floats * sizeof(float), cudaMemcpyDeviceToHost, st), "d2h", err) ||
-        !sync_ws_stream(ws, "sync down", err)) {
-        (void)drain_ws_stream(ws);
-        return false;
-    }
-    std::memcpy(out_mean, ws->host_out.data(), n_floats * sizeof(float));
-    std::memcpy(out_top, ws->host_out.data() + n_floats, n_floats * sizeof(float));
-    std::memcpy(out_max, ws->host_out.data() + 2 * n_floats, n_floats * sizeof(float));
-    if (tm) {
-        tm->up_ms = t_up; tm->kernel_ms = t_kernel; tm->reduce_ms = t_reduce; tm->down_ms = ms(td, clk::now());
-        tm->partial_bytes = (size_t)tile * per_q; tm->tiles = tiles;
-    }
-    return true;
-}
-
 void * kvflash_k2_device_alloc(size_t bytes, std::string * err) {
     if (bytes == 0) return nullptr;
     void * ptr = nullptr;
@@ -949,33 +674,6 @@ void * kvflash_k2_device_alloc(size_t bytes, std::string * err) {
 
 void kvflash_k2_device_free(void * ptr) {
     if (ptr) (void)cudaFree(ptr);
-}
-
-bool kvflash_k2_upload_chunk(void * k2_dev, size_t slot_offset_bytes,
-                             const void * host_k2, size_t bytes, std::string * err,
-                             KvFlashFusedWs * ws) {
-    if (!k2_dev || !host_k2 || bytes == 0) return false;
-    uint8_t * dst = static_cast<uint8_t *>(k2_dev) + slot_offset_bytes;
-    // Sync the copy stream before returning so (1) host staging stays alive
-    // through DMA completion and (2) the device write is globally visible
-    // before ggml-cuda's nonblocking compute stream launches attention.
-    if (ws) {
-        if (ws->drain_failed) {
-            if (err) *err = "kvflash_k2 upload: workspace poisoned by prior drain failure";
-            return false;
-        }
-        if (!ensure_ws_stream(ws, err)) return false;
-        ws->host_in.resize(bytes);
-        std::memcpy(ws->host_in.data(), host_k2, bytes);
-        if (!ck(cudaMemcpyAsync(dst, ws->host_in.data(), bytes, cudaMemcpyHostToDevice, ws->stream),
-                "kvflash_k2 upload async", err)) {
-            return false;
-        }
-        return sync_ws_stream(ws, "kvflash_k2 upload sync", err);
-    }
-    return ck(cudaMemcpy(dst, host_k2, bytes, cudaMemcpyHostToDevice),
-              "kvflash_k2 upload", err) &&
-           ck(cudaStreamSynchronize(0), "kvflash_k2 upload sync", err);
 }
 
 bool kvflash_k2_quantize_paged_q8(

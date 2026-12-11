@@ -32,101 +32,6 @@ inline size_t kvflash_k2_chunk_bytes(int L, int HK, int ct, int D) {
     return (size_t)L * (size_t)HK * (size_t)ct * (size_t)(D / 32) * sizeof(KvFlashK2Block);
 }
 
-// Standalone IEEE-754 fp16 <-> fp32 helpers (keeps this header free of ggml.h).
-inline float kvflash_fp16_to_fp32(uint16_t h) {
-    const uint32_t sign = (uint32_t)(h & 0x8000u) << 16;
-    const uint32_t exp  = (h >> 10) & 0x1Fu;
-    const uint32_t mant = h & 0x03FFu;
-    uint32_t bits = 0;
-    if (exp == 0) {
-        if (mant == 0) {
-            bits = sign;
-        } else {
-            uint32_t m = mant;
-            int e = -14;
-            while ((m & 0x0400u) == 0) { m <<= 1; --e; }
-            m &= 0x03FFu;
-            bits = sign | ((uint32_t)(e + 127) << 23) | (m << 13);
-        }
-    } else if (exp == 31) {
-        bits = sign | 0x7F800000u | (mant << 13);
-    } else {
-        bits = sign | ((exp + 112u) << 23) | (mant << 13);
-    }
-    float out = 0.0f;
-    std::memcpy(&out, &bits, sizeof(out));
-    return out;
-}
-
-inline uint16_t kvflash_fp32_to_fp16(float f) {
-    uint32_t bits = 0;
-    std::memcpy(&bits, &f, sizeof(bits));
-    const uint16_t sign = (uint16_t)((bits >> 16) & 0x8000u);
-    const uint32_t abs_bits = bits & 0x7FFFFFFFu;
-    if (abs_bits >= 0x7F800000u) {
-        // Inf or NaN
-        if (abs_bits == 0x7F800000u) return (uint16_t)(sign | 0x7C00u);
-        const uint16_t nan_mant = (uint16_t)((bits & 0x007FFFFFu) >> 13);
-        return (uint16_t)(sign | 0x7E00u | (nan_mant ? nan_mant : 1u));
-    }
-    if (abs_bits >= 0x38800000u) {
-        // Normal fp16 range (exp >= -14): IEEE-754 round-to-nearest-even with
-        // arithmetic addition so mantissa overflow carries cleanly into exponent.
-        const uint32_t lsb = (abs_bits >> 13) & 1u;
-        const uint32_t rounded = (abs_bits - 0x38000000u) + 0x00000FFFu + lsb;
-        const uint32_t h = rounded >> 13;
-        if (h >= 0x7C00u) return (uint16_t)(sign | 0x7C00u);
-        return (uint16_t)(sign | (uint16_t)h);
-    }
-    if (abs_bits < 0x33000000u) {
-        return sign;
-    }
-    // Subnormal fp16 range: exp in [-25, -15], round-to-nearest-even.
-    const int exp = (int)(abs_bits >> 23) - 127;
-    const uint32_t shift = (uint32_t)(-14 - exp) + 13u;
-    const uint32_t sig = (abs_bits & 0x007FFFFFu) | 0x00800000u;
-    const uint32_t halfway = 1u << (shift - 1u);
-    const uint32_t rem = sig & ((1u << shift) - 1u);
-    uint32_t q = sig >> shift;
-    if (rem > halfway || (rem == halfway && (q & 1u))) ++q;
-    return (uint16_t)(sign | (uint16_t)q);
-}
-
-// Quantize one 34-byte Q8_0 block (32 elements) to a 12-byte KvFlashK2Block on host.
-inline void kvflash_k2_quantize_q8_block_host(const uint8_t * q8_34b, KvFlashK2Block & out) {
-    uint16_t dh = 0;
-    std::memcpy(&dh, q8_34b, 2);
-    const float d8 = kvflash_fp16_to_fp32(dh);
-    float vals[32];
-    float mean = 0.0f;
-    for (int j = 0; j < 32; ++j) {
-        vals[j] = d8 * (float)(int8_t)q8_34b[2 + j];
-        mean += vals[j];
-    }
-    mean *= (1.0f / 32.0f);
-    float var = 0.0f;
-    for (int j = 0; j < 32; ++j) {
-        const float diff = vals[j] - mean;
-        var += diff * diff;
-    }
-    const float std_dev = std::sqrt(var * (1.0f / 32.0f));
-    // Optimal 2-bit mid-rise uniform step matching N(0,1) Lloyd-Max levels
-    const float step = std_dev > 1e-8f ? 0.502f * std_dev : 0.0f;
-    const float inv_step = step > 0.0f ? 1.0f / step : 0.0f;
-    out.d_f16 = kvflash_fp32_to_fp16(step);
-    out.m_f16 = kvflash_fp32_to_fp16(mean);
-    for (int i = 0; i < 8; ++i) {
-        uint8_t packed = 0;
-        for (int k = 0; k < 4; ++k) {
-            const float v = (vals[i * 4 + k] - mean) * inv_step;
-            const uint8_t u = (step == 0.0f) ? 1u
-                : (v < -2.0f ? 0u : (v < 0.0f ? 1u : (v < 2.0f ? 2u : 3u)));
-            packed |= (uint8_t)(u << (2 * k));
-        }
-        out.q[i] = packed;
-    }
-}
-
 // Quantize f32 query vector to Q8_1 (int8 + scale + block sum) for mixed Q8_0 / K2 scoring.
 inline void kvflash_quantize_q8_1_with_sum(
         const float * x, int n, int8_t * q, float * d_out, float * sum_out) {
@@ -165,14 +70,6 @@ struct KvFlashFusedGeom {
     int impl = 0;   // 0 auto (int8 WMMA on gfx12, dp4a elsewhere), 1 dp4a, 2 WMMA (fails off gfx12)
 };
 
-// Where the K of each chunk lives: layer l's q8_0 tensor [D, tokens, HK] in device memory, rows of 34-byte blocks.
-// src[c] >= 0: block src[c] of the pool tensors; src[c] < 0: chunk (-1 - src[c]) of the device copy.
-struct KvFlashFusedK {
-    std::vector<const uint8_t *> pool, copy;   // per layer, device pointers (copy may be empty when no chunk uses it)
-    size_t pool_nb2 = 0, copy_nb2 = 0;         // bytes between kv heads
-    std::vector<int> src;                      // [C]
-};
-
 struct KvFlashFusedTiming {
     double up_ms = 0, kernel_ms = 0, reduce_ms = 0, down_ms = 0;
     size_t partial_bytes = 0;   // peak device bytes of the partials tile
@@ -193,11 +90,6 @@ bool kvflash_fused_ws_try_drain(KvFlashFusedWs *);
 // runs. Always false on HIP, where an oversized hipMalloc fails cleanly.
 bool kvflash_fused_device_shares_host_memory();
 
-// q8 (host): [nq][L*Hq][D] int8 and qd: [nq][L*Hq][D/32] float scales. Outputs (host) [nq][C] each.
-bool kvflash_fused_run(KvFlashFusedWs * ws, const KvFlashFusedGeom & g, const KvFlashFusedK & k, const int8_t * q8, const float * qd,
-                       size_t max_partial_bytes, float * out_mean, float * out_top, float * out_max, KvFlashFusedTiming * tm,
-                       std::string * err);
-
 // ---- Upgrade A1: Paged Resident Q8_0 + Device 2-Bit K2 Archive ----
 
 struct KvFlashFusedPagedK {
@@ -214,9 +106,10 @@ struct KvFlashFusedPagedK {
     std::vector<int32_t> chunk_blocks;   // [C * (ct / block_size)]
 
     // Optional overflow streaming when a single slot has more evicted chunks
-    // than k2_dev capacity: each overflow chunk is host-quantized from Q8_0
-    // into `overflow_scratch_slots` (disjoint from chunk_k2_slot >= 0) in
-    // batches, writing directly into the same partials buffer before reduce.
+    // than k2_dev capacity: each overflow batch is GPU-quantized from host
+    // flat Q8_0 (via kvflash_k2_quantize_flat_q8) into `overflow_scratch_slots`
+    // (disjoint from chunk_k2_slot >= 0), writing directly into the same
+    // partials buffer before reduce.
     void * k2_dev_mut = nullptr;                      // writable alias of k2_dev when overflow is used
     std::vector<int32_t> overflow_chunks;             // chunk indices in [0, C)
     std::vector<const uint8_t *> overflow_host_q8;    // [overflow_chunks.size()] Q8_0 K plane bases
@@ -225,10 +118,6 @@ struct KvFlashFusedPagedK {
 
 void * kvflash_k2_device_alloc(size_t bytes, std::string * err = nullptr);
 void   kvflash_k2_device_free(void * ptr);
-bool   kvflash_k2_upload_chunk(void * k2_dev, size_t slot_offset_bytes,
-                               const void * host_k2, size_t bytes,
-                               std::string * err = nullptr,
-                               KvFlashFusedWs * ws = nullptr);
 
 // Quantize `dst_k2_slots.size()` paged Q8_0 chunks directly on GPU into `k2_dev`.
 // `phys_blocks` holds `dst_k2_slots.size() * (ct / block_size)` physical block indices.

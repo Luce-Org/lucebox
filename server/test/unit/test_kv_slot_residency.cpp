@@ -1,4 +1,5 @@
 #include "CppUnitTestFramework.hpp"
+#include "kvflash_fused_mass_ref.h"
 #include "common/concurrency/kv_slot_residency.h"
 #include "common/concurrency/seq_slot_manager.h"
 #include "common/kvflash_pager.h"
@@ -515,7 +516,7 @@ TEST_CASE(KvSlotResidencyFixture, test_prefix_pin_aba_restores_privately) {
     const int s0 = a0.slot;
     TEST_ASSERT(sm.seed_shared_prefix(s0, orig_pinned.data(), 16, 256).ok);
     res.init_slot(s0, sm.slot(s0).handle, /*preamble_tokens=*/64,
-                  orig_pinned.data(), 16, 256);
+                  /*shared_tokens=*/256);
 
     std::string err;
     for (int pos = 256; pos < 960;) {
@@ -545,7 +546,6 @@ TEST_CASE(KvSlotResidencyFixture, test_prefix_pin_aba_restores_privately) {
     TEST_ASSERT(res.apply_recall(s0, /*r_pos=*/960, /*prompt_end=*/1024, scores, /*unit=*/2, &picked, err));
     TEST_ASSERT(res.is_chunk_resident(s0, 2));
     TEST_ASSERT(res.is_chunk_resident(s0, 3));
-    TEST_ASSERT(res.stats(s0).shared_reused == 0);
 
     PagedKvSequenceSnapshot snap0;
     TEST_ASSERT(pool.sequence(sm.slot(s0).handle, snap0) == PagedKvStatus::Ok);
