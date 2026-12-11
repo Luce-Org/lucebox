@@ -8413,10 +8413,13 @@ static bool eval_ds4_layer_range_hybrid_ffn(
             ds4_elapsed_us(route_select_t0, Ds4TimingClock::now());
     }
     if (dense_owner) {
+        // This rank's experts need not wait for a large one to be out, where
+        // the routing arena, which holds it, persists.
         std::string send_err;
         if (!ds4_cluster_broadcast_ffn_input(*cluster_rt, backend, normed_host, normed,
                                              (size_t) n_embd * (size_t) n_tokens,
-                                             selected, weights, &send_err)) {
+                                             selected, weights, &send_err,
+                                             /*aside=*/persistent_owner_alloc)) {
             std::fprintf(stderr, "[deepseek4-cluster] layer %d FFN input broadcast failed: %s\n",
                          layer, send_err.c_str());
             return false;

@@ -107,6 +107,9 @@ struct Ds4ClusterRuntime {
     ggml_tensor *         scratch_bf16 = nullptr;
     size_t                scratch_elems = 0;
 
+    // A dense owner's FFN input is still on its way out.
+    bool ffn_input_sending = false;
+
     // Resident routed-expert bytes on this rank (sum of hot buffers), for logs.
     uint64_t resident_expert_bytes = 0;
 
@@ -256,7 +259,10 @@ bool ds4_cluster_broadcast_host(Ds4ClusterRuntime & rt,
 // batch goes whole from host memory and fills `normed_host`. A larger one sends
 // the routes and then the input from the device (rank 0's `normed_dev`, or
 // `normed_host` when that is null); the expert-only rank finds that input in
-// rt.scratch_f32 and `normed_host` empty.
+// rt.scratch_f32 and `normed_host` empty. With `aside` rank 0 gets back at once
+// and must not change that input before ds4_cluster_ffn_input_sent, which an
+// all-reduce from host memory calls itself.
+bool ds4_cluster_ffn_input_sent(Ds4ClusterRuntime & rt);
 bool ds4_cluster_broadcast_ffn_input(Ds4ClusterRuntime & rt,
                                      ggml_backend_t backend,
                                      std::vector<float> & normed_host,
@@ -264,7 +270,8 @@ bool ds4_cluster_broadcast_ffn_input(Ds4ClusterRuntime & rt,
                                      size_t n_normed,
                                      std::vector<int32_t> & selected,
                                      std::vector<float> & weights,
-                                     std::string * err);
+                                     std::string * err,
+                                     bool aside = false);
 // Copies the first floats of rt.scratch_f32, where an all-reduce with
 // read_back false left its sum, into `dst` on the same device.
 bool ds4_cluster_copy_scratch(const Ds4ClusterRuntime & rt, ggml_tensor * dst);

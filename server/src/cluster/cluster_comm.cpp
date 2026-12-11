@@ -212,6 +212,7 @@ public:
             comm_ = nullptr;
         }
         if (wait_event_ != nullptr) (void)hipEventDestroy(wait_event_);
+        for (hipEvent_t ev : marks_) if (ev != nullptr) (void)hipEventDestroy(ev);
         if (internal_stream_ != nullptr) (void)hipStreamDestroy(internal_stream_);
         if (staging_dev_ != nullptr) (void)hipFree(staging_dev_);
         if (staging_host_ != nullptr) (void)hipHostFree(staging_host_);
@@ -229,6 +230,7 @@ public:
             return false;
         }
         he = hipEventCreateWithFlags(&wait_event_, hipEventDisableTiming);
+        for (hipEvent_t & ev : marks_) if (he == hipSuccess) he = hipEventCreateWithFlags(&ev, hipEventDisableTiming);
         if (he != hipSuccess) {
             set_err(err, hip_err("hipEventCreateWithFlags", he));
             return false;
@@ -387,6 +389,19 @@ public:
         return true;
     }
 
+    bool aside(DeviceStream after, int mark, const std::function<bool(DeviceStream)> & work) override {
+        (void)hipSetDevice(device_);
+        hipEvent_t ev = marks_[mark];
+        return hipEventRecord(ev, (hipStream_t)after) == hipSuccess &&
+               hipStreamWaitEvent(internal_stream_, ev, 0) == hipSuccess && work(internal_stream_) &&
+               hipEventRecord(ev, internal_stream_) == hipSuccess;
+    }
+
+    bool wait_aside(int mark, uint32_t deadline_ms, std::string * err) override {
+        return check_ready(err) &&
+               wait_stream_impl(nullptr, deadline_ms, /*count_allreduce=*/false, err, marks_[mark]);
+    }
+
     bool broadcast_host_i32(int32_t * host_buf, size_t count, int root, std::string * err) override {
         if (!check_ready(err)) return false;
         if (root < 0 || root >= size_) {
@@ -519,17 +534,18 @@ private:
         return true;
     }
 
-    // Record an event on `stream` and poll it until completion or deadline.
+    // Record an event on `stream` (unless given one recorded before) and poll
+    // it until completion or deadline.
     // On timeout: abort() so peers blocked in the same collective fail too.
     bool wait_stream_impl(hipStream_t stream, uint32_t deadline_ms, bool count_allreduce,
-                          std::string * err) {
+                          std::string * err, hipEvent_t mark = nullptr) {
         const uint64_t t0 = now_us();
         const uint64_t deadline = t0 + (uint64_t)deadline_ms * 1000ull;
         hipEvent_t ev = nullptr;
         {
             std::lock_guard<std::mutex> lk(event_mu_);
-            ev = wait_event_;
-            const hipError_t he = hipEventRecord(ev, stream);
+            ev = mark ? mark : wait_event_;
+            const hipError_t he = mark ? hipSuccess : hipEventRecord(ev, stream);
             if (he != hipSuccess) {
                 set_err(err, hip_err("hipEventRecord", he));
                 return false;
@@ -579,6 +595,7 @@ private:
     ncclComm_t comm_ = nullptr;
     hipStream_t internal_stream_ = nullptr;
     hipEvent_t wait_event_ = nullptr;
+    hipEvent_t marks_[kAsideMarks] = {};
     void * staging_dev_ = nullptr;
     void * staging_host_ = nullptr;
 

@@ -166,6 +166,7 @@ bool allreduce_device(Ds4ClusterRuntime & rt,
 // The most floats a dense-owner layer's FFN input and routes may hold to go in
 // one broadcast from host memory: a fast-reduce row (its default size).
 constexpr size_t kFfnInputWholeMaxElems = 81920;
+constexpr int kFfnInputMark = 0;   // of the larger one, sent aside
 
 // Dense-owner split (--cluster-dense-rank): an exchange outside any graph
 // takes Lucebox's fast reduce when it is up and the payload fits its rows,
@@ -835,6 +836,7 @@ bool ds4_cluster_allreduce_layer_host(Ds4ClusterRuntime & rt,
         set_err(err, "cluster all-reduce: invalid host partial");
         return false;
     }
+    if (!ds4_cluster_ffn_input_sent(rt)) return false;
     const auto t0 = ClusterClock::now();
     const size_t n = (size_t) n_embd * (size_t) n_tokens;
     bool fast_done = false;
@@ -965,6 +967,15 @@ bool ds4_cluster_broadcast_host(Ds4ClusterRuntime & rt,
     return true;
 }
 
+bool ds4_cluster_ffn_input_sent(Ds4ClusterRuntime & rt) {
+    if (!rt.ffn_input_sending) return true;
+    rt.ffn_input_sending = false;
+    std::string err;
+    if (rt.comm->wait_aside(kFfnInputMark, rt.cfg->timeout_ms, &err)) return true;
+    std::fprintf(stderr, "[deepseek4-cluster] FFN input not sent: %s\n", err.c_str());
+    return false;
+}
+
 bool ds4_cluster_broadcast_ffn_input(Ds4ClusterRuntime & rt,
                                      ggml_backend_t backend,
                                      std::vector<float> & normed_host,
@@ -972,7 +983,8 @@ bool ds4_cluster_broadcast_ffn_input(Ds4ClusterRuntime & rt,
                                      size_t n_normed,
                                      std::vector<int32_t> & selected,
                                      std::vector<float> & weights,
-                                     std::string * err) {
+                                     std::string * err,
+                                     bool aside) {
     const bool owner = rt.rank() == 0;
     const size_t n_routes = selected.size();
     if (n_normed == 0 || n_routes == 0 || weights.size() != n_routes ||
@@ -1016,6 +1028,12 @@ bool ds4_cluster_broadcast_ffn_input(Ds4ClusterRuntime & rt,
         if (owner) ggml_backend_tensor_set(rt.scratch_f32, normed_host.data(), 0, n_normed * sizeof(float));
     }
     cluster::DeviceStream stream = ggml_backend_cuda_get_stream(backend);
+    if (aside && owner) {
+        rt.ffn_input_sending = true;
+        return rt.comm->aside(stream, kFfnInputMark, [&](cluster::DeviceStream own) {
+            return rt.comm->broadcast_bytes(dev, n_normed * sizeof(float), 0, own, err);
+        });
+    }
     if (!rt.comm->broadcast_bytes(dev, n_normed * sizeof(float), 0, stream, err)) return false;
     return rt.comm->wait_stream(stream, rt.cfg ? rt.cfg->timeout_ms : 30000u, err);
 }
