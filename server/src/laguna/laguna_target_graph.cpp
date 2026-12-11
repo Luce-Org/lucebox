@@ -118,12 +118,12 @@ bool create_laguna_target_cache_partial(const LagunaTargetWeights & w,
         char nm[32];
         std::snprintf(nm, sizeof(nm), "k_l%d", il);
         ggml_tensor * k = out.kv_head_major
-            ? ggml_new_tensor_2d(out.base_ctx, k_type, w.head_dim * w.n_head_kv, rows)
+            ? ggml_new_tensor_2d(out.base_ctx, k_type, (int64_t) w.head_dim * w.n_head_kv, rows)
             : ggml_new_tensor_3d(out.base_ctx, k_type, w.head_dim, rows, w.n_head_kv);
         ggml_set_name(k, nm);
         std::snprintf(nm, sizeof(nm), "v_l%d", il);
         ggml_tensor * v = out.kv_head_major
-            ? ggml_new_tensor_2d(out.base_ctx, v_type, w.head_dim * w.n_head_kv, rows)
+            ? ggml_new_tensor_2d(out.base_ctx, v_type, (int64_t) w.head_dim * w.n_head_kv, rows)
             : ggml_new_tensor_3d(out.base_ctx, v_type, w.head_dim, rows, w.n_head_kv);
         ggml_set_name(v, nm);
         out.attn_k[il] = k;
@@ -184,12 +184,12 @@ bool laguna_snapshot_alloc(const LagunaTargetCache & cache,
         char nm[32];
         std::snprintf(nm, sizeof(nm), "snap_k_l%d", il);
         ggml_tensor * k = cache.kv_head_major
-            ? ggml_new_tensor_2d(out.ctx, cache.kv_k_type, head_dim * n_head_kv, snap_pos)
+            ? ggml_new_tensor_2d(out.ctx, cache.kv_k_type, (int64_t) head_dim * n_head_kv, snap_pos)
             : ggml_new_tensor_3d(out.ctx, cache.kv_k_type, head_dim, snap_pos, n_head_kv);
         ggml_set_name(k, nm);
         std::snprintf(nm, sizeof(nm), "snap_v_l%d", il);
         ggml_tensor * v = cache.kv_head_major
-            ? ggml_new_tensor_2d(out.ctx, cache.kv_v_type, head_dim * n_head_kv, snap_pos)
+            ? ggml_new_tensor_2d(out.ctx, cache.kv_v_type, (int64_t) head_dim * n_head_kv, snap_pos)
             : ggml_new_tensor_3d(out.ctx, cache.kv_v_type, head_dim, snap_pos, n_head_kv);
         ggml_set_name(v, nm);
         out.attn_k[il] = k;
@@ -796,7 +796,7 @@ static ggml_tensor * build_laguna_attn_block(
     // entries via the windowed view below. Per-layer-size optimization (SWA
     // ring buffer to halve KV memory) requires careful chunk sizing and is
     // deferred (see git history for an in-progress version).
-    const bool cache_head_major = cache_k && cache_k->ne[0] == head_dim * n_head_kv;
+    const bool cache_head_major = cache_k && cache_k->ne[0] == (int64_t) head_dim * n_head_kv;
     ggml_tensor * Kcur_rows = nullptr;
     ggml_tensor * Vcur_rows = nullptr;
     if (cache_head_major) {
@@ -834,10 +834,10 @@ static ggml_tensor * build_laguna_attn_block(
     } else {
         if (cache_head_major) {
             ggml_tensor * k_slot = ggml_view_2d(ctx, cache_k,
-                head_dim * n_head_kv, n_tokens,
+                (int64_t) head_dim * n_head_kv, n_tokens,
                 cache_k->nb[1], cache_k->nb[1] * (size_t)kv_start);
             ggml_tensor * v_slot = ggml_view_2d(ctx, cache_v,
-                head_dim * n_head_kv, n_tokens,
+                (int64_t) head_dim * n_head_kv, n_tokens,
                 cache_v->nb[1], cache_v->nb[1] * (size_t)kv_start);
             ggml_build_forward_expand(gf, ggml_cpy(ctx, Kcur_rows, k_slot));
             ggml_build_forward_expand(gf, ggml_cpy(ctx, Vcur_rows, v_slot));

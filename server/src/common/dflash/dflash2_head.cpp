@@ -149,7 +149,7 @@ bool dflash2_score_candidates(const DraftWeights & dw,
         if (!g.ctx) return false;
         g.gf = ggml_new_graph(g.ctx);
         g.inp_hidden = ggml_new_tensor_2d(g.ctx, GGML_TYPE_F32, hdim, n_cand);
-        g.inp_succ   = ggml_new_tensor_1d(g.ctx, GGML_TYPE_I32, n_cand * K);
+        g.inp_succ   = ggml_new_tensor_1d(g.ctx, GGML_TYPE_I32, (int64_t) n_cand * K);
         g.inp_pred   = ggml_new_tensor_1d(g.ctx, GGML_TYPE_I32, n_rows_pred);
         ggml_set_input(g.inp_hidden);
         ggml_set_input(g.inp_succ);

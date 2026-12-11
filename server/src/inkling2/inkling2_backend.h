@@ -108,6 +108,7 @@ public:
 
 private:
     GenerateResult run(const GenerateRequest & req, const DaemonIO & io, int restored);
+    void warm_up();
     size_t pflash_reserve(ggml_backend_t device, int ctx) const;
     bool load_all();
     void release_device_state();
@@ -131,6 +132,11 @@ private:
     std::array<Inkling2Snapshot, kMaxSlots> snapshots_;
     AdaptiveSpecWidth     spec_width_{kInkling2MaxVerify};
     bool                  spec_width_init_ = false;
+    bool                  spec_dual_mode_  = false;
+    int                   spec_last_range_ = -1;
+    std::array<std::array<bool, SpecWidthCostMemory::kRanges>, 2>   spec_range_measured_ = {};
+    std::array<std::array<double, SpecWidthCostMemory::kRanges>, 2> ar_step_ms_ = {};
+    std::array<std::array<bool, SpecWidthCostMemory::kRanges>, 2>   ar_measured_ = {};
     SpecWidthCostMemory   spec_costs_single_;
     SpecWidthCostMemory   spec_costs_dual_;
 };
