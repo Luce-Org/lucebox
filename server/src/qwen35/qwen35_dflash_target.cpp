@@ -439,8 +439,8 @@ Qwen35DFlashTarget::Qwen35DFlashTarget(
     : w_(w), cache_(cache), backend_(backend), sg_(sg),
       kq_stride_pad_(kq_stride_pad), fa_window_(fa_window),
       active_sg_(&sg) {
-    capture_ids_.assign(w.capture_layer_ids,
-                        w.capture_layer_ids + w.n_capture_layers);
+    capture_ids_.assign(w.capture_layer_ids.begin(),
+                        w.capture_layer_ids.begin() + w.n_capture_layers);
 }
 
 bool Qwen35DFlashTarget::verify_batch(
