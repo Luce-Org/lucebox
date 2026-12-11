@@ -101,7 +101,7 @@ public:
     // communicator's own: behind what `after` holds now, and holding up
     // nothing queued on `after` later. wait_aside waits for it, as wait_stream
     // does; its mark (below kAsideMarks) is free again after that.
-    static constexpr int kAsideMarks = 1;
+    static constexpr int kAsideMarks = 3;
     virtual bool aside(DeviceStream after, int mark, const std::function<bool(DeviceStream)> & work) {
         (void)mark;
         return work(after);

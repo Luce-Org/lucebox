@@ -1058,8 +1058,11 @@ bool deepseek4_prefill_layer_major(
 // The rows that fit in `free_b` (rows * row_bytes + headroom < free_b).
 size_t deepseek4_layer_major_residual_rows(size_t free_b, size_t row_bytes);
 // The rows `device` can hold now; 0 when none fit or the residual is not
-// requested on the device.
-int deepseek4_layer_major_device_rows(int device, const DeepSeek4Weights & w);
+// requested on the device. `reserve`: bytes to leave free besides.
+int deepseek4_layer_major_device_rows(int device, const DeepSeek4Weights & w, size_t reserve = 0);
+// What a dense owner's pipelined pass over `bands` would yet allocate there.
+size_t deepseek4_dense_pipeline_bytes(const DeepSeek4Cache & cache, const DeepSeek4Weights & w,
+                                      const std::vector<int> & bands);
 // How many leading `bands` of a layer-major pass to run now, given the rows
 // the device holds (`device_rows`, <= 0: no bound): all of them when they and
 // `tail_rows` (the replay rows that join the last band) fit; else the most

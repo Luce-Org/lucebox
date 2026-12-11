@@ -70,7 +70,8 @@ const char * placement_source_label(cluster::PlacementSource s) {
 // RCCL paths below; decode-sized partials stay far below it.
 constexpr size_t kPrefillPartialMinElems = 262144;
 
-// Enqueue the collective for n floats at dev_ptr on the backend stream.
+// Enqueue the collective for n floats at dev_ptr on the backend stream, or
+// `stream`.
 // force_wait: block the host until the reduction completed (host-resident
 // consumers need this); otherwise stay stream-ordered unless rt.trace.
 bool allreduce_device(Ds4ClusterRuntime & rt,
@@ -80,7 +81,8 @@ bool allreduce_device(Ds4ClusterRuntime & rt,
                       int layer,
                       bool force_wait,
                       DeepSeek4StepTelemetry * telemetry,
-                      std::string * err) {
+                      std::string * err,
+                      cluster::DeviceStream stream = nullptr) {
     if (!rt.cfg) {
         set_err(err, "cluster runtime has no config");
         return false;
@@ -98,7 +100,7 @@ bool allreduce_device(Ds4ClusterRuntime & rt,
     // ggml_backend_cuda_get_stream returns the stream ggml_backend_graph_compute
     // enqueues on (cuda_ctx->stream()), so the collective is ordered after the
     // producing kernels.
-    cluster::DeviceStream stream = ggml_backend_cuda_get_stream(backend);
+    if (!stream) stream = ggml_backend_cuda_get_stream(backend);
 
     const uint64_t bytes_f32 = (uint64_t) n * sizeof(float);
     const cluster::AllreduceDType dtype = rt.cfg->allreduce_dtype;
@@ -1037,6 +1039,19 @@ bool ds4_cluster_broadcast_ffn_input(Ds4ClusterRuntime & rt,
     }
     if (!rt.comm->broadcast_bytes(dev, n_normed * sizeof(float), 0, stream, err)) return false;
     return rt.comm->wait_stream(stream, rt.cfg ? rt.cfg->timeout_ms : 30000u, err);
+}
+
+bool ds4_cluster_sum_ahead(Ds4ClusterRuntime & rt, ggml_backend_t backend, ggml_tensor * part, int slot,
+                           std::string * err) {
+    const size_t n = (size_t) ggml_nelements(part);
+    // Not what the other rank's sum takes, or one that would move the scratch
+    // under the block before.
+    if (dense_fast_takes(rt, n, /*root=*/-1) || rt.scratch_elems < n) return false;
+    ggml_backend_tensor_memset(part, 0, 0, ggml_nbytes(part));
+    return rt.comm->aside(ggml_backend_cuda_get_stream(backend), kDs4ClusterSumMark + slot,
+                          [&](cluster::DeviceStream own) {
+        return allreduce_device(rt, backend, part->data, n, /*layer=*/-1, /*force_wait=*/false, nullptr, err, own);
+    });
 }
 
 bool ds4_cluster_copy_scratch(const Ds4ClusterRuntime & rt, ggml_tensor * dst) {

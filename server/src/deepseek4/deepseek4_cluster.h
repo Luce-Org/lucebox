@@ -272,6 +272,13 @@ bool ds4_cluster_broadcast_ffn_input(Ds4ClusterRuntime & rt,
                                      std::vector<float> & weights,
                                      std::string * err,
                                      bool aside = false);
+// Dense-owner split, pipelined prompt: starts a block's sum aside, behind its
+// FFN input and with zeros as this rank's part, so that `part` gets the other
+// rank's: there after rt.comm->wait_aside(kDs4ClusterSumMark + slot), for slot 0
+// or 1. The scratch must hold the pass's largest block already.
+constexpr int kDs4ClusterSumMark = 1;
+bool ds4_cluster_sum_ahead(Ds4ClusterRuntime & rt, ggml_backend_t backend, ggml_tensor * part, int slot,
+                           std::string * err);
 // Copies the first floats of rt.scratch_f32, where an all-reduce with
 // read_back false left its sum, into `dst` on the same device.
 bool ds4_cluster_copy_scratch(const Ds4ClusterRuntime & rt, ggml_tensor * dst);

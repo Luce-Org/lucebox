@@ -5350,8 +5350,11 @@ int DeepSeek4Backend::do_prefill(const std::vector<int32_t> & tokens,
             if (layer_major && bands.size() > 2 && (!cluster_ranks || dense_split)) {
                 const int tail_if_last = replay && i + span == replay_from &&
                     n_total - replay_from >= DS4_MIN_LAYER_MAJOR_PREFILL_TOKENS ? n_total - replay_from : 0;
-                int run = deepseek4_layer_major_pass_bands(
-                    bands, tail_if_last, deepseek4_layer_major_device_rows(cfg_.device.gpu, w_));
+                // Beside a dense owner's pipeline, if two bands fit so.
+                int rows = deepseek4_layer_major_device_rows(
+                    cfg_.device.gpu, w_, deepseek4_dense_pipeline_bytes(cache_, w_, bands));
+                if (rows < bands[0] + bands[1]) rows = deepseek4_layer_major_device_rows(cfg_.device.gpu, w_);
+                int run = deepseek4_layer_major_pass_bands(bands, tail_if_last, rows);
                 if (dense_split) {
                     std::vector<int32_t> runs;
                     std::string err;
