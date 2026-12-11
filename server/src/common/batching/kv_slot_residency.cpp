@@ -1,4 +1,5 @@
 #include "common/batching/kv_slot_residency.h"
+#include "common/kvflash_paged_transfer_cuda.h"
 
 #include <algorithm>
 #include <cstdio>

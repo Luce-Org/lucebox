@@ -1,6 +1,7 @@
 #include "CppUnitTestFramework.hpp"
 #include "kvflash_fused_mass_ref.h"
 #include "common/batching/kv_slot_residency.h"
+#include "common/kvflash_paged_transfer_cuda.h"
 #include "common/batching/batch_slot_manager.h"
 #include "common/kvflash_pager.h"
 #include "common/kvflash_think_rewind.h"
