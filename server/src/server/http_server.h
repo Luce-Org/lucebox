@@ -219,6 +219,17 @@ struct ServerConfig {
     // (--reasoning-effort-<tier>) override individual tiers.
     EffortTiers effort_tiers;
 
+    // Server-level default reasoning effort (--reasoning-effort <tier>):
+    // "none", "low", "medium", "high", "x-high", or "max". Empty leaves
+    // reasoning at the model/request default. Never overrides a request that
+    // specifies its own reasoning or thinking control.
+    std::string default_reasoning_effort;
+
+    static bool is_valid_reasoning_effort(const std::string & value) {
+        return value == "none" || value == "low" || value == "medium" ||
+               value == "high" || value == "x-high" || value == "max";
+    }
+
     // Sampler defaults from the model card (spec §3.3). Used to fill
     // values the request body did not specify. has_* fields distinguish
     // "card supplied a value" from "C++ default". HttpServer reads these
@@ -255,6 +266,7 @@ struct ServerConfig {
     std::string arch;                  // detected model arch (qwen35/36, laguna, gemma4, ...)
     std::string model_path;            // bargs.model_path
     std::string draft_path;            // bargs.draft_path (empty if no draft)
+    std::string ple_path;              // bargs.ple_path (empty if embedded in model shards)
     std::string tokenizer_id;          // tokenizer name from GGUF metadata (best-effort)
     std::string kv_cache_k;            // effective KV K type ("q4_0", "tq3_0", "f16", ...)
     std::string kv_cache_v;            // effective KV V type
@@ -338,6 +350,9 @@ struct ServerConfig {
     // Chat codec (chat_codec.h) rendering the model's official template to
     // tokens, e.g. "qwen3.8". Empty: chat_template_src, the built-in renderer, or the arch's codec when it has no built-in renderer.
     std::string chat_codec;
+    // Model card's declared chat codec (retained even when --chat-template-file
+    // overrides rendering, so request rules like reasoning_effort follow the model).
+    std::string card_chat_codec;
 
     // Expert frequency tracking (--freq): print frequency analysis at shutdown.
     bool        freq_tracking = false;
@@ -571,7 +586,7 @@ std::vector<PFlashTokenSpan> pflash_complement_token_spans(
 // ─── Parsed request ─────────────────────────────────────────────────────
 
 struct ParsedRequest {
-    ApiFormat                  format;
+    ApiFormat                  format = ApiFormat::OPENAI_CHAT;
     std::vector<int32_t>      prompt_tokens;  // tokenized prompt
     ImagePromptHandle         images;
     std::string               rendered_prompt;
@@ -602,6 +617,9 @@ struct ParsedRequest {
     // (tool_checks::with_note). The client never sends that conversation
     // back, so the pass keeps no checkpoint and no generated turn of it.
     bool                      tool_checks_note = false;
+    // Overflow context pruning (context_prune.h) rewrote prompt_tokens relative
+    // to req.messages; agent-turn replay must not re-render raw req.messages.
+    bool                      context_pruned = false;
     // A tool-checks pass waits in its request's place among the waiting,
     // held from the --queue-limit gate (EngineLoad). Null otherwise.
     EngineLoad::Place *       tool_checks_place = nullptr;
@@ -629,6 +647,8 @@ struct ParsedRequest {
     // overrides. Bare chat-template toggles remain renderer-only. When true,
     // the response includes a `finish_details` block.
     bool                      thinking_opt_in = false;
+    // True when apply_request_reasoning applied config.default_reasoning_effort.
+    bool                      default_reasoning_applied = false;
     // Per-request thinking-budget envelope (spec §4). Populated from
     // `thinking.budget_tokens` and `thinking.reply_budget`, or selected
     // from server-configured effort tiers when `reasoning.effort` is set.
@@ -737,6 +757,14 @@ int resolve_max_output_tokens(const json & body, int default_max_tokens);
 void apply_request_reasoning(const json & body,
                              const ServerConfig & config,
                              ParsedRequest & req);
+
+namespace http_detail {
+// Forwarded OpenAI chat payload for uncompressed PFlash proxy passthrough.
+json pflash_passthrough_body(const ServerConfig & config,
+                             const ParsedRequest & req,
+                             const std::string & upstream_model,
+                             int effective_max_output);
+}  // namespace http_detail
 
 // Sticky tools-boundary pinning is part of PPP and must follow its master
 // toggle. Kept as a small policy helper so the disabled path is testable.

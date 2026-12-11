@@ -3611,7 +3611,7 @@ static ggml_tensor * build_mla_attention_lane_core(
     } else {
         // Flatten q to [head_dim, n_head*n_tokens] for batched matmul.
         ggml_tensor * q_flat = ggml_reshape_2d(ctx, q, head_dim,
-                                               n_head * n_tokens);
+                                               (int64_t) n_head * n_tokens);
         ggml_tensor * scores = ggml_mul_mat(ctx, kv_attn, q_flat);
         const bool explicit_f16_f32_kv_short = fused_explicit_f16_kv &&
             n_attn <= DS4_FUSED_VERIFY_F16_F32_KV_MAX_ATTN;
@@ -3658,7 +3658,7 @@ static ggml_tensor * build_mla_attention_lane_core(
                 ggml_tensor * s3 = ggml_reshape_3d(ctx, scores,
                                                    n_attn, n_head, n_tokens);
                 scores = ggml_reshape_2d(ctx, ggml_add(ctx, s3, m3),
-                                         n_attn, n_head * n_tokens);
+                                         n_attn, (int64_t) n_head * n_tokens);
             } else {
                 scores = ggml_add(ctx, scores, score_mask);
             }
@@ -3668,7 +3668,7 @@ static ggml_tensor * build_mla_attention_lane_core(
                                                         1, n_head);
             if (n_tokens > 1) {
                 ggml_tensor * sink_shape = ggml_new_tensor_2d(
-                    ctx, GGML_TYPE_F32, 1, n_head * n_tokens);
+                    ctx, GGML_TYPE_F32, 1, (int64_t) n_head * n_tokens);
                 sink_scores = ggml_repeat(ctx, sink_scores, sink_shape);
             }
             ggml_tensor * scores_with_sink = ggml_concat(ctx, scores,
@@ -3676,7 +3676,7 @@ static ggml_tensor * build_mla_attention_lane_core(
             ggml_tensor * probs_with_sink = ggml_soft_max(ctx,
                                                            scores_with_sink);
             probs = ggml_view_2d(ctx, probs_with_sink, n_attn,
-                                 n_head * n_tokens, probs_with_sink->nb[1], 0);
+                                 (int64_t) n_head * n_tokens, probs_with_sink->nb[1], 0);
         } else {
             probs = ggml_soft_max(ctx, scores);
         }
@@ -3710,7 +3710,7 @@ static ggml_tensor * build_mla_attention_lane_core(
     }
 
     // Flatten to [head_dim*n_head, n_tokens] for output projection
-    ggml_tensor * attn_out = ggml_reshape_2d(ctx, context, head_dim * n_head, n_tokens);
+    ggml_tensor * attn_out = ggml_reshape_2d(ctx, context, (int64_t) head_dim * n_head, n_tokens);
 
     if (out_attn_context) {
         *out_attn_context = attn_out;
@@ -4555,7 +4555,7 @@ static bool build_cached_decode_hc_pre_graph(
     ggml_tensor * post_mix = ggml_reshape_2d(out.sg.ctx,
         ggml_view_1d(out.sg.ctx, mix, w.n_hc, (size_t) w.n_hc * mix->nb[0]), w.n_hc, 1);
     ggml_tensor * comb_mix = ggml_reshape_2d(out.sg.ctx,
-        ggml_view_1d(out.sg.ctx, mix, w.n_hc * w.n_hc, (size_t) (2 * w.n_hc) * mix->nb[0]),
+        ggml_view_1d(out.sg.ctx, mix, (int64_t) w.n_hc * w.n_hc, (size_t) (2 * w.n_hc) * mix->nb[0]),
         w.n_hc, w.n_hc);
 
     ggml_tensor * pre_base = ggml_reshape_2d(out.sg.ctx,
@@ -4563,7 +4563,7 @@ static bool build_cached_decode_hc_pre_graph(
     ggml_tensor * post_base = ggml_reshape_2d(out.sg.ctx,
         ggml_view_1d(out.sg.ctx, hc_base, w.n_hc, (size_t) w.n_hc * hc_base->nb[0]), w.n_hc, 1);
     ggml_tensor * comb_base = ggml_reshape_2d(out.sg.ctx,
-        ggml_view_1d(out.sg.ctx, hc_base, w.n_hc * w.n_hc, (size_t) (2 * w.n_hc) * hc_base->nb[0]),
+        ggml_view_1d(out.sg.ctx, hc_base, (int64_t) w.n_hc * w.n_hc, (size_t) (2 * w.n_hc) * hc_base->nb[0]),
         w.n_hc, w.n_hc);
 
     ggml_tensor * pre = ggml_sigmoid(out.sg.ctx,
@@ -13386,7 +13386,7 @@ static ggml_tensor * build_dspark_attention(
 
     // ── Scores + sink softmax (full visibility, no causal mask) ─────
     if (!context) {
-        ggml_tensor * q_flat = ggml_reshape_2d(ctx, q, head_dim, n_head * block);
+        ggml_tensor * q_flat = ggml_reshape_2d(ctx, q, head_dim, (int64_t) n_head * block);
         ggml_tensor * scores = ggml_mul_mat(ctx, kv_attn, q_flat);    // [n_attn, n_head*block]
         scores = ggml_scale(ctx, scores, 1.0f / sqrtf((float) head_dim));
         if (attn_mask) {
@@ -13398,11 +13398,11 @@ static ggml_tensor * build_dspark_attention(
         ggml_tensor * probs = nullptr;
         if (sinks) {
             ggml_tensor * sink = ggml_reshape_2d(ctx, sinks, 1, n_head);
-            ggml_tensor * sink_shape = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 1, n_head * block);
+            ggml_tensor * sink_shape = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 1, (int64_t) n_head * block);
             sink = ggml_repeat(ctx, sink, sink_shape);
             ggml_tensor * sws = ggml_concat(ctx, scores, sink, 0);    // [n_attn+1, n_head*block]
             ggml_tensor * pws = ggml_soft_max(ctx, sws);
-            probs = ggml_view_2d(ctx, pws, n_attn, n_head * block, pws->nb[1], 0);
+            probs = ggml_view_2d(ctx, pws, n_attn, (int64_t) n_head * block, pws->nb[1], 0);
         } else {
             probs = ggml_soft_max(ctx, scores);
         }
@@ -13415,7 +13415,7 @@ static ggml_tensor * build_dspark_attention(
     context = build_tail_rope_3d(ctx, context, neg_block, n_rot, head_dim, n_head, block,
                                  rope_freq, rope_scale, rope_ext, rope_attn,
                                  w.rope_yarn_beta_fast, w.rope_yarn_beta_slow, rope_orig);
-    ggml_tensor * attn_out = ggml_reshape_2d(ctx, context, head_dim * n_head, block);
+    ggml_tensor * attn_out = ggml_reshape_2d(ctx, context, (int64_t) head_dim * n_head, block);
     const int heads_per_group = n_head_all / n_out_group;
     const int group_dim = head_dim * heads_per_group;
     const int n_groups = head_split ? n_head / heads_per_group : n_out_group;
@@ -13430,7 +13430,7 @@ static ggml_tensor * build_dspark_attention(
     }
     ggml_tensor * attn_low = ggml_mul_mat(ctx, out_a_3d, attn_out);      // [n_lora_o, block, n_groups]
     attn_low = ggml_cont(ctx, ggml_permute(ctx, attn_low, 0, 2, 1, 3));  // [n_lora_o, n_groups, block]
-    attn_low = ggml_reshape_2d(ctx, attn_low, n_lora_o * n_groups, block);
+    attn_low = ggml_reshape_2d(ctx, attn_low, (int64_t) n_lora_o * n_groups, block);
     ggml_tensor * out_b_w = head_split
         ? ggml_view_2d(ctx, L.attn_output_b, (int64_t) n_lora_o * n_groups,
                        L.attn_output_b->ne[1], L.attn_output_b->nb[1],

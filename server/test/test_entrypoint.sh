@@ -110,6 +110,37 @@ out="$(run_entrypoint LUCE_PFLASH=on LUCE_PREFILL_DRAFTER="$TARGET" \
 has_pair "$out" --prefill-keep-ratio 0.2 || fail "LUCE_PREFILL_KEEP not forwarded"
 has_pair "$out" --prefill-threshold 8192 || fail "LUCE_PREFILL_THRESHOLD not forwarded"
 
+# ── operator PFlash flags replace settings before validation ───────────────
+out="$(run_entrypoint LUCE_PFLASH=on -- --prefill-drafter "$TARGET")" ||
+    fail "LUCE_PFLASH=on rejected the command-line prefill drafter"
+has_pair "$out" --prefill-drafter "$TARGET" || fail "command-line prefill drafter not forwarded"
+out="$(run_entrypoint LUCE_PFLASH=on LUCE_PREFILL_DRAFTER=/missing.gguf -- --pflash off)" ||
+    fail "--pflash off did not override LUCE_PFLASH=on and ignore its missing drafter"
+has_pair "$out" --pflash off || fail "operator --pflash off not forwarded"
+has_flag "$out" --prefill-drafter && fail "a disabled environment prefill drafter reaches luce_server"
+out="$(run_entrypoint LUCE_PFLASH=off LUCE_PREFILL_DRAFTER="$TARGET" -- --pflash=on)"
+has_flag "$out" --pflash=on || fail "operator --pflash=on not forwarded"
+has_pair "$out" --prefill-drafter "$TARGET" || fail "operator --pflash=on lost the environment drafter"
+out="$(run_entrypoint LUCE_PFLASH=on LUCE_PREFILL_DRAFTER=/missing.gguf \
+    -- --prefill-drafter "$TARGET")" || fail "operator prefill drafter did not replace the environment path"
+has_pair "$out" --prefill-drafter "$TARGET" || fail "operator prefill drafter path not forwarded"
+[ "$(grep -Fxc 'SERVER_ARG=--prefill-drafter' <<<"$out")" = 1 ] ||
+    fail "an overridden environment prefill drafter still reaches luce_server"
+out="$(run_entrypoint LUCE_PFLASH=on LUCE_ARGS="--pflash on" -- --pflash=off)" ||
+    fail "the last operator PFlash mode did not win"
+has_flag "$out" --pflash=off || fail "the last operator PFlash mode was dropped"
+out="$(run_entrypoint LUCE_PFLASH=on LUCE_PREFILL_DRAFTER="$TARGET" -- --model /models/second.gguf --pflash=off)"
+primary_args="$(sed '/^SERVER_ARG=--model$/,$d' <<<"$out")"
+secondary_args="$(sed -n '/^SERVER_ARG=--model$/,$p' <<<"$out")"
+has_pair "$primary_args" --pflash on || fail "the first model lost its PFlash mode"
+has_pair "$primary_args" --prefill-drafter "$TARGET" || fail "the first model lost its prefill drafter"
+has_flag "$primary_args" --pflash=off && fail "the second model's PFlash mode leaked into the first"
+has_pair "$secondary_args" --model /models/second.gguf || fail "the second model was dropped"
+has_flag "$secondary_args" --pflash=off || fail "the second model lost its PFlash mode"
+has_flag "$secondary_args" --prefill-drafter && fail "the first model's drafter leaked into the second"
+out="$(run_entrypoint LUCE_PFLASH=on LUCE_DRAFT="$TARGET" LUCE_LAZY=1 -- --prefill-drafter "$TARGET")"
+has_flag "$out" --lazy-draft || fail "LUCE_LAZY ignored a command-line prefill drafter"
+
 # ── an explicit LUCE_PFLASH=off holds with a drafter given as an operator flag ──
 out="$(run_entrypoint LUCE_PFLASH=off -- --prefill-drafter "$TARGET")"
 has_pair "$out" --pflash off || fail "LUCE_PFLASH=off not forwarded"

@@ -308,7 +308,8 @@ static void unary_gated_cuda(const T * x, const T * g, T * dst, const int64_t k,
 }
 
 template <float (*op)(float)>
-void ggml_cuda_op_unary_gated(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
+void ggml_cuda_op_unary_gated(ggml_backend_cuda_context & ctx, ggml_tensor * dst,
+                              void * q8_out = nullptr, int ncols_q8 = 0) {
     const ggml_tensor * src0 = dst->src[0];
     const ggml_tensor * src1 = dst->src[1];
     void * src0_d = src0->data;
@@ -339,6 +340,7 @@ void ggml_cuda_op_unary_gated(ggml_backend_cuda_context & ctx, ggml_tensor * dst
     const int32_t swapped = ((const int32_t *) dst->op_params)[1];
 
     if (src0->type == GGML_TYPE_F16) {
+        GGML_ASSERT(q8_out == nullptr);
         half * src0_p = (half *) src0_d;
         half * src1_p = (half *) src1_d;
 
@@ -357,7 +359,18 @@ void ggml_cuda_op_unary_gated(ggml_backend_cuda_context & ctx, ggml_tensor * dst
             src1_p += swapped ? 0 : nc;
         }
 
-        unary_gated_cuda<op>(src0_p, src1_p, (float *)dst_d, ggml_nelements(dst), nc, src0_o / sizeof(float), src1_o / sizeof(float), stream);
+        if (q8_out != nullptr) {
+            GGML_ASSERT(nc % QK8_1 == 0 && ncols_q8 % QK8_1 == 0 && ncols_q8 >= nc && dst->ne[0] == nc);
+            const int64_t k = ggml_nelements(dst);
+            const int64_t total = k + ggml_nrows(dst) * (ncols_q8 - nc);
+            const int64_t num_blocks = (total + CUDA_GLU_BLOCK_SIZE - 1) / CUDA_GLU_BLOCK_SIZE;
+            unary_gated_q8_kernel<op><<<num_blocks, CUDA_GLU_BLOCK_SIZE, 0, stream>>>(
+                src0_p, src1_p, (float *) dst_d, k, nc,
+                src0_o / sizeof(float), src1_o / sizeof(float),
+                (block_q8_1 *) q8_out, ncols_q8);
+        } else {
+            unary_gated_cuda<op>(src0_p, src1_p, (float *)dst_d, ggml_nelements(dst), nc, src0_o / sizeof(float), src1_o / sizeof(float), stream);
+        }
     }
 }
 
@@ -369,8 +382,8 @@ void ggml_cuda_op_geglu(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
     ggml_cuda_op_unary_gated<op_gelu>(ctx, dst);
 }
 
-void ggml_cuda_op_swiglu(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
-    ggml_cuda_op_unary_gated<op_silu>(ctx, dst);
+void ggml_cuda_op_swiglu(ggml_backend_cuda_context & ctx, ggml_tensor * dst, void * q8_out, int ncols_q8) {
+    ggml_cuda_op_unary_gated<op_silu>(ctx, dst, q8_out, ncols_q8);
 }
 
 // swiglu_ds4
