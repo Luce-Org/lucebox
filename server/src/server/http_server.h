@@ -126,6 +126,7 @@ struct ServerConfig {
     // slot is taken; past it a request is refused with 503 before it is
     // tokenized. Negative: no limit.
     int         queue_limit = -1;
+    int         client_stall_s = 30;     // drop a client that reads nothing for this long
     int         max_ctx     = 0;        // 0 = use backend's DevicePlacement default (8192)
     bool        enable_cors = true;
     std::string model_name  = "luce";

@@ -1911,6 +1911,10 @@ static int load_model(ModelOptions & model, LoadedModel & loaded, bool multi_mod
         sconfig.prefill_cache_cap = 0;
         sconfig.disk_cache_dir.clear();
         sconfig.disk_cache_policy.mode = DiskPrefixCacheMode::Off;
+        // The other ranks wait while rank 0 sends to its client: it drops one
+        // that stops reading before they give up on rank 0 (the fast reduce's
+        // watchdog at 15 s, a worker's wait for the next decision at 30 s).
+        sconfig.client_stall_s = 10;
         const int n_env = luce::cluster::export_rccl_environment(cluster_cfg);
         std::fprintf(stderr,
             "cluster: rank %d/%d head=%s:%d iface=%s hca=%s placement=%s "
