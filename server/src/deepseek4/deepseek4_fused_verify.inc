@@ -1689,7 +1689,7 @@ static bool ds4_build_fused_verify_graph(
                 ggml_reshape_1d(ctx, ggml_cast(ctx, selected, GGML_TYPE_F32), n_routes),
                 ggml_reshape_1d(ctx, router_weights, n_routes), 0);
             ggml_tensor * row = ds4_cluster_broadcast_exact_node(ctx, ggml_concat(ctx,
-                ggml_reshape_1d(ctx, ffn_normed, ggml_nelements(ffn_normed)), routes, 0), *cluster_rt);
+                ggml_reshape_1d(ctx, ffn_normed, ggml_nelements(ffn_normed)), routes, 0), *cluster_rt, /*inplace=*/true);
             if (!row) return false;
             cluster_nodes.push_back(row);
             ffn_normed = ggml_view_2d(ctx, row, n_embd, lane_q, sizeof(float) * (size_t) n_embd, 0);

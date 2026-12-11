@@ -240,10 +240,12 @@ bool ds4_cluster_allreduce_layer_host(Ds4ClusterRuntime & rt,
 ggml_tensor * ds4_cluster_broadcast_node(ggml_context * ctx,
                                          ggml_tensor * value,
                                          Ds4ClusterRuntime & rt);
-// The same broadcast, exact on a bf16 fast-reduce wire (f32 payload).
+// The same broadcast, exact on a bf16 fast-reduce wire (f32 payload); `inplace`
+// when nothing else reads `value`.
 ggml_tensor * ds4_cluster_broadcast_exact_node(ggml_context * ctx,
                                                ggml_tensor * value,
-                                               Ds4ClusterRuntime & rt);
+                                               Ds4ClusterRuntime & rt,
+                                               bool inplace = false);
 bool ds4_cluster_broadcast_host(Ds4ClusterRuntime & rt,
                                 ggml_backend_t backend,
                                 float * data,

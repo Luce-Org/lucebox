@@ -214,7 +214,7 @@ bool dense_fast_exchange(Ds4ClusterRuntime & rt,
     if (!dense_fast_takes(rt, n, root)) return true;
     cluster::DeviceStream stream = ggml_backend_cuda_get_stream(backend);
     const bool sent = root >= 0
-        ? rt.fast->submit_from_root((float *) dev_ptr, n, stream, root, /*exact=*/true)
+        ? rt.fast->submit_from_root((float *) dev_ptr, n, stream, root, /*exact=*/true, /*send_only=*/true)
         : rt.fast->submit((float *) dev_ptr, n, stream, /*exact=*/true);
     if (!sent) {
         // A payload that fits was refused after the fast reduce may have
@@ -720,8 +720,19 @@ static void ds4_cluster_allreduce_graph_callback(void * user, void * data,
         rt->telemetry.allreduce_bytes += (uint64_t) n * 2u;
         return;
     }
-    if (rt->fast && rt->fast->ok() &&
-        rt->fast->submit((float *) data, n, stream, /*exact=*/ds4_cluster_dense_mode(*rt))) {
+    if (ds4_cluster_dense_mode(*rt)) {
+        // The other rank's rule (expert_only_fast_exchange). A submit that
+        // fails has taken its number: an error, not RCCL.
+        if (dense_fast_takes(*rt, n, /*root=*/-1)) {
+            if (!rt->fast->submit((float *) data, n, stream, /*exact=*/true)) {
+                if (rt->node_error.empty()) rt->node_error = "in-graph fast reduce failed";
+                return;
+            }
+            rt->telemetry.allreduce_calls += 1;
+            rt->telemetry.allreduce_bytes += (uint64_t) n * sizeof(float);
+            return;
+        }
+    } else if (rt->fast && rt->fast->ok() && rt->fast->submit((float *) data, n, stream, /*exact=*/false)) {
         rt->telemetry.allreduce_calls += 1;
         rt->telemetry.allreduce_bytes += (uint64_t) n * sizeof(float);
         return;
@@ -861,8 +872,20 @@ void broadcast_in_graph(void * user, void * data, size_t n, void * stream, bool 
     if (!exact && rt->before_broadcast && !rt->before_broadcast(data, n, stream)) {
         if (rt->node_error.empty()) rt->node_error = "upload before the in-graph broadcast failed";
     }
-    if (rt->fast && rt->fast->ok() &&
-        rt->fast->submit_from_root((float *) data, n, stream, /*root=*/0, exact)) {
+    if (ds4_cluster_dense_mode(*rt)) {
+        // Dense-owner split: the other rank's rule, and a failed submit is an
+        // error (see the sum above). Rank 1 sends its part of the layer's sum,
+        // which rank 0 waits for, only after this row. So neither runs a ring
+        // ahead.
+        if (dense_fast_takes(*rt, n, /*root=*/0)) {
+            if (!rt->fast->submit_from_root((float *) data, n, stream, /*root=*/0, exact, /*send_only=*/true) &&
+                rt->node_error.empty()) {
+                rt->node_error = "in-graph fast broadcast failed";
+            }
+            return;
+        }
+    } else if (rt->fast && rt->fast->ok() &&
+               rt->fast->submit_from_root((float *) data, n, stream, /*root=*/0, exact)) {
         return;
     }
     std::string err;
@@ -883,9 +906,9 @@ void broadcast_exact_graph_callback(void * user, void * data, size_t n, void * s
 }
 
 // The in-graph collective node runs its callback in place on a copy of
-// `value`.
+// `value`, or with `inplace` on `value` itself.
 ggml_tensor * broadcast_node(ggml_context * ctx, ggml_tensor * value, Ds4ClusterRuntime & rt,
-                             ggml_cluster_allreduce_fn callback) {
+                             ggml_cluster_allreduce_fn callback, bool inplace = false) {
     if (!ctx || !value) return nullptr;
     if (rt.size() <= 1) return value;
     if (value->type != GGML_TYPE_F32) {
@@ -893,15 +916,17 @@ ggml_tensor * broadcast_node(ggml_context * ctx, ggml_tensor * value, Ds4Cluster
         return nullptr;
     }
     if (!ggml_is_contiguous(value)) value = ggml_cont(ctx, value);
-    return ggml_cluster_allreduce(ctx, value, callback, &rt);
+    return inplace ? ggml_cluster_allreduce_inplace(ctx, value, callback, &rt)
+                   : ggml_cluster_allreduce(ctx, value, callback, &rt);
 }
 
 }  // namespace
 
 ggml_tensor * ds4_cluster_broadcast_exact_node(ggml_context * ctx,
                                                ggml_tensor * value,
-                                               Ds4ClusterRuntime & rt) {
-    return broadcast_node(ctx, value, rt, &broadcast_exact_graph_callback);
+                                               Ds4ClusterRuntime & rt,
+                                               bool inplace) {
+    return broadcast_node(ctx, value, rt, &broadcast_exact_graph_callback, inplace);
 }
 
 ggml_tensor * ds4_cluster_broadcast_node(ggml_context * ctx,

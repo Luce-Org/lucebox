@@ -671,7 +671,7 @@ bool FastReduce::init(const Config & cfg, std::string * err) {
     return true;
 }
 
-bool FastReduce::submit(float * data, size_t n, void * stream, bool exact) {
+bool FastReduce::submit(float * data, size_t n, void * stream, bool exact, bool send_only) {
     auto & s = *p_;
     if (s.failed.load(std::memory_order_relaxed)) return true;   // stalled: drain, then exit
     if (!s.up || n == 0 || n > (size_t) s.cfg.max_elems) return false;
@@ -705,6 +705,7 @@ bool FastReduce::submit(float * data, size_t n, void * stream, bool exact) {
     if (!ctr) return false;
     fast_reduce_launch_pack(data, own_row, (int) n, wire_bf16,
                             s.flag_dev + s.pub_off(slot), (uint32_t) seq, ctr, stm);
+    if (send_only) return true;
     if (hipStreamWaitValue32(stm, s.flag_dev + s.visible_off(slot, peer), (uint32_t) seq,
                              hipStreamWaitValueEq, 0xffffffffu) != hipSuccess) return false;
     fast_reduce_launch_add(data, peer_row, (int) n, wire_bf16, stm);
@@ -776,14 +777,14 @@ bool FastReduce::hyb_import(float * data, size_t n, void * stream, uint64_t k) {
     return hipMemcpyAsync(data, s.hyb_part(1, slot), n * sizeof(float), hipMemcpyHostToDevice, stm) == hipSuccess;
 }
 
-bool FastReduce::submit_from_root(float * data, size_t n, void * stream, int root, bool exact) {
+bool FastReduce::submit_from_root(float * data, size_t n, void * stream, int root, bool exact, bool send_only) {
     auto & s = *p_;
     if (!s.up || n == 0 || n > (size_t) s.cfg.max_elems) return false;
     if (s.cfg.rank != root &&
         hipMemsetAsync(data, 0, n * sizeof(float), (hipStream_t) stream) != hipSuccess) {
         return false;
     }
-    return submit(data, n, stream, exact);
+    return submit(data, n, stream, exact, send_only && s.cfg.rank == root);
 }
 
 bool FastReduce::exchange_host(const float * own, float * peer, size_t n, const std::function<bool()> & give_up) {
@@ -857,8 +858,8 @@ bool FastReduce::init(const Config &, std::string * err) {
 void FastReduce::shutdown() {}
 bool FastReduce::ok() const { return false; }
 bool FastReduce::failed() const { return false; }
-bool FastReduce::submit(float *, size_t, void *, bool) { return false; }
-bool FastReduce::submit_from_root(float *, size_t, void *, int, bool) { return false; }
+bool FastReduce::submit(float *, size_t, void *, bool, bool) { return false; }
+bool FastReduce::submit_from_root(float *, size_t, void *, int, bool, bool) { return false; }
 bool FastReduce::exchange_host(const float *, float *, size_t, const std::function<bool()> &) { return false; }
 bool FastReduce::hyb_available() const { return false; }
 bool FastReduce::hyb_export(const float *, size_t, void *, uint64_t) { return false; }
