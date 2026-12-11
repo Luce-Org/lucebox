@@ -1573,9 +1573,12 @@ json build_props_body(const ServerConfig & config,
         // the daemon is alive by construction.
         {"daemon", {{"alive", true}}},
         {"kvflash", {
-            {"enabled",     config.kvflash_enabled},
-            {"pool_tokens", config.kvflash_pool_tokens},
-            {"mode",        config.kvflash_recall_mode},
+            {"enabled",         config.kvflash_enabled},
+            {"pool_tokens",     config.kvflash_pool_tokens},
+            {"per_slot_tokens", config.kvflash_per_slot_tokens},
+            {"mode",            config.kvflash_recall_mode},
+            {"think_rewind",    config.kvflash_think_rewind},
+            {"scorer_gpu",      config.kvflash_scorer_gpu},
         }},
         {"api", {{"endpoints", kApiEndpoints}}},
         // Capability flags surfaced for clients that don't want to crack
@@ -3602,8 +3605,7 @@ bool HttpServer::validate_request_context(
     req.routed = routed;
     const int prompt_tokens = (int) req.prompt_tokens.size();
     const bool pflash_will_run =
-        !req.images && !req.context_pruned && config_.pflash &&
-        drafter_tokenizer_ != nullptr &&
+        !req.images && !req.context_pruned && http_pflash_active() &&
         prompt_tokens >= config_.pflash_threshold;
     if (trims_reply(routed, req.max_output_from_client, pflash_will_run)) {
         const int fitted =
@@ -6129,7 +6131,8 @@ std::string HttpServer::apply_unified_view(
             call.residency_action = resolve_draft_residency_action(
                 config_.draft_residency,
                 DraftResidencyContext{DraftResidencyUse::PFlashCompress, config_.lazy_draft,
-                                      !config_.draft_path.empty()});
+                                      !config_.draft_path.empty(),
+                                      config_.pflash_drafter_off_target});
             const auto started = std::chrono::steady_clock::now();
             result = backend_.compress(call);
             compress_ms = std::chrono::duration<double, std::milli>(
@@ -6942,9 +6945,7 @@ HttpServer::PreparedPrompt HttpServer::prepare_prompt(
         return prepared;
     }
 
-    if (config_.pflash &&
-        drafter_tokenizer_ != nullptr &&
-        !req.context_pruned) {
+    if (http_pflash_active() && !req.context_pruned) {
         const int prompt_tokens = (int) req.prompt_tokens.size();
         const bool should_compress =
             prompt_tokens >= config_.pflash_threshold;

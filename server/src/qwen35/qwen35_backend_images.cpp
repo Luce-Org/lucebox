@@ -34,6 +34,7 @@ bool Qwen35Backend::load_vision() {
     // once. A reload after unpark must bring back the same projector.
     if (!image_input_) {
         vision_config_ = tower->config();
+        image_pad_id_ = w_.image_pad_id;
         image_input_ = true;
     } else if (!tower->config().same_geometry(vision_config_)) {
         std::fprintf(stderr, "[vision] the projector file changed while the model was parked\n");
@@ -57,7 +58,7 @@ ImagePrepareStatus Qwen35Backend::prepare_images(std::vector<int32_t> & tokens, 
     if (images.empty()) {
         // A pad typed into a text prompt would be embedded as an ordinary
         // token, with no image behind it.
-        if (image_input_ && std::find(tokens.begin(), tokens.end(), w_.image_pad_id) != tokens.end()) {
+        if (image_input_ && std::find(tokens.begin(), tokens.end(), image_pad_id_) != tokens.end()) {
             error = "image marker in a prompt without images";
             return ImagePrepareStatus::invalid;
         }
@@ -80,7 +81,7 @@ ImagePrepareStatus Qwen35Backend::prepare_images(std::vector<int32_t> & tokens, 
             prompt->pixels.push_back(std::move(pixels));
         }
         const uint64_t limit = context_capacity > output_reserve ? context_capacity - output_reserve : 0;
-        if (!qwen35_expand_image_tokens(tokens, w_.image_pad_id, prompt->slots, limit, error)) return ImagePrepareStatus::invalid;
+        if (!qwen35_expand_image_tokens(tokens, image_pad_id_, prompt->slots, limit, error)) return ImagePrepareStatus::invalid;
         prompt->expanded_tokens = tokens;
         prompt->positions = qwen35_image_rope_positions((int) tokens.size(), prompt->slots);
         payload = std::move(prompt);

@@ -160,6 +160,10 @@ bool EngineCheckpoints::drop_kv(Checkpoint checkpoint, int tokens) {
     return engine_.drop_prefix_kv(ref(checkpoint, tokens));
 }
 
+bool EngineCheckpoints::restorable(Checkpoint checkpoint, int tokens) const {
+    return engine_.prefix_checkpoint_restorable(ref(checkpoint, tokens));
+}
+
 void EngineCheckpoints::discard(PrefixStoreRef ref) {
     engine_.discard_prefix_store(ref);
 }

@@ -246,4 +246,21 @@ TEST_CASE(PagedKvOffloadFixture, test_memory_probe_respects_container_and_parent
 }
 #endif
 
+TEST_CASE(PagedKvOffloadFixture, test_suspend_rejects_sparse_kvflash_evicted_block) {
+    OffloadCache c;
+    const int s0 = c.admit(1, 8, /*complete=*/true);
+    // Simulate a KVFlash eviction leaving kEvictedBlock in logical block 0.
+    OFFLOAD_CHECK(c.pool.evict_logical_blocks(c.slots.slot(s0).handle, 0, 1) == PagedKvStatus::Ok);
+
+    std::string err;
+    OFFLOAD_CHECK(!c.offload->suspend(s0, c.offload->capacity(), err));
+    OFFLOAD_CHECK(err.find("sparse KVFlash") != std::string::npos);
+
+    c.offload->detach_tensors();
+    c.offload->rebind_tensors(
+        c.backend,
+        {{c.kv, 0, 4 * c.kv->nb[1]}, {c.kv, c.kv->nb[2], 4 * c.kv->nb[1]}});
+    c.slots.retire(s0);
+}
+
 #undef OFFLOAD_CHECK

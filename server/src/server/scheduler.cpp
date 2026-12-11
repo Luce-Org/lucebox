@@ -1289,6 +1289,10 @@ private:
 
         // Admission only claims the slot and queues the prompt. Prefill
         // advances one chunk per engine step alongside live decode.
+        // When HTTP Unified PFlash v3 already compressed this prompt (preserving
+        // discarded units in ViewStore), skip Mode 5's duplicate 0.8B drafter
+        // forward on hip:1 and manage KVFlash's pool via GPU-K2 TF-Rewind.
+        cache_plan.plan.skip_mode5_drafter = (req.client_prompt_tokens >= 0);
         const PrefixStorePlan & requested_plan = cache_plan.plan;
         auto ar = req.images
             ? engine_.admit_images(
@@ -1756,6 +1760,20 @@ private:
             plan_prefill_slices_in_place(
                 prefill_candidates_, effective_limits, step_plan_.prefills,
                 rr_start);
+            for (PrefillSlice & slice : step_plan_.prefills) {
+                const SchedSlot & ps = slots_[(size_t)slice.slot];
+                if (!ps.job) continue;
+                // Bound any engine-internal generation buffer (e.g. TF-Rewind)
+                // strictly below the earliest ThinkingBudget forced-close token
+                // (and disable buffering under active grammar constraints) so
+                // committed KV always matches emitted tokens 1-to-1.
+                if (ps.job->req.sampler.constraint) {
+                    slice.max_tr_gen_tokens = 0;
+                } else if (!ps.budget.settled()) {
+                    slice.max_tr_gen_tokens =
+                        ps.budget.remaining_before_forced_close();
+                }
+            }
         }
         long_prompt_in_step_ = std::any_of(
             step_plan_.prefills.begin(), step_plan_.prefills.end(),
@@ -2087,7 +2105,22 @@ private:
                     s.prefill_s = admit_timing(
                         s.started_at, s.admitted_at, s.decode_started_at).prefill_s;
                 }
-                advance_slot(s, out.token);
+                for (int32_t tok : out.committed_tokens) {
+                    if (s.finished) break;
+                    advance_slot(s, tok);
+                    if (!s.gen_tokens.empty() && s.gen_tokens.back() != tok) {
+                        // Fail-closed defense: committed engine KV holds `tok`, so never
+                        // ignore or continue past an unexpected budget substitution.
+                        s.error = to_response_error(
+                            {GenerateErrorCode::DecodeFailed,
+                             "prefill committed token diverged from budget substitution"});
+                        s.finished = true;
+                        break;
+                    }
+                }
+                if (!s.finished) {
+                    advance_slot(s, out.token);
+                }
             }
         }
     }

@@ -144,6 +144,12 @@ bool PagedKvOffload::suspend(int slot, size_t available_bytes,
             error = "KV suspension position does not match the pool";
             return false;
         }
+        for (uint32_t pb : sequence.block_table) {
+            if (pb == PagedKvPool::kEvictedBlock) {
+                error = "cannot dense-offload a sparse KVFlash sequence";
+                return false;
+            }
+        }
         size_t bytes = 0;
         if (!payload_size(sequence.block_table.size(), bytes, error)) return false;
         if (bytes > available_bytes) {
@@ -251,6 +257,18 @@ void PagedKvOffload::discard(int slot) {
         saved_[(size_t)slot].data.reset();
         saved_[(size_t)slot].size = 0;
     }
+}
+
+void PagedKvOffload::detach_tensors() {
+    for (int s = 0; s < static_cast<int>(saved_.size()); ++s) discard(s);
+    tensors_.clear();
+    backend_ = nullptr;
+}
+
+void PagedKvOffload::rebind_tensors(
+        ggml_backend_t backend, std::vector<PagedKvTensor> tensors) {
+    backend_ = backend;
+    tensors_ = std::move(tensors);
 }
 
 } // namespace luce::common

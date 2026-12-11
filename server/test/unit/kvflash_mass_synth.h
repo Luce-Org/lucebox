@@ -8,8 +8,7 @@
 #pragma once
 
 #include "ggml.h"
-#include "kvflash_exact_mass.h"
-#include "kvflash_qk.h"
+#include "kvflash_fused_mass_ref.h"
 #include "parallel_for.h"
 
 #include <algorithm>

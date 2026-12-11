@@ -1,5 +1,6 @@
 #pragma once
 
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
 #include <unordered_map>
@@ -94,6 +95,23 @@ public:
                 remaining_ - hook_->hard_limit_remaining <= max_block_tokens);
     }
 
+    // Maximum tokens that can be forwarded without budget substitution or
+    // undetected loop closing (0 when forced/armed/looping, INT_MAX when settled).
+    int remaining_before_forced_close() const {
+        if (settled()) return 0x7fffffff;
+        if (forced_ || loop_armed_ || looping_) return 0;
+        int r = remaining_ - hook_->hard_limit_remaining;
+        if (!loop_ring_.empty()) {
+            const long long span = (long long)loop_ring_.size();
+            const long long to_loop = (loop_seen_ < span)
+                ? (span - loop_seen_) + (long long)(hook_->loop_repeats - 1)
+                : (long long)std::max(1, hook_->loop_repeats - loop_max_count_);
+            const long long loop_cap = to_loop - 1;
+            if (loop_cap < (long long)r) r = (int)loop_cap;
+        }
+        return r > 0 ? r : 0;
+    }
+
     // Thinking repeats itself (see BudgetHook::loop_repeats) and has not
     // closed yet.
     bool looping() const { return looping_ && !settled(); }
@@ -175,7 +193,9 @@ private:
         loop_hash_ = loop_hash_ * kLoopBase + (uint64_t)(uint32_t)token;
         loop_ring_[at] = token;
         if (++loop_seen_ < (long long)span) return false;
-        return ++loop_windows_[loop_hash_] >= hook_->loop_repeats;
+        const int count = ++loop_windows_[loop_hash_];
+        if (count > loop_max_count_) loop_max_count_ = count;
+        return count >= hook_->loop_repeats;
     }
 
     void remember(int32_t token) {
@@ -200,6 +220,7 @@ private:
     uint64_t loop_hash_ = 0;
     uint64_t loop_drop_ = 0;  // kLoopBase^(loop_span - 1)
     long long loop_seen_ = 0;
+    int loop_max_count_ = 0;
     bool looping_ = false;
     bool loop_armed_ = false;
 };

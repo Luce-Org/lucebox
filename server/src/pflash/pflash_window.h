@@ -44,6 +44,8 @@ struct PFlashWindow {
     // The serving engine's context, which no scoring session is sized past
     // (DrafterContext::engine_max_ctx); 0: the drafter's own.
     int engine_max_ctx = 0;
+    // Serving concurrency hint (DrafterContext::engine_concurrency); 0 = default 2.
+    int engine_concurrency = 0;
 };
 
 // Score one request with a loaded drafter and fill its result.

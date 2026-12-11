@@ -49,6 +49,8 @@ public:
     bool suspend(int slot, size_t available_bytes, std::string & error);
     bool restore(int slot, std::vector<int32_t> & blocks, std::string & error);
     void discard(int slot);
+    void detach_tensors();
+    void rebind_tensors(ggml_backend_t backend, std::vector<PagedKvTensor> tensors);
 
 private:
     struct SavedSlot {

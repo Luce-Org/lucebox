@@ -58,6 +58,10 @@ struct PrefixStorePlan {
     // whose prompt numerics depend on where a forward ends cuts prefill at each,
     // so a prompt's text does not depend on what the cache holds. Empty: no cuts.
     std::vector<int> restore_points;
+    // Set when HTTP Unified PFlash v3 already scored & compressed this prompt:
+    // skip the duplicate Mode-5 0.8B drafter pass and let KVFlash manage its
+    // VRAM pool directly with GPU-K2 exact-mass TF-Rewind.
+    bool skip_mode5_drafter = false;
 };
 
 struct PrefixStoreAdmission {
@@ -92,6 +96,9 @@ struct PrefixStoreEvent {
     std::string error;
     // Actual committed payload size. Present only for `saved`.
     size_t bytes = 0;
+    // True when the checkpoint stores a sparse KVFlash chunk archive rather than
+    // a dense attention slab (cannot serve as a dense KV source for state-only backups).
+    bool sparse = false;
     // Wall time spent in the capture attempt, including a failed copy.
     uint64_t elapsed_us = 0;
 
