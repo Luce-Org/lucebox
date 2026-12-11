@@ -610,6 +610,11 @@ struct ParsedRequest {
     // A shared target, because the worker that builds the response owns a
     // copy of this request.
     std::shared_ptr<bool>     dropped_tool_call_out;
+    // Populated from SseEmitter::tool_calls() on local execution so
+    // inner_chat_completion uses the emitter's exact finalized calls instead
+    // of guessing completion from streamed SSE deltas.
+    std::shared_ptr<std::vector<ToolCall>> finalized_tool_calls_out;
+    std::shared_ptr<bool>     finalized_tool_calls_set;
     // A tool-checks pass (tool_checks.h): its reply keeps the tool calls the
     // model makes under tool_choice "none", so the checks can retry.
     bool                      tool_checks_pass = false;
@@ -866,6 +871,20 @@ private:
     // pass that adds a note (ParsedRequest::tool_checks_note). ordered_tools:
     // the outer request's tools in the client's key order, kept when the inner
     // request sends the same tools.
+    struct InnerStreamSink {
+        SocketHandle outer_fd = kInvalidSocket;
+        std::string outer_id;
+        int64_t outer_created = 0;
+        std::string outer_model;
+        std::mutex * outer_write_mu = nullptr;
+        std::atomic<bool> * outer_disconnected = nullptr;
+        std::function<void()> on_stream_open;
+        bool role_emitted = false;
+        bool reasoning_streamed = false;
+        std::optional<bool> include_usage;
+    };
+    struct InnerSseAccumulator;
+
     bool inner_chat_completion(const json & request, RoutingAdmission * admission,
                                int & status, std::string & body,
                                SocketHandle client_fd = kInvalidSocket,
@@ -873,7 +892,8 @@ private:
                                bool note_pass = false,
                                const nlohmann::ordered_json * ordered_tools = nullptr,
                                const std::string & client = {},
-                               EngineLoad::Place * waiting = nullptr);
+                               EngineLoad::Place * waiting = nullptr,
+                               InnerStreamSink * stream_sink = nullptr);
     json model_routing_status();
 
     // Worker thread: process jobs sequentially. process_job owns the
@@ -1060,6 +1080,9 @@ private:
     // warm, the disk-read reaper.
     ServerJob * dequeue_for(
         std::chrono::steady_clock::duration timeout);
+
+    std::unique_ptr<SseEmitter> make_sse_emitter(
+        const ParsedRequest & req, int prompt_tokens);
 
     // Concurrent-scheduler token delivery and shared response construction.
     // A send buffer keeps slow clients off the shared decode loop.

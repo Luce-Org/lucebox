@@ -21,16 +21,14 @@ namespace luce::common {
 
 using json = nlohmann::json;
 
-// Callback to send an SSE chunk. Returns false if client disconnected.
-using SseSendFn = std::function<bool(const std::string & data)>;
-
-// Callback to send an SSE event with event type (for Anthropic/Responses).
-// Format: "event: {type}\ndata: {data}\n\n"
-using SseEventFn = std::function<bool(const std::string & event_type,
-                                      const std::string & data)>;
-
 // Stream state machine modes
 enum class StreamMode { REASONING, CONTENT, TOOL_BUFFER };
+
+struct CompletionTokenCounts {
+    int total = 0;
+    int reasoning = 0;
+    int content = 0;
+};
 
 // Per-request generation timings surfaced under `usage.timings` in every
 // response shape (OpenAI Chat Completions, Anthropic Messages, OpenAI
@@ -69,17 +67,21 @@ struct GenTimings {
 nlohmann::json build_timings_json(const GenTimings & t, int completion_tokens);
 
 // The Responses API output items of a completed turn, shared by the stream's
-// response.completed and the non-streaming response: the assistant message
-// (its text, possibly empty) first, then one function_call item per call.
+// response.completed and the non-streaming response: optional reasoning item
+// first (when non-empty), then the assistant message (its text, possibly empty),
+// then one function_call item per call.
 nlohmann::json responses_output_items(const std::string & message_id,
                                       const std::string & text,
-                                      const std::vector<ToolCall> & calls);
+                                      const std::vector<ToolCall> & calls,
+                                      const std::string & reasoning = "",
+                                      const std::string & reasoning_id = "");
 
 // Sets a Responses API response object's terminal status. A turn that hit
 // the output-token cap is "incomplete" with incomplete_details.reason
 // "max_output_tokens" (the OpenAI Responses contract; clients retry on it),
 // any other turn is "completed".
-void set_responses_status(nlohmann::json & response, bool hit_output_cap);
+void set_responses_status(nlohmann::json & response, bool incomplete,
+                          const char * incomplete_reason = "max_output_tokens");
 
 // A boolean stream_options.include_usage set by an OpenAI Chat client.
 std::optional<bool> openai_stream_include_usage(const json & request);
@@ -131,11 +133,20 @@ public:
                                          const GenTimings * timings = nullptr,
                                          int generation_cap = -1,
                                          bool ended_on_eos = false,
-                                         bool degenerate = false);
+                                         bool degenerate = false,
+                                         bool budget_forced_close = false);
 
     // Emit the selected API's terminal failure sequence. Error and success
     // terminals are mutually exclusive; repeated terminal calls are no-ops.
     std::vector<std::string> emit_error(const ResponseError & error);
+
+    void set_thinking_opt_in(bool on) { thinking_opt_in_ = on; }
+    bool thinking_opt_in() const { return thinking_opt_in_; }
+    const std::string & reasoning_item_id() const { return rs_item_id_; }
+    int reasoning_token_count() const { return reasoning_token_count_; }
+    int content_token_count() const { return content_token_count_; }
+    bool has_incomplete_tool_call() const { return inc_truncated_call_; }
+    const std::vector<json> & responses_items() const { return resp_emitted_items_; }
 
     // Get the finish_reason for non-streaming responses.
     std::string finish_reason() const;
@@ -233,6 +244,37 @@ private:
     // Emit a reasoning/thinking delta (format-specific).
     void emit_reasoning_delta(std::vector<std::string> & out, const std::string & text);
 
+    // Responses API item lifecycle helpers.
+    void close_responses_reasoning(std::vector<std::string> & out);
+    void close_responses_message(std::vector<std::string> & out);
+    void record_responses_item(int output_index, json item);
+
+    // Incremental tool-call streaming helpers.
+    enum class IncToolFormat { NONE, QWEN, DSML, LAGUNA, JSON_WRAP };
+    enum class IncToolState {
+        HEADER,
+        PARAM_SEEK,
+        PARAM_STR,
+        PARAM_NONSTR,
+        PARAM_LOOKAHEAD,
+        PARAM_QUOTED_HOLD,
+        DSML_INVOKE_SEEK,
+        JSON_STREAM_ARGS,
+        JSON_AFTER_ARGS,
+        AFTER_CALL,
+    };
+    bool try_start_incremental_tool(std::vector<std::string> & out, const std::string & slice);
+    void run_incremental_tool(std::vector<std::string> & out, bool at_eof = false);
+    void fallback_to_tool_buffer();
+    void emit_tool_call_start(std::vector<std::string> & out, const std::string & call_id,
+                              const std::string & name, int call_idx);
+    void emit_tool_call_arg_delta(std::vector<std::string> & out, const std::string & fragment,
+                                  int call_idx);
+    void emit_tool_call_finish_events(std::vector<std::string> & out, int output_index,
+                                      const std::string & call_id, const std::string & name,
+                                      const std::string & arguments, bool completed);
+    void emit_tool_call_end(std::vector<std::string> & out, bool completed);
+
     // Emit the text the tool parser left around the calls in tool_buffer_.
     void emit_tool_buffer_text(std::vector<std::string> & out, const std::string & text);
     void emit_thinking_then_content(std::vector<std::string> & out, const std::string & reasoning,
@@ -264,6 +306,7 @@ private:
     StreamMode   mode_;
     bool         think_tags_are_tokens_ = false;
     bool         tool_from_reasoning_ = false;
+    bool         tool_buffer_in_reasoning_ = false;
     bool         suppress_undeclared_tool_protocol_ = false;
     bool         suppress_inkling_tool_ = false;
     bool         inkling_header_ = false;
@@ -296,6 +339,8 @@ private:
     // first_content_token_index() docs.
     int          first_content_token_index_ = -1;
     int          emit_token_count_ = 0;
+    int          reasoning_token_count_ = 0;
+    int          content_token_count_ = 0;
 
     // Stop sequences support
     std::vector<std::string> stop_sequences_;
@@ -306,14 +351,95 @@ private:
     int64_t      created_at_;
     std::string  finish_reason_ = "stop";
     bool         terminal_ = false;
+    bool         thinking_opt_in_ = false;
 
-    // Responses API IDs
+    // Responses API state & IDs
+    int          resp_seq_ = 0;
+    int          resp_output_index_ = 0;
+    std::string  rs_item_id_;
+    bool         resp_reasoning_open_ = false;
+    bool         resp_reasoning_closed_ = false;
+    int          resp_reasoning_output_index_ = -1;
+    std::string  resp_reasoning_item_text_;
     std::string  msg_item_id_;
+    bool         resp_msg_open_ = false;
+    bool         resp_msg_closed_ = false;
+    int          resp_msg_output_index_ = -1;
+    std::string  resp_msg_item_text_;
+    std::vector<json> resp_emitted_items_;
+
+    // Incremental tool-call streaming state
+    struct JsonBraceScanner {
+        int  depth = 0;
+        bool in_str = false;
+        bool escape = false;
+        // Scan `buf` until a matching '}' drops `depth` to 0; returns its index or npos.
+        size_t scan_object_end(const std::string & buf);
+    };
+    struct IncToolStateData {
+        bool             active = false;
+        IncToolFormat    fmt = IncToolFormat::NONE;
+        IncToolState     state = IncToolState::HEADER;
+        std::string      buf;
+        bool             call_started = false;
+        int              resp_output_index = -1;
+        std::string      call_id;
+        std::string      call_name;
+        std::string      accumulated_args;
+        std::string      param_key;
+        std::string      param_buf;
+        bool             param_is_str = false;
+        bool             param_prefix_pending = false;
+        int              param_count = 0;
+        bool             qwen_wrapped = false;
+        bool             qwen_saw_fn_tag = false;
+        int              qwen_lead_nl = 0; // 0=done, 1=check \r or \n, 2=saw \r wait \n
+        bool             laguna_wrapped = false;
+        bool             trim_ws = false;
+        bool             laguna_lead_ws = false;
+        std::string      laguna_ws_hold;
+        std::string      dsml_str_attr;
+        std::string      param_close_tag;  // XML parameter close tag held in lookahead
+        std::string      json_close_tag;   // outer close tag for JSON_WRAP formats
+        bool             json_allow_zero_arg = false;
+        JsonBraceScanner json_args;
+        bool             json_outer_closed = false;
+        JsonBraceScanner json_outer;
+        std::string      json_outer_tail;
+        std::string      pending_tail;
+        std::string      lookahead_ws;
+        std::string      qhold_tail;
+        std::string      qhold_close;
+        std::string      qhold_ws;
+        size_t           qhold_scan = 0;
+        int              quote_depth = 0;
+        int              quote_tc_depth = 0;
+        size_t           scan_pos = 0;
+        bool             skipping_undeclared = false;
+
+        bool can_exit_on_think_tag() const {
+            return active &&
+                   (state == IncToolState::AFTER_CALL ||
+                    (fmt == IncToolFormat::LAGUNA && !laguna_wrapped &&
+                     state == IncToolState::PARAM_LOOKAHEAD));
+        }
+    };
+    // Stream-lifetime incremental counters (persist across sequential calls / resets).
+    bool             inc_any_call_started_ = false;
+    int              inc_call_idx_ = 0;
+    bool             inc_truncated_call_ = false;
+    IncToolStateData inc_;
 
     // Longest tool/reasoning opener minus one, retained so an opener split
     // across streamed tokens is still recognized on the next token.
     static constexpr size_t BASE_HOLDBACK = 15;  // len("<parameter name=") - 1
 };
+
+CompletionTokenCounts emitter_token_counts(const SseEmitter & emitter, int total_tokens);
+
+nlohmann::json build_finish_details_json(const SseEmitter & emitter,
+                                         bool budget_forced_close,
+                                         bool degenerate_decode_close);
 
 std::string escape_for_logging(const std::string & s);
 

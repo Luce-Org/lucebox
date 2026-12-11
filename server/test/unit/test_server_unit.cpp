@@ -363,6 +363,21 @@ struct SchedulerTestHarness {
         request.body = body;
         return server.route_request(fd, request);
     }
+    static void handle_client(HttpServer & server, SocketHandle fd) {
+        server.handle_client(fd);
+    }
+    static bool handle_model_request_with_admission(
+            HttpServer & server, SocketHandle fd, const std::string & path,
+            const json & body, RoutingAdmission & admission) {
+        ParsedRequest req;
+        bool count_tokens_only = false;
+        req.raw_body = body;
+        req.output_format = http_detail::request_output_format(body.dump());
+        if (!server.parse_endpoint_request(path, req.raw_body, req, count_tokens_only)) {
+            return false;
+        }
+        return server.handle_model_request(fd, req, count_tokens_only, &admission);
+    }
 
     // `own_snapshot_slot` is the inline snapshot the request itself took,
     // `restored_slot` the checkpoint it restored from.
@@ -4030,20 +4045,28 @@ TEST_CASE(ServerUnitFixture, test_emitter_anthropic_tool_use_blocks) {
     SseEmitter em(ApiFormat::ANTHROPIC, "req_id", "test-model", 10,
                   tools, nullptr);
     (void)em.emit_start();
-    // Feed Qwen3 XML tool call in chunks so the holdback buffer flushes;
-    // parser will detect <tool_call><function=NAME>...</tool_call>.
-    em.emit_token("<tool_call>\n<function=get_weather>\n");
-    em.emit_token("<parameter=city>\nTokyo\n</parameter>\n");
-    em.emit_token("</function>\n</tool_call>");
-    auto finish = em.emit_finish(20);
-    std::string s = concat(finish);
+    // Feed Qwen3 XML tool call in chunks; incremental streaming emits tool_use
+    // start and input_json_delta chunks during emit_token() before emit_finish().
+    std::vector<std::string> token_chunks;
+    for (const char * tok : {
+             "<tool_call>\n<function=get_weather>\n",
+             "<parameter=city>\nTokyo\n</parameter>\n",
+             "</function>\n</tool_call>"}) {
+        auto c = em.emit_token(tok);
+        token_chunks.insert(token_chunks.end(), c.begin(), c.end());
+    }
+    std::string token_s = concat(token_chunks);
+    TEST_ASSERT(token_s.find("\"type\":\"tool_use\"")          != std::string::npos);
+    TEST_ASSERT(token_s.find("\"name\":\"get_weather\"")     != std::string::npos);
+    TEST_ASSERT(token_s.find("\"type\":\"input_json_delta\"") != std::string::npos);
+    TEST_ASSERT(token_s.find("Tokyo")                          != std::string::npos);
 
-    TEST_ASSERT(s.find("\"type\":\"tool_use\"")          != std::string::npos);
-    TEST_ASSERT(s.find("\"name\":\"get_weather\"")     != std::string::npos);
-    TEST_ASSERT(s.find("\"type\":\"input_json_delta\"") != std::string::npos);
-    TEST_ASSERT(s.find("Tokyo")                          != std::string::npos);
-    TEST_ASSERT(s.find("\"stop_reason\":\"tool_use\"")  != std::string::npos);
-    TEST_ASSERT(s.find("message_stop")                   != std::string::npos);
+    auto finish = em.emit_finish(20);
+    std::string finish_s = concat(finish);
+    std::string s = token_s + finish_s;
+
+    TEST_ASSERT(finish_s.find("\"stop_reason\":\"tool_use\"") != std::string::npos);
+    TEST_ASSERT(finish_s.find("message_stop")                 != std::string::npos);
     // Regression guard: at minimum text-block-stop + tool_use-block-stop.
     size_t n_stop = 0; size_t pos = 0;
     while ((pos = s.find("content_block_stop", pos)) != std::string::npos) {
@@ -4379,8 +4402,13 @@ TEST_CASE(ServerUnitFixture, test_emitter_responses_bare_function_tool_call) {
     SseEmitter em(ApiFormat::RESPONSES, "resp_test_001", "test-model", 10,
                   tools, nullptr);
     em.emit_start();
-    em.emit_token("\n\n<function=exec_command>\n<parameter=cmd>\ngit pull\n");
-    em.emit_token("</parameter>\n</function>\n");
+    auto t1 = em.emit_token("\n\n<function=exec_command>\n<parameter=cmd>\ngit pull\n");
+    auto t2 = em.emit_token("</parameter>\n</function>\n");
+    std::string token_str = concat(t1) + concat(t2);
+    TEST_ASSERT(token_str.find("\"type\":\"function_call\"") != std::string::npos);
+    TEST_ASSERT(token_str.find("response.function_call_arguments.delta") != std::string::npos);
+    TEST_ASSERT(token_str.find("git pull") != std::string::npos);
+
     auto finish = em.emit_finish(8);
     std::string finish_str = concat(finish);
 
@@ -4390,8 +4418,8 @@ TEST_CASE(ServerUnitFixture, test_emitter_responses_bare_function_tool_call) {
         auto args = json::parse(em.tool_calls()[0].arguments);
         TEST_ASSERT(args["cmd"] == "git pull");
     }
-    TEST_ASSERT(finish_str.find("\"type\":\"function_call\"") != std::string::npos);
-    TEST_ASSERT(finish_str.find("response.function_call_arguments.done") != std::string::npos);
+    TEST_ASSERT(finish_str.find("response.completed") != std::string::npos);
+    TEST_ASSERT((token_str + finish_str).find("response.function_call_arguments.done") != std::string::npos);
 }
 
 // The OpenAI Responses stream contract for a tool call, as clients parse it
@@ -19306,7 +19334,11 @@ TEST_CASE(ServerUnitFixture, test_parse_function_calls_invoke_keeps_structured_j
 TEST_CASE(ServerUnitFixture, test_emitter_streaming_json_syntax_error_openai_delta) {
     auto em = make_emitter(ApiFormat::OPENAI_CHAT, read_tools(), false);
     em.emit_start();
-    em.emit_token("<function_call>{\"name\": \"read\", \"arguments\": {\"offset\": 5o1}}</function_call>");
+    auto token_chunks = em.emit_token("<function_call>{\"name\": \"read\", \"arguments\": {\"offset\": 5o1}}</function_call>");
+    std::string token_text = concat(token_chunks);
+    TEST_ASSERT(token_text.find("tool_calls") != std::string::npos);
+    TEST_ASSERT(token_text.find("5o1") != std::string::npos);
+
     auto chunks = em.emit_finish(10, nullptr, -1);
     TEST_ASSERT(em.tool_calls().size() == 1);
     if (!em.tool_calls().empty()) {
@@ -19315,23 +19347,25 @@ TEST_CASE(ServerUnitFixture, test_emitter_streaming_json_syntax_error_openai_del
     }
     TEST_ASSERT(em.finish_reason() == "tool_calls");
     std::string text = concat(chunks);
-    TEST_ASSERT(text.find("5o1") != std::string::npos);
     TEST_ASSERT(text.find("\"finish_reason\":\"tool_calls\"") != std::string::npos);
 }
 
 TEST_CASE(ServerUnitFixture, test_emitter_streaming_json_syntax_error_anthropic) {
     auto em = make_emitter(ApiFormat::ANTHROPIC, read_tools(), false);
     em.emit_start();
-    em.emit_token("<function_call>{\"name\": \"read\", \"arguments\": {\"offset\": 5o1}}</function_call>");
+    auto token_chunks = em.emit_token("<function_call>{\"name\": \"read\", \"arguments\": {\"offset\": 5o1}}</function_call>");
+    std::string token_text = concat(token_chunks);
+    TEST_ASSERT(token_text.find("\"type\":\"tool_use\"") != std::string::npos);
+    TEST_ASSERT(token_text.find("\"type\":\"input_json_delta\"") != std::string::npos);
+    TEST_ASSERT(token_text.find("5o1") != std::string::npos);
+
     auto chunks = em.emit_finish(10, nullptr, -1);
     TEST_ASSERT(em.tool_calls().size() == 1);
     if (!em.tool_calls().empty()) {
         TEST_ASSERT(em.tool_calls()[0].name == "read");
         TEST_ASSERT(em.tool_calls()[0].arguments == "{\"offset\": 5o1}");
     }
-    std::string text = concat(chunks);
-    TEST_ASSERT(text.find("\"type\":\"tool_use\"") != std::string::npos);
-    TEST_ASSERT(text.find("5o1") != std::string::npos);
+    TEST_ASSERT(concat(chunks).find("\"stop_reason\":\"tool_use\"") != std::string::npos);
 }
 
 TEST_CASE(ServerUnitFixture, test_emitter_streaming_malformed_tool_in_think_recovers_answer) {
@@ -22899,6 +22933,1575 @@ TEST_CASE(ServerUnitFixture, test_inkling2_chat_boundaries_and_pflash_unified_se
     TEST_ASSERT(tool_run.served_text[0].find("<|message_tool|>read_file<|content_text|>") != std::string::npos);
     TEST_ASSERT(ends_with(tool_run.served_text[0], "<|end_message|>"));
     TEST_ASSERT(tp.tokens.size() < tool_run.ids[0].size());
+}
+
+// ═══════════════════════════════════════════════════════════════════════
+// Milestone 3: Streaming reasoning, Responses reasoning, metadata parity,
+// incremental tool-call streaming, and standard endpoint guarantees (R1-R5)
+// ═══════════════════════════════════════════════════════════════════════
+
+namespace {
+
+std::vector<json> parse_chat_sse_payloads(const std::string & wire, bool * saw_done = nullptr) {
+    std::vector<json> events;
+    size_t pos = wire.find("\r\n\r\n");
+    size_t at = (pos == std::string::npos) ? 0 : pos + 4;
+    while ((at = wire.find("data: ", at)) != std::string::npos) {
+        const size_t end = wire.find("\n\n", at);
+        if (end == std::string::npos) break;
+        const std::string payload = wire.substr(at + 6, end - at - 6);
+        if (payload == "[DONE]") {
+            if (saw_done) *saw_done = true;
+        } else {
+            events.push_back(json::parse(payload));
+        }
+        at = end + 2;
+    }
+    return events;
+}
+
+std::vector<std::pair<std::string, json>> parse_named_sse_events(const std::string & raw) {
+    std::vector<std::pair<std::string, json>> events;
+    size_t pos = raw.find("\r\n\r\n");
+    size_t at = (pos == std::string::npos) ? 0 : pos + 4;
+    std::string cur_event;
+    while (at < raw.size()) {
+        const size_t nl = raw.find('\n', at);
+        const std::string line = (nl == std::string::npos) ? raw.substr(at) : raw.substr(at, nl - at);
+        at = (nl == std::string::npos) ? raw.size() : nl + 1;
+        if (line.rfind("event: ", 0) == 0) {
+            cur_event = line.substr(7);
+        } else if (line.rfind("data: ", 0) == 0) {
+            const std::string payload = line.substr(6);
+            if (payload != "[DONE]") {
+                events.emplace_back(cur_event, json::parse(payload));
+            }
+            cur_event.clear();
+        }
+    }
+    return events;
+}
+
+struct QueuedScriptedBackend : ScriptedReplyBackend {
+    std::vector<std::vector<int32_t>> replies;
+    size_t next = 0;
+    void advance() {
+        if (next < replies.size()) reply = replies[next++];
+    }
+    GenerateResult generate_impl(const GenerateRequest & req, const DaemonIO & io) override {
+        advance();
+        return ScriptedReplyBackend::generate_impl(req, io);
+    }
+    GenerateResult restore_and_generate_impl(int slot, const GenerateRequest & req,
+                                             const DaemonIO & io) override {
+        advance();
+        return ScriptedReplyBackend::restore_and_generate_impl(slot, req, io);
+    }
+};
+
+}  // namespace
+
+// /v1/chat/completions with stream=true, tools, and tool_checks enabled
+// streams delta.reasoning_content live BEFORE the check gate completes, while
+// holding post-</think> content and tool_calls until the check passes.
+TEST_CASE(ServerUnitFixture, test_tool_checks_streaming_single_pass_live_reasoning) {
+    ChatGoldenTokenizer tok("", kQwenControlTokens, kQwenUserDefinedTokens);
+    Tokenizer & t = tok.tokenizer;
+
+    struct CausalLiveBackend : MockBackend {
+        std::vector<int32_t> phase_reasoning;
+        std::vector<int32_t> phase_tail;
+        std::mutex mu;
+        std::condition_variable cv;
+        bool reasoning_seen_by_client = false;
+        bool tail_leaked_early = false;
+        std::function<void()> on_before_tail;
+
+        GenerateResult serve(const GenerateRequest & req, const DaemonIO & io) {
+            GenerateResult result;
+            result.succeed();
+            for (const int32_t id : phase_reasoning) {
+                result.tokens.push_back(id);
+                if (io.on_token && !io.on_token(id)) return result;
+            }
+            // Wait until the outer HTTP client observes live reasoning_content
+            // BEFORE emitting </think>, content, or tool_calls.
+            {
+                std::unique_lock<std::mutex> lk(mu);
+                cv.wait_for(lk, std::chrono::seconds(5), [&] { return reasoning_seen_by_client; });
+            }
+            if (on_before_tail) on_before_tail();
+            for (const int32_t id : phase_tail) {
+                result.tokens.push_back(id);
+                if (io.on_token && !io.on_token(id)) return result;
+            }
+            return result;
+        }
+        GenerateResult generate_impl(const GenerateRequest & req, const DaemonIO & io) override {
+            return serve(req, io);
+        }
+        GenerateResult restore_and_generate_impl(int, const GenerateRequest & req,
+                                                 const DaemonIO & io) override {
+            return serve(req, io);
+        }
+    };
+
+    auto owner = std::make_unique<CausalLiveBackend>();
+    CausalLiveBackend & backend = *owner;
+    backend.phase_reasoning = t.encode(
+        "Step 1 plan with enough reasoning tokens to flush live before closing think.");
+    backend.phase_tail = t.encode(
+        "</think>\n\nChecked text.\n"
+        "<tool_call>\n<function=write>\n<parameter=path>\na.txt\n</parameter>\n</function>\n</tool_call>");
+    backend.phase_tail.push_back(t.eos_chat_id());
+
+    LuceEngine engine(std::move(owner));
+    ServerConfig config;
+    config.arch = "qwen35";
+    config.max_ctx = 32768;
+    config.prefix_cache_cap = 0;
+    config.chat_codec = "qwen3.8";
+    TEST_ASSERT(config.tool_checks);
+    HttpServer server(engine, t, config);
+    server.set_chat_format(chat_format_for_arch(config.arch));
+    TEST_ASSERT(SchedulerTestHarness::start_worker(server));
+
+    int sockets[2] = {-1, -1};
+    TEST_ASSERT(socketpair(AF_UNIX, SOCK_STREAM, 0, sockets) == 0);
+
+    std::mutex wire_mu;
+    std::string wire;
+    std::atomic<bool> saw_tail_before_gate{false};
+    backend.on_before_tail = [&]() {
+        std::lock_guard<std::mutex> lk(wire_mu);
+        if (wire.find("Checked text.") != std::string::npos ||
+            wire.find("\"tool_calls\"") != std::string::npos) {
+            saw_tail_before_gate.store(true);
+        }
+    };
+
+    std::thread reader([&]() {
+        char buf[4096];
+        std::string live_reasoning;
+        size_t scan_pos = 0;
+        for (;;) {
+            const ssize_t n = read(sockets[1], buf, sizeof(buf));
+            if (n <= 0) break;
+            std::lock_guard<std::mutex> lk(wire_mu);
+            wire.append(buf, (size_t) n);
+            for (;;) {
+                const size_t nl = wire.find('\n', scan_pos);
+                if (nl == std::string::npos) break;
+                const std::string line = wire.substr(scan_pos, nl - scan_pos);
+                scan_pos = nl + 1;
+                if (line.rfind("data: ", 0) == 0 && line.compare(6, 6, "[DONE]") != 0) {
+                    const json ev = json::parse(line.substr(6), nullptr, false);
+                    if (ev.is_object() && ev.contains("choices") && !ev["choices"].empty()) {
+                        const json & delta = ev["choices"][0]["delta"];
+                        if (delta.contains("reasoning_content") &&
+                            delta["reasoning_content"].is_string()) {
+                            live_reasoning += delta["reasoning_content"].get<std::string>();
+                        }
+                    }
+                }
+            }
+            if (live_reasoning.find("Step 1 plan with") != std::string::npos) {
+                std::lock_guard<std::mutex> blk(backend.mu);
+                backend.reasoning_seen_by_client = true;
+                backend.cv.notify_all();
+            }
+        }
+    });
+
+    const json tools = {{{"type", "function"},
+        {"function", {{"name", "write"},
+                      {"parameters", {{"type", "object"},
+                                      {"properties", {{"path", {{"type", "string"}}}}}}}}}}};
+    const json body = {
+        {"model", "test"},
+        {"max_tokens", 128},
+        {"stream", true},
+        {"reasoning_effort", "high"},
+        {"tools", tools},
+        {"messages", {{{"role", "user"}, {"content", "Write a.txt"}}}},
+    };
+    TEST_ASSERT(SchedulerTestHarness::route_body(server, sockets[0], "/v1/chat/completions", body.dump()));
+    close(sockets[0]);
+    reader.join();
+    close(sockets[1]);
+
+    TEST_ASSERT(backend.reasoning_seen_by_client);
+    TEST_ASSERT(!saw_tail_before_gate.load());
+
+    bool saw_done = false;
+    const auto events = parse_chat_sse_payloads(wire, &saw_done);
+    TEST_ASSERT(saw_done);
+    TEST_ASSERT(!events.empty());
+
+    int role_count = 0;
+    std::string acc_reasoning;
+    std::string acc_content;
+    bool saw_tool_calls = false;
+    bool saw_finish_details = false;
+    int usage_reasoning_tokens = -1;
+    for (const auto & ev : events) {
+        if (ev.contains("choices") && !ev["choices"].empty()) {
+            const auto & ch = ev["choices"][0];
+            const auto & delta = ch["delta"];
+            TEST_ASSERT(!delta.contains("reasoning"));
+            if (delta.contains("role")) {
+                TEST_ASSERT(delta["role"] == "assistant");
+                role_count++;
+            }
+            if (delta.contains("reasoning_content")) {
+                acc_reasoning += delta["reasoning_content"].get<std::string>();
+            }
+            if (delta.contains("content")) {
+                acc_content += delta["content"].get<std::string>();
+            }
+            if (delta.contains("tool_calls")) {
+                saw_tool_calls = true;
+                TEST_ASSERT(delta["tool_calls"][0]["function"]["name"] == "write");
+            }
+            if (ch.contains("finish_reason") && !ch["finish_reason"].is_null()) {
+                TEST_ASSERT(ch["finish_reason"] == "tool_calls");
+                TEST_ASSERT(ch.contains("finish_details"));
+                saw_finish_details = true;
+                TEST_ASSERT(ch["finish_details"]["close_kind"] == "natural");
+            }
+        }
+        if (ev.contains("usage")) {
+            usage_reasoning_tokens = ev["usage"]["completion_tokens_details"]["reasoning_tokens"].get<int>();
+        }
+    }
+    TEST_ASSERT(role_count == 1);
+    TEST_ASSERT_MSG(acc_reasoning ==
+                    "Step 1 plan with enough reasoning tokens to flush live before closing think.",
+                    acc_reasoning);
+    TEST_ASSERT_MSG(acc_content == "Checked text.\n", acc_content);
+    TEST_ASSERT(saw_tool_calls);
+    TEST_ASSERT(saw_finish_details);
+    TEST_ASSERT(usage_reasoning_tokens > 0);
+}
+
+// Multi-pass tool_checks (empty-reply redraw, dropped-call retry, final check)
+// continues streaming reasoning_content live across passes and releases only final checked output.
+TEST_CASE(ServerUnitFixture, test_tool_checks_streaming_multipass_continues_live_reasoning) {
+    ChatGoldenTokenizer tok("", kQwenControlTokens, kQwenUserDefinedTokens);
+    Tokenizer & t = tok.tokenizer;
+
+    const auto turn = [&](const std::string & text) {
+        auto ids = t.encode(text);
+        ids.push_back(t.eos_chat_id());
+        return ids;
+    };
+    const json tools = {{{"type", "function"},
+        {"function", {{"name", "write"},
+                      {"parameters", {{"type", "object"},
+                                      {"properties", {{"path", {{"type", "string"}}}}}}}}}}};
+
+    const auto run_stream = [&](std::vector<std::vector<int32_t>> replies, const json & messages) {
+        auto owner = std::make_unique<QueuedScriptedBackend>();
+        owner->replies = std::move(replies);
+        LuceEngine engine(std::move(owner));
+        ServerConfig config;
+        config.arch = "qwen35";
+        config.max_ctx = 32768;
+        config.prefix_cache_cap = 0;
+        config.chat_codec = "qwen3.8";
+        HttpServer server(engine, t, config);
+        server.set_chat_format(chat_format_for_arch(config.arch));
+        TEST_ASSERT(SchedulerTestHarness::start_worker(server));
+        const json body = {
+            {"model", "test"},
+            {"max_tokens", 128},
+            {"stream", true},
+            {"tools", tools},
+            {"messages", messages},
+        };
+        int sockets[2] = {-1, -1};
+        TEST_ASSERT(socketpair(AF_UNIX, SOCK_STREAM, 0, sockets) == 0);
+        TEST_ASSERT(SchedulerTestHarness::route_body(server, sockets[0], "/v1/chat/completions", body.dump()));
+        close(sockets[0]);
+        std::string wire;
+        char buf[4096];
+        for (ssize_t n; (n = read(sockets[1], buf, sizeof(buf))) > 0;) wire.append(buf, (size_t) n);
+        close(sockets[1]);
+        return wire;
+    };
+
+    const auto extract = [](const std::string & wire) {
+        bool done = false;
+        const auto events = parse_chat_sse_payloads(wire, &done);
+        TEST_ASSERT(done);
+        int roles = 0;
+        std::string reasoning, content, finish_reason;
+        json tool_calls = json::array();
+        for (const auto & ev : events) {
+            if (!ev.contains("choices") || ev["choices"].empty()) continue;
+            const auto & ch = ev["choices"][0];
+            const auto & d = ch["delta"];
+            TEST_ASSERT(!d.contains("reasoning"));
+            if (d.contains("role")) roles++;
+            if (d.contains("reasoning_content")) reasoning += d["reasoning_content"].get<std::string>();
+            if (d.contains("content")) content += d["content"].get<std::string>();
+            if (d.contains("tool_calls")) {
+                for (const auto & tc : d["tool_calls"]) tool_calls.push_back(tc);
+            }
+            if (ch.contains("finish_reason") && !ch["finish_reason"].is_null()) {
+                finish_reason = ch["finish_reason"].get<std::string>();
+            }
+        }
+        return std::make_tuple(roles, reasoning, content, tool_calls, finish_reason);
+    };
+
+    // Case A: empty-reply redraw -> pass 1 reasoning + "\n\n" + pass 2 reasoning + checked content.
+    {
+        const std::string wire = run_stream(
+            {turn("Pass 1 thought."), turn("Pass 2 thought.</think>\n\nRedrawn answer.")},
+            {{{"role", "user"}, {"content", "Write a.txt"}}});
+        auto [roles, reasoning, content, calls, fr] = extract(wire);
+        TEST_ASSERT(roles == 1);
+        TEST_ASSERT_MSG(reasoning == "Pass 1 thought.\n\nPass 2 thought.", reasoning);
+        TEST_ASSERT(content == "Redrawn answer.");
+        TEST_ASSERT(calls.empty());
+        TEST_ASSERT(fr == "stop");
+    }
+
+    // Case B: dropped-call retry -> pass 1 undeclared call dropped, pass 2 valid call kept.
+    {
+        const std::string wire = run_stream(
+            {turn("Try 1.</think>\n<tool_call>\n<function=missing_tool>\n</function>\n</tool_call>"),
+             turn("Try 2.</think>\n<tool_call>\n<function=write>\n<parameter=path>\nb.txt\n</parameter>\n</function>\n</tool_call>")},
+            {{{"role", "user"}, {"content", "Write b.txt"}}});
+        auto [roles, reasoning, content, calls, fr] = extract(wire);
+        TEST_ASSERT(roles == 1);
+        TEST_ASSERT_MSG(reasoning == "Try 1.\n\nTry 2.", reasoning);
+        TEST_ASSERT(calls.size() == 1);
+        TEST_ASSERT(calls[0]["function"]["name"] == "write");
+        TEST_ASSERT(fr == "tool_calls");
+    }
+
+    // Case C: final check after tool result -> both passes stream reasoning, fresh tool call replaces draft.
+    {
+        const json msgs = json::array({
+            {{"role", "user"}, {"content", "Write c.txt and d.txt."}},
+            {{"role", "assistant"}, {"content", ""},
+             {"tool_calls", json::array({{{"id", "c1"}, {"type", "function"},
+                              {"function", {{"name", "write"}, {"arguments", "{\"path\":\"c.txt\"}"}}}}})}},
+            {{"role", "tool"}, {"tool_call_id", "c1"}, {"content", "wrote c.txt"}},
+        });
+        const std::string wire = run_stream(
+            {turn("Draft check.</think>\n\nFirst draft."),
+             turn("Final check.</think>\n\n<tool_call>\n<function=write>\n<parameter=path>\nd.txt\n</parameter>\n</function>\n</tool_call>")},
+            msgs);
+        auto [roles, reasoning, content, calls, fr] = extract(wire);
+        TEST_ASSERT(roles == 1);
+        TEST_ASSERT_MSG(reasoning == "Draft check.\n\nFinal check.", reasoning);
+        TEST_ASSERT(calls.size() == 1);
+        TEST_ASSERT(calls[0]["function"]["name"] == "write");
+        TEST_ASSERT(fr == "tool_calls");
+    }
+}
+
+// Thinking-only / unclosed <think> turn hitting max_tokens under tool_checks.
+TEST_CASE(ServerUnitFixture, test_tool_checks_streaming_thinking_only_unclosed_think) {
+    ChatGoldenTokenizer tok("", kQwenControlTokens, kQwenUserDefinedTokens);
+    Tokenizer & t = tok.tokenizer;
+    auto owner = std::make_unique<QueuedScriptedBackend>();
+    owner->replies = {t.encode("Still thinking without closing tag")};
+    LuceEngine engine(std::move(owner));
+    ServerConfig config;
+    config.arch = "qwen35";
+    config.max_ctx = 32768;
+    config.prefix_cache_cap = 0;
+    config.chat_codec = "qwen3.8";
+    HttpServer server(engine, t, config);
+    server.set_chat_format(chat_format_for_arch(config.arch));
+    TEST_ASSERT(SchedulerTestHarness::start_worker(server));
+
+    const json tools = {{{"type", "function"},
+        {"function", {{"name", "write"},
+                      {"parameters", {{"type", "object"}, {"properties", json::object()}}}}}}};
+    const json body = {
+        {"model", "test"},
+        {"max_tokens", 3},
+        {"stream", true},
+        {"reasoning_effort", "high"},
+        {"tools", tools},
+        {"messages", {{{"role", "user"}, {"content", "Think only"}}}},
+    };
+    int sockets[2] = {-1, -1};
+    TEST_ASSERT(socketpair(AF_UNIX, SOCK_STREAM, 0, sockets) == 0);
+    TEST_ASSERT(SchedulerTestHarness::route_body(server, sockets[0], "/v1/chat/completions", body.dump()));
+    close(sockets[0]);
+    std::string wire;
+    char buf[4096];
+    for (ssize_t n; (n = read(sockets[1], buf, sizeof(buf))) > 0;) wire.append(buf, (size_t) n);
+    close(sockets[1]);
+
+    bool done = false;
+    const auto events = parse_chat_sse_payloads(wire, &done);
+    TEST_ASSERT(done);
+    int role_count = 0;
+    std::string reasoning, content, fr, close_kind;
+    for (const auto & ev : events) {
+        if (!ev.contains("choices") || ev["choices"].empty()) continue;
+        const auto & ch = ev["choices"][0];
+        const auto & d = ch["delta"];
+        TEST_ASSERT(!d.contains("reasoning"));
+        if (d.contains("role")) role_count++;
+        if (d.contains("reasoning_content")) reasoning += d["reasoning_content"].get<std::string>();
+        if (d.contains("content")) content += d["content"].get<std::string>();
+        if (ch.contains("finish_reason") && !ch["finish_reason"].is_null()) {
+            fr = ch["finish_reason"].get<std::string>();
+            if (ch.contains("finish_details")) {
+                close_kind = ch["finish_details"].value("close_kind", "");
+            }
+        }
+    }
+    TEST_ASSERT(role_count == 1);
+    TEST_ASSERT(!reasoning.empty());
+    TEST_ASSERT(content.empty());
+    TEST_ASSERT(fr == "length");
+    TEST_ASSERT(close_kind == "open");
+}
+
+// Routed inner request returning RoutingAdmission::busy must write 0 bytes to outer fd.
+TEST_CASE(ServerUnitFixture, test_tool_checks_streaming_routed_busy_writes_zero_bytes) {
+    ChatGoldenTokenizer tok("", kQwenControlTokens, kQwenUserDefinedTokens);
+    auto owner = std::make_unique<ScriptedReplyBackend>();
+    LuceEngine engine(std::move(owner));
+    ServerConfig config;
+    config.arch = "qwen35";
+    config.max_ctx = 32768;
+    config.prefix_cache_cap = 0;
+    config.chat_codec = "qwen3.8";
+    HttpServer server(engine, tok.tokenizer, config);
+    server.set_chat_format(chat_format_for_arch(config.arch));
+    // Stopping server forces enqueue() to return RoutingAdmission::busy immediately.
+    SchedulerTestHarness::stop(server);
+
+    const json tools = {{{"type", "function"},
+        {"function", {{"name", "write"},
+                      {"parameters", {{"type", "object"}, {"properties", json::object()}}}}}}};
+    const json body = {
+        {"model", "test"},
+        {"max_tokens", 32},
+        {"stream", true},
+        {"tools", tools},
+        {"messages", {{{"role", "user"}, {"content", "hi"}}}},
+    };
+    int sockets[2] = {-1, -1};
+    TEST_ASSERT(socketpair(AF_UNIX, SOCK_STREAM, 0, sockets) == 0);
+    RoutingAdmission admission = RoutingAdmission::handled;
+    TEST_ASSERT(SchedulerTestHarness::handle_model_request_with_admission(
+        server, sockets[0], "/v1/chat/completions", body, admission));
+    close(sockets[0]);
+    std::string wire;
+    char buf[256];
+    for (ssize_t n; (n = read(sockets[1], buf, sizeof(buf))) > 0;) wire.append(buf, (size_t) n);
+    close(sockets[1]);
+
+    TEST_ASSERT(admission == RoutingAdmission::busy);
+    TEST_ASSERT_MSG(wire.empty(), wire);
+}
+
+// Non-streaming /v1/responses reasoning output item and output_tokens_details.
+TEST_CASE(ServerUnitFixture, test_responses_non_streaming_reasoning_item) {
+    const std::vector<ToolCall> calls = {{"call_1", "ls", R"({"path":"."})"}};
+    const json with_reasoning = responses_output_items("msg_1", "Done.", calls, "Plan first.", "rs_fixed");
+    TEST_ASSERT(with_reasoning.size() == 3);
+    TEST_ASSERT(with_reasoning[0]["type"] == "reasoning");
+    TEST_ASSERT(with_reasoning[0]["id"] == "rs_fixed");
+    TEST_ASSERT(with_reasoning[0]["status"] == "completed");
+    TEST_ASSERT(with_reasoning[0]["summary"].size() == 1);
+    TEST_ASSERT(with_reasoning[0]["summary"][0]["type"] == "summary_text");
+    TEST_ASSERT(with_reasoning[0]["summary"][0]["text"] == "Plan first.");
+    TEST_ASSERT(with_reasoning[1]["type"] == "message");
+    TEST_ASSERT(with_reasoning[2]["type"] == "function_call");
+
+    const json without_reasoning = responses_output_items("msg_1", "Done.", calls);
+    TEST_ASSERT(without_reasoning.size() == 2);
+    TEST_ASSERT(without_reasoning[0]["type"] == "message");
+    TEST_ASSERT(without_reasoning[1]["type"] == "function_call");
+
+    ParsedRequest req;
+    req.format = ApiFormat::RESPONSES;
+    req.response_id = "resp_ns_reason";
+    req.model = "test-model";
+    req.prompt_tokens = {1, 2, 3};
+    GenerateResult result;
+    result.succeed();
+    const GenTimings timings{};
+    CompletionTokenCounts counts{7, 4, 3};
+    auto em = make_emitter(ApiFormat::RESPONSES, responses_turn_tools(), /*started_in_thinking=*/true);
+    em.emit_start();
+    em.emit_token("Deep thought");
+    em.emit_token("</think>");
+    em.emit_token("Answer.");
+    em.emit_finish(7, &timings, 100, true);
+    const json body = build_non_streaming_response(req, result, 100, timings, counts, em);
+    TEST_ASSERT(body["status"] == "completed");
+    TEST_ASSERT(body["output"].size() == 2);
+    TEST_ASSERT(body["output"][0]["type"] == "reasoning");
+    TEST_ASSERT(body["output"][0]["summary"][0]["text"] == "Deep thought");
+    TEST_ASSERT(body["output"][1]["type"] == "message");
+    TEST_ASSERT(body["output"][1]["content"][0]["text"] == "Answer.");
+    TEST_ASSERT(body["usage"]["output_tokens"] == 7);
+    TEST_ASSERT(body["usage"]["output_tokens_details"]["reasoning_tokens"] == 4);
+}
+
+// Streaming /v1/responses reasoning lifecycle, ordering, <think> re-entry,
+// stop-sequence REASONING flush, and response.completed.response.output alignment.
+TEST_CASE(ServerUnitFixture, test_responses_streaming_reasoning_lifecycle_and_reentry) {
+    {
+        SseEmitter em(ApiFormat::RESPONSES, "resp_stream_r", "test-model", 10,
+                      responses_turn_tools(), nullptr, {}, /*started_in_thinking=*/true);
+        std::vector<std::string> live_raw = em.emit_start();
+        for (const char * p : {
+                 "Step A. ",
+                 "Step B.",
+                 "</think>",
+                 "Answer.",
+                 "<tool_call>\n<function=ls>\n<parameter=path>\n.\n</parameter>\n</function>\n</tool_call>"}) {
+            auto c = em.emit_token(p);
+            live_raw.insert(live_raw.end(), c.begin(), c.end());
+        }
+        const std::string live_str = concat(live_raw);
+        TEST_ASSERT(live_str.find("response.reasoning_summary_part.added") != std::string::npos);
+        TEST_ASSERT(live_str.find("response.reasoning_summary_text.delta") != std::string::npos);
+        TEST_ASSERT(live_str.find("Step A.") != std::string::npos);
+
+        auto fin_raw = em.emit_finish(15);
+        std::vector<std::string> all_raw = live_raw;
+        all_raw.insert(all_raw.end(), fin_raw.begin(), fin_raw.end());
+        const auto events = parse_named_sse_events(concat(all_raw));
+
+        int expected_seq = 0;
+        std::string streamed_reasoning;
+        std::vector<std::pair<int, std::string>> added_items;
+        std::vector<std::pair<int, std::string>> done_items;
+        for (const auto & [et, d] : events) {
+            TEST_ASSERT(d.contains("sequence_number"));
+            TEST_ASSERT(d["sequence_number"].get<int>() == expected_seq++);
+            if (et == "response.reasoning_summary_text.delta") {
+                TEST_ASSERT(d["output_index"] == 0);
+                streamed_reasoning += d["delta"].get<std::string>();
+            } else if (et == "response.output_item.added") {
+                added_items.emplace_back(d["output_index"].get<int>(), d["item"]["type"].get<std::string>());
+            } else if (et == "response.output_item.done") {
+                done_items.emplace_back(d["output_index"].get<int>(), d["item"]["type"].get<std::string>());
+            }
+        }
+        TEST_ASSERT(streamed_reasoning == "Step A. Step B.");
+        TEST_ASSERT((added_items == std::vector<std::pair<int, std::string>>{
+            {0, "reasoning"}, {1, "message"}, {2, "function_call"}}));
+        TEST_ASSERT((done_items == added_items));
+        const json & completed_out = events.back().second["response"]["output"];
+        TEST_ASSERT(completed_out.size() == 3);
+        TEST_ASSERT(completed_out[0]["type"] == "reasoning");
+        TEST_ASSERT(completed_out[0]["summary"][0]["text"] == "Step A. Step B.");
+        TEST_ASSERT(completed_out[1]["type"] == "message");
+        TEST_ASSERT(completed_out[1]["content"][0]["text"] == "Answer.");
+        TEST_ASSERT(completed_out[2]["type"] == "function_call");
+    }
+
+    // <think> re-entry after content: message(0) -> reasoning(1) -> fresh message(2).
+    {
+        auto em = make_emitter(ApiFormat::RESPONSES);
+        std::vector<std::string> raw = em.emit_start();
+        for (const char * p : {"First.", "<think>Re-thought</think>", "Second."}) {
+            auto c = em.emit_token(p);
+            raw.insert(raw.end(), c.begin(), c.end());
+        }
+        auto fin = em.emit_finish(8);
+        raw.insert(raw.end(), fin.begin(), fin.end());
+        const auto events = parse_named_sse_events(concat(raw));
+        const json & out = events.back().second["response"]["output"];
+        TEST_ASSERT(out.size() == 3);
+        TEST_ASSERT(out[0]["type"] == "message");
+        TEST_ASSERT(out[0]["content"][0]["text"] == "First.");
+        TEST_ASSERT(out[1]["type"] == "reasoning");
+        TEST_ASSERT(out[1]["summary"][0]["text"] == "Re-thought");
+        TEST_ASSERT(out[2]["type"] == "message");
+        TEST_ASSERT(out[2]["content"][0]["text"] == "Second.");
+        TEST_ASSERT(out[0]["id"] != out[2]["id"]);
+    }
+
+    // Stop sequence hit inside REASONING mode on ApiFormat::RESPONSES.
+    {
+        SseEmitter em(ApiFormat::RESPONSES, "resp_stop_r", "test-model", 10,
+                      json::array(), nullptr, {"HALT"}, /*started_in_thinking=*/true);
+        std::vector<std::string> raw = em.emit_start();
+        auto c1 = em.emit_token("Thinking before HALT and after");
+        raw.insert(raw.end(), c1.begin(), c1.end());
+        TEST_ASSERT(em.stop_hit());
+        auto fin = em.emit_finish(5);
+        raw.insert(raw.end(), fin.begin(), fin.end());
+        const auto events = parse_named_sse_events(concat(raw));
+        const json & out = events.back().second["response"]["output"];
+        TEST_ASSERT(out.size() == 2);
+        TEST_ASSERT(out[0]["type"] == "reasoning");
+        TEST_ASSERT(out[0]["summary"][0]["text"] == "Thinking before ");
+        TEST_ASSERT(out[1]["type"] == "message");
+    }
+}
+
+// Multi-turn replay via normalize_chat_messages attaches non-empty reasoning items
+// while still skipping empty reasoning items.
+TEST_CASE(ServerUnitFixture, test_normalize_responses_replays_non_empty_reasoning_and_skips_empty) {
+    ToolMemory memory;
+    const json input = json::array({
+        {{"type", "message"}, {"role", "user"}, {"content", "go"}},
+        {{"type", "reasoning"}, {"id", "rs_0"}, {"summary", json::array({
+            {{"type", "summary_text"}, {"text", "Inspect directory first."}}})}},
+        {{"type", "message"}, {"role", "assistant"}, {"content", "Listing."}},
+        {{"type", "function_call"}, {"call_id", "call_1"}, {"name", "ls"}, {"arguments", R"({"path":"."})"}},
+        {{"type", "function_call_output"}, {"call_id", "call_1"}, {"output", "ok"}},
+        {{"type", "reasoning"}, {"id", "rs_empty"}, {"summary", json::array()}},
+        {{"type", "message"}, {"role", "user"}, {"content", "next"}},
+    });
+    const auto chat = normalize_chat_messages(input, ApiFormat::RESPONSES, memory);
+    TEST_ASSERT(chat.size() == 4);
+    TEST_ASSERT(chat[0].role == "user");
+    TEST_ASSERT(chat[1].role == "assistant");
+    TEST_ASSERT(chat[1].reasoning_sent);
+    TEST_ASSERT(chat[1].reasoning_content == "Inspect directory first.");
+    TEST_ASSERT(chat[1].content == "Listing.");
+    TEST_ASSERT(chat[1].tool_calls.size() == 1);
+    TEST_ASSERT(chat[2].role == "tool");
+    TEST_ASSERT(chat[3].role == "user" && chat[3].content == "next");
+}
+
+// Exact streaming vs non-streaming parity for finish_details and reasoning_tokens
+// across /v1/chat/completions, /v1/responses, and /v1/messages.
+TEST_CASE(ServerUnitFixture, test_streaming_vs_non_streaming_metadata_parity) {
+    const std::string tok_path = write_thinking_tool_tokenizer_fixture();
+    Tokenizer tokenizer;
+    TEST_ASSERT(tokenizer.load_from_gguf(tok_path.c_str()));
+    unlink(tok_path.c_str());
+
+    const int32_t eos = tokenizer.eos_chat_id();
+    const std::vector<int32_t> natural_tokens = [&] {
+        auto ids = tokenizer.encode("<think>step 1 step 2</think>\n\nDone.");
+        ids.push_back(eos);
+        return ids;
+    }();
+    const std::vector<int32_t> open_tokens = tokenizer.encode("<think>unclosed thought");
+
+    struct ParityCase {
+        std::vector<int32_t> tokens;
+        int cap;
+        bool opt_in;
+        bool budget_forced;
+        bool degenerate;
+    };
+    const std::vector<ParityCase> cases = {
+        {natural_tokens, 100, true,  false, false},
+        {natural_tokens, 100, false, false, false},
+        {open_tokens,    100, true,  false, false},
+        {open_tokens,    100, true,  true,  false},
+        {open_tokens,    100, true,  false, true},
+    };
+
+    for (const auto fmt : {ApiFormat::OPENAI_CHAT, ApiFormat::RESPONSES, ApiFormat::ANTHROPIC}) {
+        for (const auto & c : cases) {
+            const GenTimings timings{0.01, 0.02, false, 0, 10, 10, false};
+
+            // Non-streaming path via feed_non_streaming_tokens + build_non_streaming_response.
+            ParsedRequest ns_req;
+            ns_req.format = fmt;
+            ns_req.response_id = "parity_id";
+            ns_req.model = "test-model";
+            ns_req.prompt_tokens = {1, 2, 3, 4};
+            ns_req.thinking_opt_in = c.opt_in;
+            GenerateResult ns_res;
+            ns_res.succeed();
+            ns_res.tokens = c.tokens;
+            ns_res.budget_forced_close = c.budget_forced;
+            ns_res.degenerate_decode_close = c.degenerate;
+
+            SseEmitter ns_em(fmt, ns_req.response_id, ns_req.model, 4, json::array(), nullptr);
+            const CompletionTokenCounts ns_counts = feed_non_streaming_tokens(
+                ns_res.tokens, tokenizer, ns_em, c.cap, /*ignore_eos=*/false);
+            const json ns_body = build_non_streaming_response(
+                ns_req, ns_res, c.cap, timings, ns_counts, ns_em, &tokenizer);
+
+            // Streaming path via classify_generated_token + emit_token (including empty pieces).
+            SseEmitter st_em(fmt, ns_req.response_id, ns_req.model, 4, json::array(), nullptr);
+            st_em.set_thinking_opt_in(c.opt_in);
+            std::vector<std::string> raw = st_em.emit_start();
+            int gen_count = 0;
+            bool ended_on_eos = false;
+            for (const int32_t id : c.tokens) {
+                std::string piece;
+                const TokenDelivery delivery = classify_generated_token(tokenizer, st_em, id, piece);
+                if (delivery == TokenDelivery::kSkip) {
+                    ended_on_eos = true;
+                    break;
+                }
+                gen_count++;
+                auto ev = st_em.emit_token(piece, delivery == TokenDelivery::kThinkTag);
+                raw.insert(raw.end(), ev.begin(), ev.end());
+            }
+            // Also verify empty-text emit_token keeps token count parity.
+            auto fin = st_em.emit_finish((int) c.tokens.size(), &timings, c.cap, ended_on_eos,
+                                         c.degenerate, c.budget_forced);
+            raw.insert(raw.end(), fin.begin(), fin.end());
+            const std::string wire = concat(raw);
+
+            if (fmt == ApiFormat::OPENAI_CHAT) {
+                const auto events = parse_chat_sse_payloads(wire);
+                json st_fd, st_usage;
+                for (const auto & ev : events) {
+                    if (ev.contains("choices") && !ev["choices"].empty() &&
+                        ev["choices"][0].contains("finish_details")) {
+                        st_fd = ev["choices"][0]["finish_details"];
+                    }
+                    if (ev.contains("usage")) st_usage = ev["usage"];
+                }
+                TEST_ASSERT(st_usage["completion_tokens_details"]["reasoning_tokens"] ==
+                            ns_body["usage"]["completion_tokens_details"]["reasoning_tokens"]);
+                if (c.opt_in) {
+                    TEST_ASSERT(st_fd == ns_body["choices"][0]["finish_details"]);
+                    if (c.degenerate) TEST_ASSERT(st_fd["degenerate_decode"] == true);
+                } else {
+                    TEST_ASSERT(st_fd.is_null());
+                    TEST_ASSERT(!ns_body["choices"][0].contains("finish_details"));
+                }
+            } else if (fmt == ApiFormat::RESPONSES) {
+                const auto events = parse_named_sse_events(wire);
+                const json & st_resp = events.back().second["response"];
+                TEST_ASSERT(st_resp["usage"]["output_tokens_details"]["reasoning_tokens"] ==
+                            ns_body["usage"]["output_tokens_details"]["reasoning_tokens"]);
+            } else {
+                const auto events = parse_named_sse_events(wire);
+                json st_fd;
+                for (const auto & [et, d] : events) {
+                    if (et == "message_delta" && d.contains("finish_details")) {
+                        st_fd = d["finish_details"];
+                    }
+                }
+                if (c.opt_in) {
+                    TEST_ASSERT(st_fd == ns_body["finish_details"]);
+                    if (c.degenerate) TEST_ASSERT(st_fd["degenerate_decode"] == true);
+                } else {
+                    TEST_ASSERT(st_fd.is_null());
+                    TEST_ASSERT(!ns_body.contains("finish_details"));
+                }
+            }
+        }
+    }
+
+    // Empty-text token parity + unconditional reasoning_tokens without timings.
+    for (const auto fmt : {ApiFormat::OPENAI_CHAT, ApiFormat::RESPONSES}) {
+        auto em = make_emitter(fmt, json::array(), /*started_in_thinking=*/true);
+        em.emit_start();
+        (void) em.emit_token("", false);
+        (void) em.emit_token("thought", false);
+        (void) em.emit_token("</think>", true);
+        (void) em.emit_token("answer", false);
+        const std::string wire = concat(em.emit_finish(4, /*timings=*/nullptr));
+        const char * key = fmt == ApiFormat::OPENAI_CHAT
+            ? "\"completion_tokens_details\":{\"reasoning_tokens\":3}"
+            : "\"output_tokens_details\":{\"reasoning_tokens\":3}";
+        TEST_ASSERT_MSG(wire.find(key) != std::string::npos, wire);
+    }
+}
+
+// Incremental tool-call argument streaming across OPENAI_CHAT, ANTHROPIC, RESPONSES
+// for Qwen XML, DeepSeek DSML, Laguna, Inkling 2 (including zero-arg), multi-call, and typed params.
+TEST_CASE(ServerUnitFixture, test_emitter_incremental_tool_args_qwen_dsml_laguna_inkling) {
+    const json tools = json::array({
+        {{"type", "function"}, {"function", {
+            {"name", "edit_file"},
+            {"parameters", {{"type", "object"}, {"properties", {
+                {"path", {{"type", "string"}}},
+                {"count", {{"type", "integer"}}},
+                {"dry_run", {{"type", "boolean"}}},
+            }}}}}}},
+        {{"type", "function"}, {"function", {
+            {"name", "ping"},
+            {"parameters", {{"type", "object"}, {"properties", json::object()}}}}}},
+    });
+
+    auto collect_streamed = [&](ApiFormat fmt, const std::vector<std::string> & pieces,
+                                bool use_inkling = false, bool split_chars = false) {
+        SseEmitter em(fmt, "req_inc", "test-model", 10, tools, nullptr);
+        std::vector<std::string> tok_chunks = em.emit_start();
+        auto feed = [&](const std::string & s) {
+            if (use_inkling) {
+                std::string out_text;
+                const int act = em.consume_inkling_protocol_token(s, s, out_text);
+                if (act == 1) return;
+                if (act == 0) out_text = s;
+                auto c = em.emit_token(out_text, act == 3);
+                tok_chunks.insert(tok_chunks.end(), c.begin(), c.end());
+            } else {
+                auto c = em.emit_token(s);
+                tok_chunks.insert(tok_chunks.end(), c.begin(), c.end());
+            }
+        };
+        for (const auto & p : pieces) {
+            if (split_chars && !use_inkling) {
+                for (size_t i = 0; i < p.size(); i += 3) feed(p.substr(i, 3));
+            } else {
+                feed(p);
+            }
+        }
+        const std::string before_finish = concat(tok_chunks);
+        const std::string finish_str = concat(em.emit_finish(20));
+
+        std::map<int, std::string> streamed_args;
+        if (fmt == ApiFormat::OPENAI_CHAT) {
+            for (const auto & ev : parse_chat_sse_payloads(before_finish)) {
+                if (!ev.contains("choices") || ev["choices"].empty()) continue;
+                const auto & d = ev["choices"][0]["delta"];
+                if (d.contains("tool_calls")) {
+                    for (const auto & tc : d["tool_calls"]) {
+                        streamed_args[tc.value("index", 0)] += tc["function"].value("arguments", "");
+                    }
+                }
+            }
+        } else if (fmt == ApiFormat::ANTHROPIC) {
+            int cur_tool = -1;
+            std::map<int, int> block_to_tool;
+            for (const auto & [et, d] : parse_named_sse_events(before_finish)) {
+                if (et == "content_block_start" && d["content_block"]["type"] == "tool_use") {
+                    block_to_tool[d["index"].get<int>()] = ++cur_tool;
+                } else if (et == "content_block_delta" && d["delta"]["type"] == "input_json_delta") {
+                    streamed_args[block_to_tool[d["index"].get<int>()]] += d["delta"]["partial_json"].get<std::string>();
+                }
+            }
+        } else {
+            int cur_tool = -1;
+            std::map<int, int> out_to_tool;
+            for (const auto & [et, d] : parse_named_sse_events(before_finish)) {
+                if (et == "response.output_item.added" && d["item"]["type"] == "function_call") {
+                    out_to_tool[d["output_index"].get<int>()] = ++cur_tool;
+                } else if (et == "response.function_call_arguments.delta") {
+                    streamed_args[out_to_tool[d["output_index"].get<int>()]] += d["delta"].get<std::string>();
+                }
+            }
+        }
+        return std::make_tuple(em.tool_calls(), streamed_args, before_finish, finish_str);
+    };
+
+    // 1. Qwen XML (multi-call + typed params + string escaping) across all 3 formats.
+    // Feed <function=NAME> in one piece and split parameter keys/values across 3-byte chunks.
+    const std::vector<std::string> qwen_pieces = {
+        "<tool_call>\n<function=edit_file>\n",
+        "<pa", "ram", "ete", "r=p", "ath", ">\ns", "rc/", "\"ma", "in\"", ".cp", "p\n<", "/pa", "ram", "ete", "r>\n",
+        "<pa", "ram", "ete", "r=c", "oun", "t>\n", "42\n", "</p", "ara", "met", "er>", "\n<p", "ara", "met", "er=", "dry", "_ru", "n>\n", "tru", "e\n<", "/pa", "ram", "ete", "r>\n",
+        "</f", "unc", "tio", "n>\n", "</t", "ool", "_ca", "ll>", "\n<t", "ool", "_ca", "ll>", "\n<function=ping>\n",
+        "</f", "unc", "tio", "n>\n", "</t", "ool", "_ca", "ll>", "\nTr", "ail", "ing", " pr", "ose", "."
+    };
+    for (const auto fmt : {ApiFormat::OPENAI_CHAT, ApiFormat::ANTHROPIC, ApiFormat::RESPONSES}) {
+        auto [calls, streamed, before_fin, fin] = collect_streamed(fmt, qwen_pieces, false, false);
+        TEST_ASSERT(calls.size() == 2);
+        TEST_ASSERT_MSG(streamed.size() == 2,
+                        "fmt=" + std::to_string((int)fmt) + " calls=" + std::to_string(calls.size()) +
+                        " streamed=" + std::to_string(streamed.size()) + " before_fin=" + before_fin);
+        TEST_ASSERT_MSG(streamed[0] == calls[0].arguments,
+                        "fmt=" + std::to_string((int)fmt) + " streamed=" + streamed[0] +
+                        " args=" + calls[0].arguments + " before_fin=" + before_fin);
+        TEST_ASSERT(streamed[1] == calls[1].arguments);
+        const json a0 = json::parse(calls[0].arguments);
+        TEST_ASSERT(a0["path"] == "src/\"main\".cpp");
+        TEST_ASSERT(a0["count"] == 42);
+        TEST_ASSERT(a0["dry_run"] == true);
+        TEST_ASSERT(json::parse(calls[1].arguments) == json::object());
+        (void) before_fin;
+        (void) fin;
+    }
+
+    // 2. DeepSeek DSML (string="true" and string="false").
+    // Feed DSML openers intact across the space boundary (see dsml_space_boundary reproducer)
+    // and split parameter keys/values into small chunks.
+    const std::vector<std::string> dsml_pieces = {
+        "<｜DSML｜ calls>\n", "<｜DSML｜ invoke ", "name=\"edit_file\">\n",
+        "<｜DSML｜ parameter ", "name=\"path\" ", "string=\"true\">", "a/b", ".txt", "</｜DSML｜ parameter>\n",
+        "<｜DSML｜ parameter ", "name=\"count\" ", "string=\"false\">", "7", "</｜DSML｜ parameter>\n",
+        "</｜DSML｜ invoke>\n", "</｜DSML｜ calls>"
+    };
+    for (const auto fmt : {ApiFormat::OPENAI_CHAT, ApiFormat::ANTHROPIC, ApiFormat::RESPONSES}) {
+        auto [calls, streamed, before_fin, fin] = collect_streamed(fmt, dsml_pieces, false, false);
+        TEST_ASSERT(calls.size() == 1);
+        TEST_ASSERT_MSG(streamed[0] == calls[0].arguments,
+                        "fmt=" + std::to_string((int)fmt) + " streamed=" + streamed[0] +
+                        " args=" + calls[0].arguments + " before_fin=" + before_fin);
+        const json a0 = json::parse(calls[0].arguments);
+        TEST_ASSERT(a0["path"] == "a/b.txt");
+        TEST_ASSERT(a0["count"] == 7);
+        (void) before_fin;
+        (void) fin;
+    }
+
+    // 3. Laguna / Bailing (trimmed leading/trailing arg_value whitespace).
+    const std::string laguna =
+        "<tool_call>edit_file<arg_key>path</arg_key><arg_value>  trim.txt  </arg_value>"
+        "<arg_key>count</arg_key><arg_value> 9 </arg_value></tool_call>";
+    for (const auto fmt : {ApiFormat::OPENAI_CHAT, ApiFormat::ANTHROPIC, ApiFormat::RESPONSES}) {
+        auto [calls, streamed, before_fin, fin] = collect_streamed(fmt, {laguna}, false, true);
+        TEST_ASSERT(calls.size() == 1);
+        TEST_ASSERT_MSG(streamed[0] == calls[0].arguments,
+                        "fmt=" + std::to_string((int)fmt) + " streamed=" + streamed[0] +
+                        " args=" + calls[0].arguments + " before_fin=" + before_fin);
+        const json a0 = json::parse(calls[0].arguments);
+        TEST_ASSERT(a0["path"] == "trim.txt");
+        TEST_ASSERT(a0["count"] == 9);
+        (void) before_fin;
+        (void) fin;
+    }
+
+    // 4. Inkling 2 JSON (normal args and zero-arg {"name":"ping"}).
+    for (const auto fmt : {ApiFormat::OPENAI_CHAT, ApiFormat::ANTHROPIC, ApiFormat::RESPONSES}) {
+        auto [calls, streamed, before_fin, fin] = collect_streamed(
+            fmt,
+            {"<|content_invoke_tool_json|>", "{\"name\":\"edit_file\",", "\"args\":{\"path\":", "\"ink.txt\",", "\"count\":3}}", "<|end_message|>"},
+            /*use_inkling=*/true);
+        TEST_ASSERT(calls.size() == 1);
+        TEST_ASSERT_MSG(streamed[0] == calls[0].arguments,
+                        "fmt=" + std::to_string((int)fmt) + " streamed=" + streamed[0] +
+                        " args=" + calls[0].arguments + " before_fin=" + before_fin);
+        TEST_ASSERT(json::parse(calls[0].arguments) == json({{"path", "ink.txt"}, {"count", 3}}));
+        (void) before_fin;
+        (void) fin;
+
+        auto [zcalls, zstreamed, zb, zf] = collect_streamed(
+            fmt,
+            {"<|content_invoke_tool_json|>", "{\"name\":\"ping\"}", "<|end_message|>"},
+            /*use_inkling=*/true);
+        TEST_ASSERT(zcalls.size() == 1);
+        TEST_ASSERT(zstreamed[0] == "{}");
+        TEST_ASSERT(zcalls[0].arguments == "{}");
+        (void) zb;
+        (void) zf;
+    }
+}
+
+// Safety fallbacks: tool_choice="none", tool_from_reasoning_, undeclared tools,
+// QuotedCall containing <function=, and cut-off call after header opened.
+TEST_CASE(ServerUnitFixture, test_emitter_incremental_tool_safety_fallbacks) {
+    const json tools = weather_tools();
+
+    // 1. tool_choice "none": never emit tool calls on wire.
+    {
+        SseEmitter em(ApiFormat::OPENAI_CHAT, "req_none", "test-model", 10,
+                      tools, nullptr, {}, false, /*tool_calls_allowed=*/false);
+        auto out = em.emit_start();
+        auto c = em.emit_token("<tool_call>\n<function=terminal>\n<parameter=command>\nls\n</parameter>\n</function>\n</tool_call>");
+        auto f = em.emit_finish(10);
+        out.insert(out.end(), c.begin(), c.end());
+        out.insert(out.end(), f.begin(), f.end());
+        TEST_ASSERT(em.tool_calls().empty());
+        TEST_ASSERT(concat(out).find("\"tool_calls\"") == std::string::npos);
+    }
+
+    // 2. Quoted <tool_call> inside <think> before </think> (tool_from_reasoning_).
+    {
+        auto em = make_emitter(ApiFormat::OPENAI_CHAT, tools, /*started_in_thinking=*/true);
+        auto s = em.emit_start();
+        auto t1 = em.emit_token("I could call <tool_call><function=terminal><parameter=command>ls</parameter></function></tool_call>");
+        // Nothing tool-related emitted while still inside thinking.
+        TEST_ASSERT(concat(t1).find("\"tool_calls\"") == std::string::npos);
+        auto t2 = em.emit_token("</think>Plain answer.");
+        auto f = em.emit_finish(10);
+        const std::string all = concat(s) + concat(t1) + concat(t2) + concat(f);
+        TEST_ASSERT(all.find("Plain answer.") != std::string::npos);
+    }
+
+    // 3. Undeclared tool name: dropped, not streamed, dropped_tool_call() == true.
+    {
+        auto em = make_emitter(ApiFormat::OPENAI_CHAT, tools);
+        auto s = em.emit_start();
+        auto t = em.emit_token("<tool_call>\n<function=undeclared_fn>\n<parameter=x>\n1\n</parameter>\n</function>\n</tool_call>");
+        auto f = em.emit_finish(10);
+        TEST_ASSERT(em.tool_calls().empty());
+        TEST_ASSERT(em.dropped_tool_call());
+        TEST_ASSERT((concat(s) + concat(t) + concat(f)).find("undeclared_fn") == std::string::npos);
+    }
+
+    // 4. QuotedCall (balanced): <parameter=command> containing <function=fake></function>.
+    {
+        auto em = make_emitter(ApiFormat::OPENAI_CHAT, tools);
+        em.emit_start();
+        auto t = em.emit_token(
+            "<tool_call>\n<function=terminal>\n<parameter=command>\necho \"<function=fake></function>\"\n"
+            "</parameter>\n</function>\n</tool_call>");
+        auto f = em.emit_finish(12);
+        TEST_ASSERT(em.tool_calls().size() == 1);
+        TEST_ASSERT(em.tool_calls()[0].name == "terminal");
+        TEST_ASSERT(json::parse(em.tool_calls()[0].arguments)["command"] ==
+                    "echo \"<function=fake></function>\"");
+        (void) t;
+        (void) f;
+    }
+
+    // 5. Cut-off call on RESPONSES after header opened -> incomplete item + dropped_tool_call().
+    {
+        auto em = make_emitter(ApiFormat::RESPONSES, tools);
+        std::vector<std::string> raw = em.emit_start();
+        auto t = em.emit_token("<tool_call>\n<function=terminal>\n<parameter=command>\necho hi");
+        raw.insert(raw.end(), t.begin(), t.end());
+        auto f = em.emit_finish(/*completion_tokens=*/10, nullptr, /*generation_cap=*/10);
+        raw.insert(raw.end(), f.begin(), f.end());
+        TEST_ASSERT(em.tool_calls().empty());
+        TEST_ASSERT(em.dropped_tool_call());
+        const auto events = parse_named_sse_events(concat(raw));
+        TEST_ASSERT(events.back().first == "response.incomplete");
+        const json & resp = events.back().second["response"];
+        TEST_ASSERT(resp["incomplete_details"]["reason"] == "max_output_tokens");
+        TEST_ASSERT(resp["output"].size() == 2);
+        TEST_ASSERT(resp["output"][0]["type"] == "message");
+        TEST_ASSERT(resp["output"][1]["type"] == "function_call");
+        TEST_ASSERT(resp["output"][1]["status"] == "incomplete");
+    }
+}
+
+// Qwen <tool_call><function=NAME> split across tokens must stream
+// arguments incrementally rather than re-entering wrapped HEADER and falling back to TOOL_BUFFER.
+TEST_CASE(ServerUnitFixture, test_emitter_incremental_tool_split_qwen_function_header) {
+    const json tools = weather_tools();
+    SseEmitter em(ApiFormat::OPENAI_CHAT, "req_split_hdr", "test-model", 10, tools, nullptr);
+    (void) em.emit_start();
+    std::string before_fin;
+    for (const char * p : {
+             "<tool_call>\n", "<function=ter", "minal>\n",
+             "<parameter=command>\n", "echo hi\n", "</parameter>\n",
+             "</function>\n</tool_call>"}) {
+        before_fin += concat(em.emit_token(p));
+    }
+    TEST_ASSERT_MSG(before_fin.find("echo hi") != std::string::npos, before_fin);
+    (void) em.emit_finish(12);
+    TEST_ASSERT(em.tool_calls().size() == 1);
+}
+
+// DeepSeek DSML token ending right after "<｜DSML｜ " must set
+// prefix_wait=true in match_dsml_prefix() rather than falling back to TOOL_BUFFER.
+TEST_CASE(ServerUnitFixture, test_emitter_incremental_tool_dsml_space_boundary) {
+    const json tools = weather_tools();
+    SseEmitter em(ApiFormat::OPENAI_CHAT, "req_dsml_sp", "test-model", 10, tools, nullptr);
+    (void) em.emit_start();
+    std::string before_fin;
+    for (const char * p : {
+             "<｜DSML｜ ", "calls>\n",
+             "<｜DSML｜ ", "invoke name=\"terminal\">\n",
+             "<｜DSML｜ parameter name=\"command\" string=\"true\">echo hi</｜DSML｜ parameter>\n",
+             "</｜DSML｜ invoke>\n</｜DSML｜ calls>"}) {
+        before_fin += concat(em.emit_token(p));
+    }
+    TEST_ASSERT_MSG(before_fin.find("echo hi") != std::string::npos, before_fin);
+    (void) em.emit_finish(12);
+    TEST_ASSERT(em.tool_calls().size() == 1);
+}
+
+// Unclosed <function= inside a string parameter value (e.g., echo "<function=fake>")
+// must parse cleanly like parse_tool_calls() rather than leaving inc_quote_depth_ > 0 and dropping the call.
+TEST_CASE(ServerUnitFixture, test_emitter_incremental_tool_quoted_unclosed_function_tag) {
+    const json tools = weather_tools();
+    const std::string xml =
+        "<tool_call>\n<function=terminal>\n<parameter=command>\necho \"<function=fake>\"\n"
+        "</parameter>\n</function>\n</tool_call>";
+    const auto parsed = parse_tool_calls(xml, tools);
+    TEST_ASSERT(parsed.tool_calls.size() == 1);
+    TEST_ASSERT(json::parse(parsed.tool_calls[0].arguments)["command"] == "echo \"<function=fake>\"");
+
+    auto em = make_emitter(ApiFormat::OPENAI_CHAT, tools);
+    em.emit_start();
+    (void) em.emit_token(xml);
+    (void) em.emit_finish(12);
+    TEST_ASSERT(em.tool_calls().size() == 1);
+    TEST_ASSERT(em.tool_calls()[0].name == "terminal");
+    TEST_ASSERT(json::parse(em.tool_calls()[0].arguments)["command"] == "echo \"<function=fake>\"");
+}
+
+// Multi-byte UTF-8 holdback boundary inside PARAM_STR must not
+// slice mid-codepoint (causing nlohmann::json UTF-8 errors) across any format or API.
+TEST_CASE(ServerUnitFixture, test_emitter_incremental_tool_utf8_holdback_boundaries) {
+    const json tools = json::array({
+        {{"type", "function"}, {"function", {
+            {"name", "write_file"},
+            {"parameters", {{"type", "object"}, {"properties", {
+                {"content", {{"type", "string"}}},
+                {"path", {{"type", "string"}}},
+            }}}}}}},
+    });
+    const std::string emoji = "\xF0\x9F\x98\x80";  // 😀 (4-byte UTF-8)
+    const std::string cjk = "\xE4\xB8\xAD\xE6\x96\x87\xE6\xB5\x8B\xE8\xAF\x95";  // 中文测试
+
+    for (const auto fmt : {ApiFormat::OPENAI_CHAT, ApiFormat::ANTHROPIC, ApiFormat::RESPONSES}) {
+        // Test 1-byte-at-a-time across padding lengths that place emoji right on holdback boundary.
+        for (const int pad : {0, 1, 2, 3, 13, 14, 15, 16}) {
+            const std::string val = std::string((size_t) pad, 'a') + emoji + std::string(20, 'b');
+            const std::string xml =
+                "<tool_call>\n<function=write_file>\n<parameter=content>\n" + val +
+                "\n</parameter>\n</function>\n</tool_call>\nTrailing.";
+            SseEmitter em(fmt, "req_utf8", "test-model", 10, tools, nullptr);
+            (void) em.emit_start();
+            std::string before_fin;
+            for (size_t i = 0; i < xml.size(); ++i) {
+                before_fin += concat(em.emit_token(xml.substr(i, 1)));
+            }
+            TEST_ASSERT(!before_fin.empty());
+            if (fmt == ApiFormat::OPENAI_CHAT) {
+                TEST_ASSERT(before_fin.find("\"tool_calls\"") != std::string::npos);
+            } else if (fmt == ApiFormat::ANTHROPIC) {
+                TEST_ASSERT(before_fin.find("\"input_json_delta\"") != std::string::npos);
+            } else {
+                TEST_ASSERT(before_fin.find("response.function_call_arguments.delta") != std::string::npos);
+            }
+            (void) em.emit_finish(20);
+            TEST_ASSERT(em.tool_calls().size() == 1);
+            TEST_ASSERT(json::parse(em.tool_calls()[0].arguments)["content"] == val);
+        }
+
+        // Also test multi-byte emoji + CJK across Qwen XML, DeepSeek DSML, and Laguna.
+        const std::string mixed = "hello " + emoji + " " + cjk + " 123456789012345";
+        const std::vector<std::string> payloads = {
+            "<tool_call>\n<function=write_file>\n<parameter=content>\n" + mixed + "\n</parameter>\n</function>\n</tool_call>\n",
+            "<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"write_file\">\n<｜DSML｜ parameter name=\"content\" string=\"true\">" + mixed + "</｜DSML｜ parameter>\n</｜DSML｜ invoke>\n</｜DSML｜ calls>",
+            "<tool_call>write_file<arg_key>content</arg_key><arg_value>" + mixed + "</arg_value></tool_call>",
+        };
+        for (const auto & p : payloads) {
+            SseEmitter em(fmt, "req_utf8_mix", "test-model", 10, tools, nullptr);
+            (void) em.emit_start();
+            std::string before_fin;
+            for (size_t i = 0; i < p.size(); i += 2) {
+                before_fin += concat(em.emit_token(p.substr(i, 2)));
+            }
+            TEST_ASSERT(!before_fin.empty());
+            (void) em.emit_finish(20);
+            TEST_ASSERT(em.tool_calls().size() == 1);
+            TEST_ASSERT(json::parse(em.tool_calls()[0].arguments)["content"] == mixed);
+        }
+    }
+}
+
+// DSML <｜DSML｜ invoke> with JSON object body (and mixed/split invokes)
+// must fall back cleanly rather than dropping the call, matching parse_tool_calls().
+TEST_CASE(ServerUnitFixture, test_emitter_incremental_dsml_json_object_body) {
+    const json tools = json::array({
+        {{"type", "function"}, {"function", {
+            {"name", "edit_file"},
+            {"parameters", {{"type", "object"}, {"properties", {
+                {"key", {{"type", "string"}}},
+                {"path", {{"type", "string"}}},
+                {"count", {{"type", "integer"}}},
+            }}}}}}},
+        {{"type", "function"}, {"function", {
+            {"name", "ping"},
+            {"parameters", {{"type", "object"}, {"properties", json::object()}}}}}},
+    });
+
+    const std::string single =
+        "<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"edit_file\">{\"key\":\"val\"}</｜DSML｜ invoke>\n</｜DSML｜ calls>";
+    const auto parsed_single = parse_tool_calls(single, tools);
+    TEST_ASSERT(parsed_single.tool_calls.size() == 1);
+    TEST_ASSERT(json::parse(parsed_single.tool_calls[0].arguments) == json({{"key", "val"}}));
+
+    for (const auto fmt : {ApiFormat::OPENAI_CHAT, ApiFormat::ANTHROPIC, ApiFormat::RESPONSES}) {
+        SseEmitter em(fmt, "req_dsml_json", "test-model", 10, tools, nullptr);
+        std::vector<std::string> raw = em.emit_start();
+        for (size_t i = 0; i < single.size(); i += 5) {
+            auto c = em.emit_token(single.substr(i, 5));
+            raw.insert(raw.end(), c.begin(), c.end());
+        }
+        auto fin = em.emit_finish(15);
+        raw.insert(raw.end(), fin.begin(), fin.end());
+        TEST_ASSERT(em.tool_calls().size() == 1);
+        TEST_ASSERT(em.tool_calls()[0].name == "edit_file");
+        TEST_ASSERT(json::parse(em.tool_calls()[0].arguments) == json({{"key", "val"}}));
+        TEST_ASSERT(!em.dropped_tool_call());
+        TEST_ASSERT(concat(raw).find("val") != std::string::npos);
+    }
+
+    // Multi-invoke mix: JSON-bodied invoke followed by parameter-based invoke.
+    const std::string mixed =
+        "<｜DSML｜ calls>\n"
+        "<｜DSML｜ invoke name=\"edit_file\">{\"path\":\"a.txt\",\"count\":2}</｜DSML｜ invoke>\n"
+        "<｜DSML｜ invoke name=\"ping\"></｜DSML｜ invoke>\n"
+        "</｜DSML｜ calls>";
+    SseEmitter em(ApiFormat::OPENAI_CHAT, "req_dsml_mix", "test-model", 10, tools, nullptr);
+    (void) em.emit_start();
+    for (const char * p : {
+             "<｜DSML｜ calls>\n",
+             "<｜DSML｜ invoke name=\"edit_file\">",
+             "{\"path\":\"a.txt\",", "\"count\":2}", "</｜DSML｜ invoke>\n",
+             "<｜DSML｜ invoke name=\"ping\"></｜DSML｜ invoke>\n",
+             "</｜DSML｜ calls>"}) {
+        (void) em.emit_token(p);
+    }
+    (void) em.emit_finish(20);
+    TEST_ASSERT(em.tool_calls().size() == 2);
+    TEST_ASSERT(em.tool_calls()[0].name == "edit_file");
+    TEST_ASSERT(json::parse(em.tool_calls()[0].arguments) == json({{"path", "a.txt"}, {"count", 2}}));
+    TEST_ASSERT(em.tool_calls()[1].name == "ping");
+    TEST_ASSERT(json::parse(em.tool_calls()[1].arguments) == json::object());
+}
+
+// PARAM_QUOTED_HOLD handles bare Qwen and wrapped Laguna values
+// containing unclosed call openers without swallowing trailing prose or close tags.
+TEST_CASE(ServerUnitFixture, test_emitter_incremental_quoted_hold_bare_qwen_and_wrapped_laguna) {
+    const json tools = json::array({
+        {{"type", "function"}, {"function", {
+            {"name", "write_file"},
+            {"parameters", {{"type", "object"}, {"properties", {
+                {"content", {{"type", "string"}}},
+                {"path", {{"type", "string"}}},
+            }}}}}}},
+    });
+
+    // Bare Qwen with unclosed <function=ping> inside content + trailing prose containing </parameter>.
+    {
+        const std::string bare_qwen =
+            "<function=write_file>\n<parameter=content>\nsee <function=ping> here\n</parameter>\n"
+            "<parameter=path>\nx.txt\n</parameter>\n</function>\nNote: ignore </parameter> in prose.";
+        SseEmitter em(ApiFormat::OPENAI_CHAT, "req_qhold_qwen", "test-model", 10, tools, nullptr);
+        (void) em.emit_start();
+        for (size_t i = 0; i < bare_qwen.size(); i += 7) {
+            (void) em.emit_token(bare_qwen.substr(i, 7));
+        }
+        (void) em.emit_finish(20);
+        TEST_ASSERT(em.tool_calls().size() == 1);
+        TEST_ASSERT(em.tool_calls()[0].name == "write_file");
+        const json args = json::parse(em.tool_calls()[0].arguments);
+        TEST_ASSERT_MSG(args["content"] == "see <function=ping> here", args.dump());
+        TEST_ASSERT_MSG(args["path"] == "x.txt", args.dump());
+        TEST_ASSERT_MSG(em.accumulated_text() == "Note: ignore </parameter> in prose.", em.accumulated_text());
+    }
+
+    // Wrapped Laguna with unclosed <tool_call> inside content + trailing prose containing </arg_value>.
+    {
+        const std::string wrapped_laguna =
+            "<tool_call>write_file<arg_key>content</arg_key><arg_value>see <tool_call>x</arg_value>"
+            "<arg_key>path</arg_key><arg_value>x.txt</arg_value></tool_call>Note </arg_value>.";
+        SseEmitter em(ApiFormat::OPENAI_CHAT, "req_qhold_lag", "test-model", 10, tools, nullptr);
+        (void) em.emit_start();
+        for (size_t i = 0; i < wrapped_laguna.size(); i += 7) {
+            (void) em.emit_token(wrapped_laguna.substr(i, 7));
+        }
+        (void) em.emit_finish(20);
+        TEST_ASSERT(em.tool_calls().size() == 1);
+        TEST_ASSERT(em.tool_calls()[0].name == "write_file");
+        const json args = json::parse(em.tool_calls()[0].arguments);
+        TEST_ASSERT_MSG(args["content"] == "see <tool_call>x", args.dump());
+        TEST_ASSERT_MSG(args["path"] == "x.txt", args.dump());
+        TEST_ASSERT_MSG(em.accumulated_text() == "Note </arg_value>.", em.accumulated_text());
+    }
+}
+
+// parse_tool_calls() parity edge cases:
+// (a) wrapped Qwen missing </function>; (b) two <function=...> inside one <tool_call>...</tool_call>;
+// (c) DSML parameter with omitted string attribute and surrounding whitespace.
+TEST_CASE(ServerUnitFixture, test_emitter_parse_tool_calls_parity_edge_cases) {
+    const json tools = json::array({
+        {{"type", "function"}, {"function", {
+            {"name", "edit_file"},
+            {"parameters", {{"type", "object"}, {"properties", {
+                {"k", {{"type", "string"}}},
+                {"path", {{"type", "string"}}},
+            }}}}}}},
+        {{"type", "function"}, {"function", {
+            {"name", "ping"},
+            {"parameters", {{"type", "object"}, {"properties", json::object()}}}}}},
+    });
+
+    // (a) Wrapped Qwen missing </function>
+    {
+        const std::string xml =
+            "<tool_call>\n<function=edit_file>\n<parameter=k>\nv\n</parameter>\n</tool_call>";
+        SseEmitter em(ApiFormat::OPENAI_CHAT, "req_missing_fn_end", "test-model", 10, tools, nullptr);
+        (void) em.emit_start();
+        for (size_t i = 0; i < xml.size(); i += 5) (void) em.emit_token(xml.substr(i, 5));
+        (void) em.emit_finish(12);
+        TEST_ASSERT(em.tool_calls().size() == 1);
+        TEST_ASSERT(em.tool_calls()[0].name == "edit_file");
+        TEST_ASSERT(json::parse(em.tool_calls()[0].arguments)["k"] == "v");
+        TEST_ASSERT_MSG(em.accumulated_text().empty(), em.accumulated_text());
+    }
+
+    // (b) Two <function=...> inside one <tool_call>...</tool_call>
+    {
+        const std::string xml =
+            "<tool_call>\n<function=edit_file>\n<parameter=path>\na.txt\n</parameter>\n</function>\n"
+            "<function=ping>\n</function>\n</tool_call>";
+        SseEmitter em(ApiFormat::OPENAI_CHAT, "req_two_fns_one_tc", "test-model", 10, tools, nullptr);
+        (void) em.emit_start();
+        for (size_t i = 0; i < xml.size(); i += 6) (void) em.emit_token(xml.substr(i, 6));
+        (void) em.emit_finish(15);
+        TEST_ASSERT(em.tool_calls().size() == 2);
+        TEST_ASSERT(em.tool_calls()[0].name == "edit_file");
+        TEST_ASSERT(json::parse(em.tool_calls()[0].arguments)["path"] == "a.txt");
+        TEST_ASSERT(em.tool_calls()[1].name == "ping");
+        TEST_ASSERT(json::parse(em.tool_calls()[1].arguments) == json::object());
+        TEST_ASSERT_MSG(em.accumulated_text().empty(), em.accumulated_text());
+    }
+
+    // (c) DSML parameter with omitted string attribute trims surrounding whitespace.
+    {
+        const std::string dsml =
+            "<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"edit_file\">\n"
+            "<｜DSML｜ parameter name=\"path\">  a.txt  </｜DSML｜ parameter>\n"
+            "</｜DSML｜ invoke>\n</｜DSML｜ calls>";
+        SseEmitter em(ApiFormat::OPENAI_CHAT, "req_dsml_no_str_attr", "test-model", 10, tools, nullptr);
+        (void) em.emit_start();
+        std::string before_fin;
+        for (size_t i = 0; i < dsml.size(); i += 4) before_fin += concat(em.emit_token(dsml.substr(i, 4)));
+        (void) em.emit_finish(12);
+        TEST_ASSERT(em.tool_calls().size() == 1);
+        TEST_ASSERT(json::parse(em.tool_calls()[0].arguments)["path"] == "a.txt");
+        // Streamed fragments must not include trimmed leading/trailing whitespace.
+        TEST_ASSERT(before_fin.find("\"  a.txt") == std::string::npos);
+        TEST_ASSERT(before_fin.find("a.txt  \"") == std::string::npos);
+    }
+}
+
+// Skipped undeclared DSML invoke (with its parameters) amidst declared invokes
+// must neither emit the undeclared call/parameters nor disrupt subsequent declared invokes.
+TEST_CASE(ServerUnitFixture, test_emitter_incremental_dsml_skips_undeclared_parameter) {
+    const json tools = json::array({
+        {{"type", "function"}, {"function", {
+            {"name", "edit_file"},
+            {"parameters", {{"type", "object"}, {"properties", {
+                {"path", {{"type", "string"}}},
+            }}}}}}},
+        {{"type", "function"}, {"function", {
+            {"name", "ping"},
+            {"parameters", {{"type", "object"}, {"properties", json::object()}}}}}},
+    });
+    const std::string dsml =
+        "<｜DSML｜ calls>\n"
+        "<｜DSML｜ invoke name=\"edit_file\">\n"
+        "<｜DSML｜ parameter name=\"path\" string=\"true\">first.txt</｜DSML｜ parameter>\n"
+        "</｜DSML｜ invoke>\n"
+        "<｜DSML｜ invoke name=\"undeclared_helper\">\n"
+        "<｜DSML｜ parameter name=\"secret_param\" string=\"true\">should_not_emit</｜DSML｜ parameter>\n"
+        "<｜DSML｜ parameter name=\"count\" string=\"false\">99</｜DSML｜ parameter>\n"
+        "</｜DSML｜ invoke>\n"
+        "<｜DSML｜ invoke name=\"ping\"></｜DSML｜ invoke>\n"
+        "</｜DSML｜ calls>";
+    SseEmitter em(ApiFormat::OPENAI_CHAT, "req_dsml_skip_undec", "test-model", 10, tools, nullptr);
+    std::vector<std::string> raw = em.emit_start();
+    for (size_t i = 0; i < dsml.size(); i += 5) {
+        auto c = em.emit_token(dsml.substr(i, 5));
+        raw.insert(raw.end(), c.begin(), c.end());
+    }
+    auto fin = em.emit_finish(20);
+    raw.insert(raw.end(), fin.begin(), fin.end());
+    const std::string wire = concat(raw);
+    TEST_ASSERT(em.tool_calls().size() == 2);
+    TEST_ASSERT(em.tool_calls()[0].name == "edit_file");
+    TEST_ASSERT(json::parse(em.tool_calls()[0].arguments)["path"] == "first.txt");
+    TEST_ASSERT(em.tool_calls()[1].name == "ping");
+    TEST_ASSERT(json::parse(em.tool_calls()[1].arguments) == json::object());
+    TEST_ASSERT(wire.find("undeclared_helper") == std::string::npos);
+    TEST_ASSERT(wire.find("secret_param") == std::string::npos);
+    TEST_ASSERT(wire.find("should_not_emit") == std::string::npos);
+}
+
+TEST_CASE(ServerUnitFixture, test_incremental_tool_edge_cases) {
+    const json tools = json::array({
+        {{"type", "function"}, {"function", {
+            {"name", "run"},
+            {"parameters", {{"type", "object"}, {"properties", {
+                {"code", {{"type", "string"}}},
+                {"n", {{"type", json::array({"string", "integer"})}}},
+            }}}}}}},
+    });
+
+    // 1. Inkling trailing comma, unclosed outer JSON, or trailing junk before
+    //    <|end_message|> must not commit, must set dropped_tool_call(), and must
+    //    emit response.incomplete without falsely reporting max_output_tokens.
+    for (const std::string & bad : {
+            std::string("<|content_invoke_tool_json|>{\"name\":\"run\",\"args\":{\"code\":\"x\",}}<|end_message|>"),
+            std::string("<|content_invoke_tool_json|>{\"name\":\"run\",\"args\":{\"code\":\"x\"}"),
+            std::string("<|content_invoke_tool_json|>{\"name\":\"run\",\"args\":{}}junk<|end_message|>")}) {
+        SseEmitter em(ApiFormat::RESPONSES, "resp_bad_ink", "test-model", 10, tools, nullptr);
+        std::string wire = concat(em.emit_start());
+        for (size_t i = 0; i < bad.size(); i += 7) wire += concat(em.emit_token(bad.substr(i, 7)));
+        wire += concat(em.emit_finish(12, nullptr, -1, /*ended_on_eos=*/true));
+        TEST_ASSERT(em.tool_calls().empty());
+        TEST_ASSERT(em.has_incomplete_tool_call());
+        TEST_ASSERT(em.dropped_tool_call());
+        TEST_ASSERT(em.accumulated_text().find("junk") == std::string::npos);
+        TEST_ASSERT(wire.find("event: response.incomplete\n") != std::string::npos);
+        TEST_ASSERT(wire.find("event: response.completed\n") == std::string::npos);
+        TEST_ASSERT(wire.find("\"max_output_tokens\"") == std::string::npos);
+    }
+
+    // Inkling outer object with extra sibling keys after args commits cleanly.
+    {
+        const std::string body =
+            "{\"name\":\"run\",\"args\":{\"code\":\"ok\"},\"id\":\"call_x\"}<|end_message|>";
+        SseEmitter em(ApiFormat::OPENAI_CHAT, "req_ink_extra", "test-model", 10, tools, nullptr);
+        (void) em.emit_start();
+        (void) em.emit_token("<|content_invoke_tool_json|>");
+        for (size_t i = 0; i < body.size(); i += 6) (void) em.emit_token(body.substr(i, 6));
+        (void) em.emit_finish(12);
+        TEST_ASSERT(em.tool_calls().size() == 1);
+        TEST_ASSERT(json::parse(em.tool_calls()[0].arguments)["code"] == "ok");
+    }
+
+    // 2. Qwen wrapped string parameter containing literal "</parameter></function> trailing"
+    //    must not terminate early.
+    {
+        const std::string qwen =
+            "<tool_call>\n<function=run>\n<parameter=code>\n"
+            "before </parameter></function> after"
+            "\n</parameter>\n</function>\n</tool_call>";
+        SseEmitter em(ApiFormat::OPENAI_CHAT, "req_qwen_lit", "test-model", 10, tools, nullptr);
+        (void) em.emit_start();
+        for (size_t i = 0; i < qwen.size(); i += 5) (void) em.emit_token(qwen.substr(i, 5));
+        (void) em.emit_finish(15);
+        TEST_ASSERT(em.tool_calls().size() == 1);
+        TEST_ASSERT(json::parse(em.tool_calls()[0].arguments)["code"] ==
+                    "before </parameter></function> after");
+    }
+
+    // 3. Qwen union schema ["string", "integer"] coerces "7" to integer 7 (matching ChatCodec).
+    {
+        const std::string qwen =
+            "<tool_call>\n<function=run>\n<parameter=n>\n7\n</parameter>\n</function>\n</tool_call>";
+        SseEmitter em(ApiFormat::OPENAI_CHAT, "req_qwen_union", "test-model", 10, tools, nullptr);
+        (void) em.emit_start();
+        for (size_t i = 0; i < qwen.size(); i += 4) (void) em.emit_token(qwen.substr(i, 4));
+        (void) em.emit_finish(10);
+        TEST_ASSERT(em.tool_calls().size() == 1);
+        const json args = json::parse(em.tool_calls()[0].arguments);
+        TEST_ASSERT(args["n"].is_number_integer() && args["n"].get<int>() == 7);
+    }
+
+    // 4. DSML 2nd invoke with JSON body after a streamed 1st invoke retains both calls.
+    {
+        const std::string dsml =
+            "<｜DSML｜tool_calls>\n"
+            "<｜DSML｜invoke name=\"run\">\n"
+            "<｜DSML｜parameter name=\"code\" string=\"true\">first</｜DSML｜parameter>\n"
+            "</｜DSML｜invoke>\n"
+            "<｜DSML｜invoke name=\"run\">{\"code\":\"second\"}</｜DSML｜invoke>\n"
+            "</｜DSML｜tool_calls>";
+        SseEmitter em(ApiFormat::OPENAI_CHAT, "req_dsml_json2", "test-model", 10, tools, nullptr);
+        (void) em.emit_start();
+        for (size_t i = 0; i < dsml.size(); i += 6) (void) em.emit_token(dsml.substr(i, 6));
+        (void) em.emit_finish(15);
+        TEST_ASSERT(em.tool_calls().size() == 2);
+        TEST_ASSERT(json::parse(em.tool_calls()[0].arguments)["code"] == "first");
+        TEST_ASSERT(json::parse(em.tool_calls()[1].arguments)["code"] == "second");
+    }
+
+    // 5. Stripped Laguna call followed by "</arg_value> Done" and EOS keeps both call and prose.
+    {
+        const std::string lag = "run<arg_key>code</arg_key><arg_value>hi</arg_value> Done";
+        SseEmitter em(ApiFormat::OPENAI_CHAT, "req_lag_done", "test-model", 10, tools, nullptr);
+        (void) em.emit_start();
+        for (size_t i = 0; i < lag.size(); i += 5) (void) em.emit_token(lag.substr(i, 5));
+        (void) em.emit_finish(12);
+        TEST_ASSERT(em.tool_calls().size() == 1);
+        TEST_ASSERT(json::parse(em.tool_calls()[0].arguments)["code"] == "hi");
+        TEST_ASSERT(em.accumulated_text() == "Done");
+    }
+
+    // 6. Real <think> boundary token right after a completed Qwen call or a
+    //    pending stripped-Laguna </arg_value> enters REASONING (counted as reasoning).
+    for (const std::string & call_prefix : {
+            std::string("<tool_call>\n<function=run>\n<parameter=code>\nx\n</parameter>\n</function>\n</tool_call>"),
+            std::string("run<arg_key>code</arg_key><arg_value>x</arg_value>")}) {
+        SseEmitter em(ApiFormat::OPENAI_CHAT, "req_think_after_call", "test-model", 10, tools, nullptr);
+        em.set_think_tags_are_tokens(true);
+        (void) em.emit_start();
+        (void) em.emit_token(call_prefix);
+        (void) em.emit_token("<think>", /*think_tag=*/true);
+        (void) em.emit_token("more thought");
+        (void) em.emit_token("</think>", /*think_tag=*/true);
+        (void) em.emit_token("final");
+        (void) em.emit_finish(12);
+        TEST_ASSERT(em.tool_calls().size() == 1);
+        TEST_ASSERT(em.reasoning_text().find("more thought") != std::string::npos);
+        TEST_ASSERT(em.accumulated_text().find("<think>") == std::string::npos);
+        TEST_ASSERT(em.accumulated_text() == "final");
+        TEST_ASSERT(em.reasoning_token_count() == 3);
+    }
+}
+
+TEST_CASE(ServerUnitFixture, test_responses_sdk_and_finish_details_edge_cases) {
+    // 1. response.created includes output:[], output_text.delta/.done include logprobs:[].
+    {
+        SseEmitter em(ApiFormat::RESPONSES, "resp_sdk", "test-model", 10, json::array(), nullptr);
+        const std::string s0 = concat(em.emit_start());
+        const std::string s1 = concat(em.emit_token("hello world from responses streaming"));
+        const std::string s2 = concat(em.emit_finish(5));
+        TEST_ASSERT(s0.find("\"output\":[]") != std::string::npos);
+        TEST_ASSERT(s1.find("\"type\":\"response.output_text.delta\"") != std::string::npos);
+        TEST_ASSERT(s1.find("\"logprobs\":[]") != std::string::npos);
+        TEST_ASSERT(s2.find("\"type\":\"response.output_text.done\"") != std::string::npos);
+        TEST_ASSERT(s2.find("\"logprobs\":[]") != std::string::npos);
+    }
+
+    // 2. Non-streaming Responses preserves emitter's ordered items (call then message).
+    {
+        const json tools = json::array({
+            {{"type", "function"}, {"function", {
+                {"name", "ping"},
+                {"parameters", {{"type", "object"}, {"properties", json::object()}}}}}},
+        });
+        SseEmitter em(ApiFormat::RESPONSES, "resp_order", "test-model", 10, tools, nullptr);
+        std::string wire = concat(em.emit_start());
+        wire += concat(em.emit_token("<tool_call><function=ping></function></tool_call>After call"));
+        wire += concat(em.emit_finish(10));
+        ParsedRequest req;
+        req.format = ApiFormat::RESPONSES;
+        req.response_id = "resp_order";
+        req.model = "test-model";
+        GenerateResult gr;
+        GenTimings gt;
+        const json resp = build_non_streaming_response(
+            req, gr, 64, gt, emitter_token_counts(em, 10), em, nullptr);
+        // Must preserve exact generation order (matching response.completed.output):
+        // empty message -> function_call -> trailing "After call" message.
+        TEST_ASSERT(resp["output"].size() == 3);
+        TEST_ASSERT(resp["output"][0]["type"] == "message");
+        TEST_ASSERT(resp["output"][1]["type"] == "function_call");
+        TEST_ASSERT(resp["output"][2]["type"] == "message");
+        TEST_ASSERT(resp["output"][2]["content"][0]["text"] == "After call");
+    }
+
+    // 3. Reasoning-only Responses history item retains role="assistant".
+    {
+        const json input = json::array({
+            {{"type", "message"}, {"role", "user"}, {"content", "hi"}},
+            {{"type", "reasoning"}, {"summary", json::array({{{"type", "summary_text"}, {"text", "thought only"}}})}},
+            {{"type", "message"}, {"role", "user"}, {"content", "next"}},
+        });
+        ToolMemory tm;
+        const auto msgs = normalize_chat_messages(input, ApiFormat::RESPONSES, tm);
+        TEST_ASSERT(msgs.size() == 3);
+        TEST_ASSERT(msgs[1].role == "assistant");
+        TEST_ASSERT(msgs[1].reasoning_content == "thought only");
+    }
+
+    // 4. Re-entering <think> after prose reports close_kind="open", accurate phase counts,
+    //    and finish_details.total_tokens == thinking_tokens + content_tokens (excluding skipped EOS).
+    {
+        SseEmitter em(ApiFormat::OPENAI_CHAT, "req_reenter", "test-model", 10, json::array(), nullptr);
+        em.set_thinking_opt_in(true);
+        (void) em.emit_start();
+        (void) em.emit_token("prose1");
+        (void) em.emit_token("prose2");
+        (void) em.emit_token("<think>");
+        (void) em.emit_token("deep1");
+        (void) em.emit_token("deep2");
+        // Pass completion_tokens=6 (5 emitted + 1 skipped EOS).
+        const std::string fin = concat(em.emit_finish(6, nullptr, 100, true));
+        const size_t fd_pos = fin.find("\"finish_details\":");
+        TEST_ASSERT(fd_pos != std::string::npos);
+        const json fd = build_finish_details_json(em, false, false);
+        TEST_ASSERT(fd["close_kind"] == "open");
+        TEST_ASSERT(fd["thinking_tokens"] == 3);
+        TEST_ASSERT(fd["content_tokens"] == 2);
+        TEST_ASSERT(fd["total_tokens"] == 5);
+    }
 }
 
 #if !defined(_WIN32)  // socketpair(), close(), unlink()
