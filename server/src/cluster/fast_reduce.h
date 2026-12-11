@@ -71,6 +71,10 @@ public:
 
     bool ok() const;
 
+    // For a process about to exit: frees a GPU parked on a peer that is gone
+    // now, not at the stall limit.
+    static void release();
+
     // It stalled or lost its peer: it drains the GPU and exits soon, and
     // until then submits do nothing.
     bool failed() const;

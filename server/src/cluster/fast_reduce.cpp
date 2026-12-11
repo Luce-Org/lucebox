@@ -271,6 +271,9 @@ struct FastReduceImpl {
     }
 };
 
+static std::atomic<bool> g_release{false};
+void FastReduce::release() { g_release.store(true); }
+
 FastReduce::FastReduce() : p_(new FastReduceImpl()) {}
 uint32_t * FastReduceImpl::pub_counter(hipStream_t stm, int slot, int kind) {
     int dev = 0;
@@ -529,6 +532,7 @@ bool FastReduce::init(const Config & cfg, std::string * err) {
                 if (++spins < 200000ull) continue;
                 spins = 0;
                 std::this_thread::yield();
+                if (g_release.load()) release_and_exit(oldest_in_flight(next));
                 if (!handed_out && s.seq.load() >= next) {
                     handed_out = true;
                     handed_t0 = std::chrono::steady_clock::now();
@@ -858,6 +862,7 @@ bool FastReduce::init(const Config &, std::string * err) {
 void FastReduce::shutdown() {}
 bool FastReduce::ok() const { return false; }
 bool FastReduce::failed() const { return false; }
+void FastReduce::release() {}
 bool FastReduce::submit(float *, size_t, void *, bool, bool) { return false; }
 bool FastReduce::submit_from_root(float *, size_t, void *, int, bool, bool) { return false; }
 bool FastReduce::exchange_host(const float *, float *, size_t, const std::function<bool()> &) { return false; }
