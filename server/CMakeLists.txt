@@ -1786,6 +1786,17 @@ if(LUCE_TESTS)
             ggml ${LUCE_GGML_BACKEND_TARGET} ggml-base)
         # Registered through the CppUnit list below.
     endif()
+    if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/test/unit/test_hc_boundary.cpp")
+        # GGML_OP_HC_BOUNDARY (qwen4exp K1/K2) CPU + CUDA/HIP gate: F64 accuracy,
+        # T=1..8 width invariance, and S2 pre-quantized Q8_1 MMVQ parity.
+        add_executable(test_hc_boundary test/unit/test_hc_boundary.cpp)
+        target_include_directories(test_hc_boundary PRIVATE
+            ${CMAKE_CURRENT_SOURCE_DIR}/deps/llama.cpp/ggml/include
+            ${CMAKE_CURRENT_SOURCE_DIR}/deps/llama.cpp/ggml/src)
+        target_link_libraries(test_hc_boundary PRIVATE
+            ggml ${LUCE_GGML_BACKEND_TARGET} ggml-base ggml-cpu)
+        list(APPEND _raw_unit_test_targets test_hc_boundary)
+    endif()
     if(LUCE_GPU_BACKEND STREQUAL "hip" AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/test/unit/test_ds4_moe_combine_cuda.cpp")
         add_executable(test_ds4_moe_combine_cuda test/unit/test_ds4_moe_combine_cuda.cpp)
         set_source_files_properties(test/unit/test_ds4_moe_combine_cuda.cpp PROPERTIES LANGUAGE HIP)
