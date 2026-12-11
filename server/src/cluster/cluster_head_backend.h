@@ -123,7 +123,7 @@ private:
                                        const common::DaemonIO & io,
                                        int restore_slot);
     bool broadcast_op(BackendOpKind kind, std::vector<int64_t> args);
-    bool gather_reports(uint64_t request_id, uint32_t steps);
+    bool gather_reports(uint64_t request_id, uint32_t steps, uint32_t deadline_ms);
 
     // A dead peer used to be noticed only between forwards. With the
     // in-graph all-reduce nothing on the host waits for a

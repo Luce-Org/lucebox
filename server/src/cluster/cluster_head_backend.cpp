@@ -31,6 +31,10 @@ constexpr int kWatchdogPeriodMs   = 250;
 // error response is written before the supervisor takes the process.
 constexpr int kFatalExitGraceMs   = 2000;
 constexpr int kAbortCodeRequest   = 3;   // a rank failed the request
+// How long a worker gets to report a request that failed on rank 0. One that
+// is in step reports at once; one left waiting in an exchange cannot. Below
+// the fast reduce's stall release (15 s), after which that one reports too.
+constexpr uint32_t kFailedReportMs = 10000;
 
 // Self-test sizes: 1000 x 64 KiB, 43 x 16 MiB.
 constexpr int    kSelftestIters   = 1000;
@@ -437,7 +441,8 @@ GenerateResult ClusterHeadBackend::run_request(const GenerateRequest & req, cons
         if (result.ok()) result.fail(GenerateErrorCode::DecodeFailed, "cluster: RequestEnd failed");
         return result;
     }
-    if (!gather_reports(request_id, end.steps)) {
+    const uint32_t report_ms = result.ok() ? cfg_.timeout_ms : std::min(cfg_.timeout_ms, kFailedReportMs);
+    if (!gather_reports(request_id, end.steps, report_ms)) {
         request_fatal_exit("RequestReport gather: " + last_report_.error, kAbortCodeControl,
                            request_id);
         if (result.ok()) result.fail(GenerateErrorCode::DecodeFailed, "cluster: report gather failed");
@@ -446,7 +451,7 @@ GenerateResult ClusterHeadBackend::run_request(const GenerateRequest & req, cons
     return result;
 }
 
-bool ClusterHeadBackend::gather_reports(uint64_t request_id, uint32_t steps) {
+bool ClusterHeadBackend::gather_reports(uint64_t request_id, uint32_t steps, uint32_t deadline_ms) {
     last_report_.steps = steps;
     last_report_.ranks.assign((size_t) cfg_.size, RequestReportMsg{});
     RequestReportMsg & head = last_report_.ranks[0];
@@ -468,7 +473,7 @@ bool ClusterHeadBackend::gather_reports(uint64_t request_id, uint32_t steps) {
 
     std::vector<Frame> frames;
     std::string err;
-    if (!control_.gather(MsgType::RequestReport, cfg_.timeout_ms, frames, &err)) {
+    if (!control_.gather(MsgType::RequestReport, deadline_ms, frames, &err)) {
         last_report_.error = err;
         return false;
     }
