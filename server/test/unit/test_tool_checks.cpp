@@ -280,6 +280,83 @@ static void test_sse() {
     for (const auto & event : events) {
         CHECK(event["id"] == "chatcmpl-1");
         CHECK(event["object"] == "chat.completion.chunk");
+        if (event.contains("choices") && !event["choices"].empty()) {
+            const json & delta = event["choices"][0]["delta"];
+            CHECK(!delta.contains("reasoning"));
+        }
+    }
+}
+
+static void test_sse_live_reasoning_flags_and_finish_details() {
+    auto parse_sse = [](const std::string & sse) {
+        std::vector<json> events;
+        size_t at = 0;
+        while ((at = sse.find("data: ", at)) != std::string::npos) {
+            const size_t end = sse.find("\n\n", at);
+            const std::string data = sse.substr(at + 6, end - at - 6);
+            if (data != "[DONE]") events.push_back(json::parse(data));
+            at = end;
+        }
+        return events;
+    };
+
+    const json finish_details = {
+        {"close_kind", "natural"},
+        {"thinking_tokens", 11},
+        {"content_tokens", 5},
+        {"total_tokens", 16},
+    };
+    json response = {
+        {"id", "chatcmpl-live"}, {"object", "chat.completion"}, {"created", 9}, {"model", "m"},
+        {"choices", json::array({{
+            {"index", 0}, {"finish_reason", "tool_calls"},
+            {"finish_details", finish_details},
+            {"message", {{"role", "assistant"}, {"content", "Checked."},
+                         {"reasoning_content", "live thought"},
+                         {"reasoning", "live thought"},
+                         {"tool_calls", json::array({call("call_1", "get_order", "{}")})}}},
+        }})},
+        {"usage", {
+            {"prompt_tokens", 4}, {"completion_tokens", 16}, {"total_tokens", 20},
+            {"completion_tokens_details", {{"reasoning_tokens", 11}}},
+        }},
+    };
+
+    // When role and reasoning_content were already streamed live, only checked
+    // content, tool_calls, finish_reason + finish_details, and usage are emitted.
+    const std::string tail_only = as_sse(response, /*include_reasoning=*/false, /*include_role=*/false);
+    const auto tail_events = parse_sse(tail_only);
+    CHECK(tail_events.size() == 4);
+    CHECK(tail_events[0]["choices"][0]["delta"]["content"] == "Checked.");
+    CHECK(tail_events[1]["choices"][0]["delta"]["tool_calls"][0]["id"] == "call_1");
+    CHECK(tail_events[2]["choices"][0]["finish_reason"] == "tool_calls");
+    CHECK(tail_events[2]["choices"][0]["finish_details"] == finish_details);
+    CHECK(tail_events[3]["usage"]["completion_tokens_details"]["reasoning_tokens"] == 11);
+    for (const auto & event : tail_events) {
+        if (event.contains("choices") && !event["choices"].empty()) {
+            const json & delta = event["choices"][0]["delta"];
+            CHECK(!delta.contains("role"));
+            CHECK(!delta.contains("reasoning_content"));
+            CHECK(!delta.contains("reasoning"));
+        }
+    }
+
+    // include_reasoning=false with include_role=true emits role once, no reasoning.
+    const auto role_no_reason = parse_sse(as_sse(response, /*include_reasoning=*/false, /*include_role=*/true));
+    CHECK(role_no_reason.size() == 5);
+    CHECK(role_no_reason[0]["choices"][0]["delta"]["role"] == "assistant");
+    CHECK(role_no_reason[1]["choices"][0]["delta"]["content"] == "Checked.");
+    CHECK(role_no_reason[3]["choices"][0]["finish_details"] == finish_details);
+
+    // Without finish_details in choice (or null), finish_details is omitted on wire.
+    json no_fd = response;
+    no_fd["choices"][0].erase("finish_details");
+    const auto no_fd_events = parse_sse(as_sse(no_fd));
+    for (const auto & event : no_fd_events) {
+        if (event.contains("choices") && !event["choices"].empty()) {
+            CHECK(!event["choices"][0].contains("finish_details"));
+            CHECK(!event["choices"][0]["delta"].contains("reasoning"));
+        }
     }
 }
 
@@ -293,6 +370,7 @@ int main() {
     test_fresh_calls();
     test_note();
     test_sse();
+    test_sse_live_reasoning_flags_and_finish_details();
     std::printf("test_tool_checks: %d checks passed\n", g_checks);
     return 0;
 }

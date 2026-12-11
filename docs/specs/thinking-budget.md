@@ -538,7 +538,9 @@ Field semantics:
 - **`finish_details`** — see §6.2.
 
 The three `message.*` reasoning fields carry identical strings. They
-are emitted together; clients should not assume they will diverge.
+are emitted together on non-streaming Chat Completions replies;
+clients should not assume they will diverge. For streaming Chat
+Completions deltas, see §8.
 
 ### 6.2 `finish_details`
 
@@ -568,7 +570,10 @@ an additional `finish_details` object alongside the standard OpenAI
 clients that don't know about it ignore it.
 
 `finish_details` is omitted when the request did not opt into the
-budget envelope (no `thinking:{type:"enabled"}`).
+budget envelope (no `thinking:{type:"enabled"}` or `reasoning.effort`).
+When opted in, it appears on `choices[0].finish_details` for OpenAI
+Chat Completions and at the top level of the response for Anthropic
+Messages.
 
 ### 6.3 Response timings
 
@@ -641,14 +646,39 @@ version adds it; not emitted today.
 
 ## 8. Streaming
 
-Streaming responses (`stream: true`) honor the same configuration
-knobs and emit the same reasoning text via the format-appropriate
-SSE deltas (OpenAI `delta.reasoning_content`, Anthropic
-`content_block_delta` with `thinking_delta`, OpenRouter
-`delta.reasoning`).
+Streaming responses (`stream: true`) follow the same budget and
+close-strategy rules as non-streaming responses and emit reasoning live
+as tokens arrive:
 
-`finish_details` is emitted in the final chunk for OpenAI Chat and
-in the terminal `message_delta` event for Anthropic.
+- **OpenAI Chat Completions (`/v1/chat/completions`)**: streams
+  `choices[0].delta.reasoning_content` by default. Unlike non-streaming
+  `message` objects (§6.1), streaming chunks do not duplicate
+  `delta.reasoning` alongside `delta.reasoning_content`. When
+  `tool_checks` runs on a request with `tools`,
+  `delta.reasoning_content` still streams live (including across any
+  check or retry pass), while post-`</think>` `content` and
+  `tool_calls` are held until the check gate completes.
+- **Anthropic Messages (`/v1/messages`)**: streams `content_block_delta`
+  events with `thinking_delta` inside a `thinking` content block.
+- **OpenAI Responses (`/v1/responses`)**: streams `reasoning` output
+  items using `response.output_item.added`,
+  `response.reasoning_summary_part.added`,
+  `response.reasoning_summary_text.delta`,
+  `response.reasoning_summary_text.done`,
+  `response.reasoning_summary_part.done`, and `response.output_item.done`.
+  Non-streaming responses emit the same completed `reasoning` item with
+  `summary: [{"type": "summary_text", "text": "..."}]`.
+
+Terminal streaming payloads match non-streaming metadata:
+
+- **Reasoning token counts**: emitted in
+  `usage.completion_tokens_details.reasoning_tokens` on the final Chat
+  Completions usage chunk and in
+  `response.usage.output_tokens_details.reasoning_tokens` on the
+  Responses `response.completed` / `response.incomplete` event.
+- **`finish_details`**: when opted into the budget envelope, emitted on
+  the final Chat Completions choice chunk (`choices[0].finish_details`)
+  and at the top level of the Anthropic `message_delta` event.
 
 ## 9. Out of scope
 

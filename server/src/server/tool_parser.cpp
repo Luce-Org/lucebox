@@ -22,6 +22,7 @@
 #include "tool_parser.h"
 
 #include <algorithm>
+#include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
@@ -210,13 +211,17 @@ size_t tool_syntax_holdback(const json & tools) {
 }
 
 // Check if a function name is in the allowed tools list.
-static bool tool_allowed(const json & tools, const std::string & name) {
+bool is_tool_allowed(const json & tools, const std::string & name) {
     if (tools.is_null() || !tools.is_array() || tools.empty()) return true;
     for (const auto & t : tools) {
         const auto & fn = t.contains("function") ? t["function"] : t;
         if (fn.is_object() && fn.value("name", "") == name) return true;
     }
     return false;
+}
+
+static bool tool_allowed(const json & tools, const std::string & name) {
+    return is_tool_allowed(tools, name);
 }
 
 // Find parameter schema properties for a function.
@@ -248,48 +253,94 @@ json tool_parameter_properties(const json & tools, const std::string & name) {
 }
 
 // Convert a string value to its JSON-schema-typed equivalent.
-static json convert_param_value(const std::string & val, const std::string & key,
-                                const json & props) {
+json coerce_tool_param_value(const std::string & val, const std::string & key,
+                             const json & props, bool python_literals) {
     if (!props.contains(key)) return val == "null" ? nullptr : json(val);
 
     const auto & cfg = props[key];
     std::string ptype = "string";
+    bool allows_null = false;
     if (cfg.is_object() && cfg.contains("type")) {
         const auto & t = cfg["type"];
         if (t.is_string()) {
             ptype = t.get<std::string>();
+            allows_null = (ptype == "null");
         } else if (t.is_array()) {
             // JSON Schema allows "type": ["string","null"]; take the first
             // non-null string entry instead of throwing.
+            bool picked = false;
             for (const auto & e : t) {
-                if (e.is_string() && e.get<std::string>() != "null") {
-                    ptype = e.get<std::string>();
-                    break;
+                if (!e.is_string()) continue;
+                const std::string s = e.get<std::string>();
+                if (s == "null") {
+                    allows_null = true;
+                } else if (!picked) {
+                    ptype = s;
+                    picked = true;
                 }
             }
+            if (!picked && allows_null) ptype = "null";
+        }
+    } else if (cfg.is_object()) {
+        for (const char * branch_key : {"anyOf", "oneOf"}) {
+            if (!cfg.contains(branch_key) || !cfg[branch_key].is_array()) continue;
+            bool picked = false;
+            for (const auto & b : cfg[branch_key]) {
+                if (!b.is_object() || !b.contains("type")) continue;
+                const auto & bt = b["type"];
+                if (bt.is_string()) {
+                    const std::string s = bt.get<std::string>();
+                    if (s == "null") {
+                        allows_null = true;
+                    } else if (!picked) {
+                        ptype = s;
+                        picked = true;
+                    }
+                }
+            }
+            if (picked || allows_null) break;
         }
     }
 
+    const bool is_null_lit = (val == "null") || (python_literals && val == "None");
+    if (allows_null && is_null_lit) return nullptr;
+
     // string types
-    if (ptype == "string" || ptype == "str" || ptype == "enum") return val;
-    if (val == "null") return nullptr;
+    if (ptype == "string" || ptype == "str" || ptype == "enum" || ptype == "text") return val;
+    if (is_null_lit) return nullptr;
 
     // integer types
     if (ptype.substr(0, 3) == "int" || ptype == "integer") {
-        try { return std::stol(val); } catch (...) { return val; }
+        try {
+            size_t idx = 0;
+            long long v = std::stoll(val, &idx);
+            if (idx == val.size()) return v;
+            return val;
+        } catch (...) { return val; }
     }
 
     // number / float
     if (ptype == "number" || ptype.substr(0, 5) == "float") {
         try {
-            double f = std::stod(val);
-            if (f == (double)(long)f) return (long)f;
-            return f;
+            size_t idx = 0;
+            double f = std::stod(val, &idx);
+            if (idx == val.size()) {
+                if (std::isfinite(f) && f >= -9223372036854775808.0 &&
+                    f < 9223372036854775808.0 && f == std::trunc(f)) {
+                    return (long long)f;
+                }
+                return f;
+            }
+            return val;
         } catch (...) { return val; }
     }
 
     // boolean
     if (ptype == "boolean" || ptype == "bool") {
+        if (python_literals) {
+            if (val == "True") return true;
+            if (val == "False") return false;
+        }
         std::string lower = val;
         std::transform(lower.begin(), lower.end(), lower.begin(), ::tolower);
         return lower == "true";
@@ -302,6 +353,158 @@ static json convert_param_value(const std::string & val, const std::string & key
 
     // fallback: try JSON parse, then return as string
     try { return json::parse(val); } catch (...) { return val; }
+}
+
+static json convert_param_value(const std::string & val, const std::string & key,
+                                const json & props) {
+    return coerce_tool_param_value(val, key, props, false);
+}
+
+namespace {
+
+void qwen_schema_types(const json & schema, std::vector<std::string> & types, int depth = 0) {
+    if (!schema.is_object() || depth > 4) return;
+    const auto add = [&](std::string type) {
+        if (type == "str" || type == "text" || type == "enum") type = "string";
+        else if (type == "int") type = "integer";
+        else if (type == "float") type = "number";
+        else if (type == "bool") type = "boolean";
+        else if (type == "dict") type = "object";
+        else if (type == "list") type = "array";
+        if (std::find(types.begin(), types.end(), type) == types.end()) types.push_back(std::move(type));
+    };
+    const auto type_of = [](const json & v) -> std::string {
+        if (v.is_string()) return "string";
+        if (v.is_boolean()) return "boolean";
+        if (v.is_number_integer()) return "integer";
+        if (v.is_number()) return "number";
+        if (v.is_null()) return "null";
+        return v.is_array() ? "array" : "object";
+    };
+    if (schema.contains("type")) {
+        const auto & t = schema["type"];
+        if (t.is_string()) add(t.get<std::string>());
+        for (const auto & e : t.is_array() ? t : json::array()) {
+            if (e.is_string()) add(e.get<std::string>());
+        }
+    }
+    for (const char * key : {"anyOf", "oneOf", "allOf"}) {
+        const auto branches = schema.find(key);
+        if (branches == schema.end() || !branches->is_array()) continue;
+        for (const auto & branch : *branches) qwen_schema_types(branch, types, depth + 1);
+    }
+    if (schema.contains("enum") && schema["enum"].is_array()) {
+        for (const auto & v : schema["enum"]) add(type_of(v));
+    }
+    if (schema.contains("const")) add(type_of(schema["const"]));
+}
+
+bool qwen_schema_accepts(const json & schema, const json & value, int depth = 0) {
+    if (!schema.is_object() || depth > 8) return true;
+    if (schema.contains("type")) {
+        const auto & t = schema["type"];
+        const auto is = [&](const std::string & type) {
+            if (type == "null") return value.is_null();
+            if (type == "boolean") return value.is_boolean();
+            if (type == "integer") {
+                return value.is_number_integer() ||
+                       (value.is_number_float() && value.get<double>() == std::trunc(value.get<double>()));
+            }
+            if (type == "number") return value.is_number();
+            if (type == "string") return value.is_string();
+            if (type == "object") return value.is_object();
+            if (type == "array") return value.is_array();
+            return true;
+        };
+        bool any = false;
+        if (t.is_string()) any = is(t.get<std::string>());
+        for (const auto & e : t.is_array() ? t : json::array()) {
+            if (e.is_string() && is(e.get<std::string>())) any = true;
+        }
+        if ((t.is_string() || t.is_array()) && !any) return false;
+    }
+    if (schema.contains("enum") && schema["enum"].is_array() &&
+        std::find(schema["enum"].begin(), schema["enum"].end(), value) == schema["enum"].end()) {
+        return false;
+    }
+    if (schema.contains("const") && schema["const"] != value) return false;
+    const auto count = [&](const char * key) {
+        const auto branches = schema.find(key);
+        if (branches == schema.end() || !branches->is_array()) return -1;
+        return (int) std::count_if(branches->begin(), branches->end(), [&](const json & branch) {
+            return qwen_schema_accepts(branch, value, depth + 1);
+        });
+    };
+    if (count("anyOf") == 0 || count("oneOf") == 0) return false;
+    if (const auto all = schema.find("allOf"); all != schema.end() && all->is_array()) {
+        for (const auto & branch : *all) {
+            if (!qwen_schema_accepts(branch, value, depth + 1)) return false;
+        }
+    }
+    return true;
+}
+
+nlohmann::ordered_json qwen_typed_value(const std::string & text,
+                                        const std::vector<std::string> & types,
+                                        bool python) {
+    const auto allows = [&](const char * type) {
+        return std::find(types.begin(), types.end(), type) != types.end();
+    };
+    if (allows("null") && (text == "null" || (python && text == "None"))) return nullptr;
+    if (allows("boolean")) {
+        if (text == "true" || (python && text == "True")) return true;
+        if (text == "false" || (python && text == "False")) return false;
+    }
+    const auto parsed = nlohmann::ordered_json::parse(text, nullptr, false);
+    if (!parsed.is_discarded()) {
+        if (allows("integer")) {
+            if (parsed.is_number_integer()) return parsed;
+            if (parsed.is_number_float()) {
+                const double d = parsed.get<double>();
+                if (d >= -9223372036854775808.0 && d < 9223372036854775808.0 && d == std::trunc(d)) {
+                    return (int64_t) d;
+                }
+            }
+        }
+        if (allows("number") && parsed.is_number()) return parsed;
+        if (allows("object") && parsed.is_object()) return parsed;
+        if (allows("array") && parsed.is_array()) return parsed;
+    }
+    static const char * const kKnown[] = {"null", "boolean", "integer", "number", "object", "array", "string"};
+    const bool unknown = std::any_of(types.begin(), types.end(), [](const std::string & type) {
+        return std::none_of(std::begin(kKnown), std::end(kKnown), [&](const char * k) { return type == k; });
+    });
+    return unknown && !parsed.is_discarded() ? parsed : nlohmann::ordered_json(text);
+}
+
+}  // namespace
+
+nlohmann::ordered_json qwen_parameter_value(const std::string & text,
+                                            const json & properties,
+                                            const std::string & key,
+                                            bool python) {
+    const auto schema = properties.find(key);
+    if (schema == properties.end()) return text == "null" ? nlohmann::ordered_json() : nlohmann::ordered_json(text);
+    std::vector<std::string> types;
+    qwen_schema_types(*schema, types);
+    if (types.empty()) return text;
+    nlohmann::ordered_json value = qwen_typed_value(text, types, python);
+    if (!qwen_schema_accepts(*schema, json::parse(value.dump())) &&
+        qwen_schema_accepts(*schema, json(text))) {
+        return text;
+    }
+    return value;
+}
+
+bool qwen_schema_guarantees_string(const json & properties, const std::string & key) {
+    if (!properties.is_object()) return false;
+    const auto schema = properties.find(key);
+    if (schema == properties.end() || !schema->is_object()) return false;
+    std::vector<std::string> types;
+    qwen_schema_types(*schema, types);
+    // Empty types -> qwen_parameter_value returns text as a string.
+    // Otherwise guaranteed string only when the sole collected type is "string".
+    return types.empty() || (types.size() == 1 && types[0] == "string");
 }
 
 // ─── Removal tracking ───────────────────────────────────────────────────
