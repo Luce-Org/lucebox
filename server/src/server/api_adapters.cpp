@@ -523,7 +523,7 @@ json build_openai_completion_response(
     };
     if (req.thinking_opt_in) {
         choice["finish_details"] = build_finish_details_json(
-            emitter, counts.total, result.budget_forced_close,
+            emitter, result.budget_forced_close,
             result.degenerate_decode_close);
     }
 
@@ -634,7 +634,7 @@ json build_anthropic_response(
     };
     if (req.thinking_opt_in) {
         resp["finish_details"] = build_finish_details_json(
-            emitter, counts.total, result.budget_forced_close,
+            emitter, result.budget_forced_close,
             result.degenerate_decode_close);
     }
     return resp;

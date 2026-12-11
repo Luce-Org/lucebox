@@ -359,6 +359,7 @@ public:
             : version == QwenVersion::k36 ? "qwen3.6/1"
                                           : "qwen3.5/1") {}
     const std::string & id() const override { return id_; }
+    bool qwen_python_literals() const override { return version_ == QwenVersion::k35; }
     // The template trims content and reasoning.
     std::vector<std::string> tool_call_openers() const override { return {"<tool_call>"}; }
 

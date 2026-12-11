@@ -270,6 +270,9 @@ private:
                               const std::string & name, int call_idx);
     void emit_tool_call_arg_delta(std::vector<std::string> & out, const std::string & fragment,
                                   int call_idx);
+    void emit_tool_call_finish_events(std::vector<std::string> & out, int output_index,
+                                      const std::string & call_id, const std::string & name,
+                                      const std::string & arguments, bool completed);
     void emit_tool_call_end(std::vector<std::string> & out, bool completed);
 
     // Emit the text the tool parser left around the calls in tool_buffer_.
@@ -366,51 +369,66 @@ private:
     std::vector<json> resp_emitted_items_;
 
     // Incremental tool-call streaming state
-    bool         inc_tool_active_ = false;
-    IncToolFormat inc_fmt_ = IncToolFormat::NONE;
-    IncToolState inc_state_ = IncToolState::HEADER;
-    std::string  inc_buf_;
-    bool         inc_call_started_ = false;
-    bool         inc_any_call_started_ = false;
-    int          inc_call_idx_ = 0;
-    int          inc_resp_output_index_ = -1;
-    std::string  inc_call_id_;
-    std::string  inc_call_name_;
-    std::string  inc_accumulated_args_;
-    std::string  inc_param_key_;
-    std::string  inc_param_buf_;
-    bool         inc_param_is_str_ = false;
-    bool         inc_param_prefix_pending_ = false;
-    int          inc_param_count_ = 0;
-    bool         inc_qwen_wrapped_ = false;
-    bool         inc_qwen_saw_fn_tag_ = false;
-    int          inc_qwen_lead_nl_ = 0; // 0=done, 1=check \r or \n, 2=saw \r wait \n
-    bool         inc_laguna_wrapped_ = false;
-    bool         inc_trim_ws_ = false;
-    bool         inc_laguna_lead_ws_ = false;
-    std::string  inc_laguna_ws_hold_;
-    std::string  inc_dsml_str_attr_;
-    std::string  inc_json_close_tag_;
-    bool         inc_json_allow_zero_arg_ = false;
-    int          inc_json_brace_depth_ = 0;
-    bool         inc_json_in_str_ = false;
-    bool         inc_json_escape_ = false;
-    bool         inc_json_outer_closed_ = false;
-    int          inc_json_outer_depth_ = 0;
-    bool         inc_json_outer_in_str_ = false;
-    bool         inc_json_outer_escape_ = false;
-    std::string  inc_json_outer_tail_;
-    bool         inc_truncated_call_ = false;
-    std::string  inc_pending_tail_;
-    std::string  inc_lookahead_ws_;
-    std::string  inc_qhold_tail_;
-    std::string  inc_qhold_close_;
-    std::string  inc_qhold_ws_;
-    size_t       inc_qhold_scan_ = 0;
-    int          inc_quote_depth_ = 0;
-    int          inc_quote_tc_depth_ = 0;
-    size_t       inc_scan_pos_ = 0;
-    bool         inc_skipping_undeclared_ = false;
+    struct JsonBraceScanner {
+        int  depth = 0;
+        bool in_str = false;
+        bool escape = false;
+        // Scan `buf` until a matching '}' drops `depth` to 0; returns its index or npos.
+        size_t scan_object_end(const std::string & buf);
+    };
+    struct IncToolStateData {
+        bool             active = false;
+        IncToolFormat    fmt = IncToolFormat::NONE;
+        IncToolState     state = IncToolState::HEADER;
+        std::string      buf;
+        bool             call_started = false;
+        int              resp_output_index = -1;
+        std::string      call_id;
+        std::string      call_name;
+        std::string      accumulated_args;
+        std::string      param_key;
+        std::string      param_buf;
+        bool             param_is_str = false;
+        bool             param_prefix_pending = false;
+        int              param_count = 0;
+        bool             qwen_wrapped = false;
+        bool             qwen_saw_fn_tag = false;
+        int              qwen_lead_nl = 0; // 0=done, 1=check \r or \n, 2=saw \r wait \n
+        bool             laguna_wrapped = false;
+        bool             trim_ws = false;
+        bool             laguna_lead_ws = false;
+        std::string      laguna_ws_hold;
+        std::string      dsml_str_attr;
+        std::string      param_close_tag;  // XML parameter close tag held in lookahead
+        std::string      json_close_tag;   // outer close tag for JSON_WRAP formats
+        bool             json_allow_zero_arg = false;
+        JsonBraceScanner json_args;
+        bool             json_outer_closed = false;
+        JsonBraceScanner json_outer;
+        std::string      json_outer_tail;
+        std::string      pending_tail;
+        std::string      lookahead_ws;
+        std::string      qhold_tail;
+        std::string      qhold_close;
+        std::string      qhold_ws;
+        size_t           qhold_scan = 0;
+        int              quote_depth = 0;
+        int              quote_tc_depth = 0;
+        size_t           scan_pos = 0;
+        bool             skipping_undeclared = false;
+
+        bool can_exit_on_think_tag() const {
+            return active &&
+                   (state == IncToolState::AFTER_CALL ||
+                    (fmt == IncToolFormat::LAGUNA && !laguna_wrapped &&
+                     state == IncToolState::PARAM_LOOKAHEAD));
+        }
+    };
+    // Stream-lifetime incremental counters (persist across sequential calls / resets).
+    bool             inc_any_call_started_ = false;
+    int              inc_call_idx_ = 0;
+    bool             inc_truncated_call_ = false;
+    IncToolStateData inc_;
 
     // Longest tool/reasoning opener minus one, retained so an opener split
     // across streamed tokens is still recognized on the next token.
@@ -420,7 +438,6 @@ private:
 CompletionTokenCounts emitter_token_counts(const SseEmitter & emitter, int total_tokens);
 
 nlohmann::json build_finish_details_json(const SseEmitter & emitter,
-                                         int total_tokens,
                                          bool budget_forced_close,
                                          bool degenerate_decode_close);
 

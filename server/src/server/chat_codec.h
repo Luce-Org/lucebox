@@ -190,6 +190,9 @@ public:
     virtual bool drop_thinking_kwarg() const { return false; }
     // Whether reasoning_effort="off" disables thinking (as Qwen4's template spells it).
     virtual bool off_disables_thinking() const { return false; }
+    // Whether Qwen XML parameter values also recognize Python literals
+    // (True, False, None), as Qwen3.5's template renders them.
+    virtual bool qwen_python_literals() const { return false; }
     // The tiers the model's API takes, as /props lists them.
     virtual std::vector<std::string> effort_tiers() const {
         return {"low", "medium", "high", "x-high", "max"};

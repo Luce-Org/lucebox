@@ -24184,7 +24184,7 @@ TEST_CASE(ServerUnitFixture, test_responses_sdk_and_finish_details_edge_cases) {
         const std::string fin = concat(em.emit_finish(6, nullptr, 100, true));
         const size_t fd_pos = fin.find("\"finish_details\":");
         TEST_ASSERT(fd_pos != std::string::npos);
-        const json fd = build_finish_details_json(em, 6, false, false);
+        const json fd = build_finish_details_json(em, false, false);
         TEST_ASSERT(fd["close_kind"] == "open");
         TEST_ASSERT(fd["thinking_tokens"] == 3);
         TEST_ASSERT(fd["content_tokens"] == 2);

@@ -883,6 +883,7 @@ private:
         bool reasoning_streamed = false;
         std::optional<bool> include_usage;
     };
+    struct InnerSseAccumulator;
 
     bool inner_chat_completion(const json & request, RoutingAdmission * admission,
                                int & status, std::string & body,

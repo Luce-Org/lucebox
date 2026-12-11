@@ -143,19 +143,19 @@ CompletionTokenCounts emitter_token_counts(const SseEmitter & emitter, int total
 }
 
 json build_finish_details_json(const SseEmitter & emitter,
-                               int total_tokens,
                                bool budget_forced_close,
                                bool degenerate_decode_close) {
-    const auto counts = emitter_token_counts(emitter, total_tokens);
+    const int reasoning = emitter.reasoning_token_count();
+    const int content = emitter.content_token_count();
     const bool thinking_open = emitter.mode() == StreamMode::REASONING;
     const char * close_kind = budget_forced_close ? "hard"
                             : thinking_open       ? "open"
                                                   : "natural";
     json fd = {
         {"close_kind", close_kind},
-        {"thinking_tokens", counts.reasoning},
-        {"content_tokens", counts.content},
-        {"total_tokens", counts.reasoning + counts.content},
+        {"thinking_tokens", reasoning},
+        {"content_tokens", content},
+        {"total_tokens", reasoning + content},
     };
     if (degenerate_decode_close) fd["degenerate_decode"] = true;
     return fd;
@@ -458,10 +458,7 @@ std::vector<std::string> SseEmitter::emit_token(const std::string & raw_piece, b
     // machine runs) and skip the capture so it can fire on a later
     // CONTENT-mode token after the natural </think> close.
     const bool inc_pending_exit_to_content =
-        mode_ == StreamMode::TOOL_BUFFER && inc_tool_active_ &&
-        (inc_state_ == IncToolState::AFTER_CALL ||
-         (inc_fmt_ == IncToolFormat::LAGUNA && !inc_laguna_wrapped_ &&
-          inc_state_ == IncToolState::PARAM_LOOKAHEAD));
+        mode_ == StreamMode::TOOL_BUFFER && inc_.can_exit_on_think_tag();
     const bool entry_is_think_opener =
         (mode_ == StreamMode::CONTENT &&
          (think_tags_are_tokens_ ? boundary && raw_piece.rfind(THINK_OPEN, 0) == 0
@@ -557,19 +554,14 @@ void SseEmitter::take_think_tag(std::vector<std::string> & out, const std::strin
                                 const std::string & tag) {
     window_ += before;
     run_window(out);
-    if (mode_ == StreamMode::TOOL_BUFFER && inc_tool_active_ &&
-        (inc_state_ == IncToolState::AFTER_CALL ||
-         (inc_fmt_ == IncToolFormat::LAGUNA && !inc_laguna_wrapped_ &&
-          inc_state_ == IncToolState::PARAM_LOOKAHEAD))) {
+    if (mode_ == StreamMode::TOOL_BUFFER && inc_.can_exit_on_think_tag()) {
         // A boundary token right after a completed tool call (or pending
         // stripped-Laguna </arg_value>) settles the call so token-boundary
         // models switch modes cleanly instead of treating the marker as text.
         run_incremental_tool(out, /*at_eof=*/true);
-        if (mode_ == StreamMode::TOOL_BUFFER && inc_tool_active_ &&
-            inc_state_ == IncToolState::AFTER_CALL && inc_buf_.empty()) {
-            inc_tool_active_ = false;
-            inc_fmt_ = IncToolFormat::NONE;
-            inc_state_ = IncToolState::HEADER;
+        if (mode_ == StreamMode::TOOL_BUFFER && inc_.active &&
+            inc_.state == IncToolState::AFTER_CALL && inc_.buf.empty()) {
+            inc_ = {};
             tool_buffer_.clear();
             mode_ = StreamMode::CONTENT;
         }
@@ -616,9 +608,9 @@ void SseEmitter::run_window(std::vector<std::string> & out) {
     // State machine loop — processes the window
     while (true) {
         if (mode_ == StreamMode::TOOL_BUFFER) {
-            if (inc_tool_active_) {
-                inc_buf_ += window_;
-                if (!inc_call_started_) {
+            if (inc_.active) {
+                inc_.buf += window_;
+                if (!inc_.call_started) {
                     tool_buffer_ += window_;
                 }
                 window_.clear();
@@ -959,24 +951,8 @@ bool is_ident_char(char c) {
            (c >= '0' && c <= '9') || c == '_' || c == '-';
 }
 
-bool schema_is_pure_string(const json & props, const std::string & key) {
-    if (!props.is_object() || !props.contains(key)) return false;
-    const auto & cfg = props[key];
-    if (!cfg.is_object()) return false;
-    if (cfg.contains("anyOf") || cfg.contains("oneOf") || cfg.contains("allOf")) return false;
-    if (cfg.contains("const") && !cfg["const"].is_string()) return false;
-    if (cfg.contains("enum") && cfg["enum"].is_array()) {
-        for (const auto & v : cfg["enum"]) {
-            if (!v.is_string()) return false;
-        }
-    }
-    if (!cfg.contains("type")) return true;
-    const auto & t = cfg["type"];
-    if (t.is_string()) {
-        const std::string s = t.get<std::string>();
-        return s == "string" || s == "str" || s == "enum" || s == "text";
-    }
-    return false;
+bool is_ws_char(char c) {
+    return c == ' ' || c == '\t' || c == '\r' || c == '\n';
 }
 
 // Match <｜DSML｜tag or <｜DSML｜ tag (or closing </｜DSML｜tag or </｜DSML｜ tag).
@@ -1167,6 +1143,27 @@ bool parse_json_wrap_header(const std::string & buf, const json & tools,
 
 }  // namespace
 
+size_t SseEmitter::JsonBraceScanner::scan_object_end(const std::string & buf) {
+    for (size_t i = 0; i < buf.size(); ++i) {
+        const char c = buf[i];
+        if (escape) {
+            escape = false;
+            continue;
+        }
+        if (in_str) {
+            if (c == '\\') escape = true;
+            else if (c == '"') in_str = false;
+            continue;
+        }
+        if (c == '"') in_str = true;
+        else if (c == '{') ++depth;
+        else if (c == '}') {
+            if (--depth == 0) return i;
+        }
+    }
+    return std::string::npos;
+}
+
 void SseEmitter::emit_tool_call_start(std::vector<std::string> & out,
                                       const std::string & call_id,
                                       const std::string & name,
@@ -1199,9 +1196,9 @@ void SseEmitter::emit_tool_call_start(std::vector<std::string> & out,
         break;
     case ApiFormat::RESPONSES:
         close_responses_message(out);
-        inc_resp_output_index_ = resp_output_index_++;
+        inc_.resp_output_index = resp_output_index_++;
         out.push_back(format_responses_event("response.output_item.added", {
-            {"output_index", inc_resp_output_index_},
+            {"output_index", inc_.resp_output_index},
             {"item", {
                 {"type", "function_call"},
                 {"id", call_id},
@@ -1221,7 +1218,7 @@ void SseEmitter::emit_tool_call_arg_delta(std::vector<std::string> & out,
                                           const std::string & fragment,
                                           int call_idx) {
     if (fragment.empty()) return;
-    inc_accumulated_args_ += fragment;
+    inc_.accumulated_args += fragment;
     switch (format_) {
     case ApiFormat::OPENAI_CHAT:
         out.push_back(format_openai_delta({{"tool_calls", json::array({{
@@ -1238,8 +1235,8 @@ void SseEmitter::emit_tool_call_arg_delta(std::vector<std::string> & out,
         break;
     case ApiFormat::RESPONSES:
         out.push_back(format_responses_event("response.function_call_arguments.delta", {
-            {"item_id", inc_call_id_},
-            {"output_index", inc_resp_output_index_},
+            {"item_id", inc_.call_id},
+            {"output_index", inc_.resp_output_index},
             {"delta", fragment}
         }));
         break;
@@ -1248,50 +1245,56 @@ void SseEmitter::emit_tool_call_arg_delta(std::vector<std::string> & out,
     }
 }
 
-void SseEmitter::emit_tool_call_end(std::vector<std::string> & out, bool completed) {
+void SseEmitter::emit_tool_call_finish_events(std::vector<std::string> & out,
+                                              int output_index,
+                                              const std::string & call_id,
+                                              const std::string & name,
+                                              const std::string & arguments,
+                                              bool completed) {
     switch (format_) {
     case ApiFormat::ANTHROPIC:
         out.push_back(sse_event("content_block_stop",
             json({{"type", "content_block_stop"}, {"index", block_index_}}).dump()));
         break;
     case ApiFormat::RESPONSES: {
-        const char * status_str = completed ? "completed" : "incomplete";
         out.push_back(format_responses_event("response.function_call_arguments.done", {
-            {"item_id", inc_call_id_},
-            {"output_index", inc_resp_output_index_},
-            {"arguments", inc_accumulated_args_},
-            {"name", inc_call_name_}
+            {"item_id", call_id},
+            {"output_index", output_index},
+            {"arguments", arguments},
+            {"name", name}
         }));
         json item = {
             {"type", "function_call"},
-            {"id", inc_call_id_},
-            {"status", status_str},
-            {"call_id", inc_call_id_},
-            {"name", inc_call_name_},
-            {"arguments", inc_accumulated_args_}
+            {"id", call_id},
+            {"status", completed ? "completed" : "incomplete"},
+            {"call_id", call_id},
+            {"name", name},
+            {"arguments", arguments}
         };
         out.push_back(format_responses_event("response.output_item.done", {
-            {"output_index", inc_resp_output_index_},
+            {"output_index", output_index},
             {"item", item}
         }));
-        record_responses_item(inc_resp_output_index_, std::move(item));
+        record_responses_item(output_index, std::move(item));
         break;
     }
     default:
         break;
     }
+}
+
+void SseEmitter::emit_tool_call_end(std::vector<std::string> & out, bool completed) {
+    emit_tool_call_finish_events(out, inc_.resp_output_index, inc_.call_id,
+                                 inc_.call_name, inc_.accumulated_args, completed);
     if (completed) {
-        tool_calls_.push_back({inc_call_id_, inc_call_name_, inc_accumulated_args_});
+        tool_calls_.push_back({inc_.call_id, inc_.call_name, inc_.accumulated_args});
     } else {
         inc_truncated_call_ = true;
     }
 }
 
 void SseEmitter::fallback_to_tool_buffer() {
-    inc_tool_active_ = false;
-    inc_fmt_ = IncToolFormat::NONE;
-    inc_state_ = IncToolState::HEADER;
-    inc_buf_.clear();
+    inc_ = {};
 }
 
 bool SseEmitter::try_start_incremental_tool(std::vector<std::string> & /*out*/,
@@ -1343,75 +1346,123 @@ bool SseEmitter::try_start_incremental_tool(std::vector<std::string> & /*out*/,
 
     if (fmt == IncToolFormat::NONE) return false;
 
-    inc_tool_active_ = true;
-    inc_fmt_ = fmt;
-    inc_state_ = IncToolState::HEADER;
-    inc_buf_ = slice.substr(consume);
+    inc_ = {};
+    inc_.active = true;
+    inc_.fmt = fmt;
+    inc_.buf = slice.substr(consume);
     tool_buffer_ = slice;
-    inc_call_started_ = false;
-    inc_param_count_ = 0;
-    inc_qwen_wrapped_ = qwen_wrapped;
-    inc_qwen_saw_fn_tag_ = (fmt == IncToolFormat::QWEN && !qwen_wrapped);
-    inc_qwen_lead_nl_ = 0;
-    inc_laguna_wrapped_ = laguna_wrapped;
-    inc_trim_ws_ = (fmt == IncToolFormat::LAGUNA);
-    inc_laguna_lead_ws_ = false;
-    inc_laguna_ws_hold_.clear();
-    inc_dsml_str_attr_.clear();
-    inc_json_close_tag_ = std::move(json_close_tag);
-    inc_json_allow_zero_arg_ = json_zero_arg;
-    inc_json_brace_depth_ = 0;
-    inc_json_in_str_ = false;
-    inc_json_escape_ = false;
-    inc_json_outer_closed_ = false;
-    inc_json_outer_depth_ = 0;
-    inc_json_outer_in_str_ = false;
-    inc_json_outer_escape_ = false;
-    inc_json_outer_tail_.clear();
-    inc_param_buf_.clear();
-    inc_pending_tail_.clear();
-    inc_lookahead_ws_.clear();
-    inc_qhold_tail_.clear();
-    inc_qhold_close_.clear();
-    inc_qhold_ws_.clear();
-    inc_qhold_scan_ = 0;
-    inc_quote_depth_ = 0;
-    inc_quote_tc_depth_ = 0;
-    inc_scan_pos_ = 0;
-    inc_skipping_undeclared_ = false;
+    inc_.qwen_wrapped = qwen_wrapped;
+    inc_.qwen_saw_fn_tag = (fmt == IncToolFormat::QWEN && !qwen_wrapped);
+    inc_.laguna_wrapped = laguna_wrapped;
+    inc_.trim_ws = (fmt == IncToolFormat::LAGUNA);
+    inc_.json_close_tag = std::move(json_close_tag);
+    inc_.json_allow_zero_arg = json_zero_arg;
     return true;
 }
 
 void SseEmitter::run_incremental_tool(std::vector<std::string> & out, bool at_eof) {
     auto skip_buf_ws = [&]() {
-        const size_t n = inc_buf_.find_first_not_of(" \t\r\n");
-        if (n == std::string::npos) inc_buf_.clear();
-        else if (n > 0) inc_buf_.erase(0, n);
+        const size_t n = inc_.buf.find_first_not_of(" \t\r\n");
+        if (n == std::string::npos) inc_.buf.clear();
+        else if (n > 0) inc_.buf.erase(0, n);
+    };
+    auto has_dsml_delim = [&](size_t pos) {
+        return pos != std::string::npos && pos < inc_.buf.size() &&
+               (inc_.buf[pos] == ' ' || inc_.buf[pos] == '\t' || inc_.buf[pos] == '>');
     };
     auto param_prefix = [&]() {
-        const std::string escaped = json_escape_fragment(inc_param_key_);
-        return inc_param_count_ == 0
+        const std::string escaped = json_escape_fragment(inc_.param_key);
+        return inc_.param_count == 0
             ? ("{\"" + escaped + "\":")
             : (",\"" + escaped + "\":");
     };
+    auto start_call = [&](const std::string & name) {
+        if (&name != &inc_.call_name) inc_.call_name = name;
+        inc_.call_id = new_tool_call_id();
+        inc_.accumulated_args.clear();
+        inc_.param_count = 0;
+        inc_.call_started = true;
+        inc_any_call_started_ = true;
+        tool_buffer_.clear();
+        emit_tool_call_start(out, inc_.call_id, inc_.call_name, inc_call_idx_);
+    };
+    auto finish_call = [&](bool completed = true,
+                           IncToolState next_state = IncToolState::AFTER_CALL,
+                           bool emit_closing_brace = true) {
+        if (emit_closing_brace) {
+            emit_tool_call_arg_delta(out, inc_.param_count == 0 ? "{}" : "}", inc_call_idx_);
+        }
+        emit_tool_call_end(out, completed);
+        inc_.call_started = false;
+        inc_call_idx_++;
+        inc_.state = next_state;
+    };
+    auto strip_qwen_trailing_nl = [&](std::string & s) {
+        if (inc_.fmt != IncToolFormat::QWEN) return;
+        if (s.size() >= 2 && s.compare(s.size() - 2, 2, "\r\n") == 0) {
+            s.erase(s.size() - 2);
+        } else if (!s.empty() && s.back() == '\n') {
+            s.pop_back();
+        }
+    };
+    enum class ParamValueMode { AUTO_SCHEMA, FORCE_STR, FORCE_NONSTR };
+    auto begin_param_value = [&](std::string key, ParamValueMode mode,
+                                 bool trim_ws, int qwen_lead_nl = 0) {
+        inc_.param_key = std::move(key);
+        inc_.qwen_lead_nl = qwen_lead_nl;
+        inc_.trim_ws = trim_ws;
+        inc_.laguna_lead_ws = trim_ws;
+        inc_.laguna_ws_hold.clear();
+        inc_.quote_depth = 0;
+        inc_.quote_tc_depth = 0;
+        inc_.scan_pos = 0;
+        inc_.param_buf.clear();
+        bool emit_str_open = false;
+        if (mode == ParamValueMode::FORCE_STR) {
+            emit_str_open = true;
+        } else if (mode == ParamValueMode::FORCE_NONSTR) {
+            inc_.param_is_str = false;
+            inc_.param_prefix_pending = false;
+            inc_.state = IncToolState::PARAM_NONSTR;
+            return;
+        } else {
+            const json props = tool_parameter_properties(tools_, inc_.call_name);
+            if (qwen_schema_guarantees_string(props, inc_.param_key)) {
+                emit_str_open = true;
+            } else {
+                inc_.param_is_str = false;
+                inc_.param_prefix_pending = !props.contains(inc_.param_key);
+                inc_.state = inc_.param_prefix_pending
+                    ? IncToolState::PARAM_STR : IncToolState::PARAM_NONSTR;
+                return;
+            }
+        }
+        if (emit_str_open) {
+            inc_.param_is_str = true;
+            inc_.param_prefix_pending = false;
+            emit_tool_call_arg_delta(out, param_prefix() + "\"", inc_call_idx_);
+            inc_.param_count++;
+            inc_.state = IncToolState::PARAM_STR;
+        }
+    };
     auto emit_param_bytes = [&](const std::string & raw_bytes) {
-        if (inc_skipping_undeclared_) return;
+        if (inc_.skipping_undeclared) return;
         std::string clean;
-        if (inc_trim_ws_) {
-            clean.reserve(raw_bytes.size() + inc_laguna_ws_hold_.size());
+        if (inc_.trim_ws) {
+            clean.reserve(raw_bytes.size() + inc_.laguna_ws_hold.size());
             for (char c : raw_bytes) {
-                const bool ws = (c == ' ' || c == '\t' || c == '\r' || c == '\n');
-                if (inc_laguna_lead_ws_) {
+                const bool ws = is_ws_char(c);
+                if (inc_.laguna_lead_ws) {
                     if (!ws) {
-                        inc_laguna_lead_ws_ = false;
+                        inc_.laguna_lead_ws = false;
                         clean += c;
                     }
                 } else if (ws) {
-                    inc_laguna_ws_hold_ += c;
+                    inc_.laguna_ws_hold += c;
                 } else {
-                    if (!inc_laguna_ws_hold_.empty()) {
-                        clean += inc_laguna_ws_hold_;
-                        inc_laguna_ws_hold_.clear();
+                    if (!inc_.laguna_ws_hold.empty()) {
+                        clean += inc_.laguna_ws_hold;
+                        inc_.laguna_ws_hold.clear();
                     }
                     clean += c;
                 }
@@ -1420,111 +1471,196 @@ void SseEmitter::run_incremental_tool(std::vector<std::string> & out, bool at_eo
             clean = raw_bytes;
         }
         if (clean.empty()) return;
-        if (inc_param_prefix_pending_) {
-            inc_param_buf_ += clean;
-            if (std::string("null").rfind(inc_param_buf_, 0) != 0) {
+        if (inc_.param_prefix_pending) {
+            inc_.param_buf += clean;
+            if (std::string("null").rfind(inc_.param_buf, 0) != 0) {
                 emit_tool_call_arg_delta(out, param_prefix() + "\"", inc_call_idx_);
-                inc_param_count_++;
-                inc_param_prefix_pending_ = false;
-                inc_param_is_str_ = true;
-                emit_tool_call_arg_delta(out, json_escape_fragment(inc_param_buf_), inc_call_idx_);
-                inc_param_buf_.clear();
+                inc_.param_count++;
+                inc_.param_prefix_pending = false;
+                inc_.param_is_str = true;
+                emit_tool_call_arg_delta(out, json_escape_fragment(inc_.param_buf), inc_call_idx_);
+                inc_.param_buf.clear();
             }
-        } else if (inc_param_is_str_) {
+        } else if (inc_.param_is_str) {
             emit_tool_call_arg_delta(out, json_escape_fragment(clean), inc_call_idx_);
         } else {
-            inc_param_buf_ += clean;
+            inc_.param_buf += clean;
         }
     };
     auto finalize_param = [&]() {
-        if (inc_param_prefix_pending_) {
-            const json v = (inc_param_buf_ == "null") ? json(nullptr) : json(inc_param_buf_);
+        if (inc_.param_prefix_pending) {
+            const json v = (inc_.param_buf == "null") ? json(nullptr) : json(inc_.param_buf);
             emit_tool_call_arg_delta(out, param_prefix() + v.dump(), inc_call_idx_);
-            inc_param_count_++;
-            inc_param_prefix_pending_ = false;
-            inc_param_buf_.clear();
-        } else if (inc_param_is_str_) {
+            inc_.param_count++;
+            inc_.param_prefix_pending = false;
+            inc_.param_buf.clear();
+        } else if (inc_.param_is_str) {
             emit_tool_call_arg_delta(out, "\"", inc_call_idx_);
         } else {
-            const json props = tool_parameter_properties(tools_, inc_call_name_);
+            const json props = tool_parameter_properties(tools_, inc_.call_name);
             std::string coerced_dump;
-            if (inc_fmt_ == IncToolFormat::DSML && inc_dsml_str_attr_ == "false") {
-                const json parsed = json::parse(inc_param_buf_, nullptr, false);
+            if (inc_.fmt == IncToolFormat::DSML && inc_.dsml_str_attr == "false") {
+                const json parsed = json::parse(inc_.param_buf, nullptr, false);
                 coerced_dump = (!parsed.is_discarded()
                     ? parsed
-                    : coerce_tool_param_value(trim_ws_str(inc_param_buf_), inc_param_key_, props, false)).dump();
-            } else if (inc_fmt_ == IncToolFormat::QWEN) {
-                const bool py_lit = chat_codec_ &&
-                                    chat_codec_->id().rfind("qwen3.5", 0) == 0;
-                coerced_dump = qwen_parameter_value(inc_param_buf_, props, inc_param_key_, py_lit).dump();
+                    : coerce_tool_param_value(trim_ws_str(inc_.param_buf), inc_.param_key, props, false)).dump();
+            } else if (inc_.fmt == IncToolFormat::QWEN) {
+                const bool py_lit = chat_codec_ && chat_codec_->qwen_python_literals();
+                coerced_dump = qwen_parameter_value(inc_.param_buf, props, inc_.param_key, py_lit).dump();
             } else {
-                coerced_dump = coerce_tool_param_value(inc_param_buf_, inc_param_key_, props, false).dump();
+                coerced_dump = coerce_tool_param_value(inc_.param_buf, inc_.param_key, props, false).dump();
             }
             emit_tool_call_arg_delta(out, param_prefix() + coerced_dump, inc_call_idx_);
-            inc_param_count_++;
-            inc_param_buf_.clear();
+            inc_.param_count++;
+            inc_.param_buf.clear();
         }
-        inc_laguna_ws_hold_.clear();
-        inc_laguna_lead_ws_ = false;
-        inc_trim_ws_ = (inc_fmt_ == IncToolFormat::LAGUNA);
-        inc_qwen_lead_nl_ = 0;
-        inc_quote_depth_ = 0;
-        inc_quote_tc_depth_ = 0;
-        inc_scan_pos_ = 0;
+        inc_.laguna_ws_hold.clear();
+        inc_.laguna_lead_ws = false;
+        inc_.trim_ws = (inc_.fmt == IncToolFormat::LAGUNA);
+        inc_.qwen_lead_nl = 0;
+        inc_.quote_depth = 0;
+        inc_.quote_tc_depth = 0;
+        inc_.scan_pos = 0;
+    };
+    auto check_param_successor = [&](size_t pos, bool & wait_more) -> bool {
+        wait_more = false;
+        while (pos < inc_.buf.size() && is_ws_char(inc_.buf[pos])) ++pos;
+        if (pos == inc_.buf.size()) {
+            wait_more = !at_eof;
+            return false;
+        }
+        if (inc_.fmt == IncToolFormat::QWEN) {
+            if (is_proper_prefix_at(inc_.buf, pos, "<parameter=") ||
+                is_proper_prefix_at(inc_.buf, pos, "</function>") ||
+                (inc_.qwen_wrapped && is_proper_prefix_at(inc_.buf, pos, "</tool_call>"))) {
+                wait_more = !at_eof;
+                return false;
+            }
+            if (starts_at(inc_.buf, pos, "<parameter=") ||
+                (inc_.qwen_wrapped && starts_at(inc_.buf, pos, "</tool_call>"))) {
+                return true;
+            }
+            if (starts_at(inc_.buf, pos, "</function>")) {
+                if (!inc_.qwen_wrapped) return true;
+                // In wrapped <tool_call><function=...> calls, confirm that
+                // </function> is followed by </tool_call> or <function=
+                // (or EOF) so literal "</parameter></function> prose"
+                // inside a string value is not cut short.
+                size_t after_fn = pos + 11;
+                while (after_fn < inc_.buf.size() && is_ws_char(inc_.buf[after_fn])) ++after_fn;
+                if (after_fn == inc_.buf.size() ||
+                    is_proper_prefix_at(inc_.buf, after_fn, "</tool_call>") ||
+                    is_proper_prefix_at(inc_.buf, after_fn, "<function=")) {
+                    wait_more = !at_eof;
+                    return at_eof;
+                }
+                return starts_at(inc_.buf, after_fn, "</tool_call>") ||
+                       starts_at(inc_.buf, after_fn, "<function=");
+            }
+            return false;
+        }
+        if (inc_.fmt == IncToolFormat::DSML) {
+            bool w1 = false, w2 = false, w3 = false, w4 = false, w5 = false, w6 = false;
+            size_t p1 = match_dsml_prefix(inc_.buf, pos, false, "parameter", w1);
+            size_t p2 = match_dsml_prefix(inc_.buf, pos, false, "param", w2);
+            size_t c1 = match_dsml_close_tag(inc_.buf, pos, "invoke", w3);
+            size_t c2 = match_dsml_close_tag(inc_.buf, pos, "tool_calls", w4);
+            size_t c3 = match_dsml_close_tag(inc_.buf, pos, "calls", w5);
+            size_t n1 = match_dsml_prefix(inc_.buf, pos, false, "invoke", w6);
+            if (w1 || w2 || w3 || w4 || w5 || w6 ||
+                p1 == inc_.buf.size() || p2 == inc_.buf.size() || n1 == inc_.buf.size()) {
+                wait_more = !at_eof;
+                return false;
+            }
+            return has_dsml_delim(p1) || has_dsml_delim(p2) ||
+                   c1 != std::string::npos || c2 != std::string::npos || c3 != std::string::npos ||
+                   has_dsml_delim(n1);
+        }
+        if (inc_.fmt == IncToolFormat::LAGUNA) {
+            if (is_proper_prefix_at(inc_.buf, pos, "<arg_key>") ||
+                (inc_.laguna_wrapped && is_proper_prefix_at(inc_.buf, pos, "</tool_call>"))) {
+                wait_more = !at_eof;
+                return false;
+            }
+            if (starts_at(inc_.buf, pos, "<arg_key>") ||
+                (inc_.laguna_wrapped && starts_at(inc_.buf, pos, "</tool_call>"))) {
+                return true;
+            }
+            if (!inc_.laguna_wrapped) {
+                // Stripped Laguna: check for NAME<arg_key> (up to 64 ident chars).
+                size_t n = pos;
+                while (n < inc_.buf.size() && (n - pos) <= 64 && is_ident_char(inc_.buf[n])) ++n;
+                if (n > pos && (n - pos) <= 64) {
+                    if (n == inc_.buf.size() || is_proper_prefix_at(inc_.buf, n, "<arg_key>")) {
+                        wait_more = !at_eof;
+                        return at_eof && inc_.quote_depth <= 0;
+                    }
+                    if (starts_at(inc_.buf, n, "<arg_key>")) return true;
+                }
+                return inc_.quote_depth <= 0;  // prose after call
+            }
+        }
+        return false;
+    };
+    auto flush_quoted_hold_as_literal = [&]() {
+        if (!inc_.skipping_undeclared) {
+            emit_param_bytes(inc_.qhold_tail);
+            emit_param_bytes(inc_.qhold_close);
+            emit_param_bytes(inc_.qhold_ws);
+            emit_param_bytes(inc_.buf.substr(0, inc_.qhold_scan));
+        }
+        inc_.buf.erase(0, inc_.qhold_scan);
+        inc_.qhold_tail.clear();
+        inc_.qhold_close.clear();
+        inc_.qhold_ws.clear();
+        inc_.qhold_scan = 0;
+        inc_.scan_pos = 0;
+        inc_.state = (inc_.param_is_str || inc_.param_prefix_pending)
+            ? IncToolState::PARAM_STR : IncToolState::PARAM_NONSTR;
     };
 
-    while (inc_tool_active_) {
-        if (inc_state_ == IncToolState::HEADER) {
-            if (inc_fmt_ == IncToolFormat::QWEN) {
-                if (inc_qwen_wrapped_ && !inc_qwen_saw_fn_tag_) {
+    while (inc_.active) {
+        if (inc_.state == IncToolState::HEADER) {
+            if (inc_.fmt == IncToolFormat::QWEN) {
+                if (inc_.qwen_wrapped && !inc_.qwen_saw_fn_tag) {
                     skip_buf_ws();
-                    if (inc_buf_.empty()) break;
-                    if (is_proper_prefix_at(inc_buf_, 0, "<function=")) break;
-                    if (starts_at(inc_buf_, 0, "<function=")) {
-                        inc_buf_.erase(0, 10);
-                        inc_qwen_saw_fn_tag_ = true;
-                        // Now read NAME> below (keep inc_qwen_wrapped_ = true for closing </tool_call>).
-                    } else if (inc_buf_[0] == '<' || inc_buf_[0] == '{') {
+                    if (inc_.buf.empty()) break;
+                    if (is_proper_prefix_at(inc_.buf, 0, "<function=")) break;
+                    if (starts_at(inc_.buf, 0, "<function=")) {
+                        inc_.buf.erase(0, 10);
+                        inc_.qwen_saw_fn_tag = true;
+                        // Now read NAME> below (keep inc_.qwen_wrapped = true for closing </tool_call>).
+                    } else if (inc_.buf[0] == '<' || inc_.buf[0] == '{') {
                         fallback_to_tool_buffer();
                         return;
                     } else {
                         // Candidate Laguna wrapped: NAME<arg_key> or NAME</tool_call>
-                        const size_t lt = inc_buf_.find('<');
+                        const size_t lt = inc_.buf.find('<');
                         if (lt == std::string::npos) {
-                            if (inc_buf_.size() > 128) { fallback_to_tool_buffer(); }
+                            if (inc_.buf.size() > 128) fallback_to_tool_buffer();
                             return;
                         }
-                        if (is_proper_prefix_at(inc_buf_, lt, "<arg_key>") ||
-                            is_proper_prefix_at(inc_buf_, lt, "</tool_call>")) {
+                        if (is_proper_prefix_at(inc_.buf, lt, "<arg_key>") ||
+                            is_proper_prefix_at(inc_.buf, lt, "</tool_call>")) {
                             return;
                         }
-                        if (starts_at(inc_buf_, lt, "<arg_key>") ||
-                            starts_at(inc_buf_, lt, "</tool_call>")) {
-                            const std::string name = trim_ws_str(inc_buf_.substr(0, lt));
+                        if (starts_at(inc_.buf, lt, "<arg_key>") ||
+                            starts_at(inc_.buf, lt, "</tool_call>")) {
+                            const std::string name = trim_ws_str(inc_.buf.substr(0, lt));
                             if (name.empty() || !is_tool_allowed(tools_, name)) {
                                 fallback_to_tool_buffer();
                                 return;
                             }
-                            inc_fmt_ = IncToolFormat::LAGUNA;
-                            inc_laguna_wrapped_ = true;
-                            inc_trim_ws_ = true;
-                            inc_call_id_ = new_tool_call_id();
-                            inc_call_name_ = name;
-                            inc_accumulated_args_.clear();
-                            inc_call_started_ = true;
-                            inc_any_call_started_ = true;
-                            tool_buffer_.clear();
-                            emit_tool_call_start(out, inc_call_id_, inc_call_name_, inc_call_idx_);
-                            if (starts_at(inc_buf_, lt, "</tool_call>")) {
-                                inc_buf_.erase(0, lt + 12);
-                                emit_tool_call_arg_delta(out, "{}", inc_call_idx_);
-                                emit_tool_call_end(out, true);
-                                inc_call_started_ = false;
-                                inc_call_idx_++;
-                                inc_state_ = IncToolState::AFTER_CALL;
+                            inc_.fmt = IncToolFormat::LAGUNA;
+                            inc_.laguna_wrapped = true;
+                            inc_.trim_ws = true;
+                            start_call(name);
+                            if (starts_at(inc_.buf, lt, "</tool_call>")) {
+                                inc_.buf.erase(0, lt + 12);
+                                finish_call();
                             } else {
-                                inc_buf_.erase(0, lt);
-                                inc_state_ = IncToolState::PARAM_SEEK;
+                                inc_.buf.erase(0, lt);
+                                inc_.state = IncToolState::PARAM_SEEK;
                             }
                             continue;
                         }
@@ -1533,429 +1669,278 @@ void SseEmitter::run_incremental_tool(std::vector<std::string> & out, bool at_eo
                     }
                 }
                 // Read NAME> after "<function="
-                const size_t gt = inc_buf_.find('>');
-                const size_t bad = inc_buf_.find_first_of("(\n\r<");
+                const size_t gt = inc_.buf.find('>');
+                const size_t bad = inc_.buf.find_first_of("(\n\r<");
                 if (bad != std::string::npos && (gt == std::string::npos || bad < gt)) {
                     fallback_to_tool_buffer();
                     return;
                 }
                 if (gt == std::string::npos) {
-                    if (inc_buf_.size() > 128) fallback_to_tool_buffer();
+                    if (inc_.buf.size() > 128) fallback_to_tool_buffer();
                     return;
                 }
-                const std::string name = trim_ws_str(inc_buf_.substr(0, gt));
+                const std::string name = trim_ws_str(inc_.buf.substr(0, gt));
                 if (name.empty() || !is_tool_allowed(tools_, name)) {
                     fallback_to_tool_buffer();
                     return;
                 }
-                inc_buf_.erase(0, gt + 1);
-                inc_call_id_ = new_tool_call_id();
-                inc_call_name_ = name;
-                inc_accumulated_args_.clear();
-                inc_call_started_ = true;
-                inc_any_call_started_ = true;
-                tool_buffer_.clear();
-                emit_tool_call_start(out, inc_call_id_, inc_call_name_, inc_call_idx_);
-                inc_state_ = IncToolState::PARAM_SEEK;
+                inc_.buf.erase(0, gt + 1);
+                start_call(name);
+                inc_.state = IncToolState::PARAM_SEEK;
                 continue;
-            } else if (inc_fmt_ == IncToolFormat::LAGUNA) {
+            } else if (inc_.fmt == IncToolFormat::LAGUNA) {
                 // Stripped Laguna: NAME<arg_key>...
-                const size_t kpos = inc_buf_.find("<arg_key>");
+                const size_t kpos = inc_.buf.find("<arg_key>");
                 if (kpos == std::string::npos) { fallback_to_tool_buffer(); return; }
-                const std::string name = trim_ws_str(inc_buf_.substr(0, kpos));
+                const std::string name = trim_ws_str(inc_.buf.substr(0, kpos));
                 if (name.empty() || !is_tool_allowed(tools_, name)) {
                     fallback_to_tool_buffer();
                     return;
                 }
-                inc_buf_.erase(0, kpos);
-                inc_call_id_ = new_tool_call_id();
-                inc_call_name_ = name;
-                inc_accumulated_args_.clear();
-                inc_call_started_ = true;
-                inc_any_call_started_ = true;
-                tool_buffer_.clear();
-                emit_tool_call_start(out, inc_call_id_, inc_call_name_, inc_call_idx_);
-                inc_state_ = IncToolState::PARAM_SEEK;
+                inc_.buf.erase(0, kpos);
+                start_call(name);
+                inc_.state = IncToolState::PARAM_SEEK;
                 continue;
-            } else if (inc_fmt_ == IncToolFormat::DSML) {
+            } else if (inc_.fmt == IncToolFormat::DSML) {
                 skip_buf_ws();
-                if (inc_buf_.empty()) return;
+                if (inc_.buf.empty()) return;
                 bool wait1 = false, wait2 = false;
-                size_t e1 = match_dsml_prefix(inc_buf_, 0, false, "tool_calls>", wait1);
-                size_t e2 = match_dsml_prefix(inc_buf_, 0, false, "calls>", wait2);
-                if (e1 != std::string::npos) {
-                    inc_buf_.erase(0, e1);
-                    inc_state_ = IncToolState::DSML_INVOKE_SEEK;
-                    continue;
-                }
-                if (e2 != std::string::npos) {
-                    inc_buf_.erase(0, e2);
-                    inc_state_ = IncToolState::DSML_INVOKE_SEEK;
+                size_t e1 = match_dsml_prefix(inc_.buf, 0, false, "tool_calls>", wait1);
+                size_t e2 = match_dsml_prefix(inc_.buf, 0, false, "calls>", wait2);
+                if (e1 != std::string::npos || e2 != std::string::npos) {
+                    inc_.buf.erase(0, e1 != std::string::npos ? e1 : e2);
+                    inc_.state = IncToolState::DSML_INVOKE_SEEK;
                     continue;
                 }
                 if (wait1 || wait2) return;
                 fallback_to_tool_buffer();
                 return;
-            } else if (inc_fmt_ == IncToolFormat::JSON_WRAP) {
+            } else if (inc_.fmt == IncToolFormat::JSON_WRAP) {
                 std::string name;
                 size_t args_open = std::string::npos;
                 size_t zero_end = std::string::npos;
                 bool need_more = false;
-                if (!parse_json_wrap_header(inc_buf_, tools_, inc_json_allow_zero_arg_,
+                if (!parse_json_wrap_header(inc_.buf, tools_, inc_.json_allow_zero_arg,
                                             name, args_open, zero_end, need_more)) {
-                    if (need_more && inc_buf_.size() <= 512) return;
+                    if (need_more && inc_.buf.size() <= 512) return;
                     fallback_to_tool_buffer();
                     return;
                 }
-                inc_call_id_ = new_tool_call_id();
-                inc_call_name_ = std::move(name);
-                inc_accumulated_args_.clear();
-                inc_call_started_ = true;
-                inc_any_call_started_ = true;
-                tool_buffer_.clear();
-                emit_tool_call_start(out, inc_call_id_, inc_call_name_, inc_call_idx_);
+                start_call(name);
                 if (zero_end != std::string::npos) {
-                    inc_buf_.erase(0, zero_end);
+                    inc_.buf.erase(0, zero_end);
                     emit_tool_call_arg_delta(out, "{}", inc_call_idx_);
-                    inc_json_outer_closed_ = true;
-                    inc_state_ = IncToolState::JSON_AFTER_ARGS;
+                    inc_.json_outer_closed = true;
+                    inc_.state = IncToolState::JSON_AFTER_ARGS;
                 } else {
-                    inc_buf_.erase(0, args_open + 1);
+                    inc_.buf.erase(0, args_open + 1);
                     emit_tool_call_arg_delta(out, "{", inc_call_idx_);
-                    inc_json_brace_depth_ = 1;
-                    inc_json_in_str_ = false;
-                    inc_json_escape_ = false;
-                    inc_json_outer_closed_ = false;
-                    inc_state_ = IncToolState::JSON_STREAM_ARGS;
+                    inc_.json_args = {1, false, false};
+                    inc_.json_outer_closed = false;
+                    inc_.state = IncToolState::JSON_STREAM_ARGS;
                 }
                 continue;
             }
-        } else if (inc_state_ == IncToolState::DSML_INVOKE_SEEK) {
+        } else if (inc_.state == IncToolState::DSML_INVOKE_SEEK) {
             skip_buf_ws();
-            if (inc_buf_.empty()) return;
+            if (inc_.buf.empty()) return;
             bool w_tc = false, w_c = false, w_inv = false;
-            size_t e_tc = match_dsml_close_tag(inc_buf_, 0, "tool_calls", w_tc);
-            size_t e_c  = match_dsml_close_tag(inc_buf_, 0, "calls", w_c);
+            size_t e_tc = match_dsml_close_tag(inc_.buf, 0, "tool_calls", w_tc);
+            size_t e_c  = match_dsml_close_tag(inc_.buf, 0, "calls", w_c);
             if (e_tc != std::string::npos || e_c != std::string::npos) {
-                inc_buf_.erase(0, e_tc != std::string::npos ? e_tc : e_c);
-                inc_state_ = IncToolState::AFTER_CALL;
+                inc_.buf.erase(0, e_tc != std::string::npos ? e_tc : e_c);
+                inc_.state = IncToolState::AFTER_CALL;
                 continue;
             }
-            size_t inv_after = match_dsml_prefix(inc_buf_, 0, false, "invoke", w_inv);
-            if (inv_after != std::string::npos && inv_after < inc_buf_.size() &&
-                (inc_buf_[inv_after] == ' ' || inc_buf_[inv_after] == '\t' || inc_buf_[inv_after] == '>')) {
-                const size_t gt = find_tag_gt(inc_buf_, inv_after);
+            size_t inv_after = match_dsml_prefix(inc_.buf, 0, false, "invoke", w_inv);
+            if (has_dsml_delim(inv_after)) {
+                const size_t gt = find_tag_gt(inc_.buf, inv_after);
                 if (gt == std::string::npos) return;
                 std::string name, dummy;
-                parse_dsml_attrs(inc_buf_.substr(inv_after, gt - inv_after), name, dummy);
+                parse_dsml_attrs(inc_.buf.substr(inv_after, gt - inv_after), name, dummy);
                 // Always start a fresh wrapped fallback buffer for each uncommitted
                 // invoke so a JSON-bodied second call after a streamed first call
                 // retains the outer <｜DSML｜tool_calls> wrapper.
-                tool_buffer_ = "<｜DSML｜tool_calls>\n" + inc_buf_;
-                inc_buf_.erase(0, gt + 1);
+                tool_buffer_ = "<｜DSML｜tool_calls>\n" + inc_.buf;
+                inc_.buf.erase(0, gt + 1);
                 if (name.empty() || !is_tool_allowed(tools_, name)) {
                     if (!inc_any_call_started_) {
                         fallback_to_tool_buffer();
                         return;
                     }
-                    inc_skipping_undeclared_ = true;
-                    inc_state_ = IncToolState::PARAM_SEEK;
+                    inc_.skipping_undeclared = true;
+                    inc_.state = IncToolState::PARAM_SEEK;
                     continue;
                 }
                 // Defer emit_tool_call_start until the first parameter or invoke
                 // close so JSON-bodied <｜DSML｜invoke name="...">{...}</｜DSML｜invoke>
                 // can fall back cleanly to TOOL_BUFFER.
-                inc_skipping_undeclared_ = false;
-                inc_call_name_ = std::move(name);
-                inc_accumulated_args_.clear();
-                inc_param_count_ = 0;
-                inc_state_ = IncToolState::PARAM_SEEK;
+                inc_.skipping_undeclared = false;
+                inc_.call_name = std::move(name);
+                inc_.accumulated_args.clear();
+                inc_.param_count = 0;
+                inc_.state = IncToolState::PARAM_SEEK;
                 continue;
             }
-            if (w_tc || w_c || w_inv ||
-                (inv_after != std::string::npos && inv_after == inc_buf_.size())) {
-                return;
-            }
-            if (!inc_any_call_started_) {
-                fallback_to_tool_buffer();
-            }
+            if (w_tc || w_c || w_inv || inv_after == inc_.buf.size()) return;
+            if (!inc_any_call_started_) fallback_to_tool_buffer();
             return;
-        } else if (inc_state_ == IncToolState::PARAM_SEEK) {
+        } else if (inc_.state == IncToolState::PARAM_SEEK) {
             skip_buf_ws();
-            if (inc_buf_.empty()) {
-                if (at_eof && inc_fmt_ == IncToolFormat::LAGUNA && !inc_laguna_wrapped_ &&
-                    inc_call_started_) {
-                    emit_tool_call_arg_delta(out, inc_param_count_ == 0 ? "{}" : "}", inc_call_idx_);
-                    emit_tool_call_end(out, true);
-                    inc_call_started_ = false;
-                    inc_call_idx_++;
-                    inc_state_ = IncToolState::AFTER_CALL;
+            if (inc_.buf.empty()) {
+                if (at_eof && inc_.fmt == IncToolFormat::LAGUNA && !inc_.laguna_wrapped &&
+                    inc_.call_started) {
+                    finish_call();
                     continue;
                 }
                 return;
             }
-            if (inc_fmt_ == IncToolFormat::QWEN) {
-                if (is_proper_prefix_at(inc_buf_, 0, "</function>") ||
-                    is_proper_prefix_at(inc_buf_, 0, "<parameter=") ||
-                    (inc_qwen_wrapped_ && is_proper_prefix_at(inc_buf_, 0, "</tool_call>"))) {
+            if (inc_.fmt == IncToolFormat::QWEN) {
+                if (is_proper_prefix_at(inc_.buf, 0, "</function>") ||
+                    is_proper_prefix_at(inc_.buf, 0, "<parameter=") ||
+                    (inc_.qwen_wrapped && is_proper_prefix_at(inc_.buf, 0, "</tool_call>"))) {
                     return;
                 }
-                if (starts_at(inc_buf_, 0, "</function>") ||
-                    (inc_qwen_wrapped_ && starts_at(inc_buf_, 0, "</tool_call>"))) {
-                    if (starts_at(inc_buf_, 0, "</function>")) {
-                        inc_buf_.erase(0, 11);
-                    }
-                    emit_tool_call_arg_delta(out, inc_param_count_ == 0 ? "{}" : "}", inc_call_idx_);
-                    emit_tool_call_end(out, true);
-                    inc_call_started_ = false;
-                    inc_call_idx_++;
-                    inc_state_ = IncToolState::AFTER_CALL;
+                if (starts_at(inc_.buf, 0, "</function>") ||
+                    (inc_.qwen_wrapped && starts_at(inc_.buf, 0, "</tool_call>"))) {
+                    if (starts_at(inc_.buf, 0, "</function>")) inc_.buf.erase(0, 11);
+                    finish_call();
                     continue;
                 }
-                if (starts_at(inc_buf_, 0, "<parameter=")) {
-                    const size_t gt = inc_buf_.find('>', 11);
+                if (starts_at(inc_.buf, 0, "<parameter=")) {
+                    const size_t gt = inc_.buf.find('>', 11);
                     if (gt == std::string::npos) return;
-                    inc_param_key_ = trim_ws_str(inc_buf_.substr(11, gt - 11));
-                    inc_buf_.erase(0, gt + 1);
-                    inc_qwen_lead_nl_ = 1;
-                    inc_quote_depth_ = 0;
-                    inc_quote_tc_depth_ = 0;
-                    inc_scan_pos_ = 0;
-                    inc_param_buf_.clear();
-                    const json props = tool_parameter_properties(tools_, inc_call_name_);
-                    if (qwen_schema_guarantees_string(props, inc_param_key_)) {
-                        inc_param_is_str_ = true;
-                        inc_param_prefix_pending_ = false;
-                        emit_tool_call_arg_delta(out, param_prefix() + "\"", inc_call_idx_);
-                        inc_param_count_++;
-                        inc_state_ = IncToolState::PARAM_STR;
-                    } else if (!props.contains(inc_param_key_)) {
-                        inc_param_is_str_ = false;
-                        inc_param_prefix_pending_ = true;
-                        inc_state_ = IncToolState::PARAM_STR;
-                    } else {
-                        inc_param_is_str_ = false;
-                        inc_param_prefix_pending_ = false;
-                        inc_state_ = IncToolState::PARAM_NONSTR;
-                    }
+                    std::string key = trim_ws_str(inc_.buf.substr(11, gt - 11));
+                    inc_.buf.erase(0, gt + 1);
+                    begin_param_value(std::move(key), ParamValueMode::AUTO_SCHEMA,
+                                      /*trim_ws=*/false, /*qwen_lead_nl=*/1);
                     continue;
                 }
                 return;
-            } else if (inc_fmt_ == IncToolFormat::DSML) {
+            } else if (inc_.fmt == IncToolFormat::DSML) {
                 auto ensure_dsml_call_started = [&]() {
-                    if (inc_skipping_undeclared_ || inc_call_started_) return;
-                    inc_call_id_ = new_tool_call_id();
-                    inc_accumulated_args_.clear();
-                    inc_param_count_ = 0;
-                    inc_call_started_ = true;
-                    inc_any_call_started_ = true;
-                    tool_buffer_.clear();
-                    emit_tool_call_start(out, inc_call_id_, inc_call_name_, inc_call_idx_);
+                    if (!inc_.skipping_undeclared && !inc_.call_started) {
+                        start_call(inc_.call_name);
+                    }
                 };
                 bool w_ic = false, w_tc = false, w_c = false, w_inv = false, w_p1 = false, w_p2 = false;
-                size_t e_ic = match_dsml_close_tag(inc_buf_, 0, "invoke", w_ic);
-                if (e_ic != std::string::npos) {
-                    inc_buf_.erase(0, e_ic);
-                    if (!inc_skipping_undeclared_) {
+                size_t e_ic = match_dsml_close_tag(inc_.buf, 0, "invoke", w_ic);
+                size_t e_tc = match_dsml_close_tag(inc_.buf, 0, "tool_calls", w_tc);
+                size_t e_c  = match_dsml_close_tag(inc_.buf, 0, "calls", w_c);
+                size_t a_inv = match_dsml_prefix(inc_.buf, 0, false, "invoke", w_inv);
+                if (e_ic != std::string::npos || e_tc != std::string::npos ||
+                    e_c != std::string::npos || has_dsml_delim(a_inv)) {
+                    if (e_ic != std::string::npos) inc_.buf.erase(0, e_ic);
+                    if (!inc_.skipping_undeclared) {
                         ensure_dsml_call_started();
-                        emit_tool_call_arg_delta(out, inc_param_count_ == 0 ? "{}" : "}", inc_call_idx_);
-                        emit_tool_call_end(out, true);
-                        inc_call_started_ = false;
-                        inc_call_idx_++;
+                        finish_call(true, IncToolState::DSML_INVOKE_SEEK);
+                    } else {
+                        inc_.state = IncToolState::DSML_INVOKE_SEEK;
                     }
-                    inc_skipping_undeclared_ = false;
-                    inc_state_ = IncToolState::DSML_INVOKE_SEEK;
+                    inc_.skipping_undeclared = false;
                     continue;
                 }
-                size_t e_tc = match_dsml_close_tag(inc_buf_, 0, "tool_calls", w_tc);
-                size_t e_c  = match_dsml_close_tag(inc_buf_, 0, "calls", w_c);
-                size_t a_inv = match_dsml_prefix(inc_buf_, 0, false, "invoke", w_inv);
-                if (e_tc != std::string::npos || e_c != std::string::npos ||
-                    (a_inv != std::string::npos && a_inv < inc_buf_.size() &&
-                     (inc_buf_[a_inv] == ' ' || inc_buf_[a_inv] == '\t' || inc_buf_[a_inv] == '>'))) {
-                    if (!inc_skipping_undeclared_) {
-                        ensure_dsml_call_started();
-                        emit_tool_call_arg_delta(out, inc_param_count_ == 0 ? "{}" : "}", inc_call_idx_);
-                        emit_tool_call_end(out, true);
-                        inc_call_started_ = false;
-                        inc_call_idx_++;
-                    }
-                    inc_skipping_undeclared_ = false;
-                    inc_state_ = IncToolState::DSML_INVOKE_SEEK;
-                    continue;
-                }
-                size_t p_after = match_dsml_prefix(inc_buf_, 0, false, "parameter", w_p1);
+                size_t p_after = match_dsml_prefix(inc_.buf, 0, false, "parameter", w_p1);
                 if (p_after == std::string::npos) {
-                    p_after = match_dsml_prefix(inc_buf_, 0, false, "param", w_p2);
+                    p_after = match_dsml_prefix(inc_.buf, 0, false, "param", w_p2);
                 }
-                if (p_after != std::string::npos && p_after < inc_buf_.size() &&
-                    (inc_buf_[p_after] == ' ' || inc_buf_[p_after] == '\t' || inc_buf_[p_after] == '>')) {
-                    const size_t gt = find_tag_gt(inc_buf_, p_after);
+                if (has_dsml_delim(p_after)) {
+                    const size_t gt = find_tag_gt(inc_.buf, p_after);
                     if (gt == std::string::npos) return;
                     std::string key, str_attr;
-                    parse_dsml_attrs(inc_buf_.substr(p_after, gt - p_after), key, str_attr);
-                    inc_buf_.erase(0, gt + 1);
-                    if (inc_skipping_undeclared_) {
-                        // Consume until invoke close.
-                        inc_param_key_ = key;
-                        inc_dsml_str_attr_ = "false";
-                        inc_param_is_str_ = false;
-                        inc_param_prefix_pending_ = false;
-                        inc_trim_ws_ = false;
-                        inc_laguna_lead_ws_ = false;
-                        inc_laguna_ws_hold_.clear();
-                        inc_param_buf_.clear();
-                        inc_quote_depth_ = 0;
-                        inc_quote_tc_depth_ = 0;
-                        inc_scan_pos_ = 0;
-                        inc_state_ = IncToolState::PARAM_NONSTR;
+                    parse_dsml_attrs(inc_.buf.substr(p_after, gt - p_after), key, str_attr);
+                    inc_.buf.erase(0, gt + 1);
+                    if (inc_.skipping_undeclared) {
+                        inc_.dsml_str_attr = "false";
+                        begin_param_value(std::move(key), ParamValueMode::FORCE_NONSTR, false);
                         continue;
                     }
                     ensure_dsml_call_started();
-                    inc_param_key_ = std::move(key);
-                    inc_dsml_str_attr_ = std::move(str_attr);
-                    inc_quote_depth_ = 0;
-                    inc_quote_tc_depth_ = 0;
-                    inc_scan_pos_ = 0;
-                    inc_param_buf_.clear();
-                    inc_laguna_ws_hold_.clear();
-                    if (inc_dsml_str_attr_ == "true") {
-                        inc_trim_ws_ = false;
-                        inc_laguna_lead_ws_ = false;
-                        inc_param_is_str_ = true;
-                        inc_param_prefix_pending_ = false;
-                        emit_tool_call_arg_delta(out, param_prefix() + "\"", inc_call_idx_);
-                        inc_param_count_++;
-                        inc_state_ = IncToolState::PARAM_STR;
-                    } else if (inc_dsml_str_attr_ == "false") {
-                        inc_trim_ws_ = false;
-                        inc_laguna_lead_ws_ = false;
-                        inc_param_is_str_ = false;
-                        inc_param_prefix_pending_ = false;
-                        inc_state_ = IncToolState::PARAM_NONSTR;
+                    inc_.dsml_str_attr = std::move(str_attr);
+                    if (inc_.dsml_str_attr == "true") {
+                        begin_param_value(std::move(key), ParamValueMode::FORCE_STR, false);
+                    } else if (inc_.dsml_str_attr == "false") {
+                        begin_param_value(std::move(key), ParamValueMode::FORCE_NONSTR, false);
                     } else {
-                        inc_trim_ws_ = true;
-                        inc_laguna_lead_ws_ = true;
-                        const json props = tool_parameter_properties(tools_, inc_call_name_);
-                        if (schema_is_pure_string(props, inc_param_key_)) {
-                            inc_param_is_str_ = true;
-                            inc_param_prefix_pending_ = false;
-                            emit_tool_call_arg_delta(out, param_prefix() + "\"", inc_call_idx_);
-                            inc_param_count_++;
-                            inc_state_ = IncToolState::PARAM_STR;
-                        } else {
-                            inc_param_is_str_ = false;
-                            inc_param_prefix_pending_ = !props.contains(inc_param_key_);
-                            inc_state_ = inc_param_prefix_pending_ ? IncToolState::PARAM_STR
-                                                                   : IncToolState::PARAM_NONSTR;
-                        }
+                        begin_param_value(std::move(key), ParamValueMode::AUTO_SCHEMA, true);
                     }
                     continue;
                 }
                 if (w_ic || w_tc || w_c || w_inv || w_p1 || w_p2 ||
-                    a_inv == inc_buf_.size() || p_after == inc_buf_.size()) {
+                    a_inv == inc_.buf.size() || p_after == inc_.buf.size()) {
                     return;
                 }
-                if (!inc_skipping_undeclared_ && !inc_call_started_) {
+                if (!inc_.skipping_undeclared && !inc_.call_started) {
                     // Non-parameter body (e.g. JSON object {...}) inside <｜DSML｜invoke>.
                     fallback_to_tool_buffer();
                     return;
                 }
                 return;
-            } else if (inc_fmt_ == IncToolFormat::LAGUNA) {
-                if (inc_laguna_wrapped_ && is_proper_prefix_at(inc_buf_, 0, "</tool_call>")) return;
-                if (is_proper_prefix_at(inc_buf_, 0, "<arg_key>")) return;
-                if (inc_laguna_wrapped_ && starts_at(inc_buf_, 0, "</tool_call>")) {
-                    inc_buf_.erase(0, 12);
-                    emit_tool_call_arg_delta(out, inc_param_count_ == 0 ? "{}" : "}", inc_call_idx_);
-                    emit_tool_call_end(out, true);
-                    inc_call_started_ = false;
-                    inc_call_idx_++;
-                    inc_state_ = IncToolState::AFTER_CALL;
+            } else if (inc_.fmt == IncToolFormat::LAGUNA) {
+                if (inc_.laguna_wrapped && is_proper_prefix_at(inc_.buf, 0, "</tool_call>")) return;
+                if (is_proper_prefix_at(inc_.buf, 0, "<arg_key>")) return;
+                if (inc_.laguna_wrapped && starts_at(inc_.buf, 0, "</tool_call>")) {
+                    inc_.buf.erase(0, 12);
+                    finish_call();
                     continue;
                 }
-                if (starts_at(inc_buf_, 0, "<arg_key>")) {
-                    const size_t kend = inc_buf_.find("</arg_key>", 9);
+                if (starts_at(inc_.buf, 0, "<arg_key>")) {
+                    const size_t kend = inc_.buf.find("</arg_key>", 9);
                     if (kend == std::string::npos) return;
-                    const size_t vpos = inc_buf_.find("<arg_value>", kend + 10);
+                    const size_t vpos = inc_.buf.find("<arg_value>", kend + 10);
                     if (vpos == std::string::npos) return;
-                    inc_param_key_ = trim_ws_str(inc_buf_.substr(9, kend - 9));
-                    inc_buf_.erase(0, vpos + 11);
-                    inc_laguna_lead_ws_ = true;
-                    inc_laguna_ws_hold_.clear();
-                    inc_quote_depth_ = 0;
-                    inc_quote_tc_depth_ = 0;
-                    inc_scan_pos_ = 0;
-                    inc_param_buf_.clear();
-                    const json props = tool_parameter_properties(tools_, inc_call_name_);
-                    if (qwen_schema_guarantees_string(props, inc_param_key_)) {
-                        inc_param_is_str_ = true;
-                        inc_param_prefix_pending_ = false;
-                        emit_tool_call_arg_delta(out, param_prefix() + "\"", inc_call_idx_);
-                        inc_param_count_++;
-                        inc_state_ = IncToolState::PARAM_STR;
-                    } else if (!props.contains(inc_param_key_)) {
-                        inc_param_is_str_ = false;
-                        inc_param_prefix_pending_ = true;
-                        inc_state_ = IncToolState::PARAM_STR;
-                    } else {
-                        inc_param_is_str_ = false;
-                        inc_param_prefix_pending_ = false;
-                        inc_state_ = IncToolState::PARAM_NONSTR;
-                    }
+                    std::string key = trim_ws_str(inc_.buf.substr(9, kend - 9));
+                    inc_.buf.erase(0, vpos + 11);
+                    begin_param_value(std::move(key), ParamValueMode::AUTO_SCHEMA, /*trim_ws=*/true);
                     continue;
                 }
-                if (!inc_laguna_wrapped_) {
+                if (!inc_.laguna_wrapped) {
                     // Stripped Laguna call ended (next call or prose).
-                    emit_tool_call_arg_delta(out, inc_param_count_ == 0 ? "{}" : "}", inc_call_idx_);
-                    emit_tool_call_end(out, true);
-                    inc_call_started_ = false;
-                    inc_call_idx_++;
-                    inc_state_ = IncToolState::AFTER_CALL;
+                    finish_call();
                     continue;
                 }
                 return;
             }
-        } else if (inc_state_ == IncToolState::PARAM_STR ||
-                   inc_state_ == IncToolState::PARAM_NONSTR) {
-            if (inc_fmt_ == IncToolFormat::QWEN) {
-                while (inc_qwen_lead_nl_ > 0 && !inc_buf_.empty()) {
-                    if (inc_qwen_lead_nl_ == 1) {
-                        if (inc_buf_[0] == '\n') { inc_buf_.erase(0, 1); inc_qwen_lead_nl_ = 0; }
-                        else if (inc_buf_[0] == '\r') { inc_buf_.erase(0, 1); inc_qwen_lead_nl_ = 2; }
-                        else { inc_qwen_lead_nl_ = 0; }
+        } else if (inc_.state == IncToolState::PARAM_STR ||
+                   inc_.state == IncToolState::PARAM_NONSTR) {
+            if (inc_.fmt == IncToolFormat::QWEN) {
+                while (inc_.qwen_lead_nl > 0 && !inc_.buf.empty()) {
+                    if (inc_.qwen_lead_nl == 1) {
+                        if (inc_.buf[0] == '\n') { inc_.buf.erase(0, 1); inc_.qwen_lead_nl = 0; }
+                        else if (inc_.buf[0] == '\r') { inc_.buf.erase(0, 1); inc_.qwen_lead_nl = 2; }
+                        else { inc_.qwen_lead_nl = 0; }
                     } else {
-                        if (inc_buf_[0] == '\n') { inc_buf_.erase(0, 1); inc_qwen_lead_nl_ = 0; }
-                        else { inc_buf_.insert(inc_buf_.begin(), '\r'); inc_qwen_lead_nl_ = 0; }
+                        if (inc_.buf[0] == '\n') { inc_.buf.erase(0, 1); inc_.qwen_lead_nl = 0; }
+                        else { inc_.buf.insert(inc_.buf.begin(), '\r'); inc_.qwen_lead_nl = 0; }
                     }
                 }
-                if (inc_qwen_lead_nl_ > 0) return;
+                if (inc_.qwen_lead_nl > 0) return;
             }
 
             size_t close_pos = std::string::npos;
             size_t close_len = 0;
             size_t hold = 14;
-            if (inc_fmt_ == IncToolFormat::QWEN) {
-                close_pos = inc_buf_.find("</parameter>", inc_scan_pos_);
+            if (inc_.fmt == IncToolFormat::QWEN) {
+                close_pos = inc_.buf.find("</parameter>", inc_.scan_pos);
                 close_len = 12;
                 hold = 14;
-            } else if (inc_fmt_ == IncToolFormat::LAGUNA) {
-                close_pos = inc_buf_.find("</arg_value>", inc_scan_pos_);
+            } else if (inc_.fmt == IncToolFormat::LAGUNA) {
+                close_pos = inc_.buf.find("</arg_value>", inc_.scan_pos);
                 close_len = 12;
                 hold = 12;
             } else {
                 // DSML close tag: </｜DSML｜ ?(parameter|param)\s*>
                 hold = 24;
-                for (size_t p = inc_scan_pos_; p < inc_buf_.size(); ++p) {
-                    if (inc_buf_[p] != '<') continue;
+                for (size_t p = inc_.scan_pos; p < inc_.buf.size(); ++p) {
+                    if (inc_.buf[p] != '<') continue;
                     bool w1 = false, w2 = false;
-                    size_t e1 = match_dsml_close_tag(inc_buf_, p, "parameter", w1);
-                    size_t e2 = match_dsml_close_tag(inc_buf_, p, "param", w2);
+                    size_t e1 = match_dsml_close_tag(inc_.buf, p, "parameter", w1);
+                    size_t e2 = match_dsml_close_tag(inc_.buf, p, "param", w2);
                     if (e1 != std::string::npos) { close_pos = p; close_len = e1 - p; break; }
                     if (e2 != std::string::npos) { close_pos = p; close_len = e2 - p; break; }
                     if (w1 || w2) {
                         // Wait before scanning past partial close tag.
-                        hold = std::max(hold, inc_buf_.size() - p);
+                        hold = std::max(hold, inc_.buf.size() - p);
                         break;
                     }
                 }
@@ -1963,427 +1948,208 @@ void SseEmitter::run_incremental_tool(std::vector<std::string> & out, bool at_eo
 
             const size_t safe_limit = (close_pos != std::string::npos)
                 ? close_pos
-                : (inc_buf_.size() > hold ? utf8_safe_len(inc_buf_, inc_buf_.size() - hold) : 0);
+                : (inc_.buf.size() > hold ? utf8_safe_len(inc_.buf, inc_.buf.size() - hold) : 0);
 
-            // Track quoted call depth across [inc_scan_pos_, safe_limit).
-            while (inc_scan_pos_ < safe_limit) {
-                if (inc_buf_[inc_scan_pos_] == '<') {
-                    if (inc_fmt_ == IncToolFormat::QWEN) {
-                        if (starts_at(inc_buf_, inc_scan_pos_, "<function=")) ++inc_quote_depth_;
-                        else if (starts_at(inc_buf_, inc_scan_pos_, "</function>")) --inc_quote_depth_;
-                        else if (starts_at(inc_buf_, inc_scan_pos_, "<tool_call>")) ++inc_quote_tc_depth_;
-                        else if (starts_at(inc_buf_, inc_scan_pos_, "</tool_call>")) --inc_quote_tc_depth_;
-                    } else if (inc_fmt_ == IncToolFormat::LAGUNA) {
-                        if (starts_at(inc_buf_, inc_scan_pos_, "<tool_call>")) ++inc_quote_depth_;
-                        else if (starts_at(inc_buf_, inc_scan_pos_, "</tool_call>")) --inc_quote_depth_;
+            // Track quoted call depth across [inc_.scan_pos, safe_limit).
+            while (inc_.scan_pos < safe_limit) {
+                if (inc_.buf[inc_.scan_pos] == '<') {
+                    if (inc_.fmt == IncToolFormat::QWEN) {
+                        if (starts_at(inc_.buf, inc_.scan_pos, "<function=")) ++inc_.quote_depth;
+                        else if (starts_at(inc_.buf, inc_.scan_pos, "</function>")) --inc_.quote_depth;
+                        else if (starts_at(inc_.buf, inc_.scan_pos, "<tool_call>")) ++inc_.quote_tc_depth;
+                        else if (starts_at(inc_.buf, inc_.scan_pos, "</tool_call>")) --inc_.quote_tc_depth;
+                    } else if (inc_.fmt == IncToolFormat::LAGUNA) {
+                        if (starts_at(inc_.buf, inc_.scan_pos, "<tool_call>")) ++inc_.quote_depth;
+                        else if (starts_at(inc_.buf, inc_.scan_pos, "</tool_call>")) --inc_.quote_depth;
                     } else {
                         bool w_o = false, w_c = false;
-                        size_t eo = match_dsml_prefix(inc_buf_, inc_scan_pos_, false, "invoke", w_o);
-                        size_t ec = match_dsml_close_tag(inc_buf_, inc_scan_pos_, "invoke", w_c);
-                        if (eo != std::string::npos && eo < inc_buf_.size() &&
-                            (inc_buf_[eo] == ' ' || inc_buf_[eo] == '\t' || inc_buf_[eo] == '>')) {
-                            ++inc_quote_depth_;
-                        } else if (ec != std::string::npos) {
-                            --inc_quote_depth_;
-                        }
+                        size_t eo = match_dsml_prefix(inc_.buf, inc_.scan_pos, false, "invoke", w_o);
+                        size_t ec = match_dsml_close_tag(inc_.buf, inc_.scan_pos, "invoke", w_c);
+                        if (has_dsml_delim(eo)) ++inc_.quote_depth;
+                        else if (ec != std::string::npos) --inc_.quote_depth;
                     }
                 }
-                ++inc_scan_pos_;
+                ++inc_.scan_pos;
             }
 
             if (close_pos != std::string::npos) {
-                inc_pending_tail_ = inc_buf_.substr(0, close_pos);
-                inc_json_close_tag_ = inc_buf_.substr(close_pos, close_len);
-                inc_buf_.erase(0, close_pos + close_len);
-                inc_scan_pos_ = 0;
-                inc_lookahead_ws_.clear();
-                inc_state_ = IncToolState::PARAM_LOOKAHEAD;
+                inc_.pending_tail = inc_.buf.substr(0, close_pos);
+                inc_.param_close_tag = inc_.buf.substr(close_pos, close_len);
+                inc_.buf.erase(0, close_pos + close_len);
+                inc_.scan_pos = 0;
+                inc_.lookahead_ws.clear();
+                inc_.state = IncToolState::PARAM_LOOKAHEAD;
                 continue;
             }
 
             if (safe_limit > 0) {
-                emit_param_bytes(inc_buf_.substr(0, safe_limit));
-                inc_buf_.erase(0, safe_limit);
-                inc_scan_pos_ = 0;
+                emit_param_bytes(inc_.buf.substr(0, safe_limit));
+                inc_.buf.erase(0, safe_limit);
+                inc_.scan_pos = 0;
             }
             return;
-        } else if (inc_state_ == IncToolState::PARAM_LOOKAHEAD) {
-            while (!inc_buf_.empty() && (inc_buf_[0] == ' ' || inc_buf_[0] == '\t' ||
-                                         inc_buf_[0] == '\r' || inc_buf_[0] == '\n')) {
-                inc_lookahead_ws_ += inc_buf_[0];
-                inc_buf_.erase(0, 1);
+        } else if (inc_.state == IncToolState::PARAM_LOOKAHEAD) {
+            while (!inc_.buf.empty() && is_ws_char(inc_.buf[0])) {
+                inc_.lookahead_ws += inc_.buf[0];
+                inc_.buf.erase(0, 1);
             }
-            if (inc_buf_.empty()) {
-                if (at_eof && inc_fmt_ == IncToolFormat::LAGUNA && !inc_laguna_wrapped_) {
+            if (inc_.buf.empty()) {
+                if (at_eof && inc_.fmt == IncToolFormat::LAGUNA && !inc_.laguna_wrapped) {
                     // Stripped Laguna at EOF: parameter close is confirmed.
-                    if (!inc_skipping_undeclared_) {
-                        emit_param_bytes(inc_pending_tail_);
+                    if (!inc_.skipping_undeclared) {
+                        emit_param_bytes(inc_.pending_tail);
                         finalize_param();
                     }
-                    inc_pending_tail_.clear();
-                    inc_lookahead_ws_.clear();
-                    inc_state_ = IncToolState::PARAM_SEEK;
+                    inc_.pending_tail.clear();
+                    inc_.lookahead_ws.clear();
+                    inc_.param_close_tag.clear();
+                    inc_.state = IncToolState::PARAM_SEEK;
                     continue;
                 }
                 return;
             }
 
             bool wait_more = false;
-            bool is_valid_successor = false;
-            if (inc_fmt_ == IncToolFormat::QWEN) {
-                if (is_proper_prefix_at(inc_buf_, 0, "<parameter=") ||
-                    is_proper_prefix_at(inc_buf_, 0, "</function>") ||
-                    (inc_qwen_wrapped_ && is_proper_prefix_at(inc_buf_, 0, "</tool_call>"))) {
-                    wait_more = true;
-                } else if (starts_at(inc_buf_, 0, "<parameter=") ||
-                           (inc_qwen_wrapped_ && starts_at(inc_buf_, 0, "</tool_call>"))) {
-                    is_valid_successor = true;
-                } else if (starts_at(inc_buf_, 0, "</function>")) {
-                    if (!inc_qwen_wrapped_) {
-                        is_valid_successor = true;
-                    } else {
-                        // In wrapped <tool_call><function=...> calls, confirm that
-                        // </function> is followed by </tool_call> or <function=
-                        // (or EOF) so literal "</parameter></function> prose"
-                        // inside a string value is not cut short.
-                        size_t after_fn = 11;
-                        while (after_fn < inc_buf_.size() &&
-                               (inc_buf_[after_fn] == ' ' || inc_buf_[after_fn] == '\t' ||
-                                inc_buf_[after_fn] == '\r' || inc_buf_[after_fn] == '\n')) {
-                            ++after_fn;
-                        }
-                        if (after_fn == inc_buf_.size()) {
-                            wait_more = !at_eof;
-                            if (at_eof) is_valid_successor = true;
-                        } else if (is_proper_prefix_at(inc_buf_, after_fn, "</tool_call>") ||
-                                   is_proper_prefix_at(inc_buf_, after_fn, "<function=")) {
-                            wait_more = !at_eof;
-                            if (at_eof) is_valid_successor = true;
-                        } else if (starts_at(inc_buf_, after_fn, "</tool_call>") ||
-                                   starts_at(inc_buf_, after_fn, "<function=")) {
-                            is_valid_successor = true;
-                        }
-                    }
-                }
-            } else if (inc_fmt_ == IncToolFormat::DSML) {
-                bool w1 = false, w2 = false, w3 = false, w4 = false, w5 = false, w6 = false;
-                size_t p1 = match_dsml_prefix(inc_buf_, 0, false, "parameter", w1);
-                size_t p2 = match_dsml_prefix(inc_buf_, 0, false, "param", w2);
-                size_t c1 = match_dsml_close_tag(inc_buf_, 0, "invoke", w3);
-                size_t c2 = match_dsml_close_tag(inc_buf_, 0, "tool_calls", w4);
-                size_t c3 = match_dsml_close_tag(inc_buf_, 0, "calls", w5);
-                size_t n1 = match_dsml_prefix(inc_buf_, 0, false, "invoke", w6);
-                if (w1 || w2 || w3 || w4 || w5 || w6 ||
-                    p1 == inc_buf_.size() || p2 == inc_buf_.size() || n1 == inc_buf_.size()) {
-                    wait_more = true;
-                } else if ((p1 != std::string::npos && (inc_buf_[p1] == ' ' || inc_buf_[p1] == '\t' || inc_buf_[p1] == '>')) ||
-                           (p2 != std::string::npos && (inc_buf_[p2] == ' ' || inc_buf_[p2] == '\t' || inc_buf_[p2] == '>')) ||
-                           c1 != std::string::npos || c2 != std::string::npos || c3 != std::string::npos ||
-                           (n1 != std::string::npos && (inc_buf_[n1] == ' ' || inc_buf_[n1] == '\t' || inc_buf_[n1] == '>'))) {
-                    is_valid_successor = true;
-                }
-            } else if (inc_fmt_ == IncToolFormat::LAGUNA) {
-                if (is_proper_prefix_at(inc_buf_, 0, "<arg_key>") ||
-                    (inc_laguna_wrapped_ && is_proper_prefix_at(inc_buf_, 0, "</tool_call>"))) {
-                    wait_more = true;
-                } else if (starts_at(inc_buf_, 0, "<arg_key>") ||
-                           (inc_laguna_wrapped_ && starts_at(inc_buf_, 0, "</tool_call>"))) {
-                    is_valid_successor = true;
-                } else if (!inc_laguna_wrapped_) {
-                    // Stripped Laguna: check for NAME<arg_key> (up to 64 ident chars).
-                    size_t n = 0;
-                    while (n < inc_buf_.size() && n <= 64 && is_ident_char(inc_buf_[n])) ++n;
-                    if (n > 0 && n <= 64) {
-                        if (n == inc_buf_.size()) {
-                            wait_more = !at_eof;
-                            if (at_eof && inc_quote_depth_ <= 0) is_valid_successor = true;
-                        } else if (is_proper_prefix_at(inc_buf_, n, "<arg_key>")) {
-                            wait_more = !at_eof;
-                            if (at_eof && inc_quote_depth_ <= 0) is_valid_successor = true;
-                        } else if (starts_at(inc_buf_, n, "<arg_key>")) {
-                            is_valid_successor = true;
-                        } else if (inc_quote_depth_ <= 0) {
-                            is_valid_successor = true; // prose after call
-                        }
-                    } else if (inc_quote_depth_ <= 0) {
-                        is_valid_successor = true;
-                    }
-                }
-            }
+            const bool is_valid_successor = check_param_successor(0, wait_more);
+            if (wait_more) return;
 
-            if (wait_more && !at_eof) return;
-
-            if (is_valid_successor && inc_quote_depth_ <= 0) {
-                if (inc_fmt_ == IncToolFormat::QWEN) {
-                    if (inc_pending_tail_.size() >= 2 &&
-                        inc_pending_tail_.compare(inc_pending_tail_.size() - 2, 2, "\r\n") == 0) {
-                        inc_pending_tail_.erase(inc_pending_tail_.size() - 2);
-                    } else if (!inc_pending_tail_.empty() && inc_pending_tail_.back() == '\n') {
-                        inc_pending_tail_.pop_back();
-                    }
-                }
-                if (!inc_skipping_undeclared_) {
-                    emit_param_bytes(inc_pending_tail_);
+            if (is_valid_successor && inc_.quote_depth <= 0) {
+                strip_qwen_trailing_nl(inc_.pending_tail);
+                if (!inc_.skipping_undeclared) {
+                    emit_param_bytes(inc_.pending_tail);
                     finalize_param();
                 }
-                inc_pending_tail_.clear();
-                inc_lookahead_ws_.clear();
-                inc_json_close_tag_.clear();
-                inc_state_ = IncToolState::PARAM_SEEK;
+                inc_.pending_tail.clear();
+                inc_.lookahead_ws.clear();
+                inc_.param_close_tag.clear();
+                inc_.state = IncToolState::PARAM_SEEK;
                 continue;
             }
 
-            if (is_valid_successor && inc_quote_depth_ > 0) {
+            if (is_valid_successor && inc_.quote_depth > 0) {
                 // Candidate close while a <function= / <tool_call> / <invoke was
                 // opened inside the value. Hold it tentatively until we see
                 // whether a matching close + another parameter close arrives
                 // (balanced QuotedCall) or whether this was an unclosed tag
                 // inside string content.
-                inc_qhold_tail_ = std::move(inc_pending_tail_);
-                inc_qhold_close_ = std::move(inc_json_close_tag_);
-                inc_qhold_ws_ = std::move(inc_lookahead_ws_);
-                inc_pending_tail_.clear();
-                inc_json_close_tag_.clear();
-                inc_lookahead_ws_.clear();
-                inc_qhold_scan_ = 0;
-                inc_state_ = IncToolState::PARAM_QUOTED_HOLD;
+                inc_.qhold_tail = std::move(inc_.pending_tail);
+                inc_.qhold_close = std::move(inc_.param_close_tag);
+                inc_.qhold_ws = std::move(inc_.lookahead_ws);
+                inc_.pending_tail.clear();
+                inc_.param_close_tag.clear();
+                inc_.lookahead_ws.clear();
+                inc_.qhold_scan = 0;
+                inc_.state = IncToolState::PARAM_QUOTED_HOLD;
                 continue;
             }
 
             // False close (not a valid successor tag).
-            if (!inc_skipping_undeclared_) {
-                emit_param_bytes(inc_pending_tail_);
-                emit_param_bytes(inc_json_close_tag_);
-                emit_param_bytes(inc_lookahead_ws_);
+            if (!inc_.skipping_undeclared) {
+                emit_param_bytes(inc_.pending_tail);
+                emit_param_bytes(inc_.param_close_tag);
+                emit_param_bytes(inc_.lookahead_ws);
             }
-            inc_pending_tail_.clear();
-            inc_lookahead_ws_.clear();
-            inc_json_close_tag_.clear();
-            inc_scan_pos_ = 0;
-            inc_state_ = (inc_param_is_str_ || inc_param_prefix_pending_)
+            inc_.pending_tail.clear();
+            inc_.lookahead_ws.clear();
+            inc_.param_close_tag.clear();
+            inc_.scan_pos = 0;
+            inc_.state = (inc_.param_is_str || inc_.param_prefix_pending)
                 ? IncToolState::PARAM_STR : IncToolState::PARAM_NONSTR;
             continue;
-        } else if (inc_state_ == IncToolState::PARAM_QUOTED_HOLD) {
+        } else if (inc_.state == IncToolState::PARAM_QUOTED_HOLD) {
             auto confirm_quoted_close = [&]() {
-                if (inc_fmt_ == IncToolFormat::QWEN) {
-                    if (inc_qhold_tail_.size() >= 2 &&
-                        inc_qhold_tail_.compare(inc_qhold_tail_.size() - 2, 2, "\r\n") == 0) {
-                        inc_qhold_tail_.erase(inc_qhold_tail_.size() - 2);
-                    } else if (!inc_qhold_tail_.empty() && inc_qhold_tail_.back() == '\n') {
-                        inc_qhold_tail_.pop_back();
-                    }
-                }
-                if (!inc_skipping_undeclared_) {
-                    emit_param_bytes(inc_qhold_tail_);
+                strip_qwen_trailing_nl(inc_.qhold_tail);
+                if (!inc_.skipping_undeclared) {
+                    emit_param_bytes(inc_.qhold_tail);
                     finalize_param();
                 }
-                inc_buf_ = inc_qhold_ws_ + inc_buf_;
-                inc_qhold_tail_.clear();
-                inc_qhold_close_.clear();
-                inc_qhold_ws_.clear();
-                inc_qhold_scan_ = 0;
-                inc_quote_depth_ = 0;
-                inc_quote_tc_depth_ = 0;
-                inc_state_ = IncToolState::PARAM_SEEK;
+                inc_.buf = inc_.qhold_ws + inc_.buf;
+                inc_.qhold_tail.clear();
+                inc_.qhold_close.clear();
+                inc_.qhold_ws.clear();
+                inc_.qhold_scan = 0;
+                inc_.quote_depth = 0;
+                inc_.quote_tc_depth = 0;
+                inc_.state = IncToolState::PARAM_SEEK;
             };
 
-            const size_t qhold_hold = (inc_fmt_ == IncToolFormat::DSML) ? 24 : 14;
+            const size_t qhold_hold = (inc_.fmt == IncToolFormat::DSML) ? 24 : 14;
             const size_t scan_limit = at_eof
-                ? inc_buf_.size()
-                : (inc_buf_.size() > qhold_hold ? utf8_safe_len(inc_buf_, inc_buf_.size() - qhold_hold) : 0);
+                ? inc_.buf.size()
+                : (inc_.buf.size() > qhold_hold ? utf8_safe_len(inc_.buf, inc_.buf.size() - qhold_hold) : 0);
             bool decided = false;
             bool need_more_lookahead = false;
-            auto qhold_has_valid_successor = [&](size_t after_close, bool & wait_more) -> bool {
-                wait_more = false;
-                size_t nxt = after_close;
-                while (nxt < inc_buf_.size() &&
-                       (inc_buf_[nxt] == ' ' || inc_buf_[nxt] == '\t' ||
-                        inc_buf_[nxt] == '\r' || inc_buf_[nxt] == '\n')) {
-                    ++nxt;
+            auto try_flush_quoted_hold = [&](size_t after_close) -> bool {
+                bool wait_more = false;
+                const bool valid_succ = check_param_successor(after_close, wait_more);
+                if (wait_more) {
+                    need_more_lookahead = true;
+                    return true;
                 }
-                if (nxt == inc_buf_.size()) {
-                    wait_more = !at_eof;
-                    return false;
+                if (valid_succ) {
+                    // Balanced quoted call ended and another valid param close followed:
+                    // the held close was genuinely quoted text.
+                    flush_quoted_hold_as_literal();
+                    decided = true;
+                    return true;
                 }
-                if (inc_fmt_ == IncToolFormat::QWEN) {
-                    if (is_proper_prefix_at(inc_buf_, nxt, "<parameter=") ||
-                        is_proper_prefix_at(inc_buf_, nxt, "</function>") ||
-                        (inc_qwen_wrapped_ && is_proper_prefix_at(inc_buf_, nxt, "</tool_call>"))) {
-                        wait_more = !at_eof;
-                        return false;
-                    }
-                    return starts_at(inc_buf_, nxt, "<parameter=") ||
-                           starts_at(inc_buf_, nxt, "</function>") ||
-                           (inc_qwen_wrapped_ && starts_at(inc_buf_, nxt, "</tool_call>"));
-                }
-                if (inc_fmt_ == IncToolFormat::LAGUNA) {
-                    if (is_proper_prefix_at(inc_buf_, nxt, "<arg_key>") ||
-                        (inc_laguna_wrapped_ && is_proper_prefix_at(inc_buf_, nxt, "</tool_call>"))) {
-                        wait_more = !at_eof;
-                        return false;
-                    }
-                    if (starts_at(inc_buf_, nxt, "<arg_key>") ||
-                        (inc_laguna_wrapped_ && starts_at(inc_buf_, nxt, "</tool_call>"))) {
-                        return true;
-                    }
-                    if (!inc_laguna_wrapped_) {
-                        size_t n = nxt;
-                        while (n < inc_buf_.size() && (n - nxt) <= 64 && is_ident_char(inc_buf_[n])) ++n;
-                        if (n > nxt && (n - nxt) <= 64) {
-                            if (n == inc_buf_.size() || is_proper_prefix_at(inc_buf_, n, "<arg_key>")) {
-                                wait_more = !at_eof;
-                                return false;
-                            }
-                            return true;
-                        }
-                        return true;
-                    }
-                    return false;
-                }
-                // DSML
-                bool w1 = false, w2 = false, w3 = false, w4 = false, w5 = false, w6 = false;
-                size_t p1 = match_dsml_prefix(inc_buf_, nxt, false, "parameter", w1);
-                size_t p2 = match_dsml_prefix(inc_buf_, nxt, false, "param", w2);
-                size_t c1 = match_dsml_close_tag(inc_buf_, nxt, "invoke", w3);
-                size_t c2 = match_dsml_close_tag(inc_buf_, nxt, "tool_calls", w4);
-                size_t c3 = match_dsml_close_tag(inc_buf_, nxt, "calls", w5);
-                size_t n1 = match_dsml_prefix(inc_buf_, nxt, false, "invoke", w6);
-                if (w1 || w2 || w3 || w4 || w5 || w6 ||
-                    p1 == inc_buf_.size() || p2 == inc_buf_.size() || n1 == inc_buf_.size()) {
-                    wait_more = !at_eof;
-                    return false;
-                }
-                return (p1 != std::string::npos && (inc_buf_[p1] == ' ' || inc_buf_[p1] == '\t' || inc_buf_[p1] == '>')) ||
-                       (p2 != std::string::npos && (inc_buf_[p2] == ' ' || inc_buf_[p2] == '\t' || inc_buf_[p2] == '>')) ||
-                       c1 != std::string::npos || c2 != std::string::npos || c3 != std::string::npos ||
-                       (n1 != std::string::npos && (inc_buf_[n1] == ' ' || inc_buf_[n1] == '\t' || inc_buf_[n1] == '>'));
+                return false;
             };
-            while (inc_qhold_scan_ < scan_limit) {
-                if (inc_buf_[inc_qhold_scan_] == '<') {
-                    if (inc_fmt_ == IncToolFormat::QWEN) {
-                        if (starts_at(inc_buf_, inc_qhold_scan_, "<function=")) {
-                            ++inc_quote_depth_;
-                        } else if (starts_at(inc_buf_, inc_qhold_scan_, "</function>")) {
-                            --inc_quote_depth_;
-                        } else if (starts_at(inc_buf_, inc_qhold_scan_, "<tool_call>")) {
-                            ++inc_quote_tc_depth_;
-                        } else if (starts_at(inc_buf_, inc_qhold_scan_, "</tool_call>")) {
-                            if (inc_qwen_wrapped_ && inc_quote_depth_ <= 0 &&
-                                inc_quote_tc_depth_ == 0) {
+
+            while (inc_.qhold_scan < scan_limit) {
+                if (inc_.buf[inc_.qhold_scan] == '<') {
+                    if (inc_.fmt == IncToolFormat::QWEN) {
+                        if (starts_at(inc_.buf, inc_.qhold_scan, "<function=")) {
+                            ++inc_.quote_depth;
+                        } else if (starts_at(inc_.buf, inc_.qhold_scan, "</function>")) {
+                            --inc_.quote_depth;
+                        } else if (starts_at(inc_.buf, inc_.qhold_scan, "<tool_call>")) {
+                            ++inc_.quote_tc_depth;
+                        } else if (starts_at(inc_.buf, inc_.qhold_scan, "</tool_call>")) {
+                            if (inc_.qwen_wrapped && inc_.quote_depth <= 0 &&
+                                inc_.quote_tc_depth == 0) {
                                 confirm_quoted_close();
                                 decided = true;
                                 break;
                             }
-                            --inc_quote_tc_depth_;
-                        } else if (starts_at(inc_buf_, inc_qhold_scan_, "</parameter>") &&
-                                   inc_quote_depth_ <= 0 && inc_quote_tc_depth_ <= 0) {
-                            bool wait_more = false;
-                            const bool valid_succ = qhold_has_valid_successor(inc_qhold_scan_ + 12, wait_more);
-                            if (wait_more) {
-                                need_more_lookahead = true;
-                                break;
-                            }
-                            if (valid_succ) {
-                                // Balanced quoted call ended and another valid </parameter> followed:
-                                // the held close was genuinely quoted text.
-                                if (!inc_skipping_undeclared_) {
-                                    emit_param_bytes(inc_qhold_tail_);
-                                    emit_param_bytes(inc_qhold_close_);
-                                    emit_param_bytes(inc_qhold_ws_);
-                                    emit_param_bytes(inc_buf_.substr(0, inc_qhold_scan_));
-                                }
-                                inc_buf_.erase(0, inc_qhold_scan_);
-                                inc_qhold_tail_.clear();
-                                inc_qhold_close_.clear();
-                                inc_qhold_ws_.clear();
-                                inc_qhold_scan_ = 0;
-                                inc_scan_pos_ = 0;
-                                inc_state_ = (inc_param_is_str_ || inc_param_prefix_pending_)
-                                    ? IncToolState::PARAM_STR : IncToolState::PARAM_NONSTR;
-                                decided = true;
-                                break;
-                            }
+                            --inc_.quote_tc_depth;
+                        } else if (starts_at(inc_.buf, inc_.qhold_scan, "</parameter>") &&
+                                   inc_.quote_depth <= 0 && inc_.quote_tc_depth <= 0) {
+                            if (try_flush_quoted_hold(inc_.qhold_scan + 12)) break;
                         }
-                    } else if (inc_fmt_ == IncToolFormat::LAGUNA) {
-                        if (starts_at(inc_buf_, inc_qhold_scan_, "<tool_call>")) {
-                            ++inc_quote_depth_;
-                        } else if (starts_at(inc_buf_, inc_qhold_scan_, "</tool_call>")) {
-                            if (inc_laguna_wrapped_ && inc_quote_depth_ <= 0) {
+                    } else if (inc_.fmt == IncToolFormat::LAGUNA) {
+                        if (starts_at(inc_.buf, inc_.qhold_scan, "<tool_call>")) {
+                            ++inc_.quote_depth;
+                        } else if (starts_at(inc_.buf, inc_.qhold_scan, "</tool_call>")) {
+                            if (inc_.laguna_wrapped && inc_.quote_depth <= 0) {
                                 confirm_quoted_close();
                                 decided = true;
                                 break;
                             }
-                            --inc_quote_depth_;
-                        } else if (starts_at(inc_buf_, inc_qhold_scan_, "</arg_value>") &&
-                                   inc_quote_depth_ <= 0) {
-                            bool wait_more = false;
-                            const bool valid_succ = qhold_has_valid_successor(inc_qhold_scan_ + 12, wait_more);
-                            if (wait_more) {
-                                need_more_lookahead = true;
-                                break;
-                            }
-                            if (valid_succ) {
-                                if (!inc_skipping_undeclared_) {
-                                    emit_param_bytes(inc_qhold_tail_);
-                                    emit_param_bytes(inc_qhold_close_);
-                                    emit_param_bytes(inc_qhold_ws_);
-                                    emit_param_bytes(inc_buf_.substr(0, inc_qhold_scan_));
-                                }
-                                inc_buf_.erase(0, inc_qhold_scan_);
-                                inc_qhold_tail_.clear();
-                                inc_qhold_close_.clear();
-                                inc_qhold_ws_.clear();
-                                inc_qhold_scan_ = 0;
-                                inc_scan_pos_ = 0;
-                                inc_state_ = (inc_param_is_str_ || inc_param_prefix_pending_)
-                                    ? IncToolState::PARAM_STR : IncToolState::PARAM_NONSTR;
-                                decided = true;
-                                break;
-                            }
+                            --inc_.quote_depth;
+                        } else if (starts_at(inc_.buf, inc_.qhold_scan, "</arg_value>") &&
+                                   inc_.quote_depth <= 0) {
+                            if (try_flush_quoted_hold(inc_.qhold_scan + 12)) break;
                         }
                     } else {
                         // DSML
                         bool w_o = false, w_c = false, w_p1 = false, w_p2 = false;
-                        size_t eo = match_dsml_prefix(inc_buf_, inc_qhold_scan_, false, "invoke", w_o);
-                        size_t ec = match_dsml_close_tag(inc_buf_, inc_qhold_scan_, "invoke", w_c);
-                        size_t ep1 = match_dsml_close_tag(inc_buf_, inc_qhold_scan_, "parameter", w_p1);
-                        size_t ep2 = match_dsml_close_tag(inc_buf_, inc_qhold_scan_, "param", w_p2);
-                        if (eo != std::string::npos && eo < inc_buf_.size() &&
-                            (inc_buf_[eo] == ' ' || inc_buf_[eo] == '\t' || inc_buf_[eo] == '>')) {
-                            ++inc_quote_depth_;
+                        size_t eo = match_dsml_prefix(inc_.buf, inc_.qhold_scan, false, "invoke", w_o);
+                        size_t ec = match_dsml_close_tag(inc_.buf, inc_.qhold_scan, "invoke", w_c);
+                        size_t ep1 = match_dsml_close_tag(inc_.buf, inc_.qhold_scan, "parameter", w_p1);
+                        size_t ep2 = match_dsml_close_tag(inc_.buf, inc_.qhold_scan, "param", w_p2);
+                        if (has_dsml_delim(eo)) {
+                            ++inc_.quote_depth;
                         } else if (ec != std::string::npos) {
-                            --inc_quote_depth_;
+                            --inc_.quote_depth;
                         } else if ((ep1 != std::string::npos || ep2 != std::string::npos) &&
-                                   inc_quote_depth_ <= 0) {
+                                   inc_.quote_depth <= 0) {
                             const size_t ep_end = ep1 != std::string::npos ? ep1 : ep2;
-                            bool wait_more = false;
-                            const bool valid_succ = qhold_has_valid_successor(ep_end, wait_more);
-                            if (wait_more) {
-                                need_more_lookahead = true;
-                                break;
-                            }
-                            if (valid_succ) {
-                                if (!inc_skipping_undeclared_) {
-                                    emit_param_bytes(inc_qhold_tail_);
-                                    emit_param_bytes(inc_qhold_close_);
-                                    emit_param_bytes(inc_qhold_ws_);
-                                    emit_param_bytes(inc_buf_.substr(0, inc_qhold_scan_));
-                                }
-                                inc_buf_.erase(0, inc_qhold_scan_);
-                                inc_qhold_tail_.clear();
-                                inc_qhold_close_.clear();
-                                inc_qhold_ws_.clear();
-                                inc_qhold_scan_ = 0;
-                                inc_scan_pos_ = 0;
-                                inc_state_ = (inc_param_is_str_ || inc_param_prefix_pending_)
-                                    ? IncToolState::PARAM_STR : IncToolState::PARAM_NONSTR;
-                                decided = true;
-                                break;
-                            }
+                            if (try_flush_quoted_hold(ep_end)) break;
                         }
                     }
                 }
-                ++inc_qhold_scan_;
+                ++inc_.qhold_scan;
             }
             if (decided) continue;
             if (need_more_lookahead && !at_eof) return;
@@ -2392,194 +2158,139 @@ void SseEmitter::run_incremental_tool(std::vector<std::string> & out, bool at_eo
                 continue;
             }
             return;
-        } else if (inc_state_ == IncToolState::JSON_STREAM_ARGS) {
-            size_t i = 0;
-            bool closed = false;
-            for (; i < inc_buf_.size(); ++i) {
-                const char c = inc_buf_[i];
-                if (inc_json_escape_) {
-                    inc_json_escape_ = false;
-                    continue;
-                }
-                if (inc_json_in_str_) {
-                    if (c == '\\') inc_json_escape_ = true;
-                    else if (c == '"') inc_json_in_str_ = false;
-                    continue;
-                }
-                if (c == '"') inc_json_in_str_ = true;
-                else if (c == '{') ++inc_json_brace_depth_;
-                else if (c == '}') {
-                    --inc_json_brace_depth_;
-                    if (inc_json_brace_depth_ == 0) {
-                        emit_tool_call_arg_delta(out, inc_buf_.substr(0, i + 1), inc_call_idx_);
-                        inc_buf_.erase(0, i + 1);
-                        inc_json_outer_closed_ = false;
-                        inc_json_outer_depth_ = 1;
-                        inc_json_outer_in_str_ = false;
-                        inc_json_outer_escape_ = false;
-                        inc_json_outer_tail_.clear();
-                        inc_state_ = IncToolState::JSON_AFTER_ARGS;
-                        closed = true;
-                        break;
-                    }
-                }
+        } else if (inc_.state == IncToolState::JSON_STREAM_ARGS) {
+            const size_t end = inc_.json_args.scan_object_end(inc_.buf);
+            if (end != std::string::npos) {
+                emit_tool_call_arg_delta(out, inc_.buf.substr(0, end + 1), inc_call_idx_);
+                inc_.buf.erase(0, end + 1);
+                inc_.json_outer_closed = false;
+                inc_.json_outer = {1, false, false};
+                inc_.json_outer_tail.clear();
+                inc_.state = IncToolState::JSON_AFTER_ARGS;
+                continue;
             }
-            if (closed) continue;
-            if (!inc_buf_.empty()) {
-                emit_tool_call_arg_delta(out, inc_buf_, inc_call_idx_);
-                inc_buf_.clear();
+            if (!inc_.buf.empty()) {
+                emit_tool_call_arg_delta(out, inc_.buf, inc_call_idx_);
+                inc_.buf.clear();
             }
             return;
-        } else if (inc_state_ == IncToolState::JSON_AFTER_ARGS) {
-            if (!inc_json_outer_closed_) {
-                if (inc_buf_.empty()) return;
-                size_t j = 0;
-                for (; j < inc_buf_.size(); ++j) {
-                    const char c = inc_buf_[j];
-                    if (inc_json_outer_escape_) {
-                        inc_json_outer_escape_ = false;
-                        continue;
-                    }
-                    if (inc_json_outer_in_str_) {
-                        if (c == '\\') inc_json_outer_escape_ = true;
-                        else if (c == '"') inc_json_outer_in_str_ = false;
-                        continue;
-                    }
-                    if (c == '"') inc_json_outer_in_str_ = true;
-                    else if (c == '{') ++inc_json_outer_depth_;
-                    else if (c == '}') {
-                        --inc_json_outer_depth_;
-                        if (inc_json_outer_depth_ == 0) {
-                            inc_json_outer_tail_ += inc_buf_.substr(0, j + 1);
-                            inc_buf_.erase(0, j + 1);
-                            inc_json_outer_closed_ = true;
-                            break;
-                        }
-                    }
-                }
-                if (!inc_json_outer_closed_) {
-                    inc_json_outer_tail_ += inc_buf_;
-                    inc_buf_.clear();
-                    if (inc_json_outer_tail_.size() > 4096) {
-                        emit_tool_call_end(out, false);
-                        inc_call_started_ = false;
-                        inc_call_idx_++;
-                        inc_state_ = IncToolState::AFTER_CALL;
+        } else if (inc_.state == IncToolState::JSON_AFTER_ARGS) {
+            if (!inc_.json_outer_closed) {
+                if (inc_.buf.empty()) return;
+                const size_t end = inc_.json_outer.scan_object_end(inc_.buf);
+                if (end != std::string::npos) {
+                    inc_.json_outer_tail += inc_.buf.substr(0, end + 1);
+                    inc_.buf.erase(0, end + 1);
+                    inc_.json_outer_closed = true;
+                } else {
+                    inc_.json_outer_tail += inc_.buf;
+                    inc_.buf.clear();
+                    if (inc_.json_outer_tail.size() > 4096) {
+                        finish_call(false, IncToolState::AFTER_CALL, /*emit_closing_brace=*/false);
                         continue;
                     }
                     return;
                 }
             }
             bool close_tag_ok = true;
-            if (!inc_json_close_tag_.empty()) {
+            if (!inc_.json_close_tag.empty()) {
                 skip_buf_ws();
-                if (inc_buf_.empty()) {
+                if (inc_.buf.empty()) {
                     if (!at_eof) return;
-                } else if (is_proper_prefix_at(inc_buf_, 0, inc_json_close_tag_)) {
+                } else if (is_proper_prefix_at(inc_.buf, 0, inc_.json_close_tag)) {
                     if (!at_eof) return;
                     close_tag_ok = false;
-                } else if (starts_at(inc_buf_, 0, inc_json_close_tag_)) {
-                    inc_buf_.erase(0, inc_json_close_tag_.size());
-                } else if (inc_json_allow_zero_arg_) {
+                } else if (starts_at(inc_.buf, 0, inc_.json_close_tag)) {
+                    inc_.buf.erase(0, inc_.json_close_tag.size());
+                } else if (inc_.json_allow_zero_arg) {
                     // Inkling message must end at <|end_message|> (or EOF) with
                     // no unexpected trailing junk after the outer JSON object;
                     // consume through <|end_message|> so rejected junk cannot
                     // leak out as answer prose.
                     close_tag_ok = false;
-                    const size_t end_pos = inc_buf_.find(inc_json_close_tag_);
+                    const size_t end_pos = inc_.buf.find(inc_.json_close_tag);
                     if (end_pos != std::string::npos) {
-                        inc_buf_.erase(0, end_pos + inc_json_close_tag_.size());
+                        inc_.buf.erase(0, end_pos + inc_.json_close_tag.size());
                     } else {
-                        inc_buf_.clear();
+                        inc_.buf.clear();
                     }
                 }
             }
             bool outer_valid = true;
-            if (!inc_json_outer_tail_.empty()) {
+            if (!inc_.json_outer_tail.empty()) {
                 outer_valid = !json::parse(
-                    "{\"a\":{}" + inc_json_outer_tail_, nullptr, false).is_discarded();
+                    "{\"a\":{}" + inc_.json_outer_tail, nullptr, false).is_discarded();
             }
             // Inkling requires valid JSON arguments and outer object (matching
             // parse_tool_calls); heuristic <function_call>/<tool_code> wrappers
             // preserve raw malformed JSON arguments when the outer object closes.
             const bool args_valid = close_tag_ok && outer_valid &&
-                (!inc_json_allow_zero_arg_ ||
-                 !json::parse(inc_accumulated_args_, nullptr, false).is_discarded());
-            emit_tool_call_end(out, args_valid);
-            inc_call_started_ = false;
-            inc_call_idx_++;
-            inc_json_outer_closed_ = false;
-            inc_json_outer_tail_.clear();
-            inc_state_ = IncToolState::AFTER_CALL;
+                (!inc_.json_allow_zero_arg ||
+                 !json::parse(inc_.accumulated_args, nullptr, false).is_discarded());
+            inc_.json_outer_closed = false;
+            inc_.json_outer_tail.clear();
+            finish_call(args_valid, IncToolState::AFTER_CALL, /*emit_closing_brace=*/false);
             continue;
-        } else if (inc_state_ == IncToolState::AFTER_CALL) {
+        } else if (inc_.state == IncToolState::AFTER_CALL) {
             bool preserve_qwen_wrapped = false;
-            if (inc_fmt_ == IncToolFormat::QWEN && inc_qwen_wrapped_) {
+            if (inc_.fmt == IncToolFormat::QWEN && inc_.qwen_wrapped) {
                 skip_buf_ws();
-                if (inc_buf_.empty()) {
-                    if (at_eof) { tool_buffer_.clear(); return; }
+                if (inc_.buf.empty()) {
+                    if (at_eof) tool_buffer_.clear();
                     return;
                 }
-                if (is_proper_prefix_at(inc_buf_, 0, "</tool_call>")) {
+                if (is_proper_prefix_at(inc_.buf, 0, "</tool_call>")) {
                     if (!at_eof) return;
                 }
-                if (starts_at(inc_buf_, 0, "</tool_call>")) {
-                    inc_buf_.erase(0, 12);
-                    inc_qwen_wrapped_ = false;
-                } else if (is_proper_prefix_at(inc_buf_, 0, "<function=")) {
+                if (starts_at(inc_.buf, 0, "</tool_call>")) {
+                    inc_.buf.erase(0, 12);
+                    inc_.qwen_wrapped = false;
+                } else if (is_proper_prefix_at(inc_.buf, 0, "<function=")) {
                     if (!at_eof) return;
-                } else if (starts_at(inc_buf_, 0, "<function=")) {
+                } else if (starts_at(inc_.buf, 0, "<function=")) {
                     // Multiple <function=...> inside one <tool_call>...</tool_call>.
                     preserve_qwen_wrapped = true;
                 } else {
-                    inc_qwen_wrapped_ = false;
+                    inc_.qwen_wrapped = false;
                 }
             }
             skip_buf_ws();
-            if (inc_buf_.empty()) {
+            if (inc_.buf.empty()) {
                 if (at_eof) tool_buffer_.clear();
                 return;
             }
             if (!at_eof) {
                 const size_t holdback = std::max(tool_syntax_holdback(tools_), BASE_HOLDBACK);
-                if (inc_buf_[0] == '<' && inc_buf_.size() <= holdback) {
+                if (inc_.buf[0] == '<' && inc_.buf.size() <= holdback) {
                     // Could be a split opener like <tool_call> or <function=.
                     size_t dummy = 0;
-                    if (!find_tool_syntax_start(inc_buf_, tools_, dummy)) {
-                        return;
-                    }
+                    if (!find_tool_syntax_start(inc_.buf, tools_, dummy)) return;
                 }
-                if (has_request_tools(tools_) && is_ident_char(inc_buf_[0])) {
+                if (has_request_tools(tools_) && is_ident_char(inc_.buf[0])) {
                     size_t n = 0;
-                    while (n < inc_buf_.size() && n < 64 && is_ident_char(inc_buf_[n])) ++n;
-                    if (n == inc_buf_.size() || is_proper_prefix_at(inc_buf_, n, "<arg_key>")) {
+                    while (n < inc_.buf.size() && n < 64 && is_ident_char(inc_.buf[n])) ++n;
+                    if (n == inc_.buf.size() || is_proper_prefix_at(inc_.buf, n, "<arg_key>")) {
                         return;
                     }
                 }
             }
-            std::string rest = std::move(inc_buf_);
-            inc_buf_.clear();
+            std::string rest = std::move(inc_.buf);
+            inc_.buf.clear();
             if (try_start_incremental_tool(out, rest)) {
-                if (preserve_qwen_wrapped) {
-                    inc_qwen_wrapped_ = true;
-                }
+                if (preserve_qwen_wrapped) inc_.qwen_wrapped = true;
                 continue;
             }
             size_t dummy_pos = std::string::npos;
             if (has_request_tools(tools_) && find_tool_syntax_start(rest, tools_, dummy_pos) && dummy_pos == 0) {
                 // Unsupported tool syntax after a streamed call: fall back for this remainder.
                 tool_buffer_ = std::move(rest);
-                inc_tool_active_ = false;
-                inc_fmt_ = IncToolFormat::NONE;
-                inc_state_ = IncToolState::HEADER;
+                inc_ = {};
                 return;
             }
             // Trailing prose (or prose before a later call): return to CONTENT mode.
             window_ = std::move(rest);
             tool_buffer_.clear();
-            inc_tool_active_ = false;
-            inc_fmt_ = IncToolFormat::NONE;
-            inc_state_ = IncToolState::HEADER;
+            inc_ = {};
             mode_ = StreamMode::CONTENT;
             return;
         }
@@ -2903,9 +2614,9 @@ std::vector<std::string> SseEmitter::emit_finish(int completion_tokens,
     }
 
     // Flush remaining window / incremental tool state
-    if (mode_ == StreamMode::TOOL_BUFFER && inc_tool_active_) {
-        inc_buf_ += window_;
-        if (!inc_call_started_) {
+    if (mode_ == StreamMode::TOOL_BUFFER && inc_.active) {
+        inc_.buf += window_;
+        if (!inc_.call_started) {
             tool_buffer_ += window_;
         }
         window_.clear();
@@ -2916,18 +2627,17 @@ std::vector<std::string> SseEmitter::emit_finish(int completion_tokens,
                 emit_content_delta(out, window_);
                 window_.clear();
             }
-        } else if (inc_call_started_) {
+        } else if (inc_.call_started) {
             // An opened tool call was cut off before its closing tag.
             emit_tool_call_end(out, /*completed=*/false);
-            inc_call_started_ = false;
-            inc_tool_active_ = false;
+            inc_ = {};
             tool_buffer_.clear();
             if (tool_calls_.empty()) {
                 dropped_tool_call_ = true;
             }
-        } else if (inc_state_ == IncToolState::AFTER_CALL &&
+        } else if (inc_.state == IncToolState::AFTER_CALL &&
                    trim_ws_str(tool_buffer_).empty()) {
-            inc_tool_active_ = false;
+            inc_ = {};
             tool_buffer_.clear();
         } else {
             // Unstarted header / fallback remainder at EOF: parse via tool_buffer_.
@@ -3048,74 +2758,28 @@ std::vector<std::string> SseEmitter::emit_finish(int completion_tokens,
                 out.push_back(format_openai_delta({{"tool_calls", tc_list}}));
                 break;
             }
-            case ApiFormat::ANTHROPIC: {
-                if (!active_kind_.empty()) {
-                    out.push_back(sse_event("content_block_stop",
-                        json({{"type", "content_block_stop"}, {"index", block_index_}}).dump()));
-                    active_kind_.clear();
-                }
+            case ApiFormat::ANTHROPIC:
                 for (size_t i = already_emitted_calls; i < tool_calls_.size(); i++) {
                     const auto & tc = tool_calls_[i];
-                    block_index_++;
-                    json tu_block = {
-                        {"type",  "tool_use"},
-                        {"id",    tc.id},
-                        {"name",  tc.name},
-                        {"input", json::object()}
-                    };
-                    out.push_back(sse_event("content_block_start",
-                        json({{"type", "content_block_start"},
-                              {"index", block_index_},
-                              {"content_block", tu_block}}).dump()));
-                    if (!tc.arguments.empty()) {
-                        out.push_back(sse_event("content_block_delta",
-                            json({{"type",  "content_block_delta"},
-                                  {"index", block_index_},
-                                  {"delta", {{"type",         "input_json_delta"},
-                                             {"partial_json", tc.arguments}}}}).dump()));
-                    }
-                    out.push_back(sse_event("content_block_stop",
-                        json({{"type", "content_block_stop"},
-                              {"index", block_index_}}).dump()));
+                    emit_tool_call_start(out, tc.id, tc.name, static_cast<int>(i));
+                    emit_tool_call_arg_delta(out, tc.arguments, static_cast<int>(i));
+                    emit_tool_call_finish_events(out, -1, tc.id, tc.name, tc.arguments, true);
                 }
                 break;
-            }
-            case ApiFormat::RESPONSES: {
-                close_responses_message(out);
+            case ApiFormat::RESPONSES:
                 for (size_t i = already_emitted_calls; i < tool_calls_.size(); i++) {
                     const auto & tc = tool_calls_[i];
-                    const int fc_idx = resp_output_index_++;
-                    json done = {
-                        {"type", "function_call"},
-                        {"id", tc.id},
-                        {"status", "completed"},
-                        {"call_id", tc.id},
-                        {"name", tc.name},
-                        {"arguments", tc.arguments}
-                    };
-                    json added = done;
-                    added["status"] = "in_progress";
-                    added["arguments"] = "";
-                    out.push_back(format_responses_event("response.output_item.added", {
-                        {"output_index", fc_idx}, {"item", added}
-                    }));
+                    emit_tool_call_start(out, tc.id, tc.name, static_cast<int>(i));
                     out.push_back(format_responses_event(
                         "response.function_call_arguments.delta", {
-                            {"item_id", tc.id}, {"output_index", fc_idx},
+                            {"item_id", tc.id},
+                            {"output_index", inc_.resp_output_index},
                             {"delta", tc.arguments}
                         }));
-                    out.push_back(format_responses_event(
-                        "response.function_call_arguments.done", {
-                            {"item_id", tc.id}, {"output_index", fc_idx},
-                            {"arguments", tc.arguments}, {"name", tc.name}
-                        }));
-                    out.push_back(format_responses_event("response.output_item.done", {
-                        {"output_index", fc_idx}, {"item", done}
-                    }));
-                    record_responses_item(fc_idx, std::move(done));
+                    emit_tool_call_finish_events(
+                        out, inc_.resp_output_index, tc.id, tc.name, tc.arguments, true);
                 }
                 break;
-            }
             default: break;
             }
         } else if (tool_buffer_fallback_to_content_) {
@@ -3208,7 +2872,7 @@ std::vector<std::string> SseEmitter::emit_finish(int completion_tokens,
         };
         if (thinking_opt_in_) {
             choice["finish_details"] = build_finish_details_json(
-                *this, completion_tokens, budget_forced_close, degenerate);
+                *this, budget_forced_close, degenerate);
         }
         json finish_chunk = {
             {"id", request_id_},
@@ -3268,7 +2932,7 @@ std::vector<std::string> SseEmitter::emit_finish(int completion_tokens,
         };
         if (thinking_opt_in_) {
             msg_delta["finish_details"] = build_finish_details_json(
-                *this, completion_tokens, budget_forced_close, degenerate);
+                *this, budget_forced_close, degenerate);
         }
         out.push_back(sse_event("message_delta", msg_delta.dump()));
         // message_stop
