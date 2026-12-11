@@ -33,6 +33,7 @@
 #include <cstddef>
 #include <deque>
 #include <mutex>
+#include <optional>
 #include <string>
 #include <unordered_set>
 
@@ -125,6 +126,6 @@ bool needs_final_check(const json & messages, const json & reply,
 json fresh_calls(const json & messages, const json & reply);
 
 // A chat.completion response as the SSE events a streaming client expects.
-std::string as_sse(const json & response);
+std::string as_sse(const json & response, std::optional<bool> include_usage = std::nullopt);
 
 }  // namespace luce::common::tool_checks

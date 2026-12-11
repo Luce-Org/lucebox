@@ -858,6 +858,48 @@ TEST_CASE(ServerUnitFixture, test_tokenizer_deepseek_isolates_digits_and_cjk) {
     }
 }
 
+// A SentencePiece vocabulary (Gemma 4's) writes a character it has no token for as
+// <0xNN> tokens, one per UTF-8 byte, as Hugging Face's byte_fallback does: "a b"
+// (no-break space) is a | <0xC2> | <0xA0> | b. The engine wrote the first byte only.
+TEST_CASE(ServerUnitFixture, test_tokenizer_sentencepiece_byte_fallback_writes_every_byte) {
+    std::vector<std::string> tokens = {"<pad>", "<eos>", "<bos>", "a", "b", "\xE2\x96\x81"};
+    std::vector<uint32_t> types = {3, 3, 3, 1, 1, 1};
+    for (int byte = 0; byte < 256; ++byte) {
+        char buf[8];
+        std::snprintf(buf, sizeof(buf), "<0x%02X>", byte);
+        tokens.push_back(buf);
+        types.push_back(6);  // byte
+    }
+    std::vector<const char *> token_ptrs;
+    for (const auto & token : tokens) token_ptrs.push_back(token.c_str());
+    gguf_context * g = gguf_init_empty();
+    gguf_set_arr_str(g, "tokenizer.ggml.tokens", token_ptrs.data(), (int32_t) tokens.size());
+    gguf_set_arr_data(g, "tokenizer.ggml.token_type", GGUF_TYPE_UINT32,
+                      types.data(), (int32_t) types.size());
+    gguf_set_val_str(g, "tokenizer.ggml.model", "gemma4");
+    gguf_set_val_u32(g, "tokenizer.ggml.bos_token_id", 2);
+    gguf_set_val_u32(g, "tokenizer.ggml.eos_token_id", 1);
+    const std::string path = test_tmp_path("luce_test_sentencepiece_bytes.gguf").string();
+    gguf_write_to_file(g, path.c_str(), /*only_meta=*/false);
+    gguf_free(g);
+
+    Tokenizer tok;
+    TEST_ASSERT(tok.load_from_gguf(path.c_str()));
+    unlink(path.c_str());
+    const auto ids = [&](const std::vector<std::string> & strs) {
+        std::vector<int32_t> out;
+        for (const auto & s : strs) out.push_back(tok.token_to_id(s));
+        return out;
+    };
+    // U+00A0 is two bytes in UTF-8, U+3000 three and U+1F600 four.
+    TEST_ASSERT(tok.encode("a\xC2\xA0" "b") == ids({"a", "<0xC2>", "<0xA0>", "b"}));
+    TEST_ASSERT(tok.encode("a\xE3\x80\x80" "b") == ids({"a", "<0xE3>", "<0x80>", "<0x80>", "b"}));
+    TEST_ASSERT(tok.encode("\xF0\x9F\x98\x80") == ids({"<0xF0>", "<0x9F>", "<0x98>", "<0x80>"}));
+    for (const std::string text : {"a\xC2\xA0" "b", "a\xE3\x80\x80" "b", "\xF0\x9F\x98\x80"}) {
+        TEST_ASSERT(tok.decode(tok.encode(text)) == text);
+    }
+}
+
 TEST_CASE(ServerUnitFixture,
         test_pflash_decoded_span_covers_bpe_merged_first_token) {
     const std::string content =
@@ -2167,6 +2209,89 @@ static std::string concat(const std::vector<std::string> & chunks) {
     std::string out;
     for (const auto & c : chunks) out += c;
     return out;
+}
+
+TEST_CASE(ServerUnitFixture, test_openai_stream_include_usage) {
+    struct Case {
+        json request;
+        bool final_usage;
+        bool null_usage_on_deltas;
+    };
+    const Case cases[] = {
+        {json::object(), true, false},
+        {{{"stream_options", nullptr}}, true, false},
+        {{{"stream_options", {{"include_usage", false}}}}, false, false},
+        {{{"stream_options", {{"include_usage", true}}}}, true, true},
+    };
+    const json response = {
+        {"id", "test_id_001"}, {"created", 1}, {"model", "test-model"},
+        {"choices", json::array({{
+            {"message", {{"role", "assistant"}, {"content", "hello"}}},
+            {"finish_reason", "stop"},
+        }})},
+        {"usage", {{"prompt_tokens", 10}, {"completion_tokens", 1}, {"total_tokens", 11}}},
+    };
+
+    for (const auto & c : cases) {
+        const auto include_usage = openai_stream_include_usage(c.request);
+        auto emitter = make_emitter(ApiFormat::OPENAI_CHAT);
+        emitter.set_openai_stream_usage(include_usage);
+        const std::string start = concat(emitter.emit_start());
+        const std::string tokens = concat(emitter.emit_token("hello"));
+        const std::string generated = start + tokens + concat(emitter.emit_finish(1));
+        const std::string replayed = tool_checks::as_sse(response, include_usage);
+
+        for (const auto & wire : {generated, replayed}) {
+            size_t pos = 0;
+            int usage_count = 0;
+            std::string text;
+            std::string finish_reason;
+            while (wire.compare(pos, 6, "data: ") == 0) {
+                const size_t end = wire.find("\n\n", pos);
+                TEST_ASSERT(end != std::string::npos);
+                const auto payload = wire.substr(pos + 6, end - pos - 6);
+                if (payload == "[DONE]") break;
+                const auto chunk = json::parse(payload);
+                if (chunk.at("choices").empty()) {
+                    ++usage_count;
+                    TEST_ASSERT(chunk.at("usage").at("total_tokens") == 11);
+                } else {
+                    TEST_ASSERT(chunk.contains("usage") == c.null_usage_on_deltas);
+                    if (c.null_usage_on_deltas) TEST_ASSERT(chunk.at("usage").is_null());
+                    const auto & choice = chunk.at("choices").at(0);
+                    text += choice.at("delta").value("content", "");
+                    if (choice.at("finish_reason").is_string()) {
+                        finish_reason = choice.at("finish_reason").get<std::string>();
+                    }
+                }
+                pos = end + 2;
+            }
+            TEST_ASSERT(wire.substr(pos) == "data: [DONE]\n\n");
+            TEST_ASSERT(text == "hello");
+            TEST_ASSERT(finish_reason == "stop");
+            TEST_ASSERT(usage_count == (c.final_usage ? 1 : 0));
+        }
+    }
+}
+
+TEST_CASE(ServerUnitFixture, test_openai_include_usage_does_not_affect_other_formats) {
+    for (const auto format : {ApiFormat::ANTHROPIC, ApiFormat::RESPONSES}) {
+        auto emitter = make_emitter(format);
+        emitter.set_openai_stream_usage(false);
+        emitter.emit_start();
+        emitter.emit_token("hello");
+        TEST_ASSERT(concat(emitter.emit_finish(1)).find("\"usage\"") != std::string::npos);
+    }
+}
+
+TEST_CASE(ServerUnitFixture, test_openai_include_usage_false_with_zero_output) {
+    auto emitter = make_emitter(ApiFormat::OPENAI_CHAT);
+    emitter.set_openai_stream_usage(false);
+    emitter.emit_start();
+    const auto chunks = emitter.emit_finish(0, nullptr, 0);
+    TEST_ASSERT(chunks.size() == 2);
+    TEST_ASSERT(chunks.front().find("\"finish_reason\":\"length\"") != std::string::npos);
+    TEST_ASSERT(chunks.back() == "data: [DONE]\n\n");
 }
 
 // ═══════════════════════════════════════════════════════════════════════
@@ -19556,6 +19681,77 @@ TEST_CASE(ServerUnitFixture, test_ignore_eos_at_cap_finishes_as_length) {
         }
     }
 }
+
+#if !defined(_WIN32)  // socketpair()
+// A non-streamed reply that matched a stop sequence ended there, as when streamed, even at
+// max_tokens: "stop", and the stream's "end_turn" for Anthropic, not "length" / "max_tokens".
+// The serial path cuts the reply at the stop sequence once generated, so the reply can run
+// on to the cap; under continuous batching the stop sequence can end on the cap token.
+TEST_CASE(ServerUnitFixture, test_nonstream_stop_sequence_at_cap_finishes_as_stop) {
+    const std::string path = write_thinking_tool_tokenizer_fixture();
+    Tokenizer tokenizer;
+    TEST_ASSERT(tokenizer.load_from_gguf(path.c_str()));
+    unlink(path.c_str());
+    std::string failures;
+    struct Case { bool concurrent; bool anthropic; };
+    for (const Case c : {Case{false, false}, Case{false, true}, Case{true, false}, Case{true, true}}) {
+        const bool concurrent = c.concurrent, anthropic = c.anthropic;
+        // No end of turn: the reply runs to max_tokens.
+        const std::vector<int32_t> reply =
+            tokenizer.encode(concurrent ? "Hello END" : "Hello END and more text");
+        std::unique_ptr<MockBackend> backend_owner;
+        if (concurrent) {
+            auto seq_backend = std::make_unique<ScriptedReplySeqBackend>();
+            seq_backend->engine.eos = tokenizer.eos_chat_id();
+            seq_backend->engine.reply = reply;
+            backend_owner = std::move(seq_backend);
+        } else {
+            auto serial_backend = std::make_unique<ScriptedReplyBackend>();
+            serial_backend->reply = reply;
+            backend_owner = std::move(serial_backend);
+        }
+        LuceEngine engine(std::move(backend_owner));
+        ServerConfig config;
+        config.arch = "qwen35";
+        config.max_ctx = 4096;
+        config.prefix_cache_cap = 0;
+        config.admission_coalesce_ms = 0;
+        HttpServer server(engine, tokenizer, config);
+        TEST_ASSERT(SchedulerTestHarness::start_worker(server));
+
+        json body = {
+            {"model", "test"},
+            {"messages", json::array({{{"role", "user"}, {"content", "Say hello."}}})},
+            {"max_tokens", (int) reply.size()},
+            {"chat_template_kwargs", {{"enable_thinking", false}}},
+            {"tool_checks", false},
+        };
+        body[anthropic ? "stop_sequences" : "stop"] = json::array({"END"});
+        int sockets[2] = {-1, -1};
+        TEST_ASSERT(socketpair(AF_UNIX, SOCK_STREAM, 0, sockets) == 0);
+        TEST_ASSERT(SchedulerTestHarness::route(
+            server, sockets[0], anthropic ? "/v1/messages" : "/v1/chat/completions", body));
+        close(sockets[0]);
+        std::string wire;
+        char buf[4096];
+        ssize_t n = 0;
+        while ((n = read(sockets[1], buf, sizeof(buf))) > 0) wire.append(buf, (size_t) n);
+        close(sockets[1]);
+        const size_t body_at = wire.find("\r\n\r\n");
+        TEST_ASSERT_MSG(body_at != std::string::npos, wire);
+        const json response = json::parse(wire.substr(body_at + 4));
+        const bool ok = anthropic
+            ? response["stop_reason"] == "end_turn" && response["content"][0]["text"] == "Hello "
+            : response["choices"][0]["finish_reason"] == "stop" &&
+                  response["choices"][0]["message"]["content"] == "Hello ";
+        if (!ok) {
+            failures += std::string(concurrent ? "concurrent" : "serial") + ", " +
+                        (anthropic ? "anthropic" : "openai") + ": " + response.dump() + "\n";
+        }
+    }
+    TEST_ASSERT_MSG(failures.empty(), failures);
+}
+#endif  // !defined(_WIN32)
 
 TEST_CASE(ServerUnitFixture, test_parse_function_calls_empty_invoke_zero_args) {
     json tools = json::array({
