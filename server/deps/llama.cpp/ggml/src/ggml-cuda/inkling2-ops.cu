@@ -4541,24 +4541,18 @@ static __global__ void inkling2_tree_sconv_kernel(
     tc_plane[(size_t) slot * s_ch + sc] = cur;
 }
 
-// ─── 34. Fused Tree 4-Tap ShortConv + K-Clip / V-RMSNorm + Tree KV Write ──
-template <bool KV_Q8_0>
-static __global__ void inkling2_tree_sconv_kv_write_kernel(
+// ─── 45 & 41 shared device body: Tree 4-Tap ShortConv + K-Clip / V-RMSNorm + Tree KV Write ──
+template <bool KV_Q8_0, bool HAS_DYN>
+static __device__ __forceinline__ void inkling2_tree_sconv_kv_write_body(
         const float   * __restrict__ x, size_t x_stride,
-        const float   * __restrict__ w_static,    // [4, Hk*128]
-        const float   * __restrict__ prefix_conv, // [3, S_ch, P]
-        float         * __restrict__ tree_conv,   // [S_ch, S_max, P]
-        const int32_t * __restrict__ meta,        // [m_stride, T]
+        const float   * __restrict__ w_static,
+        const float   * __restrict__ prefix_conv,
+        float         * __restrict__ tree_conv,
+        const int32_t * __restrict__ meta,
         const float   * __restrict__ dyn_taps, size_t dyn_stride,
         char          * __restrict__ tree_kv, size_t kv_nb1, size_t kv_nb2, size_t kv_nb3,
-        int n_head_kv, int s_ch, int s_max, int chan_offset,
-        int is_v, int m_stride, float threshold, float eps) {
-    const int h = blockIdx.x;
-    const int t = blockIdx.y;
-    const int d = threadIdx.x; // 0..127
-    const int c = h * 128 + d;
-    const int sc = chan_offset + c;
-
+        int h, int t, int d, int c, int sc,
+        int s_ch, int s_max, int is_v, int m_stride, float threshold, float eps) {
     const int32_t * mt = meta + (size_t) t * m_stride;
     const int slot  = mt[0];
     const int plane = mt[2];
@@ -4581,11 +4575,14 @@ static __global__ void inkling2_tree_sconv_kv_write_kernel(
 
     const float * wc = w_static + (size_t) c * 4;
     float acc = wc[0] * hist[0] + wc[1] * hist[1] + wc[2] * hist[2] + wc[3] * cur;
-    if (dyn_taps) {
-        const float * dp = dyn_taps + (size_t) t * dyn_stride + h * 4;
-        acc += dp[0] * cur + dp[1] * hist[2] + dp[2] * hist[1] + dp[3] * hist[0];
+    float scale = rsqrtf(5.0f);
+    if constexpr (HAS_DYN) {
+        if (dyn_taps) {
+            const float * dp = dyn_taps + (size_t) t * dyn_stride + h * 4;
+            acc += dp[0] * cur + dp[1] * hist[2] + dp[2] * hist[1] + dp[3] * hist[0];
+            scale = 1.0f / 3.0f;
+        }
     }
-    const float scale = dyn_taps ? (1.0f / 3.0f) : rsqrtf(5.0f);
     __shared__ float s_val[128];
     s_val[d] = (cur + acc) * scale;
     tc_plane[(size_t) slot * s_ch + sc] = cur;
@@ -4620,6 +4617,29 @@ static __global__ void inkling2_tree_sconv_kv_write_kernel(
             hp[lane + 96] = __float2half(v3 * mult);
         }
     }
+}
+
+// ─── 45. Fused Tree 4-Tap ShortConv + K-Clip / V-RMSNorm + Tree KV Write ──
+template <bool KV_Q8_0>
+static __global__ void inkling2_tree_sconv_kv_write_kernel(
+        const float   * __restrict__ x, size_t x_stride,
+        const float   * __restrict__ w_static,    // [4, Hk*128]
+        const float   * __restrict__ prefix_conv, // [3, S_ch, P]
+        float         * __restrict__ tree_conv,   // [S_ch, S_max, P]
+        const int32_t * __restrict__ meta,        // [m_stride, T]
+        const float   * __restrict__ dyn_taps, size_t dyn_stride,
+        char          * __restrict__ tree_kv, size_t kv_nb1, size_t kv_nb2, size_t kv_nb3,
+        int n_head_kv, int s_ch, int s_max, int chan_offset,
+        int is_v, int m_stride, float threshold, float eps) {
+    (void) n_head_kv;
+    const int h  = blockIdx.x;
+    const int t  = blockIdx.y;
+    const int d  = threadIdx.x; // 0..127
+    const int c  = h * 128 + d;
+    const int sc = chan_offset + c;
+    inkling2_tree_sconv_kv_write_body<KV_Q8_0, true>(
+        x, x_stride, w_static, prefix_conv, tree_conv, meta, dyn_taps, dyn_stride,
+        tree_kv, kv_nb1, kv_nb2, kv_nb3, h, t, d, c, sc, s_ch, s_max, is_v, m_stride, threshold, eps);
 }
 
 // ─── 35. Tree-Aware Inline Relative-Bias + Zero-Sink + Gate Wave32 Attention ──
@@ -4853,32 +4873,32 @@ static __global__ void inkling2_tree_commit_conv_kernel(
     pc[2] = h2;
 }
 
-// ─── 37. Batched 2DSD Vanilla DSpark Markov Argmax Across L Leaves ──
-template <bool IS_Q8>
+// ─── 37 & 40. Batched 2DSD Vanilla DSpark Markov Argmax (Full-Vocab & Top-K Unified) ──
+template <bool IS_Q8, bool USE_CANDS, int N_BLOCKS>
 static __global__ void inkling2_2dsd_markov_stage1_kernel(
+        const int32_t * __restrict__ cand_ids,    size_t cand_stride, // nullptr or [n_cands, L]
         const float   * __restrict__ base_logits, size_t base_stride, // [V, L]
         const int32_t * __restrict__ prev_tok,                        // [L]
-        const half    * __restrict__ markov_w1,   size_t w1_stride,   // [R=256, V] F16
-        const char    * __restrict__ markov_w2,   size_t w2_nb1,      // [R=256, V] Q8_0 or F16
-        float         * __restrict__ part_val,                        // [256, L]
-        int32_t       * __restrict__ part_id,                         // [256, L]
-        int n_vocab, int rank) {
+        const half    * __restrict__ markov_w1,   size_t w1_stride,   // [256, V] F16
+        const char    * __restrict__ markov_w2,   size_t w2_nb1,      // [256, V] Q8_0 or F16
+        float         * __restrict__ part_val,                        // [N_BLOCKS, L]
+        int32_t       * __restrict__ part_id,                         // [N_BLOCKS, L]
+        int n_vocab, int n_items) {
     const int lane = threadIdx.x; // 0..31
     const int warp = threadIdx.y; // 0..7
     const int tid  = warp * WARP_SIZE + lane; // 0..255
     const int leaf = blockIdx.y;
 
     __shared__ float s_lat[256];
-    if (tid < rank) {
-        const int tok = max(0, min(n_vocab - 1, prev_tok[leaf]));
-        s_lat[tid] = __half2float(markov_w1[(size_t) tok * w1_stride + tid]);
-    }
+    const int tok = max(0, min(n_vocab - 1, prev_tok[leaf]));
+    s_lat[tid] = __half2float(markov_w1[(size_t) tok * w1_stride + tid]);
     __syncthreads();
 
-    const float * base_row = base_logits + (size_t) leaf * base_stride;
-    const int chunk = (n_vocab + 255) >> 8;
-    const int v_beg = blockIdx.x * chunk;
-    const int v_end = min(n_vocab, v_beg + chunk);
+    const int32_t * cp       = USE_CANDS ? (cand_ids + (size_t) leaf * cand_stride) : nullptr;
+    const float   * base_row = base_logits + (size_t) leaf * base_stride;
+    const int chunk = (n_items + N_BLOCKS - 1) / N_BLOCKS;
+    const int i_beg = blockIdx.x * chunk;
+    const int i_end = min(n_items, i_beg + chunk);
 
     float best_v = -INFINITY;
     int32_t best_id = 0;
@@ -4889,7 +4909,8 @@ static __global__ void inkling2_2dsd_markov_stage1_kernel(
         const float * lp = s_lat + blk * 32 + sub * 8;
         const float l0 = lp[0], l1 = lp[1], l2 = lp[2], l3 = lp[3];
         const float l4 = lp[4], l5 = lp[5], l6 = lp[6], l7 = lp[7];
-        for (int v = v_beg + warp; v < v_end; v += 8) {
+        for (int idx = i_beg + warp; idx < i_end; idx += 8) {
+            const int32_t v = USE_CANDS ? cp[idx] : idx;
             const block_q8_0 * bp = reinterpret_cast<const block_q8_0 *>(markov_w2 + (size_t) v * w2_nb1) + blk;
             const uint16_t * hp = reinterpret_cast<const uint16_t *>(bp->qs + sub * 8);
             const uint16_t p0 = hp[0], p1 = hp[1], p2 = hp[2], p3 = hp[3];
@@ -4910,7 +4931,8 @@ static __global__ void inkling2_2dsd_markov_stage1_kernel(
         const float * lp = s_lat + lane * 8;
         const float l0 = lp[0], l1 = lp[1], l2 = lp[2], l3 = lp[3];
         const float l4 = lp[4], l5 = lp[5], l6 = lp[6], l7 = lp[7];
-        for (int v = v_beg + warp; v < v_end; v += 8) {
+        for (int idx = i_beg + warp; idx < i_end; idx += 8) {
+            const int32_t v = USE_CANDS ? cp[idx] : idx;
             const half2 * h2p = reinterpret_cast<const half2 *>(markov_w2 + (size_t) v * w2_nb1) + lane * 4;
             const float2 f0 = __half22float2(h2p[0]);
             const float2 f1 = __half22float2(h2p[1]);
@@ -4945,8 +4967,8 @@ static __global__ void inkling2_2dsd_markov_stage1_kernel(
                 bi = s_wi[w];
             }
         }
-        part_val[(size_t) leaf * 256 + blockIdx.x] = bv;
-        part_id[(size_t) leaf * 256 + blockIdx.x]  = bi;
+        part_val[(size_t) leaf * N_BLOCKS + blockIdx.x] = bv;
+        part_id[(size_t) leaf * N_BLOCKS + blockIdx.x]  = bi;
     }
 }
 
@@ -5041,106 +5063,7 @@ static __global__ void inkling2_2dsd_draft_mask_kernel(
     }
 }
 
-// ─── 40. Batched 2DSD Top-1024 Candidate Vanilla Markov Argmax (32-Block Full-GPU Parallel!) ─
-template <bool IS_Q8>
-static __global__ void inkling2_2dsd_markov_topk_stage1_kernel(
-        const int32_t * __restrict__ cand_ids,    size_t cand_stride, // [1024, L]
-        const float   * __restrict__ base_logits, size_t base_stride, // [V, L]
-        const int32_t * __restrict__ prev_tok,                        // [L]
-        const half    * __restrict__ markov_w1,   size_t w1_stride,   // [256, V] F16
-        const char    * __restrict__ markov_w2,   size_t w2_nb1,      // [256, V] Q8_0 or F16
-        float         * __restrict__ part_val,                        // [32, L]
-        int32_t       * __restrict__ part_id,                         // [32, L]
-        int n_vocab, int n_cands) {
-    // grid = (32, L, 1), block = (32, 8, 1) -> 32 CUs/leaf, only 4 candidates/warp (25x faster!)
-    const int lane = threadIdx.x; // 0..31
-    const int warp = threadIdx.y; // 0..7
-    const int tid  = warp * WARP_SIZE + lane; // 0..255
-    const int leaf = blockIdx.y;
-
-    __shared__ float s_lat[256];
-    const int tok = max(0, min(n_vocab - 1, prev_tok[leaf]));
-    s_lat[tid] = __half2float(markov_w1[(size_t) tok * w1_stride + tid]);
-    __syncthreads();
-
-    const int32_t * cp       = cand_ids    + (size_t) leaf * cand_stride;
-    const float   * base_row = base_logits + (size_t) leaf * base_stride;
-    const int chunk = (n_cands + 31) >> 5;
-    const int k_beg = blockIdx.x * chunk;
-    const int k_end = min(n_cands, k_beg + chunk);
-
-    float best_v = -INFINITY;
-    int32_t best_id = 0;
-
-    if constexpr (IS_Q8) {
-        const int blk = lane >> 2;
-        const int sub = lane & 3;
-        const float * lp = s_lat + blk * 32 + sub * 8;
-        const float l0 = lp[0], l1 = lp[1], l2 = lp[2], l3 = lp[3];
-        const float l4 = lp[4], l5 = lp[5], l6 = lp[6], l7 = lp[7];
-        for (int k = k_beg + warp; k < k_end; k += 8) {
-            const int32_t v = cp[k];
-            const block_q8_0 * bp = reinterpret_cast<const block_q8_0 *>(markov_w2 + (size_t) v * w2_nb1) + blk;
-            const uint16_t * hp = reinterpret_cast<const uint16_t *>(bp->qs + sub * 8);
-            const uint16_t p0 = hp[0], p1 = hp[1], p2 = hp[2], p3 = hp[3];
-            float acc = (float)(int8_t)(p0 & 0xFFu) * l0 + (float)(int8_t)(p0 >> 8) * l1
-                      + (float)(int8_t)(p1 & 0xFFu) * l2 + (float)(int8_t)(p1 >> 8) * l3
-                      + (float)(int8_t)(p2 & 0xFFu) * l4 + (float)(int8_t)(p2 >> 8) * l5
-                      + (float)(int8_t)(p3 & 0xFFu) * l6 + (float)(int8_t)(p3 >> 8) * l7;
-            const float dot = warp_reduce_sum(acc * __half2float(bp->d));
-            if (lane == 0) {
-                const float sc = base_row[v] + dot;
-                if (sc > best_v || (sc == best_v && v < best_id)) {
-                    best_v = sc;
-                    best_id = v;
-                }
-            }
-        }
-    } else {
-        const float * lp = s_lat + lane * 8;
-        const float l0 = lp[0], l1 = lp[1], l2 = lp[2], l3 = lp[3];
-        const float l4 = lp[4], l5 = lp[5], l6 = lp[6], l7 = lp[7];
-        for (int k = k_beg + warp; k < k_end; k += 8) {
-            const int32_t v = cp[k];
-            const half2 * h2p = reinterpret_cast<const half2 *>(markov_w2 + (size_t) v * w2_nb1) + lane * 4;
-            const float2 f0 = __half22float2(h2p[0]);
-            const float2 f1 = __half22float2(h2p[1]);
-            const float2 f2 = __half22float2(h2p[2]);
-            const float2 f3 = __half22float2(h2p[3]);
-            float acc = f0.x * l0 + f0.y * l1 + f1.x * l2 + f1.y * l3
-                      + f2.x * l4 + f2.y * l5 + f3.x * l6 + f3.y * l7;
-            const float dot = warp_reduce_sum(acc);
-            if (lane == 0) {
-                const float sc = base_row[v] + dot;
-                if (sc > best_v || (sc == best_v && v < best_id)) {
-                    best_v = sc;
-                    best_id = v;
-                }
-            }
-        }
-    }
-
-    __shared__ float s_wv[8];
-    __shared__ int32_t s_wi[8];
-    if (lane == 0) {
-        s_wv[warp] = best_v;
-        s_wi[warp] = best_id;
-    }
-    __syncthreads();
-    if (warp == 0 && lane == 0) {
-        float bv = s_wv[0];
-        int32_t bi = s_wi[0];
-        for (int w = 1; w < 8; ++w) {
-            if (s_wv[w] > bv || (s_wv[w] == bv && s_wi[w] < bi)) {
-                bv = s_wv[w];
-                bi = s_wi[w];
-            }
-        }
-        part_val[(size_t) leaf * 32 + blockIdx.x] = bv;
-        part_id[(size_t) leaf * 32 + blockIdx.x]  = bi;
-    }
-}
-
+// ─── 40 stage 2: 1-warp 32-block reduction for top-1024 Markov argmax ─────
 static __global__ void inkling2_2dsd_markov_topk_stage2_kernel(
         const float   * __restrict__ part_val, // [32, L]
         const int32_t * __restrict__ part_id,  // [32, L]
@@ -5181,71 +5104,11 @@ static __global__ void inkling2_tree_sconv_kv_write_kv_kernel(
     const int d    = threadIdx.x; // 0..127
     const int c    = h * 128 + d;
     const int sc   = (is_v ? n_head_kv * 128 : 0) + c;
-
-    const float * x        = is_v ? x_v : x_k;
-    const size_t  x_stride = is_v ? xv_stride : xk_stride;
-    const float * w_static = is_v ? wv_static : wk_static;
-    char        * tree_kv  = is_v ? tree_v : tree_k;
-    const size_t  kv_nb1   = is_v ? tv_nb1 : tk_nb1;
-    const size_t  kv_nb2   = is_v ? tv_nb2 : tk_nb2;
-    const size_t  kv_nb3   = is_v ? tv_nb3 : tk_nb3;
-
-    const int32_t * mt = meta + (size_t) t * m_stride;
-    const int slot  = mt[0];
-    const int plane = mt[2];
-    const float cur = x[(size_t) t * x_stride + c];
-
-    const float * pc_plane = prefix_conv + (size_t) plane * s_ch * 3 + (size_t) sc * 3;
-    float * tc_plane       = tree_conv   + (size_t) plane * s_max * s_ch;
-
-    float hist[3];
-    #pragma unroll
-    for (int j = 0; j < 3; ++j) {
-        const int hr = mt[5 + j];
-        if (hr >= 0) {
-            hist[j] = x[(size_t) hr * x_stride + c];
-        } else {
-            const int hs = mt[8 + j];
-            hist[j] = (hs >= 0) ? tc_plane[(size_t) hs * s_ch + sc] : pc_plane[-(hs + 1)];
-        }
-    }
-
-    const float * wc = w_static + (size_t) c * 4;
-    const float acc  = wc[0] * hist[0] + wc[1] * hist[1] + wc[2] * hist[2] + wc[3] * cur;
-    __shared__ float s_val[128];
-    s_val[d] = (cur + acc) * rsqrtf(5.0f);
-    tc_plane[(size_t) slot * s_ch + sc] = cur;
-    __syncthreads();
-
-    if (d < WARP_SIZE) {
-        const int lane = d;
-        const float v0 = s_val[lane +  0];
-        const float v1 = s_val[lane + 32];
-        const float v2 = s_val[lane + 64];
-        const float v3 = s_val[lane + 96];
-        const float ss = warp_reduce_sum(v0 * v0 + v1 * v1 + v2 * v2 + v3 * v3);
-        const float mult = is_v
-            ? rsqrtf(ss / 128.0f + eps)
-            : fminf(1.0f, threshold / (sqrtf(ss) + eps));
-        char * dst_row = tree_kv + (size_t) plane * kv_nb3 + (size_t) h * kv_nb2 + (size_t) slot * kv_nb1;
-        if constexpr (KV_Q8_0) {
-            block_q8_0 * bp = reinterpret_cast<block_q8_0 *>(dst_row);
-            const float vs[4] = { v0 * mult, v1 * mult, v2 * mult, v3 * mult };
-            #pragma unroll
-            for (int b = 0; b < 4; ++b) {
-                const float amax = warp_reduce_max(fabsf(vs[b]));
-                const float d_q = amax / 127.0f;
-                bp[b].qs[lane] = (amax == 0.0f) ? 0 : (int8_t) __float2int_rn(vs[b] / d_q);
-                if (lane == 0) bp[b].d = __float2half(d_q);
-            }
-        } else {
-            half * hp = reinterpret_cast<half *>(dst_row);
-            hp[lane +  0] = __float2half(v0 * mult);
-            hp[lane + 32] = __float2half(v1 * mult);
-            hp[lane + 64] = __float2half(v2 * mult);
-            hp[lane + 96] = __float2half(v3 * mult);
-        }
-    }
+    inkling2_tree_sconv_kv_write_body<KV_Q8_0, false>(
+        is_v ? x_v : x_k, is_v ? xv_stride : xk_stride,
+        is_v ? wv_static : wk_static, prefix_conv, tree_conv, meta, nullptr, 0,
+        is_v ? tree_v : tree_k, is_v ? tv_nb1 : tk_nb1, is_v ? tv_nb2 : tk_nb2, is_v ? tv_nb3 : tk_nb3,
+        h, t, d, c, sc, s_ch, s_max, is_v, m_stride, threshold, eps);
 }
 
 // ─── 42. Fused MoE Masked-Sum (+ Peer Join) + Tree FFN Post-Conv + Residual Add ──
@@ -6554,37 +6417,51 @@ void ggml_cuda_op_inkling2(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
                 s_ch, s_max);
             break;
         }
-        case 37: { // 2DSD_MARKOV_STEP (batched vanilla DSpark argmax across L leaves)
-            const ggml_tensor * base_logits = dst->src[0];
-            const ggml_tensor * prev_tok    = dst->src[1];
-            const ggml_tensor * markov_w1   = dst->src[2];
-            const ggml_tensor * markov_w2   = dst->src[3];
+        case 37: // 2DSD_MARKOV_STEP (batched full-vocab vanilla DSpark argmax)
+        case 40: { // 2DSD_MARKOV_TOPK_STEP (32-block/leaf parallel top-1024 vanilla Markov argmax)
+            const bool use_cands = (subop == 40);
+            const ggml_tensor * cand_ids    = use_cands ? dst->src[0] : nullptr;
+            const ggml_tensor * base_logits = dst->src[use_cands ? 1 : 0];
+            const ggml_tensor * prev_tok    = dst->src[use_cands ? 2 : 1];
+            const ggml_tensor * markov_w1   = dst->src[use_cands ? 3 : 2];
+            const ggml_tensor * markov_w2   = dst->src[use_cands ? 4 : 3];
             const int n_vocab = ggml_get_op_params_i32(dst, 1);
+            const int n_items = use_cands ? (int) cand_ids->ne[0] : n_vocab;
             const int L       = (int) prev_tok->ne[0];
-            const int rank    = (int) markov_w1->ne[0];
-            GGML_ASSERT(rank == 256 && markov_w1->type == GGML_TYPE_F16);
-            ggml_cuda_pool_alloc<float>   part_v(ctx.pool(), (size_t) 256 * L);
-            ggml_cuda_pool_alloc<int32_t> part_i(ctx.pool(), (size_t) 256 * L);
-            dim3 grid1(256, L, 1);
+            GGML_ASSERT(markov_w1->ne[0] == 256 && markov_w1->type == GGML_TYPE_F16);
+            GGML_ASSERT(markov_w2->type == GGML_TYPE_Q8_0 || markov_w2->type == GGML_TYPE_F16);
+            const int n_blocks = use_cands ? 32 : 256;
+            ggml_cuda_pool_alloc<float>   part_v(ctx.pool(), (size_t) n_blocks * L);
+            ggml_cuda_pool_alloc<int32_t> part_i(ctx.pool(), (size_t) n_blocks * L);
+            dim3 grid1(n_blocks, L, 1);
             dim3 block1(WARP_SIZE, 8, 1);
-            if (markov_w2->type == GGML_TYPE_Q8_0) {
-                inkling2_2dsd_markov_stage1_kernel<true><<<grid1, block1, 0, stream>>>(
-                    (const float *) base_logits->data, base_logits->nb[1] / sizeof(float),
-                    (const int32_t *) prev_tok->data,
-                    (const half *) markov_w1->data, markov_w1->nb[1] / sizeof(half),
-                    (const char *) markov_w2->data, markov_w2->nb[1],
-                    part_v.get(), part_i.get(), n_vocab, rank);
+            const int32_t * cand_ptr = cand_ids ? (const int32_t *) cand_ids->data : nullptr;
+            const size_t cand_stride = cand_ids ? (cand_ids->nb[1] / sizeof(int32_t)) : 0;
+            const auto launch_stage1 = [&](auto q8_tag, auto cands_tag, auto nblk_tag) {
+                inkling2_2dsd_markov_stage1_kernel<decltype(q8_tag)::value, decltype(cands_tag)::value, decltype(nblk_tag)::value>
+                    <<<grid1, block1, 0, stream>>>(
+                        cand_ptr, cand_stride,
+                        (const float *) base_logits->data, base_logits->nb[1] / sizeof(float),
+                        (const int32_t *) prev_tok->data,
+                        (const half *) markov_w1->data, markov_w1->nb[1] / sizeof(half),
+                        (const char *) markov_w2->data, markov_w2->nb[1],
+                        part_v.get(), part_i.get(), n_vocab, n_items);
+            };
+            if (use_cands) {
+                if (markov_w2->type == GGML_TYPE_Q8_0)
+                    launch_stage1(std::true_type{}, std::true_type{}, std::integral_constant<int, 32>{});
+                else
+                    launch_stage1(std::false_type{}, std::true_type{}, std::integral_constant<int, 32>{});
+                inkling2_2dsd_markov_topk_stage2_kernel<<<L, WARP_SIZE, 0, stream>>>(
+                    part_v.get(), part_i.get(), (int32_t *) dst->data);
             } else {
-                GGML_ASSERT(markov_w2->type == GGML_TYPE_F16);
-                inkling2_2dsd_markov_stage1_kernel<false><<<grid1, block1, 0, stream>>>(
-                    (const float *) base_logits->data, base_logits->nb[1] / sizeof(float),
-                    (const int32_t *) prev_tok->data,
-                    (const half *) markov_w1->data, markov_w1->nb[1] / sizeof(half),
-                    (const char *) markov_w2->data, markov_w2->nb[1],
-                    part_v.get(), part_i.get(), n_vocab, rank);
+                if (markov_w2->type == GGML_TYPE_Q8_0)
+                    launch_stage1(std::true_type{}, std::false_type{}, std::integral_constant<int, 256>{});
+                else
+                    launch_stage1(std::false_type{}, std::false_type{}, std::integral_constant<int, 256>{});
+                inkling2_2dsd_markov_stage2_kernel<<<L, 256, 0, stream>>>(
+                    part_v.get(), part_i.get(), (int32_t *) dst->data);
             }
-            inkling2_2dsd_markov_stage2_kernel<<<L, 256, 0, stream>>>(
-                part_v.get(), part_i.get(), (int32_t *) dst->data);
             break;
         }
         case 38: { // 2DSD_CONF_HEAD (vectorized confidence head over M = 7 * L slots)
@@ -6614,42 +6491,6 @@ void ggml_cuda_op_inkling2(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
             dim3 grid((kv_span + 255) / 256, L_b, 1);
             inkling2_2dsd_draft_mask_kernel<<<grid, 256, 0, stream>>>(
                 (const int32_t *) draft_meta->data, (half *) dst->data, kv_span, B);
-            break;
-        }
-        case 40: { // 2DSD_MARKOV_TOPK_STEP (32-block/leaf parallel top-1024 vanilla Markov argmax)
-            const ggml_tensor * cand_ids    = dst->src[0];
-            const ggml_tensor * base_logits = dst->src[1];
-            const ggml_tensor * prev_tok    = dst->src[2];
-            const ggml_tensor * markov_w1   = dst->src[3];
-            const ggml_tensor * markov_w2   = dst->src[4];
-            const int n_vocab = ggml_get_op_params_i32(dst, 1);
-            const int n_cands = (int) cand_ids->ne[0];
-            const int L       = (int) prev_tok->ne[0];
-            GGML_ASSERT(markov_w1->ne[0] == 256 && markov_w1->type == GGML_TYPE_F16);
-            ggml_cuda_pool_alloc<float>   part_v(ctx.pool(), (size_t) 32 * L);
-            ggml_cuda_pool_alloc<int32_t> part_i(ctx.pool(), (size_t) 32 * L);
-            dim3 grid1(32, L, 1);
-            dim3 block1(WARP_SIZE, 8, 1);
-            if (markov_w2->type == GGML_TYPE_Q8_0) {
-                inkling2_2dsd_markov_topk_stage1_kernel<true><<<grid1, block1, 0, stream>>>(
-                    (const int32_t *) cand_ids->data, cand_ids->nb[1] / sizeof(int32_t),
-                    (const float *) base_logits->data, base_logits->nb[1] / sizeof(float),
-                    (const int32_t *) prev_tok->data,
-                    (const half *) markov_w1->data, markov_w1->nb[1] / sizeof(half),
-                    (const char *) markov_w2->data, markov_w2->nb[1],
-                    part_v.get(), part_i.get(), n_vocab, n_cands);
-            } else {
-                GGML_ASSERT(markov_w2->type == GGML_TYPE_F16);
-                inkling2_2dsd_markov_topk_stage1_kernel<false><<<grid1, block1, 0, stream>>>(
-                    (const int32_t *) cand_ids->data, cand_ids->nb[1] / sizeof(int32_t),
-                    (const float *) base_logits->data, base_logits->nb[1] / sizeof(float),
-                    (const int32_t *) prev_tok->data,
-                    (const half *) markov_w1->data, markov_w1->nb[1] / sizeof(half),
-                    (const char *) markov_w2->data, markov_w2->nb[1],
-                    part_v.get(), part_i.get(), n_vocab, n_cands);
-            }
-            inkling2_2dsd_markov_topk_stage2_kernel<<<L, WARP_SIZE, 0, stream>>>(
-                part_v.get(), part_i.get(), (int32_t *) dst->data);
             break;
         }
         case 41: { // TREE_SCONV_KV_WRITE_KV (1 launch for both K and V on SWA layers!)

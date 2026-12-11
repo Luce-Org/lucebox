@@ -271,7 +271,7 @@ void Inkling2Backend::print_ready_banner() const {
     const auto & w = weights_;
     std::string spec_str = "off";
     if (w.draft_mode == Inkling2DraftMode::TwoDSD && w.twodsd.loaded) {
-        const auto tdcfg = inkling2_2dsd_config_from_env(w.n_passes, w.twodsd.block_size);
+        const auto tdcfg = inkling2_2dsd_default_config(w.n_passes, w.twodsd.block_size);
         const char * sname = (tdcfg.stage == Inkling2TwoDSDStage::Stage1) ? "stage1"
                            : (tdcfg.stage == Inkling2TwoDSDStage::Stage2a) ? "stage2a" : "stage2b";
         char buf[96];
@@ -676,25 +676,16 @@ GenerateResult Inkling2Backend::run(const GenerateRequest & req, const DaemonIO 
         int pos_2d = 0;
         int32_t first_tok = -1;
         const int n_prompt_2d = (int) req.prompt.size();
-        // Tail-only drafter prefix KV window (default 2048 tokens; 0 = full prefix):
+        // Tail-only drafter prefix KV window (2048 tokens):
         // skips drafter K/V projection on early prompt chunks and keeps drafter FlashAttention O(1).
-        int draft_win_2d = 2048;
-        if (const char * ew = std::getenv("LUCE_INKLING2_2DSD_DRAFT_WINDOW")) {
-            draft_win_2d = std::atoi(ew);
-        }
-        cache_.tree.draft_pref_start = (draft_win_2d > 0 && n_prompt_2d > draft_win_2d)
-            ? (n_prompt_2d - draft_win_2d)
+        constexpr int kDraftWindow2DSD = 2048;
+        cache_.tree.draft_pref_start = (n_prompt_2d > kDraftWindow2DSD)
+            ? (n_prompt_2d - kDraftWindow2DSD)
             : 0;
 
-        int wf_chunk_2d = (n_prompt_2d >= 2048 && cache_.swa_cap >= 2048) ? std::max(chunk_, 1024) : chunk_;
-        if (const char * ec = std::getenv("LUCE_INKLING2_WF_CHUNK")) {
-            const int v = std::atoi(ec);
-            if (v >= 128 && v <= cache_.swa_cap - weights_.swa_window) wf_chunk_2d = v;
-        }
+        const int wf_chunk_2d = (n_prompt_2d >= 2048 && cache_.swa_cap >= 2048) ? std::max(chunk_, 1024) : chunk_;
         const bool use_2dsd_wf = weights_.is_loop && weights_.n_passes == 3 &&
-            !cache_.remote_backend && n_prompt_2d > wf_chunk_2d &&
-            (std::getenv("LUCE_INKLING2_WAVEFRONT_PREFILL") == nullptr ||
-             std::atoi(std::getenv("LUCE_INKLING2_WAVEFRONT_PREFILL")) != 0);
+            !cache_.remote_backend && n_prompt_2d > wf_chunk_2d;
         if (use_2dsd_wf) {
             if (io.is_cancelled()) {
                 result.fail(GenerateErrorCode::Cancelled, "cancelled during 2dsd prefill");
@@ -725,11 +716,6 @@ GenerateResult Inkling2Backend::run(const GenerateRequest & req, const DaemonIO 
         }
         const auto t_pre1 = std::chrono::steady_clock::now();
         result.prefill_s = std::chrono::duration<double>(t_pre1 - t_pre0).count();
-
-        if (req.n_gen <= 0) {
-            result.succeed();
-            return result;
-        }
 
         ThinkingBudget budget(req.budget_hook, req.n_gen);
         bool cancelled = false;
@@ -772,7 +758,7 @@ GenerateResult Inkling2Backend::run(const GenerateRequest & req, const DaemonIO 
             bool split_;
         };
 
-        const auto td_cfg = inkling2_2dsd_config_from_env(weights_.n_passes, weights_.twodsd.block_size);
+        const auto td_cfg = inkling2_2dsd_default_config(weights_.n_passes, weights_.twodsd.block_size);
         const bool is_dual_2dsd = (weights_.expert_backend && weights_.split_exp > 0);
         GpuTwoDSDRunner runner(backend_, weights_, cache_, is_dual_2dsd);
         Inkling2TwoDSDStats td_stats;
@@ -795,22 +781,6 @@ GenerateResult Inkling2Backend::run(const GenerateRequest & req, const DaemonIO 
         result.spec_decode_ran = (td_stats.target_calls > 0);
         result.decode_s = std::chrono::duration<double>(t_dec1 - t_dec0).count();
         result.accept_rate = td_stats.draft_slots > 0 ? (double) td_stats.commit_draft / (double) td_stats.draft_slots : 0.0;
-        const double s_count = td_stats.target_calls > 0
-            ? (double) td_cfg.R * (double) std::max<size_t>(1, result.tokens.size()) / (double) td_stats.target_calls
-            : 0.0;
-        std::fprintf(stderr,
-            "[inkling2-2dsd] decode: %zu tok in %.3f s (%.1f tok/s) | calls=%lld S_count=%.2f avg_cells=%.1f max_live=%d | "
-            "commits(main=%lld frozen=%lld fork=%lld bonus=%lld) promo=%lld forks=%lld | "
-            "draft=%.3f s batches=%lld slots=%lld cut=%lld (conf=%.2f)\n",
-            result.tokens.size(), result.decode_s,
-            result.decode_s > 0 ? result.tokens.size() / result.decode_s : 0.0,
-            td_stats.target_calls, s_count,
-            td_stats.target_calls > 0 ? (double) td_stats.target_cells / (double) td_stats.target_calls : 0.0,
-            td_stats.max_live_nodes,
-            td_stats.commit_main, td_stats.commit_frozen, td_stats.commit_fork, td_stats.commit_bonus,
-            td_stats.promotions, td_stats.forks,
-            td_stats.draft_s, td_stats.drafter_batches, td_stats.draft_slots, td_stats.draft_slots_cut,
-            td_cfg.draft_confidence);
         result.succeed();
         return result;
     }
@@ -831,16 +801,10 @@ GenerateResult Inkling2Backend::run(const GenerateRequest & req, const DaemonIO 
     const int rem_pre = (int) req.prompt.size() - pos;
     // Wavefront Prefill uses the resolved chunk_ (default 1024 for 3-pass loop, or explicit --chunk).
     const int swa_slack = cache_.swa_cap - weights_.swa_window;
-    int wf_chunk = std::min(chunk_, swa_slack);
-    if (const char * ec = std::getenv("LUCE_INKLING2_WF_CHUNK")) {
-        const int v = std::atoi(ec);
-        if (v >= 128 && v <= cache_.swa_cap - weights_.swa_window) wf_chunk = v;
-    }
+    const int wf_chunk = std::min(chunk_, swa_slack);
     const bool use_wavefront = weights_.is_loop && weights_.n_passes == 3 &&
         !cache_.remote_backend && req.snap_slot < 0 &&
-        (rem_pre >= wf_chunk * 2) &&
-        (std::getenv("LUCE_INKLING2_WAVEFRONT_PREFILL") == nullptr ||
-         std::atoi(std::getenv("LUCE_INKLING2_WAVEFRONT_PREFILL")) != 0);
+        (rem_pre >= wf_chunk * 2);
     if (use_wavefront) {
         Inkling2ForwardOut r = inkling2_prefill_wavefront(
             backend_, weights_, cache_, req.prompt.data() + pos, rem_pre, pos, wf_chunk,

@@ -37,7 +37,6 @@ struct Inkling2TwoDSDStats {
     long long target_calls      = 0;
     long long target_cells      = 0;
     long long drafter_batches   = 0;
-    long long drafter_calls     = 0;
     long long draft_slots       = 0;
     long long draft_slots_cut   = 0;
     long long commit_main       = 0;
@@ -79,7 +78,7 @@ bool inkling2_2dsd_run_greedy(
     Inkling2TwoDSDStats & stats,
     std::string & error);
 
-// Parse stage string ("stage1", "stage2a", "stage2b") and env overrides.
-Inkling2TwoDSDConfig inkling2_2dsd_config_from_env(int R, int block_size);
+// Build validated default 2DSD config (stage2b for R >= 3, else stage1).
+Inkling2TwoDSDConfig inkling2_2dsd_default_config(int R, int block_size);
 
 } // namespace luce::common

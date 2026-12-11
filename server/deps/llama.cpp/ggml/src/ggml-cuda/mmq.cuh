@@ -5421,16 +5421,6 @@ void mul_mat_q_case(ggml_backend_cuda_context & ctx, const mmq_args & args, cuda
             GGML_CUDA_CC_IS_RDNA4(cc) && routes_per_expert <= 8) {
             requested_mmq_x = 16;
         }
-        if (type == GGML_TYPE_IQ4_NL && routes_per_expert <= 8 &&
-            (GGML_CUDA_CC_IS_RDNA3_5(cc) || GGML_CUDA_CC_IS_RDNA4(cc))) {
-            static const int iq4_nl_moe_x = []() {
-                const char * raw = std::getenv("LUCE_MMQ_IQ4_NL_MOE_X");
-                return (raw && *raw) ? std::atoi(raw) : -1;
-            }();
-            if (iq4_nl_moe_x >= 0) {
-                requested_mmq_x = iq4_nl_moe_x;
-            }
-        }
     }
     if (requested_mmq_x == 0 &&
         type == GGML_TYPE_IQ4_NL &&

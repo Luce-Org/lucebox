@@ -4,15 +4,12 @@
 
 #include <algorithm>
 #include <chrono>
-#include <cstdio>
-#include <cstdlib>
-#include <cstring>
 #include <unordered_map>
 #include <unordered_set>
 
 namespace luce::common {
 
-Inkling2TwoDSDConfig inkling2_2dsd_config_from_env(int R, int block_size) {
+Inkling2TwoDSDConfig inkling2_2dsd_default_config(int R, int block_size) {
     Inkling2TwoDSDConfig cfg;
     cfg.R = R;
     cfg.k = std::clamp(block_size, 1, 8);
@@ -20,28 +17,6 @@ Inkling2TwoDSDConfig inkling2_2dsd_config_from_env(int R, int block_size) {
     cfg.d2 = std::min(2, std::max(1, R - 1));
     cfg.stage = (R >= 3) ? Inkling2TwoDSDStage::Stage2b : Inkling2TwoDSDStage::Stage1;
     cfg.draft_confidence = 0.0f;
-
-    if (const char * es = std::getenv("LUCE_INKLING2_2DSD_STAGE")) {
-        if (std::strcmp(es, "stage1") == 0) cfg.stage = Inkling2TwoDSDStage::Stage1;
-        else if (std::strcmp(es, "stage2a") == 0) cfg.stage = Inkling2TwoDSDStage::Stage2a;
-        else if (std::strcmp(es, "stage2b") == 0) cfg.stage = Inkling2TwoDSDStage::Stage2b;
-    }
-    if (const char * ed1 = std::getenv("LUCE_INKLING2_2DSD_D1")) {
-        const int v = std::atoi(ed1);
-        if (v >= 1 && v <= R) cfg.d1 = v;
-    }
-    if (const char * ed2 = std::getenv("LUCE_INKLING2_2DSD_D2")) {
-        const int v = std::atoi(ed2);
-        if (v > cfg.d1 && v < R) cfg.d2 = v;
-    }
-    if (const char * ek = std::getenv("LUCE_INKLING2_2DSD_K")) {
-        const int v = std::atoi(ek);
-        if (v >= 1 && v <= block_size) cfg.k = v;
-    }
-    if (const char * ec = std::getenv("LUCE_INKLING2_2DSD_CONF")) {
-        const float v = std::strtof(ec, nullptr);
-        if (v >= 0.0f && v <= 1.0f) cfg.draft_confidence = v;
-    }
     if (cfg.stage != Inkling2TwoDSDStage::Stage1 && !(cfg.d1 < cfg.d2 && cfg.d2 < cfg.R)) {
         cfg.stage = Inkling2TwoDSDStage::Stage1;
     }
@@ -62,20 +37,21 @@ struct TreeNode {
     NodeRole role           = NodeRole::Main;
     bool     growing        = true;
     bool     ever_frozen    = false;
-    bool     promoted       = false;
     bool     from_draft     = false;
     int      proposal_depth = 0;
 
-    int32_t  readouts[5]    = { -1, -1, -1, -1, -1 }; // indexed by depth 1..R
-    bool     has_readout[5] = {};
+    std::vector<int32_t> readouts; // indexed by depth 1..R
     std::unordered_map<int32_t, int> children; // token -> child node id
     std::vector<int> frozen_suffix;            // node ids starting at this frozen head
+
+    int32_t readout_at(int d) const {
+        return (d >= 0 && d < (int) readouts.size()) ? readouts[(size_t) d] : -1;
+    }
 };
 
 struct DraftEvent {
-    int head_id   = -1;
-    int parent_pos = 0;
-    int depth     = 0;
+    int head_id = -1;
+    int depth   = 0;
 };
 
 struct TrieState {
@@ -128,6 +104,7 @@ struct TrieState {
         nd.role           = role;
         nd.growing        = true;
         nd.proposal_depth = proposal_depth;
+        nd.readouts.assign((size_t) cfg.R + 1, -1);
         const int nid = nd.id;
         nodes.emplace(nid, std::move(nd));
         if (parent_id >= 0) {
@@ -185,19 +162,18 @@ struct TrieState {
         return slots;
     }
 
-    void queue_anchor(int head_id, int parent_pos, int depth) {
+    void queue_anchor(int head_id, int depth) {
         if (nodes.at(head_id).position >= output_limit) return;
-        events.push_back({ head_id, parent_pos, depth });
+        events.push_back({ head_id, depth });
     }
 
     int new_anchor(int parent_id, int depth, NodeRole role = NodeRole::Main) {
         const auto & p = nodes.at(parent_id);
-        const int32_t tok = p.readouts[depth];
-        if (p.children.count(tok)) return -1;
-        const int ppos = p.position;
+        const int32_t tok = p.readout_at(depth);
+        if (tok < 0 || p.children.count(tok)) return -1;
         const int head_id = add_child(parent_id, tok, role, depth);
         if (head_id < 0) return -1;
-        queue_anchor(head_id, ppos, depth);
+        queue_anchor(head_id, depth);
         return head_id;
     }
 
@@ -220,7 +196,7 @@ struct TrieState {
             const int cid = suffix[idx];
             const auto & parent = nodes.at(parent_id);
             const auto & child  = nodes.at(cid);
-            if (parent.readouts[depth] != child.token) {
+            if (parent.readout_at(depth) != child.token) {
                 if (cfg.frozen_suffix) {
                     freeze_suffix(suffix, idx);
                 } else {
@@ -282,8 +258,8 @@ struct TrieState {
             }
             if (main_id < 0) continue;
 
-            const int32_t pred = parent.readouts[cfg.d2];
-            if (pred == nodes.at(main_id).token) continue;
+            const int32_t pred = parent.readout_at(cfg.d2);
+            if (pred < 0 || pred == nodes.at(main_id).token) continue;
 
             if (frozen_id >= 0 && pred == nodes.at(frozen_id).token) {
                 auto & fnode = nodes.at(frozen_id);
@@ -295,7 +271,6 @@ struct TrieState {
                 }
                 if (all_at_d2) {
                     for (int id : ids) handled.insert(id);
-                    fnode.promoted = true;
                     fnode.frozen_suffix.clear();
                     ++stats.promotions;
                     std::vector<int> suffix(ids.begin() + 1, ids.end());
@@ -320,7 +295,7 @@ struct TrieState {
         while (nodes.at(cursor_id).depth == cfg.R) {
             const int cur_id = cursor_id;
             const auto & cur = nodes.at(cur_id);
-            int32_t emit_tok = cur.readouts[cfg.R];
+            int32_t emit_tok = cur.readout_at(cfg.R);
             const bool more = on_commit(emit_tok);
 
             int chosen_id = -1;
@@ -360,7 +335,6 @@ struct TrieState {
             }
 
             accepted_ids.push_back(cur_id);
-            const int cur_pos = cur.position;
             cursor_id = chosen_id;
 
             if (!more) {
@@ -368,7 +342,7 @@ struct TrieState {
                 break;
             }
             if (is_bonus) {
-                queue_anchor(chosen_id, cur_pos, cfg.R);
+                queue_anchor(chosen_id, cfg.R);
             }
         }
 
@@ -450,7 +424,6 @@ struct TrieState {
         const auto td1 = std::chrono::steady_clock::now();
         stats.draft_s += std::chrono::duration<double>(td1 - td0).count();
         ++stats.drafter_batches;
-        stats.drafter_calls += (long long) reqs.size();
 
         for (size_t i = 0; i < reqs.size(); ++i) {
             const int head_id = plan_heads[i];
@@ -493,6 +466,11 @@ bool inkling2_2dsd_run_greedy(
         std::string & error) {
     stats = {};
     if (max_new <= 0) return true;
+    if (cfg.R < 1 || cfg.R > 30 || cfg.d1 < 1 || cfg.d1 > cfg.R ||
+        (cfg.stage != Inkling2TwoDSDStage::Stage1 && (cfg.d2 <= cfg.d1 || cfg.d2 >= cfg.R))) {
+        error = "inkling2_2dsd: invalid depth config";
+        return false;
+    }
 
     int32_t first = first_token;
     const bool more0 = on_commit(first);
@@ -513,7 +491,7 @@ bool inkling2_2dsd_run_greedy(
         error = "inkling2_2dsd: failed to allocate initial cursor node";
         return false;
     }
-    trie.queue_anchor(trie.cursor_id, pref0 - 1, cfg.R);
+    trie.queue_anchor(trie.cursor_id, cfg.R);
     if (!trie.run_draft_events(error)) return false;
 
     bool stopped = false;
@@ -559,11 +537,14 @@ bool inkling2_2dsd_run_greedy(
         for (int nid : active_ids) {
             trie.nodes.at(nid).depth += 1;
         }
-        for (size_t i = 0; i < readout_rows.size(); ++i) {
-            const int nid = active_ids[readout_rows[i]];
+        for (size_t i = 0; i < readout_rows.size() && i < readout_argmax.size(); ++i) {
+            const int row = readout_rows[i];
+            if (row < 0 || row >= (int) active_ids.size()) continue;
+            const int nid = active_ids[row];
             auto & nd = trie.nodes.at(nid);
-            nd.readouts[nd.depth]    = readout_argmax[i];
-            nd.has_readout[nd.depth] = true;
+            if (nd.depth >= 0 && nd.depth < (int) nd.readouts.size()) {
+                nd.readouts[(size_t) nd.depth] = readout_argmax[i];
+            }
         }
 
         if (!trie.run_verify(on_commit, stopped, error)) return false;

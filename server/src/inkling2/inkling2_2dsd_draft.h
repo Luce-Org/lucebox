@@ -39,16 +39,6 @@ void inkling2_2dsd_append_prefix_kv_graph(
     ggml_tensor * rope_pos,
     ggml_tensor * write_pos);
 
-// Commit loop-R (depth 3) prompt features [5*H, n_tokens] (F32 or F16) into the 5-layer
-// drafter prefix KV cache at positions [pos0 .. pos0 + n_tokens - 1].
-bool inkling2_2dsd_commit_prefix_kv_from_feats(
-    ggml_backend_t target_backend,
-    const Inkling2Weights & w,
-    Inkling2Cache & cache,
-    ggml_tensor * feats_dev,
-    int pos0,
-    int n_tokens);
-
 // Commit accepted tree slots [0 .. n_commit - 1] (loop-R features gathered directly on GPU
 // from `cache.tree.node_features[2, slot]`) into the 5-layer drafter prefix KV cache.
 bool inkling2_2dsd_commit_prefix_kv_from_slots(

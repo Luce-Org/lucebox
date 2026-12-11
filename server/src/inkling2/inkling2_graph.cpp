@@ -29,28 +29,6 @@ namespace {
 
 static constexpr size_t kInkling2PrefetchBytes = (size_t) 56 << 20;
 
-static ggml_tensor * row_view_2d(ggml_context * c, ggml_tensor * src, int64_t row_off, int64_t n_rows) {
-    return ggml_view_2d(c, src, n_rows, src->ne[1], src->nb[1], (size_t) row_off * src->nb[0]);
-}
-
-static inline void set_op_i32(ggml_tensor * t, int idx, int32_t v) {
-    std::memcpy(&t->op_params[idx], &v, sizeof(v));
-}
-static inline void set_op_f32(ggml_tensor * t, int idx, float v) {
-    std::memcpy(&t->op_params[idx], &v, sizeof(v));
-}
-
-static ggml_tensor * inkling2_rms_norm_batched(
-        ggml_context * c, ggml_tensor * x, ggml_tensor * nw, float eps) {
-    ggml_tensor * res = ggml_new_tensor_3d(c, GGML_TYPE_F32, x->ne[0], x->ne[1], x->ne[2]);
-    res->op = GGML_OP_INKLING2_OP;
-    res->src[0] = x;
-    res->src[1] = nw;
-    set_op_i32(res, 0, 34);
-    set_op_f32(res, 1, eps);
-    return res;
-}
-
 static ggml_tensor * inkling2_fused_loop_ctrl_gf_blend(
         ggml_context * c, ggml_tensor * cur, ggml_tensor * msg, ggml_tensor * w_q8, ggml_tensor * gate) {
     ggml_tensor * res = (msg->ne[2] > 1)
@@ -63,17 +41,6 @@ static ggml_tensor * inkling2_fused_loop_ctrl_gf_blend(
     res->src[3] = gate;
     set_op_i32(res, 0, 33);
     return res;
-}
-
-static ggml_tensor * rms_norm_w(ggml_context * c, ggml_tensor * x, ggml_tensor * w, float eps) {
-    if (x->type == GGML_TYPE_F32 && w->type == GGML_TYPE_F32 &&
-        x->nb[0] == sizeof(float) && w->nb[0] == sizeof(float) &&
-        x->ne[0] == w->ne[0] && x->ne[3] == 1 && w->ne[2] == 1 && w->ne[3] == 1 &&
-        (w->ne[1] == 1 || w->ne[1] == x->ne[2])) {
-        ggml_tensor * out = inkling2_rms_norm_batched(c, x, w, eps);
-        return (x->ne[2] == 1) ? ggml_reshape_2d(c, out, x->ne[0], x->ne[1]) : out;
-    }
-    return ggml_mul(c, ggml_rms_norm(c, x, eps), w);
 }
 
 // Fused Q8_0 router (exact same MMVQ/MMQ Q8_1 arithmetic for T==1 and T>1 -> 100% AR/DSpark parity!)

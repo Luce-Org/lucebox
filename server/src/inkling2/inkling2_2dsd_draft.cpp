@@ -7,42 +7,9 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
-#include <cstdlib>
-#include <cstring>
 
 namespace luce::common {
 namespace {
-
-static inline void set_op_i32(ggml_tensor * t, int idx, int32_t v) {
-    std::memcpy(&t->op_params[idx], &v, sizeof(v));
-}
-
-static ggml_tensor * row_view_2d(ggml_context * c, ggml_tensor * src, int64_t row_off, int64_t n_rows) {
-    return ggml_view_2d(c, src, n_rows, src->ne[1], src->nb[1], (size_t) row_off * src->nb[0]);
-}
-
-static ggml_tensor * rms_norm_w(ggml_context * c, ggml_tensor * x, ggml_tensor * w, float eps) {
-    return ggml_mul(c, ggml_rms_norm(c, x, eps), w);
-}
-
-// Subop 37: batched vanilla DSpark Markov argmax across L_b leaves (V = 200058, no softcap).
-static ggml_tensor * inkling2_2dsd_markov_step(
-        ggml_context * c,
-        ggml_tensor * base_logits, // F32 [V, L_b]
-        ggml_tensor * prev_tok,    // I32 [L_b]
-        ggml_tensor * markov_w1,   // F16 [R, V]
-        ggml_tensor * markov_w2,   // Q8_0/F16 [R, V]
-        int n_vocab) {
-    ggml_tensor * res = ggml_new_tensor_1d(c, GGML_TYPE_I32, prev_tok->ne[0]);
-    res->op = GGML_OP_INKLING2_OP;
-    res->src[0] = base_logits;
-    res->src[1] = prev_tok;
-    res->src[2] = markov_w1;
-    res->src[3] = markov_w2;
-    set_op_i32(res, 0, 37);
-    set_op_i32(res, 1, n_vocab);
-    return res;
-}
 
 // Subop 40: single-launch batched top-1024 candidate vanilla DSpark Markov argmax across L_b leaves.
 static ggml_tensor * inkling2_2dsd_markov_topk_step(
@@ -175,58 +142,6 @@ void inkling2_2dsd_append_prefix_kv_graph(
     project_ctx_kv_into_draft_cache(c, gf, td, tc, ctx_h, rope_pos, write_pos);
 }
 
-bool inkling2_2dsd_commit_prefix_kv_from_feats(
-        ggml_backend_t target_backend,
-        const Inkling2Weights & w,
-        Inkling2Cache & cache,
-        ggml_tensor * feats_dev,
-        int pos0,
-        int n_tokens) {
-    if (!w.twodsd.loaded || !cache.tree.active || !feats_dev || n_tokens <= 0) return false;
-    const auto & td = w.twodsd;
-    const int F = 5 * td.n_embd;
-
-    const size_t max_nodes = 512;
-    struct ggml_init_params gp = { max_nodes * ggml_tensor_overhead() + ggml_graph_overhead_custom(max_nodes, false) + (1 << 20), nullptr, true };
-    ggml_context * sc = ggml_init(gp);
-    ggml_cgraph * gf  = ggml_new_graph_custom(sc, max_nodes, false);
-
-    ggml_tensor * t_in   = ggml_new_tensor_2d(sc, feats_dev->type, F, n_tokens);
-    ggml_tensor * t_pos  = ggml_new_tensor_1d(sc, GGML_TYPE_I32, n_tokens);
-    ggml_tensor * t_wpos = ggml_new_tensor_1d(sc, GGML_TYPE_I32, n_tokens);
-    ggml_set_input(t_in);
-    ggml_set_input(t_pos);
-    ggml_set_input(t_wpos);
-
-    ggml_tensor * in_f32 = (t_in->type == GGML_TYPE_F32) ? t_in : ggml_cast(sc, t_in, GGML_TYPE_F32);
-    ggml_tensor * ctx_h  = rms_norm_w(sc, ggml_mul_mat(sc, td.fc, in_f32), td.hidden_norm, td.rms_eps);
-    project_ctx_kv_into_draft_cache(sc, gf, td, cache.tree, ctx_h, t_pos, t_wpos);
-
-    ggml_gallocr_t ga = ggml_gallocr_new(ggml_backend_get_default_buffer_type(target_backend));
-    if (!ga || !ggml_gallocr_alloc_graph(ga, gf)) {
-        if (ga) ggml_gallocr_free(ga);
-        ggml_free(sc);
-        return false;
-    }
-
-    ggml_backend_tensor_copy(feats_dev, t_in);
-    std::vector<int32_t> pos(n_tokens);
-    std::vector<int32_t> wpos(n_tokens);
-    for (int i = 0; i < n_tokens; ++i) {
-        pos[i]  = pos0 + i;
-        wpos[i] = std::max(0, (pos0 - cache.tree.draft_pref_start) + i);
-    }
-    ggml_backend_tensor_set(t_pos,  pos.data(),  0, (size_t) n_tokens * sizeof(int32_t));
-    ggml_backend_tensor_set(t_wpos, wpos.data(), 0, (size_t) n_tokens * sizeof(int32_t));
-
-    const bool ok = (ggml_backend_graph_compute(target_backend, gf) == GGML_STATUS_SUCCESS);
-    ggml_gallocr_free(ga);
-    retire_cuda_graph_arena(target_backend, sc, nullptr, 0);
-    ggml_free(sc);
-    if (ok) cache.dspark_ctx_pos = pos0 + n_tokens;
-    return ok;
-}
-
 bool inkling2_2dsd_commit_prefix_kv_from_slots(
         ggml_backend_t target_backend,
         const Inkling2Weights & w,
@@ -303,7 +218,7 @@ bool inkling2_2dsd_draft_batch(
         const std::vector<Inkling2TwoDSDDraftReq> & requests,
         std::vector<Inkling2TwoDSDDraftOut> & out) {
     out.clear();
-    if (!w.twodsd.loaded || !cache.tree.active || requests.empty()) return false;
+    if (!w.twodsd.loaded || !cache.tree.active || requests.empty() || w.twodsd.vocab_size < 1024) return false;
 
     const auto & td = w.twodsd;
     auto & tc = cache.tree;
@@ -444,15 +359,9 @@ bool inkling2_2dsd_draft_batch(
             : ggml_view_2d(c, w.output, td.n_embd, td.vocab_size, w.output->nb[1], 0);
         ggml_tensor * base_logits = ggml_mul_mat(c, draft_lm, h_slot_major); // F32 [V, L_b * 7]
 
-        // Unrolled 7-step batched vanilla DSpark Markov argmax chain across all L_b leaves!
-        // Default fast path: 1-pass top-1024 candidate extraction (subop 18) + 1-launch top-1024
-        // Markov scoring per step (subop 40, ~195x less weight bandwidth than full 200k scan).
-        // Set LUCE_INKLING2_2DSD_FULL_MARKOV=1 to force exact full-200k scan (subop 37).
-        const bool use_full_markov = (std::getenv("LUCE_INKLING2_2DSD_FULL_MARKOV") != nullptr &&
-                                      std::atoi(std::getenv("LUCE_INKLING2_2DSD_FULL_MARKOV")) != 0);
-        ggml_tensor * topk_cands = (!use_full_markov && td.vocab_size >= 1024)
-            ? ggml_inkling2_dspark_topk_cands(c, base_logits, td.vocab_size) // I32 [1024, L_b * 7]
-            : nullptr;
+        // Unrolled 7-step batched vanilla DSpark Markov argmax chain across all L_b leaves:
+        // 1-pass top-1024 candidate extraction (subop 18) + 1-launch top-1024 Markov scoring (subop 40).
+        ggml_tensor * topk_cands = ggml_inkling2_dspark_topk_cands(c, base_logits, td.vocab_size); // I32 [1024, L_b * 7]
 
         ggml_tensor * prev = g.inp_heads; // I32 [L_b]
         ggml_tensor * before_all = nullptr;
@@ -462,14 +371,10 @@ bool inkling2_2dsd_draft_batch(
             ggml_tensor * base_s = ggml_view_2d(
                 c, base_logits, td.vocab_size, L_b, base_logits->nb[1],
                 (size_t) (s * L_b) * base_logits->nb[1]);
-            if (topk_cands) {
-                ggml_tensor * cands_s = ggml_view_2d(
-                    c, topk_cands, 1024, L_b, topk_cands->nb[1],
-                    (size_t) (s * L_b) * topk_cands->nb[1]);
-                prev = inkling2_2dsd_markov_topk_step(c, cands_s, base_s, prev, td.markov_w1, td.markov_w2, td.vocab_size);
-            } else {
-                prev = inkling2_2dsd_markov_step(c, base_s, prev, td.markov_w1, td.markov_w2, td.vocab_size);
-            }
+            ggml_tensor * cands_s = ggml_view_2d(
+                c, topk_cands, 1024, L_b, topk_cands->nb[1],
+                (size_t) (s * L_b) * topk_cands->nb[1]);
+            prev = inkling2_2dsd_markov_topk_step(c, cands_s, base_s, prev, td.markov_w1, td.markov_w2, td.vocab_size);
             tokens_all = (s == 0) ? prev : ggml_concat(c, tokens_all, prev, 0); // I32 [L_b * 7]
         }
 
