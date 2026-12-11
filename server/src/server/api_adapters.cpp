@@ -147,7 +147,11 @@ std::vector<ChatMessage> normalize_chat_messages(
         }
     };
     auto flush_response_turn = [&]() {
-        if (response_turn.role.empty()) return;
+        if (response_turn.role.empty()) {
+            response_turn = {};
+            response_arguments.clear();
+            return;
+        }
         finish_calls(response_turn, response_arguments);
         chat_msgs.push_back(std::move(response_turn));
         response_turn = {};
@@ -162,6 +166,34 @@ std::vector<ChatMessage> normalize_chat_messages(
                     response_turn.role = "assistant";
                     append_call(response_turn, response_arguments, m,
                                 m.value("call_id", m.value("id", "")), "arguments");
+                    continue;
+                }
+                if (item_type == "reasoning") {
+                    std::string rtext;
+                    if (m.contains("summary") && m["summary"].is_array()) {
+                        for (const auto & part : m["summary"]) {
+                            if (part.is_object() && part.value("type", "") == "summary_text") {
+                                rtext += part.value("text", "");
+                            }
+                        }
+                    }
+                    if (rtext.empty() && m.contains("content") && m["content"].is_array()) {
+                        for (const auto & part : m["content"]) {
+                            if (part.is_object() && part.value("type", "") == "reasoning_text") {
+                                rtext += part.value("text", "");
+                            }
+                        }
+                    }
+                    if (!rtext.empty()) {
+                        if (response_turn.role.empty()) {
+                            response_turn.role = "assistant";
+                        }
+                        if (!response_turn.reasoning_content.empty()) {
+                            response_turn.reasoning_content += "\n\n";
+                        }
+                        response_turn.reasoning_content += rtext;
+                        response_turn.reasoning_sent = true;
+                    }
                     continue;
                 }
                 if (item_type != "message" || m.value("role", "user") != "assistant") {
@@ -414,22 +446,17 @@ CompletionTokenCounts feed_non_streaming_tokens(
         if (delivery == TokenDelivery::kText && emitter.stop_hit()) break;
     }
 
-    CompletionTokenCounts counts;
-    counts.total = (int) tokens.size();
+    const int total_tokens = (int) tokens.size();
     const bool is_eos = !ignore_eos && !tokens.empty() &&
         (tokens.back() == tokenizer.eos_id() ||
          tokens.back() == tokenizer.eos_chat_id());
-    emitter.emit_finish(counts.total, nullptr, generation_cap, is_eos);
+    emitter.emit_finish(total_tokens, nullptr, generation_cap, is_eos);
 
     // Split reasoning vs content at the emitter's REASONING→CONTENT
     // transition; see first_content_token_index() in sse_emitter.h.
     // Skipped specials mean `emitted` can be below counts.total — the
     // remainder is unattributed (e.g. TOOL_BUFFER).
-    const int first_content = emitter.first_content_token_index();
-    const int emitted = emitter.emit_token_count();
-    counts.reasoning = first_content < 0 ? emitted : first_content;
-    counts.content = first_content < 0 ? 0 : emitted - first_content;
-    return counts;
+    return emitter_token_counts(emitter, total_tokens);
 }
 
 namespace {
@@ -495,24 +522,9 @@ json build_openai_completion_response(
         {"finish_reason", finish_reason},
     };
     if (req.thinking_opt_in) {
-        // finish_details mirrors ds4_eval.c's eval_think_close_info.
-        // close_kind is "natural" when the model closed its own thinking
-        // block, "hard" when the BudgetHook force-closed it at the budget
-        // boundary, "open" when the reply ended inside it. See
-        // docs/specs/thinking-budget.md "v2 design".
-        const bool thinking_open = emitter.first_content_token_index() < 0 &&
-                                   emitter.mode() == StreamMode::REASONING;
-        choice["finish_details"] = {
-            {"close_kind", result.budget_forced_close ? "hard" : thinking_open ? "open" : "natural"},
-            {"thinking_tokens", counts.reasoning},
-            {"content_tokens", counts.content},
-            {"total_tokens", counts.total},
-        };
-        // Honest signaling: the answer after an aborted repetition loop is
-        // unreliable; surface that without breaking the finish_reason enum.
-        if (result.degenerate_decode_close) {
-            choice["finish_details"]["degenerate_decode"] = true;
-        }
+        choice["finish_details"] = build_finish_details_json(
+            emitter, result.budget_forced_close,
+            result.degenerate_decode_close);
     }
 
     // usage.completion_tokens_details.reasoning_tokens — OpenAI o1/o3
@@ -611,7 +623,7 @@ json build_anthropic_response(
         {"accept_rate", result.accept_rate},
         {"spec_decode_ran", result.spec_decode_ran},
     };
-    return {
+    json resp = {
         {"id", req.response_id},
         {"type", "message"},
         {"role", "assistant"},
@@ -620,22 +632,39 @@ json build_anthropic_response(
         {"stop_reason", stop_reason},
         {"usage", usage},
     };
+    if (req.thinking_opt_in) {
+        resp["finish_details"] = build_finish_details_json(
+            emitter, result.budget_forced_close,
+            result.degenerate_decode_close);
+    }
+    return resp;
 }
 
 json build_responses_api_response(
         const ParsedRequest & req, const GenerateResult & result,
         const GenTimings & timings, const CompletionTokenCounts & counts,
         const SseEmitter & emitter) {
-    // The same items as the stream's response.completed: the assistant
-    // message first, then one function_call item per call.
-    const json output = responses_output_items(
-        req.response_id + "_msg", emitter.accumulated_text(), emitter.tool_calls());
+    // Prefer the emitter's finalized items (preserving generation order across
+    // reasoning, message, and function_call items) so non-streaming matches
+    // streaming response.completed.output.
+    json output = json::array();
+    for (const auto & item : emitter.responses_items()) {
+        if (!item.is_null()) output.push_back(item);
+    }
+    if (output.empty()) {
+        output = responses_output_items(
+            req.response_id + "_msg", emitter.accumulated_text(), emitter.tool_calls(),
+            emitter.reasoning_text(), emitter.reasoning_item_id());
+    }
 
     const int prompt_tokens = usage_prompt_tokens(req);
     const json usage = {
         {"input_tokens", prompt_tokens},
         {"output_tokens", counts.total},
         {"total_tokens", prompt_tokens + counts.total},
+        {"output_tokens_details", {
+            {"reasoning_tokens", counts.reasoning},
+        }},
         {"input_tokens_details", {
             {"cached_tokens", timings.cached_prefix_tokens},
         }},
@@ -650,7 +679,11 @@ json build_responses_api_response(
         {"output", output},
         {"usage", usage},
     };
-    set_responses_status(response, emitter.hit_output_cap() || result.degenerate_decode_close);
+    const bool cap_hit = emitter.hit_output_cap() || result.degenerate_decode_close;
+    const bool resp_incomplete = cap_hit || emitter.has_incomplete_tool_call();
+    set_responses_status(
+        response, resp_incomplete,
+        cap_hit ? "max_output_tokens" : "content_filter");
     return response;
 }
 

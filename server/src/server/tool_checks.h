@@ -126,6 +126,14 @@ bool needs_final_check(const json & messages, const json & reply,
 json fresh_calls(const json & messages, const json & reply);
 
 // A chat.completion response as the SSE events a streaming client expects.
-std::string as_sse(const json & response, std::optional<bool> include_usage = std::nullopt);
+// `include_reasoning` and `include_role` allow callers that streamed role or
+// reasoning_content live to emit only the remaining checked deltas.
+std::string as_sse(const json & response,
+                   bool include_reasoning = true,
+                   bool include_role = true,
+                   std::optional<bool> include_usage = std::nullopt);
+inline std::string as_sse(const json & response, std::optional<bool> include_usage) {
+    return as_sse(response, /*include_reasoning=*/true, /*include_role=*/true, include_usage);
+}
 
 }  // namespace luce::common::tool_checks

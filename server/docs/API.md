@@ -129,10 +129,12 @@ prompt-end checkpoint as an ordinary request does, even when its prompt
 continues an Agent Turn Cache checkpoint: if a later pass replaces the turn,
 the client's next request continues from there.
 
-Each request logs one `[tool-checks]` line with what ran. A streaming request
-receives the checked turn as SSE events, with keep-alive comments while the
-checks run. Requests without tools and the Anthropic and Responses endpoints
-are served as before.
+Each request logs one `[tool-checks]` line with what ran. On a streaming
+request, `delta.reasoning_content` still streams live as tokens arrive
+(including across any check or retry pass), while post-`</think>`
+`content` and `tool_calls` are held until the checks finish. The server
+sends `: keep-alive` comments while waiting on checks. Requests without
+tools and the Anthropic and Responses endpoints are served as before.
 
 `--no-tool-checks` turns the checks off for the server; `"tool_checks": false`
 (top level or under `extra_body`) turns them off for one request, and
@@ -185,11 +187,14 @@ are served as before.
 | `model` | ✅ |
 | `choices[].message.role` | ✅ |
 | `choices[].message.content` | ✅ |
+| `choices[].message.reasoning_content` | ✅ (also `reasoning` and `reasoning_details` on non-streaming replies) |
 | `choices[].message.tool_calls` | ✅ |
 | `choices[].finish_reason` | ✅ (`stop`, `length`, `tool_calls`) |
-| `choices[].delta` (streaming) | ✅ |
+| `choices[].finish_details` | ✅ (when thinking budget is opted in; non-streaming and final stream chunk) |
+| `choices[].delta` (streaming) | ✅ (`reasoning_content` default, `content`, incremental `tool_calls`) |
 | `usage.prompt_tokens` | ✅ |
 | `usage.completion_tokens` | ✅ |
+| `usage.completion_tokens_details.reasoning_tokens` | ✅ (non-streaming and terminal stream usage chunk) |
 | `usage.total_tokens` | ✅ |
 | `choices[].logprobs` | ❌ TODO |
 
@@ -222,9 +227,12 @@ are served as before.
 ### Response Structure
 
 Follows Anthropic Messages API structure with `content` blocks:
-- `type: "text"` — text content
-- `type: "thinking"` — reasoning/thinking content
-- `type: "tool_use"` — tool call
+- `type: "text"` — text content (`text_delta` when streaming)
+- `type: "thinking"` — reasoning/thinking content (`thinking_delta` when streaming)
+- `type: "tool_use"` — tool call (incremental `input_json_delta` when streaming)
+
+When the thinking budget is opted in, `finish_details` is included at the top
+level of non-streaming responses and `message_delta` stream events.
 
 ---
 
@@ -254,22 +262,46 @@ Follows Anthropic Messages API structure with `content` blocks:
 | `service_tier` | string | — | Routing hint | ❌ TODO 🔴 |
 | `previous_response_id` | string | — | Multi-turn chaining | ❌ TODO |
 
-### Tool-call output and replay
+### Reasoning, tool-call output, and replay
 
-Both JSON responses and the stream's `response.completed.output` contain an
-assistant `message` first (its text may be empty), followed by one
-`function_call` item per call. The stream closes the message at `output_index`
-0 before opening calls at indices 1, 2, and so on. Each call emits
-`response.output_item.added`, `response.function_call_arguments.delta`,
-`response.function_call_arguments.done`, then `response.output_item.done`,
-with a consistent item ID and output index.
+Both JSON responses and the stream's `response.completed.response.output` (or
+`response.incomplete.response.output`) emit items in generation order:
 
-For a tool follow-up, append the completed output items to `input`, then append
-one `function_call_output` per call, using its `call_id`. The assistant message
-and immediately following calls normalize to one assistant turn. Tool memory
-replays the original generated turn once when available; otherwise the server
-keeps the prose and structured calls together for the model's chat template
-to render in its native format.
+1. An optional `reasoning` item (`id: "rs_..."`, `status: "completed"`,
+   `summary: [{"type": "summary_text", "text": "..."}]`) when reasoning text
+   was produced.
+2. An assistant `message` item (its text may be empty).
+3. One `function_call` item per tool call.
+
+When `reasoning` is present, it takes `output_index` 0, `message` takes 1, and
+`function_call` items take 2, 3, and so on. Without reasoning, `message` starts
+at `output_index` 0.
+
+Every Responses SSE event carries a monotonic `sequence_number` (`0, 1, 2, ...`):
+- **Reasoning**: `response.output_item.added` →
+  `response.reasoning_summary_part.added` →
+  `response.reasoning_summary_text.delta` →
+  `response.reasoning_summary_text.done` →
+  `response.reasoning_summary_part.done` → `response.output_item.done`.
+- **Message**: `response.output_item.added` → `response.content_part.added` →
+  `response.output_text.delta` → `response.output_text.done` →
+  `response.content_part.done` → `response.output_item.done`.
+- **Tool calls**: `response.output_item.added` → incremental
+  `response.function_call_arguments.delta` →
+  `response.function_call_arguments.done` → `response.output_item.done`,
+  keeping a consistent item ID and `output_index`.
+
+Both non-streaming responses and terminal streaming payloads
+(`response.completed` / `response.incomplete`) include
+`usage.output_tokens_details.reasoning_tokens`.
+
+For a multi-turn follow-up, append the completed output items to `input`, then
+append one `function_call_output` per call using its `call_id`. Any non-empty
+`reasoning` item attaches to the assistant turn's reasoning trace, and the
+assistant message plus immediately following calls normalize to one assistant
+turn. Tool memory replays the original generated turn once when available;
+otherwise the server keeps the prose and structured calls together for the
+model's chat template to render in its native format.
 
 ---
 
@@ -298,9 +330,32 @@ When `temperature = 0`:
 
 ## Streaming
 
-- **OpenAI format**: `text/event-stream` with `data: {...}\n\n` chunks, terminated by `data: [DONE]\n\n`
-- **Anthropic format**: SSE with `event: message_start`, `content_block_start`, `content_block_delta`, `message_stop`
-- **Responses format**: SSE with `response.created`, `response.output_item.*`, `response.completed`
+- **OpenAI Chat Completions (`/v1/chat/completions`)**: `text/event-stream` with
+  `data: {...}\n\n` chunks, ending with `data: [DONE]\n\n`. Streams
+  `delta.reasoning_content` live by default (without duplicating
+  `delta.reasoning` in every chunk), including when `tool_checks` is enabled
+  (post-`</think>` `content` and `tool_calls` wait for the check gate). Emits
+  `choices[0].finish_details` (when thinking budget is opted in) on the final
+  choice chunk and `usage.completion_tokens_details.reasoning_tokens` in the
+  terminal usage chunk.
+- **Anthropic Messages (`/v1/messages`)**: SSE with `event: message_start`,
+  `content_block_start`, `content_block_delta` (`thinking_delta`, `text_delta`,
+  `input_json_delta`), `content_block_stop`, `message_delta` (including
+  `finish_details` when thinking budget is opted in), and `message_stop`.
+- **OpenAI Responses (`/v1/responses`)**: SSE events with monotonic
+  `sequence_number`: `response.created`, `response.output_item.added` / `.done`,
+  reasoning events (`response.reasoning_summary_part.*`,
+  `response.reasoning_summary_text.*`), message events
+  (`response.content_part.*`, `response.output_text.*`), tool-call events
+  (`response.function_call_arguments.delta` / `.done`), and
+  `response.completed` or `response.incomplete` (with
+  `usage.output_tokens_details.reasoning_tokens`).
+- **Incremental tool-call arguments**: Across `/v1/chat/completions`,
+  `/v1/responses`, and `/v1/messages`, tool-call arguments stream
+  incrementally as the model generates them (rather than waiting for
+  end-of-stream), except when held behind a `tool_checks` gate or a safety
+  fallback (`tool_choice: "none"`, undeclared tools, or calls quoted inside
+  `<think>`).
 - During long prefill or cleanup phases with no token data, the server emits a
   valid SSE comment (`: keep-alive`) every 15 seconds. Clients ignore the
   comment as payload while HTTP body-idle timers remain active. If the peer

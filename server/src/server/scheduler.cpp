@@ -793,7 +793,15 @@ private:
             auto final_chunks =
                 s.emitter->emit_finish(
                     s.completion_tokens, &gen_timings,
-                    s.n_gen_cap, is_eos, s.degenerate_close);
+                    s.n_gen_cap, is_eos, s.degenerate_close,
+                    s.budget.forced_close());
+            if (req.dropped_tool_call_out && s.emitter->dropped_tool_call()) {
+                *req.dropped_tool_call_out = true;
+            }
+            if (req.finalized_tool_calls_out && req.finalized_tool_calls_set) {
+                *req.finalized_tool_calls_out = s.emitter->tool_calls();
+                *req.finalized_tool_calls_set = true;
+            }
             for (const auto & chunk : final_chunks) {
                 s.send_buffer.append(chunk);
             }
@@ -1069,8 +1077,6 @@ private:
 
     AdmissionDisposition admit_job(ServerJob * job) {
         const ParsedRequest & req = job->req;
-        const auto include_usage = req.stream
-            ? openai_stream_include_usage(req.raw_body) : std::nullopt;
         const auto started_at = job->arrived_at;
         // Everything before this attempt is queue_ms: the HTTP queue, Deferred retries,
         // a shared-prefix wait and PFlash compression. This attempt, if admitted,
@@ -1093,12 +1099,7 @@ private:
 
         if (n_gen_cap < 1) {
             // Degenerate ask: reply with an empty completion, no slot needed.
-            SseEmitter emitter(req.format, req.response_id, req.model,
-                               usage_prompt_tokens(req), req.tools,
-                               &server_.tool_memory_, req.stop_sequences,
-                               req.started_in_thinking,
-                               tool_checks::tool_calls_allowed(
-                                   req.tool_choice, req.tool_checks_pass));
+            auto emitter = server_.make_sse_emitter(req, usage_prompt_tokens(req));
             GenTimings t{
                 0.0,
                 0.0,
@@ -1108,16 +1109,15 @@ private:
                 /*effective_prompt_tokens=*/(int)req.prompt_tokens.size(),
             };
             if (req.stream) {
-                emitter.set_openai_stream_usage(include_usage);
                 ClientSendBuffer buf;
                 buf.append(server_.format_sse_headers());
-                for (const auto & c : emitter.emit_start()) buf.append(c);
-                for (const auto & c : emitter.emit_finish(0, &t, n_gen_cap)) buf.append(c);
+                for (const auto & c : emitter->emit_start()) buf.append(c);
+                for (const auto & c : emitter->emit_finish(0, &t, n_gen_cap)) buf.append(c);
                 drain_buffer(job, std::move(buf));
             } else {
                 ClientSendBuffer buf;
                 server_.send_nonstream_response(
-                    req, job->fd, emitter, {}, n_gen_cap, false, false, t, &buf);
+                    req, job->fd, *emitter, {}, n_gen_cap, false, false, t, &buf);
                 drain_buffer(job, std::move(buf));
             }
             return AdmissionDisposition::Retired;
@@ -1253,21 +1253,12 @@ private:
 
         // Commit response bytes only after admission. A busy routed request
         // can still try another model; no tokenizer/model identity is on wire.
-        auto emitter = std::make_unique<SseEmitter>(
-            req.format, req.response_id, req.model,
-            usage_prompt_tokens(req), req.tools,
-            server_.chat_codec_ ? nullptr : &server_.tool_memory_,
-            req.stop_sequences, req.started_in_thinking,
-            tool_checks::tool_calls_allowed(req.tool_choice,
-                                            req.tool_checks_pass));
-        emitter->set_chat_codec(server_.chat_codec_.get());
-        emitter->set_think_tags_are_tokens(server_.think_tags_are_tokens());
+        auto emitter = server_.make_sse_emitter(req, usage_prompt_tokens(req));
         ClientSendBuffer init_send_buffer;
         bool stream_started = false;
         const auto admit_now = std::chrono::steady_clock::now();
         init_send_buffer.mark_progress(admit_now);
         if (req.stream) {
-            emitter->set_openai_stream_usage(include_usage);
             init_send_buffer.append(server_.format_sse_headers());
             for (const auto & c : emitter->emit_start()) {
                 init_send_buffer.append(c);
