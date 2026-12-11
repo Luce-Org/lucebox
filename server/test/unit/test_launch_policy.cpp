@@ -637,6 +637,17 @@ struct LaunchPolicyFixture : CommonFixture {
         CHECK(!contains_flag(merged, "--target-device"));
         CHECK(contains_flag(merged, "--chunk"));
         CHECK(!contains_flag(merged, "65536"));
+
+        LaunchProfile with_effort;
+        with_effort.flags = {{"--reasoning-effort", "xhigh"}, {"--chunk", "512"}};
+        const std::vector<std::string> eq_override =
+            launch_profile_args(with_effort, {"--reasoning-effort=low"});
+        CHECK(!contains_flag(eq_override, "--reasoning-effort"));
+        CHECK(value_of(eq_override, "--chunk") == "512");
+
+        const std::vector<std::string> eq_target =
+            launch_profile_args(profile, {"--target-devices=hip:0,hip:1"});
+        CHECK(!contains_flag(eq_target, "--target-device"));
     }
 
     void test_no_flag_leaves_a_profile_flag_out() {

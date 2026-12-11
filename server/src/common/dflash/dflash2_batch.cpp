@@ -1,16 +1,19 @@
 #include "dflash2_head.h"
 
+#include "cuda_graph_overrides.h"
 #include "dflash2_selector_validation.h"
 #include "ddtree.h"
 #include "geometric_draft_topk_cuda.h"
 #include "pinned_stage.h"
+#include "step_graph.h"
 #include "ggml-alloc.h"
+#include "ggml-cuda.h"
+#include "ggml-impl.h"
 
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
-#include <limits>
 #include <memory>
 #include <vector>
 
@@ -32,6 +35,7 @@ struct ProjectionGraph {
     ggml_tensor * hproj = nullptr;
 
     ~ProjectionGraph() {
+        retire_cuda_graph_arena(backend, ctx, arena);
         if (galloc) {
             ggml_gallocr_free(galloc);
         }
@@ -57,6 +61,7 @@ struct BatchedSelectorGraph {
     ggml_tensor * pred = nullptr;
 
     ~BatchedSelectorGraph() {
+        retire_cuda_graph_arena(backend, ctx, arena);
         if (galloc) {
             ggml_gallocr_free(galloc);
         }
@@ -77,11 +82,17 @@ struct DFlash2BatchSelectorCache::Impl {
     std::vector<float> projected_hidden;
     std::vector<float> successor_codes;
     std::vector<float> predecessor_codes;
+    std::vector<uint8_t> view_buf;
+    std::vector<ggml_tensor *> single_hidden = {nullptr};
+    std::vector<int32_t> single_roots = {0};
+    std::vector<std::vector<int32_t>> single_out;
 
     void release() {
         projections.clear();
         selectors.clear();
         stage.release();
+        view_buf.clear();
+        view_buf.shrink_to_fit();
     }
 
     void sync_generation(uint64_t gen) {
@@ -146,6 +157,7 @@ ProjectionGraph * ensure_projection_graph(
     }
 
     auto graph = std::make_unique<ProjectionGraph>();
+    graph->backend = backend;
     const size_t arena_size =
         ggml_tensor_overhead() * 48 +
         ggml_graph_overhead_custom(256, false) + 4096;
@@ -173,6 +185,9 @@ ProjectionGraph * ensure_projection_graph(
             "dflash2_select_chains_batched: projection graph alloc failed\n");
         return nullptr;
     }
+    if (graph->gf) {
+        graph->gf->uid = ggml_graph_next_uid();
+    }
     graph->dw = &dw;
     graph->backend = backend;
     graph->lm_head = lm_head;
@@ -198,6 +213,7 @@ BatchedSelectorGraph * ensure_selector_graph(
     }
 
     auto graph = std::make_unique<BatchedSelectorGraph>();
+    graph->backend = backend;
     const int64_t n_positions = static_cast<int64_t>(n_lanes) * n_cand;
     const int64_t n_pred_rows = static_cast<int64_t>(n_lanes) + n_positions * K;
     const size_t arena_size =
@@ -303,22 +319,54 @@ bool finish_batched_selection(
     const int rank = selector.rank;
     const int n_positions = n_lanes * n_cand;
 
-    if (ggml_backend_graph_compute(backend, projection.gf) !=
-        GGML_STATUS_SUCCESS) {
+    ggml_status proj_st;
+    {
+        const bool skip_props = projection.gf && projection.gf->uid != 0;
+        ScopedCudaGraphOverrides graph_scope(
+            /*disable_graphs=*/false, /*mmvq_max_ncols=*/0,
+            /*skip_property_check=*/skip_props);
+        proj_st = ggml_backend_graph_compute(backend, projection.gf);
+    }
+    if (proj_st != GGML_STATUS_SUCCESS) {
         std::fprintf(stderr,
             "dflash2_select_chains_batched: projection compute failed\n");
         return false;
     }
 
     const int vocab = static_cast<int>(lm_head->ne[1]);
-    cache.candidate_log_probs.resize((size_t) n_positions * (size_t) K);
-    cache.candidate_ids.resize((size_t) n_positions * (size_t) K);
+    const size_t topk_elems = (size_t) n_positions * (size_t) K;
+    const size_t topk_lp_bytes = sizeof(float) * topk_elems;
+    const size_t topk_id_bytes = sizeof(int32_t) * topk_elems;
+    const size_t pred_elems = (size_t) n_lanes + topk_elems;
+    const size_t succ_in_bytes = sizeof(int32_t) * topk_elems;
+    const size_t pred_in_bytes = sizeof(int32_t) * pred_elems;
+    const size_t hproj_bytes   = sizeof(float) * (size_t) rank * (size_t) n_positions;
+    const size_t succ_out_bytes = sizeof(float) * (size_t) rank * topk_elems;
+    const size_t pred_out_bytes = sizeof(float) * (size_t) rank * pred_elems;
+    const size_t stage_need =
+        topk_lp_bytes + topk_id_bytes +
+        succ_in_bytes + pred_in_bytes + hproj_bytes + succ_out_bytes + pred_out_bytes + 1024;
+    cache.stage.reserve(backend, stage_need);
+    cache.stage.reset();
+
+    cache.candidate_log_probs.resize(topk_elems);
+    cache.candidate_ids.resize(topk_elems);
     bool have_top_k = false;
 #ifdef LUCE_HAVE_DRAFT_TOPK
     if (projection.logits && projection.logits->data) {
+        void * stream = ggml_backend_cuda_enter_stream(backend);
+        if (!stream) ggml_backend_synchronize(backend);
+        float * pinned_lp = static_cast<float *>(cache.stage.take(topk_lp_bytes));
+        int32_t * pinned_ids = static_cast<int32_t *>(cache.stage.take(topk_id_bytes));
+        float * dst_lp = pinned_lp ? pinned_lp : cache.candidate_log_probs.data();
+        int32_t * dst_ids = pinned_ids ? pinned_ids : cache.candidate_ids.data();
         have_top_k = geometric_extract_draft_topk_cuda(
             projection.logits->data, n_positions, vocab, K,
-            cache.candidate_log_probs.data(), cache.candidate_ids.data(), 1.0f);
+            dst_lp, dst_ids, 1.0f, stream);
+        if (have_top_k) {
+            if (pinned_lp) std::memcpy(cache.candidate_log_probs.data(), pinned_lp, topk_lp_bytes);
+            if (pinned_ids) std::memcpy(cache.candidate_ids.data(), pinned_ids, topk_id_bytes);
+        }
     }
 #endif
     if (!have_top_k) {
@@ -336,22 +384,12 @@ bool finish_batched_selection(
         cache, dw, backend, n_lanes, n_cand, K);
     if (!graph) return false;
 
-    cache.predecessor_ids.resize((size_t) n_lanes + cache.candidate_ids.size());
+    cache.predecessor_ids.resize(pred_elems);
     std::copy(
         last_tokens.begin(), last_tokens.end(), cache.predecessor_ids.begin());
     std::copy(
         cache.candidate_ids.begin(), cache.candidate_ids.end(),
         cache.predecessor_ids.begin() + n_lanes);
-
-    const size_t succ_in_bytes = sizeof(int32_t) * cache.candidate_ids.size();
-    const size_t pred_in_bytes = sizeof(int32_t) * cache.predecessor_ids.size();
-    const size_t hproj_bytes   = sizeof(float) * (size_t) rank * (size_t) n_positions;
-    const size_t succ_out_bytes = sizeof(float) * (size_t) rank * cache.candidate_ids.size();
-    const size_t pred_out_bytes = sizeof(float) * (size_t) rank * cache.predecessor_ids.size();
-    const size_t stage_need =
-        succ_in_bytes + pred_in_bytes + hproj_bytes + succ_out_bytes + pred_out_bytes + 512;
-    cache.stage.reserve(backend, stage_need);
-    cache.stage.reset();
 
     cache.stage.set(backend, graph->inp_succ, cache.candidate_ids.data(), 0, succ_in_bytes);
     cache.stage.set(backend, graph->inp_pred, cache.predecessor_ids.data(), 0, pred_in_bytes);
@@ -477,12 +515,15 @@ bool dflash2_select_chains_batched_device(
     if (!projection) return false;
 
     // Copy rows 1..q_len-1 of each real lane straight on-device on `backend`'s
-    // stream (no host round-trip, no cross-stream sync).
+    // stream (no host round-trip, no cross-stream sync, and no view edge back
+    // into the draft producer graph).
     const size_t view_mem = ggml_tensor_overhead() * (size_t)(2 * n_lanes + 4);
-    std::vector<uint8_t> view_buf(view_mem);
+    if (cache.view_buf.size() < view_mem) {
+        cache.view_buf.resize(view_mem);
+    }
     ggml_init_params vp{};
-    vp.mem_size = view_buf.size();
-    vp.mem_buffer = view_buf.data();
+    vp.mem_size = cache.view_buf.size();
+    vp.mem_buffer = cache.view_buf.data();
     vp.no_alloc = true;
     ggml_context * vctx = ggml_init(vp);
     if (!vctx) return false;
@@ -504,6 +545,29 @@ bool dflash2_select_chains_batched_device(
 
     return finish_batched_selection(
         cache, *projection, dw, backend, lm_head, n_lanes, q_len, last_tokens, draft_tokens);
+}
+
+bool dflash2_select_chain_device(
+        DFlash2BatchSelectorCache & selector_cache_owner,
+        const DraftWeights & dw,
+        ggml_backend_t backend,
+        ggml_tensor * lm_head,
+        ggml_tensor * draft_hidden,
+        int q_len,
+        int32_t last_tok,
+        std::vector<int32_t> & draft_tok) {
+    if (!draft_hidden) return false;
+    SelectorCache & cache = selector_cache_owner.impl();
+    cache.single_hidden[0] = draft_hidden;
+    cache.single_roots[0] = last_tok;
+    if (!dflash2_select_chains_batched_device(
+            selector_cache_owner, dw, backend, lm_head,
+            cache.single_hidden, q_len, cache.single_roots, cache.single_out) ||
+        cache.single_out.size() != 1) {
+        return false;
+    }
+    draft_tok = std::move(cache.single_out[0]);
+    return true;
 }
 
 }  // namespace luce::common

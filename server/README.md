@@ -140,8 +140,8 @@ hf download unsloth/Qwen3.6-27B-GGUF Qwen3.6-27B-Q4_K_M.gguf --local-dir models/
 # 2. matched 3.6 draft (GGUF, used by default by scripts/run.py and luce_server)
 hf download Lucebox/Qwen3.6-27B-DFlash-GGUF dflash-draft-3.6-q4_k_m.gguf --local-dir models/draft/
 
-# 3. bench
-LUCE_TARGET=models/Qwen3.6-27B-Q4_K_M.gguf python3 scripts/bench_he.py --n-gen 128
+# 3. smoke generate
+LUCE_TARGET=models/Qwen3.6-27B-Q4_K_M.gguf python3 scripts/run.py --prompt "def fibonacci(n):"
 ```
 
 The default draft path is discovered under `models/draft/`. Scripts prefer `dflash-draft-*.gguf`, then any `.gguf`, then `model.safetensors`. Explicit `.gguf` and safetensors drafts still work via `LUCE_DRAFT` / `--draft`; qwen35-compatible targets remain swappable via `LUCE_TARGET` / `--target`.
@@ -858,10 +858,6 @@ python3 examples/chat.py
 # OpenAI-compatible HTTP server (drop-in for Open WebUI / LM Studio / Cline).
 ./build/luce_server models/Qwen3.6-27B-Q4_K_M.gguf \
   --draft models/draft/dflash-draft-3.6-q4_k_m.gguf --port 8000
-
-# Reproduce paper numbers
-python3 scripts/bench_llm.py                                 # HE + GSM8K + Math500
-python3 scripts/bench_he.py --n-gen 256 --ddtree-budget 22   # minimal HE bench
 ```
 
 **Long-context mode (up to 256K):**

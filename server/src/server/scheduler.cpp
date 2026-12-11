@@ -483,6 +483,8 @@ void HttpServer::scheduler_loop(SeqEngine & engine) {
 
     auto admit_job = [&](ServerJob * job) -> AdmissionDisposition {
         const ParsedRequest & req = job->req;
+        const auto include_usage = req.stream
+            ? openai_stream_include_usage(req.raw_body) : std::nullopt;
         if (job->parallel_started_at ==
                 std::chrono::steady_clock::time_point{}) {
             job->parallel_started_at = std::chrono::steady_clock::now();
@@ -520,6 +522,7 @@ void HttpServer::scheduler_loop(SeqEngine & engine) {
                 /*effective_prompt_tokens=*/(int)req.prompt_tokens.size(),
             };
             if (req.stream) {
+                emitter.set_openai_stream_usage(include_usage);
                 if (send_sse_headers(job)) {
                     bool ok = true;
                     for (const auto & c : emitter.emit_start()) {
@@ -676,6 +679,7 @@ void HttpServer::scheduler_loop(SeqEngine & engine) {
         emitter->set_chat_codec(chat_codec_.get());
         emitter->set_think_tags_are_tokens(think_tags_are_tokens());
         if (req.stream) {
+            emitter->set_openai_stream_usage(include_usage);
             bool ok = send_sse_headers(job);
             if (ok) {
                 for (const auto & c : emitter->emit_start()) {

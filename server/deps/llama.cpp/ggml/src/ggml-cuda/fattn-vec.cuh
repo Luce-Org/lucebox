@@ -525,6 +525,8 @@ static __global__ void flash_attn_ext_vec(
 #pragma clang diagnostic pop
 #endif // __clang__
 
+void ggml_cuda_flash_attn_ext_vec_gqa_q8_256(ggml_backend_cuda_context & ctx, ggml_tensor * dst);
+
 template <int D, int cols_per_block, ggml_type type_K, ggml_type type_V, bool use_logit_softcap>
 void ggml_cuda_flash_attn_ext_vec_case_impl(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
     const int cc = ggml_cuda_info().devices[ggml_cuda_get_device()].cc;
@@ -550,6 +552,19 @@ void ggml_cuda_flash_attn_ext_vec_case(ggml_backend_cuda_context & ctx, ggml_ten
     memcpy(&logit_softcap, (const float *) KQV->op_params + 2, sizeof(float));
 
     if (Q->ne[1] == 1) {
+        if constexpr (D == 256 && type_K == GGML_TYPE_Q8_0 && type_V == GGML_TYPE_Q8_0) {
+            const int cc = ggml_cuda_info().devices[ggml_cuda_get_device()].cc;
+            const ggml_tensor * K    = dst->src[1];
+            const ggml_tensor * mask = dst->src[3];
+            float max_bias = 0.0f;
+            memcpy(&max_bias, (const float *) KQV->op_params + 1, sizeof(float));
+            const int gqa_ratio = Q->ne[2] / K->ne[2];
+            if (GGML_CUDA_CC_IS_RDNA4(cc) && logit_softcap == 0.0f && max_bias == 0.0f &&
+                gqa_ratio % 4 == 0 && (!mask || mask->ne[2] == 1)) {
+                ggml_cuda_flash_attn_ext_vec_gqa_q8_256(ctx, dst);
+                return;
+            }
+        }
         constexpr int cols_per_block = 1;
         if (logit_softcap == 0.0f) {
             constexpr bool use_logit_softcap = false;

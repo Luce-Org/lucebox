@@ -71,6 +71,18 @@ bool dflash2_select_chains_batched_device(
     const std::vector<int32_t> & last_tokens,
     std::vector<std::vector<int32_t>> & draft_tokens);
 
+// Single-lane variant keeping `draft_hidden` ([n_embd, q_len] f32) on-device
+// into the cached projection + selector graphs (no D2H/H2D round-trip).
+bool dflash2_select_chain_device(
+    DFlash2BatchSelectorCache & cache,
+    const DraftWeights & dw,
+    ggml_backend_t backend,
+    ggml_tensor * lm_head,
+    ggml_tensor * draft_hidden,
+    int q_len,
+    int32_t last_tok,
+    std::vector<int32_t> & draft_tok);
+
 // Selector-scored candidates for DDTree construction (DARTree-style): the
 // same per-position top-k + selector projections as the chain path, kept on
 // the host so the tree builder can ask for branch-conditioned scores.

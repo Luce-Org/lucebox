@@ -115,12 +115,13 @@ struct Qwen4ExpBatchedDecodeWorkspace : Qwen4ExpDecodeWorkspace {
     std::vector<GroupInput> groups;
     int rows = 1;   // per slot: 1 for a decode step, the verify width for a batched verify (qwen4exp_verify_batched)
     ggml_tensor * slot_ids = nullptr;            // I32 [n]: each slot's slab of Qwen4ExpSlotStates
-    // Per slot: attention mask (dense slots) and K/V row view of `kv_rows_buf`
-    // (one graph input across all slots so 16-slot split decode stays within
-    // GGML_SCHED_MAX_SPLIT_INPUTS). A batched verify: per group, F16 [max span, rows]
-    // with a column per row (null when every row is QSA), and per slot its I32 [rows] K/V rows.
-    ggml_tensor * kv_rows_buf = nullptr;
+    // Batched decode packs masks and kv_rows into single inputs (mask_all / kv_rows_all) and batched verify packs
+    // kv_rows into kv_rows_all (with per-slot views in kv_rows and per-group F16 [max span, rows] masks in masks)
+    // so multi-GPU splits stay well within GGML_SCHED_MAX_SPLIT_INPUTS even at 16 concurrent slots.
     std::vector<ggml_tensor *> masks, kv_rows;
+    ggml_tensor * kv_rows_all = nullptr;
+    ggml_tensor * mask_all = nullptr;
+    int64_t mask_all_span = 0;
     // QSA slots (qsa_blocks >= 0): each one's runtime inputs and M-RoPE positions as a stable graph of its `rows` rows
     // has them, views of qsa_params (I32 [10 * rows] per slot), qsa_visibility (each QSA slot's blocks per row in
     // turn) and qsa_positions (I32 [4 * rows] per slot).
@@ -130,6 +131,12 @@ struct Qwen4ExpBatchedDecodeWorkspace : Qwen4ExpDecodeWorkspace {
     ggml_tensor * qsa_recall_q_rows = nullptr;   // pool_qsa: I32 [rows * n_slots], per-slot mid-decode recall_q row ids
     std::vector<const Qwen4ExpCache *> caches;   // the slots the graph was built for, in order
     std::vector<int64_t> spans;                  // and their attention spans (< 0: a QSA K/V bucket); verify: per row
+    // Reused host scratch for batched decode / verify (cleared with the workspace).
+    std::vector<float> scratch_emb;
+    std::vector<float> scratch_ple;
+    std::vector<int32_t> scratch_i32;
+    std::vector<ggml_fp16_t> scratch_mask;
+    std::vector<int64_t> scratch_spans;
 };
 
 // Recurrent state of every concurrency slot, stacked per linear layer, so one
@@ -281,7 +288,8 @@ bool create_qwen4exp_cache(ggml_backend_t backend, const Qwen4ExpWeights & w,
                            // buffer this cache had, kept there; the remote rows are placed back in it.
                            ggml_backend_buffer_t reuse_remote_buf = nullptr,
                            // LUCE_Q4_INDEXER_RECALL: query capacity (0 = off; see Qwen4ExpCache::recall_q).
-                           int recall_queries = 0);
+                           int recall_queries = 0,
+                           ggml_type kv_type = GGML_TYPE_F16);
 
 void free_qwen4exp_cache(Qwen4ExpCache & c);
 
