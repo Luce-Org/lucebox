@@ -112,6 +112,40 @@ static mmq_q8_1_ds_layout mmq_get_q8_1_ds_layout(const ggml_type type_x) {
     }
 }
 
+static inline bool ggml_cuda_mmq_pair_compatible(const ggml_type a, const ggml_type b) {
+    if (a == b) {
+        return true;
+    }
+    auto is_std_pair_qtype = [](const ggml_type t) {
+        switch (t) {
+            case GGML_TYPE_Q2_0:
+            case GGML_TYPE_Q4_0:
+            case GGML_TYPE_Q4_1:
+            case GGML_TYPE_Q5_0:
+            case GGML_TYPE_Q5_1:
+            case GGML_TYPE_Q8_0:
+            case GGML_TYPE_Q2_K:
+            case GGML_TYPE_Q3_K:
+            case GGML_TYPE_Q4_K:
+            case GGML_TYPE_Q5_K:
+            case GGML_TYPE_Q6_K:
+            case GGML_TYPE_IQ2_XXS:
+            case GGML_TYPE_IQ2_XS:
+            case GGML_TYPE_IQ2_S:
+            case GGML_TYPE_IQ3_XXS:
+            case GGML_TYPE_IQ3_S:
+            case GGML_TYPE_IQ1_S:
+            case GGML_TYPE_IQ4_XS:
+            case GGML_TYPE_IQ4_NL:
+                return true;
+            default:
+                return false;
+        }
+    };
+    return is_std_pair_qtype(a) && is_std_pair_qtype(b) &&
+           mmq_get_q8_1_ds_layout(a) == mmq_get_q8_1_ds_layout(b);
+}
+
 struct tile_x_sizes {
     int qs;
     int dm;
@@ -3636,6 +3670,61 @@ template <int mmq_y, bool need_check> static __device__ __forceinline__ void loa
     const int kbx  = txi / QI4_NL;
     const int kqsx = txi % QI4_NL;
 
+#if defined(GGML_USE_HIP) && (defined(AMD_WMMA_AVAILABLE) || defined(AMD_MFMA_AVAILABLE))
+    if constexpr (warp_size == 32 && nrows == 1) {
+        const char * x_k = (const char *) ((const block_iq4_nl *) x + kbx0);
+        const size_t stride_bytes = (size_t) stride * sizeof(block_iq4_nl);
+        const bool aligned4 = (((uintptr_t) x_k | stride_bytes) & 3u) == 0u;
+        if (aligned4) {
+            const int lane    = threadIdx.x;
+            const int pair    = kbx >> 1;
+            const bool is_odd = (kbx & 1) != 0;
+            const int idx_a   = is_odd ? (kbx == 7 ? kqsx : 9 * pair + 5 + kqsx) : (9 * pair + kqsx);
+            const int idx_b   = 9 * pair + kqsx + 1;
+            const int idx_d   = 9 * pair + (is_odd ? 4 : 0);
+            const int k0      = kbx * (2 * QI4_NL) + kqsx;
+            constexpr int CHUNK = (mmq_y >= 2 * nwarps && (mmq_y % (2 * nwarps)) == 0) ? 2 : 1;
+
+#pragma unroll
+            for (int i0 = 0; i0 < mmq_y; i0 += CHUNK * nwarps) {
+                uint32_t w_lo[CHUNK];
+                uint32_t w_hi[CHUNK];
+#pragma unroll
+                for (int c = 0; c < CHUNK; ++c) {
+                    int i = i0 + c * nwarps + threadIdx.y;
+                    if (need_check) {
+                        i = min(i, i_max);
+                    }
+                    const uint32_t * row_u32 = (const uint32_t *) (x_k + (size_t) i * stride_bytes);
+                    w_lo[c] = row_u32[lane];
+                    w_hi[c] = (lane < 4) ? row_u32[32 + lane] : 0u;
+                }
+#pragma unroll
+                for (int c = 0; c < CHUNK; ++c) {
+                    int i = i0 + c * nwarps + threadIdx.y;
+                    if (need_check) {
+                        i = min(i, i_max);
+                    }
+                    const uint32_t s_lo_a = __shfl_sync(0xffffffff, w_lo[c], idx_a, 32);
+                    const uint32_t s_lo_b = __shfl_sync(0xffffffff, w_lo[c], idx_b, 32);
+                    const uint32_t s_hi_a = __shfl_sync(0xffffffff, w_hi[c], kqsx,  32);
+                    const uint32_t s_d    = __shfl_sync(0xffffffff, w_lo[c], idx_d, 32);
+                    const uint32_t aux_q4 = (kbx == 7) ? s_hi_a
+                                          : (is_odd ? s_lo_a : ((s_lo_a >> 16) | (s_lo_b << 16)));
+                    const int2 v = ggml_cuda_iq4_nl_decode_16(aux_q4);
+                    x_qs[i*MMQ_MMA_TILE_X_K_Q8_0 + k0 + 0]      = v.x;
+                    x_qs[i*MMQ_MMA_TILE_X_K_Q8_0 + k0 + QI4_NL] = v.y;
+                    if (kqsx == 0) {
+                        const uint16_t d_bits = (uint16_t) (is_odd ? (s_d >> 16) : (s_d & 0xFFFFu));
+                        x_df[i*MMQ_MMA_TILE_X_K_Q8_0 + kbx] = __half2float(__ushort_as_half(d_bits));
+                    }
+                }
+            }
+            return;
+        }
+    }
+#endif
+
 #pragma unroll
     for (int i0 = 0; i0 < mmq_y; i0 += nrows*nwarps) {
         int i = i0 + (nrows == 1 ? threadIdx.y : threadIdx.y*nrows + threadIdx.x/threads_per_row);
@@ -3647,36 +3736,21 @@ template <int mmq_y, bool need_check> static __device__ __forceinline__ void loa
         const block_iq4_nl * bxi = (const block_iq4_nl *) x + kbx0 + i*stride + kbx;
 
         const int aux_q4 = get_int_b2(bxi->qs, kqsx);
-        const int2 v = get_int_from_table_16(aux_q4, kvalues_iq4nl);
+        const int2 v = ggml_cuda_iq4_nl_decode_16((uint32_t) aux_q4);
         const int k0 = kbx * (2 * QI4_NL) + kqsx;
 
 #if defined(AMD_MFMA_AVAILABLE) || defined(TURING_MMA_AVAILABLE) || defined(AMD_WMMA_AVAILABLE)
         x_qs[i*MMQ_MMA_TILE_X_K_Q8_0 + k0 + 0]      = v.x;
         x_qs[i*MMQ_MMA_TILE_X_K_Q8_0 + k0 + QI4_NL] = v.y;
+        if (kqsx == 0) {
+            x_df[i*MMQ_MMA_TILE_X_K_Q8_0 + kbx] = __half2float(bxi->d);
+        }
 #else
         x_qs[i*(2*MMQ_TILE_NE_K + 1) + k0 + 0]      = v.x;
         x_qs[i*(2*MMQ_TILE_NE_K + 1) + k0 + QI4_NL] = v.y;
-#endif // defined(AMD_MFMA_AVAILABLE) || defined(TURING_MMA_AVAILABLE) || defined(AMD_WMMA_AVAILABLE)
-    }
-
-    constexpr int blocks_per_tile_x_row = MMQ_TILE_NE_K / QI4_NL;
-    constexpr int rows_per_warp = warp_size / blocks_per_tile_x_row;
-    const int kbxd = threadIdx.x % blocks_per_tile_x_row;
-
-#pragma unroll
-    for (int i0 = 0; i0 < mmq_y; i0 += nwarps * rows_per_warp) {
-        int i = i0 + threadIdx.y * rows_per_warp + threadIdx.x / blocks_per_tile_x_row;
-
-        if (need_check) {
-            i = min(i, i_max);
+        if (kqsx == 0) {
+            x_df[i*(MMQ_TILE_NE_K/QI4_NL) + i/QI4_NL + kbx] = __half2float(bxi->d);
         }
-
-        const block_iq4_nl * bxi = (const block_iq4_nl *) x + kbx0 + i*stride + kbxd;
-
-#if defined(AMD_MFMA_AVAILABLE) || defined(TURING_MMA_AVAILABLE) || defined(AMD_WMMA_AVAILABLE)
-        x_df[i*MMQ_MMA_TILE_X_K_Q8_0             + kbxd] = __half2float(bxi->d);
-#else
-        x_df[i*(MMQ_TILE_NE_K/QI4_NL) + i/QI4_NL + kbxd] = __half2float(bxi->d);
 #endif // defined(AMD_MFMA_AVAILABLE) || defined(TURING_MMA_AVAILABLE) || defined(AMD_WMMA_AVAILABLE)
     }
 }
@@ -4090,7 +4164,7 @@ template <int mmq_y, bool need_check> static __device__ __forceinline__ void loa
         const block_iq4_xs * bxi = (const block_iq4_xs *) x + kbx0 + i*stride;
 
         const int aux_q4 = get_int_b4(bxi->qs, kqsx);
-        const int2 v = get_int_from_table_16(aux_q4, kvalues_iq4nl);
+        const int2 v = ggml_cuda_iq4_nl_decode_16((uint32_t) aux_q4);
         const int k0 = 8 * (kqsx / 4) + kqsx % 4;
 
 #if defined(AMD_MFMA_AVAILABLE) || defined(TURING_MMA_AVAILABLE) || defined(AMD_WMMA_AVAILABLE)
@@ -5337,6 +5411,17 @@ void mul_mat_q_case(ggml_backend_cuda_context & ctx, const mmq_args & args, cuda
             }
         }
     }
+    if (requested_mmq_x == 0 &&
+        type == GGML_TYPE_IQ4_NL &&
+        GGML_CUDA_CC_IS_RDNA4(cc) &&
+        args.ids_dst != nullptr && args.expert_bounds != nullptr &&
+        args.nchannels_x > 0) {
+        const int64_t routes_per_expert =
+            (args.ncols_y + args.nchannels_x - 1) / args.nchannels_x;
+        if (args.ncols_max > 64 && routes_per_expert <= 96) {
+            requested_mmq_x = 64;
+        }
+    }
     const auto supported_tile = [&](int mmq_x) {
         const int granularity = mmq_get_granularity_host(mmq_x, cc);
         return mmq_x % granularity == 0 &&
@@ -5534,7 +5619,7 @@ static __device__ __forceinline__ void mul_mat_q_process_tile_pf(
 #pragma unroll
             for (int n = 0; n < nq; ++n) {
                 const int i = row_q(n);
-                const int2 v = get_int_from_table_16(qreg[n], kvalues_iq4nl);
+                const int2 v = ggml_cuda_iq4_nl_decode_16((uint32_t) qreg[n]);
                 const int k0 = 8 * (kqsx / 4) + kqsx % 4;
                 x_qs[i*MMQ_MMA_TILE_X_K_Q8_0 + k0 + 0] = v.x;
                 x_qs[i*MMQ_MMA_TILE_X_K_Q8_0 + k0 + 4] = v.y;

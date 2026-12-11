@@ -114,8 +114,10 @@ bool Inkling2Backend::load_all() {
         }
     }
 
-    // Resolve chunk size and KV cache type.
-    chunk_ = cfg_.chunk > 0 ? cfg_.chunk : 512;
+    // Resolve chunk size (default 1024 for 3-pass loop prefill efficiency; honor explicit --chunk).
+    chunk_ = cfg_.chunk > 0
+           ? cfg_.chunk
+           : (weights_.is_loop && weights_.n_passes == 3 ? 1024 : 512);
     ggml_type kv_type = GGML_TYPE_Q8_0;
     if (cfg_.cache_type_k != GGML_TYPE_COUNT) {
         kv_type = cfg_.cache_type_k;
@@ -196,7 +198,54 @@ bool Inkling2Backend::init() {
         release_all();
         return false;
     }
+    warm_up();
     return true;
+}
+
+void Inkling2Backend::warm_up() {
+    if (cache_.max_ctx < 256) return;
+    const int n_pre = 65;
+    std::vector<int32_t> tok(n_pre, 0);
+    const bool cap_taps = weights_.dspark.loaded;
+
+    // 1. Warm T>=64 prefill path (MMQ X=64, clip_qr_prefill, sconv_parallel_vec4, prefill_wmma, CUDA pool).
+    inkling2_forward(backend_, weights_, cache_, tok.data(), n_pre, 0,
+                     /*verify=*/false, /*need_logits=*/false, /*capture_taps=*/cap_taps,
+                     /*allow_split=*/false);
+
+    // 2. Warm & capture T=1 decode_ws HIP graph (2 passes so capture + replay are hot;
+    //    inkling2_forward(..., !verify, cap_taps) already commits taps to DSpark KV cache).
+    for (int pass = 0; pass < 2; ++pass) {
+        inkling2_forward(backend_, weights_, cache_, tok.data(), 1, n_pre + pass,
+                         /*verify=*/false, /*need_logits=*/false, /*capture_taps=*/cap_taps,
+                         /*allow_split=*/false);
+    }
+
+    // 3. Warm & capture all persistent DSpark draft slots {1, 3, max_vw-1} and verify widths {2..max_vw}.
+    if (cap_taps) {
+        const int max_vw = std::min(kInkling2MaxVerify, weights_.dspark.block_size);
+        const int v_pos = n_pre + 2;
+        std::vector<int32_t> drafts;
+        const int buckets[3] = {1, 3, std::max(1, max_vw - 1)};
+        for (int b : buckets) {
+            if (b > max_vw - 1) continue;
+            for (int pass = 0; pass < 2; ++pass) {
+                inkling2_dspark_draft(backend_, weights_, cache_, 0, v_pos, b, drafts, b);
+            }
+        }
+        const bool allow_vsplit = !weights_.target_has_all_experts;
+        for (int vw = 2; vw <= max_vw; ++vw) {
+            for (int pass = 0; pass < 2; ++pass) {
+                inkling2_forward(backend_, weights_, cache_, tok.data(), vw, v_pos,
+                                 /*verify=*/true, /*need_logits=*/false, /*capture_taps=*/true,
+                                 /*allow_split=*/allow_vsplit);
+            }
+            inkling2_verify_rollback(backend_, weights_, cache_, v_pos, 1);
+        }
+    }
+
+    reset_inkling2_cache(cache_);
+    last_logits_.clear();
 }
 
 void Inkling2Backend::shutdown() {
@@ -389,6 +438,9 @@ bool Inkling2Backend::snapshot_save(int slot) {
     // Skip snapshots when Split-KV remote pool is active (simplifies v1 snapshot path)
     if (cache_.remote_backend) return false;
 
+    if (backend_) ggml_backend_synchronize(backend_);
+    if (expert_backend_ && expert_backend_ != backend_) ggml_backend_synchronize(expert_backend_);
+
     Inkling2Snapshot & s = snapshots_[slot];
     free_snapshot(s);
 
@@ -474,6 +526,9 @@ GenerateResult Inkling2Backend::restore_and_generate_impl(int slot,
         return generate_impl(req, io);
     }
 
+    if (backend_) ggml_backend_synchronize(backend_);
+    if (expert_backend_ && expert_backend_ != backend_) ggml_backend_synchronize(expert_backend_);
+
     auto copy_kv_to_dev = [](ggml_tensor * src, ggml_tensor * dst, int rows) {
         const size_t row_bytes = (size_t) rows * dst->nb[1];
         for (int64_t h = 0; h < dst->ne[2]; ++h) {
@@ -538,29 +593,54 @@ GenerateResult Inkling2Backend::run(const GenerateRequest & req, const DaemonIO 
         if (v >= 1 && v <= max_vw) vw = v;
     }
     const bool use_dspark = weights_.dspark.loaded && !req.force_ar_decode && vw != 1 && req.n_gen > 2;
-    const bool is_dual = (weights_.expert_backend && weights_.split_exp > 0);
-    // Shared cost-aware AdaptiveSpecWidth controller over all widths 2..max_vw
-    // (seed-inclusive). Uses a hardware-agnostic linear shape seed scaled to
-    // live measured step times per context range and execution mode (single vs
-    // dual GPU), with reached-depth acceptance tracking across every depth.
+    const bool is_dual = (weights_.expert_backend && weights_.split_exp > 0) &&
+                         (!weights_.target_has_all_experts || kInkling2SplitMinT <= max_vw);
+    const int ctx_range = SpecWidthCostMemory::range((int64_t) req.prompt.size());
+    const bool long_ctx_range = (ctx_range >= 2);
+    // Shared cost-aware AdaptiveSpecWidth controller over widths 2..max_vw
+    // using kPrefixSurvival (so rejections pull unreached deeper prefixes down)
+    // and context-aware cost shapes calibrated to MoE + multiq scaling.
     const bool fixed_vw = (vw >= 2 && vw <= max_vw);
     const bool adaptive_vw = use_dspark && !fixed_vw &&
         (std::getenv("LUCE_INKLING2_ADAPTIVE_VW") == nullptr ||
          std::atoi(std::getenv("LUCE_INKLING2_ADAPTIVE_VW")) != 0);
+    std::vector<float> cost_shape((size_t) max_vw + 1, 0.0f);
     if (adaptive_vw) {
-        if (!spec_width_init_ || spec_width_.max_width() != max_vw) {
-            spec_width_ = AdaptiveSpecWidth(max_vw, /*min_width=*/2, /*enabled=*/true);
-            std::vector<float> shape((size_t) max_vw + 1, 0.0f);
-            for (int w = 2; w <= max_vw; ++w) {
-                shape[(size_t) w] = 1.0f + 0.08f * (float) (w - 1);
+        if (long_ctx_range) {
+            // Long context (>= 8K): T=1 ~ 18ms, T=2..8 scales strongly with MoE active experts + multiq
+            static constexpr float kLongShape[9] = {0.f, 18.0f, 23.0f, 27.0f, 31.5f, 37.5f, 44.5f, 52.5f, 61.5f};
+            for (int w = 1; w <= max_vw; ++w) {
+                cost_shape[(size_t) w] = (w <= 8) ? kLongShape[w] : (kLongShape[8] + 9.0f * (float)(w - 8));
             }
-            spec_width_.set_relative_costs(shape, AdaptiveSpecWidth::CostSeed::kShape);
-            spec_width_.set_acceptance_model(AdaptiveSpecWidth::AcceptanceModel::kReachedDepths);
-            spec_width_init_ = true;
+        } else if (is_dual && !weights_.target_has_all_experts) {
+            // Dual-GPU verify when experts aren't all target-resident: T=5..6 MMVQ, T=7..8 gfx1151 MMQ
+            static constexpr float kDualShortShape[9] = {0.f, 11.5f, 15.0f, 17.0f, 19.0f, 22.0f, 23.5f, 27.0f, 30.5f};
+            for (int w = 1; w <= max_vw; ++w) {
+                cost_shape[(size_t) w] = (w <= 8) ? kDualShortShape[w] : (kDualShortShape[8] + 3.5f * (float)(w - 8));
+            }
         } else {
-            spec_width_.carry_acceptance(32.0f);
+            static constexpr float kShortShape[9] = {0.f, 11.8f, 14.2f, 16.2f, 18.2f, 20.2f, 22.2f, 24.2f, 26.2f};
+            for (int w = 1; w <= max_vw; ++w) {
+                cost_shape[(size_t) w] = (w <= 8) ? kShortShape[w] : (kShortShape[8] + 2.0f * (float)(w - 8));
+            }
         }
-        (is_dual ? spec_costs_dual_ : spec_costs_single_).load(spec_width_, (int64_t) req.prompt.size());
+        const bool same_regime = (spec_last_range_ >= 0) && ((spec_last_range_ >= 2) == long_ctx_range);
+        if (!spec_width_init_ || spec_width_.max_width() != max_vw || spec_dual_mode_ != is_dual || !same_regime) {
+            spec_width_ = AdaptiveSpecWidth(max_vw, /*min_width=*/2, /*enabled=*/true);
+            spec_width_.set_acceptance_model(AdaptiveSpecWidth::AcceptanceModel::kPrefixSurvival);
+            spec_width_init_ = true;
+        }
+        spec_width_.set_relative_costs(cost_shape, AdaptiveSpecWidth::CostSeed::kShape);
+        spec_dual_mode_ = is_dual;
+        spec_last_range_ = ctx_range;
+
+        const int mode_init = is_dual ? 1 : 0;
+        if (spec_range_measured_[mode_init][ctx_range]) {
+            (is_dual ? spec_costs_dual_ : spec_costs_single_).load(spec_width_, (int64_t) req.prompt.size());
+        } else {
+            // Do not borrow short-ctx measurements into long-ctx (or vice versa), avoiding 1.25x outlier clamp
+            spec_width_.set_measured_costs({});
+        }
     }
 
     const bool is_greedy = sample_logits_is_argmax(req.sampler);
@@ -579,9 +659,9 @@ GenerateResult Inkling2Backend::run(const GenerateRequest & req, const DaemonIO 
     // ─── Prefill (3-Pass Wavefront Loop-Fused when >= 2 chunks, else chunked) ──
     const auto t_pre0 = std::chrono::steady_clock::now();
     const int rem_pre = (int) req.prompt.size() - pos;
-    // Dynamically use chunk=1024 for >=2048-tok Wavefront Prefill (~3,600 tok/s on R9700!),
-    // or chunk=512 for 1024..2047-tok Wavefront Prefill (~3,000 tok/s).
-    int wf_chunk = (rem_pre >= 2048 && cache_.swa_cap >= 2048) ? std::max(chunk_, 1024) : chunk_;
+    // Wavefront Prefill uses the resolved chunk_ (default 1024 for 3-pass loop, or explicit --chunk).
+    const int swa_slack = cache_.swa_cap - weights_.swa_window;
+    int wf_chunk = std::min(chunk_, swa_slack);
     if (const char * ec = std::getenv("LUCE_INKLING2_WF_CHUNK")) {
         const int v = std::atoi(ec);
         if (v >= 128 && v <= cache_.swa_cap - weights_.swa_window) wf_chunk = v;
@@ -746,15 +826,58 @@ GenerateResult Inkling2Backend::run(const GenerateRequest & req, const DaemonIO 
     int dual_slow_streak = 0;
     double dual_fast_ms = 0.0;
 
+    // Prefix-survival EMA for AR (vw=1) utility floor check (step costs come from spec_width_.measured_costs())
+    std::vector<double> surv_ema((size_t) max_vw, (double) AdaptiveSpecWidth::kSurvivalPrior);
+    int ar_cooldown = 0;
+    int ar_probe_guard = 0;
+
     // ─── Decode Loop: DSpark Block-8 Speculative or Fast AR ─────────────
     while (more) {
         const int rem_gen = req.n_gen - (int) result.tokens.size();
         const int rem_ctx = cache_.max_ctx - pos - 1;
         const int step_max_vw = std::min({max_vw, rem_gen, rem_ctx + 1});
-        const int cur_vw = !use_dspark ? 1
+        const int cur_range = SpecWidthCostMemory::range((int64_t) pos);
+        const int mode_idx = allow_dual_split ? 1 : 0;
+        const double ar_est_ms = ar_measured_[mode_idx][cur_range]
+            ? ar_step_ms_[mode_idx][cur_range]
+            : (cur_range >= 2 ? 18.0 : 11.8);
+
+        int cur_vw = !use_dspark ? 1
             : fixed_vw ? std::min(vw, step_max_vw)
             : adaptive_vw ? spec_width_.next_width_cost_aware({}, step_max_vw)
             : step_max_vw;
+        if (adaptive_vw && cur_vw >= 2) {
+            if (ar_cooldown > 0) {
+                --ar_cooldown;
+                cur_vw = 1;
+                if (ar_cooldown == 0) {
+                    ar_probe_guard = (cur_range >= 2) ? 2 : 4;
+                }
+            } else if (ar_probe_guard > 0) {
+                --ar_probe_guard;
+            } else if (spec_steps >= 8) {
+                const auto & mc = spec_width_.measured_costs();
+                double best_spec_tps = 0.0;
+                double e_commit = 1.0;
+                double s_prev = 1.0;
+                for (int w = 2; w <= step_max_vw; ++w) {
+                    const double s = std::min(s_prev, surv_ema[(size_t) (w - 1)]);
+                    s_prev = s;
+                    e_commit += s;
+                    const float m = ((size_t) w < mc.size()) ? mc[(size_t) w] : std::numeric_limits<float>::quiet_NaN();
+                    const double c_ms = (std::isfinite(m) && m > 0.0f) ? (double) m : (double) cost_shape[(size_t) w];
+                    if (c_ms > 0.0) {
+                        best_spec_tps = std::max(best_spec_tps, e_commit / c_ms);
+                    }
+                }
+                const double ar_tps = 1.0 / ar_est_ms;
+                const double fallback_ratio = (cur_range >= 2) ? 0.98 : 0.90;
+                if (best_spec_tps > 0.0 && best_spec_tps < ar_tps * fallback_ratio) {
+                    cur_vw = 1;
+                    ar_cooldown = (cur_range >= 2) ? 15 : 8;
+                }
+            }
+        }
         const int k_draft = (use_dspark && cur_vw >= 2) ? (cur_vw - 1) : 0;
 
         if (k_draft >= 1) {
@@ -762,9 +885,10 @@ GenerateResult Inkling2Backend::run(const GenerateRequest & req, const DaemonIO 
             const auto tstep0 = std::chrono::steady_clock::now();
             const auto td0 = tstep0;
             std::vector<int32_t> drafts;
+            // 3 persistent draft graph slots {1, 3, 7}: fast vw=2..4 with zero rebuild churn!
+            const int draft_bucket = adaptive_vw ? ((k_draft <= 1) ? 1 : ((k_draft <= 3) ? 3 : (max_vw - 1))) : 0;
             const bool draft_ok = inkling2_dspark_draft(
-                backend_, weights_, cache_, next_tok, pos, k_draft, drafts,
-                adaptive_vw ? (max_vw - 1) : 0);
+                backend_, weights_, cache_, next_tok, pos, k_draft, drafts, draft_bucket);
             const auto td1 = std::chrono::steady_clock::now();
             draft_s_total += std::chrono::duration<double>(td1 - td0).count();
 
@@ -838,6 +962,14 @@ GenerateResult Inkling2Backend::run(const GenerateRequest & req, const DaemonIO 
                     std::chrono::steady_clock::now() - tstep0).count();
                 if (adaptive_vw) {
                     spec_width_.observe(retained, 1 + n_d, (float) step_ms);
+                    for (int d = 1; d < max_vw; ++d) {
+                        if (d <= n_d) {
+                            const double sample = (n_accepted >= d) ? 1.0 : 0.0;
+                            surv_ema[(size_t) d] = 0.80 * surv_ema[(size_t) d] + 0.20 * sample;
+                        } else if (n_accepted < n_d) {
+                            surv_ema[(size_t) d] = 0.80 * surv_ema[(size_t) d];
+                        }
+                    }
                 }
                 if (allow_dual_split && weights_.target_has_all_experts && spec_steps >= 2 && step_ms < 120.0) {
                     if (dual_fast_ms <= 0.0 || step_ms < dual_fast_ms) {
@@ -848,7 +980,10 @@ GenerateResult Inkling2Backend::run(const GenerateRequest & req, const DaemonIO 
                         if (++dual_slow_streak >= 2) {
                             if (adaptive_vw) {
                                 spec_costs_dual_.store(spec_width_, (int64_t) pos);
-                                spec_costs_single_.load(spec_width_, (int64_t) pos);
+                                spec_range_measured_[1][ctx_range] = true;
+                                if (spec_range_measured_[0][ctx_range]) {
+                                    spec_costs_single_.load(spec_width_, (int64_t) pos);
+                                }
                             }
                             allow_dual_split = false;
                         }
@@ -869,6 +1004,7 @@ GenerateResult Inkling2Backend::run(const GenerateRequest & req, const DaemonIO 
         }
 
         // Autoregressive fallback / T=1 decode (zero PCIe hops on R9700!)
+        const auto tar0 = std::chrono::steady_clock::now();
         Inkling2ForwardOut r = inkling2_forward(
             backend_, weights_, cache_, &next_tok, 1, pos,
             /*verify=*/false, /*need_logits=*/!is_greedy, /*capture_taps=*/weights_.dspark.loaded,
@@ -876,6 +1012,15 @@ GenerateResult Inkling2Backend::run(const GenerateRequest & req, const DaemonIO 
         if (!r.ok) {
             result.fail(GenerateErrorCode::DecodeFailed, "inkling2 AR decode failed");
             return result;
+        }
+        const double ar_ms = std::chrono::duration<double, std::milli>(
+            std::chrono::steady_clock::now() - tar0).count();
+        if (ar_ms > 0.0 && ar_ms < 100.0) {
+            const int cr = SpecWidthCostMemory::range((int64_t) pos);
+            ar_step_ms_[mode_idx][cr] = ar_measured_[mode_idx][cr]
+                ? (0.80 * ar_step_ms_[mode_idx][cr] + 0.20 * ar_ms)
+                : ar_ms;
+            ar_measured_[mode_idx][cr] = true;
         }
         pos += 1;
         next_tok = is_greedy ? r.greedy[0] : sample_row_fast(r, 0);
@@ -885,7 +1030,13 @@ GenerateResult Inkling2Backend::run(const GenerateRequest & req, const DaemonIO 
     if (adaptive_vw && spec_steps > 0) {
         (allow_dual_split ? spec_costs_dual_ : spec_costs_single_).store(
             spec_width_, (int64_t) req.prompt.size());
+        spec_range_measured_[allow_dual_split ? 1 : 0][ctx_range] = true;
     }
+
+    // Drain async backend streams (e.g. trailing rollback / dspark commit ops) before
+    // returning to callers that may run cudaStreamPerThread snapshot/reset transfers.
+    if (backend_) ggml_backend_synchronize(backend_);
+    if (expert_backend_ && expert_backend_ != backend_) ggml_backend_synchronize(expert_backend_);
 
     if (cancelled) {
         result.fail(GenerateErrorCode::Cancelled, "cancelled during decode");

@@ -131,6 +131,24 @@ bool build_hybrid_full_layer_step(
     int fa_window = 0,
     int kq_stride_pad = KQ_MASK_PAD);
 
+bool qwen35_supports_maskless_causal(
+    ggml_backend_t backend,
+    const TargetWeights & w,
+    const TargetCache & cache,
+    int fa_window,
+    bool kvf_paged,
+    bool paged_attention,
+    bool ddtree_mode);
+
+QwenGraphOutputs build_qwen35_graph_causal(
+    ggml_context *          ctx,
+    ggml_cgraph *           gf,
+    const TargetWeights &   w,
+    TargetCache &           cache,
+    const QwenGraphInputs & in,
+    ggml_tensor *           causal_kv_start,
+    int                     causal_win_len_padded);
+
 // Full target forward: chain mode (all layers, logits + argmax output).
 //
 // `kvflash_mask`: kvflash pooled mode — keep the set_rows KV write active
@@ -209,7 +227,8 @@ bool build_target_step(
     int top_n = 0,
     bool keep_base_ssm_state = false,
     ggml_tensor * single_replay_slot_ids = nullptr,
-    bool capture_q_all = false);
+    bool capture_q_all = false,
+    bool maskless_causal = false);
 
 // Full target forward: DDTree tree-verify mode.
 bool build_target_step_tree(
