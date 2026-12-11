@@ -5699,6 +5699,9 @@ GenerateResult DeepSeek4Backend::generate_from_state(
         deepseek4_release_prefill_scratch(cache_, moe_hybrid_.get());
         if (!draft_swap_in()) {
             if (cluster_) {
+                // The other ranks have theirs back, so the ranks' prompt
+                // chunks would differ from here on: end the cluster.
+                if (cluster_->comm) cluster_->comm->abort();
                 result.fail(GenerateErrorCode::PrefillFailed, "DSpark drafter swap-in failed");
                 return result;
             }
