@@ -1047,15 +1047,19 @@ private:
     // least `min_gain` tokens. Falls back to strict FIFO otherwise.
     ServerJob * try_dequeue_prefix_aware(
         const std::function<int(const ServerJob *)> & score_fn,
-        int max_scan, uint32_t max_skips, int min_gain);
+        int max_scan, uint32_t max_skips, int min_gain,
+        ServerJob ** prev_out = nullptr);
     // Bounded backfill dequeue: returns the first queued non-image job within
     // `max_scan` whose prompt is at most `max_prompt_tokens` long and that did
     // not come back busy in deferred wait `wait`, or null.
     ServerJob * try_dequeue_shorter_than(size_t max_prompt_tokens, int max_scan,
-                                         uint64_t wait);
-    // Return a job to the front of the queue (used when a backfilled job
-    // turns out busy).
-    void requeue_front(ServerJob * job);
+                                         uint64_t wait,
+                                         ServerJob ** prev_out = nullptr);
+    // Reinsert a dequeued job immediately after `after` (or at the front when
+    // `after` is null), preserving its queue position on a busy retry. When
+    // `undo_skips` is true, reverts the skip increment on the jobs ahead of it.
+    void requeue_after(ServerJob * job, ServerJob * after,
+                       bool undo_skips = false);
     // The head of the queue whatever residency says. Only for the shutdown
     // drain, which answers the job without running it.
     ServerJob * take_queued_job();

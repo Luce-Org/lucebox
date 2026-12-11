@@ -2121,7 +2121,7 @@ std::string HttpServer::resolve_status_html() {
     return {};
 }
 
-// ponytail: ceilings of the HTTP edge. One handler thread per live connection,
+// Ceilings of the HTTP edge. One handler thread per live connection,
 // 256 at most; a /status/events subscriber holds a descriptor but no thread, so
 // it is capped on its own at 32 and does not count against the 256.
 static constexpr int kMaxConnections = 256;
@@ -8034,7 +8034,9 @@ ServerJob * HttpServer::try_dequeue() {
 
 ServerJob * HttpServer::try_dequeue_prefix_aware(
         const std::function<int(const ServerJob *)> & score_fn,
-        int max_scan, uint32_t max_skips, int min_gain) {
+        int max_scan, uint32_t max_skips, int min_gain,
+        ServerJob ** prev_out) {
+    if (prev_out) *prev_out = nullptr;
     std::lock_guard<std::mutex> lk(queue_mu_);
     if (residency_blocks_admission_locked()) return nullptr;
     if (!queue_head_ || !queue_head_->next || !score_fn || max_scan <= 1 ||
@@ -8068,11 +8070,14 @@ ServerJob * HttpServer::try_dequeue_prefix_aware(
     best_prev->next = best->next;
     if (queue_tail_ == best) queue_tail_ = best_prev;
     best->next = nullptr;
+    if (prev_out) *prev_out = best_prev;
     return best;
 }
 
 ServerJob * HttpServer::try_dequeue_shorter_than(
-        size_t max_prompt_tokens, int max_scan, uint64_t wait) {
+        size_t max_prompt_tokens, int max_scan, uint64_t wait,
+        ServerJob ** prev_out) {
+    if (prev_out) *prev_out = nullptr;
     std::lock_guard<std::mutex> lk(queue_mu_);
     if (residency_blocks_admission_locked() || !queue_head_ || max_scan < 1) {
         return nullptr;
@@ -8091,6 +8096,7 @@ ServerJob * HttpServer::try_dequeue_shorter_than(
                 if (!queue_head_) queue_tail_ = nullptr;
             }
             cur->next = nullptr;
+            if (prev_out) *prev_out = prev;
             return cur;
         }
         prev = cur;
@@ -8100,12 +8106,34 @@ ServerJob * HttpServer::try_dequeue_shorter_than(
     return nullptr;
 }
 
-void HttpServer::requeue_front(ServerJob * job) {
+void HttpServer::requeue_after(ServerJob * job, ServerJob * after,
+                               bool undo_skips) {
     if (!job) return;
     std::lock_guard<std::mutex> lk(queue_mu_);
-    job->next = queue_head_;
-    queue_head_ = job;
-    if (!queue_tail_) queue_tail_ = job;
+    ServerJob * found = nullptr;
+    if (after) {
+        for (ServerJob * p = queue_head_; p; p = p->next) {
+            if (p == after) {
+                found = p;
+                break;
+            }
+        }
+    }
+    if (found) {
+        if (undo_skips) {
+            for (ServerJob * p = queue_head_; p; p = p->next) {
+                if (p->queue_skips > 0) --p->queue_skips;
+                if (p == found) break;
+            }
+        }
+        job->next = found->next;
+        found->next = job;
+        if (queue_tail_ == found) queue_tail_ = job;
+    } else {
+        job->next = queue_head_;
+        queue_head_ = job;
+        if (!queue_tail_) queue_tail_ = job;
+    }
     queue_cv_.notify_one();
 }
 

@@ -162,7 +162,6 @@ public:
     // can commit it while the slot remains in prefill phase.
     bool push_prefill_token(int slot, int32_t token);
     void pop_prefill_token(int slot);
-
     // Record a finished prefill and expose the slot to decode.
     // Materialize a copied checkpoint into this request's freshly-reserved
     // physical pages. Valid only before ordinary prefill has advanced. The
@@ -304,11 +303,17 @@ private:
     // a younger sequence may reserve capacity.
     PagedKvStatus protect_decode_headroom();
 
+    struct TopUp {
+        PagedKvSequenceHandle handle;
+        uint32_t token_capacity = 0;
+    };
+
     std::unique_ptr<SlotKv> owned_kv_;   // set by the PagedKvPool & constructor
     SlotKv & kv_;
     int max_ctx_ = 0;
     int max_resident_tokens_ = 0;
     std::vector<SeqSlot> slots_;
+    std::vector<TopUp> topups_;
 };
 
 }  // namespace luce::common

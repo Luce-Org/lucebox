@@ -730,7 +730,6 @@ PrefixCaptureTxn KvCache::plan_post_decode_capture(
         Checkpoint::of_cache_slot(capture.slot()), capture.target_cut());
     return PrefixCaptureTxn(std::move(capture), engine.engine(), ticket);
 }
-
 void KvCache::captured(PrefixCaptureTxn & capture, const PrefixStoreEvent & event,
                        const std::vector<int32_t> & prompt, DiskPrefixCacheMode mode,
                        const std::function<std::string()> & aux,

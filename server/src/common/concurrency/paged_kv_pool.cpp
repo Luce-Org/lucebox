@@ -522,6 +522,9 @@ PagedKvStatus PagedKvPool::extend_block_table(SequenceState & sequence,
     }
 
     sequence.block_table.reserve(required_blocks);
+    // Reserve rollback capacity before mutating block_table so rollback_append()
+    // (invoked from StagedAppends::~StagedAppends) cannot allocate or throw.
+    sequence.retry_blocks.reserve(sequence.retry_blocks.size() + additional_blocks);
     for (uint32_t i = 0; i < additional_blocks; ++i) {
         if (!sequence.retry_blocks.empty()) {
             sequence.block_table.push_back(sequence.retry_blocks.back());

@@ -51,6 +51,7 @@
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <string>
 #include <vector>
 
@@ -95,44 +96,47 @@ struct StepPlanLimits {
 // Select the oldest eligible sequences, then distribute the step's token
 // capacity in engine-owned quanta. Strict FIFO determines cohort membership;
 // a rotating cursor prevents the oldest member from always winning a partial
-// final round.
-inline void plan_prefill_slices_into(
-        const std::vector<PrefillCandidate> & candidates,
+// final round. Sorts `scratch_ordered` in place and populates `out_slices`
+// without allocating once caller-owned vector capacities have warmed up.
+inline void plan_prefill_slices_in_place(
+        std::vector<PrefillCandidate> & scratch_ordered,
         const StepPlanLimits & limits,
-        std::vector<PrefillSlice> & slices,
+        std::vector<PrefillSlice> & out_slices,
         size_t round_robin_start = 0) {
-    slices.clear();
-    if (candidates.empty() || limits.max_prefill_sequences <= 0 ||
+    out_slices.clear();
+    if (scratch_ordered.empty() || limits.max_prefill_sequences <= 0 ||
         limits.max_prefill_tokens_per_sequence <= 0 ||
         limits.max_prefill_tokens_total <= 0 ||
         limits.prefill_allocation_quantum <= 0) {
         return;
     }
 
-    std::vector<PrefillCandidate> sorted(candidates.begin(), candidates.end());
-    std::stable_sort(sorted.begin(), sorted.end(),
+    // (order, slot) is a strict total order on PrefillCandidate{slot, order},
+    // so std::sort produces identical output to std::stable_sort without
+    // requesting a temporary merge buffer.
+    std::sort(scratch_ordered.begin(), scratch_ordered.end(),
         [](const PrefillCandidate & a, const PrefillCandidate & b) {
             if (a.order != b.order) return a.order < b.order;
             return a.slot < b.slot;
         });
 
     const int selected = std::min(
-        (int)sorted.size(), limits.max_prefill_sequences);
+        (int)scratch_ordered.size(), limits.max_prefill_sequences);
     const int64_t selected_capacity =
         (int64_t)selected * limits.max_prefill_tokens_per_sequence;
     int budget = (int)std::min<int64_t>(
         limits.max_prefill_tokens_total, selected_capacity);
-    slices.reserve((size_t)selected);
+    out_slices.reserve((size_t)selected);
     for (int i = 0; i < selected; ++i) {
-        slices.push_back({sorted[(size_t)i].slot, 0});
+        out_slices.push_back({scratch_ordered[(size_t)i].slot, 0});
     }
 
     while (budget > 0) {
         bool granted = false;
-        for (size_t offset = 0; offset < slices.size(); ++offset) {
+        for (size_t offset = 0; offset < out_slices.size(); ++offset) {
             const size_t idx =
-                (round_robin_start + offset) % slices.size();
-            PrefillSlice & slice = slices[idx];
+                (round_robin_start + offset) % out_slices.size();
+            PrefillSlice & slice = out_slices[idx];
             const int room =
                 limits.max_prefill_tokens_per_sequence - slice.max_tokens;
             if (room <= 0) continue;
@@ -147,10 +151,26 @@ inline void plan_prefill_slices_into(
         if (!granted) break;
     }
 
-    slices.erase(
-        std::remove_if(slices.begin(), slices.end(),
+    out_slices.erase(
+        std::remove_if(out_slices.begin(), out_slices.end(),
             [](const PrefillSlice & slice) { return slice.max_tokens <= 0; }),
-        slices.end());
+        out_slices.end());
+}
+
+inline void plan_prefill_slices_into(
+        const std::vector<PrefillCandidate> & candidates,
+        const StepPlanLimits & limits,
+        std::vector<PrefillSlice> & slices,
+        size_t round_robin_start = 0) {
+    if (candidates.empty() || limits.max_prefill_sequences <= 0 ||
+        limits.max_prefill_tokens_per_sequence <= 0 ||
+        limits.max_prefill_tokens_total <= 0 ||
+        limits.prefill_allocation_quantum <= 0) {
+        slices.clear();
+        return;
+    }
+    std::vector<PrefillCandidate> sorted(candidates.begin(), candidates.end());
+    plan_prefill_slices_in_place(sorted, limits, slices, round_robin_start);
 }
 
 inline std::vector<PrefillSlice> plan_prefill_slices(
@@ -372,7 +392,8 @@ public:
     // one explicit advanced/completed/failed result for every selected
     // prefill. Invalid plans return a fatal error without advancing state.
     // Runtime failures are terminal for the live cohort and may follow partial
-    // backend mutation, but expose no consumable payload.
+    // backend mutation (exposing no consumable payload), unless
+    // StepResult::state_clean is set to guarantee no live slot was mutated.
     virtual StepResult step(const StepPlan & plan) = 0;
 
     // Optional decode-growth protection. Reserve the whole next decode step
@@ -390,12 +411,12 @@ public:
     };
     virtual KvOffloadState kv_offload_state(int) const { return {}; }
 
-    // Physical KV pool footprint for offload victim ranking: `total_tokens`
-    // counts all blocks held by the slot (including shared prefix blocks);
-    // `reclaimable_tokens` counts only exclusive blocks immediately returned
-    // to the free list if this slot is suspended or evicted. Negative values
-    // mean the engine does not report per-slot block sharing (fall back to
-    // admission order).
+    // Physical KV pool footprint for victim ranking (offload and orphan
+    // retirement): `total_tokens` counts all blocks held by the slot (including
+    // shared prefix blocks); `reclaimable_tokens` counts only exclusive blocks
+    // immediately returned to the free list if this slot is suspended, evicted,
+    // or retired. Negative values mean the engine does not report per-slot
+    // block sharing (fall back to admission order).
     struct KvOffloadFootprint {
         int64_t total_tokens = -1;
         int64_t reclaimable_tokens = -1;
@@ -463,21 +484,18 @@ inline bool consume_decode_output_tokens(
     return advance(output.token);
 }
 
-// Validate the model-neutral step protocol before the scheduler consumes any
-// output. Malformed row ownership is fatal because re-feeding a token after an
-// omitted output would silently corrupt that sequence.
-inline std::string validate_step_result(
+struct StepValidationScratch {
+    std::vector<uint8_t> flags;
+};
+
+namespace detail {
+
+inline std::string validate_step_result_with_flags(
         const SeqEngine::StepPlan & plan,
         const SeqEngine::StepResult & result,
-        int slot_count) {
-    if (slot_count < 1) return "slot count must be positive";
+        int slot_count,
+        uint8_t * flags) {
     const bool payload_empty = result.decode.empty() && result.prefills.empty();
-    if (!result.error.empty()) {
-        return payload_empty ? std::string{}
-                             : "fatal result exposes partial payload";
-    }
-
-    std::vector<uint8_t> flags((size_t)std::max(slot_count, 0), 0);
     constexpr uint8_t kDecodePlanned  = 1u << 0;
     constexpr uint8_t kSpecAllowed    = 1u << 1;
     constexpr uint8_t kPrefillPlanned = 1u << 2;
@@ -591,6 +609,49 @@ inline std::string validate_step_result(
     if (payload_empty && (!plan.decode.empty() || !plan.prefills.empty()))
         return "valid planned work returned no output";
     return {};
+}
+
+}  // namespace detail
+
+// Validate the model-neutral step protocol before the scheduler consumes any
+// output. Malformed row ownership is fatal because re-feeding a token after an
+// omitted output would silently corrupt that sequence.
+inline std::string validate_step_result(
+        const SeqEngine::StepPlan & plan,
+        const SeqEngine::StepResult & result,
+        int slot_count,
+        StepValidationScratch & scratch) {
+    if (slot_count < 1) return "slot count must be positive";
+    const bool payload_empty = result.decode.empty() && result.prefills.empty();
+    if (!result.error.empty()) {
+        return payload_empty ? std::string{}
+                             : "fatal result exposes partial payload";
+    }
+    scratch.flags.assign((size_t)slot_count, 0);
+    return detail::validate_step_result_with_flags(
+        plan, result, slot_count, scratch.flags.data());
+}
+
+inline std::string validate_step_result(
+        const SeqEngine::StepPlan & plan,
+        const SeqEngine::StepResult & result,
+        int slot_count) {
+    if (slot_count < 1) return "slot count must be positive";
+    const bool payload_empty = result.decode.empty() && result.prefills.empty();
+    if (!result.error.empty()) {
+        return payload_empty ? std::string{}
+                             : "fatal result exposes partial payload";
+    }
+    constexpr int kStackSlots = 128;
+    if (slot_count <= kStackSlots) {
+        uint8_t stack[kStackSlots];
+        std::memset(stack, 0, (size_t)slot_count);
+        return detail::validate_step_result_with_flags(
+            plan, result, slot_count, stack);
+    }
+    std::vector<uint8_t> heap((size_t)slot_count, 0);
+    return detail::validate_step_result_with_flags(
+        plan, result, slot_count, heap.data());
 }
 
 }  // namespace luce::common

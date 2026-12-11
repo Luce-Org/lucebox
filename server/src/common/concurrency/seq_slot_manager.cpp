@@ -9,11 +9,13 @@ namespace luce::common {
 SeqSlotManager::SeqSlotManager(PagedKvPool & pool, int max_ctx)
     : owned_kv_(std::make_unique<PoolSlotKv>(pool)), kv_(*owned_kv_), max_ctx_(max_ctx) {
     slots_.assign(pool.max_sequences(), SeqSlot{});
+    topups_.reserve(slots_.size());
 }
 
 SeqSlotManager::SeqSlotManager(SlotKv & kv, int max_ctx)
     : kv_(kv), max_ctx_(max_ctx) {
     slots_.assign(kv.max_sequences(), SeqSlot{});
+    topups_.reserve(slots_.size());
 }
 
 SeqSlotManager::~SeqSlotManager() {
@@ -48,13 +50,7 @@ bool SeqSlotManager::capacity_fits_pool(uint32_t token_capacity) const {
 }
 
 PagedKvStatus SeqSlotManager::protect_decode_headroom() {
-    struct TopUp {
-        PagedKvSequenceHandle handle;
-        uint32_t token_capacity = 0;
-    };
-
-    std::vector<TopUp> topups;
-    topups.reserve(slots_.size());
+    topups_.clear();
     uint64_t total_additional = 0;
     const uint64_t block_size = kv_.block_size();
     for (const SeqSlot & slot : slots_) {
@@ -72,7 +68,7 @@ PagedKvStatus SeqSlotManager::protect_decode_headroom() {
         const uint32_t additional =
             static_cast<uint32_t>(target_blocks - owned_blocks);
         total_additional += additional;
-        topups.push_back({slot.handle, capacity});
+        topups_.push_back({slot.handle, capacity});
     }
 
     // Preflight the whole cohort before moving a block, so a failed admission
@@ -81,7 +77,7 @@ PagedKvStatus SeqSlotManager::protect_decode_headroom() {
     if (total_additional > kv_.free_block_count()) {
         return PagedKvStatus::BlocksExhausted;
     }
-    for (const TopUp & topup : topups) {
+    for (const TopUp & topup : topups_) {
         const PagedKvStatus status =
             kv_.reserve_capacity(topup.handle, topup.token_capacity);
         if (status != PagedKvStatus::Ok) return status;
@@ -295,7 +291,6 @@ void SeqSlotManager::pop_prefill_token(int slot) {
         --s.prompt_len;
     }
 }
-
 SeqSlotManager::PrefillChunk SeqSlotManager::seed_restored_prefix(
         int slot, int restored_tokens) {
     if (!is_prefilling(slot) || slots_[(size_t)slot].cur_pos != 0 ||
