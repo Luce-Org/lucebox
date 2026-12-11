@@ -70,6 +70,10 @@ public:
 
     bool ok() const;
 
+    // It stalled or lost its peer: it drains the GPU and exits soon, and
+    // until then submits do nothing.
+    bool failed() const;
+
     // Enqueue a sum-reduction of `n` floats at `data` on `stream`. `data` must
     // be device-visible and is updated in place. Returns false when the
     // payload is larger than the fabric was built for, so the caller can fall

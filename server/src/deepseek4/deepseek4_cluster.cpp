@@ -8,6 +8,7 @@
 #include "deepseek4_internal.h"
 
 #include "common/moe_hybrid_routing_stats.h"
+#include "common/platform_env.h"
 
 #include "ggml-alloc.h"
 #include "ggml-cuda.h"
@@ -65,6 +66,10 @@ const char * placement_source_label(cluster::PlacementSource s) {
     return cluster::placement_source_name(s);
 }
 
+// Partials at least this large are prefill-sized and may take the compressed
+// RCCL paths below; decode-sized partials stay far below it.
+constexpr size_t kPrefillPartialMinElems = 262144;
+
 // Enqueue the collective for n floats at dev_ptr on the backend stream.
 // force_wait: block the host until the reduction completed (host-resident
 // consumers need this); otherwise stay stream-ordered unless rt.trace.
@@ -104,8 +109,14 @@ bool allreduce_device(Ds4ClusterRuntime & rt,
     // generated token. bf16 stays available as an explicit
     // --cluster-allreduce-dtype bf16. `auto` can use the bf16 threshold once
     // a bf16 prefill is token-identical to f32 on the qualification prompts.
-    const bool use_bf16 = dtype == cluster::AllreduceDType::BF16;
-    if (dtype == cluster::AllreduceDType::Auto && bytes_f32 > cluster::kAutoBf16ThresholdBytes) {
+    // A dense-owner split's prompt sums take LUCE_CLUSTER_PREFILL_BF16, which
+    // cluster mode turns on, as a matched pair's in-graph sums do.
+    static const bool prefill_bf16 = env_flag_enabled("LUCE_CLUSTER_PREFILL_BF16");
+    const bool use_bf16 = dtype == cluster::AllreduceDType::BF16 ||
+        (dtype == cluster::AllreduceDType::Auto && prefill_bf16 &&
+         n >= kPrefillPartialMinElems && ds4_cluster_dense_mode(rt));
+    if (!use_bf16 && dtype == cluster::AllreduceDType::Auto &&
+        bytes_f32 > cluster::kAutoBf16ThresholdBytes) {
         static bool logged_auto_f32 = false;
         if (!logged_auto_f32) {
             logged_auto_f32 = true;
@@ -148,6 +159,58 @@ bool allreduce_device(Ds4ClusterRuntime & rt,
                          rt.rank(), layer, n, use_bf16 ? "bf16" : "f32",
                          (unsigned long long) wait_us);
         }
+    }
+    return true;
+}
+
+// The most floats a dense-owner layer's FFN input and routes may hold to go in
+// one broadcast from host memory: a fast-reduce row (its default size).
+constexpr size_t kFfnInputWholeMaxElems = 81920;
+
+// Dense-owner split (--cluster-dense-rank): an exchange outside any graph
+// takes Lucebox's fast reduce when it is up and the payload fits its rows,
+// as its in-graph collectives do (broadcast_in_graph, the all-reduce
+// callback), and RCCL otherwise. Exact rows (f32 on the wire): a broadcast
+// arrives bit for bit, a sum is the f32 sum of the two partials. Fast reduce
+// is agreed all-or-none at start-up, together with its row and ring sizes,
+// and n is the same on every rank, so every rank takes the
+// same transport. root < 0: sum. *done says whether fast reduce carried it.
+bool dense_fast_exchange(Ds4ClusterRuntime & rt,
+                         ggml_backend_t backend,
+                         void * dev_ptr,
+                         size_t n,
+                         int root,
+                         bool * done,
+                         DeepSeek4StepTelemetry * telemetry,
+                         std::string * err) {
+    *done = false;
+    if (!rt.cfg || !rt.comm || !ds4_cluster_dense_mode(rt) || !rt.fast || !rt.fast->ok()) return true;
+    // An explicit --cluster-allreduce-dtype bf16 keeps its RCCL collective.
+    if (root < 0 && rt.cfg->allreduce_dtype == cluster::AllreduceDType::BF16) return true;
+    // Larger than its rows (the agreed size): RCCL on every rank.
+    if (n == 0 || n > (size_t) rt.fast_max_elems) return true;
+    cluster::DeviceStream stream = ggml_backend_cuda_get_stream(backend);
+    const bool sent = root >= 0
+        ? rt.fast->submit_from_root((float *) dev_ptr, n, stream, root, /*exact=*/true)
+        : rt.fast->submit((float *) dev_ptr, n, stream, /*exact=*/true);
+    if (!sent) {
+        // A payload that fits was refused after the fast reduce may have
+        // taken its sequence number: the peer cannot follow on RCCL.
+        if (err) *err = "cluster fast reduce could not enqueue " + std::to_string(n) + " floats";
+        return false;
+    }
+    *done = true;
+    rt.telemetry.allreduce_calls += 1;
+    rt.telemetry.allreduce_bytes += (uint64_t) n * sizeof(float);
+    if (telemetry && root < 0) telemetry->cluster_allreduce_bytes += (uint64_t) n * sizeof(float);
+    if (!rt.comm->wait_stream(stream, rt.cfg->timeout_ms, err)) {
+        if (err && err->empty()) *err = "cluster fast reduce wait timed out";
+        return false;
+    }
+    if (rt.fast->failed()) {
+        // It released the stream without the peer's row: no sum came back.
+        if (err) *err = "cluster fast reduce stalled";
+        return false;
     }
     return true;
 }
@@ -303,7 +366,20 @@ bool ds4_cluster_build_placement(const cluster::ClusterConfig & cfg,
     // and has to be added to the routed partial BEFORE the all-reduce.
     rt.shexp_ff_begin = 0;
     rt.shexp_ff_count = 0;
-    if (cfg.shared_expert == cluster::SharedExpertMode::Shard && cfg.size > 1) {
+    if (ds4_cluster_dense_mode(rt)) {
+        // Heterogeneous split: the dense owner's hot owner carries the whole
+        // shared expert in its routed partial (eval_ds4_layer_range_hybrid_ffn);
+        // nothing is sliced, so the counts stay 0.
+        if (ds4_cluster_is_dense_owner(rt)) {
+            std::fprintf(stderr,
+                         "[deepseek4-cluster] dense rank %d/%d holds the whole shared expert "
+                         "(%d units)\n", cfg.rank, cfg.size, w.n_ff_exp);
+        } else {
+            std::fprintf(stderr,
+                         "[deepseek4-cluster] expert-only rank %d/%d holds no shared expert\n",
+                         cfg.rank, cfg.size);
+        }
+    } else if (cfg.shared_expert == cluster::SharedExpertMode::Shard && cfg.size > 1) {
         if (w.n_ff_exp > 0 && w.n_ff_exp % cfg.size == 0) {
             rt.shexp_ff_count = w.n_ff_exp / cfg.size;
             rt.shexp_ff_begin = cfg.rank * rt.shexp_ff_count;
@@ -333,7 +409,19 @@ bool ds4_cluster_build_placement(const cluster::ClusterConfig & cfg,
     // attention replicated instead of splitting it unevenly.
     rt.attn_head_begin = 0;
     rt.attn_head_count = 0;
-    if (ds4_cluster_attention_parallel_enabled() && cfg.size > 1 &&
+    if (ds4_cluster_dense_mode(rt)) {
+        // Heterogeneous split: the dense owner computes every attention head;
+        // no head range is used, so the counts stay 0.
+        if (ds4_cluster_is_dense_owner(rt)) {
+            std::fprintf(stderr,
+                         "[deepseek4-cluster] dense rank %d/%d holds all %d attention heads "
+                         "(%d output groups)\n", cfg.rank, cfg.size, w.n_head, w.n_out_group);
+        } else {
+            std::fprintf(stderr,
+                         "[deepseek4-cluster] expert-only rank %d/%d holds no attention\n",
+                         cfg.rank, cfg.size);
+        }
+    } else if (ds4_cluster_attention_parallel_enabled() && cfg.size > 1 &&
         w.n_out_group > 0 && w.n_head > 0 &&
         w.n_out_group % cfg.size == 0 && w.n_head % cfg.size == 0) {
         rt.attn_head_count = w.n_head / cfg.size;
@@ -479,8 +567,46 @@ bool ds4_cluster_attention_parallel_enabled() {
     return enabled;
 }
 
+bool ds4_cluster_dense_mode(const Ds4ClusterRuntime & rt) {
+    return rt.cfg && rt.cfg->size > 1 && rt.cfg->dense_rank >= 0;
+}
+
+bool ds4_cluster_is_dense_owner(const Ds4ClusterRuntime & rt) {
+    return ds4_cluster_dense_mode(rt) && rt.rank() == rt.cfg->dense_rank;
+}
+
+bool ds4_cluster_is_expert_only_rank(const Ds4ClusterRuntime & rt) {
+    return ds4_cluster_dense_mode(rt) && !ds4_cluster_is_dense_owner(rt);
+}
+
+bool ds4_cluster_split_drafter(const Ds4ClusterRuntime * rt) {
+    return env_flag_enabled("LUCE_CLUSTER_DRAFT_SPLIT") && rt && rt->cfg &&
+           rt->cfg->size == 2 && !ds4_cluster_dense_mode(*rt);
+}
+
+bool ds4_cluster_worker_skips_draft(const Ds4ClusterRuntime * rt) {
+    return (rt && ds4_cluster_is_expert_only_rank(*rt)) ||
+           env_flag_enabled("LUCE_CLUSTER_WORKER_SKIP_DRAFT");
+}
+
+bool ds4_cluster_split_draft_vocab(const Ds4ClusterRuntime * rt) {
+    return env_flag_enabled("LUCE_CLUSTER_DRAFT_VOCAB_SPLIT") &&
+           !(rt && ds4_cluster_dense_mode(*rt));
+}
+
 bool ds4_cluster_fused_graph_available(const Ds4ClusterRuntime * rt) {
     if (!rt || !rt->comm || rt->comm->size() <= 1) return false;
+    if (ds4_cluster_dense_mode(*rt)) {
+        static bool warned = false;
+        if (!warned) {
+            warned = true;
+            std::fprintf(stderr,
+                         "[deepseek4-cluster] heterogeneous dense-owner split: using the "
+                         "per-layer path (the fused whole-model graph assumes dense work "
+                         "on every rank)\n");
+        }
+        return false;
+    }
     if (!ds4_cluster_ingraph_allreduce_enabled()) return false;
     for (int32_t owner : rt->placement.owner) {
         if (owner == cluster::kReplicated) {
@@ -530,10 +656,6 @@ void ds4_cluster_mask_routes(const Ds4ClusterRuntime & rt,
 }
 
 // ─── All-reduce ─────────────────────────────────────────────────────────
-
-// Partials at least this large are prefill-sized and may take the compressed
-// RCCL paths below; decode-sized partials stay far below it.
-constexpr size_t kPrefillPartialMinElems = 262144;
 
 // Invoked by GGML_MOE_FUSED_CLUSTER_ALLREDUCE while the graph runs.
 // It enqueues the collective on the stream ggml handed us, which is the same
@@ -676,7 +798,8 @@ bool ds4_cluster_allreduce_layer_host(Ds4ClusterRuntime & rt,
                                       int n_tokens,
                                       int layer,
                                       DeepSeek4StepTelemetry * telemetry,
-                                      std::string * err) {
+                                      std::string * err,
+                                      bool read_back) {
     if (!rt.comm || rt.comm->size() <= 1) return true;
     if (!partial_host || n_embd <= 0 || n_tokens <= 0) {
         set_err(err, "cluster all-reduce: invalid host partial");
@@ -689,11 +812,16 @@ bool ds4_cluster_allreduce_layer_host(Ds4ClusterRuntime & rt,
     // (ggml-cuda copies on cudaStreamPerThread and synchronizes it), so the
     // collective enqueued next on the backend stream reads final data.
     ggml_backend_tensor_set(rt.scratch_f32, partial_host, 0, n * sizeof(float));
-    if (!allreduce_device(rt, backend, rt.scratch_f32->data, n, layer,
-                          /*force_wait=*/true, telemetry, err)) {
+    bool fast_done = false;
+    if (!dense_fast_exchange(rt, backend, rt.scratch_f32->data, n, /*root=*/-1, &fast_done,
+                             telemetry, err)) {
         return false;
     }
-    ggml_backend_tensor_get(rt.scratch_f32, partial_host, 0, n * sizeof(float));
+    if (!fast_done && !allreduce_device(rt, backend, rt.scratch_f32->data, n, layer,
+                                        /*force_wait=*/true, telemetry, err)) {
+        return false;
+    }
+    if (read_back) ggml_backend_tensor_get(rt.scratch_f32, partial_host, 0, n * sizeof(float));
     if (telemetry) telemetry->cluster_allreduce_us += us_since(t0);
     return true;
 }
@@ -774,12 +902,91 @@ bool ds4_cluster_broadcast_host(Ds4ClusterRuntime & rt,
     if (!rt.ensure_scratch(backend, n, err)) return false;
     cluster::DeviceStream stream = ggml_backend_cuda_get_stream(backend);
     ggml_backend_tensor_set(rt.scratch_f32, data, 0, n * sizeof(float));
-    if (!rt.comm->broadcast_bytes(rt.scratch_f32->data, n * sizeof(float), 0, stream, err)) {
+    bool fast_done = false;
+    if (!dense_fast_exchange(rt, backend, rt.scratch_f32->data, n, /*root=*/0, &fast_done,
+                             nullptr, err)) {
         return false;
     }
-    if (!rt.comm->wait_stream(stream, rt.cfg ? rt.cfg->timeout_ms : 30000u, err)) return false;
+    if (!fast_done) {
+        if (!rt.comm->broadcast_bytes(rt.scratch_f32->data, n * sizeof(float), 0, stream, err)) {
+            return false;
+        }
+        if (!rt.comm->wait_stream(stream, rt.cfg ? rt.cfg->timeout_ms : 30000u, err)) return false;
+    }
     ggml_backend_tensor_get(rt.scratch_f32, data, 0, n * sizeof(float));
     return true;
+}
+
+bool ds4_cluster_broadcast_ffn_input(Ds4ClusterRuntime & rt,
+                                     ggml_backend_t backend,
+                                     std::vector<float> & normed_host,
+                                     const ggml_tensor * normed_dev,
+                                     size_t n_normed,
+                                     std::vector<int32_t> & selected,
+                                     std::vector<float> & weights,
+                                     std::string * err) {
+    const bool owner = rt.rank() == 0;
+    const size_t n_routes = selected.size();
+    if (n_normed == 0 || n_routes == 0 || weights.size() != n_routes ||
+        (owner && normed_host.size() != n_normed && !normed_dev)) {
+        set_err(err, "cluster FFN input: invalid buffers");
+        return false;
+    }
+    // Both ranks choose by size alone.
+    const bool whole = n_normed + 2 * n_routes <= kFfnInputWholeMaxElems;
+    const size_t at = whole ? n_normed : 0;
+    std::vector<float> rows(at + 2 * n_routes, 0.0f);
+    if (owner) {
+        if (whole && normed_host.size() == n_normed) {
+            std::copy(normed_host.begin(), normed_host.end(), rows.begin());
+        } else if (whole) {
+            ggml_backend_tensor_get(normed_dev, rows.data(), 0, n_normed * sizeof(float));
+        }
+        for (size_t i = 0; i < n_routes; ++i) {
+            rows[at + i] = (float) selected[i];   // exact below 2^24
+            rows[at + n_routes + i] = weights[i];
+        }
+    }
+    if (!ds4_cluster_broadcast_host(rt, backend, rows.data(), rows.size(), err)) return false;
+    if (!owner) {
+        for (size_t i = 0; i < n_routes; ++i) {
+            selected[i] = (int32_t) rows[at + i];
+            weights[i] = rows[at + n_routes + i];
+        }
+    }
+    if (whole) {
+        if (!owner) normed_host.assign(rows.begin(), rows.begin() + (ptrdiff_t) n_normed);
+        return true;
+    }
+    if (!rt.comm || rt.comm->size() <= 1) return true;
+    void * dev = nullptr;
+    if (owner && normed_dev) {
+        dev = normed_dev->data;
+    } else {
+        if (!rt.ensure_scratch(backend, n_normed, err)) return false;
+        dev = rt.scratch_f32->data;
+        if (owner) ggml_backend_tensor_set(rt.scratch_f32, normed_host.data(), 0, n_normed * sizeof(float));
+    }
+    cluster::DeviceStream stream = ggml_backend_cuda_get_stream(backend);
+    if (!rt.comm->broadcast_bytes(dev, n_normed * sizeof(float), 0, stream, err)) return false;
+    return rt.comm->wait_stream(stream, rt.cfg ? rt.cfg->timeout_ms : 30000u, err);
+}
+
+bool ds4_cluster_copy_scratch(const Ds4ClusterRuntime & rt, ggml_tensor * dst) {
+    if (!rt.scratch_f32 || !dst || dst->type != GGML_TYPE_F32 || !ggml_is_contiguous(dst) ||
+        ggml_nbytes(dst) > ggml_nbytes(rt.scratch_f32)) {
+        return false;
+    }
+    ggml_init_params params{};
+    params.mem_size = 2 * ggml_tensor_overhead();
+    params.no_alloc = true;
+    ggml_context * ctx = ggml_init(params);
+    ggml_tensor * view = ctx ? ggml_view_4d(ctx, rt.scratch_f32, dst->ne[0], dst->ne[1], dst->ne[2], dst->ne[3],
+                                            dst->nb[1], dst->nb[2], dst->nb[3], 0) : nullptr;
+    const bool ok = view && ggml_backend_view_init(view) == GGML_STATUS_SUCCESS;
+    if (ok) ggml_backend_tensor_copy(view, dst);
+    if (ctx) ggml_free(ctx);
+    return ok;
 }
 
 bool ds4_cluster_allgather_i32(Ds4ClusterRuntime & rt,

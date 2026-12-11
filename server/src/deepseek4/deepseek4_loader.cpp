@@ -381,6 +381,22 @@ static bool is_expert_tensor(const char * name) {
            std::strstr(name, "ffn_down_exps") != nullptr;
 }
 
+// Attention-side weights (MLA projections, sinks, compressor and indexer).
+// The HC projections are hc_attn_* and deliberately do not match ".attn_".
+static bool is_attention_tensor(const char * name) {
+    return std::strstr(name, ".attn_") != nullptr ||
+           std::strstr(name, ".indexer.") != nullptr ||
+           std::strstr(name, ".indexer_") != nullptr;
+}
+
+// The single shared expert per layer (ffn_gate_inp_shexp is not a DeepSeek4
+// tensor; that router lives on the routed path).
+static bool is_shared_expert_tensor(const char * name) {
+    return std::strstr(name, "ffn_gate_shexp") != nullptr ||
+           std::strstr(name, "ffn_up_shexp") != nullptr ||
+           std::strstr(name, "ffn_down_shexp") != nullptr;
+}
+
 // Layer index of an image router bias, or -1. Two spellings exist: the source
 // checkpoint's "layers.N.ffn.gate.bias_vl" (kept by our converter) and
 // llama.cpp's "blk.N.exp_probs_b_vl.bias" (published GGUFs). Leading zeros and
@@ -436,6 +452,8 @@ static bool should_keep_ds4_tensor(const char * name,
     }
 
     if (!parse_block_tensor_name(name, layer_id)) return false;
+    if (plan.skip_dense_attention && is_attention_tensor(name)) return false;
+    if (plan.skip_shared_expert && is_shared_expert_tensor(name)) return false;
     return layer_id >= plan.layer_begin && layer_id < plan.layer_end;
 }
 

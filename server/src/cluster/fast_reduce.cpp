@@ -295,6 +295,8 @@ FastReduce::~FastReduce() { shutdown(); }
 
 bool FastReduce::ok() const { return p_ && p_->up; }
 
+bool FastReduce::failed() const { return p_ && p_->failed.load(); }
+
 bool FastReduce::init(const Config & cfg, std::string * err) {
     auto & s = *p_;
     s.cfg = cfg;
@@ -830,6 +832,7 @@ bool FastReduce::init(const Config &, std::string * err) {
 
 void FastReduce::shutdown() {}
 bool FastReduce::ok() const { return false; }
+bool FastReduce::failed() const { return false; }
 bool FastReduce::submit(float *, size_t, void *, bool) { return false; }
 bool FastReduce::submit_from_root(float *, size_t, void *, int, bool) { return false; }
 bool FastReduce::hyb_available() const { return false; }

@@ -306,6 +306,10 @@ struct TargetLoadPlan {
     int  slice_ranks = 1;
     bool slice_attention = false;
     bool slice_shared_expert = false;
+    // The expert-only rank of a dense-owner cluster (--cluster-dense-rank)
+    // loads no attention or shared-expert weights.
+    bool skip_dense_attention = false;
+    bool skip_shared_expert = false;
 };
 
 // Load a Q4_K_M target model from a GGUF file on disk.

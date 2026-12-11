@@ -2308,7 +2308,13 @@ static bool eval_moe_hybrid_ffn_batched_core(
         // uninitialized cache-ring spare slots (hot_active..n_hot_stack), whose
         // garbage Q4_K scale bits could dequantize to NaN (x weight 0 = NaN).
         const int n_hot_init = std::max(1, storage.hot_active);
-        for (int i = 0; i < total_slots; ++i) { hot_sel[i] = i % n_hot_init; cold_sel[i] = i % n_cold_stack; }
+        // Up to four tokens stay on the MMVQ and mix kernels, which write an
+        // exact zero for a -1 route.
+        const bool skip_unowned = storage.skip_unowned_routes && n_tokens <= 4;
+        for (int i = 0; i < total_slots; ++i) {
+            hot_sel[i] = skip_unowned ? -1 : i % n_hot_init;
+            cold_sel[i] = skip_unowned ? -1 : i % n_cold_stack;
+        }
         bool fp_has_cold = false;
         for (int i = 0; i < total_slots; ++i) {
             const int32_t gid = selected_ids[i];
