@@ -1069,6 +1069,8 @@ private:
 
     AdmissionDisposition admit_job(ServerJob * job) {
         const ParsedRequest & req = job->req;
+        const auto include_usage = req.stream
+            ? openai_stream_include_usage(req.raw_body) : std::nullopt;
         const auto started_at = job->arrived_at;
         // Everything before this attempt is queue_ms: the HTTP queue, Deferred retries,
         // a shared-prefix wait and PFlash compression. This attempt, if admitted,
@@ -1106,6 +1108,7 @@ private:
                 /*effective_prompt_tokens=*/(int)req.prompt_tokens.size(),
             };
             if (req.stream) {
+                emitter.set_openai_stream_usage(include_usage);
                 ClientSendBuffer buf;
                 buf.append(server_.format_sse_headers());
                 for (const auto & c : emitter.emit_start()) buf.append(c);
@@ -1264,6 +1267,7 @@ private:
         const auto admit_now = std::chrono::steady_clock::now();
         init_send_buffer.mark_progress(admit_now);
         if (req.stream) {
+            emitter->set_openai_stream_usage(include_usage);
             init_send_buffer.append(server_.format_sse_headers());
             for (const auto & c : emitter->emit_start()) {
                 init_send_buffer.append(c);

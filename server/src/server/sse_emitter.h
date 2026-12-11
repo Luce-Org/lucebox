@@ -13,6 +13,7 @@
 
 #include <cstdint>
 #include <functional>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -80,6 +81,9 @@ nlohmann::json responses_output_items(const std::string & message_id,
 // any other turn is "completed".
 void set_responses_status(nlohmann::json & response, bool hit_output_cap);
 
+// A boolean stream_options.include_usage set by an OpenAI Chat client.
+std::optional<bool> openai_stream_include_usage(const json & request);
+
 // Manages SSE streaming for a single request.
 class ChatCodec;
 
@@ -94,6 +98,10 @@ public:
                const std::vector<std::string> & stop_sequences = {},
                bool started_in_thinking = false,
                bool tool_calls_allowed = true);
+
+    void set_openai_stream_usage(std::optional<bool> include_usage) {
+        openai_include_usage_ = include_usage;
+    }
 
     // Emit the initial SSE events (role delta, message_start, etc.)
     // Returns the formatted SSE strings to send.
@@ -246,6 +254,7 @@ private:
     std::string  model_name_;
     int          prompt_tokens_;
     json         tools_;
+    std::optional<bool> openai_include_usage_;
     // False under tool_choice "none": tool syntax is still detected and
     // parsed against tools_, and the calls are dropped at finish.
     bool         tool_calls_allowed_;

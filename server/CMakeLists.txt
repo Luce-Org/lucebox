@@ -1573,6 +1573,12 @@ if(LUCE_TESTS)
         target_link_libraries(test_fattn_mma256 PRIVATE ggml-cpu)
         list(APPEND _raw_unit_test_targets test_fattn_mma256)
 
+        if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/test/unit/test_fattn_rdna_maskless_causal.cpp")
+            luce_add_ggml_gpu_executable(test_fattn_rdna_maskless_causal test/unit/test_fattn_rdna_maskless_causal.cpp)
+            target_compile_definitions(test_fattn_rdna_maskless_causal PRIVATE GGML_USE_HIP)
+            list(APPEND _raw_unit_test_targets test_fattn_rdna_maskless_causal)
+        endif()
+
         # Sparse-mask flash attention (ggml_flash_attn_ext_set_sparse_mask): skipping the KV tiles every query masks
         # out is bit-identical over the DFlash drafter's ring layouts.
         luce_add_ggml_gpu_executable(test_fattn_sparse_mask_gpu test/unit/test_fattn_sparse_mask_gpu.cpp)
@@ -1781,6 +1787,17 @@ if(LUCE_TESTS)
         target_link_libraries(test_qn_split_fusions PRIVATE
             ggml ${LUCE_GGML_BACKEND_TARGET} ggml-base)
         # Registered through the CppUnit list below.
+    endif()
+    if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/test/unit/test_hc_boundary.cpp")
+        # GGML_OP_HC_BOUNDARY (qwen4exp K1/K2) CPU + CUDA/HIP gate: F64 accuracy,
+        # T=1..8 width invariance, and S2 pre-quantized Q8_1 MMVQ parity.
+        add_executable(test_hc_boundary test/unit/test_hc_boundary.cpp)
+        target_include_directories(test_hc_boundary PRIVATE
+            ${CMAKE_CURRENT_SOURCE_DIR}/deps/llama.cpp/ggml/include
+            ${CMAKE_CURRENT_SOURCE_DIR}/deps/llama.cpp/ggml/src)
+        target_link_libraries(test_hc_boundary PRIVATE
+            ggml ${LUCE_GGML_BACKEND_TARGET} ggml-base ggml-cpu)
+        list(APPEND _raw_unit_test_targets test_hc_boundary)
     endif()
     if(LUCE_GPU_BACKEND STREQUAL "hip" AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/test/unit/test_ds4_moe_combine_cuda.cpp")
         add_executable(test_ds4_moe_combine_cuda test/unit/test_ds4_moe_combine_cuda.cpp)
@@ -2745,6 +2762,15 @@ if(LUCE_TESTS)
                 LABELS gpu SKIP_RETURN_CODE 77
                 FIXTURES_REQUIRED gdn_single_commit_gpu_digest)
         endforeach()
+        foreach(_gdn_parts kr ksr)
+            add_test(NAME gdn_single_commit_gpu_${_gdn_parts}_nographs
+                COMMAND test_gdn_single_commit_gpu --parts ${_gdn_parts}
+                        --digest-expect ${_gdn_commit_digest})
+            set_tests_properties(gdn_single_commit_gpu_${_gdn_parts}_nographs PROPERTIES
+                LABELS gpu SKIP_RETURN_CODE 77
+                ENVIRONMENT "GGML_CUDA_DISABLE_GRAPHS=1"
+                FIXTURES_REQUIRED gdn_single_commit_gpu_digest)
+        endforeach()
         unset(_gdn_parts)
         unset(_gdn_commit_digest)
     endif()
@@ -2786,6 +2812,7 @@ if(LUCE_TESTS)
             test/unit/test_tool_call_tags.cpp
             test/unit/test_gbnf.cpp
             test/unit/test_ds4_spec_sampling.cpp
+            test/unit/test_inkling2_top_cands.cpp
             test/unit/test_penalty_history.cpp
             test/unit/test_chain_sampled_verify.cpp
             test/unit/test_ds4_env.cpp
@@ -3393,6 +3420,16 @@ if(LUCE_TESTS)
         list(APPEND _luce_cpu_test_targets test_batched_gdn)
         if(TARGET check)
             add_dependencies(check test_batched_gdn)
+        endif()
+    endif()
+    if((LUCE_GPU_BACKEND STREQUAL "cuda" OR
+        LUCE_GPU_BACKEND STREQUAL "hip")
+       AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/test/unit/test_ssm_conv_step_tiled.cpp")
+        luce_add_ggml_gpu_executable(
+            test_ssm_conv_step_tiled test/unit/test_ssm_conv_step_tiled.cpp)
+        add_test(NAME ssm_conv_step_tiled COMMAND test_ssm_conv_step_tiled)
+        if(TARGET check)
+            add_dependencies(check test_ssm_conv_step_tiled)
         endif()
     endif()
     if((LUCE_GPU_BACKEND STREQUAL "cuda" OR

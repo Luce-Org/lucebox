@@ -636,6 +636,7 @@ extern "C" {
         GGML_OP_QSA_DECODE_IDS, // Sort selected blocks and expand visible QSA cells
 
         GGML_OP_INKLING2_OP, // Fused Inkling2-Loop & DSpark ops (subop in op_params[0])
+        GGML_OP_HC_BOUNDARY, // Fused hyper-connection boundary (combine + norm + down/up/mix + inject), T <= 8
 
         GGML_OP_COUNT,
     };
@@ -3191,6 +3192,35 @@ extern "C" {
             struct ggml_tensor  * shared_logit,
             struct ggml_tensor  * gamma,
             float                 s1, float b1, float s2, float b2, float eps);
+
+    // Fused hyper-connection boundary (qwen4exp decode/verify, T <= GGML_HC_BOUNDARY_MAX_T rows), two launches on CUDA/HIP:
+    //   R'  = residual + 2*sigmoid(inject_prev/hc)*block_out        (inject_prev == NULL: R' = residual)
+    //   xn  = rms_norm(R') * gamma (per stream), lo = silu((w_down xn)/hc), gate = sigmoid(w_up lo)
+    //   mixed = sum_s(xn_s * gate_s)/hc, inject = w_inject xn       (w_inject == NULL: no inject output)
+    // F32 activations throughout (no Q8 rounding of xn/lo); split-K over the stream dimension. Result is a packed
+    // byte tensor; read the parts through the ggml_hc_boundary_* views below. mixed_q8 is the Q8_1 image of mixed
+    // (quantize_row_q8_1 arithmetic) for consumers that accept a prequantized src1.
+    // residual [n_embd, hc, T], block_out [n_embd, T], inject_prev [hc, T], gamma [n_embd*hc],
+    // w_down Q8_0 [n_embd*hc, lr], w_up Q8_0 [lr, n_embd*hc], w_inject F32 [n_embd*hc, hc].
+    // Shape/null contract: n_embd % 32 == 0, D = n_embd*hc with D % 64 == 0, lr % 32 == 0, lr <= 1024;
+    // inject_prev and block_out must both be NULL or both be non-NULL.
+#define GGML_HC_BOUNDARY_MAX_T 8
+    GGML_API struct ggml_tensor * ggml_hc_boundary(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * inject_prev,
+            struct ggml_tensor  * residual,
+            struct ggml_tensor  * block_out,
+            struct ggml_tensor  * gamma,
+            struct ggml_tensor  * w_down,
+            struct ggml_tensor  * w_up,
+            struct ggml_tensor  * w_inject,
+            float                 eps);
+    GGML_API struct ggml_tensor * ggml_hc_boundary_res     (struct ggml_context * ctx, struct ggml_tensor * p); // F32 [n_embd, hc, T]
+    GGML_API struct ggml_tensor * ggml_hc_boundary_mixed   (struct ggml_context * ctx, struct ggml_tensor * p); // F32 [n_embd, T]
+    GGML_API struct ggml_tensor * ggml_hc_boundary_inject  (struct ggml_context * ctx, struct ggml_tensor * p); // F32 [hc, T] (NULL without w_inject)
+    GGML_API struct ggml_tensor * ggml_hc_boundary_mixed_q8(struct ggml_context * ctx, struct ggml_tensor * p); // Q8_1 [n_embd, T]
+    // byte offsets of the parts inside the packed result (part 0 res, 1 mixed, 2 inject, 3 mixed_q8), for backends
+    GGML_API size_t ggml_hc_boundary_part_offset(const struct ggml_tensor * p, int part);
 
     // rms_norm(x) * gamma * sigmoid(z) per row of x->ne[0], written as F16 [x->ne[0]*x->ne[1], x->ne[2]].
     // x is [ncols, heads, tokens]; gamma has ncols or ncols*heads elements; z is [ncols*heads, tokens].
