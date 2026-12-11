@@ -228,6 +228,8 @@ bool build_target_step(
     bool keep_base_ssm_state = false,
     ggml_tensor * single_replay_slot_ids = nullptr,
     bool capture_q_all = false,
+    int capture_q_all_start = -1,
+    int capture_q_all_count = 0,
     bool maskless_causal = false);
 
 // Full target forward: DDTree tree-verify mode.

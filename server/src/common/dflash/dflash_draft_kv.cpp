@@ -275,7 +275,8 @@ bool draft_kv_begin_step(DraftKvState & st,
                          int width,
                          int append_cap,
                          bool defer_sync,
-                         PinnedStage * stage) {
+                         PinnedStage * stage,
+                         int min_valid_pos) {
     if (!st.mem_buf || st.built_for != static_cast<const void *>(&dw) ||
         committed <= 0 || width < 0 || width > st.q_len) return false;
     // Single-lane mode pre-builds st.gf at st.q_len; reject narrower widths
@@ -289,7 +290,7 @@ bool draft_kv_begin_step(DraftKvState & st,
     if (st.next_pos > committed) draft_kv_reset(st);
 
     const int win = std::min(committed, st.cap);
-    const int lo  = committed - win;
+    const int lo  = std::max(committed - win, std::min(committed, std::max(0, min_valid_pos)));
     int64_t start = std::max<int64_t>(st.next_pos, lo);
     int n_new = (int)(committed - start);
     if (n_new > active_a_step) {

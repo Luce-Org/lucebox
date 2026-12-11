@@ -24,7 +24,6 @@
 #include "luce.h"
 #include "internal.h"
 #include "kvflash_pager.h"
-#include "kvflash_qk.h"
 #include "attn_masks.h"
 #include "prefill_helpers.h"
 #include "pflash/pflash_drafter.h"
@@ -488,7 +487,7 @@ int main(int argc, char ** argv) {
     if (arg_flag(argc, argv, "--qkbench")) {
         const int  L    = arg_int(argc, argv, "--qk-L", 65536);
         const int  pool = arg_int(argc, argv, "--qk-pool", 4096);
-        const char * arm = arg_str(argc, argv, "--qk-arm", "qk");   // lru|drafter|qk
+        const char * arm = arg_str(argc, argv, "--qk-arm", "drafter");   // lru|drafter
         const char * tok_path = arg_str(argc, argv, "--qk-tokens",
 #ifdef QKBENCH_FILLER_PATH
             QKBENCH_FILLER_PATH);
@@ -496,7 +495,13 @@ int main(int argc, char ** argv) {
             "/tmp/lsa-msa-64k/goldgate_xl.turn10.65536.tokens.i32");
 #endif
         const bool is_drafter = std::strcmp(arm, "drafter") == 0;
-        const bool is_qk      = std::strcmp(arm, "qk") == 0;
+        const bool is_lru     = std::strcmp(arm, "lru") == 0;
+        if (!is_drafter && !is_lru) {
+            std::fprintf(stderr,
+                "--qk-arm expects 'drafter' or 'lru' (standalone 'qk' is retired), got '%s'\n",
+                arm);
+            return 1;
+        }
 
         DrafterContext dctx;
         KvFlashDrafterScorer dscorer(&dctx);
@@ -555,40 +560,25 @@ int main(int argc, char ** argv) {
             for (int i = 0; i < 48; i++) prompt[decoy_pos[fidx] + i] = decoy[fidx][i];
         }
 
-        // ── Cache + pager + (qk) key pool ────────────────────────────
+        // ── Cache + pager ────────────────────────────────────────────
         TargetCache cache;
         if (!create_target_cache(w, pool, 0, backend, cache, true)) return 1;
         KvFlashPager pager;
         KvFlashConfig pc; pc.pool_tokens = pool;
         if (!pager.attach(pc, cache.attn_k, cache.attn_v)) return 1;
 
-        KvFlashQkPool qkpool;
-        KvFlashQkDims qd;
-        qd.n_layers = (int)cache.attn_k.size();
-        qd.n_q_heads = w.n_head; qd.n_kv_heads = w.n_head_kv;
-        qd.head_dim = w.n_embd_head_k;
-        qkpool.reset(qd);
-        KvFlashTargetQkScorer qscorer(&qkpool);
-
-        // ── Prefill (pooled, 64-token chunks); qk pools keys at seal ──
+        // ── Prefill (pooled, 64-token chunks) ────────────────────────
         double t0 = now_ms();
         BatchStepper bs;
         if (!bs.init(w, cache, backend, pool)) return 1;
         for (int p = 0; p < L; p += 64) {
             bs.step_chunk(prompt.data() + p, p, pager);
-            if (is_qk) {
-                const int c = p / 64;
-                if (!qkpool.pool_chunk(cache.attn_k, pager.block_of(c), 64, c)) {
-                    std::fprintf(stderr, "[qkbench] pool_chunk failed @chunk %d\n", c);
-                    return 1;
-                }
-            }
         }
         bs.destroy();
         const double prefill_s = (now_ms() - t0) / 1000.0;
 
         Stepper st;
-        if (!st.init(w, cache, backend, pool, /*with_mask=*/true, /*q_capture=*/is_qk)) return 1;
+        if (!st.init(w, cache, backend, pool, /*with_mask=*/true, /*q_capture=*/false)) return 1;
         std::vector<int32_t> hist = prompt;   // drafter arm history
         int cur = L;
         std::vector<float> scores;
@@ -601,11 +591,6 @@ int main(int argc, char ** argv) {
             const int32_t next = st.step(tok, cur, slot);
             hist.push_back(tok);
             cur++;
-            // keep qk pooled keys current as decode seals chunks
-            if (is_qk && cur % 64 == 0) {
-                const int c = cur / 64 - 1;
-                if (!qkpool.has(c)) qkpool.pool_chunk(cache.attn_k, pager.block_of(c), 64, c);
-            }
             return next;
         };
 
@@ -615,11 +600,6 @@ int main(int argc, char ** argv) {
             bool ok = false;
             if (is_drafter) {
                 ok = dscorer.score_chunks(hist, pc.chunk_tokens, scores);
-            } else if (is_qk) {
-                std::vector<float> q((size_t)ggml_nelements(cache.q_cap));
-                ggml_backend_tensor_get(cache.q_cap, q.data(), 0, q.size() * sizeof(float));
-                qscorer.set_query(q.data(), q.size());
-                ok = qscorer.score_chunks(hist, pc.chunk_tokens, scores);
             }
             if (ok) {   // lru arm: intentional no-op (ok stays false)
                 pager.score_hook = [&scores](int c) {

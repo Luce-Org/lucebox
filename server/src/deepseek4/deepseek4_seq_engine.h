@@ -55,6 +55,9 @@ public:
     bool reserve_decode(const StepPlan & plan) override;
     size_t kv_offload_capacity() const override { return offload_.capacity(); }
     KvOffloadState kv_offload_state(int slot) const override { return offload_.state(slot); }
+    KvOffloadFootprint kv_offload_footprint(int slot) const override {
+        return slots_.kv_offload_footprint(slot);
+    }
     bool offload_kv(int slot, size_t bytes, std::string & error) override;
     bool restore_kv(int slot, std::string & error) override;
     bool evict_kv(int slot, int32_t pending_token, std::string & error) override;
@@ -68,7 +71,8 @@ public:
     AdmitResult admit_images(uint64_t request_id,
                              const std::vector<int32_t> & prompt,
                              const SamplerCfg & sampler,
-                             const ImagePromptHandle & images) override;
+                             const ImagePromptHandle & images,
+                             const PrefixStorePlan * prefix = nullptr) override;
     // Prefix checkpoints (text prompts staged under --ds4-prefill sparse).
     bool supports_prefix_store() const override;
     size_t estimate_prefix_store_bytes(int tokens) const override;

@@ -583,12 +583,13 @@ void free_qwen35_scoring_session(Qwen35ScoringSession & session) {
 
 namespace {
 
-int scoring_session_limit() {
+int scoring_session_limit(int hint = 0) {
+    const int fallback = (int) std::min<int>(std::max(2, hint), 16);
     const char * raw = std::getenv("PFLASH_DRAFTER_SESSIONS");
-    if (!raw || !*raw) return 2;
+    if (!raw || !*raw) return fallback;
     char * end = nullptr;
     const long value = std::strtol(raw, &end, 10);
-    if (end == raw || *end != '\0' || value < 0) return 2;
+    if (end == raw || *end != '\0' || value < 0) return fallback;
     return (int) std::min<long>(value, 16);
 }
 
@@ -665,7 +666,7 @@ Qwen35ScoringSession * acquire_scoring_session(
     // padded K view and moves the tail ubatches off the MMA kernel, which
     // changes the scores (resident drafter vs a freshly loaded one).
     const int S_padded = align_up_i(S, 256);
-    const int limit = scoring_session_limit();
+    const int limit = scoring_session_limit(st.session_limit_hint);
     const size_t row_floats = (size_t) w.n_embd * (size_t) (query_end - query_start);
     resume = 0;
     shared_prefix = 0;
@@ -852,7 +853,7 @@ std::string qwen35_session_identity(const DrafterContext & ctx, const Qwen35Draf
        << (st.probe_sub_fc2_w != nullptr) << '|' << (st.probe_cont_fc2_w != nullptr) << '\n'
        << "request_probe=" << st.request_probe_file_id << '|' << st.request_loaded << '|'
        << st.request_checkpoint_sha256 << '\n'
-       << "sessions=" << scoring_session_limit() << '\n'
+       << "sessions=" << scoring_session_limit(st.session_limit_hint) << '\n'
        << "grid=" << luce::pflash::kScoringResumeGrid << ',' << luce::pflash::kScoringUbatch << ','
        << luce::pflash::kScoringCutBack << '\n';
     return id.str();
@@ -861,7 +862,8 @@ std::string qwen35_session_identity(const DrafterContext & ctx, const Qwen35Draf
 void qwen35_offload_sessions(DrafterContext & ctx) {
     auto * st = static_cast<Qwen35DrafterState *>(ctx.state);
     if (!st) return;
-    const int limit = scoring_session_limit();
+    st->session_limit_hint = ctx.engine_concurrency;
+    const int limit = scoring_session_limit(st->session_limit_hint);
     if (limit == 0) {
         drop_host_store(ctx, "sessions are off for this drafter");
         return;
@@ -957,7 +959,7 @@ void qwen35_offload_sessions(DrafterContext & ctx) {
 
 void qwen35_restore_sessions(DrafterContext & ctx, Qwen35DrafterState & st, const std::vector<int32_t> & ids) {
     if (!ctx.host_sessions || ctx.host_sessions->sessions.empty()) return;
-    const int limit = scoring_session_limit();
+    const int limit = scoring_session_limit(st.session_limit_hint);
     if (limit == 0) {
         drop_host_store(ctx, "sessions are off for this drafter");
         return;
@@ -1112,7 +1114,7 @@ static std::vector<int32_t> strict_score_impl(
     }
     // The query step resumes like every other request (pflash_scoring_resume.h: exact by construction); its query
     // rows come from this call's activations or the session's exact F32 sets, else the request is redone from 0.
-    const bool sessions_on = scoring_session_limit() > 0;
+    const bool sessions_on = scoring_session_limit(st.session_limit_hint) > 0;
     Qwen35ScoringSession * session = acquire_scoring_session(
         st, ids, query_start, query_end, use_probe,
         use_probe && st.probe_sub_fc2_w != nullptr,
@@ -2733,6 +2735,7 @@ std::vector<int32_t> qwen35_drafter_score_and_compress(
     // Sessions offloaded when the drafter was last released come back before
     // any scoring.
     st->session_ctx_limit = luce::pflash::pflash_session_ctx_limit(st->ctx_train, ctx.engine_max_ctx);
+    st->session_limit_hint = ctx.engine_concurrency;
     qwen35_restore_sessions(ctx, *st, ids);
     auto kept = qwen35_strict_score_and_compress(
         *st, ids, keep_ratio, n_lookahead, score_query_end, experiment,

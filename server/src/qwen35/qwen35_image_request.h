@@ -15,6 +15,7 @@ namespace luce::common {
 class Qwen35ImagePrompt final : public ImagePromptPayload {
 public:
     bool matches(const std::vector<int32_t> & tokens) const override { return tokens == expanded_tokens; }
+    int first_image_begin() const override { return slots.empty() ? -1 : slots.front().begin; }
 
     const void * owner = nullptr;              // the backend that prepared it
     std::vector<int32_t> expanded_tokens;      // prompt with one pad per image token

@@ -95,7 +95,13 @@ public:
     std::pair<int, int> lookup_candidate(
         const std::vector<int32_t> & prompt_ids,
         int max_prefix_tokens,
-        const std::vector<int> * precomputed_boundaries = nullptr);
+        const std::vector<int> * precomputed_boundaries = nullptr,
+        const std::function<bool(int slot, int tokens)> & slot_usable = {});
+
+    // Longest restorable entry that is a strict prefix of the prompt, without
+    // a boundary scan, hashing or allocation. Used by prefix-aware queue
+    // selection to batch warm-prefix requests without head-of-line delay.
+    int fast_cached_prefix_len(const std::vector<int32_t> & prompt_ids) const;
 
     // Promote and count only after an engine restored this checkpoint.
     void record_inline_hit(
@@ -200,7 +206,8 @@ public:
         // The snapshot whose rows a state-only restore source takes
         // (kv_source_slot): never a victim either.
         int restore_kv_slot = -1,
-        const std::vector<int> * precomputed_boundaries = nullptr);
+        const std::vector<int> * precomputed_boundaries = nullptr,
+        bool credit_superseded = true);
 
     // Commit an already-materialized snapshot without a reservation. Used by
     // cache import/bootstrap paths and tests.
@@ -293,6 +300,9 @@ public:
     // prefix: the next request continues it the same way.
     void mark_agent_turn(int slot);
     bool agent_turn(int slot) const;
+    // Record whether `slot` holds dense attention rows (false for sparse KVFlash
+    // chunk archives, which cannot act as dense KV sources for state-only backups).
+    void set_dense_kv(int slot, bool dense);
 
     // ── Shared prefixes ─────────────────────────────────────────────
     // The protect kind: a request's system/tools head or its shared-prefix
@@ -411,6 +421,9 @@ private:
         bool                 edit_backup = false;
         // Its payload holds no attention rows (mark_state_only).
         bool                 state_only = false;
+        // True when the entry holds dense attention rows that can supply a
+        // state-only backup (false for sparse KVFlash chunk archives).
+        bool                 dense_kv = true;
         // See set_disk_key, set_aux and mark_agent_turn.
         int                  disk_key_len = 0;
         std::string          aux;
@@ -515,7 +528,8 @@ private:
         const std::vector<int32_t> & prompt_ids,
         int max_prefix_tokens,
         bool record_hit,
-        const std::vector<int> * precomputed_boundaries = nullptr);
+        const std::vector<int> * precomputed_boundaries = nullptr,
+        const std::function<bool(int slot, int tokens)> & slot_usable = {});
     bool inline_reservation_active(uint64_t id) const;
     void release_inline_reservation(uint64_t id);
     // A capture in flight writes this slot or evicts its entry

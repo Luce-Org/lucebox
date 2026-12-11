@@ -126,7 +126,8 @@ bool draft_kv_begin_step(DraftKvState & st,
                          int width = 0,
                          int append_cap = 0,
                          bool defer_sync = false,
-                         PinnedStage * stage = nullptr);
+                         PinnedStage * stage = nullptr,
+                         int min_valid_pos = 0);
 
 struct DraftKvBatchGraph {
     DraftKvBatchGraph() = default;
