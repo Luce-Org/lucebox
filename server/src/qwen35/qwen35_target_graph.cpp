@@ -1266,9 +1266,9 @@ static ggml_tensor * build_full_attn_block(
                 head_dim, n_head, n_cap,
                 Q->nb[1], Q->nb[2], (size_t)local_lo * Q->nb[2]);
             q_src = ggml_cont(ctx, q_src);
-            q_src = ggml_reshape_1d(ctx, q_src, head_dim * n_head * n_cap);
+            q_src = ggml_reshape_1d(ctx, q_src, (int64_t) head_dim * n_head * n_cap);
             ggml_tensor * q_dst = ggml_view_1d(ctx, q_tail_capture,
-                head_dim * n_head * n_cap,
+                (int64_t) head_dim * n_head * n_cap,
                 (size_t)cap_lo * q_tail_capture->nb[2]);
             ggml_build_forward_expand(gf, ggml_cpy(ctx, q_src, q_dst));
         }
@@ -2026,8 +2026,8 @@ static ggml_tensor * build_delta_net_block(
 
     // conv_out: [conv_channels, n_tokens, n_seqs]
     const int64_t q_offset = 0;
-    const int64_t k_offset = num_k_heads * head_k_dim;
-    const int64_t v_offset = 2 * num_k_heads * head_k_dim;
+    const int64_t k_offset = (int64_t) num_k_heads * head_k_dim;
+    const int64_t v_offset = 2 * k_offset;
 
     const size_t elt = ggml_element_size(conv_out);
     const size_t row_size = conv_channels * elt;
@@ -2330,7 +2330,7 @@ after_delta_net:
         // same kernel on the same values as the parent's copied z.
         output_n = ggml_rms_norm(ctx, rms_norm_input_f32(ctx, output), w.rms_eps);
         output_n = ggml_mul(ctx, output_n, L.ssm_norm);
-        output_n = ggml_reshape_2d(ctx, output_n, head_v_dim * num_v_heads, seg_tokens);
+        output_n = ggml_reshape_2d(ctx, output_n, (int64_t) head_v_dim * num_v_heads, seg_tokens);
         output_n = ggml_mul(ctx, output_n, ggml_silu(ctx, seg_cols(z, seg.off, seg_tokens)));
     } else {
     ggml_tensor * z_4d = ggml_reshape_4d(ctx,
@@ -2344,7 +2344,7 @@ after_delta_net:
 
     // Reshape to [d_inner, seg_tokens]
     flat[si] = ggml_reshape_2d(ctx, output_n,
-        head_v_dim * num_v_heads, seg_tokens);
+        (int64_t) head_v_dim * num_v_heads, seg_tokens);
     }  // segment loop
 
     // ── Output projection over the whole batch (one weight read)
