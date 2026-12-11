@@ -8,7 +8,7 @@
 #include "qwen4exp_internal.h"
 #include "qwen4exp_mtp.h"
 
-#include "common/concurrency/moe_batch_policy.h"
+#include "common/batching/moe_batch_policy.h"
 #include "common/kvflash_pager.h"
 #include "common/owned_snapshot.h"
 

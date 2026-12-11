@@ -17,7 +17,7 @@ LuceEngine
   ├─ owns the serving thread
   └─ selects one serving loop
        ├─ serial: HttpServer::worker_loop()
-       └─ concurrent: HttpServer::scheduler_loop(SeqEngine &)
+       └─ concurrent: HttpServer::scheduler_loop(BatchEngine &)
 
 HttpServer
   ├─ owns sockets and HTTP protocol state
@@ -56,7 +56,7 @@ model-specific execution state, and any architecture-specific helpers.
 
 Its complete-request generation operations remain the execution mechanism for
 serial serving. A backend that supports continuous batching also exposes a
-borrowed `SeqEngine`; that object is owned by the backend and remains valid for
+borrowed `BatchEngine`; that object is owned by the backend and remains valid for
 the backend lifetime.
 
 File: `server/src/common/model_backend.h`
@@ -79,7 +79,7 @@ void stop_serving();
 `start_serving()` selects the concurrent loop only when both conditions hold:
 
 - the caller permits concurrent local serving; and
-- the backend exposes a `SeqEngine`.
+- the backend exposes a `BatchEngine`.
 
 Otherwise it starts the serial loop. The selected callback is owned by the
 worker thread. `stop_serving()` requests shutdown and joins that thread before
@@ -126,18 +126,18 @@ generation metadata. Neither type contains HTTP or JSON state.
 
 File: `server/src/common/generation_types.h`
 
-### `SeqEngine`
+### `BatchEngine`
 
-`SeqEngine` is the model-side capability used by concurrent serving. It owns
+`BatchEngine` is the model-side capability used by concurrent serving. It owns
 slot allocation, per-sequence model state, KV capacity, batched prefill and
 decode execution, sampling, and retirement.
 
 `HttpServer::scheduler_loop()` currently owns admission order, fair prefill
 selection, cancellation, response construction, and non-blocking delivery.
-All `SeqEngine` calls come from the single serving thread owned by
+All `BatchEngine` calls come from the single serving thread owned by
 `LuceEngine`.
 
-File: `server/src/common/concurrency/seq_engine.h`
+File: `server/src/common/batching/batch_engine.h`
 
 ## Runtime flow
 
@@ -178,10 +178,10 @@ Only the serving thread mutates model execution state.
 client thread
   -> enqueue ServerJob
 serving thread
-  -> scheduler_loop(SeqEngine &)
+  -> scheduler_loop(BatchEngine &)
   -> admit requests into model slots
   -> select bounded prefill work and all live decode rows
-  -> SeqEngine::step()
+  -> BatchEngine::step()
   -> buffer and flush client output without blocking other slots
   -> retire completed, failed, or cancelled slots
 ```

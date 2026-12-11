@@ -29,7 +29,7 @@
 #include "sampler.h"
 #include "output_constraint.h"
 #include "image_prompt.h"
-#include "concurrency/seq_engine.h"
+#include "common/batching/batch_engine.h"
 #include "owned_snapshot.h"
 #include "placement/draft_residency.h"
 
@@ -245,7 +245,7 @@ struct ModelBackend {
     // ── Concurrent serving ───────────────────────────────────────────
     // Backends that can hold several live sequences at once and execute a
     // batched decode over paged KV expose them as decode slots through a
-    // SeqEngine (common/concurrency/seq_engine.h). Any additional
+    // BatchEngine (common/batching/batch_engine.h). Any additional
     // per-sequence model state is an implementation detail of that engine.
     // nullptr — the
     // default — means this backend serves one request at a time and the
@@ -253,7 +253,7 @@ struct ModelBackend {
     //
     // The engine is owned by the backend; the returned pointer is borrowed
     // and stays valid until shutdown().
-    virtual SeqEngine * seq_engine() { return nullptr; }
+    virtual BatchEngine * batch_engine() { return nullptr; }
 
     // ── Snapshots ────────────────────────────────────────────────────
     // Snapshots are right-sized to cur_pos and live in system RAM on

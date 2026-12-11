@@ -16,9 +16,9 @@
 #include "server/tool_checks.h"
 #include "server/model_card.h"
 #include "server/response_error.h"
-#include "server/kv/prefix_cache.h"
+#include "common/kv/prefix_cache.h"
 #include "server/pin_friendly_prompt.h"
-#include "server/kv/disk_prefix_cache.h"
+#include "common/kv/disk_prefix_cache.h"
 #include "server/utf8_utils.h"
 #include "server/api_types.h"
 #include "server/http_server.h"
@@ -30,9 +30,8 @@
 #include "common/cuda_graph_overrides.h"
 #include "engine/luce_engine.h"
 #include "server/chat_template.h"
-#include "common/concurrency/seq_engine.h"
+#include "common/batching/batch_engine.h"
 #include "common/sampler.h"
-#include "common/concurrency/seq_engine.h"
 #include "common/backend_precision.h"
 #include "common/backend_ipc.h"
 #include "common/pflash_drafter_ipc.h"
@@ -250,7 +249,7 @@ struct SchedulerTestHarness {
         return server.residency_info_;
     }
 
-    static void run(HttpServer & server, SeqEngine & engine) {
+    static void run(HttpServer & server, BatchEngine & engine) {
         server.scheduler_loop(engine);
     }
 
@@ -10265,7 +10264,7 @@ TEST_CASE(ServerUnitFixture, test_thinking_tool_turn_replays_as_generated) {
 
 // The concurrent engine samples `reply` for every request: the token that
 // ends each prompt's prefill, then one token per decode step.
-class ScriptedReplyEngine final : public SeqEngine {
+class ScriptedReplyEngine final : public BatchEngine {
 public:
     int32_t eos = -1;
     std::vector<int32_t> reply;
@@ -10305,7 +10304,7 @@ private:
 
 struct ScriptedReplySeqBackend : MockBackend {
     ScriptedReplyEngine engine;
-    SeqEngine * seq_engine() override { return &engine; }
+    BatchEngine * batch_engine() override { return &engine; }
 };
 
 // Under continuous batching too, the thinking tool-call turn comes back on the
@@ -12077,7 +12076,7 @@ TEST_CASE(ServerUnitFixture, test_props_memory_report) {
 }
 
 #if !defined(_WIN32)
-class SchedulerPrefixEngine final : public SeqEngine {
+class SchedulerPrefixEngine final : public BatchEngine {
 public:
     SchedulerPrefixEngine() : slots_(2) {}
 
@@ -12230,7 +12229,7 @@ private:
 
 struct SchedulerPrefixBackend : MockBackend {
     SchedulerPrefixEngine engine;
-    SeqEngine * seq_engine() override { return &engine; }
+    BatchEngine * batch_engine() override { return &engine; }
 };
 
 // Concurrent serving: two requests admitted together both capture, and a
@@ -12622,7 +12621,7 @@ TEST_CASE(ServerUnitFixture,
 // A long prompt shares the time with a decoding request: after each of its
 // chunks the decoder steps alone for as long as the chunk took. Prompt steps
 // here take 40 ms and decode steps 2 ms.
-class TimeShareEngine final : public SeqEngine {
+class TimeShareEngine final : public BatchEngine {
 public:
     explicit TimeShareEngine(int long_prompt_tokens = 0)
         : long_prompt_tokens_(long_prompt_tokens) {}
@@ -12699,7 +12698,7 @@ private:
 struct TimeShareBackend : MockBackend {
     explicit TimeShareBackend(int long_prompt_tokens = 0) : engine(long_prompt_tokens) {}
     TimeShareEngine engine;
-    SeqEngine * seq_engine() override { return &engine; }
+    BatchEngine * batch_engine() override { return &engine; }
 };
 
 // A chat that decodes, then prompts (128 tokens each: 8 chunks) beside it.
@@ -12914,7 +12913,7 @@ TEST_CASE(ServerUnitFixture, test_scheduler_runs_a_short_prompt_before_a_long_on
 
 // An engine that thinks in a loop of 10, 11, 12 and answers (EOS) once the
 // close marker is fed back. It bursts four tokens when allowed.
-class LoopingThinkerEngine final : public SeqEngine {
+class LoopingThinkerEngine final : public BatchEngine {
 public:
     int slot_count() const override { return 1; }
     int max_context() const override { return 4096; }
@@ -12963,7 +12962,7 @@ private:
 
 struct LoopingThinkerBackend : MockBackend {
     LoopingThinkerEngine engine;
-    SeqEngine * seq_engine() override { return &engine; }
+    BatchEngine * batch_engine() override { return &engine; }
 };
 
 // Runs one greedy thinking request whose thinking loops through the
@@ -13124,7 +13123,7 @@ TEST_CASE(ServerUnitFixture, test_scheduler_short_prompts_do_not_stall_a_long_on
 
 // Every decode step verifies a drafted chain of 8 positions; the first step
 // accepts 4 of them, the second 2.
-class SpecRoundEngine final : public SeqEngine {
+class SpecRoundEngine final : public BatchEngine {
 public:
     int slot_count() const override { return 1; }
     int max_context() const override { return 4096; }
@@ -13163,7 +13162,7 @@ public:
 
 struct SpecRoundBackend : MockBackend {
     SpecRoundEngine engine;
-    SeqEngine * seq_engine() override { return &engine; }
+    BatchEngine * batch_engine() override { return &engine; }
 };
 
 // A request the parallel scheduler decoded with drafted rounds reports, in
@@ -16468,7 +16467,7 @@ namespace {
 // slots (as Qwen's paged checkpoints do): a capture replaces the slot's
 // payload and leaves the old one displaced; restoring checkpoint 64 reads
 // the disk staging slot.
-class DiskCheckpointEngine final : public SeqEngine {
+class DiskCheckpointEngine final : public BatchEngine {
 public:
     explicit DiskCheckpointEngine(DiskPayloadBackend & backend)
         : backend_(backend), slots_(2) {}
@@ -16575,7 +16574,7 @@ private:
 
 struct DiskCheckpointBackend : DiskPayloadBackend {
     DiskCheckpointEngine engine{*this};
-    SeqEngine * seq_engine() override { return &engine; }
+    BatchEngine * batch_engine() override { return &engine; }
 };
 
 }  // namespace
@@ -17803,7 +17802,7 @@ struct AllowanceBackend : MockBackend {
 struct AllowancePrefixBackend : MockBackend {
     size_t allowance = 0;
     SchedulerPrefixEngine engine;
-    SeqEngine * seq_engine() override { return &engine; }
+    BatchEngine * batch_engine() override { return &engine; }
     size_t snapshot_allowance_bytes() const override { return allowance; }
 };
 
@@ -19879,7 +19878,7 @@ TEST_CASE(ServerUnitFixture, test_emitter_suppresses_malformed_multiline_tool_bu
 
 TEST_CASE(ServerUnitFixture,
           test_concurrent_scheduler_burst_stops_at_eos) {
-    SeqEngine::DecodeOutput burst;
+    BatchEngine::DecodeOutput burst;
     burst.slot = 0;
     burst.committed_tokens = {101, 2, 103};
     burst.token = 104;
@@ -22362,7 +22361,7 @@ TEST_CASE(ServerUnitFixture, test_unified_distinct_tokenizers_keep_lines_whole) 
 
 // PFlash on the concurrent scheduler. The engine counts the steps that ran
 // while the drafter scored.
-class PflashStageEngine final : public SeqEngine {
+class PflashStageEngine final : public BatchEngine {
 public:
     explicit PflashStageEngine(const std::atomic<bool> & scoring) : scoring_(scoring) {}
     int slot_count() const override { return 2; }
@@ -22424,7 +22423,7 @@ private:
 struct PflashStageBackend : MockPflashBudgetBackend {
     std::atomic<bool> scoring{false};
     PflashStageEngine engine{scoring};
-    SeqEngine * seq_engine() override { return &engine; }
+    BatchEngine * batch_engine() override { return &engine; }
     CompressResult compress(const CompressRequest & request) override {
         scoring = true;
         std::this_thread::sleep_for(std::chrono::milliseconds(50));
@@ -22912,7 +22911,7 @@ TEST_CASE(ServerUnitFixture, test_prefix_leader_disconnect_handoff_serves_waiter
     Tokenizer tokenizer;
     TEST_ASSERT(tokenizer.load_from_gguf(path.c_str()));
 
-    struct MultiStepPrefixEngine final : SeqEngine {
+    struct MultiStepPrefixEngine final : BatchEngine {
         DiskPayloadBackend & backend;
         std::mutex mu;
         std::condition_variable cv;
@@ -23004,7 +23003,7 @@ TEST_CASE(ServerUnitFixture, test_prefix_leader_disconnect_handoff_serves_waiter
     };
     struct HandoffBackend : DiskPayloadBackend {
         MultiStepPrefixEngine engine{*this};
-        SeqEngine * seq_engine() override { return &engine; }
+        BatchEngine * batch_engine() override { return &engine; }
     };
 
     auto backend_owner = std::make_unique<HandoffBackend>();
@@ -23133,7 +23132,7 @@ TEST_CASE(ServerUnitFixture, test_busy_prefix_promotion_falls_back_to_fifo_head)
     Tokenizer tokenizer;
     TEST_ASSERT(tokenizer.load_from_gguf(path.c_str()));
 
-    struct PromoBusyEngine final : SeqEngine {
+    struct PromoBusyEngine final : BatchEngine {
         DiskPayloadBackend & backend;
         std::mutex mu;
         std::condition_variable cv;
@@ -23239,7 +23238,7 @@ TEST_CASE(ServerUnitFixture, test_busy_prefix_promotion_falls_back_to_fifo_head)
     };
     struct PromoBusyBackend final : DiskPayloadBackend {
         PromoBusyEngine engine{*this};
-        SeqEngine * seq_engine() override { return &engine; }
+        BatchEngine * batch_engine() override { return &engine; }
     };
 
     auto backend_owned = std::make_unique<PromoBusyBackend>();
@@ -23341,7 +23340,7 @@ TEST_CASE(ServerUnitFixture, test_clean_mixed_step_failure_shrinks_prefill_batch
     Tokenizer tokenizer;
     TEST_ASSERT(tokenizer.load_from_gguf(path.c_str()));
 
-    struct NarrowMixedEngine final : SeqEngine {
+    struct NarrowMixedEngine final : BatchEngine {
         std::mutex mu;
         std::condition_variable cv;
         bool hold_decoder = true;
@@ -23402,7 +23401,7 @@ TEST_CASE(ServerUnitFixture, test_clean_mixed_step_failure_shrinks_prefill_batch
     };
     struct NarrowMixedBackend final : DiskPayloadBackend {
         NarrowMixedEngine engine;
-        SeqEngine * seq_engine() override { return &engine; }
+        BatchEngine * batch_engine() override { return &engine; }
     };
 
     auto backend_owned = std::make_unique<NarrowMixedBackend>();
@@ -23496,7 +23495,7 @@ TEST_CASE(ServerUnitFixture, test_leader_srpt_prefill_order_prioritizes_leader_a
     Tokenizer tokenizer;
     TEST_ASSERT(tokenizer.load_from_gguf(path.c_str()));
 
-    struct SrptEngine final : SeqEngine {
+    struct SrptEngine final : BatchEngine {
         DiskPayloadBackend & backend;
         std::mutex mu;
         std::condition_variable cv;
@@ -23592,7 +23591,7 @@ TEST_CASE(ServerUnitFixture, test_leader_srpt_prefill_order_prioritizes_leader_a
     };
     struct SrptBackend final : DiskPayloadBackend {
         SrptEngine engine{*this};
-        SeqEngine * seq_engine() override { return &engine; }
+        BatchEngine * batch_engine() override { return &engine; }
     };
 
     auto backend_owner = std::make_unique<SrptBackend>();
@@ -23686,13 +23685,13 @@ TEST_CASE(ServerUnitFixture, test_leader_srpt_prefill_order_prioritizes_leader_a
 
 // #1104 shared scheduler behavior: once an intermediate prefill chunk saves a
 // prefix capture, the scheduler calls KvCache::plan_followup_capture() and
-// SeqEngine::arm_followup_capture() for deeper turn boundaries.
+// BatchEngine::arm_followup_capture() for deeper turn boundaries.
 TEST_CASE(ServerUnitFixture, test_arm_followup_capture_arms_deep_capture_after_first_capture) {
     const std::string path = write_deepseek_marker_tokenizer_fixture();
     Tokenizer tokenizer;
     TEST_ASSERT(tokenizer.load_from_gguf(path.c_str()));
 
-    struct FollowupEngine final : SeqEngine {
+    struct FollowupEngine final : BatchEngine {
         DiskPayloadBackend & backend;
         std::mutex mu;
         std::condition_variable cv;
@@ -23773,7 +23772,7 @@ TEST_CASE(ServerUnitFixture, test_arm_followup_capture_arms_deep_capture_after_f
     };
     struct FollowupBackend final : DiskPayloadBackend {
         FollowupEngine engine{*this};
-        SeqEngine * seq_engine() override { return &engine; }
+        BatchEngine * batch_engine() override { return &engine; }
     };
 
     auto backend_owner = std::make_unique<FollowupBackend>();

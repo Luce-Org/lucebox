@@ -26,8 +26,8 @@
 #include "common/dflash/dflash_feature_ring.h"
 #include "common/dflash/dflash_draft_kv.h"
 #include "common/dflash/dflash2_head.h"
-#include "common/concurrency/paged_kv_pool.h"
-#include "concurrency/qwen35_seq_engine.h"
+#include "common/batching/paged_kv_pool.h"
+#include "qwen35/batching/qwen35_batch_engine.h"
 #include "internal.h"         // TargetWeights, TargetCache, DraftWeights, PrefixSnapshot
 #include "qwen35_vision.h"
 #include "pflash/pflash_drafter.h"  // DrafterContext, load_drafter, free_drafter, drafter_score_and_compress
@@ -78,7 +78,7 @@ struct Qwen35Config {
     // Concurrent slot serving (--max-concurrency). > 1 requires paged_attention:
     // the backend allocates this many sequence slots (sequence-indexed
     // recurrent state + one block-table column each) and serves them through
-    // a Qwen35SeqEngine instead of generate().
+    // a Qwen35BatchEngine instead of generate().
     int          max_concurrency = 1;
     // Total paged K/V pool size in tokens shared by all slots
     // (--kv-pool-tokens; rounded up to whole 16-token blocks).
@@ -216,7 +216,7 @@ public:
     // Non-null once init() has built the engine (--max-concurrency N with paged
     // attention); null otherwise, which is what tells the server to serve
     // one request at a time through generate().
-    SeqEngine * seq_engine() override;
+    BatchEngine * batch_engine() override;
 
     // EOS identity of the loaded weights. Model-level, so it stays on the
     // backend and is shared by the AR decode path and the engine.
@@ -530,7 +530,7 @@ private:
     // Slot count from configuration alone: init() needs it to size the pool
     // before the engine exists, and generate_impl() needs it to refuse the
     // single-sequence path. Afterwards the engine is the authority
-    // (SeqEngine::slot_count()).
+    // (BatchEngine::slot_count()).
     int concurrent_slots() const {
         return cfg_.max_concurrency > 1 ? cfg_.max_concurrency : 1;
     }
@@ -539,8 +539,8 @@ private:
     // borrows this backend's weights, cache, step graph and paged pool —
     // hence the friendship — and owns everything else concurrent serving
     // needs (Qwen35SlotManager, slot prefill, the batched decode step).
-    std::unique_ptr<Qwen35SeqEngine> seq_engine_;
-    friend class Qwen35SeqEngine;
+    std::unique_ptr<Qwen35BatchEngine> batch_engine_;
+    friend class Qwen35BatchEngine;
 
     // LUCE_MIN_TOKENS floor for the slot paths (mirrors do_ar_decode's
     // EOS suppression); fetches the slot's logits row on demand.
