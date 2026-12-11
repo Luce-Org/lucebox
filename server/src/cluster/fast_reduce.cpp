@@ -786,6 +786,30 @@ bool FastReduce::submit_from_root(float * data, size_t n, void * stream, int roo
     return submit(data, n, stream, exact);
 }
 
+bool FastReduce::exchange_host(const float * own, float * peer, size_t n, const std::function<bool()> & give_up) {
+    auto & s = *p_;
+    if (!s.up || n == 0 || n > (size_t) s.cfg.max_elems || s.failed.load()) return false;
+    const uint64_t seq = s.seq.fetch_add(1, std::memory_order_relaxed) + 1;
+    const int slot = (int) (seq % (uint64_t) s.cfg.slots);
+    s.pending_n[(size_t) (seq % (uint64_t) FastReduceImpl::kPendingRing)] = -(int) n;   // exact
+    float * row = s.recv_row(slot, s.cfg.rank);
+    if (own) std::memcpy(row, own, n * sizeof(float));
+    else     std::memset(row, 0, n * sizeof(float));
+    __atomic_store_n(s.pub_flag(slot), (uint32_t) seq, __ATOMIC_RELEASE);
+    // Without the peer's row this rank may run one reduction ahead of it,
+    // well inside the ring.
+    if (!peer) return true;
+    const uint32_t * arrived = s.visible_flag(slot, 1 - s.cfg.rank);
+    for (uint64_t spins = 1; __atomic_load_n(arrived, __ATOMIC_ACQUIRE) != (uint32_t) seq; ++spins) {
+        std::this_thread::yield();
+        // Its number is taken: a later exchange would read the wrong row.
+        if (spins % 1024 == 0 && (s.failed.load() || give_up())) { s.failed.store(true); return false; }
+    }
+    if (s.failed.load()) return false;   // the stall release raised the flag
+    std::memcpy(peer, s.recv_row(slot, 1 - s.cfg.rank), n * sizeof(float));
+    return true;
+}
+
 void FastReduce::shutdown() {
     if (!p_) return;
     auto & s = *p_;
@@ -835,6 +859,7 @@ bool FastReduce::ok() const { return false; }
 bool FastReduce::failed() const { return false; }
 bool FastReduce::submit(float *, size_t, void *, bool) { return false; }
 bool FastReduce::submit_from_root(float *, size_t, void *, int, bool) { return false; }
+bool FastReduce::exchange_host(const float *, float *, size_t, const std::function<bool()> &) { return false; }
 bool FastReduce::hyb_available() const { return false; }
 bool FastReduce::hyb_export(const float *, size_t, void *, uint64_t) { return false; }
 bool FastReduce::hyb_combine(const float *, size_t, void *, uint64_t) { return false; }

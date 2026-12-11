@@ -174,7 +174,34 @@ constexpr size_t kFfnInputWholeMaxElems = 81920;
 // arrives bit for bit, a sum is the f32 sum of the two partials. Fast reduce
 // is agreed all-or-none at start-up, together with its row and ring sizes,
 // and n is the same on every rank, so every rank takes the
-// same transport. root < 0: sum. *done says whether fast reduce carried it.
+// same transport. root < 0: sum.
+bool dense_fast_takes(const Ds4ClusterRuntime & rt, size_t n, int root) {
+    if (!rt.cfg || !rt.comm || !ds4_cluster_dense_mode(rt) || !rt.fast || !rt.fast->ok()) return false;
+    // An explicit --cluster-allreduce-dtype bf16 keeps its RCCL collective.
+    if (root < 0 && rt.cfg->allreduce_dtype == cluster::AllreduceDType::BF16) return false;
+    // Larger than its rows (the agreed size): RCCL on every rank.
+    return n > 0 && n <= (size_t) rt.fast_max_elems;
+}
+
+// The expert-only rank's side of one, from host memory and without its GPU:
+// its row of a broadcast is zeros, and it has no use for a sum.
+bool expert_only_fast_exchange(Ds4ClusterRuntime & rt, float * data, size_t n, int root, bool * done,
+                               std::string * err) {
+    *done = ds4_cluster_is_expert_only_rank(rt) && dense_fast_takes(rt, n, root);
+    if (!*done) return true;
+    const auto t0 = ClusterClock::now();
+    if (!rt.fast->exchange_host(root < 0 ? data : nullptr, root < 0 ? nullptr : data, n, [&] {
+            return rt.comm->async_error(nullptr) || us_since(t0) > (uint64_t) rt.cfg->timeout_ms * 1000u;
+        })) {
+        set_err(err, "cluster fast reduce stalled, failed or timed out");
+        return false;
+    }
+    rt.telemetry.allreduce_calls += 1;
+    rt.telemetry.allreduce_bytes += (uint64_t) n * sizeof(float);
+    return true;
+}
+
+// *done says whether fast reduce carried it.
 bool dense_fast_exchange(Ds4ClusterRuntime & rt,
                          ggml_backend_t backend,
                          void * dev_ptr,
@@ -184,11 +211,7 @@ bool dense_fast_exchange(Ds4ClusterRuntime & rt,
                          DeepSeek4StepTelemetry * telemetry,
                          std::string * err) {
     *done = false;
-    if (!rt.cfg || !rt.comm || !ds4_cluster_dense_mode(rt) || !rt.fast || !rt.fast->ok()) return true;
-    // An explicit --cluster-allreduce-dtype bf16 keeps its RCCL collective.
-    if (root < 0 && rt.cfg->allreduce_dtype == cluster::AllreduceDType::BF16) return true;
-    // Larger than its rows (the agreed size): RCCL on every rank.
-    if (n == 0 || n > (size_t) rt.fast_max_elems) return true;
+    if (!dense_fast_takes(rt, n, root)) return true;
     cluster::DeviceStream stream = ggml_backend_cuda_get_stream(backend);
     const bool sent = root >= 0
         ? rt.fast->submit_from_root((float *) dev_ptr, n, stream, root, /*exact=*/true)
@@ -803,12 +826,14 @@ bool ds4_cluster_allreduce_layer_host(Ds4ClusterRuntime & rt,
     }
     const auto t0 = ClusterClock::now();
     const size_t n = (size_t) n_embd * (size_t) n_tokens;
+    bool fast_done = false;
+    if (!read_back && !expert_only_fast_exchange(rt, partial_host, n, /*root=*/-1, &fast_done, err)) return false;
+    if (fast_done) return true;
     if (!rt.ensure_scratch(backend, n, err)) return false;
     // ggml_backend_tensor_set completes the H2D copy before returning
     // (ggml-cuda copies on cudaStreamPerThread and synchronizes it), so the
     // collective enqueued next on the backend stream reads final data.
     ggml_backend_tensor_set(rt.scratch_f32, partial_host, 0, n * sizeof(float));
-    bool fast_done = false;
     if (!dense_fast_exchange(rt, backend, rt.scratch_f32->data, n, /*root=*/-1, &fast_done,
                              telemetry, err)) {
         return false;
@@ -895,10 +920,12 @@ bool ds4_cluster_broadcast_host(Ds4ClusterRuntime & rt,
         set_err(err, "cluster broadcast: null host buffer");
         return false;
     }
+    bool fast_done = false;
+    if (!expert_only_fast_exchange(rt, data, n, /*root=*/0, &fast_done, err)) return false;
+    if (fast_done) return true;
     if (!rt.ensure_scratch(backend, n, err)) return false;
     cluster::DeviceStream stream = ggml_backend_cuda_get_stream(backend);
     ggml_backend_tensor_set(rt.scratch_f32, data, 0, n * sizeof(float));
-    bool fast_done = false;
     if (!dense_fast_exchange(rt, backend, rt.scratch_f32->data, n, /*root=*/0, &fast_done,
                              nullptr, err)) {
         return false;

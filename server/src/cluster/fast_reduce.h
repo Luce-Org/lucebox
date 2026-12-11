@@ -26,6 +26,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <string>
 
@@ -86,6 +87,12 @@ public:
     // stream first, so the sum is the root's data everywhere (with `exact`,
     // the root's data itself: x + 0 is x).
     bool submit_from_root(float * data, size_t n, void * stream, int root, bool exact = false);
+
+    // An exact exchange that starts and ends in host memory, for a rank with
+    // no device work in it: `own` goes out (null: zeros), and unless `peer` is
+    // null the call returns with the peer's row in it. Same wire as submit.
+    // `give_up` is polled during the wait; false when it or the fabric ended it.
+    bool exchange_host(const float * own, float * peer, size_t n, const std::function<bool()> & give_up);
 
     // Hybrid exchange (LUCE_CLUSTER_HYBRID_EXCHANGE=1): a rank whose partial is
     // split between a dGPU (hot experts plus shared expert, exported as one
