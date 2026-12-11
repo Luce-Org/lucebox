@@ -271,8 +271,10 @@ struct TargetWeights {
     // Target layer IDs captured for the DFlash draft model.
     // Computed from n_layer at load time: step = (n_layer - 2) / (N - 1),
     // ids[k] = 1 + k * step.  E.g. 27B→{1,16,31,46,61}, 9B→{1,8,15,22,29}.
+    // A drafter that names its own layers replaces both the count and the
+    // ids (resolve_drafter_capture_layers) before the feature ring is sized.
     int n_capture_layers = LUCE_DRAFT_N_TARGET_LAYERS;
-    int capture_layer_ids[LUCE_DRAFT_N_TARGET_LAYERS] = {1, 16, 31, 46, 61};
+    std::vector<int> capture_layer_ids = {1, 16, 31, 46, 61};
 };
 
 // Check if a token is an end-of-sequence marker for the given target weights.
@@ -464,6 +466,21 @@ bool load_draft_gguf(const std::string & path,
                      const TargetWeights * target = nullptr);
 
 void free_draft_weights(DraftWeights & w);
+
+// Evenly spaced capture layers through an n_layer target:
+// step = (n_layer - 2) / (n_capture - 1), ids[k] = 1 + k * step.
+// Always n_capture ids (empty only for n_capture <= 0).
+std::vector<int> derive_capture_layer_ids(int n_layer, int n_capture);
+
+// Makes the target capture the layers the drafter was trained on. The
+// drafter's fc width sets the count (dw.n_target_layers), and its explicit
+// target_layer_ids, when present, set the ids; without them the ids are
+// derived as above. A drafter that does not give a count leaves the target
+// as it is. Call before the target feature ring is sized from
+// w.n_capture_layers. Returns false and fills err when the drafter's layers
+// do not fit the target.
+bool resolve_drafter_capture_layers(const DraftWeights & dw, TargetWeights & w,
+                                    std::string & err);
 
 // ─── Target cache (persistent state between forward calls) ────────
 

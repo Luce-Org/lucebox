@@ -2410,7 +2410,7 @@ static ggml_tensor * build_single_layer(
     const TargetLayer & L = w.layers[layer_idx];
     const bool is_attn = (((layer_idx + 1) % w.full_attention_interval) == 0);
 
-    const int * CAPTURE_LAYERS = w.capture_layer_ids;
+    const int * CAPTURE_LAYERS = w.capture_layer_ids.data();
     const int N_CAPTURE = w.n_capture_layers;
 
     ggml_tensor * inp_f32 = graph_tensor_f32(ctx, inp);
@@ -2542,7 +2542,7 @@ QwenGraphOutputs build_qwen35_graph_causal(
     }
 
     // DFlash target layer IDs for feature capture (from TargetWeights config).
-    const int * CAPTURE_LAYERS = w.capture_layer_ids;
+    const int * CAPTURE_LAYERS = w.capture_layer_ids.data();
     const int N_CAPTURE = w.n_capture_layers;
 
     const int hidden = w.n_embd;

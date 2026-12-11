@@ -29,6 +29,8 @@
 
 #include "internal.h"
 
+#include <nlohmann/json.hpp>
+
 #include <climits>
 #include <cmath>
 #include <cstdint>
@@ -36,6 +38,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <fcntl.h>
+#include <fstream>
 #include <string>
 
 #if defined(_WIN32)
@@ -288,6 +291,12 @@ bool infer_draft_dims_from_safetensors(const StMap & st, DraftWeights & out) {
     if (!positive_i32("q_proj heads", q_dim / head_dim, out.n_head)) return false;
     if (!positive_i32("kv_proj heads", kv_dim / head_dim, out.n_head_kv)) return false;
     if (!positive_i32("fc target layers", fc_in / hidden, out.n_target_layers)) return false;
+
+    // Depth: blocks layers.0 .. layers.{n-1} (5 for the Qwen3.6-27B drafter,
+    // 6 for the Qwen3.5-4B/9B drafters).
+    int n_layer = 1;
+    while (st.count("layers." + std::to_string(n_layer) + ".self_attn.q_proj.weight")) n_layer++;
+    out.n_layer = n_layer;
     return true;
 }
 
@@ -460,15 +469,20 @@ static bool build_prefers_bf16_projection() {
 #endif
 }
 
-// Read rope_theta from config.json in the same directory as the .safetensors file.
+// config.json in the same directory as the .safetensors file.
 // HuggingFace models always ship config.json alongside the weights.
-// Returns 0.0f and prints a warning if the key is missing or the file is absent.
-static float read_rope_theta_from_config(const std::string & st_path) {
+static std::string config_json_path(const std::string & st_path) {
     // Find directory: everything up to and including the last '/' (or '\' on Windows).
     std::string dir = st_path;
     const size_t slash = dir.find_last_of("/\\");
     if (slash != std::string::npos) dir.resize(slash + 1); else dir = "./";
-    const std::string cfg_path = dir + "config.json";
+    return dir + "config.json";
+}
+
+// Read rope_theta from config.json.
+// Returns 0.0f and prints a warning if the key is missing or the file is absent.
+static float read_rope_theta_from_config(const std::string & st_path) {
+    const std::string cfg_path = config_json_path(st_path);
 
     FILE * f = std::fopen(cfg_path.c_str(), "r");
     if (!f) {
@@ -508,6 +522,39 @@ static float read_rope_theta_from_config(const std::string & st_path) {
     return val;
 }
 
+// DFlash fields from config.json: the target layers the drafter was trained
+// on (target_layer_ids) and its mask token (mask_token_id), looked up under
+// dflash_config first and then at the top level, as convert_dflash_to_gguf.py
+// does. Absent fields stay empty / -1, so the target derives the layers from
+// the count and keeps its own mask token.
+struct DFlashConfigFields {
+    std::vector<int> target_layer_ids;
+    int mask_token_id = -1;
+};
+
+static DFlashConfigFields read_dflash_config(const std::string & st_path) {
+    DFlashConfigFields out;
+    std::ifstream f(config_json_path(st_path));
+    if (!f) return out;
+    const nlohmann::json cfg = nlohmann::json::parse(f, nullptr, /*allow_exceptions=*/false);
+    if (!cfg.is_object()) return out;
+    const auto dfc = cfg.find("dflash_config");
+    auto field = [&](const char * key) -> const nlohmann::json * {
+        if (dfc != cfg.end() && dfc->is_object() && dfc->contains(key)) return &(*dfc)[key];
+        const auto it = cfg.find(key);
+        return it != cfg.end() ? &*it : nullptr;
+    };
+    if (const nlohmann::json * ids = field("target_layer_ids"); ids && ids->is_array()) {
+        for (const auto & v : *ids) {
+            if (!v.is_number_integer()) { out.target_layer_ids.clear(); break; }
+            out.target_layer_ids.push_back(v.get<int>());
+        }
+    }
+    if (const nlohmann::json * mask = field("mask_token_id"); mask && mask->is_number_integer())
+        out.mask_token_id = mask->get<int>();
+    return out;
+}
+
 } // namespace
 
 bool load_draft_safetensors(const std::string & path,
@@ -539,8 +586,15 @@ bool load_draft_safetensors(const std::string & path,
     const uint8_t * blob = (const uint8_t *)mm.addr + 8 + header_len;
     const size_t    blob_len = mm.len - 8 - header_len;
 
-    // ── 3. Allocate ggml context big enough for 5 layers × 11 + 3 top ─
-    const int n_layers    = LUCE_DRAFT_LAYERS;
+    // Draft model dims come from the safetensors header. The draft is an
+    // independent transformer: Qwen3.6-27B target metadata reports
+    // head_dim=256/n_head_kv=4, while the DFlash draft tensors are
+    // head_dim=128/n_head_kv=8. The header already contains the authoritative
+    // tensor shapes, so infer from that instead of inheriting target dims.
+    if (!infer_draft_dims_from_safetensors(st, out)) return false;
+    const int n_layers = out.n_layer;
+
+    // ── 3. Allocate ggml context: 11 tensors per layer + 3 top ────
     const int n_tensors   = 3 + 11 * n_layers;  // with some headroom below
     ggml_init_params ip{};
     ip.mem_size   = (size_t)(n_tensors + 16) * ggml_tensor_overhead();
@@ -549,14 +603,9 @@ bool load_draft_safetensors(const std::string & path,
     out.ctx = ggml_init(ip);
     if (!out.ctx) { set_last_error("ggml_init failed for draft ctx"); return false; }
     out.backend = backend;
-    out.n_layer   = n_layers;
 
-    // Draft model dims come from the safetensors header. The draft is an
-    // independent transformer: Qwen3.6-27B target metadata reports
-    // head_dim=256/n_head_kv=4, while the DFlash draft tensors are
-    // head_dim=128/n_head_kv=8. The header already contains the authoritative
-    // tensor shapes, so infer from that instead of inheriting target dims.
-    if (!infer_draft_dims_from_safetensors(st, out)) return false;
+    const DFlashConfigFields dflash_cfg = read_dflash_config(path);
+    out.capture_layer_ids = dflash_cfg.target_layer_ids;
     out.rope_theta = read_rope_theta_from_config(path);
     if (out.rope_theta == 0.0f) {
         set_last_error("draft safetensors: rope_theta missing from config.json — cannot load");
@@ -564,19 +613,20 @@ bool load_draft_safetensors(const std::string & path,
     }
     if (target) {
         out.mask_token_id = target->mask_token_id;
+        // The drafter's own mask token wins, as in load_draft_gguf: the
+        // Qwen3.5-4B/9B drafters use 248077, not the target-side default.
+        if (dflash_cfg.mask_token_id >= 0) {
+            if (target->n_vocab > 0 && dflash_cfg.mask_token_id >= target->n_vocab) {
+                set_last_error("draft safetensors: dflash_config.mask_token_id outside the target vocab");
+                return false;
+            }
+            out.mask_token_id = dflash_cfg.mask_token_id;
+        }
         if (out.n_embd != target->n_embd) {
             char buf[256];
             std::snprintf(buf, sizeof(buf),
                 "draft hidden size %d does not match target hidden size %d",
                 out.n_embd, target->n_embd);
-            set_last_error(buf);
-            return false;
-        }
-        if (out.n_target_layers != target->n_capture_layers) {
-            char buf[256];
-            std::snprintf(buf, sizeof(buf),
-                "draft fc target layers %d does not match target capture layers %d",
-                out.n_target_layers, target->n_capture_layers);
             set_last_error(buf);
             return false;
         }

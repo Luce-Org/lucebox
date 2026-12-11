@@ -484,6 +484,24 @@ bool Qwen35LayerSplitAdapter::load_draft() {
                      cfg_.draft_gpu, luce_last_error());
         return false;
     }
+    // The shards keep their derived capture layers, so the drafter must read
+    // exactly those.
+    {
+        const TargetWeights & shard_w = shards_.front().weights;
+        TargetWeights expected;
+        expected.n_layer = shard_w.n_layer;
+        expected.n_capture_layers = shard_w.n_capture_layers;
+        expected.capture_layer_ids = shard_w.capture_layer_ids;
+        std::string err;
+        const std::vector<int> & have = shard_w.capture_layer_ids;
+        if (!resolve_drafter_capture_layers(draft_weights_, expected, err) ||
+            expected.capture_layer_ids != have) {
+            std::fprintf(stderr,
+                "[target-split] drafter reads target layers the split target "
+                "does not capture%s%s\n", err.empty() ? "" : ": ", err.c_str());
+            return false;
+        }
+    }
     if (cfg_.draft_swa_window > 0) {
         const DraftSwaOverrideResult swa =
             apply_draft_swa_window_override(

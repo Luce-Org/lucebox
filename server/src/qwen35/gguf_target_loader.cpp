@@ -53,12 +53,14 @@
 #include "common/gguf_bounds.h"
 #include "glue_fusions.h"
 
+#include <algorithm>
 #include <cinttypes>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <string>
+#include <utility>
 #include <vector>
 
 #if !defined(_WIN32)
@@ -323,6 +325,45 @@ bool verify_target_derived_scalars(const TargetWeights & out, std::string & err)
 }
 } // namespace
 
+std::vector<int> derive_capture_layer_ids(int n_layer, int n_capture) {
+    if (n_capture <= 0) return {};
+    const int step = n_capture > 1 ? std::max(0, (n_layer - 2) / (n_capture - 1)) : 0;
+    std::vector<int> ids((size_t)n_capture);
+    for (int k = 0; k < n_capture; k++) ids[(size_t)k] = 1 + k * step;
+    return ids;
+}
+
+bool resolve_drafter_capture_layers(const DraftWeights & dw, TargetWeights & w,
+                                    std::string & err) {
+    const int n = dw.n_target_layers;
+    if (n <= 0) return true;   // the drafter does not say: keep the target's
+    if (!dw.capture_layer_ids.empty() && (int)dw.capture_layer_ids.size() != n) {
+        err = "drafter target_layer_ids has " +
+              std::to_string(dw.capture_layer_ids.size()) +
+              " entries but its fc reads " + std::to_string(n) + " layers";
+        return false;
+    }
+    std::vector<int> ids = dw.capture_layer_ids.empty()
+        ? derive_capture_layer_ids(w.n_layer, n)
+        : dw.capture_layer_ids;
+    for (size_t k = 0; k < ids.size(); k++) {
+        if (ids[k] < 0 || ids[k] >= w.n_layer) {
+            err = "drafter target layer " + std::to_string(ids[k]) +
+                  " is outside the " + std::to_string(w.n_layer) + "-layer target";
+            return false;
+        }
+        if (k > 0 && ids[k] <= ids[k - 1]) {
+            err = "drafter target layers are not increasing (" +
+                  std::to_string(n) + " layers in a " +
+                  std::to_string(w.n_layer) + "-layer target)";
+            return false;
+        }
+    }
+    w.n_capture_layers = n;
+    w.capture_layer_ids = std::move(ids);
+    return true;
+}
+
 bool load_target_gguf(const std::string & path,
                       ggml_backend_t       backend,
                       TargetWeights &      out) {
@@ -567,13 +608,9 @@ bool load_target_gguf_partial(const std::string & path,
     out.im_end_id    = find_token_id(gctx, "<|im_end|>");
     out.tool_response_id = find_token_id(gctx, "<tool_response>");
 
-    // Compute capture layer IDs: evenly spaced through the target layers.
-    // step = (n_layer - 2) / (N - 1), ids[k] = 1 + k * step.
-    {
-        const int N = out.n_capture_layers;
-        const int step = ((int)n_layer - 2) / (N - 1);
-        for (int k = 0; k < N; k++) out.capture_layer_ids[k] = 1 + k * step;
-    }
+    // Capture layer IDs: evenly spaced through the target layers. A drafter
+    // with its own layers replaces them after it loads.
+    out.capture_layer_ids = derive_capture_layer_ids((int)n_layer, out.n_capture_layers);
 
     out.layers.assign((size_t)n_layer, TargetLayer{});
 
