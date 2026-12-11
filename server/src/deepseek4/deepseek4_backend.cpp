@@ -5343,13 +5343,24 @@ int DeepSeek4Backend::do_prefill(const std::vector<int32_t> & tokens,
             // find less free memory than the first. Run the leading bands that
             // fit, and the rest as the next pass: a split never changes which
             // bands run layer-major, or how. Cluster ranks plan their passes
-            // alike, so they keep whole passes.
+            // alike, so they keep whole passes; a dense-owner split takes
+            // rank 0's count, as rank 1 holds no residual.
             const bool cluster_ranks = cache_.cluster_rt && cache_.cluster_rt->size() > 1;
-            if (layer_major && bands.size() > 2 && !cluster_ranks) {
+            const bool dense_split = cluster_ranks && ds4_cluster_dense_mode(*cache_.cluster_rt);
+            if (layer_major && bands.size() > 2 && (!cluster_ranks || dense_split)) {
                 const int tail_if_last = replay && i + span == replay_from &&
                     n_total - replay_from >= DS4_MIN_LAYER_MAJOR_PREFILL_TOKENS ? n_total - replay_from : 0;
-                const int run = deepseek4_layer_major_pass_bands(
+                int run = deepseek4_layer_major_pass_bands(
                     bands, tail_if_last, deepseek4_layer_major_device_rows(cfg_.device.gpu, w_));
+                if (dense_split) {
+                    std::vector<int32_t> runs;
+                    std::string err;
+                    if (!ds4_cluster_allgather_i32(*cache_.cluster_rt, backend_, run, runs, &err)) {
+                        std::fprintf(stderr, "[deepseek4-cluster] pass agreement failed: %s\n", err.c_str());
+                        return -1;
+                    }
+                    run = runs[0];
+                }
                 pass_rest.assign(bands.begin() + run, bands.end());
                 bands.resize((size_t) run);
                 for (int n : pass_rest) span -= n;
