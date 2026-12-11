@@ -2120,6 +2120,7 @@ struct DeepSeek4MlaLaneBindings {
     ggml_tensor * raw_history = nullptr;
     int n_raw_history = 0;
     ggml_tensor * comp_history = nullptr;
+    ggml_tensor * comp_history_f16 = nullptr;
     int n_comp_history = 0;
     ggml_tensor * index_comp_history = nullptr;
     int n_index_comp_history = 0;
@@ -2797,17 +2798,24 @@ static ggml_tensor * build_mla_attention_lane_core(
         ? lane.comp_history : comp_kv_source;
     ggml_tensor * index_comp_history_source = gathered_history
         ? lane.index_comp_history : index_comp_kv_source;
+    ggml_tensor * gathered_emitted_comp = nullptr;
     if (gathered_emits_comp) {
         // Gather through the post-update source to make the compressor write a
         // graph dependency.  Reading the F16 cache row preserves ordinary q=1
         // rounding at a boundary instead of feeding the transient F32 pool.
-        ggml_tensor * emitted = ggml_get_rows(
+        gathered_emitted_comp = ggml_get_rows(
             ctx, comp_kv_source, lane.comp_read_rows);
-        comp_history_source = lane.comp_history
-            ? ggml_concat(ctx, lane.comp_history, emitted, 1) : emitted;
+        if (!lane.comp_history) {
+            comp_history_source = gathered_emitted_comp;
+        }
         if (ratio == 4 || (w.shared_index_topk && lane.index_comp_history)) {
             ggml_tensor * index_emitted = ggml_get_rows(
                 ctx, index_comp_kv_source, lane.index_comp_read_rows);
+            if (lane.index_comp_history &&
+                lane.index_comp_history->type == GGML_TYPE_F16) {
+                index_emitted = ds4_cast_if_needed(
+                    ctx, index_emitted, GGML_TYPE_F16);
+            }
             index_comp_history_source = lane.index_comp_history
                 ? ggml_concat(ctx, lane.index_comp_history, index_emitted, 1)
                 : index_emitted;
@@ -2908,7 +2916,7 @@ static ggml_tensor * build_mla_attention_lane_core(
     if (!indexer_topk && !external_selection && cached_inputs && cached_inputs->identity_rows &&
         masked_kv && n_tokens == 1 && attention_impl == DeepSeek4AttentionImpl::Explicit &&
         w.shared_index_topk && head_dim == 512 && n_rot == 64 && !image_spans.size &&
-        !gathered_history && cached_inputs->padded_comp > 1 &&
+        cached_inputs->padded_comp > 1 &&
         cached_inputs->padded_comp <= (int) cached_inputs->identity_rows->ne[0]) {
         indexer_topk = ggml_view_2d(ctx, cached_inputs->identity_rows,
                                     cached_inputs->padded_comp, 1,
@@ -3075,9 +3083,42 @@ static ggml_tensor * build_mla_attention_lane_core(
         (old_rows_scratch_f16 || n_comp_attn > 1) &&
         !ds4_env_flag("GGML_CUDA_MLA_NO_SPLIT_KV") &&
         !ds4_env_flag("GGML_DS4_FA_NO_SPLIT_KV");
+    // Paged gathered decode with a V4.1 shared top-k selection: consume the
+    // kv_source-shared F16 compressed stage and any newly emitted row directly
+    // via split-KV segments, eliminating both per-layer O(context) concats.
+    const bool gathered_segmented_f16_kv =
+        gathered_history && w.shared_index_topk && has_selection &&
+        n_tokens == 1 && head_dim == 512 && n_rot == 64 && !image_spans.size &&
+        lane.comp_history_f16 && lane.comp_history_f16->type == GGML_TYPE_F16 &&
+        n_comp_attn > 1 &&
+        n_comp_attn == lane.n_comp_history + (gathered_emits_comp ? 1 : 0) &&
+        (!gathered_emits_comp || (lane.n_comp_history > 0 && gathered_emitted_comp)) &&
+        !old_rows_scratch && !old_rows_scratch_f16 &&
+        segmented_kv_enabled &&
+        !ds4_env_flag("GGML_CUDA_MLA_NO_SPLIT_KV") &&
+        !ds4_env_flag("GGML_DS4_FA_NO_SPLIT_KV");
+    const bool use_segmented_f16_kv =
+        segmented_sparse_f16_kv || gathered_segmented_f16_kv;
     ggml_tensor * segmented_kv_comp = nullptr;
     ggml_tensor * segmented_kv_tail = nullptr;
-    if (fused_explicit_f16_kv || fused_sparse_f16_kv) {
+    if (gathered_segmented_f16_kv) {
+        kv_attn = ds4_cast_if_needed(ctx, kv_attn, GGML_TYPE_F16);
+        if (gathered_emits_comp) {
+            segmented_kv_comp = ggml_view_2d(
+                ctx, lane.comp_history_f16, head_dim, lane.n_comp_history,
+                lane.comp_history_f16->nb[1], 0);
+            segmented_kv_tail = ds4_cast_if_needed(
+                ctx, gathered_emitted_comp, GGML_TYPE_F16);
+        } else {
+            segmented_kv_comp = ggml_view_2d(
+                ctx, lane.comp_history_f16, head_dim, n_comp_attn - 1,
+                lane.comp_history_f16->nb[1], 0);
+            segmented_kv_tail = ggml_view_2d(
+                ctx, lane.comp_history_f16, head_dim, 1,
+                lane.comp_history_f16->nb[1],
+                (size_t) (n_comp_attn - 1) * lane.comp_history_f16->nb[1]);
+        }
+    } else if (fused_explicit_f16_kv || fused_sparse_f16_kv) {
         // DS4's persistent MLA caches are already F16. Feed those tensors
         // directly to the attention implementation instead of casting the
         // entire long-context cache to F32 on every verifier step.
@@ -3135,6 +3176,10 @@ static ggml_tensor * build_mla_attention_lane_core(
                 segmented_sparse_f16_kv ? "yes" : "no");
         }
     } else {
+        if (gathered_emits_comp && lane.comp_history && gathered_emitted_comp) {
+            comp_history_source = ggml_concat(
+                ctx, lane.comp_history, gathered_emitted_comp, 1);
+        }
         if (n_comp_attn > 0 && comp_history_source) {
             ggml_tensor * comp = ggml_view_2d(
                 ctx, comp_history_source, head_dim, n_comp_attn,
@@ -3546,10 +3591,10 @@ static ggml_tensor * build_mla_attention_lane_core(
             // long prefill streams F32 rows unless f16_sparse_prefill is on.
             ggml_tensor * kv_fa =
                 (fused_sparse_f16_kv || f16_sparse_prefill ||
-                 explicit_selection_f16_kv)
+                 explicit_selection_f16_kv || gathered_segmented_f16_kv)
                 ? kv_attn
                 : ds4_cast_if_needed(ctx, kv_attn, GGML_TYPE_F32);
-            const int materialized_kv_rows = segmented_sparse_f16_kv
+            const int materialized_kv_rows = use_segmented_f16_kv
                 ? n_raw : n_attn;
             ggml_tensor * k_fa = ggml_reshape_3d(
                 ctx, kv_fa, head_dim, materialized_kv_rows, 1);
@@ -3577,7 +3622,7 @@ static ggml_tensor * build_mla_attention_lane_core(
                     : attention_impl == DeepSeek4AttentionImpl::SparseFlash
                         ? w.n_indexer_top_k : 0,
                 32);
-            if (segmented_sparse_f16_kv) {
+            if (use_segmented_f16_kv) {
                 GGML_ASSERT(segmented_kv_comp && segmented_kv_tail);
                 ggml_flash_attn_ext_set_ds4_kv_segments(
                     context, segmented_kv_comp, segmented_kv_tail);
@@ -10399,6 +10444,7 @@ bool deepseek4_paged_gathered_step(
     add_stage(ex->paged_i32);
     add_stage(ex->paged_i64);
     add_stage(ex->paged_gather);
+    add_stage(fg->identity_rows);
     if (bucket_history) add_stage(fg->mask_bundle);
     if (token_ids) {
         for (const ggml_tensor * ids : fg->hash_ids) add_stage(ids);
@@ -10482,17 +10528,19 @@ bool deepseek4_paged_gathered_step(
                 px.raw_off - ex->paged[(size_t) il * lanes].raw_off + row.raw_history.size();
             bundle_i64[(size_t) px.i64_base + 0] =
                 std::max<int64_t>(row.raw_scatter, 0);
-            if (ratio > 0 && px.comp_off >= 0) {
-                if (px.comp_off + px.comp_n > ex->paged_gather_n ||
-                    (int64_t) row.compressed_history.size() > px.comp_n) {
-                    return false;
-                }
-                for (size_t i = 0; i < row.compressed_history.size(); ++i) {
-                    const int32_t value =
-                        (int32_t) row.compressed_history[i];
-                    bundle_gather[(size_t) px.comp_off + i] = value;
-                    if (px.index_off >= 0) {
-                        bundle_gather[(size_t) px.index_off + i] = value;
+            if (ratio > 0) {
+                if (px.comp_off >= 0) {
+                    if (px.comp_off + px.comp_n > ex->paged_gather_n ||
+                        (int64_t) row.compressed_history.size() > px.comp_n) {
+                        return false;
+                    }
+                    for (size_t i = 0; i < row.compressed_history.size(); ++i) {
+                        const int32_t value =
+                            (int32_t) row.compressed_history[i];
+                        bundle_gather[(size_t) px.comp_off + i] = value;
+                        if (px.index_off >= 0) {
+                            bundle_gather[(size_t) px.index_off + i] = value;
+                        }
                     }
                 }
                 const int64_t cw = std::max<int64_t>(row.compressed_scatter, 0);
@@ -10531,6 +10579,16 @@ bool deepseek4_paged_gathered_step(
     if (bucket_history) {
         set_paged_input(fg->mask_bundle, mask_values.data(),
                         mask_values.size() * sizeof(float));
+    }
+    if (fg->identity_rows) {
+        static thread_local std::vector<int32_t> paged_identity;
+        const size_t n_id = (size_t) fg->identity_rows->ne[0];
+        if (paged_identity.size() != n_id) {
+            paged_identity.resize(n_id);
+            for (size_t i = 0; i < n_id; ++i) paged_identity[i] = (int32_t) i;
+        }
+        set_paged_input(fg->identity_rows, paged_identity.data(),
+                        paged_identity.size() * sizeof(int32_t));
     }
     if (token_ids) {
         for (int il = 0; il < w.n_layer; ++il) {
