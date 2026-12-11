@@ -76,6 +76,13 @@ bool deepseek4_mix_mmq_prefill_default(
 ggml_mixed_mmq_policy deepseek4_mix_mmq_prefill_policy(
     PrefillAttentionMode mode, const char * gcn_arch, const char * explicit_value);
 
+inline int deepseek4_max_paged_sequences(bool streamed_experts) {
+    return streamed_experts
+        ? std::min(DEEPSEEK4_MAX_PAGED_SEQUENCES,
+                   MoeStreamedMailbox::kMaxTokens)
+        : DEEPSEEK4_MAX_PAGED_SEQUENCES;
+}
+
 class DeepSeek4Backend : public ModelBackend, public IClusterParticipant {
 public:
     explicit DeepSeek4Backend(DeepSeek4BackendConfig cfg);

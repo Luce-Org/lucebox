@@ -4211,6 +4211,15 @@ static void upload_slot_qsa(Qwen4ExpCache * const * caches,
     in.set(ws.qsa_positions, in.i32.data(), in.i32.size() * sizeof(int32_t));
 }
 
+// Rows per product: the matvec batch (MMVQ_MAX_BATCH_SIZE) whose per-row arithmetic is the one-row product's.
+constexpr int kVerifyGroupRows = 8;
+// One device takes groups of up to sixteen rows (ggml_backend_cuda_set_mmvq_invariant_max_ncols, the same per-row
+// arithmetic): each group reads the dense weights once and the union of its rows' experts once, so four slots of
+// four rows read them once a step instead of twice. Split mode keeps groups of kVerifyGroupRows, at least two,
+// whose layers interleave across the two devices.
+constexpr int kVerifyWideGroupRows = 16;   // MMVQ_INVARIANT_MAX_BATCH_SIZE
+int verify_group_rows(bool split) { return split ? kVerifyGroupRows : kVerifyWideGroupRows; }
+
 static MoeSplitPlan qwen4exp_batched_split_plan(const Qwen4ExpWeights & w, const Qwen4ExpCache & cache,
                                                 int n_slots, int rows_per_slot, bool is_verify) {
     MoeSplitTopology topo;
@@ -4453,23 +4462,39 @@ static bool build_batched_decode_nodes(ggml_backend_t backend, ggml_context * ct
         }
     }
 
-    ggml_tensor * mixed = nullptr, * res_hc = nullptr;
-    if (lb.hcb) {
+    ggml_tensor * res_hc = nullptr;
+    if (n_groups > 1 && n_slots > kVerifyGroupRows) {
+        // Keep split LM-head products within kVerifyGroupRows (8) per group so
+        // RDNA4 output-tail splitting and 8-column batch-invariant MMVQ apply.
+        const bool group_split_lm_head = w.output_tail != nullptr &&
+                                         (split_plan.split_moe_experts || caches[0]->remote_layers > 0);
+        ws.logits = nullptr;
         for (SlotGroup & G : groups) {
-            ggml_tensor * m = lb.output_mix(G.res_hc, G.xn_next, &G.pend);
-            mixed = mixed ? ggml_concat(ctx, mixed, m, 1) : m;
+            ggml_tensor * g_logits = build_lm_head(
+                ctx, gf, w, lb.output_mix(G.res_hc, G.xn_next, &G.pend),
+                group_split_lm_head ? &ws.expert_nodes : nullptr);
+            ws.logits = ws.logits ? ggml_concat(ctx, ws.logits, g_logits, 1) : g_logits;
             res_hc = res_hc ? ggml_concat(ctx, res_hc, G.res_hc, 2) : G.res_hc;
         }
     } else {
-        ggml_tensor * xn_next = nullptr;
-        for (const SlotGroup & G : groups) {
-            xn_next = !G.xn_next ? nullptr : xn_next ? ggml_concat(ctx, xn_next, G.xn_next, 2) : G.xn_next;
-            res_hc = res_hc ? ggml_concat(ctx, res_hc, G.res_hc, 2) : G.res_hc;
+        ggml_tensor * mixed = nullptr;
+        if (lb.hcb) {
+            for (SlotGroup & G : groups) {
+                ggml_tensor * m = lb.output_mix(G.res_hc, G.xn_next, &G.pend);
+                mixed = mixed ? ggml_concat(ctx, mixed, m, 1) : m;
+                res_hc = res_hc ? ggml_concat(ctx, res_hc, G.res_hc, 2) : G.res_hc;
+            }
+        } else {
+            ggml_tensor * xn_next = nullptr;
+            for (const SlotGroup & G : groups) {
+                xn_next = !G.xn_next ? nullptr : xn_next ? ggml_concat(ctx, xn_next, G.xn_next, 2) : G.xn_next;
+                res_hc = res_hc ? ggml_concat(ctx, res_hc, G.res_hc, 2) : G.res_hc;
+            }
+            mixed = lb.output_mix(res_hc, xn_next);
         }
-        mixed = lb.output_mix(res_hc, xn_next);
+        ws.logits = build_lm_head(ctx, gf, w, mixed,
+                                  split_plan.split_lm_head ? &ws.expert_nodes : nullptr);
     }
-    ws.logits = build_lm_head(ctx, gf, w, mixed,
-                              split_plan.split_lm_head ? &ws.expert_nodes : nullptr);
     ggml_set_output(ws.logits);
     ggml_build_forward_expand(gf, ws.logits);
     // Each slot's greedy pick: a greedy slot reads one id instead of its vocabulary row (1 MB).
@@ -4776,14 +4801,6 @@ Qwen4ExpForwardResult qwen4exp_forward_batched(
 
 namespace {
 
-// Rows per product: the matvec batch (MMVQ_MAX_BATCH_SIZE) whose per-row arithmetic is the one-row product's.
-constexpr int kVerifyGroupRows = 8;
-// One device takes groups of up to sixteen rows (ggml_backend_cuda_set_mmvq_invariant_max_ncols, the same per-row
-// arithmetic): each group reads the dense weights once and the union of its rows' experts once, so four slots of
-// four rows read them once a step instead of twice. Split mode keeps groups of kVerifyGroupRows, at least two,
-// whose layers interleave across the two devices.
-constexpr int kVerifyWideGroupRows = 16;   // MMVQ_INVARIANT_MAX_BATCH_SIZE
-int verify_group_rows(bool split) { return split ? kVerifyGroupRows : kVerifyWideGroupRows; }
 // The candidates the memory plan reserves per row: a top_k sampler with a penalty asks for twice its power-of-two
 // cover (sample_logits_top_n), 64 for the cards' top_k 20.
 constexpr int kPlanTopN = 64;

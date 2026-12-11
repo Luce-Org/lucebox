@@ -270,7 +270,8 @@ std::vector<float> verify_rows(ggml_backend_t be, const Qwen4ExpWeights & w, Qwe
     upload_slot_qsa(caches, pos0, spans, R, ws, qsa_inputs);
     qsa_inputs.finish();
     {
-        const ScopedCudaGraphOverrides invariant(false, 0, false, 0, /*mmvq_batch_invariant=*/true);
+        const ScopedCudaGraphOverrides invariant(false, 0, false, 0, /*mmvq_batch_invariant=*/true,
+                                                 /*mmvq_invariant_max_ncols=*/verify_group_rows(false));
         CHECK(ggml_backend_graph_compute(be, g.gf) == GGML_STATUS_SUCCESS);
     }
     std::vector<float> y((size_t) w.n_embd * T);
@@ -348,7 +349,9 @@ int main() {
         // a decode step of four slots.
         for (const Case & cs : std::vector<Case>{
                 {4, {2558, 40}, 4}, {4, {2049, 3001}, 6}, {4, {2050, 2051}, 7}, {8, {2503}, 8},
-                {2, {2302, 2303, 100, 2050}, 5}, {1, {2559, 40, 2051, 3003}, 3}}) {
+                {2, {2302, 2303, 100, 2050}, 5}, {1, {2559, 40, 2051, 3003}, 3},
+                {1, {10, 40, 2051, 3003, 120, 2559, 2050, 80, 3100}, 4},
+                {1, {10, 40, 2051, 3003, 120, 2559, 2050, 80, 3100, 2048}, 4}}) {
             for (const bool copied : {false, true}) {
                 ok &= run(be, w, cs, copied, rng);
                 ++cases;

@@ -3212,6 +3212,15 @@ bool DeepSeek4Backend::init() {
     if (env_flag_enabled("LUCE_DS4_MOE_TP") && !init_moe_tensor_parallel()) {
         return false;
     }
+    if (cfg_.paged_attention && moe_hybrid_ &&
+        cfg_.max_concurrency >
+            deepseek4_max_paged_sequences(moe_hybrid_->streams_cold_experts())) {
+        std::fprintf(stderr,
+            "[deepseek4] streamed-expert paged serving supports at most %d "
+            "concurrent slots (requested %d)\n",
+            deepseek4_max_paged_sequences(true), cfg_.max_concurrency);
+        return false;
+    }
     if (cfg_.paged_attention && expert_runtime_.compute) {
         std::fprintf(stderr,
             "[deepseek4] paged serving cannot use the out-of-process expert "

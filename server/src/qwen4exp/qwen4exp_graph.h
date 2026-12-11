@@ -18,6 +18,7 @@
 
 #include "qwen4exp_internal.h"
 #include "qwen4exp_cache.h"
+#include "common/paged_attention_config.h"
 #include "common/sampler.h"
 
 #include "ggml.h"
@@ -46,8 +47,8 @@ constexpr int64_t kQwen4ExpStableQsaMaxCtx = 262144;
 // kQwen4ExpStableQsaMaxCtx).
 int64_t qwen4exp_kv_bucket(int64_t max_ctx, int64_t kv_len, bool qsa);
 
-// The multi-slot decode graph's row ceiling: up to 10 concurrent users (RDNA3 MMID groups by 4).
-constexpr int kQwen4ExpMaxBatchedSlots = 10;
+// The multi-slot decode graph's row ceiling: unified across all models.
+constexpr int kQwen4ExpMaxBatchedSlots = LUCE_MAX_CONCURRENCY;
 // The rows per slot of a batched verify (qwen4exp_verify_batched): a pending token and three drafts. Two slots fill one
 // batch-invariant product (8 rows).
 constexpr int kQwen4ExpBatchedVerifyRows = 4;

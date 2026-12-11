@@ -550,13 +550,13 @@ static bool ds4_build_fused_verify_graph(
             if (layer_rows.size() != (size_t) q) return false;
         }
     }
-    // A step that packs chronological prompt rows keeps the established
-    // per-column arithmetic: dense projections run in parts sized by weight
-    // type (ROCmFP4 sixteen columns on the gfx1151 weight-reuse kernel,
+    // Steps that pack chronological prompt rows or exceed eight rows keep the
+    // established per-column arithmetic: dense projections run in parts sized by
+    // weight type (ROCmFP4 sixteen columns on the gfx1151 weight-reuse kernel,
     // narrow F16 eight on MMVF, four otherwise), all bit-identical per column
     // to the single-lane kernels, and routed experts run in parts of at most
-    // eight rows on the multi-token expert kernel. A round with one row per
-    // sequence keeps its unpartitioned graph.
+    // eight rows on the multi-token expert kernel. Decode-only rounds of up to
+    // eight rows keep the unpartitioned graph.
     int projection_columns = 0;
     int moe_columns = 0;
     if (paged_mode && !hybrid) {
@@ -568,7 +568,7 @@ static bool ds4_build_fused_verify_graph(
             if (std::find(active_slots.begin(), active_slots.end(), row.slot) == active_slots.end())
                 active_slots.push_back(row.slot);
         }
-        if (active_rows > (int)active_slots.size()) {
+        if (active_rows > (int)active_slots.size() || active_rows > 8) {
             projection_columns = 4;
             // The multi-token expert kernel gives every token its own warp
             // with a fixed per-row K traversal, so a part's arithmetic does

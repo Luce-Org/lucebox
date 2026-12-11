@@ -325,6 +325,10 @@ std::string check_feature_compatibility(
     if (args.max_concurrency < 1) {
         return "--max-concurrency must be at least 1";
     }
+    if (args.max_concurrency > LUCE_MAX_CONCURRENCY) {
+        return "--max-concurrency must be at most " +
+               std::to_string(LUCE_MAX_CONCURRENCY);
+    }
     if (args.max_concurrency > 1) {
         // Concurrent serving compresses on the scheduler's PFlash thread,
         // which only dense Qwen3.5 has; any other model would serve every
@@ -336,8 +340,6 @@ std::string check_feature_compatibility(
         if (!args.paged_attention) {
             if (arch != "qwen4exp")
                 return "--max-concurrency requires --paged-attention";
-            if (args.max_concurrency > 10)
-                return "qwen4exp full-cache concurrency supports at most 10 slots";
             if (args.kv_pool_tokens != 0)
                 return "qwen4exp full-cache concurrency does not use --kv-pool-tokens";
             if (args.device.max_ctx <= 0)
@@ -345,14 +347,6 @@ std::string check_feature_compatibility(
             if (args.device.is_layer_split() || args.device.is_tensor_parallel() ||
                 args.remote_target_shard.enabled())
                 return "qwen4exp full-cache concurrency requires one local target device";
-        }
-        // Qwen's graph is qualified through 64 lanes. DeepSeek's gathered
-        // whole-model graph has a smaller, separately qualified ceiling.
-        const int max_slots = arch_is_deepseek4_family(arch)
-            ? DEEPSEEK4_MAX_PAGED_SEQUENCES : 64;
-        if (args.max_concurrency > max_slots) {
-            return "--max-concurrency must be at most " +
-                   std::to_string(max_slots) + " for " + arch;
         }
         // Physical capacity is memory-derived and capped independently of the
         // logical slot count, so max-concurrency no longer multiplies max_ctx
