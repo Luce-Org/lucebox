@@ -430,10 +430,16 @@ TEST_CASE(ChainSampledVerifyFixture, top_candidates_draw_like_the_row) {
     wide.temp = 0.6f; wide.top_k = 40; wide.rep_pen = 1.1f; wide.freq_pen = 0.3f;
     SamplerCfg pow2;     // a power-of-two top_k: candidates beyond it, or no draw could settle
     pow2.temp = 0.8f; pow2.top_p = 0.95f; pow2.top_k = 32;
+    SamplerCfg greedy_pres;  // greedy non-thinking (e.g. Qwen4-35B with card presence_penalty)
+    greedy_pres.temp = 0.0f; greedy_pres.pres_pen = 1.5f;
+    SamplerCfg greedy_rep;
+    greedy_rep.temp = 0.0f; greedy_rep.rep_pen = 1.15f; greedy_rep.freq_pen = 0.3f;
     CHECK(sample_logits_top_n(think, vocab) == 32);
     CHECK(sample_logits_top_n(no_think, vocab) == 64);
     CHECK(sample_logits_top_n(wide, vocab) == 128);
     CHECK(sample_logits_top_n(pow2, vocab) == 64);
+    CHECK(sample_logits_top_n(greedy_pres, vocab) == 32);
+    CHECK(sample_logits_top_n(greedy_rep, vocab) == 32);
     SamplerCfg greedy, no_k, raising;
     no_k.temp = 1.0f;
     raising.temp = 1.0f; raising.top_k = 20; raising.pres_pen = -0.5f;   // a negative penalty raises a logit
@@ -460,7 +466,7 @@ TEST_CASE(ChainSampledVerifyFixture, top_candidates_draw_like_the_row) {
         std::vector<int32_t> history;
         for (int i = 0; i < 24; ++i) history.push_back(order[(size_t) (i * 3) % 70]);
         for (int i = 0; i < 8; ++i) history.push_back((int32_t) (gen() % vocab));
-        for (const SamplerCfg * cfg : {&think, &no_think, &wide, &pow2}) {
+        for (const SamplerCfg * cfg : {&think, &no_think, &wide, &pow2, &greedy_pres, &greedy_rep}) {
             const int n = sample_logits_top_n(*cfg, vocab);
             std::vector<int> top(order.begin(), order.begin() + n);
             std::shuffle(top.begin(), top.end(), gen);
