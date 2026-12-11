@@ -55,6 +55,9 @@ struct BackendArgs {
     // Optional: speculative decode draft model (qwen35 only)
     std::optional<std::string> draft_path;
 
+    // Optional: standalone per-layer embedding (engram) table GGUF (qwen4exp only)
+    std::optional<std::string> ple_path;
+
     // Optional: vision projector .gguf (deepseek4 only)
     std::optional<std::string> mmproj_path;
     // Optional: GPU for the vision encoder when it should not share the

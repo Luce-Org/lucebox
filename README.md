@@ -235,15 +235,7 @@ With both chips, `--prefill-drafter-device hip:1` runs the small model on the iG
 
 ## Coding agents
 
-The server speaks the OpenAI and Anthropic APIs, so coding agents connect to it as they are. [`harness/`](harness/) has a launcher for each, and there's a [video of the OpenClaw setup](https://www.youtube.com/watch?v=PysoxVGfvRE):
-
-```bash
-LUCE_SERVER_BIN=server/build-hip/luce_server \
-LUCE_TARGET=models/Qwen3.8-27B-UD-IQ4_XS.gguf \
-LUCE_DRAFT=models/Qwen3.8-27B-DFlash2-Q8_0.gguf \
-MAX_CTX=32768 \
-harness/clients/run_codex.sh
-```
+The server speaks the OpenAI (`/v1/chat/completions`, `/v1/responses`) and Anthropic (`/v1/messages`) APIs, so coding agents (Claude Code, Codex, OpenCode, OpenClaw, etc.) connect directly to `http://127.0.0.1:8080`. See the [API reference](server/docs/API.md) and the [video of the OpenClaw setup](https://www.youtube.com/watch?v=PysoxVGfvRE).
 
 ## Documentation
 
@@ -274,7 +266,7 @@ Lucebox Zero 495 pairs the R9700 with the Ryzen AI MAX+ PRO 495 (128 or 192 GB) 
 
 ## Contributing
 
-We welcome work on HIP and CUDA kernels, speculative decoding, new consumer GPUs and APUs, benchmarks and client harnesses. Open an issue or join us on [Discord](https://discord.gg/yHfswqZmJQ).
+We welcome work on HIP and CUDA kernels, speculative decoding, and new consumer GPUs and APUs. Open an issue or join us on [Discord](https://discord.gg/yHfswqZmJQ).
 
 ## Citation
 

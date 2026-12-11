@@ -141,13 +141,12 @@ RUN cd /src/server/build \
 # of these reuses the cached CUDA layers above and only re-runs the
 # runtime stage's uv sync (~70s) instead of the full ~25-minute build.
 #
-# Host-side Python tooling (lucebox/, harness/) is intentionally not copied
+# Host-side Python tooling is intentionally not copied
 # here: this image is the server. Such tooling can layer on top later via a
 # follow-up COPY directive or a runtime bind-mount during dev.
 COPY pyproject.toml uv.lock README.md /src/
 COPY server/pyproject.toml server/README.md /src/server/
 COPY server/scripts /src/server/scripts
-COPY optimizations/pflash /src/optimizations/pflash
 COPY optimizations/megakernel /src/optimizations/megakernel
 
 # ─── Stage 2: runtime ───────────────────────────────────────────────────────
@@ -176,7 +175,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     && rm -rf /var/lib/apt/lists/*
 
 # uv manages Python 3.12 (required by the workspace) and resolves the
-# luce + pflash members declared in pyproject.toml.
+# luce member declared in pyproject.toml.
 # uv (pinned) copied from the official image rather than `curl | sh`, so the
 # version is fixed and no remote installer script runs at build time.
 COPY --from=ghcr.io/astral-sh/uv:0.11.2 /uv /uvx /usr/local/bin/
@@ -198,12 +197,11 @@ WORKDIR /opt/lucebox-hub
 # benchmark. The host-side `lucebox.sh` is the supported way to drive this
 # image; the Python CLI inside owns all orchestration logic.
 COPY --from=builder /src/pyproject.toml /src/uv.lock /src/README.md /opt/lucebox-hub/
-COPY --from=builder /src/optimizations/pflash /opt/lucebox-hub/optimizations/pflash
 COPY --from=builder /src/optimizations/megakernel/pyproject.toml \
                    /src/optimizations/megakernel/README.md \
                    /opt/lucebox-hub/optimizations/megakernel/
 
-# Host-side Python tooling (lucebox/, harness/) is intentionally absent
+# Host-side Python tooling is intentionally absent
 # here: this image is the server base layer. Such tooling can layer on top
 # later via a follow-up COPY directive or a runtime bind-mount during dev.
 
@@ -258,7 +256,7 @@ RUN printf '%s\n%s\n' \
         > /etc/ld.so.conf.d/lucebox-ggml.conf \
     && ldconfig
 
-# Resolve Python deps for the lucebox CLI and remaining Python benchmark harness.
+# Resolve Python deps for the server scripts.
 # Megakernel is an optional extra and is intentionally skipped — its CUDA
 # extension would require nvcc + matching torch headers in this stage.
 # `--no-cache` keeps wheels from being persisted in the layer; hardlink mode
@@ -266,7 +264,7 @@ RUN printf '%s\n%s\n' \
 # cache is gone by the time the layer commits, so we don't double-pay.
 ENV UV_LINK_MODE=hardlink \
     UV_NO_CACHE=1
-# --no-editable: install workspace members (pflash, lucebox-hub, and the
+# --no-editable: install workspace members (lucebox-hub and the
 # luce server binding) as proper wheels rather than
 # source-linked editable installs. Without this, hatch-vcs's build hook
 # re-fires at runtime when `uv run` re-checks env consistency and tries

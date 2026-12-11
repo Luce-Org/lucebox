@@ -519,9 +519,70 @@ static void set_rows_dual_launch(ggml_backend_cuda_context & ctx, ggml_tensor * 
         <<<num_blocks, CUDA_SET_ROWS_BLOCK_SIZE, 0, ctx.stream()>>>(pa, pb);
 }
 
+template <typename src_t, typename idx_t, typename dst_t>
+static __global__ void k_set_rows_dense_dual(
+        const set_rows_quant_params<idx_t> pa,
+        const set_rows_quant_params<idx_t> pb) {
+    int64_t i = int64_t(blockDim.x) * blockIdx.x + threadIdx.x;
+
+    const bool second = i >= pa.ne_total;
+    if (second) {
+        i -= pa.ne_total;
+        if (i >= pb.ne_total) {
+            return;
+        }
+    }
+    const set_rows_quant_params<idx_t> p = second ? pb : pa;
+
+    uint32_t tmp = (uint32_t) i;
+    uint2    div_mod;
+
+    div_mod           = fast_div_modulo(tmp, p.ne00);
+    const int64_t i00 = div_mod.y;
+    tmp               = div_mod.x;
+
+    div_mod           = fast_div_modulo(tmp, p.ne01);
+    const int64_t i01 = div_mod.y;
+    tmp               = div_mod.x;
+
+    div_mod           = fast_div_modulo(tmp, p.ne02);
+    const int64_t i02 = div_mod.y;
+    const int64_t i03 = div_mod.x;
+
+    const int64_t i12 = fastmodulo((uint32_t) i03, p.ne12_fd);
+    const int64_t i11 = fastmodulo((uint32_t) i02, p.ne11_fd);
+    const int64_t i10 = i01;
+
+    const int64_t dst_row = *(p.src1 + i10*p.s10 + i11*p.s11 + i12*p.s12);
+
+    const src_t * src0_row = (const src_t *) p.src0 + i01*p.s01 + i02*p.s02 + i03*p.s03;
+    dst_t * dst_row_ptr    = (dst_t *)((char *) p.dst + dst_row*p.s1 + i02*p.s2 + i03*p.s3);
+
+    dst_row_ptr[i00] = ggml_cuda_cast<dst_t>(src0_row[i00]);
+}
+
+template <typename idx_t, typename dst_t>
+static void set_rows_dual_dense_launch(ggml_backend_cuda_context & ctx, ggml_tensor * a, ggml_tensor * b) {
+    const set_rows_quant_params<idx_t> pa = make_set_rows_quant_params<idx_t>(a, 1);
+    const set_rows_quant_params<idx_t> pb = make_set_rows_quant_params<idx_t>(b, 1);
+    const int64_t total = pa.ne_total + pb.ne_total;
+    if (total <= 0) {
+        return;
+    }
+    const int num_blocks = (total + CUDA_SET_ROWS_BLOCK_SIZE - 1) / CUDA_SET_ROWS_BLOCK_SIZE;
+    k_set_rows_dense_dual<float, idx_t, dst_t>
+        <<<num_blocks, CUDA_SET_ROWS_BLOCK_SIZE, 0, ctx.stream()>>>(pa, pb);
+}
+
 template <typename idx_t>
 static void set_rows_dual_dispatch(ggml_backend_cuda_context & ctx, ggml_tensor * a, ggml_tensor * b) {
     switch (a->type) {
+        case GGML_TYPE_F32:
+            set_rows_dual_dense_launch<idx_t, float>(ctx, a, b); break;
+        case GGML_TYPE_F16:
+            set_rows_dual_dense_launch<idx_t, half>(ctx, a, b); break;
+        case GGML_TYPE_BF16:
+            set_rows_dual_dense_launch<idx_t, nv_bfloat16>(ctx, a, b); break;
         case GGML_TYPE_Q4_0:
             set_rows_dual_launch<idx_t, block_q4_0, QK4_0, quantize_f32_q4_0_block>(ctx, a, b); break;
         case GGML_TYPE_Q4_1:
@@ -547,10 +608,23 @@ bool ggml_cuda_set_rows_dual_supported(const ggml_tensor * a, const ggml_tensor 
         ggml_get_op_params_i32(b, 0) != 0) {
         return false;
     }
-    if (a->type != b->type || a->data == b->data) {
+    if (a->type != b->type) {
+        return false;
+    }
+    auto overlaps = [](const ggml_tensor * x, const ggml_tensor * y) {
+        const uintptr_t x0 = reinterpret_cast<uintptr_t>(x->data);
+        const uintptr_t y0 = reinterpret_cast<uintptr_t>(y->data);
+        const size_t nx = ggml_nbytes(x);
+        const size_t ny = ggml_nbytes(y);
+        return nx > 0 && ny > 0 && x0 < y0 + ny && y0 < x0 + nx;
+    };
+    if (overlaps(a, b) ||
+        overlaps(a, b->src[0]) || overlaps(a, b->src[1]) ||
+        overlaps(b, a->src[0]) || overlaps(b, a->src[1])) {
         return false;
     }
     switch (a->type) {
+        case GGML_TYPE_F32: case GGML_TYPE_F16: case GGML_TYPE_BF16:
         case GGML_TYPE_Q4_0: case GGML_TYPE_Q4_1: case GGML_TYPE_Q5_0:
         case GGML_TYPE_Q5_1: case GGML_TYPE_Q8_0: case GGML_TYPE_IQ4_NL:
             break;

@@ -62,17 +62,19 @@ std::vector<ggml_fp16_t> dequant_q8_0(const std::vector<uint8_t> & bytes, size_t
 
 struct Case {
     int  S;    // KV length (multiple of FATTN_KQ_STRIDE for the tensor-core route)
-    int  nq;   // query rows (prefill chunk)
+    int  nq;   // query rows (prefill chunk, or 1 for decode)
     bool q8_0; // quantized K/V
     bool expect_tc; // expect the tensor-core route (vs a tile/vec fallback)
     bool sinks;     // exercise the attention-sink path
     float softcap;  // 0 = off
     float tolerance;
+    int  hk = Hk;   // KV heads (hk=2 with Hq=24 gives gqa_ratio=12, hitting gqa_q8_256 decode)
 };
 
 bool run_case(ggml_backend_t gpu, ggml_backend_t cpu, const Case & c, int D) {
     const ggml_type kv_type = c.q8_0 ? GGML_TYPE_Q8_0 : GGML_TYPE_F16;
     const float scale = 1.0f / std::sqrt((float) D);
+    const int hk = c.hk;
 
     ggml_init_params params = { 4u << 20, nullptr, true };
     ggml_context * gctx = ggml_init(params);
@@ -85,8 +87,8 @@ bool run_case(ggml_backend_t gpu, ggml_backend_t cpu, const Case & c, int D) {
 
     // ── GPU graph: single flash_attn_ext at head 256 ──
     ggml_tensor * Q    = ggml_new_tensor_3d(gctx, GGML_TYPE_F32, D, c.nq, Hq);
-    ggml_tensor * K    = ggml_new_tensor_3d(gctx, kv_type, D, c.S, Hk);
-    ggml_tensor * V    = ggml_new_tensor_3d(gctx, kv_type, D, c.S, Hk);
+    ggml_tensor * K    = ggml_new_tensor_3d(gctx, kv_type, D, c.S, hk);
+    ggml_tensor * V    = ggml_new_tensor_3d(gctx, kv_type, D, c.S, hk);
     ggml_tensor * mask = ggml_new_tensor_2d(gctx, GGML_TYPE_F16, c.S, c.nq);
     for (ggml_tensor * t : { Q, K, V, mask }) {
         ggml_set_input(t);
@@ -109,8 +111,8 @@ bool run_case(ggml_backend_t gpu, ggml_backend_t cpu, const Case & c, int D) {
     // K/V always F16 on the CPU: for the Q8_0 case they hold the
     // host-dequantized values the GPU kernel attends over.
     ggml_tensor * Qr    = ggml_new_tensor_3d(cctx, GGML_TYPE_F32, D, c.nq, Hq);
-    ggml_tensor * Kr    = ggml_new_tensor_3d(cctx, GGML_TYPE_F16, D, c.S, Hk);
-    ggml_tensor * Vr    = ggml_new_tensor_3d(cctx, GGML_TYPE_F16, D, c.S, Hk);
+    ggml_tensor * Kr    = ggml_new_tensor_3d(cctx, GGML_TYPE_F16, D, c.S, hk);
+    ggml_tensor * Vr    = ggml_new_tensor_3d(cctx, GGML_TYPE_F16, D, c.S, hk);
 
     // Reference: ggml's own CPU flash_attn_ext over the same host-side
     // tensors and the same 2D F16 causal mask as the GPU op.
@@ -148,7 +150,7 @@ bool run_case(ggml_backend_t gpu, ggml_backend_t cpu, const Case & c, int D) {
     ggml_backend_tensor_set(Q, qv.data(), 0, ggml_nbytes(Q));
     ggml_backend_tensor_set(Qr, qv.data(), 0, ggml_nbytes(Qr));
 
-    const size_t n_kv_rows = (size_t) c.S * Hk;
+    const size_t n_kv_rows = (size_t) c.S * hk;
     std::vector<float> kv_f32(n_kv_rows * D);
     for (float & x : kv_f32) x = next_float();
 
@@ -171,11 +173,11 @@ bool run_case(ggml_backend_t gpu, ggml_backend_t cpu, const Case & c, int D) {
         ggml_backend_tensor_set(Vr, kv_f16.data(), 0, kv_f16.size() * sizeof(ggml_fp16_t));
     }
 
-    // Causal mask: mask[q * S + kv] = kv <= q ? 0 : -inf
+    // Causal mask (prefill) or full-prefix attend (decode nq==1).
     std::vector<ggml_fp16_t> mv((size_t) c.S * c.nq);
     for (int q = 0; q < c.nq; ++q) {
         for (int kv = 0; kv < c.S; ++kv) {
-            const float val = kv <= q ? 0.0f : -INFINITY;
+            const float val = (c.nq == 1 || kv <= q) ? 0.0f : -INFINITY;
             mv[(size_t) q * c.S + kv] = ggml_fp32_to_fp16(val);
         }
     }
@@ -302,6 +304,10 @@ int main() {
         {  3000,   64, false, false,      false, 0.0f,  tol_mul*2e-3f },
         {  4096,   64, false, expect_tc, true,  0.0f,  tol_mul*1e-3f },
         {  4096,   64, false, expect_tc, false, 50.0f, tol_mul*1e-3f },
+        // RDNA4 Q8_0 D=256 GQA decode (gqa_ratio=12 % 4 == 0): verifies single-counted sinks
+        // and split-K combine (>32 parallel blocks on wave32).
+        {   512,    1, true,  false,     true,  0.0f,  tol_mul*1e-3f, 2 },
+        {  8192,    1, true,  false,     true,  0.0f,  tol_mul*1e-3f, 2 },
     };
     if (wmma_force) {
         cases.insert(cases.begin() + 1, { 512, 16, false, expect_tc, false, 0.0f, tol_mul*1e-3f });

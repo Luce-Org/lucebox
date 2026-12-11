@@ -894,25 +894,11 @@ export LUCE_DS4_TP_MAIN_TO_PEER_RATE=4.4
 export LUCE_DS4_TP_BALANCE_MIN_HOT=0
 ```
 
-The checked-in wrapper reproduces the full exact-context protocol and records
-the manifest, response hashes, server log, ROCm state, and a two-second VRAM
-trace:
-
-```bash
-TARGET_MODEL=/path/to/target.gguf \
-DRAFT_MODEL=/path/to/dspark-draft.gguf \
-HOTNESS_CSV=/path/to/ds4_moe_tp_hotness.csv \
-CRITICAL_PATH_PLACEMENT=1 \
-MAIN_TO_PEER_RATE=4.4 \
-BALANCE_MIN_HOT=0 \
-EXPERT_BUDGET_MB=14350 \
-harness/qualification/deepseek4/qualify_ds4_q5_amd.sh
-```
-
-Its q=5 MMVQ width, verifier slots, and x4+1 controls default to `auto`, so the
-run also verifies the platform defaults. `EXPECTED_SHA256` can override the
-qualified deterministic-workload hash when intentionally testing another
-compatible artifact.
+The historical August 2026 exact-context burn-in (`2K -> 4K -> 8K -> 16K -> 2K`)
+was collected with `LUCE_DS4_TP_CRITICAL_PATH_PLACEMENT=1`, `LUCE_DS4_TP_MAIN_TO_PEER_RATE=4.4`,
+`LUCE_DS4_TP_BALANCE_MIN_HOT=0`, `LUCE_EXPERT_BUDGET_MB=14350`, and automatic q=5 MMVQ/cache/kernel
+defaults (the standalone qualification and `rocprofv3` overlap scripts were later
+retired from this repository along with `harness/`):
 
 At temperature zero, all 25 requests in the 2K -> 4K -> 8K -> 16K -> 2K
 burn-in produced the same expected response hash. With the automatic q=5
@@ -925,25 +911,7 @@ per layer, and the full sweep peaked at 31.089 GiB on the reported 31.86 GiB
 main GPU. Treat these as workload-specific burn-in measurements, not as a
 portable default for unrelated memory layouts.
 
-For an overlap trace, run the same wrapper with the delayed profiler launcher:
-
-```bash
-SERVER_BIN=harness/qualification/deepseek4/rocprof_server_wrapper.sh \
-PROFILED_SERVER_BIN=/path/to/luce_server \
-ROCPROF_OUTPUT_DIR=/path/to/trace-output \
-ROCPROF_START_SECONDS=180 \
-ROCPROF_DURATION_SECONDS=90 \
-harness/qualification/deepseek4/qualify_ds4_q5_amd.sh
-
-harness/qualification/deepseek4/analyze_rocprof_overlap.py \
-  /path/to/trace-output/trace_kernel_trace.csv
-```
-
-The analyzer reports per-owner busy time, simultaneous kernel-busy time,
-time-binned overlap, and the kernels dominating each owner. Use a steady decode
-window rather than model load or prefill when comparing placement changes.
-
-In the post-batching trace, steady 2K decode windows placed only 16-22% of
+In the post-batching `rocprofv3` overlap trace, steady 2K decode windows placed only 16-22% of
 either owner's kernel-busy time inside a simultaneously busy interval. The
 unprofiled server timing attributed 63.7 ms of each 74.4 ms speculative step to
 target verification; draft, head, snapshot, and apply work together accounted

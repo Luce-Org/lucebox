@@ -100,12 +100,17 @@ bool draft_feature_mirror_can_view(const DraftFeatureMirror & mirror,
 
 // Copy and convert BF16→F32 for n_tokens starting at start_pos from a
 // target-side BF16 feature ring (`src_target_feat` / `src_cap`) into the
-// draft-side mirror ring buffer.
+// draft-side mirror ring buffer. When `explicit_stream != nullptr` and
+// `mirror.device == mirror.target_device`, schedules same-device copies and
+// BF16→F32 conversion on `explicit_stream`, omitting cross-stream sync when
+// `sync == false`.
 bool draft_feature_mirror_sync_range(const ggml_tensor * src_target_feat,
                                      int src_cap,
                                      DraftFeatureMirror & mirror,
                                      int start_pos,
-                                     int n_tokens);
+                                     int n_tokens,
+                                     void * explicit_stream = nullptr,
+                                     bool sync = true);
 
 // Convenience: sync the last `committed` tokens (or mirror.cap, whichever is smaller).
 bool draft_feature_mirror_sync_tail(const ggml_tensor * src_target_feat,
@@ -139,13 +144,15 @@ bool copy_host_capture_slice_to_draft_ring(
 // destination tensor (typically the draft graph's target_hidden_cat input).
 // When `sync` is false, the copy stream is left unsynchronized so a batched
 // caller can issue multiple lane copies and call sync_feature_ring_copy_stream()
-// once afterwards.
+// once afterwards. When `explicit_stream` is non-null, schedules directly on
+// that CUDA/HIP stream (stream-ordered with the caller's backend stream).
 bool copy_feature_ring_range_to_tensor(
     const DraftFeatureMirror & feature_ring,
     ggml_tensor * dst,
     int start_pos,
     int n_tokens,
-    bool sync = true);
+    bool sync = true,
+    void * explicit_stream = nullptr);
 
 bool sync_feature_ring_copy_stream(int device);
 
