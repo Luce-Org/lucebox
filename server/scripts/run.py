@@ -8,7 +8,7 @@ Tokens print live as they are committed by the spec-decode loop.
 Auto-applies the Qwen3.5/3.6 chat template unless --raw is passed.
 
 Default target is Qwen3.6-27B-Q4_K_M.gguf. Override with `--target` or the
-`LUCE_TARGET` env var (also honored by bench_he.py / bench_llm.py).
+`LUCE_TARGET` env var.
 The HF tokenizer repo defaults to `Qwen/Qwen3.6-27B` and can be overridden via
 the `LUCE_TOKENIZER` env var.
 """

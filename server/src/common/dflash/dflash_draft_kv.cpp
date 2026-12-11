@@ -1,5 +1,7 @@
 #include "dflash_draft_kv.h"
 #include "step_graph.h"
+#include "ggml-cuda.h"
+#include "ggml-impl.h"
 
 #include <algorithm>
 #include <cstdio>
@@ -18,6 +20,7 @@ static constexpr uint16_t F16_NEG_INF = 0xFC00;
 static void draft_kv_reset_mask_buffers(DraftKvState & st) {
     st.mask_full_lo = st.mask_full_hi = -1;
     st.mask_full_noise_width = -1;
+    st.mask_full_uploaded = false;
     st.mask_swa_lo = st.mask_swa_hi = -1;
     st.last_mask_lo = st.last_mask_hi = -1;
     st.last_mask_width = -1;
@@ -153,6 +156,10 @@ static bool draft_kv_init_impl(DraftKvState & st,
         std::fprintf(stderr, "[draft-kv] graph alloc failed\n");
         return false;
     }
+    st.graph_backend = backend;
+    if (st.gf) {
+        st.gf->uid = ggml_graph_next_uid();
+    }
 
     return true;
 }
@@ -179,6 +186,8 @@ void draft_kv_reset(DraftKvState & st) {
 }
 
 void draft_kv_free(DraftKvState & st) {
+    retire_cuda_graph_arena(st.graph_backend, st.g_ctx, st.meta_arena);
+    st.graph_backend = nullptr;
     if (st.galloc)  { ggml_gallocr_free(st.galloc); st.galloc = nullptr; }
     if (st.g_ctx)   { ggml_free(st.g_ctx); st.g_ctx = nullptr; }
     st.gf = nullptr;
@@ -195,6 +204,7 @@ void draft_kv_free(DraftKvState & st) {
     st.mask_hbuf.clear();
     st.mask_full_lo = st.mask_full_hi = -1;
     st.mask_full_noise_width = -1;
+    st.mask_full_uploaded = false;
     st.mask_swa_lo = st.mask_swa_hi = -1;
     st.last_mask_lo = st.last_mask_hi = -1;
     st.last_mask_width = -1;
@@ -229,7 +239,11 @@ static bool draft_kv_bulk_append(DraftKvState & st,
             return false;
         }
 
-        bool ok = copy_feature_ring_range_to_tensor(ring, feat, start, c);
+        void * be_stream = (ring.device == ggml_backend_cuda_get_device_id(backend))
+            ? ggml_backend_cuda_enter_stream(backend)
+            : nullptr;
+        bool ok = copy_feature_ring_range_to_tensor(
+            ring, feat, start, c, /*sync=*/be_stream == nullptr, be_stream);
         if (!ok) std::fprintf(stderr, "[draft-kv] bulk: ring copy failed (start=%d n=%d ring_cap=%d fc_in=%d ring_type=%d)\n",
                               start, c, ring.cap, st.fc_in, (int)ring.storage_type);
         if (ok) {
@@ -329,11 +343,17 @@ bool draft_kv_begin_step(DraftKvState & st,
             ap_rows[i] = st.trash_slot;
         }
     }
-    if (n_new > 0 &&
-        !copy_feature_ring_range_to_tensor(
-            ring, st.ap_feat, (int)start, n_new, /*sync=*/!defer_sync)) {
-        std::fprintf(stderr, "[draft-kv] feature copy failed\n");
-        return false;
+    if (n_new > 0) {
+        void * be_stream = (!defer_sync && ring.device == ggml_backend_cuda_get_device_id(backend))
+            ? ggml_backend_cuda_enter_stream(backend)
+            : nullptr;
+        const bool ok_feat = copy_feature_ring_range_to_tensor(
+            ring, st.ap_feat, (int)start, n_new,
+            /*sync=*/!defer_sync && be_stream == nullptr, be_stream);
+        if (!ok_feat) {
+            std::fprintf(stderr, "[draft-kv] feature copy failed\n");
+            return false;
+        }
     }
     auto upload = [&](ggml_tensor * t, const void * src, size_t bytes) {
         if (stage) {
@@ -366,57 +386,72 @@ bool draft_kv_begin_step(DraftKvState & st,
         const size_t mask_bytes = sizeof(uint16_t) * mask_elems;
         const size_t row_bytes  = sizeof(uint16_t) * (size_t)st.kv_total;
         if (st.mask_full) {
-            const bool incremental =
-                st.mask_full_row0.size() == (size_t)st.kv_total &&
-                st.mask_full_lo >= 0 && lo >= st.mask_full_lo &&
-                committed >= st.mask_full_hi &&
-                (lo - st.mask_full_lo) + (committed - st.mask_full_hi) < st.cap / 2;
-            if (incremental) {
-                for (int64_t p = st.mask_full_lo; p < lo; ++p) {
-                    const int s = (int)(p % st.cap);
-                    const int32_t cur = st.slot_pos[(size_t)s];
-                    if (cur < lo || cur >= committed) st.mask_full_row0[(size_t)s] = F16_NEG_INF;
-                }
-                for (int64_t p = st.mask_full_hi; p < committed; ++p) {
-                    const int s = (int)(p % st.cap);
-                    const int32_t cur = st.slot_pos[(size_t)s];
-                    if (cur >= lo && cur < committed) st.mask_full_row0[(size_t)s] = F16_ZERO;
-                }
-                if (st.mask_full_noise_width != noise_width) {
-                    for (int j = 0; j < st.q_len; ++j) {
-                        st.mask_full_row0[(size_t)(st.cap + j)] =
-                            j < noise_width ? F16_ZERO : F16_NEG_INF;
+            // Once the full-context ring is saturated (committed >= cap), every
+            // ring slot [0..cap-1] stays F16_ZERO continuously, so if noise_width
+            // is unchanged and mask_full was already uploaded, skip the 132 KB H2D.
+            const bool full_ring_static =
+                st.mask_full_uploaded &&
+                st.mask_full_noise_width == noise_width &&
+                st.mask_full_lo >= 0 &&
+                (st.mask_full_hi - st.mask_full_lo) == st.cap &&
+                (committed - lo) == st.cap;
+            if (full_ring_static) {
+                st.mask_full_lo = lo;
+                st.mask_full_hi = committed;
+            } else {
+                const bool incremental =
+                    st.mask_full_row0.size() == (size_t)st.kv_total &&
+                    st.mask_full_lo >= 0 && lo >= st.mask_full_lo &&
+                    committed >= st.mask_full_hi &&
+                    (lo - st.mask_full_lo) + (committed - st.mask_full_hi) < st.cap / 2;
+                if (incremental) {
+                    for (int64_t p = st.mask_full_lo; p < lo; ++p) {
+                        const int s = (int)(p % st.cap);
+                        const int32_t cur = st.slot_pos[(size_t)s];
+                        if (cur < lo || cur >= committed) st.mask_full_row0[(size_t)s] = F16_NEG_INF;
+                    }
+                    for (int64_t p = st.mask_full_hi; p < committed; ++p) {
+                        const int s = (int)(p % st.cap);
+                        const int32_t cur = st.slot_pos[(size_t)s];
+                        if (cur >= lo && cur < committed) st.mask_full_row0[(size_t)s] = F16_ZERO;
+                    }
+                    if (st.mask_full_noise_width != noise_width) {
+                        for (int j = 0; j < st.q_len; ++j) {
+                            st.mask_full_row0[(size_t)(st.cap + j)] =
+                                j < noise_width ? F16_ZERO : F16_NEG_INF;
+                        }
+                    }
+                } else {
+                    st.mask_full_row0.assign((size_t)st.kv_total, F16_NEG_INF);
+                    for (int s = 0; s < st.cap; s++) {
+                        const int32_t p = st.slot_pos[(size_t)s];
+                        if (p >= lo && p < committed) st.mask_full_row0[(size_t)s] = F16_ZERO;
+                    }
+                    for (int j = 0; j < noise_width; j++) {
+                        st.mask_full_row0[(size_t)(st.cap + j)] = F16_ZERO;
                     }
                 }
-            } else {
-                st.mask_full_row0.assign((size_t)st.kv_total, F16_NEG_INF);
-                for (int s = 0; s < st.cap; s++) {
-                    const int32_t p = st.slot_pos[(size_t)s];
-                    if (p >= lo && p < committed) st.mask_full_row0[(size_t)s] = F16_ZERO;
-                }
-                for (int j = 0; j < noise_width; j++) {
-                    st.mask_full_row0[(size_t)(st.cap + j)] = F16_ZERO;
-                }
-            }
-            st.mask_full_lo = lo;
-            st.mask_full_hi = committed;
-            st.mask_full_noise_width = noise_width;
+                st.mask_full_lo = lo;
+                st.mask_full_hi = committed;
+                st.mask_full_noise_width = noise_width;
 
-            void * pinned = stage ? stage->take(mask_bytes) : nullptr;
-            if (pinned) {
-                uint16_t * dst = static_cast<uint16_t *>(pinned);
-                for (int q = 0; q < noise_width; ++q) {
-                    std::memcpy(dst + (size_t)q * (size_t)st.kv_total,
-                                st.mask_full_row0.data(), row_bytes);
+                void * pinned = stage ? stage->take(mask_bytes) : nullptr;
+                if (pinned) {
+                    uint16_t * dst = static_cast<uint16_t *>(pinned);
+                    for (int q = 0; q < noise_width; ++q) {
+                        std::memcpy(dst + (size_t)q * (size_t)st.kv_total,
+                                    st.mask_full_row0.data(), row_bytes);
+                    }
+                    ggml_backend_tensor_set_async(backend, st.mask_full, pinned, 0, mask_bytes);
+                } else {
+                    st.mask_hbuf.resize(mask_elems);
+                    for (int q = 0; q < noise_width; ++q) {
+                        std::memcpy(st.mask_hbuf.data() + (size_t)q * (size_t)st.kv_total,
+                                    st.mask_full_row0.data(), row_bytes);
+                    }
+                    ggml_backend_tensor_set(st.mask_full, st.mask_hbuf.data(), 0, mask_bytes);
                 }
-                ggml_backend_tensor_set_async(backend, st.mask_full, pinned, 0, mask_bytes);
-            } else {
-                st.mask_hbuf.resize(mask_elems);
-                for (int q = 0; q < noise_width; ++q) {
-                    std::memcpy(st.mask_hbuf.data() + (size_t)q * (size_t)st.kv_total,
-                                st.mask_full_row0.data(), row_bytes);
-                }
-                ggml_backend_tensor_set(st.mask_full, st.mask_hbuf.data(), 0, mask_bytes);
+                st.mask_full_uploaded = true;
             }
         }
         if (st.mask_swa) {
@@ -478,6 +513,7 @@ bool draft_kv_begin_step(DraftKvState & st,
 }
 
 void draft_kv_batch_free(DraftKvBatchGraph & batch) {
+    retire_cuda_graph_arena(batch.backend, batch.g_ctx, batch.meta_arena);
     if (batch.owns_galloc && batch.galloc) {
         ggml_gallocr_free(batch.galloc);
     }
@@ -661,6 +697,9 @@ static bool draft_kv_batch_build(
     batch.a_step = active_a_step;
     batch.built_for = &dw;
     batch.backend = backend;
+    if (batch.gf) {
+        batch.gf->uid = ggml_graph_next_uid();
+    }
     batch.lane_states = lane_states;
     std::fprintf(stderr,
         "[draft-kv-batch] packed backbone ready lanes=%d q_len=%d a_step=%d "
@@ -845,18 +884,24 @@ DraftKvBatchGraph * DraftKvBatchGraphCache::acquire_and_compute(
             entry.batch.galloc = shared_galloc_;
             if (&entry != active_entry_) {
                 active_entry_ = nullptr;
+                bool pointers_changed = false;
                 bool ok = rebind_shared_graph(
-                    shared_galloc_, entry.batch.gf, entry.batch.owned_tensors);
+                    shared_galloc_, entry.batch.gf, entry.batch.owned_tensors,
+                    &pointers_changed);
                 while (!ok && entries_.size() > 1) {
                     draft_kv_batch_free(entries_.back().batch);
                     entries_.pop_back();
                     ok = rebind_shared_graph(
-                        shared_galloc_, entry.batch.gf, entry.batch.owned_tensors);
+                        shared_galloc_, entry.batch.gf, entry.batch.owned_tensors,
+                        &pointers_changed);
                 }
                 if (!ok) {
                     draft_kv_batch_free(entry.batch);
                     entries_.pop_front();
                     return nullptr;
+                }
+                if (pointers_changed && entry.batch.gf && entry.batch.gf->uid != 0) {
+                    entry.batch.gf->uid = ggml_graph_next_uid();
                 }
                 active_entry_ = &entry;
             }

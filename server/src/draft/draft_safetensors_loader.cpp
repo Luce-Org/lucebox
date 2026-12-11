@@ -584,8 +584,8 @@ bool load_draft_safetensors(const std::string & path,
     out.layers.assign(n_layers, DraftLayer{});
 
     const int64_t HIDDEN  = out.n_embd;
-    const int64_t Q_DIM   = out.n_head * out.head_dim;
-    const int64_t KV_DIM  = out.n_head_kv * out.head_dim;
+    const int64_t Q_DIM   = (int64_t) out.n_head * out.head_dim;
+    const int64_t KV_DIM  = (int64_t) out.n_head_kv * out.head_dim;
     const int64_t INTER   = out.n_ff;
     const int64_t HD      = out.head_dim;
     const int64_t FC_IN   = out.n_target_layers * HIDDEN;

@@ -53,17 +53,10 @@ default. Pass `--prefix-cache-slots N` to the native binary, or set
 `LUCE_PREFIX_CACHE_SLOTS=N` through `server/scripts/entrypoint.sh`; use `0`
 to disable prefix reuse.
 
-## Reproducible benchmark
+## Benchmark contract
 
-Start the production server with at least four prefix-cache slots, then run:
-
-```bash
-python3 server/scripts/benchmark_tool_prefix_cache.py \
-  --url http://127.0.0.1:8080 \
-  --json-out /tmp/tool-prefix-cache.json
-```
-
-The benchmark creates a unique, large tool schema and checks:
+Start the production server with at least four prefix-cache slots. To verify the
+tool prefix cache, send a unique, large tool schema and check:
 
 1. deterministic outputs stay identical and non-empty;
 2. the first request is a cache miss;
@@ -71,17 +64,9 @@ The benchmark creates a unique, large tool schema and checks:
 4. restored and prefilled token counts exactly cover each effective backend
    prompt, including when PFlash rewrites the raw prompt;
 5. changing one tool forces a cache miss;
-6. cold prefill time is at least 3× the median warm prefill time by default.
+6. cold prefill time is at least 3× the median warm prefill time.
 
-It reads backend-only timing and cache metadata from `usage.timings`, rather
-than inferring cache behavior from noisy end-to-end latency. Use
-`--min-speedup` to change only the performance gate. In normal mode, all
-correctness gates are enforced.
-
-For an A/B against an unmodified `main` server, use the same command with
-`--timing-only`. That mode accepts the older three-field `usage.timings` shape
-and reports prefill speedup, but deliberately does not claim cache correctness
-because `main` cannot expose the restored-token counts.
+Verify cache behavior from `usage.timings` rather than end-to-end latency.
 
 ## See also
 

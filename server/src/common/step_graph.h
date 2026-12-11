@@ -31,6 +31,11 @@ using TargetPagedDecodeGraphKey = std::tuple<
     const TargetWeights *, const TargetCache *, ggml_backend_t,
     int, int, bool, int, int, int>;
 
+using TargetCausalStepKey = std::tuple<
+    const TargetWeights *, const TargetCache *, ggml_backend_t,
+    int, int, bool, bool, int, int, bool, const ggml_tensor *,
+    bool, int, bool, int, int>;
+
 struct StepGraph {
     ggml_context *  ctx = nullptr;
     ggml_cgraph *   gf  = nullptr;
@@ -39,8 +44,10 @@ struct StepGraph {
     bool            use_own_meta_arena = false;
     ggml_context * commit_ctx = nullptr;
     ggml_backend_buffer_t commit_buffer = nullptr;
+    ggml_backend_t  graph_backend = nullptr;
     std::optional<TargetPagedTreeGraphKey> paged_tree_key;
     std::optional<TargetPagedDecodeGraphKey> paged_decode_key;
+    std::optional<TargetCausalStepKey> causal_step_key;
     uint64_t step_arena_gen = 0;
 
     // Persistent metadata arena for the draft graph. Reusing the same arena
@@ -60,6 +67,7 @@ struct StepGraph {
     ggml_tensor *   inp_embed = nullptr;
     ggml_tensor *   positions = nullptr;
     ggml_tensor *   attn_mask = nullptr;     // may be null
+    ggml_tensor *   causal_kv_start = nullptr; // [1] i32 device causal start for maskless FA
     ggml_tensor *   parent_ids = nullptr;    // DDTree tree-mode; null for chain mode
     ggml_tensor *   tree_sizes = nullptr;    // DDTree [n_tree_seqs], 0 = padding
     // SpecLA topology masks ([n_tokens, n_tokens] f32, host-filled; see
@@ -177,8 +185,17 @@ inline void collect_graph_owned_tensors(
 inline bool rebind_shared_graph(
         ggml_gallocr_t shared_alloc,
         ggml_cgraph * gf,
-        const std::vector<ggml_tensor *> & owned_tensors) {
+        const std::vector<ggml_tensor *> & owned_tensors,
+        bool * out_pointers_changed = nullptr) {
+    if (out_pointers_changed) *out_pointers_changed = false;
     if (!shared_alloc || !gf) return false;
+    std::vector<const void *> prev_data;
+    if (out_pointers_changed) {
+        prev_data.reserve(owned_tensors.size());
+        for (ggml_tensor * t : owned_tensors) {
+            prev_data.push_back(t->data);
+        }
+    }
     for (ggml_tensor * t : owned_tensors) {
         t->data = nullptr;
         t->buffer = nullptr;
@@ -186,7 +203,18 @@ inline bool rebind_shared_graph(
     if (!ggml_gallocr_reserve(shared_alloc, gf)) {
         return false;
     }
-    return ggml_gallocr_alloc_graph(shared_alloc, gf);
+    if (!ggml_gallocr_alloc_graph(shared_alloc, gf)) {
+        return false;
+    }
+    if (out_pointers_changed) {
+        for (size_t i = 0; i < owned_tensors.size(); ++i) {
+            if (prev_data[i] != nullptr && owned_tensors[i]->data != prev_data[i]) {
+                *out_pointers_changed = true;
+                break;
+            }
+        }
+    }
+    return true;
 }
 
 // Reset the per-call graph state (ctx + graph + tensor handles) but KEEP the
@@ -200,6 +228,7 @@ inline void step_graph_free(StepGraph & sg) {
     if (sg.ctx)   { ggml_free(sg.ctx); sg.ctx = nullptr; }
     sg.gf = nullptr;
     sg.inp_embed = sg.positions = sg.attn_mask = nullptr;
+    sg.causal_kv_start = nullptr;
     sg.target_hidden_cat = sg.positions_k = nullptr;
     sg.pad_mask_full = nullptr;
     sg.ctx_alloc = 0;
@@ -236,11 +265,35 @@ inline void step_graph_free(StepGraph & sg) {
     sg.owned_tensors.clear();
     sg.paged_tree_key.reset();
     sg.paged_decode_key.reset();
+    sg.causal_step_key.reset();
     sg.step_arena_gen = 0;
 }
 
-// Full cleanup: release the persistent gallocr + its CUDA buffer (when owned).
-inline void step_graph_destroy(StepGraph & sg) {
+// Retire any CUDA/HIP graph captures whose keys fall in `ctx` or the backing
+// arena buffer before those buffers are freed or reallocated. Handles both
+// direct CUDA/HIP backends and tensor-parallel meta backends, and avoids
+// double-invalidating when `ctx` is backed by `arena_data`.
+void retire_cuda_graph_arena(
+    ggml_backend_t backend,
+    ggml_context * ctx,
+    const void * arena_data,
+    size_t arena_size);
+
+inline void retire_cuda_graph_arena(
+        ggml_backend_t backend,
+        ggml_context * ctx,
+        const std::vector<uint8_t> & arena) {
+    retire_cuda_graph_arena(backend, ctx, arena.data(), arena.size());
+}
+
+// Retire any CUDA/HIP graph captures whose keys fall in `sg`'s metadata
+// context or arenas before those buffers are freed or reallocated.
+void step_graph_invalidate(StepGraph & sg, ggml_backend_t backend = nullptr);
+
+// Full cleanup: retire captured CUDA/HIP graphs, then release the persistent
+// gallocr + its CUDA buffer (when owned) and metadata arenas.
+inline void step_graph_destroy(StepGraph & sg, ggml_backend_t backend = nullptr) {
+    step_graph_invalidate(sg, backend);
     if (sg.owns_alloc && sg.alloc) { ggml_gallocr_free(sg.alloc); }
     sg.alloc = nullptr;
     step_graph_free(sg);
@@ -249,6 +302,7 @@ inline void step_graph_destroy(StepGraph & sg) {
     sg.meta_arena.clear();
     sg.meta_arena.shrink_to_fit();
     sg.alloc_reserved_ctx = 0;
+    sg.graph_backend = nullptr;
 }
 
 // LRU cache of StepGraph instances sharing a single ggml_gallocr_t.
@@ -361,6 +415,7 @@ public:
             entry.sg.owns_alloc = false;
             entry.sg.use_own_meta_arena = true;
             entry.sg.alloc = shared_alloc_;
+            entry.sg.graph_backend = backend;
             if (!build_fn(entry.sg) || !entry.sg.gf) {
                 return false;
             }

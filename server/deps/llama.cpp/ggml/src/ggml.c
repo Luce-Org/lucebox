@@ -1226,9 +1226,10 @@ static const char * GGML_OP_NAME[GGML_OP_COUNT] = {
     "GATED_RMS_NORM_F16",
     "QSA_DECODE_IDS",
     "INKLING2_OP",
+    "HC_BOUNDARY",
 };
 
-static_assert(GGML_OP_COUNT == 114, "GGML_OP_COUNT != 114");
+static_assert(GGML_OP_COUNT == 115, "GGML_OP_COUNT != 115");
 
 static const char * GGML_OP_SYMBOL[GGML_OP_COUNT] = {
     "none",
@@ -1363,9 +1364,10 @@ static const char * GGML_OP_SYMBOL[GGML_OP_COUNT] = {
     "gated_rms_norm_f16(x,gamma,z)",
     "qsa_decode_ids(blocks,positions)",
     "inkling2_op(x)",
+    "hc_boundary(inj,res,blk,gamma,wd,wu,wi)",
 };
 
-static_assert(GGML_OP_COUNT == 114, "GGML_OP_COUNT != 114");
+static_assert(GGML_OP_COUNT == 115, "GGML_OP_COUNT != 115");
 
 static_assert(GGML_OP_POOL_COUNT == 2, "GGML_OP_POOL_COUNT != 2");
 
@@ -10167,6 +10169,107 @@ struct ggml_tensor * ggml_hc_combine_norm_moe(
     ggml_set_op_params_f32(result, 4, eps);
     ggml_set_op_params_i32(result, 5, 1);
     return result;
+}
+
+// Packed layout: part 0 res F32 [n_embd, hc, T], part 1 mixed F32 [n_embd, T], part 2 inject F32 [hc, T],
+// part 3 mixed_q8 Q8_1 [n_embd, T]; every part starts 256-byte aligned. op_params: 0 eps (f32), 1 n_embd, 2 hc,
+// 3 T, 4 lr, 5 has_inject, 6..9 part offsets (i32 bytes).
+#define GGML_HC_BOUNDARY_ALIGN 256
+static size_t ggml_hc_boundary_align(size_t n) {
+    return (n + GGML_HC_BOUNDARY_ALIGN - 1) / GGML_HC_BOUNDARY_ALIGN * GGML_HC_BOUNDARY_ALIGN;
+}
+
+struct ggml_tensor * ggml_hc_boundary(
+        struct ggml_context * ctx,
+        struct ggml_tensor  * inject_prev,
+        struct ggml_tensor  * residual,
+        struct ggml_tensor  * block_out,
+        struct ggml_tensor  * gamma,
+        struct ggml_tensor  * w_down,
+        struct ggml_tensor  * w_up,
+        struct ggml_tensor  * w_inject,
+        float                 eps) {
+    GGML_ASSERT(residual && gamma && w_down && w_up);
+    GGML_ASSERT((inject_prev == NULL) == (block_out == NULL));
+    const int64_t n_embd = residual->ne[0], hc = residual->ne[1], T = residual->ne[2], D = n_embd * hc;
+    const int64_t lr = w_down->ne[1];
+    GGML_ASSERT(residual->type == GGML_TYPE_F32 && ggml_is_contiguous(residual) && residual->ne[3] == 1);
+    GGML_ASSERT(T >= 1 && T <= GGML_HC_BOUNDARY_MAX_T);
+    GGML_ASSERT(gamma->type == GGML_TYPE_F32 && ggml_is_contiguous(gamma) && ggml_nelements(gamma) == D);
+    GGML_ASSERT(w_down->type == GGML_TYPE_Q8_0 && w_down->ne[0] == D && ggml_is_contiguous(w_down));
+    GGML_ASSERT(w_up->type == GGML_TYPE_Q8_0 && w_up->ne[0] == lr && w_up->ne[1] == D && ggml_is_contiguous(w_up));
+    GGML_ASSERT(n_embd % QK8_1 == 0 && D % 64 == 0 && lr % 32 == 0 && lr <= 1024);
+    if (inject_prev) {
+        GGML_ASSERT(inject_prev->type == GGML_TYPE_F32 && ggml_is_contiguous(inject_prev) &&
+                    inject_prev->ne[0] == hc && ggml_nrows(inject_prev) == T);
+        GGML_ASSERT(block_out->type == GGML_TYPE_F32 && ggml_is_contiguous(block_out) &&
+                    block_out->ne[0] == n_embd && ggml_nrows(block_out) == T);
+    }
+    if (w_inject) {
+        GGML_ASSERT(w_inject->type == GGML_TYPE_F32 && ggml_is_contiguous(w_inject) &&
+                    w_inject->ne[0] == D && w_inject->ne[1] == hc);
+    }
+    size_t off[4];
+    size_t total = 0;
+    off[0] = total; total = ggml_hc_boundary_align(total + (size_t) T * D * sizeof(float));
+    off[1] = total; total = ggml_hc_boundary_align(total + (size_t) T * n_embd * sizeof(float));
+    off[2] = total; total = ggml_hc_boundary_align(total + (size_t) T * hc * sizeof(float));
+    off[3] = total; total = ggml_hc_boundary_align(total + (size_t) T * (n_embd / QK8_1) * ggml_type_size(GGML_TYPE_Q8_1));
+
+    struct ggml_tensor * result = ggml_new_tensor_1d(ctx, GGML_TYPE_I8, (int64_t) total);
+    result->op     = GGML_OP_HC_BOUNDARY;
+    result->src[0] = inject_prev;
+    result->src[1] = residual;
+    result->src[2] = block_out;
+    result->src[3] = gamma;
+    result->src[4] = w_down;
+    result->src[5] = w_up;
+    result->src[6] = w_inject;
+    ggml_set_op_params_f32(result, 0, eps);
+    ggml_set_op_params_i32(result, 1, (int32_t) n_embd);
+    ggml_set_op_params_i32(result, 2, (int32_t) hc);
+    ggml_set_op_params_i32(result, 3, (int32_t) T);
+    ggml_set_op_params_i32(result, 4, (int32_t) lr);
+    ggml_set_op_params_i32(result, 5, w_inject != NULL);
+    for (int i = 0; i < 4; ++i) ggml_set_op_params_i32(result, 6 + i, (int32_t) off[i]);
+    return result;
+}
+
+size_t ggml_hc_boundary_part_offset(const struct ggml_tensor * p, int part) {
+    GGML_ASSERT(p->op == GGML_OP_HC_BOUNDARY && part >= 0 && part < 4);
+    return (size_t) ggml_get_op_params_i32(p, 6 + part);
+}
+
+static struct ggml_tensor * ggml_hc_boundary_view(struct ggml_context * ctx, struct ggml_tensor * p, enum ggml_type type,
+        int n_dims, const int64_t * ne, int part) {
+    const size_t offset = ggml_hc_boundary_part_offset(p, part);
+    struct ggml_tensor * result = ggml_new_tensor_impl(ctx, type, n_dims, ne, p, offset);
+    ggml_format_name(result, "%s (view)", p->name);
+    ggml_set_op_params(result, &offset, sizeof(offset));
+    result->op     = GGML_OP_VIEW;
+    result->src[0] = p;
+    return result;
+}
+
+struct ggml_tensor * ggml_hc_boundary_res(struct ggml_context * ctx, struct ggml_tensor * p) {
+    const int64_t ne[3] = { ggml_get_op_params_i32(p, 1), ggml_get_op_params_i32(p, 2), ggml_get_op_params_i32(p, 3) };
+    return ggml_hc_boundary_view(ctx, p, GGML_TYPE_F32, 3, ne, 0);
+}
+
+struct ggml_tensor * ggml_hc_boundary_mixed(struct ggml_context * ctx, struct ggml_tensor * p) {
+    const int64_t ne[2] = { ggml_get_op_params_i32(p, 1), ggml_get_op_params_i32(p, 3) };
+    return ggml_hc_boundary_view(ctx, p, GGML_TYPE_F32, 2, ne, 1);
+}
+
+struct ggml_tensor * ggml_hc_boundary_inject(struct ggml_context * ctx, struct ggml_tensor * p) {
+    if (!ggml_get_op_params_i32(p, 5)) return NULL;
+    const int64_t ne[2] = { ggml_get_op_params_i32(p, 2), ggml_get_op_params_i32(p, 3) };
+    return ggml_hc_boundary_view(ctx, p, GGML_TYPE_F32, 2, ne, 2);
+}
+
+struct ggml_tensor * ggml_hc_boundary_mixed_q8(struct ggml_context * ctx, struct ggml_tensor * p) {
+    const int64_t ne[2] = { ggml_get_op_params_i32(p, 1), ggml_get_op_params_i32(p, 3) };
+    return ggml_hc_boundary_view(ctx, p, GGML_TYPE_Q8_1, 2, ne, 3);
 }
 
 struct ggml_tensor * ggml_gated_rms_norm_f16(

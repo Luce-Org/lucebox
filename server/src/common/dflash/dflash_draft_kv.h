@@ -64,6 +64,7 @@ struct DraftKvState {
 
     // the once-built step graph (fold-in append + noise forward)
     std::vector<uint8_t> meta_arena;
+    ggml_backend_t  graph_backend = nullptr;
     ggml_context *  g_ctx  = nullptr;
     ggml_cgraph *   gf     = nullptr;
     ggml_gallocr_t  galloc = nullptr;
@@ -79,6 +80,7 @@ struct DraftKvState {
     int64_t               mask_full_lo = -1;
     int64_t               mask_full_hi = -1;
     int                   mask_full_noise_width = -1;
+    bool                  mask_full_uploaded = false;
     int64_t               mask_swa_lo = -1;
     int64_t               mask_swa_hi = -1;
     int64_t               last_mask_lo = -1;

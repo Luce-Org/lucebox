@@ -40,6 +40,7 @@
 #include "ggml-cuda/small-m-qgemm.cuh"
 #include "ggml-cuda/hc-mix.cuh"
 #include "ggml-cuda/hc-cn.cuh"
+#include "ggml-cuda/hc-boundary.cuh"
 #include "ggml-cuda/gated-norm.cuh"
 #include "ggml-cuda/ple-conv.cuh"
 #include "ggml-cuda/gdn-conv.cuh"
@@ -3218,8 +3219,15 @@ static bool ggml_cuda_should_fuse_mul_mat(const ggml_tensor * ffn_up,
         }
     }
 
-    if (ffn_up->src[0]->type != ffn_gate->src[0]->type || !ggml_are_same_shape(ffn_up->src[0], ffn_gate->src[0]) ||
-        !ggml_are_same_stride(ffn_up->src[0], ffn_gate->src[0])) {
+    const bool same_weight_type = ffn_up->src[0]->type == ffn_gate->src[0]->type;
+    const bool dense_swiglu_mmq_hetero =
+        !same_weight_type && !has_bias && is_mul_mat && !ffn_up->src[2] &&
+        ggml_get_glu_op(glu) == GGML_GLU_OP_SWIGLU &&
+        ggml_cuda_mmq_pair_compatible(ffn_up->src[0]->type, ffn_gate->src[0]->type) &&
+        ggml_is_contiguous(ffn_up->src[0]) && ggml_is_contiguous(ffn_gate->src[0]);
+    if (!ggml_are_same_shape(ffn_up->src[0], ffn_gate->src[0]) ||
+        (!same_weight_type && !dense_swiglu_mmq_hetero) ||
+        (same_weight_type && !ggml_are_same_stride(ffn_up->src[0], ffn_gate->src[0]))) {
         return false;
     }
 
@@ -3413,6 +3421,11 @@ bool ggml_cuda_ds4_mix_glu_fusable(
            src0->type == GGML_TYPE_Q3_1_ROCMFP3_MIX;
 }
 
+#if defined(GGML_USE_HIP)
+static const void * ggml_cuda_mul_mat_bf16_shadow(const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * dst);
+#endif
+static bool ggml_cuda_mul_mat_prefers_mmq(const ggml_tensor * src0, const ggml_tensor * src1, const int cc);
+
 static bool ggml_cuda_try_fuse_mul_mat_glu(
         ggml_backend_cuda_context & ctx,
         ggml_tensor * gate,
@@ -3463,9 +3476,17 @@ static bool ggml_cuda_try_fuse_mul_mat_glu(
 #endif
 
     const int cc = ggml_cuda_info().devices[ggml_cuda_get_device()].cc;
-    if (ids && (ggml_cuda_mmvq_mmid_grouped_for(up, cc) || ggml_cuda_mmvq_mmid_grouped_for(gate, cc)) &&
-        !(ggml_cuda_mmvq_mmid_grouped_fuses(up->src[0]->type, cc) && up->src[0]->type == gate->src[0]->type)) {
-        return false;
+    if (ids && (ggml_cuda_mmvq_mmid_grouped_for(up, cc) || ggml_cuda_mmvq_mmid_grouped_for(gate, cc))) {
+        const bool grouped_glu_ok =
+            ggml_cuda_mmvq_mmid_grouped_fuses(up->src[0]->type, cc) &&
+            up->src[0]->type == gate->src[0]->type &&
+            (ggml_get_glu_op(glu) != GGML_GLU_OP_SWIGLU_DS4 ||
+             up->src[0]->type == GGML_TYPE_Q4_K ||
+             up->src[0]->type == GGML_TYPE_Q5_K ||
+             up->src[0]->type == GGML_TYPE_Q6_K);
+        if (!grouped_glu_ok) {
+            return false;
+        }
     }
 
     // Vector fusion writes the final GLU tensor directly and indexes routing
@@ -3532,7 +3553,9 @@ static bool ggml_cuda_try_fuse_mul_mat_glu(
         }
     }
 
-    if (direct_vector_layout && ggml_cuda_should_fuse_mul_mat_vec_f(up)) {
+    const bool same_weight_type = up->src[0]->type == gate->src[0]->type;
+
+    if (same_weight_type && direct_vector_layout && ggml_cuda_should_fuse_mul_mat_vec_f(up)) {
         ggml_cuda_mm_fusion_args_host fusion_data{};
         fusion_data.gate = gate->src[0];
         ggml_cuda_set_fusion_glu_params(fusion_data, glu);
@@ -3542,7 +3565,7 @@ static bool ggml_cuda_try_fuse_mul_mat_glu(
 
     // RDNA4 Q8_0 gate/up pairs at several columns (the cluster shared expert in
     // a verify, qwen4exp's shared expert): one launch reads both matrices and writes the SwiGLU.
-    if (!ids && direct_vector_layout && src1->ne[1] <= ggml_cuda_mmvq_max_ncols() &&
+    if (same_weight_type && !ids && direct_vector_layout && src1->ne[1] <= ggml_cuda_mmvq_max_ncols() &&
         !ggml_backend_buft_is_cuda_split(src0->buffer->buft) &&
         !ggml_backend_buft_is_cuda_split(gate->src[0]->buffer->buft) &&
         ggml_cuda_mmvq_rdna4_glu_pair(gate, up, glu)) {
@@ -3553,7 +3576,7 @@ static bool ggml_cuda_try_fuse_mul_mat_glu(
         return true;
     }
 
-    if (direct_vector_layout && ggml_cuda_should_fuse_mul_mat_vec_q(up)) {
+    if (same_weight_type && direct_vector_layout && ggml_cuda_should_fuse_mul_mat_vec_q(up)) {
         ggml_cuda_mm_fusion_args_host fusion_data{};
         fusion_data.gate = gate->src[0];
         ggml_cuda_set_fusion_glu_params(fusion_data, glu);
@@ -3561,10 +3584,52 @@ static bool ggml_cuda_try_fuse_mul_mat_glu(
         return true;
     }
 
-    if (ggml_get_glu_op(glu) == GGML_GLU_OP_SWIGLU_DS4) {
+    const ggml_glu_op glu_op = ggml_get_glu_op(glu);
+    if (glu_op == GGML_GLU_OP_SWIGLU_DS4 || (!ids && glu_op == GGML_GLU_OP_SWIGLU)) {
         if (!ids && (ggml_mul_mat_is_grouped_src(up) ||
                      ggml_mul_mat_is_grouped_src(gate))) {
             return false;
+        }
+        if (glu_op == GGML_GLU_OP_SWIGLU) {
+            const bool strides_ok = same_weight_type
+                ? ggml_are_same_stride(up->src[0], gate->src[0])
+                : (ggml_is_contiguous(up->src[0]) && ggml_is_contiguous(gate->src[0]));
+            if (up->op != GGML_OP_MUL_MAT || gate->op != GGML_OP_MUL_MAT ||
+                up->src[1] != gate->src[1] || up->src[2] != gate->src[2] ||
+                !ggml_cuda_mmq_pair_compatible(up->src[0]->type, gate->src[0]->type) ||
+                !ggml_is_quantized(src0->type) || src0->type == GGML_TYPE_MXFP8 ||
+                !ggml_is_quantized(gate->src[0]->type) || gate->src[0]->type == GGML_TYPE_MXFP8 ||
+                src1->type != GGML_TYPE_F32 || up->type != GGML_TYPE_F32 || gate->type != GGML_TYPE_F32 ||
+                !ggml_are_same_shape(up->src[0], gate->src[0]) ||
+                !strides_ok ||
+                !ggml_are_same_shape(up, gate) ||
+                !ggml_are_same_stride(up, gate) ||
+                glu->src[0] != gate || glu->src[1] != up ||
+                ggml_get_op_params_i32(glu, 1) != 0 ||
+                ggml_backend_buft_is_cuda_split(up->src[0]->buffer->buft) ||
+                ggml_backend_buft_is_cuda_split(gate->src[0]->buffer->buft) ||
+                ggml_backend_buft_is_cuda_split(src1->buffer->buft)) {
+                return false;
+            }
+#if defined(GGML_USE_HIP)
+            if (ggml_cuda_mul_mat_bf16_shadow(up->src[0], src1, up) ||
+                ggml_cuda_mul_mat_bf16_shadow(gate->src[0], src1, gate) ||
+                ggml_cuda_mmb_supported_mm(up->src[0], src1, up) ||
+                ggml_cuda_mmb_supported_mm(gate->src[0], src1, gate) ||
+                ggml_cuda_small_m_gemm_supported(ctx.device, up->src[0], src1, up) ||
+                ggml_cuda_small_m_gemm_supported(ctx.device, gate->src[0], src1, gate) ||
+                ggml_cuda_small_m_qgemm_supported(cc, up->src[0], src1, up) ||
+                ggml_cuda_small_m_qgemm_supported(cc, gate->src[0], src1, gate)) {
+                return false;
+            }
+#endif
+#ifdef ROCMFP2_AFFINE
+            if ((src0->type == GGML_TYPE_Q2_0_ROCMFP2 || gate->src[0]->type == GGML_TYPE_Q2_0_ROCMFP2) &&
+                (std::getenv("LUCE_CUDA_MMQ_FP2_AFFINE") == nullptr ||
+                 std::getenv("LUCE_CUDA_MMQ_FP2_AFFINE_GENERAL") == nullptr)) {
+                return false;
+            }
+#endif
         }
 
         const ggml_tensor * weights[] = { up->src[0], gate->src[0] };
@@ -3581,8 +3646,11 @@ static bool ggml_cuda_try_fuse_mul_mat_glu(
         const int64_t ncols = ids ? src1->ne[2] : src1->ne[1];
         // Sharing activation quantization must not change the ordinary
         // dispatch's arithmetic. Dense multi-column MMVQ takes precedence
-        // over MMQ even though direct GLU fusion only supports one column.
-        if (!ids && ncols <= ggml_cuda_mmvq_max_ncols()) {
+        // over MMQ unless RDNA4 Q4_K height prefers MMQ.
+        if (!ids && ncols <= ggml_cuda_mmvq_max_ncols() &&
+            !(glu_op == GGML_GLU_OP_SWIGLU && !ggml_cuda_mmvq_batch_invariant() &&
+              ggml_cuda_mul_mat_prefers_mmq(src0, src1, cc) &&
+              ggml_cuda_mul_mat_prefers_mmq(gate->src[0], src1, cc))) {
             return false;
         }
 #ifdef GGML_CUDA_FORCE_CUBLAS
@@ -3597,9 +3665,13 @@ static bool ggml_cuda_try_fuse_mul_mat_glu(
             ggml_cuda_mixed_mmq_enabled(gate, true);
 #endif
         if ((default_ds4_mix_gate_up_mmq ||
-             ggml_cuda_should_use_mmq(
-                 up, cc, ncols,
-                 ids ? src0->ne[2] : /*n_experts=*/0)) &&
+             (ggml_cuda_should_use_mmq(
+                  up, cc, ncols,
+                  ids ? src0->ne[2] : /*n_experts=*/0) &&
+              (same_weight_type ||
+               ggml_cuda_should_use_mmq(
+                   gate, cc, ncols,
+                   ids ? gate->src[0]->ne[2] : /*n_experts=*/0)))) &&
             ggml_mul_mat_get_mixed_mmq(up) == ggml_mul_mat_get_mixed_mmq(gate) &&
             !(ggml_cuda_mmvq_max_ncols_override > 0 &&
               ncols <= ggml_cuda_mmvq_max_ncols_override)) {
@@ -3628,10 +3700,16 @@ static bool ggml_cuda_try_fuse_mul_mat_glu(
             if (wmma) {
                 ggml_cuda_mix_wmma_moe_pair(ctx, up->src[0], gate->src[0], src1, ids, up, gate);
             } else {
+                // Preserve graph order (gate before up) so an up output buffer that
+                // aliases a temporary gate weight cannot overwrite it before gate runs.
                 ggml_cuda_mul_mat_q_pair(
-                    ctx, up->src[0], gate->src[0], src1, ids, up, gate);
+                    ctx, gate->src[0], up->src[0], src1, ids, gate, up);
             }
-            ggml_cuda_op_swiglu_ds4(ctx, glu);
+            if (glu_op == GGML_GLU_OP_SWIGLU_DS4) {
+                ggml_cuda_op_swiglu_ds4(ctx, glu);
+            } else {
+                ggml_cuda_op_swiglu(ctx, glu);
+            }
             return true;
         }
     }
@@ -3676,10 +3754,12 @@ static bool ggml_cuda_src0_bad_padding_clear(const ggml_tensor * src0) {
 // qtypes have no generic MMVQ path because their per-expert codebooks live in
 // an out-of-band registry, and MXFP8 has its own matvec.
 static bool ggml_cuda_mul_mat_vec_q_eligible(const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * dst) {
+    const bool src1_q8_1 = ggml_cuda_mmvq_src1_q8_1_ok(src1);
+    const int max_ncols = src1_q8_1 ? MMVQ_MAX_BATCH_SIZE : ggml_cuda_mmvq_max_ncols();
     if (!ggml_is_quantized(src0->type) || src0->type == GGML_TYPE_MXFP8 ||
         src0->type == GGML_TYPE_Q3_1_ROCMFP3_MIX || src0->type == GGML_TYPE_Q2_1_ROCMFP2_MIX ||
-        ggml_cuda_src0_bad_padding_clear(src0) || src1->type != GGML_TYPE_F32 || dst->type != GGML_TYPE_F32 ||
-        src1->ne[1] > ggml_cuda_mmvq_max_ncols()) {
+        ggml_cuda_src0_bad_padding_clear(src0) || (src1->type != GGML_TYPE_F32 && !src1_q8_1) ||
+        dst->type != GGML_TYPE_F32 || src1->ne[1] > max_ncols) {
         return false;
     }
 #ifdef ROCMFP2_AFFINE
@@ -4529,6 +4609,9 @@ static bool ggml_cuda_compute_forward(ggml_backend_cuda_context & ctx, struct gg
             break;
         case GGML_OP_INKLING2_OP:
             ggml_cuda_op_inkling2(ctx, dst);
+            break;
+        case GGML_OP_HC_BOUNDARY:
+            ggml_cuda_op_hc_boundary(ctx, dst);
             break;
 #if defined(GGML_USE_HIP)
         case GGML_OP_GATED_RMS_NORM_F16:
@@ -10132,6 +10215,10 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
                    ggml_is_contiguous(op->src[1]);
         case GGML_OP_INKLING2_OP:
             return op->src[0] != nullptr;
+        case GGML_OP_HC_BOUNDARY:
+            return ggml_cuda_hc_boundary_shape_ok(ggml_get_op_params_i32(op, 1), ggml_get_op_params_i32(op, 2),
+                                                  ggml_get_op_params_i32(op, 4)) &&
+                   ggml_cuda_info().devices[dev_ctx->device].warp_size == 32;
         case GGML_OP_DS4_MOE_COMBINE:
             // CUDA/HIP allocations are aligned, but views can start between
             // float4 boundaries. GGML folds nested views into view_offs, which
@@ -10203,7 +10290,8 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
                            ggml_cuda_should_use_mmq(
                                op, cc, b->ne[1], /*n_experts=*/0);
                 }
-                if (a->buffer && ggml_backend_buft_is_cuda_split(a->buffer->buft)) {
+                const bool is_cuda_split = a->buffer && ggml_backend_buft_is_cuda_split(a->buffer->buft);
+                if (is_cuda_split) {
                     if (a->ne[2] > 1 || a->ne[3] > 1) {
                         return false;
                     }
@@ -10218,10 +10306,17 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
                     }
                 }
                 if (b->type == GGML_TYPE_Q8_1) {
-                    // Pre-quantized activation rows: MMVQ only (see the F32 -> Q8_1 copy).
-                    return op->op == GGML_OP_MUL_MAT_ID && ggml_is_quantized(a->type) &&
-                           ggml_is_contiguous(b) && b->ne[0] % MATRIX_ROW_PADDING == 0 &&
-                           op->ne[2] <= MMVQ_MAX_MOE_BATCH_SIZE;
+                    // Pre-quantized activation rows: MMVQ only (MUL_MAT_ID cross-device or MUL_MAT from GGML_OP_HC_BOUNDARY).
+                    // Row-split weights dispatch through the F32 quantizer path and cannot consume packed Q8_1 activations.
+                    if (is_cuda_split) {
+                        return false;
+                    }
+                    if (op->op == GGML_OP_MUL_MAT_ID) {
+                        return ggml_is_quantized(a->type) && ggml_is_contiguous(b) &&
+                               b->ne[0] % MATRIX_ROW_PADDING == 0 && op->ne[2] <= MMVQ_MAX_MOE_BATCH_SIZE;
+                    }
+                    return op->op == GGML_OP_MUL_MAT && ggml_is_quantized(a->type) &&
+                           ggml_cuda_mmvq_src1_q8_1_ok(b) && b->ne[1] <= MMVQ_MAX_BATCH_SIZE;
                 }
                 if (b->type == GGML_TYPE_F16 && a->type != GGML_TYPE_F16) {
                     return false;
@@ -10949,6 +11044,27 @@ bool ggml_backend_cuda_mmb_prefill(int64_t n_tokens) {
     return ggml_cuda_mmb_prefill(n_tokens);
 #else
     GGML_UNUSED(n_tokens);
+    return false;
+#endif
+}
+
+bool ggml_backend_cuda_hc_boundary_supported(ggml_backend_t backend, int64_t n_embd, int64_t hc, int64_t lr) {
+    if (!backend || !ggml_backend_is_cuda(backend) || !ggml_cuda_hc_boundary_shape_ok(n_embd, hc, lr)) {
+        return false;
+    }
+    const int dev = ggml_backend_cuda_get_device_id(backend);
+    if (ggml_cuda_info().devices[dev].warp_size != 32) {
+        return false;
+    }
+    const char * env = std::getenv("LUCE_HC_BOUNDARY");
+    if (env != nullptr) {
+        if (std::strcmp(env, "0") == 0) return false;
+        if (std::strcmp(env, "1") == 0) return true;
+    }
+#if defined(GGML_USE_HIP)
+    const int cc = ggml_cuda_info().devices[dev].cc;
+    return GGML_CUDA_CC_IS_RDNA3_5(cc);
+#else
     return false;
 #endif
 }

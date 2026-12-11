@@ -947,7 +947,7 @@ static bool ds4_build_fused_verify_graph(
                 ctx, batched_proj, w, ds4_rope_params(w, ratio), q,
                 ex.pos_q, /*fuse_q_rope=*/false);
             ggml_tensor * contexts = ggml_new_tensor_2d(
-                ctx, GGML_TYPE_F32, w.head_dim * w.n_head, q);
+                ctx, GGML_TYPE_F32, (int64_t) w.head_dim * w.n_head, q);
             if (hybrid) attention_contexts.push_back(contexts);
             bool independent = true;
             int64_t raw_count = 0, comp_count = 0;
@@ -1145,7 +1145,7 @@ static bool ds4_build_fused_verify_graph(
                 // mutates this slot's raw ring or compressor state.
                 ggml_build_forward_expand(gf, lane_context);
                 ggml_tensor * destination = ggml_view_2d(
-                    ctx, contexts, w.head_dim * w.n_head, 1, contexts->nb[1],
+                    ctx, contexts, (int64_t) w.head_dim * w.n_head, 1, contexts->nb[1],
                     (size_t) t * contexts->nb[1]);
                 ggml_build_forward_expand(gf, ggml_cpy(ctx, lane_context, destination));
             }
@@ -1155,7 +1155,7 @@ static bool ds4_build_fused_verify_graph(
                 ex.neg_q, w.n_rot, w.head_dim, w.n_head, q,
                 rope.freq, rope.scale, rope.ext, rope.attn,
                 w.rope_yarn_beta_fast, w.rope_yarn_beta_slow, rope.n_ctx_orig);
-            attn_out = ggml_reshape_2d(ctx, attn_out, w.head_dim * w.n_head, q);
+            attn_out = ggml_reshape_2d(ctx, attn_out, (int64_t) w.head_dim * w.n_head, q);
             attn_out = build_mla_output_projection(
                 ctx, attn_out, w, L, q, /*allow_grouped=*/false, projection_columns);
         } else {

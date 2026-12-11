@@ -2,6 +2,7 @@
 #include "qwen35_image_request.h"
 #include "qwen35/batching/qwen35_batch_engine.h"
 #include "common/chain_rollback_policy.h"
+#include "common/cuda_graph_overrides.h"
 #include "common/adaptive_spec_width.h"
 #include "common/spec_acceptance.h"
 #include "common/sampled_verify.h"
@@ -853,7 +854,12 @@ bool Qwen35Backend::release_gpus(const std::vector<int> & gpus, std::string & er
     // park() copies a deferred snapshot (the live cache) to system memory and
     // releases the weights and the graphs built over them.
     park(ParkTarget::All);
+    if (dflash_target_) {
+        static_cast<Qwen35DFlashTarget *>(dflash_target_.get())->release_scratch();
+    }
     dflash_target_.reset();
+    dflash2_selector_cache_.release();
+    draft_stage_.release();
     free_drafter();
     state_ladder_clear();   // its checkpoints complete the KV about to go
     draft_kv_free(draft_kv_);
@@ -1115,8 +1121,10 @@ bool Qwen35Backend::park(ParkTarget target) {
         if (use_remote_draft) {
             remote_draft_.close();
         } else {
-            step_graph_destroy(draft_sg_);
+            step_graph_destroy(draft_sg_, draft_backend_);
             if (batch_engine_) batch_engine_->release_draft_graphs();
+            dflash2_selector_cache_.release();
+            draft_stage_.release();
             draft_kv_free(draft_kv_);
             free_draft_weights(dw_);
         }
@@ -1125,8 +1133,12 @@ bool Qwen35Backend::park(ParkTarget target) {
     }
     if (want_target_model && !target_parked_) {
         if (batch_engine_) batch_engine_->release_target_graphs();
-        step_graph_destroy(sg_);
-        step_graph_destroy(proj_sg_);
+        if (dflash_target_) {
+            static_cast<Qwen35DFlashTarget *>(dflash_target_.get())->release_scratch();
+        }
+        dflash2_selector_cache_.release();
+        step_graph_destroy(sg_, target_backend_);
+        step_graph_destroy(proj_sg_, target_backend_);
         dflash2_selector_graph_invalidate();
         free_target_weights(w_);
         vision_.reset();
@@ -2023,9 +2035,14 @@ void Qwen35Backend::shutdown() {
     batch_engine_.reset();
     end_paged_sequence();
     free_drafter();
-    step_graph_destroy(sg_);
-    step_graph_destroy(draft_sg_);
-    step_graph_destroy(proj_sg_);
+    if (dflash_target_) {
+        static_cast<Qwen35DFlashTarget *>(dflash_target_.get())->release_scratch();
+    }
+    dflash2_selector_cache_.release();
+    draft_stage_.release();
+    step_graph_destroy(sg_, target_backend_);
+    step_graph_destroy(draft_sg_, draft_backend_);
+    step_graph_destroy(proj_sg_, target_backend_);
     remote_draft_.close();
     draft_kv_free(draft_kv_);
     draft_feature_mirror_free(feature_mirror_);
@@ -2061,6 +2078,12 @@ void Qwen35Backend::release_scratch() {
     // Target graph allocator: grows during large prefill batches, not needed
     // between requests. Will be lazily recreated on next build_target_step().
     if (batch_engine_) batch_engine_->release_target_graphs();
+    if (dflash_target_) {
+        static_cast<Qwen35DFlashTarget *>(dflash_target_.get())->release_scratch();
+    }
+    dflash2_selector_cache_.release();
+    draft_stage_.release();
+    step_graph_invalidate(sg_, target_backend_);
     if (sg_.alloc) {
         ggml_gallocr_free(sg_.alloc);
         sg_.alloc = nullptr;
@@ -2068,6 +2091,7 @@ void Qwen35Backend::release_scratch() {
     step_graph_free(sg_);
 
     // LM-head projection allocator (same pattern).
+    step_graph_invalidate(proj_sg_, target_backend_);
     if (proj_sg_.alloc) {
         ggml_gallocr_free(proj_sg_.alloc);
         proj_sg_.alloc = nullptr;
@@ -2758,6 +2782,7 @@ int Qwen35Backend::do_prefill(const std::vector<int32_t> & tokens,
         }
         return tokens;
     }();
+    constexpr size_t kPrefillPoolTrimMinFreeBytes = (size_t)2048 * 1024 * 1024;
     int64_t next_prefill_pool_trim = prefill_pool_trim_tokens > 0
         ? ((int64_t)kv_offset / prefill_pool_trim_tokens + 1) * prefill_pool_trim_tokens
         : INT64_MAX;
@@ -2922,6 +2947,9 @@ int Qwen35Backend::do_prefill(const std::vector<int32_t> & tokens,
 
     // Chunked prefill
     std::vector<float> embed_buf((size_t)hidden * prefill_ubatch);
+    std::vector<int32_t> pos_buf;
+    std::vector<int64_t> kv_rows_buf;
+    std::vector<int32_t> feat_rows_buf;
     int committed = kv_offset;
     for (int start = 0; start < prompt_len;) {
         if (io.is_cancelled()) break;
@@ -2985,8 +3013,6 @@ int Qwen35Backend::do_prefill(const std::vector<int32_t> & tokens,
             snap_pos = -1;
             snap_slot = -1;
         }
-        const bool with_mask = kvf_paged ||
-            (cfg_.kq_stride_pad > KQ_MASK_PAD) || (n_tokens > 1);
 
         // Single-pass mode-4 turn: refill the pool from the exact scores before this batch's
         // slots and mask are computed from the pager state.
@@ -3036,6 +3062,14 @@ int Qwen35Backend::do_prefill(const std::vector<int32_t> & tokens,
         // this batch reaches the turn's tail window (recall) or the UQ capture window
         const bool q_window = (q_keep > 0 && kv_pos + n_tokens + q_keep > kv_offset + prompt_len) ||
                               (uq_capturing && !uq_done && kv_pos < uqp.cut && kv_pos + n_tokens > uqp.win_lo);
+        const bool maskless_causal =
+            !kvf_paged && n_tokens >= 2 && !(rw_capture || q_window) &&
+            qwen35_supports_maskless_causal(
+                target_backend_, w_, cache_, /*fa_window=*/0,
+                kvf_paged, /*paged_attention=*/false, /*ddtree_mode=*/false);
+        const bool with_mask = kvf_paged ||
+            (!maskless_causal &&
+             ((cfg_.kq_stride_pad > KQ_MASK_PAD) || (n_tokens > 1)));
         static const bool prefill_timing = std::getenv("LUCE_PREFILL_TIMING") != nullptr;
         const auto t_build0 = std::chrono::steady_clock::now();
         if (!build_target_step(sg_, w_, cache_, target_backend_,
@@ -3056,7 +3090,8 @@ int Qwen35Backend::do_prefill(const std::vector<int32_t> & tokens,
                                /*n_logits_rows=*/0, /*compact_slots=*/false, /*top_n=*/0,
                                /*keep_base_ssm_state=*/false, /*single_replay_slot_ids=*/nullptr,
                                /*capture_q_all=*/luce::common::kvflash_capture_q_all(
-                                   kvflash_prefill_reselect_ != 0, kvflash_uq_queries_ > 0, kvflash_tp_degree(), q_window))) {
+                                   kvflash_prefill_reselect_ != 0, kvflash_uq_queries_ > 0, kvflash_tp_degree(), q_window),
+                               maskless_causal)) {
             std::fprintf(stderr, "prefill build @%d\n", kv_pos);
             return -1;
         }
@@ -3066,14 +3101,37 @@ int Qwen35Backend::do_prefill(const std::vector<int32_t> & tokens,
                 return -1;
             }
             // [n_tokens, n_head_kv] ne0-major (see verify_batch).
-            std::vector<int64_t> rows((size_t)n_tokens * w_.n_head_kv);
+            kv_rows_buf.resize((size_t)n_tokens * w_.n_head_kv);
             for (int h = 0; h < w_.n_head_kv; h++) {
                 for (int i = 0; i < n_tokens; i++) {
-                    rows[(size_t)h * n_tokens + i] = kvf_slots[(size_t)i];
+                    kv_rows_buf[(size_t)h * n_tokens + i] = kvf_slots[(size_t)i];
                 }
             }
-            ggml_backend_tensor_set(sg_.kv_write_rows, rows.data(), 0,
-                                    sizeof(int64_t) * rows.size());
+            ggml_backend_tensor_set(sg_.kv_write_rows, kv_rows_buf.data(), 0,
+                                    sizeof(int64_t) * kv_rows_buf.size());
+        } else if (sg_.kv_write_rows && sg_.kv_write_rows->buffer) {
+            kv_rows_buf.resize((size_t)n_tokens * w_.n_head_kv);
+            for (int h = 0; h < w_.n_head_kv; h++) {
+                for (int i = 0; i < n_tokens; i++) {
+                    kv_rows_buf[(size_t)h * n_tokens + i] = (int64_t)(kv_pos + i);
+                }
+            }
+            ggml_backend_tensor_set(sg_.kv_write_rows, kv_rows_buf.data(), 0,
+                                    sizeof(int64_t) * kv_rows_buf.size());
+        }
+        if (sg_.target_feat_rows && sg_.target_feat_rows->buffer) {
+            feat_rows_buf.resize((size_t)n_tokens);
+            const int cap = std::max(1, cache_.target_feat_cap);
+            for (int i = 0; i < n_tokens; i++) {
+                feat_rows_buf[(size_t)i] = (kv_pos + i) % cap;
+            }
+            ggml_backend_tensor_set(sg_.target_feat_rows, feat_rows_buf.data(), 0,
+                                    sizeof(int32_t) * feat_rows_buf.size());
+        }
+        if (sg_.causal_kv_start && sg_.causal_kv_start->buffer) {
+            const int32_t causal_start = kv_pos;
+            ggml_backend_tensor_set(sg_.causal_kv_start, &causal_start, 0,
+                                    sizeof(causal_start));
         }
 
         // Embed
@@ -3085,7 +3143,7 @@ int Qwen35Backend::do_prefill(const std::vector<int32_t> & tokens,
                                 sizeof(float) * (size_t)hidden * n_tokens);
 
         // Positions (M-RoPE)
-        std::vector<int32_t> pos_buf((size_t)4 * n_tokens, 0);
+        pos_buf.assign((size_t)4 * n_tokens, 0);
         if (images) {
             images->prompt->positions.fill(pos_buf.data(), start, n_tokens);
         } else {
@@ -3247,10 +3305,21 @@ int Qwen35Backend::do_prefill(const std::vector<int32_t> & tokens,
         if (prefill_pool_trim_tokens > 0 && start < prompt_len &&
             (int64_t)committed >= next_prefill_pool_trim &&
             ggml_backend_cuda_has_legacy_pool(target_backend_)) {
-            const size_t freed = ggml_backend_cuda_trim_pool(target_backend_);
-            std::fprintf(stderr,
-                "[vram] prefill pool trim at token %d: freed %.1f MiB\n",
-                committed, (double)freed / (1024.0 * 1024.0));
+            bool should_trim = true;
+            size_t free_bytes = 0, total_bytes = 0;
+            if (ggml_backend_is_cuda(target_backend_)) {
+                ggml_backend_cuda_get_device_memory(
+                    ggml_backend_cuda_get_device_id(target_backend_),
+                    &free_bytes, &total_bytes);
+                should_trim = (free_bytes < kPrefillPoolTrimMinFreeBytes);
+            }
+            if (should_trim) {
+                const size_t freed = ggml_backend_cuda_trim_pool(target_backend_);
+                std::fprintf(stderr,
+                    "[vram] prefill pool trim at token %d (free=%.1f MiB): freed %.1f MiB\n",
+                    committed, (double)free_bytes / (1024.0 * 1024.0),
+                    (double)freed / (1024.0 * 1024.0));
+            }
             while (next_prefill_pool_trim <= (int64_t)committed) {
                 if (next_prefill_pool_trim > INT64_MAX - prefill_pool_trim_tokens) {
                     next_prefill_pool_trim = INT64_MAX;
@@ -4224,9 +4293,14 @@ bool Qwen35Backend::sync_local_draft_features(int start_pos, int n_tokens) {
         !cache_.target_feat) {
         return true;
     }
-    if (draft_feature_mirror_sync_range(
-            cache_.target_feat, cache_.target_feat_cap,
-            feature_mirror_, start_pos, n_tokens)) {
+    void * same_stream = (target_backend_ == draft_backend_ && draft_backend_)
+        ? ggml_backend_cuda_enter_stream(draft_backend_)
+        : nullptr;
+    const bool ok = draft_feature_mirror_sync_range(
+        cache_.target_feat, cache_.target_feat_cap,
+        feature_mirror_, start_pos, n_tokens,
+        same_stream, /*sync=*/same_stream == nullptr);
+    if (ok) {
         return true;
     }
     std::fprintf(stderr,
@@ -4509,6 +4583,23 @@ bool Qwen35Backend::do_spec_decode(int committed, ThinkingBudget & budget,
         return false;
     };
     const bool use_remote_draft = cfg_.remote_draft.enabled() && remote_draft_.active();
+    const bool enable_async_rollback =
+        !cfg_.device.is_layer_split() && !split_gpus_ &&
+        target_backend_ != nullptr && target_backend_ == draft_backend_ &&
+        !use_remote_draft && !cfg_.ddtree_mode;
+    struct AsyncRollbackGuard {
+        Qwen35DFlashTarget * qt;
+        ggml_backend_t be;
+        ~AsyncRollbackGuard() {
+            if (qt) qt->set_async_rollback_on_stream(false);
+            if (qt && be) ggml_backend_synchronize(be);
+        }
+    } async_rb_guard{
+        enable_async_rollback ? static_cast<Qwen35DFlashTarget *>(target) : nullptr,
+        target_backend_};
+    if (async_rb_guard.qt) {
+        async_rb_guard.qt->set_async_rollback_on_stream(true);
+    }
     // Long-context draft width. Verify attention runs through ggml's tile
     // kernel (the vector kernel only covers a single query row), and that
     // kernel's cost scales with the number of query rows AND with KV length.
@@ -4582,6 +4673,24 @@ bool Qwen35Backend::do_spec_decode(int committed, ThinkingBudget & budget,
 
     std::vector<float>   noise_embed((size_t)hidden * q_len);
     std::vector<int32_t> noise_ids(q_len);
+    const int32_t noise_mask_id =
+        (!use_remote_draft && dw_.mask_token_id >= 0)
+            ? dw_.mask_token_id : target->mask_token_id();
+    if (q_len > 1) {
+        std::fill(noise_ids.begin(), noise_ids.end(), noise_mask_id);
+        if (!target->embed_tokens(noise_ids.data() + 1, q_len - 1,
+                                  noise_embed.data() + (size_t)hidden)) {
+            std::fprintf(stderr, "spec-decode: mask noise embed failed (mask=%d q_len=%d)\n",
+                         noise_mask_id, q_len);
+            return false;
+        }
+    }
+    bool noise_mask_dirty = false;
+    bool draft_kv_noise_synced = false;
+    ggml_tensor * const fused_selector_lm_head =
+        (!use_remote_draft && dw_.selector.enabled && q_len > 1 && !sampled_verify)
+            ? resolve_fused_lm_head(target->lm_head_tensor(), cfg_.device, cfg_.draft_gpu)
+            : nullptr;
     std::vector<int32_t> draft_tok(q_len);
     std::vector<int32_t> target_tok(q_len);
     std::vector<float>   verify_logits;   // one verify row (vocab), or every row for LUCE_SV_DEBUG
@@ -4723,21 +4832,43 @@ bool Qwen35Backend::do_spec_decode(int committed, ThinkingBudget & budget,
             return ok;
         }
 
-        // 1. Build noise input for draft. The drafter GGUF's own MASK id
-        // wins over the target-side default (the loader resolved the
-        // precedence into dw_); remote drafters keep the target default
-        // because dw_ is not populated for them.
-        const int32_t noise_mask_id =
-            (!use_remote_draft && dw_.mask_token_id >= 0)
-                ? dw_.mask_token_id : target->mask_token_id();
-        noise_ids[0] = last_tok;
-        for (int i = 1; i < q_len; i++) noise_ids[i] = noise_mask_id;
-        if (!target->embed_tokens(noise_ids.data(), q_len, noise_embed.data())) {
+        // 1. Build noise input for draft: rows 1..q_len-1 hold the constant
+        // mask embedding pre-filled before the loop; only row 0 changes.
+        const bool mask_rows_changed = noise_mask_dirty;
+        if (noise_mask_dirty && q_len > 1) {
+            std::fill(noise_ids.begin() + 1, noise_ids.end(), noise_mask_id);
+            if (!target->embed_tokens(noise_ids.data() + 1, q_len - 1,
+                                      noise_embed.data() + (size_t)hidden)) {
+                std::fprintf(stderr, "spec-decode: mask noise embed failed (mask=%d q_len=%d)\n",
+                             noise_mask_id, q_len);
+                step_graph_destroy(draft_sg);
+                return false;
+            }
+            noise_mask_dirty = false;
+        }
+        if (!target->embed_tokens(&last_tok, 1, noise_embed.data())) {
             std::fprintf(stderr, "spec-decode: noise embed failed (last_tok=%d mask=%d q_len=%d)\n",
-                         last_tok, target->mask_token_id(), q_len);
+                         last_tok, noise_mask_id, q_len);
             step_graph_destroy(draft_sg);
             return false;
         }
+
+        const bool tree_special_inactive =
+            budget.settled() &&
+            !(hint_tokens && n_generated < (int)hint_tokens->size()) &&
+            stall_tool_prefix_tokens == nullptr &&
+            (int)out_tokens.size() >= _min_floor;
+        const bool kvflash_tree_ok =
+            !kvflash_active() ||
+            (cfg_.fa_window == 0 &&
+             committed + cfg_.ddtree_budget + 1 + cfg_.kq_stride_pad <= kvflash_tokens_ &&
+             kvflash_pager_.identity_prefix_covers(committed));
+        const bool use_tree_verify =
+            cfg_.ddtree_mode && target->supports_tree_verify() && kvflash_tree_ok &&
+            !use_remote_draft && q_len > 1 && tree_special_inactive && !ar_step &&
+            !sampler_.constraint;  // the tree walk has no per-node grammar state
+        const bool can_device_select =
+            !ar_step && !use_tree_verify && fused_selector_lm_head != nullptr;
 
         // 2. Draft compute (skipped on plain-decode burst steps)
         bool used_draft_kv = false;
@@ -4770,8 +4901,10 @@ bool Qwen35Backend::do_spec_decode(int committed, ThinkingBudget & budget,
                 if (use_draft_kv && draft_kv_.gf &&
                     draft_kv_.built_for != (const void *)&dw_) {
                     draft_kv_free(draft_kv_);
+                    draft_kv_noise_synced = false;
                 }
                 if (use_draft_kv && !draft_kv_.gf) {
+                    draft_kv_noise_synced = false;
                     const int kv_cap = draft_cap;
                     if (!draft_kv_init(draft_kv_, dw_, draft_backend_, kv_cap, nullptr)) {
                         draft_kv_free(draft_kv_);
@@ -4782,23 +4915,43 @@ bool Qwen35Backend::do_spec_decode(int committed, ThinkingBudget & budget,
                 }
                 if (use_draft_kv) {
                     used_draft_kv = true;
+                    const size_t embed_upload_bytes =
+                        (draft_kv_noise_synced && !mask_rows_changed)
+                            ? sizeof(float) * (size_t)hidden
+                            : sizeof(float) * noise_embed.size();
+                    const size_t draft_stage_need =
+                        (size_t)draft_kv_.kv_total * (size_t)q_len * 4 +
+                        embed_upload_bytes + 65536;
+                    draft_stage_.reserve(draft_backend_, draft_stage_need);
+                    draft_stage_.reset();
                     if (!draft_kv_begin_step(draft_kv_, dw_, draft_backend_,
-                                             feature_mirror_, committed)) {
+                                             feature_mirror_, committed,
+                                             /*width=*/0, /*append_cap=*/0,
+                                             /*defer_sync=*/false, &draft_stage_)) {
                         std::fprintf(stderr, "spec-decode: draft-kv step prep failed\n");
                         step_graph_destroy(draft_sg);
                         return false;
                     }
-                    ggml_backend_tensor_set(draft_kv_.inp_embed, noise_embed.data(), 0,
-                                            sizeof(float) * noise_embed.size());
-                    if (ggml_backend_graph_compute(draft_backend_, draft_kv_.gf) !=
-                        GGML_STATUS_SUCCESS) {
+                    draft_stage_.set(draft_backend_, draft_kv_.inp_embed,
+                                     noise_embed.data(), 0, embed_upload_bytes);
+                    draft_kv_noise_synced = true;
+                    ggml_status draft_st;
+                    {
+                        ScopedCudaGraphOverrides graph_scope(
+                            /*disable_graphs=*/false, /*mmvq_max_ncols=*/0,
+                            /*skip_property_check=*/true);
+                        draft_st = ggml_backend_graph_compute(draft_backend_, draft_kv_.gf);
+                    }
+                    if (draft_st != GGML_STATUS_SUCCESS) {
                         std::fprintf(stderr, "spec-decode: draft-kv compute failed\n");
                         step_graph_destroy(draft_sg);
                         return false;
                     }
-                    local_hidden.resize((size_t)hidden * q_len);
-                    ggml_backend_tensor_get(draft_kv_.hidden_states, local_hidden.data(), 0,
-                                            sizeof(float) * local_hidden.size());
+                    if (!can_device_select) {
+                        local_hidden.resize((size_t)hidden * q_len);
+                        ggml_backend_tensor_get(draft_kv_.hidden_states, local_hidden.data(), 0,
+                                                sizeof(float) * local_hidden.size());
+                    }
                 } else {
                     if (!build_draft_step(draft_sg, dw_, /*lm_head=*/nullptr, draft_backend_,
                                           draft_ctx, use_mirror_view ? &feature_mirror_ : nullptr,
@@ -4808,9 +4961,12 @@ bool Qwen35Backend::do_spec_decode(int committed, ThinkingBudget & budget,
                         step_graph_destroy(draft_sg);
                         return false;
                     }
+                    void * draft_stream = ggml_backend_cuda_enter_stream(draft_backend_);
                     if (!use_mirror_view &&
-                        !copy_feature_ring_range_to_tensor(feature_mirror_, draft_sg.target_hidden_cat,
-                                                           draft_start, draft_ctx)) {
+                        !copy_feature_ring_range_to_tensor(
+                            feature_mirror_, draft_sg.target_hidden_cat,
+                            draft_start, draft_ctx,
+                            /*sync=*/draft_stream == nullptr, draft_stream)) {
                         std::fprintf(stderr, "spec-decode: feature copy failed\n");
                         step_graph_destroy(draft_sg);
                         return false;
@@ -4841,37 +4997,6 @@ bool Qwen35Backend::do_spec_decode(int committed, ThinkingBudget & budget,
             profile_add(profile_draft_s, profile_draft_start);
         }  // !ar_step
 
-        // ── DDTree tree-structured verify ────────────────────────────────
-        // When --ddtree is on and the target supports tree verify, build a
-        // draft tree from per-position top-K, verify all nodes in one
-        // ancestor-masked target forward, walk the verified path, then roll
-        // recurrent/KV state forward to the accepted path. Higher acceptance
-        // per step than chain verify. Local draft only. On any failure we
-        // fall through is unsafe (draft graph already built for chain), so we
-        // bail to false.
-        // Until the controller settles, use chain verify so every marker token
-        // is observed and a forced close can restore/replay its accepted prefix.
-        // Tool hints, stall recovery and the min-tokens floor also require chain.
-        const bool tree_special_inactive =
-            budget.settled() &&
-            !(hint_tokens && n_generated < (int)hint_tokens->size()) &&
-            stall_tool_prefix_tokens == nullptr &&
-            (int)out_tokens.size() >= _min_floor;
-        // kvflash: only take the non-paged tree path while the read prefix
-        // [0, committed) is identity-resident and the write span (+FA padding)
-        // fits the resident pool. Full-attention only (windowed FA padding could
-        // index past the pool). Otherwise the slot-mapped chain verify handles
-        // it. Non-kvflash is unaffected.
-        const bool kvflash_tree_ok =
-            !kvflash_active() ||
-            (cfg_.fa_window == 0 &&
-             committed + cfg_.ddtree_budget + 1 + cfg_.kq_stride_pad <= kvflash_tokens_ &&
-             kvflash_pager_.identity_prefix_covers(committed));
-        const bool use_tree_verify =
-            cfg_.ddtree_mode && target->supports_tree_verify() && kvflash_tree_ok &&
-            !use_remote_draft && q_len > 1 && tree_special_inactive && !ar_step &&
-            !sampler_.constraint;  // the tree walk has no per-node grammar state
-
         // Chain-verify length for this step. The DSpark confidence gate may
         // truncate the drafted block (adaptive block length); q_len stays the
         // buffer-sizing upper bound.
@@ -4893,16 +5018,30 @@ bool Qwen35Backend::do_spec_decode(int committed, ThinkingBudget & budget,
                         "[qwen35-spec] DFlash 2 selector active for greedy chain decode "
                         "(rank=%d top_k=%d)\n", dw_.selector.rank, dw_.selector.top_k);
                 }
-                if (dflash2_select_chain(dw_, draft_backend_, *target,
-                                         local_hidden.data(), q_len, last_tok, draft_tok)) {
+                const int select_q_len = verify_cap >= 2 ? verify_cap : q_len;
+                if (used_draft_kv && can_device_select &&
+                    dflash2_select_chain_device(dflash2_selector_cache_, dw_, draft_backend_,
+                                                fused_selector_lm_head, draft_kv_.hidden_states,
+                                                select_q_len, last_tok, draft_tok)) {
                     used_dspark = true;
                     v_len = std::max(1, (int)draft_tok.size());
                 } else {
-                    static std::atomic<bool> s_sel_warned{false};
-                    if (!s_sel_warned.exchange(true)) {
-                        std::fprintf(stderr,
-                            "[qwen35-spec] DFlash 2 selector failed; falling back to "
-                            "base DFlash projection\n");
+                    if (used_draft_kv && can_device_select) {
+                        local_hidden.resize((size_t)hidden * q_len);
+                        ggml_backend_tensor_get(draft_kv_.hidden_states, local_hidden.data(), 0,
+                                                sizeof(float) * local_hidden.size());
+                    }
+                    if (dflash2_select_chain(dw_, draft_backend_, *target,
+                                             local_hidden.data(), select_q_len, last_tok, draft_tok)) {
+                        used_dspark = true;
+                        v_len = std::max(1, (int)draft_tok.size());
+                    } else {
+                        static std::atomic<bool> s_sel_warned{false};
+                        if (!s_sel_warned.exchange(true)) {
+                            std::fprintf(stderr,
+                                "[qwen35-spec] DFlash 2 selector failed; falling back to "
+                                "base DFlash projection\n");
+                        }
                     }
                 }
             }
@@ -5028,6 +5167,7 @@ bool Qwen35Backend::do_spec_decode(int committed, ThinkingBudget & budget,
                                     local_hidden.data() + (size_t)hidden,
                                     sizeof(float) * (size_t)hidden);
                     } else {
+                        noise_mask_dirty = true;
                         noise_ids[0] = last_tok;
                         for (int i = 1; i < q_len; ++i) {
                             noise_ids[(size_t)i] = i <= (int)prefix.size()

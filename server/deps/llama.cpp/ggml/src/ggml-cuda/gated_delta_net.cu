@@ -1332,18 +1332,17 @@ static void launch_gated_delta_net(
 
     int cc = ggml_cuda_info().devices[ggml_cuda_get_device()].cc;
     // Prefill recurrence (row-split, or tiled with LUCE_GDN_LEGACY=1): chain
-    // path only, S_v=128 GDA at T>1 on RDNA3.5. Excludes tree, mapped verify,
-    // intermediate capture, raw gates and multi-sequence batches, which the
+    // path only, S_v=128 GDA at T>1 on RDNA3.5/RDNA4. Excludes tree, mapped verify,
+    // intermediate capture and multi-sequence batches, which the
     // scalar/grouped kernels still own; T=1 decode keeps the grouped kernel.
-    // qwen4exp graphs only, as for the tiled kernel this replaces.
     const bool qwen4exp_rowsplit = ggml_cuda_qwen4exp_enabled() && active_slot_ids_d == nullptr &&
         (H == 32 || H == 48) && (GGML_CUDA_CC_IS_RDNA3_5(cc) || GGML_CUDA_CC_IS_RDNA4(cc)) && n_tokens >= 2;
-    const bool rdna4_wide_rowsplit = GGML_CUDA_CC_IS_RDNA4(cc) && H > 0 && n_tokens >= 128;
+    const bool rdna_wide_rowsplit = (GGML_CUDA_CC_IS_RDNA4(cc) || GGML_CUDA_CC_IS_RDNA3_5(cc)) && H > 0 && n_tokens >= 64;
     if (!KDA && !TREE_MODE && !WRITE_INTER &&
         persist_inter_d == nullptr &&
         replay_log_d == nullptr && ((gate_bias == nullptr) == (gate_A == nullptr)) &&
         state_out_d != nullptr && n_seqs == 1 && S_v == 128 && n_tokens <= 32768 &&
-        (qwen4exp_rowsplit || rdna4_wide_rowsplit) &&
+        (qwen4exp_rowsplit || rdna_wide_rowsplit) &&
         // A pinned route wins: the qualification test pins scalar or
         // grouped_cols, so the tiled path must not shadow them.
         g_gdn_route_override.load(std::memory_order_relaxed) < 0) {

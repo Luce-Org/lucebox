@@ -553,7 +553,8 @@ bool geometric_extract_draft_topk_cuda(const void * d_logits,
                              int n_positions, int vocab, int K,
                              float * out_log_probs,
                              int32_t * out_token_ids,
-                             float temperature) {
+                             float temperature,
+                             void * stream) {
     if (!d_logits || !out_log_probs || !out_token_ids || n_positions <= 0 ||
         vocab <= 0 || vocab > INT_MAX - kMaxSplit || K > vocab ||
         !geometric_draft_topk_cuda_supports_k(K) ||
@@ -574,6 +575,7 @@ bool geometric_extract_draft_topk_cuda(const void * d_logits,
     const int dev = attr.device;
     if (dev != prev) (void)cudaSetDevice(dev);
 
+    cudaStream_t cu_stream = stream ? static_cast<cudaStream_t>(stream) : nullptr;
     static const bool kProfile = std::getenv("LUCE_TOPK_PROFILE") != nullptr;
     bool ok = false;
     const int    split   = pick_split(vocab, n_positions);
@@ -582,22 +584,39 @@ bool geometric_extract_draft_topk_cuda(const void * d_logits,
     if (ensure_scratch(dev, n, n_parts)) {
         const float inv_t = 1.0f / fmaxf(1e-3f, temperature);
         cudaEvent_t e_k0, e_k1, e_c1;
-        if (kProfile) { (void)cudaEventCreate(&e_k0); (void)cudaEventCreate(&e_k1); (void)cudaEventCreate(&e_c1); (void)cudaEventRecord(e_k0); }
+        if (kProfile) {
+            (void)cudaEventCreate(&e_k0);
+            (void)cudaEventCreate(&e_k1);
+            (void)cudaEventCreate(&e_c1);
+            (void)cudaEventRecord(e_k0, cu_stream);
+        }
 
         const bool launched = launch_topk_kernels(
             static_cast<const float *>(d_logits),
-            n_positions, vocab, K, inv_t, split, nullptr);
+            n_positions, vocab, K, inv_t, split, cu_stream);
 
-        if (kProfile) (void)cudaEventRecord(e_k1);
-        if (launched && cudaGetLastError() == cudaSuccess && cudaDeviceSynchronize() == cudaSuccess) {
-            const cudaError_t e1 = cudaMemcpy(out_log_probs, scratch.d_lp,
-                                              n * sizeof(float), cudaMemcpyDeviceToHost);
-            const cudaError_t e2 = cudaMemcpy(out_token_ids, scratch.d_ids,
-                                              n * sizeof(int32_t), cudaMemcpyDeviceToHost);
-            ok = (e1 == cudaSuccess && e2 == cudaSuccess);
+        if (kProfile) (void)cudaEventRecord(e_k1, cu_stream);
+        if (launched && cudaGetLastError() == cudaSuccess) {
+            if (cu_stream) {
+                const cudaError_t e1 = cudaMemcpyAsync(
+                    out_log_probs, scratch.d_lp, n * sizeof(float),
+                    cudaMemcpyDeviceToHost, cu_stream);
+                const cudaError_t e2 = cudaMemcpyAsync(
+                    out_token_ids, scratch.d_ids, n * sizeof(int32_t),
+                    cudaMemcpyDeviceToHost, cu_stream);
+                ok = (e1 == cudaSuccess && e2 == cudaSuccess &&
+                      cudaStreamSynchronize(cu_stream) == cudaSuccess);
+            } else if (cudaDeviceSynchronize() == cudaSuccess) {
+                const cudaError_t e1 = cudaMemcpy(out_log_probs, scratch.d_lp,
+                                                  n * sizeof(float), cudaMemcpyDeviceToHost);
+                const cudaError_t e2 = cudaMemcpy(out_token_ids, scratch.d_ids,
+                                                  n * sizeof(int32_t), cudaMemcpyDeviceToHost);
+                ok = (e1 == cudaSuccess && e2 == cudaSuccess);
+            }
         }
         if (kProfile) {
-            (void)cudaEventRecord(e_c1); (void)cudaEventSynchronize(e_c1);
+            (void)cudaEventRecord(e_c1, cu_stream);
+            (void)cudaEventSynchronize(e_c1);
             float k_ms = 0, c_ms = 0;
             (void)cudaEventElapsedTime(&k_ms, e_k0, e_k1);
             (void)cudaEventElapsedTime(&c_ms, e_k1, e_c1);

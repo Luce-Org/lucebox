@@ -19,7 +19,7 @@ struct Result {
 static std::vector<int32_t> reference(const std::vector<int32_t> & blocks, int T, int budget, int pos0, int r) {
     std::vector<int32_t> out;
     for (int t = 0; t < T; ++t) {
-        std::vector<int32_t> row(blocks.begin() + t * budget, blocks.begin() + (t + 1) * budget);
+        std::vector<int32_t> row(blocks.begin() + (std::ptrdiff_t) t * budget, blocks.begin() + (std::ptrdiff_t) (t + 1) * budget);
         std::sort(row.begin(), row.end());
         const int64_t pos = (int64_t) pos0 + t;
         for (int32_t b : row) {

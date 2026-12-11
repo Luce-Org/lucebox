@@ -1,6 +1,8 @@
 #include "inkling2_cache.h"
 
+#include "common/step_graph.h"
 #include "ggml-cpu.h"
+#include "ggml-cuda.h"
 
 #include <algorithm>
 #include <cstdio>
@@ -8,33 +10,45 @@
 
 namespace luce::common {
 
-void free_inkling2_workspace(Inkling2GraphWorkspace & ws) {
+void free_inkling2_workspace(Inkling2GraphWorkspace & ws,
+                             ggml_backend_t target_backend,
+                             ggml_backend_t expert_backend) {
+    const bool had_sched = (ws.sched != nullptr);
     if (ws.sample_alloc) { ggml_gallocr_free(ws.sample_alloc); ws.sample_alloc = nullptr; }
-    if (ws.sample_ctx)   { ggml_free(ws.sample_ctx); ws.sample_ctx = nullptr; }
+    if (ws.sample_ctx)   { retire_cuda_graph_arena(target_backend, ws.sample_ctx, nullptr, 0); ggml_free(ws.sample_ctx); ws.sample_ctx = nullptr; }
     ws.sample_gf = nullptr;
     ws.sample_logits = nullptr;
     ws.sample_cands = nullptr;
     if (ws.sched) { ggml_backend_sched_free(ws.sched); ws.sched = nullptr; }
     if (ws.alloc) { ggml_gallocr_free(ws.alloc); ws.alloc = nullptr; }
-    if (ws.ctx)   { ggml_free(ws.ctx); ws.ctx = nullptr; }
+    if (ws.ctx) {
+        retire_cuda_graph_arena(target_backend, ws.ctx, nullptr, 0);
+        if (had_sched && expert_backend && expert_backend != target_backend) {
+            retire_cuda_graph_arena(expert_backend, ws.ctx, nullptr, 0);
+        }
+        ggml_free(ws.ctx);
+        ws.ctx = nullptr;
+    }
     ws.gf = nullptr;
     ws.built = false;
     ws.expert_nodes.clear();
 }
 
-static void free_dspark_workspace(Inkling2DSparkWorkspace & ws) {
+static void free_dspark_workspace(Inkling2DSparkWorkspace & ws, ggml_backend_t target_backend) {
     for (auto & sl : ws.store) {
         if (sl.alloc) { ggml_gallocr_free(sl.alloc); sl.alloc = nullptr; }
-        if (sl.ctx)   { ggml_free(sl.ctx); sl.ctx = nullptr; }
+        if (sl.ctx)   { retire_cuda_graph_arena(target_backend, sl.ctx, nullptr, 0); ggml_free(sl.ctx); sl.ctx = nullptr; }
         sl.gf = nullptr; sl.taps = nullptr; sl.pos = nullptr; sl.built = false;
     }
-    if (ws.alloc_draft) { ggml_gallocr_free(ws.alloc_draft); ws.alloc_draft = nullptr; }
-    if (ws.ctx_draft)   { ggml_free(ws.ctx_draft); ws.ctx_draft = nullptr; }
+    for (auto & ds : ws.draft_slots) {
+        if (ds.alloc_draft) { ggml_gallocr_free(ds.alloc_draft); ds.alloc_draft = nullptr; }
+        if (ds.ctx_draft)   { retire_cuda_graph_arena(target_backend, ds.ctx_draft, nullptr, 0); ggml_free(ds.ctx_draft); ds.ctx_draft = nullptr; }
+        ds.gf_draft = nullptr;
+        ds.draft_built = false;
+    }
     if (ws.alloc_rb)    { ggml_gallocr_free(ws.alloc_rb); ws.alloc_rb = nullptr; }
-    if (ws.ctx_rb)      { ggml_free(ws.ctx_rb); ws.ctx_rb = nullptr; }
-    ws.gf_draft = nullptr;
+    if (ws.ctx_rb)      { retire_cuda_graph_arena(target_backend, ws.ctx_rb, nullptr, 0); ggml_free(ws.ctx_rb); ws.ctx_rb = nullptr; }
     ws.gf_rb = nullptr;
-    ws.draft_built = false;
     ws.rb_built = false;
 }
 
@@ -49,10 +63,12 @@ bool create_inkling2_cache(ggml_backend_t target_backend,
                            int fixed_remote_split_pos,
                            size_t extra_target_reserve) {
     free_inkling2_cache(out);
+    out.target_backend = target_backend;
+    out.expert_backend = expert_backend;
     out.max_ctx = std::max(2048, max_ctx);
     out.kv_type = (kv_type == GGML_TYPE_F16 || kv_type == GGML_TYPE_Q8_0) ? kv_type : GGML_TYPE_Q8_0;
     // SWA ring capacity: must hold at least swa_window + max_chunk + verify slack without overwrite
-    out.swa_cap = w.swa_window + std::max(max_chunk, 1024) + kInkling2MaxVerify;
+    out.swa_cap = w.swa_window + std::max(max_chunk, 1536) + kInkling2MaxVerify;
     out.cur_pos = 0;
     out.dspark_ctx_pos = 0;
 
@@ -182,6 +198,15 @@ bool create_inkling2_cache(ggml_backend_t target_backend,
 }
 
 void reset_inkling2_cache(Inkling2Cache & cache) {
+    // Synchronize async backend streams before cudaStreamPerThread memsets below.
+    if (cache.target_backend) ggml_backend_synchronize(cache.target_backend);
+    if (cache.expert_backend && cache.expert_backend != cache.target_backend) {
+        ggml_backend_synchronize(cache.expert_backend);
+    }
+    if (cache.remote_backend && cache.remote_backend != cache.target_backend &&
+        cache.remote_backend != cache.expert_backend) {
+        ggml_backend_synchronize(cache.remote_backend);
+    }
     cache.cur_pos = 0;
     cache.dspark_ctx_pos = 0;
     if (cache.buf) {
@@ -196,9 +221,11 @@ void reset_inkling2_cache(Inkling2Cache & cache) {
 }
 
 void free_inkling2_cache(Inkling2Cache & cache) {
-    free_inkling2_workspace(cache.decode_ws);
-    for (auto & ws : cache.verify_ws) free_inkling2_workspace(ws);
-    free_dspark_workspace(cache.dspark_ws);
+    free_inkling2_workspace(cache.decode_ws, cache.target_backend, cache.expert_backend);
+    for (auto & ws : cache.verify_ws) free_inkling2_workspace(ws, cache.target_backend, cache.expert_backend);
+    free_dspark_workspace(cache.dspark_ws, cache.target_backend);
+    cache.target_backend = nullptr;
+    cache.expert_backend = nullptr;
 
     if (cache.dspark_kv_buf) { ggml_backend_buffer_free(cache.dspark_kv_buf); cache.dspark_kv_buf = nullptr; }
     if (cache.dspark_kv_ctx) { ggml_free(cache.dspark_kv_ctx); cache.dspark_kv_ctx = nullptr; }
