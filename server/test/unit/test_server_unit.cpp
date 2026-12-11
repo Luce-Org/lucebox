@@ -8265,10 +8265,18 @@ TEST_CASE(ServerUnitFixture, test_drafter_sets_target_capture_layers) {
         TEST_ASSERT(!err.empty());
         TargetWeights shallow;
         shallow.n_layer = 4;
+        const int shallow_count = shallow.n_capture_layers;
+        const std::vector<int> shallow_ids = shallow.capture_layer_ids;
         dw.n_target_layers = 8;
         dw.capture_layer_ids.clear();
         err.clear();
         TEST_ASSERT(!resolve_drafter_capture_layers(dw, shallow, err));
+        TEST_ASSERT(!err.empty());
+        TEST_ASSERT(shallow.n_capture_layers == shallow_count);
+        TEST_ASSERT(shallow.capture_layer_ids == shallow_ids);
+        dw.n_target_layers = -8;   // a GGUF count that overflowed int
+        err.clear();
+        TEST_ASSERT(!resolve_drafter_capture_layers(dw, w, err));
         TEST_ASSERT(!err.empty());
         TEST_ASSERT(w.n_capture_layers == 5);
         TEST_ASSERT(w.capture_layer_ids == derived_5);

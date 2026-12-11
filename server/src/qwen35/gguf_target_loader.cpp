@@ -336,7 +336,11 @@ std::vector<int> derive_capture_layer_ids(int n_layer, int n_capture) {
 bool resolve_drafter_capture_layers(const DraftWeights & dw, TargetWeights & w,
                                     std::string & err) {
     const int n = dw.n_target_layers;
-    if (n <= 0) return true;   // the drafter does not say: keep the target's
+    if (n == 0) return true;   // the drafter does not say: keep the target's
+    if (n < 0) {
+        err = "drafter target-layer count " + std::to_string(n) + " is invalid";
+        return false;
+    }
     if (!dw.capture_layer_ids.empty() && (int)dw.capture_layer_ids.size() != n) {
         err = "drafter target_layer_ids has " +
               std::to_string(dw.capture_layer_ids.size()) +

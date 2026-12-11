@@ -472,13 +472,10 @@ void free_draft_weights(DraftWeights & w);
 // Always n_capture ids (empty only for n_capture <= 0).
 std::vector<int> derive_capture_layer_ids(int n_layer, int n_capture);
 
-// Makes the target capture the layers the drafter was trained on. The
-// drafter's fc width sets the count (dw.n_target_layers), and its explicit
-// target_layer_ids, when present, set the ids; without them the ids are
-// derived as above. A drafter that does not give a count leaves the target
-// as it is. Call before the target feature ring is sized from
-// w.n_capture_layers. Returns false and fills err when the drafter's layers
-// do not fit the target.
+// Sets the target's capture layers to the drafter's: its fc width gives the
+// count, its target_layer_ids (or the derivation above) the ids. A drafter
+// without a count keeps the target's. Call before the feature ring is sized;
+// false, with err, when the layers do not fit the target.
 bool resolve_drafter_capture_layers(const DraftWeights & dw, TargetWeights & w,
                                     std::string & err);
 

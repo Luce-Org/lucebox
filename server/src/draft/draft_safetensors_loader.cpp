@@ -296,6 +296,14 @@ bool infer_draft_dims_from_safetensors(const StMap & st, DraftWeights & out) {
     // 6 for the Qwen3.5-4B/9B drafters).
     int n_layer = 1;
     while (st.count("layers." + std::to_string(n_layer) + ".self_attn.q_proj.weight")) n_layer++;
+    for (const auto & kv : st) {
+        if (kv.first.compare(0, 7, "layers.") != 0) continue;
+        if (std::atoi(kv.first.c_str() + 7) >= n_layer) {
+            set_last_error("safetensors: " + kv.first + " present but layers." +
+                           std::to_string(n_layer) + " is missing");
+            return false;
+        }
+    }
     out.n_layer = n_layer;
     return true;
 }
@@ -522,13 +530,11 @@ static float read_rope_theta_from_config(const std::string & st_path) {
     return val;
 }
 
-// DFlash fields from config.json: the target layers the drafter was trained
-// on (target_layer_ids) and its mask token (mask_token_id), looked up under
-// dflash_config first and then at the top level, as convert_dflash_to_gguf.py
-// does. Absent fields stay empty / -1, so the target derives the layers from
-// the count and keeps its own mask token.
+// target_layer_ids and mask_token_id from config.json, read as
+// convert_dflash_to_gguf.py reads them. Absent fields stay empty / -1.
 struct DFlashConfigFields {
     std::vector<int> target_layer_ids;
+    bool target_layer_ids_invalid = false;   // present but not a list of integers
     int mask_token_id = -1;
 };
 
@@ -544,11 +550,20 @@ static DFlashConfigFields read_dflash_config(const std::string & st_path) {
         const auto it = cfg.find(key);
         return it != cfg.end() ? &*it : nullptr;
     };
-    if (const nlohmann::json * ids = field("target_layer_ids"); ids && ids->is_array()) {
-        for (const auto & v : *ids) {
-            if (!v.is_number_integer()) { out.target_layer_ids.clear(); break; }
-            out.target_layer_ids.push_back(v.get<int>());
+    const nlohmann::json * ids = field("target_layer_ids");
+    if (!ids) {
+        const auto aux = cfg.find("aux_hidden_state_layer_ids");
+        if (aux != cfg.end()) ids = &*aux;
+    }
+    if (ids) {
+        out.target_layer_ids_invalid = !ids->is_array() || ids->empty();
+        if (!out.target_layer_ids_invalid) {
+            for (const auto & v : *ids) {
+                if (!v.is_number_integer()) { out.target_layer_ids_invalid = true; break; }
+                out.target_layer_ids.push_back(v.get<int>());
+            }
         }
+        if (out.target_layer_ids_invalid) out.target_layer_ids.clear();
     }
     if (const nlohmann::json * mask = field("mask_token_id"); mask && mask->is_number_integer())
         out.mask_token_id = mask->get<int>();
@@ -593,6 +608,11 @@ bool load_draft_safetensors(const std::string & path,
     // tensor shapes, so infer from that instead of inheriting target dims.
     if (!infer_draft_dims_from_safetensors(st, out)) return false;
     const int n_layers = out.n_layer;
+    const DFlashConfigFields dflash_cfg = read_dflash_config(path);
+    if (dflash_cfg.target_layer_ids_invalid) {
+        set_last_error("draft safetensors: target_layer_ids in config.json is not a list of integers");
+        return false;
+    }
 
     // ── 3. Allocate ggml context: 11 tensors per layer + 3 top ────
     const int n_tensors   = 3 + 11 * n_layers;  // with some headroom below
@@ -604,24 +624,23 @@ bool load_draft_safetensors(const std::string & path,
     if (!out.ctx) { set_last_error("ggml_init failed for draft ctx"); return false; }
     out.backend = backend;
 
-    const DFlashConfigFields dflash_cfg = read_dflash_config(path);
     out.capture_layer_ids = dflash_cfg.target_layer_ids;
     out.rope_theta = read_rope_theta_from_config(path);
     if (out.rope_theta == 0.0f) {
         set_last_error("draft safetensors: rope_theta missing from config.json — cannot load");
         return false;
     }
-    if (target) {
-        out.mask_token_id = target->mask_token_id;
-        // The drafter's own mask token wins, as in load_draft_gguf: the
-        // Qwen3.5-4B/9B drafters use 248077, not the target-side default.
-        if (dflash_cfg.mask_token_id >= 0) {
-            if (target->n_vocab > 0 && dflash_cfg.mask_token_id >= target->n_vocab) {
-                set_last_error("draft safetensors: dflash_config.mask_token_id outside the target vocab");
-                return false;
-            }
-            out.mask_token_id = dflash_cfg.mask_token_id;
+    if (target) out.mask_token_id = target->mask_token_id;
+    // The drafter's own mask token wins, as in load_draft_gguf: the
+    // Qwen3.5-4B/9B drafters use 248077, not the target-side default.
+    if (dflash_cfg.mask_token_id >= 0) {
+        if (target && target->n_vocab > 0 && dflash_cfg.mask_token_id >= target->n_vocab) {
+            set_last_error("draft safetensors: mask_token_id in config.json is outside the target vocab");
+            return false;
         }
+        out.mask_token_id = dflash_cfg.mask_token_id;
+    }
+    if (target) {
         if (out.n_embd != target->n_embd) {
             char buf[256];
             std::snprintf(buf, sizeof(buf),
