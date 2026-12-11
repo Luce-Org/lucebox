@@ -15,7 +15,6 @@ from pathlib import Path
 ZERO_SHA = "0" * 40
 RUFF_INCLUDED_FILES = {
     "conftest.py",
-    "server/scripts/math_scoring.py",
 }
 RUFF_INCLUDED_PREFIXES = (
     "scripts/",

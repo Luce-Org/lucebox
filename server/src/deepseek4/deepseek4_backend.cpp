@@ -5141,7 +5141,7 @@ int DeepSeek4Backend::do_prefill(const std::vector<int32_t> & tokens,
         }
 
         // Embed tokens
-        std::vector<float> embed(w_.n_embd * n_tok);
+        std::vector<float> embed((size_t) w_.n_embd * n_tok);
         const auto embed_t0 = Clock::now();
         const bool embedded = images
             ? images->embed_chunk(w_.embedder, size_t(i), n_tok, embed.data(),

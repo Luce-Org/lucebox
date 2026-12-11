@@ -6,11 +6,13 @@
 #include "step_graph.h"
 #include "attn_masks.h"
 #include "prefill_helpers.h"
+#include "common/cuda_graph_overrides.h"
 #include "common/geometric_draft_topk_cuda.h"
 #include "common/specla_commit_cuda.h"
 #include "ggml-backend-impl.h"
 #include "ggml-cuda.h"            // ggml_backend_cuda_get_device_id
 #include "ggml-cuda-gdn-chain.h"  // SINGLE_REPLAY commit
+#include "ggml-impl.h"
 // gpu_runtime_compat.h maps the raw cudaStream_t / cudaMemcpy* symbols used
 // below (rollback_to / rollback_to_tree) onto their HIP equivalents. Without
 // it the file only compiles on CUDA via a transitive <cuda_runtime.h>; HIP
@@ -307,13 +309,33 @@ bool Qwen35DFlashTarget::gdn_swap_snapshot() const {
                    gdn_pairs_exchangeable()) == nullptr;
 }
 
+static void copy_tensor_vec_async(
+        ggml_backend_t backend,
+        const std::vector<ggml_tensor *> & src,
+        const std::vector<ggml_tensor *> & dst,
+        std::vector<ggml_cuda_copy_desc> & descs) {
+    const size_t n = std::min(src.size(), dst.size());
+    if (ggml_backend_is_cuda(backend)) {
+        descs.clear();
+        for (size_t i = 0; i < n; ++i) {
+            if (!src[i] || !dst[i]) continue;
+            descs.push_back({src[i]->data, dst[i]->data, ggml_nbytes(src[i])});
+        }
+        if (!descs.empty()) {
+            ggml_backend_cuda_copy_batch_async(backend, descs.data(), (int)descs.size());
+        }
+    } else {
+        for (size_t i = 0; i < n; ++i) {
+            if (!src[i] || !dst[i]) continue;
+            ggml_backend_tensor_copy_async(backend, backend, src[i], dst[i]);
+        }
+    }
+}
+
 void Qwen35DFlashTarget::gdn_materialize_snapshot() {
     if (!gdn_book_.snapshot_deferred) return;
-    for (size_t i = 0; i < cache_.ssm_state.size(); i++) {
-        if (!cache_.ssm_state[i]) continue;
-        ggml_backend_tensor_copy_async(
-            backend_, backend_, cache_.ssm_state[i], cache_.ssm_state_snap[i]);
-    }
+    copy_tensor_vec_async(backend_, cache_.ssm_state, cache_.ssm_state_snap,
+                          copy_descs_scratch_);
     ggml_backend_synchronize(backend_);
     gdn_commit::materialized(gdn_book_);
 }
@@ -356,14 +378,15 @@ ggml_tensor * Qwen35DFlashTarget::gdn_single_replay_ids(int n_tokens) {
 bool Qwen35DFlashTarget::gdn_prepare_replay_commit(
         const gdn_commit::RollbackPlan & plan, int q_len,
         int64_t & S_v, int64_t & H) {
-    const size_t n = sg_.delta_captures.size();
+    const StepGraph & cur_sg = active_sg_ ? *active_sg_ : sg_;
+    const size_t n = cur_sg.delta_captures.size();
     if (n == 0 || cache_.ssm_state.size() != n ||
         (plan.into_spare && cache_.ssm_state_snap.size() != n)) {
         return false;
     }
     gdn_replay_layers_.resize(n);
     for (size_t il = 0; il < n; ++il) {
-        const DeltaNetCapture & cap = sg_.delta_captures[il];
+        const DeltaNetCapture & cap = cur_sg.delta_captures[il];
         const ggml_tensor * log = cap.replay_log;
         const ggml_tensor * live = cache_.ssm_state[il];
         ggml_tensor * dst = plan.into_spare ? cache_.ssm_state_snap[il]
@@ -393,9 +416,17 @@ bool Qwen35DFlashTarget::gdn_prepare_replay_commit(
 }
 
 Qwen35DFlashTarget::~Qwen35DFlashTarget() {
-    step_graph_destroy(proj_sg_);
+    release_scratch();
     if (gdn_slot_buf_) ggml_backend_buffer_free(gdn_slot_buf_);
     if (gdn_slot_ctx_) ggml_free(gdn_slot_ctx_);
+}
+
+void Qwen35DFlashTarget::release_scratch() {
+    step_graph_destroy(sg_swapped_, backend_);
+    step_graph_destroy(replay_sg_, backend_);
+    step_graph_destroy(proj_sg_, backend_);
+    verify_stage_.release();
+    active_sg_ = &sg_;
 }
 
 Qwen35DFlashTarget::Qwen35DFlashTarget(
@@ -406,7 +437,8 @@ Qwen35DFlashTarget::Qwen35DFlashTarget(
         int kq_stride_pad,
         int fa_window)
     : w_(w), cache_(cache), backend_(backend), sg_(sg),
-      kq_stride_pad_(kq_stride_pad), fa_window_(fa_window) {
+      kq_stride_pad_(kq_stride_pad), fa_window_(fa_window),
+      active_sg_(&sg) {
     capture_ids_.assign(w.capture_layer_ids,
                         w.capture_layer_ids + w.n_capture_layers);
 }
@@ -422,7 +454,13 @@ bool Qwen35DFlashTarget::verify_batch(
 
     const int hidden = w_.n_embd;
     const bool pool = pager_ != nullptr;
-    const bool need_mask = pool || (kq_stride_pad_ > KQ_MASK_PAD) || (n_tokens > 1);
+    const bool maskless_causal =
+        !pool && n_tokens >= 2 &&
+        qwen35_supports_maskless_causal(
+            backend_, w_, cache_, fa_window_,
+            /*kvf_paged=*/false, /*paged_attention=*/false, ddtree_mode_);
+    const bool need_mask =
+        pool || (!maskless_causal && ((kq_stride_pad_ > KQ_MASK_PAD) || (n_tokens > 1)));
 
     // kvflash: allocate slots for the verify block up front (may evict at
     // a chunk boundary; protections keep sinks + the tail window safe).
@@ -458,7 +496,12 @@ bool Qwen35DFlashTarget::verify_batch(
         gdn_materialize_snapshot();
     }
 
-    if (!build_target_step(sg_, w_, cache_, backend_,
+    StepGraph & target_sg = (n_tokens >= 2 && capture_ssm_intermediates)
+        ? (cache_.ssm_state_swapped ? sg_swapped_ : sg_)
+        : replay_sg_;
+    active_sg_ = &target_sg;
+
+    if (!build_target_step(target_sg, w_, cache_, backend_,
                            /*kv_start=*/base_pos, n_tokens,
                            need_mask, /*capture=*/true,
                            /*capture_delta_intermediate=*/do_capture,
@@ -473,52 +516,79 @@ bool Qwen35DFlashTarget::verify_batch(
                            /*n_prefill_segments=*/0, /*n_logits_rows=*/0,
                            /*compact_slots=*/false, verify_top_n_,
                            /*keep_base_ssm_state=*/keep_base,
-                           replay_slot_ids)) {
+                           replay_slot_ids,
+                           /*capture_q_all=*/false,
+                           maskless_causal)) {
         std::fprintf(stderr, "verify_batch: build_target_step failed (base=%d n=%d)\n", base_pos, n_tokens);
         return false;
     }
-    if (pool && !sg_.kv_write_rows) {
+    if (pool && !target_sg.kv_write_rows) {
         std::fprintf(stderr, "verify_batch: kvflash requires set_rows path\n");
         return false;
     }
-    if (pool) {
+
+    const size_t stage_need =
+        (size_t)n_tokens * (size_t)hidden * sizeof(float) +
+        (size_t)n_tokens * (size_t)w_.n_head_kv * sizeof(int64_t) +
+        65536;
+    verify_stage_.reserve(backend_, stage_need);
+    verify_stage_.reset();
+
+    if (target_sg.kv_write_rows && target_sg.kv_write_rows->buffer) {
         // kv_write_rows is [n_tokens, n_head_kv] ne0-major: element
         // (token i, head h) lives at i + h*n_tokens (set_rows asserts
         // b->ne[1] == c->ne[0]). Getting this transposed scrambles
         // per-head row targets for every multi-token write.
-        std::vector<int64_t> rows((size_t)n_tokens * w_.n_head_kv);
+        kv_rows_scratch_.resize((size_t)n_tokens * w_.n_head_kv);
         for (int h = 0; h < w_.n_head_kv; h++) {
             for (int i = 0; i < n_tokens; i++) {
-                rows[(size_t)h * n_tokens + i] = slots[i];
+                kv_rows_scratch_[(size_t)h * n_tokens + i] =
+                    pool ? (int64_t)slots[i] : (int64_t)(base_pos + i);
             }
         }
-        ggml_backend_tensor_set(sg_.kv_write_rows, rows.data(), 0,
-                                sizeof(int64_t) * rows.size());
+        verify_stage_.set(backend_, target_sg.kv_write_rows,
+                          kv_rows_scratch_.data(), 0,
+                          sizeof(int64_t) * kv_rows_scratch_.size());
+    }
+    if (target_sg.target_feat_rows && target_sg.target_feat_rows->buffer) {
+        feat_rows_scratch_.resize((size_t)n_tokens);
+        const int cap = std::max(1, cache_.target_feat_cap);
+        for (int i = 0; i < n_tokens; i++) {
+            feat_rows_scratch_[(size_t)i] = (base_pos + i) % cap;
+        }
+        verify_stage_.set(backend_, target_sg.target_feat_rows,
+                          feat_rows_scratch_.data(), 0,
+                          sizeof(int32_t) * feat_rows_scratch_.size());
+    }
+    if (target_sg.causal_kv_start && target_sg.causal_kv_start->buffer) {
+        const int32_t causal_start = base_pos;
+        verify_stage_.set(backend_, target_sg.causal_kv_start,
+                          &causal_start, 0, sizeof(causal_start));
     }
 
     // Embed input tokens and fill positions.
-    std::vector<float> embed((size_t)n_tokens * hidden);
-    if (!w_.embedder.embed(tokens.data(), n_tokens, embed.data())) {
+    embed_scratch_.resize((size_t)n_tokens * hidden);
+    if (!w_.embedder.embed(tokens.data(), n_tokens, embed_scratch_.data())) {
         std::fprintf(stderr, "verify_batch: embed failed (n=%d)\n", n_tokens);
         return false;
     }
-    ggml_backend_tensor_set(sg_.inp_embed, embed.data(), 0,
-                            sizeof(float) * embed.size());
+    verify_stage_.set(backend_, target_sg.inp_embed, embed_scratch_.data(), 0,
+                      sizeof(float) * embed_scratch_.size());
 
     // GGML M-RoPE positions are axis-major.
-    std::vector<int32_t> pos(4 * n_tokens);
-    fill_qwen35_mrope_positions(pos.data(), base_pos + rope_offset(), n_tokens);
-    ggml_backend_tensor_set(sg_.positions, pos.data(), 0,
-                            sizeof(int32_t) * pos.size());
+    pos_scratch_.resize((size_t)4 * n_tokens);
+    fill_qwen35_mrope_positions(pos_scratch_.data(), base_pos + rope_offset(), n_tokens);
+    verify_stage_.set(backend_, target_sg.positions, pos_scratch_.data(), 0,
+                      sizeof(int32_t) * pos_scratch_.size());
 
     // Fill the attention mask.
-    if (sg_.attn_mask && pool) {
+    if (target_sg.attn_mask && pool) {
         // Slot-space mask: row q attends (a) slots of committed positions
         // (pos < base_pos) of resident chunks — this exactly excludes
         // slots holding rejected drafts from earlier rounds — and (b) the
         // verify tokens' own slots, causally.
-        const size_t kvd = (size_t)sg_.attn_mask->ne[0];
-        const int q_pad = (int)sg_.attn_mask->ne[1];
+        const size_t kvd = (size_t)target_sg.attn_mask->ne[0];
+        const int q_pad = (int)target_sg.attn_mask->ne[1];
         std::vector<uint16_t> mask_buf((size_t)kvd * q_pad, F16_NEG_INF);
         const int ct = pager_->chunk_tokens();
         for (int c = 0; c < pager_->n_chunks(); c++) {
@@ -537,17 +607,24 @@ bool Qwen35DFlashTarget::verify_batch(
                 mask_buf[(size_t)q * kvd + slots[i]] = F16_ZERO;
             }
         }
-        ggml_backend_tensor_set(sg_.attn_mask, mask_buf.data(), 0,
+        ggml_backend_tensor_set(target_sg.attn_mask, mask_buf.data(), 0,
                                 sizeof(uint16_t) * mask_buf.size());
-    } else if (sg_.attn_mask) {
+    } else if (target_sg.attn_mask) {
         const int win_start = (fa_window_ > 0 && base_pos > fa_window_)
                                   ? (base_pos - fa_window_) : 0;
         const int kv_len = base_pos + n_tokens - win_start;
-        upload_qwen35_causal_mask_window(sg_.attn_mask, kv_len, n_tokens,
+        upload_qwen35_causal_mask_window(target_sg.attn_mask, kv_len, n_tokens,
                                          base_pos, kq_stride_pad_, win_start);
     }
 
-    auto st = ggml_backend_graph_compute(backend_, sg_.gf);
+    ggml_status st;
+    {
+        const bool skip_props = target_sg.gf && target_sg.gf->uid != 0;
+        ScopedCudaGraphOverrides graph_scope(
+            /*disable_graphs=*/false, /*mmvq_max_ncols=*/0,
+            /*skip_property_check=*/skip_props);
+        st = ggml_backend_graph_compute(backend_, target_sg.gf);
+    }
     if (st != GGML_STATUS_SUCCESS) {
         std::fprintf(stderr, "verify_batch: compute failed (status=%d)\n", (int)st);
         return false;
@@ -556,14 +633,22 @@ bool Qwen35DFlashTarget::verify_batch(
         gdn_commit::on_keep_base_verify(gdn_book_, n_tokens, replay_slot_ids != nullptr);
     }
 
-    // Read argmax results from GPU.
-    std::vector<int32_t> argmax_buf(n_tokens);
-    ggml_backend_tensor_get(sg_.argmax_tokens, argmax_buf.data(), 0,
-                            sizeof(int32_t) * n_tokens);
-    last_tok = argmax_buf[n_tokens - 1];
+    // Read argmax results from GPU (pinned readback on CUDA/HIP avoids pageable staging).
+    argmax_scratch_.resize((size_t)n_tokens);
+    const size_t argmax_bytes = sizeof(int32_t) * (size_t)n_tokens;
+    const void * argmax_pinned = verify_stage_.get(
+        backend_, target_sg.argmax_tokens, 0, argmax_bytes);
+    if (argmax_pinned) {
+        ggml_backend_synchronize(backend_);
+        std::memcpy(argmax_scratch_.data(), argmax_pinned, argmax_bytes);
+    } else {
+        ggml_backend_tensor_get(target_sg.argmax_tokens, argmax_scratch_.data(), 0,
+                                argmax_bytes);
+    }
+    last_tok = argmax_scratch_[(size_t)n_tokens - 1];
 
     if (all_argmax) {
-        *all_argmax = std::move(argmax_buf);
+        *all_argmax = argmax_scratch_;
     }
 
     cache_.cur_pos = base_pos + n_tokens;
@@ -571,20 +656,22 @@ bool Qwen35DFlashTarget::verify_batch(
 }
 
 bool Qwen35DFlashTarget::read_verify_logits(int n_tokens, std::vector<float> & out) {
-    if (!sg_.logits || n_tokens <= 0) return false;
-    const int64_t vocab = sg_.logits->ne[0];
-    if (n_tokens > (int)sg_.logits->ne[1]) return false;
+    const StepGraph & cur_sg = active_sg_ ? *active_sg_ : sg_;
+    if (!cur_sg.logits || n_tokens <= 0) return false;
+    const int64_t vocab = cur_sg.logits->ne[0];
+    if (n_tokens > (int)cur_sg.logits->ne[1]) return false;
     out.resize((size_t)n_tokens * (size_t)vocab);
-    ggml_backend_tensor_get(sg_.logits, out.data(), 0,
+    ggml_backend_tensor_get(cur_sg.logits, out.data(), 0,
                             sizeof(float) * out.size());
     return true;
 }
 
 bool Qwen35DFlashTarget::read_verify_row(int row, std::vector<float> & out) {
-    if (!sg_.logits || row < 0 || row >= (int)sg_.logits->ne[1]) return false;
-    const int64_t vocab = sg_.logits->ne[0];
+    const StepGraph & cur_sg = active_sg_ ? *active_sg_ : sg_;
+    if (!cur_sg.logits || row < 0 || row >= (int)cur_sg.logits->ne[1]) return false;
+    const int64_t vocab = cur_sg.logits->ne[0];
     out.resize((size_t)vocab);
-    ggml_backend_tensor_get(sg_.logits, out.data(), (size_t)row * sg_.logits->nb[1],
+    ggml_backend_tensor_get(cur_sg.logits, out.data(), (size_t)row * cur_sg.logits->nb[1],
                             sizeof(float) * out.size());
     return true;
 }
@@ -592,13 +679,14 @@ bool Qwen35DFlashTarget::read_verify_row(int row, std::vector<float> & out) {
 bool Qwen35DFlashTarget::read_verify_top(int n_rows, std::vector<float> & vals,
                                          std::vector<int32_t> & ids, int & top_n,
                                          int & vocab) {
-    if (!sg_.top_ids || !sg_.top_vals || n_rows <= 0 || n_rows > (int)sg_.top_ids->ne[1]) return false;
-    top_n = (int)sg_.top_ids->ne[0];
-    vocab = (int)sg_.logits->ne[0];
+    const StepGraph & cur_sg = active_sg_ ? *active_sg_ : sg_;
+    if (!cur_sg.top_ids || !cur_sg.top_vals || n_rows <= 0 || n_rows > (int)cur_sg.top_ids->ne[1]) return false;
+    top_n = (int)cur_sg.top_ids->ne[0];
+    vocab = (int)cur_sg.logits->ne[0];
     vals.resize((size_t)n_rows * top_n);
     ids.resize((size_t)n_rows * top_n);
-    ggml_backend_tensor_get(sg_.top_vals, vals.data(), 0, sizeof(float) * vals.size());
-    ggml_backend_tensor_get(sg_.top_ids, ids.data(), 0, sizeof(int32_t) * ids.size());
+    ggml_backend_tensor_get(cur_sg.top_vals, vals.data(), 0, sizeof(float) * vals.size());
+    ggml_backend_tensor_get(cur_sg.top_ids, ids.data(), 0, sizeof(int32_t) * ids.size());
     return true;
 }
 
@@ -656,6 +744,7 @@ bool Qwen35DFlashTarget::verify_tree(
 
     // Tree-verify graph: ancestor-masked batched forward over DFS-ordered nodes.
     // Capture per-node SSM intermediates so rollback_to_tree() can restore.
+    active_sg_ = &sg_;
     if (!build_target_step_tree(sg_, w_, cache_, backend_,
                                 /*kv_start=*/committed, /*n_tokens=*/N,
                                 fa_window_, kq_stride_pad_, hld_ptr)) {
@@ -1090,13 +1179,11 @@ bool Qwen35DFlashTarget::snapshot_kv() {
     gdn_commit::on_snapshot(gdn_book_, swap);
     if (swap) {
         // The conv history is still copied; the SSM snapshot is deferred, P
-        // stays in the live tensors. No host sync: every reader and writer
-        // of these copies runs on this stream or after a later synchronize.
-        for (size_t i = 0; i < cache_.ssm_state.size(); i++) {
-            if (!cache_.ssm_state[i]) continue;
-            ggml_backend_tensor_copy_async(
-                backend_, backend_, cache_.conv_state[i], cache_.conv_state_snap[i]);
-        }
+        // stays in the live tensors. Batch all conv copies into one launch on
+        // CUDA/HIP instead of 36 individual D2D blits. No host sync: every
+        // reader and writer runs on this stream or after a later synchronize.
+        copy_tensor_vec_async(backend_, cache_.conv_state, cache_.conv_state_snap,
+                              copy_descs_scratch_);
         return true;
     }
     return snapshot_ssm_state(cache_, backend_);
@@ -1124,11 +1211,8 @@ bool Qwen35DFlashTarget::restore_kv() {
         // SWAP_SNAPSHOT: no verify wrote the live SSM state since the
         // deferred snapshot, so it is P. Restore conv only; the snapshot stays
         // deferred and the replay that may follow copies it out first.
-        for (size_t i = 0; i < cache_.ssm_state.size(); i++) {
-            if (!cache_.ssm_state[i]) continue;
-            ggml_backend_tensor_copy_async(
-                backend_, backend_, cache_.conv_state_snap[i], cache_.conv_state[i]);
-        }
+        copy_tensor_vec_async(backend_, cache_.conv_state_snap, cache_.conv_state,
+                              copy_descs_scratch_);
         ggml_backend_synchronize(backend_);
         return true;
     }
@@ -1169,7 +1253,8 @@ bool Qwen35DFlashTarget::rollback_to(int base_pos, int commit_n) {
         return false;
     }
 
-    const int n_delta = (int)sg_.delta_captures.size();
+    const StepGraph & cur_sg = active_sg_ ? *active_sg_ : sg_;
+    const int n_delta = (int)cur_sg.delta_captures.size();
     if (n_delta == 0) {
         if (kFastRollbackDiag) {
             std::fprintf(stderr, "rollback_to: no delta_captures\n");
@@ -1207,7 +1292,8 @@ bool Qwen35DFlashTarget::rollback_to(int base_pos, int commit_n) {
     const int rollback_idx = plan.ssm_index;  // index into per-step intermediates
     GGML_ASSERT(!cache_.ssm_state.empty());
     const bool meta_backend = is_meta_tensor(cache_.ssm_state.front());
-    cudaStream_t stream = nullptr;
+    void * raw_be_stream = !meta_backend ? ggml_backend_cuda_enter_stream(backend_) : nullptr;
+    cudaStream_t stream = raw_be_stream ? static_cast<cudaStream_t>(raw_be_stream) : nullptr;
 
     // SINGLE_REPLAY (gdn_single_commit.h): the verify wrote no
     // checkpoints. Check every replay log and state before anything is
@@ -1224,8 +1310,29 @@ bool Qwen35DFlashTarget::rollback_to(int base_pos, int commit_n) {
         return false;
     }
 
+    struct ErrorSyncGuard {
+        bool active = true;
+        bool meta_backend;
+        ggml_backend_t backend;
+        const std::vector<ggml_tensor *> & ssm_state;
+        void * raw_be_stream;
+        cudaStream_t stream;
+        ~ErrorSyncGuard() {
+            if (!active) return;
+            if (meta_backend) {
+                if (!ssm_state.empty()) {
+                    (void)synchronize_meta_tensor_devices(ssm_state.front(), backend);
+                }
+            } else if (raw_be_stream) {
+                ggml_backend_synchronize(backend);
+            } else if (stream) {
+                cudaStreamSynchronize(stream);
+            }
+        }
+    } error_sync_guard{true, meta_backend, backend_, cache_.ssm_state, raw_be_stream, stream};
+
     for (int il = 0; il < n_delta; il++) {
-        const DeltaNetCapture & cap = sg_.delta_captures[il];
+        const DeltaNetCapture & cap = cur_sg.delta_captures[il];
         if (!plan.from_replay && !cap.ssm_intermediate_states) {
             if (kFastRollbackDiag) {
                 std::fprintf(stderr, "rollback_to: null ssm_intermediate_states layer=%d\n",
@@ -1364,20 +1471,22 @@ bool Qwen35DFlashTarget::rollback_to(int base_pos, int commit_n) {
         if (kFastRollbackDiag) {
             std::fprintf(stderr, "rollback_to: replay commit launch failed\n");
         }
-        cudaStreamSynchronize(stream);   // let the conv copies land first
         return false;
     }
+    error_sync_guard.active = false;
     if (meta_backend) {
         if (cache_.ssm_state.empty() ||
             !synchronize_meta_tensor_devices(cache_.ssm_state.front(), backend_)) {
             return false;
         }
+    } else if (raw_be_stream) {
+        if (!async_rollback_on_stream_) {
+            ggml_backend_synchronize(backend_);
+        }
     } else {
         cudaStreamSynchronize(stream);
+        if (plan.from_replay) ggml_backend_synchronize(backend_);
     }
-    // The parent's null-stream sync above covers its copies; the replay
-    // commit runs on the backend stream, so wait for it as well.
-    if (plan.from_replay) ggml_backend_synchronize(backend_);
     if (plan.into_spare) {
         // The spares now hold the committed state and the live tensors P:
         // trade their storage, which leaves the parent's contents.
@@ -1391,7 +1500,8 @@ bool Qwen35DFlashTarget::rollback_to(int base_pos, int commit_n) {
 }
 
 bool Qwen35DFlashTarget::rollback_to_specla(int base_pos, int commit_n) {
-    const int n_delta = (int)sg_.delta_captures.size();
+    const StepGraph & cur_sg = active_sg_ ? *active_sg_ : sg_;
+    const int n_delta = (int)cur_sg.delta_captures.size();
     const int q_len = cache_.cur_pos - base_pos;
     if (n_delta == 0 || commit_n <= 0 || commit_n > q_len) return false;
     if (!cache_.ssm_state.empty() && is_meta_tensor(cache_.ssm_state.front())) {
@@ -1412,7 +1522,7 @@ bool Qwen35DFlashTarget::rollback_to_specla(int base_pos, int commit_n) {
         return false;
     }
     for (int il = 0; il < n_delta; il++) {
-        const DeltaNetCapture & cap = sg_.delta_captures[il];
+        const DeltaNetCapture & cap = cur_sg.delta_captures[il];
         if (!cap.factor_k || !cap.factor_v_new || !cap.factor_g_ps ||
             !cap.conv_input || commit_n > cap.factor_k->ne[2] ||
             commit_n > cap.conv_input->ne[1]) {
@@ -1421,7 +1531,7 @@ bool Qwen35DFlashTarget::rollback_to_specla(int base_pos, int commit_n) {
         }
     }
 
-    if (!sg_.specla_hld) {
+    if (!cur_sg.specla_hld) {
         // Fully factorized fallback: no next HLD kernel will consume the
         // pending factors, so commit the just-verified bank to durable state
         // (and its accepted conv window) immediately.
@@ -1570,11 +1680,14 @@ bool Qwen35DFlashTarget::project_hidden_to_topk(
     if (is_meta_tensor(local_logits)) {
         local_logits = ggml_backend_meta_simple_tensor(local_logits, 0);
     }
-    if (kGpuDraftTopk && local_logits &&
-        geometric_extract_draft_topk_cuda(local_logits->data, n_tokens, vocab, K,
-                                           top_log_probs.data(), top_token_ids.data(),
-                                           temperature)) {
-        return true;
+    if (kGpuDraftTopk && local_logits) {
+        void * stream = ggml_backend_cuda_enter_stream(backend_);
+        if (!stream) ggml_backend_synchronize(backend_);
+        if (geometric_extract_draft_topk_cuda(local_logits->data, n_tokens, vocab, K,
+                                              top_log_probs.data(), top_token_ids.data(),
+                                              temperature, stream)) {
+            return true;
+        }
     }
 #endif
 
