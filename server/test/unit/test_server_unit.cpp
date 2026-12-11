@@ -8182,6 +8182,131 @@ TEST_CASE(ServerUnitFixture, test_qwen_snapshot_estimate_matches_saved_snapshot)
     ggml_backend_free(cpu);
 }
 
+TEST_CASE(ServerUnitFixture, test_derive_capture_layer_ids) {
+    const std::vector<int> qwen27b = {1, 16, 31, 46, 61};
+    const std::vector<int> qwen9b_5 = {1, 8, 15, 22, 29};
+    const std::vector<int> qwen9b_8 = {1, 5, 9, 13, 17, 21, 25, 29};
+    TEST_ASSERT(derive_capture_layer_ids(64, 5) == qwen27b);
+    TEST_ASSERT(derive_capture_layer_ids(32, 5) == qwen9b_5);
+    // z-lab's Qwen3.5-4B/9B drafters list exactly these eight.
+    TEST_ASSERT(derive_capture_layer_ids(32, 8) == qwen9b_8);
+    // Always as many ids as asked for, as the fixed array was.
+    TEST_ASSERT(derive_capture_layer_ids(4, 5).size() == 5);
+    TEST_ASSERT(derive_capture_layer_ids(32, 1) == std::vector<int>{1});
+    TEST_ASSERT(derive_capture_layer_ids(32, 0).empty());
+}
+
+TEST_CASE(ServerUnitFixture, test_drafter_sets_target_capture_layers) {
+    const std::vector<int> qwen9b_8 = {1, 5, 9, 13, 17, 21, 25, 29};
+    const std::vector<int> derived_5 = {1, 8, 15, 22, 29};
+    std::string err;
+
+    // An 8-layer drafter on a 32-layer target: count and ids come from it.
+    {
+        TargetWeights w;
+        w.n_layer = 32;
+        w.capture_layer_ids = derive_capture_layer_ids(32, w.n_capture_layers);
+        DraftWeights dw;
+        dw.n_target_layers = 8;
+        dw.capture_layer_ids = qwen9b_8;
+        TEST_ASSERT(resolve_drafter_capture_layers(dw, w, err));
+        TEST_ASSERT(w.n_capture_layers == 8);
+        TEST_ASSERT(w.capture_layer_ids == qwen9b_8);
+    }
+    // Without explicit ids the count alone sets an evenly spaced set.
+    {
+        TargetWeights w;
+        w.n_layer = 32;
+        DraftWeights dw;
+        dw.n_target_layers = 8;
+        TEST_ASSERT(resolve_drafter_capture_layers(dw, w, err));
+        TEST_ASSERT(w.n_capture_layers == 8);
+        TEST_ASSERT(w.capture_layer_ids == qwen9b_8);
+    }
+    // The 27B drafter leaves the 27B defaults as they are.
+    {
+        TargetWeights w;
+        w.n_layer = 64;
+        const std::vector<int> before = w.capture_layer_ids;
+        DraftWeights dw;
+        dw.n_target_layers = 5;
+        dw.capture_layer_ids = before;
+        TEST_ASSERT(resolve_drafter_capture_layers(dw, w, err));
+        TEST_ASSERT(w.n_capture_layers == 5);
+        TEST_ASSERT(w.capture_layer_ids == before);
+    }
+    // A drafter that does not give a count leaves the target as it is.
+    {
+        TargetWeights w;
+        w.n_layer = 32;
+        w.capture_layer_ids = derived_5;
+        DraftWeights dw;
+        dw.n_target_layers = 0;
+        TEST_ASSERT(resolve_drafter_capture_layers(dw, w, err));
+        TEST_ASSERT(w.n_capture_layers == 5);
+        TEST_ASSERT(w.capture_layer_ids == derived_5);
+    }
+    // Ids that disagree with the fc width, that the target does not have, or
+    // that cannot be spaced through it are refused and leave it unchanged.
+    {
+        TargetWeights w;
+        w.n_layer = 32;
+        w.capture_layer_ids = derived_5;
+        DraftWeights dw;
+        dw.n_target_layers = 8;
+        dw.capture_layer_ids = derived_5;
+        err.clear();
+        TEST_ASSERT(!resolve_drafter_capture_layers(dw, w, err));
+        TEST_ASSERT(!err.empty());
+        dw.n_target_layers = 5;
+        dw.capture_layer_ids = {1, 8, 15, 22, 40};
+        err.clear();
+        TEST_ASSERT(!resolve_drafter_capture_layers(dw, w, err));
+        TEST_ASSERT(!err.empty());
+        TargetWeights shallow;
+        shallow.n_layer = 4;
+        dw.n_target_layers = 8;
+        dw.capture_layer_ids.clear();
+        err.clear();
+        TEST_ASSERT(!resolve_drafter_capture_layers(dw, shallow, err));
+        TEST_ASSERT(!err.empty());
+        TEST_ASSERT(w.n_capture_layers == 5);
+        TEST_ASSERT(w.capture_layer_ids == derived_5);
+    }
+}
+
+// The target feature ring is as wide as the drafter's fc input.
+TEST_CASE(ServerUnitFixture, test_target_feature_ring_follows_drafter_capture_count) {
+    TargetWeights w;
+    w.n_layer = 4;
+    w.full_attention_interval = 4;
+    w.n_embd = 64;
+    w.n_embd_head_k = 32;
+    w.n_embd_head_v = 32;
+    w.n_head = 2;
+    w.n_head_kv = 1;
+    w.ssm_d_conv = 4;
+    w.ssm_d_inner = 64;
+    w.ssm_d_state = 16;
+    w.ssm_dt_rank = 4;
+    w.ssm_n_group = 2;
+
+    DraftWeights dw;
+    dw.n_target_layers = 3;
+    dw.capture_layer_ids = {0, 1, 3};
+    std::string err;
+    TEST_ASSERT(resolve_drafter_capture_layers(dw, w, err));
+
+    ggml_backend_t cpu = ggml_backend_cpu_init();
+    TEST_ASSERT(cpu != nullptr);
+    TargetCache cache;
+    TEST_ASSERT(create_target_cache(w, 64, 0, cpu, cache, /*prefill_only=*/true));
+    TEST_ASSERT(cache.target_feat != nullptr);
+    TEST_ASSERT(cache.target_feat->ne[0] == (int64_t)dw.n_target_layers * w.n_embd);
+    free_target_cache(cache);
+    ggml_backend_free(cpu);
+}
+
 TEST_CASE(ServerUnitFixture, test_qwen4exp_qsa_batch_boundary) {
     Qwen4ExpWeights w;
     w.n_layer = 1;
