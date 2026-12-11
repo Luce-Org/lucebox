@@ -1216,7 +1216,9 @@ bool DeepSeek4Backend::set_cluster(const cluster::ClusterConfig * cfg,
                 fc.rank = cfg->rank;
                 fc.size = cfg->size;
                 fc.hca = cfg->ib_hca.substr(0, cfg->ib_hca.find(':'));
-                fc.gid_index = cfg->gid_index > 0 ? cfg->gid_index : 1;
+                // 0 is a valid ibverbs GID index (soft RoCE uses the EUI64
+                // link-local GID); -1 keeps the historical default 1.
+                fc.gid_index = cfg->gid_index >= 0 ? cfg->gid_index : 1;
                 fc.bootstrap_host = cfg->head_host;
                 fc.bootstrap_port = cfg->head_port + 100;
                 fc.max_elems = 81920;   // q=6 verify: 6 x 5120 reduce, 6 x 12288 Engram broadcast
