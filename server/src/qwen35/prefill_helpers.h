@@ -453,6 +453,16 @@ inline int qwen35_causal_mask_live_width(int kv_len, int full_width) {
     return std::min(full_width, align_up(kv_len, 256) + 256);
 }
 
+// Bucket KV span for maskless causal FA so StepGraph + HIP graph topology
+// stays invariant across steps within each bucket while fattn-rdna-wmma skips
+// trailing padded keys > causal_kv_start + q_tok in O(1).
+inline int qwen35_causal_kv_bucket(int win_len) {
+    if (win_len <= 0) return 256;
+    if (win_len <= 2048) return align_up(win_len, 256);
+    if (win_len <= 16384) return align_up(win_len, 1024);
+    return align_up(win_len, 2048);
+}
+
 inline void upload_qwen35_causal_mask_window(ggml_tensor * mask, int kv_len,
                                              int n_tokens, int kv_start,
                                              int kq_stride_pad, int win_start) {

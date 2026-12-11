@@ -1195,7 +1195,9 @@ static ggml_tensor * build_full_attn_block(
     int tree_width = 0,
     int tree_scratch_base = 0,
     int tree_scratch_stride = 0,
-    int paged_logical_max_ctx = 0
+    int paged_logical_max_ctx = 0,
+    ggml_tensor * causal_kv_start = nullptr,
+    int causal_win_len_padded = 0
 ) {
     const int head_dim = w.n_embd_head_k;
     const int n_head = w.n_head;
@@ -1457,6 +1459,27 @@ static ggml_tensor * build_full_attn_block(
             // The only non-mapped paged caller is classic single-token AR.
             GGML_ASSERT(n_tokens == 1);
         }
+    } else if (causal_kv_start != nullptr && attn_mask == nullptr &&
+               fa_window == 0 && n_tokens >= 2) {
+        const int cap_len = (int)cache_k->ne[1];
+        const int bucket_len = causal_win_len_padded > 0
+            ? std::min(causal_win_len_padded, cap_len)
+            : std::min(kv_len, cap_len);
+        ggml_tensor * Kfa_c = ggml_view_3d(ctx, cache_k,
+            head_dim, bucket_len, n_head_kv,
+            cache_k->nb[1], cache_k->nb[2], 0);
+        ggml_tensor * Vfa_c = ggml_view_3d(ctx, cache_v,
+            head_dim, bucket_len, n_head_kv,
+            cache_v->nb[1], cache_v->nb[2], 0);
+        ggml_tensor * Qfa = q_segment(0, n_tokens);
+        if (q_fa_out) *q_fa_out = Qfa;
+        attn = ggml_flash_attn_ext(ctx, Qfa, Kfa_c, Vfa_c, nullptr,
+                                   kq_scale, 0.0f, 0.0f);
+        // Maskless causal contract: op_params[4] = 'CAUS', op_params[5] = 0,
+        // src[6] = [1] I32 device tensor holding causal_kv_start (= kv_start).
+        attn->op_params[4] = 0x43415553;
+        attn->op_params[5] = 0;
+        attn->src[6] = causal_kv_start;
     } else {
         // fa_window > 0: attend only to the last fa_window positions (cuts FA
         // cost during spec-decode verify at long contexts). Paged attention
@@ -2489,12 +2512,14 @@ static ggml_tensor * build_single_layer(
     return cur;
 }
 
-QwenGraphOutputs build_qwen35_graph(
-    ggml_context *         ctx,
-    ggml_cgraph *          gf,
-    const TargetWeights &  w,
-    TargetCache &          cache,
-    const QwenGraphInputs & in) {
+QwenGraphOutputs build_qwen35_graph_causal(
+    ggml_context *          ctx,
+    ggml_cgraph *           gf,
+    const TargetWeights &   w,
+    TargetCache &           cache,
+    const QwenGraphInputs & in,
+    ggml_tensor *           causal_kv_start,
+    int                     causal_win_len_padded) {
 
     const int n_tokens = in.n_tokens;
 
@@ -2574,7 +2599,9 @@ QwenGraphOutputs build_qwen35_graph(
                                             in.tree_width,
                                             in.tree_scratch_base,
                                             in.tree_scratch_stride,
-                                            cache.max_ctx);
+                                            cache.max_ctx,
+                                            causal_kv_start,
+                                            causal_win_len_padded);
             }
             if (want_q_cap && q_fa) {
                 // Last token's Q, all heads: src [head_dim, 1, n_head] view of
@@ -2820,6 +2847,15 @@ QwenGraphOutputs build_qwen35_graph(
     QwenGraphOutputs og = std::move(og_early);
     og.logits = logits;
     return og;
+}
+
+QwenGraphOutputs build_qwen35_graph(
+    ggml_context *          ctx,
+    ggml_cgraph *           gf,
+    const TargetWeights &   w,
+    TargetCache &           cache,
+    const QwenGraphInputs & in) {
+    return build_qwen35_graph_causal(ctx, gf, w, cache, in, nullptr, 0);
 }
 
 ggml_tensor * build_qwen35_layer(

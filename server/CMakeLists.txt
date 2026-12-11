@@ -1571,6 +1571,12 @@ if(LUCE_TESTS)
         target_link_libraries(test_fattn_mma256 PRIVATE ggml-cpu)
         list(APPEND _raw_unit_test_targets test_fattn_mma256)
 
+        if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/test/unit/test_fattn_rdna_maskless_causal.cpp")
+            luce_add_ggml_gpu_executable(test_fattn_rdna_maskless_causal test/unit/test_fattn_rdna_maskless_causal.cpp)
+            target_compile_definitions(test_fattn_rdna_maskless_causal PRIVATE GGML_USE_HIP)
+            list(APPEND _raw_unit_test_targets test_fattn_rdna_maskless_causal)
+        endif()
+
         # Sparse-mask flash attention (ggml_flash_attn_ext_set_sparse_mask): skipping the KV tiles every query masks
         # out is bit-identical over the DFlash drafter's ring layouts.
         luce_add_ggml_gpu_executable(test_fattn_sparse_mask_gpu test/unit/test_fattn_sparse_mask_gpu.cpp)
@@ -2718,6 +2724,15 @@ if(LUCE_TESTS)
                         --digest-expect ${_gdn_commit_digest})
             set_tests_properties(gdn_single_commit_gpu_${_gdn_parts} PROPERTIES
                 LABELS gpu SKIP_RETURN_CODE 77
+                FIXTURES_REQUIRED gdn_single_commit_gpu_digest)
+        endforeach()
+        foreach(_gdn_parts kr ksr)
+            add_test(NAME gdn_single_commit_gpu_${_gdn_parts}_nographs
+                COMMAND test_gdn_single_commit_gpu --parts ${_gdn_parts}
+                        --digest-expect ${_gdn_commit_digest})
+            set_tests_properties(gdn_single_commit_gpu_${_gdn_parts}_nographs PROPERTIES
+                LABELS gpu SKIP_RETURN_CODE 77
+                ENVIRONMENT "GGML_CUDA_DISABLE_GRAPHS=1"
                 FIXTURES_REQUIRED gdn_single_commit_gpu_digest)
         endforeach()
         unset(_gdn_parts)

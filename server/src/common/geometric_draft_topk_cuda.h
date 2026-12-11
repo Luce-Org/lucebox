@@ -36,6 +36,7 @@ bool geometric_extract_draft_topk_cuda(const void * d_logits,
                              int n_positions, int vocab, int K,
                              float * out_log_probs,
                              int32_t * out_token_ids,
-                             float temperature);
+                             float temperature = 1.0f,
+                             void * stream = nullptr);
 
 }  // namespace luce::common

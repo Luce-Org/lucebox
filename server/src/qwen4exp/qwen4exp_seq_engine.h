@@ -143,8 +143,8 @@ private:
     // The rows per slot a batched verify of this plan could run (every decoding slot drafts, nothing prefills, and
     // the graph serves their rows), else 0.
     int batched_verify_width(const StepPlan & plan) const;
-    // That width when the batched verify is this step's mode (verify_pays), else 0.
-    int batched_verify_rows(const StepPlan & plan) const;
+    // `width` (batched_verify_width) when the batched verify is this step's mode (verify_pays), else 0.
+    int batched_verify_rows(const StepPlan & plan, int width) const;
     StepResult batched_verify_step(const StepPlan & plan, int rows);
     // Whether n decoding slots verify their drafts this step or decode a token each: the mode with more tokens per
     // second so far at n slots, the other one every kExploreSteps steps so its rate stays current.
@@ -198,6 +198,8 @@ private:
         std::future<Qwen4ExpInputs> inputs;
     };
     std::vector<InputGather> next_inputs_;   // per slot (prompt_inputs); joined first by the destructor
+    std::vector<int> reserve_growth_;
+    std::vector<uint8_t> slot_seen_;   // reserve_decode/step: rows seen per slot
 };
 
 } // namespace luce::common

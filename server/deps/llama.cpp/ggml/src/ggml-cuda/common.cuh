@@ -499,6 +499,20 @@ static __device__ __forceinline__ int warp_reduce_any(int x) {
     }
 }
 
+#if defined(GGML_USE_HIP)
+// Compile-time packed kvalues_iq4nl (-127,-104,-83,-65, -49,-35,-22,-10, 1,13,25,38, 53,69,89,113)
+// keeps the 16-entry LUT in SGPR/immediates via v_perm_b32 instead of constant-cache loads.
+static __device__ __forceinline__ uint32_t ggml_cuda_iq4_nl_decode4(const uint32_t nib) {
+    constexpr uint32_t L0 = 0xBFAD9881u;
+    constexpr uint32_t L1 = 0xF6EADDCFu;
+    constexpr uint32_t L2 = 0x26190D01u;
+    constexpr uint32_t L3 = 0x71594535u;
+    const uint32_t lo = __builtin_amdgcn_perm(L1, L0, nib & 0x07070707u);
+    const uint32_t hi = __builtin_amdgcn_perm(L3, L2, nib & 0x07070707u);
+    return __builtin_amdgcn_perm(hi, lo, 0x03020100u | ((nib & 0x08080808u) >> 1));
+}
+#endif
+
 template<int width = WARP_SIZE>
 static __device__ __forceinline__ float warp_reduce_max(float x) {
 #pragma unroll
