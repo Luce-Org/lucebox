@@ -75,7 +75,7 @@ Qwen35BatchEngine::Qwen35BatchEngine(
           /*long_prefill_threshold=*/std::max(1, long_prefill_threshold),
           /*prefill_quantum=*/std::max(1, prefill_quantum),
           /*mixed_prefill_time_share=*/mixed_prefill_time_share,
-          /*time_share_prompt_tokens=*/8192,
+          /*time_share_prompt_tokens=*/kvflash_tokens > 0 ? 2048 : 8192,
       },
       target_is_uma_(target_is_uma), pool_(pool),
       b_(backend), slots_(pool, max_ctx),

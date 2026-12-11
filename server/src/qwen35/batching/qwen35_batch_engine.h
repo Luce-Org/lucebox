@@ -128,11 +128,7 @@ public:
         const PrefixStorePlan & plan) override;
 
     StepResult step(const StepPlan & plan) override;
-    // A step that carries a prompt chunk decodes without the drafter, one
-    // token per request. Beside prompts of more than 2048 new tokens
-    // together (a document, or subagents starting at once; not an agent's
-    // next step), the decoding requests get half the time back in steps of
-    // their own, with them.
+    // Reserve decode-only steps for long prefills so the drafter can run.
     StepPlanLimits step_plan_limits(int decode_rows) const override {
         int active_prefills = 0;
         const int n_slots = slots_.slot_count();
