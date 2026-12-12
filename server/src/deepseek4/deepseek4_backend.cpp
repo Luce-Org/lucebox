@@ -6008,7 +6008,13 @@ GenerateResult DeepSeek4Backend::generate_from_state(
             pipeline_retry_recovered_ = true;
         }
     }
-    if (draft_swap_.out) {
+    if (draft_swap_.out && committed < 0 && cluster_) {
+        // A cluster rank whose prompt failed (most often a dead peer) leaves
+        // the drafter out: bringing it back waits on a stream that may sit
+        // behind the aborted exchange for good. The ranks' drafters would
+        // differ from here on, so end the cluster, as a failed swap-in does.
+        if (cluster_->comm) cluster_->comm->abort();
+    } else if (draft_swap_.out) {
         // Keep any sticky reduction of the swapped-out chunk, then bring the
         // drafter back before decode. A failed swap-in decodes this request
         // without the drafter and the next request tries again; a cluster rank
