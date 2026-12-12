@@ -131,9 +131,12 @@ public:
     // Reserve decode-only steps for long prefills so the drafter can run.
     StepPlanLimits step_plan_limits(int decode_rows) const override {
         int active_prefills = 0;
-        const int n_slots = slots_.slot_count();
-        for (int s = 0; s < n_slots; ++s) {
-            if (slots_.is_prefilling(s)) ++active_prefills;
+        // With bounded KV the slice length also sets the eviction boundary.
+        // Leave the per-sequence cap in place even for one pending prompt.
+        if (!kvflash_) {
+            for (int s = 0; s < slots_.slot_count(); ++s) {
+                if (slots_.is_prefilling(s)) ++active_prefills;
+            }
         }
         return plan_dense_step_limits(
             limits_cfg_, decode_rows,

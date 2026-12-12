@@ -529,8 +529,9 @@ bool Qwen35Backend::init() {
     // A mixed step can emit only one token per decoder. With bounded KV,
     // paging and rewind also compete with the drafter for GPU time.
     const bool bounded = kvflash_active();
-    const int mixed_prefill_chunk = multi_slot_discrete ? 1024 : 512;
-    const double mixed_prefill_time_share = multi_slot_discrete && !bounded ? 0.75 : 0.5;
+    const bool wide_prefill = multi_slot_discrete && !bounded;
+    const int mixed_prefill_chunk = wide_prefill ? 1024 : 512;
+    const double mixed_prefill_time_share = wide_prefill ? 0.75 : 0.5;
     const int default_mixed = bounded ? (target_is_uma ? 512 : 1024) : 2048;
     const int default_long_mixed = bounded ? (target_is_uma ? 1024 : 1536) : 4096;
     const int mixed_prefill_tokens = std::max(
