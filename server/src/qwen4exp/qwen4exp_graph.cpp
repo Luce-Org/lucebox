@@ -212,7 +212,7 @@ static ggml_tensor * hc_norm_xn(ggml_context * c, ggml_tensor * fused,
 
 // Fused HC boundary (GGML_OP_HC_BOUNDARY, K1/K2): the pending combine, stream norm, down/up/mix and inject GEMV
 // in two launches with F32 activations (no Q8 rounding of xn/lo). Decode and verify rows only (T <= 8) on single-GPU
-// RDNA3.5 (gfx1151) by default (LUCE_HC_BOUNDARY=0 disables, =1 forces on any supported CUDA/HIP device).
+// RDNA3.5 (gfx1151) and RDNA4 (gfx1201) by default (LUCE_HC_BOUNDARY=0 disables, =1 forces on any supported CUDA/HIP device).
 struct HcPending {   // block output not yet folded into the residual (consumed by the next boundary)
     ggml_tensor * inject    = nullptr;
     ggml_tensor * block_out = nullptr;
