@@ -1371,6 +1371,16 @@ extern "C" bool ggml_backend_cuda_buffer_is_managed(ggml_backend_buffer_t buffer
     return ((ggml_backend_cuda_buffer_context *) buffer->context)->is_managed;
 }
 
+bool ggml_backend_cuda_buffer_inspect(ggml_backend_buffer_t buffer, int * device_out, bool * is_managed_out) {
+    if (buffer == nullptr || !ggml_backend_buffer_is_cuda(buffer)) {
+        return false;
+    }
+    const auto * ctx = (const ggml_backend_cuda_buffer_context *) buffer->context;
+    if (device_out) *device_out = ctx->device;
+    if (is_managed_out) *is_managed_out = ctx->is_managed;
+    return true;
+}
+
 static enum ggml_status ggml_backend_cuda_buffer_init_tensor(ggml_backend_buffer_t buffer, ggml_tensor * tensor) {
     ggml_backend_cuda_buffer_context * ctx = (ggml_backend_cuda_buffer_context *)buffer->context;
 
@@ -1959,6 +1969,10 @@ static const char * ggml_backend_cuda_split_buffer_type_get_name(ggml_backend_bu
 
 static bool ggml_backend_buft_is_cuda_split(ggml_backend_buffer_type_t buft) {
     return buft->iface.get_name == ggml_backend_cuda_split_buffer_type_get_name;
+}
+
+bool ggml_backend_buffer_is_cuda_split(ggml_backend_buffer_t buffer) {
+    return buffer != nullptr && buffer->buft != nullptr && ggml_backend_buft_is_cuda_split(buffer->buft);
 }
 
 static ggml_backend_buffer_t ggml_backend_cuda_split_buffer_type_alloc_buffer(ggml_backend_buffer_type_t buft, size_t size) {

@@ -111,7 +111,7 @@ private:
     void warm_up();
     size_t pflash_reserve(ggml_backend_t device, int ctx) const;
     bool load_all();
-    void release_device_state();
+    void release_device_state(bool keep_plan = false);
     void release_all();
     std::string resolve_dspark_path() const;
 

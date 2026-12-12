@@ -298,7 +298,7 @@ void clear_qwen4exp_batched_decode_workspace(Qwen4ExpBatchedDecodeWorkspace & wo
 
 // Zero the recurrent state, conv history and pooled-block prefix and reset
 // cur_pos. KV is left intact: the next sequence overwrites it from position 0.
-void reset_qwen4exp_state(ggml_backend_t backend, Qwen4ExpCache & c);
+void reset_qwen4exp_state(ggml_backend_t backend, Qwen4ExpCache & c, bool skip_zero_state = false);
 
 // The full-attention rows a forward reads and writes. Without KVFlash row p holds position p. With KVFlash a forward
 // first maps its positions to pool slots, and attention spans at most the pool, behind masks built on the position

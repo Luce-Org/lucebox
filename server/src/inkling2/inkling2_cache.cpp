@@ -1,5 +1,6 @@
 #include "inkling2_cache.h"
 
+#include "common/parallel_upload.h"
 #include "common/step_graph.h"
 #include "ggml-cpu.h"
 #include "ggml-cuda.h"
@@ -209,15 +210,12 @@ void reset_inkling2_cache(Inkling2Cache & cache) {
     }
     cache.cur_pos = 0;
     cache.dspark_ctx_pos = 0;
-    if (cache.buf) {
-        // Zero conv states & last_taps_dev (KV slots are masked by kv_len/pos so only conv needs zeroing)
-        for (ggml_tensor * st : cache.conv_state) {
-            if (st) ggml_backend_tensor_memset(st, 0, 0, ggml_nbytes(st));
-        }
-        if (cache.last_taps_dev) {
-            ggml_backend_tensor_memset(cache.last_taps_dev, 0, 0, ggml_nbytes(cache.last_taps_dev));
-        }
-    }
+    if (!cache.buf) return;
+
+    // Zero conv states & last_taps_dev selectively (KV slots are masked by kv_len/pos; never clear cache.buf).
+    std::vector<ggml_tensor *> to_zero = cache.conv_state;
+    if (cache.last_taps_dev) to_zero.push_back(cache.last_taps_dev);
+    (void) zero_backend_tensors_async(cache.target_backend, to_zero);
 }
 
 void free_inkling2_cache(Inkling2Cache & cache) {
