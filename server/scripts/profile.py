@@ -351,6 +351,26 @@ REGRESS_STD_KEYS = {
 }
 
 
+# Settings that change the measured numbers. A delta against a baseline recorded with
+# different values is not a valid regression signal (docs/specs/speed-profile.md, "Rule").
+COMPARABLE_CONFIG_KEYS = ("n_gen", "budget", "reps", "target", "draft", "gpu", "driver", "power")
+
+
+def config_mismatch(base_cfg: dict, now_cfg: dict) -> dict:
+    """{key: (baseline, now)} for comparable settings that differ. Model paths are compared
+    by file name, since the staging directory differs between runners."""
+    out = {}
+    for k in COMPARABLE_CONFIG_KEYS:
+        b, n = base_cfg.get(k), now_cfg.get(k)
+        if b is None or n is None:
+            continue
+        if k in ("target", "draft"):
+            b, n = Path(str(b)).name, Path(str(n)).name
+        if b != n:
+            out[k] = (b, n)
+    return out
+
+
 def _overlap_1sigma(base_mean: float, base_std: float, now_mean: float, now_std: float) -> bool:
     return max(base_mean - base_std, now_mean - now_std) <= min(base_mean + base_std, now_mean + now_std)
 
@@ -530,6 +550,10 @@ def render_md(doc: dict) -> str:
         L.append("## Delta vs baseline\n")
         L.append(f"- baseline commit: `{reg.get('baseline_commit','?')}`  "
                  f"threshold: `±{thr*100:.0f}%`  verdict: **{verdict}**\n")
+        if reg.get("config_mismatch"):
+            diffs = ", ".join(f"{k} {b} → {n}" for k, (b, n) in reg["config_mismatch"].items())
+            L.append(f"> ⚠️ Baseline was recorded with a different config ({diffs}). "
+                     "This delta is not a valid signal; re-seed the baseline.\n")
         L.append("| metric | baseline | now | Δ | Δ% | |")
         L.append("|---|---:|---:|---:|---:|:--|")
         for k, r in doc["baseline_delta"].items():
@@ -810,6 +834,7 @@ def main():
                 "regressed": bool(regressed),
                 "metrics": regressed,
                 "baseline_commit": base_doc.get("commit", "?"),
+                "config_mismatch": config_mismatch(base_doc.get("config", {}), doc["config"]),
             }
 
     Path(cfg.out_json).write_text(json.dumps(doc, indent=2))
