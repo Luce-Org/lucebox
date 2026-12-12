@@ -132,6 +132,8 @@ bool Inkling2Backend::load_all() {
     } else if (const char * env_kv = std::getenv("LUCE_INKLING2_KV_TYPE")) {
         if (std::strcmp(env_kv, "f16") == 0 || std::strcmp(env_kv, "F16") == 0) kv_type = GGML_TYPE_F16;
     }
+    // Match create_inkling2_cache() so auto-fit prices the exact KV storage type allocated.
+    kv_type = (kv_type == GGML_TYPE_F16 || kv_type == GGML_TYPE_Q8_0) ? kv_type : GGML_TYPE_Q8_0;
 
     // Determine max_ctx (reuse frozen first-load layout on reinstate so host-RAM
     // prefix snapshots remain valid; otherwise auto-fit when <= 0 or fit_ctx).
@@ -155,25 +157,58 @@ bool Inkling2Backend::load_all() {
             const bool pflash_on_expert =
                 expert_backend_ && cfg_.pflash_gpu >= 0 &&
                 cfg_.pflash_gpu == cfg_.expert_device->gpu && !pflash_on_target;
-            const size_t n_global = (weights_.draft_mode == Inkling2DraftMode::TwoDSD)
+            const bool is_2dsd = (weights_.draft_mode == Inkling2DraftMode::TwoDSD && weights_.twodsd.loaded);
+            const size_t n_global = is_2dsd
                 ? (weights_.global_slots.size() + 2) // +2 extra coda depth planes for L23
                 : weights_.global_slots.size();
             const size_t kv_row_b = ggml_row_size(kv_type, weights_.head_dim);
-            const size_t draft_kv_b = (weights_.draft_mode == Inkling2DraftMode::TwoDSD)
+            const size_t global_kv_b = n_global * 2 * weights_.n_head_kv * kv_row_b;
+            const size_t draft_kv_b = is_2dsd
                 ? ((size_t) weights_.twodsd.n_layer * 2 * weights_.twodsd.n_head_kv * weights_.twodsd.head_dim * 2)
-                : (weights_.dspark.loaded ? (size_t) 3 * 2 * weights_.n_head_kv * weights_.head_dim * 2 : 0);
-            size_t bytes_per_tok = n_global * 2 * weights_.n_head_kv * kv_row_b + draft_kv_b;
-            if (pflash_on_target || pflash_on_expert) {
-                bytes_per_tok += cfg_.pflash_bytes_per_token;
-            }
-            const size_t reserve = (size_t) 4 << 30;
+                : (weights_.dspark.loaded
+                    ? ((size_t) weights_.dspark.n_layer * 2 * weights_.dspark.n_head_kv * weights_.dspark.head_dim * 2)
+                    : 0);
+            const size_t target_only_b = draft_kv_b + (pflash_on_target ? cfg_.pflash_bytes_per_token : 0);
+            const size_t expert_only_b = pflash_on_expert ? cfg_.pflash_bytes_per_token : 0;
+            const size_t total_b = global_kv_b + target_only_b + expert_only_b;
+
+            const size_t reserve = (size_t) 9 << 29; // 4.5 GiB for graph workspaces, wavefront & SWA
             const size_t t_res = reserve + (pflash_on_target ? cfg_.pflash_bytes : 0);
             const size_t e_res = reserve + (pflash_on_expert ? cfg_.pflash_bytes : 0);
-            const size_t usable = (tfree > t_res ? tfree - t_res : 0)
-                                + (expert_backend_ && efree > e_res ? efree - e_res : 0);
-            if (bytes_per_tok > 0) {
-                const int fit = (int) std::min<size_t>((size_t) max_ctx, usable / bytes_per_tok);
-                max_ctx = std::max(4096, (fit / 256) * 256);
+            const size_t target_usable = (tfree > t_res ? tfree - t_res : 0);
+            const size_t expert_usable = (expert_backend_ && efree > e_res ? efree - e_res : 0);
+            if (total_b > 0) {
+                size_t fit = (size_t) max_ctx;
+                if (is_2dsd || !expert_backend_) {
+                    // 2DSD keeps all 60 planes on target_backend (Split-KV disabled).
+                    const size_t t_b = global_kv_b + target_only_b;
+                    if (t_b > 0) {
+                        fit = std::min<size_t>(fit, target_usable / t_b);
+                    }
+                } else {
+                    // Leave 256-token rounding slack on expert_usable so rounding local_toks down
+                    // to a multiple of 256 in create_inkling2_cache() cannot exceed expert VRAM.
+                    const size_t round_slack = (size_t) 256 * global_kv_b;
+                    const size_t split_expert = expert_usable > round_slack ? (expert_usable - round_slack) : 0;
+                    fit = std::min<size_t>(fit, (target_usable + split_expert) / total_b);
+                    // Target GPU must still hold all target-only KV (e.g. DSpark draft KV) plus a
+                    // local global KV slice [0, local_cap). Reserve at least 25% of target_usable
+                    // (and >= 4096 tokens) for the fast target-local slice so typical prompts stay
+                    // 100% on the target GPU without PCIe hops.
+                    if (target_only_b > 0) {
+                        const size_t min_local_global = std::max(
+                            (size_t) 4096 * global_kv_b,
+                            target_usable / 4);
+                        const size_t target_for_only = target_usable > min_local_global
+                            ? (target_usable - min_local_global)
+                            : 0;
+                        fit = std::min<size_t>(fit, target_for_only / target_only_b);
+                    }
+                }
+                if (expert_only_b > 0) {
+                    fit = std::min<size_t>(fit, expert_usable / expert_only_b);
+                }
+                max_ctx = std::max(4096, (int) ((fit / 256) * 256));
             }
         }
         fitted_max_ctx_ = max_ctx;
@@ -458,8 +493,8 @@ size_t Inkling2Backend::snapshot_bytes_estimate(int tokens) const {
 
 bool Inkling2Backend::snapshot_save(int slot) {
     if (slot < 0 || slot >= kMaxSlots || parked_ || released_ || cache_.cur_pos <= 0) return false;
-    // Skip snapshots when Split-KV remote pool or 2DSD 60-plane tree cache is active (v1)
-    if (cache_.remote_backend || cache_.tree.active) return false;
+    // Skip snapshots when 2DSD 60-plane tree cache is active or state spilled into remote Split-KV pool
+    if (cache_.tree.active || (cache_.remote_backend && cache_.cur_pos > cache_.global_local_cap)) return false;
 
     if (backend_) ggml_backend_synchronize(backend_);
     if (expert_backend_ && expert_backend_ != backend_) ggml_backend_synchronize(expert_backend_);
@@ -541,11 +576,13 @@ int Inkling2Backend::snapshot_cur_pos(int slot) const {
 GenerateResult Inkling2Backend::restore_and_generate_impl(int slot,
                                                           const GenerateRequest & req,
                                                           const DaemonIO & io) {
-    if (!snapshot_used(slot) || parked_ || released_ || cache_.remote_backend) {
+    if (!snapshot_used(slot) || parked_ || released_) {
         return generate_impl(req, io);
     }
     const Inkling2Snapshot & s = snapshots_[slot];
-    if (s.cur_pos > (int) req.prompt.size()) {
+    if (s.cur_pos > (int) req.prompt.size() ||
+        (s.cur_pos == (int) req.prompt.size() && s.logits.empty()) ||
+        (cache_.remote_backend && s.cur_pos > cache_.global_local_cap)) {
         return generate_impl(req, io);
     }
 
@@ -798,22 +835,27 @@ GenerateResult Inkling2Backend::run(const GenerateRequest & req, const DaemonIO 
 
     // ─── Prefill (3-Pass Wavefront Loop-Fused when >= 2 chunks, else chunked) ──
     const auto t_pre0 = std::chrono::steady_clock::now();
-    const int rem_pre = (int) req.prompt.size() - pos;
+    // Target-local prefix [pos, wf_end) can always run 3-Pass Wavefront Prefill on target_backend;
+    // any tail beyond global_local_cap continues seamlessly through Split-KV inkling2_forward below.
+    const int wf_end = cache_.remote_backend
+        ? std::min((int) req.prompt.size(), cache_.global_local_cap)
+        : (int) req.prompt.size();
+    const int wf_rem = std::max(0, wf_end - pos);
     // Wavefront Prefill uses the resolved chunk_ (default 1024 for 3-pass loop, or explicit --chunk).
     const int swa_slack = cache_.swa_cap - weights_.swa_window;
     const int wf_chunk = std::min(chunk_, swa_slack);
     const bool use_wavefront = weights_.is_loop && weights_.n_passes == 3 &&
-        !cache_.remote_backend && req.snap_slot < 0 &&
-        (rem_pre >= wf_chunk * 2);
+        req.snap_slot < 0 && wf_chunk >= 32 && (wf_rem >= wf_chunk * 2);
     if (use_wavefront) {
+        const bool wf_covers_all = (wf_end == (int) req.prompt.size());
         Inkling2ForwardOut r = inkling2_prefill_wavefront(
-            backend_, weights_, cache_, req.prompt.data() + pos, rem_pre, pos, wf_chunk,
-            /*need_logits=*/!is_greedy, /*capture_taps=*/weights_.dspark.loaded);
+            backend_, weights_, cache_, req.prompt.data() + pos, wf_rem, pos, wf_chunk,
+            /*need_logits=*/wf_covers_all && !is_greedy, /*capture_taps=*/weights_.dspark.loaded);
         if (!r.ok) {
             result.fail(GenerateErrorCode::PrefillFailed, "inkling2 wavefront prefill failed");
             return result;
         }
-        pos += rem_pre;
+        pos += wf_rem;
         if (!r.greedy.empty()) greedy_tok = r.greedy.back();
         if (!r.logits.empty()) {
             logits.assign(r.logits.end() - n_vocab, r.logits.end());

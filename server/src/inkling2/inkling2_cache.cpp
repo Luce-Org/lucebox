@@ -31,6 +31,14 @@ void free_inkling2_workspace(Inkling2GraphWorkspace & ws,
     }
     ws.gf = nullptr;
     ws.built = false;
+    ws.inp_tokens = nullptr;
+    ws.inp_pos = nullptr;
+    ws.inp_meta = nullptr;
+    ws.inp_meta_l = nullptr;
+    ws.inp_meta_r = nullptr;
+    ws.logits = nullptr;
+    ws.greedy = nullptr;
+    ws.taps_out = nullptr;
     ws.expert_nodes.clear();
 }
 
@@ -140,41 +148,47 @@ bool create_inkling2_cache(ggml_backend_t target_backend,
     out.remote_cap = 0;
     out.global_local_cap = out.max_ctx;
 
-    if (expert_backend && n_global > 0) {
+    const bool is_2dsd = (w.draft_mode == Inkling2DraftMode::TwoDSD && w.twodsd.loaded);
+
+    if (!is_2dsd && expert_backend && n_global > 0) {
         if (fixed_remote_split_pos >= 0) {
             if (fixed_remote_split_pos > 0 && fixed_remote_split_pos < out.max_ctx) {
                 out.remote_backend = expert_backend;
                 out.remote_split_pos = fixed_remote_split_pos;
-                out.remote_cap = fixed_remote_split_pos;
-                out.global_local_cap = out.max_ctx - fixed_remote_split_pos;
+                out.global_local_cap = fixed_remote_split_pos;
+                out.remote_cap = out.max_ctx - fixed_remote_split_pos;
             }
         } else {
             const int tgpu = ggml_backend_cuda_get_device_id(target_backend);
             size_t tfree = 0, ttotal = 0;
             ggml_backend_cuda_get_device_memory(tgpu, &tfree, &ttotal);
             const size_t need_global = (size_t) out.max_ctx * global_bytes_per_tok;
-            // Leave >= 4 GiB headroom on target for graph scratch, DSpark, activations, SWA & conv states,
-            // plus any memory reserved for a resident PFlash drafter on this GPU.
-            const size_t reserve = ((size_t) 4 << 30) + extra_target_reserve;
+            const size_t dspark_need = w.dspark.loaded
+                ? (((size_t) out.max_ctx + (size_t) w.dspark.block_size + 16u) *
+                   (size_t) w.dspark.n_layer * 2 * w.dspark.n_head_kv * w.dspark.head_dim * sizeof(uint16_t))
+                : 0;
+            // Leave >= 4.5 GiB headroom on target for graph workspaces, wavefront prefill, activations,
+            // SWA & conv states, plus the target-resident DSpark KV cache and any resident PFlash drafter.
+            const size_t reserve = ((size_t) 9 << 29) + extra_target_reserve + dspark_need;
             if (tfree <= reserve || need_global > tfree - reserve) {
-                const size_t local_budget = tfree > reserve ? (tfree - reserve) / 2 : ((size_t) 512 << 20);
-                int local_toks = (int) std::min<size_t>(out.max_ctx, std::max<size_t>(4096, local_budget / std::max<size_t>(1, global_bytes_per_tok)));
+                const size_t local_budget = tfree > reserve ? (tfree - reserve) : 0;
+                int local_toks = (int) std::min<size_t>(
+                    out.max_ctx,
+                    std::max<size_t>(4096, local_budget / std::max<size_t>(1, global_bytes_per_tok)));
                 local_toks = (local_toks / 256) * 256;
                 if (local_toks < out.max_ctx) {
                     out.remote_backend = expert_backend;
-                    out.remote_split_pos = out.max_ctx - local_toks;
-                    out.remote_cap = out.remote_split_pos;
+                    out.remote_split_pos = local_toks;
                     out.global_local_cap = local_toks;
+                    out.remote_cap = out.max_ctx - local_toks;
                     std::fprintf(stderr,
-                        "[inkling2] Split-KV Global Attention enabled: Strix=[0, %d) (%.2f GiB), Target=[%d, %d) (%.2f GiB)\n",
-                        out.remote_split_pos, (double) out.remote_cap * global_bytes_per_tok / 1073741824.0,
-                        out.remote_split_pos, out.max_ctx, (double) out.global_local_cap * global_bytes_per_tok / 1073741824.0);
+                        "[inkling2] Split-KV Global Attention enabled: Target=[0, %d) (%.2f GiB), Remote=[%d, %d) (%.2f GiB)\n",
+                        out.global_local_cap, (double) out.global_local_cap * global_bytes_per_tok / 1073741824.0,
+                        out.remote_split_pos, out.max_ctx, (double) out.remote_cap * global_bytes_per_tok / 1073741824.0);
                 }
             }
         }
     }
-
-    const bool is_2dsd = (w.draft_mode == Inkling2DraftMode::TwoDSD && w.twodsd.loaded);
     const int n_slots = w.n_layer_eff;
 
     if (is_2dsd) {
