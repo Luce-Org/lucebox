@@ -4447,48 +4447,6 @@ static bool ds4_backend_is_gpu(ggml_backend_t backend) {
     return ds4_backend_is_hip(backend) || ds4_backend_is_cuda(backend);
 }
 
-static bool ds4_try_gpu_hc_pre(float * working,
-                               float * post,
-                               float * comb,
-                               const float * hc_state,
-                               const float * scale_data,
-                               const float * base_data,
-                               ggml_tensor * fn_tensor,
-                               int n_embd,
-                               int n_hc,
-                               int sinkhorn_iters,
-                               float hc_eps) {
-#if defined(LUCE_BACKEND_CUDA) || defined(LUCE_BACKEND_HIP) || defined(GGML_USE_HIP)
-    if (!fn_tensor || !fn_tensor->data) {
-        return false;
-    }
-    return deepseek4_cuda_hc_pre(hc_state,
-                                 fn_tensor->data,
-                                 scale_data,
-                                 base_data,
-                                 n_embd,
-                                 n_hc,
-                                 sinkhorn_iters,
-                                 hc_eps,
-                                 working,
-                                 post,
-                                 comb);
-#else
-    (void) working;
-    (void) post;
-    (void) comb;
-    (void) hc_state;
-    (void) scale_data;
-    (void) base_data;
-    (void) fn_tensor;
-    (void) n_embd;
-    (void) n_hc;
-    (void) sinkhorn_iters;
-    (void) hc_eps;
-    return false;
-#endif
-}
-
 static bool ds4_try_gpu_hc_pre_device(ggml_tensor * working,
                                       ggml_tensor * post,
                                       ggml_tensor * comb,
@@ -5317,36 +5275,6 @@ static ggml_tensor * build_moe_ffn(
     }
 
     return ggml_add(ctx, shared_out, routed_out);
-}
-
-// ─── HC (Hierarchical Controller) Pre ───────────────────────────────────
-// Mixes n_hc residual streams into a single working vector via Sinkhorn.
-
-static ggml_tensor * build_hc_pre(
-        ggml_context * ctx,
-        ggml_tensor * hc_state,      // [n_hc * n_embd] persistent residual
-        const DeepSeek4Weights & w,
-        ggml_tensor * hc_fn,         // [n_hc * n_embd, hc_mix_dim]
-        ggml_tensor * hc_scale,      // [3]
-        ggml_tensor * hc_base,       // [n_hc]
-        int n_tokens) {
-
-    const int n_embd = w.n_embd;
-    const int n_hc   = w.n_hc;
-    (void)n_tokens;
-
-    // RMSNorm over each HC stream independently
-    ggml_tensor * flat = ggml_rms_norm(ctx, hc_state, w.hc_eps);
-
-    // Mix projection: flat → [hc_mix_dim]
-    // hc_mix_dim = 2*n_hc + n_hc*n_hc (pre weights + post gates + combine matrix)
-    ggml_tensor * mix = ggml_mul_mat(ctx, hc_fn, flat);
-
-    // Placeholder: return first HC stream as the working vector
-    ggml_tensor * out = ggml_view_1d(ctx, hc_state, n_embd, 0);
-
-    (void)mix; (void)hc_scale; (void)hc_base; (void)n_hc;
-    return out;
 }
 
 // ─── CPU-side HC for hybrid path ────────────────────────────────────────

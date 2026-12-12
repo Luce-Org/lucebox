@@ -17,53 +17,6 @@ static __device__ __forceinline__ float silu_f32(float x) {
     return x / (1.0f + expf(-x));
 }
 
-// IQ2_XS: compute dot product of one weight row (256 values) with input vector
-// Weight row starts at: (const char*)w_base + row * row_stride
-// block_stride = nb[0] (74 bytes per block)
-static __device__ float dot_iq2_xs(
-        const char * w_row, const float * input) {
-    float sum = 0.0f;
-    for (int ib32 = 0; ib32 < QK_K/32; ++ib32) {
-        const block_iq2_xs * blk = (const block_iq2_xs *)(w_row + ib32 * sizeof(block_iq2_xs));
-        const float d = (float)blk->d;
-        for (int l = 0; l < 4; ++l) {
-            const float db = d * (0.5f + ((blk->scales[ib32] >> 4*(l/2)) & 0xf)) * 0.25f;
-            const uint8_t * grid = (const uint8_t *)(iq2xs_grid + (blk->qs[4*ib32 + l] & 511));
-            const uint8_t signs = ksigns_iq2xs[blk->qs[4*ib32 + l] >> 9];
-            const int off = 32*ib32 + 8*l;
-            for (int j = 0; j < 8; ++j) {
-                sum += db * grid[j] * (signs & kmask_iq2xs[j] ? -1.f : 1.f) * input[off + j];
-            }
-        }
-    }
-    return sum;
-}
-
-// IQ3_XXS: compute dot product of one weight row (256 values) with input vector
-static __device__ float dot_iq3_xxs(
-        const char * w_row, const float * input) {
-    float sum = 0.0f;
-    for (int ib32 = 0; ib32 < QK_K/32; ++ib32) {
-        const block_iq3_xxs * blk = (const block_iq3_xxs *)(w_row + ib32 * sizeof(block_iq3_xxs));
-        const float d = (float)blk->d;
-        const uint8_t * qs = blk->qs;
-        const uint16_t * gas = (const uint16_t *)(blk->qs + QK_K/4);
-        const uint32_t aux32 = gas[0] | (gas[1] << 16);
-        const float db = d * (0.5f + (aux32 >> 28)) * 0.5f;
-        for (int l = 0; l < 4; ++l) {
-            const uint8_t signs = ksigns_iq2xs[(aux32 >> 7*l) & 127];
-            const uint8_t * grid1 = (const uint8_t *)(iq3xxs_grid + qs[2*l+0]);
-            const uint8_t * grid2 = (const uint8_t *)(iq3xxs_grid + qs[2*l+1]);
-            const int off = 8*l;
-            for (int j = 0; j < 4; ++j) {
-                sum += db * grid1[j] * (signs & kmask_iq2xs[j+0] ? -1.f : 1.f) * input[32*ib32 + off + j];
-                sum += db * grid2[j] * (signs & kmask_iq2xs[j+4] ? -1.f : 1.f) * input[32*ib32 + off + 4 + j];
-            }
-        }
-    }
-    return sum;
-}
-
 template<int BLOCK_SIZE>
 static __global__ void moe_fused_kernel(
     const float * __restrict__ input,

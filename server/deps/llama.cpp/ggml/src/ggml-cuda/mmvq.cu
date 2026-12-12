@@ -312,17 +312,6 @@ static __device__ __forceinline__ float vec_dot_q4_K_q8_1_regs_acc_dot2(
     return acc + mmvq_fma_rn(dm.x, sd, -(dm.y * sm));
 }
 
-static __device__ __forceinline__ float vec_dot_q4_K_q8_1_regs_acc(
-    const float acc, const int (&v)[2], const uint32_t (&sw)[3], const half2 dm4,
-    const int (&u)[2*QR4_K], const half2 (&ds8)[QR4_K], const int bq8_offset) {
-    int dot2[QR4_K];
-#pragma unroll
-    for (int i = 0; i < QR4_K; ++i) {
-        dot2[i] = ggml_cuda_dp4a(0x01010101, u[2*i+1], ggml_cuda_dp4a(0x01010101, u[2*i+0], 0));
-    }
-    return vec_dot_q4_K_q8_1_regs_acc_dot2(acc, v, sw, dm4, u, dot2, ds8, bq8_offset);
-}
-
 // Q4_K MoE rows are latency bound in the generic MMVQ loop on gfx1151 the
 // same way as ROCmFP2 (see above): each vec_dot_q4_K_q8_1 waits for its scale
 // words before the next row's loads go out, so a wave keeps few DRAM requests
@@ -475,18 +464,6 @@ static __device__ __forceinline__ float vec_dot_q5_K_q8_1_regs_acc_dot2(
     return acc + mmvq_fma_rn(dm.x, sd, -(dm.y * sm));
 }
 
-// Q5_K regs accumulator (bit-identical to vec_dot_q5_K_q8_1).
-static __device__ __forceinline__ float vec_dot_q5_K_q8_1_regs_acc(
-    const float acc, const int (&vl)[2], const int (&vh)[2], const uint32_t (&sw)[3], const half2 dm5,
-    const int (&u)[2*QR5_K], const half2 (&ds8)[QR5_K], const int bq8_offset) {
-    int dot2[QR5_K];
-#pragma unroll
-    for (int i = 0; i < QR5_K; ++i) {
-        dot2[i] = ggml_cuda_dp4a(0x01010101, u[2*i+0], ggml_cuda_dp4a(0x01010101, u[2*i+1], 0));
-    }
-    return vec_dot_q5_K_q8_1_regs_acc_dot2(acc, vl, vh, sw, dm5, u, dot2, ds8, bq8_offset);
-}
-
 // Q6_K regs accumulator with precomputed -32*u dot (bit-identical to vec_dot_q6_K_q8_1).
 static __device__ __forceinline__ float vec_dot_q6_K_q8_1_regs_acc_n32(
     const float acc, const int vl, const int vh, const int sc0, const int sc1,
@@ -508,22 +485,6 @@ static __device__ __forceinline__ float vec_dot_q6_K_q8_1_regs_acc_n32(
         sumf = mmvq_fma_rn(__low2float(ds8[i]), (float) (dot_q * sc[i]), sumf);
     }
     return mmvq_fma_rn(__half2float(d6), sumf, acc);
-}
-
-// Q6_K regs accumulator (bit-identical to vec_dot_q6_K_q8_1).
-static __device__ __forceinline__ float vec_dot_q6_K_q8_1_regs_acc(
-    const float acc, const int vl, const int vh, const int sc0, const int sc1,
-    const half d6, const int (&u)[QR6_K], const half2 (&ds8)[QR6_K]) {
-    int n32[QR6_K];
-#pragma unroll
-    for (int i = 0; i < QR6_K; ++i) {
-#if defined(GGML_USE_HIP)
-        n32[i] = ggml_cuda_dp4a((int) 0xE0E0E0E0u, u[i], 0);
-#else
-        n32[i] = 0;
-#endif
-    }
-    return vec_dot_q6_K_q8_1_regs_acc_n32(acc, vl, vh, sc0, sc1, d6, u, n32, ds8);
 }
 
 template <int c_rows_per_block, bool has_fusion, int c_n_iter = 0>

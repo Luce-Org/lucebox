@@ -2715,9 +2715,7 @@ GenerateResult Qwen35Backend::restore_and_generate_impl(int slot,
 }
 
 // ═══════════════════════════════════════════════════════════════════════════
-// INTERNAL HELPERS — will be fleshed out when the spec-decode loop is
-// migrated from test_dflash.cpp. For now, these are stubs that produce an
-// error so the build succeeds and the interface is validated.
+// INTERNAL HELPERS
 // ═══════════════════════════════════════════════════════════════════════════
 
 static int kvflash_read_captured_queries(const TargetCache & cache, const KvFlashQkDims & d,
@@ -6181,16 +6179,6 @@ bool Qwen35Backend::do_spec_decode(int committed, ThinkingBudget & budget,
     cache_.last_tok = last_tok;
     io.emit(-1);
     return true;
-}
-
-int Qwen35Backend::verify_chain(int committed, const int32_t * draft_tok, int q_len) {
-    (void)committed; (void)draft_tok; (void)q_len;
-    return 0;
-}
-
-int Qwen35Backend::verify_tree(int committed, const DDTree & tree) {
-    (void)committed; (void)tree;
-    return 0;
 }
 
 }  // namespace luce::common

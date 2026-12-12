@@ -128,10 +128,6 @@ Optimized single-token path that keeps activations on GPU:
 - Uses `CachedFfnGraph` to avoid per-token graph rebuilds.
 - The complementary owner's partial output is joined on the primary GPU.
 
-### `eval_moe_batched_prefill_ffn`
-
-Batched prefill (all experts on GPU, no hybrid split). Used when all tokens can be processed at once on GPU.
-
 ### `eval_moe_hybrid_ffn_batched`
 
 Batched hybrid prefill: splits the batch FFN into primary and complementary owner subgraphs computed concurrently, then combines them. Reusable allocators (`p_hot_alloc`, `p_cold_alloc`) amortize allocation cost across layers.
@@ -326,7 +322,7 @@ PCIe streaming is only beneficial for **large batch prefill** where:
 - GPU FLOPS utilization is high enough to offset transfer time
 - The batch size makes CPU compute bandwidth-bound
 
-This is why `eval_moe_batched_prefill_ffn` uses the full GPU expert stack (all experts on GPU) for prefill — during prefill, the model is loaded fully and the batch dimension makes GPU compute dominant.
+This is why `eval_moe_hybrid_ffn_batched` splits prefill across the resident primary and secondary expert stacks — the large batch dimension amortizes transfer overhead and keeps GPU compute dominant.
 
 ### Cold Path Overhead Budget
 

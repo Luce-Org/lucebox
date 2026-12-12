@@ -117,20 +117,6 @@ bool build_layer_prefn_step(
     int kq_stride_pad = KQ_MASK_PAD,
     bool kvflash = false);
 
-// Full layer graph for hybrid decode: pre-FFN + MoE FFN + shared + residual in one compute.
-// Output: sg.hidden_input = layer_output, sg.moe_selected = router selections.
-bool build_hybrid_full_layer_step(
-    StepGraph & sg,
-    const TargetWeights & w,
-    TargetCache & cache,
-    ggml_backend_t backend,
-    int layer_idx,
-    int kv_start,
-    int n_tokens,
-    bool with_mask,
-    int fa_window = 0,
-    int kq_stride_pad = KQ_MASK_PAD);
-
 bool qwen35_supports_maskless_causal(
     ggml_backend_t backend,
     const TargetWeights & w,
