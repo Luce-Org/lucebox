@@ -1932,6 +1932,124 @@ static bool test_attn_rel_split_multiq_parity(
     return ok;
 }
 
+static bool test_attn_rel_split_kv_combine(ggml_backend_t backend, bool use_q8) {
+    // Verifies Target-First Split-KV global attention ([0, split_pos) with sink +
+    // [split_pos, max_ctx) without sink -> attn_split_combine) matches single contiguous KV
+    // across prefill straddling split_pos (T=40), verify straddling split_pos (T=6),
+    // and decode after split_pos (T=1), including queries with 0 keys on the remote side!
+    const int Hq = 24, Hk = 8, D = 128, rel_ext = 64;
+    const int max_ctx = 96, split_pos = 48;
+    const int remote_cap = max_ctx - split_pos;
+    const ggml_type kv_type = use_q8 ? GGML_TYPE_Q8_0 : GGML_TYPE_F16;
+
+    std::mt19937 rng(use_q8 ? 77771 : 77772);
+    std::uniform_real_distribution<float> dist(-0.8f, 0.8f);
+
+    // Pre-generate full-sequence K, V, Q, rel_table, gate for positions [0, 72)
+    const int N_all = 72;
+    std::vector<float> K_all((size_t) D * Hk * N_all), V_all((size_t) D * Hk * N_all);
+    std::vector<float> Q_all((size_t) D * Hq * N_all), RT_all((size_t) (rel_ext + 1) * Hq * N_all);
+    std::vector<float> G_all((size_t) D * Hq * N_all);
+    for (float & v : K_all)  v = dist(rng);
+    for (float & v : V_all)  v = dist(rng);
+    for (float & v : Q_all)  v = dist(rng);
+    for (float & v : RT_all) v = dist(rng) * 0.25f;
+    for (float & v : G_all)  v = dist(rng);
+
+    auto run_case = [&](int pos0, int T, const char * tag) -> bool {
+        const int kv_len = pos0 + T;
+        struct ggml_init_params gp = { 128 * ggml_tensor_overhead() + ggml_graph_overhead() + 8192, nullptr, true };
+        ggml_context * ctx = ggml_init(gp);
+
+        // Single contiguous KV caches vs split [0, split_pos) + [split_pos, max_ctx)
+        ggml_tensor * t_k_full = ggml_new_tensor_3d(ctx, kv_type, D, max_ctx, Hk);
+        ggml_tensor * t_v_full = ggml_new_tensor_3d(ctx, kv_type, D, max_ctx, Hk);
+        ggml_tensor * t_k_loc  = ggml_new_tensor_3d(ctx, kv_type, D, split_pos, Hk);
+        ggml_tensor * t_v_loc  = ggml_new_tensor_3d(ctx, kv_type, D, split_pos, Hk);
+        ggml_tensor * t_k_rem  = ggml_new_tensor_3d(ctx, kv_type, D, remote_cap, Hk);
+        ggml_tensor * t_v_rem  = ggml_new_tensor_3d(ctx, kv_type, D, remote_cap, Hk);
+
+        ggml_tensor * t_k_in   = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, D * Hk, kv_len);
+        ggml_tensor * t_v_in   = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, D * Hk, kv_len);
+        ggml_tensor * t_pos_kv = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, kv_len);
+
+        ggml_tensor * t_q      = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, D, Hq, T);
+        ggml_tensor * t_rt     = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, rel_ext + 1, Hq, T);
+        ggml_tensor * t_gate   = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, D * Hq, T);
+        ggml_tensor * t_m_full = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, 4);
+        ggml_tensor * t_m_loc  = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, 4);
+        ggml_tensor * t_m_rem  = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, 4);
+
+        for (ggml_tensor * t : {t_k_full, t_v_full, t_k_loc, t_v_loc, t_k_rem, t_v_rem,
+                                t_k_in, t_v_in, t_pos_kv, t_q, t_rt, t_gate, t_m_full, t_m_loc, t_m_rem}) {
+            ggml_set_input(t);
+        }
+
+        ggml_tensor * kf_dep = ggml_inkling2_kv_write(ctx, t_k_in, t_k_full, t_pos_kv, D, Hk, 0, 0, 22.6f, 1e-6f);
+        ggml_tensor * vf_dep = ggml_inkling2_kv_write(ctx, t_v_in, t_v_full, t_pos_kv, D, Hk, 1, 0, 22.6f, 1e-6f);
+        ggml_tensor * out_ref = ggml_inkling2_attn_rel(
+            ctx, t_q, t_k_full, t_v_full, t_rt, t_m_full, kf_dep, vf_dep, t_gate, 0, rel_ext, 0, 1);
+
+        ggml_tensor * kl_dep = ggml_inkling2_kv_write(ctx, t_k_in, t_k_loc, t_pos_kv, D, Hk, 0, 0, 22.6f, 1e-6f);
+        ggml_tensor * vl_dep = ggml_inkling2_kv_write(ctx, t_v_in, t_v_loc, t_pos_kv, D, Hk, 1, 0, 22.6f, 1e-6f);
+        ggml_tensor * part_l = ggml_inkling2_attn_rel(
+            ctx, t_q, t_k_loc, t_v_loc, t_rt, t_m_loc, kl_dep, vl_dep, nullptr, 0, rel_ext, 1, 1);
+
+        ggml_tensor * kr_dep = ggml_inkling2_kv_write(ctx, t_k_in, t_k_rem, t_pos_kv, D, Hk, 0, -split_pos, 22.6f, 1e-6f);
+        ggml_tensor * vr_dep = ggml_inkling2_kv_write(ctx, t_v_in, t_v_rem, t_pos_kv, D, Hk, 1, -split_pos, 22.6f, 1e-6f);
+        ggml_tensor * part_r = ggml_inkling2_attn_rel(
+            ctx, t_q, t_k_rem, t_v_rem, t_rt, t_m_rem, kr_dep, vr_dep, nullptr, 0, rel_ext, 1, 0);
+
+        ggml_tensor * out_split = ggml_inkling2_attn_split_combine(ctx, part_l, part_r, t_gate, D, Hq);
+        ggml_set_output(out_ref);
+        ggml_set_output(out_split);
+
+        ggml_cgraph * gf = ggml_new_graph(ctx);
+        ggml_build_forward_expand(gf, out_ref);
+        ggml_build_forward_expand(gf, out_split);
+        ggml_gallocr_t ga = ggml_gallocr_new(ggml_backend_get_default_buffer_type(backend));
+        ggml_gallocr_alloc_graph(ga, gf);
+
+        std::vector<int32_t> pos_kv(kv_len);
+        for (int i = 0; i < kv_len; ++i) pos_kv[i] = i;
+        int32_t m_full[4] = { pos0, kv_len, 0, kv_len };
+        int32_t m_loc[4]  = { pos0, kv_len, 0, std::min(kv_len, split_pos) };
+        int32_t m_rem[4]  = { pos0, kv_len, split_pos, kv_len };
+
+        ggml_backend_tensor_set(t_k_in,   K_all.data(), 0, (size_t) D * Hk * kv_len * sizeof(float));
+        ggml_backend_tensor_set(t_v_in,   V_all.data(), 0, (size_t) D * Hk * kv_len * sizeof(float));
+        ggml_backend_tensor_set(t_pos_kv, pos_kv.data(), 0, pos_kv.size() * sizeof(int32_t));
+        ggml_backend_tensor_set(t_q,      Q_all.data()  + (size_t) pos0 * D * Hq, 0, (size_t) D * Hq * T * sizeof(float));
+        ggml_backend_tensor_set(t_rt,     RT_all.data() + (size_t) pos0 * (rel_ext + 1) * Hq, 0, (size_t) (rel_ext + 1) * Hq * T * sizeof(float));
+        ggml_backend_tensor_set(t_gate,   G_all.data()  + (size_t) pos0 * D * Hq, 0, (size_t) D * Hq * T * sizeof(float));
+        ggml_backend_tensor_set(t_m_full, m_full, 0, sizeof(m_full));
+        ggml_backend_tensor_set(t_m_loc,  m_loc,  0, sizeof(m_loc));
+        ggml_backend_tensor_set(t_m_rem,  m_rem,  0, sizeof(m_rem));
+
+        ggml_backend_graph_compute(backend, gf);
+
+        std::vector<float> v_ref((size_t) D * Hq * T), v_split((size_t) D * Hq * T);
+        ggml_backend_tensor_get(out_ref,   v_ref.data(),   0, v_ref.size() * sizeof(float));
+        ggml_backend_tensor_get(out_split, v_split.data(), 0, v_split.size() * sizeof(float));
+        ggml_gallocr_free(ga);
+        ggml_free(ctx);
+
+        const float err = max_abs_diff(v_split, v_ref);
+        const float tol = (T > 16) ? 2e-3f : 2e-5f;
+        const bool ok = std::isfinite(err) && err <= tol;
+        std::printf("[test_inkling2_ops] split_kv_combine(%s, %s, pos0=%d, T=%d, split=%d) max_abs_diff=%.3e (tol=%.1e) %s\n",
+                    use_q8 ? "Q8_0" : "F16", tag, pos0, T, split_pos, err, tol, ok ? "PASS" : "FAIL");
+        return ok;
+    };
+
+    bool ok = true;
+    ok &= run_case(32, 40, "prefill_straddle"); // T=40 (WMMA/prefill), q in [32,72) straddles 48
+    ok &= run_case(45, 6,  "verify_straddle");  // T=6 (split_multiq), q in [45,51) straddles 48
+    ok &= run_case(60, 1,  "decode_post");      // T=1 (split_kernel), q=60 > 48
+    ok &= run_case(20, 4,  "verify_pre_empty"); // T=4, remote side has 0 keys
+    return ok;
+}
+
 } // namespace
 
 int main(int argc, char ** argv) {
@@ -1967,6 +2085,8 @@ int main(int argc, char ** argv) {
             ok &= test_attn_rel_split_multiq_parity(backend, q8, 12, 256, 100, sink, true);
         }
     }
+    ok &= test_attn_rel_split_kv_combine(backend, false);
+    ok &= test_attn_rel_split_kv_combine(backend, true);
     ok &= test_sigmoid_topk(backend);
     ok &= test_dynamic_split_lut(backend);
     ok &= test_dspark_topk(backend);

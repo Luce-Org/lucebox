@@ -40,8 +40,9 @@ struct Inkling2GraphWorkspace {
     // Runtime input tensors (updated via fast async H2D before each replay)
     ggml_tensor * inp_tokens = nullptr; // I32 [T]
     ggml_tensor * inp_pos    = nullptr; // I32 [T]
-    ggml_tensor * inp_meta   = nullptr; // I32 [4]: {pos0, kv_len, kv_start, kv_end}
-    ggml_tensor * inp_meta_r = nullptr; // I32 [4]: remote Split-KV slice {pos0, kv_len, 0, split_pos}
+    ggml_tensor * inp_meta   = nullptr; // I32 [4]: {pos0, kv_len, 0, kv_len} (SWA & non-split global)
+    ggml_tensor * inp_meta_l = nullptr; // I32 [4]: local Split-KV slice {pos0, kv_len, 0, split_pos}
+    ggml_tensor * inp_meta_r = nullptr; // I32 [4]: remote Split-KV slice {pos0, kv_len, split_pos, kv_len}
 
     // Outputs
     ggml_tensor * logits     = nullptr; // F32 [n_vocab_unpadded, T] (or [n_vocab_unpadded, 1] for prefill)
@@ -211,8 +212,8 @@ struct Inkling2Cache {
     ggml_backend_t        split_cpu      = nullptr; // owned CPU fallback backend required by ggml_backend_sched_new
     ggml_context *        remote_ctx     = nullptr;
     ggml_backend_buffer_t remote_buf     = nullptr;
-    // When remote_split_pos > 0: Strix holds global keys [0, remote_split_pos),
-    // R9700 holds global keys [remote_split_pos, max_ctx).
+    // When remote_split_pos > 0: Target holds global keys [0, remote_split_pos),
+    // Remote (expert_backend) holds global keys [remote_split_pos, max_ctx).
     int                   remote_split_pos = 0;
     int                   remote_cap       = 0;
 
