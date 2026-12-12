@@ -740,12 +740,15 @@ static bool ds4_build_fused_verify_graph(
     ggml_set_input(fg.mask_bundle);
     // LUCE_DS4_MASK_F16_ONCE=1: one F16 copy of the whole mask per step for
     // the flash lanes instead of one cast per lane and layer.
-    fg.mask_bundle_f16 = !paged_mode && ds4_env_flag("LUCE_DS4_MASK_F16_ONCE")
+    fg.mask_bundle_f16 = ((!paged_mode && ds4_env_flag("LUCE_DS4_MASK_F16_ONCE")) ||
+                          (paged_mode && paged_history_buckets && w.shared_index_topk))
         ? ggml_cast(ctx, fg.mask_bundle, GGML_TYPE_F16) : nullptr;
     // LUCE_DS4_EXPLICIT_SPLIT=1: the identity row list that sends
     // short-context lanes to the split-KV flash kernel.
     fg.identity_rows = nullptr;
-    if (!paged_mode && ds4_env_flag("LUCE_DS4_EXPLICIT_SPLIT") && w.n_indexer_top_k > 1) {
+    if (((!paged_mode && ds4_env_flag("LUCE_DS4_EXPLICIT_SPLIT")) ||
+         (paged_mode && paged_history_buckets && w.shared_index_topk)) &&
+        w.n_indexer_top_k > 1) {
         fg.identity_rows = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, w.n_indexer_top_k);
         ggml_set_input(fg.identity_rows);
     }
@@ -755,13 +758,30 @@ static bool ds4_build_fused_verify_graph(
     // tensors. Their sizes are fixed by the prepared history shape key.
     int64_t paged_gather_total = 0;
     if (paged_mode) {
+        std::vector<uint8_t> counted_kv_src((size_t) w.n_layer, 0);
         for (int il = 0; il < w.n_layer; ++il) {
             const int layer_ratio = (int) w.compress_ratios[il];
+            bool layer_independent = true;
+            for (int t = 0; t < q && layer_independent; ++t) {
+                const int s = (*paged_rows)[(size_t) il][(size_t) t].slot;
+                for (int prior = 0; prior < t; ++prior) {
+                    if (s == (*paged_rows)[(size_t) il][(size_t) prior].slot) {
+                        layer_independent = false;
+                        break;
+                    }
+                }
+            }
+            const int kv_src = layer_ratio > 0 ? deepseek4_kv_source_layer(w, il) : -1;
+            const bool share_comp = layer_independent && kv_src >= 0 &&
+                kv_src < w.n_layer && counted_kv_src[(size_t) kv_src] != 0;
+            if (layer_independent && kv_src >= 0 && kv_src < w.n_layer) {
+                counted_kv_src[(size_t) kv_src] = 1;
+            }
             for (int t = 0; t < q; ++t) {
                 const auto & rows = (*paged_rows)[(size_t) il][(size_t) t];
                 paged_gather_total +=
                     (int64_t) rows.raw_history.size() + 1;
-                if (layer_ratio > 0) {
+                if (layer_ratio > 0 && !share_comp) {
                     paged_gather_total += (int64_t) std::max<size_t>(
                         rows.compressed_history.size(), 1);
                 }
@@ -808,6 +828,20 @@ static bool ds4_build_fused_verify_graph(
     ggml_tensor * carried_pre = nullptr;
     // The latest index source's top-k of each attention lane (paged: of each
     // row), for the layers after it (w.shared_index_topk).
+    struct PagedKvSourceStage {
+        ggml_tensor * comp_kv = nullptr;
+        ggml_tensor * index_comp_kv = nullptr;
+        ggml_tensor * comp_stage = nullptr;
+        ggml_tensor * comp_stage_f16 = nullptr;
+        ggml_tensor * index_stage_f16 = nullptr;
+        int64_t comp_begin = -1;
+        int64_t comp_count = 0;
+        std::vector<int64_t> lane_comp_off;
+        std::vector<int64_t> lane_comp_n;
+        std::vector<ggml_tensor *> lane_comp_gather;
+    };
+    std::vector<PagedKvSourceStage> paged_source_stages(
+        paged_mode ? (size_t) w.n_layer : 0u);
     std::vector<ggml_tensor *> lane_selection((size_t) (paged_mode ? q : n_lanes), nullptr);
     // Lane batch: the batched ops' selections, shared across layers, and the
     // latest index source's selection for all lanes (lane_selection's twin).
@@ -964,9 +998,31 @@ static bool ds4_build_fused_verify_graph(
                     : std::max<size_t>(rows.raw_history.size(), 1);
                 if (ratio > 0) comp_count += std::max<size_t>(rows.compressed_history.size(), 1);
             }
+            const int kv_src = ratio > 0 ? deepseek4_kv_source_layer(w, il) : -1;
+            PagedKvSourceStage * src_stage =
+                (independent && kv_src >= 0 && kv_src < w.n_layer)
+                    ? &paged_source_stages[(size_t) kv_src] : nullptr;
+            bool reuse_source_comp = false;
+            if (src_stage && src_stage->comp_stage &&
+                src_stage->comp_kv == cplc.comp_kv &&
+                src_stage->comp_count == comp_count &&
+                (int) src_stage->lane_comp_n.size() == q) {
+                reuse_source_comp = true;
+                for (int t = 0; t < q; ++t) {
+                    const int64_t cn = (int64_t) std::max<size_t>(
+                        (*paged_rows)[(size_t) il][(size_t) t].compressed_history.size(), 1);
+                    if (cn != src_stage->lane_comp_n[(size_t) t]) {
+                        reuse_source_comp = false;
+                        break;
+                    }
+                }
+            }
             const int64_t raw_begin = paged_gather_off;
-            const int64_t comp_begin = raw_begin + raw_count;
-            int64_t raw_offset = raw_begin, comp_offset = comp_begin;
+            const int64_t comp_begin = reuse_source_comp
+                ? src_stage->comp_begin : (raw_begin + raw_count);
+            int64_t raw_offset = raw_begin;
+            int64_t comp_offset = raw_begin + raw_count;
+            std::vector<int64_t> lane_comp_off_used((size_t) q, -1);
             for (int t = 0; t < q; ++t) {
                 const auto & rows = (*paged_rows)[(size_t) il][(size_t) t];
                 auto & px = ex.paged.emplace_back();
@@ -996,11 +1052,18 @@ static bool ds4_build_fused_verify_graph(
                 if (ratio > 0) {
                     px.comp_n = (int64_t) std::max<size_t>(
                         rows.compressed_history.size(), 1);
-                    px.comp_off = comp_offset;
-                    px.comp_gather = ggml_view_1d(
-                        ctx, ex.paged_gather, px.comp_n,
-                        (size_t) px.comp_off * sizeof(int32_t));
-                    comp_offset += px.comp_n;
+                    if (reuse_source_comp) {
+                        px.comp_off = -1;
+                        px.comp_gather = src_stage->lane_comp_gather[(size_t) t];
+                        lane_comp_off_used[(size_t) t] = src_stage->lane_comp_off[(size_t) t];
+                    } else {
+                        px.comp_off = comp_offset;
+                        px.comp_gather = ggml_view_1d(
+                            ctx, ex.paged_gather, px.comp_n,
+                            (size_t) px.comp_off * sizeof(int32_t));
+                        lane_comp_off_used[(size_t) t] = px.comp_off;
+                        comp_offset += px.comp_n;
+                    }
                     if (ratio == 4) {
                         // The indexer and attention compressors address the
                         // same chronological compressed rows. Explicit mode
@@ -1018,9 +1081,11 @@ static bool ds4_build_fused_verify_graph(
                     px.comp_pos = scalar_i32(4);
                 }
             }
-            paged_gather_off = comp_offset;
+            paged_gather_off = reuse_source_comp ? raw_offset : comp_offset;
             ggml_tensor * raw_stage = nullptr;
             ggml_tensor * comp_stage = nullptr;
+            ggml_tensor * comp_stage_f16 = nullptr;
+            ggml_tensor * index_stage_f16 = nullptr;
             if (independent) {
                 ggml_tensor * indices = ggml_view_1d(ctx, ex.paged_gather, raw_count,
                     (size_t) raw_begin * sizeof(int32_t));
@@ -1030,10 +1095,48 @@ static bool ds4_build_fused_verify_graph(
                 raw_stage = ggml_set_rows(ctx, raw_stage, ggml_cont(ctx, batched_proj.kv), current_rows);
                 ggml_build_forward_expand(gf, raw_stage);
                 if (comp_count > 0) {
-                    indices = ggml_view_1d(ctx, ex.paged_gather, comp_count,
-                        (size_t) comp_begin * sizeof(int32_t));
-                    comp_stage = ggml_get_rows(ctx, cplc.comp_kv, indices);
-                    ggml_build_forward_expand(gf, comp_stage);
+                    if (reuse_source_comp) {
+                        comp_stage = src_stage->comp_stage;
+                        comp_stage_f16 = src_stage->comp_stage_f16;
+                        index_stage_f16 = src_stage->index_stage_f16;
+                    } else {
+                        indices = ggml_view_1d(ctx, ex.paged_gather, comp_count,
+                            (size_t) comp_begin * sizeof(int32_t));
+                        comp_stage = ggml_get_rows(ctx, cplc.comp_kv, indices);
+                        ggml_build_forward_expand(gf, comp_stage);
+                        if (w.shared_index_topk) {
+                            comp_stage_f16 = ggml_cast(ctx, comp_stage, GGML_TYPE_F16);
+                            ggml_build_forward_expand(gf, comp_stage_f16);
+                        }
+                        if (src_stage) {
+                            src_stage->comp_kv = cplc.comp_kv;
+                            src_stage->index_comp_kv = cplc.index_comp_kv;
+                            src_stage->comp_stage = comp_stage;
+                            src_stage->comp_stage_f16 = comp_stage_f16;
+                            src_stage->comp_begin = comp_begin;
+                            src_stage->comp_count = comp_count;
+                            src_stage->lane_comp_off = lane_comp_off_used;
+                            src_stage->lane_comp_n.resize((size_t) q);
+                            src_stage->lane_comp_gather.resize((size_t) q);
+                            for (int t = 0; t < q; ++t) {
+                                const auto & px = ex.paged[(size_t) il * q + t];
+                                src_stage->lane_comp_n[(size_t) t] = px.comp_n;
+                                src_stage->lane_comp_gather[(size_t) t] = px.comp_gather;
+                            }
+                        }
+                    }
+                    if (w.shared_index_topk && deepseek4_is_index_source(w, il) &&
+                        cplc.index_comp_kv && !index_stage_f16) {
+                        ggml_tensor * idx_indices = ggml_view_1d(
+                            ctx, ex.paged_gather, comp_count,
+                            (size_t) comp_begin * sizeof(int32_t));
+                        ggml_tensor * idx_f32 = ggml_get_rows(
+                            ctx, cplc.index_comp_kv, idx_indices);
+                        index_stage_f16 = ggml_cast(ctx, idx_f32, GGML_TYPE_F16);
+                        if (src_stage) {
+                            src_stage->index_stage_f16 = index_stage_f16;
+                        }
+                    }
                 }
             }
             for (int t = 0; t < q; ++t) {
@@ -1047,12 +1150,23 @@ static bool ds4_build_fused_verify_graph(
                 ggml_tensor * comp_history = rows.compressed_history.empty() ? nullptr
                     : comp_stage ? ggml_view_2d(ctx, comp_stage, w.head_dim,
                         rows.compressed_history.size(), comp_stage->nb[1],
-                        (size_t) (px.comp_off - comp_begin) * comp_stage->nb[1])
+                        (size_t) (lane_comp_off_used[(size_t) t] - comp_begin) * comp_stage->nb[1])
                     : ggml_get_rows(ctx, cplc.comp_kv, px.comp_gather);
+                ggml_tensor * comp_history_f16 = rows.compressed_history.empty() ? nullptr
+                    : comp_stage_f16 ? ggml_view_2d(ctx, comp_stage_f16, w.head_dim,
+                        rows.compressed_history.size(), comp_stage_f16->nb[1],
+                        (size_t) (lane_comp_off_used[(size_t) t] - comp_begin) * comp_stage_f16->nb[1])
+                    : nullptr;
                 // V4.1 index sources score the index keys of the same rows.
-                ggml_tensor * index_history = w.shared_index_topk && cplc.index_comp_kv &&
-                        !rows.compressed_history.empty()
-                    ? ggml_get_rows(ctx, cplc.index_comp_kv, px.comp_gather) : nullptr;
+                ggml_tensor * index_history = (w.shared_index_topk &&
+                        deepseek4_is_index_source(w, il) && cplc.index_comp_kv &&
+                        !rows.compressed_history.empty())
+                    ? (index_stage_f16 ? ggml_view_2d(ctx, index_stage_f16,
+                           index_stage_f16->ne[0], rows.compressed_history.size(),
+                           index_stage_f16->nb[1],
+                           (size_t) (lane_comp_off_used[(size_t) t] - comp_begin) * index_stage_f16->nb[1])
+                       : ggml_get_rows(ctx, cplc.index_comp_kv, px.comp_gather))
+                    : nullptr;
                 // Stateless (ratio-1) sources carry no pooling state to view.
                 DeepSeek4CompressorState attn_state{}, index_state{};
                 if (ratio > 0 && rows.slot >= 0 && cplc.attn_compressor.state_kv) {
@@ -1079,7 +1193,9 @@ static bool ds4_build_fused_verify_graph(
                     ctx, raw_stage, w.head_dim, rows.raw_history.size() + 1,
                     raw_stage->nb[1], (size_t) (px.raw_off - raw_begin) * raw_stage->nb[1]) : nullptr;
                 lane.raw_history = raw_history; lane.n_raw_history = (int) rows.raw_history.size();
-                lane.comp_history = comp_history; lane.n_comp_history = (int) rows.compressed_history.size();
+                lane.comp_history = comp_history;
+                lane.comp_history_f16 = comp_history_f16;
+                lane.n_comp_history = (int) rows.compressed_history.size();
                 lane.index_comp_history = index_history;
                 lane.n_index_comp_history = (int) rows.compressed_history.size();
                 // Writes use the same flattened physical-row geometry as the
@@ -1112,6 +1228,13 @@ static bool ds4_build_fused_verify_graph(
                         ctx, fg.mask_bundle, px.mask_n, 1,
                         (size_t) px.mask_n * sizeof(float),
                         (size_t) px.mask_off * sizeof(float));
+                    if (fg.mask_bundle_f16) {
+                        ci.attn_row_mask_f16 = ggml_view_2d(
+                            ctx, fg.mask_bundle_f16, px.mask_n, 1,
+                            (size_t) px.mask_n * sizeof(ggml_fp16_t),
+                            (size_t) px.mask_off * sizeof(ggml_fp16_t));
+                    }
+                    ci.identity_rows = fg.identity_rows;
                     ci.padded_comp = (int) rows.compressed_history.size() +
                         (ratio > 0 && rows.compressed_emitted ? 1 : 0);
                     mask_off += px.mask_n;
