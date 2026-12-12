@@ -347,15 +347,22 @@ bool gpu_argmax_enabled() {
 }
 
 int sample_logits_top_n(const SamplerCfg & cfg, int vocab) {
-    // A sampled top_k draw only (the chain's GPU paths never take a top_k), no grammar, and penalties that can only
+    // A sampled top_k draw or a penalized greedy draw, no grammar, and penalties that can only
     // lower a logit: an outside token then stays at or below the candidates' floor.
-    if (cfg.temp <= 0.0f || cfg.top_k <= 0 || cfg.top_k >= vocab || cfg.constraint ||
-        cfg.freq_pen < 0.0f || cfg.pres_pen < 0.0f) {
+    if (cfg.constraint || cfg.freq_pen < 0.0f || cfg.pres_pen < 0.0f) {
+        return 0;
+    }
+    const bool penalized = cfg.rep_pen > 1.0f || cfg.freq_pen > 0.0f || cfg.pres_pen > 0.0f;
+    if (cfg.temp <= 0.0f) {
+        // Pure unpenalized greedy uses device argmax directly (sample_logits_is_argmax).
+        // Penalized greedy only needs enough top candidates to settle the winning token (cut = 1).
+        return (penalized && 32 < vocab) ? 32 : 0;
+    }
+    if (cfg.top_k <= 0 || cfg.top_k >= vocab) {
         return 0;
     }
     // Penalized candidates can drop out of the top_k: keep twice as many then. Always keep more than that: the
     // value below the cut tells a tie at the cut from a clean one (with exactly top_k, no draw could settle).
-    const bool penalized = cfg.rep_pen > 1.0f || cfg.freq_pen > 0.0f || cfg.pres_pen > 0.0f;
     const int need = penalized ? 2 * cfg.top_k : cfg.top_k;
     int n = 32;
     while (n <= need) n *= 2;
@@ -381,6 +388,10 @@ int sample_logits_top(const float * vals, const int32_t * ids, int n, int vocab,
         }
         return outside;
     });
+    if (cfg.temp <= 0.0f) {
+        const auto best = std::min_element(cand.begin(), cand.end(), ranks_before);
+        return (best->first > floor) ? best->second : -1;
+    }
     std::partial_sort(cand.begin(), cand.begin() + cfg.top_k, cand.end(), ranks_before);
     // Settled when the cut's last entry is above floor: every token outside is at or below it. At floor, an
     // outside token could tie it and rank before it by id.
