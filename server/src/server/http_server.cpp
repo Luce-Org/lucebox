@@ -1122,18 +1122,20 @@ int resolve_max_output_tokens(const json & body, int default_max_tokens) {
     // max_completion_tokens: -1 to mean "no explicit limit"; 0 is also
     // invalid as a budget. Treat non-positive values as unset so they
     // fall back to the server default instead of yielding zero tokens.
-    auto field_or_default = [&](const char * key) {
-        const int value = body.at(key).get<int>();
+    // Explicit JSON null is treated as unset (skip to next alias).
+    auto field_or_default = [&](const char * key) -> std::optional<int> {
+        const auto & field = body.at(key);
+        if (field.is_null()) return std::nullopt;
+        const int value = field.get<int>();
         return value > 0 ? value : default_max_tokens;
     };
-    if (body.contains("max_tokens")) {
-        return field_or_default("max_tokens");
-    }
-    if (body.contains("max_output_tokens")) {
-        return field_or_default("max_output_tokens");
-    }
-    if (body.contains("max_completion_tokens")) {
-        return field_or_default("max_completion_tokens");
+    static const char * const aliases[] = {
+        "max_tokens", "max_output_tokens", "max_completion_tokens"
+    };
+    for (const char * alias : aliases) {
+        if (body.contains(alias)) {
+            if (auto v = field_or_default(alias)) return *v;
+        }
     }
     return default_max_tokens;
 }
