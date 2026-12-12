@@ -2,6 +2,7 @@
 #include "moe_overlap.h"
 #include "cuda_graph_overrides.h"
 #include "moe_input_ready.h"
+#include "platform_env.h"
 
 #include "ggml-alloc.h"
 #include "ggml-backend.h"
@@ -886,9 +887,7 @@ static bool build_batched_routed_graph(
             expert_product(gate_w, cur_3d));
         ggml_tensor * up_e = track(
             expert_product(up_w, cur_3d));
-        gu = track(swiglu_clamp > 1.0e-6f
-            ? ggml_swiglu_ds4_split(ctx, gate_e, up_e, swiglu_clamp)
-            : ggml_swiglu_split(ctx, gate_e, up_e));
+        gu = track(swiglu_maybe_clamped(ctx, gate_e, up_e, swiglu_clamp));
     } else if (gate_up_tensor) {
         ggml_tensor * gate_up_e = track(apply_scale2(ctx,
             expert_product(gate_up_tensor, cur_3d), gate_up_scale));
@@ -3038,23 +3037,19 @@ static bool cold_input_first_enabled() {
 }
 
 static bool batched_peer_copies_enabled() {
-    static const bool enabled = []() {
-        const char * raw = std::getenv("GGML_BATCH_PEER_COPIES");
-        if (!raw || !*raw) {
-            raw = std::getenv("GGML_CUDA_BATCH_PEER_COPIES");
-        }
-        return raw && *raw && std::strcmp(raw, "0") != 0;
-    }();
+    static const bool enabled = env_flag_enabled_with_fallback(
+        "GGML_BATCH_PEER_COPIES", "GGML_CUDA_BATCH_PEER_COPIES");
     return enabled;
 }
 
 // LUCE_DS4_GROUPED_HYBRID_PREFILL sends owner stacks whose down projection is
 // ROCmFP2 too through the grouped MUL_MAT_ID prefill graph (default off):
-// 1 = the secondary (cold) owner only, 2 = both owners. Any nonzero value
-// also gives every owner's expert-major prefill the SWIGLU_DS4 split op and
-// the fused combine, whatever its down type (same arithmetic).
+// 0 = off, 1 = the secondary (cold) owner only, 2 = both owners. Any nonzero
+// value also enables the fused combine for every owner's expert-major prefill,
+// whatever its down type (same arithmetic).
 static int grouped_fp2_down_prefill_mode() {
-    static const int mode = env_int_or_default("LUCE_DS4_GROUPED_HYBRID_PREFILL", 0);
+    static const int mode = env_nonneg_int_or_default(
+        "LUCE_DS4_GROUPED_HYBRID_PREFILL", 0, 4096);
     return mode;
 }
 
@@ -3229,12 +3224,7 @@ static bool eval_moe_owner_expert_major_batched(
                 mixed_mmq(ggml_mul_mat_id(ctx, gate_tensor, cur_3d, local_ids_tensor), cfg.mixed_mmq_policy), desc.ffn_gate_exps_s);
             ggml_tensor * up_e = apply_scale2(ctx,
                 mixed_mmq(ggml_mul_mat_id(ctx, up_tensor, cur_3d, local_ids_tensor), cfg.mixed_mmq_policy), desc.ffn_up_exps_s);
-            // With the type-107 grouped prefill on, express the clamped SwiGLU
-            // as one SWIGLU_DS4 op so the backend can pair gate/up over one
-            // gather and fold the GLU into the up epilogue (same arithmetic).
-            gu = grouped_fp2_down_prefill_mode() > 0 && cfg.swiglu_clamp > 1.0e-6f
-                ? ggml_swiglu_ds4_split(ctx, gate_e, up_e, cfg.swiglu_clamp)
-                : swiglu_maybe_clamped(ctx, gate_e, up_e, cfg.swiglu_clamp);
+            gu = swiglu_maybe_clamped(ctx, gate_e, up_e, cfg.swiglu_clamp);
         }
 
         ggml_tensor * down_e = apply_scale2(ctx,

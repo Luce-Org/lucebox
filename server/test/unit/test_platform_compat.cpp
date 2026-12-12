@@ -97,3 +97,54 @@ TEST_CASE(PlatformCompatFixture, env_flag_reads_one_on_off_rule) {
     }
     unset_environment_variable(kEnvName);
 }
+
+TEST_CASE(PlatformCompatFixture, env_flag_fallback_precedence_and_nonneg_mode) {
+    constexpr const char * kCanonical = "LUCE_PLATFORM_COMPAT_CANONICAL";
+    constexpr const char * kLegacy = "LUCE_PLATFORM_COMPAT_LEGACY";
+    constexpr const char * kMode = "LUCE_PLATFORM_COMPAT_MODE";
+
+    unset_environment_variable(kCanonical);
+    unset_environment_variable(kLegacy);
+    CHECK_FALSE(env_flag_enabled_with_fallback(kCanonical, kLegacy, false));
+    CHECK_TRUE(env_flag_enabled_with_fallback(kCanonical, kLegacy, true));
+
+    // Legacy applies when canonical is unset or empty.
+    set_environment_variable(kLegacy, "1", true);
+    CHECK_TRUE(env_flag_enabled_with_fallback(kCanonical, kLegacy, false));
+    set_environment_variable(kCanonical, "", true);
+    CHECK_TRUE(env_flag_enabled_with_fallback(kCanonical, kLegacy, false));
+
+    // Explicit canonical disable overrides legacy enable.
+    for (const char * off : {"0", "false", "OFF", "no"}) {
+        set_environment_variable(kCanonical, off, true);
+        CHECK_FALSE(env_flag_enabled_with_fallback(kCanonical, kLegacy, true));
+    }
+    // Explicit canonical enable overrides legacy disable.
+    set_environment_variable(kLegacy, "0", true);
+    set_environment_variable(kCanonical, "1", true);
+    CHECK_TRUE(env_flag_enabled_with_fallback(kCanonical, kLegacy, false));
+
+    unset_environment_variable(kCanonical);
+    unset_environment_variable(kLegacy);
+
+    // Non-negative mode parser preserves 0 and explicit off words instead of clamping to 1.
+    unset_environment_variable(kMode);
+    CHECK_EQUAL(env_nonneg_int_or_default(kMode, 0, 4096), 0);
+    CHECK_EQUAL(env_nonneg_int_or_default(kMode, 2, 4096), 2);
+    set_environment_variable(kMode, "", true);
+    CHECK_EQUAL(env_nonneg_int_or_default(kMode, 2, 4096), 2);
+    for (const char * zero : {"0", "-1", "false", "OFF", "no"}) {
+        set_environment_variable(kMode, zero, true);
+        CHECK_EQUAL(env_nonneg_int_or_default(kMode, 2, 4096), 0);
+    }
+    set_environment_variable(kMode, "1", true);
+    CHECK_EQUAL(env_nonneg_int_or_default(kMode, 0, 4096), 1);
+    set_environment_variable(kMode, "2", true);
+    CHECK_EQUAL(env_nonneg_int_or_default(kMode, 0, 4096), 2);
+    set_environment_variable(kMode, "99999", true);
+    CHECK_EQUAL(env_nonneg_int_or_default(kMode, 0, 4096), 4096);
+    set_environment_variable(kMode, "invalid", true);
+    CHECK_EQUAL(env_nonneg_int_or_default(kMode, 1, 4096), 1);
+
+    unset_environment_variable(kMode);
+}

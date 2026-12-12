@@ -67,8 +67,8 @@ static const Ds4MixedMoePolicy & ds4_mixed_moe_policy() {
             ds4_env_flag("LUCE_DS4_TP_DEVICE_JOIN_SPLIT");
         result.batch_peer_copies =
             ds4_env_flag("LUCE_DS4_TP_BATCH_SPLIT_COPIES") ||
-            ds4_env_flag("GGML_BATCH_PEER_COPIES") ||
-            ds4_env_flag("GGML_CUDA_BATCH_PEER_COPIES");
+            env_flag_enabled_with_fallback(
+                "GGML_BATCH_PEER_COPIES", "GGML_CUDA_BATCH_PEER_COPIES");
         result.report_split_count =
             ds4_env_flag("LUCE_DS4_TP_SPLIT_COUNT");
         result.scheduler_trace =

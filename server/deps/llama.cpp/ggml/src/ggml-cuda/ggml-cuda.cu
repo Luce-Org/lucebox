@@ -3,6 +3,7 @@
 #include "ggml-backend-impl.h"
 
 #include "ggml-cuda/common.cuh"
+#include "ggml-cuda/ds4-env.cuh"
 #include "ggml-cuda/uma-budget.h"
 #include "ggml-cuda/glue-q8-memo.cuh"
 #include "ggml-cuda/vision-bias.cuh"
@@ -5167,9 +5168,10 @@ struct ggml_cuda_pending_peer_copy_batch {
 };
 
 // A peer copy variable's setting: -1 when unset or empty (the default: on for
-// qwen4exp graphs, off for others), 0 for "0" (off for every graph), else 1.
+// qwen4exp graphs, off for others), 0 for off values ("0", "false", "no",
+// "off", case-insensitive; off for every graph), else 1.
 static int ggml_cuda_peer_copy_setting(const char * value) {
-    return value && *value ? strcmp(value, "0") != 0 : -1;
+    return value && *value ? (ds4_env_value_enabled(value) ? 1 : 0) : -1;
 }
 
 static bool ggml_cuda_peer_copy_kernel_enabled() {
