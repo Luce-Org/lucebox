@@ -5960,21 +5960,24 @@ static __global__ void mul_mat_vec_q8_0_rdna4(
     // the lane and K step it takes in the whole rows, so every partial adds
     // the same terms in the same order as the whole rows times a src1 that is
     // zero outside the range: those products only add exact zeros.
-    if constexpr (nq == 2 && ncols_dst == 1 && !glu) {
+    if constexpr (nq == 2 && !glu) {
         for (int k0 = (kb_off/64)*64; k0 < kb_off + nb; k0 += 64) {
             const int kbx0 = k0 + 8*g + boff - kb_off;
             const int kbx1 = kbx0 + 8*c_vw;
             const bool ok0 = kbx0 >= 0 && kbx0 < nb;
             const bool ok1 = kbx1 >= 0 && kbx1 < nb;
-            int u00 = 0, u01 = 0, u10 = 0, u11 = 0;
-            float dy0 = 0.0f, dy1 = 0.0f;
+            int u00[ncols_dst], u01[ncols_dst], u10[ncols_dst], u11[ncols_dst];
+            float dy0[ncols_dst], dy1[ncols_dst];
             int v00[c_rows], v01[c_rows], v10[c_rows], v11[c_rows];
             float dx0[c_rows], dx1[c_rows];
             if (ok0) {
-                const block_q8_1 * by = y + kbx0;
-                u00 = get_int_b4(by->qs, 2*quarter + 0);
-                u01 = get_int_b4(by->qs, 2*quarter + 1);
-                dy0 = __low2half(by->ds);
+#pragma unroll
+                for (int j = 0; j < ncols_dst; ++j) {
+                    const block_q8_1 * by = y + j*y_col_stride + kbx0;
+                    u00[j] = get_int_b4(by->qs, 2*quarter + 0);
+                    u01[j] = get_int_b4(by->qs, 2*quarter + 1);
+                    dy0[j] = __low2half(by->ds);
+                }
 #pragma unroll
                 for (int r = 0; r < c_rows; ++r) {
                     const block_q8_0 * bx = xr[r] + kbx0;
@@ -5984,10 +5987,13 @@ static __global__ void mul_mat_vec_q8_0_rdna4(
                 }
             }
             if (ok1) {
-                const block_q8_1 * by = y + kbx1;
-                u10 = get_int_b4(by->qs, 2*quarter + 0);
-                u11 = get_int_b4(by->qs, 2*quarter + 1);
-                dy1 = __low2half(by->ds);
+#pragma unroll
+                for (int j = 0; j < ncols_dst; ++j) {
+                    const block_q8_1 * by = y + j*y_col_stride + kbx1;
+                    u10[j] = get_int_b4(by->qs, 2*quarter + 0);
+                    u11[j] = get_int_b4(by->qs, 2*quarter + 1);
+                    dy1[j] = __low2half(by->ds);
+                }
 #pragma unroll
                 for (int r = 0; r < c_rows; ++r) {
                     const block_q8_0 * bx = xr[r] + kbx1;
@@ -5999,19 +6005,25 @@ static __global__ void mul_mat_vec_q8_0_rdna4(
             if (ok0) {
 #pragma unroll
                 for (int r = 0; r < c_rows; ++r) {
-                    int sumi = 0;
-                    sumi = ggml_cuda_dp4a(v00[r], u00, sumi);
-                    sumi = ggml_cuda_dp4a(v01[r], u01, sumi);
-                    part[r][0][0] += dx0[r]*dy0 * ((float) sumi);
+#pragma unroll
+                    for (int j = 0; j < ncols_dst; ++j) {
+                        int sumi = 0;
+                        sumi = ggml_cuda_dp4a(v00[r], u00[j], sumi);
+                        sumi = ggml_cuda_dp4a(v01[r], u01[j], sumi);
+                        part[r][j][0] += dx0[r]*dy0[j] * ((float) sumi);
+                    }
                 }
             }
             if (ok1) {
 #pragma unroll
                 for (int r = 0; r < c_rows; ++r) {
-                    int sumi = 0;
-                    sumi = ggml_cuda_dp4a(v10[r], u10, sumi);
-                    sumi = ggml_cuda_dp4a(v11[r], u11, sumi);
-                    part[r][0][1] += dx1[r]*dy1 * ((float) sumi);
+#pragma unroll
+                    for (int j = 0; j < ncols_dst; ++j) {
+                        int sumi = 0;
+                        sumi = ggml_cuda_dp4a(v10[r], u10[j], sumi);
+                        sumi = ggml_cuda_dp4a(v11[r], u11[j], sumi);
+                        part[r][j][1] += dx1[r]*dy1[j] * ((float) sumi);
+                    }
                 }
             }
         }
@@ -6429,8 +6441,10 @@ static void mul_mat_vec_q8_0_rdna4_launch_nc(
             case 0:  Q8_RDNA4_LAUNCH_S0(4, 1, 8, 2); break;
             case 1:  Q8_RDNA4_LAUNCH(4, 1, 4, 3); break;
             case 2:
-                if (rows <= 512) { Q8_RDNA4_LAUNCH(1, 1, 4, 8); }
-                else             { Q8_RDNA4_LAUNCH(2, 1, 4, 8); }
+                if (rows < 256 && nb < 128)       { Q8_RDNA4_LAUNCH(1, 1, 4, 8); }
+                else if (rows < 512)              { Q8_RDNA4_LAUNCH(1, 4, 1, 8); }
+                else if (nb <= 64 || rows < 1024) { Q8_RDNA4_LAUNCH(2, 4, 1, 8); }
+                else                              { Q8_RDNA4_LAUNCH(2, 1, 4, 8); }
                 break;
             default: Q8_RDNA4_LAUNCH(2, 1, 4, 8); break;
         }
@@ -6439,8 +6453,9 @@ static void mul_mat_vec_q8_0_rdna4_launch_nc(
             case 0:  Q8_RDNA4_LAUNCH_S0(4, 1, 4, 2); break;
             case 1:  Q8_RDNA4_LAUNCH(4, 1, 4, 3); break;
             case 2:
-                if (rows <= 512) { Q8_RDNA4_LAUNCH(1, 8, 2, 8); }
-                else             { Q8_RDNA4_LAUNCH(2, 8, 1, 8); }
+                if (rows < 256 && nb < 128) { Q8_RDNA4_LAUNCH(1, 8, 2, 8); }
+                else if (rows < 512)        { Q8_RDNA4_LAUNCH(1, 4, 1, 8); }
+                else                        { Q8_RDNA4_LAUNCH(2, 4, 1, 8); }
                 break;
             default: Q8_RDNA4_LAUNCH(2, 8, 1, 8); break;
         }
