@@ -11063,7 +11063,7 @@ bool ggml_backend_cuda_hc_boundary_supported(ggml_backend_t backend, int64_t n_e
     }
 #if defined(GGML_USE_HIP)
     const int cc = ggml_cuda_info().devices[dev].cc;
-    return GGML_CUDA_CC_IS_RDNA3_5(cc);
+    return GGML_CUDA_CC_IS_RDNA3_5(cc) || GGML_CUDA_CC_IS_RDNA4(cc);
 #else
     return false;
 #endif
