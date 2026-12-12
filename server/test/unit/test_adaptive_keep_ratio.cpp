@@ -130,3 +130,30 @@ TEST_CASE(AdaptiveKeepRatioFixture, lru_eviction_bounds_map_size) {
     CHECK(mgr.size() <= kMaxSessions);
     CHECK(mgr.turn_count(pinned) >= 3);
 }
+
+TEST_CASE(AdaptiveKeepRatioFixture, readonly_lookups_do_not_prevent_eviction) {
+    HttpServerSessions mgr;
+
+    // Fill the cache to capacity.
+    for (std::size_t i = 0; i < kMaxSessions; ++i) {
+        mgr.update("fill-" + std::to_string(i), 0.80f);
+    }
+    CHECK(mgr.size() == kMaxSessions);
+
+    // The oldest entry ("fill-0") is LRU.  Read it many times — this should
+    // NOT promote it, so a subsequent wave of inserts must evict it.
+    for (int r = 0; r < 50; ++r) {
+        (void) mgr.get_keep_ratio("fill-0");
+        (void) mgr.get_ema("fill-0");
+        (void) mgr.turn_count("fill-0");
+    }
+
+    // Insert enough new sessions to force eviction of fill-0.
+    for (std::size_t i = 0; i < 10; ++i) {
+        mgr.update("new-" + std::to_string(i), 0.80f);
+    }
+
+    // fill-0 was the LRU entry and should have been evicted despite the reads.
+    CHECK(mgr.turn_count("fill-0") == 0);
+    CHECK(mgr.size() <= kMaxSessions);
+}
