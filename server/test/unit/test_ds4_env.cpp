@@ -21,9 +21,14 @@ TEST_CASE(Ds4EnvFixture, split_kv_aliases_values_and_kill_switch_precedence) {
         {"1", nullptr, nullptr, nullptr, false, true},       // either force name turns it on
         {nullptr, "1", nullptr, nullptr, false, true},
         {"0", "", nullptr, nullptr, false, false},           // "0" and "" do not force
+        {"false", "OFF", nullptr, nullptr, false, false},    // off words match platform_env.h
+        {"No", "FALSE", nullptr, nullptr, false, false},
+        {"true", nullptr, nullptr, nullptr, false, true},    // truthy words force on
         {"1", nullptr, "1", nullptr, true, false},           // either kill switch beats force and default
         {nullptr, "1", nullptr, "1", true, false},
         {nullptr, nullptr, "0", "", true, true},             // "0" and "" do not kill
+        {nullptr, nullptr, "false", "off", true, true},      // off words do not kill
+        {nullptr, nullptr, "NO", "False", true, true},
     };
     for (const Row & r : rows) {
         luce_test::ScopedEnvVar force("GGML_CUDA_MLA_SPLIT_KV", r.force);
