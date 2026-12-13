@@ -250,9 +250,9 @@ PinFriendlyRewrite PinFriendlyPrompt::diff_make_pin_friendly(
 }
 
 static std::string trim_leading_newlines(std::string s) {
-    while (!s.empty() && (s[0] == '\n' || s[0] == '\r')) {
-        s.erase(s.begin());
-    }
+    const size_t start = s.find_first_not_of("\r\n");
+    if (start == std::string::npos) return {};
+    if (start > 0) s.erase(0, start);
     return s;
 }
 
