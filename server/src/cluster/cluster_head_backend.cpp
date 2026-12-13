@@ -339,7 +339,7 @@ void ClusterHeadBackend::watchdog_loop() {
             reason = "communicator error: " + err;
         }
         request_fatal_exit(reason, dead.empty() ? kAbortCodeCollective : kAbortCodeControl,
-                           last_report_.request_id);
+                           watchdog_request_id_.load());
     }
 }
 
@@ -392,6 +392,7 @@ GenerateResult ClusterHeadBackend::run_request(const GenerateRequest & req, cons
     if (comm_) comm_->reset_stats();
     last_report_ = ClusterRequestReport{};
     last_report_.request_id = request_id;
+    watchdog_request_id_.store(request_id);
     last_report_.size = cfg_.size;
 
     // A failure from here on ends the cluster through request_fatal_exit, which
@@ -413,10 +414,8 @@ GenerateResult ClusterHeadBackend::run_request(const GenerateRequest & req, cons
     const GenerateRequest & local_req = ar_req ? *ar_req : req;
 
     const auto compute_t0 = std::chrono::steady_clock::now();
-    request_in_flight_.store(true);
     result = restore_slot >= 0 ? inner_->restore_and_generate_impl(restore_slot, local_req, io)
                                : inner_->generate_impl(local_req, io);
-    request_in_flight_.store(false);
     // Rank 0's own prefill+decode wall time, the counterpart of the workers'
     // compute_us. Comparing them across ranks is how an imbalanced expert
     // placement or a slow node shows up.
