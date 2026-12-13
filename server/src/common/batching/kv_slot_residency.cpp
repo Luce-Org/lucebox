@@ -276,6 +276,8 @@ bool KvSlotResidency::transfer_chunks(
         return true;
     }
     if (!fallback) return false;
+    // PinnedTransfer d2h/h2d return void: ggml aborts on a failed copy, so there
+    // is no per-chunk result to check and no silent-corruption path here.
     auto xfer = transfer_.scope(backend_);
     const size_t bpc = (size_t)blocks_per_chunk_;
     for (size_t c = 0; c < host_chunks.size(); ++c) {
