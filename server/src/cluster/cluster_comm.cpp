@@ -213,6 +213,7 @@ public:
         }
         if (wait_event_ != nullptr) (void)hipEventDestroy(wait_event_);
         for (hipEvent_t ev : marks_) if (ev != nullptr) (void)hipEventDestroy(ev);
+        for (hipEvent_t ev : mark_starts_) if (ev != nullptr) (void)hipEventDestroy(ev);
         if (internal_stream_ != nullptr) (void)hipStreamDestroy(internal_stream_);
         if (staging_dev_ != nullptr) (void)hipFree(staging_dev_);
         if (staging_host_ != nullptr) (void)hipHostFree(staging_host_);
@@ -231,6 +232,7 @@ public:
         }
         he = hipEventCreateWithFlags(&wait_event_, hipEventDisableTiming);
         for (hipEvent_t & ev : marks_) if (he == hipSuccess) he = hipEventCreateWithFlags(&ev, hipEventDisableTiming);
+        for (hipEvent_t & ev : mark_starts_) if (he == hipSuccess) he = hipEventCreateWithFlags(&ev, hipEventDisableTiming);
         if (he != hipSuccess) {
             set_err(err, hip_err("hipEventCreateWithFlags", he));
             return false;
@@ -390,14 +392,21 @@ public:
     }
 
     bool aside(DeviceStream after, int mark, const std::function<bool(DeviceStream)> & work) override {
+        if (mark < 0 || mark >= kAsideMarks) return false;
         (void)hipSetDevice(device_);
-        hipEvent_t ev = marks_[mark];
-        return hipEventRecord(ev, (hipStream_t)after) == hipSuccess &&
-               hipStreamWaitEvent(internal_stream_, ev, 0) == hipSuccess && work(internal_stream_) &&
-               hipEventRecord(ev, internal_stream_) == hipSuccess;
+        // Two events: the one recorded on `after` may still be pending when
+        // the end of the work is recorded.
+        hipEvent_t start = mark_starts_[mark];
+        return hipEventRecord(start, (hipStream_t)after) == hipSuccess &&
+               hipStreamWaitEvent(internal_stream_, start, 0) == hipSuccess && work(internal_stream_) &&
+               hipEventRecord(marks_[mark], internal_stream_) == hipSuccess;
     }
 
     bool wait_aside(int mark, uint32_t deadline_ms, std::string * err) override {
+        if (mark < 0 || mark >= kAsideMarks) {
+            set_err(err, "aside mark " + std::to_string(mark) + " out of range");
+            return false;
+        }
         return check_ready(err) &&
                wait_stream_impl(nullptr, deadline_ms, /*count_allreduce=*/false, err, marks_[mark]);
     }
@@ -595,7 +604,8 @@ private:
     ncclComm_t comm_ = nullptr;
     hipStream_t internal_stream_ = nullptr;
     hipEvent_t wait_event_ = nullptr;
-    hipEvent_t marks_[kAsideMarks] = {};
+    hipEvent_t marks_[kAsideMarks] = {};         // an aside's end
+    hipEvent_t mark_starts_[kAsideMarks] = {};   // what it runs behind
     void * staging_dev_ = nullptr;
     void * staging_host_ = nullptr;
 
