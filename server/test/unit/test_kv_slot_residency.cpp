@@ -1388,3 +1388,19 @@ TEST_CASE(KvSlotResidencyFixture, test_gpu_coalesced_paged_transfer_parity_and_p
     ggml_backend_free(be);
 }
 #endif
+
+// LUCE_KVFLASH_MAX_HOST_MB: a zero or unparsable value must not switch the host cap off.
+TEST_CASE(KvSlotResidencyFixture, test_host_cap_env_zero_or_garbage_falls_back_to_auto) {
+    using luce::common::kvflash_host_cap_bytes;
+    const size_t gib = 1ULL << 30;
+    bool bad = false;
+    TEST_ASSERT(kvflash_host_cap_bytes("2048", 100 * gib, &bad) == 2048ULL << 20 && !bad);
+    TEST_ASSERT(kvflash_host_cap_bytes(nullptr, 100 * gib, &bad) == 64 * gib && !bad);   // min(75 GiB, 64 GiB)
+    TEST_ASSERT(kvflash_host_cap_bytes("", 40 * gib, &bad) == 30 * gib && !bad);         // 3/4 of available
+    for (const char * v : {"0", "abc", "-5", "12x"}) {
+        bad = false;
+        TEST_ASSERT(kvflash_host_cap_bytes(v, 40 * gib, &bad) == 30 * gib);              // falls back to auto
+        TEST_ASSERT(bad);
+    }
+    TEST_ASSERT(kvflash_host_cap_bytes(nullptr, 0, &bad) == 0);                          // unknown memory: unlimited as before
+}

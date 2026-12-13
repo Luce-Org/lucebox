@@ -122,12 +122,15 @@ Qwen35BatchEngine::Qwen35BatchEngine(
         kcfg.tail_window_chunks = 4;
         // Hard host-RAM archive cap so high-concurrency cold KV archives
         // cannot OOM the box (especially alongside Mix Flash-Next experts).
-        if (const char * hm_env = std::getenv("LUCE_KVFLASH_MAX_HOST_MB"); hm_env && *hm_env) {
-            const long long mb = std::atoll(hm_env);
-            if (mb > 0) kcfg.max_host_bytes = static_cast<size_t>(mb) << 20;
-        } else if (const auto avail = available_kv_offload_memory(); avail && *avail > 0) {
-            constexpr size_t kDefaultMaxHostArchiveBytes = static_cast<size_t>(64ULL << 30);
-            kcfg.max_host_bytes = std::min<size_t>((*avail * 3) / 4, kDefaultMaxHostArchiveBytes);
+        {
+            bool bad_cap = false;
+            const auto avail = available_kv_offload_memory();
+            kcfg.max_host_bytes = kvflash_host_cap_bytes(
+                std::getenv("LUCE_KVFLASH_MAX_HOST_MB"), avail ? *avail : 0, &bad_cap);
+            if (bad_cap) {
+                std::fprintf(stderr,
+                    "[kvflash] LUCE_KVFLASH_MAX_HOST_MB must be a positive integer; using the automatic cap\n");
+            }
         }
         // Keep a dedicated live-slot eviction reserve so cached prefix snapshots
         // can never exhaust max_host_bytes and starve active concurrent slots.

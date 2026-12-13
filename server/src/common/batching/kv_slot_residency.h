@@ -7,9 +7,11 @@
 #include "common/pinned_transfer.h"
 #include "ggml-backend.h"
 
+#include <algorithm>
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
 #include <memory>
 #include <string>
 #include <vector>
@@ -22,6 +24,22 @@ namespace luce::common {
 // pinned preamble + sink + tail protection, host-RAM paged archive with
 // clean-chunk D2H skip & #1079 pinned-shared zero-copy preservation, and a
 // dense O(budget) active block-table builder requiring zero kernel changes.
+// Host-RAM cap for the KVFlash archive. A valid LUCE_KVFLASH_MAX_HOST_MB (a positive
+// integer) wins; unset, empty, zero or unparsable falls back to min(3/4 of the available
+// memory, 64 GiB), because 0 would otherwise mean "unlimited". *malformed is set for a
+// non-empty value that was rejected so the caller can warn. avail 0 = unknown = unlimited.
+inline size_t kvflash_host_cap_bytes(const char * env_mb, size_t avail, bool * malformed = nullptr) {
+    if (malformed) *malformed = false;
+    if (env_mb && *env_mb) {
+        char * end = nullptr;
+        const long long mb = std::strtoll(env_mb, &end, 10);
+        if (end && *end == '\0' && mb > 0) return static_cast<size_t>(mb) << 20;
+        if (malformed) *malformed = true;
+    }
+    if (avail == 0) return 0;
+    return std::min<size_t>((avail * 3) / 4, 64ULL << 30);
+}
+
 class KvSlotResidency {
 public:
     struct Config {
