@@ -1,5 +1,6 @@
 #include "gguf_inspect.h"
 #include "gguf.h"
+#include "platform_io.h"
 #include "sha256.h"
 
 #include <algorithm>
@@ -8,6 +9,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <fstream>
+#include <mutex>
 #include <string>
 #include <sys/stat.h>
 #include <vector>
@@ -45,58 +47,121 @@ bool derive_effective_target_layer_count(const std::string & arch,
     return true;
 }
 
-GgufModelInfo inspect_gguf_model_info(const char * path) {
+struct CachedGgufInspect {
+    std::string   path;
+    FileIdentity  identity{};
     GgufModelInfo info;
+    GgufMetadata  meta;
+};
 
-    gguf_init_params gip{};
-    gip.no_alloc = true;
-    gip.ctx = nullptr;
-    gguf_context * gctx = gguf_init_from_file(path, gip);
-    if (!gctx) return info;
+static const char * llama_ftype_name_fwd(int32_t ftype);
 
-    // Read architecture
-    int64_t arch_id = gguf_find_key(gctx, "general.architecture");
-    if (arch_id >= 0) {
-        const char * v = gguf_get_val_str(gctx, arch_id);
-        if (v) info.arch = v;
+static bool load_cached_gguf_inspect(const std::string & path,
+                                     GgufModelInfo & info_out,
+                                     GgufMetadata & meta_out) {
+    info_out = {};
+    meta_out = {};
+    meta_out.path = path;
+    if (path.empty()) return false;
+
+    FileIdentity id{};
+    const bool have_id = query_file_identity(path, id);
+    if (have_id) {
+        meta_out.size_bytes = static_cast<int64_t>(id.size);
     }
 
-    int64_t name_id = gguf_find_key(gctx, "general.name");
-    if (name_id >= 0) {
-        const char * v = gguf_get_val_str(gctx, name_id);
-        if (v) info.name = v;
-    }
-
-    int64_t tmpl_id = gguf_find_key(gctx, "tokenizer.chat_template");
-    if (tmpl_id >= 0) {
-        const char * v = gguf_get_val_str(gctx, tmpl_id);
-        if (v) info.chat_template = v;
-    }
-
-    // Read target layer count. Qwen3.5/3.6 GGUFs can include trailing
-    // embedded MTP blocks in block_count.
-    if (!info.arch.empty()) {
-        const std::string block_key = info.arch + ".block_count";
-        const int64_t block_id = gguf_find_key(gctx, block_key.c_str());
-        if (block_id >= 0) {
-            const uint32_t block_count = gguf_get_val_u32(gctx, block_id);
-
-            const std::string nextn_key = info.arch + ".nextn_predict_layers";
-            const int64_t nextn_id = gguf_find_key(gctx, nextn_key.c_str());
-            const uint32_t nextn = nextn_id >= 0
-                ? gguf_get_val_u32(gctx, nextn_id)
-                : 0;
-
-            uint32_t target_layers = 0;
-            std::string error;
-            if (derive_effective_target_layer_count(
-                    info.arch, block_count, nextn, target_layers, error)) {
-                info.n_layer = (int)target_layers;
+    static std::mutex cache_mu;
+    static std::vector<CachedGgufInspect> cache;
+    if (have_id) {
+        std::lock_guard<std::mutex> lk(cache_mu);
+        for (const auto & e : cache) {
+            if (e.path == path && e.identity == id) {
+                info_out = e.info;
+                meta_out = e.meta;
+                return e.meta.ok;
             }
         }
     }
 
+    gguf_init_params gip{};
+    gip.no_alloc = true;
+    gip.ctx = nullptr;
+    gguf_context * gctx = gguf_init_from_file(path.c_str(), gip);
+    if (!gctx) return false;
+
+    meta_out.ok = true;
+    auto get_str = [&](const char * key, std::string & out) {
+        int64_t kid = gguf_find_key(gctx, key);
+        if (kid < 0 || gguf_get_kv_type(gctx, kid) != GGUF_TYPE_STRING) return;
+        const char * v = gguf_get_val_str(gctx, kid);
+        if (v) out = v;
+    };
+    auto get_u32 = [&](const char * key, int32_t & out) {
+        int64_t kid = gguf_find_key(gctx, key);
+        if (kid < 0 || gguf_get_kv_type(gctx, kid) != GGUF_TYPE_UINT32) return;
+        out = int32_t(gguf_get_val_u32(gctx, kid));
+    };
+
+    get_str("general.architecture",         meta_out.general_architecture);
+    get_str("general.name",                 meta_out.general_name);
+    get_str("tokenizer.chat_template",      info_out.chat_template);
+    get_u32("general.file_type",            meta_out.file_type);
+    get_u32("general.quantization_version", meta_out.quantization_version);
+    info_out.arch = meta_out.general_architecture;
+    info_out.name = meta_out.general_name;
+    if (meta_out.file_type >= 0) {
+        if (const char * name = llama_ftype_name_fwd(meta_out.file_type)) {
+            meta_out.file_type_name = name;
+        }
+    }
+
+    if (!meta_out.general_architecture.empty()) {
+        const std::string & a = meta_out.general_architecture;
+        get_u32((a + ".block_count").c_str(),      meta_out.block_count);
+        get_u32((a + ".embedding_length").c_str(), meta_out.embedding_length);
+        get_u32((a + ".context_length").c_str(),   meta_out.context_length);
+        get_u32((a + ".vocab_size").c_str(),       meta_out.vocab_size);
+        if (meta_out.block_count >= 0) {
+            int32_t nextn = 0;
+            get_u32((a + ".nextn_predict_layers").c_str(), nextn);
+            uint32_t target_layers = 0;
+            std::string error;
+            if (derive_effective_target_layer_count(
+                    a, static_cast<uint32_t>(meta_out.block_count),
+                    static_cast<uint32_t>(std::max<int32_t>(0, nextn)),
+                    target_layers, error)) {
+                info_out.n_layer = static_cast<int>(target_layers);
+            }
+        }
+    }
+    if (meta_out.vocab_size < 0) {
+        int64_t toks_id = gguf_find_key(gctx, "tokenizer.ggml.tokens");
+        if (toks_id >= 0 && gguf_get_kv_type(gctx, toks_id) == GGUF_TYPE_ARRAY) {
+            meta_out.vocab_size = int32_t(gguf_get_arr_n(gctx, toks_id));
+        }
+    }
     gguf_free(gctx);
+
+    if (have_id) {
+        std::lock_guard<std::mutex> lk(cache_mu);
+        for (auto & e : cache) {
+            if (e.path == path) {
+                e = {path, id, info_out, meta_out};
+                return true;
+            }
+        }
+        if (cache.size() >= 16) cache.erase(cache.begin());
+        cache.push_back({path, id, info_out, meta_out});
+    }
+    return true;
+}
+
+GgufModelInfo inspect_gguf_model_info(const char * path) {
+    GgufModelInfo info;
+    GgufMetadata meta;
+    if (path && *path) {
+        (void) load_cached_gguf_inspect(path, info, meta);
+    }
     return info;
 }
 
@@ -236,65 +301,17 @@ void write_sidecar_sha(const std::string & path, const std::string & sha, int64_
 
 }  // namespace
 
+static const char * llama_ftype_name_fwd(int32_t ftype) {
+    return llama_ftype_name(ftype);
+}
+
 GgufMetadata read_gguf_metadata(const std::string & path,
                                 bool compute_sha256) {
+    GgufModelInfo info;
     GgufMetadata m;
-    m.path = path;
-
-    struct stat st{};
-    if (::stat(path.c_str(), &st) == 0) {
-        m.size_bytes = int64_t(st.st_size);
-    }
-
-    gguf_init_params gip{};
-    gip.no_alloc = true;
-    gip.ctx = nullptr;
-    gguf_context * gctx = gguf_init_from_file(path.c_str(), gip);
-    if (!gctx) {
-        // No GGUF header → bail. Still report path/size if we got them.
+    if (!load_cached_gguf_inspect(path, info, m)) {
         return m;
     }
-    m.ok = true;
-
-    auto get_str = [&](const char * key, std::string & out) {
-        int64_t id = gguf_find_key(gctx, key);
-        if (id < 0 || gguf_get_kv_type(gctx, id) != GGUF_TYPE_STRING) return;
-        const char * v = gguf_get_val_str(gctx, id);
-        if (v) out = v;
-    };
-    auto get_u32 = [&](const char * key, int32_t & out) {
-        int64_t id = gguf_find_key(gctx, key);
-        if (id < 0 || gguf_get_kv_type(gctx, id) != GGUF_TYPE_UINT32) return;
-        out = int32_t(gguf_get_val_u32(gctx, id));
-    };
-
-    get_str("general.architecture",         m.general_architecture);
-    get_str("general.name",                 m.general_name);
-    get_u32("general.file_type",            m.file_type);
-    get_u32("general.quantization_version", m.quantization_version);
-    if (m.file_type >= 0) {
-        const char * name = llama_ftype_name(m.file_type);
-        if (name) m.file_type_name = name;
-    }
-
-    if (!m.general_architecture.empty()) {
-        const std::string a = m.general_architecture;
-        get_u32((a + ".block_count").c_str(),      m.block_count);
-        get_u32((a + ".embedding_length").c_str(), m.embedding_length);
-        get_u32((a + ".context_length").c_str(),   m.context_length);
-        // vocab_size: prefer the explicit <arch>.vocab_size key. Fall back
-        // to the tokenizer token array length (the canonical source on
-        // models that don't write the redundant key).
-        get_u32((a + ".vocab_size").c_str(),       m.vocab_size);
-    }
-    if (m.vocab_size < 0) {
-        int64_t toks_id = gguf_find_key(gctx, "tokenizer.ggml.tokens");
-        if (toks_id >= 0 && gguf_get_kv_type(gctx, toks_id) == GGUF_TYPE_ARRAY) {
-            m.vocab_size = int32_t(gguf_get_arr_n(gctx, toks_id));
-        }
-    }
-
-    gguf_free(gctx);
 
     if (compute_sha256) {
         std::string cached;

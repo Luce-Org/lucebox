@@ -154,6 +154,6 @@ struct Qwen4ExpCache;
 int qwen4exp_select_chunk(ggml_backend_t backend, const Qwen4ExpWeights & w,
     Qwen4ExpCache & cache, int slots = 1, int resident_slots = 1, size_t * snapshot_budget = nullptr,
     Qwen4ExpChunkPlan * plan = nullptr, size_t snapshot_keep = 0, size_t reserved = 0,
-    int restore_point_spacing = 0);
+    int restore_point_spacing = 0, size_t * chosen_required_out = nullptr);
 
 }  // namespace luce::common

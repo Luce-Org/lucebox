@@ -28,6 +28,7 @@
 #include "luce.h"
 #include "common/paged_attention_config.h"
 #include "common/pinned_transfer.h"
+#include "common/platform_io.h"
 
 namespace luce::common {
 
@@ -178,6 +179,8 @@ struct CpuEmbedder {
     int64_t          n_vocab = 0;
     size_t           row_bytes = 0;             // bytes per row in the quant format
     std::vector<uint8_t> tok_embd_owned;        // optional owned tok_embd payload
+    FileIdentity     tok_embd_source_id{};      // file identity that populated tok_embd_owned
+    uint64_t         tok_embd_source_offset = 0;
 
     ~CpuEmbedder();
     // Dequantize N rows specified by `ids` into `out_f32` (shape [n_embd, n]).

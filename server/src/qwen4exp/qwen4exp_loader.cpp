@@ -17,6 +17,7 @@
 #include "common/gguf_mmap.h"
 #include "common/parallel_upload.h"
 #include "common/platform_io.h"
+#include "common/tensor_file_reader.h"
 
 #include "gguf.h"
 
@@ -29,6 +30,9 @@
 #include <cstring>
 #include <exception>
 #include <filesystem>
+#include <functional>
+#include <memory>
+#include <mutex>
 #include <stdexcept>
 #include <string>
 #include <thread>
@@ -261,62 +265,37 @@ void Qwen4ExpPleReader::close() {
     to_float_ = nullptr;
 }
 
-bool Qwen4ExpPleReader::open(const std::string & path, const char * tensor_name,
-                             int n_threads, std::string & out_error) {
-    ggml_context * meta_ctx = nullptr;
-    gguf_init_params params{};
-    params.no_alloc = true;
-    params.ctx = &meta_ctx;
-    gguf_context * gctx = gguf_init_from_file(path.c_str(), params);
-    if (!gctx) {
-        out_error = "qwen4exp: shard 2 gguf_init_from_file failed: " + path;
+bool Qwen4ExpPleReader::open_at(const std::string & path, size_t file_offset, int64_t head_dim,
+                                int64_t n_rows, ggml_type type, size_t file_size,
+                                int n_threads, std::string & out_error) {
+    close();
+    if (head_dim <= 0 || n_rows <= 0) {
+        out_error = "qwen4exp: invalid shard-2 PLE tensor shape";
         return false;
     }
-    const int64_t tid = gguf_find_tensor(gctx, tensor_name);
-    if (tid < 0) {
-        out_error = std::string("qwen4exp: shard 2 missing tensor ") + tensor_name;
-        gguf_free(gctx);
-        if (meta_ctx) ggml_free(meta_ctx);
-        return false;
-    }
-    type_ = gguf_get_tensor_type(gctx, tid);
-    const size_t data_offset = gguf_get_data_offset(gctx);
-    base_ = data_offset + gguf_get_tensor_offset(gctx, tid);
-
-    const ggml_tensor * t = ggml_get_tensor(meta_ctx, tensor_name);
-    if (!t) {
-        out_error = "qwen4exp: shard 2 tensor descriptor missing";
-        gguf_free(gctx);
-        if (meta_ctx) ggml_free(meta_ctx);
-        return false;
-    }
-    head_dim_ = t->ne[0];
-    n_rows_   = t->ne[1];
-
-    const ggml_type_traits * traits = ggml_get_type_traits(type_);
+    const ggml_type_traits * traits = ggml_get_type_traits(type);
     if (!traits || !traits->to_float) {
         out_error = std::string("qwen4exp: no F32 dequantizer for shard-2 type ") +
-                    ggml_type_name(type_);
-        gguf_free(gctx);
-        if (meta_ctx) ggml_free(meta_ctx);
+                    ggml_type_name(type);
         return false;
     }
-    to_float_ = traits->to_float;
-    row_size_ = ggml_row_size(type_, head_dim_);
-
-    const size_t expected = static_cast<size_t>(n_rows_) * row_size_;
-    const size_t file_size = gguf_get_tensor_size(gctx, tid);
+    const size_t row_size = ggml_row_size(type, head_dim);
+    const size_t expected = static_cast<size_t>(n_rows) * row_size;
     if (expected != file_size) {
         char message[256];
         std::snprintf(message, sizeof(message),
             "qwen4exp: shard-2 row math mismatch: %lld rows * %zu B = %zu, tensor says %zu",
-            static_cast<long long>(n_rows_), row_size_, expected, file_size);
+            static_cast<long long>(n_rows), row_size, expected, file_size);
         out_error = message;
-        gguf_free(gctx);
-        if (meta_ctx) ggml_free(meta_ctx);
         return false;
     }
 
+    type_      = type;
+    base_      = file_offset;
+    head_dim_  = head_dim;
+    n_rows_    = n_rows;
+    to_float_  = traits->to_float;
+    row_size_  = row_size;
     n_threads_ = std::max(1, n_threads);
 
 #if defined(_WIN32)
@@ -324,8 +303,6 @@ bool Qwen4ExpPleReader::open(const std::string & path, const char * tensor_name,
     if (fd_ < 0) {
         out_error = "qwen4exp: open shard 2 failed on Windows";
         to_float_ = nullptr;
-        gguf_free(gctx);
-        if (meta_ctx) ggml_free(meta_ctx);
         return false;
     }
     // _lseeki64 + _read cannot be interleaved across threads on one descriptor.
@@ -335,8 +312,6 @@ bool Qwen4ExpPleReader::open(const std::string & path, const char * tensor_name,
     if (fd_ < 0) {
         out_error = "qwen4exp: open shard 2 failed: " + std::string(std::strerror(errno));
         to_float_ = nullptr;
-        gguf_free(gctx);
-        if (meta_ctx) ggml_free(meta_ctx);
         return false;
     }
     const char * mmap_env = std::getenv("LUCE_Q4_PLE_MMAP");
@@ -366,10 +341,44 @@ bool Qwen4ExpPleReader::open(const std::string & path, const char * tensor_name,
         }
     }
 #endif
+    return true;
+}
 
+bool Qwen4ExpPleReader::open(const std::string & path, const char * tensor_name,
+                             int n_threads, std::string & out_error) {
+    ggml_context * meta_ctx = nullptr;
+    gguf_init_params params{};
+    params.no_alloc = true;
+    params.ctx = &meta_ctx;
+    gguf_context * gctx = gguf_init_from_file(path.c_str(), params);
+    if (!gctx) {
+        out_error = "qwen4exp: shard 2 gguf_init_from_file failed: " + path;
+        return false;
+    }
+    const int64_t tid = gguf_find_tensor(gctx, tensor_name);
+    if (tid < 0) {
+        out_error = std::string("qwen4exp: shard 2 missing tensor ") + tensor_name;
+        gguf_free(gctx);
+        if (meta_ctx) ggml_free(meta_ctx);
+        return false;
+    }
+    const ggml_type type = gguf_get_tensor_type(gctx, tid);
+    const size_t data_offset = gguf_get_data_offset(gctx);
+    const size_t file_offset = data_offset + gguf_get_tensor_offset(gctx, tid);
+    const ggml_tensor * t = ggml_get_tensor(meta_ctx, tensor_name);
+    if (!t) {
+        out_error = "qwen4exp: shard 2 tensor descriptor missing";
+        gguf_free(gctx);
+        if (meta_ctx) ggml_free(meta_ctx);
+        return false;
+    }
+    const int64_t head_dim = t->ne[0];
+    const int64_t n_rows   = t->ne[1];
+    const size_t file_size = gguf_get_tensor_size(gctx, tid);
     gguf_free(gctx);
     if (meta_ctx) ggml_free(meta_ctx);
-    return true;
+
+    return open_at(path, file_offset, head_dim, n_rows, type, file_size, n_threads, out_error);
 }
 
 bool Qwen4ExpPleReader::gather(const int32_t * rows, int64_t n, float * dst) const {
@@ -548,7 +557,16 @@ void Qwen4ExpDerived::free() {
     blocks_.clear();
 }
 
-void free_qwen4exp_derived(Qwen4ExpWeights & w) {
+size_t Qwen4ExpDerived::total_bytes() const {
+    size_t total = 0;
+    for (const auto & [ctx, buf] : blocks_) {
+        (void) ctx;
+        if (buf) total += ggml_backend_buffer_get_size(buf);
+    }
+    return total;
+}
+
+void free_qwen4exp_derived(Qwen4ExpWeights & w, bool keep_experts) {
     auto clear_layer = [](Qwen4ExpLayer & L) {
         L.ssm_gate_ba = L.ssm_alpha_beta = nullptr;
         if (L.hc_attn_down_inject) L.hc_attn_down = L.hc_attn_inject = nullptr;
@@ -561,9 +579,15 @@ void free_qwen4exp_derived(Qwen4ExpWeights & w) {
     w.qsa_ones = nullptr;
     w.ahead_router.clear();
     w.ahead_ids.clear();
-    w.output_tail = nullptr;
     w.split_hot_lut = nullptr;
     w.derived.free();
+    if (!keep_experts) {
+        w.static_ahead_router.clear();
+        w.static_ahead_ids.clear();
+        w.static_ahead_derived.free();
+        w.output_tail = nullptr;
+        w.expert_derived.free();
+    }
 }
 
 // Zero-copy 2D sub-tensor aliases over merged weights (`hc_*_down_inject`, `attn_qkv_gate`, `ssm_beta_alpha`)
@@ -632,36 +656,6 @@ static bool build_qwen4exp_split_aliases(Qwen4ExpWeights & w, std::string & erro
     return true;
 }
 
-// [dt_bias | A] per linear layer, so decode and verify steps hand the raw alpha/beta projections to the recurrence
-// (ggml_gated_delta_net_set_raw_gates) instead of running the add, softplus, mul and sigmoid kernels. Without it the
-// graph keeps those ops.
-static void build_qwen4exp_gate_ba(Qwen4ExpWeights & w, ggml_backend_t backend) {
-    std::vector<Qwen4ExpLayer *> linear;
-    for (Qwen4ExpLayer & L : w.layers) {
-        if (L.is_full_attention || !L.ssm_dt_bias || !L.ssm_a) continue;
-        const int64_t H = ggml_nelements(L.ssm_dt_bias);
-        if (L.ssm_dt_bias->type != GGML_TYPE_F32 || L.ssm_a->type != GGML_TYPE_F32 || ggml_nelements(L.ssm_a) != H ||
-            !ggml_is_contiguous(L.ssm_dt_bias) || !ggml_is_contiguous(L.ssm_a)) return;
-        linear.push_back(&L);
-    }
-    if (linear.empty()) return;
-    ggml_context * ctx = w.derived.open(linear.size());
-    for (Qwen4ExpLayer * L : linear) {
-        L->ssm_gate_ba = ctx ? ggml_new_tensor_1d(ctx, GGML_TYPE_F32, 2 * ggml_nelements(L->ssm_dt_bias)) : nullptr;
-    }
-    if (!w.derived.commit(backend)) {
-        for (Qwen4ExpLayer * L : linear) L->ssm_gate_ba = nullptr;
-        return;
-    }
-    std::vector<float> ba;
-    for (Qwen4ExpLayer * L : linear) {
-        const size_t H = (size_t) ggml_nelements(L->ssm_dt_bias);
-        ba.resize(2 * H);
-        ggml_backend_tensor_get(L->ssm_dt_bias, ba.data(), 0, H * sizeof(float));
-        ggml_backend_tensor_get(L->ssm_a, ba.data() + H, 0, H * sizeof(float));
-        ggml_backend_tensor_set(L->ssm_gate_ba, ba.data(), 0, 2 * H * sizeof(float));
-    }
-}
 
 // One [n_embd, 2*H_v] view over ssm_alpha and ssm_beta per linear layer, when the weight buffer holds them back to back
 // (GGUF table order, alpha first): decode and verify steps project both with one matmul. Each MMVF row has its own
@@ -692,18 +686,6 @@ static void build_qwen4exp_alpha_beta(Qwen4ExpWeights & w) {
     // HIP only: CUDA routes the two 48-row products and the stacked 96-row one to different kernels at 4+ columns.
     (void) w;
 #endif
-}
-
-// QSA scores weigh every indexer head by 1.0: one ones tensor serves every layer and row count up to 128, instead of
-// building the constant in each graph.
-static void build_qwen4exp_qsa_ones(Qwen4ExpWeights & w, ggml_backend_t backend) {
-    if (w.indexer_n_head <= 0) return;
-    ggml_context * ctx = w.derived.open(1);
-    ggml_tensor * t = ctx ? ggml_new_tensor_2d(ctx, GGML_TYPE_F32, w.indexer_n_head, 128) : nullptr;
-    if (!w.derived.commit(backend)) return;
-    const std::vector<float> ones((size_t) ggml_nelements(t), 1.0f);
-    ggml_backend_tensor_set(t, ones.data(), 0, ggml_nbytes(t));
-    w.qsa_ones = t;
 }
 
 bool qwen4exp_validate_ple_table(int64_t table_head_dim,
@@ -757,6 +739,222 @@ bool qwen4exp_validate_ple_table(int64_t table_head_dim,
     return true;
 }
 
+
+struct MtpOutputSource {
+    const uint8_t *      bytes       = nullptr;
+    const ReadOnlyFile * file        = nullptr;
+    uint64_t             file_offset = 0;
+    size_t               size        = 0;
+};
+
+static bool build_qwen4exp_mtp_subset(Qwen4ExpWeights & out, ggml_backend_t backend, int mtp_vocab,
+                                      const std::vector<int32_t> & vocab_ids,
+                                      const MtpOutputSource & output_src,
+                                      std::string & err_out) {
+    if ((!output_src.bytes && !output_src.file) || !out.output ||
+        out.output->ne[0] != out.n_embd || out.output->ne[1] < out.n_vocab) {
+        err_out = "MTP subset output source missing or mismatched";
+        return false;
+    }
+    const size_t rb = ggml_row_size(out.output->type, out.n_embd);
+    for (int32_t id : vocab_ids) {
+        if (id < 0 || id >= out.output->ne[1] || (size_t) (id + 1) * rb > output_src.size) {
+            err_out = "MTP subset token id out of output.weight range";
+            return false;
+        }
+    }
+    out.mtp_vocab_ids = vocab_ids;
+    const int64_t nv = (int64_t) out.mtp_vocab_ids.size();
+    ggml_init_params vp{ggml_tensor_overhead() * 2 + 1024, nullptr, true};
+    out.mtp_vocab_ctx = ggml_init(vp);
+    if (!out.mtp_vocab_ctx) {
+        err_out = "MTP subset metadata allocation failed";
+        return false;
+    }
+    out.mtp_output = ggml_new_tensor_2d(out.mtp_vocab_ctx, out.output->type, out.n_embd, nv);
+    // F32 preserves CpuEmbedder's results for all input quant types; CUDA
+    // GET_ROWS does not support every K/IQ quantization of token_embd.
+    out.mtp_embd = ggml_new_tensor_2d(out.mtp_vocab_ctx, GGML_TYPE_F32, out.n_embd, nv);
+    out.mtp_vocab_buf = ggml_backend_alloc_ctx_tensors(out.mtp_vocab_ctx, backend);
+    if (!out.mtp_vocab_buf) {
+        err_out = "MTP subset buffer allocation failed";
+        return false;
+    }
+    ggml_backend_buffer_set_usage(out.mtp_vocab_buf, GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
+
+    // Gathered on several threads into host arrays, then uploaded via upload_pieces().
+    std::vector<uint8_t> rows((size_t) nv * rb);
+    std::vector<float> embeddings((size_t) nv * (size_t) out.n_embd);
+    std::atomic<int64_t> next_batch{0};
+    std::atomic<bool> io_failed{false};
+    std::atomic<bool> embed_failed{false};
+    const int n = std::clamp((int) std::thread::hardware_concurrency(), 1, 16);
+    PinnedUploadPipeline::instance().run_workers(n, [&](int) {
+        for (int64_t begin; !io_failed.load(std::memory_order_relaxed) &&
+                            (begin = next_batch.fetch_add(256)) < nv;) {
+            const int count = (int) std::min<int64_t>(256, nv - begin);
+            if (output_src.bytes) {
+                for (int i = 0; i < count; ++i) {
+                    std::memcpy(rows.data() + (size_t) (begin + i) * rb,
+                                output_src.bytes + (size_t) out.mtp_vocab_ids[(size_t) (begin + i)] * rb, rb);
+                }
+            } else {
+                int i = 0;
+                while (i < count) {
+                    const int start_i = i;
+                    const int32_t start_id = out.mtp_vocab_ids[(size_t) (begin + i)];
+                    ++i;
+                    while (i < count &&
+                           out.mtp_vocab_ids[(size_t) (begin + i)] == out.mtp_vocab_ids[(size_t) (begin + i - 1)] + 1) {
+                        ++i;
+                    }
+                    const size_t run_rows = (size_t) (i - start_i);
+                    const uint64_t off = output_src.file_offset + (uint64_t) start_id * rb;
+                    if (!output_src.file->read_at(off, rows.data() + (size_t) (begin + start_i) * rb, run_rows * rb)) {
+                        io_failed.store(true, std::memory_order_relaxed);
+                        return;
+                    }
+                }
+            }
+            if (!out.embedder.embed(out.mtp_vocab_ids.data() + begin, count,
+                                    embeddings.data() + (size_t) begin * (size_t) out.n_embd)) {
+                embed_failed.store(true, std::memory_order_relaxed);
+            }
+        }
+    });
+    if (io_failed.load()) {
+        err_out = "failed to read output.weight MTP rows";
+        return false;
+    }
+    if (embed_failed.load()) {
+        err_out = "MTP subset embedding gather failed";
+        return false;
+    }
+    std::vector<UploadPiece> mtp_pieces;
+    append_upload_pieces(mtp_pieces, out.mtp_output, rows.data(), rows.size());
+    append_upload_pieces(mtp_pieces, out.mtp_embd,
+                         reinterpret_cast<const uint8_t *>(embeddings.data()),
+                         (size_t) nv * (size_t) out.n_embd * sizeof(float));
+    bool mtp_upload_ok = true;
+    upload_pieces(mtp_pieces, 0, &mtp_upload_ok);
+    if (!mtp_upload_ok) {
+        err_out = "MTP subset weight upload failed";
+        return false;
+    }
+    std::fprintf(stderr, "[qwen4exp-mtp] subset budget=%d rows=%lld head_bytes=%zu embedding_bytes=%zu\n",
+                 mtp_vocab, (long long) nv, ggml_nbytes(out.mtp_output), ggml_nbytes(out.mtp_embd));
+    return true;
+}
+
+static bool build_qwen4exp_target_derived(
+        Qwen4ExpWeights & out, ggml_backend_t backend,
+        const std::function<bool(const ggml_tensor *, void *, size_t)> & read_host_bytes,
+        std::string & error) {
+    if (!build_qwen4exp_split_aliases(out, error)) return false;
+
+    std::vector<UploadPiece> pieces;
+    std::vector<float> host_ba;
+    std::vector<Qwen4ExpLayer *> gate_linear;
+    for (Qwen4ExpLayer & L : out.layers) {
+        if (L.is_full_attention || !L.ssm_dt_bias || !L.ssm_a) continue;
+        const int64_t H = ggml_nelements(L.ssm_dt_bias);
+        if (L.ssm_dt_bias->type != GGML_TYPE_F32 || L.ssm_a->type != GGML_TYPE_F32 ||
+            ggml_nelements(L.ssm_a) != H ||
+            !ggml_is_contiguous(L.ssm_dt_bias) || !ggml_is_contiguous(L.ssm_a)) {
+            gate_linear.clear();
+            break;
+        }
+        gate_linear.push_back(&L);
+    }
+    if (!gate_linear.empty()) {
+        ggml_context * ctx = out.derived.open(gate_linear.size());
+        size_t total_floats = 0;
+        for (Qwen4ExpLayer * L : gate_linear) {
+            L->ssm_gate_ba = ctx ? ggml_new_tensor_1d(ctx, GGML_TYPE_F32, 2 * ggml_nelements(L->ssm_dt_bias)) : nullptr;
+            if (L->ssm_gate_ba) total_floats += 2 * (size_t) ggml_nelements(L->ssm_dt_bias);
+        }
+        if (!out.derived.commit(backend)) {
+            for (Qwen4ExpLayer * L : gate_linear) L->ssm_gate_ba = nullptr;
+            gate_linear.clear();
+        } else {
+            host_ba.resize(total_floats);
+            pieces.reserve(gate_linear.size() + 2);
+            size_t pos = 0;
+            auto read_f32 = [&](ggml_tensor * t, float * dst, size_t count) {
+                const size_t bytes = count * sizeof(float);
+                if (!read_host_bytes || !read_host_bytes(t, dst, bytes)) {
+                    ggml_backend_tensor_get(t, dst, 0, bytes);
+                }
+            };
+            for (Qwen4ExpLayer * L : gate_linear) {
+                const size_t H = (size_t) ggml_nelements(L->ssm_dt_bias);
+                read_f32(L->ssm_dt_bias, host_ba.data() + pos, H);
+                read_f32(L->ssm_a, host_ba.data() + pos + H, H);
+                pieces.push_back(UploadPiece{
+                    L->ssm_gate_ba,
+                    reinterpret_cast<const uint8_t *>(host_ba.data() + pos),
+                    0,
+                    2 * H * sizeof(float),
+                });
+                pos += 2 * H;
+            }
+        }
+    }
+
+    build_qwen4exp_alpha_beta(out);
+
+    std::vector<float> qsa_ones_host;
+    if (out.indexer_n_head > 0) {
+        ggml_context * ctx = out.derived.open(1);
+        out.qsa_ones = ctx ? ggml_new_tensor_2d(ctx, GGML_TYPE_F32, out.indexer_n_head, 128) : nullptr;
+        if (!out.derived.commit(backend)) {
+            out.qsa_ones = nullptr;
+        } else {
+            qsa_ones_host.assign((size_t) ggml_nelements(out.qsa_ones), 1.0f);
+            pieces.push_back(UploadPiece{
+                out.qsa_ones,
+                reinterpret_cast<const uint8_t *>(qsa_ones_host.data()),
+                0,
+                ggml_nbytes(out.qsa_ones),
+            });
+        }
+    }
+
+    std::vector<int32_t> split_lut_host;
+    if (out.replica_split) {
+        const int split_exp = std::clamp((out.n_expert * out.replica_split_pct + 50) / 100, 1, out.n_expert - 1);
+        ggml_context * lctx = out.derived.open(1);
+        out.split_hot_lut = lctx ? ggml_new_tensor_1d(lctx, GGML_TYPE_I32, out.n_expert) : nullptr;
+        if (!out.split_hot_lut || !out.derived.commit(backend)) {
+            error = "failed to allocate replica split_hot_lut";
+            return false;
+        }
+        split_lut_host.assign((size_t) out.n_expert, -1);
+        for (int e = 0; e < split_exp; ++e) split_lut_host[(size_t) e] = e;
+        pieces.push_back(UploadPiece{
+            out.split_hot_lut,
+            reinterpret_cast<const uint8_t *>(split_lut_host.data()),
+            0,
+            split_lut_host.size() * sizeof(int32_t),
+        });
+    }
+
+    if (!pieces.empty()) {
+        bool ok = true;
+        upload_pieces(pieces, 0, &ok);
+        if (!ok) {
+            for (Qwen4ExpLayer * L : gate_linear) L->ssm_gate_ba = nullptr;
+            out.qsa_ones = nullptr;
+            if (out.replica_split) {
+                out.split_hot_lut = nullptr;
+                error = "failed to upload replica split_hot_lut";
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
 bool load_qwen4exp_gguf(const std::string & path, ggml_backend_t backend,
                         Qwen4ExpWeights & out, const std::string & mtp_override, int mtp_vocab,
                         const std::string & ple_override, int concurrency_hint, int ctx_hint,
@@ -772,80 +970,287 @@ bool load_qwen4exp_gguf(const std::string & path, ggml_backend_t backend,
     // pages, so the kernel sees them as idle and swaps them out; the GPU then faults them back in mid-prompt
     // (R9700 + Strix Halo: a 32K prompt took up to 58 s instead of 17 s, swapping 0.5 GB/s each way).
     const Qwen4ExpCudaScope profile(out.graph_fusions());
-    // Open every shard of the model; a single-file GGUF is a one-element list. An MTP sidecar
-    // (e.g. MTP/mtp-*-shared-Q8_0.gguf) joins as one more shard: its blk.<n_layer> tensors resolve by name like the
-    // trunk's, and it borrows the trunk's token_embd/output.
+
+    // Resolve the shard list (and optional MTP sidecar) upfront so fast
+    // reinstate validates both the resolved shard list and every shard's file
+    // identity before reusing retained expert stacks or metadata.
     const std::string mtp_path = mtp_override == "0" ? std::string() :
         mtp_override.empty() ? find_qwen4exp_mtp_sidecar(path) : mtp_override;
-    std::vector<std::string> shard_paths = discover_shard_paths(path);
-    const size_t trunk_shard_count = shard_paths.size();
+    std::vector<std::string> raw_shards = discover_shard_paths(path);
+    std::vector<std::string> shard_paths;
+    shard_paths.reserve(raw_shards.size() + 1);
+    for (size_t si = 0; si < raw_shards.size(); ++si) {
+        // When --ple supplies a standalone engram table, a split GGUF's table-only shard may be omitted on disk.
+        if (!ple_override.empty() && si > 0) {
+            std::error_code ec;
+            if (!std::filesystem::exists(raw_shards[si], ec)) {
+                std::fprintf(stderr, "[qwen4exp] skipping absent shard %s (--ple supplied)\n", raw_shards[si].c_str());
+                continue;
+            }
+        }
+        shard_paths.push_back(std::move(raw_shards[si]));
+    }
     if (!mtp_path.empty()) {
         std::fprintf(stderr, "[qwen4exp] MTP sidecar: %s\n", mtp_path.c_str());
         shard_paths.push_back(mtp_path);
     }
-    std::vector<ShardSource> shards;
-    for (size_t si = 0; si < shard_paths.size(); ++si) {
-        const std::string & shard_path = shard_paths[si];
-        // When --ple supplies a standalone engram table, a split GGUF's table-only shard may be omitted on disk.
-        if (!ple_override.empty() && si > 0 && si < trunk_shard_count) {
-            std::error_code ec;
-            if (!std::filesystem::exists(shard_path, ec)) {
-                std::fprintf(stderr, "[qwen4exp] skipping absent shard %s (--ple supplied)\n", shard_path.c_str());
-                continue;
-            }
-        }
-        ShardSource shard;
-        shard.path = shard_path;
-        gguf_init_params params{};
-        params.no_alloc = true;
-        params.ctx = &shard.meta;
-        shard.gctx = gguf_init_from_file(shard_path.c_str(), params);
-        if (!shard.gctx) {
-            set_last_error("qwen4exp: gguf_init_from_file failed: " + shard_path);
-            for (ShardSource & opened : shards) {
-                gguf_free(opened.gctx);
-                if (opened.meta) ggml_free(opened.meta);
-            }
+
+    const int target_dev_id = ggml_backend_cuda_get_device_id(backend);
+    const bool layout_matches =
+        expert_layout == Qwen4ExpExpertLayout::Auto ||
+        (expert_layout == Qwen4ExpExpertLayout::ReplicaSplit && out.replica_split) ||
+        (expert_layout == Qwen4ExpExpertLayout::ExpertOffload && !out.replica_split);
+
+    // Fast reinstate path: target-only release (`keep_experts=true`) kept the
+    // expert stacks, ggml tensor descriptors, PLE reader, CPU token_embd copy,
+    // and target span layout. Skip re-parsing all GGUF shards and BPE tables
+    // when every shard's file identity matches (via ReadOnlyFile without mmap
+    // unless LUCE_NO_PREAD=1), then reuse build_qwen4exp_mtp_subset() and
+    // build_qwen4exp_target_derived().
+    if (out.kept_expert_buf != nullptr && out.kept_target_plan.valid &&
+        layout_matches &&
+        out.ctx != nullptr && !out.embedder.tok_embd_owned.empty() &&
+        out.kept_target_plan.model_path == path &&
+        out.kept_target_plan.mtp_override == mtp_override &&
+        out.kept_target_plan.ple_override == ple_override &&
+        out.kept_target_plan.mtp_vocab == mtp_vocab &&
+        out.kept_target_plan.target_device == target_dev_id &&
+        out.kept_target_plan.shard_paths == shard_paths &&
+        out.kept_target_plan.shard_identities.size() == shard_paths.size()) {
+        const Qwen4ExpKeptTargetPlan & plan = out.kept_target_plan;
+        auto fail_fast = [&](const std::string & message) {
+            set_last_error("qwen4exp: " + message);
+            free_qwen4exp_weights(out, /*keep_experts=*/false);
             return false;
+        };
+
+        const bool use_mmap_fallback = pread_disabled();
+
+        std::vector<ReadOnlyFile> files;
+        std::vector<GgufMmap> mmaps;
+        std::vector<uint64_t> shard_sizes(plan.shard_paths.size(), 0);
+        bool identities_match = true;
+        if (use_mmap_fallback) {
+            mmaps.resize(plan.shard_paths.size());
+            for (size_t s = 0; s < plan.shard_paths.size(); ++s) {
+                std::string mmap_error;
+                if (!mmaps[s].open(plan.shard_paths[s], mmap_error)) return fail_fast(mmap_error);
+                if (mmaps[s].identity() != plan.shard_identities[s]) {
+                    identities_match = false;
+                    break;
+                }
+                shard_sizes[s] = mmaps[s].size();
+            }
+        } else {
+            files.resize(plan.shard_paths.size());
+            for (size_t s = 0; s < plan.shard_paths.size(); ++s) {
+                std::string open_err;
+                if (!files[s].open(plan.shard_paths[s], /*direct=*/false, &open_err)) {
+                    return fail_fast(open_err);
+                }
+                if (files[s].identity() != plan.shard_identities[s]) {
+                    identities_match = false;
+                    break;
+                }
+                shard_sizes[s] = files[s].size();
+            }
         }
-        shards.push_back(std::move(shard));
+
+        if (identities_match) {
+            out.expert_buf = out.kept_expert_buf;
+            out.expert_host_buf = out.kept_expert_host_buf;
+            out.kept_expert_buf = nullptr;
+            out.kept_expert_host_buf = nullptr;
+
+            out.buf = alloc_backend_buffer_with_kfd_retry(backend, plan.allocation_size, target_dev_id);
+            if (!out.buf) return fail_fast("weight buffer allocation failed");
+            ggml_backend_buffer_set_usage(out.buf, GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
+            char * base = static_cast<char *>(ggml_backend_buffer_get_base(out.buf));
+            for (const Qwen4ExpKeptSpan & sp : plan.target_spans) {
+                if (ggml_backend_tensor_alloc(out.buf, sp.tensor, base + sp.buffer_offset) != GGML_STATUS_SUCCESS) {
+                    return fail_fast("weight tensor allocation failed");
+                }
+            }
+
+            const auto t_upload_begin = std::chrono::steady_clock::now();
+            std::vector<TensorFileSource> sources(plan.shard_paths.size());
+            for (size_t s = 0; s < plan.shard_paths.size(); ++s) {
+                sources[s].path = plan.shard_paths[s];
+                sources[s].mapping = use_mmap_fallback ? mmaps[s].data() : nullptr;
+                sources[s].mapping_size = use_mmap_fallback ? mmaps[s].size() : 0;
+                sources[s].expected_identity = plan.shard_identities[s];
+            }
+            std::vector<ShardedTensorSpan> spans;
+            spans.reserve(plan.target_spans.size());
+            uint64_t total_bytes = 0;
+            for (const Qwen4ExpKeptSpan & sp : plan.target_spans) {
+                if (sp.shard >= shard_sizes.size() ||
+                    sp.file_offset + sp.file_size < sp.file_offset ||
+                    sp.file_offset + sp.file_size > shard_sizes[sp.shard]) {
+                    return fail_fast("truncated tensor data for " + std::string(sp.tensor->name));
+                }
+                spans.push_back(ShardedTensorSpan{sp.shard, sp.tensor, 0, sp.file_offset, sp.file_size});
+                total_bytes += sp.file_size;
+            }
+
+            std::string load_err;
+            if (!load_sharded_tensor_spans(sources, spans, &load_err)) {
+                return fail_fast(load_err.empty() ? "weight upload failed" : load_err);
+            }
+            const auto t_upload_end = std::chrono::steady_clock::now();
+            {
+                const double s = std::chrono::duration<double>(t_upload_end - t_upload_begin).count();
+                std::fprintf(stderr, "[qwen4exp] uploaded %.2f GiB in %.2f s (%.2f GB/s); the expert stacks stayed on the expert device\n",
+                             total_bytes / 1073741824.0, s, s > 0 ? total_bytes / s / 1e9 : 0.0);
+            }
+
+            out.embedder.tok_embd_bytes = out.embedder.tok_embd_owned.data();
+
+            if (out.mtp_eh_proj && !plan.mtp_vocab_ids.empty()) {
+                if (plan.output_shard >= shard_sizes.size() ||
+                    plan.output_file_offset > shard_sizes[plan.output_shard] ||
+                    plan.output_file_size > shard_sizes[plan.output_shard] - plan.output_file_offset) {
+                    return fail_fast("MTP subset output source invalid");
+                }
+                MtpOutputSource output_src;
+                if (use_mmap_fallback) {
+                    output_src.bytes = static_cast<const uint8_t *>(mmaps[plan.output_shard].data()) +
+                                       plan.output_file_offset;
+                } else {
+                    output_src.file = &files[plan.output_shard];
+                    output_src.file_offset = plan.output_file_offset;
+                }
+                output_src.size = plan.output_file_size;
+                std::string mtp_err;
+                if (!build_qwen4exp_mtp_subset(out, backend, mtp_vocab, plan.mtp_vocab_ids,
+                                               output_src, mtp_err)) {
+                    return fail_fast(mtp_err);
+                }
+            }
+            const auto t_mtp_end = std::chrono::steady_clock::now();
+
+            {
+                struct GateSrc { size_t shard; uint64_t off; size_t size; };
+                std::unordered_map<const ggml_tensor *, GateSrc> gate_src;
+                gate_src.reserve(plan.gate_ba_sources.size() * 2);
+                for (const Qwen4ExpKeptGateBaSource & s : plan.gate_ba_sources) {
+                    if (s.layer_index >= out.layers.size()) continue;
+                    const Qwen4ExpLayer & L = out.layers[s.layer_index];
+                    if (L.ssm_dt_bias) gate_src[L.ssm_dt_bias] = {s.dt_shard, s.dt_offset, s.dt_size};
+                    if (L.ssm_a)       gate_src[L.ssm_a]       = {s.a_shard,  s.a_offset,  s.a_size};
+                }
+                auto read_host = [&](const ggml_tensor * t, void * dst, size_t bytes) -> bool {
+                    auto it = gate_src.find(t);
+                    if (it == gate_src.end()) return false;
+                    const GateSrc & gs = it->second;
+                    if (gs.shard >= shard_sizes.size() || gs.size < bytes ||
+                        gs.off > shard_sizes[gs.shard] || bytes > shard_sizes[gs.shard] - gs.off) {
+                        return false;
+                    }
+                    if (use_mmap_fallback) {
+                        std::memcpy(dst, static_cast<const uint8_t *>(mmaps[gs.shard].data()) + gs.off, bytes);
+                        return true;
+                    }
+                    return files[gs.shard].read_at(gs.off, dst, bytes);
+                };
+                std::string derived_err;
+                if (!build_qwen4exp_target_derived(out, backend, read_host, derived_err)) {
+                    return fail_fast(derived_err);
+                }
+            }
+
+            if (!out.ple_reader.available() && plan.has_ple) {
+                std::string reader_error;
+                const bool ple_ok = plan.ple_file_size > 0
+                    ? out.ple_reader.open_at(plan.ple_path, plan.ple_file_offset,
+                                             plan.ple_head_dim, plan.ple_n_rows, plan.ple_type,
+                                             plan.ple_file_size, 32, reader_error)
+                    : out.ple_reader.open(plan.ple_path, kPleTensor, 32, reader_error);
+                if (!ple_ok) {
+                    return fail_fast(reader_error);
+                }
+            }
+
+            const auto t_end = std::chrono::steady_clock::now();
+            auto secs = [](auto a, auto b) { return std::chrono::duration<double>(b - a).count(); };
+            std::fprintf(stderr, "[qwen4exp] load stages: metadata %.2f, upload %.2f, embeddings+mtp %.2f, "
+                         "derived+ple %.2f s\n", secs(t_load_begin, t_upload_begin), secs(t_upload_begin, t_upload_end),
+                         secs(t_upload_end, t_mtp_end), secs(t_mtp_end, t_end));
+            return true;
+        }
+        std::fprintf(stderr, "[qwen4exp] shard file identity changed on disk; falling back to full cold reload\n");
+    }
+
+    // If retained target-only state could not take the fast path, tear down
+    // retained contexts/MTP pointers; also verify shard file identities before
+    // allowing a cold reload to reuse kept_expert_buf (e.g. remote_layers_ > 0).
+    if (out.kept_target_plan.valid || out.ctx != nullptr) {
+        free_qwen4exp_weights(out, /*keep_experts=*/false);
+    } else if (out.kept_expert_buf != nullptr) {
+        bool experts_valid = out.kept_target_plan.shard_paths == shard_paths &&
+                             out.kept_target_plan.shard_identities.size() == shard_paths.size();
+        for (size_t s = 0; experts_valid && s < shard_paths.size(); ++s) {
+            FileIdentity cur_id;
+            if (!query_file_identity(shard_paths[s], cur_id) ||
+                cur_id != out.kept_target_plan.shard_identities[s]) {
+                experts_valid = false;
+            }
+        }
+        if (!experts_valid) {
+            free_qwen4exp_weights(out, /*keep_experts=*/false);
+        }
+    }
+
+    // Parse all shard GGUF headers in parallel with bounded concurrency
+    // (saves ~1.5 s on 5-shard cold starts).
+    std::vector<ShardSource> shards(shard_paths.size());
+    {
+        bool shards_committed = false;
+        struct ShardsGuard {
+            std::vector<ShardSource> & list;
+            bool & committed;
+            ~ShardsGuard() {
+                if (committed) return;
+                for (ShardSource & opened : list) {
+                    if (opened.gctx) gguf_free(opened.gctx);
+                    if (opened.meta) ggml_free(opened.meta);
+                }
+            }
+        } shards_guard{shards, shards_committed};
+
+        std::atomic<size_t> next_shard{0};
+        const int n_open = std::min<int>((int) shard_paths.size(), 8);
+        PinnedUploadPipeline::instance().run_workers(n_open, [&](int) {
+            for (size_t s; (s = next_shard.fetch_add(1, std::memory_order_relaxed)) < shard_paths.size();) {
+                shards[s].path = shard_paths[s];
+                gguf_init_params params{};
+                params.no_alloc = true;
+                params.ctx = &shards[s].meta;
+                shards[s].gctx = gguf_init_from_file(shard_paths[s].c_str(), params);
+            }
+        });
+
+        for (size_t s = 0; s < shards.size(); ++s) {
+            if (!shards[s].gctx) {
+                set_last_error("qwen4exp: gguf_init_from_file failed: " + shards[s].path);
+                return false;
+            }
+        }
+        shards_committed = true;
     }
     gguf_context * gctx = shards.front().gctx;
     ggml_context * meta_ctx = shards.front().meta;
 
     auto fail = [&](const std::string & message) {
         set_last_error("qwen4exp: " + message);
-        out.ple_reader.close();
-        if (out.buf) {
-            ggml_backend_buffer_free(out.buf);
-            out.buf = nullptr;
-        }
-        for (ggml_backend_buffer_t * b : {&out.expert_buf, &out.expert_host_buf, &out.kept_expert_buf,
-                                          &out.kept_expert_host_buf}) {
-            if (*b) ggml_backend_buffer_free(*b);
-            *b = nullptr;
-        }
-        out.embedder.tok_embd_owned.clear();
-        out.embedder.tok_embd_bytes = nullptr;
-        if (out.mtp_vocab_buf) ggml_backend_buffer_free(out.mtp_vocab_buf);
-        if (out.mtp_vocab_ctx) ggml_free(out.mtp_vocab_ctx);
-        out.mtp_vocab_buf = nullptr;
-        out.mtp_vocab_ctx = nullptr;
-        if (out.replica_ctx) {
-            ggml_free(out.replica_ctx);
-            out.replica_ctx = nullptr;
-        }
-        out.replica_split = false;
-        free_qwen4exp_derived(out);
-        reset_qwen4exp_mtp_fields(out);
+        const bool metas_owned_by_out = (out.ctx != nullptr);
+        free_qwen4exp_weights(out, /*keep_experts=*/false);
         for (ShardSource & shard : shards) {
-            gguf_free(shard.gctx);
-            if (shard.meta) {
-                ggml_free(shard.meta);
-                if (out.ctx == shard.meta) out.ctx = nullptr;
-            }
+            if (shard.gctx) gguf_free(shard.gctx);
+            if (!metas_owned_by_out && shard.meta) ggml_free(shard.meta);
+            shard.gctx = nullptr;
+            shard.meta = nullptr;
         }
-        out.extra_meta_ctxs.clear();
         return false;
     };
 
@@ -1399,35 +1804,8 @@ bool load_qwen4exp_gguf(const std::string & path, ggml_backend_t backend,
     std::vector<GgufMmap> mmaps(shards.size());
     for (size_t s = 0; s < shards.size(); ++s) {
         std::string mmap_error;
-        if (!mmaps[s].open(shards[s].path, mmap_error)) {
-            ggml_backend_buffer_free(out.buf);
-            out.buf = nullptr;
-            return fail(mmap_error);
-        }
+        if (!mmaps[s].open(shards[s].path, mmap_error)) return fail(mmap_error);
     }
-    const auto t_upload_begin = std::chrono::steady_clock::now();
-    std::vector<UploadPiece> pieces;
-    for (const TensorAllocation & allocation : allocations) {
-        const GgufMmap & mmap = mmaps[allocation.shard];
-        if (allocation.file_offset + allocation.file_size < allocation.file_offset ||
-            allocation.file_offset + allocation.file_size > mmap.size()) {
-            ggml_backend_buffer_free(out.buf);
-            out.buf = nullptr;
-            return fail("truncated tensor data for " + std::string(allocation.tensor->name));
-        }
-        if (experts_kept && allocation.on_expert) continue;
-        append_upload_pieces(pieces, allocation.tensor,
-            static_cast<const uint8_t *>(mmap.data()) + allocation.file_offset, allocation.file_size);
-    }
-    {
-        const auto t0 = std::chrono::steady_clock::now();
-        const size_t bytes = upload_pieces(pieces);
-        const double s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
-        std::fprintf(stderr, "[qwen4exp] uploaded %.2f GiB in %.2f s (%.2f GB/s, up to %d threads per device)%s\n",
-                     bytes / 1073741824.0, s, s > 0 ? bytes / s / 1e9 : 0.0, upload_threads(),
-                     experts_kept ? "; the expert stacks stayed on the expert device" : "");
-    }
-    const auto t_upload_end = std::chrono::steady_clock::now();
 
     size_t token_shard = 0;
     int64_t token_tid = -1;
@@ -1438,29 +1816,65 @@ bool load_qwen4exp_gguf(const std::string & path, ggml_backend_t backend,
             break;
         }
     }
-    if (token_tid < 0) {
-        ggml_backend_buffer_free(out.buf);
-        out.buf = nullptr;
-        return fail("token_embd.weight missing from tensor table");
-    }
-    const size_t token_relative_offset =
-        gguf_get_tensor_offset(shards[token_shard].gctx, token_tid);
+    if (token_tid < 0) return fail("token_embd.weight missing from tensor table");
+    const size_t token_relative_offset = gguf_get_tensor_offset(shards[token_shard].gctx, token_tid);
     const size_t token_size = gguf_get_tensor_size(shards[token_shard].gctx, token_tid);
-    const size_t data_offset = gguf_get_data_offset(shards[token_shard].gctx);
-    const uint8_t * token_bytes =
-        static_cast<const uint8_t *>(mmaps[token_shard].data());
-    if (!gguf_tensor_in_file(data_offset, token_relative_offset, token_size,
-                             mmaps[token_shard].size())) {
-        ggml_backend_buffer_free(out.buf);
-        out.buf = nullptr;
+    const size_t token_data_offset = gguf_get_data_offset(shards[token_shard].gctx);
+    if (!gguf_tensor_in_file(token_data_offset, token_relative_offset, token_size, mmaps[token_shard].size())) {
         return fail("truncated token_embd.weight");
     }
-    // A reinstate after a release of the target device kept the copy (system memory).
+
+    const auto t_upload_begin = std::chrono::steady_clock::now();
+    std::vector<TensorFileSource> sources(shards.size());
+    for (size_t s = 0; s < shards.size(); ++s) {
+        sources[s].path = shards[s].path;
+        sources[s].mapping = mmaps[s].data();
+        sources[s].mapping_size = mmaps[s].size();
+        sources[s].expected_identity = mmaps[s].identity();
+    }
+    std::vector<ShardedTensorSpan> spans;
+    spans.reserve(allocations.size() + 1);
+    uint64_t total_bytes = 0;
+    for (const TensorAllocation & allocation : allocations) {
+        const GgufMmap & mmap = mmaps[allocation.shard];
+        if (allocation.file_offset + allocation.file_size < allocation.file_offset ||
+            allocation.file_offset + allocation.file_size > mmap.size()) {
+            return fail("truncated tensor data for " + std::string(allocation.tensor->name));
+        }
+        if (experts_kept && allocation.on_expert) continue;
+        spans.push_back(ShardedTensorSpan{
+            allocation.shard,
+            allocation.tensor,
+            0,
+            allocation.file_offset,
+            allocation.file_size,
+        });
+        total_bytes += allocation.file_size;
+    }
+    // Load CPU token_embd.weight in the same shared sharded reader pass (reused
+    // on target-only reinstates when already populated).
     if (out.embedder.tok_embd_owned.size() != token_size) {
         out.embedder.tok_embd_owned.resize(token_size);
-        std::memcpy(out.embedder.tok_embd_owned.data(),
-            token_bytes + data_offset + token_relative_offset, token_size);
+        spans.push_back(ShardedTensorSpan{
+            token_shard, nullptr, 0,
+            token_data_offset + token_relative_offset, token_size,
+            out.embedder.tok_embd_owned.data(),
+        });
+        total_bytes += token_size;
     }
+    {
+        const auto t0 = std::chrono::steady_clock::now();
+        std::string load_err;
+        if (!load_sharded_tensor_spans(sources, spans, &load_err)) {
+            return fail(load_err.empty() ? "weight upload failed" : load_err);
+        }
+        const double s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+        std::fprintf(stderr, "[qwen4exp] uploaded %.2f GiB in %.2f s (%.2f GB/s)%s\n",
+                     total_bytes / 1073741824.0, s, s > 0 ? total_bytes / s / 1e9 : 0.0,
+                     experts_kept ? "; the expert stacks stayed on the expert device" : "");
+    }
+    const auto t_upload_end = std::chrono::steady_clock::now();
+
     out.embedder.tok_embd_bytes = out.embedder.tok_embd_owned.data();
     out.embedder.tok_embd_type = gguf_get_tensor_type(shards[token_shard].gctx, token_tid);
     out.embedder.n_embd = out.n_embd;
@@ -1494,96 +1908,92 @@ bool load_qwen4exp_gguf(const std::string & path, ggml_backend_t backend,
                 if (type == GGUF_TYPE_INT32) required.push_back(gguf_get_val_i32(gctx, key));
             }
         }
-        out.mtp_vocab_ids = qwen4exp_mtp_vocab_ids(out.n_vocab, mtp_vocab, required);
-        const int64_t nv = (int64_t) out.mtp_vocab_ids.size();
-        ggml_init_params vp{ggml_tensor_overhead() * 2 + 1024, nullptr, true};
-        out.mtp_vocab_ctx = ggml_init(vp);
-        if (!out.mtp_vocab_ctx) return fail("MTP subset metadata allocation failed");
-        out.mtp_output = ggml_new_tensor_2d(out.mtp_vocab_ctx, out.output->type, out.n_embd, nv);
-        // F32 preserves CpuEmbedder's results for all input quant types; CUDA
-        // GET_ROWS does not support every K/IQ quantization of token_embd.
-        out.mtp_embd = ggml_new_tensor_2d(out.mtp_vocab_ctx, GGML_TYPE_F32, out.n_embd, nv);
-        out.mtp_vocab_buf = ggml_backend_alloc_ctx_tensors(out.mtp_vocab_ctx, backend);
-        if (!out.mtp_vocab_buf) return fail("MTP subset buffer allocation failed");
-        ggml_backend_buffer_set_usage(out.mtp_vocab_buf, GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
-        const uint8_t * output_bytes = nullptr;
+        const std::vector<int32_t> vocab_ids = qwen4exp_mtp_vocab_ids(out.n_vocab, mtp_vocab, required);
+        MtpOutputSource output_src;
         for (const auto & a : allocations) if (a.tensor == out.output) {
-            output_bytes = static_cast<const uint8_t *>(mmaps[a.shard].data()) + a.file_offset;
+            output_src.bytes = static_cast<const uint8_t *>(mmaps[a.shard].data()) + a.file_offset;
+            output_src.size = a.file_size;
         }
-        if (!output_bytes) return fail("MTP subset output source missing");
-        // Gathered on several threads into host arrays, then uploaded in two copies: 256-row batches each
-        // uploaded on their own took 1-3 s of every load (500 small synchronized copies).
-        const size_t rb = ggml_row_size(out.output->type, out.n_embd);
-        std::vector<uint8_t> rows((size_t) nv * rb);
-        std::vector<float> embeddings((size_t) nv * out.n_embd);
-        std::atomic<int64_t> next_batch{0};
-        std::atomic<bool> embed_failed{false};
-        auto gather = [&]() {
-            for (int64_t begin; (begin = next_batch.fetch_add(256)) < nv;) {
-                const int count = (int) std::min<int64_t>(256, nv - begin);
-                for (int i = 0; i < count; ++i) std::memcpy(rows.data() + (size_t) (begin + i) * rb,
-                    output_bytes + (size_t) out.mtp_vocab_ids[begin + i] * rb, rb);
-                if (!out.embedder.embed(out.mtp_vocab_ids.data() + begin, count,
-                                        embeddings.data() + (size_t) begin * out.n_embd)) {
-                    embed_failed = true;
-                }
-            }
-        };
-        {
-            std::vector<std::thread> pool;
-            const int n = std::clamp((int) std::thread::hardware_concurrency(), 1, 16);
-            for (int t = 1; t < n; ++t) pool.emplace_back(gather);
-            gather();
-            for (std::thread & t : pool) t.join();
+        std::string mtp_err;
+        if (!build_qwen4exp_mtp_subset(out, backend, mtp_vocab, vocab_ids, output_src, mtp_err)) {
+            return fail(mtp_err);
         }
-        if (embed_failed) return fail("MTP subset embedding gather failed");
-        ggml_backend_tensor_set(out.mtp_output, rows.data(), 0, rows.size());
-        ggml_backend_tensor_set(out.mtp_embd, embeddings.data(), 0, embeddings.size() * sizeof(float));
-        std::fprintf(stderr, "[qwen4exp-mtp] subset budget=%d rows=%lld head_bytes=%zu embedding_bytes=%zu\n",
-                     mtp_vocab, (long long) nv, ggml_nbytes(out.mtp_output), ggml_nbytes(out.mtp_embd));
     }
 
     const auto t_mtp_end = std::chrono::steady_clock::now();
     {
-        std::string alias_error;
-        if (!build_qwen4exp_split_aliases(out, alias_error)) return fail(alias_error);
-    }
-    build_qwen4exp_gate_ba(out, backend);
-    build_qwen4exp_alpha_beta(out);
-    build_qwen4exp_qsa_ones(out, backend);
-    if (out.replica_split) {
-        const int split_exp = std::clamp((out.n_expert * out.replica_split_pct + 50) / 100, 1, out.n_expert - 1);
-        ggml_context * lctx = out.derived.open(1);
-        out.split_hot_lut = lctx ? ggml_new_tensor_1d(lctx, GGML_TYPE_I32, out.n_expert) : nullptr;
-        if (!out.split_hot_lut || !out.derived.commit(backend)) {
-            return fail("failed to allocate replica split_hot_lut");
+        std::unordered_map<const ggml_tensor *, std::pair<const uint8_t *, size_t>> mapped_src;
+        mapped_src.reserve(allocations.size());
+        for (const TensorAllocation & a : allocations) {
+            mapped_src[a.tensor] = {
+                static_cast<const uint8_t *>(mmaps[a.shard].data()) + a.file_offset,
+                a.file_size,
+            };
         }
-        std::vector<int32_t> lut((size_t) out.n_expert, -1);
-        for (int e = 0; e < split_exp; ++e) lut[(size_t) e] = e;
-        ggml_backend_tensor_set(out.split_hot_lut, lut.data(), 0, lut.size() * sizeof(int32_t));
+        auto read_host = [&](const ggml_tensor * t, void * dst, size_t bytes) -> bool {
+            auto it = mapped_src.find(t);
+            if (it == mapped_src.end() || !it->second.first || it->second.second < bytes) return false;
+            std::memcpy(dst, it->second.first, bytes);
+            return true;
+        };
+        std::string derived_err;
+        if (!build_qwen4exp_target_derived(out, backend, read_host, derived_err)) {
+            return fail(derived_err);
+        }
     }
 
     // The PLE lookup table is served lazily from --ple when supplied, else from
     // whichever shard holds it (ISTA-DASLab and Unsloth isolate it in shard 2;
     // bartowski-style splits keep it in shard 1; single-file models in `path`).
+    bool has_ple = false;
+    std::string ple_path;
+    uint64_t ple_file_offset = 0;
+    int64_t ple_head_dim = 0;
+    int64_t ple_n_rows = 0;
+    ggml_type ple_type = GGML_TYPE_COUNT;
+    size_t ple_file_size = 0;
     if (!out.ple_layer_ids.empty()) {
-        std::string ple_path = ple_override;
-        if (ple_path.empty()) {
-            for (const ShardSource & shard : shards) {
-                if (gguf_find_tensor(shard.gctx, kPleTensor) >= 0) {
-                    ple_path = shard.path;
+        std::string reader_error;
+        if (!ple_override.empty()) {
+            ple_path = ple_override;
+            // A 2,048-token prefill gathers ~49k random rows of the n-gram table from disk; with 4 readers the cold
+            // preads alone took ~0.8 s of TTFT. 32 keep the NVMe queue full (gather() reads a decode step serially).
+            if (!out.ple_reader.open(ple_path, kPleTensor, 32, reader_error)) {
+                return fail(reader_error);
+            }
+            has_ple = true;
+        } else {
+            size_t ple_shard = 0;
+            int64_t ple_tid = -1;
+            for (size_t s = 0; s < shards.size(); ++s) {
+                const int64_t tid = gguf_find_tensor(shards[s].gctx, kPleTensor);
+                if (tid >= 0) {
+                    ple_shard = s;
+                    ple_tid = tid;
                     break;
                 }
             }
-        }
-        if (ple_path.empty()) {
-            ple_path = shards.front().path;
-        }
-        std::string reader_error;
-        // A 2,048-token prefill gathers ~49k random rows of the n-gram table from disk; with 4 readers the cold
-        // preads alone took ~0.8 s of TTFT. 32 keep the NVMe queue full (gather() reads a decode step serially).
-        if (!out.ple_reader.open(ple_path, kPleTensor, 32, reader_error)) {
-            return fail(reader_error);
+            if (ple_tid < 0) {
+                return fail(std::string("missing tensor ") + kPleTensor);
+            }
+            const ggml_tensor * ple_t = ggml_get_tensor(shards[ple_shard].meta, kPleTensor);
+            if (!ple_t) {
+                return fail("shard PLE tensor descriptor missing");
+            }
+            ple_path        = shards[ple_shard].path;
+            ple_type        = gguf_get_tensor_type(shards[ple_shard].gctx, ple_tid);
+            ple_file_offset = gguf_get_data_offset(shards[ple_shard].gctx) +
+                              gguf_get_tensor_offset(shards[ple_shard].gctx, ple_tid);
+            ple_head_dim    = ple_t->ne[0];
+            ple_n_rows      = ple_t->ne[1];
+            ple_file_size   = gguf_get_tensor_size(shards[ple_shard].gctx, ple_tid);
+            has_ple         = true;
+            // A 2,048-token prefill gathers ~49k random rows of the n-gram table from disk; with 4 readers the cold
+            // preads alone took ~0.8 s of TTFT. 32 keep the NVMe queue full (gather() reads a decode step serially).
+            if (!out.ple_reader.open_at(ple_path, ple_file_offset, ple_head_dim, ple_n_rows,
+                                        ple_type, ple_file_size, 32, reader_error)) {
+                return fail(reader_error);
+            }
         }
         if (!qwen4exp_validate_ple_table(out.ple_reader.head_dim(), out.ple_reader.n_rows(),
                                          out.ple_head_dim, out.ple_head_offsets,
@@ -1624,6 +2034,55 @@ bool load_qwen4exp_gguf(const std::string & path, ggml_backend_t backend,
     set_last_error(summary);
     std::fprintf(stderr, "[qwen4exp] %s\n", summary);
     if (out.expert_buf) {
+        out.kept_target_plan = {};
+        out.kept_target_plan.valid = true;
+        out.kept_target_plan.model_path = path;
+        out.kept_target_plan.mtp_override = mtp_override;
+        out.kept_target_plan.ple_override = ple_override;
+        out.kept_target_plan.mtp_vocab = mtp_vocab;
+        out.kept_target_plan.target_device = target_dev_id;
+        out.kept_target_plan.shard_paths = shard_paths;
+        out.kept_target_plan.shard_identities.reserve(mmaps.size());
+        for (const GgufMmap & mm : mmaps) {
+            out.kept_target_plan.shard_identities.push_back(mm.identity());
+        }
+        out.kept_target_plan.allocation_size = allocation_size;
+        out.kept_target_plan.mtp_vocab_ids = out.mtp_vocab_ids;
+        out.kept_target_plan.has_ple = has_ple;
+        out.kept_target_plan.ple_path = ple_path;
+        out.kept_target_plan.ple_file_offset = ple_file_offset;
+        out.kept_target_plan.ple_head_dim = ple_head_dim;
+        out.kept_target_plan.ple_n_rows = ple_n_rows;
+        out.kept_target_plan.ple_type = ple_type;
+        out.kept_target_plan.ple_file_size = ple_file_size;
+        out.kept_target_plan.target_spans.reserve(allocations.size());
+        std::unordered_map<const ggml_tensor *, const TensorAllocation *> alloc_by_tensor;
+        alloc_by_tensor.reserve(allocations.size());
+        for (const TensorAllocation & a : allocations) {
+            alloc_by_tensor[a.tensor] = &a;
+            if (a.on_expert) continue;
+            out.kept_target_plan.target_spans.push_back(Qwen4ExpKeptSpan{
+                a.shard, a.tensor, a.file_offset, a.file_size, a.buffer_offset,
+            });
+            if (a.tensor == out.output) {
+                out.kept_target_plan.output_shard = a.shard;
+                out.kept_target_plan.output_file_offset = a.file_offset;
+                out.kept_target_plan.output_file_size = a.file_size;
+            }
+        }
+        for (size_t il = 0; il < out.layers.size(); ++il) {
+            const Qwen4ExpLayer & L = out.layers[il];
+            if (L.is_full_attention || !L.ssm_dt_bias || !L.ssm_a) continue;
+            auto it_dt = alloc_by_tensor.find(L.ssm_dt_bias);
+            auto it_a  = alloc_by_tensor.find(L.ssm_a);
+            if (it_dt != alloc_by_tensor.end() && it_a != alloc_by_tensor.end()) {
+                out.kept_target_plan.gate_ba_sources.push_back(Qwen4ExpKeptGateBaSource{
+                    il,
+                    it_dt->second->shard, it_dt->second->file_offset, it_dt->second->file_size,
+                    it_a->second->shard,  it_a->second->file_offset,  it_a->second->file_size,
+                });
+            }
+        }
         if (out.replica_split) {
             std::fprintf(stderr, "[qwen4exp] parallel dual-GPU split (%d/%d%%): %.2f GiB on GPU 0 (all weights), %.2f GiB expert replica on GPU 1\n",
                          out.replica_split_pct, 100 - out.replica_split_pct,
@@ -1638,7 +2097,43 @@ bool load_qwen4exp_gguf(const std::string & path, ggml_backend_t backend,
 
 void free_qwen4exp_weights(Qwen4ExpWeights & w, bool keep_experts) {
     w.hot.reset();   // first: its copier reads the expert stacks
+    if (keep_experts && w.expert_buf && !w.kept_expert_buf && w.kept_target_plan.valid) {
+        // Target-only release fast path: free every target GPU allocation while
+        // keeping the expert stacks, expert-device derived tensors, lightweight
+        // CPU tensor descriptors, PLE reader, and target span layout for fast reinstate.
+        if (w.buf) {
+            ggml_backend_buffer_free(w.buf);
+            w.buf = nullptr;
+        }
+        if (w.mtp_vocab_buf) ggml_backend_buffer_free(w.mtp_vocab_buf);
+        if (w.mtp_vocab_ctx) ggml_free(w.mtp_vocab_ctx);
+        w.mtp_vocab_buf = nullptr;
+        w.mtp_vocab_ctx = nullptr;
+        w.mtp_output = nullptr;
+        w.mtp_embd = nullptr;
+        w.kept_expert_buf = w.expert_buf;
+        w.kept_expert_host_buf = w.expert_host_buf;
+        w.expert_buf = nullptr;
+        w.expert_host_buf = nullptr;
+        free_qwen4exp_derived(w, /*keep_experts=*/true);
+        for (const Qwen4ExpKeptSpan & sp : w.kept_target_plan.target_spans) {
+            if (sp.tensor) {
+                sp.tensor->buffer = nullptr;
+                sp.tensor->data = nullptr;
+            }
+        }
+        w.embedder.tok_embd_bytes = w.embedder.tok_embd_owned.empty() ? nullptr : w.embedder.tok_embd_owned.data();
+        return;
+    }
+
     w.ple_reader.close();
+    if (keep_experts) {
+        w.kept_target_plan.valid = false;
+        w.kept_target_plan.target_spans.clear();
+        w.kept_target_plan.mtp_vocab_ids.clear();
+    } else {
+        w.kept_target_plan = {};
+    }
     if (w.buf) {
         ggml_backend_buffer_free(w.buf);
         w.buf = nullptr;
@@ -1659,7 +2154,7 @@ void free_qwen4exp_weights(Qwen4ExpWeights & w, bool keep_experts) {
             *b = nullptr;
         }
     }
-    free_qwen4exp_derived(w);
+    free_qwen4exp_derived(w, keep_experts);
     if (w.replica_ctx) {
         ggml_free(w.replica_ctx);
         w.replica_ctx = nullptr;

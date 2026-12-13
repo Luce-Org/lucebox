@@ -154,6 +154,17 @@ GGML_BACKEND_API size_t ggml_backend_cuda_get_paged_attn_wmma256_launch_count(vo
 // device buffer
 GGML_BACKEND_API ggml_backend_buffer_type_t ggml_backend_cuda_buffer_type(int device);
 
+// True when `buffer` is a plain single-device CUDA/HIP buffer whose tensors
+// live at flat `tensor->data` addresses on one device (excludes split, host,
+// meta, and non-CUDA buffers). Populates `device_out` and `is_managed_out`
+// when non-null.
+GGML_BACKEND_API bool ggml_backend_cuda_buffer_inspect(
+        ggml_backend_buffer_t buffer, int * device_out, bool * is_managed_out);
+
+// True when `buffer` is a row-split multi-GPU CUDA/HIP buffer whose tensors
+// require whole-tensor writes (`offset == 0 && size == ggml_nbytes(tensor)`).
+GGML_BACKEND_API bool ggml_backend_buffer_is_cuda_split(ggml_backend_buffer_t buffer);
+
 // Peer copy on the source device's side stream: the source's compute stream
 // keeps running while the copy is in flight; the destination waits for it.
 // Returns false when it does not apply (the caller copies the usual way).
