@@ -39,7 +39,7 @@ Usage
       --out-json profile.json --out-md profile.md
 """
 from __future__ import annotations
-import argparse, atexit, csv, datetime, json, os, re, shutil, statistics, struct, subprocess, sys, tempfile
+import argparse, atexit, csv, datetime, hashlib, json, os, re, shutil, statistics, struct, subprocess, sys, tempfile
 from pathlib import Path
 
 # --------------------------------------------------------------------------------------
@@ -353,16 +353,29 @@ REGRESS_STD_KEYS = {
 
 # Settings that change the measured numbers. A delta against a baseline recorded with
 # different values is not a valid regression signal (docs/specs/speed-profile.md, "Rule").
-COMPARABLE_CONFIG_KEYS = ("n_gen", "budget", "reps", "target", "draft", "gpu", "driver", "power")
+# prompt_tokens fingerprints what the engine is fed, so it covers both --prompts and
+# --tokenizer.
+COMPARABLE_CONFIG_KEYS = ("n_gen", "budget", "reps", "target", "draft", "prompt_tokens",
+                          "gpu", "driver", "power")
+MISSING = "missing"
+
+
+def prompt_tokens_fingerprint(prompt_ids: list[tuple[str, list[int]]]) -> str:
+    """Stable hash of every benchmark prompt's name and token ids, in run order."""
+    blob = json.dumps([[name, ids] for name, ids in prompt_ids], separators=(",", ":"))
+    return hashlib.sha256(blob.encode()).hexdigest()[:16]
 
 
 def config_mismatch(base_cfg: dict, now_cfg: dict) -> dict:
-    """{key: (baseline, now)} for comparable settings that differ. Model paths are compared
-    by file name, since the staging directory differs between runners."""
+    """{key: (baseline, now)} for comparable settings that differ. A setting that either run
+    did not record (an older baseline, or nvidia-smi failing) counts as a mismatch: the runs
+    cannot be shown to match, so the comparison fails closed. Model paths are compared by
+    file name, since the staging directory differs between runners."""
     out = {}
     for k in COMPARABLE_CONFIG_KEYS:
         b, n = base_cfg.get(k), now_cfg.get(k)
-        if b is None or n is None:
+        if b in (None, "") or n in (None, ""):
+            out[k] = (b if b not in (None, "") else MISSING, n if n not in (None, "") else MISSING)
             continue
         if k in ("target", "draft"):
             b, n = Path(str(b)).name, Path(str(n)).name
@@ -395,6 +408,25 @@ def regression_delta(base: dict, now: dict, thr: float) -> dict:
             "overlap_1sigma": overlap, "below_detection_threshold": below_detection,
         }
     return rows
+
+
+def compare_to_baseline(base_doc: dict, summary: dict, now_cfg: dict, thr: float) -> tuple[dict, dict]:
+    """Delta rows plus the regression record. The config check runs first: a delta against
+    a baseline with a different or unrecorded config is shown, but never called a regression."""
+    rows = regression_delta(base_doc["summary"], summary, thr)
+    mismatch = config_mismatch(base_doc.get("config", {}), now_cfg)
+    if mismatch:
+        for r in rows.values():
+            r["regressed"] = False
+    regressed = [k for k, r in rows.items() if r["regressed"]]
+    return rows, {
+        "threshold_pct": thr,
+        "comparable": not mismatch,
+        "regressed": bool(regressed),
+        "metrics": regressed,
+        "baseline_commit": base_doc.get("commit", "?"),
+        "config_mismatch": mismatch,
+    }
 
 
 # --------------------------------------------------------------------------------------
@@ -546,14 +578,18 @@ def render_md(doc: dict) -> str:
     if doc.get("baseline_delta"):
         reg = doc.get("regression", {})
         thr = reg.get("threshold_pct", 0.0)
-        verdict = "⚠️ REGRESSION" if reg.get("regressed") else "✅ within threshold"
+        if reg.get("config_mismatch"):
+            verdict = "⛔ not comparable"
+        else:
+            verdict = "⚠️ REGRESSION" if reg.get("regressed") else "✅ within threshold"
         L.append("## Delta vs baseline\n")
         L.append(f"- baseline commit: `{reg.get('baseline_commit','?')}`  "
                  f"threshold: `±{thr*100:.0f}%`  verdict: **{verdict}**\n")
         if reg.get("config_mismatch"):
             diffs = ", ".join(f"{k} {b} → {n}" for k, (b, n) in reg["config_mismatch"].items())
-            L.append(f"> ⚠️ Baseline was recorded with a different config ({diffs}). "
-                     "This delta is not a valid signal; re-seed the baseline.\n")
+            L.append(f"> ⚠️ Baseline config does not match this run ({diffs}). "
+                     "The delta below is not a valid signal and no regression is reported; "
+                     "re-seed the baseline.\n")
         L.append("| metric | baseline | now | Δ | Δ% | |")
         L.append("|---|---:|---:|---:|---:|:--|")
         for k, r in doc["baseline_delta"].items():
@@ -668,9 +704,11 @@ def main():
     tmp = Path(tempfile.mkdtemp(prefix="lucebox_profile_"))  # unique per run (no concurrent-run collisions)
     atexit.register(shutil.rmtree, tmp, ignore_errors=True)  # clean up on exit (success or crash) -> no /tmp growth
     runs = []
+    prompt_ids = []
     for p in prompts:
         pbin = tmp / f"{p['name']}.bin"
         plen = tokenize(p["text"], tok, pbin)
+        prompt_ids.append((p["name"], read_i32(pbin)))
 
         # clean timing passes (mean/stddev over reps)
         reps = []
@@ -793,7 +831,7 @@ def main():
     doc = {
         "created": datetime.datetime.now(datetime.timezone.utc).isoformat(),
         "commit": git_commit(),
-        "config": {**vars(cfg), **gpu_info()},
+        "config": {**vars(cfg), **gpu_info(), "prompt_tokens": prompt_tokens_fingerprint(prompt_ids)},
         "runs": runs,
         "summary": summary,
     }
@@ -825,17 +863,10 @@ def main():
     # baseline delta + regression verdict
     if cfg.baseline and Path(cfg.baseline).exists():
         base_doc = json.loads(Path(cfg.baseline).read_text())
-        rows = regression_delta(base_doc["summary"], summary, cfg.regress_pct)
+        rows, reg = compare_to_baseline(base_doc, summary, doc["config"], cfg.regress_pct)
         if rows:
             doc["baseline_delta"] = rows
-            regressed = [k for k, r in rows.items() if r["regressed"]]
-            doc["regression"] = {
-                "threshold_pct": cfg.regress_pct,
-                "regressed": bool(regressed),
-                "metrics": regressed,
-                "baseline_commit": base_doc.get("commit", "?"),
-                "config_mismatch": config_mismatch(base_doc.get("config", {}), doc["config"]),
-            }
+            doc["regression"] = reg
 
     Path(cfg.out_json).write_text(json.dumps(doc, indent=2))
     Path(cfg.out_md).write_text(render_md(doc))

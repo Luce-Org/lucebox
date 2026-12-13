@@ -234,7 +234,7 @@ jobs:
               if not reg:
                   failures.append("the baseline comparison is missing")
               elif reg.get("config_mismatch"):
-                  failures.append("the baseline was recorded with a different config")
+                  failures.append("the baseline config does not match this run or was not recorded")
               elif reg.get("regressed"):
                   failures.append("a performance regression exceeded the configured threshold")
               if noise.get("noisy"):
