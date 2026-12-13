@@ -527,7 +527,7 @@ bool FastReduce::init(const Config & cfg, std::string * err) {
             // server waits here between requests and that time is no stall.
             bool handed_out = false;
             auto handed_t0 = wait_t0;
-            while (*pub != (uint32_t) next) {
+            while (__atomic_load_n(pub, __ATOMIC_ACQUIRE) != (uint32_t) next) {
                 if (s.stop.load(std::memory_order_relaxed)) return;
                 if (++spins < 200000ull) continue;
                 spins = 0;
