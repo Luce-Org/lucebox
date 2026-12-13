@@ -435,9 +435,9 @@ inline std::vector<LaunchProfileEnv> kvflash_recall_env(std::string_view arch) {
 // /props.kvflash.mode: the reselect mode the qwen35 backend resolves from LUCE_KVFLASH_PREFILL_RESELECT
 // and LUCE_KVFLASH_POLICY. Empty = recall off.
 inline std::string kvflash_recall_mode(std::string_view arch, const std::string & reselect,
-                                       const std::string & policy, const std::string & scorer) {
+                                       const std::string & policy) {
     const int mode = arch == "qwen35"
-        ? luce::common::kvflash_reselect_mode(std::atoi(reselect.c_str()), policy != "lru", scorer.c_str(), nullptr) : 0;
+        ? luce::common::kvflash_reselect_mode(std::atoi(reselect.c_str()), policy != "lru", nullptr) : 0;
     return mode ? "prefill-reselect=" + std::to_string(mode) : "";
 }
 

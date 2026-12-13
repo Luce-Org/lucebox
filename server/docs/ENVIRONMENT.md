@@ -154,7 +154,6 @@ switches are documented in [PFlash configuration](PFLASH_CONFIGURATION.md).
 - `LUCE_KVFLASH_RECALL_BLOCKS` - qwen35_backend.cpp
 - `LUCE_KVFLASH_SELECT_UNIT` - qwen35_backend.cpp
 - `LUCE_KVFLASH_THINK_REWIND` - qwen35_backend.cpp, qwen35/batching/qwen35_batch_engine.cpp
-- `LUCE_KVFLASH_UQ_QUERIES` - kvflash_query_capture.h
 - `LUCE_KV_F16` - kv_quant.cpp
 - `LUCE_KV_K` - kv_quant.cpp, laguna_backend.cpp
 - `LUCE_KV_Q4` - kv_quant.cpp
