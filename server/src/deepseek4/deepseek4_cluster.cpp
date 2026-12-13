@@ -1029,10 +1029,11 @@ bool ds4_cluster_broadcast_ffn_input(Ds4ClusterRuntime & rt,
     }
     cluster::DeviceStream stream = ggml_backend_cuda_get_stream(backend);
     if (aside && owner) {
-        rt.ffn_input_sending = true;
-        return rt.comm->aside(stream, kFfnInputMark, [&](cluster::DeviceStream own) {
+        // Set only once it is queued: nothing waits on a send that failed.
+        rt.ffn_input_sending = rt.comm->aside(stream, kFfnInputMark, [&](cluster::DeviceStream own) {
             return rt.comm->broadcast_bytes(dev, n_normed * sizeof(float), 0, own, err);
         });
+        return rt.ffn_input_sending;
     }
     if (!rt.comm->broadcast_bytes(dev, n_normed * sizeof(float), 0, stream, err)) return false;
     return rt.comm->wait_stream(stream, rt.cfg ? rt.cfg->timeout_ms : 30000u, err);
