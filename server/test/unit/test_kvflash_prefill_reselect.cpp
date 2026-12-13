@@ -271,3 +271,14 @@ TEST_CASE(KvflashPrefillReselectFixture, gpu_scorer_failures_that_are_not_the_sc
     CHECK(kvflash_gpu_failure_latches("graph compute failed"));
     CHECK(kvflash_gpu_failure_latches("unexpected pool K tensor shape or type"));
 }
+
+// A launcher that still pins a retired mode must be refused at startup, not silently run with recall off.
+TEST_CASE(KvflashPrefillReselectFixture, retired_reselect_values_are_refused_at_startup) {
+    using luce::common::kvflash_retired_reselect_refusal;
+    for (const char * v : {"1", "2", "3", "4"}) {
+        const std::string msg = kvflash_retired_reselect_refusal(v);
+        CHECK(!msg.empty());
+        CHECK(msg.find("retired") != std::string::npos);
+    }
+    for (const char * v : {"", "0", "5", "abc"}) CHECK(kvflash_retired_reselect_refusal(v).empty());
+}

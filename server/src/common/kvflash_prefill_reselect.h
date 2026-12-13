@@ -24,6 +24,17 @@ inline int kvflash_reselect_mode(int env_mode, bool recall_policy, const char * 
     return 0;
 }
 
+// Startup refusal for a launcher that still pins a retired standalone mode (1-4) in
+// LUCE_KVFLASH_PREFILL_RESELECT: those modes now mean "recall off", so refuse instead of
+// running without the recall the launcher asked for. Empty = accepted.
+inline std::string kvflash_retired_reselect_refusal(const std::string & value) {
+    char * end = nullptr;
+    const long mode = std::strtol(value.c_str(), &end, 10);
+    if (value.empty() || *end != '\0' || mode < 1 || mode > 4) return "";
+    return "LUCE_KVFLASH_PREFILL_RESELECT=" + value +
+           " is retired: standalone modes 1-4 were removed; use 5 (PFlash v3 drafter recall) or 0 (LRU)";
+}
+
 // Which recall features stay on. Recall (mode 4) and the user-question queries need the per-token query capture
 // (TargetCache::q_cap_all). That tensor has no split in the tensor-parallel layout, so with tp_degree > 1 both are
 // off; the pool, the pin and the rest of KVFlash are untouched. `why` is empty when nothing the request asked for was turned off.

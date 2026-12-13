@@ -1698,6 +1698,14 @@ static int load_model(ModelOptions & model, LoadedModel & loaded, bool multi_mod
             const char * v = std::getenv("LUCE_KVFLASH_PREFILL_RESELECT");
             return v != nullptr && *v != '\0';
         }();
+        if (preselect_from_env) {
+            const std::string refusal = luce::common::kvflash_retired_reselect_refusal(
+                std::getenv("LUCE_KVFLASH_PREFILL_RESELECT"));
+            if (!refusal.empty()) {
+                std::fprintf(stderr, "[kvflash] %s\n", refusal.c_str());
+                return 2;
+            }
+        }
         apply_env_defaults("KVFlash recall", luce::server::kvflash_recall_env(arch));
         set_environment_variable("LUCE_KVFLASH", model.kvflash_pool.c_str(), true);
         if (!model.kvflash_policy.empty())
