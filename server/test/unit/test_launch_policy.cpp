@@ -1019,6 +1019,7 @@ struct LaunchPolicyFixture : CommonFixture {
             {"LUCE_KVFLASH_RECALL_BLOCKS", "6"},
             {"LUCE_KVFLASH_SELECT_UNIT", "2"},
             {"LUCE_KVFLASH_PREAMBLE_ROWS", "2048"},
+            {"LUCE_KVFLASH_THINK_REWIND", "64"},
         };
         const std::vector<LaunchProfileEnv> env = kvflash_recall_env("qwen35");
         CHECK(env.size() == expected.size());
