@@ -9111,11 +9111,15 @@ static enum ggml_status ggml_backend_cuda_graph_compute(ggml_backend_t backend, 
             return ar == br && a->view_offs == b->view_offs;
         };
         // The xn*gate MUL is fused by hc_gate_mix, which reads xn through the bf16 cache.
+        // Mirror hc_gate_mix's quantized w_up precondition (line 9162) so F32 w_up graphs do not mark xn bf16-only
+        // when hc_gate_mix will decline and leave unfused GGML_OP_MUL reading bf16 bytes as F32.
         auto is_hc_mix_mul = [&](int n, const ggml_tensor * xn) {
             for (int s = n - 1; s >= 0 && s >= n - 24; --s) {
                 ggml_cuda_hc_mix_args ma;
                 const int cnt = ggml_cuda_hc_mix_closed(cgraph, s, ma);
-                if (cnt <= 0 || s + cnt - 1 < n || !ma.xn) continue;
+                if (cnt <= 0 || s + cnt - 1 < n || !ma.xn || s < 1 || ma.hc != 4) continue;
+                const ggml_tensor * wup = cgraph->nodes[s - 1];
+                if (wup->op != GGML_OP_MUL_MAT || ma.gate != wup || !ggml_is_quantized(wup->src[0]->type)) continue;
                 if (same_channel(ma.xn, xn)) return true;
             }
             return false;
