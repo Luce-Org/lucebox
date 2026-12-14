@@ -157,7 +157,10 @@ public:
 
     bool truncate(int slot, int new_pos);
     void clear(int slot);
-    void detach_tensors();
+    // Detach bound device tensors after draining the K2 workspace. Returns false
+    // if K2 drain fails and the workspace remains poisoned, so callers must not
+    // free the underlying target KV cache while GPU work may still reference it.
+    bool detach_tensors();
     void rebind_tensors(ggml_backend_t backend, std::vector<PagedKvTensor> tensors);
 
     uint64_t epoch(int slot) const;

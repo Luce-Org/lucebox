@@ -357,8 +357,11 @@ bool Qwen35BatchEngine::release_device_state(std::string & error) {
     }
     dummy_draft_kv_.clear();
     free_slot_feature_mirrors();
+    if (kvflash_ && !kvflash_->detach_tensors()) {
+        error = "qwen35: failed to drain KVFlash K2 GPU workspace before release";
+        return false;
+    }
     offload_.detach_tensors();
-    if (kvflash_) kvflash_->detach_tensors();
     return true;
 }
 

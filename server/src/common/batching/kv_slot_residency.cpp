@@ -403,12 +403,16 @@ void KvSlotResidency::clear(int slot) {
     slots_[(size_t)slot] = SlotState{};
 }
 
-void KvSlotResidency::detach_tensors() {
+bool KvSlotResidency::detach_tensors() {
     for (int s = 0; s < (int)slots_.size(); ++s) clear(s);
     free_k2_device();
+    if (k2_ws_poisoned_) {
+        return false;
+    }
     tensors_.clear();
     backend_ = nullptr;
     chunk_bytes_ = 0;
+    return true;
 }
 
 void KvSlotResidency::rebind_tensors(
