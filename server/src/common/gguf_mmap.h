@@ -9,6 +9,8 @@
 
 #pragma once
 
+#include "common/platform_io.h"
+
 #include <cstddef>
 #include <cstdint>
 #include <string>
@@ -33,9 +35,10 @@ public:
     // to out_error and leaves this object in the default (empty) state.
     bool open(const std::string & path, std::string & out_error);
 
-    const void * data() const;   // nullptr when not open
-    size_t       size() const;   // 0 when not open
-    bool         is_open() const;
+    const void *         data() const;   // nullptr when not open
+    size_t               size() const;   // 0 when not open
+    bool                 is_open() const;
+    const FileIdentity & identity() const;
 
     // Advise the kernel to read ahead the given byte range into page cache.
     // No-op if not open or range is invalid. Safe to call from any thread.
@@ -55,6 +58,7 @@ public:
 private:
     const void * data_ = nullptr;
     size_t       size_ = 0;
+    FileIdentity identity_{};
 #if defined(_WIN32)
     void *       handle_ = nullptr;  // HANDLE (Windows mapping object, reinterpret_cast'd)
 #else
@@ -99,10 +103,11 @@ inline GgufMmap::~GgufMmap() {
 #endif
     data_ = nullptr;
     size_ = 0;
+    identity_ = {};
 }
 
 inline GgufMmap::GgufMmap(GgufMmap && o) noexcept
-    : data_(o.data_), size_(o.size_)
+    : data_(o.data_), size_(o.size_), identity_(o.identity_)
 #if defined(_WIN32)
     , handle_(o.handle_)
 #else
@@ -111,6 +116,7 @@ inline GgufMmap::GgufMmap(GgufMmap && o) noexcept
 {
     o.data_ = nullptr;
     o.size_ = 0;
+    o.identity_ = {};
 #if defined(_WIN32)
     o.handle_ = nullptr;
 #else
@@ -147,13 +153,13 @@ inline bool GgufMmap::open(const std::string & path, std::string & out_error) {
         out_error = "GgufMmap: CreateFileW failed for " + path;
         return false;
     }
-    LARGE_INTEGER li;
-    if (!GetFileSizeEx(hFile, &li)) {
-        out_error = "GgufMmap: GetFileSizeEx failed for " + path;
+    FileIdentity id{};
+    if (!query_file_identity_handle((intptr_t) hFile, id)) {
+        out_error = "GgufMmap: file size or identity query failed for " + path;
         CloseHandle(hFile);
         return false;
     }
-    size_t file_size = static_cast<size_t>(li.QuadPart);
+    size_t file_size = static_cast<size_t>(id.size);
 
     HANDLE hMapping = CreateFileMappingA(hFile, nullptr, PAGE_READONLY, 0, 0, nullptr);
     CloseHandle(hFile);
@@ -167,9 +173,10 @@ inline bool GgufMmap::open(const std::string & path, std::string & out_error) {
         CloseHandle(hMapping);
         return false;
     }
-    data_   = addr;
-    size_   = file_size;
-    handle_ = reinterpret_cast<void *>(hMapping);
+    data_     = addr;
+    size_     = file_size;
+    handle_   = reinterpret_cast<void *>(hMapping);
+    identity_ = id;
     return true;
 #else
     int fd = ::open(path.c_str(), O_RDONLY);
@@ -177,29 +184,31 @@ inline bool GgufMmap::open(const std::string & path, std::string & out_error) {
         out_error = std::string("GgufMmap: open failed for ") + path + ": " + strerror(errno);
         return false;
     }
-    struct stat st{};
-    if (::fstat(fd, &st) < 0) {
+    FileIdentity id{};
+    if (!query_file_identity_handle(fd, id)) {
         out_error = std::string("GgufMmap: fstat failed: ") + strerror(errno);
         ::close(fd);
         return false;
     }
-    size_t file_size = static_cast<size_t>(st.st_size);
+    size_t file_size = static_cast<size_t>(id.size);
     void * addr = ::mmap(nullptr, file_size, PROT_READ, MAP_PRIVATE, fd, 0);
     if (addr == MAP_FAILED) {
         out_error = std::string("GgufMmap: mmap failed: ") + strerror(errno);
         ::close(fd);
         return false;
     }
-    data_ = addr;
-    size_ = file_size;
-    fd_   = fd;
+    data_     = addr;
+    size_     = file_size;
+    fd_       = fd;
+    identity_ = id;
     return true;
 #endif
 }
 
-inline const void * GgufMmap::data() const { return data_; }
-inline size_t       GgufMmap::size() const { return size_; }
-inline bool         GgufMmap::is_open() const { return data_ != nullptr; }
+inline const void *         GgufMmap::data() const { return data_; }
+inline size_t               GgufMmap::size() const { return size_; }
+inline bool                 GgufMmap::is_open() const { return data_ != nullptr; }
+inline const FileIdentity & GgufMmap::identity() const { return identity_; }
 
 inline void GgufMmap::advise_willneed(size_t offset, size_t length) const {
     if (!data_ || offset >= size_) return;
@@ -238,6 +247,7 @@ inline GgufMmap::OwnedRegion GgufMmap::release() {
 #endif
     data_ = nullptr;
     size_ = 0;
+    identity_ = {};
     return r;
 }
 

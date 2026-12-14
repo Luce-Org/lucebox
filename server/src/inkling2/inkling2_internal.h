@@ -207,6 +207,84 @@ enum class Inkling2DraftMode {
     TwoDSD = 2,     // 2D loop-context DFlash + vanilla DSpark + confidence head
 };
 
+struct Inkling2KeptSpan {
+    ggml_tensor * tensor        = nullptr;
+    size_t        tensor_offset = 0;
+    uint64_t      file_offset   = 0;
+    size_t        file_size     = 0;
+    size_t        buffer_offset = 0;
+};
+
+struct Inkling2KeptAlloc {
+    ggml_tensor * tensor        = nullptr;
+    size_t        buffer_offset = 0;
+};
+
+struct Inkling2KeptDeferredConcat {
+    ggml_tensor * dst     = nullptr;
+    ggml_tensor * src     = nullptr;
+    size_t        dst_off = 0;
+    size_t        nb      = 0;
+};
+
+struct Inkling2KeptQ8Blob {
+    ggml_tensor *        dst = nullptr;
+    std::vector<uint8_t> data;
+};
+
+struct Inkling2KeptPlan {
+    bool                       valid                  = false;
+    std::string                model_path;
+    int                        target_device          = -1;
+    int                        expert_device          = -1;
+    ggml_backend_buffer_type_t target_buft            = nullptr;
+    ggml_backend_buffer_type_t expert_buft            = nullptr;
+    int                        split_pct              = 75;
+    int                        split_exp              = 0;
+    bool                       f32_ctrl               = false;
+    FileIdentity               file_id{};
+    const ggml_context *       ctx_ptr                = nullptr;
+    const ggml_context *       derived_ctx_ptr        = nullptr;
+    const ggml_context *       expert_ctx_ptr         = nullptr;
+    size_t                     buf_allocation_size    = 0;
+    size_t                     derived_allocation_size = 0;
+    size_t                     expert_allocation_size = 0;
+    std::vector<Inkling2KeptSpan>           trunk_spans;
+    std::vector<Inkling2KeptSpan>           derived_file_spans;
+    std::vector<Inkling2KeptAlloc>          derived_allocs;
+    std::vector<Inkling2KeptDeferredConcat> deferred_concats;
+    std::vector<Inkling2KeptQ8Blob>         q8_blobs;
+    std::vector<int32_t>                    split_hot_lut_data;
+    bool                       has_expert_ctx         = false;
+    int                        saved_split_exp        = 0;
+    int64_t                    saved_output_tail_rows = 0;
+    ggml_tensor *              saved_output_tail      = nullptr;
+    std::vector<ggml_tensor *> saved_exp_gate_up_tail;
+    std::vector<ggml_tensor *> saved_exp_down_tail;
+    std::vector<Inkling2KeptSpan>           expert_spans;
+    uint64_t                   tok_embd_offset        = 0;
+    size_t                     tok_embd_size          = 0;
+};
+
+struct Inkling2DSparkKeptTensor {
+    ggml_tensor *        tensor        = nullptr;
+    size_t               buffer_offset = 0;
+    std::vector<uint8_t> data;
+};
+
+struct Inkling2DSparkKeptPlan {
+    bool                       valid           = false;
+    std::string                dspark_path;
+    int                        target_device   = -1;
+    ggml_backend_buffer_type_t target_buft     = nullptr;
+    FileIdentity               file_id{};
+    FileIdentity               target_identity{};
+    bool                       use_q4_head     = false;
+    const ggml_context *       ctx_ptr         = nullptr;
+    size_t                     allocation_size = 0;
+    std::vector<Inkling2DSparkKeptTensor> tensors;
+};
+
 struct Inkling2Weights {
     ggml_context *        ctx     = nullptr;
     ggml_backend_buffer_t buf     = nullptr;
@@ -299,6 +377,14 @@ struct Inkling2Weights {
     std::vector<VisitInfo> schedule;
     std::vector<int>       global_slots; // cache slot indices of global attention layers (8 slots)
     std::vector<int>       slot_to_global_idx; // -1 for SWA, 0..7 for global
+
+    // File metadata & kept plans for zero-reparse fast reinstate.
+    std::string            model_path;
+    FileIdentity           model_file_id{};
+    uint64_t               output_file_offset = 0;
+    size_t                 output_file_size   = 0;
+    Inkling2KeptPlan       kept_plan;
+    Inkling2DSparkKeptPlan dspark_kept_plan;
 };
 
 bool load_inkling2_gguf(const std::string & path,
@@ -328,7 +414,7 @@ bool load_inkling2_mask_embedding_pt(const std::string & pt_path,
                                      std::vector<float> & out,
                                      std::string & error);
 
-void free_inkling2_weights(Inkling2Weights & w);
+void free_inkling2_weights(Inkling2Weights & w, bool keep_plan = false);
 
 // Shared ggml custom-op and view helpers used across Inkling2 graph builders.
 inline void set_op_i32(ggml_tensor * t, int idx, int32_t v) {

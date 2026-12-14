@@ -1,5 +1,6 @@
 #include "inkling2_cache.h"
 
+#include "common/parallel_upload.h"
 #include "common/step_graph.h"
 #include "ggml-cpu.h"
 #include "ggml-cuda.h"
@@ -406,37 +407,25 @@ void reset_inkling2_cache(Inkling2Cache & cache) {
     cache.dspark_ctx_pos = 0;
     cache.tree.prefix_len = 0;
     cache.tree.draft_pref_start = 0;
-    if (cache.buf) {
-        if (cache.tree.active) {
-            for (ggml_tensor * pc : cache.tree.prefix_conv) {
-                if (pc) ggml_backend_tensor_memset(pc, 0, 0, ggml_nbytes(pc));
-            }
-            for (ggml_tensor * tc : cache.tree.tree_conv) {
-                if (tc) ggml_backend_tensor_memset(tc, 0, 0, ggml_nbytes(tc));
-            }
-            for (ggml_tensor * pb : cache.tree.pre_blocks) {
-                if (pb) ggml_backend_tensor_memset(pb, 0, 0, ggml_nbytes(pb));
-            }
-            if (cache.tree.pre_partial) ggml_backend_tensor_memset(cache.tree.pre_partial, 0, 0, ggml_nbytes(cache.tree.pre_partial));
-            if (cache.tree.pre_tap) ggml_backend_tensor_memset(cache.tree.pre_tap, 0, 0, ggml_nbytes(cache.tree.pre_tap));
-            for (ggml_tensor * cb : cache.tree.core_blocks) {
-                if (cb) ggml_backend_tensor_memset(cb, 0, 0, ggml_nbytes(cb));
-            }
-            if (cache.tree.core_partial) ggml_backend_tensor_memset(cache.tree.core_partial, 0, 0, ggml_nbytes(cache.tree.core_partial));
-            for (ggml_tensor * ct : cache.tree.core_taps) {
-                if (ct) ggml_backend_tensor_memset(ct, 0, 0, ggml_nbytes(ct));
-            }
-            if (cache.tree.node_features) ggml_backend_tensor_memset(cache.tree.node_features, 0, 0, ggml_nbytes(cache.tree.node_features));
-        } else {
-            // Zero conv states & last_taps_dev (KV slots are masked by kv_len/pos so only conv needs zeroing)
-            for (ggml_tensor * st : cache.conv_state) {
-                if (st) ggml_backend_tensor_memset(st, 0, 0, ggml_nbytes(st));
-            }
-        }
-        if (cache.last_taps_dev) {
-            ggml_backend_tensor_memset(cache.last_taps_dev, 0, 0, ggml_nbytes(cache.last_taps_dev));
-        }
+    if (!cache.buf) return;
+
+    std::vector<ggml_tensor *> to_zero;
+    if (cache.tree.active) {
+        for (ggml_tensor * pc : cache.tree.prefix_conv) if (pc) to_zero.push_back(pc);
+        for (ggml_tensor * tc : cache.tree.tree_conv) if (tc) to_zero.push_back(tc);
+        for (ggml_tensor * pb : cache.tree.pre_blocks) if (pb) to_zero.push_back(pb);
+        if (cache.tree.pre_partial) to_zero.push_back(cache.tree.pre_partial);
+        if (cache.tree.pre_tap) to_zero.push_back(cache.tree.pre_tap);
+        for (ggml_tensor * cb : cache.tree.core_blocks) if (cb) to_zero.push_back(cb);
+        if (cache.tree.core_partial) to_zero.push_back(cache.tree.core_partial);
+        for (ggml_tensor * ct : cache.tree.core_taps) if (ct) to_zero.push_back(ct);
+        if (cache.tree.node_features) to_zero.push_back(cache.tree.node_features);
+    } else {
+        // Zero conv states & last_taps_dev selectively (KV slots are masked by kv_len/pos; never clear cache.buf).
+        for (ggml_tensor * st : cache.conv_state) if (st) to_zero.push_back(st);
     }
+    if (cache.last_taps_dev) to_zero.push_back(cache.last_taps_dev);
+    (void) zero_backend_tensors_async(cache.target_backend, to_zero);
 }
 
 void free_inkling2_cache(Inkling2Cache & cache) {

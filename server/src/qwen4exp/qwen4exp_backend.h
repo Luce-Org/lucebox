@@ -136,6 +136,8 @@ private:
     void run_indexer_recall(std::optional<ScopedScoreHook> & keep);
     int kvflash_pool_for(int ctx) const;
     int plan_chunk(Qwen4ExpChunkPlan * plan = nullptr);
+    bool try_cached_plan(bool has_hot, int & out_chunk, size_t & out_snapshot_budget,
+                         size_t * out_required = nullptr) const;
     int remote_layers_for(const Qwen4ExpChunkPlan & plan, size_t missing) const;
     bool start_batch_engine(); // no-op at --max-concurrency 1
     bool create_seq_caches();
@@ -192,7 +194,27 @@ private:
     Qwen4ExpWeights       weights_;
     Qwen4ExpCache         cache_;
     Qwen4ExpSlotStates    slot_states_;   // --max-concurrency > 1: every slot's recurrent state
-    int                   chunk_   = 0;
+    int                   chunk_                 = 0;
+    struct CachedChunkPlan {
+        bool     valid           = false;
+        int      chunk           = 0;
+        size_t   required        = 0;
+        size_t   snapshot_budget = SIZE_MAX;
+        int      max_ctx         = 0;
+        int      max_concurrency = 0;
+        bool     snap_on_device  = false;
+        bool     has_hot         = false;
+        int      hot_slots       = 0;
+        int      hot_lanes       = 0;
+        bool     has_ahead       = false;
+        int      remote_layers   = 0;
+        bool     explicit_chunk  = false;
+    };
+    CachedChunkPlan       cached_plan_no_hot_;
+    CachedChunkPlan       cached_plan_hot_;
+    MoeHybridRoutingStats cached_routing_stats_;
+    FileIdentity          cached_routing_stats_id_;
+    bool                  cached_routing_stats_valid_ = false;
     std::vector<Qwen4ExpCache> seq_caches_;
     std::unique_ptr<Qwen4ExpBatchEngine> batch_engine_;
     bool                  parked_  = false;

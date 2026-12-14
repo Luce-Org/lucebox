@@ -1,5 +1,6 @@
 #include "qwen4exp_cache.h"
 #include "common/layer_split_kvflash.h"
+#include "common/parallel_upload.h"
 #include "ggml-alloc.h"
 #include "ggml-cuda.h"
 #include "ggml-cuda-gdn-chain.h"
@@ -44,7 +45,7 @@ bool create_qwen4exp_slot_states(ggml_backend_t backend, const Qwen4ExpWeights &
         out.conv.push_back(ggml_new_tensor_3d(out.ctx, GGML_TYPE_F32, w.ssm_d_conv - 1, conv_channels, n_slots));
     }
     out.buf = ggml_backend_alloc_ctx_tensors(out.ctx, backend);
-    if (!out.buf) { free_qwen4exp_slot_states(out); return false; }
+    if (!out.buf || !clear_backend_buffer_async(backend, out.buf)) { free_qwen4exp_slot_states(out); return false; }
     out.n_slots = n_slots;
     return true;
 }
@@ -260,17 +261,6 @@ bool create_qwen4exp_cache(ggml_backend_t backend, const Qwen4ExpWeights & w,
         free_qwen4exp_cache(out);
         return false;
     }
-    // Masked bucket suffixes (attn_k/attn_v/mtp_k/mtp_v/indexer_raw/indexer_k) are read by stable FlashAttention
-    // and QSA scoring: a dirty NaN/Inf bit pattern in uninitialized VRAM poisons softmax/attention (0 * NaN = NaN).
-    // Zero both local and remote cache buffers once.
-    ggml_backend_buffer_clear(out.buf, 0);
-    if (out.remote_buf) {
-        ggml_backend_buffer_clear(out.remote_buf, 0);
-    }
-    if (out.spec_slot0) {
-        const int32_t slab = 0;
-        ggml_backend_tensor_set(out.spec_slot0, &slab, 0, sizeof slab);
-    }
     if (kvflash_pool > 0) {
         // Attached right after the target's allocation, so the pager's page stream is the target's. Slots read before
         // any write (masked) must hold zeros: a masked NaN row would still poison its query.
@@ -278,6 +268,16 @@ bool create_qwen4exp_cache(ggml_backend_t backend, const Qwen4ExpWeights & w,
         cfg.pool_tokens = kvflash_pool;
         out.kvflash = std::make_unique<KvFlashPager>();
         if (!out.kvflash->attach(cfg, out.attn_k, out.attn_v)) {
+            free_qwen4exp_cache(out);
+            return false;
+        }
+        ggml_backend_buffer_clear(out.buf, 0);
+    } else {
+        // Masked bucket suffixes (attn_k/attn_v/mtp_k/mtp_v/indexer_raw/indexer_k) are read by stable FlashAttention
+        // and QSA scoring: a dirty NaN/Inf bit pattern in uninitialized VRAM poisons softmax/attention (0 * NaN = NaN).
+        // Zero both local and remote cache buffers once via async memset (also clears small state tensors & spec_slot0).
+        if (!clear_backend_buffer_async(backend, out.buf) ||
+            (out.remote_buf && !clear_backend_buffer_async(out.remote_backend, out.remote_buf))) {
             free_qwen4exp_cache(out);
             return false;
         }
@@ -293,9 +293,8 @@ bool create_qwen4exp_cache(ggml_backend_t backend, const Qwen4ExpWeights & w,
             "ring-buffered in pinned host memory\n");
     }
 
-    // A fresh cache must start from zero recurrent state, not whatever the
-    // backend buffer happened to contain.
-    reset_qwen4exp_state(backend, out);
+    // State tensors are already zeroed above; reset host metadata without redundant GPU zeroing.
+    reset_qwen4exp_state(backend, out, /*skip_zero_state=*/true);
 
     const size_t kv_bytes_per_token =
         n_full * (static_cast<size_t>(w.n_embd_head_k) + w.n_embd_head_v) *
@@ -404,20 +403,27 @@ void free_qwen4exp_cache(Qwen4ExpCache & c) {
     c.max_ctx = 0;
 }
 
-void reset_qwen4exp_state(ggml_backend_t backend, Qwen4ExpCache & c) {
-    // A rejected final MTP verify leaves rollback copies queued on the backend
-    // stream; the memsets below run on another stream and must not race them.
-    ggml_backend_synchronize(backend);
+void reset_qwen4exp_state(ggml_backend_t backend, Qwen4ExpCache & c, bool skip_zero_state) {
+    if (!skip_zero_state) {
+        // A rejected final MTP verify leaves rollback copies queued on the backend
+        // stream; the memsets below must not race them.
+        ggml_backend_synchronize(backend);
+    }
     clear_position_bound_graphs(c);
     if (c.kvflash) c.kvflash->reset();
-    for (ggml_tensor * t : c.ssm_state) {
-        if (t) ggml_backend_tensor_memset(t, 0, 0, ggml_nbytes(t));
-    }
-    for (ggml_tensor * t : c.conv_state) {
-        if (t) ggml_backend_tensor_memset(t, 0, 0, ggml_nbytes(t));
-    }
-    for (ggml_tensor * t : c.ple_conv_state) {
-        if (t) ggml_backend_tensor_memset(t, 0, 0, ggml_nbytes(t));
+    if (!skip_zero_state) {
+        std::vector<ggml_tensor *> to_zero;
+        to_zero.reserve(c.ssm_state.size() + c.conv_state.size() + c.ple_conv_state.size());
+        for (ggml_tensor * t : c.ssm_state) {
+            if (t) to_zero.push_back(t);
+        }
+        for (ggml_tensor * t : c.conv_state) {
+            if (t) to_zero.push_back(t);
+        }
+        for (ggml_tensor * t : c.ple_conv_state) {
+            if (t) to_zero.push_back(t);
+        }
+        (void) zero_backend_tensors_async(backend, to_zero);
     }
     c.cur_pos = 0;
     c.spec_pos = -1;

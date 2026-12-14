@@ -3,6 +3,7 @@
 #include "ggml-impl.h"
 #include "gguf.h"
 
+#include <algorithm>
 #include <cinttypes>
 #include <cstddef>
 #include <cstdint>
@@ -13,6 +14,8 @@
 #include <new>
 #include <stdexcept>
 #include <string>
+#include <type_traits>
+#include <unordered_map>
 #include <vector>
 
 #define GGUF_MAX_STRING_LENGTH  (1024*1024*1024)
@@ -228,9 +231,17 @@ struct gguf_context {
 };
 
 struct gguf_reader {
-    gguf_reader(FILE * file) : file(file) {
-        // read the remaining bytes once and update on each read
-        nbytes_remain = file_remain(file);
+    static constexpr size_t kBufSize = 64 * 1024;
+
+    gguf_reader(FILE * file) : file(file), buf(kBufSize) {
+        const int64_t cur = gguf_ftell(file);
+        if (cur >= 0) {
+            logical_pos = static_cast<uint64_t>(cur);
+            nbytes_remain = file_remain(file);
+        } else {
+            logical_pos = 0;
+            nbytes_remain = 0;
+        }
     }
 
     // helper for remaining bytes in a file
@@ -251,7 +262,41 @@ struct gguf_reader {
             return 0;
         }
         gguf_fseek(file, cur, SEEK_SET);
+        if (end < cur) {
+            return 0;
+        }
         return static_cast<uint64_t>(end - cur);
+    }
+
+    uint64_t tell() const {
+        return logical_pos;
+    }
+
+    bool align_to(const size_t alignment) const {
+        const uint64_t align = static_cast<uint64_t>(alignment);
+        const uint64_t target = GGML_PAD(logical_pos, align);
+        if (target == logical_pos) {
+            return true;
+        }
+        const uint64_t skip = target - logical_pos;
+        const size_t avail = buf_len - buf_pos;
+        if (skip <= avail) {
+            buf_pos += static_cast<size_t>(skip);
+            logical_pos = target;
+            nbytes_remain = nbytes_remain >= skip ? nbytes_remain - skip : 0;
+            return true;
+        }
+        buf_pos = 0;
+        buf_len = 0;
+        if (target > static_cast<uint64_t>(INT64_MAX)) {
+            return false;
+        }
+        if (gguf_fseek(file, static_cast<int64_t>(target), SEEK_SET) != 0) {
+            return false;
+        }
+        logical_pos = target;
+        nbytes_remain = file_remain(file);
+        return true;
     }
 
     template <typename T>
@@ -260,9 +305,14 @@ struct gguf_reader {
         if (nbytes_remain < size) {
             return false;
         }
-        const size_t nread = fread(&dst, 1, size, file);
-        nbytes_remain -= nread;
-        return nread == size;
+        if (buf_len - buf_pos >= size) {
+            memcpy(&dst, buf.data() + buf_pos, size);
+            buf_pos += size;
+            logical_pos += size;
+            nbytes_remain -= size;
+            return true;
+        }
+        return read_bytes(&dst, size);
     }
 
     template <typename T>
@@ -287,20 +337,26 @@ struct gguf_reader {
             }
         }
         dst.resize(n);
-        for (size_t i = 0; i < dst.size(); ++i) {
-            if constexpr (std::is_same<T, bool>::value) {
-                bool tmp;
-                if (!read(tmp)) {
-                    return false;
-                }
-                dst[i] = tmp;
-            } else {
-                if (!read(dst[i])) {
-                    return false;
+        if constexpr (std::is_trivially_copyable<T>::value &&
+                      !std::is_same<T, bool>::value &&
+                      !std::is_same<T, std::string>::value) {
+            return read_bytes(dst.data(), n * sizeof(T));
+        } else {
+            for (size_t i = 0; i < dst.size(); ++i) {
+                if constexpr (std::is_same<T, bool>::value) {
+                    bool tmp;
+                    if (!read(tmp)) {
+                        return false;
+                    }
+                    dst[i] = tmp;
+                } else {
+                    if (!read(dst[i])) {
+                        return false;
+                    }
                 }
             }
+            return true;
         }
-        return true;
     }
 
     bool read(bool & dst) const {
@@ -344,24 +400,69 @@ struct gguf_reader {
             return false;
         }
         dst.resize(static_cast<size_t>(size));
-        const size_t nread = fread(dst.data(), 1, size, file);
-        nbytes_remain -= nread;
-        return nread == size;
+        return read_bytes(dst.data(), static_cast<size_t>(size));
     }
 
     bool read(void * dst, const size_t size) const {
-        if (size > nbytes_remain) {
-            return false;
-        }
-        const size_t nread = fread(dst, 1, size, file);
-        nbytes_remain -= nread;
-        return nread == size;
+        return read_bytes(dst, size);
     }
 
 private:
+    bool read_bytes(void * dst, const size_t size) const {
+        if (size > nbytes_remain) {
+            return false;
+        }
+        if (size == 0) {
+            return true;
+        }
+        uint8_t * out = static_cast<uint8_t *>(dst);
+        size_t remaining = size;
+        const size_t avail = buf_len - buf_pos;
+        if (avail > 0) {
+            const size_t take = std::min(avail, remaining);
+            memcpy(out, buf.data() + buf_pos, take);
+            buf_pos += take;
+            out += take;
+            remaining -= take;
+            logical_pos += take;
+            nbytes_remain -= take;
+        }
+        if (remaining == 0) {
+            return true;
+        }
+        // Buffer is now empty (buf_pos == buf_len).
+        if (remaining >= kBufSize) {
+            // Drain directly into dst without double-copying through the 64 KiB buffer.
+            const size_t nread = fread(out, 1, remaining, file);
+            logical_pos += nread;
+            nbytes_remain -= nread;
+            return nread == remaining;
+        }
+        while (remaining > 0) {
+            const size_t nread = fread(buf.data(), 1, kBufSize, file);
+            buf_pos = 0;
+            buf_len = nread;
+            if (nread == 0) {
+                return false;
+            }
+            const size_t take = std::min(nread, remaining);
+            memcpy(out, buf.data(), take);
+            buf_pos = take;
+            out += take;
+            remaining -= take;
+            logical_pos += take;
+            nbytes_remain -= take;
+        }
+        return true;
+    }
+
     FILE * file;
 
-    mutable uint64_t nbytes_remain;
+    mutable uint64_t nbytes_remain = 0;
+    mutable uint64_t logical_pos   = 0;
+    mutable std::vector<uint8_t> buf;
+    mutable size_t buf_pos = 0;
+    mutable size_t buf_len = 0;
 };
 
 struct gguf_context * gguf_init_empty(void) {
@@ -493,6 +594,7 @@ struct gguf_context * gguf_init_from_file_ptr(FILE * file, struct gguf_init_para
 
     // KV pairs
     {
+        std::unordered_map<std::string, size_t> seen_keys;
         for (int64_t i = 0; ok && i < n_kv; ++i) {
             std::string key;
             gguf_type   type     = gguf_type(-1);
@@ -508,9 +610,10 @@ struct gguf_context * gguf_init_from_file_ptr(FILE * file, struct gguf_init_para
                 GGML_LOG_ERROR("%s: encountered bad_alloc error while reading key %" PRIi64 "\n", __func__, i);
                 ok = false;
             }
-            for (size_t j = 0; ok && j < ctx->kv.size(); ++j) {
-                if (key == ctx->kv[j].key) {
-                    GGML_LOG_ERROR("%s: duplicate key '%s' for tensors %zu and %" PRIi64 " \n", __func__, key.c_str(), j, i);
+            if (ok) {
+                const auto [it, inserted] = seen_keys.emplace(key, static_cast<size_t>(i));
+                if (!inserted) {
+                    GGML_LOG_ERROR("%s: duplicate key '%s' for tensors %zu and %" PRIi64 " \n", __func__, key.c_str(), it->second, i);
                     ok = false;
                 }
             }
@@ -574,6 +677,7 @@ struct gguf_context * gguf_init_from_file_ptr(FILE * file, struct gguf_init_para
     }
 
     // read the tensor info
+    std::unordered_map<std::string, int64_t> seen_tensors;
     for (int64_t i = 0; ok && i < n_tensors; ++i) {
         struct gguf_tensor_info info;
 
@@ -597,9 +701,10 @@ struct gguf_context * gguf_init_from_file_ptr(FILE * file, struct gguf_init_para
             ggml_set_name(&info.t, name.c_str());
 
             // make sure there are no duplicate tensor names
-            for (int64_t j = 0; ok && j < i; ++j) {
-                if (strcmp(info.t.name, ctx->info[j].t.name) == 0) {
-                    GGML_LOG_ERROR("%s: duplicate tensor name '%s' for tensors %" PRIi64 " and %" PRIi64 "\n", __func__, info.t.name, j, i);
+            if (ok) {
+                const auto [it, inserted] = seen_tensors.emplace(info.t.name, i);
+                if (!inserted) {
+                    GGML_LOG_ERROR("%s: duplicate tensor name '%s' for tensors %" PRIi64 " and %" PRIi64 "\n", __func__, info.t.name, it->second, i);
                     ok = false;
                     break;
                 }
@@ -706,14 +811,14 @@ struct gguf_context * gguf_init_from_file_ptr(FILE * file, struct gguf_init_para
     GGML_ASSERT(int64_t(ctx->info.size()) == n_tensors);
 
     // we require the data section to be aligned, so take into account any padding
-    if (gguf_fseek(file, GGML_PAD(gguf_ftell(file), ctx->alignment), SEEK_SET) != 0) {
+    if (!gr.align_to(ctx->alignment)) {
         GGML_LOG_ERROR("%s: failed to seek to beginning of data section\n", __func__);
         gguf_free(ctx);
         return nullptr;
     }
 
     // store the current file offset - this is where the data section starts
-    ctx->offset = gguf_ftell(file);
+    ctx->offset = static_cast<size_t>(gr.tell());
 
     // compute the total size of the data section, taking into account the alignment
     {
