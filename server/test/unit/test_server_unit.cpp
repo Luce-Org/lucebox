@@ -7201,6 +7201,32 @@ TEST_CASE(ServerUnitFixture, test_max_output_alias_precedence_ignores_shadowed_i
         resolve_max_output_tokens({{"max_completion_tokens", 8}}, 400) == 8);
 }
 
+TEST_CASE(ServerUnitFixture, test_max_output_null_alias_treated_as_unset) {
+    // Each alias individually set to null falls back to default.
+    TEST_ASSERT(
+        resolve_max_output_tokens({{"max_tokens", nullptr}}, 400) == 400);
+    TEST_ASSERT(
+        resolve_max_output_tokens({{"max_output_tokens", nullptr}}, 400) == 400);
+    TEST_ASSERT(
+        resolve_max_output_tokens({{"max_completion_tokens", nullptr}}, 400) == 400);
+    // All aliases null falls back to default.
+    TEST_ASSERT(resolve_max_output_tokens({
+        {"max_tokens", nullptr},
+        {"max_output_tokens", nullptr},
+        {"max_completion_tokens", nullptr}
+    }, 400) == 400);
+    // Higher-priority alias null, valid lower-priority alias used.
+    TEST_ASSERT(resolve_max_output_tokens({
+        {"max_tokens", nullptr},
+        {"max_output_tokens", 256}
+    }, 400) == 256);
+    TEST_ASSERT(resolve_max_output_tokens({
+        {"max_tokens", nullptr},
+        {"max_output_tokens", nullptr},
+        {"max_completion_tokens", 128}
+    }, 400) == 128);
+}
+
 
 static ServerConfig deepseek_reasoning_test_config() {
     ServerConfig config;
