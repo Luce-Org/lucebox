@@ -1166,6 +1166,23 @@ BatchEngine::StepResult Qwen4ExpBatchEngine::step(const StepPlan & plan) {
                             backend_, rs.tail_snap, cache, nullptr, false, /*refill_pager=*/false);
                         free_qwen4exp_snapshot(rs.tail_snap);
                         rs.tail_stage = restored ? Q4TailStage::Rewound : Q4TailStage::RewindFailed;
+                        if (!restored) {
+                            if (rs.tail_armed) {
+                                const int pool_tokens = cache.kvflash ? cache.kvflash->pool_tokens() : 0;
+                                std::fprintf(stderr, "[q4-tail] slot=%d %s status=no-replay recalled=%d (prompt=%d restored=%d pool=%d tail=%d)\n",
+                                             pending.slot, q4_tail_outcome(rs.tail_path, rs.tail_stage),
+                                             (int)rs.hook.has_value(), slot.prompt_len, rs.restored_pos, pool_tokens, recall_.tail);
+                            }
+                            slots_.slot(pending.slot).pending_capture = {};
+                            slots_.rollback_prefill(pending.slot, pending.count);
+                            reset_qwen4exp_state(backend_, cache);
+                            clear_lookahead(pending.slot);
+                            clear_recall(pending.slot);
+                            output.status = PrefillOutput::Status::failed;
+                            output.error = "qwen4exp recall tail snapshot restore failed";
+                            result.prefills.push_back(std::move(output));
+                            continue;
+                        }
                         if (restored) {
                             mtp_[(size_t)pending.slot].pending = rs.tail_mtp;
                             mtp_[(size_t)pending.slot].live = rs.tail_mtp_live;
@@ -1199,6 +1216,7 @@ BatchEngine::StepResult Qwen4ExpBatchEngine::step(const StepPlan & plan) {
                             if (replay_failed) {
                                 slots_.slot(pending.slot).pending_capture = {};
                                 slots_.rollback_prefill(pending.slot, pending.count);
+                                reset_qwen4exp_state(backend_, cache);
                                 clear_lookahead(pending.slot);
                                 clear_recall(pending.slot);
                                 output.status = PrefillOutput::Status::failed;
