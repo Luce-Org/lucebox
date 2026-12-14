@@ -146,6 +146,7 @@ BackendPreparation BackendPlanBuilder::resolve(
     plan.cache_.paged_attention = args.paged_attention;
     plan.cache_.kv_pool_tokens = args.kv_pool_tokens;
     plan.cache_.kv_pool_reserve_bytes = args.kv_pool_reserve_bytes;
+    plan.cache_.kvflash_drafter_gpu = args.kvflash_drafter_gpu;
     plan.cache_.pflash_reserve_gpu = args.pflash_reserve_gpu;
     plan.cache_.pflash_reserve_bytes = args.pflash_reserve_bytes;
     plan.cache_.pflash_reserve_bytes_per_token = args.pflash_reserve_bytes_per_token;

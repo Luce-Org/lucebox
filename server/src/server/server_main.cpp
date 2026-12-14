@@ -1738,8 +1738,7 @@ static int load_model(ModelOptions & model, LoadedModel & loaded, bool multi_mod
     if (!model.sconfig.pflash_drafter_path.empty())
         set_environment_variable("LUCE_KVFLASH_DRAFTER", model.sconfig.pflash_drafter_path.c_str(), true);
     if (model.pflash_drafter_device && model.pflash_drafter_device->gpu >= 0) {
-        const std::string gpu_s = std::to_string(model.pflash_drafter_device->gpu);
-        set_environment_variable("LUCE_KVFLASH_DRAFTER_GPU", gpu_s.c_str(), true);
+        model.bargs.kvflash_drafter_gpu = model.pflash_drafter_device->gpu;
     }
     auto & bargs = model.bargs;
     auto & sconfig = model.sconfig;
@@ -2126,9 +2125,8 @@ static int load_model(ModelOptions & model, LoadedModel & loaded, bool multi_mod
             sconfig.pflash);
     sconfig.pflash_drafter_gpu = pflash_placement.drafter_gpu;
     if (!pflash_placement.remote_drafter && pflash_placement.drafter_gpu >= 0 &&
-        !sconfig.pflash_drafter_path.empty()) {
-        const std::string gpu_s = std::to_string(pflash_placement.drafter_gpu);
-        set_environment_variable("LUCE_KVFLASH_DRAFTER_GPU", gpu_s.c_str(), /*overwrite=*/false);
+        !sconfig.pflash_drafter_path.empty() && bargs.kvflash_drafter_gpu < 0) {
+        bargs.kvflash_drafter_gpu = pflash_placement.drafter_gpu;
     }
     {
         const std::vector<int> target_gpus = backend_placement.target.is_multi_device()

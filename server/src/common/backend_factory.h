@@ -55,6 +55,7 @@ public:
         bool paged_attention = false;
         long long kv_pool_tokens = 0;
         long long kv_pool_reserve_bytes = 0;
+        int kvflash_drafter_gpu = -1;
         int pflash_reserve_gpu = -1;
         long long pflash_reserve_bytes = 0;
         long long pflash_reserve_bytes_per_token = 0;

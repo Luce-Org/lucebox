@@ -140,7 +140,6 @@ switches are documented in [PFlash configuration](PFLASH_CONFIGURATION.md).
 | `LUCE_KVFLASH_PREAMBLE_ROWS` | 2048 with `--kvflash` on qwen35, else 0 | Pool rows (rounded up to a chunk) reserved inside `--kvflash N` for the pinned system+user[0] preamble, bounded dynamically to the actual preamble size. `0` turns the pin off. |
 | `LUCE_KVFLASH_THINK_REWIND` | 0 | Mode 5 Think-then-Rewind-to-R: number of buffered `<think>` queries captured before verifying residency with fused paged GPU exact attention mass over `prompt_tail + <think>` queries (e.g. `64`; `0` off). On trigger, restores the bit-exact snapshot at `R`, applies the Mode 5 union exact-mass plan, and re-prefills `[R..prompt_end)`. Requires `LUCE_KVFLASH_PREFILL_RESELECT=5`. |
 | `LUCE_KVFLASH_MAX_HOST_MB` | `min(avail*3/4, 64 GiB)` | Hard cap (MiB) on the concurrent KVFlash host-RAM archive and CoW prefix snapshots (`KvSlotResidency::Config::max_host_bytes`). |
-| `LUCE_KVFLASH_DRAFTER_GPU` | `--prefill-drafter-device` or target GPU | Optional device index override for the Mode 5 residency drafter when `--prefill-drafter-device` is not passed on the CLI. |
 
 ## Full inventory (generated)
 
@@ -149,7 +148,6 @@ switches are documented in [PFlash configuration](PFLASH_CONFIGURATION.md).
 - `LUCE_CHUNKED` - qwen35_target_graph.cpp
 - `LUCE_DRAFT_FP16` - draft_safetensors_loader.cpp
 - `LUCE_DRAFT_SWA` - server_main.cpp
-- `LUCE_KVFLASH_DRAFTER_GPU` - qwen35_backend.cpp, server_main.cpp
 - `LUCE_KVFLASH_MAX_HOST_MB` - qwen35/batching/qwen35_batch_engine.cpp
 - `LUCE_KVFLASH_PREAMBLE_ROWS` - kvflash_prefill_reselect.h
 - `LUCE_KVFLASH_PREFILL_RESELECT` - qwen35_backend.cpp

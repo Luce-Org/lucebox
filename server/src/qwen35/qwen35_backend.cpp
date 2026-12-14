@@ -263,7 +263,7 @@ Qwen35Backend::Qwen35Backend(Qwen35Config cfg) : cfg_(std::move(cfg)) {}
 Qwen35Backend::~Qwen35Backend() { shutdown(); }
 
 int Qwen35Backend::kvflash_drafter_gpu() const {
-    return env_int_or_default("LUCE_KVFLASH_DRAFTER_GPU", cfg_.device.gpu);
+    return cfg_.kvflash_drafter_gpu >= 0 ? cfg_.kvflash_drafter_gpu : cfg_.device.gpu;
 }
 
 // "auto" pool budget: device-free minus a reserve (compute buffers + drafter

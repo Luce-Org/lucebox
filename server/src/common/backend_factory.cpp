@@ -215,6 +215,7 @@ std::unique_ptr<ModelBackend> construct_backend(
         cfg.max_concurrency    = execution.max_concurrency;
         cfg.kv_pool_tokens     = cache.kv_pool_tokens;
         cfg.kv_pool_reserve_bytes = cache.kv_pool_reserve_bytes;
+        cfg.kvflash_drafter_gpu   = cache.kvflash_drafter_gpu;
         cfg.kq_stride_pad      = cache.kq_stride_pad;
         cfg.draft_block_size   = speculation.draft_block_size;
         cfg.draft_swa_window   = cache.draft_swa_window;
