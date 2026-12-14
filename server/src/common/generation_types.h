@@ -126,6 +126,9 @@ struct GenerateResult {
     // The attempt emitted only tokens suppressed by the response layer and is
     // eligible for the same one-time retry as an empty token vector.
     bool empty_visible_output = false;
+    // A cluster head's tokens after a client stop inside an accepted block:
+    // not in `tokens`, but kept and counted on every rank (RequestEnd).
+    size_t cluster_unsent = 0;
 
     bool ok() const {
         return !error.has_value();

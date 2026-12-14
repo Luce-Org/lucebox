@@ -11596,11 +11596,12 @@ bool deepseek4_step_layer_range(
                          "[deepseek4-prefill-trace] layer=%d attention begin\n",
                          il);
         }
+        const bool engram_layer = w.engram_runtime && w.engram_runtime->layer_index(il) >= 0;
         // The residual copies stay in host memory on the staggered pre-mix
         // paths, the only ones a model with Engram layers takes.
         bool engram_done_on_device = false;
         if (ds4_engram_on_device() && !engram_keys.empty() && use_backend_prefill_hc && hc_state_backend &&
-            w.engram_runtime && w.engram_runtime->layer_index(il) >= 0) {
+            engram_layer) {
             if (hc_state_backend != prefill_hc_post_graph.residual_hc) {
                 ggml_backend_tensor_copy(hc_state_backend, prefill_hc_post_graph.residual_hc);
                 hc_state_backend = prefill_hc_post_graph.residual_hc;
@@ -11612,7 +11613,8 @@ bool deepseek4_step_layer_range(
             }
             engram_done_on_device = true;
         }
-        if (!engram_done_on_device && !engram_keys.empty() && use_backend_prefill_hc && hc_state_backend) {
+        if (engram_layer && !engram_done_on_device && !engram_keys.empty() && use_backend_prefill_hc &&
+            hc_state_backend) {
             // Engram adds to the residual on the host: bring it over and back.
             ggml_backend_tensor_get(hc_state_backend, hc_state.data(), 0, sizeof(float) * hc_state.size());
         }
@@ -11625,7 +11627,8 @@ bool deepseek4_step_layer_range(
             }
             return false;
         }
-        if (!engram_done_on_device && !engram_keys.empty() && use_backend_prefill_hc && hc_state_backend) {
+        if (engram_layer && !engram_done_on_device && !engram_keys.empty() && use_backend_prefill_hc &&
+            hc_state_backend) {
             ggml_backend_tensor_set(prefill_hc_post_graph.residual_hc, hc_state.data(), 0,
                                     sizeof(float) * hc_state.size());
             hc_state_backend = prefill_hc_post_graph.residual_hc;

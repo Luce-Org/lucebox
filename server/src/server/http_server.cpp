@@ -8780,7 +8780,8 @@ bool HttpServer::send_all(SocketHandle fd, const void * data, size_t len) {
     const char * p = (const char *)data;
     size_t sent = 0;
     // Stall deadline resets on each successful write (ds4 pattern).
-    auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(30);
+    const std::chrono::seconds stall(config_.client_stall_s);
+    auto deadline = std::chrono::steady_clock::now() + stall;
     while (sent < len) {
         auto remaining = std::chrono::duration_cast<std::chrono::milliseconds>(
             deadline - std::chrono::steady_clock::now()).count();
@@ -8802,7 +8803,7 @@ bool HttpServer::send_all(SocketHandle fd, const void * data, size_t len) {
             return false;  // EPIPE, ECONNRESET, etc.
         }
         sent += n;
-        deadline = std::chrono::steady_clock::now() + std::chrono::seconds(30);
+        deadline = std::chrono::steady_clock::now() + stall;
     }
     return true;
 }
@@ -8871,7 +8872,7 @@ void HttpServer::maybe_send_job_heartbeat(
 
     // The scheduler also takes write_mu when it switches from prefill
     // heartbeats to buffered token output.  Never hold that shared mutex
-    // across send_all()'s 30-second stall window.
+    // across send_all()'s stall window.
     const auto result = http_detail::try_send_sse_heartbeat(
         job->fd, job->heartbeat_offset);
     if (result == http_detail::HeartbeatSendResult::Disconnected) {

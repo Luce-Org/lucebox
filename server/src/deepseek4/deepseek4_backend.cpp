@@ -1216,7 +1216,9 @@ bool DeepSeek4Backend::set_cluster(const cluster::ClusterConfig * cfg,
                 fc.rank = cfg->rank;
                 fc.size = cfg->size;
                 fc.hca = cfg->ib_hca.substr(0, cfg->ib_hca.find(':'));
-                fc.gid_index = cfg->gid_index > 0 ? cfg->gid_index : 1;
+                // 0 is a valid ibverbs GID index (soft RoCE uses the EUI64
+                // link-local GID); -1 keeps the historical default 1.
+                fc.gid_index = cfg->gid_index >= 0 ? cfg->gid_index : 1;
                 fc.bootstrap_host = cfg->head_host;
                 fc.bootstrap_port = cfg->head_port + 100;
                 fc.max_elems = 81920;   // q=6 verify: 6 x 5120 reduce, 6 x 12288 Engram broadcast
@@ -5697,6 +5699,9 @@ GenerateResult DeepSeek4Backend::generate_from_state(
         deepseek4_release_prefill_scratch(cache_, moe_hybrid_.get());
         if (!draft_swap_in()) {
             if (cluster_) {
+                // The other ranks have theirs back, so the ranks' prompt
+                // chunks would differ from here on: end the cluster.
+                if (cluster_->comm) cluster_->comm->abort();
                 result.fail(GenerateErrorCode::PrefillFailed, "DSpark drafter swap-in failed");
                 return result;
             }
@@ -5841,6 +5846,8 @@ GenerateResult DeepSeek4Backend::generate_from_state(
             const int feat_row = spec_drafter_->n_target_layers * w_.n_embd;
             const int win_len = feat_row > 0 ? (int) (spec_feat_window_.size() / feat_row) : 0;
             std::vector<int32_t> spec_toks;
+            size_t spec_sent = 0;
+            bool spec_stopped = false;
             spec_ran = true;
             // The DSpark API does not return the final target logits. Once it
             // advances the target cache, reject post-decode snapshots rather
@@ -5851,9 +5858,11 @@ GenerateResult DeepSeek4Backend::generate_from_state(
                     req.n_gen - 1, budget,
                     win_len > 0 ? spec_feat_window_.data() : nullptr, win_len,
                     spec_toks, &accept_rate,
-                    [&out_io](int32_t tok) {
+                    [&out_io, &spec_sent, &spec_stopped](int32_t tok) {
                         out_io.emit(tok);
-                        return !out_io.is_cancelled();
+                        ++spec_sent;
+                        spec_stopped = out_io.is_cancelled();
+                        return !spec_stopped;
                     },
                     (expert_runtime_.compute || expert_backend_)
                         ? moe_hybrid_.get() : nullptr,
@@ -5868,6 +5877,12 @@ GenerateResult DeepSeek4Backend::generate_from_state(
                 result.fail(GenerateErrorCode::DecodeFailed,
                             "DSpark speculative decode failed");
                 return result;
+            }
+            // A cluster head counts the rest of the block it stopped in, but
+            // its result holds only what was sent.
+            if (spec_stopped && spec_toks.size() > spec_sent) {
+                result.cluster_unsent = spec_toks.size() - spec_sent;
+                spec_toks.resize(spec_sent);
             }
             gen.insert(gen.end(), spec_toks.begin(), spec_toks.end());
         }

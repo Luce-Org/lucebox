@@ -123,7 +123,7 @@ private:
                                        const common::DaemonIO & io,
                                        int restore_slot);
     bool broadcast_op(BackendOpKind kind, std::vector<int64_t> args);
-    bool gather_reports(uint64_t request_id, uint32_t steps);
+    bool gather_reports(uint64_t request_id, uint32_t steps, uint32_t deadline_ms);
 
     // A dead peer used to be noticed only between forwards. With the
     // in-graph all-reduce nothing on the host waits for a
@@ -161,7 +161,9 @@ private:
     uint64_t                          head_compute_us_ = 0;
     std::thread                       watchdog_;
     std::atomic<bool>                 watchdog_stop_{false};
-    std::atomic<bool>                 request_in_flight_{false};
+    // The request the watchdog names when it ends the cluster: written by the
+    // request thread, read by the watchdog.
+    std::atomic<uint64_t>             watchdog_request_id_{0};
     std::atomic<bool>                 exit_scheduled_{false};
     ClusterHeadControl                control_;
     std::unique_ptr<IClusterComm>     comm_;
@@ -171,7 +173,7 @@ private:
     uint64_t                          next_request_id_ = 1;
     ClusterRequestReport              last_report_;
     bool                              initialized_ = false;
-    bool                              fatal_ = false;
+    std::atomic<bool>                 fatal_{false};   // the watchdog sets it too
     bool                              shut_down_ = false;
 };
 
