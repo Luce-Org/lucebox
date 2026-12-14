@@ -654,7 +654,6 @@ add_library(luce_common STATIC
     src/deepseek4/deepseek4_image_policy.cpp
     src/server/image_input.cpp
     src/flashprefill_q8.cpp
-    src/kv_cache.cpp
     src/kv_quant.cpp
     src/delta_net_chunked.cpp
     src/delta_net_specla.cpp
