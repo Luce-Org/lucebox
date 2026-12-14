@@ -1498,6 +1498,7 @@ GenerateResult Qwen4ExpBackend::run(const GenerateRequest & req, const DaemonIO 
     capture();
     auto inputs = pos < (int) req.prompt.size() ? prepare(pos) : Qwen4ExpInputs{};
     bool replay = false;   // the second tail pass: prompt chunks attend the pool densely
+    bool rewind_failed = false;
     auto tail_rewind = [&]() {
         if (!tail_snap.buf) return false;
         run_indexer_recall(recall_hook, tail_pos, &recall_scores);
@@ -1510,7 +1511,10 @@ GenerateResult Qwen4ExpBackend::run(const GenerateRequest & req, const DaemonIO 
         const bool ok = restore_qwen4exp_snapshot(backend_, tail_snap, cache_, nullptr, false, /*refill_pager=*/false);
         tail_log.stage = ok ? Q4TailStage::Rewound : Q4TailStage::RewindFailed;
         drop_tail();
-        if (!ok) return false;
+        if (!ok) {
+            rewind_failed = true;
+            return false;
+        }
         pos = tail_pos;
         tail_pos = -1;
         replay = true;
@@ -1590,9 +1594,17 @@ GenerateResult Qwen4ExpBackend::run(const GenerateRequest & req, const DaemonIO 
         }
         if (pending.valid()) inputs = pending.get();
     }
-    // A failed rewind leaves the first pass's state in place: the prefill is complete and the request goes on to
-    // generate, only the tail replay is missing.
-    tail_log.status = tail_log.stage == Q4TailStage::RewindFailed ? "no-replay" : "ok";
+    if (rewind_failed) {
+        // restore_qwen4exp_snapshot may have truncated the pager or partially overwritten device state before failing.
+        // Fail closed and reset cache state instead of decoding on corrupted state.
+        reset_qwen4exp_state(backend_, cache_);
+        tokens_.clear();
+        logits_.clear();
+        tail_log.status = "rewind-failed";
+        result.fail(GenerateErrorCode::PrefillFailed, "qwen4exp recall tail rewind failed");
+        return result;
+    }
+    tail_log.status = "ok";
     const auto t_pre1 = std::chrono::steady_clock::now();
     result.prefill_s = std::chrono::duration<double>(t_pre1 - t_pre0).count();
     if (req.n_gen <= 0) {

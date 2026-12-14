@@ -55,6 +55,19 @@ int main() {
         for (int k = 0; k < 8; ++k) assert(std::fabs(mv[(size_t)(10 + k)] - 2.01f) < 1e-4f);
         auto top8 = q4_recall_top(q4_recall_chunk_scores(mv), 8);
         for (int c : top8) assert(c >= 10 && c < 18);
+
+        // Mid-decode mode (blend_mean=false): preserves pure per-query max so a 1-query 4-hit spike across
+        // 16+ accumulated decode queries still clears min_votes=4.
+        auto mv_max = q4_recall_chunk_votes(mn, n_layers, n_q, budget, bpc, n_chunks, nullptr, /*blend_mean=*/false);
+        assert(mv_max[0] == 1.f);
+        for (int k = 0; k < 8; ++k) assert(mv_max[(size_t)(10 + k)] == 4.f);
+    }
+
+    // Exact newer-chunk tie-break in q4_recall_top even at high scores (192.f) across 4,000 chunks where float ULP > 1e-5.
+    {
+        std::vector<float> big(4000, 192.f);
+        auto top3 = q4_recall_top(big, 3);
+        assert(top3 == (std::vector<int>{3999, 3998, 3997}));
     }
 
     // Scores: integer votes, ties broken to the newer chunk, never overturning a vote difference.

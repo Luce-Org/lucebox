@@ -14,19 +14,22 @@
 namespace luce::common {
 
 // Votes per chunk. `ids` is [layer][query][budget] block ids (the indexer's ggml_top_k output, layer-major); block b
-// lies in chunk b / blocks_per_chunk. For each query we sum hits across all layers, then blend per-query max and mean:
-// V(c) = 0.5 * (max_q v_{q,c} + mean_q v_{q,c}), where v_{q,c} = sum_l |{b in topK_{l,q} : b < visible_q, floor(b/bpc)==c}|.
-// Keeping max_q prevents boilerplate across long/multi-needle spans from drowning a single needle's peak, while mean_q
-// breaks the max_q saturation ceiling (n_layers * bpc) so sustained multi-query consensus chunks win on coding prompts.
-// For n_queries == 1 (mid-decode probes), V(c) == v_{0,c}, preserving the exact per-query scale for q4_mid_decode_picks.
+// lies in chunk b / blocks_per_chunk. For each query we sum hits across all layers:
+// v_{q,c} = sum_l |{b in topK_{l,q} : b < visible_q, floor(b/bpc)==c}|.
+// When `blend_mean` is true (prompt recall), returns 0.5 * (max_q v_{q,c} + mean_q v_{q,c}): max_q prevents boilerplate
+// across long/multi-needle spans from drowning a single needle's peak, while mean_q breaks the max_q saturation ceiling
+// (n_layers * bpc) so sustained multi-query consensus chunks win on coding prompts.
+// When `blend_mean` is false (mid-decode probes over accumulated decode queries), returns max_q v_{q,c} so a strong
+// single-query hit still clears `min_votes` on the per-query scale.
 // `visible` (n_queries entries, optional) is each query's complete-block count: a pick at or past it is top-k padding
 // of an invisible (-inf) block and does not vote. Ids outside [0, n_chunks * blocks_per_chunk) are dropped.
 inline std::vector<float> q4_recall_chunk_votes(const std::vector<int32_t> & ids, int n_layers, int n_queries, int budget,
                                                 int blocks_per_chunk, int n_chunks,
-                                                const std::vector<int> * visible = nullptr) {
+                                                const std::vector<int> * visible = nullptr,
+                                                bool blend_mean = true) {
     std::vector<float> votes((size_t) std::max(0, n_chunks), 0.f);
     if (blocks_per_chunk <= 0 || n_chunks <= 0 || n_layers <= 0 || n_queries <= 0 || budget <= 0) return votes;
-    std::vector<float> qsum((size_t) n_chunks, 0.f);
+    std::vector<float> qsum((size_t) (blend_mean ? n_chunks : 0), 0.f);
     std::vector<float> qv((size_t) n_chunks, 0.f);
     std::vector<int> touched;
     touched.reserve((size_t) std::min<int64_t>((int64_t) n_layers * budget, n_chunks));
@@ -45,14 +48,16 @@ inline std::vector<float> q4_recall_chunk_votes(const std::vector<int32_t> & ids
         for (int c : touched) {
             const float v = qv[(size_t) c];
             if (v > votes[(size_t) c]) votes[(size_t) c] = v;
-            qsum[(size_t) c] += v;
+            if (blend_mean) qsum[(size_t) c] += v;
             qv[(size_t) c] = 0.f;
         }
         touched.clear();
     }
-    const float inv_q = 1.0f / (float) n_queries;
-    for (int c = 0; c < n_chunks; ++c) {
-        votes[(size_t) c] = 0.5f * (votes[(size_t) c] + qsum[(size_t) c] * inv_q);
+    if (blend_mean) {
+        const float inv_q = 1.0f / (float) n_queries;
+        for (int c = 0; c < n_chunks; ++c) {
+            votes[(size_t) c] = 0.5f * (votes[(size_t) c] + qsum[(size_t) c] * inv_q);
+        }
     }
     return votes;
 }
@@ -114,12 +119,15 @@ inline std::vector<float> q4_recall_chunk_scores(const std::vector<float> & vote
     return s;
 }
 
-// The n best chunks, best first.
+// The n best chunks, best first (exact ties broken toward newer chunks without relying on float ULP).
 inline std::vector<int> q4_recall_top(const std::vector<float> & scores, int n) {
     std::vector<int> idx(scores.size());
     std::iota(idx.begin(), idx.end(), 0);
     n = std::min<int>(n, (int) idx.size());
-    std::partial_sort(idx.begin(), idx.begin() + n, idx.end(), [&](int a, int b) { return scores[(size_t) a] > scores[(size_t) b]; });
+    std::partial_sort(idx.begin(), idx.begin() + n, idx.end(), [&](int a, int b) {
+        const float sa = scores[(size_t) a], sb = scores[(size_t) b];
+        return sa != sb ? sa > sb : a > b;
+    });
     idx.resize((size_t) n);
     return idx;
 }

@@ -5558,7 +5558,7 @@ int qwen4exp_mid_decode_recall(ggml_backend_t backend, const Qwen4ExpWeights & w
     std::vector<int> visible((size_t) picks.queries);
     for (int t = 0; t < picks.queries; ++t) visible[(size_t) t] = (picks.pos0 + t + 1) / picks.ratio;
     const std::vector<float> votes = q4_recall_chunk_votes(picks.ids, picks.layers, picks.queries, picks.budget, bpc,
-                                                           n_chunks, &visible);
+                                                           n_chunks, &visible, /*blend_mean=*/false);
     const int sink = pager->sink_chunks();
     const std::vector<int> to_page = q4_mid_decode_picks(
         live_scores, votes, prompt_chunks, sink, max_page_ins, /*decay=*/0.90f, /*min_votes=*/4.f,
