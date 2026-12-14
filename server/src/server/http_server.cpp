@@ -1117,6 +1117,39 @@ static size_t json_array_size(const json & value) {
     return value.is_array() ? value.size() : 0;
 }
 
+int resolve_max_output_tokens_ceiling(
+        int default_max_tokens, int complex_problem_max_tokens,
+        int max_ctx, bool cli_set_default_max_tokens) {
+    int ceiling = default_max_tokens;
+    if (!cli_set_default_max_tokens && complex_problem_max_tokens > ceiling) {
+        ceiling = complex_problem_max_tokens;
+    }
+    if (max_ctx > 0 && ceiling > max_ctx) {
+        ceiling = max_ctx;
+    }
+    return ceiling;
+}
+
+void resolve_request_max_output(
+        const json & body, const ServerConfig & config, ParsedRequest & req) {
+    // Accept the output-token names used by each supported API dialect.
+    // Default when the client omits all three: --default-max-tokens, so
+    // thinking-budget requests that omit max_tokens keep headroom for the
+    // visible reply after thinking.
+    req.max_output = resolve_max_output_tokens(body, config.default_max_tokens);
+    req.max_output_from_client = resolve_max_output_tokens(body, 0) > 0;
+    // Spec §4.4: clamp request max_tokens to the server's combined ceiling
+    // (card complex_problem_max_tokens when higher than default_max_tokens,
+    // explicit --default-max-tokens cap, bounded by max_ctx).
+    const int ceiling = config.effective_max_output_ceiling();
+    if (req.max_output > ceiling) {
+        std::fprintf(stderr,
+            "[server] max_tokens=%d clamped to max_output_tokens_ceiling=%d\n",
+            req.max_output, ceiling);
+        req.max_output = ceiling;
+    }
+}
+
 int resolve_max_output_tokens(const json & body, int default_max_tokens) {
     // OpenAI-compatible clients (e.g. PocketPal's "Unlimited") send
     // max_completion_tokens: -1 to mean "no explicit limit"; 0 is also
@@ -2995,7 +3028,7 @@ json pflash_passthrough_body(
         const std::string & upstream_model, int effective_max_output) {
     json body = req.raw_body;
     body["model"] = upstream_model;
-    if (effective_max_output > 0 && effective_max_output < req.max_output) {
+    if (effective_max_output > 0) {
         body["max_tokens"] = effective_max_output;
         body.erase("max_completion_tokens");
         body.erase("max_output_tokens");
@@ -3109,20 +3142,7 @@ bool HttpServer::parse_common_request_fields(
         return false;
     }
 
-    // Accept the output-token names used by each supported API dialect.
-    // Default when the client omits all three: --default-max-tokens, so
-    // thinking-budget requests that omit max_tokens keep headroom for the
-    // visible reply after thinking.
-    req.max_output =
-        resolve_max_output_tokens(body, config_.default_max_tokens);
-    req.max_output_from_client = resolve_max_output_tokens(body, 0) > 0;
-    // Spec §4.4: clamp request max_tokens to --default-max-tokens.
-    if (req.max_output > config_.default_max_tokens) {
-        std::fprintf(stderr,
-            "[server] max_tokens=%d clamped to default_max_tokens=%d\n",
-            req.max_output, config_.default_max_tokens);
-        req.max_output = config_.default_max_tokens;
-    }
+    resolve_request_max_output(body, config_, req);
 
     req.sampler = parse_request_sampler(body, config_.sampler_defaults);
     if (body.contains("tools")) req.tools = body["tools"];
@@ -3240,6 +3260,7 @@ void apply_request_reasoning(
     int request_reply_budget = -1;
     int effort_phase1_cap = -1;
     bool effort_set = false;
+    bool effort_is_complex = false;
     bool client_chose_thinking = false;
     std::string normalized_effort;
 
@@ -3254,6 +3275,7 @@ void apply_request_reasoning(
         if (effort == "none" || (effort == "off" && codec && codec->off_disables_thinking())) {
             enable_thinking = false;
             normalized_effort.clear();
+            effort_is_complex = false;
             effort_set = true;
             return;
         }
@@ -3268,6 +3290,7 @@ void apply_request_reasoning(
         normalized_effort = codec ? codec->template_effort(tier) : tier;
 
         effort_phase1_cap = tier_value;
+        effort_is_complex = (tier == "x-high" || tier == "max");
         effort_set = true;
         enable_thinking = true;
         // Spec §4.2: reasoning effort activates the budget envelope.
@@ -3395,10 +3418,26 @@ void apply_request_reasoning(
                 request_budget_tokens, config.think_max_tokens);
         }
     } else if (req.thinking_opt_in && effort_set) {
-        // Spec §4.4: effective cap is min(tier value, max_tokens - reply
-        // reserve). Tier values can legitimately exceed default_max_tokens;
-        // clients that want the full tier budget must pass an explicit
-        // max_tokens. Otherwise we narrow silently to fit.
+        // Spec §4.4: when the client omitted max_tokens (leaving req.max_output
+        // at default_max_tokens) and selected a complex tier ("x-high"/"max")
+        // backed by a higher card ceiling (complex_problem_max_tokens), expand
+        // req.max_output up to tier + reply reserve (bounded by the ceiling) so
+        // the tier is not silently narrowed. Explicit client max_tokens and
+        // non-complex tiers (low/medium/high) are never raised.
+        if (!req.max_output_from_client &&
+            effort_is_complex &&
+            req.max_output == config.default_max_tokens &&
+            effort_phase1_cap > 0) {
+            const int64_t tier_needed =
+                (int64_t) effort_phase1_cap +
+                (int64_t) (std::max)(0, config.hard_limit_reply_budget);
+            const int ceiling = config.effective_max_output_ceiling();
+            const int target = (int) (std::min)(tier_needed, (int64_t) ceiling);
+            if (target > req.max_output) {
+                req.max_output = target;
+            }
+        }
+        // Effective cap is min(tier value, max_tokens - reply reserve).
         const int reply_reserve = luce::common::reply_reserve_within(
             config.hard_limit_reply_budget, req.max_output);
         const int max_output_phase1_room =

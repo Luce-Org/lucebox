@@ -7201,6 +7201,194 @@ TEST_CASE(ServerUnitFixture, test_max_output_alias_precedence_ignores_shadowed_i
         resolve_max_output_tokens({{"max_completion_tokens", 8}}, 400) == 8);
 }
 
+TEST_CASE(ServerUnitFixture, test_complex_max_tokens_ceiling_and_effort_tier_headroom) {
+    auto resolve = [&](const json & body, const ServerConfig & cfg) {
+        ParsedRequest req;
+        req.raw_body = body;
+        resolve_request_max_output(body, cfg, req);
+        apply_request_reasoning(body, cfg, req);
+        return req;
+    };
+
+    // 1. Real Qwen4-35B-A3B card geometry with the real "qwen4" codec:
+    //    max_tokens=32768, complex_problem_max_tokens=81920, reply=8192.
+    ServerConfig card_cfg;
+    card_cfg.arch = "qwen4exp";
+    card_cfg.chat_codec = "qwen4";
+    card_cfg.max_ctx = 262144;
+    card_cfg.default_max_tokens = 32768;
+    card_cfg.hard_limit_reply_budget = 8192;
+    card_cfg.think_max_tokens = 24576;
+    card_cfg.effort_tiers.low = 3072;
+    card_cfg.effort_tiers.medium = 12288;
+    card_cfg.effort_tiers.high = 24576;
+    card_cfg.effort_tiers.x_high = 49152;
+    card_cfg.effort_tiers.max = 73728;
+    card_cfg.max_output_tokens_ceiling = resolve_max_output_tokens_ceiling(
+        card_cfg.default_max_tokens, /*complex_problem_max_tokens=*/81920,
+        card_cfg.max_ctx, /*cli_set_default_max_tokens=*/false);
+    TEST_ASSERT(card_cfg.max_output_tokens_ceiling == 81920);
+    TEST_ASSERT(card_cfg.effective_max_output_ceiling() == 81920);
+
+    // Standard omitted max_tokens + high effort keeps default_max_tokens (32768).
+    {
+        const ParsedRequest req = resolve({{"reasoning_effort", "high"}}, card_cfg);
+        TEST_ASSERT(!req.max_output_from_client);
+        TEST_ASSERT(req.max_output == 32768);
+        TEST_ASSERT(req.per_req_phase1_cap == 24576);
+    }
+
+    // Omitted max_tokens + x-high expands combined cap to 49152 + 8192 = 57344.
+    {
+        const ParsedRequest req = resolve({{"reasoning_effort", "x-high"}}, card_cfg);
+        TEST_ASSERT(!req.max_output_from_client);
+        TEST_ASSERT(req.max_output == 57344);
+        TEST_ASSERT(req.per_req_phase1_cap == 49152);
+    }
+
+    // Omitted max_tokens + max effort (client or server default) reaches full 73728 tier.
+    {
+        const ParsedRequest req = resolve({{"reasoning_effort", "max"}}, card_cfg);
+        TEST_ASSERT(!req.max_output_from_client);
+        TEST_ASSERT(req.max_output == 81920);
+        TEST_ASSERT(req.per_req_phase1_cap == 73728);
+    }
+    {
+        ServerConfig default_max_cfg = card_cfg;
+        default_max_cfg.default_reasoning_effort = "max";
+        const ParsedRequest req = resolve(json::object(), default_max_cfg);
+        TEST_ASSERT(!req.max_output_from_client);
+        TEST_ASSERT(req.max_output == 81920);
+        TEST_ASSERT(req.per_req_phase1_cap == 73728);
+    }
+
+    // Explicit max_tokens=81920 + max effort is NOT clamped down to default_max_tokens (32768).
+    {
+        const ParsedRequest req = resolve({
+            {"max_tokens", 81920},
+            {"reasoning_effort", "max"},
+        }, card_cfg);
+        TEST_ASSERT(req.max_output_from_client);
+        TEST_ASSERT(req.max_output == 81920);
+        TEST_ASSERT(req.per_req_phase1_cap == 73728);
+    }
+
+    // Explicit max_tokens above complex_problem_max_tokens still clamps at 81920.
+    {
+        const ParsedRequest req = resolve({
+            {"max_tokens", 120000},
+            {"reasoning_effort", "max"},
+        }, card_cfg);
+        TEST_ASSERT(req.max_output_from_client);
+        TEST_ASSERT(req.max_output == 81920);
+        TEST_ASSERT(req.per_req_phase1_cap == 73728);
+    }
+
+    // Explicit client max_tokens=32768 is respected and narrows the max tier to 24576.
+    {
+        const ParsedRequest req = resolve({
+            {"max_tokens", 32768},
+            {"reasoning_effort", "max"},
+        }, card_cfg);
+        TEST_ASSERT(req.max_output_from_client);
+        TEST_ASSERT(req.max_output == 32768);
+        TEST_ASSERT(req.per_req_phase1_cap == 24576);
+    }
+
+    // 2. Explicit CLI --default-max-tokens stays strictly enforced (never bypassed
+    //    by card complex_problem_max_tokens or effort tiers).
+    {
+        ServerConfig strict_cfg = card_cfg;
+        strict_cfg.default_max_tokens = 32768;
+        strict_cfg.max_output_tokens_ceiling = resolve_max_output_tokens_ceiling(
+            strict_cfg.default_max_tokens, /*complex_problem_max_tokens=*/81920,
+            strict_cfg.max_ctx, /*cli_set_default_max_tokens=*/true);
+        TEST_ASSERT(strict_cfg.max_output_tokens_ceiling == 32768);
+        TEST_ASSERT(strict_cfg.effective_max_output_ceiling() == 32768);
+
+        const ParsedRequest omitted = resolve({{"reasoning_effort", "max"}}, strict_cfg);
+        TEST_ASSERT(omitted.max_output == 32768);
+        TEST_ASSERT(omitted.per_req_phase1_cap == 24576);
+
+        const ParsedRequest explicit_big = resolve({
+            {"max_tokens", 81920},
+            {"reasoning_effort", "none"},
+        }, strict_cfg);
+        TEST_ASSERT(explicit_big.max_output == 32768);
+    }
+
+    // 3. Card ceiling stays bounded by complex_problem_max_tokens (Qwen3.6 card:
+    //    max_tokens=32768, complex=81920, reply=4096, high=32256, max=81408).
+    //    high must NOT expand above 32768, and max must NOT exceed 81920.
+    {
+        ServerConfig q36_cfg;
+        q36_cfg.arch = "qwen35";
+        q36_cfg.max_ctx = 131072;
+        q36_cfg.default_max_tokens = 32768;
+        q36_cfg.hard_limit_reply_budget = 4096;
+        q36_cfg.think_max_tokens = 28672;
+        q36_cfg.effort_tiers.high = 32256;
+        q36_cfg.effort_tiers.max = 81408;
+        q36_cfg.max_output_tokens_ceiling = resolve_max_output_tokens_ceiling(
+            q36_cfg.default_max_tokens, /*complex_problem_max_tokens=*/81920,
+            q36_cfg.max_ctx, /*cli_set_default_max_tokens=*/false);
+        TEST_ASSERT(q36_cfg.max_output_tokens_ceiling == 81920);
+
+        const ParsedRequest high_req = resolve({{"reasoning_effort", "high"}}, q36_cfg);
+        TEST_ASSERT(high_req.max_output == 32768);
+        TEST_ASSERT(high_req.per_req_phase1_cap == 28672);
+
+        const ParsedRequest max_req = resolve({{"reasoning_effort", "max"}}, q36_cfg);
+        TEST_ASSERT(max_req.max_output == 81920);
+        TEST_ASSERT(max_req.per_req_phase1_cap == 77824);
+    }
+
+    // 4. Small max_ctx < default_max_tokens is preserved by effective_max_output_ceiling().
+    {
+        ServerConfig small_ctx_cfg = card_cfg;
+        small_ctx_cfg.max_ctx = 8192;
+        small_ctx_cfg.max_output_tokens_ceiling = resolve_max_output_tokens_ceiling(
+            small_ctx_cfg.default_max_tokens, /*complex_problem_max_tokens=*/81920,
+            small_ctx_cfg.max_ctx, /*cli_set_default_max_tokens=*/false);
+        TEST_ASSERT(small_ctx_cfg.max_output_tokens_ceiling == 8192);
+        TEST_ASSERT(small_ctx_cfg.effective_max_output_ceiling() == 8192);
+
+        const ParsedRequest req = resolve({{"reasoning_effort", "max"}}, small_ctx_cfg);
+        TEST_ASSERT(req.max_output == 8192);
+    }
+
+    // 5. PFlash passthrough forwards the resolved/clamped/expanded output cap and
+    //    clears conflicting aliases instead of forwarding raw client max_tokens.
+    {
+        const ParsedRequest clamped = resolve({
+            {"model", "m"},
+            {"max_completion_tokens", 120000},
+            {"reasoning_effort", "max"},
+        }, card_cfg);
+        const json fwd_clamped =
+            http_detail::pflash_passthrough_body(card_cfg, clamped, "up", clamped.max_output);
+        TEST_ASSERT(fwd_clamped["max_tokens"] == 81920);
+        TEST_ASSERT(!fwd_clamped.contains("max_completion_tokens"));
+
+        const ParsedRequest expanded = resolve({
+            {"model", "m"},
+            {"reasoning_effort", "max"},
+        }, card_cfg);
+        const json fwd_expanded =
+            http_detail::pflash_passthrough_body(card_cfg, expanded, "up", expanded.max_output);
+        TEST_ASSERT(fwd_expanded["max_tokens"] == 81920);
+    }
+
+    // 6. Overflow safety when hard_limit_reply_budget is huge (INT_MAX).
+    {
+        ServerConfig overflow_cfg = card_cfg;
+        overflow_cfg.hard_limit_reply_budget = INT_MAX;
+        const ParsedRequest req = resolve({{"reasoning_effort", "max"}}, overflow_cfg);
+        TEST_ASSERT(req.max_output == 81920);
+        TEST_ASSERT(req.per_req_phase1_cap == 40960);
+    }
+}
+
 
 static ServerConfig deepseek_reasoning_test_config() {
     ServerConfig config;

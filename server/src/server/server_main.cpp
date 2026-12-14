@@ -2391,10 +2391,10 @@ static int load_model(ModelOptions & model, LoadedModel & loaded, bool multi_mod
     // This is intentionally *not* clamped to think_max_tokens / default_
     // max_tokens: effort tiers are phase-1 budgets, and the card's
     // complex_problem_max_tokens can legitimately exceed default_max_tokens
-    // (Qwen3.6's card says max=81408 with default=32768). A request that
-    // wants to use such a tier must also pass an explicit max_tokens large
-    // enough to cover it (see spec §4.4); the request parser narrows the
-    // effective phase-1 cap when max_tokens is smaller.
+    // (Qwen4-35B's card has max=73728 / complex=81920 with default=32768).
+    // Requests selecting x-high/max without an explicit max_tokens expand up
+    // to max_output_tokens_ceiling, while explicit smaller max_tokens narrow
+    // the effective phase-1 cap (see spec §4.4).
     const int tier_ceiling = std::max(0,
         sconfig.max_ctx - sconfig.hard_limit_reply_budget);
     std::fprintf(stderr,
@@ -2415,6 +2415,17 @@ static int load_model(ModelOptions & model, LoadedModel & loaded, bool multi_mod
     clamp_tier("high",   sconfig.effort_tiers.high);
     clamp_tier("x-high", sconfig.effort_tiers.x_high);
     clamp_tier("max",    sconfig.effort_tiers.max);
+
+    // Combined output ceiling for request max_tokens clamping (spec §4.4):
+    // when using the model card's default_max_tokens, admit up to the card's
+    // complex_problem_max_tokens (bounded by max_ctx) so x-high/max tiers work
+    // without overriding --default-max-tokens. Explicit CLI --default-max-tokens
+    // (or --max-tokens) always stays a strict ceiling.
+    sconfig.max_output_tokens_ceiling = resolve_max_output_tokens_ceiling(
+        sconfig.default_max_tokens,
+        card.complex_problem_max_tokens,
+        sconfig.max_ctx,
+        cli_set.default_max_tokens);
 
     // Spark day-one bootstrap: --spark with no profile yet -> warm the placement
     // from local agent history (Claude Code + Codex) before serving so the first
