@@ -242,31 +242,21 @@ static bool qwen35_empty_visible_output(const std::vector<int32_t> & tokens,
     return true;
 }
 
-// Drafters trained on explicit target layers (GGUF dflash.target_layer_ids)
-// override the evenly-spaced derivation: capturing different layers than the
-// drafter was trained on silently destroys acceptance.
-static void apply_drafter_capture_layer_ids(const DraftWeights & dw, TargetWeights & w) {
-    if (dw.capture_layer_ids.empty()) return;
-    const int n = (int)dw.capture_layer_ids.size();
-    bool ok = (n == w.n_capture_layers);
-    for (int k = 0; ok && k < n; k++)
-        ok = dw.capture_layer_ids[k] >= 0 && dw.capture_layer_ids[k] < w.n_layer;
-    if (!ok) {
-        std::fprintf(stderr,
-            "[draft]  drafter target_layer_ids invalid (n=%d, slots=%d); "
-            "keeping derived capture layers\n", n, w.n_capture_layers);
-        return;
+// The target captures the layers the drafter was trained on: capturing
+// different layers silently destroys acceptance.
+static bool apply_drafter_capture_layer_ids(const DraftWeights & dw, TargetWeights & w) {
+    const std::vector<int> before = w.capture_layer_ids;
+    std::string err;
+    if (!resolve_drafter_capture_layers(dw, w, err)) {
+        set_last_error(err);
+        return false;
     }
-    bool changed = false;
-    for (int k = 0; k < n; k++) {
-        changed |= w.capture_layer_ids[k] != dw.capture_layer_ids[k];
-        w.capture_layer_ids[k] = dw.capture_layer_ids[k];
-    }
-    if (changed) {
-        std::printf("[draft]  target capture layers from drafter GGUF:");
-        for (int k = 0; k < n; k++) std::printf(" %d", w.capture_layer_ids[k]);
+    if (w.capture_layer_ids != before) {
+        std::printf("[draft]  target capture layers from drafter:");
+        for (int id : w.capture_layer_ids) std::printf(" %d", id);
         std::printf("\n");
     }
+    return true;
 }
 
 // ── Construction / destruction ──────────────────────────────────────────
@@ -376,7 +366,10 @@ bool Qwen35Backend::init() {
             return false;
         }
         std::printf("[draft]  loaded\n");
-        apply_drafter_capture_layer_ids(dw_, w_);
+        if (!apply_drafter_capture_layer_ids(dw_, w_)) {
+            std::fprintf(stderr, "draft load: %s\n", luce_last_error());
+            return false;
+        }
 
         if (cfg_.draft_swa_window > 0) {
             const DraftSwaOverrideResult swa =
@@ -1166,6 +1159,14 @@ bool Qwen35Backend::unpark(ParkTarget target) {
             return false;
         }
         kvflash_drafter_failed_ = false;   // fresh VRAM: allow a retry
+        // The reload derived the capture layers again; a resident drafter
+        // still reads its own.
+        if (dw_.ctx && !apply_drafter_capture_layer_ids(dw_, w_)) {
+            std::fprintf(stderr, "[unpark] target: %s\n", luce_last_error());
+            free_target_weights(w_);
+            vision_.reset();
+            return false;
+        }
         target_parked_ = false;
         std::printf("[unpark] target restored\n"); std::fflush(stdout);
     }
@@ -1191,7 +1192,10 @@ bool Qwen35Backend::unpark(ParkTarget target) {
                 std::fprintf(stderr, "[unpark] draft: %s\n", luce_last_error());
                 return false;
             }
-            apply_drafter_capture_layer_ids(dw_, w_);
+            if (!apply_drafter_capture_layer_ids(dw_, w_)) {
+                std::fprintf(stderr, "[unpark] draft: %s\n", luce_last_error());
+                return false;
+            }
             // Re-apply rope overrides after reload.
             if (dw_.rope_theta != w_.rope_theta && w_.rope_theta > 0.0f)
                 dw_.rope_theta = w_.rope_theta;

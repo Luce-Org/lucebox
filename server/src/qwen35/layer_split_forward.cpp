@@ -269,7 +269,7 @@ bool run_qwen35_layer_split_forward(
 
         const bool is_attn = (((il + 1) % embed_source.full_attention_interval) == 0);
         const bool owns_ssm_rollback_layer = !is_attn;
-        const int capture_idx = target_capture_index(embed_source.capture_layer_ids,
+        const int capture_idx = target_capture_index(embed_source.capture_layer_ids.data(),
                                                      embed_source.n_capture_layers, il);
         const bool owns_feature_tap = capture_idx >= 0;
         const bool has_ssm_rollback_storage = owns_ssm_rollback_layer &&
@@ -463,7 +463,7 @@ bool run_qwen35_layer_split_layers_from_activation(
 
         const bool is_attn = (((il + 1) % shard->weights.full_attention_interval) == 0);
         const bool owns_ssm_rollback_layer = !is_attn;
-        const int capture_idx = target_capture_index(shard->weights.capture_layer_ids,
+        const int capture_idx = target_capture_index(shard->weights.capture_layer_ids.data(),
                                                      shard->weights.n_capture_layers, il);
         const bool owns_feature_tap = capture_idx >= 0;
         const bool has_ssm_rollback_storage = owns_ssm_rollback_layer &&
