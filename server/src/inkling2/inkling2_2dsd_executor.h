@@ -164,9 +164,6 @@ bool inkling2_2dsd_run(
     Inkling2TwoDSDStats & stats,
     std::string & error);
 
-// Parse stage string ("stage1", "stage2a", "stage2b") and env overrides.
-Inkling2TwoDSDConfig inkling2_2dsd_config_from_env(int R, int block_size);
-
 // Concurrency-adaptive 2DSD config scaling confidence & block width with active slot count `N`
 // to keep combined MoE batch width in the optimal 24..48 cell sweet spot.
 Inkling2TwoDSDConfig inkling2_2dsd_config_for_concurrency(int R, int block_size, int active_slots);

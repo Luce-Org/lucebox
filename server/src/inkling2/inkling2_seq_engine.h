@@ -8,9 +8,9 @@
 
 #pragma once
 
-#include "common/concurrency/paged_kv_pool.h"
-#include "common/concurrency/seq_engine.h"
-#include "common/concurrency/seq_slot_manager.h"
+#include "common/batching/batch_engine.h"
+#include "common/batching/batch_slot_manager.h"
+#include "common/batching/paged_kv_pool.h"
 #include "inkling2_2dsd_executor.h"
 #include "inkling2_cache.h"
 #include "inkling2_internal.h"
@@ -20,7 +20,7 @@
 
 namespace luce::common {
 
-class Inkling2SeqEngine final : public SeqEngine {
+class Inkling2SeqEngine final : public BatchEngine {
 public:
     Inkling2SeqEngine(ggml_backend_t target_backend,
                       const Inkling2Weights & weights,
@@ -64,7 +64,7 @@ private:
     int n_slots_ = 1;
     int prefill_chunk_ = 512;
     PagedKvPool pool_;
-    SeqSlotManager slots_;
+    BatchSlotManager slots_;
     std::vector<Inkling2Cache> slot_caches_;
     std::vector<std::unique_ptr<SlotState>> slot_state_;
 };

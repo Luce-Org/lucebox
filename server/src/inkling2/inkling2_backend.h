@@ -105,7 +105,7 @@ public:
     void free_drafter() override;
     bool pflash_gives_candidate_scores() const override { return true; }
 
-    SeqEngine * seq_engine() override { return seq_engine_.get(); }
+    BatchEngine * batch_engine() override { return seq_engine_.get(); }
 
     void shutdown() override;
 
@@ -124,7 +124,7 @@ private:
     ggml_backend_t        snap_backend_   = nullptr;
     Inkling2Weights       weights_;
     Inkling2Cache         cache_;
-    std::unique_ptr<SeqEngine> seq_engine_;
+    std::unique_ptr<BatchEngine> seq_engine_;
     int                   chunk_          = 512;
     int                   fitted_max_ctx_ = 0;
     int                   fitted_remote_split_pos_ = -1;

@@ -3,7 +3,6 @@
 
 #include "inkling2_2dsd_graph.h"
 #include "inkling2_2dsd_draft.h"
-#include "common/cuda_graph_overrides.h"
 
 #include "common/step_graph.h"
 #include "ggml-cuda.h"
@@ -184,11 +183,6 @@ static ggml_tensor * make_tree_prefill_clone_coda(
     set_op_i32(res, 2, n_tokens);
     set_op_i32(res, 3, swa_window);
     return res;
-}
-
-static bool batch_invariant_2dsd_enabled() {
-    const char * e = std::getenv("LUCE_BATCH_INVARIANT");
-    return (e != nullptr && std::atoi(e) != 0);
 }
 
 static ggml_tensor * make_exact_gpu_top_cands(ggml_context * c, ggml_tensor * logits, float temp) {
@@ -1016,7 +1010,6 @@ static StagedPhaseInputs stage_phase_rows(
         const int plane     = planes[r];
         const int plane_eff = ss * n_planes_phase + plane;
         const int flg       = flags_in[r];
-        const int ext       = extra_in[r];
         int32_t * mt = st.meta.data() + (size_t) r * m_stride;
 
         mt[0] = nd.slot;
@@ -1073,8 +1066,7 @@ static bool run_phase(
         std::vector<int32_t> * out_greedy = nullptr,
         Inkling2TwoDSDAdvanceSampleOut * out_sample = nullptr) {
     auto & tc = cache.tree;
-    const bool batch_inv = batch_invariant_2dsd_enabled();
-    const bool use_split = !batch_inv && allow_split && w.expert_backend && w.split_exp > 0 &&
+    const bool use_split = allow_split && w.expert_backend && w.split_exp > 0 &&
                            st.row_b >= kDual2DSDMinRows && st.row_b <= 64;
     const auto key = std::make_tuple(phase_id, st.row_b, st.path_b, has_later ? 1 : 0, use_split ? 1 : 0);
     auto & g = tc.phase_graphs[key];
@@ -1108,7 +1100,6 @@ static bool run_phase(
 
     ggml_status status = GGML_STATUS_SUCCESS;
     {
-        const ScopedCudaGraphOverrides inv_guard(false, 0, false, 0, /*mmvq_batch_invariant=*/batch_inv);
         if (g.sched) {
             status = ggml_backend_sched_graph_compute_async(g.sched, g.gf);
             // Only issue Strix idle hold on Coda (or when explicitly synced) to keep Strix warm across
@@ -1745,8 +1736,7 @@ bool inkling2_2dsd_advance_nodes_batched(
         }
     }
     if (!fresh_rows.empty()) {
-        std::vector<int> fresh_extra(fresh_rows.size(), 0);
-        auto st = stage_phase_rows(fresh_rows, fresh_planes, fresh_flags, fresh_extra,
+        auto st = stage_phase_rows(fresh_rows, fresh_planes, fresh_flags,
                                    tc.max_nodes, prefix_lens, n_seq_slots, /*n_planes_phase=*/1);
         if (!run_phase(target_backend, w, multi_cache, /*phase_id=*/0, st,
                        prefix_lens, n_seq_slots, (int) fresh_rows.size(), /*has_later=*/false, allow_split)) {
@@ -1769,8 +1759,7 @@ bool inkling2_2dsd_advance_nodes_batched(
         all_flags.push_back(flg);
     }
     {
-        std::vector<int> all_extra(all_rows.size(), 0);
-        auto st = stage_phase_rows(all_rows, all_planes, all_flags, all_extra,
+        auto st = stage_phase_rows(all_rows, all_planes, all_flags,
                                    tc.max_nodes, prefix_lens, n_seq_slots, /*n_planes_phase=*/w.n_passes);
         if (!run_phase(target_backend, w, multi_cache, /*phase_id=*/1, st,
                        prefix_lens, n_seq_slots, (int) all_rows.size(), any_later, allow_split)) {
@@ -1791,8 +1780,7 @@ bool inkling2_2dsd_advance_nodes_batched(
         }
     }
     if (!read_rows.empty()) {
-        std::vector<int> read_extra(read_rows.size(), 0);
-        auto st = stage_phase_rows(read_rows, read_planes, read_flags, read_extra,
+        auto st = stage_phase_rows(read_rows, read_planes, read_flags,
                                    tc.max_nodes, prefix_lens, n_seq_slots, /*n_planes_phase=*/tc.n_depths);
         std::vector<int32_t> greedy_out;
         if (!run_phase(target_backend, w, multi_cache, /*phase_id=*/2, st,

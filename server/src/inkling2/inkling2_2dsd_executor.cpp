@@ -25,22 +25,19 @@ Inkling2TwoDSDConfig inkling2_2dsd_default_config(int R, int block_size) {
 }
 
 Inkling2TwoDSDConfig inkling2_2dsd_config_for_concurrency(int R, int block_size, int active_slots) {
-    Inkling2TwoDSDConfig cfg = inkling2_2dsd_config_from_env(R, block_size);
-    const bool explicit_conf  = (std::getenv("LUCE_INKLING2_2DSD_CONF") != nullptr);
-    const bool explicit_k     = (std::getenv("LUCE_INKLING2_2DSD_K") != nullptr);
-    const bool explicit_stage = (std::getenv("LUCE_INKLING2_2DSD_STAGE") != nullptr);
+    Inkling2TwoDSDConfig cfg = inkling2_2dsd_default_config(R, block_size);
     if (active_slots <= 1) {
         return cfg;
     }
     if (active_slots >= 8) {
-        if (!explicit_stage) cfg.stage = Inkling2TwoDSDStage::Stage1;
-        if (!explicit_k)     cfg.k = 1; // depth-only pipelining: ~3 cells/slot -> 24+ cells across 8 slots, 0 draft cost!
-        if (!explicit_conf)  cfg.draft_confidence = 0.0f;
+        cfg.stage = Inkling2TwoDSDStage::Stage1;
+        cfg.k = 1; // depth-only pipelining: ~3 cells/slot -> 24+ cells across 8 slots, 0 draft cost!
+        cfg.draft_confidence = 0.0f;
     } else if (active_slots >= 4) {
-        if (!explicit_k)    cfg.k = std::min(cfg.k, 6);
-        if (!explicit_conf) cfg.draft_confidence = std::max(cfg.draft_confidence, 0.75f);
+        cfg.k = std::min(cfg.k, 6);
+        cfg.draft_confidence = std::max(cfg.draft_confidence, 0.75f);
     } else { // 2..3 active slots
-        if (!explicit_conf) cfg.draft_confidence = std::max(cfg.draft_confidence, 0.65f);
+        cfg.draft_confidence = std::max(cfg.draft_confidence, 0.65f);
     }
     return cfg;
 }
@@ -131,7 +128,6 @@ struct TrieState {
         nd.role           = role;
         nd.growing        = true;
         nd.proposal_depth = proposal_depth;
-        nd.readouts.assign((size_t) cfg.R + 1, -1);
         const int nid = nd.id;
         nodes.emplace(nid, std::move(nd));
         if (parent_id >= 0) {
@@ -493,7 +489,6 @@ struct TrieState {
         const auto td1 = std::chrono::steady_clock::now();
         stats.draft_s += std::chrono::duration<double>(td1 - td0).count();
         ++stats.drafter_batches;
-        stats.drafter_calls += (long long) reqs.size();
 
         apply_draft_outs(plan_heads, plan_widths, outs);
         return true;
@@ -528,13 +523,14 @@ uint32_t Inkling2TwoDSDSession::readout_mask() const {
 }
 
 bool Inkling2TwoDSDSession::seed_cursor(int32_t first_token, int prefix_len_before_first, std::string & error) {
+    (void) prefix_len_before_first;
     auto & trie = impl_->trie;
     trie.cursor_id = trie.add_child(-1, first_token, NodeRole::Main, trie.cfg.R);
     if (trie.cursor_id < 0) {
         error = "inkling2_2dsd: failed to allocate initial cursor node";
         return false;
     }
-    trie.queue_anchor(trie.cursor_id, prefix_len_before_first, trie.cfg.R);
+    trie.queue_anchor(trie.cursor_id, trie.cfg.R);
     return true;
 }
 
@@ -700,7 +696,6 @@ bool inkling2_2dsd_run(
         const auto td1 = std::chrono::steady_clock::now();
         stats.draft_s += std::chrono::duration<double>(td1 - td0).count();
         ++stats.drafter_batches;
-        stats.drafter_calls += (long long) reqs.size();
         session.apply_draft_outs(heads, widths, outs);
         return true;
     };

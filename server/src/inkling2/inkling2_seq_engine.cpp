@@ -71,11 +71,7 @@ static bool try_build_exact_cands_row(const int32_t * rc,
 }
 
 static int resolve_draft_window() {
-    int win = 2048;
-    if (const char * ew = std::getenv("LUCE_INKLING2_2DSD_DRAFT_WINDOW")) {
-        win = std::atoi(ew);
-    }
-    return win;
+    return 2048;
 }
 
 class SlotCommitRunner final : public Inkling2TwoDSDRunner {
@@ -187,7 +183,7 @@ void Inkling2SeqEngine::reset_slot_session(int slot) {
     st.cur_penalty_hist.clear();
 }
 
-SeqEngine::AdmitResult Inkling2SeqEngine::admit(
+BatchEngine::AdmitResult Inkling2SeqEngine::admit(
         uint64_t request_id,
         const std::vector<int32_t> & prompt,
         const SamplerCfg & sampler) {
@@ -256,7 +252,7 @@ void Inkling2SeqEngine::retire(int slot) {
     slots_.retire(slot);
 }
 
-SeqEngine::StepResult Inkling2SeqEngine::step(const StepPlan & plan) {
+BatchEngine::StepResult Inkling2SeqEngine::step(const StepPlan & plan) {
     StepResult result;
 
     // ── 0. Pre-mutation validation ───────────────────────────────────────
@@ -308,7 +304,7 @@ SeqEngine::StepResult Inkling2SeqEngine::step(const StepPlan & plan) {
     // ── 1. Prefill selected prompt slices (zero-copy per-slot cache views) ──
     for (const PrefillSlice & slice : plan.prefills) {
         const int s = slice.slot;
-        SeqSlot & sl = slots_.slot(s);
+        BatchSlot & sl = slots_.slot(s);
         SlotState & st = *slot_state_[(size_t) s];
         Inkling2Cache & sc = slot_caches_[(size_t) s];
 
@@ -382,7 +378,7 @@ SeqEngine::StepResult Inkling2SeqEngine::step(const StepPlan & plan) {
     for (int i = 0; i < n_dec; ++i) {
         const StepInput & in = plan.decode[(size_t) i];
         const int s = in.slot;
-        SeqSlot & sl = slots_.slot(s);
+        BatchSlot & sl = slots_.slot(s);
         SlotState & st = *slot_state_[(size_t) s];
         Inkling2Cache & sc = slot_caches_[(size_t) s];
 
@@ -496,7 +492,6 @@ SeqEngine::StepResult Inkling2SeqEngine::step(const StepPlan & plan) {
                     return result;
                 }
                 ++st.stats.drafter_batches;
-                st.stats.drafter_calls += (long long) reqs.size();
                 st.session->apply_draft_outs(plan_heads, plan_widths, outs);
             }
         }
@@ -514,7 +509,7 @@ SeqEngine::StepResult Inkling2SeqEngine::step(const StepPlan & plan) {
 
         for (int idx : pending_idx) {
             const int s = plan.decode[(size_t) idx].slot;
-            const SeqSlot & sl = slots_.slot(s);
+            const BatchSlot & sl = slots_.slot(s);
             SlotState & st = *slot_state_[(size_t) s];
 
             std::vector<Inkling2TwoDSDNodeDesc> descs;
@@ -583,7 +578,7 @@ SeqEngine::StepResult Inkling2SeqEngine::step(const StepPlan & plan) {
         for (int idx : pending_idx) {
             const StepInput & in = plan.decode[(size_t) idx];
             const int s = in.slot;
-            SeqSlot & sl = slots_.slot(s);
+            BatchSlot & sl = slots_.slot(s);
             SlotState & st = *slot_state_[(size_t) s];
             Inkling2Cache & sc = slot_caches_[(size_t) s];
 

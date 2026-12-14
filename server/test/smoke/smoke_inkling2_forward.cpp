@@ -8,8 +8,8 @@
 #include "inkling2_cache.h"
 #include "inkling2_graph.h"
 #include "inkling2_internal.h"
-#include "common/concurrency/seq_engine.h"
-#include "seq_engine_contract.h"
+#include "common/batching/batch_engine.h"
+#include "batch_engine_contract.h"
 #include "server/tokenizer.h"
 
 #include "ggml-cuda.h"
@@ -113,12 +113,12 @@ int main(int argc, char ** argv) {
     backend.print_ready_banner();
 
     if (run_contract) {
-        SeqEngine * eng = backend.seq_engine();
+        BatchEngine * eng = backend.batch_engine();
         if (!eng) {
-            std::fprintf(stderr, "[CONTRACT] FAIL: seq_engine() returned null\n");
+            std::fprintf(stderr, "[CONTRACT] FAIL: batch_engine() returned null\n");
             return 1;
         }
-        auto violations = check_seq_engine_contract(*eng);
+        auto violations = check_batch_engine_contract(*eng);
         std::printf("[CONTRACT] violations=%zu\n", violations.size());
         for (const auto & v : violations) {
             std::printf("[CONTRACT]   - %s\n", v.c_str());
@@ -128,9 +128,9 @@ int main(int argc, char ** argv) {
     }
 
     if (concurrency > 1) {
-        SeqEngine * eng = backend.seq_engine();
+        BatchEngine * eng = backend.batch_engine();
         if (!eng) {
-            std::fprintf(stderr, "[CONC] FAIL: seq_engine() returned null (needs 2DSD drafter)\n");
+            std::fprintf(stderr, "[CONC] FAIL: batch_engine() returned null (needs 2DSD drafter)\n");
             return 1;
         }
         const int N = std::min(concurrency, eng->slot_count());
@@ -169,7 +169,7 @@ int main(int argc, char ** argv) {
 
             for (int s = 0; s < N; ++s) {
                 auto adm = eng->admit((uint64_t) (rep * 100 + s + 1), prompts[(size_t) s], samp);
-                if (adm.status != SeqEngine::AdmitResult::Status::admitted) {
+                if (adm.status != BatchEngine::AdmitResult::Status::admitted) {
                     std::fprintf(stderr, "[CONC] admit failed for stream %d: %s\n", s, adm.error.c_str());
                     return 1;
                 }
@@ -184,7 +184,7 @@ int main(int argc, char ** argv) {
             long long total_toks = 0;
             long long pure_toks = 0;
             while (true) {
-                SeqEngine::StepPlan plan;
+                BatchEngine::StepPlan plan;
                 int next_pre = -1;
                 for (int s = 0; s < N; ++s) {
                     if (!decoding[(size_t) s]) { next_pre = s; break; }
@@ -213,7 +213,7 @@ int main(int argc, char ** argv) {
                 for (const auto & po : sr.prefills) {
                     int s = -1;
                     for (int i = 0; i < N; ++i) if (slots[(size_t) i] == po.slot) { s = i; break; }
-                    if (s >= 0 && po.status == SeqEngine::PrefillOutput::Status::completed) {
+                    if (s >= 0 && po.status == BatchEngine::PrefillOutput::Status::completed) {
                         decoding[(size_t) s] = true;
                         pending_tok[(size_t) s] = po.token;
                         out_toks[(size_t) s].push_back(po.token);
