@@ -185,6 +185,18 @@ struct ServerConfig {
     // See docs/specs/thinking-budget.md §3 for resolution order.
     int         think_max_tokens    = 15488;  // = default_max_tokens - hard_limit_reply_budget
     int         default_max_tokens  = 16000;
+    // Maximum combined output cap admitted when a request explicitly passes
+    // max_tokens or selects a complex reasoning.effort tier (x-high / max)
+    // backed by a card's complex_problem_max_tokens (e.g. 81920 on Qwen4-35B).
+    // 0 means unset (fall back to default_max_tokens); any positive value is
+    // authoritative, including when max_ctx < default_max_tokens.
+    int         max_output_tokens_ceiling = 0;
+
+    int effective_max_output_ceiling() const {
+        return max_output_tokens_ceiling > 0
+            ? max_output_tokens_ceiling
+            : default_max_tokens;
+    }
     // Level 2 force-close (in-process, KV-continuous). When > 0 AND the
     // request opted into thinking, the backend's AR decode overrides
     // the next sampled token with `</think>` once (n_gen - committed)
@@ -214,7 +226,7 @@ struct ServerConfig {
 
     // Phase-1 budgets per `reasoning.effort` tier (spec §4.2). Selected
     // by the request parser when `reasoning.effort` is present. Each
-    // value is itself capped at `think_max_tokens` at startup.
+    // value is capped at `max_ctx - hard_limit_reply_budget` at startup.
     // Populated by server_main from the resolved model card; CLI flags
     // (--reasoning-effort-<tier>) override individual tiers.
     EffortTiers effort_tiers;
@@ -755,6 +767,11 @@ json require_messages_array(const json & body);
 // Resolve the supported output-token aliases in precedence order. Only the
 // selected field is parsed, so malformed lower-priority aliases are ignored.
 int resolve_max_output_tokens(const json & body, int default_max_tokens);
+int resolve_max_output_tokens_ceiling(
+    int default_max_tokens, int complex_problem_max_tokens,
+    int max_ctx, bool cli_set_default_max_tokens);
+void resolve_request_max_output(
+    const json & body, const ServerConfig & config, ParsedRequest & req);
 
 // Apply request-level thinking controls and resolve the model-facing effort
 // plus the server's phase-1 budget. Kept independent of HttpServer so the

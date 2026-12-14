@@ -158,12 +158,12 @@ position to pick sensible numbers than a global formula.
 For the Qwen3.6 example above (`max_tokens=32768`,
 `complex_problem_max_tokens=81920`), the resolved tiers are
 `low=4032, medium=16128, high=32256, x-high=56832, max=81408`.
-The `x-high` and `max` values exceed `default_max_tokens`, but they
-are *phase-1 budgets* — clients that want to use them in full must
-also pass an explicit `max_tokens` ≥ `tier_value +
-hard_limit_reply_budget` on the request. With smaller `max_tokens`,
-the request parser narrows the effective phase-1 cap to fit (see
-§4.4). The tiers stay distinct rather than collapsing to `high`
+The `x-high` and `max` values exceed `default_max_tokens`, backed by
+`complex_problem_max_tokens`. When a request omits `max_tokens` and
+selects `x-high` or `max`, the parser expands the combined output cap
+up to `min(tier_value + hard_limit_reply_budget, max_output_tokens_ceiling)`.
+With an explicit smaller `max_tokens`, the request parser narrows the
+effective phase-1 cap to fit (see §4.4). The tiers stay distinct rather than collapsing to `high`
 because the ceiling that bounds them is `max_ctx`, not
 `default_max_tokens`.
 
@@ -194,12 +194,10 @@ warning if violated:
 The server's `--max-ctx` is the absolute ceiling for any single
 request — including its phase-1 portion. Effort tiers are *phase-1
 budgets*, not combined budgets; a tier value larger than
-`default_max_tokens` is well-defined. It just means a client that
-wants to use that tier's full budget needs to pass an explicit
-`max_tokens` ≥ `tier_value + hard_limit_reply_budget` on the
-request. With smaller `max_tokens`, the request parser narrows the
-effective phase-1 cap to `min(tier_value, request.max_tokens −
-reply_reserve)` (see §4.4).
+`default_max_tokens` is well-defined when backed by
+`complex_problem_max_tokens` (see §4.4). With an explicit smaller
+`max_tokens`, the request parser narrows the effective phase-1 cap to
+`min(tier_value, request.max_tokens − reply_reserve)`.
 
 A request that asks for an effort tier exceeding the model's
 ceiling (e.g. `effort: "max"` on a model whose card has no
@@ -283,7 +281,7 @@ can ask for *less* than the operator-configured ceiling but never
 |---|---|
 | `thinking.budget_tokens` | `min(requested, --think-max-tokens)` |
 | `thinking.reply_budget` | `min(requested, --hard-limit-reply-budget)` |
-| `max_tokens` (combined cap) | `min(requested, --default-max-tokens)` |
+| `max_tokens` (combined cap) | `min(requested, max_output_tokens_ceiling)` where `max_output_tokens_ceiling = min(max_ctx, max(default_max_tokens, complex_problem_max_tokens))` for card defaults, or `min(max_ctx, --default-max-tokens)` when `--default-max-tokens` is explicitly set on CLI |
 
 The server emits a single per-request log line whenever a clamp
 fires, recording requested-vs-effective values for both fields. No
@@ -297,13 +295,14 @@ request.max_tokens / 2)`. The reserve comes out of `max_tokens` but
 never takes all of it: with `max_tokens` 4096 and a 4096 reserve, the
 reply gets 2048 and thinking up to 2048, instead of no thinking. The effort tier value is the server
 configuration looked up from the resolved model card (or CLI
-override); the per-request narrowing accommodates clients that
-choose a tier (e.g. `"max"`) without also passing an explicit
-`max_tokens`. If the client wants to use the full tier budget,
-they must also pass a large enough `max_tokens` — otherwise the
-effective cap silently narrows to what fits in `max_tokens` after
-reserving the reply budget. This narrowing is logged once at info
-level (not a warning — it is normal and expected behaviour).
+override). When a client omits `max_tokens` and selects a complex tier
+(`"x-high"` or `"max"`) backed by a higher `complex_problem_max_tokens`,
+the server raises the request's default combined cap to
+`min(effort_tier_value + hard_limit_reply_budget, max_output_tokens_ceiling)`
+so the chosen tier is usable out of the box. When a client passes an
+explicit `max_tokens` smaller than `effort_tier_value + reply_reserve`,
+the effective cap narrows to what fits in the client's `max_tokens`
+after reserving the reply budget, logged once at info level.
 
 ### 4.5 Why client-side controls are bounded, not full overrides
 
