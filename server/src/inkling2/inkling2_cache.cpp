@@ -286,8 +286,8 @@ bool create_inkling2_cache(ggml_backend_t target_backend,
         out.global_local_cap = out.max_ctx;
 
         // Zero-copy alias legacy 48-slot k_cache/v_cache/conv_state into tree.prefix_* (slot 0)
-        // so single-slot AR fallback uses the exact same physical buffer with 0 extra VRAM!
-        if (n_seq_slots == 1) {
+        // so warm_up() and single-slot AR fallback use the exact same physical buffer with 0 extra VRAM.
+        {
             struct ggml_init_params agp = { ((size_t) n_slots * 3 + 8) * ggml_tensor_overhead() + 4096, nullptr, true };
             tc.alias_ctx = ggml_init(agp);
             out.k_cache.resize(n_slots, nullptr);
