@@ -6126,7 +6126,7 @@ bool qwen4exp_prefill_batched(ggml_backend_t backend,
         seg.pos0 = reqs[s].pos0;
         seg.kv_len = seg.pos0 + seg.T;
         seg.cache = reqs[s].cache;
-        seg.pool_prompt_active = seg.cache->kvflash && seg.cache->pool_qsa;
+        seg.pool_prompt_active = seg.cache->kvflash && seg.cache->pool_qsa && !seg.cache->pool_prompt_dense;
         seg.qsa = qsa_mode(w, *seg.cache, seg.T, seg.pos0, w.qsa, /*stable_qsa=*/false, seg.pool_prompt_active);
         seg.graph_kv_len = qwen4exp_attn_rows(*seg.cache, seg.kv_len);
         seg.need_indexer = w.qsa && !seg.cache->indexer_raw.empty() && seg.cache->indexer_raw[0] != nullptr;
@@ -6397,6 +6397,7 @@ bool qwen4exp_prefill_batched(ggml_backend_t backend,
         ggml_tensor * seg_emb = ggml_view_2d(
             ctx, G.emb, w.n_embd, seg.T, G.emb->nb[1], (size_t) seg.r0 * G.emb->nb[1]);
         seg.mtp_positions = build_mtp_prefill(ctx, gf, w, *seg.cache, seg_hidden, seg_emb, seg.pos0, seg.T);
+        // build_mtp_prefill mutates seg_hidden in place to the final-row [hd, 1] view.
         seg.mtp_last_hidden = seg_hidden;
         if (out_hidden) {
             for (ggml_tensor * t = seg_hidden; t; t = t->view_src) ggml_set_output(t);
