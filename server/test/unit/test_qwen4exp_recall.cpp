@@ -8,10 +8,10 @@
 using namespace luce::common;
 int main() {
     // 2 layers x 2 queries x budget 3, 4 blocks per chunk, 3 chunks (blocks 0..11).
-    // Per-query max across queries of per-query layer sums:
+    // Blend 0.5 * (max_q + mean_q) of per-query layer sums:
     //   q0: L0={0,0,1} + L1={1,1,1} -> chunk 0: 2, chunk 1: 4, chunk 2: 0
     //   q1: L0={1,1,2} + L1={0,2,2} -> chunk 0: 1, chunk 1: 2, chunk 2: 3
-    //   max_q                       -> chunk 0: 2, chunk 1: 4, chunk 2: 3
+    //   max_q={2,4,3}, mean_q={1.5,3,1.5} -> blend={1.75, 3.5, 2.25}
     const std::vector<int32_t> ids = {
         0, 1, 5,    // L0 q0: chunk 0, 0, 1
         5, 6, 11,   // L0 q1: chunk 1, 1, 2
@@ -20,7 +20,7 @@ int main() {
     };
     auto v = q4_recall_chunk_votes(ids, 2, 2, 3, 4, 3);
     assert(v.size() == 3);
-    assert(v[0] == 2.f && v[1] == 4.f && v[2] == 3.f);
+    assert(std::fabs(v[0] - 1.75f) < 1e-5f && std::fabs(v[1] - 3.5f) < 1e-5f && std::fabs(v[2] - 2.25f) < 1e-5f);
 
     // Out-of-range ids (negative, past the last chunk) are dropped.
     auto o = q4_recall_chunk_votes({-1, 12, 99, 3}, 1, 1, 4, 4, 3);
@@ -29,12 +29,13 @@ int main() {
     // Per-query visibility: query 0 sees blocks < 2, query 1 sees blocks < 12; invisible picks (top-k padding) drop.
     const std::vector<int> visible = {2, 12};
     auto m = q4_recall_chunk_votes(ids, 2, 2, 3, 4, 3, &visible);
-    // q0: L0 keeps 0,1 (chunk 0: 2), L1 drops all 4 >= 2. q1 keeps all (0:1, 1:2, 2:3). max_q -> {2, 2, 3}.
-    assert(m[0] == 2.f && m[1] == 2.f && m[2] == 3.f);
+    // q0: L0 keeps 0,1 (chunk 0: 2), L1 drops all 4 >= 2. q1 keeps all (0:1, 1:2, 2:3).
+    // max_q={2,2,3}, mean_q={1.5,1,1.5} -> blend={1.75, 1.5, 2.25}.
+    assert(std::fabs(m[0] - 1.75f) < 1e-5f && std::fabs(m[1] - 1.5f) < 1e-5f && std::fabs(m[2] - 2.25f) < 1e-5f);
 
     // Multi-needle resistance to distractor drowning: 192 boilerplate queries each hit chunk 0 once (1 hit/query),
     // while 8 distinct needle queries each hit their own needle chunk (10..17) 4 times across 2 layers.
-    // Under per-query max, every needle chunk scores 4 > 1 and clears the top-8 cut ahead of the distractor.
+    // Under 0.5*(max_q+mean_q), distractor scores 0.5*(1+0.96)=0.98 while each needle scores 0.5*(4+0.02)=2.01.
     {
         const int n_layers = 2, n_q = 200, budget = 2, bpc = 4, n_chunks = 20;
         std::vector<int32_t> mn((size_t)n_layers * n_q * budget, -1);
@@ -50,8 +51,8 @@ int main() {
             }
         }
         auto mv = q4_recall_chunk_votes(mn, n_layers, n_q, budget, bpc, n_chunks);
-        assert(mv[0] == 1.f);
-        for (int k = 0; k < 8; ++k) assert(mv[(size_t)(10 + k)] == 4.f);
+        assert(std::fabs(mv[0] - 0.98f) < 1e-4f);
+        for (int k = 0; k < 8; ++k) assert(std::fabs(mv[(size_t)(10 + k)] - 2.01f) < 1e-4f);
         auto top8 = q4_recall_top(q4_recall_chunk_scores(mv), 8);
         for (int c : top8) assert(c >= 10 && c < 18);
     }
