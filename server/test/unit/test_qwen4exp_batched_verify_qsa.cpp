@@ -480,6 +480,9 @@ bool test_packed_prefill_parity(ggml_backend_t be, std::mt19937 & rng) {
     w.compress_ratios = {0, 4};
     w.rms_eps = 1e-6f;
     w.qsa = false;
+    w.indexer_n_head = 2;
+    w.indexer_head_size = 64;
+    w.indexer_top_k = 16;
     w.gfx1151 = ggml_backend_cuda_qwen4exp_supported(be);
     w.layers.resize(2);
 
@@ -539,6 +542,10 @@ bool test_packed_prefill_parity(ggml_backend_t be, std::mt19937 & rng) {
     F.wo = t2(D * w.n_head, H);
     F.q_norm = t1(D);
     F.k_norm = t1(D);
+    F.indexer_q_proj = t2(H, w.indexer_head_size * w.indexer_n_head);
+    F.indexer_k_proj = t2(H, w.indexer_head_size);
+    F.indexer_q_norm = t1(w.indexer_head_size);
+    F.indexer_k_norm = t1(w.indexer_head_size);
 
     ggml_backend_buffer_t buf = ggml_backend_alloc_ctx_tensors(ctx, be);
     CHECK(buf);
@@ -560,12 +567,21 @@ bool test_packed_prefill_parity(ggml_backend_t be, std::mt19937 & rng) {
     }
 
     auto run_case = [&](const char * label, const std::vector<int> & lens1,
-                        const std::vector<int> & lens2) -> bool {
+                        const std::vector<int> & lens2, bool pooled_qsa = false) -> bool {
+        const bool saved_qsa = w.qsa;
+        w.qsa = pooled_qsa;
         const int S = (int) lens1.size();
         std::vector<Qwen4ExpCache> ref_c((size_t) S), bat_c((size_t) S);
         for (int s = 0; s < S; ++s) {
-            CHECK(create_qwen4exp_cache(be, w, 384, ref_c[(size_t) s], false, 1));
-            CHECK(create_qwen4exp_cache(be, w, 384, bat_c[(size_t) s], false, 1));
+            const int ctx_len = pooled_qsa ? 768 : 384;
+            const int pool = pooled_qsa ? 448 : 0;
+            const int rq = pooled_qsa ? 16 : 0;
+            CHECK(create_qwen4exp_cache(be, w, ctx_len, ref_c[(size_t) s], false, 1, nullptr, -1, 0, pool, nullptr, rq));
+            CHECK(create_qwen4exp_cache(be, w, ctx_len, bat_c[(size_t) s], false, 1, nullptr, -1, 0, pool, nullptr, rq));
+            if (pooled_qsa) {
+                ref_c[(size_t) s].pool_qsa = true;
+                bat_c[(size_t) s].pool_qsa = true;
+            }
             if (s > 0) bat_c[(size_t) s].split_owner = &bat_c[0];
         }
         std::uniform_real_distribution<float> dist(-0.25f, 0.25f);
@@ -608,6 +624,13 @@ bool test_packed_prefill_parity(ggml_backend_t be, std::mt19937 & rng) {
         CHECK(max_diff1 < 2e-3f);
 
         // Round 2 (pos0 > 0 continuation, all need_logits = true): checks KV + GDN state parity across chunks!
+        // Under pooled_qsa, also enable pool_prompt_dense (two-pass recall tail replay) to verify packed prefill honors it.
+        if (pooled_qsa) {
+            for (int s = 0; s < S; ++s) {
+                ref_c[(size_t) s].pool_prompt_dense = true;
+                bat_c[(size_t) s].pool_prompt_dense = true;
+            }
+        }
         std::vector<std::vector<int32_t>> toks2((size_t) S);
         std::vector<Qwen4ExpInputs> ins2((size_t) S);
         std::vector<Qwen4ExpPrefillRequest> reqs2((size_t) S);
@@ -638,6 +661,7 @@ bool test_packed_prefill_parity(ggml_backend_t be, std::mt19937 & rng) {
             free_qwen4exp_cache(ref_c[(size_t) s]);
             free_qwen4exp_cache(bat_c[(size_t) s]);
         }
+        w.qsa = saved_qsa;
         return true;
     };
 
@@ -645,6 +669,7 @@ bool test_packed_prefill_parity(ggml_backend_t be, std::mt19937 & rng) {
     ok &= run_case("mono-c4", {3, 7, 15, 29}, {5, 1, 11, 4});
     ok &= run_case("mono-c2-ge256", {260, 272}, {8, 12});
     ok &= run_case("mono-c10", {2, 4, 6, 8, 10, 12, 14, 16, 18, 20}, {3, 5, 2, 7, 1, 9, 4, 6, 8, 2});
+    ok &= run_case("mono-c2-pooled-qsa", {256, 240}, {224, 208}, /*pooled_qsa=*/true);
 
     if (ggml_backend_cuda_get_device_count() > 1) {
         if (ggml_backend_t expert_be = ggml_backend_cuda_init(1)) {
