@@ -665,7 +665,8 @@ BatchEngine::AdmitResult Qwen35BatchEngine::admit_images(
         uint64_t request_id,
         const std::vector<int32_t> & prompt,
         const SamplerCfg & sampler,
-        const ImagePromptHandle & images) {
+        const ImagePromptHandle & images,
+        const PrefixStorePlan * prefix) {
     AdmitResult refused;
     refused.status = AdmitResult::Status::failed;
     const auto * payload = dynamic_cast<const Qwen35ImagePrompt *>(images.get());
@@ -677,7 +678,14 @@ BatchEngine::AdmitResult Qwen35BatchEngine::admit_images(
     // and encoding before that would rerun the tower on every retry. The
     // tower runs on this (the scheduler) thread, so no step sees the slot
     // before its images are in place.
-    AdmitResult result = admit(request_id, prompt, sampler);
+    const int first_img = payload->first_image_begin();
+    const bool use_prefix = prefix && first_img > 0 &&
+        (prefix->restore.valid() || prefix->capture.valid()) &&
+        (!prefix->restore.valid() || prefix->restore.tokens <= first_img) &&
+        (!prefix->capture.valid() || prefix->capture.checkpoint.tokens <= first_img);
+    AdmitResult result = use_prefix
+        ? admit_with_prefix(request_id, prompt, sampler, *prefix)
+        : admit(request_id, prompt, sampler);
     if (result.status != AdmitResult::Status::admitted) return result;
     Qwen35ImageRows rows;
     std::string error = "image encoding failed";

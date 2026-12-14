@@ -72,7 +72,8 @@ public:
     AdmitResult admit_images(uint64_t request_id,
                              const std::vector<int32_t> & prompt,
                              const SamplerCfg & sampler,
-                             const ImagePromptHandle & images) override;
+                             const ImagePromptHandle & images,
+                             const PrefixStorePlan * prefix = nullptr) override;
     // Prefix checkpoints (text prompts staged under --ds4-prefill sparse).
     bool supports_prefix_store() const override;
     size_t estimate_prefix_store_bytes(int tokens) const override;

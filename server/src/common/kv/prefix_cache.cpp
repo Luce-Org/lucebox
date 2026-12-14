@@ -777,9 +777,10 @@ PrefixCache::InlineReservation PrefixCache::reserve_inline_snap(
     // keeps the head pin instead of saving nothing.
     static const int deep_first_min = env_nonneg_int("LUCE_PC_DEEP_FIRST_MIN", 4096);
     static const int deep_first_max_head = env_nonneg_int("LUCE_PC_DEEP_FIRST_MAX_HEAD", 2048);
-    const auto whole_prompt_fits = [&]() {
+    const auto deep_candidate_fits = [&]() {
         if (max_resident_bytes_ == 0) return true;
-        const size_t bytes = estimate_bytes ? estimate_bytes((int) prompt_ids.size()) : 0;
+        const int deep_cut = !candidates.empty() ? candidates.back() : (int) prompt_ids.size();
+        const size_t bytes = estimate_bytes ? estimate_bytes(deep_cut) : 0;
         return bytes != 0 && bytes <= max_resident_bytes_;
     };
     if (deep_first_min > 0 && prefer_head && !candidates.empty() &&
@@ -787,7 +788,7 @@ PrefixCache::InlineReservation PrefixCache::reserve_inline_snap(
         (forced_cut <= restored_prefix_len || forced_cut_learned) &&
         candidates.front() <= deep_first_max_head &&
         (int) prompt_ids.size() - candidates.front() >= deep_first_min &&
-        whole_prompt_fits()) {
+        deep_candidate_fits()) {
         prefer_head = false;
         prefer_tools_boundary = false;
         if (forced_cut_learned) forced_cut = 0;
