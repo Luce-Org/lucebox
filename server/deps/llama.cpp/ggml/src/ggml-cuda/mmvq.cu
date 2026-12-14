@@ -2403,7 +2403,7 @@ template <ggml_type type, int ncols_dst, bool has_fusion, bool small_k = false,
 __launch_bounds__(calc_nwarps(type, c_width_invariant ? 1 : ncols_dst, get_device_table_id())*(c_invariant_lds_waves > 0 ? c_invariant_lds_waves : c_row_warps)*ggml_cuda_get_physical_warp_size(), 1)
 static __global__ void mul_mat_vec_q(
         const void * __restrict__ vx, const void * __restrict__ vy, const int32_t * __restrict__ ids, const ggml_cuda_mm_fusion_args_device fusion, float * __restrict__ dst,
-        const uint32_t ncols_x, const uint3 nchannels_y, const uint32_t stride_row_x, const uint32_t stride_col_y,
+        const uint32_t ncols_x, const uint32_t nrows_x, const uint3 nchannels_y, const uint32_t stride_row_x, const uint32_t stride_col_y,
         const uint32_t stride_col_dst, const uint3 channel_ratio, const uint32_t stride_channel_x,
         const uint32_t stride_channel_y, const uint32_t stride_channel_dst, const uint3 sample_ratio,
         const uint32_t stride_sample_x, const uint32_t stride_sample_y, const uint32_t stride_sample_dst,
@@ -2564,7 +2564,7 @@ static __global__ void mul_mat_vec_q(
             // 1. Hide latency by prefetching bias and gate here
             // 2. load only on threads that won't die after partial sum calculation
             if (threadIdx.x < rows_per_cuda_block && (block_row_waves > 1 || threadIdx.y == 0) &&
-                (rows_per_cuda_block == 1 || uint32_t(row0 + threadIdx.x) < stride_col_dst)) {
+                (rows_per_cuda_block == 1 || uint32_t(row0 + threadIdx.x) < nrows_x)) {
 #pragma unroll
                 for (int j = 0; j < ncols_dst; ++j) {
                     if (!channel_valids[j]) {
@@ -2579,7 +2579,7 @@ static __global__ void mul_mat_vec_q(
         if (use_gate_bias) {
             const float * gate_bias_base = gate_bias + sample_dst*stride_sample_dst + row0;
             if (threadIdx.x < rows_per_cuda_block && (block_row_waves > 1 || threadIdx.y == 0) &&
-                (rows_per_cuda_block == 1 || uint32_t(row0 + threadIdx.x) < stride_col_dst)) {
+                (rows_per_cuda_block == 1 || uint32_t(row0 + threadIdx.x) < nrows_x)) {
 #pragma unroll
                 for (int j = 0; j < ncols_dst; ++j) {
                     if (!channel_valids[j]) {
@@ -2647,7 +2647,7 @@ static __global__ void mul_mat_vec_q(
             // (blockIdx.y), so every wave leaves before the barrier.
             if (!channel_valids[0]) {
                 if (threadIdx.x < rows_per_cuda_block &&
-                    (rows_per_cuda_block == 1 || uint32_t(row0 + threadIdx.x) < stride_col_dst)) {
+                    (rows_per_cuda_block == 1 || uint32_t(row0 + threadIdx.x) < nrows_x)) {
                     dst[sample_dst*stride_sample_dst + channel_dst*stride_channel_dst + row0 + threadIdx.x] = 0.0f;
                 }
                 return;
@@ -2868,6 +2868,12 @@ static __global__ void mul_mat_vec_q(
             }
         }
     } else {
+        uint32_t row_off[rows_per_cuda_block];
+#pragma unroll
+        for (int i = 0; i < rows_per_cuda_block; ++i) {
+            const uint32_t ri = (uint32_t) (row0 + i);
+            row_off[i] = (rows_per_cuda_block == 1 || ri < nrows_x ? ri : nrows_x - 1) * stride_row_x;
+        }
         for (int kbx = tid / (qi/vdr); kbx < blocks_per_row_x; kbx += blocks_per_iter) {
             const int kby = kbx * (qk/QK8_1);
             const int kqs = vdr * (tid % (qi/vdr));
@@ -2926,15 +2932,16 @@ static __global__ void mul_mat_vec_q(
                 if (!channel_valids[j]) {
                     continue;
                 }
-                const int kbx_offset = sample_x*stride_sample_x + channel_xs[j]*stride_channel_x + row0*stride_row_x;
+                const int kbx_base = sample_x*stride_sample_x + channel_xs[j]*stride_channel_x;
 #pragma unroll
                 for (int i = 0; i < rows_per_cuda_block; ++i) {
+                    const int kbx_row = kbx_base + (int) row_off[i] + kbx;
                     tmp[j][i] += vec_dot_q_mmvq<type, c_fp3_packed24>(
-                        vx, &y[j*stride_col_y + kby], kbx_offset + i*stride_row_x + kbx, kqs);
+                        vx, &y[j*stride_col_y + kby], kbx_row, kqs);
                     if constexpr (has_fusion) {
                         if (use_gate) {
                             tmp_gate[j][i] += vec_dot_q_mmvq<type, c_fp3_packed24>(
-                                vgate, &y[j*stride_col_y + kby], kbx_offset + i*stride_row_x + kbx, kqs);
+                                vgate, &y[j*stride_col_y + kby], kbx_row, kqs);
                         }
                     }
                 }
@@ -3015,7 +3022,7 @@ static __global__ void mul_mat_vec_q(
             }
         }
 
-        if (threadIdx.x < rows_per_cuda_block && (rows_per_cuda_block == 1 || uint32_t(row0 + threadIdx.x) < stride_col_dst)) {
+        if (threadIdx.x < rows_per_cuda_block && (rows_per_cuda_block == 1 || uint32_t(row0 + threadIdx.x) < nrows_x)) {
             float result = 0.0f;
             if (channel_valids[j]) {
                 result = tmp[j][threadIdx.x];
@@ -5091,7 +5098,7 @@ template<ggml_type type, int c_ncols_dst, bool small_k = false,
          bool width_invariant = false, int row_warps = 1, int wave_rows = 1, int invariant_rpb = 1, int invariant_lds_waves = 0>
 static void mul_mat_vec_q_switch_fusion(
         const void * vx, const void * vy, const int32_t * ids, const ggml_cuda_mm_fusion_args_device fusion, float * dst,
-        const uint32_t ncols_x, const uint3 nchannels_y, const uint32_t stride_row_x, const uint32_t stride_col_y,
+        const uint32_t ncols_x, const uint32_t nrows_x, const uint3 nchannels_y, const uint32_t stride_row_x, const uint32_t stride_col_y,
         const uint32_t stride_col_dst, const uint3 channel_ratio, const uint32_t stride_channel_x,
         const uint32_t stride_channel_y, const uint32_t stride_channel_dst, const uint3 sample_ratio,
         const uint32_t stride_sample_x, const uint32_t stride_sample_y, const uint32_t stride_sample_dst,
@@ -5103,7 +5110,7 @@ static void mul_mat_vec_q_switch_fusion(
         mul_mat_vec_q<type, c_ncols_dst, true, small_k, fixed_ncols_x,
                       unroll_k_loop_2, reuse_rocmfp4_weights, fp3_packed24,
                       fp4_x4, width_invariant, row_warps, wave_rows, invariant_rpb, invariant_lds_waves><<<block_nums, block_dims, nbytes_shared, stream>>>
-            (vx, vy, ids, fusion, dst, ncols_x, nchannels_y, stride_row_x, stride_col_y, stride_col_dst,
+            (vx, vy, ids, fusion, dst, ncols_x, nrows_x, nchannels_y, stride_row_x, stride_col_y, stride_col_dst,
              channel_ratio, stride_channel_x, stride_channel_y, stride_channel_dst,
              sample_ratio, stride_sample_x, stride_sample_y, stride_sample_dst, ids_stride, ids_tokenwise_samples);
         return;
@@ -5112,7 +5119,7 @@ static void mul_mat_vec_q_switch_fusion(
     mul_mat_vec_q<type, c_ncols_dst, false, small_k, fixed_ncols_x,
                   unroll_k_loop_2, reuse_rocmfp4_weights, fp3_packed24,
                   fp4_x4, width_invariant, row_warps, wave_rows, invariant_rpb, invariant_lds_waves><<<block_nums, block_dims, nbytes_shared, stream>>>
-        (vx, vy, ids, fusion, dst, ncols_x, nchannels_y, stride_row_x, stride_col_y, stride_col_dst,
+        (vx, vy, ids, fusion, dst, ncols_x, nrows_x, nchannels_y, stride_row_x, stride_col_y, stride_col_dst,
         channel_ratio, stride_channel_x, stride_channel_y, stride_channel_dst,
         sample_ratio, stride_sample_x, stride_sample_y, stride_sample_dst, ids_stride, ids_tokenwise_samples);
 }
@@ -5144,7 +5151,7 @@ static void mul_mat_vec_rocmfpx_fixed_k_launch(
     const dim3 block_dims(warp_size, row_warps, 1);
     mul_mat_vec_q_switch_fusion<type, 1, false, fixed_ncols_x,
                                 false, false, false, false, false, row_warps, wave_rows>(
-        vx, vy, ids, fusion, dst, ncols_x, nchannels_y, stride_row_x,
+        vx, vy, ids, fusion, dst, ncols_x, nrows_x, nchannels_y, stride_row_x,
         stride_col_y, stride_col_dst, channel_ratio, stride_channel_x,
         stride_channel_y, stride_channel_dst, sample_ratio, stride_sample_x,
         stride_sample_y, stride_sample_dst, block_nums, block_dims, 0,
@@ -5176,7 +5183,7 @@ static void mul_mat_vec_rocmfp4_unroll2_launch(
     const dim3 block_nums(nrows_x, nchannels_dst, nsamples_dst);
     const dim3 block_dims(warp_size, 1, 1);
     mul_mat_vec_q_switch_fusion<GGML_TYPE_Q4_0_ROCMFP4_FAST, 1, false, 0, true>(
-        vx, vy, ids, fusion, dst, ncols_x, nchannels_y, stride_row_x,
+        vx, vy, ids, fusion, dst, ncols_x, nrows_x, nchannels_y, stride_row_x,
         stride_col_y, stride_col_dst, channel_ratio, stride_channel_x,
         stride_channel_y, stride_channel_dst, sample_ratio, stride_sample_x,
         stride_sample_y, stride_sample_dst, block_nums, block_dims, 0,
@@ -5203,7 +5210,7 @@ static void mul_mat_vec_rocmfp4_reuse_launch(
         ncols_dst, nrows_x, nchannels_dst, nsamples_dst, warp_size, table_id);
     mul_mat_vec_q_switch_fusion<
         GGML_TYPE_Q4_0_ROCMFP4_FAST, ncols_dst, false, 0, false, true>(
-            vx, vy, nullptr, fusion, dst, ncols_x, nchannels_y, stride_row_x,
+            vx, vy, nullptr, fusion, dst, ncols_x, nrows_x, nchannels_y, stride_row_x,
             stride_col_y, stride_col_dst, channel_ratio, stride_channel_x,
             stride_channel_y, stride_channel_dst, sample_ratio, stride_sample_x,
             stride_sample_y, stride_sample_dst, dims.first, dims.second, 0,
@@ -7250,14 +7257,14 @@ static void mul_mat_vec_q_switch_ncols_dst(
             c_ncols_dst, nrows_x, nchannels_dst, ncols_dst, warp_size, table_id, use_small_k);
         if (use_small_k) {
             mul_mat_vec_q_switch_fusion<type, c_ncols_dst, true>(
-                vx, vy, ids, fusion, dst, ncols_x, nchannels_y_fd,
+                vx, vy, ids, fusion, dst, ncols_x, nrows_x, nchannels_y_fd,
                 stride_row_x, stride_col_y, stride_col_dst,
                 channel_ratio_fd, stride_channel_x, stride_channel_y, stride_channel_dst,
                 token_sample_ratio_fd, stride_sample_x, stride_col_y, stride_col_dst,
                 dims.first, dims.second, 0, ids_stride, stream, true);
         } else {
             mul_mat_vec_q_switch_fusion<type, c_ncols_dst>(
-                vx, vy, ids, fusion, dst, ncols_x, nchannels_y_fd,
+                vx, vy, ids, fusion, dst, ncols_x, nrows_x, nchannels_y_fd,
                 stride_row_x, stride_col_y, stride_col_dst,
                 channel_ratio_fd, stride_channel_x, stride_channel_y, stride_channel_dst,
                 token_sample_ratio_fd, stride_sample_x, stride_col_y, stride_col_dst,
@@ -7352,7 +7359,7 @@ static void mul_mat_vec_q_switch_ncols_dst(
                     NC, nrows_x, nchannels_dst, nsamples_dst, warp_size, table_id, false, true, RPB, LDSW); \
                 if (lds_whole) dims.first.x = lds_grid; \
                 mul_mat_vec_q_switch_fusion<type, NC, false, 0, false, false, false, false, true, 1, 1, RPB, LDSW>( \
-                    vx, vy, ids, fusion, dst, ncols_x, nchannels_y_fd, \
+                    vx, vy, ids, fusion, dst, ncols_x, nrows_x, nchannels_y_fd, \
                     stride_row_x, stride_col_y, stride_col_dst, \
                     channel_ratio_fd, stride_channel_x, stride_channel_y, stride_channel_dst, \
                     sample_ratio_fd, stride_sample_x, stride_sample_y, stride_sample_dst, \
@@ -7440,7 +7447,7 @@ static void mul_mat_vec_q_switch_ncols_dst(
                     std::pair<dim3, dim3> dims = calc_launch_params<type>( \
                         NC, nrows_x, nchannels_dst, nsamples_dst, warp_size, table_id, false, true, 1, 0); \
                     mul_mat_vec_q_switch_fusion<type, NC, false, 0, false, false, false, false, true, 1, 1, 1, 0>( \
-                        vx, vy, ids, fusion, dst, ncols_x, nchannels_y_fd, \
+                        vx, vy, ids, fusion, dst, ncols_x, nrows_x, nchannels_y_fd, \
                         stride_row_x, stride_col_y, stride_col_dst, \
                         channel_ratio_fd, stride_channel_x, stride_channel_y, stride_channel_dst, \
                         sample_ratio_fd, stride_sample_x, stride_sample_y, stride_sample_dst, \
@@ -7556,14 +7563,14 @@ static void mul_mat_vec_q_switch_ncols_dst(
             c_ncols_dst, nrows_x, nchannels_dst, ncols_dst, warp_size, table_id, use_small_k);
         if (use_small_k) {
             mul_mat_vec_q_switch_fusion<type, c_ncols_dst, true>(
-                vx, vy, ids, fusion, dst, ncols_x, nchannels_y_fd,
+                vx, vy, ids, fusion, dst, ncols_x, nrows_x, nchannels_y_fd,
                 stride_row_x, stride_col_y, stride_col_dst,
                 channel_ratio_fd, stride_channel_x, stride_channel_y, stride_channel_dst,
                 token_sample_ratio_fd, stride_sample_x, stride_col_y, stride_col_dst,
                 dims.first, dims.second, 0, ids_stride, stream);
         } else {
             mul_mat_vec_q_switch_fusion<type, c_ncols_dst>(
-                vx, vy, ids, fusion, dst, ncols_x, nchannels_y_fd,
+                vx, vy, ids, fusion, dst, ncols_x, nrows_x, nchannels_y_fd,
                 stride_row_x, stride_col_y, stride_col_dst,
                 channel_ratio_fd, stride_channel_x, stride_channel_y, stride_channel_dst,
                 token_sample_ratio_fd, stride_sample_x, stride_col_y, stride_col_dst,
@@ -7605,7 +7612,7 @@ static void mul_mat_vec_q_switch_ncols_dst(
                 warp_size, table_id);
             mul_mat_vec_q_switch_fusion<type, c_ncols_dst, false, 0,
                                         false, false, false, true>(
-                vx, vy, ids, fusion, dst, ncols_x, nchannels_y_fd,
+                vx, vy, ids, fusion, dst, ncols_x, nrows_x, nchannels_y_fd,
                 stride_row_x, stride_col_y, stride_col_dst,
                 channel_ratio_fd, stride_channel_x, stride_channel_y,
                 stride_channel_dst, sample_ratio_fd, stride_sample_x,
@@ -7621,7 +7628,7 @@ static void mul_mat_vec_q_switch_ncols_dst(
                 warp_size, table_id);
             mul_mat_vec_q_switch_fusion<type, c_ncols_dst, false, 0,
                                         false, false, false, true>(
-                vx, vy, ids, fusion, dst, ncols_x, nchannels_y_fd,
+                vx, vy, ids, fusion, dst, ncols_x, nrows_x, nchannels_y_fd,
                 stride_row_x, stride_col_y, stride_col_dst,
                 channel_ratio_fd, stride_channel_x, stride_channel_y,
                 stride_channel_dst, sample_ratio_fd, stride_sample_x,
@@ -7644,7 +7651,7 @@ static void mul_mat_vec_q_switch_ncols_dst(
                 warp_size, table_id);
             mul_mat_vec_q_switch_fusion<type, c_ncols_dst, false, 0,
                                         false, false, true>(
-                vx, vy, ids, fusion, dst, ncols_x, nchannels_y_fd,
+                vx, vy, ids, fusion, dst, ncols_x, nrows_x, nchannels_y_fd,
                 stride_row_x, stride_col_y, stride_col_dst,
                 channel_ratio_fd, stride_channel_x, stride_channel_y,
                 stride_channel_dst, sample_ratio_fd, stride_sample_x,
@@ -7793,7 +7800,7 @@ static void mul_mat_vec_q_switch_ncols_dst(
                 std::pair<dim3, dim3> dims = calc_launch_params<type>(c_ncols_dst, nrows_x, nchannels_dst,
                                                                         nsamples_dst, warp_size, table_id, true);
                 mul_mat_vec_q_switch_fusion<type, c_ncols_dst, true>(
-                    vx, vy, ids, fusion, dst, ncols_x, nchannels_y_fd, stride_row_x, stride_col_y, stride_col_dst,
+                    vx, vy, ids, fusion, dst, ncols_x, nrows_x, nchannels_y_fd, stride_row_x, stride_col_y, stride_col_dst,
                     channel_ratio_fd, stride_channel_x, stride_channel_y, stride_channel_dst, sample_ratio_fd,
                     stride_sample_x, stride_sample_y, stride_sample_dst, dims.first, dims.second, 0, ids_stride,
                     stream, ids_tokenwise_samples);
@@ -7801,7 +7808,7 @@ static void mul_mat_vec_q_switch_ncols_dst(
                 std::pair<dim3, dim3> dims = calc_launch_params<type>(c_ncols_dst, nrows_x, nchannels_dst,
                                                                         nsamples_dst, warp_size, table_id);
                 mul_mat_vec_q_switch_fusion<type, c_ncols_dst>(
-                    vx, vy, ids, fusion, dst, ncols_x, nchannels_y_fd, stride_row_x, stride_col_y, stride_col_dst,
+                    vx, vy, ids, fusion, dst, ncols_x, nrows_x, nchannels_y_fd, stride_row_x, stride_col_y, stride_col_dst,
                     channel_ratio_fd, stride_channel_x, stride_channel_y, stride_channel_dst, sample_ratio_fd,
                     stride_sample_x, stride_sample_y, stride_sample_dst, dims.first, dims.second, 0, ids_stride,
                     stream, ids_tokenwise_samples);
@@ -7810,7 +7817,7 @@ static void mul_mat_vec_q_switch_ncols_dst(
         case 2: {
             constexpr int c_ncols_dst = 2;
             std::pair<dim3, dim3> dims = calc_launch_params<type>(c_ncols_dst, nrows_x, nchannels_dst, nsamples_dst, warp_size, table_id);
-            mul_mat_vec_q_switch_fusion<type, c_ncols_dst>(vx, vy, ids, fusion, dst, ncols_x, nchannels_y_fd, stride_row_x, stride_col_y, stride_col_dst,
+            mul_mat_vec_q_switch_fusion<type, c_ncols_dst>(vx, vy, ids, fusion, dst, ncols_x, nrows_x, nchannels_y_fd, stride_row_x, stride_col_y, stride_col_dst,
                  channel_ratio_fd, stride_channel_x, stride_channel_y, stride_channel_dst,
                  sample_ratio_fd, stride_sample_x, stride_sample_y, stride_sample_dst,
                  dims.first, dims.second, 0, ids_stride, stream);
@@ -7818,7 +7825,7 @@ static void mul_mat_vec_q_switch_ncols_dst(
         case 3: {
             constexpr int c_ncols_dst = 3;
             std::pair<dim3, dim3> dims = calc_launch_params<type>(c_ncols_dst, nrows_x, nchannels_dst, nsamples_dst, warp_size, table_id);
-            mul_mat_vec_q_switch_fusion<type, c_ncols_dst>(vx, vy, ids, fusion, dst, ncols_x, nchannels_y_fd, stride_row_x, stride_col_y, stride_col_dst,
+            mul_mat_vec_q_switch_fusion<type, c_ncols_dst>(vx, vy, ids, fusion, dst, ncols_x, nrows_x, nchannels_y_fd, stride_row_x, stride_col_y, stride_col_dst,
                  channel_ratio_fd, stride_channel_x, stride_channel_y, stride_channel_dst,
                  sample_ratio_fd, stride_sample_x, stride_sample_y, stride_sample_dst,
                  dims.first, dims.second, 0, ids_stride, stream);
@@ -7826,7 +7833,7 @@ static void mul_mat_vec_q_switch_ncols_dst(
         case 4: {
             constexpr int c_ncols_dst = 4;
             std::pair<dim3, dim3> dims = calc_launch_params<type>(c_ncols_dst, nrows_x, nchannels_dst, nsamples_dst, warp_size, table_id);
-            mul_mat_vec_q_switch_fusion<type, c_ncols_dst>(vx, vy, ids, fusion, dst, ncols_x, nchannels_y_fd, stride_row_x, stride_col_y, stride_col_dst,
+            mul_mat_vec_q_switch_fusion<type, c_ncols_dst>(vx, vy, ids, fusion, dst, ncols_x, nrows_x, nchannels_y_fd, stride_row_x, stride_col_y, stride_col_dst,
                  channel_ratio_fd, stride_channel_x, stride_channel_y, stride_channel_dst,
                  sample_ratio_fd, stride_sample_x, stride_sample_y, stride_sample_dst,
                  dims.first, dims.second, 0, ids_stride, stream);
@@ -7834,7 +7841,7 @@ static void mul_mat_vec_q_switch_ncols_dst(
         case 5: {
             constexpr int c_ncols_dst = 5;
             std::pair<dim3, dim3> dims = calc_launch_params<type>(c_ncols_dst, nrows_x, nchannels_dst, nsamples_dst, warp_size, table_id);
-            mul_mat_vec_q_switch_fusion<type, c_ncols_dst>(vx, vy, ids, fusion, dst, ncols_x, nchannels_y_fd, stride_row_x, stride_col_y, stride_col_dst,
+            mul_mat_vec_q_switch_fusion<type, c_ncols_dst>(vx, vy, ids, fusion, dst, ncols_x, nrows_x, nchannels_y_fd, stride_row_x, stride_col_y, stride_col_dst,
                  channel_ratio_fd, stride_channel_x, stride_channel_y, stride_channel_dst,
                  sample_ratio_fd, stride_sample_x, stride_sample_y, stride_sample_dst,
                  dims.first, dims.second, 0, ids_stride, stream);
@@ -7842,7 +7849,7 @@ static void mul_mat_vec_q_switch_ncols_dst(
         case 6: {
             constexpr int c_ncols_dst = 6;
             std::pair<dim3, dim3> dims = calc_launch_params<type>(c_ncols_dst, nrows_x, nchannels_dst, nsamples_dst, warp_size, table_id);
-            mul_mat_vec_q_switch_fusion<type, c_ncols_dst>(vx, vy, ids, fusion, dst, ncols_x, nchannels_y_fd, stride_row_x, stride_col_y, stride_col_dst,
+            mul_mat_vec_q_switch_fusion<type, c_ncols_dst>(vx, vy, ids, fusion, dst, ncols_x, nrows_x, nchannels_y_fd, stride_row_x, stride_col_y, stride_col_dst,
                  channel_ratio_fd, stride_channel_x, stride_channel_y, stride_channel_dst,
                  sample_ratio_fd, stride_sample_x, stride_sample_y, stride_sample_dst,
                  dims.first, dims.second, 0, ids_stride, stream);
@@ -7850,7 +7857,7 @@ static void mul_mat_vec_q_switch_ncols_dst(
         case 7: {
             constexpr int c_ncols_dst = 7;
             std::pair<dim3, dim3> dims = calc_launch_params<type>(c_ncols_dst, nrows_x, nchannels_dst, nsamples_dst, warp_size, table_id);
-            mul_mat_vec_q_switch_fusion<type, c_ncols_dst>(vx, vy, ids, fusion, dst, ncols_x, nchannels_y_fd, stride_row_x, stride_col_y, stride_col_dst,
+            mul_mat_vec_q_switch_fusion<type, c_ncols_dst>(vx, vy, ids, fusion, dst, ncols_x, nrows_x, nchannels_y_fd, stride_row_x, stride_col_y, stride_col_dst,
                  channel_ratio_fd, stride_channel_x, stride_channel_y, stride_channel_dst,
                  sample_ratio_fd, stride_sample_x, stride_sample_y, stride_sample_dst,
                  dims.first, dims.second, 0, ids_stride, stream);
@@ -7858,7 +7865,7 @@ static void mul_mat_vec_q_switch_ncols_dst(
         case 8: {
             constexpr int c_ncols_dst = 8;
             std::pair<dim3, dim3> dims = calc_launch_params<type>(c_ncols_dst, nrows_x, nchannels_dst, nsamples_dst, warp_size, table_id);
-            mul_mat_vec_q_switch_fusion<type, c_ncols_dst>(vx, vy, ids, fusion, dst, ncols_x, nchannels_y_fd, stride_row_x, stride_col_y, stride_col_dst,
+            mul_mat_vec_q_switch_fusion<type, c_ncols_dst>(vx, vy, ids, fusion, dst, ncols_x, nrows_x, nchannels_y_fd, stride_row_x, stride_col_y, stride_col_dst,
                  channel_ratio_fd, stride_channel_x, stride_channel_y, stride_channel_dst,
                  sample_ratio_fd, stride_sample_x, stride_sample_y, stride_sample_dst,
                  dims.first, dims.second, 0, ids_stride, stream);
