@@ -1312,11 +1312,23 @@ BatchEngine::StepResult Qwen4ExpBatchEngine::step(const StepPlan & plan) {
             }
             std::vector<std::vector<float>> wave_logits;
             std::vector<std::vector<float>> wave_hidden;
+            bool packed_mutated = false;
             const bool packed_ok = qwen4exp_prefill_batched(
                 backend_, weights_, reqs.data(), (int)reqs.size(), wave_logits,
-                any_mtp ? &wave_hidden : nullptr);
+                any_mtp ? &wave_hidden : nullptr, &packed_mutated);
             if (!packed_ok || wave_logits.size() != wave.size()) {
-                for (size_t idx : wave) run_solo_prefill(prepared[idx]);
+                if (!packed_mutated) {
+                    for (size_t idx : wave) run_solo_prefill(prepared[idx]);
+                } else {
+                    for (size_t idx : wave) {
+                        const PreparedPrefill & prep = prepared[idx];
+                        PendingPrefill & pending = pending_prefills[prep.pending_idx];
+                        reset_qwen4exp_state(backend_, *forward_segments[prep.seg_idx].cache);
+                        pending.failed = true;
+                        pending.complete = false;
+                        pending.error = "qwen4exp packed prefill failed after state mutation";
+                    }
+                }
                 continue;
             }
             for (size_t k = 0; k < wave.size(); ++k) {

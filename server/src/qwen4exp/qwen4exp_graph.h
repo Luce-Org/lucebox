@@ -131,12 +131,15 @@ struct Qwen4ExpPrefillRequest {
 // are advanced; out_logits[s] has n_vocab floats when reqs[s].need_logits is true
 // (else empty); out_hidden[s] (when out_hidden != nullptr and reqs[s].mtp_prefill)
 // receives the final HC residual row (n_embd * n_hc floats).
+// If out_mutated is provided, it is set true once GPU compute has started and
+// may have mutated cache state (callers must NOT retry solo when true).
 bool qwen4exp_prefill_batched(ggml_backend_t backend,
                               const Qwen4ExpWeights & w,
                               const Qwen4ExpPrefillRequest * reqs,
                               int n_reqs,
                               std::vector<std::vector<float>> & out_logits,
-                              std::vector<std::vector<float>> * out_hidden = nullptr);
+                              std::vector<std::vector<float>> * out_hidden = nullptr,
+                              bool * out_mutated = nullptr);
 
 // Run the trunk. `tokens` has n_tokens entries, processed as one contiguous
 // single-sequence span at positions [pos0, pos0 + n_tokens). On success the

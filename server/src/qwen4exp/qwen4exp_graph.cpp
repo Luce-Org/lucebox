@@ -6014,7 +6014,9 @@ bool qwen4exp_prefill_batched(ggml_backend_t backend,
                               const Qwen4ExpPrefillRequest * reqs,
                               int n_reqs,
                               std::vector<std::vector<float>> & out_logits,
-                              std::vector<std::vector<float>> * out_hidden) {
+                              std::vector<std::vector<float>> * out_hidden,
+                              bool * out_mutated) {
+    if (out_mutated) *out_mutated = false;
     if (!backend || !reqs || n_reqs < 1 || n_reqs > kQwen4ExpMaxBatchedSlots) return false;
     const Qwen4ExpCudaScope profile(w.graph_fusions());
 
@@ -6472,6 +6474,7 @@ bool qwen4exp_prefill_batched(ggml_backend_t backend,
         ScopedCudaGraphOverrides invariant(split && total_T > kSplitShortRows, 0, false, 0,
                                            /*mmvq_batch_invariant=*/false);
         if (split && w.hot) w.hot->tick(backend, w, (int) total_T);
+        if (out_mutated) *out_mutated = true;
         for (int s = 0; s < n_reqs; ++s) {
             const PackedSeg & seg = segs[(size_t) s];
             if ((int) seg.kv_len > seg.cache->kv_dirty_rows) seg.cache->kv_dirty_rows = (int) seg.kv_len;
