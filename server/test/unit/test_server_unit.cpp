@@ -2680,6 +2680,18 @@ TEST_CASE(ServerUnitFixture, test_tool_syntax_scanner_declared_name_guards) {
     pos = std::string::npos;
     TEST_ASSERT(!find_tool_syntax_start("<" + std::string(65, 'x') + ">",
                                         invalid, pos));
+
+    // Null name / null array entries must not throw (nlohmann value<T>() does).
+    json null_name = edit_tools();
+    null_name[0]["function"]["name"] = nullptr;
+    TEST_ASSERT(tool_syntax_holdback(null_name) == 21);
+    TEST_ASSERT(!is_tool_allowed(null_name, "edit"));
+    pos = std::string::npos;
+    TEST_ASSERT(!find_tool_syntax_start("prefix<edit>", null_name, pos));
+
+    json null_entry = json::array({nullptr});
+    TEST_ASSERT(tool_syntax_holdback(null_entry) == 21);
+    TEST_ASSERT(!is_tool_allowed(null_entry, "edit"));
 }
 
 TEST_CASE(ServerUnitFixture, test_parse_undeclared_file_tag_stays_content) {

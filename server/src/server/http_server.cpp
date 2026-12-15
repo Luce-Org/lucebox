@@ -1279,21 +1279,33 @@ json require_messages_array(const json & body) {
 }
 
 
+static std::string json_string_field(const json & obj, const char * key) {
+    if (!obj.is_object()) return {};
+    const auto it = obj.find(key);
+    if (it == obj.end() || !it->is_string()) return {};
+    return it->get<std::string>();
+}
+
 static const json * find_tool_function(const json & tools,
                                        const std::string & name) {
     if (!tools.is_array() || name.empty()) return nullptr;
     for (const auto & tool : tools) {
-        if (!tool.contains("function") || !tool["function"].is_object()) {
+        if (!tool.is_object() || !tool.contains("function") ||
+            !tool["function"].is_object()) {
             continue;
         }
         const json & fn = tool["function"];
-        if (fn.value("name", "") == name) return &fn;
+        if (json_string_field(fn, "name") == name) return &fn;
     }
     return nullptr;
 }
 
 static std::string first_tool_parameter_name(const json & function_def) {
-    const auto & params = function_def.value("parameters", json::object());
+    json params = json::object();
+    if (function_def.is_object()) {
+        const auto it = function_def.find("parameters");
+        if (it != function_def.end() && it->is_object()) params = *it;
+    }
     if (params.contains("required") && params["required"].is_array()) {
         for (const auto & name : params["required"]) {
             if (name.is_string()) return name.get<std::string>();
@@ -1314,14 +1326,15 @@ static const json * select_stall_recovery_function(const json & tools,
     if (tool_choice.is_object() && tool_choice.contains("function") &&
         tool_choice["function"].is_object()) {
         const std::string forced_name =
-            tool_choice["function"].value("name", "");
+            json_string_field(tool_choice["function"], "name");
         // If the request forced a concrete function, recovery must honor it;
         // falling back to terminal here would synthesize invalid tool XML.
         return find_tool_function(tools, forced_name);
     }
 
     if (tool_choice.is_string() && tool_choice.get<std::string>() == "required" &&
-        tools.size() == 1 && tools[0].contains("function") &&
+        tools.size() == 1 && tools[0].is_object() &&
+        tools[0].contains("function") &&
         tools[0]["function"].is_object()) {
         return &tools[0]["function"];
     }
@@ -1329,7 +1342,8 @@ static const json * select_stall_recovery_function(const json & tools,
     if (const json * terminal = find_tool_function(tools, "terminal")) {
         return terminal;
     }
-    if (tools.size() == 1 && tools[0].contains("function") &&
+    if (tools.size() == 1 && tools[0].is_object() &&
+        tools[0].contains("function") &&
         tools[0]["function"].is_object()) {
         return &tools[0]["function"];
     }

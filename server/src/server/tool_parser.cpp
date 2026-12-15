@@ -108,11 +108,20 @@ static bool valid_tool_name(const std::string & name) {
     return true;
 }
 
+// nlohmann::json::value<T>() throws type_error when the key is present but
+// null (or the wrong type). Tool schemas from agents sometimes ship
+// `"name": null` or a null array entry; treat those as undeclared.
+static std::string json_string_field(const json & obj, const char * key) {
+    if (!obj.is_object()) return {};
+    const auto it = obj.find(key);
+    if (it == obj.end() || !it->is_string()) return {};
+    return it->get<std::string>();
+}
+
 static std::string declared_tool_name(const json & tool) {
-    const auto & fn = tool.is_object() && tool.contains("function")
-        ? tool["function"] : tool;
-    const std::string name = fn.is_object()
-        ? fn.value("name", "") : std::string();
+    if (!tool.is_object()) return {};
+    const auto & fn = tool.contains("function") ? tool["function"] : tool;
+    const std::string name = json_string_field(fn, "name");
     return valid_tool_name(name) ? name : std::string();
 }
 
@@ -214,8 +223,9 @@ size_t tool_syntax_holdback(const json & tools) {
 bool is_tool_allowed(const json & tools, const std::string & name) {
     if (tools.is_null() || !tools.is_array() || tools.empty()) return true;
     for (const auto & t : tools) {
+        if (!t.is_object()) continue;
         const auto & fn = t.contains("function") ? t["function"] : t;
-        if (fn.is_object() && fn.value("name", "") == name) return true;
+        if (json_string_field(fn, "name") == name) return true;
     }
     return false;
 }
@@ -228,8 +238,9 @@ static bool tool_allowed(const json & tools, const std::string & name) {
 static json find_tool_properties(const json & tools, const std::string & name) {
     if (tools.is_null() || !tools.is_array()) return json::object();
     for (const auto & t : tools) {
+        if (!t.is_object()) continue;
         const auto & fn = t.contains("function") ? t["function"] : t;
-        if (!fn.is_object() || fn.value("name", "") != name) continue;
+        if (json_string_field(fn, "name") != name) continue;
         if (fn.contains("parameters") && fn["parameters"].is_object()) {
             const auto & params = fn["parameters"];
             if (params.contains("properties") && params["properties"].is_object()) {

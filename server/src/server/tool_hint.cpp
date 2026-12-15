@@ -97,9 +97,16 @@ std::vector<int32_t> ToolHintGenerator::tokenize(const std::string & text) const
     return tok_.encode(text);
 }
 
+static std::string json_string_field(const json & obj, const char * key) {
+    if (!obj.is_object()) return {};
+    const auto it = obj.find(key);
+    if (it == obj.end() || !it->is_string()) return {};
+    return it->get<std::string>();
+}
+
 ToolCallHint ToolHintGenerator::build_function_hint(const json & function_def) const {
     ToolCallHint hint;
-    hint.function_name = function_def.value("name", "");
+    hint.function_name = json_string_field(function_def, "name");
 
     // Build the structural prefix AFTER <tool_call> (which the model produces as
     // its first token from prefill argmax and becomes the spec-decode anchor).
@@ -107,7 +114,12 @@ ToolCallHint ToolHintGenerator::build_function_hint(const json & function_def) c
     std::string prefix = "\n<function=" + hint.function_name + ">\n";
 
     // Add first parameter name if available (gives more hint tokens).
-    const auto & params = function_def.value("parameters", json::object());
+    // Explicit null parameters must not throw via value<json>().
+    json params = json::object();
+    if (function_def.is_object()) {
+        const auto it = function_def.find("parameters");
+        if (it != function_def.end() && it->is_object()) params = *it;
+    }
     std::vector<std::string> param_names;
 
     // Collect required params first, then all properties.
@@ -189,7 +201,7 @@ ToolCallHint ToolHintGenerator::build_hint(const json & tools,
     } else if (tool_choice.is_object()) {
         // {"type": "function", "function": {"name": "X"}}
         if (tool_choice.contains("function") && tool_choice["function"].is_object()) {
-            forced_name = tool_choice["function"].value("name", "");
+            forced_name = json_string_field(tool_choice["function"], "name");
         }
     }
 
@@ -202,14 +214,16 @@ ToolCallHint ToolHintGenerator::build_hint(const json & tools,
     if (!forced_name.empty()) {
         // Specific function forced
         for (const auto & tool : tools) {
-            if (!tool.contains("function")) continue;
-            if (tool["function"].value("name", "") == forced_name) {
+            if (!tool.is_object() || !tool.contains("function")) continue;
+            if (!tool["function"].is_object()) continue;
+            if (json_string_field(tool["function"], "name") == forced_name) {
                 target_func = &tool["function"];
                 break;
             }
         }
     } else if (choice_str == "required") {
-        if (tools.size() == 1 && tools[0].contains("function")) {
+        if (tools.size() == 1 && tools[0].is_object() &&
+            tools[0].contains("function") && tools[0]["function"].is_object()) {
             // Single tool + required → we know exactly which function
             target_func = &tools[0]["function"];
         } else {
