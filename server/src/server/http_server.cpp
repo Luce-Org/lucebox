@@ -2027,7 +2027,8 @@ HttpServer::HttpServer(luce::engine::LuceEngine & engine,
         // they leave the RAM store and at shutdown, read on a RAM miss, so neither a restart nor an eviction turns a
         // shortened conversation cold. Their identity is the disk cache's (model, template, context) and the paging
         // rules' version; the directory starts with a dot, so the KV cache's scan skips it.
-        if (!disk_cache_.disabled()) {
+        if (!disk_cache_.disabled() &&
+            config_.disk_cache_policy.mode != DiskPrefixCacheMode::Off) {
             std::string identity;
             for (uint8_t b : compute_disk_cache_salt(config_)) {
                 char hex_byte[3];
@@ -3664,6 +3665,13 @@ RoutingAdmission HttpServer::enqueue_request_and_wait(SocketHandle fd, ParsedReq
     job.req = std::move(req);
     job.report_admission = report_admission;
     job.waiting = waiting;
+    // A polite client that half-closes immediately after sending its request
+    // (`write + shutdown(SHUT_WR)`) is already ReadClosed on entry. Track
+    // whether the peer started Connected so a later Connected -> ReadClosed
+    // transition while no SSE prefill heartbeat is active cancels the job
+    // instead of leaking a zombie slot until generation completes.
+    bool saw_connected =
+        http_detail::inspect_peer_socket(fd) == http_detail::PeerSocketState::Connected;
     enqueue(&job);
 
     // The worker can spend minutes in prefill before its first token. Keep the
@@ -3680,10 +3688,24 @@ RoutingAdmission HttpServer::enqueue_request_and_wait(SocketHandle fd, ParsedReq
         const auto peer_state = http_detail::inspect_peer_socket(fd);
         if (peer_state == http_detail::PeerSocketState::Disconnected) {
             job.client_disconnected.store(true, std::memory_order_release);
+        } else if (peer_state == http_detail::PeerSocketState::Connected) {
+            saw_connected = true;
+            maybe_send_job_heartbeat(&job, /*peer_read_closed=*/false);
         } else {
-            maybe_send_job_heartbeat(
-                &job,
-                peer_state == http_detail::PeerSocketState::ReadClosed);
+            // PeerSocketState::ReadClosed: probe with 1s SSE heartbeats when a
+            // prefill stream is open; otherwise a Connected -> ReadClosed
+            // transition means the peer closed mid-flight (e.g. non-streaming
+            // timeout or queued request abort).
+            bool stream_ready = false;
+            {
+                std::lock_guard<std::mutex> wlock(job.write_mu);
+                stream_ready = job.stream_ready;
+            }
+            if (stream_ready) {
+                maybe_send_job_heartbeat(&job, /*peer_read_closed=*/true);
+            } else if (saw_connected && !job.req.stream) {
+                job.client_disconnected.store(true, std::memory_order_release);
+            }
         }
         lock.lock();
     }

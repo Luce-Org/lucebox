@@ -65,6 +65,7 @@ struct SchedSlot {
     // O(1) sampled cut fingerprint for find_prefix_leader() rejection.
     int leader_fp_cut = 0;
     uint64_t leader_fp = 0;
+    int keep_prefix_slot = -1;
     int n_gen_cap = 0;
     int completion_tokens = 0;
     bool client_disconnected = false;
@@ -107,11 +108,15 @@ enum class AdmissionDisposition {
 };
 
 // Long prompts handed to the PFlash compression thread: the scheduler
-// pushes, the compression thread pops.
+// pushes, the compression thread pops. `inflight` counts jobs queued or
+// currently running on the compression thread so swap-group release never
+// runs while PFlash is touching backend drafter/GPU state.
 struct PflashStageQueue {
     std::mutex mu;
     std::condition_variable cv;
+    std::condition_variable done_cv;
     std::deque<ServerJob *> jobs;
+    size_t inflight = 0;
     bool stop = false;
 };
 
@@ -468,7 +473,8 @@ private:
     // ── PFlash Staging Thread ───────────────────────────────────────────────
 
     bool pflash_wants(const ServerJob * job) const {
-        if (!pflash_concurrent_ || job->pflash_prepared || job->req.images) {
+        if (!pflash_concurrent_ || job->pflash_prepared || job->req.images ||
+            job->req.context_pruned) {
             return false;
         }
         return (int)job->req.prompt_tokens.size() >= server_.config_.pflash_threshold;
@@ -521,6 +527,7 @@ private:
     void start_pflash_worker() {
         if (!pflash_concurrent_) return;
         pflash_thread_ = std::thread([this] {
+            int head_bypasses = 0;
             for (;;) {
                 ServerJob * job = nullptr;
                 {
@@ -529,14 +536,48 @@ private:
                         return pflash_stage_.stop || !pflash_stage_.jobs.empty();
                     });
                     if (pflash_stage_.stop) return;
-                    job = pflash_stage_.jobs.front();
-                    pflash_stage_.jobs.pop_front();
+                    // Avoid head-of-line stalls where ~0.5s ViewStore continuations
+                    // queue behind ~23s cold Turn-1 PFlash compresses. Cap overtaking
+                    // at 2 consecutive picks so cold jobs never starve, and let a
+                    // disconnected head drain immediately.
+                    size_t pick = 0;
+                    const ServerJob * head = pflash_stage_.jobs.front();
+                    if (!head->client_disconnected.load(std::memory_order_acquire) &&
+                        head_bypasses < 2 &&
+                        server_.pflash_unified_views_.lineages_continued_by(
+                            head->req.prompt_tokens).empty()) {
+                        const size_t scan = std::min<size_t>(pflash_stage_.jobs.size(), 8);
+                        for (size_t i = 1; i < scan; ++i) {
+                            const ServerJob * cand = pflash_stage_.jobs[i];
+                            if (cand->client_disconnected.load(std::memory_order_acquire)) {
+                                continue;
+                            }
+                            if (!server_.pflash_unified_views_.lineages_continued_by(
+                                    cand->req.prompt_tokens).empty()) {
+                                pick = i;
+                                break;
+                            }
+                        }
+                    }
+                    job = pflash_stage_.jobs[pick];
+                    pflash_stage_.jobs.erase(pflash_stage_.jobs.begin() + (ptrdiff_t)pick);
+                    head_bypasses = (pick == 0) ? 0 : (head_bypasses + 1);
                 }
                 pflash_prepare(job);
                 job->pflash_prepared = true;
                 requeue_prepared(job);
+                {
+                    std::lock_guard<std::mutex> lk(pflash_stage_.mu);
+                    if (pflash_stage_.inflight > 0) --pflash_stage_.inflight;
+                }
+                pflash_stage_.done_cv.notify_all();
             }
         });
+    }
+
+    bool pflash_busy() {
+        std::lock_guard<std::mutex> lk(pflash_stage_.mu);
+        return pflash_stage_.inflight > 0;
     }
 
     void stop_pflash_worker() {
@@ -845,6 +886,56 @@ private:
             idx, s.queue_s, s.prefill_s, decode_s,
             decode_s > 0.0 ? out_tokens / decode_s : 0.0);
 
+        // Post-decode prefix capture: preserve long generated turns (e.g.
+        // interleaved-thinking traces) before retire() discards live KV/GDN
+        // state, eliminating 100s+ re-prefills on the next turn while keeping
+        // s.keep_prefix_slot (the prompt checkpoint) as fallback.
+        if (!s.error && !s.client_disconnected && !s.capture_orphan &&
+            !s.degenerate_close && (!s.emitter || !s.emitter->stop_hit()) &&
+            server_.kv_cache_.plans(req.images != nullptr)) {
+            constexpr size_t kMinPostDecodeTokens = 256;
+            std::vector<int32_t> full_tokens;
+            const size_t prompt_len = req.prompt_tokens.size();
+            if (engine_.slot_committed_history(idx, full_tokens) &&
+                full_tokens.size() >= prompt_len + kMinPostDecodeTokens &&
+                std::equal(req.prompt_tokens.begin(), req.prompt_tokens.end(),
+                           full_tokens.begin())) {
+                const size_t gen_n = full_tokens.size() - prompt_len;
+                // Require the engine's committed generated suffix to match the
+                // scheduler's retained gen_tokens (allowing at most the final
+                // pending AR token not yet fed back). Rejects DFlash overshoot
+                // past EOS/cap/repeat-guard and any mid-burst substitution.
+                const bool suffix_ok =
+                    gen_n <= s.gen_tokens.size() &&
+                    (gen_n == s.gen_tokens.size() || gen_n + 1 == s.gen_tokens.size()) &&
+                    std::equal(full_tokens.begin() + static_cast<ptrdiff_t>(prompt_len),
+                               full_tokens.end(), s.gen_tokens.begin());
+                if (suffix_ok) {
+                    auto post = server_.kv_cache_.plan_post_decode_capture(
+                        full_tokens, (int)prompt_len, s.keep_prefix_slot);
+                    if (post.active()) {
+                        // The reply goes out first: the capture is ~70 ms at 32K
+                        // and nothing the client reads depends on it. This thread
+                        // admits the next request only after it finishes.
+                        if (!s.client_disconnected) {
+                            if (s.job) {
+                                std::lock_guard<std::mutex> lock(s.job->write_mu);
+                                s.send_buffer.flush(s.fd);
+                            } else {
+                                s.send_buffer.flush(s.fd);
+                            }
+                        }
+                        const PrefixStoreEvent ev =
+                            engine_.capture_slot_prefix(idx, post.ticket());
+                        server_.kv_cache_.captured(
+                            post, ev, full_tokens, req.disk_cache_policy.mode,
+                            [&]() { return server_.session_replay_blob(req, s.emitter.get()); },
+                            /*trim=*/false);
+                    }
+                }
+            }
+        }
+
         engine_.retire(idx);
         // A retirement may have released the blocks the head job needs.
         deferred_.clear_backoff();
@@ -1008,7 +1099,7 @@ private:
         }
 
         // 4. Dequeue a fresh job from the queue (blocking only when fully idle).
-        if (live_slots_ == 0 && drains_.empty() && disk_loading_.empty()) {
+        if (live_slots_ == 0 && drains_.empty() && disk_loading_.empty() && !pflash_busy()) {
             // Fully idle: no stream is waiting on us, so give the scratch
             // memory back and park in a blocking dequeue.
             publish_live_count();
@@ -1045,9 +1136,14 @@ private:
         }
 
         if (live_slots_ == 0 && drains_.empty()) {
-            // Disk read(s) in flight while idle: wake on new arrivals
-            // or poll disk-read completion every 2 ms.
+            // Disk reads or PFlash compression may still be in flight.
             cand.job = server_.dequeue_for(std::chrono::milliseconds(2));
+            if (!cand.job && pflash_busy()) {
+                std::unique_lock<std::mutex> lk(pflash_stage_.mu);
+                pflash_stage_.done_cv.wait_for(lk, std::chrono::milliseconds(2), [this] {
+                    return pflash_stage_.inflight == 0;
+                });
+            }
             if (cand.job) cand.source = JobSource::FreshQueue;
             return cand;
         }
@@ -1315,6 +1411,7 @@ private:
         s.prompt_left = (int)req.prompt_tokens.size() - prefix.restored.tokens;
         s.prompt_new = s.prompt_left;
         s.cache_capture = std::move(prepared_capture);
+        s.keep_prefix_slot = cache_plan.restore_slot;
         s.n_gen_cap = std::min(
             n_gen_cap,
             engine_.max_context() - (int)req.prompt_tokens.size() + 1);
@@ -1365,6 +1462,7 @@ private:
                 {
                     std::lock_guard<std::mutex> lk(pflash_stage_.mu);
                     pflash_stage_.jobs.push_back(job);
+                    ++pflash_stage_.inflight;
                 }
                 pflash_stage_.cv.notify_one();
                 continue;
@@ -1935,6 +2033,10 @@ private:
                     [this, &captured_req]() {
                         return server_.session_replay_blob(captured_req, nullptr);
                     });
+                if (out.prefix_store.status == PrefixStoreEvent::Status::saved) {
+                    s.keep_prefix_slot =
+                        EngineCheckpoints::of(out.prefix_store.ticket.checkpoint).cache_slot();
+                }
                 if (out.prefix_store.status == PrefixStoreEvent::Status::saved &&
                     out.status != PrefillStatus::completed &&
                     out.status != PrefillStatus::failed &&
