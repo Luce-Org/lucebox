@@ -210,6 +210,9 @@ static void print_usage(const char * prog) {
         "  --ds4-expert-top-k <N>\n"
         "                       Keep and renormalize the highest-ranked N routed experts\n"
         "                       (0=model default; single-device DeepSeek4 only)\n"
+        "  --verify-expert-budget <N>\n"
+        "                       Cap unique cold/streamed experts per layer during speculative\n"
+        "                       verification while keeping root tokens exact (0=off; DeepSeek4/4.1 only)\n"
         "  --expert-placement <FILE>\n"
         "                       Expert placement. DeepSeek4: per-expert owner, primary GPU,\n"
         "                       secondary GPU or streamed from the model file (JSON, see\n"
@@ -735,6 +738,18 @@ static int parse_model_options(int argc, char ** argv, ModelOptions & model,
             bargs.ds4_expert_top_k = std::atoi(argv[++i]);
             if (bargs.ds4_expert_top_k < 0) {
                 std::fprintf(stderr, "[server] --ds4-expert-top-k must be non-negative\n");
+                return 2;
+            }
+        } else if (std::strcmp(argv[i], "--verify-expert-budget") == 0) {
+            if (i + 1 >= argc) {
+                std::fprintf(stderr, "[server] --verify-expert-budget requires a nonnegative integer argument\n");
+                return 2;
+            }
+            const char * value = argv[++i];
+            const char * end = value + std::strlen(value);
+            const auto parsed = std::from_chars(value, end, bargs.verify_expert_budget);
+            if (parsed.ec != std::errc{} || parsed.ptr != end || bargs.verify_expert_budget < 0) {
+                std::fprintf(stderr, "[server] --verify-expert-budget expects a nonnegative integer, got %s\n", value);
                 return 2;
             }
         } else if ((std::strcmp(argv[i], "--expert-placement") == 0 ||
@@ -2644,6 +2659,10 @@ static int load_model(ModelOptions & model, LoadedModel & loaded, bool multi_mod
                          backend_execution.expert_top_k);
         } else {
             std::fprintf(stderr, "[server] │  ds4_expert_topk= model default\n");
+        }
+        if (backend_execution.verify_expert_budget > 0) {
+            std::fprintf(stderr, "[server] │  verify_exp_cap = %d\n",
+                         backend_execution.verify_expert_budget);
         }
         std::fprintf(stderr, "[server] │  ds4_prefill     = %s\n",
                      prefill_attention_mode_name(

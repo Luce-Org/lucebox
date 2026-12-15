@@ -380,7 +380,8 @@ struct DeepSeek4Weights {
 
     // Runtime serving policy. These values are set by the backend after the
     // GGUF is loaded; they are not model metadata.
-    int  routed_expert_top_k = 0;  // 0 = model default (n_expert_used)
+    int  routed_expert_top_k  = 0;  // 0 = model default (n_expert_used)
+    int  verify_expert_budget = 0;  // 0 = off; cross-batch MoE-Spec cap on verify batches
     // Routing adjustments loaded with the model (--ds4-router-bias,
     // --ds4-protected-experts), [n_layer * n_expert] each, empty when unused.
     // The delta is already added to every ffn_exp_probs_b; host routing
@@ -618,7 +619,8 @@ struct DeepSeek4BackendConfig {
     int          chunk        = 512;   // prefill chunk size
     PrefillAttentionMode prefill_mode = PrefillAttentionMode::Exact;
     int          max_ctx      = 0;     // 0 = auto from SWA + compression capacity
-    int          expert_top_k = 0;     // 0 = use all model-routed experts
+    int          expert_top_k         = 0;  // 0 = use all model-routed experts
+    int          verify_expert_budget = 0;  // 0 = off; MoE-Spec verify expert cap
     bool         fused_decode = false; // single-graph GPU decode
     bool         fused_verify_f16_kv = false; // F16 KV in batched verifier attention
     bool         paged_attention = false;

@@ -2736,6 +2736,8 @@ extern "C" {
         GGML_MOE_FUSED_WAKE_HOLD          = -14,
         GGML_MOE_FUSED_HOT_ROUTES         = -15,
         GGML_MOE_FUSED_COMBINE_LANES      = -16,
+        GGML_MOE_FUSED_SPEC_BUDGET        = -17,
+        GGML_MOE_FUSED_SPEC_RENORM        = -18,
     };
 
     // Word offsets in ggml_tensor::op_params for the host mailbox pair. All
@@ -2985,6 +2987,28 @@ extern "C" {
             struct ggml_tensor  * lanes,
             struct ggml_tensor  * weights,
             struct ggml_tensor  * routes);
+
+    // Cross-batch MoE-Spec verify expert budgeting (pure SSA): caps unique >=0
+    // expert IDs across verify tokens to `max_experts`, keeping every root
+    // token bit in `root_mask` 100% exact and preserving all <0 masked/hot-lane
+    // entries verbatim.
+    GGML_API struct ggml_tensor * ggml_moe_spec_budget(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * sel,
+            struct ggml_tensor  * weights,
+            int                   max_experts,
+            float                 pos_decay,
+            uint64_t              root_mask,
+            int                   flags);
+
+    // Companion pure-SSA weight renormalization after ggml_moe_spec_budget:
+    // zeroes weights where orig_sel >= 0 && kept_sel < 0 and rescales remaining
+    // weights per token to preserve original weight sum.
+    GGML_API struct ggml_tensor * ggml_moe_spec_renorm(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * orig_sel,
+            struct ggml_tensor  * kept_sel,
+            struct ggml_tensor  * weights);
 
     // Fused DeepSeek4 hyper-connection helpers. The first dimension is the
     // per-token payload; an optional second dimension batches independent

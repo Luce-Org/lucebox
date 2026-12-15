@@ -174,6 +174,8 @@ struct MoeHybridGraphInputs {
     // owner's backend, output = main_output) so the caller can combine them
     // itself -- the cluster hybrid exchange adds them on the secondary owner.
     bool external_join = false;
+    uint64_t spec_root_mask = 0;
+    int      spec_budget    = 0;
     ggml_tensor * peer_raw = nullptr;
     // Input, set by the caller before building, with a schedule graph: the owners overlap (moe_overlap.h). The secondary
     // owner's sum is queued right after the routes, then the main owner's routed experts and shared expert, then the

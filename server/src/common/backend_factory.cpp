@@ -439,6 +439,7 @@ std::unique_ptr<ModelBackend> construct_backend(
             cfg.max_ctx    = placement.target.max_ctx;
             cfg.chunk      = execution.chunk;
             cfg.expert_top_k = execution.expert_top_k;
+            cfg.verify_expert_budget = execution.verify_expert_budget;
             cfg.fused_decode = execution.fused_decode;
             cfg.fused_verify_f16_kv = execution.fused_verify_f16_kv;
             cfg.expert_placement_path = execution.expert_placement;

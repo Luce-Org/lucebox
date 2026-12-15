@@ -31,6 +31,7 @@
 #include "../common/moe_hybrid_stream.h"
 #include "../common/moe_hybrid_types.h"
 #include "../common/moe_overlap.h"
+#include "../common/moe_spec_budget.h"
 #include "../common/pinned_stage.h"
 #include "../common/batching/pinned_readback.h"
 #include "../common/host_stream_flag.h"
