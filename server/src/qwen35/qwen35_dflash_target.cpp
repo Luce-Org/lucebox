@@ -518,6 +518,8 @@ bool Qwen35DFlashTarget::verify_batch(
                            /*keep_base_ssm_state=*/keep_base,
                            replay_slot_ids,
                            /*capture_q_all=*/false,
+                           /*capture_q_all_start=*/-1,
+                           /*capture_q_all_count=*/0,
                            maskless_causal)) {
         std::fprintf(stderr, "verify_batch: build_target_step failed (base=%d n=%d)\n", base_pos, n_tokens);
         return false;

@@ -1014,17 +1014,11 @@ struct LaunchPolicyFixture : CommonFixture {
     }
 
     void test_kvflash_recall_defaults_are_the_shipped_profile() {
-        // The shipped recall profile, one flag. These literals are the values the profile installed before it
-        // became named constants; the ninth, LUCE_KVFLASH_SCORER_DEVICE=gpu, is now fixed in the backend.
         const std::vector<std::pair<std::string, std::string>> expected = {
-            {"LUCE_KVFLASH_POLICY", "qk"},
-            {"LUCE_KVFLASH_PREFILL_RESELECT", "4"},
-            {"LUCE_KVFLASH_RESELECT_SCORER", "exact"},
+            {"LUCE_KVFLASH_PREFILL_RESELECT", "5"},
             {"LUCE_KVFLASH_RECALL_BLOCKS", "6"},
-            {"LUCE_KVFLASH_SCORE_POOL_RECENT", "1"},
             {"LUCE_KVFLASH_SELECT_UNIT", "2"},
-            {"LUCE_KVFLASH_PREAMBLE_ROWS", "1152"},
-            {"LUCE_KVFLASH_UQ_QUERIES", "64"},
+            {"LUCE_KVFLASH_PREAMBLE_ROWS", "2048"},
         };
         const std::vector<LaunchProfileEnv> env = kvflash_recall_env("qwen35");
         CHECK(env.size() == expected.size());
@@ -1043,13 +1037,28 @@ struct LaunchPolicyFixture : CommonFixture {
         const auto get = [&](const char * k) { const auto it = env.find(k); return it == env.end() ? std::string() : it->second; };
         const auto has = [](const std::string & s, const char * t) { return s.find(t) != std::string::npos; };
         std::string b = kvflash_recall_banner("qwen35", get);                        // nothing preset: the profile's default
-        CHECK(has(b, "mode 4"));
+        CHECK(has(b, "mode 5"));
+        CHECK(!has(b, "TF-Rewind"));                                                 // TF-Rewind default is 0 unless set
         CHECK(!has(b, "set by the environment"));
-        env["LUCE_KVFLASH_PREFILL_RESELECT"] = "0";                                    // preset value wins over the profile
+        env["LUCE_KVFLASH_THINK_REWIND"] = "64";
+        b = kvflash_recall_banner("qwen35", get, /*concurrent=*/true);
+        CHECK(has(b, "mode 5"));
+        CHECK(has(b, "TF-Rewind(64)"));
+        b = kvflash_recall_banner("qwen35", get, /*concurrent=*/false);                // single-slot never claims TF-Rewind
+        CHECK(has(b, "mode 5"));
+        CHECK(!has(b, "TF-Rewind"));
+        env["LUCE_KVFLASH_POLICY"] = "lru";                                            // CLI lru disables recall and TF-Rewind
+        b = kvflash_recall_banner("qwen35", get);
+        CHECK(has(b, "lru"));
+        CHECK(!has(b, "TF-Rewind"));
+        env.erase("LUCE_KVFLASH_POLICY");
+        env["LUCE_KVFLASH_PREFILL_RESELECT"] = "0";                                    // mode 0 must NOT claim TF-Rewind even if env set
         b = kvflash_recall_banner("qwen35", get);
         CHECK(has(b, "mode 0"));
-        CHECK(!has(b, "mode 4"));
+        CHECK(!has(b, "mode 5"));
+        CHECK(!has(b, "TF-Rewind"));
         CHECK(has(b, "set by the environment"));
+        env.erase("LUCE_KVFLASH_THINK_REWIND");
         b = kvflash_recall_banner("llama", get);                                       // profile is qwen35 only
         CHECK(has(b, "not applied"));
         CHECK(!has(b, "mode"));

@@ -431,7 +431,11 @@ KvCache::PlanStatus KvCache::plan(const KvPlanQuery & query, KvPlan & out) {
         }
         plan_boundaries = &capped_boundaries;
     }
-    const auto hit = index_.lookup_candidate(prompt, max_cut, plan_boundaries);
+    const auto slot_usable = [&](int slot, int tokens) {
+        return engine.restorable(Checkpoint::of_cache_slot(slot), tokens);
+    };
+    const auto hit = index_.lookup_candidate(
+        prompt, max_cut, plan_boundaries, slot_usable);
     int restore_kv_slot = -1;
     if (hit.first >= 0 && hit.second > 0 && hit.second <= max_cut) {
         out.restore_slot = hit.first;
@@ -490,16 +494,24 @@ KvCache::PlanStatus KvCache::plan(const KvPlanQuery & query, KvPlan & out) {
         read_.reset();
         const int pos = snap.cur_pos();
         if (!snap.empty() && disk_.adopt(std::move(snap), engine.staging())) {
-            // A pinned prefix's file: the hit keeps the pin from expiring.
-            if (shared_ && shared_->learns()) {
-                const std::vector<int32_t> key(prompt.begin(), prompt.begin() + probe.len);
-                if (const auto pin = pinned_file(key)) pins_->hit(pin->id, disk_.layout_name());
+            if (!engine.restorable(engine.staging(), pos)) {
+                engine.discard(engine.staging(), pos);
+                std::fprintf(stderr,
+                    "[disk-cache] %s: disk state pos=%d not restorable by engine, %s\n",
+                    query.request_id, pos,
+                    plan.restore.valid() ? "restoring from RAM" : "prefilling");
+            } else {
+                // A pinned prefix's file: the hit keeps the pin from expiring.
+                if (shared_ && shared_->learns()) {
+                    const std::vector<int32_t> key(prompt.begin(), prompt.begin() + probe.len);
+                    if (const auto pin = pinned_file(key)) pins_->hit(pin->id, disk_.layout_name());
+                }
+                out.disk_restore = true;
+                out.restore_slot = -1;
+                restore_kv_slot = -1;
+                plan.restore_kv = {};
+                plan.restore = EngineCheckpoints::ref(engine.staging(), pos);
             }
-            out.disk_restore = true;
-            out.restore_slot = -1;
-            restore_kv_slot = -1;
-            plan.restore_kv = {};
-            plan.restore = EngineCheckpoints::ref(engine.staging(), pos);
         } else {
             std::fprintf(stderr, "[disk-cache] %s: disk state unusable, %s\n",
                 query.request_id,
@@ -704,7 +716,8 @@ PrefixCaptureTxn KvCache::plan_post_decode_capture(
         keep_slot,
         [&engine](int target_cut) { return engine.estimate_bytes(target_cut); },
         /*reachable_from=*/0, /*restore_point_spacing=*/0,
-        /*learned_cut=*/false, keep_slot, &bounds);
+        /*learned_cut=*/false, keep_slot, &bounds,
+        /*credit_superseded=*/false);
     if (!capture.active() || capture.slot() == keep_slot ||
         capture.target_cut() != target) {
         capture.cancel();
@@ -717,7 +730,6 @@ PrefixCaptureTxn KvCache::plan_post_decode_capture(
         Checkpoint::of_cache_slot(capture.slot()), capture.target_cut());
     return PrefixCaptureTxn(std::move(capture), engine.engine(), ticket);
 }
-
 void KvCache::captured(PrefixCaptureTxn & capture, const PrefixStoreEvent & event,
                        const std::vector<int32_t> & prompt, DiskPrefixCacheMode mode,
                        const std::function<std::string()> & aux,
@@ -767,6 +779,7 @@ void KvCache::captured(PrefixCaptureTxn & capture, const PrefixStoreEvent & even
     if (resolution == Resolution::saved) {
         // The slot holds the new checkpoint now; its entry starts with no
         // disk key, aux or agent-turn mark.
+        index_.set_dense_kv(captured_slot, !event.sparse);
         if (concurrent_disk_ && mode == DiskPrefixCacheMode::Full) {
             index_.set_disk_key(captured_slot, event.ticket.checkpoint.tokens);
             index_.set_aux(captured_slot, aux ? aux() : std::string());
@@ -1262,7 +1275,7 @@ void KvCache::trim_superseded(int slot) {
 void KvCache::enforce_budget(int keep_slot) {
     for (const auto & entry : index_.enforce_resident_budget(keep_slot)) {
         write_out_slot(entry, "ram eviction");
-        checkpoints_.free(Checkpoint::of_cache_slot(entry.slot));
+        free_payload(entry.slot, (int)entry.ids.size());
     }
     free_orphaned_state_backups();
 }

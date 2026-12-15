@@ -93,6 +93,7 @@ void run_window(DrafterContext & drafter, bool & loaded,
         }
         loaded = true;
         drafter.engine_max_ctx = window.engine_max_ctx;
+        drafter.engine_concurrency = window.engine_concurrency;
         std::fprintf(stderr, "[%s] drafter ready\n", tag);
         if (window.loaded) window.loaded();
     }

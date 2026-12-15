@@ -425,7 +425,6 @@ bool Qwen35MoeBackend::post_kvflash_init_gate() {
                     cfg_.device.max_ctx);
         std::fflush(stdout);
         kvflash_tokens_ = 0;
-        kvflash_tau_    = 64;
         kvflash_drafter_path_.clear();
     }
     return true;
@@ -688,7 +687,6 @@ bool Qwen35MoeBackend::run_pipelined_decode_path(int committed, ThinkingBudget &
         target_cache().cur_pos = committed;
         if (kvflash_active()) {
             kvflash_history_.push_back(next_tok);
-            kvflash_maybe_reselect((int)out_tokens.size());
         }
         if (io.is_cancelled()) break;
         if (is_eos_tok(next_tok, target_weights())) break;
@@ -1362,7 +1360,6 @@ GenerateResult Qwen35MoeBackend::generate_impl(const GenerateRequest & req,
                     target_cache().cur_pos = committed;
                     if (kvflash_active()) {
                         kvflash_history_.push_back(next_tok);
-                        kvflash_maybe_reselect((int)result.tokens.size());
                     }
                     if (out_io.is_cancelled()) break;
                     if (is_eos_tok(next_tok, target_weights())) break;
@@ -2223,7 +2220,6 @@ bool Qwen35MoeBackend::do_hybrid_spec_decode(int committed, ThinkingBudget & bud
         // prompt-only history under --spark --draft --kvflash.
         if (kvflash_active()) {
             for (int i = 0; i < emitted; i++) kvflash_history_.push_back(replay_tok[(size_t)i]);
-            kvflash_maybe_reselect((int)out_tokens.size());
         }
         n_generated += emitted;
         acceptance.record_chain(accept_n, verify_width, emitted, need_commit_budget);
