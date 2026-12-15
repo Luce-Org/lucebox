@@ -34,6 +34,7 @@ Inkling2TwoDSDConfig inkling2_2dsd_config_for_concurrency(int R, int block_size,
         cfg.stage = Inkling2TwoDSDStage::Stage1;
         cfg.k = 1; // depth-only pipelining: ~3 cells/slot -> 24+ cells across 8 slots, 0 draft cost!
         cfg.draft_confidence = 0.0f;
+        cfg.prompt_lookup = false;
     } else if (active_slots >= 4) {
         cfg.k = std::min(cfg.k, 6);
         cfg.draft_confidence = std::max(cfg.draft_confidence, 0.75f);
@@ -301,7 +302,6 @@ struct TrieState {
             const auto & child  = nodes.at(cid);
             if (parent.readout_at(depth) != child.token) {
                 const int32_t pred_tok = parent.readout_at(depth);
-                const int ppos = parent.position;
                 if (cfg.frozen_suffix) {
                     freeze_suffix(suffix, idx);
                 } else {
@@ -412,11 +412,12 @@ struct TrieState {
                 } else {
                     const int cid = cit->second;
                     auto & ch = nodes.at(cid);
-                    if (ch.role == NodeRole::Fork && ch.children.empty() && !blocks.count(cid)) {
+                    if (ch.role == NodeRole::Fork && ch.children.empty() && !blocks.count(cid) &&
+                        ch.position + 1 < output_limit) {
                         ch.growing = true;
-                        if (ch.depth >= cfg.d2 && ch.has_readout[cfg.d2] && ch.position + 1 < output_limit) {
+                        if (ch.depth >= cfg.d2 && ch.has_readout[cfg.d2]) {
                             new_anchor(cid, cfg.d2, NodeRole::Main);
-                        } else if (ch.depth >= cfg.d1 && ch.has_readout[cfg.d1] && ch.position + 1 < output_limit) {
+                        } else if (ch.depth >= cfg.d1 && ch.has_readout[cfg.d1]) {
                             new_anchor(cid, cfg.d1, NodeRole::Main);
                         } else {
                             queue_anchor(cid, cfg.d2);
@@ -433,9 +434,24 @@ struct TrieState {
         std::vector<int> removed_ids;
         stopped = false;
 
-        while (nodes.at(cursor_id).depth == cfg.R) {
+        while (cursor_id >= 0) {
+            auto & cur_mut = nodes.at(cursor_id);
+            // 3DSD Lever 4 (Opt-In): Native varloop d2 early exit when argmax(d1)==argmax(d2) and p_max >= threshold.
+            // Promoted inline strictly for the live cursor node about to be committed right now.
+            if (cur_mut.depth == 2 && cfg.early_exit_p > 0.0f && cfg.R == 3 && !sampler &&
+                cur_mut.position < output_limit &&
+                cur_mut.has_readout[1] && cur_mut.has_readout[2] &&
+                cur_mut.readouts[2] == cur_mut.readouts[1] &&
+                cur_mut.readout_pmax[2] >= cfg.early_exit_p) {
+                cur_mut.depth = cfg.R;
+                cur_mut.readouts[cfg.R]    = cur_mut.readouts[2];
+                cur_mut.has_readout[cfg.R] = true;
+                cur_mut.early_exited_d2 = true;
+                ++stats.early_exits;
+            }
+            if (cur_mut.depth != cfg.R) break;
             const int cur_id = cursor_id;
-            const auto & cur = nodes.at(cur_id);
+            const auto & cur = cur_mut;
             int32_t emit_tok = (sampler && sampler->sample && cur.has_sample_r)
                 ? sampler->sample(cur.sample_r, cur.readout_at(cfg.R))
                 : cur.readout_at(cfg.R);
@@ -515,10 +531,13 @@ struct TrieState {
                 auto bit = blocks.find(nid);
                 if (bit != blocks.end()) {
                     // If a pre-branched head reached R and committed before its newly drafted
-                    // suffix was scanned at d1, re-root the surviving suffix at cursor_id.
-                    if (cursor_id >= 0 && bit->second.size() >= 2 && bit->second[1] == cursor_id &&
+                    // suffix was scanned at d1, re-root any remaining suffix at cursor_id.
+                    if (cursor_id >= 0 && !bit->second.empty() &&
                         nodes.count(cursor_id) && !blocks.count(cursor_id)) {
-                        blocks[cursor_id].assign(bit->second.begin() + 1, bit->second.end());
+                        auto pos_it = std::find(bit->second.begin() + 1, bit->second.end(), cursor_id);
+                        if (pos_it != bit->second.end() && std::next(pos_it) != bit->second.end()) {
+                            blocks[cursor_id].assign(pos_it, bit->second.end());
+                        }
                     }
                     blocks.erase(bit);
                 }
@@ -555,7 +574,7 @@ struct TrieState {
             const int max_by_slots = (int) free_slots.size() + 1;
 
             // 3DSD Lever 3: 0.01 ms CPU Prompt-Lookup Trie Injection (skips GPU drafter on match!)
-            if (cfg.prompt_lookup && lookup.hist.size() >= 8 && max_by_limit > 2 && max_by_slots > 2) {
+            if (cfg.k > 1 && cfg.prompt_lookup && lookup.hist.size() >= 8 && max_by_limit > 2 && max_by_slots > 2) {
                 std::vector<int32_t> suffix;
                 suffix.reserve(40);
                 // Reconstruct in-flight token chain [cursor .. head]
@@ -578,16 +597,20 @@ struct TrieState {
                 if (look_cap >= 2 && lookup.propose(suffix, look_cap, proposed) >= 2) {
                     blocks[head.id] = { head.id };
                     int parent_id = head.id;
+                    int added = 0;
                     for (int32_t tk : proposed) {
                         const int cid = add_child(parent_id, tk, NodeRole::Main, 0);
                         if (cid < 0) break;
                         nodes.at(cid).from_draft = true;
                         blocks[head.id].push_back(cid);
                         parent_id = cid;
+                        ++added;
                     }
-                    ++stats.lookup_hits;
-                    stats.lookup_slots += (long long) proposed.size();
-                    stats.draft_slots  += (long long) proposed.size();
+                    if (added > 0) {
+                        ++stats.lookup_hits;
+                        stats.lookup_slots += (long long) added;
+                        stats.draft_slots  += (long long) added;
+                    }
                     continue;
                 }
             }
@@ -660,27 +683,6 @@ struct TrieState {
                 parent_id = cid;
             }
         }
-    }
-
-    bool run_draft_events(std::string & error) {
-        std::vector<Inkling2TwoDSDDraftReq> reqs;
-        std::vector<int> plan_heads;
-        std::vector<int> plan_widths;
-        collect_draft_reqs(reqs, plan_heads, plan_widths);
-        if (reqs.empty()) return true;
-
-        const auto td0 = std::chrono::steady_clock::now();
-        std::vector<Inkling2TwoDSDDraftOut> outs;
-        if (!runner.draft_batch(reqs, outs) || outs.size() != reqs.size()) {
-            error = "inkling2_2dsd: draft_batch failed";
-            return false;
-        }
-        const auto td1 = std::chrono::steady_clock::now();
-        stats.draft_s += std::chrono::duration<double>(td1 - td0).count();
-        ++stats.drafter_batches;
-
-        apply_draft_outs(plan_heads, plan_widths, outs);
-        return true;
     }
 };
 
@@ -804,31 +806,6 @@ bool Inkling2TwoDSDSession::apply_step_and_verify(
         }
     }
     trie.last_pmax.clear();
-    // 3DSD Lever 4 (Opt-In): Native varloop d2 early exit when argmax(d1)==argmax(d2) and p_max >= threshold.
-    // Walk strictly from cursor_id along matching depth-R parents so every promoted node is
-    // guaranteed to be committed immediately by run_verify() (copying plane 1 -> plane 2).
-    if (trie.cfg.early_exit_p > 0.0f && trie.cfg.R == 3 && !trie.sampler) {
-        int cur = trie.cursor_id;
-        while (cur >= 0) {
-            auto it = trie.nodes.find(cur);
-            if (it == trie.nodes.end()) break;
-            auto & nd = it->second;
-            if (nd.depth == 2 && nd.position < trie.output_limit &&
-                nd.has_readout[1] && nd.has_readout[2] &&
-                nd.readouts[2] == nd.readouts[1] &&
-                nd.readout_pmax[2] >= trie.cfg.early_exit_p) {
-                nd.depth = trie.cfg.R;
-                nd.readouts[trie.cfg.R]    = nd.readouts[2];
-                nd.has_readout[trie.cfg.R] = true;
-                nd.early_exited_d2 = true;
-                ++trie.stats.early_exits;
-            }
-            if (nd.depth < trie.cfg.R || !nd.has_readout[trie.cfg.R]) break;
-            auto cit = nd.children.find(nd.readouts[trie.cfg.R]);
-            if (cit == nd.children.end()) break;
-            cur = cit->second;
-        }
-    }
     if (!trie.run_verify(on_commit, stopped, error)) return false;
     if (!stopped) {
         trie.run_stage2(active_ids);
@@ -893,7 +870,7 @@ bool inkling2_2dsd_run(
         const std::vector<float> * last_pmax) {
     stats = {};
     if (max_new <= 0) return true;
-    if (cfg.R < 1 || cfg.R > 30 || cfg.d1 < 1 || cfg.d1 > cfg.R ||
+    if (cfg.R < 1 || cfg.R > 4 || cfg.d1 < 1 || cfg.d1 > cfg.R ||
         (cfg.stage != Inkling2TwoDSDStage::Stage1 && (cfg.d2 <= cfg.d1 || cfg.d2 >= cfg.R))) {
         error = "inkling2_2dsd: invalid depth config";
         return false;

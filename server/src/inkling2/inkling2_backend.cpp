@@ -221,21 +221,23 @@ bool Inkling2Backend::load_all() {
                 : weights_.global_slots.size();
             const size_t kv_row_b = ggml_row_size(kv_type, weights_.head_dim);
             const size_t global_kv_b = n_global * 2 * weights_.n_head_kv * kv_row_b;
-            const size_t draft_kv_b = is_2dsd
+            const size_t draft_2dsd_bpt = is_2dsd
                 ? ((size_t) weights_.twodsd.n_layer * 2 * weights_.twodsd.n_head_kv * weights_.twodsd.head_dim * 2)
-                : (weights_.dspark.loaded
-                    ? ((size_t) weights_.dspark.n_layer * 2 * weights_.n_head_kv * weights_.head_dim * 2)
-                    : 0);
+                : 0;
+            const size_t draft_kv_b = (!is_2dsd && weights_.dspark.loaded)
+                ? ((size_t) weights_.dspark.n_layer * 2 * weights_.n_head_kv * weights_.head_dim * 2)
+                : 0;
             const int n_fit_slots = is_2dsd
                 ? n_seq_slots
                 : (cfg_.max_concurrency > 1 ? std::min(cfg_.max_concurrency, 16) : 1);
+            const size_t draft_2dsd_fixed = draft_2dsd_bpt * (size_t) (4096 + 256) * (size_t) n_fit_slots;
             const size_t global_kv_slots_b = global_kv_b * (size_t) n_fit_slots;
             const size_t target_only_b = draft_kv_b * (size_t) n_fit_slots + (pflash_on_target ? cfg_.pflash_bytes_per_token : 0);
             const size_t expert_only_b = pflash_on_expert ? cfg_.pflash_bytes_per_token : 0;
             const size_t total_b = global_kv_slots_b + target_only_b + expert_only_b;
 
             const size_t reserve = (size_t) 9 << 29; // 4.5 GiB for graph workspaces, wavefront & SWA
-            const size_t t_res = reserve + (pflash_on_target ? cfg_.pflash_bytes : 0);
+            const size_t t_res = reserve + draft_2dsd_fixed + (pflash_on_target ? cfg_.pflash_bytes : 0);
             const size_t e_res = reserve + (pflash_on_expert ? cfg_.pflash_bytes : 0);
             const size_t target_usable = (tfree > t_res ? tfree - t_res : 0);
             const size_t expert_usable = (expert_backend_ && efree > e_res ? efree - e_res : 0);

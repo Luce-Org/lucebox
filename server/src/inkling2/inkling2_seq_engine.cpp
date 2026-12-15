@@ -463,7 +463,7 @@ BatchEngine::AdmitResult Inkling2SeqEngine::admit_bounded(
 }
 
 bool Inkling2SeqEngine::supports_prefix_store() const {
-    return !custom_forward_ && !caches_.empty() && caches_[0] != nullptr;
+    return !caches_.empty() && caches_[0] != nullptr;
 }
 
 int Inkling2SeqEngine::checkpoint_index_(PrefixStoreRef checkpoint) const {
@@ -529,7 +529,11 @@ bool Inkling2SeqEngine::save_global_kv_(
             if (weights_.layers[ip].is_swa) continue;
             ggml_tensor * pk = tc.prefix_k[ip];
             ggml_tensor * pv = tc.prefix_v[ip];
-            if (!pk || !pv || tokens > pk->ne[1] || tokens > pv->ne[1]) return false;
+            if (!pk || !pv) return false;
+            const int pool_cap = tc.global_pool_cap > 0
+                ? std::min<int>(tc.global_pool_cap, (int) pk->ne[1])
+                : (int) pk->ne[1];
+            if (tokens > pool_cap || tokens > pv->ne[1]) return false;
             total += (size_t) pk->ne[3] * (size_t) weights_.n_head_kv * (size_t) tokens * (pk->nb[1] + pv->nb[1]);
         }
         out.resize(total);
@@ -596,7 +600,11 @@ bool Inkling2SeqEngine::restore_global_kv_(
             if (weights_.layers[ip].is_swa) continue;
             ggml_tensor * pk = tc.prefix_k[ip];
             ggml_tensor * pv = tc.prefix_v[ip];
-            if (!pk || !pv || tokens > pk->ne[1] || tokens > pv->ne[1]) return false;
+            if (!pk || !pv) return false;
+            const int pool_cap = tc.global_pool_cap > 0
+                ? std::min<int>(tc.global_pool_cap, (int) pk->ne[1])
+                : (int) pk->ne[1];
+            if (tokens > pool_cap || tokens > pv->ne[1]) return false;
             expected += (size_t) pk->ne[3] * (size_t) weights_.n_head_kv * (size_t) tokens * (pk->nb[1] + pv->nb[1]);
         }
         if (in.size() != expected) return false;
@@ -662,11 +670,11 @@ bool Inkling2SeqEngine::restore_prefix_(
     Inkling2Cache & cache = *caches_[(size_t) slot];
     if (!state_adapter_->restore_slot_state(slot, cp.state_slab) ||
         !restore_global_kv_(slot, cp.tokens, cp.global_kv, cp.is_kvflash)) {
-        reset_inkling2_cache(cache);
+        state_adapter_->reset_slot_state(slot);
         return false;
     }
     if (!slots_->seed_restored_prefix(slot, cp.tokens).ok) {
-        reset_inkling2_cache(cache);
+        state_adapter_->reset_slot_state(slot);
         return false;
     }
     auto & st = *slot_state_[(size_t) slot];
@@ -683,20 +691,21 @@ bool Inkling2SeqEngine::restore_prefix_(
         }
     }
     cache.cur_pos = cp.tokens;
+    if (!cache.tree.active && !cache.dspark_k.empty()) {
+        cache.dspark_ctx_pos = 0; // 1D prefix checkpoints omit dspark_k/v; keep DSpark disabled for this slot
+    }
     if (cache.kvflash && cache.kvflash->active()) {
         const int ct = cache.kvflash->block_size();
+        st.rewind_done = false;
+        cache.kvflash->clear_rewind_snap();
         st.rewind_pos = cache.kvflash->plan_mode4_rewind(prompt, -1);
         if (st.rewind_pos >= 0 && st.rewind_pos < st.prefill_pos) {
             // Rewind cannot precede the restored prefix; align up to next chunk boundary inside the new suffix.
             const int aligned = ((st.prefill_pos + ct - 1) / ct) * ct;
-            if (aligned < (int) prompt.size()) {
-                st.rewind_pos = aligned;
-                if (aligned == st.prefill_pos) {
-                    cache.kvflash->save_rewind_snap(cache, weights_, st.rewind_pos);
-                }
-            } else {
-                st.rewind_pos = -1;
-            }
+            st.rewind_pos = (aligned < (int) prompt.size()) ? aligned : -1;
+        }
+        if (st.rewind_pos > 0 && st.rewind_pos == st.prefill_pos) {
+            cache.kvflash->save_rewind_snap(cache, weights_, st.rewind_pos);
         }
         st.q_cap_start = (st.rewind_pos >= 0)
             ? std::max(st.rewind_pos, (int) prompt.size() - cache.kvflash->select_queries())
@@ -1035,6 +1044,8 @@ BatchEngine::StepResult Inkling2SeqEngine::step_batched_2dsd_(const StepPlan & p
         if (!in.allow_speculation) {
             slot_cfg.k = 1;
             slot_cfg.stage = Inkling2TwoDSDStage::Stage1;
+            slot_cfg.prompt_lookup = false;
+            slot_cfg.tree_branch = false;
         }
 
         const bool is_greedy = !sl.sampler.needs_logit_processing();
@@ -1334,7 +1345,7 @@ Inkling2SeqStepResult Inkling2SeqEngine::run_forward_1d_(
     Inkling2ForwardOut r = inkling2_forward(
         backend_, weights_, cache, tokens, n_tokens, pos0,
         /*verify=*/false, /*need_logits=*/need_logits,
-        /*capture_taps_for_dspark=*/weights_.dspark.loaded,
+        /*capture_taps_for_dspark=*/weights_.dspark.loaded && (cache.dspark_ctx_pos == pos0),
         /*allow_split=*/true, /*fast_sample_temp=*/0.0f,
         /*capture_q_rows=*/capture_q_rows);
     if (!r.ok) {
@@ -1368,6 +1379,7 @@ bool Inkling2SeqEngine::try_solo_dspark_step_(const StepInput & in, DecodeOutput
 
     Inkling2Cache & cache = *caches_[(size_t) in.slot];
     const int pos = seq.cur_pos;
+    if (cache.dspark_ctx_pos != pos) return false;
     const int rem_ctx = max_context() - pos - 1;
     const int max_vw = std::min(kInkling2MaxVerify, weights_.dspark.block_size);
     const int vw = (verify_width_ >= 2 && verify_width_ <= max_vw) ? verify_width_ : max_vw;
@@ -1608,6 +1620,10 @@ bool Inkling2SeqEngine::restore_kv(int slot, std::string & error) {
             return false;
         }
         st.parked_slab.clear();
+        if (caches_[(size_t) slot] && !caches_[(size_t) slot]->tree.active &&
+            !caches_[(size_t) slot]->dspark_k.empty()) {
+            caches_[(size_t) slot]->dspark_ctx_pos = 0;
+        }
     }
     return true;
 }
@@ -1618,6 +1634,7 @@ bool Inkling2SeqEngine::evict_kv(int slot, int32_t pending_token, std::string & 
         error = "SeqSlotManager::evict_for_recompute failed";
         return false;
     }
+    slots_->slot(slot).pending_capture = {};
     reset_slot_session(slot);
     auto & st = *slot_state_[(size_t) slot];
     st.rewind_pos  = -1;

@@ -717,6 +717,307 @@ static void test_recompute_recomputes_mode4_rewind(ggml_backend_t be) {
     ggml_free(kctx);
 }
 
+static void test_prefix_store_checkpoint_and_mode4_rewind(ggml_backend_t be) {
+    struct FwdCall { int slot; int pos0; int n; };
+
+    auto populate_global_slots = [](Inkling2Weights & w) {
+        w.global_slots.clear();
+        for (int il = 0; il < w.n_layer_eff; ++il) {
+            if (!w.layers[w.phys_layer_for_slot(il)].is_swa) {
+                w.global_slots.push_back(il);
+            }
+        }
+    };
+
+    auto alloc_1d_with_global = [&](const Inkling2Weights & w, Inkling2Cache & c,
+                                    int max_ctx, int glob_rows, bool with_dspark) {
+        c.target_backend = be;
+        c.max_ctx = max_ctx;
+        c.swa_cap = 128;
+        c.kv_type = GGML_TYPE_F16;
+        const size_t nt = (size_t) w.n_layer_eff * 3 + (with_dspark ? 4 : 4);
+        struct ggml_init_params gp = { nt * ggml_tensor_overhead() + 4096, nullptr, true };
+        c.ctx = ggml_init(gp);
+        c.k_cache.resize((size_t) w.n_layer_eff, nullptr);
+        c.v_cache.resize((size_t) w.n_layer_eff, nullptr);
+        c.conv_state.resize((size_t) w.n_layer_eff, nullptr);
+        for (int il = 0; il < w.n_layer_eff; ++il) {
+            const int ip = w.phys_layer_for_slot(il);
+            const int rows = w.layers[ip].is_swa ? c.swa_cap : glob_rows;
+            c.k_cache[il]    = ggml_new_tensor_3d(c.ctx, GGML_TYPE_F16, w.head_dim, rows, w.n_head_kv);
+            c.v_cache[il]    = ggml_new_tensor_3d(c.ctx, GGML_TYPE_F16, w.head_dim, rows, w.n_head_kv);
+            c.conv_state[il] = ggml_new_tensor_2d(c.ctx, GGML_TYPE_F32, w.n_embd, 3);
+        }
+        if (with_dspark) {
+            c.dspark_k.resize(1, nullptr);
+            c.dspark_v.resize(1, nullptr);
+            c.dspark_k[0] = ggml_new_tensor_3d(c.ctx, GGML_TYPE_F16, w.head_dim, max_ctx, w.n_head_kv);
+            c.dspark_v[0] = ggml_new_tensor_3d(c.ctx, GGML_TYPE_F16, w.head_dim, max_ctx, w.n_head_kv);
+        }
+        c.last_taps_dev = ggml_new_tensor_2d(c.ctx, GGML_TYPE_F32, w.n_embd, 4);
+        c.buf = ggml_backend_alloc_ctx_tensors(c.ctx, be);
+    };
+
+    auto zero_cache_tensors = [&](Inkling2Cache & c) {
+        for (ggml_tensor * t : c.conv_state) if (t) ggml_backend_tensor_memset(t, 0, 0, ggml_nbytes(t));
+        for (ggml_tensor * t : c.k_cache)    if (t) ggml_backend_tensor_memset(t, 0, 0, ggml_nbytes(t));
+        for (ggml_tensor * t : c.v_cache)    if (t) ggml_backend_tensor_memset(t, 0, 0, ggml_nbytes(t));
+        if (c.last_taps_dev) ggml_backend_tensor_memset(c.last_taps_dev, 0, 0, ggml_nbytes(c.last_taps_dev));
+        c.cur_pos = 0;
+        c.dspark_ctx_pos = 0;
+    };
+
+    // Part A: Contiguous 1D prefix checkpoint capture, swap-group release/reinstate survival,
+    // DSpark dspark_ctx_pos zeroing, and invalidation + followup capture suppression.
+    bool ok_a = true;
+    {
+        Inkling2Weights w = make_synthetic_weights(/*with_2dsd=*/false);
+        populate_global_slots(w);
+        w.dspark.loaded = true;
+        w.dspark.n_layer = 1;
+        ok_a = ok_a && !w.global_slots.empty();
+
+        Inkling2Cache c0, c1, c0_new, c1_new;
+        alloc_1d_with_global(w, c0, 512, 512, /*with_dspark=*/true);
+        alloc_1d_with_global(w, c1, 512, 512, /*with_dspark=*/true);
+        std::vector<Inkling2Cache *> live_caches = {&c0, &c1};
+
+        bool plant_on_fwd = true;
+        std::vector<FwdCall> calls;
+        const int glob0 = w.global_slots[0];
+        auto hook = [&](int slot, const int32_t * tokens, int n_tokens, int pos0,
+                        bool /*need_logits*/, int /*capture_q_rows*/) -> Inkling2SeqStepResult {
+            calls.push_back({slot, pos0, n_tokens});
+            if (plant_on_fwd && pos0 == 0 && n_tokens == 64) {
+                plant_on_fwd = false;
+                fill_tensor_pattern(live_caches[(size_t) slot]->conv_state[0], 55);
+                fill_tensor_pattern(live_caches[(size_t) slot]->k_cache[glob0], 66);
+                live_caches[(size_t) slot]->dspark_ctx_pos = pos0 + n_tokens;
+            }
+            Inkling2SeqStepResult r;
+            r.ok = true;
+            r.greedy_token = 10 + ((tokens[n_tokens - 1] + pos0) % 200);
+            return r;
+        };
+
+        Inkling2SeqEngine engine(be, w, {&c0, &c1}, /*max_ctx=*/512, /*prefill_chunk=*/64,
+                                 /*verify_width=*/1, hook);
+        ok_a = ok_a && engine.supports_prefix_store() && (engine.estimate_prefix_store_bytes(64) > 0);
+
+        SamplerCfg greedy{};
+        std::vector<int32_t> prompt1(128, 17);
+        const PrefixStoreRef ref1{1, 64};
+        PrefixStorePlan cap_plan;
+        cap_plan.capture.id = 101;
+        cap_plan.capture.checkpoint = ref1;
+
+        auto a1 = engine.admit_with_prefix(4001, prompt1, greedy, cap_plan);
+        ok_a = ok_a && (a1.status == BatchEngine::AdmitResult::Status::admitted) &&
+               a1.prefix_store.capture.valid() &&
+               (a1.prefix_store.capture.checkpoint == ref1);
+
+        BatchEngine::StepPlan p1;
+        p1.prefills.push_back({a1.slot, 64});
+        auto r1 = engine.step(p1);
+        ok_a = ok_a && r1.ok() && r1.prefills.size() == 1 &&
+               r1.prefills[0].status == BatchEngine::PrefillOutput::Status::advanced &&
+               r1.prefills[0].prefix_store.status == PrefixStoreEvent::Status::saved &&
+               (r1.prefills[0].prefix_store.ticket.checkpoint == ref1) &&
+               r1.prefills[0].prefix_store.bytes > 0;
+        engine.retire(a1.slot);
+
+        // Swap-group release/reinstate must preserve prefix_checkpoints_!
+        engine.release_device_state();
+        ok_a = ok_a && !engine.supports_prefix_store();
+        free_synthetic_cache(c0);
+        free_synthetic_cache(c1);
+
+        alloc_1d_with_global(w, c0_new, 512, 512, /*with_dspark=*/true);
+        alloc_1d_with_global(w, c1_new, 512, 512, /*with_dspark=*/true);
+        zero_cache_tensors(c0_new);
+        zero_cache_tensors(c1_new);
+        live_caches = {&c0_new, &c1_new};
+        ok_a = ok_a && engine.reinstate_device_state(64, {&c0_new, &c1_new});
+        ok_a = ok_a && engine.supports_prefix_store();
+
+        std::vector<int32_t> prompt2 = prompt1;
+        prompt2[100] = 29;
+        PrefixStorePlan rest_plan;
+        rest_plan.restore = ref1;
+        auto a2 = engine.admit_with_prefix(4002, prompt2, greedy, rest_plan);
+        ok_a = ok_a && (a2.status == BatchEngine::AdmitResult::Status::admitted) &&
+               a2.prefix_store.restore_attempted &&
+               (a2.prefix_store.restored == ref1) &&
+               !a2.prefix_store.invalidated.valid();
+
+        Inkling2Cache & c_rest = *live_caches[(size_t) a2.slot];
+        ok_a = ok_a && (c_rest.cur_pos == 64) && (c_rest.dspark_ctx_pos == 0);
+        ok_a = ok_a && tensor_matches_pattern(c_rest.conv_state[0], 55);
+        ggml_tensor * tk = c_rest.k_cache[glob0];
+        if (tk) {
+            std::vector<uint8_t> got_k(ggml_nbytes(tk));
+            ggml_backend_tensor_get(tk, got_k.data(), 0, got_k.size());
+            const size_t seg_bytes = (size_t) 64 * tk->nb[1];
+            for (int h = 0; h < w.n_head_kv && ok_a; ++h) {
+                const size_t base = (size_t) h * tk->nb[2];
+                for (size_t i = 0; i < seg_bytes; ++i) {
+                    const size_t idx = base + i;
+                    const uint8_t exp = (uint8_t) ((idx * 31u + 66u * 17u + 13u) & 0xFFu);
+                    if (got_k[idx] != exp) { ok_a = false; break; }
+                }
+            }
+        } else {
+            ok_a = false;
+        }
+
+        calls.clear();
+        BatchEngine::StepPlan p2;
+        p2.prefills.push_back({a2.slot, 64});
+        auto r2 = engine.step(p2);
+        ok_a = ok_a && r2.ok() && r2.prefills.size() == 1 &&
+               r2.prefills[0].status == BatchEngine::PrefillOutput::Status::completed &&
+               calls.size() == 1 && calls[0].slot == a2.slot && calls[0].pos0 == 64 && calls[0].n == 64;
+        engine.retire(a2.slot);
+
+        // Mismatched restore invalidates checkpoint AND suppresses follow-up capture.
+        std::vector<int32_t> prompt3(128, 31);
+        PrefixStorePlan miss_plan;
+        miss_plan.restore = ref1;
+        miss_plan.capture.id = 102;
+        miss_plan.capture.checkpoint = PrefixStoreRef{2, 96};
+        auto a3 = engine.admit_with_prefix(4003, prompt3, greedy, miss_plan);
+        ok_a = ok_a && (a3.status == BatchEngine::AdmitResult::Status::admitted) &&
+               a3.prefix_store.restore_attempted &&
+               (a3.prefix_store.invalidated == ref1) &&
+               !a3.prefix_store.restored.valid() &&
+               !a3.prefix_store.capture.valid();
+
+        calls.clear();
+        BatchEngine::StepPlan p3;
+        p3.prefills.push_back({a3.slot, 64});
+        auto r3 = engine.step(p3);
+        ok_a = ok_a && r3.ok() && calls.size() == 1 && calls[0].pos0 == 0 && calls[0].n == 64;
+        engine.retire(a3.slot);
+
+        free_synthetic_cache(c0_new);
+        free_synthetic_cache(c1_new);
+    }
+
+    // Part B: KVFlash Mode-4 rewind_pos == prefill_pos exact boundary saves rewind snap on restore.
+    bool ok_b = true;
+    {
+        constexpr int D = 128, Hq = 8, Hk = 4, CT = 64, T0_TOK = 320, MAX_CTX = 1024;
+        Inkling2Weights w = make_synthetic_weights(/*with_2dsd=*/false);
+        w.head_dim = D;
+        w.n_head = Hq;
+        w.n_head_kv = Hk;
+        populate_global_slots(w);
+        const int L = (int) w.global_slots.size();
+
+        struct ggml_init_params gp = { (size_t) (4 * L + 8) * ggml_tensor_overhead() + 4096, nullptr, true };
+        ggml_context * kctx = ggml_init(gp);
+        std::vector<ggml_tensor *> t0_k0(L), t0_v0(L), t0_k1(L), t0_v1(L);
+        for (int l = 0; l < L; ++l) {
+            t0_k0[l] = ggml_new_tensor_3d(kctx, GGML_TYPE_Q8_0, D, T0_TOK, Hk);
+            t0_v0[l] = ggml_new_tensor_3d(kctx, GGML_TYPE_Q8_0, D, T0_TOK, Hk);
+            t0_k1[l] = ggml_new_tensor_3d(kctx, GGML_TYPE_Q8_0, D, T0_TOK, Hk);
+            t0_v1[l] = ggml_new_tensor_3d(kctx, GGML_TYPE_Q8_0, D, T0_TOK, Hk);
+        }
+        ggml_backend_buffer_t kbuf = ggml_backend_alloc_ctx_tensors(kctx, be);
+
+        Inkling2Cache c0, c1;
+        alloc_1d_with_global(w, c0, MAX_CTX, /*glob_rows=*/64, /*with_dspark=*/false);
+        alloc_1d_with_global(w, c1, MAX_CTX, /*glob_rows=*/64, /*with_dspark=*/false);
+
+        Inkling2KvFlashConfig cfg;
+        cfg.enabled = true;
+        cfg.chunk_tokens = CT;
+        cfg.tier0_pool_tokens = T0_TOK;
+        cfg.tier15_pool_tokens = 0;
+        cfg.sink_chunks = 1;
+        cfg.hot_tail_chunks = 2;
+        cfg.recall_blocks = 1;
+        cfg.select_unit = 1;
+        cfg.select_queries = 16;
+        cfg.mode4_enabled = true;
+
+        c0.kvflash = std::make_unique<Inkling2KvFlash>();
+        c1.kvflash = std::make_unique<Inkling2KvFlash>();
+        ok_b = ok_b && c0.kvflash->attach(cfg, MAX_CTX, D, Hq, Hk, be, nullptr, t0_k0, t0_v0);
+        ok_b = ok_b && c1.kvflash->attach(cfg, MAX_CTX, D, Hq, Hk, be, nullptr, t0_k1, t0_v1);
+
+        std::vector<int32_t> prompt_kf(384, 15);
+        ok_b = ok_b && (c0.kvflash->plan_mode4_rewind(prompt_kf, -1) == 320);
+
+        std::vector<Inkling2Cache *> live_caches = {&c0, &c1};
+        std::vector<FwdCall> calls;
+        auto hook = [&](int slot, const int32_t * tokens, int n_tokens, int pos0,
+                        bool /*need_logits*/, int /*capture_q_rows*/) -> Inkling2SeqStepResult {
+            calls.push_back({slot, pos0, n_tokens});
+            if (live_caches[(size_t) slot]->kvflash) {
+                live_caches[(size_t) slot]->kvflash->prepare_span(pos0, n_tokens);
+            }
+            Inkling2SeqStepResult r;
+            r.ok = true;
+            r.greedy_token = 10 + ((tokens[n_tokens - 1] + pos0) % 200);
+            return r;
+        };
+
+        Inkling2SeqEngine engine(be, w, {&c0, &c1}, MAX_CTX, /*prefill_chunk=*/128,
+                                 /*verify_width=*/1, hook);
+        SamplerCfg greedy{};
+        const PrefixStoreRef ref_kf{2, 320};
+        PrefixStorePlan cap_plan;
+        cap_plan.capture.id = 201;
+        cap_plan.capture.checkpoint = ref_kf;
+
+        auto a1 = engine.admit_with_prefix(5001, prompt_kf, greedy, cap_plan);
+        ok_b = ok_b && (a1.status == BatchEngine::AdmitResult::Status::admitted) &&
+               a1.prefix_store.capture.valid();
+
+        bool saved_kf = false;
+        for (int guard = 0; guard < 6 && ok_b; ++guard) {
+            BatchEngine::StepPlan p;
+            p.prefills.push_back({a1.slot, 128});
+            auto r = engine.step(p);
+            if (!r.ok() || r.prefills.size() != 1) { ok_b = false; break; }
+            if (r.prefills[0].prefix_store.status == PrefixStoreEvent::Status::saved) {
+                saved_kf = true;
+                break;
+            }
+        }
+        ok_b = ok_b && saved_kf;
+        engine.retire(a1.slot);
+
+        std::vector<int32_t> prompt_kf2 = prompt_kf;
+        prompt_kf2[350] = 22;
+        PrefixStorePlan rest_plan;
+        rest_plan.restore = ref_kf;
+        auto a2 = engine.admit_with_prefix(5002, prompt_kf2, greedy, rest_plan);
+        ok_b = ok_b && (a2.status == BatchEngine::AdmitResult::Status::admitted) &&
+               (a2.prefix_store.restored == ref_kf) &&
+               live_caches[(size_t) a2.slot]->kvflash->has_rewind_snap();
+
+        calls.clear();
+        BatchEngine::StepPlan p2;
+        p2.prefills.push_back({a2.slot, 128});
+        auto r2 = engine.step(p2);
+        ok_b = ok_b && r2.ok() && r2.prefills.size() == 1 &&
+               r2.prefills[0].status == BatchEngine::PrefillOutput::Status::completed &&
+               calls.size() == 1 && calls[0].pos0 == 320 && calls[0].n == 64;
+        engine.retire(a2.slot);
+
+        free_synthetic_cache(c0);
+        free_synthetic_cache(c1);
+        ggml_backend_buffer_free(kbuf);
+        ggml_free(kctx);
+    }
+
+    char detail[64];
+    std::snprintf(detail, sizeof(detail), "(contig=%d kvflash_mode4=%d)", ok_a ? 1 : 0, ok_b ? 1 : 0);
+    check(ok_a && ok_b, "prefix_store_checkpoint_and_mode4_rewind", detail);
+}
+
 } // namespace
 
 int main() {
@@ -733,6 +1034,7 @@ int main() {
     test_1d_release_and_reinstate_rebinds_caches(be);
     test_1d_prefill_failure_rolls_back_bookkeeping(be);
     test_recompute_recomputes_mode4_rewind(be);
+    test_prefix_store_checkpoint_and_mode4_rewind(be);
 
     ggml_backend_free(be);
     std::printf("\n=== test_inkling2_seq_engine: %d/%d PASSED ===\n", g_pass, g_pass + g_fail);
