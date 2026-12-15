@@ -3608,19 +3608,19 @@ static __global__ void inkling2_sigmoid_topk_split_kernel(
     }
     __syncthreads();
 
-    const int f = (tid < 128) ? min(s_freq[tid], 64) : 0;
+    const int f = (tid < 128) ? min(s_freq[tid], 128) : 0;
     if (f > 0) atomicAdd(&s_hist[f], 1);
     __syncthreads();
 
     if (tid == 0) {
         int n_unique = 0;
-        for (int b = 1; b < 65; ++b) n_unique += s_hist[b];
+        for (int b = 1; b < 129; ++b) n_unique += s_hist[b];
         int n_hot = (n_unique * target_pct + 99) / 100;
         if (n_hot > n_unique) n_hot = n_unique;
-        int cut_f = 65, cut_rem = 0;
+        int cut_f = 129, cut_rem = 0;
         if (n_hot > 0) {
             int acc = 0;
-            for (int b = 64; b >= 1; --b) {
+            for (int b = 128; b >= 1; --b) {
                 if (s_hist[b] == 0) continue;
                 if (acc + s_hist[b] <= n_hot) {
                     acc += s_hist[b];
@@ -7392,7 +7392,7 @@ void ggml_cuda_op_inkling2(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
             const int p_storage        = (int) prefix_k->ne[3];
             const int p_logical        = tree_k ? (int) tree_k->ne[3] : p_storage;
             const int gqa              = Hq / Hk;
-            GGML_ASSERT(q->ne[0] == 128 && (gqa == 3 || gqa == 1 || gqa == 2 || gqa == 4));
+            GGML_ASSERT(q->ne[0] == 128 && (Hq % Hk) == 0 && (gqa == 3 || gqa == 1 || gqa == 2 || gqa == 4));
             if (block_size > 0) {
                 GGML_ASSERT(swa_window == 0 && prefix_len_buf->type == GGML_TYPE_I32 && max_blocks > 0);
             }

@@ -3670,6 +3670,44 @@ static bool test_2dsd_paged_clone_and_multislot_paged(ggml_backend_t backend) {
 
 // ─── Test: 3DSD GPU Ops (Coda d1/d2 Expert Piggybacking + Subop 40 Top-2 Markov) ─
 static bool test_3dsd_gpu_ops(ggml_backend_t backend) {
+    auto run_router = [&](int T, const std::vector<float> & logits, const std::vector<float> & bias,
+                          const int32_t * flags, int target_pct, int piggy) -> std::vector<int32_t> {
+        const int E = 128, K = 8;
+        const int slices = (target_pct > 0) ? 3 : 2;
+        struct ggml_init_params gp = { 16 * ggml_tensor_overhead() + ggml_graph_overhead() + (1 << 20), nullptr, true };
+        ggml_context * ctx = ggml_init(gp);
+        ggml_tensor * t_lg = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, E, T);
+        ggml_tensor * t_bi = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, E);
+        ggml_tensor * t_fl = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, T);
+        ggml_set_input(t_lg); ggml_set_input(t_bi); ggml_set_input(t_fl);
+
+        ggml_tensor * dst = ggml_new_tensor_3d(ctx, GGML_TYPE_I32, K, T, slices);
+        dst->op = GGML_OP_INKLING2_OP;
+        dst->src[0] = t_lg; dst->src[1] = nullptr; dst->src[2] = t_bi; dst->src[3] = t_fl;
+        test_set_op_i32(dst, 0, 24);
+        test_set_op_i32(dst, 1, K);
+        test_set_op_f32(dst, 2, 1.0f);
+        test_set_op_f32(dst, 3, 1e-20f);
+        test_set_op_i32(dst, 4, target_pct);
+        test_set_op_i32(dst, 5, piggy);
+        ggml_set_output(dst);
+
+        ggml_cgraph * gf = ggml_new_graph(ctx);
+        ggml_build_forward_expand(gf, dst);
+        ggml_gallocr_t ga = ggml_gallocr_new(ggml_backend_get_default_buffer_type(backend));
+        ggml_gallocr_alloc_graph(ga, gf);
+        ggml_backend_tensor_set(t_lg, logits.data(), 0, logits.size() * sizeof(float));
+        ggml_backend_tensor_set(t_bi, bias.data(),   0, bias.size()   * sizeof(float));
+        ggml_backend_tensor_set(t_fl, flags,         0, (size_t) T    * sizeof(int32_t));
+        ggml_backend_graph_compute(backend, gf);
+
+        std::vector<int32_t> out((size_t) K * T * slices);
+        ggml_backend_tensor_get(dst, out.data(), 0, out.size() * sizeof(int32_t));
+        ggml_gallocr_free(ga);
+        ggml_free(ctx);
+        return out;
+    };
+
     // 1. Coda d1/d2 Expert Piggybacking (case 24 with op_params[5]=1, flags bit 2 = EARLY_CODA)
     bool ok_piggy = true;
     {
@@ -3682,46 +3720,10 @@ static bool test_3dsd_gpu_ops(ggml_backend_t backend) {
         // Rows 0..7: depth==3 (flags=0, >=32 unique experts); Rows 8..9: early Coda (flags=4); Rows 10..11: padding (flags=2)
         int32_t flags[T] = { 0, 0, 0, 0, 0, 0, 0, 0, 4, 4, 2, 2 };
 
-        auto run_router = [&](int target_pct, int piggy) -> std::vector<int32_t> {
-            const int slices = (target_pct > 0) ? 3 : 2;
-            struct ggml_init_params gp = { 16 * ggml_tensor_overhead() + ggml_graph_overhead() + (1 << 20), nullptr, true };
-            ggml_context * ctx = ggml_init(gp);
-            ggml_tensor * t_lg = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, E, T);
-            ggml_tensor * t_bi = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, E);
-            ggml_tensor * t_fl = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, T);
-            ggml_set_input(t_lg); ggml_set_input(t_bi); ggml_set_input(t_fl);
-
-            ggml_tensor * dst = ggml_new_tensor_3d(ctx, GGML_TYPE_I32, K, T, slices);
-            dst->op = GGML_OP_INKLING2_OP;
-            dst->src[0] = t_lg; dst->src[1] = nullptr; dst->src[2] = t_bi; dst->src[3] = t_fl;
-            test_set_op_i32(dst, 0, 24);
-            test_set_op_i32(dst, 1, K);
-            test_set_op_f32(dst, 2, 1.0f);
-            test_set_op_f32(dst, 3, 1e-20f);
-            test_set_op_i32(dst, 4, target_pct);
-            test_set_op_i32(dst, 5, piggy);
-            ggml_set_output(dst);
-
-            ggml_cgraph * gf = ggml_new_graph(ctx);
-            ggml_build_forward_expand(gf, dst);
-            ggml_gallocr_t ga = ggml_gallocr_new(ggml_backend_get_default_buffer_type(backend));
-            ggml_gallocr_alloc_graph(ga, gf);
-            ggml_backend_tensor_set(t_lg, logits.data(), 0, logits.size() * sizeof(float));
-            ggml_backend_tensor_set(t_bi, bias.data(),   0, bias.size()   * sizeof(float));
-            ggml_backend_tensor_set(t_fl, flags,         0, sizeof(flags));
-            ggml_backend_graph_compute(backend, gf);
-
-            std::vector<int32_t> out((size_t) K * T * slices);
-            ggml_backend_tensor_get(dst, out.data(), 0, out.size() * sizeof(int32_t));
-            ggml_gallocr_free(ga);
-            ggml_free(ctx);
-            return out;
-        };
-
         // Single-GPU (target_pct=0): depth-3 rows 0..7 MUST match exact baseline bit-for-bit,
         // and early-Coda rows 8..11 MUST select strictly from depth-3's union of experts!
-        auto ref_s = run_router(0, 0);
-        auto pig_s = run_router(0, 1);
+        auto ref_s = run_router(T, logits, bias, flags, 0, 0);
+        auto pig_s = run_router(T, logits, bias, flags, 0, 1);
         std::unordered_set<int32_t> d3_exps;
         for (int r = 0; r < 8; ++r) {
             for (int k = 0; k < K; ++k) {
@@ -3739,7 +3741,7 @@ static bool test_3dsd_gpu_ops(ggml_backend_t backend) {
             }
         }
         // Dual-GPU (target_pct=74): union(hot, cold) for depth-3 rows matches ref_s, and early rows stay inside d3_exps!
-        auto pig_d = run_router(74, 1);
+        auto pig_d = run_router(T, logits, bias, flags, 74, 1);
         for (int r = 0; r < T; ++r) {
             for (int k = 0; k < K; ++k) {
                 const int32_t eh = pig_d[(size_t) (r * K + k)];
@@ -3828,9 +3830,38 @@ static bool test_3dsd_gpu_ops(ggml_backend_t backend) {
         ggml_free(ctx);
     }
 
-    std::printf("[test_inkling2_ops] 3dsd_gpu_ops: coda_piggyback=%d markov_top2=%d\n",
-                ok_piggy ? 1 : 0, ok_top2 ? 1 : 0);
-    return ok_piggy && ok_top2;
+    // 3. Dual-GPU router split at T=96 (> 64) with biased hot experts appearing 96 times (> 64 clamp)
+    bool ok_split_t96 = true;
+    {
+        const int E = 128, K = 8, T = 96;
+        std::vector<float> logits((size_t) E * T, -4.0f), bias(E, 0.0f);
+        std::vector<int32_t> flags(T, 0);
+        for (int r = 0; r < T; ++r) {
+            // Force experts 0..6 on every row (freq = 96 > 64) and spread the 8th slot across experts 8..47
+            for (int e = 0; e < 7; ++e) logits[(size_t) r * E + e] = 6.0f;
+            logits[(size_t) r * E + 8 + (r % 40)] = 4.0f;
+        }
+        auto spl = run_router(T, logits, bias, flags.data(), 74, 0);
+        std::unordered_set<int32_t> hot_set;
+        for (int r = 0; r < T; ++r) {
+            for (int k = 0; k < K; ++k) {
+                const int32_t eh = spl[(size_t) (r * K + k)];
+                const int32_t ec = spl[(size_t) (K * T + r * K + k)];
+                if ((eh >= 0) == (ec >= 0)) ok_split_t96 = false;
+                const int32_t e = (eh >= 0) ? eh : ec;
+                if (e < 0 || e >= E) ok_split_t96 = false;
+                if (eh >= 0) hot_set.insert(eh);
+            }
+        }
+        // Experts 0..6 all have frequency 96 and must stay strictly hot!
+        for (int e = 0; e < 7; ++e) {
+            if (!hot_set.count(e)) ok_split_t96 = false;
+        }
+    }
+
+    std::printf("[test_inkling2_ops] 3dsd_gpu_ops: coda_piggyback=%d markov_top2=%d split_t96=%d\n",
+                ok_piggy ? 1 : 0, ok_top2 ? 1 : 0, ok_split_t96 ? 1 : 0);
+    return ok_piggy && ok_top2 && ok_split_t96;
 }
 
 // ─── Test: 3DSD Executor CPU (Prompt Lookup, Top-2 Tree Branching, Varloop d2 Early Exit) ─
@@ -3972,9 +4003,54 @@ static bool test_3dsd_executor_cpu() {
         ok_exit = ok && (got == expected) && (st.early_exits > 0) && (r.neg_commits == (int) st.early_exits);
     }
 
-    std::printf("[test_inkling2_ops] 3dsd_exec_cpu: lookup=%d branch=%d (calls %lld->%lld) early_exit=%d\n",
-                ok_lookup ? 1 : 0, ok_branch ? 1 : 0, calls_nobr, calls_br, ok_exit ? 1 : 0);
-    return ok_lookup && ok_branch && ok_exit;
+    // 4. k == 1 (including 8+ slot concurrency preset) must suppress prompt lookup
+    bool ok_k1_lookup = true;
+    {
+        for (int mode = 0; mode < 2; ++mode) {
+            Mock3DSDRunner r; r.seq = &seq;
+            Inkling2TwoDSDConfig cfg = (mode == 0)
+                ? []() {
+                      Inkling2TwoDSDConfig c;
+                      c.stage = Inkling2TwoDSDStage::Stage1; c.R = 3; c.d1 = 1; c.d2 = 2; c.k = 1;
+                      c.prompt_lookup = true; c.tree_branch = false; c.early_exit_p = 0.0f;
+                      return c;
+                  }()
+                : inkling2_2dsd_config_for_concurrency(3, 8, 8);
+            std::vector<int32_t> got;
+            Inkling2TwoDSDStats st; std::string err;
+            const bool ok = inkling2_2dsd_run(
+                r, cfg, seq[0], n_gen,
+                [&](int32_t & tok) { got.push_back(tok); return (int) got.size() < n_gen; },
+                nullptr, st, err, &prompt, nullptr);
+            if (!ok || got != expected || st.lookup_hits != 0 || st.draft_slots != 0) {
+                ok_k1_lookup = false;
+            }
+        }
+    }
+
+    // 5. Sweep n_gen = 1..16 with early_exit_p = 0.95: no over-promotion past stop boundary
+    bool ok_exit_sweep = true;
+    for (int n_g = 1; n_g <= 16; ++n_g) {
+        Mock3DSDRunner r; r.seq = &seq; r.emit_high_pmax = true;
+        Inkling2TwoDSDConfig cfg;
+        cfg.stage = Inkling2TwoDSDStage::Stage2b; cfg.R = 3; cfg.d1 = 1; cfg.d2 = 2; cfg.k = 8;
+        cfg.prompt_lookup = false; cfg.tree_branch = false; cfg.early_exit_p = 0.95f;
+        std::vector<int32_t> got;
+        Inkling2TwoDSDStats st; std::string err;
+        const bool ok = inkling2_2dsd_run(
+            r, cfg, seq[0], n_g,
+            [&](int32_t & tok) { got.push_back(tok); return (int) got.size() < n_g; },
+            nullptr, st, err, nullptr, &r.last_pmax);
+        const std::vector<int32_t> exp_g(seq.begin(), seq.begin() + n_g);
+        if (!ok || got != exp_g || r.neg_commits != (int) st.early_exits) {
+            ok_exit_sweep = false;
+        }
+    }
+
+    std::printf("[test_inkling2_ops] 3dsd_exec_cpu: lookup=%d branch=%d (calls %lld->%lld) early_exit=%d k1_nolookup=%d exit_sweep=%d\n",
+                ok_lookup ? 1 : 0, ok_branch ? 1 : 0, calls_nobr, calls_br, ok_exit ? 1 : 0,
+                ok_k1_lookup ? 1 : 0, ok_exit_sweep ? 1 : 0);
+    return ok_lookup && ok_branch && ok_exit && ok_k1_lookup && ok_exit_sweep;
 }
 
 } // namespace
