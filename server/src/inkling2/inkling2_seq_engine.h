@@ -137,6 +137,8 @@ public:
     void release_device_state();
     // Rebuild zero-copy per-slot views after multi_cache is reinstated.
     bool reinstate_device_state(int prefill_chunk);
+    // Rebind per-slot caches in place after 1D caches are reinstated (swap-group / park).
+    bool reinstate_device_state(int prefill_chunk, std::vector<Inkling2Cache *> caches);
 
     // Expose SlotKv v2 & SlotStateAdapter for KvFlashSessionRuntime & unit tests.
     Inkling2SlotKv &                 slot_kv() { return *slot_kv_; }
@@ -149,6 +151,7 @@ private:
 
     bool init_slot_views();
     void reset_slot_session(int slot);
+    void plan_slot_rewind_(int slot);
     std::string validate_plan_(const StepPlan & plan) const;
     StepResult step_batched_2dsd_(const StepPlan & plan);
     StepResult step_1d_(const StepPlan & plan);

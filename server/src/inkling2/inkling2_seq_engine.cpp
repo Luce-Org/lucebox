@@ -288,9 +288,7 @@ bool Inkling2SeqEngine::init_slot_views() {
             std::make_unique<SlotCommitRunner>(backend_, weights_, owned_slot_views_[(size_t) s]);
     }
     if (slot_kv_) slot_kv_->set_caches(caches_);
-    if (state_adapter_) {
-        state_adapter_ = std::make_unique<Inkling2SlotStateAdapter>(weights_, caches_, /*include_draft_ring=*/false);
-    }
+    if (state_adapter_) state_adapter_->set_caches(caches_);
     return true;
 }
 
@@ -306,12 +304,29 @@ void Inkling2SeqEngine::release_device_state() {
                 free_inkling2_cache(owned_slot_views_[(size_t) s]);
             }
         }
+    } else {
+        std::fill(caches_.begin(), caches_.end(), nullptr);
+        if (slot_kv_) slot_kv_->set_caches(caches_);
+        if (state_adapter_) state_adapter_->set_caches(caches_);
     }
 }
 
 bool Inkling2SeqEngine::reinstate_device_state(int prefill_chunk) {
+    if (!batched_2dsd_) return false;
     prefill_chunk_ = std::max(64, prefill_chunk);
     return init_slot_views();
+}
+
+bool Inkling2SeqEngine::reinstate_device_state(int prefill_chunk, std::vector<Inkling2Cache *> caches) {
+    if (batched_2dsd_ || (int) caches.size() != n_slots_) return false;
+    for (const Inkling2Cache * c : caches) {
+        if (!c) return false;
+    }
+    prefill_chunk_ = std::max(1, prefill_chunk);
+    caches_ = std::move(caches);
+    if (slot_kv_) slot_kv_->set_caches(caches_);
+    if (state_adapter_) state_adapter_->set_caches(caches_);
+    return true;
 }
 
 bool Inkling2SeqEngine::token_is_eos(int32_t token) const {
@@ -332,6 +347,22 @@ void Inkling2SeqEngine::reset_slot_session(int slot) {
     st.cur_global_readout_idx = nullptr;
     st.cur_fast_gpu_active = false;
     st.cur_penalty_hist.clear();
+}
+
+void Inkling2SeqEngine::plan_slot_rewind_(int slot) {
+    auto & st = *slot_state_[(size_t) slot];
+    st.rewind_pos  = -1;
+    st.q_cap_start = (int) st.prompt.size();
+    st.rewind_done = false;
+    Inkling2Cache * cache = (slot >= 0 && slot < (int) caches_.size()) ? caches_[(size_t) slot] : nullptr;
+    if (cache && cache->kvflash && cache->kvflash->active()) {
+        st.rewind_pos = cache->kvflash->plan_mode4_rewind(st.prompt, -1);
+        st.q_cap_start = (st.rewind_pos >= 0)
+            ? std::max(st.rewind_pos, (int) st.prompt.size() - cache->kvflash->select_queries())
+            : (int) st.prompt.size();
+        cache->kvflash->clear_queries();
+        cache->kvflash->clear_rewind_snap();
+    }
 }
 
 BatchEngine::AdmitResult Inkling2SeqEngine::admit(
@@ -391,20 +422,10 @@ BatchEngine::AdmitResult Inkling2SeqEngine::admit_bounded(
     reset_slot_session(s);
     st.prompt = prompt;
     st.prefill_pos = 0;
-    st.rewind_pos  = -1;
-    st.q_cap_start = (int) prompt.size();
-    st.rewind_done = false;
     st.parked_slab.clear();
     st.stats = {};
     st.last_reported_draft_slots = 0;
-
-    if (cache.kvflash && cache.kvflash->active()) {
-        st.rewind_pos = cache.kvflash->plan_mode4_rewind(prompt, -1);
-        st.q_cap_start = (st.rewind_pos >= 0)
-            ? std::max(st.rewind_pos, (int) prompt.size() - cache.kvflash->select_queries())
-            : (int) prompt.size();
-        cache.kvflash->clear_queries();
-    }
+    plan_slot_rewind_(s);
     return res;
 }
 
@@ -574,6 +595,8 @@ BatchEngine::StepResult Inkling2SeqEngine::step_batched_2dsd_(const StepPlan & p
                             backend_, weights_, sc, st.prompt.data() + rpos, rn, rpos, rlast,
                             first_tok, (rlast && !is_greedy) ? &last_logits : nullptr, 0)) {
                         kf->clear_rewind_snap();
+                        slots_->rollback_prefill(s, take);
+                        st.prefill_pos -= take;
                         result.decode.clear();
                         result.prefills.clear();
                         result.error = "inkling2 2dsd Mode-4 rewind prefill failed";
@@ -1047,6 +1070,7 @@ BatchEngine::StepResult Inkling2SeqEngine::step_1d_(const StepPlan & plan) {
             s, sr.prompt.data() + pos0, n, pos0,
             /*need_logits=*/is_last && !is_greedy, cap_q);
         if (!fr.ok) {
+            slots_->rollback_prefill(s, n);
             res.error = fr.error.empty() ? "inkling2 prefill forward failed" : fr.error;
             res.decode.clear();
             res.prefills.clear();
@@ -1069,6 +1093,7 @@ BatchEngine::StepResult Inkling2SeqEngine::step_1d_(const StepPlan & plan) {
                     fr = run_forward_1d_(s, sr.prompt.data() + rpos, rn, rpos, rlast && !is_greedy, 0);
                     if (!fr.ok) {
                         kf->clear_rewind_snap();
+                        slots_->rollback_prefill(s, n);
                         res.error = "inkling2 Mode-4 rewind prefill failed";
                         res.decode.clear();
                         res.prefills.clear();
@@ -1177,7 +1202,7 @@ bool Inkling2SeqEngine::restore_kv(int slot, std::string & error) {
         if (!custom_forward_) state_adapter_->reset_slot_state(slot);
         st.prompt = seq.sample_history;
         st.prefill_pos = 0;
-        st.rewind_done = false;
+        plan_slot_rewind_(slot);
         return true;
     }
     if (!slots_->attach_kv(slot)) return false;
@@ -1198,7 +1223,11 @@ bool Inkling2SeqEngine::evict_kv(int slot, int32_t pending_token, std::string & 
         return false;
     }
     reset_slot_session(slot);
-    slot_state_[(size_t) slot]->parked_slab.clear();
+    auto & st = *slot_state_[(size_t) slot];
+    st.rewind_pos  = -1;
+    st.q_cap_start = 0;
+    st.rewind_done = false;
+    st.parked_slab.clear();
     return true;
 }
 
@@ -1213,6 +1242,7 @@ void Inkling2SeqEngine::retire(int slot) {
         st.prompt.clear();
         st.prefill_pos = 0;
         st.rewind_pos  = -1;
+        st.q_cap_start = 0;
         st.rewind_done = false;
         st.parked_slab.clear();
         if (!custom_forward_ && caches_[(size_t) slot]) {

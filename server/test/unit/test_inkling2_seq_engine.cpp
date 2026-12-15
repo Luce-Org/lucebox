@@ -15,6 +15,7 @@
 #include "inkling2/inkling2_seq_engine.h"
 #include "inkling2/inkling2_slot_state.h"
 #include "common/batching/slot_kv.h"
+#include "common/kvflash_pool_flag.h"
 #include "batch_engine_contract.h"
 
 #include "ggml.h"
@@ -99,8 +100,8 @@ static Inkling2Weights make_synthetic_weights(bool with_2dsd) {
 }
 
 // Allocate a lightweight synthetic 1D Inkling2Cache on `be` (conv_state + SWA + global + last_taps_dev)
-static void alloc_synthetic_1d_cache(ggml_backend_t be, const Inkling2Weights & w, Inkling2Cache & c) {
-    c.max_ctx = 512;
+static void alloc_synthetic_1d_cache(ggml_backend_t be, const Inkling2Weights & w, Inkling2Cache & c, int max_ctx = 512) {
+    c.max_ctx = max_ctx;
     c.swa_cap = 128;
     c.kv_type = GGML_TYPE_F16;
     const size_t nt = (size_t) w.n_layer_eff * 3 + 4;
@@ -456,6 +457,266 @@ static void test_seq_engine_contract_and_offload(ggml_backend_t be) {
     free_synthetic_cache(c1);
 }
 
+static void test_1d_release_and_reinstate_rebinds_caches(ggml_backend_t be) {
+    Inkling2Weights w = make_synthetic_weights(/*with_2dsd=*/false);
+    Inkling2Cache c0, c1;
+    alloc_synthetic_1d_cache(be, w, c0);
+    alloc_synthetic_1d_cache(be, w, c1);
+
+    auto fake_fwd = [&w](int slot, const int32_t * tokens, int n_tokens, int pos0,
+                         bool need_logits, int /*capture_q_rows*/) -> Inkling2SeqStepResult {
+        Inkling2SeqStepResult r;
+        r.ok = true;
+        const int32_t last = (n_tokens > 0) ? tokens[n_tokens - 1] : 1;
+        const int32_t next = 10 + ((last + pos0 + slot * 7 + 1) % 200);
+        r.greedy_token = next;
+        if (need_logits) r.logits.assign((size_t) w.n_vocab_unpadded, -5.0f);
+        return r;
+    };
+
+    Inkling2SeqEngine engine(be, w, {&c0, &c1}, /*max_ctx=*/512, /*prefill_chunk=*/64,
+                             /*verify_width=*/1, fake_fwd);
+    BatchEngine & ref = engine;
+    SamplerCfg greedy{};
+
+    auto a0 = ref.admit(1001, {11, 12, 13}, greedy);
+    bool ok = (a0.status == BatchEngine::AdmitResult::Status::admitted);
+    BatchEngine::StepPlan p0;
+    p0.prefills.push_back({a0.slot, 64});
+    auto r0 = ref.step(p0);
+    ok = ok && r0.ok() && r0.prefills.size() == 1 &&
+         r0.prefills[0].status == BatchEngine::PrefillOutput::Status::completed;
+    ref.retire(a0.slot);
+
+    // Release and free device caches while keeping the BatchEngine reference alive.
+    engine.release_device_state();
+    free_synthetic_cache(c0);
+    free_synthetic_cache(c1);
+
+    ok = ok && (engine.state_adapter().slab_bytes() == 0);
+    auto bad_admit = ref.admit(1002, {11, 12}, greedy);
+    ok = ok && (bad_admit.status == BatchEngine::AdmitResult::Status::failed);
+    ok = ok && !engine.reinstate_device_state(64);
+
+    Inkling2Cache c0_new, c1_new;
+    alloc_synthetic_1d_cache(be, w, c0_new);
+    alloc_synthetic_1d_cache(be, w, c1_new);
+    ok = ok && !engine.reinstate_device_state(64, {&c0_new});
+    ok = ok && !engine.reinstate_device_state(64, {&c0_new, nullptr});
+    ok = ok && engine.reinstate_device_state(64, {&c0_new, &c1_new});
+
+    auto a1 = ref.admit(1003, {21, 22, 23}, greedy);
+    ok = ok && (a1.status == BatchEngine::AdmitResult::Status::admitted);
+    BatchEngine::StepPlan p1;
+    p1.prefills.push_back({a1.slot, 64});
+    auto r1 = ref.step(p1);
+    ok = ok && r1.ok() && r1.prefills.size() == 1 &&
+         r1.prefills[0].status == BatchEngine::PrefillOutput::Status::completed;
+
+    Inkling2Cache * new_ptrs[2] = {&c0_new, &c1_new};
+    fill_tensor_pattern(new_ptrs[a1.slot]->conv_state[0], 88);
+    std::string err;
+    ok = ok && ref.offload_kv(a1.slot, 0, err);
+    ggml_backend_tensor_memset(new_ptrs[a1.slot]->conv_state[0], 0, 0,
+                               ggml_nbytes(new_ptrs[a1.slot]->conv_state[0]));
+    ok = ok && ref.restore_kv(a1.slot, err);
+    ok = ok && tensor_matches_pattern(new_ptrs[a1.slot]->conv_state[0], 88);
+
+    BatchEngine::StepPlan p2;
+    p2.decode.push_back({a1.slot, r1.prefills[0].token});
+    auto r2 = ref.step(p2);
+    ok = ok && r2.ok() && r2.decode.size() == 1 && !r2.decode[0].failed;
+    ref.retire(a1.slot);
+
+    check(ok, "1d_release_and_reinstate_rebinds_caches", err.c_str());
+
+    free_synthetic_cache(c0_new);
+    free_synthetic_cache(c1_new);
+}
+
+static void test_1d_prefill_failure_rolls_back_bookkeeping(ggml_backend_t be) {
+    Inkling2Weights w = make_synthetic_weights(/*with_2dsd=*/false);
+    Inkling2Cache c0, c1;
+    alloc_synthetic_1d_cache(be, w, c0);
+    alloc_synthetic_1d_cache(be, w, c1);
+
+    bool fail_next = false;
+    std::vector<std::pair<int, int>> calls;
+    auto hook = [&](int /*slot*/, const int32_t * tokens, int n_tokens, int pos0,
+                    bool /*need_logits*/, int /*capture_q_rows*/) -> Inkling2SeqStepResult {
+        calls.emplace_back(pos0, n_tokens);
+        Inkling2SeqStepResult r;
+        if (fail_next) {
+            fail_next = false;
+            r.ok = false;
+            r.error = "injected prefill failure";
+            return r;
+        }
+        r.ok = true;
+        r.greedy_token = 10 + ((tokens[n_tokens - 1] + pos0) % 200);
+        return r;
+    };
+
+    Inkling2SeqEngine engine(be, w, {&c0, &c1}, /*max_ctx=*/512, /*prefill_chunk=*/64,
+                             /*verify_width=*/1, hook);
+    SamplerCfg greedy{};
+    std::vector<int32_t> prompt(128, 7);
+    auto a0 = engine.admit(2001, prompt, greedy);
+    bool ok = (a0.status == BatchEngine::AdmitResult::Status::admitted);
+
+    BatchEngine::StepPlan p;
+    p.prefills.push_back({a0.slot, 64});
+
+    fail_next = true;
+    auto rf1 = engine.step(p);
+    ok = ok && !rf1.ok();
+
+    auto rs1 = engine.step(p);
+    ok = ok && rs1.ok() && rs1.prefills.size() == 1 &&
+         rs1.prefills[0].status == BatchEngine::PrefillOutput::Status::advanced &&
+         !calls.empty() && calls.back() == std::make_pair(0, 64);
+
+    fail_next = true;
+    auto rf2 = engine.step(p);
+    ok = ok && !rf2.ok();
+
+    auto rs2 = engine.step(p);
+    ok = ok && rs2.ok() && rs2.prefills.size() == 1 &&
+         rs2.prefills[0].status == BatchEngine::PrefillOutput::Status::completed &&
+         calls.back() == std::make_pair(64, 64);
+
+    BatchEngine::StepPlan pd;
+    pd.decode.push_back({a0.slot, rs2.prefills[0].token});
+    auto rd = engine.step(pd);
+    ok = ok && rd.ok() && rd.decode.size() == 1 && !rd.decode[0].failed &&
+         calls.back() == std::make_pair(128, 1);
+
+    engine.retire(a0.slot);
+    check(ok, "1d_prefill_failure_rolls_back_bookkeeping");
+
+    free_synthetic_cache(c0);
+    free_synthetic_cache(c1);
+}
+
+static void test_recompute_recomputes_mode4_rewind(ggml_backend_t be) {
+    constexpr int L = 2, D = 128, Hq = 8, Hk = 4, CT = 64;
+    constexpr int T0_TOK = 320, MAX_CTX = 1024;
+    struct ggml_init_params gp = { 16 * ggml_tensor_overhead() + 4096, nullptr, true };
+    ggml_context * kctx = ggml_init(gp);
+    std::vector<ggml_tensor *> t0_k(L), t0_v(L);
+    for (int l = 0; l < L; ++l) {
+        t0_k[l] = ggml_new_tensor_3d(kctx, GGML_TYPE_Q8_0, D, T0_TOK, Hk);
+        t0_v[l] = ggml_new_tensor_3d(kctx, GGML_TYPE_Q8_0, D, T0_TOK, Hk);
+    }
+    ggml_backend_buffer_t kbuf = ggml_backend_alloc_ctx_tensors(kctx, be);
+
+    Inkling2Weights w = make_synthetic_weights(/*with_2dsd=*/false);
+    Inkling2Cache c0, c1;
+    alloc_synthetic_1d_cache(be, w, c0, MAX_CTX);
+    alloc_synthetic_1d_cache(be, w, c1, MAX_CTX);
+
+    c0.kvflash = std::make_unique<Inkling2KvFlash>();
+    Inkling2KvFlashConfig cfg;
+    cfg.enabled = true;
+    cfg.chunk_tokens = CT;
+    cfg.tier0_pool_tokens = T0_TOK;
+    cfg.tier15_pool_tokens = 0;
+    cfg.sink_chunks = 1;
+    cfg.hot_tail_chunks = 2;
+    cfg.recall_blocks = 1;
+    cfg.select_unit = 1;
+    cfg.select_queries = 16;
+    cfg.mode4_enabled = true;
+    bool ok = c0.kvflash->attach(cfg, MAX_CTX, D, Hq, Hk, be, nullptr, t0_k, t0_v);
+
+    std::vector<int32_t> prompt1(384, 15);
+    const int r1 = c0.kvflash->plan_mode4_rewind(prompt1, -1);
+    ok = ok && (r1 == 320);
+
+    struct FwdCall { int pos0; int n; int cap_q; };
+    std::vector<FwdCall> calls;
+    auto hook = [&](int /*slot*/, const int32_t * tokens, int n_tokens, int pos0,
+                    bool /*need_logits*/, int capture_q_rows) -> Inkling2SeqStepResult {
+        calls.push_back({pos0, n_tokens, capture_q_rows});
+        Inkling2SeqStepResult r;
+        r.ok = true;
+        r.greedy_token = 10 + ((tokens[n_tokens - 1] + pos0) % 200);
+        return r;
+    };
+
+    Inkling2SeqEngine engine(be, w, {&c0, &c1}, MAX_CTX, /*prefill_chunk=*/128,
+                             /*verify_width=*/1, hook);
+    SamplerCfg greedy{};
+    auto a0 = engine.admit(3001, prompt1, greedy);
+    ok = ok && (a0.status == BatchEngine::AdmitResult::Status::admitted) && (a0.slot == 0);
+
+    int32_t tok = -1;
+    for (int guard = 0; guard < 8; ++guard) {
+        BatchEngine::StepPlan p;
+        p.prefills.push_back({a0.slot, 128});
+        auto r = engine.step(p);
+        if (!r.ok() || r.prefills.size() != 1) { ok = false; break; }
+        if (r.prefills[0].status == BatchEngine::PrefillOutput::Status::completed) {
+            tok = r.prefills[0].token;
+            break;
+        }
+    }
+    ok = ok && (tok >= 0);
+
+    for (int i = 0; i < 127 && ok; ++i) {
+        BatchEngine::StepPlan pd;
+        pd.decode.push_back({a0.slot, tok});
+        auto rd = engine.step(pd);
+        if (!rd.ok() || rd.decode.size() != 1 || rd.decode[0].failed) { ok = false; break; }
+        tok = rd.decode[0].token;
+    }
+
+    std::vector<float> dummy_q((size_t) L * Hq * D, 0.0f);
+    c0.kvflash->append_queries(dummy_q.data(), 1);
+    ok = ok && (c0.kvflash->captured_queries() == 1);
+
+    std::string err;
+    ok = ok && engine.evict_kv(a0.slot, tok, err);
+    ok = ok && engine.restore_kv(a0.slot, err);
+    ok = ok && (c0.kvflash->captured_queries() == 0);
+
+    std::vector<int32_t> prompt2(512, 15);
+    const int r2 = c0.kvflash->plan_mode4_rewind(prompt2, -1);
+    ok = ok && (r2 == 448) && (r2 > r1);
+
+    calls.clear();
+    bool completed = false;
+    for (int guard = 0; guard < 12 && ok; ++guard) {
+        BatchEngine::StepPlan p;
+        p.prefills.push_back({a0.slot, 128});
+        auto r = engine.step(p);
+        if (!r.ok() || r.prefills.size() != 1) { ok = false; break; }
+        if (r.prefills[0].status == BatchEngine::PrefillOutput::Status::completed) {
+            completed = true;
+            break;
+        }
+    }
+    ok = ok && completed && calls.size() == 5;
+    if (calls.size() == 5) {
+        ok = ok && calls[0].pos0 == 0   && calls[0].n == 128 && calls[0].cap_q == 0;
+        ok = ok && calls[1].pos0 == 128 && calls[1].n == 128 && calls[1].cap_q == 0;
+        ok = ok && calls[2].pos0 == 256 && calls[2].n == 128 && calls[2].cap_q == 0;
+        ok = ok && calls[3].pos0 == 384 && calls[3].n == 64  && calls[3].cap_q == 0;
+        ok = ok && calls[4].pos0 == 448 && calls[4].n == 64  && calls[4].cap_q == 16;
+    }
+
+    ok = ok && kvflash_pool_requested("auto") && kvflash_pool_requested("4096") &&
+         !kvflash_pool_requested("0") && !kvflash_pool_requested(nullptr);
+
+    engine.retire(a0.slot);
+    check(ok, "recompute_recomputes_mode4_rewind", err.c_str());
+
+    free_synthetic_cache(c0);
+    free_synthetic_cache(c1);
+    ggml_backend_buffer_free(kbuf);
+    ggml_free(kctx);
+}
+
 } // namespace
 
 int main() {
@@ -469,6 +730,9 @@ int main() {
     test_slot_state_adapter_1d(be);
     test_slot_state_adapter_2dsd_shared_kv(be);
     test_seq_engine_contract_and_offload(be);
+    test_1d_release_and_reinstate_rebinds_caches(be);
+    test_1d_prefill_failure_rolls_back_bookkeeping(be);
+    test_recompute_recomputes_mode4_rewind(be);
 
     ggml_backend_free(be);
     std::printf("\n=== test_inkling2_seq_engine: %d/%d PASSED ===\n", g_pass, g_pass + g_fail);

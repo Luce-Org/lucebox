@@ -8,6 +8,7 @@
 #include "inkling2_top_cands.h"
 #include "inkling2_seq_engine.h"
 
+#include "common/kvflash_pool_flag.h"
 #include "common/peer_access.h"
 #include "common/sampler.h"
 #include "pflash/pflash_window.h"
@@ -194,7 +195,7 @@ bool Inkling2Backend::load_all() {
 
     // Determine max_ctx (reuse frozen first-load layout on reinstate so host-RAM
     // prefix snapshots remain valid; otherwise auto-fit when <= 0 or fit_ctx).
-    const bool kvflash_env_on = (std::getenv("LUCE_KVFLASH") != nullptr && std::atoi(std::getenv("LUCE_KVFLASH")) > 0);
+    const bool kvflash_env_on = kvflash_pool_requested(std::getenv("LUCE_KVFLASH"));
     int max_ctx = fitted_max_ctx_;
     if (max_ctx <= 0) {
         max_ctx = cfg_.device.max_ctx;
@@ -294,6 +295,9 @@ bool Inkling2Backend::load_all() {
         }
     } else if (cfg_.max_concurrency > 1 && !is_2dsd) {
         const int n_1d_slots = std::min(cfg_.max_concurrency, 8);
+        for (auto & c : extra_caches_) {
+            if (c) free_inkling2_cache(*c);
+        }
         extra_caches_.clear();
         extra_caches_.reserve((size_t) (n_1d_slots - 1));
         std::vector<Inkling2Cache *> caches;
@@ -309,8 +313,14 @@ bool Inkling2Backend::load_all() {
             caches.push_back(c.get());
             extra_caches_.push_back(std::move(c));
         }
-        seq_engine_ = std::make_unique<Inkling2SeqEngine>(
-            backend_, weights_, std::move(caches), cache_.max_ctx, chunk_, cfg_.verify_width);
+        if (!seq_engine_) {
+            seq_engine_ = std::make_unique<Inkling2SeqEngine>(
+                backend_, weights_, std::move(caches), cache_.max_ctx, chunk_, cfg_.verify_width);
+        } else if (!static_cast<Inkling2SeqEngine *>(seq_engine_.get())->reinstate_device_state(
+                       chunk_, std::move(caches))) {
+            std::fprintf(stderr, "[inkling2] failed to reinstate 1D Inkling2SeqEngine device state\n");
+            return false;
+        }
     }
 
     return true;
@@ -319,9 +329,6 @@ bool Inkling2Backend::load_all() {
 void Inkling2Backend::release_device_state(bool keep_plan) {
     if (seq_engine_) {
         static_cast<Inkling2SeqEngine *>(seq_engine_.get())->release_device_state();
-        if (!extra_caches_.empty()) {
-            seq_engine_.reset();
-        }
     }
     if (backend_) ggml_backend_synchronize(backend_);
     if (expert_backend_) ggml_backend_synchronize(expert_backend_);

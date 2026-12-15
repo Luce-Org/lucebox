@@ -11,6 +11,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <utility>
 #include <vector>
 
 namespace luce::common {
@@ -31,6 +32,7 @@ public:
     int    preamble_end(const std::vector<int32_t> & prompt) const override;
 
     int slot_count() const { return (int) caches_.size(); }
+    void set_caches(std::vector<Inkling2Cache *> caches) { caches_ = std::move(caches); }
     void set_preamble_markers(int32_t message_user_id, int32_t message_system_id) {
         user_msg_id_   = message_user_id;
         system_msg_id_ = message_system_id;
