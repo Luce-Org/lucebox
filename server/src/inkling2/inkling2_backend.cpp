@@ -190,7 +190,7 @@ bool Inkling2Backend::load_all() {
 
     const bool is_2dsd = (weights_.draft_mode == Inkling2DraftMode::TwoDSD && weights_.twodsd.loaded);
     const int n_seq_slots = (cfg_.max_concurrency > 1 && is_2dsd)
-        ? std::min(cfg_.max_concurrency, 8)
+        ? std::min(cfg_.max_concurrency, 16)
         : 1;
 
     // Determine max_ctx (reuse frozen first-load layout on reinstate so host-RAM
@@ -228,7 +228,7 @@ bool Inkling2Backend::load_all() {
                     : 0);
             const int n_fit_slots = is_2dsd
                 ? n_seq_slots
-                : (cfg_.max_concurrency > 1 ? std::min(cfg_.max_concurrency, 8) : 1);
+                : (cfg_.max_concurrency > 1 ? std::min(cfg_.max_concurrency, 16) : 1);
             const size_t global_kv_slots_b = global_kv_b * (size_t) n_fit_slots;
             const size_t target_only_b = draft_kv_b * (size_t) n_fit_slots + (pflash_on_target ? cfg_.pflash_bytes_per_token : 0);
             const size_t expert_only_b = pflash_on_expert ? cfg_.pflash_bytes_per_token : 0;
@@ -294,7 +294,7 @@ bool Inkling2Backend::load_all() {
             return false;
         }
     } else if (cfg_.max_concurrency > 1 && !is_2dsd) {
-        const int n_1d_slots = std::min(cfg_.max_concurrency, 8);
+        const int n_1d_slots = std::min(cfg_.max_concurrency, 16);
         for (auto & c : extra_caches_) {
             if (c) free_inkling2_cache(*c);
         }
@@ -1058,13 +1058,17 @@ GenerateResult Inkling2Backend::run(const GenerateRequest & req, const DaemonIO 
 
         const auto td_cfg = inkling2_2dsd_default_config(weights_.n_passes, weights_.twodsd.block_size);
         const bool is_dual_2dsd = (weights_.expert_backend && weights_.split_exp > 0);
-        GpuTwoDSDRunner runner(backend_, weights_, cache_, is_dual_2dsd, is_greedy ? nullptr : &last_sample);
+        const bool need_pmax_2d = is_greedy && (td_cfg.early_exit_p > 0.0f);
+        last_sample.need_pmax = need_pmax_2d;
+        GpuTwoDSDRunner runner(backend_, weights_, cache_, is_dual_2dsd,
+                               (!is_greedy || need_pmax_2d) ? &last_sample : nullptr);
         Inkling2TwoDSDStats td_stats;
         std::string td_err;
 
         const auto t_dec0 = std::chrono::steady_clock::now();
         const bool ok_2d = inkling2_2dsd_run(runner, td_cfg, first_tok, req.n_gen, commit_2d,
-                                             is_greedy ? nullptr : &sample_hooks, td_stats, td_err);
+                                             is_greedy ? nullptr : &sample_hooks, td_stats, td_err,
+                                             &req.prompt, need_pmax_2d ? &last_sample.pmax : nullptr);
         const auto t_dec1 = std::chrono::steady_clock::now();
 
         if (backend_) ggml_backend_synchronize(backend_);
