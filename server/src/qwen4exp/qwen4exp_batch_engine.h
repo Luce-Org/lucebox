@@ -9,16 +9,30 @@
 #include "qwen4exp_cache.h"
 #include "qwen4exp_graph.h"
 #include "qwen4exp_mtp.h"
+#include "qwen4exp_recall.h"
 
 #include <algorithm>
+#include <atomic>
+#include <condition_variable>
 #include <cstddef>
+#include <deque>
 #include <future>
 #include <memory>
+#include <mutex>
+#include <optional>
+#include <thread>
+#include <utility>
 #include <vector>
 
 namespace luce::common {
 
 struct Qwen4ExpRow;
+
+struct Qwen4ExpRecallConfig {
+    int mode = 0;
+    int queries = 0;
+    int tail = kQ4RecallTailDefault;
+};
 
 // N-way independent-slot engine. Each slot owns a full cache; the pool is
 // admission/headroom bookkeeping only (there is no paged KV).
@@ -61,13 +75,14 @@ public:
     // How decoding slots beside each other step (above): measured, or always verify (where the plan allows it) or
     // always plain. Tests force each mode to check both against the requests' alone streams.
     enum class DecodeMode { measured, verify, plain };
+    using Q4RecallConfig = Qwen4ExpRecallConfig;
 
     Qwen4ExpBatchEngine(ggml_backend_t backend, const Qwen4ExpWeights & weights,
                       std::vector<Qwen4ExpCache *> caches, int max_ctx,
                       int prefill_granule = 512, size_t prefix_allowance = 0,
                       int verify_width = 1, AdaptiveSpecWidth * mtp_width = nullptr,
                       SpecWidthCostMemory * mtp_costs = nullptr, ggml_backend_t snapshot_store = nullptr,
-                      PromptLookupPolicy * lookup_policy = nullptr);
+                      PromptLookupPolicy * lookup_policy = nullptr, Qwen4ExpRecallConfig recall = {});
     ~Qwen4ExpBatchEngine() override;
 
     int slot_count() const override { return slots_.slot_count(); }
@@ -111,6 +126,7 @@ public:
     void reinstate_device_state(int prefill_granule) { prefill_granule_ = std::max(prefill_granule, 1); }
 
 private:
+    friend struct Qwen4ExpPrefixTest;
     AdmitResult admit_cold(uint64_t request_id, const std::vector<int32_t> & prompt,
                            const SamplerCfg & sampler);
     // `rows`: the deeper checkpoint a state-only `checkpoint` takes its rows from.
@@ -197,8 +213,51 @@ private:
         int pos0 = -1;
         std::vector<int32_t> tokens, ple_prev;
         std::future<Qwen4ExpInputs> inputs;
+        std::shared_ptr<std::atomic<bool>> cancelled;
     };
-    std::vector<InputGather> next_inputs_;   // per slot (prompt_inputs); joined first by the destructor
+    struct LookaheadJob {
+        int slot = -1;
+        std::vector<int32_t> tokens;
+        std::vector<int32_t> ple_prev;
+        std::promise<Qwen4ExpInputs> promise;
+        std::shared_ptr<std::atomic<bool>> cancelled;
+    };
+    std::future<Qwen4ExpInputs> submit_lookahead(
+        int slot, std::vector<int32_t> tokens, std::vector<int32_t> ple_prev,
+        std::shared_ptr<std::atomic<bool>> cancelled);
+    void clear_lookahead(int slot);
+    void wait_lookahead_idle();
+    void stop_lookahead_worker();
+    std::mutex lookahead_mu_;
+    std::condition_variable lookahead_cv_;
+    std::condition_variable lookahead_idle_cv_;
+    std::deque<LookaheadJob> lookahead_queue_;
+    bool lookahead_busy_ = false;
+    bool lookahead_stop_ = false;
+    std::thread lookahead_thread_;
+    std::vector<InputGather> next_inputs_;   // per slot (prompt_inputs)
+    std::vector<int> staged_decode_;
+    std::vector<std::pair<int, int>> staged_prefill_;
+    struct RecallState {
+        bool recall = false;
+        bool tail_armed = false;
+        int restored_pos = 0;
+        int tail_pos = -1;
+        Q4TailPath tail_path = Q4TailPath::Off;
+        Q4TailStage tail_stage = Q4TailStage::Planned;
+        Qwen4ExpSnapshot tail_snap;
+        Qwen4ExpMtpPending tail_mtp;
+        bool tail_mtp_live = false;
+        std::optional<ScopedScoreHook> hook;
+        std::vector<float> scores;
+        int mid_probes = 0, mid_page_ins = 0;
+        double mid_recall_ms = 0.0;
+    };
+    void arm_recall(int slot);
+    void clear_recall(int slot);
+    void maybe_mid_decode_recall(int slot, int retained);
+    Q4RecallConfig recall_;
+    std::vector<RecallState> recall_state_;
 };
 
 } // namespace luce::common
