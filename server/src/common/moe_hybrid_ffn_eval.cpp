@@ -1,5 +1,6 @@
 #include "moe_hybrid_ffn_eval.h"
 #include "moe_overlap.h"
+#include "moe_spec_budget.h"
 #include "cuda_graph_overrides.h"
 #include "moe_input_ready.h"
 #include "platform_env.h"
@@ -1465,6 +1466,28 @@ bool build_moe_hybrid_ffn_graph(
     // Shared rows keep their owners' ids as they are: the grouped products sort
     // the routes by expert themselves, and only the per-expert MoE kernel reads
     // the aligned encoding (LUCE_CUDA_MMVQ_MOE_ALIGN_SHARED_IDS).
+    if (n_tokens >= 2 && out.spec_root_mask != 0 && out.spec_budget > 0) {
+        if (secondary_owner.available() && secondary_owner.local_ids && secondary_owner.masked_weights) {
+            ggml_tensor * bn = nullptr;
+            ggml_tensor * rn = nullptr;
+            if (moe_spec_budget_apply_mask(ctx, secondary_owner.local_ids, secondary_owner.masked_weights,
+                                           n_tokens, out.spec_root_mask, out.spec_budget,
+                                           kMoeSpecDefaultPosDecay, 0, &bn, &rn)) {
+                if (bn && secondary_owner.remap_nodes) secondary_owner.remap_nodes->push_back(bn);
+                if (rn && secondary_owner.remap_nodes) secondary_owner.remap_nodes->push_back(rn);
+            }
+        }
+        if (streamed_owner.available() && streamed_owner.local_ids && streamed_owner.masked_weights) {
+            ggml_tensor * bn = nullptr;
+            ggml_tensor * rn = nullptr;
+            if (moe_spec_budget_apply_mask(ctx, streamed_owner.local_ids, streamed_owner.masked_weights,
+                                           n_tokens, out.spec_root_mask, out.spec_budget,
+                                           kMoeSpecDefaultPosDecay, 0, &bn, &rn)) {
+                if (bn && streamed_owner.remap_nodes) streamed_owner.remap_nodes->push_back(bn);
+                if (rn && streamed_owner.remap_nodes) streamed_owner.remap_nodes->push_back(rn);
+            }
+        }
+    }
     if (!shared_rows) {
         align_moe_owner_routes(ctx, n_tokens, primary_owner);
         align_moe_owner_routes(ctx, n_tokens, secondary_owner);

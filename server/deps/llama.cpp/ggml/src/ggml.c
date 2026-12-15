@@ -9603,6 +9603,52 @@ struct ggml_tensor * ggml_moe_combine_lanes(
     return result;
 }
 
+struct ggml_tensor * ggml_moe_spec_budget(
+        struct ggml_context * ctx,
+        struct ggml_tensor  * sel,
+        struct ggml_tensor  * weights,
+        int                   max_experts,
+        float                 pos_decay,
+        uint64_t              root_mask,
+        int                   flags) {
+    GGML_ASSERT(sel != NULL && sel->type == GGML_TYPE_I32 && sel->nb[0] == sizeof(int32_t));
+    GGML_ASSERT(weights != NULL && (weights->type == GGML_TYPE_F32 || weights->type == GGML_TYPE_I32) && weights->nb[0] == sizeof(float));
+    GGML_ASSERT(sel->ne[0] == weights->ne[0] && sel->ne[1] == weights->ne[1]);
+    GGML_ASSERT(sel->ne[2] == 1 && sel->ne[3] == 1 && max_experts > 0);
+
+    struct ggml_tensor * result = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, sel->ne[0], sel->ne[1]);
+    result->op = GGML_OP_MOE_FUSED;
+    result->src[0] = sel;
+    result->src[1] = weights;
+    ggml_set_op_params_i32(result, 0, GGML_MOE_FUSED_SPEC_BUDGET);
+    ggml_set_op_params_i32(result, 1, max_experts);
+    ggml_set_op_params_f32(result, 2, pos_decay);
+    ggml_set_op_params_i32(result, 3, flags);
+    ggml_set_op_params_i32(result, 4, (int32_t) (root_mask & 0xFFFFFFFFu));
+    ggml_set_op_params_i32(result, 5, (int32_t) ((root_mask >> 32) & 0xFFFFFFFFu));
+    return result;
+}
+
+struct ggml_tensor * ggml_moe_spec_renorm(
+        struct ggml_context * ctx,
+        struct ggml_tensor  * orig_sel,
+        struct ggml_tensor  * kept_sel,
+        struct ggml_tensor  * weights) {
+    GGML_ASSERT(orig_sel != NULL && orig_sel->type == GGML_TYPE_I32 && orig_sel->nb[0] == sizeof(int32_t));
+    GGML_ASSERT(kept_sel != NULL && kept_sel->type == GGML_TYPE_I32 && kept_sel->nb[0] == sizeof(int32_t));
+    GGML_ASSERT(weights  != NULL && (weights->type == GGML_TYPE_F32 || weights->type == GGML_TYPE_I32) && weights->nb[0] == sizeof(float));
+    GGML_ASSERT(orig_sel->ne[0] == kept_sel->ne[0] && orig_sel->ne[1] == kept_sel->ne[1]);
+    GGML_ASSERT(orig_sel->ne[0] == weights->ne[0]  && orig_sel->ne[1] == weights->ne[1]);
+
+    struct ggml_tensor * result = ggml_new_tensor_2d(ctx, weights->type, weights->ne[0], weights->ne[1]);
+    result->op = GGML_OP_MOE_FUSED;
+    result->src[0] = orig_sel;
+    result->src[1] = kept_sel;
+    result->src[2] = weights;
+    ggml_set_op_params_i32(result, 0, GGML_MOE_FUSED_SPEC_RENORM);
+    return result;
+}
+
 static struct ggml_tensor * ggml_cluster_allreduce_impl(
         struct ggml_context     * ctx,
         struct ggml_tensor      * a,

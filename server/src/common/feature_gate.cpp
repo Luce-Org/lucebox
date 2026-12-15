@@ -418,6 +418,12 @@ std::string check_feature_compatibility(
                "DeepSeek4 backend";
     }
 
+    // ── --verify-expert-budget × architecture/adapter
+    if (args.verify_expert_budget != 0 && !local_ds4) {
+        return "--verify-expert-budget is supported only on a single local "
+               "DeepSeek4/4.1 backend";
+    }
+
     // ── expert placement × architecture/adapter
     const bool qwen4exp_split = arch == "qwen4exp" && args.expert_device.has_value();
     if (!args.expert_placement.empty() && !local_ds4 && !qwen4exp_split) {

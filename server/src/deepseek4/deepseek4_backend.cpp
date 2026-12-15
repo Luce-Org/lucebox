@@ -2654,7 +2654,8 @@ bool DeepSeek4Backend::load_model() {
                      w_.n_expert_used, cfg_.expert_top_k);
         return false;
     }
-    w_.routed_expert_top_k = cfg_.expert_top_k;
+    w_.routed_expert_top_k  = cfg_.expert_top_k;
+    w_.verify_expert_budget = cfg_.verify_expert_budget;
     if (!moe_hybrid_) {
         w_.mixed_mmq_policy = gfx1151_mix_mmq_prefill_policy(
             cfg_.device.gpu, cfg_.prefill_mode);

@@ -85,7 +85,8 @@ struct BackendArgs {
     bool                 ds4_prefill_mode_set = false;
 
     // deepseek4-specific decode options
-    int             ds4_expert_top_k = 0;  // 0 = model default
+    int             ds4_expert_top_k     = 0;  // 0 = model default
+    int             verify_expert_budget = 0;  // 0 = off; cross-batch MoE-Spec cap on verify batches
     bool            ds4_fused_decode = false;
     bool            ds4_fused_verify_f16_kv = false;
     // Expert ownership and routing files (see docs/DS41.md); empty = unused.

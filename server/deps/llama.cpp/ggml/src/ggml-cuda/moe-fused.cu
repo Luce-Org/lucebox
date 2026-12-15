@@ -1030,8 +1030,198 @@ static __global__ void moe_combine_lanes_kernel(
     out[h4 + t * out_nb1] = make_float4(sum0, sum1, sum2, sum3);
 }
 
+static constexpr int kMoeSpecMaxPairs = 512;
+
+static __global__ void moe_spec_budget_kernel(
+        const int32_t * __restrict__ sel, const int64_t sel_ld,
+        const float   * __restrict__ weights, const int64_t w_ld,
+        int32_t       * __restrict__ dst, const int64_t dst_ld,
+        const int n_used, const int n_tokens,
+        const int max_experts, const float pos_decay,
+        const uint64_t root_mask, const int flags) {
+    __shared__ int32_t sh_e[kMoeSpecMaxPairs];
+    __shared__ float   sh_w[kMoeSpecMaxPairs];
+    __shared__ int32_t sh_uid[kMoeSpecMaxPairs];
+    __shared__ float   sh_uscore[kMoeSpecMaxPairs];
+    __shared__ uint8_t sh_ukeep[kMoeSpecMaxPairs];
+    __shared__ int     sh_nu;
+
+    const int np = n_used * n_tokens;
+    for (int idx = threadIdx.x; idx < np; idx += blockDim.x) {
+        const int t = idx / n_used;
+        const int k = idx % n_used;
+        sh_e[idx] = sel[k + (int64_t) t * sel_ld];
+        sh_w[idx] = weights[k + (int64_t) t * w_ld];
+    }
+    __syncthreads();
+
+    if (threadIdx.x == 0) {
+        (void) flags;
+        int nu = 0;
+        int kept = 0;
+        float pos_w = 1.0f;
+        int draft_depth = 0;
+        for (int t = 0; t < n_tokens; ++t) {
+            const bool is_root = (t < 64) ? (((root_mask >> t) & 1ULL) != 0) : false;
+            if (is_root) {
+                draft_depth = 0;
+                pos_w = 1.0f;
+            } else {
+                ++draft_depth;
+                if (draft_depth >= 2) {
+                    pos_w *= pos_decay;
+                }
+            }
+            const float tw = is_root ? 1.0f : pos_w;
+            for (int k = 0; k < n_used; ++k) {
+                const int32_t e = sh_e[t * n_used + k];
+                if (e < 0) {
+                    continue;
+                }
+                const float w = sh_w[t * n_used + k];
+                int u = -1;
+                for (int j = 0; j < nu; ++j) {
+                    if (sh_uid[j] == e) {
+                        u = j;
+                        break;
+                    }
+                }
+                if (u < 0) {
+                    u = nu++;
+                    sh_uid[u] = e;
+                    sh_uscore[u] = 0.0f;
+                    sh_ukeep[u] = 0;
+                }
+                if (is_root) {
+                    if (!sh_ukeep[u]) {
+                        sh_ukeep[u] = 1;
+                        ++kept;
+                    }
+                } else {
+                    sh_uscore[u] += w * tw;
+                }
+            }
+        }
+        sh_nu = nu;
+        if (nu <= max_experts) {
+            for (int j = 0; j < nu; ++j) {
+                sh_ukeep[j] = 1;
+            }
+        } else {
+            while (kept < max_experts) {
+                int best_u = -1;
+                float best_s = -1.0f;
+                for (int j = 0; j < nu; ++j) {
+                    if (!sh_ukeep[j] && sh_uscore[j] > best_s) {
+                        best_s = sh_uscore[j];
+                        best_u = j;
+                    }
+                }
+                if (best_u < 0) break;
+                sh_ukeep[best_u] = 1;
+                ++kept;
+            }
+        }
+    }
+    __syncthreads();
+
+    const int nu = sh_nu;
+    for (int idx = threadIdx.x; idx < np; idx += blockDim.x) {
+        const int t = idx / n_used;
+        const int k = idx % n_used;
+        const int32_t e = sh_e[idx];
+        int32_t out_e = e;
+        if (e >= 0) {
+            bool keep = false;
+            for (int j = 0; j < nu; ++j) {
+                if (sh_uid[j] == e) {
+                    keep = (sh_ukeep[j] != 0);
+                    break;
+                }
+            }
+            if (!keep) {
+                out_e = -1;
+            }
+        }
+        dst[k + (int64_t) t * dst_ld] = out_e;
+    }
+}
+
+static __global__ void moe_spec_renorm_kernel(
+        const int32_t * __restrict__ orig_sel, const int64_t orig_ld,
+        const int32_t * __restrict__ kept_sel, const int64_t kept_ld,
+        const float   * __restrict__ weights,  const int64_t w_ld,
+        float         * __restrict__ dst,      const int64_t dst_ld,
+        const int n_used, const int n_tokens) {
+    const int t = blockIdx.x * blockDim.x + threadIdx.x;
+    if (t >= n_tokens) return;
+    const int32_t * os = orig_sel + (int64_t) t * orig_ld;
+    const int32_t * ks = kept_sel + (int64_t) t * kept_ld;
+    const float   * w  = weights  + (int64_t) t * w_ld;
+    float         * d  = dst      + (int64_t) t * dst_ld;
+
+    bool any_dropped = false;
+    float orig_sum = 0.0f;
+    float kept_sum = 0.0f;
+    for (int k = 0; k < n_used; ++k) {
+        const float wk = w[k];
+        const bool dropped = (os[k] >= 0 && ks[k] < 0);
+        orig_sum += wk;
+        if (dropped) {
+            any_dropped = true;
+        } else {
+            kept_sum += wk;
+        }
+    }
+    if (!any_dropped) {
+        for (int k = 0; k < n_used; ++k) d[k] = w[k];
+        return;
+    }
+    const float scale = (kept_sum > 1e-12f) ? (orig_sum / kept_sum) : 0.0f;
+    for (int k = 0; k < n_used; ++k) {
+        const bool dropped = (os[k] >= 0 && ks[k] < 0);
+        d[k] = dropped ? 0.0f : (w[k] * scale);
+    }
+}
+
 void ggml_cuda_op_moe_fused(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
     const int mode = ggml_get_op_params_i32(dst, 0);
+    if (mode == GGML_MOE_FUSED_SPEC_BUDGET) {
+        const ggml_tensor * sel     = dst->src[0];
+        const ggml_tensor * weights = dst->src[1];
+        const int      max_experts = ggml_get_op_params_i32(dst, 1);
+        const float    pos_decay   = ggml_get_op_params_f32(dst, 2);
+        const int      flags       = ggml_get_op_params_i32(dst, 3);
+        const uint64_t mask_lo     = (uint32_t) ggml_get_op_params_i32(dst, 4);
+        const uint64_t mask_hi     = (uint32_t) ggml_get_op_params_i32(dst, 5);
+        const uint64_t root_mask   = mask_lo | (mask_hi << 32);
+        const int n_used   = (int) sel->ne[0];
+        const int n_tokens = (int) sel->ne[1];
+        GGML_ASSERT(n_used * n_tokens <= kMoeSpecMaxPairs);
+        const int threads = n_used * n_tokens <= 64 ? 64 : (n_used * n_tokens <= 128 ? 128 : 256);
+        moe_spec_budget_kernel<<<1, threads, 0, ctx.stream()>>>(
+            (const int32_t *) sel->data,     (int64_t) (sel->nb[1]     / sizeof(int32_t)),
+            (const float   *) weights->data, (int64_t) (weights->nb[1] / sizeof(float)),
+            (int32_t       *) dst->data,     (int64_t) (dst->nb[1]     / sizeof(int32_t)),
+            n_used, n_tokens, max_experts, pos_decay, root_mask, flags);
+        CUDA_CHECK(cudaGetLastError());
+        return;
+    }
+    if (mode == GGML_MOE_FUSED_SPEC_RENORM) {
+        const ggml_tensor * orig_sel = dst->src[0];
+        const ggml_tensor * kept_sel = dst->src[1];
+        const ggml_tensor * weights  = dst->src[2];
+        const int n_used   = (int) weights->ne[0];
+        const int n_tokens = (int) weights->ne[1];
+        moe_spec_renorm_kernel<<<(n_tokens + 63) / 64, 64, 0, ctx.stream()>>>(
+            (const int32_t *) orig_sel->data, (int64_t) (orig_sel->nb[1] / sizeof(int32_t)),
+            (const int32_t *) kept_sel->data, (int64_t) (kept_sel->nb[1] / sizeof(int32_t)),
+            (const float   *) weights->data,  (int64_t) (weights->nb[1]  / sizeof(float)),
+            (float         *) dst->data,      (int64_t) (dst->nb[1]      / sizeof(float)),
+            n_used, n_tokens);
+        CUDA_CHECK(cudaGetLastError());
+        return;
+    }
     if (mode == GGML_MOE_FUSED_HOT_ROUTES) {
         const ggml_tensor * sel = dst->src[0];
         const ggml_tensor * lut = dst->src[1];

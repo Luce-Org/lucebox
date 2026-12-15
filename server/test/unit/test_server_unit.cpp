@@ -33,6 +33,8 @@
 #include "common/batching/batch_engine.h"
 #include "common/sampler.h"
 #include "common/backend_precision.h"
+#include "common/moe_spec_budget.h"
+#include "common/feature_gate.h"
 #include "common/backend_ipc.h"
 #include "common/pflash_drafter_ipc.h"
 #include "common/moe_hybrid_ffn_eval.h"
@@ -26661,3 +26663,63 @@ TEST_CASE(ServerUnitFixture, test_non_streaming_disconnect_cancels_but_half_clos
     unlink(path.c_str());
 }
 #endif
+
+TEST_CASE(ServerUnitFixture, test_moe_spec_budget_mask_and_graph_nodes) {
+    using namespace luce::common;
+    TEST_ASSERT(moe_spec_stride_root_mask(1, 1) == 0ULL);
+    TEST_ASSERT(moe_spec_stride_root_mask(5, 1) == 0ULL);
+    TEST_ASSERT(moe_spec_stride_root_mask(5, 5) == 0x01ULL);
+    TEST_ASSERT(moe_spec_stride_root_mask(8, 4) == 0x11ULL);
+    TEST_ASSERT(moe_spec_stride_root_mask(12, 3) == ((1ULL << 0) | (1ULL << 3) | (1ULL << 6) | (1ULL << 9)));
+
+    ggml_init_params params = { 2u * 1024u * 1024u, nullptr, true };
+    ggml_context * ctx = ggml_init(params);
+    TEST_ASSERT(ctx != nullptr);
+
+    ggml_tensor * sel  = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, 6, 5);
+    ggml_tensor * wsel = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 6, 5);
+
+    // Budget == 0 -> no-op
+    ggml_tensor * s0 = sel;
+    ggml_tensor * w0 = wsel;
+    TEST_ASSERT(!moe_spec_budget_apply_mask(ctx, s0, w0, 5, 0x01ULL, 0));
+    TEST_ASSERT(s0 == sel && w0 == wsel);
+
+    // Pure AR batching (all 5 rows are roots) -> no-op
+    TEST_ASSERT(!moe_spec_budget_apply_mask(ctx, s0, w0, 5, 0x1FULL, 12));
+    TEST_ASSERT(s0 == sel && w0 == wsel);
+
+    // Budget >= total routed pairs (6 * 5 = 30) -> mathematical no-op (zero extra graph ops)
+    TEST_ASSERT(!moe_spec_budget_apply_mask(ctx, s0, w0, 5, 0x01ULL, 30));
+    TEST_ASSERT(s0 == sel && w0 == wsel);
+
+    // Verify batch (row 0 = root, rows 1..4 = drafts) -> emits pure-SSA budget + renorm nodes
+    ggml_tensor * bn = nullptr;
+    ggml_tensor * rn = nullptr;
+    TEST_ASSERT(moe_spec_budget_apply_mask(ctx, s0, w0, 5, 0x01ULL, 12, 0.85f, 0, &bn, &rn));
+    TEST_ASSERT(bn != nullptr && rn != nullptr);
+    TEST_ASSERT(s0 == bn && w0 == rn);
+    TEST_ASSERT(bn->op == GGML_OP_MOE_FUSED);
+    TEST_ASSERT(bn->op_params[0] == GGML_MOE_FUSED_SPEC_BUDGET);
+    TEST_ASSERT(bn->op_params[1] == 12);
+    TEST_ASSERT(bn->op_params[4] == 1);
+    TEST_ASSERT(bn->op_params[5] == 0);
+    TEST_ASSERT(rn->op == GGML_OP_MOE_FUSED);
+    TEST_ASSERT(rn->op_params[0] == GGML_MOE_FUSED_SPEC_RENORM);
+    TEST_ASSERT(rn->src[0] == sel && rn->src[1] == bn && rn->src[2] == wsel);
+
+    ggml_free(ctx);
+
+    // Feature gate: --verify-expert-budget is restricted to local DeepSeek4/4.1
+    BackendArgs bargs;
+    bargs.verify_expert_budget = 12;
+    BackendAdmissionContext admission;
+    TEST_ASSERT(check_feature_compatibility(
+        bargs, admission, "deepseek41", PlacementBackend::Hip, PlacementBackend::Hip).empty());
+    TEST_ASSERT(!check_feature_compatibility(
+        bargs, admission, "qwen4exp", PlacementBackend::Hip, PlacementBackend::Hip).empty());
+    TEST_ASSERT(!check_feature_compatibility(
+        bargs, admission, "inkling2_loop", PlacementBackend::Hip, PlacementBackend::Hip).empty());
+    TEST_ASSERT(!check_feature_compatibility(
+        bargs, admission, "qwen35", PlacementBackend::Hip, PlacementBackend::Hip).empty());
+}

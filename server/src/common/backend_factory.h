@@ -91,6 +91,7 @@ public:
 
         PrefillAttentionMode prefill_mode = PrefillAttentionMode::Exact;
         int expert_top_k = 0;
+        int verify_expert_budget = 0;
         bool fused_decode = false;
         bool fused_verify_f16_kv = false;
         std::string expert_placement;

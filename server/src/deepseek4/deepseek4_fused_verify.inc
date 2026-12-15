@@ -1730,6 +1730,39 @@ static bool ds4_build_fused_verify_graph(
                 streamed = &streamed_owner;
             }
             inputs.router_nodes = router_nodes;
+            inputs.spec_root_mask = 0;
+            inputs.spec_budget = 0;
+            if (lane_q >= 2 && lane_q <= 64 && w.verify_expert_budget > 0) {
+                const bool is_capture_layer =
+                    std::find(capture_ids.begin(), capture_ids.end(), il) != capture_ids.end();
+                if (!is_capture_layer) {
+                    uint64_t rmask = 0;
+                    if (paged_mode && paged_rows) {
+                        int n_roots = 0;
+                        for (int t = 0; t < lane_q; ++t) {
+                            const int s = (*paged_rows)[(size_t) il][(size_t) (lane_start + t)].slot;
+                            bool seen = false;
+                            for (int p = 0; p < t; ++p) {
+                                if ((*paged_rows)[(size_t) il][(size_t) (lane_start + p)].slot == s) {
+                                    seen = true;
+                                    break;
+                                }
+                            }
+                            if (!seen) {
+                                rmask |= (1ULL << t);
+                                ++n_roots;
+                            }
+                        }
+                        if (n_roots < lane_q) {
+                            inputs.spec_root_mask = rmask;
+                            inputs.spec_budget = w.verify_expert_budget * std::max(1, n_roots);
+                        }
+                    } else {
+                        inputs.spec_root_mask = 1ULL;
+                        inputs.spec_budget = w.verify_expert_budget;
+                    }
+                }
+            }
             // A paged step's owners overlap (moe_overlap.h): the secondary
             // GPU's experts are queued once the routes exist, and the join
             // ends the main GPU's split, so its own experts and the shared
@@ -1801,6 +1834,10 @@ static bool ds4_build_fused_verify_graph(
                 whole_routes_for_lanes;
             if (lane_q > 1 && hybrid_cfg.n_expert_used > 4 && has_hot_routed &&
                 !native_route_width) {
+                // Legacy head4/tail2 splits routes across two hybrid calls; skip
+                // cross-batch verify budgeting there rather than applying it twice.
+                inputs.spec_root_mask = 0;
+                inputs.spec_budget = 0;
                 const int route_width = hybrid_cfg.n_expert_used;
                 if (route_width != 6) return false;
                 hybrid_cfg.n_expert_used = 4;

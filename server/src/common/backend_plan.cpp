@@ -178,6 +178,7 @@ BackendPreparation BackendPlanBuilder::resolve(
     plan.execution_.max_concurrency = args.max_concurrency;
     plan.execution_.prefill_mode = args.ds4_prefill_mode;
     plan.execution_.expert_top_k = args.ds4_expert_top_k;
+    plan.execution_.verify_expert_budget = args.verify_expert_budget;
     plan.execution_.fused_decode = args.ds4_fused_decode;
     plan.execution_.fused_verify_f16_kv =
         args.ds4_fused_verify_f16_kv;
