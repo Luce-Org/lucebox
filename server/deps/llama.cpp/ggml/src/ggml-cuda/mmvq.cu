@@ -1224,10 +1224,12 @@ static bool mmid_grouped_selected(ggml_type type, int cc, int64_t ncols_dst = 0)
 #ifdef GGML_USE_HIP
     const bool rdna4_wide_k = ncols_dst > MMVQ_MAX_BATCH_SIZE && GGML_CUDA_CC_IS_RDNA4(cc) &&
         (type == GGML_TYPE_Q4_K || type == GGML_TYPE_Q5_K || type == GGML_TYPE_Q6_K);
+    const bool rdna35_wide_q4k = ncols_dst >= 8 && GGML_CUDA_CC_IS_RDNA3_5(cc) &&
+        type == GGML_TYPE_Q4_K;
     return (type == GGML_TYPE_Q5_1 && GGML_CUDA_CC_IS_RDNA3_5(cc)) ||
            ((type == GGML_TYPE_IQ4_NL || type == GGML_TYPE_Q8_0) &&
             (GGML_CUDA_CC_IS_RDNA4(cc) || GGML_CUDA_CC_IS_RDNA3_5(cc))) ||
-           rdna4_wide_k;
+           rdna4_wide_k || rdna35_wide_q4k;
 #else
     GGML_UNUSED(ncols_dst);
     return mmid_grouped_type_ok(type);
