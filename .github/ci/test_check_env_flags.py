@@ -45,6 +45,21 @@ def test_extract_single_wrapped_helpers_and_ignores_comments() -> None:
     }
 
 
+def test_extract_ignores_comment_openers_inside_strings_and_comments() -> None:
+    source = """
+    // models are read from models/*.gguf
+    const char * a = std::getenv("LUCE_AFTER_LINE_COMMENT");
+    const char * glob = "models/*.gguf";
+    const char * b = std::getenv("LUCE_AFTER_STRING");
+    /* doc comment */
+    // std::getenv("LUCE_STILL_COMMENTED")
+    """
+    assert extract_flags_from_source(source) == {
+        "LUCE_AFTER_LINE_COMMENT",
+        "LUCE_AFTER_STRING",
+    }
+
+
 def test_table_wildcard_and_inventory_matching() -> None:
     documented, _ = parse_doc(BASE_DOC)
     assert is_documented("LUCE_EXISTING_KILL", documented)
