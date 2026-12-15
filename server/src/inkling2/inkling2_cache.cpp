@@ -412,9 +412,10 @@ bool create_inkling2_cache(ggml_backend_t target_backend,
         }
 
         // Allocate 5-layer loop-context drafter prefix KV cache.
-        // Under KVFlash, bound to an O(1) sliding ring so 262K ctx stays ~85 MiB/slot instead of ~5.5 GiB.
+        // Bound long contexts (>4096) to an O(1) sliding ring by default so 262K ctx stays
+        // ~85 MiB/slot instead of ~5.5 GiB.
         const int d_layers = w.twodsd.n_layer;
-        const int draft_ring = (kf_cfg.enabled && out.max_ctx > 4096) ? 4096 : 0;
+        const int draft_ring = (out.max_ctx > 4096) ? 4096 : 0;
         if (draft_ring > 0 && draft_ring < out.max_ctx) {
             tc.draft_ring_cap = std::max(256, (draft_ring / 256) * 256);
             tc.draft_cap      = tc.draft_ring_cap + 256;
