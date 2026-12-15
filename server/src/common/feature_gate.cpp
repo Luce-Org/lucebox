@@ -338,15 +338,18 @@ std::string check_feature_compatibility(
                    "supported only for dense Qwen3.5 (use --max-concurrency 1)";
         }
         if (!args.paged_attention) {
-            if (arch != "qwen4exp")
+            const bool is_inkling2 = arch_is_inkling2_family(arch);
+            if (arch != "qwen4exp" && !is_inkling2)
                 return "--max-concurrency requires --paged-attention";
+            if (is_inkling2 && !args.draft_path.has_value())
+                return "inkling2 concurrent serving requires a 2DSD --draft";
             if (args.kv_pool_tokens != 0)
-                return "qwen4exp full-cache concurrency does not use --kv-pool-tokens";
-            if (args.device.max_ctx <= 0)
-                return "qwen4exp full-cache concurrency requires a positive --max-ctx";
+                return arch + " full-cache concurrency does not use --kv-pool-tokens";
+            if (args.device.max_ctx <= 0 && !args.device.fit_ctx)
+                return arch + " full-cache concurrency requires a positive --max-ctx";
             if (args.device.is_layer_split() || args.device.is_tensor_parallel() ||
                 args.remote_target_shard.enabled())
-                return "qwen4exp full-cache concurrency requires one local target device";
+                return arch + " full-cache concurrency requires one local target device";
         }
         // Physical capacity is memory-derived and capped independently of the
         // logical slot count, so max-concurrency no longer multiplies max_ctx
