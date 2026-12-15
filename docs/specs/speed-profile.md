@@ -159,4 +159,10 @@ The comparison is a JSON round-trip:
    is marked **noisy / overlap** instead, so reviewers don't chase jitter.
 
 Both runs must use the same parameters for the delta to be a valid signal (see the
-**Rule** under *Parameters* above).
+**Rule** under *Parameters* above). The profiler checks this: if the baseline's
+`n_gen`, `budget`, `reps`, model files, prompt tokens (a hash of the prompt set as
+tokenized, so it also catches a different `--tokenizer`), GPU, driver or power limit
+differ from the current run, or either run did not record one of them, the report
+marks the delta **not comparable** and reports no regression. A manual promotion run
+then fails until the baseline is re-seeded. Baselines recorded before the prompt-token
+hash existed need one re-seed.

@@ -219,6 +219,9 @@ jobs:
               print(f"::warning title=Losslessness::spec-decode output differs from greedy AR on "
                     f"{','.join(ll.get('prompts_failed', []))} (first token #{ll.get('first_divergence')}); "
                     f"not run-to-run noise — triage bug vs batched-verify FP.")
+          if reg.get("config_mismatch"):
+              diffs = ", ".join(f"{k} {b} -> {n}" for k, (b, n) in reg["config_mismatch"].items())
+              print(f"::warning title=Baseline config differs::{diffs}; the delta is not comparable.")
           if reg.get("regressed"):
               print(f"::warning title=Speed regression::{','.join(reg.get('metrics', []))} moved past "
                     f"±{reg.get('threshold_pct',0)*100:.0f}% vs baseline {reg.get('baseline_commit','?')}.")
@@ -230,6 +233,8 @@ jobs:
               failures = []
               if not reg:
                   failures.append("the baseline comparison is missing")
+              elif reg.get("config_mismatch"):
+                  failures.append("the baseline config does not match this run or was not recorded")
               elif reg.get("regressed"):
                   failures.append("a performance regression exceeded the configured threshold")
               if noise.get("noisy"):
