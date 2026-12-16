@@ -305,6 +305,53 @@ class TestChatCompletionsStreaming:
         assert len(finish_chunks) >= 1
         assert finish_chunks[-1]["choices"][0]["finish_reason"] in ("stop", "length")
 
+    @pytest.mark.slow
+    def test_streaming_tools_live_reasoning_no_duplicate_field(self, client):
+        """With tools and tool_checks on, delta.reasoning_content streams without delta.reasoning."""
+        r = post_stream(
+            client,
+            "/v1/chat/completions",
+            {
+                "model": MODEL_NAME,
+                "messages": [{"role": "user", "content": "Check the weather in Tokyo."}],
+                "tools": [
+                    {
+                        "type": "function",
+                        "function": {
+                            "name": "get_weather",
+                            "description": "Get weather for a city.",
+                            "parameters": {
+                                "type": "object",
+                                "properties": {"city": {"type": "string"}},
+                                "required": ["city"],
+                            },
+                        },
+                    }
+                ],
+                "reasoning_effort": "high",
+                "stream": True,
+                "max_tokens": 256,
+            },
+        )
+        assert r.status_code == 200
+        events = [e for _, e in parse_sse_events(r) if isinstance(e, dict)]
+        role_deltas = 0
+        reasoning_text = ""
+        for e in events:
+            if not e.get("choices"):
+                continue
+            delta = e["choices"][0].get("delta", {})
+            assert "reasoning" not in delta
+            if "role" in delta:
+                assert delta["role"] == "assistant"
+                role_deltas += 1
+            if "reasoning_content" in delta:
+                reasoning_text += delta["reasoning_content"]
+        assert role_deltas == 1
+        assert len(reasoning_text) > 0
+        usage_chunk = next(e["usage"] for e in reversed(events) if "usage" in e)
+        assert usage_chunk["completion_tokens_details"]["reasoning_tokens"] > 0
+
 
 # ═══════════════════════════════════════════════════════════════════
 # POST /v1/chat/completions — reasoning / thinking
@@ -360,14 +407,20 @@ class TestResponsesAPI:
         assert_responses_status(data)
         assert data["id"].startswith("resp")
         assert data["model"] == MODEL_NAME
-        # output
+        # output: optional reasoning item first on thinking models, then message
         assert len(data["output"]) >= 1
-        output_item = data["output"][0]
-        assert output_item["type"] == "message"
+        msg_items = [it for it in data["output"] if it.get("type") == "message"]
+        assert len(msg_items) >= 1, f"expected message item in output: {data['output']}"
+        output_item = msg_items[0]
         assert output_item["role"] == "assistant"
         assert output_item["content"][0]["type"] == "output_text"
         text = output_item["content"][0]["text"]
-        assert len(text) > 0
+        reasoning_text = "".join(
+            part.get("text", "")
+            for it in data["output"] if it.get("type") == "reasoning"
+            for part in it.get("summary", [])
+        )
+        assert len(text) > 0 or len(reasoning_text) > 0
         # usage
         assert data["usage"]["input_tokens"] > 0
         assert data["usage"]["output_tokens"] > 0
@@ -455,6 +508,42 @@ class TestResponsesAPI:
         data = r.json()
         assert data["object"] == "response"
 
+    @pytest.mark.slow
+    def test_responses_reasoning_non_streaming_and_streaming(self, client):
+        """/v1/responses emits reasoning items non-streaming and summary deltas streaming."""
+        body = {
+            "model": MODEL_NAME,
+            "input": [{"type": "message", "role": "user", "content": "What is 19 * 23?"}],
+            "reasoning": {"effort": "high"},
+            "max_output_tokens": 256,
+            "temperature": 0,
+        }
+        r_ns = post_json(client, "/v1/responses", {**body, "stream": False})
+        assert r_ns.status_code == 200
+        ns = r_ns.json()
+        assert ns["output"][0]["type"] == "reasoning"
+        assert ns["output"][0]["summary"][0]["type"] == "summary_text"
+        assert len(ns["output"][0]["summary"][0]["text"]) > 0
+        assert ns["usage"]["output_tokens_details"]["reasoning_tokens"] > 0
+
+        r_s = post_stream(client, "/v1/responses", {**body, "stream": True})
+        assert r_s.status_code == 200
+        events = [(et, d) for et, d in parse_sse_events(r_s) if isinstance(d, dict)]
+        seqs = [d["sequence_number"] for _, d in events]
+        assert seqs == list(range(len(events)))
+        event_types = [et for et, _ in events]
+        assert "response.reasoning_summary_part.added" in event_types
+        assert "response.reasoning_summary_text.delta" in event_types
+        assert "response.reasoning_summary_text.done" in event_types
+        assert "response.reasoning_summary_part.done" in event_types
+        terminal = next(
+            d["response"]
+            for et, d in events
+            if et in ("response.completed", "response.incomplete")
+        )
+        assert terminal["output"][0]["type"] == "reasoning"
+        assert terminal["usage"]["output_tokens_details"]["reasoning_tokens"] > 0
+
 
 # ═══════════════════════════════════════════════════════════════════
 # POST /v1/messages — Anthropic Messages API
@@ -517,6 +606,64 @@ class TestAnthropicAPI:
         assert data["type"] == "message"
         assert len(data["content"]) >= 1
 
+    @pytest.mark.slow
+    def test_messages_streaming_incremental_tools_and_finish_details(self, client):
+        """/v1/messages streams thinking_delta, incremental input_json_delta, and finish_details."""
+        r = post_stream(
+            client,
+            "/v1/messages",
+            {
+                "model": MODEL_NAME,
+                "messages": [
+                    {
+                        "role": "user",
+                        "content": (
+                            "Call the get_weather tool with city='Paris' now. "
+                            "Do not answer without calling get_weather."
+                        ),
+                    }
+                ],
+                "tools": [
+                    {
+                        "name": "get_weather",
+                        "description": "Get weather for a city.",
+                        "input_schema": {
+                            "type": "object",
+                            "properties": {"city": {"type": "string"}},
+                            "required": ["city"],
+                        },
+                    }
+                ],
+                "thinking": {"type": "enabled", "budget_tokens": 128},
+                "max_tokens": 256,
+                "temperature": 0,
+                "stream": True,
+            },
+        )
+        assert r.status_code == 200
+        events = [(et, d) for et, d in parse_sse_events(r) if isinstance(d, dict)]
+        deltas = [d.get("delta", {}) for et, d in events if et == "content_block_delta"]
+        assert any(delta.get("type") == "thinking_delta" for delta in deltas)
+        tool_starts = [
+            d
+            for et, d in events
+            if et == "content_block_start"
+            and d.get("content_block", {}).get("type") == "tool_use"
+        ]
+        assert len(tool_starts) >= 1
+        assert tool_starts[0]["content_block"]["name"] == "get_weather"
+        json_deltas = [
+            delta.get("partial_json", "")
+            for delta in deltas
+            if delta.get("type") == "input_json_delta"
+        ]
+        assert len(json_deltas) >= 1
+        parsed_args = json.loads("".join(json_deltas))
+        assert "Paris" in parsed_args.get("city", "")
+        msg_delta = next(d for et, d in events if et == "message_delta")
+        assert msg_delta["delta"]["stop_reason"] == "tool_use"
+        assert "finish_details" in msg_delta
+
 class TestErrors:
     def test_unknown_endpoint_returns_404(self, client):
         r = client.send("POST", "/v1/nonexistent", {"test": True}, timeout=5)
@@ -562,6 +709,78 @@ class TestConsistency:
                 s_content += delta.get("content", "")
 
         assert ns_content.strip() == s_content.strip()
+
+    @pytest.mark.slow
+    def test_streaming_vs_non_streaming_metadata_parity(self, client):
+        """finish_details and reasoning_tokens match between non-streaming and streaming."""
+        # Chat Completions
+        chat_body = {
+            "model": MODEL_NAME,
+            "messages": [{"role": "user", "content": "What is 14 + 29?"}],
+            "max_tokens": 64,
+            "temperature": 0,
+            "reasoning_effort": "high",
+        }
+        r_ns = post_json(client, "/v1/chat/completions", {**chat_body, "stream": False})
+        assert r_ns.status_code == 200
+        ns_json = r_ns.json()
+        r_s = post_stream(client, "/v1/chat/completions", {**chat_body, "stream": True})
+        assert r_s.status_code == 200
+        chat_events = [e for _, e in parse_sse_events(r_s) if isinstance(e, dict)]
+        finish_chunk = next(
+            e["choices"][0]
+            for e in chat_events
+            if e.get("choices") and e["choices"][0].get("finish_reason")
+        )
+        usage_chunk = next(e["usage"] for e in reversed(chat_events) if "usage" in e)
+        assert finish_chunk["finish_details"] == ns_json["choices"][0]["finish_details"]
+        assert (
+            usage_chunk["completion_tokens_details"]["reasoning_tokens"]
+            == ns_json["usage"]["completion_tokens_details"]["reasoning_tokens"]
+        )
+
+        # Responses API
+        resp_body = {
+            "model": MODEL_NAME,
+            "input": [{"type": "message", "role": "user", "content": "What is 14 + 29?"}],
+            "max_output_tokens": 64,
+            "temperature": 0,
+            "reasoning": {"effort": "high"},
+        }
+        rr_ns = post_json(client, "/v1/responses", {**resp_body, "stream": False})
+        assert rr_ns.status_code == 200
+        rr_ns_json = rr_ns.json()
+        rr_s = post_stream(client, "/v1/responses", {**resp_body, "stream": True})
+        assert rr_s.status_code == 200
+        resp_events = parse_sse_events(rr_s)
+        terminal = next(
+            d["response"]
+            for et, d in resp_events
+            if et in ("response.completed", "response.incomplete") and isinstance(d, dict)
+        )
+        assert (
+            terminal["usage"]["output_tokens_details"]["reasoning_tokens"]
+            == rr_ns_json["usage"]["output_tokens_details"]["reasoning_tokens"]
+        )
+
+        # Anthropic Messages
+        anth_body = {
+            "model": MODEL_NAME,
+            "messages": [{"role": "user", "content": "What is 14 + 29?"}],
+            "max_tokens": 64,
+            "temperature": 0,
+            "thinking": {"type": "enabled", "budget_tokens": 32},
+        }
+        ra_ns = post_json(client, "/v1/messages", {**anth_body, "stream": False})
+        assert ra_ns.status_code == 200
+        ra_ns_json = ra_ns.json()
+        ra_s = post_stream(client, "/v1/messages", {**anth_body, "stream": True})
+        assert ra_s.status_code == 200
+        anth_events = parse_sse_events(ra_s)
+        msg_delta = next(
+            d for et, d in anth_events if et == "message_delta" and isinstance(d, dict)
+        )
+        assert msg_delta["finish_details"] == ra_ns_json["finish_details"]
 
 
 # ═══════════════════════════════════════════════════════════════════════

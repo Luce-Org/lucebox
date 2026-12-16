@@ -756,7 +756,7 @@ bool run_cont_mmvq(ggml_backend_t backend, int ne0, int ne1, int tokens, uint32_
     ggml_context * ctx = ggml_init(params);
     const int n_out = 96;
     ggml_tensor * x = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, ne0, tokens, ne1);   // [ne0, T, groups]
-    ggml_tensor * wq = ggml_new_tensor_2d(ctx, GGML_TYPE_Q8_0, ne0 * ne1, n_out);
+    ggml_tensor * wq = ggml_new_tensor_2d(ctx, GGML_TYPE_Q8_0, (int64_t) ne0 * ne1, n_out);
     for (ggml_tensor * t : {x, wq}) ggml_set_input(t);
     ggml_tensor * res[2];
     for (int k = 0; k < 2; ++k) {

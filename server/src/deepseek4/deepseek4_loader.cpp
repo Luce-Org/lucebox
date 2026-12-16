@@ -2804,86 +2804,13 @@ static MoeLayerDesc make_ds4_moe_layer_desc(const DeepSeek4Layer & L) {
     return desc;
 }
 
-}  // namespace
-
-bool build_deepseek4_moe_hybrid_storage_from_file(
-        const std::string & path,
-        ggml_backend_t backend,
-        const DeepSeek4Weights & w,
-        const MoeHybridPlacement & placement,
-        const MoeHybridConfig * cfg_override,
-        MoeHybridStorage & out,
-        std::string * err) {
-    ggml_context * expert_meta = nullptr;
-    gguf_init_params gip{};
-    gip.no_alloc = true;
-    gip.ctx = &expert_meta;
-    gguf_context * gctx = gguf_init_from_file(path.c_str(), gip);
-    if (!gctx) {
-        if (err) *err = "failed to re-open GGUF for expert loading";
-        return false;
-    }
-
-    DS4Mmap mmap;
-    std::string mmap_err;
-    if (!mmap.open_ro(path, mmap_err)) {
-        gguf_free(gctx);
-        if (expert_meta) ggml_free(expert_meta);
-        if (err) *err = mmap_err;
-        return false;
-    }
-
-    const size_t data_start = gguf_get_data_offset(gctx);
-    const auto * file_bytes = static_cast<const uint8_t *>(mmap.addr);
-    std::vector<LayerExpertFileData> layer_file_data((size_t)w.n_layer);
-    bool bad_bounds = false;
-    std::string bounds_err;
-
-    for (int il = 0; il < w.n_layer; ++il) {
-        char name[128];
-        auto find_tensor_data = [&](const char * suffix) -> ExpertTensorFileData {
-            std::snprintf(name, sizeof(name), "blk.%d.%s.weight", il, suffix);
-            int64_t tid = gguf_find_tensor(gctx, name);
-            if (tid < 0) return {};
-            const size_t tensor_off = gguf_get_tensor_offset(gctx, tid);
-            const size_t sz = gguf_get_tensor_size(gctx, tid);
-            if (!gguf_tensor_in_file(data_start, tensor_off, sz, mmap.len)) {
-                bad_bounds = true;
-                bounds_err = gguf_bounds_error("deepseek4 expert GGUF", name,
-                                               ggml_type_name(gguf_get_tensor_type(gctx, tid)),
-                                               data_start, tensor_off, sz, mmap.len);
-                return {};
-            }
-            const size_t off = data_start + tensor_off;
-            return { file_bytes + off, sz };
-        };
-
-        layer_file_data[(size_t)il].gate_exps = find_tensor_data("ffn_gate_exps");
-        layer_file_data[(size_t)il].up_exps = find_tensor_data("ffn_up_exps");
-        layer_file_data[(size_t)il].down_exps = find_tensor_data("ffn_down_exps");
-        if (bad_bounds) {
-            mmap.close_map();
-            gguf_free(gctx);
-            if (expert_meta) ggml_free(expert_meta);
-            if (err) *err = bounds_err;
-            return false;
-        }
-    }
-
-    std::vector<MoeLayerDesc> layer_descs((size_t)w.n_layer);
-    for (int il = 0; il < w.n_layer; ++il) {
-        layer_descs[(size_t)il] = make_ds4_moe_layer_desc(w.layers[(size_t)il]);
-    }
-
-    const MoeHybridConfig cfg = cfg_override ? *cfg_override : make_ds4_moe_hybrid_config(w);
-    const bool ok = build_moe_hybrid_storage_from_file(
-        cfg, backend, placement, layer_descs, layer_file_data, out, err);
-
-    mmap.close_map();
-    gguf_free(gctx);
-    if (expert_meta) ggml_free(expert_meta);
-    return ok;
+static std::vector<MoeLayerDesc> make_ds4_moe_layer_descs(const DeepSeek4Weights & w) {
+    std::vector<MoeLayerDesc> descs((size_t) w.n_layer);
+    for (int il = 0; il < w.n_layer; ++il) descs[(size_t) il] = make_ds4_moe_layer_desc(w.layers[(size_t) il]);
+    return descs;
 }
+
+}  // namespace
 
 bool build_deepseek4_moe_hybrid_storage_from_file_with_mmap(
         const std::string & path,
@@ -2953,10 +2880,7 @@ bool build_deepseek4_moe_hybrid_storage_from_file_with_mmap(
         }
     }
 
-    std::vector<MoeLayerDesc> layer_descs((size_t)w.n_layer);
-    for (int il = 0; il < w.n_layer; ++il) {
-        layer_descs[(size_t)il] = make_ds4_moe_layer_desc(w.layers[(size_t)il]);
-    }
+    const std::vector<MoeLayerDesc> layer_descs = make_ds4_moe_layer_descs(w);
 
     const MoeHybridConfig cfg = cfg_override ? *cfg_override : make_ds4_moe_hybrid_config(w);
     TensorFileReader reader;
@@ -2983,15 +2907,17 @@ bool build_deepseek4_moe_hybrid_storage_from_file_with_mmap(
     return ok;
 }
 
-bool build_deepseek4_moe_hybrid_storage_from_file(
+bool rematerialize_deepseek4_moe_hybrid_hot_experts(
         const std::string & path,
         ggml_backend_t backend,
         const DeepSeek4Weights & w,
-        const MoeHybridPlacement & placement,
-        MoeHybridStorage & out,
+        MoeHybridStorage & storage,
         std::string * err) {
-    return build_deepseek4_moe_hybrid_storage_from_file(
-        path, backend, w, placement, nullptr, out, err);
+    const std::vector<MoeLayerDesc> layer_descs = make_ds4_moe_layer_descs(w);
+    TensorFileReader reader;
+    const bool read_file = reader.open(path);
+    return rematerialize_moe_hybrid_hot_experts(backend, layer_descs, storage, err,
+                                                read_file ? &reader : nullptr);
 }
 
 void free_deepseek4_weights(DeepSeek4Weights & w) {

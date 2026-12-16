@@ -29,7 +29,7 @@
 #include "sampler.h"
 #include "output_constraint.h"
 #include "image_prompt.h"
-#include "concurrency/seq_engine.h"
+#include "common/batching/batch_engine.h"
 #include "owned_snapshot.h"
 #include "placement/draft_residency.h"
 
@@ -166,6 +166,8 @@ struct ModelBackend {
     // Print the "[<arch>-daemon] ready ..." banner on stdout.
     virtual void print_ready_banner() const = 0;
     virtual int prefill_chunk_size() const { return 0; }
+    // File backing the external/shard PLE table when distinct from model_path (qwen4exp).
+    virtual std::string effective_ple_path() const { return {}; }
     // The context one sequence can hold, from a backend that can fit it to
     // its devices (DevicePlacement::fit_ctx); 0 from one that cannot.
     virtual int context_limit() const { return 0; }
@@ -243,7 +245,7 @@ struct ModelBackend {
     // ── Concurrent serving ───────────────────────────────────────────
     // Backends that can hold several live sequences at once and execute a
     // batched decode over paged KV expose them as decode slots through a
-    // SeqEngine (common/concurrency/seq_engine.h). Any additional
+    // BatchEngine (common/batching/batch_engine.h). Any additional
     // per-sequence model state is an implementation detail of that engine.
     // nullptr — the
     // default — means this backend serves one request at a time and the
@@ -251,7 +253,17 @@ struct ModelBackend {
     //
     // The engine is owned by the backend; the returned pointer is borrowed
     // and stays valid until shutdown().
-    virtual SeqEngine * seq_engine() { return nullptr; }
+    virtual BatchEngine * batch_engine() { return nullptr; }
+
+    struct KvFlashStatus {
+        bool active = false;
+        int  per_slot_tokens = 0;
+        int  pool_tokens = 0;
+        int  mode = 0;
+        int  think_rewind = 0;
+        int  scorer_gpu = -1;
+    };
+    virtual KvFlashStatus kvflash_status() const { return {}; }
 
     // ── Snapshots ────────────────────────────────────────────────────
     // Snapshots are right-sized to cur_pos and live in system RAM on

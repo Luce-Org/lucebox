@@ -449,7 +449,7 @@ void test_feature_gate_paged_attention_allows_fixed_local_chains() {
     CHECK(!gate_result(draft, "qwen35", PlacementBackend::Cuda).empty());
 
     BackendArgs concurrent_chain = draft;
-    concurrent_chain.max_concurrency = 16;
+    concurrent_chain.max_concurrency = LUCE_MAX_CONCURRENCY;
     CHECK(gate_result(
         concurrent_chain, "qwen35", PlacementBackend::Cuda).empty());
     CHECK(gate_result(
@@ -539,16 +539,17 @@ void test_feature_gate_parallel_and_kv_pool_rules() {
         BackendArgs qwen = dense;
         for (int ctx : {8192, 32768}) {
             qwen.device.max_ctx = ctx;
-            for (int slots : {1, 2, 3, 4}) {
+            for (int slots = 1; slots <= LUCE_MAX_CONCURRENCY; ++slots) {
                 qwen.max_concurrency = slots;
                 CHECK(gate_result(qwen, "qwen4exp", backend).empty());
             }
         }
-        qwen.max_concurrency = 5;
-        CHECK(gate_result(qwen, "qwen4exp", backend).find("at most 4") != std::string::npos);
+        qwen.max_concurrency = LUCE_MAX_CONCURRENCY + 1;
+        CHECK(gate_result(qwen, "qwen4exp", backend)
+                  .find("at most " + std::to_string(LUCE_MAX_CONCURRENCY)) != std::string::npos);
         qwen.max_concurrency = 0;
         CHECK(!gate_result(qwen, "qwen4exp", backend).empty());
-        qwen.max_concurrency = 4;
+        qwen.max_concurrency = LUCE_MAX_CONCURRENCY;
         qwen.device.max_ctx = 0;
         CHECK(!gate_result(qwen, "qwen4exp", backend).empty());
         qwen.device.max_ctx = 32768;
@@ -576,11 +577,12 @@ void test_feature_gate_parallel_and_kv_pool_rules() {
     parallel.max_concurrency = 3;
     CHECK(gate_result(parallel, "qwen35", PlacementBackend::Cuda).empty());
 
-    // 64 slots is the top of the supported range.
-    parallel.max_concurrency = 64;
+    // LUCE_MAX_CONCURRENCY (10) slots is the unified ceiling across models.
+    parallel.max_concurrency = LUCE_MAX_CONCURRENCY;
     CHECK(gate_result(parallel, "qwen35", PlacementBackend::Cuda).empty());
-    parallel.max_concurrency = 65;
-    CHECK(!gate_result(parallel, "qwen35", PlacementBackend::Cuda).empty());
+    parallel.max_concurrency = LUCE_MAX_CONCURRENCY + 1;
+    CHECK(gate_result(parallel, "qwen35", PlacementBackend::Cuda)
+              .find("at most " + std::to_string(LUCE_MAX_CONCURRENCY)) != std::string::npos);
 
     // PFlash runs beside paged decode only in concurrent dense Qwen3.5
     // serving; single-request paged serving still rejects it.
@@ -650,7 +652,7 @@ void test_feature_gate_parallel_and_kv_pool_rules() {
     CHECK(gate_result(pool, "qwen35", PlacementBackend::Cuda).empty());
 
     BackendArgs chain_pool = paged;
-    chain_pool.max_concurrency = 16;
+    chain_pool.max_concurrency = LUCE_MAX_CONCURRENCY;
     chain_pool.draft_path = "/nonexistent/draft.gguf";
     const long long chain_scratch =
         (long long)chain_pool.max_concurrency * paged_token_capacity(16);
@@ -934,6 +936,49 @@ void test_inkling2_hip_only_and_verify_width() {
     }
 }
 
+// The auto-sized paged KV pool: what free memory holds, capped by the
+// logical contexts, in whole blocks.
+void test_paged_kv_auto_pool_sizing() {
+    PagedKvAutoBudget budget;
+    budget.free_bytes = 10'000;
+    budget.fixed_cache_bytes = 1'000;
+    budget.reserve_bytes = 1'000;
+    budget.bytes_per_token = 10;
+    // Memory could hold 800 tokens, but four 128-token logical contexts cap
+    // the useful physical pool at 512.
+    CHECK(paged_kv_auto_pool_tokens(128, 4, budget) == 512);
+
+    budget.free_bytes = 5'000;
+    // 300 raw tokens round down to 288 (18 whole blocks).
+    CHECK(paged_kv_auto_pool_tokens(128, 4, budget) == 288);
+    budget.free_bytes = 1'999;
+    CHECK(paged_kv_auto_pool_tokens(128, 4, budget) == 0);
+    budget.free_bytes = 5'000;
+    budget.bytes_per_token = 0;
+    CHECK(paged_kv_auto_pool_tokens(128, 4, budget) == 0);
+
+    // A representative 24 GiB-card post-weight budget can keep one 32K
+    // context plus oversubscription headroom without allocating 16 x 32K.
+    budget.free_bytes = 10LL * 1024 * 1024 * 1024;
+    budget.fixed_cache_bytes = 4LL * 1024 * 1024 * 1024;
+    budget.reserve_bytes = 1536LL * 1024 * 1024;
+    budget.bytes_per_token = 64 * 1024;
+    const int64_t headline =
+        paged_kv_auto_pool_tokens(32768, 16, budget);
+    CHECK(headline == 73728);
+    CHECK(headline >= 32768);
+    CHECK(headline < 16LL * 32768);
+}
+
+void test_feature_gate_ple_requires_qwen4exp() {
+    BackendArgs args;
+    args.model_path = "/nonexistent/model.gguf";
+    args.ple_path = "/nonexistent/engram-Q8_0.gguf_file";
+    CHECK(gate_result(args, "qwen4exp", PlacementBackend::Hip).empty());
+    CHECK(!gate_result(args, "qwen35", PlacementBackend::Hip).empty());
+    CHECK(!gate_result(args, "deepseek41", PlacementBackend::Hip).empty());
+}
+
 };
 }  // namespace
 
@@ -968,4 +1013,6 @@ TEST_CASE(FeatureGateFixture, feature_gate_suite) {
     test_feature_gate_kvflash_requires_reading_arch();
     test_feature_gate_glm5_rejects_remote_target_shard();
     test_inkling2_hip_only_and_verify_width();
+    test_paged_kv_auto_pool_sizing();
+    test_feature_gate_ple_requires_qwen4exp();
 }

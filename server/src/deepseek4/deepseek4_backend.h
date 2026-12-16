@@ -22,7 +22,7 @@
 #include "deepseek4_image_prompt.h"
 #include "deepseek4_image_assembly.h"
 #include "deepseek4_image_admission.h"
-#include "deepseek4_seq_engine.h"
+#include "deepseek4_batch_engine.h"
 
 #include "ggml.h"
 #include "ggml-backend.h"
@@ -75,6 +75,13 @@ bool deepseek4_mix_mmq_prefill_default(
     const char * gcn_arch);
 ggml_mixed_mmq_policy deepseek4_mix_mmq_prefill_policy(
     PrefillAttentionMode mode, const char * gcn_arch, const char * explicit_value);
+
+inline int deepseek4_max_paged_sequences(bool streamed_experts) {
+    return streamed_experts
+        ? std::min(DEEPSEEK4_MAX_PAGED_SEQUENCES,
+                   MoeStreamedMailbox::kMaxTokens)
+        : DEEPSEEK4_MAX_PAGED_SEQUENCES;
+}
 
 class DeepSeek4Backend : public ModelBackend, public IClusterParticipant {
 public:
@@ -143,7 +150,7 @@ public:
     void free_drafter() override;
 
     void shutdown() override;
-    SeqEngine * seq_engine() override { return seq_engine_.get(); }
+    BatchEngine * batch_engine() override { return batch_engine_.get(); }
 
     const MoeHybridRoutingStats * get_routing_stats() const override {
         return routing_stats_.get();
@@ -184,7 +191,7 @@ private:
     DeepSeek4Weights       w_;
     DeepSeek4Cache         cache_;
     DeepSeek4PagedCache    paged_cache_;
-    std::unique_ptr<DeepSeek4SeqEngine> seq_engine_;
+    std::unique_ptr<DeepSeek4BatchEngine> batch_engine_;
     bool                   parked_       = false;
     bool                   image_capable_ = false;
     bool                   cache_has_images_ = false;
@@ -285,8 +292,21 @@ private:
 
     bool load_spec_drafter();
     void release_spec_drafter(bool mark_parked);
-    void release_target_state(bool keep_snapshots);
-    bool released_ = false;   // residency: every GPU released for another model
+    void release_target_state(bool keep_snapshots, bool keep_expert_tier = false);
+    // Residency: released for another model, every GPU or, with the expert
+    // tier kept, every GPU but the expert device.
+    bool released_ = false;
+    // The expert device: the cold expert stacks' own GPU backend, -1 without.
+    int expert_gpu_ = -1;
+    // The expert device runs in this build's runtime (its device index is ours).
+    bool expert_gpu_same_runtime_ = false;
+    // A release of the target device can keep the expert tier (the cold
+    // stacks with their locked host spill and the streamed expert cache) on
+    // the expert device; expert_tier_kept() while it holds only that tier.
+    bool expert_tier_keepable() const;
+    bool expert_tier_kept() const { return parked_ && moe_hybrid_ != nullptr; }
+    size_t expert_tier_bytes() const;
+    bool reload_target_beside_expert_tier();
     // Residency: the devices besides the target that the model has used (expert, drafter, vision). Kept when
     // their backends are freed, so a released model still reports them.
     std::vector<int> used_gpus_;
@@ -455,8 +475,10 @@ private:
     bool load_model();
     bool init_hybrid_model();
     bool init_streamed_expert_tier();
-    bool check_device_headroom() const;
-    bool log_device_memory(const char * when) const;
+    // `expert_tier_serving`: the expert device kept its tier through a release
+    // and is checked as a serving device, not a loading one.
+    bool check_device_headroom(bool expert_tier_serving = false) const;
+    bool log_device_memory(const char * when, bool expert_tier_serving = false) const;
     bool size_hybrid_prefill_chunk();
     bool requires_monolithic_model() const;
     bool validate_prefill_mode() const;
@@ -486,7 +508,7 @@ private:
     MoeExpertComputeRuntime            expert_runtime_;
     std::shared_ptr<MoeHybridRoutingStats> routing_stats_;
     std::string                       routing_stats_out_path_;
-    friend class DeepSeek4SeqEngine;
+    friend class DeepSeek4BatchEngine;
 };
 
 }  // namespace luce::common

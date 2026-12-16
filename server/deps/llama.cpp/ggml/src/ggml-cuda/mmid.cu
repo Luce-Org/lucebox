@@ -130,7 +130,7 @@ static __global__ void mm_ids_helper(
 }
 
 template <int n_expert_used_template>
-__launch_bounds__(256, 1)
+__launch_bounds__(512, 1)
 static __global__ void mm_ids_helper_fast(
         const int32_t * __restrict__ ids,
         int32_t * __restrict__ ids_src1,
@@ -141,30 +141,33 @@ static __global__ void mm_ids_helper_fast(
         const int n_expert_used_var,
         const int nchannels_y,
         const int si1,
-        const int sis1) {
+        const int sis1,
+        const int ids_dst_pad) {
 
     const int n_expert_used = n_expert_used_template == 0 ? n_expert_used_var : n_expert_used_template;
     constexpr int warp_size = ggml_cuda_get_physical_warp_size();
+    constexpr int nthreads  = 512;
+    constexpr int nwarps    = nthreads / warp_size;
 
     __shared__ int smem_hist[1024];
     __shared__ int smem_curr[1024];
+    __shared__ int smem_warp[32];
 
-    const int tid = threadIdx.x;
+    const int tid     = threadIdx.x;
     const int warp_id = tid / warp_size;
     const int lane_id = tid % warp_size;
-    const int nwarps = 256 / warp_size;
 
     // 1. Initialize LDS (supports up to 1024 experts: DS4.1 357/384, Qwen3.8 512)
-    for (int e = tid; e < n_experts; e += 256) {
+    for (int e = tid; e < n_experts; e += nthreads) {
         smem_hist[e] = 0;
     }
     __syncthreads();
 
     // 2. Cooperative parallel histogram
     const int64_t total_items = (int64_t) n_tokens * n_expert_used;
-    for (int64_t idx = tid; idx < total_items; idx += 256) {
-        const int it = idx / n_expert_used;
-        const int iex = idx % n_expert_used;
+    for (int64_t idx = tid; idx < total_items; idx += nthreads) {
+        const int it     = idx / n_expert_used;
+        const int iex    = idx % n_expert_used;
         const int exp_id = ids[it * si1 + iex];
         if (exp_id >= 0 && exp_id < n_experts) {
             atomicAdd(&smem_hist[exp_id], 1);
@@ -172,49 +175,90 @@ static __global__ void mm_ids_helper_fast(
     }
     __syncthreads();
 
-    // 3. Exclusive prefix sum over at most 1024 experts. A short serial scan
-    // avoids partial-warp shuffle masks and is negligible next to route
-    // histogram/scatter and the following matrix multiplies.
-    if (tid == 0) {
-        int offset = 0;
-        for (int expert = 0; expert < n_experts; ++expert) {
-            smem_curr[expert] = offset;
-            expert_bounds[expert] = offset;
-            offset += smem_hist[expert];
+    // 3. Parallel warp-scan exclusive prefix sum over up to 1024 experts.
+    int base_offset = 0;
+    for (int e0 = 0; e0 < n_experts; e0 += nthreads) {
+        const int e   = e0 + tid;
+        const int val = (e < n_experts) ? smem_hist[e] : 0;
+        int inc = val;
+#pragma unroll
+        for (int off = 1; off < warp_size; off <<= 1) {
+            const int n = __shfl_up_sync(0xFFFFFFFF, inc, off, warp_size);
+            if (lane_id >= off) {
+                inc += n;
+            }
         }
-        expert_bounds[n_experts] = offset;
-    }
-    __syncthreads();
-
-    // 4. Deterministic token scatter in token order
-    for (int it0 = 0; it0 < n_tokens; it0 += nwarps) {
-        const int it = it0 + warp_id;
-        if (it < n_tokens) {
-            for (int iex = lane_id; iex < n_expert_used; iex += warp_size) {
-                const int exp_id = ids[it * si1 + iex];
-                if (exp_id >= 0 && exp_id < n_experts) {
-                    const int pos = atomicAdd(&smem_curr[exp_id], 1);
-                    ids_src1[pos] = it * sis1 + (iex % nchannels_y);
-                    ids_dst[pos]  = it * n_expert_used + iex;
+        if (lane_id == warp_size - 1) {
+            smem_warp[warp_id] = inc;
+        }
+        __syncthreads();
+        if (warp_id == 0) {
+            int wsum = (lane_id < nwarps) ? smem_warp[lane_id] : 0;
+#pragma unroll
+            for (int off = 1; off < warp_size; off <<= 1) {
+                const int n = __shfl_up_sync(0xFFFFFFFF, wsum, off, warp_size);
+                if (lane_id >= off) {
+                    wsum += n;
                 }
+            }
+            if (lane_id < nwarps) {
+                smem_warp[lane_id] = wsum;
             }
         }
         __syncthreads();
+        const int warp_prefix = (warp_id > 0) ? smem_warp[warp_id - 1] : 0;
+        const int excl = base_offset + warp_prefix + (inc - val);
+        if (e < n_experts) {
+            smem_curr[e]     = excl;
+            expert_bounds[e] = excl;
+        }
+        base_offset += smem_warp[nwarps - 1];
+        if (e0 + nthreads < n_experts) {
+            __syncthreads();
+        }
+    }
+    if (tid == 0) {
+        expert_bounds[n_experts] = base_offset;
+    }
+    __syncthreads();
+
+    // 4. Full-warp cooperative scatter (zero intra-loop barriers)
+    for (int64_t idx = tid; idx < total_items; idx += nthreads) {
+        const int it     = idx / n_expert_used;
+        const int iex    = idx % n_expert_used;
+        const int exp_id = ids[it * si1 + iex];
+        if (exp_id >= 0 && exp_id < n_experts) {
+            const int pos = atomicAdd(&smem_curr[exp_id], 1);
+            ids_src1[pos] = it * sis1 + (iex % nchannels_y);
+            ids_dst[pos]  = it * n_expert_used + iex;
+        }
+    }
+
+    if (ids_dst_pad >= 0) {
+        const int64_t valid = (int64_t) base_offset;
+        for (int64_t pos = valid + tid; pos < total_items; pos += nthreads) {
+            ids_src1[pos] = 0;
+        }
+        const int64_t total_dst = total_items + ids_dst_pad;
+        for (int64_t pos = valid + tid; pos < total_dst; pos += nthreads) {
+            ids_dst[pos] = 0;
+        }
     }
 }
 
 template <int n_expert_used_template>
 static void launch_mm_ids_helper(
         const int32_t * __restrict__ ids, int32_t * __restrict__ ids_src1, int32_t * __restrict__ ids_dst, int32_t * __restrict__ expert_bounds,
-        const int n_experts, const int n_tokens, const int n_expert_used_var, const int nchannels_y, const int si1, const int sis1, cudaStream_t stream) {
+        const int n_experts, const int n_tokens, const int n_expert_used_var, const int nchannels_y, const int si1, const int sis1, cudaStream_t stream,
+        const int ids_dst_pad) {
     GGML_ASSERT(n_tokens          < (1 << 22) && "too few bits in mm_ids_helper_store");
     GGML_ASSERT(n_expert_used_var < (1 << 10) && "too few bits in mm_ids_helper_store");
     GGML_ASSERT((int64_t) n_tokens * n_expert_used_var <= 0x7FFFFFFFLL &&
                 "MUL_MAT_ID route count exceeds compact int32 indexing");
 
     if (n_experts <= 1024) {
-        mm_ids_helper_fast<n_expert_used_template><<<1, 256, 0, stream>>>
-            (ids, ids_src1, ids_dst, expert_bounds, n_experts, n_tokens, n_expert_used_var, nchannels_y, si1, sis1);
+        mm_ids_helper_fast<n_expert_used_template><<<1, 512, 0, stream>>>
+            (ids, ids_src1, ids_dst, expert_bounds, n_experts, n_tokens, n_expert_used_var, nchannels_y, si1, sis1, ids_dst_pad);
         return;
     }
 
@@ -233,33 +277,42 @@ static void launch_mm_ids_helper(
 
 void ggml_cuda_launch_mm_ids_helper(
         const int32_t * __restrict__ ids, int32_t * __restrict__ ids_src1, int32_t * __restrict__ ids_dst, int32_t * __restrict__ expert_bounds,
-        const int n_experts, const int n_tokens, const int n_expert_used, const int nchannels_y, const int si1, const int sis1, cudaStream_t stream) {
+        const int n_experts, const int n_tokens, const int n_expert_used, const int nchannels_y, const int si1, const int sis1, cudaStream_t stream,
+        const int ids_dst_pad) {
     switch (n_expert_used) {
         case  2:
-            launch_mm_ids_helper< 2>(ids, ids_src1, ids_dst, expert_bounds, n_experts, n_tokens, n_expert_used, nchannels_y, si1, sis1, stream);
+            launch_mm_ids_helper< 2>(ids, ids_src1, ids_dst, expert_bounds, n_experts, n_tokens, n_expert_used, nchannels_y, si1, sis1, stream, ids_dst_pad);
             break;
         case  4:
-            launch_mm_ids_helper< 4>(ids, ids_src1, ids_dst, expert_bounds, n_experts, n_tokens, n_expert_used, nchannels_y, si1, sis1, stream);
+            launch_mm_ids_helper< 4>(ids, ids_src1, ids_dst, expert_bounds, n_experts, n_tokens, n_expert_used, nchannels_y, si1, sis1, stream, ids_dst_pad);
             break;
         case  6:
-            launch_mm_ids_helper< 6>(ids, ids_src1, ids_dst, expert_bounds, n_experts, n_tokens, n_expert_used, nchannels_y, si1, sis1, stream);
+            launch_mm_ids_helper< 6>(ids, ids_src1, ids_dst, expert_bounds, n_experts, n_tokens, n_expert_used, nchannels_y, si1, sis1, stream, ids_dst_pad);
             break;
         case  8:
-            launch_mm_ids_helper< 8>(ids, ids_src1, ids_dst, expert_bounds, n_experts, n_tokens, n_expert_used, nchannels_y, si1, sis1, stream);
+            launch_mm_ids_helper< 8>(ids, ids_src1, ids_dst, expert_bounds, n_experts, n_tokens, n_expert_used, nchannels_y, si1, sis1, stream, ids_dst_pad);
             break;
         case 10:
-            launch_mm_ids_helper<10>(ids, ids_src1, ids_dst, expert_bounds, n_experts, n_tokens, n_expert_used, nchannels_y, si1, sis1, stream);
+            launch_mm_ids_helper<10>(ids, ids_src1, ids_dst, expert_bounds, n_experts, n_tokens, n_expert_used, nchannels_y, si1, sis1, stream, ids_dst_pad);
             break;
         case 16:
-            launch_mm_ids_helper<16>(ids, ids_src1, ids_dst, expert_bounds, n_experts, n_tokens, n_expert_used, nchannels_y, si1, sis1, stream);
+            launch_mm_ids_helper<16>(ids, ids_src1, ids_dst, expert_bounds, n_experts, n_tokens, n_expert_used, nchannels_y, si1, sis1, stream, ids_dst_pad);
             break;
         case 32:
-            launch_mm_ids_helper<32>(ids, ids_src1, ids_dst, expert_bounds, n_experts, n_tokens, n_expert_used, nchannels_y, si1, sis1, stream);
+            launch_mm_ids_helper<32>(ids, ids_src1, ids_dst, expert_bounds, n_experts, n_tokens, n_expert_used, nchannels_y, si1, sis1, stream, ids_dst_pad);
             break;
         default:
-            launch_mm_ids_helper< 0>(ids, ids_src1, ids_dst, expert_bounds, n_experts, n_tokens, n_expert_used, nchannels_y, si1, sis1, stream);
+            launch_mm_ids_helper< 0>(ids, ids_src1, ids_dst, expert_bounds, n_experts, n_tokens, n_expert_used, nchannels_y, si1, sis1, stream, ids_dst_pad);
             break;
     }
+}
+
+void ggml_cuda_launch_mm_ids_helper(
+        const int32_t * __restrict__ ids, int32_t * __restrict__ ids_src1, int32_t * __restrict__ ids_dst, int32_t * __restrict__ expert_bounds,
+        const int n_experts, const int n_tokens, const int n_expert_used, const int nchannels_y, const int si1, const int sis1, cudaStream_t stream) {
+    ggml_cuda_launch_mm_ids_helper(
+        ids, ids_src1, ids_dst, expert_bounds,
+        n_experts, n_tokens, n_expert_used, nchannels_y, si1, sis1, stream, -1);
 }
 
 static constexpr int MM_IDS_ROUTE_TILE = 1024;

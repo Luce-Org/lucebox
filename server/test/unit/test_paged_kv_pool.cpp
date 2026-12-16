@@ -1,7 +1,7 @@
 // Unit tests for PagedKvPool (paged_kv_pool.h). No ggml, no GPU.
 
 #include "CppUnitTestFramework.hpp"
-#include "common/concurrency/paged_kv_pool.h"
+#include "common/batching/paged_kv_pool.h"
 #include "../../src/common/paged_attention_config.h"
 
 #include <initializer_list>
@@ -448,34 +448,338 @@ TEST_CASE(PagedKvPoolFixture, invalid_arguments) {
     }));
 }
 
-TEST_CASE(PagedKvPoolFixture, auto_pool_sizing) {
-    PagedKvAutoBudget budget;
-    budget.free_bytes = 10'000;
-    budget.fixed_cache_bytes = 1'000;
-    budget.reserve_bytes = 1'000;
-    budget.bytes_per_token = 10;
-    // Memory could hold 800 tokens, but four 128-token logical contexts cap
-    // the useful physical pool at 512.
-    CHECK(paged_kv_auto_pool_tokens(128, 4, budget) == 512);
+TEST_CASE(PagedKvPoolFixture, shared_prefix_refcounting) {
+    // 10 physical blocks, 4 sequences, 16 tokens per block. A 3-block
+    // (48-token) prefix shared by 4 requests, plus 1 private suffix block
+    // each, fits in 3 + 4 = 7 blocks.
+    PagedKvPool pool(/*physical_block_count=*/10, /*max_sequences=*/4, /*block_size=*/16);
 
-    budget.free_bytes = 5'000;
-    // 300 raw tokens round down to 288 (18 whole blocks).
-    CHECK(paged_kv_auto_pool_tokens(128, 4, budget) == 288);
-    budget.free_bytes = 1'999;
-    CHECK(paged_kv_auto_pool_tokens(128, 4, budget) == 0);
-    budget.free_bytes = 5'000;
-    budget.bytes_per_token = 0;
-    CHECK(paged_kv_auto_pool_tokens(128, 4, budget) == 0);
+    const auto s0 = acquire(pool, 1);
+    CHECK(pool.append(s0, 48).status == PagedKvStatus::Ok);
+    CHECK(pool.free_block_count() == 7);
+    CHECK(pool.pinned_only_block_count() == 0);
 
-    // A representative 24 GiB-card post-weight budget can keep one 32K
-    // context plus oversubscription headroom without allocating 16 x 32K.
-    budget.free_bytes = 10LL * 1024 * 1024 * 1024;
-    budget.fixed_cache_bytes = 4LL * 1024 * 1024 * 1024;
-    budget.reserve_bytes = 1536LL * 1024 * 1024;
-    budget.bytes_per_token = 64 * 1024;
-    const int64_t headline =
-        paged_kv_auto_pool_tokens(32768, 16, budget);
-    CHECK(headline == 73728);
-    CHECK(headline >= 32768);
-    CHECK(headline < 16LL * 32768);
+    std::vector<uint32_t> pinned;
+    CHECK(pool.pin_prefix_blocks(s0, 3, pinned) == PagedKvStatus::Ok);
+    CHECK(equals(pinned, {0, 1, 2}));
+    CHECK(pool.free_block_count() == 7);
+    CHECK(pool.pinned_only_block_count() == 0);  // s0 still active
+    for (uint32_t b : pinned) {
+        CHECK(pool.block_refcount(b) == 2);
+        CHECK(pool.is_block_shared(b));
+    }
+
+    // s0 appends suffix into private block 3 and retires: blocks 0,1,2 stay
+    // pinned on GPU (pinned_only_block_count == 3), block 3 frees immediately.
+    CHECK(pool.append(s0, 5).status == PagedKvStatus::Ok);
+    CHECK(sequence(pool, s0).block_table.back() == 3);
+    CHECK(pool.release(s0) == PagedKvStatus::Ok);
+    CHECK(pool.free_block_count() == 7);
+    CHECK(pool.pinned_only_block_count() == 3);
+    for (uint32_t b : pinned) {
+        CHECK(pool.block_refcount(b) == 1);
+        CHECK(!pool.is_block_shared(b));
+    }
+
+    // 4 concurrent requests share those 3 prefix blocks.
+    PagedKvSequenceHandle h[4];
+    for (int i = 0; i < 4; ++i) {
+        CHECK(pool.acquire_reserved(100 + i, /*token_capacity=*/16, h[i]) ==
+              PagedKvStatus::Ok);
+        CHECK(pool.seed_shared_prefix(h[i], pinned.data(), 3, 48) ==
+              PagedKvStatus::Ok);
+        CHECK(pool.append(h[i], 10).status == PagedKvStatus::Ok);
+        const auto snap = sequence(pool, h[i]);
+        CHECK(snap.kv_seq_len == 58);
+        CHECK(snap.block_table.size() == 4);
+        CHECK(snap.block_table[0] == 0);
+        CHECK(snap.block_table[1] == 1);
+        CHECK(snap.block_table[2] == 2);
+        CHECK(snap.block_table[3] == static_cast<uint32_t>(3 + i));
+    }
+    CHECK(pool.pinned_only_block_count() == 0);
+    CHECK(pool.free_block_count() == 3);  // 10 - (3 shared + 4 private)
+    for (uint32_t b : pinned) CHECK(pool.block_refcount(b) == 5);  // 4 seqs + 1 pin
+
+    // Unpinning while the sequences are live leaves the blocks to them.
+    CHECK(pool.unpin_prefix_blocks(pinned) == PagedKvStatus::Ok);
+    CHECK(pool.pinned_only_block_count() == 0);
+    CHECK(pool.free_block_count() == 3);
+    for (uint32_t b : pinned) CHECK(pool.block_refcount(b) == 4);
+
+    // Release 3 of the 4 sequences: private blocks return, shared blocks stay.
+    for (int i = 0; i < 3; ++i) {
+        CHECK(pool.release(h[i]) == PagedKvStatus::Ok);
+    }
+    CHECK(pool.free_block_count() == 6);
+    for (uint32_t b : pinned) CHECK(pool.block_refcount(b) == 1);
+
+    // Release final sequence: all 10 blocks are reclaimed cleanly.
+    CHECK(pool.release(h[3]) == PagedKvStatus::Ok);
+    CHECK(pool.free_block_count() == 10);
+    CHECK(pool.pinned_only_block_count() == 0);
+    for (uint32_t b = 0; b < 10; ++b) CHECK(pool.block_refcount(b) == 0);
+}
+
+TEST_CASE(PagedKvPoolFixture, shared_prefix_partial_tail_cow_isolation) {
+    PagedKvPool pool(/*physical_block_count=*/8, /*max_sequences=*/3, /*block_size=*/16);
+    const auto src = acquire(pool, 1);
+    CHECK(pool.append(src, 37).status == PagedKvStatus::Ok);  // 2 full blocks + 5 tail tokens
+
+    // Partial block 2 cannot be pinned; only the 2 full blocks can.
+    std::vector<uint32_t> pinned;
+    CHECK(pool.pin_prefix_blocks(src, 3, pinned) == PagedKvStatus::InvalidArgument);
+    CHECK(pool.pin_prefix_blocks(src, 2, pinned) == PagedKvStatus::Ok);
+    CHECK(equals(pinned, {0, 1}));
+
+    // Two new sequences restore the unaligned 37-token prefix: both share
+    // blocks {0, 1}, and each gets its own private block for logical block 2.
+    // `a` was admitted with that tail block reserved (as the engine admits a
+    // shared-prefix restore); `b` takes it from the free list.
+    PagedKvSequenceHandle a;
+    CHECK(pool.acquire_reserved(2, /*token_capacity=*/16, a) == PagedKvStatus::Ok);
+    CHECK(sequence(pool, a).reserved_block_count == 1);
+    const uint32_t free_before = pool.free_block_count();
+    const auto b = acquire(pool, 3);
+    CHECK(pool.seed_shared_prefix(a, pinned.data(), 2, 37) == PagedKvStatus::Ok);
+    CHECK(sequence(pool, a).reserved_block_count == 0);
+    CHECK(pool.free_block_count() == free_before);
+    CHECK(pool.seed_shared_prefix(b, pinned.data(), 2, 37) == PagedKvStatus::Ok);
+    CHECK(pool.free_block_count() == free_before - 1);
+
+    const auto sa = sequence(pool, a);
+    const auto sb = sequence(pool, b);
+    CHECK(sa.kv_seq_len == 37);
+    CHECK(sb.kv_seq_len == 37);
+    CHECK(sa.block_table[0] == 0 && sb.block_table[0] == 0);
+    CHECK(sa.block_table[1] == 1 && sb.block_table[1] == 1);
+    CHECK(sa.block_table[2] != sb.block_table[2]);
+    CHECK(sa.block_table[2] != sequence(pool, src).block_table[2]);
+    CHECK(pool.block_refcount(sa.block_table[2]) == 1);
+    CHECK(pool.block_refcount(sb.block_table[2]) == 1);
+
+    // Appending tokens to `a` and `b` writes only into their private tail blocks.
+    const auto app_a = pool.append(a, 5);
+    const auto app_b = pool.append(b, 5);
+    CHECK(app_a.status == PagedKvStatus::Ok);
+    CHECK(app_b.status == PagedKvStatus::Ok);
+    CHECK(app_a.write_slots[0].physical_block == sa.block_table[2]);
+    CHECK(app_b.write_slots[0].physical_block == sb.block_table[2]);
+
+    // Rollback of private suffix succeeds, but rolling back into shared block 1 fails.
+    CHECK(pool.rollback_append(a, 5) == PagedKvStatus::Ok);
+    CHECK(pool.rollback_append(a, 5) == PagedKvStatus::Ok);  // lands at exact boundary 32
+    CHECK(sequence(pool, a).kv_seq_len == 32);
+    CHECK(pool.rollback_append(a, 1) == PagedKvStatus::InvalidArgument);
+    CHECK(sequence(pool, a).kv_seq_len == 32);
+
+    CHECK(pool.release(src) == PagedKvStatus::Ok);
+    CHECK(pool.release(a) == PagedKvStatus::Ok);
+    CHECK(pool.release(b) == PagedKvStatus::Ok);
+    CHECK(pool.unpin_prefix_blocks(pinned) == PagedKvStatus::Ok);
+    CHECK(pool.free_block_count() == 8);
+}
+
+TEST_CASE(PagedKvPoolFixture, shared_prefix_overlapping_pins) {
+    PagedKvPool pool(/*physical_block_count=*/10, /*max_sequences=*/2, /*block_size=*/16);
+    const auto t1 = acquire(pool, 1);
+    CHECK(pool.append(t1, 64).status == PagedKvStatus::Ok);  // blocks 0..3
+
+    // Turn 1 pins blocks 0..1; turn 2 pins blocks 0..3, overlapping it.
+    std::vector<uint32_t> pin1, pin2;
+    CHECK(pool.pin_prefix_blocks(t1, 2, pin1) == PagedKvStatus::Ok);
+    CHECK(pool.pin_prefix_blocks(t1, 4, pin2) == PagedKvStatus::Ok);
+    // While live sequence t1 still references 0..3, neither pin has pinned-only blocks.
+    CHECK(pool.reclaimable_on_unpin(pin1) == 0);
+    CHECK(pool.reclaimable_on_unpin(pin2) == 0);
+    CHECK(pool.pinned_only_in(pin1) == 0);
+    CHECK(pool.pinned_only_in(pin2) == 0);
+    CHECK(pool.release(t1) == PagedKvStatus::Ok);
+    CHECK(pool.free_block_count() == 6);
+    CHECK(pool.pinned_only_block_count() == 4);
+    // Blocks 0..1 have pin_refcount==2 (covered by both pins); blocks 2..3 have pin_refcount==1.
+    CHECK(pool.reclaimable_on_unpin(pin1) == 0);
+    CHECK(pool.pinned_only_in(pin1) == 2);
+    CHECK(pool.reclaimable_on_unpin(pin2) == 2);
+    CHECK(pool.pinned_only_in(pin2) == 4);
+
+    // Dropping turn 1 leaves turn 2's blocks 0..3 intact, now all 4 reclaimable by pin2.
+    CHECK(pool.unpin_prefix_blocks(pin1) == PagedKvStatus::Ok);
+    CHECK(pool.free_block_count() == 6);
+    CHECK(pool.pinned_only_block_count() == 4);
+    CHECK(pool.reclaimable_on_unpin(pin2) == 4);
+
+    // Identical pins on the same blocks: both report reclaimable==0 until one is peeled,
+    // while pinned_only_in>0 identifies them as peelable without touching live-seq pins.
+    const auto t_dup = acquire(pool, 9);
+    CHECK(pool.append(t_dup, 32).status == PagedKvStatus::Ok);
+    std::vector<uint32_t> dup_a, dup_b;
+    CHECK(pool.pin_prefix_blocks(t_dup, 2, dup_a) == PagedKvStatus::Ok);
+    CHECK(pool.pin_prefix_blocks(t_dup, 2, dup_b) == PagedKvStatus::Ok);
+    CHECK(pool.release(t_dup) == PagedKvStatus::Ok);
+    CHECK(pool.reclaimable_on_unpin(dup_a) == 0);
+    CHECK(pool.reclaimable_on_unpin(dup_b) == 0);
+    CHECK(pool.pinned_only_in(dup_a) == 2);
+    CHECK(pool.pinned_only_in(dup_b) == 2);
+    CHECK(pool.unpin_prefix_blocks(dup_a) == PagedKvStatus::Ok);
+    CHECK(pool.reclaimable_on_unpin(dup_b) == 2);
+    // Duplicate block entries exceeding the pin refcount are rejected atomically.
+    const std::vector<uint32_t> dup_over_unpin = {dup_b.front(), dup_b.front()};
+    CHECK(pool.unpin_prefix_blocks(dup_over_unpin) == PagedKvStatus::InvalidArgument);
+    CHECK(pool.reclaimable_on_unpin(dup_b) == 2);
+    CHECK(pool.unpin_prefix_blocks(dup_b) == PagedKvStatus::Ok);
+
+    // Unpinned blocks (even if owned by an active sequence) cannot be seeded as shared.
+    const auto t2 = acquire(pool, 2);
+    CHECK(pool.append(t2, 16).status == PagedKvStatus::Ok);
+    const uint32_t unpinned_block = sequence(pool, t2).block_table.front();
+    const auto t3 = acquire(pool, 3);
+    CHECK(pool.seed_shared_prefix(t3, &unpinned_block, 1, 16) == PagedKvStatus::InvalidArgument);
+    CHECK(pool.release(t3) == PagedKvStatus::Ok);
+    CHECK(pool.release(t2) == PagedKvStatus::Ok);
+
+    CHECK(pool.unpin_prefix_blocks(pin2) == PagedKvStatus::Ok);
+    CHECK(pool.free_block_count() == 10);
+    CHECK(pool.pinned_only_block_count() == 0);
+}
+
+TEST_CASE(PagedKvPoolFixture, exclusive_block_count_tracks_shared_and_pinned_blocks) {
+    PagedKvPool pool(/*physical_block_count=*/10, /*max_sequences=*/3, /*block_size=*/16);
+    const auto a = acquire(pool, 1);
+    CHECK(pool.append(a, 48).status == PagedKvStatus::Ok);  // 3 blocks: 0, 1, 2
+    uint32_t excl = 99;
+    CHECK(pool.exclusive_block_count(a, excl) == PagedKvStatus::Ok);
+    CHECK(excl == 3);
+
+    // Pin blocks 0, 1: only block 2 remains exclusive to `a`.
+    std::vector<uint32_t> pinned;
+    CHECK(pool.pin_prefix_blocks(a, 2, pinned) == PagedKvStatus::Ok);
+    CHECK(pool.exclusive_block_count(a, excl) == PagedKvStatus::Ok);
+    CHECK(excl == 1);
+
+    // `b` shares blocks 0, 1 zero-copy with 0 private blocks -> 0 exclusive.
+    const auto b = acquire(pool, 2);
+    CHECK(pool.seed_shared_prefix(b, pinned.data(), 2, 32) == PagedKvStatus::Ok);
+    CHECK(pool.exclusive_block_count(b, excl) == PagedKvStatus::Ok);
+    CHECK(excl == 0);
+
+    // Unpinning while both `a` and `b` hold blocks 0, 1 still leaves them shared.
+    CHECK(pool.unpin_prefix_blocks(pinned) == PagedKvStatus::Ok);
+    CHECK(pool.exclusive_block_count(a, excl) == PagedKvStatus::Ok && excl == 1);
+    CHECK(pool.exclusive_block_count(b, excl) == PagedKvStatus::Ok && excl == 0);
+
+    // Once `a` releases, `b` becomes sole owner of blocks 0, 1 -> 2 exclusive.
+    CHECK(pool.release(a) == PagedKvStatus::Ok);
+    CHECK(pool.exclusive_block_count(b, excl) == PagedKvStatus::Ok && excl == 2);
+
+    // Private reserved blocks also count as exclusive.
+    CHECK(pool.reserve_capacity(b, 64) == PagedKvStatus::Ok);  // +2 reserved blocks
+    CHECK(pool.exclusive_block_count(b, excl) == PagedKvStatus::Ok && excl == 4);
+
+    CHECK(pool.release(b) == PagedKvStatus::Ok);
+    CHECK(pool.exclusive_block_count(b, excl) == PagedKvStatus::StaleHandle);
+    CHECK(pool.free_block_count() == 10);
+}
+
+TEST_CASE(PagedKvPoolFixture, append_rows_into_parity_and_capacity_reuse) {
+    // Parity across block boundaries against append(), plus capacity reuse.
+    const uint32_t lengths[] = {0, 1, 15, 16, 17, 32, 33};
+    std::vector<int64_t> rows;
+    std::vector<int32_t> new_blocks;
+    rows.reserve(64);
+    new_blocks.reserve(16);
+    const int64_t * rows_ptr = rows.data();
+    const size_t rows_cap = rows.capacity();
+    const int32_t * blocks_ptr = new_blocks.data();
+    const size_t blocks_cap = new_blocks.capacity();
+
+    for (uint32_t length : lengths) {
+        PagedKvPool ref_pool(8, 2, 16);
+        PagedKvPool fast_pool(8, 2, 16);
+        const auto ref_h = acquire(ref_pool, 100 + length);
+        const auto fast_h = acquire(fast_pool, 100 + length);
+
+        const auto ref_res = ref_pool.append(ref_h, length);
+        int first_new_block = 999;
+        const auto fast_st = fast_pool.append_rows_into(
+            fast_h, length, rows, new_blocks, first_new_block);
+        CHECK(ref_res.status == PagedKvStatus::Ok);
+        CHECK(fast_st == PagedKvStatus::Ok);
+        CHECK(rows.size() == ref_res.write_slots.size());
+        for (size_t i = 0; i < rows.size(); ++i) {
+            CHECK(rows[i] == static_cast<int64_t>(ref_res.write_slots[i].physical_token_index));
+        }
+
+        const auto ref_snap = sequence(ref_pool, ref_h);
+        const auto fast_snap = sequence(fast_pool, fast_h);
+        CHECK(fast_snap.kv_seq_len == ref_snap.kv_seq_len);
+        CHECK(fast_snap.block_table == ref_snap.block_table);
+        if (length == 0) {
+            CHECK(new_blocks.empty());
+            CHECK(first_new_block == -1);
+        } else {
+            CHECK(first_new_block == 0);
+            CHECK(new_blocks.size() == ref_snap.block_table.size());
+            for (size_t i = 0; i < new_blocks.size(); ++i) {
+                CHECK(new_blocks[i] == static_cast<int32_t>(ref_snap.block_table[i]));
+            }
+        }
+        CHECK(rows.data() == rows_ptr && rows.capacity() == rows_cap);
+        CHECK(new_blocks.data() == blocks_ptr && new_blocks.capacity() == blocks_cap);
+    }
+
+    // Incremental delta append + failure preservation.
+    PagedKvPool pool(4, 2, 16);
+    const auto h = acquire(pool, 777);
+    int first_new = -1;
+    CHECK(pool.append_rows_into(h, 10, rows, new_blocks, first_new) == PagedKvStatus::Ok);
+    CHECK(first_new == 0 && new_blocks.size() == 1 && new_blocks[0] == 0);
+    // Remaining 6 tokens in block 0: no new blocks.
+    CHECK(pool.append_rows_into(h, 6, rows, new_blocks, first_new) == PagedKvStatus::Ok);
+    CHECK(first_new == -1 && new_blocks.empty());
+    CHECK(rows.size() == 6 && rows.front() == 10 && rows.back() == 15);
+    // Failure on expected_start_pos mismatch leaves pool state unchanged.
+    CHECK(state_unchanged(pool, h, [&] {
+        CHECK(pool.append_rows_into(h, 4, rows, new_blocks, first_new, /*expected_start_pos=*/15u) ==
+              PagedKvStatus::InvalidArgument);
+    }));
+    // Failure on BlocksExhausted leaves pool state unchanged.
+    CHECK(state_unchanged(pool, h, [&] {
+        CHECK(pool.append_rows_into(h, 64, rows, new_blocks, first_new) ==
+              PagedKvStatus::BlocksExhausted);
+    }));
+    CHECK(pool.release(h) == PagedKvStatus::Ok);
+    CHECK(pool.append_rows_into(h, 1, rows, new_blocks, first_new) ==
+          PagedKvStatus::StaleHandle);
+}
+
+TEST_CASE(PagedKvPoolFixture, unpin_prefix_blocks_stack_and_heap_paths) {
+    // Exercise both stack buffer (<= 256 blocks) and heap fallback (> 256 blocks),
+    // including duplicate refcount validation.
+    for (uint32_t n_blocks : {32u, 256u, 300u}) {
+        PagedKvPool pool(/*physical_block_count=*/n_blocks, /*max_sequences=*/2, /*block_size=*/4);
+        const auto h = acquire(pool, 1);
+        CHECK(pool.append(h, n_blocks * 4).status == PagedKvStatus::Ok);
+        std::vector<uint32_t> pin_a, pin_b;
+        CHECK(pool.pin_prefix_blocks(h, n_blocks, pin_a) == PagedKvStatus::Ok);
+        CHECK(pool.pin_prefix_blocks(h, n_blocks, pin_b) == PagedKvStatus::Ok);
+        CHECK(pool.release(h) == PagedKvStatus::Ok);
+        CHECK(pool.free_block_count() == 0);
+        CHECK(pool.pinned_only_block_count() == n_blocks);
+
+        // Over-unpinning a duplicated entry fails atomically without altering refcounts.
+        std::vector<uint32_t> bad = pin_a;
+        bad.push_back(pin_a.front());
+        bad.push_back(pin_a.front());
+        CHECK(pool.unpin_prefix_blocks(bad) == PagedKvStatus::InvalidArgument);
+        CHECK(pool.pinned_only_block_count() == n_blocks);
+
+        CHECK(pool.unpin_prefix_blocks(pin_a) == PagedKvStatus::Ok);
+        CHECK(pool.pinned_only_block_count() == n_blocks);
+        CHECK(pool.free_block_count() == 0);
+
+        CHECK(pool.unpin_prefix_blocks(pin_b) == PagedKvStatus::Ok);
+        CHECK(pool.pinned_only_block_count() == 0);
+        CHECK(pool.free_block_count() == n_blocks);
+    }
 }

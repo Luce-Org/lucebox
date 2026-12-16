@@ -283,7 +283,7 @@ bool Qwen3Backend::do_step(const float * embed, int n_tokens, int kv_start,
                                                   0.0f, 0.0f);
         // attn output: [D, H, n_tokens, 1] f32 (permuted internally)
         // Reshape to [H*D, n_tokens] for output projection
-        ggml_tensor * attn_2d = ggml_reshape_2d(ctx, attn, H * D, n_tokens);
+        ggml_tensor * attn_2d = ggml_reshape_2d(ctx, attn, (int64_t) H * D, n_tokens);
 
         // Output projection + residual
         ggml_tensor * attn_out = ggml_mul_mat(ctx, L.wo, attn_2d);

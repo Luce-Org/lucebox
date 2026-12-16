@@ -91,8 +91,8 @@ Qwen35LayerSplitDFlashTarget::Qwen35LayerSplitDFlashTarget(
       kvflash_(kvflash) {
     if (!shards_.empty()) {
         const TargetWeights & w = shards_.front().weights;
-        capture_ids_.assign(w.capture_layer_ids,
-                            w.capture_layer_ids + w.n_capture_layers);
+        capture_ids_.assign(w.capture_layer_ids.begin(),
+                            w.capture_layer_ids.begin() + w.n_capture_layers);
     }
 }
 

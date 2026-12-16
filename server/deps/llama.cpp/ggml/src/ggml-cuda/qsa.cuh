@@ -18,3 +18,30 @@ void ggml_cuda_flash_attn_ext_qsa_gated(ggml_backend_cuda_context & ctx, ggml_te
 
 bool ggml_cuda_flash_attn_ext_qsa_decode_supported(ggml_backend_cuda_context & ctx, const ggml_tensor * dst);
 void ggml_cuda_flash_attn_ext_qsa_decode(ggml_backend_cuda_context & ctx, ggml_tensor * dst);
+
+struct ggml_cuda_qsa_pool_norm_rope_set_args {
+    const float   * raw_cache;
+    int64_t         raw_stride;
+    const int32_t * raw_ids;
+    const float   * gamma;
+    const int32_t * pos;
+    float         * dst_cache;
+    int64_t         dst_stride;
+    const int32_t * dst_row;
+    int             ncols;
+    float           eps;
+    int             n_dims;
+    float           freq_scale;
+    float           ext_factor;
+    float           attn_factor;
+    float           theta_scale;
+    float           corr_v0;
+    float           corr_v1;
+    int             sec0;
+    int             sec1;
+    int             sec2;
+    int             sec3;
+    bool            is_imrope;
+};
+
+void ggml_cuda_qsa_pool_norm_rope_set(ggml_backend_cuda_context & ctx, const ggml_cuda_qsa_pool_norm_rope_set_args & a);

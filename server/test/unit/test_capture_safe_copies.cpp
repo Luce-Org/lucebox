@@ -8,6 +8,9 @@
 
 #include "CppUnitTestFramework.hpp"
 #include "common/peer_access.h"
+#include "ggml.h"
+#include "ggml-backend.h"
+#include "ggml-cuda.h"
 
 #include <atomic>
 #include <cstdio>
@@ -103,7 +106,7 @@ TEST_CASE(CaptureSafeCopiesFixture, copies_during_relaxed_capture) {
         worker.join();
         cudaGraph_t graph = nullptr;
         capture_ok = cudaStreamEndCapture(capture_stream, &graph) == cudaSuccess;
-        if (graph) cudaGraphDestroy(graph);
+        if (graph) (void) cudaGraphDestroy(graph);
 
         std::vector<unsigned char> back(kBytes, 0);
         read_ok = cudaSetDevice(0) == cudaSuccess &&
@@ -130,4 +133,50 @@ TEST_CASE(CaptureSafeCopiesFixture, copies_during_relaxed_capture) {
     CHECK(cross_ok.load());
     CHECK(capture_ok);
     REQUIRE(read_ok);
+}
+
+// Reading a tensor on one CUDA/HIP backend must not synchronize another
+// backend's stream while that second backend is capturing a graph.
+TEST_CASE(CaptureSafeCopiesFixture, ggml_tensor_get_during_other_backend_capture) {
+    int n_devices = 0;
+    if (cudaGetDeviceCount(&n_devices) != cudaSuccess || n_devices <= 0 || !device_usable(0)) {
+        SKIP("CUDA/HIP device unavailable");
+    }
+    ggml_backend_t reader = ggml_backend_cuda_init(0);
+    ggml_backend_t capturer = ggml_backend_cuda_init(0);
+    REQUIRE(reader != nullptr);
+    REQUIRE(capturer != nullptr);
+
+    ggml_init_params ip{ 1u << 20, nullptr, true };
+    ggml_context * ctx = ggml_init(ip);
+    REQUIRE(ctx != nullptr);
+    ggml_tensor * t = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, 64);
+    ggml_backend_buffer_t buf = ggml_backend_alloc_ctx_tensors(ctx, reader);
+    REQUIRE(buf != nullptr);
+
+    std::vector<float> src(64), dst(64, 0.0f);
+    for (int i = 0; i < 64; ++i) src[(size_t) i] = (float) (i * 3 + 1);
+    ggml_backend_tensor_set(t, src.data(), 0, ggml_nbytes(t));
+
+    cudaStream_t cap_stream = (cudaStream_t) ggml_backend_cuda_get_stream(capturer);
+    REQUIRE(cap_stream != nullptr);
+    REQUIRE(cudaSetDevice(0) == cudaSuccess);
+    REQUIRE(cudaStreamBeginCapture(cap_stream, cudaStreamCaptureModeRelaxed) == cudaSuccess);
+
+    std::thread worker([&] {
+        ggml_backend_tensor_get(t, dst.data(), 0, ggml_nbytes(t));
+    });
+    worker.join();
+
+    cudaGraph_t graph = nullptr;
+    const bool capture_ok = cudaStreamEndCapture(cap_stream, &graph) == cudaSuccess;
+    if (graph) (void) cudaGraphDestroy(graph);
+
+    ggml_backend_buffer_free(buf);
+    ggml_free(ctx);
+    ggml_backend_free(capturer);
+    ggml_backend_free(reader);
+
+    CHECK(capture_ok);
+    REQUIRE(dst == src);
 }

@@ -4,7 +4,7 @@
 #include "qwen35moe_pipelined_decode.h"
 
 #include "../common/moe_hybrid_types_impl.h"
-#include "../common/dflash_capture.h"
+#include "../common/dflash/dflash_capture.h"
 #include "../common/moe_hybrid_routing_stats.h"
 
 #include "ggml-alloc.h"
@@ -395,7 +395,7 @@ bool pipelined_decode_one_token(
     auto maybe_capture_layer = [&](int layer_idx) -> bool {
         if (!capture_layers || !cache.target_feat) return true;
         const int capture_idx = target_capture_index(
-            w.capture_layer_ids, w.n_capture_layers, layer_idx);
+            w.capture_layer_ids.data(), w.n_capture_layers, layer_idx);
         if (capture_idx < 0) return true;
         if (cache.target_feat_cap <= 0 || state.capture_host_buf.size() < (size_t)n_embd) {
             return false;

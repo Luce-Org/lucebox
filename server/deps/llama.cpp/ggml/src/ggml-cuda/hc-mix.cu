@@ -26,6 +26,51 @@ static __global__ void hc_mix_reduce_f32(
     dst[index] = scale * acc + bias;
 }
 
+template <bool WRITE_Q8>
+static __global__ void hc_mix_reduce_f32_hc4_1w(
+        const float * __restrict__ xn, const float * __restrict__ gate, float * __restrict__ dst,
+        const int64_t n_embd, const int64_t n_tokens, const float scale, const float bias,
+        block_q8_1 * __restrict__ q8 = nullptr) {
+    const int64_t index = int64_t(blockIdx.x) * blockDim.x + threadIdx.x;
+    const int64_t count = n_embd * n_tokens;
+    if (index >= count) {
+        return;
+    }
+    const int64_t token = index / n_embd;
+    const int64_t embd = index - token * n_embd;
+    const int64_t base = token * (4 * n_embd) + embd;
+
+    const float x0 = xn[base];
+    const float g0 = gate[base];
+    const float x1 = xn[base + n_embd];
+    const float g1 = gate[base + n_embd];
+    const float x2 = xn[base + 2 * n_embd];
+    const float g2 = gate[base + 2 * n_embd];
+    const float x3 = xn[base + 3 * n_embd];
+    const float g3 = gate[base + 3 * n_embd];
+
+    float sum = q4x_mul_rn(x0, q4x_sigmoid(g0));
+    sum = q4x_add_rn(sum, q4x_mul_rn(x1, q4x_sigmoid(g1)));
+    sum = q4x_add_rn(sum, q4x_mul_rn(x2, q4x_sigmoid(g2)));
+    sum = q4x_add_rn(sum, q4x_mul_rn(x3, q4x_sigmoid(g3)));
+    const float v = scale * sum + bias;
+    dst[index] = v;
+
+    if constexpr (WRITE_Q8) {
+        const int lane = threadIdx.x & 31;
+        float amax = fabsf(v);
+        float bsum = v;
+        amax = warp_reduce_max<QK8_1>(amax);
+        bsum = warp_reduce_sum<QK8_1>(bsum);
+        const float  d = amax / 127.0f;
+        const int8_t q = amax == 0.0f ? 0 : roundf(v / d);
+        q8[index / QK8_1].qs[lane] = q;
+        if (lane == 0) {
+            q8[index / QK8_1].ds = make_half2(d, bsum);
+        }
+    }
+}
+
 // q8: dst's q8_1 form too, as MMVQ's quantize_q8_1 would write it (warp 0's 32 consecutive outputs are one block).
 static __global__ void hc_mix_reduce_f32_hc4_parallel(
         const float * __restrict__ xn, const float * __restrict__ gate, float * __restrict__ dst,
@@ -65,6 +110,55 @@ static __global__ void hc_mix_reduce_f32_hc4_parallel(
             }
         }
     }
+}
+
+static __global__ void hc_mix_reduce_f32_hc4_vec4(
+        const float4 * __restrict__ xn4, const float4 * __restrict__ gate4, float4 * __restrict__ dst4,
+        const int64_t n_embd4, const int64_t n_tokens, const float scale, const float bias) {
+    const int64_t index4 = int64_t(blockIdx.x) * blockDim.x + threadIdx.x;
+    const int64_t count4 = n_embd4 * n_tokens;
+    if (index4 >= count4) {
+        return;
+    }
+    const int64_t t = index4 / n_embd4;
+    const int64_t e4 = index4 - t * n_embd4;
+    const int64_t base4 = t * (4 * n_embd4) + e4;
+
+    const float4 x0 = xn4[base4];
+    const float4 g0 = gate4[base4];
+    const float4 x1 = xn4[base4 + n_embd4];
+    const float4 g1 = gate4[base4 + n_embd4];
+    const float4 x2 = xn4[base4 + 2 * n_embd4];
+    const float4 g2 = gate4[base4 + 2 * n_embd4];
+    const float4 x3 = xn4[base4 + 3 * n_embd4];
+    const float4 g3 = gate4[base4 + 3 * n_embd4];
+
+    float4 out;
+    float a0 = q4x_mul_rn(x0.x, q4x_sigmoid(g0.x));
+    a0 = q4x_add_rn(a0, q4x_mul_rn(x1.x, q4x_sigmoid(g1.x)));
+    a0 = q4x_add_rn(a0, q4x_mul_rn(x2.x, q4x_sigmoid(g2.x)));
+    a0 = q4x_add_rn(a0, q4x_mul_rn(x3.x, q4x_sigmoid(g3.x)));
+    out.x = scale * a0 + bias;
+
+    float a1 = q4x_mul_rn(x0.y, q4x_sigmoid(g0.y));
+    a1 = q4x_add_rn(a1, q4x_mul_rn(x1.y, q4x_sigmoid(g1.y)));
+    a1 = q4x_add_rn(a1, q4x_mul_rn(x2.y, q4x_sigmoid(g2.y)));
+    a1 = q4x_add_rn(a1, q4x_mul_rn(x3.y, q4x_sigmoid(g3.y)));
+    out.y = scale * a1 + bias;
+
+    float a2 = q4x_mul_rn(x0.z, q4x_sigmoid(g0.z));
+    a2 = q4x_add_rn(a2, q4x_mul_rn(x1.z, q4x_sigmoid(g1.z)));
+    a2 = q4x_add_rn(a2, q4x_mul_rn(x2.z, q4x_sigmoid(g2.z)));
+    a2 = q4x_add_rn(a2, q4x_mul_rn(x3.z, q4x_sigmoid(g3.z)));
+    out.z = scale * a2 + bias;
+
+    float a3 = q4x_mul_rn(x0.w, q4x_sigmoid(g0.w));
+    a3 = q4x_add_rn(a3, q4x_mul_rn(x1.w, q4x_sigmoid(g1.w)));
+    a3 = q4x_add_rn(a3, q4x_mul_rn(x2.w, q4x_sigmoid(g2.w)));
+    a3 = q4x_add_rn(a3, q4x_mul_rn(x3.w, q4x_sigmoid(g3.w)));
+    out.w = scale * a3 + bias;
+
+    dst4[index4] = out;
 }
 
 // same reduction as hc_mix_reduce_f32, reading BF16 copies of xn and gate
@@ -117,11 +211,33 @@ void ggml_cuda_op_hc_mix_reduce(ggml_backend_cuda_context & ctx, const ggml_cuda
     if (xn16 && g16) {
         const int threads = 256; const int blocks = (int) ((n_items + threads - 1) / threads);
         hc_mix_reduce_bf16<<<blocks, threads, 0, ctx.stream()>>>(xn16, g16, out, n_embd, n_tokens, args.hc, args.scale, args.bias);
+    } else if (args.hc == 4 && n_tokens <= 2) {
+        const int threads = 32;
+        const int blocks = (int) ((n_items + threads - 1) / threads);
+        if (args.q8 != nullptr) {
+            hc_mix_reduce_f32_hc4_1w<true><<<blocks, threads, 0, ctx.stream()>>>(
+                (const float *) xn->data, (const float *) gate->data, out, n_embd, n_tokens, args.scale, args.bias,
+                (block_q8_1 *) args.q8);
+        } else {
+            hc_mix_reduce_f32_hc4_1w<false><<<blocks, threads, 0, ctx.stream()>>>(
+                (const float *) xn->data, (const float *) gate->data, out, n_embd, n_tokens, args.scale, args.bias,
+                nullptr);
+        }
     } else if (args.hc == 4 && n_tokens <= 32) {
         const int blocks = (int) ((n_items + 31) / 32);
         hc_mix_reduce_f32_hc4_parallel<<<blocks, 128, 0, ctx.stream()>>>(
             (const float *) xn->data, (const float *) gate->data, out, n_embd, n_tokens, args.scale, args.bias,
             (block_q8_1 *) args.q8);
+    } else if (args.hc == 4 && (n_embd % 4) == 0 &&
+               ((((uintptr_t) xn->data | (uintptr_t) gate->data | (uintptr_t) out) & 15) == 0)) {
+        GGML_ASSERT(args.q8 == nullptr && "the q8 form is written by the hc4 kernel only");
+        const int64_t n_embd4 = n_embd / 4;
+        const int64_t n_items4 = n_embd4 * n_tokens;
+        const int threads = 256;
+        const int blocks = (int) ((n_items4 + threads - 1) / threads);
+        hc_mix_reduce_f32_hc4_vec4<<<blocks, threads, 0, ctx.stream()>>>(
+            (const float4 *) xn->data, (const float4 *) gate->data, (float4 *) out,
+            n_embd4, n_tokens, args.scale, args.bias);
     } else {
         GGML_ASSERT(args.q8 == nullptr && "the q8 form is written by the hc4 kernel only");
         const int threads = 256;

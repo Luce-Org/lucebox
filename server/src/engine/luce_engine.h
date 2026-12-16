@@ -7,7 +7,7 @@
 
 namespace luce::common {
 struct ModelBackend;
-class SeqEngine;
+class BatchEngine;
 } // namespace luce::common
 
 namespace luce::engine {
@@ -19,7 +19,7 @@ class LuceEngine final {
 public:
     struct ServingLoops {
         std::function<void()> serial;
-        std::function<void(common::SeqEngine &)> concurrent;
+        std::function<void(common::BatchEngine &)> concurrent;
         std::function<void()> request_stop;
     };
 
@@ -35,7 +35,7 @@ public:
     const common::ModelBackend &backend() const noexcept;
 
     // Starts exactly one serving loop. Concurrent serving is selected only
-    // when the caller permits it and the backend exposes a SeqEngine.
+    // when the caller permits it and the backend exposes a BatchEngine.
     bool start_serving(ServingLoops loops, bool allow_concurrent);
     void stop_serving();
     // True while a serving thread has been started and not yet joined. A

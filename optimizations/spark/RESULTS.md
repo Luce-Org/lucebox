@@ -10,7 +10,7 @@ Decode tok/s is single-stream. "Cold-hit rate" = fraction of the 8 routed
 experts/layer that land on the CPU (cold) tier per token. Sections 1-2 isolate
 the placement and cache levers on the per-layer decode path; the shipped default
 **single-graph fused decode** (section 4) lifts that operating point to **~100
-tok/s** (`spark/bench.py`, bit-identical to all-GPU at full residency).
+tok/s** (measured with the historical `spark/bench.py` harness at commit `a0a071cb`, bit-identical to all-GPU at full residency).
 
 ## 1. Placement: calibration is the big lever
 
@@ -97,14 +97,13 @@ fitted-from-traces predictor does not get there. Reaching it means relocating
 and fine-tuning the model's gate (Pre-gated MoE), for which these traces are the
 dataset. The placement + cache results above need no model change.
 
-The table above trains with per-expert binary cross-entropy. recall@K is a
-ranking metric, so `spark/train_pregate.py` now defaults to a ranking-aware
-objective (`--loss listnet|ranknet`) that optimizes the *order* of the expert
+The table above trained with per-expert binary cross-entropy. recall@K is a
+ranking metric, so the historical research trainer (`spark/train_pregate.py`,
+preserved in git history at commit `a0a071cb`) also tested ranking-aware
+objectives (`--loss listnet|ranknet`) that optimize the *order* of the expert
 scores instead of each expert independently (ListNet, Cao et al. 2007; RankNet,
-Burges et al. 2005; ranking-aware pre-gating, arXiv:2511.10676). `--loss all`
-trains every objective on the same split and init and prints the recall@K
-comparison. The ranking objective is the right one for top-K prefetch, but it
-cannot supply the post-attention information the pre-attention input lacks, so it
-does not move the **fundamental** cap — it tightens the surrogate, not the
-ceiling. Re-measure on the full trace with `--loss all` to quantify the delta
-over the BCE baseline.
+Burges et al. 2005; ranking-aware pre-gating, arXiv:2511.10676), with `--loss all`
+comparing every objective on the same split and init. The ranking objective is
+the right one for top-K prefetch, but it cannot supply the post-attention
+information the pre-attention input lacks, so it does not move the **fundamental**
+cap — it tightens the surrogate, not the ceiling.

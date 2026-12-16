@@ -158,12 +158,12 @@ position to pick sensible numbers than a global formula.
 For the Qwen3.6 example above (`max_tokens=32768`,
 `complex_problem_max_tokens=81920`), the resolved tiers are
 `low=4032, medium=16128, high=32256, x-high=56832, max=81408`.
-The `x-high` and `max` values exceed `default_max_tokens`, but they
-are *phase-1 budgets* — clients that want to use them in full must
-also pass an explicit `max_tokens` ≥ `tier_value +
-hard_limit_reply_budget` on the request. With smaller `max_tokens`,
-the request parser narrows the effective phase-1 cap to fit (see
-§4.4). The tiers stay distinct rather than collapsing to `high`
+The `x-high` and `max` values exceed `default_max_tokens`, backed by
+`complex_problem_max_tokens`. When a request omits `max_tokens` and
+selects `x-high` or `max`, the parser expands the combined output cap
+up to `min(tier_value + hard_limit_reply_budget, max_output_tokens_ceiling)`.
+With an explicit smaller `max_tokens`, the request parser narrows the
+effective phase-1 cap to fit (see §4.4). The tiers stay distinct rather than collapsing to `high`
 because the ceiling that bounds them is `max_ctx`, not
 `default_max_tokens`.
 
@@ -194,12 +194,10 @@ warning if violated:
 The server's `--max-ctx` is the absolute ceiling for any single
 request — including its phase-1 portion. Effort tiers are *phase-1
 budgets*, not combined budgets; a tier value larger than
-`default_max_tokens` is well-defined. It just means a client that
-wants to use that tier's full budget needs to pass an explicit
-`max_tokens` ≥ `tier_value + hard_limit_reply_budget` on the
-request. With smaller `max_tokens`, the request parser narrows the
-effective phase-1 cap to `min(tier_value, request.max_tokens −
-reply_reserve)` (see §4.4).
+`default_max_tokens` is well-defined when backed by
+`complex_problem_max_tokens` (see §4.4). With an explicit smaller
+`max_tokens`, the request parser narrows the effective phase-1 cap to
+`min(tier_value, request.max_tokens − reply_reserve)`.
 
 A request that asks for an effort tier exceeding the model's
 ceiling (e.g. `effort: "max"` on a model whose card has no
@@ -283,7 +281,7 @@ can ask for *less* than the operator-configured ceiling but never
 |---|---|
 | `thinking.budget_tokens` | `min(requested, --think-max-tokens)` |
 | `thinking.reply_budget` | `min(requested, --hard-limit-reply-budget)` |
-| `max_tokens` (combined cap) | `min(requested, --default-max-tokens)` |
+| `max_tokens` (combined cap) | `min(requested, max_output_tokens_ceiling)` where `max_output_tokens_ceiling = min(max_ctx, max(default_max_tokens, complex_problem_max_tokens))` for card defaults, or `min(max_ctx, --default-max-tokens)` when `--default-max-tokens` is explicitly set on CLI |
 
 The server emits a single per-request log line whenever a clamp
 fires, recording requested-vs-effective values for both fields. No
@@ -297,13 +295,14 @@ request.max_tokens / 2)`. The reserve comes out of `max_tokens` but
 never takes all of it: with `max_tokens` 4096 and a 4096 reserve, the
 reply gets 2048 and thinking up to 2048, instead of no thinking. The effort tier value is the server
 configuration looked up from the resolved model card (or CLI
-override); the per-request narrowing accommodates clients that
-choose a tier (e.g. `"max"`) without also passing an explicit
-`max_tokens`. If the client wants to use the full tier budget,
-they must also pass a large enough `max_tokens` — otherwise the
-effective cap silently narrows to what fits in `max_tokens` after
-reserving the reply budget. This narrowing is logged once at info
-level (not a warning — it is normal and expected behaviour).
+override). When a client omits `max_tokens` and selects a complex tier
+(`"x-high"` or `"max"`) backed by a higher `complex_problem_max_tokens`,
+the server raises the request's default combined cap to
+`min(effort_tier_value + hard_limit_reply_budget, max_output_tokens_ceiling)`
+so the chosen tier is usable out of the box. When a client passes an
+explicit `max_tokens` smaller than `effort_tier_value + reply_reserve`,
+the effective cap narrows to what fits in the client's `max_tokens`
+after reserving the reply budget, logged once at info level.
 
 ### 4.5 Why client-side controls are bounded, not full overrides
 
@@ -538,7 +537,9 @@ Field semantics:
 - **`finish_details`** — see §6.2.
 
 The three `message.*` reasoning fields carry identical strings. They
-are emitted together; clients should not assume they will diverge.
+are emitted together on non-streaming Chat Completions replies;
+clients should not assume they will diverge. For streaming Chat
+Completions deltas, see §8.
 
 ### 6.2 `finish_details`
 
@@ -568,7 +569,10 @@ an additional `finish_details` object alongside the standard OpenAI
 clients that don't know about it ignore it.
 
 `finish_details` is omitted when the request did not opt into the
-budget envelope (no `thinking:{type:"enabled"}`).
+budget envelope (no `thinking:{type:"enabled"}` or `reasoning.effort`).
+When opted in, it appears on `choices[0].finish_details` for OpenAI
+Chat Completions and at the top level of the response for Anthropic
+Messages.
 
 ### 6.3 Response timings
 
@@ -641,14 +645,39 @@ version adds it; not emitted today.
 
 ## 8. Streaming
 
-Streaming responses (`stream: true`) honor the same configuration
-knobs and emit the same reasoning text via the format-appropriate
-SSE deltas (OpenAI `delta.reasoning_content`, Anthropic
-`content_block_delta` with `thinking_delta`, OpenRouter
-`delta.reasoning`).
+Streaming responses (`stream: true`) follow the same budget and
+close-strategy rules as non-streaming responses and emit reasoning live
+as tokens arrive:
 
-`finish_details` is emitted in the final chunk for OpenAI Chat and
-in the terminal `message_delta` event for Anthropic.
+- **OpenAI Chat Completions (`/v1/chat/completions`)**: streams
+  `choices[0].delta.reasoning_content` by default. Unlike non-streaming
+  `message` objects (§6.1), streaming chunks do not duplicate
+  `delta.reasoning` alongside `delta.reasoning_content`. When
+  `tool_checks` runs on a request with `tools`,
+  `delta.reasoning_content` still streams live (including across any
+  check or retry pass), while post-`</think>` `content` and
+  `tool_calls` are held until the check gate completes.
+- **Anthropic Messages (`/v1/messages`)**: streams `content_block_delta`
+  events with `thinking_delta` inside a `thinking` content block.
+- **OpenAI Responses (`/v1/responses`)**: streams `reasoning` output
+  items using `response.output_item.added`,
+  `response.reasoning_summary_part.added`,
+  `response.reasoning_summary_text.delta`,
+  `response.reasoning_summary_text.done`,
+  `response.reasoning_summary_part.done`, and `response.output_item.done`.
+  Non-streaming responses emit the same completed `reasoning` item with
+  `summary: [{"type": "summary_text", "text": "..."}]`.
+
+Terminal streaming payloads match non-streaming metadata:
+
+- **Reasoning token counts**: emitted in
+  `usage.completion_tokens_details.reasoning_tokens` on the final Chat
+  Completions usage chunk and in
+  `response.usage.output_tokens_details.reasoning_tokens` on the
+  Responses `response.completed` / `response.incomplete` event.
+- **`finish_details`**: when opted into the budget envelope, emitted on
+  the final Chat Completions choice chunk (`choices[0].finish_details`)
+  and at the top level of the Anthropic `message_delta` event.
 
 ## 9. Out of scope
 

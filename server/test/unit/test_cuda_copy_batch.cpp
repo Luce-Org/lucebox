@@ -1,4 +1,5 @@
 #include "CppUnitTestFramework.hpp"
+#include "../../deps/llama.cpp/ggml/src/ggml-cuda/ds4-env.cuh"
 #include "ggml-alloc.h"
 #include "ggml-backend.h"
 #include "ggml-cuda.h"
@@ -340,12 +341,14 @@ namespace {
 // GGML_CUDA_PEER_COPY_KERNEL=0 or GGML_(CUDA_)BATCH_PEER_COPIES=0: hop copies take no peer copy kernel, whatever the
 // graph, so none is collected for a later flush and no graph carries a tail.
 bool hop_copy_kernel_off_by_env() {
-    const auto zero = [](const char * v) { return v != nullptr && std::strcmp(v, "0") == 0; };
+    const auto explicitly_off = [](const char * v) {
+        return v != nullptr && v[0] != '\0' && !ds4_env_value_enabled(v);
+    };
     const char * batch = std::getenv("GGML_BATCH_PEER_COPIES");
     if (batch == nullptr || *batch == '\0') {
         batch = std::getenv("GGML_CUDA_BATCH_PEER_COPIES");
     }
-    return zero(std::getenv("GGML_CUDA_PEER_COPY_KERNEL")) || zero(batch);
+    return explicitly_off(std::getenv("GGML_CUDA_PEER_COPY_KERNEL")) || explicitly_off(batch);
 }
 
 bool is_rocm(ggml_backend_t backend) {

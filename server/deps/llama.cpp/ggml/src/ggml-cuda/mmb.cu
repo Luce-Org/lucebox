@@ -223,18 +223,26 @@ __device__ __forceinline__ void mmb_tile_gemm(const uint8_t * __restrict__ Wbase
         if constexpr (Q51_SPLIT) {
             const int row = tid >> 1;
             if (row < a_rows) {
-                const uint2 * p = (const uint2 *)(Wbase + (size_t)row * wrow_bytes + (size_t)ks * 48 + (tid & 1) * 24);
-                const uint2 w0 = p[0], w1 = p[1], w2 = p[2];
-                a0[0] = make_uint4(w0.x, w0.y, w1.x, w1.y); a2[0] = w2.x; a3[0].x = w2.y;
+                const uint8_t * p = Wbase + (size_t)row * wrow_bytes + (size_t)ks * 48 + (tid & 1) * 24;
+                if ((tid & 1) == 0) {
+                    a0[0] = *(const uint4 *)p;
+                    const uint2 w2 = *(const uint2 *)(p + 16);
+                    a2[0] = w2.x; a3[0].x = w2.y;
+                } else {
+                    const uint2 w0 = *(const uint2 *)p;
+                    const uint4 qv = *(const uint4 *)(p + 8);
+                    a0[0] = make_uint4(w0.x, w0.y, qv.x, qv.y);
+                    a2[0] = qv.z; a3[0].x = qv.w;
+                }
             } else { a0[0] = make_uint4(0,0,0,0); a2[0] = 0; a3[0].x = 0; }
         } else if constexpr (Q80_SPLIT) {
             const int row = tid >> 1;
             if (row < a_rows) {
                 // 4-byte aligned base: s==0 reads bytes 0..35, s==1 reads bytes 32..67
                 const uint8_t * p = Wbase + (size_t)row * wrow_bytes + (size_t)ks * 68 + (tid & 1) * 32;
-                a0[0] = *(const uint4 *)(p);
-                a1[0] = *(const uint4 *)(p + 16);
-                a2[0] = *(const uint32_t *)(p + 32);
+                memcpy(&a0[0], p,      sizeof(a0[0]));
+                memcpy(&a1[0], p + 16, sizeof(a1[0]));
+                memcpy(&a2[0], p + 32, sizeof(a2[0]));
             } else { a0[0] = make_uint4(0,0,0,0); a1[0] = make_uint4(0,0,0,0); a2[0] = 0; }
         } else if constexpr (IQ3S_SPLIT) {
             const int row = tid >> 1;
@@ -291,19 +299,29 @@ __device__ __forceinline__ void mmb_tile_gemm(const uint8_t * __restrict__ Wbase
             } else { a0[0] = make_uint4(0,0,0,0); a2[0] = 0u; a3[0].x = 0u; }
         } else if constexpr (Q4K_SPLIT) {
             const int row = tid >> 1;
+            if ((ks & 3) == 0) {
+                if (row < a_rows) {
+                    const uint8_t * blk = Wbase + (size_t)row * wrow_bytes + (size_t)(ks >> 2) * 144;
+                    a1[0] = *(const uint4 *) blk;
+                } else { a1[0] = make_uint4(0,0,0,0); }
+            }
             if (row < a_rows) {
                 const uint8_t * blk = Wbase + (size_t)row * wrow_bytes + (size_t)(ks >> 2) * 144;
-                a1[0] = *(const uint4 *) blk;
                 a0[0] = *(const uint4 *)(blk + 16 + (ks & 3) * 32 + (tid & 1) * 16);
-            } else { a0[0] = make_uint4(0,0,0,0); a1[0] = make_uint4(0,0,0,0); }
+            } else { a0[0] = make_uint4(0,0,0,0); }
         } else if constexpr (Q5K_SPLIT) {
             const int row = tid >> 1;
+            if ((ks & 3) == 0) {
+                if (row < a_rows) {
+                    const uint8_t * blk = Wbase + (size_t)row * wrow_bytes + (size_t)(ks >> 2) * 176;
+                    a1[0] = *(const uint4 *) blk;
+                    a3[0] = *(const uint4 *)(blk + 16 + (tid & 1) * 16);
+                } else { a1[0] = make_uint4(0,0,0,0); a3[0] = make_uint4(0,0,0,0); }
+            }
             if (row < a_rows) {
                 const uint8_t * blk = Wbase + (size_t)row * wrow_bytes + (size_t)(ks >> 2) * 176;
-                a1[0] = *(const uint4 *) blk;
-                a3[0] = *(const uint4 *)(blk + 16 + (tid & 1) * 16);
                 a0[0] = *(const uint4 *)(blk + 48 + (ks & 3) * 32 + (tid & 1) * 16);
-            } else { a0[0] = make_uint4(0,0,0,0); a1[0] = make_uint4(0,0,0,0); a3[0] = make_uint4(0,0,0,0); }
+            } else { a0[0] = make_uint4(0,0,0,0); }
         } else
 #pragma unroll
         for (int i = 0; i < A_ITEMS; ++i) {
@@ -370,7 +388,7 @@ __device__ __forceinline__ void mmb_tile_gemm(const uint8_t * __restrict__ Wbase
     load_regs(0); store_lds(); __syncthreads();
     for (int ks = 0; ks < nks; ++ks) {
         if (ks + 1 < nks) load_regs(ks + 1);
-#pragma unroll 1
+#pragma unroll
         for (int kk = 0; kk < MMB_BK; kk += 16) {
             v16s b[TN]; const int r = lane & 15;
 #pragma unroll
@@ -541,12 +559,16 @@ __device__ __forceinline__ void mmb_tile_gemm_glu(const uint8_t * __restrict__ W
 #pragma unroll
     for (int i = 0; i < B_ITEMS; ++i) { const int c = tid + i * MMB_NT; brow[i] = xrow(c >> 3); }
     int weight_ks = 0;
-    // Q4_K: two threads per gate/up row, each owning 16 packed bytes of every 64-value slice. Keep the full
-    // compressed block in registers across four K steps: 128 payload + 2*16 header bytes instead of 4*2*(32+16).
-    // BF16 tiles and the per-output WMMA K order stay unchanged; no expanded weights go through DRAM.
+    // Q4_K / Q5_K / Q5_1 / Q8_0: two threads per gate/up row (4 * BM == MMB_NT) prefetch packed tiles in registers
+    // so Q5_K/Q5_1/Q8_0 avoid unprefetched scalar fallback loads inside store_lds; superblock headers stay cached across
+    // 4 K steps for Q4_K and Q5_K.
     constexpr bool Q4K_SPLIT = WTYPE == 32 + GGML_TYPE_Q4_K && 4 * BM == MMB_NT;
+    constexpr bool Q5K_SPLIT = WTYPE == 32 + GGML_TYPE_Q5_K && 4 * BM == MMB_NT;
+    constexpr bool Q51_SPLIT = WTYPE == 32 + GGML_TYPE_Q5_1 && 4 * BM == MMB_NT;
+    constexpr bool Q80_SPLIT = WTYPE == 1                     && 4 * BM == MMB_NT;
+    constexpr bool GLU_SPLIT = Q4K_SPLIT || Q5K_SPLIT || Q51_SPLIT || Q80_SPLIT;
     const int s_mat = tid / (2 * BM), s_row = (tid >> 1) % BM, s_half = tid & 1;
-    uint4 sq0, sq1, sq2, sq3, sqm;
+    uint4 sq0, sq1, sq2, sq3, sqm, sqh;
     auto load_regs = [&](const int ks) {
         weight_ks = ks;
         if constexpr (Q4K_SPLIT) {
@@ -559,6 +581,38 @@ __device__ __forceinline__ void mmb_tile_gemm_glu(const uint8_t * __restrict__ W
                     sq2 = *(const uint4 *)(p + 64); sq3 = *(const uint4 *)(p + 96);
                 } else { sqm = sq0 = sq1 = sq2 = sq3 = make_uint4(0,0,0,0); }
             }
+        } else if constexpr (Q5K_SPLIT) {
+            if ((ks & 3) == 0) {
+                if (s_row < a_rows) {
+                    const uint8_t * p = (s_mat ? Wu : Wg) + (size_t)s_row * wrow_bytes + (size_t)(ks / 4) * 176;
+                    sqm = *(const uint4 *)p;
+                    sqh = *(const uint4 *)(p + 16 + s_half * 16);
+                    p += 48 + s_half * 16;
+                    sq0 = *(const uint4 *)(p);      sq1 = *(const uint4 *)(p + 32);
+                    sq2 = *(const uint4 *)(p + 64); sq3 = *(const uint4 *)(p + 96);
+                } else { sqm = sqh = sq0 = sq1 = sq2 = sq3 = make_uint4(0,0,0,0); }
+            }
+        } else if constexpr (Q51_SPLIT) {
+            if (s_row < a_rows) {
+                const uint8_t * p = (s_mat ? Wu : Wg) + (size_t)s_row * wrow_bytes + (size_t)ks * 48 + s_half * 24;
+                if (s_half == 0) {
+                    sq0 = *(const uint4 *)p;
+                    const uint2 w2 = *(const uint2 *)(p + 16);
+                    sq1.x = w2.x; sq1.y = w2.y;
+                } else {
+                    const uint2 w0 = *(const uint2 *)p;
+                    const uint4 qv = *(const uint4 *)(p + 8);
+                    sq0 = make_uint4(w0.x, w0.y, qv.x, qv.y);
+                    sq1.x = qv.z; sq1.y = qv.w;
+                }
+            } else { sq0 = make_uint4(0,0,0,0); sq1.x = sq1.y = 0; }
+        } else if constexpr (Q80_SPLIT) {
+            if (s_row < a_rows) {
+                const uint8_t * p = (s_mat ? Wu : Wg) + (size_t)s_row * wrow_bytes + (size_t)ks * 68 + s_half * 32;
+                memcpy(&sq0, p, sizeof(sq0));
+                memcpy(&sq1, p + 16, sizeof(sq1));
+                memcpy(&sq2.x, p + 32, sizeof(sq2.x));
+            } else { sq0 = sq1 = make_uint4(0,0,0,0); sq2.x = 0; }
         } else
 #pragma unroll
         for (int i = 0; i < A_ITEMS; ++i) {
@@ -588,7 +642,7 @@ __device__ __forceinline__ void mmb_tile_gemm_glu(const uint8_t * __restrict__ W
         }
     };
     auto store_lds = [&]() {
-        if constexpr (WTYPE != 0 && WTYPE != 32 + GGML_TYPE_Q4_K) {
+        if constexpr (WTYPE != 0 && WTYPE != 32 + GGML_TYPE_Q4_K && !GLU_SPLIT) {
             constexpr int LOAD_TYPE = WTYPE == 1 ? 32 + GGML_TYPE_Q8_0 : WTYPE;
             mmb_load_quant_tile<LOAD_TYPE, BM, MMB_LDS_STRIDE>(Wg, wrow_bytes, a_rows, weight_ks, Ag);
             mmb_load_quant_tile<LOAD_TYPE, BM, MMB_LDS_STRIDE>(Wu, wrow_bytes, a_rows, weight_ks, Au);
@@ -598,6 +652,15 @@ __device__ __forceinline__ void mmb_tile_gemm_glu(const uint8_t * __restrict__ W
             const int slice = weight_ks & 3;
             const uint4 q = slice == 0 ? sq0 : slice == 1 ? sq1 : slice == 2 ? sq2 : sq3;
             mmb_dq_q4k_stripe(q, sqm, slice, (uint32_t *)((s_mat ? Au : Ag) + s_row * MMB_LDS_STRIDE) + 8 * s_half);
+        } else if constexpr (Q5K_SPLIT) {
+            const int slice = weight_ks & 3;
+            const uint4 q = slice == 0 ? sq0 : slice == 1 ? sq1 : slice == 2 ? sq2 : sq3;
+            mmb_dq_q5k_stripe(q, sqh, sqm, slice, (uint32_t *)((s_mat ? Au : Ag) + s_row * MMB_LDS_STRIDE) + 8 * s_half);
+        } else if constexpr (Q51_SPLIT) {
+            const uint32_t w[6] = {sq0.x, sq0.y, sq0.z, sq0.w, sq1.x, sq1.y};
+            mmb_dq_q51_one(w, (uint32_t *)((s_mat ? Au : Ag) + s_row * MMB_LDS_STRIDE) + 16 * s_half);
+        } else if constexpr (Q80_SPLIT) {
+            mmb_dq_q80_one(sq0, sq1, sq2.x, s_half, (uint32_t *)((s_mat ? Au : Ag) + s_row * MMB_LDS_STRIDE) + 16 * s_half);
         } else
 #pragma unroll
         for (int i = 0; i < A_ITEMS; ++i) {
@@ -1188,7 +1251,7 @@ void ggml_cuda_mul_mat_id_mmb(ggml_backend_cuda_context & ctx, const ggml_tensor
     // expert (T=2048, top-10 of 512) 64-token tiles read each expert once where 32 read most twice. The per-output
     // K order is unchanged, so the tile width is bit-exact.
     constexpr int BN_SMALL = 64, THRESH = 128;
-    const int nbig_max   = n_rows / BN + E + 1;
+    const int nbig_max   = std::min(n_rows / BN + E + 1, (n_rows / THRESH) * 2 + 1);
     const int nsmall_max = E * ((THRESH + BN_SMALL - 1) / BN_SMALL) + 1;
     ggml_cuda_pool_alloc<uint32_t> desc_big(ctx.pool(), nbig_max);
     ggml_cuda_pool_alloc<uint32_t> desc_small(ctx.pool(), nsmall_max);
@@ -1245,7 +1308,7 @@ void ggml_cuda_mul_mat_id_mmb_glu(ggml_backend_cuda_context & ctx, const ggml_te
     // expert (T=2048, top-10 of 512) 64-token tiles read each expert once where 32 read most twice. The per-output
     // K order is unchanged, so the tile width is bit-exact.
     constexpr int BN_SMALL = 64, THRESH = 128;
-    const int nbig_max   = n_rows / BN + E + 1;
+    const int nbig_max   = std::min(n_rows / BN + E + 1, (n_rows / THRESH) * 2 + 1);
     const int nsmall_max = E * ((THRESH + BN_SMALL - 1) / BN_SMALL) + 1;
     ggml_cuda_pool_alloc<uint32_t> desc_big(ctx.pool(), nbig_max);
     ggml_cuda_pool_alloc<uint32_t> desc_small(ctx.pool(), nsmall_max);

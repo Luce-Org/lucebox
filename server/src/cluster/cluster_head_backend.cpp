@@ -31,6 +31,10 @@ constexpr int kWatchdogPeriodMs   = 250;
 // error response is written before the supervisor takes the process.
 constexpr int kFatalExitGraceMs   = 2000;
 constexpr int kAbortCodeRequest   = 3;   // a rank failed the request
+// How long a worker gets to report a request that failed on rank 0. One that
+// is in step reports at once; one left waiting in an exchange cannot. Below
+// the fast reduce's stall release (15 s), after which that one reports too.
+constexpr uint32_t kFailedReportMs = 10000;
 
 // Self-test sizes: 1000 x 64 KiB, 43 x 16 MiB.
 constexpr int    kSelftestIters   = 1000;
@@ -317,8 +321,9 @@ void ClusterHeadBackend::watchdog_loop() {
     while (!watchdog_stop_.load()) {
         std::this_thread::sleep_for(std::chrono::milliseconds(kWatchdogPeriodMs));
         if (watchdog_stop_.load()) break;
-        // Only meaningful while a forward can be blocked in a collective.
-        if (!request_in_flight_.load() || fatal_) continue;
+        // Between requests too: a worker that died there would otherwise show
+        // only when the next request fails on it.
+        if (fatal_) continue;
 
         std::string err;
         const std::vector<int> dead = control_.dead_ranks();
@@ -329,12 +334,12 @@ void ClusterHeadBackend::watchdog_loop() {
         if (!dead.empty()) {
             reason = "rank";
             for (int r : dead) reason += " " + std::to_string(r);
-            reason += " stopped responding during a request";
+            reason += " stopped responding";
         } else {
-            reason = "communicator error during a request: " + err;
+            reason = "communicator error: " + err;
         }
         request_fatal_exit(reason, dead.empty() ? kAbortCodeCollective : kAbortCodeControl,
-                           last_report_.request_id);
+                           watchdog_request_id_.load());
     }
 }
 
@@ -387,6 +392,7 @@ GenerateResult ClusterHeadBackend::run_request(const GenerateRequest & req, cons
     if (comm_) comm_->reset_stats();
     last_report_ = ClusterRequestReport{};
     last_report_.request_id = request_id;
+    watchdog_request_id_.store(request_id);
     last_report_.size = cfg_.size;
 
     // A failure from here on ends the cluster through request_fatal_exit, which
@@ -408,10 +414,8 @@ GenerateResult ClusterHeadBackend::run_request(const GenerateRequest & req, cons
     const GenerateRequest & local_req = ar_req ? *ar_req : req;
 
     const auto compute_t0 = std::chrono::steady_clock::now();
-    request_in_flight_.store(true);
     result = restore_slot >= 0 ? inner_->restore_and_generate_impl(restore_slot, local_req, io)
                                : inner_->generate_impl(local_req, io);
-    request_in_flight_.store(false);
     // Rank 0's own prefill+decode wall time, the counterpart of the workers'
     // compute_us. Comparing them across ranks is how an imbalanced expert
     // placement or a slow node shows up.
@@ -429,14 +433,15 @@ GenerateResult ClusterHeadBackend::run_request(const GenerateRequest & req, cons
 
     RequestEndMsg end;
     end.request_id = request_id;
-    end.steps = (uint32_t) result.tokens.size();
+    end.steps = (uint32_t) (result.tokens.size() + result.cluster_unsent);
     end.status = result.ok() ? 0 : (int32_t) result.error->code;
     if (!control_.broadcast(make_frame(end), &err)) {
         request_fatal_exit("RequestEnd broadcast: " + err, kAbortCodeControl, request_id);
         if (result.ok()) result.fail(GenerateErrorCode::DecodeFailed, "cluster: RequestEnd failed");
         return result;
     }
-    if (!gather_reports(request_id, end.steps)) {
+    const uint32_t report_ms = result.ok() ? cfg_.timeout_ms : std::min(cfg_.timeout_ms, kFailedReportMs);
+    if (!gather_reports(request_id, end.steps, report_ms)) {
         request_fatal_exit("RequestReport gather: " + last_report_.error, kAbortCodeControl,
                            request_id);
         if (result.ok()) result.fail(GenerateErrorCode::DecodeFailed, "cluster: report gather failed");
@@ -445,7 +450,7 @@ GenerateResult ClusterHeadBackend::run_request(const GenerateRequest & req, cons
     return result;
 }
 
-bool ClusterHeadBackend::gather_reports(uint64_t request_id, uint32_t steps) {
+bool ClusterHeadBackend::gather_reports(uint64_t request_id, uint32_t steps, uint32_t deadline_ms) {
     last_report_.steps = steps;
     last_report_.ranks.assign((size_t) cfg_.size, RequestReportMsg{});
     RequestReportMsg & head = last_report_.ranks[0];
@@ -467,7 +472,7 @@ bool ClusterHeadBackend::gather_reports(uint64_t request_id, uint32_t steps) {
 
     std::vector<Frame> frames;
     std::string err;
-    if (!control_.gather(MsgType::RequestReport, cfg_.timeout_ms, frames, &err)) {
+    if (!control_.gather(MsgType::RequestReport, deadline_ms, frames, &err)) {
         last_report_.error = err;
         return false;
     }

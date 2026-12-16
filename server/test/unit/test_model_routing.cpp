@@ -3,7 +3,7 @@
 #include "CppUnitTestFramework.hpp"
 #include "server/http_server.h"
 #include "engine/luce_engine.h"
-#include "common/concurrency/seq_engine.h"
+#include "common/batching/batch_engine.h"
 #include "gguf.h"
 
 #if !defined(_WIN32)
@@ -28,6 +28,7 @@ using luce::engine::LuceEngine;
 using Clock = std::chrono::steady_clock;
 using namespace std::chrono_literals;
 struct ModelRoutingFixture {};
+HttpReadLimits g_read_limits;   // a test sets short deadlines before building RunningModels
 #define ROUTING_CHECK(expression) do { \
     if (!(expression)) throw std::runtime_error( \
         std::string("routing check at line ") + std::to_string(__LINE__) + ": " #expression); \
@@ -76,7 +77,7 @@ json response_body(const std::string & response, int status = 200) {
     return json::parse(response.substr(boundary + 4));
 }
 
-class HeldEngine final : public SeqEngine {
+class HeldEngine final : public BatchEngine {
 public:
     int slot_count() const override { return 2; }
     int max_context() const override { return 64; }
@@ -93,9 +94,11 @@ public:
                       const SamplerCfg & sampler) override {
         std::lock_guard<std::mutex> lock(mu);
         ++attempts;
+        attempted_sizes.push_back(prompt.size());
         cv.notify_all();
         if (prompt.size() > prompt_capacity) return {AdmitResult::Status::capacity_exceeded, -1, "prompt exceeds pool"};
-        if (capacity_busy || suspended[0] || suspended[1])
+        if (capacity_busy || prompt.size() > max_admit_tokens_now || prompt == busy_prompt ||
+            suspended[0] || suspended[1])
             return {AdmitResult::Status::busy, -1, "KV headroom occupied"};
         if (fail_next) {
             fail_next = false;
@@ -120,6 +123,13 @@ public:
             cv.wait(lock, [&] { return !block_step; });
         }
         StepResult result;
+        if (fail_mixed_clean && !plan.decode.empty() && !plan.prefills.empty()) {
+            ++mixed_clean_failures;
+            result.error = "mixed prefill+decode scratch OOM";
+            result.state_clean = true;
+            cv.notify_all();
+            return result;
+        }
         if (speculative_pressure && plan.decode.size() > 1 &&
             std::any_of(plan.decode.begin(), plan.decode.end(),
                 [](const auto & input) { return input.allow_speculation; })) {
@@ -143,10 +153,13 @@ public:
             ++steps;
             result.decode.push_back({input.slot, token, false, {}});
         }
+        if (!plan.decode.empty()) cv.notify_all();
+        const auto step_delay = !plan.decode.empty() ? decode_step_delay : std::chrono::milliseconds{0};
         // An unfinished fake prefill yields control to the real scheduler,
         // allowing admission and cancellation without timing-based completion.
         lock.unlock();
-        std::this_thread::yield();
+        if (step_delay.count() > 0) std::this_thread::sleep_for(step_delay);
+        else std::this_thread::yield();
         return result;
     }
     void retire(int slot) override {
@@ -159,6 +172,12 @@ public:
     }
     bool reserve_decode(const StepPlan & plan) override {
         std::lock_guard<std::mutex> lock(mu);
+        // Chain rounds run only in steps without prompt work; here they never fit.
+        if (speculation_without_prefill_overflows && plan.prefills.empty() &&
+            std::any_of(plan.decode.begin(), plan.decode.end(),
+                [](const auto & input) { return input.allow_speculation; })) {
+            return false;
+        }
         if (speculative_pressure && plan.decode.size() > 1 &&
             std::any_of(plan.decode.begin(), plan.decode.end(),
                 [](const auto & input) { return input.allow_speculation; })) {
@@ -175,11 +194,16 @@ public:
         const bool recomputing = recompute.at((size_t)slot);
         return {parked, recomputing, parked && !recomputing ? 64u : 0u};
     }
+    KvOffloadFootprint kv_offload_footprint(int slot) const override {
+        std::lock_guard<std::mutex> lock(mu);
+        return footprint.at((size_t)slot);
+    }
     bool offload_kv(int slot, size_t available, std::string & error) override {
         std::lock_guard<std::mutex> lock(mu);
         if (available < 64) { error = "RAM budget exhausted"; return false; }
         ROUTING_CHECK(active.at((size_t)slot) && !suspended.at((size_t)slot));
         suspended[(size_t)slot] = true;
+        last_suspended_slot = slot;
         ++suspensions;
         block_step = hold_on_suspend;
         cv.notify_all();
@@ -269,6 +293,7 @@ public:
     std::array<bool, 2> active{}, suspended{}, recompute{}, non_eos{};
     std::array<int, 2> decode_steps{};
     std::chrono::milliseconds first_decode_delay{0};
+    std::chrono::milliseconds decode_step_delay{0};
     bool decode_pressure = false, hold_on_suspend = false, fail_restore = false;
     bool speculative_pressure = false;
     int speculative_retries = 0;
@@ -278,9 +303,17 @@ public:
     bool resumed_with_resident = false;
     int suspensions = 0, resumptions = 0, evictions = 0;
     size_t prompt_capacity = 64;
+    size_t max_admit_tokens_now = 64;
+    std::vector<int32_t> busy_prompt;  // this prompt never fits
     bool capacity_busy = false;
+    bool fail_mixed_clean = false;
+    bool speculation_without_prefill_overflows = false;
+    int mixed_clean_failures = 0;
+    std::array<KvOffloadFootprint, 2> footprint{};
+    int last_suspended_slot = -1;
     bool release = false, fail_next = false, block_step = false, inside_block = false;
     int attempts = 0;
+    std::vector<size_t> attempted_sizes;
     int admissions = 0, retirements = 0;
     int32_t subsequent_first_token = 0;
     std::array<int, 2> admission_of{};
@@ -290,7 +323,7 @@ public:
 
 struct RoutedBackend : ModelBackend {
     HeldEngine engine;
-    SeqEngine * seq_engine() override { return &engine; }
+    BatchEngine * batch_engine() override { return &engine; }
     void print_ready_banner() const override {}
     bool park(ParkTarget) override { return true; }
     bool unpark(ParkTarget) override { return true; }
@@ -302,14 +335,15 @@ struct RoutedBackend : ModelBackend {
     int snapshot_cur_pos(int) const override { return 0; }
     GenerateResult restore_and_generate_impl(int, const GenerateRequest &, const DaemonIO &) override { return {}; }
     bool handle_compress(const std::string &, const DaemonIO &) override { return false; }
+    bool pflash_gives_candidate_scores() const override { return true; }
     void free_drafter() override {}
     void shutdown() override {}
 };
 
-// Exercises the existing ModelBackend::generate path without a SeqEngine.
+// Exercises the existing ModelBackend::generate path without a BatchEngine.
 // The gate models work boundaries where real backends poll DaemonIO cancellation.
 struct HeldSingleBackend final : RoutedBackend {
-    SeqEngine * seq_engine() override { return nullptr; }
+    BatchEngine * batch_engine() override { return nullptr; }
     GenerateResult generate_impl(const GenerateRequest & req, const DaemonIO & io) override {
         std::unique_lock<std::mutex> lock(mu);
         ++calls;
@@ -354,13 +388,20 @@ struct HeldSingleBackend final : RoutedBackend {
     std::vector<float> temperatures;
 };
 
-void load_tokenizer(Tokenizer & tokenizer, bool second, const char * first_output) {
+void load_tokenizer(Tokenizer & tokenizer, bool second, const char * first_output,
+                    bool pflash_chat_tokens = false) {
     gguf_context * ctx = gguf_init_empty();
     const char * first[] = {first_output, "x", "<eos>", "y", "s"};
+    const char * pflash_first[] = {first_output, "x", "<eos>", "y", "s",
+                                   "<|im_start|>", "<|im_end|>", "\xC4\x8A",
+                                   "u", "e", "r", "a", "i", "t", "n",
+                                   "<", ">", "/", "h", "k"};
     const char * other[] = {"s", "y", "<eos>", "x", "q"};
-    const uint32_t types[] = {1, 1, 3, 1, 1};
-    gguf_set_arr_str(ctx, "tokenizer.ggml.tokens", second ? other : first, 5);
-    gguf_set_arr_data(ctx, "tokenizer.ggml.token_type", GGUF_TYPE_UINT32, types, 5);
+    const uint32_t types[] = {1, 1, 3, 1, 1, 3, 3, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1};
+    const int n_tokens = (!second && pflash_chat_tokens) ? 20 : 5;
+    gguf_set_arr_str(ctx, "tokenizer.ggml.tokens",
+                     second ? other : (pflash_chat_tokens ? pflash_first : first), n_tokens);
+    gguf_set_arr_data(ctx, "tokenizer.ggml.token_type", GGUF_TYPE_UINT32, types, n_tokens);
     gguf_set_val_str(ctx, "tokenizer.ggml.model", "gpt2");
     gguf_set_val_u32(ctx, "tokenizer.ggml.eos_token_id", 2);
     const auto path = std::filesystem::temp_directory_path() /
@@ -398,8 +439,10 @@ public:
     explicit RunningModels(bool single_peer = false, bool single_listener = false,
                            bool load_balancing = true, int queue_limit = 0,
                            bool reverse_priority = false, size_t offload_bytes = 0,
-                           const char * first_output = "q", int model_queue_limit = -1) {
-        load_tokenizer(first_tok, false, first_output);
+                           const char * first_output = "q", int model_queue_limit = -1,
+                           int first_max_ctx = 64, bool first_pflash = false,
+                           int default_max_tokens = -1) {
+        load_tokenizer(first_tok, false, first_output, first_pflash);
         load_tokenizer(second_tok, true, "s");
         // Obtain a loopback test port from the OS, then hand it to HttpServer.
         Socket reservation(socket(AF_INET, SOCK_STREAM, 0));
@@ -414,15 +457,23 @@ public:
         config.host = "127.0.0.1";
         config.port = port;
         config.model_name = "qwen";
-        config.max_ctx = 64;
+        config.max_ctx = first_max_ctx;
+        config.http_read = g_read_limits;
+        config.pflash = first_pflash;
+        if (first_pflash) {
+            config.pflash_threshold = 4;
+        }
         config.routing_queue_limit = queue_limit;
         config.queue_limit = model_queue_limit;
         config.decode_kv_offload_bytes = offload_bytes;
-        config.default_max_tokens = 4;
+        config.default_max_tokens = default_max_tokens >= 0
+            ? default_max_tokens
+            : (first_pflash ? first_max_ctx : 4);
         config.prefix_cache_cap = 0;
         config.shared_prefix = SharedPrefixMode::off;
         config.admission_coalesce_ms = 0;
-        config.chat_template_src = "{{ messages[0]['content'] }}";
+        config.chat_template_src = first_pflash ? "" : "{{ messages[0]['content'] }}";
+        config.chat_codec = first_pflash ? "qwen3.5" : "";
         config.sampler_defaults.has_temperature = true;
         config.sampler_defaults.temperature = 0.2f;
         listener_engine = std::make_unique<LuceEngine>(
@@ -430,7 +481,14 @@ public:
                             : std::move(first_owned));
         listener =
             std::make_unique<HttpServer>(*listener_engine, first_tok, config);
+        if (first_pflash) {
+            listener->set_drafter_tokenizer(&first_tok);
+        }
         config.model_name = "ds4";
+        config.max_ctx = 64;
+        config.pflash = false;
+        config.default_max_tokens = 4;
+        config.chat_codec = "";
         config.chat_template_src = "y{{ messages[0]['content'] }}";
         config.sampler_defaults.temperature = 0.7f;
         peer_engine = std::make_unique<LuceEngine>(
@@ -515,8 +573,9 @@ json chat(const char * model = "qwen", bool stream = false) {
 // One model served alone, as a box runs it, with --queue-limit `limit`
 // (negative: none). `single`: the single-request worker instead of slots.
 struct OneModel : RunningModels {
-    explicit OneModel(int limit, bool single = false)
-        : RunningModels(false, single, false, 0, false, 0, "q", limit) {}
+    explicit OneModel(int limit, bool single = false, int default_max_tokens = 4)
+        : RunningModels(false, single, false, 0, false, 0, "q", limit, 64, false,
+                        default_max_tokens) {}
 };
 
 json chat_saying(const char * content) {
@@ -1296,6 +1355,120 @@ TEST_CASE(ModelRoutingFixture, test_offload_budget_and_restore_errors_fail_one_r
     }
 }
 
+struct ReadLimitsGuard {
+    explicit ReadLimitsGuard(HttpReadLimits limits) { g_read_limits = limits; }
+    ~ReadLimitsGuard() { g_read_limits = HttpReadLimits{}; }
+};
+
+TEST_CASE(ModelRoutingFixture, test_connection_cap_answers_503_above_256_and_serves_the_rest) {
+    RunningModels models;
+    std::this_thread::sleep_for(150ms);   // the readiness probe's own handler has retired
+    std::vector<Socket> held;
+    for (int i = 0; i < 256; ++i) held.push_back(models.connect_client());
+    auto extra = models.connect_client();
+    const auto t0 = Clock::now();
+    const auto response = extra.read();
+    ROUTING_CHECK(Clock::now() - t0 < 1s);
+    ROUTING_CHECK(response.rfind("HTTP/1.1 503 ", 0) == 0);
+    ROUTING_CHECK(response.find("Retry-After: 1\r\n") != std::string::npos);
+    for (int i : {0, 100, 255}) {   // the 256 admitted connections are still served
+        held[i].send("GET /status/json HTTP/1.1\r\nHost: localhost\r\n\r\n");
+        ROUTING_CHECK(held[i].read().rfind("HTTP/1.1 200 ", 0) == 0);
+    }
+}
+
+TEST_CASE(ModelRoutingFixture, test_half_a_header_is_closed_with_408_at_the_deadline) {
+    ReadLimitsGuard guard({60000, 300, 60000, 600000});
+    RunningModels models;
+    auto client = models.connect_client();
+    client.send("GET /status/json HTTP/1.1\r\nHost");
+    const auto t0 = Clock::now();
+    const auto response = client.read();
+    ROUTING_CHECK(Clock::now() - t0 < 2s);
+    ROUTING_CHECK(response.rfind("HTTP/1.1 408 ", 0) == 0);
+}
+
+TEST_CASE(ModelRoutingFixture, test_a_connection_that_never_sends_is_closed_at_the_first_byte_deadline) {
+    ReadLimitsGuard guard({300, 60000, 60000, 600000});
+    RunningModels models;
+    auto client = models.connect_client();
+    const auto t0 = Clock::now();
+    const auto response = client.read();
+    ROUTING_CHECK(Clock::now() - t0 < 2s);
+    ROUTING_CHECK(response.rfind("HTTP/1.1 408 ", 0) == 0);
+}
+
+TEST_CASE(ModelRoutingFixture, test_a_body_that_stops_mid_way_is_closed_at_the_idle_deadline) {
+    ReadLimitsGuard guard({60000, 60000, 300, 600000});
+    RunningModels models;
+    auto client = models.connect_client();
+    client.send("POST /v1/chat/completions HTTP/1.1\r\nHost: x\r\nContent-Length: 100\r\n\r\nabc");
+    const auto t0 = Clock::now();
+    const auto response = client.read();
+    ROUTING_CHECK(Clock::now() - t0 < 2s);
+    ROUTING_CHECK(response.rfind("HTTP/1.1 408 ", 0) == 0);
+}
+
+TEST_CASE(ModelRoutingFixture, test_a_trickled_body_is_closed_at_the_total_deadline) {
+    ReadLimitsGuard guard({60000, 60000, 400, 600});
+    RunningModels models;
+    auto client = models.connect_client();
+    client.send("POST /v1/chat/completions HTTP/1.1\r\nHost: x\r\nContent-Length: 1000\r\n\r\n");
+    const auto t0 = Clock::now();
+    // One byte every 100 ms never trips the 400 ms idle limit; the 600 ms total limit must.
+    while (Clock::now() - t0 < 1500ms) {
+        char byte = 'a';
+        if (send(client.get(), &byte, 1, MSG_NOSIGNAL) != 1) break;
+        std::this_thread::sleep_for(100ms);
+    }
+    const auto response = client.read();
+    ROUTING_CHECK(Clock::now() - t0 < 1500ms);
+    ROUTING_CHECK(response.rfind("HTTP/1.1 408 ", 0) == 0);
+}
+
+TEST_CASE(ModelRoutingFixture, test_status_subscriber_33_gets_503_and_the_first_32_stay_open) {
+    RunningModels models(false, false, false);   // /status/events is a single-model endpoint
+    std::vector<Socket> subscribers;
+    for (int i = 0; i < 32; ++i) {
+        subscribers.push_back(models.connect_client());
+        subscribers.back().send("GET /status/events HTTP/1.1\r\nHost: localhost\r\n\r\n");
+        pollfd pfd{subscribers.back().get(), POLLIN, 0};   // headers + initial event: registered
+        ROUTING_CHECK(poll(&pfd, 1, 2000) == 1);
+    }
+    std::this_thread::sleep_for(200ms);   // the handlers register right after their first event
+    auto extra = models.connect_client();
+    extra.send("GET /status/events HTTP/1.1\r\nHost: localhost\r\n\r\n");
+    const auto response = extra.read();
+    ROUTING_CHECK(response.rfind("HTTP/1.1 503 ", 0) == 0);
+    char byte;
+    ROUTING_CHECK(recv(subscribers[0].get(), &byte, 1, MSG_PEEK) == 1);   // still open, not closed
+}
+
+// A closed status page (a reload) keeps its subscriber slot until a send to it fails: an event, or the second idle
+// heartbeat 60 s later. At the cap the closed ones leave before a new subscriber is refused.
+TEST_CASE(ModelRoutingFixture, test_a_status_subscriber_is_admitted_when_the_cap_is_held_by_closed_pages) {
+    RunningModels models(false, false, false);
+    std::vector<Socket> subscribers;
+    for (int i = 0; i < 32; ++i) {
+        subscribers.push_back(models.connect_client());
+        subscribers.back().send("GET /status/events HTTP/1.1\r\nHost: localhost\r\n\r\n");
+        pollfd pfd{subscribers.back().get(), POLLIN, 0};
+        ROUTING_CHECK(poll(&pfd, 1, 2000) == 1);
+    }
+    std::this_thread::sleep_for(200ms);   // the handlers register right after their first event
+    for (int i = 1; i < 32; ++i) subscribers[i].close();   // 31 pages reloaded, one still open
+    std::this_thread::sleep_for(100ms);
+    auto extra = models.connect_client();
+    extra.send("GET /status/events HTTP/1.1\r\nHost: localhost\r\n\r\n");
+    pollfd pfd{extra.get(), POLLIN, 0};
+    ROUTING_CHECK(poll(&pfd, 1, 2000) == 1);
+    char head[12];
+    ROUTING_CHECK(recv(extra.get(), head, sizeof head, MSG_WAITALL) == (ssize_t)sizeof head);
+    ROUTING_CHECK(std::string(head, sizeof head) == "HTTP/1.1 200");
+    char byte;
+    ROUTING_CHECK(recv(subscribers[0].get(), &byte, 1, MSG_PEEK) == 1);   // the open page keeps its stream
+}
+
 // --queue-limit: one request past the line is refused at the gate, before it
 // is tokenized (the over-long prompt gets 503, not the 400 of the context
 // check), in each API's shape, streaming or not. It leaves no trace: the
@@ -1458,6 +1631,211 @@ TEST_CASE(ModelRoutingFixture, test_load_answers_while_a_step_runs) {
     ROUTING_CHECK(load["slots_busy"] == 1 && load["kv_free_tokens"] == 96);
     engine.finish();
     ROUTING_CHECK(response_body(a.read())["model"] == "qwen");
+}
+
+// When PFlash preparation on the first routed model still overflows a client-sized
+// reply cap, it reports RoutingAdmission::unfit (without committing SSE bytes) so
+// automatic routing falls through to a peer model with enough context.
+TEST_CASE(ModelRoutingFixture, test_routed_post_pflash_overflow_falls_through_to_next_model) {
+    RunningModels models(/*single_peer=*/false, /*single_listener=*/true,
+                         /*load_balancing=*/true, /*queue_limit=*/0,
+                         /*reverse_priority=*/false, /*offload_bytes=*/0,
+                         /*first_output=*/"q", /*model_queue_limit=*/-1,
+                         /*first_max_ctx=*/48, /*first_pflash=*/true);
+    models.second.engine.finish();
+
+    for (bool stream : {false, true}) {
+        const json body = {
+            {"model", "auto"},
+            {"messages", {{{"role", "user"}, {"content", "xxxxxxxx"}}}},
+            {"max_tokens", 24},
+            {"stream", stream},
+            {"chat_template_kwargs", {{"enable_thinking", false}}},
+        };
+        const std::string resp = models.post(body).read();
+        ROUTING_CHECK(resp.rfind("HTTP/1.1 200 ", 0) == 0);
+        if (stream) {
+            ROUTING_CHECK(resp.find("\"model\":\"ds4\"") != std::string::npos);
+            ROUTING_CHECK(resp.find("data: [DONE]") != std::string::npos);
+        } else {
+            ROUTING_CHECK(response_body(resp)["model"] == "ds4");
+        }
+    }
+    ROUTING_CHECK(models.first_single.calls == 0);
+    ROUTING_CHECK(models.second.engine.admissions == 2);
+}
+
+// Shared-block-aware offload victim selection: when the newer slot shares 100%
+// of its KV blocks (0 reclaimable tokens) and the older slot holds exclusive
+// blocks, the scheduler suspends the older slot instead of wasting a RAM copy.
+TEST_CASE(ModelRoutingFixture, test_offload_victim_skips_zero_reclaimable_shared_slot) {
+    RunningModels models(false, false, true, 1, false, 64);
+    {
+        std::lock_guard<std::mutex> lock(models.first.engine.mu);
+        models.first.engine.footprint[0] = {128, 128};  // older, exclusive
+        models.first.engine.footprint[1] = {128, 0};    // newer, 100% shared
+    }
+    auto a = models.post(chat("qwen", false));
+    models.first.engine.wait_admissions(1);
+    auto b = models.post(chat("qwen", false));
+    models.first.engine.wait_admissions(2);
+    models.first.engine.start_decode_pressure(false);
+    ROUTING_CHECK(response_body(a.read())["model"] == "qwen");
+    ROUTING_CHECK(response_body(b.read())["model"] == "qwen");
+    models.wait_load(0, 0);
+    ROUTING_CHECK(models.first.engine.suspensions == 1);
+    ROUTING_CHECK(models.first.engine.last_suspended_slot == 0);
+}
+
+// Clean mixed-step failure isolation: when a mixed prefill+decode step fails
+// with state_clean=true, the scheduler sheds prefills and retries decode-only,
+// keeping the live decoder healthy and failing only the unservable prefill.
+TEST_CASE(ModelRoutingFixture, test_clean_mixed_step_failure_sheds_prefill_preserves_decoder) {
+    OneModel model(-1, false, 60);
+    auto & engine = model.first.engine;
+    {
+        std::lock_guard<std::mutex> lock(engine.mu);
+        engine.release = true;
+        engine.non_eos[0] = true;
+        engine.decode_step_delay = 10ms;
+        engine.speculation_without_prefill_overflows = true;
+    }
+    json decode_req = chat("qwen", false);
+    decode_req["max_tokens"] = 60;
+    auto decoder = model.post(decode_req);
+    engine.wait_admissions(1);
+    // Let slot 0 transition into decode before admitting the failing prefill.
+    {
+        std::unique_lock<std::mutex> lock(engine.mu);
+        ROUTING_CHECK(engine.cv.wait_for(lock, 5s, [&] { return engine.decode_steps[0] >= 1; }));
+        engine.fail_mixed_clean = true;
+    }
+    auto prefiller = model.post(chat("qwen", false));
+    // Wait until the prefill has been cleanly shed 3 times and retired.
+    const auto prefill_resp = response_body(prefiller.read(), 500);
+    ROUTING_CHECK(prefill_resp["error"]["code"] == "prefill_failed");
+    {
+        std::lock_guard<std::mutex> lock(engine.mu);
+        ROUTING_CHECK(engine.mixed_clean_failures >= 3);
+        engine.non_eos[0] = false;
+        engine.decode_step_delay = 0ms;
+    }
+    const auto decode_resp = response_body(decoder.read(), 200);
+    ROUTING_CHECK(decode_resp["model"] == "qwen");
+    model.wait_engine_load(0, 0);
+}
+
+// Bounded short-prompt backfill: while a large prompt is deferred for KV
+// capacity, a strictly shorter prompt that fits the free pool backfills into
+// the open slot instead of being head-of-line blocked.
+TEST_CASE(ModelRoutingFixture, test_deferred_short_prompt_backfills_behind_large_prompt) {
+    OneModel model(-1);
+    auto & engine = model.first.engine;
+    auto a = model.post(chat_saying("x"));
+    engine.wait_admissions(1);
+    {
+        std::lock_guard<std::mutex> lock(engine.mu);
+        engine.max_admit_tokens_now = 4;
+    }
+    // Large prompt (16 tokens) gets deferred on KV capacity.
+    auto large = model.post(chat_saying("yyyyyyyyyyyyyyyy"));
+    {
+        std::unique_lock<std::mutex> lock(engine.mu);
+        ROUTING_CHECK(engine.cv.wait_for(lock, 5s, [&] { return engine.attempts >= 2; }));
+    }
+    // A short prompt that does not fit is not retried while the large one
+    // waits: the equally short one behind it backfills into slot 1.
+    {
+        std::lock_guard<std::mutex> lock(engine.mu);
+        engine.busy_prompt = {3, 3};
+    }
+    auto busy = model.post(chat_saying("yy"));
+    {
+        std::unique_lock<std::mutex> lock(engine.mu);
+        ROUTING_CHECK(engine.cv.wait_for(lock, 5s, [&] {
+            return std::count(engine.attempted_sizes.begin(), engine.attempted_sizes.end(), 2u) > 0;
+        }));
+    }
+    auto small = model.post(chat_saying("ss"));
+    engine.wait_admissions(2);
+    {
+        std::lock_guard<std::mutex> lock(engine.mu);
+        ROUTING_CHECK(engine.prompts.size() == 2 &&
+                      engine.prompts[1] == std::vector<int32_t>({4, 4}));
+        engine.max_admit_tokens_now = 64;
+        engine.busy_prompt.clear();
+    }
+    engine.finish();
+    ROUTING_CHECK(response_body(a.read())["model"] == "qwen");
+    ROUTING_CHECK(response_body(small.read())["model"] == "qwen");
+    ROUTING_CHECK(response_body(large.read())["model"] == "qwen");
+    ROUTING_CHECK(response_body(busy.read())["model"] == "qwen");
+    model.wait_engine_load(0, 0);
+}
+
+// When offload is disabled, decode KV pressure fails the newest decoder instead
+// of applying shared-block offload tiers that could terminate an older slot.
+TEST_CASE(ModelRoutingFixture, test_offload_disabled_fails_newest_decoder_over_older_exclusive) {
+    RunningModels models(false, false, true, 1, false, /*offload_bytes=*/0);
+    {
+        std::lock_guard<std::mutex> lock(models.first.engine.mu);
+        models.first.engine.footprint[0] = {128, 128};  // older, 100% exclusive (tier 0)
+        models.first.engine.footprint[1] = {128, 16};   // newer, <25% exclusive (tier 1)
+    }
+    auto older = models.post(chat("qwen", false));
+    models.first.engine.wait_admissions(1);
+    auto newer = models.post(chat("qwen", false));
+    models.first.engine.wait_admissions(2);
+    models.first.engine.start_decode_pressure(false);
+    ROUTING_CHECK(response_body(older.read(), 200)["model"] == "qwen");
+    ROUTING_CHECK(response_body(newer.read(), 500)["error"]["code"] == "decode_failed");
+    models.wait_load(0, 0);
+}
+
+// A busy backfill must return to its original queue position instead of jumping
+// ahead of older queued requests that were too long to backfill.
+TEST_CASE(ModelRoutingFixture, test_busy_backfill_keeps_queue_order_behind_older_job) {
+    OneModel model(-1);
+    auto & engine = model.first.engine;
+    auto holder = model.post(chat_saying("x"));
+    engine.wait_admissions(1);
+    {
+        std::lock_guard<std::mutex> lock(engine.mu);
+        engine.max_admit_tokens_now = 4;
+    }
+    // Large prompt (16 tokens) becomes deferred; backfill limit is <= 8 (capped by max_admit_tokens_now=4).
+    auto large = model.post(chat_saying("yyyyyyyyyyyyyyyy"));
+    {
+        std::unique_lock<std::mutex> lock(engine.mu);
+        ROUTING_CHECK(engine.cv.wait_for(lock, 5s, [&] { return engine.attempts >= 2; }));
+        engine.busy_prompt = {3, 3};
+    }
+    // Enqueue an older mid-size prompt (10 tokens, > backfill limit) and wait
+    // until it is queued before posting the short prompt (2 tokens) that
+    // attempts backfill and returns busy.
+    auto mid = model.post(chat_saying("ssssssssss"));
+    model.wait_engine_load(1, 2);
+    auto busy_short = model.post(chat_saying("yy"));
+    {
+        std::unique_lock<std::mutex> lock(engine.mu);
+        ROUTING_CHECK(engine.cv.wait_for(lock, 5s, [&] {
+            return std::count(engine.attempted_sizes.begin(), engine.attempted_sizes.end(), 2u) > 0;
+        }));
+        engine.max_admit_tokens_now = 64;
+        engine.busy_prompt.clear();
+    }
+    engine.finish();
+    ROUTING_CHECK(response_body(holder.read())["model"] == "qwen");
+    ROUTING_CHECK(response_body(large.read())["model"] == "qwen");
+    ROUTING_CHECK(response_body(mid.read())["model"] == "qwen");
+    ROUTING_CHECK(response_body(busy_short.read())["model"] == "qwen");
+    model.wait_engine_load(0, 0);
+    // Admission order after `holder` (1) and `large` (16): `mid` (10) MUST precede `busy_short` (2).
+    std::lock_guard<std::mutex> lock(engine.mu);
+    ROUTING_CHECK(engine.prompts.size() == 4);
+    ROUTING_CHECK(engine.prompts[1].size() == 16);
+    ROUTING_CHECK(engine.prompts[2].size() == 10);
+    ROUTING_CHECK(engine.prompts[3].size() == 2);
 }
 
 #undef ROUTING_CHECK

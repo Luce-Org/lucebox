@@ -154,6 +154,17 @@ GGML_BACKEND_API size_t ggml_backend_cuda_get_paged_attn_wmma256_launch_count(vo
 // device buffer
 GGML_BACKEND_API ggml_backend_buffer_type_t ggml_backend_cuda_buffer_type(int device);
 
+// True when `buffer` is a plain single-device CUDA/HIP buffer whose tensors
+// live at flat `tensor->data` addresses on one device (excludes split, host,
+// meta, and non-CUDA buffers). Populates `device_out` and `is_managed_out`
+// when non-null.
+GGML_BACKEND_API bool ggml_backend_cuda_buffer_inspect(
+        ggml_backend_buffer_t buffer, int * device_out, bool * is_managed_out);
+
+// True when `buffer` is a row-split multi-GPU CUDA/HIP buffer whose tensors
+// require whole-tensor writes (`offset == 0 && size == ggml_nbytes(tensor)`).
+GGML_BACKEND_API bool ggml_backend_buffer_is_cuda_split(ggml_backend_buffer_t buffer);
+
 // Peer copy on the source device's side stream: the source's compute stream
 // keeps running while the copy is in flight; the destination waits for it.
 // Returns false when it does not apply (the caller copies the usual way).
@@ -452,6 +463,7 @@ enum ggml_cuda_qn_fusion {
     GGML_CUDA_QN_HC_CN_ADD,      // the layer output's ADD (split hot + cold experts) folded into the next HC_COMBINE_NORM
     GGML_CUDA_QN_MMVF_TWIN,      // two F32-weight products (the GDN step's HC inject and alpha/beta gates) in one launch
     GGML_CUDA_QN_GDN_CONV_SLOTS, // the batched decode's GDN conv (history gather and write-back by slot id) in one launch
+    GGML_CUDA_QN_MMVQ_BIAS,      // Q8_0 RDNA4 single-column matvec with fused bias in its epilogue
     GGML_CUDA_QN_COUNT,
 };
 GGML_BACKEND_API size_t ggml_backend_cuda_get_qn_fusion_count(enum ggml_cuda_qn_fusion kind);
@@ -464,6 +476,9 @@ GGML_BACKEND_API bool ggml_backend_cuda_mmvq_twin_supported(ggml_backend_t backe
 GGML_BACKEND_API bool ggml_backend_cuda_mmb_f16_input_ok(const struct ggml_tensor * w, int64_t n_tokens);
 // True when MMB serves this qwen4exp prefill batch on gfx1151.
 GGML_BACKEND_API bool ggml_backend_cuda_mmb_prefill(int64_t n_tokens);
+// True when GGML_OP_HC_BOUNDARY should route qwen4exp decode/verify boundaries on this backend
+// (default on for RDNA3.5 / gfx1151; LUCE_HC_BOUNDARY=0 disables, =1 forces on any supported CUDA/HIP device).
+GGML_BACKEND_API bool ggml_backend_cuda_hc_boundary_supported(ggml_backend_t backend, int64_t n_embd, int64_t hc, int64_t lr);
 
 // Integrated GPUs only. While on, a buffer allocation on `device` that would
 // leave less than `carve_reserve` bytes free in the carve goes to locked host

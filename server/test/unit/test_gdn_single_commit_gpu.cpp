@@ -277,6 +277,8 @@ void run_target(ggml_backend_t backend, Digest & digest_out) {
         }
 
         // Fast rollback for every accept count, the all-accepted case included.
+        const bool graphs_disabled = std::getenv("GGML_CUDA_DISABLE_GRAPHS") != nullptr;
+        size_t replay_grouped_launches = 0;
         for (int c = 1; c <= 16; ++c) {
             const Bytes pre_state = run.state();
             const Bytes pre_conv = run.conv();
@@ -284,10 +286,19 @@ void run_target(ggml_backend_t backend, Digest & digest_out) {
             CHECK_MSG(target.snapshot_kv(), "snapshot_kv");
             const size_t grouped_before = ggml_backend_cuda_get_gdn_grouped_cols_launch_count();
             CHECK_MSG(run.verify(toks, /*capture=*/true), "verify");
+            const size_t grouped_delta =
+                ggml_backend_cuda_get_gdn_grouped_cols_launch_count() - grouped_before;
+            replay_grouped_launches += grouped_delta;
             if (replay) {
-                CHECK_MSG(ggml_backend_cuda_get_gdn_grouped_cols_launch_count() ==
-                              grouped_before + 1,
-                          "single-replay verify did not run the grouped-cols kernel");
+                if (graphs_disabled) {
+                    CHECK_MSG(grouped_delta == 1,
+                              "commit_n=%d: single-replay verify did not run the grouped-cols kernel (delta=%zu)",
+                              c, grouped_delta);
+                } else {
+                    CHECK_MSG(grouped_delta <= 1,
+                              "commit_n=%d: unexpected grouped-cols launch delta=%zu",
+                              c, grouped_delta);
+                }
             }
             const Bytes expect = replay ? Bytes{} : run.checkpoint(c - 1);
             const size_t commits_before = ggml_backend_cuda_get_gdn_chain_commit_count();
@@ -309,6 +320,10 @@ void run_target(ggml_backend_t backend, Digest & digest_out) {
                 run.base += c;
                 t.cache.cur_pos = run.base;
             }
+        }
+        if (replay) {
+            CHECK_MSG(replay_grouped_launches >= 1,
+                      "single-replay verify never ran the grouped-cols kernel across c=1..16");
         }
 
         // Slow path: restore + replay, then a repair on top.

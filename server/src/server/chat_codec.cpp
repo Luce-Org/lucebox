@@ -7,8 +7,9 @@
 
 #include <algorithm>
 #include <cmath>
-#include <numeric>
 #include <cstring>
+#include <numeric>
+#include <optional>
 #include <string_view>
 
 namespace luce::common {
@@ -299,6 +300,42 @@ size_t think_close_at(const std::string & text, const std::vector<int32_t> & tok
     return tokenizer.decode(std::vector<int32_t>(tokens.begin(), it)).size();
 }
 
+// Collect byte offsets (relative to `from_byte`) of every structural "<tool_call>"
+// added token at or after `from_byte` in `text`, the decoding of `tokens`, in O(N).
+// Returns false when "<tool_call>" is not an added/control token in the vocabulary
+// (caller falls back to text scanning).
+bool collect_tool_call_openers(const std::vector<int32_t> & tokens,
+                               const Tokenizer & tokenizer, size_t from_byte,
+                               size_t close_byte, std::vector<size_t> & rel_openers) {
+    rel_openers.clear();
+    const int32_t id = tokenizer.token_to_id("<tool_call>");
+    if (id < 0 || !tokenizer.is_added_token(id)) return false;
+    auto prev = tokens.begin();
+    size_t byte_pos = 0;
+    if (close_byte != std::string::npos) {
+        const int32_t close_id = think_close_token(tokenizer);
+        if (close_id >= 0) {
+            const auto close_it = std::find(tokens.begin(), tokens.end(), close_id);
+            if (close_it != tokens.end()) {
+                prev = close_it + 1;
+                byte_pos = close_byte + std::strlen("</think>");
+            }
+        }
+    }
+    const size_t tag_len = std::strlen("<tool_call>");
+    for (auto it = prev; (it = std::find(it, tokens.end(), id)) != tokens.end(); ++it) {
+        if (it > prev) {
+            byte_pos += tokenizer.decode(std::vector<int32_t>(prev, it)).size();
+        }
+        if (byte_pos >= from_byte) {
+            rel_openers.push_back(byte_pos - from_byte);
+        }
+        byte_pos += tag_len;
+        prev = it + 1;
+    }
+    return true;
+}
+
 // Qwen3.8 (27B and Flash-Next ship the same template): Qwen/Qwen3.8-27B
 // tokenizer_config.json at 1d4bf0f2ff6012fd82039f2fa52739d0dd7c60c0. Qwen3.6
 // (27B and 35B-A3B ship the same template): Qwen/Qwen3.6-27B at
@@ -318,8 +355,11 @@ class QwenCodec final : public ChatCodec {
 public:
     explicit QwenCodec(QwenVersion version)
         : version_(version),
-          id_(version == QwenVersion::k38 ? "qwen3.8/1" : version == QwenVersion::k36 ? "qwen3.6/1" : "qwen3.5/1") {}
+          id_(version == QwenVersion::k38 ? "qwen3.8/1"
+            : version == QwenVersion::k36 ? "qwen3.6/1"
+                                          : "qwen3.5/1") {}
     const std::string & id() const override { return id_; }
+    bool qwen_python_literals() const override { return version_ == QwenVersion::k35; }
     // The template trims content and reasoning.
     std::vector<std::string> tool_call_openers() const override { return {"<tool_call>"}; }
 
@@ -574,158 +614,8 @@ bool QwenCodec::render(const ChatCodecInput & input, RenderedPrompt & out,
     return true;
 }
 
-// The JSON types a parameter schema allows: its "type" (one or a list), the
-// types of its anyOf/oneOf/allOf branches, and those of its enum or const values.
-// Empty when it names none.
-void qwen_schema_types(const nlohmann::json & schema, std::vector<std::string> & types, int depth = 0) {
-    if (!schema.is_object() || depth > 4) return;
-    const auto add = [&](std::string type) {
-        // The short names some tool schemas use.
-        if (type == "str" || type == "text" || type == "enum") type = "string";
-        else if (type == "int") type = "integer";
-        else if (type == "float") type = "number";
-        else if (type == "bool") type = "boolean";
-        else if (type == "dict") type = "object";
-        else if (type == "list") type = "array";
-        if (std::find(types.begin(), types.end(), type) == types.end()) types.push_back(std::move(type));
-    };
-    const auto type_of = [](const nlohmann::json & v) -> std::string {
-        if (v.is_string()) return "string";
-        if (v.is_boolean()) return "boolean";
-        if (v.is_number_integer()) return "integer";
-        if (v.is_number()) return "number";
-        if (v.is_null()) return "null";
-        return v.is_array() ? "array" : "object";
-    };
-    if (schema.contains("type")) {
-        const auto & t = schema["type"];
-        if (t.is_string()) add(t.get<std::string>());
-        for (const auto & e : t.is_array() ? t : nlohmann::json::array()) {
-            if (e.is_string()) add(e.get<std::string>());
-        }
-    }
-    for (const char * key : {"anyOf", "oneOf", "allOf"}) {
-        const auto branches = schema.find(key);
-        if (branches == schema.end() || !branches->is_array()) continue;
-        for (const auto & branch : *branches) qwen_schema_types(branch, types, depth + 1);
-    }
-    if (schema.contains("enum") && schema["enum"].is_array()) {
-        for (const auto & v : schema["enum"]) add(type_of(v));
-    }
-    if (schema.contains("const")) add(type_of(schema["const"]));
-}
-
-// Whether `value` may meet the schema: false only when it certainly does not,
-// by the schema's type, enum, const, anyOf, oneOf (read as anyOf: its
-// branches' other keywords are not checked) or allOf. Other keywords and
-// unknown type names accept.
-bool qwen_schema_accepts(const nlohmann::json & schema, const nlohmann::json & value, int depth = 0) {
-    if (!schema.is_object() || depth > 8) return true;
-    if (schema.contains("type")) {
-        const auto & t = schema["type"];
-        const auto is = [&](const std::string & type) {
-            if (type == "null") return value.is_null();
-            if (type == "boolean") return value.is_boolean();
-            if (type == "integer") {
-                return value.is_number_integer() ||
-                       (value.is_number_float() && value.get<double>() == std::trunc(value.get<double>()));
-            }
-            if (type == "number") return value.is_number();
-            if (type == "string") return value.is_string();
-            if (type == "object") return value.is_object();
-            if (type == "array") return value.is_array();
-            return true;
-        };
-        bool any = false;
-        if (t.is_string()) any = is(t.get<std::string>());
-        for (const auto & e : t.is_array() ? t : nlohmann::json::array()) {
-            if (e.is_string() && is(e.get<std::string>())) any = true;
-        }
-        if ((t.is_string() || t.is_array()) && !any) return false;
-    }
-    if (schema.contains("enum") && schema["enum"].is_array() &&
-        std::find(schema["enum"].begin(), schema["enum"].end(), value) == schema["enum"].end()) {
-        return false;
-    }
-    if (schema.contains("const") && schema["const"] != value) return false;
-    const auto count = [&](const char * key) {
-        const auto branches = schema.find(key);
-        if (branches == schema.end() || !branches->is_array()) return -1;
-        return (int) std::count_if(branches->begin(), branches->end(), [&](const nlohmann::json & branch) {
-            return qwen_schema_accepts(branch, value, depth + 1);
-        });
-    };
-    if (count("anyOf") == 0 || count("oneOf") == 0) return false;
-    if (const auto all = schema.find("allOf"); all != schema.end() && all->is_array()) {
-        for (const auto & branch : *all) {
-            if (!qwen_schema_accepts(branch, value, depth + 1)) return false;
-        }
-    }
-    return true;
-}
-
-// The text read as the first of `types` it is: null, a boolean, an integer,
-// a number, an object, an array, else a string. Text that is none of them
-// stays text, but under a type we do not know (then the JSON when it is JSON).
-nlohmann::ordered_json qwen_typed_value(const std::string & text, const std::vector<std::string> & types,
-                                        bool python) {
-    const auto allows = [&](const char * type) {
-        return std::find(types.begin(), types.end(), type) != types.end();
-    };
-    if (allows("null") && (text == "null" || (python && text == "None"))) return nullptr;
-    if (allows("boolean")) {
-        if (text == "true" || (python && text == "True")) return true;
-        if (text == "false" || (python && text == "False")) return false;
-    }
-    const auto parsed = nlohmann::ordered_json::parse(text, nullptr, false);
-    if (!parsed.is_discarded()) {
-        if (allows("integer")) {
-            if (parsed.is_number_integer()) return parsed;
-            if (parsed.is_number_float()) {
-                // A whole number in int64_t's range (2^63 is exact as a double).
-                const double d = parsed.get<double>();
-                if (d >= -9223372036854775808.0 && d < 9223372036854775808.0 && d == std::trunc(d)) {
-                    return (int64_t) d;
-                }
-            }
-        }
-        if (allows("number") && parsed.is_number()) return parsed;
-        if (allows("object") && parsed.is_object()) return parsed;
-        if (allows("array") && parsed.is_array()) return parsed;
-    }
-    // Text that is none of them stays text, but under a type we do not know.
-    static const char * const kKnown[] = {"null", "boolean", "integer", "number", "object", "array", "string"};
-    const bool unknown = std::any_of(types.begin(), types.end(), [](const std::string & type) {
-        return std::none_of(std::begin(kKnown), std::end(kKnown), [&](const char * k) { return type == k; });
-    });
-    return unknown && !parsed.is_discarded() ? parsed : nlohmann::ordered_json(text);
-}
-
-// A parameter value as the template wrote it (strings as they are, other
-// values as JSON, or as Python's str() on Qwen3.5: `python`, where None, True
-// and False are null and the booleans), read back with the types
-// the declared schema allows, or as the text itself when the schema certainly
-// rejects that reading (by its type, enum, const or branches) and may accept
-// the text. A schema with no type reads as
-// a string, as vLLM's Qwen3-Coder parser reads it. Undeclared parameters stay
-// strings, as in parse_tool_calls.
-nlohmann::ordered_json qwen_parameter_value(const std::string & text, const nlohmann::json & properties,
-                                            const std::string & key, bool python) {
-    const auto schema = properties.find(key);
-    if (schema == properties.end()) return text == "null" ? nlohmann::ordered_json() : nlohmann::ordered_json(text);
-    std::vector<std::string> types;
-    qwen_schema_types(*schema, types);
-    if (types.empty()) return text;
-    // The typed reading, but the text itself when the schema certainly rejects
-    // that reading and may accept the text (an enum such as [1, "2"], whose
-    // "2" the template wrote as 2).
-    nlohmann::ordered_json value = qwen_typed_value(text, types, python);
-    if (!qwen_schema_accepts(*schema, nlohmann::json::parse(value.dump())) &&
-        qwen_schema_accepts(*schema, nlohmann::json(text))) {
-        return text;
-    }
-    return value;
-}
+// qwen_parameter_value lives in tool_parser.{h,cpp} so ChatCodec and SseEmitter
+// share one canonical parameter coercion rule.
 
 bool tool_declared(const nlohmann::json & tools, const std::string & name) {
     if (!tools.is_array()) return false;
@@ -764,9 +654,14 @@ size_t raw_value_end(const std::string & text, size_t pos, const std::string & c
 // they accept and never look back, so a value cannot stretch over the next
 // call, and a reply neither reads goes to the heuristic reader.
 bool parse_qwen_calls(const std::string & text, size_t start, const nlohmann::json & tools,
-                      bool python, std::vector<ChatToolCall> & calls) {
+                      bool python, std::vector<ChatToolCall> & calls, bool allow_adjacent = false,
+                      const std::vector<size_t> * structural_openers = nullptr) {
     static const std::string kOpen = "<tool_call>\n<function=", kParam = "<parameter=",
                              kParamEnd = "\n</parameter>\n", kClose = "</function>\n</tool_call>";
+    const auto opener_ok = [&](size_t p) {
+        return structural_openers == nullptr ||
+               std::binary_search(structural_openers->begin(), structural_openers->end(), p);
+    };
     const auto read = [&](bool skip_quoted) {
         size_t pos = start;
         const auto at = [&](size_t p, const std::string & token) { return text.compare(p, token.size(), token) == 0; };
@@ -780,8 +675,10 @@ bool parse_qwen_calls(const std::string & text, size_t start, const nlohmann::js
             return true;
         };
         calls.clear();
+        std::optional<QuotedCall> quoted;
+        if (skip_quoted) quoted.emplace(text, pos, "<function=", "</function>");
         while (true) {
-            if (!at(pos, kOpen)) return false;
+            if (!opener_ok(pos) || !at(pos, kOpen)) return false;
             pos += kOpen.size();
             ChatToolCall call;
             if (!read_name(call.name) || !tool_declared(tools, call.name)) return false;
@@ -791,8 +688,8 @@ bool parse_qwen_calls(const std::string & text, size_t start, const nlohmann::js
                 pos += kParam.size();
                 std::string key;
                 if (!read_name(key) || call.arguments.contains(key)) return false;
-                QuotedCall quoted(text, pos, "<function=", "</function>");
-                const size_t end = raw_value_end(text, pos, kParamEnd, kParam, kClose, skip_quoted ? &quoted : nullptr);
+                if (quoted) quoted->reset(pos);
+                const size_t end = raw_value_end(text, pos, kParamEnd, kParam, kClose, quoted ? &*quoted : nullptr);
                 if (end == std::string::npos) return false;
                 call.arguments[key] = qwen_parameter_value(text.substr(pos, end - pos), properties, key, python);
                 pos = end + kParamEnd.size();
@@ -800,8 +697,11 @@ bool parse_qwen_calls(const std::string & text, size_t start, const nlohmann::js
             if (!at(pos, kClose)) return false;
             pos += kClose.size();
             calls.push_back(std::move(call));
-            if (at(pos, "\n<tool_call>")) {
+            if (at(pos, "\n<tool_call>") && opener_ok(pos + 1)) {
                 ++pos;
+                continue;
+            }
+            if (allow_adjacent && at(pos, "<tool_call>") && opener_ok(pos)) {
                 continue;
             }
             return python_strip(text.substr(pos)).empty();
@@ -870,6 +770,228 @@ bool QwenCodec::parse_turn(const std::string & turn, size_t close, const nlohman
     return call == std::string::npos ||
            parse_qwen_calls(rest, call, tools, version_ == QwenVersion::k35, out.tool_calls);
 }
+
+// Qwen4 (`qwen4/1`): separate from Qwen3.5/3.6/3.8. Emits a dedicated leading system turn with
+// `Reasoning effort is set to <effort>.` (xhigh / high / low / off), compact `<think>...</think>`
+// and `<tool_call>...</tool_call>` control tokens (type=3 in Qwen4 GGUFs), and `<|im_start|>tool\n` turns.
+const char kQwen4ToolsHeader[] =
+    "# Tools\n\nYou may call one or more functions to assist with the user query.\n\n"
+    "You are provided with function signatures within <tools></tools> XML tags:\n<tools>\n";
+const char kQwen4ToolsFooterBefore[] =
+    "</tools>\n\nIf you choose to call a function, use exactly this format:\n";
+const char kQwen4ToolsFooterMiddle[] =
+    "\n<function={function-name}>\n<parameter={parameter-name}>\n{parameter-value}\n"
+    "</parameter>\n</function>\n";
+
+class Qwen4Codec final : public ChatCodec {
+public:
+    const std::string & id() const override {
+        static const std::string kId = "qwen4/1";
+        return kId;
+    }
+    std::vector<std::string> tool_call_openers() const override { return {"<tool_call>"}; }
+    std::string template_effort(const std::string & tier) const override {
+        if (tier == "low" || tier == "minimal") return "low";
+        if (tier == "x-high" || tier == "xhigh" || tier == "max") return "xhigh";
+        return "high";
+    }
+    std::string default_effort() const override { return "high"; }
+    bool off_disables_thinking() const override { return true; }
+    std::vector<std::string> effort_tiers() const override { return {"low", "high", "xhigh"}; }
+
+    bool render(const ChatCodecInput & input, RenderedPrompt & out, std::string & error) const override {
+        out = RenderedPrompt();
+        if (!input.messages || input.messages->empty()) {
+            error = "No messages provided.";
+            return false;
+        }
+        const auto & messages = *input.messages;
+        out.messages.assign(messages.size(), MessageLayout());
+        out.markup = {"<think>", "</think>", "<tool_call>", "</tool_call>", "<tool_response>", "</tool_response>"};
+        PromptWriter w(out);
+        const auto open = [&](const std::string & role) {
+            w.control("<|im_start|>");
+            w.text(role);
+        };
+        const auto close = [&]() {
+            w.control("<|im_end|>");
+            w.text("\n");
+        };
+
+        const std::string effort = !input.enable_thinking
+            ? std::string("off")
+            : (input.reasoning_effort.empty() ? std::string("high") : template_effort(input.reasoning_effort));
+        const bool has_tools = input.tools && input.tools->is_array() && !input.tools->empty();
+        if (has_tools) out.tools.begin = w.at();
+        open("system\n");
+        w.text("Reasoning effort is set to " + effort + ".");
+        if (has_tools) {
+            w.text("\n\n");
+            w.text(kQwen4ToolsHeader);
+            for (const auto & tool : openai_tool_definitions(*input.tools)) {
+                w.data(python_json_dumps(tool));
+                w.text("\n");
+            }
+            w.text(kQwen4ToolsFooterBefore);
+            w.control("<tool_call>");
+            w.text(kQwen4ToolsFooterMiddle);
+            w.control("</tool_call>");
+        }
+        close();
+        if (has_tools) out.tools.end = w.at();
+
+        size_t last_user = messages.size();
+        for (size_t i = messages.size(); i-- > 0;) {
+            if (messages[i].role == "user") { last_user = i; break; }
+        }
+        const bool preserve = input.preserve_thinking != 0;
+
+        for (size_t i = 0; i < messages.size(); ++i) {
+            const ChatMessage & message = messages[i];
+            MessageLayout & layout = out.messages[i];
+            const std::string role_name = message.role == "developer" ? std::string("system") : message.role;
+            layout.turn.begin = w.at();
+            if (role_name == "system" || role_name == "user") {
+                open(role_name + "\n");
+                w.content(message.content, input.image_marker, layout.content);
+                close();
+            } else if (role_name == "assistant" && message.tool_calls_replayed) {
+                open("assistant\n");
+                w.generated_text(message.content, layout.content);
+                close();
+            } else if (role_name == "assistant") {
+                const bool shows_thinking = preserve || (last_user < messages.size() && i >= last_user);
+                TurnMemory::Turn generated;
+                if (shows_thinking && input.memory && input.memory->lookup(message, w.context(), generated)) {
+                    w.control("<|im_start|>");
+                    const size_t role_line = generated.text.find('\n') + 1;
+                    w.generated(generated, message.content, role_line,
+                                generated.text.compare(role_line, std::strlen("<think>"), "<think>") == 0,
+                                layout.content);
+                    close();
+                    layout.turn.end = w.at();
+                    continue;
+                }
+                const std::string reasoning = shows_thinking ? python_strip(message.reasoning_content) : std::string();
+                const std::string content = python_strip(message.content);
+                open("assistant\n");
+                w.control("<think>");
+                w.data(reasoning);
+                w.control("</think>");
+                w.content(content, input.image_marker, layout.content);
+                for (const auto & call : message.tool_calls) {
+                    w.control("<tool_call>");
+                    w.text("\n<function=");
+                    w.data(call.name);
+                    w.text(">\n");
+                    if (call.arguments.is_object()) {
+                        for (auto it = call.arguments.begin(); it != call.arguments.end(); ++it) {
+                            w.text("<parameter=");
+                            w.data(it.key());
+                            w.text(">\n");
+                            const auto & value = it.value();
+                            if (value.is_string()) w.data(value.get<std::string>());
+                            else w.data(python_json_dumps(value));
+                            w.text("\n</parameter>\n");
+                        }
+                    }
+                    w.text("</function>\n");
+                    w.control("</tool_call>");
+                }
+                close();
+            } else if (role_name == "tool") {
+                open("tool\n");
+                w.content(message.content, input.image_marker, layout.content);
+                w.text("\n");
+                close();
+            } else {
+                error = "Unexpected message role.";
+                return false;
+            }
+            layout.turn.end = w.at();
+        }
+
+        if (input.add_generation_prompt) {
+            out.context = w.context();
+            open("assistant\n");
+            w.control("<think>");
+            if (!input.enable_thinking) w.control("</think>");
+        }
+        return true;
+    }
+
+    bool parse_tool_calls(const std::string & block, const nlohmann::json & tools,
+                          ToolParseResult & out) const override {
+        std::vector<ChatToolCall> calls;
+        if (!parse_qwen_calls(block, 0, tools, /*python=*/false, calls, /*allow_adjacent=*/true)) return false;
+        out = {};
+        for (auto & call : calls) {
+            out.tool_calls.push_back({new_tool_call_id(), std::move(call.name), call.arguments.dump()});
+        }
+        return true;
+    }
+
+    bool parse_turn(const std::string & turn, const nlohmann::json & tools,
+                    ChatMessage & out) const override {
+        const size_t close = turn.find("</think>");
+        const size_t rest_from = (starts_with(turn, "<think>") && close != std::string::npos) ? close + 8 : 0;
+        const size_t call = turn.find("<tool_call>", rest_from);
+        const size_t call_rel = call == std::string::npos ? std::string::npos : call - rest_from;
+        return parse_turn(turn, close, call_rel, tools, out);
+    }
+
+    bool generated_turn(const std::string & rendered, const std::vector<int32_t> & prompt_tokens,
+                        const std::vector<int32_t> & generated, const Tokenizer & tokenizer,
+                        const nlohmann::json & tools, ChatMessage & message,
+                        TurnMemory::Turn & turn) const override {
+        static const std::string kRole = "<|im_start|>assistant\n";
+        const size_t role = rendered.rfind(kRole);
+        const int32_t im_start = tokenizer.token_to_id("<|im_start|>");
+        const auto start = std::find(prompt_tokens.rbegin(), prompt_tokens.rend(), im_start);
+        if (role == std::string::npos || im_start < 0 || start == prompt_tokens.rend()) return false;
+        turn.tokens.assign(start.base(), prompt_tokens.end());
+        turn.tokens.insert(turn.tokens.end(), generated.begin(), generated.end());
+        turn.text = rendered.substr(role + std::strlen("<|im_start|>")) + tokenizer.decode(generated);
+        if (tokenizer.decode(turn.tokens) != turn.text) return false;
+        const size_t role_line = std::strlen("assistant\n");
+        const size_t close = think_close_at(turn.text, turn.tokens, tokenizer);
+        turn.think_end = close;
+        const bool has_think = turn.text.compare(role_line, 7, "<think>") == 0 && close != std::string::npos;
+        const size_t rest_from = has_think ? close + 8 : role_line;
+        std::vector<size_t> openers;
+        const bool by_token = collect_tool_call_openers(
+            turn.tokens, tokenizer, rest_from, has_think ? close : std::string::npos, openers);
+        const size_t call_rel = by_token
+            ? (openers.empty() ? std::string::npos : openers.front())
+            : [&]() {
+                const size_t c = turn.text.find("<tool_call>", rest_from);
+                return c == std::string::npos ? std::string::npos : c - rest_from;
+            }();
+        if (!parse_turn(turn.text.substr(role_line), close == std::string::npos ? close : close - role_line,
+                        call_rel, tools, message, by_token ? &openers : nullptr)) {
+            return false;
+        }
+        turn.reasoning = message.reasoning_content;
+        return true;
+    }
+
+private:
+    bool parse_turn(const std::string & turn, size_t close, size_t call, const nlohmann::json & tools,
+                    ChatMessage & out, const std::vector<size_t> * structural_openers = nullptr) const {
+        out = {};
+        out.role = "assistant";
+        std::string rest = turn;
+        if (starts_with(turn, "<think>")) {
+            if (close == std::string::npos) return false;
+            out.reasoning_content = python_strip(turn.substr(7, close - 7));
+            rest = turn.substr(close + 8);
+        }
+        out.content = python_strip(rest.substr(0, call));
+        return call == std::string::npos ||
+               parse_qwen_calls(rest, call, tools, /*python=*/false, out.tool_calls,
+                                /*allow_adjacent=*/true, structural_openers);
+    }
+};
 
 
 // DeepSeek V4 and V4.1: encoding/encoding_dsv4.py in deepseek-ai/DeepSeek-V4-Flash-0731
@@ -1778,6 +1900,7 @@ std::string lucebox_effort_tier(const std::string & word) {
 std::string ChatCodec::effort_tier(const std::string & word) const { return lucebox_effort_tier(word); }
 
 std::unique_ptr<ChatCodec> make_chat_codec(const std::string & name) {
+    if (name == "qwen4") return std::make_unique<Qwen4Codec>();
     if (name == "qwen3.8") return std::make_unique<QwenCodec>(QwenVersion::k38);
     if (name == "qwen3.6") return std::make_unique<QwenCodec>(QwenVersion::k36);
     if (name == "qwen3.5") return std::make_unique<QwenCodec>(QwenVersion::k35);
@@ -1798,7 +1921,7 @@ std::string default_chat_codec_for_arch(const std::string & arch) {
 }
 
 const std::vector<std::string> & chat_codec_names() {
-    static const std::vector<std::string> kNames = {"qwen3.8", "qwen3.6", "qwen3.5", "deepseek4.1", "deepseek4", "inkling2"};
+    static const std::vector<std::string> kNames = {"qwen4", "qwen3.8", "qwen3.6", "qwen3.5", "deepseek4.1", "deepseek4", "inkling2"};
     return kNames;
 }
 

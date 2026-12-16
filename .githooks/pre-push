@@ -13,8 +13,10 @@ import sys
 from pathlib import Path
 
 ZERO_SHA = "0" * 40
+RUFF_INCLUDED_FILES = {
+    "conftest.py",
+}
 RUFF_INCLUDED_PREFIXES = (
-    "harness/",
     "scripts/",
     "server/test/python/",
     ".github/ci/",
@@ -80,7 +82,7 @@ def is_ruff_gated(path: str) -> bool:
         return False
     if RUFF_EXCLUDED_PARTS.intersection(Path(path).parts):
         return False
-    return path == "conftest.py" or path.startswith(RUFF_INCLUDED_PREFIXES)
+    return path in RUFF_INCLUDED_FILES or path.startswith(RUFF_INCLUDED_PREFIXES)
 
 
 def is_workflow_yaml(path: str) -> bool:

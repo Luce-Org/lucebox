@@ -589,12 +589,16 @@ add_library(luce_common STATIC
     src/qwen4exp/qwen4exp_loader.cpp
     src/qwen4exp/qwen4exp_cache.cpp
     src/qwen4exp/qwen4exp_graph.cpp
-    src/qwen4exp/qwen4exp_seq_engine.cpp
+    src/qwen4exp/qwen4exp_batch_engine.cpp
     src/qwen4exp/qwen4exp_backend.cpp
     src/qwen4exp/qwen4exp_hot.cpp
     src/inkling2/inkling2_loader.cpp
     src/inkling2/inkling2_cache.cpp
     src/inkling2/inkling2_graph.cpp
+    src/inkling2/inkling2_2dsd_draft.cpp
+    src/inkling2/inkling2_2dsd_graph.cpp
+    src/inkling2/inkling2_2dsd_executor.cpp
+    src/inkling2/inkling2_seq_engine.cpp
     src/inkling2/inkling2_backend.cpp
     src/common/parallel_upload.cpp
     src/draft/draft_gguf_loader.cpp
@@ -631,7 +635,7 @@ add_library(luce_common STATIC
     src/deepseek4/deepseek4_snapshot.cpp
     src/deepseek4/deepseek4_roctx.cpp
     src/deepseek4/deepseek4_paged_cache.cpp
-    src/deepseek4/deepseek4_seq_engine.cpp
+    src/deepseek4/deepseek4_batch_engine.cpp
     src/deepseek4/deepseek4_backend.cpp
     src/deepseek4/deepseek4_daemon.cpp
     src/deepseek4/deepseek4_layer_split_adapter.cpp
@@ -656,7 +660,6 @@ add_library(luce_common STATIC
     src/deepseek4/deepseek4_image_policy.cpp
     src/server/image_input.cpp
     src/flashprefill_q8.cpp
-    src/kv_cache.cpp
     src/kv_quant.cpp
     src/delta_net_chunked.cpp
     src/delta_net_specla.cpp
@@ -671,22 +674,23 @@ add_library(luce_common STATIC
     src/common/dynamic_backend.cpp
     src/common/domino_head.cpp
     src/common/dspark_head.cpp
-    src/common/dflash2_head.cpp
-    src/common/dflash2_batch.cpp
+    src/common/dflash/dflash2_head.cpp
+    src/common/dflash/dflash2_batch.cpp
     src/common/target_shard_ipc.cpp
     src/common/target_shard_ipc_daemon.cpp
-    src/common/dflash_feature_ring.cpp
-    src/common/dflash_capture.cpp
-    src/common/dflash_draft_ipc.cpp
-    src/common/dflash_draft_ipc_daemon.cpp
+    src/common/dflash/dflash_feature_ring.cpp
+    src/common/dflash/dflash_capture.cpp
+    src/common/dflash/dflash_draft_ipc.cpp
+    src/common/dflash/dflash_draft_ipc_daemon.cpp
     src/common/pflash_drafter_ipc.cpp
-    src/common/dflash_draft_graph.cpp
-    src/common/dflash_draft_kv.cpp
+    src/common/dflash/dflash_draft_graph.cpp
+    src/common/dflash/dflash_draft_kv.cpp
     src/common/draft_swa.cpp
-    src/common/dflash_spec_decode.cpp
-    src/common/concurrency/paged_kv_pool.cpp
-    src/common/concurrency/seq_slot_manager.cpp
-    src/common/concurrency/paged_kv_offload.cpp
+    src/common/dflash/dflash_spec_decode.cpp
+    src/common/batching/paged_kv_pool.cpp
+    src/common/batching/batch_slot_manager.cpp
+    src/common/batching/paged_kv_offload.cpp
+    src/common/batching/kv_slot_residency.cpp
     src/common/layer_split_backend.cpp
     src/common/layer_split_runtime.cpp
     src/qwen35/graph_builders.cpp
@@ -718,7 +722,7 @@ add_library(luce_common STATIC
     src/qwen35/qwen35_image_prompt.cpp
     src/qwen35/qwen35_vision.cpp
     src/qwen35/qwen35_tensor_parallel.cpp
-    src/qwen35/concurrency/qwen35_seq_engine.cpp
+    src/qwen35/batching/qwen35_batch_engine.cpp
     src/qwen35/qwen35_layer_split_adapter.cpp
     src/qwen35/qwen35_dflash_target.cpp
     src/qwen35/qwen35_layer_split_dflash_target.cpp
@@ -763,17 +767,17 @@ add_library(luce_common STATIC
     src/server/pflash_unified.cpp
     src/server/response_error.cpp
     src/server/sse_emitter.cpp
-    src/server/kv/chat_boundaries.cpp
-    src/server/kv/checkpoint_store.cpp
-    src/server/kv/cuts.cpp
-    src/server/kv/kv_cache.cpp
-    src/server/kv/shared_prefixes.cpp
-    src/server/kv/prefix_pins.cpp
-    src/server/kv/prefix_hash.cpp
-    src/server/kv/prefix_cache.cpp
+    src/common/kv/chat_boundaries.cpp
+    src/common/kv/checkpoint_store.cpp
+    src/common/kv/cuts.cpp
+    src/common/kv/kv_cache.cpp
+    src/common/kv/shared_prefixes.cpp
+    src/common/kv/prefix_pins.cpp
+    src/common/kv/prefix_hash.cpp
+    src/common/kv/prefix_cache.cpp
     src/server/pin_friendly_prompt.cpp
-    src/server/kv/disk_prefix_cache.cpp
-    src/server/kv/disk_store.cpp
+    src/common/kv/disk_prefix_cache.cpp
+    src/common/kv/disk_store.cpp
     # ── Jinja chat-template engine (vendored under deps/llama.cpp/common/) ──
     # Used by render_chat_template_jinja() to support --chat-template-file
     # in luce_server. Mirrors llama.cpp's common_chat_template plumbing.
@@ -1180,9 +1184,10 @@ if(LUCE_TESTS)
     set(_luce_cpu_ctest_names
         deepseek4_unit
         test_glm5_unit
-        test_seq_slot_manager
-        test_seq_engine_contract
-        test_seq_batch_plan
+        test_batch_slot_manager
+        test_batch_engine_contract
+        test_batch_plan
+        test_batching_templates
         test_client_send_buffer
         test_ds4_mix_fitter
         test_ds4v_image_assembly
@@ -1200,6 +1205,7 @@ if(LUCE_TESTS)
         test_cluster_unit
         test_platform_compat
         test_paged_kv_pool
+        test_batching_dst
         test_blocking_row_pool
         test_rope_tail
         test_kernel_qualification_core
@@ -1577,6 +1583,12 @@ if(LUCE_TESTS)
         target_link_libraries(test_fattn_mma256 PRIVATE ggml-cpu)
         list(APPEND _raw_unit_test_targets test_fattn_mma256)
 
+        if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/test/unit/test_fattn_rdna_maskless_causal.cpp")
+            luce_add_ggml_gpu_executable(test_fattn_rdna_maskless_causal test/unit/test_fattn_rdna_maskless_causal.cpp)
+            target_compile_definitions(test_fattn_rdna_maskless_causal PRIVATE GGML_USE_HIP)
+            list(APPEND _raw_unit_test_targets test_fattn_rdna_maskless_causal)
+        endif()
+
         # Sparse-mask flash attention (ggml_flash_attn_ext_set_sparse_mask): skipping the KV tiles every query masks
         # out is bit-identical over the DFlash drafter's ring layouts.
         luce_add_ggml_gpu_executable(test_fattn_sparse_mask_gpu test/unit/test_fattn_sparse_mask_gpu.cpp)
@@ -1785,6 +1797,17 @@ if(LUCE_TESTS)
         target_link_libraries(test_qn_split_fusions PRIVATE
             ggml ${LUCE_GGML_BACKEND_TARGET} ggml-base)
         # Registered through the CppUnit list below.
+    endif()
+    if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/test/unit/test_hc_boundary.cpp")
+        # GGML_OP_HC_BOUNDARY (qwen4exp K1/K2) CPU + CUDA/HIP gate: F64 accuracy,
+        # T=1..8 width invariance, and S2 pre-quantized Q8_1 MMVQ parity.
+        add_executable(test_hc_boundary test/unit/test_hc_boundary.cpp)
+        target_include_directories(test_hc_boundary PRIVATE
+            ${CMAKE_CURRENT_SOURCE_DIR}/deps/llama.cpp/ggml/include
+            ${CMAKE_CURRENT_SOURCE_DIR}/deps/llama.cpp/ggml/src)
+        target_link_libraries(test_hc_boundary PRIVATE
+            ggml ${LUCE_GGML_BACKEND_TARGET} ggml-base ggml-cpu)
+        list(APPEND _raw_unit_test_targets test_hc_boundary)
     endif()
     if(LUCE_GPU_BACKEND STREQUAL "hip" AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/test/unit/test_ds4_moe_combine_cuda.cpp")
         add_executable(test_ds4_moe_combine_cuda test/unit/test_ds4_moe_combine_cuda.cpp)
@@ -2367,7 +2390,7 @@ if(LUCE_TESTS)
     endif()
     if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/test/smoke/smoke_inkling2_forward.cpp")
         add_executable(smoke_inkling2_forward test/smoke/smoke_inkling2_forward.cpp)
-        target_include_directories(smoke_inkling2_forward PRIVATE ${LUCE_SRC_INCLUDE_DIRS})
+        target_include_directories(smoke_inkling2_forward PRIVATE ${LUCE_SRC_INCLUDE_DIRS} ${CMAKE_CURRENT_SOURCE_DIR}/test)
         target_link_libraries(smoke_inkling2_forward PRIVATE luce_common ggml ${LUCE_GGML_BACKEND_TARGET})
     endif()
     if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/test/smoke/smoke_qwen4exp_batched.cpp")
@@ -2375,10 +2398,10 @@ if(LUCE_TESTS)
         target_include_directories(smoke_qwen4exp_batched PRIVATE ${LUCE_SRC_INCLUDE_DIRS} ${CMAKE_CURRENT_SOURCE_DIR}/test)
         target_link_libraries(smoke_qwen4exp_batched PRIVATE luce_common ggml ${LUCE_GGML_BACKEND_TARGET})
     endif()
-    if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/test/unit/test_qwen4exp_seq_engine.cpp")
-        add_executable(test_qwen4exp_seq_engine test/unit/test_qwen4exp_seq_engine.cpp)
-        target_include_directories(test_qwen4exp_seq_engine PRIVATE ${LUCE_SRC_INCLUDE_DIRS} ${CMAKE_CURRENT_SOURCE_DIR}/test)
-        target_link_libraries(test_qwen4exp_seq_engine PRIVATE luce_common ggml ${LUCE_GGML_BACKEND_TARGET})
+    if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/test/unit/test_qwen4exp_batch_engine.cpp")
+        add_executable(test_qwen4exp_batch_engine test/unit/test_qwen4exp_batch_engine.cpp)
+        target_include_directories(test_qwen4exp_batch_engine PRIVATE ${LUCE_SRC_INCLUDE_DIRS} ${CMAKE_CURRENT_SOURCE_DIR}/test)
+        target_link_libraries(test_qwen4exp_batch_engine PRIVATE luce_common ggml ${LUCE_GGML_BACKEND_TARGET})
     endif()
     if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/test/unit/test_vs_oracle.cpp")
         add_executable(test_vs_oracle test/unit/test_vs_oracle.cpp)
@@ -2450,7 +2473,7 @@ if(LUCE_TESTS)
             test/unit/test_deepseek4_page_layout.cpp
             test/unit/test_deepseek4_paged_cache.cpp
             src/deepseek4/deepseek4_paged_cache.cpp
-            src/common/concurrency/paged_kv_pool.cpp)
+            src/common/batching/paged_kv_pool.cpp)
         target_compile_definitions(test_paged_kv_pool PRIVATE LUCE_DS4_PLAN_ONLY=1)
         target_include_directories(test_paged_kv_pool PRIVATE
             ${CMAKE_CURRENT_SOURCE_DIR}/src)
@@ -2468,22 +2491,45 @@ if(LUCE_TESTS)
         find_package(Threads REQUIRED)
         target_link_libraries(test_ds4_engram PRIVATE Threads::Threads)
     endif()
-    if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/test/unit/test_seq_slot_manager.cpp")
+    if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/test/unit/test_batch_slot_manager.cpp")
         # Host-side slot bookkeeping test (concurrent serving): no GPU.
-        add_executable(test_seq_slot_manager
-            test/unit/test_seq_slot_manager.cpp
-            src/common/concurrency/seq_slot_manager.cpp
-            src/common/concurrency/paged_kv_pool.cpp)
-        target_include_directories(test_seq_slot_manager PRIVATE
+        add_executable(test_batch_slot_manager
+            test/unit/test_batch_slot_manager.cpp
+            src/common/batching/batch_slot_manager.cpp
+            src/common/batching/paged_kv_pool.cpp)
+        target_include_directories(test_batch_slot_manager PRIVATE
             ${CMAKE_CURRENT_SOURCE_DIR}/src)
-        list(APPEND _raw_unit_test_targets test_seq_slot_manager)
+        list(APPEND _raw_unit_test_targets test_batch_slot_manager)
     endif()
-    if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/test/unit/test_seq_engine_contract.cpp")
-        # SeqEngine conformance checker + the fakes that prove it bites: no GPU.
-        add_executable(test_seq_engine_contract test/unit/test_seq_engine_contract.cpp)
-        target_include_directories(test_seq_engine_contract PRIVATE
+    if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/test/unit/test_batching_dst.cpp")
+        # Tier 0 deterministic simulation test over PagedKvPool, BatchSlotManager,
+        # plan_prefill_slices_in_place, StagedAppends, and BasicPrefixCaptureTxn: pure CPU.
+        add_executable(test_batching_dst
+            test/unit/test_batching_dst.cpp
+            src/common/batching/batch_slot_manager.cpp
+            src/common/batching/paged_kv_pool.cpp)
+        target_include_directories(test_batching_dst PRIVATE
             ${CMAKE_CURRENT_SOURCE_DIR}/src)
-        list(APPEND _raw_unit_test_targets test_seq_engine_contract)
+    endif()
+    if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/test/unit/test_batch_engine_contract.cpp")
+        # BatchEngine conformance checker + the fakes that prove it bites: no GPU.
+        add_executable(test_batch_engine_contract test/unit/test_batch_engine_contract.cpp)
+        target_include_directories(test_batch_engine_contract PRIVATE
+            ${CMAKE_CURRENT_SOURCE_DIR}/src)
+        list(APPEND _raw_unit_test_targets test_batch_engine_contract)
+    endif()
+    if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/test/unit/test_batching_templates.cpp")
+        # Centralized MoE vs Dense batching policy, validation, and contract tests: CPU only.
+        add_executable(test_batching_templates
+            test/unit/test_batching_templates.cpp
+            src/common/batching/batch_slot_manager.cpp
+            src/common/batching/paged_kv_pool.cpp)
+        target_include_directories(test_batching_templates PRIVATE
+            ${CMAKE_CURRENT_SOURCE_DIR}/src
+            ${CMAKE_CURRENT_SOURCE_DIR}/test
+            ${CMAKE_CURRENT_SOURCE_DIR}/deps/llama.cpp/ggml/include)
+        target_link_libraries(test_batching_templates PRIVATE ggml)
+        list(APPEND _raw_unit_test_targets test_batching_templates)
     endif()
     if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/test/unit/test_parallel_prefix_txn.cpp")
         # Host-only ownership tests for the scheduler/cache capture ticket.
@@ -2536,12 +2582,12 @@ if(LUCE_TESTS)
             luce_common ggml ${LUCE_GGML_BACKEND_TARGET})
         list(APPEND _raw_unit_test_targets test_draft_swa_multilane)
     endif()
-    if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/test/unit/test_seq_batch_plan.cpp")
+    if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/test/unit/test_batch_plan.cpp")
         # Pure-host tests for model-neutral token-budget/FIFO planning.
-        add_executable(test_seq_batch_plan test/unit/test_seq_batch_plan.cpp)
-        target_include_directories(test_seq_batch_plan PRIVATE
+        add_executable(test_batch_plan test/unit/test_batch_plan.cpp)
+        target_include_directories(test_batch_plan PRIVATE
             ${CMAKE_CURRENT_SOURCE_DIR}/src)
-        list(APPEND _raw_unit_test_targets test_seq_batch_plan)
+        list(APPEND _raw_unit_test_targets test_batch_plan)
     endif()
     if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/test/unit/test_tool_checks.cpp")
         # Tool-use check decisions on OpenAI chat JSON: no model, no GPU.
@@ -2681,51 +2727,6 @@ if(LUCE_TESTS)
         set_tests_properties(server_unit_entrypoint PROPERTIES LABELS cpu)
     endif()
 
-    set(_pi_timeout_test "${CMAKE_CURRENT_SOURCE_DIR}/../harness/tests/test_run_pi_timeout.sh")
-    set(_pi_launcher "${CMAKE_CURRENT_SOURCE_DIR}/../harness/clients/run_pi.sh")
-    if(UNIX AND EXISTS "${_pi_timeout_test}" AND EXISTS "${_pi_launcher}")
-        add_test(
-            NAME server_unit_pi_harness_timeout
-            COMMAND bash "${_pi_timeout_test}" "${_pi_launcher}")
-        set_tests_properties(server_unit_pi_harness_timeout PROPERTIES LABELS cpu)
-    endif()
-    unset(_pi_timeout_test)
-    unset(_pi_launcher)
-
-    set(_omp_config_test
-        "${CMAKE_CURRENT_SOURCE_DIR}/../harness/tests/test_run_omp_config.sh")
-    set(_omp_launcher "${CMAKE_CURRENT_SOURCE_DIR}/../harness/clients/run_omp.sh")
-    if(UNIX AND EXISTS "${_omp_config_test}" AND EXISTS "${_omp_launcher}")
-        add_test(
-            NAME server_unit_omp_harness_config
-            COMMAND bash "${_omp_config_test}" "${_omp_launcher}")
-        set_tests_properties(server_unit_omp_harness_config PROPERTIES LABELS cpu)
-    endif()
-    unset(_omp_config_test)
-    unset(_omp_launcher)
-
-    set(_backend_pair_summary_test
-        "${CMAKE_CURRENT_SOURCE_DIR}/../harness/tests/test_summarize_backend_pair.py")
-    find_program(_harness_python3 python3)
-    if(_harness_python3 AND EXISTS "${_backend_pair_summary_test}")
-        add_test(
-            NAME server_unit_backend_pair_summary
-            COMMAND "${_harness_python3}" "${_backend_pair_summary_test}")
-        set_tests_properties(server_unit_backend_pair_summary PROPERTIES LABELS cpu)
-    endif()
-    unset(_backend_pair_summary_test)
-    unset(_harness_python3 CACHE)
-
-    set(_client_timeout_test
-        "${CMAKE_CURRENT_SOURCE_DIR}/../harness/tests/test_client_launcher_timeouts.sh")
-    if(UNIX AND EXISTS "${_client_timeout_test}")
-        add_test(
-            NAME server_unit_client_harness_timeouts
-            COMMAND bash "${_client_timeout_test}")
-        set_tests_properties(server_unit_client_harness_timeouts PROPERTIES LABELS cpu)
-    endif()
-    unset(_client_timeout_test)
-
     add_executable(test_ggml_meta_split_layout test/unit/test_ggml_meta_split_layout.cpp)
     target_include_directories(test_ggml_meta_split_layout PRIVATE
         ${CMAKE_CURRENT_SOURCE_DIR}/deps/llama.cpp/ggml/include
@@ -2784,6 +2785,15 @@ if(LUCE_TESTS)
                 LABELS gpu SKIP_RETURN_CODE 77
                 FIXTURES_REQUIRED gdn_single_commit_gpu_digest)
         endforeach()
+        foreach(_gdn_parts kr ksr)
+            add_test(NAME gdn_single_commit_gpu_${_gdn_parts}_nographs
+                COMMAND test_gdn_single_commit_gpu --parts ${_gdn_parts}
+                        --digest-expect ${_gdn_commit_digest})
+            set_tests_properties(gdn_single_commit_gpu_${_gdn_parts}_nographs PROPERTIES
+                LABELS gpu SKIP_RETURN_CODE 77
+                ENVIRONMENT "GGML_CUDA_DISABLE_GRAPHS=1"
+                FIXTURES_REQUIRED gdn_single_commit_gpu_digest)
+        endforeach()
         unset(_gdn_parts)
         unset(_gdn_commit_digest)
     endif()
@@ -2813,6 +2823,7 @@ if(LUCE_TESTS)
             test/unit/test_model_routing.cpp
             test/unit/test_luce_engine.cpp
             test/unit/test_paged_kv_offload.cpp
+            test/unit/test_kv_slot_residency.cpp
             test/unit/test_anchor_params.cpp
             test/unit/test_derived_scalars.cpp
             test/unit/test_adaptive_spec_width.cpp
@@ -2825,6 +2836,7 @@ if(LUCE_TESTS)
             test/unit/test_tool_call_tags.cpp
             test/unit/test_gbnf.cpp
             test/unit/test_ds4_spec_sampling.cpp
+            test/unit/test_inkling2_top_cands.cpp
             test/unit/test_penalty_history.cpp
             test/unit/test_chain_sampled_verify.cpp
             test/unit/test_ds4_env.cpp
@@ -2863,17 +2875,13 @@ if(LUCE_TESTS)
             test/unit/test_pooled_snapshot_blob.cpp
             test/unit/test_kvflash_placement.cpp
             test/unit/test_kvflash_pool_sizing.cpp
-            test/unit/test_kvflash_qk.cpp
             test/unit/test_kvflash_pflash_map.cpp
-            test/unit/test_kvflash_exact_mass.cpp
             test/unit/test_kvflash_fused_mass.cpp
-            test/unit/test_kvflash_gpu_mass.cpp
-            test/unit/test_kvflash_uq.cpp
             test/unit/test_kvflash_pager_recall.cpp
             test/unit/test_kvflash_pager_reselect_fence.cpp
             test/unit/test_kvflash_pager_clean_evict.cpp
             test/unit/test_kvflash_prefill_reselect.cpp
-            test/unit/test_kvflash_m4_reuse.cpp
+            test/unit/test_kvflash_think_rewind.cpp
             test/unit/test_kvflash_pin_preamble.cpp
             test/unit/test_qwen35moe_routing_stats.cpp
             test/unit/test_qwen35moe_expert_placement.cpp
@@ -2881,7 +2889,8 @@ if(LUCE_TESTS)
             test/unit/test_mmq_streamk_schedule.cpp
             test/unit/test_moe_hybrid_storage.cpp
             test/unit/test_meta_buffer_oom.cpp
-            test/unit/test_tensor_file_reader.cpp)
+            test/unit/test_tensor_file_reader.cpp
+            test/unit/test_context_prune.cpp)
         # Swap groups are POSIX only (flock, kill, sockets).
         if(NOT WIN32)
             list(APPEND _server_unit_sources test/unit/test_swap_group.cpp)
@@ -3131,6 +3140,7 @@ if(LUCE_TESTS)
         test_rms_norm_hip
         test_rope_tail
         test_paged_kv_pool
+        test_batching_dst
         test_ds4_engram
         test_ggml_host_mailbox_cuda
         test_rocmfp3_mix_registry
@@ -3430,6 +3440,16 @@ if(LUCE_TESTS)
         list(APPEND _luce_cpu_test_targets test_batched_gdn)
         if(TARGET check)
             add_dependencies(check test_batched_gdn)
+        endif()
+    endif()
+    if((LUCE_GPU_BACKEND STREQUAL "cuda" OR
+        LUCE_GPU_BACKEND STREQUAL "hip")
+       AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/test/unit/test_ssm_conv_step_tiled.cpp")
+        luce_add_ggml_gpu_executable(
+            test_ssm_conv_step_tiled test/unit/test_ssm_conv_step_tiled.cpp)
+        add_test(NAME ssm_conv_step_tiled COMMAND test_ssm_conv_step_tiled)
+        if(TARGET check)
+            add_dependencies(check test_ssm_conv_step_tiled)
         endif()
     endif()
     if((LUCE_GPU_BACKEND STREQUAL "cuda" OR

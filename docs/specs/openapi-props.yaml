@@ -852,11 +852,12 @@ components:
       properties:
         default:
           type: ["string", "null"]
-          enum: [null, "low", "medium", "high", "x-high", "max"]
+          enum: [null, "none", "low", "medium", "high", "x-high", "max"]
           description: |
-            Effort tier the server applies when a request enables
-            thinking without specifying `effort`. `null` means
-            no default.
+            Server default configured via `--reasoning-effort`. Applied when
+            a request omits explicit reasoning or thinking controls (`"none"`
+            disables thinking by default; `"low"`..`"max"` enables thinking at
+            that budget tier). `null` leaves thinking at the model's default.
           example: null
         supported:
           type: boolean
@@ -867,9 +868,10 @@ components:
         supported_efforts:
           type: array
           description: |
-            Effort tier values the server will recognize.
-            luce_server lists all five; other servers may
-            list a subset.
+            Effort words the active chat codec natively exposes (Qwen lists
+            all five; DeepSeek lists `low`, `high`, `max`). Request controls
+            and `--reasoning-effort` accept all five Lucebox budget tiers
+            plus `none`.
           items:
             type: string
             enum: ["low", "medium", "high", "x-high", "max"]

@@ -1,9 +1,9 @@
 // The concurrent engine's penalty history must be what the single-lane path
 // passes the sampler: the tokens generated for the request, not the prompt.
 // The concurrent slot keeps prompt + generated in sample_history (replay and
-// accounting need it); SeqSlot::penalty_history() is what the sampler reads.
+// accounting need it); BatchSlot::penalty_history() is what the sampler reads.
 #include "CppUnitTestFramework.hpp"
-#include "common/concurrency/seq_slot_manager.h"
+#include "common/batching/batch_slot_manager.h"
 #include "common/sampler.h"
 
 #include <utility>
@@ -24,9 +24,9 @@ int greedy_after_penalties(const std::vector<float> & logits, const SamplerCfg &
     return dist.size() == 1 ? dist[0].second : -1;
 }
 
-SeqSlot slot_with(const std::vector<int32_t> & prompt,
+BatchSlot slot_with(const std::vector<int32_t> & prompt,
                   const std::vector<int32_t> & generated, const SamplerCfg & cfg) {
-    SeqSlot s;
+    BatchSlot s;
     s.sampler = cfg;
     s.original_prompt_len = (int)prompt.size();
     s.prompt_len = (int)prompt.size();
@@ -46,7 +46,7 @@ TEST_CASE(PenaltyHistoryFixture, prompt_only_token_is_not_presence_penalized) {
 
     const std::vector<int32_t> prompt = {1, 5, 2, 5, 3};
     const std::vector<int32_t> generated = {7, 9};
-    const SeqSlot s = slot_with(prompt, generated, cfg);
+    const BatchSlot s = slot_with(prompt, generated, cfg);
 
     CHECK(s.penalty_history() == generated);   // what single-lane passes
     CHECK(slot_with(prompt, {}, cfg).penalty_history().empty());
@@ -55,7 +55,7 @@ TEST_CASE(PenaltyHistoryFixture, prompt_only_token_is_not_presence_penalized) {
     CHECK(greedy_after_penalties(logits, cfg, s.sample_history) == 11);
 
     // Once generated, the token is penalized like on the single-lane path.
-    const SeqSlot s2 = slot_with(prompt, {7, 5}, cfg);
+    const BatchSlot s2 = slot_with(prompt, {7, 5}, cfg);
     std::vector<float> l2(kVocab, 0.0f);
     l2[5] = 1.2f; l2[7] = 1.0f; l2[9] = 0.9f;
     CHECK(greedy_after_penalties(l2, cfg, s2.penalty_history()) == 9);
@@ -69,7 +69,7 @@ TEST_CASE(PenaltyHistoryFixture, window_matches_the_full_generated_suffix) {
     std::vector<int32_t> prompt(40, 3);
     std::vector<int32_t> generated;
     for (int i = 0; i < 20; i++) generated.push_back(i % kVocab);
-    const SeqSlot s = slot_with(prompt, generated, cfg);
+    const BatchSlot s = slot_with(prompt, generated, cfg);
 
     const std::vector<int32_t> h = s.penalty_history();
     CHECK(h.size() == 8);

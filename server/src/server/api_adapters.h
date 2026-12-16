@@ -32,12 +32,6 @@ std::vector<ChatMessage> normalize_chat_messages(
     bool replay_tool_memory = true,
     const char * text_part_separator = "");
 
-struct CompletionTokenCounts {
-    int total = 0;
-    int reasoning = 0;
-    int content = 0;
-};
-
 enum class TokenDelivery {
     kSkip,      // EOS or internal control marker — never reaches the emitter
     kThinkTag,  // thinking-boundary marker mapped to its <think> text form
@@ -49,10 +43,6 @@ enum class TokenDelivery {
 // streaming on_token callback and the non-streaming replay: the two paths
 // MUST classify identically, or the reasoning/content split diverges
 // between streamed and non-streamed responses.
-
-// Classifies one generated token for delivery to the SseEmitter, filling
-// `text` with the deliverable form for kThinkTag / kText. The streaming and
-// non-streaming paths both call it, so they split reasoning and content alike.
 TokenDelivery classify_generated_token(
         Tokenizer & tokenizer, SseEmitter & emitter,
         int32_t token, std::string & text);

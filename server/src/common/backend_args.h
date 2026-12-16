@@ -55,6 +55,9 @@ struct BackendArgs {
     // Optional: speculative decode draft model (qwen35 only)
     std::optional<std::string> draft_path;
 
+    // Optional: standalone per-layer embedding (engram) table GGUF (qwen4exp only)
+    std::optional<std::string> ple_path;
+
     // Optional: vision projector .gguf (deepseek4 only)
     std::optional<std::string> mmproj_path;
     // Optional: GPU for the vision encoder when it should not share the
@@ -82,7 +85,8 @@ struct BackendArgs {
     bool                 ds4_prefill_mode_set = false;
 
     // deepseek4-specific decode options
-    int             ds4_expert_top_k = 0;  // 0 = model default
+    int             ds4_expert_top_k     = 0;  // 0 = model default
+    int             verify_expert_budget = 0;  // 0 = off; cross-batch MoE-Spec cap on verify batches
     bool            ds4_fused_decode = false;
     bool            ds4_fused_verify_f16_kv = false;
     // Expert ownership and routing files (see docs/DS41.md); empty = unused.
@@ -108,6 +112,8 @@ struct BackendArgs {
     // Device memory an automatically sized pool leaves free for a model that
     // runs beside concurrent decode (the PFlash drafter). Bytes; 0 = none.
     long long       kv_pool_reserve_bytes = 0;
+    // Device index for the Mode 5 KVFlash residency drafter (-1 = target GPU).
+    int             kvflash_drafter_gpu = -1;
     // Device memory a model that sizes itself to its GPUs (qwen4exp) leaves
     // free for the PFlash drafter scoring beside it: on GPU pflash_reserve_gpu
     // (-1: none), its weights plus a workspace per context position.

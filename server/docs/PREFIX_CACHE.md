@@ -293,7 +293,7 @@ A shared prefix is what a client repeats at the start of every request: its
 tool schemas and system prompt, up to the first user turn, or up to where its
 projects differ. `--shared-prefix auto` (the default) keeps them across
 conversations, and with the disk cache on across restarts and model swaps
-(`server/kv/shared_prefixes`, `server/kv/prefix_pins`); with
+(`common/kv/shared_prefixes`, `common/kv/prefix_pins`); with
 `--kv-cache-dir off` the pins and the ring live in memory only.
 
 **The cut.** A request with tools, or whose prefix before the first user turn
@@ -538,7 +538,7 @@ conversations, not before.
 A backend takes part by saying what one backup holds and by dropping and
 borrowing rows (`ModelBackend::snapshot_state_bytes_estimate`,
 `snapshot_drop_kv`, `GenerateRequest::restore_kv_slot`; for concurrent
-serving `SeqEngine::estimate_prefix_state_bytes`, `drop_prefix_kv`,
+serving `BatchEngine::estimate_prefix_state_bytes`, `drop_prefix_kv`,
 `PrefixStorePlan::restore_kv`):
 
 | Backend | A backup keeps | Size | Rows it borrows |
@@ -689,17 +689,17 @@ cache holds no matching snapshot.
 
 | File | Role |
 |------|------|
-| `server/kv/prefix_cache.{h,cpp}` | LRU logic: entries and their state (disk key, aux blob, agent-turn mark), reservations, eviction, resident budget |
-| `server/kv/chat_boundaries.{h,cpp}` | Chat markers and boundary detection |
-| `server/kv/cuts.{h,cpp}` | Capture cut and restore points |
-| `server/kv/prefix_hash.{h,cpp}` | Prefix keys (truncated SHA-1 of the token ids) |
-| `server/kv/kv_cache.{h,cpp}` | `KvCache`, one per model: the request protocol of both serving paths (single-sequence `match`/`admit`/`release`; concurrent `plan`/`admitted`/`captured`, with the disk reader thread), what happens when a checkpoint leaves RAM (written to disk when it should be kept, then freed), and the shutdown flush |
-| `server/kv/shared_prefixes.{h,cpp}` | The shared-prefix cut and its ring (`--shared-prefix`) |
-| `server/kv/prefix_pins.{h,cpp}` | Pinned shared prefixes and their catalog, `<kv-cache-dir>/pins/<identity>.json` |
-| `server/kv/checkpoint_store.{h,cpp}` | `Checkpoint` handles and the stores every request-time snapshot call goes through (`BackendCheckpoints`, `EngineCheckpoints`), including the disk-staging checkpoint |
-| `server/kv/disk_store.{h,cpp}` | Disk snapshots: the file format and `DiskStore`, one per directory per process (lock, index, writer, budget, TTL) |
-| `server/kv/disk_prefix_cache.{h,cpp}` | `DiskPrefixCache`, one model's view of its directory's `DiskStore` (identity salt, layout, lookups, saves), and the disk scope policies |
-| `server/kv/parallel_prefix_txn.h` | The concurrent path's capture transaction |
+| `common/kv/prefix_cache.{h,cpp}` | LRU logic: entries and their state (disk key, aux blob, agent-turn mark), reservations, eviction, resident budget |
+| `common/kv/chat_boundaries.{h,cpp}` | Chat markers and boundary detection |
+| `common/kv/cuts.{h,cpp}` | Capture cut and restore points |
+| `common/kv/prefix_hash.{h,cpp}` | Prefix keys (truncated SHA-1 of the token ids) |
+| `common/kv/kv_cache.{h,cpp}` | `KvCache`, one per model: the request protocol of both serving paths (single-sequence `match`/`admit`/`release`; concurrent `plan`/`admitted`/`captured`, with the disk reader thread), what happens when a checkpoint leaves RAM (written to disk when it should be kept, then freed), and the shutdown flush |
+| `common/kv/shared_prefixes.{h,cpp}` | The shared-prefix cut and its ring (`--shared-prefix`) |
+| `common/kv/prefix_pins.{h,cpp}` | Pinned shared prefixes and their catalog, `<kv-cache-dir>/pins/<identity>.json` |
+| `common/kv/checkpoint_store.{h,cpp}` | `Checkpoint` handles and the stores every request-time snapshot call goes through (`BackendCheckpoints`, `EngineCheckpoints`), including the disk-staging checkpoint |
+| `common/kv/disk_store.{h,cpp}` | Disk snapshots: the file format and `DiskStore`, one per directory per process (lock, index, writer, budget, TTL) |
+| `common/kv/disk_prefix_cache.{h,cpp}` | `DiskPrefixCache`, one model's view of its directory's `DiskStore` (identity salt, layout, lookups, saves), and the disk scope policies |
+| `common/kv/parallel_prefix_txn.h` | The concurrent path's capture transaction |
 | `common/snapshot_backend.h` | Platform-aware snapshot backend selection |
 | `common/model_backend.h` | `snapshot_save/free/used/cur_pos` interface |
 | `qwen35/qwen35_target_graph.cpp` | `snapshot_target_cache()`, `restore_target_cache()` |

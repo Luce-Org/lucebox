@@ -102,6 +102,9 @@ std::string check_feature_compatibility(
                    "other than the target's";
         }
     }
+    if (args.ple_path.has_value() && arch != "qwen4exp") {
+        return "--ple is only supported for qwen4exp models";
+    }
 
     // ── PFlash enablement × drafter model
     if (admission.pflash_enabled &&
@@ -289,8 +292,10 @@ std::string check_feature_compatibility(
                    "only for concurrent dense Qwen3.5 serving "
                    "(--max-concurrency > 1)";
         }
-        if (admission.fixed_kvflash_requested()) {
-            return "--paged-attention cannot be combined with KVFlash";
+        if (admission.fixed_kvflash_requested() &&
+            (args.max_concurrency <= 1 || arch != "qwen35")) {
+            return "--paged-attention cannot be combined with KVFlash "
+                   "(requires dense Qwen3.5 with --max-concurrency > 1)";
         }
         if (arch_is_deepseek4_family(arch)) {
             if (target_backend != PlacementBackend::Hip) {
@@ -326,6 +331,10 @@ std::string check_feature_compatibility(
     if (args.max_concurrency < 1) {
         return "--max-concurrency must be at least 1";
     }
+    if (args.max_concurrency > LUCE_MAX_CONCURRENCY) {
+        return "--max-concurrency must be at most " +
+               std::to_string(LUCE_MAX_CONCURRENCY);
+    }
     if (args.max_concurrency > 1) {
         // Concurrent serving compresses on the scheduler's PFlash thread,
         // which only dense Qwen3.5 has; any other model would serve every
@@ -335,25 +344,18 @@ std::string check_feature_compatibility(
                    "supported only for dense Qwen3.5 (use --max-concurrency 1)";
         }
         if (!args.paged_attention) {
-            if (arch != "qwen4exp")
+            const bool is_inkling2 = arch_is_inkling2_family(arch);
+            if (arch != "qwen4exp" && !is_inkling2)
                 return "--max-concurrency requires --paged-attention";
-            if (args.max_concurrency > 4)
-                return "qwen4exp full-cache concurrency supports at most 4 slots";
+            if (is_inkling2 && !args.draft_path.has_value())
+                return "inkling2 concurrent serving requires a 2DSD --draft";
             if (args.kv_pool_tokens != 0)
-                return "qwen4exp full-cache concurrency does not use --kv-pool-tokens";
-            if (args.device.max_ctx <= 0)
-                return "qwen4exp full-cache concurrency requires a positive --max-ctx";
+                return arch + " full-cache concurrency does not use --kv-pool-tokens";
+            if (args.device.max_ctx <= 0 && !args.device.fit_ctx)
+                return arch + " full-cache concurrency requires a positive --max-ctx";
             if (args.device.is_layer_split() || args.device.is_tensor_parallel() ||
                 args.remote_target_shard.enabled())
-                return "qwen4exp full-cache concurrency requires one local target device";
-        }
-        // Qwen's graph is qualified through 64 lanes. DeepSeek's gathered
-        // whole-model graph has a smaller, separately qualified ceiling.
-        const int max_slots = arch_is_deepseek4_family(arch)
-            ? DEEPSEEK4_MAX_PAGED_SEQUENCES : 64;
-        if (args.max_concurrency > max_slots) {
-            return "--max-concurrency must be at most " +
-                   std::to_string(max_slots) + " for " + arch;
+                return arch + " full-cache concurrency requires one local target device";
         }
         // Physical capacity is memory-derived and capped independently of the
         // logical slot count, so max-concurrency no longer multiplies max_ctx
@@ -423,6 +425,12 @@ std::string check_feature_compatibility(
     if (args.ds4_expert_top_k != 0 && !local_ds4) {
         return "--ds4-expert-top-k currently requires a single local "
                "DeepSeek4 backend";
+    }
+
+    // ── --verify-expert-budget × architecture/adapter
+    if (args.verify_expert_budget != 0 && !local_ds4) {
+        return "--verify-expert-budget is supported only on a single local "
+               "DeepSeek4/4.1 backend";
     }
 
     // ── expert placement × architecture/adapter

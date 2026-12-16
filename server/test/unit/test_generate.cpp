@@ -9,12 +9,12 @@
 //
 // Usage:
 //   test_generate <qwen35.gguf> <prompt_ids.bin> <n_gen> <out_ids.bin>
-//   test_generate --seq-engine-contract <qwen35.gguf> [slots]
+//   test_generate --batch-engine-contract <qwen35.gguf> [slots]
 
 #include "luce.h"
 #include "internal.h"
 #include "qwen35/qwen35_backend.h"
-#include "seq_engine_contract.h"
+#include "batch_engine_contract.h"
 
 #include "ggml.h"
 #include "ggml-alloc.h"
@@ -81,7 +81,7 @@ static bool build_step_graph(
     if (!sg.ctx) return false;
 
     const int n_tokens = 1;
-    const int hidden = LUCE_TARGET_HIDDEN;
+    const int hidden = w.n_embd;
     sg.inp_embed = ggml_new_tensor_3d(sg.ctx, GGML_TYPE_F32, hidden, n_tokens, 1);
     sg.positions = ggml_new_tensor_1d(sg.ctx, GGML_TYPE_I32, 4 * n_tokens);
     ggml_set_input(sg.inp_embed);
@@ -125,7 +125,7 @@ static bool write_generate_tokens(const std::string & path,
     return (bool)f;
 }
 
-static int run_seq_engine_contract(const char * gguf_path, int slots) {
+static int run_batch_engine_contract(const char * gguf_path, int slots) {
     if (slots < 2 || slots > 64) {
         std::fprintf(stderr, "slots must be in [2, 64], got %d\n", slots);
         return 2;
@@ -153,42 +153,43 @@ static int run_seq_engine_contract(const char * gguf_path, int slots) {
         return 1;
     }
 
-    SeqEngine * engine = backend.seq_engine();
+    BatchEngine * engine = backend.batch_engine();
     if (!engine) {
         std::fprintf(stderr,
-                     "seq-engine backend did not expose a concurrent engine\n");
+                     "batch-engine backend did not expose a concurrent engine\n");
         return 1;
     }
 
     const std::vector<std::string> violations =
-        check_seq_engine_contract(*engine);
+        check_batch_engine_contract(*engine);
     for (const std::string & violation : violations) {
-        std::fprintf(stderr, "seq-engine contract: %s\n", violation.c_str());
+        std::fprintf(stderr, "batch-engine contract: %s\n", violation.c_str());
     }
     if (!violations.empty()) return 1;
 
-    std::printf("seq-engine contract passed against Qwen35Backend (%d slots)\n",
+    std::printf("batch-engine contract passed against Qwen35Backend (%d slots)\n",
                 slots);
     return 0;
 }
 
 int main(int argc, char ** argv) {
     if (argc >= 2 &&
-        std::strcmp(argv[1], "--seq-engine-contract") == 0) {
+        (std::strcmp(argv[1], "--batch-engine-contract") == 0 ||
+         std::strcmp(argv[1], "--seq-engine-contract") == 0)) {
         if (argc < 3 || argc > 4) {
             std::fprintf(stderr,
-                "usage: %s --seq-engine-contract <qwen35.gguf> [slots]\n",
+                "usage: %s --batch-engine-contract <qwen35.gguf> [slots]\n",
                 argv[0]);
             return 2;
         }
         const int slots = argc == 4 ? std::atoi(argv[3]) : 4;
-        return run_seq_engine_contract(argv[2], slots);
+        return run_batch_engine_contract(argv[2], slots);
     }
 
     if (argc < 5) {
         std::fprintf(stderr,
             "usage: %s <qwen35.gguf> <prompt_ids.bin> <n_gen> <out_ids.bin>\n"
-            "       %s --seq-engine-contract <qwen35.gguf> [slots]\n",
+            "       %s --batch-engine-contract <qwen35.gguf> [slots]\n",
             argv[0], argv[0]);
         return 2;
     }
@@ -266,7 +267,7 @@ int main(int argc, char ** argv) {
     std::vector<int32_t> all_tokens = prompt;
     all_tokens.reserve(prompt.size() + n_gen);
 
-    const int hidden = LUCE_TARGET_HIDDEN;
+    const int hidden = w.n_embd;
     std::vector<float> embed_buf(hidden);
 
     GenerateStepGraph sg;
@@ -298,7 +299,7 @@ int main(int argc, char ** argv) {
         }
 
         // argmax on logits
-        const int vocab = LUCE_TARGET_VOCAB;
+        const int vocab = w.n_vocab;
         std::vector<float> logits(vocab);
         ggml_backend_tensor_get(sg.logits, logits.data(), 0, sizeof(float) * vocab);
         int best = 0;

@@ -1,10 +1,14 @@
 #include "graph_builders.h"
 
 #include "delta_net_specla.h"
+#include "prefill_helpers.h"
 
 #include "ggml-alloc.h"
+#include "ggml-cuda.h"
+#include "ggml-impl.h"
 
 #include <algorithm>
+#include <atomic>
 #include <cstdint>
 #include <cstdio>
 #include <limits>
@@ -13,6 +17,11 @@
 #include <vector>
 
 namespace luce::common {
+
+static bool qwen35_no_kvpad() {
+    static const bool no_kvpad = (std::getenv("LUCE_QWEN35_NO_KVPAD") != nullptr);
+    return no_kvpad;
+}
 
 bool detail::target_graph_capacity_for_parallel_segments(
         int n_parallel_segments,
@@ -113,7 +122,11 @@ bool build_layer_step(
     bool kvflash,
     bool tree_mode) {
     if (kvflash) with_mask = true;
+    if (sg.graph_backend && sg.graph_backend != backend) {
+        step_graph_invalidate(sg, sg.graph_backend);
+    }
     step_graph_free(sg);
+    sg.graph_backend = backend;
 
     const bool is_attn = (((layer_idx + 1) % w.full_attention_interval) == 0);
 
@@ -204,7 +217,11 @@ bool build_layer_prefn_step(
     int kq_stride_pad,
     bool kvflash) {
     if (kvflash) with_mask = true;   // slot-space masking is mandatory on the pool
+    if (sg.graph_backend && sg.graph_backend != backend) {
+        step_graph_invalidate(sg, sg.graph_backend);
+    }
     step_graph_free(sg);
+    sg.graph_backend = backend;
 
     ggml_init_params ip{};
     ip.mem_size   = 512 * 1024 * 1024;
@@ -281,80 +298,26 @@ bool build_layer_prefn_step(
     return ggml_gallocr_alloc_graph(sg.alloc, sg.gf);
 }
 
-// Full-layer graph for hybrid decode: pre-FFN (attention/DeltaNet + router) +
-// MoE FFN (all selected experts via ggml_mul_mat_id) + shared FFN + residual.
-// Outputs: sg.logits = layer_output, sg.moe_selected[layer_idx] = router picks.
-// This is 1 graph compute per layer instead of 2 (pre-FFN + fused hot+shared).
-bool build_hybrid_full_layer_step(
-    StepGraph & sg,
-    const TargetWeights & w,
-    TargetCache & cache,
-    ggml_backend_t backend,
-    int layer_idx,
-    int kv_start,
-    int n_tokens,
-    bool with_mask,
-    int fa_window,
-    int kq_stride_pad) {
-    step_graph_free(sg);
-
-    ggml_init_params ip{};
-    ip.mem_size   = 512 * 1024 * 1024;
-    ip.mem_buffer = nullptr;
-    ip.no_alloc   = true;
-    sg.ctx = ggml_init(ip);
-    if (!sg.ctx) return false;
-
-    const int hidden = w.n_embd;
-    sg.inp_embed = ggml_new_tensor_3d(sg.ctx, GGML_TYPE_F32, hidden, n_tokens, 1);
-    ggml_set_name(sg.inp_embed, "inp_embed");
-    ggml_set_input(sg.inp_embed);
-
-    const bool is_attn = (((layer_idx + 1) % w.full_attention_interval) == 0);
-    if (is_attn) {
-        sg.positions = ggml_new_tensor_1d(sg.ctx, GGML_TYPE_I32, 4 * n_tokens);
-        ggml_set_name(sg.positions, "positions");
-        ggml_set_input(sg.positions);
-        if (with_mask) {
-            const int max_win_len = cache.max_ctx + n_tokens;
-            const int kv_pad = align_up(max_win_len, kq_stride_pad);
-            const int q_pad  = align_up(n_tokens, KQ_MASK_PAD);
-            sg.attn_mask = ggml_new_tensor_2d(sg.ctx, GGML_TYPE_F16, kv_pad, q_pad);
-            ggml_set_name(sg.attn_mask, "attn_mask");
-            ggml_set_input(sg.attn_mask);
-        }
+bool qwen35_supports_maskless_causal(
+        ggml_backend_t backend,
+        const TargetWeights & w,
+        const TargetCache & cache,
+        int fa_window,
+        bool kvf_paged,
+        bool paged_attention,
+        bool ddtree_mode) {
+    if (qwen35_no_kvpad()) return false;
+    if (fa_window != 0 || kvf_paged || paged_attention || ddtree_mode) return false;
+    if (w.is_bailingmoe3) return false;
+    if (w.n_embd_head_k != w.n_embd_head_v) return false;
+    if (w.n_embd_head_k != 128 && w.n_embd_head_k != 256) return false;
+    if (cache.kv_k_type != cache.kv_v_type) return false;
+    if (cache.kv_k_type != GGML_TYPE_F16 && cache.kv_k_type != GGML_TYPE_Q8_0) return false;
+    if (!backend || !ggml_backend_is_cuda(backend) ||
+        !ggml_backend_cuda_qsa_supported(backend)) {
+        return false;
     }
-
-    // 32k nodes: the chunked delta-net graph (CS = 32) reaches ~17k nodes at
-    // a 512-token ubatch, and these per-layer builders construct the same
-    // blocks for layer-split / tensor-parallel placements.
-    sg.gf = ggml_new_graph_custom(sg.ctx, 32768, false);
-
-    ggml_tensor * moe_selected = nullptr;
-    ggml_tensor * layer_out = build_qwen35_layer(
-        sg.ctx, sg.gf, w, cache, layer_idx,
-        sg.inp_embed, sg.positions, sg.attn_mask,
-        kv_start, n_tokens, /*capture=*/false, fa_window,
-        /*q_tail_capture=*/nullptr, /*q_tail_start=*/0,
-        &moe_selected);
-    if (!layer_out) return false;
-
-    // Use hidden_input as the layer output tensor (repurpose field)
-    sg.hidden_input = layer_out;
-    ggml_set_output(layer_out);
-    ggml_build_forward_expand(sg.gf, layer_out);
-
-    if (moe_selected) {
-        sg.moe_selected.assign((size_t)w.n_layer, nullptr);
-        sg.moe_selected[(size_t)layer_idx] = moe_selected;
-        ggml_set_output(moe_selected);
-        ggml_build_forward_expand(sg.gf, moe_selected);
-    }
-
-    if (!sg.alloc) {
-        sg.alloc = ggml_gallocr_new(ggml_backend_get_default_buffer_type(backend));
-    }
-    return ggml_gallocr_alloc_graph(sg.alloc, sg.gf);
+    return true;
 }
 
 // ── build_target_step ───────────────────────────────────────────
@@ -387,10 +350,106 @@ bool build_target_step(
     int top_n,
     bool keep_base_ssm_state,
     ggml_tensor * single_replay_slot_ids,
-    bool capture_q_all) {
-    step_graph_free(sg);
+    bool capture_q_all,
+    int capture_q_all_start,
+    int capture_q_all_count,
+    bool maskless_causal) {
+    static std::atomic<uint64_t> s_next_step_arena_gen{1};
+    static thread_local std::unique_ptr<uint8_t[]> g_step_arena;
+    static thread_local size_t g_step_arena_size = 0;
+    static thread_local uint64_t g_step_arena_gen = 0;
+    const bool g_no_kvpad = qwen35_no_kvpad();
 
-    // KEEP_BASE: only the single-sequence chain capture verify may
+    if (maskless_causal &&
+        (with_mask || paged_attention || kvflash_mask || fa_window != 0 ||
+         n_tokens < 2 || n_seqs != 1 || n_prefill_tokens != 0 ||
+         n_logits_rows != 0 || compact_slots || w.is_bailingmoe3 ||
+         capture_qk || capture_q_all || g_no_kvpad)) {
+        return false;
+    }
+
+    // Pure compact paged decode: topology depends only on bucket width,
+    // 256-aligned launch KV bound, capture, and top_n. Reuse the built graph
+    // across steps when g_step_arena has not been overwritten by another call.
+    const bool cacheable_paged_decode =
+        paged_attention && compact_slots && n_prefill_tokens == 0 &&
+        n_logits_rows == 0 &&
+        !with_mask && !capture_delta_intermediate && !capture_moe_router &&
+        !kvflash_mask && !capture_qk && !keep_base_ssm_state &&
+        !single_replay_slot_ids && !capture_q_all &&
+        n_tokens == n_seqs && n_seqs >= 1 && n_seqs <= 64 &&
+        fa_window == 0 && cache.paged_block_table && cache.paged_kv_seq_lens &&
+        (int)cache.paged_block_table->ne[1] == cache.n_seq_slots &&
+        (int)cache.paged_kv_seq_lens->ne[0] == cache.n_seq_slots;
+    std::optional<TargetPagedDecodeGraphKey> decode_cache_key;
+    if (cacheable_paged_decode) {
+        const int64_t table_cap =
+            cache.paged_block_table->ne[0] * PAGED_BLOCK_SIZE;
+        const int64_t logical_cap = std::min<int64_t>(cache.max_ctx, table_cap);
+        if (logical_cap >= 1 && logical_cap <= INT32_MAX) {
+            const int64_t req_kv = std::min<int64_t>(
+                std::max<int64_t>(1, paged_max_kv_len), logical_cap);
+            const int launch_kv = static_cast<int>(
+                std::min<int64_t>(((req_kv + 255) / 256) * 256, logical_cap));
+            paged_max_kv_len = launch_kv;
+            decode_cache_key = TargetPagedDecodeGraphKey{
+                &w, &cache, backend, n_seqs, launch_kv, capture,
+                top_n, logits_tail_rows, kq_stride_pad,
+            };
+            const bool use_own_arena = sg.use_own_meta_arena || !sg.owns_alloc;
+            if (sg.gf && sg.paged_decode_key &&
+                *sg.paged_decode_key == *decode_cache_key &&
+                (use_own_arena || sg.step_arena_gen == g_step_arena_gen) &&
+                sg.alloc != nullptr) {
+                return true;
+            }
+        }
+    }
+
+    // Step-invariant causal prefill / verify / AR decode: bucket win_len_padded
+    // so StepGraph + gallocr + HIP graph stay cached across steps.
+    const bool cacheable_ar_step =
+        !maskless_causal && !g_no_kvpad && n_tokens == 1 && !with_mask &&
+        !capture && !capture_delta_intermediate && !kvflash_mask &&
+        !paged_attention && fa_window == 0 && !w.is_bailingmoe3 &&
+        !capture_qk && !keep_base_ssm_state && !single_replay_slot_ids &&
+        n_seqs == 1 && n_prefill_tokens == 0 && n_logits_rows == 0 &&
+        !compact_slots && cache.factor_k.empty();
+    const bool cacheable_causal_step =
+        (maskless_causal && cache.factor_k.empty()) || cacheable_ar_step;
+    int causal_win_len_padded = 0;
+    std::optional<TargetCausalStepKey> causal_cache_key;
+    if (cacheable_causal_step) {
+        int phys_ctx = cache.max_ctx;
+        for (auto * t : cache.attn_k) {
+            if (t) { phys_ctx = std::min(phys_ctx, (int)t->ne[1]); break; }
+        }
+        const int kv_len = kv_start + n_tokens;
+        const int raw_win_padded = maskless_causal
+            ? qwen35_causal_kv_bucket(kv_len)
+            : align_up(kv_len, 256);
+        causal_win_len_padded = std::min(raw_win_padded, phys_ctx);
+        causal_cache_key = TargetCausalStepKey{
+            &w, &cache, backend, n_tokens, causal_win_len_padded,
+            capture, capture_delta_intermediate, logits_tail_rows, top_n,
+            keep_base_ssm_state, single_replay_slot_ids, capture_moe_router,
+            kq_stride_pad, cache.ssm_state_swapped,
+            cache.specla_pending_bank, cache.specla_pending_count,
+        };
+        if (sg.gf && sg.causal_step_key &&
+            *sg.causal_step_key == *causal_cache_key &&
+            sg.alloc != nullptr && !sg.meta_arena.empty()) {
+            return true;
+        }
+    }
+
+    bool invalidated = false;
+    if (sg.causal_step_key || (sg.graph_backend && sg.graph_backend != backend)) {
+        step_graph_invalidate(sg, sg.graph_backend);
+        invalidated = true;
+    }
+    step_graph_free(sg);
+    sg.graph_backend = backend;
     // leave the DeltaNet state unwritten (rollback commits its intermediates).
     if (keep_base_ssm_state &&
         (!capture_delta_intermediate || paged_attention || compact_slots ||
@@ -452,21 +511,53 @@ bool build_target_step(
             n_prefill_segments, graph_capacity)) {
         return false;
     }
-    // Persistent thread_local arena: rebuilt step graphs land at identical
-    // addresses, keeping the ggml-cuda CUDA-graph cache key (nodes[0]) and
-    // every node property stable across AR decode steps -> captured graph
-    // replays instead of re-launching every kernel. Pairs with the
-    // step-invariant set_rows KV write (kv_write_rows) below.
+    // Persistent thread_local arena for single-graph callers: rebuilt step
+    // graphs land at identical addresses for CUDA-graph replay. Cached graphs
+    // (use_own_meta_arena == true) keep an independent per-entry arena so
+    // switching cached topologies never clobbers another entry's metadata.
+    const bool use_own_arena = sg.use_own_meta_arena || !sg.owns_alloc;
     ggml_init_params ip{};
-    ip.mem_size   = 512 * 1024 * 1024;
-    static thread_local std::unique_ptr<uint8_t[]> g_step_arena;
-    static thread_local size_t g_step_arena_size = 0;
-    if (g_step_arena_size < ip.mem_size) {
-        g_step_arena.reset(new uint8_t[ip.mem_size]);
-        g_step_arena_size = ip.mem_size;
+    ip.no_alloc = true;
+    if (causal_cache_key) {
+        const size_t meta_bytes = n_tokens <= 32
+            ? (16u * 1024 * 1024)
+            : (n_tokens <= 512 ? (32u * 1024 * 1024) : (64u * 1024 * 1024));
+        if (sg.meta_arena.size() < meta_bytes) {
+            if (!invalidated && !sg.meta_arena.empty()) {
+                step_graph_invalidate(sg, backend);
+            }
+            sg.meta_arena.resize(meta_bytes);
+        }
+        ip.mem_size   = sg.meta_arena.size();
+        ip.mem_buffer = sg.meta_arena.data();
+    } else if (use_own_arena) {
+        const size_t std_graph_cap =
+            std::max<size_t>(graph_capacity, n_tokens > 512 ? 65536 : 32768);
+        const size_t want_arena = std::max<size_t>(
+            32u * 1024 * 1024,
+            ggml_graph_overhead_custom(std_graph_cap, false) +
+                std_graph_cap * 6 * ggml_tensor_overhead() +
+                16u * 1024 * 1024);
+        ip.mem_size = want_arena;
+        if (!sg.paged_tree_meta_arena || sg.paged_tree_meta_arena_size < ip.mem_size) {
+            if (!invalidated && sg.paged_tree_meta_arena &&
+                sg.paged_tree_meta_arena_size > 0) {
+                step_graph_invalidate(sg, backend);
+            }
+            sg.paged_tree_meta_arena.reset(
+                new uint8_t[ip.mem_size], std::default_delete<uint8_t[]>());
+            sg.paged_tree_meta_arena_size = ip.mem_size;
+        }
+        ip.mem_buffer = sg.paged_tree_meta_arena.get();
+    } else {
+        ip.mem_size   = 512 * 1024 * 1024;
+        if (g_step_arena_size < ip.mem_size) {
+            g_step_arena.reset(new uint8_t[ip.mem_size]);
+            g_step_arena_size = ip.mem_size;
+        }
+        g_step_arena_gen = s_next_step_arena_gen.fetch_add(1, std::memory_order_relaxed);
+        ip.mem_buffer = g_step_arena.get();
     }
-    ip.mem_buffer = g_step_arena.get();
-    ip.no_alloc   = true;
     sg.ctx = ggml_init(ip);
     if (!sg.ctx) return false;
 
@@ -510,6 +601,9 @@ bool build_target_step(
             decode_key, n_tokens, n_prefill_tokens, n_prefill_segments,
             n_logits_rows, compact_slots ? 1 : 0,
             (paged_max_kv_len + 255) / 256,
+            (capture_qk && capture_q_all) ? 1 : 0,
+            (capture_qk && capture_q_all) ? capture_q_all_start : -1,
+            (capture_qk && capture_q_all) ? capture_q_all_count : 0,
         };
         shape.reserve(shape.size() + (size_t)n_prefill_segments);
         for (int i = 0; i < n_prefill_segments; ++i) {
@@ -613,29 +707,33 @@ bool build_target_step(
         ggml_set_name(sg.logits_row_indices, "logits_row_indices");
         ggml_set_input(sg.logits_row_indices);
     }
-    if (capture && paged_attention && cache.target_feat) {
+    if (capture && (paged_attention || maskless_causal) && cache.target_feat) {
         sg.target_feat_rows =
             ggml_new_tensor_1d(sg.ctx, GGML_TYPE_I32, n_tokens);
         ggml_set_name(sg.target_feat_rows, "target_feat_rows");
         ggml_set_input(sg.target_feat_rows);
     }
+    if (maskless_causal) {
+        sg.causal_kv_start =
+            ggml_new_tensor_1d(sg.ctx, GGML_TYPE_I32, 1);
+        ggml_set_name(sg.causal_kv_start, "causal_kv_start");
+        ggml_set_input(sg.causal_kv_start);
+    }
 
-    // 32k nodes: the chunked delta-net prefill graph (CS = 32) reaches ~17k
-    // nodes at a 512-token ubatch.
-    graph_capacity = std::max<size_t>(graph_capacity, 32768);
+    // 32k nodes at 512 ubatch (~17k nodes in chunked DeltaNet); 64k for ubatch > 512.
+    graph_capacity = std::max<size_t>(graph_capacity, n_tokens > 512 ? 65536 : 32768);
     sg.gf = ggml_new_graph_custom(sg.ctx, graph_capacity, false);
 
     // Step-invariant KV write: only when topology can't vary per step.
     // LUCE_QWEN35_NO_KVPAD=1 restores the legacy cpy append + exact-length
     // FA span (per-step node properties -> no CUDA-graph replay).
-    static const bool g_no_kvpad = (std::getenv("LUCE_QWEN35_NO_KVPAD") != nullptr);
     // kvflash_mask: kvflash mode. The mask carries pool slot validity
     // (uploaded by the caller before EVERY compute — the input's buffer
     // region is reused by graph execution) and set_rows carries per-token
     // physical slots, so the slot-mapped write stays active for masked,
     // multi-token, and feature-capturing forwards (decode AND spec verify).
     const bool use_kv_write_rows =
-        paged_attention ||
+        paged_attention || maskless_causal ||
         (!g_no_kvpad && !capture_delta_intermediate &&
          (kvflash_mask
               ? (fa_window == 0)
@@ -680,6 +778,8 @@ bool build_target_step(
     gi.state_slot_ids             = sg.state_slot_ids;
     gi.q_capture                  = capture_qk;
     gi.q_capture_all              = capture_qk && capture_q_all;
+    gi.q_capture_all_start        = capture_q_all_start;
+    gi.q_capture_all_count        = capture_q_all_count;
     gi.n_seqs                     = n_seqs;
     gi.seq_slot                   = seq_slot;
     gi.paged_max_kv_len           = paged_max_kv_len;
@@ -701,7 +801,11 @@ bool build_target_step(
     gi.keep_base_ssm_state        = keep_base_ssm_state;
     gi.single_replay_slot_ids     = single_replay_slot_ids;
 
-    QwenGraphOutputs go = build_qwen35_graph(sg.ctx, sg.gf, w, cache, gi);
+    QwenGraphOutputs go = maskless_causal
+        ? build_qwen35_graph_causal(
+              sg.ctx, sg.gf, w, cache, gi,
+              sg.causal_kv_start, causal_win_len_padded)
+        : build_qwen35_graph(sg.ctx, sg.gf, w, cache, gi);
     if (!go.logits && logits_tail_rows >= 0) return false;
     sg.logits = go.logits;
     sg.delta_captures = std::move(go.delta_captures);
@@ -731,10 +835,27 @@ bool build_target_step(
     if (!sg.alloc) {
         sg.alloc = ggml_gallocr_new(ggml_backend_get_default_buffer_type(backend));
     }
-    if (!ggml_gallocr_alloc_graph(sg.alloc, sg.gf)) return false;
+    if (!sg.owns_alloc) {
+        // specla_hld is uploaded once at build time into gallocr storage and
+        // would be overwritten when another cached graph rebinds `sg.alloc`.
+        if (sg.specla_hld) return false;
+        collect_graph_owned_tensors(sg.gf, sg.owned_tensors);
+        if (!rebind_shared_graph(sg.alloc, sg.gf, sg.owned_tensors)) return false;
+    } else {
+        if (!ggml_gallocr_alloc_graph(sg.alloc, sg.gf)) return false;
+    }
+    if (sg.gf) {
+        sg.gf->uid = ggml_graph_next_uid();
+    }
     if (sg.specla_hld) {
         ggml_backend_tensor_set(sg.specla_hld, hld_schedule.packed.data(), 0,
             hld_schedule.packed.size()*sizeof(int32_t));
+    }
+    if (decode_cache_key) {
+        sg.paged_decode_key = decode_cache_key;
+        sg.step_arena_gen = use_own_arena ? 0 : g_step_arena_gen;
+    } else if (causal_cache_key) {
+        sg.causal_step_key = causal_cache_key;
     }
     return true;
 }
@@ -751,7 +872,11 @@ bool build_target_step_tree(
     int fa_window,
     int kq_stride_pad,
     const SpecLAHLDSchedule * hld_schedule) {
+    if (sg.causal_step_key || (sg.graph_backend && sg.graph_backend != backend)) {
+        step_graph_invalidate(sg, sg.graph_backend);
+    }
     step_graph_free(sg);
+    sg.graph_backend = backend;
 
     ggml_init_params ip{};
     ip.mem_size   = 512 * 1024 * 1024;
@@ -838,7 +963,16 @@ bool build_target_step_tree(
     if (!sg.alloc) {
         sg.alloc = ggml_gallocr_new(ggml_backend_get_default_buffer_type(backend));
     }
-    if (!ggml_gallocr_alloc_graph(sg.alloc, sg.gf)) return false;
+    if (!sg.owns_alloc) {
+        if (sg.specla_hld) return false;
+        collect_graph_owned_tensors(sg.gf, sg.owned_tensors);
+        if (!rebind_shared_graph(sg.alloc, sg.gf, sg.owned_tensors)) return false;
+    } else {
+        if (!ggml_gallocr_alloc_graph(sg.alloc, sg.gf)) return false;
+    }
+    if (sg.gf) {
+        sg.gf->uid = ggml_graph_next_uid();
+    }
     if (sg.specla_hld) {
         ggml_backend_tensor_set(sg.specla_hld, hld_schedule->packed.data(), 0,
             hld_schedule->packed.size()*sizeof(int32_t));
@@ -857,7 +991,8 @@ bool build_target_step_paged_tree(
     int tree_scratch_base,
     int tree_scratch_stride,
     int kq_stride_pad,
-    int mapped_ar_seqs) {
+    int mapped_ar_seqs,
+    int top_n) {
     (void)kq_stride_pad;
 
     if (mapped_ar_seqs < 0 || mapped_ar_seqs > cache.n_seq_slots) {
@@ -886,12 +1021,17 @@ bool build_target_step_paged_tree(
     const TargetPagedTreeGraphKey graph_key{
         &w, &cache, backend, tree_width, n_tree_seqs,
         paged_launch_kv_len, tree_scratch_base, tree_scratch_stride,
-        mapped_ar_seqs,
+        mapped_ar_seqs, top_n,
     };
-    if (sg.paged_tree_key && *sg.paged_tree_key == graph_key) {
+    if (sg.gf && sg.paged_tree_key && *sg.paged_tree_key == graph_key &&
+        sg.alloc != nullptr) {
         return true;
     }
+    if (sg.graph_backend && sg.graph_backend != backend) {
+        step_graph_invalidate(sg, sg.graph_backend);
+    }
     step_graph_free(sg);
+    sg.graph_backend = backend;
 
     size_t graph_capacity = 0;
     if (!detail::target_paged_tree_graph_capacity(
@@ -901,11 +1041,21 @@ bool build_target_step_paged_tree(
     const int n_tokens = mapped_ar_seqs + tree_width * n_tree_seqs;
     const int n_mapped_seqs = mapped_ar_seqs + n_tree_seqs;
 
+    // Size the per-graph metadata arena from graph_capacity, with a 64 MiB floor.
+    const size_t want_arena = std::max<size_t>(
+        64u * 1024 * 1024,
+        ggml_graph_overhead_custom(graph_capacity, false) +
+            graph_capacity * 6 * ggml_tensor_overhead() +
+            16u * 1024 * 1024);
     ggml_init_params ip{};
-    ip.mem_size = 512 * 1024 * 1024;
-    if (!sg.paged_tree_meta_arena) {
+    ip.mem_size = want_arena;
+    if (!sg.paged_tree_meta_arena || sg.paged_tree_meta_arena_size < ip.mem_size) {
+        if (sg.paged_tree_meta_arena && sg.paged_tree_meta_arena_size > 0) {
+            step_graph_invalidate(sg, backend);
+        }
         sg.paged_tree_meta_arena.reset(
             new uint8_t[ip.mem_size], std::default_delete<uint8_t[]>());
+        sg.paged_tree_meta_arena_size = ip.mem_size;
     }
     ip.mem_buffer = sg.paged_tree_meta_arena.get();
     ip.no_alloc = true;
@@ -999,11 +1149,31 @@ bool build_target_step_paged_tree(
     ggml_set_output(sg.argmax_tokens);
     ggml_build_forward_expand(sg.gf, sg.argmax_tokens);
 
+    // Top-N candidates per row for sampled verify under top_k: lets the host
+    // draw from ~64 logits/row instead of copying the full vocab per row.
+    if (top_n > 0 && top_n < sg.logits->ne[0] && ggml_is_contiguous(sg.logits)) {
+        sg.top_ids = ggml_top_k(sg.ctx, sg.logits, top_n);
+        sg.top_vals = ggml_get_rows(sg.ctx,
+            ggml_reshape_3d(sg.ctx, sg.logits, 1, sg.logits->ne[0], sg.logits->ne[1]),
+            sg.top_ids);
+        ggml_set_output(sg.top_ids);
+        ggml_set_output(sg.top_vals);
+        ggml_build_forward_expand(sg.gf, sg.top_ids);
+        ggml_build_forward_expand(sg.gf, sg.top_vals);
+    }
+
     if (!sg.alloc) {
         sg.alloc = ggml_gallocr_new(
             ggml_backend_get_default_buffer_type(backend));
     }
-    if (!ggml_gallocr_alloc_graph(sg.alloc, sg.gf) ||
+    bool alloc_ok = false;
+    if (!sg.owns_alloc) {
+        collect_graph_owned_tensors(sg.gf, sg.owned_tensors);
+        alloc_ok = rebind_shared_graph(sg.alloc, sg.gf, sg.owned_tensors);
+    } else {
+        alloc_ok = ggml_gallocr_alloc_graph(sg.alloc, sg.gf);
+    }
+    if (!alloc_ok ||
         !detail::target_paged_tree_uploads_ready(sg)) {
         return false;
     }

@@ -146,6 +146,7 @@ static void print_usage(const char * prog) {
         "                       Gemma and Laguna; DSpark for DeepSeek4; MTP for Qwen4Exp).\n"
         "                       Qwen4Exp auto-discovers <model repo>/MTP/mtp-*.gguf.\n"
         "  --no-draft           Disable draft model and speculative decoding (target only)\n"
+        "  --ple <path>         Standalone per-layer n-gram (engram) table GGUF (qwen4exp)\n"
         "  --mmproj <path>      Vision projector GGUF: enables image input (Qwen3.5/3.8, DS4V)\n"
         "  --mmproj-device hip:N  Run the DS4V image encoder on another GPU (one-GPU layout)\n"
         "  --text-encoder <path> Qwen3.5-9B GGUF for a moss-image (text-to-image) model,\n"
@@ -165,7 +166,7 @@ static void print_usage(const char * prog) {
         "  --host <addr>        Bind address (default: 0.0.0.0)\n"
         "  --max-ctx <N|auto>   Max context length (default: 8192). auto: the model's\n"
         "                       trained context, lowered to what the devices hold\n"
-        "                       (Qwen3.8-Flash-Next)\n"
+        "                       (Qwen3.8-Flash-Next, Qwen4)\n"
         "  --max-tokens <N>     Default max output tokens (legacy alias for\n"
         "                       --default-max-tokens; loses to --default-max-tokens\n"
         "                       when both are passed)\n"
@@ -181,9 +182,9 @@ static void print_usage(const char * prog) {
         "                                 --list-devices. Env: LUCE_TARGET_DEVICE\n"
         "  --draft-device <backend:gpu>   Draft device (default: auto:0; DeepSeek4\n"
         "                                 and --target-device auto: the target GPU)\n"
-        "  --expert-device <backend:gpu>  DeepSeek4, Qwen3.8-Flash-Next: keep dense work\n"
-        "                                 and hot experts on the target and run the\n"
-        "                                 remaining routed experts on this GPU in process\n"
+        "  --expert-device <backend:gpu>  DeepSeek4, Qwen3.8-Flash-Next, Qwen4: keep dense\n"
+        "                                 work and hot/replica experts on the target and\n"
+        "                                 run remaining/split routed experts on this GPU\n"
         "  --draft-ipc-bin <path>         Remote backend IPC daemon for mixed backends\n"
         "  --draft-ipc-work-dir <path>    Remote draft IPC scratch directory\n"
         "  --draft-ipc-ring-cap <N>       Remote draft feature ring capacity\n"
@@ -209,6 +210,9 @@ static void print_usage(const char * prog) {
         "  --ds4-expert-top-k <N>\n"
         "                       Keep and renormalize the highest-ranked N routed experts\n"
         "                       (0=model default; single-device DeepSeek4 only)\n"
+        "  --verify-expert-budget <N>\n"
+        "                       Cap unique cold/streamed experts per layer during speculative\n"
+        "                       verification while keeping root tokens exact (0=off; DeepSeek4/4.1 only)\n"
         "  --expert-placement <FILE>\n"
         "                       Expert placement. DeepSeek4: per-expert owner, primary GPU,\n"
         "                       secondary GPU or streamed from the model file (JSON, see\n"
@@ -251,8 +255,8 @@ static void print_usage(const char * prog) {
         "                       One model only.\n"
         "  --decode-kv-offload-mb <auto|N> RAM budget for active KV suspension (default: auto)\n"
         "                              N is MiB; 0 disables.\n"
-        "  --max-concurrency <N>  Maximum concurrent decode sequences\n"
-        "                         (default: 1; qwen4exp: 2..4 full-cache slots;\n"
+        "  --max-concurrency <N>  Maximum concurrent decode sequences (1..10)\n"
+        "                         (default: 1; qwen4exp: 2..10 full-cache slots;\n"
         "                          other models: N > 1 enables paged attention)\n"
         "  --admission-coalesce-ms <N>  Idle-to-busy batching window\n"
         "                               (default: 20; 0 disables)\n"
@@ -320,6 +324,8 @@ static void print_usage(const char * prog) {
         "                             so the model gets that budget to write the\n"
         "                             visible answer. Mirrors ds4_eval.c's\n"
         "                             hard_limit_reply_budget. 0 disables. (default: 4096)\n"
+        "  --reasoning-effort <tier>       Default reasoning effort when a request omits one\n"
+        "                                  (none, low, medium, high, x-high, max; default: model)\n"
         "  --reasoning-effort-low <N>      Phase-1 budget when request asks effort=low\n"
         "  --reasoning-effort-medium <N>   Phase-1 budget when request asks effort=medium\n"
         "  --reasoning-effort-high <N>     Phase-1 budget when request asks effort=high\n"
@@ -337,8 +343,8 @@ static void print_usage(const char * prog) {
         "                         Default: per model family (laguna q8_0, else q4_0)\n"
 #endif
         "  --kvflash <tokens|auto>       Enable bounded KV residency\n"
-        "  --kvflash-policy <policy>     drafter, lru, or qk (default: qk on qwen35 with --kvflash, else drafter)\n"
-        "  --kvflash-tau <N>             Drafter-policy reselect interval (default: 64)\n"
+        "  --kvflash-policy <policy>     drafter or lru (default: drafter; mode 5 PFlash v3 on qwen35)\n"
+        "  --kvflash-tau <N>             Non-qwen35 drafter-policy decode reselect interval (default: 64)\n"
         "\n"
         "PFlash (speculative prefill compression):\n"
         "  --pflash on|off|auto        Compress prompts from --prefill-threshold\n"
@@ -410,9 +416,9 @@ static void print_usage(const char * prog) {
         "                               Receives structured tool calls and schemas.\n"
         "                               An empty file is ignored.\n"
         "  --chat-codec <name>          Render the model's official template to tokens\n"
-        "                               (qwen3.8: Qwen3.8 27B and Flash-Next; qwen3.6:\n"
-        "                               Qwen3.6; qwen3.5: Qwen3.5; deepseek4.1,\n"
-        "                               deepseek4: DeepSeek V4.1 and V4 Flash).\n"
+        "                               (qwen4: Qwen4; qwen3.8: Qwen3.8 27B and\n"
+        "                               Flash-Next; qwen3.6: Qwen3.6; qwen3.5: Qwen3.5;\n"
+        "                               deepseek4.1, deepseek4: DeepSeek V4.1 and V4 Flash).\n"
         "                               Default: the\n"
         "                               model card's codec, else the arch's; none: the\n"
         "                               built-in renderer (Gemma 4, Laguna and\n"
@@ -426,7 +432,7 @@ static void print_usage(const char * prog) {
         "Expert routing analysis:\n"
         "  --freq                       Enable expert frequency tracking + print analysis at shutdown\n"
         "  --collect-routing <path>     Log binary routing data (hidden states + expert IDs)\n"
-        "                               for MLP predictor training (see scripts/train_predictor.py)\n"
+        "                               for offline predictor training\n"
         "\n", prog, prog);
 }
 
@@ -471,6 +477,7 @@ struct ModelOptions {
     std::string cache_type_v;  // explicit --cache-type-v override
     bool fast_rollback_forced_off = false;
     bool target_split_fast_rollback_cli = false;
+    bool prefix_cache_slots_set = false;
     // --agent-turn-cache (true) or --no-agent-turn-cache (false); unset turns
     // it on wherever it can run (resolve_agent_turn_cache).
     std::optional<bool> agent_turn_cache;
@@ -591,6 +598,12 @@ static int parse_model_options(int argc, char ** argv, ModelOptions & model,
         } else if (std::strcmp(argv[i], "--no-draft") == 0) {
             bargs.draft_path = std::nullopt;
             bargs.fast_rollback = false;
+        } else if (std::strcmp(argv[i], "--ple") == 0) {
+            if (i + 1 >= argc || argv[i + 1][0] == '\0') {
+                std::fprintf(stderr, "[server] --ple needs a per-layer embedding GGUF path\n");
+                return 2;
+            }
+            bargs.ple_path = argv[++i];
         } else if (std::strcmp(argv[i], "--mmproj") == 0) {
             if (i + 1 >= argc) {
                 std::fprintf(stderr, "[server] --mmproj needs a projector GGUF path\n");
@@ -725,6 +738,18 @@ static int parse_model_options(int argc, char ** argv, ModelOptions & model,
             bargs.ds4_expert_top_k = std::atoi(argv[++i]);
             if (bargs.ds4_expert_top_k < 0) {
                 std::fprintf(stderr, "[server] --ds4-expert-top-k must be non-negative\n");
+                return 2;
+            }
+        } else if (std::strcmp(argv[i], "--verify-expert-budget") == 0) {
+            if (i + 1 >= argc) {
+                std::fprintf(stderr, "[server] --verify-expert-budget requires a nonnegative integer argument\n");
+                return 2;
+            }
+            const char * value = argv[++i];
+            const char * end = value + std::strlen(value);
+            const auto parsed = std::from_chars(value, end, bargs.verify_expert_budget);
+            if (parsed.ec != std::errc{} || parsed.ptr != end || bargs.verify_expert_budget < 0) {
+                std::fprintf(stderr, "[server] --verify-expert-budget expects a nonnegative integer, got %s\n", value);
                 return 2;
             }
         } else if ((std::strcmp(argv[i], "--expert-placement") == 0 ||
@@ -925,6 +950,7 @@ static int parse_model_options(int argc, char ** argv, ModelOptions & model,
             sconfig.model_name = argv[++i];
         } else if (std::strcmp(argv[i], "--prefix-cache-slots") == 0 && i + 1 < argc) {
             sconfig.prefix_cache_cap = std::atoi(argv[++i]);
+            model.prefix_cache_slots_set = true;
         } else if (std::strcmp(
                        argv[i], "--concurrent-prefix-cache-max-mib") == 0) {
             if (i + 1 >= argc ||
@@ -1033,10 +1059,10 @@ static int parse_model_options(int argc, char ** argv, ModelOptions & model,
             model.kvflash_pool = argv[i];
         } else if (std::strcmp(argv[i], "--kvflash-policy") == 0 && i + 1 < argc) {
             ++i;
-            if (std::strcmp(argv[i], "drafter") != 0 && std::strcmp(argv[i], "lru") != 0 &&
-                std::strcmp(argv[i], "qk") != 0) {
-                std::fprintf(stderr, "--kvflash-policy expects 'drafter', 'lru', or 'qk', got '%s'\n",
-                             argv[i]);
+            if (std::strcmp(argv[i], "drafter") != 0 && std::strcmp(argv[i], "lru") != 0) {
+                std::fprintf(stderr,
+                    "--kvflash-policy expects 'drafter' or 'lru' (standalone 'qk' is retired), got '%s'\n",
+                    argv[i]);
                 return 1;
             }
             model.kvflash_policy = argv[i];
@@ -1064,6 +1090,17 @@ static int parse_model_options(int argc, char ** argv, ModelOptions & model,
         } else if (std::strcmp(argv[i], "--hard-limit-reply-budget") == 0 && i + 1 < argc) {
             sconfig.hard_limit_reply_budget = std::atoi(argv[++i]);
             cli_set.hard_limit_reply_budget = true;
+        } else if (std::strcmp(argv[i], "--reasoning-effort") == 0 ||
+                   std::strncmp(argv[i], "--reasoning-effort=", 19) == 0) {
+            const char * value = argv[i][18] == '=' ? argv[i] + 19 : (i + 1 < argc ? argv[++i] : "");
+            if (!ServerConfig::is_valid_reasoning_effort(value)) {
+                std::fprintf(stderr,
+                    "[server] --reasoning-effort takes none, low, medium, high, x-high, or max, not '%s'\n",
+                    value);
+                print_usage(argv[0]);
+                return 1;
+            }
+            sconfig.default_reasoning_effort = value;
         } else if (std::strcmp(argv[i], "--reasoning-effort-low") == 0 && i + 1 < argc) {
             sconfig.effort_tiers.low = std::atoi(argv[++i]);
             cli_set.effort_low = true;
@@ -1312,10 +1349,13 @@ static int parse_model_options(int argc, char ** argv, ModelOptions & model,
             sconfig.model_name.c_str());
         return 2;
     }
-    // qwen4exp owns full per-slot caches; other concurrent engines use paging.
-    if (bargs.max_concurrency > 1 &&
-        inspect_gguf_model_info(bargs.model_path.c_str()).arch != "qwen4exp")
-        bargs.paged_attention = true;
+    // qwen4exp and inkling2 own full per-slot caches; other concurrent engines use paging.
+    if (bargs.max_concurrency > 1) {
+        const std::string conc_arch = inspect_gguf_model_info(bargs.model_path.c_str()).arch;
+        if (conc_arch != "qwen4exp" && !luce::common::arch_is_inkling2_family(conc_arch)) {
+            bargs.paged_attention = true;
+        }
+    }
     // --max-ctx auto starts from the trained context; the backend lowers it to what its devices hold.
     if (bargs.device.fit_ctx) {
         const GgufMetadata meta = read_gguf_metadata(bargs.model_path, false);
@@ -1665,22 +1705,41 @@ static int load_model(ModelOptions & model, LoadedModel & loaded, bool multi_mod
     }
     if (!model.adaptive_experts_tau.empty())
         set_environment_variable("LUCE_ADAPTIVE_K_TAU", model.adaptive_experts_tau.c_str(), false);
-    // The shipped KVFlash recall settings come first, so an explicit
-    // --kvflash-policy below still replaces the policy default.
+    // Apply shipped KVFlash recall defaults first, then CLI overrides, and
+    // render the startup banner from the final resolved configuration.
     if (!model.kvflash_pool.empty()) {
         const std::string arch = inspect_gguf_model_info(model.bargs.model_path.c_str()).arch;
-        std::fprintf(stderr, "[kvflash] %s\n", luce::server::kvflash_recall_banner(arch, [](const char * k) {
+        const bool preselect_from_env = [] {
+            const char * v = std::getenv("LUCE_KVFLASH_PREFILL_RESELECT");
+            return v != nullptr && *v != '\0';
+        }();
+        if (preselect_from_env) {
+            const std::string refusal = luce::common::kvflash_retired_reselect_refusal(
+                std::getenv("LUCE_KVFLASH_PREFILL_RESELECT"));
+            if (!refusal.empty()) {
+                std::fprintf(stderr, "[kvflash] %s\n", refusal.c_str());
+                return 2;
+            }
+        }
+        apply_env_defaults("KVFlash recall", luce::server::kvflash_recall_env(arch));
+        set_environment_variable("LUCE_KVFLASH", model.kvflash_pool.c_str(), true);
+        if (!model.kvflash_policy.empty())
+            set_environment_variable("LUCE_KVFLASH_POLICY", model.kvflash_policy.c_str(), true);
+        if (!model.kvflash_tau.empty())
+            set_environment_variable("LUCE_KVFLASH_TAU", model.kvflash_tau.c_str(), true);
+        std::fprintf(stderr, "[kvflash] %s\n", luce::server::kvflash_recall_banner(arch, [&](const char * k) {
+            if (!preselect_from_env && std::strcmp(k, "LUCE_KVFLASH_PREFILL_RESELECT") == 0) {
+                return std::string();
+            }
             const char * v = std::getenv(k);
             return std::string(v ? v : "");
-        }).c_str());
-        apply_env_defaults("KVFlash recall", luce::server::kvflash_recall_env(arch));
+        }, /*concurrent=*/model.bargs.max_concurrency > 1).c_str());
+    } else {
+        if (!model.kvflash_policy.empty())
+            set_environment_variable("LUCE_KVFLASH_POLICY", model.kvflash_policy.c_str(), true);
+        if (!model.kvflash_tau.empty())
+            set_environment_variable("LUCE_KVFLASH_TAU", model.kvflash_tau.c_str(), true);
     }
-    if (!model.kvflash_pool.empty())
-        set_environment_variable("LUCE_KVFLASH", model.kvflash_pool.c_str(), true);
-    if (!model.kvflash_policy.empty())
-        set_environment_variable("LUCE_KVFLASH_POLICY", model.kvflash_policy.c_str(), true);
-    if (!model.kvflash_tau.empty())
-        set_environment_variable("LUCE_KVFLASH_TAU", model.kvflash_tau.c_str(), true);
     // /props.kvflash reads the variables the backend reads, once the flags above have set them.
     if (const char * pool = std::getenv("LUCE_KVFLASH"); pool && *pool) {
         const auto env = [](const char * k) { const char * v = std::getenv(k); return std::string(v ? v : ""); };
@@ -1693,12 +1752,38 @@ static int load_model(ModelOptions & model, LoadedModel & loaded, bool multi_mod
     // KVFlash can use this drafter even when prefill compression is off.
     if (!model.sconfig.pflash_drafter_path.empty())
         set_environment_variable("LUCE_KVFLASH_DRAFTER", model.sconfig.pflash_drafter_path.c_str(), true);
+    if (model.pflash_drafter_device && model.pflash_drafter_device->gpu >= 0) {
+        model.bargs.kvflash_drafter_gpu = model.pflash_drafter_device->gpu;
+    }
     auto & bargs = model.bargs;
     auto & sconfig = model.sconfig;
     if (const char * refusal = pflash_drafter_device_refusal(
             bargs.device, model.target_device_auto, model.pflash_drafter_device)) {
         std::fprintf(stderr, "[server] --prefill-drafter-device %s\n", refusal);
         return 2;
+    }
+    if (!sconfig.pflash && sconfig.kvflash_enabled && !sconfig.pflash_drafter_path.empty() &&
+        model.pflash_comps.complete()) {
+        // KVFlash Mode 5 can use the four PFlash v3 assets even when prefill compression is off.
+        std::string gguf_err;
+        if (luce::common::validate_pflash_component_ggufs(
+                sconfig.pflash_drafter_path, model.pflash_comps.scoring_head,
+                model.pflash_comps.segment_probe, model.pflash_comps.request_probe,
+                model.pflash_comps.seg_reranker, gguf_err)) {
+            const auto release_env = luce::server::pflash_release_env(model.pflash_comps);
+            if (!release_env.empty()) {
+                apply_env_defaults("KVFlash PFlash assets", release_env);
+            }
+        } else if (sconfig.kvflash_recall_mode == "prefill-reselect=5") {
+            std::fprintf(stderr,
+                "[server] KVFlash mode 5: PFlash GGUF contract check failed (%s)\n",
+                gguf_err.c_str());
+            return 2;
+        } else {
+            std::fprintf(stderr,
+                "[server] KVFlash PFlash assets skipped: GGUF contract check failed (%s)\n",
+                gguf_err.c_str());
+        }
     }
     if (sconfig.pflash) {
         const bool drafter_beside_target = pflash_drafter_beside_target(
@@ -1889,6 +1974,10 @@ static int load_model(ModelOptions & model, LoadedModel & loaded, bool multi_mod
         sconfig.prefill_cache_cap = 0;
         sconfig.disk_cache_dir.clear();
         sconfig.disk_cache_policy.mode = DiskPrefixCacheMode::Off;
+        // The other ranks wait while rank 0 sends to its client: it drops one
+        // that stops reading before they give up on rank 0 (the fast reduce's
+        // watchdog at 15 s, a worker's wait for the next decision at 30 s).
+        sconfig.client_stall_s = 10;
         const int n_env = luce::cluster::export_rccl_environment(cluster_cfg);
         std::fprintf(stderr,
             "cluster: rank %d/%d head=%s:%d iface=%s hca=%s placement=%s "
@@ -1999,6 +2088,9 @@ static int load_model(ModelOptions & model, LoadedModel & loaded, bool multi_mod
     // This rewrites ServerConfig rather than rejecting the launch, which is
     // why it lives here and not in the gate.
     if (backend_cache.paged_attention) {
+        if (backend_execution.max_concurrency > 1 && !model.prefix_cache_slots_set && sconfig.prefix_cache_cap > 0) {
+            sconfig.prefix_cache_cap = std::clamp(backend_execution.max_concurrency * 3, sconfig.prefix_cache_cap, 64);
+        }
         if (backend_execution.max_concurrency > 1 && sconfig.prefix_cache_cap > 0) {
             std::fprintf(stderr,
                 "[server] concurrent paged serving enables copied in-memory "
@@ -2047,6 +2139,20 @@ static int load_model(ModelOptions & model, LoadedModel & loaded, bool multi_mod
             backend_placement.remote_draft,
             sconfig.pflash);
     sconfig.pflash_drafter_gpu = pflash_placement.drafter_gpu;
+    if (!pflash_placement.remote_drafter && pflash_placement.drafter_gpu >= 0 &&
+        !sconfig.pflash_drafter_path.empty() && bargs.kvflash_drafter_gpu < 0) {
+        bargs.kvflash_drafter_gpu = pflash_placement.drafter_gpu;
+    }
+    {
+        const std::vector<int> target_gpus = backend_placement.target.is_multi_device()
+            ? backend_placement.target.layer_split_gpus
+            : std::vector<int>{backend_placement.target.gpu};
+        sconfig.pflash_drafter_off_target =
+            !pflash_placement.remote_drafter &&
+            pflash_placement.drafter_gpu >= 0 &&
+            std::find(target_gpus.begin(), target_gpus.end(),
+                      pflash_placement.drafter_gpu) == target_gpus.end();
+    }
     sconfig.pflash_remote_drafter = pflash_placement.remote_drafter;
     sconfig.pflash_remote = pflash_placement.remote;
     if (sconfig.pflash_remote_drafter && backend_execution.max_concurrency > 1 &&
@@ -2215,6 +2321,20 @@ static int load_model(ModelOptions & model, LoadedModel & loaded, bool multi_mod
         }
         return 1;
     }
+    if (const auto ks = backend_owner->kvflash_status(); ks.active) {
+        sconfig.kvflash_enabled = true;
+        sconfig.kvflash_pool_tokens = ks.pool_tokens;
+        sconfig.kvflash_per_slot_tokens = ks.per_slot_tokens;
+        sconfig.kvflash_think_rewind = ks.think_rewind;
+        sconfig.kvflash_scorer_gpu = ks.scorer_gpu;
+        if (ks.mode > 0) {
+            sconfig.kvflash_recall_mode = "prefill-reselect=" + std::to_string(ks.mode);
+        }
+    } else if (arch == "qwen35" && !backend_placement.target.is_layer_split()) {
+        sconfig.kvflash_enabled = false;
+        sconfig.kvflash_pool_tokens = 0;
+        sconfig.kvflash_per_slot_tokens = 0;
+    }
     if (cluster_cfg.is_worker()) {
         // Ranks >= 1 serve no HTTP: they replay what rank 0 broadcasts.
         return luce::cluster::run_cluster_worker(cluster_cfg, std::move(backend_owner),
@@ -2271,6 +2391,9 @@ static int load_model(ModelOptions & model, LoadedModel & loaded, bool multi_mod
         /*repo_root_hint=*/"");
 
     // The model card names the codec of the model's official template; without one, the arch's codec applies.
+    if (!card.chat_codec.empty() && make_chat_codec(card.chat_codec)) {
+        sconfig.card_chat_codec = card.chat_codec;
+    }
     if (!chat_codec_set && sconfig.chat_template_src.empty()) {
         const std::string name = !card.chat_codec.empty() ? card.chat_codec : default_chat_codec_for_arch(general_arch);
         if (make_chat_codec(name)) {
@@ -2369,10 +2492,10 @@ static int load_model(ModelOptions & model, LoadedModel & loaded, bool multi_mod
     // This is intentionally *not* clamped to think_max_tokens / default_
     // max_tokens: effort tiers are phase-1 budgets, and the card's
     // complex_problem_max_tokens can legitimately exceed default_max_tokens
-    // (Qwen3.6's card says max=81408 with default=32768). A request that
-    // wants to use such a tier must also pass an explicit max_tokens large
-    // enough to cover it (see spec §4.4); the request parser narrows the
-    // effective phase-1 cap when max_tokens is smaller.
+    // (Qwen4-35B's card has max=73728 / complex=81920 with default=32768).
+    // Requests selecting x-high/max without an explicit max_tokens expand up
+    // to max_output_tokens_ceiling, while explicit smaller max_tokens narrow
+    // the effective phase-1 cap (see spec §4.4).
     const int tier_ceiling = std::max(0,
         sconfig.max_ctx - sconfig.hard_limit_reply_budget);
     std::fprintf(stderr,
@@ -2393,6 +2516,17 @@ static int load_model(ModelOptions & model, LoadedModel & loaded, bool multi_mod
     clamp_tier("high",   sconfig.effort_tiers.high);
     clamp_tier("x-high", sconfig.effort_tiers.x_high);
     clamp_tier("max",    sconfig.effort_tiers.max);
+
+    // Combined output ceiling for request max_tokens clamping (spec §4.4):
+    // when using the model card's default_max_tokens, admit up to the card's
+    // complex_problem_max_tokens (bounded by max_ctx) so x-high/max tiers work
+    // without overriding --default-max-tokens. Explicit CLI --default-max-tokens
+    // (or --max-tokens) always stays a strict ceiling.
+    sconfig.max_output_tokens_ceiling = resolve_max_output_tokens_ceiling(
+        sconfig.default_max_tokens,
+        card.complex_problem_max_tokens,
+        sconfig.max_ctx,
+        cli_set.default_max_tokens);
 
     // Spark day-one bootstrap: --spark with no profile yet -> warm the placement
     // from local agent history (Claude Code + Codex) before serving so the first
@@ -2532,6 +2666,10 @@ static int load_model(ModelOptions & model, LoadedModel & loaded, bool multi_mod
         } else {
             std::fprintf(stderr, "[server] │  ds4_expert_topk= model default\n");
         }
+        if (backend_execution.verify_expert_budget > 0) {
+            std::fprintf(stderr, "[server] │  verify_exp_cap = %d\n",
+                         backend_execution.verify_expert_budget);
+        }
         std::fprintf(stderr, "[server] │  ds4_prefill     = %s\n",
                      prefill_attention_mode_name(
                          backend_execution.prefill_mode));
@@ -2633,6 +2771,9 @@ static int load_model(ModelOptions & model, LoadedModel & loaded, bool multi_mod
     sconfig.arch         = arch;
     sconfig.model_path   = backend_model.path;
     sconfig.draft_path   = backend_speculation.draft_path.value_or("");
+    const std::string resolved_ple = backend->effective_ple_path();
+    sconfig.ple_path     = (!resolved_ple.empty() && resolved_ple != sconfig.model_path)
+        ? resolved_ple : backend_model.ple_path.value_or("");
     sconfig.fa_window    = backend_cache.fa_window;
     sconfig.ddtree_budget = backend_speculation.ddtree_budget;
     sconfig.speculative_enabled = backend_speculation.ddtree_mode;
@@ -3228,23 +3369,35 @@ int main(int argc, char ** argv) {
             std::fprintf(stderr, "[server] swap group: %s\n", error.c_str());
             return 1;
         }
-        std::vector<int> gpus;
-        auto add = [&gpus](const DevicePlacement & d) {
+        std::vector<int> exclusive_gpus;
+        std::vector<int> drafter_gpus;
+        auto add_to = [](std::vector<int> & dst, const DevicePlacement & d) {
             const std::vector<int> ids = d.is_multi_device() ? d.layer_split_gpus : std::vector<int>{d.gpu};
             for (int g : ids) {
-                if (std::find(gpus.begin(), gpus.end(), g) == gpus.end()) gpus.push_back(g);
+                if (std::find(dst.begin(), dst.end(), g) == dst.end()) dst.push_back(g);
             }
         };
-        add(option.bargs.device);
-        if (option.draft_device_set) add(option.bargs.draft_device);
-        if (option.bargs.expert_device) add(*option.bargs.expert_device);
-        if (option.bargs.mmproj_device) add(*option.bargs.mmproj_device);
-        if (option.pflash_drafter_device) add(*option.pflash_drafter_device);
+        add_to(exclusive_gpus, option.bargs.device);
+        if (option.draft_device_set) add_to(exclusive_gpus, option.bargs.draft_device);
+        if (option.bargs.expert_device) add_to(exclusive_gpus, *option.bargs.expert_device);
+        if (option.bargs.mmproj_device) add_to(exclusive_gpus, *option.bargs.mmproj_device);
+        if (option.pflash_drafter_device) add_to(drafter_gpus, *option.pflash_drafter_device);
         for (const luce::server::SwapMember & peer : swap_group->peers()) {
-            const std::vector<int> overlap = luce::server::gpu_overlap(peer.held(), gpus);
+            // Do not evict a peer's keepable tier (e.g. Flash-Next's 72 GiB UMA
+            // experts on hip:1) solely for a small off-target PFlash drafter.
+            std::vector<int> needed = exclusive_gpus;
+            for (int g : drafter_gpus) {
+                if (std::find(peer.keepable.begin(), peer.keepable.end(), g) == peer.keepable.end() &&
+                    std::find(needed.begin(), needed.end(), g) == needed.end()) {
+                    needed.push_back(g);
+                }
+            }
+            const std::vector<int> overlap = luce::server::gpu_overlap(peer.held(), needed);
             if (overlap.empty()) continue;
-            std::fprintf(stderr, "[swap] asking %s (port %d) to release its GPUs before loading\n",
+            std::fprintf(stderr, "[swap] asking %s (port %d) to release GPU",
                          peer.model.c_str(), peer.port);
+            for (int g : overlap) std::fprintf(stderr, " %d", g);
+            std::fprintf(stderr, " before loading\n");
             if (!luce::server::SwapGroup::ask_release(peer, overlap, luce::server::kSwapReleaseTimeoutS, error)) {
                 std::fprintf(stderr, "[server] swap group: %s\n", error.c_str());
                 return 1;

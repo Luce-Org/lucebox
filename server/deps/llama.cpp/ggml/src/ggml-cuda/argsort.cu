@@ -188,40 +188,75 @@ static __global__ void k_argsort_f32_i32(const float * x, int * dst, const int c
     float * val_row = (float *) (smem + ncols_pad);
 
     // initialize indices and cache the key each index points at (padding lanes
-    // keep an untouched value; they are handled by the index-based checks below)
-    dst_row[col] = col;
-    if (col < ncols) {
-        val_row[col] = x_row[col];
+    // keep an untouched value; they are handled by the index-based checks below).
+    // All stages k <= warpSize stay inside a single warp, so run them in registers
+    // before touching LDS (eliminating 5 barriers and 5 LDS roundtrips).
+    int   init_idx = col;
+    float init_val = col < ncols ? x_row[col] : 0.0f;
+    const int k_warp = ncols_pad < warpSize ? ncols_pad : warpSize;
+    for (int k = 2; k <= k_warp; k *= 2) {
+        for (int j = k / 2; j > 0; j /= 2) {
+            const float p_val = GGML_ARGSORT_SHFL_XOR(init_val, j);
+            const int   p_idx = GGML_ARGSORT_SHFL_XOR(init_idx, j);
+
+            const bool  low      = (col & j) == 0;
+            const int   low_idx  = low ? init_idx : p_idx;
+            const int   high_idx = low ? p_idx : init_idx;
+            const float low_val  = low ? init_val : p_val;
+            const float high_val = low ? p_val : init_val;
+
+            bool swap;
+            if ((col & k) == 0) {
+                swap = low_idx >= ncols ||
+                       (high_idx < ncols && (order == GGML_SORT_ORDER_ASC ?
+                            low_val > high_val :
+                            low_val < high_val));
+            } else {
+                swap = high_idx >= ncols ||
+                       (low_idx < ncols && (order == GGML_SORT_ORDER_ASC ?
+                            low_val < high_val :
+                            low_val > high_val));
+            }
+            if (swap) {
+                init_idx = p_idx;
+                init_val = p_val;
+            }
+        }
     }
+    dst_row[col] = init_idx;
+    val_row[col] = init_val;
 
     __syncthreads();
 
-    for (int k = 2; k <= ncols_pad; k *= 2) {
+    for (int k = k_warp * 2; k <= ncols_pad; k *= 2) {
         int j = k / 2;
 
         // Cross-wave stages (stride >= warpSize): partners live in different
         // waves, so the exchange must go through shared memory with a full
         // block barrier between stages.
         for (; j >= warpSize; j /= 2) {
-            int ixj = col ^ j;
-            if (ixj > col) {
-                if ((col & k) == 0) {
-                    if (dst_row[col] >= ncols ||
-                        (dst_row[ixj] < ncols && (order == GGML_SORT_ORDER_ASC ?
-                            val_row[col] > val_row[ixj] :
-                            val_row[col] < val_row[ixj]))
-                    ) {
-                        ggml_cuda_swap(dst_row[col], dst_row[ixj]);
-                        ggml_cuda_swap(val_row[col], val_row[ixj]);
-                    }
-                } else {
-                    if (dst_row[ixj] >= ncols ||
-                        (dst_row[col] < ncols && (order == GGML_SORT_ORDER_ASC ?
-                            val_row[col] < val_row[ixj] :
-                            val_row[col] > val_row[ixj]))
-                    ) {
-                        ggml_cuda_swap(dst_row[col], dst_row[ixj]);
-                        ggml_cuda_swap(val_row[col], val_row[ixj]);
+            const bool skip_upper = valid && k == ncols_pad && j < top_k && top_k == ncols_pad / 2 && col >= top_k;
+            if (!skip_upper) {
+                int ixj = col ^ j;
+                if (ixj > col) {
+                    if ((col & k) == 0) {
+                        if (dst_row[col] >= ncols ||
+                            (dst_row[ixj] < ncols && (order == GGML_SORT_ORDER_ASC ?
+                                val_row[col] > val_row[ixj] :
+                                val_row[col] < val_row[ixj]))
+                        ) {
+                            ggml_cuda_swap(dst_row[col], dst_row[ixj]);
+                            ggml_cuda_swap(val_row[col], val_row[ixj]);
+                        }
+                    } else {
+                        if (dst_row[ixj] >= ncols ||
+                            (dst_row[col] < ncols && (order == GGML_SORT_ORDER_ASC ?
+                                val_row[col] < val_row[ixj] :
+                                val_row[col] > val_row[ixj]))
+                        ) {
+                            ggml_cuda_swap(dst_row[col], dst_row[ixj]);
+                            ggml_cuda_swap(val_row[col], val_row[ixj]);
+                        }
                     }
                 }
             }
@@ -235,37 +270,40 @@ static __global__ void k_argsort_f32_i32(const float * x, int * dst, const int c
         // decision, so the exchange stays consistent. Semantics match the
         // shared-memory path above byte-for-byte (col == low lane, ixj == high).
         if (j > 0) {
-            int   my_idx = dst_row[col];
-            float my_val = val_row[col];
-            for (; j > 0; j /= 2) {
-                const float p_val = GGML_ARGSORT_SHFL_XOR(my_val, j);
-                const int   p_idx = GGML_ARGSORT_SHFL_XOR(my_idx, j);
+            const bool skip_upper = valid && k == ncols_pad && top_k == ncols_pad / 2 && col >= top_k;
+            if (!skip_upper) {
+                int   my_idx = dst_row[col];
+                float my_val = val_row[col];
+                for (int jj = j; jj > 0; jj /= 2) {
+                    const float p_val = GGML_ARGSORT_SHFL_XOR(my_val, jj);
+                    const int   p_idx = GGML_ARGSORT_SHFL_XOR(my_idx, jj);
 
-                const bool  low      = (col & j) == 0;
-                const int   low_idx  = low ? my_idx : p_idx;
-                const int   high_idx = low ? p_idx : my_idx;
-                const float low_val  = low ? my_val : p_val;
-                const float high_val = low ? p_val : my_val;
+                    const bool  low      = (col & jj) == 0;
+                    const int   low_idx  = low ? my_idx : p_idx;
+                    const int   high_idx = low ? p_idx : my_idx;
+                    const float low_val  = low ? my_val : p_val;
+                    const float high_val = low ? p_val : my_val;
 
-                bool swap;
-                if ((col & k) == 0) {
-                    swap = low_idx >= ncols ||
-                           (high_idx < ncols && (order == GGML_SORT_ORDER_ASC ?
-                                low_val > high_val :
-                                low_val < high_val));
-                } else {
-                    swap = high_idx >= ncols ||
-                           (low_idx < ncols && (order == GGML_SORT_ORDER_ASC ?
-                                low_val < high_val :
-                                low_val > high_val));
+                    bool swap;
+                    if ((col & k) == 0) {
+                        swap = low_idx >= ncols ||
+                               (high_idx < ncols && (order == GGML_SORT_ORDER_ASC ?
+                                    low_val > high_val :
+                                    low_val < high_val));
+                    } else {
+                        swap = high_idx >= ncols ||
+                               (low_idx < ncols && (order == GGML_SORT_ORDER_ASC ?
+                                    low_val < high_val :
+                                    low_val > high_val));
+                    }
+                    if (swap) {
+                        my_idx = p_idx;
+                        my_val = p_val;
+                    }
                 }
-                if (swap) {
-                    my_idx = p_idx;
-                    my_val = p_val;
-                }
+                dst_row[col] = my_idx;
+                val_row[col] = my_val;
             }
-            dst_row[col] = my_idx;
-            val_row[col] = my_val;
             __syncthreads();
         }
     }

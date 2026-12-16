@@ -5,7 +5,7 @@
 #include "model_test_paths.h"
 #include "common/backend_factory.h"
 #include "common/model_backend.h"
-#include "common/concurrency/seq_engine.h"
+#include "common/batching/batch_engine.h"
 #include "server/tokenizer.h"
 #include "ggml-cuda.h"
 
@@ -40,26 +40,26 @@ SamplerCfg replay_sampler(bool speculative = false) {
 // Both the recovered slot and a fresh admission replay the same tokens with
 // identical graph shapes. Greedy sampling with penalties also checks that
 // replay does not duplicate the history used by the sampler.
-Transcript replay_continuation(SeqEngine & engine, int slot, bool speculative) {
+Transcript replay_continuation(BatchEngine & engine, int slot, bool speculative) {
     Transcript transcript;
     auto & tokens = transcript.tokens;
     for (int round = 0; tokens.empty(); ++round) {
         GPU_OFFLOAD_CHECK(round < engine.max_context());
-        SeqEngine::StepPlan plan;
+        BatchEngine::StepPlan plan;
         plan.prefills = plan_prefill_slices({{slot, 0}}, engine.step_plan_limits(0), 0);
         GPU_OFFLOAD_CHECK(engine.reserve_decode(plan));
         const auto result = engine.step(plan);
         GPU_OFFLOAD_CHECK(result.ok());
         GPU_OFFLOAD_CHECK(validate_step_result(plan, result, engine.slot_count()).empty());
         for (const auto & output : result.prefills) {
-            GPU_OFFLOAD_CHECK(output.status != SeqEngine::PrefillOutput::Status::failed);
-            if (output.status == SeqEngine::PrefillOutput::Status::completed) {
+            GPU_OFFLOAD_CHECK(output.status != BatchEngine::PrefillOutput::Status::failed);
+            if (output.status == BatchEngine::PrefillOutput::Status::completed) {
                 tokens.push_back(output.token);
             }
         }
     }
     while (tokens.size() < 33) {
-        SeqEngine::StepPlan plan;
+        BatchEngine::StepPlan plan;
         plan.decode.push_back({slot, tokens.back(), speculative});
         GPU_OFFLOAD_CHECK(engine.reserve_decode(plan));
         const auto result = engine.step(plan);
@@ -77,10 +77,10 @@ Transcript replay_continuation(SeqEngine & engine, int slot, bool speculative) {
     return transcript;
 }
 
-Transcript continue_request(SeqEngine & engine, const std::vector<int32_t> & prompt,
+Transcript continue_request(BatchEngine & engine, const std::vector<int32_t> & prompt,
                             Recovery recovery, bool speculative) {
     struct Retire {
-        SeqEngine & engine;
+        BatchEngine & engine;
         ~Retire() { for (int i = 0; i < engine.slot_count(); ++i) engine.retire(i); }
     } cleanup{engine};
     const bool recompute = recovery == Recovery::recompute ||
@@ -90,21 +90,21 @@ Transcript continue_request(SeqEngine & engine, const std::vector<int32_t> & pro
     sampler.seed = 12345;
     const auto a = engine.admit(1, prompt, sampler);
     const auto b = engine.admit(2, prompt, sampler);
-    GPU_OFFLOAD_CHECK(a.status == SeqEngine::AdmitResult::Status::admitted);
-    GPU_OFFLOAD_CHECK(b.status == SeqEngine::AdmitResult::Status::admitted);
+    GPU_OFFLOAD_CHECK(a.status == BatchEngine::AdmitResult::Status::admitted);
+    GPU_OFFLOAD_CHECK(b.status == BatchEngine::AdmitResult::Status::admitted);
     GPU_OFFLOAD_CHECK(a.slot == 0 && b.slot == 1);
     std::array<int32_t, 2> pending{-1, -1};
     std::array<int, 2> positions{(int)prompt.size(), (int)prompt.size()};
     std::array<bool, 2> prefill{true, true};
     Transcript transcript;
-    auto run = [&](const SeqEngine::StepPlan & plan) {
+    auto run = [&](const BatchEngine::StepPlan & plan) {
         if (!engine.reserve_decode(plan)) return false;
         const auto result = engine.step(plan);
         GPU_OFFLOAD_CHECK(result.ok());
         GPU_OFFLOAD_CHECK(validate_step_result(plan, result, 2).empty());
         for (const auto & output : result.prefills) {
-            GPU_OFFLOAD_CHECK(output.status != SeqEngine::PrefillOutput::Status::failed);
-            if (output.status == SeqEngine::PrefillOutput::Status::completed) {
+            GPU_OFFLOAD_CHECK(output.status != BatchEngine::PrefillOutput::Status::failed);
+            if (output.status == BatchEngine::PrefillOutput::Status::completed) {
                 prefill[(size_t)output.slot] = false;
                 pending[(size_t)output.slot] = output.token;
                 if (output.slot == b.slot) transcript.tokens.push_back(output.token);
@@ -126,7 +126,7 @@ Transcript continue_request(SeqEngine & engine, const std::vector<int32_t> & pro
     };
     for (int round = 0; prefill[0] || prefill[1]; ++round) {
         GPU_OFFLOAD_CHECK(round < 1024);
-        SeqEngine::StepPlan plan;
+        BatchEngine::StepPlan plan;
         std::vector<PrefillCandidate> candidates;
         for (int slot = 0; slot < 2; ++slot) {
             if (prefill[(size_t)slot]) candidates.push_back({slot, (uint64_t)slot});
@@ -141,7 +141,7 @@ Transcript continue_request(SeqEngine & engine, const std::vector<int32_t> & pro
     // while A consumes the released pages before completing.
     for (int round = 0; ; ++round) {
         GPU_OFFLOAD_CHECK(round < 1024);
-        SeqEngine::StepPlan plan;
+        BatchEngine::StepPlan plan;
         for (int slot = 0; slot < 2; ++slot) plan.decode.push_back({slot, pending[(size_t)slot], speculative});
         if (!run(plan)) {
             for (auto & input : plan.decode) input.allow_speculation = false;
@@ -169,7 +169,7 @@ Transcript continue_request(SeqEngine & engine, const std::vector<int32_t> & pro
         // A consumes the physical pages formerly owned by B; B's per-slot
         // recurrent/compressor/draft state must stay untouched throughout.
         while (positions[(size_t)a.slot] < 640) {
-            SeqEngine::StepPlan plan;
+            BatchEngine::StepPlan plan;
             plan.decode.push_back({a.slot, pending[(size_t)a.slot], speculative});
             GPU_OFFLOAD_CHECK(run(plan));
         }
@@ -188,23 +188,21 @@ Transcript continue_request(SeqEngine & engine, const std::vector<int32_t> & pro
     // The control and candidate execute identical B-only shapes from the
     // same logical state, even though its physical block IDs have changed.
     for (int round = 0; round < 32; ++round) {
-        SeqEngine::StepPlan plan;
+        BatchEngine::StepPlan plan;
         plan.decode.push_back({b.slot, pending[(size_t)b.slot], speculative});
         GPU_OFFLOAD_CHECK(run(plan));
     }
     return transcript;
 }
 
-void check_model(std::string_view model_env, bool speculative, bool recompute = false) {
-    const std::string model = luce_test::require_model(model_env).string();
-    const std::string draft = speculative
-        ? luce_test::require_model(luce_test::kDraftModelEnv).string() : std::string();
+// Two concurrent sequences over a 768-token paged pool.
+std::unique_ptr<ModelBackend> paged_backend(const std::string & model, const std::string & draft) {
     if (ggml_backend_cuda_get_device_count() == 0) {
         throw CppUnitTestFramework::TestSkippedException("GPU is unavailable");
     }
     BackendArgs args;
     args.model_path = model;
-    if (speculative) args.draft_path = draft;
+    if (!draft.empty()) args.draft_path = draft;
     args.device.backend = compiled_placement_backend();
     args.device.max_ctx = 1024;
     args.draft_device = args.device;
@@ -217,20 +215,34 @@ void check_model(std::string_view model_env, bool speculative, bool recompute = 
         throw std::runtime_error(failure->message);
     }
     auto backend = create_backend(std::get<BackendPlan>(prepared));
-    GPU_OFFLOAD_CHECK(backend && backend->seq_engine());
-    Tokenizer tokenizer;
-    GPU_OFFLOAD_CHECK(tokenizer.load_from_gguf(model.c_str()));
-    const auto words = tokenizer.encode("The quick brown fox jumps over the lazy dog. ");
+    GPU_OFFLOAD_CHECK(backend && backend->batch_engine());
+    return backend;
+}
+
+// `text` repeated to 130 tokens: crosses DS4's first compressed-page boundary.
+std::vector<int32_t> repeated_prompt(const Tokenizer & tokenizer, const char * text) {
+    const auto words = tokenizer.encode(text);
     GPU_OFFLOAD_CHECK(!words.empty());
     std::vector<int32_t> prompt;
     while (prompt.size() < 130) prompt.insert(prompt.end(), words.begin(), words.end());
-    prompt.resize(130); // crosses DS4's first compressed-page boundary
-    auto & engine = *backend->seq_engine();
+    prompt.resize(130);
+    return prompt;
+}
+
+void check_model(std::string_view model_env, bool speculative, bool recompute = false) {
+    const std::string model = luce_test::require_model(model_env).string();
+    const std::string draft = speculative
+        ? luce_test::require_model(luce_test::kDraftModelEnv).string() : std::string();
+    auto backend = paged_backend(model, draft);
+    Tokenizer tokenizer;
+    GPU_OFFLOAD_CHECK(tokenizer.load_from_gguf(model.c_str()));
+    const auto prompt = repeated_prompt(tokenizer, "The quick brown fox jumps over the lazy dog. ");
+    auto & engine = *backend->batch_engine();
     if (recompute) {
         for (Recovery recovery : {Recovery::recompute, Recovery::checkpoint_recompute}) {
             const auto resumed = continue_request(engine, prompt, recovery, speculative);
             const auto fresh = engine.admit(3, resumed.replay_prompt, replay_sampler(speculative));
-            GPU_OFFLOAD_CHECK(fresh.status == SeqEngine::AdmitResult::Status::admitted);
+            GPU_OFFLOAD_CHECK(fresh.status == BatchEngine::AdmitResult::Status::admitted);
             const auto control = replay_continuation(engine, fresh.slot, speculative);
             engine.retire(fresh.slot);
             GPU_OFFLOAD_CHECK(control.tokens == resumed.tokens);
@@ -251,6 +263,53 @@ void check_model(std::string_view model_env, bool speculative, bool recompute = 
     std::printf("matched %zu continuation tokens (%d speculative children)\n",
                 resumed.tokens.size(), resumed.speculative_children);
 }
+}
+
+// A disk hit reaches the engine as a host checkpoint the KV cache adopted
+// into a snapshot slot behind its back (snapshot_free, then snapshot_adopt).
+// Restoring it must read its own rows, not the GPU pages still pinned for the
+// slot's previous checkpoint of the same length.
+TEST_CASE(DecodeKvOffloadGpuFixture, QwenAdoptedCheckpointIgnoresStalePrefixPin) {
+    const std::string model = luce_test::require_model(luce_test::kQwen35ModelEnv).string();
+    auto backend = paged_backend(model, std::string());
+    Tokenizer tokenizer;
+    GPU_OFFLOAD_CHECK(tokenizer.load_from_gguf(model.c_str()));
+    const auto a = repeated_prompt(tokenizer, "The quick brown fox jumps over the lazy dog. ");
+    const auto b = repeated_prompt(tokenizer, "Seven green parrots sang loudly above the harbor at dawn. ");
+    auto & engine = *backend->batch_engine();
+    constexpr int kTokens = 96;                            // six whole 16-token pages
+    constexpr int kStaging = ModelBackend::kMaxSlots - 1;  // where disk hits land
+    const auto ref = [](int slot) { return PrefixStoreRef{(uint64_t)slot + 1, kTokens}; };
+    const auto run = [&](uint64_t id, const std::vector<int32_t> & prompt,
+                         const PrefixStorePlan & plan) {
+        const auto admitted = engine.admit_with_prefix(id, prompt, SamplerCfg{}, plan);
+        GPU_OFFLOAD_CHECK(admitted.status == BatchEngine::AdmitResult::Status::admitted);
+        GPU_OFFLOAD_CHECK(admitted.prefix_store.restored == plan.restore);
+        auto transcript = replay_continuation(engine, admitted.slot, false);
+        engine.retire(admitted.slot);
+        return transcript.tokens;
+    };
+    PrefixStorePlan capture_a;
+    capture_a.capture = {1, ref(kStaging)};
+    run(1, a, capture_a);   // pins A's pages for the staging slot
+    // The control: B prefilled with the same cut at kTokens that a restore
+    // makes (the engine's numerics depend on where a forward ends).
+    PrefixStorePlan capture_b;
+    capture_b.capture = {2, ref(1)};
+    const auto control = run(2, b, capture_b);
+    GPU_OFFLOAD_CHECK(backend->snapshot_cur_pos(kStaging) == kTokens);
+    GPU_OFFLOAD_CHECK(backend->snapshot_cur_pos(1) == kTokens);
+
+    backend->snapshot_free(kStaging);
+    OwnedSnapshot disk = backend->snapshot_detach(1);
+    GPU_OFFLOAD_CHECK(backend->snapshot_adopt(kStaging, disk.ctx(), disk.buf(),
+                                              disk.cur_pos(), disk.last_tok()));
+    disk.release();
+
+    PrefixStorePlan restore_b;
+    restore_b.restore = ref(kStaging);
+    GPU_OFFLOAD_CHECK(run(3, b, restore_b) == control);
+    std::printf("restored checkpoint matched %zu control tokens\n", control.size());
 }
 
 TEST_CASE(DecodeKvOffloadGpuFixture, QwenSeededContinuationMatchesControl) {

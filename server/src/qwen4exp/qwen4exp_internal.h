@@ -11,6 +11,7 @@
 #include "ggml-cuda.h"
 #include "common/gguf_mmap.h"
 #include "common/moe_hybrid_routing_stats.h"
+#include "common/parallel_upload.h"
 #include "qwen4exp_hot.h"
 
 #include <cstdint>
@@ -38,22 +39,28 @@ struct Qwen4ExpCudaScope {
 struct Qwen4ExpLayer {
     // Hyper-connections (hc_count streams). Norm is [n_embd] reshaped to
     // [n_embd, hc]; down/up are the low-rank [hc_dim, hc_lr] / [hc_lr, hc_dim]
-    // mixers; inject is [hc_dim, hc].
-    ggml_tensor * hc_attn_norm   = nullptr;
-    ggml_tensor * hc_attn_down   = nullptr;
-    ggml_tensor * hc_attn_up     = nullptr;
-    ggml_tensor * hc_attn_inject = nullptr;
-    ggml_tensor * hc_ffn_norm    = nullptr;
-    ggml_tensor * hc_ffn_down    = nullptr;
-    ggml_tensor * hc_ffn_up      = nullptr;
-    ggml_tensor * hc_ffn_inject  = nullptr;
+    // mixers; inject is [hc_dim, hc]. Newer GGUFs merge down|inject into one
+    // [hc_dim, hc_lr + hc] tensor, from which down and inject are zero-copy views.
+    ggml_tensor * hc_attn_norm        = nullptr;
+    ggml_tensor * hc_attn_down        = nullptr;
+    ggml_tensor * hc_attn_up          = nullptr;
+    ggml_tensor * hc_attn_inject      = nullptr;
+    ggml_tensor * hc_attn_down_inject = nullptr;
+    ggml_tensor * hc_ffn_norm         = nullptr;
+    ggml_tensor * hc_ffn_down         = nullptr;
+    ggml_tensor * hc_ffn_up           = nullptr;
+    ggml_tensor * hc_ffn_inject       = nullptr;
+    ggml_tensor * hc_ffn_down_inject  = nullptr;
 
-    // Linear attention (gated delta net), 36 layers.
+    // Linear attention (gated delta net). Newer GGUFs merge qkv|gate and beta|alpha;
+    // attn_qkv/attn_gate and ssm_beta/ssm_alpha are zero-copy views over them.
     ggml_tensor * attn_qkv       = nullptr;  // fused q|k|v projection
     ggml_tensor * attn_gate      = nullptr;  // the output gate ("z") projection
+    ggml_tensor * attn_qkv_gate  = nullptr;  // merged [qkv | gate] when present
     ggml_tensor * ssm_conv1d     = nullptr;  // depthwise causal conv
     ggml_tensor * ssm_alpha      = nullptr;  // per-token alpha input projection
     ggml_tensor * ssm_beta       = nullptr;  // per-token beta input projection
+    ggml_tensor * ssm_beta_alpha = nullptr;  // merged [beta | alpha] when present
     ggml_tensor * ssm_alpha_beta = nullptr;  // [n_embd, 2*H_v] f32 view over alpha|beta (adjacent): one step matmul
     ggml_tensor * ssm_a          = nullptr;  // per-head -A parameter
     ggml_tensor * ssm_dt_bias    = nullptr;  // alpha bias
@@ -84,11 +91,15 @@ struct Qwen4ExpLayer {
     ggml_tensor * ple_norm_query = nullptr;
 
     // MoE FFN (all 48 layers).
-    ggml_tensor * ffn_gate_inp        = nullptr;  // router
-    ggml_tensor * ffn_gate_exps       = nullptr;
-    ggml_tensor * ffn_up_exps         = nullptr;
-    ggml_tensor * ffn_down_exps       = nullptr;
-    ggml_tensor * ffn_gate_inp_shexp  = nullptr;  // shared-expert scalar gate
+    ggml_tensor * ffn_gate_inp          = nullptr;  // router
+    ggml_tensor * ffn_gate_exps         = nullptr;
+    ggml_tensor * ffn_up_exps           = nullptr;
+    ggml_tensor * ffn_down_exps         = nullptr;
+    // Parallel dual-GPU replica split: copy of routed experts on expert_backend (null when off).
+    ggml_tensor * ffn_gate_exps_replica = nullptr;
+    ggml_tensor * ffn_up_exps_replica   = nullptr;
+    ggml_tensor * ffn_down_exps_replica = nullptr;
+    ggml_tensor * ffn_gate_inp_shexp    = nullptr;  // shared-expert scalar gate
     ggml_tensor * ffn_gate_shexp      = nullptr;
     ggml_tensor * ffn_up_shexp        = nullptr;
     ggml_tensor * ffn_down_shexp      = nullptr;
@@ -111,10 +122,15 @@ public:
     // `n_threads` bounds the pread worker pool.
     bool open(const std::string & path, const char * tensor_name,
               int n_threads, std::string & out_error);
+    // Open directly from pre-resolved GGUF tensor metadata without re-parsing the shard.
+    bool open_at(const std::string & path, size_t file_offset, int64_t head_dim,
+                 int64_t n_rows, ggml_type type, size_t file_size,
+                 int n_threads, std::string & out_error);
     void close();
 
     bool available() const { return fd_ >= 0; }
     int64_t n_rows() const { return n_rows_; }
+    int64_t head_dim() const { return head_dim_; }
     int64_t row_bytes() const { return row_size_; }
 
     // Fill dst[slot*head_dim, (slot+1)*head_dim) with row `rows[slot]`
@@ -123,38 +139,90 @@ public:
     bool gather(const int32_t * rows, int64_t n, float * dst) const;
 
 private:
-    int              fd_        = -1;
-    size_t           base_      = 0;   // file offset of row 0
-    size_t           row_size_  = 0;   // bytes per quantized row
-    int64_t          n_rows_    = 0;
-    int64_t          head_dim_  = 0;
-    int              n_threads_ = 4;
+    int              fd_          = -1;
+    void *           mapped_      = nullptr;  // optional POSIX MAP_SHARED view of shard 2 (zero-syscall gather)
+    size_t           mapped_size_ = 0;
+    size_t           base_        = 0;   // file offset of row 0
+    size_t           row_size_    = 0;   // bytes per quantized row
+    int64_t          n_rows_      = 0;
+    int64_t          head_dim_    = 0;
+    int              n_threads_   = 4;
     mutable std::mutex io_mutex_;   // guards the Windows seek+read pair
-    ggml_type        type_      = GGML_TYPE_COUNT;
-    ggml_to_float_t  to_float_  = nullptr;
+    ggml_type        type_        = GGML_TYPE_COUNT;
+    ggml_to_float_t  to_float_    = nullptr;
 };
 
-// Small target-resident constants derived from the weights: the raw-gate parameters, QSA's head weights and the
-// hot-expert lookup tables. Each group opens a no-alloc context, creates its tensors and commits them as one weights
-// buffer; a group of views into the weight buffer is opened and never committed. free() releases every group.
+// Small derived constants built from the weights: target-resident tensors (raw-gate parameters, QSA's head weights,
+// hot-expert lookup tables) and expert-device tensors that survive a target release (output_tail, static read-ahead
+// routers). Each group opens a no-alloc context, creates its tensors and commits them as one weights buffer; a group
+// of views into the weight buffer is opened and never committed. free() releases every group.
 class Qwen4ExpDerived {
 public:
     ggml_context * open(size_t n_tensors);
     bool commit(ggml_backend_t backend);   // false: the open group is dropped and its tensors are gone
     void free();
+    size_t total_bytes() const;
 private:
     std::vector<std::pair<ggml_context *, ggml_backend_buffer_t>> blocks_;
+};
+
+// Lightweight target-tensor layout retained across a target-only release
+// (`keep_experts=true`) so reinstate skips re-parsing all GGUF shards and
+// re-scanning the 248k-token vocabulary.
+struct Qwen4ExpKeptSpan {
+    size_t        shard         = 0;
+    ggml_tensor * tensor        = nullptr;
+    uint64_t      file_offset   = 0;
+    size_t        file_size     = 0;
+    size_t        buffer_offset = 0;
+};
+
+struct Qwen4ExpKeptGateBaSource {
+    size_t   layer_index  = 0;
+    size_t   dt_shard     = 0;
+    uint64_t dt_offset    = 0;
+    size_t   dt_size      = 0;
+    size_t   a_shard      = 0;
+    uint64_t a_offset     = 0;
+    size_t   a_size       = 0;
+};
+
+struct Qwen4ExpKeptTargetPlan {
+    bool                          valid              = false;
+    std::string                   model_path;
+    std::string                   mtp_override;
+    std::string                   ple_override;
+    int                           mtp_vocab          = 0;
+    int                           target_device      = -1;
+    std::vector<std::string>      shard_paths;
+    std::vector<FileIdentity>     shard_identities;
+    size_t                        allocation_size    = 0;
+    std::vector<Qwen4ExpKeptSpan> target_spans;
+    size_t                        output_shard       = 0;
+    uint64_t                      output_file_offset = 0;
+    size_t                        output_file_size   = 0;
+    std::vector<int32_t>          mtp_vocab_ids;
+    std::vector<Qwen4ExpKeptGateBaSource> gate_ba_sources;
+    bool                          has_ple            = false;
+    std::string                   ple_path;
+    uint64_t                      ple_file_offset    = 0;
+    int64_t                       ple_head_dim       = 0;
+    int64_t                       ple_n_rows         = 0;
+    ggml_type                     ple_type           = GGML_TYPE_COUNT;
+    size_t                        ple_file_size      = 0;
 };
 
 struct Qwen4ExpWeights {
     bool gfx1151 = false;  // Cache profile support at load, before any allocation.
     bool qsa = false;      // The QSA kernels run on the target device (gfx1151, RDNA4).
+    // Any supported HIP device (gfx1151 or RDNA4) takes the device-agnostic qwen4exp graph fusions;
+    // gfx1151-only kernels (WMMA, MMB, UMA) separately gate on ggml_cuda_qwen4exp_enabled().
+    bool graph_fusions() const { return gfx1151 || qsa || expert_gfx1151; }
     ggml_context *        ctx     = nullptr;  // shard 1 tensor descriptors
     // Descriptor contexts of shards 2..N (split GGUFs); `ctx` covers shard 1.
     std::vector<ggml_context *> extra_meta_ctxs;
     ggml_backend_buffer_t buf     = nullptr;
-    // Split mode: the routed expert stacks live on a second device (set by the
-    // caller before loading, not owned); everything else stays on `backend`.
+    // Split mode: routed expert stacks live on expert_backend (caller sets it before loading; not owned).
     ggml_backend_t        expert_backend = nullptr;
     ggml_backend_buffer_t expert_buf     = nullptr;
     // An integrated expert device whose carve cannot hold every stack (qwen4exp_carve.h): the stacks past the carve,
@@ -170,6 +238,11 @@ struct Qwen4ExpWeights {
         return t && t->buffer && ((expert_buf && t->buffer == expert_buf) ||
                                   (expert_host_buf && t->buffer == expert_host_buf));
     }
+    // True when classic expert-offload split placed routed expert weights on expert_backend
+    // (false for single-GPU, parallel replica split, and KV-only overflow layouts).
+    bool experts_offloaded() const {
+        return expert_backend && !replica_split && !layers.empty() && on_expert_device(layers[0].ffn_gate_exps);
+    }
     // Split mode: experts the target computes beside the expert device in decode and verify steps (null: none).
     std::unique_ptr<Qwen4ExpHotSet> hot;
     ggml_tensor *              qsa_ones = nullptr;   // [indexer_n_head, 128] f32 ones: QSA's uniform head weights
@@ -179,7 +252,21 @@ struct Qwen4ExpWeights {
     // Split mode, on the expert device: the LM head's last rows (`output`'s rows from output->ne[1] - ne[1] on), whose
     // logits that device computes beside the target's (qwen4exp_graph.cpp, build_lm_head; null: the target's all).
     ggml_tensor *              output_tail = nullptr;
-    Qwen4ExpDerived            derived;   // owns the LUTs, ahead_*, output_tail, qsa_ones, ssm_gate_ba and their views
+    // Parallel dual-GPU replica split (LuceLoop-style): when the whole model fits on GPU 0 and
+    // expert_backend is set, GPU 0 keeps 100% of weights for zero-hop T=1..4 decode/verify and prefill
+    // while expert_backend holds a full replica of routed experts so wider MTP verify (T>=5)
+    // runs ~replica_split_pct% on GPU 0 and ~(100-replica_split_pct)% on GPU 1 concurrently.
+    bool                       replica_split     = false;
+    int                        replica_split_pct = 68;
+    ggml_context *             replica_ctx       = nullptr;
+    ggml_tensor *              split_hot_lut     = nullptr;
+    std::string                ple_source_path;  // actual file backing ple_reader (explicit --ple or discovered shard)
+    Qwen4ExpDerived            derived;              // target-side derived tensors (qsa_ones, ssm_gate_ba, views, split_hot_lut, hot-dependent ahead_*)
+    Qwen4ExpDerived            expert_derived;       // expert-device persistent derived tensors (output_tail); kept across target release
+    Qwen4ExpDerived            static_ahead_derived; // expert-device static (no-hot) read-ahead routers; kept across target release
+    std::vector<ggml_tensor *> static_ahead_router;
+    std::vector<ggml_tensor *> static_ahead_ids;
+    Qwen4ExpKeptTargetPlan     kept_target_plan;
 
     CpuEmbedder           embedder;
 
@@ -270,6 +357,21 @@ inline void reset_qwen4exp_mtp_fields(Qwen4ExpWeights & w) {
     w.mtp_vocab_ids.clear();
 }
 
+enum class Qwen4ExpExpertLayout {
+    Auto,           // initial load: decide from free VRAM and concurrency/context hints
+    LocalOnly,      // all weights on GPU 0 (GPU 1 reserved for KV or unused)
+    ReplicaSplit,   // all weights on GPU 0 + routed expert replica on GPU 1
+    ExpertOffload,  // routed expert stacks placed on GPU 1
+};
+
+// Verify that a PLE table's row width and row count cover every head's [offset, offset + vocab_size).
+bool qwen4exp_validate_ple_table(int64_t table_head_dim,
+                                 int64_t table_n_rows,
+                                 int expected_head_dim,
+                                 const std::vector<int64_t> & offsets,
+                                 const std::vector<int64_t> & vocab_sizes,
+                                 std::string & out_error);
+
 // Load the autoregressive trunk of a Qwen3.8-Flash-Next (`qwen4exp`) GGUF.
 // Split models ("-00001-of-00003.gguf") load every shard; single-file GGUFs
 // load as one shard. The per_layer_token_embd table is discovered in whichever
@@ -279,7 +381,12 @@ bool load_qwen4exp_gguf(const std::string & path,
                         ggml_backend_t backend,
                         Qwen4ExpWeights & out,
                         const std::string & mtp_override = "",
-                        int mtp_vocab = QWEN4EXP_MTP_VOCAB); // empty = discovery, "0" = off
+                        int mtp_vocab = QWEN4EXP_MTP_VOCAB,    // empty = discovery/embedded, "0" = off
+                        const std::string & ple_override = "",  // empty = shard discovery
+                        int concurrency_hint = 1,
+                        int ctx_hint = 0,
+                        ggml_type kv_type = GGML_TYPE_F16,
+                        Qwen4ExpExpertLayout expert_layout = Qwen4ExpExpertLayout::Auto);
 
 // Discover an MTP sidecar in the Unsloth
 // layout <repo>/<quant>/<model>.gguf -> <repo>/MTP/mtp-*.gguf is searched. Empty when there is none.
@@ -292,6 +399,7 @@ std::string pick_qwen4exp_mtp_sidecar(std::vector<std::string> names);
 // of the target device).
 void free_qwen4exp_weights(Qwen4ExpWeights & w, bool keep_experts = false);
 // Release the derived constants and clear every pointer into them.
-void free_qwen4exp_derived(Qwen4ExpWeights & w);
+// With keep_experts=true, expert-device derived tensors (output_tail, static ahead_*) survive.
+void free_qwen4exp_derived(Qwen4ExpWeights & w, bool keep_experts = false);
 
 }  // namespace luce::common

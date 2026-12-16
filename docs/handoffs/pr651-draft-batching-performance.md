@@ -59,7 +59,7 @@ Verify exact lane isolation with distinct inputs and histories. Run the existing
 
 ## Keep draft hidden states on the device
 
-The current boundary copies every lane's draft hidden block to the host in `draft_kv_batch_compute()`. `Qwen35SeqEngine::prepare_chain_drafts()` converts the host vectors to pointers. `dflash2_select_chains_batched()` then packs the candidates and uploads them to both the projection graph and the selector graph.
+The current boundary copies every lane's draft hidden block to the host in `draft_kv_batch_compute()`. `Qwen35BatchEngine::prepare_chain_drafts()` converts the host vectors to pointers. `dflash2_select_chains_batched()` then packs the candidates and uploads them to both the projection graph and the selector graph.
 
 Replace that round trip with a device-resident contract. The batch graph should expose a packed hidden tensor or stable per-lane tensor views. The batched selector should accept those device tensors on the same backend.
 

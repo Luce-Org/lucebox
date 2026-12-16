@@ -11,7 +11,6 @@ resolution-markers = [
 members = [
     "luce",
     "lucebox-hub",
-    "pflash",
     "qwen35-megakernel-bf16",
 ]
 
@@ -467,7 +466,6 @@ version = "0.0.0"
 source = { virtual = "." }
 dependencies = [
     { name = "luce" },
-    { name = "pflash" },
 ]
 
 [package.optional-dependencies]
@@ -484,7 +482,6 @@ megakernel = [
 requires-dist = [
     { name = "luce", virtual = "server" },
     { name = "mypy", marker = "extra == 'dev'", specifier = ">=1.10,<2" },
-    { name = "pflash", editable = "optimizations/pflash" },
     { name = "pytest", marker = "extra == 'dev'", specifier = ">=8" },
     { name = "qwen35-megakernel-bf16", marker = "extra == 'megakernel'", editable = "optimizations/megakernel" },
     { name = "ruff", marker = "extra == 'dev'", specifier = ">=0.14,<1" },
@@ -828,17 +825,6 @@ sdist = { url = "https://files.pythonhosted.org/packages/5a/82/42f767fc1c1143d6f
 wheels = [
     { url = "https://files.pythonhosted.org/packages/f1/d9/7fb5aa316bc299258e68c73ba3bddbc499654a07f151cba08f6153988714/pathspec-1.1.1-py3-none-any.whl", hash = "sha256:a00ce642f577bf7f473932318056212bc4f8bfdf53128c78bbd5af0b9b20b189", size = 57328, upload-time = "2026-04-27T01:46:07.06Z" },
 ]
-
-[[package]]
-name = "pflash"
-version = "0.3.0"
-source = { editable = "optimizations/pflash" }
-dependencies = [
-    { name = "transformers" },
-]
-
-[package.metadata]
-requires-dist = [{ name = "transformers", specifier = ">=4.50" }]
 
 [[package]]
 name = "pluggy"

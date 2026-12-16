@@ -35,6 +35,7 @@ struct Inkling2BackendConfig {
     DevicePlacement             device;
     std::optional<DevicePlacement> expert_device;
     int                         chunk = 512;
+    int                         max_concurrency = 1; // >1 enables batched multi-stream Inkling2SeqEngine (2DSD)
     ggml_type                   cache_type_k = GGML_TYPE_COUNT; // COUNT -> Q8_0 default (or F16 via --cache-type-k f16)
     ggml_type                   cache_type_v = GGML_TYPE_COUNT;
     // PFlash: when the drafter scores beside the resident model on GPU pflash_gpu (-1: none),
@@ -104,13 +105,16 @@ public:
     void free_drafter() override;
     bool pflash_gives_candidate_scores() const override { return true; }
 
+    BatchEngine * batch_engine() override { return seq_engine_.get(); }
+
     void shutdown() override;
 
 private:
     GenerateResult run(const GenerateRequest & req, const DaemonIO & io, int restored);
+    void warm_up();
     size_t pflash_reserve(ggml_backend_t device, int ctx) const;
     bool load_all();
-    void release_device_state();
+    void release_device_state(bool keep_plan = false);
     void release_all();
     std::string resolve_dspark_path() const;
 
@@ -120,6 +124,7 @@ private:
     ggml_backend_t        snap_backend_   = nullptr;
     Inkling2Weights       weights_;
     Inkling2Cache         cache_;
+    std::unique_ptr<BatchEngine> seq_engine_;
     int                   chunk_          = 512;
     int                   fitted_max_ctx_ = 0;
     int                   fitted_remote_split_pos_ = -1;
@@ -131,6 +136,11 @@ private:
     std::array<Inkling2Snapshot, kMaxSlots> snapshots_;
     AdaptiveSpecWidth     spec_width_{kInkling2MaxVerify};
     bool                  spec_width_init_ = false;
+    bool                  spec_dual_mode_  = false;
+    int                   spec_last_range_ = -1;
+    std::array<std::array<bool, SpecWidthCostMemory::kRanges>, 2>   spec_range_measured_ = {};
+    std::array<std::array<double, SpecWidthCostMemory::kRanges>, 2> ar_step_ms_ = {};
+    std::array<std::array<bool, SpecWidthCostMemory::kRanges>, 2>   ar_measured_ = {};
     SpecWidthCostMemory   spec_costs_single_;
     SpecWidthCostMemory   spec_costs_dual_;
 };

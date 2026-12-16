@@ -1,7 +1,9 @@
 #include "moe_hybrid_ffn_eval.h"
 #include "moe_overlap.h"
+#include "moe_spec_budget.h"
 #include "cuda_graph_overrides.h"
 #include "moe_input_ready.h"
+#include "platform_env.h"
 
 #include "ggml-alloc.h"
 #include "ggml-backend.h"
@@ -559,61 +561,6 @@ static bool run_routed_subset(ggml_backend_t backend,
     return true;
 }
 
-// Shared expert FFN on GPU.
-static bool run_shared_ffn_gpu(ggml_backend_t backend,
-                               const MoeLayerDesc & desc,
-                               int n_embd,
-                               const float * cur_host,
-                               std::vector<float> & out,
-                               std::string * err) {
-    out.assign((size_t)n_embd, 0.0f);
-    if (!desc.ffn_up_shexp || !desc.ffn_gate_shexp || !desc.ffn_down_shexp) {
-        return true;
-    }
-
-    ggml_init_params ip{};
-    ip.mem_size = 16 * 1024 * 1024;
-    ip.mem_buffer = nullptr;
-    ip.no_alloc = true;
-    ggml_context * ctx = ggml_init(ip);
-    if (!ctx) {
-        if (err) *err = "ggml_init failed";
-        return false;
-    }
-
-    ggml_tensor * inp = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n_embd, 1);
-    ggml_set_input(inp);
-
-    ggml_tensor * shared = build_shared_expert_subgraph(ctx, desc, inp);
-    if (!shared) {
-        ggml_free(ctx);
-        return true;
-    }
-
-    ggml_cgraph * gf = ggml_new_graph_custom(ctx, 512, false);
-    ggml_set_output(shared);
-    ggml_build_forward_expand(gf, shared);
-    ggml_gallocr_t alloc = ggml_gallocr_new(ggml_backend_get_default_buffer_type(backend));
-    if (!ggml_gallocr_alloc_graph(alloc, gf)) {
-        if (err) *err = "ggml_gallocr_alloc_graph failed";
-        ggml_gallocr_free(alloc);
-        ggml_free(ctx);
-        return false;
-    }
-    ggml_backend_tensor_set(inp, cur_host, 0, sizeof(float) * (size_t)n_embd);
-    auto st = ggml_backend_graph_compute(backend, gf);
-    if (st != GGML_STATUS_SUCCESS) {
-        if (err) *err = "ggml_backend_graph_compute failed";
-        ggml_gallocr_free(alloc);
-        ggml_free(ctx);
-        return false;
-    }
-    ggml_backend_tensor_get(shared, out.data(), 0, sizeof(float) * (size_t)n_embd);
-    ggml_gallocr_free(alloc);
-    ggml_free(ctx);
-    return true;
-}
-
 // Fused hot routed + shared FFN in a single GPU graph compute.
 static bool run_hot_and_shared_ffn_gpu(
     ggml_backend_t backend,
@@ -886,9 +833,7 @@ static bool build_batched_routed_graph(
             expert_product(gate_w, cur_3d));
         ggml_tensor * up_e = track(
             expert_product(up_w, cur_3d));
-        gu = track(swiglu_clamp > 1.0e-6f
-            ? ggml_swiglu_ds4_split(ctx, gate_e, up_e, swiglu_clamp)
-            : ggml_swiglu_split(ctx, gate_e, up_e));
+        gu = track(swiglu_maybe_clamped(ctx, gate_e, up_e, swiglu_clamp));
     } else if (gate_up_tensor) {
         ggml_tensor * gate_up_e = track(apply_scale2(ctx,
             expert_product(gate_up_tensor, cur_3d), gate_up_scale));
@@ -1521,6 +1466,28 @@ bool build_moe_hybrid_ffn_graph(
     // Shared rows keep their owners' ids as they are: the grouped products sort
     // the routes by expert themselves, and only the per-expert MoE kernel reads
     // the aligned encoding (LUCE_CUDA_MMVQ_MOE_ALIGN_SHARED_IDS).
+    if (n_tokens >= 2 && out.spec_root_mask != 0 && out.spec_budget > 0) {
+        if (secondary_owner.available() && secondary_owner.local_ids && secondary_owner.masked_weights) {
+            ggml_tensor * bn = nullptr;
+            ggml_tensor * rn = nullptr;
+            if (moe_spec_budget_apply_mask(ctx, secondary_owner.local_ids, secondary_owner.masked_weights,
+                                           n_tokens, out.spec_root_mask, out.spec_budget,
+                                           kMoeSpecDefaultPosDecay, 0, &bn, &rn)) {
+                if (bn && secondary_owner.remap_nodes) secondary_owner.remap_nodes->push_back(bn);
+                if (rn && secondary_owner.remap_nodes) secondary_owner.remap_nodes->push_back(rn);
+            }
+        }
+        if (streamed_owner.available() && streamed_owner.local_ids && streamed_owner.masked_weights) {
+            ggml_tensor * bn = nullptr;
+            ggml_tensor * rn = nullptr;
+            if (moe_spec_budget_apply_mask(ctx, streamed_owner.local_ids, streamed_owner.masked_weights,
+                                           n_tokens, out.spec_root_mask, out.spec_budget,
+                                           kMoeSpecDefaultPosDecay, 0, &bn, &rn)) {
+                if (bn && streamed_owner.remap_nodes) streamed_owner.remap_nodes->push_back(bn);
+                if (rn && streamed_owner.remap_nodes) streamed_owner.remap_nodes->push_back(rn);
+            }
+        }
+    }
     if (!shared_rows) {
         align_moe_owner_routes(ctx, n_tokens, primary_owner);
         align_moe_owner_routes(ctx, n_tokens, secondary_owner);
@@ -2163,111 +2130,6 @@ bool eval_moe_hybrid_ffn_single(
         telemetry->combine_us = elapsed_us(combine_t0, combine_t1);
         telemetry->ffn_wall_us = elapsed_us(ffn_wall_t0, combine_t1);
     }
-    return true;
-}
-
-bool eval_moe_batched_prefill_ffn(
-    ggml_backend_t                  gpu_backend,
-    const MoeHybridConfig &         cfg,
-    const MoeLayerDesc &            desc,
-    const float *                   cur_host,
-    const int32_t *                 selected_ids,
-    const float *                   selected_weights,
-    int                             n_tokens,
-    std::vector<float> &            out,
-    std::string *                   err) {
-
-    const int n_embd = cfg.n_embd;
-    const int n_used = cfg.n_expert_used;
-    const int n_ff_exp = cfg.n_ff_exp;
-    out.assign((size_t)n_embd * (size_t)n_tokens, 0.0f);
-    if (n_tokens <= 0) return true;
-
-    ggml_init_params ip{};
-    ip.mem_size = 128 * 1024 * 1024;
-    ip.mem_buffer = nullptr;
-    ip.no_alloc = true;
-    ggml_context * ctx = ggml_init(ip);
-    if (!ctx) {
-        if (err) *err = "ggml_init failed";
-        return false;
-    }
-
-    ggml_tensor * inp = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n_embd, n_tokens);
-    ggml_set_input(inp);
-    ggml_tensor * sel = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, n_used, n_tokens);
-    ggml_set_input(sel);
-    ggml_tensor * wts = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n_used, n_tokens);
-    ggml_set_input(wts);
-
-    // Routed expert computation using full GPU expert tensors
-    ggml_tensor * cur_3d = ggml_reshape_3d(ctx, inp, n_embd, 1, n_tokens);
-    ggml_tensor * gu = nullptr;
-    if (desc.ffn_gate_up_exps) {
-        ggml_tensor * gate_up_e = apply_scale2(ctx,
-            mixed_mmq(ggml_mul_mat_id(ctx, desc.ffn_gate_up_exps, cur_3d, sel), cfg.mixed_mmq_policy), desc.ffn_gate_up_exps_s);
-        ggml_tensor * gate_e = ggml_view_3d(ctx, gate_up_e,
-            n_ff_exp, gate_up_e->ne[1], gate_up_e->ne[2],
-            gate_up_e->nb[1], gate_up_e->nb[2], 0);
-        ggml_tensor * up_e = ggml_view_3d(ctx, gate_up_e,
-            n_ff_exp, gate_up_e->ne[1], gate_up_e->ne[2],
-            gate_up_e->nb[1], gate_up_e->nb[2],
-            (size_t)n_ff_exp * ggml_element_size(gate_up_e));
-        gate_e = ggml_cont(ctx, gate_e);
-        up_e = ggml_cont(ctx, up_e);
-        gu = swiglu_maybe_clamped(ctx, gate_e, up_e, cfg.swiglu_clamp);
-    } else {
-        ggml_tensor * gate_e = apply_scale2(ctx,
-            mixed_mmq(ggml_mul_mat_id(ctx, desc.ffn_gate_exps, cur_3d, sel), cfg.mixed_mmq_policy), desc.ffn_gate_exps_s);
-        ggml_tensor * up_e = apply_scale2(ctx,
-            mixed_mmq(ggml_mul_mat_id(ctx, desc.ffn_up_exps, cur_3d, sel), cfg.mixed_mmq_policy), desc.ffn_up_exps_s);
-        gu = swiglu_maybe_clamped(ctx, gate_e, up_e, cfg.swiglu_clamp);
-    }
-
-    ggml_tensor * experts = apply_scale2(ctx,
-        mixed_mmq(ggml_mul_mat_id(ctx, desc.ffn_down_exps, gu, sel), cfg.mixed_mmq_policy), desc.ffn_down_exps_s);
-
-    // Weight and sum over experts
-    ggml_tensor * w_view = ggml_reshape_3d(ctx, wts, 1, n_used, n_tokens);
-    experts = ggml_mul(ctx, experts, w_view);
-
-    ggml_tensor * sum_shape = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, n_embd, 1, n_tokens);
-    ggml_tensor * moe_sum = ggml_repeat_back(ctx, experts, sum_shape);
-    ggml_tensor * routed = ggml_reshape_2d(ctx, moe_sum, n_embd, n_tokens);
-
-    // Shared expert
-    ggml_tensor * combined = routed;
-    ggml_tensor * shared = build_shared_expert_subgraph(ctx, desc, inp, cfg.swiglu_clamp);
-    if (shared) {
-        combined = combined ? ggml_add(ctx, combined, shared) : shared;
-    }
-
-    ggml_cgraph * gf = ggml_new_graph_custom(ctx, 4096, false);
-    ggml_set_output(combined);
-    ggml_build_forward_expand(gf, combined);
-    ggml_gallocr_t alloc = ggml_gallocr_new(ggml_backend_get_default_buffer_type(gpu_backend));
-    if (!ggml_gallocr_alloc_graph(alloc, gf)) {
-        if (err) *err = "batched prefill gallocr failed";
-        ggml_gallocr_free(alloc);
-        ggml_free(ctx);
-        return false;
-    }
-
-    ggml_backend_tensor_set(inp, cur_host, 0, sizeof(float) * (size_t)n_embd * (size_t)n_tokens);
-    ggml_backend_tensor_set(sel, selected_ids, 0, sizeof(int32_t) * (size_t)n_used * (size_t)n_tokens);
-    ggml_backend_tensor_set(wts, selected_weights, 0, sizeof(float) * (size_t)n_used * (size_t)n_tokens);
-
-    auto st = ggml_backend_graph_compute(gpu_backend, gf);
-    if (st != GGML_STATUS_SUCCESS) {
-        if (err) *err = "batched prefill compute failed";
-        ggml_gallocr_free(alloc);
-        ggml_free(ctx);
-        return false;
-    }
-
-    ggml_backend_tensor_get(combined, out.data(), 0, sizeof(float) * (size_t)n_embd * (size_t)n_tokens);
-    ggml_gallocr_free(alloc);
-    ggml_free(ctx);
     return true;
 }
 
@@ -3038,23 +2900,19 @@ static bool cold_input_first_enabled() {
 }
 
 static bool batched_peer_copies_enabled() {
-    static const bool enabled = []() {
-        const char * raw = std::getenv("GGML_BATCH_PEER_COPIES");
-        if (!raw || !*raw) {
-            raw = std::getenv("GGML_CUDA_BATCH_PEER_COPIES");
-        }
-        return raw && *raw && std::strcmp(raw, "0") != 0;
-    }();
+    static const bool enabled = env_flag_enabled_with_fallback(
+        "GGML_BATCH_PEER_COPIES", "GGML_CUDA_BATCH_PEER_COPIES");
     return enabled;
 }
 
 // LUCE_DS4_GROUPED_HYBRID_PREFILL sends owner stacks whose down projection is
 // ROCmFP2 too through the grouped MUL_MAT_ID prefill graph (default off):
-// 1 = the secondary (cold) owner only, 2 = both owners. Any nonzero value
-// also gives every owner's expert-major prefill the SWIGLU_DS4 split op and
-// the fused combine, whatever its down type (same arithmetic).
+// 0 = off, 1 = the secondary (cold) owner only, 2 = both owners. Any nonzero
+// value also enables the fused combine for every owner's expert-major prefill,
+// whatever its down type (same arithmetic).
 static int grouped_fp2_down_prefill_mode() {
-    static const int mode = env_int_or_default("LUCE_DS4_GROUPED_HYBRID_PREFILL", 0);
+    static const int mode = env_nonneg_int_or_default(
+        "LUCE_DS4_GROUPED_HYBRID_PREFILL", 0, 4096);
     return mode;
 }
 
@@ -3229,12 +3087,7 @@ static bool eval_moe_owner_expert_major_batched(
                 mixed_mmq(ggml_mul_mat_id(ctx, gate_tensor, cur_3d, local_ids_tensor), cfg.mixed_mmq_policy), desc.ffn_gate_exps_s);
             ggml_tensor * up_e = apply_scale2(ctx,
                 mixed_mmq(ggml_mul_mat_id(ctx, up_tensor, cur_3d, local_ids_tensor), cfg.mixed_mmq_policy), desc.ffn_up_exps_s);
-            // With the type-107 grouped prefill on, express the clamped SwiGLU
-            // as one SWIGLU_DS4 op so the backend can pair gate/up over one
-            // gather and fold the GLU into the up epilogue (same arithmetic).
-            gu = grouped_fp2_down_prefill_mode() > 0 && cfg.swiglu_clamp > 1.0e-6f
-                ? ggml_swiglu_ds4_split(ctx, gate_e, up_e, cfg.swiglu_clamp)
-                : swiglu_maybe_clamped(ctx, gate_e, up_e, cfg.swiglu_clamp);
+            gu = swiglu_maybe_clamped(ctx, gate_e, up_e, cfg.swiglu_clamp);
         }
 
         ggml_tensor * down_e = apply_scale2(ctx,

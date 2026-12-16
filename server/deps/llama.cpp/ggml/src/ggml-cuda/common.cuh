@@ -499,6 +499,20 @@ static __device__ __forceinline__ int warp_reduce_any(int x) {
     }
 }
 
+#if defined(GGML_USE_HIP)
+// Compile-time packed kvalues_iq4nl (-127,-104,-83,-65, -49,-35,-22,-10, 1,13,25,38, 53,69,89,113)
+// keeps the 16-entry LUT in SGPR/immediates via v_perm_b32 instead of constant-cache loads.
+static __device__ __forceinline__ uint32_t ggml_cuda_iq4_nl_decode4(const uint32_t nib) {
+    constexpr uint32_t L0 = 0xBFAD9881u;
+    constexpr uint32_t L1 = 0xF6EADDCFu;
+    constexpr uint32_t L2 = 0x26190D01u;
+    constexpr uint32_t L3 = 0x71594535u;
+    const uint32_t lo = __builtin_amdgcn_perm(L1, L0, nib & 0x07070707u);
+    const uint32_t hi = __builtin_amdgcn_perm(L3, L2, nib & 0x07070707u);
+    return __builtin_amdgcn_perm(hi, lo, 0x03020100u | ((nib & 0x08080808u) >> 1));
+}
+#endif
+
 template<int width = WARP_SIZE>
 static __device__ __forceinline__ float warp_reduce_max(float x) {
 #pragma unroll
@@ -1758,10 +1772,14 @@ struct ggml_cuda_mm_fusion_args_host {
     float glu_param1 = 0.0f;
     float gate_value_scale = 1.0f;
     float x_value_scale = 1.0f;
-    // A second product of the same activations in the same launch (ggml_cuda_mmvq_rdna4_twin): its weights and
-    // its output, written as its own MUL_MAT writes it.
+    // Up to three extra products of the same activations in the same launch (ggml_cuda_mmvq_rdna4_twin): their weights
+    // and outputs, written as their own MUL_MAT writes them.
     const ggml_tensor * twin_x = nullptr;
     ggml_tensor * twin_dst = nullptr;
+    const ggml_tensor * twin2_x = nullptr;
+    ggml_tensor * twin2_dst = nullptr;
+    const ggml_tensor * twin3_x = nullptr;
+    ggml_tensor * twin3_dst = nullptr;
 };
 struct ggml_cuda_mm_fusion_args_device {
     const void * x_bias = nullptr;
@@ -1776,4 +1794,12 @@ struct ggml_cuda_mm_fusion_args_device {
     float * twin_dst = nullptr;
     int twin_nrows = 0;
     int twin_stride_col_dst = 0;
+    const void * twin2_x = nullptr;
+    float * twin2_dst = nullptr;
+    int twin2_nrows = 0;
+    int twin2_stride_col_dst = 0;
+    const void * twin3_x = nullptr;
+    float * twin3_dst = nullptr;
+    int twin3_nrows = 0;
+    int twin3_stride_col_dst = 0;
 };

@@ -60,7 +60,6 @@ RUNTIME_DIRS = {
     "dist",
     "node_modules",
     ".venv",
-    ".harness-work",
 }
 
 

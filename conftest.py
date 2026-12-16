@@ -33,7 +33,7 @@ import pytest
 ROOT = Path(__file__).resolve().parent
 DEFAULT_SERVER_BIN = ROOT / "server" / "build" / (
     "luce_server.exe" if os.name == "nt" else "luce_server")
-MAX_CONCURRENCY_RANGE = range(1, 65)
+MAX_CONCURRENCY_RANGE = range(1, 11)
 
 
 def pytest_addoption(parser):
@@ -67,7 +67,7 @@ def pytest_addoption(parser):
         "--max-concurrency",
         type=int,
         default=None,
-        help="N concurrent slots of the server under test, in [1, 64]. "
+        help="N concurrent slots of the server under test, in [1, 10]. "
         "A --launch'ed server is started with --paged-attention "
         "--max-concurrency N. The parallel-serving tests skip without it "
         "(env: LUCE_MAX_CONCURRENCY).",
@@ -87,7 +87,7 @@ def _max_concurrency(config) -> int | None:
             f"--max-concurrency must be an integer, got {n!r}") from None
     if n not in MAX_CONCURRENCY_RANGE:
         raise pytest.UsageError(
-            f"--max-concurrency must be in [1, 64], got {n}")
+            f"--max-concurrency must be in [1, 10], got {n}")
     return n
 
 

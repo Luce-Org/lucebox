@@ -1,4 +1,4 @@
-#include "common/concurrency/chain_spec_shapes.h"
+#include "common/batching/chain_spec_shapes.h"
 #include "host_check.h"
 
 #include <cstdio>

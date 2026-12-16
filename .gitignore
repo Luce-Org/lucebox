@@ -76,8 +76,7 @@ fix-plan.md
 # Sisyphus working dossier (preserve outside repo)
 .sisyphus/
 
-# Harness test artifacts
-.harness-work/
+# Local server health probes
 health
 
 # lucebox host-side generated config + benchmark output

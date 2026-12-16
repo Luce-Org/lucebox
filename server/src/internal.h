@@ -4,6 +4,7 @@
 #pragma once
 #define LUCE_INTERNAL_H_INCLUDED
 
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <memory>
@@ -26,6 +27,8 @@
 
 #include "luce.h"
 #include "common/paged_attention_config.h"
+#include "common/pinned_transfer.h"
+#include "common/platform_io.h"
 
 namespace luce::common {
 
@@ -176,6 +179,8 @@ struct CpuEmbedder {
     int64_t          n_vocab = 0;
     size_t           row_bytes = 0;             // bytes per row in the quant format
     std::vector<uint8_t> tok_embd_owned;        // optional owned tok_embd payload
+    FileIdentity     tok_embd_source_id{};      // file identity that populated tok_embd_owned
+    uint64_t         tok_embd_source_offset = 0;
 
     ~CpuEmbedder();
     // Dequantize N rows specified by `ids` into `out_f32` (shape [n_embd, n]).
@@ -269,8 +274,10 @@ struct TargetWeights {
     // Target layer IDs captured for the DFlash draft model.
     // Computed from n_layer at load time: step = (n_layer - 2) / (N - 1),
     // ids[k] = 1 + k * step.  E.g. 27B→{1,16,31,46,61}, 9B→{1,8,15,22,29}.
+    // A drafter that names its own layers replaces both the count and the
+    // ids (resolve_drafter_capture_layers) before the feature ring is sized.
     int n_capture_layers = LUCE_DRAFT_N_TARGET_LAYERS;
-    int capture_layer_ids[LUCE_DRAFT_N_TARGET_LAYERS] = {1, 16, 31, 46, 61};
+    std::vector<int> capture_layer_ids = {1, 16, 31, 46, 61};
 };
 
 // Check if a token is an end-of-sequence marker for the given target weights.
@@ -463,6 +470,18 @@ bool load_draft_gguf(const std::string & path,
 
 void free_draft_weights(DraftWeights & w);
 
+// Evenly spaced capture layers through an n_layer target:
+// step = (n_layer - 2) / (n_capture - 1), ids[k] = 1 + k * step.
+// Always n_capture ids (empty only for n_capture <= 0).
+std::vector<int> derive_capture_layer_ids(int n_layer, int n_capture);
+
+// Sets the target's capture layers to the drafter's: its fc width gives the
+// count, its target_layer_ids (or the derivation above) the ids. A drafter
+// without a count keeps the target's. Call before the feature ring is sized;
+// false, with err, when the layers do not fit the target.
+bool resolve_drafter_capture_layers(const DraftWeights & dw, TargetWeights & w,
+                                    std::string & err);
+
 // ─── Target cache (persistent state between forward calls) ────────
 
 // Pre-allocated, backend-resident state that persists across decode steps.
@@ -605,6 +624,9 @@ struct TargetCache {
     // sequence slot s; single-sequence caches have exactly one column.
     ggml_tensor * paged_block_table = nullptr;   // I32 [max_blocks_per_seq, n_seq_slots]
     ggml_tensor * paged_kv_seq_lens = nullptr;   // I32 [n_seq_slots]
+    // Reusable double-buffered pinned bounce staging for paged prefix
+    // snapshot gather/scatter transfers; released in free_target_cache().
+    mutable PinnedTransfer pinned_transfer;
 };
 
 // Snapshot the current SSM+conv state into TargetCache::*_snap tensors.
@@ -613,6 +635,12 @@ bool snapshot_ssm_state(TargetCache & c, ggml_backend_t backend);
 bool restore_ssm_state(TargetCache & c, ggml_backend_t backend);
 // Allocate rollback snapshot tensors mirroring live ssm/conv state (MoE path).
 bool ensure_ssm_snapshot(TargetCache & c, ggml_backend_t backend);
+
+// A value no snapshot payload had before; see PrefixSnapshot::generation.
+inline uint64_t next_prefix_snapshot_generation() {
+    static std::atomic<uint64_t> next{0};
+    return ++next;
+}
 
 // ─── Cross-request prefix snapshot (Phase A) ──────────────────────
 //
@@ -634,6 +662,11 @@ bool ensure_ssm_snapshot(TargetCache & c, ggml_backend_t backend);
 // owns its own ggml_context + backend buffer (allocated lazily on first
 // snapshot_target_cache call to a given PrefixSnapshot).
 struct PrefixSnapshot {
+    // Changes whenever free_prefix_snapshot() drops the payload, so state
+    // derived from one payload (the continuous-batching engine's GPU prefix
+    // pins) can tell that the checkpoint slot now holds another, whichever
+    // path replaced it (a disk restore adopts into a slot behind the engine).
+    uint64_t  generation      = next_prefix_snapshot_generation();
     int       cur_pos         = 0;
     int       last_tok        = -1;                // post-prefill argmax (decode seed)
     ggml_type kv_k_type       = GGML_TYPE_COUNT;   // for hash-key validation
@@ -680,7 +713,7 @@ struct PrefixSnapshot {
     // OwnedSnapshot holds tensors only, so a pooled snapshot (KV in the pager
     // blob) would be written with no KV and restore garbage: never persist it.
     bool disk_persistable() const {
-        return !is_pooled && !state_only &&
+        return !is_pooled && !state_only && kv_start == 0 &&
                (layout == Layout::dense || layout == Layout::paged);
     }
 };
@@ -767,7 +800,8 @@ bool snapshot_paged_target_cache(
     int block_size,
     int token_count,
     PrefixSnapshot & snap,
-    const PrefixSnapshot * base_kv = nullptr);
+    const PrefixSnapshot * base_kv = nullptr,
+    size_t pinned_full_blocks = 0);
 
 // Atomically replace a paged snapshot. The incumbent remains valid when
 // allocation, layout validation, or any staged copy fails.
@@ -779,20 +813,23 @@ bool replace_paged_target_cache(
     int token_count,
     PrefixSnapshot & destination,
     PrefixSnapshot * displaced = nullptr,
-    const PrefixSnapshot * base_kv = nullptr);
+    const PrefixSnapshot * base_kv = nullptr,
+    size_t pinned_full_blocks = 0);
 
 // Restore a copied paged snapshot into fresh destination pages and one
 // recurrent-state slab. `block_table` describes the destination sequence and
 // must cover snap.cur_pos logical tokens.
 // A state-only `snap` takes its attention rows from `kv_from`, a deeper whole
-// checkpoint.
+// checkpoint. When `shared_prefix_blocks > 0`, the leading physical blocks in
+// `block_table` already hold the prefix KV zero-copy on device and are skipped.
 bool restore_paged_target_cache(
     const PrefixSnapshot & snap,
     TargetCache & cache,
     int seq_slot,
     const std::vector<uint32_t> & block_table,
     int block_size,
-    const PrefixSnapshot * kv_from = nullptr);
+    const PrefixSnapshot * kv_from = nullptr,
+    size_t shared_prefix_blocks = 0);
 // Bytes a state-only paged checkpoint holds (any length); 0 when the cache
 // cannot take one.
 size_t estimate_paged_target_cache_state_bytes(const TargetCache & cache);
@@ -1069,6 +1106,8 @@ struct QwenGraphInputs {
     bool q_capture = false;
     // Also copy the last min(n_tokens, 64) tokens' Q into cache.q_cap_all (recall / UQ prefill only).
     bool q_capture_all = false;
+    int  q_capture_all_start = -1;  // >= 0: slice [start, start + count) instead of trailing n_tokens
+    int  q_capture_all_count = 0;
 
     // SpecLA topology masks for the fully factorized compatibility route.
     ggml_tensor * specla_m_strict = nullptr;

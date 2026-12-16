@@ -135,7 +135,6 @@ RUN cd /src/server/build \
 COPY pyproject.toml uv.lock README.md /src/
 COPY server/pyproject.toml server/README.md /src/server/
 COPY server/scripts /src/server/scripts
-COPY optimizations/pflash /src/optimizations/pflash
 COPY optimizations/megakernel /src/optimizations/megakernel
 
 # ─── Stage 2: runtime ───────────────────────────────────────────────────────
@@ -171,7 +170,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
         rocblas \
     && rm -rf /var/lib/apt/lists/*
 
-# uv (pinned) manages Python 3.12 + resolves the luce + pflash
+# uv (pinned) manages Python 3.12 + resolves the luce
 # workspace. Copied from the official image rather than `curl | sh`, so the
 # version is fixed and no remote installer script runs at build time.
 COPY --from=ghcr.io/astral-sh/uv:0.11.2 /uv /uvx /usr/local/bin/
@@ -185,7 +184,6 @@ ENV UV_PYTHON_INSTALL_DIR=/opt/uv/python \
 WORKDIR /opt/lucebox-hub
 
 COPY --from=builder /src/pyproject.toml /src/uv.lock /src/README.md /opt/lucebox-hub/
-COPY --from=builder /src/optimizations/pflash /opt/lucebox-hub/optimizations/pflash
 COPY --from=builder /src/optimizations/megakernel/pyproject.toml \
                    /src/optimizations/megakernel/README.md \
                    /opt/lucebox-hub/optimizations/megakernel/

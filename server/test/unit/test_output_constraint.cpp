@@ -132,6 +132,32 @@ TEST_CASE(OutputConstraintFixture, schema_grammar_keeps_property_order_and_enums
     CHECK(!matches(grammar, R"({"genre": "sci-fi", "title": "Alien"})"));
 }
 
+TEST_CASE(OutputConstraintFixture, schema_grammar_escapes_backslashes_in_literals) {
+    const auto quoted = json_schema_to_grammar(nlohmann::ordered_json::parse(R"({"enum": ["He said \"hi\""]})"));
+    CHECK(matches(quoted, R"("He said \"hi\"")"));
+
+    const auto newline = json_schema_to_grammar(nlohmann::ordered_json::parse(R"({"const": "a\nb"})"));
+    CHECK(matches(newline, R"("a\nb")"));
+    CHECK(!matches(newline, "\"a\nb\""));  // a raw newline is not valid JSON
+
+    const auto path = json_schema_to_grammar(nlohmann::ordered_json::parse(R"({"const": "C:\\tmp"})"));
+    CHECK(matches(path, R"("C:\\tmp")"));
+    CHECK(!matches(path, R"("C:\tmp")"));
+
+    const auto paths = json_schema_to_grammar(nlohmann::ordered_json::parse(R"({"enum": ["C:\\tmp", "D:\\"]})"));
+    CHECK(matches(paths, R"("D:\\")"));
+    CHECK(!matches(paths, R"("C:\tmp")"));
+
+    const auto key = json_schema_to_grammar(nlohmann::ordered_json::parse(
+        R"({"type": "object", "properties": {"a\"b": {"type": "integer"}}, "required": ["a\"b"]})"));
+    CHECK(matches(key, R"({"a\"b": 1})"));
+
+    const auto slash_key = json_schema_to_grammar(nlohmann::ordered_json::parse(
+        R"({"type": "object", "properties": {"a\\b": {"type": "integer"}}, "required": ["a\\b"]})"));
+    CHECK(matches(slash_key, R"({"a\\b": 1})"));
+    CHECK(!matches(slash_key, R"({"a\b": 1})"));
+}
+
 TEST_CASE(OutputConstraintFixture, sampler_redraws_a_rejected_token_from_the_allowed_ones) {
     auto constraint = schema_constraint();
     SamplerCfg cfg;

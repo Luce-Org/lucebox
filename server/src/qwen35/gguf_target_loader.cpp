@@ -49,16 +49,21 @@
 #include "common/gguf_inspect.h"
 #include "common/layer_split_utils.h"
 #include "common/gguf_mmap.h"
+#include "common/parallel_upload.h"
 #include "common/tensor_file_reader.h"
 #include "common/gguf_bounds.h"
 #include "glue_fusions.h"
 
+#include <algorithm>
 #include <cinttypes>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <string>
+#include <thread>
+#include <unordered_map>
+#include <utility>
 #include <vector>
 
 #if !defined(_WIN32)
@@ -323,6 +328,49 @@ bool verify_target_derived_scalars(const TargetWeights & out, std::string & err)
 }
 } // namespace
 
+std::vector<int> derive_capture_layer_ids(int n_layer, int n_capture) {
+    if (n_capture <= 0) return {};
+    const int step = n_capture > 1 ? std::max(0, (n_layer - 2) / (n_capture - 1)) : 0;
+    std::vector<int> ids((size_t)n_capture);
+    for (int k = 0; k < n_capture; k++) ids[(size_t)k] = 1 + k * step;
+    return ids;
+}
+
+bool resolve_drafter_capture_layers(const DraftWeights & dw, TargetWeights & w,
+                                    std::string & err) {
+    const int n = dw.n_target_layers;
+    if (n == 0) return true;   // the drafter does not say: keep the target's
+    if (n < 0) {
+        err = "drafter target-layer count " + std::to_string(n) + " is invalid";
+        return false;
+    }
+    if (!dw.capture_layer_ids.empty() && (int)dw.capture_layer_ids.size() != n) {
+        err = "drafter target_layer_ids has " +
+              std::to_string(dw.capture_layer_ids.size()) +
+              " entries but its fc reads " + std::to_string(n) + " layers";
+        return false;
+    }
+    std::vector<int> ids = dw.capture_layer_ids.empty()
+        ? derive_capture_layer_ids(w.n_layer, n)
+        : dw.capture_layer_ids;
+    for (size_t k = 0; k < ids.size(); k++) {
+        if (ids[k] < 0 || ids[k] >= w.n_layer) {
+            err = "drafter target layer " + std::to_string(ids[k]) +
+                  " is outside the " + std::to_string(w.n_layer) + "-layer target";
+            return false;
+        }
+        if (k > 0 && ids[k] <= ids[k - 1]) {
+            err = "drafter target layers are not increasing (" +
+                  std::to_string(n) + " layers in a " +
+                  std::to_string(w.n_layer) + "-layer target)";
+            return false;
+        }
+    }
+    w.n_capture_layers = n;
+    w.capture_layer_ids = std::move(ids);
+    return true;
+}
+
 bool load_target_gguf(const std::string & path,
                       ggml_backend_t       backend,
                       TargetWeights &      out) {
@@ -567,13 +615,9 @@ bool load_target_gguf_partial(const std::string & path,
     out.im_end_id    = find_token_id(gctx, "<|im_end|>");
     out.tool_response_id = find_token_id(gctx, "<tool_response>");
 
-    // Compute capture layer IDs: evenly spaced through the target layers.
-    // step = (n_layer - 2) / (N - 1), ids[k] = 1 + k * step.
-    {
-        const int N = out.n_capture_layers;
-        const int step = ((int)n_layer - 2) / (N - 1);
-        for (int k = 0; k < N; k++) out.capture_layer_ids[k] = 1 + k * step;
-    }
+    // Capture layer IDs: evenly spaced through the target layers. A drafter
+    // with its own layers replaces them after it loads.
+    out.capture_layer_ids = derive_capture_layer_ids((int)n_layer, out.n_capture_layers);
 
     out.layers.assign((size_t)n_layer, TargetLayer{});
 
@@ -1008,6 +1052,7 @@ bool load_target_gguf_partial(const std::string & path,
     const size_t    mm_len  = mm.size();
 
     std::vector<TensorFileSpan> spans;
+    std::unordered_map<const ggml_tensor *, std::pair<size_t, size_t>> tensor_file_ranges;
     size_t total = 0;
     size_t tok_embd_off = 0, tok_embd_sz = 0;
     ggml_type tok_embd_type = GGML_TYPE_COUNT;
@@ -1037,11 +1082,31 @@ bool load_target_gguf_partial(const std::string & path,
             continue;
         }
         spans.push_back({t, 0, off, sz});
+        tensor_file_ranges[t] = {off, sz};
         total += sz;
+    }
+    // Overlap cold token_embd.weight read (~521 MiB CPU-only) with GPU weight
+    // upload via a host_dst span; on reinstate from the same file identity +
+    // offset, reuse the already-owned host copy with zero disk I/O. New reads
+    // stage into a local buffer so a failed load never corrupts an existing
+    // embedder or invalidates its published pointer.
+    const bool tok_embd_reusable =
+        tok_embd_off != 0 && tok_embd_type != GGML_TYPE_COUNT && tok_embd_sz > 0 &&
+        out.embedder.tok_embd_owned.size() == tok_embd_sz &&
+        out.embedder.tok_embd_source_id == mm.identity() &&
+        out.embedder.tok_embd_source_offset == tok_embd_off;
+    std::vector<uint8_t> staged_tok_embd;
+    bool tok_embd_staged = false;
+    if (!tok_embd_reusable && tok_embd_off != 0 && tok_embd_type != GGML_TYPE_COUNT &&
+        tok_embd_sz > 0 && out.n_vocab > 0) {
+        staged_tok_embd.resize(tok_embd_sz);
+        tok_embd_staged = true;
+        spans.push_back(TensorFileSpan{nullptr, 0, tok_embd_off, tok_embd_sz, staged_tok_embd.data()});
     }
     {
         std::string read_err;
-        if (!load_tensor_spans(path, mm_addr, mm_len, spans, &read_err)) {
+        const FileIdentity mm_id = mm.identity();
+        if (!load_tensor_spans(path, mm_addr, mm_len, spans, &read_err, &mm_id)) {
             set_last_error(read_err);
             release_out_buffer();
             if (out.ctx) {
@@ -1117,15 +1182,48 @@ bool load_target_gguf_partial(const std::string & path,
                 out.gate_buf = ggml_backend_alloc_ctx_tensors(out.gate_ctx, backend);
                 if (out.gate_buf) {
                     ggml_backend_buffer_set_usage(out.gate_buf, GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
-                    std::vector<float> tmp;
+                    size_t total_floats = 0;
+                    for (int il = 0; il < (int)n_layer; il++) {
+                        if (out.layers[il].ssm_gate_ba) {
+                            total_floats += (size_t)2 * (size_t)ggml_nelements(out.layers[il].ssm_a);
+                        }
+                    }
+                    std::vector<float> host_ba(total_floats);
+                    std::vector<UploadPiece> gate_pieces;
+                    gate_pieces.reserve((size_t)n_gate);
+                    size_t pos = 0;
+                    auto read_f32 = [&](ggml_tensor * t, float * dst, size_t count) {
+                        const size_t bytes = count * sizeof(float);
+                        auto it = tensor_file_ranges.find(t);
+                        if (it != tensor_file_ranges.end() && it->second.second >= bytes &&
+                            it->second.first + bytes <= mm_len) {
+                            std::memcpy(dst, mm_addr + it->second.first, bytes);
+                        } else {
+                            ggml_backend_tensor_get(t, dst, 0, bytes);
+                        }
+                    };
                     for (int il = 0; il < (int)n_layer; il++) {
                         TargetLayer & L = out.layers[il];
                         if (!L.ssm_gate_ba) continue;
-                        const int64_t h = ggml_nelements(L.ssm_a);
-                        tmp.resize((size_t)2*h);
-                        ggml_backend_tensor_get(L.ssm_dt_bias, tmp.data(), 0, (size_t)h*sizeof(float));
-                        ggml_backend_tensor_get(L.ssm_a, tmp.data() + h, 0, (size_t)h*sizeof(float));
-                        ggml_backend_tensor_set(L.ssm_gate_ba, tmp.data(), 0, (size_t)2*h*sizeof(float));
+                        const size_t h = (size_t)ggml_nelements(L.ssm_a);
+                        read_f32(L.ssm_dt_bias, host_ba.data() + pos, h);
+                        read_f32(L.ssm_a, host_ba.data() + pos + h, h);
+                        gate_pieces.push_back(UploadPiece{
+                            L.ssm_gate_ba,
+                            reinterpret_cast<const uint8_t *>(host_ba.data() + pos),
+                            0,
+                            2 * h * sizeof(float),
+                        });
+                        pos += 2 * h;
+                    }
+                    bool gate_ok = true;
+                    upload_pieces(gate_pieces, 0, &gate_ok);
+                    if (!gate_ok) {
+                        for (int il = 0; il < (int)n_layer; il++) out.layers[il].ssm_gate_ba = nullptr;
+                        ggml_backend_buffer_free(out.gate_buf);
+                        out.gate_buf = nullptr;
+                        ggml_free(out.gate_ctx);
+                        out.gate_ctx = nullptr;
                     }
                 } else {
                     for (int il = 0; il < (int)n_layer; il++) out.layers[il].ssm_gate_ba = nullptr;
@@ -1149,10 +1247,16 @@ bool load_target_gguf_partial(const std::string & path,
         release_out_buffer();
         return false;
     }
-    out.embedder.tok_embd_owned.resize(tok_embd_sz);
-    std::memcpy(out.embedder.tok_embd_owned.data(),
-                mm_addr + tok_embd_off,
-                tok_embd_sz);
+    if (!tok_embd_reusable) {
+        if (tok_embd_staged) {
+            out.embedder.tok_embd_owned = std::move(staged_tok_embd);
+        } else {
+            out.embedder.tok_embd_owned.resize(tok_embd_sz);
+            std::memcpy(out.embedder.tok_embd_owned.data(), mm_addr + tok_embd_off, tok_embd_sz);
+        }
+        out.embedder.tok_embd_source_id     = mm.identity();
+        out.embedder.tok_embd_source_offset = tok_embd_off;
+    }
     out.embedder.tok_embd_bytes = out.embedder.tok_embd_owned.data();
     out.embedder.tok_embd_type  = tok_embd_type;
     out.embedder.n_embd         = out.n_embd;

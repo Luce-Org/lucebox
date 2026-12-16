@@ -6,7 +6,7 @@
 // and reserves the gallocr buffer.
 //
 // The generic DFlash draft-step graph builder lives in
-// common/dflash_draft_graph.h.
+// common/dflash/dflash_draft_graph.h.
 //
 // The `kq_stride_pad` parameter replaces the old file-scope g_kq_stride_pad
 // global — callers pass it explicitly (default KQ_MASK_PAD, or 256 when TBQ
@@ -117,19 +117,23 @@ bool build_layer_prefn_step(
     int kq_stride_pad = KQ_MASK_PAD,
     bool kvflash = false);
 
-// Full layer graph for hybrid decode: pre-FFN + MoE FFN + shared + residual in one compute.
-// Output: sg.hidden_input = layer_output, sg.moe_selected = router selections.
-bool build_hybrid_full_layer_step(
-    StepGraph & sg,
-    const TargetWeights & w,
-    TargetCache & cache,
+bool qwen35_supports_maskless_causal(
     ggml_backend_t backend,
-    int layer_idx,
-    int kv_start,
-    int n_tokens,
-    bool with_mask,
-    int fa_window = 0,
-    int kq_stride_pad = KQ_MASK_PAD);
+    const TargetWeights & w,
+    const TargetCache & cache,
+    int fa_window,
+    bool kvf_paged,
+    bool paged_attention,
+    bool ddtree_mode);
+
+QwenGraphOutputs build_qwen35_graph_causal(
+    ggml_context *          ctx,
+    ggml_cgraph *           gf,
+    const TargetWeights &   w,
+    TargetCache &           cache,
+    const QwenGraphInputs & in,
+    ggml_tensor *           causal_kv_start,
+    int                     causal_win_len_padded);
 
 // Full target forward: chain mode (all layers, logits + argmax output).
 //
@@ -209,7 +213,10 @@ bool build_target_step(
     int top_n = 0,
     bool keep_base_ssm_state = false,
     ggml_tensor * single_replay_slot_ids = nullptr,
-    bool capture_q_all = false);
+    bool capture_q_all = false,
+    int capture_q_all_start = -1,
+    int capture_q_all_count = 0,
+    bool maskless_causal = false);
 
 // Full target forward: DDTree tree-verify mode.
 bool build_target_step_tree(
@@ -242,7 +249,8 @@ bool build_target_step_paged_tree(
     int tree_scratch_base,
     int tree_scratch_stride,
     int kq_stride_pad = KQ_MASK_PAD,
-    int mapped_ar_seqs = 0);
+    int mapped_ar_seqs = 0,
+    int top_n = 0);
 
 // One AR decode step: run `build` (a build_target_step call for one token),
 // then upload the token's embedding (`n_embd` floats) into sg.inp_embed and

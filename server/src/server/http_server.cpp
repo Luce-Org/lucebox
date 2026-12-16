@@ -18,12 +18,14 @@
 
 #include "http_server.h"
 #include "api_adapters.h"
+#include "context_prune.h"
 #include "image_input.h"
 #include "engine/luce_engine.h"
 #include "admission.h"
+#include "admit_timing.h"
 #include "common/platform_env.h"
 #include "luce.h"
-#include "common/concurrency/seq_engine.h"
+#include "common/batching/batch_engine.h"
 #include "common/model_capabilities.h"
 #include "response_error.h"
 #include "sse_emitter.h"
@@ -1115,6 +1117,39 @@ static size_t json_array_size(const json & value) {
     return value.is_array() ? value.size() : 0;
 }
 
+int resolve_max_output_tokens_ceiling(
+        int default_max_tokens, int complex_problem_max_tokens,
+        int max_ctx, bool cli_set_default_max_tokens) {
+    int ceiling = default_max_tokens;
+    if (!cli_set_default_max_tokens && complex_problem_max_tokens > ceiling) {
+        ceiling = complex_problem_max_tokens;
+    }
+    if (max_ctx > 0 && ceiling > max_ctx) {
+        ceiling = max_ctx;
+    }
+    return ceiling;
+}
+
+void resolve_request_max_output(
+        const json & body, const ServerConfig & config, ParsedRequest & req) {
+    // Accept the output-token names used by each supported API dialect.
+    // Default when the client omits all three: --default-max-tokens, so
+    // thinking-budget requests that omit max_tokens keep headroom for the
+    // visible reply after thinking.
+    req.max_output = resolve_max_output_tokens(body, config.default_max_tokens);
+    req.max_output_from_client = resolve_max_output_tokens(body, 0) > 0;
+    // Spec §4.4: clamp request max_tokens to the server's combined ceiling
+    // (card complex_problem_max_tokens when higher than default_max_tokens,
+    // explicit --default-max-tokens cap, bounded by max_ctx).
+    const int ceiling = config.effective_max_output_ceiling();
+    if (req.max_output > ceiling) {
+        std::fprintf(stderr,
+            "[server] max_tokens=%d clamped to max_output_tokens_ceiling=%d\n",
+            req.max_output, ceiling);
+        req.max_output = ceiling;
+    }
+}
+
 int resolve_max_output_tokens(const json & body, int default_max_tokens) {
     // OpenAI-compatible clients (e.g. PocketPal's "Unlimited") send
     // max_completion_tokens: -1 to mean "no explicit limit"; 0 is also
@@ -1158,29 +1193,39 @@ const std::vector<int32_t> & ppp_tool_prefix_source(
     return compressed ? request_tokens : served_tokens;
 }
 
+static const json * non_null_request_field(const json & body, const char * name) {
+    const auto it = body.find(name);
+    return it == body.end() || it->is_null() ? nullptr : &*it;
+}
+
 // Sampler parameters. When the request omits a value, fall back to the
 // model card's sampling defaults (spec §3.3); when the card doesn't
 // supply one either, use the hard-coded default. A greedy card's values
 // apply only to a request that sets a temperature above 0.
 SamplerCfg parse_request_sampler(const json & body,
                                  const SamplingDefaults & defaults) {
+    // OpenAI-compatible sampling options accept explicit null as omission.
+    const auto nullable_float = [&body](const char * name, float fallback) {
+        const auto * value = non_null_request_field(body, name);
+        return value ? value->get<float>() : fallback;
+    };
     SamplerCfg sampler;
-    sampler.temp = body.value(
+    sampler.temp = nullable_float(
         "temperature",
         defaults.has_temperature && !defaults.greedy ? defaults.temperature : 0.0f);
     const bool card = !defaults.greedy || sampler.temp > 0.0f;
-    sampler.top_p = body.value(
+    sampler.top_p = nullable_float(
         "top_p", card && defaults.has_top_p ? defaults.top_p : 1.0f);
     sampler.top_k = body.value(
         "top_k", card && defaults.has_top_k ? defaults.top_k : 0);
-    if (body.contains("seed")) {
-        sampler.seed = body["seed"].get<uint64_t>();
+    if (const auto * seed = non_null_request_field(body, "seed")) {
+        sampler.seed = seed->get<uint64_t>();
         sampler.has_seed = true;
     }
 
     // OpenAI-style additive penalties.
-    sampler.freq_pen = body.value("frequency_penalty", 0.0f);
-    sampler.pres_pen = body.value(
+    sampler.freq_pen = nullable_float("frequency_penalty", 0.0f);
+    sampler.pres_pen = nullable_float(
         "presence_penalty",
         card && defaults.has_presence_penalty ? defaults.presence_penalty : 0.0f);
     // HuggingFace-style multiplicative repetition penalty (also used by
@@ -1206,16 +1251,17 @@ void apply_no_thinking_sampler_defaults(const json & body,
     // supplied a no-thinking value for it. A greedy card backfills only a
     // request that samples.
     if (no_thinking.greedy && !(sampler.temp > 0.0f)) return;
-    if (no_thinking.has_temperature && !body.contains("temperature")) {
+    if (no_thinking.has_temperature && !non_null_request_field(body, "temperature")) {
         sampler.temp = no_thinking.temperature;
     }
-    if (no_thinking.has_top_p && !body.contains("top_p")) {
+    if (no_thinking.has_top_p && !non_null_request_field(body, "top_p")) {
         sampler.top_p = no_thinking.top_p;
     }
     if (no_thinking.has_top_k && !body.contains("top_k")) {
         sampler.top_k = no_thinking.top_k;
     }
-    if (no_thinking.has_presence_penalty && !body.contains("presence_penalty")) {
+    if (no_thinking.has_presence_penalty &&
+        !non_null_request_field(body, "presence_penalty")) {
         sampler.pres_pen = no_thinking.presence_penalty;
     }
     if (no_thinking.has_repetition_penalty &&
@@ -1311,6 +1357,7 @@ static std::string build_stall_tool_prefix(const json & tools,
 // template does; its request rules (the reasoning controls) hold either way.
 static std::unique_ptr<ChatCodec> model_chat_codec(const ServerConfig & config) {
     if (!config.chat_codec.empty()) return make_chat_codec(config.chat_codec);
+    if (!config.card_chat_codec.empty()) return make_chat_codec(config.card_chat_codec);
     return make_chat_codec(default_chat_codec_for_arch(config.arch.empty() ? "qwen35" : config.arch));
 }
 
@@ -1437,7 +1484,9 @@ json build_props_body(const ServerConfig & config,
         }},
         {"reasoning", {
             {"supported",         reasoning_supported},
-            {"default",           nullptr},
+            {"default",           config.default_reasoning_effort.empty()
+                                      ? json(nullptr)
+                                      : json(config.default_reasoning_effort)},
             {"supported_efforts", reasoning_efforts},
         }},
         // `model_card`: 1:1 with the on-disk sidecar JSON when one was
@@ -1524,9 +1573,12 @@ json build_props_body(const ServerConfig & config,
         // the daemon is alive by construction.
         {"daemon", {{"alive", true}}},
         {"kvflash", {
-            {"enabled",     config.kvflash_enabled},
-            {"pool_tokens", config.kvflash_pool_tokens},
-            {"mode",        config.kvflash_recall_mode},
+            {"enabled",         config.kvflash_enabled},
+            {"pool_tokens",     config.kvflash_pool_tokens},
+            {"per_slot_tokens", config.kvflash_per_slot_tokens},
+            {"mode",            config.kvflash_recall_mode},
+            {"think_rewind",    config.kvflash_think_rewind},
+            {"scorer_gpu",      config.kvflash_scorer_gpu},
         }},
         {"api", {{"endpoints", kApiEndpoints}}},
         // Capability flags surfaced for clients that don't want to crack
@@ -1667,6 +1719,9 @@ static std::array<uint8_t, 16> compute_disk_cache_salt(const ServerConfig & cfg)
     }
     append_file_identity(buf, cfg.model_path, /*content=*/true);
     append_file_identity(buf, cfg.draft_path, /*content=*/false);
+    if (!cfg.ple_path.empty()) {
+        append_file_identity(buf, cfg.ple_path, /*content=*/true);
+    }
 
     uint8_t digest[20];
     sha1_hash(buf.data(), buf.size(), digest);
@@ -1848,7 +1903,7 @@ HttpServer::HttpServer(luce::engine::LuceEngine & engine,
     }
     config_.image_input_enabled = backend_.supports_images() &&
         config_.pflash_upstream_base.empty() &&
-        (!backend_.seq_engine() || backend_.seq_engine()->supports_images());
+        (!backend_.batch_engine() || backend_.batch_engine()->supports_images());
     if (backend_.supports_images() && !config_.image_input_enabled) {
         std::fprintf(stderr,
             "[server] WARNING: a vision projector is loaded but image input is off: it is "
@@ -1975,7 +2030,8 @@ HttpServer::HttpServer(luce::engine::LuceEngine & engine,
         // they leave the RAM store and at shutdown, read on a RAM miss, so neither a restart nor an eviction turns a
         // shortened conversation cold. Their identity is the disk cache's (model, template, context) and the paging
         // rules' version; the directory starts with a dot, so the KV cache's scan skips it.
-        if (!disk_cache_.disabled()) {
+        if (!disk_cache_.disabled() &&
+            config_.disk_cache_policy.mode != DiskPrefixCacheMode::Off) {
             std::string identity;
             for (uint8_t b : compute_disk_cache_salt(config_)) {
                 char hex_byte[3];
@@ -2098,50 +2154,49 @@ std::string HttpServer::resolve_status_html() {
     return {};
 }
 
-// Send data to an SSE client fd with a short (1s) timeout to avoid stalling
-// the inference worker. Returns false if the send fails or times out.
-static bool sse_try_send(SocketHandle fd, const void * data, size_t len) {
-    const char * p = static_cast<const char *>(data);
-    size_t sent = 0;
-    auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(1);
-    while (sent < len) {
-        auto remaining = std::chrono::duration_cast<std::chrono::milliseconds>(
-            deadline - std::chrono::steady_clock::now()).count();
-        if (remaining <= 0) return false;
+// Ceilings of the HTTP edge. One handler thread per live connection,
+// 256 at most; a /status/events subscriber holds a descriptor but no thread, so
+// it is capped on its own at 32 and does not count against the 256.
+static constexpr int kMaxConnections = 256;
+static constexpr size_t kMaxStatusSubscribers = 32;
 
-        struct pollfd pfd = {fd, POLLOUT, 0};
-        int ret;
-        do {
-            ret = poll(&pfd, 1, (int)(remaining < 50 ? remaining : 50));
-        } while (ret < 0 && sock_is_eintr(sock_errno()));
-        if (ret < 0 || (pfd.revents & (POLLERR | POLLHUP | POLLNVAL))) return false;
-        if (ret == 0) continue;
+// 503 + Retry-After, one non-blocking send: the caller (the accept loop, or a
+// handler about to close) must never wait on the peer.
+void HttpServer::send_busy_503(SocketHandle fd) {
+    std::string payload = format_http_response(503, "application/json",
+        "{\"error\":{\"message\":\"server busy\"}}\n");
+    payload.insert(payload.find("\r\n") + 2, "Retry-After: 1\r\n");
+    ::send(fd, payload.data(), payload.size(), MSG_NOSIGNAL | MSG_DONTWAIT);
+}
 
-        ssize_t n = ::send(fd, p + sent, len - sent, MSG_NOSIGNAL);
-        if (n < 0) {
-            if (sock_is_eintr(sock_errno()) || sock_is_eagain(sock_errno())) continue;
-            return false;
-        }
-        sent += n;
+// Send one SSE event to every subscriber. The list is snapshotted under sse_mu_
+// and the sends run outside it, so registration never waits on a slow reader.
+// A send that fails or would block (event not fully accepted) drops the
+// subscriber. sse_send_mu_ serializes fan-outs, heartbeats and shutdown, the only
+// places that close a subscriber, so a snapshot never holds a closed fd.
+void HttpServer::sse_fanout(const std::string & event) {
+    std::lock_guard<std::mutex> send_lk(sse_send_mu_);
+    std::vector<SocketHandle> snapshot;
+    {
+        std::lock_guard<std::mutex> lk(sse_mu_);
+        snapshot = sse_fds_;
     }
-    return true;
+    std::vector<SocketHandle> dead;
+    for (SocketHandle fd : snapshot) {
+        const ssize_t n = ::send(fd, event.data(), event.size(), MSG_NOSIGNAL | MSG_DONTWAIT);
+        if (n != (ssize_t)event.size()) dead.push_back(fd);
+    }
+    if (dead.empty()) return;
+    std::lock_guard<std::mutex> lk(sse_mu_);
+    for (SocketHandle fd : dead) {
+        socket_close(fd);
+        sse_fds_.erase(std::remove(sse_fds_.begin(), sse_fds_.end(), fd), sse_fds_.end());
+    }
 }
 
 // Broadcast current status as SSE event to all connected /status/events clients.
 void HttpServer::broadcast_status() {
-    std::string event = status_.to_sse_event();
-    std::lock_guard<std::mutex> lk(sse_mu_);
-    std::vector<SocketHandle> dead;
-    for (SocketHandle fd : sse_fds_) {
-        if (!sse_try_send(fd, event.data(), event.size())) {
-            dead.push_back(fd);
-        }
-    }
-    for (SocketHandle fd : dead) {
-        socket_close(fd);
-        sse_fds_.erase(std::remove(sse_fds_.begin(), sse_fds_.end(), fd),
-                       sse_fds_.end());
-    }
+    sse_fanout(status_.to_sse_event());
 }
 
 // Broadcast a token text delta as an incremental SSE event.
@@ -2151,26 +2206,15 @@ void HttpServer::broadcast_token(const std::string & text) {
     // that replaces invalid UTF-8 with U+FFFD instead of throwing.
     json j;
     j["text"] = text;
-    std::string event = "event: token\ndata: " +
-        j.dump(-1, ' ', false, json::error_handler_t::replace) + "\n\n";
-    std::lock_guard<std::mutex> lk(sse_mu_);
-    std::vector<SocketHandle> dead;
-    for (SocketHandle fd : sse_fds_) {
-        if (!sse_try_send(fd, event.data(), event.size())) {
-            dead.push_back(fd);
-        }
-    }
-    for (SocketHandle fd : dead) {
-        socket_close(fd);
-        sse_fds_.erase(std::remove(sse_fds_.begin(), sse_fds_.end(), fd),
-                       sse_fds_.end());
-    }
+    sse_fanout("event: token\ndata: " +
+        j.dump(-1, ' ', false, json::error_handler_t::replace) + "\n\n");
 }
 
 // Send an SSE comment as a heartbeat to detect disconnected clients when idle.
 // Uses non-blocking sends to avoid stalling the worker thread on slow clients.
 void HttpServer::sse_heartbeat() {
     static const char ping[] = ":heartbeat\n\n";
+    std::lock_guard<std::mutex> send_lk(sse_send_mu_);
     std::lock_guard<std::mutex> lk(sse_mu_);
     std::vector<SocketHandle> dead;
     for (SocketHandle fd : sse_fds_) {
@@ -2186,6 +2230,19 @@ void HttpServer::sse_heartbeat() {
         sse_fds_.erase(std::remove(sse_fds_.begin(), sse_fds_.end(), fd),
                        sse_fds_.end());
     }
+}
+
+// A closed status page keeps its slot until a send to it fails (an event, or the second idle heartbeat). When the
+// list is full, the subscribers whose peer has closed leave first, so reloads do not use up the cap.
+void HttpServer::sse_drop_closed_at_cap() {
+    std::lock_guard<std::mutex> send_lk(sse_send_mu_);
+    std::lock_guard<std::mutex> lk(sse_mu_);
+    if (sse_fds_.size() + sse_pending_ < kMaxStatusSubscribers) return;
+    sse_fds_.erase(std::remove_if(sse_fds_.begin(), sse_fds_.end(), [](SocketHandle fd) {
+        if (http_detail::inspect_peer_socket(fd) == http_detail::PeerSocketState::Connected) return false;
+        socket_close(fd);
+        return true;
+    }), sse_fds_.end());
 }
 
 HttpServer::~HttpServer() {
@@ -2208,6 +2265,7 @@ void HttpServer::shutdown() {
 
     // Close SSE client connections.
     {
+        std::lock_guard<std::mutex> send_lk(sse_send_mu_);
         std::lock_guard<std::mutex> lk(sse_mu_);
         for (SocketHandle fd : sse_fds_) socket_close(fd);
         sse_fds_.clear();
@@ -2243,7 +2301,7 @@ bool HttpServer::start_worker() {
     // The load's slots and KV pool, before the first request can read them
     // and before the serving thread, the engine's one caller, starts. The
     // one-request worker has one slot whose cache holds the whole context.
-    if (SeqEngine * engine = allow_concurrent ? backend_.seq_engine() : nullptr) {
+    if (BatchEngine * engine = allow_concurrent ? backend_.batch_engine() : nullptr) {
         load_.configure(engine->slot_count(), engine->kv_pool_tokens().total);
     } else {
         load_.configure(1, config_.max_ctx);
@@ -2251,7 +2309,7 @@ bool HttpServer::start_worker() {
     luce::engine::LuceEngine::ServingLoops loops;
     loops.serial = [this]() { worker_loop(); };
     loops.concurrent =
-        [this](SeqEngine & engine) { scheduler_loop(engine); };
+        [this](BatchEngine & engine) { scheduler_loop(engine); };
     loops.request_stop = [this]() {
         request_stop();
         queue_cv_.notify_all();
@@ -2272,7 +2330,7 @@ int HttpServer::run(const std::vector<HttpServer *> & models) {
         std::unordered_set<std::string> names;
         std::unordered_set<ModelBackend *> backends;
         for (HttpServer * model : models) {
-            SeqEngine * engine = model ? model->backend_.seq_engine() : nullptr;
+            BatchEngine * engine = model ? model->backend_.batch_engine() : nullptr;
             if (!model || (engine && engine->slot_count() < 1) ||
                 model->engine_.is_serving() ||
                 !model->config_.pflash_upstream_base.empty() ||
@@ -2284,7 +2342,7 @@ int HttpServer::run(const std::vector<HttpServer *> & models) {
             }
         }
         for (HttpServer * model : models) {
-            SeqEngine * engine = model->backend_.seq_engine();
+            BatchEngine * engine = model->backend_.batch_engine();
             models_.push_back({model, engine ? engine->slot_count() : 1});
             // CORS belongs to the one listener even when a peer formats output.
             model->config_.enable_cors = config_.enable_cors;
@@ -2298,7 +2356,7 @@ int HttpServer::run(const std::vector<HttpServer *> & models) {
     size_t explicit_bytes = 0, automatic_models = 0;
     for (auto * model : budget_models) {
         const size_t requested = model->config_.decode_kv_offload_bytes;
-        auto * engine = model->backend_.seq_engine();
+        auto * engine = model->backend_.batch_engine();
         if (requested == luce::common::kAutoKvOffloadBytes) {
             if (engine && engine->slot_count() > 1 && engine->kv_offload_capacity()) ++automatic_models;
         } else {
@@ -2311,7 +2369,7 @@ int HttpServer::run(const std::vector<HttpServer *> & models) {
     for (auto * model : budget_models) {
         auto & budget = model->config_.decode_kv_offload_bytes;
         if (budget != luce::common::kAutoKvOffloadBytes) continue;
-        auto * engine = model->backend_.seq_engine();
+        auto * engine = model->backend_.batch_engine();
         budget = engine && engine->slot_count() > 1
             ? luce::common::auto_kv_offload_budget(engine->kv_offload_capacity(),
                 available, explicit_bytes, automatic_models) : 0;
@@ -2424,6 +2482,12 @@ int HttpServer::run(const std::vector<HttpServer *> & models) {
         int flag = 1;
         setsockopt(client_fd, IPPROTO_TCP, TCP_NODELAY, SETSOCKOPT_CAST &flag, sizeof(flag));
 
+        if (active_clients_.load() >= kMaxConnections) {
+            send_busy_503(client_fd);
+            socket_close(client_fd);
+            continue;
+        }
+
         // Spawn client thread (detached — client_main owns the fd).
         active_clients_.fetch_add(1);
         const auto client_done = [this]() {
@@ -2494,8 +2558,8 @@ int HttpServer::run(const std::vector<HttpServer *> & models) {
 
 void HttpServer::handle_client(SocketHandle fd) {
     HttpRequest hr;
-    if (!read_http_request(fd, hr)) {
-        send_error(fd, 400, "bad HTTP request");
+    if (const int status = read_http_request(fd, hr)) {
+        send_error(fd, status, status == 408 ? "request timeout" : "bad HTTP request");
         socket_close(fd);
         return;
     }
@@ -2603,6 +2667,23 @@ void HttpServer::handle_client(SocketHandle fd) {
 
     // Status SSE stream: hold connection open and push updates.
     if (hr.method == "GET" && hr.path == "/status/events") {
+        sse_drop_closed_at_cap();
+        {
+            std::lock_guard<std::mutex> lk(sse_mu_);
+            if (stopping_.load()) {
+                socket_close(fd);
+                return;
+            }
+            // A slot is reserved here, counting live and pending subscribers, so
+            // two handlers cannot both pass for the last slot. The socket writes
+            // below stay outside the mutex.
+            if (sse_fds_.size() + sse_pending_ >= kMaxStatusSubscribers) {
+                send_busy_503(fd);
+                socket_close(fd);
+                return;
+            }
+            ++sse_pending_;
+        }
         // Send SSE headers.
         const char * headers =
             "HTTP/1.1 200 OK\r\n"
@@ -2611,17 +2692,24 @@ void HttpServer::handle_client(SocketHandle fd) {
             "Connection: keep-alive\r\n"
             "Access-Control-Allow-Origin: *\r\n"
             "\r\n";
-        if (!send_all(fd, headers, std::strlen(headers))) {
+        // Send initial state immediately.
+        const std::string initial = status_.to_sse_event();
+        if (!send_all(fd, headers, std::strlen(headers)) ||
+            !send_all(fd, initial.data(), initial.size())) {
+            std::lock_guard<std::mutex> lk(sse_mu_);
+            --sse_pending_;
             socket_close(fd);
             return;
         }
-        // Send initial state immediately.
-        std::string initial = status_.to_sse_event();
-        send_all(fd, initial.data(), initial.size());
         // Register for future broadcasts. The fd is NOT closed here — it stays
         // open until the client disconnects (detected on next broadcast send).
         {
             std::lock_guard<std::mutex> lk(sse_mu_);
+            --sse_pending_;   // the reservation becomes the registration
+            if (stopping_.load()) {
+                socket_close(fd);
+                return;
+            }
             sse_fds_.push_back(fd);
         }
         return;  // Do NOT close fd — it's now owned by the SSE broadcast loop.
@@ -2800,7 +2888,7 @@ json HttpServer::model_routing_status() {
         props["load"] = server.load_.to_json();
         models.push_back({{"id", server.config_.model_name},
             {"capacity", model.capacity}, {"in_flight", model.in_flight},
-            {"execution_mode", server.backend_.seq_engine() ? "batched" : "single-request"},
+            {"execution_mode", server.backend_.batch_engine() ? "batched" : "single-request"},
             {"target_device", server.config_.target_device},
             {"draft_device", server.config_.draft_device},
             {"max_context", server.config_.max_ctx},
@@ -2939,6 +3027,22 @@ std::string output_constraint_grammar(const nlohmann::ordered_json & schema,
     });
 }
 
+json pflash_passthrough_body(
+        const ServerConfig & config, const ParsedRequest & req,
+        const std::string & upstream_model, int effective_max_output) {
+    json body = req.raw_body;
+    body["model"] = upstream_model;
+    if (effective_max_output > 0) {
+        body["max_tokens"] = effective_max_output;
+        body.erase("max_completion_tokens");
+        body.erase("max_output_tokens");
+    }
+    if (req.default_reasoning_applied && !config.default_reasoning_effort.empty()) {
+        body["reasoning_effort"] = config.default_reasoning_effort;
+    }
+    return body;
+}
+
 }  // namespace http_detail
 
 std::shared_ptr<const ConstraintVocab> HttpServer::output_constraint_vocab() {
@@ -3042,20 +3146,7 @@ bool HttpServer::parse_common_request_fields(
         return false;
     }
 
-    // Accept the output-token names used by each supported API dialect.
-    // Default when the client omits all three: --default-max-tokens, so
-    // thinking-budget requests that omit max_tokens keep headroom for the
-    // visible reply after thinking.
-    req.max_output =
-        resolve_max_output_tokens(body, config_.default_max_tokens);
-    req.max_output_from_client = resolve_max_output_tokens(body, 0) > 0;
-    // Spec §4.4: clamp request max_tokens to --default-max-tokens.
-    if (req.max_output > config_.default_max_tokens) {
-        std::fprintf(stderr,
-            "[server] max_tokens=%d clamped to default_max_tokens=%d\n",
-            req.max_output, config_.default_max_tokens);
-        req.max_output = config_.default_max_tokens;
-    }
+    resolve_request_max_output(body, config_, req);
 
     req.sampler = parse_request_sampler(body, config_.sampler_defaults);
     if (body.contains("tools")) req.tools = body["tools"];
@@ -3173,6 +3264,8 @@ void apply_request_reasoning(
     int request_reply_budget = -1;
     int effort_phase1_cap = -1;
     bool effort_set = false;
+    bool effort_is_complex = false;
+    bool client_chose_thinking = false;
     std::string normalized_effort;
 
     req.thinking_opt_in = enable_thinking;
@@ -3183,9 +3276,10 @@ void apply_request_reasoning(
     const auto codec = model_chat_codec(config);
 
     auto apply_reasoning_effort = [&](const std::string & effort) {
-        if (effort == "none") {
+        if (effort == "none" || (effort == "off" && codec && codec->off_disables_thinking())) {
             enable_thinking = false;
             normalized_effort.clear();
+            effort_is_complex = false;
             effort_set = true;
             return;
         }
@@ -3200,6 +3294,7 @@ void apply_request_reasoning(
         normalized_effort = codec ? codec->template_effort(tier) : tier;
 
         effort_phase1_cap = tier_value;
+        effort_is_complex = (tier == "x-high" || tier == "max");
         effort_set = true;
         enable_thinking = true;
         // Spec §4.2: reasoning effort activates the budget envelope.
@@ -3207,6 +3302,7 @@ void apply_request_reasoning(
     };
 
     if (body.contains("reasoning") && body["reasoning"].is_object()) {
+        client_chose_thinking = true;
         const auto & reasoning = body["reasoning"];
         if (reasoning.contains("effort")) {
             apply_reasoning_effort(reasoning.value("effort", "high"));
@@ -3219,30 +3315,45 @@ void apply_request_reasoning(
         if (!codec || !codec->integer_effort() || !value.is_number_integer()) return;
         const int64_t effort = value.get<int64_t>();
         if (effort < 1 || effort > 100) return;
+        client_chose_thinking = true;
         apply_reasoning_effort("high");
         normalized_effort = std::to_string(effort);
     };
     if (!effort_set && body.contains("reasoning_effort") &&
         body["reasoning_effort"].is_string()) {
+        client_chose_thinking = true;
         apply_reasoning_effort(body["reasoning_effort"].get<std::string>());
     }
     if (!effort_set && body.contains("reasoning_effort")) apply_integer_effort(body["reasoning_effort"]);
+    if (!effort_set && req.format == ApiFormat::ANTHROPIC &&
+        body.contains("output_config") && body["output_config"].is_object() &&
+        body["output_config"].contains("effort") &&
+        body["output_config"]["effort"].is_string()) {
+        client_chose_thinking = true;
+        apply_reasoning_effort(body["output_config"]["effort"].get<std::string>());
+    }
     if (body.contains("thinking") && body["thinking"].is_object()) {
         const auto & thinking = body["thinking"];
         // "adaptive" (Claude Code's default) leaves thinking to the model: the
         // same as no thinking field.
         if (thinking.contains("type") && thinking.value("type", "") != "adaptive") {
+            client_chose_thinking = true;
             const bool enabled = thinking.value("type", "") == "enabled";
             enable_thinking = enabled;
             req.thinking_opt_in = enabled;
         }
         if (thinking.contains("budget_tokens") &&
             thinking["budget_tokens"].is_number_integer()) {
+            client_chose_thinking = true;
             request_budget_tokens = thinking["budget_tokens"].get<int>();
         }
         if (thinking.contains("reply_budget") &&
             thinking["reply_budget"].is_number_integer()) {
-            request_reply_budget = thinking["reply_budget"].get<int>();
+            const int reply_budget = thinking["reply_budget"].get<int>();
+            if (reply_budget >= 0) {
+                client_chose_thinking = true;
+                request_reply_budget = reply_budget;
+            }
         }
     }
     if (body.contains("chat_template_kwargs") &&
@@ -3250,14 +3361,17 @@ void apply_request_reasoning(
         const auto & kwargs = body["chat_template_kwargs"];
         if (!effort_set && kwargs.contains("reasoning_effort") &&
             kwargs["reasoning_effort"].is_string()) {
+            client_chose_thinking = true;
             apply_reasoning_effort(
                 kwargs["reasoning_effort"].get<std::string>());
         }
         if (!effort_set && kwargs.contains("reasoning_effort")) apply_integer_effort(kwargs["reasoning_effort"]);
         if (kwargs.contains("thinking") && kwargs["thinking"].is_boolean()) {
+            client_chose_thinking = true;
             enable_thinking = kwargs["thinking"].get<bool>();
         }
         if (kwargs.contains("enable_thinking")) {
+            client_chose_thinking = true;
             enable_thinking = kwargs["enable_thinking"].get<bool>();
         }
         if (kwargs.contains("preserve_thinking") &&
@@ -3269,6 +3383,13 @@ void apply_request_reasoning(
             kwargs["drop_thinking"].is_boolean()) {
             req.preserve_thinking = kwargs["drop_thinking"].get<bool>() ? 0 : 1;
         }
+    }
+    // Server-level default (--reasoning-effort) when the request omits any
+    // explicit thinking or reasoning control.
+    req.default_reasoning_applied =
+        !client_chose_thinking && !config.default_reasoning_effort.empty();
+    if (req.default_reasoning_applied) {
+        apply_reasoning_effort(config.default_reasoning_effort);
     }
     // The template's effort when thinking is on without one (DeepSeek: high).
     // Only API-style thinking.type="enabled" also selects the high budget
@@ -3301,10 +3422,26 @@ void apply_request_reasoning(
                 request_budget_tokens, config.think_max_tokens);
         }
     } else if (req.thinking_opt_in && effort_set) {
-        // Spec §4.4: effective cap is min(tier value, max_tokens - reply
-        // reserve). Tier values can legitimately exceed default_max_tokens;
-        // clients that want the full tier budget must pass an explicit
-        // max_tokens. Otherwise we narrow silently to fit.
+        // Spec §4.4: when the client omitted max_tokens (leaving req.max_output
+        // at default_max_tokens) and selected a complex tier ("x-high"/"max")
+        // backed by a higher card ceiling (complex_problem_max_tokens), expand
+        // req.max_output up to tier + reply reserve (bounded by the ceiling) so
+        // the tier is not silently narrowed. Explicit client max_tokens and
+        // non-complex tiers (low/medium/high) are never raised.
+        if (!req.max_output_from_client &&
+            effort_is_complex &&
+            req.max_output == config.default_max_tokens &&
+            effort_phase1_cap > 0) {
+            const int64_t tier_needed =
+                (int64_t) effort_phase1_cap +
+                (int64_t) (std::max)(0, config.hard_limit_reply_budget);
+            const int ceiling = config.effective_max_output_ceiling();
+            const int target = (int) (std::min)(tier_needed, (int64_t) ceiling);
+            if (target > req.max_output) {
+                req.max_output = target;
+            }
+        }
+        // Effective cap is min(tier value, max_tokens - reply reserve).
         const int reply_reserve = luce::common::reply_reserve_within(
             config.hard_limit_reply_budget, req.max_output);
         const int max_output_phase1_room =
@@ -3467,10 +3604,10 @@ bool HttpServer::render_and_tokenize_request(
 // (pflash) will run — the post-compress check is the real gate.
 bool HttpServer::validate_request_context(
         SocketHandle fd, ParsedRequest & req, bool routed) {
+    req.routed = routed;
     const int prompt_tokens = (int) req.prompt_tokens.size();
     const bool pflash_will_run =
-        !req.images && config_.pflash &&
-        drafter_tokenizer_ != nullptr &&
+        !req.images && !req.context_pruned && http_pflash_active() &&
         prompt_tokens >= config_.pflash_threshold;
     if (trims_reply(routed, req.max_output_from_client, pflash_will_run)) {
         const int fitted =
@@ -3532,6 +3669,13 @@ RoutingAdmission HttpServer::enqueue_request_and_wait(SocketHandle fd, ParsedReq
     job.req = std::move(req);
     job.report_admission = report_admission;
     job.waiting = waiting;
+    // A polite client that half-closes immediately after sending its request
+    // (`write + shutdown(SHUT_WR)`) is already ReadClosed on entry. Track
+    // whether the peer started Connected so a later Connected -> ReadClosed
+    // transition while no SSE prefill heartbeat is active cancels the job
+    // instead of leaking a zombie slot until generation completes.
+    bool saw_connected =
+        http_detail::inspect_peer_socket(fd) == http_detail::PeerSocketState::Connected;
     enqueue(&job);
 
     // The worker can spend minutes in prefill before its first token. Keep the
@@ -3548,10 +3692,24 @@ RoutingAdmission HttpServer::enqueue_request_and_wait(SocketHandle fd, ParsedReq
         const auto peer_state = http_detail::inspect_peer_socket(fd);
         if (peer_state == http_detail::PeerSocketState::Disconnected) {
             job.client_disconnected.store(true, std::memory_order_release);
+        } else if (peer_state == http_detail::PeerSocketState::Connected) {
+            saw_connected = true;
+            maybe_send_job_heartbeat(&job, /*peer_read_closed=*/false);
         } else {
-            maybe_send_job_heartbeat(
-                &job,
-                peer_state == http_detail::PeerSocketState::ReadClosed);
+            // PeerSocketState::ReadClosed: probe with 1s SSE heartbeats when a
+            // prefill stream is open; otherwise a Connected -> ReadClosed
+            // transition means the peer closed mid-flight (e.g. non-streaming
+            // timeout or queued request abort).
+            bool stream_ready = false;
+            {
+                std::lock_guard<std::mutex> wlock(job.write_mu);
+                stream_ready = job.stream_ready;
+            }
+            if (stream_ready) {
+                maybe_send_job_heartbeat(&job, /*peer_read_closed=*/true);
+            } else if (saw_connected && !job.req.stream) {
+                job.client_disconnected.store(true, std::memory_order_release);
+            }
         }
         lock.lock();
     }
@@ -3692,6 +3850,57 @@ bool HttpServer::handle_model_request(SocketHandle fd, ParsedRequest & req,
         }
 
         if (!render_and_tokenize_request(fd, render_messages, req)) return true;
+
+        // Overflow-only context pruning (server/context_prune.h): normal turns
+        // stay untouched (preserving interleaved thinking and prefix cache hits).
+        // When a multi-turn tool/thinking history would starve the reply or hit
+        // ContextWindowExceededError, strip stale assistant thinking (prefix-
+        // invariant across all subsequent turns) and, if still over budget,
+        // middle-truncate oversized tool outputs at coarse monotonic epochs.
+        if (!count_tokens_only && !admission && encoded_images.empty() && config_.max_ctx > 0) {
+            const int raw_tokens = (int) req.prompt_tokens.size();
+            // PFlash only accepts prompts <= max_ctx (admission.h:95); prompts
+            // above max_ctx cannot be compressed and must fall through to prune.
+            const bool pflash_will_run =
+                config_.pflash && drafter_tokenizer_ != nullptr &&
+                raw_tokens >= config_.pflash_threshold &&
+                raw_tokens <= config_.max_ctx;
+            const int reply_floor = std::min(
+                std::max(config_.hard_limit_reply_budget, 1024),
+                std::max(1, config_.max_ctx / 8));
+            const int min_reply = trims_reply(/*routed=*/false, req.max_output_from_client, pflash_will_run)
+                ? std::min(req.max_output, reply_floor)
+                : req.max_output;
+            const int max_prompt = config_.max_ctx - std::max(0, min_reply);
+            if (!pflash_will_run && max_prompt > 0 && raw_tokens > max_prompt) {
+                std::vector<ChatMessage> pruned_msgs = render_messages;
+                std::string best_rendered;
+                std::vector<int32_t> best_tokens;
+                decltype(req.prompt_context) best_ctx;
+                const ContextPruneStats stats = prune_messages_to_fit(
+                    pruned_msgs, raw_tokens, max_prompt,
+                    [&](const std::vector<ChatMessage> & cand) -> int {
+                        std::string err;
+                        if (!render_messages_to_tokens(cand, req, /*add_generation_prompt=*/true,
+                                                       best_rendered, best_tokens, err, &best_ctx)) {
+                            return -1;
+                        }
+                        return (int) best_tokens.size();
+                    });
+                if (stats.pruned) {
+                    req.rendered_prompt = std::move(best_rendered);
+                    req.prompt_tokens = std::move(best_tokens);
+                    req.prompt_context = std::move(best_ctx);
+                    req.started_in_thinking = prompt_ends_in_open_think(req.rendered_prompt);
+                    req.context_pruned = true;
+                    std::fprintf(stderr,
+                        "[server] context-prune %s: %d -> %d tokens (max_prompt=%d, "
+                        "thinking_stripped=%d, tools_truncated=%d, cut=%d)\n",
+                        req.response_id.c_str(), stats.raw_tokens, stats.pruned_tokens,
+                        max_prompt, stats.thinking_stripped, stats.tools_truncated, stats.cut);
+                }
+            }
+        }
 
         std::string image_error;
         const ImagePrepareStatus image_status = backend_.prepare_images(
@@ -3839,13 +4048,307 @@ bool create_socket_pair(SocketHandle pair[2]) {
 
 }  // namespace
 
+struct HttpServer::InnerSseAccumulator {
+    HttpServer * server = nullptr;
+    InnerStreamSink * sink = nullptr;
+    bool prev_pass_streamed_reasoning = false;
+    bool this_pass_streamed_reasoning = false;
+    bool headers_done = false;
+    bool is_sse = false;
+    int parsed_status = 500;
+    std::string hdr_buf;
+    std::string sse_line_buf;
+    std::string non_sse_body;
+    bool saw_sse_error = false;
+    std::string sse_error_body;
+    bool saw_done = false;
+    std::string reasoning;
+    std::string content;
+    std::vector<json> tool_calls;
+    std::vector<bool> tool_call_seen;
+    json finish_reason = "stop";
+    json finish_details;
+    bool has_finish_details = false;
+    json usage;
+    bool has_usage = false;
+
+    InnerSseAccumulator(HttpServer * srv, InnerStreamSink * s)
+        : server(srv), sink(s),
+          prev_pass_streamed_reasoning(s && s->reasoning_streamed) {}
+
+    bool emit_outer_chunk(const json & delta) {
+        if (!sink || !sink->outer_write_mu || sink->outer_fd == kInvalidSocket) return false;
+        std::lock_guard<std::mutex> lk(*sink->outer_write_mu);
+        if (sink->outer_disconnected &&
+            sink->outer_disconnected->load(std::memory_order_acquire)) {
+            return false;
+        }
+        json chunk = {
+            {"id", sink->outer_id},
+            {"object", "chat.completion.chunk"},
+            {"created", sink->outer_created},
+            {"model", sink->outer_model},
+            {"choices", json::array({{
+                {"index", 0},
+                {"delta", delta},
+                {"finish_reason", nullptr},
+            }})},
+        };
+        if (sink->include_usage == true) chunk["usage"] = nullptr;
+        const std::string frame = "data: " + wire_json(chunk) + "\n\n";
+        if (!server->send_all(sink->outer_fd, frame.data(), frame.size())) {
+            if (sink->outer_disconnected) {
+                sink->outer_disconnected->store(true, std::memory_order_release);
+            }
+            return false;
+        }
+        return true;
+    }
+
+    bool process_sse_line(std::string & line) {
+        if (!line.empty() && line.back() == '\r') line.pop_back();
+        if (line.empty() || line[0] == ':' || line.rfind("data:", 0) != 0) return true;
+        size_t off = 5;
+        if (off < line.size() && line[off] == ' ') ++off;
+        std::string_view payload(line.data() + off, line.size() - off);
+        if (payload == "[DONE]") {
+            saw_done = true;
+            return true;
+        }
+        json ev = json::parse(payload.begin(), payload.end(), nullptr, false);
+        if (ev.is_discarded() || !ev.is_object()) return true;
+        if (ev.contains("error")) {
+            saw_sse_error = true;
+            sse_error_body = wire_json(ev);
+            return true;
+        }
+        if (ev.contains("choices") && ev["choices"].is_array() && !ev["choices"].empty()) {
+            const json & ch0 = ev["choices"][0];
+            if (ch0.is_object()) {
+                if (ch0.contains("delta") && ch0["delta"].is_object()) {
+                    const json & delta = ch0["delta"];
+                    if (delta.contains("reasoning_content") &&
+                        delta["reasoning_content"].is_string()) {
+                        const std::string & rc =
+                            delta["reasoning_content"].get_ref<const std::string &>();
+                        if (!rc.empty()) {
+                            reasoning += rc;
+                            if (!sink->role_emitted) {
+                                if (!emit_outer_chunk(json{{"role", "assistant"}})) return false;
+                                sink->role_emitted = true;
+                            }
+                            if (prev_pass_streamed_reasoning && !this_pass_streamed_reasoning) {
+                                if (!emit_outer_chunk(json{{"reasoning_content", "\n\n"}})) {
+                                    return false;
+                                }
+                            }
+                            if (!emit_outer_chunk(json{{"reasoning_content", rc}})) return false;
+                            this_pass_streamed_reasoning = true;
+                            sink->reasoning_streamed = true;
+                        }
+                    }
+                    if (delta.contains("content") && delta["content"].is_string()) {
+                        content += delta["content"].get_ref<const std::string &>();
+                    }
+                    if (delta.contains("tool_calls") && delta["tool_calls"].is_array()) {
+                        for (const auto & tc_d : delta["tool_calls"]) {
+                            if (!tc_d.is_object()) continue;
+                            int idx = 0;
+                            if (tc_d.contains("index")) {
+                                const json & iv = tc_d["index"];
+                                if (!iv.is_number_integer()) continue;
+                                if (iv.is_number_unsigned()) {
+                                    const uint64_t u = iv.get<uint64_t>();
+                                    if (u >= 1024) continue;
+                                    idx = static_cast<int>(u);
+                                } else {
+                                    const int64_t s = iv.get<int64_t>();
+                                    if (s < 0 || s >= 1024) continue;
+                                    idx = static_cast<int>(s);
+                                }
+                            }
+                            if ((size_t) idx >= tool_calls.size()) {
+                                tool_calls.resize(
+                                    (size_t) idx + 1,
+                                    json{{"id", ""},
+                                         {"type", "function"},
+                                         {"function", {{"name", ""}, {"arguments", ""}}}});
+                                tool_call_seen.resize((size_t) idx + 1, false);
+                            }
+                            tool_call_seen[(size_t) idx] = true;
+                            json & dst = tool_calls[(size_t) idx];
+                            if (tc_d.contains("id") && tc_d["id"].is_string()) {
+                                const auto & id_val = tc_d["id"].get_ref<const std::string &>();
+                                if (!id_val.empty()) dst["id"] = id_val;
+                            }
+                            if (tc_d.contains("type") && tc_d["type"].is_string()) {
+                                const auto & ty = tc_d["type"].get_ref<const std::string &>();
+                                if (!ty.empty()) dst["type"] = ty;
+                            }
+                            if (tc_d.contains("function") && tc_d["function"].is_object()) {
+                                const json & fn = tc_d["function"];
+                                if (fn.contains("name") && fn["name"].is_string()) {
+                                    dst["function"]["name"].get_ref<std::string &>() +=
+                                        fn["name"].get_ref<const std::string &>();
+                                }
+                                if (fn.contains("arguments") && fn["arguments"].is_string()) {
+                                    dst["function"]["arguments"].get_ref<std::string &>() +=
+                                        fn["arguments"].get_ref<const std::string &>();
+                                }
+                            }
+                        }
+                    }
+                }
+                if (ch0.contains("finish_reason") && !ch0["finish_reason"].is_null()) {
+                    finish_reason = ch0["finish_reason"];
+                }
+                if (ch0.contains("finish_details") && !ch0["finish_details"].is_null()) {
+                    finish_details = ch0["finish_details"];
+                    has_finish_details = true;
+                }
+            }
+        }
+        if (ev.contains("usage") && !ev["usage"].is_null()) {
+            usage = ev["usage"];
+            has_usage = true;
+        }
+        return true;
+    }
+
+    bool feed_sse_bytes(const char * data, size_t len) {
+        sse_line_buf.append(data, len);
+        size_t start = 0;
+        for (;;) {
+            const size_t nl = sse_line_buf.find('\n', start);
+            if (nl == std::string::npos) break;
+            std::string line = sse_line_buf.substr(start, nl - start);
+            start = nl + 1;
+            if (!process_sse_line(line)) return false;
+        }
+        if (start > 0) sse_line_buf.erase(0, start);
+        return true;
+    }
+
+    bool feed_chunk(const char * data, size_t len) {
+        if (!headers_done) {
+            hdr_buf.append(data, len);
+            const size_t hend = hdr_buf.find("\r\n\r\n");
+            if (hend == std::string::npos) return true;
+            headers_done = true;
+            parsed_status = hdr_buf.size() > 12 && hdr_buf.rfind("HTTP/1.1 ", 0) == 0
+                ? std::atoi(hdr_buf.c_str() + 9) : 500;
+            std::string remainder = hdr_buf.substr(hend + 4);
+            hdr_buf.clear();
+            if (parsed_status != 200) {
+                is_sse = false;
+                non_sse_body = std::move(remainder);
+                return true;
+            }
+            is_sse = true;
+            if (sink->on_stream_open) sink->on_stream_open();
+            if (sink->outer_disconnected &&
+                sink->outer_disconnected->load(std::memory_order_acquire)) {
+                return false;
+            }
+            return remainder.empty() || feed_sse_bytes(remainder.data(), remainder.size());
+        }
+        if (!is_sse) {
+            non_sse_body.append(data, len);
+            return true;
+        }
+        return feed_sse_bytes(data, len);
+    }
+
+    void finish_eof() {
+        if (headers_done && is_sse && !sse_line_buf.empty()) {
+            process_sse_line(sse_line_buf);
+            sse_line_buf.clear();
+        }
+    }
+
+    void finalize_response(int & status, std::string & body, bool dropped_here,
+                           const std::vector<ToolCall> & finalized_calls,
+                           bool finalized_calls_set) {
+        if (!headers_done) {
+            status = 500;
+            body.clear();
+            return;
+        }
+        if (!is_sse) {
+            status = parsed_status;
+            body = std::move(non_sse_body);
+            return;
+        }
+        if (saw_sse_error) {
+            status = 500;
+            body = std::move(sse_error_body);
+            return;
+        }
+        if (!saw_done) {
+            status = 500;
+            body.clear();
+            return;
+        }
+        json message = {
+            {"role", "assistant"},
+            {"content", content},
+        };
+        if (!reasoning.empty()) {
+            message["reasoning_content"] = reasoning;
+            message["reasoning"] = reasoning;
+            message["reasoning_details"] = json::array({
+                {{"type", "reasoning.text"}, {"text", reasoning}},
+            });
+        }
+        if (finalized_calls_set) {
+            if (!finalized_calls.empty()) {
+                json tc_arr = json::array();
+                for (const auto & tc : finalized_calls) {
+                    tc_arr.push_back({
+                        {"id", tc.id},
+                        {"type", "function"},
+                        {"function", {
+                            {"name", tc.name},
+                            {"arguments", tc.arguments},
+                        }},
+                    });
+                }
+                message["tool_calls"] = std::move(tc_arr);
+            }
+        } else if (!dropped_here) {
+            json tc_arr = json::array();
+            for (size_t i = 0; i < tool_calls.size(); ++i) {
+                if (tool_call_seen[i]) tc_arr.push_back(std::move(tool_calls[i]));
+            }
+            if (!tc_arr.empty()) message["tool_calls"] = std::move(tc_arr);
+        }
+        json choice = {
+            {"index", 0},
+            {"message", std::move(message)},
+            {"finish_reason", finish_reason},
+        };
+        if (has_finish_details) choice["finish_details"] = finish_details;
+        json response = {
+            {"id", sink->outer_id},
+            {"object", "chat.completion"},
+            {"created", sink->outer_created},
+            {"model", sink->outer_model},
+            {"choices", json::array({std::move(choice)})},
+        };
+        if (has_usage) response["usage"] = usage;
+        status = 200;
+        body = wire_json(response);
+    }
+};
+
 bool HttpServer::inner_chat_completion(const json & request, RoutingAdmission * admission,
                                        int & status, std::string & body,
                                        SocketHandle client_fd, bool * dropped_tool_call,
                                        bool note_pass,
                                        const nlohmann::ordered_json * ordered_tools,
                                        const std::string & client,
-                                       EngineLoad::Place * waiting) {
+                                       EngineLoad::Place * waiting,
+                                       InnerStreamSink * stream_sink) {
     SocketHandle pair[2];
     if (!create_socket_pair(pair)) {
         status = 500;
@@ -3853,39 +4356,88 @@ bool HttpServer::inner_chat_completion(const json & request, RoutingAdmission * 
         return true;
     }
     std::string raw;
-    std::thread reader([&raw, in = pair[1], client_fd] {
-        char buf[65536];
-        for (;;) {
-            // The client leaving ends the inner request too: shutting the pair
-            // down reads as a disconnect to the job waiting on it, which the
-            // scheduler retires instead of generating for nobody.
-            struct pollfd pfd = {in, POLLIN, 0};
-            const int ready = ::poll(&pfd, 1, (int) kClientMonitorInterval.count());
-            if (ready < 0 && sock_is_eintr(sock_errno())) continue;
-            if (ready == 0) {
-                if (client_fd != kInvalidSocket &&
-                    http_detail::inspect_peer_socket(client_fd) ==
-                        http_detail::PeerSocketState::Disconnected) {
+    InnerSseAccumulator acc(this, stream_sink);
+
+    std::thread reader([&] {
+        const SocketHandle in = pair[1];
+        try {
+            char buf[65536];
+            auto last_client_check = std::chrono::steady_clock::now();
+            for (;;) {
+                if (stream_sink && stream_sink->outer_disconnected &&
+                    stream_sink->outer_disconnected->load(std::memory_order_acquire)) {
                     ::shutdown(in, SHUT_RDWR);
                     break;
                 }
-                continue;
+                // The client leaving ends the inner request too: shutting the pair
+                // down reads as a disconnect to the job waiting on it, which the
+                // scheduler retires instead of generating for nobody. Check on a
+                // wall-clock timer regardless of poll ready so Phase 2 held tokens
+                // never starve disconnect detection.
+                int poll_ms = (int) kClientMonitorInterval.count();
+                if (client_fd != kInvalidSocket) {
+                    const auto now = std::chrono::steady_clock::now();
+                    const auto elapsed = now - last_client_check;
+                    if (elapsed >= kClientMonitorInterval) {
+                        if (http_detail::inspect_peer_socket(client_fd) ==
+                            http_detail::PeerSocketState::Disconnected) {
+                            if (stream_sink && stream_sink->outer_disconnected) {
+                                stream_sink->outer_disconnected->store(
+                                    true, std::memory_order_release);
+                            }
+                            ::shutdown(in, SHUT_RDWR);
+                            break;
+                        }
+                        last_client_check = now;
+                    } else {
+                        const auto rem = std::chrono::duration_cast<std::chrono::milliseconds>(
+                            kClientMonitorInterval - elapsed).count();
+                        poll_ms = (int) (std::max<int64_t>)(1, rem);
+                    }
+                }
+                struct pollfd pfd = {in, POLLIN, 0};
+                const int ready = ::poll(&pfd, 1, poll_ms);
+                if (ready < 0 && sock_is_eintr(sock_errno())) continue;
+                if (ready == 0) continue;
+                const ssize_t n = ::recv(in, buf, sizeof(buf), 0);
+                if (n > 0) {
+                    if (!stream_sink) {
+                        raw.append(buf, (size_t) n);
+                    } else if (!acc.feed_chunk(buf, (size_t) n)) {
+                        ::shutdown(in, SHUT_RDWR);
+                        break;
+                    }
+                } else if (n == 0 || !sock_is_eintr(sock_errno())) {
+                    if (stream_sink) acc.finish_eof();
+                    break;
+                }
             }
-            const ssize_t n = ::recv(in, buf, sizeof(buf), 0);
-            if (n > 0) raw.append(buf, (size_t) n);
-            else if (n == 0 || !sock_is_eintr(sock_errno())) break;
+        } catch (const std::exception & e) {
+            acc.saw_sse_error = true;
+            acc.sse_error_body = wire_json(json{{"error", {{"message", e.what()}, {"type", "server_error"}}}});
+            ::shutdown(in, SHUT_RDWR);
+        } catch (...) {
+            acc.saw_sse_error = true;
+            acc.sse_error_body = R"({"error":{"message":"inner stream reader error","type":"server_error"}})";
+            ::shutdown(in, SHUT_RDWR);
         }
     });
     RoutingAdmission outcome = RoutingAdmission::handled;
+    bool dropped_here = false;
+    auto finalized_calls = std::make_shared<std::vector<ToolCall>>();
+    auto finalized_calls_set = std::make_shared<bool>(false);
     try {
         ParsedRequest inner;
         bool count_only = false;
         inner.raw_body = request;
-        inner.output_format = http_detail::request_output_format(request.dump());
+        if (stream_sink) inner.raw_body["stream"] = true;
+        inner.output_format = http_detail::request_output_format(inner.raw_body.dump());
         parse_endpoint_request("/v1/chat/completions", inner.raw_body, inner, count_only);
         inner.client = client;
         auto dropped = std::make_shared<bool>(false);
         inner.dropped_tool_call_out = dropped;
+        inner.finalized_tool_calls_out = finalized_calls;
+        inner.finalized_tool_calls_set = finalized_calls_set;
         if (ordered_tools && ordered_tools->is_array() && inner.raw_body.contains("tools") &&
             json(*ordered_tools) == inner.raw_body["tools"]) {
             inner.ordered_tools = *ordered_tools;
@@ -3894,7 +4446,8 @@ bool HttpServer::inner_chat_completion(const json & request, RoutingAdmission * 
         inner.tool_checks_note = note_pass;
         inner.tool_checks_place = waiting;
         handle_model_request(pair[0], inner, false, admission ? &outcome : nullptr);
-        if (dropped_tool_call) *dropped_tool_call = *dropped;
+        dropped_here = *dropped;
+        if (dropped_tool_call) *dropped_tool_call = dropped_here;
     } catch (const std::exception & e) {
         send_error(pair[0], 500, e.what());
     }
@@ -3906,9 +4459,13 @@ bool HttpServer::inner_chat_completion(const json & request, RoutingAdmission * 
         *admission = outcome;
         if (outcome != RoutingAdmission::handled) return false;
     }
-    const size_t head_end = raw.find("\r\n\r\n");
-    status = raw.size() > 12 && raw.rfind("HTTP/1.1 ", 0) == 0 ? std::atoi(raw.c_str() + 9) : 500;
-    body = head_end == std::string::npos ? raw : raw.substr(head_end + 4);
+    if (!stream_sink) {
+        const size_t head_end = raw.find("\r\n\r\n");
+        status = raw.size() > 12 && raw.rfind("HTTP/1.1 ", 0) == 0 ? std::atoi(raw.c_str() + 9) : 500;
+        body = head_end == std::string::npos ? raw : raw.substr(head_end + 4);
+        return true;
+    }
+    acc.finalize_response(status, body, dropped_here, *finalized_calls, *finalized_calls_set);
     return true;
 }
 
@@ -3918,30 +4475,103 @@ bool HttpServer::serve_with_tool_checks(SocketHandle fd, ParsedRequest & req,
     namespace tc = tool_checks;
     const auto started = std::chrono::steady_clock::now();
     const bool stream = req.raw_body.value("stream", false);
-    const json request = tc::agent_request(req.raw_body, tc::kEffort);
+    const auto include_usage = stream
+        ? openai_stream_include_usage(req.raw_body) : std::nullopt;
+    const std::string tool_effort = config_.default_reasoning_effort.empty()
+        ? std::string(tc::kEffort)
+        : config_.default_reasoning_effort;
+    const json request = tc::agent_request(req.raw_body, tool_effort);
     const json & messages = request["messages"];
+    const std::string outer_id = req.response_id;
+    const int64_t outer_created = std::chrono::duration_cast<std::chrono::seconds>(
+        std::chrono::system_clock::now().time_since_epoch()).count();
+    const std::string outer_model = config_.model_name;
 
-    // A routed request reports admission before any byte goes out, so its
-    // stream opens after the first pass; otherwise it opens now.
+    std::mutex outer_write_mu;
+    std::atomic<bool> outer_disconnected{false};
+    bool stream_opened = false;
     std::unique_ptr<SseKeepAlive> keepalive;
     auto open_stream = [&] {
-        if (!stream || keepalive) return;
-        std::string header = "HTTP/1.1 200 OK\r\n";
-        if (config_.enable_cors) header += "Access-Control-Allow-Origin: *\r\n";
-        header += "Content-Type: text/event-stream\r\nCache-Control: no-cache\r\n"
-                  "Connection: keep-alive\r\n\r\n";
-        send_all(fd, header.data(), header.size());
-        keepalive = std::make_unique<SseKeepAlive>([this, fd] {
-            return send_all(fd, kSseHeartbeat, sizeof(kSseHeartbeat) - 1);
-        });
+        if (!stream) return;
+        {
+            std::lock_guard<std::mutex> lock(outer_write_mu);
+            if (stream_opened) return;
+            stream_opened = true;
+            std::string header = "HTTP/1.1 200 OK\r\n";
+            if (config_.enable_cors) header += "Access-Control-Allow-Origin: *\r\n";
+            header += "Content-Type: text/event-stream\r\nCache-Control: no-cache\r\n"
+                      "Connection: keep-alive\r\n\r\n";
+            if (!send_all(fd, header.data(), header.size())) {
+                outer_disconnected.store(true, std::memory_order_release);
+                return;
+            }
+        }
+        keepalive = std::make_unique<SseKeepAlive>(
+            [this, fd, &outer_write_mu, &outer_disconnected] {
+                std::lock_guard<std::mutex> lock(outer_write_mu);
+                if (outer_disconnected.load(std::memory_order_acquire)) return false;
+                if (!send_all(fd, kSseHeartbeat, sizeof(kSseHeartbeat) - 1)) {
+                    outer_disconnected.store(true, std::memory_order_release);
+                    return false;
+                }
+                return true;
+            });
     };
+
+    // Direct (non-routed) requests open the outer stream immediately so queued
+    // requests still receive keep-alive heartbeats before admission; routed
+    // requests defer until admission succeeds to preserve 0-byte busy failover.
     if (!admission) open_stream();
+
+    InnerStreamSink sink;
+    sink.outer_fd = fd;
+    sink.outer_id = outer_id;
+    sink.outer_created = outer_created;
+    sink.outer_model = outer_model;
+    sink.outer_write_mu = &outer_write_mu;
+    sink.outer_disconnected = &outer_disconnected;
+    sink.on_stream_open = open_stream;
+    sink.include_usage = include_usage;
+
+    // Accumulate completion/reasoning usage across all passes in a multi-pass
+    // tool-checks turn (both streaming and non-streaming) while keeping
+    // prompt_tokens on the selected pass's basis so prompt_tokens_details and
+    // usage.timings stay consistent.
+    int passes_completed = 0;
+    int total_completion_tokens = 0;
+    int total_reasoning_tokens = 0;
+    int total_content_tokens = 0;
+    auto record_pass_usage = [&](const json & pass_resp) {
+        ++passes_completed;
+        if (pass_resp.contains("usage") && pass_resp["usage"].is_object()) {
+            const json & u = pass_resp["usage"];
+            if (u.contains("completion_tokens") && u["completion_tokens"].is_number_integer()) {
+                total_completion_tokens += u["completion_tokens"].get<int>();
+            }
+            if (u.contains("completion_tokens_details") && u["completion_tokens_details"].is_object() &&
+                u["completion_tokens_details"].contains("reasoning_tokens") &&
+                u["completion_tokens_details"]["reasoning_tokens"].is_number_integer()) {
+                total_reasoning_tokens += u["completion_tokens_details"]["reasoning_tokens"].get<int>();
+            }
+        }
+        if (pass_resp.contains("choices") && pass_resp["choices"].is_array() &&
+            !pass_resp["choices"].empty() && pass_resp["choices"][0].is_object() &&
+            pass_resp["choices"][0].contains("finish_details") &&
+            pass_resp["choices"][0]["finish_details"].is_object()) {
+            const json & fd_obj = pass_resp["choices"][0]["finish_details"];
+            if (fd_obj.contains("content_tokens") && fd_obj["content_tokens"].is_number_integer()) {
+                total_content_tokens += fd_obj["content_tokens"].get<int>();
+            }
+        }
+    };
 
     // A pass that fails leaves the reply it would have replaced. A note pass
     // (the default) keeps no checkpoint or turn of its own.
     auto pass = [&](const json & body, json & response, bool * dropped = nullptr,
                     bool note_pass = true) {
-        if (http_detail::inspect_peer_socket(fd) == http_detail::PeerSocketState::Disconnected) {
+        if (outer_disconnected.load(std::memory_order_acquire) ||
+            http_detail::inspect_peer_socket(fd) == http_detail::PeerSocketState::Disconnected) {
+            outer_disconnected.store(true, std::memory_order_release);
             return false;
         }
         int status = 0;
@@ -3949,13 +4579,17 @@ bool HttpServer::serve_with_tool_checks(SocketHandle fd, ParsedRequest & req,
         bool dropped_here = false;
         if (!inner_chat_completion(body, nullptr, status, raw, fd, &dropped_here,
                                    note_pass, &req.ordered_tools, req.client,
-                                   &waiting) ||
+                                   &waiting, stream ? &sink : nullptr) ||
             status != 200) {
             return false;
         }
         if (dropped) *dropped = dropped_here;
         response = json::parse(raw, nullptr, false);
-        return !response.is_discarded() && tc::reply_message(response) != nullptr;
+        if (response.is_discarded() || tc::reply_message(response) == nullptr) {
+            return false;
+        }
+        record_pass_usage(response);
+        return true;
     };
 
     int status = 0;
@@ -3963,24 +4597,32 @@ bool HttpServer::serve_with_tool_checks(SocketHandle fd, ParsedRequest & req,
     bool dropped_call = false;
     if (!inner_chat_completion(request, admission, status, raw, fd, &dropped_call,
                                /*note_pass=*/false, &req.ordered_tools, req.client,
-                               &waiting)) {
+                               &waiting, stream ? &sink : nullptr)) {
         return true;
     }
     json response = json::parse(raw, nullptr, false);
     json * reply = status == 200 && !response.is_discarded() ? tc::reply_message(response) : nullptr;
     if (!reply) {
         load_.leave(waiting);  // before the reply: the client's next request may follow it
-        if (keepalive) {
-            keepalive->stop();
-            raw.erase(raw.find_last_not_of(" \r\n") + 1);
-            const std::string error = "data: " + raw + "\n\ndata: [DONE]\n\n";
-            send_all(fd, error.data(), error.size());
+        if (keepalive) keepalive->stop();
+        if (stream_opened) {
+            if (!outer_disconnected.load(std::memory_order_acquire)) {
+                const size_t last_non_ws = raw.find_last_not_of(" \r\n");
+                if (last_non_ws == std::string::npos) {
+                    raw = R"({"error":{"message":"inner stream ended unexpectedly","type":"server_error"}})";
+                } else {
+                    raw.erase(last_non_ws + 1);
+                }
+                const std::string error = "data: " + raw + "\n\ndata: [DONE]\n\n";
+                send_all(fd, error.data(), error.size());
+            }
         } else {
             send_response(fd, status ? status : 500, "application/json", raw);
         }
         return true;
     }
     open_stream();
+    record_pass_usage(response);
 
     // An empty reply (the model ended its turn with no text and no call, often
     // inside its thinking) gives the agent nothing to run, and agents take it
@@ -4081,11 +4723,36 @@ bool HttpServer::serve_with_tool_checks(SocketHandle fd, ParsedRequest & req,
                  (long long) std::chrono::duration_cast<std::chrono::milliseconds>(
                      std::chrono::steady_clock::now() - started).count());
 
+    if (passes_completed > 1) {
+        if (response.contains("usage") && response["usage"].is_object()) {
+            json & u = response["usage"];
+            const int pt = u.value("prompt_tokens", 0);
+            u["completion_tokens"] = total_completion_tokens;
+            u["total_tokens"] = pt + total_completion_tokens;
+            u["completion_tokens_details"] = {{"reasoning_tokens", total_reasoning_tokens}};
+        }
+        if (response.contains("choices") && response["choices"].is_array() &&
+            !response["choices"].empty() && response["choices"][0].is_object() &&
+            response["choices"][0].contains("finish_details") &&
+            response["choices"][0]["finish_details"].is_object()) {
+            json & fd_obj = response["choices"][0]["finish_details"];
+            fd_obj["thinking_tokens"] = total_reasoning_tokens;
+            fd_obj["content_tokens"] = total_content_tokens;
+            fd_obj["total_tokens"] = total_reasoning_tokens + total_content_tokens;
+        }
+    }
+
     load_.leave(waiting);
-    if (keepalive) {
-        keepalive->stop();
-        const std::string events = tc::as_sse(response);
-        send_all(fd, events.data(), events.size());
+    if (keepalive) keepalive->stop();
+    if (stream_opened) {
+        if (!outer_disconnected.load(std::memory_order_acquire)) {
+            const std::string events = tc::as_sse(
+                response,
+                /*include_reasoning=*/!sink.reasoning_streamed,
+                /*include_role=*/!sink.role_emitted,
+                include_usage);
+            send_all(fd, events.data(), events.size());
+        }
     } else {
         send_response(fd, 200, "application/json", wire_json(response) + "\n");
     }
@@ -5203,8 +5870,17 @@ std::string HttpServer::apply_unified_view(
             has_view = false;
         }
     }
+    const int pflash_reserve = pflash_reply_reserve(
+        req.max_output_from_client, req.max_output, config_.max_ctx,
+        config_.hard_limit_reply_budget);
     const bool found_view = has_view;
-    if (has_view && view.raw_tokens == raw && view.drafter_ids == drafter_ids) {
+    const bool repeat_fits =
+        config_.max_ctx <= 0 ||
+        (int) view.view_tokens.size() + pflash_reserve <= config_.max_ctx ||
+        (view.view_tokens != raw &&
+         trims_reply_after_pflash(req.routed, req.max_output_from_client,
+                                  req.max_output, config_.max_ctx));
+    if (has_view && view.raw_tokens == raw && view.drafter_ids == drafter_ids && repeat_fits) {
         // The same request again: what was served.
         count("repeat");
         stats["decision"] = "repeat";
@@ -5457,7 +6133,8 @@ std::string HttpServer::apply_unified_view(
             call.residency_action = resolve_draft_residency_action(
                 config_.draft_residency,
                 DraftResidencyContext{DraftResidencyUse::PFlashCompress, config_.lazy_draft,
-                                      !config_.draft_path.empty()});
+                                      !config_.draft_path.empty(),
+                                      config_.pflash_drafter_off_target});
             const auto started = std::chrono::steady_clock::now();
             result = backend_.compress(call);
             compress_ms = std::chrono::duration<double, std::milli>(
@@ -5534,7 +6211,7 @@ std::string HttpServer::apply_unified_view(
         // The adaptive keep ratio only widens the curve: a prompt whose relevance spreads over a share eff of its
         // optional tokens keeps that share from kPFlashAdaptiveWidenEff (or the Stage-1 mass floor), and from
         // kPFlashAdaptiveBypassEff it is served uncompressed when the raw prompt fits max_ctx.
-        const bool raw_fits_ctx = config_.max_ctx <= 0 || prompt_tokens + req.max_output <= config_.max_ctx;
+        const bool raw_fits_ctx = config_.max_ctx <= 0 || prompt_tokens + pflash_reserve <= config_.max_ctx;
         const bool adaptive_active = config_.pflash_adaptive_keep && scored && result.adaptive_valid;
         const bool adaptive_full = adaptive_active && result.adaptive_full_bypass && raw_fits_ctx;
         const float adaptive_widen_ratio = adaptive_active
@@ -6126,7 +6803,7 @@ std::string HttpServer::apply_unified_view(
         add_raw(position, raw_gen_begin, "raw");
         add_raw(raw_gen_begin, prompt_tokens, "generation");
 
-        if (continues && config_.max_ctx > 0 && (int) served.size() + req.max_output > config_.max_ctx) {
+        if (continues && config_.max_ctx > 0 && (int) served.size() + pflash_reserve > config_.max_ctx) {
             // A view that cannot continue is reset to admission on the raw prompt.
             count("reset.context");
             stats["reset"] = "context";
@@ -6136,7 +6813,7 @@ std::string HttpServer::apply_unified_view(
         // A turn served raw instead of continuing a stored view leaves a raw view (no regions), so its
         // descendants continue what it served rather than the view it replaced. Not when the raw prompt does
         // not fit either: a retry with a smaller output allowance may still continue that view.
-        const bool raw_fits = config_.max_ctx <= 0 || prompt_tokens + req.max_output <= config_.max_ctx;
+        const bool raw_fits = config_.max_ctx <= 0 || prompt_tokens + pflash_reserve <= config_.max_ctx;
         if (!continues && new_regions.empty() && !(found_view && raw_fits)) {
             stats["admission"] = listed(admission);
             std::string raw_err = serve_raw(region_candidates.empty()
@@ -6259,6 +6936,7 @@ HttpServer::PreparedPrompt HttpServer::prepare_prompt(
         const ParsedRequest & req) {
     PreparedPrompt prepared;
     prepared.tokens = req.prompt_tokens;
+    prepared.max_output = req.max_output;
     if (req.images) {
         if (!config_.image_input_enabled || !req.images->matches(prepared.tokens)) {
             prepared.error_status = 400;
@@ -6269,8 +6947,7 @@ HttpServer::PreparedPrompt HttpServer::prepare_prompt(
         return prepared;
     }
 
-    if (config_.pflash &&
-        drafter_tokenizer_ != nullptr) {
+    if (http_pflash_active() && !req.context_pruned) {
         const int prompt_tokens = (int) req.prompt_tokens.size();
         const bool should_compress =
             prompt_tokens >= config_.pflash_threshold;
@@ -6281,9 +6958,16 @@ HttpServer::PreparedPrompt HttpServer::prepare_prompt(
                 // Failure policy D5: serve the raw prompt when it is admissible,
                 // and record the fallback; PFLASH_FAIL_CLOSED=1 keeps the error.
                 const bool fail_closed = http_detail::pflash_fail_closed_from_env();
+                const bool can_trim_fallback = trims_reply_after_pflash(
+                    req.routed, req.max_output_from_client, req.max_output, config_.max_ctx);
+                const int fallback_fitted =
+                    fit_reply_to_context(prompt_tokens, req.max_output, config_.max_ctx);
+                const int fallback_max_output =
+                    (can_trim_fallback && fallback_fitted > 0)
+                        ? fallback_fitted : req.max_output;
                 const auto decision = http_detail::pflash_fallback_decision(
                     prepared.error, fail_closed, prompt_tokens,
-                    req.max_output, config_.max_ctx);
+                    fallback_max_output, config_.max_ctx);
                 const std::string reason = http_detail::pflash_failure_reason(
                     prepared.error, prepared.pflash_failure_detail);
                 {
@@ -6341,11 +7025,25 @@ HttpServer::PreparedPrompt HttpServer::prepare_prompt(
     if (!prepared.compressed && prepared.error.empty()) trace_pflash_served(req, prepared);
 
     const int prompt_length = (int) prepared.tokens.size();
+    // validate_request_context defers reply trimming while PFlash may run;
+    // apply the matching post-PFlash trim now (admission.h).
+    if (trims_reply_after_pflash(
+            req.routed, req.max_output_from_client, prepared.max_output, config_.max_ctx)) {
+        const int fitted =
+            fit_reply_to_context(prompt_length, prepared.max_output, config_.max_ctx);
+        if (fitted > 0 && fitted < prepared.max_output) {
+            std::fprintf(stderr,
+                "[server] max_tokens=%d trimmed to %d: the prompt takes %d of "
+                "the %d-token context\n",
+                prepared.max_output, fitted, prompt_length, config_.max_ctx);
+            prepared.max_output = fitted;
+        }
+    }
     if (effective_prompt_overflows(
-            prompt_length, -1, req.max_output, config_.max_ctx)) {
+            prompt_length, -1, prepared.max_output, config_.max_ctx)) {
         prepared.error_status = 400;
         prepared.error = context_overflow_message(
-            config_.max_ctx, prompt_length, req.max_output);
+            config_.max_ctx, prompt_length, prepared.max_output);
     }
     return prepared;
 }
@@ -6362,19 +7060,23 @@ bool HttpServer::forward_upstream(
     const std::string & upstream_model = config_.pflash_upstream_model.empty()
         ? req.model : config_.pflash_upstream_model;
 
-    if (prepared.compressed) {
-        // The compressed prompt keeps the template's generation prompt (the
-        // assistant header, in the model's own format): send it as it is.
-        const std::string compressed_text = tokenizer_.decode(prepared.tokens);
+    if (prepared.compressed || req.context_pruned) {
+        // The compressed or context-pruned prompt keeps the template's generation
+        // prompt (the assistant header, in the model's own format): send it as it is.
+        const std::string prompt_text = prepared.compressed
+            ? tokenizer_.decode(prepared.tokens)
+            : req.rendered_prompt;
 
         json body;
         body["model"] = upstream_model;
-        body["prompt"] = compressed_text;
+        body["prompt"] = prompt_text;
         body["stream"] = req.stream;
-        if (req.raw_body.contains("max_tokens")) {
+        const int effective_max_output =
+            prepared.max_output > 0 ? prepared.max_output : req.max_output;
+        if (effective_max_output > 0) {
+            body["max_tokens"] = effective_max_output;
+        } else if (req.raw_body.contains("max_tokens")) {
             body["max_tokens"] = req.raw_body["max_tokens"];
-        } else {
-            body["max_tokens"] = req.max_output;
         }
         for (const char * key : {
                  "temperature", "top_p", "top_k", "min_p",
@@ -6398,8 +7100,10 @@ bool HttpServer::forward_upstream(
                 return job->client_disconnected.load(std::memory_order_acquire);
             });
     } else {
-        json body = req.raw_body;
-        body["model"] = upstream_model;
+        const int effective_max_output =
+            prepared.max_output > 0 ? prepared.max_output : req.max_output;
+        const json body = http_detail::pflash_passthrough_body(
+            config_, req, upstream_model, effective_max_output);
 
         std::fprintf(stderr,
             "[pflash-proxy] passthrough → %s/chat/completions  model=%s\n",
@@ -6960,8 +7664,9 @@ void HttpServer::remember_agent_turn(
         // The next request's turn is the generated one, from turn memory.
         if (!codec_turn_read) return;
         // A tool-checks note pass renders a conversation the client never
-        // sends back: its turn is not checkpointed.
-        if (!replay_cache || req.images || req.tool_checks_note) return;
+        // sends back; a context-pruned request rewrote prompt_tokens relative
+        // to raw req.messages. Skip agent-turn replay for both.
+        if (!replay_cache || req.images || req.tool_checks_note || req.context_pruned) return;
         if (prefix_cache_.disabled()) return;
         // Cache only stateless-equivalent prompts. Compression and token rewrites
         // need a separate replay contract.
@@ -6979,8 +7684,9 @@ void HttpServer::remember_agent_turn(
         if (messages.empty()) return;
 
         // A tool-checks note pass renders a conversation the client never sends
-        // back: its calls' text is remembered above, its turn is not checkpointed.
-        if (!replay_cache || req.images || req.tool_checks_note) return;
+        // back (its calls' text is remembered above); a context-pruned request
+        // rewrote prompt_tokens relative to raw req.messages. Skip replay.
+        if (!replay_cache || req.images || req.tool_checks_note || req.context_pruned) return;
         if (prefix_cache_.disabled()) return;
         // Cache only stateless-equivalent prompts. Compression and token rewrites
         // need a separate replay contract.
@@ -7033,6 +7739,10 @@ void HttpServer::remember_agent_turn(
     }
 
     const int canonical_end = (int) canonical_tokens.size();
+    // Never start a replay that cannot fit in max_ctx: checkpoints_.prefill
+    // restores source_slot before failing ContextOverflow, which would wipe
+    // the live KVFlash pager backing the checkpoint just saved for this turn.
+    if (config_.max_ctx > 0 && canonical_end > config_.max_ctx) return;
     // The replay saves at the end of its prefill, which every backend can do
     // whatever its snapshot granularity.
     auto reservation = prefix_cache_.reserve_inline_snap(
@@ -7087,13 +7797,15 @@ void HttpServer::prepare_generation_inputs(
     const int thinking_ceiling = req.per_req_phase1_cap >= 0
         ? req.per_req_phase1_cap
         : config_.think_max_tokens;
+    const int max_output =
+        prepared.max_output > 0 ? prepared.max_output : req.max_output;
     const int reply_budget = luce::common::reply_reserve_within(
         req.per_req_reply_budget >= 0 ? req.per_req_reply_budget
                                       : config_.hard_limit_reply_budget,
-        req.max_output);
+        max_output);
     inputs.generation_cap = budget_active
-        ? (std::min)(thinking_ceiling + reply_budget, req.max_output)
-        : req.max_output;
+        ? (std::min)(thinking_ceiling + reply_budget, max_output)
+        : max_output;
 
     inputs.request.prompt = prepared.tokens;
     inputs.request.images = prepared.images;
@@ -7210,7 +7922,7 @@ void HttpServer::configure_generation_io(
             output.visible_output_seen = true;
             broadcast_token(text);
         }
-        if (!req.stream || text.empty()) return true;
+        if (!req.stream) return true;
 
         for (const auto & chunk : emitter.emit_token(text, delivery == TokenDelivery::kThinkTag)) {
             if (!send_job_bytes(job, chunk.data(), chunk.size())) {
@@ -7222,6 +7934,24 @@ void HttpServer::configure_generation_io(
         // markers never terminate generation.
         return delivery == TokenDelivery::kThinkTag || !emitter.stop_hit();
     };
+}
+
+std::unique_ptr<SseEmitter> HttpServer::make_sse_emitter(
+        const ParsedRequest & req, int prompt_tokens) {
+    auto emitter = std::make_unique<SseEmitter>(
+        req.format, req.response_id, req.model,
+        prompt_tokens, req.tools,
+        chat_codec_ ? nullptr : &tool_memory_,
+        req.stop_sequences,
+        req.started_in_thinking,
+        tool_checks::tool_calls_allowed(req.tool_choice, req.tool_checks_pass));
+    emitter->set_chat_codec(chat_codec_.get());
+    emitter->set_think_tags_are_tokens(think_tags_are_tokens());
+    emitter->set_thinking_opt_in(req.thinking_opt_in);
+    if (req.stream) {
+        emitter->set_openai_stream_usage(openai_stream_include_usage(req.raw_body));
+    }
+    return emitter;
 }
 
 bool HttpServer::deliver_generation_token(
@@ -7236,10 +7966,8 @@ bool HttpServer::deliver_generation_token(
     if (delivery == TokenDelivery::kSkip) return true;
 
     // Non-stream replay counts every non-skipped token, including tokens
-    // whose decoded text is empty. Keep concurrent usage accounting aligned;
-    // streaming still has no frame to send for an empty string.
-    if (text.empty() && req.stream) return true;
-
+    // whose decoded text is empty. Keep streaming token-count accounting
+    // identical even when an empty piece produces no SSE chunks.
     const auto chunks = emitter.emit_token(text, delivery == TokenDelivery::kThinkTag);
     if (req.stream && !chunks.empty()) {
         // Disable silent-prefill heartbeats only once there is a real frame
@@ -7259,16 +7987,11 @@ void HttpServer::send_nonstream_response(
         const GenTimings & gen_timings,
         ClientSendBuffer * send_buffer,
         const luce::common::SpecAcceptanceStats * acceptance) {
-    CompletionTokenCounts counts;
-    counts.total = (int) gen_tokens.size();
     const bool is_eos = !request_ignores_eos(req) && !gen_tokens.empty() &&
         (gen_tokens.back() == tokenizer_.eos_id() ||
          gen_tokens.back() == tokenizer_.eos_chat_id());
-    emitter.emit_finish(counts.total, nullptr, n_gen_cap, is_eos);
-    const int first_content = emitter.first_content_token_index();
-    const int emitted = emitter.emit_token_count();
-    counts.reasoning = first_content < 0 ? emitted : first_content;
-    counts.content = first_content < 0 ? 0 : emitted - first_content;
+    emitter.emit_finish((int) gen_tokens.size(), nullptr, n_gen_cap, is_eos);
+    const CompletionTokenCounts counts = emitter_token_counts(emitter, (int) gen_tokens.size());
 
     GenerateResult result;
     result.tokens = gen_tokens;
@@ -7285,6 +8008,10 @@ void HttpServer::send_nonstream_response(
     // only readable now.
     if (req.dropped_tool_call_out && emitter.dropped_tool_call()) {
         *req.dropped_tool_call_out = true;
+    }
+    if (req.finalized_tool_calls_out && req.finalized_tool_calls_set) {
+        *req.finalized_tool_calls_out = emitter.tool_calls();
+        *req.finalized_tool_calls_set = true;
     }
 
     const std::string body = wire_json(response) + "\n";
@@ -7314,7 +8041,12 @@ void HttpServer::worker_loop() {
 void HttpServer::process_job(ServerJob * job) {
     SocketHandle fd = job->fd;
     const auto & req = job->req;
-    auto started_at = std::chrono::steady_clock::now();
+    const auto started_at = std::chrono::steady_clock::now();
+    // Wait spent in the HTTP queue before the classic serial worker picked up the job.
+    // Guard against default-constructed arrived_at in unit tests that bypass enqueue().
+    const double queue_s = (job->arrived_at != std::chrono::steady_clock::time_point{})
+        ? (std::max)(0.0, luce::common::admit_timing(job->arrived_at, started_at, started_at).queue_s)
+        : 0.0;
 
     // Track live status for /status page. RAII guard ensures idle on all paths.
     std::string prompt_excerpt;
@@ -7366,6 +8098,21 @@ void HttpServer::process_job(ServerJob * job) {
         req.max_output,
         json_array_size(req.tools));
 
+    // For routed requests, run prompt preparation before committing any SSE
+    // response bytes so a post-PFlash context overflow reports unfit and lets
+    // the router try another model with a larger context.
+    PreparedPrompt prepared;
+    bool prepared_early = false;
+    if (job->report_admission) {
+        prepared = prepare_prompt(req);
+        prepared_early = true;
+        if (prepared.error_status == 400) {
+            job->admission = RoutingAdmission::unfit;
+            finish_job();
+            return;
+        }
+    }
+
     // The server owns the downstream SSE transport for local and proxied
     // generation so both paths share heartbeat and disconnect handling.
     if (req.stream) {
@@ -7376,15 +8123,8 @@ void HttpServer::process_job(ServerJob * job) {
     }
 
     // Create SSE emitter for streaming state machine.
-    SseEmitter emitter(req.format, req.response_id, req.model,
-                       (int)req.prompt_tokens.size(), req.tools,
-                       chat_codec_ ? nullptr : &tool_memory_,
-                       req.stop_sequences,
-                       req.started_in_thinking,
-                       tool_checks::tool_calls_allowed(req.tool_choice,
-                                                       req.tool_checks_pass));
-    emitter.set_chat_codec(chat_codec_.get());
-    emitter.set_think_tags_are_tokens(think_tags_are_tokens());
+    auto emitter_ptr = make_sse_emitter(req, usage_prompt_tokens(req));
+    SseEmitter & emitter = *emitter_ptr;
 
     // Emit initial SSE events only for local generation. The upstream owns
     // the proxied event sequence.
@@ -7429,7 +8169,9 @@ void HttpServer::process_job(ServerJob * job) {
         finish_job();
     };
 
-    PreparedPrompt prepared = prepare_prompt(req);
+    if (!prepared_early) {
+        prepared = prepare_prompt(req);
+    }
     if (prepared.error_status != 0) {
         fail_request(prepared.error_status, prepared.error);
         return;
@@ -7612,6 +8354,7 @@ void HttpServer::process_job(ServerJob * job) {
         effective_prompt_tokens,
         agent_turn_cache_hit,
         prepared.pflash_stats,
+        queue_s,
     };
 
     // Record performance for /status page.
@@ -7648,7 +8391,15 @@ void HttpServer::process_job(ServerJob * job) {
          result.tokens.back() == tokenizer_.eos_chat_id());
     if (req.stream && !client_disconnected) {
         auto final_chunks = emitter.emit_finish(
-            completion_tokens, &gen_timings, n_gen_cap, is_eos, result.degenerate_decode_close);
+            completion_tokens, &gen_timings, n_gen_cap, is_eos,
+            result.degenerate_decode_close, result.budget_forced_close);
+        if (req.dropped_tool_call_out && emitter.dropped_tool_call()) {
+            *req.dropped_tool_call_out = true;
+        }
+        if (req.finalized_tool_calls_out && req.finalized_tool_calls_set) {
+            *req.finalized_tool_calls_out = emitter.tool_calls();
+            *req.finalized_tool_calls_set = true;
+        }
         remember_agent_turn(
             req, prepared, cache, result, emitter, completion_tokens,
             visible_output_seen, client_disconnected,
@@ -7666,6 +8417,10 @@ void HttpServer::process_job(ServerJob * job) {
         // only readable now.
         if (req.dropped_tool_call_out && emitter.dropped_tool_call()) {
             *req.dropped_tool_call_out = true;
+        }
+        if (req.finalized_tool_calls_out && req.finalized_tool_calls_set) {
+            *req.finalized_tool_calls_out = emitter.tool_calls();
+            *req.finalized_tool_calls_set = true;
         }
         remember_agent_turn(
             req, prepared, cache, result, emitter, completion_tokens,
@@ -7705,6 +8460,7 @@ void HttpServer::release_serial_slot(ServerJob * job) {
 // ─── Job queue ──────────────────────────────────────────────────────────
 
 void HttpServer::enqueue(ServerJob * job) {
+    job->arrived_at = std::chrono::steady_clock::now();
     std::lock_guard<std::mutex> lk(queue_mu_);
     if (stopping_.load()) {
         // Return routed requests to the listener for a shutdown response.
@@ -7791,6 +8547,111 @@ ServerJob * HttpServer::try_dequeue() {
     return pop_job_locked();
 }
 
+ServerJob * HttpServer::try_dequeue_prefix_aware(
+        const std::function<int(const ServerJob *)> & score_fn,
+        int max_scan, uint32_t max_skips, int min_gain,
+        ServerJob ** prev_out) {
+    if (prev_out) *prev_out = nullptr;
+    std::lock_guard<std::mutex> lk(queue_mu_);
+    if (residency_blocks_admission_locked()) return nullptr;
+    if (!queue_head_ || !queue_head_->next || !score_fn || max_scan <= 1 ||
+        queue_head_->queue_skips >= max_skips || queue_head_->pflash_prepared) {
+        return pop_job_locked();
+    }
+    const int head_score = queue_head_->req.images ? 0 : score_fn(queue_head_);
+    ServerJob * best_prev = nullptr;
+    ServerJob * best = queue_head_;
+    int best_score = head_score;
+    ServerJob * prev = queue_head_;
+    ServerJob * cur = queue_head_->next;
+    int scanned = 1;
+    while (cur && scanned < max_scan) {
+        if (!cur->req.images && !cur->client_disconnected.load(std::memory_order_acquire)) {
+            const int score = score_fn(cur);
+            if (score >= head_score + min_gain && score > best_score) {
+                best_score = score;
+                best_prev = prev;
+                best = cur;
+            }
+        }
+        prev = cur;
+        cur = cur->next;
+        ++scanned;
+    }
+    if (best == queue_head_) return pop_job_locked();
+    for (ServerJob * p = queue_head_; p && p != best; p = p->next) {
+        ++p->queue_skips;
+    }
+    best_prev->next = best->next;
+    if (queue_tail_ == best) queue_tail_ = best_prev;
+    best->next = nullptr;
+    if (prev_out) *prev_out = best_prev;
+    return best;
+}
+
+ServerJob * HttpServer::try_dequeue_shorter_than(
+        size_t max_prompt_tokens, int max_scan, uint64_t wait,
+        ServerJob ** prev_out) {
+    if (prev_out) *prev_out = nullptr;
+    std::lock_guard<std::mutex> lk(queue_mu_);
+    if (residency_blocks_admission_locked() || !queue_head_ || max_scan < 1) {
+        return nullptr;
+    }
+    ServerJob * prev = nullptr;
+    ServerJob * cur = queue_head_;
+    int scanned = 0;
+    while (cur && scanned < max_scan) {
+        if (!cur->req.images && cur->backfill_busy_wait != wait &&
+            cur->req.prompt_tokens.size() <= max_prompt_tokens) {
+            if (prev) {
+                prev->next = cur->next;
+                if (queue_tail_ == cur) queue_tail_ = prev;
+            } else {
+                queue_head_ = cur->next;
+                if (!queue_head_) queue_tail_ = nullptr;
+            }
+            cur->next = nullptr;
+            if (prev_out) *prev_out = prev;
+            return cur;
+        }
+        prev = cur;
+        cur = cur->next;
+        ++scanned;
+    }
+    return nullptr;
+}
+
+void HttpServer::requeue_after(ServerJob * job, ServerJob * after,
+                               bool undo_skips) {
+    if (!job) return;
+    std::lock_guard<std::mutex> lk(queue_mu_);
+    ServerJob * found = nullptr;
+    if (after) {
+        for (ServerJob * p = queue_head_; p; p = p->next) {
+            if (p == after) {
+                found = p;
+                break;
+            }
+        }
+    }
+    if (found) {
+        if (undo_skips) {
+            for (ServerJob * p = queue_head_; p; p = p->next) {
+                if (p->queue_skips > 0) --p->queue_skips;
+                if (p == found) break;
+            }
+        }
+        job->next = found->next;
+        found->next = job;
+        if (queue_tail_ == found) queue_tail_ = job;
+    } else {
+        job->next = queue_head_;
+        queue_head_ = job;
+        if (!queue_tail_) queue_tail_ = job;
+    }
+    queue_cv_.notify_one();
+}
+
 ServerJob * HttpServer::take_queued_job() {
     std::lock_guard<std::mutex> lk(queue_mu_);
     return pop_job_locked();
@@ -7824,38 +8685,42 @@ ServerJob * HttpServer::dequeue_for(
 
 // ─── HTTP I/O ───────────────────────────────────────────────────────────
 
-bool HttpServer::read_http_request(SocketHandle fd, HttpRequest & out) {
+// 0 = request read; otherwise the status to answer with (400 bad request, 408 deadline).
+int HttpServer::read_http_request(SocketHandle fd, HttpRequest & out) {
     sock_set_nonblock(fd);
-    // A client that opens a connection and then sends nothing more for this
-    // long is dropped, so idle connections cannot pile up.
-    constexpr int kIdleReadLimitMs = 60 * 1000;
-    auto receive = [&](char * data, size_t size) -> ssize_t {
-        int idle_ms = 0;
+    using Clock = std::chrono::steady_clock;
+    const auto & lim = config_.http_read;
+    bool timed_out = false;
+    // Waits for bytes until `limit` (absolute) or `idle_ms` without any (< 0: no idle limit).
+    // stopping_ ends the wait at once.
+    auto receive = [&](char * data, size_t size, Clock::time_point limit, int idle_ms) -> ssize_t {
+        const auto idle_end = idle_ms < 0 ? Clock::time_point::max()
+                                          : Clock::now() + std::chrono::milliseconds(idle_ms);
         while (!stopping_.load()) {
+            if (Clock::now() >= std::min(limit, idle_end)) { timed_out = true; return -1; }
             struct pollfd pfd{fd, POLLIN, 0};
             const int ready = poll(&pfd, 1, 100);
             if (ready < 0 && sock_is_eintr(sock_errno())) continue;
             if (ready < 0 || (pfd.revents & (POLLERR | POLLNVAL))) return -1;
-            if (ready == 0) {
-                idle_ms += 100;
-                if (idle_ms >= kIdleReadLimitMs) return -1;
-                continue;
-            }
+            if (ready == 0) continue;
             const ssize_t n = recv(fd, data, size, 0);
             if (n < 0 && (sock_is_eintr(sock_errno()) || sock_is_eagain(sock_errno()))) continue;
             return n;
         }
         return -1;
     };
+    auto fail = [&]() { return timed_out ? 408 : 400; };
     std::string buf;
     buf.reserve(8192);
     char tmp[4096];
 
     // Read until we find the header/body boundary (\r\n\r\n or \n\n).
     ssize_t hend = -1;
+    auto limit = Clock::now() + std::chrono::milliseconds(lim.first_byte_ms);
     while (hend < 0 && buf.size() < 65536) {
-        ssize_t n = receive(tmp, sizeof(tmp));
-        if (n <= 0) return false;
+        ssize_t n = receive(tmp, sizeof(tmp), limit, -1);
+        if (n <= 0) return fail();
+        if (buf.empty()) limit = Clock::now() + std::chrono::milliseconds(lim.header_ms);
         buf.append(tmp, n);
 
         // Look for end of headers.
@@ -7875,18 +8740,18 @@ bool HttpServer::read_http_request(SocketHandle fd, HttpRequest & out) {
             }
         }
     }
-    if (hend < 0) return false;
+    if (hend < 0) return 400;
 
     // Parse request line.
     size_t line_end = buf.find('\n');
-    if (line_end == std::string::npos) return false;
+    if (line_end == std::string::npos) return 400;
     std::string line = buf.substr(0, line_end);
     if (!line.empty() && line.back() == '\r') line.pop_back();
 
     // "METHOD /path HTTP/1.1"
     size_t sp1 = line.find(' ');
     size_t sp2 = line.find(' ', sp1 + 1);
-    if (sp1 == std::string::npos || sp2 == std::string::npos) return false;
+    if (sp1 == std::string::npos || sp2 == std::string::npos) return 400;
     out.method = line.substr(0, sp1);
     out.path = line.substr(sp1 + 1, sp2 - sp1 - 1);
 
@@ -7922,24 +8787,26 @@ bool HttpServer::read_http_request(SocketHandle fd, HttpRequest & out) {
         }
     }
 
-    if (content_length < 0 || content_length > 64 * 1024 * 1024) return false;
+    if (content_length < 0 || content_length > 64 * 1024 * 1024) return 400;
 
     // Read body.
+    const auto body_limit = Clock::now() + std::chrono::milliseconds(lim.body_total_ms);
     while ((ssize_t)buf.size() < hend + content_length) {
-        ssize_t n = receive(tmp, sizeof(tmp));
-        if (n <= 0) return false;
+        ssize_t n = receive(tmp, sizeof(tmp), body_limit, lim.body_idle_ms);
+        if (n <= 0) return fail();
         buf.append(tmp, n);
     }
 
     out.body = buf.substr(hend, content_length);
-    return true;
+    return 0;
 }
 
 bool HttpServer::send_all(SocketHandle fd, const void * data, size_t len) {
     const char * p = (const char *)data;
     size_t sent = 0;
     // Stall deadline resets on each successful write (ds4 pattern).
-    auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(30);
+    const std::chrono::seconds stall(config_.client_stall_s);
+    auto deadline = std::chrono::steady_clock::now() + stall;
     while (sent < len) {
         auto remaining = std::chrono::duration_cast<std::chrono::milliseconds>(
             deadline - std::chrono::steady_clock::now()).count();
@@ -7961,7 +8828,7 @@ bool HttpServer::send_all(SocketHandle fd, const void * data, size_t len) {
             return false;  // EPIPE, ECONNRESET, etc.
         }
         sent += n;
-        deadline = std::chrono::steady_clock::now() + std::chrono::seconds(30);
+        deadline = std::chrono::steady_clock::now() + stall;
     }
     return true;
 }
@@ -8030,7 +8897,7 @@ void HttpServer::maybe_send_job_heartbeat(
 
     // The scheduler also takes write_mu when it switches from prefill
     // heartbeats to buffered token output.  Never hold that shared mutex
-    // across send_all()'s 30-second stall window.
+    // across send_all()'s stall window.
     const auto result = http_detail::try_send_sse_heartbeat(
         job->fd, job->heartbeat_offset);
     if (result == http_detail::HeartbeatSendResult::Disconnected) {
@@ -8051,6 +8918,7 @@ std::string HttpServer::format_http_response(
         case 400: reason = "Bad Request"; break;
         case 404: reason = "Not Found"; break;
         case 405: reason = "Method Not Allowed"; break;
+        case 408: reason = "Request Timeout"; break;
         case 413: reason = "Payload Too Large"; break;
         case 500: reason = "Internal Server Error"; break;
         case 503: reason = "Service Unavailable"; break;
@@ -8110,7 +8978,7 @@ void HttpServer::send_queue_full(SocketHandle fd, const ParsedRequest & req) {
                   "Retry-After: " + std::to_string(kQueueFullRetryAfterSeconds) + "\r\n");
 }
 
-bool HttpServer::send_sse_headers(ServerJob * job) {
+std::string HttpServer::format_sse_headers() const {
     std::string header = "HTTP/1.1 200 OK\r\n";
     if (config_.enable_cors) {
         header += "Access-Control-Allow-Origin: *\r\n";
@@ -8118,6 +8986,11 @@ bool HttpServer::send_sse_headers(ServerJob * job) {
     header += "Content-Type: text/event-stream\r\n"
               "Cache-Control: no-cache\r\n"
               "Connection: keep-alive\r\n\r\n";
+    return header;
+}
+
+bool HttpServer::send_sse_headers(ServerJob * job) {
+    const std::string header = format_sse_headers();
     return send_job_bytes(job, header.data(), header.size());
 }
 

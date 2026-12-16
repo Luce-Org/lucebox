@@ -1,6 +1,11 @@
 // Inkling2Backend — ModelBackend implementation for Inkling 2 / Inkling 2 Mini.
 
 #include "inkling2_backend.h"
+#include "inkling2_2dsd_draft.h"
+#include "inkling2_2dsd_executor.h"
+#include "inkling2_2dsd_graph.h"
+#include "inkling2_top_cands.h"
+#include "inkling2_seq_engine.h"
 
 #include "common/peer_access.h"
 #include "common/sampler.h"
@@ -42,6 +47,46 @@ static void free_snapshot(Inkling2Snapshot & s) {
     s.cur_pos = 0;
     s.dspark_ctx_pos = 0;
     s.used = false;
+}
+
+static bool try_build_exact_cands_2dsd(const int32_t * rc,
+                                       const SamplerCfg & sampler,
+                                       std::vector<std::pair<int32_t, float>> & out_probs,
+                                       double & out_cum) {
+    const int cnt = rc[0];
+    if (cnt <= 0 || cnt > 256) return false;
+    float gmax = 0.0f, Z = 0.0f;
+    std::memcpy(&gmax, &rc[1], sizeof(float));
+    std::memcpy(&Z,    &rc[2], sizeof(float));
+    if (!(Z > 0.0f) || !std::isfinite(Z)) return false;
+    struct Cand { float v; int32_t id; };
+    Cand cands[256];
+    for (int j = 0; j < cnt; ++j) {
+        std::memcpy(&cands[j].v, &rc[4 + 2 * j], sizeof(float));
+        cands[j].id = rc[4 + 2 * j + 1];
+        if (!std::isfinite(cands[j].v)) return false;
+    }
+    std::sort(cands, cands + cnt, [](const Cand & a, const Cand & b) {
+        return a.v > b.v || (a.v == b.v && a.id < b.id);
+    });
+    const int k_lim = (sampler.top_k > 0 && sampler.top_k < cnt) ? sampler.top_k : cnt;
+    const float inv_t = 1.0f / std::max(sampler.temp, 1e-6f);
+    out_probs.clear();
+    out_probs.reserve((size_t) k_lim);
+    out_cum = 0.0;
+    for (int j = 0; j < k_lim; ++j) {
+        const float p = std::exp((cands[j].v - gmax) * inv_t) / Z;
+        out_probs.push_back({ cands[j].id, p });
+        out_cum += p;
+        if (sampler.top_p > 0.0f && sampler.top_p < 1.0f && out_cum >= sampler.top_p) {
+            break;
+        }
+    }
+    const bool exact_ok =
+        (sampler.top_k > 0 && cnt >= sampler.top_k) ||
+        (sampler.top_p > 0.0f && sampler.top_p < 1.0f && out_cum >= sampler.top_p) ||
+        (out_cum >= 0.9995);
+    return exact_ok && !out_probs.empty() && out_cum > 0.0;
 }
 
 } // namespace
@@ -105,23 +150,35 @@ bool Inkling2Backend::load_all() {
         return false;
     }
 
-    // Load bundled DSpark speculator (`mtp.safetensors`) if found/requested.
+    // Load bundled DSpark speculator (`mtp.safetensors`) or 2DSD drafter directory if found/requested.
     const std::string dspark_path = resolve_dspark_path();
     if (!dspark_path.empty()) {
         std::string derr;
-        if (!load_inkling2_dspark_safetensors(dspark_path, backend_, weights_, derr)) {
+        if (is_inkling2_2dsd_drafter_path(dspark_path)) {
+            if (!load_inkling2_2dsd_drafter(dspark_path, backend_, weights_, derr)) {
+                std::fprintf(stderr, "[inkling2] warning: 2DSD drafter load failed (%s); continuing in AR mode\n", derr.c_str());
+            }
+        } else if (!load_inkling2_dspark_safetensors(dspark_path, backend_, weights_, derr)) {
             std::fprintf(stderr, "[inkling2] warning: DSpark load failed (%s); continuing in AR mode\n", derr.c_str());
         }
     }
 
-    // Resolve chunk size and KV cache type.
-    chunk_ = cfg_.chunk > 0 ? cfg_.chunk : 512;
+    // Resolve chunk size (default 1024 for 3-pass loop prefill efficiency; honor explicit --chunk).
+    chunk_ = cfg_.chunk > 0
+           ? cfg_.chunk
+           : (weights_.is_loop && weights_.n_passes == 3 ? 1024 : 512);
     ggml_type kv_type = GGML_TYPE_Q8_0;
     if (cfg_.cache_type_k != GGML_TYPE_COUNT) {
         kv_type = cfg_.cache_type_k;
     } else if (const char * env_kv = std::getenv("LUCE_INKLING2_KV_TYPE")) {
         if (std::strcmp(env_kv, "f16") == 0 || std::strcmp(env_kv, "F16") == 0) kv_type = GGML_TYPE_F16;
     }
+    // Match create_inkling2_cache() so auto-fit prices the exact KV storage type allocated.
+    kv_type = (kv_type == GGML_TYPE_F16 || kv_type == GGML_TYPE_Q8_0) ? kv_type : GGML_TYPE_Q8_0;
+
+    const int n_seq_slots = (cfg_.max_concurrency > 1 && weights_.draft_mode == Inkling2DraftMode::TwoDSD && weights_.twodsd.loaded)
+        ? std::min(cfg_.max_concurrency, 8)
+        : 1;
 
     // Determine max_ctx (reuse frozen first-load layout on reinstate so host-RAM
     // prefix snapshots remain valid; otherwise auto-fit when <= 0 or fit_ctx).
@@ -145,28 +202,66 @@ bool Inkling2Backend::load_all() {
             const bool pflash_on_expert =
                 expert_backend_ && cfg_.pflash_gpu >= 0 &&
                 cfg_.pflash_gpu == cfg_.expert_device->gpu && !pflash_on_target;
-            const size_t n_global = weights_.global_slots.size();
+            const bool is_2dsd = (weights_.draft_mode == Inkling2DraftMode::TwoDSD && weights_.twodsd.loaded);
+            const size_t n_global = is_2dsd
+                ? (weights_.global_slots.size() + 2) // +2 extra coda depth planes for L23
+                : weights_.global_slots.size();
             const size_t kv_row_b = ggml_row_size(kv_type, weights_.head_dim);
-            size_t bytes_per_tok = n_global * 2 * weights_.n_head_kv * kv_row_b
-                                 + (weights_.dspark.loaded ? (size_t) 3 * 2 * weights_.n_head_kv * weights_.head_dim * 2 : 0);
-            if (pflash_on_target || pflash_on_expert) {
-                bytes_per_tok += cfg_.pflash_bytes_per_token;
-            }
-            const size_t reserve = (size_t) 4 << 30;
+            const size_t global_kv_b = n_global * 2 * weights_.n_head_kv * kv_row_b;
+            const size_t draft_kv_b = is_2dsd
+                ? ((size_t) weights_.twodsd.n_layer * 2 * weights_.twodsd.n_head_kv * weights_.twodsd.head_dim * 2)
+                : (weights_.dspark.loaded
+                    ? ((size_t) weights_.dspark.n_layer * 2 * weights_.n_head_kv * weights_.head_dim * 2)
+                    : 0);
+            const size_t global_kv_slots_b = global_kv_b * (size_t) n_seq_slots;
+            const size_t target_only_b = draft_kv_b * (size_t) n_seq_slots + (pflash_on_target ? cfg_.pflash_bytes_per_token : 0);
+            const size_t expert_only_b = pflash_on_expert ? cfg_.pflash_bytes_per_token : 0;
+            const size_t total_b = global_kv_slots_b + target_only_b + expert_only_b;
+
+            const size_t reserve = (size_t) 9 << 29; // 4.5 GiB for graph workspaces, wavefront & SWA
             const size_t t_res = reserve + (pflash_on_target ? cfg_.pflash_bytes : 0);
             const size_t e_res = reserve + (pflash_on_expert ? cfg_.pflash_bytes : 0);
-            const size_t usable = (tfree > t_res ? tfree - t_res : 0)
-                                + (expert_backend_ && efree > e_res ? efree - e_res : 0);
-            if (bytes_per_tok > 0) {
-                const int fit = (int) std::min<size_t>((size_t) max_ctx, usable / bytes_per_tok);
-                max_ctx = std::max(4096, (fit / 256) * 256);
+            const size_t target_usable = (tfree > t_res ? tfree - t_res : 0);
+            const size_t expert_usable = (expert_backend_ && efree > e_res ? efree - e_res : 0);
+            if (total_b > 0) {
+                size_t fit = (size_t) max_ctx;
+                if (is_2dsd || !expert_backend_) {
+                    // 2DSD keeps all 60 planes on target_backend (Split-KV disabled).
+                    const size_t t_b = global_kv_slots_b + target_only_b;
+                    if (t_b > 0) {
+                        fit = std::min<size_t>(fit, target_usable / t_b);
+                    }
+                } else {
+                    // Leave 256-token rounding slack on expert_usable so rounding local_toks down
+                    // to a multiple of 256 in create_inkling2_cache() cannot exceed expert VRAM.
+                    const size_t round_slack = (size_t) 256 * global_kv_b;
+                    const size_t split_expert = expert_usable > round_slack ? (expert_usable - round_slack) : 0;
+                    fit = std::min<size_t>(fit, (target_usable + split_expert) / total_b);
+                    // Target GPU must still hold all target-only KV (e.g. DSpark draft KV) plus a
+                    // local global KV slice [0, local_cap). Reserve at least 25% of target_usable
+                    // (and >= 4096 tokens) for the fast target-local slice so typical prompts stay
+                    // 100% on the target GPU without PCIe hops.
+                    if (target_only_b > 0) {
+                        const size_t min_local_global = std::max(
+                            (size_t) 4096 * global_kv_b,
+                            target_usable / 4);
+                        const size_t target_for_only = target_usable > min_local_global
+                            ? (target_usable - min_local_global)
+                            : 0;
+                        fit = std::min<size_t>(fit, target_for_only / target_only_b);
+                    }
+                }
+                if (expert_only_b > 0) {
+                    fit = std::min<size_t>(fit, expert_usable / expert_only_b);
+                }
+                max_ctx = std::max(4096, (int) ((fit / 256) * 256));
             }
         }
         fitted_max_ctx_ = max_ctx;
     }
 
     if (!create_inkling2_cache(backend_, expert_backend_, weights_, max_ctx, chunk_, kv_type, cache_, err,
-                               fitted_remote_split_pos_, pflash_reserve(backend_, max_ctx))) {
+                               fitted_remote_split_pos_, pflash_reserve(backend_, max_ctx), n_seq_slots)) {
         std::fprintf(stderr, "[inkling2] %s\n", err.c_str());
         return false;
     }
@@ -174,21 +269,42 @@ bool Inkling2Backend::load_all() {
         fitted_remote_split_pos_ = cache_.remote_split_pos;
     }
 
+    if (n_seq_slots > 1) {
+        if (!seq_engine_) {
+            seq_engine_ = std::make_unique<Inkling2SeqEngine>(
+                backend_, weights_, cache_, n_seq_slots, chunk_);
+        } else if (!static_cast<Inkling2SeqEngine *>(seq_engine_.get())->reinstate_device_state(chunk_)) {
+            std::fprintf(stderr, "[inkling2] failed to reinstate Inkling2SeqEngine device state\n");
+            return false;
+        }
+    }
+
     return true;
 }
 
-void Inkling2Backend::release_device_state() {
+void Inkling2Backend::release_device_state(bool keep_plan) {
+    if (seq_engine_) {
+        static_cast<Inkling2SeqEngine *>(seq_engine_.get())->release_device_state();
+    }
+    if (backend_) ggml_backend_synchronize(backend_);
+    if (expert_backend_) ggml_backend_synchronize(expert_backend_);
     last_logits_.clear();
     free_drafter();
     free_inkling2_cache(cache_);
-    free_inkling2_weights(weights_);
-    if (backend_) ggml_backend_cuda_trim_pool(backend_);
-    if (expert_backend_) ggml_backend_cuda_trim_pool(expert_backend_);
+    free_inkling2_weights(weights_, keep_plan);
+    if (backend_) {
+        ggml_backend_cuda_trim_pool(backend_);
+        ggml_backend_synchronize(backend_);
+    }
+    if (expert_backend_) {
+        ggml_backend_cuda_trim_pool(expert_backend_);
+        ggml_backend_synchronize(expert_backend_);
+    }
 }
 
 void Inkling2Backend::release_all() {
     for (auto & s : snapshots_) free_snapshot(s);
-    release_device_state();
+    release_device_state(/*keep_plan=*/false);
 }
 
 bool Inkling2Backend::init() {
@@ -196,11 +312,59 @@ bool Inkling2Backend::init() {
         release_all();
         return false;
     }
+    warm_up();
     return true;
+}
+
+void Inkling2Backend::warm_up() {
+    if (cache_.max_ctx < 256) return;
+    const int n_pre = 65;
+    std::vector<int32_t> tok(n_pre, 0);
+    const bool cap_taps = weights_.dspark.loaded;
+
+    // 1. Warm T>=64 prefill path (MMQ X=64, clip_qr_prefill, sconv_parallel_vec4, prefill_wmma, CUDA pool).
+    inkling2_forward(backend_, weights_, cache_, tok.data(), n_pre, 0,
+                     /*verify=*/false, /*need_logits=*/false, /*capture_taps=*/cap_taps,
+                     /*allow_split=*/false);
+
+    // 2. Warm & capture T=1 decode_ws HIP graph (2 passes so capture + replay are hot;
+    //    inkling2_forward(..., !verify, cap_taps) already commits taps to DSpark KV cache).
+    for (int pass = 0; pass < 2; ++pass) {
+        inkling2_forward(backend_, weights_, cache_, tok.data(), 1, n_pre + pass,
+                         /*verify=*/false, /*need_logits=*/false, /*capture_taps=*/cap_taps,
+                         /*allow_split=*/false);
+    }
+
+    // 3. Warm & capture all persistent DSpark draft slots {1, 3, max_vw-1} and verify widths {2..max_vw}.
+    if (cap_taps) {
+        const int max_vw = std::min(kInkling2MaxVerify, weights_.dspark.block_size);
+        const int v_pos = n_pre + 2;
+        std::vector<int32_t> drafts;
+        const int buckets[3] = {1, 3, std::max(1, max_vw - 1)};
+        for (int b : buckets) {
+            if (b > max_vw - 1) continue;
+            for (int pass = 0; pass < 2; ++pass) {
+                inkling2_dspark_draft(backend_, weights_, cache_, 0, v_pos, b, drafts, b);
+            }
+        }
+        const bool allow_vsplit = !weights_.target_has_all_experts;
+        for (int vw = 2; vw <= max_vw; ++vw) {
+            for (int pass = 0; pass < 2; ++pass) {
+                inkling2_forward(backend_, weights_, cache_, tok.data(), vw, v_pos,
+                                 /*verify=*/true, /*need_logits=*/false, /*capture_taps=*/true,
+                                 /*allow_split=*/allow_vsplit);
+            }
+            inkling2_verify_rollback(backend_, weights_, cache_, v_pos, 1);
+        }
+    }
+
+    reset_inkling2_cache(cache_);
+    last_logits_.clear();
 }
 
 void Inkling2Backend::shutdown() {
     release_all();
+    seq_engine_.reset();
     if (snap_backend_)   { ggml_backend_free(snap_backend_); snap_backend_ = nullptr; }
     if (expert_backend_) { ggml_backend_free(expert_backend_); expert_backend_ = nullptr; }
     if (backend_)        { ggml_backend_free(backend_); backend_ = nullptr; }
@@ -208,6 +372,18 @@ void Inkling2Backend::shutdown() {
 
 void Inkling2Backend::print_ready_banner() const {
     const auto & w = weights_;
+    std::string spec_str = "off";
+    if (w.draft_mode == Inkling2DraftMode::TwoDSD && w.twodsd.loaded) {
+        const auto tdcfg = inkling2_2dsd_default_config(w.n_passes, w.twodsd.block_size);
+        const char * sname = (tdcfg.stage == Inkling2TwoDSDStage::Stage1) ? "stage1"
+                           : (tdcfg.stage == Inkling2TwoDSDStage::Stage2a) ? "stage2a" : "stage2b";
+        char buf[112];
+        std::snprintf(buf, sizeof(buf), "2dsd(%s,k=%d,conf=%.2f,slots=%d)",
+                      sname, tdcfg.k, tdcfg.draft_confidence, cache_.tree.n_seq_slots);
+        spec_str = buf;
+    } else if (w.dspark.loaded) {
+        spec_str = "on(block=8)";
+    }
     std::printf(
         "[inkling2-daemon] ready arch=%s phys=%d eff=%d (core=[%d,%d)x%d) "
         "experts=%d/%d kv=%s ctx=%d chunk=%d dspark=%s dual_gpu=%s\n",
@@ -215,7 +391,7 @@ void Inkling2Backend::print_ready_banner() const {
         w.n_layer_phys, w.n_layer_eff, w.core_start, w.core_end, w.n_passes,
         w.n_expert_used, w.n_expert, ggml_type_name(cache_.kv_type),
         cache_.max_ctx, chunk_,
-        w.dspark.loaded ? "on(block=8)" : "off",
+        spec_str.c_str(),
         (w.expert_backend && w.split_exp > 0) ? "on" : "off");
     std::fflush(stdout);
 }
@@ -226,7 +402,7 @@ bool Inkling2Backend::park(ParkTarget target) {
     if (parked_) return true;
     // Prefix snapshots live in host RAM: they survive a park, as they survive
     // release_gpus, so a PFlash pass does not drop the prefix cache.
-    release_device_state();
+    release_device_state(/*keep_plan=*/true);
     parked_ = true;
     return true;
 }
@@ -261,8 +437,8 @@ ModelBackend::Residency Inkling2Backend::residency() const {
     }
     const size_t target_bytes =
         buf_size(weights_.buf) + buf_size(weights_.derived_buf) +
-        buf_size(weights_.dspark.buf) + buf_size(cache_.buf) +
-        buf_size(cache_.dspark_kv_buf);
+        buf_size(weights_.dspark.buf) + buf_size(weights_.twodsd.buf) +
+        buf_size(cache_.buf) + buf_size(cache_.dspark_kv_buf);
     r.bytes.push_back(target_bytes);
     if (cfg_.expert_device.has_value()) {
         const size_t expert_bytes =
@@ -295,20 +471,23 @@ bool Inkling2Backend::release_gpus(const std::vector<int> & gpus, std::string & 
         if (hit_drafter) free_drafter();
         return true;
     }
-    release_device_state();
+    release_device_state(/*keep_plan=*/true);
     released_ = true;
     return true;
 }
 
 bool Inkling2Backend::reinstate(std::string & error) {
     if (!released_) return true;
+    const auto t0 = std::chrono::steady_clock::now();
     if (!load_all()) {
-        release_device_state();
+        release_device_state(/*keep_plan=*/false);
         released_ = true;
         error = "inkling2: reinstate load failed";
         return false;
     }
     released_ = false;
+    const double secs = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+    std::fprintf(stderr, "[inkling2] reinstated in %.2f s\n", secs);
     return true;
 }
 
@@ -386,8 +565,11 @@ size_t Inkling2Backend::snapshot_bytes_estimate(int tokens) const {
 
 bool Inkling2Backend::snapshot_save(int slot) {
     if (slot < 0 || slot >= kMaxSlots || parked_ || released_ || cache_.cur_pos <= 0) return false;
-    // Skip snapshots when Split-KV remote pool is active (simplifies v1 snapshot path)
-    if (cache_.remote_backend) return false;
+    // Skip snapshots when 2DSD 60-plane tree cache is active or state spilled into remote Split-KV pool
+    if (cache_.tree.active || (cache_.remote_backend && cache_.cur_pos > cache_.global_local_cap)) return false;
+
+    if (backend_) ggml_backend_synchronize(backend_);
+    if (expert_backend_ && expert_backend_ != backend_) ggml_backend_synchronize(expert_backend_);
 
     Inkling2Snapshot & s = snapshots_[slot];
     free_snapshot(s);
@@ -466,13 +648,18 @@ int Inkling2Backend::snapshot_cur_pos(int slot) const {
 GenerateResult Inkling2Backend::restore_and_generate_impl(int slot,
                                                           const GenerateRequest & req,
                                                           const DaemonIO & io) {
-    if (!snapshot_used(slot) || parked_ || released_ || cache_.remote_backend) {
+    if (!snapshot_used(slot) || parked_ || released_) {
         return generate_impl(req, io);
     }
     const Inkling2Snapshot & s = snapshots_[slot];
-    if (s.cur_pos > (int) req.prompt.size()) {
+    if (s.cur_pos > (int) req.prompt.size() ||
+        (s.cur_pos == (int) req.prompt.size() && s.logits.empty()) ||
+        (cache_.remote_backend && s.cur_pos > cache_.global_local_cap)) {
         return generate_impl(req, io);
     }
+
+    if (backend_) ggml_backend_synchronize(backend_);
+    if (expert_backend_ && expert_backend_ != backend_) ggml_backend_synchronize(expert_backend_);
 
     auto copy_kv_to_dev = [](ggml_tensor * src, ggml_tensor * dst, int rows) {
         const size_t row_bytes = (size_t) rows * dst->nb[1];
@@ -538,32 +725,250 @@ GenerateResult Inkling2Backend::run(const GenerateRequest & req, const DaemonIO 
         if (v >= 1 && v <= max_vw) vw = v;
     }
     const bool use_dspark = weights_.dspark.loaded && !req.force_ar_decode && vw != 1 && req.n_gen > 2;
-    const bool is_dual = (weights_.expert_backend && weights_.split_exp > 0);
-    // Shared cost-aware AdaptiveSpecWidth controller over all widths 2..max_vw
-    // (seed-inclusive). Uses a hardware-agnostic linear shape seed scaled to
-    // live measured step times per context range and execution mode (single vs
-    // dual GPU), with reached-depth acceptance tracking across every depth.
+    const bool is_dual = (weights_.expert_backend && weights_.split_exp > 0) &&
+                         (!weights_.target_has_all_experts || kInkling2SplitMinT <= max_vw);
+    const int ctx_range = SpecWidthCostMemory::range((int64_t) req.prompt.size());
+    const bool long_ctx_range = (ctx_range >= 2);
+    // Shared cost-aware AdaptiveSpecWidth controller over widths 2..max_vw
+    // using kPrefixSurvival (so rejections pull unreached deeper prefixes down)
+    // and context-aware cost shapes calibrated to MoE + multiq scaling.
     const bool fixed_vw = (vw >= 2 && vw <= max_vw);
     const bool adaptive_vw = use_dspark && !fixed_vw &&
         (std::getenv("LUCE_INKLING2_ADAPTIVE_VW") == nullptr ||
          std::atoi(std::getenv("LUCE_INKLING2_ADAPTIVE_VW")) != 0);
+    std::vector<float> cost_shape((size_t) max_vw + 1, 0.0f);
     if (adaptive_vw) {
-        if (!spec_width_init_ || spec_width_.max_width() != max_vw) {
-            spec_width_ = AdaptiveSpecWidth(max_vw, /*min_width=*/2, /*enabled=*/true);
-            std::vector<float> shape((size_t) max_vw + 1, 0.0f);
-            for (int w = 2; w <= max_vw; ++w) {
-                shape[(size_t) w] = 1.0f + 0.08f * (float) (w - 1);
+        if (long_ctx_range) {
+            // Long context (>= 8K): T=1 ~ 18ms, T=2..8 scales strongly with MoE active experts + multiq
+            static constexpr float kLongShape[9] = {0.f, 18.0f, 23.0f, 27.0f, 31.5f, 37.5f, 44.5f, 52.5f, 61.5f};
+            for (int w = 1; w <= max_vw; ++w) {
+                cost_shape[(size_t) w] = (w <= 8) ? kLongShape[w] : (kLongShape[8] + 9.0f * (float)(w - 8));
             }
-            spec_width_.set_relative_costs(shape, AdaptiveSpecWidth::CostSeed::kShape);
-            spec_width_.set_acceptance_model(AdaptiveSpecWidth::AcceptanceModel::kReachedDepths);
-            spec_width_init_ = true;
+        } else if (is_dual && !weights_.target_has_all_experts) {
+            // Dual-GPU verify when experts aren't all target-resident: T=5..6 MMVQ, T=7..8 gfx1151 MMQ
+            static constexpr float kDualShortShape[9] = {0.f, 11.5f, 15.0f, 17.0f, 19.0f, 22.0f, 23.5f, 27.0f, 30.5f};
+            for (int w = 1; w <= max_vw; ++w) {
+                cost_shape[(size_t) w] = (w <= 8) ? kDualShortShape[w] : (kDualShortShape[8] + 3.5f * (float)(w - 8));
+            }
         } else {
-            spec_width_.carry_acceptance(32.0f);
+            static constexpr float kShortShape[9] = {0.f, 11.8f, 14.2f, 16.2f, 18.2f, 20.2f, 22.2f, 24.2f, 26.2f};
+            for (int w = 1; w <= max_vw; ++w) {
+                cost_shape[(size_t) w] = (w <= 8) ? kShortShape[w] : (kShortShape[8] + 2.0f * (float)(w - 8));
+            }
         }
-        (is_dual ? spec_costs_dual_ : spec_costs_single_).load(spec_width_, (int64_t) req.prompt.size());
+        const bool same_regime = (spec_last_range_ >= 0) && ((spec_last_range_ >= 2) == long_ctx_range);
+        if (!spec_width_init_ || spec_width_.max_width() != max_vw || spec_dual_mode_ != is_dual || !same_regime) {
+            spec_width_ = AdaptiveSpecWidth(max_vw, /*min_width=*/2, /*enabled=*/true);
+            spec_width_.set_acceptance_model(AdaptiveSpecWidth::AcceptanceModel::kPrefixSurvival);
+            spec_width_init_ = true;
+        }
+        spec_width_.set_relative_costs(cost_shape, AdaptiveSpecWidth::CostSeed::kShape);
+        spec_dual_mode_ = is_dual;
+        spec_last_range_ = ctx_range;
+
+        const int mode_init = is_dual ? 1 : 0;
+        if (spec_range_measured_[mode_init][ctx_range]) {
+            (is_dual ? spec_costs_dual_ : spec_costs_single_).load(spec_width_, (int64_t) req.prompt.size());
+        } else {
+            // Do not borrow short-ctx measurements into long-ctx (or vice versa), avoiding 1.25x outlier clamp
+            spec_width_.set_measured_costs({});
+        }
     }
 
     const bool is_greedy = sample_logits_is_argmax(req.sampler);
+    // ─── 2DSD Path (Greedy & Lossless Stochastic temp > 0 via GPU subop 32) ──
+    const bool use_2dsd = (weights_.draft_mode == Inkling2DraftMode::TwoDSD) &&
+                          weights_.twodsd.loaded && cache_.tree.active &&
+                          !req.force_ar_decode && vw != 1 && req.n_gen > 2 && restored == 0;
+    if (use_2dsd) {
+        const auto t_pre0 = std::chrono::steady_clock::now();
+        int pos_2d = 0;
+        int32_t first_tok = -1;
+        std::vector<float> first_logits;
+        std::vector<float> * first_logits_ptr = is_greedy ? nullptr : &first_logits;
+        const int n_prompt_2d = (int) req.prompt.size();
+        // Tail-only drafter prefix KV window (2048 tokens):
+        // skips drafter K/V projection on early prompt chunks and keeps drafter FlashAttention O(1).
+        constexpr int kDraftWindow2DSD = 2048;
+        cache_.tree.draft_pref_start = (n_prompt_2d > kDraftWindow2DSD)
+            ? (n_prompt_2d - kDraftWindow2DSD)
+            : 0;
+
+        const int wf_chunk_2d = (n_prompt_2d >= 2048 && cache_.swa_cap >= 2048) ? std::max(chunk_, 1024) : chunk_;
+        const bool use_2dsd_wf = weights_.is_loop && weights_.n_passes == 3 &&
+            !cache_.remote_backend && n_prompt_2d > wf_chunk_2d;
+        if (use_2dsd_wf) {
+            if (io.is_cancelled()) {
+                result.fail(GenerateErrorCode::Cancelled, "cancelled during 2dsd prefill");
+                return result;
+            }
+            if (!inkling2_2dsd_prefill_wavefront(backend_, weights_, cache_, req.prompt.data(),
+                                                 n_prompt_2d, 0, wf_chunk_2d, first_tok, first_logits_ptr)) {
+                result.fail(GenerateErrorCode::PrefillFailed, "inkling2 2dsd wavefront prefill failed");
+                return result;
+            }
+            pos_2d = n_prompt_2d;
+            if (io.observer) io.observer("prefill_chunk", { pos_2d, n_prompt_2d });
+        }
+        while (pos_2d < n_prompt_2d) {
+            if (io.is_cancelled()) {
+                result.fail(GenerateErrorCode::Cancelled, "cancelled during 2dsd prefill");
+                return result;
+            }
+            const int end = std::min(n_prompt_2d, pos_2d + chunk_);
+            const int n   = end - pos_2d;
+            const bool is_last = (end == n_prompt_2d);
+            if (!inkling2_2dsd_prefill_chunk(backend_, weights_, cache_, req.prompt.data() + pos_2d, n, pos_2d, is_last,
+                                             first_tok, is_last ? first_logits_ptr : nullptr)) {
+                result.fail(GenerateErrorCode::PrefillFailed, "inkling2 2dsd prefill failed");
+                return result;
+            }
+            pos_2d = end;
+            if (io.observer) io.observer("prefill_chunk", { pos_2d, n_prompt_2d });
+        }
+        const auto t_pre1 = std::chrono::steady_clock::now();
+        result.prefill_s = std::chrono::duration<double>(t_pre1 - t_pre0).count();
+
+        if (req.n_gen <= 0) {
+            result.succeed();
+            return result;
+        }
+
+        // Exact stochastic sampling state (used only when !is_greedy; zero overhead for greedy!)
+        const bool use_fast_gpu_2d = !is_greedy && req.sampler.temp > 0.0f &&
+            req.sampler.rep_pen <= 1.0f && req.sampler.freq_pen == 0.0f &&
+            req.sampler.pres_pen == 0.0f && req.sampler.constraint == nullptr;
+        const float fast_temp_2d = use_fast_gpu_2d ? req.sampler.temp : 0.0f;
+        const int n_vocab_2d = weights_.n_vocab_unpadded;
+        std::mt19937_64 rng_2d(request_rng_seed(req.sampler));
+        std::vector<int32_t> history_2d;
+        std::vector<float> scratch_2d;
+        if (!is_greedy) {
+            history_2d = req.prompt;
+            scratch_2d.resize((size_t) n_vocab_2d);
+            if (!first_logits.empty()) {
+                std::memcpy(scratch_2d.data(), first_logits.data(), (size_t) n_vocab_2d * sizeof(float));
+                first_tok = sample_logits(scratch_2d.data(), n_vocab_2d, req.sampler, history_2d, rng_2d);
+            }
+        }
+        ThinkingBudget budget(req.budget_hook, req.n_gen);
+        bool cancelled = false;
+        auto commit_2d = [&](int32_t & tok) -> bool {
+            tok = budget.apply(tok).token;
+            result.budget_forced_close = budget.forced_close();
+            result.tokens.push_back(tok);
+            if (!is_greedy) history_2d.push_back(tok);
+            io.emit(tok);
+            if (io.is_cancelled()) {
+                cancelled = true;
+                return false;
+            }
+            return tok != weights_.eos_id && tok != weights_.eos_chat_id && (int) result.tokens.size() < req.n_gen;
+        };
+
+        Inkling2TwoDSDAdvanceSampleOut last_sample;
+        last_sample.fast_temp = fast_temp_2d;
+
+        class GpuTwoDSDRunner final : public Inkling2TwoDSDRunner {
+        public:
+            GpuTwoDSDRunner(ggml_backend_t b, const Inkling2Weights & w, Inkling2Cache & c, bool split,
+                            Inkling2TwoDSDAdvanceSampleOut * sample_out)
+                : b_(b), w_(w), c_(c), split_(split), sample_out_(sample_out) {}
+            int prefix_length() const override { return c_.tree.prefix_len; }
+            int max_nodes() const override { return c_.tree.max_nodes; }
+            int max_ctx() const override { return c_.max_ctx; }
+            bool advance_nodes(const std::vector<Inkling2TwoDSDNodeDesc> & nodes,
+                               uint32_t readout_mask,
+                               std::vector<int> & out_rows,
+                               std::vector<int32_t> & out_argmax) override {
+                return inkling2_2dsd_advance_nodes(b_, w_, c_, nodes, readout_mask, split_,
+                                                   out_rows, out_argmax, sample_out_);
+            }
+            bool commit_nodes(const int * slots, int n) override {
+                return inkling2_2dsd_commit_nodes(b_, w_, c_, slots, n);
+            }
+            bool draft_batch(const std::vector<Inkling2TwoDSDDraftReq> & reqs,
+                             std::vector<Inkling2TwoDSDDraftOut> & out) override {
+                return inkling2_2dsd_draft_batch(b_, w_, c_, reqs, out);
+            }
+        private:
+            ggml_backend_t b_;
+            const Inkling2Weights & w_;
+            Inkling2Cache & c_;
+            bool split_;
+            Inkling2TwoDSDAdvanceSampleOut * sample_out_;
+        };
+
+        Inkling2TwoDSDSamplerHooks sample_hooks;
+        if (!is_greedy) {
+            sample_hooks.capture = [&](int row_idx, Inkling2TwoDSDDepthRSample & out) {
+                out.top_cands.clear();
+                out.logits.clear();
+                if (use_fast_gpu_2d && (size_t) (row_idx + 1) * 516 <= last_sample.top_cands.size()) {
+                    const int32_t * rc = last_sample.top_cands.data() + (size_t) row_idx * 516;
+                    std::vector<std::pair<int32_t, float>> tmp_probs;
+                    double tmp_cum = 0.0;
+                    if (try_build_exact_cands_2dsd(rc, req.sampler, tmp_probs, tmp_cum)) {
+                        out.top_cands.assign(rc, rc + 516);
+                        return;
+                    }
+                }
+                // Rare flat high-temperature row or active penalties/grammar: fetch only this 1 row
+                if (last_sample.logits_dev) {
+                    out.logits.resize((size_t) n_vocab_2d);
+                    ggml_backend_tensor_get(last_sample.logits_dev, out.logits.data(),
+                        (size_t) row_idx * n_vocab_2d * sizeof(float), (size_t) n_vocab_2d * sizeof(float));
+                }
+            };
+            sample_hooks.sample = [&](const Inkling2TwoDSDDepthRSample & payload, int32_t greedy_tok) -> int32_t {
+                if (payload.top_cands.size() >= 516) {
+                    std::vector<std::pair<int32_t, float>> probs;
+                    double cum = 0.0;
+                    if (try_build_exact_cands_2dsd(payload.top_cands.data(), req.sampler, probs, cum)) {
+                        std::uniform_real_distribution<double> u01(0.0, cum);
+                        const double r = u01(rng_2d);
+                        double acc = 0.0;
+                        for (size_t j = 0; j < probs.size(); ++j) {
+                            acc += probs[j].second;
+                            if (r <= acc || j + 1 == probs.size()) return probs[j].first;
+                        }
+                    }
+                }
+                if (!payload.logits.empty()) {
+                    std::memcpy(scratch_2d.data(), payload.logits.data(), (size_t) n_vocab_2d * sizeof(float));
+                    return sample_logits(scratch_2d.data(), n_vocab_2d, req.sampler, history_2d, rng_2d);
+                }
+                return greedy_tok;
+            };
+        }
+
+        const auto td_cfg = inkling2_2dsd_default_config(weights_.n_passes, weights_.twodsd.block_size);
+        const bool is_dual_2dsd = (weights_.expert_backend && weights_.split_exp > 0);
+        GpuTwoDSDRunner runner(backend_, weights_, cache_, is_dual_2dsd, is_greedy ? nullptr : &last_sample);
+        Inkling2TwoDSDStats td_stats;
+        std::string td_err;
+
+        const auto t_dec0 = std::chrono::steady_clock::now();
+        const bool ok_2d = inkling2_2dsd_run(runner, td_cfg, first_tok, req.n_gen, commit_2d,
+                                             is_greedy ? nullptr : &sample_hooks, td_stats, td_err);
+        const auto t_dec1 = std::chrono::steady_clock::now();
+
+        if (backend_) ggml_backend_synchronize(backend_);
+        if (expert_backend_ && expert_backend_ != backend_) ggml_backend_synchronize(expert_backend_);
+        if (!ok_2d) {
+            result.fail(GenerateErrorCode::DecodeFailed, td_err);
+            return result;
+        }
+        if (cancelled) {
+            result.fail(GenerateErrorCode::Cancelled, "cancelled during 2dsd decode");
+            return result;
+        }
+        result.spec_decode_ran = (td_stats.target_calls > 0);
+        result.decode_s = std::chrono::duration<double>(t_dec1 - t_dec0).count();
+        result.accept_rate = td_stats.draft_slots > 0 ? (double) td_stats.commit_draft / (double) td_stats.draft_slots : 0.0;
+        result.succeed();
+        return result;
+    }
     // Exact GPU top-candidate fast path for standard stochastic sampling (temp > 0, no penalties/grammar):
     // Extracts <=256 candidates + exact full-vocab Z on GPU in ~20 us (cuts non-greedy CPU stall from 17 ms -> 0.02 ms!).
     const bool use_fast_gpu_sample = !is_greedy && req.sampler.temp > 0.0f &&
@@ -578,28 +983,27 @@ GenerateResult Inkling2Backend::run(const GenerateRequest & req, const DaemonIO 
 
     // ─── Prefill (3-Pass Wavefront Loop-Fused when >= 2 chunks, else chunked) ──
     const auto t_pre0 = std::chrono::steady_clock::now();
-    const int rem_pre = (int) req.prompt.size() - pos;
-    // Dynamically use chunk=1024 for >=2048-tok Wavefront Prefill (~3,600 tok/s on R9700!),
-    // or chunk=512 for 1024..2047-tok Wavefront Prefill (~3,000 tok/s).
-    int wf_chunk = (rem_pre >= 2048 && cache_.swa_cap >= 2048) ? std::max(chunk_, 1024) : chunk_;
-    if (const char * ec = std::getenv("LUCE_INKLING2_WF_CHUNK")) {
-        const int v = std::atoi(ec);
-        if (v >= 128 && v <= cache_.swa_cap - weights_.swa_window) wf_chunk = v;
-    }
+    // Target-local prefix [pos, wf_end) can always run 3-Pass Wavefront Prefill on target_backend;
+    // any tail beyond global_local_cap continues seamlessly through Split-KV inkling2_forward below.
+    const int wf_end = cache_.remote_backend
+        ? std::min((int) req.prompt.size(), cache_.global_local_cap)
+        : (int) req.prompt.size();
+    const int wf_rem = std::max(0, wf_end - pos);
+    // Wavefront Prefill uses the resolved chunk_ (default 1024 for 3-pass loop, or explicit --chunk).
+    const int swa_slack = cache_.swa_cap - weights_.swa_window;
+    const int wf_chunk = std::min(chunk_, swa_slack);
     const bool use_wavefront = weights_.is_loop && weights_.n_passes == 3 &&
-        !cache_.remote_backend && req.snap_slot < 0 &&
-        (rem_pre >= wf_chunk * 2) &&
-        (std::getenv("LUCE_INKLING2_WAVEFRONT_PREFILL") == nullptr ||
-         std::atoi(std::getenv("LUCE_INKLING2_WAVEFRONT_PREFILL")) != 0);
+        req.snap_slot < 0 && wf_chunk >= 32 && (wf_rem >= wf_chunk * 2);
     if (use_wavefront) {
+        const bool wf_covers_all = (wf_end == (int) req.prompt.size());
         Inkling2ForwardOut r = inkling2_prefill_wavefront(
-            backend_, weights_, cache_, req.prompt.data() + pos, rem_pre, pos, wf_chunk,
-            /*need_logits=*/!is_greedy, /*capture_taps=*/weights_.dspark.loaded);
+            backend_, weights_, cache_, req.prompt.data() + pos, wf_rem, pos, wf_chunk,
+            /*need_logits=*/wf_covers_all && !is_greedy, /*capture_taps=*/weights_.dspark.loaded);
         if (!r.ok) {
             result.fail(GenerateErrorCode::PrefillFailed, "inkling2 wavefront prefill failed");
             return result;
         }
-        pos += rem_pre;
+        pos += wf_rem;
         if (!r.greedy.empty()) greedy_tok = r.greedy.back();
         if (!r.logits.empty()) {
             logits.assign(r.logits.end() - n_vocab, r.logits.end());
@@ -655,49 +1059,19 @@ GenerateResult Inkling2Backend::run(const GenerateRequest & req, const DaemonIO 
     };
     // Exact fast sampler over GPU-extracted top-256 candidates + exact full-vocab Z (auto-fallback to full row if needed!)
     std::vector<float> fallback_row;
+    std::vector<std::pair<double, int32_t>> fast_cands;
     auto sample_row_fast = [&](const Inkling2ForwardOut & fr, int row_idx) -> int32_t {
         if (!fr.top_cands.empty()) {
-            const int32_t * rc = fr.top_cands.data() + (size_t) row_idx * 516;
-            const int cnt = rc[0];
-            float gmax = 0.0f, Z = 0.0f;
-            std::memcpy(&gmax, &rc[1], sizeof(float));
-            std::memcpy(&Z,    &rc[2], sizeof(float));
-            if (cnt > 0 && cnt <= 256 && Z > 0.0f && std::isfinite(Z)) {
-                struct Cand { float v; int32_t id; };
-                Cand cands[256];
-                for (int j = 0; j < cnt; ++j) {
-                    std::memcpy(&cands[j].v, &rc[4 + 2 * j], sizeof(float));
-                    cands[j].id = rc[4 + 2 * j + 1];
-                }
-                std::sort(cands, cands + cnt, [](const Cand & a, const Cand & b) {
-                    return a.v > b.v || (a.v == b.v && a.id < b.id);
-                });
-                const int k_lim = (req.sampler.top_k > 0 && req.sampler.top_k < cnt) ? req.sampler.top_k : cnt;
-                const float inv_t = 1.0f / std::max(req.sampler.temp, 1e-6f);
-                float probs[256];
+            const int32_t * rc = fr.top_cands.data() + (size_t) row_idx * kInkling2TopCandsRow;
+            if (inkling2_top_cands_weights(rc, n_vocab, req.sampler, fast_cands)) {
                 double cum = 0.0;
-                int keep = 0;
-                for (int j = 0; j < k_lim; ++j) {
-                    const float p = std::exp((cands[j].v - gmax) * inv_t) / Z;
-                    probs[j] = p;
-                    cum += p;
-                    keep = j + 1;
-                    if (req.sampler.top_p > 0.0f && req.sampler.top_p < 1.0f && cum >= req.sampler.top_p) {
-                        break;
-                    }
-                }
-                const bool exact_ok =
-                    (req.sampler.top_k > 0 && cnt >= req.sampler.top_k) ||
-                    (req.sampler.top_p > 0.0f && req.sampler.top_p < 1.0f && cum >= req.sampler.top_p) ||
-                    (cum >= 0.9995);
-                if (exact_ok && keep > 0 && cum > 0.0) {
-                    std::uniform_real_distribution<double> u01(0.0, cum);
-                    double r = u01(rng);
-                    double acc = 0.0;
-                    for (int j = 0; j < keep; ++j) {
-                        acc += probs[j];
-                        if (r <= acc || j == keep - 1) return cands[j].id;
-                    }
+                for (const auto & c : fast_cands) cum += c.first;
+                std::uniform_real_distribution<double> u01(0.0, cum);
+                double r = u01(rng);
+                double acc = 0.0;
+                for (size_t j = 0; j < fast_cands.size(); ++j) {
+                    acc += fast_cands[j].first;
+                    if (r <= acc || j + 1 == fast_cands.size()) return fast_cands[j].second;
                 }
             }
             // Rare fallback (flat high-temperature distribution): fetch only this single row
@@ -746,15 +1120,58 @@ GenerateResult Inkling2Backend::run(const GenerateRequest & req, const DaemonIO 
     int dual_slow_streak = 0;
     double dual_fast_ms = 0.0;
 
+    // Prefix-survival EMA for AR (vw=1) utility floor check (step costs come from spec_width_.measured_costs())
+    std::vector<double> surv_ema((size_t) max_vw, (double) AdaptiveSpecWidth::kSurvivalPrior);
+    int ar_cooldown = 0;
+    int ar_probe_guard = 0;
+
     // ─── Decode Loop: DSpark Block-8 Speculative or Fast AR ─────────────
     while (more) {
         const int rem_gen = req.n_gen - (int) result.tokens.size();
         const int rem_ctx = cache_.max_ctx - pos - 1;
         const int step_max_vw = std::min({max_vw, rem_gen, rem_ctx + 1});
-        const int cur_vw = !use_dspark ? 1
+        const int cur_range = SpecWidthCostMemory::range((int64_t) pos);
+        const int mode_idx = allow_dual_split ? 1 : 0;
+        const double ar_est_ms = ar_measured_[mode_idx][cur_range]
+            ? ar_step_ms_[mode_idx][cur_range]
+            : (cur_range >= 2 ? 18.0 : 11.8);
+
+        int cur_vw = !use_dspark ? 1
             : fixed_vw ? std::min(vw, step_max_vw)
             : adaptive_vw ? spec_width_.next_width_cost_aware({}, step_max_vw)
             : step_max_vw;
+        if (adaptive_vw && cur_vw >= 2) {
+            if (ar_cooldown > 0) {
+                --ar_cooldown;
+                cur_vw = 1;
+                if (ar_cooldown == 0) {
+                    ar_probe_guard = (cur_range >= 2) ? 2 : 4;
+                }
+            } else if (ar_probe_guard > 0) {
+                --ar_probe_guard;
+            } else if (spec_steps >= 8) {
+                const auto & mc = spec_width_.measured_costs();
+                double best_spec_tps = 0.0;
+                double e_commit = 1.0;
+                double s_prev = 1.0;
+                for (int w = 2; w <= step_max_vw; ++w) {
+                    const double s = std::min(s_prev, surv_ema[(size_t) (w - 1)]);
+                    s_prev = s;
+                    e_commit += s;
+                    const float m = ((size_t) w < mc.size()) ? mc[(size_t) w] : std::numeric_limits<float>::quiet_NaN();
+                    const double c_ms = (std::isfinite(m) && m > 0.0f) ? (double) m : (double) cost_shape[(size_t) w];
+                    if (c_ms > 0.0) {
+                        best_spec_tps = std::max(best_spec_tps, e_commit / c_ms);
+                    }
+                }
+                const double ar_tps = 1.0 / ar_est_ms;
+                const double fallback_ratio = (cur_range >= 2) ? 0.98 : 0.90;
+                if (best_spec_tps > 0.0 && best_spec_tps < ar_tps * fallback_ratio) {
+                    cur_vw = 1;
+                    ar_cooldown = (cur_range >= 2) ? 15 : 8;
+                }
+            }
+        }
         const int k_draft = (use_dspark && cur_vw >= 2) ? (cur_vw - 1) : 0;
 
         if (k_draft >= 1) {
@@ -762,9 +1179,10 @@ GenerateResult Inkling2Backend::run(const GenerateRequest & req, const DaemonIO 
             const auto tstep0 = std::chrono::steady_clock::now();
             const auto td0 = tstep0;
             std::vector<int32_t> drafts;
+            // 3 persistent draft graph slots {1, 3, 7}: fast vw=2..4 with zero rebuild churn!
+            const int draft_bucket = adaptive_vw ? ((k_draft <= 1) ? 1 : ((k_draft <= 3) ? 3 : (max_vw - 1))) : 0;
             const bool draft_ok = inkling2_dspark_draft(
-                backend_, weights_, cache_, next_tok, pos, k_draft, drafts,
-                adaptive_vw ? (max_vw - 1) : 0);
+                backend_, weights_, cache_, next_tok, pos, k_draft, drafts, draft_bucket);
             const auto td1 = std::chrono::steady_clock::now();
             draft_s_total += std::chrono::duration<double>(td1 - td0).count();
 
@@ -838,6 +1256,14 @@ GenerateResult Inkling2Backend::run(const GenerateRequest & req, const DaemonIO 
                     std::chrono::steady_clock::now() - tstep0).count();
                 if (adaptive_vw) {
                     spec_width_.observe(retained, 1 + n_d, (float) step_ms);
+                    for (int d = 1; d < max_vw; ++d) {
+                        if (d <= n_d) {
+                            const double sample = (n_accepted >= d) ? 1.0 : 0.0;
+                            surv_ema[(size_t) d] = 0.80 * surv_ema[(size_t) d] + 0.20 * sample;
+                        } else if (n_accepted < n_d) {
+                            surv_ema[(size_t) d] = 0.80 * surv_ema[(size_t) d];
+                        }
+                    }
                 }
                 if (allow_dual_split && weights_.target_has_all_experts && spec_steps >= 2 && step_ms < 120.0) {
                     if (dual_fast_ms <= 0.0 || step_ms < dual_fast_ms) {
@@ -848,7 +1274,10 @@ GenerateResult Inkling2Backend::run(const GenerateRequest & req, const DaemonIO 
                         if (++dual_slow_streak >= 2) {
                             if (adaptive_vw) {
                                 spec_costs_dual_.store(spec_width_, (int64_t) pos);
-                                spec_costs_single_.load(spec_width_, (int64_t) pos);
+                                spec_range_measured_[1][ctx_range] = true;
+                                if (spec_range_measured_[0][ctx_range]) {
+                                    spec_costs_single_.load(spec_width_, (int64_t) pos);
+                                }
                             }
                             allow_dual_split = false;
                         }
@@ -869,6 +1298,7 @@ GenerateResult Inkling2Backend::run(const GenerateRequest & req, const DaemonIO 
         }
 
         // Autoregressive fallback / T=1 decode (zero PCIe hops on R9700!)
+        const auto tar0 = std::chrono::steady_clock::now();
         Inkling2ForwardOut r = inkling2_forward(
             backend_, weights_, cache_, &next_tok, 1, pos,
             /*verify=*/false, /*need_logits=*/!is_greedy, /*capture_taps=*/weights_.dspark.loaded,
@@ -876,6 +1306,15 @@ GenerateResult Inkling2Backend::run(const GenerateRequest & req, const DaemonIO 
         if (!r.ok) {
             result.fail(GenerateErrorCode::DecodeFailed, "inkling2 AR decode failed");
             return result;
+        }
+        const double ar_ms = std::chrono::duration<double, std::milli>(
+            std::chrono::steady_clock::now() - tar0).count();
+        if (ar_ms > 0.0 && ar_ms < 100.0) {
+            const int cr = SpecWidthCostMemory::range((int64_t) pos);
+            ar_step_ms_[mode_idx][cr] = ar_measured_[mode_idx][cr]
+                ? (0.80 * ar_step_ms_[mode_idx][cr] + 0.20 * ar_ms)
+                : ar_ms;
+            ar_measured_[mode_idx][cr] = true;
         }
         pos += 1;
         next_tok = is_greedy ? r.greedy[0] : sample_row_fast(r, 0);
@@ -885,7 +1324,13 @@ GenerateResult Inkling2Backend::run(const GenerateRequest & req, const DaemonIO 
     if (adaptive_vw && spec_steps > 0) {
         (allow_dual_split ? spec_costs_dual_ : spec_costs_single_).store(
             spec_width_, (int64_t) req.prompt.size());
+        spec_range_measured_[allow_dual_split ? 1 : 0][ctx_range] = true;
     }
+
+    // Drain async backend streams (e.g. trailing rollback / dspark commit ops) before
+    // returning to callers that may run cudaStreamPerThread snapshot/reset transfers.
+    if (backend_) ggml_backend_synchronize(backend_);
+    if (expert_backend_ && expert_backend_ != backend_) ggml_backend_synchronize(expert_backend_);
 
     if (cancelled) {
         result.fail(GenerateErrorCode::Cancelled, "cancelled during decode");

@@ -37,7 +37,7 @@
 #include "common/paged_attention_config.h"
 #include "common/prefill_attention_mode.h"
 #include "deepseek4_image_spans.h"
-#include "common/concurrency/paged_kv_pool.h"
+#include "common/batching/paged_kv_pool.h"
 #include "deepseek4_paged_cache.h"
 #include "deepseek4_engram.h"
 
@@ -380,7 +380,8 @@ struct DeepSeek4Weights {
 
     // Runtime serving policy. These values are set by the backend after the
     // GGUF is loaded; they are not model metadata.
-    int  routed_expert_top_k = 0;  // 0 = model default (n_expert_used)
+    int  routed_expert_top_k  = 0;  // 0 = model default (n_expert_used)
+    int  verify_expert_budget = 0;  // 0 = off; cross-batch MoE-Spec cap on verify batches
     // Routing adjustments loaded with the model (--ds4-router-bias,
     // --ds4-protected-experts), [n_layer * n_expert] each, empty when unused.
     // The delta is already added to every ffn_exp_probs_b; host routing
@@ -618,7 +619,8 @@ struct DeepSeek4BackendConfig {
     int          chunk        = 512;   // prefill chunk size
     PrefillAttentionMode prefill_mode = PrefillAttentionMode::Exact;
     int          max_ctx      = 0;     // 0 = auto from SWA + compression capacity
-    int          expert_top_k = 0;     // 0 = use all model-routed experts
+    int          expert_top_k         = 0;  // 0 = use all model-routed experts
+    int          verify_expert_budget = 0;  // 0 = off; MoE-Spec verify expert cap
     bool         fused_decode = false; // single-graph GPU decode
     bool         fused_verify_f16_kv = false; // F16 KV in batched verifier attention
     bool         paged_attention = false;
@@ -767,10 +769,11 @@ bool import_deepseek4_paged_slot(const DeepSeek4Cache & src, int n_tokens,
                                  std::string & error);
 void reset_deepseek4_paged_slot(DeepSeek4PagedCache & c, uint32_t slot);
 void free_deepseek4_paged_cache(DeepSeek4PagedCache & c);
-// Exact gathered-reference decode for up to six independent lanes. Inputs are
-// lane-major; negative slots are inactive padding lanes. `logit_lanes` marks
-// the lanes that need full host logits. `out_logits` is empty when none do;
-// otherwise it is [n_vocab, lanes], with unrequested rows zeroed.
+// Exact gathered-reference decode for up to DEEPSEEK4_MAX_PAGED_SEQUENCES
+// independent lanes. Inputs are lane-major; negative slots are inactive padding
+// lanes. `logit_lanes` marks the lanes that need full host logits. `out_logits`
+// is empty when none do; otherwise it is [n_vocab, lanes], with unrequested
+// rows zeroed.
 bool deepseek4_paged_gathered_step(
     ggml_backend_t backend, int device, const DeepSeek4Weights & w,
     DeepSeek4PagedCache & cache, const float * embeddings,
@@ -1022,23 +1025,6 @@ bool deepseek4_validate_image_batch(
     int count, int position, vision::ImageSpanView spans,
     bool & has_images, std::string & error);
 
-bool build_deepseek4_moe_hybrid_storage_from_file(
-    const std::string &         path,
-    ggml_backend_t              backend,
-    const DeepSeek4Weights &    w,
-    const MoeHybridPlacement &  placement,
-    const MoeHybridConfig *     cfg_override,
-    MoeHybridStorage &          out,
-    std::string *               err = nullptr);
-
-bool build_deepseek4_moe_hybrid_storage_from_file(
-    const std::string &         path,
-    ggml_backend_t              backend,
-    const DeepSeek4Weights &    w,
-    const MoeHybridPlacement &  placement,
-    MoeHybridStorage &          out,
-    std::string *               err = nullptr);
-
 bool build_deepseek4_moe_hybrid_storage_from_file_with_mmap(
     const std::string &         path,
     ggml_backend_t              backend,
@@ -1048,6 +1034,16 @@ bool build_deepseek4_moe_hybrid_storage_from_file_with_mmap(
     MoeHybridStorage &          out,
     std::string *               err = nullptr,
     ggml_backend_t              cold_gpu_backend = nullptr);
+
+// Brings back the hot expert stacks MoeHybridStorage::release_hot_experts()
+// freed, on `backend`, from the storage's retained mapping of `path`; the
+// shapes come from the (reloaded) weights.
+bool rematerialize_deepseek4_moe_hybrid_hot_experts(
+    const std::string &         path,
+    ggml_backend_t              backend,
+    const DeepSeek4Weights &    w,
+    MoeHybridStorage &          storage,
+    std::string *               err = nullptr);
 
 // Attach each compact GPU owner tensor to the learned decode-table rows for
 // the global experts stored in that tensor.

@@ -43,10 +43,10 @@ After setup, run these commands from the repository root:
 ```bash
 git submodule update --init --recursive
 
-# Python deps (workspace at the repo root; one .venv shared by dflash, pflash,
+# Python deps (workspace at the repo root; one .venv shared by luce
 # and optionally megakernel). `uv` is the canonical installer; the legacy
 # per-subproject `python -m venv .venv && pip install …` flow still works.
-uv sync                       # dflash + pflash deps
+uv sync                       # luce workspace deps
 uv sync --extra megakernel    # also compile the megakernel CUDA extension
 bash scripts/check_uv_workspace.sh  # lockfile + frozen-sync import smoke
 

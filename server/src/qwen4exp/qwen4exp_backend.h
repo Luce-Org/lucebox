@@ -14,7 +14,7 @@
 #include "qwen4exp_cache.h"
 #include "qwen4exp_mtp.h"
 #include "qwen4exp_recall.h"
-#include "qwen4exp_seq_engine.h"
+#include "qwen4exp_batch_engine.h"
 
 #include "ggml.h"
 #include "ggml-backend.h"
@@ -31,6 +31,7 @@ struct Qwen4ExpChunkPlan;
 struct Qwen4ExpBackendConfig {
     std::string     model_path;
     std::optional<std::string> draft_path; // MTP sidecar; absent = auto-discover
+    std::optional<std::string> ple_path;   // standalone PLE (engram) table GGUF; absent = from model shards
     int             verify_width = 0;     // 0 = adaptive, 1 = off, 2..8 = fixed
     DevicePlacement device;
     // Split mode: routed experts on this device; dense work, KV and the hot
@@ -39,6 +40,8 @@ struct Qwen4ExpBackendConfig {
     std::string     expert_placement_path;  // routing-stats CSV: its most-routed experts run on `device`
     int             chunk     = 0;  // auto: measured allocation budget
     int             max_concurrency = 1;
+    ggml_type       cache_type_k = GGML_TYPE_COUNT; // GGML_TYPE_COUNT = default (F16)
+    ggml_type       cache_type_v = GGML_TYPE_COUNT;
     // PFlash: the drafter scores beside the model on GPU pflash_gpu (-1: no
     // drafter), which keeps pflash_bytes plus pflash_bytes_per_token per
     // context position free on that device.
@@ -60,6 +63,7 @@ public:
     // ModelBackend interface
     void print_ready_banner() const override;
     int prefill_chunk_size() const override { return chunk_; }
+    std::string effective_ple_path() const override { return weights_.ple_source_path; }
     int context_limit() const override { return cache_.max_ctx; }
 
     bool park(ParkTarget target) override;
@@ -112,7 +116,7 @@ public:
     bool pflash_gives_candidate_scores() const override { return true; }
 
     void shutdown() override;
-    SeqEngine * seq_engine() override { return seq_engine_.get(); }
+    BatchEngine * batch_engine() override { return batch_engine_.get(); }
 
 private:
     friend struct Qwen4ExpPrefixTest;
@@ -129,16 +133,20 @@ private:
     void settle_indexer_recall();
     // LUCE_Q4_INDEXER_RECALL after the prompt (see qwen4exp_recall.h): score the chunks with the QSA indexer and log
     // (mode 1) or also reselect the pool by those scores (mode 2, which keeps the hook in `keep` for the request).
-    void run_indexer_recall(std::optional<ScopedScoreHook> & keep);
+    void run_indexer_recall(std::optional<ScopedScoreHook> & keep, int replay_from_pos = -1,
+                            std::vector<float> * out_scores = nullptr);
     int kvflash_pool_for(int ctx) const;
     int plan_chunk(Qwen4ExpChunkPlan * plan = nullptr);
+    bool try_cached_plan(bool has_hot, int & out_chunk, size_t & out_snapshot_budget,
+                         size_t * out_required = nullptr) const;
     int remote_layers_for(const Qwen4ExpChunkPlan & plan, size_t missing) const;
-    bool start_seq_engine(); // no-op at --max-concurrency 1
+    bool start_batch_engine(); // no-op at --max-concurrency 1
     bool create_seq_caches();
     // Residency: what the model holds on its GPUs. `experts` is the split mode's release of the target device only,
     // which keeps the routed expert stacks on the expert device.
     enum class Held { all, experts, none };   // in decreasing order of what is held
     Held held_ = Held::all;
+    Qwen4ExpExpertLayout expert_layout_ = Qwen4ExpExpertLayout::Auto;
     void release_device_state(bool keep_experts);
     // A release of the target device keeps each cache's expert-device K/V buffer (0: the main cache, then the
     // concurrency slots); the reinstate places the rows back in them.
@@ -167,8 +175,10 @@ private:
     size_t snapshot_count() const { return cfg_.max_concurrency > 1 ? 2 * (size_t) cfg_.max_concurrency + 1 : 3; }
     int remote_layers_ = 0;   // split mode: full-attention layers whose cache rows and attention run on the expert device
     int kvflash_pool_ = 0;    // --kvflash: the full-attention rows each slot's cache pools (0: one per position)
+    ggml_type kv_type_ = GGML_TYPE_F16;
     int recall_mode_ = 0;      // LUCE_Q4_INDEXER_RECALL after refusals (0 off, 1 score only, 2 recall)
-    int recall_queries_ = 64;  // LUCE_Q4_RECALL_QUERIES
+    int recall_pinned_width_from_ = -1; // original cfg_.verify_width when recall_mode_=2 pinned it (-1: not pinned)
+    int recall_queries_ = 256; // LUCE_Q4_RECALL_QUERIES
     bool pool_qsa_ = true;     // LUCE_Q4_POOL_QSA (Qwen4ExpCache::pool_qsa where supported)
     int recall_tail_ = kQ4RecallTailDefault;   // LUCE_Q4_RECALL_TAIL (mode 2 only)
     size_t snapshot_budget_ = SIZE_MAX; // with snapshots on the target, auto chunk reserves and enforces this allowance
@@ -186,9 +196,29 @@ private:
     Qwen4ExpWeights       weights_;
     Qwen4ExpCache         cache_;
     Qwen4ExpSlotStates    slot_states_;   // --max-concurrency > 1: every slot's recurrent state
-    int                   chunk_   = 0;
+    int                   chunk_                 = 0;
+    struct CachedChunkPlan {
+        bool     valid           = false;
+        int      chunk           = 0;
+        size_t   required        = 0;
+        size_t   snapshot_budget = SIZE_MAX;
+        int      max_ctx         = 0;
+        int      max_concurrency = 0;
+        bool     snap_on_device  = false;
+        bool     has_hot         = false;
+        int      hot_slots       = 0;
+        int      hot_lanes       = 0;
+        bool     has_ahead       = false;
+        int      remote_layers   = 0;
+        bool     explicit_chunk  = false;
+    };
+    CachedChunkPlan       cached_plan_no_hot_;
+    CachedChunkPlan       cached_plan_hot_;
+    MoeHybridRoutingStats cached_routing_stats_;
+    FileIdentity          cached_routing_stats_id_;
+    bool                  cached_routing_stats_valid_ = false;
     std::vector<Qwen4ExpCache> seq_caches_;
-    std::unique_ptr<Qwen4ExpSeqEngine> seq_engine_;
+    std::unique_ptr<Qwen4ExpBatchEngine> batch_engine_;
     bool                  parked_  = false;
     DrafterContext        drafter_ctx_;          // PFlash drafter, loaded at the first compress
     bool                  drafter_loaded_ = false;

@@ -319,7 +319,7 @@ DraftGraphOutputs build_draft_graph(
                 gate = ggml_cast(ctx, gate, attn->type);
                 attn = ggml_mul(ctx, attn, gate);
             }
-            attn = ggml_reshape_2d(ctx, attn, head_dim * n_head, q_len);
+            attn = ggml_reshape_2d(ctx, attn, (int64_t) head_dim * n_head, q_len);
             // attn: [q_dim, q_len]
 
             // ── 2g. Output projection + residual

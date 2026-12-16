@@ -1007,7 +1007,7 @@ static __global__ void flash_attn_stream_k_fixup_general(
 }
 
 template<int D> // D == head size
-__launch_bounds__(D, 1)
+__launch_bounds__(D == 256 ? 64 : D, 1)
 static __global__ void flash_attn_combine_results(
         const float  * __restrict__ VKQ_parts,
         const float2 * __restrict__ VKQ_meta,
@@ -1018,6 +1018,9 @@ static __global__ void flash_attn_combine_results(
     // Dimension 2: blockIdx.y
     // Dimension 3: blockIdx.z
     // Memory layout is permuted with [0, 2, 1, 3]
+
+    constexpr bool vec4       = (D == 256);
+    constexpr int  nthreads_c = vec4 ? 64 : D;
 
     const int ne01 = gridDim.x;
     const int ne02 = gridDim.y;
@@ -1033,10 +1036,10 @@ static __global__ void flash_attn_combine_results(
     dst       += j_dst_unrolled *                 D;
 
     const int tid = threadIdx.x;
-    __builtin_assume(tid < D);
+    __builtin_assume(tid < nthreads_c);
 
     extern __shared__ float2 meta[];
-    for (int i = tid; i < 2*parallel_blocks; i += D) {
+    for (int i = tid; i < 2*parallel_blocks; i += nthreads_c) {
         ((float *) meta)[i] = ((const float *)VKQ_meta) [i];
     }
 
@@ -1047,16 +1050,45 @@ static __global__ void flash_attn_combine_results(
         kqmax = max(kqmax, meta[l].x);
     }
 
-    float VKQ_numerator   = 0.0f;
-    float VKQ_denominator = 0.0f;
-    for (int l = 0; l < parallel_blocks; ++l) {
-        const float KQ_max_scale = expf(meta[l].x - kqmax);
+    __syncthreads();
 
-        VKQ_numerator   += KQ_max_scale * VKQ_parts[l*D + tid];
-        VKQ_denominator += KQ_max_scale * meta[l].y;
+    for (int l = tid; l < parallel_blocks; l += nthreads_c) {
+        meta[l].x = meta[l].y != 0.0f ? expf(meta[l].x - kqmax) : 0.0f;
     }
 
-    dst[tid] = VKQ_numerator / VKQ_denominator;
+    __syncthreads();
+
+    if constexpr (vec4) {
+        float4 VKQ_num4 = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+        float VKQ_denominator = 0.0f;
+        for (int l = 0; l < parallel_blocks; ++l) {
+            const float KQ_max_scale = meta[l].x;
+            if (KQ_max_scale != 0.0f) {
+                const float4 p4 = ((const float4 *) (VKQ_parts + l*D))[tid];
+                VKQ_num4.x += KQ_max_scale * p4.x;
+                VKQ_num4.y += KQ_max_scale * p4.y;
+                VKQ_num4.z += KQ_max_scale * p4.z;
+                VKQ_num4.w += KQ_max_scale * p4.w;
+                VKQ_denominator += KQ_max_scale * meta[l].y;
+            }
+        }
+        ((float4 *) dst)[tid] = make_float4(
+            VKQ_num4.x / VKQ_denominator,
+            VKQ_num4.y / VKQ_denominator,
+            VKQ_num4.z / VKQ_denominator,
+            VKQ_num4.w / VKQ_denominator);
+    } else {
+        float VKQ_numerator   = 0.0f;
+        float VKQ_denominator = 0.0f;
+        for (int l = 0; l < parallel_blocks; ++l) {
+            const float KQ_max_scale = meta[l].x;
+            if (KQ_max_scale != 0.0f) {
+                VKQ_numerator   += KQ_max_scale * VKQ_parts[l*D + tid];
+                VKQ_denominator += KQ_max_scale * meta[l].y;
+            }
+        }
+        dst[tid] = VKQ_numerator / VKQ_denominator;
+    }
 }
 
 template <int DV, int ncols1, int ncols2>
@@ -1361,7 +1393,7 @@ void launch_fattn(
                  fd_k_j_z_ne12, fd_k_j_z, fd_k_j, fd_k);
         }
     } else if (parallel_blocks > 1) {
-        const dim3 block_dim_combine(DV, 1, 1);
+        const dim3 block_dim_combine(DV == 256 ? 64 : DV, 1, 1);
         const dim3 blocks_num_combine(Q->ne[1], Q->ne[2], Q->ne[3]);
         const size_t nbytes_shared_combine = parallel_blocks*sizeof(float2);
 

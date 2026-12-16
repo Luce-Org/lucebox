@@ -1,7 +1,7 @@
 // Same-slot KV suspension must preserve bytes and host state across physical
 // page reuse. Existing pool tests exercise indices only, not payload copies.
 #include "CppUnitTestFramework.hpp"
-#include "common/concurrency/paged_kv_offload.h"
+#include "common/batching/paged_kv_offload.h"
 #include "ggml-cpu.h"
 
 #include <algorithm>
@@ -24,7 +24,7 @@ struct PagedKvOffloadFixture {};
 // Qwen planes are heads; DeepSeek planes are compressed/indexer tensors.
 struct OffloadCache {
     PagedKvPool pool{8, 3, 4};
-    SeqSlotManager slots{pool, 32};
+    BatchSlotManager slots{pool, 32};
     ggml_backend_t backend = ggml_backend_cpu_init();
     ggml_context * ctx = nullptr;
     ggml_tensor * kv = nullptr;
@@ -60,7 +60,7 @@ struct OffloadCache {
         sampler.temp = 0.7f;
         sampler.seed = 1234;
         const auto a = slots.admit(id, std::vector<int32_t>(prompt, 7), sampler);
-        OFFLOAD_CHECK(a.status == SeqEngine::AdmitResult::Status::admitted);
+        OFFLOAD_CHECK(a.status == BatchEngine::AdmitResult::Status::admitted);
         OFFLOAD_CHECK(slots.append_prefill(a.slot, complete ? prompt : 2).ok);
         if (complete) slots.commit_prefill(a.slot);
         return a.slot;
@@ -97,7 +97,7 @@ TEST_CASE(PagedKvOffloadFixture, test_quantized_payload_and_rng_survive_page_rem
         OFFLOAD_CHECK(c.offload->state(b).bytes == original.size());
         OFFLOAD_CHECK(c.pool.active_sequence_count() == 2); // slot remains owned
         OFFLOAD_CHECK(c.slots.decoding_count() == 1);
-        OFFLOAD_CHECK(c.slots.admit(3, {7}, {}).status == SeqEngine::AdmitResult::Status::busy);
+        OFFLOAD_CHECK(c.slots.admit(3, {7}, {}).status == BatchEngine::AdmitResult::Status::busy);
         OFFLOAD_CHECK(!c.slots.append_token(b, 1).ok);
         // A reuses B's returned pages and overwrites them while B is suspended.
         std::vector<int32_t> tokens(10, 9);
@@ -245,5 +245,22 @@ TEST_CASE(PagedKvOffloadFixture, test_memory_probe_respects_container_and_parent
     OFFLOAD_CHECK(!probe()); // unsupported controller disables automatic sizing
 }
 #endif
+
+TEST_CASE(PagedKvOffloadFixture, test_suspend_rejects_sparse_kvflash_evicted_block) {
+    OffloadCache c;
+    const int s0 = c.admit(1, 8, /*complete=*/true);
+    // Simulate a KVFlash eviction leaving kEvictedBlock in logical block 0.
+    OFFLOAD_CHECK(c.pool.evict_logical_blocks(c.slots.slot(s0).handle, 0, 1) == PagedKvStatus::Ok);
+
+    std::string err;
+    OFFLOAD_CHECK(!c.offload->suspend(s0, c.offload->capacity(), err));
+    OFFLOAD_CHECK(err.find("sparse KVFlash") != std::string::npos);
+
+    c.offload->detach_tensors();
+    c.offload->rebind_tensors(
+        c.backend,
+        {{c.kv, 0, 4 * c.kv->nb[1]}, {c.kv, c.kv->nb[2], 4 * c.kv->nb[1]}});
+    c.slots.retire(s0);
+}
 
 #undef OFFLOAD_CHECK

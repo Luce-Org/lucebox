@@ -173,7 +173,7 @@ ggml_tensor * build_bailingmoe3_mla_block(
     gate = ggml_sigmoid(ctx,
         ggml_reshape_3d(ctx, gate, 1, n_head, n_tokens));
     attn = ggml_mul(ctx, attn, gate);
-    attn = ggml_cont_2d(ctx, attn, v_dim * n_head, n_tokens);
+    attn = ggml_cont_2d(ctx, attn, (int64_t) v_dim * n_head, n_tokens);
     return ggml_mul_mat(ctx, L.wo, attn);
 }
 

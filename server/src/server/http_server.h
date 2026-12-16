@@ -16,18 +16,18 @@
 #include "socket_handle.h"
 #include "client_send_buffer.h"
 #include "common/model_backend.h"
-#include "common/concurrency/paged_kv_offload.h"
+#include "common/batching/paged_kv_offload.h"
 #include "common/output_constraint.h"
 #include "common/spec_acceptance.h"
 #include "tokenizer.h"
-#include "server/kv/shared_prefixes.h"
+#include "common/kv/shared_prefixes.h"
 #include "chat_template.h"
 #include "chat_codec.h"
 #include "tool_memory.h"
 #include "tool_checks.h"
-#include "server/kv/prefix_cache.h"
-#include "server/kv/disk_prefix_cache.h"
-#include "kv/kv_cache.h"
+#include "common/kv/prefix_cache.h"
+#include "common/kv/disk_prefix_cache.h"
+#include "common/kv/kv_cache.h"
 #include "api_types.h"
 #include "placement/draft_residency.h"
 #include "placement/remote_draft_config.h"
@@ -107,7 +107,17 @@ HeartbeatSendResult try_send_sse_heartbeat(SocketHandle fd, size_t & offset);
 }
 
 // ─── Server configuration ───────────────────────────────────────────────
+// Deadlines for reading one HTTP request (milliseconds). Fields exist so a
+// test can run them in under a second; the defaults are the production values.
+struct HttpReadLimits {
+    int first_byte_ms = 60000;     // connect -> first request byte (idle connections)
+    int header_ms     = 60000;     // first byte -> complete headers
+    int body_idle_ms  = 60000;     // no body bytes for this long
+    int body_total_ms = 600000;    // headers complete -> full body
+};
+
 struct ServerConfig {
+    HttpReadLimits http_read;
     std::string host        = "0.0.0.0";
     int         port        = 8080;
     int         max_tokens  = 4096;     // default max output tokens (legacy alias for default_max_tokens)
@@ -116,6 +126,7 @@ struct ServerConfig {
     // slot is taken; past it a request is refused with 503 before it is
     // tokenized. Negative: no limit.
     int         queue_limit = -1;
+    int         client_stall_s = 30;     // drop a client that reads nothing for this long
     int         max_ctx     = 0;        // 0 = use backend's DevicePlacement default (8192)
     bool        enable_cors = true;
     std::string model_name  = "luce";
@@ -175,6 +186,18 @@ struct ServerConfig {
     // See docs/specs/thinking-budget.md §3 for resolution order.
     int         think_max_tokens    = 15488;  // = default_max_tokens - hard_limit_reply_budget
     int         default_max_tokens  = 16000;
+    // Maximum combined output cap admitted when a request explicitly passes
+    // max_tokens or selects a complex reasoning.effort tier (x-high / max)
+    // backed by a card's complex_problem_max_tokens (e.g. 81920 on Qwen4-35B).
+    // 0 means unset (fall back to default_max_tokens); any positive value is
+    // authoritative, including when max_ctx < default_max_tokens.
+    int         max_output_tokens_ceiling = 0;
+
+    int effective_max_output_ceiling() const {
+        return max_output_tokens_ceiling > 0
+            ? max_output_tokens_ceiling
+            : default_max_tokens;
+    }
     // Level 2 force-close (in-process, KV-continuous). When > 0 AND the
     // request opted into thinking, the backend's AR decode overrides
     // the next sampled token with `</think>` once (n_gen - committed)
@@ -204,10 +227,21 @@ struct ServerConfig {
 
     // Phase-1 budgets per `reasoning.effort` tier (spec §4.2). Selected
     // by the request parser when `reasoning.effort` is present. Each
-    // value is itself capped at `think_max_tokens` at startup.
+    // value is capped at `max_ctx - hard_limit_reply_budget` at startup.
     // Populated by server_main from the resolved model card; CLI flags
     // (--reasoning-effort-<tier>) override individual tiers.
     EffortTiers effort_tiers;
+
+    // Server-level default reasoning effort (--reasoning-effort <tier>):
+    // "none", "low", "medium", "high", "x-high", or "max". Empty leaves
+    // reasoning at the model/request default. Never overrides a request that
+    // specifies its own reasoning or thinking control.
+    std::string default_reasoning_effort;
+
+    static bool is_valid_reasoning_effort(const std::string & value) {
+        return value == "none" || value == "low" || value == "medium" ||
+               value == "high" || value == "x-high" || value == "max";
+    }
 
     // Sampler defaults from the model card (spec §3.3). Used to fill
     // values the request body did not specify. has_* fields distinguish
@@ -239,12 +273,16 @@ struct ServerConfig {
     // /props introspection inputs — captured at startup by server_main so
     // the /props handler doesn't need to crack open BackendArgs or env.
     // /props.kvflash: set by server_main from --kvflash; recall is on when the mode is not empty.
-    bool        kvflash_enabled     = false;
-    int         kvflash_pool_tokens = 0;       // 0 = off or "auto" (sized by the backend)
-    std::string kvflash_recall_mode;           // launch_profiles.h kvflash_recall_mode
+    bool        kvflash_enabled         = false;
+    int         kvflash_pool_tokens     = 0;       // 0 = off or "auto" (sized by the backend)
+    int         kvflash_per_slot_tokens = 0;       // resolved per-slot resident budget
+    int         kvflash_think_rewind    = 0;       // Snapshot TF-Rewind preamble tokens (0 = off)
+    int         kvflash_scorer_gpu      = -1;      // GPU running Mode 5 drafter scorer (-1 = none/target)
+    std::string kvflash_recall_mode;               // launch_profiles.h kvflash_recall_mode
     std::string arch;                  // detected model arch (qwen35/36, laguna, gemma4, ...)
     std::string model_path;            // bargs.model_path
     std::string draft_path;            // bargs.draft_path (empty if no draft)
+    std::string ple_path;              // bargs.ple_path (empty if embedded in model shards)
     std::string tokenizer_id;          // tokenizer name from GGUF metadata (best-effort)
     std::string kv_cache_k;            // effective KV K type ("q4_0", "tq3_0", "f16", ...)
     std::string kv_cache_v;            // effective KV V type
@@ -291,6 +329,7 @@ struct ServerConfig {
     float       pflash_keep_ratio = 0.05f;  // fraction of tokens to keep
     std::string pflash_drafter_path;        // path to drafter GGUF (Qwen3.5-0.8B)
     int         pflash_drafter_gpu = 0;     // backend-local GPU for PFlash drafter
+    bool        pflash_drafter_off_target = false; // drafter lives on a GPU distinct from target
     bool        pflash_remote_drafter = false; // use IPC drafter for mixed backends
     RemoteDraftConfig pflash_remote;        // IPC binary/work-dir for remote PFlash drafter
     bool        pflash_skip_park = false;   // skip park/unpark for >=32GB GPUs
@@ -328,6 +367,9 @@ struct ServerConfig {
     // Chat codec (chat_codec.h) rendering the model's official template to
     // tokens, e.g. "qwen3.8". Empty: chat_template_src, the built-in renderer, or the arch's codec when it has no built-in renderer.
     std::string chat_codec;
+    // Model card's declared chat codec (retained even when --chat-template-file
+    // overrides rendering, so request rules like reasoning_effort follow the model).
+    std::string card_chat_codec;
 
     // Expert frequency tracking (--freq): print frequency analysis at shutdown.
     bool        freq_tracking = false;
@@ -561,7 +603,7 @@ std::vector<PFlashTokenSpan> pflash_complement_token_spans(
 // ─── Parsed request ─────────────────────────────────────────────────────
 
 struct ParsedRequest {
-    ApiFormat                  format;
+    ApiFormat                  format = ApiFormat::OPENAI_CHAT;
     std::vector<int32_t>      prompt_tokens;  // tokenized prompt
     ImagePromptHandle         images;
     std::string               rendered_prompt;
@@ -570,6 +612,7 @@ struct ParsedRequest {
     std::string               prompt_context;
     int                       max_output   = 4096;
     bool                      max_output_from_client = false;  // else the card's default
+    bool                      routed       = false;            // router admission path (keep client-sized reply whole)
     bool                      stream       = true;
     SamplerCfg                sampler;
     std::string               model;
@@ -584,6 +627,11 @@ struct ParsedRequest {
     // A shared target, because the worker that builds the response owns a
     // copy of this request.
     std::shared_ptr<bool>     dropped_tool_call_out;
+    // Populated from SseEmitter::tool_calls() on local execution so
+    // inner_chat_completion uses the emitter's exact finalized calls instead
+    // of guessing completion from streamed SSE deltas.
+    std::shared_ptr<std::vector<ToolCall>> finalized_tool_calls_out;
+    std::shared_ptr<bool>     finalized_tool_calls_set;
     // A tool-checks pass (tool_checks.h): its reply keeps the tool calls the
     // model makes under tool_choice "none", so the checks can retry.
     bool                      tool_checks_pass = false;
@@ -591,6 +639,9 @@ struct ParsedRequest {
     // (tool_checks::with_note). The client never sends that conversation
     // back, so the pass keeps no checkpoint and no generated turn of it.
     bool                      tool_checks_note = false;
+    // Overflow context pruning (context_prune.h) rewrote prompt_tokens relative
+    // to req.messages; agent-turn replay must not re-render raw req.messages.
+    bool                      context_pruned = false;
     // A tool-checks pass waits in its request's place among the waiting,
     // held from the --queue-limit gate (EngineLoad). Null otherwise.
     EngineLoad::Place *       tool_checks_place = nullptr;
@@ -618,6 +669,8 @@ struct ParsedRequest {
     // overrides. Bare chat-template toggles remain renderer-only. When true,
     // the response includes a `finish_details` block.
     bool                      thinking_opt_in = false;
+    // True when apply_request_reasoning applied config.default_reasoning_effort.
+    bool                      default_reasoning_applied = false;
     // Per-request thinking-budget envelope (spec §4). Populated from
     // `thinking.budget_tokens` and `thinking.reply_budget`, or selected
     // from server-configured effort tiers when `reasoning.effort` is set.
@@ -719,6 +772,11 @@ json require_messages_array(const json & body);
 // Resolve the supported output-token aliases in precedence order. Only the
 // selected field is parsed, so malformed lower-priority aliases are ignored.
 int resolve_max_output_tokens(const json & body, int default_max_tokens);
+int resolve_max_output_tokens_ceiling(
+    int default_max_tokens, int complex_problem_max_tokens,
+    int max_ctx, bool cli_set_default_max_tokens);
+void resolve_request_max_output(
+    const json & body, const ServerConfig & config, ParsedRequest & req);
 
 // Apply request-level thinking controls and resolve the model-facing effort
 // plus the server's phase-1 budget. Kept independent of HttpServer so the
@@ -726,6 +784,14 @@ int resolve_max_output_tokens(const json & body, int default_max_tokens);
 void apply_request_reasoning(const json & body,
                              const ServerConfig & config,
                              ParsedRequest & req);
+
+namespace http_detail {
+// Forwarded OpenAI chat payload for uncompressed PFlash proxy passthrough.
+json pflash_passthrough_body(const ServerConfig & config,
+                             const ParsedRequest & req,
+                             const std::string & upstream_model,
+                             int effective_max_output);
+}  // namespace http_detail
 
 // Sticky tools-boundary pinning is part of PPP and must follow its master
 // toggle. Kept as a small policy helper so the disabled path is testable.
@@ -827,6 +893,20 @@ private:
     // pass that adds a note (ParsedRequest::tool_checks_note). ordered_tools:
     // the outer request's tools in the client's key order, kept when the inner
     // request sends the same tools.
+    struct InnerStreamSink {
+        SocketHandle outer_fd = kInvalidSocket;
+        std::string outer_id;
+        int64_t outer_created = 0;
+        std::string outer_model;
+        std::mutex * outer_write_mu = nullptr;
+        std::atomic<bool> * outer_disconnected = nullptr;
+        std::function<void()> on_stream_open;
+        bool role_emitted = false;
+        bool reasoning_streamed = false;
+        std::optional<bool> include_usage;
+    };
+    struct InnerSseAccumulator;
+
     bool inner_chat_completion(const json & request, RoutingAdmission * admission,
                                int & status, std::string & body,
                                SocketHandle client_fd = kInvalidSocket,
@@ -834,7 +914,8 @@ private:
                                bool note_pass = false,
                                const nlohmann::ordered_json * ordered_tools = nullptr,
                                const std::string & client = {},
-                               EngineLoad::Place * waiting = nullptr);
+                               EngineLoad::Place * waiting = nullptr,
+                               InnerStreamSink * stream_sink = nullptr);
     json model_routing_status();
 
     // Worker thread: process jobs sequentially. process_job owns the
@@ -859,21 +940,29 @@ private:
         // the view is kept on disk too, so a resumed conversation serves the same tokens again.
         bool unified_view = false;
         int error_status = 0;
+        int max_output = 0;
         std::string error;
         // The drafter's own error when compression failed in the backend
         // (luce_last_error at that moment), for the fallback record.
         std::string pflash_failure_detail;
     };
 
+    // HTTP Unified PFlash v3 cooperates with concurrent KVFlash Mode 5:
+    // PFlash v3 scores and compresses localized prompts once on the drafter
+    // (preserving dropped spans in ViewStore for Turn-2+ recall) while
+    // Qwen35BatchEngine skips Mode 5's duplicate drafter pass on rewritten
+    // prompts and manages the KVFlash VRAM pool via GPU-K2 TF-Rewind.
+    bool http_pflash_active() const {
+        return config_.pflash && drafter_tokenizer_ != nullptr;
+    }
     // Prompt preparation keeps PFlash out of the decode path.
     PreparedPrompt prepare_prompt(const ParsedRequest & req);
     // Concurrent dense Qwen3.5 serving compresses on the scheduler's PFlash
     // thread (scheduler.cpp), for prompts up to --max-ctx; other engines keep
     // their paths.
     bool pflash_concurrent_serving() {
-        return backend_.seq_engine() != nullptr && config_.arch == "qwen35" &&
-               config_.pflash &&
-               drafter_tokenizer_ != nullptr;
+        return backend_.batch_engine() != nullptr && config_.arch == "qwen35" &&
+               http_pflash_active();
     }
     std::string apply_pflash_compression(const ParsedRequest & req,
                                          PreparedPrompt & prepared);
@@ -980,16 +1069,36 @@ private:
         ServerJob * job, const ParsedRequest & req, SseEmitter & emitter,
         GenerationOutputState & output, DaemonIO & io);
 
-    // Worker thread, concurrent mode (the backend exposes a SeqEngine):
+    // Worker thread, concurrent mode (the backend exposes a BatchEngine):
     // iteration-level scheduler. Admission is claim-only; this baseline
     // drains its pending prefill between decode iterations, then advances
     // active slots together in one batched step.
-    void scheduler_loop(SeqEngine & engine);
+    class BatchScheduler;
+    void scheduler_loop(BatchEngine & engine);
     // Automatic concurrent prefix budget for `slots` checkpoints of `per_checkpoint` bytes.
     size_t concurrent_prefix_budget(size_t per_checkpoint, int slots) const;
 
     // Non-blocking dequeue used for admission polling between decode steps.
     ServerJob * try_dequeue();
+    // Bounded prefix-aware dequeue: scans up to `max_scan` queued jobs when at
+    // least two jobs wait and the head has been skipped fewer than `max_skips`
+    // times, promoting a later job whose warm-prefix score beats the head by at
+    // least `min_gain` tokens. Falls back to strict FIFO otherwise.
+    ServerJob * try_dequeue_prefix_aware(
+        const std::function<int(const ServerJob *)> & score_fn,
+        int max_scan, uint32_t max_skips, int min_gain,
+        ServerJob ** prev_out = nullptr);
+    // Bounded backfill dequeue: returns the first queued non-image job within
+    // `max_scan` whose prompt is at most `max_prompt_tokens` long and that did
+    // not come back busy in deferred wait `wait`, or null.
+    ServerJob * try_dequeue_shorter_than(size_t max_prompt_tokens, int max_scan,
+                                         uint64_t wait,
+                                         ServerJob ** prev_out = nullptr);
+    // Reinsert a dequeued job immediately after `after` (or at the front when
+    // `after` is null), preserving its queue position on a busy retry. When
+    // `undo_skips` is true, reverts the skip increment on the jobs ahead of it.
+    void requeue_after(ServerJob * job, ServerJob * after,
+                       bool undo_skips = false);
     // The head of the queue whatever residency says. Only for the shutdown
     // drain, which answers the job without running it.
     ServerJob * take_queued_job();
@@ -1001,6 +1110,9 @@ private:
     // warm, the disk-read reaper.
     ServerJob * dequeue_for(
         std::chrono::steady_clock::duration timeout);
+
+    std::unique_ptr<SseEmitter> make_sse_emitter(
+        const ParsedRequest & req, int prompt_tokens);
 
     // Concurrent-scheduler token delivery and shared response construction.
     // A send buffer keeps slow clients off the shared decode loop.
@@ -1027,7 +1139,8 @@ private:
         std::string body;
         std::string user_agent;
     };
-    bool read_http_request(SocketHandle fd, HttpRequest & out);
+    int read_http_request(SocketHandle fd, HttpRequest & out);
+    void send_busy_503(SocketHandle fd);
 
     // Route request to appropriate parser.
     bool route_request(SocketHandle fd, const HttpRequest & hr);
@@ -1078,6 +1191,7 @@ private:
     bool send_error(SocketHandle fd, int status, const std::string & message);
     // --queue-limit reached: 503 with Retry-After, in the request's API shape.
     void send_queue_full(SocketHandle fd, const ParsedRequest & req);
+    std::string format_sse_headers() const;
     bool send_sse_headers(ServerJob * job);
 
     // Send raw bytes with stall detection.
@@ -1116,6 +1230,9 @@ private:
     // (declared before disk_cache_, which reads and adopts through it).
     BackendCheckpoints checkpoints_;
     DiskPrefixCache  disk_cache_;
+    // Concurrent-serving checkpoint adapter; declared before kv_cache_ so it
+    // outlives BatchScheduler across stop_serving() -> flush_sessions_to_disk().
+    std::optional<EngineCheckpoints> engine_checkpoints_;
     // Writing a checkpoint out when it leaves RAM, for both serving paths.
     KvCache          kv_cache_;
 
@@ -1148,6 +1265,9 @@ private:
     // SSE client connections for /status/events push.
     std::mutex             sse_mu_;
     std::vector<SocketHandle> sse_fds_;
+    size_t                 sse_pending_ = 0;   // reserved slots, under sse_mu_
+    std::mutex             sse_send_mu_;   // serializes fan-out/heartbeat/shutdown (see sse_fanout)
+    void sse_fanout(const std::string & event);
 
     // Broadcast current status to all SSE clients. Removes dead fds.
     void broadcast_status();
@@ -1157,6 +1277,7 @@ private:
 
     // Send SSE heartbeat comment to prune disconnected clients.
     void sse_heartbeat();
+    void sse_drop_closed_at_cap();
 
     // Resolve and cache path to share/status.html.
     std::string status_html_path_;
@@ -1297,13 +1418,14 @@ struct ServerJob {
     // The learned shared-prefix cut, found at the first admission attempt
     // (before the request's own region joins the ring); -1 until then.
     int           shared_prefix_cut = -1;
-    // First concurrent-scheduler attempt; retained across busy deferrals so
-    // server-side prefill/elapsed telemetry does not erase queueing delay.
-    std::chrono::steady_clock::time_point parallel_started_at{};
+    // When enqueue() took the request: its queue wait and its elapsed time count from here.
+    std::chrono::steady_clock::time_point arrived_at{};
     // Concurrent PFlash (scheduler.cpp): the job came back from the
     // compression thread. When it was compressed, req.prompt_tokens holds the
     // served prompt and req.client_prompt_tokens the client prompt's size.
     bool          pflash_prepared = false;
+    uint32_t      queue_skips = 0;  // prefix-aware reorder skips (anti-starvation)
+    uint64_t      backfill_busy_wait = 0;  // deferred wait it backfilled busy in
     nlohmann::json pflash_stats;          // usage.timings.pflash
     int           pflash_error_status = 0; // prompt preparation failed
     std::string   pflash_error;

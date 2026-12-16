@@ -219,6 +219,7 @@ std::unique_ptr<ModelBackend> construct_backend(
         cfg.max_concurrency    = execution.max_concurrency;
         cfg.kv_pool_tokens     = cache.kv_pool_tokens;
         cfg.kv_pool_reserve_bytes = cache.kv_pool_reserve_bytes;
+        cfg.kvflash_drafter_gpu   = cache.kvflash_drafter_gpu;
         cfg.kq_stride_pad      = cache.kq_stride_pad;
         cfg.draft_block_size   = speculation.draft_block_size;
         cfg.draft_swa_window   = cache.draft_swa_window;
@@ -288,12 +289,15 @@ std::unique_ptr<ModelBackend> construct_backend(
         Qwen4ExpBackendConfig cfg;
         cfg.model_path = model.path;
         cfg.draft_path = speculation.draft_path;
+        cfg.ple_path = model.ple_path;
         cfg.verify_width = speculation.verify_width;
         cfg.device = placement.target;
         cfg.expert_device = placement.expert;
         cfg.expert_placement_path = execution.expert_placement;
         cfg.chunk = execution.chunk;
         cfg.max_concurrency = execution.max_concurrency;
+        cfg.cache_type_k = cache.cache_type_k;
+        cfg.cache_type_v = cache.cache_type_v;
         cfg.pflash_gpu = cache.pflash_reserve_gpu;
         cfg.pflash_bytes = (size_t) std::max(0LL, cache.pflash_reserve_bytes);
         cfg.pflash_bytes_per_token = (size_t) std::max(0LL, cache.pflash_reserve_bytes_per_token);
@@ -313,6 +317,7 @@ std::unique_ptr<ModelBackend> construct_backend(
         cfg.device        = placement.target;
         cfg.expert_device = placement.expert;
         cfg.chunk         = execution.chunk;
+        cfg.max_concurrency = execution.max_concurrency;
         cfg.cache_type_k  = cache.cache_type_k;
         cfg.cache_type_v  = cache.cache_type_v;
         cfg.pflash_gpu    = cache.pflash_reserve_gpu;
@@ -438,6 +443,7 @@ std::unique_ptr<ModelBackend> construct_backend(
             cfg.max_ctx    = placement.target.max_ctx;
             cfg.chunk      = execution.chunk;
             cfg.expert_top_k = execution.expert_top_k;
+            cfg.verify_expert_budget = execution.verify_expert_budget;
             cfg.fused_decode = execution.fused_decode;
             cfg.fused_verify_f16_kv = execution.fused_verify_f16_kv;
             cfg.expert_placement_path = execution.expert_placement;

@@ -20,8 +20,10 @@ bool ggml_cuda_mmvq_mmid_grouped_enabled(
 
 // Whether this MUL_MAT_ID node takes the grouped kernel on a device of compute capability cc: the
 // environment's selection (ggml_cuda_mmvq_mmid_grouped_enabled) or the node's own request
-// (ggml_backend_cuda_mul_mat_id_grouped). Grouped nodes are not fused with their GLU.
+// (ggml_backend_cuda_mul_mat_id_grouped). Grouped nodes are not fused with their GLU unless
+// ggml_cuda_mmvq_mmid_grouped_fuses permits it.
 bool ggml_cuda_mmvq_mmid_grouped_for(const ggml_tensor * mul_mat_id, int cc);
+bool ggml_cuda_mmvq_mmid_grouped_fuses(ggml_type type, int cc);
 
 // Set by ggml_backend_cuda_set_mmvq_batch_invariant (calling thread).
 bool ggml_cuda_mmvq_batch_invariant();
@@ -74,6 +76,9 @@ struct ggml_cuda_hc_mix_rdna4_args {
     int64_t T = 0;
     float mix_scale = 1.0f;
     float mix_bias = 0.0f;
+    const ggml_tensor * w_inject = nullptr; // optional Q8_0 [4*n_embd, <=4] folded into down launch
+    float * inject_dst = nullptr;
+    int inject_stride_col_dst = 0;
 };
 // Whether the device and the two Q8_0 weights take those launches at T columns (the products' own launches would be
 // the RDNA4 Q8_0 kernel's shapes 2 and 0).
@@ -85,3 +90,8 @@ void ggml_cuda_hc_mix_rdna4(ggml_backend_cuda_context & ctx, const ggml_cuda_hc_
 // A producer that writes an activation's q8_1 form itself may register it in
 // ctx.luce_q8_memo under the key MMVQ uses (see ggml_cuda_mul_mat_vec_q).
 bool ggml_cuda_luce_q8_memo_on();
+
+// src1 may arrive already quantized (GGML_TYPE_Q8_1, e.g. GGML_OP_HC_BOUNDARY mixed_q8):
+// 2-D (ne[2] == 1 && ne[3] == 1) contiguous rows whose length is a multiple of
+// MATRIX_ROW_PADDING, matching quantize_row_q8_1_cuda.
+bool ggml_cuda_mmvq_src1_q8_1_ok(const ggml_tensor * src1);

@@ -31,7 +31,9 @@
 #include "../common/moe_hybrid_stream.h"
 #include "../common/moe_hybrid_types.h"
 #include "../common/moe_overlap.h"
+#include "../common/moe_spec_budget.h"
 #include "../common/pinned_stage.h"
+#include "../common/batching/pinned_readback.h"
 #include "../common/host_stream_flag.h"
 
 #include "ggml.h"
@@ -2119,6 +2121,7 @@ struct DeepSeek4MlaLaneBindings {
     ggml_tensor * raw_history = nullptr;
     int n_raw_history = 0;
     ggml_tensor * comp_history = nullptr;
+    ggml_tensor * comp_history_f16 = nullptr;
     int n_comp_history = 0;
     ggml_tensor * index_comp_history = nullptr;
     int n_index_comp_history = 0;
@@ -2796,17 +2799,24 @@ static ggml_tensor * build_mla_attention_lane_core(
         ? lane.comp_history : comp_kv_source;
     ggml_tensor * index_comp_history_source = gathered_history
         ? lane.index_comp_history : index_comp_kv_source;
+    ggml_tensor * gathered_emitted_comp = nullptr;
     if (gathered_emits_comp) {
         // Gather through the post-update source to make the compressor write a
         // graph dependency.  Reading the F16 cache row preserves ordinary q=1
         // rounding at a boundary instead of feeding the transient F32 pool.
-        ggml_tensor * emitted = ggml_get_rows(
+        gathered_emitted_comp = ggml_get_rows(
             ctx, comp_kv_source, lane.comp_read_rows);
-        comp_history_source = lane.comp_history
-            ? ggml_concat(ctx, lane.comp_history, emitted, 1) : emitted;
+        if (!lane.comp_history) {
+            comp_history_source = gathered_emitted_comp;
+        }
         if (ratio == 4 || (w.shared_index_topk && lane.index_comp_history)) {
             ggml_tensor * index_emitted = ggml_get_rows(
                 ctx, index_comp_kv_source, lane.index_comp_read_rows);
+            if (lane.index_comp_history &&
+                lane.index_comp_history->type == GGML_TYPE_F16) {
+                index_emitted = ds4_cast_if_needed(
+                    ctx, index_emitted, GGML_TYPE_F16);
+            }
             index_comp_history_source = lane.index_comp_history
                 ? ggml_concat(ctx, lane.index_comp_history, index_emitted, 1)
                 : index_emitted;
@@ -2907,7 +2917,7 @@ static ggml_tensor * build_mla_attention_lane_core(
     if (!indexer_topk && !external_selection && cached_inputs && cached_inputs->identity_rows &&
         masked_kv && n_tokens == 1 && attention_impl == DeepSeek4AttentionImpl::Explicit &&
         w.shared_index_topk && head_dim == 512 && n_rot == 64 && !image_spans.size &&
-        !gathered_history && cached_inputs->padded_comp > 1 &&
+        cached_inputs->padded_comp > 1 &&
         cached_inputs->padded_comp <= (int) cached_inputs->identity_rows->ne[0]) {
         indexer_topk = ggml_view_2d(ctx, cached_inputs->identity_rows,
                                     cached_inputs->padded_comp, 1,
@@ -3074,9 +3084,42 @@ static ggml_tensor * build_mla_attention_lane_core(
         (old_rows_scratch_f16 || n_comp_attn > 1) &&
         !ds4_env_flag("GGML_CUDA_MLA_NO_SPLIT_KV") &&
         !ds4_env_flag("GGML_DS4_FA_NO_SPLIT_KV");
+    // Paged gathered decode with a V4.1 shared top-k selection: consume the
+    // kv_source-shared F16 compressed stage and any newly emitted row directly
+    // via split-KV segments, eliminating both per-layer O(context) concats.
+    const bool gathered_segmented_f16_kv =
+        gathered_history && w.shared_index_topk && has_selection &&
+        n_tokens == 1 && head_dim == 512 && n_rot == 64 && !image_spans.size &&
+        lane.comp_history_f16 && lane.comp_history_f16->type == GGML_TYPE_F16 &&
+        n_comp_attn > 1 &&
+        n_comp_attn == lane.n_comp_history + (gathered_emits_comp ? 1 : 0) &&
+        (!gathered_emits_comp || (lane.n_comp_history > 0 && gathered_emitted_comp)) &&
+        !old_rows_scratch && !old_rows_scratch_f16 &&
+        segmented_kv_enabled &&
+        !ds4_env_flag("GGML_CUDA_MLA_NO_SPLIT_KV") &&
+        !ds4_env_flag("GGML_DS4_FA_NO_SPLIT_KV");
+    const bool use_segmented_f16_kv =
+        segmented_sparse_f16_kv || gathered_segmented_f16_kv;
     ggml_tensor * segmented_kv_comp = nullptr;
     ggml_tensor * segmented_kv_tail = nullptr;
-    if (fused_explicit_f16_kv || fused_sparse_f16_kv) {
+    if (gathered_segmented_f16_kv) {
+        kv_attn = ds4_cast_if_needed(ctx, kv_attn, GGML_TYPE_F16);
+        if (gathered_emits_comp) {
+            segmented_kv_comp = ggml_view_2d(
+                ctx, lane.comp_history_f16, head_dim, lane.n_comp_history,
+                lane.comp_history_f16->nb[1], 0);
+            segmented_kv_tail = ds4_cast_if_needed(
+                ctx, gathered_emitted_comp, GGML_TYPE_F16);
+        } else {
+            segmented_kv_comp = ggml_view_2d(
+                ctx, lane.comp_history_f16, head_dim, n_comp_attn - 1,
+                lane.comp_history_f16->nb[1], 0);
+            segmented_kv_tail = ggml_view_2d(
+                ctx, lane.comp_history_f16, head_dim, 1,
+                lane.comp_history_f16->nb[1],
+                (size_t) (n_comp_attn - 1) * lane.comp_history_f16->nb[1]);
+        }
+    } else if (fused_explicit_f16_kv || fused_sparse_f16_kv) {
         // DS4's persistent MLA caches are already F16. Feed those tensors
         // directly to the attention implementation instead of casting the
         // entire long-context cache to F32 on every verifier step.
@@ -3134,6 +3177,10 @@ static ggml_tensor * build_mla_attention_lane_core(
                 segmented_sparse_f16_kv ? "yes" : "no");
         }
     } else {
+        if (gathered_emits_comp && lane.comp_history && gathered_emitted_comp) {
+            comp_history_source = ggml_concat(
+                ctx, lane.comp_history, gathered_emitted_comp, 1);
+        }
         if (n_comp_attn > 0 && comp_history_source) {
             ggml_tensor * comp = ggml_view_2d(
                 ctx, comp_history_source, head_dim, n_comp_attn,
@@ -3545,10 +3592,10 @@ static ggml_tensor * build_mla_attention_lane_core(
             // long prefill streams F32 rows unless f16_sparse_prefill is on.
             ggml_tensor * kv_fa =
                 (fused_sparse_f16_kv || f16_sparse_prefill ||
-                 explicit_selection_f16_kv)
+                 explicit_selection_f16_kv || gathered_segmented_f16_kv)
                 ? kv_attn
                 : ds4_cast_if_needed(ctx, kv_attn, GGML_TYPE_F32);
-            const int materialized_kv_rows = segmented_sparse_f16_kv
+            const int materialized_kv_rows = use_segmented_f16_kv
                 ? n_raw : n_attn;
             ggml_tensor * k_fa = ggml_reshape_3d(
                 ctx, kv_fa, head_dim, materialized_kv_rows, 1);
@@ -3576,7 +3623,7 @@ static ggml_tensor * build_mla_attention_lane_core(
                     : attention_impl == DeepSeek4AttentionImpl::SparseFlash
                         ? w.n_indexer_top_k : 0,
                 32);
-            if (segmented_sparse_f16_kv) {
+            if (use_segmented_f16_kv) {
                 GGML_ASSERT(segmented_kv_comp && segmented_kv_tail);
                 ggml_flash_attn_ext_set_ds4_kv_segments(
                     context, segmented_kv_comp, segmented_kv_tail);
@@ -3611,7 +3658,7 @@ static ggml_tensor * build_mla_attention_lane_core(
     } else {
         // Flatten q to [head_dim, n_head*n_tokens] for batched matmul.
         ggml_tensor * q_flat = ggml_reshape_2d(ctx, q, head_dim,
-                                               n_head * n_tokens);
+                                               (int64_t) n_head * n_tokens);
         ggml_tensor * scores = ggml_mul_mat(ctx, kv_attn, q_flat);
         const bool explicit_f16_f32_kv_short = fused_explicit_f16_kv &&
             n_attn <= DS4_FUSED_VERIFY_F16_F32_KV_MAX_ATTN;
@@ -3658,7 +3705,7 @@ static ggml_tensor * build_mla_attention_lane_core(
                 ggml_tensor * s3 = ggml_reshape_3d(ctx, scores,
                                                    n_attn, n_head, n_tokens);
                 scores = ggml_reshape_2d(ctx, ggml_add(ctx, s3, m3),
-                                         n_attn, n_head * n_tokens);
+                                         n_attn, (int64_t) n_head * n_tokens);
             } else {
                 scores = ggml_add(ctx, scores, score_mask);
             }
@@ -3668,7 +3715,7 @@ static ggml_tensor * build_mla_attention_lane_core(
                                                         1, n_head);
             if (n_tokens > 1) {
                 ggml_tensor * sink_shape = ggml_new_tensor_2d(
-                    ctx, GGML_TYPE_F32, 1, n_head * n_tokens);
+                    ctx, GGML_TYPE_F32, 1, (int64_t) n_head * n_tokens);
                 sink_scores = ggml_repeat(ctx, sink_scores, sink_shape);
             }
             ggml_tensor * scores_with_sink = ggml_concat(ctx, scores,
@@ -3676,7 +3723,7 @@ static ggml_tensor * build_mla_attention_lane_core(
             ggml_tensor * probs_with_sink = ggml_soft_max(ctx,
                                                            scores_with_sink);
             probs = ggml_view_2d(ctx, probs_with_sink, n_attn,
-                                 n_head * n_tokens, probs_with_sink->nb[1], 0);
+                                 (int64_t) n_head * n_tokens, probs_with_sink->nb[1], 0);
         } else {
             probs = ggml_soft_max(ctx, scores);
         }
@@ -3710,7 +3757,7 @@ static ggml_tensor * build_mla_attention_lane_core(
     }
 
     // Flatten to [head_dim*n_head, n_tokens] for output projection
-    ggml_tensor * attn_out = ggml_reshape_2d(ctx, context, head_dim * n_head, n_tokens);
+    ggml_tensor * attn_out = ggml_reshape_2d(ctx, context, (int64_t) head_dim * n_head, n_tokens);
 
     if (out_attn_context) {
         *out_attn_context = attn_out;
@@ -4401,48 +4448,6 @@ static bool ds4_backend_is_gpu(ggml_backend_t backend) {
     return ds4_backend_is_hip(backend) || ds4_backend_is_cuda(backend);
 }
 
-static bool ds4_try_gpu_hc_pre(float * working,
-                               float * post,
-                               float * comb,
-                               const float * hc_state,
-                               const float * scale_data,
-                               const float * base_data,
-                               ggml_tensor * fn_tensor,
-                               int n_embd,
-                               int n_hc,
-                               int sinkhorn_iters,
-                               float hc_eps) {
-#if defined(LUCE_BACKEND_CUDA) || defined(LUCE_BACKEND_HIP) || defined(GGML_USE_HIP)
-    if (!fn_tensor || !fn_tensor->data) {
-        return false;
-    }
-    return deepseek4_cuda_hc_pre(hc_state,
-                                 fn_tensor->data,
-                                 scale_data,
-                                 base_data,
-                                 n_embd,
-                                 n_hc,
-                                 sinkhorn_iters,
-                                 hc_eps,
-                                 working,
-                                 post,
-                                 comb);
-#else
-    (void) working;
-    (void) post;
-    (void) comb;
-    (void) hc_state;
-    (void) scale_data;
-    (void) base_data;
-    (void) fn_tensor;
-    (void) n_embd;
-    (void) n_hc;
-    (void) sinkhorn_iters;
-    (void) hc_eps;
-    return false;
-#endif
-}
-
 static bool ds4_try_gpu_hc_pre_device(ggml_tensor * working,
                                       ggml_tensor * post,
                                       ggml_tensor * comb,
@@ -4555,7 +4560,7 @@ static bool build_cached_decode_hc_pre_graph(
     ggml_tensor * post_mix = ggml_reshape_2d(out.sg.ctx,
         ggml_view_1d(out.sg.ctx, mix, w.n_hc, (size_t) w.n_hc * mix->nb[0]), w.n_hc, 1);
     ggml_tensor * comb_mix = ggml_reshape_2d(out.sg.ctx,
-        ggml_view_1d(out.sg.ctx, mix, w.n_hc * w.n_hc, (size_t) (2 * w.n_hc) * mix->nb[0]),
+        ggml_view_1d(out.sg.ctx, mix, (int64_t) w.n_hc * w.n_hc, (size_t) (2 * w.n_hc) * mix->nb[0]),
         w.n_hc, w.n_hc);
 
     ggml_tensor * pre_base = ggml_reshape_2d(out.sg.ctx,
@@ -4563,7 +4568,7 @@ static bool build_cached_decode_hc_pre_graph(
     ggml_tensor * post_base = ggml_reshape_2d(out.sg.ctx,
         ggml_view_1d(out.sg.ctx, hc_base, w.n_hc, (size_t) w.n_hc * hc_base->nb[0]), w.n_hc, 1);
     ggml_tensor * comb_base = ggml_reshape_2d(out.sg.ctx,
-        ggml_view_1d(out.sg.ctx, hc_base, w.n_hc * w.n_hc, (size_t) (2 * w.n_hc) * hc_base->nb[0]),
+        ggml_view_1d(out.sg.ctx, hc_base, (int64_t) w.n_hc * w.n_hc, (size_t) (2 * w.n_hc) * hc_base->nb[0]),
         w.n_hc, w.n_hc);
 
     ggml_tensor * pre = ggml_sigmoid(out.sg.ctx,
@@ -5271,36 +5276,6 @@ static ggml_tensor * build_moe_ffn(
     }
 
     return ggml_add(ctx, shared_out, routed_out);
-}
-
-// ─── HC (Hierarchical Controller) Pre ───────────────────────────────────
-// Mixes n_hc residual streams into a single working vector via Sinkhorn.
-
-static ggml_tensor * build_hc_pre(
-        ggml_context * ctx,
-        ggml_tensor * hc_state,      // [n_hc * n_embd] persistent residual
-        const DeepSeek4Weights & w,
-        ggml_tensor * hc_fn,         // [n_hc * n_embd, hc_mix_dim]
-        ggml_tensor * hc_scale,      // [3]
-        ggml_tensor * hc_base,       // [n_hc]
-        int n_tokens) {
-
-    const int n_embd = w.n_embd;
-    const int n_hc   = w.n_hc;
-    (void)n_tokens;
-
-    // RMSNorm over each HC stream independently
-    ggml_tensor * flat = ggml_rms_norm(ctx, hc_state, w.hc_eps);
-
-    // Mix projection: flat → [hc_mix_dim]
-    // hc_mix_dim = 2*n_hc + n_hc*n_hc (pre weights + post gates + combine matrix)
-    ggml_tensor * mix = ggml_mul_mat(ctx, hc_fn, flat);
-
-    // Placeholder: return first HC stream as the working vector
-    ggml_tensor * out = ggml_view_1d(ctx, hc_state, n_embd, 0);
-
-    (void)mix; (void)hc_scale; (void)hc_base; (void)n_hc;
-    return out;
 }
 
 // ─── CPU-side HC for hybrid path ────────────────────────────────────────
@@ -7043,6 +7018,7 @@ struct Ds4FusedVerifyCache {
     void destroy() {
         for (auto & slot : slots) slot.destroy(backend, peer_backend);
         for (auto & value : extra) value.reset();
+        stage.release();
         owner_ctx = nullptr;
         backend = nullptr;
         peer_backend = nullptr;
@@ -10099,6 +10075,23 @@ struct Ds4PagedGatheredRuntime {
     const MoeHybridStorage * hybrid_identity = nullptr;
     ggml_backend_t hybrid_cpu_backend = nullptr;
     ggml_backend_t hybrid_cold_backend = nullptr;
+    PinnedReadbackBatch readback_batch;
+    // Reused per-step scratch buffers for deepseek4_paged_gathered_step.
+    std::vector<int32_t> physical_owner;
+    std::vector<int64_t> physical_logical;
+    std::vector<int64_t> shape_key;
+    struct RatioVariant {
+        uint32_t ratio = 0;
+        uint64_t comp_physical_rows = 0;
+        std::vector<DeepSeek4GatheredLaneRows> rows;
+    };
+    std::vector<RatioVariant> rows_by_variant;
+    std::vector<size_t> layer_variant_idx;
+    std::vector<float> engram_keys;
+    std::vector<float> engram_lane_keys;
+    std::vector<int32_t> pos_batch;
+    std::vector<int32_t> neg_batch;
+    std::vector<int32_t> hash_values;
 };
 
 // A gathered graph's scheduler buffer grows with its lanes' histories (a
@@ -10197,11 +10190,17 @@ bool deepseek4_paged_gathered_step(
         if (previous_position >= 0 && (hybrid || bucket_history ||
                          positions[lane] != previous_position + 1)) return false;
     }
+    auto * rt = static_cast<Ds4PagedGatheredRuntime *>(cache.gathered_runtime);
+    if (!rt) {
+        rt = new (std::nothrow) Ds4PagedGatheredRuntime;
+        if (!rt) return false;
+        cache.gathered_runtime = rt;
+    }
     // Active logical pages must have valid, exclusive physical ownership.
     // Aliasing would make one lane's compressor write mutate another lane's
     // chronological history and is therefore malformed addressing.
-    std::vector<int32_t> physical_owner(cache.plan.physical_blocks, -1);
-    std::vector<int64_t> physical_logical(cache.plan.physical_blocks, -1);
+    rt->physical_owner.assign(cache.plan.physical_blocks, -1);
+    rt->physical_logical.assign(cache.plan.physical_blocks, -1);
     for (uint32_t lane = 0; lane < lanes; ++lane) {
         if (slots[lane] < 0) continue;
         const uint64_t last_block = (uint64_t) positions[lane] / DS4_PAGE_TOKENS;
@@ -10209,11 +10208,11 @@ bool deepseek4_paged_gathered_step(
         for (uint64_t logical = 0; logical <= last_block; ++logical) {
             const int32_t physical = block_tables[(size_t) lane * block_table_stride + logical];
             if (physical < 0 || (uint32_t) physical >= cache.plan.physical_blocks ||
-                (physical_owner[(size_t)physical] >= 0 &&
-                 (physical_owner[(size_t)physical] != slots[lane] ||
-                  physical_logical[(size_t)physical] != (int64_t)logical))) return false;
-            physical_owner[(size_t)physical] = slots[lane];
-            physical_logical[(size_t)physical] = (int64_t)logical;
+                (rt->physical_owner[(size_t)physical] >= 0 &&
+                 (rt->physical_owner[(size_t)physical] != slots[lane] ||
+                  rt->physical_logical[(size_t)physical] != (int64_t)logical))) return false;
+            rt->physical_owner[(size_t)physical] = slots[lane];
+            rt->physical_logical[(size_t)physical] = (int64_t)logical;
         }
     }
     const auto build_t0 = Ds4TimingClock::now();
@@ -10221,12 +10220,6 @@ bool deepseek4_paged_gathered_step(
         "ds4.paged_gathered_step",
         {InferencePhase::Batched, static_cast<int>(lanes), 0, w.n_layer,
          device});
-    auto * rt = static_cast<Ds4PagedGatheredRuntime *>(cache.gathered_runtime);
-    if (!rt) {
-        rt = new (std::nothrow) Ds4PagedGatheredRuntime;
-        if (!rt) return false;
-        cache.gathered_runtime = rt;
-    }
     if (rt->hybrid_identity != hybrid ||
         rt->hybrid_cpu_backend != (hybrid ? hybrid->cpu_backend : nullptr) ||
         rt->hybrid_cold_backend != (hybrid ? hybrid->cold_backend : nullptr)) {
@@ -10243,42 +10236,62 @@ bool deepseek4_paged_gathered_step(
         return false;
     }
 
-    std::vector<std::vector<DeepSeek4GatheredLaneRows>> prepared((size_t) w.n_layer);
-    std::vector<int64_t> key = {0x5041474544LL, (int64_t) lanes,
-                                token_ids ? 1 : 0, hybrid ? 1 : 0,
-                                bucket_history ? 1 : 0};
+    std::vector<int64_t> & key = rt->shape_key;
+    key.clear();
+    key.reserve(5 + (size_t) lanes + (size_t) w.n_layer * lanes * 3);
+    key.push_back(0x5041474544LL);
+    key.push_back((int64_t) lanes);
+    key.push_back(token_ids ? 1 : 0);
+    key.push_back(hybrid ? 1 : 0);
+    key.push_back(bucket_history ? 1 : 0);
     for (uint32_t lane = 0; lane < lanes; ++lane) key.push_back(slots[lane]);
-    // The gathered lane rows depend on the layer only through its compress
-    // ratio, so prepare each distinct ratio once per round and copy; the
-    // per-layer copies are still padded independently below.
-    std::vector<std::pair<uint32_t, std::vector<DeepSeek4GatheredLaneRows>>> rows_by_ratio;
+    // The gathered lane rows depend on a layer only through its compress ratio
+    // and (when bucketed) its compressed source's physical row cap. Prepare and
+    // pad each distinct variant once per round and index layers into them
+    // without deep-copying across all layers on warm graph hits.
+    size_t n_variants = 0;
+    rt->layer_variant_idx.resize((size_t) w.n_layer);
     for (int il = 0; il < w.n_layer; ++il) {
         const uint32_t ratio = cache.layers[(size_t) il].ratio;
-        auto rows_it = std::find_if(rows_by_ratio.begin(), rows_by_ratio.end(),
-                                    [&](const auto & entry) { return entry.first == ratio; });
-        if (rows_it == rows_by_ratio.end()) {
-            rows_by_ratio.emplace_back(ratio, std::vector<DeepSeek4GatheredLaneRows>{});
-            rows_it = rows_by_ratio.end() - 1;
+        const uint64_t comp_phys = (bucket_history && ratio > 0)
+            ? ds4_comp_cache(cache, w, il).physical_rows : 0;
+        size_t v_idx = n_variants;
+        for (size_t v = 0; v < n_variants; ++v) {
+            if (rt->rows_by_variant[v].ratio == ratio &&
+                rt->rows_by_variant[v].comp_physical_rows == comp_phys) {
+                v_idx = v;
+                break;
+            }
+        }
+        if (v_idx == n_variants) {
+            if (n_variants == rt->rows_by_variant.size()) {
+                rt->rows_by_variant.emplace_back();
+            }
+            auto & var = rt->rows_by_variant[n_variants++];
+            var.ratio = ratio;
+            var.comp_physical_rows = comp_phys;
             if (!prepare_deepseek4_gathered_lane_rows(
                     slots, positions, lanes, block_tables, block_table_stride,
-                    cache.plan.physical_blocks, ratio, rows_it->second)) return false;
-        }
-        prepared[(size_t) il] = rows_it->second;
-        for (auto & row : prepared[(size_t) il]) {
+                    cache.plan.physical_blocks, ratio, var.rows)) return false;
             if (bucket_history) {
-                row.raw_history.resize(
-                    (size_t) ds4_padded_gathered_raw_rows(
-                        (int) row.raw_history_valid),
-                    0);
+                for (auto & row : var.rows) {
+                    row.raw_history.resize(
+                        (size_t) ds4_padded_gathered_raw_rows(
+                            (int) row.raw_history_valid),
+                        0);
+                    if (ratio > 0) {
+                        row.compressed_history.resize(
+                            (size_t) ds4_padded_comp_rows(
+                                (int) row.compressed_history_valid,
+                                // Readers pad to their kv source rows.
+                                (int) comp_phys),
+                            0);
+                    }
+                }
             }
-            if (bucket_history && ratio > 0) {
-                row.compressed_history.resize(
-                    (size_t) ds4_padded_comp_rows(
-                        (int) row.compressed_history_valid,
-                        // Readers pad to their kv source rows.
-                        (int) ds4_comp_cache(cache, w, il).physical_rows),
-                    0);
-            }
+        }
+        rt->layer_variant_idx[(size_t) il] = v_idx;
+        for (const auto & row : rt->rows_by_variant[v_idx].rows) {
             key.push_back((int64_t) row.raw_history.size());
             key.push_back((int64_t) row.compressed_history.size());
             // The gathered graph's topology depends on the lane's position only
@@ -10327,11 +10340,16 @@ bool deepseek4_paged_gathered_step(
         fg = &vc.slots[pick]; ex = &vc.extra[pick];
         fg->release_for_rebuild(vc.backend, vc.peer_backend);
         ex->reset();
+        std::vector<std::vector<DeepSeek4GatheredLaneRows>> prepared((size_t) w.n_layer);
+        for (int il = 0; il < w.n_layer; ++il) {
+            prepared[(size_t) il] = rt->rows_by_variant[rt->layer_variant_idx[(size_t) il]].rows;
+        }
+        std::vector<int64_t> owned_key = key;
         if (!ds4_build_fused_verify_graph(
                 mc, *fg, *ex, backend, w, nullptr,
                 rt->model.hc_layer_weights, rt->model.hc_output_weights,
                 rt->model.hash_routing_tables, 0, (int) lanes,
-                token_ids != nullptr, {}, hybrid, /*vocab_split=*/false, std::move(key),
+                token_ids != nullptr, {}, hybrid, /*vocab_split=*/false, std::move(owned_key),
                 &cache, &prepared, bucket_history, /*engram_upload=*/nullptr, &vc.stage)) {
             std::fprintf(stderr,
                 "[deepseek4-paged] failed to build gathered graph "
@@ -10355,6 +10373,7 @@ bool deepseek4_paged_gathered_step(
     add_stage(ex->paged_i32);
     add_stage(ex->paged_i64);
     add_stage(ex->paged_gather);
+    add_stage(fg->identity_rows);
     if (bucket_history) add_stage(fg->mask_bundle);
     if (token_ids) {
         for (const ggml_tensor * ids : fg->hash_ids) add_stage(ids);
@@ -10373,33 +10392,32 @@ bool deepseek4_paged_gathered_step(
         const DeepSeek4EngramRuntime & engram = *w.engram_runtime;
         const size_t width = engram.key_floats();
         if (cache.engram_tokens.size() < cache.plan.slots) cache.engram_tokens.resize(cache.plan.slots);
-        std::vector<float> keys((size_t) engram.n_layers() * lanes * width, 0.0f);
-        std::vector<float> lane_keys;
+        rt->engram_keys.assign((size_t) engram.n_layers() * lanes * width, 0.0f);
         for (uint32_t lane = 0; lane < lanes; ++lane) {
             if (slots[lane] < 0) continue;
             if (!ds4_engram_read_keys(w, cache.engram_tokens[(size_t) slots[lane]], token_ids ? token_ids + lane : nullptr,
-                                      (int) positions[lane], 1, lane_keys, telemetry)) {
+                                      (int) positions[lane], 1, rt->engram_lane_keys, telemetry)) {
                 return false;
             }
             for (int e = 0; e < engram.n_layers(); ++e) {
-                std::memcpy(keys.data() + ((size_t) e * lanes + lane) * width,
-                            lane_keys.data() + (size_t) e * width, width * sizeof(float));
+                std::memcpy(rt->engram_keys.data() + ((size_t) e * lanes + lane) * width,
+                            rt->engram_lane_keys.data() + (size_t) e * width, width * sizeof(float));
             }
         }
-        set_paged_input(ex->engram_keys, keys.data(), sizeof(float) * keys.size());
+        set_paged_input(ex->engram_keys, rt->engram_keys.data(), sizeof(float) * rt->engram_keys.size());
     }
     // The shared Q/KV prologue rotates all gathered lanes at once. Padding
     // lanes use position zero, matching their passive prepared row record.
     {
-        std::vector<int32_t> pos_batch(lanes, 0);
-        std::vector<int32_t> neg_batch(lanes, 0);
+        rt->pos_batch.assign(lanes, 0);
+        rt->neg_batch.assign(lanes, 0);
         for (uint32_t lane = 0; lane < lanes; ++lane) {
             if (slots[lane] < 0) continue;
-            pos_batch[lane] = (int32_t) positions[lane];
-            neg_batch[lane] = -(int32_t) positions[lane];
+            rt->pos_batch[lane] = (int32_t) positions[lane];
+            rt->neg_batch[lane] = -(int32_t) positions[lane];
         }
-        set_paged_input(ex->pos_q, pos_batch.data(), sizeof(int32_t) * lanes);
-        set_paged_input(ex->neg_q, neg_batch.data(), sizeof(int32_t) * lanes);
+        set_paged_input(ex->pos_q, rt->pos_batch.data(), sizeof(int32_t) * lanes);
+        set_paged_input(ex->neg_q, rt->neg_batch.data(), sizeof(int32_t) * lanes);
     }
 
     auto & bundle_i32 = ex->bundle_i32;
@@ -10419,8 +10437,9 @@ bool deepseek4_paged_gathered_step(
     size_t pi = 0;
     for (int il = 0; il < w.n_layer; ++il) {
         const int ratio = (int) cache.layers[(size_t) il].ratio;
+        const auto & layer_rows = rt->rows_by_variant[rt->layer_variant_idx[(size_t) il]].rows;
         for (uint32_t lane = 0; lane < lanes; ++lane, ++pi) {
-            const auto & row = prepared[(size_t) il][lane];
+            const auto & row = layer_rows[lane];
             const auto & px = ex->paged[pi];
             if (px.i32_base < 0 || px.i64_base < 0) return false;
             const int32_t pos = (int32_t) row.position;
@@ -10438,17 +10457,19 @@ bool deepseek4_paged_gathered_step(
                 px.raw_off - ex->paged[(size_t) il * lanes].raw_off + row.raw_history.size();
             bundle_i64[(size_t) px.i64_base + 0] =
                 std::max<int64_t>(row.raw_scatter, 0);
-            if (ratio > 0 && px.comp_off >= 0) {
-                if (px.comp_off + px.comp_n > ex->paged_gather_n ||
-                    (int64_t) row.compressed_history.size() > px.comp_n) {
-                    return false;
-                }
-                for (size_t i = 0; i < row.compressed_history.size(); ++i) {
-                    const int32_t value =
-                        (int32_t) row.compressed_history[i];
-                    bundle_gather[(size_t) px.comp_off + i] = value;
-                    if (px.index_off >= 0) {
-                        bundle_gather[(size_t) px.index_off + i] = value;
+            if (ratio > 0) {
+                if (px.comp_off >= 0) {
+                    if (px.comp_off + px.comp_n > ex->paged_gather_n ||
+                        (int64_t) row.compressed_history.size() > px.comp_n) {
+                        return false;
+                    }
+                    for (size_t i = 0; i < row.compressed_history.size(); ++i) {
+                        const int32_t value =
+                            (int32_t) row.compressed_history[i];
+                        bundle_gather[(size_t) px.comp_off + i] = value;
+                        if (px.index_off >= 0) {
+                            bundle_gather[(size_t) px.index_off + i] = value;
+                        }
                     }
                 }
                 const int64_t cw = std::max<int64_t>(row.compressed_scatter, 0);
@@ -10488,19 +10509,29 @@ bool deepseek4_paged_gathered_step(
         set_paged_input(fg->mask_bundle, mask_values.data(),
                         mask_values.size() * sizeof(float));
     }
+    if (fg->identity_rows) {
+        static thread_local std::vector<int32_t> paged_identity;
+        const size_t n_id = (size_t) fg->identity_rows->ne[0];
+        if (paged_identity.size() != n_id) {
+            paged_identity.resize(n_id);
+            for (size_t i = 0; i < n_id; ++i) paged_identity[i] = (int32_t) i;
+        }
+        set_paged_input(fg->identity_rows, paged_identity.data(),
+                        paged_identity.size() * sizeof(int32_t));
+    }
     if (token_ids) {
         for (int il = 0; il < w.n_layer; ++il) {
             ggml_tensor * ids = fg->hash_ids[(size_t) il]; if (!ids) continue;
-            std::vector<int32_t> values((size_t) ids->ne[0] * lanes);
+            rt->hash_values.resize((size_t) ids->ne[0] * lanes);
             for (uint32_t lane = 0; lane < lanes; ++lane) {
                 const int32_t * src = hash_routing_row(rt->model.hash_routing_tables[(size_t) il],
                                                        slots[lane] < 0 ? 0 : token_ids[lane],
                                                        w.n_expert_used);
                 if (!src) return false;
-                std::memcpy(values.data() + lane * ids->ne[0], src,
+                std::memcpy(rt->hash_values.data() + lane * ids->ne[0], src,
                             (size_t) ids->ne[0] * sizeof(int32_t));
             }
-            set_paged_input(ids, values.data(), values.size() * sizeof(int32_t));
+            set_paged_input(ids, rt->hash_values.data(), rt->hash_values.size() * sizeof(int32_t));
         }
     }
     // Monolithic exact serving reuses a gathered graph for only a few rounds
@@ -10533,8 +10564,8 @@ bool deepseek4_paged_gathered_step(
     const auto read_t0 = Ds4TimingClock::now();
     ds4_fused_consume_route_diagnostics(*fg, hybrid, routing_stats, slots);
     out_argmax.resize(lanes);
-    ggml_backend_tensor_get(ex->argmax, out_argmax.data(), 0,
-                            out_argmax.size() * sizeof(int32_t));
+    rt->readback_batch.clear();
+    rt->readback_batch.add(ex->argmax, 0, out_argmax.size() * sizeof(int32_t), out_argmax.data());
 
     const uint32_t requested_logits = static_cast<uint32_t>(std::count_if(
         logit_lanes, logit_lanes + lanes,
@@ -10542,22 +10573,25 @@ bool deepseek4_paged_gathered_step(
     if (requested_logits == 0) {
         out_logits.clear();
     } else {
-        out_logits.assign((size_t) w.n_vocab * lanes, 0.0f);
+        out_logits.resize((size_t) w.n_vocab * lanes);
         const size_t row_bytes = (size_t) w.n_vocab * sizeof(float);
         if (requested_logits == lanes) {
-            ggml_backend_tensor_get(
-                fg->logits, out_logits.data(), 0,
-                out_logits.size() * sizeof(float));
+            rt->readback_batch.add(fg->logits, 0, (size_t) lanes * row_bytes, out_logits.data());
         } else {
             for (uint32_t lane = 0; lane < lanes; ++lane) {
-                if (!logit_lanes[lane]) continue;
-                ggml_backend_tensor_get(
-                    fg->logits,
-                    out_logits.data() + (size_t) lane * w.n_vocab,
-                    (size_t) lane * fg->logits->nb[1], row_bytes);
+                float * dst_row = out_logits.data() + (size_t) lane * w.n_vocab;
+                if (!logit_lanes[lane]) {
+                    std::fill_n(dst_row, w.n_vocab, 0.0f);
+                    continue;
+                }
+                rt->readback_batch.add(
+                    fg->logits, (size_t) lane * fg->logits->nb[1], row_bytes, dst_row);
             }
         }
     }
+    // ds4_fused_graph_compute already synchronized compute, so vc.stage has no
+    // uploads in flight and can coalesce all D2H readbacks into one sync.
+    rt->readback_batch.execute(backend, vc.stage, nullptr, /*already_synced_compute=*/true);
     for (uint32_t lane = 0; lane < lanes; ++lane) {
         if (slots[lane] >= 0) continue;
         if (!out_logits.empty()) {
@@ -11177,18 +11211,7 @@ bool deepseek4_step_layer_range(
             // primary VRAM to make the next 2K-token attention arena fail,
             // especially when the full cold verifier stack is duplicated.
             moe_hybrid->release_graph_caches();
-            if (moe_hybrid->prefill_route_alloc) {
-                ggml_gallocr_free(moe_hybrid->prefill_route_alloc);
-                moe_hybrid->prefill_route_alloc = nullptr;
-            }
-            if (moe_hybrid->prefill_hot_alloc) {
-                ggml_gallocr_free(moe_hybrid->prefill_hot_alloc);
-                moe_hybrid->prefill_hot_alloc = nullptr;
-            }
-            if (moe_hybrid->prefill_cold_alloc) {
-                ggml_gallocr_free(moe_hybrid->prefill_cold_alloc);
-                moe_hybrid->prefill_cold_alloc = nullptr;
-            }
+            moe_hybrid->release_prefill_arenas();
         }
         // Gallocr teardown does not return cached operator temporaries to
         // the driver. Retire backend captures/memos and trim free pool blocks
@@ -11574,11 +11597,12 @@ bool deepseek4_step_layer_range(
                          "[deepseek4-prefill-trace] layer=%d attention begin\n",
                          il);
         }
+        const bool engram_layer = w.engram_runtime && w.engram_runtime->layer_index(il) >= 0;
         // The residual copies stay in host memory on the staggered pre-mix
         // paths, the only ones a model with Engram layers takes.
         bool engram_done_on_device = false;
         if (ds4_engram_on_device() && !engram_keys.empty() && use_backend_prefill_hc && hc_state_backend &&
-            w.engram_runtime && w.engram_runtime->layer_index(il) >= 0) {
+            engram_layer) {
             if (hc_state_backend != prefill_hc_post_graph.residual_hc) {
                 ggml_backend_tensor_copy(hc_state_backend, prefill_hc_post_graph.residual_hc);
                 hc_state_backend = prefill_hc_post_graph.residual_hc;
@@ -11590,7 +11614,8 @@ bool deepseek4_step_layer_range(
             }
             engram_done_on_device = true;
         }
-        if (!engram_done_on_device && !engram_keys.empty() && use_backend_prefill_hc && hc_state_backend) {
+        if (engram_layer && !engram_done_on_device && !engram_keys.empty() && use_backend_prefill_hc &&
+            hc_state_backend) {
             // Engram adds to the residual on the host: bring it over and back.
             ggml_backend_tensor_get(hc_state_backend, hc_state.data(), 0, sizeof(float) * hc_state.size());
         }
@@ -11603,7 +11628,8 @@ bool deepseek4_step_layer_range(
             }
             return false;
         }
-        if (!engram_done_on_device && !engram_keys.empty() && use_backend_prefill_hc && hc_state_backend) {
+        if (engram_layer && !engram_done_on_device && !engram_keys.empty() && use_backend_prefill_hc &&
+            hc_state_backend) {
             ggml_backend_tensor_set(prefill_hc_post_graph.residual_hc, hc_state.data(), 0,
                                     sizeof(float) * hc_state.size());
             hc_state_backend = prefill_hc_post_graph.residual_hc;
@@ -13213,20 +13239,7 @@ void deepseek4_release_prefill_scratch(
         ds4_layer_major_meta_arena.shrink_to_fit();
         ds4_layer_major_meta_owner = nullptr;
     }
-    if (moe_hybrid) {
-        if (moe_hybrid->prefill_route_alloc) {
-            ggml_gallocr_free(moe_hybrid->prefill_route_alloc);
-            moe_hybrid->prefill_route_alloc = nullptr;
-        }
-        if (moe_hybrid->prefill_hot_alloc) {
-            ggml_gallocr_free(moe_hybrid->prefill_hot_alloc);
-            moe_hybrid->prefill_hot_alloc = nullptr;
-        }
-        if (moe_hybrid->prefill_cold_alloc) {
-            ggml_gallocr_free(moe_hybrid->prefill_cold_alloc);
-            moe_hybrid->prefill_cold_alloc = nullptr;
-        }
-    }
+    if (moe_hybrid) moe_hybrid->release_prefill_arenas();
 
     static const bool report_release = [] {
         const char * value = std::getenv("LUCE_DS4_TIMING");
@@ -13410,7 +13423,7 @@ static ggml_tensor * build_dspark_attention(
 
     // ── Scores + sink softmax (full visibility, no causal mask) ─────
     if (!context) {
-        ggml_tensor * q_flat = ggml_reshape_2d(ctx, q, head_dim, n_head * block);
+        ggml_tensor * q_flat = ggml_reshape_2d(ctx, q, head_dim, (int64_t) n_head * block);
         ggml_tensor * scores = ggml_mul_mat(ctx, kv_attn, q_flat);    // [n_attn, n_head*block]
         scores = ggml_scale(ctx, scores, 1.0f / sqrtf((float) head_dim));
         if (attn_mask) {
@@ -13422,11 +13435,11 @@ static ggml_tensor * build_dspark_attention(
         ggml_tensor * probs = nullptr;
         if (sinks) {
             ggml_tensor * sink = ggml_reshape_2d(ctx, sinks, 1, n_head);
-            ggml_tensor * sink_shape = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 1, n_head * block);
+            ggml_tensor * sink_shape = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 1, (int64_t) n_head * block);
             sink = ggml_repeat(ctx, sink, sink_shape);
             ggml_tensor * sws = ggml_concat(ctx, scores, sink, 0);    // [n_attn+1, n_head*block]
             ggml_tensor * pws = ggml_soft_max(ctx, sws);
-            probs = ggml_view_2d(ctx, pws, n_attn, n_head * block, pws->nb[1], 0);
+            probs = ggml_view_2d(ctx, pws, n_attn, (int64_t) n_head * block, pws->nb[1], 0);
         } else {
             probs = ggml_soft_max(ctx, scores);
         }
@@ -13439,7 +13452,7 @@ static ggml_tensor * build_dspark_attention(
     context = build_tail_rope_3d(ctx, context, neg_block, n_rot, head_dim, n_head, block,
                                  rope_freq, rope_scale, rope_ext, rope_attn,
                                  w.rope_yarn_beta_fast, w.rope_yarn_beta_slow, rope_orig);
-    ggml_tensor * attn_out = ggml_reshape_2d(ctx, context, head_dim * n_head, block);
+    ggml_tensor * attn_out = ggml_reshape_2d(ctx, context, (int64_t) head_dim * n_head, block);
     const int heads_per_group = n_head_all / n_out_group;
     const int group_dim = head_dim * heads_per_group;
     const int n_groups = head_split ? n_head / heads_per_group : n_out_group;
@@ -13454,7 +13467,7 @@ static ggml_tensor * build_dspark_attention(
     }
     ggml_tensor * attn_low = ggml_mul_mat(ctx, out_a_3d, attn_out);      // [n_lora_o, block, n_groups]
     attn_low = ggml_cont(ctx, ggml_permute(ctx, attn_low, 0, 2, 1, 3));  // [n_lora_o, n_groups, block]
-    attn_low = ggml_reshape_2d(ctx, attn_low, n_lora_o * n_groups, block);
+    attn_low = ggml_reshape_2d(ctx, attn_low, (int64_t) n_lora_o * n_groups, block);
     ggml_tensor * out_b_w = head_split
         ? ggml_view_2d(ctx, L.attn_output_b, (int64_t) n_lora_o * n_groups,
                        L.attn_output_b->ne[1], L.attn_output_b->nb[1],

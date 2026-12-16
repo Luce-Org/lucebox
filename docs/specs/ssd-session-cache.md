@@ -1,6 +1,6 @@
 # One SSD session cache for every model
 
-A design spec for extending the disk session cache (`server/src/server/kv/`,
+A design spec for extending the disk session cache (`server/src/common/kv/`,
 described in `server/docs/PREFIX_CACHE.md`, "Disk Session Cache") so that
 the models and serving paths that ran without it keep their sessions on the
 SSD, and so that several `luce_server` processes on one machine share one
@@ -25,7 +25,7 @@ cache directory with one budget.
 ## 2. Engines on the SSD
 
 The concurrent `qwen4exp` engine keeps its checkpoints in the backend's
-snapshot slots (`Qwen4ExpSeqEngine::use_backend_snapshots`), as the qwen35
+snapshot slots (`Qwen4ExpBatchEngine::use_backend_snapshots`), as the qwen35
 engine does: checkpoint id N is snapshot slot N-1, and the disk-staging id is
 the last slot. The disk reader and writer that serve qwen35 then serve it
 unchanged.

@@ -67,13 +67,13 @@ static __global__ void gated_rms_norm2_f16_kernel(const float * x, const float *
 // combination (what block_reduce's second stage computes over [p0..p3, 0, ...]) reproduce gated_rms_norm2_f16_kernel
 // bit for bit, with no LDS and no block barrier. 8 waves per block. (A wave-per-row version of the gamma == NULL
 // 256-wide gate was measured slower than the block kernel on gfx1151, 1.90 vs 1.54 ms at T=4131, so it was dropped.)
-template <int ROWS>
-static __global__ void __launch_bounds__(256) gated_rms_norm_wave_kernel(const float * __restrict__ x,
+template <int ROWS, int WAVES_PER_BLK = 8>
+static __global__ void __launch_bounds__(WAVES_PER_BLK * 32) gated_rms_norm_wave_kernel(const float * __restrict__ x,
         const float * __restrict__ gamma, const float * __restrict__ z, half * __restrict__ dst, const int ncols,
         const int nh, const int64_t n_rows, const int64_t x_s1, const int64_t x_s2, const int64_t z_sh,
         const int64_t z_st, const int gamma_rows, const float eps) {
     const int lane = threadIdx.x & 31;
-    const int64_t row0 = ((int64_t) blockIdx.x * 8 + (threadIdx.x >> 5)) * ROWS;
+    const int64_t row0 = ((int64_t) blockIdx.x * WAVES_PER_BLK + (threadIdx.x >> 5)) * ROWS;
     for (int r = 0; r < ROWS; ++r) {
         const int64_t row = row0 + r;
         if (row >= n_rows) return;
@@ -118,12 +118,21 @@ static bool gated_norm_wave_enabled() {
 static void gated_rms_norm_f16_launch(bool wave, const float * x, const float * gamma, const float * z, half * dst,
         int ncols, int nh, int T, int64_t x_s1, int64_t x_s2, int64_t z_sh, int64_t z_st, int gamma_rows, float eps,
         cudaStream_t stream) {
-    constexpr int ROWS = 4;
     const int64_t n_rows = (int64_t) nh * T;
-    const unsigned blocks = (unsigned) ((n_rows + 8 * ROWS - 1) / (8 * ROWS));
     if (wave && gamma && ncols == 128) {
-        gated_rms_norm_wave_kernel<ROWS><<<blocks, 256, 0, stream>>>(
-            x, gamma, z, dst, ncols, nh, n_rows, x_s1, x_s2, z_sh, z_st, gamma_rows, eps);
+        if (T <= 16) {
+            constexpr int ROWS = 1;
+            constexpr int WAVES = 2;
+            const unsigned blocks = (unsigned) ((n_rows + WAVES * ROWS - 1) / (WAVES * ROWS));
+            gated_rms_norm_wave_kernel<ROWS, WAVES><<<blocks, WAVES * 32, 0, stream>>>(
+                x, gamma, z, dst, ncols, nh, n_rows, x_s1, x_s2, z_sh, z_st, gamma_rows, eps);
+        } else {
+            constexpr int ROWS = 4;
+            constexpr int WAVES = 8;
+            const unsigned blocks = (unsigned) ((n_rows + WAVES * ROWS - 1) / (WAVES * ROWS));
+            gated_rms_norm_wave_kernel<ROWS, WAVES><<<blocks, WAVES * 32, 0, stream>>>(
+                x, gamma, z, dst, ncols, nh, n_rows, x_s1, x_s2, z_sh, z_st, gamma_rows, eps);
+        }
     } else if (gamma && ncols <= 128) {
         gated_rms_norm2_f16_kernel<<<dim3((unsigned) ((nh + 1) / 2), (unsigned) T, 1), 256, 0, stream>>>(
             x, gamma, z, dst, ncols, nh, x_s1, x_s2, z_sh, z_st, gamma_rows, eps);

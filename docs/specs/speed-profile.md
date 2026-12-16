@@ -72,9 +72,8 @@ AR decode, and different GEMM shapes reduce in a different order. IEEE FP is
 non-associative, so when the top-2 logits sit within epsilon the argmax tie can flip —
 one token diverges and everything after it follows. See
 `server/src/qwen35/qwen35_backend.cpp` ("different GPU batch sizes → FP-nondeterministic
-state divergence → different greedy output") and `server/eval/README.md`, which runs an
-identical `baseline_2` config precisely because "cache-induced divergence and intrinsic
-noise are indistinguishable."
+state divergence → different greedy output"), which is why cache-induced divergence and
+intrinsic noise are otherwise indistinguishable.
 
 So the gate runs a **determinism control**: a second, identical-config AR pass (reusing
 the AR baseline run — no extra GPU cost). For each prompt:
@@ -160,4 +159,10 @@ The comparison is a JSON round-trip:
    is marked **noisy / overlap** instead, so reviewers don't chase jitter.
 
 Both runs must use the same parameters for the delta to be a valid signal (see the
-**Rule** under *Parameters* above).
+**Rule** under *Parameters* above). The profiler checks this: if the baseline's
+`n_gen`, `budget`, `reps`, model files, prompt tokens (a hash of the prompt set as
+tokenized, so it also catches a different `--tokenizer`), GPU, driver or power limit
+differ from the current run, or either run did not record one of them, the report
+marks the delta **not comparable** and reports no regression. A manual promotion run
+then fails until the baseline is re-seeded. Baselines recorded before the prompt-token
+hash existed need one re-seed.

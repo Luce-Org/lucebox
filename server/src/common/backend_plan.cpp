@@ -132,6 +132,7 @@ BackendPreparation BackendPlanBuilder::resolve(
     plan.model_.path = std::move(args.model_path);
     plan.model_.mmproj_path = std::move(args.mmproj_path);
     plan.model_.mmproj_device = std::move(args.mmproj_device);
+    plan.model_.ple_path = std::move(args.ple_path);
     plan.model_.metadata = std::move(model);
 
     plan.placement_.target = std::move(args.device);
@@ -145,6 +146,7 @@ BackendPreparation BackendPlanBuilder::resolve(
     plan.cache_.paged_attention = args.paged_attention;
     plan.cache_.kv_pool_tokens = args.kv_pool_tokens;
     plan.cache_.kv_pool_reserve_bytes = args.kv_pool_reserve_bytes;
+    plan.cache_.kvflash_drafter_gpu = args.kvflash_drafter_gpu;
     plan.cache_.pflash_reserve_gpu = args.pflash_reserve_gpu;
     plan.cache_.pflash_reserve_bytes = args.pflash_reserve_bytes;
     plan.cache_.pflash_reserve_bytes_per_token = args.pflash_reserve_bytes_per_token;
@@ -169,12 +171,15 @@ BackendPreparation BackendPlanBuilder::resolve(
     plan.speculation_.use_feature_mirror = args.use_feature_mirror;
 
     plan.execution_.stream_fd = args.stream_fd;
-    // Resolve qwen4exp auto sizing after weights and the configured cache load.
-    plan.execution_.chunk =
-        plan.model_.metadata.arch == "qwen4exp" && !args.chunk_set ? 0 : args.chunk;
+    // Resolve qwen4exp/inkling2 auto chunk sizing after weights and the configured cache load.
+    const bool arch_auto_chunk =
+        plan.model_.metadata.arch == "qwen4exp" ||
+        arch_is_inkling2_family(plan.model_.metadata.arch);
+    plan.execution_.chunk = arch_auto_chunk && !args.chunk_set ? 0 : args.chunk;
     plan.execution_.max_concurrency = args.max_concurrency;
     plan.execution_.prefill_mode = args.ds4_prefill_mode;
     plan.execution_.expert_top_k = args.ds4_expert_top_k;
+    plan.execution_.verify_expert_budget = args.verify_expert_budget;
     plan.execution_.fused_decode = args.ds4_fused_decode;
     plan.execution_.fused_verify_f16_kv =
         args.ds4_fused_verify_f16_kv;

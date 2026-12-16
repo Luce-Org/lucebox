@@ -140,8 +140,8 @@ hf download unsloth/Qwen3.6-27B-GGUF Qwen3.6-27B-Q4_K_M.gguf --local-dir models/
 # 2. matched 3.6 draft (GGUF, used by default by scripts/run.py and luce_server)
 hf download Lucebox/Qwen3.6-27B-DFlash-GGUF dflash-draft-3.6-q4_k_m.gguf --local-dir models/draft/
 
-# 3. bench
-LUCE_TARGET=models/Qwen3.6-27B-Q4_K_M.gguf python3 scripts/bench_he.py --n-gen 128
+# 3. smoke generate
+LUCE_TARGET=models/Qwen3.6-27B-Q4_K_M.gguf python3 scripts/run.py --prompt "def fibonacci(n):"
 ```
 
 The default draft path is discovered under `models/draft/`. Scripts prefer `dflash-draft-*.gguf`, then any `.gguf`, then `model.safetensors`. Explicit `.gguf` and safetensors drafts still work via `LUCE_DRAFT` / `--draft`; qwen35-compatible targets remain swappable via `LUCE_TARGET` / `--target`.
@@ -212,13 +212,11 @@ New PFlash flags:
 | `--prefill-upstream-key <KEY>` | Bearer token sent to the upstream. |
 | `--prefill-upstream-model <NAME>` | Model name sent on forwarded requests. |
 
-Then point OpenAI-compatible clients at `http://127.0.0.1:18080/v1`, or probe
-the server with:
+Then point OpenAI-compatible clients at `http://127.0.0.1:18080/v1`, or run the
+HTTP integration tests against it:
 
 ```bash
-python3 ../harness/client_test_runner.py probe \
-  --url http://127.0.0.1:18080 \
-  --clients all
+pytest test/python/test_server_integration.py -v --base-url http://127.0.0.1:18080
 ```
 
 On fragile external RTX links, use the same conservative NVIDIA profile as the
@@ -321,8 +319,8 @@ See the [current six-expert Strix Halo profile](https://www.lucebox.com/blog/dee
 | `--cache-type-k <type>` | model and backend default | K-cache type: `f16`, `bf16`, `q4_0`, `q4_1`, `q5_0`, `q5_1`, `q8_0`, or `tq3_0`. |
 | `--cache-type-v <type>` | model and backend default | V-cache type using the same choices. |
 | `--kvflash <tokens\|auto>` | off | Enable bounded KV residency. |
-| `--kvflash-policy drafter\|lru\|qk` | `drafter` | Choose the KVFlash residency policy. |
-| `--kvflash-tau <N>` | `64` | Drafter-policy reselect interval. |
+| `--kvflash-policy drafter\|lru` | `drafter` | Choose the KVFlash residency policy (`drafter` enables mode 5 PFlash v3 recall on `qwen35`; `lru` disables recall). |
+| `--kvflash-tau <N>` | `64` | Drafter-policy decode reselect interval (used by non-qwen35 models and qwen35 layer-split). |
 | `--prefix-cache-slots <N>` | `32` | In-memory prefix-cache slots; `0` disables. |
 | `--prefix-cache-max-mib <auto\|MiB>` | `auto` | Resident RAM limit for single-sequence prefix snapshots (Qwen and DeepSeek4); `auto` keeps room for three snapshots at `--max-ctx`, at most a quarter of available memory; `0` is unlimited. See [docs/PREFIX_CACHE.md](docs/PREFIX_CACHE.md#configuration). |
 | `--concurrent-prefix-cache-max-mib <MiB>` | auto | Resident RAM limit for copied concurrent paged prefix checkpoints. `auto` sizes it when the scheduler starts: 2 x `--max-concurrency` + 1 checkpoints at `--max-ctx`, at least 4096 MiB (the former default); above that, at most 1/4 of available memory. `0` is unlimited. |
@@ -330,7 +328,7 @@ See the [current six-expert Strix Halo profile](https://www.lucebox.com/blog/dee
 | `--no-agent-turn-cache` | | Turn that replay off. |
 | `--prefill-cache-slots <N>` | `0` | Full-prompt cache slots. |
 | `--paged-attention` | off | Enable paged KV for supported Qwen targets (16-token blocks) or DeepSeek4 on Strix Halo and R9700 plus Strix Halo (128-token pages). DeepSeek4 paged serving is AR-only. |
-| `--max-concurrency <N>` | `1` | Maximum concurrent decode sequences. Qwen supports up to 64; DeepSeek4 supports up to 6. Values above 1 enable paged attention. |
+| `--max-concurrency <N>` | `1` | Maximum concurrent decode sequences (`1..10`; streamed DeepSeek4 placements such as `ds41-halo` support up to `8`). Values above 1 enable paged attention. |
 | `--admission-coalesce-ms <N>` | `20` | Idle-to-busy batching window from 0 through 1000 ms. |
 | `--kv-pool-tokens <N>` | auto | Shared physical K/V capacity for concurrent serving, rounded to the backend page size. |
 | `--decode-kv-offload-mb <auto\|N>` | `auto` | Automatically size the RAM budget for active KV suspension; `N` sets a per-model cap in MiB, `0` disables. Applies to concurrent serving. |
@@ -353,6 +351,27 @@ are allocation caps; no RAM is reserved until a request is suspended.
 
 Linux uses `MemAvailable`, bounded by the current cgroup v2 and its visible
 ancestors' remaining memory limits. Windows uses available physical RAM.
+
+#### How HTTP Unified PFlash v3 cooperates with concurrent KVFlash Mode 5
+
+When concurrent paged serving runs with both `--pflash on` (using the default adaptive
+release profile: `8K` threshold, `0.45→0.24` curve, `seg-reranker.gguf`, and `ViewStore`
+multi-turn recall) and `--kvflash` Mode 5 (`--kvflash-policy drafter` + `TF-Rewind`),
+the two systems split responsibilities cleanly so the `0.8B` drafter never runs twice on
+divergent streams:
+
+1. **Localized prompts (`eff < 0.58`, rewritten by PFlash v3):** HTTP Unified PFlash v3
+   scores and compresses the prompt once on `hip:1` (~3–4× shorter target prefill) while
+   retaining all dropped units in `ViewStore` for Turn-2+ recall and prefix-cache reuse.
+   `Qwen35BatchEngine` skips Mode 5's duplicate `0.8B` drafter pass on compressed prompts
+   and manages KVFlash's VRAM pool directly via **GPU-K2 exact-mass `TF-Rewind`** (~60 ms,
+   zero `hip:1` drafter contention).
+2. **Diffuse prompts (`eff >= 0.58`, served whole via adaptive bypass) or `< 8K` prompts:**
+   The raw prompt is served uncompressed, and Mode 5 + `TF-Rewind` manages KVFlash's
+   lossless Q8 host archive as usual.
+3. **Avoid overriding `--prefill-keep-ratio` / `--prefill-threshold` manually** when using
+   PFlash v3 with KVFlash, as explicit overrides disable `pflash_adaptive_keep` and its
+   automatic diffuse-prompt bypass.
 Unknown memory reporting (including cgroup v1 memory control) disables
 automatic offload; an explicit MiB cap remains available. The resolved byte
 cap is logged at startup and exposed in `/props` under
@@ -860,10 +879,6 @@ python3 examples/chat.py
 # OpenAI-compatible HTTP server (drop-in for Open WebUI / LM Studio / Cline).
 ./build/luce_server models/Qwen3.6-27B-Q4_K_M.gguf \
   --draft models/draft/dflash-draft-3.6-q4_k_m.gguf --port 8000
-
-# Reproduce paper numbers
-python3 scripts/bench_llm.py                                 # HE + GSM8K + Math500
-python3 scripts/bench_he.py --n-gen 256 --ddtree-budget 22   # minimal HE bench
 ```
 
 **Long-context mode (up to 256K):**

@@ -1,7 +1,7 @@
 // A snapshot payload in host memory that its holder owns: what the disk
-// session cache writes and reads (server/kv/disk_store.h). Backends hand one
+// session cache writes and reads (common/kv/disk_store.h). Backends hand one
 // over from a snapshot slot (ModelBackend::snapshot_detach) and concurrent
-// engines from their own checkpoints (SeqEngine::prefix_store_payloads).
+// engines from their own checkpoints (BatchEngine::prefix_store_payloads).
 
 #pragma once
 

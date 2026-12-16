@@ -25,7 +25,7 @@
 #   LUCE_MAX_CTX              context length (default: from the GPU's memory)
 #   LUCE_HOST, LUCE_PORT      listen address (default: 0.0.0.0:8080)
 #   LUCE_BUDGET               DDTree budget (default: 22)
-#   LUCE_LAZY                 1 = request-scoped draft (needs LUCE_PREFILL_DRAFTER)
+#   LUCE_LAZY                 1 = request-scoped draft (needs a prefill drafter)
 #   LUCE_CACHE_TYPE_K/V       KV cache types
 #   LUCE_PFLASH               on|off|auto PFlash compression (default: auto, on
 #                             with LUCE_PREFILL_DRAFTER and all four PFlash files)
@@ -330,11 +330,40 @@ fi
 : "${LUCE_THINK_MAX:=15488}"   # ds4_eval.c: max_tokens(16000) - reply budget(512)
 : "${LUCE_PFLASH:=auto}"
 [ -z "${LUCE_PREFILL_MODE:-}" ] || die "LUCE_PREFILL_MODE was replaced by LUCE_PFLASH=on|off|auto"
-case "$LUCE_PFLASH" in on|off|auto) ;; *) die "LUCE_PFLASH takes on, off or auto, not $LUCE_PFLASH" ;; esac
-# Under the default auto, a drafter path that does not exist leaves PFlash off; only an explicit on needs it.
-if [ "$LUCE_PFLASH" = auto ] && [ -n "${LUCE_PREFILL_DRAFTER:-}" ] && [ ! -f "$LUCE_PREFILL_DRAFTER" ]; then
-    warn "Prefill drafter not found at $LUCE_PREFILL_DRAFTER; PFlash stays off"
-    LUCE_PREFILL_DRAFTER=
+
+# Operator flags for the primary target override environment values.
+# luce_server starts a new model block at each --model.
+PFLASH_MODE="$LUCE_PFLASH"
+PREFILL_DRAFTER="${LUCE_PREFILL_DRAFTER:-}"
+PFLASH_FROM_CLI=0
+PREFILL_DRAFTER_FROM_CLI=0
+for ((i = 0; i < ${#ALL_ARGS[@]}; i++)); do
+    case "${ALL_ARGS[i]}" in
+        --model) break ;;
+        --pflash)
+            PFLASH_MODE="${ALL_ARGS[++i]-}"
+            PFLASH_FROM_CLI=1 ;;
+        --pflash=*)
+            PFLASH_MODE="${ALL_ARGS[i]#*=}"
+            PFLASH_FROM_CLI=1 ;;
+        --prefill-drafter)
+            PREFILL_DRAFTER="${ALL_ARGS[++i]-}"
+            PREFILL_DRAFTER_FROM_CLI=1 ;;
+    esac
+done
+if [ "$PFLASH_FROM_CLI" = 0 ]; then
+    case "$PFLASH_MODE" in on|off|auto) ;; *) die "LUCE_PFLASH takes on, off or auto, not $LUCE_PFLASH" ;; esac
+    if [ "$PFLASH_MODE" = on ] && [ -z "$PREFILL_DRAFTER" ]; then
+        die "LUCE_PFLASH=on requires LUCE_PREFILL_DRAFTER or --prefill-drafter"
+    fi
+fi
+if [ "$PREFILL_DRAFTER_FROM_CLI" = 0 ] && [ -n "$PREFILL_DRAFTER" ] && [ ! -f "$PREFILL_DRAFTER" ]; then
+    case "$PFLASH_MODE" in
+        on) die "Prefill drafter not found at $PREFILL_DRAFTER" ;;
+        auto)
+            warn "Prefill drafter not found at $PREFILL_DRAFTER; PFlash stays off"
+            PREFILL_DRAFTER= ;;
+    esac
 fi
 
 CMD=("$LUCE_SERVER_BIN" "$LUCE_TARGET"
@@ -365,22 +394,17 @@ fi
 
 # --lazy-draft parks a decode draft only while PFlash compresses a prompt.
 if [ "${LUCE_LAZY:-0}" = 1 ]; then
-    if [ -n "$DRAFT_ARG" ] && [ -n "${LUCE_PREFILL_DRAFTER:-}" ]; then
+    if [ -n "$DRAFT_ARG" ] && [ -n "$PREFILL_DRAFTER" ]; then
         CMD+=(--lazy-draft)
     elif [ "$LAZY_EXPLICIT" = 1 ]; then
-        warn "LUCE_LAZY=1 ignored: requires a draft and LUCE_PREFILL_DRAFTER"
+        warn "LUCE_LAZY=1 ignored: requires a draft and a prefill drafter (LUCE_PREFILL_DRAFTER or --prefill-drafter)"
     fi
 fi
 
-# auto: luce_server turns PFlash on when the drafter and all four PFlash files are given. The mode is always
-# forwarded, so an explicit off holds even when the drafter comes with the operator flags.
-if [ "$LUCE_PFLASH" = on ] && [ -z "${LUCE_PREFILL_DRAFTER:-}" ]; then
-    die "LUCE_PFLASH=on requires LUCE_PREFILL_DRAFTER"
-fi
-CMD+=(--pflash "$LUCE_PFLASH")
-if [ "$LUCE_PFLASH" != off ] && [ -n "${LUCE_PREFILL_DRAFTER:-}" ]; then
-    [ -f "$LUCE_PREFILL_DRAFTER" ] || die "Prefill drafter not found at $LUCE_PREFILL_DRAFTER"
-    CMD+=(--prefill-drafter "$LUCE_PREFILL_DRAFTER")
+# luce_server enables auto mode when the drafter and all four PFlash files are available.
+[ "$PFLASH_FROM_CLI" = 1 ] || CMD+=(--pflash "$PFLASH_MODE")
+if [ "$PFLASH_MODE" != off ] && [ -n "$PREFILL_DRAFTER" ]; then
+    [ "$PREFILL_DRAFTER_FROM_CLI" = 1 ] || CMD+=(--prefill-drafter "$PREFILL_DRAFTER")
     # Unset, luce_server picks the ratio and threshold: the release profile.
     [ -n "${LUCE_PREFILL_KEEP:-}" ]      && CMD+=(--prefill-keep-ratio "$LUCE_PREFILL_KEEP")
     [ -n "${LUCE_PREFILL_THRESHOLD:-}" ] && CMD+=(--prefill-threshold "$LUCE_PREFILL_THRESHOLD")

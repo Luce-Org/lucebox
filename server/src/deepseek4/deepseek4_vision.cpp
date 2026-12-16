@@ -1,6 +1,7 @@
 #include "deepseek4_vision.h"
 #include "common/gguf_bounds.h"
 #include "common/gguf_mmap.h"
+#include "common/tensor_file_reader.h"
 #include "ggml.h"
 #include "ggml-alloc.h"
 #include "gguf.h"
@@ -332,7 +333,7 @@ Tensor * unfold(ggml_context * c,Tensor * x,PatchGrid grid,int channels) {
     x=ggml_pad(c,x,(3-grid.width%3)%3,(3-grid.height%3)%3,0,0);
     auto kernel=ggml_new_tensor_4d(c,GGML_TYPE_F32,3,3,channels,1);
     auto out=ggml_im2col(c,kernel,x,3,3,0,0,1,1,true,GGML_TYPE_F32);
-    return ggml_reshape_2d(c,out,channels*9,((grid.width+2)/3)*((grid.height+2)/3));
+    return ggml_reshape_2d(c,out,(int64_t)channels*9,(int64_t)((grid.width+2)/3)*((grid.height+2)/3));
 }
 }
 std::string projector_mismatch(const VisionConfig & projector,bool model_is_v41,
@@ -452,11 +453,18 @@ bool VisionRuntime::load(const std::string & path,ggml_backend_t backend,int dim
         candidate->buffer=ggml_backend_alloc_ctx_tensors(candidate->weights,backend);
         require(candidate->buffer!=nullptr,"projector weight allocation failed");
         ggml_backend_buffer_set_usage(candidate->buffer,GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
-        const auto * bytes=static_cast<const uint8_t *>(mapped.data());
-        for(int64_t i=0;i<gguf_get_n_tensors(meta.g);++i) {
+        std::vector<common::TensorFileSpan> spans;
+        const int64_t n_tensors = gguf_get_n_tensors(meta.g);
+        spans.reserve((size_t) n_tensors);
+        const size_t data_offset = gguf_get_data_offset(meta.g);
+        for(int64_t i=0;i<n_tensors;++i) {
             auto * t=candidate->weight(gguf_get_tensor_name(meta.g,i));
-            ggml_backend_tensor_set(t,bytes+gguf_get_data_offset(meta.g)+gguf_get_tensor_offset(meta.g,i),0,ggml_nbytes(t));
+            spans.push_back(common::TensorFileSpan{t,0,data_offset+gguf_get_tensor_offset(meta.g,i),ggml_nbytes(t)});
         }
+        std::string load_err;
+        const common::FileIdentity mm_id = mapped.identity();
+        const bool loaded = common::load_tensor_spans(path, mapped.data(), mapped.size(), spans, &load_err, &mm_id);
+        require(loaded, load_err.empty() ? "projector weight load failed" : load_err);
         impl_=std::move(candidate); // Failed reload leaves prior runtime intact.
         return true;
     } catch(const std::exception & e) { error=e.what(); return false; }
