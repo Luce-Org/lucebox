@@ -184,7 +184,9 @@ bool qwen4exp_verify_rollback(ggml_backend_t backend, const Qwen4ExpWeights & w,
 // The default full-row/full-head path is retained as the smoke oracle.
 bool qwen4exp_mtp_forward(ggml_backend_t backend, const Qwen4ExpWeights & w, Qwen4ExpCache & cache,
                           const int32_t * tokens, const float * hidden, int n, int pos0,
-                          std::vector<float> & out_logits, std::vector<float> * out_hidden = nullptr, bool kv_only = false, bool last_only = false);
+                          std::vector<float> & out_logits, std::vector<float> * out_hidden = nullptr,
+                          bool kv_only = false, bool last_only = false,
+                          const float * emb_override = nullptr);
 
 // Catch up pending trunk pairs, then chain k predictions with the MTP residual.
 bool qwen4exp_mtp_draft(ggml_backend_t backend, const Qwen4ExpWeights & w, Qwen4ExpCache & cache,
@@ -201,7 +203,8 @@ bool qwen4exp_mtp_draft_slots(ggml_backend_t backend, const Qwen4ExpWeights & w,
 // Run all but `keep` pending pairs through the draft layer (K/V only), at most max_rows per forward.
 bool qwen4exp_mtp_catch_up(ggml_backend_t backend, const Qwen4ExpWeights & w, Qwen4ExpCache & cache,
                            Qwen4ExpMtpPending & pending, size_t keep,
-                           int max_rows = std::numeric_limits<int>::max());
+                           int max_rows = std::numeric_limits<int>::max(),
+                           const float * emb_override = nullptr);
 
 // How qwen4exp_mtp_step hands the verified logits rows to sample_row (Qwen4ExpRowOutputs).
 enum class Qwen4ExpRows {

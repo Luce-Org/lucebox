@@ -10,12 +10,14 @@
 #include "qwen4exp_graph.h"
 #include "qwen4exp_mtp.h"
 #include "qwen4exp_recall.h"
+#include "qwen35/qwen35_image_request.h"
 
 #include <algorithm>
 #include <atomic>
 #include <condition_variable>
 #include <cstddef>
 #include <deque>
+#include <functional>
 #include <future>
 #include <memory>
 #include <mutex>
@@ -76,13 +78,15 @@ public:
     // always plain. Tests force each mode to check both against the requests' alone streams.
     enum class DecodeMode { measured, verify, plain };
     using Q4RecallConfig = Qwen4ExpRecallConfig;
+    using ImageEncoder = std::function<bool(const Qwen35ImagePrompt &, Qwen35ImageRows &, std::string &)>;
 
     Qwen4ExpBatchEngine(ggml_backend_t backend, const Qwen4ExpWeights & weights,
                       std::vector<Qwen4ExpCache *> caches, int max_ctx,
                       int prefill_granule = 512, size_t prefix_allowance = 0,
                       int verify_width = 1, AdaptiveSpecWidth * mtp_width = nullptr,
                       SpecWidthCostMemory * mtp_costs = nullptr, ggml_backend_t snapshot_store = nullptr,
-                      PromptLookupPolicy * lookup_policy = nullptr, Qwen4ExpRecallConfig recall = {});
+                      PromptLookupPolicy * lookup_policy = nullptr, Qwen4ExpRecallConfig recall = {},
+                      const void * image_owner = nullptr, ImageEncoder encode_images = {});
     ~Qwen4ExpBatchEngine() override;
 
     int slot_count() const override { return slots_.slot_count(); }
@@ -90,6 +94,10 @@ public:
     KvPoolTokens kv_pool_tokens() const override { return slots_.kv_pool_tokens(); }
     AdmitResult admit(uint64_t request_id, const std::vector<int32_t> & prompt,
                       const SamplerCfg & sampler) override;
+    bool supports_images() const override { return image_owner_ != nullptr && static_cast<bool>(encode_images_); }
+    AdmitResult admit_images(uint64_t request_id, const std::vector<int32_t> & prompt,
+                             const SamplerCfg & sampler, const ImagePromptHandle & images,
+                             const PrefixStorePlan * prefix = nullptr) override;
     bool supports_prefix_store() const override { return prefix_allowance_ > 0; }
     bool prefix_store_in_backend_snapshots() const override { return checkpoints_ != own_checkpoints_.data(); }
     // Keep the checkpoints in the backend's snapshot slots and the ones captures replace beside them
@@ -256,6 +264,15 @@ private:
     void arm_recall(int slot);
     void clear_recall(int slot);
     void maybe_mid_decode_recall(int slot, int retained);
+    void clear_slot_images(int slot);
+    struct SlotImages {
+        ImagePromptHandle payload;
+        Qwen35ImageRows rows;
+        int first_image_begin = -1;
+    };
+    const void * image_owner_ = nullptr;
+    ImageEncoder encode_images_;
+    std::vector<SlotImages> slot_images_;
     Q4RecallConfig recall_;
     std::vector<RecallState> recall_state_;
 };

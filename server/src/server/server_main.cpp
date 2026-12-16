@@ -147,7 +147,7 @@ static void print_usage(const char * prog) {
         "                       Qwen4Exp auto-discovers <model repo>/MTP/mtp-*.gguf.\n"
         "  --no-draft           Disable draft model and speculative decoding (target only)\n"
         "  --ple <path>         Standalone per-layer n-gram (engram) table GGUF (qwen4exp)\n"
-        "  --mmproj <path>      Vision projector GGUF: enables image input (Qwen3.5/3.8, DS4V)\n"
+        "  --mmproj <path>      Vision projector GGUF: enables image input (Qwen3.5/3.8/4, DS4V)\n"
         "  --mmproj-device hip:N  Run the DS4V image encoder on another GPU (one-GPU layout)\n"
         "  --text-encoder <path> Qwen3.5-9B GGUF for a moss-image (text-to-image) model,\n"
         "                       served with the images API; --host, --port and\n"

@@ -77,13 +77,14 @@ std::string check_feature_compatibility(
 
     // ── vision projector × architecture / placement
     // DeepSeek V4 Vision and DeepSeek V4.1 Flash share the DeepSeek4 image
-    // path; the backend checks that the projector matches the model.
+    // path; Qwen3.5/3.8 and Qwen4Exp share the Qwen3VL vision tower.
     const bool deepseek_vision = arch_is_deepseek4_family(arch);
+    const bool qwen_vision = (arch == "qwen35" || arch == "qwen4exp");
     if (args.mmproj_path.has_value()) {
-        if ((!deepseek_vision && arch != "qwen35") || args.device.is_layer_split() ||
+        if ((!deepseek_vision && !qwen_vision) || args.device.is_layer_split() ||
             args.device.is_tensor_parallel() || args.remote_target_shard.enabled() ||
             (deepseek_vision && args.max_concurrency != 1 && !args.paged_attention)) {
-            return "--mmproj requires a local DeepSeek4 or Qwen3.5 backend that is not split "
+            return "--mmproj requires a local DeepSeek4, Qwen3.5, or Qwen4Exp backend that is not split "
                    "across GPUs by layer or tensor (DeepSeek4 batching needs --paged-attention)";
         }
         if (deepseek_vision && target_backend != PlacementBackend::Hip) {

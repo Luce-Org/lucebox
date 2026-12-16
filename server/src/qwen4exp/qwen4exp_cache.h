@@ -6,6 +6,7 @@
 #pragma once
 
 #include "qwen4exp_internal.h"
+#include "qwen4exp_mrope.h"
 #include "qwen4exp_mtp.h"
 
 #include "common/batching/moe_batch_policy.h"
@@ -54,6 +55,7 @@ struct Qwen4ExpDecodeWorkspace {
     ggml_cgraph * gf = nullptr;
     ggml_tensor * inp_emb = nullptr;
     ggml_tensor * positions = nullptr;
+    ggml_tensor * logical_pos = nullptr; // I32[T]: logical token positions for QSA cell IDs & raw indexer rows
     ggml_tensor * mask = nullptr;     // T=1 dense; verify rows keep their own (row_inputs)
     ggml_tensor * ple_in = nullptr;
     ggml_tensor * hidden_in = nullptr;   // MTP draft rank 0: the trunk hidden rows
@@ -111,6 +113,7 @@ struct Qwen4ExpCache;
 struct Qwen4ExpBatchedDecodeWorkspace : Qwen4ExpDecodeWorkspace {
     struct GroupInput {
         ggml_tensor * positions = nullptr;   // I32 [4 * n], the group's M-RoPE sections
+        ggml_tensor * logical_pos = nullptr; // I32 [n], the group's logical token positions
         int s0 = 0, n = 0;                   // its first row and rows (a decode step: one row per slot)
         // Batched verify: the group's logits rows, their argmax, and with top_n > 0 each row's top_n candidates.
         ggml_tensor * logits = nullptr, * greedy = nullptr, * top_ids = nullptr, * top_vals = nullptr;
@@ -133,6 +136,7 @@ struct Qwen4ExpBatchedDecodeWorkspace : Qwen4ExpDecodeWorkspace {
     // turn) and qsa_positions (I32 [4 * rows] per slot).
     std::vector<Qwen4ExpDecodeWorkspace> slot_qsa;
     ggml_tensor * qsa_positions = nullptr;
+    ggml_tensor * qsa_logical_pos = nullptr;     // I32 [rows * n_slots]: logical token positions per QSA slot
     ggml_tensor * qsa_chunk_rows = nullptr;      // pool_qsa: I32 [n_chunks * n_slots], per-slot pager chunk maps
     ggml_tensor * qsa_recall_q_rows = nullptr;   // pool_qsa: I32 [rows * n_slots], per-slot mid-decode recall_q row ids
     std::vector<const Qwen4ExpCache *> caches;   // the slots the graph was built for, in order
@@ -250,6 +254,10 @@ struct Qwen4ExpCache {
     // for the host-side PLE n-gram hash across decode steps.
     std::vector<int32_t> ple_prev;
 
+    // Multimodal M-RoPE state: 3D prompt positions and post-image decode delta.
+    // Empty/zero for text-only sequences.
+    Qwen4ExpRopeState rope;
+
     // Allocated once per cache: the conv and PLE histories after each of the k+1 verify inputs, token-major. Fixed
     // views let rollback enqueue device copies without allocation. The recurrent state keeps no snapshots: a verify
     // reads it in place (spec_slot0 maps the verify onto its own slab) and records each row's GDN replay log
@@ -364,6 +372,7 @@ struct Qwen4ExpSnapshot {
     int64_t kv_bucket_base = 0;
     std::vector<int32_t> ple_prev, tokens;
     std::vector<float> logits;
+    Qwen4ExpRopeState rope;
 };
 
 // `rows` false: a state-only snapshot's bytes, the same at every length.
