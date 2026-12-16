@@ -11,6 +11,7 @@
 #include "qwen4exp_carve.h"
 #include "qwen4exp_internal.h"
 #include "qwen4exp_mtp.h"
+#include "qwen35/qwen35_image_prompt.h"
 
 #include "common/gguf_bounds.h"
 #include "common/gguf_kv.h"
@@ -1381,6 +1382,22 @@ bool load_qwen4exp_gguf(const std::string & path, ggml_backend_t backend,
     const uint32_t eot = get_u32_or(gctx, "tokenizer.ggml.eot_token_id", missing_token);
     out.eos_id = eos == missing_token ? -1 : static_cast<int32_t>(eos);
     out.eos_chat_id = eot == missing_token ? -1 : static_cast<int32_t>(eot);
+    out.image_pad_id = -1;
+    {
+        const int64_t tok_key = gguf_find_key(gctx, "tokenizer.ggml.tokens");
+        if (tok_key >= 0 && gguf_get_kv_type(gctx, tok_key) == GGUF_TYPE_ARRAY &&
+            gguf_get_arr_type(gctx, tok_key) == GGUF_TYPE_STRING) {
+            for (size_t i = gguf_get_arr_n(gctx, tok_key); i-- > 0;) {
+                if (std::strcmp(gguf_get_arr_str(gctx, tok_key, i), QWEN35_IMAGE_PAD_TOKEN) == 0) {
+                    out.image_pad_id = static_cast<int32_t>(i);
+                    break;
+                }
+            }
+        }
+        if (out.image_pad_id < 0 && out.ple_image_token_id >= 0) {
+            out.image_pad_id = out.ple_image_token_id;
+        }
+    }
 
     out.layers.assign(n_layer, Qwen4ExpLayer{});
 

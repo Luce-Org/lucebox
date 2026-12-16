@@ -34,7 +34,7 @@ Qwen4ExpBatchEngine::Qwen4ExpBatchEngine(
         std::vector<Qwen4ExpCache *> caches, int max_ctx, int prefill_granule,
         size_t prefix_allowance, int verify_width, AdaptiveSpecWidth * mtp_width,
         SpecWidthCostMemory * mtp_costs, ggml_backend_t snapshot_store, PromptLookupPolicy * lookup_policy,
-        Q4RecallConfig recall)
+        Q4RecallConfig recall, const void * image_owner, ImageEncoder encode_images)
     : backend_(backend), store_(snapshot_store ? snapshot_store : backend), weights_(weights),
       caches_(std::move(caches)),
       pool_(pool_blocks(max_ctx, caches_.size()),
@@ -56,6 +56,9 @@ Qwen4ExpBatchEngine::Qwen4ExpBatchEngine(
       mtp_costs_(mtp_costs ? mtp_costs : &own_mtp_costs_),
       lookup_policy_(verify_width == 0 ? lookup_policy : nullptr),
       next_inputs_(caches_.size()),
+      image_owner_(image_owner),
+      encode_images_(std::move(encode_images)),
+      slot_images_(caches_.size()),
       recall_(recall),
       recall_state_(caches_.size()) {}
 
@@ -230,10 +233,16 @@ void Qwen4ExpBatchEngine::arm_recall(int slot) {
     cuts.erase(std::unique(cuts.begin(), cuts.end()), cuts.end());
 }
 
+void Qwen4ExpBatchEngine::clear_slot_images(int slot) {
+    if (slot < 0 || slot >= (int)slot_images_.size()) return;
+    slot_images_[(size_t)slot] = SlotImages{};
+}
+
 void Qwen4ExpBatchEngine::release_device_state() {
     for (int s = 0; s < (int)next_inputs_.size(); ++s) clear_lookahead(s);
     wait_lookahead_idle();   // ensure no lookahead gather still reads the PLE table
     for (int s = 0; s < (int)recall_state_.size(); ++s) clear_recall(s);
+    for (int s = 0; s < (int)slot_images_.size(); ++s) clear_slot_images(s);
     ggml_backend_synchronize(backend_);
     clear_qwen4exp_batched_decode_workspace(decode_workspace_);
     clear_qwen4exp_batched_decode_workspace(verify_workspace_);
@@ -262,6 +271,53 @@ BatchEngine::AdmitResult Qwen4ExpBatchEngine::admit(
         uint64_t request_id, const std::vector<int32_t> & prompt,
         const SamplerCfg & sampler) {
     return admit_cold(request_id, prompt, sampler);
+}
+
+BatchEngine::AdmitResult Qwen4ExpBatchEngine::admit_images(
+        uint64_t request_id,
+        const std::vector<int32_t> & prompt,
+        const SamplerCfg & sampler,
+        const ImagePromptHandle & images,
+        const PrefixStorePlan * prefix) {
+    AdmitResult refused;
+    refused.status = AdmitResult::Status::failed;
+    if (!supports_images()) {
+        refused.error = "this engine does not serve image requests";
+        return refused;
+    }
+    const auto * payload = dynamic_cast<const Qwen35ImagePrompt *>(images.get());
+    if (!payload || payload->owner != image_owner_ || !payload->matches(prompt)) {
+        refused.error = "image binding does not match this prompt";
+        return refused;
+    }
+    // Claim the slot first: a busy pool defers the request and retries it,
+    // and encoding before that would rerun the tower on every retry.
+    const int first_img = payload->first_image_begin();
+    const bool use_prefix = prefix && first_img > 0 &&
+        (prefix->restore.valid() || prefix->capture.valid()) &&
+        (!prefix->restore.valid() || prefix->restore.tokens <= first_img) &&
+        (!prefix->capture.valid() || prefix->capture.checkpoint.tokens <= first_img);
+    AdmitResult result = use_prefix
+        ? admit_with_prefix(request_id, prompt, sampler, *prefix)
+        : admit(request_id, prompt, sampler);
+    if (result.status != AdmitResult::Status::admitted) return result;
+    Qwen35ImageRows rows;
+    std::string error = "image encoding failed";
+    if (!encode_images_(*payload, rows, error)) {
+        retire(result.slot);
+        refused.error = error;
+        return refused;
+    }
+    if (slot_images_.size() < static_cast<size_t>(slots_.slot_count())) {
+        slot_images_.resize(static_cast<size_t>(slots_.slot_count()));
+    }
+    SlotImages & state = slot_images_[static_cast<size_t>(result.slot)];
+    state.payload = images;
+    state.rows = std::move(rows);
+    state.rows.prompt = payload;
+    state.first_image_begin = first_img;
+    caches_[static_cast<size_t>(result.slot)]->rope.set_prompt(payload->positions, first_img);
+    return result;
 }
 
 BatchEngine::AdmitResult Qwen4ExpBatchEngine::admit_cold(
@@ -293,6 +349,7 @@ BatchEngine::AdmitResult Qwen4ExpBatchEngine::admit_cold(
         return result;
     }
     reset_qwen4exp_state(backend_, *caches_[(size_t)result.slot]);
+    clear_slot_images(result.slot);
     prefill_cuts_[(size_t)result.slot].clear();
     if (mtp_capable(result.slot)) {
         MtpState & m = mtp_[(size_t)result.slot];
@@ -373,6 +430,10 @@ bool Qwen4ExpBatchEngine::restore_prefix(int slot, const std::vector<int32_t> & 
 bool Qwen4ExpBatchEngine::arm_followup_capture(
         int slot, PrefixCaptureTicket ticket, int restored_tokens) {
     if (slot < 0 || slot >= slots_.slot_count() || !slots_.is_prefilling(slot)) return false;
+    if (slot < (int)slot_images_.size() && slot_images_[(size_t)slot].payload) {
+        const int first_img = slot_images_[(size_t)slot].first_image_begin;
+        if (first_img <= 0 || ticket.checkpoint.tokens > first_img) return false;
+    }
     const BatchSlot & seq = slots_.slot(slot);
     if (!ticket.valid() || checkpoint_index(ticket.checkpoint) < 0 ||
         ticket.checkpoint.tokens <= restored_tokens ||
@@ -448,7 +509,11 @@ bool Qwen4ExpBatchEngine::mtp_prefill(int slot, const int32_t * tokens, int n, i
         return false;
     if (pos0 > 0) pending.tok.assign(tokens, tokens + 1);
     pending.h.insert(pending.h.end(), hidden.begin(), hidden.end());
-    if (!qwen4exp_mtp_catch_up(backend_, weights_, cache, pending, 0) || pending.h.size() != hd) return false;
+    const float * emb_override = (pos0 > 0 && inputs && inputs->emb.size() == (size_t)weights_.n_embd)
+        ? inputs->emb.data() : nullptr;
+    if (!qwen4exp_mtp_catch_up(backend_, weights_, cache, pending, 0,
+                               std::numeric_limits<int>::max(), emb_override) ||
+        pending.h.size() != hd) return false;
     ggml_backend_tensor_set(cache.mtp_prev_hidden, pending.h.data(), 0, hd * sizeof(float));
     cache.mtp_prev_pos = pos0;
     return true;
@@ -776,6 +841,13 @@ PrefixStoreEvent Qwen4ExpBatchEngine::capture_prefix(int slot, PrefixCaptureTick
         event.error = "invalid prefix capture boundary";
         return event;
     }
+    if (slot < (int)slot_images_.size() && slot_images_[(size_t)slot].payload) {
+        const int first_img = slot_images_[(size_t)slot].first_image_begin;
+        if (first_img <= 0 || ticket.checkpoint.tokens > first_img) {
+            event.error = "prefix capture cannot cross an image";
+            return event;
+        }
+    }
     const auto started = std::chrono::steady_clock::now();
     auto elapsed_us = [&started] {
         return (uint64_t)std::chrono::duration_cast<std::chrono::microseconds>(
@@ -808,6 +880,7 @@ PrefixStoreEvent Qwen4ExpBatchEngine::capture_prefix(int slot, PrefixCaptureTick
         event.error = "qwen4exp prefix capture failed";
         return event;
     }
+    s.rope.clear();   // prefix checkpoints are pure text and never cross an image
     const std::vector<int32_t> & history = slots_.slot(slot).sample_history;
     s.tokens.assign(history.begin(), history.begin() + ticket.checkpoint.tokens);
     event.status = PrefixStoreEvent::Status::saved;
@@ -834,6 +907,10 @@ Qwen4ExpInputs Qwen4ExpBatchEngine::prompt_inputs(int slot, const Qwen4ExpForwar
     }
     clear_lookahead(slot);   // cancel/evict any stale or missed lookahead before inline fallback or resubmission
     if (!inputs.ok) inputs = qwen4exp_prepare_inputs(weights_, segment.tokens, segment.n_tokens, ple_prev);
+    if (inputs.ok && slot >= 0 && slot < (int)slot_images_.size() && slot_images_[(size_t)slot].payload) {
+        slot_images_[(size_t)slot].rows.overwrite(
+            inputs.emb.data(), segment.pos0, segment.n_tokens, weights_.n_embd);
+    }
     // The slot's next chunk as the next step plans it when nothing else changes (this chunk is appended already): a
     // whole granule, cut at the slot's restore points and capture boundary (prefill_segment). The step limits grant
     // every prefilling sequence a whole granule (step_plan_limits), so it is the next slice unless the scheduler
@@ -1191,12 +1268,17 @@ BatchEngine::StepResult Qwen4ExpBatchEngine::step(const StepPlan & plan) {
                             bool replay_failed = false;
                             for (int p = rs.tail_pos; p < slot.prompt_len;) {
                                 const int chunk_n = std::min(prefill_granule_, slot.prompt_len - p);
-                                const Qwen4ExpInputs replay_in = qwen4exp_prepare_inputs(
+                                Qwen4ExpInputs replay_in = qwen4exp_prepare_inputs(
                                     weights_, slot.sample_history.data() + p, chunk_n, cache.ple_prev);
                                 if (!replay_in.ok) {
                                     output.error = "qwen4exp recall tail input prepare failed";
                                     replay_failed = true;
                                     break;
+                                }
+                                if (pending.slot < (int)slot_images_.size() &&
+                                    slot_images_[(size_t)pending.slot].payload) {
+                                    slot_images_[(size_t)pending.slot].rows.overwrite(
+                                        replay_in.emb.data(), p, chunk_n, weights_.n_embd);
                                 }
                                 cache.pool_prompt_dense = true;
                                 const bool ok = mtp_[(size_t)pending.slot].live
@@ -1304,6 +1386,7 @@ void Qwen4ExpBatchEngine::retire(int slot) {
     }
     if (last) batched_ = {};
     clear_recall(slot);
+    clear_slot_images(slot);
     if (slots_.is_active(slot)) slots_.retire(slot);
     prefill_cuts_[(size_t)slot].clear();
     reset_qwen4exp_state(backend_, *caches_[(size_t)slot]);

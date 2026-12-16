@@ -856,7 +856,32 @@ void test_feature_gate_vision_projector_by_architecture() {
         CHECK(!gate_result(args, arch, PlacementBackend::Cuda).empty());
     }
     CHECK(gate_result(args, "qwen35", PlacementBackend::Hip).empty());
+    CHECK(gate_result(args, "qwen4exp", PlacementBackend::Hip).empty());
+    CHECK(gate_result(args, "qwen4exp", PlacementBackend::Cuda).empty());
     CHECK(!gate_result(args, "laguna", PlacementBackend::Hip).empty());
+    // Qwen4Exp accepts --mmproj with concurrent slots and --expert-device, but
+    // refuses layer split, tensor parallel, remote target shard, and --mmproj-device.
+    {
+        BackendArgs q4;
+        q4.model_path = "/nonexistent/qwen4.gguf";
+        q4.mmproj_path = "/nonexistent/mmproj.gguf";
+        q4.device.backend = PlacementBackend::Hip;
+        q4.device.gpu = 0;
+        q4.max_concurrency = 4;
+        DevicePlacement expert;
+        expert.backend = PlacementBackend::Hip;
+        expert.gpu = 1;
+        q4.expert_device = expert;
+        CHECK(gate_result(q4, "qwen4exp", PlacementBackend::Hip).empty());
+        q4.mmproj_device = expert;
+        CHECK(!gate_result(q4, "qwen4exp", PlacementBackend::Hip).empty());
+        q4.mmproj_device.reset();
+        CHECK(parse_placement_device_list("hip:0,hip:1", q4.device));
+        q4.device.split_mode = TargetSplitMode::Layer;
+        CHECK(!gate_result(q4, "qwen4exp", PlacementBackend::Hip).empty());
+        q4.device.split_mode = TargetSplitMode::Tensor;
+        CHECK(!gate_result(q4, "qwen4exp", PlacementBackend::Hip).empty());
+    }
     // Batched DeepSeek serving takes images through the paged engine only.
     args.max_concurrency = 4;
     CHECK(!gate_result(args, "deepseek41", PlacementBackend::Hip).empty());

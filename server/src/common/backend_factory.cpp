@@ -286,6 +286,7 @@ std::unique_ptr<ModelBackend> construct_backend(
         cfg.model_path = model.path;
         cfg.draft_path = speculation.draft_path;
         cfg.ple_path = model.ple_path;
+        cfg.mmproj_path = model.mmproj_path.value_or("");
         cfg.verify_width = speculation.verify_width;
         cfg.device = placement.target;
         cfg.expert_device = placement.expert;

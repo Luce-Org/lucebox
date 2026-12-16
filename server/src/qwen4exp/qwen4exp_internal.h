@@ -340,8 +340,9 @@ struct Qwen4ExpWeights {
     // Lazy reader of per_layer_token_embd, in whichever shard holds it.
     Qwen4ExpPleReader ple_reader;
 
-    int32_t eos_id      = -1;
-    int32_t eos_chat_id = -1;
+    int32_t eos_id       = -1;
+    int32_t eos_chat_id  = -1;
+    int32_t image_pad_id = -1;
 };
 
 // Clears the MTP sidecar layer and its six projection/head pointers so neither can outlive the ggml_context

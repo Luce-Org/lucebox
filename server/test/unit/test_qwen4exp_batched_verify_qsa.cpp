@@ -221,7 +221,8 @@ std::vector<float> verify_rows(ggml_backend_t be, const Qwen4ExpWeights & w, Qwe
     std::vector<Qwen4ExpDecodeWorkspace> copies;
     if (copied && ws.qsa_params) {
         copies = slot_qsa_views(g.ctx, spans, R, ggml_cont(g.ctx, ws.qsa_params), ggml_cont(g.ctx, ws.qsa_visibility),
-                                ggml_cont(g.ctx, ws.qsa_positions));
+                                ggml_cont(g.ctx, ws.qsa_positions), nullptr, 0, 0, nullptr,
+                                ws.qsa_logical_pos ? ggml_cont(g.ctx, ws.qsa_logical_pos) : nullptr);
     }
     ggml_tensor * in = g.input(GGML_TYPE_F32, w.n_embd, T);
     ggml_tensor * positions = g.input(GGML_TYPE_I32, 4 * T);

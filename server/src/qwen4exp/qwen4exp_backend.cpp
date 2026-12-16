@@ -2,6 +2,7 @@
 #include "qwen4exp_chunk.h"
 #include "qwen4exp_graph.h"
 #include "qwen4exp_recall.h"
+#include "qwen35/qwen35_image_request.h"
 
 #include "common/batching/moe_batch_policy.h"
 #include "common/moe_hybrid_routing_stats.h"
@@ -560,6 +561,9 @@ bool Qwen4ExpBackend::load_target() {
                      luce_last_error());
         return false;
     }
+    if (!load_vision()) {
+        return false;
+    }
     expert_layout_ = weights_.replica_split       ? Qwen4ExpExpertLayout::ReplicaSplit
                    : weights_.experts_offloaded() ? Qwen4ExpExpertLayout::ExpertOffload
                                                   : Qwen4ExpExpertLayout::LocalOnly;
@@ -595,7 +599,7 @@ bool Qwen4ExpBackend::load_target() {
             ? (size_t) weights_.indexer_head_size * sizeof(float) * (size_t) (ratio + 1) / (size_t) ratio : 0;
         const size_t layer_per_tok = kv_per_layer + idx_per_layer;
         const size_t free_now = qwen4exp_free_memory(backend_);
-        const size_t reserve = 3ull << 30;
+        const size_t reserve = (3ull << 30) + vision_scratch_reserve(backend_);
         if (!weights_.expert_backend) {
             if (cfg_.device.fit_ctx && layer_per_tok > 0 && free_now > reserve) {
                 const size_t per_tok = (size_t) cfg_.max_concurrency * n_full_layers * layer_per_tok +
@@ -807,7 +811,7 @@ bool Qwen4ExpBackend::load_hot_experts() {
     if (try_cached_plan(/*has_hot=*/false, cached_chunk, cached_snap, &cached_req) &&
         cached_chunk == chunk_ && cached_req > 0) {
         const size_t free_now = qwen4exp_free_memory(backend_);
-        const size_t reserved = pflash_reserve(backend_);
+        const size_t reserved = pflash_reserve(backend_) + vision_scratch_reserve(backend_);
         room.available = free_now > reserved ? free_now - reserved : 0;
         room.chunk_bytes = cached_req;
     } else {
@@ -890,7 +894,7 @@ bool Qwen4ExpBackend::try_cached_plan(bool has_hot, int & out_chunk, size_t & ou
         return false;
     }
     const size_t free_now = qwen4exp_free_memory(backend_);
-    const size_t reserved = pflash_reserve(backend_);
+    const size_t reserved = pflash_reserve(backend_) + vision_scratch_reserve(backend_);
     const size_t available = free_now > reserved ? free_now - reserved : 0;
     if (available - available / 10 < c.required) return false;
     out_chunk = c.chunk;
@@ -920,7 +924,7 @@ int Qwen4ExpBackend::plan_chunk(Qwen4ExpChunkPlan * plan) {
     const int fit = qwen4exp_select_chunk(backend_, weights_, cache_, slots, 1,
                                           allowance(snapshot_count()), plan,
                                           snapshot_bytes_estimate(cache_.max_ctx),
-                                          pflash_reserve(backend_),
+                                          pflash_reserve(backend_) + vision_scratch_reserve(backend_),
                                           restore_point_spacing(),
                                           &fit_required);
     const int chosen = cfg_.chunk > 0 && fit > 0 ? explicit_chunk : fit;
@@ -964,6 +968,7 @@ void Qwen4ExpBackend::release_target() {
     seq_caches_.clear();
     free_qwen4exp_cache(cache_);
     free_qwen4exp_slot_states(slot_states_);
+    vision_.reset();
     free_qwen4exp_weights(weights_);
     ggml_backend_cuda_trim_pool(backend_); // also frees the bf16 weight shadows keyed by the freed weights' addresses
 }
@@ -1004,7 +1009,8 @@ void Qwen4ExpBackend::size_kvflash_pool() {
     // The decode graphs and a prompt chunk, which the planner sizes after, and a PFlash drafter on this GPU.
     // No cache yet: the drafter's per-token room is counted at the configured context. recall_bytes: the indexer rows
     // a recall mode keeps at the full context beside the pool (settling may still drop them; the pool then just stays smaller).
-    const int64_t base_reserve = (2ll << 30) + (int64_t) pflash_reserve(backend_, cfg_.device.max_ctx);
+    const int64_t base_reserve = (2ll << 30) + (int64_t) pflash_reserve(backend_, cfg_.device.max_ctx) +
+                                 (int64_t) vision_scratch_reserve(backend_);
     budget.reserve_bytes = base_reserve + recall_bytes_f16;
     budget.bytes_per_token = cfg_.max_concurrency * n_full * w.n_head_kv *
         (int64_t) (ggml_row_size(kv_type_, w.n_embd_head_k) + ggml_row_size(kv_type_, w.n_embd_head_v));
@@ -1123,10 +1129,17 @@ bool Qwen4ExpBackend::start_batch_engine() {
     if (!create_seq_caches()) return false;
     std::vector<Qwen4ExpCache *> caches{&cache_};
     for (Qwen4ExpCache & cache : seq_caches_) caches.push_back(&cache);
+    Qwen4ExpBatchEngine::ImageEncoder image_encoder;
+    if (image_input_) {
+        image_encoder = [this](const Qwen35ImagePrompt & prompt, Qwen35ImageRows & rows, std::string & error) {
+            return encode_images(prompt, rows, error);
+        };
+    }
     batch_engine_ = std::make_unique<Qwen4ExpBatchEngine>(
         backend_, weights_, std::move(caches), cfg_.device.max_ctx, chunk_, snapshot_budget_,
         cfg_.verify_width, &mtp_width_, &mtp_costs_, snap_backend_, prompt_lookup_on() ? &lookup_policy_ : nullptr,
-        Qwen4ExpRecallConfig{recall_mode_, recall_queries_, recall_tail_});
+        Qwen4ExpRecallConfig{recall_mode_, recall_queries_, recall_tail_},
+        image_input_ ? this : nullptr, std::move(image_encoder));
     // Its checkpoints are this backend's snapshots, which the disk session cache writes and reads.
     static_assert(Qwen4ExpBatchEngine::kPrefixCheckpoints == kMaxSlots, "one checkpoint per snapshot slot");
     batch_engine_->use_backend_snapshots(snapshots_.data(), displaced_.data());
@@ -1206,6 +1219,7 @@ ModelBackend::Residency Qwen4ExpBackend::residency() const {
     size_t target = 0, expert = 0;
     if (held_ == Held::all) {
         target += size(weights_.buf) + size(weights_.mtp_vocab_buf) + size(slot_states_.buf);
+        if (vision_) target += vision_->weight_bytes();
         target += size(cache_.buf);
         expert += size(cache_.remote_buf);
         for (const Qwen4ExpCache & c : seq_caches_) {
@@ -1263,6 +1277,7 @@ void Qwen4ExpBackend::release_device_state(bool keep_experts) {
     free_qwen4exp_slot_states(slot_states_);
     slot_states_ = {};
     const double s_caches = lap();
+    vision_.reset();
     free_qwen4exp_weights(weights_, keep_experts);
     const double s_weights = lap();
     // The pools' cached blocks, retained graphs and the weight shadows keyed by the freed weights' addresses.
@@ -1339,6 +1354,10 @@ bool Qwen4ExpBackend::reinstate(std::string & error) {
         return fail(std::string("model load failed: ") + luce_last_error());
     }
     lap("load");
+    if (!load_vision()) {
+        return fail("vision projector load failed");
+    }
+    lap("vision");
     load_qwen4exp_output_tail(weights_, backend_);
     lap("tail");
     // The context, the slots and the attention layers on the expert device are the ones found at first load.
@@ -1416,6 +1435,20 @@ GenerateResult Qwen4ExpBackend::run(const GenerateRequest & req, const DaemonIO 
         return result;
     }
 
+    Qwen35ImageRows image_rows;
+    if (req.images) {
+        const auto * prompt = dynamic_cast<const Qwen35ImagePrompt *>(req.images.get());
+        std::string image_error = "image binding does not match the prompt";
+        if (!prompt || !prompt->matches(req.prompt) ||
+            !encode_images(*prompt, image_rows, image_error)) {
+            result.fail(GenerateErrorCode::BackendSpecific, image_error);
+            return result;
+        }
+        cache_.rope.set_prompt(prompt->positions, prompt->first_image_begin());
+    } else if (restored == 0) {
+        cache_.rope.clear();
+    }
+
     std::vector<float> logits = logits_;
     const int chunk = chunk_;
     int pos = restored;
@@ -1490,10 +1523,14 @@ GenerateResult Qwen4ExpBackend::run(const GenerateRequest & req, const DaemonIO 
     // failure/cancellation, so neither the prompt nor the reader can be freed
     // while a worker is using it. No GPU or cache mutation on that thread.
     auto prepare = [&](int offset) {
+        const int n_tok = chunk_end(offset) - offset;
         const int start = std::max(0, offset - std::max(0, weights_.ple_ngram_size - 1));
         std::vector<int32_t> prev(req.prompt.begin() + start, req.prompt.begin() + offset);
-        return qwen4exp_prepare_inputs(weights_, req.prompt.data() + offset,
-            chunk_end(offset) - offset, prev);
+        Qwen4ExpInputs out = qwen4exp_prepare_inputs(weights_, req.prompt.data() + offset, n_tok, prev);
+        if (out.ok && image_rows.prompt) {
+            image_rows.overwrite(out.emb.data(), offset, n_tok, weights_.n_embd);
+        }
+        return out;
     };
     capture();
     auto inputs = pos < (int) req.prompt.size() ? prepare(pos) : Qwen4ExpInputs{};
@@ -1576,7 +1613,10 @@ GenerateResult Qwen4ExpBackend::run(const GenerateRequest & req, const DaemonIO 
         } else if (mtp) {   // single-row chunk: retain the original catch-up path
             mtp_pending.tok.assign(req.prompt.begin() + pos + (pos == 0 ? 1 : 0), req.prompt.begin() + pos + n);
             mtp_pending.h.insert(mtp_pending.h.end(), hidden.begin(), hidden.end());
-            if (!qwen4exp_mtp_catch_up(backend_, weights_, cache_, mtp_pending, 0)) {
+            const float * emb_override = (pos > 0 && inputs.emb.size() == (size_t) weights_.n_embd)
+                ? inputs.emb.data() : nullptr;
+            if (!qwen4exp_mtp_catch_up(backend_, weights_, cache_, mtp_pending, 0,
+                                       std::numeric_limits<int>::max(), emb_override)) {
                 result.fail(GenerateErrorCode::PrefillFailed, "qwen4exp MTP catch-up failed");
                 return result;
             }
@@ -1835,6 +1875,10 @@ bool Qwen4ExpBackend::snapshot_save_replacing(int slot, int source) {
     if (slot < 0 || slot >= kMaxSlots || tokens_.empty() ||
         tokens_.size() != (size_t) cache_.cur_pos || logits_.empty() ||
         (cache_.mtp_k && cache_.mtp_prev_pos != cache_.cur_pos - 1)) return false;
+    if (cache_.rope.has_images() &&
+        (cache_.rope.first_image_begin <= 0 || cache_.cur_pos > cache_.rope.first_image_begin)) {
+        return false;
+    }
     snapshot_free(slot);
     // Only replace the restored ancestor, and only under pressure. Plan the
     // replacement before freeing it; an oversized or unrelated capture must
@@ -1860,6 +1904,7 @@ bool Qwen4ExpBackend::snapshot_save_replacing(int slot, int source) {
         if (!ancestor || cand.cur_pos > ancestor->cur_pos) ancestor = &cand;
     }
     if (!save_qwen4exp_snapshot(backend_, snap_backend_, cache_, s, ancestor)) return false;
+    s.rope.clear();   // prefix snapshots are pure text and never cross an image
     s.tokens = tokens_;
     s.logits = logits_;
     std::fprintf(stderr, "[qwen4exp-snap] slot=%d pos=%d bytes=%zu\n",
@@ -1871,6 +1916,10 @@ bool Qwen4ExpBackend::snapshot_save_deferred(int slot) {
     if (slot < 0 || slot >= kMaxSlots || tokens_.empty() ||
         tokens_.size() != (size_t) cache_.cur_pos || logits_.empty() ||
         (cache_.mtp_k && cache_.mtp_prev_pos != cache_.cur_pos - 1)) return false;
+    if (cache_.rope.has_images() &&
+        (cache_.rope.first_image_begin <= 0 || cache_.cur_pos > cache_.rope.first_image_begin)) {
+        return false;
+    }
     snapshot_flush_deferred();
     snapshot_free(slot);
     if (!snapshot_fits(slot)) return false;
@@ -1990,6 +2039,13 @@ bool Qwen4ExpBackend::snapshot_fits(int slot, int replaced) const {
 
 GenerateResult Qwen4ExpBackend::restore_and_generate_impl(
         int slot, const GenerateRequest & req, const DaemonIO & io) {
+    if (req.images) {
+        // A snapshot is keyed by tokens, and pad tokens do not identify an image.
+        GenerateResult result;
+        result.fail(GenerateErrorCode::BackendSpecific,
+                    "image requests cannot resume from a snapshot");
+        return result;
+    }
     if (parked_ || !snapshot_used(slot)) {
         GenerateResult result;
         result.fail(parked_ ? GenerateErrorCode::ModelParked : GenerateErrorCode::InvalidSnapshotSlot);

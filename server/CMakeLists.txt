@@ -590,6 +590,7 @@ add_library(luce_common STATIC
     src/qwen4exp/qwen4exp_graph.cpp
     src/qwen4exp/qwen4exp_batch_engine.cpp
     src/qwen4exp/qwen4exp_backend.cpp
+    src/qwen4exp/qwen4exp_backend_images.cpp
     src/qwen4exp/qwen4exp_hot.cpp
     src/inkling2/inkling2_loader.cpp
     src/inkling2/inkling2_cache.cpp
@@ -2330,6 +2331,13 @@ if(LUCE_TESTS)
     add_test(NAME test_qwen4exp_carve COMMAND test_qwen4exp_carve)
     set_tests_properties(test_qwen4exp_carve PROPERTIES LABELS cpu)
     list(APPEND _luce_cpu_test_targets test_qwen4exp_carve)
+    add_executable(test_qwen4exp_mrope test/unit/test_qwen4exp_mrope.cpp
+        src/qwen35/qwen35_image_prompt.cpp)
+    target_include_directories(test_qwen4exp_mrope PRIVATE ${LUCE_SRC_INCLUDE_DIRS})
+    target_compile_options(test_qwen4exp_mrope PRIVATE $<$<CXX_COMPILER_ID:GNU,Clang>:-UNDEBUG>)
+    add_test(NAME test_qwen4exp_mrope COMMAND test_qwen4exp_mrope)
+    set_tests_properties(test_qwen4exp_mrope PROPERTIES LABELS cpu)
+    list(APPEND _luce_cpu_test_targets test_qwen4exp_mrope)
 
     add_executable(test_qwen4exp_prefix_cache test/unit/test_qwen4exp_prefix_cache.cpp)
     target_include_directories(test_qwen4exp_prefix_cache PRIVATE ${LUCE_SRC_INCLUDE_DIRS}
