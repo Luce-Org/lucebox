@@ -7,11 +7,12 @@
 <h3 align="center">Fast local inference for heterogeneous consumer hardware</h3>
 
 <p align="center">
-  <a href="#models">Models</a> · <a href="#quick-start"><b>Quick start</b></a> · <a href="#hardware">Hardware</a> · <a href="#documentation">Docs</a> · <a href="https://www.lucebox.com/blog/">Blog</a> · <a href="https://discord.gg/yHfswqZmJQ">Discord</a>
+  <a href="#how-to-easily-use-it"><b>Easy setup</b></a> · <a href="#models">Models</a> · <a href="#quick-start">Quick start</a> · <a href="#hardware">Hardware</a> · <a href="#documentation">Docs</a> · <a href="https://www.lucebox.com/blog/">Blog</a> · <a href="https://discord.gg/yHfswqZmJQ">Discord</a>
 </p>
 
 <p align="center">
   <a href="https://www.lucebox.com/"><img src="https://img.shields.io/badge/lucebox.com-f5c842?style=for-the-badge&logo=safari&logoColor=f5c842&labelColor=090909" alt="lucebox.com"></a>
+  <a href="https://github.com/Luce-Org/apothecary"><img src="https://img.shields.io/badge/Apothecary-f5c842?style=for-the-badge&logo=github&logoColor=f5c842&labelColor=090909" alt="Apothecary"></a>
   <a href="https://huggingface.co/Lucebox"><img src="https://img.shields.io/badge/HuggingFace-f5c842?style=for-the-badge&logo=huggingface&logoColor=f5c842&labelColor=090909" alt="HuggingFace"></a>
   <a href="https://discord.gg/yHfswqZmJQ"><img src="https://img.shields.io/badge/Discord-f5c842?style=for-the-badge&logo=discord&logoColor=f5c842&labelColor=090909" alt="Discord"></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-Apache_2.0-e8e8ed?style=for-the-badge&labelColor=090909" alt="Apache 2.0"></a>
@@ -83,6 +84,24 @@ The R9700 can sit in a PCIe slot or an OCuLink dock; a x4 link is enough.
 | R9700, ROCm 7.2 | Ryzen AI MAX+ 395 / 495, ROCm 7.2 | DGX Spark (GB10), CUDA 12.9 | RTX 3090, CUDA 12+ |
 
 The CUDA build runs on NVIDIA GPUs from Volta onward, and CI tests it on a DGX Spark. The HIP build also runs on the RX 7900 XT and XTX. Community results: [RTX 4090 and 2080 Ti](server/RESULTS.md), [RTX 5090 and two RTX 3090s](https://github.com/Luce-Org/lucebox/pull/637).
+
+## How to easily use it
+
+The easiest way to run Lucebox is through [Apothecary](https://github.com/Luce-Org/apothecary), our open-source local AI app store. One command sets up the Lucebox engine, makes it the default, and opens a local web UI. From there you can download models and launch Claude Code, Codex, OpenCode, Pi, Hermes, OpenClaw, Open WebUI, or ComfyUI:
+
+```bash
+# Run in one command with uv (no clone needed)
+uvx --from git+https://github.com/Luce-Org/apothecary apo setup lucebox
+```
+
+To keep the `apo` command installed on your machine:
+
+```bash
+uv tool install git+https://github.com/Luce-Org/apothecary
+apo setup lucebox
+```
+
+If you already built `luce_server` locally, pass `--binary ./server/build-hip/luce_server` (or the path to your build) to reuse it without rebuilding. On a Ryzen AI MAX+, also set the [iGPU memory kernel flags](#quick-start) once so large MoE models can use your RAM.
 
 ## Quick start
 
@@ -247,7 +266,7 @@ With both chips, `--prefill-drafter-device hip:1` runs the small model on the iG
 
 ## Coding agents
 
-The server speaks the OpenAI (`/v1/chat/completions`, `/v1/responses`) and Anthropic (`/v1/messages`) APIs, so coding agents (Claude Code, Codex, OpenCode, OpenClaw, etc.) connect directly to `http://127.0.0.1:8080`. See the [API reference](server/docs/API.md) and the [video of the OpenClaw setup](https://www.youtube.com/watch?v=PysoxVGfvRE).
+For one-click agent setup, use [Apothecary](#how-to-easily-use-it). To connect manually, the server speaks the OpenAI (`/v1/chat/completions`, `/v1/responses`) and Anthropic (`/v1/messages`) APIs on `http://127.0.0.1:8080`. See the [API reference](server/docs/API.md) and the [video of the OpenClaw setup](https://www.youtube.com/watch?v=PysoxVGfvRE).
 
 ## Documentation
 
@@ -294,5 +313,5 @@ We welcome work on HIP and CUDA kernels, speculative decoding, and new consumer 
 ---
 
 <p align="center">
-  <sub><a href="LICENSE">Apache 2.0</a> · <a href="https://www.lucebox.com/">lucebox.com</a> · <a href="https://www.lucebox.com/blog/">Blog</a> · <a href="https://discord.gg/yHfswqZmJQ">Discord</a> · <a href="https://github.com/Luce-Org/lucebox/issues">Issues</a></sub>
+  <sub><a href="LICENSE">Apache 2.0</a> · <a href="https://www.lucebox.com/">lucebox.com</a> · <a href="https://github.com/Luce-Org/apothecary">Apothecary</a> · <a href="https://www.lucebox.com/blog/">Blog</a> · <a href="https://discord.gg/yHfswqZmJQ">Discord</a> · <a href="https://github.com/Luce-Org/lucebox/issues">Issues</a></sub>
 </p>
