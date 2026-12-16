@@ -22,6 +22,7 @@
 
 #pragma once
 
+#include <algorithm>
 #include <cstdint>
 #include <memory>
 #include <string>
@@ -750,6 +751,109 @@ inline auto & ds4_comp_cache(Cache & cache, const DeepSeek4Weights & w, int il) 
 }
 inline int64_t deepseek4_hc_state_elements(const DeepSeek4Weights & w) {
     return (int64_t) w.n_hc * (int64_t) w.n_embd;
+}
+
+// Maximum columns one layer-major pass keeps in Ds4IndexSelectionStore:
+// at most DS4_LAYER_MAJOR_PROMPT_SPAN plus a bounded-replay SWA tail, bounded
+// by max_ctx and floored to DS4_MAX_LAYER_MAJOR_PREFILL_TOKENS to match
+// Ds4IndexSelectionStore::ensure().
+inline int deepseek4_index_selection_store_columns(const DeepSeek4Weights & w, int max_ctx) {
+    if (!w.shared_index_topk) return 0;
+    const int clamped_ctx = std::max(0, max_ctx);
+    const int max_pass = DS4_LAYER_MAJOR_PROMPT_SPAN + std::max(0, w.n_swa);
+    return std::max(std::min(clamped_ctx, max_pass), DS4_MAX_LAYER_MAJOR_PREFILL_TOKENS);
+}
+
+inline uint64_t deepseek4_index_selection_store_bytes(const DeepSeek4Weights & w, int max_ctx) {
+    const int cols = deepseek4_index_selection_store_columns(w, max_ctx);
+    if (cols <= 0) return 0;
+    const int rows = w.n_indexer_top_k +
+        (w.candidate_source_layer >= 0 ? w.candidate_topk_blocks : 0);
+    if (rows <= 0) return 0;
+    return (uint64_t) rows * (uint64_t) cols * sizeof(int32_t);
+}
+
+// Persistent device memory allocated by create_deepseek4_cache() for one
+// cache: per-layer raw/compressed/indexer tensors, HC state, and the V4.1
+// shared index-selection store when enabled.
+inline uint64_t deepseek4_estimate_cache_bytes(const DeepSeek4Weights & w, int max_ctx) {
+    uint64_t total_bytes = 0;
+    for (int il = 0; il < w.n_layer; ++il) {
+        const DeepSeek4LayerGeometry g = deepseek4_layer_geometry(w, il);
+        total_bytes += (uint64_t) g.raw_rows * (uint64_t) g.head_dim * sizeof(uint16_t);
+        if (!g.has_comp) continue;
+        const uint64_t comp_cap = (uint64_t) g.comp_capacity(max_ctx);
+        total_bytes += comp_cap * (uint64_t) g.head_dim * sizeof(uint16_t);
+        if (g.has_comp_state()) {
+            total_bytes += (uint64_t) g.comp_state_rows * (uint64_t) g.comp_width * sizeof(float) * 2;
+        }
+        if (g.has_index) {
+            // index_comp_kv is per-head. The full multi-head width lives
+            // only in fixed-size state scratch and does not scale with context.
+            total_bytes += comp_cap * (uint64_t) g.index_dim * sizeof(uint16_t);
+            if (g.has_index_state()) {
+                total_bytes += (uint64_t) g.index_state_rows * (uint64_t) g.index_state_width * sizeof(float) * 2;
+            }
+        }
+    }
+
+    total_bytes += (uint64_t) w.n_hc * (uint64_t) w.n_embd * sizeof(float);
+    total_bytes += deepseek4_index_selection_store_bytes(w, max_ctx);
+    return total_bytes;
+}
+
+// Persistent primary-GPU KV and staged-prefill cache bytes allocated at load.
+// Paged serving allocates the paged KV pool plus one staging cache per slot
+// whenever vision is enabled (required) or sparse text staging is requested
+// (optional: if staging caches do not fit beside mandatory weights/KV, text
+// prefill falls back into the batch).
+struct DeepSeek4PrimaryKvPlan {
+    uint64_t required_bytes = 0;
+    uint64_t optional_staging_bytes = 0;
+};
+
+inline bool deepseek4_plan_primary_kv_bytes(const DeepSeek4Weights & w,
+                                            int max_ctx,
+                                            bool paged_attention,
+                                            int max_concurrency,
+                                            uint64_t kv_pool_tokens,
+                                            bool with_vision,
+                                            PrefillAttentionMode prefill_mode,
+                                            DeepSeek4PrimaryKvPlan & out) {
+    out = {};
+    if (max_ctx <= 0) return false;
+    const uint64_t single_cache = deepseek4_estimate_cache_bytes(w, max_ctx);
+    if (!paged_attention) {
+        out.required_bytes = single_cache;
+        return true;
+    }
+    if (max_concurrency <= 0) return false;
+    uint32_t physical_blocks = 0;
+    DeepSeek4PagedCachePlan paged_plan;
+    if (!plan_deepseek4_paged_pool_blocks(
+            (uint32_t) max_ctx, (uint32_t) max_concurrency, kv_pool_tokens,
+            physical_blocks) ||
+        !plan_deepseek4_paged_cache(
+            (uint32_t) w.head_dim, (uint32_t) w.n_indexer_head_dim,
+            (uint32_t) max_concurrency, (uint32_t) max_ctx,
+            physical_blocks, deepseek4_layer_geometries(w), paged_plan)) {
+        return false;
+    }
+    out.required_bytes = paged_plan.total_persistent_bytes;
+
+    const bool stage_text = prefill_mode == PrefillAttentionMode::Sparse;
+    if (with_vision || stage_text) {
+        const uint64_t slots = (uint64_t) max_concurrency;
+        if (single_cache > 0 && slots > UINT64_MAX / single_cache) return false;
+        const uint64_t staging_bytes = single_cache * slots;
+        if (with_vision) {
+            if (out.required_bytes > UINT64_MAX - staging_bytes) return false;
+            out.required_bytes += staging_bytes;
+        } else {
+            out.optional_staging_bytes = staging_bytes;
+        }
+    }
+    return true;
 }
 
 void free_deepseek4_cache(DeepSeek4Cache & c);
