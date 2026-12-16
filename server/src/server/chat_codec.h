@@ -231,6 +231,11 @@ std::string lucebox_effort_tier(const std::string & word);
 // message as text, and the emitter and turn memory split at the token.
 int32_t think_close_token(const Tokenizer & tokenizer);
 
+// --think-text-close: a "</think>" spelled in ordinary pieces also ends the
+// thinking, for fine-tunes that write the tag as text instead of the token.
+// Set once at startup.
+void set_think_text_close(bool on);
+
 // The codec named `name` ("qwen4", "qwen3.8", "qwen3.6", "qwen3.5", "deepseek4.1", "deepseek4"), or null for an
 // unknown name.
 std::unique_ptr<ChatCodec> make_chat_codec(const std::string & name);

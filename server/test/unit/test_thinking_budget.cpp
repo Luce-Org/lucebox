@@ -152,6 +152,24 @@ TEST_CASE(BudgetHookFixture, natural_close_then_long_answer_is_untouched) {
     REQUIRE(!budget.forced_close());
 }
 
+// --think-text-close: the marker spelled in ordinary pieces is a natural
+// close too, so a long answer after it is never cut by a forced close.
+TEST_CASE(BudgetHookFixture, text_marker_is_a_natural_close) {
+    auto hook = make_hook(kClose3, kMarker, 4);
+    hook.text_marker_token_ids = {510, 26003, 29};
+    ThinkingBudget budget(hook, 12);
+    const std::vector<int32_t> model = {10, 510, 26003, 29, 20, 21, 22, 23, 24, 25, 26, 27};
+    for (int32_t token : model) expect_step(budget, token, token, false);
+    REQUIRE(budget.naturally_closed());
+    REQUIRE(!budget.forced_close());
+
+    // A broken spelling is still thinking, and the budget then forces the close.
+    ThinkingBudget broken(hook, 8);
+    for (int32_t token : {10, 510, 26003, 11}) expect_step(broken, token, token, false);
+    expect_step(broken, 12, 101, true);
+    REQUIRE(broken.forced_close());
+}
+
 TEST_CASE(BudgetHookFixture, natural_close_mid_block) {
     const auto hook = make_hook(kClose3, kMarker, 4);
     ThinkingBudget budget(hook, 6);

@@ -2365,6 +2365,35 @@ TEST_CASE(ServerUnitFixture, test_emitter_started_in_thinking_without_open_tag) 
     TEST_ASSERT(all.find("\"content\":\"Thinking Process") == std::string::npos);
 }
 
+// --think-text-close: a fine-tune that writes "</think>" in ordinary pieces
+// still ends its thinking there, and the pieces of the tag never leak out
+// before it is complete. Without the switch they stay thinking (below).
+TEST_CASE(ServerUnitFixture, test_emitter_think_text_close) {
+    auto em = make_emitter(ApiFormat::OPENAI_CHAT, json::array(), true);
+    em.set_think_tags_are_tokens(true);
+    em.set_text_think_close(true);
+    em.emit_token("391 = 17 x 23.\n");
+    em.emit_token("</");
+    em.emit_token("think");
+    em.emit_token(">");
+    em.emit_token("\n\n");
+    em.emit_token("No.");
+    em.emit_finish(6);
+    TEST_ASSERT_MSG(em.reasoning_text() == "391 = 17 x 23.\n", em.reasoning_text());
+    TEST_ASSERT_MSG(em.accumulated_text() == "No.", em.accumulated_text());
+
+    // The token still closes it, and a later spelled tag in content is dropped.
+    auto tok = make_emitter(ApiFormat::OPENAI_CHAT, json::array(), true);
+    tok.set_think_tags_are_tokens(true);
+    tok.set_text_think_close(true);
+    tok.emit_token("plan");
+    tok.emit_token("</think>\n", true);
+    tok.emit_token("done");
+    tok.emit_finish(3);
+    TEST_ASSERT_MSG(tok.reasoning_text() == "plan", tok.reasoning_text());
+    TEST_ASSERT_MSG(tok.accumulated_text() == "done", tok.accumulated_text());
+}
+
 // With thinking-boundary tokens (a codec's vocabulary), only the tokens open
 // and close the thinking: the tags spelled in ordinary pieces, as the codec
 // shows a file that quotes them, stay text.

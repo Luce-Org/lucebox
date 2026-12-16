@@ -672,7 +672,8 @@ void SseEmitter::run_window(std::vector<std::string> & out) {
                 checked_think_prefix_ = true;
             }
 
-            size_t idx = find_text_tag(THINK_CLOSE);
+            size_t idx = text_think_close_ ? window_.find(THINK_CLOSE)
+                                           : find_text_tag(THINK_CLOSE);
             size_t tool_idx = std::string::npos;
             bool tool_hit = has_request_tools(tools_) &&
                             find_tool_syntax_start(window_, tools_, tool_idx);
@@ -702,7 +703,8 @@ void SseEmitter::run_window(std::vector<std::string> & out) {
                 continue;
             }
             // No close tag yet — emit safe prefix if window is large enough
-            const size_t holdback = std::max(tool_syntax_holdback(tools_), stop_holdback_);
+            const size_t holdback = std::max({tool_syntax_holdback(tools_), stop_holdback_,
+                text_think_close_ ? THINK_CLOSE_LEN - 1 : size_t(0)});
             if (window_.size() > holdback) {
                 size_t cut = utf8_safe_len(window_, window_.size() - holdback);
                 if (cut == 0) break;  // not enough complete chars yet
