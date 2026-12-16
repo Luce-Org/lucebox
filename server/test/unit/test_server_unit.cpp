@@ -23385,6 +23385,86 @@ TEST_CASE(ServerUnitFixture, test_dropped_note_names_declared_tools) {
     const std::string bare_note = tool_checks::dropped_call_note(bare);
     TEST_ASSERT(!bare_note.empty());
     TEST_ASSERT(bare_note.find("The tools you can call here are") == std::string::npos);
+
+    // Naming rejected undeclared tool(s) tells the model which call failed.
+    const std::string specific = tool_checks::dropped_call_note(request, {"rlm.end_turn"});
+    TEST_ASSERT(specific.find("rlm.end_turn") != std::string::npos);
+    TEST_ASSERT(specific.find(declared) != std::string::npos);
+    TEST_ASSERT(specific.find("run it through that tool instead") != std::string::npos);
+}
+
+TEST_CASE(ServerUnitFixture, test_emitter_undeclared_qwen4_tool_records_name_without_parse_failure) {
+    const json tools = json::array({
+        {{"type", "function"},
+         {"function", {{"name", "ipython"},
+                       {"parameters", {{"type", "object"},
+                                       {"properties", {{"code", {{"type", "string"}}}}}}}}}}
+    });
+    const auto codec = make_chat_codec("qwen4");
+    TEST_ASSERT(codec != nullptr);
+
+    StderrCapture capture;
+    SseEmitter em(ApiFormat::OPENAI_CHAT, "req_rlm_end_turn", "luceqwen4-35b-fast", 10, tools, nullptr);
+    em.set_chat_codec(codec.get());
+    em.emit_start();
+    const std::string payload = "<tool_call>\n<function=rlm.end_turn>\n</function>\n</tool_call>";
+    TEST_ASSERT(payload.size() == 60);
+    for (const auto & e : em.emit_token(payload)) (void) e;
+    for (const auto & e : em.emit_finish(18)) (void) e;
+    const std::string log = capture.str();
+
+    TEST_ASSERT(em.tool_calls().empty());
+    TEST_ASSERT(em.dropped_tool_call());
+    TEST_ASSERT((em.dropped_tool_names() == std::vector<std::string>{"rlm.end_turn"}));
+    TEST_ASSERT_MSG(log.find("[server] tool_call undeclared; suppressing buffered tool text") != std::string::npos, log);
+    TEST_ASSERT_MSG(log.find("bytes=60 count=1") != std::string::npos, log);
+    TEST_ASSERT_MSG(log.find("tool_call parse failed") == std::string::npos, log);
+    TEST_ASSERT_MSG(log.find("not in the qwen4/1 template's format") == std::string::npos, log);
+    // Privacy: never log model tool names to stderr.
+    TEST_ASSERT_MSG(log.find("rlm.end_turn") == std::string::npos, log);
+}
+
+TEST_CASE(ServerUnitFixture, test_emitter_python_function_repr_stays_prose) {
+    const json tools = json::array({
+        {{"type", "function"},
+         {"function", {{"name", "ipython"},
+                       {"parameters", {{"type", "object"},
+                                       {"properties", {{"code", {{"type", "string"}}}}}}}}}}
+    });
+
+    // Python reprs like `<function foo at 0x...>` and even `<function ipython at 0x...>`
+    // must remain ordinary content rather than entering TOOL_BUFFER and failing parse.
+    StderrCapture capture;
+    SseEmitter em(ApiFormat::OPENAI_CHAT, "req_py_repr", "luceqwen4-35b-fast", 10, tools, nullptr);
+    em.emit_start();
+    for (const char * tok : {
+             "Handler is <funct", "ion handle_batch at 0x7f123456>",
+             " and wrapper is <funct", "ion ipython at 0x7f999999>. Done."}) {
+        for (const auto & e : em.emit_token(tok)) (void) e;
+    }
+    for (const auto & e : em.emit_finish(20)) (void) e;
+    const std::string log = capture.str();
+
+    TEST_ASSERT(em.tool_calls().empty());
+    TEST_ASSERT(!em.dropped_tool_call());
+    TEST_ASSERT_MSG(em.accumulated_text() ==
+        "Handler is <function handle_batch at 0x7f123456> and wrapper is <function ipython at 0x7f999999>. Done.",
+        em.accumulated_text());
+    TEST_ASSERT_MSG(log.find("tool_call parse failed") == std::string::npos, log);
+
+    // Malformed `<function DECLARED_TOOL>` syntax still triggers detection and parses.
+    SseEmitter call_em(ApiFormat::OPENAI_CHAT, "req_space_fn", "luceqwen4-35b-fast", 10, tools, nullptr);
+    call_em.emit_start();
+    for (const char * tok : {
+             "Running.\n<funct", "ion ipython>\n<parameter=code>\nprint(1)\n</parameter>\n</function>"}) {
+        for (const auto & e : call_em.emit_token(tok)) (void) e;
+    }
+    for (const auto & e : call_em.emit_finish(20)) (void) e;
+    TEST_ASSERT(call_em.tool_calls().size() == 1);
+    if (!call_em.tool_calls().empty()) {
+        TEST_ASSERT(call_em.tool_calls()[0].name == "ipython");
+        TEST_ASSERT(json::parse(call_em.tool_calls()[0].arguments)["code"] == "print(1)");
+    }
 }
 
 #if !defined(_WIN32)  // socketpair(), poll(), MSG_DONTWAIT
@@ -24013,6 +24093,123 @@ TEST_CASE(ServerUnitFixture, test_tool_checks_streaming_multipass_continues_live
         TEST_ASSERT(calls.size() == 1);
         TEST_ASSERT(calls[0]["function"]["name"] == "write");
         TEST_ASSERT(fr == "tool_calls");
+    }
+}
+
+TEST_CASE(ServerUnitFixture, test_tool_checks_undeclared_tool_recovery_names_tool_retries_and_skips_final_check) {
+    ChatGoldenTokenizer tok("", kQwenControlTokens, kQwenUserDefinedTokens);
+    Tokenizer & t = tok.tokenizer;
+
+    const auto turn = [&](const std::string & text) {
+        auto ids = t.encode(text);
+        ids.push_back(t.eos_chat_id());
+        return ids;
+    };
+    const json tools = {{{"type", "function"},
+        {"function", {{"name", "ipython"},
+                      {"parameters", {{"type", "object"},
+                                      {"properties", {{"code", {{"type", "string"}}}}}}}}}}};
+    // Include prior tool history so needs_final_check() would fire on a final text/empty reply.
+    const json history_msgs = json::array({
+        {{"role", "user"}, {"content", "Run the batch and finish."}},
+        {{"role", "assistant"}, {"content", ""},
+         {"tool_calls", json::array({{{"id", "c1"}, {"type", "function"},
+                          {"function", {{"name", "ipython"}, {"arguments", "{\"code\":\"1+1\"}"}}}}})}},
+        {{"role", "tool"}, {"tool_call_id", "c1"}, {"content", "2"}},
+    });
+
+    const auto run_req = [&](std::vector<std::vector<int32_t>> replies,
+                             std::vector<std::string> & decoded_prompts) {
+        auto owner = std::make_unique<QueuedScriptedBackend>();
+        QueuedScriptedBackend & backend = *owner;
+        backend.replies = std::move(replies);
+        LuceEngine engine(std::move(owner));
+        ServerConfig config;
+        config.arch = "qwen35";
+        config.max_ctx = 32768;
+        config.prefix_cache_cap = 0;
+        config.chat_codec = "qwen4";
+        HttpServer server(engine, t, config);
+        server.set_chat_format(chat_format_for_arch(config.arch));
+        TEST_ASSERT(SchedulerTestHarness::start_worker(server));
+        const json body = {
+            {"model", "test"},
+            {"max_tokens", 128},
+            {"stream", false},
+            {"tools", tools},
+            {"messages", history_msgs},
+        };
+        int sockets[2] = {-1, -1};
+        TEST_ASSERT(socketpair(AF_UNIX, SOCK_STREAM, 0, sockets) == 0);
+        TEST_ASSERT(SchedulerTestHarness::route_body(server, sockets[0], "/v1/chat/completions", body.dump()));
+        close(sockets[0]);
+        std::string wire;
+        char buf[4096];
+        for (ssize_t n; (n = read(sockets[1], buf, sizeof(buf))) > 0;) wire.append(buf, (size_t) n);
+        close(sockets[1]);
+        decoded_prompts.clear();
+        for (const auto & p : backend.prompts) decoded_prompts.push_back(t.decode(p));
+        const size_t at = wire.find("\r\n\r\n");
+        return at == std::string::npos ? json() : json::parse(wire.substr(at + 4), nullptr, false);
+    };
+
+    // Case 1: Undeclared `rlm.end_turn` -> retry note names `rlm.end_turn` and `ipython` and recovers.
+    {
+        std::vector<std::string> prompts;
+        const json resp = run_req({
+            turn("Done.</think><tool_call>\n<function=rlm.end_turn>\n</function>\n</tool_call>"),
+            turn("Use ipython.</think><tool_call>\n<function=ipython>\n<parameter=code>\nrlm.end_turn()\n</parameter>\n</function>\n</tool_call>"),
+        }, prompts);
+        TEST_ASSERT_MSG(prompts.size() == 2, resp.dump());
+        TEST_ASSERT_MSG(prompts[1].find("tried to call rlm.end_turn") != std::string::npos, prompts[1]);
+        TEST_ASSERT_MSG(prompts[1].find("ipython") != std::string::npos, prompts[1]);
+        TEST_ASSERT_MSG(resp["choices"][0]["finish_reason"] == "tool_calls", resp.dump());
+        TEST_ASSERT_MSG(resp["choices"][0]["message"]["tool_calls"][0]["function"]["name"] == "ipython", resp.dump());
+    }
+
+    // Case 2: Pass 1 and Retry 1 both drop calls -> Retry 2 updates the note and recovers.
+    {
+        std::vector<std::string> prompts;
+        const json resp = run_req({
+            turn("Try 1.</think><tool_call>\n<function=rlm.end_turn>\n</function>\n</tool_call>"),
+            turn("Try 2.</think><tool_call>\n<function=rlm.finish>\n</function>\n</tool_call>"),
+            turn("Try 3.</think><tool_call>\n<function=ipython>\n<parameter=code>\nprint('ok')\n</parameter>\n</function>\n</tool_call>"),
+        }, prompts);
+        TEST_ASSERT_MSG(prompts.size() == 3, resp.dump());
+        TEST_ASSERT_MSG(prompts[1].find("rlm.end_turn") != std::string::npos, prompts[1]);
+        TEST_ASSERT_MSG(prompts[2].find("rlm.finish") != std::string::npos, prompts[2]);
+        TEST_ASSERT_MSG(resp["choices"][0]["finish_reason"] == "tool_calls", resp.dump());
+        TEST_ASSERT_MSG(resp["choices"][0]["message"]["tool_calls"][0]["function"]["name"] == "ipython", resp.dump());
+    }
+
+    // Case 3: Retry 1 returns an empty reply -> rejected, Retry 2 recovers with valid call.
+    {
+        std::vector<std::string> prompts;
+        const json resp = run_req({
+            turn("Try 1.</think><tool_call>\n<function=rlm.end_turn>\n</function>\n</tool_call>"),
+            turn("Just thinking without closing."),
+            turn("Try 3.</think><tool_call>\n<function=ipython>\n<parameter=code>\nprint('recovered')\n</parameter>\n</function>\n</tool_call>"),
+        }, prompts);
+        TEST_ASSERT_MSG(prompts.size() == 3, resp.dump());
+        TEST_ASSERT_MSG(resp["choices"][0]["finish_reason"] == "tool_calls", resp.dump());
+        TEST_ASSERT_MSG(resp["choices"][0]["message"]["tool_calls"][0]["function"]["name"] == "ipython", resp.dump());
+    }
+
+    // Case 4: All dropped-call retries fail -> must NOT invoke kFinalNote on the suppressed empty reply.
+    {
+        std::vector<std::string> prompts;
+        const json resp = run_req({
+            turn("Try 1.</think><tool_call>\n<function=rlm.end_turn>\n</function>\n</tool_call>"),
+            turn("Try 2.</think><tool_call>\n<function=rlm.end_turn>\n</function>\n</tool_call>"),
+            turn("Try 3.</think><tool_call>\n<function=rlm.end_turn>\n</function>\n</tool_call>"),
+            turn("Unexpected final check.</think>Should never run."),
+        }, prompts);
+        TEST_ASSERT_MSG(prompts.size() == 1 + tool_checks::kDroppedCallRetries,
+                        "expected no kFinalNote pass; got " + std::to_string(prompts.size()));
+        for (const auto & p : prompts) {
+            TEST_ASSERT_MSG(p.find(tool_checks::kFinalNote) == std::string::npos, p);
+        }
+        TEST_ASSERT_MSG(tool_checks::empty_reply(resp), resp.dump());
     }
 }
 
@@ -24688,6 +24885,106 @@ TEST_CASE(ServerUnitFixture, test_emitter_incremental_tool_split_qwen_function_h
     TEST_ASSERT_MSG(before_fin.find("echo hi") != std::string::npos, before_fin);
     (void) em.emit_finish(12);
     TEST_ASSERT(em.tool_calls().size() == 1);
+}
+
+// Batched Qwen calls where </tool_call> is omitted between </function> and the
+// next <tool_call> must still terminate call 1 cleanly and stream both calls.
+TEST_CASE(ServerUnitFixture, test_emitter_incremental_qwen_missing_tool_call_close_between_batched_calls) {
+    const json tools = weather_tools();
+    SseEmitter em(ApiFormat::OPENAI_CHAT, "req_qwen_missing_close", "test-model", 10, tools, nullptr);
+    (void) em.emit_start();
+    for (const char * p : {
+             "<tool_call>\n<function=terminal>\n<parameter=command>\necho first\n</parameter>\n</function>\n",
+             "<tool", "_call>\n<function=terminal>\n<parameter=command>\necho second\n</parameter>\n</function>\n</tool_call>"}) {
+        (void) em.emit_token(p);
+    }
+    (void) em.emit_finish(24);
+    TEST_ASSERT_MSG(em.tool_calls().size() == 2, std::to_string(em.tool_calls().size()));
+    if (em.tool_calls().size() == 2) {
+        TEST_ASSERT(em.tool_calls()[0].name == "terminal");
+        TEST_ASSERT(json::parse(em.tool_calls()[0].arguments)["command"] == "echo first");
+        TEST_ASSERT(em.tool_calls()[1].name == "terminal");
+        TEST_ASSERT(json::parse(em.tool_calls()[1].arguments)["command"] == "echo second");
+    }
+}
+
+// With token-boundary thinking (Qwen4), an unclosed tool tag quoted inside
+// <think> must not hide the real </think> boundary token from emit_finish().
+TEST_CASE(ServerUnitFixture, test_emitter_think_close_token_recovers_after_unclosed_tool_tag_in_reasoning) {
+    const auto codec = make_chat_codec("qwen4");
+    TEST_ASSERT(codec != nullptr);
+    const json tools = json::array({
+        {{"type", "function"},
+         {"function", {{"name", "ipython"},
+                       {"parameters", {{"type", "object"},
+                                       {"properties", {{"code", {{"type", "string"}}}}}}}}}}
+    });
+
+    // 1. Unclosed <tool_call> in thinking + real </think> token + plain answer.
+    {
+        StderrCapture capture;
+        SseEmitter em(ApiFormat::OPENAI_CHAT, "req_unclosed_think_prose", "luceqwen4-35b-fast",
+                      10, tools, nullptr, {}, /*started_in_thinking=*/true);
+        em.set_chat_codec(codec.get());
+        em.set_think_tags_are_tokens(true);
+        (void) em.emit_start();
+        (void) em.emit_token("I should not emit <tool_call> here, even with literal ");
+        (void) em.emit_token("</think>");  // literal text, NOT boundary token
+        (void) em.emit_token(" in my thought.");
+        (void) em.emit_token("</think>", /*think_tag=*/true);
+        (void) em.emit_token("Final answer after thinking.");
+        (void) em.emit_finish(5);
+        const std::string log = capture.str();
+        TEST_ASSERT(em.tool_calls().empty());
+        TEST_ASSERT(!em.dropped_tool_call());
+        TEST_ASSERT_MSG(em.reasoning_text() ==
+            "I should not emit <tool_call> here, even with literal </think> in my thought.",
+            em.reasoning_text());
+        TEST_ASSERT_MSG(em.accumulated_text() == "Final answer after thinking.",
+                        em.accumulated_text());
+        TEST_ASSERT(em.first_content_token_index() == 4);
+        TEST_ASSERT(em.reasoning_token_count() == 4);
+        TEST_ASSERT(em.content_token_count() == 1);
+        TEST_ASSERT_MSG(log.find("tool_call parse failed") == std::string::npos, log);
+    }
+
+    // 2. Unclosed <function=ipython> in thinking + real </think> token + real Qwen4 call ->
+    //    must parse cleanly via codec with no heuristic fallback and no duplicate tool calls.
+    {
+        StderrCapture capture;
+        SseEmitter em(ApiFormat::OPENAI_CHAT, "req_unclosed_think_call", "luceqwen4-35b-fast",
+                      10, tools, nullptr, {}, /*started_in_thinking=*/true);
+        em.set_chat_codec(codec.get());
+        em.set_think_tags_are_tokens(true);
+        (void) em.emit_start();
+        (void) em.emit_token("Let me invoke <function=ipython> next.");
+        (void) em.emit_token("</think>", /*think_tag=*/true);
+        (void) em.emit_token("\n<tool_call>\n<function=ipython>\n<parameter=code>\nprint(42)\n</parameter>\n</function>\n</tool_call>");
+        (void) em.emit_finish(3);
+        const std::string log = capture.str();
+        TEST_ASSERT_MSG(em.tool_calls().size() == 1, std::to_string(em.tool_calls().size()));
+        TEST_ASSERT(em.tool_calls()[0].name == "ipython");
+        TEST_ASSERT(json::parse(em.tool_calls()[0].arguments)["code"] == "print(42)");
+        TEST_ASSERT_MSG(em.reasoning_text() == "Let me invoke <function=ipython> next.",
+                        em.reasoning_text());
+        TEST_ASSERT(em.accumulated_text().empty());
+        TEST_ASSERT_MSG(log.find("not in the qwen4/1 template's format") == std::string::npos, log);
+    }
+
+    // 3. Complete drafted call in thinking followed by real </think> and nothing else still executes.
+    {
+        SseEmitter em(ApiFormat::OPENAI_CHAT, "req_drafted_only", "luceqwen4-35b-fast",
+                      10, tools, nullptr, {}, /*started_in_thinking=*/true);
+        em.set_chat_codec(codec.get());
+        em.set_think_tags_are_tokens(true);
+        (void) em.emit_start();
+        (void) em.emit_token("Drafting <tool_call>\n<function=ipython>\n<parameter=code>\n1+1\n</parameter>\n</function>\n</tool_call>");
+        (void) em.emit_token("</think>", /*think_tag=*/true);
+        (void) em.emit_finish(2);
+        TEST_ASSERT_MSG(em.tool_calls().size() == 1, std::to_string(em.tool_calls().size()));
+        TEST_ASSERT(em.tool_calls()[0].name == "ipython");
+        TEST_ASSERT(json::parse(em.tool_calls()[0].arguments)["code"] == "1+1");
+    }
 }
 
 // DeepSeek DSML token ending right after "<｜DSML｜ " must set

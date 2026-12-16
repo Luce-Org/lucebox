@@ -849,6 +849,9 @@ private:
             if (req.dropped_tool_call_out && s.emitter->dropped_tool_call()) {
                 *req.dropped_tool_call_out = true;
             }
+            if (req.dropped_tool_names_out && !s.emitter->dropped_tool_names().empty()) {
+                *req.dropped_tool_names_out = s.emitter->dropped_tool_names();
+            }
             if (req.finalized_tool_calls_out && req.finalized_tool_calls_set) {
                 *req.finalized_tool_calls_out = s.emitter->tool_calls();
                 *req.finalized_tool_calls_set = true;

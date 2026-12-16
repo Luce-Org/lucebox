@@ -627,6 +627,7 @@ struct ParsedRequest {
     // A shared target, because the worker that builds the response owns a
     // copy of this request.
     std::shared_ptr<bool>     dropped_tool_call_out;
+    std::shared_ptr<std::vector<std::string>> dropped_tool_names_out;
     // Populated from SseEmitter::tool_calls() on local execution so
     // inner_chat_completion uses the emitter's exact finalized calls instead
     // of guessing completion from streamed SSE deltas.
@@ -915,7 +916,8 @@ private:
                                const nlohmann::ordered_json * ordered_tools = nullptr,
                                const std::string & client = {},
                                EngineLoad::Place * waiting = nullptr,
-                               InnerStreamSink * stream_sink = nullptr);
+                               InnerStreamSink * stream_sink = nullptr,
+                               std::vector<std::string> * dropped_tool_names = nullptr);
     json model_routing_status();
 
     // Worker thread: process jobs sequentially. process_job owns the

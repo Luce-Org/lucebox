@@ -472,8 +472,10 @@ std::vector<std::string> SseEmitter::emit_token(const std::string & raw_piece, b
     } else {
         content_token_count_++;
     }
-    if (first_content_token_index_ < 0 && mode_ == StreamMode::CONTENT &&
-        !entry_is_think_opener) {
+    if (first_content_token_index_ < 0 &&
+        ((mode_ == StreamMode::CONTENT && !entry_is_think_opener) ||
+         (mode_ == StreamMode::TOOL_BUFFER && tool_from_reasoning_ &&
+          !tool_buffer_in_reasoning_))) {
         first_content_token_index_ = emit_token_count_;
     }
     emit_token_count_++;
@@ -567,7 +569,16 @@ void SseEmitter::take_think_tag(std::vector<std::string> & out, const std::strin
         }
     }
     if (mode_ == StreamMode::TOOL_BUFFER) {
-        // A buffered call splits on the text form at finish.
+        // A buffered call splits on the text form at finish. Record the exact
+        // offset of a real </think> boundary token that closed reasoning while
+        // buffering, so an unclosed quoted tool tag in reasoning cannot hide
+        // the real boundary from emit_finish().
+        if (tool_from_reasoning_ && tool_buffer_in_reasoning_ &&
+            tag.rfind(THINK_CLOSE, 0) == 0 &&
+            reasoning_think_close_pos_ == std::string::npos) {
+            reasoning_think_close_pos_ = tool_buffer_.size() + window_.size();
+            tool_buffer_in_reasoning_ = false;
+        }
         window_ += tag;
         run_window(out);
         return;
@@ -685,6 +696,7 @@ void SseEmitter::run_window(std::vector<std::string> & out) {
                 tool_buffer_ = window_.substr(tool_idx);
                 tool_from_reasoning_ = true;
                 tool_buffer_in_reasoning_ = true;
+                reasoning_think_close_pos_ = std::string::npos;
                 window_.clear();
                 mode_ = StreamMode::TOOL_BUFFER;
                 continue;
@@ -748,6 +760,7 @@ void SseEmitter::run_window(std::vector<std::string> & out) {
                 std::string slice = window_.substr(h.pos);
                 window_.clear();
                 tool_from_reasoning_ = false;
+                reasoning_think_close_pos_ = std::string::npos;
                 mode_ = StreamMode::TOOL_BUFFER;
                 if (tool_calls_allowed_ && try_start_incremental_tool(out, slice)) {
                     run_incremental_tool(out, false);
@@ -762,6 +775,7 @@ void SseEmitter::run_window(std::vector<std::string> & out) {
             starts_with_potential_bare_json_tool(window_, tools_)) {
             tool_buffer_ = window_;
             tool_from_reasoning_ = false;
+            reasoning_think_close_pos_ = std::string::npos;
             tool_buffer_fallback_to_content_ = true;
             window_.clear();
             mode_ = StreamMode::TOOL_BUFFER;
@@ -1543,18 +1557,20 @@ void SseEmitter::run_incremental_tool(std::vector<std::string> & out, bool at_eo
             if (starts_at(inc_.buf, pos, "</function>")) {
                 if (!inc_.qwen_wrapped) return true;
                 // In wrapped <tool_call><function=...> calls, confirm that
-                // </function> is followed by </tool_call> or <function=
-                // (or EOF) so literal "</parameter></function> prose"
+                // </function> is followed by </tool_call>, <tool_call>, or
+                // <function= (or EOF) so literal "</parameter></function> prose"
                 // inside a string value is not cut short.
                 size_t after_fn = pos + 11;
                 while (after_fn < inc_.buf.size() && is_ws_char(inc_.buf[after_fn])) ++after_fn;
                 if (after_fn == inc_.buf.size() ||
                     is_proper_prefix_at(inc_.buf, after_fn, "</tool_call>") ||
+                    is_proper_prefix_at(inc_.buf, after_fn, "<tool_call>") ||
                     is_proper_prefix_at(inc_.buf, after_fn, "<function=")) {
                     wait_more = !at_eof;
                     return at_eof;
                 }
                 return starts_at(inc_.buf, after_fn, "</tool_call>") ||
+                       starts_at(inc_.buf, after_fn, "<tool_call>") ||
                        starts_at(inc_.buf, after_fn, "<function=");
             }
             return false;
@@ -2699,8 +2715,12 @@ std::vector<std::string> SseEmitter::emit_finish(int completion_tokens,
     // lines around that text; the calls are read from the rest. A thinking
     // followed by nothing keeps the calls it made.
     if (mode_ == StreamMode::TOOL_BUFFER && chat_codec_ && tool_from_reasoning_) {
-        // Not a </think> inside a call (a command that greps for it).
-        const size_t think_close = think_close_outside_calls(tool_buffer_);
+        // With token-boundary thinking, a real </think> token closes reasoning
+        // even when thinking quoted an unclosed tool tag. Otherwise fall back
+        // to the first </think> outside any tool-call block.
+        const size_t think_close = reasoning_think_close_pos_ != std::string::npos
+            ? reasoning_think_close_pos_
+            : think_close_outside_calls(tool_buffer_);
         const auto is_ws = [](char c) { return c == ' ' || c == '\t' || c == '\n' || c == '\r'; };
         const size_t after = think_close == std::string::npos ? std::string::npos : think_close + THINK_CLOSE_LEN;
         if (after != std::string::npos && tool_buffer_.find_first_not_of(" \t\r\n", after) != std::string::npos) {
@@ -2714,17 +2734,18 @@ std::vector<std::string> SseEmitter::emit_finish(int completion_tokens,
                                        tool_buffer_.substr(text_begin, text_end - text_begin));
             tool_buffer_.erase(0, cut);
             tool_from_reasoning_ = false;
+            reasoning_think_close_pos_ = std::string::npos;
         }
     }
     const size_t already_emitted_calls = tool_calls_.size();
     if (mode_ == StreamMode::TOOL_BUFFER && !tool_buffer_.empty()) {
         ToolParseResult parsed;
         if (!chat_codec_ || !chat_codec_->parse_tool_calls(tool_buffer_, tools_, parsed)) {
-            if (chat_codec_) {
+            parsed = parse_tool_calls(tool_buffer_, tools_);
+            if (chat_codec_ && (!parsed.tool_calls.empty() || parsed.undeclared_tools.empty())) {
                 std::fprintf(stderr, "[server] [tool_call] request_id=%s: not in the %s template's "
                              "format, read heuristically\n", request_id_.c_str(), chat_codec_->id().c_str());
             }
-            parsed = parse_tool_calls(tool_buffer_, tools_);
         }
         // Under tool_choice "none" a call the model makes anyway is dropped:
         // the text around it is the answer and the finish reason stays stop.
@@ -2785,6 +2806,33 @@ std::vector<std::string> SseEmitter::emit_finish(int completion_tokens,
         } else if (tool_buffer_fallback_to_content_) {
             accumulated_content_ += tool_buffer_;
             emit_content_delta(out, tool_buffer_);
+        } else if (!parsed.undeclared_tools.empty()) {
+            // Syntactically valid call(s) naming tool(s) not declared in this
+            // request. Suppress the text without logging a parse failure; tool
+            // checks use dropped_tool_names_ to ask the model for a declared tool.
+            std::fprintf(stderr,
+                "[server] tool_call undeclared; suppressing buffered tool text "
+                "request_id=%s format=%d bytes=%zu count=%zu\n",
+                request_id_.c_str(), (int)format_, tool_buffer_.size(),
+                parsed.undeclared_tools.size());
+            if (tool_calls_.empty()) {
+                dropped_tool_call_ = true;
+                dropped_tool_names_ = parsed.undeclared_tools;
+            }
+
+            if (tool_from_reasoning_) {
+                size_t think_close = find_top_level_think_close(tool_buffer_, tools_);
+                if (think_close != std::string::npos) {
+                    std::string content = tool_buffer_.substr(think_close + THINK_CLOSE_LEN);
+                    if (!content.empty()) {
+                        if (first_content_token_index_ == -1) {
+                            first_content_token_index_ = std::max(0, emit_token_count_ - 1);
+                        }
+                        accumulated_content_ += content;
+                        emit_content_delta(out, content);
+                    }
+                }
+            }
         } else {
             // Tool syntax was detected but no valid call parsed. Do not leak
             // malformed/incomplete XML back to the user or reasoning channel.
