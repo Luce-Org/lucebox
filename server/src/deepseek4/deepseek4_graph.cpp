@@ -13161,14 +13161,18 @@ bool create_deepseek4_cache(ggml_backend_t backend,
 
     ggml_backend_buffer_clear(out.buf, 0);
     size_t total_bytes = ggml_backend_buffer_get_size(out.buf);
-    // A shared top-k selection (V4.1) is carried across a prompt's layer-major
-    // pass in a device store with a column per prompt token: size it for the
-    // whole context now, so the load-time fit check counts it.
+    // A shared top-k selection (V4.1) is carried across one layer-major pass
+    // in a device store with a column per token of that pass (at most
+    // DS4_LAYER_MAJOR_PROMPT_SPAN plus a bounded-replay SWA tail): size it for
+    // the pass span now, so the load-time fit check counts it without reserving
+    // whole-context columns no pass can populate.
     if (w.shared_index_topk) {
         if (!out.layer_range_cache) out.layer_range_cache = new DeepSeek4LayerRangeCache();
         Ds4IndexSelectionStore & store = out.layer_range_cache->index_selection;
-        if (!store.ensure(backend, w, max_ctx)) {
-            std::fprintf(stderr, "[deepseek4] index selection store allocation failed (ctx=%d)\n", max_ctx);
+        const int store_cols = deepseek4_index_selection_store_columns(w, max_ctx);
+        if (!store.ensure(backend, w, store_cols)) {
+            std::fprintf(stderr, "[deepseek4] index selection store allocation failed (ctx=%d cols=%d)\n",
+                         max_ctx, store_cols);
             return false;
         }
         total_bytes += ggml_nbytes(store.rows);

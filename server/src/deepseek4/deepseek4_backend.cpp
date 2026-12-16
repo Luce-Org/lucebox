@@ -834,28 +834,7 @@ static void log_ds4_expert_memory_info(const char * tag,
 }
 
 static uint64_t estimate_ds4_cache_bytes(const DeepSeek4Weights & w, int max_ctx) {
-    size_t total_bytes = 0;
-    for (int il = 0; il < w.n_layer; ++il) {
-        const DeepSeek4LayerGeometry g = deepseek4_layer_geometry(w, il);
-        total_bytes += (size_t) g.raw_rows * (size_t) g.head_dim * sizeof(uint16_t);
-        if (!g.has_comp) continue;
-        const size_t comp_cap = (size_t) g.comp_capacity(max_ctx);
-        total_bytes += comp_cap * (size_t) g.head_dim * sizeof(uint16_t);
-        if (g.has_comp_state()) {
-            total_bytes += (size_t) g.comp_state_rows * (size_t) g.comp_width * sizeof(float) * 2;
-        }
-        if (g.has_index) {
-            // index_comp_kv is per-head. The full multi-head width lives
-            // only in fixed-size state scratch and does not scale with context.
-            total_bytes += comp_cap * (size_t) g.index_dim * sizeof(uint16_t);
-            if (g.has_index_state()) {
-                total_bytes += (size_t) g.index_state_rows * (size_t) g.index_state_width * sizeof(float) * 2;
-            }
-        }
-    }
-
-    total_bytes += (size_t) w.n_hc * (size_t) w.n_embd * sizeof(float);
-    return total_bytes;
+    return deepseek4_estimate_cache_bytes(w, max_ctx);
 }
 
 static void fill_prefix_hot_placement(const DeepSeek4Weights & w,
@@ -1993,7 +1972,16 @@ bool DeepSeek4Backend::init_single_gpu_vision() {
     vision::ImageAdmissionReserves reserves;
     reserves.primary_domain = properties.integrated || std::getenv("GGML_CUDA_ENABLE_UNIFIED_MEMORY")
         ? vision::ImageMemoryDomain::HostShared : vision::ImageMemoryDomain::Dedicated;
-    reserves.primary_future_bytes = estimate_ds4_cache_bytes(w_, cfg_.max_ctx > 0 ? cfg_.max_ctx : 8192) +
+    const int admit_ctx = cfg_.max_ctx > 0 ? cfg_.max_ctx : 8192;
+    DeepSeek4PrimaryKvPlan kv_plan;
+    if (!deepseek4_plan_primary_kv_bytes(
+            w_, admit_ctx, cfg_.paged_attention, cfg_.max_concurrency,
+            cfg_.kv_pool_tokens > 0 ? (uint64_t) cfg_.kv_pool_tokens : 0,
+            /*with_vision=*/true, cfg_.prefill_mode, kv_plan)) {
+        std::fprintf(stderr, "[deepseek4] failed to plan KV memory for image admission\n");
+        return false;
+    }
+    reserves.primary_future_bytes = kv_plan.required_bytes +
         (vision_backend_ ? 0 : vision::SCRATCH_RESERVATION) + 256ULL * 1024 * 1024;
     uint64_t free_bytes = 0;
     std::string error;
@@ -3668,28 +3656,29 @@ bool DeepSeek4Backend::compute_uniform_hybrid_placement(const DeepSeek4Weights &
                                                        MoeHybridPlacement * decode_out,
                                                        std::string * err) const {
     if (decode_out) *decode_out = {};
-    uint64_t kv_bytes = cfg_.paged_attention
-        ? 0 : estimate_ds4_cache_bytes(w, max_ctx);
-    if (cfg_.paged_attention) {
-        uint32_t physical_blocks = 0;
-        DeepSeek4PagedCachePlan paged_plan;
-        if (!plan_deepseek4_paged_pool_blocks(
-                (uint32_t)max_ctx, (uint32_t)cfg_.max_concurrency,
-                cfg_.kv_pool_tokens > 0 ? (uint64_t)cfg_.kv_pool_tokens : 0,
-                physical_blocks) ||
-            !plan_deepseek4_paged_cache(
-                (uint32_t)w.head_dim, (uint32_t)w.n_indexer_head_dim,
-                (uint32_t)cfg_.max_concurrency, (uint32_t)max_ctx,
-                physical_blocks, deepseek4_layer_geometries(w), paged_plan) ||
-            kv_bytes > UINT64_MAX - paged_plan.total_persistent_bytes) {
-            if (err) *err = "failed to plan paged KV memory for hybrid placement";
-            return false;
-        }
-        kv_bytes += paged_plan.total_persistent_bytes;
+    DeepSeek4PrimaryKvPlan kv_plan;
+    if (!deepseek4_plan_primary_kv_bytes(
+            w, max_ctx, cfg_.paged_attention, cfg_.max_concurrency,
+            cfg_.kv_pool_tokens > 0 ? (uint64_t) cfg_.kv_pool_tokens : 0,
+            vision_ != nullptr, cfg_.prefill_mode, kv_plan)) {
+        if (err) *err = "failed to plan KV memory for hybrid placement";
+        return false;
     }
     Ds4HybridBudgetInfo budget;
     const Ds4MoeTpConfig tp = ds4_moe_tp_config(cfg_.device.gpu);
-    if (!compute_ds4_hybrid_budget_info(
+    uint64_t kv_bytes = kv_plan.required_bytes;
+    bool budget_ok = false;
+    if (kv_plan.optional_staging_bytes > 0 &&
+        kv_bytes <= UINT64_MAX - kv_plan.optional_staging_bytes) {
+        std::string staging_err;
+        budget_ok = compute_ds4_hybrid_budget_info(
+            w, backend_, cfg_.device.gpu,
+            kv_bytes + kv_plan.optional_staging_bytes,
+            tp.all_on_secondary, vision_ != nullptr, budget, &staging_err);
+        if (budget_ok) kv_bytes += kv_plan.optional_staging_bytes;
+    }
+    if (!budget_ok &&
+        !compute_ds4_hybrid_budget_info(
             w, backend_, cfg_.device.gpu, kv_bytes, tp.all_on_secondary,
             vision_ != nullptr, budget, err)) {
         return false;
@@ -4138,7 +4127,15 @@ bool DeepSeek4Backend::init_hybrid_model() {
         reserves.cold_domain = cold_properties.integrated || unified
             ? vision::ImageMemoryDomain::HostShared : vision::ImageMemoryDomain::Dedicated;
         reserves.duplicate_hot_on_cold = env_flag_enabled("LUCE_MOE_DUPLICATE_HOT_ON_COLD");
-        reserves.primary_future_bytes = estimate_ds4_cache_bytes(w_, max_ctx) +
+        DeepSeek4PrimaryKvPlan kv_plan;
+        if (!deepseek4_plan_primary_kv_bytes(
+                w_, max_ctx, cfg_.paged_attention, cfg_.max_concurrency,
+                cfg_.kv_pool_tokens > 0 ? (uint64_t) cfg_.kv_pool_tokens : 0,
+                /*with_vision=*/true, cfg_.prefill_mode, kv_plan)) {
+            std::fprintf(stderr, "[deepseek4] failed to plan KV memory for image admission\n");
+            return fail_hybrid_init();
+        }
+        reserves.primary_future_bytes = kv_plan.required_bytes +
             vision::SCRATCH_RESERVATION - resident_workspace + (256 + 512) * mib;
         reserves.cold_future_bytes = 512 * mib;
         reserves.cold_runtime_reservation_bytes = 2048 * mib;
