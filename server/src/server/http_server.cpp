@@ -4346,7 +4346,8 @@ bool HttpServer::inner_chat_completion(const json & request, RoutingAdmission * 
                                        const nlohmann::ordered_json * ordered_tools,
                                        const std::string & client,
                                        EngineLoad::Place * waiting,
-                                       InnerStreamSink * stream_sink) {
+                                       InnerStreamSink * stream_sink,
+                                       std::vector<std::string> * dropped_tool_names) {
     SocketHandle pair[2];
     if (!create_socket_pair(pair)) {
         status = 500;
@@ -4433,7 +4434,9 @@ bool HttpServer::inner_chat_completion(const json & request, RoutingAdmission * 
         parse_endpoint_request("/v1/chat/completions", inner.raw_body, inner, count_only);
         inner.client = client;
         auto dropped = std::make_shared<bool>(false);
+        auto dropped_names = std::make_shared<std::vector<std::string>>();
         inner.dropped_tool_call_out = dropped;
+        inner.dropped_tool_names_out = dropped_names;
         inner.finalized_tool_calls_out = finalized_calls;
         inner.finalized_tool_calls_set = finalized_calls_set;
         if (ordered_tools && ordered_tools->is_array() && inner.raw_body.contains("tools") &&
@@ -4446,6 +4449,7 @@ bool HttpServer::inner_chat_completion(const json & request, RoutingAdmission * 
         handle_model_request(pair[0], inner, false, admission ? &outcome : nullptr);
         dropped_here = *dropped;
         if (dropped_tool_call) *dropped_tool_call = dropped_here;
+        if (dropped_tool_names) *dropped_tool_names = *dropped_names;
     } catch (const std::exception & e) {
         send_error(pair[0], 500, e.what());
     }
@@ -4566,7 +4570,8 @@ bool HttpServer::serve_with_tool_checks(SocketHandle fd, ParsedRequest & req,
     // A pass that fails leaves the reply it would have replaced. A note pass
     // (the default) keeps no checkpoint or turn of its own.
     auto pass = [&](const json & body, json & response, bool * dropped = nullptr,
-                    bool note_pass = true) {
+                    bool note_pass = true,
+                    std::vector<std::string> * dropped_names_out = nullptr) {
         if (outer_disconnected.load(std::memory_order_acquire) ||
             http_detail::inspect_peer_socket(fd) == http_detail::PeerSocketState::Disconnected) {
             outer_disconnected.store(true, std::memory_order_release);
@@ -4575,13 +4580,16 @@ bool HttpServer::serve_with_tool_checks(SocketHandle fd, ParsedRequest & req,
         int status = 0;
         std::string raw;
         bool dropped_here = false;
+        std::vector<std::string> dropped_names_here;
         if (!inner_chat_completion(body, nullptr, status, raw, fd, &dropped_here,
                                    note_pass, &req.ordered_tools, req.client,
-                                   &waiting, stream ? &sink : nullptr) ||
+                                   &waiting, stream ? &sink : nullptr,
+                                   &dropped_names_here) ||
             status != 200) {
             return false;
         }
         if (dropped) *dropped = dropped_here;
+        if (dropped_names_out) *dropped_names_out = std::move(dropped_names_here);
         response = json::parse(raw, nullptr, false);
         if (response.is_discarded() || tc::reply_message(response) == nullptr) {
             return false;
@@ -4593,9 +4601,10 @@ bool HttpServer::serve_with_tool_checks(SocketHandle fd, ParsedRequest & req,
     int status = 0;
     std::string raw;
     bool dropped_call = false;
+    std::vector<std::string> dropped_names;
     if (!inner_chat_completion(request, admission, status, raw, fd, &dropped_call,
                                /*note_pass=*/false, &req.ordered_tools, req.client,
-                               &waiting, stream ? &sink : nullptr)) {
+                               &waiting, stream ? &sink : nullptr, &dropped_names)) {
         return true;
     }
     json response = json::parse(raw, nullptr, false);
@@ -4631,10 +4640,13 @@ bool HttpServer::serve_with_tool_checks(SocketHandle fd, ParsedRequest & req,
     while (draws < tc::kEmptyRedraws && !dropped_call && tc::empty_reply(response)) {
         json again;
         bool again_dropped = false;  // a pass that fails can still set it
-        if (!pass(tc::redraw(request, ++draws), again, &again_dropped, /*note_pass=*/false)) break;
+        std::vector<std::string> again_dropped_names;
+        if (!pass(tc::redraw(request, ++draws), again, &again_dropped,
+                  /*note_pass=*/false, &again_dropped_names)) break;
         response = std::move(again);
         reply = tc::reply_message(response);
         dropped_call = again_dropped;
+        dropped_names = std::move(again_dropped_names);
     }
     const char * empty = draws == 0 ? "-"
                        : dropped_call || !tc::empty_reply(response) ? "redrawn" : "kept";
@@ -4660,24 +4672,42 @@ bool HttpServer::serve_with_tool_checks(SocketHandle fd, ParsedRequest & req,
         }
     }
     // A reply whose tool-call syntax produced no callable call has had that
-    // text dropped, so the turn would go out as prose and the work would never
-    // start. Re-ask once: the note names the tools this session has and asks
-    // for a call that can run. A dropped call is usually a call to a tool that
-    // does not exist here, but it can also be a declared tool whose arguments
-    // did not parse, so the note covers both without claiming which.
+    // text dropped, so the turn would go out as prose (or empty) and the work
+    // would never start. Re-ask up to kDroppedCallRetries times: the note names
+    // any undeclared tool(s) that were rejected and lists the tools this session
+    // has, asking for a call that can run.
     const char * dropped = "-";
+    bool unresolved_dropped_call = false;
     if (!tools_off && dropped_call &&
         (!reply->contains("tool_calls") || (*reply)["tool_calls"].empty())) {
         // Record the attempt up front: a failed pass keeps the first reply, and
         // the log still has to show that recovery was tried.
         dropped = "kept";
-        json again;
-        bool again_dropped = false;
-        if (pass(tc::with_note(request, *reply, tc::dropped_call_note(request)), again,
-                 &again_dropped) && !again_dropped) {
+        unresolved_dropped_call = true;
+        std::vector<std::string> current_dropped_names = dropped_names;
+        for (int attempt = 1; attempt <= tc::kDroppedCallRetries; ++attempt) {
+            json retry_req = tc::with_note(
+                request, *reply, tc::dropped_call_note(request, current_dropped_names));
+            if (attempt > 1) retry_req = tc::redraw(retry_req, attempt - 1);
+            json again;
+            bool again_dropped = false;
+            std::vector<std::string> again_dropped_names;
+            if (!pass(retry_req, again, &again_dropped, /*note_pass=*/true,
+                      &again_dropped_names)) {
+                break;
+            }
+            if (again_dropped) {
+                if (!again_dropped_names.empty()) {
+                    current_dropped_names = std::move(again_dropped_names);
+                }
+                continue;
+            }
+            if (tc::empty_reply(again)) {
+                continue;
+            }
             // The first reply's tool text was suppressed, so keeping it would
-            // hand the client empty content. Any retry whose own call did not
-            // also drop is better: a tool call, or a plain answer.
+            // hand the client empty content. Any retry that produced a valid
+            // tool call or non-empty plain answer recovers the turn.
             json * again_reply = tc::reply_message(again);
             if (again_reply) {
                 const bool retried_with_call =
@@ -4686,6 +4716,8 @@ bool HttpServer::serve_with_tool_checks(SocketHandle fd, ParsedRequest & req,
                 response = std::move(again);
                 reply = tc::reply_message(response);
                 dropped = retried_with_call ? "replanned" : "answered";
+                unresolved_dropped_call = false;
+                break;
             }
         }
     }
@@ -4701,7 +4733,8 @@ bool HttpServer::serve_with_tool_checks(SocketHandle fd, ParsedRequest & req,
             replan = "replanned";
         }
     }
-    if (!tools_off && tc::needs_final_check(messages, *reply, checked_calls_)) {
+    if (!tools_off && !unresolved_dropped_call && !tc::empty_reply(response) &&
+        tc::needs_final_check(messages, *reply, checked_calls_)) {
         json again;
         json * again_reply = pass(tc::with_note(request, *reply, tc::kFinalNote), again)
             ? tc::reply_message(again) : nullptr;
@@ -8007,6 +8040,9 @@ void HttpServer::send_nonstream_response(
     if (req.dropped_tool_call_out && emitter.dropped_tool_call()) {
         *req.dropped_tool_call_out = true;
     }
+    if (req.dropped_tool_names_out && !emitter.dropped_tool_names().empty()) {
+        *req.dropped_tool_names_out = emitter.dropped_tool_names();
+    }
     if (req.finalized_tool_calls_out && req.finalized_tool_calls_set) {
         *req.finalized_tool_calls_out = emitter.tool_calls();
         *req.finalized_tool_calls_set = true;
@@ -8394,6 +8430,9 @@ void HttpServer::process_job(ServerJob * job) {
         if (req.dropped_tool_call_out && emitter.dropped_tool_call()) {
             *req.dropped_tool_call_out = true;
         }
+        if (req.dropped_tool_names_out && !emitter.dropped_tool_names().empty()) {
+            *req.dropped_tool_names_out = emitter.dropped_tool_names();
+        }
         if (req.finalized_tool_calls_out && req.finalized_tool_calls_set) {
             *req.finalized_tool_calls_out = emitter.tool_calls();
             *req.finalized_tool_calls_set = true;
@@ -8415,6 +8454,9 @@ void HttpServer::process_job(ServerJob * job) {
         // only readable now.
         if (req.dropped_tool_call_out && emitter.dropped_tool_call()) {
             *req.dropped_tool_call_out = true;
+        }
+        if (req.dropped_tool_names_out && !emitter.dropped_tool_names().empty()) {
+            *req.dropped_tool_names_out = emitter.dropped_tool_names();
         }
         if (req.finalized_tool_calls_out && req.finalized_tool_calls_set) {
             *req.finalized_tool_calls_out = emitter.tool_calls();

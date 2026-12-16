@@ -117,10 +117,12 @@ static std::string declared_tool_name(const json & tool) {
 }
 
 // Literal openers of the tool-call forms above. ARG_KEY_OPEN is not one: it
-// sits after the tool name it belongs to.
+// sits after the tool name it belongs to. FUNCTION_SPACE_OPEN is handled by
+// declared_space_function_open_at() so Python reprs such as
+// `<function foo at 0x...>` in ordinary prose are not swallowed as tool syntax.
 static const char * const TOOL_OPENERS[] = {
     TOOL_OPEN, TOOL_CALLS_OPEN, DSML_PREFIX, INVOKE_OPEN, FUNCTION_CALL_OPEN,
-    FUNCTION_CALLS_OPEN, FUNCTION_OPEN, BARE_FUNCTION_OPEN, FUNCTION_SPACE_OPEN,
+    FUNCTION_CALLS_OPEN, FUNCTION_OPEN, BARE_FUNCTION_OPEN,
     FUNCNAME_OPEN, TOOL_CODE_OPEN, ATTRIBUTE_PARAMETER_OPEN, INKLING_TOOL_OPEN,
 };
 
@@ -136,12 +138,38 @@ static bool declared_tool_open_at(const std::string & text, size_t pos,
     return false;
 }
 
+static bool declared_space_function_open_at(const std::string & text, size_t pos,
+                                            const json & tools) {
+    if (!tools.is_array()) return false;
+    static constexpr size_t kPrefixLen = sizeof("<function") - 1;
+    if (text.compare(pos, kPrefixLen, "<function") != 0) return false;
+    auto is_space = [](char c) {
+        return c == ' ' || c == '\t' || c == '\n' || c == '\r';
+    };
+    size_t cursor = pos + kPrefixLen;
+    const size_t ws_start = cursor;
+    while (cursor < text.size() && is_space(text[cursor])) ++cursor;
+    if (cursor == ws_start) return false;
+    for (const auto & tool : tools) {
+        const std::string name = declared_tool_name(tool);
+        if (name.empty()) continue;
+        if (text.compare(cursor, name.size(), name) != 0) continue;
+        size_t after = cursor + name.size();
+        while (after < text.size() && is_space(text[after])) ++after;
+        if (after < text.size() && text[after] == '>') return true;
+    }
+    return false;
+}
+
 std::vector<std::string> tool_call_openers(const json & tools) {
     std::vector<std::string> openers(std::begin(TOOL_OPENERS), std::end(TOOL_OPENERS));
     if (tools.is_array()) {
         for (const auto & tool : tools) {
             const std::string name = declared_tool_name(tool);
-            if (!name.empty()) openers.push_back("<" + name + ">");
+            if (!name.empty()) {
+                openers.push_back("<" + name + ">");
+                openers.push_back(std::string(FUNCTION_SPACE_OPEN) + name + ">");
+            }
         }
     }
     return openers;
@@ -156,7 +184,8 @@ bool find_tool_syntax_start(const std::string & text, const json & tools,
             [&](const char * open) {
                 return text.compare(idx, std::strlen(open), open) == 0;
             });
-        if (opener || declared_tool_open_at(text, idx, tools)) {
+        if (opener || declared_tool_open_at(text, idx, tools) ||
+            declared_space_function_open_at(text, idx, tools)) {
             pos = idx;
             return true;
         }
@@ -203,8 +232,9 @@ size_t tool_syntax_holdback(const json & tools) {
     for (const auto & tool : tools) {
         const std::string name = declared_tool_name(tool);
         if (!name.empty()) {
-            // Retain all but the final `>` of `<NAME>`.
+            // Retain all but the final `>` of `<NAME>` and `<function NAME>`.
             holdback = std::max(holdback, name.size() + 1);
+            holdback = std::max(holdback, (sizeof(FUNCTION_SPACE_OPEN) - 1) + name.size());
         }
     }
     return holdback;
@@ -1120,7 +1150,7 @@ static bool parse_xml_tool_call_body(const std::string & body, const json & tool
         }
     }
 
-    if (name.empty() || !tool_allowed(tools, name)) {
+    if (name.empty()) {
         return false;
     }
 
@@ -1606,10 +1636,21 @@ static ToolParseResult parse_tool_calls_on_this_stack(const std::string & raw_te
         invoke_spans.push_back({start, start + it->length()});
     }
 
+    auto record_undeclared = [&](const std::string & fn_name) {
+        if (!valid_tool_name(fn_name)) return;
+        if (std::find(result.undeclared_tools.begin(), result.undeclared_tools.end(), fn_name) ==
+            result.undeclared_tools.end()) {
+            result.undeclared_tools.push_back(fn_name);
+        }
+    };
+
     auto add_call = [&](const std::string & fn_name, const json & args,
                         size_t start, size_t end,
                         const std::string & raw_args = "") {
-        if (!tool_allowed(tools, fn_name)) return;
+        if (!tool_allowed(tools, fn_name)) {
+            record_undeclared(fn_name);
+            return;
+        }
         ToolCall tc;
         tc.id = generate_call_id();
         tc.name = fn_name;
@@ -2021,7 +2062,6 @@ static ToolParseResult parse_tool_calls_on_this_stack(const std::string & raw_te
                 invoke_spans.push_back({istart, iend});
 
                 std::string fn_name = (*it)[1].str();
-                if (!tool_allowed(tools, fn_name)) continue;
                 std::string body = trim_ws((*it)[2].str());
                 json args = json::object();
                 std::string raw_args;
@@ -2085,6 +2125,10 @@ static ToolParseResult parse_tool_calls_on_this_stack(const std::string & raw_te
                     if (!trim_ws(body.substr(cursor)).empty()) continue;
                     if (raw_args.empty()) raw_args = args.dump();
                 }
+                if (!tool_allowed(tools, fn_name)) {
+                    record_undeclared(fn_name);
+                    continue;
+                }
                 block_calls.push_back({fn_name, std::move(args), raw_args, istart, iend});
             }
 
@@ -2120,10 +2164,18 @@ static ToolParseResult parse_tool_calls_on_this_stack(const std::string & raw_te
                 std::string name;
                 json args;
                 std::string raw;
-                if (!obj.is_discarded() && parse_json_tool_call(obj, name, args, raw) && tool_allowed(tools, name)) {
-                    block_calls.push_back({name, std::move(args), raw, inner_start + s, inner_start + e});
-                } else if (extract_raw_json_tool_fallback(jstr, name, raw) && tool_allowed(tools, name)) {
-                    block_calls.push_back({name, json::object(), raw, inner_start + s, inner_start + e});
+                if (!obj.is_discarded() && parse_json_tool_call(obj, name, args, raw)) {
+                    if (tool_allowed(tools, name)) {
+                        block_calls.push_back({name, std::move(args), raw, inner_start + s, inner_start + e});
+                    } else {
+                        record_undeclared(name);
+                    }
+                } else if (extract_raw_json_tool_fallback(jstr, name, raw)) {
+                    if (tool_allowed(tools, name)) {
+                        block_calls.push_back({name, json::object(), raw, inner_start + s, inner_start + e});
+                    } else {
+                        record_undeclared(name);
+                    }
                 }
                 cursor = e;
             }
@@ -2235,10 +2287,13 @@ static ToolParseResult parse_tool_calls_on_this_stack(const std::string & raw_te
             if (obj2.is_discarded()) {
                 std::string name;
                 std::string raw_args;
-                if (extract_raw_json_tool_fallback(json_str, name, raw_args) && tool_allowed(tools, name)) {
-                    add_call(name, json::object(), start, end_pos, raw_args);
-                    cursor = end_pos;
-                    continue;
+                if (extract_raw_json_tool_fallback(json_str, name, raw_args)) {
+                    if (tool_allowed(tools, name)) {
+                        add_call(name, json::object(), start, end_pos, raw_args);
+                        cursor = end_pos;
+                        continue;
+                    }
+                    record_undeclared(name);
                 }
                 cursor = start + 1;
                 continue;
@@ -2389,8 +2444,12 @@ ToolParseResult parse_tool_calls(const std::string & raw_text, const json & tool
             c->error = std::current_exception();
         }
     }, &call};
-    const size_t stack_bytes =
+    constexpr size_t kParseStackAlignBytes = 64u << 10;
+    const size_t raw_stack =
         kParseStackBaseBytes + raw_text.size() * kParseStackPerTextByte;
+    const size_t stack_bytes = std::min(
+        kParseStackMaxBytes,
+        (raw_stack + kParseStackAlignBytes - 1) & ~(kParseStackAlignBytes - 1));
     if (!run_with_stack(stack_bytes, job)) {
         std::fprintf(stderr,
             "[server] tool_call parse thread with a %zu-byte stack could not "

@@ -34,6 +34,8 @@ struct ToolCall {
 struct ToolParseResult {
     std::string cleaned_text;
     std::vector<ToolCall> tool_calls;
+    // Valid tool names rejected because they were not declared in `tools`.
+    std::vector<std::string> undeclared_tools;
 };
 
 // Find the first supported tool-call opener in streamed text. In addition to

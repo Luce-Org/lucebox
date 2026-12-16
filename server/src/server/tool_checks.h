@@ -36,6 +36,7 @@
 #include <optional>
 #include <string>
 #include <unordered_set>
+#include <vector>
 
 namespace luce::common::tool_checks {
 
@@ -90,13 +91,17 @@ json with_note(const json & request, const json & reply, const std::string & not
 
 // Note for a turn whose tool call was dropped, either because it named a tool
 // the request never declared or because its arguments did not parse: lists the
-// tools that do exist and asks for a call that can run.
-std::string dropped_call_note(const json & request);
+// tools that do exist (and names any undeclared tool(s) in `dropped_names`)
+// and asks for a call that can run.
+std::string dropped_call_note(const json & request,
+                              const std::vector<std::string> & dropped_names = {});
 
 // The assistant message of a chat.completion response, or nullptr.
 json * reply_message(json & response);
 // How many times an empty reply is drawn again.
 constexpr int kEmptyRedraws = 2;
+// How many times a reply whose tool call was dropped is retried with a note.
+constexpr int kDroppedCallRetries = 2;
 // The model ended its turn (finish_reason "stop") with no text and no call.
 bool empty_reply(const json & response);
 // `request` to draw again for the `draw`th time: a seed the client set moves

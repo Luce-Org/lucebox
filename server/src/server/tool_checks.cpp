@@ -245,7 +245,8 @@ json with_note(const json & request, const json & reply, const char * note) {
     return with_note(request, reply, std::string(note));
 }
 
-std::string dropped_call_note(const json & request) {
+std::string dropped_call_note(const json & request,
+                              const std::vector<std::string> & dropped_names) {
     std::vector<std::string> names;
     if (request.contains("tools") && request["tools"].is_array()) {
         for (const auto & tool : request["tools"]) {
@@ -255,10 +256,29 @@ std::string dropped_call_note(const json & request) {
             names.push_back(fn["name"].get<std::string>());
         }
     }
-    std::string note =
-        "Reviewer note, not from the user: your last message carried a tool call "
-        "that could not be run, either because the call did not parse or because "
-        "it named a tool that is not available in this session. ";
+    std::vector<std::string> rejected;
+    for (const auto & name : dropped_names) {
+        if (name.empty()) continue;
+        if (std::find(rejected.begin(), rejected.end(), name) == rejected.end()) {
+            rejected.push_back(name);
+        }
+    }
+    std::string note;
+    if (!rejected.empty()) {
+        note = "Reviewer note, not from the user: your last message tried to call ";
+        for (size_t i = 0; i < rejected.size(); ++i) {
+            if (i) note += ", ";
+            note += rejected[i];
+        }
+        note += rejected.size() == 1
+            ? ", which is not available in this session. "
+            : ", which are not available in this session. ";
+    } else {
+        note =
+            "Reviewer note, not from the user: your last message carried a tool call "
+            "that could not be run, either because the call did not parse or because "
+            "it named a tool that is not available in this session. ";
+    }
     if (!names.empty()) {
         note += "The tools you can call here are: ";
         for (size_t i = 0; i < names.size(); ++i) {
@@ -266,6 +286,11 @@ std::string dropped_call_note(const json & request) {
             note += names[i];
         }
         note += ". ";
+    }
+    if (!rejected.empty() && !names.empty()) {
+        note +=
+            "If what you meant to invoke is a function or helper inside one of those "
+            "tools, run it through that tool instead. ";
     }
     note +=
         "Make now the call that actually gets this step done, using one of those "
