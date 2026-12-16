@@ -1319,6 +1319,19 @@ static std::string first_tool_parameter_name(const json & function_def) {
     return "";
 }
 
+// A one-element tools list whose function name is a non-empty string.
+// JSON null (and any other non-string) reads as "" and is not a target:
+// selecting it made build_stall_tool_prefix throw on value<std::string>().
+static const json * named_singleton_function(const json & tools) {
+    if (tools.size() != 1 || !tools[0].is_object() ||
+        !tools[0].contains("function") || !tools[0]["function"].is_object()) {
+        return nullptr;
+    }
+    const json & fn = tools[0]["function"];
+    if (json_string_field(fn, "name").empty()) return nullptr;
+    return &fn;
+}
+
 static const json * select_stall_recovery_function(const json & tools,
                                                    const json & tool_choice) {
     if (!tools.is_array() || tools.empty()) return nullptr;
@@ -1332,31 +1345,24 @@ static const json * select_stall_recovery_function(const json & tools,
         return find_tool_function(tools, forced_name);
     }
 
-    if (tool_choice.is_string() && tool_choice.get<std::string>() == "required" &&
-        tools.size() == 1 && tools[0].is_object() &&
-        tools[0].contains("function") &&
-        tools[0]["function"].is_object()) {
-        return &tools[0]["function"];
+    if (tool_choice.is_string() && tool_choice.get<std::string>() == "required") {
+        if (const json * only = named_singleton_function(tools)) return only;
     }
 
     if (const json * terminal = find_tool_function(tools, "terminal")) {
         return terminal;
     }
-    if (tools.size() == 1 && tools[0].is_object() &&
-        tools[0].contains("function") &&
-        tools[0]["function"].is_object()) {
-        return &tools[0]["function"];
-    }
-    return nullptr;
+    return named_singleton_function(tools);
 }
 
-static std::string build_stall_tool_prefix(const json & tools,
-                                           const json & tool_choice) {
+std::string build_stall_tool_prefix(const json & tools,
+                                    const json & tool_choice) {
     const json * function_def =
         select_stall_recovery_function(tools, tool_choice);
     if (!function_def) return "\n<function=";
 
-    const std::string name = function_def->value("name", "");
+    // value<std::string>() throws type_error when name is present but null.
+    const std::string name = json_string_field(*function_def, "name");
     if (name.empty()) return "\n<function=";
 
     std::string prefix = "\n<function=" + name + ">\n";

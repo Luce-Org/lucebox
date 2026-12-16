@@ -57,6 +57,8 @@ std::string new_tool_call_id();
 json tool_parameter_properties(const json & tools, const std::string & name);
 
 // True when `tools` is empty/null or contains a declared tool named `name`.
+// An empty name matches nothing once a tool list is present: a JSON null
+// name reads as "" and must not count as declared.
 bool is_tool_allowed(const json & tools, const std::string & name);
 
 // Coerce a raw parameter string `val` for parameter `key` using schema `props`

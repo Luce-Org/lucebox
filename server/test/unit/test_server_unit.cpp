@@ -13,6 +13,7 @@
 #include "server/admit_timing.h"
 #include "server/sse_emitter.h"
 #include "server/tool_parser.h"
+#include "server/tool_hint.h"
 #include "server/tool_checks.h"
 #include "server/model_card.h"
 #include "server/response_error.h"
@@ -2686,12 +2687,93 @@ TEST_CASE(ServerUnitFixture, test_tool_syntax_scanner_declared_name_guards) {
     null_name[0]["function"]["name"] = nullptr;
     TEST_ASSERT(tool_syntax_holdback(null_name) == 21);
     TEST_ASSERT(!is_tool_allowed(null_name, "edit"));
+    // json_string_field reads null as "". That must not match <function=>.
+    TEST_ASSERT(!is_tool_allowed(null_name, ""));
+    TEST_ASSERT(tool_parameter_properties(null_name, "").empty());
+    // No schema still allows every name, including empty. The guard applies
+    // only once a tool list is present.
+    TEST_ASSERT(is_tool_allowed(json::array(), ""));
+    TEST_ASSERT(is_tool_allowed(json(), ""));
     pos = std::string::npos;
     TEST_ASSERT(!find_tool_syntax_start("prefix<edit>", null_name, pos));
 
     json null_entry = json::array({nullptr});
     TEST_ASSERT(tool_syntax_holdback(null_entry) == 21);
     TEST_ASSERT(!is_tool_allowed(null_entry, "edit"));
+    TEST_ASSERT(!is_tool_allowed(null_entry, ""));
+}
+
+TEST_CASE(ServerUnitFixture, test_null_named_tool_does_not_parse_empty_function) {
+    json tools = edit_tools();
+    tools[0]["function"]["name"] = nullptr;
+
+    const std::string bare =
+        "<tool_call><function=></function></tool_call>";
+    const ToolParseResult bare_result = parse_tool_calls(bare, tools);
+    TEST_ASSERT(bare_result.tool_calls.empty());
+    TEST_ASSERT(bare_result.cleaned_text.find("<function=") != std::string::npos);
+
+    const std::string with_param =
+        "<tool_call><function=>\n<parameter=edits>\n[]\n</parameter>\n"
+        "</function></tool_call>";
+    const ToolParseResult param_result = parse_tool_calls(with_param, tools);
+    TEST_ASSERT(param_result.tool_calls.empty());
+
+    // A real name on the same schema shape still parses.
+    const ToolParseResult named = parse_tool_calls(
+        "<tool_call><function=edit>\n<parameter=edits>\n[]\n</parameter>\n"
+        "</function></tool_call>",
+        edit_tools());
+    TEST_ASSERT(named.tool_calls.size() == 1);
+    if (!named.tool_calls.empty()) {
+        TEST_ASSERT(named.tool_calls[0].name == "edit");
+    }
+}
+
+TEST_CASE(ServerUnitFixture, test_null_named_tool_hint_stays_empty) {
+    Tokenizer tok;
+    ToolHintGenerator gen(tok);
+    json tools = edit_tools();
+    tools[0]["function"]["name"] = nullptr;
+
+    const ToolCallHint hint = gen.build_hint(tools, json("required"));
+    TEST_ASSERT(hint.function_name.empty());
+    TEST_ASSERT(hint.segments.empty());
+    TEST_ASSERT(hint.prefix_tokens.empty());
+
+    // A named singleton is still selected. Token ids depend on the vocab;
+    // the name and the segment list do not.
+    const ToolCallHint named = gen.build_hint(edit_tools(), json("required"));
+    TEST_ASSERT(named.function_name == "edit");
+    TEST_ASSERT(!named.segments.empty());
+
+    // Several tools + required still hints only the structural stem.
+    json multi = edit_tools();
+    multi.push_back(edit_tools()[0]);
+    multi[1]["function"]["name"] = "bash";
+    const ToolCallHint partial = gen.build_hint(multi, json("required"));
+    TEST_ASSERT(partial.function_name.empty());
+    TEST_ASSERT(!partial.segments.empty());
+}
+
+TEST_CASE(ServerUnitFixture, test_null_named_tool_stall_prefix_does_not_throw) {
+    json tools = edit_tools();
+    tools[0]["function"]["name"] = nullptr;
+
+    // Both singleton branches used to select this function, then
+    // value<std::string>("name") threw. Recovery stays on the unnamed stem.
+    TEST_ASSERT(build_stall_tool_prefix(tools, json("required")) == "\n<function=");
+    TEST_ASSERT(build_stall_tool_prefix(tools, json("auto")) == "\n<function=");
+
+    tools[0]["function"]["name"] = 1;
+    TEST_ASSERT(build_stall_tool_prefix(tools, json("required")) == "\n<function=");
+
+    const std::string named =
+        build_stall_tool_prefix(edit_tools(), json("required"));
+    TEST_ASSERT(named == "\n<function=edit>\n<parameter=edits>\n");
+
+    json forced = {{"type", "function"}, {"function", {{"name", nullptr}}}};
+    TEST_ASSERT(build_stall_tool_prefix(edit_tools(), forced) == "\n<function=");
 }
 
 TEST_CASE(ServerUnitFixture, test_parse_undeclared_file_tag_stays_content) {

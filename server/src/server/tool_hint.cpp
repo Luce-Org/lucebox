@@ -107,6 +107,9 @@ static std::string json_string_field(const json & obj, const char * key) {
 ToolCallHint ToolHintGenerator::build_function_hint(const json & function_def) const {
     ToolCallHint hint;
     hint.function_name = json_string_field(function_def, "name");
+    // A null or missing name reads as "". Emitting <function=> would declare
+    // a tool the schema does not name.
+    if (hint.function_name.empty()) return hint;
 
     // Build the structural prefix AFTER <tool_call> (which the model produces as
     // its first token from prefill argmax and becomes the spec-decode anchor).
@@ -222,11 +225,14 @@ ToolCallHint ToolHintGenerator::build_hint(const json & tools,
             }
         }
     } else if (choice_str == "required") {
-        if (tools.size() == 1 && tools[0].is_object() &&
-            tools[0].contains("function") && tools[0]["function"].is_object()) {
-            // Single tool + required → we know exactly which function
+        const bool singleton_function =
+            tools.size() == 1 && tools[0].is_object() &&
+            tools[0].contains("function") && tools[0]["function"].is_object();
+        if (singleton_function &&
+            !json_string_field(tools[0]["function"], "name").empty()) {
+            // Single named tool + required → we know exactly which function.
             target_func = &tools[0]["function"];
-        } else {
+        } else if (!singleton_function) {
             // Multiple tools + required → hint only the structural prefix
             // after <tool_call> (already the anchor): \n<function=
             std::string prefix = "\n<function=";
@@ -238,6 +244,7 @@ ToolCallHint ToolHintGenerator::build_hint(const json & tools,
             partial.segments.push_back(std::move(seg));
             return partial;
         }
+        // A single function whose name is null or empty stays undeclared.
     }
 
     if (!target_func) return empty;

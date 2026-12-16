@@ -222,10 +222,14 @@ size_t tool_syntax_holdback(const json & tools) {
 // Check if a function name is in the allowed tools list.
 bool is_tool_allowed(const json & tools, const std::string & name) {
     if (tools.is_null() || !tools.is_array() || tools.empty()) return true;
+    // json_string_field maps a null name to "". An empty parsed name
+    // (<function=>) must not treat that definition as declared.
+    if (name.empty()) return false;
     for (const auto & t : tools) {
         if (!t.is_object()) continue;
         const auto & fn = t.contains("function") ? t["function"] : t;
-        if (json_string_field(fn, "name") == name) return true;
+        const std::string declared = json_string_field(fn, "name");
+        if (!declared.empty() && declared == name) return true;
     }
     return false;
 }
@@ -236,11 +240,12 @@ static bool tool_allowed(const json & tools, const std::string & name) {
 
 // Find parameter schema properties for a function.
 static json find_tool_properties(const json & tools, const std::string & name) {
-    if (tools.is_null() || !tools.is_array()) return json::object();
+    if (name.empty() || tools.is_null() || !tools.is_array()) return json::object();
     for (const auto & t : tools) {
         if (!t.is_object()) continue;
         const auto & fn = t.contains("function") ? t["function"] : t;
-        if (json_string_field(fn, "name") != name) continue;
+        const std::string declared = json_string_field(fn, "name");
+        if (declared.empty() || declared != name) continue;
         if (fn.contains("parameters") && fn["parameters"].is_object()) {
             const auto & params = fn["parameters"];
             if (params.contains("properties") && params["properties"].is_object()) {
