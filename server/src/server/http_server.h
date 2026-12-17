@@ -823,6 +823,11 @@ const std::vector<int32_t> & ppp_tool_prefix_source(
     bool compressed, const std::vector<int32_t> & request_tokens,
     const std::vector<int32_t> & served_tokens);
 
+// Draft prefix for a stalled tool call. A JSON null or non-string function
+// name must not throw; recovery stays on the unnamed "\n<function=" stem so
+// the request can continue. Exposed so unit tests can call it directly.
+std::string build_stall_tool_prefix(const json & tools, const json & tool_choice);
+
 // Build the /props response body. Exposed (non-static) so unit tests
 // can assert on its shape without spinning up a real socket. See
 // docs/specs/props-endpoint.md for the wire contract.

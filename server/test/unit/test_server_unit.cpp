@@ -13,6 +13,7 @@
 #include "server/admit_timing.h"
 #include "server/sse_emitter.h"
 #include "server/tool_parser.h"
+#include "server/tool_hint.h"
 #include "server/tool_checks.h"
 #include "server/model_card.h"
 #include "server/response_error.h"
@@ -2680,6 +2681,258 @@ TEST_CASE(ServerUnitFixture, test_tool_syntax_scanner_declared_name_guards) {
     pos = std::string::npos;
     TEST_ASSERT(!find_tool_syntax_start("<" + std::string(65, 'x') + ">",
                                         invalid, pos));
+
+    // Null name / null array entries must not throw (nlohmann value<T>() does).
+    json null_name = edit_tools();
+    null_name[0]["function"]["name"] = nullptr;
+    TEST_ASSERT(tool_syntax_holdback(null_name) == 21);
+    TEST_ASSERT(!is_tool_allowed(null_name, "edit"));
+    // json_string_field reads null as "". That must not match <function=>.
+    TEST_ASSERT(!is_tool_allowed(null_name, ""));
+    TEST_ASSERT(tool_parameter_properties(null_name, "").empty());
+    // No schema still allows every name, including empty. The guard applies
+    // only once a tool list is present.
+    TEST_ASSERT(is_tool_allowed(json::array(), ""));
+    TEST_ASSERT(is_tool_allowed(json(), ""));
+    pos = std::string::npos;
+    TEST_ASSERT(!find_tool_syntax_start("prefix<edit>", null_name, pos));
+
+    json null_entry = json::array({nullptr});
+    TEST_ASSERT(tool_syntax_holdback(null_entry) == 21);
+    TEST_ASSERT(!is_tool_allowed(null_entry, "edit"));
+    TEST_ASSERT(!is_tool_allowed(null_entry, ""));
+}
+
+TEST_CASE(ServerUnitFixture, test_null_named_tool_does_not_parse_empty_function) {
+    json tools = edit_tools();
+    tools[0]["function"]["name"] = nullptr;
+
+    const std::string bare =
+        "<tool_call><function=></function></tool_call>";
+    const ToolParseResult bare_result = parse_tool_calls(bare, tools);
+    TEST_ASSERT(bare_result.tool_calls.empty());
+    TEST_ASSERT(bare_result.cleaned_text.find("<function=") != std::string::npos);
+
+    const std::string with_param =
+        "<tool_call><function=>\n<parameter=edits>\n[]\n</parameter>\n"
+        "</function></tool_call>";
+    const ToolParseResult param_result = parse_tool_calls(with_param, tools);
+    TEST_ASSERT(param_result.tool_calls.empty());
+
+    // A real name on the same schema shape still parses.
+    const ToolParseResult named = parse_tool_calls(
+        "<tool_call><function=edit>\n<parameter=edits>\n[]\n</parameter>\n"
+        "</function></tool_call>",
+        edit_tools());
+    TEST_ASSERT(named.tool_calls.size() == 1);
+    if (!named.tool_calls.empty()) {
+        TEST_ASSERT(named.tool_calls[0].name == "edit");
+    }
+}
+
+TEST_CASE(ServerUnitFixture, test_null_named_tool_hint_stays_empty) {
+    Tokenizer tok;
+    ToolHintGenerator gen(tok);
+    json tools = edit_tools();
+    tools[0]["function"]["name"] = nullptr;
+
+    const ToolCallHint hint = gen.build_hint(tools, json("required"));
+    TEST_ASSERT(hint.function_name.empty());
+    TEST_ASSERT(hint.segments.empty());
+    TEST_ASSERT(hint.prefix_tokens.empty());
+
+    // A named singleton is still selected. Token ids depend on the vocab;
+    // the name and the segment list do not.
+    const ToolCallHint named = gen.build_hint(edit_tools(), json("required"));
+    TEST_ASSERT(named.function_name == "edit");
+    TEST_ASSERT(!named.segments.empty());
+
+    // Several tools + required still hints only the structural stem.
+    json multi = edit_tools();
+    multi.push_back(edit_tools()[0]);
+    multi[1]["function"]["name"] = "bash";
+    const ToolCallHint partial = gen.build_hint(multi, json("required"));
+    TEST_ASSERT(partial.function_name.empty());
+    TEST_ASSERT(!partial.segments.empty());
+
+    // [null] or multiple null-named tools must stay empty (not emit "\n<function=").
+    const ToolCallHint null_only = gen.build_hint(json::array({nullptr}), json("required"));
+    TEST_ASSERT(null_only.function_name.empty());
+    TEST_ASSERT(null_only.segments.empty());
+
+    json two_nulls = json::array({tools[0], tools[0]});
+    const ToolCallHint two_null_hint = gen.build_hint(two_nulls, json("required"));
+    TEST_ASSERT(two_null_hint.function_name.empty());
+    TEST_ASSERT(two_null_hint.segments.empty());
+
+    // A null placeholder beside one named tool still hints the named tool.
+    json mixed = json::array({nullptr, edit_tools()[0]});
+    const ToolCallHint mixed_hint = gen.build_hint(mixed, json("required"));
+    TEST_ASSERT(mixed_hint.function_name == "edit");
+    TEST_ASSERT(!mixed_hint.segments.empty());
+}
+
+TEST_CASE(ServerUnitFixture, test_null_named_tool_stall_prefix_does_not_throw) {
+    json tools = edit_tools();
+    tools[0]["function"]["name"] = nullptr;
+
+    // Both singleton branches used to select this function, then
+    // value<std::string>("name") threw. Recovery stays on the unnamed stem.
+    TEST_ASSERT(build_stall_tool_prefix(tools, json("required")) == "\n<function=");
+    TEST_ASSERT(build_stall_tool_prefix(tools, json("auto")) == "\n<function=");
+
+    tools[0]["function"]["name"] = 1;
+    TEST_ASSERT(build_stall_tool_prefix(tools, json("required")) == "\n<function=");
+
+    const std::string named =
+        build_stall_tool_prefix(edit_tools(), json("required"));
+    TEST_ASSERT(named == "\n<function=edit>\n<parameter=edits>\n");
+
+    // A null entry beside one named tool recovers that named tool.
+    json mixed = json::array({nullptr, edit_tools()[0]});
+    TEST_ASSERT(build_stall_tool_prefix(mixed, json("required")) ==
+                "\n<function=edit>\n<parameter=edits>\n");
+
+    json forced = {{"type", "function"}, {"function", {{"name", nullptr}}}};
+    TEST_ASSERT(build_stall_tool_prefix(edit_tools(), forced) == "\n<function=");
+}
+
+TEST_CASE(ServerUnitFixture, test_sanitize_tool_definitions_filters_malformed) {
+    TEST_ASSERT(sanitize_tool_definitions(json()).empty());
+    TEST_ASSERT(sanitize_tool_definitions(json(nullptr)).empty());
+    TEST_ASSERT(sanitize_tool_definitions(json("not-an-array")).empty());
+    TEST_ASSERT(!has_declared_tool(json::array({nullptr})));
+
+    json malformed = json::array({
+        nullptr,
+        42,
+        json::object(),
+        {{"type", "function"}, {"function", nullptr}},
+        {{"type", "function"}, {"function", {{"name", nullptr}}}},
+        {{"type", "function"}, {"function", {{"name", ""}}}},
+        {{"type", "function"}, {"function", {{"name", 123}}}},
+        {{"name", nullptr}},
+    });
+    TEST_ASSERT(!has_declared_tool(malformed));
+    TEST_ASSERT(sanitize_tool_definitions(malformed).empty());
+
+    // Preserves OpenAI wrapped, Anthropic flat, and Responses flat shapes while
+    // dropping malformed siblings — and preserves client key order in ordered_json.
+    const nlohmann::ordered_json raw = nlohmann::ordered_json::parse(R"([
+        null,
+        {"type": "function", "function": {"name": null, "parameters": {"type": "object"}}},
+        {"type": "function", "function": {"name": "edit", "parameters": {"properties": {"z": {}, "a": {}}}}},
+        {"name": "read_file", "input_schema": {"type": "object"}},
+        {"type": "function", "name": "bash", "parameters": {"type": "object"}}
+    ])");
+    const nlohmann::ordered_json clean = sanitize_tool_definitions(raw);
+    TEST_ASSERT(clean.is_array() && clean.size() == 3);
+    TEST_ASSERT(tool_definition_name(clean[0]) == "edit");
+    TEST_ASSERT(tool_definition_name(clean[1]) == "read_file");
+    TEST_ASSERT(tool_definition_name(clean[2]) == "bash");
+    TEST_ASSERT(has_declared_tool(clean));
+    // Client property key order ("z" before "a") survives sanitization.
+    const std::string dumped = clean[0].dump();
+    TEST_ASSERT(dumped.find("\"z\"") < dumped.find("\"a\""));
+}
+
+TEST_CASE(ServerUnitFixture, test_sse_emitter_tolerates_malformed_tools) {
+    json null_name = edit_tools();
+    null_name[0]["function"]["name"] = nullptr;
+    const json cases[] = {
+        null_name,
+        json::array({nullptr}),
+        json::array({{{"type", "function"}, {"function", nullptr}}}),
+    };
+
+    for (const auto & tools : cases) {
+        // Short plain-text reply hits emit_finish's bare-name check on the worker thread.
+        auto em = make_emitter(ApiFormat::OPENAI_CHAT, tools);
+        em.emit_start();
+        em.emit_token("Hi!");
+        em.emit_finish(1);
+        TEST_ASSERT(em.accumulated_text() == "Hi!");
+        TEST_ASSERT(em.tool_calls().empty());
+
+        // Reasoning with an XML tag + </think> exercises is_tool_tag inside
+        // find_top_level_think_close.
+        auto think_em = make_emitter(ApiFormat::OPENAI_CHAT, tools, /*started_in_thinking=*/true);
+        think_em.emit_start();
+        think_em.emit_token("checking <foo> tag</think>Done");
+        think_em.emit_finish(4);
+        TEST_ASSERT(think_em.accumulated_text() == "Done");
+        TEST_ASSERT(think_em.tool_calls().empty());
+
+        // An empty function tag must not match a null-named entry.
+        auto empty_fn = make_emitter(ApiFormat::OPENAI_CHAT, tools);
+        empty_fn.emit_start();
+        empty_fn.emit_token("<tool_call><function=></function></tool_call>");
+        empty_fn.emit_finish(4);
+        TEST_ASSERT(empty_fn.tool_calls().empty());
+    }
+}
+
+TEST_CASE(ServerUnitFixture, test_chat_codecs_and_templates_tolerate_malformed_tools) {
+    json null_name = edit_tools();
+    null_name[0]["function"]["name"] = nullptr;
+    const json bad_lists[] = {null_name, json::array({nullptr})};
+
+    const auto qwen = make_chat_codec("qwen3.8");
+    const auto ds41 = make_chat_codec("deepseek4.1");
+    const auto ink2 = make_chat_codec("inkling2");
+    TEST_ASSERT(qwen && ds41 && ink2);
+
+    for (const auto & tools : bad_lists) {
+        ToolParseResult out;
+        TEST_ASSERT(!qwen->parse_tool_calls(
+            "<tool_call>\n<function=edit>\n</function>\n</tool_call>", tools, out));
+        TEST_ASSERT(out.tool_calls.empty());
+        TEST_ASSERT(!qwen->parse_tool_calls(
+            "<tool_call>\n<function=>\n</function>\n</tool_call>", tools, out));
+        TEST_ASSERT(out.tool_calls.empty());
+
+        TEST_ASSERT(!ds41->parse_tool_calls(
+            "<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"edit\">\n</｜DSML｜ invoke>\n</｜DSML｜ calls>",
+            tools, out));
+        TEST_ASSERT(out.tool_calls.empty());
+
+        TEST_ASSERT(!ink2->parse_tool_calls(
+            "<|content_invoke_tool_json|>{\"name\":\"edit\",\"args\":{}}<|end_message|>",
+            tools, out));
+        TEST_ASSERT(out.tool_calls.empty());
+
+        // Inkling2 render tolerates malformed entries if called directly.
+        const std::vector<ChatMessage> msgs = {{"user", "hi"}};
+        const nlohmann::ordered_json ordered_tools = tools;
+        ChatCodecInput input;
+        input.messages = &msgs;
+        input.tools = &ordered_tools;
+        RenderedPrompt rendered;
+        std::string error;
+        TEST_ASSERT_MSG(ink2->render(input, rendered, error), error);
+    }
+
+    // Gemma4 template skips null / null-named entries and keeps valid siblings.
+    json gemma_tools = json::array({nullptr, null_name[0], edit_tools()[0]});
+    const std::string gemma_prompt = render_chat_template(
+        {{"user", "hi"}}, ChatFormat::GEMMA4, true, false, gemma_tools.dump());
+    TEST_ASSERT(gemma_prompt.find("declaration:edit") != std::string::npos);
+
+    // normalize_chat_messages tolerates null id/name fields in tool history.
+    ToolMemory memory;
+    const json history = json::array({
+        {{"role", "user"}, {"content", "hi"}},
+        {{"role", "assistant"}, {"content", ""},
+         {"tool_calls", json::array({
+             {{"id", nullptr}, {"type", "function"},
+              {"function", {{"name", nullptr}, {"arguments", "{}"}}}}})}},
+        {{"role", "tool"}, {"tool_call_id", nullptr}, {"name", nullptr}, {"content", "ok"}},
+    });
+    const auto normalized = normalize_chat_messages(
+        history, ApiFormat::OPENAI_CHAT, memory, false);
+    TEST_ASSERT(normalized.size() == 3);
+    TEST_ASSERT(normalized[1].tool_calls.size() == 1);
+    TEST_ASSERT(normalized[1].tool_calls[0].name.empty());
 }
 
 TEST_CASE(ServerUnitFixture, test_parse_undeclared_file_tag_stays_content) {
@@ -11248,6 +11501,108 @@ TEST_CASE(ServerUnitFixture, test_chat_codec_tool_checks_keep_tool_order) {
     const std::string prompt = tok.tokenizer.decode(backend.prompts.front());
     TEST_ASSERT_MSG(prompt.find("\"properties\": {\"path\": {\"type\": \"string\"}, \"offset\"") != std::string::npos,
                     prompt);
+}
+
+// End-to-end repro of #1196: malformed tools entries (null name / null array
+// entries) with tool_choice="required" must be filtered at HTTP intake rather
+// than forcing a GBNF tool constraint or throwing on the serving worker.
+TEST_CASE(ServerUnitFixture, test_http_chat_completions_tolerates_malformed_tools_repro_1196) {
+    ChatGoldenTokenizer tok("", kQwenControlTokens, kQwenUserDefinedTokens);
+    struct Capture : ScriptedReplyBackend {
+        std::shared_ptr<OutputConstraint> constraint;
+        GenerateResult generate_impl(const GenerateRequest & req, const DaemonIO & io) override {
+            constraint = req.sampler.constraint ? req.sampler.constraint->snapshot() : nullptr;
+            return serve(req, io);
+        }
+    };
+    auto backend_owner = std::make_unique<Capture>();
+    Capture & backend = *backend_owner;
+    backend.reply = tok.tokenizer.encode("Hi!");
+    backend.reply.push_back(tok.tokenizer.eos_chat_id());
+    LuceEngine engine(std::move(backend_owner));
+    ServerConfig config;
+    config.arch = "qwen35";
+    config.max_ctx = 32768;
+    config.prefix_cache_cap = 0;
+    config.chat_codec = "qwen3.8";
+    HttpServer server(engine, tok.tokenizer, config);
+    server.set_chat_format(chat_format_for_arch(config.arch));
+    TEST_ASSERT(SchedulerTestHarness::start_worker(server));
+
+    const auto post = [&](const nlohmann::ordered_json & body) -> std::string {
+        int sockets[2] = {-1, -1};
+        TEST_ASSERT(socketpair(AF_UNIX, SOCK_STREAM, 0, sockets) == 0);
+        TEST_ASSERT(SchedulerTestHarness::route_body(
+            server, sockets[0], "/v1/chat/completions", body.dump()));
+        close(sockets[0]);
+        std::string wire;
+        char buf[4096];
+        for (ssize_t n; (n = read(sockets[1], buf, sizeof(buf))) > 0;) {
+            wire.append(buf, (size_t) n);
+        }
+        close(sockets[1]);
+        return wire;
+    };
+
+    // Exact #1196 payload (non-streaming and streaming): zero valid tools survive
+    // intake sanitization, so no GBNF grammar is attached and the reply succeeds.
+    for (const bool stream : {false, true}) {
+        const nlohmann::ordered_json body = {
+            {"model", "test"},
+            {"max_tokens", 32},
+            {"stream", stream},
+            {"tool_checks", false},
+            {"tool_choice", "required"},
+            {"tools", nlohmann::ordered_json::array({
+                nullptr,
+                {{"type", "function"},
+                 {"function", {{"name", nullptr}, {"parameters", {{"type", "object"}}}}}},
+            })},
+            {"messages", {{{"role", "user"}, {"content", "hi"}}}},
+        };
+        const std::string wire = post(body);
+        TEST_ASSERT_MSG(wire.rfind("HTTP/1.1 200 OK", 0) == 0, wire.substr(0, 300));
+        TEST_ASSERT(backend.constraint == nullptr);
+        if (!stream) {
+            const json resp = json::parse(wire.substr(wire.find("\r\n\r\n") + 4));
+            TEST_ASSERT(resp["choices"][0]["message"]["content"] == "Hi!");
+        } else {
+            TEST_ASSERT(wire.find("Hi!") != std::string::npos);
+            TEST_ASSERT(wire.find("data: [DONE]") != std::string::npos);
+        }
+    }
+
+    // Mixed valid + malformed tools: invalid entries are dropped while the valid
+    // tool keeps its client key order and still enforces tool_choice="required".
+    backend.prompts.clear();
+    backend.reply = tok.tokenizer.encode(
+        "<tool_call>\n<function=read>\n<parameter=path>\n/a\n</parameter>\n</function>\n</tool_call>");
+    backend.reply.push_back(tok.tokenizer.eos_chat_id());
+    const nlohmann::ordered_json mixed = nlohmann::ordered_json::parse(R"({
+        "model": "test",
+        "max_tokens": 64,
+        "stream": false,
+        "tool_checks": false,
+        "tool_choice": "required",
+        "tools": [
+            null,
+            {"type": "function", "function": {"name": null, "parameters": {"type": "object"}}},
+            {"type": "function", "function": {"name": "read", "parameters": {"type": "object", "properties": {"path": {"type": "string"}, "offset": {"type": "integer"}}}}}
+        ],
+        "messages": [{"role": "user", "content": "Read /a"}]
+    })");
+    const std::string mixed_wire = post(mixed);
+    TEST_ASSERT_MSG(mixed_wire.rfind("HTTP/1.1 200 OK", 0) == 0, mixed_wire.substr(0, 300));
+    TEST_ASSERT(backend.constraint != nullptr);
+    TEST_ASSERT(!backend.prompts.empty());
+    const std::string rendered_prompt = tok.tokenizer.decode(backend.prompts.back());
+    TEST_ASSERT_MSG(rendered_prompt.find("\"name\": null") == std::string::npos, rendered_prompt);
+    TEST_ASSERT_MSG(rendered_prompt.find("\"properties\": {\"path\": {\"type\": \"string\"}, \"offset\"") != std::string::npos,
+                    rendered_prompt);
+    const json mixed_resp = json::parse(mixed_wire.substr(mixed_wire.find("\r\n\r\n") + 4));
+    const json & msg = mixed_resp["choices"][0]["message"];
+    TEST_ASSERT_MSG(msg.contains("tool_calls") && msg["tool_calls"].size() == 1, mixed_resp.dump());
+    TEST_ASSERT(msg["tool_calls"][0]["function"]["name"] == "read");
 }
 
 TEST_CASE(ServerUnitFixture, test_default_reasoning_effort_applies_with_tool_checks) {

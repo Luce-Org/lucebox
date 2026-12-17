@@ -1283,17 +1283,18 @@ static const json * find_tool_function(const json & tools,
                                        const std::string & name) {
     if (!tools.is_array() || name.empty()) return nullptr;
     for (const auto & tool : tools) {
-        if (!tool.contains("function") || !tool["function"].is_object()) {
-            continue;
-        }
-        const json & fn = tool["function"];
-        if (fn.value("name", "") == name) return &fn;
+        const json * fn = tool_function_object(tool);
+        if (fn && tool_json_string(*fn, "name") == name) return fn;
     }
     return nullptr;
 }
 
 static std::string first_tool_parameter_name(const json & function_def) {
-    const auto & params = function_def.value("parameters", json::object());
+    json params = json::object();
+    if (function_def.is_object()) {
+        const auto it = function_def.find("parameters");
+        if (it != function_def.end() && it->is_object()) params = *it;
+    }
     if (params.contains("required") && params["required"].is_array()) {
         for (const auto & name : params["required"]) {
             if (name.is_string()) return name.get<std::string>();
@@ -1307,6 +1308,21 @@ static std::string first_tool_parameter_name(const json & function_def) {
     return "";
 }
 
+// The unique tool in `tools` whose function name is a non-empty string,
+// ignoring null/malformed entries. Returns nullptr when zero or >1 valid
+// tools exist.
+static const json * named_singleton_function(const json & tools) {
+    if (!tools.is_array()) return nullptr;
+    const json * only = nullptr;
+    for (const auto & tool : tools) {
+        const json * fn = tool_function_object(tool);
+        if (!fn || tool_json_string(*fn, "name").empty()) continue;
+        if (only) return nullptr;
+        only = fn;
+    }
+    return only;
+}
+
 static const json * select_stall_recovery_function(const json & tools,
                                                    const json & tool_choice) {
     if (!tools.is_array() || tools.empty()) return nullptr;
@@ -1314,35 +1330,29 @@ static const json * select_stall_recovery_function(const json & tools,
     if (tool_choice.is_object() && tool_choice.contains("function") &&
         tool_choice["function"].is_object()) {
         const std::string forced_name =
-            tool_choice["function"].value("name", "");
+            tool_json_string(tool_choice["function"], "name");
         // If the request forced a concrete function, recovery must honor it;
         // falling back to terminal here would synthesize invalid tool XML.
         return find_tool_function(tools, forced_name);
     }
 
-    if (tool_choice.is_string() && tool_choice.get<std::string>() == "required" &&
-        tools.size() == 1 && tools[0].contains("function") &&
-        tools[0]["function"].is_object()) {
-        return &tools[0]["function"];
+    if (tool_choice.is_string() && tool_choice.get<std::string>() == "required") {
+        if (const json * only = named_singleton_function(tools)) return only;
     }
 
     if (const json * terminal = find_tool_function(tools, "terminal")) {
         return terminal;
     }
-    if (tools.size() == 1 && tools[0].contains("function") &&
-        tools[0]["function"].is_object()) {
-        return &tools[0]["function"];
-    }
-    return nullptr;
+    return named_singleton_function(tools);
 }
 
-static std::string build_stall_tool_prefix(const json & tools,
-                                           const json & tool_choice) {
+std::string build_stall_tool_prefix(const json & tools,
+                                    const json & tool_choice) {
     const json * function_def =
         select_stall_recovery_function(tools, tool_choice);
     if (!function_def) return "\n<function=";
 
-    const std::string name = function_def->value("name", "");
+    const std::string name = tool_json_string(*function_def, "name");
     if (name.empty()) return "\n<function=";
 
     std::string prefix = "\n<function=" + name + ">\n";
@@ -3082,7 +3092,7 @@ bool HttpServer::attach_output_constraint(SocketHandle fd, ParsedRequest & req) 
     }
 
     const bool tools_off = tool_checks::tool_choice_is_none(req.tool_choice);
-    const bool has_tools = req.tools.is_array() && !req.tools.empty() && !tools_off;
+    const bool has_tools = has_declared_tool(req.tools) && !tools_off;
     const bool must_call = has_tools && http_detail::tool_choice_requires_call(req.tool_choice);
 
     if (has_custom && must_call) {
@@ -3149,7 +3159,12 @@ bool HttpServer::parse_common_request_fields(
     resolve_request_max_output(body, config_, req);
 
     req.sampler = parse_request_sampler(body, config_.sampler_defaults);
-    if (body.contains("tools")) req.tools = body["tools"];
+    if (body.contains("tools")) {
+        req.tools = sanitize_tool_definitions(body["tools"]);
+    }
+    if (!req.ordered_tools.is_null()) {
+        req.ordered_tools = sanitize_tool_definitions(req.ordered_tools);
+    }
     // Tool choice constraint for hint generation.
     if (body.contains("tool_choice")) req.tool_choice = body["tool_choice"];
 

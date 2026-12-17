@@ -55,10 +55,72 @@ size_t tool_syntax_holdback(const json & tools);
 // A fresh tool-call ID ("call_" + 24 hex digits).
 std::string new_tool_call_id();
 
+// Read a string property from a JSON object without throwing when the key is
+// missing, null, or another type (nlohmann::json::value<std::string>() throws
+// type_error when the key is present with value null).
+template <typename Json>
+inline std::string tool_json_string(const Json & obj, const char * key) {
+    if (!obj.is_object()) return {};
+    const auto it = obj.find(key);
+    if (it == obj.end() || !it->is_string()) return {};
+    return it->template get<std::string>();
+}
+
+// Extract the inner function schema object from either OpenAI wrapped format
+// ({"type": "function", "function": {...}}) or flat Anthropic/Responses format
+// ({"name": "...", ...}). Returns nullptr for non-objects or a non-object
+// "function" field.
+template <typename Json>
+inline const Json * tool_function_object(const Json & tool) {
+    if (!tool.is_object()) return nullptr;
+    const auto it = tool.find("function");
+    if (it != tool.end()) {
+        return it->is_object() ? &(*it) : nullptr;
+    }
+    return &tool;
+}
+
+// Return the declared non-empty string name of a tool definition, or "" when
+// the entry is null, non-object, or lacks a non-empty string name.
+template <typename Json>
+inline std::string tool_definition_name(const Json & tool) {
+    const Json * fn = tool_function_object(tool);
+    return fn ? tool_json_string(*fn, "name") : std::string();
+}
+
+// True when `tools` is an array containing at least one tool definition with
+// a non-empty string name.
+template <typename Json>
+inline bool has_declared_tool(const Json & tools) {
+    if (!tools.is_array()) return false;
+    for (const auto & tool : tools) {
+        if (!tool_definition_name(tool).empty()) return true;
+    }
+    return false;
+}
+
+// Filter a raw "tools" JSON value to an array of well-formed tool entries
+// (each an object with a non-empty string name). Non-array values (including
+// null) normalize to an empty array. Works for both nlohmann::json and
+// nlohmann::ordered_json.
+template <typename Json>
+inline Json sanitize_tool_definitions(const Json & tools) {
+    Json out = Json::array();
+    if (!tools.is_array()) return out;
+    for (const auto & tool : tools) {
+        if (!tool_definition_name(tool).empty()) {
+            out.push_back(tool);
+        }
+    }
+    return out;
+}
+
 // The parameter schemas (`properties`) of declared tool `name`; {} if none.
 json tool_parameter_properties(const json & tools, const std::string & name);
 
 // True when `tools` is empty/null or contains a declared tool named `name`.
+// An empty name matches nothing once a tool list is present: a JSON null
+// name reads as "" and must not count as declared.
 bool is_tool_allowed(const json & tools, const std::string & name);
 
 // Coerce a raw parameter string `val` for parameter `key` using schema `props`

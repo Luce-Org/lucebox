@@ -109,10 +109,7 @@ static bool valid_tool_name(const std::string & name) {
 }
 
 static std::string declared_tool_name(const json & tool) {
-    const auto & fn = tool.is_object() && tool.contains("function")
-        ? tool["function"] : tool;
-    const std::string name = fn.is_object()
-        ? fn.value("name", "") : std::string();
+    const std::string name = tool_definition_name(tool);
     return valid_tool_name(name) ? name : std::string();
 }
 
@@ -243,9 +240,12 @@ size_t tool_syntax_holdback(const json & tools) {
 // Check if a function name is in the allowed tools list.
 bool is_tool_allowed(const json & tools, const std::string & name) {
     if (tools.is_null() || !tools.is_array() || tools.empty()) return true;
+    // tool_definition_name maps a null/malformed name to "". An empty parsed
+    // name (<function=>) must not treat that definition as declared.
+    if (name.empty()) return false;
     for (const auto & t : tools) {
-        const auto & fn = t.contains("function") ? t["function"] : t;
-        if (fn.is_object() && fn.value("name", "") == name) return true;
+        const std::string declared = tool_definition_name(t);
+        if (!declared.empty() && declared == name) return true;
     }
     return false;
 }
@@ -256,18 +256,20 @@ static bool tool_allowed(const json & tools, const std::string & name) {
 
 // Find parameter schema properties for a function.
 static json find_tool_properties(const json & tools, const std::string & name) {
-    if (tools.is_null() || !tools.is_array()) return json::object();
+    if (name.empty() || tools.is_null() || !tools.is_array()) return json::object();
     for (const auto & t : tools) {
-        const auto & fn = t.contains("function") ? t["function"] : t;
-        if (!fn.is_object() || fn.value("name", "") != name) continue;
-        if (fn.contains("parameters") && fn["parameters"].is_object()) {
-            const auto & params = fn["parameters"];
+        const json * fn = tool_function_object(t);
+        if (!fn) continue;
+        const std::string declared = tool_json_string(*fn, "name");
+        if (declared.empty() || declared != name) continue;
+        if (fn->contains("parameters") && (*fn)["parameters"].is_object()) {
+            const auto & params = (*fn)["parameters"];
             if (params.contains("properties") && params["properties"].is_object()) {
                 return params["properties"];
             }
         }
-        if (fn.contains("input_schema") && fn["input_schema"].is_object()) {
-            const auto & params = fn["input_schema"];
+        if (fn->contains("input_schema") && (*fn)["input_schema"].is_object()) {
+            const auto & params = (*fn)["input_schema"];
             if (params.contains("properties") && params["properties"].is_object()) {
                 return params["properties"];
             }
@@ -1369,10 +1371,7 @@ static bool span_covers_non_ws(const std::string & text, size_t start, size_t en
 
 static const json * single_tool_function(const json & tools) {
     if (!tools.is_array() || tools.size() != 1) return nullptr;
-    const auto & t = tools[0];
-    if (!t.is_object()) return nullptr;
-    if (t.contains("function") && t["function"].is_object()) return &t["function"];
-    return &t;
+    return tool_function_object(tools[0]);
 }
 
 static const json * tool_input_schema(const json & fn) {
@@ -1459,10 +1458,12 @@ static bool object_matches_tool_schema(const json & obj, const json * schema) {
 static bool parse_single_tool_arg_object(const json & obj, const json & tools,
                                          std::string & out_name, json & out_args) {
     const json * fn = single_tool_function(tools);
-    if (!fn || !fn->contains("name") || !(*fn)["name"].is_string()) return false;
+    if (!fn) return false;
+    const std::string name = tool_json_string(*fn, "name");
+    if (name.empty()) return false;
     const json * schema = tool_input_schema(*fn);
     if (!object_matches_tool_schema(obj, schema)) return false;
-    out_name = (*fn)["name"].get<std::string>();
+    out_name = name;
     out_args = obj;
     return true;
 }
