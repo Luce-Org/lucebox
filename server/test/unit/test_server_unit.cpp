@@ -19152,14 +19152,14 @@ TEST_CASE(ServerUnitFixture, test_props_model_card_wholesale_sidecar) {
 
 TEST_CASE(ServerUnitFixture, test_kvflash_recall_mode_is_the_backends_reselect_mode) {
     using luce::server::kvflash_recall_mode;
-    TEST_ASSERT(kvflash_recall_mode("qwen35", "4", "drafter", "exact").empty());   // standalone mode 4 is retired
-    TEST_ASSERT(kvflash_recall_mode("qwen35", "4", "lru", "exact").empty());       // --kvflash-policy lru turns recall off
-    TEST_ASSERT(kvflash_recall_mode("qwen35", "5", "drafter", "exact") == "prefill-reselect=5");  // mode 5 (PFlash v3)
-    TEST_ASSERT(kvflash_recall_mode("qwen35", "5", "lru", "exact").empty());       // --kvflash-policy lru turns recall off
-    TEST_ASSERT(kvflash_recall_mode("qwen35", "3", "drafter", "exact").empty());   // retired mode
-    TEST_ASSERT(kvflash_recall_mode("qwen35", "0", "drafter", "exact").empty());   // the user turned recall off
-    TEST_ASSERT(kvflash_recall_mode("qwen35", "", "drafter", "exact").empty());
-    TEST_ASSERT(kvflash_recall_mode("gemma4", "5", "drafter", "exact").empty());   // no recall on other architectures
+    TEST_ASSERT(kvflash_recall_mode("qwen35", "4", "drafter").empty());   // standalone mode 4 is retired
+    TEST_ASSERT(kvflash_recall_mode("qwen35", "4", "lru").empty());       // --kvflash-policy lru turns recall off
+    TEST_ASSERT(kvflash_recall_mode("qwen35", "5", "drafter") == "prefill-reselect=5");  // mode 5 (PFlash v3)
+    TEST_ASSERT(kvflash_recall_mode("qwen35", "5", "lru").empty());       // --kvflash-policy lru turns recall off
+    TEST_ASSERT(kvflash_recall_mode("qwen35", "3", "drafter").empty());   // retired mode
+    TEST_ASSERT(kvflash_recall_mode("qwen35", "0", "drafter").empty());   // the user turned recall off
+    TEST_ASSERT(kvflash_recall_mode("qwen35", "", "drafter").empty());
+    TEST_ASSERT(kvflash_recall_mode("gemma4", "5", "drafter").empty());   // no recall on other architectures
 }
 
 TEST_CASE(ServerUnitFixture, test_props_kvflash_disabled_without_the_flag) {
@@ -19181,7 +19181,7 @@ TEST_CASE(ServerUnitFixture, test_props_kvflash_reports_pool_and_recall) {
     cfg.arch                = "qwen35";
     cfg.kvflash_enabled     = true;
     cfg.kvflash_pool_tokens = 16384;
-    cfg.kvflash_recall_mode = luce::server::kvflash_recall_mode("qwen35", "5", "drafter", "");
+    cfg.kvflash_recall_mode = luce::server::kvflash_recall_mode("qwen35", "5", "drafter");
     Tokenizer   tok;
     PrefixCache pc(0, tok);
     ToolMemory  tm;

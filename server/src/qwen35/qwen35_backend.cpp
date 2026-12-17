@@ -438,7 +438,7 @@ bool Qwen35Backend::init() {
     {
         std::string why;
         kvflash_prefill_reselect_ = luce::common::kvflash_reselect_mode(
-            env_int_or_default("LUCE_KVFLASH_PREFILL_RESELECT", 0), !kvflash_policy_is_lru(), nullptr, &why);
+            env_int_or_default("LUCE_KVFLASH_PREFILL_RESELECT", 0), !kvflash_policy_is_lru(), &why);
         if (!why.empty()) std::fprintf(stderr, "[kvflash] %s; reselect off\n", why.c_str());
         kvflash_recall_blocks_ = std::max(0, env_int_or_default("LUCE_KVFLASH_RECALL_BLOCKS", 0));
         kvflash_select_unit_ = std::max(1, env_int_or_default("LUCE_KVFLASH_SELECT_UNIT", luce::common::kKvFlashRecallUnit));

@@ -50,16 +50,6 @@ inline bool kvflash_capture_q_all(bool recall_on, bool uq_on, int tp_degree, boo
     return capture_qk && tp_degree <= 1 && (recall_on || uq_on);
 }
 
-// LUCE_KVFLASH_UQ_QUERIES=N: the latest human question's last N queries join the selector's.
-// 0 when unset or invalid, at most the capture window.
-inline int kvflash_uq_queries() {
-    const char * e = std::getenv("LUCE_KVFLASH_UQ_QUERIES");
-    if (!e || !*e) return 0;
-    char * end = nullptr;
-    const long v = std::strtol(e, &end, 10);
-    return (*end || v <= 0) ? 0 : (int)std::min<long>(v, kQueryCaptureTokens);
-}
-
 // Rows of the verify-query stage (TargetCache::q_stage): the spec verify pass
 // stages the query of each of its rows so q_cap can take the last accepted one.
 // Only a KVFlash process (LUCE_KVFLASH names a pool) allocates it.

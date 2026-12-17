@@ -1,6 +1,7 @@
 #include "CppUnitTestFramework.hpp"
 #include "kvflash_fused_mass_ref.h"
 #include "common/batching/kv_slot_residency.h"
+#include "common/kvflash_paged_transfer_cuda.h"
 #include "common/batching/batch_slot_manager.h"
 #include "common/kvflash_pager.h"
 #include "common/kvflash_think_rewind.h"
@@ -610,7 +611,7 @@ TEST_CASE(KvSlotResidencyFixture, test_detach_and_rebind_tensors_lifecycle) {
     cfg.per_slot_tokens = 512;
     cfg.chunk_tokens = 64;
     KvSlotResidency res(pool, /*backend=*/nullptr, /*tensors=*/{}, cfg);
-    res.detach_tensors();
+    TEST_ASSERT(res.detach_tensors());
     res.rebind_tensors(/*backend=*/nullptr, /*tensors=*/{});
     TEST_ASSERT(res.host_bytes_used() == 0);
 }
@@ -968,7 +969,7 @@ TEST_CASE(KvSlotResidencyFixture, test_snapshot_host_reserve_protects_live_evict
 
     res.clear(s0);
     sm.retire(s0);
-    res.detach_tensors();
+    TEST_ASSERT(res.detach_tensors());
     ggml_backend_buffer_free(buf);
     ggml_free(ctx);
     ggml_backend_free(be);
@@ -1053,7 +1054,7 @@ TEST_CASE(KvSlotResidencyFixture, test_k2_overflow_safety_and_snapshot_restore_r
     res.clear(s0);
     sm.retire(s0);
     TEST_ASSERT(res.k2_slots_used() == 0);
-    res.detach_tensors();
+    TEST_ASSERT(res.detach_tensors());
 
     // Physical-block quarantine: pin_physical_blocks must succeed even when an
     // earlier logical block is evicted and the final block is partial, and must
@@ -1137,7 +1138,7 @@ TEST_CASE(KvSlotResidencyFixture, test_k2_overflow_safety_and_snapshot_restore_r
         }
         k2res.clear(sl1);
         k2sm.retire(sl1);
-        k2res.detach_tensors();
+        TEST_ASSERT(k2res.detach_tensors());
     }
 
     ggml_backend_buffer_free(buf);

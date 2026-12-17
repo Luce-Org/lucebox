@@ -1,6 +1,6 @@
 // See kvflash_fused_mass_cuda.h.
 
-#include "kvflash_fused_mass_cuda.h"
+#include "kvflash_cuda_workspace.h"
 
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
@@ -671,136 +671,6 @@ bool device_has_wmma() {
 #endif
 }
 
-bool ck(cudaError_t e, const char * what, std::string * err) {
-    if (e == cudaSuccess) return true;
-    if (err) *err = std::string(what) + ": " + cudaGetErrorString(e);
-    (void)cudaGetLastError();   // clear the sticky error: the caller falls back to ggml-cuda, whose next launch check would abort on it
-    return false;
-}
-
-}  // namespace
-
-class KvFlashFusedWs {
-public:
-    ~KvFlashFusedWs() {
-        for (void * p : {(void *)q8, (void *)qd, (void *)qsum, (void *)src,
-                         (void *)chunk_k2, (void *)chunk_blks,
-                         (void *)q_phys, (void *)q_dst, (void *)flat_q8,
-                         (void *)part, (void *)mz, (void *)out,
-                         (void *)xfer_planes,
-                         (void *)xfer_dev[0], (void *)xfer_dev[1],
-                         (void *)xfer_blks[0], (void *)xfer_blks[1]}) if (p) cudaFree(p);
-        for (void * p : {(void *)xfer_pin[0], (void *)xfer_pin[1],
-                         (void *)xfer_hblks[0], (void *)xfer_hblks[1],
-                         (void *)xfer_hplanes}) if (p) cudaFreeHost(p);
-        for (int i = 0; i < 2; ++i) {
-            if (xfer_ev[i]) cudaEventDestroy(xfer_ev[i]);
-        }
-        if (stream) cudaStreamDestroy(stream);
-    }
-    cudaStream_t stream = nullptr;
-    int device = -1;
-    bool drain_failed = false;
-    // Workspace-owned host staging for every async H2D/D2H transfer so a failed
-    // drain never leaves DMA pointing at destroyed caller/local vectors.
-    std::vector<uint8_t> host_in;
-    std::vector<int>     host_src;
-    std::vector<int32_t> host_q_phys;
-    std::vector<int32_t> host_q_dst;
-    std::vector<int8_t>  host_q8;
-    std::vector<float>   host_qd;
-    std::vector<float>   host_qsum;
-    std::vector<int32_t> host_chunk_k2;
-    std::vector<int32_t> host_chunk_blks;
-    std::vector<int32_t> host_batch_k2;
-    std::vector<float>   host_out;
-    int8_t * q8 = nullptr; float * qd = nullptr; float * qsum = nullptr;
-    int * src = nullptr;
-    int32_t * chunk_k2 = nullptr; int32_t * chunk_blks = nullptr;
-    int32_t * q_phys = nullptr; int32_t * q_dst = nullptr;
-    uint8_t * flat_q8 = nullptr;
-    float * part = nullptr; float * mz = nullptr; float * out = nullptr;
-    size_t q8_b = 0, qd_b = 0, qsum_b = 0, src_b = 0;
-    size_t chunk_k2_b = 0, chunk_blks_b = 0, q_phys_b = 0, q_dst_b = 0, flat_q8_b = 0;
-    size_t part_b = 0, mz_b = 0, out_b = 0;
-    // Coalesced paged KV pack/unpack + double-buffered pinned DMA staging.
-    KvFlashPlaneDesc * xfer_planes = nullptr;
-    KvFlashPlaneDesc * xfer_hplanes = nullptr;
-    size_t xfer_planes_b = 0;
-    size_t xfer_hplanes_b = 0;
-    uint8_t * xfer_dev[2] = {nullptr, nullptr};
-    uint8_t * xfer_pin[2] = {nullptr, nullptr};
-    size_t xfer_dev_b[2] = {0, 0};
-    size_t xfer_pin_b[2] = {0, 0};
-    uint32_t * xfer_blks[2] = {nullptr, nullptr};
-    uint32_t * xfer_hblks[2] = {nullptr, nullptr};
-    size_t xfer_blks_b[2] = {0, 0};
-    size_t xfer_hblks_b[2] = {0, 0};
-    cudaEvent_t xfer_ev[2] = {nullptr, nullptr};
-    template <class T> bool grow(T *& p, size_t & have, size_t need, std::string * err) {
-        if (need <= have) return true;
-        if (p) cudaFree(p);
-        p = nullptr; have = 0;
-        if (!ck(cudaMalloc((void **)&p, need), "cudaMalloc", err)) return false;
-        have = need;
-        return true;
-    }
-    template <class T> bool grow_pinned(T *& p, size_t & have, size_t need, std::string * err) {
-        if (need <= have) return true;
-        if (p) cudaFreeHost(p);
-        p = nullptr; have = 0;
-        if (!ck(cudaMallocHost((void **)&p, need), "cudaMallocHost", err)) return false;
-        have = need;
-        return true;
-    }
-};
-
-namespace {
-
-bool ensure_ws_stream(KvFlashFusedWs * ws, std::string * err) {
-    if (ws->stream) return true;
-    int dev = -1;
-    if (!ck(cudaGetDevice(&dev), "cudaGetDevice", err)) return false;
-    if (!ck(cudaStreamCreate(&ws->stream), "cudaStreamCreate", err)) return false;
-    ws->device = dev;
-    return true;
-}
-
-// Confirm ws->stream is idle on its owning device. Uses cudaStreamSynchronize
-// directly first (which binds to the stream's owning device regardless of the
-// caller's current device), and only falls back to cudaDeviceSynchronize after
-// switching to ws->device (restoring the caller's device afterwards).
-bool drain_ws_stream(KvFlashFusedWs * ws) {
-    if (!ws || !ws->stream) return true;
-    if (cudaStreamSynchronize(ws->stream) == cudaSuccess) {
-        ws->drain_failed = false;
-        return true;
-    }
-    (void)cudaGetLastError();
-    int prev_dev = -1;
-    const bool have_prev = (cudaGetDevice(&prev_dev) == cudaSuccess);
-    bool dev_ok = false;
-    if (ws->device >= 0 && cudaSetDevice(ws->device) == cudaSuccess) {
-        dev_ok = (cudaDeviceSynchronize() == cudaSuccess);
-        if (have_prev && prev_dev != ws->device) (void)cudaSetDevice(prev_dev);
-    }
-    if (dev_ok) {
-        ws->drain_failed = false;
-        return true;
-    }
-    ws->drain_failed = true;
-    (void)cudaGetLastError();
-    return false;
-}
-
-bool sync_ws_stream(KvFlashFusedWs * ws, const char * what, std::string * err) {
-    const cudaError_t se = cudaStreamSynchronize(ws->stream);
-    if (se == cudaSuccess) return true;
-    (void)ck(se, what, err);
-    (void)drain_ws_stream(ws);
-    return false;
-}
-
 }  // namespace
 
 KvFlashFusedWs * kvflash_fused_ws_new() { return new KvFlashFusedWs(); }
@@ -875,9 +745,9 @@ bool kvflash_fused_run(KvFlashFusedWs * ws, const KvFlashFusedGeom & g, const Kv
     ws->host_out.resize((size_t)3 * g.nq * g.C);
     cudaStream_t st = ws->stream;
     const auto t0 = clk::now();
-    if (!ck(cudaMemcpyAsync(ws->q8, ws->host_q8.data(), q8_n, cudaMemcpyHostToDevice, st), "h2d q8", err) ||
-        !ck(cudaMemcpyAsync(ws->qd, ws->host_qd.data(), qd_n * sizeof(float), cudaMemcpyHostToDevice, st), "h2d qd", err) ||
-        !ck(cudaMemcpyAsync(ws->src, ws->host_src.data(), (size_t)g.C * sizeof(int), cudaMemcpyHostToDevice, st), "h2d src", err) ||
+    if (!kvflash_cuda_check(cudaMemcpyAsync(ws->q8, ws->host_q8.data(), q8_n, cudaMemcpyHostToDevice, st), "h2d q8", err) ||
+        !kvflash_cuda_check(cudaMemcpyAsync(ws->qd, ws->host_qd.data(), qd_n * sizeof(float), cudaMemcpyHostToDevice, st), "h2d qd", err) ||
+        !kvflash_cuda_check(cudaMemcpyAsync(ws->src, ws->host_src.data(), (size_t)g.C * sizeof(int), cudaMemcpyHostToDevice, st), "h2d src", err) ||
         !sync_ws_stream(ws, "sync up", err)) {
         (void)drain_ws_stream(ws);
         return false;
@@ -893,17 +763,17 @@ bool kvflash_fused_run(KvFlashFusedWs * ws, const KvFlashFusedGeom & g, const Kv
         const auto ta = clk::now();
         dim3 grid((g.C + kCpb - 1) / kCpb, g.HK, g.L);
         if (!dispatch_partials(nblk, g.ct, grid, threads, st, kp, a, ws->src, ws->q8, ws->qd, ws->part, wmma)) return fail("fused kernel: unsupported (D, chunk tokens)");
-        if (!ck(cudaGetLastError(), "partials launch", err) || !sync_ws_stream(ws, "partials", err)) return false;
+        if (!kvflash_cuda_check(cudaGetLastError(), "partials launch", err) || !sync_ws_stream(ws, "partials", err)) return false;
         const auto tb = clk::now();
         plane_reduce_kernel<<<nqt * planes, 256, 0, st>>>(ws->part, g.C, planes, ws->mz);
         dim3 g2((g.C + 127) / 128, nqt);
         chunk_aggregate_kernel<<<g2, 128, 0, st>>>(ws->part, ws->mz, g.C, planes, nqt, q0, g.nq, ws->out);
-        if (!ck(cudaGetLastError(), "reduce launch", err) || !sync_ws_stream(ws, "reduce", err)) return false;
+        if (!kvflash_cuda_check(cudaGetLastError(), "reduce launch", err) || !sync_ws_stream(ws, "reduce", err)) return false;
         t_kernel += ms(ta, tb); t_reduce += ms(tb, clk::now());
     }
     const auto td = clk::now();
     const size_t n_floats = (size_t)g.nq * g.C;
-    if (!ck(cudaMemcpyAsync(ws->host_out.data(), ws->out, 3 * n_floats * sizeof(float), cudaMemcpyDeviceToHost, st), "d2h", err) ||
+    if (!kvflash_cuda_check(cudaMemcpyAsync(ws->host_out.data(), ws->out, 3 * n_floats * sizeof(float), cudaMemcpyDeviceToHost, st), "d2h", err) ||
         !sync_ws_stream(ws, "sync down", err)) {
         (void)drain_ws_stream(ws);
         return false;
@@ -921,7 +791,7 @@ bool kvflash_fused_run(KvFlashFusedWs * ws, const KvFlashFusedGeom & g, const Kv
 void * kvflash_k2_device_alloc(size_t bytes, std::string * err) {
     if (bytes == 0) return nullptr;
     void * ptr = nullptr;
-    if (!ck(cudaMalloc(&ptr, bytes), "kvflash_k2 cudaMalloc", err)) return nullptr;
+    if (!kvflash_cuda_check(cudaMalloc(&ptr, bytes), "kvflash_k2 cudaMalloc", err)) return nullptr;
     return ptr;
 }
 
@@ -969,11 +839,11 @@ bool kvflash_k2_quantize_paged_q8(
     };
     ws->host_q_phys = phys_blocks;
     ws->host_q_dst = dst_k2_slots;
-    if (!ck(cudaMemcpyAsync(ws->q_phys, ws->host_q_phys.data(), ws->host_q_phys.size() * sizeof(int32_t), cudaMemcpyHostToDevice, st), "k2 h2d phys", err)) {
+    if (!kvflash_cuda_check(cudaMemcpyAsync(ws->q_phys, ws->host_q_phys.data(), ws->host_q_phys.size() * sizeof(int32_t), cudaMemcpyHostToDevice, st), "k2 h2d phys", err)) {
         drain_on_err();
         return false;
     }
-    if (!ck(cudaMemcpyAsync(ws->q_dst, ws->host_q_dst.data(), ws->host_q_dst.size() * sizeof(int32_t), cudaMemcpyHostToDevice, st), "k2 h2d dst", err)) {
+    if (!kvflash_cuda_check(cudaMemcpyAsync(ws->q_dst, ws->host_q_dst.data(), ws->host_q_dst.size() * sizeof(int32_t), cudaMemcpyHostToDevice, st), "k2 h2d dst", err)) {
         drain_on_err();
         return false;
     }
@@ -987,11 +857,11 @@ bool kvflash_k2_quantize_paged_q8(
     const cudaError_t sync_err = cudaStreamSynchronize(st);
     const bool drained = (sync_err == cudaSuccess) || drain_ws_stream(ws);
     if (out_synced) *out_synced = drained;
-    if (!ck(k2_err, "k2 quantize launch", err)) {
+    if (!kvflash_cuda_check(k2_err, "k2 quantize launch", err)) {
         (void)cudaGetLastError();
         return false;
     }
-    if (!ck(sync_err, "k2 quantize sync", err)) {
+    if (!kvflash_cuda_check(sync_err, "k2 quantize sync", err)) {
         return false;
     }
     return true;
@@ -1055,9 +925,9 @@ bool kvflash_k2_quantize_flat_q8(
                         host_q8_k[b0 + i], chunk_q8_bytes);
             ws->host_q_dst[i] = dst_k2_slots[b0 + i];
         }
-        if (!ck(cudaMemcpyAsync(ws->flat_q8, ws->host_in.data(), bn * chunk_q8_bytes,
+        if (!kvflash_cuda_check(cudaMemcpyAsync(ws->flat_q8, ws->host_in.data(), bn * chunk_q8_bytes,
                                 cudaMemcpyHostToDevice, st), "k2 flat h2d q8", err) ||
-            !ck(cudaMemcpyAsync(ws->q_dst, ws->host_q_dst.data(), bn * sizeof(int32_t),
+            !kvflash_cuda_check(cudaMemcpyAsync(ws->q_dst, ws->host_q_dst.data(), bn * sizeof(int32_t),
                                 cudaMemcpyHostToDevice, st), "k2 flat h2d dst", err)) {
             drain_on_err();
             return false;
@@ -1070,11 +940,11 @@ bool kvflash_k2_quantize_flat_q8(
         const cudaError_t sync_err = cudaStreamSynchronize(st);
         const bool drained = (sync_err == cudaSuccess) || drain_ws_stream(ws);
         if (out_synced) *out_synced = drained;
-        if (!ck(k2_err, "k2 flat quantize launch", err)) {
+        if (!kvflash_cuda_check(k2_err, "k2 flat quantize launch", err)) {
             (void)cudaGetLastError();
             return false;
         }
-        if (!ck(sync_err, "k2 flat quantize sync", err)) {
+        if (!kvflash_cuda_check(sync_err, "k2 flat quantize sync", err)) {
             return false;
         }
     }
@@ -1161,12 +1031,12 @@ bool kvflash_fused_run_paged(
     ws->host_qsum.assign(qsum, qsum + qd_elems);
     ws->host_chunk_k2 = k.chunk_k2_slot;
     ws->host_chunk_blks = k.chunk_blocks;
-    if (!ck(cudaMemcpyAsync(ws->q8, ws->host_q8.data(), q8_elems, cudaMemcpyHostToDevice, st), "h2d q8", err) ||
-        !ck(cudaMemcpyAsync(ws->qd, ws->host_qd.data(), qd_elems * sizeof(float), cudaMemcpyHostToDevice, st), "h2d qd", err) ||
-        !ck(cudaMemcpyAsync(ws->qsum, ws->host_qsum.data(), qd_elems * sizeof(float), cudaMemcpyHostToDevice, st), "h2d qsum", err) ||
-        !ck(cudaMemcpyAsync(ws->chunk_k2, ws->host_chunk_k2.data(), (size_t)g.C * sizeof(int32_t), cudaMemcpyHostToDevice, st), "h2d k2_slot", err) ||
-        !ck(cudaMemcpyAsync(ws->chunk_blks, ws->host_chunk_blks.data(), (size_t)g.C * bpc * sizeof(int32_t), cudaMemcpyHostToDevice, st), "h2d chunk_blks", err) ||
-        !ck(cudaStreamSynchronize(st), "sync up", err)) {
+    if (!kvflash_cuda_check(cudaMemcpyAsync(ws->q8, ws->host_q8.data(), q8_elems, cudaMemcpyHostToDevice, st), "h2d q8", err) ||
+        !kvflash_cuda_check(cudaMemcpyAsync(ws->qd, ws->host_qd.data(), qd_elems * sizeof(float), cudaMemcpyHostToDevice, st), "h2d qd", err) ||
+        !kvflash_cuda_check(cudaMemcpyAsync(ws->qsum, ws->host_qsum.data(), qd_elems * sizeof(float), cudaMemcpyHostToDevice, st), "h2d qsum", err) ||
+        !kvflash_cuda_check(cudaMemcpyAsync(ws->chunk_k2, ws->host_chunk_k2.data(), (size_t)g.C * sizeof(int32_t), cudaMemcpyHostToDevice, st), "h2d k2_slot", err) ||
+        !kvflash_cuda_check(cudaMemcpyAsync(ws->chunk_blks, ws->host_chunk_blks.data(), (size_t)g.C * bpc * sizeof(int32_t), cudaMemcpyHostToDevice, st), "h2d chunk_blks", err) ||
+        !kvflash_cuda_check(cudaStreamSynchronize(st), "sync up", err)) {
         return drain_fail(nullptr);
     }
     const double t_up = ms(t0, clk::now());
@@ -1180,7 +1050,7 @@ bool kvflash_fused_run_paged(
         const auto ta = clk::now();
         dim3 grid((g.C + kCpb - 1) / kCpb, g.HK, g.L);
         if (has_overflow && tiles > 0) {
-            if (!ck(cudaMemcpyAsync(ws->chunk_k2, ws->host_chunk_k2.data(), (size_t)g.C * sizeof(int32_t),
+            if (!kvflash_cuda_check(cudaMemcpyAsync(ws->chunk_k2, ws->host_chunk_k2.data(), (size_t)g.C * sizeof(int32_t),
                                     cudaMemcpyHostToDevice, st), "h2d base k2_slot", err)) {
                 return drain_fail(nullptr);
             }
@@ -1216,7 +1086,7 @@ bool kvflash_fused_run_paged(
                         k.k2_dev_mut, err)) {
                     return drain_fail(nullptr);
                 }
-                if (!ck(cudaMemcpyAsync(ws->chunk_k2, ws->host_batch_k2.data(), (size_t)g.C * sizeof(int32_t),
+                if (!kvflash_cuda_check(cudaMemcpyAsync(ws->chunk_k2, ws->host_batch_k2.data(), (size_t)g.C * sizeof(int32_t),
                                         cudaMemcpyHostToDevice, st), "h2d ov k2_slot", err)) {
                     return drain_fail(nullptr);
                 }
@@ -1227,16 +1097,16 @@ bool kvflash_fused_run_paged(
                 // Sync before reusing batch_k2_slot / scratch device slots on the next batch.
                 const cudaError_t ov_le = cudaGetLastError();
                 const cudaError_t ov_se = cudaStreamSynchronize(st);
-                if (!ck(ov_le, "partials paged ov launch", err) ||
-                    !ck(ov_se, "partials paged ov sync", err)) {
+                if (!kvflash_cuda_check(ov_le, "partials paged ov launch", err) ||
+                    !kvflash_cuda_check(ov_se, "partials paged ov sync", err)) {
                     return drain_fail(nullptr);
                 }
             }
         }
         const cudaError_t part_le = cudaGetLastError();
         const cudaError_t part_se = cudaStreamSynchronize(st);
-        if (!ck(part_le, "partials paged launch", err) ||
-            !ck(part_se, "partials paged", err)) {
+        if (!kvflash_cuda_check(part_le, "partials paged launch", err) ||
+            !kvflash_cuda_check(part_se, "partials paged", err)) {
             return drain_fail(nullptr);
         }
         const auto tb = clk::now();
@@ -1245,8 +1115,8 @@ bool kvflash_fused_run_paged(
         chunk_aggregate_kernel<<<g2, 128, 0, st>>>(ws->part, ws->mz, g.C, planes, nqt, q0, g.nq, ws->out);
         const cudaError_t red_le = cudaGetLastError();
         const cudaError_t red_se = cudaStreamSynchronize(st);
-        if (!ck(red_le, "reduce launch", err) ||
-            !ck(red_se, "reduce", err)) {
+        if (!kvflash_cuda_check(red_le, "reduce launch", err) ||
+            !kvflash_cuda_check(red_se, "reduce", err)) {
             return drain_fail(nullptr);
         }
         t_kernel += ms(ta, tb); t_reduce += ms(tb, clk::now());
@@ -1257,8 +1127,8 @@ bool kvflash_fused_run_paged(
     ws->host_out.resize(3 * n_elems);
     // Copy D2H into ws-owned staging and only copy to caller buffers after
     // stream sync succeeds so a failed sync can never leave DMA targeting freed caller memory.
-    if (!ck(cudaMemcpyAsync(ws->host_out.data(), ws->out, 3 * nb, cudaMemcpyDeviceToHost, st), "d2h", err) ||
-        !ck(cudaStreamSynchronize(st), "sync down", err)) {
+    if (!kvflash_cuda_check(cudaMemcpyAsync(ws->host_out.data(), ws->out, 3 * nb, cudaMemcpyDeviceToHost, st), "d2h", err) ||
+        !kvflash_cuda_check(cudaStreamSynchronize(st), "sync down", err)) {
         return drain_fail(nullptr);
     }
     std::memcpy(out_mean, ws->host_out.data(), nb);
@@ -1267,316 +1137,6 @@ bool kvflash_fused_run_paged(
     if (tm) {
         tm->up_ms = t_up; tm->kernel_ms = t_kernel; tm->reduce_ms = t_reduce; tm->down_ms = ms(td, clk::now());
         tm->partial_bytes = (size_t)tile * per_q; tm->tiles = tiles;
-    }
-    return true;
-}
-
-namespace {
-
-constexpr uint32_t kSkipPhysBlock = 0xFFFFFFFFu;
-
-__device__ __forceinline__ void copy_block_bytes(
-        uint8_t * __restrict__ dst, const uint8_t * __restrict__ src, size_t nbytes) {
-    const uintptr_t align_bits =
-        reinterpret_cast<uintptr_t>(dst) | reinterpret_cast<uintptr_t>(src) | nbytes;
-    if ((align_bits & 15u) == 0u) {
-        const size_t n16 = nbytes >> 4;
-        uint4 * d16 = reinterpret_cast<uint4 *>(dst);
-        const uint4 * s16 = reinterpret_cast<const uint4 *>(src);
-        for (size_t i = threadIdx.x; i < n16; i += blockDim.x) d16[i] = s16[i];
-    } else if ((align_bits & 3u) == 0u) {
-        const size_t n4 = nbytes >> 2;
-        uint32_t * d4 = reinterpret_cast<uint32_t *>(dst);
-        const uint32_t * s4 = reinterpret_cast<const uint32_t *>(src);
-        for (size_t i = threadIdx.x; i < n4; i += blockDim.x) d4[i] = s4[i];
-    } else {
-        for (size_t i = threadIdx.x; i < nbytes; i += blockDim.x) dst[i] = src[i];
-    }
-}
-
-__device__ __forceinline__ void zero_block_bytes(uint8_t * __restrict__ dst, size_t nbytes) {
-    const uintptr_t align_bits = reinterpret_cast<uintptr_t>(dst) | nbytes;
-    if ((align_bits & 15u) == 0u) {
-        const size_t n16 = nbytes >> 4;
-        uint4 * d16 = reinterpret_cast<uint4 *>(dst);
-        const uint4 z = make_uint4(0u, 0u, 0u, 0u);
-        for (size_t i = threadIdx.x; i < n16; i += blockDim.x) d16[i] = z;
-    } else if ((align_bits & 3u) == 0u) {
-        const size_t n4 = nbytes >> 2;
-        uint32_t * d4 = reinterpret_cast<uint32_t *>(dst);
-        for (size_t i = threadIdx.x; i < n4; i += blockDim.x) d4[i] = 0u;
-    } else {
-        for (size_t i = threadIdx.x; i < nbytes; i += blockDim.x) dst[i] = 0u;
-    }
-}
-
-__global__ void kvflash_paged_pack_kernel(
-        const KvFlashPlaneDesc * __restrict__ planes,
-        int bpc, size_t chunk_bytes,
-        const uint32_t * __restrict__ phys_blocks,
-        uint8_t * __restrict__ staging) {
-    const int c = blockIdx.x;
-    const int p = blockIdx.y;
-    const KvFlashPlaneDesc pd = planes[p];
-    const size_t bb = pd.block_bytes;
-    if (bb == 0 || !pd.base) return;
-    uint8_t * dst_base = staging + (size_t)c * chunk_bytes + pd.chunk_offset;
-    for (int b = 0; b < bpc; ++b) {
-        const uint32_t pb = phys_blocks[(size_t)c * (size_t)bpc + (size_t)b];
-        uint8_t * dst = dst_base + (size_t)b * bb;
-        if (pb == kSkipPhysBlock) {
-            zero_block_bytes(dst, bb);
-        } else {
-            copy_block_bytes(dst, pd.base + (size_t)pb * bb, bb);
-        }
-    }
-}
-
-__global__ void kvflash_paged_unpack_kernel(
-        const KvFlashPlaneDesc * __restrict__ planes,
-        int bpc, size_t chunk_bytes,
-        const uint32_t * __restrict__ phys_blocks,
-        const uint8_t * __restrict__ staging) {
-    const int c = blockIdx.x;
-    const int p = blockIdx.y;
-    const KvFlashPlaneDesc pd = planes[p];
-    const size_t bb = pd.block_bytes;
-    if (bb == 0 || !pd.base) return;
-    const uint8_t * src_base = staging + (size_t)c * chunk_bytes + pd.chunk_offset;
-    for (int b = 0; b < bpc; ++b) {
-        const uint32_t pb = phys_blocks[(size_t)c * (size_t)bpc + (size_t)b];
-        if (pb == kSkipPhysBlock) continue;
-        copy_block_bytes(pd.base + (size_t)pb * bb, src_base + (size_t)b * bb, bb);
-    }
-}
-
-struct ScopedCudaDevice {
-    int prev = -1;
-    bool switched = false;
-    bool ok = true;
-    explicit ScopedCudaDevice(int target) {
-        if (cudaGetDevice(&prev) != cudaSuccess) {
-            (void)cudaGetLastError();
-            ok = false;
-            return;
-        }
-        if (prev != target) {
-            if (cudaSetDevice(target) != cudaSuccess) {
-                (void)cudaGetLastError();
-                ok = false;
-                return;
-            }
-            switched = true;
-        }
-    }
-    ~ScopedCudaDevice() {
-        if (switched && prev >= 0) {
-            (void)cudaSetDevice(prev);
-        }
-    }
-};
-
-}  // namespace
-
-bool kvflash_paged_transfer_gpu(
-        KvFlashFusedWs * ws,
-        const std::vector<KvFlashPlaneDesc> & planes,
-        int blocks_per_chunk,
-        size_t chunk_bytes,
-        const uint32_t * phys_blocks,
-        uint8_t * const * host_chunks,
-        int n_chunks,
-        bool is_d2h,
-        bool * out_unsupported,
-        std::string * err,
-        bool * out_synced) {
-    if (out_unsupported) *out_unsupported = false;
-    if (out_synced) *out_synced = true;
-    auto unsupported = [&]() {
-        if (out_unsupported) *out_unsupported = true;
-        return false;
-    };
-    if (n_chunks <= 0 || chunk_bytes == 0) return true;
-    if (!ws || planes.empty() || blocks_per_chunk <= 0 || !phys_blocks || !host_chunks) {
-        return unsupported();
-    }
-    if (ws->drain_failed) {
-        if (out_synced) *out_synced = false;
-        if (err) *err = "kvflash_paged_transfer_gpu: workspace poisoned by prior drain failure";
-        return false;
-    }
-
-    // Confirm every active plane is device memory on the same CUDA/HIP device.
-    int target_dev = -1;
-    for (const KvFlashPlaneDesc & pd : planes) {
-        if (!pd.base || pd.block_bytes == 0) continue;
-        cudaPointerAttributes attr{};
-        if (cudaPointerGetAttributes(&attr, pd.base) != cudaSuccess) {
-            (void)cudaGetLastError();
-            return unsupported();
-        }
-        if (attr.type != cudaMemoryTypeDevice || attr.device < 0) {
-            return unsupported();
-        }
-        if (target_dev < 0) {
-            target_dev = attr.device;
-        } else if (attr.device != target_dev) {
-            return unsupported();
-        }
-    }
-    if (target_dev < 0) return unsupported();
-    if (ws->stream && ws->device != target_dev) {
-        return unsupported();
-    }
-
-    ScopedCudaDevice dev_guard(target_dev);
-    if (!dev_guard.ok) return unsupported();
-
-    constexpr size_t kTargetSlotBytes = 16ULL << 20;
-    constexpr size_t kMaxSingleChunkBytes = 64ULL << 20;
-    if (chunk_bytes > kMaxSingleChunkBytes) return unsupported();
-    const int slot_chunks = std::max(1, (int)(kTargetSlotBytes / chunk_bytes));
-    const int batch_chunks = std::min(n_chunks, slot_chunks);
-    int n_slots = (n_chunks > batch_chunks) ? 2 : 1;
-    const size_t slot_bytes = (size_t)batch_chunks * chunk_bytes;
-    const size_t blks_bytes = (size_t)batch_chunks * (size_t)blocks_per_chunk * sizeof(uint32_t);
-    const size_t planes_bytes = planes.size() * sizeof(KvFlashPlaneDesc);
-
-    // Check free VRAM headroom before growing device staging so tight VRAM
-    // gracefully falls back to 1 slot or PinnedTransfer instead of OOMing.
-    size_t need_new_dev = 0;
-    if (planes_bytes > ws->xfer_planes_b) need_new_dev += planes_bytes;
-    for (int s = 0; s < n_slots; ++s) {
-        if (slot_bytes > ws->xfer_dev_b[s]) need_new_dev += slot_bytes;
-        if (blks_bytes > ws->xfer_blks_b[s]) need_new_dev += blks_bytes;
-    }
-    if (need_new_dev > 0) {
-        size_t free_vram = 0, total_vram = 0;
-        if (cudaMemGetInfo(&free_vram, &total_vram) == cudaSuccess) {
-            constexpr size_t kVramReserve = 256ULL << 20;
-            if (free_vram <= kVramReserve || need_new_dev > free_vram - kVramReserve) {
-                if (n_slots == 2) {
-                    n_slots = 1;
-                    need_new_dev = (planes_bytes > ws->xfer_planes_b ? planes_bytes : 0) +
-                                   (slot_bytes > ws->xfer_dev_b[0] ? slot_bytes : 0) +
-                                   (blks_bytes > ws->xfer_blks_b[0] ? blks_bytes : 0);
-                }
-                if (free_vram <= kVramReserve || need_new_dev > free_vram - kVramReserve) {
-                    return unsupported();
-                }
-            }
-        } else {
-            (void)cudaGetLastError();
-        }
-    }
-
-    if (!ensure_ws_stream(ws, nullptr)) return unsupported();
-    if (!ws->grow(ws->xfer_planes, ws->xfer_planes_b, planes_bytes, nullptr) ||
-        !ws->grow_pinned(ws->xfer_hplanes, ws->xfer_hplanes_b, planes_bytes, nullptr)) {
-        return unsupported();
-    }
-    for (int s = 0; s < n_slots; ++s) {
-        if (!ws->grow(ws->xfer_dev[s], ws->xfer_dev_b[s], slot_bytes, nullptr) ||
-            !ws->grow_pinned(ws->xfer_pin[s], ws->xfer_pin_b[s], slot_bytes, nullptr) ||
-            !ws->grow(ws->xfer_blks[s], ws->xfer_blks_b[s], blks_bytes, nullptr) ||
-            !ws->grow_pinned(ws->xfer_hblks[s], ws->xfer_hblks_b[s], blks_bytes, nullptr)) {
-            return unsupported();
-        }
-        if (!ws->xfer_ev[s]) {
-            if (!ck(cudaEventCreateWithFlags(&ws->xfer_ev[s], cudaEventDisableTiming),
-                    "kvflash xfer event create", nullptr)) {
-                return unsupported();
-            }
-        }
-    }
-
-    cudaStream_t st = ws->stream;
-    auto drain_fail = [&](const char * what, cudaError_t e) {
-        if (e != cudaSuccess) (void)ck(e, what, err);
-        const bool drained = drain_ws_stream(ws);
-        if (out_synced) *out_synced = drained;
-        return false;
-    };
-
-    std::memcpy(ws->xfer_hplanes, planes.data(), planes_bytes);
-    cudaError_t ce = cudaMemcpyAsync(
-        ws->xfer_planes, ws->xfer_hplanes, planes_bytes, cudaMemcpyHostToDevice, st);
-    if (ce != cudaSuccess) return drain_fail("kvflash xfer planes h2d", ce);
-
-    int cur = 0;
-    bool inflight[2] = {false, false};
-    int start_c[2] = {0, 0};
-    int cnt_c[2] = {0, 0};
-    const unsigned int n_planes_u = (unsigned int)planes.size();
-
-    auto wait_and_drain_slot = [&](int s, const char * what) -> bool {
-        if (!inflight[s]) return true;
-        const cudaError_t e = cudaEventSynchronize(ws->xfer_ev[s]);
-        if (e != cudaSuccess) return drain_fail(what, e);
-        if (is_d2h) {
-            for (int i = 0; i < cnt_c[s]; ++i) {
-                std::memcpy(
-                    host_chunks[start_c[s] + i],
-                    ws->xfer_pin[s] + (size_t)i * chunk_bytes,
-                    chunk_bytes);
-            }
-        }
-        inflight[s] = false;
-        return true;
-    };
-
-    for (int c0 = 0; c0 < n_chunks; c0 += batch_chunks) {
-        const int bn = std::min(batch_chunks, n_chunks - c0);
-        if (!wait_and_drain_slot(cur, "kvflash xfer event sync")) return false;
-
-        const size_t cur_blks_bytes = (size_t)bn * (size_t)blocks_per_chunk * sizeof(uint32_t);
-        std::memcpy(
-            ws->xfer_hblks[cur],
-            phys_blocks + (size_t)c0 * (size_t)blocks_per_chunk,
-            cur_blks_bytes);
-        ce = cudaMemcpyAsync(
-            ws->xfer_blks[cur], ws->xfer_hblks[cur], cur_blks_bytes, cudaMemcpyHostToDevice, st);
-        if (ce != cudaSuccess) return drain_fail("kvflash xfer blks h2d", ce);
-
-        const size_t cur_bytes = (size_t)bn * chunk_bytes;
-        if (is_d2h) {
-            kvflash_paged_pack_kernel<<<dim3((unsigned int)bn, n_planes_u), 256, 0, st>>>(
-                ws->xfer_planes, blocks_per_chunk, chunk_bytes,
-                ws->xfer_blks[cur], ws->xfer_dev[cur]);
-            ce = cudaGetLastError();
-            if (ce != cudaSuccess) return drain_fail("kvflash pack launch", ce);
-            ce = cudaMemcpyAsync(
-                ws->xfer_pin[cur], ws->xfer_dev[cur], cur_bytes, cudaMemcpyDeviceToHost, st);
-            if (ce != cudaSuccess) return drain_fail("kvflash xfer d2h", ce);
-        } else {
-            for (int i = 0; i < bn; ++i) {
-                std::memcpy(
-                    ws->xfer_pin[cur] + (size_t)i * chunk_bytes,
-                    host_chunks[c0 + i],
-                    chunk_bytes);
-            }
-            ce = cudaMemcpyAsync(
-                ws->xfer_dev[cur], ws->xfer_pin[cur], cur_bytes, cudaMemcpyHostToDevice, st);
-            if (ce != cudaSuccess) return drain_fail("kvflash xfer h2d", ce);
-            kvflash_paged_unpack_kernel<<<dim3((unsigned int)bn, n_planes_u), 256, 0, st>>>(
-                ws->xfer_planes, blocks_per_chunk, chunk_bytes,
-                ws->xfer_blks[cur], ws->xfer_dev[cur]);
-            ce = cudaGetLastError();
-            if (ce != cudaSuccess) return drain_fail("kvflash unpack launch", ce);
-        }
-
-        ce = cudaEventRecord(ws->xfer_ev[cur], st);
-        if (ce != cudaSuccess) return drain_fail("kvflash xfer event record", ce);
-        inflight[cur] = true;
-        start_c[cur] = c0;
-        cnt_c[cur] = bn;
-        if (n_slots == 2) cur ^= 1;
-    }
-
-    // Drain any remaining in-flight slots in FIFO order (older first).
-    const int order[2] = {n_slots == 2 ? cur : 0, n_slots == 2 ? (cur ^ 1) : 1};
-    for (int k = 0; k < n_slots; ++k) {
-        if (!wait_and_drain_slot(order[k], "kvflash xfer final sync")) return false;
     }
     return true;
 }

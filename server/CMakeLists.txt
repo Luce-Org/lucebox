@@ -883,8 +883,13 @@ if(LUCE_GPU_BACKEND STREQUAL "hip")
     set_source_files_properties(src/common/specla_commit_cuda.cu
         PROPERTIES LANGUAGE HIP)
     # Fused exact chunk-mass kernel for the KVFlash GPU scorer (Amendment 10); same shared-.cu pattern.
-    target_sources(luce_common PRIVATE src/common/kvflash_fused_mass_cuda.cu)
-    set_source_files_properties(src/common/kvflash_fused_mass_cuda.cu PROPERTIES LANGUAGE HIP)
+    target_sources(luce_common PRIVATE
+        src/common/kvflash_fused_mass_cuda.cu
+        src/common/kvflash_paged_transfer_cuda.cu)
+    set_source_files_properties(
+        src/common/kvflash_fused_mass_cuda.cu
+        src/common/kvflash_paged_transfer_cuda.cu
+        PROPERTIES LANGUAGE HIP)
     # Segment mean-key and adjacent-cosine kernel for the PFlash segment reranker.
     target_sources(luce_common PRIVATE src/pflash/pflash_seg_kcos_cuda.cu)
     set_source_files_properties(src/pflash/pflash_seg_kcos_cuda.cu PROPERTIES LANGUAGE HIP)
@@ -927,6 +932,7 @@ elseif(LUCE_GPU_BACKEND STREQUAL "cuda")
         src/common/geometric_draft_topk_cuda.cu
         src/common/specla_commit_cuda.cu
         src/common/kvflash_fused_mass_cuda.cu
+        src/common/kvflash_paged_transfer_cuda.cu
         src/pflash/pflash_seg_kcos_cuda.cu)
     # PUBLIC so consumers (e.g. the test_dflash executable) also see the macro
     # and take the GPU draft top-K path instead of the CPU fallback. Same macro
