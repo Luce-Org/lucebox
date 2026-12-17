@@ -55,6 +55,14 @@ int main() {
         rejected(prepare_image_prompt({marker},{image},{},{129279,marker}),ImagePromptError::InvalidContract);
         rejected(prepare_image_prompt({marker},{image},{},{vocab,marker-1}),ImagePromptError::InvalidContract);
         rejected(prepare_image_prompt(std::vector<int32_t>(luce::common::MAX_REQUEST_IMAGES+1,marker),std::vector<ImagePatchInput>(luce::common::MAX_REQUEST_IMAGES+1,image)),ImagePromptError::ImageCount);
+        const size_t many_images=luce::common::MAX_REQUEST_IMAGES+4;
+        ImagePromptLimits raised; raised.max_images=many_images;
+        auto many_ok=prepare_image_prompt(std::vector<int32_t>(many_images,marker),std::vector<ImagePatchInput>(many_images,image),raised);
+        check(bool(many_ok) && many_ok.images.size()==many_images,"raised max_images accepted");
+        rejected(prepare_image_prompt(std::vector<int32_t>(many_images+1,marker),std::vector<ImagePatchInput>(many_images+1,image),raised),ImagePromptError::ImageCount);
+        ImagePromptLimits unlimited; unlimited.max_images=0;
+        auto unlimited_ok=prepare_image_prompt(std::vector<int32_t>(many_images,marker),std::vector<ImagePatchInput>(many_images,image),unlimited);
+        check(bool(unlimited_ok) && unlimited_ok.images.size()==many_images,"unlimited max_images (0) accepted");
         auto bad=image; bad.plan.resized_width++;
         rejected(prepare_image_prompt({marker,marker},{image,bad}),ImagePromptError::InvalidPlan);
         bad=image; bad.plan.aligner_rows=2;

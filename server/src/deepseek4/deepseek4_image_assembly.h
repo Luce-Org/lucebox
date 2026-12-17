@@ -30,13 +30,15 @@ bool assemble_image_rows(const ImageLayout &, const ImageRaster &, const ImageSe
 // caller's previous result intact. The caller owns GPU lifetime and scratch.
 bool materialize_image_rows(const std::vector<PromptImage> &, const ImageSentinels &,
                             size_t dimension, const ImageEncode &, const ImageCancelled &,
-                            ImageRows & output, std::string & error);
+                            ImageRows & output, std::string & error,
+                            size_t max_images = common::MAX_REQUEST_IMAGES);
 
 // Only complete image blocks may intersect a chunk. The normal embed callback
 // receives validated ordinary token IDs only; mixed output commits atomically.
 bool embed_image_prompt_chunk(const PreparedImagePrompt &, const ImageRows &,
                                int32_t vocabulary, size_t dimension,
                                size_t position, size_t count, const TextEmbed &,
-                               std::vector<float> & output, std::string & error);
+                               std::vector<float> & output, std::string & error,
+                               size_t max_images = common::MAX_REQUEST_IMAGES);
 
 } // namespace luce::vision

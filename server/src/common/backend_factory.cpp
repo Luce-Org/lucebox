@@ -204,6 +204,7 @@ std::unique_ptr<ModelBackend> construct_backend(
         cfg.target_path        = model.path;
         cfg.draft_path         = speculation.draft_path;
         cfg.mmproj_path        = model.mmproj_path.value_or("");
+        cfg.max_request_images = model.max_request_images;
         cfg.device             = placement.target;
         cfg.draft_gpu          = placement.draft.gpu;
         cfg.remote_draft       = placement.remote_draft;
@@ -287,6 +288,7 @@ std::unique_ptr<ModelBackend> construct_backend(
         cfg.draft_path = speculation.draft_path;
         cfg.ple_path = model.ple_path;
         cfg.mmproj_path = model.mmproj_path.value_or("");
+        cfg.max_request_images = model.max_request_images;
         cfg.verify_width = speculation.verify_width;
         cfg.device = placement.target;
         cfg.expert_device = placement.expert;
@@ -433,6 +435,7 @@ std::unique_ptr<ModelBackend> construct_backend(
             cfg.model_path = model.path;
             cfg.mmproj_path = model.mmproj_path.value_or("");
             cfg.mmproj_gpu  = model.mmproj_device ? model.mmproj_device->gpu : -1;
+            cfg.max_request_images = model.max_request_images;
             cfg.draft_path = speculation.draft_path.value_or("");
             cfg.device     = placement.target;
             cfg.draft_device = placement.draft;

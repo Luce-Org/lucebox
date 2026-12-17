@@ -19,7 +19,6 @@
 namespace luce::common {
 
 namespace {
-constexpr size_t MAX_IMAGES_PER_REQUEST = common::MAX_REQUEST_IMAGES;
 constexpr size_t kQwen4ExpVisionScratchReserve = 1024ull << 20;
 }  // namespace
 
@@ -82,7 +81,7 @@ ImagePrepareStatus Qwen4ExpBackend::prepare_images(std::vector<int32_t> & tokens
         error = "this model was started without --mmproj";
         return ImagePrepareStatus::invalid;
     }
-    if (images.size() > MAX_IMAGES_PER_REQUEST) {
+    if (exceeds_request_image_limit(images.size(), cfg_.max_request_images)) {
         error = "too many images in request";
         return ImagePrepareStatus::invalid;
     }

@@ -272,6 +272,26 @@ void test_no_draft_target_only_disables_speculation() {
     CHECK(plan.speculation().ddtree_budget == 0);
 }
 
+void test_max_request_images_lands_in_model_plan() {
+    for (const char * arch : {"qwen35", "qwen4exp", "deepseek4", "deepseek41"}) {
+        BackendPreparation def = resolve(plain_args(), arch);
+        CHECK(std::holds_alternative<BackendPlan>(def));
+        CHECK(std::get<BackendPlan>(def).model().max_request_images == MAX_REQUEST_IMAGES);
+
+        BackendArgs raised = plain_args();
+        raised.max_request_images = 48;
+        BackendPreparation raised_plan = resolve(std::move(raised), arch);
+        CHECK(std::holds_alternative<BackendPlan>(raised_plan));
+        CHECK(std::get<BackendPlan>(raised_plan).model().max_request_images == 48);
+
+        BackendArgs unlimited = plain_args();
+        unlimited.max_request_images = 0;
+        BackendPreparation unlimited_plan = resolve(std::move(unlimited), arch);
+        CHECK(std::holds_alternative<BackendPlan>(unlimited_plan));
+        CHECK(std::get<BackendPlan>(unlimited_plan).model().max_request_images == 0);
+    }
+}
+
 };
 
 }  // namespace
@@ -290,4 +310,5 @@ TEST_CASE(BackendPlanFixture, backend_plan_suite) {
     test_unsupported_specla_preserves_explicit_ddtree_options();
     test_supported_specla_requires_a_draft();
     test_no_draft_target_only_disables_speculation();
+    test_max_request_images_lands_in_model_plan();
 }

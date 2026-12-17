@@ -36,6 +36,7 @@ struct Qwen4ExpBackendConfig {
     std::optional<std::string> draft_path; // MTP sidecar; absent = auto-discover
     std::optional<std::string> ple_path;   // standalone PLE (engram) table GGUF; absent = from model shards
     std::string     mmproj_path;           // vision projector GGUF; empty = text-only
+    size_t          max_request_images = MAX_REQUEST_IMAGES; // 0 = unlimited
     int             verify_width = 0;     // 0 = adaptive, 1 = off, 2..8 = fixed
     DevicePlacement device;
     // Split mode: routed experts on this device; dense work, KV and the hot

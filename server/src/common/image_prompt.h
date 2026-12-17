@@ -1,16 +1,34 @@
 #pragma once
 
+#include <charconv>
 #include <cstddef>
 #include <cstdint>
 #include <memory>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace luce::common {
 
-// Most images one request may carry, for every vision backend and the HTTP
-// transport. Each image still has its own token and byte bounds.
+// Default per-request image cap for every vision backend and the HTTP
+// transport. Configurable at startup (--max-request-images N); 0 disables the
+// count cap. Per-image/per-request byte and context limits still apply.
 inline constexpr size_t MAX_REQUEST_IMAGES = 16;
+
+inline constexpr bool exceeds_request_image_limit(size_t count, size_t max_images) {
+    return max_images > 0 && count > max_images;
+}
+
+inline bool parse_max_request_images(std::string_view value, size_t & out) {
+    if (value.empty()) return false;
+    size_t parsed_value = 0;
+    const char * begin = value.data();
+    const char * end = begin + value.size();
+    const auto parsed = std::from_chars(begin, end, parsed_value);
+    if (parsed.ec != std::errc{} || parsed.ptr != end) return false;
+    out = parsed_value;
+    return true;
+}
 
 // Outcome of binding a request's images to its prompt. `busy` means the
 // request is valid but the backend already holds as many image requests as it

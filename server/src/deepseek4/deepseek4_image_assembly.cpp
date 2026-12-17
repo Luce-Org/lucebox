@@ -98,10 +98,11 @@ bool assemble_image_rows(const ImageLayout & layout, const ImageRaster & raster,
 bool materialize_image_rows(const std::vector<PromptImage> & images,
                             const ImageSentinels & sentinels, size_t dimension,
                             const ImageEncode & encode, const ImageCancelled & is_cancelled,
-                            ImageRows & output, std::string & error) {
+                            ImageRows & output, std::string & error, size_t max_images) {
     error.clear();
     try {
-        require(!images.empty() && images.size() <= DS4V_MAX_IMAGES && bool(encode), "invalid image encode request");
+        require(!images.empty() && !common::exceeds_request_image_limit(images.size(), max_images) && bool(encode),
+                "invalid image encode request");
         cancelled(is_cancelled);
         sentinels_valid(sentinels, dimension);
         uint64_t previous_end = 0;
@@ -137,12 +138,14 @@ bool materialize_image_rows(const std::vector<PromptImage> & images,
 bool embed_image_prompt_chunk(const PreparedImagePrompt & prompt, const ImageRows & rows,
                                int32_t vocabulary, size_t dimension, size_t position,
                                size_t count, const TextEmbed & embed,
-                               std::vector<float> & output, std::string & error) {
+                               std::vector<float> & output, std::string & error,
+                               size_t max_images) {
     error.clear();
     try {
         require(bool(prompt) && vocabulary > 0 && count && position <= prompt.tokens.size() &&
                 count <= prompt.tokens.size() - position && rows.size() == prompt.images.size() &&
-                prompt.images.size() <= DS4V_MAX_IMAGES, "invalid mixed embedding request");
+                !common::exceeds_request_image_limit(prompt.images.size(), max_images),
+                "invalid mixed embedding request");
         const size_t end = position + count;
         uint64_t previous_end = 0;
         for (size_t i = 0; i < prompt.images.size(); ++i) {

@@ -9999,6 +9999,7 @@ bool deepseek4_validate_image_batch(
     const auto fail = [&](const char * message) { error = message; return false; };
     if (count <= 0 || position < 0 || int64_t(position) + count > cache.max_ctx ||
         !vision::valid_image_spans(spans, uint64_t(std::max(0, cache.max_ctx)),
+                                   cache.max_request_images,
                                    vision::max_image_block_tokens(deepseek4_is_v41(w))))
         return fail("invalid image batch bounds");
     const uint64_t end = uint64_t(position) + uint64_t(count);

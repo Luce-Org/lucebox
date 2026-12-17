@@ -57,6 +57,7 @@ struct Qwen35Config {
     std::string target_path;
     std::optional<std::string> draft_path;
     std::string  mmproj_path;              // vision projector; empty = text only
+    size_t       max_request_images = MAX_REQUEST_IMAGES;  // 0 = unlimited
     DevicePlacement device;                // target GPU placement
     int          draft_gpu   = 0;
     RemoteDraftConfig remote_draft;
