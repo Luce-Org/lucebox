@@ -635,7 +635,8 @@ PreprocessResult preprocess_rgb(
     const DecodedRgbView & input,
     std::uint64_t start_position,
     const PreprocessConfig & config,
-    const PreprocessLimits & limits) {
+    const PreprocessLimits & limits,
+    ImagePreprocessBudget * budget) {
     PreprocessResult result;
     if (const auto status = validate_config(config); !status) {
         result.status = status;
@@ -672,6 +673,17 @@ PreprocessResult preprocess_rgb(
         return result;
     }
 
+    const auto & plan = result.image.plan;
+    const uint64_t patch_bytes = uint64_t(plan.resized_width) * plan.resized_height * 3 * sizeof(uint16_t);
+    if (budget && result.image.layout.types.size() > budget->tokens) {
+        result.status = fail(PreprocessError::TokenBudgetExceeded, "image exceeds remaining prompt token budget");
+        return result;
+    }
+    if (budget && patch_bytes > budget->patch_bytes) {
+        result.status = fail(PreprocessError::OutputTooLarge, "images exceed request patch memory limit");
+        return result;
+    }
+
     std::vector<std::uint8_t> owned_input(input.data, input.data + input.size);
     if (const auto status = resize_and_pad(
             owned_input,
@@ -690,6 +702,10 @@ PreprocessResult preprocess_rgb(
         !status) {
         result.status = status;
         return result;
+    }
+    if (budget) {
+        budget->tokens -= result.image.layout.types.size();
+        budget->patch_bytes -= patch_bytes;
     }
     result.status = ok();
     return result;

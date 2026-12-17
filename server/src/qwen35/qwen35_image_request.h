@@ -17,6 +17,10 @@ public:
     bool matches(const std::vector<int32_t> & tokens) const override { return tokens == expanded_tokens; }
     int first_image_begin() const override { return slots.empty() ? -1 : slots.front().begin; }
 
+    bool prepare(std::vector<int32_t> & tokens, int32_t image_pad,
+                 const std::vector<EncodedImage> & images, const vision::Qwen35VisionConfig & config,
+                 uint64_t limit, std::string & error);
+
     const void * owner = nullptr;              // the backend that prepared it
     std::vector<int32_t> expanded_tokens;      // prompt with one pad per image token
     std::vector<Qwen35ImageSlot> slots;        // one per image, in prompt order

@@ -1,4 +1,5 @@
 #include "deepseek4/deepseek4_image_assembly.h"
+#include <algorithm>
 #include <iostream>
 #include <limits>
 #include <stdexcept>
@@ -117,6 +118,11 @@ int main() {
         check(materialize_image_rows(many.images,sentinels,2,good,{},many_rows,error), "17 images failed to encode");
         check(embed_image_prompt_chunk(many,many_rows,100,2,0,many.tokens.size(),{},output,error),
               "17 images failed to embed");
+        check(output.size() == many.tokens.size() * 2, "17-image embedding length changed");
+        const size_t last_offset = many.images.back().layout.span.block_begin * 2;
+        check(std::equal(many_rows.back().begin(), many_rows.back().end(),
+                         output.begin() + last_offset, output.end()),
+              "last image rows misplaced or truncated");
         auto reject_chunk = [&](const PreparedImagePrompt & p, size_t start, size_t count) {
             output = {999}; text_calls = 0;
             check(!embed_image_prompt_chunk(p,result,100,2,start,count,embed,output,error) &&
