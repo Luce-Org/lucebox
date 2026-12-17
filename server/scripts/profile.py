@@ -71,8 +71,8 @@ DEFAULT_PROMPTS = [
 # stdout parsers (matched to the exact print formats in test_dflash.cpp / test_generate.cpp)
 # --------------------------------------------------------------------------------------
 RE_PREFILL      = re.compile(r"\[prefill\]\s+(\d+)\s+tokens?\s+in\s+([\d.]+)\s*s")
-RE_DECODE       = re.compile(r"\[dflash\]\s+generated\s+(\d+)\s+tokens\s+in\s+([\d.]+)\s*s\s*->\s*([\d.]+)\s*tok/s")
-RE_STEPS        = re.compile(r"\[dflash\]\s+(\d+)\s+draft steps,\s+accepted=(\d+)/(\d+)\s+\(([\d.]+)%[^)]*\),\s+avg commit/step=([\d.]+)")
+RE_DECODE       = re.compile(r"\[(?:luce|dflash)\]\s+generated\s+(\d+)\s+tokens\s+in\s+([\d.]+)\s*s\s*->\s*([\d.]+)\s*tok/s")
+RE_STEPS        = re.compile(r"\[(?:luce|dflash)\]\s+(\d+)\s+draft steps,\s+accepted=(\d+)/(\d+)\s+\(([\d.]+)%[^)]*\),\s+avg commit/step=([\d.]+)")
 RE_AR           = re.compile(r"\[gen\]\s+(\d+)\s+new tokens in\s+([\d.]+)\s*s\s*->\s*([\d.]+)\s*tok/s")
 RE_PHASE_LINE   = re.compile(r"^\s+([a-z_]+)\s+([\d.]+)\s*$")
 RE_PHASE_SUM    = re.compile(r"-----\s+sum\s+([\d.]+)")
@@ -712,12 +712,17 @@ def main():
 
         # clean timing passes (mean/stddev over reps)
         reps = []
-        for _ in range(cfg.reps):
+        for rep in range(1, cfg.reps + 1):
             txt = run(dflash_cmd(cfg, pbin, tmp / "df.bin", cfg.n_gen))
-            reps.append(parse_dflash(txt))
+            sample = parse_dflash(txt)
+            # Dropping incomplete reps can turn missing measurements into a stable zero.
+            if "decode_tok_s" not in sample or "al" not in sample:
+                raise RuntimeError(f"{p['name']} rep {rep}: expected decode throughput and "
+                                   f"draft steps in {cfg.df_bin} output")
+            reps.append(sample)
         agg = dict(reps[-1])  # keep phases from last
-        decode_samples = [r.get("decode_tok_s") for r in reps if r.get("decode_tok_s") is not None]
-        al_samples = [r.get("al") for r in reps if r.get("al") is not None]
+        decode_samples = [r["decode_tok_s"] for r in reps]
+        al_samples = [r["al"] for r in reps]
         mspt_samples = [1000.0 / x for x in decode_samples if x]
         ttft_samples = [r.get("ttft_est_ms") for r in reps if r.get("ttft_est_ms") is not None]
         agg["samples"] = {
