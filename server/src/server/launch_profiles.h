@@ -392,6 +392,7 @@ struct KvflashRecallProfile {
     static constexpr int          recall_blocks    = 6;
     static constexpr int          select_unit      = 2;      // chunks per recall unit
     static constexpr int          preamble_rows    = 2048;   // pool rows reserved for pinned preamble (dynamic effective reserve)
+    static constexpr int          think_rewind     = 64;     // TF-Rewind buffered <think> queries; the qualified config (needs >1 slot)
 };
 
 // Startup line for the recall profile, rendered from the resolved environment
@@ -429,6 +430,7 @@ inline std::vector<LaunchProfileEnv> kvflash_recall_env(std::string_view arch) {
         {"LUCE_KVFLASH_RECALL_BLOCKS", std::to_string(P::recall_blocks)},
         {"LUCE_KVFLASH_SELECT_UNIT", std::to_string(P::select_unit)},
         {"LUCE_KVFLASH_PREAMBLE_ROWS", std::to_string(P::preamble_rows)},
+        {"LUCE_KVFLASH_THINK_REWIND", std::to_string(P::think_rewind)},
     };
 }
 
