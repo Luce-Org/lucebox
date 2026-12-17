@@ -62,6 +62,7 @@ struct ConcatSpec {
 } // namespace
 
 void free_inkling2_weights(Inkling2Weights & w, bool keep_plan) {
+    w.lora.reset();
     if (w.twodsd.buf) { ggml_backend_buffer_free(w.twodsd.buf); w.twodsd.buf = nullptr; }
     if (w.twodsd.ctx) { ggml_free(w.twodsd.ctx); w.twodsd.ctx = nullptr; }
     w.twodsd.layers.clear();
@@ -1525,17 +1526,23 @@ bool load_inkling2_dspark_safetensors(const std::string & path,
                 ho_wt[(size_t) r * H + h] = ho_w[(size_t) h * R + r];
             }
         }
-        struct ggml_init_params fgp = { 64 * ggml_tensor_overhead() + ggml_graph_overhead() + 4096, nullptr, true };
+        const size_t fold_lora_extra =
+            (size_t) lora_extra_graph_nodes_for(weights.lora.get(), weights.output) * 2;
+        const size_t fold_cap = 64 + fold_lora_extra;
+        struct ggml_init_params fgp = {
+            fold_cap * ggml_tensor_overhead() + ggml_graph_overhead_custom(fold_cap, false) + 4096,
+            nullptr, true
+        };
         ggml_context * fctx = ggml_init(fgp);
         ggml_tensor * t_wt = ggml_new_tensor_2d(fctx, GGML_TYPE_F32, H, R);
         ggml_tensor * t_b  = ggml_new_tensor_1d(fctx, GGML_TYPE_F32, H);
-        ggml_tensor * prod_w = ggml_mul_mat(fctx, weights.output, t_wt); // [V, R] F32
+        ggml_tensor * prod_w = lora_mul_mat(fctx, weights.lora.get(), weights.output, t_wt); // [V, R] F32
         ggml_tensor * prod_w_t = ggml_cont(fctx, ggml_transpose(fctx, prod_w)); // [R, V] F32
         ggml_tensor * cp_w = ggml_cpy(fctx, prod_w_t, ds.fold_weight);   // [R, V] Q8_0 (or F16)
-        ggml_tensor * prod_b = ggml_mul_mat(fctx, weights.output, t_b);  // [V] F32
+        ggml_tensor * prod_b = lora_mul_mat(fctx, weights.lora.get(), weights.output, t_b);  // [V] F32
         ggml_tensor * cp_b = ggml_cpy(fctx, prod_b, ds.fold_bias);       // [V] F32
 
-        ggml_cgraph * gf = ggml_new_graph(fctx);
+        ggml_cgraph * gf = ggml_new_graph_custom(fctx, fold_cap, false);
         ggml_build_forward_expand(gf, cp_w);
         ggml_build_forward_expand(gf, cp_b);
 
@@ -1982,6 +1989,54 @@ bool load_inkling2_2dsd_drafter(const std::string & path,
         dir.c_str(), td.n_layer, R, td.block_size,
         (double) ggml_backend_buffer_get_size(td.buf) / 1048576.0);
     return true;
+}
+
+std::unordered_map<std::string, const ggml_tensor *> build_inkling2_lora_target_map(
+        const Inkling2Weights & w) {
+    std::unordered_map<std::string, const ggml_tensor *> map;
+    if (w.output) {
+        map.emplace("output.weight", w.output);
+    }
+    char name[128];
+    auto add_layer_tensor = [&](int il, const char * suffix, const ggml_tensor * t) {
+        if (!t) return;
+        std::snprintf(name, sizeof(name), "blk.%d.%s", il, suffix);
+        map.emplace(name, t);
+    };
+    for (int i = 0; i < (int) w.layers.size(); ++i) {
+        const Inkling2Layer & L = w.layers[(size_t) i];
+        add_layer_tensor(i, "attn_q.weight",          L.wq);
+        add_layer_tensor(i, "attn_k.weight",          L.wk);
+        add_layer_tensor(i, "attn_v.weight",          L.wv);
+        add_layer_tensor(i, "attn_output.weight",     L.wo);
+        add_layer_tensor(i, "attn_gate.weight",       L.wqkv_gate);
+        add_layer_tensor(i, "attn_sink_proj.weight",  L.attn_sink_proj);
+        add_layer_tensor(i, "attn_rel.weight",        L.attn_rel);
+        if (!L.is_swa) {
+            add_layer_tensor(i, "attn_k_conv_proj.weight", L.attn_k_conv_proj);
+            add_layer_tensor(i, "attn_v_conv_proj.weight", L.attn_v_conv_proj);
+        }
+        add_layer_tensor(i, "ffn_gate_inp.weight",     L.ffn_gate_inp);
+        add_layer_tensor(i, "ffn_gate_up_exps.weight", L.ffn_gate_up_exps);
+        add_layer_tensor(i, "ffn_down_exps.weight",    L.ffn_down_exps);
+    }
+    if (w.is_loop) {
+        static constexpr const char * kCtrlNames[4] = {"q", "k", "v", "ffn"};
+        for (int idx = 0; idx < (int) w.loop_layers.size(); ++idx) {
+            const int il = w.core_start + idx;
+            const Inkling2LoopLayer & loop = w.loop_layers[(size_t) idx];
+            for (int c = 0; c < 4; ++c) {
+                char suf[64];
+                std::snprintf(suf, sizeof(suf), "loop_%s_ctrl_down.weight", kCtrlNames[c]);
+                add_layer_tensor(il, suf, loop.ctrl_down[c]);
+                std::snprintf(suf, sizeof(suf), "loop_%s_ctrl_gain.weight", kCtrlNames[c]);
+                add_layer_tensor(il, suf, loop.ctrl_gain[c]);
+                std::snprintf(suf, sizeof(suf), "loop_%s_ctrl_forget.weight", kCtrlNames[c]);
+                add_layer_tensor(il, suf, loop.ctrl_forget[c]);
+            }
+        }
+    }
+    return map;
 }
 
 } // namespace luce::common

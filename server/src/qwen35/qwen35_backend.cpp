@@ -2,6 +2,7 @@
 #include "qwen35_image_request.h"
 #include "qwen35/batching/qwen35_batch_engine.h"
 #include "common/chain_rollback_policy.h"
+#include "common/lora.h"
 #include "common/cuda_graph_overrides.h"
 #include "common/adaptive_spec_width.h"
 #include "common/spec_acceptance.h"
@@ -338,6 +339,11 @@ bool Qwen35Backend::init() {
         return false;
     }
     std::printf("[target] %s\n", luce_last_error());
+    if (!load_target_loras(target_backend_, w_)) {
+        std::fprintf(stderr, "target lora load: %s\n", luce_last_error());
+        free_target_weights(w_);
+        return false;
+    }
     if (!load_vision()) return false;
     if (cfg_.paged_attention &&
         (w_.n_embd_head_k != 256 || w_.n_embd_head_v != 256)) {
@@ -864,6 +870,7 @@ ModelBackend::Residency Qwen35Backend::residency() const {
         if (batch_engine_) bytes += batch_engine_->kvflash_k2_device_bytes();
         if (!target_parked_) {
             bytes += size(w_.buf);
+            if (w_.lora) bytes += w_.lora->buffer_bytes();
             if (vision_) bytes += vision_->weight_bytes();
         }
         if (!draft_parked_) bytes += size(dw_.buf);
@@ -960,6 +967,22 @@ bool Qwen35Backend::reinstate(std::string & error) {
 
 bool Qwen35Backend::load_target_model(ggml_backend_t backend, TargetWeights & out) {
     return load_target_gguf(cfg_.target_path, backend, out);
+}
+
+bool Qwen35Backend::load_target_loras(ggml_backend_t backend, TargetWeights & out) {
+    if (cfg_.loras.empty()) {
+        out.lora.reset();
+        return true;
+    }
+    const std::string arch = out.is_moe ? "qwen35moe" : "qwen35";
+    std::string err;
+    if (!load_or_reload_lora_adapters(cfg_.loras, arch,
+                                      build_qwen35_lora_target_map(out),
+                                      backend, out.lora, lora_digests_, err)) {
+        set_last_error(err);
+        return false;
+    }
+    return true;
 }
 
 bool Qwen35Backend::run_ar_decode_path(int committed, ThinkingBudget & budget,
@@ -1230,6 +1253,11 @@ bool Qwen35Backend::unpark(ParkTarget target) {
             std::fprintf(stderr, "[unpark] target: %s\n", luce_last_error());
             return false;
         }
+        if (!load_target_loras(target_backend_, w_)) {
+            std::fprintf(stderr, "[unpark] target lora: %s\n", luce_last_error());
+            free_target_weights(w_);
+            return false;
+        }
         if (!load_vision()) {
             // Stay parked, so a retry starts from released weights.
             free_target_weights(w_);
@@ -1470,6 +1498,7 @@ int Qwen35Backend::kvflash_live_restore(const std::vector<int32_t> & prompt) {
 }
 
 bool Qwen35Backend::snapshot_save(int slot) {
+    if (target_parked_) return false;
     if (cfg_.paged_attention) {
         static bool warned = false;
         if (!warned) {
@@ -1539,6 +1568,7 @@ int Qwen35Backend::snapshot_granularity() const {
 }
 
 bool Qwen35Backend::snapshot_save_deferred(int slot) {
+    if (target_parked_) return false;
     if (generating_ || cfg_.paged_attention || kvflash_active() ||
         slot < 0 || slot >= PREFIX_SLOTS || cache_.cur_pos <= 0) {
         return snapshot_save(slot);
@@ -1594,6 +1624,7 @@ bool Qwen35Backend::snapshot_used(int slot) const {
 }
 
 bool Qwen35Backend::restore_target_cache_from_snapshot(int slot, int kv_slot) {
+    if (target_parked_) return false;
     materialize_live_snapshot();
     live_snapshot_slot_ = -1;
     live_kv_valid_ = false;
@@ -2220,6 +2251,11 @@ void Qwen35Backend::trim_pools_at_ar_handoff(const char * reason) {
 
 GenerateResult Qwen35Backend::generate_impl(const GenerateRequest & req,
                                             const DaemonIO & io) {
+    if (target_parked_) {
+        GenerateResult result;
+        result.fail(GenerateErrorCode::ModelParked, "qwen35 target is parked");
+        return result;
+    }
     struct EosScope {
         bool & flag;
         ~EosScope() { flag = false; }
@@ -2437,6 +2473,11 @@ GenerateResult Qwen35Backend::generate_impl(const GenerateRequest & req,
 GenerateResult Qwen35Backend::restore_and_generate_impl(int slot,
                                                         const GenerateRequest & req,
                                                         const DaemonIO & io) {
+    if (target_parked_) {
+        GenerateResult result;
+        result.fail(GenerateErrorCode::ModelParked, "qwen35 target is parked");
+        return result;
+    }
     struct EosScope {
         bool & flag;
         ~EosScope() { flag = false; }
@@ -4616,7 +4657,8 @@ bool Qwen35Backend::do_spec_decode(int committed, ThinkingBudget & budget,
                 if (used_draft_kv && can_device_select &&
                     dflash2_select_chain_device(dflash2_selector_cache_, dw_, draft_backend_,
                                                 fused_selector_lm_head, draft_kv_.hidden_states,
-                                                select_q_len, last_tok, draft_tok)) {
+                                                select_q_len, last_tok, draft_tok,
+                                                w_.lora.get())) {
                     used_dspark = true;
                     v_len = std::max(1, (int)draft_tok.size());
                 } else {
@@ -4643,21 +4685,14 @@ bool Qwen35Backend::do_spec_decode(int committed, ThinkingBudget & budget,
             // gate) when the drafter ships them; mirrors the laguna hook.
             if (!used_dspark && qwen35_dspark_enabled() && dw_.dspark.enabled &&
                 q_len > 1 && !sampled_verify && !use_remote_draft) {
-                static std::atomic<bool> s_dspark_logged{false};
-                if (!s_dspark_logged.exchange(true)) {
-                    std::fprintf(stderr,
-                        "[qwen35-spec] DSpark Markov head active for greedy chain decode "
-                        "(rank=%d vocab=%d confidence_dim=%d)\n",
-                        dw_.dspark.markov_rank, dw_.dspark.vocab_size,
-                        dw_.dspark.confidence_dim);
-                }
                 static const bool fused_dspark = []() {
                     const char * e = std::getenv("LUCE_QWEN35_FUSED_DSPARK");
                     return !(e && e[0] == '0' && e[1] == '\0');
                 }();
                 bool ds_ok = false;
                 const float conf_threshold = qwen35_dspark_confidence_threshold();
-                if (fused_dspark) {
+                const bool lm_head_has_lora = w_.lora && w_.lora->has(w_.output);
+                if (fused_dspark && !lm_head_has_lora) {
                     // One graph for every candidate: markov-corrected tokens
                     // plus (when gated) the confidence score per position.
                     // The lm_head must be readable on the draft backend; in
@@ -4703,6 +4738,14 @@ bool Qwen35Backend::do_spec_decode(int committed, ThinkingBudget & budget,
                                                        draft_tok);
                 }
                 if (ds_ok) {
+                    static std::atomic<bool> s_dspark_logged{false};
+                    if (!s_dspark_logged.exchange(true)) {
+                        std::fprintf(stderr,
+                            "[qwen35-spec] DSpark Markov head active for greedy chain decode "
+                            "(rank=%d vocab=%d confidence_dim=%d)\n",
+                            dw_.dspark.markov_rank, dw_.dspark.vocab_size,
+                            dw_.dspark.confidence_dim);
+                    }
                     used_dspark = true;
                     // Confidence gate truncates the drafted chain: verify
                     // only the confident prefix this step.
@@ -4859,12 +4902,9 @@ bool Qwen35Backend::do_spec_decode(int committed, ThinkingBudget & budget,
                     return !(e && e[0] == '0' && e[1] == '\0');
                 }();
                 bool topk_ok = false;
-                if (dspark_tree && qwen35_dspark_enabled() && dw_.dspark.enabled) {
-                    static std::atomic<bool> s_dstree_logged{false};
-                    if (!s_dstree_logged.exchange(true)) {
-                        std::fprintf(stderr,
-                            "[qwen35-spec] DSpark Markov head active for DDTree candidates\n");
-                    }
+                const bool lm_head_has_lora = w_.lora && w_.lora->has(w_.output);
+                if (dspark_tree && qwen35_dspark_enabled() && dw_.dspark.enabled &&
+                    !lm_head_has_lora) {
                     ggml_tensor * fused_lm_head =
                         resolve_fused_lm_head(target->lm_head_tensor(),
                                               cfg_.device, cfg_.draft_gpu);
@@ -4874,6 +4914,13 @@ bool Qwen35Backend::do_spec_decode(int committed, ThinkingBudget & budget,
                                                              local_hidden.data(), q_len, K,
                                                              cfg_.ddtree_temp, last_tok,
                                                              top_lp, top_ids);
+                    }
+                    if (topk_ok) {
+                        static std::atomic<bool> s_dstree_logged{false};
+                        if (!s_dstree_logged.exchange(true)) {
+                            std::fprintf(stderr,
+                                "[qwen35-spec] DSpark Markov head active for DDTree candidates\n");
+                        }
                     }
                 }
                 if (!topk_ok &&

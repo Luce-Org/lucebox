@@ -730,6 +730,7 @@ add_library(luce_common STATIC
     src/common/backend_precision.cpp
     src/common/daemon_loop.cpp
     src/common/gguf_inspect.cpp
+    src/common/lora.cpp
     src/common/backend_plan.cpp
     src/common/backend_factory.cpp
     src/common/feature_gate.cpp
@@ -2885,6 +2886,7 @@ if(LUCE_TESTS)
             test/unit/test_moe_hybrid_storage.cpp
             test/unit/test_meta_buffer_oom.cpp
             test/unit/test_tensor_file_reader.cpp
+            test/unit/test_lora.cpp
             test/unit/test_context_prune.cpp)
         # Swap groups are POSIX only (flock, kill, sockets).
         if(NOT WIN32)

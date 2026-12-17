@@ -150,6 +150,16 @@ bool Inkling2Backend::load_all() {
         return false;
     }
 
+    if (!cfg_.loras.empty()) {
+        const auto target_map = build_inkling2_lora_target_map(weights_);
+        const std::string arch = weights_.is_loop ? "inkling2_loop" : "inkling2";
+        if (!load_or_reload_lora_adapters(cfg_.loras, arch, target_map, backend_,
+                                          weights_.lora, lora_digests_, err)) {
+            std::fprintf(stderr, "[inkling2] %s\n", err.c_str());
+            return false;
+        }
+    }
+
     // Load bundled DSpark speculator (`mtp.safetensors`) or 2DSD drafter directory if found/requested.
     const std::string dspark_path = resolve_dspark_path();
     if (!dspark_path.empty()) {
@@ -437,6 +447,7 @@ ModelBackend::Residency Inkling2Backend::residency() const {
     }
     const size_t target_bytes =
         buf_size(weights_.buf) + buf_size(weights_.derived_buf) +
+        (weights_.lora ? weights_.lora->buffer_bytes() : 0) +
         buf_size(weights_.dspark.buf) + buf_size(weights_.twodsd.buf) +
         buf_size(cache_.buf) + buf_size(cache_.dspark_kv_buf);
     r.bytes.push_back(target_bytes);

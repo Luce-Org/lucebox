@@ -134,6 +134,7 @@ BackendPreparation BackendPlanBuilder::resolve(
     plan.model_.mmproj_device = std::move(args.mmproj_device);
     plan.model_.max_request_images = args.max_request_images;
     plan.model_.ple_path = std::move(args.ple_path);
+    plan.model_.loras = std::move(args.loras);
     plan.model_.metadata = std::move(model);
 
     plan.placement_.target = std::move(args.device);

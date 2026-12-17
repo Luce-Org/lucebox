@@ -9,6 +9,7 @@
 #include "pflash/kvflash_drafter_scorer.h"
 #include "common/sampler.h"
 #include "common/io_utils.h"
+#include "common/lora.h"
 #include "common/dflash/dflash_feature_ring.h"
 #include "common/dflash/dflash_draft_graph.h"
 #include "common/adaptive_spec_width.h"
@@ -49,6 +50,12 @@ bool Gemma4Backend::init() {
     if (!load_gemma4_gguf(cfg_.model_path, backend_, w_)) {
         std::fprintf(stderr, "[gemma4] GGUF load failed: %s\n",
                      luce_last_error());
+        return false;
+    }
+    if (!load_loras(w_)) {
+        std::fprintf(stderr, "[gemma4] lora load failed: %s\n",
+                     luce_last_error());
+        free_gemma4_weights(w_);
         return false;
     }
 
@@ -126,6 +133,12 @@ bool Gemma4Backend::unpark(ParkTarget target) {
             std::fprintf(stderr, "[gemma4] unpark: failed to reload weights\n");
             return false;
         }
+        if (!load_loras(w_)) {
+            std::fprintf(stderr, "[gemma4] unpark: lora reload failed: %s\n",
+                         luce_last_error());
+            free_gemma4_weights(w_);
+            return false;
+        }
 
         // Recreate KV cache
         if (!create_gemma4_cache(backend_, w_, cfg_.device.max_ctx, cache_,
@@ -149,6 +162,21 @@ bool Gemma4Backend::unpark(ParkTarget target) {
 
     if (want_draft_model && draft_parked_ && cfg_.draft_path) {
         if (!load_decode_draft()) return false;
+    }
+    return true;
+}
+
+bool Gemma4Backend::load_loras(Gemma4Weights & w) {
+    if (cfg_.loras.empty()) {
+        w.lora.reset();
+        return true;
+    }
+    std::string err;
+    if (!load_or_reload_lora_adapters(cfg_.loras, "gemma4",
+                                      build_gemma4_lora_target_map(w),
+                                      backend_, w.lora, lora_digests_, err)) {
+        set_last_error(err);
+        return false;
     }
     return true;
 }

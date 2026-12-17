@@ -5,7 +5,7 @@
 #include "../common/moe_hybrid_types.h"
 #include "../common/moe_hybrid_types_impl.h"
 #include "../common/kvflash_placement.h"
-#include "common/ggml_graph_precision.h"
+#include "common/lora.h"
 #include "common/sampler.h"
 #include "common/adaptive_spec_width.h"
 #include "common/spec_acceptance.h"
@@ -525,30 +525,11 @@ bool Qwen35MoeBackend::run_pipelined_decode_path(int committed, ThinkingBudget &
     // Precision policy (#310): keep the rms-norm input and out_norm in f32.
     StepGraph logits_sg;
     auto project_logits = [&]() -> bool {
-        if (!logits_sg.ctx) {
-            ggml_init_params ip{};
-            ip.mem_size = 64 * 1024 * 1024;
-            ip.no_alloc = true;
-            logits_sg.ctx = ggml_init(ip);
-            if (!logits_sg.ctx) return false;
-            logits_sg.hidden_input = ggml_new_tensor_3d(logits_sg.ctx, GGML_TYPE_F32, hidden, 1, 1);
-            ggml_set_input(logits_sg.hidden_input);
-            logits_sg.gf = ggml_new_graph_custom(logits_sg.ctx, 1024, false);
-            ggml_tensor * normed = ggml_rms_norm(
-                logits_sg.ctx,
-                rms_norm_input_f32(logits_sg.ctx, logits_sg.hidden_input),
-                target_weights().rms_eps);
-            normed = ggml_mul(
-                logits_sg.ctx, normed,
-                graph_tensor_f32(logits_sg.ctx, target_weights().out_norm));
-            logits_sg.logits = ggml_mul_mat(logits_sg.ctx, target_weights().output, normed);
-            ggml_set_output(logits_sg.logits);
-            ggml_build_forward_expand(logits_sg.gf, logits_sg.logits);
-            logits_sg.alloc = ggml_gallocr_new(ggml_backend_get_default_buffer_type(target_backend()));
-            if (!ggml_gallocr_alloc_graph(logits_sg.alloc, logits_sg.gf)) {
-                step_graph_destroy(logits_sg);
-                return false;
-            }
+        if (!logits_sg.ctx &&
+            !build_lm_head_projection_step(logits_sg, target_weights(), target_backend(),
+                                           /*n_tokens=*/1, /*apply_out_norm=*/true,
+                                           /*with_argmax=*/false)) {
+            return false;
         }
         // GPU→GPU: pipe act_cur directly into logits graph (no host bounce)
         ggml_backend_tensor_copy_async(target_backend(), target_backend(),
@@ -750,6 +731,11 @@ bool Qwen35MoeBackend::run_pipelined_decode_path(int committed, ThinkingBudget &
 
 GenerateResult Qwen35MoeBackend::generate_impl(const GenerateRequest & req,
                                           const DaemonIO & io) {
+    if (is_target_parked()) {
+        GenerateResult result;
+        result.fail(GenerateErrorCode::ModelParked, "qwen35moe target is parked");
+        return result;
+    }
     if (!target_weights().moe_hybrid) {
         auto result = Qwen35Backend::generate_impl(req, io);
         if (result.ok()) maybe_post_request_swap();
@@ -820,32 +806,11 @@ GenerateResult Qwen35MoeBackend::generate_impl(const GenerateRequest & req,
 
     // Helper: compute logits from act_cur (persistent graph, built once)
     auto compute_logits = [&](ggml_tensor* gpu_src = nullptr) -> bool {
-        if (!logits_sg.ctx) {
-            // First call: build the logits graph
-            ggml_init_params ip{};
-            ip.mem_size   = 64 * 1024 * 1024;
-            ip.mem_buffer = nullptr;
-            ip.no_alloc   = true;
-            logits_sg.ctx = ggml_init(ip);
-            if (!logits_sg.ctx) return false;
-            logits_sg.hidden_input = ggml_new_tensor_3d(logits_sg.ctx, GGML_TYPE_F32, hidden, 1, 1);
-            ggml_set_input(logits_sg.hidden_input);
-            logits_sg.gf = ggml_new_graph_custom(logits_sg.ctx, 1024, false);
-            ggml_tensor * normed = ggml_rms_norm(
-                logits_sg.ctx,
-                rms_norm_input_f32(logits_sg.ctx, logits_sg.hidden_input),
-                target_weights().rms_eps);
-            normed = ggml_mul(
-                logits_sg.ctx, normed,
-                graph_tensor_f32(logits_sg.ctx, target_weights().out_norm));
-            logits_sg.logits = ggml_mul_mat(logits_sg.ctx, target_weights().output, normed);
-            ggml_set_output(logits_sg.logits);
-            ggml_build_forward_expand(logits_sg.gf, logits_sg.logits);
-            logits_sg.alloc = ggml_gallocr_new(ggml_backend_get_default_buffer_type(target_backend()));
-            if (!ggml_gallocr_alloc_graph(logits_sg.alloc, logits_sg.gf)) {
-                step_graph_destroy(logits_sg);
-                return false;
-            }
+        if (!logits_sg.ctx &&
+            !build_lm_head_projection_step(logits_sg, target_weights(), target_backend(),
+                                           /*n_tokens=*/1, /*apply_out_norm=*/true,
+                                           /*with_argmax=*/false)) {
+            return false;
         }
         if (gpu_src) {
             // GPU→GPU: pipe act_cur directly without host bounce
@@ -1477,6 +1442,11 @@ GenerateResult Qwen35MoeBackend::generate_impl(const GenerateRequest & req,
 GenerateResult Qwen35MoeBackend::restore_and_generate_impl(int slot,
                                                       const GenerateRequest & req,
                                                       const DaemonIO & io) {
+    if (is_target_parked()) {
+        GenerateResult result;
+        result.fail(GenerateErrorCode::ModelParked, "qwen35moe target is parked");
+        return result;
+    }
     if (!target_weights().moe_hybrid) {
         auto result = Qwen35Backend::restore_and_generate_impl(slot, req, io);
         if (result.ok()) maybe_post_request_swap();
@@ -1652,28 +1622,9 @@ bool Qwen35MoeBackend::hybrid_forward_one_token(int32_t tok, int kv_pos,
     // Project to logits and get argmax
     const int vocab = target_weights().n_vocab;
     StepGraph proj_sg;
-    ggml_init_params ip{};
-    ip.mem_size = 64 * 1024 * 1024;
-    ip.mem_buffer = nullptr;
-    ip.no_alloc = true;
-    proj_sg.ctx = ggml_init(ip);
-    if (!proj_sg.ctx) return false;
-    proj_sg.hidden_input = ggml_new_tensor_3d(proj_sg.ctx, GGML_TYPE_F32, hidden, 1, 1);
-    ggml_set_input(proj_sg.hidden_input);
-    proj_sg.gf = ggml_new_graph_custom(proj_sg.ctx, 1024, false);
-    ggml_tensor * normed = ggml_rms_norm(
-        proj_sg.ctx,
-        rms_norm_input_f32(proj_sg.ctx, proj_sg.hidden_input),
-        target_weights().rms_eps);
-    normed = ggml_mul(
-        proj_sg.ctx, normed,
-        graph_tensor_f32(proj_sg.ctx, target_weights().out_norm));
-    proj_sg.logits = ggml_mul_mat(proj_sg.ctx, target_weights().output, normed);
-    ggml_set_output(proj_sg.logits);
-    ggml_build_forward_expand(proj_sg.gf, proj_sg.logits);
-    proj_sg.alloc = ggml_gallocr_new(ggml_backend_get_default_buffer_type(target_backend()));
-    if (!ggml_gallocr_alloc_graph(proj_sg.alloc, proj_sg.gf)) {
-        step_graph_destroy(proj_sg);
+    if (!build_lm_head_projection_step(proj_sg, target_weights(), target_backend(),
+                                       /*n_tokens=*/1, /*apply_out_norm=*/true,
+                                       /*with_argmax=*/false)) {
         return false;
     }
     ggml_backend_tensor_set(proj_sg.hidden_input, act_cur.data(), 0, sizeof(float) * (size_t)hidden);
@@ -1970,7 +1921,8 @@ bool Qwen35MoeBackend::hybrid_forward_batch(
     // replay forwards (vocab ~152k x n_tokens x 4B, twice per spec step).
     argmax_out.resize(n_tokens);
     StepGraph proj_sg;
-    if (!build_lm_head_projection_step(proj_sg, target_weights(), target_backend(), n_tokens)) {
+    if (!build_lm_head_projection_step(proj_sg, target_weights(), target_backend(), n_tokens,
+                                       /*apply_out_norm=*/true)) {
         return false;
     }
     ggml_backend_tensor_set(proj_sg.hidden_input, embed_all.data(), 0,
@@ -2365,13 +2317,15 @@ bool Qwen35MoeBackend::load_dynamic_placement(const char * hotness_path,
     const uint64_t warm_cache_bytes = 200ULL * 1024 * 1024;  // 200 MB warm/staging
     uint64_t safety_bytes = 512ULL * 1024 * 1024;      // 512 MB safety margin
 
-    // When draft model is configured, reserve VRAM for it by reducing expert budget.
-    // Draft model (~0.9 GiB) + its KV cache + scratch needs space.
+    // When draft model or LoRA adapters are configured, reserve VRAM for them
+    // by reducing the expert budget before choosing hot/cold split.
     uint64_t draft_reserve_bytes = 0;
     if (cfg_.draft_path) {
         draft_reserve_bytes = 1200ULL * 1024 * 1024;  // ~1.2 GiB for draft model + buffers
         safety_bytes = 256ULL * 1024 * 1024;  // can reduce safety when draft accounts for it
     }
+    const uint64_t lora_bytes = estimate_lora_adapters_bytes(cfg_.loras, backend);
+    draft_reserve_bytes += lora_bytes;
 
     // Core model bytes = what's already used on GPU (non-expert tensors).
     const uint64_t core_bytes =
@@ -2420,7 +2374,8 @@ bool Qwen35MoeBackend::load_dynamic_placement(const char * hotness_path,
         uint64_t target = 0;
         if (const char * t = std::getenv("LUCE_SPARK_VRAM_MB")) target = (uint64_t)std::atoll(t) << 20;
         auto sb = luce::common::spark_budget_split(expert_budget, total_expert_bytes, w.n_expert,
-                                                     core_bytes + kv_total + safety_bytes, target);
+                                                     core_bytes + kv_total + safety_bytes + lora_bytes,
+                                                     target);
         expert_budget = sb.hot_bytes;
         cache_slots_ = sb.cache_slots;
         std::printf("[spark] vram=%s, hot=%.2f GiB, cache=%d slots/layer\n",

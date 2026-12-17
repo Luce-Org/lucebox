@@ -271,7 +271,11 @@ inline MultiGpuTechnique auto_multi_gpu_technique(
          (args.verify_width && caps->verify_width == kMono) ||
          (args.draft_block_size && caps->draft_block_size == kMono) ||
          (args.fa_window && caps->fa_window == kMono) ||
-         (args.draft_swa_window && caps->draft_swa == kMono))) {
+         (args.draft_swa_window && caps->draft_swa == kMono) ||
+         (!args.loras.empty() && caps->lora == kMono))) {
+        return MultiGpuTechnique::None;
+    }
+    if (technique == MultiGpuTechnique::ExpertParallel && !args.loras.empty()) {
         return MultiGpuTechnique::None;
     }
     return technique;

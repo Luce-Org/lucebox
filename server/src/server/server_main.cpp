@@ -27,6 +27,7 @@
 #include "common/gguf_inspect.h"
 #include "gguf.h"
 #include "common/layer_split_utils.h"
+#include "common/lora.h"
 #include "common/model_capabilities.h"
 #include "common/paged_attention_config.h"
 #include "common/spark_corpus.h"
@@ -146,6 +147,11 @@ static void print_usage(const char * prog) {
         "                       Gemma and Laguna; DSpark for DeepSeek4; MTP for Qwen4Exp).\n"
         "                       Qwen4Exp auto-discovers <model repo>/MTP/mtp-*.gguf.\n"
         "  --no-draft           Disable draft model and speculative decoding (target only)\n"
+        "  --lora <path>        GGUF LoRA adapter to apply at inference time (repeatable;\n"
+        "                       qwen35/gemma4/deepseek4 single-device or layer-split, plus\n"
+        "                       single-device qwen35moe, qwen3, qwen4exp, deepseek41, inkling2)\n"
+        "  --lora-scale <float> LoRA adapter scale multiplier (default: 1.0; applies to\n"
+        "                       the preceding --lora, or as default when given before --lora)\n"
         "  --ple <path>         Standalone per-layer n-gram (engram) table GGUF (qwen4exp)\n"
         "  --mmproj <path>      Vision projector GGUF: enables image input (Qwen3.5/3.8/4, DS4V)\n"
         "  --mmproj-device hip:N  Run the DS4V image encoder on another GPU (one-GPU layout)\n"
@@ -574,6 +580,8 @@ static int parse_model_options(int argc, char ** argv, ModelOptions & model,
     auto & chat_codec_set = model.chat_codec_set;
     bool target_device_seen = false;
     bool target_devices_seen = false;
+    std::vector<bool> lora_scale_explicit;
+    std::optional<float> lora_default_scale;
     bargs.model_path = argv[1];
     // The disk session cache is on by default (--kv-cache-dir off disables).
     sconfig.disk_cache_dir = default_kv_cache_dir();
@@ -604,6 +612,50 @@ static int parse_model_options(int argc, char ** argv, ModelOptions & model,
         } else if (std::strcmp(argv[i], "--no-draft") == 0) {
             bargs.draft_path = std::nullopt;
             bargs.fast_rollback = false;
+        } else if (std::strcmp(argv[i], "--lora") == 0 ||
+                   std::strncmp(argv[i], "--lora=", 7) == 0) {
+            const char * value = argv[i][6] == '='
+                ? argv[i] + 7
+                : (i + 1 < argc ? argv[++i] : nullptr);
+            if (!value || value[0] == '\0') {
+                std::fprintf(stderr, "[server] --lora needs a LoRA adapter GGUF path\n");
+                return 2;
+            }
+            bargs.loras.push_back(LoraAdapterSpec{value, lora_default_scale.value_or(1.0f)});
+            lora_scale_explicit.push_back(false);
+        } else if (std::strcmp(argv[i], "--lora-scale") == 0 ||
+                   std::strncmp(argv[i], "--lora-scale=", 13) == 0) {
+            const char * value = argv[i][12] == '='
+                ? argv[i] + 13
+                : (i + 1 < argc ? argv[++i] : nullptr);
+            if (!value || value[0] == '\0') {
+                std::fprintf(stderr, "[server] --lora-scale needs a finite float value\n");
+                return 2;
+            }
+            char * end = nullptr;
+            errno = 0;
+            const float scale = std::strtof(value, &end);
+            if (errno == ERANGE || end == value || *end != '\0' || !std::isfinite(scale)) {
+                std::fprintf(stderr,
+                    "[server] --lora-scale expects a finite float, got '%s'\n", value);
+                return 2;
+            }
+            if (bargs.loras.empty()) {
+                if (lora_default_scale.has_value()) {
+                    std::fprintf(stderr,
+                        "[server] --lora-scale given more than once before --lora\n");
+                    return 2;
+                }
+                lora_default_scale = scale;
+            } else {
+                if (lora_scale_explicit.back()) {
+                    std::fprintf(stderr,
+                        "[server] --lora-scale given more than once for the same --lora adapter\n");
+                    return 2;
+                }
+                bargs.loras.back().scale = scale;
+                lora_scale_explicit.back() = true;
+            }
         } else if (std::strcmp(argv[i], "--ple") == 0) {
             if (i + 1 >= argc || argv[i + 1][0] == '\0') {
                 std::fprintf(stderr, "[server] --ple needs a per-layer embedding GGUF path\n");
@@ -1344,6 +1396,16 @@ static int parse_model_options(int argc, char ** argv, ModelOptions & model,
             "give each model block an explicit backend:gpu\n");
         return 2;
     }
+    if (lora_default_scale.has_value() && bargs.loras.empty()) {
+        std::fprintf(stderr, "[server] --lora-scale requires --lora\n");
+        return 2;
+    }
+    if (!bargs.loras.empty() && !sconfig.pflash_upstream_base.empty()) {
+        std::fprintf(stderr,
+            "[server] --lora is incompatible with --prefill-upstream-base "
+            "(upstream forwarding does not apply local LoRA adapters)\n");
+        return 2;
+    }
     if (bargs.specla_top_k_explicit && !bargs.specla_mode) {
         std::fprintf(stderr, "[server] --specla-top-k requires --specla\n");
         return 2;
@@ -1587,14 +1649,19 @@ static std::set<std::string> & installed_env_defaults();
 // --target-device auto: bind the model block to the placement the policy picks.
 static bool resolve_auto_target_device(ModelOptions & model) {
     const std::vector<GpuDeviceInfo> devices = enumerate_gpu_devices(/*query_free=*/true);
-    const GgufModelMemory mem = gguf_model_memory(
+    GgufModelMemory mem = gguf_model_memory(
         model.bargs.model_path, /*allow_missing_extra_shards=*/model.bargs.ple_path.has_value());
-    const uint64_t model_bytes = mem.total_bytes;
-    if (model_bytes == 0) {
+    if (mem.total_bytes == 0) {
         std::fprintf(stderr, "[server] --target-device auto: cannot read model %s\n",
                      model.bargs.model_path.c_str());
         return false;
     }
+    const uint64_t lora_bytes = estimate_lora_adapters_bytes(model.bargs.loras);
+    mem.total_bytes = sat_add_u64(mem.total_bytes, lora_bytes);
+    if (mem.has_expert_split) {
+        mem.dense_bytes = sat_add_u64(mem.dense_bytes, lora_bytes);
+    }
+    const uint64_t model_bytes = mem.total_bytes;
     // One sequence at --max-ctx must fit (or all slots for full-cache models);
     // paged serving and `--max-ctx auto` size themselves from remaining memory.
     const uint64_t kv_bytes = model_kv_cache_bytes(model);
@@ -2709,6 +2776,11 @@ static int load_model(ModelOptions & model, LoadedModel & loaded, bool multi_mod
         backend_speculation.draft_path
             ? backend_speculation.draft_path->c_str()
             : "(none)");
+    for (size_t li = 0; li < backend_model.loras.size(); ++li) {
+        std::fprintf(stderr, "[server] │  lora[%zu]         = %s (scale=%.4g)\n",
+                     li, backend_model.loras[li].path.c_str(),
+                     backend_model.loras[li].scale);
+    }
     std::fprintf(stderr, "[server] │  model_name      = %s\n", sconfig.model_name.c_str());
     std::fprintf(stderr, "[server] │  max_ctx         = %d\n", sconfig.max_ctx);
     // max_tokens default for requests that omit the field. The request
@@ -2907,6 +2979,8 @@ static int load_model(ModelOptions & model, LoadedModel & loaded, bool multi_mod
     sconfig.arch         = arch;
     sconfig.model_path   = backend_model.path;
     sconfig.draft_path   = backend_speculation.draft_path.value_or("");
+    sconfig.loras        = backend_model.loras;
+    sconfig.lora_digests = backend->lora_content_digests();
     const std::string resolved_ple = backend->effective_ple_path();
     sconfig.ple_path     = (!resolved_ple.empty() && resolved_ple != sconfig.model_path)
         ? resolved_ple : backend_model.ple_path.value_or("");

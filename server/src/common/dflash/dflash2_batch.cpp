@@ -1,5 +1,6 @@
 #include "dflash2_head.h"
 
+#include "common/lora.h"
 #include "cuda_graph_overrides.h"
 #include "dflash2_selector_validation.h"
 #include "ddtree.h"
@@ -25,6 +26,7 @@ struct ProjectionGraph {
     const DraftWeights * dw = nullptr;
     ggml_backend_t backend = nullptr;
     ggml_tensor * lm_head = nullptr;
+    const LoraWeights * lora = nullptr;
     int n_positions = 0;
     std::vector<uint8_t> arena;
     ggml_context * ctx = nullptr;
@@ -224,12 +226,13 @@ Graph * find_cached_graph(std::vector<std::unique_ptr<Graph>> & cached,
 
 ProjectionGraph * ensure_projection_graph(
         SelectorCache & cache, const DraftWeights & dw,
-        ggml_backend_t backend, ggml_tensor * lm_head, int n_positions) {
+        ggml_backend_t backend, ggml_tensor * lm_head, int n_positions,
+        const LoraWeights * lora = nullptr) {
     if (ProjectionGraph * hit = find_cached_graph(
             cache.projections, cache.shared_proj_alloc, cache.active_proj,
             [&](const ProjectionGraph & g) {
                 return g.dw == &dw && g.backend == backend && g.lm_head == lm_head &&
-                       g.n_positions == n_positions;
+                       g.lora == lora && g.n_positions == n_positions;
             })) {
         return hit;
     }
@@ -242,9 +245,11 @@ ProjectionGraph * ensure_projection_graph(
 
     auto graph = std::make_unique<ProjectionGraph>();
     graph->backend = backend;
+    const int graph_cap = 256 + lora_extra_graph_nodes_for(lora, lm_head);
     const size_t arena_size =
         ggml_tensor_overhead() * 48 +
-        ggml_graph_overhead_custom(256, false) + 4096;
+        lora_extra_meta_bytes_for(lora, lm_head) +
+        ggml_graph_overhead_custom((size_t)graph_cap, false) + 4096;
     graph->arena.assign(arena_size, 0);
     ggml_init_params params{};
     params.mem_size = graph->arena.size();
@@ -252,13 +257,13 @@ ProjectionGraph * ensure_projection_graph(
     params.no_alloc = true;
     graph->ctx = ggml_init(params);
     if (!graph->ctx) return nullptr;
-    graph->gf = ggml_new_graph_custom(graph->ctx, 256, false);
+    graph->gf = ggml_new_graph_custom(graph->ctx, (size_t)graph_cap, false);
     graph->inp_hidden = ggml_new_tensor_2d(
         graph->ctx, GGML_TYPE_F32, dw.n_embd, n_positions);
     ggml_set_input(graph->inp_hidden);
     // Fuse lm_head and selector.hproj into one launch so inp_hidden is copied
     // only once per draft round.
-    graph->logits = ggml_mul_mat(graph->ctx, lm_head, graph->inp_hidden);
+    graph->logits = lora_mul_mat(graph->ctx, lora, lm_head, graph->inp_hidden);
     graph->hproj  = ggml_mul_mat(graph->ctx, selector.hproj, graph->inp_hidden);
     ggml_set_output(graph->logits);
     ggml_set_output(graph->hproj);
@@ -277,6 +282,7 @@ ProjectionGraph * ensure_projection_graph(
     graph->dw = &dw;
     graph->backend = backend;
     graph->lm_head = lm_head;
+    graph->lora = lora;
     graph->n_positions = n_positions;
     cache.projections.push_back(std::move(graph));
     return cache.projections.back().get();
@@ -655,7 +661,8 @@ bool dflash2_select_chains_batched_device(
         const std::vector<ggml_tensor *> & hidden_by_lane,
         int q_len,
         const std::vector<int32_t> & last_tokens,
-        std::vector<std::vector<int32_t>> & draft_tokens) {
+        std::vector<std::vector<int32_t>> & draft_tokens,
+        const LoraWeights * lora) {
     const int n_lanes = static_cast<int>(hidden_by_lane.size());
     if (!validate_common_inputs(dw, backend, lm_head, n_lanes, q_len, last_tokens)) {
         draft_tokens.clear();
@@ -677,7 +684,7 @@ bool dflash2_select_chains_batched_device(
     // mid-call while finish_batched_selection holds a reference to it.
     cache.sync_generation(dflash2_selector_graph_generation());
     ProjectionGraph * projection = ensure_projection_graph(
-        cache, dw, backend, lm_head, n_positions);
+        cache, dw, backend, lm_head, n_positions, lora);
     if (!projection) {
         draft_tokens.clear();
         return false;
@@ -731,14 +738,15 @@ bool dflash2_select_chain_device(
         ggml_tensor * draft_hidden,
         int q_len,
         int32_t last_tok,
-        std::vector<int32_t> & draft_tok) {
+        std::vector<int32_t> & draft_tok,
+        const LoraWeights * lora) {
     if (!draft_hidden) return false;
     SelectorCache & cache = selector_cache_owner.impl();
     cache.single_hidden[0] = draft_hidden;
     cache.single_roots[0] = last_tok;
     if (!dflash2_select_chains_batched_device(
             selector_cache_owner, dw, backend, lm_head,
-            cache.single_hidden, q_len, cache.single_roots, cache.single_out) ||
+            cache.single_hidden, q_len, cache.single_roots, cache.single_out, lora) ||
         cache.single_out.size() != 1) {
         return false;
     }

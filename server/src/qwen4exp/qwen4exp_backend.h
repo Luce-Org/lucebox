@@ -53,6 +53,7 @@ struct Qwen4ExpBackendConfig {
     int             pflash_gpu = -1;
     size_t          pflash_bytes = 0;
     size_t          pflash_bytes_per_token = 0;
+    std::vector<LoraAdapterSpec> loras;
 };
 
 class Qwen4ExpBackend final : public ModelBackend {
@@ -72,6 +73,9 @@ public:
                                       uint64_t context_capacity, uint64_t output_reserve,
                                       ImagePromptHandle & payload, std::string & error) const override;
     void print_ready_banner() const override;
+    std::vector<std::array<uint8_t, 20>> lora_content_digests() const override {
+        return lora_digests_;
+    }
     int prefill_chunk_size() const override { return chunk_; }
     std::string effective_ple_path() const override { return weights_.ple_source_path; }
     int context_limit() const override { return cache_.max_ctx; }
@@ -207,6 +211,7 @@ private:
     Qwen4ExpBackendConfig cfg_;
     ggml_backend_t        backend_ = nullptr;
     Qwen4ExpWeights       weights_;
+    std::vector<std::array<uint8_t, 20>> lora_digests_;
     Qwen4ExpCache         cache_;
     Qwen4ExpSlotStates    slot_states_;   // --max-concurrency > 1: every slot's recurrent state
     int                   chunk_                 = 0;

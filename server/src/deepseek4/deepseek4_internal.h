@@ -35,6 +35,7 @@
 #include "internal.h"
 #include "cluster/cluster_config.h"
 #include "common/layer_split_utils.h"
+#include "common/lora.h"
 #include "common/paged_attention_config.h"
 #include "common/prefill_attention_mode.h"
 #include "deepseek4_image_spans.h"
@@ -395,6 +396,8 @@ struct DeepSeek4Weights {
     std::vector<float>   selection_bias_host;
     bool fused_decode        = false;
     bool fused_verify_f16_kv = false;
+
+    std::shared_ptr<LoraWeights> lora;
 };
 
 // True when the image router biases were loaded, i.e. the backend was started
@@ -634,6 +637,7 @@ struct DeepSeek4BackendConfig {
     std::string  protected_experts_path;  // {"layer": [expert ids]} (JSON)
     // Expert-parallel cluster rank (--cluster-*); size 0 = a single box.
     cluster::ClusterConfig cluster;
+    std::vector<LoraAdapterSpec> loras;
 };
 
 // ─── Function declarations ──────────────────────────────────────────────
@@ -729,6 +733,15 @@ bool load_deepseek4_gguf_partial(const std::string & path,
                                   DeepSeek4Weights & out);
 
 void free_deepseek4_weights(DeepSeek4Weights & w);
+
+// Map GGUF tensor names to live DeepSeek4/4.1 base tensors eligible for LoRA.
+// For layer-split shards, restrict to [layer_begin, layer_end) and pass
+// include_output=true only on the shard that owns the LM head.
+std::unordered_map<std::string, const ggml_tensor *> build_deepseek4_lora_target_map(
+    const DeepSeek4Weights & w,
+    int layer_begin = 0,
+    int layer_end = -1,
+    bool include_output = true);
 
 // Release graph allocators and host mirrors that retain model tensor pointers.
 // This must run before the owning ggml context is destroyed.

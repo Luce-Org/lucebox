@@ -263,7 +263,8 @@ bool inkling2_2dsd_draft_batch(
     auto & g = tc.draft_graphs[key];
 
     if (!g.built) {
-        const size_t max_nodes = 4096;
+        const size_t max_nodes =
+            4096 + (size_t) lora_extra_graph_nodes_for(w.lora.get(), w.output) * 2;
         struct ggml_init_params gp = { max_nodes * ggml_tensor_overhead() + ggml_graph_overhead_custom(max_nodes, false) + (8 << 20), nullptr, true };
         g.ctx = ggml_init(gp);
         g.gf  = ggml_new_graph_custom(g.ctx, max_nodes, false);
@@ -358,6 +359,21 @@ bool inkling2_2dsd_draft_batch(
             ? td.lm_head_q4
             : ggml_view_2d(c, w.output, td.n_embd, td.vocab_size, w.output->nb[1], 0);
         ggml_tensor * base_logits = ggml_mul_mat(c, draft_lm, h_slot_major); // F32 [V, L_b * 7]
+        if (w.lora && w.output) {
+            auto it = w.lora->by_tensor.find(w.output);
+            if (it != w.lora->by_tensor.end()) {
+                for (const LoraWeightEntry & e : it->second) {
+                    if (e.scale == 0.0f) continue;
+                    ggml_tensor * cur = ggml_mul_mat(c, e.a, h_slot_major);
+                    ggml_tensor * b_unpad = (e.b->ne[1] == td.vocab_size)
+                        ? e.b
+                        : ggml_view_2d(c, e.b, e.b->ne[0], td.vocab_size, e.b->nb[1], 0);
+                    cur = ggml_mul_mat(c, b_unpad, cur);
+                    if (e.scale != 1.0f) cur = ggml_scale(c, cur, e.scale);
+                    base_logits = ggml_add(c, base_logits, cur);
+                }
+            }
+        }
 
         // Unrolled 7-step batched vanilla DSpark Markov argmax chain across all L_b leaves:
         // 1-pass top-1024 candidate extraction (subop 18) + 1-launch top-1024 Markov scoring (subop 40).

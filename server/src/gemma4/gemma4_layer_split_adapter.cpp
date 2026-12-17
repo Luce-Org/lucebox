@@ -7,6 +7,7 @@
 #include "common/gguf_inspect.h"
 #include "common/layer_split_utils.h"
 #include "common/layer_split_runtime.h"
+#include "common/lora.h"
 #include "common/target_shard_ipc_daemon.h"
 #include "luce.h"
 #include "placement/placement_backend.h"
@@ -149,6 +150,27 @@ bool Gemma4LayerSplitAdapter::init() {
             return false;
         }
     }
+    if (!cfg_.loras.empty()) {
+        std::vector<LoraShardTarget> lora_shards;
+        lora_shards.reserve(shards_.size());
+        for (size_t i = 0; i < shards_.size(); ++i) {
+            auto & shard = shards_[i];
+            const bool is_last = (i + 1 == shards_.size());
+            lora_shards.push_back(LoraShardTarget{
+                build_gemma4_lora_target_map(shard.weights, shard.layer_begin,
+                                             shard.layer_end, is_last),
+                shard.backend,
+                &shard.weights.lora,
+            });
+        }
+        std::string lora_err;
+        if (!load_lora_adapters_sharded(cfg_.loras, "gemma4", lora_shards,
+                                        lora_digests_, lora_err)) {
+            std::fprintf(stderr, "[gemma4-target-split] LoRA load failed: %s\n",
+                         lora_err.c_str());
+            return false;
+        }
+    }
 
     kvflash_read_config();
     if (kvflash_active() && cfg_.fa_window > 0) {
@@ -184,6 +206,11 @@ bool Gemma4LayerSplitAdapter::init() {
 }
 
 bool Gemma4LayerSplitAdapter::init_mixed_target_split() {
+    if (!cfg_.loras.empty()) {
+        std::fprintf(stderr,
+            "[gemma4-target-split] --lora is not supported with remote target shard IPC\n");
+        return false;
+    }
     if (!cfg_.remote_target_shard.enabled() ||
         cfg_.device.layer_split_gpus.size() < 2) {
         std::fprintf(stderr,
@@ -1249,6 +1276,7 @@ void Gemma4LayerSplitAdapter::shutdown() {
     free_layer_split_snapshot_backends(shard_metas, snapshot_backends_);
     remote_target_shard_.close();
     free_gemma4_layer_split_shards(shards_);
+    lora_digests_.clear();
 }
 
 void free_gemma4_layer_split_shards(
