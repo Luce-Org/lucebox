@@ -11,6 +11,7 @@
 
 #include "ggml.h"
 
+#include "image_prompt.h"
 #include "placement/draft_residency.h"
 #include "placement/placement_config.h"
 #include "placement/remote_draft_config.h"
@@ -63,6 +64,8 @@ struct BackendArgs {
     // Optional: GPU for the vision encoder when it should not share the
     // target's (deepseek4, one-GPU layout only).
     std::optional<DevicePlacement> mmproj_device;
+    // Maximum images accepted in one request (0 = unlimited).
+    size_t max_request_images = MAX_REQUEST_IMAGES;
 
     // Device placement
     DevicePlacement device;

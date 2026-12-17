@@ -149,6 +149,9 @@ static void print_usage(const char * prog) {
         "  --ple <path>         Standalone per-layer n-gram (engram) table GGUF (qwen4exp)\n"
         "  --mmproj <path>      Vision projector GGUF: enables image input (Qwen3.5/3.8/4, DS4V)\n"
         "  --mmproj-device hip:N  Run the DS4V image encoder on another GPU (one-GPU layout)\n"
+        "  --max-request-images <N> Max images per request (default: 16; 0 = unlimited;\n"
+        "                       larger image-heavy requests use more encoder scratch, image\n"
+        "                       tokens, and prefill time for concurrent text streams)\n"
         "  --text-encoder <path> Qwen3.5-9B GGUF for a moss-image (text-to-image) model,\n"
         "                       served with the images API; --host, --port and\n"
         "                       --model-name apply to it\n"
@@ -617,6 +620,20 @@ static int parse_model_options(int argc, char ** argv, ModelOptions & model,
                 return 2;
             }
             bargs.mmproj_device = vision_device;
+        } else if (std::strcmp(argv[i], "--max-request-images") == 0 ||
+                   std::strncmp(argv[i], "--max-request-images=", 21) == 0) {
+            const char * value = argv[i][20] == '='
+                ? argv[i] + 21
+                : (i + 1 < argc ? argv[++i] : nullptr);
+            size_t limit = 0;
+            if (!value || !parse_max_request_images(value, limit)) {
+                std::fprintf(stderr,
+                    "[server] --max-request-images expects a nonnegative integer (0 = unlimited), got '%s'\n",
+                    value ? value : "");
+                return 2;
+            }
+            sconfig.max_request_images = limit;
+            bargs.max_request_images = limit;
         } else if (std::strcmp(argv[i], "--port") == 0 && i + 1 < argc) {
             sconfig.port = std::atoi(argv[++i]);
         } else if (std::strcmp(argv[i], "--swap-group") == 0 && i + 1 < argc) {
@@ -2649,6 +2666,14 @@ static int load_model(ModelOptions & model, LoadedModel & loaded, bool multi_mod
                  sconfig.admission_coalesce_ms);
     std::fprintf(stderr, "[server] │  prefix_wait_min = %d tokens\n",
                  sconfig.shared_prefix_wait_min_tokens);
+    if (backend->supports_images()) {
+        if (sconfig.max_request_images == 0) {
+            std::fprintf(stderr, "[server] │  max_req_images  = unlimited\n");
+        } else {
+            std::fprintf(stderr, "[server] │  max_req_images  = %zu\n",
+                         sconfig.max_request_images);
+        }
+    }
     if (arch_is_deepseek4_family(arch)) {
         std::fprintf(stderr, "[server] │  ds4_fused      = %s\n",
                      backend_execution.fused_decode ? "ON" : "off");

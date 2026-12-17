@@ -3414,6 +3414,32 @@ static void test_image_batch_admission_before_execution(ggml_backend_t backend) 
     }
     TEST_ASSERT(deepseek4_validate_image_batch(weights, cache, nullptr, tokens.data(),
         int(tokens.size()), 0, spans, has_images, error) && has_images);
+    // Configurable and unlimited (0) max_request_images on DeepSeek4Cache.
+    {
+        const size_t many_count = MAX_REQUEST_IMAGES + 2;
+        std::vector<luce::vision::TokenSpan> many_spans;
+        std::vector<int32_t> many_tokens;
+        many_spans.reserve(many_count);
+        for (size_t i = 0; i < many_count; ++i) {
+            const uint64_t b = many_tokens.size();
+            many_spans.push_back({b, b + 1, b + 4, b + 5});
+            many_tokens.insert(many_tokens.end(), {129280, 129281, 129282, 129283, 129284});
+        }
+        const int saved_ctx = cache.max_ctx;
+        const size_t saved_cap = cache.max_request_images;
+        cache.max_ctx = int(many_tokens.size()) + 8;
+        const luce::vision::ImageSpanView many_view{many_spans.data(), many_spans.size()};
+        TEST_ASSERT(!deepseek4_validate_image_batch(weights, cache, nullptr, many_tokens.data(),
+            int(many_tokens.size()), 0, many_view, has_images, error));
+        cache.max_request_images = many_count;
+        TEST_ASSERT(deepseek4_validate_image_batch(weights, cache, nullptr, many_tokens.data(),
+            int(many_tokens.size()), 0, many_view, has_images, error) && has_images);
+        cache.max_request_images = 0;
+        TEST_ASSERT(deepseek4_validate_image_batch(weights, cache, nullptr, many_tokens.data(),
+            int(many_tokens.size()), 0, many_view, has_images, error) && has_images);
+        cache.max_ctx = saved_ctx;
+        cache.max_request_images = saved_cap;
+    }
     cache.prefill_mode = PrefillAttentionMode::Exact;
     TEST_ASSERT(!deepseek4_validate_image_batch(weights, cache, nullptr, tokens.data(),
         int(tokens.size()), 0, spans, has_images, error));

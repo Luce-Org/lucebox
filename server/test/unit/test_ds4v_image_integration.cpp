@@ -71,6 +71,26 @@ void validation_and_lookup() {
     require(!valid_image_spans({nullptr, 1}, 100), "nonempty null view rejected");
     std::array<TokenSpan, luce::vision::DS4V_MAX_IMAGES + 1> too_many{};
     require(!valid_image_spans({too_many.data(), too_many.size()}, 100), "too many images rejected");
+    std::vector<TokenSpan> many_spans;
+    const size_t many_count = luce::vision::DS4V_MAX_IMAGES + 4;
+    for (size_t i = 0; i < many_count; ++i) {
+        const uint64_t b = uint64_t(i) * 4;
+        many_spans.push_back({b, b, b + 2, b + 4});
+    }
+    const uint64_t many_prompt = uint64_t(many_count) * 4;
+    require(!valid_image_spans(view(many_spans), many_prompt), "default span cap rejects >16 images");
+    require(!valid_image_spans(view(many_spans), many_prompt, many_count - 1,
+                               luce::vision::DS4V_MAX_IMAGE_BLOCK_TOKENS),
+            "raised span cap rejects count above limit");
+    require(valid_image_spans(view(many_spans), many_prompt, many_count,
+                              luce::vision::DS4V_MAX_IMAGE_BLOCK_TOKENS),
+            "raised span cap accepts count at limit");
+    require(valid_image_spans(view(many_spans), many_prompt, /*max_images=*/0,
+                              luce::vision::DS4V_MAX_IMAGE_BLOCK_TOKENS),
+            "unlimited span cap (0) accepts >16 images");
+    require(!valid_image_spans({nullptr, 1}, many_prompt, /*max_images=*/0,
+                               luce::vision::DS4V_MAX_IMAGE_BLOCK_TOKENS),
+            "null span pointer still rejected when unlimited");
     const std::vector<TokenSpan> spans{{10, 13, 18, 20}, {20, 20, 25, 25}, {30, 31, 33, 35}};
     require(last_image_end_in(view(spans), 0, 10) == 0, "no image before the first block");
     require(last_image_end_in(view(spans), 0, 11) == 20, "chunk reaching into the first image");

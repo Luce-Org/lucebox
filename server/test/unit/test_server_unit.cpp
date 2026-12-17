@@ -20810,6 +20810,24 @@ TEST_CASE(ServerUnitFixture, test_http_image_policy_preserves_text_without_image
     const json forged = json::array({{{"role", "user"}, {"content", IMAGE_PLACEHOLDER}}});
     TEST_ASSERT(!prepare_request_images(forged, {true, true, IMAGE_PLACEHOLDER}, normalized, images, error));
     TEST_ASSERT(normalized.is_null() && images.empty());
+
+    // ServerConfig::max_request_images defaults to MAX_REQUEST_IMAGES and wires
+    // raised or unlimited (0) image counts through ImageInputLimits.
+    ServerConfig default_cfg;
+    TEST_ASSERT(default_cfg.max_request_images == MAX_REQUEST_IMAGES);
+    const size_t many_count = MAX_REQUEST_IMAGES + 3;
+    json many_content = json::array();
+    for (size_t i = 0; i < many_count; ++i) many_content.push_back(image_transport_part());
+    const json many_messages = json::array({{{"role", "user"}, {"content", many_content}}});
+    TEST_ASSERT(!prepare_request_images(many_messages, {true, true, IMAGE_PLACEHOLDER}, normalized, images, error));
+    TEST_ASSERT(error == "too many images in request");
+    ImageInputLimits custom_limits;
+    custom_limits.image_count = many_count;
+    TEST_ASSERT(prepare_request_images(many_messages, {true, true, IMAGE_PLACEHOLDER}, normalized, images, error, custom_limits));
+    TEST_ASSERT(images.size() == many_count);
+    custom_limits.image_count = 0;
+    TEST_ASSERT(prepare_request_images(many_messages, {true, true, IMAGE_PLACEHOLDER}, normalized, images, error, custom_limits));
+    TEST_ASSERT(images.size() == many_count);
 }
 
 // A tool session's tool definitions.

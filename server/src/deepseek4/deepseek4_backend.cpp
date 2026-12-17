@@ -75,8 +75,10 @@ private:
     friend class DeepSeek4Backend;
     DeepSeek4ImagePrompt(const DeepSeek4Backend * owner,
                         vision::PreparedImagePrompt prepared,
-                        std::vector<EncodedImage> encoded)
-        : owner_(owner), prepared_(std::move(prepared)), encoded_(std::move(encoded)) {
+                        std::vector<EncodedImage> encoded,
+                        size_t max_images)
+        : owner_(owner), prepared_(std::move(prepared)), encoded_(std::move(encoded)),
+          max_images_(max_images) {
         for (const auto & image : prepared_.images) spans_.push_back(image.layout.span);
     }
 
@@ -92,7 +94,7 @@ private:
             [&](const int32_t * ids, size_t n, float * rows) {
                 return n <= size_t(std::numeric_limits<int>::max()) &&
                     embedder.embed(ids, int(n), rows);
-            }, result, error);
+            }, result, error, max_images_);
         if (ok) std::copy(result.begin(), result.end(), output);
         return ok;
     }
@@ -165,6 +167,7 @@ private:
     const DeepSeek4Backend * const owner_;
     const vision::PreparedImagePrompt prepared_;
     const std::vector<EncodedImage> encoded_;
+    const size_t max_images_;
     std::vector<vision::TokenSpan> spans_;
     mutable std::vector<std::vector<float>> materialized_;
     mutable std::mutex stream_mutex_;
@@ -1369,7 +1372,7 @@ ImagePrepareStatus DeepSeek4Backend::prepare_images(
         return ImagePrepareStatus::invalid;
     }
     try {
-        if (images.size() > MAX_REQUEST_IMAGES) {
+        if (exceeds_request_image_limit(images.size(), cfg_.max_request_images)) {
             error = "too many images in request";
             return ImagePrepareStatus::invalid;
         }
@@ -1399,11 +1402,13 @@ ImagePrepareStatus DeepSeek4Backend::prepare_images(
         limits.context_capacity = context_capacity;
         limits.output_reserve = output_reserve;
         limits.max_expanded_tokens = std::min(context_capacity, vision::MAX_PREPARED_PROMPT_TOKENS);
+        limits.max_images = cfg_.max_request_images;
         auto prepared = vision::prepare_image_prompt(tokens, patches, limits, {}, image_recipe());
         if (!prepared) { error = prepared.message; return ImagePrepareStatus::invalid; }
         auto binding = std::shared_ptr<DeepSeek4ImagePrompt>(
-            new DeepSeek4ImagePrompt(this, std::move(prepared), std::move(images)));
+            new DeepSeek4ImagePrompt(this, std::move(prepared), std::move(images), cfg_.max_request_images));
         if (!vision::valid_image_spans(binding->spans(), binding->prepared_.tokens.size(),
+                                       cfg_.max_request_images,
                                        vision::max_image_block_tokens(deepseek4_is_v41(w_)))) {
             error = "invalid prepared image spans";
             return ImagePrepareStatus::invalid;
@@ -1477,6 +1482,7 @@ bool DeepSeek4Backend::begin_staged_prefill(StagedPrefill & item, const DeepSeek
     }
     reset_deepseek4_cache(*item.staging);
     item.staging->prefill_mode = PrefillAttentionMode::Sparse;
+    item.staging->max_request_images = cfg_.max_request_images;
     item.done = item.restored = 0;
     if (from) {
         if (!deepseek4_snapshot_restore(*from, *item.staging, rows_from)) {
@@ -1822,7 +1828,7 @@ void DeepSeek4Backend::encode_worker_loop() {
                         [this](const vision::PromptImage & image, vision::ImageRaster & raster,
                                std::string & encode_error) {
                             return encode_one_image(image, raster, encode_error);
-                        }, cancelled, one, error) && one.size() == 1;
+                        }, cancelled, one, error, cfg_.max_request_images) && one.size() == 1;
                 if (ok) images->publish_image(i, std::move(one.front()));
             }
         } catch (const std::exception & e) {
@@ -1947,7 +1953,7 @@ bool DeepSeek4Backend::materialize_images(const std::shared_ptr<const DeepSeek4I
                 [this](const vision::PromptImage & image, vision::ImageRaster & raster,
                        std::string & encode_error) {
                     return encode_one_image(image, raster, encode_error);
-                }, [&] { return io.is_cancelled(); }, rows, error)) return false;
+                }, [&] { return io.is_cancelled(); }, rows, error, cfg_.max_request_images)) return false;
         std::lock_guard<std::mutex> lock(images.stream_mutex_);
         images.materialized_ = std::move(rows);
         images.ready_ = images.materialized_.size();
@@ -3180,10 +3186,12 @@ bool DeepSeek4Backend::init() {
             // slot. All of them are allocated now, so memory is committed at
             // startup rather than in the middle of a request.
             bool staged = create_deepseek4_cache(backend_, w_, max_ctx, cache_);
+            cache_.max_request_images = cfg_.max_request_images;
             image_staging_caches_.clear();
             for (int slot = 1; staged && slot < cfg_.max_concurrency; ++slot) {
                 auto cache = std::make_unique<DeepSeek4Cache>();
                 staged = create_deepseek4_cache(backend_, w_, max_ctx, *cache);
+                cache->max_request_images = cfg_.max_request_images;
                 if (staged) image_staging_caches_.push_back(std::move(cache));
             }
             if (!staged && vision_) {
@@ -3216,6 +3224,7 @@ bool DeepSeek4Backend::init() {
             return false;
         }
         cache_.prefill_mode = cfg_.prefill_mode;
+        cache_.max_request_images = cfg_.max_request_images;
     }
 
     if (env_flag_enabled("LUCE_DS4_MOE_TP") && !init_moe_tensor_parallel()) {
@@ -4679,6 +4688,7 @@ bool DeepSeek4Backend::unpark(ParkTarget target) {
     if (moe_hybrid_ && (!check_device_headroom(tier_kept) || !size_hybrid_prefill_chunk())) return false;
     if (!draft_swap_.host && !setup_draft_swap()) return false;
     cache_.prefill_mode = cfg_.prefill_mode;
+    cache_.max_request_images = cfg_.max_request_images;
     clock.lap("checks");
     std::fprintf(stderr, "[deepseek4] unpark stages (s): %s\n", clock.line.c_str());
     return true;

@@ -552,6 +552,7 @@ struct DeepSeek4Cache {
     int cur_pos  = 0;
     int max_ctx  = 0;
     int n_layer  = 0;
+    size_t max_request_images = MAX_REQUEST_IMAGES;  // 0 = unlimited
 
     std::vector<DeepSeek4LayerCache> layers;
     PrefillAttentionMode prefill_mode = PrefillAttentionMode::Exact;
@@ -613,6 +614,7 @@ struct DeepSeek4BackendConfig {
     std::string  model_path;
     std::string  mmproj_path;
     int          mmproj_gpu   = -1;    // vision encoder GPU; -1 = the target's
+    size_t       max_request_images = MAX_REQUEST_IMAGES;  // 0 = unlimited
     std::string  draft_path;   // DSpark drafter; empty falls back to LUCE_DS4_DRAFT
     DevicePlacement device;
     DevicePlacement draft_device;  // auto backend: LUCE_DS4_DRAFT_GPU/_BACKEND, else the target

@@ -3791,8 +3791,10 @@ bool HttpServer::handle_model_request(SocketHandle fd, ParsedRequest & req,
                 config_.image_input_enabled,
                 backend_.image_placeholder(),
                 backend_.image_part_separator()};
+            ImageInputLimits image_limits;
+            image_limits.image_count = config_.max_request_images;
             if (!prepare_request_images(req.messages, image_policy, normalized,
-                                        encoded_images, extraction_error)) {
+                                        encoded_images, extraction_error, image_limits)) {
                 send_error(fd, 400, extraction_error);
                 return true;
             }
