@@ -408,6 +408,344 @@ struct LaunchPolicyFixture : CommonFixture {
               MultiGpuTechnique::ExpertParallel);
     }
 
+    static AutoPlacementRequest qwen4_flash_next_request(uint64_t kv_gib = 4) {
+        AutoPlacementRequest req;
+        req.target_min_bytes = 4 * GiB + GiB / 4;   // ~4.25 GiB dense + shared + output
+        req.expert_min_bytes = 71 * GiB + 3 * GiB / 4;  // ~71.75 GiB trunk routed experts
+        req.model_bytes = req.target_min_bytes + req.expert_min_bytes;  // 76 GiB GPU-resident
+        req.kv_bytes = kv_gib * GiB;
+        req.technique = arch_multi_gpu_technique("qwen4exp");
+        req.expert_kv_overflow = true;
+        return req;
+    }
+
+    void test_auto_placement_qwen4exp_moe_split_r9700_strix() {
+        // R9700 (31.8 GiB free) + Strix Halo (96.0 GiB free): the exact topology
+        // where Qwen3.8-Flash-Next (76 GiB GPU-resident + 4 GiB KV) must split.
+        GpuDeviceInfo r9700 = device(0, 32, false);
+        r9700.free_bytes = 31 * GiB + 800 * (1ull << 20);
+        GpuDeviceInfo strix = device(1, 1280, true);
+        strix.free_bytes = 96 * GiB;
+        const std::vector<GpuDeviceInfo> pair = {r9700, strix};
+
+        BackendArgs args;
+        args.max_concurrency = 2;
+        args.mmproj_path = "vision.gguf";
+        CHECK(auto_multi_gpu_technique("qwen4exp", args) == MultiGpuTechnique::ExpertParallel);
+
+        // Single-GPU fit stays on the R9700 alone (no split).
+        AutoPlacementRequest small;
+        small.target_min_bytes = 3 * GiB;
+        small.expert_min_bytes = 18 * GiB;
+        small.model_bytes = 21 * GiB;
+        small.kv_bytes = 2 * GiB;
+        small.technique = auto_multi_gpu_technique("qwen4exp", args);
+        small.expert_kv_overflow = true;
+        const AutoPlacement solo = choose_auto_placement(pair, small);
+        CHECK(solo.technique == MultiGpuTechnique::None);
+        CHECK(solo.gpus == std::vector<int>({0}));
+        CHECK(solo.fits);
+
+        // Qwen3.8-Flash-Next: does not fit R9700 alone -> prefers dual-GPU
+        // ExpertParallel (target hip:0 R9700, expert hip:1 Strix Halo) over
+        // single iGPU.
+        const AutoPlacementRequest flash_next = qwen4_flash_next_request(/*kv_gib=*/4);
+        const AutoPlacement split = choose_auto_placement(pair, flash_next);
+        CHECK(split.technique == MultiGpuTechnique::ExpertParallel);
+        CHECK(split.gpus == std::vector<int>({0, 1}));
+        CHECK(split.fits);
+
+        // Even when no single GPU holds the model alone (95 GiB resident > 96 GiB
+        // once KV + margin are added), the asymmetric split succeeds.
+        AutoPlacementRequest larger = flash_next;
+        larger.target_min_bytes = 12 * GiB;
+        larger.expert_min_bytes = 83 * GiB;
+        larger.model_bytes = 95 * GiB;
+        const AutoPlacement split_large = choose_auto_placement(pair, larger);
+        CHECK(split_large.technique == MultiGpuTechnique::ExpertParallel);
+        CHECK(split_large.gpus == std::vector<int>({0, 1}));
+        CHECK(split_large.fits);
+
+        // Reversed enumeration (iGPU first, dGPU second) still keeps dense+KV
+        // on the R9700 and routed experts on Strix Halo.
+        GpuDeviceInfo strix0 = strix; strix0.index = 0;
+        GpuDeviceInfo r9700_1 = r9700; r9700_1.index = 1;
+        const AutoPlacement reversed = choose_auto_placement({strix0, r9700_1}, flash_next);
+        CHECK(reversed.technique == MultiGpuTechnique::ExpertParallel);
+        CHECK(reversed.gpus == std::vector<int>({1, 0}));
+
+        // R9700 busy: 76 GiB resident + 4 GiB KV + 4 GiB margin = 84 GiB fits
+        // on Strix Halo alone; the 95 GiB model does not fit and fails cleanly.
+        std::vector<GpuDeviceInfo> busy_r9700 = pair;
+        busy_r9700[0].busy = true;
+        busy_r9700[0].busy_by = "pid 77 luce_server";
+        const AutoPlacement strix_only = choose_auto_placement(busy_r9700, flash_next);
+        CHECK(strix_only.technique == MultiGpuTechnique::None);
+        CHECK(strix_only.gpus == std::vector<int>({1}));
+        CHECK(strix_only.fits);
+        CHECK(choose_auto_placement(busy_r9700, larger).gpus.empty());
+
+        // Strix Halo busy: R9700 cannot hold Qwen3.8-Flash-Next alone.
+        std::vector<GpuDeviceInfo> busy_strix = pair;
+        busy_strix[1].busy = true;
+        CHECK(choose_auto_placement(busy_strix, flash_next).gpus.empty());
+
+        // Small model with huge multi-slot KV (e.g. Qwen4-35B-A3B 10x256K)
+        // overflows KV onto Strix Halo via ExpertParallel.
+        AutoPlacementRequest big_kv = small;
+        big_kv.kv_bytes = 18 * GiB;
+        const AutoPlacement kv_split = choose_auto_placement(pair, big_kv);
+        CHECK(kv_split.technique == MultiGpuTechnique::ExpertParallel);
+        CHECK(kv_split.gpus == std::vector<int>({0, 1}));
+    }
+
+    void test_auto_placement_expert_parallel_pair_ordering_and_rejections() {
+        const AutoPlacementRequest flash_next = qwen4_flash_next_request(/*kv_gib=*/4);
+
+        // Undersized discrete GPU (4 GiB < 4.25 dense + 2 margin) + 96 GiB iGPU:
+        // rejects (0, 1) and falls back cleanly to single iGPU {1} instead of OOMing.
+        GpuDeviceInfo tiny = device(0, 4, false); tiny.free_bytes = 4 * GiB;
+        GpuDeviceInfo strix = device(1, 1280, true); strix.free_bytes = 96 * GiB;
+        const AutoPlacement fallback = choose_auto_placement({tiny, strix}, flash_next);
+        CHECK(fallback.technique == MultiGpuTechnique::None);
+        CHECK(fallback.gpus == std::vector<int>({1}));
+        CHECK(fallback.fits);
+
+        // Asymmetric two discrete GPUs (24 GiB + 80 GiB): only (0, 1) fits
+        // (smaller GPU on dense+KV, larger GPU on 71.75 GiB routed experts).
+        GpuDeviceInfo d24 = device(0, 24, false); d24.free_bytes = 24 * GiB;
+        GpuDeviceInfo d80 = device(1, 80, false); d80.free_bytes = 80 * GiB;
+        const AutoPlacement asym = choose_auto_placement({d80, d24}, flash_next);
+        CHECK(asym.technique == MultiGpuTechnique::ExpertParallel);
+        CHECK(asym.gpus == std::vector<int>({0, 1}));  // d24 (idx 0) target, d80 (idx 1) expert
+
+        // Asymmetric two discrete GPUs where both orders fit (40 GiB + 32 GiB):
+        // prefers smaller discrete GPU for dense+KV and larger GPU for routed
+        // experts because min per-GPU headroom is much healthier.
+        GpuDeviceInfo d40 = device(0, 40, false); d40.free_bytes = 40 * GiB;
+        GpuDeviceInfo d32 = device(1, 32, false); d32.free_bytes = 32 * GiB;
+        AutoPlacementRequest mid = flash_next;
+        mid.target_min_bytes = 6 * GiB;
+        mid.expert_min_bytes = 28 * GiB;
+        mid.model_bytes = 34 * GiB;
+        mid.kv_bytes = 4 * GiB;
+        const AutoPlacement prefer_balanced = choose_auto_placement({d40, d32}, mid);
+        CHECK(prefer_balanced.technique == MultiGpuTechnique::ExpertParallel);
+        CHECK(prefer_balanced.gpus == std::vector<int>({1, 0}));
+
+        // Equal discrete GPUs break ties in runtime order {0, 1}.
+        GpuDeviceInfo eq0 = device(0, 48, false); eq0.free_bytes = 40 * GiB;
+        GpuDeviceInfo eq1 = device(1, 48, false); eq1.free_bytes = 40 * GiB;
+        const AutoPlacement eq = choose_auto_placement({eq0, eq1}, mid);
+        CHECK(eq.technique == MultiGpuTechnique::ExpertParallel);
+        CHECK(eq.gpus == std::vector<int>({0, 1}));
+
+        // Discrete+discrete beats discrete+integrated when both fit; when the
+        // second discrete GPU cannot hold the experts, pairs the roomiest
+        // discrete target with the integrated expert GPU.
+        GpuDeviceInfo g0 = device(0, 32, false); g0.free_bytes = 31 * GiB;
+        GpuDeviceInfo g1 = device(1, 1280, true); g1.free_bytes = 96 * GiB;
+        GpuDeviceInfo g2 = device(2, 80, false); g2.free_bytes = 80 * GiB;
+        const AutoPlacement dd = choose_auto_placement({g0, g1, g2}, flash_next);
+        CHECK(dd.technique == MultiGpuTechnique::ExpertParallel);
+        CHECK(dd.gpus == std::vector<int>({0, 2}));
+        g2.free_bytes = 64 * GiB;  // < 71.75 + 4: cannot be expert, becomes roomier target
+        const AutoPlacement di_roomy = choose_auto_placement({g0, g1, g2}, flash_next);
+        CHECK(di_roomy.technique == MultiGpuTechnique::ExpertParallel);
+        CHECK(di_roomy.gpus == std::vector<int>({2, 1}));
+        g2.free_bytes = 16 * GiB;  // smaller than g0 (31 GiB): g0 wins as target
+        const AutoPlacement di = choose_auto_placement({g0, g1, g2}, flash_next);
+        CHECK(di.technique == MultiGpuTechnique::ExpertParallel);
+        CHECK(di.gpus == std::vector<int>({0, 1}));
+
+        // Too large even for split: fails cleanly with an actionable reason.
+        AutoPlacementRequest huge = flash_next;
+        huge.target_min_bytes = 10 * GiB;
+        huge.expert_min_bytes = 120 * GiB;
+        huge.model_bytes = 130 * GiB;
+        const AutoPlacement no_room = choose_auto_placement({g0, g1}, huge);
+        CHECK(no_room.gpus.empty());
+        CHECK(no_room.reason.find("expert-parallel") != std::string::npos);
+
+        // Non-MoE architecture without multi-GPU split: fails cleanly.
+        BackendArgs plain_args;
+        CHECK(auto_multi_gpu_technique("qwen3", plain_args) == MultiGpuTechnique::None);
+        CHECK(auto_multi_gpu_technique("bailingmoe3", plain_args) == MultiGpuTechnique::None);
+        AutoPlacementRequest non_moe;
+        non_moe.model_bytes = 100 * GiB;
+        non_moe.technique = auto_multi_gpu_technique("qwen3", plain_args);
+        const AutoPlacement rejected = choose_auto_placement({g0, g1}, non_moe);
+        CHECK(rejected.gpus.empty());
+        CHECK(rejected.reason.find("does not support multi-GPU auto split") != std::string::npos);
+
+        // Explicit --expert-device suppresses auto multi-GPU synthesis.
+        BackendArgs explicit_exp;
+        DevicePlacement exp;
+        exp.backend = compiled_placement_backend();
+        exp.gpu = 1;
+        explicit_exp.expert_device = exp;
+        CHECK(auto_multi_gpu_technique("qwen4exp", explicit_exp) == MultiGpuTechnique::None);
+        CHECK(auto_multi_gpu_technique("deepseek4", explicit_exp) == MultiGpuTechnique::None);
+        CHECK(auto_multi_gpu_technique("inkling2_loop", explicit_exp) == MultiGpuTechnique::None);
+    }
+
+    void test_auto_placement_inkling2_replicates_experts() {
+        BackendArgs args;
+        CHECK(arch_multi_gpu_technique("inkling2_loop") == MultiGpuTechnique::ExpertParallel);
+        CHECK(arch_multi_gpu_technique("inkling2") == MultiGpuTechnique::ExpertParallel);
+        CHECK(auto_multi_gpu_technique("inkling2_loop", args) == MultiGpuTechnique::ExpertParallel);
+
+        GpuDeviceInfo r9700 = device(0, 32, false); r9700.free_bytes = 31 * GiB;
+        GpuDeviceInfo strix = device(1, 1280, true); strix.free_bytes = 96 * GiB;
+
+        // Small model fitting R9700 alone stays on R9700.
+        AutoPlacementRequest small;
+        small.target_min_bytes = 16 * GiB;  // inkling2 keeps 100% of weights on target
+        small.expert_min_bytes = 12 * GiB;  // routed experts replicated on expert_device
+        small.model_bytes = 16 * GiB;
+        small.kv_bytes = 4 * GiB;
+        small.technique = MultiGpuTechnique::ExpertParallel;
+        small.expert_kv_overflow = true;
+        const AutoPlacement solo = choose_auto_placement({r9700, strix}, small);
+        CHECK(solo.technique == MultiGpuTechnique::None);
+        CHECK(solo.gpus == std::vector<int>({0}));
+
+        // Weights fit R9700 (24 + 2.4 = 26.4 <= 31), but KV (12 GiB) does not
+        // fit beside them -> splits via ExpertParallel (Split-KV + expert replica).
+        AutoPlacementRequest split_kv = small;
+        split_kv.target_min_bytes = 24 * GiB;
+        split_kv.expert_min_bytes = 20 * GiB;
+        split_kv.model_bytes = 24 * GiB;
+        split_kv.kv_bytes = 12 * GiB;
+        const AutoPlacement dual = choose_auto_placement({r9700, strix}, split_kv);
+        CHECK(dual.technique == MultiGpuTechnique::ExpertParallel);
+        CHECK(dual.gpus == std::vector<int>({0, 1}));
+
+        // Without Split-KV (2DSD concurrent serving), target must hold all KV too,
+        // so R9700 cannot host 24 + 12 -> falls back to single Strix Halo {1}.
+        AutoPlacementRequest no_split_kv = split_kv;
+        no_split_kv.expert_kv_overflow = false;
+        const AutoPlacement igpu_2dsd = choose_auto_placement({r9700, strix}, no_split_kv);
+        CHECK(igpu_2dsd.technique == MultiGpuTechnique::None);
+        CHECK(igpu_2dsd.gpus == std::vector<int>({1}));
+
+        // Weights exceeding R9700 (35 GiB) cannot split on inkling2 because
+        // target_device always keeps 100% of weights -> falls back to Strix {1}.
+        AutoPlacementRequest too_big_for_r9700 = split_kv;
+        too_big_for_r9700.target_min_bytes = 35 * GiB;
+        too_big_for_r9700.expert_min_bytes = 30 * GiB;
+        too_big_for_r9700.model_bytes = 35 * GiB;
+        too_big_for_r9700.kv_bytes = 4 * GiB;
+        const AutoPlacement igpu_big = choose_auto_placement({r9700, strix}, too_big_for_r9700);
+        CHECK(igpu_big.technique == MultiGpuTechnique::None);
+        CHECK(igpu_big.gpus == std::vector<int>({1}));
+    }
+
+    void test_auto_placement_deepseek41_streaming_and_default_profiles() {
+        // DeepSeek V4.1 Flash: ~166 GiB GPU-resident (~10 GiB dense + ~156 GiB
+        // routed experts; ~190 GiB Engram tables stay on host).
+        AutoPlacementRequest ds41;
+        ds41.target_min_bytes = 10 * GiB;
+        ds41.expert_min_bytes = 0;  // flexible hot/cold expert split
+        ds41.model_bytes = 166 * GiB;
+        ds41.technique = arch_multi_gpu_technique("deepseek41");
+        ds41.expert_can_stream = true;
+
+        // 128 GB Lucebox (31.8 GiB R9700 + 96 GiB Strix Halo): combined 127.8 GiB
+        // is smaller than 166 GiB resident, so ExpertParallel selects {0, 1} and
+        // streams overflow experts from storage.
+        GpuDeviceInfo r9700 = device(0, 32, false); r9700.free_bytes = 31 * GiB + 800 * (1ull << 20);
+        GpuDeviceInfo strix = device(1, 1280, true); strix.free_bytes = 96 * GiB;
+        const AutoPlacement box128 = choose_auto_placement({r9700, strix}, ds41);
+        CHECK(box128.technique == MultiGpuTechnique::ExpertParallel);
+        CHECK(box128.gpus == std::vector<int>({0, 1}));
+        CHECK(box128.fits);
+        CHECK(box128.reason.find("streaming overflow experts") != std::string::npos);
+
+        // 192 GB Gorgon Halo (176 GiB) + R9700 (31.8 GiB): fits 100% resident
+        // without streaming.
+        GpuDeviceInfo gorgon = device(1, 1280, true); gorgon.free_bytes = 176 * GiB;
+        const AutoPlacement box192 = choose_auto_placement({r9700, gorgon}, ds41);
+        CHECK(box192.technique == MultiGpuTechnique::ExpertParallel);
+        CHECK(box192.gpus == std::vector<int>({0, 1}));
+        CHECK(box192.reason.find("streaming") == std::string::npos);
+
+        // 192 GB Gorgon Halo with R9700 busy: falls back cleanly to single iGPU {1}.
+        GpuDeviceInfo busy_r9700 = r9700; busy_r9700.busy = true;
+        const AutoPlacement gorgon_solo = choose_auto_placement({busy_r9700, gorgon}, ds41);
+        CHECK(gorgon_solo.technique == MultiGpuTechnique::None);
+        CHECK(gorgon_solo.gpus == std::vector<int>({1}));
+        CHECK(gorgon_solo.fits);
+
+        // 128 GB Lucebox with R9700 busy: single 96 GiB Strix Halo cannot hold
+        // 166 GiB resident -> fails cleanly rather than attempting a bad load.
+        CHECK(choose_auto_placement({busy_r9700, strix}, ds41).gpus.empty());
+
+        // Pair that fits 100% resident beats a streaming pair; among streaming
+        // pairs, higher combined VRAM beats smaller discrete secondary.
+        GpuDeviceInfo small_dgpu = device(2, 16, false); small_dgpu.free_bytes = 16 * GiB;
+        const AutoPlacement prefer_more_vram = choose_auto_placement({r9700, strix, small_dgpu}, ds41);
+        CHECK(prefer_more_vram.technique == MultiGpuTechnique::ExpertParallel);
+        CHECK(prefer_more_vram.gpus == std::vector<int>({0, 1}));
+
+        // Two tiny GPUs that cannot even hold dense weights (10 + 2 = 12 > 8): rejected.
+        GpuDeviceInfo d8a = device(0, 8, false); d8a.free_bytes = 8 * GiB;
+        GpuDeviceInfo d8b = device(1, 8, false); d8b.free_bytes = 8 * GiB;
+        CHECK(choose_auto_placement({d8a, d8b}, ds41).gpus.empty());
+
+        // Default profiles that set --expert-device / --draft-device must yield
+        // those topology flags when the caller passes --target-device auto.
+        for (const auto & [card, prof] : std::vector<std::pair<const char *, const char *>>{
+                 {"deepseek-v4.1-flash", "ds41-halo"},
+                 {"deepseek-v4.1-flash", "ds41-r9700-gorgon"},
+                 {"inkling-2-mini", "inkling2-r9700-strix"}}) {
+            const LaunchProfile p = card_profile(card, prof);
+            CHECK(profile_is_multi_gpu(p));
+            const std::vector<std::string> with_auto =
+                launch_profile_args(p, {"--target-device", "auto"}, {}, /*by_default=*/true);
+            CHECK(!contains_flag(with_auto, "--target-device"));
+            CHECK(!contains_flag(with_auto, "--expert-device"));
+            CHECK(!contains_flag(with_auto, "--draft-device"));
+
+            // An explicit --profile keeps its qualified --expert-device under
+            // --target-device auto so the server rejects incompatible overrides
+            // instead of silently downgrading to a single GPU.
+            const std::vector<std::string> explicit_auto =
+                launch_profile_args(p, {"--target-device", "auto"}, {}, /*by_default=*/false);
+            CHECK(contains_flag(explicit_auto, "--expert-device"));
+        }
+        const std::vector<std::string> with_eq_auto = launch_profile_args(
+            card_profile("deepseek-v4.1-flash", "ds41-r9700-gorgon"),
+            {"--target-device=auto"}, {}, /*by_default=*/true);
+        CHECK(!contains_flag(with_eq_auto, "--target-device"));
+        CHECK(!contains_flag(with_eq_auto, "--expert-device"));
+        CHECK(!contains_flag(with_eq_auto, "--draft-device"));
+
+        // Single-GPU profiles must not be classified as multi-GPU, and an
+        // explicit single-GPU profile drops --draft-device under --target-device auto.
+        CHECK(!profile_is_multi_gpu(card_profile("deepseek-v4.1-flash", "ds41-gorgon")));
+        CHECK(!profile_is_multi_gpu(card_profile("qwen3.8-27b", "qwen38-r9700")));
+        const std::vector<std::string> q38_auto = launch_profile_args(
+            card_profile("qwen3.8-27b", "qwen38-r9700"),
+            {"--target-device", "auto"}, {}, /*by_default=*/false);
+        CHECK(!contains_flag(q38_auto, "--target-device"));
+        CHECK(!contains_flag(q38_auto, "--draft-device"));
+
+        // --expert-placement and --ds4-expert-placement overlap as aliases.
+        CHECK(launch_flags_overlap("--ds4-expert-placement", "--expert-placement"));
+        const std::vector<std::string> override_placement = launch_profile_args(
+            card_profile("deepseek-v4.1-flash", "ds41-halo"),
+            {"--expert-placement", "custom.json"});
+        CHECK(!contains_flag(override_placement, "--ds4-expert-placement"));
+
+        // DeepSeek streaming admission enforces mixed-codebook exclusion and
+        // the streamed paged concurrency cap (8 slots).
+        CHECK(deepseek4_can_stream_expert_parallel(/*paged=*/false, 1, /*unstreamable=*/false));
+        CHECK(deepseek4_can_stream_expert_parallel(/*paged=*/true, 8, /*unstreamable=*/false));
+        CHECK(!deepseek4_can_stream_expert_parallel(/*paged=*/true, 9, /*unstreamable=*/false));
+        CHECK(!deepseek4_can_stream_expert_parallel(/*paged=*/false, 1, /*unstreamable=*/true));
+    }
+
     void test_paged_expert_parallel_requires_supported_devices() {
         auto devices = r9700_strix(false, false);
         devices[0].arch = "gfx1201";
@@ -1087,6 +1425,10 @@ TEST_CASE(LaunchPolicyFixture, launch_policy_suite) {
     test_auto_placement_preserves_requested_features();
     test_paged_expert_parallel_requires_supported_devices();
     test_auto_placement_preserves_separate_vision_encoder();
+    test_auto_placement_qwen4exp_moe_split_r9700_strix();
+    test_auto_placement_expert_parallel_pair_ordering_and_rejections();
+    test_auto_placement_inkling2_replicates_experts();
+    test_auto_placement_deepseek41_streaming_and_default_profiles();
     test_draft_placement_precedence();
     test_card_profiles_are_well_formed();
     test_card_profiles_reject_malformed_entries();

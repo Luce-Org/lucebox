@@ -2318,15 +2318,35 @@ static uint64_t ds4_stream_cache_request_bytes() {
     return (uint64_t) 4608 << 20;
 }
 
+static bool ds4_has_mix_experts(const DeepSeek4Weights & w) {
+    for (const auto & L : w.layers) {
+        for (const ggml_tensor * t : {L.ffn_gate_exps, L.ffn_up_exps, L.ffn_down_exps}) {
+            if (t && (t->type == GGML_TYPE_Q3_1_ROCMFP3_MIX ||
+                      t->type == GGML_TYPE_Q2_1_ROCMFP2_MIX)) {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
 // Replaces the uniform hot set with an explicit three-tier ownership: the
 // placement file (or the uniform placement when only protected experts are
-// given), protected experts pinned to the primary, fitted to the primary
-// budget (what the uniform placement spends) and the secondary device.
+// given, or when cold experts overflow the secondary device's carve and need
+// host-spill / storage streaming), protected experts pinned to the primary,
+// fitted to the primary budget (what the uniform placement spends) and the
+// secondary device.
 bool DeepSeek4Backend::apply_expert_ownership(bool secondary_owner, int secondary_gpu,
                                               MoeHybridConfig & hybrid_cfg) {
     if (!load_routing_adjustments()) return false;
-    if (cfg_.expert_placement_path.empty() && w_.protected_experts.empty()) return true;
+    const bool explicit_ownership =
+        !cfg_.expert_placement_path.empty() || !w_.protected_experts.empty();
+    if (!explicit_ownership && (!secondary_owner || cluster_)) return true;
 
+    // Match moe_hybrid_storage.cpp:71-76 (any non-empty value except "0").
+    const char * dup_raw = std::getenv("LUCE_MOE_DUPLICATE_HOT_ON_COLD");
+    const bool duplicate_hot_on_cold =
+        dup_raw && *dup_raw && std::strcmp(dup_raw, "0") != 0;
     std::vector<uint64_t> expert_bytes((size_t) w_.n_layer);
     for (int il = 0; il < w_.n_layer; ++il) {
         const DeepSeek4Layer & L = w_.layers[(size_t) il];
@@ -2334,14 +2354,52 @@ bool DeepSeek4Backend::apply_expert_ownership(bool secondary_owner, int secondar
                                      ggml_nbytes(L.ffn_down_exps)) / (uint64_t) w_.n_expert;
     }
     uint64_t primary_budget = 0;
+    uint64_t cold_need = 0;
     for (int il = 0; il < w_.n_layer; ++il) {
-        primary_budget += expert_bytes[(size_t) il] * (uint64_t) moe_placement_.hot_counts[(size_t) il];
+        const uint64_t hot = (uint64_t) moe_placement_.hot_counts[(size_t) il];
+        primary_budget += expert_bytes[(size_t) il] * hot;
+        const uint64_t cold_count = duplicate_hot_on_cold
+            ? (uint64_t) w_.n_expert
+            : ((uint64_t) w_.n_expert > hot ? (uint64_t) w_.n_expert - hot : 0);
+        cold_need += expert_bytes[(size_t) il] * cold_count;
     }
     uint64_t secondary_budget = 0;
     if (secondary_owner) {
         size_t free_bytes = 0, total_bytes = 0;
         ggml_backend_dev_memory(ggml_backend_get_device(expert_backend_), &free_bytes, &total_bytes);
         uint64_t carve_reserve = 4ULL << 30;   // compute buffers on the secondary
+        if (!explicit_ownership) {
+            // Keep the legacy all-resident path untouched when every cold
+            // expert already fits in the secondary device's carve; only enter
+            // host-spill / SSD-streaming demotion when they would overflow it.
+            // On an integrated APU, free_bytes (MemAvailable) omits the driver
+            // page pool, so prefer min(heap, uma_room) when available.
+            size_t carve_free = free_bytes;
+            if (secondary_gpu >= 0) {
+                size_t heap = 0, heap_total = 0, room = 0;
+                const bool have_heap =
+                    ggml_backend_cuda_get_device_room(secondary_gpu, &heap, &heap_total);
+                const bool have_uma = ggml_backend_cuda_get_uma_room(secondary_gpu, &room);
+                if (have_heap && have_uma) {
+                    carve_free = std::min(heap, room);
+                } else if (have_heap) {
+                    carve_free = std::min(carve_free, heap);
+                }
+            }
+            if (carve_free > carve_reserve && cold_need <= carve_free - carve_reserve) {
+                return true;
+            }
+            if (duplicate_hot_on_cold) {
+                std::fprintf(stderr,
+                    "[deepseek4] secondary device needs %.2f GiB for duplicated hot+cold experts "
+                    "(only %.2f GiB available after %.2f GiB reserve); unset "
+                    "LUCE_MOE_DUPLICATE_HOT_ON_COLD to enable host-spill/streaming\n",
+                    cold_need / 1073741824.0,
+                    (carve_free > carve_reserve ? carve_free - carve_reserve : 0) / 1073741824.0,
+                    carve_reserve / 1073741824.0);
+                return false;
+            }
+        }
         uint64_t host_bytes = 0;
         if (secondary_gpu >= 0) {
             // An integrated secondary also holds experts in locked host memory
@@ -2435,6 +2493,15 @@ bool DeepSeek4Backend::apply_expert_ownership(bool secondary_owner, int secondar
     const bool have_usage = usage_path && *usage_path && MoeHybridRoutingStats::load_csv(usage_path, usage, &err);
     if (!own.fit_budgets(expert_bytes, primary_budget, secondary_budget, have_usage ? &usage : nullptr, &err)) {
         std::fprintf(stderr, "[deepseek4] expert ownership: %s\n", err.c_str());
+        return false;
+    }
+    // Cluster ranks mark foreign experts as Stream; lines below reject any
+    // rank-local streamed expert regardless of weight type.
+    if (!cluster_ && own.count(MoeExpertOwnership::Stream) > 0 && ds4_has_mix_experts(w_)) {
+        std::fprintf(stderr,
+            "[deepseek4] %d mixed-codebook experts do not fit in primary/secondary memory and "
+            "cannot stream from storage (mixed ROCmFP decode tables require resident stacks)\n",
+            own.count(MoeExpertOwnership::Stream));
         return false;
     }
 
@@ -3395,6 +3462,11 @@ bool DeepSeek4Backend::init_streamed_expert_tier() {
             std::fprintf(stderr, "[deepseek4] streamed expert cache disabled: %s\n",
                          cache_opts.pool_bytes ? err.c_str() : "no room left on the device");
         }
+    }
+    if (hybrid->streams_cold_experts() && !hybrid->expert_cache && ds4_has_mix_experts(w_)) {
+        std::fprintf(stderr,
+            "[deepseek4] mixed-codebook experts cannot run on the uncached stream engine\n");
+        return false;
     }
     if (cfg_.paged_attention && hybrid->streams_cold_experts() && !hybrid->expert_cache) {
         std::fprintf(stderr,
