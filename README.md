@@ -260,6 +260,7 @@ The server speaks the OpenAI (`/v1/chat/completions`, `/v1/responses`) and Anthr
 | Long prompts | [PFlash reference](server/docs/PFLASH_CONFIGURATION.md), [prefix cache](server/docs/PREFIX_CACHE.md) |
 | Images | [Image input](docs/image-input.md), [MOSS-Image](optimizations/image_gen/README.md) |
 | APIs | [API reference](server/docs/API.md) |
+| Coding agents | [Claude Code](server/CLAUDE_CODE.md), [Codex](server/CODEX.md) |
 | Flags and environment | [Server parameters](server/README.md#server-parameter-reference), [environment](server/docs/ENVIRONMENT.md) |
 | CUDA, HIP and two-chip placement | [Mixed-backend guide](server/docs/MIXED_BACKEND.md) |
 | How the server is built | [Architecture](server/docs/ARCHITECTURE.md), [engine components](server/docs/ENGINE_COMPONENTS.md) |
