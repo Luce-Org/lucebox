@@ -7693,6 +7693,9 @@ void HttpServer::remember_agent_turn(
         const SseEmitter & emitter, int completion_tokens,
         bool visible_output_seen, bool client_disconnected,
         bool replay_cache) {
+    // A stop may split a token. The generated IDs would replay text the
+    // client never received, and a cancelled backend may not have kept it.
+    if (emitter.stop_hit()) return;
     ChatMessage codec_turn;
     const bool codec_turn_read = chat_codec_ && result.ok() && !client_disconnected &&
         remember_codec_turn(req, result.tokens, replay_cache ? nullptr : &turn_memory_, codec_turn);
@@ -7970,12 +7973,17 @@ void HttpServer::configure_generation_io(
             output.visible_output_seen = true;
             broadcast_token(text);
         }
-        if (!req.stream) return true;
+        // Even without a stream the backend needs to stop on the matching
+        // token. Use the emitter's UTF-8, thinking and tool state for both.
+        if (!req.stream && req.stop_sequences.empty()) return true;
 
-        for (const auto & chunk : emitter.emit_token(text, delivery == TokenDelivery::kThinkTag)) {
-            if (!send_job_bytes(job, chunk.data(), chunk.size())) {
-                output.client_disconnected = true;
-                return false;
+        const auto chunks = emitter.emit_token(text, delivery == TokenDelivery::kThinkTag);
+        if (req.stream) {
+            for (const auto & chunk : chunks) {
+                if (!send_job_bytes(job, chunk.data(), chunk.size())) {
+                    output.client_disconnected = true;
+                    return false;
+                }
             }
         }
         // Only ordinary text is checked against stop sequences — think-tag
@@ -8320,6 +8328,13 @@ void HttpServer::process_job(ServerJob * job) {
         req, prepared, cache, result, completion_tokens,
         visible_output_seen, client_disconnected);
 
+    // Some backends report Cancelled when on_token returns false. Keep
+    // that result for cache cleanup, but a requested stop is HTTP success.
+    if (emitter.stop_hit() && !client_disconnected && result.error &&
+        result.error->code == GenerateErrorCode::Cancelled) {
+        result.succeed();
+    }
+
     auto log_done = [&]() {
         const auto done_at = std::chrono::steady_clock::now();
         const double elapsed_s =
@@ -8465,8 +8480,18 @@ void HttpServer::process_job(ServerJob * job) {
             }
         }
     } else if (!req.stream && !client_disconnected) {
-        const json response = build_non_streaming_response(
-            req, result, n_gen_cap, gen_timings, tokenizer_, emitter);
+        json response;
+        if (emitter.emit_token_count() > 0) {
+            // Stop detection already consumed the pieces. Count through the
+            // match even if the backend collected a different speculative tail.
+            const int total = emitter.stop_hit() ? completion_tokens : (int) result.tokens.size();
+            emitter.emit_finish(total, nullptr, n_gen_cap, is_eos);
+            response = build_non_streaming_response(
+                req, result, n_gen_cap, gen_timings, emitter_token_counts(emitter, total), emitter, &tokenizer_);
+        } else {
+            response = build_non_streaming_response(
+                req, result, n_gen_cap, gen_timings, tokenizer_, emitter);
+        }
         // The tool buffer is parsed while the response is built, so the flag is
         // only readable now.
         if (req.dropped_tool_call_out && emitter.dropped_tool_call()) {

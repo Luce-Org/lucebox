@@ -21039,10 +21039,33 @@ TEST_CASE(ServerUnitFixture, test_ignore_eos_at_cap_finishes_as_length) {
 }
 
 #if !defined(_WIN32)  // socketpair()
+static std::string stop_sequence_response(HttpServer & server, int cap, bool anthropic,
+                                          bool stream, const std::string & stop) {
+    json body = {
+        {"model", "test"},
+        {"messages", json::array({{{"role", "user"}, {"content", "Say hello."}}})},
+        {"max_tokens", cap},
+        {"stream", stream},
+        {"chat_template_kwargs", {{"enable_thinking", false}}},
+        {"tool_checks", false},
+    };
+    body[anthropic ? "stop_sequences" : "stop"] = json::array({stop});
+    int sockets[2] = {-1, -1};
+    TEST_ASSERT(socketpair(AF_UNIX, SOCK_STREAM, 0, sockets) == 0);
+    TEST_ASSERT(SchedulerTestHarness::route(
+        server, sockets[0], anthropic ? "/v1/messages" : "/v1/chat/completions", body));
+    close(sockets[0]);
+    std::string wire;
+    char buf[4096];
+    for (ssize_t n; (n = read(sockets[1], buf, sizeof(buf))) > 0;) wire.append(buf, (size_t) n);
+    close(sockets[1]);
+    const size_t body_at = wire.find("\r\n\r\n");
+    TEST_ASSERT_MSG(body_at != std::string::npos, wire);
+    return wire.substr(body_at + 4);
+}
+
 // A non-streamed reply that matched a stop sequence ended there, as when streamed, even at
 // max_tokens: "stop", and the stream's "end_turn" for Anthropic, not "length" / "max_tokens".
-// The serial path cuts the reply at the stop sequence once generated, so the reply can run
-// on to the cap; under continuous batching the stop sequence can end on the cap token.
 TEST_CASE(ServerUnitFixture, test_nonstream_stop_sequence_at_cap_finishes_as_stop) {
     const std::string path = write_thinking_tool_tokenizer_fixture();
     Tokenizer tokenizer;
@@ -21052,9 +21075,7 @@ TEST_CASE(ServerUnitFixture, test_nonstream_stop_sequence_at_cap_finishes_as_sto
     struct Case { bool concurrent; bool anthropic; };
     for (const Case c : {Case{false, false}, Case{false, true}, Case{true, false}, Case{true, true}}) {
         const bool concurrent = c.concurrent, anthropic = c.anthropic;
-        // No end of turn: the reply runs to max_tokens.
-        const std::vector<int32_t> reply =
-            tokenizer.encode(concurrent ? "Hello END" : "Hello END and more text");
+        const auto reply = tokenizer.encode("Hello END");
         std::unique_ptr<MockBackend> backend_owner;
         if (concurrent) {
             auto seq_backend = std::make_unique<ScriptedReplySeqBackend>();
@@ -21075,27 +21096,8 @@ TEST_CASE(ServerUnitFixture, test_nonstream_stop_sequence_at_cap_finishes_as_sto
         HttpServer server(engine, tokenizer, config);
         TEST_ASSERT(SchedulerTestHarness::start_worker(server));
 
-        json body = {
-            {"model", "test"},
-            {"messages", json::array({{{"role", "user"}, {"content", "Say hello."}}})},
-            {"max_tokens", (int) reply.size()},
-            {"chat_template_kwargs", {{"enable_thinking", false}}},
-            {"tool_checks", false},
-        };
-        body[anthropic ? "stop_sequences" : "stop"] = json::array({"END"});
-        int sockets[2] = {-1, -1};
-        TEST_ASSERT(socketpair(AF_UNIX, SOCK_STREAM, 0, sockets) == 0);
-        TEST_ASSERT(SchedulerTestHarness::route(
-            server, sockets[0], anthropic ? "/v1/messages" : "/v1/chat/completions", body));
-        close(sockets[0]);
-        std::string wire;
-        char buf[4096];
-        ssize_t n = 0;
-        while ((n = read(sockets[1], buf, sizeof(buf))) > 0) wire.append(buf, (size_t) n);
-        close(sockets[1]);
-        const size_t body_at = wire.find("\r\n\r\n");
-        TEST_ASSERT_MSG(body_at != std::string::npos, wire);
-        const json response = json::parse(wire.substr(body_at + 4));
+        const json response = json::parse(stop_sequence_response(
+            server, (int) reply.size(), anthropic, false, "END"));
         const bool ok = anthropic
             ? response["stop_reason"] == "end_turn" && response["content"][0]["text"] == "Hello "
             : response["choices"][0]["finish_reason"] == "stop" &&
@@ -24452,6 +24454,82 @@ struct QueuedScriptedBackend : ScriptedReplyBackend {
 };
 
 }  // namespace
+
+#if !defined(_WIN32)
+TEST_CASE(ServerUnitFixture, test_serial_stop_sequence_ends_decode_before_cap) {
+    const auto path = write_thinking_tool_tokenizer_fixture();
+    Tokenizer tokenizer;
+    TEST_ASSERT(tokenizer.load_from_gguf(path.c_str()));
+    unlink(path.c_str());
+
+    // Inkling 2 and Qwen4Exp report Cancelled when emit() asks them to stop.
+    struct Backend : MockBackend {
+        std::vector<int32_t> reply;
+        size_t generated = 0;
+        std::optional<GenerateErrorCode> failure;
+
+        GenerateResult generate_impl(const GenerateRequest &, const DaemonIO & io) override {
+            GenerateResult result;
+            result.succeed();
+            for (const auto token : reply) {
+                result.tokens.push_back(token);
+                io.emit(token);
+                if (io.is_cancelled()) {
+                    result.fail(GenerateErrorCode::Cancelled);
+                    break;
+                }
+            }
+            generated = result.tokens.size();
+            if (failure) result.fail(*failure);
+            return result;
+        }
+    };
+    auto owner = std::make_unique<Backend>();
+    Backend & backend = *owner;
+    backend.reply = tokenizer.encode("Hello END and more text");
+    const int cap = (int) backend.reply.size();
+    const size_t through_stop = tokenizer.encode("Hello END").size();
+    LuceEngine engine(std::move(owner));
+    ServerConfig config;
+    config.arch = "qwen35";
+    config.max_ctx = 4096;
+    config.prefix_cache_cap = 0;
+    HttpServer server(engine, tokenizer, config);
+    TEST_ASSERT(SchedulerTestHarness::start_worker(server));
+
+    for (bool anthropic : {false, true}) {
+        const auto body = json::parse(stop_sequence_response(server, cap, anthropic, false, "END"));
+        CHECK(backend.generated == through_stop);
+        CHECK(!body.contains("error"));
+        if (body.contains("error")) continue;
+        CHECK(body["usage"][anthropic ? "output_tokens" : "completion_tokens"] == through_stop);
+        CHECK((anthropic ? body["content"][0]["text"] : body["choices"][0]["message"]["content"]) == "Hello ");
+    }
+
+    bool done = false;
+    const auto events = parse_chat_sse_payloads(stop_sequence_response(server, cap, false, true, "END"), &done);
+    CHECK(done && backend.generated == through_stop);
+    std::string content;
+    int stops = 0;
+    for (const auto & event : events) {
+        CHECK(!event.contains("error"));
+        if (!event.contains("choices") || event["choices"].empty()) continue;
+        const auto & choice = event["choices"][0];
+        content += choice["delta"].value("content", "");
+        if (choice["finish_reason"] == "stop") ++stops;
+    }
+    CHECK(content == "Hello " && stops == 1);
+
+    // No match: neither replay the text twice nor swallow backend errors.
+    const auto full = json::parse(stop_sequence_response(server, cap, false, false, "OTHER"));
+    CHECK(full["choices"][0]["message"]["content"] == "Hello END and more text");
+    CHECK(full["choices"][0]["finish_reason"] == "length");
+    backend.failure = GenerateErrorCode::Cancelled;
+    CHECK(json::parse(stop_sequence_response(server, cap, false, false, "OTHER")).contains("error"));
+    backend.failure = GenerateErrorCode::DecodeFailed;
+    CHECK(json::parse(stop_sequence_response(server, cap, false, false, "END"))["error"]["code"] == "decode_failed");
+}
+#endif
 
 // /v1/chat/completions with stream=true, tools, and tool_checks enabled
 // streams delta.reasoning_content live BEFORE the check gate completes, while
