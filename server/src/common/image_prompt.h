@@ -8,9 +8,11 @@
 
 namespace luce::common {
 
-// Most images one request may carry, for every vision backend and the HTTP
-// transport. Each image still has its own token and byte bounds.
 inline constexpr size_t MAX_REQUEST_IMAGES = 16;
+
+inline constexpr bool image_count_allowed(size_t count, size_t limit) {
+    return limit == 0 || count <= limit;
+}
 
 // Outcome of binding a request's images to its prompt. `busy` means the
 // request is valid but the backend already holds as many image requests as it

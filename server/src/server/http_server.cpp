@@ -3791,8 +3791,10 @@ bool HttpServer::handle_model_request(SocketHandle fd, ParsedRequest & req,
                 config_.image_input_enabled,
                 backend_.image_placeholder(),
                 backend_.image_part_separator()};
+            ImageInputLimits limits;
+            limits.image_count = config_.max_request_images;
             if (!prepare_request_images(req.messages, image_policy, normalized,
-                                        encoded_images, extraction_error)) {
+                                        encoded_images, extraction_error, limits)) {
                 send_error(fd, 400, extraction_error);
                 return true;
             }
@@ -3905,7 +3907,7 @@ bool HttpServer::handle_model_request(SocketHandle fd, ParsedRequest & req,
                 req.prompt_tokens, std::move(encoded_images),
                 uint64_t(std::max(0, config_.max_ctx)),
                 uint64_t(image_output_reserve(req.max_output, config_.hard_limit_reply_budget)),
-                req.images, image_error);
+                req.images, image_error, config_.max_request_images);
         if (image_status != ImagePrepareStatus::ok) {
             // A full image gate is capacity, not a bad request: clients retry 503.
             send_error(fd, image_status == ImagePrepareStatus::busy ? 503 : 400, image_error);

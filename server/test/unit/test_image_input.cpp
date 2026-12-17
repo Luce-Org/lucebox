@@ -84,6 +84,30 @@ int main() {
             check(images.empty() && normalized.is_null(), "failed extraction retains partial state");
         }
         ImageInputLimits limits;
+        json history = json::array();
+        const ImageRequestPolicy policy{true, true, IMAGE_PLACEHOLDER, ""};
+        for (size_t i = 0; i < 16; ++i)
+            history.push_back({{"role", "user"}, {"content", json::array({image_part(png)})}});
+        auto accepts = [&] {
+            return prepare_request_images(history, policy, normalized, images, error, limits);
+        };
+        check(accepts() && images.size() == 16, "default rejected 16 images");
+        const auto turn = history.front();
+        history.push_back(turn);
+        check(!accepts() && error == "too many images in request" && images.empty() && normalized.is_null(),
+              "default did not reject 17 images cleanly");
+        limits.image_count = 17;
+        check(accepts() && images.size() == 17, "configured limit rejected 17 images");
+        history.push_back(turn);
+        check(!accepts(), "configured limit accepted 18 images");
+        limits.image_count = 0;
+        check(accepts() && images.size() == 18, "zero still limits the image count");
+        limits.request_bytes = 18 * 8 - 1;
+        check(!accepts(), "zero bypassed the aggregate byte limit");
+        limits.request_bytes = 18 * 8;
+        limits.image_bytes = 7;
+        check(!accepts(), "zero bypassed the per-image byte limit");
+        limits = {};
         limits.image_count = 1;
         check(!extract_chat_images(messages, IMAGE_PLACEHOLDER, normalized, images, error, limits), "image count cap ignored");
         check(images.empty() && normalized.is_null(), "count cap published partial images");

@@ -19,7 +19,6 @@
 namespace luce::common {
 
 namespace {
-constexpr size_t MAX_IMAGES_PER_REQUEST = common::MAX_REQUEST_IMAGES;
 constexpr size_t kQwen4ExpVisionScratchReserve = 1024ull << 20;
 }  // namespace
 
@@ -67,7 +66,8 @@ ImagePrepareStatus Qwen4ExpBackend::prepare_images(std::vector<int32_t> & tokens
                                                    uint64_t context_capacity,
                                                    uint64_t output_reserve,
                                                    ImagePromptHandle & payload,
-                                                   std::string & error) const {
+                                                   std::string & error,
+                                                   size_t max_request_images) const {
     payload.reset();
     if (images.empty()) {
         // A pad typed into a text prompt would be embedded as an ordinary
@@ -82,7 +82,7 @@ ImagePrepareStatus Qwen4ExpBackend::prepare_images(std::vector<int32_t> & tokens
         error = "this model was started without --mmproj";
         return ImagePrepareStatus::invalid;
     }
-    if (images.size() > MAX_IMAGES_PER_REQUEST) {
+    if (!image_count_allowed(images.size(), max_request_images)) {
         error = "too many images in request";
         return ImagePrepareStatus::invalid;
     }

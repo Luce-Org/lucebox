@@ -1348,7 +1348,8 @@ DeepSeek4Backend::~DeepSeek4Backend() {
 ImagePrepareStatus DeepSeek4Backend::prepare_images(
         std::vector<int32_t> & tokens, std::vector<EncodedImage> images,
         uint64_t context_capacity, uint64_t output_reserve,
-        ImagePromptHandle & payload, std::string & error) const {
+        ImagePromptHandle & payload, std::string & error,
+        size_t max_request_images) const {
     if (images.empty()) {
         // With a projector loaded, a marker left in a text prompt would be
         // embedded as an ordinary token. Text-only backends skip the scan.
@@ -1369,7 +1370,7 @@ ImagePrepareStatus DeepSeek4Backend::prepare_images(
         return ImagePrepareStatus::invalid;
     }
     try {
-        if (images.size() > MAX_REQUEST_IMAGES) {
+        if (!image_count_allowed(images.size(), max_request_images)) {
             error = "too many images in request";
             return ImagePrepareStatus::invalid;
         }
@@ -1396,6 +1397,7 @@ ImagePrepareStatus DeepSeek4Backend::prepare_images(
             patches.push_back({processed.image.plan, std::move(processed.image.patches_bf16)});
         }
         vision::ImagePromptLimits limits;
+        limits.max_images = max_request_images;
         limits.context_capacity = context_capacity;
         limits.output_reserve = output_reserve;
         limits.max_expanded_tokens = std::min(context_capacity, vision::MAX_PREPARED_PROMPT_TOKENS);

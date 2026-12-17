@@ -291,6 +291,7 @@ struct ServerConfig {
     int         ddtree_budget       = 0;
     bool        speculative_enabled = false;
     bool        image_input_enabled = false;
+    size_t      max_request_images = MAX_REQUEST_IMAGES;
     bool        target_sharding     = false;
     // Prefill chunk size (bargs.chunk). Exposed at /props.runtime.chunk so
     // bench/snapshot tooling can capture the full server config — needed

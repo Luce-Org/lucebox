@@ -55,6 +55,16 @@ int main() {
         rejected(prepare_image_prompt({marker},{image},{},{129279,marker}),ImagePromptError::InvalidContract);
         rejected(prepare_image_prompt({marker},{image},{},{vocab,marker-1}),ImagePromptError::InvalidContract);
         rejected(prepare_image_prompt(std::vector<int32_t>(luce::common::MAX_REQUEST_IMAGES+1,marker),std::vector<ImagePatchInput>(luce::common::MAX_REQUEST_IMAGES+1,image)),ImagePromptError::ImageCount);
+        ImagePromptLimits limits;
+        const std::vector<int32_t> markers(17, marker);
+        const std::vector<ImagePatchInput> patches(17, image);
+        limits.max_images = 17;
+        check(bool(prepare_image_prompt(markers, patches, limits)), "17 images at configured limit");
+        limits.max_images = 0;
+        check(bool(prepare_image_prompt(markers, patches, limits)), "unlimited image count");
+        limits.context_capacity = 10;
+        limits.output_reserve = 0;
+        rejected(prepare_image_prompt(markers, patches, limits), ImagePromptError::ContextOverflow);
         auto bad=image; bad.plan.resized_width++;
         rejected(prepare_image_prompt({marker,marker},{image,bad}),ImagePromptError::InvalidPlan);
         bad=image; bad.plan.aligner_rows=2;

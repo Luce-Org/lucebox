@@ -205,7 +205,8 @@ public:
                                       uint64_t context_capacity,
                                       uint64_t output_reserve,
                                       ImagePromptHandle & payload,
-                                      std::string & error) const override;
+                                      std::string & error,
+                                      size_t max_request_images = MAX_REQUEST_IMAGES) const override;
     bool supports_remote_draft() const override { return true; }
     bool pflash_gives_candidate_scores() const override { return true; }
 

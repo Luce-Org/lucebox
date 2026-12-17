@@ -151,10 +151,12 @@ struct ModelBackend {
                                               uint64_t context_capacity,
                                               uint64_t output_reserve,
                                               ImagePromptHandle & payload,
-                                              std::string & error) const {
+                                              std::string & error,
+                                              size_t max_request_images = MAX_REQUEST_IMAGES) const {
         (void) tokens;
         (void) context_capacity;
         (void) output_reserve;
+        (void) max_request_images;
         if (!images.empty()) {
             error = "this backend does not support image input";
             return ImagePrepareStatus::invalid;

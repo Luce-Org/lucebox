@@ -106,6 +106,14 @@ static void test_prompt() {
     std::vector<int32_t> small = {1, PAD, PAD};
     check(!qwen35_expand_image_tokens(small, PAD, slots, 8, error), "expanded prompt must fit the limit");
     check(small == std::vector<int32_t>({1, PAD, PAD}), "a refused prompt is left unchanged");
+
+    std::vector<Qwen35ImageSlot> many_slots(17, {0, 2, 2});
+    std::vector<int32_t> many_tokens(17, PAD);
+    check(!qwen35_expand_image_tokens(many_tokens, PAD, many_slots, 67, error),
+          "17 images must still fit the context");
+    check(qwen35_expand_image_tokens(many_tokens, PAD, many_slots, 68, error) &&
+          many_tokens.size() == 68 && many_slots.back().begin == 64,
+          "17 images should expand at the exact context limit");
 }
 
 static void test_overwrite() {

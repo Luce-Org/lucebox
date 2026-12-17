@@ -14,10 +14,6 @@
 
 namespace luce::common {
 
-namespace {
-constexpr size_t MAX_IMAGES_PER_REQUEST = common::MAX_REQUEST_IMAGES;
-}
-
 bool Qwen35Backend::load_vision() {
     if (cfg_.mmproj_path.empty()) return true;
     if (w_.image_pad_id < 0) {
@@ -53,7 +49,8 @@ std::string Qwen35Backend::image_placeholder() const {
 
 ImagePrepareStatus Qwen35Backend::prepare_images(std::vector<int32_t> & tokens, std::vector<EncodedImage> images,
                                    uint64_t context_capacity, uint64_t output_reserve,
-                                   ImagePromptHandle & payload, std::string & error) const {
+                                   ImagePromptHandle & payload, std::string & error,
+                                   size_t max_request_images) const {
     payload.reset();
     if (images.empty()) {
         // A pad typed into a text prompt would be embedded as an ordinary
@@ -65,7 +62,7 @@ ImagePrepareStatus Qwen35Backend::prepare_images(std::vector<int32_t> & tokens, 
         return ImagePrepareStatus::ok;
     }
     if (!image_input_) { error = "this model was started without --mmproj"; return ImagePrepareStatus::invalid; }
-    if (images.size() > MAX_IMAGES_PER_REQUEST) { error = "too many images in request"; return ImagePrepareStatus::invalid; }
+    if (!image_count_allowed(images.size(), max_request_images)) { error = "too many images in request"; return ImagePrepareStatus::invalid; }
     try {
         auto prompt = std::make_shared<Qwen35ImagePrompt>();
         prompt->owner = this;
