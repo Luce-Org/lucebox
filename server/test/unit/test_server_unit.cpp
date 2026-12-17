@@ -76,6 +76,7 @@
 #include <stdexcept>
 #include <functional>
 #include <map>
+#include <optional>
 #include <string>
 #include <unordered_set>
 #include <type_traits>
@@ -24511,12 +24512,32 @@ TEST_CASE(ServerUnitFixture, test_serial_stop_sequence_ends_decode_before_cap) {
     CHECK(done && backend.generated == through_stop);
     std::string content;
     int stops = 0;
+    int usage = 0;
     for (const auto & event : events) {
         CHECK(!event.contains("error"));
+        if (event.contains("usage") && !event["usage"].is_null()) {
+            usage = event["usage"].at("completion_tokens");
+        }
         if (!event.contains("choices") || event["choices"].empty()) continue;
         const auto & choice = event["choices"][0];
         content += choice["delta"].value("content", "");
         if (choice["finish_reason"] == "stop") ++stops;
+    }
+    CHECK(content == "Hello " && stops == 1);
+    CHECK(usage == (int) through_stop);
+
+    const auto messages = parse_named_sse_events(stop_sequence_response(server, cap, true, true, "END"));
+    CHECK(backend.generated == through_stop);
+    CHECK(!messages.empty() && messages.back().first == "message_stop");
+    content.clear();
+    stops = 0;
+    for (const auto & [name, event] : messages) {
+        CHECK(name != "error");
+        if (name == "content_block_delta") content += event.at("delta").value("text", "");
+        if (name == "message_delta") {
+            CHECK(event.at("usage").at("output_tokens") == through_stop);
+            if (event.at("delta").at("stop_reason") == "end_turn") ++stops;
+        }
     }
     CHECK(content == "Hello " && stops == 1);
 
