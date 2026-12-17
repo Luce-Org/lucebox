@@ -458,7 +458,7 @@ static ggml_tensor * ds4_fused_weights_for_selected(
         const DeepSeek4Layer & L,
         ggml_tensor * selected,
         int n_tokens) {
-    ggml_tensor * logits = ggml_mul_mat(ctx, L.ffn_gate_inp, cur);
+    ggml_tensor * logits = lora_mul_mat(ctx, w.lora.get(), L.ffn_gate_inp, cur);
     ggml_tensor * probs = ggml_sqrt(ctx, ggml_softplus(ctx, logits));
     ggml_tensor * probs_3d = ggml_reshape_3d(
         ctx, probs, 1, w.n_expert, n_tokens);
@@ -582,7 +582,8 @@ static bool ds4_build_fused_verify_graph(
                 ? 1 : std::min(DEEPSEEK4_MAX_MOE_ROWS_PER_PART, active_rows);
         }
     }
-    const size_t graph_capacity = q > 8 ? 131072u : 65536u;
+    const size_t lora_extra = lora_extra_graph_nodes(w.lora.get()) * (size_t) std::max(2, 2 * q + 2);
+    const size_t graph_capacity = (q > 8 ? 131072u : 65536u) + lora_extra;
     std::array<ggml_backend_t, 3> sched_backends{};
     if (hybrid) {
         sched_backends = {backend, hybrid->cold_backend, hybrid->cpu_backend};
@@ -629,7 +630,9 @@ static bool ds4_build_fused_verify_graph(
     // metadata.  Keeping 32 MiB leaves nearly 5x headroom while avoiding the
     // cost (and retained UMA footprint) of zero-filling 256 MiB for every
     // compressor-boundary shape in the cache.
-    const size_t arena_size = 32u * 1024 * 1024;
+    const size_t arena_size = 32u * 1024 * 1024 +
+                              lora_extra * ggml_tensor_overhead() * 4 +
+                              (lora_extra > 0 ? ggml_graph_overhead_custom(lora_extra, false) : 0);
     if (fg.sg.meta_arena.size() < arena_size) fg.sg.meta_arena.resize(arena_size);
     const auto arena_t1 = Ds4TimingClock::now();
     ggml_init_params params{};
@@ -870,6 +873,7 @@ static bool ds4_build_fused_verify_graph(
         for (int e = 0; e < engram->n_layers(); ++e) {
             const int il_e = engram->layer_id(e);
             const DeepSeek4Layer & Le = w.layers[(size_t) il_e];
+            if (w.lora && w.lora->has(Le.engram_wkv)) continue;
             const int64_t rows = Le.engram_wkv ? Le.engram_wkv->ne[1] : 0;
             const int n_chunks = (int) ((rows + chunk_rows - 1) / chunk_rows);
             // Chunks fill the layers just before il_e, the last chunk last.
@@ -927,7 +931,7 @@ static bool ds4_build_fused_verify_graph(
                 }
             }
             ggml_tensor * updated = deepseek4_build_engram_apply(ctx, h3, keys, L, n_embd, n_hc, w.rms_eps,
-                                                                 nullptr, kv_pre);
+                                                                 nullptr, kv_pre, nullptr, w.lora.get());
             if (!updated) return false;
             hc_cur = ggml_reshape_2d(ctx, updated, (int64_t) n_embd * n_hc, q);
         }
@@ -973,9 +977,9 @@ static bool ds4_build_fused_verify_graph(
                 L.attn_compressor_kv->type == GGML_TYPE_Q4_0_ROCMFP4_FAST &&
                 L.attn_compressor_gate->type == GGML_TYPE_Q4_0_ROCMFP4_FAST) {
                 batched_proj.compressor_kv = ds4_mul_mat_columns(
-                    ctx, L.attn_compressor_kv, attn_normed, projection_columns);
+                    ctx, L.attn_compressor_kv, attn_normed, projection_columns, w.lora.get());
                 batched_proj.compressor_score = ds4_mul_mat_columns(
-                    ctx, L.attn_compressor_gate, attn_normed, projection_columns);
+                    ctx, L.attn_compressor_gate, attn_normed, projection_columns, w.lora.get());
             }
             build_mla_qkv_rope(
                 ctx, batched_proj, w, ds4_rope_params(w, ratio), q,
@@ -1344,8 +1348,8 @@ static bool ds4_build_fused_verify_graph(
             L.attn_compressor_kv->type == GGML_TYPE_F16 &&
             L.attn_compressor_gate->type == GGML_TYPE_F16 &&
             deepseek4_is_kv_source(w, il) && !batched_lanes.compressor_kv) {
-            batched_lanes.compressor_kv = ggml_mul_mat(ctx, L.attn_compressor_kv, normed_all);
-            batched_lanes.compressor_score = ggml_mul_mat(ctx, L.attn_compressor_gate, normed_all);
+            batched_lanes.compressor_kv = lora_mul_mat(ctx, w.lora.get(), L.attn_compressor_kv, normed_all);
+            batched_lanes.compressor_score = lora_mul_mat(ctx, w.lora.get(), L.attn_compressor_gate, normed_all);
         }
         if (lane_batch && ratio == 1 && ex.pos_rows && attn_lane_q == 1 &&
             L.attn_compressor_kv && deepseek4_is_kv_source(w, il)) {
@@ -1369,7 +1373,8 @@ static bool ds4_build_fused_verify_graph(
                                   bi64, bi32, &batched_comp_source, nullptr,
                                   normed_all, q, kv_start, false, nullptr, false,
                                   nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,
-                                  latent_index, b0.index_comp_kv, &batched_index_source);
+                                  latent_index, b0.index_comp_kv, &batched_index_source,
+                                  w.lora.get());
             if (!bi32.empty() || !bi64.empty()) {
                 std::fprintf(stderr,
                     "[ds4-fused-verify] layer %d: lane batch compressor took dynamic inputs\n", il);
@@ -2044,7 +2049,7 @@ static bool ds4_build_fused_verify_graph(
         ggml_set_output(ex.argmax);
         ggml_build_forward_expand(gf, ex.argmax);
     } else {
-        fg.logits = ds4_mul_mat_columns(ctx, w.output, out_normed, projection_columns);   // [n_vocab, q]
+        fg.logits = ds4_mul_mat_columns(ctx, w.output, out_normed, projection_columns, w.lora.get());   // [n_vocab, q]
         ggml_set_output(fg.logits);
         ggml_build_forward_expand(gf, fg.logits);
     }

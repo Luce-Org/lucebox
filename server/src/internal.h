@@ -9,6 +9,7 @@
 #include <cstdint>
 #include <memory>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 #if defined(_WIN32)
@@ -33,6 +34,7 @@
 namespace luce::common {
 
 struct MoeHybridStorage;
+struct LoraWeights;
 
 // Single source of truth for error reporting.
 // All loaders / graph builders push into this via set_last_error(...).
@@ -183,6 +185,7 @@ struct CpuEmbedder {
     uint64_t         tok_embd_source_offset = 0;
 
     ~CpuEmbedder();
+    void reset();
     // Dequantize N rows specified by `ids` into `out_f32` (shape [n_embd, n]).
     // Values are written contiguously row-major (n_embd fast axis).
     bool embed(const int32_t * ids, int n, float * out_f32) const;
@@ -204,6 +207,7 @@ struct TargetWeights {
     ggml_tensor * out_norm = nullptr;        // [hidden]
     ggml_tensor * output   = nullptr;        // [hidden, vocab]  (lm_head)
     std::shared_ptr<MoeHybridStorage> moe_hybrid; // optional hybrid storage (hot/cold expert split)
+    std::shared_ptr<LoraWeights> lora;            // optional runtime LoRA adapters (--lora)
 
     // Metadata from GGUF (validated at load time)
     int full_attention_interval = 4;
@@ -326,6 +330,15 @@ bool load_bailingmoe3_gguf(const std::string & path,
                            TargetWeights & out);
 
 void free_target_weights(TargetWeights & w);
+
+// Map canonical GGUF tensor names to LoRA-enabled 2D/3D base weights in `w`.
+// For layer-split shards, restrict to [layer_begin, layer_end) and pass
+// include_output=true only on the shard that owns the LM head.
+std::unordered_map<std::string, const ggml_tensor *> build_qwen35_lora_target_map(
+    const TargetWeights & w,
+    int layer_begin = 0,
+    int layer_end = -1,
+    bool include_output = true);
 
 // ─── Draft weights (z-lab DFlash, bf16) ───────────────────────────
 

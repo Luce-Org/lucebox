@@ -40,6 +40,7 @@
 #include "qwen35moe_ffn.h"
 #include "glue_fusions.h"
 #include "common/chain_rollback_policy.h"
+#include "common/lora.h"
 #include "common/batching/paged_kv_pool.h"
 #include "common/kv_rotation.h"
 #include "common/kvflash_query_capture.h"
@@ -1099,8 +1100,10 @@ bool ensure_ssm_snapshot(TargetCache & c, ggml_backend_t backend) {
 
 // gate|up stack (glue_fusions.h): whether this layer's FFN
 // runs one GEMM over the loader's ffn_gate|ffn_up stack at this width.
-static bool glue_gate_up_stack(const TargetLayer & L, ggml_backend_t backend, int n_tokens) {
+static bool glue_gate_up_stack(const TargetWeights & w, const TargetLayer & L,
+                               ggml_backend_t backend, int n_tokens) {
     if (!luce::qwen35::glue::gate_up_stack_on()) return false;
+    if (w.lora && (w.lora->has(L.w_gate) || w.lora->has(L.w_up))) return false;
     luce::qwen35::glue::GateUpFacts f;
     f.stacked = L.ffn_gate_up != nullptr && L.w_gate != nullptr;
     f.unit_scales = L.w_gate_s == 1.0f && L.w_up_s == 1.0f;
@@ -1113,6 +1116,7 @@ static bool glue_gate_up_stack(const TargetLayer & L, ggml_backend_t backend, in
 }
 
 static ggml_tensor * build_swiglu_ffn(ggml_context * ctx, ggml_tensor * cur,
+                                      const TargetWeights & w,
                                       const TargetLayer & L, bool stack_gate_up = false) {
     if (stack_gate_up) {
         // gate|up stack: one GEMM over the zero-copy
@@ -1126,22 +1130,26 @@ static ggml_tensor * build_swiglu_ffn(ggml_context * ctx, ggml_tensor * cur,
         const size_t e = ggml_element_size(gu_all);
         ggml_tensor * gate = ggml_view_2d(ctx, gu_all, n_ff, gu_all->ne[1], gu_all->nb[1], 0);
         ggml_tensor * up   = ggml_view_2d(ctx, gu_all, n_ff, gu_all->ne[1], gu_all->nb[1], (size_t) n_ff * e);
-        return apply_scale2(ctx, ggml_mul_mat(ctx, L.w_down, ggml_swiglu_split(ctx, gate, up)), L.w_down_s);
+        ggml_tensor * gu   = ggml_swiglu_split(ctx, gate, up);
+        ggml_tensor * down = apply_scale2(ctx, ggml_mul_mat(ctx, L.w_down, gu), L.w_down_s);
+        return lora_apply(ctx, w.lora.get(), L.w_down, gu, down);
     }
     ggml_tensor * gate = ggml_mul_mat(ctx, L.w_gate, cur);   // [inter, n_tokens]
     ggml_tensor * up   = ggml_mul_mat(ctx, L.w_up, cur);
+    const bool has_ffn_lora = w.lora && (w.lora->has(L.w_gate) || w.lora->has(L.w_up));
     ggml_tensor * gu;
-    if (L.w_gate_s == 1.0f && L.w_up_s == 1.0f) {
+    if (L.w_gate_s == 1.0f && L.w_up_s == 1.0f && !has_ffn_lora) {
         // GLU node right after the two matmuls: the CUDA/HIP backend fuses
         // mul_mat(gate) + mul_mat(up) + swiglu into a single vector kernel
         // for single-token decode.
         gu = ggml_swiglu_split(ctx, gate, up);
     } else {
-        gate = ggml_silu(ctx, apply_scale2(ctx, gate, L.w_gate_s));
-        up   = apply_scale2(ctx, up, L.w_up_s);
-        gu   = ggml_mul(ctx, gate, up);
+        gate = lora_apply(ctx, w.lora.get(), L.w_gate, cur, apply_scale2(ctx, gate, L.w_gate_s));
+        up   = lora_apply(ctx, w.lora.get(), L.w_up,   cur, apply_scale2(ctx, up,   L.w_up_s));
+        gu   = ggml_mul(ctx, ggml_silu(ctx, gate), up);
     }
-    return apply_scale2(ctx, ggml_mul_mat(ctx, L.w_down, gu), L.w_down_s);                  // [hidden, n_tokens]
+    ggml_tensor * down = apply_scale2(ctx, ggml_mul_mat(ctx, L.w_down, gu), L.w_down_s);     // [hidden, n_tokens]
+    return lora_apply(ctx, w.lora.get(), L.w_down, gu, down);
 }
 
 // Full-attention block (matches llama.cpp's build_layer_attn for qwen35)
@@ -1204,7 +1212,9 @@ static ggml_tensor * build_full_attn_block(
     const int n_head_kv = w.n_head_kv;
     const int q_dim = head_dim * n_head;
     // ── Q projection (packed Q || gate), shape [2*q_dim, n_tokens]
-    ggml_tensor * QG = apply_scale2(ctx, ggml_mul_mat(ctx, L.wq, cur), L.wq_s);
+    ggml_tensor * QG = lora_apply(
+        ctx, w.lora.get(), L.wq, cur,
+        apply_scale2(ctx, ggml_mul_mat(ctx, L.wq, cur), L.wq_s));
     // Reshape to [head_dim*2, n_head, n_tokens] so we can view the Q and gate halves
     QG = ggml_reshape_3d(ctx, QG, head_dim * 2, n_head, n_tokens);
 
@@ -1226,8 +1236,12 @@ static ggml_tensor * build_full_attn_block(
     gate = ggml_cont_2d(ctx, gate, q_dim, n_tokens);  // [q_dim, n_tokens]
 
     // ── K and V projections
-    ggml_tensor * Kcur = apply_scale2(ctx, ggml_mul_mat(ctx, L.wk, cur), L.wk_s);
-    ggml_tensor * Vcur = apply_scale2(ctx, ggml_mul_mat(ctx, L.wv, cur), L.wv_s);
+    ggml_tensor * Kcur = lora_apply(
+        ctx, w.lora.get(), L.wk, cur,
+        apply_scale2(ctx, ggml_mul_mat(ctx, L.wk, cur), L.wk_s));
+    ggml_tensor * Vcur = lora_apply(
+        ctx, w.lora.get(), L.wv, cur,
+        apply_scale2(ctx, ggml_mul_mat(ctx, L.wv, cur), L.wv_s));
 
     Kcur = ggml_reshape_3d(ctx, Kcur, head_dim, n_head_kv, n_tokens);
     Kcur = rms_norm_mul(ctx, Kcur, L.k_norm, w.rms_eps);
@@ -1534,8 +1548,8 @@ static ggml_tensor * build_full_attn_block(
     attn = ggml_mul(ctx, attn, gate_sig);
 
     // ── Output projection
-    attn = apply_scale2(ctx, ggml_mul_mat(ctx, L.wo, attn), L.wo_s);
-    return attn;
+    ggml_tensor * attn_proj = apply_scale2(ctx, ggml_mul_mat(ctx, L.wo, attn), L.wo_s);
+    return lora_apply(ctx, w.lora.get(), L.wo, attn, attn_proj);
 }
 
 // Gated DeltaNet block using the fused ggml_gated_delta_net primitive.
@@ -1663,7 +1677,10 @@ static ggml_tensor * build_delta_net_block(
     // qkv_2d is then a strided column view of the stacked result.
     ggml_tensor * qkv_2d = nullptr;
     ggml_tensor * z = nullptr;
-    const bool stacked_qkv_z = L.wqkv_z && L.wqkv_s == 1.0f && L.wqkv_gate_s == 1.0f;
+    const bool has_qkv_z_lora =
+        w.lora && (w.lora->has(L.wqkv) || w.lora->has(L.wqkv_gate));
+    const bool stacked_qkv_z =
+        L.wqkv_z && L.wqkv_s == 1.0f && L.wqkv_gate_s == 1.0f && !has_qkv_z_lora;
     if (stacked_qkv_z) {
         const int64_t n_z = L.wqkv_gate->ne[1];
         ggml_tensor * qkvz = ggml_mul_mat(ctx, L.wqkv_z, cur);   // [n_z + conv_channels, n_tokens]
@@ -1671,8 +1688,10 @@ static ggml_tensor * build_delta_net_block(
         z      = ggml_view_2d(ctx, qkvz, n_z, n_tokens, qkvz->nb[1], 0);
         qkv_2d = ggml_view_2d(ctx, qkvz, conv_channels, n_tokens, qkvz->nb[1], (size_t)n_z * e);
     } else {
-        qkv_2d = apply_scale2(ctx, ggml_mul_mat(ctx, L.wqkv, cur), L.wqkv_s);
-        z      = apply_scale2(ctx, ggml_mul_mat(ctx, L.wqkv_gate, cur), L.wqkv_gate_s);
+        qkv_2d = lora_apply(ctx, w.lora.get(), L.wqkv, cur,
+                            apply_scale2(ctx, ggml_mul_mat(ctx, L.wqkv, cur), L.wqkv_s));
+        z      = lora_apply(ctx, w.lora.get(), L.wqkv_gate, cur,
+                            apply_scale2(ctx, ggml_mul_mat(ctx, L.wqkv_gate, cur), L.wqkv_gate_s));
     }
 
     // beta  = ssm_beta @ cur           [dt_rank, n_tokens]
@@ -1681,15 +1700,20 @@ static ggml_tensor * build_delta_net_block(
     ggml_tensor * beta_2d = nullptr;
     ggml_tensor * alpha_2d = nullptr;
     ggml_tensor * ba = nullptr;
-    const bool stacked_ba = L.ssm_ba && L.ssm_beta_s == 1.0f && L.ssm_alpha_s == 1.0f;
+    const bool has_ba_lora =
+        w.lora && (w.lora->has(L.ssm_beta) || w.lora->has(L.ssm_alpha));
+    const bool stacked_ba =
+        L.ssm_ba && L.ssm_beta_s == 1.0f && L.ssm_alpha_s == 1.0f && !has_ba_lora;
     if (stacked_ba) {
         ba = ggml_mul_mat(ctx, L.ssm_ba, cur);     // [2 * dt_rank, n_tokens]
         const size_t e = ggml_element_size(ba);
         beta_2d = contig(ggml_view_2d(ctx, ba, num_v_heads, n_tokens, ba->nb[1], 0));
         alpha_2d = contig(ggml_view_2d(ctx, ba, num_v_heads, n_tokens, ba->nb[1], (size_t)num_v_heads * e));
     } else {
-        beta_2d = apply_scale2(ctx, ggml_mul_mat(ctx, L.ssm_beta, cur), L.ssm_beta_s);
-        alpha_2d = apply_scale2(ctx, ggml_mul_mat(ctx, L.ssm_alpha, cur), L.ssm_alpha_s);
+        beta_2d = lora_apply(ctx, w.lora.get(), L.ssm_beta, cur,
+                             apply_scale2(ctx, ggml_mul_mat(ctx, L.ssm_beta, cur), L.ssm_beta_s));
+        alpha_2d = lora_apply(ctx, w.lora.get(), L.ssm_alpha, cur,
+                              apply_scale2(ctx, ggml_mul_mat(ctx, L.ssm_alpha, cur), L.ssm_alpha_s));
     }
 
     // Fused kernels (single-sequence chain path only): the conv step and the
@@ -2375,7 +2399,9 @@ after_delta_net:
     for (int si = 1; si < n_segs; si++) {
         flat_all = ggml_concat(ctx, flat_all, flat[(size_t)si], 1);
     }
-    ggml_tensor * out = apply_scale2(ctx, ggml_mul_mat(ctx, L.ssm_out, flat_all), L.ssm_out_s);
+    ggml_tensor * out = lora_apply(
+        ctx, w.lora.get(), L.ssm_out, flat_all,
+        apply_scale2(ctx, ggml_mul_mat(ctx, L.ssm_out, flat_all), L.ssm_out_s));
     out = ggml_reshape_2d(ctx, out, w.n_embd, n_tokens);
     return out;
 }
@@ -2465,7 +2491,7 @@ static ggml_tensor * build_single_layer(
     ggml_tensor * moe_selected = nullptr;
     ggml_tensor * ffn  = L.ffn_gate_inp
         ? build_qwen35moe_ffn(ctx, post, w, L, &moe_selected)
-        : build_swiglu_ffn(ctx, post, L, glue_gate_up_stack(L, cache.backend, (int) post->ne[1]));
+        : build_swiglu_ffn(ctx, post, w, L, glue_gate_up_stack(w, L, cache.backend, (int) post->ne[1]));
     if (moe_selected_out) {
         *moe_selected_out = moe_selected;
     }
@@ -2743,7 +2769,7 @@ QwenGraphOutputs build_qwen35_graph_causal(
         ggml_tensor * ffn = L.ffn_gate_inp
             ? build_qwen35moe_ffn(ctx, post, w, L,
                                   in.capture_moe_router ? &moe_selected : nullptr)
-            : build_swiglu_ffn(ctx, post, L, glue_gate_up_stack(L, cache.backend, (int) post->ne[1]));
+            : build_swiglu_ffn(ctx, post, w, L, glue_gate_up_stack(w, L, cache.backend, (int) post->ne[1]));
         if (in.capture_moe_router && moe_selected) {
             ggml_set_output(moe_selected);
             og_early.moe_selected[(size_t)il] = moe_selected;
@@ -2839,7 +2865,7 @@ QwenGraphOutputs build_qwen35_graph_causal(
                                (size_t)(n_tokens - in.logits_tail_rows) *
                                    out->nb[1]);
         }
-        logits = ggml_mul_mat(ctx, w.output, out);
+        logits = lora_mul_mat(ctx, w.lora.get(), w.output, out);
         ggml_set_name(logits, "logits");
         ggml_build_forward_expand(gf, logits);
     } else if (!w.output) {

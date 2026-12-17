@@ -2,6 +2,7 @@
 
 #include "layer_split_forward.h"
 #include "common/ggml_graph_precision.h"
+#include "common/lora.h"
 #include "internal.h"
 #include "graph_builders.h"
 #include "common/dflash/dflash_feature_ring.h"
@@ -114,8 +115,10 @@ bool compute_target_split_projection(
         std::vector<int32_t> * argmax_out,
         std::vector<float> * logits_out) {
     step_graph_free(sg);
+    const int graph_cap = 1024 + lora_extra_graph_nodes_for(w.lora.get(), w.output);
     ggml_init_params ip{};
-    ip.mem_size = 256 * 1024 * 1024;
+    ip.mem_size = 256 * 1024 * 1024 + lora_extra_meta_bytes_for(w.lora.get(), w.output) +
+                  ggml_graph_overhead_custom((size_t)graph_cap, false);
     ip.mem_buffer = nullptr;
     ip.no_alloc = true;
     sg.ctx = ggml_init(ip);
@@ -125,9 +128,9 @@ bool compute_target_split_projection(
         sg.ctx, act, hidden, n_tokens, act->nb[1],
         (size_t)token_offset * act->nb[1]);
     ggml_tensor * normed = ggml_rms_norm(
-        sg.ctx, rms_norm_input_f32(sg.ctx, act_view), LUCE_RMS_EPS);
+        sg.ctx, rms_norm_input_f32(sg.ctx, act_view), w.rms_eps);
     normed = ggml_mul(sg.ctx, normed, graph_tensor_f32(sg.ctx, w.out_norm));
-    ggml_tensor * logits = ggml_mul_mat(sg.ctx, w.output, normed);
+    ggml_tensor * logits = lora_mul_mat(sg.ctx, w.lora.get(), w.output, normed);
     ggml_set_name(logits, "target_split_logits");
     sg.logits = logits;
     if (argmax_out) {
@@ -138,7 +141,7 @@ bool compute_target_split_projection(
     if (logits_out) {
         ggml_set_output(sg.logits);
     }
-    sg.gf = ggml_new_graph_custom(sg.ctx, 1024, false);
+    sg.gf = ggml_new_graph_custom(sg.ctx, (size_t)graph_cap, false);
     if (argmax_out) ggml_build_forward_expand(sg.gf, sg.argmax_tokens);
     if (logits_out) ggml_build_forward_expand(sg.gf, sg.logits);
     if (!sg.alloc) {

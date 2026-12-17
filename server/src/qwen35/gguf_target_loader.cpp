@@ -47,6 +47,7 @@
 #include "qwen35_image_prompt.h"
 #include "common/derived_scalars.h"
 #include "common/gguf_inspect.h"
+#include "common/lora.h"
 #include "common/layer_split_utils.h"
 #include "common/gguf_mmap.h"
 #include "common/parallel_upload.h"
@@ -76,16 +77,33 @@
 
 namespace luce::common {
 
-// CpuEmbedder destructor + embed() method
-CpuEmbedder::~CpuEmbedder() {
+// CpuEmbedder destructor + reset() + embed()
+void CpuEmbedder::reset() {
 #if defined(_WIN32)
-    if (mmap_addr)                         UnmapViewOfFile(mmap_addr);
-    if (mmap_hmap)                         CloseHandle(mmap_hmap);
+    if (mmap_addr)                          UnmapViewOfFile(mmap_addr);
+    if (mmap_hmap)                          CloseHandle(mmap_hmap);
     if (mmap_hfile != INVALID_HANDLE_VALUE) CloseHandle(mmap_hfile);
+    mmap_hfile = INVALID_HANDLE_VALUE;
+    mmap_hmap  = nullptr;
 #else
     if (mmap_addr) ::munmap(mmap_addr, mmap_len);
     if (mmap_fd >= 0) ::close(mmap_fd);
+    mmap_fd = -1;
 #endif
+    mmap_addr = nullptr;
+    mmap_len  = 0;
+    tok_embd_bytes = nullptr;
+    tok_embd_type  = GGML_TYPE_COUNT;
+    n_embd    = 0;
+    n_vocab   = 0;
+    row_bytes = 0;
+    tok_embd_owned.clear();
+    tok_embd_source_id = {};
+    tok_embd_source_offset = 0;
+}
+
+CpuEmbedder::~CpuEmbedder() {
+    reset();
 }
 
 bool CpuEmbedder::embed(const int32_t * ids, int n, float * out_f32) const {
@@ -1281,12 +1299,79 @@ void free_target_weights(TargetWeights & w) {
     if (w.stack_ctx) { ggml_free(w.stack_ctx);    w.stack_ctx = nullptr; }
     if (w.gate_buf)  { ggml_backend_buffer_free(w.gate_buf); w.gate_buf = nullptr; }
     if (w.gate_ctx)  { ggml_free(w.gate_ctx);     w.gate_ctx = nullptr; }
-    // CpuEmbedder destructor handles the mmap automatically.
+    // Keep embedder.tok_embd_owned intact across park/unpark so reinstate can
+    // reuse it without disk I/O; CpuEmbedder::~CpuEmbedder() frees it on destruction.
     w.moe_hybrid.reset();
+    w.lora.reset();
     w.layers.clear();
     w.tok_embd = nullptr;
     w.out_norm = nullptr;
     w.output   = nullptr;
+}
+
+std::unordered_map<std::string, const ggml_tensor *> build_qwen35_lora_target_map(
+    const TargetWeights & w,
+    int layer_begin,
+    int layer_end,
+    bool include_output) {
+    std::unordered_map<std::string, const ggml_tensor *> map;
+    if (include_output && w.output) {
+        map.emplace("output.weight", w.output);
+    }
+    char name[128];
+    auto add_layer_tensor = [&](int il, const char * suffix, const ggml_tensor * t) {
+        if (!t) return;
+        std::snprintf(name, sizeof(name), "blk.%d.%s", il, suffix);
+        map.emplace(name, t);
+    };
+    const int n_layers = (int)w.layers.size();
+    const int lo = std::max(0, layer_begin);
+    const int hi = (layer_end < 0) ? n_layers : std::min(layer_end, n_layers);
+    for (int il = lo; il < hi; ++il) {
+        const TargetLayer & L = w.layers[(size_t)il];
+        const bool is_attn =
+            (w.full_attention_interval > 0) && (((il + 1) % w.full_attention_interval) == 0);
+        const bool is_moe_layer = w.is_moe && (il >= w.n_layer_dense_lead);
+        if (is_attn) {
+            // Full attention
+            add_layer_tensor(il, "attn_q.weight",      L.wq);
+            add_layer_tensor(il, "attn_k.weight",      L.wk);
+            add_layer_tensor(il, "attn_v.weight",      L.wv);
+            add_layer_tensor(il, "attn_output.weight", L.wo);
+        } else {
+            // Gated DeltaNet
+            add_layer_tensor(il, "attn_qkv.weight",    L.wqkv);
+            add_layer_tensor(il, "attn_gate.weight",   L.wqkv_gate);
+            add_layer_tensor(il, "ssm_beta.weight",    L.ssm_beta);
+            add_layer_tensor(il, "ssm_alpha.weight",   L.ssm_alpha);
+            add_layer_tensor(il, "ssm_out.weight",     L.ssm_out);
+        }
+        if (!is_moe_layer) {
+            // Dense FFN
+            add_layer_tensor(il, "ffn_gate.weight",    L.w_gate);
+            add_layer_tensor(il, "ffn_up.weight",      L.w_up);
+            add_layer_tensor(il, "ffn_down.weight",    L.w_down);
+        } else if (!w.moe_hybrid) {
+            // All-hot MoE 2D + 3D projections (qwen35moe_ffn.cpp). When hybrid hot/cold
+            // split is active, FFN runs in moe_hybrid_ffn_eval.cpp, so leave those
+            // out to fail fast instead of silently dropping adapters targeting them.
+            add_layer_tensor(il, "ffn_gate_inp.weight",       L.ffn_gate_inp);
+            if (L.ffn_gate_up_exps) {
+                add_layer_tensor(il, "ffn_gate_up_exps.weight", L.ffn_gate_up_exps);
+            } else {
+                add_layer_tensor(il, "ffn_gate_exps.weight",    L.ffn_gate_exps);
+                add_layer_tensor(il, "ffn_up_exps.weight",      L.ffn_up_exps);
+            }
+            add_layer_tensor(il, "ffn_down_exps.weight",      L.ffn_down_exps);
+            if (L.ffn_up_shexp && L.ffn_gate_shexp && L.ffn_down_shexp) {
+                add_layer_tensor(il, "ffn_gate_shexp.weight",     L.ffn_gate_shexp);
+                add_layer_tensor(il, "ffn_up_shexp.weight",       L.ffn_up_shexp);
+                add_layer_tensor(il, "ffn_down_shexp.weight",     L.ffn_down_shexp);
+                add_layer_tensor(il, "ffn_gate_inp_shexp.weight", L.ffn_gate_inp_shexp);
+            }
+        }
+    }
+    return map;
 }
 
 } // namespace luce::common

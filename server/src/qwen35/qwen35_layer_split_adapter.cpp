@@ -8,6 +8,7 @@
 #include "common/dflash/dflash_spec_decode.h"
 #include "common/gguf_inspect.h"
 #include "common/layer_split_utils.h"
+#include "common/lora.h"
 #include "common/sampler.h"
 #include "common/layer_split_runtime.h"
 #include "common/snapshot_backend.h"
@@ -78,6 +79,27 @@ bool Qwen35LayerSplitAdapter::init() {
                                       shard.weights)) {
             std::fprintf(stderr, "[target-split] load gpu=%d: %s\n",
                          shard.gpu, luce_last_error());
+            return false;
+        }
+    }
+    if (!cfg_.loras.empty()) {
+        std::vector<LoraShardTarget> lora_shards;
+        lora_shards.reserve(shards_.size());
+        for (size_t i = 0; i < shards_.size(); ++i) {
+            auto & shard = shards_[i];
+            const bool is_last = (i + 1 == shards_.size());
+            lora_shards.push_back(LoraShardTarget{
+                build_qwen35_lora_target_map(shard.weights, shard.layer_begin,
+                                             shard.layer_end, is_last),
+                shard.backend,
+                &shard.weights.lora,
+            });
+        }
+        std::string lora_err;
+        if (!load_lora_adapters_sharded(cfg_.loras, "qwen35", lora_shards,
+                                        lora_digests_, lora_err)) {
+            std::fprintf(stderr, "[target-split] LoRA load failed: %s\n",
+                         lora_err.c_str());
             return false;
         }
     }
@@ -284,6 +306,11 @@ void Qwen35LayerSplitAdapter::kvflash_maybe_reselect(int generated) {
 }
 
 bool Qwen35LayerSplitAdapter::init_mixed_target_split() {
+    if (!cfg_.loras.empty()) {
+        std::fprintf(stderr,
+            "[target-split] --lora is not supported with remote target shard IPC\n");
+        return false;
+    }
     if (!cfg_.remote_target_shard.enabled() ||
         cfg_.device.layer_split_gpus.size() < 2) {
         std::fprintf(stderr,
@@ -1318,10 +1345,11 @@ bool Qwen35LayerSplitAdapter::decode_ar(
         sampler_rng_, history_prefix,
         [&](const std::vector<int32_t> & one, int pos, int & next_tok,
             std::vector<float> * logits_out) {
+            const int kv_pos = std::max(0, pos - 1);
             if (use_mixed_target_split()) {
                 return run_qwen35_mixed_layer_split_forward(
                     shards_, remote_target_shard_, shards_.front().weights,
-                    one, pos, 1, next_tok,
+                    one, kv_pos, 1, next_tok,
                     cfg_.kq_stride_pad, cfg_.fa_window,
                     /*argmax_out=*/nullptr,
                     logits_out,
@@ -1331,7 +1359,7 @@ bool Qwen35LayerSplitAdapter::decode_ar(
                     /*capture_ssm_intermediates=*/false, /*capture_stats=*/nullptr);
             }
             return run_qwen35_layer_split_forward(
-                shards_, shards_.front().weights, one, pos, 1, next_tok,
+                shards_, shards_.front().weights, one, kv_pos, 1, next_tok,
                 cfg_.kq_stride_pad, cfg_.fa_window,
                 (cfg_.run_dflash && !remote_draft_.active()) ? &feature_ring_ : nullptr,
                 /*argmax_out=*/nullptr,
@@ -1465,6 +1493,7 @@ void Qwen35LayerSplitAdapter::shutdown() {
     draft_backend_owned_ = false;
     free_qwen35_layer_split_shards(shards_);
     shards_.clear();
+    lora_digests_.clear();
 }
 
 }  // namespace luce::common

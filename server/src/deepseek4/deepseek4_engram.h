@@ -37,6 +37,7 @@ namespace luce::common {
 
 struct DeepSeek4Weights;
 struct DeepSeek4Layer;
+struct LoraWeights;
 
 // ── 1. addressing ─────────────────────────────────────────────────────────
 
@@ -237,7 +238,8 @@ ggml_tensor * deepseek4_build_engram_apply(ggml_context * ctx,
                                            float rms_eps,
                                            ggml_tensor ** gate_out = nullptr,
                                            ggml_tensor * kv_pre = nullptr,   // engram_wkv @ keys, computed ahead
-                                           ggml_tensor * keep = nullptr);
+                                           ggml_tensor * keep = nullptr,
+                                           const LoraWeights * lora = nullptr);
 
 // Runs the apply on residual copies kept in host memory (the host
 // hyper-connection paths): uploads them with their keys, computes on
@@ -255,16 +257,18 @@ public:
     // hc: [n_tokens][n_hc * n_embd], keys: [n_tokens][cols * key_len].
     // `dead` (optional, one byte per token): image positions, left untouched.
     bool run(ggml_backend * backend, const DeepSeek4Layer & L, int n_embd, int n_hc, float rms_eps,
-             float * hc, const float * keys, int n_tokens, const uint8_t * dead = nullptr);
+             float * hc, const float * keys, int n_tokens, const uint8_t * dead = nullptr,
+             const LoraWeights * lora = nullptr);
     // The same update in place on a device residual: hc_dev is a contiguous
     // F32 [n_hc * n_embd, n_tokens] tensor on `backend`; only the keys upload.
     bool run_device(ggml_backend * backend, const DeepSeek4Layer & L, int n_embd, int n_hc, float rms_eps,
-                    ggml_tensor * hc_dev, const float * keys, int n_tokens, const uint8_t * dead = nullptr);
+                    ggml_tensor * hc_dev, const float * keys, int n_tokens, const uint8_t * dead = nullptr,
+                    const LoraWeights * lora = nullptr);
 
 private:
     bool run_chunks(ggml_backend * backend, const DeepSeek4Layer & L, int n_embd, int n_hc, float rms_eps,
                     float * hc_host, ggml_tensor * hc_dev, const float * keys, int n_tokens,
-                    const uint8_t * dead);
+                    const uint8_t * dead, const LoraWeights * lora);
 
     ggml_gallocr * alloc_ = nullptr;
     ggml_backend * alloc_backend_ = nullptr;

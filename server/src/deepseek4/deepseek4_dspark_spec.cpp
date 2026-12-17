@@ -190,14 +190,15 @@ public:
                                   std::vector<float> & logits_out) override {
         if (n_tokens <= 0) return false;
         ggml_init_params ip{};
-        ip.mem_size = 32u * 1024 * 1024;
+        const size_t lora_extra = lora_extra_graph_nodes_for(w_.lora.get(), w_.output);
+        ip.mem_size = 32u * 1024 * 1024 + ggml_tensor_overhead() * lora_extra;
         ip.no_alloc = true;
         ggml_context * ctx = ggml_init(ip);
         if (!ctx) return false;
-        ggml_cgraph * gf = ggml_new_graph(ctx);
+        ggml_cgraph * gf = ggml_new_graph_custom(ctx, 2048 + lora_extra, false);
         ggml_tensor * h = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, w_.n_embd, n_tokens);
         ggml_set_input(h);
-        ggml_tensor * logits = ggml_mul_mat(ctx, w_.output, h);   // [n_vocab, n_tokens]
+        ggml_tensor * logits = lora_mul_mat(ctx, w_.lora.get(), w_.output, h);   // [n_vocab, n_tokens]
         ggml_set_output(logits);
         ggml_build_forward_expand(gf, logits);
         ggml_gallocr_t alloc = ggml_gallocr_new(ggml_backend_get_default_buffer_type(backend_));
@@ -217,6 +218,7 @@ public:
     }
 
     ggml_tensor * lm_head_tensor() override { return w_.output; }
+    bool lm_head_has_lora() const { return w_.lora && w_.lora->has(w_.output); }
     int hidden_size() const override { return w_.n_embd; }
     int mask_token_id() const override { return mask_tok_; }
     const std::vector<int> & capture_layer_ids() const override { return capture_ids_; }
@@ -1497,7 +1499,7 @@ bool run_deepseek4_dspark_spec_decode(
                 if ((int) draft_confidence.size() > q_step_cap - 1) {
                     draft_confidence.resize((size_t) std::max(0, q_step_cap - 1));
                 }
-            } else {
+            } else if (!target.lm_head_has_lora()) {
                 // The head projects every candidate column through the
                 // vocabulary rows; batch-invariant products read those rows
                 // once for all columns on the single-column kernel (the RDNA4
@@ -1513,6 +1515,8 @@ bool run_deepseek4_dspark_spec_decode(
                             use_confidence_width
                                 ? padded_confidence_hidden.data() : nullptr,
                             nullptr);
+            } else {
+                ds_ok = false;
             }
             if (!ds_ok) {
                 ds_ok = dspark_markov_correct_greedy_chain(dw, backend, target,

@@ -2,6 +2,8 @@
 
 #include "delta_net_specla.h"
 #include "prefill_helpers.h"
+#include "common/ggml_graph_precision.h"
+#include "common/lora.h"
 
 #include "ggml-alloc.h"
 #include "ggml-cuda.h"
@@ -130,8 +132,10 @@ bool build_layer_step(
 
     const bool is_attn = (((layer_idx + 1) % w.full_attention_interval) == 0);
 
+    const int layer_graph_cap = 32768 + lora_extra_graph_nodes(w.lora.get());
     ggml_init_params ip{};
-    ip.mem_size   = 512 * 1024 * 1024;
+    ip.mem_size   = 512 * 1024 * 1024 + lora_extra_meta_bytes(w.lora.get()) +
+                    ggml_graph_overhead_custom((size_t)layer_graph_cap, false);
     ip.mem_buffer = nullptr;
     ip.no_alloc   = true;
     sg.ctx = ggml_init(ip);
@@ -183,7 +187,7 @@ bool build_layer_step(
     // 32k nodes: the chunked delta-net graph (CS = 32) reaches ~17k nodes at
     // a 512-token ubatch, and these per-layer builders construct the same
     // blocks for layer-split / tensor-parallel placements.
-    sg.gf = ggml_new_graph_custom(sg.ctx, 32768, false);
+    sg.gf = ggml_new_graph_custom(sg.ctx, (size_t)layer_graph_cap, false);
 
     ggml_tensor * layer_out = build_qwen35_layer(
         sg.ctx, sg.gf, w, cache, layer_idx,
@@ -223,8 +227,10 @@ bool build_layer_prefn_step(
     step_graph_free(sg);
     sg.graph_backend = backend;
 
+    const int layer_graph_cap = 32768 + lora_extra_graph_nodes(w.lora.get());
     ggml_init_params ip{};
-    ip.mem_size   = 512 * 1024 * 1024;
+    ip.mem_size   = 512 * 1024 * 1024 + lora_extra_meta_bytes(w.lora.get()) +
+                    ggml_graph_overhead_custom((size_t)layer_graph_cap, false);
     ip.mem_buffer = nullptr;
     ip.no_alloc   = true;
     sg.ctx = ggml_init(ip);
@@ -266,7 +272,7 @@ bool build_layer_prefn_step(
     // 32k nodes: the chunked delta-net graph (CS = 32) reaches ~17k nodes at
     // a 512-token ubatch, and these per-layer builders construct the same
     // blocks for layer-split / tensor-parallel placements.
-    sg.gf = ggml_new_graph_custom(sg.ctx, 32768, false);
+    sg.gf = ggml_new_graph_custom(sg.ctx, (size_t)layer_graph_cap, false);
     QwenLayerPrefnOutputs go = build_qwen35_layer_prefn(
         sg.ctx, sg.gf, w, cache, layer_idx,
         sg.inp_embed, sg.positions, sg.attn_mask,
@@ -511,6 +517,8 @@ bool build_target_step(
             n_prefill_segments, graph_capacity)) {
         return false;
     }
+    const size_t lora_extra_nodes = static_cast<size_t>(lora_extra_graph_nodes(w.lora.get()));
+    graph_capacity += lora_extra_nodes;
     // Persistent thread_local arena for single-graph callers: rebuilt step
     // graphs land at identical addresses for CUDA-graph replay. Cached graphs
     // (use_own_meta_arena == true) keep an independent per-entry arena so
@@ -519,9 +527,15 @@ bool build_target_step(
     ggml_init_params ip{};
     ip.no_alloc = true;
     if (causal_cache_key) {
-        const size_t meta_bytes = n_tokens <= 32
+        const size_t lora_meta_bytes =
+            lora_extra_nodes > 0
+                ? ggml_graph_overhead_custom(lora_extra_nodes, false) +
+                      lora_extra_meta_bytes(w.lora.get())
+                : 0;
+        const size_t meta_bytes = (n_tokens <= 32
             ? (16u * 1024 * 1024)
-            : (n_tokens <= 512 ? (32u * 1024 * 1024) : (64u * 1024 * 1024));
+            : (n_tokens <= 512 ? (32u * 1024 * 1024) : (64u * 1024 * 1024))) +
+            lora_meta_bytes;
         if (sg.meta_arena.size() < meta_bytes) {
             if (!invalidated && !sg.meta_arena.empty()) {
                 step_graph_invalidate(sg, backend);
@@ -531,8 +545,8 @@ bool build_target_step(
         ip.mem_size   = sg.meta_arena.size();
         ip.mem_buffer = sg.meta_arena.data();
     } else if (use_own_arena) {
-        const size_t std_graph_cap =
-            std::max<size_t>(graph_capacity, n_tokens > 512 ? 65536 : 32768);
+        const size_t std_graph_cap = std::max<size_t>(
+            graph_capacity, (n_tokens > 512 ? 65536 : 32768) + lora_extra_nodes);
         const size_t want_arena = std::max<size_t>(
             32u * 1024 * 1024,
             ggml_graph_overhead_custom(std_graph_cap, false) +
@@ -721,7 +735,7 @@ bool build_target_step(
     }
 
     // 32k nodes at 512 ubatch (~17k nodes in chunked DeltaNet); 64k for ubatch > 512.
-    graph_capacity = std::max<size_t>(graph_capacity, n_tokens > 512 ? 65536 : 32768);
+    graph_capacity = std::max<size_t>(graph_capacity, (n_tokens > 512 ? 65536 : 32768) + lora_extra_nodes);
     sg.gf = ggml_new_graph_custom(sg.ctx, graph_capacity, false);
 
     // Step-invariant KV write: only when topology can't vary per step.
@@ -878,8 +892,10 @@ bool build_target_step_tree(
     step_graph_free(sg);
     sg.graph_backend = backend;
 
+    const int layer_graph_cap = 32768 + lora_extra_graph_nodes(w.lora.get());
     ggml_init_params ip{};
-    ip.mem_size   = 512 * 1024 * 1024;
+    ip.mem_size   = 512 * 1024 * 1024 + lora_extra_meta_bytes(w.lora.get()) +
+                    ggml_graph_overhead_custom((size_t)layer_graph_cap, false);
     ip.mem_buffer = nullptr;
     ip.no_alloc   = true;
     sg.ctx = ggml_init(ip);
@@ -928,7 +944,7 @@ bool build_target_step_tree(
         ggml_set_input(sg.specla_m_eye);
     }
 
-    sg.gf = ggml_new_graph_custom(sg.ctx, 16384, false);
+    sg.gf = ggml_new_graph_custom(sg.ctx, (size_t)layer_graph_cap, false);
 
     QwenGraphInputs gi{};
     gi.inp_embed                  = sg.inp_embed;
@@ -1038,6 +1054,7 @@ bool build_target_step_paged_tree(
             tree_width, n_tree_seqs, graph_capacity)) {
         return false;
     }
+    graph_capacity += static_cast<size_t>(lora_extra_graph_nodes(w.lora.get()));
     const int n_tokens = mapped_ar_seqs + tree_width * n_tree_seqs;
     const int n_mapped_seqs = mapped_ar_seqs + n_tree_seqs;
 
@@ -1208,11 +1225,15 @@ bool build_lm_head_projection_step(
     StepGraph & sg,
     const TargetWeights & w,
     ggml_backend_t backend,
-    int n_tokens) {
+    int n_tokens,
+    bool apply_out_norm,
+    bool with_argmax) {
     step_graph_free(sg);
 
+    const int graph_cap = 1024 + lora_extra_graph_nodes_for(w.lora.get(), w.output);
     ggml_init_params ip{};
-    ip.mem_size   = 64 * 1024 * 1024;
+    ip.mem_size   = 64 * 1024 * 1024 + lora_extra_meta_bytes_for(w.lora.get(), w.output) +
+                    ggml_graph_overhead_custom((size_t)graph_cap, false);
     ip.mem_buffer = nullptr;
     ip.no_alloc   = true;
     sg.ctx = ggml_init(ip);
@@ -1220,22 +1241,37 @@ bool build_lm_head_projection_step(
 
     const int hidden = w.n_embd;
     sg.hidden_input = ggml_new_tensor_3d(sg.ctx, GGML_TYPE_F32, hidden, n_tokens, 1);
-    ggml_set_name(sg.hidden_input, "draft_hidden_for_lm_head");
+    ggml_set_name(sg.hidden_input, apply_out_norm ? "target_hidden_for_lm_head"
+                                                  : "draft_hidden_for_lm_head");
     ggml_set_input(sg.hidden_input);
 
-    sg.gf = ggml_new_graph_custom(sg.ctx, 1024, false);
-    sg.logits = ggml_mul_mat(sg.ctx, w.output, sg.hidden_input);
-    ggml_set_name(sg.logits, "draft_projected_logits");
+    sg.gf = ggml_new_graph_custom(sg.ctx, (size_t)graph_cap, false);
+    ggml_tensor * proj_in = sg.hidden_input;
+    if (apply_out_norm) {
+        proj_in = ggml_rms_norm(sg.ctx, rms_norm_input_f32(sg.ctx, proj_in), w.rms_eps);
+        proj_in = ggml_mul(sg.ctx, proj_in, graph_tensor_f32(sg.ctx, w.out_norm));
+    }
+    sg.logits = lora_mul_mat(sg.ctx, w.lora.get(), w.output, proj_in);
+    ggml_set_name(sg.logits, apply_out_norm ? "target_projected_logits"
+                                            : "draft_projected_logits");
     ggml_set_output(sg.logits);
-    sg.argmax_tokens = ggml_argmax(sg.ctx, sg.logits);
-    ggml_set_name(sg.argmax_tokens, "draft_projected_argmax");
-    ggml_set_output(sg.argmax_tokens);
-    ggml_build_forward_expand(sg.gf, sg.argmax_tokens);
+    if (with_argmax) {
+        sg.argmax_tokens = ggml_argmax(sg.ctx, sg.logits);
+        ggml_set_name(sg.argmax_tokens, "draft_projected_argmax");
+        ggml_set_output(sg.argmax_tokens);
+        ggml_build_forward_expand(sg.gf, sg.argmax_tokens);
+    } else {
+        ggml_build_forward_expand(sg.gf, sg.logits);
+    }
 
     if (!sg.alloc) {
         sg.alloc = ggml_gallocr_new(ggml_backend_get_default_buffer_type(backend));
     }
-    return ggml_gallocr_alloc_graph(sg.alloc, sg.gf);
+    if (!sg.alloc || !ggml_gallocr_alloc_graph(sg.alloc, sg.gf)) {
+        step_graph_destroy(sg);
+        return false;
+    }
+    return true;
 }
 
 bool build_ar_step_with_inputs(

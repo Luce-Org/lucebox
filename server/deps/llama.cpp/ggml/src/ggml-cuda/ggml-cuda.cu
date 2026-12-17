@@ -3302,7 +3302,8 @@ static bool ggml_cuda_should_fuse_mul_mat_vec_f(const ggml_tensor * tensor) {
 
     bool use_mul_mat_vec_f =
         (src0->type == GGML_TYPE_F32 || src0->type == GGML_TYPE_F16 || src0->type == GGML_TYPE_BF16) &&
-        src1->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32;
+        src1->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32 &&
+        ggml_prec(dst->op_params[0]) == GGML_PREC_DEFAULT;
 
     const int cc      = ggml_cuda_info().devices[ggml_cuda_get_device()].cc;
     use_mul_mat_vec_f = use_mul_mat_vec_f && ggml_cuda_should_use_mmvf(src0->type, cc, src0->ne, src0->nb, is_mul_mat_id ? src1->ne[2] : src1->ne[1]);
@@ -4185,12 +4186,34 @@ static void ggml_cuda_mul_mat_id(ggml_backend_cuda_context & ctx, ggml_tensor * 
                     ggml_cuda_mul_mat_vec_q(ctx, src0, src1, ids, dst);
                     return;
                 }
-            } else {
-                if (ne2 <= MMVF_MAX_BATCH_SIZE && GGML_CUDA_CC_IS_AMD(cc)) {
-                    log_dispatch("mmvf");
-                    ggml_cuda_mul_mat_vec_f(ctx, src0, src1, ids, dst);
-                    return;
+            }
+        }
+        if (!ggml_is_quantized(src0->type) && GGML_CUDA_CC_IS_AMD(cc)) {
+            const size_t ts0 = ggml_type_size(src0->type);
+            const size_t ts1 = ggml_type_size(src1->type);
+            const bool mmvf_even_ok = (ne00 % 2 == 0) &&
+                ((nb01 / ts0) % 2 == 0) && ((nb12 / ts1) % 2 == 0);
+            if (mmvf_even_ok && ne2 <= MMVF_MAX_BATCH_SIZE) {
+                log_dispatch("mmvf");
+                ggml_cuda_mul_mat_vec_f(ctx, src0, src1, ids, dst);
+                return;
+            }
+            if (mmvf_even_ok && ggml_cuda_mmvq_batch_invariant_enabled && ne2 > MMVF_MAX_BATCH_SIZE && ne12 == ne2) {
+                log_dispatch("mmvf_chunked");
+                for (int64_t off = 0; off < ne2; off += MMVF_MAX_BATCH_SIZE) {
+                    const int64_t chunk = std::min<int64_t>(MMVF_MAX_BATCH_SIZE, ne2 - off);
+                    ggml_tensor src1_part = *src1;
+                    src1_part.ne[2] = chunk;
+                    src1_part.data  = (char *) src1->data + (size_t) off * src1->nb[2];
+                    ggml_tensor ids_part  = *ids;
+                    ids_part.ne[1]  = chunk;
+                    ids_part.data   = (char *) ids->data + (size_t) off * ids->nb[1];
+                    ggml_tensor dst_part  = *dst;
+                    dst_part.ne[2]  = chunk;
+                    dst_part.data   = (char *) dst->data + (size_t) off * dst->nb[2];
+                    ggml_cuda_mul_mat_vec_f(ctx, src0, &src1_part, &ids_part, &dst_part);
                 }
+                return;
             }
         }
 

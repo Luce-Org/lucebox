@@ -10,6 +10,7 @@
 #include "qwen4exp_mtp.h"
 #include "ggml-cuda.h"
 #include "common/gguf_mmap.h"
+#include "common/lora.h"
 #include "common/moe_hybrid_routing_stats.h"
 #include "common/parallel_upload.h"
 #include "qwen4exp_hot.h"
@@ -277,6 +278,7 @@ struct Qwen4ExpWeights {
     ggml_tensor * output_hc_up   = nullptr;
 
     std::vector<Qwen4ExpLayer> layers;
+    std::shared_ptr<LoraWeights> lora;  // optional GGUF LoRA adapters (--lora)
 
     // MTP draft head from an MTP sidecar: one full-attention layer (blk.<n_layer>) and the nextn
     // projections; it borrows token_embd/output. mtp_eh_proj is null when no sidecar is loaded.
@@ -287,7 +289,7 @@ struct Qwen4ExpWeights {
     // Draft-only gathered output rows and exact CPU-dequantized embeddings.
     ggml_context * mtp_vocab_ctx = nullptr;
     ggml_backend_buffer_t mtp_vocab_buf = nullptr;
-    ggml_tensor * mtp_output = nullptr, * mtp_embd = nullptr;
+    ggml_tensor * mtp_output = nullptr, * mtp_embd = nullptr, * mtp_vocab_ids_dev = nullptr;
     std::vector<int32_t> mtp_vocab_ids;
 
     // Config (GGUF `qwen4exp.*`).
@@ -354,7 +356,7 @@ inline void reset_qwen4exp_mtp_fields(Qwen4ExpWeights & w) {
     w.mtp = Qwen4ExpLayer{};
     w.mtp_enorm = w.mtp_hnorm = w.mtp_eh_proj = nullptr;
     w.mtp_head_norm = w.mtp_head_down = w.mtp_head_up = nullptr;
-    w.mtp_output = w.mtp_embd = nullptr;
+    w.mtp_output = w.mtp_embd = w.mtp_vocab_ids_dev = nullptr;
     w.mtp_vocab_ids.clear();
 }
 
@@ -387,7 +389,8 @@ bool load_qwen4exp_gguf(const std::string & path,
                         int concurrency_hint = 1,
                         int ctx_hint = 0,
                         ggml_type kv_type = GGML_TYPE_F16,
-                        Qwen4ExpExpertLayout expert_layout = Qwen4ExpExpertLayout::Auto);
+                        Qwen4ExpExpertLayout expert_layout = Qwen4ExpExpertLayout::Auto,
+                        size_t lora_reserve_bytes = 0);
 
 // Discover an MTP sidecar in the Unsloth
 // layout <repo>/<quant>/<model>.gguf -> <repo>/MTP/mtp-*.gguf is searched. Empty when there is none.
@@ -402,5 +405,42 @@ void free_qwen4exp_weights(Qwen4ExpWeights & w, bool keep_experts = false);
 // Release the derived constants and clear every pointer into them.
 // With keep_experts=true, expert-device derived tensors (output_tail, static ahead_*) survive.
 void free_qwen4exp_derived(Qwen4ExpWeights & w, bool keep_experts = false);
+
+// Build canonical GGUF tensor name -> base ggml_tensor* map for LoRA binding.
+// Omits offloaded 3D expert tensors when w.experts_offloaded() is true so
+// adapters targeting them fail fast cleanly instead of mis-indexing across GPUs.
+std::unordered_map<std::string, const ggml_tensor *> build_qwen4exp_lora_target_map(
+    const Qwen4ExpWeights & w);
+
+inline bool qwen4exp_has_expert_lora(const LoraWeights * lora, const Qwen4ExpLayer & L) {
+    return lora && (lora->has(L.ffn_gate_exps) || lora->has(L.ffn_up_exps) ||
+                    lora->has(L.ffn_down_exps));
+}
+
+inline bool qwen4exp_has_hc_lora(const Qwen4ExpWeights & w) {
+    const LoraWeights * lora = w.lora.get();
+    if (!lora || lora->empty()) return false;
+    if (lora->has(w.output_hc_down) || lora->has(w.output_hc_up)) return true;
+    for (const Qwen4ExpLayer & L : w.layers) {
+        if (lora->has(L.hc_attn_down) || lora->has(L.hc_attn_up) || lora->has(L.hc_attn_inject) ||
+            lora->has(L.hc_ffn_down)  || lora->has(L.hc_ffn_up)  || lora->has(L.hc_ffn_inject)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+inline bool qwen4exp_has_full_attn_lora(const Qwen4ExpWeights & w) {
+    const LoraWeights * lora = w.lora.get();
+    if (!lora || lora->empty()) return false;
+    for (const Qwen4ExpLayer & L : w.layers) {
+        if (!L.is_full_attention) continue;
+        if (lora->has(L.wq) || lora->has(L.wk) || lora->has(L.wv) || lora->has(L.wo) ||
+            lora->has(L.indexer_q_proj) || lora->has(L.indexer_k_proj)) {
+            return true;
+        }
+    }
+    return false;
+}
 
 }  // namespace luce::common

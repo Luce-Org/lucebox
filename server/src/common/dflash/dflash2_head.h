@@ -61,6 +61,8 @@ bool dflash2_select_chain(const DraftWeights & dw,
 // top-K runs once, and selector projections/readback are shared. Reads rows
 // 1..q_len-1 of each lane's on-device [n_embd, q_len] f32 hidden_states
 // tensor via async D2D copies. Graphs and staging live in `cache`.
+struct LoraWeights;
+
 bool dflash2_select_chains_batched_device(
     DFlash2BatchSelectorCache & cache,
     const DraftWeights & dw,
@@ -69,7 +71,8 @@ bool dflash2_select_chains_batched_device(
     const std::vector<ggml_tensor *> & hidden_by_lane,
     int q_len,
     const std::vector<int32_t> & last_tokens,
-    std::vector<std::vector<int32_t>> & draft_tokens);
+    std::vector<std::vector<int32_t>> & draft_tokens,
+    const LoraWeights * lora = nullptr);
 
 // Single-lane variant keeping `draft_hidden` ([n_embd, q_len] f32) on-device
 // into the cached projection + selector graphs (no D2H/H2D round-trip).
@@ -81,7 +84,8 @@ bool dflash2_select_chain_device(
     ggml_tensor * draft_hidden,
     int q_len,
     int32_t last_tok,
-    std::vector<int32_t> & draft_tok);
+    std::vector<int32_t> & draft_tok,
+    const LoraWeights * lora = nullptr);
 
 // Selector-scored candidates for DDTree construction (DARTree-style): the
 // same per-position top-k + selector projections as the chain path, kept on

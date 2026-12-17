@@ -11,7 +11,9 @@
 #pragma once
 
 #include <cstdint>
+#include <memory>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 #include "ggml.h"
@@ -88,6 +90,7 @@ struct Gemma4Weights {
     ggml_tensor * per_layer_proj_norm    = nullptr;  // [n_embd_per_layer * n_layer]
 
     std::vector<Gemma4Layer> layers;
+    std::shared_ptr<LoraWeights> lora;  // optional runtime LoRA adapters (--lora)
 
     CpuEmbedder embedder;
 
@@ -158,6 +161,15 @@ bool load_gemma4_gguf_partial(const std::string & path,
                                Gemma4Weights & out);
 
 void free_gemma4_weights(Gemma4Weights & w);
+
+// Map canonical GGUF tensor names to LoRA-enabled 2D/3D base weights in `w`.
+// For layer-split shards, restrict to [layer_begin, layer_end) and pass
+// include_output=true only on the shard that owns the LM head.
+std::unordered_map<std::string, const ggml_tensor *> build_gemma4_lora_target_map(
+    const Gemma4Weights & w,
+    int layer_begin = 0,
+    int layer_end = -1,
+    bool include_output = true);
 
 // KV cache
 struct Gemma4Cache {

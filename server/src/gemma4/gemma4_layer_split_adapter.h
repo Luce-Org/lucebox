@@ -5,6 +5,7 @@
 #include "common/layer_split_backend.h"
 #include "common/layer_split_kvflash.h"
 #include "common/layer_split_utils.h"
+#include "common/lora_spec.h"
 #include "common/kvflash_pager.h"
 #include "common/kvflash_scorer.h"
 #include "common/target_shard_ipc.h"
@@ -15,6 +16,7 @@
 
 #include "ggml-backend.h"
 
+#include <array>
 #include <memory>
 #include <string>
 #include <vector>
@@ -23,6 +25,7 @@ namespace luce::common {
 
 struct Gemma4LayerSplitAdapterConfig {
     std::string target_path;
+    std::vector<LoraAdapterSpec> loras;
     DevicePlacement device;
     RemoteTargetShardConfig remote_target_shard;
     int chunk = 512;
@@ -73,6 +76,9 @@ public:
     int current_last_token() const override;
 
     void free_drafter() override {}
+    std::vector<std::array<uint8_t, 20>> lora_content_digests() const override {
+        return lora_digests_;
+    }
     void shutdown() override;
 
 private:
@@ -116,6 +122,7 @@ private:
     SamplerCfg sampler_;
     std::mt19937_64 sampler_rng_{std::random_device{}()};
     std::vector<float> prefill_last_logits_;
+    std::vector<std::array<uint8_t, 20>> lora_digests_;
 };
 
 void free_gemma4_layer_split_shards(std::vector<Gemma4LayerSplitShard> & shards);

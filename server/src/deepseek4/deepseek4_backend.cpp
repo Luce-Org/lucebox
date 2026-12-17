@@ -974,7 +974,8 @@ static bool compute_ds4_hybrid_budget_info(const DeepSeek4Weights & w,
                                            bool all_cold,
                                            bool with_vision,
                                            Ds4HybridBudgetInfo & out,
-                                           std::string * err) {
+                                           std::string * err,
+                                           uint64_t lora_bytes = 0) {
     out = {};
     if (!backend || !ggml_backend_get_device(backend)) {
         if (err) *err = "target backend has no device";
@@ -993,6 +994,11 @@ static bool compute_ds4_hybrid_budget_info(const DeepSeek4Weights & w,
 
     out.core_bytes = moe_hybrid_core_bytes_from_memory(
         "deepseek4", out.gpu_free, out.gpu_total);
+    if (lora_bytes > 0) {
+        out.core_bytes = (out.core_bytes > UINT64_MAX - lora_bytes)
+            ? UINT64_MAX
+            : (out.core_bytes + lora_bytes);
+    }
     out.kv_bytes = kv_bytes;
     // Leave the same free-memory floor required by check_device_headroom()
     // after load, even when LUCE_EXPERT_BUDGET_MB does not cap the hot set.
@@ -1160,6 +1166,10 @@ bool DeepSeek4Backend::set_cluster(const cluster::ClusterConfig * cfg,
         cluster_.reset();
         cache_.cluster_rt = nullptr;
         return true;
+    }
+    if (!cfg_.loras.empty()) {
+        std::fprintf(stderr, "[deepseek4] --lora is not supported in cluster mode\n");
+        return false;
     }
     if (comm && (comm->size() != cfg->size || comm->rank() != cfg->rank)) {
         std::fprintf(stderr,
@@ -2741,6 +2751,15 @@ bool DeepSeek4Backend::load_model() {
                      "[deepseek4] fused verifier F16 K/V unavailable with hybrid "
                      "expert placement; using F32 verifier attention\n");
     }
+    if (!cfg_.loras.empty()) {
+        const auto target_map = build_deepseek4_lora_target_map(w_);
+        std::string lora_err;
+        if (!load_or_reload_lora_adapters(cfg_.loras, w_.arch, target_map, backend_,
+                                          w_.lora, lora_digests_, lora_err)) {
+            std::fprintf(stderr, "[deepseek4] LoRA load failed: %s\n", lora_err.c_str());
+            return false;
+        }
+    }
     return true;
 }
 
@@ -3132,6 +3151,16 @@ bool DeepSeek4Backend::supports_batched_spec_feature_capture(
 
 bool DeepSeek4Backend::init() {
     if (cfg_.cluster.enabled() && !set_cluster(&cfg_.cluster, nullptr)) return false;
+    if (!cfg_.loras.empty()) {
+        const char * dense_tp = std::getenv("LUCE_DS4_DENSE_TP_MASK");
+        const bool dense_tp_enabled = dense_tp && std::atoi(dense_tp) > 0;
+        if (cluster_ || dense_tp_enabled) {
+            std::fprintf(stderr,
+                         "[deepseek4] --lora is not supported with cluster mode or "
+                         "LUCE_DS4_DENSE_TP_MASK\n");
+            return false;
+        }
+    }
     // --draft selects DSpark directly; LUCE_DS4_SPEC + LUCE_DS4_DRAFT remain
     // the environment spelling of the same request.
     spec_requested_ = !cfg_.draft_path.empty() || env_flag_enabled("LUCE_DS4_SPEC");
@@ -3747,6 +3776,7 @@ bool DeepSeek4Backend::compute_uniform_hybrid_placement(const DeepSeek4Weights &
     }
     Ds4HybridBudgetInfo budget;
     const Ds4MoeTpConfig tp = ds4_moe_tp_config(cfg_.device.gpu);
+    const uint64_t lora_bytes = estimate_lora_adapters_bytes(cfg_.loras, backend_);
     uint64_t kv_bytes = kv_plan.required_bytes;
     bool budget_ok = false;
     if (kv_plan.optional_staging_bytes > 0 &&
@@ -3755,13 +3785,13 @@ bool DeepSeek4Backend::compute_uniform_hybrid_placement(const DeepSeek4Weights &
         budget_ok = compute_ds4_hybrid_budget_info(
             w, backend_, cfg_.device.gpu,
             kv_bytes + kv_plan.optional_staging_bytes,
-            tp.all_on_secondary, vision_ != nullptr, budget, &staging_err);
+            tp.all_on_secondary, vision_ != nullptr, budget, &staging_err, lora_bytes);
         if (budget_ok) kv_bytes += kv_plan.optional_staging_bytes;
     }
     if (!budget_ok &&
         !compute_ds4_hybrid_budget_info(
             w, backend_, cfg_.device.gpu, kv_bytes, tp.all_on_secondary,
-            vision_ != nullptr, budget, err)) {
+            vision_ != nullptr, budget, err, lora_bytes)) {
         return false;
     }
 
@@ -4555,6 +4585,9 @@ ModelBackend::Residency DeepSeek4Backend::residency() const {
         const MemoryReport m = memory_report();
         if (!m.cache.host) {
             r.bytes[0] = m.cache.kv_bytes + m.cache.recurrent_bytes + m.cache.other_bytes;
+        }
+        if (!parked_ && w_.lora) {
+            r.bytes[0] += w_.lora->buffer_bytes();
         }
     }
     if (keepable && (!released_ || kept)) {

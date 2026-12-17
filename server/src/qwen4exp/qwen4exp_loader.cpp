@@ -766,7 +766,7 @@ static bool build_qwen4exp_mtp_subset(Qwen4ExpWeights & out, ggml_backend_t back
     }
     out.mtp_vocab_ids = vocab_ids;
     const int64_t nv = (int64_t) out.mtp_vocab_ids.size();
-    ggml_init_params vp{ggml_tensor_overhead() * 2 + 1024, nullptr, true};
+    ggml_init_params vp{ggml_tensor_overhead() * 3 + 1024, nullptr, true};
     out.mtp_vocab_ctx = ggml_init(vp);
     if (!out.mtp_vocab_ctx) {
         err_out = "MTP subset metadata allocation failed";
@@ -776,6 +776,7 @@ static bool build_qwen4exp_mtp_subset(Qwen4ExpWeights & out, ggml_backend_t back
     // F32 preserves CpuEmbedder's results for all input quant types; CUDA
     // GET_ROWS does not support every K/IQ quantization of token_embd.
     out.mtp_embd = ggml_new_tensor_2d(out.mtp_vocab_ctx, GGML_TYPE_F32, out.n_embd, nv);
+    out.mtp_vocab_ids_dev = ggml_new_tensor_1d(out.mtp_vocab_ctx, GGML_TYPE_I32, nv);
     out.mtp_vocab_buf = ggml_backend_alloc_ctx_tensors(out.mtp_vocab_ctx, backend);
     if (!out.mtp_vocab_buf) {
         err_out = "MTP subset buffer allocation failed";
@@ -836,6 +837,9 @@ static bool build_qwen4exp_mtp_subset(Qwen4ExpWeights & out, ggml_backend_t back
     append_upload_pieces(mtp_pieces, out.mtp_embd,
                          reinterpret_cast<const uint8_t *>(embeddings.data()),
                          (size_t) nv * (size_t) out.n_embd * sizeof(float));
+    append_upload_pieces(mtp_pieces, out.mtp_vocab_ids_dev,
+                         reinterpret_cast<const uint8_t *>(out.mtp_vocab_ids.data()),
+                         (size_t) nv * sizeof(int32_t));
     bool mtp_upload_ok = true;
     upload_pieces(mtp_pieces, 0, &mtp_upload_ok);
     if (!mtp_upload_ok) {
@@ -959,7 +963,8 @@ static bool build_qwen4exp_target_derived(
 bool load_qwen4exp_gguf(const std::string & path, ggml_backend_t backend,
                         Qwen4ExpWeights & out, const std::string & mtp_override, int mtp_vocab,
                         const std::string & ple_override, int concurrency_hint, int ctx_hint,
-                        ggml_type kv_type, Qwen4ExpExpertLayout expert_layout) {
+                        ggml_type kv_type, Qwen4ExpExpertLayout expert_layout,
+                        size_t lora_reserve_bytes) {
     const auto t_load_begin = std::chrono::steady_clock::now();
     out.gfx1151 = ggml_backend_cuda_qwen4exp_supported(backend);
     out.qsa = ggml_backend_cuda_qsa_supported(backend);
@@ -1679,7 +1684,10 @@ bool load_qwen4exp_gguf(const std::string & path, ggml_backend_t backend,
             ggml_backend_dev_memory(ggml_backend_get_device(backend), &gpu0_dev_free, &gpu0_total);
             gpu0_free = std::min(gpu0_free, gpu0_dev_free);
             constexpr size_t kReplicaHeadroom = 4ull << 30;
-            if (allow_replica && total_gpu0_bytes + kReplicaHeadroom <= gpu0_free) {
+            const size_t gpu0_need = (total_gpu0_bytes > SIZE_MAX - lora_reserve_bytes)
+                ? SIZE_MAX
+                : (total_gpu0_bytes + lora_reserve_bytes);
+            if (allow_replica && gpu0_need <= gpu0_free && gpu0_free - gpu0_need >= kReplicaHeadroom) {
                 // Check whether GPU 1 also has enough free memory for BOTH the expert replica AND
                 // any remote full-attention KV caches needed for multi-user / 256K serving.
                 size_t replica_bytes = 0;
@@ -2113,6 +2121,7 @@ bool load_qwen4exp_gguf(const std::string & path, ggml_backend_t backend,
 }
 
 void free_qwen4exp_weights(Qwen4ExpWeights & w, bool keep_experts) {
+    w.lora.reset();
     w.hot.reset();   // first: its copier reads the expert stacks
     if (keep_experts && w.expert_buf && !w.kept_expert_buf && w.kept_target_plan.valid) {
         // Target-only release fast path: free every target GPU allocation while
@@ -2128,6 +2137,7 @@ void free_qwen4exp_weights(Qwen4ExpWeights & w, bool keep_experts) {
         w.mtp_vocab_ctx = nullptr;
         w.mtp_output = nullptr;
         w.mtp_embd = nullptr;
+        w.mtp_vocab_ids_dev = nullptr;
         w.kept_expert_buf = w.expert_buf;
         w.kept_expert_host_buf = w.expert_host_buf;
         w.expert_buf = nullptr;
@@ -2198,6 +2208,70 @@ void free_qwen4exp_weights(Qwen4ExpWeights & w, bool keep_experts) {
     w.mtp_vocab_buf = nullptr;
     w.mtp_vocab_ctx = nullptr;
     reset_qwen4exp_mtp_fields(w);
+}
+
+std::unordered_map<std::string, const ggml_tensor *> build_qwen4exp_lora_target_map(
+        const Qwen4ExpWeights & w) {
+    std::unordered_map<std::string, const ggml_tensor *> map;
+    if (w.output)         map.emplace("output.weight",         w.output);
+    if (w.output_hc_down) map.emplace("output_hc_down.weight", w.output_hc_down);
+    if (w.output_hc_up)   map.emplace("output_hc_up.weight",   w.output_hc_up);
+
+    char name[128];
+    auto add_layer_tensor = [&](int il, const char * suffix, const ggml_tensor * t) {
+        if (!t) return;
+        std::snprintf(name, sizeof(name), "blk.%d.%s", il, suffix);
+        map.emplace(name, t);
+    };
+    const bool experts_local = !w.experts_offloaded();
+    auto register_layer = [&](int il, const Qwen4ExpLayer & L, bool allow_exps, bool allow_indexer) {
+        add_layer_tensor(il, "hc_attn_down.weight",   L.hc_attn_down);
+        add_layer_tensor(il, "hc_attn_up.weight",     L.hc_attn_up);
+        add_layer_tensor(il, "hc_attn_inject.weight", L.hc_attn_inject);
+        add_layer_tensor(il, "hc_ffn_down.weight",    L.hc_ffn_down);
+        add_layer_tensor(il, "hc_ffn_up.weight",      L.hc_ffn_up);
+        add_layer_tensor(il, "hc_ffn_inject.weight",  L.hc_ffn_inject);
+        if (L.is_full_attention) {
+            add_layer_tensor(il, "attn_q.weight",          L.wq);
+            add_layer_tensor(il, "attn_k.weight",          L.wk);
+            add_layer_tensor(il, "attn_v.weight",          L.wv);
+            add_layer_tensor(il, "attn_output.weight",     L.wo);
+            if (allow_indexer) {
+                add_layer_tensor(il, "indexer.q_proj.weight",  L.indexer_q_proj);
+                add_layer_tensor(il, "indexer.k_proj.weight",  L.indexer_k_proj);
+            }
+        } else {
+            add_layer_tensor(il, "attn_qkv.weight",        L.attn_qkv);
+            add_layer_tensor(il, "attn_gate.weight",       L.attn_gate);
+            add_layer_tensor(il, "ssm_beta.weight",        L.ssm_beta);
+            add_layer_tensor(il, "ssm_alpha.weight",       L.ssm_alpha);
+            add_layer_tensor(il, "ssm_out.weight",         L.ssm_out);
+        }
+        if (L.is_ple) {
+            add_layer_tensor(il, "ple_key.weight",         L.ple_key);
+            add_layer_tensor(il, "ple_value.weight",       L.ple_value);
+        }
+        add_layer_tensor(il, "ffn_gate_inp.weight",        L.ffn_gate_inp);
+        add_layer_tensor(il, "ffn_gate_inp_shexp.weight",  L.ffn_gate_inp_shexp);
+        add_layer_tensor(il, "ffn_gate_shexp.weight",      L.ffn_gate_shexp);
+        add_layer_tensor(il, "ffn_up_shexp.weight",        L.ffn_up_shexp);
+        add_layer_tensor(il, "ffn_down_shexp.weight",      L.ffn_down_shexp);
+        if (allow_exps) {
+            add_layer_tensor(il, "ffn_gate_exps.weight",   L.ffn_gate_exps);
+            add_layer_tensor(il, "ffn_up_exps.weight",     L.ffn_up_exps);
+            add_layer_tensor(il, "ffn_down_exps.weight",   L.ffn_down_exps);
+        }
+    };
+    for (int il = 0; il < (int) w.layers.size(); ++il) {
+        register_layer(il, w.layers[(size_t) il], experts_local, /*allow_indexer=*/w.qsa);
+    }
+    if (w.mtp_eh_proj) {
+        register_layer(w.n_layer, w.mtp, !w.on_expert_device(w.mtp.ffn_gate_exps), /*allow_indexer=*/false);
+        add_layer_tensor(w.n_layer, "nextn.eh_proj.weight",      w.mtp_eh_proj);
+        add_layer_tensor(w.n_layer, "nextn.hc_head_down.weight", w.mtp_head_down);
+        add_layer_tensor(w.n_layer, "nextn.hc_head_up.weight",   w.mtp_head_up);
+    }
+    return map;
 }
 
 }  // namespace luce::common

@@ -1647,6 +1647,31 @@ bool Qwen35DFlashTarget::project_hidden_to_tokens(
     return true;
 }
 
+bool Qwen35DFlashTarget::project_hidden_to_logits(
+        const float * hidden,
+        int n_tokens,
+        std::vector<float> & logits_out) {
+    if (n_tokens <= 0 || !hidden) return false;
+
+    if (!build_lm_head_projection_step(proj_sg_, w_, backend_, n_tokens,
+                                       /*apply_out_norm=*/false,
+                                       /*with_argmax=*/false)) {
+        return false;
+    }
+
+    ggml_backend_tensor_set(proj_sg_.hidden_input, hidden, 0,
+                            sizeof(float) * (size_t)n_tokens * (size_t)w_.n_embd);
+
+    auto st = ggml_backend_graph_compute(backend_, proj_sg_.gf);
+    if (st != GGML_STATUS_SUCCESS) return false;
+
+    const size_t vocab = static_cast<size_t>(proj_sg_.logits->ne[0]);
+    logits_out.resize(vocab * static_cast<size_t>(n_tokens));
+    ggml_backend_tensor_get(proj_sg_.logits, logits_out.data(), 0,
+                            sizeof(float) * logits_out.size());
+    return true;
+}
+
 bool Qwen35DFlashTarget::project_hidden_to_topk(
         const float * hidden,
         int n_tokens,

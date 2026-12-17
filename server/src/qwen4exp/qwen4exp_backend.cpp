@@ -168,8 +168,9 @@ static void load_qwen4exp_read_ahead(Qwen4ExpWeights & w) {
 static constexpr int kLmHeadTailPercent = 20;
 
 static void load_qwen4exp_output_tail(Qwen4ExpWeights & w, ggml_backend_t target) {
-    // Already resident on the expert device across target-only release/reinstate.
-    if (w.output_tail) return;
+    // Already resident on the expert device across target-only release/reinstate,
+    // or unused when an active LoRA adapts output.weight on the target GPU.
+    if (w.output_tail || (w.lora && w.lora->has(w.output))) return;
     const ggml_tensor * out = w.output;
     const bool type_ok = out && (out->type == GGML_TYPE_Q8_0 || (w.replica_split && out->type == GGML_TYPE_Q6_K));
     if (!w.expert_backend || (!w.experts_offloaded() && !w.replica_split) || !type_ok || !ggml_is_contiguous(out) ||
@@ -553,16 +554,27 @@ bool Qwen4ExpBackend::load_target() {
     const int ctx_hint = cfg_.device.fit_ctx
         ? std::min<int>(cfg_.device.max_ctx, (int) kQwen4ExpStableQsaMaxCtx)
         : cfg_.device.max_ctx;
+    const size_t lora_reserve_bytes = (size_t) estimate_lora_adapters_bytes(cfg_.loras, backend_);
     if (!load_qwen4exp_gguf(cfg_.model_path, backend_, weights_,
                            cfg_.verify_width == 1 ? "0" : cfg_.draft_path.value_or(""),
                            QWEN4EXP_MTP_VOCAB, cfg_.ple_path.value_or(""),
-                           cfg_.max_concurrency, ctx_hint, kv_type_)) {
+                           cfg_.max_concurrency, ctx_hint, kv_type_,
+                           Qwen4ExpExpertLayout::Auto, lora_reserve_bytes)) {
         std::fprintf(stderr, "[qwen4exp] model load failed: %s\n",
                      luce_last_error());
         return false;
     }
     if (!load_vision()) {
         return false;
+    }
+    if (!cfg_.loras.empty()) {
+        std::string lora_err;
+        const auto target_map = build_qwen4exp_lora_target_map(weights_);
+        if (!load_or_reload_lora_adapters(cfg_.loras, "qwen4exp", target_map, backend_,
+                                          weights_.lora, lora_digests_, lora_err)) {
+            std::fprintf(stderr, "[qwen4exp] %s\n", lora_err.c_str());
+            return false;
+        }
     }
     expert_layout_ = weights_.replica_split       ? Qwen4ExpExpertLayout::ReplicaSplit
                    : weights_.experts_offloaded() ? Qwen4ExpExpertLayout::ExpertOffload
@@ -611,7 +623,8 @@ bool Qwen4ExpBackend::load_target() {
                     cfg_.device.max_ctx = cap;
                 }
             }
-        } else if (kvflash_pool_ == 0 && remote_layers_ == 0 && layer_per_tok > 0) {
+        } else if (kvflash_pool_ == 0 && remote_layers_ == 0 && layer_per_tok > 0 &&
+                   !qwen4exp_has_full_attn_lora(weights_)) {
             // Pre-size remote full-attention layers on the expert device when GPU 0 cannot hold all slots' KV + headroom.
             const size_t per_layer_all_slots = (size_t) cfg_.max_concurrency * (size_t) cfg_.device.max_ctx * layer_per_tok;
             const size_t mtp_kv = weights_.mtp_eh_proj
@@ -649,7 +662,8 @@ bool Qwen4ExpBackend::load_target() {
     // expert device also overflows full-attention layers when GPU 0 needs room.
     for (;;) {
         const bool can_overflow = weights_.expert_backend && kvflash_pool_ == 0 &&
-            remote_layers_ < (int) cache_.full_layer_ids.size();
+            remote_layers_ < (int) cache_.full_layer_ids.size() &&
+            !qwen4exp_has_full_attn_lora(weights_);
         const bool need_plan = cfg_.device.fit_ctx || can_overflow;
         Qwen4ExpChunkPlan plan;
         chunk_ = plan_chunk(need_plan ? &plan : nullptr);
@@ -1219,6 +1233,7 @@ ModelBackend::Residency Qwen4ExpBackend::residency() const {
     size_t target = 0, expert = 0;
     if (held_ == Held::all) {
         target += size(weights_.buf) + size(weights_.mtp_vocab_buf) + size(slot_states_.buf);
+        if (weights_.lora) target += weights_.lora->buffer_bytes();
         if (vision_) target += vision_->weight_bytes();
         target += size(cache_.buf);
         expert += size(cache_.remote_buf);
@@ -1346,11 +1361,12 @@ bool Qwen4ExpBackend::reinstate(std::string & error) {
         stages.emplace_back(name, std::chrono::duration<double>(now - t).count());
         t = now;
     };
+    const size_t lora_reserve_bytes = (size_t) estimate_lora_adapters_bytes(cfg_.loras, backend_);
     if (!load_qwen4exp_gguf(cfg_.model_path, backend_, weights_,
                             cfg_.verify_width == 1 ? "0" : cfg_.draft_path.value_or(""),
                             QWEN4EXP_MTP_VOCAB, cfg_.ple_path.value_or(""),
                             cfg_.max_concurrency, cfg_.device.max_ctx, kv_type_,
-                            expert_layout_)) {
+                            expert_layout_, lora_reserve_bytes)) {
         return fail(std::string("model load failed: ") + luce_last_error());
     }
     lap("load");
@@ -1358,6 +1374,15 @@ bool Qwen4ExpBackend::reinstate(std::string & error) {
         return fail("vision projector load failed");
     }
     lap("vision");
+    if (!cfg_.loras.empty()) {
+        std::string lora_err;
+        const auto target_map = build_qwen4exp_lora_target_map(weights_);
+        if (!load_or_reload_lora_adapters(cfg_.loras, "qwen4exp", target_map, backend_,
+                                          weights_.lora, lora_digests_, lora_err)) {
+            return fail(lora_err);
+        }
+        lap("lora");
+    }
     load_qwen4exp_output_tail(weights_, backend_);
     lap("tail");
     // The context, the slots and the attention layers on the expert device are the ones found at first load.
