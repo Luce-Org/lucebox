@@ -136,8 +136,14 @@ Use `POST /v1/chat/completions` with user-message content parts in display order
 ```
 
 Only base64 JPEG/PNG data URLs are supported. Remote URLs, images outside user
-content arrays, and image parts through other API formats are rejected. A
-request carries at most 16 images, 16 MiB encoded each and 32 MiB combined.
+content arrays, and image parts through other API formats are rejected. The
+server counts images across the entire message history. The default is 16 per
+request. Start the server with `--max-request-images 32` to allow 32, or
+`--max-request-images 0` to disable the count limit. Larger requests can use
+more encoder scratch memory and context tokens, and their prefill can stall
+concurrent text streams for longer.
+
+Encoded images are still limited to 16 MiB each and 32 MiB combined.
 Decoder pixel and aspect limits also apply. A model's image marker cannot be supplied
 as ordinary text.
 
