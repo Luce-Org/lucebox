@@ -144,6 +144,16 @@ bool ds4_cluster_build_placement(const cluster::ClusterConfig & cfg,
                                  Ds4ClusterRuntime & rt,
                                  std::string * err);
 
+// Build this rank's expert storage: hot set = rt.rank_placement, cold owner
+// None. `w` must already be loaded with TargetLoadPlan.skip_expert_tensors
+// (expert tensors present as metadata only). Logs resident expert bytes.
+bool ds4_cluster_init_experts(const std::string & model_path,
+                              ggml_backend_t backend,
+                              const DeepSeek4Weights & w,
+                              Ds4ClusterRuntime & rt,
+                              MoeHybridStorage & storage,
+                              std::string * err);
+
 // Zero out every route this rank does not evaluate: selected id -> -1,
 // weight -> 0. selected/weights are [route_width, n_tokens] row-major
 // (token-major), slot = token index. Routing statistics must be observed

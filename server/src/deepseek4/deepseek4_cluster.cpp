@@ -38,6 +38,29 @@ void set_err(std::string * err, const std::string & msg) {
     if (err) *err = msg;
 }
 
+// Mixed ROCmFP qtypes keep their codebooks out of band, so the shard has to
+// register a decode table per resident tensor (ds4_cluster_init_experts).
+// Reports the first mixed expert tensor found.
+bool ds4_cluster_has_mix_experts(const DeepSeek4Weights & w, std::string * what) {
+    for (const auto & L : w.layers) {
+        const struct { ggml_tensor * t; int qtype; const char * name; } mix[] = {
+            { L.ffn_gate_exps, GGML_TYPE_Q3_1_ROCMFP3_MIX, "qtype-105 (mixed ROCmFP3) gate" },
+            { L.ffn_up_exps,   GGML_TYPE_Q3_1_ROCMFP3_MIX, "qtype-105 (mixed ROCmFP3) up"   },
+            { L.ffn_down_exps, GGML_TYPE_Q3_1_ROCMFP3_MIX, "qtype-105 (mixed ROCmFP3) down" },
+            { L.ffn_gate_exps, GGML_TYPE_Q2_1_ROCMFP2_MIX, "qtype-106 (mixed ROCmFP2) gate" },
+            { L.ffn_up_exps,   GGML_TYPE_Q2_1_ROCMFP2_MIX, "qtype-106 (mixed ROCmFP2) up"   },
+            { L.ffn_down_exps, GGML_TYPE_Q2_1_ROCMFP2_MIX, "qtype-106 (mixed ROCmFP2) down" },
+        };
+        for (const auto & m : mix) {
+            if (m.t && m.t->type == m.qtype) {
+                if (what) *what = m.name;
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
 const char * placement_source_label(cluster::PlacementSource s) {
     return cluster::placement_source_name(s);
 }
@@ -342,6 +365,82 @@ bool ds4_cluster_build_placement(const cluster::ClusterConfig & cfg,
                  rt.placement.describe(have_stats ? &stats : nullptr).c_str(),
                  placement_source_label(cfg.placement_source),
                  rt.rank_placement.total_hot, w.n_layer * w.n_expert);
+    return true;
+}
+
+bool ds4_cluster_init_experts(const std::string & model_path,
+                              ggml_backend_t backend,
+                              const DeepSeek4Weights & w,
+                              Ds4ClusterRuntime & rt,
+                              MoeHybridStorage & storage,
+                              std::string * err) {
+    std::string mix_what;
+    const bool has_mix = ds4_cluster_has_mix_experts(w, &mix_what);
+    const MoeHybridConfig mcfg = ds4_cluster_moe_config(w);
+    if (!rt.rank_placement.matches(mcfg)) {
+        set_err(err, "rank placement does not match the loaded model dimensions");
+        return false;
+    }
+
+    // The non-mmap builder materializes exactly the hot (resident) slices of
+    // every expert tensor from the file and unmaps afterwards; with cold owner
+    // None nothing else is read, so no streaming engine or retained mmap is
+    // needed. (build_deepseek4_moe_hybrid_storage_from_file_with_mmap would
+    // keep the whole file mapped for cold-expert streaming.)
+    if (!build_deepseek4_moe_hybrid_storage_from_file(
+            model_path, backend, w, rt.rank_placement, &mcfg, storage, err)) {
+        return false;
+    }
+    if (storage.cold_backend_kind != MoeHybridColdBackend::None ||
+        storage.materialized_cold_experts) {
+        set_err(err, "cluster expert storage did not come back with cold owner None");
+        return false;
+    }
+
+    uint64_t bytes = 0;
+    int resident = 0;
+    int layers_with_experts = 0;
+    for (const MoeHybridLayerStorage & layer : storage.layers) {
+        if (!layer.hot_buf) continue;
+        bytes += (uint64_t) ggml_backend_buffer_get_size(layer.hot_buf);
+        resident += (int) layer.hot_expert_ids.size();
+        ++layers_with_experts;
+        if (!layer.cold_expert_ids.empty() || layer.cold_buf) {
+            set_err(err, "cluster expert storage unexpectedly holds cold experts");
+            return false;
+        }
+    }
+    // Adaptive (mixed ROCmFPX) experts keep their codebooks out of band and
+    // need a decode table registered per resident tensor. The shard's resident
+    // set is exactly its hot experts, and the registrar treats an absent cold
+    // owner as "nothing to register", so hot-only storage is enough.
+    if (has_mix) {
+        std::string why;
+        if (!register_deepseek4_moe_hybrid_mix_tables(model_path, w, storage, &why)) {
+            set_err(err, "cluster shard could not register decode tables for " +
+                         mix_what + " experts" + (why.empty() ? "" : ": " + why));
+            return false;
+        }
+    }
+    if (has_mix) {
+        std::fprintf(stderr,
+                     "[deepseek4-cluster] rank %d/%d registered %s decode tables for "
+                     "its resident experts\n", rt.rank(), rt.size(), mix_what.c_str());
+    }
+
+    rt.resident_expert_bytes = bytes;
+    const int total_experts = w.n_layer * w.n_expert;
+    std::fprintf(stderr,
+                 "[deepseek4-cluster] rank %d/%d resident routed experts: %d/%d (%.1f%%) "
+                 "%.2f GiB (%.1f MiB/layer over %d layers), owned=%d replicated=%d\n",
+                 rt.rank(), rt.size(), resident, total_experts,
+                 total_experts > 0 ? 100.0 * (double) resident / (double) total_experts : 0.0,
+                 (double) bytes / (1024.0 * 1024.0 * 1024.0),
+                 layers_with_experts > 0
+                     ? (double) bytes / (1024.0 * 1024.0) / (double) layers_with_experts : 0.0,
+                 layers_with_experts,
+                 rt.placement.total_owned(rt.rank()),
+                 resident - rt.placement.total_owned(rt.rank()));
     return true;
 }
 
