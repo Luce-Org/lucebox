@@ -715,15 +715,15 @@ def main():
         for rep in range(1, cfg.reps + 1):
             txt = run(dflash_cmd(cfg, pbin, tmp / "df.bin", cfg.n_gen))
             sample = parse_dflash(txt)
-            # Dropping incomplete reps can turn missing measurements into a stable zero.
-            if "decode_tok_s" not in sample or "al" not in sample:
-                raise RuntimeError(f"{p['name']} rep {rep}: expected decode throughput and "
+            # Throughput and its reciprocal must use the same repetitions.
+            if sample.get("decode_tok_s", 0.0) <= 0 or "al" not in sample:
+                raise RuntimeError(f"{p['name']} rep {rep}: expected positive decode throughput and "
                                    f"draft steps in {cfg.df_bin} output")
             reps.append(sample)
         agg = dict(reps[-1])  # keep phases from last
         decode_samples = [r["decode_tok_s"] for r in reps]
         al_samples = [r["al"] for r in reps]
-        mspt_samples = [1000.0 / x for x in decode_samples if x]
+        mspt_samples = [1000.0 / x for x in decode_samples]
         ttft_samples = [r.get("ttft_est_ms") for r in reps if r.get("ttft_est_ms") is not None]
         agg["samples"] = {
             "decode_tok_s": decode_samples,

@@ -39,8 +39,9 @@ def test_decoder_metrics_reach_the_report(tmp_path, monkeypatch, prefix):
     assert "DFlash decode (tok/s) | 80.00" in (tmp_path / "profile.md").read_text()
 
 
-@pytest.mark.parametrize("partial", [DECODE, STEPS, ""])
-def test_incomplete_rep_cannot_look_stable(tmp_path, monkeypatch, partial):
+@pytest.mark.parametrize("invalid", [DECODE, STEPS, "", TIMING.replace("80.00", "0.00")])
+def test_invalid_rep_cannot_look_stable(tmp_path, monkeypatch, invalid):
     with pytest.raises(RuntimeError, match="sample.*rep 2"):
-        run_profile(tmp_path, monkeypatch, TIMING, partial)
+        run_profile(tmp_path, monkeypatch, TIMING, invalid)
     assert not (tmp_path / "profile.json").exists()
+    assert not (tmp_path / "profile.md").exists()
