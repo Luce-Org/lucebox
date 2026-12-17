@@ -273,10 +273,19 @@ static void append_gemma_schema(std::string & out, const nlohmann::json & schema
 
 static void append_gemma_tools(std::string & out, const std::string & tools_json) {
     const auto tools = nlohmann::json::parse(tools_json);
+    if (!tools.is_array()) return;
     for (const auto & tool : tools) {
-        const auto & function = tool.contains("function") ? tool["function"] : tool;
+        if (!tool.is_object()) continue;
+        const auto fn_it = tool.find("function");
+        const auto & function = fn_it != tool.end() ? *fn_it : tool;
+        if (!function.is_object()) continue;
+        const auto name_it = function.find("name");
+        if (name_it == function.end() || !name_it->is_string() ||
+            name_it->get_ref<const std::string &>().empty()) {
+            continue;
+        }
         out += "<|tool>declaration:";
-        out += function.at("name").get_ref<const std::string &>();
+        out += name_it->get_ref<const std::string &>();
         out += "{description:";
         const auto description = function.find("description");
         if (description != function.end() && description->is_string()) {

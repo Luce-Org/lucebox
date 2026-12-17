@@ -618,10 +618,10 @@ bool QwenCodec::render(const ChatCodecInput & input, RenderedPrompt & out,
 // share one canonical parameter coercion rule.
 
 bool tool_declared(const nlohmann::json & tools, const std::string & name) {
-    if (!tools.is_array()) return false;
+    if (name.empty() || !tools.is_array()) return false;
     for (const auto & tool : tools) {
-        const auto & function = tool.contains("function") ? tool["function"] : tool;
-        if (function.is_object() && function.value("name", "") == name) return true;
+        const std::string declared = tool_definition_name(tool);
+        if (!declared.empty() && declared == name) return true;
     }
     return false;
 }
@@ -1137,7 +1137,8 @@ std::string deepseek_tool_block(const DeepSeekDialect & d, const nlohmann::order
     for (const auto & tool : openai_tool_definitions(tools)) {
         if (!first) out += "\n";
         first = false;
-        out += python_json_dumps(tool.contains("function") ? tool["function"] : tool);
+        out += python_json_dumps(
+            tool.is_object() && tool.contains("function") ? tool["function"] : tool);
     }
     out += "\n\nYou MUST strictly follow the above defined tool name and parameter schemas to invoke tool calls.\n";
     return out;
@@ -1561,9 +1562,10 @@ public:
 private:
     static bool tool_allowed_name(const nlohmann::json & tools, const std::string & name) {
         if (!tools.is_array() || tools.empty()) return true;
+        if (name.empty()) return false;
         for (const auto & t : tools) {
-            const auto & fn = t.is_object() && t.contains("function") ? t["function"] : t;
-            if (fn.is_object() && fn.value("name", std::string()) == name) return true;
+            const std::string declared = tool_definition_name(t);
+            if (!declared.empty() && declared == name) return true;
         }
         return false;
     }
@@ -1621,20 +1623,19 @@ bool Inkling2Codec::render(const ChatCodecInput & input, RenderedPrompt & out,
     if (input.tools && input.tools->is_array() && !input.tools->empty()) {
         nlohmann::json specs = nlohmann::json::array();
         for (const auto & tool : openai_tool_definitions(*input.tools)) {
-            const auto & fn = tool.contains("function") && tool["function"].is_object()
-                ? tool["function"] : tool;
+            const auto * fn_ptr = tool_function_object(tool);
+            if (!fn_ptr) continue;
+            const auto & fn = *fn_ptr;
             nlohmann::json spec = nlohmann::json::object();
-            spec["description"] = (fn.contains("description") && fn["description"].is_string())
-                ? fn["description"].get<std::string>() : std::string();
-            spec["name"] = (fn.contains("name") && fn["name"].is_string())
-                ? fn["name"].get<std::string>() : std::string();
+            spec["description"] = tool_json_string(fn, "description");
+            spec["name"] = tool_json_string(fn, "name");
             if (fn.contains("parameters") && fn["parameters"].is_object()) {
                 spec["parameters"] = nlohmann::json::parse(fn["parameters"].dump());
             } else {
                 spec["parameters"] = nlohmann::json::object();
             }
-            spec["type"] = (tool.contains("type") && tool["type"].is_string())
-                ? tool["type"].get<std::string>() : std::string("function");
+            const std::string type = tool_json_string(tool, "type");
+            spec["type"] = type.empty() ? std::string("function") : type;
             specs.push_back(std::move(spec));
         }
         out.tools.begin = w.at();

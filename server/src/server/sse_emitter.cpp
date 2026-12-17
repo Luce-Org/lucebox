@@ -2511,10 +2511,10 @@ static size_t find_top_level_think_close(const std::string & buf, const json & t
             name == "tool_code" || name == "funcname") {
             return true;
         }
-        if (tools.is_array()) {
+        if (!name.empty() && tools.is_array()) {
             for (const auto & t : tools) {
-                const auto & fn = t.contains("function") ? t["function"] : t;
-                if (fn.is_object() && fn.value("name", "") == name) {
+                const std::string declared = tool_definition_name(t);
+                if (!declared.empty() && declared == name) {
                     return true;
                 }
             }
@@ -2665,10 +2665,8 @@ std::vector<std::string> SseEmitter::emit_finish(int completion_tokens,
                 window_.substr(name_start, name_end - name_start + 1);
             if (!candidate.empty()) {
                 for (const auto & t : tools_) {
-                    const auto & fn = t.contains("function")
-                        ? t["function"] : t;
-                    if (fn.is_object() &&
-                        fn.value("name", "") == candidate) {
+                    const std::string declared = tool_definition_name(t);
+                    if (!declared.empty() && declared == candidate) {
                         // Re-wrap in the canonical form the parser's wrapped
                         // path accepts (it emits name-only bodies as
                         // zero-argument calls).

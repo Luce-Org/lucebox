@@ -1,6 +1,7 @@
 // Tool call hint generator implementation.
 
 #include "tool_hint.h"
+#include "tool_parser.h"
 #include "tokenizer.h"
 
 #include <algorithm>
@@ -97,16 +98,9 @@ std::vector<int32_t> ToolHintGenerator::tokenize(const std::string & text) const
     return tok_.encode(text);
 }
 
-static std::string json_string_field(const json & obj, const char * key) {
-    if (!obj.is_object()) return {};
-    const auto it = obj.find(key);
-    if (it == obj.end() || !it->is_string()) return {};
-    return it->get<std::string>();
-}
-
 ToolCallHint ToolHintGenerator::build_function_hint(const json & function_def) const {
     ToolCallHint hint;
-    hint.function_name = json_string_field(function_def, "name");
+    hint.function_name = tool_json_string(function_def, "name");
     // A null or missing name reads as "". Emitting <function=> would declare
     // a tool the schema does not name.
     if (hint.function_name.empty()) return hint;
@@ -202,9 +196,11 @@ ToolCallHint ToolHintGenerator::build_hint(const json & tools,
     if (tool_choice.is_string()) {
         choice_str = tool_choice.get<std::string>();
     } else if (tool_choice.is_object()) {
-        // {"type": "function", "function": {"name": "X"}}
+        // {"type": "function", "function": {"name": "X"}} or {"type": "tool", "name": "X"}
         if (tool_choice.contains("function") && tool_choice["function"].is_object()) {
-            forced_name = json_string_field(tool_choice["function"], "name");
+            forced_name = tool_json_string(tool_choice["function"], "name");
+        } else {
+            forced_name = tool_json_string(tool_choice, "name");
         }
     }
 
@@ -217,23 +213,27 @@ ToolCallHint ToolHintGenerator::build_hint(const json & tools,
     if (!forced_name.empty()) {
         // Specific function forced
         for (const auto & tool : tools) {
-            if (!tool.is_object() || !tool.contains("function")) continue;
-            if (!tool["function"].is_object()) continue;
-            if (json_string_field(tool["function"], "name") == forced_name) {
-                target_func = &tool["function"];
+            const json * fn = tool_function_object(tool);
+            if (fn && tool_json_string(*fn, "name") == forced_name) {
+                target_func = fn;
                 break;
             }
         }
     } else if (choice_str == "required") {
-        const bool singleton_function =
-            tools.size() == 1 && tools[0].is_object() &&
-            tools[0].contains("function") && tools[0]["function"].is_object();
-        if (singleton_function &&
-            !json_string_field(tools[0]["function"], "name").empty()) {
+        const json * first_valid = nullptr;
+        size_t valid_count = 0;
+        for (const auto & tool : tools) {
+            const json * fn = tool_function_object(tool);
+            if (!fn || tool_json_string(*fn, "name").empty()) continue;
+            if (!first_valid) first_valid = fn;
+            ++valid_count;
+            if (valid_count > 1) break;
+        }
+        if (valid_count == 1) {
             // Single named tool + required → we know exactly which function.
-            target_func = &tools[0]["function"];
-        } else if (!singleton_function) {
-            // Multiple tools + required → hint only the structural prefix
+            target_func = first_valid;
+        } else if (valid_count > 1) {
+            // Multiple named tools + required → hint only the structural prefix
             // after <tool_call> (already the anchor): \n<function=
             std::string prefix = "\n<function=";
             ToolCallHint partial;
@@ -244,7 +244,7 @@ ToolCallHint ToolHintGenerator::build_hint(const json & tools,
             partial.segments.push_back(std::move(seg));
             return partial;
         }
-        // A single function whose name is null or empty stays undeclared.
+        // Zero named tools (e.g. [null] or [{"function": {"name": null}}]) → empty hint.
     }
 
     if (!target_func) return empty;
