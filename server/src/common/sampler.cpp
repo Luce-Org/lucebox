@@ -53,13 +53,14 @@ bool gpu_probs_path(const SamplerCfg & cfg, int vocab) {
 // work is O(cand.size()), not O(cand.size() log cand.size()) like a full sort,
 // regardless of where the cutoff lands.
 template <typename Mass, typename MassFn>
-size_t nucleus_cutoff(std::vector<std::pair<Mass, int>> & cand, double target, MassFn mass_of) {
+size_t nucleus_cutoff(std::vector<std::pair<Mass, int>> & cand, double target, MassFn mass_of,
+                      bool full_sort = false) {
     constexpr size_t kBaseCase = 64;
+    const auto desc = [](const auto & a, const auto & b) { return a.first > b.first; };
     size_t lo = 0, hi = cand.size();
-    while (hi - lo > kBaseCase) {
+    while (!full_sort && hi - lo > kBaseCase) {
         const size_t mid = lo + (hi - lo) / 2;
-        std::nth_element(cand.begin() + lo, cand.begin() + mid, cand.begin() + hi,
-                         [](auto & a, auto & b){ return a.first > b.first; });
+        std::nth_element(cand.begin() + lo, cand.begin() + mid, cand.begin() + hi, desc);
         double mass = 0.0;
         for (size_t i = lo; i < mid; i++) mass += mass_of(cand[i]);
         if (mass >= target) {
@@ -71,13 +72,25 @@ size_t nucleus_cutoff(std::vector<std::pair<Mass, int>> & cand, double target, M
     }
     // Base case: small enough range left, sort it and walk the exact cumulative
     // cutoff (cand[0, lo) is already fully confirmed included from above).
-    std::sort(cand.begin() + lo, cand.begin() + hi,
-             [](auto & a, auto & b){ return a.first > b.first; });
+    std::sort(cand.begin() + lo, cand.begin() + hi, desc);
     size_t cut = hi;
     double cum = 0.0;
     for (size_t i = lo; i < hi; i++) {
         cum += mass_of(cand[i]);
         if (cum >= target) { cut = i + 1; break; }
+    }
+    // Break a tie at the cut by lowest ID, as for top_k. The first excluded
+    // entry is either in the sorted range or the pivot that set hi. Equal
+    // masses can span earlier partitions, so collect them on both sides.
+    if (cut < cand.size() && cand[cut - 1].first == cand[cut].first) {
+        const Mass edge = cand[cut].first;
+        const auto mid = cand.begin() + cut;
+        const auto first = std::partition(cand.begin(), mid,
+                                          [edge](const auto & c) { return c.first > edge; });
+        const auto last = std::partition(mid, cand.end(),
+                                         [edge](const auto & c) { return c.first == edge; });
+        std::nth_element(first, mid, last,
+                         [](const auto & a, const auto & b) { return a.second < b.second; });
     }
     return cut;
 }
@@ -497,19 +510,8 @@ void sampler_distribution(const float * logits_in,
         for (int i = 0; i < vocab; i++) {
             if (zd[(size_t) i] >= tau) cd.push_back({zd[(size_t) i], i});
         }
-        const auto desc = [](auto & a, auto & b){ return a.first > b.first; };
-        size_t cut = 0;
-        if (cd.size() <= 4096) {
-            std::sort(cd.begin(), cd.end(), desc);
-            double cum = 0.0;
-            for (size_t i = 0; i < cd.size(); i++) {
-                cum += cd[i].first;
-                if (cum >= target) { cut = i + 1; break; }
-            }
-        }
-        if (cut == 0) {
-            cut = nucleus_cutoff(cd, target, [](auto & c){ return c.first; });
-        }
+        const size_t cut = nucleus_cutoff(cd, target, [](auto & c) { return c.first; },
+                                          /*full_sort=*/cd.size() <= 4096);
         double Zc = 0.0;
         for (size_t i = 0; i < cut; i++) Zc += cd[i].first;
         cand.resize(cut);
