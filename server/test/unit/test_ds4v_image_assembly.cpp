@@ -1,4 +1,5 @@
 #include "deepseek4/deepseek4_image_assembly.h"
+#include <algorithm>
 #include <iostream>
 #include <limits>
 #include <stdexcept>
@@ -108,6 +109,20 @@ int main() {
               "mixed embedding order or offsets are wrong");
         check(embed_image_prompt_chunk(prompt,result,100,2,1,10,{},output,error) && output == expected,
               "exact image block slice failed");
+        PreparedImagePrompt many;
+        for (size_t i = 0; i < 17; ++i) {
+            many.images.push_back(fixture(many.tokens.size()));
+            for (auto type : many.images.back().layout.types) many.tokens.push_back(100 + int32_t(type));
+        }
+        ImageRows many_rows;
+        check(materialize_image_rows(many.images,sentinels,2,good,{},many_rows,error), "17 images failed to encode");
+        check(embed_image_prompt_chunk(many,many_rows,100,2,0,many.tokens.size(),{},output,error),
+              "17 images failed to embed");
+        check(output.size() == many.tokens.size() * 2, "17-image embedding length changed");
+        const size_t last_offset = many.images.back().layout.span.block_begin * 2;
+        check(std::equal(many_rows.back().begin(), many_rows.back().end(),
+                         output.begin() + last_offset, output.end()),
+              "last image rows misplaced or truncated");
         auto reject_chunk = [&](const PreparedImagePrompt & p, size_t start, size_t count) {
             output = {999}; text_calls = 0;
             check(!embed_image_prompt_chunk(p,result,100,2,start,count,embed,output,error) &&

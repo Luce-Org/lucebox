@@ -136,10 +136,20 @@ Use `POST /v1/chat/completions` with user-message content parts in display order
 ```
 
 Only base64 JPEG/PNG data URLs are supported. Remote URLs, images outside user
-content arrays, and image parts through other API formats are rejected. A
-request carries at most 16 images, 16 MiB encoded each and 32 MiB combined.
-Decoder pixel and aspect limits also apply. A model's image marker cannot be supplied
-as ordinary text.
+content arrays, and image parts through other API formats are rejected. The
+server counts images across the entire message history. The default is 16 per
+request. Both `--max-request-images 32` and `--max-request-images=32` allow 32
+images. Set the value to `0` to disable the count limit. For vision models,
+the startup banner shows `max_req_images` as a number or `unlimited`.
+Larger requests can use more encoder scratch memory and context tokens,
+and their prefill can stall concurrent text streams for longer.
+
+Encoded images are still limited to 16 MiB each and 32 MiB combined.
+The server checks the remaining context before it allocates each image's
+resized pixels or patches. DeepSeek also limits BF16 patches to 1 GiB per
+request to leave room for the prompt copy and temporary buffers. Decoder pixel
+and aspect limits still apply. A model's image marker cannot be supplied as
+ordinary text.
 
 The server expands image markers after final rendering and tokenization, and
 the expanded image tokens count toward context and usage. Image requests

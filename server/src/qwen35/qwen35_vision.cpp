@@ -251,17 +251,25 @@ bool Qwen35VisionTower::load(const std::string & path, ggml_backend_t backend, i
 }
 
 bool qwen35_vision_preprocess(const Qwen35VisionConfig & c, const DecodedRgb & image,
-                              Qwen35Pixels & out, std::string & error) {
+                              Qwen35Pixels & out, uint64_t & remaining_tokens, std::string & error) {
     int width = 0, height = 0;
     if (!qwen35_vision_target_size(c, (int) image.width, (int) image.height, width, height, error)) return false;
+    const int factor = c.patch_size * c.merge;
+    const int columns = width / factor, rows = height / factor;
+    const uint64_t tokens = uint64_t(columns) * rows;
+    if (tokens > remaining_tokens) {
+        error = "image exceeds remaining prompt token budget";
+        return false;
+    }
     std::vector<uint8_t> resized;
     if (!resize_rgb_bicubic(image.pixels, (int) image.width, (int) image.height, width, height, resized, error)) {
         return false;
     }
     out.width = width;
     out.height = height;
-    out.grid_columns = width / (c.patch_size * c.merge);
-    out.grid_rows = height / (c.patch_size * c.merge);
+    out.grid_columns = columns;
+    out.grid_rows = rows;
+    remaining_tokens -= tokens;
     const size_t plane = size_t(width) * height;
     out.planar.resize(3 * plane);
     for (int channel = 0; channel < 3; ++channel) {

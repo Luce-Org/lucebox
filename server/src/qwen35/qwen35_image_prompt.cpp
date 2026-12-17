@@ -1,4 +1,5 @@
 #include "qwen35_image_prompt.h"
+#include "common/image_prompt.h"
 
 #include <algorithm>
 #include <cstring>
@@ -8,13 +9,9 @@ namespace luce::common {
 bool qwen35_expand_image_tokens(std::vector<int32_t> & tokens, int32_t image_pad,
                                 std::vector<Qwen35ImageSlot> & slots, uint64_t max_tokens,
                                 std::string & error) {
-    const size_t pads = (size_t) std::count(tokens.begin(), tokens.end(), image_pad);
-    if (pads != slots.size()) {
-        error = "prompt has " + std::to_string(pads) + " image markers for " +
-                std::to_string(slots.size()) + " images";
-        return false;
-    }
-    uint64_t total = tokens.size() - pads;
+    uint64_t remaining;
+    if (!image_token_budget(tokens, image_pad, slots.size(), max_tokens, remaining, error)) return false;
+    uint64_t total = max_tokens - remaining;
     for (const Qwen35ImageSlot & slot : slots) {
         if (slot.tokens() <= 0) { error = "image has no tokens"; return false; }
         total += (uint64_t) slot.tokens();

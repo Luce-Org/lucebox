@@ -106,7 +106,8 @@ public:
                                       uint64_t context_capacity,
                                       uint64_t output_reserve,
                                       ImagePromptHandle & payload,
-                                      std::string & error) const override;
+                                      std::string & error,
+                                      size_t max_request_images = MAX_REQUEST_IMAGES) const override;
 
     bool park(ParkTarget target) override;
     bool unpark(ParkTarget target) override;

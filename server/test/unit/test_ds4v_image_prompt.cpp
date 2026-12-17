@@ -17,8 +17,38 @@ static void rejected(const PreparedImagePrompt & result,ImagePromptError expecte
     check(!result && result.error==expected,"wrong failure category");
     check(result.tokens.empty() && result.images.empty() && !result.message.empty(),"nontransactional failure");
 }
+static void test_image_budget(const PreprocessConfig & recipe) {
+    const DecodedRgb image{1, 1, {255, 0, 0}};
+    const auto sample = preprocess_rgb(image.view(), 3, recipe);
+    check(bool(sample), "tiny image preprocessing failed");
+    const auto bytes = sample.image.patches_bf16.size() * sizeof(uint16_t);
+    const auto count = sample.image.layout.types.size();
+    ImagePreprocessBudget budget{2 * count, 2 * bytes};
+    const auto first = preprocess_rgb(image.view(), 3, recipe, {}, &budget);
+    check(first && budget.tokens == count && budget.patch_bytes == bytes, "incorrect first image charge");
+    const auto next = first.image.layout.span.block_end + 2;
+    ImageLayout layout;
+    const auto & plan = first.image.plan;
+    check(bool(build_image_layout(plan.aligner_rows, plan.aligner_cols, next, layout, recipe)),
+          "second image layout failed");
+    budget.tokens = layout.types.size() - 1;
+    auto over = preprocess_rgb(image.view(), next, recipe, {}, &budget);
+    check(over.status.code == PreprocessError::TokenBudgetExceeded && over.image.resized_rgb.empty() &&
+          over.image.patches_bf16.empty() && budget.patch_bytes == bytes, "late token rejection");
+    ++budget.tokens;
+    --budget.patch_bytes;
+    over = preprocess_rgb(image.view(), next, recipe, {}, &budget);
+    check(over.status.code == PreprocessError::OutputTooLarge && over.image.resized_rgb.empty() &&
+          over.image.patches_bf16.empty() && budget.tokens == layout.types.size(), "late patch rejection");
+    ++budget.patch_bytes;
+    check(preprocess_rgb(image.view(), next, recipe, {}, &budget) &&
+          budget.tokens == 0 && budget.patch_bytes == 0, "exact second image fit rejected");
+}
+
 int main() {
     try {
+        test_image_budget({});
+        test_image_budget(v41_preprocess_config());
         auto image=small_image();
         auto text=prepare_image_prompt({1,2,42},{ });
         check(bool(text) && text.tokens==std::vector<int32_t>({1,2,42}) && text.images.empty(),"text path");
@@ -55,6 +85,16 @@ int main() {
         rejected(prepare_image_prompt({marker},{image},{},{129279,marker}),ImagePromptError::InvalidContract);
         rejected(prepare_image_prompt({marker},{image},{},{vocab,marker-1}),ImagePromptError::InvalidContract);
         rejected(prepare_image_prompt(std::vector<int32_t>(luce::common::MAX_REQUEST_IMAGES+1,marker),std::vector<ImagePatchInput>(luce::common::MAX_REQUEST_IMAGES+1,image)),ImagePromptError::ImageCount);
+        ImagePromptLimits limits;
+        const std::vector<int32_t> markers(17, marker);
+        const std::vector<ImagePatchInput> patches(17, image);
+        limits.max_images = 17;
+        check(bool(prepare_image_prompt(markers, patches, limits)), "17 images at configured limit");
+        limits.max_images = 0;
+        check(bool(prepare_image_prompt(markers, patches, limits)), "unlimited image count");
+        limits.context_capacity = 10;
+        limits.output_reserve = 0;
+        rejected(prepare_image_prompt(markers, patches, limits), ImagePromptError::ContextOverflow);
         auto bad=image; bad.plan.resized_width++;
         rejected(prepare_image_prompt({marker,marker},{image,bad}),ImagePromptError::InvalidPlan);
         bad=image; bad.plan.aligner_rows=2;

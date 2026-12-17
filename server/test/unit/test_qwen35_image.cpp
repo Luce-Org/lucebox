@@ -1,5 +1,6 @@
 // Qwen3.5 image input, the parts that need no GPU: target size, tower patch
 // order, position tables, prompt expansion and rotary positions.
+#include "common/image_prompt.h"
 #include "qwen35/qwen35_image_prompt.h"
 #include "qwen35/qwen35_vision.h"
 
@@ -34,6 +35,26 @@ static void test_target_size() {
     check(qwen35_vision_target_size(c, 304, 272, w, h, error) && w == 320 && h == 256, "halves round to even multiples");
     check(!qwen35_vision_target_size(c, 3000, 10, w, h, error) && !error.empty(), "extreme aspect ratio is rejected");
     check(!qwen35_vision_target_size(c, 0, 10, w, h, error), "empty image is rejected");
+}
+
+static void test_image_budget() {
+    std::string error;
+    uint64_t remaining = 0;
+    const std::vector<int32_t> tokens{1, 2, 7, 3, 7};
+    check(!image_token_budget(tokens, 7, 1, 131, remaining, error), "mismatched marker count accepted");
+    check(!image_token_budget(tokens, 7, 2, 4, remaining, error), "rendered prompt over budget accepted");
+    check(image_token_budget(tokens, 7, 2, 131, remaining, error) && remaining == 128,
+          "text tokens must be reserved before decoding");
+    const DecodedRgb image{1, 1, {255, 0, 0}};
+    Qwen35Pixels first, second;
+    check(qwen35_vision_preprocess(config(), image, first, remaining, error) && remaining == 64,
+          "first image must consume its resized token count");
+    --remaining;
+    check(!qwen35_vision_preprocess(config(), image, second, remaining, error) &&
+          remaining == 63 && second.planar.empty(), "over-budget image allocated pixels");
+    ++remaining;
+    check(qwen35_vision_preprocess(config(), image, second, remaining, error) && remaining == 0,
+          "exact token fit rejected");
 }
 
 static void test_tower_order() {
@@ -106,6 +127,14 @@ static void test_prompt() {
     std::vector<int32_t> small = {1, PAD, PAD};
     check(!qwen35_expand_image_tokens(small, PAD, slots, 8, error), "expanded prompt must fit the limit");
     check(small == std::vector<int32_t>({1, PAD, PAD}), "a refused prompt is left unchanged");
+
+    std::vector<Qwen35ImageSlot> many_slots(17, {0, 2, 2});
+    std::vector<int32_t> many_tokens(17, PAD);
+    check(!qwen35_expand_image_tokens(many_tokens, PAD, many_slots, 67, error),
+          "17 images must still fit the context");
+    check(qwen35_expand_image_tokens(many_tokens, PAD, many_slots, 68, error) &&
+          many_tokens.size() == 68 && many_slots.back().begin == 64,
+          "17 images should expand at the exact context limit");
 }
 
 static void test_overwrite() {
@@ -124,6 +153,7 @@ static void test_overwrite() {
 
 int main() {
     test_target_size();
+    test_image_budget();
     test_tower_order();
     test_prompt();
     test_overwrite();

@@ -47,6 +47,11 @@ inline PreprocessConfig v41_preprocess_config() {
     return config;
 }
 
+struct ImagePreprocessBudget {
+    std::uint64_t tokens;
+    std::uint64_t patch_bytes;
+};
+
 struct PreprocessLimits {
     // The RGB entrypoint receives caller-owned memory, but validates these limits
     // before allocating resized or patch buffers. A decoder can use the same
@@ -140,7 +145,8 @@ PreprocessResult preprocess_rgb(
     const DecodedRgbView & input,
     std::uint64_t start_position,
     const PreprocessConfig & config = {},
-    const PreprocessLimits & limits = {});
+    const PreprocessLimits & limits = {},
+    ImagePreprocessBudget * budget = nullptr);
 
 const char * preprocess_error_name(PreprocessError error);
 

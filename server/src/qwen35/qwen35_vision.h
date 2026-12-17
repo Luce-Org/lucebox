@@ -60,7 +60,7 @@ bool qwen35_vision_target_size(const Qwen35VisionConfig & config, int width, int
 // Resizes the way the model was trained (bicubic, straight to the target
 // size) and normalises. CPU only.
 bool qwen35_vision_preprocess(const Qwen35VisionConfig & config, const DecodedRgb & image,
-                              Qwen35Pixels & out, std::string & error);
+                              Qwen35Pixels & out, uint64_t & remaining_tokens, std::string & error);
 
 // Learned position rows for a columns x rows patch grid, bilinearly resampled
 // from the side x side table with aligned corners and written in the tower's

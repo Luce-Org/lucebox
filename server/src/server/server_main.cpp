@@ -14,6 +14,7 @@
 //                                 [--port 8080]
 
 #include "http_server.h"
+#include "image_options.h"
 #include "admission.h"
 #include "chat_template.h"
 #include "launch_profiles.h"
@@ -148,6 +149,8 @@ static void print_usage(const char * prog) {
         "  --no-draft           Disable draft model and speculative decoding (target only)\n"
         "  --ple <path>         Standalone per-layer n-gram (engram) table GGUF (qwen4exp)\n"
         "  --mmproj <path>      Vision projector GGUF: enables image input (Qwen3.5/3.8/4, DS4V)\n"
+        "  --max-request-images N, --max-request-images=N\n"
+        "                       Images per request (default: 16, 0 disables the count limit)\n"
         "  --mmproj-device hip:N  Run the DS4V image encoder on another GPU (one-GPU layout)\n"
         "  --text-encoder <path> Qwen3.5-9B GGUF for a moss-image (text-to-image) model,\n"
         "                       served with the images API; --host, --port and\n"
@@ -610,6 +613,12 @@ static int parse_model_options(int argc, char ** argv, ModelOptions & model,
                 return 2;
             }
             bargs.mmproj_path = argv[++i];
+        } else if (const auto result = parse_max_request_images(argc, argv, i, sconfig.max_request_images);
+                   result != ImageLimitParse::unmatched) {
+            if (result == ImageLimitParse::invalid) {
+                std::fprintf(stderr, "[server] --max-request-images requires a nonnegative integer\n");
+                return 2;
+            }
         } else if (std::strcmp(argv[i], "--mmproj-device") == 0 && i + 1 < argc) {
             DevicePlacement vision_device;
             if (!parse_placement_device(argv[++i], vision_device)) {
@@ -2577,6 +2586,10 @@ static int load_model(ModelOptions & model, LoadedModel & loaded, bool multi_mod
             : "(none)");
     std::fprintf(stderr, "[server] │  model_name      = %s\n", sconfig.model_name.c_str());
     std::fprintf(stderr, "[server] │  max_ctx         = %d\n", sconfig.max_ctx);
+    if (backend->supports_images()) {
+        const auto limit = sconfig.max_request_images ? std::to_string(sconfig.max_request_images) : "unlimited";
+        std::fprintf(stderr, "[server] │  max_req_images  = %s\n", limit.c_str());
+    }
     // max_tokens default for requests that omit the field. The request
     // parser reads default_max_tokens (16000), NOT sconfig.max_tokens
     // (legacy 4096). Print default_max_tokens so the banner doesn't lie.

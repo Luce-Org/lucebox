@@ -14,10 +14,6 @@
 
 namespace luce::common {
 
-namespace {
-constexpr size_t MAX_IMAGES_PER_REQUEST = common::MAX_REQUEST_IMAGES;
-}
-
 bool Qwen35Backend::load_vision() {
     if (cfg_.mmproj_path.empty()) return true;
     if (w_.image_pad_id < 0) {
@@ -51,9 +47,29 @@ std::string Qwen35Backend::image_placeholder() const {
     return image_input_ ? QWEN35_IMAGE_PLACEHOLDER : "";
 }
 
+bool Qwen35ImagePrompt::prepare(std::vector<int32_t> & tokens, int32_t image_pad,
+                                const std::vector<EncodedImage> & images, const vision::Qwen35VisionConfig & config,
+                                uint64_t limit, std::string & error) {
+    uint64_t remaining;
+    if (!image_token_budget(tokens, image_pad, images.size(), limit, remaining, error)) return false;
+    for (const auto & image : images) {
+        auto decoded = vision::decode_image({image.bytes.data(), image.bytes.size()});
+        if (!decoded) { error = decoded.status.message; return false; }
+        vision::Qwen35Pixels input;
+        if (!vision::qwen35_vision_preprocess(config, decoded.image, input, remaining, error)) return false;
+        slots.push_back({0, input.grid_columns, input.grid_rows});
+        pixels.push_back(std::move(input));
+    }
+    if (!qwen35_expand_image_tokens(tokens, image_pad, slots, limit, error)) return false;
+    expanded_tokens = tokens;
+    positions = qwen35_image_rope_positions(static_cast<int>(tokens.size()), slots);
+    return true;
+}
+
 ImagePrepareStatus Qwen35Backend::prepare_images(std::vector<int32_t> & tokens, std::vector<EncodedImage> images,
                                    uint64_t context_capacity, uint64_t output_reserve,
-                                   ImagePromptHandle & payload, std::string & error) const {
+                                   ImagePromptHandle & payload, std::string & error,
+                                   size_t max_request_images) const {
     payload.reset();
     if (images.empty()) {
         // A pad typed into a text prompt would be embedded as an ordinary
@@ -65,25 +81,14 @@ ImagePrepareStatus Qwen35Backend::prepare_images(std::vector<int32_t> & tokens, 
         return ImagePrepareStatus::ok;
     }
     if (!image_input_) { error = "this model was started without --mmproj"; return ImagePrepareStatus::invalid; }
-    if (images.size() > MAX_IMAGES_PER_REQUEST) { error = "too many images in request"; return ImagePrepareStatus::invalid; }
+    if (!image_count_allowed(images.size(), max_request_images)) { error = "too many images in request"; return ImagePrepareStatus::invalid; }
     try {
         auto prompt = std::make_shared<Qwen35ImagePrompt>();
         prompt->owner = this;
-        for (const EncodedImage & image : images) {
-            auto decoded = vision::decode_image({image.bytes.data(), image.bytes.size()});
-            if (!decoded) { error = decoded.status.message; return ImagePrepareStatus::invalid; }
-            vision::Qwen35Pixels pixels;
-            if (!vision::qwen35_vision_preprocess(vision_config_, decoded.image, pixels, error)) return ImagePrepareStatus::invalid;
-            Qwen35ImageSlot slot;
-            slot.columns = pixels.grid_columns;
-            slot.rows = pixels.grid_rows;
-            prompt->slots.push_back(slot);
-            prompt->pixels.push_back(std::move(pixels));
-        }
         const uint64_t limit = context_capacity > output_reserve ? context_capacity - output_reserve : 0;
-        if (!qwen35_expand_image_tokens(tokens, image_pad_id_, prompt->slots, limit, error)) return ImagePrepareStatus::invalid;
-        prompt->expanded_tokens = tokens;
-        prompt->positions = qwen35_image_rope_positions((int) tokens.size(), prompt->slots);
+        if (!prompt->prepare(tokens, image_pad_id_, images, vision_config_, limit, error)) {
+            return ImagePrepareStatus::invalid;
+        }
         payload = std::move(prompt);
         return ImagePrepareStatus::ok;
     } catch (const std::bad_alloc &) {

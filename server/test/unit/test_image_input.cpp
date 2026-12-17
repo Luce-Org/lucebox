@@ -1,6 +1,8 @@
 #include "server/image_input.h"
+#include "server/image_options.h"
 
 #include <iostream>
+#include <limits>
 #include <stdexcept>
 
 using namespace luce::common;
@@ -19,8 +21,36 @@ static json text_part(const std::string & text) {
     return {{"type", "text"}, {"text", text}};
 }
 
+static void test_image_limit_option() {
+    auto parse = [](const char * option, const char * next, ImageLimitParse expected,
+                    int expected_index, size_t expected_limit) {
+        const char * args[] = {"model.gguf", option, next};
+        int index = 1;
+        size_t limit = MAX_REQUEST_IMAGES;
+        check(parse_max_request_images(next ? 3 : 2, args, index, limit) == expected, "wrong parse result");
+        check(index == expected_index, "image limit consumed the wrong argument");
+        check(limit == expected_limit, "wrong image limit after parsing");
+    };
+    const char * flag = "--max-request-images";
+    parse(flag, "32", ImageLimitParse::parsed, 2, 32);
+    parse("--max-request-images=32", "--port", ImageLimitParse::parsed, 1, 32);
+    parse(flag, "0", ImageLimitParse::parsed, 2, 0);
+    parse("--max-request-images=0", nullptr, ImageLimitParse::parsed, 1, 0);
+    const size_t largest = std::numeric_limits<size_t>::max();
+    parse(flag, std::to_string(largest).c_str(), ImageLimitParse::parsed, 2, largest);
+    parse(flag, nullptr, ImageLimitParse::invalid, 1, MAX_REQUEST_IMAGES);
+    parse("--max-request-images-extra=2", nullptr, ImageLimitParse::unmatched, 1, MAX_REQUEST_IMAGES);
+    parse("--port", "8080", ImageLimitParse::unmatched, 1, MAX_REQUEST_IMAGES);
+    for (const char * bad : {"", "-1", "+1", " 2", "2 ", "1.5", "7x", "3=4", "--port", "18446744073709551616"}) {
+        parse(flag, bad, ImageLimitParse::invalid, 1, MAX_REQUEST_IMAGES);
+        const std::string joined = std::string(flag) + "=" + bad;
+        parse(joined.c_str(), "32", ImageLimitParse::invalid, 1, MAX_REQUEST_IMAGES);
+    }
+}
+
 int main() {
     try {
+        test_image_limit_option();
         const std::string jpeg = "data:image/jpeg;base64,/9j/";
         const std::string png = "data:image/png;base64,iVBORw0KGgo=";
         EncodedImage image;
@@ -84,6 +114,30 @@ int main() {
             check(images.empty() && normalized.is_null(), "failed extraction retains partial state");
         }
         ImageInputLimits limits;
+        json history = json::array();
+        const ImageRequestPolicy policy{true, true, IMAGE_PLACEHOLDER, ""};
+        for (size_t i = 0; i < 16; ++i)
+            history.push_back({{"role", "user"}, {"content", json::array({image_part(png)})}});
+        auto accepts = [&] {
+            return prepare_request_images(history, policy, normalized, images, error, limits);
+        };
+        check(accepts() && images.size() == 16, "default rejected 16 images");
+        const auto turn = history.front();
+        history.push_back(turn);
+        check(!accepts() && error == "too many images in request" && images.empty() && normalized.is_null(),
+              "default did not reject 17 images cleanly");
+        limits.image_count = 17;
+        check(accepts() && images.size() == 17, "configured limit rejected 17 images");
+        history.push_back(turn);
+        check(!accepts(), "configured limit accepted 18 images");
+        limits.image_count = 0;
+        check(accepts() && images.size() == 18, "zero still limits the image count");
+        limits.request_bytes = 18 * 8 - 1;
+        check(!accepts(), "zero bypassed the aggregate byte limit");
+        limits.request_bytes = 18 * 8;
+        limits.image_bytes = 7;
+        check(!accepts(), "zero bypassed the per-image byte limit");
+        limits = {};
         limits.image_count = 1;
         check(!extract_chat_images(messages, IMAGE_PLACEHOLDER, normalized, images, error, limits), "image count cap ignored");
         check(images.empty() && normalized.is_null(), "count cap published partial images");

@@ -1348,7 +1348,8 @@ DeepSeek4Backend::~DeepSeek4Backend() {
 ImagePrepareStatus DeepSeek4Backend::prepare_images(
         std::vector<int32_t> & tokens, std::vector<EncodedImage> images,
         uint64_t context_capacity, uint64_t output_reserve,
-        ImagePromptHandle & payload, std::string & error) const {
+        ImagePromptHandle & payload, std::string & error,
+        size_t max_request_images) const {
     if (images.empty()) {
         // With a projector loaded, a marker left in a text prompt would be
         // embedded as an ordinary token. Text-only backends skip the scan.
@@ -1369,20 +1370,44 @@ ImagePrepareStatus DeepSeek4Backend::prepare_images(
         return ImagePrepareStatus::invalid;
     }
     try {
-        if (images.size() > MAX_REQUEST_IMAGES) {
+        if (!image_count_allowed(images.size(), max_request_images)) {
             error = "too many images in request";
             return ImagePrepareStatus::invalid;
+        }
+        vision::ImagePromptLimits limits;
+        limits.max_images = max_request_images;
+        limits.context_capacity = context_capacity;
+        limits.output_reserve = output_reserve;
+        limits.max_expanded_tokens = std::min(context_capacity, vision::MAX_PREPARED_PROMPT_TOKENS);
+        const auto recipe = image_recipe();
+        const vision::ImageTokenizerContract tokenizer;
+        const uint64_t available = context_capacity > output_reserve ? context_capacity - output_reserve : 0;
+        vision::ImagePreprocessBudget budget{0, vision::MAX_REQUEST_PATCH_BYTES};
+        if (!image_token_budget(tokens, tokenizer.marker, images.size(),
+                                std::min(available, limits.max_expanded_tokens), budget.tokens, error)) {
+            return ImagePrepareStatus::invalid;
+        }
+        for (int32_t token : tokens) {
+            if (token < 0 || uint32_t(token) >= tokenizer.vocabulary) {
+                error = "rendered token outside text vocabulary";
+                return ImagePrepareStatus::invalid;
+            }
         }
         // Image requests queue like text ones: a waiting request holds only
         // its patches (a few MB per image); the encoded rows exist only once
         // it runs, so the slots bound them. Short host memory is capacity.
-        if (!vision::check_deepseek4_image_host_preparation(4ULL * 1024 * 1024 * 1024, error)) {
+        if (!vision::check_deepseek4_image_host_preparation(vision::IMAGE_HOST_RESERVATION, error)) {
             return ImagePrepareStatus::busy;
         }
         std::vector<vision::ImagePatchInput> patches;
-        patches.reserve(images.size());
         size_t encoded_bytes = 0;
-        for (const auto & image : images) {
+        uint64_t position = 0;
+        for (int32_t token : tokens) {
+            if (token != tokenizer.marker) {
+                ++position;
+                continue;
+            }
+            const auto & image = images[patches.size()];
             if (image.bytes.size() > 16ULL * 1024 * 1024 ||
                 encoded_bytes > 32ULL * 1024 * 1024 - image.bytes.size()) {
                 error = "images exceed request byte limit";
@@ -1391,15 +1416,12 @@ ImagePrepareStatus DeepSeek4Backend::prepare_images(
             encoded_bytes += image.bytes.size();
             auto decoded = vision::decode_image({image.bytes.data(), image.bytes.size()});
             if (!decoded) { error = decoded.status.message; return ImagePrepareStatus::invalid; }
-            auto processed = vision::preprocess_rgb(decoded.image.view(), 0, image_recipe());
+            auto processed = vision::preprocess_rgb(decoded.image.view(), position, recipe, {}, &budget);
             if (!processed) { error = processed.status.message; return ImagePrepareStatus::invalid; }
+            position = processed.image.layout.span.block_end;
             patches.push_back({processed.image.plan, std::move(processed.image.patches_bf16)});
         }
-        vision::ImagePromptLimits limits;
-        limits.context_capacity = context_capacity;
-        limits.output_reserve = output_reserve;
-        limits.max_expanded_tokens = std::min(context_capacity, vision::MAX_PREPARED_PROMPT_TOKENS);
-        auto prepared = vision::prepare_image_prompt(tokens, patches, limits, {}, image_recipe());
+        auto prepared = vision::prepare_image_prompt(tokens, patches, limits, tokenizer, recipe);
         if (!prepared) { error = prepared.message; return ImagePrepareStatus::invalid; }
         auto binding = std::shared_ptr<DeepSeek4ImagePrompt>(
             new DeepSeek4ImagePrompt(this, std::move(prepared), std::move(images)));
@@ -4143,7 +4165,7 @@ bool DeepSeek4Backend::init_hybrid_model() {
         // The image gate retains one request through preprocessing and serving.
         // These are named headroom reservations; admission also accounts for
         // exact selected storage, copy growth, and shared physical host RAM.
-        reserves.host_request_bytes = 4096 * mib;
+        reserves.host_request_bytes = vision::IMAGE_HOST_RESERVATION;
         reserves.host_loader_overhead_bytes = 1024 * mib;
         reserves.host_runtime_bytes = 512 * mib;
         vision::ImageAdmissionReport report;

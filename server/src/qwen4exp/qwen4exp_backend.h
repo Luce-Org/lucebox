@@ -69,7 +69,8 @@ public:
     std::string image_placeholder() const override;
     ImagePrepareStatus prepare_images(std::vector<int32_t> & tokens, std::vector<EncodedImage> images,
                                       uint64_t context_capacity, uint64_t output_reserve,
-                                      ImagePromptHandle & payload, std::string & error) const override;
+                                      ImagePromptHandle & payload, std::string & error,
+                                      size_t max_request_images = MAX_REQUEST_IMAGES) const override;
     void print_ready_banner() const override;
     int prefill_chunk_size() const override { return chunk_; }
     std::string effective_ple_path() const override { return weights_.ple_source_path; }
