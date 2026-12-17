@@ -144,8 +144,11 @@ more encoder scratch memory and context tokens, and their prefill can stall
 concurrent text streams for longer.
 
 Encoded images are still limited to 16 MiB each and 32 MiB combined.
-Decoder pixel and aspect limits also apply. A model's image marker cannot be supplied
-as ordinary text.
+The server checks the remaining context before it allocates each image's
+resized pixels or patches. DeepSeek also limits BF16 patches to 1 GiB per
+request to leave room for the prompt copy and temporary buffers. Decoder pixel
+and aspect limits still apply. A model's image marker cannot be supplied as
+ordinary text.
 
 The server expands image markers after final rendering and tokenization, and
 the expanded image tokens count toward context and usage. Image requests
