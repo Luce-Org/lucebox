@@ -99,6 +99,8 @@ def main():
                     help="Q4_0 KV cache (required for max_ctx=131072)")
     ap.add_argument("--kv-tq3", action="store_true",
                     help="TQ3_0 KV cache (3.5 bpv, near-lossless)")
+    ap.add_argument("--kv-f16", action="store_true",
+                    help="F16 KV cache (unquantized)")
     ap.add_argument("--cache-type-k", "--ctk", dest="cache_type_k", default=None,
                     choices=["f16","bf16","q4_0","q4_1","q5_0","q5_1","q8_0","tq3_0"],
                     help="K cache element type (overrides --kv-q4/--kv-tq3/--kv-f16 for K). "
@@ -162,6 +164,8 @@ def main():
         env["LUCE_KV_Q4"] = "1"
     if args.kv_tq3:
         env["LUCE_KV_TQ3"] = "1"
+    if args.kv_f16:
+        env["LUCE_KV_F16"] = "1"
     if args.fa_window is not None:
         env["LUCE_FA_WINDOW"] = str(args.fa_window)
     if args.draft_swa is not None:
