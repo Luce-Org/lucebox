@@ -557,11 +557,298 @@ TEST_CASE(ServerUnitFixture, test_gguf_kv_cache_bytes_counts_full_attention_laye
                 2ull * 2 * (f16_row + f16_row) * 1000);
     TEST_ASSERT(gguf_kv_cache_bytes(qwen, 0, GGML_TYPE_F16, GGML_TYPE_F16) == 0);
 
-    // Families that size their own caches are not estimated.
-    TEST_ASSERT(gguf_kv_cache_bytes(write("deepseek4", "luce_test_kv_ds4.gguf"), 1000,
+    // Unestimated families and missing files return 0.
+    TEST_ASSERT(gguf_kv_cache_bytes(write("gemma4", "luce_test_kv_gemma4.gguf"), 1000,
                                     GGML_TYPE_F16, GGML_TYPE_F16) == 0);
     TEST_ASSERT(gguf_kv_cache_bytes(test_tmp_path("luce_test_kv_missing.gguf").string(),
                                     1000) == 0);
+
+    // qwen4exp: full-attention layers (compress_ratios > 0) + indexer cache
+    // across max_concurrency slots, plus embedded MTP K/V when nextn == 1.
+    {
+        gguf_context * g = gguf_init_empty();
+        gguf_set_val_str(g, "general.architecture", "qwen4exp");
+        gguf_set_val_u32(g, "qwen4exp.block_count", 9);
+        gguf_set_val_u32(g, "qwen4exp.nextn_predict_layers", 1);
+        gguf_set_val_u32(g, "qwen4exp.full_attention_interval", 4);
+        gguf_set_val_u32(g, "qwen4exp.attention.head_count_kv", 2);
+        gguf_set_val_u32(g, "qwen4exp.attention.key_length", 256);
+        gguf_set_val_u32(g, "qwen4exp.attention.value_length", 256);
+        gguf_set_val_u32(g, "qwen4exp.attention.indexer.key_length", 128);
+        const int32_t ratios[8] = {0, 0, 0, 4, 0, 0, 0, 4};
+        gguf_set_arr_data(g, "qwen4exp.attention.compress_ratios", GGUF_TYPE_INT32, ratios, 8);
+        const std::string p = test_tmp_path("luce_test_kv_qwen4exp.gguf").string();
+        gguf_write_to_file(g, p.c_str(), /*only_meta=*/true);
+        gguf_free(g);
+
+        const uint64_t kv_f16 = 2ull * (ggml_row_size(GGML_TYPE_F16, 256) * 2);
+        // Per-layer indexer: 1000 raw F32 rows + (ceil(1000/4) + 1) = 251 compressed F32 rows.
+        const uint64_t idx_layer = 128ull * sizeof(float) * (1000ull + 251ull);
+        // 2 slots * 2 full layers * (kv*1000 + idx_layer) + 2 MTP slots * kv*1000
+        const uint64_t expect_2 = 2ull * 2 * (kv_f16 * 1000 + idx_layer) + 2ull * kv_f16 * 1000;
+        TEST_ASSERT(gguf_kv_cache_bytes(p, 1000, GGML_TYPE_COUNT, GGML_TYPE_COUNT, 2) == expect_2);
+        const uint64_t kv_q8 = 2ull * (ggml_row_size(GGML_TYPE_Q8_0, 256) * 2);
+        const uint64_t expect_q8 = 1ull * 2 * (kv_q8 * 1000 + idx_layer) + 1ull * kv_q8 * 1000;
+        TEST_ASSERT(gguf_kv_cache_bytes(p, 1000, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0, 1) == expect_q8);
+
+        // --verify-width 1 disables embedded MTP K/V allocation.
+        GgufKvCacheOptions no_mtp;
+        no_mtp.cache_type_k = GGML_TYPE_Q8_0;
+        no_mtp.cache_type_v = GGML_TYPE_Q8_0;
+        no_mtp.verify_width = 1;
+        TEST_ASSERT(gguf_kv_cache_bytes(p, 1000, no_mtp) == 2ull * (kv_q8 * 1000 + idx_layer));
+
+        // KVFlash pool (clamped to the 512-row minimum) shrinks only full-attention
+        // K/V rows; MTP and recall indexer (F16 raw + F32 compressed) remain sized
+        // to logical max_ctx.
+        GgufKvCacheOptions kvf;
+        kvf.max_concurrency = 1;
+        kvf.kvflash_pool = 256;  // normalizes up to 512-row floor
+        kvf.kvflash_recall = true;
+        const uint64_t recall_idx_layer =
+            compiled_placement_backend() == PlacementBackend::Hip
+                ? (128ull * sizeof(uint16_t) * 1000ull + 128ull * sizeof(float) * 251ull)
+                : 0ull;
+        const uint64_t expect_kvf = 2ull * kv_f16 * 512 + 2ull * recall_idx_layer + kv_f16 * 1000;
+        TEST_ASSERT(gguf_kv_cache_bytes(p, 1000, kvf) == expect_kvf);
+        kvf.kvflash_pool = -1;  // "auto" pool still budgets MTP + recall at max_ctx
+        TEST_ASSERT(gguf_kv_cache_bytes(p, 1000, kvf) == 2ull * recall_idx_layer + kv_f16 * 1000);
+    }
+
+    // Malformed GGUF metadata (string array for compress_ratios, unaligned
+    // head_dim) must return cleanly without aborting inside gguf/ggml.
+    {
+        gguf_context * g = gguf_init_empty();
+        gguf_set_val_str(g, "general.architecture", "qwen4exp");
+        gguf_set_val_u32(g, "qwen4exp.block_count", 4);
+        gguf_set_val_u32(g, "qwen4exp.full_attention_interval", 4);
+        gguf_set_val_u32(g, "qwen4exp.attention.head_count_kv", 2);
+        gguf_set_val_u32(g, "qwen4exp.attention.key_length", 17);  // unaligned for Q8_0
+        const char * bad_ratios[4] = {"0", "0", "0", "4"};
+        gguf_set_arr_str(g, "qwen4exp.attention.compress_ratios", bad_ratios, 4);
+        const std::string p = test_tmp_path("luce_test_kv_malformed.gguf").string();
+        gguf_write_to_file(g, p.c_str(), /*only_meta=*/true);
+        gguf_free(g);
+        TEST_ASSERT(gguf_kv_cache_bytes(p, 512, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0, 1) == 0);
+    }
+
+    // inkling2_loop: counts global layers across loop passes with the 2048
+    // context floor (default Q8_0), keeps 1 slot without 2DSD, and expands
+    // global coda planes + 5-layer F16 draft KV + slot cap (8) under 2DSD.
+    {
+        gguf_context * g = gguf_init_empty();
+        gguf_set_val_str(g, "general.architecture", "inkling2_loop");
+        gguf_set_val_u32(g, "inkling2_loop.block_count", 6);
+        // Real Inkling2 GGUFs store head_count_kv as an INT32 per-layer array.
+        const int32_t kv_heads[6] = {8, 8, 8, 8, 8, 8};
+        gguf_set_arr_data(g, "inkling2_loop.attention.head_count_kv", GGUF_TYPE_INT32, kv_heads, 6);
+        gguf_set_val_u32(g, "inkling2_loop.attention.key_length", 128);
+        gguf_set_val_u32(g, "inkling2_loop.loop.start", 2);
+        gguf_set_val_u32(g, "inkling2_loop.loop.end", 4);
+        gguf_set_val_u32(g, "inkling2_loop.loop.count", 3);
+        // Layer 0 (prelude): global (1); layer 2 (core): global (3); layer 5 (coda):
+        // global (1 without 2DSD, 3 with 2DSD) => 5 global slots (7 under 2DSD).
+        const int8_t swa[6] = {0, 1, 0, 1, 1, 0};
+        gguf_set_arr_data(g, "inkling2_loop.attention.sliding_window_pattern", GGUF_TYPE_BOOL, swa, 6);
+        const std::string p = test_tmp_path("luce_test_kv_inkling2.gguf").string();
+        gguf_write_to_file(g, p.c_str(), /*only_meta=*/true);
+        gguf_free(g);
+
+        const uint64_t q8_row = ggml_row_size(GGML_TYPE_Q8_0, 128);
+        // Without 2DSD, max_concurrency > 1 still allocates 1 sequence slot,
+        // and max_ctx=512 floors to 2048 matching create_inkling2_cache().
+        TEST_ASSERT(gguf_kv_cache_bytes(p, 512, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0, 4) ==
+                    5ull * 2 * 8 * q8_row * 2048);
+
+        const std::filesystem::path d2 = test_tmp_path("luce_test_2dsd_dir");
+        std::filesystem::create_directories(d2);
+        {
+            std::ofstream ofs(d2 / "config.json");
+            ofs << R"({"num_hidden_layers":5,"num_key_value_heads":8,"head_dim":128,"loopedtf_drafter":{}})";
+        }
+        TEST_ASSERT(gguf_inkling2_uses_2dsd(p, d2.string()));
+        TEST_ASSERT(!gguf_inkling2_uses_2dsd(p, d2.string(), /*verify_width=*/1));
+        GgufKvCacheOptions opts2;
+        opts2.cache_type_k = GGML_TYPE_Q8_0;
+        opts2.cache_type_v = GGML_TYPE_Q8_0;
+        opts2.max_concurrency = 10;  // capped to 8 slots
+        opts2.draft_path = d2.string();
+        const uint64_t expect_main = 8ull * 7ull * 2 * 8 * q8_row * 2048;
+        const uint64_t expect_draft = 8ull * 5ull * 2 * 8 * 128 * sizeof(uint16_t) * (2048 + 256);
+        TEST_ASSERT(gguf_kv_cache_bytes(p, 512, opts2) == expect_main + expect_draft);
+        std::error_code rm_ec;
+        std::filesystem::remove_all(d2, rm_ec);
+    }
+
+    // deepseek41: estimates contiguous and paged primary KV from layer geometry.
+    {
+        gguf_context * g = gguf_init_empty();
+        gguf_set_val_str(g, "general.architecture", "deepseek41");
+        gguf_set_val_u32(g, "deepseek41.block_count", 4);
+        gguf_set_val_u32(g, "deepseek41.embedding_length", 1024);
+        gguf_set_val_u32(g, "deepseek41.attention.key_length", 512);
+        gguf_set_val_u32(g, "deepseek41.attention.sliding_window", 128);
+        gguf_set_val_u32(g, "deepseek41.attention.indexer.key_length", 128);
+        gguf_set_val_u32(g, "deepseek41.hyper_connection.count", 4);
+        const int32_t ratios[4] = {0, 2, 2, 1};
+        const int32_t kv_src[2] = {1, 3};
+        const int32_t idx_src[1] = {1};
+        gguf_set_arr_data(g, "deepseek41.attention.compress_ratios", GGUF_TYPE_INT32, ratios, 4);
+        gguf_set_arr_data(g, "deepseek41.attention.kv_source_layers", GGUF_TYPE_INT32, kv_src, 2);
+        gguf_set_arr_data(g, "deepseek41.attention.index_source_layers", GGUF_TYPE_INT32, idx_src, 1);
+        const std::string p = test_tmp_path("luce_test_kv_ds41.gguf").string();
+        gguf_write_to_file(g, p.c_str(), /*only_meta=*/true);
+        gguf_free(g);
+
+        const uint64_t single_kv = gguf_kv_cache_bytes(p, 262144);
+        TEST_ASSERT(single_kv > (256ull << 20));  // > 256 MiB for 2 source layers at 256K
+        GgufKvCacheOptions paged;
+        paged.paged_attention = true;
+        paged.max_concurrency = 4;
+        TEST_ASSERT(gguf_kv_cache_bytes(p, 262144, paged) > single_kv);
+    }
+}
+
+// gguf_model_memory separates dense vs routed-expert GPU-resident bytes across
+// split shards and excludes host-only PLE / Engram / token embedding tables.
+TEST_CASE(ServerUnitFixture, test_gguf_model_memory_splits_dense_and_experts) {
+    auto add_f32_tensor = [](ggml_context * ctx, gguf_context * g, const char * name, int64_t ne0, int64_t ne1) {
+        ggml_tensor * t = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, ne0, ne1);
+        ggml_set_name(t, name);
+        gguf_add_tensor(g, t);
+        return (uint64_t) ggml_nbytes(t);
+    };
+
+    // 2-shard qwen4exp GGUF with host-only PLE + token_embd, trunk routed
+    // experts (blk.0..1), dense weights, and embedded MTP layer (blk.2).
+    const std::string s1 = test_tmp_path("luce_test_mem_q4-00001-of-00002.gguf").string();
+    const std::string s2 = test_tmp_path("luce_test_mem_q4-00002-of-00002.gguf").string();
+    uint64_t expect_dense = 0, expect_expert = 0;
+    {
+        ggml_init_params mp{ggml_tensor_overhead() * 16 + 4096, nullptr, true};
+        ggml_context * m1 = ggml_init(mp);
+        gguf_context * g1 = gguf_init_empty();
+        gguf_set_val_str(g1, "general.architecture", "qwen4exp");
+        gguf_set_val_u32(g1, "qwen4exp.block_count", 3);
+        gguf_set_val_u32(g1, "qwen4exp.nextn_predict_layers", 1);  // trunk: blk.0..1, MTP: blk.2
+        add_f32_tensor(m1, g1, "token_embd.weight", 64, 32);              // host-only
+        add_f32_tensor(m1, g1, "per_layer_token_embd.weight", 128, 64);   // host-only PLE
+        expect_dense += add_f32_tensor(m1, g1, "output.weight", 64, 16);
+        expect_dense += add_f32_tensor(m1, g1, "blk.0.attn_q.weight", 32, 32);
+        expect_dense += add_f32_tensor(m1, g1, "blk.2.ffn_gate_exps.weight", 32, 16);  // embedded MTP stays on target
+        gguf_write_to_file(g1, s1.c_str(), /*only_meta=*/true);
+        gguf_free(g1);
+        ggml_free(m1);
+
+        ggml_context * m2 = ggml_init(mp);
+        gguf_context * g2 = gguf_init_empty();
+        expect_expert += add_f32_tensor(m2, g2, "blk.0.ffn_gate_exps.weight", 64, 64);
+        expect_expert += add_f32_tensor(m2, g2, "blk.0.ffn_up_exps.weight", 64, 64);
+        expect_expert += add_f32_tensor(m2, g2, "blk.1.ffn_down_exps.weight", 64, 32);
+        gguf_write_to_file(g2, s2.c_str(), /*only_meta=*/true);
+        gguf_free(g2);
+        ggml_free(m2);
+    }
+    const GgufModelMemory q4 = gguf_model_memory(s1);
+    TEST_ASSERT(q4.has_expert_split);
+    TEST_ASSERT(q4.dense_bytes == expect_dense);
+    TEST_ASSERT(q4.expert_bytes == expect_expert);
+    TEST_ASSERT(q4.total_bytes == expect_dense + expect_expert);
+
+    // deepseek41 GGUF excludes .engram_embd. and token_embd.weight.
+    const std::string ds_path = test_tmp_path("luce_test_mem_ds41.gguf").string();
+    uint64_t ds_dense = 0, ds_expert = 0;
+    {
+        ggml_init_params mp{ggml_tensor_overhead() * 16 + 4096, nullptr, true};
+        ggml_context * m = ggml_init(mp);
+        gguf_context * g = gguf_init_empty();
+        gguf_set_val_str(g, "general.architecture", "deepseek41");
+        add_f32_tensor(m, g, "token_embd.weight", 64, 32);            // host-only
+        add_f32_tensor(m, g, "blk.1.engram_embd.weight", 256, 64);    // host-only Engram
+        ds_dense += add_f32_tensor(m, g, "output.weight", 64, 16);
+        ds_expert += add_f32_tensor(m, g, "blk.1.ffn_gate_exps.weight", 64, 32);
+        gguf_write_to_file(g, ds_path.c_str(), /*only_meta=*/true);
+        gguf_free(g);
+        ggml_free(m);
+    }
+    const GgufModelMemory ds = gguf_model_memory(ds_path);
+    TEST_ASSERT(ds.has_expert_split);
+    TEST_ASSERT(!ds.has_unstreamable_experts);
+    TEST_ASSERT(ds.dense_bytes == ds_dense);
+    TEST_ASSERT(ds.expert_bytes == ds_expert);
+    TEST_ASSERT(ds.total_bytes == ds_dense + ds_expert);
+
+    // Variable-width shard naming (model-1-of-2.gguf) and omitted PLE shard
+    // when allow_missing_extra_shards is set.
+    const std::string vw1 = test_tmp_path("luce_test_mem_vw-1-of-2.gguf").string();
+    const std::string vw2 = test_tmp_path("luce_test_mem_vw-2-of-2.gguf").string();
+    uint64_t vw_dense = 0, vw_expert = 0;
+    {
+        ggml_init_params mp{ggml_tensor_overhead() * 8 + 4096, nullptr, true};
+        ggml_context * m1 = ggml_init(mp);
+        gguf_context * g1 = gguf_init_empty();
+        gguf_set_val_str(g1, "general.architecture", "qwen4exp");
+        vw_dense += add_f32_tensor(m1, g1, "output.weight", 32, 16);
+        gguf_write_to_file(g1, vw1.c_str(), /*only_meta=*/true);
+        gguf_free(g1);
+        ggml_free(m1);
+
+        ggml_context * m2 = ggml_init(mp);
+        gguf_context * g2 = gguf_init_empty();
+        vw_expert += add_f32_tensor(m2, g2, "blk.0.ffn_gate_exps.weight", 32, 32);
+        gguf_write_to_file(g2, vw2.c_str(), /*only_meta=*/true);
+        gguf_free(g2);
+        ggml_free(m2);
+    }
+    const GgufModelMemory vw = gguf_model_memory(vw1);
+    TEST_ASSERT(vw.has_expert_split);
+    TEST_ASSERT(vw.dense_bytes == vw_dense);
+    TEST_ASSERT(vw.expert_bytes == vw_expert);
+    std::filesystem::remove(vw2);
+    TEST_ASSERT(gguf_model_memory(vw1, /*allow_missing_extra_shards=*/false).total_bytes == 0);
+    const GgufModelMemory vw_ple = gguf_model_memory(vw1, /*allow_missing_extra_shards=*/true);
+    TEST_ASSERT(vw_ple.dense_bytes == vw_dense);
+    TEST_ASSERT(vw_ple.total_bytes == vw_dense);
+
+    // inkling2_loop uploads token_embd.weight to the target GPU, so it stays
+    // in dense_bytes rather than being subtracted as host-only.
+    const std::string ink_path = test_tmp_path("luce_test_mem_ink.gguf").string();
+    uint64_t ink_dense = 0, ink_expert = 0;
+    {
+        ggml_init_params mp{ggml_tensor_overhead() * 8 + 4096, nullptr, true};
+        ggml_context * m = ggml_init(mp);
+        gguf_context * g = gguf_init_empty();
+        gguf_set_val_str(g, "general.architecture", "inkling2_loop");
+        ink_dense += add_f32_tensor(m, g, "token_embd.weight", 64, 32);
+        ink_dense += add_f32_tensor(m, g, "output.weight", 64, 16);
+        ink_expert += add_f32_tensor(m, g, "blk.0.ffn_gate_up_exps.weight", 64, 32);
+        gguf_write_to_file(g, ink_path.c_str(), /*only_meta=*/true);
+        gguf_free(g);
+        ggml_free(m);
+    }
+    const GgufModelMemory ink = gguf_model_memory(ink_path);
+    TEST_ASSERT(ink.has_expert_split);
+    TEST_ASSERT(ink.dense_bytes == ink_dense);
+    TEST_ASSERT(ink.expert_bytes == ink_expert);
+
+    // Mixed-codebook DeepSeek4 experts are flagged unstreamable.
+    const std::string mix_path = test_tmp_path("luce_test_mem_ds4_mix.gguf").string();
+    {
+        ggml_init_params mp{ggml_tensor_overhead() * 8 + 4096, nullptr, true};
+        ggml_context * m = ggml_init(mp);
+        gguf_context * g = gguf_init_empty();
+        gguf_set_val_str(g, "general.architecture", "deepseek41");
+        add_f32_tensor(m, g, "output.weight", 64, 16);
+        ggml_tensor * mix_exp = ggml_new_tensor_2d(m, GGML_TYPE_Q2_1_ROCMFP2_MIX, 256, 32);
+        ggml_set_name(mix_exp, "blk.0.ffn_gate_exps.weight");
+        gguf_add_tensor(g, mix_exp);
+        gguf_write_to_file(g, mix_path.c_str(), /*only_meta=*/true);
+        gguf_free(g);
+        ggml_free(m);
+    }
+    const GgufModelMemory mix = gguf_model_memory(mix_path);
+    TEST_ASSERT(mix.has_expert_split);
+    TEST_ASSERT(mix.has_unstreamable_experts);
 }
 
 TEST_CASE(ServerUnitFixture, test_api_format_names_are_total) {

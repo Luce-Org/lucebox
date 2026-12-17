@@ -83,6 +83,13 @@ inline int deepseek4_max_paged_sequences(bool streamed_experts) {
         : DEEPSEEK4_MAX_PAGED_SEQUENCES;
 }
 
+static_assert(
+    DEEPSEEK4_MAX_STREAMED_PAGED_SEQUENCES ==
+    (DEEPSEEK4_MAX_PAGED_SEQUENCES < MoeStreamedMailbox::kMaxTokens
+         ? DEEPSEEK4_MAX_PAGED_SEQUENCES
+         : MoeStreamedMailbox::kMaxTokens),
+    "DEEPSEEK4_MAX_STREAMED_PAGED_SEQUENCES must match MoeStreamedMailbox::kMaxTokens");
+
 class DeepSeek4Backend : public ModelBackend, public IClusterParticipant {
 public:
     explicit DeepSeek4Backend(DeepSeek4BackendConfig cfg);
