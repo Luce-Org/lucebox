@@ -287,16 +287,23 @@ bool ends_with(const std::string & text, const char * suffix) {
     return text.size() >= n && text.compare(text.size() - n, n, suffix) == 0;
 }
 
+// --think-text-close: set once at startup, before any request.
+bool g_think_text_close = false;
+
 // Where the thinking closes in `text`, the decoding of `tokens`. With a
 // think_close_token in the vocabulary only that token closes it, as in the
 // emitter: a "</think>" spelled in ordinary pieces is still thinking, and npos
 // means the thinking never closed. Without one, at the first "</think>".
+// With --think-text-close a spelled "</think>" also closes it when the token
+// never appears.
 size_t think_close_at(const std::string & text, const std::vector<int32_t> & tokens,
                       const Tokenizer & tokenizer) {
     const int32_t id = think_close_token(tokenizer);
     if (id < 0) return text.find("</think>");
     const auto it = std::find(tokens.begin(), tokens.end(), id);
-    if (it == tokens.end()) return std::string::npos;
+    if (it == tokens.end()) {
+        return g_think_text_close ? text.find("</think>") : std::string::npos;
+    }
     return tokenizer.decode(std::vector<int32_t>(tokens.begin(), it)).size();
 }
 
@@ -1884,6 +1891,8 @@ bool Inkling2Codec::generated_turn(const std::string & rendered, const std::vect
 }
 
 }  // namespace
+
+void set_think_text_close(bool on) { g_think_text_close = on; }
 
 int32_t think_close_token(const Tokenizer & tokenizer) {
     const int32_t id = tokenizer.token_to_id("</think>");

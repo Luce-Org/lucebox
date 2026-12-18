@@ -7915,6 +7915,8 @@ void HttpServer::prepare_generation_inputs(
             config_.think_close_token_ids;
         inputs.request.budget_hook.marker_token_ids =
             config_.think_marker_token_ids;
+        inputs.request.budget_hook.text_marker_token_ids =
+            config_.think_text_marker_token_ids;
         inputs.request.budget_hook.hard_limit_remaining = reply_budget;
     }
 
@@ -8030,6 +8032,7 @@ std::unique_ptr<SseEmitter> HttpServer::make_sse_emitter(
         tool_checks::tool_calls_allowed(req.tool_choice, req.tool_checks_pass));
     emitter->set_chat_codec(chat_codec_.get());
     emitter->set_think_tags_are_tokens(think_tags_are_tokens());
+    emitter->set_text_think_close(config_.think_text_close);
     emitter->set_thinking_opt_in(req.thinking_opt_in);
     if (req.stream) {
         emitter->set_openai_stream_usage(openai_stream_include_usage(req.raw_body));
