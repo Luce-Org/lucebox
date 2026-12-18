@@ -86,7 +86,6 @@ RULES = [
     ("server/docs/", NONE, "documentation"),
     ("assets/", NONE, "images"),
     ("server/hero.png", NONE, "images"),
-    ("server/hero.raw.png", NONE, "images"),
     ("server/demo.gif", NONE, "images"),
     # Python workspace and optimizations.
     ("optimizations/megakernel/", PY_MK, "megakernel CUDA extension"),
