@@ -3,6 +3,7 @@
 #include "cluster/cluster_head_backend.h"
 
 #include "cluster/cluster_identity.h"
+#include "cluster/fast_reduce.h"
 #include "deepseek4/deepseek4_cluster.h"
 
 #include <algorithm>
@@ -298,6 +299,7 @@ void ClusterHeadBackend::request_fatal_exit(const std::string & reason, int code
     // already enqueued on the GPU return an error instead of waiting for a
     // rank that will never arrive. Without it the forward never returns.
     if (comm_) comm_->abort();
+    if (cfg_.dense_rank >= 0) FastReduce::release();   // its exchanges too
     AbortMsg abort;
     abort.rank = 0;
     abort.code = code;

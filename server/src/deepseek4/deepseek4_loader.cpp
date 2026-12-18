@@ -374,6 +374,22 @@ static bool is_expert_tensor(const char * name) {
            std::strstr(name, "ffn_down_exps") != nullptr;
 }
 
+// Attention-side weights (MLA projections, sinks, compressor and indexer).
+// The HC projections are hc_attn_* and deliberately do not match ".attn_".
+static bool is_attention_tensor(const char * name) {
+    return std::strstr(name, ".attn_") != nullptr ||
+           std::strstr(name, ".indexer.") != nullptr ||
+           std::strstr(name, ".indexer_") != nullptr;
+}
+
+// The single shared expert per layer (ffn_gate_inp_shexp is not a DeepSeek4
+// tensor; that router lives on the routed path).
+static bool is_shared_expert_tensor(const char * name) {
+    return std::strstr(name, "ffn_gate_shexp") != nullptr ||
+           std::strstr(name, "ffn_up_shexp") != nullptr ||
+           std::strstr(name, "ffn_down_shexp") != nullptr;
+}
+
 // Layer index of an image router bias, or -1. Two spellings exist: the source
 // checkpoint's "layers.N.ffn.gate.bias_vl" (kept by our converter) and
 // llama.cpp's "blk.N.exp_probs_b_vl.bias" (published GGUFs). Leading zeros and
@@ -429,6 +445,8 @@ static bool should_keep_ds4_tensor(const char * name,
     }
 
     if (!parse_block_tensor_name(name, layer_id)) return false;
+    if (plan.skip_dense_attention && is_attention_tensor(name)) return false;
+    if (plan.skip_shared_expert && is_shared_expert_tensor(name)) return false;
     return layer_id >= plan.layer_begin && layer_id < plan.layer_end;
 }
 
@@ -2805,6 +2823,82 @@ static std::vector<MoeLayerDesc> make_ds4_moe_layer_descs(const DeepSeek4Weights
 
 }  // namespace
 
+bool build_deepseek4_moe_hybrid_storage_from_file(
+        const std::string & path,
+        ggml_backend_t backend,
+        const DeepSeek4Weights & w,
+        const MoeHybridPlacement & placement,
+        const MoeHybridConfig * cfg_override,
+        MoeHybridStorage & out,
+        std::string * err) {
+    ggml_context * expert_meta = nullptr;
+    gguf_init_params gip{};
+    gip.no_alloc = true;
+    gip.ctx = &expert_meta;
+    gguf_context * gctx = gguf_init_from_file(path.c_str(), gip);
+    if (!gctx) {
+        if (err) *err = "failed to re-open GGUF for expert loading";
+        return false;
+    }
+
+    DS4Mmap mmap;
+    std::string mmap_err;
+    if (!mmap.open_ro(path, mmap_err)) {
+        gguf_free(gctx);
+        if (expert_meta) ggml_free(expert_meta);
+        if (err) *err = mmap_err;
+        return false;
+    }
+
+    const size_t data_start = gguf_get_data_offset(gctx);
+    const auto * file_bytes = static_cast<const uint8_t *>(mmap.addr);
+    std::vector<LayerExpertFileData> layer_file_data((size_t)w.n_layer);
+    bool bad_bounds = false;
+    std::string bounds_err;
+
+    for (int il = 0; il < w.n_layer; ++il) {
+        char name[128];
+        auto find_tensor_data = [&](const char * suffix) -> ExpertTensorFileData {
+            std::snprintf(name, sizeof(name), "blk.%d.%s.weight", il, suffix);
+            int64_t tid = gguf_find_tensor(gctx, name);
+            if (tid < 0) return {};
+            const size_t tensor_off = gguf_get_tensor_offset(gctx, tid);
+            const size_t sz = gguf_get_tensor_size(gctx, tid);
+            if (!gguf_tensor_in_file(data_start, tensor_off, sz, mmap.len)) {
+                bad_bounds = true;
+                bounds_err = gguf_bounds_error("deepseek4 expert GGUF", name,
+                                               ggml_type_name(gguf_get_tensor_type(gctx, tid)),
+                                               data_start, tensor_off, sz, mmap.len);
+                return {};
+            }
+            const size_t off = data_start + tensor_off;
+            return { file_bytes + off, sz };
+        };
+
+        layer_file_data[(size_t)il].gate_exps = find_tensor_data("ffn_gate_exps");
+        layer_file_data[(size_t)il].up_exps = find_tensor_data("ffn_up_exps");
+        layer_file_data[(size_t)il].down_exps = find_tensor_data("ffn_down_exps");
+        if (bad_bounds) {
+            mmap.close_map();
+            gguf_free(gctx);
+            if (expert_meta) ggml_free(expert_meta);
+            if (err) *err = bounds_err;
+            return false;
+        }
+    }
+
+    const std::vector<MoeLayerDesc> layer_descs = make_ds4_moe_layer_descs(w);
+
+    const MoeHybridConfig cfg = cfg_override ? *cfg_override : make_ds4_moe_hybrid_config(w);
+    const bool ok = build_moe_hybrid_storage_from_file(
+        cfg, backend, placement, layer_descs, layer_file_data, out, err);
+
+    mmap.close_map();
+    gguf_free(gctx);
+    if (expert_meta) ggml_free(expert_meta);
+    return ok;
+}
+
 bool build_deepseek4_moe_hybrid_storage_from_file_with_mmap(
         const std::string & path,
         ggml_backend_t backend,
@@ -2911,6 +3005,17 @@ bool rematerialize_deepseek4_moe_hybrid_hot_experts(
     const bool read_file = reader.open(path);
     return rematerialize_moe_hybrid_hot_experts(backend, layer_descs, storage, err,
                                                 read_file ? &reader : nullptr);
+}
+
+bool build_deepseek4_moe_hybrid_storage_from_file(
+        const std::string & path,
+        ggml_backend_t backend,
+        const DeepSeek4Weights & w,
+        const MoeHybridPlacement & placement,
+        MoeHybridStorage & out,
+        std::string * err) {
+    return build_deepseek4_moe_hybrid_storage_from_file(
+        path, backend, w, placement, nullptr, out, err);
 }
 
 void free_deepseek4_weights(DeepSeek4Weights & w) {
