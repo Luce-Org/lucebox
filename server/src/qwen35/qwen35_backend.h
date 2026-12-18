@@ -228,7 +228,7 @@ public:
 
     void shutdown() override;
 
-    // Release oversized scratch buffers (gallocr, BSA cache) between requests
+    // Release oversized scratch buffers (gallocr) between requests
     // to prevent VRAM growth over time.
     void release_scratch() override;
 

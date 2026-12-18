@@ -462,8 +462,7 @@ With a Qwen3.5-0.8B drafter, PFlash runs blocks 0–15 with F16 drafter KV and
 scores the context with block 15's NoPE Q/K projections through the trained
 head (`PFLASH_SCORING_HEAD_GGUF`, schema `qwen3_5_0_8b_nope_qk_mass_v1`). Its
 262K native context covers very long inputs. The Qwen3.5 attention runs dense
-(`ggml_flash_attn_ext`); the block-sparse FlashPrefill kernels still dispatch
-head dimension 128 only.
+(`ggml_flash_attn_ext`).
 
 The scorer query of a chat is the prompt's last token: the end of the
 generation prompt, where the model starts answering, having read the whole
@@ -846,19 +845,18 @@ tokens) is the path to bring code recall to the same ratio as prose.
 git clone --recurse-submodules https://github.com/Luce-Org/lucebox.git
 cd lucebox/server
 
-# Build (CUDA 12+, CMake 3.21+, sm_60+ GPU including Pascal; CUDA 13+ required for Jetson AGX Thor sm_110)
+# Build (CUDA 12+, CMake 3.21+, sm_70+ GPU; CUDA 13+ required for Jetson AGX Thor sm_110)
 # Pass -DCMAKE_CUDA_ARCHITECTURES matching your GPU. Common values:
-#   60;61 = Pascal P100/P40 (scalar flashprefill fallback, no WMMA)
-#   70 = V100 (F16 WMMA kernels, BF16 draft → FP16 at load)
-#   75 = 2080 Ti (F16 WMMA kernels, auto-converts BF16 draft → FP16 at load)
-#   86 = RTX 3090 / A40 (native BF16 WMMA)
+#   60;61 = Pascal P100/P40 (no WMMA; pass explicitly via -DLUCE_USER_CUDA_ARCHITECTURES)
+#   70 = V100 (BF16 draft → FP16 at load)
+#   75 = 2080 Ti (auto-converts BF16 draft → FP16 at load)
+#   86 = RTX 3090 / A40 (native BF16)
 #   89 = RTX 4090
 #   90 = H100
 #   120 = Blackwell / DGX Spark
 #   110 = Jetson AGX Thor (CUDA 13+)
-# Omitting the flag falls back to the CMake-set default ("60;61;62;70;75;86"),
-# which compiles Pascal (scalar), Volta/Turing (F16 WMMA), and Ampere+ (BF16 WMMA)
-# flashprefill paths.
+# Omitting the flag falls back to the CMake-set default ("70;75;86", plus
+# 120/121/110 when supported by nvcc).
 cmake -B build -S . -DCMAKE_BUILD_TYPE=Release -DCMAKE_CUDA_ARCHITECTURES=86
 cmake --build build --target test_dflash luce_server -j
 
@@ -889,7 +887,7 @@ LUCE_KV_TQ3=1 LUCE_PREFILL_UBATCH=16 \
   --fast-rollback --ddtree --ddtree-budget=16 --max-ctx=4096   # align_up(prompt + n_gen + 64, 256); raise up to 262144 for long prompts
 ```
 
-**Requirements:** NVIDIA sm_60+ GPU (Pascal P40 24GB, V100 32GB, 2080 Ti, 3090, A10, A40, 4090) or Jetson AGX Thor sm_110, CUDA 12+ (CUDA 13+ required for Thor), 22+ GB VRAM, ~80 GB disk. Pascal GPUs use the scalar flashprefill fallback (no WMMA); P100 (12/16 GB) cannot fit the 27B target + draft under the 22 GB minimum. On Volta (SM 7.0) and Turing (SM 7.5), BF16 draft weights are auto-converted to FP16 at load time for tensor core acceleration.
+**Requirements:** NVIDIA sm_60+ GPU (Pascal P40 24GB, V100 32GB, 2080 Ti, 3090, A10, A40, 4090) or Jetson AGX Thor sm_110, CUDA 12+ (CUDA 13+ required for Thor), 22+ GB VRAM, ~80 GB disk. P100 (12/16 GB) cannot fit the 27B target + draft under the 22 GB minimum. On Volta (SM 7.0) and Turing (SM 7.5), BF16 draft weights are auto-converted to FP16 at load time for tensor core acceleration.
 
 ### Verify your target
 
@@ -961,12 +959,9 @@ sudo apt-get install hipblas-dev hipcub-dev rocblas-dev rocprim-dev rocwmma-dev
 cmake -B build -S . \
   -DCMAKE_BUILD_TYPE=Release \
   -DLUCE_GPU_BACKEND=hip \
-  -DLUCE_HIP_ARCHITECTURES=gfx1151 \
-  -DLUCE_HIP_SM80_EQUIV=ON
+  -DLUCE_HIP_ARCHITECTURES=gfx1151
 cmake --build build --target test_dflash -j
 ```
-
-`LUCE_HIP_SM80_EQUIV=ON` enables the rocWMMA Phase 2 flashprefill kernels (path that delivers the prefill speedup). `OFF` falls back to ggml's `flash_attn_ext` (slower but no rocwmma headers needed). With `SM80_EQUIV=ON` the build also produces `test_flashprefill_kernels` (HIP) — run it on your card to validate the rocWMMA kernels numerically (`HIP_VISIBLE_DEVICES=<gpu> ./build/test_flashprefill_kernels`).
 
 **Per-arch DDTree tuning:** `gfx1151` (Strix Halo iGPU, bandwidth-bound on LPDDR5X) peaks at `--ddtree-budget=22`. `gfx1100` (7900 XTX, GDDR6) prefers `budget=8` per the [PR #156 cross-arch perf plan](https://github.com/Luce-Org/lucebox-hub/pull/156). `gfx1201` (RDNA4 / R9700, GDDR6) prefers `budget=22` (`budget=8` is a ~9% regression). Run `scripts/bench_he.py --ddtree-budget N` to verify on your card.
 

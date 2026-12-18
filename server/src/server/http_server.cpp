@@ -8327,7 +8327,7 @@ void HttpServer::process_job(ServerJob * job) {
         client_disconnected = true;
     }
 
-    // Release oversized scratch buffers (gallocr, BSA cache) so VRAM
+    // Release oversized scratch buffers (gallocr) so VRAM
     // doesn't grow monotonically across requests with different sizes.
     backend_.release_scratch();
 

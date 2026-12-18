@@ -2404,13 +2404,7 @@ static int load_model(ModelOptions & model, LoadedModel & loaded, bool multi_mod
     // KV types now come from each family's default (q8_0 for laguna, q4_0
     // base) unless the user passes --cache-type-k/v explicitly.
 
-    // The PFlash scorer (Qwen3.5 drafter) runs ggml attention and reads none of
-    // the FlashPrefill kernel switches. LUCE_FP_USE_BSA stays on with PFlash so
-    // Gemma 4's sliding-window prefill keeps the BSA launcher it had before.
     bool pflash_enabled = sconfig.pflash;
-    if (pflash_enabled) {
-        set_environment_variable("LUCE_FP_USE_BSA", "1", false);
-    }
 
     if (sconfig.draft_residency == DraftResidencyPolicy::RequestScoped &&
         !(pflash_enabled || backend_speculation.draft_path)) {
