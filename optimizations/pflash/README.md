@@ -60,7 +60,6 @@ PFlash is the algorithm. The implementation lives in [`../../server/`](../../ser
 
 ```bash
 # 1. from the repo root, build luce_server
-git submodule update --init --recursive
 cmake -B server/build -S server -DCMAKE_BUILD_TYPE=Release \
                              -DCMAKE_CUDA_ARCHITECTURES=86
 cmake --build server/build --target luce_server -j
@@ -120,8 +119,6 @@ PFlash's required assets and operational settings are listed in [PFlash configur
 | `LUCE_FA_WINDOW` | `2048` (`test_dflash`) | Sliding window of the target's full-attention layers; set `0` for full attention on the compressed prompt. Ignored by direct `luce_server` launches (use `--fa-window`). |
 | `LUCE_KV_K` / `LUCE_KV_V` | (auto) | KV-cache quant types. `q4_0` / `q4_0` is the bench setting. `tq3_0` saves another ~4 GB at 128K. |
 
-The `LUCE_FP_*` FlashPrefill switches do not affect PFlash: the scorer does not run the FlashPrefill kernels.
-
 ## How it works
 
 ```
@@ -178,7 +175,7 @@ The algorithms are not ours:
 
 What we built:
 
-- C++/CUDA port of the FlashPrefill algorithm (4 kernels, `mean_K / score / select / sparse_fwd`, no Triton) and BSA ([mit-han-lab/Block-Sparse-Attention](https://github.com/mit-han-lab/Block-Sparse-Attention)) wired without `libtorch`. They ran the v1 drafter forward; today Gemma 4's sliding-window prefill uses them, and the PFlash scorer does not.
+- C++/CUDA port of the FlashPrefill algorithm (4 kernels, `mean_K / score / select / sparse_fwd`, no Triton) and BSA ([mit-han-lab/Block-Sparse-Attention](https://github.com/mit-han-lab/Block-Sparse-Attention)) wired without `libtorch` (used by the v1 drafter forward; later retired once the Qwen3.5-0.8B scorer replaced it).
 - Custom Qwen3.5-0.8B BF16 forward so the drafter runs through the same ggml allocator as the 27B target.
 - Daemon stdin protocol (`compress` / `generate` / `park` / `unpark` / `free drafter`) so target + drafter coexist on a 24 GB card.
 - NIAH harness against `llama-bench` for end-to-end validation.

@@ -137,12 +137,10 @@ Untagged variables are operational tuning knobs.
 | `LUCE_KV_K` / `LUCE_KV_V` | Per-side (K/V) KV quantization. |
 | `LUCE_KV_Q4` / `LUCE_KV_TQ3` / `LUCE_KV_TBQ` | Quantized KV formats (Q4 / TQ3 / TBQ). |
 
-## FlashPrefill / prefill
+## Prefill / PFlash
 
 | Variable | Purpose |
 |---|---|
-| `LUCE_FP_USE_BSA` | Gemma 4 sliding-window prefill: dispatch the FlashPrefill sparse forward through the BSA launcher (CUTLASS on CUDA, rocWMMA on HIP). Enabled by presence; on by default with PFlash. The PFlash scorer does not read it. |
-| `LUCE_FP_PROFILE` / `LUCE_FP_DUMP_COUNTS` | 🐛 **debug** FlashPrefill profiling/debug. |
 | `LUCE_PFLASH` | Docker entrypoint: `auto` (default), `on` or `off`, passed as `--pflash`. With `auto`, PFlash is on for supported targets when `LUCE_PREFILL_DRAFTER` (an existing file) and all four PFlash files (scoring head, segment probe, request probe, segment reranker) are given. |
 | `LUCE_PREFILL_THRESHOLD` | Prefill length threshold. |
 | `LUCE_PREFILL_DRAFTER` | Docker entrypoint: the PFlash drafter GGUF (Qwen3.5-0.8B), passed as `--prefill-drafter` when `LUCE_PFLASH` is not `off`. |
@@ -200,7 +198,6 @@ Untagged variables are operational tuning knobs.
 |---|---|
 | `LUCE_GEMMA4_LAYER_SPLIT_UBATCH` | Layer-split micro-batch. |
 | `LUCE_GEMMA4_NO_KVPAD` | Disable KV padding. |
-| `LUCE_G4_BSA_CHUNK` | Block-sparse attention chunk size. |
 
 ## DeepSeek4 (DS4) backend
 

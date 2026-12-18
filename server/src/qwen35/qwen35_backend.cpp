@@ -38,7 +38,6 @@
 #include "ggml-cuda.h"
 #include "ggml-backend-impl.h"
 #include "common/snapshot_backend.h"
-#include "flashprefill.h"
 
 #include <algorithm>
 #include <atomic>
@@ -2208,11 +2207,6 @@ void Qwen35Backend::release_scratch() {
         proj_sg_.alloc = nullptr;
     }
     step_graph_free(proj_sg_);
-
-    // BSA persistent CUDA buffers (blockmask, head_mask_type, softmax_lse).
-#ifdef LUCE_HAVE_BSA
-    flashprefill::dflash_bsa_free_persistent();
-#endif
 
     // Gallocr teardown does not release operator temporaries cached by the
     // legacy CUDA/HIP pools. On non-VMM devices a long prefill can otherwise
