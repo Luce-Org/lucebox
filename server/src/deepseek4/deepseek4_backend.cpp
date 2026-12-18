@@ -1051,13 +1051,6 @@ static MoeHybridConfig make_ds4_parent_worker_cfg(const DeepSeek4Weights & w) {
     return cfg;
 }
 
-static MoeHybridConfig make_ds4_parent_cpu_tail_cfg(const DeepSeek4Weights & w) {
-    MoeHybridConfig cfg = make_ds4_parent_worker_cfg(w);
-    cfg.materialize_hot_experts = false;
-    cfg.materialize_cold_experts = true;
-    cfg.cold_expert_backend = MoeHybridColdBackend::Cpu;
-    return cfg;
-}
 
 static MoeLayerDesc make_ds4_expert_layer_desc(const DeepSeek4Layer & layer) {
     MoeLayerDesc desc;

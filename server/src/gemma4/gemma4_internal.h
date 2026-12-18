@@ -313,14 +313,6 @@ bool build_gemma4_layer_step(
     int                    kv_start,
     const class KvFlashPager * kvflash = nullptr);
 
-bool compute_gemma4_split_argmax(
-    ggml_backend_t          backend,
-    const Gemma4Weights &   w,
-    ggml_tensor *           act,
-    int                     token_offset,
-    int                     n_tokens,
-    std::vector<int32_t> &  out_argmax);
-
 bool compute_gemma4_split_projection(
     ggml_backend_t          backend,
     const Gemma4Weights &   w,

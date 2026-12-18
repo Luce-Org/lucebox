@@ -17,7 +17,7 @@ inline bool kvflash_cuda_check(cudaError_t e, const char * what, std::string * e
 class KvFlashFusedWs {
 public:
     ~KvFlashFusedWs() {
-        for (void * p : {(void *)q8, (void *)qd, (void *)qsum, (void *)src,
+        for (void * p : {(void *)q8, (void *)qd, (void *)qsum,
                          (void *)chunk_k2, (void *)chunk_blks,
                          (void *)q_phys, (void *)q_dst, (void *)flat_q8,
                          (void *)part, (void *)mz, (void *)out,
@@ -38,7 +38,6 @@ public:
     // Workspace-owned host staging for every async H2D/D2H transfer so a failed
     // drain never leaves DMA pointing at destroyed caller/local vectors.
     std::vector<uint8_t> host_in;
-    std::vector<int>     host_src;
     std::vector<int32_t> host_q_phys;
     std::vector<int32_t> host_q_dst;
     std::vector<int8_t>  host_q8;
@@ -49,12 +48,11 @@ public:
     std::vector<int32_t> host_batch_k2;
     std::vector<float>   host_out;
     int8_t * q8 = nullptr; float * qd = nullptr; float * qsum = nullptr;
-    int * src = nullptr;
     int32_t * chunk_k2 = nullptr; int32_t * chunk_blks = nullptr;
     int32_t * q_phys = nullptr; int32_t * q_dst = nullptr;
     uint8_t * flat_q8 = nullptr;
     float * part = nullptr; float * mz = nullptr; float * out = nullptr;
-    size_t q8_b = 0, qd_b = 0, qsum_b = 0, src_b = 0;
+    size_t q8_b = 0, qd_b = 0, qsum_b = 0;
     size_t chunk_k2_b = 0, chunk_blks_b = 0, q_phys_b = 0, q_dst_b = 0, flat_q8_b = 0;
     size_t part_b = 0, mz_b = 0, out_b = 0;
     // Coalesced paged KV pack/unpack + double-buffered pinned DMA staging.

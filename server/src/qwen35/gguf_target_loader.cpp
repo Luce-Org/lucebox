@@ -121,19 +121,6 @@ bool CpuEmbedder::embed(const int32_t * ids, int n, float * out_f32) const {
 
 namespace {
 
-// Required uint32 metadata key → bound check. Aborts load on mismatch.
-bool expect_u32(const gguf_context * g, const char * key, uint32_t expected, std::string & err) {
-    int64_t id = gguf_find_key(g, key);
-    if (id < 0) { err = std::string("missing gguf key: ") + key; return false; }
-    uint32_t v = gguf_get_val_u32(g, id);
-    if (v != expected) {
-        char b[256];
-        std::snprintf(b, sizeof(b), "gguf key %s=%u expected %u", key, v, expected);
-        err = b;
-        return false;
-    }
-    return true;
-}
 
 int32_t get_i32_or(const gguf_context * g, const char * key, int32_t fallback) {
     int64_t id = gguf_find_key(g, key);

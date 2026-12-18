@@ -627,20 +627,6 @@ struct TailDrafterKv {
     }
 };
 
-static ggml_tensor * build_prefill_last_greedy(
-        ggml_context * c, ggml_cgraph * gf,
-        const Inkling2Weights & w,
-        ggml_tensor * final_out_norm,
-        int n_tokens) {
-    ggml_tensor * lm_in = ggml_view_2d(c, final_out_norm, w.n_embd, 1, final_out_norm->nb[1],
-                                       (size_t) (n_tokens - 1) * final_out_norm->nb[1]);
-    ggml_tensor * raw_l = lora_mul_mat(c, w.lora.get(), w.output, lm_in);
-    ggml_tensor * soft  = ggml_inkling2_softcap_slice(c, raw_l, w.n_vocab_unpadded, w.logit_softcap);
-    ggml_tensor * greedy_t = ggml_argmax(c, soft);
-    ggml_set_output(greedy_t);
-    ggml_build_forward_expand(gf, greedy_t);
-    return greedy_t;
-}
 
 // Build one physical layer inside a 2DSD phase graph (Prelude / Core / Coda).
 static ggml_tensor * build_tree_layer(

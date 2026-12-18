@@ -138,9 +138,6 @@ bool Qwen35MoeBackend::load_target_model(ggml_backend_t backend, TargetWeights &
     if (placement.total_hot >= out.n_layer * out.n_expert) {
         std::printf("[qwen35moe] all experts fit in VRAM, loading fully to GPU\n");
         std::fflush(stdout);
-        // Record the placement result so post_kvflash_init_gate() can disable
-        // the KVFlash pool (moe_hybrid is null on this all-hot path).
-        placement_all_hot_ = true;
         free_target_weights(out);
         return load_target_gguf(cfg_.target_path, backend, out);
     }
@@ -406,7 +403,7 @@ bool Qwen35MoeBackend::post_kvflash_init_gate() {
     // fit hot even with the FULL max_ctx KV reservation — the pool then reserves
     // nothing useful (pure slot-map overhead).  placement_all_hot_full_kv_ is set
     // in load_dynamic_placement().  When the pool is what KEEPS experts hot
-    // (placement_all_hot_ true but _full_kv_ false), we must NOT disable it.
+    // (placement_all_hot_full_kv_ is false), we must NOT disable it.
     if (!kvflash_active()) return true;
 
     bool should_disable = false;
