@@ -17,6 +17,7 @@
 #include <fstream>
 #include <random>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 namespace {
@@ -694,6 +695,391 @@ static inline void test_set_op_i32(ggml_tensor * t, int idx, int32_t v) {
 }
 static inline void test_set_op_f32(ggml_tensor * t, int idx, float v) {
     std::memcpy(&t->op_params[idx], &v, sizeof(v));
+}
+
+// ─── 2DSD Unit Test 1: Tree SConv + Tree KV Write + Tree Attention + Tree Commit ──
+static bool test_attn_rel_paged(ggml_backend_t backend, bool use_q8, int T, int pos0, int block_size, bool with_holes) {
+    const int Hq = 24, Hk = 8, D = 128, d_rel = 16, rel_ext = 64;
+    const int kv_len = pos0 + T;
+    const int n_blocks = (kv_len + block_size - 1) / block_size;
+    const int n_phys_blocks = n_blocks + 3; // extra spare blocks to verify non-trivial physical mapping
+    const int kv_cap = n_phys_blocks * block_size;
+
+    std::mt19937 rng(9001 + T * 13 + block_size + (use_q8 ? 100 : 0) + (with_holes ? 500 : 0));
+    std::uniform_real_distribution<float> dist(-1.0f, 1.0f);
+
+    std::vector<float> Q((size_t) D * Hq * T);
+    std::vector<float> K_all((size_t) D * kv_len * Hk);
+    std::vector<float> V_all((size_t) D * kv_len * Hk);
+    std::vector<float> rel_bias((size_t) d_rel * rel_ext);
+    std::vector<float> R((size_t) d_rel * Hq * T);
+    std::vector<float> Sink((size_t) Hq * T);
+    std::vector<float> Gate((size_t) D * Hq * T);
+    for (float & v : Q) v = dist(rng);
+    for (float & v : K_all) v = dist(rng);
+    for (float & v : V_all) v = dist(rng);
+    for (float & v : rel_bias) v = dist(rng) * 0.2f;
+    for (float & v : R) v = dist(rng);
+    for (float & v : Sink) v = dist(rng) * 0.5f;
+    for (float & v : Gate) v = dist(rng);
+
+    // Build a shuffled physical block table (optionally punching evicted -1 holes, incl. full 32-tok WMMA tiles).
+    std::vector<int32_t> perm(n_phys_blocks);
+    for (int i = 0; i < n_phys_blocks; ++i) perm[i] = i;
+    std::shuffle(perm.begin(), perm.end(), rng);
+    std::vector<int32_t> bt(n_blocks, -1);
+    for (int b = 0; b < n_blocks; ++b) {
+        if (with_holes && ((b % 3 == 1) || (block_size == 16 && (b == 2 || b == 3)))) {
+            bt[b] = -1; // mix of single-block and full-32-token-tile holes
+        } else {
+            bt[b] = perm[b];
+        }
+    }
+
+    // Exact CPU reference honoring block_table holes and zero-sink
+    std::vector<float> ref((size_t) D * Hq * T, 0.0f);
+    const float scale = 1.0f / std::sqrt((float) D);
+    for (int t = 0; t < T; ++t) {
+        const int q_pos = pos0 + t;
+        for (int h = 0; h < Hq; ++h) {
+            const int kh = h / (Hq / Hk);
+            const float * qp = &Q[((size_t) t * Hq + h) * D];
+            const float * rp = &R[((size_t) t * Hq + h) * d_rel];
+            const float sv = Sink[(size_t) t * Hq + h];
+
+            std::vector<float> scores(q_pos + 1, -INFINITY);
+            float mx = 0.0f; // zero-sink
+            for (int kp = 0; kp <= q_pos; ++kp) {
+                if (bt[kp / block_size] < 0) continue;
+                const float * kptr = &K_all[((size_t) kh * kv_len + kp) * D];
+                float dot = 0.0f;
+                for (int d = 0; d < D; ++d) dot += qp[d] * kptr[d];
+                dot *= scale;
+                const int dist_k = q_pos - kp;
+                float rb = 0.0f;
+                if (dist_k < rel_ext) {
+                    const float * rbp = &rel_bias[(size_t) dist_k * d_rel];
+                    for (int r = 0; r < d_rel; ++r) rb += rbp[r] * rp[r];
+                }
+                scores[kp] = dot + rb - sv;
+                mx = std::max(mx, scores[kp]);
+            }
+            float sum = std::exp(0.0f - mx);
+            std::vector<float> probs(q_pos + 1, 0.0f);
+            for (int kp = 0; kp <= q_pos; ++kp) {
+                if (std::isfinite(scores[kp])) {
+                    probs[kp] = std::exp(scores[kp] - mx);
+                    sum += probs[kp];
+                }
+            }
+            float * op = &ref[((size_t) t * Hq + h) * D];
+            const float * gp = &Gate[((size_t) t * Hq + h) * D];
+            for (int d = 0; d < D; ++d) {
+                float acc = 0.0f;
+                for (int kp = 0; kp <= q_pos; ++kp) {
+                    if (probs[kp] > 0.0f) acc += (probs[kp] / sum) * V_all[((size_t) kh * kv_len + kp) * D + d];
+                }
+                op[d] = acc / (1.0f + std::exp(-gp[d]));
+            }
+        }
+    }
+
+    const ggml_type kv_t = use_q8 ? GGML_TYPE_Q8_0 : GGML_TYPE_F16;
+    struct ggml_init_params gp = { 128 * ggml_tensor_overhead() + ggml_graph_overhead() + 8192, nullptr, true };
+    ggml_context * ctx = ggml_init(gp);
+    ggml_tensor * t_Q    = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, D, Hq, T);
+    ggml_tensor * t_Kc   = ggml_new_tensor_3d(ctx, kv_t, D, kv_cap, Hk);
+    ggml_tensor * t_Vc   = ggml_new_tensor_3d(ctx, kv_t, D, kv_cap, Hk);
+    ggml_tensor * t_rb   = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, d_rel, rel_ext);
+    ggml_tensor * t_R    = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, d_rel, Hq, T);
+    ggml_tensor * t_Sink = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, Hq, T);
+    ggml_tensor * t_Gate = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, D * Hq, T);
+    ggml_tensor * t_meta = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, 4);
+    ggml_tensor * t_bt   = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, n_blocks);
+    ggml_set_input(t_Q); ggml_set_input(t_Kc); ggml_set_input(t_Vc);
+    ggml_set_input(t_rb); ggml_set_input(t_R); ggml_set_input(t_Sink);
+    ggml_set_input(t_Gate); ggml_set_input(t_meta); ggml_set_input(t_bt);
+
+    ggml_tensor * rt  = ggml_inkling2_rel_table(ctx, t_rb, t_R, t_Sink);
+    ggml_tensor * out = ggml_inkling2_attn_rel_paged(
+        ctx, t_Q, t_Kc, t_Vc, rt, t_meta, nullptr, nullptr, t_Gate, t_bt, block_size, rel_ext, 0, 1);
+    ggml_set_output(out);
+
+    ggml_cgraph * gf = ggml_new_graph(ctx);
+    ggml_build_forward_expand(gf, out);
+    ggml_gallocr_t ga = ggml_gallocr_new(ggml_backend_get_default_buffer_type(backend));
+    ggml_gallocr_alloc_graph(ga, gf);
+
+    // Fill unused physical slots with poison values to catch any accidental read through a -1 hole!
+    const size_t row_b = ggml_row_size(kv_t, D);
+    std::vector<uint8_t> kbuf((size_t) Hk * kv_cap * row_b, 0x7F), vbuf((size_t) Hk * kv_cap * row_b, 0x7F);
+    for (int h = 0; h < Hk; ++h) {
+        for (int kp = 0; kp < kv_len; ++kp) {
+            const int pb = bt[kp / block_size];
+            if (pb < 0) continue;
+            const int slot = pb * block_size + (kp % block_size);
+            const float * ks = &K_all[((size_t) h * kv_len + kp) * D];
+            const float * vs = &V_all[((size_t) h * kv_len + kp) * D];
+            uint8_t * kd = kbuf.data() + ((size_t) h * kv_cap + slot) * row_b;
+            uint8_t * vd = vbuf.data() + ((size_t) h * kv_cap + slot) * row_b;
+            if (use_q8) {
+                ggml_quantize_chunk(GGML_TYPE_Q8_0, ks, kd, 0, 1, D, nullptr);
+                ggml_quantize_chunk(GGML_TYPE_Q8_0, vs, vd, 0, 1, D, nullptr);
+            } else {
+                auto * kh = reinterpret_cast<ggml_fp16_t *>(kd);
+                auto * vh = reinterpret_cast<ggml_fp16_t *>(vd);
+                for (int d = 0; d < D; ++d) {
+                    kh[d] = ggml_fp32_to_fp16(ks[d]);
+                    vh[d] = ggml_fp32_to_fp16(vs[d]);
+                }
+            }
+        }
+    }
+
+    int32_t meta[4] = { pos0, kv_len, 0, kv_len };
+    ggml_backend_tensor_set(t_Q, Q.data(), 0, Q.size() * sizeof(float));
+    ggml_backend_tensor_set(t_Kc, kbuf.data(), 0, kbuf.size());
+    ggml_backend_tensor_set(t_Vc, vbuf.data(), 0, vbuf.size());
+    ggml_backend_tensor_set(t_rb, rel_bias.data(), 0, rel_bias.size() * sizeof(float));
+    ggml_backend_tensor_set(t_R, R.data(), 0, R.size() * sizeof(float));
+    ggml_backend_tensor_set(t_Sink, Sink.data(), 0, Sink.size() * sizeof(float));
+    ggml_backend_tensor_set(t_Gate, Gate.data(), 0, Gate.size() * sizeof(float));
+    ggml_backend_tensor_set(t_meta, meta, 0, sizeof(meta));
+    ggml_backend_tensor_set(t_bt, bt.data(), 0, bt.size() * sizeof(int32_t));
+    ggml_backend_graph_compute(backend, gf);
+
+    std::vector<float> got(ref.size());
+    ggml_backend_tensor_get(out, got.data(), 0, got.size() * sizeof(float));
+    ggml_gallocr_free(ga);
+    ggml_free(ctx);
+
+    const float err = max_abs_diff(got, ref);
+    const float tol = use_q8 ? 2e-2f : 2e-3f;
+    std::printf("[test_inkling2_ops] attn_rel_paged(%s, T=%d, pos0=%d, B=%d, holes=%d) max_abs_err=%.3e (tol=%.1e)\n",
+                use_q8 ? "Q8_0" : "F16", T, pos0, block_size, with_holes ? 1 : 0, err, tol);
+    return err < tol;
+}
+
+static bool test_attn_rel_paged_dual_split_combine(ggml_backend_t backend, bool use_q8, int T, int pos0, bool all_remote) {
+    // Disjoint Dual-GPU Split-KV test: partition logical blocks across Tier-0 (local) & Tier-1.5 (remote)
+    // plus evicted -1 holes on both, run partial=1 paged attention on each, merge via split_combine,
+    // and assert bit-close equivalence to single-table paged attention!
+    const int Hq = 24, Hk = 8, D = 128, d_rel = 16, rel_ext = 64, block_size = 16;
+    const int kv_len = pos0 + T;
+    const int n_blocks = (kv_len + block_size - 1) / block_size;
+    const int kv_cap = (n_blocks + 2) * block_size;
+
+    std::mt19937 rng(4242 + T * 7 + (use_q8 ? 10 : 0) + (all_remote ? 1000 : 0));
+    std::uniform_real_distribution<float> dist(-1.0f, 1.0f);
+
+    std::vector<float> Q((size_t) D * Hq * T), K_all((size_t) D * kv_len * Hk), V_all((size_t) D * kv_len * Hk);
+    std::vector<float> rel_bias((size_t) d_rel * rel_ext), R((size_t) d_rel * Hq * T), Sink((size_t) Hq * T), Gate((size_t) D * Hq * T);
+    for (float & v : Q) v = dist(rng);
+    for (float & v : K_all) v = dist(rng);
+    for (float & v : V_all) v = dist(rng);
+    for (float & v : rel_bias) v = dist(rng) * 0.2f;
+    for (float & v : R) v = dist(rng);
+    for (float & v : Sink) v = dist(rng) * 0.5f;
+    for (float & v : Gate) v = dist(rng);
+
+    std::vector<int32_t> bt_full(n_blocks, -1), bt_local(n_blocks, -1), bt_remote(n_blocks, -1);
+    for (int b = 0; b < n_blocks; ++b) {
+        if (!all_remote && (b % 5 == 2)) continue; // evicted on both tiers
+        const int phys = (n_blocks - 1 - b) + 1;
+        bt_full[b] = phys;
+        if (all_remote || (b % 2 == 0)) {
+            bt_remote[b] = phys;
+        } else {
+            bt_local[b] = phys;
+        }
+    }
+
+    const ggml_type kv_t = use_q8 ? GGML_TYPE_Q8_0 : GGML_TYPE_F16;
+    struct ggml_init_params gp = { 256 * ggml_tensor_overhead() + ggml_graph_overhead() + 8192, nullptr, true };
+    ggml_context * ctx = ggml_init(gp);
+    ggml_tensor * t_Q    = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, D, Hq, T);
+    ggml_tensor * t_Kc   = ggml_new_tensor_3d(ctx, kv_t, D, kv_cap, Hk);
+    ggml_tensor * t_Vc   = ggml_new_tensor_3d(ctx, kv_t, D, kv_cap, Hk);
+    ggml_tensor * t_rb   = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, d_rel, rel_ext);
+    ggml_tensor * t_R    = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, d_rel, Hq, T);
+    ggml_tensor * t_Sink = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, Hq, T);
+    ggml_tensor * t_Gate = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, D * Hq, T);
+    ggml_tensor * t_meta = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, 4);
+    ggml_tensor * t_btf  = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, n_blocks);
+    ggml_tensor * t_btl  = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, n_blocks);
+    ggml_tensor * t_btr  = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, n_blocks);
+    ggml_set_input(t_Q); ggml_set_input(t_Kc); ggml_set_input(t_Vc);
+    ggml_set_input(t_rb); ggml_set_input(t_R); ggml_set_input(t_Sink);
+    ggml_set_input(t_Gate); ggml_set_input(t_meta);
+    ggml_set_input(t_btf); ggml_set_input(t_btl); ggml_set_input(t_btr);
+
+    ggml_tensor * rt     = ggml_inkling2_rel_table(ctx, t_rb, t_R, t_Sink);
+    ggml_tensor * single = ggml_inkling2_attn_rel_paged(
+        ctx, t_Q, t_Kc, t_Vc, rt, t_meta, nullptr, nullptr, t_Gate, t_btf, block_size, rel_ext, /*partial=*/0, /*include_sink=*/1);
+    ggml_tensor * part_r = ggml_inkling2_attn_rel_paged(
+        ctx, t_Q, t_Kc, t_Vc, rt, t_meta, nullptr, nullptr, nullptr, t_btr, block_size, rel_ext, /*partial=*/1, /*include_sink=*/1);
+    ggml_tensor * part_l = ggml_inkling2_attn_rel_paged(
+        ctx, t_Q, t_Kc, t_Vc, rt, t_meta, nullptr, nullptr, nullptr, t_btl, block_size, rel_ext, /*partial=*/1, /*include_sink=*/0);
+    ggml_tensor * merged = ggml_inkling2_attn_split_combine(ctx, part_r, part_l, t_Gate, D, Hq);
+    ggml_set_output(single);
+    ggml_set_output(merged);
+
+    ggml_cgraph * gf = ggml_new_graph(ctx);
+    ggml_build_forward_expand(gf, single);
+    ggml_build_forward_expand(gf, merged);
+    ggml_gallocr_t ga = ggml_gallocr_new(ggml_backend_get_default_buffer_type(backend));
+    ggml_gallocr_alloc_graph(ga, gf);
+
+    const size_t row_b = ggml_row_size(kv_t, D);
+    std::vector<uint8_t> kbuf((size_t) Hk * kv_cap * row_b, 0), vbuf((size_t) Hk * kv_cap * row_b, 0);
+    for (int h = 0; h < Hk; ++h) {
+        for (int kp = 0; kp < kv_len; ++kp) {
+            const int pb = bt_full[kp / block_size];
+            if (pb < 0) continue;
+            const int slot = pb * block_size + (kp % block_size);
+            const float * ks = &K_all[((size_t) h * kv_len + kp) * D];
+            const float * vs = &V_all[((size_t) h * kv_len + kp) * D];
+            uint8_t * kd = kbuf.data() + ((size_t) h * kv_cap + slot) * row_b;
+            uint8_t * vd = vbuf.data() + ((size_t) h * kv_cap + slot) * row_b;
+            if (use_q8) {
+                ggml_quantize_chunk(GGML_TYPE_Q8_0, ks, kd, 0, 1, D, nullptr);
+                ggml_quantize_chunk(GGML_TYPE_Q8_0, vs, vd, 0, 1, D, nullptr);
+            } else {
+                auto * kh = reinterpret_cast<ggml_fp16_t *>(kd);
+                auto * vh = reinterpret_cast<ggml_fp16_t *>(vd);
+                for (int d = 0; d < D; ++d) {
+                    kh[d] = ggml_fp32_to_fp16(ks[d]);
+                    vh[d] = ggml_fp32_to_fp16(vs[d]);
+                }
+            }
+        }
+    }
+
+    int32_t meta[4] = { pos0, kv_len, 0, kv_len };
+    ggml_backend_tensor_set(t_Q, Q.data(), 0, Q.size() * sizeof(float));
+    ggml_backend_tensor_set(t_Kc, kbuf.data(), 0, kbuf.size());
+    ggml_backend_tensor_set(t_Vc, vbuf.data(), 0, vbuf.size());
+    ggml_backend_tensor_set(t_rb, rel_bias.data(), 0, rel_bias.size() * sizeof(float));
+    ggml_backend_tensor_set(t_R, R.data(), 0, R.size() * sizeof(float));
+    ggml_backend_tensor_set(t_Sink, Sink.data(), 0, Sink.size() * sizeof(float));
+    ggml_backend_tensor_set(t_Gate, Gate.data(), 0, Gate.size() * sizeof(float));
+    ggml_backend_tensor_set(t_meta, meta, 0, sizeof(meta));
+    ggml_backend_tensor_set(t_btf, bt_full.data(), 0, bt_full.size() * sizeof(int32_t));
+    ggml_backend_tensor_set(t_btl, bt_local.data(), 0, bt_local.size() * sizeof(int32_t));
+    ggml_backend_tensor_set(t_btr, bt_remote.data(), 0, bt_remote.size() * sizeof(int32_t));
+    ggml_backend_graph_compute(backend, gf);
+
+    std::vector<float> got_single((size_t) D * Hq * T), got_merged((size_t) D * Hq * T);
+    ggml_backend_tensor_get(single, got_single.data(), 0, got_single.size() * sizeof(float));
+    ggml_backend_tensor_get(merged, got_merged.data(), 0, got_merged.size() * sizeof(float));
+    ggml_gallocr_free(ga);
+    ggml_free(ctx);
+
+    const float err = max_abs_diff(got_single, got_merged);
+    bool finite = true;
+    for (float v : got_merged) if (!std::isfinite(v)) finite = false;
+    std::printf("[test_inkling2_ops] dual_split_combine(%s, T=%d, all_remote=%d) max_abs_err=%.3e finite=%d\n",
+                use_q8 ? "Q8_0" : "F16", T, all_remote ? 1 : 0, err, finite ? 1 : 0);
+    return finite && err < 2e-3f;
+}
+
+static bool test_paged_kv_writes(ggml_backend_t backend, bool use_q8, int T) {
+    const int Hk = 8, D = 128, C = Hk * D, block_size = 16;
+    const int pos0 = 12; // spans across block boundaries [0, 1, 2, ...]
+    const int max_pos = pos0 + T;
+    const int n_blocks = (max_pos + block_size - 1) / block_size;
+    const int kv_cap = (n_blocks + 2) * block_size;
+
+    std::mt19937 rng(5150 + T * 3 + (use_q8 ? 17 : 0));
+    std::uniform_real_distribution<float> dist(-2.0f, 2.0f);
+    std::vector<float> x((size_t) C * T), w_st((size_t) 4 * C), st0((size_t) 3 * C);
+    for (float & v : x) v = dist(rng);
+    for (float & v : w_st) v = dist(rng) * 0.2f;
+    for (float & v : st0) v = dist(rng);
+
+    std::vector<int32_t> pos(T);
+    for (int t = 0; t < T; ++t) pos[t] = pos0 + t;
+
+    // Permuted block table with block 1 marked -1 (unowned peer block: write skipped, conv state still updates!)
+    std::vector<int32_t> bt(n_blocks, -1);
+    for (int b = 0; b < n_blocks; ++b) {
+        bt[b] = (b == 1) ? -1 : (n_blocks - b);
+    }
+
+    const ggml_type kv_t = use_q8 ? GGML_TYPE_Q8_0 : GGML_TYPE_F16;
+    struct ggml_init_params gp = { 128 * ggml_tensor_overhead() + ggml_graph_overhead() + 8192, nullptr, true };
+    ggml_context * ctx = ggml_init(gp);
+    ggml_tensor * t_x   = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, C, T);
+    ggml_tensor * t_w   = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 4, C);
+    ggml_tensor * t_st0 = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 3, C);
+    ggml_tensor * t_st1 = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 3, C);
+    ggml_tensor * t_st2 = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 3, C);
+    ggml_tensor * t_kvd = ggml_new_tensor_3d(ctx, kv_t, D, kv_cap, Hk); // dense reference
+    ggml_tensor * t_kvp = ggml_new_tensor_3d(ctx, kv_t, D, kv_cap, Hk); // paged kv_write
+    ggml_tensor * t_kvs = ggml_new_tensor_3d(ctx, kv_t, D, kv_cap, Hk); // paged sconv_kv_write
+    ggml_tensor * t_pos = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, T);
+    ggml_tensor * t_bt  = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, n_blocks);
+    ggml_set_input(t_x); ggml_set_input(t_w); ggml_set_input(t_st0); ggml_set_input(t_st1); ggml_set_input(t_st2);
+    ggml_set_input(t_kvd); ggml_set_input(t_kvp); ggml_set_input(t_kvs); ggml_set_input(t_pos); ggml_set_input(t_bt);
+
+    ggml_tensor * kc  = ggml_inkling2_sconv(ctx, t_x, t_w, t_st0, t_st0, nullptr, 0, D, 1);
+    ggml_tensor * d_d = ggml_inkling2_kv_write(ctx, kc, t_kvd, t_pos, D, Hk, 0, 0, 22.6f, 1e-6f);
+    ggml_tensor * d_p = ggml_inkling2_kv_write_paged(ctx, kc, t_kvp, t_pos, t_bt, block_size, D, Hk, 0, 22.6f, 1e-6f);
+    ggml_tensor * d_s = ggml_inkling2_sconv_kv_write_paged(
+        ctx, t_x, t_w, t_st1, t_st2, nullptr, t_kvs, t_pos, t_bt, block_size, 0, D, Hk, 0, 22.6f, 1e-6f, 1);
+    ggml_set_output(d_d); ggml_set_output(d_p); ggml_set_output(d_s);
+    ggml_set_output(t_kvd); ggml_set_output(t_kvp); ggml_set_output(t_kvs);
+    ggml_set_output(t_st0); ggml_set_output(t_st2);
+
+    ggml_cgraph * gf = ggml_new_graph(ctx);
+    ggml_build_forward_expand(gf, d_d);
+    ggml_build_forward_expand(gf, d_p);
+    ggml_build_forward_expand(gf, d_s);
+    ggml_gallocr_t ga = ggml_gallocr_new(ggml_backend_get_default_buffer_type(backend));
+    ggml_gallocr_alloc_graph(ga, gf);
+
+    ggml_backend_tensor_set(t_x, x.data(), 0, x.size() * sizeof(float));
+    ggml_backend_tensor_set(t_w, w_st.data(), 0, w_st.size() * sizeof(float));
+    ggml_backend_tensor_set(t_st0, st0.data(), 0, st0.size() * sizeof(float));
+    ggml_backend_tensor_set(t_st1, st0.data(), 0, st0.size() * sizeof(float));
+    ggml_backend_tensor_memset(t_st2, 0, 0, ggml_nbytes(t_st2));
+    ggml_backend_tensor_memset(t_kvd, 0, 0, ggml_nbytes(t_kvd));
+    ggml_backend_tensor_memset(t_kvp, 0, 0, ggml_nbytes(t_kvp));
+    ggml_backend_tensor_memset(t_kvs, 0, 0, ggml_nbytes(t_kvs));
+    ggml_backend_tensor_set(t_pos, pos.data(), 0, pos.size() * sizeof(int32_t));
+    ggml_backend_tensor_set(t_bt, bt.data(), 0, bt.size() * sizeof(int32_t));
+    ggml_backend_graph_compute(backend, gf);
+
+    const size_t row_b = ggml_row_size(kv_t, D);
+    const size_t total_b = (size_t) Hk * kv_cap * row_b;
+    std::vector<uint8_t> kvd(total_b), kvp(total_b), kvs(total_b);
+    std::vector<float> got_st0(st0.size()), got_st2(st0.size());
+    ggml_backend_tensor_get(t_kvd, kvd.data(), 0, total_b);
+    ggml_backend_tensor_get(t_kvp, kvp.data(), 0, total_b);
+    ggml_backend_tensor_get(t_kvs, kvs.data(), 0, total_b);
+    ggml_backend_tensor_get(t_st0, got_st0.data(), 0, got_st0.size() * sizeof(float));
+    ggml_backend_tensor_get(t_st2, got_st2.data(), 0, got_st2.size() * sizeof(float));
+    ggml_gallocr_free(ga);
+    ggml_free(ctx);
+
+    bool exact_bytes = true;
+    for (int h = 0; h < Hk; ++h) {
+        for (int t = 0; t < T; ++t) {
+            const int p = pos[t];
+            const int pb = bt[p / block_size];
+            if (pb < 0) continue;
+            const int slot = pb * block_size + (p % block_size);
+            const uint8_t * ref_row = kvd.data() + ((size_t) h * kv_cap + p) * row_b;
+            const uint8_t * p_row   = kvp.data() + ((size_t) h * kv_cap + slot) * row_b;
+            const uint8_t * s_row   = kvs.data() + ((size_t) h * kv_cap + slot) * row_b;
+            if (std::memcmp(ref_row, p_row, row_b) != 0) exact_bytes = false;
+            if (std::memcmp(ref_row, s_row, row_b) != 0) exact_bytes = false;
+        }
+    }
+    const float st_err = max_abs_diff(got_st0, got_st2);
+    std::printf("[test_inkling2_ops] paged_kv_writes(%s, T=%d) exact_bytes=%s conv_state_err=%.3e\n",
+                use_q8 ? "Q8_0" : "F16", T, exact_bytes ? "EXACT" : "DIFF", st_err);
+    return exact_bytes && st_err < 1e-6f;
 }
 
 // ─── 2DSD Unit Test 1: Tree SConv + Tree KV Write + Tree Attention + Tree Commit ──
@@ -2400,6 +2786,1273 @@ static bool test_2dsd_nongreedy_and_multislot_session() {
     return ok_nongreedy && ok_conc;
 }
 
+static bool test_2dsd_tree_paged_and_dual_split(ggml_backend_t backend, bool use_q8) {
+    const int Hq = 24, Hk = 8, D = 128, P = 3, S_max = 16;
+    const int block_size = 16;
+    const int pref_len = 80; // 5 blocks
+    const int n_blocks = 6;  // block 5 for post-commit growth
+    const int pool_blocks = n_blocks + 3;
+    const int prefix_cap = pool_blocks * block_size;
+    const int path_w = 8;
+    const int m_stride = 11 + path_w;
+    const int rel_ext = 32;
+    const int T = 4; // mixed planes {0, 1, 2, 2} with tree fork!
+
+    std::mt19937 rng(7331 + (use_q8 ? 100 : 0));
+    std::uniform_real_distribution<float> dist(-1.0f, 1.0f);
+
+    std::vector<float> Q((size_t) D * Hq * T), Gate((size_t) D * Hq * T);
+    std::vector<float> rt((size_t) (rel_ext + 1) * Hq * T);
+    for (float & v : Q) v = dist(rng);
+    for (float & v : Gate) v = dist(rng);
+    for (float & v : rt) v = dist(rng) * 0.2f;
+
+    // Permuted full block table (with block 1 evicted = -1), plus disjoint Tier-0 (local) & Tier-1.5 (remote)
+    std::vector<int32_t> bt_full   = { 6, -1, 4, 2, 7, 5 };
+    std::vector<int32_t> bt_remote = { 6, -1, 4, -1, -1, -1 }; // Tier-1.5 warm blocks (Strix Halo)
+    std::vector<int32_t> bt_local  = { -1, -1, -1, 2, 7, 5 };  // Tier-0 hot blocks (R9700)
+
+    std::vector<float> K_pref((size_t) P * Hk * pref_len * D);
+    std::vector<float> V_pref((size_t) P * Hk * pref_len * D);
+    std::vector<float> K_tree((size_t) P * Hk * S_max * D);
+    std::vector<float> V_tree((size_t) P * Hk * S_max * D);
+    for (float & v : K_pref) v = dist(rng);
+    for (float & v : V_pref) v = dist(rng);
+    for (float & v : K_tree) v = dist(rng);
+    for (float & v : V_tree) v = dist(rng);
+
+    // 4 mixed-plane query rows: r0(plane 0, pos 80, path=[2]), r1(plane 1, pos 81, path=[2,5]),
+    // r2(plane 2, pos 82, path=[2,5,7]), r3(plane 2, pos 81, fork path=[2,9]).
+    const int planes[T] = { 0, 1, 2, 2 };
+    const int q_pos[T]  = { 80, 81, 82, 81 };
+    const std::vector<int> paths[T] = { {2}, {2, 5}, {2, 5, 7}, {2, 9} };
+    std::vector<int32_t> meta((size_t) m_stride * T, -1);
+    for (int t = 0; t < T; ++t) {
+        int32_t * mt = &meta[(size_t) t * m_stride];
+        mt[0] = paths[t].back();
+        mt[1] = q_pos[t];
+        mt[2] = planes[t];
+        for (size_t e = 0; e < paths[t].size(); ++e) mt[11 + e] = paths[t][e];
+    }
+
+    // Exact CPU reference for single paged table (with block 1 evicted) + tree path
+    std::vector<float> ref((size_t) D * Hq * T, 0.0f);
+    const float scale = 1.0f / std::sqrt((float) D);
+    for (int t = 0; t < T; ++t) {
+        const int pl = planes[t], qp_i = q_pos[t];
+        for (int h = 0; h < Hq; ++h) {
+            const int kh = h / (Hq / Hk);
+            const float * qp = &Q[((size_t) t * Hq + h) * D];
+            const float * rtp = &rt[((size_t) t * Hq + h) * (rel_ext + 1)];
+            std::vector<float> scores(qp_i + 1, -INFINITY);
+            float mx = 0.0f; // zero-sink
+            for (int kp = 0; kp <= qp_i; ++kp) {
+                const float * kptr = nullptr;
+                if (kp < pref_len) {
+                    if (bt_full[kp / block_size] < 0) continue;
+                    kptr = &K_pref[(((size_t) pl * Hk + kh) * pref_len + kp) * D];
+                } else {
+                    const int slot = paths[t][kp - pref_len];
+                    kptr = &K_tree[(((size_t) pl * Hk + kh) * S_max + slot) * D];
+                }
+                float dot = 0.0f;
+                for (int d = 0; d < D; ++d) dot += qp[d] * kptr[d];
+                scores[kp] = dot * scale + rtp[std::min(qp_i - kp, rel_ext)];
+                mx = std::max(mx, scores[kp]);
+            }
+            float sum = std::exp(0.0f - mx);
+            std::vector<float> probs(qp_i + 1, 0.0f);
+            for (int kp = 0; kp <= qp_i; ++kp) {
+                if (std::isfinite(scores[kp])) { probs[kp] = std::exp(scores[kp] - mx); sum += probs[kp]; }
+            }
+            float * op = &ref[((size_t) t * Hq + h) * D];
+            const float * gp = &Gate[((size_t) t * Hq + h) * D];
+            for (int d = 0; d < D; ++d) {
+                float acc = 0.0f;
+                for (int kp = 0; kp <= qp_i; ++kp) {
+                    if (probs[kp] <= 0.0f) continue;
+                    const float * vptr = (kp < pref_len)
+                        ? &V_pref[(((size_t) pl * Hk + kh) * pref_len + kp) * D]
+                        : &V_tree[(((size_t) pl * Hk + kh) * S_max + paths[t][kp - pref_len]) * D];
+                    acc += (probs[kp] / sum) * vptr[d];
+                }
+                op[d] = acc / (1.0f + std::exp(-gp[d]));
+            }
+        }
+    }
+
+    const ggml_type kv_t = use_q8 ? GGML_TYPE_Q8_0 : GGML_TYPE_F16;
+    const size_t row_b = ggml_row_size(kv_t, D);
+    auto pack_row = [&](const float * src, uint8_t * dst) {
+        if (use_q8) {
+            ggml_quantize_chunk(GGML_TYPE_Q8_0, src, dst, 0, 1, D, nullptr);
+        } else {
+            auto * hp = reinterpret_cast<ggml_fp16_t *>(dst);
+            for (int d = 0; d < D; ++d) hp[d] = ggml_fp32_to_fp16(src[d]);
+        }
+    };
+
+    // Poison-fill prefix pool to detect any accidental read through -1 holes
+    std::vector<uint8_t> pk_buf((size_t) P * Hk * prefix_cap * row_b, 0x7F);
+    std::vector<uint8_t> pv_buf((size_t) P * Hk * prefix_cap * row_b, 0x7F);
+    std::vector<uint8_t> tk_buf((size_t) P * Hk * S_max * row_b, 0);
+    std::vector<uint8_t> tv_buf((size_t) P * Hk * S_max * row_b, 0);
+    for (int pl = 0; pl < P; ++pl) {
+        for (int h = 0; h < Hk; ++h) {
+            for (int kp = 0; kp < pref_len; ++kp) {
+                const int pb = bt_full[kp / block_size];
+                if (pb < 0) continue;
+                const int slot = pb * block_size + (kp % block_size);
+                pack_row(&K_pref[(((size_t) pl * Hk + h) * pref_len + kp) * D],
+                         pk_buf.data() + (((size_t) pl * Hk + h) * prefix_cap + slot) * row_b);
+                pack_row(&V_pref[(((size_t) pl * Hk + h) * pref_len + kp) * D],
+                         pv_buf.data() + (((size_t) pl * Hk + h) * prefix_cap + slot) * row_b);
+            }
+            for (int s = 0; s < S_max; ++s) {
+                pack_row(&K_tree[(((size_t) pl * Hk + h) * S_max + s) * D],
+                         tk_buf.data() + (((size_t) pl * Hk + h) * S_max + s) * row_b);
+                pack_row(&V_tree[(((size_t) pl * Hk + h) * S_max + s) * D],
+                         tv_buf.data() + (((size_t) pl * Hk + h) * S_max + s) * row_b);
+            }
+        }
+    }
+
+    auto make_pl_buf = [&](const std::vector<int32_t> & bt) {
+        std::vector<int32_t> v(2 + bt.size());
+        v[0] = pref_len;
+        v[1] = 0;
+        for (size_t i = 0; i < bt.size(); ++i) v[2 + i] = bt[i];
+        return v;
+    };
+    const auto pl_full   = make_pl_buf(bt_full);
+    const auto pl_remote = make_pl_buf(bt_remote);
+    const auto pl_local  = make_pl_buf(bt_local);
+
+    struct ggml_init_params gp = { 256 * ggml_tensor_overhead() + ggml_graph_overhead() + 8192, nullptr, true };
+    ggml_context * ctx = ggml_init(gp);
+    ggml_tensor * t_Q    = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, D, Hq, T);
+    ggml_tensor * t_pk   = ggml_new_tensor_4d(ctx, kv_t, D, prefix_cap, Hk, P);
+    ggml_tensor * t_pv   = ggml_new_tensor_4d(ctx, kv_t, D, prefix_cap, Hk, P);
+    ggml_tensor * t_tk   = ggml_new_tensor_4d(ctx, kv_t, D, S_max, Hk, P);
+    ggml_tensor * t_tv   = ggml_new_tensor_4d(ctx, kv_t, D, S_max, Hk, P);
+    ggml_tensor * t_rt   = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, rel_ext + 1, Hq, T);
+    ggml_tensor * t_meta = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, m_stride, T);
+    ggml_tensor * t_gate = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, D * Hq, T);
+    ggml_tensor * t_plf  = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, (int64_t) pl_full.size());
+    ggml_tensor * t_plr  = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, (int64_t) pl_remote.size());
+    ggml_tensor * t_pll  = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, (int64_t) pl_local.size());
+    // Commit test tensors (commit 3 tokens [2, 5, 7] at pos 80..82 -> block 5 = phys 5)
+    ggml_tensor * t_pc   = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, 3, 16, P);
+    ggml_tensor * t_tc   = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, 16, S_max, P);
+    ggml_tensor * t_cs   = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, 3);
+    ggml_tensor * t_cm   = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, 2);
+    ggml_tensor * t_bt   = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, n_blocks);
+    ggml_set_input(t_Q); ggml_set_input(t_pk); ggml_set_input(t_pv); ggml_set_input(t_tk); ggml_set_input(t_tv);
+    ggml_set_input(t_rt); ggml_set_input(t_meta); ggml_set_input(t_gate);
+    ggml_set_input(t_plf); ggml_set_input(t_plr); ggml_set_input(t_pll);
+    ggml_set_input(t_pc); ggml_set_input(t_tc); ggml_set_input(t_cs); ggml_set_input(t_cm); ggml_set_input(t_bt);
+
+    auto make_ta = [&](ggml_tensor * tk, ggml_tensor * tv, ggml_tensor * plb, ggml_tensor * g, int part, int ex_sink) {
+        ggml_tensor * r = part
+            ? ggml_new_tensor_2d(ctx, GGML_TYPE_F32, (D + 2) * Hq, T)
+            : ggml_new_tensor_2d(ctx, GGML_TYPE_F32, D * Hq, T);
+        r->op = GGML_OP_INKLING2_OP;
+        r->src[0] = t_Q; r->src[1] = t_pk; r->src[2] = t_pv;
+        r->src[3] = tk;  r->src[4] = tv;   r->src[5] = t_rt;
+        r->src[6] = t_meta; r->src[7] = plb; r->src[8] = g;
+        test_set_op_i32(r, 0, 35);
+        test_set_op_i32(r, 1, 0);
+        test_set_op_i32(r, 2, rel_ext);
+        test_set_op_i32(r, 3, m_stride);
+        test_set_op_i32(r, 4, path_w);
+        test_set_op_i32(r, 5, block_size);
+        test_set_op_i32(r, 6, part);
+        test_set_op_i32(r, 7, ex_sink);
+        test_set_op_i32(r, 8, 0);
+        test_set_op_i32(r, 9, 0);
+        return r;
+    };
+
+    ggml_tensor * single = make_ta(t_tk, t_tv, t_plf, t_gate, 0, 0);
+    // Zero-tree-copy Tier-1.5 (Strix Halo): tree_k=nullptr, tree_v=nullptr, include_sink=1!
+    ggml_tensor * part_r = make_ta(nullptr, nullptr, t_plr, nullptr, 1, 0);
+    // Tier-0 (R9700): local hot blocks + in-flight tree_k/v, exclude_sink=1!
+    ggml_tensor * part_l = make_ta(t_tk, t_tv, t_pll, nullptr, 1, 1);
+    ggml_tensor * merged = ggml_inkling2_attn_split_combine(ctx, part_r, part_l, t_gate, D, Hq);
+
+    // Paged TREE_COMMIT (runs after attention reads)
+    ggml_tensor * cmt = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, 1);
+    cmt->op = GGML_OP_INKLING2_OP;
+    cmt->src[0] = t_pk; cmt->src[1] = t_pv; cmt->src[2] = t_tk; cmt->src[3] = t_tv;
+    cmt->src[4] = t_pc; cmt->src[5] = t_tc; cmt->src[6] = t_cs; cmt->src[7] = t_cm;
+    cmt->src[8] = t_bt;
+    test_set_op_i32(cmt, 0, 36);
+    test_set_op_i32(cmt, 1, 0);
+    test_set_op_i32(cmt, 2, block_size);
+    test_set_op_i32(cmt, 3, 0);
+    test_set_op_i32(cmt, 4, 0);
+
+    ggml_set_output(single); ggml_set_output(merged); ggml_set_output(cmt); ggml_set_output(t_pk); ggml_set_output(t_pv);
+    ggml_cgraph * gf = ggml_new_graph(ctx);
+    ggml_build_forward_expand(gf, single);
+    ggml_build_forward_expand(gf, merged);
+    ggml_build_forward_expand(gf, cmt);
+    ggml_gallocr_t ga = ggml_gallocr_new(ggml_backend_get_default_buffer_type(backend));
+    ggml_gallocr_alloc_graph(ga, gf);
+
+    const int32_t cs[3] = { 2, 5, 7 };
+    const int32_t cm[2] = { pref_len, 3 };
+    ggml_backend_tensor_set(t_Q, Q.data(), 0, Q.size() * sizeof(float));
+    ggml_backend_tensor_set(t_pk, pk_buf.data(), 0, pk_buf.size());
+    ggml_backend_tensor_set(t_pv, pv_buf.data(), 0, pv_buf.size());
+    ggml_backend_tensor_set(t_tk, tk_buf.data(), 0, tk_buf.size());
+    ggml_backend_tensor_set(t_tv, tv_buf.data(), 0, tv_buf.size());
+    ggml_backend_tensor_set(t_rt, rt.data(), 0, rt.size() * sizeof(float));
+    ggml_backend_tensor_set(t_meta, meta.data(), 0, meta.size() * sizeof(int32_t));
+    ggml_backend_tensor_set(t_gate, Gate.data(), 0, Gate.size() * sizeof(float));
+    ggml_backend_tensor_set(t_plf, pl_full.data(), 0, pl_full.size() * sizeof(int32_t));
+    ggml_backend_tensor_set(t_plr, pl_remote.data(), 0, pl_remote.size() * sizeof(int32_t));
+    ggml_backend_tensor_set(t_pll, pl_local.data(), 0, pl_local.size() * sizeof(int32_t));
+    ggml_backend_tensor_memset(t_pc, 0, 0, ggml_nbytes(t_pc));
+    ggml_backend_tensor_memset(t_tc, 0, 0, ggml_nbytes(t_tc));
+    ggml_backend_tensor_set(t_cs, cs, 0, sizeof(cs));
+    ggml_backend_tensor_set(t_cm, cm, 0, sizeof(cm));
+    ggml_backend_tensor_set(t_bt, bt_full.data(), 0, bt_full.size() * sizeof(int32_t));
+    ggml_backend_graph_compute(backend, gf);
+
+    std::vector<float> got_s(ref.size()), got_m(ref.size());
+    std::vector<uint8_t> pk_after(pk_buf.size()), pv_after(pv_buf.size());
+    ggml_backend_tensor_get(single, got_s.data(), 0, got_s.size() * sizeof(float));
+    ggml_backend_tensor_get(merged, got_m.data(), 0, got_m.size() * sizeof(float));
+    ggml_backend_tensor_get(t_pk, pk_after.data(), 0, pk_after.size());
+    ggml_backend_tensor_get(t_pv, pv_after.data(), 0, pv_after.size());
+    ggml_gallocr_free(ga);
+    ggml_free(ctx);
+
+    const float ref_err   = max_abs_diff(got_s, ref);
+    const float dual_err  = max_abs_diff(got_s, got_m);
+    const float tol       = use_q8 ? 2e-2f : 2e-3f;
+    bool cmt_ok = true;
+    for (int pl = 0; pl < P; ++pl) {
+        for (int h = 0; h < Hk; ++h) {
+            for (int i = 0; i < 3; ++i) {
+                const int pos = pref_len + i;
+                const int dslot = bt_full[pos / block_size] * block_size + (pos % block_size);
+                const uint8_t * dk = pk_after.data() + (((size_t) pl * Hk + h) * prefix_cap + dslot) * row_b;
+                const uint8_t * dv = pv_after.data() + (((size_t) pl * Hk + h) * prefix_cap + dslot) * row_b;
+                const uint8_t * sk = tk_buf.data()   + (((size_t) pl * Hk + h) * S_max + cs[i]) * row_b;
+                const uint8_t * sv = tv_buf.data()   + (((size_t) pl * Hk + h) * S_max + cs[i]) * row_b;
+                if (std::memcmp(dk, sk, row_b) != 0 || std::memcmp(dv, sv, row_b) != 0) cmt_ok = false;
+            }
+        }
+    }
+    std::printf("[test_inkling2_ops] 2dsd_tree_paged_dual(%s) ref_err=%.3e dual_err=%.3e cmt_kv=%s\n",
+                use_q8 ? "Q8_0" : "F16", ref_err, dual_err, cmt_ok ? "EXACT" : "DIFF");
+    return ref_err < tol && dual_err < 1e-4f && cmt_ok;
+}
+
+// ─── Step 2 Unit Test B: Last-Loop Shared-KV (W=16, P_storage=1, P_logical=3) + Paged Commit ──
+static bool test_2dsd_tree_shared_kv(ggml_backend_t backend, bool use_q8) {
+    const int Hq = 24, Hk = 8, D = 128, P_tree = 3, P_storage = 1, S_max = 16;
+    const int block_size = 16;
+    const int shared_w = 16;
+    const int tail_cap = 32;
+    const int pref_len = 64; // [0..47] shared r=R, [48..63] per-plane W-ring
+    const int n_blocks = 5;  // block 4 for commit
+    const int pool_blocks = 6;
+    const int pool_cap = pool_blocks * block_size;
+    const int prefix_cap = pool_cap + (P_tree - 1) * tail_cap;
+    const int path_w = 8, m_stride = 11 + path_w, rel_ext = 32;
+    const int T = 3; // planes 0, 1, 2 at pos 64, 65, 65
+
+    std::mt19937 rng(8844 + (use_q8 ? 55 : 0));
+    std::uniform_real_distribution<float> dist(-1.0f, 1.0f);
+    std::vector<float> Q((size_t) D * Hq * T), Gate((size_t) D * Hq * T), rt((size_t) (rel_ext + 1) * Hq * T);
+    for (float & v : Q) v = dist(rng);
+    for (float & v : Gate) v = dist(rng);
+    for (float & v : rt) v = dist(rng) * 0.2f;
+
+    std::vector<int32_t> bt = { 4, -1, 2, 5, 3 }; // block 1 evicted (-1)
+    std::vector<float> K_shared((size_t) Hk * pref_len * D), V_shared((size_t) Hk * pref_len * D);
+    std::vector<float> K_early((size_t) (P_tree - 1) * Hk * tail_cap * D), V_early((size_t) (P_tree - 1) * Hk * tail_cap * D);
+    std::vector<float> K_tree((size_t) P_tree * Hk * S_max * D), V_tree((size_t) P_tree * Hk * S_max * D);
+    for (float & v : K_shared) v = dist(rng);
+    for (float & v : V_shared) v = dist(rng);
+    for (float & v : K_early)  v = dist(rng);
+    for (float & v : V_early)  v = dist(rng);
+    for (float & v : K_tree)   v = dist(rng);
+    for (float & v : V_tree)   v = dist(rng);
+
+    const int planes[T] = { 0, 1, 2 };
+    const int q_pos[T]  = { 64, 65, 65 };
+    const std::vector<int> paths[T] = { {1}, {1, 4}, {1, 4} };
+    std::vector<int32_t> meta((size_t) m_stride * T, -1);
+    for (int t = 0; t < T; ++t) {
+        int32_t * mt = &meta[(size_t) t * m_stride];
+        mt[0] = paths[t].back();
+        mt[1] = q_pos[t];
+        mt[2] = planes[t];
+        for (size_t e = 0; e < paths[t].size(); ++e) mt[11 + e] = paths[t][e];
+    }
+
+    // Exact CPU reference: early planes < 2 read r=R pool for kp < 48 and early ring for 48 <= kp < 64
+    std::vector<float> ref((size_t) D * Hq * T, 0.0f);
+    const float scale = 1.0f / std::sqrt((float) D);
+    for (int t = 0; t < T; ++t) {
+        const int pl = planes[t], qp_i = q_pos[t];
+        for (int h = 0; h < Hq; ++h) {
+            const int kh = h / (Hq / Hk);
+            const float * qp = &Q[((size_t) t * Hq + h) * D];
+            const float * rtp = &rt[((size_t) t * Hq + h) * (rel_ext + 1)];
+            std::vector<float> scores(qp_i + 1, -INFINITY);
+            float mx = 0.0f;
+            auto get_kv = [&](int kp, bool is_v) -> const float * {
+                const auto & sh = is_v ? V_shared : K_shared;
+                const auto & ea = is_v ? V_early  : K_early;
+                const auto & tr = is_v ? V_tree   : K_tree;
+                if (kp >= pref_len) return &tr[(((size_t) pl * Hk + kh) * S_max + paths[t][kp - pref_len]) * D];
+                if (pl < P_tree - 1 && kp >= pref_len - shared_w) {
+                    return &ea[(((size_t) pl * Hk + kh) * tail_cap + (kp % tail_cap)) * D];
+                }
+                if (bt[kp / block_size] < 0) return nullptr;
+                return &sh[((size_t) kh * pref_len + kp) * D];
+            };
+            for (int kp = 0; kp <= qp_i; ++kp) {
+                const float * kptr = get_kv(kp, false);
+                if (!kptr) continue;
+                float dot = 0.0f;
+                for (int d = 0; d < D; ++d) dot += qp[d] * kptr[d];
+                scores[kp] = dot * scale + rtp[std::min(qp_i - kp, rel_ext)];
+                mx = std::max(mx, scores[kp]);
+            }
+            float sum = std::exp(0.0f - mx);
+            std::vector<float> probs(qp_i + 1, 0.0f);
+            for (int kp = 0; kp <= qp_i; ++kp) {
+                if (std::isfinite(scores[kp])) { probs[kp] = std::exp(scores[kp] - mx); sum += probs[kp]; }
+            }
+            float * op = &ref[((size_t) t * Hq + h) * D];
+            const float * gp = &Gate[((size_t) t * Hq + h) * D];
+            for (int d = 0; d < D; ++d) {
+                float acc = 0.0f;
+                for (int kp = 0; kp <= qp_i; ++kp) {
+                    if (probs[kp] > 0.0f) acc += (probs[kp] / sum) * get_kv(kp, true)[d];
+                }
+                op[d] = acc / (1.0f + std::exp(-gp[d]));
+            }
+        }
+    }
+
+    const ggml_type kv_t = use_q8 ? GGML_TYPE_Q8_0 : GGML_TYPE_F16;
+    const size_t row_b = ggml_row_size(kv_t, D);
+    auto pack_row = [&](const float * src, uint8_t * dst) {
+        if (use_q8) ggml_quantize_chunk(GGML_TYPE_Q8_0, src, dst, 0, 1, D, nullptr);
+        else { auto * hp = reinterpret_cast<ggml_fp16_t *>(dst); for (int d = 0; d < D; ++d) hp[d] = ggml_fp32_to_fp16(src[d]); }
+    };
+    std::vector<uint8_t> pk_buf((size_t) P_storage * Hk * prefix_cap * row_b, 0x7F);
+    std::vector<uint8_t> pv_buf((size_t) P_storage * Hk * prefix_cap * row_b, 0x7F);
+    std::vector<uint8_t> tk_buf((size_t) P_tree * Hk * S_max * row_b, 0);
+    std::vector<uint8_t> tv_buf((size_t) P_tree * Hk * S_max * row_b, 0);
+    for (int h = 0; h < Hk; ++h) {
+        for (int kp = 0; kp < pref_len; ++kp) {
+            const int pb = bt[kp / block_size];
+            if (pb < 0) continue;
+            const int slot = pb * block_size + (kp % block_size);
+            pack_row(&K_shared[((size_t) h * pref_len + kp) * D], pk_buf.data() + ((size_t) h * prefix_cap + slot) * row_b);
+            pack_row(&V_shared[((size_t) h * pref_len + kp) * D], pv_buf.data() + ((size_t) h * prefix_cap + slot) * row_b);
+        }
+        for (int pl = 0; pl < P_tree - 1; ++pl) {
+            for (int r = 0; r < tail_cap; ++r) {
+                const int slot = pool_cap + pl * tail_cap + r;
+                pack_row(&K_early[(((size_t) pl * Hk + h) * tail_cap + r) * D], pk_buf.data() + ((size_t) h * prefix_cap + slot) * row_b);
+                pack_row(&V_early[(((size_t) pl * Hk + h) * tail_cap + r) * D], pv_buf.data() + ((size_t) h * prefix_cap + slot) * row_b);
+            }
+        }
+        for (int pl = 0; pl < P_tree; ++pl) {
+            for (int s = 0; s < S_max; ++s) {
+                pack_row(&K_tree[(((size_t) pl * Hk + h) * S_max + s) * D], tk_buf.data() + (((size_t) pl * Hk + h) * S_max + s) * row_b);
+                pack_row(&V_tree[(((size_t) pl * Hk + h) * S_max + s) * D], tv_buf.data() + (((size_t) pl * Hk + h) * S_max + s) * row_b);
+            }
+        }
+    }
+
+    std::vector<int32_t> plb(2 + bt.size());
+    plb[0] = pref_len; plb[1] = shared_w;
+    for (size_t i = 0; i < bt.size(); ++i) plb[2 + i] = bt[i];
+
+    struct ggml_init_params gp = { 256 * ggml_tensor_overhead() + ggml_graph_overhead() + 8192, nullptr, true };
+    ggml_context * ctx = ggml_init(gp);
+    ggml_tensor * t_Q    = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, D, Hq, T);
+    ggml_tensor * t_pk   = ggml_new_tensor_4d(ctx, kv_t, D, prefix_cap, Hk, P_storage);
+    ggml_tensor * t_pv   = ggml_new_tensor_4d(ctx, kv_t, D, prefix_cap, Hk, P_storage);
+    ggml_tensor * t_tk   = ggml_new_tensor_4d(ctx, kv_t, D, S_max, Hk, P_tree);
+    ggml_tensor * t_tv   = ggml_new_tensor_4d(ctx, kv_t, D, S_max, Hk, P_tree);
+    ggml_tensor * t_rt   = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, rel_ext + 1, Hq, T);
+    ggml_tensor * t_meta = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, m_stride, T);
+    ggml_tensor * t_gate = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, D * Hq, T);
+    ggml_tensor * t_plb  = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, (int64_t) plb.size());
+    ggml_tensor * t_pc   = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, 3, 16, P_tree);
+    ggml_tensor * t_tc   = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, 16, S_max, P_tree);
+    ggml_tensor * t_cs   = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, 2);
+    ggml_tensor * t_cm   = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, 2);
+    ggml_tensor * t_bt   = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, n_blocks);
+    ggml_set_input(t_Q); ggml_set_input(t_pk); ggml_set_input(t_pv); ggml_set_input(t_tk); ggml_set_input(t_tv);
+    ggml_set_input(t_rt); ggml_set_input(t_meta); ggml_set_input(t_gate); ggml_set_input(t_plb);
+    ggml_set_input(t_pc); ggml_set_input(t_tc); ggml_set_input(t_cs); ggml_set_input(t_cm); ggml_set_input(t_bt);
+
+    ggml_tensor * attn = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, D * Hq, T);
+    attn->op = GGML_OP_INKLING2_OP;
+    attn->src[0] = t_Q; attn->src[1] = t_pk; attn->src[2] = t_pv;
+    attn->src[3] = t_tk; attn->src[4] = t_tv; attn->src[5] = t_rt;
+    attn->src[6] = t_meta; attn->src[7] = t_plb; attn->src[8] = t_gate;
+    test_set_op_i32(attn, 0, 35);
+    test_set_op_i32(attn, 1, 0);
+    test_set_op_i32(attn, 2, rel_ext);
+    test_set_op_i32(attn, 3, m_stride);
+    test_set_op_i32(attn, 4, path_w);
+    test_set_op_i32(attn, 5, block_size);
+    test_set_op_i32(attn, 6, 0);
+    test_set_op_i32(attn, 7, 0);
+    test_set_op_i32(attn, 8, shared_w);
+    test_set_op_i32(attn, 9, tail_cap);
+
+    ggml_tensor * cmt = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, 1);
+    cmt->op = GGML_OP_INKLING2_OP;
+    cmt->src[0] = t_pk; cmt->src[1] = t_pv; cmt->src[2] = t_tk; cmt->src[3] = t_tv;
+    cmt->src[4] = t_pc; cmt->src[5] = t_tc; cmt->src[6] = t_cs; cmt->src[7] = t_cm;
+    cmt->src[8] = t_bt;
+    test_set_op_i32(cmt, 0, 36);
+    test_set_op_i32(cmt, 1, 0);
+    test_set_op_i32(cmt, 2, block_size);
+    test_set_op_i32(cmt, 3, shared_w);
+    test_set_op_i32(cmt, 4, tail_cap);
+
+    ggml_set_output(attn); ggml_set_output(cmt); ggml_set_output(t_pk); ggml_set_output(t_pv);
+    ggml_cgraph * gf = ggml_new_graph(ctx);
+    ggml_build_forward_expand(gf, attn);
+    ggml_build_forward_expand(gf, cmt);
+    ggml_gallocr_t ga = ggml_gallocr_new(ggml_backend_get_default_buffer_type(backend));
+    ggml_gallocr_alloc_graph(ga, gf);
+
+    const int32_t cs[2] = { 1, 4 };
+    const int32_t cm[2] = { pref_len, 2 };
+    ggml_backend_tensor_set(t_Q, Q.data(), 0, Q.size() * sizeof(float));
+    ggml_backend_tensor_set(t_pk, pk_buf.data(), 0, pk_buf.size());
+    ggml_backend_tensor_set(t_pv, pv_buf.data(), 0, pv_buf.size());
+    ggml_backend_tensor_set(t_tk, tk_buf.data(), 0, tk_buf.size());
+    ggml_backend_tensor_set(t_tv, tv_buf.data(), 0, tv_buf.size());
+    ggml_backend_tensor_set(t_rt, rt.data(), 0, rt.size() * sizeof(float));
+    ggml_backend_tensor_set(t_meta, meta.data(), 0, meta.size() * sizeof(int32_t));
+    ggml_backend_tensor_set(t_gate, Gate.data(), 0, Gate.size() * sizeof(float));
+    ggml_backend_tensor_set(t_plb, plb.data(), 0, plb.size() * sizeof(int32_t));
+    ggml_backend_tensor_memset(t_pc, 0, 0, ggml_nbytes(t_pc));
+    ggml_backend_tensor_memset(t_tc, 0, 0, ggml_nbytes(t_tc));
+    ggml_backend_tensor_set(t_cs, cs, 0, sizeof(cs));
+    ggml_backend_tensor_set(t_cm, cm, 0, sizeof(cm));
+    ggml_backend_tensor_set(t_bt, bt.data(), 0, bt.size() * sizeof(int32_t));
+    ggml_backend_graph_compute(backend, gf);
+
+    std::vector<float> got(ref.size());
+    std::vector<uint8_t> pk_after(pk_buf.size()), pv_after(pv_buf.size());
+    ggml_backend_tensor_get(attn, got.data(), 0, got.size() * sizeof(float));
+    ggml_backend_tensor_get(t_pk, pk_after.data(), 0, pk_after.size());
+    ggml_backend_tensor_get(t_pv, pv_after.data(), 0, pv_after.size());
+    ggml_gallocr_free(ga);
+    ggml_free(ctx);
+
+    const float err = max_abs_diff(got, ref);
+    const float tol = use_q8 ? 2e-2f : 2e-3f;
+    bool cmt_ok = true;
+    for (int h = 0; h < Hk; ++h) {
+        for (int i = 0; i < 2; ++i) {
+            const int pos = pref_len + i;
+            // Plane 2 (r=R) -> paged pool block 4 (phys 3)
+            const int r_slot = bt[pos / block_size] * block_size + (pos % block_size);
+            if (std::memcmp(pk_after.data() + ((size_t) h * prefix_cap + r_slot) * row_b,
+                            tk_buf.data() + (((size_t) 2 * Hk + h) * S_max + cs[i]) * row_b, row_b) != 0) cmt_ok = false;
+            if (std::memcmp(pv_after.data() + ((size_t) h * prefix_cap + r_slot) * row_b,
+                            tv_buf.data() + (((size_t) 2 * Hk + h) * S_max + cs[i]) * row_b, row_b) != 0) cmt_ok = false;
+            // Planes 0 & 1 -> early W-rings packed at pool_cap + pl * tail_cap
+            for (int pl = 0; pl < P_tree - 1; ++pl) {
+                const int e_slot = pool_cap + pl * tail_cap + (pos % tail_cap);
+                if (std::memcmp(pk_after.data() + ((size_t) h * prefix_cap + e_slot) * row_b,
+                                tk_buf.data() + (((size_t) pl * Hk + h) * S_max + cs[i]) * row_b, row_b) != 0) cmt_ok = false;
+                if (std::memcmp(pv_after.data() + ((size_t) h * prefix_cap + e_slot) * row_b,
+                                tv_buf.data() + (((size_t) pl * Hk + h) * S_max + cs[i]) * row_b, row_b) != 0) cmt_ok = false;
+            }
+        }
+    }
+    std::printf("[test_inkling2_ops] 2dsd_tree_shared_kv(%s, W=%d) err=%.3e cmt_kv=%s\n",
+                use_q8 ? "Q8_0" : "F16", shared_w, err, cmt_ok ? "EXACT" : "DIFF");
+    return err < tol && cmt_ok;
+}
+
+// ─── Step 2 Unit Test C: Sliding 5-Layer Drafter Ring Mask at Active Cap ──
+static bool test_2dsd_draft_sliding_ring_mask(ggml_backend_t backend) {
+    const int ring_cap = 256, L_b = 4, S_b = 8, B = 8;
+    const int kv_span = ((ring_cap + L_b * S_b + L_b * B + 255) / 256) * 256; // 512
+    const int32_t dmeta[3 + L_b] = { ring_cap, L_b, S_b, 3, 0, 5, 1 };
+
+    struct ggml_init_params gp = { 32 * ggml_tensor_overhead() + ggml_graph_overhead() + 4096, nullptr, true };
+    ggml_context * ctx = ggml_init(gp);
+    ggml_tensor * t_dm = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, 3 + L_b);
+    ggml_set_input(t_dm);
+    ggml_tensor * t_m = ggml_new_tensor_2d(ctx, GGML_TYPE_F16, kv_span, (int64_t) B * L_b);
+    t_m->op = GGML_OP_INKLING2_OP;
+    t_m->src[0] = t_dm;
+    test_set_op_i32(t_m, 0, 39);
+    test_set_op_i32(t_m, 1, B);
+    ggml_set_output(t_m);
+    ggml_cgraph * gf = ggml_new_graph(ctx);
+    ggml_build_forward_expand(gf, t_m);
+    ggml_gallocr_t ga = ggml_gallocr_new(ggml_backend_get_default_buffer_type(backend));
+    ggml_gallocr_alloc_graph(ga, gf);
+    ggml_backend_tensor_set(t_dm, dmeta, 0, sizeof(dmeta));
+    ggml_backend_graph_compute(backend, gf);
+
+    std::vector<ggml_fp16_t> got((size_t) kv_span * B * L_b);
+    ggml_backend_tensor_get(t_m, got.data(), 0, got.size() * sizeof(ggml_fp16_t));
+    ggml_gallocr_free(ga);
+    ggml_free(ctx);
+
+    bool ok = true;
+    for (int l = 0; l < L_b; ++l) {
+        const int slen = dmeta[3 + l];
+        const int span0 = ring_cap + l * S_b;
+        const int blk0  = ring_cap + L_b * S_b + l * B;
+        for (int q = 0; q < B; ++q) {
+            const ggml_fp16_t * row = &got[(size_t) (l * B + q) * kv_span];
+            for (int k = 0; k < kv_span; ++k) {
+                const bool want = (k < ring_cap)
+                    || (k >= span0 && k < span0 + slen)
+                    || (k >= blk0 && k < blk0 + B);
+                const float v = ggml_fp16_to_fp32(row[k]);
+                if (want ? (v != 0.0f) : std::isfinite(v)) ok = false;
+            }
+        }
+    }
+    std::printf("[test_inkling2_ops] 2dsd_draft_sliding_ring_mask(cap=%d, span=%d): %s\n",
+                ring_cap, kv_span, ok ? "PASS" : "FAIL");
+    return ok;
+}
+
+// ─── Paged Subop 43 (TREE_PREFILL_CLONE_CODA) & Multi-Slot Paged Dual-Tier Subop 35 ──
+static bool test_2dsd_paged_clone_and_multislot_paged(ggml_backend_t backend) {
+    // 1. Paged subop 43 (TREE_PREFILL_CLONE_CODA) with shuffled block_table & Q8_0 KV
+    const int D = 128, Hk = 2, P = 3, block_size = 16, n_pool_blks = 4, cap = n_pool_blks * block_size;
+    const int max_blocks = 6, pos0 = 32, n_tok = 24, s_ch = 64;
+    const size_t row_b = ggml_row_size(GGML_TYPE_Q8_0, D);
+    std::mt19937 rng(4343);
+    std::uniform_int_distribution<int> byte_dist(1, 200);
+    std::uniform_real_distribution<float> fdist(-1.0f, 1.0f);
+
+    std::vector<uint8_t> pk_in((size_t) P * Hk * cap * row_b, 0x11);
+    std::vector<uint8_t> pv_in((size_t) P * Hk * cap * row_b, 0x22);
+    for (int h = 0; h < Hk; ++h) {
+        for (int s = 0; s < cap; ++s) {
+            uint8_t * kr = pk_in.data() + (((size_t) (P - 1) * Hk + h) * cap + s) * row_b;
+            uint8_t * vr = pv_in.data() + (((size_t) (P - 1) * Hk + h) * cap + s) * row_b;
+            for (size_t b = 0; b < row_b; ++b) { kr[b] = (uint8_t) byte_dist(rng); vr[b] = (uint8_t) byte_dist(rng); }
+        }
+    }
+    std::vector<float> pc_in((size_t) P * s_ch * 3, 0.0f);
+    for (int c = 0; c < s_ch * 3; ++c) pc_in[(size_t) (P - 1) * s_ch * 3 + c] = fdist(rng);
+    // Shuffled block table: logical blks 2 -> phys 3, 3 -> phys 1; others -1 or untouched phys 0, 2
+    const int32_t bt_arr[max_blocks] = { 0, -1, 3, 1, 2, -1 };
+
+    bool clone_ok = true;
+    {
+        struct ggml_init_params gp = { 32 * ggml_tensor_overhead() + ggml_graph_overhead() + 4096, nullptr, true };
+        ggml_context * ctx = ggml_init(gp);
+        ggml_tensor * t_pk  = ggml_new_tensor_4d(ctx, GGML_TYPE_Q8_0, D, cap, Hk, P);
+        ggml_tensor * t_pv  = ggml_new_tensor_4d(ctx, GGML_TYPE_Q8_0, D, cap, Hk, P);
+        ggml_tensor * t_pc  = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, 3, s_ch, P);
+        ggml_tensor * t_dep = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, 1);
+        ggml_tensor * t_bt  = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, max_blocks);
+        ggml_set_input(t_pk); ggml_set_input(t_pv); ggml_set_input(t_pc);
+        ggml_set_input(t_dep); ggml_set_input(t_bt);
+        ggml_tensor * op = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, 1);
+        op->op = GGML_OP_INKLING2_OP;
+        op->src[0] = t_pk; op->src[1] = t_pv; op->src[2] = t_pc; op->src[3] = t_dep; op->src[4] = t_bt;
+        test_set_op_i32(op, 0, 43);
+        test_set_op_i32(op, 1, pos0);
+        test_set_op_i32(op, 2, n_tok);
+        test_set_op_i32(op, 3, 0);
+        test_set_op_i32(op, 4, block_size);
+        test_set_op_i32(op, 5, 0);
+        test_set_op_i32(op, 6, 0);
+        ggml_set_output(op);
+
+        ggml_cgraph * gf = ggml_new_graph(ctx);
+        ggml_build_forward_expand(gf, op);
+        ggml_gallocr_t ga = ggml_gallocr_new(ggml_backend_get_default_buffer_type(backend));
+        ggml_gallocr_alloc_graph(ga, gf);
+        float dep_v = 0.0f;
+        ggml_backend_tensor_set(t_pk, pk_in.data(), 0, pk_in.size());
+        ggml_backend_tensor_set(t_pv, pv_in.data(), 0, pv_in.size());
+        ggml_backend_tensor_set(t_pc, pc_in.data(), 0, pc_in.size() * sizeof(float));
+        ggml_backend_tensor_set(t_dep, &dep_v, 0, sizeof(dep_v));
+        ggml_backend_tensor_set(t_bt, bt_arr, 0, sizeof(bt_arr));
+        ggml_backend_graph_compute(backend, gf);
+
+        std::vector<uint8_t> pk_out(pk_in.size()), pv_out(pv_in.size());
+        std::vector<float> pc_out(pc_in.size());
+        ggml_backend_tensor_get(t_pk, pk_out.data(), 0, pk_out.size());
+        ggml_backend_tensor_get(t_pv, pv_out.data(), 0, pv_out.size());
+        ggml_backend_tensor_get(t_pc, pc_out.data(), 0, pc_out.size() * sizeof(float));
+        ggml_gallocr_free(ga);
+        ggml_free(ctx);
+
+        std::vector<uint8_t> cloned_slot(cap, 0);
+        for (int t = 0; t < n_tok; ++t) {
+            const int pos = pos0 + t;
+            const int sl  = bt_arr[pos / block_size] * block_size + (pos % block_size);
+            cloned_slot[(size_t) sl] = 1;
+        }
+        for (int p = 0; p < P - 1; ++p) {
+            for (int h = 0; h < Hk; ++h) {
+                for (int s = 0; s < cap; ++s) {
+                    const size_t doff = (((size_t) p * Hk + h) * cap + s) * row_b;
+                    const size_t soff = (((size_t) (P - 1) * Hk + h) * cap + s) * row_b;
+                    if (cloned_slot[(size_t) s]) {
+                        if (std::memcmp(pk_out.data() + doff, pk_in.data() + soff, row_b) != 0) clone_ok = false;
+                        if (std::memcmp(pv_out.data() + doff, pv_in.data() + soff, row_b) != 0) clone_ok = false;
+                    } else {
+                        if (pk_out[doff] != 0x11 || pv_out[doff] != 0x22) clone_ok = false;
+                    }
+                }
+            }
+            for (int c = 0; c < s_ch * 3; ++c) {
+                if (std::fabs(pc_out[(size_t) p * s_ch * 3 + c] - pc_in[(size_t) (P - 1) * s_ch * 3 + c]) > 1e-6f) {
+                    clone_ok = false;
+                }
+            }
+        }
+    }
+
+    // 2. Multi-slot (n_seq=2, P=3 -> p_storage=6) paged dual-tier subop 35 parity vs single-slot CPU oracle
+    const int n_seq = 2, P_tot = P * n_seq, Hq = Hk * 3, S_max = 8, rel_ext = 32, path_w = 8, m_stride = 11 + path_w;
+    const int T = 4; // 2 rows for slot 0 (planes 0, 2) + 2 rows for slot 1 (planes 3, 5)
+    const int pref_lens[2] = { 40, 56 }; // slot 0 has 3 blks (0..2), slot 1 has 4 blks (0..3)
+    const int32_t bt_loc[2][max_blocks] = {
+        { 0, -1, 2, -1, -1, -1 }, // slot 0: blk 0 & 2 in Tier 0, blk 1 in Tier 1.5
+        { 1,  3, -1, 0, -1, -1 }, // slot 1: blk 0, 1, 3 in Tier 0, blk 2 in Tier 1.5
+    };
+    const int32_t bt_rem[2][max_blocks] = {
+        { -1, 1, -1, -1, -1, -1 }, // slot 0: blk 1 in Tier 1.5 phys 1
+        { -1, -1, 0, -1, -1, -1 }, // slot 1: blk 2 in Tier 1.5 phys 0
+    };
+    std::vector<float> q_in((size_t) D * Hq * T), rt_in((size_t) (rel_ext + 1) * Hq * T), gate_in((size_t) D * Hq * T);
+    for (float & v : q_in) v = fdist(rng);
+    for (float & v : rt_in) v = fdist(rng) * 0.25f;
+    for (float & v : gate_in) v = fdist(rng);
+
+    std::vector<float> l_kf((size_t) P_tot * Hk * cap * D), l_vf(l_kf.size());
+    std::vector<float> r_kf((size_t) P_tot * Hk * cap * D), r_vf(r_kf.size());
+    std::vector<float> t_kf((size_t) P_tot * Hk * S_max * D), t_vf(t_kf.size());
+    for (float & v : l_kf) v = fdist(rng);
+    for (float & v : l_vf) v = fdist(rng);
+    for (float & v : r_kf) v = fdist(rng);
+    for (float & v : r_vf) v = fdist(rng);
+    for (float & v : t_kf) v = fdist(rng);
+    for (float & v : t_vf) v = fdist(rng);
+
+    auto to_f16 = [](const std::vector<float> & src) {
+        std::vector<ggml_fp16_t> dst(src.size());
+        ggml_fp32_to_fp16_row(src.data(), dst.data(), (int64_t) src.size());
+        return dst;
+    };
+    auto lk16 = to_f16(l_kf), lv16 = to_f16(l_vf), rk16 = to_f16(r_kf), rv16 = to_f16(r_vf), tk16 = to_f16(t_kf), tv16 = to_f16(t_vf);
+
+    const int row_planes[T] = { 0, 2, 3, 5 }; // seq0: p0, p2; seq1: p0, p2
+    const int row_qpos[T]   = { 40, 41, 56, 57 };
+    const int row_tslot[T]  = { 1, 2, 3, 4 };
+    std::vector<int32_t> meta((size_t) T * m_stride, -1);
+    for (int r = 0; r < T; ++r) {
+        int32_t * mt = meta.data() + (size_t) r * m_stride;
+        const int s = row_planes[r] / P;
+        mt[0] = row_tslot[r];
+        mt[1] = row_qpos[r];
+        mt[2] = row_planes[r];
+        mt[3] = 0; mt[4] = 0;
+        const int n_tree = row_qpos[r] - pref_lens[s] + 1;
+        for (int e = 0; e < n_tree; ++e) mt[11 + e] = (e + 1 == n_tree) ? row_tslot[r] : row_tslot[r - 1];
+    }
+
+    const int pl_cols = 2 + max_blocks;
+    std::vector<int32_t> pl_loc((size_t) pl_cols * n_seq, -1), pl_rem((size_t) pl_cols * n_seq, -1);
+    for (int s = 0; s < n_seq; ++s) {
+        pl_loc[(size_t) s * pl_cols + 0] = pref_lens[s]; pl_loc[(size_t) s * pl_cols + 1] = 0;
+        pl_rem[(size_t) s * pl_cols + 0] = pref_lens[s]; pl_rem[(size_t) s * pl_cols + 1] = 0;
+        for (int b = 0; b < max_blocks; ++b) {
+            pl_loc[(size_t) s * pl_cols + 2 + b] = bt_loc[s][b];
+            pl_rem[(size_t) s * pl_cols + 2 + b] = bt_rem[s][b];
+        }
+    }
+
+    std::vector<float> got((size_t) D * Hq * T, 0.0f);
+    {
+        struct ggml_init_params gp = { 64 * ggml_tensor_overhead() + ggml_graph_overhead() + 8192, nullptr, true };
+        ggml_context * ctx = ggml_init(gp);
+        ggml_tensor * t_Q    = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, D, Hq, T);
+        ggml_tensor * t_lk   = ggml_new_tensor_4d(ctx, GGML_TYPE_F16, D, cap, Hk, P_tot);
+        ggml_tensor * t_lv   = ggml_new_tensor_4d(ctx, GGML_TYPE_F16, D, cap, Hk, P_tot);
+        ggml_tensor * t_rk   = ggml_new_tensor_4d(ctx, GGML_TYPE_F16, D, cap, Hk, P_tot);
+        ggml_tensor * t_rv   = ggml_new_tensor_4d(ctx, GGML_TYPE_F16, D, cap, Hk, P_tot);
+        ggml_tensor * t_tk   = ggml_new_tensor_4d(ctx, GGML_TYPE_F16, D, S_max, Hk, P_tot);
+        ggml_tensor * t_tv   = ggml_new_tensor_4d(ctx, GGML_TYPE_F16, D, S_max, Hk, P_tot);
+        ggml_tensor * t_rt   = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, rel_ext + 1, Hq, T);
+        ggml_tensor * t_meta = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, m_stride, T);
+        ggml_tensor * t_pll  = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, pl_cols, n_seq);
+        ggml_tensor * t_plr  = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, pl_cols, n_seq);
+        ggml_tensor * t_gate = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, D * Hq, T);
+        ggml_set_input(t_Q); ggml_set_input(t_lk); ggml_set_input(t_lv); ggml_set_input(t_rk); ggml_set_input(t_rv);
+        ggml_set_input(t_tk); ggml_set_input(t_tv); ggml_set_input(t_rt); ggml_set_input(t_meta);
+        ggml_set_input(t_pll); ggml_set_input(t_plr); ggml_set_input(t_gate);
+
+        ggml_tensor * part_r = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, (D + 2) * Hq, T);
+        part_r->op = GGML_OP_INKLING2_OP;
+        part_r->src[0] = t_Q; part_r->src[1] = t_rk; part_r->src[2] = t_rv;
+        part_r->src[5] = t_rt; part_r->src[6] = t_meta; part_r->src[7] = t_plr;
+        test_set_op_i32(part_r, 0, 35); test_set_op_i32(part_r, 1, 0); test_set_op_i32(part_r, 2, rel_ext);
+        test_set_op_i32(part_r, 3, m_stride); test_set_op_i32(part_r, 4, path_w); test_set_op_i32(part_r, 5, block_size);
+        test_set_op_i32(part_r, 6, 1); test_set_op_i32(part_r, 7, 0); test_set_op_i32(part_r, 8, 0);
+        test_set_op_i32(part_r, 9, 0); test_set_op_i32(part_r, 10, P);
+
+        ggml_tensor * part_l = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, (D + 2) * Hq, T);
+        part_l->op = GGML_OP_INKLING2_OP;
+        part_l->src[0] = t_Q; part_l->src[1] = t_lk; part_l->src[2] = t_lv;
+        part_l->src[3] = t_tk; part_l->src[4] = t_tv;
+        part_l->src[5] = t_rt; part_l->src[6] = t_meta; part_l->src[7] = t_pll;
+        test_set_op_i32(part_l, 0, 35); test_set_op_i32(part_l, 1, 0); test_set_op_i32(part_l, 2, rel_ext);
+        test_set_op_i32(part_l, 3, m_stride); test_set_op_i32(part_l, 4, path_w); test_set_op_i32(part_l, 5, block_size);
+        test_set_op_i32(part_l, 6, 1); test_set_op_i32(part_l, 7, 1); test_set_op_i32(part_l, 8, 0);
+        test_set_op_i32(part_l, 9, 0); test_set_op_i32(part_l, 10, P);
+
+        ggml_tensor * comb = ggml_inkling2_attn_split_combine(ctx, part_r, part_l, t_gate, D, Hq);
+        ggml_set_output(comb);
+
+        ggml_cgraph * gf = ggml_new_graph(ctx);
+        ggml_build_forward_expand(gf, comb);
+        ggml_gallocr_t ga = ggml_gallocr_new(ggml_backend_get_default_buffer_type(backend));
+        ggml_gallocr_alloc_graph(ga, gf);
+        ggml_backend_tensor_set(t_Q, q_in.data(), 0, q_in.size() * sizeof(float));
+        ggml_backend_tensor_set(t_lk, lk16.data(), 0, lk16.size() * sizeof(ggml_fp16_t));
+        ggml_backend_tensor_set(t_lv, lv16.data(), 0, lv16.size() * sizeof(ggml_fp16_t));
+        ggml_backend_tensor_set(t_rk, rk16.data(), 0, rk16.size() * sizeof(ggml_fp16_t));
+        ggml_backend_tensor_set(t_rv, rv16.data(), 0, rv16.size() * sizeof(ggml_fp16_t));
+        ggml_backend_tensor_set(t_tk, tk16.data(), 0, tk16.size() * sizeof(ggml_fp16_t));
+        ggml_backend_tensor_set(t_tv, tv16.data(), 0, tv16.size() * sizeof(ggml_fp16_t));
+        ggml_backend_tensor_set(t_rt, rt_in.data(), 0, rt_in.size() * sizeof(float));
+        ggml_backend_tensor_set(t_meta, meta.data(), 0, meta.size() * sizeof(int32_t));
+        ggml_backend_tensor_set(t_pll, pl_loc.data(), 0, pl_loc.size() * sizeof(int32_t));
+        ggml_backend_tensor_set(t_plr, pl_rem.data(), 0, pl_rem.size() * sizeof(int32_t));
+        ggml_backend_tensor_set(t_gate, gate_in.data(), 0, gate_in.size() * sizeof(float));
+        ggml_backend_graph_compute(backend, gf);
+        ggml_backend_tensor_get(comb, got.data(), 0, got.size() * sizeof(float));
+        ggml_gallocr_free(ga);
+        ggml_free(ctx);
+    }
+
+    // Exact FP32 CPU reference
+    const float inv_s = 1.0f / std::sqrt((float) D);
+    std::vector<float> ref(got.size(), 0.0f);
+    for (int r = 0; r < T; ++r) {
+        const int pl = row_planes[r], s = pl / P, qp = row_qpos[r], plen = pref_lens[s];
+        const int32_t * mt = meta.data() + (size_t) r * m_stride;
+        for (int h = 0; h < Hq; ++h) {
+            const int kh = h / 3;
+            const float * qv = q_in.data() + ((size_t) r * Hq + h) * D;
+            const float * rt = rt_in.data() + ((size_t) r * Hq + h) * (rel_ext + 1);
+            const float * gp = gate_in.data() + ((size_t) r * Hq + h) * D;
+            std::vector<float> sc = { 0.0f };
+            std::vector<const float *> vp = { nullptr };
+            for (int kp = 0; kp <= qp; ++kp) {
+                const float * kptr = nullptr, * vptr = nullptr;
+                if (kp < plen) {
+                    const int lb = kp / block_size, bo = kp % block_size;
+                    if (bt_loc[s][lb] >= 0) {
+                        const int sl = bt_loc[s][lb] * block_size + bo;
+                        kptr = l_kf.data() + (((size_t) pl * Hk + kh) * cap + sl) * D;
+                        vptr = l_vf.data() + (((size_t) pl * Hk + kh) * cap + sl) * D;
+                    } else if (bt_rem[s][lb] >= 0) {
+                        const int sl = bt_rem[s][lb] * block_size + bo;
+                        kptr = r_kf.data() + (((size_t) pl * Hk + kh) * cap + sl) * D;
+                        vptr = r_vf.data() + (((size_t) pl * Hk + kh) * cap + sl) * D;
+                    }
+                } else {
+                    const int ts = mt[11 + (kp - plen)];
+                    kptr = t_kf.data() + (((size_t) pl * Hk + kh) * S_max + ts) * D;
+                    vptr = t_vf.data() + (((size_t) pl * Hk + kh) * S_max + ts) * D;
+                }
+                if (!kptr) continue;
+                float dot = 0.0f;
+                for (int d = 0; d < D; ++d) dot += qv[d] * inv_s * kptr[d];
+                sc.push_back(dot + rt[std::min(qp - kp, rel_ext)]);
+                vp.push_back(vptr);
+            }
+            float mx = sc[0]; for (float v : sc) mx = std::max(mx, v);
+            float dn = 0.0f;  for (float & v : sc) { v = std::exp(v - mx); dn += v; }
+            float * op = ref.data() + ((size_t) r * Hq + h) * D;
+            for (int d = 0; d < D; ++d) {
+                float acc = 0.0f;
+                for (size_t i = 0; i < sc.size(); ++i) if (vp[i]) acc += (sc[i] / dn) * vp[i][d];
+                op[d] = acc * (1.0f / (1.0f + std::exp(-gp[d])));
+            }
+        }
+    }
+    const float ms_err = max_abs_diff(got, ref);
+
+    // Part C: SWA layer (block_size=0, swa_window=32) alongside 2D paged buffer & dedicated SWA prefix_len_buf
+    // verifies multi-plane multi-slot SWA reads the exact per-slot prefix_len (regression test for plane>0 reading 0!).
+    const int swa_win = 32;
+    std::vector<float> got_swa_2d((size_t) D * Hq * T, 0.0f), got_swa_1d((size_t) D * Hq * T, 0.0f);
+    {
+        struct ggml_init_params gp = { 64 * ggml_tensor_overhead() + ggml_graph_overhead() + 8192, nullptr, true };
+        ggml_context * ctx = ggml_init(gp);
+        ggml_tensor * t_Q    = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, D, Hq, T);
+        ggml_tensor * t_lk   = ggml_new_tensor_4d(ctx, GGML_TYPE_F16, D, cap, Hk, P_tot);
+        ggml_tensor * t_lv   = ggml_new_tensor_4d(ctx, GGML_TYPE_F16, D, cap, Hk, P_tot);
+        ggml_tensor * t_tk   = ggml_new_tensor_4d(ctx, GGML_TYPE_F16, D, S_max, Hk, P_tot);
+        ggml_tensor * t_tv   = ggml_new_tensor_4d(ctx, GGML_TYPE_F16, D, S_max, Hk, P_tot);
+        ggml_tensor * t_rt   = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, rel_ext + 1, Hq, T);
+        ggml_tensor * t_meta = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, m_stride, T);
+        ggml_tensor * t_pll  = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, pl_cols, n_seq);
+        ggml_tensor * t_pswa = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, P_tot);
+        ggml_tensor * t_gate = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, D * Hq, T);
+        ggml_set_input(t_Q); ggml_set_input(t_lk); ggml_set_input(t_lv);
+        ggml_set_input(t_tk); ggml_set_input(t_tv); ggml_set_input(t_rt);
+        ggml_set_input(t_meta); ggml_set_input(t_pll); ggml_set_input(t_pswa); ggml_set_input(t_gate);
+
+        auto build_swa = [&](ggml_tensor * pl_t) {
+            ggml_tensor * o = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, D * Hq, T);
+            o->op = GGML_OP_INKLING2_OP;
+            o->src[0] = t_Q; o->src[1] = t_lk; o->src[2] = t_lv;
+            o->src[3] = t_tk; o->src[4] = t_tv;
+            o->src[5] = t_rt; o->src[6] = t_meta; o->src[7] = pl_t; o->src[8] = t_gate;
+            test_set_op_i32(o, 0, 35); test_set_op_i32(o, 1, swa_win); test_set_op_i32(o, 2, rel_ext);
+            test_set_op_i32(o, 3, m_stride); test_set_op_i32(o, 4, path_w); test_set_op_i32(o, 5, 0);
+            test_set_op_i32(o, 6, 0); test_set_op_i32(o, 7, 0); test_set_op_i32(o, 8, 0);
+            test_set_op_i32(o, 9, 0); test_set_op_i32(o, 10, P);
+            ggml_set_output(o);
+            return o;
+        };
+        ggml_tensor * o_2d = build_swa(t_pll);
+        ggml_tensor * o_1d = build_swa(t_pswa);
+
+        ggml_cgraph * gf = ggml_new_graph(ctx);
+        ggml_build_forward_expand(gf, o_2d);
+        ggml_build_forward_expand(gf, o_1d);
+        ggml_gallocr_t ga = ggml_gallocr_new(ggml_backend_get_default_buffer_type(backend));
+        ggml_gallocr_alloc_graph(ga, gf);
+        std::vector<int32_t> pl_swa(P_tot);
+        for (int s = 0; s < n_seq; ++s) for (int p = 0; p < P; ++p) pl_swa[s * P + p] = pref_lens[s];
+        ggml_backend_tensor_set(t_Q, q_in.data(), 0, q_in.size() * sizeof(float));
+        ggml_backend_tensor_set(t_lk, lk16.data(), 0, lk16.size() * sizeof(ggml_fp16_t));
+        ggml_backend_tensor_set(t_lv, lv16.data(), 0, lv16.size() * sizeof(ggml_fp16_t));
+        ggml_backend_tensor_set(t_tk, tk16.data(), 0, tk16.size() * sizeof(ggml_fp16_t));
+        ggml_backend_tensor_set(t_tv, tv16.data(), 0, tv16.size() * sizeof(ggml_fp16_t));
+        ggml_backend_tensor_set(t_rt, rt_in.data(), 0, rt_in.size() * sizeof(float));
+        ggml_backend_tensor_set(t_meta, meta.data(), 0, meta.size() * sizeof(int32_t));
+        ggml_backend_tensor_set(t_pll, pl_loc.data(), 0, pl_loc.size() * sizeof(int32_t));
+        ggml_backend_tensor_set(t_pswa, pl_swa.data(), 0, pl_swa.size() * sizeof(int32_t));
+        ggml_backend_tensor_set(t_gate, gate_in.data(), 0, gate_in.size() * sizeof(float));
+        ggml_backend_graph_compute(backend, gf);
+        ggml_backend_tensor_get(o_2d, got_swa_2d.data(), 0, got_swa_2d.size() * sizeof(float));
+        ggml_backend_tensor_get(o_1d, got_swa_1d.data(), 0, got_swa_1d.size() * sizeof(float));
+        ggml_gallocr_free(ga);
+        ggml_free(ctx);
+    }
+    const float swa_2d_diff = max_abs_diff(got_swa_2d, got_swa_1d);
+    std::printf("[test_inkling2_ops] 2dsd_paged_clone_and_ms_dual: clone_ok=%d ms_dual_err=%.3e swa_2d_diff=%.3e\n",
+                clone_ok ? 1 : 0, ms_err, swa_2d_diff);
+    return clone_ok && ms_err < 2e-3f && swa_2d_diff < 1e-6f;
+}
+
+// ─── Test: 3DSD GPU Ops (Coda d1/d2 Expert Piggybacking + Subop 40 Top-2 Markov) ─
+static bool test_3dsd_gpu_ops(ggml_backend_t backend) {
+    auto run_router = [&](int T, const std::vector<float> & logits, const std::vector<float> & bias,
+                          const int32_t * flags, int target_pct, int piggy) -> std::vector<int32_t> {
+        const int E = 128, K = 8;
+        const int slices = (target_pct > 0) ? 3 : 2;
+        struct ggml_init_params gp = { 16 * ggml_tensor_overhead() + ggml_graph_overhead() + (1 << 20), nullptr, true };
+        ggml_context * ctx = ggml_init(gp);
+        ggml_tensor * t_lg = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, E, T);
+        ggml_tensor * t_bi = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, E);
+        ggml_tensor * t_fl = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, T);
+        ggml_set_input(t_lg); ggml_set_input(t_bi); ggml_set_input(t_fl);
+
+        ggml_tensor * dst = ggml_new_tensor_3d(ctx, GGML_TYPE_I32, K, T, slices);
+        dst->op = GGML_OP_INKLING2_OP;
+        dst->src[0] = t_lg; dst->src[1] = nullptr; dst->src[2] = t_bi; dst->src[3] = t_fl;
+        test_set_op_i32(dst, 0, 24);
+        test_set_op_i32(dst, 1, K);
+        test_set_op_f32(dst, 2, 1.0f);
+        test_set_op_f32(dst, 3, 1e-20f);
+        test_set_op_i32(dst, 4, target_pct);
+        test_set_op_i32(dst, 5, piggy);
+        ggml_set_output(dst);
+
+        ggml_cgraph * gf = ggml_new_graph(ctx);
+        ggml_build_forward_expand(gf, dst);
+        ggml_gallocr_t ga = ggml_gallocr_new(ggml_backend_get_default_buffer_type(backend));
+        ggml_gallocr_alloc_graph(ga, gf);
+        ggml_backend_tensor_set(t_lg, logits.data(), 0, logits.size() * sizeof(float));
+        ggml_backend_tensor_set(t_bi, bias.data(),   0, bias.size()   * sizeof(float));
+        ggml_backend_tensor_set(t_fl, flags,         0, (size_t) T    * sizeof(int32_t));
+        ggml_backend_graph_compute(backend, gf);
+
+        std::vector<int32_t> out((size_t) K * T * slices);
+        ggml_backend_tensor_get(dst, out.data(), 0, out.size() * sizeof(int32_t));
+        ggml_gallocr_free(ga);
+        ggml_free(ctx);
+        return out;
+    };
+
+    // 1. Coda d1/d2 Expert Piggybacking (case 24 with op_params[5]=1, flags bit 2 = EARLY_CODA)
+    bool ok_piggy = true;
+    {
+        const int E = 128, K = 8, T = 12;
+        std::mt19937 rng(3030);
+        std::uniform_real_distribution<float> dist(-2.0f, 2.0f);
+        std::vector<float> logits((size_t) E * T), bias(E);
+        for (float & v : logits) v = dist(rng);
+        for (float & v : bias)   v = dist(rng) * 0.02f;
+        // Rows 0..7: depth==3 (flags=0, >=32 unique experts); Rows 8..9: early Coda (flags=4); Rows 10..11: padding (flags=2)
+        int32_t flags[T] = { 0, 0, 0, 0, 0, 0, 0, 0, 4, 4, 2, 2 };
+
+        // Single-GPU (target_pct=0): depth-3 rows 0..7 MUST match exact baseline bit-for-bit,
+        // and early-Coda rows 8..11 MUST select strictly from depth-3's union of experts!
+        auto ref_s = run_router(T, logits, bias, flags, 0, 0);
+        auto pig_s = run_router(T, logits, bias, flags, 0, 1);
+        std::unordered_set<int32_t> d3_exps;
+        for (int r = 0; r < 8; ++r) {
+            for (int k = 0; k < K; ++k) {
+                const int idx = r * K + k;
+                if (pig_s[(size_t) idx] != ref_s[(size_t) idx]) ok_piggy = false;
+                if (pig_s[(size_t) (K * T + idx)] != ref_s[(size_t) (K * T + idx)]) ok_piggy = false;
+                d3_exps.insert(pig_s[(size_t) idx]);
+            }
+        }
+        if (d3_exps.size() < 32) ok_piggy = false;
+        for (int r = 8; r < T; ++r) {
+            for (int k = 0; k < K; ++k) {
+                const int32_t e = pig_s[(size_t) (r * K + k)];
+                if (e < 0 || !d3_exps.count(e)) ok_piggy = false;
+            }
+        }
+        // Dual-GPU (target_pct=74): union(hot, cold) for depth-3 rows matches ref_s, and early rows stay inside d3_exps!
+        auto pig_d = run_router(T, logits, bias, flags, 74, 1);
+        for (int r = 0; r < T; ++r) {
+            for (int k = 0; k < K; ++k) {
+                const int32_t eh = pig_d[(size_t) (r * K + k)];
+                const int32_t ec = pig_d[(size_t) (K * T + r * K + k)];
+                if ((eh >= 0) == (ec >= 0)) ok_piggy = false;
+                const int32_t e = (eh >= 0) ? eh : ec;
+                if (!d3_exps.count(e)) ok_piggy = false;
+                if (r < 8 && e != ref_s[(size_t) (r * K + k)]) ok_piggy = false;
+            }
+        }
+    }
+
+    // 2. Subop 40 Top-2 Markov (dst->ne[1] == 2): verify BOTH best1 and best2 match CPU exact oracle!
+    bool ok_top2 = true;
+    {
+        const int V = 2048, R = 256, L = 3, K = 1024;
+        std::mt19937 rng(4042);
+        std::uniform_real_distribution<float> dist(-1.5f, 1.5f);
+        std::vector<float> base((size_t) V * L);
+        std::vector<ggml_fp16_t> w1((size_t) R * V), w2((size_t) R * V);
+        for (float & v : base) v = dist(rng);
+        for (auto & v : w1) v = ggml_fp32_to_fp16(dist(rng) * 0.1f);
+        for (auto & v : w2) v = ggml_fp32_to_fp16(dist(rng) * 0.1f);
+        int32_t prev[L] = { 17, 503, 1999 };
+        std::vector<int32_t> cands((size_t) K * L);
+        for (int l = 0; l < L; ++l) {
+            for (int k = 0; k < K; ++k) cands[(size_t) l * K + k] = (k * 2 + l) % V;
+        }
+
+        // CPU exact top-2 reference
+        int32_t ref1[L] = {}, ref2[L] = {};
+        for (int l = 0; l < L; ++l) {
+            float b1v = -1e30f, b2v = -1e30f;
+            int32_t b1i = 0, b2i = 0;
+            for (int k = 0; k < K; ++k) {
+                const int32_t v = cands[(size_t) l * K + k];
+                float dot = 0.0f;
+                for (int r = 0; r < R; ++r) {
+                    dot += ggml_fp16_to_fp32(w1[(size_t) prev[l] * R + r]) * ggml_fp16_to_fp32(w2[(size_t) v * R + r]);
+                }
+                const float sc = base[(size_t) l * V + v] + dot;
+                if (sc > b1v || (sc == b1v && v < b1i)) {
+                    b2v = b1v; b2i = b1i;
+                    b1v = sc;  b1i = v;
+                } else if (v != b1i && (sc > b2v || (sc == b2v && v < b2i))) {
+                    b2v = sc;  b2i = v;
+                }
+            }
+            ref1[l] = b1i;
+            ref2[l] = b2i;
+        }
+
+        struct ggml_init_params gp = { 16 * ggml_tensor_overhead() + ggml_graph_overhead() + (2 << 20), nullptr, true };
+        ggml_context * ctx = ggml_init(gp);
+        ggml_tensor * t_cd = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, K, L);
+        ggml_tensor * t_bs = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, V, L);
+        ggml_tensor * t_pv = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, L);
+        ggml_tensor * t_w1 = ggml_new_tensor_2d(ctx, GGML_TYPE_F16, R, V);
+        ggml_tensor * t_w2 = ggml_new_tensor_2d(ctx, GGML_TYPE_F16, R, V);
+        ggml_set_input(t_cd); ggml_set_input(t_bs); ggml_set_input(t_pv); ggml_set_input(t_w1); ggml_set_input(t_w2);
+
+        ggml_tensor * dst = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, L, 2);
+        dst->op = GGML_OP_INKLING2_OP;
+        dst->src[0] = t_cd; dst->src[1] = t_bs; dst->src[2] = t_pv; dst->src[3] = t_w1; dst->src[4] = t_w2;
+        test_set_op_i32(dst, 0, 40);
+        test_set_op_i32(dst, 1, V);
+        ggml_set_output(dst);
+
+        ggml_cgraph * gf = ggml_new_graph(ctx);
+        ggml_build_forward_expand(gf, dst);
+        ggml_gallocr_t ga = ggml_gallocr_new(ggml_backend_get_default_buffer_type(backend));
+        ggml_gallocr_alloc_graph(ga, gf);
+        ggml_backend_tensor_set(t_cd, cands.data(), 0, cands.size() * sizeof(int32_t));
+        ggml_backend_tensor_set(t_bs, base.data(),  0, base.size()  * sizeof(float));
+        ggml_backend_tensor_set(t_pv, prev,         0, sizeof(prev));
+        ggml_backend_tensor_set(t_w1, w1.data(),    0, w1.size()    * sizeof(ggml_fp16_t));
+        ggml_backend_tensor_set(t_w2, w2.data(),    0, w2.size()    * sizeof(ggml_fp16_t));
+        ggml_backend_graph_compute(backend, gf);
+
+        int32_t got[L * 2] = {};
+        ggml_backend_tensor_get(dst, got, 0, sizeof(got));
+        for (int l = 0; l < L; ++l) {
+            if (got[l] != ref1[l] || got[L + l] != ref2[l]) ok_top2 = false;
+        }
+        ggml_gallocr_free(ga);
+        ggml_free(ctx);
+    }
+
+    // 3. Dual-GPU router split at T=96 (> 64) with biased hot experts appearing 96 times (> 64 clamp)
+    bool ok_split_t96 = true;
+    {
+        const int E = 128, K = 8, T = 96;
+        std::vector<float> logits((size_t) E * T, -4.0f), bias(E, 0.0f);
+        std::vector<int32_t> flags(T, 0);
+        for (int r = 0; r < T; ++r) {
+            // Force experts 0..6 on every row (freq = 96 > 64) and spread the 8th slot across experts 8..47
+            for (int e = 0; e < 7; ++e) logits[(size_t) r * E + e] = 6.0f;
+            logits[(size_t) r * E + 8 + (r % 40)] = 4.0f;
+        }
+        auto spl = run_router(T, logits, bias, flags.data(), 74, 0);
+        std::unordered_set<int32_t> hot_set;
+        for (int r = 0; r < T; ++r) {
+            for (int k = 0; k < K; ++k) {
+                const int32_t eh = spl[(size_t) (r * K + k)];
+                const int32_t ec = spl[(size_t) (K * T + r * K + k)];
+                if ((eh >= 0) == (ec >= 0)) ok_split_t96 = false;
+                const int32_t e = (eh >= 0) ? eh : ec;
+                if (e < 0 || e >= E) ok_split_t96 = false;
+                if (eh >= 0) hot_set.insert(eh);
+            }
+        }
+        // Experts 0..6 all have frequency 96 and must stay strictly hot!
+        for (int e = 0; e < 7; ++e) {
+            if (!hot_set.count(e)) ok_split_t96 = false;
+        }
+    }
+
+    std::printf("[test_inkling2_ops] 3dsd_gpu_ops: coda_piggyback=%d markov_top2=%d split_t96=%d\n",
+                ok_piggy ? 1 : 0, ok_top2 ? 1 : 0, ok_split_t96 ? 1 : 0);
+    return ok_piggy && ok_top2 && ok_split_t96;
+}
+
+// ─── Test: 3DSD Executor CPU (Prompt Lookup, Top-2 Tree Branching, Varloop d2 Early Exit) ─
+static bool test_3dsd_executor_cpu() {
+    using namespace luce::common;
+    // Build a deterministic 96-token target sequence with a repeated 24-token motif in the prompt
+    std::vector<int32_t> prompt;
+    for (int i = 0; i < 32; ++i) prompt.push_back(100 + i);
+    const int n_gen = 64;
+    std::vector<int32_t> seq(n_gen + 1);
+    for (int i = 0; i <= n_gen; ++i) {
+        if (i < 24) seq[i] = 104 + i;                // exact prompt suffix repeat -> triggers lookup!
+        else        seq[i] = 500 + ((i * 7 + 3) % 41); // fresh tokens -> triggers top-2 branch & early exit!
+    }
+
+    struct Mock3DSDRunner : Inkling2TwoDSDRunner {
+        const std::vector<int32_t> * seq = nullptr;
+        int pref = 0;
+        bool alt_wins = false;
+        bool emit_high_pmax = false;
+        int neg_commits = 0;
+        std::vector<float> last_pmax;
+
+        int prefix_length() const override { return pref; }
+        int max_nodes() const override { return 48; }
+        int max_ctx() const override { return 512; }
+        bool advance_nodes(
+                const std::vector<Inkling2TwoDSDNodeDesc> & nodes,
+                uint32_t readout_mask,
+                std::vector<int> & out_readout_rows,
+                std::vector<int32_t> & out_readout_argmax) override {
+            out_readout_rows.clear();
+            out_readout_argmax.clear();
+            last_pmax.clear();
+            for (int i = 0; i < (int) nodes.size(); ++i) {
+                const int nd = nodes[i].depth + 1;
+                if ((readout_mask & (1u << nd)) == 0) continue;
+                out_readout_rows.push_back(i);
+                const int pos = nodes[i].pos;
+                const int32_t true_next = (pos + 1 < (int) seq->size()) ? (*seq)[pos + 1] : 999;
+                // d1 disagrees with d2/d3 on pos%3==1 (must NOT early-exit!); d1==d2==d3 otherwise
+                int32_t pred = true_next;
+                if (nd == 1 && (pos % 3 == 1)) pred = true_next + 77;
+                out_readout_argmax.push_back(pred);
+                const float pmax = (emit_high_pmax && nd == 2 && (pos % 2 == 0)) ? 0.99f : 0.40f;
+                last_pmax.push_back(pmax);
+            }
+            return true;
+        }
+        bool commit_nodes(const int * commit_slots, int n_commit) override {
+            for (int i = 0; i < n_commit; ++i) {
+                if (commit_slots[i] < 0) ++neg_commits;
+            }
+            pref += n_commit;
+            return true;
+        }
+        bool draft_batch(
+                const std::vector<Inkling2TwoDSDDraftReq> & reqs,
+                std::vector<Inkling2TwoDSDDraftOut> & out) override {
+            out.resize(reqs.size());
+            for (size_t i = 0; i < reqs.size(); ++i) {
+                const int n = 7;
+                out[i].tokens.resize(n);
+                out[i].alt_tokens.resize(n);
+                out[i].confidence.resize(n, 0.90f);
+                const int base = reqs[i].anchor_pos;
+                for (int s = 0; s < n; ++s) {
+                    const int idx = base + s + 1;
+                    const int32_t tru = (idx < (int) seq->size()) ? (*seq)[idx] : 999;
+                    if (alt_wins && s == 1) {
+                        // Make top-1 miss at uncertain slot 1 while top-2 hits!
+                        out[i].tokens[s]     = tru + 1234;
+                        out[i].alt_tokens[s] = tru;
+                        out[i].confidence[s] = 0.50f;
+                    } else {
+                        out[i].tokens[s]     = tru;
+                        out[i].alt_tokens[s] = tru + 1;
+                        out[i].confidence[s] = 0.90f;
+                    }
+                }
+            }
+            return true;
+        }
+    };
+
+    const std::vector<int32_t> expected(seq.begin(), seq.begin() + n_gen);
+
+    // 1. Prompt-lookup trie injection
+    bool ok_lookup = false;
+    {
+        Mock3DSDRunner r; r.seq = &seq;
+        Inkling2TwoDSDConfig cfg;
+        cfg.stage = Inkling2TwoDSDStage::Stage2b; cfg.R = 3; cfg.d1 = 1; cfg.d2 = 2; cfg.k = 8;
+        cfg.prompt_lookup = true; cfg.tree_branch = false; cfg.early_exit_p = 0.0f;
+        std::vector<int32_t> got;
+        Inkling2TwoDSDStats st; std::string err;
+        const bool ok = inkling2_2dsd_run(
+            r, cfg, seq[0], n_gen,
+            [&](int32_t & tok) { got.push_back(tok); return (int) got.size() < n_gen; },
+            nullptr, st, err, &prompt, nullptr);
+        ok_lookup = ok && (got == expected) && (st.lookup_hits > 0) && (st.lookup_slots >= 8);
+    }
+
+    // 2. Confidence-guided top-2 tree branching saves target calls when alt_tokens hits
+    bool ok_branch = false;
+    long long calls_nobr = 0, calls_br = 0;
+    {
+        for (int br = 0; br <= 1; ++br) {
+            Mock3DSDRunner r; r.seq = &seq; r.alt_wins = true;
+            Inkling2TwoDSDConfig cfg;
+            cfg.stage = Inkling2TwoDSDStage::Stage2b; cfg.R = 3; cfg.d1 = 1; cfg.d2 = 2; cfg.k = 8;
+            cfg.prompt_lookup = false; cfg.tree_branch = (br != 0); cfg.early_exit_p = 0.0f;
+            std::vector<int32_t> got;
+            Inkling2TwoDSDStats st; std::string err;
+            const bool ok = inkling2_2dsd_run(
+                r, cfg, seq[0], n_gen,
+                [&](int32_t & tok) { got.push_back(tok); return (int) got.size() < n_gen; },
+                nullptr, st, err, nullptr, nullptr);
+            if (!ok || got != expected) { calls_br = 999999; break; }
+            if (br == 0) calls_nobr = st.target_calls;
+            else         { calls_br = st.target_calls; ok_branch = (st.draft_branches > 0) && (calls_br < calls_nobr); }
+        }
+    }
+
+    // 3. Opt-in varloop d2 early exit: exact match + negative commit slots strictly match early_exits!
+    bool ok_exit = false;
+    {
+        Mock3DSDRunner r; r.seq = &seq; r.emit_high_pmax = true;
+        Inkling2TwoDSDConfig cfg;
+        cfg.stage = Inkling2TwoDSDStage::Stage2b; cfg.R = 3; cfg.d1 = 1; cfg.d2 = 2; cfg.k = 8;
+        cfg.prompt_lookup = false; cfg.tree_branch = false; cfg.early_exit_p = 0.95f;
+        std::vector<int32_t> got;
+        Inkling2TwoDSDStats st; std::string err;
+        const bool ok = inkling2_2dsd_run(
+            r, cfg, seq[0], n_gen,
+            [&](int32_t & tok) { got.push_back(tok); return (int) got.size() < n_gen; },
+            nullptr, st, err, nullptr, &r.last_pmax);
+        // Every promoted early-exit node MUST have been committed with a negative slot!
+        ok_exit = ok && (got == expected) && (st.early_exits > 0) && (r.neg_commits == (int) st.early_exits);
+    }
+
+    // 4. k == 1 (including 8+ slot concurrency preset) must suppress prompt lookup
+    bool ok_k1_lookup = true;
+    {
+        for (int mode = 0; mode < 2; ++mode) {
+            Mock3DSDRunner r; r.seq = &seq;
+            Inkling2TwoDSDConfig cfg = (mode == 0)
+                ? []() {
+                      Inkling2TwoDSDConfig c;
+                      c.stage = Inkling2TwoDSDStage::Stage1; c.R = 3; c.d1 = 1; c.d2 = 2; c.k = 1;
+                      c.prompt_lookup = true; c.tree_branch = false; c.early_exit_p = 0.0f;
+                      return c;
+                  }()
+                : inkling2_2dsd_config_for_concurrency(3, 8, 8);
+            std::vector<int32_t> got;
+            Inkling2TwoDSDStats st; std::string err;
+            const bool ok = inkling2_2dsd_run(
+                r, cfg, seq[0], n_gen,
+                [&](int32_t & tok) { got.push_back(tok); return (int) got.size() < n_gen; },
+                nullptr, st, err, &prompt, nullptr);
+            if (!ok || got != expected || st.lookup_hits != 0 || st.draft_slots != 0) {
+                ok_k1_lookup = false;
+            }
+        }
+    }
+
+    // 5. Sweep n_gen = 1..16 with early_exit_p = 0.95: no over-promotion past stop boundary
+    bool ok_exit_sweep = true;
+    for (int n_g = 1; n_g <= 16; ++n_g) {
+        Mock3DSDRunner r; r.seq = &seq; r.emit_high_pmax = true;
+        Inkling2TwoDSDConfig cfg;
+        cfg.stage = Inkling2TwoDSDStage::Stage2b; cfg.R = 3; cfg.d1 = 1; cfg.d2 = 2; cfg.k = 8;
+        cfg.prompt_lookup = false; cfg.tree_branch = false; cfg.early_exit_p = 0.95f;
+        std::vector<int32_t> got;
+        Inkling2TwoDSDStats st; std::string err;
+        const bool ok = inkling2_2dsd_run(
+            r, cfg, seq[0], n_g,
+            [&](int32_t & tok) { got.push_back(tok); return (int) got.size() < n_g; },
+            nullptr, st, err, nullptr, &r.last_pmax);
+        const std::vector<int32_t> exp_g(seq.begin(), seq.begin() + n_g);
+        if (!ok || got != exp_g || r.neg_commits != (int) st.early_exits) {
+            ok_exit_sweep = false;
+        }
+    }
+
+    std::printf("[test_inkling2_ops] 3dsd_exec_cpu: lookup=%d branch=%d (calls %lld->%lld) early_exit=%d k1_nolookup=%d exit_sweep=%d\n",
+                ok_lookup ? 1 : 0, ok_branch ? 1 : 0, calls_nobr, calls_br, ok_exit ? 1 : 0,
+                ok_k1_lookup ? 1 : 0, ok_exit_sweep ? 1 : 0);
+    return ok_lookup && ok_branch && ok_exit && ok_k1_lookup && ok_exit_sweep;
+}
+
 } // namespace
 
 int main(int argc, char ** argv) {
@@ -2415,6 +4068,7 @@ int main(int argc, char ** argv) {
         ok &= test_2dsd_mask_embedding_pt();
         ok &= test_2dsd_executor();
         ok &= test_2dsd_nongreedy_and_multislot_session();
+        ok &= test_3dsd_executor_cpu();
         std::printf("[test_inkling2_ops] (cpu-only) %s\n", ok ? "ALL PASSED" : "FAILED");
         return ok ? 0 : 1;
     }
@@ -2449,6 +4103,21 @@ int main(int argc, char ** argv) {
     }
     ok &= test_attn_rel_split_kv_combine(backend, false);
     ok &= test_attn_rel_split_kv_combine(backend, true);
+    ok &= test_attn_rel_paged(backend, false, 1,  97, 16, false);
+    ok &= test_attn_rel_paged(backend, true,  8,  97, 16, false);
+    ok &= test_attn_rel_paged(backend, true,  8,  97, 64, true);
+    ok &= test_attn_rel_paged(backend, false, 32, 64, 16, true);
+    ok &= test_attn_rel_paged(backend, true,  64, 64, 16, true);
+    ok &= test_attn_rel_paged_dual_split_combine(backend, false, 8,  97, false);
+    ok &= test_attn_rel_paged_dual_split_combine(backend, true,  8,  97, false);
+    ok &= test_attn_rel_paged_dual_split_combine(backend, true,  8,  97, true);
+    ok &= test_attn_rel_paged_dual_split_combine(backend, false, 64, 64, false);
+    ok &= test_attn_rel_paged_dual_split_combine(backend, true,  64, 64, false);
+    ok &= test_attn_rel_paged_dual_split_combine(backend, true,  64, 64, true);
+    ok &= test_paged_kv_writes(backend, false, 5);
+    ok &= test_paged_kv_writes(backend, true,  5);
+    ok &= test_paged_kv_writes(backend, false, 24);
+    ok &= test_paged_kv_writes(backend, true,  24);
     ok &= test_sigmoid_topk(backend);
     ok &= test_dynamic_split_lut(backend);
     ok &= test_dspark_topk(backend);
@@ -2457,12 +4126,20 @@ int main(int argc, char ** argv) {
     ok &= test_sconv_kv_write_and_clip_r(backend);
     ok &= test_2dsd_tree_ops(backend, false);
     ok &= test_2dsd_tree_ops(backend, true);
+    ok &= test_2dsd_tree_paged_and_dual_split(backend, false);
+    ok &= test_2dsd_tree_paged_and_dual_split(backend, true);
+    ok &= test_2dsd_tree_shared_kv(backend, false);
+    ok &= test_2dsd_tree_shared_kv(backend, true);
+    ok &= test_2dsd_draft_sliding_ring_mask(backend);
     ok &= test_2dsd_drafter_and_flags(backend);
     ok &= test_2dsd_mask_embedding_pt();
     ok &= test_2dsd_executor();
     ok &= test_2dsd_p0_fused_ops(backend);
     ok &= test_2dsd_multislot_tree_attn_rel(backend);
+    ok &= test_2dsd_paged_clone_and_multislot_paged(backend);
     ok &= test_2dsd_nongreedy_and_multislot_session();
+    ok &= test_3dsd_executor_cpu();
+    ok &= test_3dsd_gpu_ops(backend);
 
     ggml_backend_free(backend);
     std::printf("[test_inkling2_ops] %s\n", ok ? "ALL PASSED" : "FAILED");
