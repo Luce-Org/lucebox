@@ -7567,6 +7567,17 @@ TEST_CASE(ServerUnitFixture, test_sampler_defaults_no_thinking_applied_when_thin
     TEST_ASSERT(std::fabs(sampler.rep_pen - 1.0f) < 0.001f);
 }
 
+TEST_CASE(ServerUnitFixture, test_non_boolean_enable_thinking_ignored) {
+    const ServerConfig config = qwen4exp_dual_sampling_config();
+    for (const json & bad : {json("yes"), json(nullptr), json(1)}) {
+        const json body = {
+            {"chat_template_kwargs", {{"enable_thinking", bad}}},
+        };
+        const SamplerCfg sampler = resolve_request_sampler(body, config);
+        TEST_ASSERT(std::fabs(sampler.temp - 1.0f) < 0.001f);
+    }
+}
+
 TEST_CASE(ServerUnitFixture, test_null_sampler_fields_use_thinking_mode_defaults) {
     const ServerConfig config = qwen4exp_dual_sampling_config();
     const json body = {
