@@ -682,12 +682,14 @@ BatchEngine::StepResult Qwen4ExpBatchEngine::batched_verify_step(const StepPlan 
     const int n = (int)plan.decode.size();
     const int k = rows - 1;
     const size_t hd = (size_t)weights_.n_embd * weights_.n_hc;
-    std::vector<Qwen4ExpCache *> caches((size_t)n);
-    std::vector<int32_t> tokens((size_t)n * rows), positions((size_t)n);
-    std::vector<std::vector<int32_t>> drafts;
-    std::vector<const int32_t *> draft_tok((size_t)n);
-    std::vector<const float *> draft_h((size_t)n);
-    std::vector<int> draft_n((size_t)n), draft_pos((size_t)n);
+    std::array<Qwen4ExpCache *, kQwen4ExpMaxBatchedSlots> caches{};
+    std::array<int32_t, kQwen4ExpMaxBatchedSlots> positions{};
+    std::array<const int32_t *, kQwen4ExpMaxBatchedSlots> draft_tok{};
+    std::array<const float *, kQwen4ExpMaxBatchedSlots> draft_h{};
+    std::array<int, kQwen4ExpMaxBatchedSlots> draft_n{}, draft_pos{};
+    std::vector<int32_t> & tokens = verify_tokens_scratch_;
+    tokens.resize((size_t)n * rows);
+    std::vector<std::vector<int32_t>> & drafts = verify_drafts_scratch_;
     for (int s = 0; s < n; ++s) {
         const StepInput & input = plan.decode[(size_t)s];
         Qwen4ExpCache & cache = *caches_[(size_t)input.slot];
@@ -722,7 +724,7 @@ BatchEngine::StepResult Qwen4ExpBatchEngine::batched_verify_step(const StepPlan 
     // argmax sampler, else the step's largest candidate count first and the whole row on demand. One count serves
     // every slot (the graph takes one top-k): sample_logits_top draws exactly from any count at least its sampler's
     // sample_logits_top_n, and reads the whole row when the candidates do not settle the draw.
-    std::vector<Qwen4ExpRows> how((size_t)n);
+    std::array<Qwen4ExpRows, kQwen4ExpMaxBatchedSlots> how{};
     Qwen4ExpRowOutputs out;
     for (int s = 0; s < n; ++s) {
         const SamplerCfg & sampler = slots_.slot(plan.decode[(size_t)s].slot).sampler;
@@ -730,14 +732,15 @@ BatchEngine::StepResult Qwen4ExpBatchEngine::batched_verify_step(const StepPlan 
         if (how[(size_t)s] == Qwen4ExpRows::lazy)
             out.top_n = std::max(out.top_n, sample_logits_top_n(sampler, weights_.n_vocab));
     }
-    std::vector<float> hidden;
+    std::vector<float> & hidden = verify_hidden_scratch_;
+    hidden.clear();
     if (!qwen4exp_verify_batched(backend_, weights_, caches.data(), tokens.data(), positions.data(), n, rows,
                                  verify_workspace_, out, hidden).ok ||
         out.greedy.size() != (size_t)n * rows || hidden.size() != hd * n * rows) {
         result.error = "qwen4exp batched verify failed";
         return result;
     }
-    std::vector<float> row_logits;
+    std::vector<float> & row_logits = verify_row_logits_scratch_;
     int row_read = -1;   // the row row_logits holds
     const auto t_verify = std::chrono::steady_clock::now();
     long long emitted_total = 0;
@@ -955,8 +958,11 @@ int Qwen4ExpBatchEngine::prefill_segment(int slot, int max_tokens) const {
 StepPlanLimits Qwen4ExpBatchEngine::step_plan_limits(int decode_rows) const {
     const int prefill_slots = slot_count() - std::clamp(decode_rows, 0, slot_count());
     if (decode_rows > 0) {
-        const int sequences = std::min(prefill_slots, 1);
-        return {sequences, prefill_granule_, sequences * prefill_granule_, prefill_granule_,
+        // Keep one granule total per mixed step to bound decode pause, while
+        // admitting up to prefill_slots sequences in 512-token quanta so
+        // concurrent arrivals / short tails pack into a single MoE sweep.
+        const int quantum = std::min(prefill_granule_, 512);
+        return {prefill_slots, prefill_granule_, prefill_granule_, quantum,
                 /*prefill_time_share=*/0.5, /*time_share_prompt_tokens=*/8192};
     }
     return {prefill_slots, prefill_granule_, prefill_slots * prefill_granule_, prefill_granule_};
@@ -1022,18 +1028,15 @@ BatchEngine::StepResult Qwen4ExpBatchEngine::step(const StepPlan & plan) {
     const bool rate_plain = verify_w > 0;
     const auto plain_t0 = std::chrono::steady_clock::now();
 
-    struct PendingPrefill {
-        int slot;
-        int count;
-        bool complete;
-        bool failed = false;
-        std::string error;
-        size_t segment;
-    };
-    std::vector<PendingPrefill> pending_prefills;
-    std::vector<Qwen4ExpForwardSegment> forward_segments;
-    std::vector<size_t> decode_rows;
-    std::vector<int> decode_positions;
+    std::vector<PendingPrefill> & pending_prefills = pending_prefills_scratch_;
+    std::vector<Qwen4ExpForwardSegment> & forward_segments = forward_segments_scratch_;
+    std::vector<size_t> & decode_rows = decode_rows_scratch_;
+    std::vector<int> & decode_positions = decode_positions_scratch_;
+    pending_prefills.clear();
+    forward_segments.clear();
+    decode_rows.clear();
+    decode_positions.clear();
+    pending_prefills.reserve(plan.prefills.size());
     forward_segments.reserve(plan.decode.size() + plan.prefills.size());
     decode_rows.reserve(plan.decode.size());
     decode_positions.reserve(plan.decode.size());
@@ -1085,31 +1088,42 @@ BatchEngine::StepResult Qwen4ExpBatchEngine::step(const StepPlan & plan) {
         pending_prefills.push_back({slice.slot, count, complete, false, {}, segment_index});
     }
 
-    std::vector<std::vector<float>> logits;
-    std::vector<int32_t> greedy;   // the batched decode's picks, when its greedy rows stayed on the device
+    std::vector<std::vector<float>> & logits = logits_scratch_;
+    std::vector<int32_t> & greedy = greedy_scratch_;   // the batched decode's picks, when its greedy rows stayed on the device
+    greedy.clear();
     if (!plan.decode.empty()) {
-        std::vector<int32_t> tokens;
-        std::vector<int32_t> positions;
-        std::vector<Qwen4ExpCache *> caches;
+        std::vector<int32_t> & tokens = dec_tokens_scratch_;
+        std::vector<int32_t> & positions = dec_positions_scratch_;
+        std::vector<Qwen4ExpCache *> & caches = dec_caches_scratch_;
+        tokens.clear();
+        positions.clear();
+        caches.clear();
         tokens.reserve(plan.decode.size());
         positions.reserve(plan.decode.size());
         caches.reserve(plan.decode.size());
-        bool drafting = false;
+        int draft_count = 0;
+        int single_draft_idx = -1;
         for (size_t i = 0; i < plan.decode.size(); ++i) {
             tokens.push_back(plan.decode[i].token);
             positions.push_back(decode_positions[i]);
             caches.push_back(caches_[(size_t) plan.decode[i].slot]);
-            drafting = drafting || mtp_[(size_t)plan.decode[i].slot].live;
+            if (mtp_[(size_t)plan.decode[i].slot].live) {
+                ++draft_count;
+                single_draft_idx = (int)i;
+            }
         }
+        const int hidden_slot = draft_count == 1 ? single_draft_idx : -1;
         // The drafting slots' trunk rows keep their draft layers caught up for their next verify.
-        std::vector<float> hidden;
-        std::vector<uint8_t> sampled(plan.decode.size());
+        std::vector<float> & hidden = dec_hidden_scratch_;
+        std::vector<uint8_t> & sampled = dec_sampled_scratch_;
+        hidden.clear();
+        sampled.resize(plan.decode.size());
         for (size_t i = 0; i < plan.decode.size(); ++i)
             sampled[i] = slots_.slot(plan.decode[i].slot).sampler.needs_logit_processing() ? 1 : 0;
         const auto forward = qwen4exp_forward_batched(
             backend_, weights_, caches.data(), tokens.data(), positions.data(),
-            (int)tokens.size(), decode_workspace_, logits, -1,
-            drafting ? &hidden : nullptr, &greedy, sampled.data());
+            (int)tokens.size(), decode_workspace_, logits, hidden_slot,
+            draft_count > 0 ? &hidden : nullptr, &greedy, sampled.data());
         if (!forward.ok || logits.size() != tokens.size() || (!greedy.empty() && greedy.size() != tokens.size()))
             return fail("qwen4exp batched decode forward failed");
         for (size_t i = 0; i < plan.decode.size(); ++i) {
@@ -1119,17 +1133,19 @@ BatchEngine::StepResult Qwen4ExpBatchEngine::step(const StepPlan & plan) {
                 return fail("qwen4exp forward returned malformed logits");
         }
         const size_t hd = (size_t)weights_.n_embd * weights_.n_hc;
-        for (size_t i = 0; drafting && i < plan.decode.size(); ++i) {
+        const size_t expected_hidden = (size_t)(draft_count == 1 ? 1 : plan.decode.size()) * hd;
+        for (size_t i = 0; draft_count > 0 && i < plan.decode.size(); ++i) {
             const int id = plan.decode[i].slot;
             MtpState & m = mtp_[(size_t)id];
             if (!m.live) continue;
             Qwen4ExpMtpPending & pending = m.pending;
             pending.tok.push_back(tokens[i]);
-            if (hidden.size() != hd * plan.decode.size()) {
+            if (hidden.size() != expected_hidden) {
                 m.live = false;   // no trunk row: this request decodes without drafts from here on
             } else {
-                pending.h.insert(pending.h.end(), hidden.begin() + (std::ptrdiff_t)(i * hd),
-                                 hidden.begin() + (std::ptrdiff_t)((i + 1) * hd));
+                const size_t row_off = (draft_count == 1 ? 0 : i) * hd;
+                pending.h.insert(pending.h.end(), hidden.begin() + (std::ptrdiff_t)row_off,
+                                 hidden.begin() + (std::ptrdiff_t)(row_off + hd));
                 if (pending.tok.size() >= kMtpPendingPairs &&
                     !qwen4exp_mtp_catch_up(backend_, weights_, *caches_[(size_t)id], pending, 0))
                     return fail("qwen4exp MTP catch-up failed");
@@ -1137,58 +1153,220 @@ BatchEngine::StepResult Qwen4ExpBatchEngine::step(const StepPlan & plan) {
         }
     }
     logits.resize(forward_segments.size());
-    for (size_t i = plan.decode.size(); i < forward_segments.size(); ++i) {
-        const auto & segment = forward_segments[i];
-        PendingPrefill & pending = pending_prefills[i - plan.decode.size()];
-        const int id = pending.slot;
-        Qwen4ExpCache & cache = *segment.cache;
-        RecallState & rs = recall_state_[(size_t)id];
-        const BatchSlot & seq = slots_.slot(id);
-        if (rs.tail_pos >= 0 && segment.pos0 == rs.tail_pos && !rs.tail_snap.buf) {
-            if (save_qwen4exp_snapshot(backend_, store_, cache, rs.tail_snap)) {
-                rs.tail_mtp = mtp_[(size_t)id].pending;
-                rs.tail_mtp_live = mtp_[(size_t)id].live;
-            } else {
-                rs.tail_pos = -1;
-                rs.tail_stage = Q4TailStage::SnapFailed;
+    if (!pending_prefills.empty()) {
+        struct PreparedPrefill {
+            size_t seg_idx = 0;
+            size_t pending_idx = 0;
+            int slot = -1;
+            bool captured = false;
+            bool use_mtp = false;
+            bool solo_only = false;
+            Qwen4ExpInputs inputs;
+        };
+        std::vector<PreparedPrefill> prepared(pending_prefills.size());
+        for (size_t p = 0; p < pending_prefills.size(); ++p) {
+            PendingPrefill & pending = pending_prefills[p];
+            const size_t seg_idx = pending.segment;
+            const auto & segment = forward_segments[seg_idx];
+            const int id = pending.slot;
+            Qwen4ExpCache & cache = *segment.cache;
+            RecallState & rs = recall_state_[(size_t)id];
+            const BatchSlot & seq = slots_.slot(id);
+            if (rs.tail_pos >= 0 && segment.pos0 == rs.tail_pos && !rs.tail_snap.buf) {
+                if (save_qwen4exp_snapshot(backend_, store_, cache, rs.tail_snap)) {
+                    rs.tail_mtp = mtp_[(size_t)id].pending;
+                    rs.tail_mtp_live = mtp_[(size_t)id].live;
+                } else {
+                    rs.tail_pos = -1;
+                    rs.tail_stage = Q4TailStage::SnapFailed;
+                }
+            }
+            const bool in_tail = rs.recall && !rs.hook && segment.pos0 >= seq.prompt_len - recall_.queries;
+            if (in_tail && q4_recall_run_breaks(segment.n_tokens, segment.pos0 + segment.n_tokens, seq.prompt_len))
+                cache.recall_q_n = 0;
+            const bool captured = in_tail && segment.n_tokens > 1;
+            PreparedPrefill & prep = prepared[p];
+            prep.seg_idx = seg_idx;
+            prep.pending_idx = p;
+            prep.slot = id;
+            prep.captured = captured;
+            prep.inputs = prompt_inputs(id, segment);
+            if (mtp_[(size_t)id].live) {
+                if (segment.pos0 > 0 && cache.mtp_prev_pos != segment.pos0 - 1) {
+                    mtp_[(size_t)id].live = false;
+                    mtp_[(size_t)id].pending.h.clear();
+                } else if (segment.n_tokens == 1) {
+                    prep.solo_only = true;
+                } else {
+                    prep.use_mtp = true;
+                }
+            }
+            if (!prep.inputs.ok || (captured && cache.recall_q.empty()) ||
+                (id < (int)slot_images_.size() && slot_images_[(size_t)id].payload) ||
+                cache.rope.active()) {
+                prep.solo_only = true;
             }
         }
-        const bool in_tail = rs.recall && !rs.hook && segment.pos0 >= seq.prompt_len - recall_.queries;
-        if (in_tail && q4_recall_run_breaks(segment.n_tokens, segment.pos0 + segment.n_tokens, seq.prompt_len))
-            cache.recall_q_n = 0;
-        cache.recall_capture = in_tail && segment.n_tokens > 1;
-        const bool captured = cache.recall_capture;
-        const Qwen4ExpInputs inputs = prompt_inputs(id, segment);
-        const bool ok = mtp_[(size_t)id].live
-            ? mtp_prefill(id, segment.tokens, segment.n_tokens, segment.pos0, logits[i], &inputs)
-            : qwen4exp_forward(backend_, weights_, cache, segment.tokens,
-                               segment.n_tokens, segment.pos0, logits[i], nullptr, false, false, &inputs).ok;
-        cache.recall_capture = false;
-        if (!ok || logits[i].size() != (size_t)weights_.n_vocab) {
-            cache.cur_pos = segment.pos0;
-            pending.failed = true;
-            pending.complete = false;
-            pending.error = !ok ? "qwen4exp solo prefill forward failed"
-                                : "qwen4exp forward returned malformed logits";
-            continue;
+
+        auto run_solo_prefill = [&](const PreparedPrefill & prep) {
+            const auto & segment = forward_segments[prep.seg_idx];
+            PendingPrefill & pending = pending_prefills[prep.pending_idx];
+            Qwen4ExpCache & cache = *segment.cache;
+            cache.recall_capture = prep.captured;
+            const bool ok = mtp_[(size_t)prep.slot].live
+                ? mtp_prefill(prep.slot, segment.tokens, segment.n_tokens, segment.pos0,
+                              logits[prep.seg_idx], &prep.inputs)
+                : qwen4exp_forward(backend_, weights_, cache, segment.tokens,
+                                   segment.n_tokens, segment.pos0, logits[prep.seg_idx],
+                                   nullptr, false, false, &prep.inputs).ok;
+            cache.recall_capture = false;
+            if (!ok || logits[prep.seg_idx].size() != (size_t)weights_.n_vocab) {
+                cache.cur_pos = segment.pos0;
+                pending.failed = true;
+                pending.complete = false;
+                pending.error = !ok ? "qwen4exp solo prefill forward failed"
+                                    : "qwen4exp forward returned malformed logits";
+                return;
+            }
+            if (prep.captured) {
+                if (cache.recall_q_n == 0) cache.recall_q_pos0 = segment.pos0;
+                cache.recall_q_n += segment.n_tokens;
+            }
+        };
+
+        // Pack eligible multi-slot prefill segments into balanced waves so
+        // dense projections and MoE routed experts are read once per group
+        // instead of once per sequence.
+        std::vector<size_t> packable;
+        std::vector<size_t> solo_list;
+        packable.reserve(prepared.size());
+        for (size_t p = 0; p < prepared.size(); ++p) {
+            if (prepared[p].solo_only) solo_list.push_back(p);
+            else packable.push_back(p);
         }
-        if (captured) {
-            if (cache.recall_q_n == 0) cache.recall_q_pos0 = segment.pos0;
-            cache.recall_q_n += segment.n_tokens;
+        std::stable_sort(packable.begin(), packable.end(), [&](size_t a, size_t b) {
+            return forward_segments[prepared[a].seg_idx].n_tokens >
+                   forward_segments[prepared[b].seg_idx].n_tokens;
+        });
+
+        const bool expert_offload = weights_.experts_offloaded();
+        const int max_group_tokens = std::max(prefill_granule_, 1);
+        const int max_wave_tokens = expert_offload ? 2 * max_group_tokens : max_group_tokens;
+
+        auto fits_in_wave = [&](const std::vector<size_t> & wave, size_t cand) -> bool {
+            if (wave.empty()) return true;
+            if ((int)wave.size() + 1 > kQwen4ExpMaxBatchedSlots) return false;
+            const Qwen4ExpCache * c0 = forward_segments[prepared[wave[0]].seg_idx].cache;
+            const Qwen4ExpCache * cc = forward_segments[prepared[cand].seg_idx].cache;
+            if (c0->remote_layers != cc->remote_layers) return false;
+            int total = forward_segments[prepared[cand].seg_idx].n_tokens;
+            for (size_t idx : wave) total += forward_segments[prepared[idx].seg_idx].n_tokens;
+            if (total > max_wave_tokens) return false;
+            if (!expert_offload) return true;
+            // Verify balanced 2-group bin packing keeps each pipeline group <= prefill_granule_.
+            std::vector<int> lens;
+            lens.reserve(wave.size() + 1);
+            for (size_t idx : wave) lens.push_back(forward_segments[prepared[idx].seg_idx].n_tokens);
+            lens.push_back(forward_segments[prepared[cand].seg_idx].n_tokens);
+            std::sort(lens.begin(), lens.end(), std::greater<int>());
+            int b0 = 0, b1 = 0;
+            for (int len : lens) {
+                if (b0 <= b1) b0 += len; else b1 += len;
+            }
+            return std::max(b0, b1) <= max_group_tokens;
+        };
+
+        std::vector<std::vector<size_t>> waves;
+        for (size_t idx : packable) {
+            bool placed = false;
+            for (auto & wave : waves) {
+                if (fits_in_wave(wave, idx)) {
+                    wave.push_back(idx);
+                    placed = true;
+                    break;
+                }
+            }
+            if (!placed) waves.push_back({idx});
         }
+
+        for (const auto & wave : waves) {
+            if (wave.size() < 2) {
+                run_solo_prefill(prepared[wave[0]]);
+                continue;
+            }
+            std::vector<Qwen4ExpPrefillRequest> reqs(wave.size());
+            bool any_mtp = false;
+            for (size_t k = 0; k < wave.size(); ++k) {
+                const PreparedPrefill & prep = prepared[wave[k]];
+                const auto & segment = forward_segments[prep.seg_idx];
+                const PendingPrefill & pending = pending_prefills[prep.pending_idx];
+                reqs[k].cache = segment.cache;
+                reqs[k].tokens = segment.tokens;
+                reqs[k].n_tokens = segment.n_tokens;
+                reqs[k].pos0 = segment.pos0;
+                reqs[k].inputs = &prep.inputs;
+                reqs[k].mtp_prefill = prep.use_mtp;
+                reqs[k].need_logits = pending.complete;
+                reqs[k].recall_capture = prep.captured;
+                any_mtp = any_mtp || prep.use_mtp;
+            }
+            std::vector<std::vector<float>> wave_logits;
+            std::vector<std::vector<float>> wave_hidden;
+            bool packed_mutated = false;
+            const bool packed_ok = qwen4exp_prefill_batched(
+                backend_, weights_, reqs.data(), (int)reqs.size(), wave_logits,
+                any_mtp ? &wave_hidden : nullptr, &packed_mutated);
+            if (!packed_ok || wave_logits.size() != wave.size()) {
+                if (!packed_mutated) {
+                    for (size_t idx : wave) run_solo_prefill(prepared[idx]);
+                } else {
+                    for (size_t idx : wave) {
+                        const PreparedPrefill & prep = prepared[idx];
+                        PendingPrefill & pending = pending_prefills[prep.pending_idx];
+                        reset_qwen4exp_state(backend_, *forward_segments[prep.seg_idx].cache);
+                        pending.failed = true;
+                        pending.complete = false;
+                        pending.error = "qwen4exp packed prefill failed after state mutation";
+                    }
+                }
+                continue;
+            }
+            for (size_t k = 0; k < wave.size(); ++k) {
+                const PreparedPrefill & prep = prepared[wave[k]];
+                const auto & segment = forward_segments[prep.seg_idx];
+                PendingPrefill & pending = pending_prefills[prep.pending_idx];
+                Qwen4ExpCache & cache = *segment.cache;
+                logits[prep.seg_idx] = std::move(wave_logits[k]);
+                if (pending.complete && logits[prep.seg_idx].size() != (size_t)weights_.n_vocab) {
+                    pending.failed = true;
+                    pending.complete = false;
+                    pending.error = "qwen4exp packed prefill returned malformed logits";
+                    continue;
+                }
+                if (prep.use_mtp) {
+                    MtpState & m = mtp_[(size_t)prep.slot];
+                    m.pending.tok.clear();
+                    m.pending.h.swap(wave_hidden[k]);
+                    m.pending.pos = segment.pos0 + segment.n_tokens - 1;
+                }
+                if (prep.captured) {
+                    if (cache.recall_q_n == 0) cache.recall_q_pos0 = segment.pos0;
+                    cache.recall_q_n += segment.n_tokens;
+                }
+            }
+        }
+        for (size_t idx : solo_list) run_solo_prefill(prepared[idx]);
     }
     staged_rollback.commit();
-    if (!forward_segments.empty()) {
-        ggml_backend_synchronize(backend_);
-        for (size_t i = 0; i < plan.decode.size(); ++i) {
-            const Qwen4ExpForwardSegment & segment = forward_segments[i];
-            segment.cache->cur_pos = segment.pos0 + segment.n_tokens;
-        }
-        for (const PendingPrefill & pending : pending_prefills) {
-            if (pending.failed) continue;
-            const Qwen4ExpForwardSegment & segment = forward_segments[pending.segment];
-            segment.cache->cur_pos = segment.pos0 + segment.n_tokens;
-        }
+    // All preceding decode/prefill forward calls synchronized via compute_and_queue_reads().
+    for (size_t i = 0; i < plan.decode.size(); ++i) {
+        const Qwen4ExpForwardSegment & segment = forward_segments[i];
+        segment.cache->cur_pos = segment.pos0 + segment.n_tokens;
+    }
+    for (const PendingPrefill & pending : pending_prefills) {
+        if (pending.failed) continue;
+        const Qwen4ExpForwardSegment & segment = forward_segments[pending.segment];
+        segment.cache->cur_pos = segment.pos0 + segment.n_tokens;
     }
 
     result.decode.reserve(plan.decode.size());
