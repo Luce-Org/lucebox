@@ -26,13 +26,6 @@ int env_int(const char * name, int fallback) {
     return fallback;
 }
 
-float env_float(const char * name, float def) {
-    if (const char * v = std::getenv(name)) {
-        try { return std::stof(v); } catch (...) {}
-    }
-    return def;
-}
-
 void force_chunk_neighborhood(std::vector<uint8_t> & forced, int n_chunks,
                               int chunk, int radius) {
     int lo = std::max(0, chunk - radius);

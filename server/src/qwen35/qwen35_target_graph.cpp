@@ -58,31 +58,6 @@
 
 namespace luce::common {
 
-// ─── Local qwen35 constants (from the GGUF, hardcoded for this model) ─
-// These complement the LUCE_* macros in luce.h with qwen35-specific
-// hparams that differ from the draft (which uses plain Qwen3 dims).
-namespace q35 {
-constexpr int N_HEAD        = 24;
-constexpr int N_HEAD_KV     = 4;
-constexpr int HEAD_DIM      = 256;   // key_length == value_length
-constexpr int Q_DIM         = N_HEAD * HEAD_DIM;    // 6144
-constexpr int KV_DIM        = N_HEAD_KV * HEAD_DIM; // 1024
-constexpr int FFN_DIM       = 17408;
-
-constexpr int SSM_D_INNER   = 6144;
-constexpr int SSM_D_STATE   = 128;
-constexpr int SSM_DT_RANK   = 48;
-constexpr int SSM_N_GROUP   = 16;
-constexpr int SSM_CONV_KERN = 4;
-
-// Derived
-constexpr int HEAD_V_DIM    = SSM_D_INNER / SSM_DT_RANK;  // 128
-constexpr int HEAD_K_DIM    = SSM_D_STATE;                // 128
-constexpr int CONV_CHANNELS = SSM_D_INNER + 2 * SSM_N_GROUP * SSM_D_STATE; // 6144 + 2*16*128 = 10240
-
-constexpr float EPS         = 1e-6f;
-constexpr float ROPE_THETA  = 10000000.0f;
-}  // namespace q35
 
 // CUDA and ROCm share ggml's CUDA backend interface. Tensor-parallel caches
 // use a meta backend, so inspect every rank-local backend before enabling ops

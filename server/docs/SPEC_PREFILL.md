@@ -75,7 +75,6 @@ its own, no Python or Triton in the loop.
 src/
   flashprefill.{h,cpp}         FlashPrefill C++ entry + dispatcher
   flashprefill_kernels.cu       4 CUDA kernels (mean_K, score, select, sparse_fwd)
-  flashprefill_select.cpp       Host fallback for block_select (rarely used)
   bsa_launcher.cu               BSA launcher: blockmask conversion + Flash_fwd_params
   bsa_fwd_inst.cu               Single-TU instantiation of BSA's hdim128 kernel
   pflash/                  PFlash drafter (Qwen3.5-0.8B scorer) code

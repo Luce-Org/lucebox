@@ -149,7 +149,6 @@ private:
     int64_t          head_dim_    = 0;
     int              n_threads_   = 4;
     mutable std::mutex io_mutex_;   // guards the Windows seek+read pair
-    ggml_type        type_        = GGML_TYPE_COUNT;
     ggml_to_float_t  to_float_    = nullptr;
 };
 

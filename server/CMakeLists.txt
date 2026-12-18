@@ -912,7 +912,6 @@ if(LUCE_GPU_BACKEND STREQUAL "hip")
         endif()
         target_sources(luce_common PRIVATE
             src/flashprefill_kernels.hip.cu
-            src/flashprefill_select.cpp
             src/flashprefill.cpp)
         set_source_files_properties(src/flashprefill_kernels.hip.cu
             PROPERTIES LANGUAGE HIP)
@@ -928,7 +927,6 @@ if(LUCE_GPU_BACKEND STREQUAL "hip")
     endif()
 elseif(LUCE_GPU_BACKEND STREQUAL "cuda")
     target_sources(luce_common PRIVATE
-        src/flashprefill_select.cpp
         src/flashprefill.cpp
         src/common/geometric_draft_topk_cuda.cu
         src/common/specla_commit_cuda.cu
@@ -983,7 +981,6 @@ elseif(LUCE_GPU_BACKEND STREQUAL "cuda")
         target_sources(luce_common PRIVATE
             src/flashprefill_kernels.cu)
         target_compile_definitions(luce_common PRIVATE
-            LUCE_HAVE_CUDA_WMMA_FLASHPREFILL=1
             LUCE_HAVE_SM80_FLASHPREFILL=1)
         # BF16 WMMA kernels require sm_80+.  Restrict compilation to those
         # arches so nvcc never instantiates m16n16k16 BF16 WMMA on Volta/Pascal.
@@ -993,7 +990,6 @@ elseif(LUCE_GPU_BACKEND STREQUAL "cuda")
     if(_luce_has_sm70)
         target_sources(luce_common PRIVATE src/flashprefill_f16.cu)
         target_compile_definitions(luce_common PRIVATE
-            LUCE_HAVE_CUDA_WMMA_FLASHPREFILL=1
             LUCE_HAVE_VOLTA_FLASHPREFILL=1)
         # F16 WMMA kernels require sm_70+.  Restrict compilation to Volta/Turing
         # so nvcuda::wmma is never instantiated for Pascal (sm_60-69).
@@ -1003,7 +999,6 @@ elseif(LUCE_GPU_BACKEND STREQUAL "cuda")
     if(_luce_has_sm60)
         target_sources(luce_common PRIVATE src/flashprefill_scalar.cu)
         target_compile_definitions(luce_common PRIVATE
-            LUCE_HAVE_CUDA_SCALAR_FLASHPREFILL=1
             LUCE_HAVE_PASCAL_FLASHPREFILL=1)
         # Best-effort narrowing for CMake versions/toolchains that honor
         # per-source CUDA_ARCHITECTURES; flashprefill_scalar.cu also keeps

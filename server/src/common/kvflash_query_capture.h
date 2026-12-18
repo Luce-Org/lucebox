@@ -44,34 +44,12 @@ inline void kvflash_regroup_queries(const std::vector<float> & packed, size_t pl
             std::copy_n(packed.data() + (p * n_q + t) * head_dim, head_dim, out.data() + (t * planes + p) * head_dim);
 }
 
-// Whether a graph writes the per-token query capture q_cap_all. Only the prefill windows read it (recall mode 4
-// and the user-question queries); decode captures q_cap alone. q_cap_all has no tensor-parallel split, so TP never writes it.
-inline bool kvflash_capture_q_all(bool recall_on, bool uq_on, int tp_degree, bool capture_qk) {
-    return capture_qk && tp_degree <= 1 && (recall_on || uq_on);
-}
-
-// Rows of the verify-query stage (TargetCache::q_stage): the spec verify pass
-// stages the query of each of its rows so q_cap can take the last accepted one.
-// Only a KVFlash process (LUCE_KVFLASH names a pool) allocates it.
-inline int kvflash_q_stage_rows(int max_verify_tokens) {
-    return kvflash_pool_process() ? std::max(max_verify_tokens, 0) : 0;
-}
-
 // Selector-v2 query tail (kvflash_q_tail_): rows are query vectors of `qsize` floats, oldest first, the last
 // row being the prompt's final token (position end-1). Positions are implicit.
 inline void kvflash_q_tail_append(std::vector<float> & tail, const std::vector<float> & rows, size_t qsize, int keep_rows) {
     tail.insert(tail.end(), rows.begin(), rows.end());
     const size_t keep = (size_t)std::max(keep_rows, 0) * qsize;
     if (tail.size() > keep) tail.erase(tail.begin(), tail.end() - (long)keep);
-}
-
-// A rewind to R recomputes [R, end) under a new pool: drop the tail rows at positions >= R so the second
-// pass captures them again. A tail that is not whole rows cannot be addressed, so it is cleared.
-inline void kvflash_q_tail_trim(std::vector<float> & tail, size_t qsize, int end, int r) {
-    if (qsize == 0 || tail.size() % qsize != 0) { tail.clear(); return; }
-    const size_t n = tail.size() / qsize;
-    const size_t drop = std::min(n, (size_t)std::max(end - r, 0));
-    tail.resize((n - drop) * qsize);
 }
 
 } // namespace luce::common

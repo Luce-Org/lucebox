@@ -51,7 +51,6 @@ static uint64_t now_unix() {
 }
 
 // Little-endian I/O helpers.
-static void write_u32(FILE * f, uint32_t v) { std::fwrite(&v, 4, 1, f); }
 static void write_u64(FILE * f, uint64_t v) { std::fwrite(&v, 8, 1, f); }
 static bool read_u32(FILE * f, uint32_t & out) { return std::fread(&out, 4, 1, f) == 1; }
 static bool read_u64(FILE * f, uint64_t & out) { return std::fread(&out, 8, 1, f) == 1; }

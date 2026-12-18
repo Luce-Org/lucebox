@@ -658,16 +658,6 @@ bool compute_gemma4_split_projection(
     return true;
 }
 
-bool compute_gemma4_split_argmax(
-    ggml_backend_t          backend,
-    const Gemma4Weights &   w,
-    ggml_tensor *           act,
-    int                     token_offset,
-    int                     n_tokens,
-    std::vector<int32_t> &  out_argmax) {
-    return compute_gemma4_split_projection(
-        backend, w, act, token_offset, n_tokens, &out_argmax, nullptr);
-}
 
 bool gemma4_step(
     ggml_backend_t          backend,

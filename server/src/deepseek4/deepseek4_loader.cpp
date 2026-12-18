@@ -72,13 +72,6 @@ struct DS4Mmap {
     int     fd   = -1;
 #endif
 
-    bool is_fd_open() const {
-#if defined(_WIN32)
-        return hFile != INVALID_HANDLE_VALUE;
-#else
-        return fd >= 0;
-#endif
-    }
     void close_fd() {
 #if defined(_WIN32)
         if (hFile != INVALID_HANDLE_VALUE) { CloseHandle(hFile); hFile = INVALID_HANDLE_VALUE; }

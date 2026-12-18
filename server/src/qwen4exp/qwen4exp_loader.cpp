@@ -291,7 +291,6 @@ bool Qwen4ExpPleReader::open_at(const std::string & path, size_t file_offset, in
         return false;
     }
 
-    type_      = type;
     base_      = file_offset;
     head_dim_  = head_dim;
     n_rows_    = n_rows;

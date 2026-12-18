@@ -437,10 +437,6 @@ inline bool deepseek4_is_index_source(const DeepSeek4Weights & w, int il) {
 inline int deepseek4_kv_source_layer(const DeepSeek4Weights & w, int il) {
     return (il >= 0 && (size_t) il < w.kv_src.size()) ? w.kv_src[(size_t) il] : il;
 }
-// Layer whose top-k `il` reuses (see DeepSeek4Weights::shared_index_topk).
-inline int deepseek4_index_source_layer(const DeepSeek4Weights & w, int il) {
-    return (il >= 0 && (size_t) il < w.idx_src.size()) ? w.idx_src[(size_t) il] : il;
-}
 
 // ─── KV Cache ───────────────────────────────────────────────────────────
 

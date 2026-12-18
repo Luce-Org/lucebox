@@ -35,7 +35,6 @@
 #include <atomic>
 #include <map>
 #include <memory>
-#include <atomic>
 #include <mutex>
 #include <string>
 #include <thread>

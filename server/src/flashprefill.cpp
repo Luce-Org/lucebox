@@ -1,7 +1,7 @@
 // Glue between the 4 FlashPrefill steps:
 //   1. compute_mean_vector_bf16    (kernel)
 //   2. compute_block_score_bf16    (kernel)  + normalise on host
-//   3. block_select_host           (host)
+//   3. block_select                (kernel)
 //   4. sparse_flash_forward_bf16   (kernel)
 
 #include "flashprefill.h"
@@ -215,12 +215,6 @@ void launch_block_select_pascal(
     cudaStream_t stream);
 }
 #endif
-
-void block_select_host(
-    const float * score,
-    int B, int M, int N, int H,
-    int attention_sink, int window, int last_n_full, float alpha,
-    int32_t * idx_out, int32_t * cnt_out);
 
 namespace {
 inline int cdiv(int a, int b) { return (a + b - 1) / b; }

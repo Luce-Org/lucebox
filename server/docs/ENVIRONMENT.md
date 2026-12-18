@@ -306,7 +306,6 @@ switches are documented in [PFlash configuration](PFLASH_CONFIGURATION.md).
 - `LUCE_FEATURE_DTYPE` - dflash_feature_ring.cpp
 - `LUCE_KV_ROTATE` - qwen35_target_graph.cpp (set to 1 to force FWHT K rotation on; off by default for f16/q8_0 caches, on for narrower types)
 - `LUCE_FP_DUMP_COUNTS` - flashprefill.cpp
-- `LUCE_FP_HIP_ROW` - flashprefill_kernels.cu
 - `LUCE_FP_PROFILE` - flashprefill.cpp
 - `LUCE_FP_USE_BSA` - flashprefill.cpp, server_main.cpp (Gemma 4 sliding-window prefill; the PFlash scorer does not read it)
 - `LUCE_G4_BSA_CHUNK` - gemma4_graph.cpp
