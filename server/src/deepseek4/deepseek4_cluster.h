@@ -61,6 +61,8 @@ struct Ds4ClusterRuntime {
     // Decode-path all-reduces over raw RDMA (LUCE_CLUSTER_FAST_REDUCE=1); RCCL keeps
     // whatever it declines (prefill-sized payloads).
     std::unique_ptr<cluster::FastReduce> fast;
+    // Its row size in floats, the same on every rank (agreed in set_cluster).
+    int fast_max_elems = 0;
     // Hybrid exchange call counters: the k-th export/combine/import call of
     // each kind belongs to exchange k. Like FastReduce's sequence numbers they
     // assume every rank runs every exchange for the life of the process: a
@@ -105,6 +107,12 @@ struct Ds4ClusterRuntime {
     ggml_tensor *         scratch_bf16 = nullptr;
     size_t                scratch_elems = 0;
 
+    // Dense-owner split: an FFN input of at least this many floats crosses as
+    // F16, which rank 1's kernels round it to anyway (agreed at start-up).
+    size_t ffn_input_f16_min = SIZE_MAX;
+    // A dense owner's FFN input is still on its way out.
+    bool ffn_input_sending = false;
+
     // Resident routed-expert bytes on this rank (sum of hot buffers), for logs.
     uint64_t resident_expert_bytes = 0;
 
@@ -143,6 +151,16 @@ bool ds4_cluster_build_placement(const cluster::ClusterConfig & cfg,
                                  const std::string * hotness_csv_path,
                                  Ds4ClusterRuntime & rt,
                                  std::string * err);
+
+// Build this rank's expert storage: hot set = rt.rank_placement, cold owner
+// None. `w` must already be loaded with TargetLoadPlan.skip_expert_tensors
+// (expert tensors present as metadata only). Logs resident expert bytes.
+bool ds4_cluster_init_experts(const std::string & model_path,
+                              ggml_backend_t backend,
+                              const DeepSeek4Weights & w,
+                              Ds4ClusterRuntime & rt,
+                              MoeHybridStorage & storage,
+                              std::string * err);
 
 // Zero out every route this rank does not evaluate: selected id -> -1,
 // weight -> 0. selected/weights are [route_width, n_tokens] row-major
@@ -199,6 +217,7 @@ bool ds4_cluster_prefill_pipeline_enabled(const std::vector<int> & bands);
 // expert is replicated, and expert ownership is a function of the expert id
 // alone. Replicated experts are owned per token slot, which the fused graph's
 // per-expert owner LUT cannot express, so they fall back to the per-layer path.
+// In a dense-owner split only rank 0 may: the other rank runs no whole layer.
 bool ds4_cluster_fused_graph_available(const Ds4ClusterRuntime * rt);
 
 // In-graph all-reduce (default). LUCE_CLUSTER_NO_INGRAPH_ALLREDUCE=1 falls back
@@ -208,7 +227,8 @@ bool ds4_cluster_ingraph_allreduce_enabled();
 
 // Host-resident variant used by the per-layer path: uploads to the runtime's
 // device scratch, all-reduces on the backend stream, waits (deadline
-// cfg->timeout_ms) and downloads the sum back into partial_host.
+// cfg->timeout_ms) and downloads the sum back into partial_host. With
+// read_back false the sum stays in rt.scratch_f32.
 bool ds4_cluster_allreduce_layer_host(Ds4ClusterRuntime & rt,
                                       ggml_backend_t backend,
                                       float * partial_host,
@@ -216,7 +236,8 @@ bool ds4_cluster_allreduce_layer_host(Ds4ClusterRuntime & rt,
                                       int n_tokens,
                                       int layer,
                                       DeepSeek4StepTelemetry * telemetry,
-                                      std::string * err);
+                                      std::string * err,
+                                      bool read_back = true);
 
 // ─── Lucebox additions ────────────────────────────────────────────────
 // Engram tables live on rank 0 only (a rank's sparse model copy leaves them
@@ -225,15 +246,51 @@ bool ds4_cluster_allreduce_layer_host(Ds4ClusterRuntime & rt,
 ggml_tensor * ds4_cluster_broadcast_node(ggml_context * ctx,
                                          ggml_tensor * value,
                                          Ds4ClusterRuntime & rt);
-// The same broadcast, exact on a bf16 fast-reduce wire (f32 payload).
+// The same broadcast, exact on a bf16 fast-reduce wire (f32 payload); `inplace`
+// when nothing else reads `value`.
 ggml_tensor * ds4_cluster_broadcast_exact_node(ggml_context * ctx,
                                                ggml_tensor * value,
-                                               Ds4ClusterRuntime & rt);
+                                               Ds4ClusterRuntime & rt,
+                                               bool inplace = false);
 bool ds4_cluster_broadcast_host(Ds4ClusterRuntime & rt,
                                 ggml_backend_t backend,
                                 float * data,
                                 size_t n,
                                 std::string * err);
+// Dense-owner split: one layer's FFN input (n_normed floats) and routes, from
+// rank 0 to the expert-only rank, which sizes `selected` and `weights`. A small
+// batch goes whole from host memory and fills `normed_host`. A larger one sends
+// the routes and then the input from the device (rank 0's `normed_dev`, or
+// `normed_host` when that is null); the expert-only rank finds that input in
+// rt.scratch_f32 and `normed_host` empty. From rt.ffn_input_f16_min on it is F16
+// (`normed_dev` too), in ds4_cluster_f16_scratch. With `aside` rank 0 gets back at once
+// and must not change that input before ds4_cluster_ffn_input_sent, which an
+// all-reduce from host memory calls itself.
+bool ds4_cluster_ffn_input_sent(Ds4ClusterRuntime & rt);
+bool ds4_cluster_broadcast_ffn_input(Ds4ClusterRuntime & rt,
+                                     ggml_backend_t backend,
+                                     std::vector<float> & normed_host,
+                                     const ggml_tensor * normed_dev,
+                                     size_t n_normed,
+                                     std::vector<int32_t> & selected,
+                                     std::vector<float> & weights,
+                                     std::string * err,
+                                     bool aside = false);
+// [n_embd, n_tokens] in the second half of rt.scratch_f32, which the routes
+// before an input do not reach. Without its data until it is in a graph, or
+// ggml_backend_view_init. nullptr on failure.
+ggml_tensor * ds4_cluster_f16_scratch(Ds4ClusterRuntime & rt, ggml_backend_t backend, ggml_context * ctx,
+                                      int n_embd, int n_tokens);
+// Dense-owner split, pipelined prompt: starts a block's sum aside, behind its
+// FFN input and with zeros as this rank's part, so that `part` gets the other
+// rank's: there after rt.comm->wait_aside(kDs4ClusterSumMark + slot), for slot 0
+// or 1. The scratch must hold the pass's largest block already.
+constexpr int kDs4ClusterSumMark = 1;
+bool ds4_cluster_sum_ahead(Ds4ClusterRuntime & rt, ggml_backend_t backend, ggml_tensor * part, int slot,
+                           std::string * err);
+// Copies the first floats of rt.scratch_f32, where an all-reduce with
+// read_back false left its sum, into `dst` on the same device.
+bool ds4_cluster_copy_scratch(const Ds4ClusterRuntime & rt, ggml_tensor * dst);
 // Every rank's value in rank order: an all-gather built on the all-reduce
 // (one writer per slot). Used to agree on load-time sizes that would
 // otherwise depend on each rank's free memory, such as the prefill chunk.
@@ -245,5 +302,20 @@ bool ds4_cluster_allgather_i32(Ds4ClusterRuntime & rt,
 // True when this rank evaluates `expert` of `layer` for some token slot
 // (owned or replicated): the experts its tiers hold.
 bool ds4_cluster_resident(const Ds4ClusterRuntime & rt, int layer, int expert);
+
+// --cluster-dense-rank: a heterogeneous split where one rank owns all dense
+// work and the others hold routed experts only. dense_mode is false for the
+// matched-pair behavior (dense_rank < 0).
+bool ds4_cluster_dense_mode(const Ds4ClusterRuntime & rt);
+bool ds4_cluster_is_dense_owner(const Ds4ClusterRuntime & rt);
+bool ds4_cluster_is_expert_only_rank(const Ds4ClusterRuntime & rt);
+
+// DSpark drafter rules of a cluster rank, read by load_spec_drafter and
+// run_deepseek4_dspark_spec_decode.
+// rt may be null (no cluster). Dense-owner mode never splits the drafter or
+// its head, and its expert-only rank never drafts.
+bool ds4_cluster_split_drafter(const Ds4ClusterRuntime * rt);       // LUCE_CLUSTER_DRAFT_SPLIT
+bool ds4_cluster_worker_skips_draft(const Ds4ClusterRuntime * rt);  // LUCE_CLUSTER_WORKER_SKIP_DRAFT
+bool ds4_cluster_split_draft_vocab(const Ds4ClusterRuntime * rt);   // LUCE_CLUSTER_DRAFT_VOCAB_SPLIT
 
 }  // namespace luce::common

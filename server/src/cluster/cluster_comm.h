@@ -22,6 +22,7 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <string>
 
@@ -95,6 +96,20 @@ public:
     // Broadcast `bytes` bytes at `buf` (device memory) from `root`.
     virtual bool broadcast_bytes(void * dev_buf, size_t bytes, int root, DeviceStream stream,
                                  std::string * err) = 0;
+
+    // Runs `work`, which starts a collective, on a stream of the
+    // communicator's own: behind what `after` holds now, and holding up
+    // nothing queued on `after` later. wait_aside waits for it, as wait_stream
+    // does; its mark (below kAsideMarks) is free again after that.
+    static constexpr int kAsideMarks = 3;
+    virtual bool aside(DeviceStream after, int mark, const std::function<bool(DeviceStream)> & work) {
+        (void)mark;
+        return work(after);
+    }
+    virtual bool wait_aside(int mark, uint32_t deadline_ms, std::string * err) {
+        (void)mark; (void)deadline_ms; (void)err;
+        return true;
+    }
 
     // Host-side convenience: broadcast small host buffers (decisions, draft
     // tokens) via a pinned staging buffer and a dedicated internal stream;

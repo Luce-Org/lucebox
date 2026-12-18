@@ -4263,8 +4263,10 @@ struct DeepSeek4PrefillHcPostGraph {
     ggml_tensor * residual_hc = nullptr;
     ggml_tensor * block_out = nullptr;
     ggml_tensor * block_out_cold = nullptr;
+    ggml_tensor * block_out_peer = nullptr;   // a dense owner's: the other rank's part
     ggml_tensor * split = nullptr;
     bool owner_join = false;
+    int arena_rows = 0;   // the most rows its kept arena was sized for (a dense owner's)
     // Cluster prefill: the joined hot+cold routed partial is all-reduced in
     // the graph before HC-post (the device-join path of a cluster rank).
     bool cluster_reduce = false;
@@ -4281,6 +4283,7 @@ struct DeepSeek4PrefillHcPostGraph {
         owner_ctx = nullptr;
         backend = nullptr;
         n_tokens = 0;
+        arena_rows = 0;
         residual_hc = nullptr;
         block_out = nullptr;
         block_out_cold = nullptr;
@@ -7707,13 +7710,21 @@ static bool build_prefill_hc_post_graph(
         int n_tokens,
         bool owner_join = false,
         Ds4ClusterRuntime * cluster_rt = nullptr) {
-    const bool cluster_reduce = owner_join && cluster_rt && cluster_rt->size() > 1;
+    const bool dense_split = cluster_rt && ds4_cluster_dense_mode(*cluster_rt);
+    const bool cluster_reduce = owner_join && cluster_rt && cluster_rt->size() > 1 && !dense_split;
     if (out.valid() && out.owner_ctx == w.ctx && out.backend == backend &&
         out.n_tokens == n_tokens && out.owner_join == owner_join &&
         out.cluster_reduce == cluster_reduce) {
         return true;
     }
-    out.free();
+    if (dense_split && out.backend == backend) {
+        // Another block size. Freeing the arena would wait for everything on
+        // the device, the other rank's part of a sum included.
+        ds4_retire_native_graphs(backend, out.sg);
+        step_graph_free(out.sg);
+    } else {
+        out.free();
+    }
     if (!backend || n_tokens <= 0) return false;
 
     ggml_init_params params{};
@@ -7744,6 +7755,11 @@ static bool build_prefill_hc_post_graph(
     ggml_tensor * hc_block_out = out.block_out_cold
         ? ggml_add(out.sg.ctx, out.block_out, out.block_out_cold)
         : out.block_out;
+    if (dense_split && owner_join) {
+        out.block_out_peer = ggml_dup_tensor(out.sg.ctx, out.block_out);
+        ggml_set_input(out.block_out_peer);
+        hc_block_out = ggml_add(out.sg.ctx, hc_block_out, out.block_out_peer);
+    }
     if (cluster_reduce) {
         // The bf16 prefill wire needs a device scratch of n elements.
         std::string scratch_err;
@@ -7766,7 +7782,7 @@ static bool build_prefill_hc_post_graph(
     out.sg.gf = ggml_new_graph_custom(out.sg.ctx, 1024, false);
     ggml_set_output(out.sg.hidden_states);
     ggml_build_forward_expand(out.sg.gf, out.sg.hidden_states);
-    out.sg.alloc = ggml_gallocr_new(
+    if (!out.sg.alloc) out.sg.alloc = ggml_gallocr_new(
         ggml_backend_get_default_buffer_type(backend));
     if (!out.sg.alloc || !ggml_gallocr_alloc_graph(out.sg.alloc, out.sg.gf)) {
         out.free();
@@ -7776,6 +7792,7 @@ static bool build_prefill_hc_post_graph(
     out.owner_ctx = w.ctx;
     out.backend = backend;
     out.n_tokens = n_tokens;
+    out.arena_rows = std::max(out.arena_rows, n_tokens);
     out.owner_join = owner_join;
     out.cluster_reduce = cluster_reduce;
     return true;
@@ -8208,7 +8225,13 @@ static bool eval_ds4_layer_range_hybrid_ffn(
         // Cluster expert-parallel (per-layer path): mask routes to experts this rank
         // does not evaluate, all-reduce the routed partial across ranks, then
         // add the locally computed shared expert. nullptr = single box.
-        Ds4ClusterRuntime * cluster_rt = nullptr) {
+        Ds4ClusterRuntime * cluster_rt = nullptr,
+        // Dense-owner split: when given, the sum stays in the runtime's device
+        // scratch and *sum_on_device says so.
+        bool * sum_on_device = nullptr,
+        // The same, pipelined: no sum here, peer_part gets the other rank's
+        // part (ds4_cluster_sum_ahead).
+        ggml_tensor * peer_part = nullptr, int peer_slot = 0) {
     const bool trace_prefill = ds4_env_flag("LUCE_DS4_PREFILL_TRACE");
     if (trace_prefill) {
         std::fprintf(stderr,
@@ -8239,9 +8262,13 @@ static bool eval_ds4_layer_range_hybrid_ffn(
     // the reduction, which needs the normalized activation back on the host.
     // With the device join the reduction is a graph node in HC-post instead.
     const bool cluster_device_join =
-        cluster_rt && cluster_rt->size() > 1 && device_outputs && device_outputs->valid();
+        cluster_rt && cluster_rt->size() > 1 && device_outputs && device_outputs->valid() && !peer_part;
+    // Dense-owner split (--cluster-dense-rank): rank 0, whose hot owner carries
+    // the whole shared expert. The other rank takes ds4_expert_only_step.
+    const bool dense_owner = cluster_rt && ds4_cluster_is_dense_owner(*cluster_rt);
     const bool device_ffn_input =
-        (!cluster_rt || cluster_device_join) && device_input_enabled && layer_storage.n_streamed == 0 &&
+        (!cluster_rt || cluster_device_join || dense_owner) &&
+        device_input_enabled && layer_storage.n_streamed == 0 &&
         !expert_compute && moe_expert_major_prefill_enabled(n_tokens) &&
         layer_storage.cold_backend_kind == MoeHybridColdBackend::Gpu &&
         layer_storage.cold_backend && layer_storage.cold_backend != backend &&
@@ -8270,6 +8297,9 @@ static bool eval_ds4_layer_range_hybrid_ffn(
         }
     }
 
+    // The last block's input may still be going out of the routing arena.
+    if (dense_owner && !ds4_cluster_ffn_input_sent(*cluster_rt)) return false;
+
     const auto route_build_t0 = Ds4TimingClock::now();
     const size_t next_route_extra = (layer + 1 < w.n_layer)
         ? lora_extra_graph_nodes_for(w.lora.get(), w.layers[(size_t) (layer + 1)].ffn_gate_inp)
@@ -8292,6 +8322,15 @@ static bool eval_ds4_layer_range_hybrid_ffn(
     ggml_build_forward_expand(gf, normed);
     ggml_build_forward_expand(gf, probs);
     ggml_tensor * probs_pair = build_ds4_next_layer_router(ctx, gf, inp, probs, w, hybrid, layer);
+    // Dense-owner split: the other rank may take the input as F16.
+    ggml_tensor * normed_sent = normed;
+    if (dense_owner && (size_t) n_embd * (size_t) n_tokens >= cluster_rt->ffn_input_f16_min) {
+        ggml_tensor * f16 = ds4_cluster_f16_scratch(*cluster_rt, backend, ctx, n_embd, n_tokens);
+        if (!f16) { ggml_free(ctx); return false; }
+        ggml_set_output(normed);   // read after this graph
+        normed_sent = ggml_cpy(ctx, normed, f16);
+        ggml_build_forward_expand(gf, normed_sent);
+    }
     // LUCE_DS4_DEVICE_TOPK=1: each token's top route_width + 2 candidates
     // (and the native set when protected experts are in play) come from the
     // device; the host orders them exactly as ds4_select_routed_experts would.
@@ -8427,7 +8466,7 @@ static bool eval_ds4_layer_range_hybrid_ffn(
         }
     }
     if (!device_ffn_input) {
-        route_graph.reset();
+        if (!dense_owner) route_graph.reset();   // the dense owner sends `normed` first
     } else {
         static bool logged_device_input = false;
         if (!logged_device_input) {
@@ -8551,6 +8590,21 @@ static bool eval_ds4_layer_range_hybrid_ffn(
         telemetry->route_select_us +=
             ds4_elapsed_us(route_select_t0, Ds4TimingClock::now());
     }
+    if (dense_owner) {
+        // This rank's experts need not wait for a large one to be out, where
+        // the routing arena, which holds it, persists.
+        std::string send_err;
+        if (!ds4_cluster_broadcast_ffn_input(*cluster_rt, backend, normed_host, normed_sent,
+                                             (size_t) n_embd * (size_t) n_tokens,
+                                             selected, weights, &send_err,
+                                             /*aside=*/persistent_owner_alloc) ||
+            (peer_part && !ds4_cluster_sum_ahead(*cluster_rt, backend, peer_part, peer_slot, &send_err))) {
+            std::fprintf(stderr, "[deepseek4-cluster] layer %d FFN input broadcast failed: %s\n",
+                         layer, send_err.c_str());
+            return false;
+        }
+        if (!device_ffn_input) route_graph.reset();
+    }
 
     MoeHybridConfig cfg = make_ds4_moe_hybrid_config(w);
     cfg.n_expert_used = route_width;
@@ -8566,11 +8620,11 @@ static bool eval_ds4_layer_range_hybrid_ffn(
     if (cluster_rt) {
         ds4_cluster_mask_routes(*cluster_rt, layer, selected.data(), weights.data(),
                                 route_width, n_tokens);
-        // Device join: rank 0's hot owner carries the shared expert, so the
-        // in-graph reduction counts it exactly once.
+        // Device join, or the dense owner: rank 0's hot owner carries the
+        // shared expert, so the reduction counts it exactly once.
         // A sliced shared expert is a partial on every rank instead.
-        if (!(cluster_device_join &&
-              (cluster_rt->rank() == 0 || w.cluster_shexp_ff_local > 0))) {
+        if (!(dense_owner || (cluster_device_join &&
+              (cluster_rt->rank() == 0 || w.cluster_shexp_ff_local > 0)))) {
             if (w.cluster_shexp_ff_local > 0) {
                 std::fprintf(stderr, "[deepseek4-cluster] layer %d: a sliced shared expert "
                              "needs the device join\n", layer);
@@ -8595,7 +8649,8 @@ static bool eval_ds4_layer_range_hybrid_ffn(
     // Cluster: a rank can end up with no active route in a layer (every one
     // of the 6 routes owned elsewhere). No evaluator is entered then; the
     // partial is zero and only the all-reduce and the shared expert below
-    // contribute.
+    // contribute. The dense owner still runs it for the shared expert its
+    // descriptor carries.
     int cluster_active_routes = -1;
     if (cluster_rt) {
         cluster_active_routes = 0;
@@ -8603,7 +8658,8 @@ static bool eval_ds4_layer_range_hybrid_ffn(
             if (id >= 0) ++cluster_active_routes;
         }
     }
-    const bool skip_local_experts = cluster_rt && !cluster_device_join && cluster_active_routes == 0;
+    const bool skip_local_experts = cluster_rt && !cluster_device_join && cluster_active_routes == 0 &&
+        !(dense_owner && desc.has_shared_expert());
     if (skip_local_experts) {
         out.assign((size_t)n_embd * (size_t)n_tokens, 0.0f);
     }
@@ -8625,12 +8681,12 @@ static bool eval_ds4_layer_range_hybrid_ffn(
                      layer, ok ? "ok" : "failed",
                      ds4_elapsed_us(owners_t0, Ds4TimingClock::now()) / 1000.0);
     }
-    if (!ok || !cluster_rt || cluster_device_join) return ok;
+    if (!ok || !cluster_rt || cluster_device_join || peer_part) return ok;
 
     // ── Cluster (per-layer path): reduce the routed partial, then add the shared expert ──
     // `out` is the host copy of this rank's routed partial [n_embd, n_tokens]
-    // (a cluster rank never takes the device_ffn_input / device-join
-    // branches). The all-reduce stages it through the runtime's device
+    // (a cluster rank without the device join never leaves it on the device).
+    // The all-reduce stages it through the runtime's device
     // scratch on the backend stream and waits, so the sum is identical on
     // every rank before HC-post consumes it.
     if (out.size() != (size_t) n_embd * (size_t) n_tokens) {
@@ -8640,14 +8696,17 @@ static bool eval_ds4_layer_range_hybrid_ffn(
         return false;
     }
     std::string cluster_err;
+    const bool keep_sum = dense_owner && sum_on_device;
     if (!ds4_cluster_allreduce_layer_host(
             *cluster_rt, backend, out.data(),
-            n_embd, n_tokens, layer, telemetry, &cluster_err)) {
+            n_embd, n_tokens, layer, telemetry, &cluster_err, /*read_back=*/!keep_sum)) {
         std::fprintf(stderr, "[deepseek4-cluster] layer %d all-reduce failed: %s\n",
                      layer, cluster_err.c_str());
         return false;
     }
-    if (shared_desc.has_shared_expert()) {
+    if (keep_sum) *sum_on_device = true;
+    // The dense owner's partial already carried it.
+    if (shared_desc.has_shared_expert() && !dense_owner) {
         if (normed_host.empty()) {
             std::fprintf(stderr,
                          "[deepseek4-cluster] layer %d: shared expert needs the host "
@@ -10834,6 +10893,8 @@ struct Ds4PrefillPipelineSlot {
     int first = 0;
     ggml_tensor * device_residual = nullptr;
     DeepSeek4PrefillHcPostGraph * post = nullptr;
+    Ds4ClusterRuntime * peer = nullptr;  // a dense owner's: the sum at peer_mark
+    int peer_mark = 0;
 };
 
 struct Ds4PrefillPipeline {
@@ -10874,7 +10935,13 @@ static bool ds4_pipeline_finish(Ds4PrefillPipelineSlot & p, ggml_backend_t backe
     if (!p.pending) return true;
     p.pending = false;
     std::string err;
-    if (!p.cold.wait(&err)) {
+    const bool cold_ok = p.cold.wait(&err);
+    if (!cold_ok || (p.peer && !p.peer->comm->wait_aside(p.peer_mark, p.peer->cfg->timeout_ms, &err))) {
+        // Its sum, started aside, is out (or given up) before the arenas are freed.
+        if (!cold_ok && p.peer) {
+            std::string ignored;
+            p.peer->comm->wait_aside(p.peer_mark, p.peer->cfg->timeout_ms, &ignored);
+        }
         std::fprintf(stderr, "[deepseek4] pipelined cold FFN failed layer %d: %s\n", p.layer, err.c_str());
         return false;
     }
@@ -10910,6 +10977,12 @@ static bool ds4_pipeline_finish_all(Ds4PrefillPipeline & pipe, ggml_backend_t ba
         } else {
             std::string ignored;
             slot->cold.wait(&ignored);
+            // Its sum and the last input run on the communicator's own stream:
+            // out, or given up at the deadline, before the arenas are freed.
+            if (slot->pending && slot->peer) {
+                slot->peer->comm->wait_aside(slot->peer_mark, slot->peer->cfg->timeout_ms, &ignored);
+                ds4_cluster_ffn_input_sent(*slot->peer);
+            }
             slot->pending = false;
         }
     }
@@ -10987,6 +11060,119 @@ struct Ds4EngramReadAhead {
     }
 };
 
+// Dense-owner split, expert-only rank: one layer. Rank 0's FFN input and routes
+// arrive, this rank's experts run on them, and the two ranks' outputs are
+// summed, for rank 0 alone to use.
+static bool ds4_expert_only_ffn(
+        ggml_backend_t backend,
+        const DeepSeek4Weights & w,
+        int layer,
+        int n_tokens,
+        MoeHybridStorage & hybrid,
+        Ds4ClusterRuntime & rt,
+        DeepSeek4StepTelemetry * telemetry) {
+    const int n_embd = w.n_embd;
+    const int route_width = ds4_effective_expert_count(w);
+    const size_t n_normed = (size_t) n_embd * (size_t) n_tokens;
+    std::vector<float> normed, out;
+    std::vector<int32_t> selected((size_t) route_width * (size_t) n_tokens);
+    std::vector<float> weights(selected.size());
+    std::string err;
+    if (!ds4_cluster_broadcast_ffn_input(rt, backend, normed, nullptr, n_normed,
+                                         selected, weights, &err)) {
+        std::fprintf(stderr, "[deepseek4-cluster] layer %d FFN input broadcast failed: %s\n",
+                     layer, err.c_str());
+        return false;
+    }
+    ds4_cluster_mask_routes(rt, layer, selected.data(), weights.data(), route_width, n_tokens);
+
+    if (std::all_of(selected.begin(), selected.end(), [](int32_t id) { return id < 0; })) {
+        out.assign(n_normed, 0.0f);
+    } else {
+        // A large input arrived on the device (rt.scratch_f32). The packed
+        // expert batch reads it there; the token sub-batches need it on the host.
+        ggml_context * view_ctx = nullptr;
+        ggml_tensor * normed_dev = nullptr;
+        if (normed.empty() && rt.scratch_f32) {
+            if (moe_expert_major_prefill_enabled(n_tokens)) {
+                view_ctx = ds4_band_view_ctx();
+                normed_dev = n_normed >= rt.ffn_input_f16_min
+                    ? ds4_cluster_f16_scratch(rt, backend, view_ctx, n_embd, n_tokens)
+                    : view_ctx ? ggml_view_2d(view_ctx, rt.scratch_f32, n_embd, n_tokens,
+                                              sizeof(float) * (size_t) n_embd, 0) : nullptr;
+                if (normed_dev && ggml_backend_view_init(normed_dev) != GGML_STATUS_SUCCESS) normed_dev = nullptr;
+            }
+            if (!normed_dev && n_normed >= rt.ffn_input_f16_min) {
+                // It crossed as F16, which only the packed expert batch reads.
+                std::fprintf(stderr, "[deepseek4-cluster] layer %d: an F16 FFN input of %d tokens has "
+                             "no F16 path here\n", layer, n_tokens);
+                if (view_ctx) ggml_free(view_ctx);
+                return false;
+            }
+            if (!normed_dev) {
+                normed.resize(n_normed);
+                ggml_backend_tensor_get(rt.scratch_f32, normed.data(), 0, sizeof(float) * n_normed);
+            }
+        }
+        MoeHybridConfig cfg = make_ds4_moe_hybrid_config(w);
+        cfg.n_expert_used = route_width;
+        // This rank loaded no shared expert, so the descriptor holds none.
+        const MoeLayerDesc desc = make_ds4_moe_layer_desc(w.layers[(size_t) layer]);
+        ggml_gallocr_t * alloc = n_tokens >= 512 ? &hybrid.prefill_hot_alloc : nullptr;
+        const bool ok = eval_ds4_hybrid(
+            backend, hybrid.cpu_backend, cfg, desc, &hybrid, hybrid.layers[(size_t) layer], nullptr,
+            layer, n_embd, route_width, normed_dev ? nullptr : normed.data(),
+            selected.data(), weights.data(), n_tokens, out, alloc, nullptr,
+            nullptr, nullptr, telemetry, normed_dev);
+        if (view_ctx) ggml_free(view_ctx);
+        if (!ok) return false;
+    }
+    if (out.size() != n_normed ||
+        !ds4_cluster_allreduce_layer_host(rt, backend, out.data(), n_embd, n_tokens, layer,
+                                          telemetry, &err, /*read_back=*/false)) {
+        std::fprintf(stderr, "[deepseek4-cluster] layer %d all-reduce failed: %s\n",
+                     layer, err.c_str());
+        return false;
+    }
+    return true;
+}
+
+// Dense-owner split, expert-only rank: the forward. Attention, the residual,
+// Engram and the output head are rank 0's; this rank adds its experts to each
+// layer, in the same order.
+static bool ds4_expert_only_step(
+        ggml_backend_t backend,
+        const DeepSeek4Weights & w,
+        DeepSeek4Cache & cache,
+        MoeHybridStorage * moe_hybrid,
+        int n_tokens,
+        int kv_start,
+        int layer_begin,
+        int layer_end,
+        std::vector<float> * out_logits,
+        Ds4VerifyHooks * verify_hooks,
+        DeepSeek4StepTelemetry * telemetry) {
+    if (!moe_hybrid) return false;
+    for (int il = layer_begin; il < layer_end; ++il) {
+        if (!ds4_expert_only_ffn(backend, w, il, n_tokens, *moe_hybrid, *cache.cluster_rt, telemetry)) {
+            return false;
+        }
+    }
+    // It adopts every token rank 0 picks: callers get scores of the usual
+    // size, all zero, and no captured features.
+    if (out_logits && layer_end >= w.n_layer) {
+        out_logits->assign((size_t) w.n_vocab, 0.0f);
+        if (verify_hooks && verify_hooks->all_logits_out) {
+            verify_hooks->all_logits_out->assign((size_t) w.n_vocab * (size_t) n_tokens, 0.0f);
+        }
+    }
+    for (int il = layer_begin; il < layer_end; ++il) {
+        ds4_advance_comp_counters(w, cache, il, kv_start + n_tokens);
+    }
+    cache.cur_pos = kv_start + n_tokens;
+    return true;
+}
+
 bool deepseek4_step_layer_range(
         ggml_backend_t backend,
         int device,
@@ -11048,6 +11234,10 @@ bool deepseek4_step_layer_range(
     // carries one in-graph all-reduce per MoE layer once the communicator is
     // attached; otherwise the per-layer loop below reduces host-side.
     const bool cluster_mode = cache.cluster_rt != nullptr;
+    // Dense-owner split (--cluster-dense-rank): rank 0 runs the layers as a
+    // single box does and sends each one's FFN input; the expert-only rank
+    // keeps no residual of its own.
+    const bool dense_split = cluster_mode && ds4_cluster_dense_mode(*cache.cluster_rt);
     const bool cluster_fused_ok =
         !cluster_mode || ds4_cluster_fused_graph_available(cache.cluster_rt);
     const bool fused_hybrid_ready =
@@ -11073,14 +11263,18 @@ bool deepseek4_step_layer_range(
         (!moe_hybrid || fused_hybrid_ready) &&
         n_tokens >= 2 && fused_verify_width_ok && verify_hooks &&
         layer_begin == 0 && is_last_shard && out_logits &&
-        ds4_backend_is_gpu(backend) && ds4_fused_verify_enabled();
+        ds4_backend_is_gpu(backend) && ds4_fused_verify_enabled() &&
+        // Both ranks of a dense-owner split run the same chunks, and one has
+        // this graph: it decides none, only runs a verify batch that neither
+        // rank splits (decode_tokenwise_verify).
+        (!dense_split || (w.hc_staggered_pre && verify_hooks->all_logits_out && allow_decode_graph_reuse));
     // Fused verify has many preconditions and declining any of them is
     // invisible: the request still decodes, still reports a healthy acceptance
     // rate, and only the throughput differs. Name the failed condition once so
     // a slow DSpark run can be attributed from the log instead of guessed at.
     // (No run has yet tripped this on gfx1151 — it is here so that the next
     // "spec decode is slow" report starts from evidence.)
-    if (ds4_fused_verify_enabled() && !fused_verify_candidate &&
+    if (ds4_fused_verify_enabled() && !fused_verify_candidate && !dense_split &&
         n_tokens >= 2 && layer_begin == 0 && is_last_shard) {
         static bool warned = false;
         if (!warned) {
@@ -11106,9 +11300,10 @@ bool deepseek4_step_layer_range(
     // Mixed-owner (hybrid) batched prefill: host hyper-connections per token,
     // one attention graph and one routed-expert pass per layer for the batch.
     // Sparse prefill uses the indexer's top-k on ratio-4 layers; dense prefill
-    // attends to every visible compressed row.
+    // attends to every visible compressed row. A verify batch without the fused
+    // graph (a dense-owner split) is not one: it runs token by token (below).
     const bool heterogeneous_batched_prefill =
-        !fused_verify_candidate && moe_hybrid &&
+        !fused_verify_candidate && !(dense_split && w.hc_staggered_pre && verify_batch) && moe_hybrid &&
         cache.prefill_mode != PrefillAttentionMode::Exact &&
         n_tokens > 4 && n_tokens <= DS4_MAX_LAYER_MAJOR_PREFILL_TOKENS &&
         ((layer_begin == 0 && is_last_shard) || cache.layer_major_band) &&
@@ -11263,6 +11458,11 @@ bool deepseek4_step_layer_range(
     const DeepSeek4RoctxRange roctx_range(
         "ds4.layer_range",
         {roctx_phase, n_tokens, layer_begin, layer_end, device});
+
+    if (dense_split && ds4_cluster_is_expert_only_rank(*cache.cluster_rt)) {
+        return ds4_expert_only_step(backend, w, cache, moe_hybrid, n_tokens, kv_start,
+                                    layer_begin, layer_end, out_logits, verify_hooks, telemetry);
+    }
 
     // Initialize HC state.
     // First shard (layer_begin=0): embed is token embeddings [n_embd × n_tokens],
@@ -11463,6 +11663,15 @@ bool deepseek4_step_layer_range(
             scratch.hash_expert_ids, embed, n_tokens, kv_start, *out_logits, token_ids,
             fused_graph_hooks, telemetry, fused_hybrid_ready ? moe_hybrid : nullptr,
             routing_stats);
+        if (dense_split && cache.cluster_rt->fast && cache.cluster_rt->fast->failed()) {
+            cache.cluster_rt->node_error = "fast reduce stalled";   // no sum came back
+        }
+        static bool path_told[2] = {};
+        if (dense_split && vrc >= 0 && !path_told[vrc > 0]) {
+            path_told[vrc > 0] = true;
+            std::fprintf(stderr, "[deepseek4-cluster] rank 0 decodes %s\n", vrc > 0
+                ? "through the fused graph" : "layer by layer: the fused graph could not be built");
+        }
         if (cluster_mode && !cache.cluster_rt->node_error.empty()) {
             std::fprintf(stderr, "[deepseek4-cluster] in-graph collective failed: %s\n",
                          cache.cluster_rt->node_error.c_str());
@@ -11484,8 +11693,9 @@ bool deepseek4_step_layer_range(
         // above because the fused graph models that boundary explicitly. If
         // graph construction was unavailable, fail closed instead of running
         // an unsafe dynamic batch or silently degrading into q=3 + q=1.
-        if ((first_chunk > 0 && first_chunk < n_tokens) ||
-            n_tokens > DS4_CONSERVATIVE_VERIFY_MAX_TOKENS) {
+        // (A dense-owner split's chunks are all safe on the per-layer path.)
+        if (!dense_split && ((first_chunk > 0 && first_chunk < n_tokens) ||
+                             n_tokens > DS4_CONSERVATIVE_VERIFY_MAX_TOKENS)) {
             std::fprintf(stderr,
                          "[ds4-fused-verify] safe graph unavailable for q=%d\n",
                          n_tokens);
@@ -11556,8 +11766,9 @@ bool deepseek4_step_layer_range(
     // The band's keys hold every Engram layer's rows: one broadcast per band.
     uint8_t * keys_shared = band_engram_keys && range_has_engram && layer_major_band
         ? layer_major_band->engram_keys_shared : nullptr;
-    if (cache.cluster_rt && range_has_engram && !(keys_shared && *keys_shared)) {
+    if (cache.cluster_rt && !dense_split && range_has_engram && !(keys_shared && *keys_shared)) {
         // Engram tables live on rank 0: its rows replace every other rank's.
+        // (A dense-owner split's expert-only rank has no use for them.)
         const auto bcast_t0 = Ds4TimingClock::now();
         std::string bcast_err;
         if (!ds4_cluster_broadcast_host(*cache.cluster_rt, backend, engram_keys_mut.data(),
@@ -11650,8 +11861,11 @@ bool deepseek4_step_layer_range(
                 fused_decode_graph_cache, backend, w,
                 hc_layer_weights_range, hc_output_weights_range) ||
             !build_prefill_hc_post_graph(
-                prefill_hc_post_graph, backend, w, n_tokens) ||
-            (moe_hybrid && !build_prefill_hc_post_graph(
+                prefill_hc_post_graph, backend, w, n_tokens, /*owner_join=*/false, cache.cluster_rt) ||
+            // A dense-owner split sums the owners in host memory (below),
+            // unless pipelined.
+            (moe_hybrid && (!dense_split || (layer_major_band && layer_major_band->pipeline)) &&
+             !build_prefill_hc_post_graph(
                 prefill_moe_hc_post_graph, backend, w, n_tokens,
                 /*owner_join=*/true, cache.cluster_rt))) {
             std::fprintf(stderr,
@@ -12583,6 +12797,7 @@ bool deepseek4_step_layer_range(
                 hash_routing_tables_range[(size_t)il].loaded;
             ggml_tensor * ffn_out = nullptr;
             bool ffn_device_join = false;
+            bool ffn_sum_on_device = false;
             MoeHybridDeviceOutputs owner_outputs;
             if (moe_hybrid) {
                 const MoeHybridLayerStorage & layer_storage =
@@ -12623,9 +12838,18 @@ bool deepseek4_step_layer_range(
                     (cold_stack->ne[2] == w.n_expert ||
                      (moe_split_owner_device_join_enabled() &&
                       cold_stack->ne[2] > 0));
+                // Dense-owner split: rank 0 joins its owners and the other
+                // rank's partial here only in a block it defers (the sum is
+                // waited for in ds4_pipeline_finish); else it sums them from
+                // host memory.
                 ffn_device_join =
                     use_backend_prefill_hc && ffn_in_backend &&
                     local_expert_runtime &&
+                    // A sum that fits a fast-reduce row is not summed ahead.
+                    (!dense_split || (pipe && layer_storage.n_streamed == 0 &&
+                                      (size_t) n_embd * n_tokens > (size_t) cache.cluster_rt->fast_max_elems &&
+                                      cache.layer_major_band->device_residual && !out_logits &&
+                                      !capture_requested(il) && il + 1 == layer_end)) &&
                     prefill_moe_hc_post_graph.valid() &&
                     ffn_device_join_possible;
                 if (ffn_device_join) {
@@ -12663,7 +12887,10 @@ bool deepseek4_step_layer_range(
                         ffn_out_host, telemetry,
                         ffn_device_join ? &owner_outputs : nullptr,
                         kv_start, image_batch ? image_spans : vision::ImageSpanView{},
-                        cache.cluster_rt);
+                        cache.cluster_rt,
+                        dense_split && use_backend_prefill_hc ? &ffn_sum_on_device : nullptr,
+                        dense_split && ffn_device_join ? prefill_moe_hc_post_graph.block_out_peer : nullptr,
+                        alt_graph_slot);
                 if (!ffn_eval_ok) {
                     if (pipe) ds4_pipeline_finish_all(*pipe, backend, false);
                     std::fprintf(stderr,
@@ -12671,7 +12898,7 @@ bool deepseek4_step_layer_range(
                                  il);
                     return false;
                 }
-                ffn_deferred = defer_ffn && slot->cold.pending();
+                ffn_deferred = defer_ffn && (slot->cold.pending() || dense_split);
             } else {
                 if (hash_routed) {
                     const int n_used = n_expert_used;
@@ -12751,7 +12978,12 @@ bool deepseek4_step_layer_range(
                     ggml_backend_tensor_copy(
                         hc_state_backend, hc_post_graph.residual_hc);
                 }
-                if (!ffn_device_join) {
+                if (ffn_sum_on_device) {
+                    if (!ds4_cluster_copy_scratch(*cache.cluster_rt, hc_post_graph.block_out)) {
+                        std::fprintf(stderr, "[deepseek4-cluster] layer %d FFN sum copy failed\n", il);
+                        return false;
+                    }
+                } else if (!ffn_device_join) {
                     ggml_backend_tensor_set(
                         hc_post_graph.block_out,
                         ffn_out_host.data(), 0,
@@ -12768,6 +13000,8 @@ bool deepseek4_step_layer_range(
                     slot.first = cache.layer_major_band->selection_first;
                     slot.device_residual = cache.layer_major_band->device_residual;
                     slot.post = &hc_post_graph;
+                    slot.peer = dense_split ? cache.cluster_rt : nullptr;
+                    slot.peer_mark = kDs4ClusterSumMark + alt_graph_slot;
                     hc_state_backend = nullptr;
                 } else {
                 const auto hc_post_ffn_t0 = Ds4TimingClock::now();
@@ -13004,12 +13238,32 @@ size_t deepseek4_layer_major_residual_rows(size_t free_b, size_t row_bytes) {
     return (free_b - DS4_LAYER_MAJOR_RESIDUAL_HEADROOM - 1) / row_bytes;
 }
 
-int deepseek4_layer_major_device_rows(int device, const DeepSeek4Weights & w) {
+size_t deepseek4_dense_pipeline_bytes(const DeepSeek4Cache & cache, const DeepSeek4Weights & w,
+                                      const std::vector<int> & bands) {
+    const int n = deepseek4_prefill_pipeline_bands();
+    if (n <= 0 || !cache.cluster_rt || !ds4_cluster_is_dense_owner(*cache.cluster_rt) ||
+        !ds4_cluster_prefill_pipeline_enabled(bands)) {
+        return 0;
+    }
+    // The arenas and the sums' scratch are kept and only grow: count the rows
+    // beyond those they were last sized for.
+    const DeepSeek4PrefillHcPostGraph * kept =
+        cache.layer_range_cache ? &cache.layer_range_cache->prefill_moe_hc_post_graph_alt : nullptr;
+    const size_t held = kept && kept->sg.alloc ? (size_t) kept->arena_rows : 0;
+    const std::vector<int> blocks = deepseek4_pipeline_parts(bands, n);
+    const size_t rows = (size_t) *std::max_element(blocks.begin(), blocks.end());
+    if (rows <= held) return 0;
+    // Two blocks, each with both HC-post graphs: the residual in and out, and
+    // one block output or three. And the sums' scratch, 6 bytes a float.
+    return (rows - held) * (size_t) w.n_embd * (2 * (4 * (size_t) w.n_hc + 4) * sizeof(float) + 6);
+}
+
+int deepseek4_layer_major_device_rows(int device, const DeepSeek4Weights & w, size_t reserve) {
     if (!ds4_layer_major_device_residual_requested() || device < 0) return 0;
     size_t free_b = 0, total_b = 0;
     ggml_backend_cuda_get_device_memory(device, &free_b, &total_b);
     const size_t rows = deepseek4_layer_major_residual_rows(
-        free_b, (size_t) w.n_hc * (size_t) w.n_embd * sizeof(float));
+        free_b - std::min(free_b, reserve), (size_t) w.n_hc * (size_t) w.n_embd * sizeof(float));
     return (int) std::min<size_t>(rows, (size_t) std::numeric_limits<int>::max());
 }
 
@@ -13052,7 +13306,12 @@ bool deepseek4_prefill_layer_major(
     ggml_context * resid_ctx = nullptr;
     ggml_backend_buffer_t resid_buf = nullptr;
     ggml_tensor * device_residual = nullptr;
-    if (ds4_layer_major_device_residual_requested() && device >= 0) {
+    // A dense-owner split's expert-only rank runs the same bands without a
+    // residual or Engram rows (ds4_expert_only_step).
+    const bool expert_only = cache.cluster_rt && ds4_cluster_is_expert_only_rank(*cache.cluster_rt);
+    const bool dense_room = cache.cluster_rt && n_tokens <= deepseek4_layer_major_device_rows(
+        device, w, deepseek4_dense_pipeline_bytes(cache, w, bands));
+    if (ds4_layer_major_device_residual_requested() && device >= 0 && !expert_only) {
         const size_t bytes = (size_t) n_tokens * hc_dim * sizeof(float);
         size_t free_b = 0, total_b = 0;
         ggml_backend_cuda_get_device_memory(device, &free_b, &total_b);
@@ -13079,7 +13338,7 @@ bool deepseek4_prefill_layer_major(
         ggml_context * ctx; ggml_backend_buffer_t buf;
         ~ResidualRelease() { if (buf) ggml_backend_buffer_free(buf); if (ctx) ggml_free(ctx); }
     } residual_release{resid_ctx, resid_buf};
-    std::vector<float> residual(device_residual ? 0 : (size_t) n_tokens * hc_dim);
+    std::vector<float> residual(device_residual || expert_only ? 0 : (size_t) n_tokens * hc_dim);
     std::vector<float> pre((size_t) n_tokens * (size_t) n_hc, 0.0f);
     for (int t = 0; t < n_tokens; ++t) pre[(size_t) t * n_hc] = 1.0f;
     // Each band hashes its Engram rows from the tokens before it, whatever
@@ -13108,8 +13367,14 @@ bool deepseek4_prefill_layer_major(
         ? deepseek4_pipeline_parts(bands, pipeline_bands)
         : bands;
     Ds4PrefillPipeline pipeline_state;
-    bool pipelined = pipeline_requested && cluster_pipeline && device_residual && !cache.pipeline_off;
-    if (cluster_multi && pipeline_requested && cluster_pipeline) {
+    // Dense-owner split: rank 0 pipelines where it has the room. Rank 1 cannot
+    // tell: the exchanges and their order are the same either way.
+    const bool dense_split = cluster_multi && ds4_cluster_dense_mode(*cache.cluster_rt);
+    const int max_rows = *std::max_element(run_bands.begin(), run_bands.end());
+    bool pipelined = pipeline_requested && cluster_pipeline && device_residual && !cache.pipeline_off &&
+        (!dense_split || (dense_room && cache.cluster_rt->comm && moe_split_owner_device_join_enabled() &&
+                          cache.cluster_rt->ensure_scratch(backend, (size_t) max_rows * n_embd, nullptr)));
+    if (cluster_multi && !dense_split && pipeline_requested && cluster_pipeline) {
         std::vector<int32_t> flags;
         std::string agree_err;
         if (!ds4_cluster_allgather_i32(*cache.cluster_rt, backend, pipelined ? 1 : 0, flags, &agree_err)) {
@@ -13120,14 +13385,16 @@ bool deepseek4_prefill_layer_major(
         if (flags.empty()) pipelined = false;
     }
     {
-        static bool logged = false;
-        if (pipeline_requested && !logged) {
-            logged = true;
+        // Once; a dense owner's again whenever it changes (it depends on room).
+        static int logged = -1;
+        if (pipeline_requested && !expert_only && (logged < 0 || (dense_split && logged != (int) pipelined))) {
+            logged = (int) pipelined;
             std::fprintf(stderr, "[deepseek4] layer-major prefill pipeline %s (%zu bands)\n",
                          pipelined ? "active"
                          : !cluster_pipeline ? "inactive (cluster bands too short)"
                          : !device_residual ? "inactive (needs the device residual)"
-                                            : "inactive (off after a failed prefill)",
+                         : dense_split ? "inactive (no room, or no device join)"
+                                       : "inactive (off after a failed prefill)",
                          run_bands.size());
         }
     }
@@ -13136,8 +13403,6 @@ bool deepseek4_prefill_layer_major(
     band.selection_columns = n_tokens;
     band.device_residual = device_residual;
     if (pipelined && run_bands.size() >= 2) {
-        int max_rows = 0;
-        for (int c : run_bands) max_rows = std::max(max_rows, c);
         if (pipeline_state.init(moe_hybrid->cold_backend, n_embd, max_rows)) {
             band.pipeline = &pipeline_state;
         } else {
@@ -13150,7 +13415,7 @@ bool deepseek4_prefill_layer_major(
     Ds4EngramReadAhead engram_ahead;
     std::vector<std::vector<float>> & band_keys = engram_ahead.keys;
     std::vector<uint8_t> band_keys_shared(run_bands.size(), 0);
-    if (ds4_engram_on_device() && w.engram_runtime && token_ids) {
+    if (ds4_engram_on_device() && w.engram_runtime && token_ids && !expert_only) {
         engram_ahead.start(w, context_before, token_ids, kv_start, run_bands);
     }
     std::vector<float> band_pre, band_out;
@@ -13178,7 +13443,7 @@ bool deepseek4_prefill_layer_major(
             band.engram_keys_shared = band_keys.empty() ? nullptr : &band_keys_shared[bi];
             cache.layer_major_band = &band;
             const float * input = il == 0 ? embed + (size_t) first * n_embd
-                                : device_residual ? nullptr
+                                : device_residual || expert_only ? nullptr
                                                   : residual.data() + (size_t) first * hc_dim;
             ok = deepseek4_step_layer_range(
                 backend, device, w, cache, band_out, input, count, pos, il, il + 1,
@@ -13186,12 +13451,12 @@ bool deepseek4_prefill_layer_major(
                 /*allow_decode_graph_reuse=*/true, /*verify_hooks=*/nullptr,
                 moe_hybrid, expert_runtime, routing_stats);
             cache.layer_major_band = nullptr;
-            if (!ok || band_out.size() != (size_t) count * hc_dim) {
+            if (!ok || (!expert_only && band_out.size() != (size_t) count * hc_dim)) {
                 std::fprintf(stderr, "[deepseek4] layer-major prefill failed at layer %d pos %d\n", il, pos);
                 ok = false;
                 break;
             }
-            if (!device_residual) {
+            if (!device_residual && !expert_only) {
                 std::memcpy(residual.data() + (size_t) first * hc_dim, band_out.data(),
                             band_out.size() * sizeof(float));
             }
@@ -13212,7 +13477,7 @@ bool deepseek4_prefill_layer_major(
         if (device_residual) {
             ok = ds4_residual_rows_copy(device_residual, first, rows, tail->residual.data(),
                                         /*to_device=*/false);
-        } else {
+        } else if (!expert_only) {
             std::memcpy(tail->residual.data(), residual.data() + (size_t) first * hc_dim,
                         sizeof(float) * tail->residual.size());
         }

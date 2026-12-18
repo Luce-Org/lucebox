@@ -239,6 +239,10 @@ static void print_usage(const char * prog) {
         "                       and may change generated tokens)\n"
         "  --cluster-rank <r>           This box's rank in [0, N); rank 0 serves HTTP\n"
         "  --cluster-size <N>           Number of ranks (2..8)\n"
+        "  --cluster-dense-rank <0|-1>  Mixed pair: 0 makes rank 0 (the head and only sampler)\n"
+        "                               own all attention and the whole shared expert; other\n"
+        "                               ranks hold routed experts only and need no\n"
+        "                               --expert-device (default: -1 = matched pair)\n"
         "  --cluster-head <host:port>   Control endpoint; rank 0 binds, workers connect\n"
         "  --cluster-ifname <if>        RoCE interface -> NCCL_SOCKET_IFNAME\n"
         "  --cluster-ib-hca <hca[:port]>  RDMA device -> NCCL_IB_HCA\n"
@@ -857,6 +861,8 @@ static int parse_model_options(int argc, char ** argv, ModelOptions & model,
             std::string err;
             if (std::strcmp(flag, "--cluster-rank") == 0) {
                 if (!int_value(bargs.cluster.rank)) return 2;
+            } else if (std::strcmp(flag, "--cluster-dense-rank") == 0) {
+                if (!int_value(bargs.cluster.dense_rank)) return 2;
             } else if (std::strcmp(flag, "--cluster-size") == 0) {
                 if (!int_value(bargs.cluster.size)) return 2;
             } else if (std::strcmp(flag, "--cluster-head") == 0 && i + 1 < argc) {
@@ -2161,14 +2167,32 @@ static int load_model(ModelOptions & model, LoadedModel & loaded, bool multi_mod
     // restore points and snapshots are not shipped between ranks, so every
     // snapshot cache stays off on a cluster rank.
     const luce::cluster::ClusterConfig cluster_cfg = bargs.cluster;
-    if (cluster_cfg.enabled() || cluster_cfg.rank >= 0) {
+    if (cluster_cfg.enabled() || cluster_cfg.rank >= 0 || cluster_cfg.dense_rank != -1) {
         if (!cluster_cfg.enabled()) {
-            std::fprintf(stderr, "[server] --cluster-rank requires --cluster-size\n");
+            std::fprintf(stderr, "[server] %s requires --cluster-size\n",
+                         cluster_cfg.rank >= 0 ? "--cluster-rank" : "--cluster-dense-rank");
             return 2;
         }
         const std::string cluster_error = cluster_cfg.validate();
         if (!cluster_error.empty()) {
             std::fprintf(stderr, "[server] %s\n", cluster_error.c_str());
+            return 2;
+        }
+        // Rank 0 reloads alone after PFlash scoring and keeps the prompt
+        // chunks both ranks agreed at start-up; a drafter left on its device
+        // could leave too little room for them.
+        if (cluster_cfg.dense_rank == 0 && sconfig.pflash &&
+            sconfig.draft_residency == DraftResidencyPolicy::Persistent) {
+            std::fprintf(stderr,
+                "[server] PFlash with --cluster-dense-rank 0 needs the drafter released after "
+                "each prompt: --draft-residency persistent keeps it on the device while rank 0 "
+                "keeps the prompt chunks agreed with rank 1\n");
+            return 2;
+        }
+        // Rank 1 holds no second owner, so it refuses every picture request
+        // that rank 0 would start.
+        if (cluster_cfg.dense_rank == 0 && bargs.mmproj_path) {
+            std::fprintf(stderr, "[server] --mmproj is not supported with --cluster-dense-rank 0\n");
             return 2;
         }
         sconfig.prefix_cache_cap = 0;

@@ -75,6 +75,15 @@ std::string ClusterConfig::validate() const {
     if (gid_index < -1) {
         return "--cluster-gid-index must be non-negative, got " + std::to_string(gid_index);
     }
+    if (dense_rank != -1 && dense_rank != 0) {
+        return "--cluster-dense-rank must be 0 or -1 (off): rank 0 is the head and the only "
+               "sampler, so only rank 0 can own the dense work; got " +
+               std::to_string(dense_rank);
+    }
+    if (dense_rank == 0 && size != 2) {
+        return "--cluster-dense-rank 0 joins exactly two boxes (--cluster-size 2), got " +
+               std::to_string(size);
+    }
     if (replicate_hot < 0) {
         return "--cluster-replicate-hot must be non-negative, got " + std::to_string(replicate_hot);
     }

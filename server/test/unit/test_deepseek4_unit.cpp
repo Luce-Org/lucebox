@@ -26,8 +26,11 @@
 #include "common/moe_hybrid_expert_cache.h"
 #include "deepseek4/deepseek4_dspark.h"
 #include "deepseek4/deepseek4_engram.h"
+#include "deepseek4/deepseek4_cluster.h"
 
+#include <condition_variable>
 #include <filesystem>
+#include <mutex>
 #include <memory>
 #include <random>
 #include <sstream>
@@ -9288,6 +9291,239 @@ static void test_paged_cache_allocation(ggml_backend_t backend) {
     std::fprintf(stderr, " done\n");
 }
 
+// ─── Cluster: --cluster-dense-rank (mixed pair) ─────────────────────────
+// GPU-free: the backend is never initialised; the start-up agreement is
+// driven directly over a two-rank host-memory communicator.
+
+static luce::cluster::ClusterConfig ds4_cluster_test_config(int rank, int dense_rank) {
+    luce::cluster::ClusterConfig c;
+    c.size = 2;
+    c.rank = rank;
+    c.head_host = "127.0.0.1";
+    c.dense_rank = dense_rank;
+    return c;
+}
+
+// Two ranks in one process, exchanging through host memory: a stand-in for
+// RCCL under the host collectives of deepseek4_cluster.cpp, which run without
+// a GPU on a CPU backend (no device stream; the scratch buffer is host
+// memory). Every call is recorded per rank. A rank left alone times out with
+// an error instead of hanging.
+struct PairCommHub {
+    std::mutex m;
+    std::condition_variable cv;
+    std::vector<uint8_t> payload[2];
+    bool posted[2] = {false, false};
+    std::vector<uint8_t> result;
+    bool result_ok = false;
+    uint64_t round = 0;
+    std::vector<std::string> calls[2];
+};
+
+class PairComm final : public luce::cluster::IClusterComm {
+public:
+    PairComm(PairCommHub & hub, int rank) : hub_(hub), rank_(rank) {}
+    int rank() const override { return rank_; }
+    int size() const override { return 2; }
+    bool allreduce_sum_f32(void * p, size_t n, luce::cluster::DeviceStream, std::string * err) override {
+        return exchange("allreduce_sum_f32 n=" + std::to_string(n), p, n * sizeof(float), -1, err);
+    }
+    bool allreduce_sum_bf16_compressed(void *, size_t n, void *, luce::cluster::DeviceStream,
+                                       std::string * err) override {
+        record("allreduce_sum_bf16_compressed n=" + std::to_string(n));
+        if (err) *err = "not used here";
+        return false;
+    }
+    bool broadcast_bytes(void * p, size_t bytes, int root, luce::cluster::DeviceStream,
+                         std::string * err) override {
+        return exchange("broadcast_bytes root=" + std::to_string(root) + " bytes=" +
+                        std::to_string(bytes), p, bytes, root, err);
+    }
+    bool broadcast_host_i32(int32_t *, size_t count, int root, std::string * err) override {
+        record("broadcast_host_i32 root=" + std::to_string(root) + " n=" + std::to_string(count));
+        if (err) *err = "not used here";
+        return false;
+    }
+    bool barrier(std::string *) override { record("barrier"); return true; }
+    bool wait_stream(luce::cluster::DeviceStream, uint32_t, std::string *) override {
+        record("wait_stream");
+        return true;
+    }
+    void abort() override {}
+    bool async_error(std::string *) const override { return false; }
+    luce::cluster::ClusterCommStats stats() const override { return {}; }
+    void reset_stats() override {}
+    const char * backend_name() const override { return "pair"; }
+
+private:
+    void record(const std::string & call) {
+        std::lock_guard<std::mutex> lk(hub_.m);
+        hub_.calls[rank_].push_back(call);
+    }
+    // root < 0: f32 sum; else the root's bytes.
+    bool exchange(const std::string & call, void * p, size_t bytes, int root, std::string * err) {
+        std::unique_lock<std::mutex> lk(hub_.m);
+        hub_.calls[rank_].push_back(call);
+        const uint64_t round = hub_.round;
+        hub_.payload[rank_].assign((const uint8_t *) p, (const uint8_t *) p + bytes);
+        hub_.posted[rank_] = true;
+        hub_.cv.notify_all();
+        const bool joined = hub_.cv.wait_for(lk, std::chrono::seconds(10), [&] {
+            return hub_.round != round || (hub_.posted[0] && hub_.posted[1]);
+        });
+        if (!joined) {
+            hub_.posted[rank_] = false;
+            if (err) *err = "pair comm: the other rank did not join " + call;
+            return false;
+        }
+        if (hub_.round == round) {
+            const auto & a = hub_.payload[0];
+            const auto & b = hub_.payload[1];
+            hub_.result_ok = a.size() == b.size();
+            hub_.result = root >= 0 ? hub_.payload[root] : a;
+            if (hub_.result_ok && root < 0) {
+                float * out = (float *) hub_.result.data();
+                const float * rb = (const float *) b.data();
+                for (size_t i = 0; i < a.size() / sizeof(float); ++i) out[i] += rb[i];
+            }
+            hub_.posted[0] = hub_.posted[1] = false;
+            ++hub_.round;
+            hub_.cv.notify_all();
+        }
+        if (!hub_.result_ok || hub_.result.size() != bytes) {
+            if (err) *err = "pair comm: the ranks sent different sizes at " + call;
+            return false;
+        }
+        std::memcpy(p, hub_.result.data(), bytes);
+        return true;
+    }
+    PairCommHub & hub_;
+    int rank_;
+};
+
+struct Ds4PairStart {
+    bool first[2] = {false, false};
+    bool second[2] = {false, false};
+    std::vector<std::string> calls[2];
+    std::string log;
+};
+
+// Both ranks' set_cluster calls as server start-up makes them: the first
+// before loading, the second with the communicator (fast-reduce agreement,
+// prefill chunk, drafter, then the dense-mode forward plan).
+static Ds4PairStart ds4_cluster_pair_start(const DeepSeek4BackendConfig cfg[2],
+                                           const int dense_rank[2], const bool drafter[2]) {
+    Ds4PairStart out;
+    PairCommHub hub;
+    std::unique_ptr<DeepSeek4Backend> b[2];
+    luce::cluster::ClusterConfig cc[2];
+    std::unique_ptr<PairComm> comm[2];
+    std::fflush(stderr);
+    const int saved = dup(2);
+    std::FILE * cap = std::tmpfile();
+    if (cap) dup2(fileno(cap), 2);
+    for (int r = 0; r < 2; ++r) {
+        b[r] = std::make_unique<DeepSeek4Backend>(cfg[r]);
+        cc[r] = ds4_cluster_test_config(r, dense_rank[r]);
+        out.first[r] = b[r]->set_cluster(&cc[r], nullptr);
+        b[r]->backend_ = ggml_backend_cpu_init();
+        if (drafter[r]) {
+            b[r]->spec_drafter_ = std::make_unique<DSparkDrafter>();
+            b[r]->spec_enabled_ = true;
+        }
+        comm[r] = std::make_unique<PairComm>(hub, r);
+    }
+    if (out.first[0] && out.first[1]) {
+        std::thread t1([&] { out.second[1] = b[1]->set_cluster(&cc[1], comm[1].get()); });
+        out.second[0] = b[0]->set_cluster(&cc[0], comm[0].get());
+        t1.join();
+    }
+    std::fflush(stderr);
+    if (cap) {
+        dup2(saved, 2);
+        std::rewind(cap);
+        char line[512];
+        while (std::fgets(line, sizeof line, cap)) out.log += line;
+        std::fclose(cap);
+    }
+    close(saved);
+    for (int r = 0; r < 2; ++r) out.calls[r] = hub.calls[r];
+    return out;
+}
+
+// Start-up exchanges of set_cluster's second call, as (all-reduce, wait)
+// pairs: 1 fast-reduce agreement + 4 prefill chunk + 1 drafter; dense mode
+// adds 1 for the fast reduce's sizes.
+static constexpr size_t kDs4StartupGathers = 6;
+static constexpr size_t kDs4DenseStartupGathers = kDs4StartupGathers + 1;
+static constexpr size_t kDs4ForwardPlanGathers = 20 + 1;   // its settings, and the FFN input's F16
+
+// The dense-mode forward plan: equal settings agree; a differing prefill
+// mode, --chunk, drafter presence, --ds4-expert-top-k or --max-ctx is
+// refused on both ranks, naming the setting; both ranks issue the same
+// start-up exchanges in the same order; a matched pair keeps the 5e84c5d
+// start-up (no forward plan).
+static void test_cluster_dense_forward_plan_agreement() {
+    std::fprintf(stderr, "  test_cluster_dense_forward_plan_agreement ...");
+    const int dense[2] = {0, 0};
+    const int matched[2] = {-1, -1};
+    const bool none[2] = {false, false};
+    auto gathers = [](const Ds4PairStart & s, int r) {
+        size_t n = 0;
+        for (const std::string & c : s.calls[r]) n += c.rfind("allreduce_sum_f32 n=2", 0) == 0;
+        return n;
+    };
+    {
+        DeepSeek4BackendConfig cfg[2];
+        const Ds4PairStart s = ds4_cluster_pair_start(cfg, dense, none);
+        TEST_ASSERT(s.first[0] && s.first[1] && s.second[0] && s.second[1]);
+        TEST_ASSERT(s.calls[0] == s.calls[1]);
+        TEST_ASSERT(gathers(s, 0) == kDs4DenseStartupGathers + kDs4ForwardPlanGathers);
+        TEST_ASSERT(s.calls[0].size() == 2 * (kDs4DenseStartupGathers + kDs4ForwardPlanGathers));
+    }
+    struct Refusal { const char * setting; size_t index; };
+    const Refusal refusals[] = {{"--ds4-prefill", 1}, {"--chunk", 2}, {"DSpark drafter (--draft)", 4},
+                                {"--ds4-expert-top-k", 16}, {"--max-ctx", 19}};
+    for (const Refusal & want : refusals) {
+        DeepSeek4BackendConfig cfg[2];
+        bool drafter[2] = {false, false};
+        if (want.index == 1) cfg[1].prefill_mode = PrefillAttentionMode::Dense;
+        if (want.index == 2) cfg[1].chunk = cfg[0].chunk / 2;
+        if (want.index == 4) drafter[1] = true;   // rank 0 without one accepts any worker's
+        if (want.index == 16) cfg[1].expert_top_k = 4;
+        if (want.index == 19) cfg[1].max_ctx = 131072;
+        const Ds4PairStart s = ds4_cluster_pair_start(cfg, dense, drafter);
+        TEST_ASSERT_MSG(s.first[0] && s.first[1], want.setting);
+        TEST_ASSERT_MSG(!s.second[0] && !s.second[1], want.setting);
+        TEST_ASSERT_MSG(s.calls[0] == s.calls[1], want.setting);
+        TEST_ASSERT_MSG(gathers(s, 0) == kDs4DenseStartupGathers + want.index, want.setting);
+        const std::string named = std::string("differs from rank 0 in ") + want.setting;
+        TEST_ASSERT_MSG(s.log.find(named) != std::string::npos, want.setting);
+    }
+    {
+        // Matched pair: unpatched start-up, nothing compared beyond 5e84c5d's.
+        DeepSeek4BackendConfig cfg[2];
+        cfg[1].prefill_mode = PrefillAttentionMode::Dense;
+        cfg[1].chunk = cfg[0].chunk / 2;
+        const Ds4PairStart s = ds4_cluster_pair_start(cfg, matched, none);
+        TEST_ASSERT(s.second[0] && s.second[1]);
+        TEST_ASSERT(s.calls[0] == s.calls[1]);
+        TEST_ASSERT(gathers(s, 0) == kDs4StartupGathers);
+    }
+    {
+        // Sparse prefill is refused at the first call in dense mode only.
+        DeepSeek4BackendConfig sparse;
+        sparse.prefill_mode = PrefillAttentionMode::Sparse;
+        DeepSeek4Backend d{sparse};
+        const luce::cluster::ClusterConfig dc = ds4_cluster_test_config(1, 0);
+        TEST_ASSERT(!d.set_cluster(&dc, nullptr));
+        DeepSeek4Backend m{sparse};
+        const luce::cluster::ClusterConfig mc = ds4_cluster_test_config(1, -1);
+        TEST_ASSERT(m.set_cluster(&mc, nullptr));
+    }
+    std::fprintf(stderr, g_failures ? " done\n" : " ok\n");
+}
+
 int main(int argc, char ** argv) {
 #if defined(GGML_USE_CUDA) || defined(GGML_USE_HIP)
     SharedGpuBackendGuard shared_gpu_guard;
@@ -9418,6 +9654,7 @@ int main(int argc, char ** argv) {
     test_reset_deepseek4_cache(backend);
     test_adapter_guard_paths();
     test_target_shard_daemon_validation();
+    test_cluster_dense_forward_plan_agreement();
 #if defined(GGML_USE_CUDA) || defined(GGML_USE_HIP)
     {
         auto gpu = get_shared_gpu_backend();

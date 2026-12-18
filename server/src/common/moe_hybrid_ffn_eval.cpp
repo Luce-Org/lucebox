@@ -2308,7 +2308,13 @@ static bool eval_moe_hybrid_ffn_batched_core(
         // uninitialized cache-ring spare slots (hot_active..n_hot_stack), whose
         // garbage Q4_K scale bits could dequantize to NaN (x weight 0 = NaN).
         const int n_hot_init = std::max(1, storage.hot_active);
-        for (int i = 0; i < total_slots; ++i) { hot_sel[i] = i % n_hot_init; cold_sel[i] = i % n_cold_stack; }
+        // Up to four tokens stay on the MMVQ and mix kernels, which write an
+        // exact zero for a -1 route.
+        const bool skip_unowned = storage.skip_unowned_routes && n_tokens <= 4;
+        for (int i = 0; i < total_slots; ++i) {
+            hot_sel[i] = skip_unowned ? -1 : i % n_hot_init;
+            cold_sel[i] = skip_unowned ? -1 : i % n_cold_stack;
+        }
         bool fp_has_cold = false;
         for (int i = 0; i < total_slots; ++i) {
             const int32_t gid = selected_ids[i];
@@ -2914,6 +2920,18 @@ static int grouped_fp2_down_prefill_mode() {
     static const int mode = env_nonneg_int_or_default(
         "LUCE_DS4_GROUPED_HYBRID_PREFILL", 0, 4096);
     return mode;
+}
+
+bool moe_hot_only_prefill_reads_f16(ggml_backend_t backend, const MoeHybridStorage & storage, int n_tokens,
+                                    int n_expert_used) {
+    if (!moe_expert_major_prefill_enabled(n_tokens) || std::getenv("LUCE_MOE_GROUPED_MMID_PREFILL")) return false;
+    return std::all_of(storage.layers.begin(), storage.layers.end(), [&](const MoeHybridLayerStorage & s) {
+        // The grouped path of eval_moe_owner_expert_major_batched; the other one's input is f32.
+        return s.gate_hot && s.gate_hot->type == GGML_TYPE_Q2_0_ROCMFP2 && s.up_hot->type == GGML_TYPE_Q2_0_ROCMFP2 &&
+               (s.down_hot->type == GGML_TYPE_Q3_0_ROCMFPX ||
+                (s.down_hot->type == GGML_TYPE_Q2_0_ROCMFP2 && grouped_fp2_down_prefill_mode() >= 2)) &&
+               ggml_backend_cuda_mix_wmma_f16_src1_supported(backend, s.gate_hot, n_tokens, n_expert_used);
+    });
 }
 
 static bool eval_moe_owner_expert_major_batched(

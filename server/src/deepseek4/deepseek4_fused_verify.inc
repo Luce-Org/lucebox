@@ -619,6 +619,7 @@ static bool ds4_build_fused_verify_graph(
     // shared expert is added to that sum.
     Ds4ClusterRuntime * cluster_rt = cache ? cache->cluster_rt : nullptr;
     const bool cluster_hybrid = hybrid && cluster_rt && cluster_rt->size() > 1;
+    const bool dense_split = cluster_hybrid && ds4_cluster_dense_mode(*cluster_rt);
     std::vector<ggml_tensor *> cluster_nodes;
     // Attention head parallelism: this rank's query heads, in
     // whole output groups; 0 = attention replicated.
@@ -662,7 +663,7 @@ static bool ds4_build_fused_verify_graph(
     // Split verify nodes the scheduler keeps on the target: the keys upload and
     // the Engram projection chunks.
     std::vector<ggml_tensor *> target_nodes;
-    if (cluster_hybrid && engram_keys_all) {
+    if (cluster_hybrid && !dense_split && engram_keys_all) {
         engram_keys_all = ds4_cluster_broadcast_node(ctx, ex.engram_keys, *cluster_rt);
         if (!engram_keys_all) return false;
         cluster_nodes.push_back(engram_keys_all);
@@ -1683,6 +1684,21 @@ static bool ds4_build_fused_verify_graph(
             route.weights = router_weights;
             fg.authoritative_routes.push_back(route);
         }
+        if (dense_split) {
+            // Rank 1's row, as ds4_cluster_broadcast_ffn_input lays it out. This
+            // rank's experts read their input back from it, so every layer's sum
+            // follows its broadcast.
+            ggml_build_forward_expand(gf, router_weights);   // select and weights stay one launch
+            const int64_t n_routes = ggml_nelements(selected);
+            ggml_tensor * routes = ggml_concat(ctx,
+                ggml_reshape_1d(ctx, ggml_cast(ctx, selected, GGML_TYPE_F32), n_routes),
+                ggml_reshape_1d(ctx, router_weights, n_routes), 0);
+            ggml_tensor * row = ds4_cluster_broadcast_exact_node(ctx, ggml_concat(ctx,
+                ggml_reshape_1d(ctx, ffn_normed, ggml_nelements(ffn_normed)), routes, 0), *cluster_rt, /*inplace=*/true);
+            if (!row) return false;
+            cluster_nodes.push_back(row);
+            ffn_normed = ggml_view_2d(ctx, row, n_embd, lane_q, sizeof(float) * (size_t) n_embd, 0);
+        }
 
         if (hybrid) {
             const Ds4MixedMoePolicy & mixed_policy =
@@ -1782,7 +1798,7 @@ static bool ds4_build_fused_verify_graph(
             inputs.prefetch_next.clear();
             inputs.prefetch_bytes = 0;
             inputs.wait_work.clear();
-            if (same_gpu_runtime && !cluster_hybrid && !streamed) {
+            if (same_gpu_runtime && (!cluster_hybrid || dense_split) && !streamed) {
                 inputs.prefetch_next = ds4_split_prefetch_weights(w, il, backend);
                 inputs.prefetch_bytes = kDs4SplitPrefetchBytes;
                 // The next rows of an upcoming Engram projection, joined to
@@ -1892,7 +1908,7 @@ static bool ds4_build_fused_verify_graph(
                         hybrid_cfg, desc,
                         hybrid->layers[(size_t) il],
                         ffn_normed, selected, router_weights,
-                        lane_q, inputs, /*include_shared=*/!cluster_hybrid,
+                        lane_q, inputs, /*include_shared=*/!cluster_hybrid || dense_split,
                         allow_fused_combine,
                         join_mode,
                         (streamed || cluster_hybrid || paged_mode)
@@ -1975,7 +1991,7 @@ static bool ds4_build_fused_verify_graph(
                 ffn_out = ds4_cluster_allreduce_node(ctx, ggml_cont(ctx, ffn_out), *cluster_rt, /*inplace=*/true);
                 if (!ffn_out) return false;
                 cluster_nodes.push_back(ffn_out);
-                if (have_shexp) {
+                if (have_shexp && !dense_split) {   // a dense owner's partial holds it
                     ggml_tensor * shared = build_shared_ffn(ctx, ffn_normed, w, L);
                     if (!shared) return false;
                     ffn_out = ggml_add(ctx, ffn_out, shared);
@@ -2494,8 +2510,9 @@ static int ds4_try_fused_verify_step(
     for (int layer : *hooks->capture_layer_ids) key.push_back(layer);
     static const bool vocab_split_env = ds4_env_flag("LUCE_CLUSTER_VOCAB_SPLIT") &&
                                         ds4_env_flag("LUCE_DS4_GPU_ARGMAX_VERIFY");
+    const bool dense_split = cache.cluster_rt && ds4_cluster_dense_mode(*cache.cluster_rt);
     const bool vocab_split = vocab_split_env && hybrid && hooks->prefer_argmax_only && hooks->argmax_out &&
-                             cache.cluster_rt && cache.cluster_rt->size() == 2;
+                             cache.cluster_rt && cache.cluster_rt->size() == 2 && !dense_split;
     key.push_back(vocab_split ? 1 : 0);
     const int n_lanes = ds4_fused_attention_lanes(w, q);
     const int attn_lane_q = q / n_lanes;
@@ -2547,7 +2564,7 @@ static int ds4_try_fused_verify_step(
     }
     // A split verify on one box uploads the Engram keys from an in-graph node
     // (Ds4EngramAsync::upload_node); the cluster sends them with its broadcast.
-    Ds4ClusterRuntime * engram_rt = hybrid && cache.cluster_rt && cache.cluster_rt->size() > 1
+    Ds4ClusterRuntime * engram_rt = hybrid && cache.cluster_rt && cache.cluster_rt->size() > 1 && !dense_split
         ? cache.cluster_rt : nullptr;
     Ds4EngramAsync * engram_upload = nullptr;
     if (hybrid && !engram_rt && w.engram_runtime) {

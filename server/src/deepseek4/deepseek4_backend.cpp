@@ -25,6 +25,7 @@
 #include "pflash/pflash_compress.h"
 #include "pflash/pflash_window.h"
 #include "common/moe_hybrid_expert_cache.h"
+#include "common/moe_hybrid_ffn_eval.h"
 #include "common/moe_hybrid_routing_stats.h"
 
 #include <optional>
@@ -1143,7 +1144,14 @@ bool DeepSeek4Backend::cluster_worker() const {
 }
 
 uint64_t DeepSeek4Backend::cluster_placement_hash() const {
-    return cluster_ ? cluster_->placement.hash() : 0;
+    if (!cluster_) return 0;
+    const uint64_t h = cluster_->placement.hash();
+    if (!ds4_cluster_dense_mode(*cluster_)) return h;
+    // Dense-owner mode is part of the placement identity, so the head refuses
+    // a worker started without the same --cluster-dense-rank (placement_hash
+    // mismatch in accept_workers). A matched pair's hash is unchanged.
+    const int32_t dense_rank = cluster_->cfg->dense_rank;
+    return cluster::fnv1a64(&dense_rank, sizeof(dense_rank), h);
 }
 
 uint64_t DeepSeek4Backend::cluster_resident_expert_bytes() const {
@@ -1153,6 +1161,19 @@ uint64_t DeepSeek4Backend::cluster_resident_expert_bytes() const {
 bool DeepSeek4Backend::cluster_ingraph_allreduce() const {
     return cluster_ && ds4_cluster_fused_graph_available(cluster_.get());
 }
+
+// Dense-owner start-up compares 24-bit hashes through all-gathers, exact in
+// their f32 slots. An explicit --cluster-allreduce-dtype bf16 would round them
+// to 8 bits on the RCCL path and could hide a difference, so these gathers sum
+// in f32 (every rank switches alike, whatever dtype it was started with).
+struct Ds4ScopedF32Gathers {
+    cluster::ClusterConfig & cfg;
+    const cluster::AllreduceDType dtype = cfg.allreduce_dtype;
+    explicit Ds4ScopedF32Gathers(cluster::ClusterConfig & c) : cfg(c) {
+        cfg.allreduce_dtype = cluster::AllreduceDType::F32;
+    }
+    ~Ds4ScopedF32Gathers() { cfg.allreduce_dtype = dtype; }
+};
 
 bool DeepSeek4Backend::set_cluster(const cluster::ClusterConfig * cfg,
                                    cluster::IClusterComm * comm) {
@@ -1185,7 +1206,8 @@ bool DeepSeek4Backend::set_cluster(const cluster::ClusterConfig * cfg,
             have.placement_source != cfg->placement_source ||
             have.placement_file != cfg->placement_file ||
             have.replicate_hot != cfg->replicate_hot ||
-            have.shared_expert != cfg->shared_expert) {
+            have.shared_expert != cfg->shared_expert ||
+            have.dense_rank != cfg->dense_rank) {
             std::fprintf(stderr,
                          "[deepseek4-cluster] set_cluster(): placement-defining config "
                          "changed after the expert shard was built; refusing\n");
@@ -1228,18 +1250,42 @@ bool DeepSeek4Backend::set_cluster(const cluster::ClusterConfig * cfg,
                 std::fprintf(stderr, "[deepseek4-cluster] fast reduce agreement failed: %s\n", aerr.c_str());
                 return false;
             }
-            const bool all_up = std::all_of(ups.begin(), ups.end(), [](int32_t v) { return v != 0; });
+            bool all_up = std::all_of(ups.begin(), ups.end(), [](int32_t v) { return v != 0; });
+            bool sizes_differ = false;
+            if (ds4_cluster_dense_mode(*cluster_)) {
+                // Dense mode carries its start-up gathers and every layer's
+                // exchanges over the fast reduce, and each rank finds its
+                // peer's row from its own row and ring sizes: compare them
+                // here, while the agreement still runs on RCCL.
+                const std::string sizes = up
+                    ? std::to_string(fc.max_elems) + " x " + std::to_string(fc.slots) : "off";
+                const int32_t mine = (int32_t) (cluster::fnv1a64(sizes.data(), sizes.size()) & 0xFFFFFFu);
+                std::vector<int32_t> all;
+                Ds4ScopedF32Gathers f32_gathers{cluster_->cfg_storage};
+                if (!ds4_cluster_allgather_i32(*cluster_, backend_, mine, all, &aerr)) {
+                    std::fprintf(stderr, "[deepseek4-cluster] fast reduce agreement failed: %s\n", aerr.c_str());
+                    return false;
+                }
+                sizes_differ = all_up &&
+                    std::any_of(all.begin(), all.end(), [&](int32_t v) { return v != all[0]; });
+                if (sizes_differ) all_up = false;
+            }
             if (all_up) {
                 cluster_->fast = std::move(fast);
+                cluster_->fast_max_elems = fc.max_elems;
                 std::fprintf(stderr, "[deepseek4-cluster] rank %d fast reduce up on %s gid %d "
                              "(%d floats x %d slots), bootstrap :%d\n", cfg->rank, fc.hca.c_str(),
                              fc.gid_index, fc.max_elems, fc.slots, fc.bootstrap_port);
             } else if (fast) {
                 std::fprintf(stderr, "[deepseek4-cluster] rank %d fast reduce unavailable, keeping "
-                             "RCCL: %s\n", cfg->rank, up ? "a peer could not bring it up" : ferr.c_str());
+                             "RCCL: %s\n", cfg->rank,
+                             sizes_differ ? "the ranks differ in LUCE_CLUSTER_FAST_REDUCE_ELEMS or "
+                                            "LUCE_CLUSTER_FAST_REDUCE_SLOTS"
+                             : up ? "a peer could not bring it up" : ferr.c_str());
             }
         }
-        if (comm && (!cluster_agree_prefill_chunk() || !cluster_agree_drafter())) return false;
+        if (comm && (!cluster_agree_prefill_chunk() || !cluster_agree_drafter() ||
+                     !cluster_agree_forward_plan())) return false;
         return true;
     }
     if (backend_ && !w_.layers.empty()) {
@@ -1251,6 +1297,22 @@ bool DeepSeek4Backend::set_cluster(const cluster::ClusterConfig * cfg,
     cluster_->cfg = &cluster_->cfg_storage;
     cluster_->comm = comm;
     cluster_->trace = cluster::cluster_env_trace();
+    if (ds4_cluster_dense_mode(*cluster_)) {
+        std::fprintf(stderr, "[deepseek4-cluster] rank %d: --cluster-dense-rank %d is part of the "
+                     "placement hash; a rank started without it is refused as a placement_hash "
+                     "mismatch\n", cfg->rank, cfg->dense_rank);
+        std::fprintf(stderr, "[deepseek4-cluster] rank %d: --cluster-shared-expert %s has no "
+                     "effect in dense-owner mode (rank 0 holds the whole shared expert); every "
+                     "rank must still pass the same value\n", cfg->rank,
+                     cluster::shared_expert_mode_name(cfg->shared_expert));
+        if (cfg_.prefill_mode != PrefillAttentionMode::Exact &&
+            cfg_.prefill_mode != PrefillAttentionMode::Dense) {
+            std::fprintf(stderr, "[deepseek4-cluster] rank %d: --cluster-dense-rank supports "
+                         "--ds4-prefill exact or dense, not %s (not verified on two unequal "
+                         "boxes)\n", cfg->rank, prefill_attention_mode_name(cfg_.prefill_mode));
+            return false;
+        }
+    }
     return true;
 }
 
@@ -1351,6 +1413,120 @@ bool DeepSeek4Backend::cluster_agree_prefill_chunk() {
                          cluster_->rank(), agreed, agreed_without);
         }
     }
+    if (ds4_cluster_dense_mode(*cluster_)) {
+        agreed_draft_swap_ = {true, draft_swap_.host != nullptr, draft_swap_.cap_with,
+                              draft_swap_.cap_without};
+    }
+    return true;
+}
+
+DeepSeek4Backend::ChunkPlan DeepSeek4Backend::chunk_plan() const {
+    return {hybrid_prefill_chunk_cap_, hybrid_long_context_chunk_, draft_swap_.host != nullptr};
+}
+
+// Dense-owner split: a reload re-derives the prompt-chunk plan from this
+// rank's own hardware (the long-context chunk, the cap from free memory, the
+// drafter swap), and PFlash compression reloads rank 0's target alone, so
+// the plan cannot be agreed again. Put back the one the ranks run in step.
+bool DeepSeek4Backend::keep_cluster_chunk_plan(const ChunkPlan & before) {
+    if (!cluster_ || !ds4_cluster_dense_mode(*cluster_) || !agreed_draft_swap_.set) return true;
+    if (hybrid_prefill_chunk_cap_ != before.cap) {
+        std::fprintf(stderr, "[deepseek4-cluster] rank %d: after the reload this rank sizes prefill "
+                     "chunks to %d rows; keeping the %d the ranks run (0 = uncapped)\n",
+                     cluster_->rank(), hybrid_prefill_chunk_cap_, before.cap);
+    }
+    hybrid_prefill_chunk_cap_ = before.cap;
+    hybrid_long_context_chunk_ = before.long_chunk;
+    if (before.swap_live) return true;   // the mirror and its caps were not touched
+    const AgreedDraftSwap & a = agreed_draft_swap_;
+    if (!a.on) {
+        if (draft_swap_.host) draft_swap_release();
+        return true;
+    }
+    if (draft_swap_.host) {
+        draft_swap_.cap_with = a.cap_with;
+        draft_swap_.cap_without = a.cap_without;
+    } else if (spec_drafter_) {
+        std::fprintf(stderr, "[deepseek4-cluster] rank %d: the drafter swap every rank agreed on "
+                     "could not be set up again after the reload\n", cluster_->rank());
+        return false;
+    }
+    return true;
+}
+
+// Dense-owner split: the ranks run on different hardware, so nothing makes
+// their forwards alike by default. Every setting that changes a prompt's
+// chunks or bands, a verify's forwards or the number of exchanges in them is
+// compared here, one small hash per setting, and a mismatch refuses the start.
+bool DeepSeek4Backend::cluster_agree_forward_plan() {
+    if (!ds4_cluster_dense_mode(*cluster_)) return true;
+    const auto env = [](const char * name) {
+        const char * v = std::getenv(name);
+        return std::string(v ? v : "");
+    };
+    std::string drafter_shape = "none";
+    if (spec_enabled_ && spec_drafter_) {
+        drafter_shape = "layers";
+        for (int il : spec_drafter_->capture_layer_ids) drafter_shape += " " + std::to_string(il);
+        drafter_shape += " targets " + std::to_string(spec_drafter_->n_target_layers) +
+                         " block " + std::to_string(spec_drafter_->block_size);
+    }
+    const std::pair<const char *, std::string> settings[] = {
+        {"--ds4-prefill", prefill_attention_mode_name(cfg_.prefill_mode)},
+        {"--chunk", std::to_string(cfg_.chunk)},
+        {"vision model (--mmproj)", vision_ ? "loaded" : "none"},
+        {"DSpark drafter (--draft)", spec_enabled_ && spec_drafter_ ? "loaded" : "none"},
+        {"LUCE_DS4_LONG_CONTEXT_CHUNK", env("LUCE_DS4_LONG_CONTEXT_CHUNK")},
+        {"LUCE_DS4_LATE_CONTEXT_BEGIN", env("LUCE_DS4_LATE_CONTEXT_BEGIN")},
+        {"LUCE_DS4_DISABLE_ADAPTIVE_PREFILL", env("LUCE_DS4_DISABLE_ADAPTIVE_PREFILL")},
+        {"LUCE_DS41_DECODER_BOUNDED_REPLAY", env("LUCE_DS41_DECODER_BOUNDED_REPLAY")},
+        {"LUCE_DS4_PREFILL_PIPELINE", env("LUCE_DS4_PREFILL_PIPELINE")},
+        {"LUCE_CLUSTER_PREFILL_PIPELINE", env("LUCE_CLUSTER_PREFILL_PIPELINE")},
+        {"LUCE_DS4_ENGRAM_DEVICE", env("LUCE_DS4_ENGRAM_DEVICE")},
+        {"LUCE_DS4_SPEC_REFERENCE_EXACT", env("LUCE_DS4_SPEC_REFERENCE_EXACT")},
+        {"LUCE_DS4_SEQ_VERIFY", env("LUCE_DS4_SEQ_VERIFY")},
+        {"LUCE_DS4_FULL_SNAP", env("LUCE_DS4_FULL_SNAP")},
+        {"LUCE_DS4_DISABLE_BOUNDARY_CHECKPOINT", env("LUCE_DS4_DISABLE_BOUNDARY_CHECKPOINT")},
+        // The route width sizes every layer's broadcast; the other rank
+        // masks rank 0's routes, so only rank 0's choice counts.
+        {"--ds4-expert-top-k", std::to_string(cfg_.expert_top_k)},
+        {"LUCE_DS4_TOPK", env("LUCE_DS4_TOPK")},
+        // How a prompt's expert sums cross the link.
+        {"LUCE_CLUSTER_PREFILL_BF16", env("LUCE_CLUSTER_PREFILL_BF16")},
+        // Sizes the caches and position rings both ranks keep.
+        {"--max-ctx", std::to_string(cfg_.max_ctx)},
+        // Bounded replay and the capture splits read the drafter's layers.
+        {"DSpark drafter shape (--draft)", drafter_shape},
+    };
+    // The fast reduce's row and ring sizes are compared where it is agreed
+    // (set_cluster).
+    Ds4ScopedF32Gathers f32_gathers{cluster_->cfg_storage};
+    for (const auto & [name, value] : settings) {
+        const int32_t mine = (int32_t) (cluster::fnv1a64(value.data(), value.size()) & 0xFFFFFFu);
+        std::vector<int32_t> all;
+        std::string err;
+        if (!ds4_cluster_allgather_i32(*cluster_, backend_, mine, all, &err)) {
+            std::fprintf(stderr, "[deepseek4-cluster] forward plan agreement failed: %s\n", err.c_str());
+            return false;
+        }
+        for (size_t r = 1; r < all.size(); ++r) {
+            if (all[r] == all[0]) continue;
+            std::fprintf(stderr, "[deepseek4-cluster] rank %zu differs from rank 0 in %s (this rank: "
+                         "\"%s\"): start every rank with the same value\n", r, name, value.c_str());
+            return false;
+        }
+    }
+    // Where rank 1's prompt kernels round an FFN input to F16, it crosses so.
+    constexpr int kF16MinTokens = 512;
+    const bool f16 = ds4_cluster_is_expert_only_rank(*cluster_) && moe_hybrid_ &&
+        moe_hot_only_prefill_reads_f16(backend_, *moe_hybrid_, kF16MinTokens, w_.n_expert_used);
+    std::vector<int32_t> all_f16;
+    std::string f16_err;
+    if (!ds4_cluster_allgather_i32(*cluster_, backend_, f16, all_f16, &f16_err)) {
+        std::fprintf(stderr, "[deepseek4-cluster] FFN input agreement failed: %s\n", f16_err.c_str());
+        return false;
+    }
+    cluster_->ffn_input_f16_min = all_f16[1] ? (size_t) w_.n_embd * kF16MinTokens : SIZE_MAX;
     return true;
 }
 
@@ -2665,8 +2841,25 @@ bool DeepSeek4Backend::load_model() {
             return false;
         }
     }
+    // Dense-owner mode: the expert-only rank's experts are split across
+    // processes, as --expert-device splits them on rank 0, so like
+    // heterogeneous_tp it always takes the hybrid path.
+    const bool expert_only_rank = cluster_ && ds4_cluster_is_expert_only_rank(*cluster_);
+    if (expert_only_rank &&
+        (target_backend != PlacementBackend::Hip || force_full || cfg_.paged_attention)) {
+        std::fprintf(stderr, "[deepseek4-cluster] an expert-only rank loads its expert share on "
+                     "one HIP GPU through the hybrid path; drop LUCE_DS4_FORCE_FULL_LOAD and "
+                     "--paged-attention on this rank\n");
+        return false;
+    }
+    if (expert_only_rank && (heterogeneous_tp || !cfg_.expert_placement_path.empty())) {
+        std::fprintf(stderr, "[deepseek4-cluster] an expert-only rank holds its whole share on its "
+                     "one GPU from the cluster rank map; drop --expert-device (LUCE_DS4_MOE_TP) "
+                     "and --ds4-expert-placement on this rank\n");
+        return false;
+    }
     const bool need_monolithic =
-        requires_monolithic_model() && !heterogeneous_tp;
+        requires_monolithic_model() && !heterogeneous_tp && !expert_only_rank;
     if (target_backend == PlacementBackend::Hip &&
         (force_full || need_monolithic)) {
         // A fully resident model has no expert owners to place.
@@ -2825,9 +3018,10 @@ bool DeepSeek4Backend::load_spec_drafter() {
     // LUCE_CLUSTER_DRAFT_SPLIT=1 (two ranks, drafter beside the target): each
     // rank loads its half of the routed experts and drafts with its half of
     // the heads; the partial sums meet in the drafter graph's all-reduces.
+    // Dense-owner mode never splits the drafter: rank 0 drafts whole and the
+    // expert-only rank loads it whole and never runs it.
     DSparkLoadSplit draft_split{};
-    if (env_flag_enabled("LUCE_CLUSTER_DRAFT_SPLIT") && cluster_ && cluster_->cfg &&
-        cluster_->cfg->size == 2) {
+    if (ds4_cluster_split_drafter(cluster_.get())) {
         if (draft_backend != backend_) {
             std::fprintf(stderr,
                          "[deepseek4] LUCE_CLUSTER_DRAFT_SPLIT needs the drafter on the "
@@ -2984,7 +3178,8 @@ int DeepSeek4Backend::bounded_replay_cut() const {
 bool DeepSeek4Backend::bounded_replay_runs(bool images) const {
     const int cut = bounded_replay_cut();
     if (cut < 0 || cut + 1 >= w_.n_layer || images || !moe_hybrid_ ||
-        !(expert_runtime_.compute || expert_backend_) ||
+        !(expert_runtime_.compute || expert_backend_ ||
+          (cluster_ && ds4_cluster_is_expert_only_rank(*cluster_))) ||
         cache_.prefill_mode != PrefillAttentionMode::Dense) {
         return false;
     }
@@ -3425,7 +3620,7 @@ bool DeepSeek4Backend::init() {
     // agreed with the other ranks once the communicator is up.
     if (!setup_draft_swap()) return false;
     if (cluster_) {
-        if (!moe_hybrid_ || !expert_backend_) {
+        if (!moe_hybrid_ || (!expert_backend_ && !ds4_cluster_is_expert_only_rank(*cluster_))) {
             std::fprintf(stderr, "[deepseek4-cluster] a cluster rank needs the hybrid expert "
                                  "tiers (--expert-device for the secondary owner)\n");
             return false;
@@ -4042,12 +4237,20 @@ bool DeepSeek4Backend::init_hybrid_model() {
     plan.load_ds4_image_bias = !cfg_.mmproj_path.empty();
     // A cluster rank loads only the dense slices its head split and
     // shared-expert shard read, which leaves room for more hot experts.
-    if (cluster_ && cluster_->cfg && cluster_->cfg->size > 1) {
+    if (cluster_ && cluster_->cfg && cluster_->cfg->size > 1 &&
+        !ds4_cluster_dense_mode(*cluster_)) {
         plan.slice_rank = cluster_->cfg->rank;
         plan.slice_ranks = cluster_->cfg->size;
         plan.slice_attention = ds4_cluster_attention_parallel_enabled();
         plan.slice_shared_expert =
             cluster_->cfg->shared_expert == cluster::SharedExpertMode::Shard;
+    }
+    // Dense-owner mode: rank 0 keeps the default plan (whole attention, whole
+    // shared expert). The expert-only rank loads neither; it keeps the output
+    // head like any worker, but computes no word scores.
+    if (cluster_ && ds4_cluster_is_expert_only_rank(*cluster_)) {
+        plan.skip_dense_attention = true;
+        plan.skip_shared_expert = true;
     }
     if (!load_deepseek4_gguf_partial(cfg_.model_path, backend_, plan, w_)) {
         std::fprintf(stderr, "[deepseek4] failed to partially load model for hybrid mode: %s (%s)\n",
@@ -4056,6 +4259,7 @@ bool DeepSeek4Backend::init_hybrid_model() {
     }
 
     if (!load_vision()) return false;
+    if (cluster_ && ds4_cluster_is_expert_only_rank(*cluster_)) return init_expert_only_shard();
 
     std::string err;
     const int max_ctx = cfg_.max_ctx > 0 ? cfg_.max_ctx : 8192;
@@ -4203,6 +4407,14 @@ bool DeepSeek4Backend::init_hybrid_model() {
         if (!inprocess_tp) {
             std::fprintf(stderr, "[deepseek4-cluster] a cluster rank needs the secondary "
                                  "expert owner (--expert-device)\n");
+            return fail_hybrid_init();
+        }
+        // Without either file apply_expert_ownership keeps every expert, the
+        // other rank's included, and the first route it masks fails.
+        if (ds4_cluster_is_dense_owner(*cluster_) && cfg_.expert_placement_path.empty() &&
+            cfg_.protected_experts_path.empty()) {
+            std::fprintf(stderr, "[deepseek4-cluster] rank 0 of a dense-owner split needs its "
+                                 "expert placement (--ds4-expert-placement)\n");
             return fail_hybrid_init();
         }
         const char * hotness_env = std::getenv("LUCE_DS4_HOTNESS_CSV");
@@ -4396,6 +4608,9 @@ bool DeepSeek4Backend::init_hybrid_model() {
             ? tp.secondary_gpu : cfg_.device.gpu;
     }
 
+    if (cluster_ && ds4_cluster_dense_mode(*cluster_)) {
+        for (MoeHybridLayerStorage & layer : hybrid->layers) layer.skip_unowned_routes = true;
+    }
     moe_hybrid_ = std::move(hybrid);
     w_.moe_hybrid = true;
     // 2K long-context prefill chunks are qualified on the R9700 (gfx1201)
@@ -4418,6 +4633,75 @@ bool DeepSeek4Backend::init_hybrid_model() {
                                                                        : "cpu";
     std::fprintf(stderr, "[deepseek4] hybrid experts ready: hot=%d cold=%d streamed=%d cold_backend=%s\n",
                  moe_placement_.total_hot, total_cold, total_streamed, cold_backend);
+    return true;
+}
+
+// Dense-owner mode (--cluster-dense-rank 0), expert-only rank: one GPU holds
+// this rank's whole expert share (owned + replicated) through the cluster
+// shard loader, with cold owner None. No uniform hot set, no full-model or
+// mixed-precision reload, no second owner and no three-tier ownership.
+bool DeepSeek4Backend::init_expert_only_shard() {
+    std::string err;
+    const char * hotness_env = std::getenv("LUCE_DS4_HOTNESS_CSV");
+    const std::string hotness_csv = hotness_env ? hotness_env : "";
+    if (!ds4_cluster_build_placement(*cluster_->cfg, w_,
+                                     hotness_csv.empty() ? nullptr : &hotness_csv,
+                                     *cluster_, &err)) {
+        std::fprintf(stderr, "[deepseek4-cluster] placement failed: %s\n", err.c_str());
+        return false;
+    }
+    // The share must fit in what this GPU's allocations can take now, net
+    // of the dense weights already loaded (ggml_backend_cuda_get_device_room:
+    // on an integrated GPU its own VRAM left plus the RAM available, as
+    // check_device_headroom measures it, not the runtime's total), less the
+    // KV cache, the warm-up, the device headroom and the vision reserve the
+    // single-box budget charges.
+    const int max_ctx = cfg_.max_ctx > 0 ? cfg_.max_ctx : 8192;
+    Ds4HybridBudgetInfo budget;
+    Ds4ExpertMemoryInfo share;
+    size_t room = 0, total = 0;
+    ggml_backend_cuda_get_device_room(cfg_.device.gpu, &room, &total);
+    if (total == 0 || !compute_ds4_expert_memory_info(w_, &cluster_->rank_placement, share, &err)) {
+        std::fprintf(stderr, "[deepseek4-cluster] expert-only rank %d: cannot size its expert "
+                     "share: %s\n", cluster_->rank(),
+                     total == 0 ? "could not query GPU memory" : err.c_str());
+        return false;
+    }
+    budget.kv_bytes = estimate_ds4_cache_bytes(w_, max_ctx);
+    budget.safety_bytes = std::max<uint64_t>(budget.safety_bytes, ds4_device_headroom_bytes(cfg_.device.gpu));
+    const uint64_t retained_workspace = vision_ &&
+        (vision::detail::hip_bias_launches(backend_) || vision::detail::hip_av_launches(backend_))
+        ? vision::detail::hip_bias_workspace(backend_) : 0;
+    budget.expert_budget = vision::remaining_expert_budget(
+        room, /*core=*/0, budget.kv_bytes, budget.warm_bytes, budget.safety_bytes,
+        vision_ ? vision::SCRATCH_RESERVATION : 0, retained_workspace);
+    const uint64_t cap_bytes = expert_budget_bytes_from_env();
+    if (cap_bytes > 0 && cap_bytes < budget.expert_budget) budget.expert_budget = cap_bytes;
+    if (share.hot_bytes > budget.expert_budget) {
+        std::fprintf(stderr, "[deepseek4-cluster] expert-only rank %d: its %d experts need %.2f GiB "
+                     "on device %d, %.2f GiB are available (%.2f GiB room after the dense weights, "
+                     "less a %d-token KV cache of %.2f GiB, %.2f GiB warm-up and %.2f GiB headroom%s)%s; "
+                     "give this rank fewer experts or lower --max-ctx\n",
+                     cluster_->rank(), share.total_hot, gib(share.hot_bytes), cfg_.device.gpu,
+                     gib(budget.expert_budget), gib(room), max_ctx, gib(budget.kv_bytes),
+                     gib(budget.warm_bytes), gib(budget.safety_bytes),
+                     vision_ ? " and the vision reserve" : "",
+                     cap_bytes > 0 && cap_bytes == budget.expert_budget ? ", capped by LUCE_EXPERT_BUDGET_MB" : "");
+        return false;
+    }
+    w_.mixed_mmq_policy = gfx1151_mix_mmq_prefill_policy(cfg_.device.gpu, cfg_.prefill_mode);
+    auto hybrid = std::make_shared<MoeHybridStorage>();
+    if (!ds4_cluster_init_experts(cfg_.model_path, backend_, w_, *cluster_, *hybrid, &err)) {
+        std::fprintf(stderr, "[deepseek4-cluster] expert-only rank %d: expert shard load failed: "
+                     "%s\n", cluster_->rank(), err.c_str());
+        return false;
+    }
+    for (MoeHybridLayerStorage & layer : hybrid->layers) layer.skip_unowned_routes = true;
+    moe_hybrid_ = std::move(hybrid);
+    w_.moe_hybrid = true;
+    // The 1K guard protects a target's attention arena, which this rank
+    // never builds; rank 0's value then sets the agreed chunk.
+    hybrid_long_context_chunk_ = kDs4QualifiedLongContextChunk;
     return true;
 }
 
@@ -4699,6 +4983,7 @@ bool DeepSeek4Backend::unpark(ParkTarget target) {
     const bool want_draft = park_target_includes_draft_model(target);
     const bool want_target_model = park_target_includes_target_model(target);
     const bool tier_kept = expert_tier_kept();
+    const ChunkPlan plan_before = chunk_plan();
     Ds4StageClock clock;
 
     if (want_target_model && parked_) {
@@ -4792,6 +5077,7 @@ bool DeepSeek4Backend::unpark(ParkTarget target) {
     // The same post-load checks as init(): a restore that no longer fits fails.
     if (moe_hybrid_ && (!check_device_headroom(tier_kept) || !size_hybrid_prefill_chunk())) return false;
     if (!draft_swap_.host && !setup_draft_swap()) return false;
+    if (!keep_cluster_chunk_plan(plan_before)) return false;
     cache_.prefill_mode = cfg_.prefill_mode;
     cache_.max_request_images = cfg_.max_request_images;
     clock.lap("checks");
@@ -4928,8 +5214,12 @@ int DeepSeek4Backend::do_prefill(const std::vector<int32_t> & tokens,
     // hyper-connections per token: sparse, or dense attention there. Dense
     // prefill through the host hybrid step stays token by token; batching it
     // would skip per-token HC post-mixing and corrupt the hidden state.
+    // The expert-only rank of a dense-owner split has its experts split
+    // across processes, as --expert-device splits rank 0's: it plans and runs
+    // every chunk the way rank 0 does.
     const bool layer_range_hybrid =
-        moe_hybrid_ && (expert_runtime_.compute || expert_backend_);
+        moe_hybrid_ && (expert_runtime_.compute || expert_backend_ ||
+                        (cluster_ && ds4_cluster_is_expert_only_rank(*cluster_)));
     const bool hybrid_batch_supported =
         !moe_hybrid_ || cache_.prefill_mode == PrefillAttentionMode::Sparse ||
         (cache_.prefill_mode == PrefillAttentionMode::Dense && layer_range_hybrid);
@@ -5142,8 +5432,12 @@ int DeepSeek4Backend::do_prefill(const std::vector<int32_t> & tokens,
     };
     // The bands of a pass that a pass sized to the device left for the next.
     std::vector<int> pass_rest;
+    // Cluster: only rank 0 sees a client cancel, and every chunk is
+    // collective, so the prompt is read to the end; the cancel reaches the
+    // other ranks in the first Decision or the seed flags, as in decode.
+    const bool whole_prompt = cluster_ != nullptr;
     for (int i = 0; i < n_total;) {
-        if (io.is_cancelled()) return pos;
+        if (!whole_prompt && io.is_cancelled()) return pos;
 
         if (layer_major_prompt) {
             std::vector<int> bands;
@@ -5166,13 +5460,27 @@ int DeepSeek4Backend::do_prefill(const std::vector<int32_t> & tokens,
             // find less free memory than the first. Run the leading bands that
             // fit, and the rest as the next pass: a split never changes which
             // bands run layer-major, or how. Cluster ranks plan their passes
-            // alike, so they keep whole passes.
+            // alike, so they keep whole passes; a dense-owner split takes
+            // rank 0's count, as rank 1 holds no residual.
             const bool cluster_ranks = cache_.cluster_rt && cache_.cluster_rt->size() > 1;
-            if (layer_major && bands.size() > 2 && !cluster_ranks) {
+            const bool dense_split = cluster_ranks && ds4_cluster_dense_mode(*cache_.cluster_rt);
+            if (layer_major && bands.size() > 2 && (!cluster_ranks || dense_split)) {
                 const int tail_if_last = replay && i + span == replay_from &&
                     n_total - replay_from >= DS4_MIN_LAYER_MAJOR_PREFILL_TOKENS ? n_total - replay_from : 0;
-                const int run = deepseek4_layer_major_pass_bands(
-                    bands, tail_if_last, deepseek4_layer_major_device_rows(cfg_.device.gpu, w_));
+                // Beside a dense owner's pipeline, if two bands fit so.
+                int rows = deepseek4_layer_major_device_rows(
+                    cfg_.device.gpu, w_, deepseek4_dense_pipeline_bytes(cache_, w_, bands));
+                if (rows < bands[0] + bands[1]) rows = deepseek4_layer_major_device_rows(cfg_.device.gpu, w_);
+                int run = deepseek4_layer_major_pass_bands(bands, tail_if_last, rows);
+                if (dense_split) {
+                    std::vector<int32_t> runs;
+                    std::string err;
+                    if (!ds4_cluster_allgather_i32(*cache_.cluster_rt, backend_, run, runs, &err)) {
+                        std::fprintf(stderr, "[deepseek4-cluster] pass agreement failed: %s\n", err.c_str());
+                        return -1;
+                    }
+                    run = runs[0];
+                }
                 pass_rest.assign(bands.begin() + run, bands.end());
                 bands.resize((size_t) run);
                 for (int n : pass_rest) span -= n;
@@ -5820,7 +6128,13 @@ GenerateResult DeepSeek4Backend::generate_from_state(
             pipeline_retry_recovered_ = true;
         }
     }
-    if (draft_swap_.out) {
+    if (draft_swap_.out && committed < 0 && cluster_) {
+        // A cluster rank whose prompt failed (most often a dead peer) leaves
+        // the drafter out: bringing it back waits on a stream that may sit
+        // behind the aborted exchange for good. The ranks' drafters would
+        // differ from here on, so end the cluster, as a failed swap-in does.
+        if (cluster_->comm) cluster_->comm->abort();
+    } else if (draft_swap_.out) {
         // Keep any sticky reduction of the swapped-out chunk, then bring the
         // drafter back before decode. A failed swap-in decodes this request
         // without the drafter and the next request tries again; a cluster rank
@@ -5848,7 +6162,9 @@ GenerateResult DeepSeek4Backend::generate_from_state(
     }
     result.prefill_s = elapsed_s(t0);
 
-    if (out_io.is_cancelled()) {
+    // Cluster: the other ranks go on to decode; the cancel travels in the
+    // first Decision or the seed flags (do_prefill).
+    if (out_io.is_cancelled() && !cluster_) {
         result.succeed();
         maybe_save_routing_stats();
         return result;
@@ -5995,7 +6311,8 @@ GenerateResult DeepSeek4Backend::generate_from_state(
                         spec_stopped = out_io.is_cancelled();
                         return !spec_stopped;
                     },
-                    (expert_runtime_.compute || expert_backend_)
+                    (expert_runtime_.compute || expert_backend_ ||
+                     (cluster_ && ds4_cluster_is_expert_only_rank(*cluster_)))
                         ? moe_hybrid_.get() : nullptr,
                     expert_runtime_.compute ? &expert_runtime_ : nullptr,
                     routing_stats_.get(),
