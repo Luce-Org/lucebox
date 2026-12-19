@@ -3,6 +3,7 @@
 #include "backend_ipc.h"
 #include "io_utils.h"
 
+#include <algorithm>
 #include <cstdint>
 #include <cstring>
 #include <cstdio>
@@ -23,6 +24,49 @@
 #endif
 
 namespace luce::common {
+
+#if !defined(_WIN32)
+namespace {
+
+bool set_cloexec(int fd, bool on) {
+    const int flags = ::fcntl(fd, F_GETFD);
+    if (flags < 0) return false;
+    const int next = on ? (flags | FD_CLOEXEC) : (flags & ~FD_CLOEXEC);
+    return ::fcntl(fd, F_SETFD, next) == 0;
+}
+
+// Close every descriptor above stdio except the explicitly passed ones so a
+// daemon started by fork/exec cannot keep the parent's sockets, pipes, or
+// files alive.
+void close_inherited_fds(int keep1, int keep2, int keep3) {
+    int keeps[3] = {keep1, keep2, keep3};
+    std::sort(std::begin(keeps), std::end(keeps));
+    auto keep = [&](int fd) {
+        return fd == keep1 || fd == keep2 || fd == keep3;
+    };
+#  if defined(__linux__) && defined(SYS_close_range)
+    int next = 3;
+    for (int k : keeps) {
+        if (k < next) continue;
+        if (k > next) {
+            if (::syscall(SYS_close_range, (unsigned int) next, (unsigned int) (k - 1), 0) != 0) {
+                break;
+            }
+        }
+        next = k + 1;
+    }
+    if (::syscall(SYS_close_range, (unsigned int) next, ~0U, 0) == 0) return;
+#  endif
+    long max_fd = ::sysconf(_SC_OPEN_MAX);
+    if (max_fd < 0) max_fd = 1024;
+    for (int fd = 3; fd < max_fd; ++fd) {
+        if (!keep(fd)) ::close(fd);
+    }
+}
+#endif
+
+}  // namespace
+
 
 const char * backend_ipc_mode_name(BackendIpcMode mode) {
     switch (mode) {
@@ -119,6 +163,17 @@ bool BackendIpcProcess::start(const BackendIpcLaunchConfig & cfg) {
         if (stream_pipe[1] >= 0) ::close(stream_pipe[1]);
         return false;
     }
+    for (int fd : {cmd_pipe[0], cmd_pipe[1], payload_pipe[0], payload_pipe[1],
+                   stream_pipe[0], stream_pipe[1]}) {
+        if (!set_cloexec(fd, true)) {
+            std::fprintf(stderr, "backend-ipc fcntl(FD_CLOEXEC) failed: %s\n", std::strerror(errno));
+            for (int close_fd : {cmd_pipe[0], cmd_pipe[1], payload_pipe[0], payload_pipe[1],
+                                 stream_pipe[0], stream_pipe[1]}) {
+                if (close_fd >= 0) ::close(close_fd);
+            }
+            return false;
+        }
+    }
     const bool shared_required =
         cfg.payload_transport == BackendIpcPayloadTransport::Shared;
     const bool shared_requested =
@@ -167,6 +222,14 @@ bool BackendIpcProcess::start(const BackendIpcLaunchConfig & cfg) {
         ::close(cmd_pipe[1]);
         ::close(payload_pipe[1]);
         ::close(stream_pipe[0]);
+        // dup2 clears FD_CLOEXEC on the new descriptor; clear it for the
+        // descriptors deliberately handed to the daemon.
+        set_cloexec(STDIN_FILENO, false);
+        set_cloexec(payload_pipe[0], false);
+        set_cloexec(stream_pipe[1], false);
+        const int shared_keep = has_shared_payload() ? shared_payload_fd_ : -1;
+        if (shared_keep >= 0) set_cloexec(shared_keep, false);
+        close_inherited_fds(payload_pipe[0], stream_pipe[1], shared_keep);
 
         std::vector<std::string> argv_storage;
         argv_storage.reserve(cfg.args.size() + 7);
@@ -365,6 +428,12 @@ bool BackendIpcProcess::init_shared_payload(size_t bytes) {
     if (fd < 0) {
         std::fprintf(stderr, "backend-ipc shared payload fd failed: %s\n",
                      std::strerror(errno));
+        return false;
+    }
+    if (!set_cloexec(fd, true)) {
+        std::fprintf(stderr, "backend-ipc shared payload fcntl(FD_CLOEXEC) failed: %s\n",
+                     std::strerror(errno));
+        ::close(fd);
         return false;
     }
     if (::ftruncate(fd, (off_t)map_bytes) != 0) {
