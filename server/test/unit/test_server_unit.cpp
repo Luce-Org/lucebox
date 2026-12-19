@@ -7448,6 +7448,55 @@ TEST_CASE(ServerUnitFixture, test_parse_request_sampler_tells_no_seed_from_seed_
         {{"temperature", 1.0f}, {"seed", max_seed}}, defaults)) == max_seed);
 }
 
+TEST_CASE(ServerUnitFixture, test_parse_request_sampler_treats_explicit_null_as_omitted) {
+    SamplingDefaults defaults;
+    defaults.has_top_k = true;
+    defaults.top_k = 40;
+    defaults.has_repetition_penalty = true;
+    defaults.repetition_penalty = 1.2f;
+
+    const SamplerCfg from_defaults = parse_request_sampler({
+        {"top_k", nullptr},
+        {"repetition_penalty", nullptr},
+        {"rep_pen", nullptr},
+        {"rep_window", nullptr},
+    }, defaults);
+    TEST_ASSERT(from_defaults.top_k == 40);
+    TEST_ASSERT(std::fabs(from_defaults.rep_pen - 1.2f) < 0.001f);
+    TEST_ASSERT(from_defaults.rep_window == 256);
+
+    const SamplerCfg hard_defaults = parse_request_sampler({
+        {"top_k", nullptr},
+        {"repetition_penalty", nullptr},
+        {"rep_window", nullptr},
+    }, SamplingDefaults{});
+    TEST_ASSERT(hard_defaults.top_k == 0);
+    TEST_ASSERT(std::fabs(hard_defaults.rep_pen - 1.0f) < 0.001f);
+    TEST_ASSERT(hard_defaults.rep_window == 256);
+
+    // An explicit rep_pen still wins when repetition_penalty is null.
+    const SamplerCfg alias = parse_request_sampler({
+        {"repetition_penalty", nullptr},
+        {"rep_pen", 1.3f},
+    }, defaults);
+    TEST_ASSERT(std::fabs(alias.rep_pen - 1.3f) < 0.001f);
+
+    // Null fields also receive the no-thinking card backfill.
+    SamplingDefaults no_thinking;
+    no_thinking.has_top_k = true;
+    no_thinking.top_k = 32;
+    no_thinking.has_repetition_penalty = true;
+    no_thinking.repetition_penalty = 1.15f;
+    SamplerCfg backfilled = parse_request_sampler({
+        {"top_k", nullptr},
+        {"rep_pen", nullptr},
+    }, SamplingDefaults{});
+    apply_no_thinking_sampler_defaults(
+        {{"top_k", nullptr}, {"rep_pen", nullptr}}, no_thinking, backfilled);
+    TEST_ASSERT(backfilled.top_k == 32);
+    TEST_ASSERT(std::fabs(backfilled.rep_pen - 1.15f) < 0.001f);
+}
+
 TEST_CASE(ServerUnitFixture, test_parse_request_sampler_rejects_wrong_non_null_types) {
     for (const char * field : {"temperature", "top_p", "frequency_penalty",
                               "presence_penalty", "seed"}) {

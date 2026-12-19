@@ -1210,6 +1210,10 @@ SamplerCfg parse_request_sampler(const json & body,
         const auto * value = non_null_request_field(body, name);
         return value ? value->get<float>() : fallback;
     };
+    const auto nullable_int = [&body](const char * name, int fallback) {
+        const auto * value = non_null_request_field(body, name);
+        return value ? value->get<int>() : fallback;
+    };
     SamplerCfg sampler;
     sampler.temp = nullable_float(
         "temperature",
@@ -1217,7 +1221,7 @@ SamplerCfg parse_request_sampler(const json & body,
     const bool card = !defaults.greedy || sampler.temp > 0.0f;
     sampler.top_p = nullable_float(
         "top_p", card && defaults.has_top_p ? defaults.top_p : 1.0f);
-    sampler.top_k = body.value(
+    sampler.top_k = nullable_int(
         "top_k", card && defaults.has_top_k ? defaults.top_k : 0);
     if (const auto * seed = non_null_request_field(body, "seed")) {
         sampler.seed = seed->get<uint64_t>();
@@ -1232,14 +1236,15 @@ SamplerCfg parse_request_sampler(const json & body,
     // HuggingFace-style multiplicative repetition penalty (also used by
     // vLLM, llama.cpp, etc.). Accepts both "repetition_penalty" and the
     // shorter "rep_pen" for daemon compatibility.
-    sampler.rep_pen = body.value(
-        "repetition_penalty",
-        body.value("rep_pen",
-                   card && defaults.has_repetition_penalty
-                       ? defaults.repetition_penalty
-                       : 1.0f));
-    if (body.contains("rep_window")) {
-        sampler.rep_window = body["rep_window"].get<int>();
+    const json * rep_pen = non_null_request_field(body, "repetition_penalty");
+    if (!rep_pen) rep_pen = non_null_request_field(body, "rep_pen");
+    sampler.rep_pen = rep_pen
+        ? rep_pen->get<float>()
+        : (card && defaults.has_repetition_penalty
+               ? defaults.repetition_penalty
+               : 1.0f);
+    if (const auto * window = non_null_request_field(body, "rep_window")) {
+        sampler.rep_window = window->get<int>();
     }
     return sampler;
 }
@@ -1258,7 +1263,7 @@ void apply_no_thinking_sampler_defaults(const json & body,
     if (no_thinking.has_top_p && !non_null_request_field(body, "top_p")) {
         sampler.top_p = no_thinking.top_p;
     }
-    if (no_thinking.has_top_k && !body.contains("top_k")) {
+    if (no_thinking.has_top_k && !non_null_request_field(body, "top_k")) {
         sampler.top_k = no_thinking.top_k;
     }
     if (no_thinking.has_presence_penalty &&
@@ -1266,7 +1271,8 @@ void apply_no_thinking_sampler_defaults(const json & body,
         sampler.pres_pen = no_thinking.presence_penalty;
     }
     if (no_thinking.has_repetition_penalty &&
-        !body.contains("repetition_penalty") && !body.contains("rep_pen")) {
+        !non_null_request_field(body, "repetition_penalty") &&
+        !non_null_request_field(body, "rep_pen")) {
         sampler.rep_pen = no_thinking.repetition_penalty;
     }
 }
