@@ -82,9 +82,13 @@ public:
         return forced_ && inject_pos_ < hook_->close_token_ids.size();
     }
     bool settled() const {
-        return !hook_ || hook_->close_token_ids.empty() || closed_ ||
+        return suspended_ || !hook_ || hook_->close_token_ids.empty() || closed_ ||
                (forced_ && !injecting());
     }
+
+    // Once generation has entered a tool call, thinking-budget close
+    // injection and loop detection must not touch the tool payload.
+    void disarm() { suspended_ = true; }
 
     // Decoders that cannot replace a token inside a verified block hand off
     // to AR before such a block could reach the boundary. The same controller
@@ -216,6 +220,7 @@ private:
     int remaining_ = 0;
     bool closed_ = false;
     bool forced_ = false;
+    bool suspended_ = false;
     std::size_t inject_pos_ = 0;
     std::vector<int32_t> marker_tail_;
     static constexpr uint64_t kLoopBase = 0x9E3779B97F4A7C15ull;

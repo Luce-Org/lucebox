@@ -20,6 +20,7 @@
 #include "luce.h"
 #include "model_card.h"
 #include "common/backend_factory.h"
+#include "muse_glimmer/muse_glimmer_backend.h"
 #include "cluster/cluster_config.h"
 #include "cluster/cluster_head_backend.h"
 #include "cluster/cluster_worker_main.h"
@@ -2423,6 +2424,25 @@ static int load_model(ModelOptions & model, LoadedModel & loaded, bool multi_mod
     if (!tokenizer.load_from_gguf(backend_model.path.c_str())) {
         std::fprintf(stderr, "[server] tokenizer load failed\n");
         return 1;
+    }
+
+    // Muse Glimmer: give the backend the token sequences that open a tool
+    // call so its loop/thinking-budget guard can disarm once the payload
+    // begins (code edits legitimately repeat long blocks and used to trip
+    // the loop detector, truncating the tool call).
+    if (backend_plan.arch() == "muse_glimmer" || backend_plan.arch() == "muse-glimmer") {
+        std::vector<std::vector<int32_t>> openers;
+        for (const char * text : {"<atem:function_calls>", "<atem:invoke"}) {
+            auto ids = tokenizer.encode(text);
+            if (!ids.empty()) openers.push_back(std::move(ids));
+        }
+        std::fprintf(stderr, "[server] muse tool-openers:");
+        for (const auto & ids : openers) {
+            for (int32_t id : ids) std::fprintf(stderr, " %d", (int)id);
+            std::fprintf(stderr, " |");
+        }
+        std::fprintf(stderr, "\n");
+        set_muse_glimmer_tool_openers(openers);
     }
 
     // Load pflash drafter tokenizer (if pflash enabled).

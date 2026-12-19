@@ -40,6 +40,19 @@ ggml_tensor * mg_norm_mul(ggml_context * ctx, ggml_tensor * x,
     return ggml_mul(ctx, n, w);
 }
 
+namespace {
+std::vector<std::vector<int32_t>> g_muse_tool_openers;
+
+bool is_tool_opener_at_end(const std::vector<int32_t> & toks) {
+    for (const auto & seq : g_muse_tool_openers) {
+        if (seq.empty() || toks.size() < seq.size()) continue;
+        if (std::equal(seq.begin(), seq.end(), toks.end() - (ptrdiff_t)seq.size()))
+            return true;
+    }
+    return false;
+}
+}  // namespace
+
 int muse_degenerate_repeat_guard() {
     static const int guard = [] {
         if (const char * s = std::getenv("LUCE_DEGENERATE_RUN_TOKENS")) {
@@ -53,6 +66,10 @@ int muse_degenerate_repeat_guard() {
 }
 
 }  // namespace
+
+void set_muse_glimmer_tool_openers(const std::vector<std::vector<int32_t>> & seqs) {
+    g_muse_tool_openers = seqs;
+}
 
 // ── Cache management ───────────────────────────────────────────────────
 
@@ -740,6 +757,7 @@ bool MuseGlimmerBackend::do_decode(int committed, std::vector<int32_t> & out_tok
     std::vector<float> embed_buf;
     const int repeat_guard = muse_degenerate_repeat_guard();
     int repeat_tok = -1, repeat_run = 0;
+    bool in_tool_call = false;
 
     for (int i = 0; i < budget.remaining(); ++i) {
         if (last_logits_.empty()) return false;
@@ -765,7 +783,12 @@ bool MuseGlimmerBackend::do_decode(int committed, std::vector<int32_t> & out_tok
         out_tokens.push_back(next);
         io.emit(next);
         cache_.last_tok = next;
-        if (repeat_guard > 0) {
+        if (!in_tool_call && is_tool_opener_at_end(out_tokens)) {
+            in_tool_call = true;
+            budget.disarm();
+            std::fprintf(stderr, "[muse-glimmer] tool call started; budget loop guard disarmed\n");
+        }
+        if (repeat_guard > 0 && !in_tool_call) {
             if (next == repeat_tok) repeat_run++;
             else { repeat_tok = next; repeat_run = 1; }
             if (repeat_run >= repeat_guard) {
@@ -825,6 +848,7 @@ bool MuseGlimmerBackend::do_spec_decode(int committed, int32_t last_tok,
     const int repeat_guard = muse_degenerate_repeat_guard();
     int repeat_tok = -1, repeat_run = 0;
     bool degenerate_stop = false;
+    bool in_tool_call = false;
 
     bool spec_debug = std::getenv("LUCE_MUSE_SPEC_DEBUG") != nullptr;
     double t_draft_sum = 0.0, t_verify_sum = 0.0;
@@ -878,7 +902,12 @@ bool MuseGlimmerBackend::do_spec_decode(int committed, int32_t last_tok,
                 io.emit(tok);
                 cache_.last_tok = tok;
                 n_generated++;
-                if (repeat_guard > 0) {
+                if (!in_tool_call && is_tool_opener_at_end(out_tokens)) {
+                    in_tool_call = true;
+                    budget.disarm();
+                    std::fprintf(stderr, "[muse-glimmer] tool call started; budget loop guard disarmed\n");
+                }
+                if (repeat_guard > 0 && !in_tool_call) {
                     if (tok == repeat_tok) repeat_run++;
                     else { repeat_tok = tok; repeat_run = 1; }
                     if (repeat_run >= repeat_guard) {
@@ -1148,7 +1177,12 @@ bool MuseGlimmerBackend::do_spec_decode(int committed, int32_t last_tok,
             out_tokens.push_back(tok);
             io.emit(tok);
             emitted++;
-            if (repeat_guard > 0) {
+            if (!in_tool_call && is_tool_opener_at_end(out_tokens)) {
+                in_tool_call = true;
+                budget.disarm();
+                std::fprintf(stderr, "[muse-glimmer] tool call started; budget loop guard disarmed\n");
+            }
+            if (repeat_guard > 0 && !in_tool_call) {
                 if (tok == repeat_tok) repeat_run++;
                 else { repeat_tok = tok; repeat_run = 1; }
                 if (repeat_run >= repeat_guard) {

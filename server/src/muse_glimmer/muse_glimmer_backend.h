@@ -64,6 +64,10 @@ struct MuseGlimmerCache {
     ggml_backend_buffer_t buf = nullptr;
 };
 
+// Token-id sequences that start a Muse tool call; once observed, the
+// thinking-budget loop close watchdog is disarmed for the rest of the reply.
+void  set_muse_glimmer_tool_openers(const std::vector<std::vector<int32_t>> & seqs);
+
 bool  create_muse_glimmer_cache(ggml_backend_t backend, const MuseGlimmerWeights & w,
                                 int max_ctx, MuseGlimmerCache & out);
 void  free_muse_glimmer_cache(MuseGlimmerCache & c);
