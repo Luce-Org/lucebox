@@ -1900,6 +1900,195 @@ std::string lucebox_effort_tier(const std::string & word) {
 
 std::string ChatCodec::effort_tier(const std::string & word) const { return lucebox_effort_tier(word); }
 
+namespace {
+
+// The template's fixed system preamble (verbatim from chat_template.jinja).
+const char kMuseSystemPreamble[] =
+    "You are an open source large language model trained by Meta Superintelligence Labs\n"
+    "\n"
+    "Knowledge cutoff: 2026-02-28.\n"
+    "\n"
+    "Reasoning strength: 512.\n"
+    "\n"
+    "Use the appropriate recipient for each message:\n"
+    "\n"
+    "- \"self\": private reasoning and tool planning.\n"
+    "- \"commentary\": user-visible intermediate updates while the assistant will continue working, including messages sent to the user before or between tool calls.\n"
+    "- \"user\": messages that end the assistant turn, such as a completed response or clarification question that waits for the user's reply; do not use for pre-tool updates or partial responses.\n"
+    "\n"
+    "# Valid recipients: \"self\", \"commentary\", \"user\".";
+
+// The template's esc(): neutralize control sequences in caller text.
+std::string muse_escape(const std::string & text) {
+    std::string out;
+    out.reserve(text.size());
+    for (size_t i = 0; i < text.size();) {
+        if (text.compare(i, 2, "") == 0) { out += "< |"; i += 2; }
+        else if (text.compare(i, 7, "<image>") == 0) { out += "< image>"; i += 7; }
+        else if (text.compare(i, 8, "<video>") == 0) { out += "< video>"; i += 8; }
+        else { out.push_back(text[i]); ++i; }
+    }
+    return out;
+}
+
+class MuseGlimmerCodec final : public ChatCodec {
+public:
+    MuseGlimmerCodec() : id_("muse-glimmer/1") {}
+    const std::string & id() const override { return id_; }
+
+    // Assistant tool calls are addressed to a recipient: "to=<recipient>".
+    std::vector<std::string> tool_call_openers() const override {
+        return {"<|start|>assistant to="};
+    }
+
+    bool render(const ChatCodecInput & input, RenderedPrompt & out,
+                std::string & error) const override;
+    bool parse_tool_calls(const std::string & block, const nlohmann::json & tools,
+                          ToolParseResult & out) const override;
+    bool parse_turn(const std::string & turn, const nlohmann::json & tools,
+                    ChatMessage & out) const override;
+    bool generated_turn(const std::string & rendered, const std::vector<int32_t> & prompt_tokens,
+                        const std::vector<int32_t> & generated, const Tokenizer & tokenizer,
+                        const nlohmann::json & tools, ChatMessage & message,
+                        TurnMemory::Turn & turn) const override;
+
+private:
+    std::string id_;
+};
+
+bool MuseGlimmerCodec::render(const ChatCodecInput & input, RenderedPrompt & out,
+                              std::string & error) const {
+    out = RenderedPrompt();
+    if (!input.messages || input.messages->empty()) {
+        error = "No messages provided.";
+        return false;
+    }
+    const auto & messages = *input.messages;
+    out.messages.assign(messages.size(), MessageLayout());
+    // The template's turn markers; when they appear inside caller-supplied
+    // text the template's esc() neutralizes them, so keep them literal.
+    out.literal = {"<|start|>", "<|message|>", "<|eot|>", "<|eom|>"};
+    PromptWriter w(out);
+
+    // BOS + fixed system preamble + eot.
+    w.control("<|begin_of_text|>");
+    w.control("<|start|>system<|message|>");
+    w.text(kMuseSystemPreamble);
+    w.control("<|eot|>");
+
+    for (size_t i = 0; i < messages.size(); ++i) {
+        const auto & msg = messages[i];
+        auto & layout = out.messages[i];
+        layout.turn.begin = w.at();
+
+        if (msg.role == "system" || msg.role == "developer") {
+            w.control("<|start|>system<|message|>");
+            layout.content.begin = w.at();
+            w.content(muse_escape(msg.content), input.image_marker, layout.content);
+            w.control("<|eot|>");
+        } else if (msg.role == "user") {
+            w.control("<|start|>user<|message|>");
+            layout.content.begin = w.at();
+            w.content(muse_escape(msg.content), input.image_marker, layout.content);
+            w.control("<|eot|>");
+        } else if (msg.role == "assistant") {
+            // Assistant turns carry a recipient: "self" for private
+            // reasoning/tool planning, "commentary" for user-visible
+            // intermediate updates, or a tool recipient for calls.
+            std::string recipient = "self";
+            if (!msg.tool_calls.empty()) {
+                recipient = msg.tool_calls.front().name;
+            }
+            w.control("<|start|>assistant to=");
+            w.text(recipient);
+            w.control("<|message|>");
+            layout.content.begin = w.at();
+            w.content(muse_escape(msg.content), input.image_marker, layout.content);
+            // The final assistant turn closes with <|eot|>; earlier ones
+            // continue with <|eom|>.
+            if (i + 1 == messages.size()) w.control("<|eot|>");
+            else w.control("<|eom|>");
+        } else if (msg.role == "tool") {
+            // Tool results sit inside the requesting assistant turn; the
+            // normalized flow delivers them as their own tool turn.
+            const std::string tname = !msg.tool_name.empty() ? msg.tool_name : msg.tool_call_id;
+            w.control("<|start|>tool ");
+            w.data(muse_escape(tname));
+            w.control("<|message|>");
+            w.text("<tool_output name=\"");
+            w.data(muse_escape(tname));
+            w.text("\">\n");
+            layout.content.begin = w.at();
+            w.content(muse_escape(msg.content), input.image_marker, layout.content);
+            w.text("\n</tool_output>");
+            w.control("<|eot|>");
+        } else {
+            error = "Unsupported message role: " + msg.role;
+            return false;
+        }
+        layout.turn.end = w.at();
+    }
+
+    if (input.add_generation_prompt) {
+        w.control("<|start|>assistant");
+    }
+    out.context = w.context();
+    return true;
+}
+
+bool MuseGlimmerCodec::parse_tool_calls(const std::string & block,
+                                        const nlohmann::json & tools,
+                                        ToolParseResult & out) const {
+    // Muse Glimmer addresses calls by recipient ("to=<name><|message|>");
+    // fall back to the heuristic parser for the argument body.
+    (void)block; (void)tools; (void)out;
+    return false;
+}
+
+bool MuseGlimmerCodec::parse_turn(const std::string & turn,
+                                  const nlohmann::json & tools,
+                                  ChatMessage & out) const {
+    (void)tools;
+    // Strip the turn envelope: "start|>assistant to=<recipient><|message|>"
+    // or "<|start|>assistant<|message|>"; content runs to the end marker,
+    // which the caller removes.
+    std::string body = turn;
+    static const std::string kAddressed = "<|start|>assistant to=";
+    static const std::string kPlain = "<|start|>assistant<|message|>";
+    if (body.rfind(kAddressed, 0) == 0) {
+        const size_t msg = body.find("<|message|>");
+        if (msg == std::string::npos) return false;
+        body = body.substr(msg + std::strlen("<|message|>"));
+    } else if (body.rfind(kPlain, 0) == 0) {
+        body = body.substr(kPlain.size());
+    } else {
+        return false;
+    }
+    out = ChatMessage();
+    out.role = "assistant";
+    out.content = body;
+    return true;
+}
+
+bool MuseGlimmerCodec::generated_turn(const std::string & rendered,
+                                      const std::vector<int32_t> & prompt_tokens,
+                                      const std::vector<int32_t> & generated,
+                                      const Tokenizer & tokenizer,
+                                      const nlohmann::json & tools,
+                                      ChatMessage & message,
+                                      TurnMemory::Turn & turn) const {
+    (void)rendered; (void)prompt_tokens;
+    std::string text;
+    for (int32_t id : generated) text += tokenizer.token_text(id);
+    if (text.empty()) return false;
+    if (!parse_turn(text, tools, message)) return false;
+    turn.context = rendered;
+    return true;
+}
+
+
+}  // namespace
+
 std::unique_ptr<ChatCodec> make_chat_codec(const std::string & name) {
     if (name == "qwen4") return std::make_unique<Qwen4Codec>();
     if (name == "qwen3.8") return std::make_unique<QwenCodec>(QwenVersion::k38);
@@ -1908,6 +2097,7 @@ std::unique_ptr<ChatCodec> make_chat_codec(const std::string & name) {
     if (name == "deepseek4") return std::make_unique<DeepSeekCodec>(kDeepSeek4);
     if (name == "deepseek4.1") return std::make_unique<DeepSeekCodec>(kDeepSeek41);
     if (name == "inkling2") return std::make_unique<Inkling2Codec>();
+    if (name == "muse-glimmer") return std::make_unique<MuseGlimmerCodec>();
     return nullptr;
 }
 
@@ -1916,13 +2106,14 @@ std::string default_chat_codec_for_arch(const std::string & arch) {
     if (arch == "deepseek4") return "deepseek4";
     if (arch == "qwen4exp") return "qwen3.8";
     if (arch == "inkling2_loop" || arch == "inkling2") return "inkling2";
+    if (arch == "muse_glimmer" || arch == "muse-glimmer") return "muse-glimmer";
     // Qwen3.5 27B and 35B-A3B; the Qwen3.6 and Qwen3.8 27B cards name their own codec.
     if (arch == "qwen35" || arch == "qwen35moe") return "qwen3.5";
     return {};
 }
 
 const std::vector<std::string> & chat_codec_names() {
-    static const std::vector<std::string> kNames = {"qwen4", "qwen3.8", "qwen3.6", "qwen3.5", "deepseek4.1", "deepseek4", "inkling2"};
+    static const std::vector<std::string> kNames = {"qwen4", "qwen3.8", "qwen3.6", "qwen3.5", "deepseek4.1", "deepseek4", "inkling2", "muse-glimmer"};
     return kNames;
 }
 

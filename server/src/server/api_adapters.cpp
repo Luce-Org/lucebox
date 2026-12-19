@@ -419,6 +419,16 @@ TokenDelivery classify_generated_token(
         return TokenDelivery::kText;
     }
 
+    // Muse Glimmer turn envelope (only with the muse-glimmer codec).
+    // Match on raw_token: token_text() decodes BPE/SentencePiece and can
+    // return an empty or altered piece for control-shaped tokens.
+    {
+        const int muse = emitter.consume_muse_envelope_token(raw, raw, text);
+        if (muse == 1) return TokenDelivery::kSkip;
+        if (muse == 2) return TokenDelivery::kText;
+        if (muse == 3) return TokenDelivery::kThinkTag;
+    }
+
     // Other special tokens are internal control markers. Byte-fallback
     // tokens such as <0xAB> are text and must still reach the emitter.
     if (raw.size() >= 2 && raw[0] == '<' && raw[1] == '|') {
