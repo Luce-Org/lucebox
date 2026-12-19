@@ -74,6 +74,10 @@ public:
     // True for a control token (GGUF token type control).
     bool is_control_token(int32_t id) const;
 
+    // Explicitly typed normal text, excluding the model's special IDs and
+    // repaired markers. Missing token-type metadata is not evidence of text.
+    bool is_normal_token(int32_t id) const;
+
 private:
     // Pre-tokenize text into pieces using Qwen3/3.5 regex pattern.
     std::vector<std::string> pre_tokenize(const std::string & text) const;
@@ -105,6 +109,7 @@ private:
         const std::vector<std::pair<size_t, size_t>> & spans,
         const std::vector<int32_t> & as_text) const;
     std::vector<int32_t> control_ids_;  // sorted
+    std::vector<bool> normal_tokens_;
 
     // Special token IDs
     int32_t bos_id_ = -1;

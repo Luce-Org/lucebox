@@ -21,6 +21,7 @@
 
 #include <string_view>
 #include <unordered_map>
+#include <utility>
 
 namespace luce::common {
 
@@ -386,7 +387,8 @@ TokenDelivery classify_generated_token(
     }
 
     // Inkling 2 sub-message protocol (<|message_model|> [name] <|content_*|> ... <|end_message|>).
-    const int ink = emitter.consume_inkling_protocol_token(raw, tokenizer.token_text(token), text);
+    std::string piece = tokenizer.token_text(token);
+    const int ink = emitter.consume_inkling_protocol_token(raw, piece, text);
     if (ink == 1) return TokenDelivery::kSkip;
     if (ink == 2) return TokenDelivery::kText;
     if (ink == 3) return TokenDelivery::kThinkTag;
@@ -419,17 +421,14 @@ TokenDelivery classify_generated_token(
         return TokenDelivery::kText;
     }
 
-    // Other special tokens are internal control markers. Byte-fallback
-    // tokens such as <0xAB> are text and must still reach the emitter.
-    if (raw.size() >= 2 && raw[0] == '<' && raw[1] == '|') {
-        return TokenDelivery::kSkip;
-    }
-    if (raw.size() >= 2 && raw[0] == '<' && raw.back() == '>' &&
-        !(raw.size() == 6 && raw[1] == '0' && raw[2] == 'x')) {
-        return TokenDelivery::kSkip;
+    // Ordinary vocabulary pieces include operators like <> and <|. Keep
+    // the spelling fallback for untyped vocabularies and byte-fallback IDs.
+    if (raw.size() >= 2 && raw[0] == '<' && !tokenizer.is_normal_token(token)) {
+        const bool byte = raw.size() == 6 && raw[1] == '0' && raw[2] == 'x';
+        if (raw[1] == '|' || (raw.back() == '>' && !byte)) return TokenDelivery::kSkip;
     }
 
-    text = tokenizer.token_text(token);
+    text = std::move(piece);
     return TokenDelivery::kText;
 }
 
