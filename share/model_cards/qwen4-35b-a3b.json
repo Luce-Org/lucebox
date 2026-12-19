@@ -23,7 +23,10 @@
     "presence_penalty": 1.5,
     "repetition_penalty": 1.0
   },
-  "default_profile": "qwen4-35b-r9700",
+  "default_profile": [
+    "qwen4-35b-r9700-strix-concurrency",
+    "qwen4-35b-r9700"
+  ],
   "profiles": {
     "qwen4-35b-r9700": {
       "summary": "Qwen4-35B-A3B UD-Q4_K_XL on a single R9700 (gfx1201): full 256K (262,144) Q8_0 KV cache, embedded MTP with HIP graph capture, and zero-syscall mmap engram (leaves Strix Halo free)",
@@ -37,7 +40,7 @@
       }
     },
     "qwen4-35b-r9700-strix-concurrency": {
-      "summary": "Qwen4-35B-A3B UD-Q4_K_XL on a Lucebox (R9700 gfx1201 + Strix Halo gfx1151) for multi-user 256K serving: R9700 keeps all weights, GDN states, and Slot 0 solo MTP while Strix Halo holds up to 10 × 256K (262,144) Q8_0 KV overflow slots",
+      "summary": "Qwen4-35B-A3B UD-Q4_K_XL on a Lucebox (R9700 gfx1201 + Strix Halo gfx1151): R9700 keeps all weights, GDN states, and Slot 0 solo MTP while Strix Halo holds the 68/32 routed-expert replica, LM-head tail, and full-attention KV overflow, supporting up to 10 slots at 256K or 4 slots at 1M (1,048,576) context",
       "gpus": ["gfx1201", "gfx1151"],
       "min_gpu_memory_gib": [30, 64],
       "flags": {
@@ -50,5 +53,5 @@
       }
     }
   },
-  "notes": "Thinking and non-thinking sampling from Qwen/Qwen4-35B-A3B model card. Supports reasoning_effort xhigh / high (default) / low / off with compact <think>...</think> tags and <|im_start|>tool turns. Unsloth GGUFs report general.name 'Qwen4-35B-A3B'."
+  "notes": "Thinking and non-thinking sampling from Qwen/Qwen4-35B-A3B model card. Supports reasoning_effort xhigh / high (default) / low / off with compact <think>...</think> tags and <|im_start|>tool turns. Unsloth GGUFs report general.name 'Qwen4-35B-A3B'. On an R9700 + Strix Halo box the default dual-GPU profile splits routed experts and the LM-head tail across both GPUs and overflows full-attention KV to Strix Halo; with --max-ctx 1048576 and KVFlash off it fits 4 concurrent slots at 1,048,576-token context."
 }

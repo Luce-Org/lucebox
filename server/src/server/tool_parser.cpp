@@ -78,6 +78,7 @@ static const char TOOL_CODE_OPEN[] = "<tool_code>";
 static const char ATTRIBUTE_PARAMETER_OPEN[] = "<parameter name=";
 static const char ARG_KEY_OPEN[] = "<arg_key>";
 static const char INKLING_TOOL_OPEN[] = "<|content_invoke_tool_json|>";
+static const char MISTRAL_TOOL_CALLS_OPEN[] = "[TOOL_CALLS]";
 
 // Parameter names may start with '-': Claude Code's Grep takes -i, -n, -A, -B
 // and -C, and a call whose names no pattern matches is dropped whole.
@@ -174,6 +175,7 @@ std::vector<std::string> tool_call_openers(const json & tools) {
 
 bool find_tool_syntax_start(const std::string & text, const json & tools,
                             size_t & pos) {
+    size_t found = std::string::npos;
     size_t idx = text.find('<');
     while (idx != std::string::npos) {
         const bool opener = std::any_of(
@@ -183,8 +185,8 @@ bool find_tool_syntax_start(const std::string & text, const json & tools,
             });
         if (opener || declared_tool_open_at(text, idx, tools) ||
             declared_space_function_open_at(text, idx, tools)) {
-            pos = idx;
-            return true;
+            found = idx;
+            break;
         }
         if (text.compare(idx, sizeof(ARG_KEY_OPEN) - 1, ARG_KEY_OPEN) == 0) {
             size_t start = idx;
@@ -194,8 +196,8 @@ bool find_tool_syntax_start(const std::string & text, const json & tools,
             };
             while (start > 0 && is_ident(text[start - 1])) start--;
             if (start < idx) {
-                pos = start;
-                return true;
+                found = start;
+                break;
             }
         }
         // Check for bare tool tag without angle brackets if it follows a newline
@@ -208,11 +210,20 @@ bool find_tool_syntax_start(const std::string & text, const json & tools,
             };
             while (start > 0 && is_ident(text[start - 1])) start--;
             if (start < idx) {
-                pos = start;
-                return true;
+                found = start;
+                break;
             }
         }
         idx = text.find('<', idx + 1);
+    }
+    const size_t mistral = text.find(MISTRAL_TOOL_CALLS_OPEN);
+    if (mistral != std::string::npos && (found == std::string::npos || mistral < found)) {
+        pos = mistral;
+        return true;
+    }
+    if (found != std::string::npos) {
+        pos = found;
+        return true;
     }
     return false;
 }

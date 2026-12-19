@@ -1,6 +1,7 @@
-// A multimodal projector file in llama.cpp's "clip" GGUF layout: the standard
-// file published next to a vision-capable model. Holds the metadata and the
-// tensors, loaded onto one backend. Each model's tower reads what it needs.
+// A multimodal projector file in llama.cpp's "clip" GGUF layout (some
+// exporters spell general.architecture "mmproj"): the standard file published
+// next to a vision-capable model. Holds the metadata and the tensors, loaded
+// onto one backend. Each model's tower reads what it needs.
 #pragma once
 
 #include "ggml-backend.h"

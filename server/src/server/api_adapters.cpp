@@ -398,11 +398,17 @@ TokenDelivery classify_generated_token(
     // hit the generic "<...>" strip below and be silently dropped, the
     // emitter would never see the reasoning→content transition, and the
     // whole answer would land in reasoning_content with empty content.
-    if (raw == "<|channel>" || raw == "<think>") {
+    // An architecture's own thinking-boundary tokens (NemoChonk's
+    // [THINK]/[/THINK] control tokens) share the same canonical dialect.
+    const bool arch_think_open = !emitter.think_open_marker().empty() &&
+                                 raw == emitter.think_open_marker();
+    const bool arch_think_close = !emitter.think_close_marker().empty() &&
+                                  raw == emitter.think_close_marker();
+    if (raw == "<|channel>" || raw == "<think>" || arch_think_open) {
         text = "<think>";
         return TokenDelivery::kThinkTag;
     }
-    if (raw == "<channel|>" || raw == "</think>") {
+    if (raw == "<channel|>" || raw == "</think>" || arch_think_close) {
         text = "</think>\n";
         return TokenDelivery::kThinkTag;
     }

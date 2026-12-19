@@ -24,9 +24,13 @@ bool MmprojFile::load(const std::string & path, ggml_backend_t backend, std::str
     if (!gguf_ || !ctx_) { error = "cannot read projector GGUF: " + path; return false; }
 
     const int64_t arch = gguf_find_key(gguf_, "general.architecture");
-    if (arch < 0 || gguf_get_kv_type(gguf_, arch) != GGUF_TYPE_STRING ||
-        std::string(gguf_get_val_str(gguf_, arch)) != "clip") {
-        error = "not a clip projector file (general.architecture != clip)";
+    const std::string arch_name = arch >= 0 && gguf_get_kv_type(gguf_, arch) == GGUF_TYPE_STRING
+        ? std::string(gguf_get_val_str(gguf_, arch)) : std::string();
+    // llama.cpp clip projectors write "clip"; newer exporters (e.g. Qwen4's
+    // unsloth mmproj) write "mmproj". The tower validates the projector type,
+    // metadata and tensor names/shapes itself.
+    if (arch_name != "clip" && arch_name != "mmproj") {
+        error = "not a clip or mmproj projector file (general.architecture is '" + arch_name + "')";
         return false;
     }
 

@@ -69,13 +69,36 @@ int main() {
                                        {{"role", "assistant"}, {"content", "hi"}, {"tool_calls", json::array()}}});
         check(extract_chat_images(plain, IMAGE_PLACEHOLDER, normalized, images, error) && normalized == plain && images.empty(), "text-only request changed");
 
+        // A model's image placeholder in client text (history, tool output, a code
+        // sample, or split across adjacent text parts) is neutralized, not rejected.
+        json marked = json::array({{{"role", "user"},
+            {"content", std::string("the marker is ") + IMAGE_PLACEHOLDER + " and stays text"}}});
+        check(extract_chat_images(marked, IMAGE_PLACEHOLDER, normalized, images, error),
+              "history placeholder rejected");
+        check(images.empty(), "history placeholder became an image");
+        check(normalized.dump().find(IMAGE_PLACEHOLDER) == std::string::npos,
+              "history placeholder not neutralized");
+        json split_marker = json::array({{{"role", "user"},
+            {"content", json::array({text_part("<ima"), text_part("ge>")})}}});
+        check(extract_chat_images(split_marker, IMAGE_PLACEHOLDER, normalized, images, error),
+              "split placeholder rejected");
+        check(normalized.dump().find(IMAGE_PLACEHOLDER) == std::string::npos,
+              "split placeholder not neutralized");
+        json nested_marker = json::array({{{"role", "assistant"}, {"reasoning_content", IMAGE_PLACEHOLDER}, {"content", "hi"},
+            {"tool_calls", json::array({{{"function", {{"arguments", IMAGE_PLACEHOLDER}}}}})}}});
+        check(extract_chat_images(nested_marker, IMAGE_PLACEHOLDER, normalized, images, error),
+              "nested placeholder rejected");
+        check(normalized.dump().find(IMAGE_PLACEHOLDER) == std::string::npos,
+              "nested placeholder not neutralized");
+        json mixed_marker = json::array({{{"role", "assistant"}, {"content", IMAGE_PLACEHOLDER}},
+            {{"role", "user"}, {"content", json::array({text_part("describe"), image_part(jpeg)})}}});
+        check(extract_chat_images(mixed_marker, IMAGE_PLACEHOLDER, normalized, images, error),
+              "image with placeholder history rejected");
+        check(images.size() == 1, "real image lost next to history placeholder");
+        check(normalized[1]["content"][1]["text"] == IMAGE_PLACEHOLDER,
+              "server image marker was neutralized");
+
         for (const auto & bad : std::vector<json>{
-                json::array({{{"role", "user"}, {"content", IMAGE_PLACEHOLDER}}}),
-                json::array({{{"role", "user"}, {"content", json::array({text_part("<ima"), text_part("ge>")})}}}),
-                json::array({{{"role", "assistant"}, {"reasoning_content", IMAGE_PLACEHOLDER}, {"content", "hi"}}}),
-                json::array({{{"type", "function_call_output"}, {"output", IMAGE_PLACEHOLDER}}}),
-                json::array({{{"type", "function_call"}, {"arguments", IMAGE_PLACEHOLDER}}}),
-                json::array({{{"role", "assistant"}, {"tool_calls", json::array({{{"function", {{"arguments", IMAGE_PLACEHOLDER}}}}})}}}),
                 json::array({{{"role", "assistant"}, {"content", json::array({image_part(png)})}}}),
                 json::array({{{"role", "user"}, {"content", json::array({{{"type", "image_url"}, {"image_url", 42}}})}}}),
                 json::array({{{"role", "user"}, {"content", json::array({{{"type", "image_url"}, {"image_url", {{"url", 42}}}}})}}}),
@@ -144,7 +167,7 @@ int main() {
         redact_image_urls(status);
         check(status.dump().find("base64") == std::string::npos, "status leaks image data URL");
         check(status["messages"][0]["content"][0]["text"] == "before", "redaction alters ordinary text");
-        std::cout << "PASS: strict bounded data URLs, ordered content, placeholder rejection, transactional failures, redaction\n";
+        std::cout << "PASS: strict bounded data URLs, ordered content, placeholder neutralization, transactional failures, redaction\n";
     } catch (const std::exception & e) {
         std::cerr << "FAIL: " << e.what() << '\n';
         return 1;

@@ -9,6 +9,7 @@ namespace luce::common {
 bool resolve_chat_markers(const Tokenizer & tok, ChatMarkers & out) {
     out.role_starts_delimit = false;
     out.cut_before_end = false;
+    out.cut_after_end = false;
     // DeepSeek V4 uses full-width punctuation in its control tokens. Require
     // each marker to encode as its exact vocabulary token so an unrelated BPE
     // tokenizer cannot be misclassified merely because it can spell the text.
@@ -69,6 +70,27 @@ bool resolve_chat_markers(const Tokenizer & tok, ChatMarkers & out) {
         out.end_msg_seqs = {{ink_end}};
         out.next_role_starts = {{ink_usr}, {ink_mdl}, {ink_sys}, {ink_tool}};
         out.cut_before_end = true;
+        return true;
+    }
+
+    // Try Mistral 5 / NemoChonk family: control tokens delimit system,
+    // user, assistant and tool turns. Cut after each closing marker so the
+    // next turn can reuse the full preceding conversation.
+    const int32_t mis_sys = exact_control_token("[SYSTEM_PROMPT]");
+    const int32_t mis_end_sys = exact_control_token("[/SYSTEM_PROMPT]");
+    const int32_t mis_inst = exact_control_token("[INST]");
+    const int32_t mis_end_inst = exact_control_token("[/INST]");
+    const int32_t mis_eos = exact_control_token("</s>");
+    const int32_t mis_tool = exact_control_token("[TOOL_RESULTS]");
+    const int32_t mis_end_tool = exact_control_token("[/TOOL_RESULTS]");
+    if (mis_sys >= 0 && mis_end_sys >= 0 && mis_inst >= 0 &&
+        mis_end_inst >= 0 && mis_eos >= 0 && mis_tool >= 0 &&
+        mis_end_tool >= 0) {
+        out.family = "mistral";
+        out.sys_role_prefix = {mis_sys};
+        out.end_msg_seqs = {{mis_end_sys}, {mis_end_inst}, {mis_eos}, {mis_end_tool}};
+        out.next_role_starts = {{mis_sys}, {mis_inst}, {mis_tool}};
+        out.cut_after_end = true;
         return true;
     }
 
@@ -145,6 +167,16 @@ std::vector<int> find_all_boundaries(const std::vector<int32_t> & ids,
     if (start_idx < 0 || start_len <= 0) return out;
 
     int cursor = start_idx + start_len;
+    if (markers.cut_after_end) {
+        while (true) {
+            const auto [end_idx, end_len] =
+                find_first_seq_any(ids, markers.end_msg_seqs, cursor);
+            if (end_idx < 0) break;
+            cursor = end_idx + end_len;
+            out.push_back(cursor);
+        }
+        return out;
+    }
     if (markers.role_starts_delimit) {
         // Each role marker opens a message and closes the previous one, so
         // the cut after every marker is a reusable prefix: the system text
