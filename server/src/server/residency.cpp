@@ -318,17 +318,22 @@ void HttpServer::attach_swap_group(std::unique_ptr<luce::server::SwapGroup> grou
         if (!r.supported) {
             std::fprintf(stderr, "[swap] --swap-start released ignored: %s\n", r.reason.c_str());
         } else {
-            startup_release_ = std::make_unique<ResidencyOp>();
-            startup_release_->release = true;
+            auto release = std::make_unique<ResidencyOp>();
+            release->release = true;
             for (int g : r.gpus) {
                 if (std::find(r.keepable.begin(), r.keepable.end(), g) == r.keepable.end()) {
-                    startup_release_->gpus.push_back(g);
+                    release->gpus.push_back(g);
                 }
             }
-            std::lock_guard<std::mutex> lk(queue_mu_);
-            startup_release_->next = residency_head_;
-            residency_head_ = startup_release_.get();
-            if (!residency_tail_) residency_tail_ = residency_head_;
+            // An empty gpu list on a release op means "release every GPU". Do
+            // not queue one when every GPU is keepable or already released.
+            if (!release->gpus.empty()) {
+                startup_release_ = std::move(release);
+                std::lock_guard<std::mutex> lk(queue_mu_);
+                startup_release_->next = residency_head_;
+                residency_head_ = startup_release_.get();
+                if (!residency_tail_) residency_tail_ = residency_head_;
+            }
         }
     }
     refresh_residency();

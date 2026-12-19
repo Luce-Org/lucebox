@@ -10509,7 +10509,52 @@ TEST_CASE(ServerUnitFixture, test_residency_release_then_request_reinstates) {
     TEST_ASSERT(info["counts"]["reinstate"] == 1);
 }
 
-#if !defined(_WIN32)  // socketpair()
+#if !defined(_WIN32)
+// --swap-start released must not turn an all-keepable backend into a
+// release-all operation: an empty gpu list means every GPU to the backends.
+TEST_CASE(ServerUnitFixture, test_residency_start_released_skips_all_keepable_gpus) {
+    struct KeepAllBackend : MockBackend {
+        int releases = 0;
+        std::vector<int> released_gpus;
+        Residency residency() const override {
+            Residency r;
+            r.supported = true;
+            r.gpus = {0, 1};
+            r.keepable = {0, 1};
+            r.bytes = {1024u, 1024u};
+            return r;
+        }
+        bool release_gpus(const std::vector<int> & gpus, std::string &) override {
+            ++releases;
+            released_gpus = gpus;
+            return true;
+        }
+        bool reinstate(std::string &) override { return true; }
+    };
+    const std::string path = write_deepseek_marker_tokenizer_fixture();
+    Tokenizer tokenizer;
+    TEST_ASSERT(tokenizer.load_from_gguf(path.c_str()));
+    unlink(path.c_str());
+
+    auto backend_owner = std::make_unique<KeepAllBackend>();
+    KeepAllBackend & backend = *backend_owner;
+    LuceEngine engine(std::move(backend_owner));
+    ServerConfig config;
+    config.swap_start_released = true;
+    HttpServer server(engine, tokenizer, config);
+    const std::string group_dir = test_tmp_path("luce_test_swap_start_group").string();
+    std::error_code ec;
+    std::filesystem::create_directories(group_dir, ec);
+    std::string error;
+    auto group = luce::server::SwapGroup::open(group_dir, 9011, error);
+    TEST_ASSERT(group != nullptr);
+    server.attach_swap_group(std::move(group));
+    TEST_ASSERT_MSG(!SchedulerTestHarness::residency_pending(server),
+                    "queued an empty release-all operation");
+    TEST_ASSERT(backend.releases == 0);
+    std::filesystem::remove_all(group_dir, ec);
+}
+
 // A model that cannot come back answers the waiting request instead of
 // running it on released GPUs.
 TEST_CASE(ServerUnitFixture, test_residency_failed_reinstate_answers_the_request) {
