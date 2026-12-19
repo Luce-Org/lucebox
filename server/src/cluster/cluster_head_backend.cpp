@@ -94,7 +94,7 @@ RequestMsg ClusterHeadBackend::build_request_msg(uint64_t request_id, const Gene
     m.temperature = req.sampler.temp;
     m.top_p = req.sampler.top_p;
     m.top_k = req.sampler.top_k;
-    m.min_p = 0.0f;  // SamplerCfg has no min_p
+    m.min_p = req.sampler.min_p;
     m.repeat_penalty = req.sampler.rep_pen;
     m.seed = req.sampler.seed;
     const bool budget_requires_ar = !req.budget_hook.close_token_ids.empty();

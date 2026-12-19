@@ -28,9 +28,13 @@ struct ChatMarkers {
     // distinct token and the generation prompt adds none, so the token before
     // <|end_message|> is a strict prefix of both continuations and retries).
     bool cut_before_end = false;
+    // Place the cut right after every end marker (Mistral: [SYSTEM_PROMPT],
+    // [/INST], </s> and [/TOOL_RESULTS] close turns, and the next turn's
+    // opening marker is not adjacent to all of them).
+    bool cut_after_end = false;
 };
 
-// Resolve chat markers from the tokenizer (detects DeepSeek, Qwen, Gemma, Inkling 2, or Laguna family).
+// Resolve chat markers from the tokenizer (detects DeepSeek, Qwen, Gemma, Inkling 2, Mistral or Laguna family).
 bool resolve_chat_markers(const Tokenizer & tok, ChatMarkers & out);
 
 // Find all turn-boundary cut points in a token stream.

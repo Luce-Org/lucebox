@@ -5949,7 +5949,7 @@ TEST_CASE(ServerUnitFixture, test_parse_dsml_v41_tool_calls) {
 }
 
 TEST_CASE(ServerUnitFixture, test_codec_only_archs_have_no_builtin_renderer) {
-    for (const char * arch : {"deepseek41", "deepseek4", "qwen4exp", "qwen35", "qwen35moe", "qwen3"}) {
+    for (const char * arch : {"deepseek41", "deepseek4", "qwen4exp", "qwen35", "qwen35moe", "qwen3", "nemochonk"}) {
         TEST_ASSERT_MSG(!chat_format_for_arch(arch).has_value(), arch);
     }
     TEST_ASSERT(chat_format_for_arch("gemma4") == ChatFormat::GEMMA4);
@@ -5960,7 +5960,100 @@ TEST_CASE(ServerUnitFixture, test_codec_only_archs_have_no_builtin_renderer) {
     TEST_ASSERT(default_chat_codec_for_arch("qwen35moe") == "qwen3.5");
     TEST_ASSERT(default_chat_codec_for_arch("inkling2_loop") == "inkling2");
     TEST_ASSERT(default_chat_codec_for_arch("inkling2") == "inkling2");
+    TEST_ASSERT(default_chat_codec_for_arch("nemochonk") == "nemochonk");
     TEST_ASSERT(default_chat_codec_for_arch("gemma4").empty());
+}
+
+TEST_CASE(ServerUnitFixture, test_nemochonk_codec_renders_mistral_template) {
+    auto codec = make_chat_codec("nemochonk");
+    TEST_ASSERT(codec != nullptr);
+    TEST_ASSERT(codec->id() == "nemochonk/1");
+    TEST_ASSERT(codec->default_effort() == "high");
+    TEST_ASSERT(codec->template_effort("") == "high");
+    TEST_ASSERT(codec->template_effort("low") == "low");
+    TEST_ASSERT(codec->template_effort("x-high") == "max");
+    const auto openers = codec->tool_call_openers();
+    TEST_ASSERT(std::find(openers.begin(), openers.end(), "[TOOL_CALLS]") != openers.end());
+
+    nlohmann::ordered_json tools = nlohmann::ordered_json::array({
+        {{"type", "function"},
+         {"function", {
+             {"name", "bash"},
+             {"description", "Run commands"},
+             {"parameters", {{{"type", "object"}, {"properties", {{"command", {{"type", "string"}}}}},
+                             {"required", {"command"}}}}},
+         }}},
+    });
+    std::vector<ChatMessage> msgs = {
+        {"system", "Rules", ""},
+        {"user", "Hi", ""},
+        {"assistant", "", ""},
+        {"tool", "tool output", "call_1"},
+        {"user", "Next", ""},
+    };
+    msgs[2].reasoning_content = "Think.";
+    msgs[2].content = "Calling.";
+    msgs[2].tool_calls = {{"call_1", "bash", nlohmann::ordered_json({{"command", "ls -la"}})}};
+
+    ChatCodecInput input;
+    input.messages = &msgs;
+    input.tools = &tools;
+    input.add_generation_prompt = true;
+    RenderedPrompt out;
+    std::string error;
+    TEST_ASSERT_MSG(codec->render(input, out, error), error);
+    const std::string expected =
+        "<s>[SYSTEM_PROMPT]Rules[/SYSTEM_PROMPT]"
+        "[AVAILABLE_TOOLS]" + python_json_dumps(openai_tool_definitions(tools)) + "[/AVAILABLE_TOOLS]"
+        "[MODEL_SETTINGS]{\"reasoning_effort\": \"high\"}[/MODEL_SETTINGS]"
+        "[INST]Hi[/INST]"
+        "[THINK]Think.[/THINK]Calling.[TOOL_CALLS]bash[ARGS]{\"command\": \"ls -la\"}</s>"
+        "[TOOL_RESULTS]tool output[/TOOL_RESULTS]"
+        "[INST]Next[/INST]";
+    TEST_ASSERT_MSG(out.text() == expected, out.text());
+    TEST_ASSERT(out.tools.valid());
+    TEST_ASSERT(out.messages[1].content.valid());
+
+    input.reasoning_effort = "low";
+    TEST_ASSERT_MSG(codec->render(input, out, error), error);
+    TEST_ASSERT(out.text().find("[MODEL_SETTINGS]{\"reasoning_effort\": \"low\"}[/MODEL_SETTINGS]") !=
+                std::string::npos);
+}
+
+TEST_CASE(ServerUnitFixture, test_nemochonk_codec_parses_mistral_tool_calls) {
+    auto codec = make_chat_codec("nemochonk");
+    TEST_ASSERT(codec != nullptr);
+    nlohmann::ordered_json tools = nlohmann::ordered_json::array({
+        {{"type", "function"}, {"function", {{"name", "bash"}}}},
+        {{"type", "function"}, {"function", {{"name", "read"}}}},
+    });
+    ToolParseResult result;
+    const std::string block =
+        "[TOOL_CALLS]bash[ARGS]{\"command\": \"ls -la\"}"
+        "[TOOL_CALLS]read[CALL_ID]call_9[ARGS]{\"path\": \"/a b\"}";
+    TEST_ASSERT_MSG(codec->parse_tool_calls(block, tools, result), block);
+    TEST_ASSERT(result.tool_calls.size() == 2);
+    if (result.tool_calls.size() == 2) {
+        TEST_ASSERT(result.tool_calls[0].name == "bash");
+        TEST_ASSERT(nlohmann::json::parse(result.tool_calls[0].arguments)["command"] == "ls -la");
+        TEST_ASSERT(result.tool_calls[1].name == "read");
+        TEST_ASSERT(result.tool_calls[1].id == "call_9");
+        TEST_ASSERT(nlohmann::json::parse(result.tool_calls[1].arguments)["path"] == "/a b");
+    }
+    ChatMessage turn;
+    TEST_ASSERT(codec->parse_turn("[THINK]plan[/THINK]Do it.[TOOL_CALLS]bash[ARGS]{\"command\": \"pwd\"}",
+                                  tools, turn));
+    TEST_ASSERT(turn.reasoning_content == "plan");
+    TEST_ASSERT(turn.content == "Do it.");
+    TEST_ASSERT(turn.tool_calls.size() == 1 && turn.tool_calls[0].name == "bash");
+    TEST_ASSERT(!codec->parse_turn("[THINK]unclosed", tools, turn));
+    TEST_ASSERT(!codec->parse_tool_calls("[TOOL_CALLS]bash[ARGS]{bad json}", tools, result));
+    TEST_ASSERT_MSG(codec->parse_tool_calls("[TOOL_CALLS]nope[ARGS]{}", tools, result), "undeclared");
+    TEST_ASSERT(result.tool_calls.empty() && result.undeclared_tools.size() == 1 &&
+                result.undeclared_tools[0] == "nope");
+    size_t pos = std::string::npos;
+    TEST_ASSERT(find_tool_syntax_start("prefix [TOOL_CALLS]bash[ARGS]{}", tools, pos));
+    TEST_ASSERT(pos == 7);
 }
 
 TEST_CASE(ServerUnitFixture, test_inkling2_codec_and_sse_protocol) {

@@ -153,8 +153,8 @@ static void print_usage(const char * prog) {
         "  --lora-scale <float> LoRA adapter scale multiplier (default: 1.0; applies to\n"
         "                       the preceding --lora, or as default when given before --lora)\n"
         "  --ple <path>         Standalone per-layer n-gram (engram) table GGUF (qwen4exp)\n"
-        "  --mmproj <path>      Vision projector GGUF: enables image input (Qwen3.5/3.8/4, DS4V)\n"
-        "  --mmproj-device hip:N  Run the DS4V image encoder on another GPU (one-GPU layout)\n"
+        "  --mmproj <path>      Vision projector GGUF: enables image input (Qwen3.5/3.8/4, DS4V, NemoChonk)\n"
+        "  --mmproj-device hip:N  Run the image encoder on another GPU (DS4V, NemoChonk)\n"
         "  --max-request-images <N> Max images per request (default: 16; 0 = unlimited;\n"
         "                       larger image-heavy requests use more encoder scratch, image\n"
         "                       tokens, and prefill time for concurrent text streams)\n"
@@ -276,6 +276,11 @@ static void print_usage(const char * prog) {
         "  --thinking-loop-repeats <N>  Continuous batching: close thinking once one\n"
         "                               64-token span of it has appeared N >= 2 times\n"
         "                               (default: 0, off; 6 closes greedy spirals)\n"
+        "  --thermal-hint-file <path>  Write the engine's thermal hint (seconds of\n"
+        "                       full-power work ahead, phase, queue) to <path> every\n"
+        "                       --thermal-hint-interval-ms for the box fan controller.\n"
+        "                       The same hint is always served at GET /v1/lucebox/thermal.\n"
+        "  --thermal-hint-interval-ms <N>  Hint write period (default: 1000; 100-10000)\n"
         "  --kv-pool-tokens <N> Total paged K/V pool shared by all\n"
         "                       --max-concurrency slots, in tokens\n"
         "                       By default, Qwen sizes the pool from available device\n"
@@ -1006,6 +1011,29 @@ static int parse_model_options(int argc, char ** argv, ModelOptions & model,
                 std::fprintf(stderr,
                     "[server] --thinking-loop-repeats must be 0 or at "
                     "least 2\n");
+                return 2;
+            }
+        } else if (std::strcmp(argv[i], "--thermal-hint-file") == 0 && i + 1 < argc) {
+            sconfig.thermal_hint_file = argv[++i];
+            if (sconfig.thermal_hint_file.empty()) {
+                std::fprintf(stderr, "[server] --thermal-hint-file needs a path\n");
+                return 2;
+            }
+        } else if (std::strcmp(argv[i], "--thermal-hint-interval-ms") == 0 &&
+                   i + 1 < argc) {
+            const char * value = argv[++i];
+            const char * end = value + std::strlen(value);
+            const auto parsed = std::from_chars(
+                value, end, sconfig.thermal_hint_interval_ms);
+            if (parsed.ec != std::errc{} || parsed.ptr != end) {
+                std::fprintf(stderr,
+                    "[server] --thermal-hint-interval-ms must be an integer\n");
+                return 2;
+            }
+            if (sconfig.thermal_hint_interval_ms < 100 ||
+                sconfig.thermal_hint_interval_ms > 10000) {
+                std::fprintf(stderr,
+                    "[server] --thermal-hint-interval-ms must be in [100,10000]\n");
                 return 2;
             }
         } else if (std::strcmp(argv[i], "--kv-pool-tokens") == 0 && i + 1 < argc) {
@@ -1808,9 +1836,10 @@ static bool apply_expert_device(const DevicePlacement & expert,
     const DevicePlacement & target = plan.placement().target;
     const bool qwen4exp = plan.arch() == "qwen4exp";
     const bool inkling2 = luce::common::arch_is_inkling2_family(plan.arch());
+    const bool nemochonk = plan.arch() == "nemochonk";
     if (!luce::common::arch_supports_expert_parallel(plan.arch())) {
         std::fprintf(stderr,
-            "[server] --expert-device is only valid for DeepSeek V4 / V4.1, Qwen3.8-Flash-Next, and Inkling 2 models "
+            "[server] --expert-device is only valid for DeepSeek V4 / V4.1, Qwen3.8-Flash-Next, Inkling 2, and NemoChonk models "
             "(detected '%s')\n",
             plan.arch().c_str());
         return false;
@@ -1828,7 +1857,7 @@ static bool apply_expert_device(const DevicePlacement & expert,
         std::fprintf(stderr, "[server] --expert-device must differ from the target device\n");
         return false;
     }
-    if (qwen4exp || inkling2) return true;
+    if (qwen4exp || inkling2 || nemochonk) return true;
     const std::string gpu = std::to_string(expert.gpu);
     set_environment_variable("LUCE_DS4_MOE_TP", "1", true);
     set_environment_variable("LUCE_DS4_MOE_TP_INPROC", "1", true);
@@ -2602,6 +2631,16 @@ static int load_model(ModelOptions & model, LoadedModel & loaded, bool multi_mod
                              "pass one\n");
         return 1;
     }
+    // NemoChonk ships its chat template inside the GGUF metadata; use it when
+    // no codec or explicit template was chosen.
+    if (!chat_codec_set && sconfig.chat_codec.empty() && sconfig.chat_template_src.empty() &&
+        general_arch == "nemochonk" && !tokenizer.chat_template().empty()) {
+        sconfig.chat_template_src = tokenizer.chat_template();
+        sconfig.chat_template_path = backend_model.path + " (tokenizer.chat_template)";
+        std::fprintf(stderr,
+            "[server] loaded chat template from GGUF tokenizer.chat_template (%zu bytes)\n",
+            sconfig.chat_template_src.size());
+    }
     if (!sconfig.chat_codec.empty()) {
         std::fprintf(stderr, "[server] chat codec %s renders the prompt\n",
                      make_chat_codec(sconfig.chat_codec)->id().c_str());
@@ -3027,6 +3066,7 @@ static int load_model(ModelOptions & model, LoadedModel & loaded, bool multi_mod
         if (marker.empty()) {
             marker = (arch == "gemma4") ? "<channel|>"
                    : luce::common::arch_is_inkling2_family(arch) ? "<|end_message|>"
+                   : arch == "nemochonk" ? "[/THINK]"
                    : "</think>";
         }
         const std::string close_text = card.thinking_terminator_hint.empty()

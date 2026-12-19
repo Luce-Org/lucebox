@@ -15,6 +15,7 @@
 #include <functional>
 #include <optional>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace luce::common {
@@ -119,6 +120,17 @@ public:
     // ordinary pieces stay text, as the codec shows them in a message
     // (RenderedPrompt::markup). A buffered tool call still splits on the text.
     void set_think_tags_are_tokens(bool on) { think_tags_are_tokens_ = on; }
+
+    // The architecture's raw thinking-boundary tokens (NemoChonk's
+    // "[THINK]" / "[/THINK]" control tokens). classify_generated_token maps
+    // them to the canonical <think> / </think> form; the raw strings also let
+    // a marker split across text pieces still switch modes.
+    void set_think_token_markers(std::string open, std::string close) {
+        think_open_marker_ = std::move(open);
+        think_close_marker_ = std::move(close);
+    }
+    const std::string & think_open_marker() const { return think_open_marker_; }
+    const std::string & think_close_marker() const { return think_close_marker_; }
 
     // Flush remaining buffered content and emit final events.
     // `completion_tokens` is the total token count. `timings`, when
@@ -285,8 +297,15 @@ private:
 
     // Run the state machine over window_.
     void run_window(std::vector<std::string> & out);
-    // Where `tag` is spelled in window_, when the text form switches modes.
-    size_t find_text_tag(const char * tag) const;
+    // Position and byte length of the first text thinking marker in window_
+    // (canonical form when text tags switch modes, plus the architecture's
+    // configured raw marker strings). npos, 0 when none.
+    std::pair<size_t, size_t> find_text_think_tag(const char * canonical,
+                                                  size_t canonical_len,
+                                                  const std::string & raw_marker) const;
+    std::pair<size_t, size_t> find_text_think_open() const;
+    std::pair<size_t, size_t> find_text_think_close() const;
+    size_t think_marker_holdback() const;
     // A thinking-boundary token (`tag`), after the held-back text `before`.
     void take_think_tag(std::vector<std::string> & out, const std::string & before, const std::string & tag);
 
@@ -308,6 +327,8 @@ private:
 
     StreamMode   mode_;
     bool         think_tags_are_tokens_ = false;
+    std::string  think_open_marker_;
+    std::string  think_close_marker_;
     bool         tool_from_reasoning_ = false;
     bool         tool_buffer_in_reasoning_ = false;
     size_t       reasoning_think_close_pos_ = std::string::npos;

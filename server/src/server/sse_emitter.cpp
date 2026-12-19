@@ -459,11 +459,19 @@ std::vector<std::string> SseEmitter::emit_token(const std::string & raw_piece, b
     // CONTENT-mode token after the natural </think> close.
     const bool inc_pending_exit_to_content =
         mode_ == StreamMode::TOOL_BUFFER && inc_.can_exit_on_think_tag();
+    const bool piece_is_open =
+        raw_piece.rfind(THINK_OPEN, 0) == 0 ||
+        (!think_open_marker_.empty() && raw_piece.rfind(think_open_marker_, 0) == 0);
+    const bool piece_has_raw_open =
+        !think_open_marker_.empty() &&
+        raw_piece.find(think_open_marker_) != std::string::npos;
+    const bool piece_has_open_text =
+        raw_piece.find(THINK_OPEN) != std::string::npos || piece_has_raw_open;
     const bool entry_is_think_opener =
         (mode_ == StreamMode::CONTENT &&
-         (think_tags_are_tokens_ ? boundary && raw_piece.rfind(THINK_OPEN, 0) == 0
-                                 : raw_piece.find(THINK_OPEN) != std::string::npos)) ||
-        (inc_pending_exit_to_content && boundary && raw_piece.rfind(THINK_OPEN, 0) == 0);
+         (think_tags_are_tokens_ ? (boundary && piece_is_open) || piece_has_raw_open
+                                 : piece_has_open_text)) ||
+        (inc_pending_exit_to_content && boundary && piece_is_open);
     const bool in_reasoning_phase =
         mode_ == StreamMode::REASONING || entry_is_think_opener ||
         (mode_ == StreamMode::TOOL_BUFFER && tool_buffer_in_reasoning_);
@@ -611,8 +619,43 @@ void SseEmitter::take_think_tag(std::vector<std::string> & out, const std::strin
     run_window(out);
 }
 
-size_t SseEmitter::find_text_tag(const char * tag) const {
-    return think_tags_are_tokens_ ? std::string::npos : window_.find(tag);
+std::pair<size_t, size_t> SseEmitter::find_text_think_tag(
+        const char * canonical, size_t canonical_len,
+        const std::string & raw_marker) const {
+    std::pair<size_t, size_t> best{std::string::npos, 0};
+    if (!think_tags_are_tokens_) {
+        const size_t at = window_.find(canonical);
+        if (at != std::string::npos) best = {at, canonical_len};
+    }
+    // Raw architecture markers are also matched as text so a marker split
+    // across pieces (e.g. an untokenized "[THINK]") still switches modes.
+    if (!raw_marker.empty()) {
+        const size_t at = window_.find(raw_marker);
+        if (at != std::string::npos &&
+            (best.first == std::string::npos || at < best.first ||
+             (at == best.first && raw_marker.size() > best.second))) {
+            best = {at, raw_marker.size()};
+        }
+    }
+    return best;
+}
+
+std::pair<size_t, size_t> SseEmitter::find_text_think_open() const {
+    return find_text_think_tag(THINK_OPEN, THINK_OPEN_LEN, think_open_marker_);
+}
+
+std::pair<size_t, size_t> SseEmitter::find_text_think_close() const {
+    return find_text_think_tag(THINK_CLOSE, THINK_CLOSE_LEN, think_close_marker_);
+}
+
+size_t SseEmitter::think_marker_holdback() const {
+    size_t n = THINK_CLOSE_LEN;
+    if (think_tags_are_tokens_) n = 0;
+    n = std::max(n, think_open_marker_.size());
+    n = std::max(n, think_close_marker_.size());
+    // Keep at least the longest marker minus one byte buffered so a marker
+    // beginning before the emit cut cannot straddle it.
+    return n > 0 ? n - 1 : 0;
 }
 
 void SseEmitter::run_window(std::vector<std::string> & out) {
@@ -672,7 +715,8 @@ void SseEmitter::run_window(std::vector<std::string> & out) {
                 checked_think_prefix_ = true;
             }
 
-            size_t idx = find_text_tag(THINK_CLOSE);
+            const auto close_tag = find_text_think_close();
+            const size_t idx = close_tag.first;
             size_t tool_idx = std::string::npos;
             bool tool_hit = has_request_tools(tools_) &&
                             find_tool_syntax_start(window_, tools_, tool_idx);
@@ -683,7 +727,7 @@ void SseEmitter::run_window(std::vector<std::string> & out) {
                     reasoning_text_ += pre;
                     emit_reasoning_delta(out, pre);
                 }
-                window_ = window_.substr(idx + THINK_CLOSE_LEN);
+                window_ = window_.substr(idx + close_tag.second);
                 mode_ = StreamMode::CONTENT;
                 continue;
             }
@@ -702,7 +746,8 @@ void SseEmitter::run_window(std::vector<std::string> & out) {
                 continue;
             }
             // No close tag yet — emit safe prefix if window is large enough
-            const size_t holdback = std::max(tool_syntax_holdback(tools_), stop_holdback_);
+            const size_t holdback = std::max({tool_syntax_holdback(tools_), stop_holdback_,
+                                              think_marker_holdback()});
             if (window_.size() > holdback) {
                 size_t cut = utf8_safe_len(window_, window_.size() - holdback);
                 if (cut == 0) break;  // not enough complete chars yet
@@ -727,17 +772,19 @@ void SseEmitter::run_window(std::vector<std::string> & out) {
             window_.erase(0, first);
         }
         // Look for <think>, </think>, or supported tool-call starts.
-        size_t think_idx = find_text_tag(THINK_OPEN);
-        size_t think_close_idx = find_text_tag(THINK_CLOSE);
+        const auto open_tag = find_text_think_open();
+        const auto close_tag = find_text_think_close();
+        const size_t think_idx = open_tag.first;
+        const size_t think_close_idx = close_tag.first;
         size_t tool_idx = std::string::npos;
         bool tool_hit = has_request_tools(tools_) &&
                         find_tool_syntax_start(window_, tools_, tool_idx);
 
-        struct Hit { size_t pos; int type; };  // type: 0=think, 1=think_close, 2=tool-ish
+        struct Hit { size_t pos; size_t len; int type; };  // type: 0=think, 1=think_close, 2=tool-ish
         std::vector<Hit> hits;
-        if (think_idx != std::string::npos)       hits.push_back({think_idx, 0});
-        if (think_close_idx != std::string::npos) hits.push_back({think_close_idx, 1});
-        if (tool_hit)                             hits.push_back({tool_idx, 2});
+        if (think_idx != std::string::npos)       hits.push_back({think_idx, open_tag.second, 0});
+        if (think_close_idx != std::string::npos) hits.push_back({think_close_idx, close_tag.second, 1});
+        if (tool_hit)                             hits.push_back({tool_idx, 0, 2});
 
         if (!hits.empty()) {
             std::sort(hits.begin(), hits.end(),
@@ -751,11 +798,11 @@ void SseEmitter::run_window(std::vector<std::string> & out) {
 
             if (h.type == 0) {
                 // <think>
-                window_ = window_.substr(h.pos + THINK_OPEN_LEN);
+                window_ = window_.substr(h.pos + h.len);
                 mode_ = StreamMode::REASONING;
             } else if (h.type == 1) {
                 // </think> in content — just skip it
-                window_ = window_.substr(h.pos + THINK_CLOSE_LEN);
+                window_ = window_.substr(h.pos + h.len);
             } else {
                 std::string slice = window_.substr(h.pos);
                 window_.clear();
@@ -783,8 +830,8 @@ void SseEmitter::run_window(std::vector<std::string> & out) {
         }
 
         // No tags found — emit safe prefix
-        const size_t holdback = std::max(tool_syntax_holdback(tools_),
-                                         stop_holdback_);
+        const size_t holdback = std::max({tool_syntax_holdback(tools_), stop_holdback_,
+                                          think_marker_holdback()});
         if (window_.size() > holdback) {
             size_t cut = utf8_safe_len(window_, window_.size() - holdback);
             // When tools are declared, a trailing identifier run may be a

@@ -330,6 +330,8 @@ See the [current six-expert Strix Halo profile](https://www.lucebox.com/blog/dee
 | `--paged-attention` | off | Enable paged KV for supported Qwen targets (16-token blocks) or DeepSeek4 on Strix Halo and R9700 plus Strix Halo (128-token pages). DeepSeek4 paged serving is AR-only. |
 | `--max-concurrency <N>` | `1` | Maximum concurrent decode sequences (`1..10`; streamed DeepSeek4 placements such as `ds41-halo` support up to `8`). Values above 1 enable paged attention. |
 | `--admission-coalesce-ms <N>` | `20` | Idle-to-busy batching window from 0 through 1000 ms. |
+| `--thermal-hint-file <path>` | off | Write the engine's thermal hint (seconds of full-power work ahead, phase, queue, rates) to `<path>` for the box fan controller. Also served at `GET /v1/lucebox/thermal`. |
+| `--thermal-hint-interval-ms <N>` | `1000` | Thermal hint write period, 100 through 10000 ms. |
 | `--kv-pool-tokens <N>` | auto | Shared physical K/V capacity for concurrent serving, rounded to the backend page size. |
 | `--decode-kv-offload-mb <auto\|N>` | `auto` | Automatically size the RAM budget for active KV suspension; `N` sets a per-model cap in MiB, `0` disables. Applies to concurrent serving. |
 | `--kv-cache-dir <path>\|off` | `~/.cache/lucebox/kv-cache` | Disk session cache directory (`$XDG_CACHE_HOME/lucebox/kv-cache` when set); `off` or `--no-kv-cache` disables it. Snapshots are written when they leave RAM and at graceful shutdown; a crash loses what was only in RAM. See [docs/PREFIX_CACHE.md](docs/PREFIX_CACHE.md#disk-session-cache). |

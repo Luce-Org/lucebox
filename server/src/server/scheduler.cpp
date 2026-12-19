@@ -255,6 +255,7 @@ private:
     BatchEngine & engine_;
     EngineCheckpoints & engine_checkpoints_;
     int n_slots_ = 0;
+    uint64_t thermal_progress_iter_ = 0;
     std::vector<SchedSlot> slots_;
     uint64_t next_request_id_ = 1;
     uint64_t next_admission_order_ = 0;
@@ -820,8 +821,14 @@ private:
                 ? (double)s.completion_tokens / decode_s : 0.0;
             perf.spec_decode = s.acceptance.offered() > 0;
             perf.accept_rate = s.acceptance.rate();
+            perf.thinking_enabled = req.thinking_enabled;
+            perf.max_output = req.max_output;
+            perf.has_tools = req.tools.is_array() && !req.tools.empty();
             server_.status_.record_perf(perf);
         }
+        server_.status_.note_request_end(req.tools.is_array() && !req.tools.empty(),
+                                 s.emitter && !s.emitter->tool_calls().empty(),
+                                 s.client_disconnected);
 
         if (s.error) {
             if (!s.client_disconnected) {
@@ -2205,6 +2212,30 @@ private:
             if (slots_[(size_t)i].job && slots_[(size_t)i].finished) {
                 retire_slot(i);
             }
+        }
+        // Thermal hint: exact remaining work over the live slots, every few
+        // iterations (cheap: n_slots reads, one status write).
+        if (++thermal_progress_iter_ % 10 == 0 && live_slots_ > 0) {
+            double remaining_decode = 0.0;
+            int remaining_prefill = 0;
+            for (int i = 0; i < n_slots_; i++) {
+                const SchedSlot & s = slots_[(size_t)i];
+                if (!s.job || s.finished) continue;
+                const ParsedRequest & req = s.job->req;
+                if (s.prefilling) {
+                    remaining_prefill += (std::max)(0,
+                        (int)req.prompt_tokens.size() - s.cached_prefix_tokens);
+                }
+                const double expected = server_.status_.expected_completion_len(
+                    req.thinking_enabled, req.max_output);
+                double left = expected - s.completion_tokens;
+                if (left < ServerStatus::kMinRemainingTokens) left = ServerStatus::kMinRemainingTokens;
+                if (s.n_gen_cap > 0 && (double)(s.n_gen_cap - s.completion_tokens) < left) {
+                    left = (double)(s.n_gen_cap - s.completion_tokens);
+                }
+                if (left > 0.0) remaining_decode += left;
+            }
+            server_.status_.set_concurrent_progress(remaining_decode, remaining_prefill);
         }
     }
 
