@@ -23,6 +23,7 @@
 #include "server/utf8_utils.h"
 #include "server/api_types.h"
 #include "server/http_server.h"
+#include "server/swap_group.h"
 #include "server/launch_profiles.h"
 #include "server/api_adapters.h"
 #include "server/image_input.h"
@@ -95,6 +96,8 @@
 #include <sys/wait.h>
 #include <unistd.h>
 #include <sys/socket.h>
+#include <arpa/inet.h>
+#include <netinet/in.h>
 #else
 #include <io.h>
 #include <process.h>
@@ -18478,6 +18481,43 @@ TEST_CASE(ServerUnitFixture, test_backend_ipc_rejects_file_work_dir) {
 }
 
 #if !defined(_WIN32)
+TEST_CASE(ServerUnitFixture, test_swap_local_http_post_caps_response_size) {
+    const int listener = ::socket(AF_INET, SOCK_STREAM, 0);
+    TEST_ASSERT(listener >= 0);
+    sockaddr_in addr{};
+    addr.sin_family = AF_INET;
+    addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    addr.sin_port = 0;
+    TEST_ASSERT(::bind(listener, reinterpret_cast<sockaddr *>(&addr), sizeof(addr)) == 0);
+    TEST_ASSERT(::listen(listener, 1) == 0);
+    socklen_t len = sizeof(addr);
+    TEST_ASSERT(::getsockname(listener, reinterpret_cast<sockaddr *>(&addr), &len) == 0);
+    const int port = ntohs(addr.sin_port);
+    std::atomic<bool> finished{false};
+    std::thread server([&] {
+        const int fd = ::accept(listener, nullptr, nullptr);
+        if (fd < 0) return;
+        char request[1024];
+        (void)::recv(fd, request, sizeof(request), 0);
+        const std::string chunk(64 * 1024, 'x');
+        while (!finished.load()) {
+            if (::send(fd, chunk.data(), chunk.size(), MSG_NOSIGNAL) <= 0) break;
+        }
+        ::close(fd);
+    });
+    std::string response;
+    const auto started = std::chrono::steady_clock::now();
+    const int status = luce::server::local_http_post(port, "/v1/residency", "{}", response, 5);
+    const double elapsed = std::chrono::duration<double>(
+        std::chrono::steady_clock::now() - started).count();
+    finished.store(true);
+    server.join();
+    ::close(listener);
+    TEST_ASSERT(status == 0);
+    TEST_ASSERT(response.empty());
+    TEST_ASSERT_MSG(elapsed < 3.0, "oversized response kept reading: " + std::to_string(elapsed));
+}
+
 TEST_CASE(ServerUnitFixture, test_backend_ipc_payload_pipe_round_trip) {
     int payload_pipe[2] = {-1, -1};
     TEST_ASSERT(pipe(payload_pipe) == 0);
