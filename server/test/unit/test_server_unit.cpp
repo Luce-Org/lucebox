@@ -20158,6 +20158,19 @@ TEST_CASE(ServerUnitFixture, test_normalize_handles_leading_whitespace_header) {
     TEST_ASSERT(out.find("Be concise.") != std::string::npos);
 }
 
+TEST_CASE(ServerUnitFixture, test_normalize_keeps_text_after_billing_header_in_block) {
+    const std::string text =
+        "x-anthropic-billing-header: session=S1 turn=4 ts=1749430000\nYou help with Rust.";
+    const json as_string = text;
+    const json as_blocks = json::array({
+        {{"type", "text"}, {"text", text}},
+    });
+    const std::string from_string = luce::common::normalize_system_for_cache(as_string);
+    const std::string from_blocks = luce::common::normalize_system_for_cache(as_blocks);
+    TEST_ASSERT(from_string == "You help with Rust.");
+    TEST_ASSERT(from_blocks == from_string);
+}
+
 // Session feedback overrides the static/curve ratio.
 TEST_CASE(ServerUnitFixture, test_pflash_session_keep_ratio_override) {
     HttpServerSessions sessions;
