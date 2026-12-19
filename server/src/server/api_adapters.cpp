@@ -513,7 +513,7 @@ json build_openai_completion_response(
          result.tokens.back() == tokenizer->eos_chat_id());
     std::string finish_reason = emitter.finish_reason();
     if (finish_reason == "stop" && !emitter.stop_hit() && !is_eos &&
-        counts.total >= generation_cap) {
+        generation_cap >= 0 && counts.total >= generation_cap) {
         finish_reason = "length";
     }
     // Degenerate decode (post-close repetition-loop watchdog) also reports
@@ -615,7 +615,8 @@ json build_anthropic_response(
         stop_reason = "max_tokens";
     } else if (emitter.finish_reason() == "tool_calls") {
         stop_reason = "tool_use";
-    } else if (!emitter.stop_hit() && !is_eos && counts.total >= generation_cap) {
+    } else if (!emitter.stop_hit() && !is_eos &&
+               generation_cap >= 0 && counts.total >= generation_cap) {
         stop_reason = "max_tokens";
     } else {
         stop_reason = "end_turn";
