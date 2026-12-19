@@ -236,13 +236,19 @@ bool TargetShardIpcSession::forward(
     std::vector<int32_t> empty_ids;
     const std::vector<int32_t> * ids = token_ids ? token_ids : &empty_ids;
 
+    const auto fail = [&](const char * message) {
+        std::fprintf(stderr, "target-shard %s\n", message);
+        close();
+        return false;
+    };
+
     if (process_.resolved_payload_transport() == BackendIpcPayloadTransport::Shared) {
         uint64_t seq = 0;
         if (!process_.write_shared_payload(boundary_activation.data(), bytes, seq)) {
             std::fprintf(stderr,
                          "target-shard shared payload too large bytes=%zu capacity=%zu\n",
                          bytes, process_.shared_payload_capacity());
-            return false;
+            return fail("forward request rejected");
         }
         std::fprintf(cmd, "forward_shared %d %d %d %d %zu %" PRIu64 " %d %d %d %d\n",
                      base_pos, n_tokens, want_argmax, want_logits, bytes, seq,
@@ -256,14 +262,13 @@ bool TargetShardIpcSession::forward(
                      semantic_phase);
         std::fflush(cmd);
         if (!write_exact_fd(payload_fd, boundary_activation.data(), bytes)) {
-            std::fprintf(stderr, "target-shard payload write failed\n");
-            return false;
+            return fail("payload write failed");
         }
     } else {
-        return false;
+        return fail("no payload transport");
     }
     if (token_ids && !write_int32_vec_fd(payload_fd >= 0 ? payload_fd : stream_fd, *token_ids)) {
-        return false;
+        return fail("token write failed");
     }
 
     int32_t status = -1;
@@ -271,6 +276,7 @@ bool TargetShardIpcSession::forward(
     if (!read_exact_fd(stream_fd, &status, sizeof(status)) || status != 0 ||
         !read_exact_fd(stream_fd, &remote_last_tok, sizeof(remote_last_tok))) {
         std::fprintf(stderr, "target-shard forward failed status=%d\n", status);
+        close();
         return false;
     }
     resp.last_tok = remote_last_tok;
@@ -279,7 +285,7 @@ bool TargetShardIpcSession::forward(
         resp.argmax_out->assign((size_t)n_tokens, 0);
         if (!read_exact_fd(stream_fd, resp.argmax_out->data(),
                            sizeof(int32_t) * (size_t)n_tokens)) {
-            return false;
+            return fail("argmax read failed");
         }
     }
     if (req.want_logits) {
@@ -287,7 +293,7 @@ bool TargetShardIpcSession::forward(
         resp.logits_out->assign((size_t)vocab_ * (size_t)logits_tokens, 0.0f);
         if (!read_exact_fd(stream_fd, resp.logits_out->data(),
                            sizeof(float) * resp.logits_out->size())) {
-            return false;
+            return fail("logits read failed");
         }
     }
     return true;
@@ -304,7 +310,11 @@ bool TargetShardIpcSession::reset_request_state() {
     std::fprintf(cmd, "reset_request_state\n");
     std::fflush(cmd);
     int32_t status = -1;
-    return read_exact_fd(stream_fd, &status, sizeof(status)) && status == 0;
+    if (!read_exact_fd(stream_fd, &status, sizeof(status)) || status != 0) {
+        close();
+        return false;
+    }
+    return true;
 #endif
 }
 
@@ -319,7 +329,11 @@ bool TargetShardIpcSession::kvflash_sync_identity(int committed) {
     std::fprintf(cmd, "kvflash_sync_identity %d\n", committed);
     std::fflush(cmd);
     int32_t status = -1;
-    return read_exact_fd(stream_fd, &status, sizeof(status)) && status == 0;
+    if (!read_exact_fd(stream_fd, &status, sizeof(status)) || status != 0) {
+        close();
+        return false;
+    }
+    return true;
 #endif
 }
 
@@ -334,7 +348,11 @@ bool TargetShardIpcSession::snapshot_save(int slot) {
     std::fprintf(cmd, "prefix_snapshot_save %d\n", slot);
     std::fflush(cmd);
     int32_t status = -1;
-    return read_exact_fd(stream_fd, &status, sizeof(status)) && status == 0;
+    if (!read_exact_fd(stream_fd, &status, sizeof(status)) || status != 0) {
+        close();
+        return false;
+    }
+    return true;
 #endif
 }
 
@@ -348,7 +366,9 @@ void TargetShardIpcSession::snapshot_free(int slot) {
     std::fprintf(cmd, "prefix_snapshot_free %d\n", slot);
     std::fflush(cmd);
     int32_t status = -1;
-    (void)read_exact_fd(stream_fd, &status, sizeof(status));
+    if (!read_exact_fd(stream_fd, &status, sizeof(status)) || status != 0) {
+        close();
+    }
 #endif
 }
 
@@ -363,7 +383,11 @@ bool TargetShardIpcSession::snapshot_restore(int slot) {
     std::fprintf(cmd, "prefix_snapshot_restore %d\n", slot);
     std::fflush(cmd);
     int32_t status = -1;
-    return read_exact_fd(stream_fd, &status, sizeof(status)) && status == 0;
+    if (!read_exact_fd(stream_fd, &status, sizeof(status)) || status != 0) {
+        close();
+        return false;
+    }
+    return true;
 #endif
 }
 
