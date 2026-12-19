@@ -3,8 +3,10 @@
 #include "nemochonk_graph.h"
 
 #include "internal.h"
+#include "common/cuda_graph_overrides.h"
 #include "common/mmid_adaptive_k.h"
 #include "common/moe_router_graph.h"
+#include "common/platform_env.h"
 
 #include "ggml-backend.h"
 #include "ggml-cuda.h"
@@ -23,9 +25,12 @@ size_t nemochonk_prefill_mem_budget_bytes() {
     static const size_t budget = []() -> size_t {
         const char * v = std::getenv("NEMOCHONK_PREFILL_MEM_MB");
         if (v && v[0]) {
-            const long long mb = std::atoll(v);
-            if (mb > 0) return (size_t) mb << 20;
-            if (mb == 0) return 0;
+            char * end = nullptr;
+            const long long mb = std::strtoll(v, &end, 10);
+            if (end != v && *end == '\0') {
+                if (mb > 0) return (size_t) mb << 20;
+                if (mb == 0) return 0;
+            }
         }
         return (size_t) 96 << 20;
     }();
@@ -58,11 +63,26 @@ int nemochonk_prefill_chunk_for_pos(int pos0, int want, int max_ctx, int max_ctx
 namespace {
 
 bool nemochonk_profile_enabled() {
-    static const bool enabled = []() {
-        const char * v = std::getenv("NEMOCHONK_PROFILE");
-        return v && v[0] && v[0] != '0';
-    }();
+    static const bool enabled = env_flag_enabled("NEMOCHONK_PROFILE");
     return enabled;
+}
+
+bool nemochonk_gdn_debug_enabled() {
+    return env_flag_enabled("NEMOCHONK_GDN_DEBUG");
+}
+
+bool nemochonk_mtp_debug_enabled() {
+    return env_flag_enabled("NEMOCHONK_MTP_DEBUG");
+}
+
+void invalidate_ctx_graphs(ggml_context * ctx, ggml_backend_t target_backend,
+                           ggml_backend_t expert_backend) {
+    if (!ctx) return;
+    const void * base = ggml_get_mem_buffer(ctx);
+    const size_t size = ggml_get_mem_size(ctx);
+    if (!base || size == 0) return;
+    if (target_backend) ggml_backend_cuda_graph_invalidate_range(target_backend, base, size);
+    if (expert_backend) ggml_backend_cuda_graph_invalidate_range(expert_backend, base, size);
 }
 
 struct Builder {
@@ -86,29 +106,6 @@ struct Builder {
 
     ggml_tensor * mm(ggml_tensor * weight, ggml_tensor * x) const {
         return ggml_mul_mat(c, weight, x);
-    }
-
-    // tiny-K F32 matmul for the hyper-connection streams: [M, 3] x [3, n_embd*T]
-    // (or [M, 1] x [1, n_embd*T] for the write outer product). On the R9700
-    // (gfx1201) rocBLAS miscomputes these skinny F32 GEMMs once the column
-    // count passes 524288 (prompt chunks above 170 tokens), so split the
-    // columns into token-aligned blocks of at most 128 tokens. GPUs without
-    // that bug pay nothing for chunks that already fit.
-    ggml_tensor * hc_mul_mat(ggml_tensor * weight, ggml_tensor * x) const {
-        const int64_t n = x->ne[1];
-        const int64_t chunk_cols = (int64_t) 128 * w.n_embd;
-        if (n <= chunk_cols) {
-            return ggml_mul_mat(c, weight, x);
-        }
-        ggml_tensor * out = nullptr;
-        for (int64_t off = 0; off < n; off += chunk_cols) {
-            const int64_t cols = std::min(chunk_cols, n - off);
-            ggml_tensor * view = ggml_view_2d(c, x, x->ne[0], cols, x->nb[1],
-                                              (size_t) off * x->nb[1]);
-            ggml_tensor * part = ggml_mul_mat(c, weight, view);
-            out = out ? ggml_concat(c, out, part, 1) : part;
-        }
-        return out;
     }
 
     ggml_tensor * read_streams(ggml_tensor * streams, ggml_tensor * weight, ggml_tensor * norm) const {
@@ -148,13 +145,7 @@ struct Builder {
     }
 
     ggml_tensor * build_moe(ggml_tensor * x, ggml_tensor * routed, const NemoChonkLayer & L) {
-        int n_used = w.n_expert_used;
-        if (T > 1) {
-            if (const char * ev = std::getenv("NEMOCHONK_VERIFY_EXPERTS")) {
-                const int v = std::atoi(ev);
-                if (v > 0) n_used = std::min(v, w.n_expert_used);
-            }
-        }
+        const int n_used = w.n_expert_used;
         const int dim = w.moe_latent_size;
 
         ggml_tensor * logits = mm(L.ffn_gate_inp, routed);       // [n_expert, T]
@@ -266,7 +257,11 @@ struct Builder {
 
         ggml_tensor * mask_f16 = nullptr;
         const int n_kv = pos0 + T;
-        if (n_kv <= w.indexer_top_k) {
+        // Stable graphs (pos_idx != nullptr) are reused across all positions in
+        // a kv_pad bucket, so size the indexer key view to kv_pad and gate
+        // visibility via kq_mask_base instead of baking build-time pos0/n_kv.
+        const int idx_rows = pos_idx ? kv_pad : n_kv;
+        if (idx_rows <= w.indexer_top_k) {
             mask_f16 = ggml_cast(c, kq_mask_base, GGML_TYPE_F16);
         } else {
             // Lightning indexer query and head weights.
@@ -280,9 +275,13 @@ struct Builder {
             hw = ggml_scale(c, hw, 1.0f / std::sqrt((float) (128 * w.indexer_n_head)));
             hw = ggml_reshape_4d(c, hw, w.indexer_n_head, T, 1, 1);
 
-            ggml_tensor * keys = ggml_view_2d(c, idx_cache, 128, n_kv,
+            ggml_tensor * keys = ggml_view_2d(c, idx_cache, 128, idx_rows,
                 idx_cache->nb[1], 0);
-            ggml_tensor * scores = ggml_ds4_indexer_score(c, q_idx, hw, keys, pos0, 1);
+            ggml_tensor * scores = pos_idx
+                ? (verify
+                    ? ggml_ds4_indexer_score_tokenwise(c, q_idx, hw, keys, kq_mask_base, 1)
+                    : ggml_ds4_indexer_score_masked(c, q_idx, hw, keys, kq_mask_base, 0, 1))
+                : ggml_ds4_indexer_score(c, q_idx, hw, keys, pos0, 1);
             ggml_tensor * topk = ggml_top_k(c, scores, w.indexer_top_k);
             ggml_tensor * masked = ggml_ds4_indexer_mask(c, kq_mask_base, topk, 0);
             mask_f16 = ggml_cast(c, masked, GGML_TYPE_F16);
@@ -473,12 +472,17 @@ namespace {
 // Persistent metadata arena for small (decode/verify/draft) graphs so that a
 // rebuilt graph keeps the same tensor addresses and GPU graph capture can
 // find and update its previously captured graph.
-NemochonkCache::StableCtx * acquire_stable_entry(NemochonkCache & cache, int kind, int a, int b) {
+constexpr int kStableKindMtpDraft = 4;
+
+NemochonkCache::StableCtx * acquire_stable_entry(NemochonkCache & cache, int kind, int a, int b,
+                                                 ggml_backend_t target_backend,
+                                                 ggml_backend_t expert_backend) {
     for (NemochonkCache::StableCtx & e : cache.stable_ctxs) {
         if (e.kind == kind && e.a == a && e.b == b && e.ctx) return &e;
     }
     if (cache.stable_ctxs.size() >= 6) {
         NemochonkCache::StableCtx & old = cache.stable_ctxs.front();
+        invalidate_ctx_graphs(old.ctx, target_backend, expert_backend);
         if (old.gallocr) {
             ggml_gallocr_free((ggml_gallocr_t) old.gallocr);
             old.gallocr = nullptr;
@@ -497,14 +501,6 @@ NemochonkCache::StableCtx * acquire_stable_entry(NemochonkCache & cache, int kin
     NemochonkCache::StableCtx & e = cache.stable_ctxs.back();
     e.kind = kind; e.a = a; e.b = b; e.ctx = ctx;
     return &e;
-}
-
-ggml_context * acquire_stable_ctx(NemochonkCache & cache, int kind, int a, int b) {
-    NemochonkCache::StableCtx * e = acquire_stable_entry(cache, kind, a, b);
-    if (!e) return nullptr;
-    ggml_reset(e->ctx);
-    e->gf = nullptr;
-    return e->ctx;
 }
 
 }  // namespace
@@ -532,13 +528,15 @@ bool nemochonk_graph_forward_ex(ggml_backend_t target_backend,
         set_last_error("nemochonk: padded context overflow");
         return false;
     }
-    if (verify && (!cache.verify_rollback_ok || !cache.spec_slot0)) {
-        set_last_error("nemochonk: verify rollback workspace unavailable");
+    if (verify && (!cache.verify_rollback_ok || !cache.spec_slot0 ||
+                   n_tokens > NEMOCHONK_MTP_MAX_VERIFY)) {
+        set_last_error("nemochonk: verify rollback workspace unavailable or batch too wide");
         return false;
     }
 
     const auto t_profile0 = std::chrono::steady_clock::now();
     const bool stable = n_tokens <= NEMOCHONK_MTP_MAX_VERIFY;
+    const bool gdn_debug = nemochonk_gdn_debug_enabled();
 
     NemochonkCache::StableCtx * se = nullptr;
     bool reuse = false;
@@ -546,18 +544,20 @@ bool nemochonk_graph_forward_ex(ggml_backend_t target_backend,
     ggml_context * ctx = nullptr;
     ggml_cgraph * gf = nullptr;
     if (stable) {
-        se = acquire_stable_entry(cache, (verify ? 1 : 0) | (all_logits ? 2 : 0), n_tokens, kv_pad);
+        se = acquire_stable_entry(cache, (verify ? 1 : 0) | (all_logits ? 2 : 0), n_tokens, kv_pad,
+                                  target_backend, expert_backend);
         if (!se) {
             set_last_error("nemochonk: graph context allocation failed");
             return false;
         }
         if (se->gf && se->direct) {
-            if (std::getenv("NEMOCHONK_GDN_DEBUG")) std::fprintf(stderr,"[direct-debug] reuse gf=%p T=%d kv=%d\n",(void*)se->gf,n_tokens,kv_pad);
+            if (gdn_debug) std::fprintf(stderr,"[direct-debug] reuse gf=%p T=%d kv=%d\n",(void*)se->gf,n_tokens,kv_pad);
             reuse = true;
             direct = true;
             ctx = se->ctx;
             gf = se->gf;
         } else {
+            invalidate_ctx_graphs(se->ctx, target_backend, expert_backend);
             ggml_reset(se->ctx);
             se->gf = nullptr;
             se->direct = false;
@@ -627,7 +627,7 @@ bool nemochonk_graph_forward_ex(ggml_backend_t target_backend,
         ggml_set_output(logits);
         ggml_build_forward_expand(gf, logits);
         if (se && expert_nodes.empty()) {
-            if (std::getenv("NEMOCHONK_GDN_DEBUG")) std::fprintf(stderr,"[direct-debug] caching gf=%p kind=%d T=%d kv=%d\n",(void*)gf,verify?3:0,n_tokens,kv_pad);
+            if (gdn_debug) std::fprintf(stderr,"[direct-debug] caching gf=%p kind=%d T=%d kv=%d\n",(void*)gf,verify?3:0,n_tokens,kv_pad);
             direct = true;
             se->gf = gf;
             se->direct = true;
@@ -695,6 +695,9 @@ bool nemochonk_graph_forward_ex(ggml_backend_t target_backend,
     }
     const auto t_profile_upload = std::chrono::steady_clock::now();
 
+    // Ephemeral prefill graphs are freed right after compute, so keep them
+    // out of the backend CUDA/HIP graph cache.
+    const ScopedCudaGraphOverrides graph_overrides(/*disable_graphs=*/!stable);
     const bool prev_invariant = ggml_backend_cuda_set_mmvq_batch_invariant(verify);
     const ggml_status status = direct
         ? ggml_backend_graph_compute(target_backend, gf)
@@ -713,7 +716,7 @@ bool nemochonk_graph_forward_ex(ggml_backend_t target_backend,
     const auto t_profile_compute = std::chrono::steady_clock::now();
 
     const size_t logit_rows = all_logits ? (size_t) n_tokens : 1;
-    if (std::getenv("NEMOCHONK_GDN_DEBUG")) {
+    if (gdn_debug) {
         std::fprintf(stderr, "[get-debug] logits contig=%d shape=%lldx%lld x contig=%d shape=%lldx%lld want_hidden=%d\n", (int) ggml_is_contiguous(logits), (long long)logits->ne[0], (long long)logits->ne[1], (int) ggml_is_contiguous(x), (long long)x->ne[0], (long long)x->ne[1], (int) want_hidden);
     }
     const bool defer_logits = lazy_logits && all_logits && direct && out_logits_tensor != nullptr;
@@ -831,6 +834,7 @@ bool nemochonk_mtp_kv_update(ggml_backend_t target_backend,
     }
     ggml_backend_tensor_set(inp_embed, embed, 0, sizeof(float) * (size_t) w.n_embd * T);
     ggml_backend_tensor_set(inp_hidden, hidden, 0, sizeof(float) * (size_t) w.n_embd * T);
+    const ScopedCudaGraphOverrides graph_overrides(/*disable_graphs=*/true);
     const ggml_status st = ggml_backend_sched_graph_compute(sched, gf);
     ggml_free(ctx);
     if (st != GGML_STATUS_SUCCESS) {
@@ -857,9 +861,10 @@ bool nemochonk_mtp_draft(ggml_backend_t target_backend,
     if (kv_pad > cache.mtp_max_ctx_pad) return false;
     const NemoChonkMtpWeights & M = w.mtp;
     const NemoChonkLayer & L = M.layer;
-    const bool dbg = std::getenv("NEMOCHONK_MTP_DEBUG") != nullptr;
+    const bool dbg = nemochonk_mtp_debug_enabled();
 
-    NemochonkCache::StableCtx * se = acquire_stable_entry(cache, 2, 1, kv_pad);
+    NemochonkCache::StableCtx * se = acquire_stable_entry(
+        cache, kStableKindMtpDraft, 1, kv_pad, target_backend, expert_backend);
     if (!se) return false;
     bool reuse = false;
     bool direct = false;
@@ -870,6 +875,7 @@ bool nemochonk_mtp_draft(ggml_backend_t target_backend,
         direct = true;
         gf = se->gf;
     } else {
+        invalidate_ctx_graphs(ctx, target_backend, expert_backend);
         ggml_reset(ctx);
         se->gf = nullptr;
         se->direct = false;
@@ -904,7 +910,6 @@ bool nemochonk_mtp_draft(ggml_backend_t target_backend,
     Builder b(ctx, gf, w, cache, pos, 1, kv_pad);
     b.kq_mask_base = mask;
     b.pos_idx = pos_idx;
-    draft_expert_nodes = b.expert_nodes;
 
     ggml_tensor * e = ggml_rms_norm(ctx, inp_embed, w.rms_eps);
     e = ggml_mul(ctx, e, M.enorm);
@@ -926,6 +931,7 @@ bool nemochonk_mtp_draft(ggml_backend_t target_backend,
         routed = ggml_mul(ctx, routed, L.ffn_pre_exp_norm);
     }
     moe = b.build_moe(cur2, routed, L);
+    draft_expert_nodes = b.expert_nodes;
     ggml_tensor * out = ggml_add(ctx, residual, moe);
     normed = ggml_rms_norm(ctx, out, w.rms_eps);
     normed = ggml_mul(ctx, normed, M.shared_head_norm);

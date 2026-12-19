@@ -4456,6 +4456,7 @@ static __global__ void nemo_gdn_post_kernel(
         float * __restrict__ out,
         const int T, const int h, const int v, const int r, const int d,
         const float eps, const int gate_stride) {
+    (void) T;
     const int t = blockIdx.x;
     const int head = blockIdx.y;
     const int tid = threadIdx.x;
@@ -4486,7 +4487,9 @@ static void ggml_cuda_op_nemo_gdn_post(ggml_backend_cuda_context & ctx, ggml_ten
     const int r = ggml_get_op_params_i32(dst, 2);
     const float eps = ggml_get_op_params_f32(dst, 3);
     const ggml_tensor * gdn = dst->src[0];
+    GGML_ASSERT(h > 0 && v > 0 && v <= 128 && r > 0);
     const int d = (int) (gdn->ne[0] / h);
+    GGML_ASSERT(d >= v);
     const int T = (int) dst->src[1]->ne[1];
     const int gate_stride = (int) (dst->src[1]->nb[1] / sizeof(float));
     dim3 grid(T, h);
@@ -4586,8 +4589,9 @@ static __global__ void nemo_gdn_prep_kernel(
         __syncthreads();
     }
     const float qscale = rsqrtf(sm[0] / (float) d + eps) * inv_sqrt_d;
+    __syncthreads();
     // gates: one alpha per (token, head), zero-padded to r steps (value at step 0).
-    const float araw = alpha_raw[head + astride * t] + dt[head];
+    const float araw = alpha_raw[(size_t) head + (size_t) astride * t] + dt[head];
     // Same stable softplus as ggml/vLLM: linear above 20 avoids exp overflow.
     const float sp = araw > 20.0f ? araw : log1pf(expf(araw));
     float g = sp * ssm_a[head];
@@ -4597,9 +4601,9 @@ static __global__ void nemo_gdn_prep_kernel(
     for (int s = 0; s < r; ++s) {
         const int64_t t2 = (int64_t) s + (int64_t) r * t;
         // q4: zeros for s < r-1, q_norm at s == r-1.
-        if (tid < d) {
-            const float qv = (s == r - 1) ? mrow[head * d + tid] * qscale : 0.0f;
-            out[q_off + tid + (size_t) d * (head + (size_t) h * t2)] = qv;
+        for (int di = tid; di < d; di += blockDim.x) {
+            const float qv = (s == r - 1) ? mrow[head * d + di] * qscale : 0.0f;
+            out[q_off + di + (size_t) d * (head + (size_t) h * t2)] = qv;
         }
         // k: normalized every step.
         float ksum = 0.0f;
@@ -4638,6 +4642,7 @@ static void ggml_cuda_op_nemo_gdn_prep(ggml_backend_cuda_context & ctx, ggml_ten
     const int v = ggml_get_op_params_i32(dst, 2);
     const int r = ggml_get_op_params_i32(dst, 3);
     const float decay_min = ggml_get_op_params_f32(dst, 4);
+    GGML_ASSERT(h > 0 && d > 0 && d <= 128 && v > 0 && v <= d && r > 0);
     const ggml_tensor * mixed = dst->src[0];
     const int T = (int) mixed->ne[1];
     dim3 grid(T, h);
@@ -4684,7 +4689,7 @@ static __global__ void nemo_hc_read_kernel(
 
 static __global__ void nemo_hc_write_kernel(
         const float * __restrict__ streams,
-        const __half * __restrict__ mix,
+        const half * __restrict__ mix,
         const float * __restrict__ write_w,
         const float * __restrict__ update,
         float * __restrict__ dst,
@@ -4726,7 +4731,7 @@ static void ggml_cuda_op_nemo_hc_write(ggml_backend_cuda_context & ctx, ggml_ten
     const long long n = (long long) streams->ne[1];
     const int blocks = (int) ((n + 255) / 256);
     nemo_hc_write_kernel<<<blocks, 256, 0, ctx.stream()>>>(
-        (const float *) streams->data, (const __half *) mix->data,
+        (const float *) streams->data, (const half *) mix->data,
         (const float *) write_w->data, (const float *) update->data,
         (float *) dst->data, n);
 }
@@ -9094,11 +9099,7 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
                     // Bit-exact replacement for the two-kernel GDN normalization, 128-wide rows. Qualified for qwen4exp
                     // on RDNA3.5, and on the other HIP GPU of a split (same compiler, same reduction tree).
 #if defined(GGML_USE_HIP)
-                    static const bool nemo_rms_scale = []() {
-                        const char * e = getenv("LUCE_NEMO_RMS_SCALE");
-                        return e && e[0] && e[0] != '0';
-                    }();
-                    const bool rms_norm_scale_ok = qwen4exp_graph || nemo_rms_scale;
+                    const bool rms_norm_scale_ok = qwen4exp_graph;
 #else
                     const bool rms_norm_scale_ok = qwen4exp_rdna35;
 #endif // defined(GGML_USE_HIP)

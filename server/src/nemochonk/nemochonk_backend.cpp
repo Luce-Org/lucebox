@@ -4,6 +4,7 @@
 #include "nemochonk_batch_engine.h"
 
 #include "common/peer_access.h"
+#include "common/platform_env.h"
 #include "common/sampler.h"
 #include "common/snapshot_backend.h"
 
@@ -27,11 +28,12 @@ double seconds_since(std::chrono::steady_clock::time_point t0) {
 }
 
 bool backend_profile_enabled() {
-    static const bool enabled = []() {
-        const char * v = std::getenv("NEMOCHONK_PROFILE");
-        return v && v[0] && v[0] != '0';
-    }();
+    static const bool enabled = env_flag_enabled("NEMOCHONK_PROFILE");
     return enabled;
+}
+
+bool mtp_debug_enabled() {
+    return env_flag_enabled("NEMOCHONK_MTP_DEBUG");
 }
 
 bool prompt_overflows(const GenerateRequest & req, int max_ctx) {
@@ -80,10 +82,6 @@ bool NemochonkBackend::create_scheduler() {
 }
 
 bool NemochonkBackend::init() {
-    setenv("LUCE_NEMO_RMS_SCALE", "1", 0);
-    // The Manage launcher disables CUDA/HIP graphs by default; the direct
-    // cached verify/draft graphs rely on capture+replay for full speed.
-    unsetenv("GGML_CUDA_DISABLE_GRAPHS");
     if (cfg_.model_path.empty()) {
         std::fprintf(stderr, "[nemochonk] empty model path\n");
         return false;
@@ -131,8 +129,13 @@ bool NemochonkBackend::init() {
         std::fprintf(stderr, "[nemochonk] model load failed: %s\n", luce_last_error());
         return false;
     }
+    // Snapshot immutable image marker IDs once so request threads running
+    // prepare_images() never race with unpark() reloading w_.
+    img_id_ = w_.img_id;
+    img_break_id_ = w_.img_break_id;
+    img_end_id_ = w_.img_end_id;
     if (image_input_) {
-        if (w_.img_id < 0 || w_.img_break_id < 0 || w_.img_end_id < 0) {
+        if (img_id_ < 0 || img_break_id_ < 0 || img_end_id_ < 0) {
             std::fprintf(stderr, "[vision] this model's vocabulary lacks [IMG]/[IMG_BREAK]/[IMG_END]\n");
             return false;
         }
@@ -166,41 +169,7 @@ bool NemochonkBackend::init() {
         std::fprintf(stderr, "[nemochonk] scheduler creation failed\n");
         return false;
     }
-    // Warm the MTP verify and draft graphs so the first request does not pay
-    // HIP graph capture latency. The cache is cleared afterwards.
-    if (w_.mtp.present && cache_.mtp_k && cache_.verify_rollback_ok && mtp_depth_ > 0 &&
-        cache_.max_ctx >= 128) {
-        const int warm_pos = 64;
-        int32_t dummy_tok = 1;
-        std::vector<float> emb((size_t) w_.n_embd);
-        if (w_.embedder.embed(&dummy_tok, 1, emb.data())) {
-            std::vector<float> v_embed((size_t) w_.n_embd * 3);
-            for (int t = 0; t < 3; ++t)
-                std::memcpy(v_embed.data() + (size_t) t * w_.n_embd, emb.data(),
-                            sizeof(float) * (size_t) w_.n_embd);
-            std::vector<float> v_logits, v_hidden;
-            for (int p = 0; p < 3; ++p) {
-                nemochonk_graph_forward_ex(backend_, expert_backend_, sched_, w_, cache_,
-                                           warm_pos, 3, v_embed.data(), true, true, true,
-                                           v_logits, v_hidden);
-            }
-            std::vector<float> hidden((size_t) w_.n_embd, 0.0f);
-            for (int p = 0; p < 3; ++p) {
-                int32_t best = 0;
-                std::vector<float> d_hidden;
-                nemochonk_mtp_draft(backend_, expert_backend_, draft_sched_, w_, cache_,
-                                    warm_pos, emb.data(), hidden.data(), best, d_hidden, nullptr);
-            }
-        }
-        ggml_backend_buffer_clear(cache_.buf, 0);
-        if (cache_.spec_slot0) {
-            const int32_t slab = 0;
-            ggml_backend_tensor_set(cache_.spec_slot0, &slab, 0, sizeof slab);
-        }
-        cache_.cur_pos = 0;
-        pending_h_.clear();
-        last_logits_.clear();
-    }
+    warmup_mtp_graphs();
     // Two-slot concurrent serving engine (each slot owns a cache and MTP state).
     {
         auto engine = std::make_unique<NemochonkBatchEngine>(*this);
@@ -231,14 +200,66 @@ void NemochonkBackend::print_ready_banner() const {
     std::fflush(stdout);
 }
 
+void NemochonkBackend::warmup_mtp_graphs() {
+    // Warm the MTP verify and draft graphs so the first request does not pay
+    // CUDA/HIP graph capture latency. The cache is cleared afterwards.
+    if (!w_.mtp.present || !cache_.mtp_k || !cache_.verify_rollback_ok ||
+        mtp_depth_ <= 0 || cache_.max_ctx < 128) {
+        return;
+    }
+    const int warm_pos = 64;
+    int32_t dummy_tok = 1;
+    std::vector<float> emb((size_t) w_.n_embd);
+    if (w_.embedder.embed(&dummy_tok, 1, emb.data())) {
+        std::vector<float> v_embed((size_t) w_.n_embd * 3);
+        for (int t = 0; t < 3; ++t)
+            std::memcpy(v_embed.data() + (size_t) t * w_.n_embd, emb.data(),
+                        sizeof(float) * (size_t) w_.n_embd);
+        std::vector<float> v_logits, v_hidden;
+        for (int p = 0; p < 3; ++p) {
+            nemochonk_graph_forward_ex(backend_, expert_backend_, sched_, w_, cache_,
+                                       warm_pos, 3, v_embed.data(), true, true, true,
+                                       v_logits, v_hidden);
+        }
+        std::vector<float> hidden((size_t) w_.n_embd, 0.0f);
+        for (int p = 0; p < 3; ++p) {
+            int32_t best = 0;
+            std::vector<float> d_hidden;
+            nemochonk_mtp_draft(backend_, expert_backend_, draft_sched_, w_, cache_,
+                                warm_pos, emb.data(), hidden.data(), best, d_hidden, nullptr);
+        }
+    }
+    ggml_backend_buffer_clear(cache_.buf, 0);
+    if (cache_.spec_slot0) {
+        const int32_t slab = 0;
+        ggml_backend_tensor_set(cache_.spec_slot0, &slab, 0, sizeof slab);
+    }
+    cache_.cur_pos = 0;
+    pending_h_.clear();
+    last_logits_.clear();
+}
+
 bool NemochonkBackend::park(ParkTarget target) {
     if (target == ParkTarget::TargetModel || target == ParkTarget::All) {
         if (!parked_) {
+            // Invalidate and drop every cached stable graph (serial and batch
+            // slot) before freeing weight descriptors and device buffers; the
+            // graphs reference w_'s ggml_tensor nodes and buffer pointers.
+            clear_nemochonk_stable_graphs(cache_, backend_, expert_backend_);
+            if (batch_engine_) batch_engine_->clear_stable_graphs();
+            if (sched_) ggml_backend_sched_reset(sched_);
+            if (draft_sched_) ggml_backend_sched_reset(draft_sched_);
+            if (kv_sched_) ggml_backend_sched_reset(kv_sched_);
+            if (vision_ && vision_backend_ == backend_) {
+                vision_.reset();
+            }
             // Snapshots are allocated on the host snapshot backend, never on
             // the target device, so parking cannot leave GPU-resident ones.
             free_nemochonk_weights(w_);
             w_.backend = backend_;
             w_.expert_backend = expert_backend_;
+            if (backend_) ggml_backend_cuda_trim_pool(backend_);
+            if (expert_backend_) ggml_backend_cuda_trim_pool(expert_backend_);
             parked_ = true;
             std::printf("[nemochonk] target parked\n");
             std::fflush(stdout);
@@ -251,11 +272,17 @@ bool NemochonkBackend::park(ParkTarget target) {
 bool NemochonkBackend::unpark(ParkTarget target) {
     if (target == ParkTarget::TargetModel || target == ParkTarget::All) {
         if (parked_) {
+            if (!cfg_.mmproj_path.empty() && !vision_ && !load_vision()) {
+                std::fprintf(stderr, "[nemochonk] unpark vision reload failed\n");
+                return false;
+            }
             const int max_ctx = cfg_.device.max_ctx > 0 ? cfg_.device.max_ctx : 8192;
-            if (!load_nemochonk_model(cfg_.model_path, backend_, expert_backend_, max_ctx, w_)) {
+            if (!load_nemochonk_model(cfg_.model_path, backend_, expert_backend_, max_ctx, w_,
+                                      /*caches_already_allocated=*/true)) {
                 std::fprintf(stderr, "[nemochonk] unpark reload failed: %s\n", luce_last_error());
                 return false;
             }
+            warmup_mtp_graphs();
             parked_ = false;
             std::printf("[nemochonk] target unparked\n");
             std::fflush(stdout);
@@ -399,13 +426,16 @@ bool NemochonkBackend::prefill_range(const std::vector<int32_t> & tokens, int be
                     pending_h_.clear();
                 } else {
                     pending_h_.assign(chunk_hidden.end() - n_embd, chunk_hidden.end());
-                    if (std::getenv("NEMOCHONK_MTP_DEBUG")) {
-                        float tk[2] = {}, tv[2] = {}, ti[2] = {};
+                    if (mtp_debug_enabled()) {
+                        ggml_fp16_t tk[2] = {}, tv[2] = {}, ti[2] = {};
                         ggml_backend_tensor_get(cache_.mtp_k, tk, (size_t) pos * cache_.mtp_k->nb[1], sizeof(tk));
                         ggml_backend_tensor_get(cache_.mtp_v, tv, (size_t) pos * cache_.mtp_v->nb[1], sizeof(tv));
                         ggml_backend_tensor_get(cache_.mtp_indexer_k, ti, (size_t) pos * cache_.mtp_indexer_k->nb[1], sizeof(ti));
                         std::fprintf(stderr, "[mtp-debug] kv-update pos=%d k=%.4f,%.4f v=%.4f,%.4f idx=%.4f,%.4f h=%.4f,%.4f\n",
-                                     pos, tk[0], tk[1], tv[0], tv[1], ti[0], ti[1],
+                                     pos,
+                                     ggml_fp16_to_fp32(tk[0]), ggml_fp16_to_fp32(tk[1]),
+                                     ggml_fp16_to_fp32(tv[0]), ggml_fp16_to_fp32(tv[1]),
+                                     ggml_fp16_to_fp32(ti[0]), ggml_fp16_to_fp32(ti[1]),
                                      pending_h_[0], pending_h_[1]);
                     }
                 }
@@ -442,7 +472,7 @@ bool NemochonkBackend::decode_loop(const GenerateRequest & req, const DaemonIO &
     }
     std::vector<float> embed_buf((size_t) w_.n_embd);
     const bool prof = backend_profile_enabled();
-    const bool mtp_debug = std::getenv("NEMOCHONK_MTP_DEBUG") != nullptr;
+    const bool mtp_debug = mtp_debug_enabled();
     int debug_rounds = 0;
     double sample_ms = 0.0, embed_ms = 0.0;
     int forward_calls = 0;
@@ -490,7 +520,7 @@ bool NemochonkBackend::decode_loop(const GenerateRequest & req, const DaemonIO &
             const int remaining = req.n_gen - (int) result.tokens.size();
             const int k = std::min({mtp_depth_, remaining, NEMOCHONK_MTP_MAX_DEPTH});
             if (remaining < 2 || k < 1 || pos + k + 1 > cache_.max_ctx ||
-                pos + k > cache_.mtp_max_ctx ||
+                pos + k + 1 > cache_.mtp_max_ctx ||
                 pending_h_.size() != (size_t) w_.n_embd) {
                 break;
             }
@@ -660,13 +690,14 @@ bool NemochonkBackend::decode_loop(const GenerateRequest & req, const DaemonIO &
             last_tok_ = vt[(size_t) j];
             drafts_total += k;
             ++spec_steps;
+            next_tok = final_tok;
+            pos = cache_.cur_pos;
             if (!catch_ok) {
                 std::fprintf(stderr, "[nemochonk-mtp] KV catch-up failed after verify; disabling MTP\n");
                 mtp_spec_ok_ = false;
+                pending_h_.clear();
                 break;
             }
-            next_tok = final_tok;
-            pos = cache_.cur_pos;
         }
     }
 
@@ -1017,13 +1048,13 @@ void NemochonkBackend::shutdown() {
     vision_.reset();  // its projector buffer lives on vision_backend_
     if (vision_backend_owned_ && vision_backend_) {
         ggml_backend_free(vision_backend_);
-        vision_backend_ = nullptr;
-        vision_backend_owned_ = false;
     }
+    vision_backend_ = nullptr;
+    vision_backend_owned_ = false;
     for (int i = 0; i < PREFIX_SLOTS; ++i) {
         free_nemochonk_snapshot(snapshots_[i]);
     }
-    free_nemochonk_cache(cache_);
+    free_nemochonk_cache(cache_, expert_backend_);
     free_nemochonk_weights(w_);
     if (sched_) {
         ggml_backend_sched_free(sched_);

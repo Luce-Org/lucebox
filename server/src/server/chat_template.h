@@ -130,8 +130,8 @@ std::string python_json_dumps(const nlohmann::ordered_json & value);
 // max map to xhigh. Empty stays empty so the template applies its own default.
 std::string qwen4exp_template_effort(const std::string & effort);
 
-// NemoChonk's template accepts low, high and max (default low); Lucebox's
-// minimal/medium and empty map to low, x-high to max.
+// NemoChonk's template accepts low, high and max (default high); empty maps to
+// high, minimal/medium map to low, and x-high/xhigh map to max.
 std::string nemochonk_template_effort(const std::string & effort);
 
 }  // namespace luce::common

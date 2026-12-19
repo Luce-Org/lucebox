@@ -93,18 +93,54 @@ public:
         cache_hit_ = false;
         pflash_ = false;
         spec_decode_ = false;
+        progress_decode_tokens_ = 0.0;
+        progress_prefill_tokens_ = 0;
+        progress_at_ = std::chrono::steady_clock::time_point{};
         started_at_ = std::chrono::steady_clock::now();
+    }
+
+    // Start of a concurrent request (set_running handles single-request mode):
+    // clears session_over_ and refreshes the agent tool-use prior.
+    void note_request_start(bool has_tools) {
+        std::lock_guard<std::mutex> lk(mu_);
+        session_over_ = false;
+        if (has_tools) last_tools_at_ = std::chrono::steady_clock::now();
     }
 
     // End of a request: an agent that answered without calling a tool, or a
     // client that went away, is a session that is probably over, so the
     // continuation forecast stops until the next request arrives.
-    void note_request_end(bool had_tools, bool made_tool_calls, bool client_disconnected) {
+    void note_request_end(bool had_tools, bool made_tool_calls,
+                          bool client_disconnected,
+                          bool other_live_has_tools = false) {
         std::lock_guard<std::mutex> lk(mu_);
+        if (other_live_has_tools) {
+            session_over_ = false;
+            last_tools_at_ = std::chrono::steady_clock::now();
+            return;
+        }
         if ((had_tools && !made_tool_calls) || client_disconnected) {
             session_over_ = true;
             last_tools_at_ = std::chrono::steady_clock::time_point{};
         }
+    }
+
+    // Concurrent scheduler: requests already dequeued from HttpServer's queue
+    // that are still waiting in scheduler-internal queues (deferred, disk load,
+    // prefix waiters, PFlash staging).
+    void set_scheduler_waiting(int count, int prompt_tokens, double completion_tokens) {
+        std::lock_guard<std::mutex> lk(mu_);
+        sched_waiting_count_ = count < 0 ? 0 : count;
+        sched_waiting_prompt_tokens_ = prompt_tokens < 0 ? 0 : prompt_tokens;
+        sched_waiting_completion_tokens_ = completion_tokens < 0.0 ? 0.0 : completion_tokens;
+    }
+
+    void scheduler_waiting_snapshot(int & count, int & prompt_tokens,
+                                    double & completion_tokens) const {
+        std::lock_guard<std::mutex> lk(mu_);
+        count = sched_waiting_count_;
+        prompt_tokens = sched_waiting_prompt_tokens_;
+        completion_tokens = sched_waiting_completion_tokens_;
     }
 
     // Concurrent scheduler: exact remaining work over the live slots, refreshed
@@ -157,6 +193,9 @@ public:
         active_requests_ = 0;
         parked_requests_ = 0;
         offloaded_kv_bytes_ = 0;
+        progress_decode_tokens_ = 0.0;
+        progress_prefill_tokens_ = 0;
+        progress_at_ = std::chrono::steady_clock::time_point{};
         prompt_excerpt_.clear();
         draft_tokens_.clear();
     }
@@ -170,6 +209,11 @@ public:
         if (n < 0 || parked < 0 || parked > n ||
             prefilling < 0 || prefilling > n - parked) {
             throw std::invalid_argument("invalid concurrent request counts");
+        }
+        if (n == 0 || (active_requests_ == 0 && n > 0)) {
+            progress_decode_tokens_ = 0.0;
+            progress_prefill_tokens_ = 0;
+            progress_at_ = std::chrono::steady_clock::time_point{};
         }
         if (active_requests_ == 0 && n > 0) {
             started_at_ = std::chrono::steady_clock::now();
@@ -269,8 +313,10 @@ public:
         ThermalHint h;
         h.prefill_tok_s  = prefill_tps_ema_ > 0.0 ? prefill_tps_ema_ : kDefaultPrefillTokS;
         h.decode_tok_s   = decode_tps_ema_ > 0.0 ? decode_tps_ema_ : kDefaultDecodeTokS;
-        h.completion_len = expected_completion_len_locked(request_info_.thinking_enabled, request_info_.max_output);
         const double global_len = completion_len_ema_ > 0.0 ? completion_len_ema_ : kDefaultCompletionLen;
+        h.completion_len = active_requests_ > 0
+            ? global_len
+            : expected_completion_len_locked(request_info_.thinking_enabled, request_info_.max_output);
         h.phase = phase_name(phase_);
         h.queued = queued_requests < 0 ? 0 : queued_requests;
         h.queued_prompt_tokens = queued_prompt_tokens < 0 ? 0 : queued_prompt_tokens;
@@ -319,7 +365,7 @@ public:
             std::chrono::duration<double>(now - last_tools_at_).count() <= kAgentPriorHoldS) {
             h.agent_prior = kAgentDutyPrior;
         }
-        h.session_over = session_over_ && phase_ == InferencePhase::IDLE;
+        h.session_over = session_over_ && phase_ == InferencePhase::IDLE && active_requests_ == 0;
         const double duty = h.session_over ? 0.0 : (h.duty_60s > h.agent_prior ? h.duty_60s : h.agent_prior);
         h.continuation_s = duty * (kLookaheadS - ahead > 0.0 ? kLookaheadS - ahead : 0.0);
         h.busy_s_ahead = ahead + h.continuation_s;
@@ -463,6 +509,9 @@ private:
     double progress_decode_tokens_ = 0.0;
     int progress_prefill_tokens_ = 0;
     std::chrono::steady_clock::time_point progress_at_{};
+    int sched_waiting_count_ = 0;
+    int sched_waiting_prompt_tokens_ = 0;
+    double sched_waiting_completion_tokens_ = 0.0;
     int completion_tokens_ = 0;
     bool is_stream_ = false;
     std::vector<std::string> draft_tokens_;

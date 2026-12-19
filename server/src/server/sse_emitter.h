@@ -236,7 +236,7 @@ public:
 
     // Read tool calls with the chat codec's parser (the reverse of its
     // template) before the heuristic one. Null: the heuristic parser only.
-    void set_chat_codec(const ChatCodec * codec) { chat_codec_ = codec; }
+    void set_chat_codec(const ChatCodec * codec);
 
     // Forget an open suppressed block before the same tokens are classified
     // again from the start (the non-streaming replay).
@@ -455,6 +455,12 @@ private:
     int              inc_call_idx_ = 0;
     bool             inc_truncated_call_ = false;
     IncToolStateData inc_;
+
+    // Codec-scoped tool-call openers (e.g. NemoChonk's "[TOOL_CALLS]") that
+    // are not part of the generic XML opener table.
+    std::vector<std::string> codec_extra_tool_openers_;
+    bool find_tool_start(const std::string & text, size_t & pos) const;
+    size_t tool_holdback() const;
 
     // Longest tool/reasoning opener minus one, retained so an opener split
     // across streamed tokens is still recognized on the next token.

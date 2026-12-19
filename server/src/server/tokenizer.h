@@ -78,6 +78,9 @@ public:
     // True for a control token (GGUF token type control).
     bool is_control_token(int32_t id) const;
 
+    // Tekken / Pixtral pre-tokenizer (exposed for unit tests).
+    static std::vector<std::string> pre_tokenize_tekken(const std::string & text, bool num3);
+
 private:
     // Pre-tokenize text into pieces using Qwen3/3.5 regex pattern.
     std::vector<std::string> pre_tokenize(const std::string & text) const;

@@ -32,6 +32,7 @@ struct NemochonkBackendConfig {
     std::optional<DevicePlacement> expert_device;  // routed expert stacks
     std::string     mmproj_path;                   // vision projector; empty = text only
     int             mmproj_gpu = -1;               // optional GPU for the projector (-1 = target)
+    size_t          max_request_images = MAX_REQUEST_IMAGES;
     int             chunk     = 512;
     int             stream_fd = -1;
 };
@@ -128,12 +129,16 @@ private:
     // Vision projector state (loaded before the target weights so NemoChonk's
     // target-device expert placement accounts for its memory).
     bool                           image_input_ = false;
+    int32_t                        img_id_ = -1;
+    int32_t                        img_break_id_ = -1;
+    int32_t                        img_end_id_ = -1;
     vision::PixtralVisionConfig    vision_config_;
     std::unique_ptr<vision::PixtralVisionTower> vision_;
     ggml_backend_t                 vision_backend_ = nullptr;
     bool                           vision_backend_owned_ = false;
 
     bool create_scheduler();
+    void warmup_mtp_graphs();
     void reset_recurrent_state();
     bool load_vision();
     bool encode_images(const NemochonkImagePrompt & prompt,

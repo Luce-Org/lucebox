@@ -1037,7 +1037,8 @@ if(LUCE_TESTS)
         test_ds4_mix_converter
         test_deepseek4_roctx
         test_qwen35_roctx
-        test_qwen35_image)
+        test_qwen35_image
+        test_nemochonk_image)
     set(_luce_cpu_cppunit_targets
         test_feature_gate
         test_cluster_unit
@@ -2484,8 +2485,13 @@ if(LUCE_TESTS)
         src/common/vision/mmproj_file.cpp src/common/vision/image_resize.cpp)
     target_include_directories(test_qwen35_image PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
     target_link_libraries(test_qwen35_image PRIVATE ggml ggml-base)
+    add_executable(test_nemochonk_image test/unit/test_nemochonk_image.cpp
+        src/nemochonk/nemochonk_image_prompt.cpp src/nemochonk/nemochonk_vision.cpp
+        src/common/vision/mmproj_file.cpp src/common/vision/image_resize.cpp)
+    target_include_directories(test_nemochonk_image PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
+    target_link_libraries(test_nemochonk_image PRIVATE ggml ggml-base)
     list(APPEND _raw_unit_test_targets test_image_input test_image_resize test_gpu_page_pool
-        test_qwen35_image)
+        test_qwen35_image test_nemochonk_image)
 
     # DS4V image units: each test builds only the unit it covers.
     foreach(_ds4v_unit assembly integration policy prompt)

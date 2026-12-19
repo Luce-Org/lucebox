@@ -54,7 +54,7 @@ struct SamplerCfg {
     // or a grammar). Backends should use CPU sample_logits() path when this
     // returns true.
     bool needs_logit_processing() const {
-        return temp > 0.0f || min_p > 0.0f || rep_pen > 1.0f || freq_pen != 0.0f ||
+        return temp > 0.0f || rep_pen > 1.0f || freq_pen != 0.0f ||
                pres_pen != 0.0f || constraint != nullptr;
     }
 

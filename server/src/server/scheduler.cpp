@@ -117,6 +117,10 @@ struct PflashStageQueue {
     std::condition_variable done_cv;
     std::deque<ServerJob *> jobs;
     size_t inflight = 0;
+    bool has_active = false;
+    int active_prompt_tokens = 0;
+    bool active_thinking = false;
+    int active_max_output = 0;
     bool stop = false;
 };
 
@@ -255,7 +259,6 @@ private:
     BatchEngine & engine_;
     EngineCheckpoints & engine_checkpoints_;
     int n_slots_ = 0;
-    uint64_t thermal_progress_iter_ = 0;
     std::vector<SchedSlot> slots_;
     uint64_t next_request_id_ = 1;
     uint64_t next_admission_order_ = 0;
@@ -562,6 +565,10 @@ private:
                     }
                     job = pflash_stage_.jobs[pick];
                     pflash_stage_.jobs.erase(pflash_stage_.jobs.begin() + (ptrdiff_t)pick);
+                    pflash_stage_.has_active = true;
+                    pflash_stage_.active_prompt_tokens = (int)job->req.prompt_tokens.size();
+                    pflash_stage_.active_thinking = job->req.thinking_enabled;
+                    pflash_stage_.active_max_output = job->req.max_output;
                     head_bypasses = (pick == 0) ? 0 : (head_bypasses + 1);
                 }
                 pflash_prepare(job);
@@ -569,6 +576,8 @@ private:
                 requeue_prepared(job);
                 {
                     std::lock_guard<std::mutex> lk(pflash_stage_.mu);
+                    pflash_stage_.has_active = false;
+                    pflash_stage_.active_prompt_tokens = 0;
                     if (pflash_stage_.inflight > 0) --pflash_stage_.inflight;
                 }
                 pflash_stage_.done_cv.notify_all();
@@ -826,9 +835,6 @@ private:
             perf.has_tools = req.tools.is_array() && !req.tools.empty();
             server_.status_.record_perf(perf);
         }
-        server_.status_.note_request_end(req.tools.is_array() && !req.tools.empty(),
-                                 s.emitter && !s.emitter->tool_calls().empty(),
-                                 s.client_disconnected);
 
         if (s.error) {
             if (!s.client_disconnected) {
@@ -879,6 +885,28 @@ private:
             if (s.completion_tokens > 0) {
                 server_.remember_tool_turn(req, s.gen_tokens, *s.emitter);
             }
+        }
+        // Record session-end thermal hint AFTER emit_finish()/send_nonstream_response()
+        // populated emitter->tool_calls(), and skip orphans or batches where
+        // another live slot still carries tools.
+        if (!s.capture_orphan) {
+            bool other_live_has_tools = false;
+            for (int i = 0; i < n_slots_; ++i) {
+                if (i == idx) continue;
+                const SchedSlot & other = slots_[(size_t)i];
+                if (other.job && !other.finished && !other.capture_orphan &&
+                    other.job->req.tools.is_array() && !other.job->req.tools.empty()) {
+                    other_live_has_tools = true;
+                    break;
+                }
+            }
+            const bool made_tool_calls = s.emitter &&
+                (s.emitter->finish_reason() == "tool_calls" || !s.emitter->tool_calls().empty());
+            server_.status_.note_request_end(
+                req.tools.is_array() && !req.tools.empty(),
+                made_tool_calls,
+                s.client_disconnected,
+                other_live_has_tools);
         }
 
         const double elapsed_s = std::chrono::duration<double>(
@@ -1441,7 +1469,9 @@ private:
         s.budget = luce::common::ThinkingBudget(s.hook, s.n_gen_cap);
         live_slots_++;
         server_.load_.seat(job->waiting, live_slots_, engine_.kv_pool_tokens().free);
+        server_.status_.note_request_start(req.tools.is_array() && !req.tools.empty());
         publish_live_count();
+        publish_thermal_state();
         return AdmissionDisposition::Admitted;
     }
 
@@ -2206,16 +2236,9 @@ private:
         }
     }
 
-    void reap_finished_slots() {
-        service_drains();
-        for (int i = 0; i < n_slots_; i++) {
-            if (slots_[(size_t)i].job && slots_[(size_t)i].finished) {
-                retire_slot(i);
-            }
-        }
-        // Thermal hint: exact remaining work over the live slots, every few
-        // iterations (cheap: n_slots reads, one status write).
-        if (++thermal_progress_iter_ % 10 == 0 && live_slots_ > 0) {
+    void publish_thermal_state() {
+        // Live-slot remaining prefill/decode work.
+        if (live_slots_ > 0) {
             double remaining_decode = 0.0;
             int remaining_prefill = 0;
             for (int i = 0; i < n_slots_; i++) {
@@ -2223,9 +2246,21 @@ private:
                 if (!s.job || s.finished) continue;
                 const ParsedRequest & req = s.job->req;
                 if (s.prefilling) {
-                    remaining_prefill += (std::max)(0,
-                        (int)req.prompt_tokens.size() - s.cached_prefix_tokens);
+                    int pleft = s.prompt_left;
+                    if (pleft == std::numeric_limits<int>::max()) {
+                        // Parked slot resumed via KV recompute.
+                        const size_t recompute = req.prompt_tokens.size() + s.gen_tokens.size();
+                        pleft = recompute > (size_t)std::numeric_limits<int>::max()
+                            ? std::numeric_limits<int>::max() : (int)recompute;
+                    }
+                    if (s.capture_orphan) {
+                        const int target = s.cache_capture.target_tokens();
+                        const int prompt_done = (std::max)(0, (int)req.prompt_tokens.size() - pleft);
+                        pleft = target > prompt_done ? (target - prompt_done) : 0;
+                    }
+                    if (pleft > 0) remaining_prefill += pleft;
                 }
+                if (s.capture_orphan) continue;  // orphans retire once capture finishes; no decode
                 const double expected = server_.status_.expected_completion_len(
                     req.thinking_enabled, req.max_output);
                 double left = expected - s.completion_tokens;
@@ -2237,6 +2272,50 @@ private:
             }
             server_.status_.set_concurrent_progress(remaining_decode, remaining_prefill);
         }
+
+        // Scheduler-held waiting work (already dequeued from HttpServer::queue_head_).
+        int wait_count = 0;
+        int wait_prompt = 0;
+        double wait_completion = 0.0;
+        auto add_waiting = [&](const ParsedRequest & req, int skip_prefix) {
+            ++wait_count;
+            const int rem_p = (std::max)(0, (int)req.prompt_tokens.size() - skip_prefix);
+            wait_prompt += rem_p;
+            wait_completion += server_.status_.expected_completion_len(
+                req.thinking_enabled, req.max_output);
+        };
+        if (deferred_.job) {
+            add_waiting(deferred_.job->req, 0);
+        }
+        for (const ServerJob * loading : disk_loading_) {
+            if (loading) add_waiting(loading->req, 0);
+        }
+        for (const PrefixWaiter & w : prefix_waiters_) {
+            if (w.job) add_waiting(w.job->req, w.cut);
+        }
+        {
+            std::lock_guard<std::mutex> lk(pflash_stage_.mu);
+            for (const ServerJob * pj : pflash_stage_.jobs) {
+                if (pj) add_waiting(pj->req, 0);
+            }
+            if (pflash_stage_.has_active) {
+                ++wait_count;
+                wait_prompt += (std::max)(0, pflash_stage_.active_prompt_tokens);
+                wait_completion += server_.status_.expected_completion_len(
+                    pflash_stage_.active_thinking, pflash_stage_.active_max_output);
+            }
+        }
+        server_.status_.set_scheduler_waiting(wait_count, wait_prompt, wait_completion);
+    }
+
+    void reap_finished_slots() {
+        service_drains();
+        for (int i = 0; i < n_slots_; i++) {
+            if (slots_[(size_t)i].job && slots_[(size_t)i].finished) {
+                retire_slot(i);
+            }
+        }
+        publish_thermal_state();
     }
 
     // ── Shutdown ────────────────────────────────────────────────────────────
@@ -2291,6 +2370,7 @@ private:
         while (ServerJob * queued = server_.take_queued_job()) {
             fail_shutdown_job(queued);
         }
+        server_.status_.set_scheduler_waiting(0, 0, 0.0);
     }
 };
 

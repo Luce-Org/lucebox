@@ -28,18 +28,22 @@ void validate_message_structure(const nlohmann::json & messages) {
         }
     }
 }
-// A model's image placeholder (e.g. Qwen's <|vision_start|><|image_pad|><|vision_end|>)
-// can legitimately appear in conversation history (assistant text, tool output,
-// code samples). The chat codec treats the exact marker as a control-token
-// image slot, so neutralize occurrences in client text with a zero-width space
-// after '<' instead of rejecting the whole request. Image parts inserted by
-// the server later carry the exact marker and become control tokens as usual.
+// A model's image placeholder (e.g. Qwen's <|vision_start|><|image_pad|><|vision_end|>
+// or NemoChonk's [IMG]) can legitimately appear in conversation history
+// (assistant text, tool output, code samples). The chat codec treats the exact
+// marker as a control-token image slot, so neutralize occurrences in client
+// text with a zero-width space after the first byte instead of rejecting the
+// whole request. Image parts inserted by the server later carry the exact
+// marker and become control tokens as usual.
 void neutralize_placeholders(nlohmann::json & value, std::string_view placeholder, size_t depth = 0) {
     require(depth <= 64, "image message nesting exceeds 64 levels");
     if (value.is_string()) {
         std::string & text = value.get_ref<std::string &>();
         size_t pos = 0;
         while ((pos = text.find(placeholder, pos)) != std::string::npos) {
+            if (placeholder.size() < 2) {
+                throw std::invalid_argument("text contains the reserved image placeholder");
+            }
             text.insert(pos + 1, "\xe2\x80\x8b");
             pos += placeholder.size() + 3;
         }
@@ -47,11 +51,24 @@ void neutralize_placeholders(nlohmann::json & value, std::string_view placeholde
         for (auto & child : value) neutralize_placeholders(child, placeholder, depth + 1);
     }
 }
-// A placeholder can be split across adjacent text parts of one content array
-// when the parts are joined with no separator. Merge such runs so the marker is
-// seen before neutralization.
+// A placeholder can be split across text parts of one content array when the
+// parts are joined with no separator — including across ignored non-text parts
+// (e.g. input_audio) that normalize_chat_messages drops before concatenating
+// the remaining text parts. Merge any text-part sequence between image parts
+// whose effective concatenation contains the placeholder so neutralization
+// catches it.
 void merge_placeholder_text_runs(nlohmann::json & messages, std::string_view placeholder) {
     if (!messages.is_array()) return;
+    auto is_text = [](const nlohmann::json & p) {
+        if (!p.is_object() || !p.contains("type") || !p["type"].is_string()) return false;
+        const auto & t = p["type"].get_ref<const std::string &>();
+        return t == "text" || t == "input_text" || t == "output_text";
+    };
+    auto is_image = [](const nlohmann::json & p) {
+        if (!p.is_object() || !p.contains("type") || !p["type"].is_string()) return false;
+        const auto & t = p["type"].get_ref<const std::string &>();
+        return t == "image_url" || t == "image" || t == "input_image";
+    };
     for (auto & message : messages) {
         if (!message.is_object() || !message.contains("content")) continue;
         auto & content = message["content"];
@@ -59,23 +76,34 @@ void merge_placeholder_text_runs(nlohmann::json & messages, std::string_view pla
         nlohmann::json rebuilt = nlohmann::json::array();
         size_t i = 0;
         while (i < content.size()) {
-            const auto & part = content[i];
-            auto is_text = [](const nlohmann::json & p) {
-                if (!p.is_object() || !p.contains("type") || !p["type"].is_string()) return false;
-                const auto & t = p["type"].get_ref<const std::string &>();
-                return t == "text" || t == "input_text" || t == "output_text";
-            };
-            if (!is_text(part)) { rebuilt.push_back(part); ++i; continue; }
+            if (is_image(content[i])) {
+                rebuilt.push_back(content[i]);
+                ++i;
+                continue;
+            }
+            // Gather the segment up to the next image part (or end of array).
             size_t j = i;
+            size_t first_text = std::string::npos;
+            size_t text_count = 0;
             std::string combined;
-            while (j < content.size() && is_text(content[j])) {
-                combined += content[j].value("text", std::string());
+            while (j < content.size() && !is_image(content[j])) {
+                if (is_text(content[j])) {
+                    if (first_text == std::string::npos) first_text = j;
+                    combined += content[j].value("text", std::string());
+                    ++text_count;
+                }
                 ++j;
             }
-            if (combined.find(placeholder) != std::string::npos) {
-                nlohmann::json merged = content[i];
-                merged["text"] = std::move(combined);
-                rebuilt.push_back(std::move(merged));
+            if (text_count > 1 && combined.find(placeholder) != std::string::npos) {
+                for (size_t k = i; k < j; ++k) {
+                    if (k == first_text) {
+                        nlohmann::json merged = content[k];
+                        merged["text"] = std::move(combined);
+                        rebuilt.push_back(std::move(merged));
+                    } else if (!is_text(content[k])) {
+                        rebuilt.push_back(content[k]);
+                    }
+                }
             } else {
                 for (size_t k = i; k < j; ++k) rebuilt.push_back(content[k]);
             }

@@ -154,7 +154,7 @@ static void print_usage(const char * prog) {
         "                       the preceding --lora, or as default when given before --lora)\n"
         "  --ple <path>         Standalone per-layer n-gram (engram) table GGUF (qwen4exp)\n"
         "  --mmproj <path>      Vision projector GGUF: enables image input (Qwen3.5/3.8/4, DS4V, NemoChonk)\n"
-        "  --mmproj-device hip:N  Run the image encoder on another GPU (DS4V, NemoChonk)\n"
+        "  --mmproj-device hip:N  Run the image encoder on another GPU (DS4V one-GPU layout, NemoChonk)\n"
         "  --max-request-images <N> Max images per request (default: 16; 0 = unlimited;\n"
         "                       larger image-heavy requests use more encoder scratch, image\n"
         "                       tokens, and prefill time for concurrent text streams)\n"
@@ -191,9 +191,9 @@ static void print_usage(const char * prog) {
         "                                 --list-devices. Env: LUCE_TARGET_DEVICE\n"
         "  --draft-device <backend:gpu>   Draft device (default: auto:0; DeepSeek4\n"
         "                                 and --target-device auto: the target GPU)\n"
-        "  --expert-device <backend:gpu>  DeepSeek4, Qwen3.8-Flash-Next, Qwen4: keep dense\n"
-        "                                 work and hot/replica experts on the target and\n"
-        "                                 run remaining/split routed experts on this GPU\n"
+        "  --expert-device <backend:gpu>  DeepSeek4, Qwen3.8-Flash-Next, Qwen4, Inkling2,\n"
+        "                                 NemoChonk: keep dense work and hot/replica experts on\n"
+        "                                 the target and run remaining/split routed experts on this GPU\n"
         "  --draft-ipc-bin <path>         Remote backend IPC daemon for mixed backends\n"
         "  --draft-ipc-work-dir <path>    Remote draft IPC scratch directory\n"
         "  --draft-ipc-ring-cap <N>       Remote draft feature ring capacity\n"
@@ -432,7 +432,8 @@ static void print_usage(const char * prog) {
         "  --chat-codec <name>          Render the model's official template to tokens\n"
         "                               (qwen4: Qwen4; qwen3.8: Qwen3.8 27B and\n"
         "                               Flash-Next; qwen3.6: Qwen3.6; qwen3.5: Qwen3.5;\n"
-        "                               deepseek4.1, deepseek4: DeepSeek V4.1 and V4 Flash).\n"
+        "                               deepseek4.1, deepseek4: DeepSeek V4.1 and V4 Flash;\n"
+        "                               inkling2: Inkling 2; nemochonk: Mistral 5 Nano).\n"
         "                               Default: the\n"
         "                               model card's codec, else the arch's; none: the\n"
         "                               built-in renderer (Gemma 4, Laguna and\n"
@@ -594,7 +595,9 @@ static int parse_model_options(int argc, char ** argv, ModelOptions & model,
     for (int i = 2; i < argc; i++) {
         const std::string option = argv[i];
         if (!first_model &&
-            (option == "--host" || option == "--port" || option == "--no-cors" || option == "--routing-queue-limit")) {
+            (option == "--host" || option == "--port" || option == "--no-cors" ||
+             option == "--routing-queue-limit" || option == "--thermal-hint-file" ||
+             option == "--thermal-hint-interval-ms")) {
             std::fprintf(stderr, "[server] %s belongs in the first model block: there is one listener\n", argv[i]);
             return 2;
         }
@@ -2631,16 +2634,6 @@ static int load_model(ModelOptions & model, LoadedModel & loaded, bool multi_mod
                              "pass one\n");
         return 1;
     }
-    // NemoChonk ships its chat template inside the GGUF metadata; use it when
-    // no codec or explicit template was chosen.
-    if (!chat_codec_set && sconfig.chat_codec.empty() && sconfig.chat_template_src.empty() &&
-        general_arch == "nemochonk" && !tokenizer.chat_template().empty()) {
-        sconfig.chat_template_src = tokenizer.chat_template();
-        sconfig.chat_template_path = backend_model.path + " (tokenizer.chat_template)";
-        std::fprintf(stderr,
-            "[server] loaded chat template from GGUF tokenizer.chat_template (%zu bytes)\n",
-            sconfig.chat_template_src.size());
-    }
     if (!sconfig.chat_codec.empty()) {
         std::fprintf(stderr, "[server] chat codec %s renders the prompt\n",
                      make_chat_codec(sconfig.chat_codec)->id().c_str());
@@ -3592,6 +3585,8 @@ int main(int argc, char ** argv) {
         option.sconfig.port = listener_config.port;
         option.sconfig.enable_cors = listener_config.enable_cors;
         option.sconfig.routing_queue_limit = listener_config.routing_queue_limit;
+        option.sconfig.thermal_hint_file = listener_config.thermal_hint_file;
+        option.sconfig.thermal_hint_interval_ms = listener_config.thermal_hint_interval_ms;
     }
     std::fprintf(stderr, "[server] load balancing %s; primary=%s target=%s\n",
         load_balancing ? "enabled" : "disabled", options.front().sconfig.model_name.c_str(),

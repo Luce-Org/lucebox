@@ -5,6 +5,7 @@
 // regex pattern without pulling in a regex library.
 
 #include "tokenizer.h"
+#include "unicode_tables.h"
 
 #include "gguf.h"
 
@@ -158,7 +159,7 @@ static bool is_unicode_number(uint32_t cp);
 // alternative in that regex and runs a second Split(\p{N}) pass, putting the
 // digits left in the gaps one character per piece; TEKKEN_NUM3 groups digit
 // runs right-aligned in threes.
-static std::vector<std::string> pre_tokenize_tekken(const std::string & text, bool num3) {
+std::vector<std::string> Tokenizer::pre_tokenize_tekken(const std::string & text, bool num3) {
     std::vector<std::string> pieces;
     const char * s = text.data();
     const size_t len = text.size();
@@ -169,10 +170,9 @@ static std::vector<std::string> pre_tokenize_tekken(const std::string & text, bo
         return utf8_decode(s + p, len - p, cl);
     };
     auto is_lm = [](uint32_t c) {
-        // is_letter() spans a few blocks that also hold decimal digits
-        // (Arabic-Indic U+0660.., Devanagari U+0966..); \p{L} and \p{N}
-        // are disjoint in llama.cpp's Unicode flags, so numbers win here.
-        return !is_unicode_number(c) && (is_letter(c) || is_mark(c));
+        // Exact Unicode \p{L} and \p{M} property tables (Unicode 16.0),
+        // matching llama.cpp's Unicode flags and Hugging Face tokenizers.
+        return is_unicode_letter(c) || is_unicode_mark(c);
     };
     auto is_upperish = [&](uint32_t c) {
         return is_lm(c) && !(c >= 'a' && c <= 'z');
@@ -183,7 +183,7 @@ static std::vector<std::string> pre_tokenize_tekken(const std::string & text, bo
     // [^\r\n\p{L}\p{N}]: marks are allowed as the one-char prefix.
     auto is_prefix = [](uint32_t c) {
         return c != '\r' && c != '\n' &&
-               !is_letter(c) && !is_unicode_number(c);
+               !is_unicode_letter(c) && !is_unicode_number(c);
     };
 
     // Match U* L+ (alt 1) or U+ L* (alt 2) at q, which must begin a
@@ -222,16 +222,9 @@ static std::vector<std::string> pre_tokenize_tekken(const std::string & text, bo
         }
         // Alt 1 backtracking: U* ends at the last lowerish char it took.
         if (last_lower_end > 0) return last_lower_end;
-        // Alt 1 failed; alt 2 needs at least one upperish char.
-        if (p == q) return q;
-        size_t e = p;
-        while (e < len) {
-            int el = 0;
-            const uint32_t ec = decode_at(e, &el);
-            if (!is_lowerish(ec)) break;
-            e += el;
-        }
-        return e;
+        // Alt 1 failed; alt 2 (U+ L*) needs at least one upperish char.
+        // Note: any following L-matching char was already handled by alt 1 above.
+        return p;
     };
 
     while (pos < len) {
@@ -306,7 +299,7 @@ static std::vector<std::string> pre_tokenize_tekken(const std::string & text, bo
                 qc = decode_at(q, &ql);
             }
             const size_t punc_start = q;
-            while (q < len && !is_whitespace(qc) && !is_letter(qc) &&
+            while (q < len && !is_whitespace(qc) && !is_unicode_letter(qc) &&
                    !is_unicode_number(qc)) {
                 q += ql;
                 qc = decode_at(q, &ql);
@@ -1022,10 +1015,10 @@ bool Tokenizer::load_from_gguf(const char * model_path) {
                    std::strcmp(pre, "joyai-llm") == 0) {
             // llama.cpp's DEEPSEEK3_LLM / JOYAI_LLM pre types.
             pre_type_ = PreTokenizer::DEEPSEEK3;
-        } else if (pre && (std::strcmp(pre, "tekken") == 0 ||
-                           std::strcmp(pre, "pixtral") == 0)) {
+        } else if (std::strcmp(pre, "tekken") == 0 ||
+                   std::strcmp(pre, "pixtral") == 0) {
             pre_type_ = PreTokenizer::TEKKEN;
-        } else if (pre && std::strcmp(pre, "tekken-num3") == 0) {
+        } else if (std::strcmp(pre, "tekken-num3") == 0) {
             pre_type_ = PreTokenizer::TEKKEN_NUM3;
         } else {
             pre_type_ = PreTokenizer::QWEN2;

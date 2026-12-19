@@ -20,8 +20,14 @@ NemochonkBatchEngine::NemochonkBatchEngine(NemochonkBackend & backend)
 NemochonkBatchEngine::~NemochonkBatchEngine() {
     for (Checkpoint & checkpoint : checkpoints_) free_checkpoint(checkpoint);
     if (cache1_ready_) {
-        free_nemochonk_cache(cache1_);
+        free_nemochonk_cache(cache1_, owner_.expert_backend_);
         cache1_ready_ = false;
+    }
+}
+
+void NemochonkBatchEngine::clear_stable_graphs() {
+    if (cache1_ready_) {
+        clear_nemochonk_stable_graphs(cache1_, owner_.backend_, owner_.expert_backend_);
     }
 }
 
@@ -255,6 +261,12 @@ PrefixStoreEvent NemochonkBatchEngine::capture_inline_prefix(
         return event;
     }
     Slot & s = slots_[slot];
+    if (s.has_images && (s.first_image_begin <= 0 ||
+                         ticket.checkpoint.tokens > s.first_image_begin)) {
+        event.error = "prefix capture crosses an image token";
+        event.elapsed_us = elapsed_us();
+        return event;
+    }
     NemochonkCache & cache = cache_of(slot);
     if (cache.cur_pos != ticket.checkpoint.tokens ||
         s.prefill_pos != ticket.checkpoint.tokens ||
@@ -287,7 +299,10 @@ bool NemochonkBatchEngine::arm_followup_capture(
     if (slot < 0 || slot >= kSlots || !slots_[slot].occupied) return false;
     if (!ticket.valid() || checkpoint_index(ticket.checkpoint) < 0) return false;
     Slot & s = slots_[slot];
-    if (s.has_images) return false;
+    if (s.has_images && (s.first_image_begin <= 0 ||
+                         ticket.checkpoint.tokens > s.first_image_begin)) {
+        return false;
+    }
     if (ticket.checkpoint.tokens <= restored_tokens ||
         ticket.checkpoint.tokens <= s.prefill_pos ||
         ticket.checkpoint.tokens > (int) s.prompt.size()) return false;
@@ -298,7 +313,7 @@ bool NemochonkBatchEngine::arm_followup_capture(
 BatchEngine::AdmitResult NemochonkBatchEngine::admit_with_prefix(
         uint64_t request_id, const std::vector<int32_t> & prompt,
         const SamplerCfg & sampler, const PrefixStorePlan & plan) {
-    AdmitResult result = admit_impl(request_id, prompt, sampler, {}, false);
+    AdmitResult result = admit_impl(request_id, prompt, sampler);
     if (result.status != AdmitResult::Status::admitted) return result;
     auto apply_plan = [&](int slot) {
         Slot & s = slots_[slot];
@@ -332,7 +347,7 @@ BatchEngine::AdmitResult NemochonkBatchEngine::admit_with_prefix(
             if (index >= 0) discard_prefix_store(plan.restore);
             reset_slot_state(slot);
             slots_[slot].occupied = false;
-            result = admit_impl(request_id, prompt, sampler, {}, false);
+            result = admit_impl(request_id, prompt, sampler);
             if (result.status != AdmitResult::Status::admitted) return result;
             slot = result.slot;
             apply_plan(slot);
@@ -352,6 +367,7 @@ bool NemochonkBatchEngine::slot_committed_history(
         int slot, std::vector<int32_t> & out) const {
     if (slot < 0 || slot >= kSlots || !slots_[slot].occupied) return false;
     const Slot & s = slots_[slot];
+    if (s.has_images) return false;
     const size_t committed_gen = s.history.empty() ? 0 : s.history.size() - 1;
     const int pos = cache_of(slot).cur_pos;
     if (pos != (int) s.prompt.size() + (int) committed_gen) return false;
@@ -409,7 +425,7 @@ int NemochonkBatchEngine::max_context() const {
 }
 
 bool NemochonkBatchEngine::supports_images() const {
-    return owner_.image_input_;
+    return owner_.image_input_ && owner_.vision_ != nullptr;
 }
 
 bool NemochonkBatchEngine::token_is_eos(int32_t token) const {
@@ -433,6 +449,7 @@ void NemochonkBatchEngine::reset_slot_state(int slot) {
     s.image_handle.reset();
     s.image_rows = NemochonkImageRows{};
     s.has_images = false;
+    s.first_image_begin = -1;
     s.prefill_cuts.clear();
     s.pending_capture = {};
 
@@ -448,7 +465,7 @@ void NemochonkBatchEngine::reset_slot_state(int slot) {
 BatchEngine::AdmitResult NemochonkBatchEngine::admit(
         uint64_t request_id, const std::vector<int32_t> & prompt,
         const SamplerCfg & sampler) {
-    return admit_impl(request_id, prompt, sampler, {}, false);
+    return admit_impl(request_id, prompt, sampler);
 }
 
 BatchEngine::AdmitResult NemochonkBatchEngine::admit_bounded(
@@ -456,21 +473,53 @@ BatchEngine::AdmitResult NemochonkBatchEngine::admit_bounded(
         const SamplerCfg & sampler, int max_new_tokens, const AdmitMeta & meta) {
     (void) max_new_tokens;
     (void) meta;
-    return admit_impl(request_id, prompt, sampler, {}, false);
+    return admit_impl(request_id, prompt, sampler);
 }
 
 BatchEngine::AdmitResult NemochonkBatchEngine::admit_images(
         uint64_t request_id, const std::vector<int32_t> & prompt,
         const SamplerCfg & sampler, const ImagePromptHandle & images,
         const PrefixStorePlan * prefix) {
-    (void) prefix;
-    return admit_impl(request_id, prompt, sampler, images, true);
+    AdmitResult refused;
+    refused.status = AdmitResult::Status::failed;
+    if (!supports_images()) {
+        refused.error = "this model was started without --mmproj";
+        return refused;
+    }
+    const auto * payload = dynamic_cast<const NemochonkImagePrompt *>(images.get());
+    if (!payload || payload->owner != &owner_ || !payload->matches(prompt)) {
+        refused.error = "image binding does not match this prompt";
+        return refused;
+    }
+    const int first_img = payload->first_image_begin();
+    const bool use_prefix = prefix && first_img > 0 &&
+        (prefix->restore.valid() || prefix->capture.valid()) &&
+        (!prefix->restore.valid() || prefix->restore.tokens <= first_img) &&
+        (!prefix->capture.valid() || prefix->capture.checkpoint.tokens <= first_img);
+    AdmitResult result = use_prefix
+        ? admit_with_prefix(request_id, prompt, sampler, *prefix)
+        : admit_impl(request_id, prompt, sampler);
+    if (result.status != AdmitResult::Status::admitted) return result;
+
+    std::string error;
+    NemochonkImageRows rows;
+    if (!owner_.encode_images(*payload, rows, error)) {
+        retire(result.slot);
+        refused.error = error.empty() ? "image encoding failed" : error;
+        return refused;
+    }
+    Slot & s = slots_[result.slot];
+    s.image_handle = images;
+    s.image_rows = std::move(rows);
+    s.image_rows.prompt = payload;
+    s.has_images = true;
+    s.first_image_begin = first_img;
+    return result;
 }
 
 BatchEngine::AdmitResult NemochonkBatchEngine::admit_impl(
         uint64_t request_id, const std::vector<int32_t> & prompt,
-        const SamplerCfg & sampler, const ImagePromptHandle & images,
-        bool has_images) {
+        const SamplerCfg & sampler) {
     AdmitResult result;
     int slot = -1;
     for (int i = 0; i < kSlots; ++i) {
@@ -491,18 +540,6 @@ BatchEngine::AdmitResult NemochonkBatchEngine::admit_impl(
         result.error = "prompt exceeds the NemoChonk context";
         return result;
     }
-    if (has_images) {
-        if (!owner_.image_input_) {
-            result.status = AdmitResult::Status::failed;
-            result.error = "this model was started without --mmproj";
-            return result;
-        }
-        if (!images) {
-            result.status = AdmitResult::Status::failed;
-            result.error = "image payload missing";
-            return result;
-        }
-    }
 
     reset_slot_state(slot);
     Slot & s = slots_[slot];
@@ -515,22 +552,6 @@ BatchEngine::AdmitResult NemochonkBatchEngine::admit_impl(
     s.mtp_ok = owner_.w_.mtp.present && cache_of(slot).mtp_k &&
                cache_of(slot).verify_rollback_ok && owner_.mtp_depth_ > 0;
 
-    if (has_images) {
-        const NemochonkImagePrompt * img =
-            static_cast<const NemochonkImagePrompt *>(images.get());
-        std::string error;
-        NemochonkImageRows rows;
-        if (!owner_.encode_images(*img, rows, error)) {
-            s.occupied = false;
-            result.status = AdmitResult::Status::failed;
-            result.error = error.empty() ? "image encoding failed" : error;
-            return result;
-        }
-        s.image_handle = images;
-        s.image_rows = std::move(rows);
-        s.has_images = true;
-    }
-
     result.status = AdmitResult::Status::admitted;
     result.slot = slot;
     return result;
@@ -542,6 +563,7 @@ void NemochonkBatchEngine::retire(int slot) {
     slots_[slot].image_handle.reset();
     slots_[slot].image_rows = NemochonkImageRows{};
     slots_[slot].has_images = false;
+    slots_[slot].first_image_begin = -1;
     slots_[slot].prefill_cuts.clear();
     slots_[slot].pending_capture = {};
 }
@@ -608,7 +630,9 @@ BatchEngine::PrefillOutput NemochonkBatchEngine::prefill_slot(int slot, int max_
     NemochonkCache & cache = cache_of(slot);
     const int total = (int) s.prompt.size();
     const int pos = s.prefill_pos;
-    int n = std::min({max_tokens, owner_.chunk_, total - pos});
+    const int adaptive = nemochonk_prefill_chunk_for_pos(
+        pos, owner_.chunk_, cache.max_ctx, cache.max_ctx_pad);
+    int n = std::min({max_tokens, adaptive, total - pos});
     for (int cut : s.prefill_cuts) {
         if (cut > pos) {
             n = std::min(n, cut - pos);
@@ -772,7 +796,7 @@ BatchEngine::DecodeOutput NemochonkBatchEngine::decode_mtp(
     const int n_embd = owner_.w_.n_embd;
     const int vocab = owner_.w_.n_vocab;
 
-    if (pos + k + 1 > cache.max_ctx || pos + k > cache.mtp_max_ctx) {
+    if (pos + k + 1 > cache.max_ctx || pos + k + 1 > cache.mtp_max_ctx) {
         return decode_ar(slot, input_token);
     }
 
@@ -793,9 +817,11 @@ BatchEngine::DecodeOutput NemochonkBatchEngine::decode_mtp(
                                  owner_.draft_sched_, owner_.w_, cache,
                                  pos + i, embed_buf.data(), cur_hidden.data(),
                                  best, d_hidden, nullptr)) {
-            out.failed = true;
-            out.error = luce_last_error();
-            return out;
+            std::fprintf(stderr, "[nemochonk-mtp] draft failed on slot %d; falling back to AR: %s\n",
+                         slot, luce_last_error());
+            s.mtp_ok = false;
+            s.pending_h.clear();
+            return decode_ar(slot, input_token);
         }
         dr[(size_t) i] = best;
         feed = best;
@@ -850,6 +876,10 @@ BatchEngine::DecodeOutput NemochonkBatchEngine::decode_mtp(
         j = i;
         if (sampled == dr[(size_t) i]) {
             ++accepted;
+            if (token_is_eos(sampled)) {
+                broke = true;
+                break;
+            }
             continue;
         }
         broke = true;

@@ -6,6 +6,8 @@
 #include "ggml-cuda.h"
 #include "ggml-cuda-gdn-chain.h"
 
+#include "ggml-cuda.h"
+
 #include <algorithm>
 #include <climits>
 #include <cstdio>
@@ -223,10 +225,7 @@ bool create_nemochonk_cache(ggml_backend_t backend, const NemoChonkWeights & w,
 
     out.buf = ggml_backend_alloc_ctx_tensors(out.ctx, backend);
     if (!out.buf) {
-        ggml_free(out.ctx);
-        out.ctx = nullptr;
-        out.k.clear(); out.v.clear(); out.indexer_k.clear();
-        out.state.clear(); out.conv.clear();
+        free_nemochonk_cache(out);
         return false;
     }
     ggml_backend_buffer_clear(out.buf, 0);
@@ -245,7 +244,39 @@ bool create_nemochonk_cache(ggml_backend_t backend, const NemoChonkWeights & w,
     return true;
 }
 
-void free_nemochonk_cache(NemochonkCache & c) {
+void clear_nemochonk_stable_graphs(NemochonkCache & c,
+                                   ggml_backend_t target_backend,
+                                   ggml_backend_t expert_backend) {
+    if (target_backend) ggml_backend_synchronize(target_backend);
+    if (expert_backend) ggml_backend_synchronize(expert_backend);
+    for (NemochonkCache::StableCtx & e : c.stable_ctxs) {
+        if (e.ctx) {
+            const void * base = ggml_get_mem_buffer(e.ctx);
+            const size_t size = ggml_get_mem_size(e.ctx);
+            if (base && size > 0) {
+                if (target_backend) {
+                    ggml_backend_cuda_graph_invalidate_range(target_backend, base, size);
+                }
+                if (expert_backend) {
+                    ggml_backend_cuda_graph_invalidate_range(expert_backend, base, size);
+                }
+            }
+        }
+        if (e.gallocr) {
+            ggml_gallocr_free((ggml_gallocr_t) e.gallocr);
+            e.gallocr = nullptr;
+        }
+        if (e.ctx) {
+            ggml_free(e.ctx);
+            e.ctx = nullptr;
+        }
+    }
+    c.stable_ctxs.clear();
+    c.sched_current.clear();
+}
+
+void free_nemochonk_cache(NemochonkCache & c, ggml_backend_t expert_backend) {
+    clear_nemochonk_stable_graphs(c, c.backend, expert_backend);
     if (c.buf) { ggml_backend_buffer_free(c.buf); c.buf = nullptr; }
     if (c.ctx) { ggml_free(c.ctx); c.ctx = nullptr; }
     c.k.clear(); c.v.clear(); c.indexer_k.clear();
@@ -255,11 +286,6 @@ void free_nemochonk_cache(NemochonkCache & c) {
     c.spec_slot0 = nullptr;
     c.spec_log.clear(); c.spec_conv.clear(); c.spec_conv_rows.clear();
     c.verify_rollback_ok = false;
-    for (NemochonkCache::StableCtx & e : c.stable_ctxs) {
-        if (e.gallocr) ggml_gallocr_free((ggml_gallocr_t) e.gallocr);
-        if (e.ctx) ggml_free(e.ctx);
-    }
-    c.stable_ctxs.clear();
     c.backend = nullptr;
     c.cur_pos = 0;
 }

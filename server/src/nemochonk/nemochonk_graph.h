@@ -25,8 +25,10 @@ constexpr int kNemochonkGraphNodes = 32768;
 size_t nemochonk_prefill_mem_budget_bytes();
 
 // Effective chunk width for a chunk starting at absolute position `pos0`,
-// bounded by `want`; depends only on `pos0` (plus the cache geometry) so cold
-// and restored prefills cut chunks at identical boundaries.
+// bounded by `want`. Depends on `pos0`, `want`, and the cache geometry, so
+// callers must pass their fixed configured chunk width as `want` (not the
+// remaining prompt length) to keep cold and restored prefills cutting at
+// identical boundaries.
 int nemochonk_prefill_chunk_for_pos(int pos0, int want, int max_ctx, int max_ctx_pad);
 
 // Build and run one forward pass of `n_tokens` tokens starting at absolute

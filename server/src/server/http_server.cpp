@@ -56,6 +56,7 @@
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
+#include <filesystem>
 #include <system_error>
 #include <cstdlib>
 #include <cstring>
@@ -1272,7 +1273,7 @@ void apply_no_thinking_sampler_defaults(const json & body,
         const bool min_p_set = non_null_request_field(body, "min_p") != nullptr ||
             (body.contains("extra_body") && body["extra_body"].is_object() &&
              non_null_request_field(body["extra_body"], "min_p") != nullptr);
-        if (!min_p_set) sampler.min_p = no_thinking.min_p;
+        if (!min_p_set) sampler.min_p = (std::max)(0.0f, no_thinking.min_p);
     }
     if (no_thinking.has_presence_penalty &&
         !non_null_request_field(body, "presence_penalty")) {
@@ -2508,9 +2509,6 @@ int HttpServer::run(const std::vector<HttpServer *> & models) {
 
     if (models_.empty()) {
         if (!start_worker()) return 1;
-        if (!config_.thermal_hint_file.empty()) {
-            thermal_hint_thread_ = std::thread([this]() { thermal_hint_writer_loop(); });
-        }
     } else {
         for (size_t i = 0; i < models_.size(); ++i) {
             if (!models_[i].server->start_worker()) {
@@ -2519,6 +2517,9 @@ int HttpServer::run(const std::vector<HttpServer *> & models) {
                 return 1;
             }
         }
+    }
+    if (!config_.thermal_hint_file.empty()) {
+        thermal_hint_thread_ = std::thread([this]() { thermal_hint_writer_loop(); });
     }
 
     // Accept loop.
@@ -2597,6 +2598,7 @@ int HttpServer::run(const std::vector<HttpServer *> & models) {
     for (auto & model : models_) stop_worker(model.server);
     engine_.stop_serving();
     for (auto & model : models_) model.server->engine_.stop_serving();
+    if (thermal_hint_thread_.joinable()) thermal_hint_thread_.join();
     // The serving thread is gone: residency operations still queued never run.
     cancel_queued_residency_ops();
 
@@ -3640,7 +3642,9 @@ bool HttpServer::render_messages_to_text(
         if (config_.arch == "qwen4exp") {
             template_effort = qwen4exp_template_effort(req.reasoning_effort);
         } else if (config_.arch == "nemochonk") {
-            template_effort = nemochonk_template_effort(req.reasoning_effort);
+            template_effort = req.thinking_enabled
+                ? nemochonk_template_effort(req.reasoning_effort)
+                : std::string("low");
         }
         try {
             rendered = render_chat_template_jinja(
@@ -7598,11 +7602,13 @@ json HttpServer::memory_json() const {
 }
 
 bool HttpServer::think_tags_are_tokens() const {
-    // NemoChonk has no chat codec (it renders through its GGUF Jinja template)
-    // but its [THINK]/[/THINK] control tokens are still thinking boundaries.
+    // NemoChonk uses [THINK]/[/THINK] control tokens as thinking boundaries
+    // (think_close_token checks "</think>", so arch/codec match explicitly).
     return config_.arch == "nemochonk" ||
         (chat_codec_ &&
-         (think_close_token(tokenizer_) >= 0 || chat_codec_->id().rfind("inkling2/", 0) == 0));
+         (think_close_token(tokenizer_) >= 0 ||
+          chat_codec_->id().rfind("inkling2/", 0) == 0 ||
+          chat_codec_->id().rfind("nemochonk/", 0) == 0));
 }
 
 bool HttpServer::save_generated_turn(
@@ -8603,7 +8609,7 @@ void HttpServer::release_serial_slot(ServerJob * job) {
 
 // ─── Job queue ──────────────────────────────────────────────────────────
 
-json HttpServer::thermal_hint_json() {
+ServerStatus::ThermalHint HttpServer::thermal_hint_single() {
     int queued = 0, queued_prompt_tokens = 0;
     double queued_completion_tokens = 0.0;
     {
@@ -8615,26 +8621,97 @@ json HttpServer::thermal_hint_json() {
                 j->req.thinking_enabled, j->req.max_output);
         }
     }
-    return ServerStatus::thermal_hint_to_json(
-        status_.thermal_hint(queued, queued_prompt_tokens, queued_completion_tokens));
+    int sched_wait = 0, sched_prompt = 0;
+    double sched_comp = 0.0;
+    status_.scheduler_waiting_snapshot(sched_wait, sched_prompt, sched_comp);
+    queued += sched_wait;
+    queued_prompt_tokens += sched_prompt;
+    queued_completion_tokens += sched_comp;
+    return status_.thermal_hint(queued, queued_prompt_tokens, queued_completion_tokens);
+}
+
+json HttpServer::thermal_hint_json() {
+    if (models_.empty()) {
+        return ServerStatus::thermal_hint_to_json(thermal_hint_single());
+    }
+    // Multi-model routing mode: aggregate across every routed model plus
+    // requests waiting at the routing gate.
+    ServerStatus::ThermalHint agg;
+    bool saw_prefill = false, saw_decode = false, saw_mixed = false;
+    bool all_session_over = true;
+    double sum_prefill_tps = 0.0;
+    double sum_decode_tps = 0.0;
+    double max_comp_len = 0.0;
+    for (const auto & m : models_) {
+        const ServerStatus::ThermalHint h = m.server->thermal_hint_single();
+        agg.active += h.active;
+        agg.queued += h.queued;
+        agg.queued_prompt_tokens += h.queued_prompt_tokens;
+        if (h.known_s > agg.known_s) agg.known_s = h.known_s;
+        if (h.duty_60s > agg.duty_60s) agg.duty_60s = h.duty_60s;
+        if (h.agent_prior > agg.agent_prior) agg.agent_prior = h.agent_prior;
+        if (h.elapsed_s > agg.elapsed_s) agg.elapsed_s = h.elapsed_s;
+        sum_prefill_tps += h.prefill_tok_s;
+        sum_decode_tps += h.decode_tok_s;
+        if (h.completion_len > max_comp_len) max_comp_len = h.completion_len;
+        if (!h.session_over) all_session_over = false;
+        if (std::strcmp(h.phase, "mixed") == 0) saw_mixed = true;
+        else if (std::strcmp(h.phase, "prefill") == 0) saw_prefill = true;
+        else if (std::strcmp(h.phase, "decode") == 0) saw_decode = true;
+    }
+    int routing_waiters = 0;
+    {
+        std::lock_guard<std::mutex> lk(routing_mu_);
+        routing_waiters = routing_waiters_;
+    }
+    agg.queued += routing_waiters;
+    agg.prefill_tok_s = sum_prefill_tps > 0.0 ? sum_prefill_tps : ServerStatus::kDefaultPrefillTokS;
+    agg.decode_tok_s = sum_decode_tps > 0.0 ? sum_decode_tps : ServerStatus::kDefaultDecodeTokS;
+    agg.completion_len = max_comp_len > 0.0 ? max_comp_len : ServerStatus::kDefaultCompletionLen;
+    if (routing_waiters > 0) {
+        agg.known_s += (double)routing_waiters * agg.completion_len / agg.decode_tok_s;
+    }
+    if (saw_mixed || (saw_prefill && saw_decode)) agg.phase = "mixed";
+    else if (saw_prefill) agg.phase = "prefill";
+    else if (saw_decode) agg.phase = "decode";
+    else agg.phase = "idle";
+    agg.session_over = all_session_over && agg.active == 0 && routing_waiters == 0;
+    const double duty = agg.session_over
+        ? 0.0 : (agg.duty_60s > agg.agent_prior ? agg.duty_60s : agg.agent_prior);
+    agg.continuation_s = duty * (ServerStatus::kLookaheadS - agg.known_s > 0.0
+                                     ? ServerStatus::kLookaheadS - agg.known_s : 0.0);
+    agg.busy_s_ahead = agg.known_s + agg.continuation_s;
+    return ServerStatus::thermal_hint_to_json(agg);
 }
 
 void HttpServer::thermal_hint_writer_loop() {
     // Write-then-rename so a reader never sees a partial file; a failed write
-    // is logged once and retried on the next tick.
-    const std::string tmp = config_.thermal_hint_file + ".tmp";
+    // is logged once and retried on the next tick. std::filesystem::rename
+    // uses MoveFileExW(..., MOVEFILE_REPLACE_EXISTING) on Windows and atomic
+    // rename(2) on POSIX.
+    const std::filesystem::path dst(config_.thermal_hint_file);
+    const std::filesystem::path tmp(config_.thermal_hint_file + ".tmp");
     bool warned = false;
     while (!stopping_.load()) {
         const std::string body = thermal_hint_json().dump() + "\n";
         bool ok = false;
         {
-            std::ofstream ofs(tmp, std::ios::trunc);
-            ok = ofs && (ofs << body) && ofs.flush();
+            std::ofstream ofs(tmp, std::ios::binary | std::ios::trunc);
+            ofs << body;
+            ofs.flush();
+            ofs.close();
+            ok = !ofs.fail();
         }
-        ok = ok && std::rename(tmp.c_str(), config_.thermal_hint_file.c_str()) == 0;
+        std::error_code ec;
+        if (ok) {
+            std::filesystem::rename(tmp, dst, ec);
+            ok = !ec;
+        }
         if (!ok && !warned) {
-            std::fprintf(stderr, "[server] thermal hint: cannot write %s\n",
-                         config_.thermal_hint_file.c_str());
+            std::fprintf(stderr, "[server] thermal hint: cannot write %s%s%s\n",
+                         config_.thermal_hint_file.c_str(),
+                         ec ? ": " : "",
+                         ec ? ec.message().c_str() : "");
             warned = true;
         }
         for (int waited = 0; waited < config_.thermal_hint_interval_ms && !stopping_.load(); waited += 50) {

@@ -60,13 +60,17 @@ bool calc_size_preserved_ratio(int width, int height, int align,
         h_bar = std::max(align, round_by_factor((float) height, align));
     }
     if (max_pixels > 0 && (int64_t) h_bar * w_bar > max_pixels) {
-        const float beta = std::sqrt((float) height * width / (float) max_pixels);
-        h_bar = std::max(align, floor_by_factor(height / beta, align));
-        w_bar = std::max(align, floor_by_factor(width / beta, align));
+        const double beta = std::sqrt(((double) height * (double) width) / (double) max_pixels);
+        if (beta > 1.0) {
+            h_bar = std::max(align, floor_by_factor((float) ((double) height / beta), align));
+            w_bar = std::max(align, floor_by_factor((float) ((double) width / beta), align));
+        }
     } else if (min_pixels > 0 && (int64_t) h_bar * w_bar < min_pixels) {
-        const float beta = std::sqrt((float) min_pixels / ((float) height * width));
-        h_bar = ceil_by_factor(height * beta, align);
-        w_bar = ceil_by_factor(width * beta, align);
+        const double beta = std::sqrt((double) min_pixels / ((double) height * (double) width));
+        if (beta > 1.0) {
+            h_bar = ceil_by_factor((float) ((double) height * beta), align);
+            w_bar = ceil_by_factor((float) ((double) width * beta), align);
+        }
     }
     if (max_pixels > 0 && (int64_t) w_bar * h_bar > max_pixels) {
         const int short_edge = std::min(w_bar, h_bar);
@@ -258,6 +262,11 @@ struct PixtralVisionTower::Impl {
         config.merge = (int) merge;
         config.language_dimension = language_dimension;
         config.rope_theta = 10000.0f;
+        if (preproc_edge > (uint32_t) std::numeric_limits<int>::max() ||
+            image_size > (uint32_t) std::numeric_limits<int>::max()) {
+            error = "Pixtral preprocessing image size is too large";
+            return false;
+        }
         config.image_size = (int) image_size;
         config.image_longest_edge = (int) preproc_edge;
         const int64_t patch_area = (int64_t) patch * patch * merge * merge;
@@ -301,14 +310,17 @@ struct PixtralVisionTower::Impl {
         }
         mm_input_norm_w = need("mm.input_norm.weight", {d}, error);
         patch_merger_w = file.tensor("mm.patch_merger.weight");
-        if (!patch_merger_w || patch_merger_w->ne[0] != merged || patch_merger_w->ne[1] != d) {
+        if (!patch_merger_w || patch_merger_w->ne[0] != merged || patch_merger_w->ne[1] != d ||
+            patch_merger_w->ne[2] != 1 || patch_merger_w->ne[3] != 1) {
             if (error.empty()) error = "projector tensor is missing or has the wrong shape: mm.patch_merger.weight";
             return false;
         }
         mm_1_w = file.tensor("mm.1.weight");
         mm_2_w = file.tensor("mm.2.weight");
         if (!mm_1_w || !mm_2_w || mm_1_w->ne[0] != d ||
-            mm_2_w->ne[0] != mm_1_w->ne[1] || mm_2_w->ne[1] != config.language_dimension) {
+            mm_1_w->ne[2] != 1 || mm_1_w->ne[3] != 1 ||
+            mm_2_w->ne[0] != mm_1_w->ne[1] || mm_2_w->ne[1] != config.language_dimension ||
+            mm_2_w->ne[2] != 1 || mm_2_w->ne[3] != 1) {
             if (error.empty()) error = "projector MLP tensors are missing or have the wrong shape";
             return false;
         }
@@ -371,13 +383,17 @@ bool PixtralVisionTower::encode(const PixtralPixels & pixels, std::vector<float>
     const int d = c.dimension;
     const int head = d / c.heads;
 
-    ggml_init_params params{ggml_tensor_overhead() * GRAPH_NODES +
-                                ggml_graph_overhead_custom(GRAPH_NODES, false),
+    // Each ViT block adds ~34 tensors/nodes plus ~35 outside the loop; size
+    // dynamically from the validated block count so deeper projectors (up to
+    // 256 layers) never hit ggml's graph-node capacity assert.
+    const size_t graph_nodes = std::max<size_t>(GRAPH_NODES, 128 + m.blocks.size() * 48);
+    ggml_init_params params{ggml_tensor_overhead() * graph_nodes +
+                                ggml_graph_overhead_custom(graph_nodes, false),
                             nullptr, /*no_alloc=*/true};
     std::unique_ptr<ggml_context, ContextDeleter> owner(ggml_init(params));
     ggml_context * ctx = owner.get();
     if (!ctx) { error = "vision graph context allocation failed"; return false; }
-    ggml_cgraph * graph = ggml_new_graph_custom(ctx, GRAPH_NODES, false);
+    ggml_cgraph * graph = ggml_new_graph_custom(ctx, graph_nodes, false);
 
     ggml_tensor * image = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, pixels.width, pixels.height, 3, 1);
     ggml_tensor * pos_h = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, patches);
@@ -441,7 +457,10 @@ bool PixtralVisionTower::encode(const PixtralPixels & pixels, std::vector<float>
     // Append one [IMG_BREAK] row after each image row, then drop the trailing
     // one (matching llama.cpp's pixtral graph).
     ggml_tensor * tmp = ggml_reshape_3d(ctx, x, language_dim, p_x, p_y);
-    ggml_tensor * tok = ggml_repeat_4d(ctx, m.img_break, language_dim, 1, p_y, 1);
+    ggml_tensor * brk = m.img_break->type == GGML_TYPE_F32
+        ? m.img_break
+        : ggml_cast(ctx, m.img_break, GGML_TYPE_F32);
+    ggml_tensor * tok = ggml_repeat_4d(ctx, brk, language_dim, 1, p_y, 1);
     tmp = ggml_concat(ctx, tmp, tok, 1);
     x = ggml_view_2d(ctx, tmp, language_dim, tokens,
                      ggml_row_size(tmp->type, language_dim), 0);

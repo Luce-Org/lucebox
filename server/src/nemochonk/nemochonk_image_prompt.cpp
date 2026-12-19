@@ -1,5 +1,7 @@
 #include "nemochonk_image_prompt.h"
 
+#include <limits>
+
 namespace luce::common {
 
 bool nemochonk_expand_image_tokens(std::vector<int32_t> & tokens,
@@ -18,7 +20,19 @@ bool nemochonk_expand_image_tokens(std::vector<int32_t> & tokens,
             error = "image has no tokens";
             return false;
         }
-        total += (uint64_t) slot.prompt_tokens();
+        const uint64_t cols = (uint64_t) slot.columns;
+        const uint64_t rows = (uint64_t) slot.rows;
+        if (cols > (uint64_t) std::numeric_limits<int>::max() / rows) {
+            error = "image token grid overflows limit";
+            return false;
+        }
+        const uint64_t slot_tokens = cols * rows + rows;
+        if (slot_tokens > (uint64_t) std::numeric_limits<int>::max() ||
+            slot_tokens > std::numeric_limits<uint64_t>::max() - total) {
+            error = "prompt with images exceeds token limit";
+            return false;
+        }
+        total += slot_tokens;
     }
     if (total > max_tokens) {
         error = "prompt with images needs " + std::to_string(total) + " tokens, the limit is " +

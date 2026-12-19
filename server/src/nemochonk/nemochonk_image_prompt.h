@@ -29,9 +29,16 @@ struct NemochonkImageSlot {
     int columns = 0, rows = 0;  // merged token grid across and down
 
     // Vision rows written at this slot ([IMG] patches and [IMG_BREAK] rows).
-    int embed_tokens() const { return columns * rows + rows - 1; }
+    int embed_tokens() const {
+        return (int) ((int64_t) columns * rows + rows - 1);
+    }
     // Prompt tokens the slot occupies, including the trailing [IMG_END].
-    int prompt_tokens() const { return columns * rows + rows; }
+    int prompt_tokens() const {
+        return (int) ((int64_t) columns * rows + rows);
+    }
+    uint64_t prompt_tokens_u64() const {
+        return (uint64_t) columns * (uint64_t) rows + (uint64_t) rows;
+    }
 };
 
 // `tokens` holds one [IMG] marker per image, in order. Each marker expands to
@@ -47,6 +54,9 @@ class NemochonkImagePrompt final : public ImagePromptPayload {
 public:
     bool matches(const std::vector<int32_t> & tokens) const override {
         return tokens == expanded_tokens;
+    }
+    int first_image_begin() const override {
+        return slots.empty() ? -1 : slots.front().begin;
     }
 
     const void * owner = nullptr;

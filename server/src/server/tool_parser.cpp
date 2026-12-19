@@ -78,7 +78,6 @@ static const char TOOL_CODE_OPEN[] = "<tool_code>";
 static const char ATTRIBUTE_PARAMETER_OPEN[] = "<parameter name=";
 static const char ARG_KEY_OPEN[] = "<arg_key>";
 static const char INKLING_TOOL_OPEN[] = "<|content_invoke_tool_json|>";
-static const char MISTRAL_TOOL_CALLS_OPEN[] = "[TOOL_CALLS]";
 
 // Parameter names may start with '-': Claude Code's Grep takes -i, -n, -A, -B
 // and -C, and a call whose names no pattern matches is dropped whole.
@@ -174,7 +173,8 @@ std::vector<std::string> tool_call_openers(const json & tools) {
 }
 
 bool find_tool_syntax_start(const std::string & text, const json & tools,
-                            size_t & pos) {
+                            size_t & pos,
+                            const std::vector<std::string> & extra_openers) {
     size_t found = std::string::npos;
     size_t idx = text.find('<');
     while (idx != std::string::npos) {
@@ -216,10 +216,12 @@ bool find_tool_syntax_start(const std::string & text, const json & tools,
         }
         idx = text.find('<', idx + 1);
     }
-    const size_t mistral = text.find(MISTRAL_TOOL_CALLS_OPEN);
-    if (mistral != std::string::npos && (found == std::string::npos || mistral < found)) {
-        pos = mistral;
-        return true;
+    for (const std::string & extra : extra_openers) {
+        if (extra.empty()) continue;
+        const size_t at = text.find(extra);
+        if (at != std::string::npos && (found == std::string::npos || at < found)) {
+            found = at;
+        }
     }
     if (found != std::string::npos) {
         pos = found;
@@ -228,7 +230,8 @@ bool find_tool_syntax_start(const std::string & text, const json & tools,
     return false;
 }
 
-size_t tool_syntax_holdback(const json & tools) {
+size_t tool_syntax_holdback(const json & tools,
+                            const std::vector<std::string> & extra_openers) {
     size_t holdback = std::max({(size_t)21,
                                 sizeof(ATTRIBUTE_PARAMETER_OPEN) - 2,
                                 sizeof(FUNCTION_CALLS_OPEN) - 2,
@@ -236,6 +239,11 @@ size_t tool_syntax_holdback(const json & tools) {
                                 sizeof(TOOL_CALLS_OPEN) - 2,
                                 sizeof(TOOL_OPEN) - 2,
                                 sizeof(BARE_FUNCTION_OPEN) - 2});
+    for (const std::string & extra : extra_openers) {
+        if (extra.size() > 1) {
+            holdback = std::max(holdback, extra.size() - 1);
+        }
+    }
     if (!tools.is_array()) return holdback;
     for (const auto & tool : tools) {
         const std::string name = declared_tool_name(tool);

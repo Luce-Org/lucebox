@@ -1941,12 +1941,15 @@ bool parse_mistral_calls(const std::string & text, size_t start, const nlohmann:
             const size_t c = text.find(kCallId, pos);
             if (a == std::string::npos) return c;
             if (c == std::string::npos) return a;
-            return std::min(a, c);
+            return (std::min)(a, c);
         }();
         if (name_end == std::string::npos) return false;
         MistralCall call;
         call.name = python_strip(text.substr(pos, name_end - pos));
-        if (call.name.empty()) return false;
+        if (call.name.empty() || call.name.size() > 64) return false;
+        for (char c : call.name) {
+            if (is_ws(c) || c == '[' || c == ']') return false;
+        }
         pos = name_end;
         if (text.compare(pos, kCallId.size(), kCallId) == 0) {
             pos += kCallId.size();
@@ -2019,13 +2022,21 @@ bool NemochonkCodec::render(const ChatCodecInput & input, RenderedPrompt & out,
                   "[INST]", "[/INST]", "[AVAILABLE_TOOLS]", "[/AVAILABLE_TOOLS]",
                   "[MODEL_SETTINGS]", "[/MODEL_SETTINGS]", "[IMG]", "[IMG_BREAK]", "[IMG_END]"};
 
-    std::string effort = input.reasoning_effort;
-    if (effort.empty()) effort = "high";
-    if (effort == "minimal" || effort == "medium") effort = "low";
-    if (effort == "x-high" || effort == "xhigh") effort = "max";
-    if (effort != "low" && effort != "high" && effort != "max") {
-        error = "reasoning_effort must be one of \"low\", \"high\", \"max\"";
-        return false;
+    std::string effort;
+    if (!input.enable_thinking) {
+        // Mistral 5's [MODEL_SETTINGS] only accepts low/high/max; honor
+        // explicitly disabled thinking with the lowest effort tier instead of
+        // silently upgrading an empty normalized effort to "high".
+        effort = "low";
+    } else {
+        effort = input.reasoning_effort;
+        if (effort.empty()) effort = "high";
+        if (effort == "minimal" || effort == "medium") effort = "low";
+        if (effort == "x-high" || effort == "xhigh") effort = "max";
+        if (effort != "low" && effort != "high" && effort != "max") {
+            error = "reasoning_effort must be one of \"low\", \"high\", \"max\"";
+            return false;
+        }
     }
 
     struct Group {
@@ -2076,6 +2087,20 @@ bool NemochonkCodec::render(const ChatCodecInput & input, RenderedPrompt & out,
     PromptWriter w(out);
     w.control("<s>");
     bool tools_emitted = false;
+    auto emit_tools_and_settings = [&]() {
+        if (tools_emitted) return;
+        if (has_tools) {
+            out.tools.begin = w.at();
+            w.control("[AVAILABLE_TOOLS]");
+            w.data(tools_json);
+            w.control("[/AVAILABLE_TOOLS]");
+            out.tools.end = w.at();
+        }
+        w.control("[MODEL_SETTINGS]");
+        w.data("{\"reasoning_effort\": \"" + effort + "\"}");
+        w.control("[/MODEL_SETTINGS]");
+        tools_emitted = true;
+    };
     for (const Group & group : groups) {
         if (group.role == "system") {
             for (size_t idx : group.ids) {
@@ -2090,19 +2115,7 @@ bool NemochonkCodec::render(const ChatCodecInput & input, RenderedPrompt & out,
                 layout.turn.end = w.at();
             }
         } else if (group.role == "user") {
-            if (!tools_emitted) {
-                if (has_tools) {
-                    out.tools.begin = w.at();
-                    w.control("[AVAILABLE_TOOLS]");
-                    w.data(tools_json);
-                    w.control("[/AVAILABLE_TOOLS]");
-                    out.tools.end = w.at();
-                }
-                w.control("[MODEL_SETTINGS]");
-                w.data("{\"reasoning_effort\": \"" + effort + "\"}");
-                w.control("[/MODEL_SETTINGS]");
-                tools_emitted = true;
-            }
+            emit_tools_and_settings();
             const size_t inst_begin = w.at();
             w.control("[INST]");
             for (size_t j = 0; j < group.ids.size(); ++j) {
@@ -2117,6 +2130,7 @@ bool NemochonkCodec::render(const ChatCodecInput & input, RenderedPrompt & out,
             const size_t inst_end = w.at();
             for (size_t idx : group.ids) out.messages[idx].turn.end = inst_end;
         } else if (group.role == "assistant") {
+            emit_tools_and_settings();
             bool nonempty = false;
             for (size_t idx : group.ids) {
                 const ChatMessage & msg = messages[idx];
@@ -2181,21 +2195,24 @@ bool NemochonkCodec::render(const ChatCodecInput & input, RenderedPrompt & out,
                     layout.turn.end = w.at();
                 } else {
                     // The template aggregates consecutive assistant messages: top-level
-                    // reasoning becomes a leading thinking chunk, text chunks are joined
-                    // with \n\n around non-text chunks, and all tool calls follow.
-                    struct Chunk { bool thinking; std::string text; };
+                    // reasoning becomes a leading thinking chunk, non-empty text chunks
+                    // are joined with \n\n around non-text chunks, and all tool calls
+                    // follow. Track each message's own rendered content span.
+                    struct TextPart { size_t idx; std::string text; };
+                    struct Chunk {
+                        bool thinking = false;
+                        std::string thinking_text;
+                        std::vector<TextPart> parts;
+                    };
                     std::vector<Chunk> chunks;
-                    std::vector<std::string> text_parts;
+                    std::vector<TextPart> text_parts;
                     std::vector<const ChatMessage *> group_msgs;
-                    bool has_non_text = false;
                     const auto flush_text = [&]() {
                         if (text_parts.empty()) return;
-                        std::string joined;
-                        for (size_t k = 0; k < text_parts.size(); ++k) {
-                            if (k) joined += "\n\n";
-                            joined += text_parts[k];
-                        }
-                        chunks.push_back({false, std::move(joined)});
+                        Chunk c;
+                        c.thinking = false;
+                        c.parts = std::move(text_parts);
+                        chunks.push_back(std::move(c));
                         text_parts.clear();
                     };
                     for (size_t idx : group.ids) {
@@ -2205,27 +2222,30 @@ bool NemochonkCodec::render(const ChatCodecInput & input, RenderedPrompt & out,
                         layout.turn.begin = group_begin;
                         if (!msg.reasoning_content.empty()) {
                             flush_text();
-                            chunks.push_back({true, msg.reasoning_content});
-                            has_non_text = true;
-                            if (!msg.content.empty()) text_parts.push_back(msg.content);
-                        } else {
-                            text_parts.push_back(msg.content);
+                            Chunk c;
+                            c.thinking = true;
+                            c.thinking_text = msg.reasoning_content;
+                            chunks.push_back(std::move(c));
+                            if (!msg.content.empty()) text_parts.push_back({idx, msg.content});
+                        } else if (!msg.content.empty()) {
+                            text_parts.push_back({idx, msg.content});
                         }
                     }
-                    if (has_non_text) {
-                        flush_text();
-                        for (const Chunk & chunk : chunks) {
-                            if (chunk.thinking) {
-                                w.control("[THINK]");
-                                w.data(chunk.text);
-                                w.control("[/THINK]");
-                            } else {
-                                w.data(chunk.text);
+                    flush_text();
+                    for (const Chunk & chunk : chunks) {
+                        if (chunk.thinking) {
+                            w.control("[THINK]");
+                            w.data(chunk.thinking_text);
+                            w.control("[/THINK]");
+                        } else {
+                            for (size_t k = 0; k < chunk.parts.size(); ++k) {
+                                if (k) w.data("\n\n");
+                                MessageLayout & layout = out.messages[chunk.parts[k].idx];
+                                layout.content.begin = w.at();
+                                w.data(chunk.parts[k].text);
+                                layout.content.end = w.at();
                             }
                         }
-                    } else {
-                        flush_text();
-                        if (!chunks.empty()) w.data(chunks.front().text);
                     }
                     for (const ChatMessage * msg : group_msgs) {
                         for (const ChatToolCall & call : msg->tool_calls) emit_call(call);
@@ -2234,12 +2254,11 @@ bool NemochonkCodec::render(const ChatCodecInput & input, RenderedPrompt & out,
                     const size_t group_end = w.at();
                     for (size_t idx : group.ids) {
                         out.messages[idx].turn.end = group_end;
-                        out.messages[idx].content.begin = group_begin;
-                        out.messages[idx].content.end = group_end;
                     }
                 }
             }
         } else if (group.role == "tool") {
+            emit_tools_and_settings();
             for (size_t idx : group.ids) {
                 const ChatMessage & msg = messages[idx];
                 MessageLayout & layout = out.messages[idx];
@@ -2251,6 +2270,7 @@ bool NemochonkCodec::render(const ChatCodecInput & input, RenderedPrompt & out,
             }
         }
     }
+    emit_tools_and_settings();
     if (input.add_generation_prompt) out.context = w.context();
     return true;
 }
@@ -2281,7 +2301,7 @@ bool NemochonkCodec::parse_turn(const std::string & turn, const nlohmann::json &
                                             close - std::strlen("[THINK]"));
         rest = rest.substr(close + std::strlen("[/THINK]"));
     }
-    const size_t call_at = rest.find("[TOOL_CALLS]");
+    const size_t call_at = has_declared_tool(tools) ? rest.find("[TOOL_CALLS]") : std::string::npos;
     out.content = call_at == std::string::npos ? rest : rest.substr(0, call_at);
     if (call_at == std::string::npos) return true;
     std::vector<MistralCall> calls;
@@ -2308,15 +2328,75 @@ bool NemochonkCodec::generated_turn(const std::string & rendered,
     if (generated.empty()) return false;
     turn.tokens = generated;
     turn.text = tokenizer.decode(generated);
-    if (!parse_turn(turn.text, tools, message)) return false;
-    if (message.content.empty() && message.tool_calls.empty() && message.reasoning_content.empty()) {
-        return false;
+    message = {};
+    message.role = "assistant";
+
+    const int32_t think_open_id = tokenizer.token_to_id("[THINK]");
+    const int32_t think_close_id = tokenizer.token_to_id("[/THINK]");
+    const bool think_by_token =
+        think_open_id >= 0 && tokenizer.is_added_token(think_open_id) &&
+        think_close_id >= 0 && tokenizer.is_added_token(think_close_id);
+
+    size_t content_from = 0;
+    auto scan_start = generated.begin();
+    if (think_by_token) {
+        turn.thinking = (generated.front() == think_open_id);
+        if (turn.thinking) {
+            const auto close_it = std::find(generated.begin() + 1, generated.end(), think_close_id);
+            if (close_it == generated.end()) return false;
+            const size_t open_len = std::strlen("[THINK]");
+            const size_t close_pos = tokenizer.decode(
+                std::vector<int32_t>(generated.begin(), close_it)).size();
+            if (close_pos < open_len || close_pos > turn.text.size()) return false;
+            turn.think_end = close_pos;
+            message.reasoning_content = turn.text.substr(open_len, close_pos - open_len);
+            content_from = close_pos + std::strlen("[/THINK]");
+            scan_start = close_it + 1;
+        }
+    } else if (starts_with(turn.text, "[THINK]")) {
+        const size_t open_len = std::strlen("[THINK]");
+        const size_t close_pos = turn.text.find("[/THINK]", open_len);
+        if (close_pos == std::string::npos) return false;
+        turn.thinking = true;
+        turn.think_end = close_pos;
+        message.reasoning_content = turn.text.substr(open_len, close_pos - open_len);
+        content_from = close_pos + std::strlen("[/THINK]");
     }
-    turn.thinking = starts_with(turn.text, "[THINK]");
-    if (turn.thinking) {
-        const size_t close = turn.text.find("[/THINK]");
-        if (close == std::string::npos) return false;
-        turn.think_end = close;
+
+    const std::string rest = content_from <= turn.text.size()
+        ? turn.text.substr(content_from) : std::string();
+    size_t call_rel = std::string::npos;
+    if (has_declared_tool(tools)) {
+        const int32_t tc_id = tokenizer.token_to_id("[TOOL_CALLS]");
+        if (tc_id >= 0 && tokenizer.is_added_token(tc_id)) {
+            const auto tc_it = std::find(scan_start, generated.end(), tc_id);
+            if (tc_it != generated.end()) {
+                call_rel = tokenizer.decode(std::vector<int32_t>(scan_start, tc_it)).size();
+            }
+        } else {
+            call_rel = rest.find("[TOOL_CALLS]");
+        }
+    }
+
+    if (call_rel != std::string::npos && call_rel > rest.size()) return false;
+    message.content = call_rel == std::string::npos ? rest : rest.substr(0, call_rel);
+    if (call_rel != std::string::npos) {
+        std::vector<MistralCall> calls;
+        std::vector<std::string> undeclared;
+        if (!parse_mistral_calls(rest, call_rel, tools, calls, undeclared)) return false;
+        if (!undeclared.empty()) return false;
+        for (MistralCall & call : calls) {
+            ChatToolCall out_call;
+            out_call.id = call.id.empty() ? new_tool_call_id() : call.id;
+            out_call.name = std::move(call.name);
+            out_call.arguments = std::move(call.args);
+            message.tool_calls.push_back(std::move(out_call));
+        }
+    }
+
+    if (message.content.empty() && message.tool_calls.empty() &&
+        message.reasoning_content.empty()) {
+        return false;
     }
     turn.reasoning = message.reasoning_content;
     return true;

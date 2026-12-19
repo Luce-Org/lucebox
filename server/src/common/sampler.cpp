@@ -363,7 +363,8 @@ bool gpu_argmax_enabled() {
 int sample_logits_top_n(const SamplerCfg & cfg, int vocab) {
     // A sampled top_k draw or a penalized greedy draw, no grammar, and penalties that can only
     // lower a logit: an outside token then stays at or below the candidates' floor.
-    if (cfg.constraint || cfg.min_p > 0.0f || cfg.freq_pen < 0.0f || cfg.pres_pen < 0.0f) {
+    if (cfg.constraint || (cfg.temp > 0.0f && cfg.min_p > 0.0f) ||
+        cfg.freq_pen < 0.0f || cfg.pres_pen < 0.0f) {
         return 0;
     }
     const bool penalized = cfg.rep_pen > 1.0f || cfg.freq_pen > 0.0f || cfg.pres_pen > 0.0f;

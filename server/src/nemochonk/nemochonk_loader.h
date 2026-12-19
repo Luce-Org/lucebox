@@ -18,7 +18,8 @@ bool load_nemochonk_model(const std::string & path,
                           ggml_backend_t backend,
                           ggml_backend_t expert_backend,
                           int max_ctx,
-                          NemoChonkWeights & out);
+                          NemoChonkWeights & out,
+                          bool caches_already_allocated = false);
 
 void free_nemochonk_weights(NemoChonkWeights & w);
 

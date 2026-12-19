@@ -88,7 +88,11 @@ struct NemochonkSnapshot {
 
 bool create_nemochonk_cache(ggml_backend_t backend, const NemoChonkWeights & w,
                             int max_ctx, NemochonkCache & out);
-void free_nemochonk_cache(NemochonkCache & c);
+void clear_nemochonk_stable_graphs(NemochonkCache & c,
+                                   ggml_backend_t target_backend,
+                                   ggml_backend_t expert_backend = nullptr);
+void free_nemochonk_cache(NemochonkCache & c,
+                          ggml_backend_t expert_backend = nullptr);
 
 // Snapshots are allocated on `snap_backend` (the host/CPU snapshot backend) and
 // hold the full padded cache tensors plus optional next-token logits. A failed

@@ -40,7 +40,7 @@
       }
     },
     "qwen4-35b-r9700-strix-concurrency": {
-      "summary": "Qwen4-35B-A3B UD-Q4_K_XL on a Lucebox (R9700 gfx1201 + Strix Halo gfx1151): R9700 keeps all weights, GDN states, and Slot 0 solo MTP while Strix Halo holds the 68/32 routed-expert replica, LM-head tail, and full-attention KV overflow, supporting up to 10 slots at 256K or 4 slots at 1M (1,048,576) context",
+      "summary": "Qwen4-35B-A3B UD-Q4_K_XL on a Lucebox (R9700 gfx1201 + Strix Halo gfx1151): R9700 keeps all weights, GDN states, and Slot 0 solo MTP while Strix Halo holds the 68/32 routed-expert replica, LM-head tail, and full-attention KV overflow (runs 10 slots at 256K with --max-ctx auto; override with --max-ctx 1048576 --max-concurrency 4 and KVFlash off for 4 slots at 1M context)",
       "gpus": ["gfx1201", "gfx1151"],
       "min_gpu_memory_gib": [30, 64],
       "flags": {
@@ -53,5 +53,5 @@
       }
     }
   },
-  "notes": "Thinking and non-thinking sampling from Qwen/Qwen4-35B-A3B model card. Supports reasoning_effort xhigh / high (default) / low / off with compact <think>...</think> tags and <|im_start|>tool turns. Unsloth GGUFs report general.name 'Qwen4-35B-A3B'. On an R9700 + Strix Halo box the default dual-GPU profile splits routed experts and the LM-head tail across both GPUs and overflows full-attention KV to Strix Halo; with --max-ctx 1048576 and KVFlash off it fits 4 concurrent slots at 1,048,576-token context."
+  "notes": "Thinking and non-thinking sampling from Qwen/Qwen4-35B-A3B model card. Supports reasoning_effort xhigh / high (default) / low / off with compact <think>...</think> tags and <|im_start|>tool turns. Unsloth GGUFs report general.name 'Qwen4-35B-A3B'. On an R9700 + Strix Halo box the default dual-GPU profile splits routed experts and the LM-head tail across both GPUs and overflows full-attention KV to Strix Halo, running 10 concurrent slots at 256K (--max-ctx auto); to run 4 concurrent slots at 1,048,576-token context, override the profile with --max-ctx 1048576 --max-concurrency 4 and keep KVFlash off."
 }

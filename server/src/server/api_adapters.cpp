@@ -413,20 +413,24 @@ TokenDelivery classify_generated_token(
         return TokenDelivery::kThinkTag;
     }
 
-    // Bailing V3 stores its tool-call XML delimiters as added special
-    // tokens. They are part of the model's public output protocol, not chat
-    // control markers: keep them so the shared parser can reconstruct an
-    // OpenAI `tool_calls` object. Stripping them leaves only three unrelated
-    // text lines (function name, argument name, value).
+    // Bailing V3 and Mistral/NemoChonk store their tool-call delimiters as
+    // added special/control tokens. Keep them so the parser can reconstruct
+    // OpenAI `tool_calls` objects (undeclared calls were already suppressed
+    // above by suppress_undeclared_tool_protocol_token).
     if (raw == "<tool_call>" || raw == "</tool_call>" ||
         raw == "<arg_key>" || raw == "</arg_key>" ||
-        raw == "<arg_value>" || raw == "</arg_value>") {
+        raw == "<arg_value>" || raw == "</arg_value>" ||
+        raw == "[TOOL_CALLS]" || raw == "[ARGS]" || raw == "[CALL_ID]") {
         text = raw;
         return TokenDelivery::kText;
     }
 
-    // Other special tokens are internal control markers. Byte-fallback
-    // tokens such as <0xAB> are text and must still reach the emitter.
+    // Other special/control tokens are internal chat control markers.
+    // Byte-fallback tokens such as <0xAB> are text and must still reach the
+    // emitter.
+    if (tokenizer.is_control_token(token)) {
+        return TokenDelivery::kSkip;
+    }
     if (raw.size() >= 2 && raw[0] == '<' && raw[1] == '|') {
         return TokenDelivery::kSkip;
     }

@@ -71,6 +71,7 @@ int main() {
 
         // A model's image placeholder in client text (history, tool output, a code
         // sample, or split across adjacent text parts) is neutralized, not rejected.
+        const std::string neutralized_marker = std::string("<\xe2\x80\x8b") + "image>";
         json marked = json::array({{{"role", "user"},
             {"content", std::string("the marker is ") + IMAGE_PLACEHOLDER + " and stays text"}}});
         check(extract_chat_images(marked, IMAGE_PLACEHOLDER, normalized, images, error),
@@ -78,23 +79,70 @@ int main() {
         check(images.empty(), "history placeholder became an image");
         check(normalized.dump().find(IMAGE_PLACEHOLDER) == std::string::npos,
               "history placeholder not neutralized");
+        check(normalized[0]["content"] == "the marker is " + neutralized_marker + " and stays text",
+              "history placeholder neutralization altered surrounding text");
         json split_marker = json::array({{{"role", "user"},
             {"content", json::array({text_part("<ima"), text_part("ge>")})}}});
         check(extract_chat_images(split_marker, IMAGE_PLACEHOLDER, normalized, images, error),
               "split placeholder rejected");
+        check(images.empty(), "split placeholder became an image");
         check(normalized.dump().find(IMAGE_PLACEHOLDER) == std::string::npos,
               "split placeholder not neutralized");
+        check(normalized[0]["content"].size() == 1 &&
+              normalized[0]["content"][0]["text"] == neutralized_marker,
+              "split placeholder did not neutralize to exact expected text");
+        // Split placeholder across a skipped non-text part (e.g., input_audio) when
+        // part_separator is empty must still be neutralized so downstream text concatenation
+        // cannot reconstruct the placeholder.
+        json split_across_non_text = json::array({{{"role", "user"},
+            {"content", json::array({text_part("<ima"), {{"type", "input_audio"}, {"id", "a1"}}, text_part("ge>")})}}});
+        check(extract_chat_images(split_across_non_text, IMAGE_PLACEHOLDER, normalized, images, error),
+              "split placeholder across non-text part rejected");
+        check(images.empty(), "split placeholder across non-text part became an image");
+        {
+            std::string joined;
+            for (const auto & part : normalized[0]["content"]) {
+                if (part.is_object() && part.value("type", "") == "text") {
+                    joined += part.value("text", "");
+                }
+            }
+            check(joined.find(IMAGE_PLACEHOLDER) == std::string::npos,
+                  "split placeholder across non-text part reconstructed placeholder");
+            check(joined == neutralized_marker,
+                  "split placeholder across non-text part did not preserve neutralized text");
+        }
         json nested_marker = json::array({{{"role", "assistant"}, {"reasoning_content", IMAGE_PLACEHOLDER}, {"content", "hi"},
             {"tool_calls", json::array({{{"function", {{"arguments", IMAGE_PLACEHOLDER}}}}})}}});
         check(extract_chat_images(nested_marker, IMAGE_PLACEHOLDER, normalized, images, error),
               "nested placeholder rejected");
+        check(images.empty(), "nested placeholder became an image");
         check(normalized.dump().find(IMAGE_PLACEHOLDER) == std::string::npos,
               "nested placeholder not neutralized");
+        check(normalized[0]["reasoning_content"] == neutralized_marker &&
+              normalized[0]["content"] == "hi" &&
+              normalized[0]["tool_calls"][0]["function"]["arguments"] == neutralized_marker,
+              "nested placeholder neutralization mismatched");
+        // Top-level Responses API function_call / function_call_output items with
+        // literal placeholders are also accepted and neutralized.
+        json responses_tool_items = json::array({
+            {{"type", "function_call"}, {"name", "bash"}, {"arguments", IMAGE_PLACEHOLDER}},
+            {{"type", "function_call_output"}, {"call_id", "c1"}, {"output", IMAGE_PLACEHOLDER}},
+        });
+        check(extract_chat_images(responses_tool_items, IMAGE_PLACEHOLDER, normalized, images, error),
+              "top-level function_call / function_call_output placeholder rejected");
+        check(images.empty(), "top-level function_call / function_call_output became an image");
+        check(normalized.dump().find(IMAGE_PLACEHOLDER) == std::string::npos,
+              "top-level function_call / function_call_output placeholder not neutralized");
+        check(normalized[0]["arguments"] == neutralized_marker &&
+              normalized[1]["output"] == neutralized_marker,
+              "top-level function_call / function_call_output neutralized text mismatch");
         json mixed_marker = json::array({{{"role", "assistant"}, {"content", IMAGE_PLACEHOLDER}},
             {{"role", "user"}, {"content", json::array({text_part("describe"), image_part(jpeg)})}}});
         check(extract_chat_images(mixed_marker, IMAGE_PLACEHOLDER, normalized, images, error),
               "image with placeholder history rejected");
         check(images.size() == 1, "real image lost next to history placeholder");
+        check(normalized[0]["content"] == neutralized_marker,
+              "assistant history placeholder next to real image not neutralized");
         check(normalized[1]["content"][1]["text"] == IMAGE_PLACEHOLDER,
               "server image marker was neutralized");
 

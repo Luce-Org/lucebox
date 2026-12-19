@@ -74,8 +74,8 @@ bool resolve_chat_markers(const Tokenizer & tok, ChatMarkers & out) {
     }
 
     // Try Mistral 5 / NemoChonk family: control tokens delimit system,
-    // user, assistant and tool turns. Cut after each closing marker so the
-    // next turn can reuse the full preceding conversation.
+    // tools, model settings, user, assistant and tool turns. Cut after each
+    // closing marker so the next turn can reuse the full preceding prefix.
     const int32_t mis_sys = exact_control_token("[SYSTEM_PROMPT]");
     const int32_t mis_end_sys = exact_control_token("[/SYSTEM_PROMPT]");
     const int32_t mis_inst = exact_control_token("[INST]");
@@ -86,10 +86,18 @@ bool resolve_chat_markers(const Tokenizer & tok, ChatMarkers & out) {
     if (mis_sys >= 0 && mis_end_sys >= 0 && mis_inst >= 0 &&
         mis_end_inst >= 0 && mis_eos >= 0 && mis_tool >= 0 &&
         mis_end_tool >= 0) {
+        const int32_t mis_avail = exact_control_token("[AVAILABLE_TOOLS]");
+        const int32_t mis_end_avail = exact_control_token("[/AVAILABLE_TOOLS]");
+        const int32_t mis_settings = exact_control_token("[MODEL_SETTINGS]");
+        const int32_t mis_end_settings = exact_control_token("[/MODEL_SETTINGS]");
         out.family = "mistral";
         out.sys_role_prefix = {mis_sys};
         out.end_msg_seqs = {{mis_end_sys}, {mis_end_inst}, {mis_eos}, {mis_end_tool}};
+        if (mis_end_avail >= 0) out.end_msg_seqs.push_back({mis_end_avail});
+        if (mis_end_settings >= 0) out.end_msg_seqs.push_back({mis_end_settings});
         out.next_role_starts = {{mis_sys}, {mis_inst}, {mis_tool}};
+        if (mis_avail >= 0) out.next_role_starts.push_back({mis_avail});
+        if (mis_settings >= 0) out.next_role_starts.push_back({mis_settings});
         out.cut_after_end = true;
         return true;
     }
@@ -134,18 +142,22 @@ static int find_first_seq(const std::vector<int32_t> & ids,
     return -1;
 }
 
+// Single forward scan returning the earliest position >= `start` matching any
+// sequence in `seqs` (linear in the remaining prompt instead of rescanning to
+// EOF for every marker that never recurs, such as [/SYSTEM_PROMPT]).
 static std::pair<int, int> find_first_seq_any(
         const std::vector<int32_t> & ids,
         const std::vector<std::vector<int32_t>> & seqs, int start = 0) {
-    int best = -1, best_len = 0;
-    for (const auto & s : seqs) {
-        int idx = find_first_seq(ids, s, start);
-        if (idx >= 0 && (best < 0 || idx < best)) {
-            best = idx;
-            best_len = (int)s.size();
+    const int n = (int) ids.size();
+    for (int i = start < 0 ? 0 : start; i < n; ++i) {
+        const int32_t tok = ids[(size_t) i];
+        for (const auto & s : seqs) {
+            if (!s.empty() && tok == s[0] && seq_at(ids, i, s)) {
+                return {i, (int) s.size()};
+            }
         }
     }
-    return {best, best_len};
+    return {-1, 0};
 }
 
 std::vector<int> find_all_boundaries(const std::vector<int32_t> & ids,

@@ -1095,8 +1095,10 @@ private:
     size_t concurrent_prefix_budget(size_t per_checkpoint, int slots) const;
 
     // Thermal hint (seconds of full-power work ahead) from the live status and
-    // the request queue; served at GET /v1/lucebox/thermal and, with
+    // the request queue (aggregated across routed models when models_ is
+    // non-empty); served at GET /v1/lucebox/thermal and, with
     // --thermal-hint-file, written atomically every thermal_hint_interval_ms.
+    ServerStatus::ThermalHint thermal_hint_single();
     json thermal_hint_json();
     void thermal_hint_writer_loop();
 

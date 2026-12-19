@@ -30,6 +30,9 @@ public:
 
     // Allocates the second cache. Returns false if the device is out of memory.
     bool init();
+    // Invalidates and frees cached stable graphs held on slot 1's cache (e.g.
+    // before park() frees weight buffers).
+    void clear_stable_graphs();
 
     int slot_count() const override { return kSlots; }
     int max_context() const override;
@@ -84,6 +87,7 @@ private:
         ImagePromptHandle image_handle;
         NemochonkImageRows image_rows;
         bool has_images = false;
+        int first_image_begin = -1;
         std::vector<int> prefill_cuts;
         PrefixCaptureTicket pending_capture;
     };
@@ -125,18 +129,13 @@ private:
     void reset_slot_state(int slot);
     AdmitResult admit_impl(uint64_t request_id,
                            const std::vector<int32_t> & prompt,
-                           const SamplerCfg & sampler,
-                           const ImagePromptHandle & images,
-                           bool has_images);
+                           const SamplerCfg & sampler);
 
     PrefillOutput prefill_slot(int slot, int max_tokens);
     DecodeOutput decode_slot(int slot, int32_t input_token, bool allow_spec);
     DecodeOutput decode_ar(int slot, int32_t input_token);
     DecodeOutput decode_mtp(int slot, int32_t input_token, int k);
     bool rollback_slot(int slot, int total_rows, int retained_rows);
-    bool catchup_mtp_slot(int slot, int pos, int n_tokens,
-                          const int32_t * tokens, const std::vector<float> & old_hidden,
-                          const std::vector<float> & v_hidden, int retained);
     bool embed_tokens(const int32_t * tokens, int n, std::vector<float> & out);
 };
 

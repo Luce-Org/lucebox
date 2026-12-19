@@ -258,8 +258,10 @@ DeepSeek's hybrid hot-expert budget reserves the same headroom floor as its post
 | `--default-max-tokens <N>` | model card or `16000` | Output cap when a request omits a token limit. |
 | `--model-name <name>` | `luce` | API alias returned by `/v1/models` and responses. It does not change the loaded weights. |
 | `--chat-template-file <path>` | model default | Jinja chat-template override. |
-| `--chat-codec <name>` | the model card's codec, else the arch's | Renders the model's official chat template to tokens: `qwen3.8` (Qwen3.8 27B and Flash-Next), `qwen3.6` (Qwen3.6 27B and 35B-A3B), `qwen3.5` (Qwen3.5 27B and 35B-A3B, the `qwen35`/`qwen35moe` default without a card), `deepseek4.1` (DeepSeek V4.1 Flash), `deepseek4` (DeepSeek V4 Flash). `test/chat_golden` checks them against the official templates and lists the deliberate differences: control-token text in a message stays text, and Qwen3.5 keeps earlier thinking unless the request sets `preserve_thinking: false`. `none` uses the arch's built-in renderer, which only Gemma 4, Laguna and BailingMoE3 have; the Qwen and DeepSeek archs render with a codec or `--chat-template-file`. |
+| `--chat-codec <name>` | the model card's codec, else the arch's | Renders the model's official chat template to tokens: `qwen4` (Qwen4-35B-A3B), `qwen3.8` (Qwen3.8 27B and Flash-Next), `qwen3.6` (Qwen3.6 27B and 35B-A3B), `qwen3.5` (Qwen3.5 27B and 35B-A3B, the `qwen35`/`qwen35moe` default without a card), `deepseek4.1` (DeepSeek V4.1 Flash), `deepseek4` (DeepSeek V4 Flash), `inkling2` (Inkling 2), `nemochonk` (Mistral 5 Nano / NemoChonk). `test/chat_golden` checks them against the official templates and lists the deliberate differences: control-token text in a message stays text, and Qwen3.5 keeps earlier thinking unless the request sets `preserve_thinking: false`. `none` uses the arch's built-in renderer, which only Gemma 4, Laguna and BailingMoE3 have; the other archs render with a codec or `--chat-template-file`. |
 | `--no-cors` | CORS enabled | Disable CORS headers. |
+| `--thermal-hint-file <path>` | off | Write the engine's thermal hint (seconds of full-power work ahead, phase, queue, rates) to `<path>` for the box fan controller. Also served at `GET /v1/lucebox/thermal`. |
+| `--thermal-hint-interval-ms <N>` | `1000` | Thermal hint write period, 100 through 10000 ms. |
 
 ### Speculative decode
 
@@ -286,7 +288,7 @@ DeepSeek's hybrid hot-expert budget reserves the same headroom floor as its post
 |---|---|---|
 | `--target-device <backend:gpu\|auto>` | `auto:0` or `LUCE_TARGET_DEVICE` | Place the target on a CUDA or HIP device. `auto` uses available free memory and the model's supported topology, preserving requested features; see the placement policy above. |
 | `--draft-device <backend:gpu>` | `auto:0` | Place the draft on a CUDA or HIP device. DeepSeek V4 and `--target-device auto` default to the target GPU; auto chooses another GPU for the drafter when the target GPU does not have enough memory (see above). |
-| `--expert-device <backend:gpu>` | none | DeepSeek V4/V4.1, Qwen3.8-Flash-Next / Qwen4 (`qwen4exp`), and Inkling 2: keep dense work on the target and run routed experts (and overflow KV cache where supported) on this GPU in the same process. |
+| `--expert-device <backend:gpu>` | none | DeepSeek V4/V4.1, Qwen3.8-Flash-Next / Qwen4 (`qwen4exp`), Inkling 2, and NemoChonk (`nemochonk`): keep dense work on the target and run routed experts (and overflow KV cache where supported) on this GPU in the same process. |
 | `--target-devices <list>` | one device | Select multiple target devices, such as `cuda:0,cuda:1`. |
 | `--target-split-mode layer\|tensor` | `layer` | Select the multi-GPU target strategy. |
 | `--target-layer-split <weights>` | none | Optional layer-split weights. |
@@ -330,8 +332,6 @@ See the [current six-expert Strix Halo profile](https://www.lucebox.com/blog/dee
 | `--paged-attention` | off | Enable paged KV for supported Qwen targets (16-token blocks) or DeepSeek4 on Strix Halo and R9700 plus Strix Halo (128-token pages). DeepSeek4 paged serving is AR-only. |
 | `--max-concurrency <N>` | `1` | Maximum concurrent decode sequences (`1..10`; streamed DeepSeek4 placements such as `ds41-halo` support up to `8`). Values above 1 enable paged attention. |
 | `--admission-coalesce-ms <N>` | `20` | Idle-to-busy batching window from 0 through 1000 ms. |
-| `--thermal-hint-file <path>` | off | Write the engine's thermal hint (seconds of full-power work ahead, phase, queue, rates) to `<path>` for the box fan controller. Also served at `GET /v1/lucebox/thermal`. |
-| `--thermal-hint-interval-ms <N>` | `1000` | Thermal hint write period, 100 through 10000 ms. |
 | `--kv-pool-tokens <N>` | auto | Shared physical K/V capacity for concurrent serving, rounded to the backend page size. |
 | `--decode-kv-offload-mb <auto\|N>` | `auto` | Automatically size the RAM budget for active KV suspension; `N` sets a per-model cap in MiB, `0` disables. Applies to concurrent serving. |
 | `--kv-cache-dir <path>\|off` | `~/.cache/lucebox/kv-cache` | Disk session cache directory (`$XDG_CACHE_HOME/lucebox/kv-cache` when set); `off` or `--no-kv-cache` disables it. Snapshots are written when they leave RAM and at graceful shutdown; a crash loses what was only in RAM. See [docs/PREFIX_CACHE.md](docs/PREFIX_CACHE.md#disk-session-cache). |

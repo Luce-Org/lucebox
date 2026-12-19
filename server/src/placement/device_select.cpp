@@ -591,6 +591,7 @@ GgufModelMemory gguf_model_memory(const std::string & path, bool allow_missing_e
 
     const bool is_qwen4exp = (arch == "qwen4exp");
     const bool is_ds4 = arch_is_deepseek4_family(arch);
+    const bool is_nemochonk = (arch == "nemochonk");
     const std::string blocks_key = is_ds4
         ? gguf_key_or_alias(g0, arch + ".", "block_count", "num_hidden_layers")
         : (arch + ".block_count");
@@ -608,10 +609,11 @@ GgufModelMemory gguf_model_memory(const std::string & path, bool allow_missing_e
         for (int64_t tid = 0; tid < n_tensors; ++tid) {
             const char * name = gguf_get_tensor_name(gctx, tid);
             if (!name) continue;
-            // Architecture-specific host-only tables: qwen4exp and deepseek4
-            // keep token_embd on CPU, while inkling2 uploads every raw tensor
-            // to the target GPU.
-            if ((is_qwen4exp || is_ds4) && std::strcmp(name, "token_embd.weight") == 0) {
+            // Architecture-specific host-only tables: qwen4exp, deepseek4 and
+            // nemochonk keep token_embd on CPU, while inkling2 uploads every
+            // raw tensor to the target GPU.
+            if ((is_qwen4exp || is_ds4 || is_nemochonk) &&
+                std::strcmp(name, "token_embd.weight") == 0) {
                 continue;
             }
             if (is_qwen4exp && std::strcmp(name, "per_layer_token_embd.weight") == 0) {
@@ -622,7 +624,7 @@ GgufModelMemory gguf_model_memory(const std::string & path, bool allow_missing_e
             }
             const uint64_t sz = (uint64_t) gguf_get_tensor_size(gctx, tid);
             uint32_t il = 0;
-            const bool is_trunk = !parse_blk_layer(name, il) || il < trunk_layers;
+            const bool is_trunk = is_nemochonk || !parse_blk_layer(name, il) || il < trunk_layers;
             const bool is_expert = is_trunk &&
                 std::strstr(name, "ffn_") != nullptr &&
                 std::strstr(name, "_exps") != nullptr;
@@ -832,6 +834,60 @@ uint64_t gguf_kv_cache_bytes(const std::string & path, int max_ctx,
                     }
                 }
             }
+        }
+    } else if (arch == "nemochonk") {
+        // Matches nemochonk_loader.cpp: two concurrent serving slots, each with
+        // F16 attention K/V + F16 indexer K, F32 recurrent state + conv state,
+        // and optional MTP F16 cache (capped at 65536 tokens).
+        const uint32_t n_blocks = gguf_u32(gctx, "nemochonk.block_count");
+        const uint32_t n_nextn = gguf_u32(gctx, "nemochonk.nextn_predict_layers");
+        const uint32_t n_layer = n_nextn < n_blocks ? (n_blocks - n_nextn) : n_blocks;
+        const uint32_t head_k = gguf_u32(gctx, "nemochonk.attention.key_length");
+        const uint32_t idx_dim = gguf_u32(gctx, "nemochonk.attention.indexer.key_length");
+        const uint32_t ssm_conv = gguf_u32(gctx, "nemochonk.ssm.conv_kernel");
+        const uint32_t ssm_inner = gguf_u32(gctx, "nemochonk.ssm.inner_size");
+        const uint32_t ssm_state = gguf_u32(gctx, "nemochonk.ssm.state_size");
+        const uint32_t ssm_grp = gguf_u32(gctx, "nemochonk.ssm.group_count");
+        const std::vector<int32_t> kv_arr =
+            gguf_i32_array(gctx, "nemochonk.attention.head_count_kv");
+        uint64_t n_attn = 0, n_recr = 0;
+        if (n_layer > 0) {
+            for (uint32_t il = 0; il < n_layer; ++il) {
+                const int32_t kv = il < kv_arr.size() ? kv_arr[il]
+                                 : (kv_arr.size() == 1 ? kv_arr[0] : 0);
+                if (kv > 0) ++n_attn;
+                else ++n_recr;
+            }
+            const uint64_t ctx_pad = (((uint64_t) max_ctx + 255ull) / 256ull) * 256ull;
+            const uint64_t attn_per_layer = sat_mul_u64(
+                sat_mul_u64(sat_add_u64(sat_mul_u64(2ull, (uint64_t) head_k), (uint64_t) idx_dim),
+                            ctx_pad),
+                sizeof(uint16_t));
+            const uint64_t ssm_v = ssm_grp > 0 ? ((uint64_t) ssm_inner / (uint64_t) ssm_grp) : 0ull;
+            const uint64_t ssm_channels = sat_mul_u64(
+                (uint64_t) ssm_grp,
+                sat_add_u64((uint64_t) ssm_state,
+                            sat_mul_u64(3ull, sat_add_u64((uint64_t) ssm_state, ssm_v))));
+            const uint64_t recr_per_layer = sat_add_u64(
+                sat_mul_u64(sat_mul_u64((uint64_t) ssm_state, (uint64_t) ssm_state),
+                            sat_mul_u64((uint64_t) ssm_grp, sizeof(float))),
+                ssm_conv > 1
+                    ? sat_mul_u64(sat_mul_u64((uint64_t) (ssm_conv - 1), ssm_channels),
+                                  sizeof(float))
+                    : 0ull);
+            uint64_t one_slot = sat_add_u64(
+                sat_mul_u64(n_attn, attn_per_layer),
+                sat_mul_u64(n_recr, recr_per_layer));
+            if (n_nextn > 0) {
+                const uint64_t mtp_toks = std::min<uint64_t>(ctx_pad, 65536ull);
+                const uint64_t mtp_bytes = sat_mul_u64(
+                    sat_mul_u64(sat_add_u64(sat_mul_u64(2ull, (uint64_t) head_k), (uint64_t) idx_dim),
+                                mtp_toks),
+                    sizeof(uint16_t));
+                one_slot = sat_add_u64(one_slot, mtp_bytes);
+            }
+            // NemochonkBackend always allocates 2 concurrent slot caches.
+            bytes = sat_mul_u64(one_slot, 2ull);
         }
     } else if (arch_is_deepseek4_family(arch)) {
         bytes = deepseek4_kv_cache_bytes_from_gguf(gctx, arch, max_ctx, opts);

@@ -325,6 +325,7 @@ std::unique_ptr<ModelBackend> construct_backend(
         cfg.mmproj_path = model.mmproj_path.value_or("");
         cfg.mmproj_gpu = model.mmproj_device ? model.mmproj_device->gpu
                        : (placement.expert ? placement.expert->gpu : -1);
+        cfg.max_request_images = model.max_request_images;
         cfg.device = placement.target;
         cfg.expert_device = placement.expert;
         cfg.chunk = execution.chunk;

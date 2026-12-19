@@ -1,6 +1,7 @@
 // NemoChonk multi-shard GGUF loader.
 #include "nemochonk_loader.h"
 
+#include "common/gguf_bounds.h"
 #include "common/gguf_mmap.h"
 #include "common/gpu_runtime_compat.h"
 #include "common/parallel_upload.h"
@@ -13,24 +14,10 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <filesystem>
+#include <fstream>
 #include <unordered_set>
 #include <utility>
-
-#if defined(_WIN32)
-#if !defined(NOMINMAX)
-#define NOMINMAX
-#endif
-#if !defined(WIN32_LEAN_AND_MEAN)
-#define WIN32_LEAN_AND_MEAN
-#endif
-#include <windows.h>
-#else
-#include <sys/mman.h>
-#include <sys/stat.h>
-#include <sys/types.h>
-#include <dirent.h>
-#include <unistd.h>
-#endif
 
 namespace luce::common {
 
@@ -177,7 +164,8 @@ std::vector<std::string> discover_shard_paths(const std::string & primary) {
 
 struct TensorAllocation {
     ggml_tensor * tensor = nullptr;
-    size_t file_offset = 0;
+    size_t data_offset = 0;
+    size_t tensor_offset = 0;
     size_t file_size = 0;
     size_t buffer_offset = 0;
     size_t shard = 0;
@@ -190,46 +178,78 @@ struct ShardSource {
     ggml_context * meta = nullptr;
 };
 
-bool file_readable(const std::string & p) {
-    return !p.empty() && ::access(p.c_str(), R_OK) == 0;
+bool file_readable(const std::filesystem::path & p) {
+    if (p.empty()) return false;
+    std::error_code ec;
+    if (!std::filesystem::is_regular_file(p, ec) || ec) return false;
+    std::ifstream f(p, std::ios::binary);
+    return f.good();
+}
+
+bool same_file_as_any(const std::filesystem::path & candidate,
+                      const std::vector<std::string> & excluded) {
+    for (const std::string & ex : excluded) {
+        std::error_code ec;
+        if (std::filesystem::equivalent(candidate, std::filesystem::path(ex), ec) && !ec) {
+            return true;
+        }
+    }
+    return false;
 }
 
 // Locate an optional sidecar GGUF carrying the MTP draft layer (blk.<n_layer>).
-std::string find_mtp_sidecar(const std::string & primary) {
+// Returns false on explicit NEMOCHONK_MTP_PATH errors (with `error` populated).
+bool find_mtp_sidecar(const std::string & primary,
+                      const std::vector<std::string> & shard_paths,
+                      std::string & out_path,
+                      std::string & error) {
+    out_path.clear();
+    namespace fs = std::filesystem;
     if (const char * env = std::getenv("NEMOCHONK_MTP_PATH")) {
-        if (env[0] && file_readable(env)) return env;
+        if (env[0]) {
+            const fs::path ep(env);
+            if (!file_readable(ep)) {
+                error = "NEMOCHONK_MTP_PATH is not a readable regular file: " + std::string(env);
+                return false;
+            }
+            out_path = env;
+            return true;
+        }
     }
-    std::string dir;
-    const size_t slash = primary.find_last_of('/');
-    if (slash == std::string::npos) dir = ".";
-    else dir = primary.substr(0, slash);
-    const std::string direct = dir + "/mtp.gguf";
-    if (direct != primary && file_readable(direct)) return direct;
-    const std::string sub = dir + "/MTP/mtp.gguf";
-    if (sub != primary && file_readable(sub)) return sub;
-    auto scan = [&](const std::string & d, const std::string & prefix) -> std::string {
-        DIR * dh = ::opendir(d.c_str());
-        if (!dh) return {};
-        std::string found;
-        while (struct dirent * ent = ::readdir(dh)) {
-            std::string name = ent->d_name;
-            if (name == "." || name == "..") continue;
+    fs::path dir = fs::path(primary).parent_path();
+    if (dir.empty()) dir = fs::path(".");
+    const fs::path direct = dir / "mtp.gguf";
+    if (!same_file_as_any(direct, shard_paths) && file_readable(direct)) {
+        out_path = direct.string();
+        return true;
+    }
+    const fs::path sub = dir / "MTP" / "mtp.gguf";
+    if (!same_file_as_any(sub, shard_paths) && file_readable(sub)) {
+        out_path = sub.string();
+        return true;
+    }
+    auto scan = [&](const fs::path & d) -> std::string {
+        std::error_code ec;
+        if (!fs::is_directory(d, ec) || ec) return {};
+        std::vector<std::string> candidates;
+        for (fs::directory_iterator it(d, ec), end; !ec && it != end; it.increment(ec)) {
+            const fs::path p = it->path();
+            const std::string name = p.filename().string();
             std::string low = name;
             for (char & c : low) if (c >= 'A' && c <= 'Z') c = (char) (c - 'A' + 'a');
             if (low.find("mtp") == std::string::npos || low.size() < 5 ||
                 low.substr(low.size() - 5) != ".gguf") continue;
-            std::string cand = d + "/" + name;
-            if (cand == primary || !file_readable(cand)) continue;
-            found = cand;
-            break;
+            if (same_file_as_any(p, shard_paths) || !file_readable(p)) continue;
+            candidates.push_back(p.string());
         }
-        ::closedir(dh);
-        (void) prefix;
-        return found;
+        if (candidates.empty()) return {};
+        std::sort(candidates.begin(), candidates.end());
+        return candidates.front();
     };
-    std::string f = scan(dir, "");
-    if (!f.empty()) return f;
-    return scan(dir + "/MTP", "MTP/");
+    out_path = scan(dir);
+    if (!out_path.empty()) return true;
+    out_path = scan(dir / "MTP");
+    return true;
 }
 
 }  // namespace
@@ -238,8 +258,10 @@ bool load_nemochonk_model(const std::string & path,
                           ggml_backend_t backend,
                           ggml_backend_t expert_backend,
                           int max_ctx,
-                          NemoChonkWeights & out) {
+                          NemoChonkWeights & out,
+                          bool caches_already_allocated) {
     const auto t_load_begin = std::chrono::steady_clock::now();
+    free_nemochonk_weights(out);
     out.backend = backend;
     out.expert_backend = expert_backend;
     out.expert_split = expert_backend != nullptr;
@@ -271,7 +293,16 @@ bool load_nemochonk_model(const std::string & path,
     const uint32_t main_nextn = get_u32_or(gctx, P0 + "nextn_predict_layers", 0);
     bool mtp_sidecar = false;
     if (main_nextn == 0) {
-        const std::string sidecar_path = find_mtp_sidecar(path);
+        std::string sidecar_path;
+        std::string sidecar_err;
+        if (!find_mtp_sidecar(path, shard_paths, sidecar_path, sidecar_err)) {
+            set_last_error("nemochonk: " + sidecar_err);
+            for (ShardSource & opened : shards) {
+                gguf_free(opened.gctx);
+                if (opened.meta) ggml_free(opened.meta);
+            }
+            return false;
+        }
         if (!sidecar_path.empty()) {
             ShardSource side;
             side.path = sidecar_path;
@@ -295,31 +326,34 @@ bool load_nemochonk_model(const std::string & path,
 
     auto fail = [&](const std::string & message) -> bool {
         set_last_error("nemochonk: " + message);
-        if (out.buf) { ggml_backend_buffer_free(out.buf); out.buf = nullptr; }
-        if (out.expert_buf) { ggml_backend_buffer_free(out.expert_buf); out.expert_buf = nullptr; }
-        out.embedder.tok_embd_owned.clear();
-        out.embedder.tok_embd_bytes = nullptr;
-        if (out.fused_ctx) { ggml_free(out.fused_ctx); out.fused_ctx = nullptr; }
         for (ShardSource & shard : shards) {
             if (shard.gctx) { gguf_free(shard.gctx); shard.gctx = nullptr; }
             if (shard.meta) {
                 if (out.ctx == shard.meta) out.ctx = nullptr;
+                for (ggml_context * & extra : out.extra_meta_ctxs) {
+                    if (extra == shard.meta) extra = nullptr;
+                }
                 ggml_free(shard.meta);
                 shard.meta = nullptr;
             }
         }
-        out.extra_meta_ctxs.clear();
+        free_nemochonk_weights(out);
         return false;
     };
 
     const int64_t arch_id = gguf_find_key(gctx, "general.architecture");
-    const char * arch = arch_id >= 0 ? gguf_get_val_str(gctx, arch_id) : nullptr;
+    const char * arch =
+        (arch_id >= 0 && gguf_get_kv_type(gctx, arch_id) == GGUF_TYPE_STRING)
+            ? gguf_get_val_str(gctx, arch_id) : nullptr;
     if (!arch || std::strcmp(arch, kArch) != 0) {
         return fail(std::string("unexpected architecture '") + (arch ? arch : "") + "'");
     }
 
     const std::string P = std::string(kArch) + ".";
-    const uint32_t n_block  = main_blocks + (mtp_sidecar ? 1 : 0);
+    if (main_blocks == 0 || main_blocks > 1024) {
+        return fail("unsupported block_count=" + std::to_string(main_blocks));
+    }
+    const uint32_t n_block  = main_blocks + (mtp_sidecar ? 1u : 0u);
     const uint32_t nextn    = mtp_sidecar ? 1 : main_nextn;
     if (nextn > 1 || (nextn == 1 && n_block < 2)) {
         return fail("unsupported nextn_predict_layers=" + std::to_string(nextn));
@@ -429,7 +463,7 @@ bool load_nemochonk_model(const std::string & path,
     out.rms_eps = get_f32_or(gctx, P + "attention.layer_norm_rms_epsilon", 1e-5f);
     out.norm_eps = get_f32_or(gctx, P + "attention.layer_norm_epsilon", 1e-6f);
     out.ssm_decay_min = get_f32_or(gctx, P + "ssm.decay_min", 0.0f);
-    out.expert_weights_scale = get_f32_or(gctx, P + "expert_weights_scale", 1.0f);
+    out.expert_weights_scale = get_f32_or(gctx, P + "expert_weights_scale", 3.16f);
     out.expert_weights_norm = get_bool_or(gctx, P + "expert_weights_norm", true);
     out.router_bias_on_logits = router_bias_space == "logit";
     out.relu_clamp = 16.0f;
@@ -461,8 +495,10 @@ bool load_nemochonk_model(const std::string & path,
     if (!out.tok_embd || !out.output || !out.output_norm || !out.hc_head_read) {
         return fail("missing top-level tensor");
     }
-    if (out.tok_embd->ne[0] != (int64_t) n_embd || out.output->ne[0] != (int64_t) n_embd) {
-        return fail("unexpected token_embd/output embedding width");
+    if (out.tok_embd->ne[0] != (int64_t) n_embd || out.output->ne[0] != (int64_t) n_embd ||
+        out.tok_embd->ne[1] <= 0 || out.tok_embd->ne[2] != 1 || out.tok_embd->ne[3] != 1 ||
+        out.output->ne[1] != out.tok_embd->ne[1] || out.output->ne[2] != 1 || out.output->ne[3] != 1) {
+        return fail("unexpected token_embd/output shape");
     }
     out.n_vocab = (int) out.tok_embd->ne[1];
 
@@ -607,7 +643,10 @@ bool load_nemochonk_model(const std::string & path,
         }
         if (M.eh_proj->ne[0] != (int64_t) 2 * n_embd || M.eh_proj->ne[1] != (int64_t) n_embd ||
             M.enorm->ne[0] != (int64_t) n_embd || M.hnorm->ne[0] != (int64_t) n_embd ||
-            M.shared_head_norm->ne[0] != (int64_t) n_embd) {
+            M.shared_head_norm->ne[0] != (int64_t) n_embd ||
+            (M.draft_output && (M.draft_output->ne[0] != (int64_t) n_embd ||
+                                M.draft_output->ne[1] != (int64_t) out.n_vocab ||
+                                M.draft_output->ne[2] != 1 || M.draft_output->ne[3] != 1))) {
             return fail("unexpected MTP projection shape");
         }
         if (kv_arr[il] == 0 && !mtp_sidecar) {
@@ -715,7 +754,8 @@ bool load_nemochonk_model(const std::string & path,
 
     struct PendingTensor {
         ggml_tensor * tensor = nullptr;
-        size_t file_offset = 0;
+        size_t data_offset = 0;
+        size_t tensor_offset = 0;
         size_t file_size = 0;
         size_t shard = 0;
         int    layer = -1;
@@ -733,8 +773,8 @@ bool load_nemochonk_model(const std::string & path,
             ++resolved_wanted;
             PendingTensor p;
             p.tensor = value;
-            p.file_offset = gguf_get_data_offset(shards[s].gctx) +
-                            gguf_get_tensor_offset(shards[s].gctx, tid);
+            p.data_offset = gguf_get_data_offset(shards[s].gctx);
+            p.tensor_offset = gguf_get_tensor_offset(shards[s].gctx, tid);
             p.file_size = gguf_get_tensor_size(shards[s].gctx, tid);
             p.shard = s;
             const int el = expert_stack_layer(value);
@@ -785,8 +825,10 @@ bool load_nemochonk_model(const std::string & path,
         (out.mtp.present
             ? (size_t) (2 * (int) head_k + (int) idx_dim) * mtp_cache_tokens * 2
             : 0);
-    // Two concurrent serving slots each own a cache.
-    const size_t cache_bytes = cache_bytes_one * 2;
+    // Two concurrent serving slots each own a cache. When reloading during
+    // unpark(), those caches are already allocated on `backend` so target_free
+    // already reflects them.
+    const size_t cache_bytes = caches_already_allocated ? 0 : cache_bytes_one * 2;
     // Placement knobs (defaults are the fast/safe automatic config):
     //   NEMOCHONK_TARGET_EXPERT_LAYERS=N  place the first N MoE layers' routed
     //                                    expert stacks on the target (0 = none)
@@ -796,8 +838,11 @@ bool load_nemochonk_model(const std::string & path,
     const int target_device = ggml_backend_cuda_get_device_id(backend);
     size_t reserve_bytes = nemochonk_device_headroom_bytes(target_device);
     if (const char * r = std::getenv("NEMOCHONK_TARGET_RESERVE_MB")) {
-        const long long v = std::atoll(r);
-        if (v >= 0) reserve_bytes = (size_t) v << 20;
+        if (r[0]) {
+            char * end = nullptr;
+            const long long v = std::strtoll(r, &end, 10);
+            if (end != r && *end == '\0' && v >= 0) reserve_bytes = (size_t) v << 20;
+        }
     }
     size_t target_free = 0, target_total = 0;
     if (ggml_backend_dev_t target_dev = ggml_backend_get_device(backend)) {
@@ -814,7 +859,11 @@ bool load_nemochonk_model(const std::string & path,
     std::vector<bool> layer_on_target((size_t) n_blocks_total, false);
     int override_layers = -1;
     if (const char * o = std::getenv("NEMOCHONK_TARGET_EXPERT_LAYERS")) {
-        override_layers = std::atoi(o);
+        if (o[0]) {
+            char * end = nullptr;
+            const long v = std::strtol(o, &end, 10);
+            if (end != o && *end == '\0' && v >= 0) override_layers = (int) v;
+        }
     }
     if (!expert_backend) {
         for (int il : moe_layers) layer_on_target[il] = true;
@@ -859,7 +908,8 @@ bool load_nemochonk_model(const std::string & path,
         const size_t tensor_bytes = ggml_backend_buft_get_alloc_size(buft, p.tensor);
         TensorAllocation allocation;
         allocation.tensor = p.tensor;
-        allocation.file_offset = p.file_offset;
+        allocation.data_offset = p.data_offset;
+        allocation.tensor_offset = p.tensor_offset;
         allocation.file_size = p.file_size;
         allocation.buffer_offset = size;
         allocation.shard = p.shard;
@@ -947,7 +997,7 @@ bool load_nemochonk_model(const std::string & path,
     const auto t_upload_begin = std::chrono::steady_clock::now();
     std::vector<UploadPiece> pieces;
     if (!fused_srcs.empty()) {
-        struct SrcLoc { size_t shard = 0; size_t file_offset = 0; size_t size = 0; };
+        struct SrcLoc { size_t shard = 0; size_t data_offset = 0; size_t tensor_offset = 0; size_t size = 0; };
         std::unordered_map<ggml_tensor *, SrcLoc> loc;
         for (size_t s = 0; s < shards.size(); ++s) {
             const int64_t n_t = gguf_get_n_tensors(shards[s].gctx);
@@ -956,7 +1006,8 @@ bool load_nemochonk_model(const std::string & path,
                 ggml_tensor * value = ggml_get_tensor(shards[s].meta, name);
                 if (!value) continue;
                 loc[value] = { s,
-                    gguf_get_data_offset(shards[s].gctx) + gguf_get_tensor_offset(shards[s].gctx, tid),
+                    gguf_get_data_offset(shards[s].gctx),
+                    gguf_get_tensor_offset(shards[s].gctx, tid),
                     gguf_get_tensor_size(shards[s].gctx, tid) };
             }
         }
@@ -965,10 +1016,14 @@ bool load_nemochonk_model(const std::string & path,
             if (it == loc.end()) return fail("fused source tensor missing from GGUF table");
             const SrcLoc & l = it->second;
             const GgufMmap & mmap = mmaps[l.shard];
-            if (l.file_offset + l.size > mmap.size() || l.size != ggml_nbytes(fs.src)) {
-                return fail("fused source tensor bounds mismatch");
+            if (!gguf_tensor_in_file(l.data_offset, l.tensor_offset, l.size, mmap.size()) ||
+                l.size != ggml_nbytes(fs.src)) {
+                return fail(gguf_bounds_error("nemochonk fused source", fs.src->name,
+                                              ggml_type_name(fs.src->type),
+                                              l.data_offset, l.tensor_offset, l.size, mmap.size()));
             }
-            const uint8_t * ptr = static_cast<const uint8_t *>(mmap.data()) + l.file_offset;
+            const uint8_t * ptr =
+                static_cast<const uint8_t *>(mmap.data()) + l.data_offset + l.tensor_offset;
             const size_t piece = (size_t) 64 << 20;
             for (size_t pos = 0; pos < l.size; pos += piece) {
                 const size_t n = std::min(piece, l.size - pos);
@@ -983,17 +1038,26 @@ bool load_nemochonk_model(const std::string & path,
     }
     for (const TensorAllocation & allocation : allocations) {
         const GgufMmap & mmap = mmaps[allocation.shard];
-        if (allocation.file_offset + allocation.file_size < allocation.file_offset ||
-            allocation.file_offset + allocation.file_size > mmap.size()) {
-            return fail("truncated tensor data for " + std::string(allocation.tensor->name));
+        if (!gguf_tensor_in_file(allocation.data_offset, allocation.tensor_offset,
+                                 allocation.file_size, mmap.size()) ||
+            allocation.file_size != ggml_nbytes(allocation.tensor)) {
+            return fail(gguf_bounds_error("nemochonk", allocation.tensor->name,
+                                          ggml_type_name(allocation.tensor->type),
+                                          allocation.data_offset, allocation.tensor_offset,
+                                          allocation.file_size, mmap.size()));
         }
         append_upload_pieces(pieces, allocation.tensor,
-            static_cast<const uint8_t *>(mmap.data()) + allocation.file_offset,
+            static_cast<const uint8_t *>(mmap.data()) +
+                allocation.data_offset + allocation.tensor_offset,
             allocation.file_size);
     }
     {
         const auto t0 = std::chrono::steady_clock::now();
-        const size_t bytes = upload_pieces(pieces);
+        bool upload_ok = false;
+        const size_t bytes = upload_pieces(pieces, 0, &upload_ok);
+        if (!upload_ok) {
+            return fail("weight upload failed");
+        }
         const double s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
         std::fprintf(stderr, "[nemochonk] uploaded %.2f GiB in %.2f s (%.2f GB/s, up to %d threads per device)\n",
                      bytes / 1073741824.0, s, s > 0 ? bytes / s / 1e9 : 0.0, upload_threads());
@@ -1014,12 +1078,15 @@ bool load_nemochonk_model(const std::string & path,
     const size_t token_relative_offset = gguf_get_tensor_offset(shards[token_shard].gctx, token_tid);
     const size_t token_size = gguf_get_tensor_size(shards[token_shard].gctx, token_tid);
     const size_t data_offset = gguf_get_data_offset(shards[token_shard].gctx);
-    const size_t token_file_offset = data_offset + token_relative_offset;
     const GgufMmap & token_mmap = mmaps[token_shard];
-    if (token_file_offset + token_size < token_file_offset ||
-        token_file_offset + token_size > token_mmap.size()) {
-        return fail("truncated token_embd.weight");
+    if (!gguf_tensor_in_file(data_offset, token_relative_offset, token_size, token_mmap.size()) ||
+        token_size != ggml_nbytes(out.tok_embd)) {
+        return fail(gguf_bounds_error("nemochonk", "token_embd.weight",
+                                      ggml_type_name(out.tok_embd->type),
+                                      data_offset, token_relative_offset, token_size,
+                                      token_mmap.size()));
     }
+    const size_t token_file_offset = data_offset + token_relative_offset;
     out.embedder.tok_embd_owned.assign(
         static_cast<const uint8_t *>(token_mmap.data()) + token_file_offset,
         static_cast<const uint8_t *>(token_mmap.data()) + token_file_offset + token_size);

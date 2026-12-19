@@ -68,8 +68,6 @@ struct PixtralPixels {
     // Rows the vision tower outputs: grid_columns * grid_rows patch rows plus
     // one [IMG_BREAK] row between consecutive grid rows.
     int image_tokens() const { return grid_columns * grid_rows + grid_rows - 1; }
-    // Prompt tokens the image expands to, including the trailing [IMG_END].
-    int prompt_tokens() const { return grid_columns * grid_rows + grid_rows; }
 };
 
 // Size the model resizes a width x height image to (multiples of
