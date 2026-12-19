@@ -192,6 +192,26 @@ private:
     // the drafter (none, whole or split).
     bool cluster_agree_prefill_chunk();
     bool cluster_agree_drafter();
+    // --cluster-dense-rank: every setting that shapes a forward's exchanges.
+    bool cluster_agree_forward_plan();
+    // --cluster-dense-rank: the prompt-chunk plan the ranks run in step, put
+    // back after a reload (unpark) re-derived it from this rank's hardware.
+    // The drafter swap as agreed at start-up; the chunk caps as they stood
+    // before the reload (agreed, with any sticky reduction since).
+    struct AgreedDraftSwap {
+        bool set = false;
+        bool on = false;
+        int cap_with = 0;
+        int cap_without = 0;
+    };
+    AgreedDraftSwap agreed_draft_swap_;
+    struct ChunkPlan {
+        int cap = 0;
+        int long_chunk = 0;
+        bool swap_live = false;
+    };
+    ChunkPlan chunk_plan() const;
+    bool keep_cluster_chunk_plan(const ChunkPlan & before);
     std::unique_ptr<Ds4ClusterRuntime> cluster_;
 
     DeepSeek4BackendConfig cfg_;
@@ -485,6 +505,7 @@ private:
 
     bool load_model();
     bool init_hybrid_model();
+    bool init_expert_only_shard();
     bool init_streamed_expert_tier();
     // `expert_tier_serving`: the expert device kept its tier through a release
     // and is checked as a serving device, not a loading one.

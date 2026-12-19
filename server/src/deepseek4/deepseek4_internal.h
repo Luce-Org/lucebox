@@ -1140,6 +1140,23 @@ bool deepseek4_validate_image_batch(
     int count, int position, vision::ImageSpanView spans,
     bool & has_images, std::string & error);
 
+bool build_deepseek4_moe_hybrid_storage_from_file(
+    const std::string &         path,
+    ggml_backend_t              backend,
+    const DeepSeek4Weights &    w,
+    const MoeHybridPlacement &  placement,
+    const MoeHybridConfig *     cfg_override,
+    MoeHybridStorage &          out,
+    std::string *               err = nullptr);
+
+bool build_deepseek4_moe_hybrid_storage_from_file(
+    const std::string &         path,
+    ggml_backend_t              backend,
+    const DeepSeek4Weights &    w,
+    const MoeHybridPlacement &  placement,
+    MoeHybridStorage &          out,
+    std::string *               err = nullptr);
+
 bool build_deepseek4_moe_hybrid_storage_from_file_with_mmap(
     const std::string &         path,
     ggml_backend_t              backend,
