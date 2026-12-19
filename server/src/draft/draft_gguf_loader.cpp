@@ -137,7 +137,8 @@ bool load_draft_gguf(const std::string & path,
         arch_s = arch;
         if (arch_s != "qwen35-dflash-draft" &&
             arch_s != "dflash-draft" &&
-            arch_s != "gemma4-dflash-draft") {
+            arch_s != "gemma4-dflash-draft" &&
+            arch_s != "dflash") {
             set_last_error(std::string("unexpected draft arch: ") + arch +
                            " (expected qwen35-dflash-draft, dflash-draft, or gemma4-dflash-draft)");
             gguf_free(gctx);
@@ -167,6 +168,7 @@ bool load_draft_gguf(const std::string & path,
     const uint32_t n_head_kv = read_u32("attention.head_count_kv", 0);
     const uint32_t head_dim  = read_u32("attention.key_length",    0);
     const uint32_t block_sz  = read_u32("dflash.block_size",       0);
+    const uint32_t block_sz_fb = block_sz ? block_sz : read_u32("block_size", 0);
     uint32_t n_tgt_lay       = read_u32("dflash.n_target_layers",  0);
     const uint32_t domino_meta_enabled = read_u32("dflash.domino.enabled", 0);
     const uint32_t domino_meta_gru     = read_u32("dflash.domino.gru_hidden_dim", 0);
@@ -212,7 +214,7 @@ bool load_draft_gguf(const std::string & path,
     }
 
     // Store GGUF-declared config into DraftWeights (replaces hardcoded defaults).
-    out.block_size = (int)block_sz;
+    out.block_size = (int)block_sz_fb;
     out.n_target_layers = (int)n_tgt_lay;
 
     // Propagate target model properties if available.
@@ -302,12 +304,19 @@ bool load_draft_gguf(const std::string & path,
         return ggml_get_tensor(meta_ctx, name);
     };
     auto g_any = [&](const char * a, const char * b) -> ggml_tensor * {
-        if (ggml_tensor * t = g(a)) return t;
-        return g(b);
+        if (a) { if (ggml_tensor * t = g(a)) return t; }
+        if (b) { if (ggml_tensor * t = g(b)) return t; }
+        return nullptr;
     };
 
-    out.fc          = g_any("dflash.fc.weight", "dflash_fc.weight");
-    out.hidden_norm = g_any("dflash.hidden_norm.weight", "dflash_hidden_norm.weight");
+    auto g_any3 = [&](const char * a, const char * b, const char * c) -> ggml_tensor * {
+        if (ggml_tensor * t = g_any(a, b)) return t;
+        if (c) { if (ggml_tensor * t = g(c)) return t; }
+        return nullptr;
+    };
+
+    out.fc          = g_any3("dflash.fc.weight", "dflash_fc.weight", "fc.weight");
+    out.hidden_norm = g_any3("dflash.hidden_norm.weight", "dflash_hidden_norm.weight", "enc.output_norm.weight");
     out.out_norm    = g("output_norm.weight");
     if (!out.fc || !out.hidden_norm || !out.out_norm) {
         set_last_error("draft GGUF: missing top-level tensors "
@@ -353,10 +362,14 @@ bool load_draft_gguf(const std::string & path,
         L.w_up      = fnd("ffn_up.weight");
         L.w_down    = fnd("ffn_down.weight");
         // DFlash 2 grouped dynamic convs (optional)
-        L.attn_conv.base = fnd("attn_conv.base");
-        L.attn_conv.proj = fnd("attn_conv.proj.weight");
-        L.mlp_conv.base  = fnd("ffn_conv.base");
-        L.mlp_conv.proj  = fnd("ffn_conv.proj.weight");
+        auto fnd_any = [&](const char * a, const char * b) -> ggml_tensor * {
+            if (ggml_tensor * t = fnd(a)) return t;
+            return fnd(b);
+        };
+        L.attn_conv.base = fnd_any("attn_conv.base", "attn_conv_base");
+        L.attn_conv.proj = fnd_any("attn_conv.proj.weight", "attn_conv_proj.weight");
+        L.mlp_conv.base  = fnd_any("ffn_conv.base", "ffn_conv_base");
+        L.mlp_conv.proj  = fnd_any("ffn_conv.proj.weight", "ffn_conv_proj.weight");
         if (!L.attn_norm || !L.ffn_norm || !L.wq || !L.wk || !L.wv || !L.wo ||
             !L.q_norm || !L.k_norm || !L.w_gate || !L.w_up || !L.w_down) {
             char b[128];
@@ -510,20 +523,23 @@ bool load_draft_gguf(const std::string & path,
     // DFlash 2: dynamic convs in every layer + candidate selector head.
     {
         const int conv_k = (int)read_u32("dflash.dflash2.conv_kernel_size", 0);
+        const int conv_k_fb = conv_k ? conv_k : (int)read_u32("conv_kernel_size", 0);
         int n_conv = 0;
         for (const DraftLayer & L : out.layers) {
             if (L.attn_conv.present() && L.mlp_conv.present()) n_conv++;
         }
-        if (n_conv > 0 || conv_k > 0) {
-            if (n_conv != out.n_layer || conv_k <= 0) {
+        if (n_conv > 0 || conv_k_fb > 0) {
+            if (n_conv != out.n_layer || conv_k_fb <= 0) {
                 set_last_error("draft GGUF: DFlash 2 conv tensors/metadata incomplete "
                                "(need attn_conv/ffn_conv base+proj in every layer and "
                                "dflash.dflash2.conv_kernel_size)");
                 ggml_free(meta_ctx); out.ctx = nullptr; gguf_free(gctx);
                 return false;
             }
-            out.conv_kernel_size = conv_k;
-            out.conv_group_size  = (int)read_u32("dflash.dflash2.conv_group_size", 16);
+            out.conv_kernel_size = conv_k_fb;
+            out.conv_group_size  = (int)(read_u32("dflash.dflash2.conv_group_size", 0)
+                                         ? read_u32("dflash.dflash2.conv_group_size", 16)
+                                         : read_u32("conv_group_size", 16));
             if (out.conv_group_size <= 0 || out.n_embd % out.conv_group_size != 0) {
                 char b[192];
                 std::snprintf(b, sizeof(b),
@@ -549,10 +565,10 @@ bool load_draft_gguf(const std::string & path,
                     std::snprintf(proj_name, sizeof(proj_name),
                                   "blk.%d.%s.proj", il, kinds[ci]);
                     shapes_ok =
-                        check_shape_3d(convs[ci]->base, out.n_embd, conv_k, 2,
+                        check_shape_3d(convs[ci]->base, out.n_embd, out.conv_kernel_size, 2,
                                        base_name, shape_err, sizeof(shape_err)) &&
                         check_shape_2d(convs[ci]->proj, out.n_embd,
-                                       2 * conv_k * groups, proj_name,
+                                       2 * out.conv_kernel_size * groups, proj_name,
                                        shape_err, sizeof(shape_err));
                 }
             }
@@ -565,10 +581,11 @@ bool load_draft_gguf(const std::string & path,
                          out.conv_kernel_size, out.conv_group_size);
         }
         out.selector = DraftSelectorWeights{};
-        out.selector.hproj   = g("dflash.selector.hproj.weight");
-        out.selector.pred_cb = g("dflash.selector.pred_cb");
-        out.selector.succ_cb = g("dflash.selector.succ_cb");
+        out.selector.hproj   = g_any3("dflash.selector.hproj.weight", "selector_hidden.weight", nullptr);
+        out.selector.pred_cb = g_any3("dflash.selector.pred_cb", "selector_predecessor.weight", nullptr);
+        out.selector.succ_cb = g_any3("dflash.selector.succ_cb", "selector_successor.weight", nullptr);
         const uint32_t sel_rank = read_u32("dflash.dflash2.selector_rank", 0);
+        const uint32_t sel_rank_fb = sel_rank ? sel_rank : read_u32("selector_rank", 0);
         if (out.selector.hproj || out.selector.pred_cb || out.selector.succ_cb || sel_rank) {
             if (!out.selector.hproj || !out.selector.pred_cb || !out.selector.succ_cb) {
                 set_last_error("draft GGUF: DFlash 2 selector tensors incomplete "
@@ -576,8 +593,10 @@ bool load_draft_gguf(const std::string & path,
                 ggml_free(meta_ctx); out.ctx = nullptr; gguf_free(gctx);
                 return false;
             }
-            out.selector.rank  = sel_rank ? (int)sel_rank : (int)out.selector.hproj->ne[1];
-            out.selector.top_k = (int)read_u32("dflash.dflash2.selector_top_k", 16);
+            out.selector.rank  = sel_rank_fb ? (int)sel_rank_fb : (int)out.selector.hproj->ne[1];
+            out.selector.top_k = (int)(read_u32("dflash.dflash2.selector_top_k", 0)
+                                       ? read_u32("dflash.dflash2.selector_top_k", 16)
+                                       : read_u32("selector_top_k", 16));
             if (out.selector.top_k <= 0 || out.selector.top_k > 256) {
                 set_last_error("draft GGUF: dflash.dflash2.selector_top_k out of range (1..256)");
                 ggml_free(meta_ctx); out.ctx = nullptr; gguf_free(gctx);

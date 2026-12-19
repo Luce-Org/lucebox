@@ -1,0 +1,174 @@
+// MuseGlimmerBackend — ModelBackend for Muse Glimmer 1.5 30B (text).
+//
+// Forked from Qwen3Backend with the Muse Glimmer deltas:
+//   - post-attention / post-FFN RMS norms (eps 1e-8)
+//   - sigmoid attention output gate before o_proj
+//   - hybrid SWA (window 2048 on il%4!=3, full attention every 4th layer)
+//   - final-logit scale (output_multiplier) + tanh softcap
+//   - optional DFlash2 speculative decode (fork of the gemma4 loop)
+
+#pragma once
+
+#include "common/model_backend.h"
+#include "placement/placement_config.h"
+#include "muse_glimmer_model.h"
+#include "common/dflash/dflash_feature_ring.h"
+#include "common/dflash/dflash_draft_graph.h"
+#include "internal.h"
+#include "common/sampler.h"
+
+#include "ggml.h"
+#include "ggml-backend.h"
+
+#include <optional>
+#include <random>
+#include <string>
+#include <vector>
+
+namespace luce::common {
+
+struct MuseGlimmerBackendConfig {
+    std::string     model_path;
+    std::optional<std::string> draft_path;
+    int             draft_gpu = -1;
+    int             draft_ctx_max = 2048;
+    DevicePlacement device;
+    int             stream_fd  = -1;
+    int             chunk      = 512;
+};
+
+// Persistent KV cache for incremental decode.
+struct MuseGlimmerCache {
+    int cur_pos  = 0;
+    int last_tok = -1;
+    int max_ctx  = 0;
+    int n_layer  = 0;
+
+    // Per-layer K/V: [head_dim, max_ctx, n_head_kv].
+    std::vector<ggml_tensor *> k;
+    std::vector<ggml_tensor *> v;
+
+    // DFlash feature capture ring: [n_capture*hidden, cap] BF16.
+    ggml_tensor *         target_feat      = nullptr;
+    int                   target_feat_cap  = 0;
+    int                   n_capture_layers = 0;
+    std::vector<int>      capture_layer_ids;
+    ggml_context *        feat_ctx = nullptr;
+    ggml_backend_buffer_t feat_buf = nullptr;
+
+    ggml_context *        ctx = nullptr;
+    ggml_backend_buffer_t buf = nullptr;
+};
+
+bool  create_muse_glimmer_cache(ggml_backend_t backend, const MuseGlimmerWeights & w,
+                                int max_ctx, MuseGlimmerCache & out);
+void  free_muse_glimmer_cache(MuseGlimmerCache & c);
+bool  create_muse_glimmer_target_feat(ggml_backend_t backend, MuseGlimmerCache & cache,
+                                      int n_capture_layers, int hidden_size, int cap);
+
+struct MuseGlimmerSnapshot {
+    int  cur_pos = 0;
+    std::vector<ggml_tensor *> k_snap;
+    std::vector<ggml_tensor *> v_snap;
+    ggml_context *        ctx = nullptr;
+    ggml_backend_buffer_t buf = nullptr;
+};
+
+void free_muse_glimmer_snapshot(MuseGlimmerSnapshot & s);
+
+class MuseGlimmerDFlashTarget;
+
+class MuseGlimmerBackend : public ModelBackend {
+public:
+    explicit MuseGlimmerBackend(MuseGlimmerBackendConfig cfg);
+    ~MuseGlimmerBackend() override;
+
+    MuseGlimmerBackend(const MuseGlimmerBackend &) = delete;
+    MuseGlimmerBackend & operator=(const MuseGlimmerBackend &) = delete;
+
+    bool init();
+
+    void print_ready_banner() const override;
+
+    bool park(ParkTarget target) override;
+    bool unpark(ParkTarget target) override;
+    bool is_target_parked() const override { return parked_; }
+
+    GenerateResult generate_impl(const GenerateRequest & req,
+                                 const DaemonIO & io) override;
+
+    bool snapshot_save(int slot) override;
+    void snapshot_free(int slot) override;
+    bool snapshot_used(int slot) const override;
+    int  snapshot_cur_pos(int slot) const override;
+
+    GenerateResult restore_and_generate_impl(int slot,
+                                             const GenerateRequest & req,
+                                             const DaemonIO & io) override;
+
+    SnapshotRef snapshot_ref(int slot) const override;
+    bool snapshot_adopt(int slot, ggml_context * ctx,
+                        ggml_backend_buffer_t buf, int cur_pos,
+                        int32_t last_tok = -1) override;
+
+    void free_drafter() override;
+
+    bool handle_compress(const std::string & line,
+                         const DaemonIO & io) override;
+
+    void shutdown() override;
+
+    // Step forward: run n_tokens through all layers, write K/V into cache,
+    // return logits for the last token. When capture_base >= 0, the
+    // pre-layer residual of every capture layer is written into
+    // cache_.target_feat at ring slot (kv_start+i) % cap.
+    bool do_step(const float * embed, int n_tokens, int kv_start,
+                 std::vector<float> & out_logits, int capture_base = -1,
+                 std::vector<float> * all_logits = nullptr);
+
+    // Accessors for the DFlash target adapter.
+    MuseGlimmerWeights & weights() { return w_; }
+    MuseGlimmerCache & cache_ref() { return cache_; }
+    int draft_mask_token() const { return dw_.mask_token_id; }
+    const std::vector<int> & draft_capture_ids() const { return dw_.capture_layer_ids; }
+    int draft_n_target_layers() const { return dw_.n_target_layers; }
+
+    bool load_decode_draft();
+    void free_decode_draft();
+
+private:
+    MuseGlimmerBackendConfig cfg_;
+    ggml_backend_t        backend_ = nullptr;
+    MuseGlimmerWeights    w_;
+    MuseGlimmerCache      cache_;
+    bool                  parked_ = false;
+
+    // DFlash draft state
+    DraftWeights          dw_;
+    ggml_backend_t        draft_backend_ = nullptr;
+    DraftFeatureMirror    feature_mirror_;
+    MuseGlimmerDFlashTarget * dflash_target_ = nullptr;
+    bool                  draft_parked_ = false;
+
+    SamplerCfg            sampler_;
+    std::mt19937_64       sampler_rng_{std::random_device{}()};
+
+    static constexpr int PREFIX_SLOTS = 8;
+    MuseGlimmerSnapshot   snapshots_[PREFIX_SLOTS];
+
+    int do_prefill(const std::vector<int32_t> & tokens, const DaemonIO & io,
+                   int kv_offset = 0);
+    bool do_decode(int committed, std::vector<int32_t> & out_tokens,
+                   const DaemonIO & io, ThinkingBudget & budget,
+                   bool & forced_close);
+    bool do_spec_decode(int committed, int32_t last_tok,
+                        std::vector<int32_t> & out_tokens,
+                        const DaemonIO & io, ThinkingBudget & budget,
+                        float * accept_rate_out = nullptr);
+
+    bool embed_one(int32_t tok, std::vector<float> & embed_buf);
+
+    std::vector<float> last_logits_;
+};
+
+}  // namespace luce::common

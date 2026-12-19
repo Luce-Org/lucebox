@@ -13,6 +13,7 @@
 #include "laguna_backend.h"
 #include "laguna_layer_split_adapter.h"
 #include "qwen3_backend.h"
+#include "muse_glimmer_backend.h"
 #include "gemma4_backend.h"
 #include "gemma4_layer_split_adapter.h"
 #include "deepseek4_backend.h"
@@ -105,6 +106,8 @@ LUCE_CHECK_ARCH("bailingmoe3", BailingMoe3Config,   NoLayerSplitConfig);
 LUCE_CHECK_ARCH("qwen4exp",   Qwen4ExpBackendConfig, NoLayerSplitConfig);
 LUCE_CHECK_ARCH("laguna",    LagunaBackendArgs,     LagunaLayerSplitAdapterConfig);
 LUCE_CHECK_ARCH("qwen3",     Qwen3BackendConfig,    NoLayerSplitConfig);
+LUCE_CHECK_ARCH("muse_glimmer", MuseGlimmerBackendConfig, NoLayerSplitConfig);
+LUCE_CHECK_ARCH("muse-glimmer", MuseGlimmerBackendConfig, NoLayerSplitConfig);
 LUCE_CHECK_ARCH("gemma4",    Gemma4BackendConfig,   Gemma4LayerSplitAdapterConfig);
 LUCE_CHECK_ARCH("deepseek4", DeepSeek4BackendConfig, DeepSeek4LayerSplitAdapterConfig);
 LUCE_CHECK_ARCH("deepseek41", DeepSeek4BackendConfig, NoLayerSplitConfig);
@@ -388,6 +391,23 @@ std::unique_ptr<ModelBackend> construct_backend(
         auto backend = std::make_unique<Qwen3Backend>(std::move(qcfg));
         if (!backend->init()) {
             std::fprintf(stderr, "[backend_factory] Qwen3Backend init failed\n");
+            return nullptr;
+        }
+        return backend;
+
+    } else if (arch == "muse_glimmer" || arch == "muse-glimmer") {
+        MuseGlimmerBackendConfig mgcfg;
+        mgcfg.model_path    = model.path;
+        mgcfg.draft_path    = speculation.draft_path;
+        mgcfg.draft_gpu     = placement.draft.gpu;
+        mgcfg.draft_ctx_max = cache.draft_ctx_max;
+        mgcfg.device        = placement.target;
+        mgcfg.stream_fd     = execution.stream_fd;
+        mgcfg.chunk         = execution.chunk;
+
+        auto backend = std::make_unique<MuseGlimmerBackend>(std::move(mgcfg));
+        if (!backend->init()) {
+            std::fprintf(stderr, "[backend_factory] MuseGlimmerBackend init failed\n");
             return nullptr;
         }
         return backend;
