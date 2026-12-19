@@ -20963,6 +20963,7 @@ TEST_CASE(ServerUnitFixture, test_emitter_tool_only_bare_name_remains_zero_arg_c
         }
     });
     auto em = make_emitter(ApiFormat::OPENAI_CHAT, tools);
+    em.set_bare_tool_name_call(true);
     em.emit_start();
     em.emit_token("ping");
     em.emit_finish(1);
@@ -20973,6 +20974,28 @@ TEST_CASE(ServerUnitFixture, test_emitter_tool_only_bare_name_remains_zero_arg_c
         TEST_ASSERT(em.tool_calls()[0].arguments == "{}");
     }
     TEST_ASSERT(em.accumulated_text().empty());
+}
+
+// Without the stripped-Laguna protocol, a reply that happens to equal a
+// declared tool name is ordinary text, not a zero-argument tool call.
+TEST_CASE(ServerUnitFixture, test_emitter_plain_answer_equal_to_tool_name_stays_content) {
+    json tools = json::array({
+        {
+            {"type", "function"},
+            {"function", {
+                {"name", "ping"},
+                {"parameters", {{"type", "object"}, {"properties", json::object()}}}
+            }}
+        }
+    });
+    auto em = make_emitter(ApiFormat::OPENAI_CHAT, tools);
+    em.emit_start();
+    em.emit_token("ping");
+    const std::string wire = concat(em.emit_finish(1));
+    TEST_ASSERT(em.tool_calls().empty());
+    TEST_ASSERT(em.finish_reason() == "stop");
+    TEST_ASSERT(em.accumulated_text() == "ping");
+    TEST_ASSERT(wire.find("\"content\":\"ping\"") != std::string::npos);
 }
 
 // Under tool_choice "none" there is no call to recognise: a reply that is
