@@ -9618,7 +9618,7 @@ TEST_CASE(ServerUnitFixture, test_normalize_tool_history_cache_boundaries_all_ap
     const json arguments = {{"path", "/a"}};
     const std::string raw = "Checking.\n<tool_call>RAW ORIGINAL TURN</tool_call>\n";
     for (const auto & [format, input] : tool_history_inputs(arguments)) {
-        ToolMemory memory(2);
+        ToolMemory memory(3);
         const auto check = [&](bool replayed) {
             const auto chat = normalize_chat_messages(input, format, memory);
             // Responses message + adjacent calls must stay one assistant turn,
@@ -9644,9 +9644,15 @@ TEST_CASE(ServerUnitFixture, test_normalize_tool_history_cache_boundaries_all_ap
         check(false);
         memory.remember({"call_a"}, raw);
         check(false);  // A partial hit must not erase the uncached call.
+        memory.remember({"call_b"}, raw);
+        check(false);  // Identical text from two turns is not a joint turn.
+        memory.remember({"call_a", "call_b", "call_c"}, raw);
+        check(false);  // The client omitted a call: don't put it back.
+        memory.remember({"call_b", "call_a"}, raw);
+        check(false);  // Call order matters, even though result order does not.
         memory.remember({"call_a", "call_b"}, raw);
         check(true);
-        memory.remember({"unrelated"}, "Other turn");
+        memory.remember({"other_a", "other_b"}, "Other turn");
         check(false);  // Eviction of either ID invalidates replay of the turn.
         memory.remember({"call_a"}, raw);
         memory.remember({"call_b"}, "A different turn.");
@@ -9676,6 +9682,46 @@ TEST_CASE(ServerUnitFixture, test_normalize_tool_history_cache_boundaries_all_ap
             TEST_ASSERT(chat[1].tool_calls[1].name == "finish");
         }
     }
+}
+
+TEST_CASE(ServerUnitFixture, test_tool_memory_evicts_and_replaces_whole_turns) {
+    ToolMemory memory(3);
+    memory.remember({"a", "b"}, "both calls");
+    memory.remember({"c"}, "third");
+    TEST_ASSERT(memory.lookup({"a", "b"}) == "both calls");
+    memory.remember({"d"}, "fourth");
+    TEST_ASSERT(memory.lookup({"c"}).empty());
+
+    // Misses must not promote the turn ahead of d.
+    TEST_ASSERT(memory.lookup({"a"}).empty());
+    TEST_ASSERT(memory.lookup({"b", "b"}).empty());
+    memory.remember({"e"}, "fifth");
+    TEST_ASSERT(memory.stats().current_entries == 2);
+    TEST_ASSERT(memory.lookup({"a", "b"}).empty());
+    TEST_ASSERT(memory.lookup({"d"}) == "fourth");
+
+    memory.remember({"d", "e"}, "together");
+    memory.remember({"e"}, "replacement");
+    TEST_ASSERT(memory.stats().current_entries == 1);
+    TEST_ASSERT(memory.lookup({"d"}).empty());
+    TEST_ASSERT(memory.lookup({"e"}) == "replacement");
+}
+
+TEST_CASE(ServerUnitFixture, test_tool_memory_budget_never_leaves_a_partial_turn) {
+    ToolMemory memory(3, 10);
+    memory.remember({"a", ""}, "missing");
+    memory.remember({"b", "b"}, "duplicate");
+    TEST_ASSERT(memory.stats().current_entries == 0);
+
+    // Eight bytes of text and two one-byte IDs fit exactly.
+    memory.remember({"a", "b"}, "12345678");
+    TEST_ASSERT(memory.stats().current_bytes == 10);
+    memory.remember({"c"}, "too large to cache");
+    TEST_ASSERT(memory.lookup({"a", "b"}) == "12345678");
+    memory.remember({"c"}, "new");
+    TEST_ASSERT(memory.stats().current_entries == 1);
+    TEST_ASSERT(memory.lookup({"b"}).empty());
+    TEST_ASSERT(memory.lookup({"c"}) == "new");
 }
 
 TEST_CASE(ServerUnitFixture, test_jinja_normalized_tool_history_structure_and_replay) {
