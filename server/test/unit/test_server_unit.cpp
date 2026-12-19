@@ -5287,16 +5287,28 @@ TEST_CASE(ServerUnitFixture, test_stop_sequence_streaming_output) {
 }
 
 TEST_CASE(ServerUnitFixture, test_stop_sequence_anthropic_format) {
-    // Anthropic format should emit end_turn stop_reason.
+    // Anthropic format should report stop_sequence and echo the matched string.
     auto em = make_emitter_with_stops(ApiFormat::ANTHROPIC, {"DONE"});
     em.emit_start();
     em.emit_token("This is content DONE rest");
 
     TEST_ASSERT(em.stop_hit());
+    TEST_ASSERT(em.matched_stop_sequence() == "DONE");
     auto finish = em.emit_finish(5);
     std::string all = concat(finish);
-    TEST_ASSERT(all.find("end_turn") != std::string::npos);
-    TEST_ASSERT(all.find("message_stop") != std::string::npos);
+    TEST_ASSERT_MSG(all.find("\"stop_reason\":\"stop_sequence\"") != std::string::npos, all);
+    TEST_ASSERT_MSG(all.find("\"stop_sequence\":\"DONE\"") != std::string::npos, all);
+}
+
+TEST_CASE(ServerUnitFixture, test_nonstream_stop_sequence_anthropic_fields) {
+    auto em = make_emitter_with_stops(ApiFormat::ANTHROPIC, {"DONE"});
+    em.emit_start();
+    em.emit_token("This is content DONE rest");
+    em.emit_finish(6);
+    const json body = build_non_streaming_response(
+        ParsedRequest{}, GenerateResult{}, 512, GenTimings{}, CompletionTokenCounts{6, 0, 5}, em);
+    TEST_ASSERT(body["stop_reason"] == "stop_sequence");
+    TEST_ASSERT(body["stop_sequence"] == "DONE");
 }
 
 TEST_CASE(ServerUnitFixture, test_stop_sequence_in_reasoning_mode) {
@@ -20608,7 +20620,8 @@ TEST_CASE(ServerUnitFixture, test_emitter_streaming_anthropic_stop_sequence_beat
     TEST_ASSERT(em.stop_hit());
     TEST_ASSERT(em.finish_reason() == "stop");
     std::string text = concat(chunks);
-    TEST_ASSERT(text.find("\"stop_reason\":\"end_turn\"") != std::string::npos);
+    TEST_ASSERT(text.find("\"stop_reason\":\"stop_sequence\"") != std::string::npos);
+    TEST_ASSERT(text.find("\"stop_sequence\":\"END\"") != std::string::npos);
 }
 
 TEST_CASE(ServerUnitFixture, test_parse_function_calls_json_lines) {
@@ -21146,7 +21159,8 @@ TEST_CASE(ServerUnitFixture, test_nonstream_stop_sequence_at_cap_finishes_as_sto
         const json response = json::parse(stop_sequence_response(
             server, (int) reply.size(), anthropic, false, "END"));
         const bool ok = anthropic
-            ? response["stop_reason"] == "end_turn" && response["content"][0]["text"] == "Hello "
+            ? response["stop_reason"] == "stop_sequence" && response["stop_sequence"] == "END" &&
+                  response["content"][0]["text"] == "Hello "
             : response["choices"][0]["finish_reason"] == "stop" &&
                   response["choices"][0]["message"]["content"] == "Hello ";
         if (!ok) {
@@ -24582,7 +24596,8 @@ TEST_CASE(ServerUnitFixture, test_serial_stop_sequence_ends_decode_before_cap) {
         if (name == "content_block_delta") content += event.at("delta").value("text", "");
         if (name == "message_delta") {
             CHECK(event.at("usage").at("output_tokens") == through_stop);
-            if (event.at("delta").at("stop_reason") == "end_turn") ++stops;
+            if (event.at("delta").at("stop_reason") == "stop_sequence" &&
+                event.at("delta").at("stop_sequence") == "END") ++stops;
         }
     }
     CHECK(content == "Hello " && stops == 1);
