@@ -20018,6 +20018,10 @@ TEST_CASE(ServerUnitFixture, test_response_error_maps_every_generation_code) {
         {GenerateErrorCode::DecodeFailed, 500},
         {GenerateErrorCode::InvalidSnapshotSlot, 500},
         {GenerateErrorCode::ModelParked, 503},
+        {GenerateErrorCode::Cancelled, 500},
+        {GenerateErrorCode::OutputBackpressure, 503},
+        {GenerateErrorCode::Overloaded, 503},
+        {GenerateErrorCode::ShuttingDown, 503},
         {GenerateErrorCode::BackendSpecific, 500},
     };
 
@@ -20026,12 +20030,19 @@ TEST_CASE(ServerUnitFixture, test_response_error_maps_every_generation_code) {
         TEST_ASSERT(!error.code.empty());
         TEST_ASSERT(!error.message.empty());
         TEST_ASSERT(error.code == generate_error_code(c.code));
+        TEST_ASSERT(error.code != "unknown_error");
         TEST_ASSERT(response_error_http_status(error) == c.status);
     }
 
     const ResponseError detailed = to_response_error(
         {GenerateErrorCode::DecodeFailed, "device execution failed"});
     TEST_ASSERT(detailed.message == "device execution failed");
+
+    const ResponseError overloaded = to_response_error(
+        {GenerateErrorCode::Overloaded, "too many requests"});
+    TEST_ASSERT(overloaded.kind == ResponseErrorKind::Unavailable);
+    TEST_ASSERT(overloaded.code == "overloaded");
+    TEST_ASSERT(overloaded.message == "too many requests");
 }
 
 TEST_CASE(ServerUnitFixture, test_response_error_nonstream_formats) {
