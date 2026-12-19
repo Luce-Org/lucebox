@@ -48,7 +48,9 @@ static ggml_tensor * draft_rope(ggml_context * ctx, ggml_tensor * t,
                                 ggml_tensor * positions,
                                 const DraftWeights & w) {
     return ggml_rope_ext(ctx, t, positions, /*freq_factors=*/nullptr,
-                         w.head_dim, GGML_ROPE_TYPE_NEOX, w.rope_n_ctx_orig,
+                         w.head_dim,
+                         w.rope_neox ? GGML_ROPE_TYPE_NEOX : GGML_ROPE_TYPE_NORMAL,
+                         w.rope_n_ctx_orig,
                          w.rope_theta, w.rope_freq_scale,
                          w.rope_ext_factor, w.rope_attn_factor,
                          w.rope_beta_fast, w.rope_beta_slow);
@@ -64,7 +66,7 @@ static ggml_tensor * draft_fuse_features(
     ggml_tensor *        target_hidden_cat,
     int                  n_rows,
     bool                 disable_aux_hidden_norms) {
-    const float eps = LUCE_RMS_EPS;
+    const float eps = w.rms_eps;
     ggml_tensor * thc = target_hidden_cat;
     if (!disable_aux_hidden_norms && !w.aux_hidden_norms.empty()) {
         ggml_tensor * aux_cat = nullptr;
@@ -115,6 +117,13 @@ static ggml_tensor * draft_dyn_conv_apply(ggml_context *           ctx,
                                           const DraftDynConv &     dc,
                                           int                      s,      // 0 = prepare, 1 = finish
                                           ggml_tensor *            x) {    // [hidden, q_len]
+    static const int conv_mode = [] {
+        const char * s = std::getenv("LUCE_MUSE_CONV_MODE");
+        return s ? std::atoi(s) : 0;
+    }();
+    if (conv_mode == 3 || (conv_mode == 1 && s == 1) || (conv_mode == 2 && s == 0)) {
+        return x;
+    }
     const int64_t hidden = x->ne[0];
     const int64_t q_len  = x->ne[1];
     const int     K      = w.conv_kernel_size;
@@ -171,7 +180,7 @@ DraftGraphOutputs build_draft_graph(
     const int n_head   = w.n_head;
     const int n_kv     = w.n_head_kv;
     const int head_dim = w.head_dim;
-    const float eps    = LUCE_RMS_EPS;
+    const float eps    = w.rms_eps;
 
     // ── 1. Feature fusion: target_feat = rms_norm(fc @ target_hidden_cat, hidden_norm)
     //    fc:                [5*hidden, hidden]  (ggml: ne[0]=5*hidden, ne[1]=hidden)
@@ -297,8 +306,13 @@ DraftGraphOutputs build_draft_graph(
 
             // ── 2f. Attention: causal for SWA layers, non-causal for full layers.
             const float scale = 1.0f / std::sqrt((float)head_dim);
+            // Non-causal DFlash2 blocks need no causal mask; SWA windowing is
+            // already applied by slicing the context above (and padding is
+            // not used on that path), so skip the mask entirely.
             ggml_tensor * mask = layer_is_swa
-                ? (in.causal_mask_swa ? in.causal_mask_swa : nullptr)
+                ? (w.attn_causal
+                    ? (in.causal_mask_swa ? in.causal_mask_swa : nullptr)
+                    : nullptr)
                 : in.pad_mask_full;
             ggml_tensor * attn = ggml_flash_attn_ext(ctx, Q, K, V, mask,
                                                      scale, /*max_bias=*/0.0f,
@@ -514,7 +528,7 @@ bool build_draft_kv_appends(
         disable_aux_hidden_norms);
     ggml_set_name(target_feat, "draft_kv_append_feat");
 
-    const float eps = LUCE_RMS_EPS;
+    const float eps = w.rms_eps;
     for (int il = 0; il < w.n_layer; ++il) {
         const DraftLayer & layer = w.layers[il];
         ggml_tensor * tf_kv = target_feat;
@@ -574,7 +588,7 @@ std::vector<DraftGraphOutputs> build_draft_kv_steps(
     const int64_t cols = static_cast<int64_t>(q_len) *
         static_cast<int64_t>(n_lanes);
     const int64_t lanes_ne = static_cast<int64_t>(n_lanes);
-    const float eps = LUCE_RMS_EPS;
+    const float eps = w.rms_eps;
     static const bool disable_attn_gate =
         std::getenv("LUCE_DISABLE_DRAFT_ATTN_GATE") != nullptr;
     static const bool disable_swa =

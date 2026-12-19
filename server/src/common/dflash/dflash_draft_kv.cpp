@@ -497,7 +497,13 @@ bool draft_kv_begin_step(DraftKvState & st,
             for (int q = 0; q < noise_width; ++q) {
                 uint16_t * row = dst + (size_t)q * (size_t)st.kv_total;
                 std::memcpy(row, st.mask_swa_row0.data(), row_bytes);
-                for (int j = 0; j <= q; ++j) row[st.cap + j] = F16_ZERO;
+                if (dw.attn_causal) {
+                    for (int j = 0; j <= q; ++j) row[st.cap + j] = F16_ZERO;
+                } else {
+                    // DFlash2 block-diffusion drafters are non-causal: every
+                    // noise query sees the whole noise block.
+                    for (int j = 0; j < noise_width; ++j) row[st.cap + j] = F16_ZERO;
+                }
             }
             if (pinned) {
                 ggml_backend_tensor_set_async(backend, st.mask_swa, pinned, 0, mask_bytes);

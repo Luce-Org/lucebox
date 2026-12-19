@@ -503,7 +503,17 @@ bool draft_feature_mirror_sync_range(const ggml_tensor * src_target_feat,
             (const char *)src_target_feat->data + (size_t)src_slot * src_stride;
         void * dst =
             (char *)mirror.target_feat->data + (size_t)dst_slot * dst_stride;
-        if (!convert_bf16_feature_to_storage(mirror, src, mirror.target_device, dst, elems, cu_stream)) {
+        if (src_target_feat->type == GGML_TYPE_F32) {
+            if (mirror.storage_type == GGML_TYPE_F32) {
+                if (!copy_peer_async(dst, mirror.device, src, mirror.target_device,
+                                     elems * sizeof(float))) {
+                    return false;
+                }
+            } else if (!convert_device_f32_to_feature_type(mirror, src, mirror.target_device,
+                                                           dst, elems)) {
+                return false;
+            }
+        } else if (!convert_bf16_feature_to_storage(mirror, src, mirror.target_device, dst, elems, cu_stream)) {
             return false;
         }
         cudaError_t err = cudaGetLastError();

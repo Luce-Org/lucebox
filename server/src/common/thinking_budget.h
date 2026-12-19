@@ -121,6 +121,10 @@ public:
     void arm_loop_close() {
         if (looping()) loop_armed_ = true;
     }
+    // A backend's own repetition watchdog can also request the close sequence.
+    void request_loop_close() {
+        if (!settled()) { looping_ = true; loop_armed_ = true; }
+    }
 
     std::size_t pending_close_tokens() const {
         return injecting() ? hook_->close_token_ids.size() - inject_pos_ : 0;

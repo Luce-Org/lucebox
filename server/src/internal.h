@@ -435,7 +435,10 @@ struct DraftWeights {
     int n_ff      = LUCE_TARGET_INTERMEDIATE;     // 17408
     int swa_window = 0;                 // sliding window size (0 = disabled)
     bool swa_pattern_loaded = false;    // GGUF supplied sliding_window_pattern
+    bool attn_causal = true;            // GGUF attention.causal (DFlash2 blocks are non-causal)
     float rope_theta = 0.0f;  // RoPE frequency base (must come from GGUF)
+    float rms_eps = 1e-6f;    // attention.layer_norm_rms_epsilon
+    bool rope_neox = true;    // NEOX (split-half) RoPE; false = NORMAL (interleaved, Muse/llama)
 
     // YaRN rope scaling (populated by loader; 0 = disabled / plain RoPE).
     float rope_freq_scale = 1.0f;   // 1/factor (e.g. 1/64 for factor=64)

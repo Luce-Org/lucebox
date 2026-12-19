@@ -70,6 +70,7 @@ static const char DSML_PREFIX[] = "<｜DSML｜";
 static const char INVOKE_OPEN[] = "<invoke";
 static const char FUNCTION_CALL_OPEN[] = "<function_call>";
 static const char FUNCTION_CALLS_OPEN[] = "<function_calls>";
+static const char ATEM_FUNCTION_CALLS_OPEN[] = "<atem:function_calls>";
 static const char FUNCTION_OPEN[] = "<function=";
 static const char BARE_FUNCTION_OPEN[] = "<function>";
 static const char FUNCTION_SPACE_OPEN[] = "<function ";
@@ -119,7 +120,7 @@ static std::string declared_tool_name(const json & tool) {
 // `<function foo at 0x...>` in ordinary prose are not swallowed as tool syntax.
 static const char * const TOOL_OPENERS[] = {
     TOOL_OPEN, TOOL_CALLS_OPEN, DSML_PREFIX, INVOKE_OPEN, FUNCTION_CALL_OPEN,
-    FUNCTION_CALLS_OPEN, FUNCTION_OPEN, BARE_FUNCTION_OPEN,
+    FUNCTION_CALLS_OPEN, ATEM_FUNCTION_CALLS_OPEN, FUNCTION_OPEN, BARE_FUNCTION_OPEN,
     FUNCNAME_OPEN, TOOL_CODE_OPEN, ATTRIBUTE_PARAMETER_OPEN, INKLING_TOOL_OPEN,
 };
 
@@ -221,6 +222,7 @@ size_t tool_syntax_holdback(const json & tools) {
     size_t holdback = std::max({(size_t)21,
                                 sizeof(ATTRIBUTE_PARAMETER_OPEN) - 2,
                                 sizeof(FUNCTION_CALLS_OPEN) - 2,
+                                sizeof(ATEM_FUNCTION_CALLS_OPEN) - 2,
                                 sizeof(FUNCTION_CALL_OPEN) - 2,
                                 sizeof(TOOL_CALLS_OPEN) - 2,
                                 sizeof(TOOL_OPEN) - 2,

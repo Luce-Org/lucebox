@@ -2971,6 +2971,13 @@ static int load_model(ModelOptions & model, LoadedModel & loaded, bool multi_mod
     // — the /props handler reads them lockless from config_ so they need to
     // be set BEFORE the HttpServer constructor copies sconfig.
     sconfig.arch         = arch;
+    // Muse's tool calls are already parsed generically; the extra
+    // tool-checks passes run several full model generations per turn and
+    // dominate Pi/agent latency. Opt back in with LUCE_MUSE_TOOL_CHECKS=1.
+    if ((arch == "muse_glimmer" || arch == "muse-glimmer") &&
+        !std::getenv("LUCE_MUSE_TOOL_CHECKS")) {
+        sconfig.tool_checks = false;
+    }
     sconfig.model_path   = backend_model.path;
     sconfig.draft_path   = backend_speculation.draft_path.value_or("");
     sconfig.loras        = backend_model.loras;
@@ -3024,14 +3031,19 @@ static int load_model(ModelOptions & model, LoadedModel & loaded, bool multi_mod
     // bare-marker fallback is safe but suboptimal. See spec §5.3.
     if (sconfig.hard_limit_reply_budget > 0) {
         std::string marker = card.thinking_marker;
+        const bool muse = arch == "muse_glimmer" || arch == "muse-glimmer";
         if (marker.empty()) {
             marker = (arch == "gemma4") ? "<channel|>"
                    : luce::common::arch_is_inkling2_family(arch) ? "<|end_message|>"
+                   : muse ? "<|eom|>"
                    : "</think>";
         }
-        const std::string close_text = card.thinking_terminator_hint.empty()
-                                           ? marker
-                                           : card.thinking_terminator_hint;
+        // Muse's assistant turn is recipient-envelope messages; closing
+        // thinking ends the current self message and opens a user answer.
+        const std::string muse_close = "<|eom|><|start|>assistant to=user<|message|>";
+        const std::string close_text = !card.thinking_terminator_hint.empty()
+                                           ? card.thinking_terminator_hint
+                                           : (muse ? muse_close : marker);
         auto close_ids = tokenizer.encode(close_text);
         if (!close_ids.empty()) {
             sconfig.think_close_token_ids = close_ids;

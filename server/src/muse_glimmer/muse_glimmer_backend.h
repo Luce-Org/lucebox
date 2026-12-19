@@ -14,6 +14,8 @@
 #include "muse_glimmer_model.h"
 #include "common/dflash/dflash_feature_ring.h"
 #include "common/dflash/dflash_draft_graph.h"
+#include "common/dflash/dflash_draft_kv.h"
+#include "common/dflash/dflash2_head.h"
 #include "internal.h"
 #include "common/sampler.h"
 
@@ -35,6 +37,8 @@ struct MuseGlimmerBackendConfig {
     DevicePlacement device;
     int             stream_fd  = -1;
     int             chunk      = 512;
+    ggml_type       cache_type_k = GGML_TYPE_COUNT;
+    ggml_type       cache_type_v = GGML_TYPE_COUNT;
 };
 
 // Persistent KV cache for incremental decode.
@@ -110,6 +114,7 @@ public:
     bool snapshot_adopt(int slot, ggml_context * ctx,
                         ggml_backend_buffer_t buf, int cur_pos,
                         int32_t last_tok = -1) override;
+    size_t snapshot_bytes_estimate(int tokens) const override;
 
     void free_drafter() override;
 
@@ -124,7 +129,8 @@ public:
     // cache_.target_feat at ring slot (kv_start+i) % cap.
     bool do_step(const float * embed, int n_tokens, int kv_start,
                  std::vector<float> & out_logits, int capture_base = -1,
-                 std::vector<float> * all_logits = nullptr);
+                 std::vector<float> * all_logits = nullptr,
+                 std::vector<int32_t> * all_argmax = nullptr);
 
     // Accessors for the DFlash target adapter.
     MuseGlimmerWeights & weights() { return w_; }
@@ -147,6 +153,8 @@ private:
     DraftWeights          dw_;
     ggml_backend_t        draft_backend_ = nullptr;
     DraftFeatureMirror    feature_mirror_;
+    DraftKvState          draft_kv_;
+    DFlash2BatchSelectorCache dflash2_selector_cache_;
     MuseGlimmerDFlashTarget * dflash_target_ = nullptr;
     bool                  draft_parked_ = false;
 
@@ -169,6 +177,7 @@ private:
     bool embed_one(int32_t tok, std::vector<float> & embed_buf);
 
     std::vector<float> last_logits_;
+    ggml_backend_t snap_backend_ = nullptr;
 };
 
 }  // namespace luce::common

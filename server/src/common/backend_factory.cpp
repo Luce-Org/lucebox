@@ -404,6 +404,8 @@ std::unique_ptr<ModelBackend> construct_backend(
         mgcfg.device        = placement.target;
         mgcfg.stream_fd     = execution.stream_fd;
         mgcfg.chunk         = execution.chunk;
+        mgcfg.cache_type_k  = cache.cache_type_k;
+        mgcfg.cache_type_v  = cache.cache_type_v;
 
         auto backend = std::make_unique<MuseGlimmerBackend>(std::move(mgcfg));
         if (!backend->init()) {

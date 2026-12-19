@@ -50,24 +50,14 @@ bool MuseGlimmerDFlashTarget::verify_batch(
         return false;
     }
 
-    std::vector<float> all_logits;
     std::vector<float> last_dummy;
+    std::vector<int32_t> argmax;
     if (!owner_.do_step(embed.data(), n_tokens, base_pos, last_dummy,
-                        base_pos, &all_logits)) {
+                        base_pos, nullptr, &argmax)) {
         return false;
     }
 
-    const int vocab = w_.n_vocab;
-    std::vector<int32_t> argmax((size_t)n_tokens);
-    for (int i = 0; i < n_tokens; ++i) {
-        const float * row = all_logits.data() + (size_t)i * vocab;
-        int32_t best = 0;
-        float bv = row[0];
-        for (int j = 1; j < vocab; ++j) {
-            if (row[j] > bv) { bv = row[j]; best = j; }
-        }
-        argmax[i] = best;
-    }
+    const int vocab = w_.n_vocab; (void)vocab;
     last_tok = argmax[n_tokens - 1];
     if (all_argmax) *all_argmax = std::move(argmax);
     return true;
@@ -114,7 +104,7 @@ bool MuseGlimmerDFlashTarget::restore_kv() {
 }
 
 bool MuseGlimmerDFlashTarget::is_eos(int token) const {
-    return token == w_.eos_id;
+    return token == w_.eos_id || token == w_.eot_id;
 }
 
 bool MuseGlimmerDFlashTarget::embed_tokens(const int32_t * tokens, int n,
@@ -141,9 +131,9 @@ bool MuseGlimmerDFlashTarget::project_hidden_to_tokens(
 
     ggml_tensor * inp = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, w_.n_embd, n_tokens);
     ggml_set_input(inp);
-    ggml_tensor * normed = ggml_rms_norm(ctx, inp, 1e-6f);
-    normed = ggml_mul(ctx, normed, w_.out_norm);
-    ggml_tensor * logits = ggml_mul_mat(ctx, w_.output, normed);
+    // The DFlash drafter already applies its own final RMSNorm; project the
+    // draft hidden states straight through the target's lm_head.
+    ggml_tensor * logits = ggml_mul_mat(ctx, w_.output, inp);
 
     ggml_tensor * ids = ggml_argmax(ctx, logits);
     ggml_set_output(ids);
@@ -190,17 +180,11 @@ bool MuseGlimmerDFlashTarget::project_hidden_to_topk(
 
     ggml_tensor * inp = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, w_.n_embd, n_tokens);
     ggml_set_input(inp);
-    ggml_tensor * normed = ggml_rms_norm(ctx, inp, 1e-5f);
-    normed = ggml_mul(ctx, normed, w_.out_norm);
-    ggml_tensor * logits = ggml_mul_mat(ctx, w_.output, normed);
-    if (w_.logit_scale != 1.0f) {
-        logits = ggml_scale(ctx, logits, w_.logit_scale);
-    }
-    if (w_.softcap > 0.0f) {
-        logits = ggml_scale(ctx, logits, 1.0f / w_.softcap);
-        logits = ggml_tanh(ctx, logits);
-        logits = ggml_scale(ctx, logits, w_.softcap);
-    }
+    // Draft hidden states are already final-RMSNorm'd by the drafter; skip
+    // the target's out_norm (applying it twice destroys the candidate logits).
+    // Raw target lm_head logits (no target logit_scale/softcap): the DFlash2
+    // selector's compatibility score is calibrated against unscaled logits.
+    ggml_tensor * logits = ggml_mul_mat(ctx, w_.output, inp);
     ggml_set_output(logits);
     ggml_cgraph * gf = ggml_new_graph(ctx);
     ggml_build_forward_expand(gf, logits);

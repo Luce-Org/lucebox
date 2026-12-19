@@ -1092,6 +1092,84 @@ static void rope_vision_cuda(const T *            x,
     }
 }
 
+// Fused RMS_NORM + MUL(gamma) + NORMAL forward ROPE for RDNA4/Muse Q/K.
+// One block per row (head x token); the reduction matches rms_norm_f32 and the
+// rotation matches rope_norm's NORMAL pair math with the old FMA-friendly order.
+template <int block_size>
+static __global__ void __launch_bounds__(block_size) rope_norm_norm_fused_kernel(
+        const float * __restrict__ x, float * __restrict__ dst,
+        const int ncols, const int ne01, const int ne02,
+        const int64_t s01, const int64_t s02, const int64_t s03,
+        const int64_t s1, const int64_t s2, const int64_t s3,
+        const float eps, const float * __restrict__ gamma, const int gamma_heads,
+        const int n_dims, const int32_t * __restrict__ pos,
+        const float freq_scale, const float ext_factor, const float attn_factor,
+        const rope_corr_dims corr_dims, const float theta_scale) {
+    const int row = blockIdx.x;
+    const int tid = threadIdx.x;
+    const int i3 = row / (ne01 * ne02);
+    const int i2 = (row - i3 * ne01 * ne02) / ne01;
+    const int i1 = row - i3 * ne01 * ne02 - i2 * ne01;
+    const float * xr = x + (int64_t)i1 * s01 + (int64_t)i2 * s02 + (int64_t)i3 * s03;
+    const float * g  = gamma + (gamma_heads > 1 ? (int64_t)(i1 % gamma_heads) * ncols : 0);
+    float * dr = dst + (int64_t)i1 * s1 + (int64_t)i2 * s2 + (int64_t)i3 * s3;
+
+    __shared__ float s_sum[32];
+    __shared__ float s_row[256];
+    float tmp = 0.0f;
+    for (int col = tid; col < ncols; col += block_size) {
+        const float xi = xr[col];
+        tmp += xi * xi;
+    }
+    tmp = block_reduce<block_reduce_method::SUM, block_size>(tmp, s_sum);
+    const float scale = rsqrtf(tmp / ncols + eps);
+    for (int col = tid; col < ncols; col += block_size) {
+        s_row[col] = (scale * xr[col]) * g[col];
+    }
+    __syncthreads();
+    for (int p = tid; p < ncols / 2; p += block_size) {
+        const int i0 = 2 * p;
+        float o0, o1;
+        if (i0 >= n_dims) {
+            o0 = s_row[i0];
+            o1 = s_row[i0 + 1];
+        } else {
+            const double theta_base = rope_theta_fp64(pos[i2], theta_scale, i0 / 2);
+            float cos_theta, sin_theta;
+            rope_yarn<true>(theta_base, freq_scale, corr_dims, i0, ext_factor, attn_factor, cos_theta, sin_theta);
+            const float x0 = s_row[i0];
+            const float x1 = s_row[i0 + 1];
+            o0 = x0 * cos_theta - x1 * sin_theta;
+            o1 = x0 * sin_theta + x1 * cos_theta;
+        }
+        dr[i0] = o0;
+        dr[i0 + 1] = o1;
+    }
+}
+
+template <bool forward>
+static void rope_norm_norm_fused_cuda(
+        const float * x, float * dst, const int ncols, const int nrows,
+        const int ne01, const int ne02,
+        const int64_t s01, const int64_t s02, const int64_t s03,
+        const int64_t s1, const int64_t s2, const int64_t s3,
+        const float eps, const float * gamma, const int gamma_heads,
+        const int n_dims, const int32_t * pos,
+        const float freq_scale, const float freq_base, const float ext_factor, const float attn_factor,
+        const rope_corr_dims corr_dims, cudaStream_t stream) {
+    const float theta_scale = powf(freq_base, -2.0f / n_dims);
+    if (ncols <= 128) {
+        rope_norm_norm_fused_kernel<256><<<nrows, 256, 0, stream>>>(
+            x, dst, ncols, ne01, ne02, s01, s02, s03, s1, s2, s3,
+            eps, gamma, gamma_heads, n_dims, pos, freq_scale, ext_factor, attn_factor, corr_dims, theta_scale);
+    } else {
+        rope_norm_norm_fused_kernel<256><<<nrows, 256, 0, stream>>>(
+            x, dst, ncols, ne01, ne02, s01, s02, s03, s1, s2, s3,
+            eps, gamma, gamma_heads, n_dims, pos, freq_scale, ext_factor, attn_factor, corr_dims, theta_scale);
+    }
+    (void)forward;
+}
+
 template <bool forward>
 void ggml_cuda_op_rope_impl(ggml_backend_cuda_context & ctx,
                             ggml_tensor *               dst,
@@ -1205,6 +1283,22 @@ void ggml_cuda_op_rope_impl(ggml_backend_cuda_context & ctx,
 
     rope_corr_dims corr_dims;
     ggml_rope_yarn_corr_dims(n_dims, n_ctx_orig, freq_base, beta_fast, beta_slow, corr_dims.v);
+
+    // Fused RMS_NORM -> MUL -> NORMAL ROPE (Muse Q/K on RDNA4): only the
+    // plain 3-node pattern is routed here; M-RoPE keeps the existing kernel.
+    if (forward && norm != nullptr && !is_neox && !is_mrope && !is_vision && !is_tail &&
+        src0->type == GGML_TYPE_F32 && dst_type == GGML_TYPE_F32 &&
+        ne00 <= 256 && (ne00 & 1) == 0 && freq_factors == nullptr &&
+        perm_cont == nullptr && set_rows == nullptr &&
+        norm_args.gamma != nullptr) {
+        rope_norm_norm_fused_cuda<forward>(
+            (const float *) src0_d, (float *) dst_d, (int) ne00, (int) nr,
+            (int) ne01, (int) ne02, (int64_t) s01, (int64_t) s02, (int64_t) s03,
+            (int64_t) s1, (int64_t) s2, (int64_t) s3,
+            norm_args.eps, norm_args.gamma, norm_args.gamma_heads,
+            n_dims, pos, freq_scale, freq_base, ext_factor, attn_factor, corr_dims, stream);
+        return;
+    }
 
     // compute
     if (is_neox) {

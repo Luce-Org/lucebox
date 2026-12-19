@@ -160,6 +160,18 @@ bool load_draft_gguf(const std::string & path,
         if (id < 0) return fallback;
         return gguf_get_val_f32(gctx, id);
     };
+    auto read_bool = [&](const char * suffix, bool fallback) -> bool {
+        std::snprintf(key, sizeof(key), "%s.%s", A, suffix);
+        int64_t id = gguf_find_key(gctx, key);
+        if (id < 0) return fallback;
+        if (gguf_get_kv_type(gctx, id) == GGUF_TYPE_BOOL) {
+            return gguf_get_val_bool(gctx, id);
+        }
+        if (gguf_get_kv_type(gctx, id) == GGUF_TYPE_UINT32) {
+            return gguf_get_val_u32(gctx, id) != 0;
+        }
+        return fallback;
+    };
 
     const uint32_t n_embd    = read_u32("embedding_length",        0);
     const uint32_t n_layer   = read_u32("block_count",             0);
@@ -182,16 +194,37 @@ bool load_draft_gguf(const std::string & path,
     // load without a hardcoded per-arch set; the array length also backstops
     // n_target_layers when the scalar KV is absent.
     {
-        std::snprintf(key, sizeof(key), "%s.%s", A, "dflash.target_layer_ids");
-        const int64_t target_ids_id = gguf_find_key(gctx, key);
-        if (target_ids_id >= 0 &&
-            gguf_get_kv_type(gctx, target_ids_id) == GGUF_TYPE_ARRAY &&
-            gguf_get_arr_type(gctx, target_ids_id) == GGUF_TYPE_INT32) {
+        // Metadata spellings seen in the wild: the trained Muse/DFlash2
+        // GGUF uses "<arch>.target_layers" (array), some converters use
+        // "<arch>.target_layer_ids"; older builds prefixed it with the arch
+        // twice. Accept any of them, INT32 or INT64.
+        const char * keys[] = {
+            "target_layers",
+            "target_layer_ids",
+            "dflash.target_layer_ids",
+            "dflash.target_layers",
+        };
+        for (const char * suffix : keys) {
+            std::snprintf(key, sizeof(key), "%s.%s", A, suffix);
+            const int64_t target_ids_id = gguf_find_key(gctx, key);
+            if (target_ids_id < 0) continue;
+            if (gguf_get_kv_type(gctx, target_ids_id) != GGUF_TYPE_ARRAY) continue;
+            const gguf_type atype = gguf_get_arr_type(gctx, target_ids_id);
+            if (atype != GGUF_TYPE_INT32 && atype != GGUF_TYPE_INT64) continue;
             const uint32_t n = (uint32_t)gguf_get_arr_n(gctx, target_ids_id);
-            const int32_t * vals =
-                (const int32_t *)gguf_get_arr_data(gctx, target_ids_id);
-            out.capture_layer_ids.assign(vals, vals + n);
+            if (n == 0) continue;
+            out.capture_layer_ids.resize((size_t)n);
+            if (atype == GGUF_TYPE_INT32) {
+                const int32_t * vals =
+                    (const int32_t *)gguf_get_arr_data(gctx, target_ids_id);
+                for (uint32_t i = 0; i < n; ++i) out.capture_layer_ids[i] = (int)vals[i];
+            } else {
+                const int64_t * vals =
+                    (const int64_t *)gguf_get_arr_data(gctx, target_ids_id);
+                for (uint32_t i = 0; i < n; ++i) out.capture_layer_ids[i] = (int)vals[i];
+            }
             if (n_tgt_lay == 0) n_tgt_lay = n;
+            break;
         }
     }
     if (n_tgt_lay == 0 && n_embd != 0) {
@@ -269,6 +302,8 @@ bool load_draft_gguf(const std::string & path,
     out.n_embd    = (int)n_embd;
     out.n_ff      = (int)n_ff;
     out.rope_theta = read_f32("rope.freq_base", 0.0f);
+    out.attn_causal = read_bool("attention.causal", true);
+    out.rms_eps = read_f32("attention.layer_norm_rms_epsilon", 1e-6f);
     if (out.rope_theta == 0.0f) {
         fprintf(stderr, "[draft-gguf] WARNING: rope.freq_base not found in GGUF, draft RoPE will be wrong\n");
     }

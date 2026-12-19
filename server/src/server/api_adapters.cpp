@@ -423,7 +423,8 @@ TokenDelivery classify_generated_token(
     // Match on raw_token: token_text() decodes BPE/SentencePiece and can
     // return an empty or altered piece for control-shaped tokens.
     {
-        const int muse = emitter.consume_muse_envelope_token(raw, raw, text);
+        const std::string piece = tokenizer.token_text(token);
+        const int muse = emitter.consume_muse_envelope_token(raw, piece, text);
         if (muse == 1) return TokenDelivery::kSkip;
         if (muse == 2) return TokenDelivery::kText;
         if (muse == 3) return TokenDelivery::kThinkTag;

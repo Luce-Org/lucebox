@@ -344,63 +344,72 @@ int SseEmitter::consume_muse_envelope_token(
         const std::string & raw_token,
         const std::string & piece_text,
         std::string & out_text) {
-    if (!chat_codec_ || chat_codec_->id() != "muse-glimmer/1") return 0;
+    if (!chat_codec_ || chat_codec_->id().rfind("muse-glimmer/", 0) != 0) return 0;
 
-    // Muse Glimmer writes assistant turns as ordinary text tokens:
-    //   "assistant" " to" "=self" <|message|> ...content... <|eot|> / <|eom|>
-    // (the "start|>" prefix is never generated). Watch the token sequence
-    // "assistant" + " to" + "=<recipient>" + "message|>"; strip the header
-    // and the closing marker. A self recipient is private reasoning.
+    const bool is_special = raw_token.size() >= 2 && raw_token[0] == '<' && raw_token[1] == '|';
+    const std::string piece = is_special ? raw_token : (piece_text.empty() ? raw_token : piece_text);
+    const auto trim = [](const std::string & s) {
+        size_t a = s.find_first_not_of(" \t\r\n");
+        if (a == std::string::npos) return std::string();
+        size_t b = s.find_last_not_of(" \t\r\n");
+        return s.substr(a, b - a + 1);
+    };
+    const auto open_body = [&]() {
+        std::string hdr = trim(muse_envelope_header_);
+        muse_envelope_header_.clear();
+        const size_t eq = hdr.rfind('=');
+        const std::string recipient = eq == std::string::npos ? std::string() : trim(hdr.substr(eq + 1));
+        muse_envelope_recipient_ = recipient;
+        muse_envelope_ = MuseEnvelope::kBody;
+        muse_envelope_stage_ = 2;
+        if (recipient == "self") {
+            out_text = "<think>";
+            return 3;
+        }
+        if (mode_ == StreamMode::REASONING) {
+            out_text = "</think>\n";
+            return 3;
+        }
+        return 1;
+    };
+
     switch (muse_envelope_) {
     case MuseEnvelope::kNone:
         if (raw_token == "assistant") {
             muse_envelope_ = MuseEnvelope::kHeader;
+            muse_envelope_header_.clear();
             muse_envelope_recipient_.clear();
             muse_envelope_stage_ = 0;
+            return 1;
+        }
+        if (raw_token == "<|start|>") return 1;
+        if (raw_token == "Ġto" || piece == " to" || raw_token == " to" ||
+            piece == "to" || raw_token == "to" || piece == " to=" || piece == "to=" ||
+            piece.rfind(" to=", 0) == 0 || piece.rfind("to=", 0) == 0) {
+            muse_envelope_ = MuseEnvelope::kHeader;
+            muse_envelope_header_ = piece;
+            muse_envelope_recipient_.clear();
+            muse_envelope_stage_ = 1;
             return 1;
         }
         return 0;
     case MuseEnvelope::kHeader:
-        if (muse_envelope_stage_ == 0) {
-            if (raw_token == "Ġto") { muse_envelope_stage_ = 1; return 1; }
-            muse_envelope_ = MuseEnvelope::kNone;
-            return 0;  // not a header; let this token through as content
+        if (raw_token == "<|message|>" || piece == "<|message|>" ||
+            muse_envelope_header_.find("<|message|>") != std::string::npos) {
+            return open_body();
         }
-        if (muse_envelope_stage_ == 1) {
-            if (raw_token == "=|message|>") { muse_envelope_stage_ = 2; return 1; }
-            if (raw_token.size() >= 1 && raw_token[0] == '=') {
-                muse_envelope_recipient_ = raw_token.substr(1);
-                muse_envelope_stage_ = 2;
-                return 1;
-            }
+        if (raw_token == "<|start|>" || raw_token == "<|eot|>" || raw_token == "<|eom|>") {
             muse_envelope_ = MuseEnvelope::kNone;
-            return 0;
-        }
-        // stage 2: waiting for "<|message|>"
-        if (raw_token == "<|message|>") {
-            muse_envelope_ = MuseEnvelope::kBody;
-            if (muse_envelope_recipient_ == "self") {
-                out_text = "<think>";
-                return 3;
-            }
+            muse_envelope_header_.clear();
             return 1;
         }
-        muse_envelope_ = MuseEnvelope::kNone;
-        return 0;
+        if (!is_special) muse_envelope_header_ += piece;
+        return 1;
     case MuseEnvelope::kBody:
-        if (raw_token == "<|eot|>" || raw_token == "<|eom|>") {
+        if (raw_token == "<|eot|>" || raw_token == "<|eom|>" || raw_token == "<|start|>") {
             muse_envelope_ = MuseEnvelope::kNone;
             muse_envelope_recipient_.clear();
-            if (mode_ == StreamMode::REASONING) {
-                out_text = "</think>\n";
-                return 3;
-            }
-            return 1;
-        }
-        if (raw_token == "assistant") {
-            // A new turn opens without a close: end the current one.
-            muse_envelope_ = MuseEnvelope::kHeader;
-            muse_envelope_recipient_.clear();
+            muse_envelope_header_.clear();
             muse_envelope_stage_ = 0;
             if (mode_ == StreamMode::REASONING) {
                 out_text = "</think>\n";
@@ -408,11 +417,10 @@ int SseEmitter::consume_muse_envelope_token(
             }
             return 1;
         }
-        return 0;  // ordinary content token
+        return 0;
     }
     return 0;
 }
-
 // ─── SSE formatting helpers ─────────────────────────────────────────────
 
 std::string SseEmitter::sse_data(const std::string & json_str) {

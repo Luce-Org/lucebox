@@ -157,6 +157,8 @@ bool load_muse_glimmer_model(const std::string & path,
     int n_vocab_kv = (int)u32({"muse_glimmer.vocab_size",
                                "muse-glimmer.vocab_size"}, 0);
     out.n_vocab = n_vocab_kv > 0 ? n_vocab_kv : 202048;
+    out.eos_id = (int)u32({"tokenizer.ggml.eos_token_id"}, 200001);
+    out.eot_id = (int)u32({"tokenizer.ggml.eot_token_id"}, 200008);
 
     // Weight type follows the file (Q4_K INT4 GGUF stays Q4_K on device).
     ggml_type wtype = GGML_TYPE_BF16;

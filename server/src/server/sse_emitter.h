@@ -246,6 +246,7 @@ public:
         inkling_header_name_.clear();
         muse_envelope_ = MuseEnvelope::kNone;
         muse_envelope_recipient_.clear();
+        muse_envelope_header_.clear();
         muse_envelope_stage_ = 0;
     }
 
@@ -333,6 +334,7 @@ private:
     enum class MuseEnvelope { kNone, kHeader, kBody };
     MuseEnvelope muse_envelope_ = MuseEnvelope::kNone;
     std::string  muse_envelope_recipient_;
+    std::string  muse_envelope_header_;
     int          muse_envelope_stage_ = 0;
     std::string  window_;           // holdback buffer
     // Incomplete trailing UTF-8 bytes from the previous token piece.

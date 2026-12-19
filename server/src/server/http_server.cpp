@@ -7916,6 +7916,7 @@ void HttpServer::prepare_generation_inputs(
         inputs.request.budget_hook.marker_token_ids =
             config_.think_marker_token_ids;
         inputs.request.budget_hook.hard_limit_remaining = reply_budget;
+        inputs.request.budget_hook.loop_repeats = config_.thinking_loop_repeats;
     }
 
     if (!req.tools.empty() && !req.tool_choice.is_null()) {

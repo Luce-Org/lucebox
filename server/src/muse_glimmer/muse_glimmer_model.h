@@ -82,6 +82,7 @@ struct MuseGlimmerWeights {
     float softcap    = 20.0f; // final logit tanh softcap
     float logit_scale = 0.19611613513818404f; // output_multiplier
     int   eos_id     = 200001;
+    int   eot_id     = 200008;
 };
 
 bool load_muse_glimmer_model(const std::string & gguf_path,
