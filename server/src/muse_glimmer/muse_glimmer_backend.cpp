@@ -52,33 +52,6 @@ int muse_degenerate_repeat_guard() {
     return guard;
 }
 
-// Multi-token phrase loop watchdog (periods 12..80), matching the AR/spec
-// watchdogs in qwen35_backend.cpp.
-int muse_repeated_period(const std::vector<int32_t> & tokens) {
-    const int n = (int)tokens.size();
-    for (int p = 12; p <= 80 && 2 * p <= n; ++p) {
-        const auto end = tokens.end();
-        if (std::equal(end - 2 * p, end - p, end - p)) return p;
-    }
-    return 0;
-}
-
-// Early n-gram repeat detector: the last 6 generated tokens already appeared
-// within the previous 512 tokens. Catches a phrase loop as soon as its second
-// copy starts, long before two full periods have been emitted.
-int muse_repeated_ngram(const std::vector<int32_t> & tokens) {
-    constexpr int k = 12;
-    const int n = (int)tokens.size();
-    if (n < 2 * k) return 0;
-    const int start = n - k;
-    const int max_d = std::min(512, start);
-    for (int d = k; d <= max_d; ++d) {
-        int other = start - d;
-        if (std::equal(tokens.begin() + other, tokens.begin() + other + k,
-                       tokens.begin() + start)) return d;
-    }
-    return 0;
-}
 }  // namespace
 
 // ── Cache management ───────────────────────────────────────────────────
@@ -807,26 +780,6 @@ bool MuseGlimmerBackend::do_decode(int committed, std::vector<int32_t> & out_tok
                 }
             }
         }
-        if (const int lag = muse_repeated_ngram(out_tokens)) {
-            if (!budget.settled()) {
-                std::fprintf(stderr, "[degenerate-decode] ngram lag=%d repeated - closing thinking\n", lag);
-                budget.request_loop_close();
-            } else {
-                std::fprintf(stderr, "[degenerate-decode] ngram lag=%d repeated - breaking Muse AR loop at committed=%d\n",
-                             lag, committed);
-                break;
-            }
-        }
-        if (const int period = muse_repeated_period(out_tokens)) {
-            if (!budget.settled()) {
-                std::fprintf(stderr, "[degenerate-decode] period=%d repeated - closing thinking\n", period);
-                budget.request_loop_close();
-            } else {
-                std::fprintf(stderr, "[degenerate-decode] period=%d repeated - breaking Muse AR loop at committed=%d\n",
-                             period, committed);
-                break;
-            }
-        }
         if (io.is_cancelled()) break;
         if (next == w_.eos_id || next == w_.eot_id) break;
         if (budget.remaining() <= 0) break;
@@ -939,28 +892,6 @@ bool MuseGlimmerBackend::do_spec_decode(int committed, int32_t last_tok,
                             ar_stop = true;
                             break;
                         }
-                    }
-                }
-                if (const int lag = muse_repeated_ngram(out_tokens)) {
-                    if (!budget.settled()) {
-                        std::fprintf(stderr, "[degenerate-decode] ngram lag=%d repeated - closing thinking\n", lag);
-                        budget.request_loop_close();
-                    } else {
-                        std::fprintf(stderr, "[degenerate-decode] ngram lag=%d repeated - breaking Muse AR loop at committed=%d\n",
-                                     lag, committed);
-                        ar_stop = true;
-                        break;
-                    }
-                }
-                if (const int period = muse_repeated_period(out_tokens)) {
-                    if (!budget.settled()) {
-                        std::fprintf(stderr, "[degenerate-decode] period=%d repeated - closing thinking\n", period);
-                        budget.request_loop_close();
-                    } else {
-                        std::fprintf(stderr, "[degenerate-decode] period=%d repeated - breaking Muse AR loop at committed=%d\n",
-                                     period, committed);
-                        ar_stop = true;
-                        break;
                     }
                 }
                 if (io.is_cancelled()) { ar_stop = true; break; }
@@ -1233,28 +1164,6 @@ bool MuseGlimmerBackend::do_spec_decode(int committed, int32_t last_tok,
                     break;
                 }
             }
-            if (const int lag = muse_repeated_ngram(out_tokens)) {
-                if (!budget.settled()) {
-                    std::fprintf(stderr, "[degenerate-decode] ngram lag=%d repeated - closing thinking\n", lag);
-                    budget.request_loop_close();
-                    break;
-                }
-                std::fprintf(stderr, "[degenerate-decode] ngram lag=%d repeated - breaking Muse spec loop at committed=%d\n",
-                             lag, committed + emitted - 1);
-                degenerate_stop = true;
-                break;
-            }
-            if (const int period = muse_repeated_period(out_tokens)) {
-                if (!budget.settled()) {
-                    std::fprintf(stderr, "[degenerate-decode] period=%d repeated - closing thinking\n", period);
-                    budget.request_loop_close();
-                    break;
-                }
-                std::fprintf(stderr, "[degenerate-decode] period=%d repeated - breaking Muse spec loop at committed=%d\n",
-                             period, committed + emitted - 1);
-                degenerate_stop = true;
-                break;
-            }
             if (io.is_cancelled()) break;
             if (tok == w_.eos_id || tok == w_.eot_id) { hit_eos = true; break; }
         }
@@ -1330,9 +1239,6 @@ GenerateResult MuseGlimmerBackend::generate_impl(const GenerateRequest & req,
     }
 
     BudgetHook budget_hook = req.budget_hook;
-    if (budget_hook.loop_repeats > 1 && budget_hook.loop_span > 12) {
-        budget_hook.loop_span = 12;
-    }
     ThinkingBudget budget(budget_hook, req.n_gen);
     // Full feature mirror resync after prefill so the draft sees correct
     // features for the whole prompt context (gemma4 pattern).
@@ -1473,9 +1379,6 @@ GenerateResult MuseGlimmerBackend::restore_and_generate_impl(
     }
 
     BudgetHook budget_hook = req.budget_hook;
-    if (budget_hook.loop_repeats > 1 && budget_hook.loop_span > 12) {
-        budget_hook.loop_span = 12;
-    }
     ThinkingBudget budget(budget_hook, req.n_gen);
     if (req.n_gen > 0) {
         const bool can_spec = !req.force_ar_decode
