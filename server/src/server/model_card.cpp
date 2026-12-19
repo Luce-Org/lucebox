@@ -266,10 +266,10 @@ static bool load_sidecar(const std::string & path, ModelCard & out, std::string 
     if (j.contains("default_sampling")) {
         const std::string mode = j["default_sampling"].is_string()
             ? j["default_sampling"].get<std::string>() : std::string();
-        if (mode == "greedy") {
-            out.sampling.greedy = true;
-            out.sampling_no_thinking.greedy = true;
-        } else if (mode != "sampling") {
+        if (mode == "greedy" || mode == "sampling") {
+            out.sampling.greedy = mode == "greedy";
+            out.sampling_no_thinking.greedy = mode == "greedy";
+        } else {
             std::fprintf(stderr,
                 "[model_card] %s: default_sampling takes greedy or sampling\n",
                 path.c_str());
@@ -386,7 +386,8 @@ ModelCard resolve_model_card(const std::string & gguf_path,
 
     ModelCard card;
 
-    // Try sidecar first.
+    // Sidecar fields overlay the family defaults, so a partial sidecar that
+    // omits a field still inherits the family safety net for it.
     bool resolved = false;
     if (!general_name.empty()) {
         std::string stem = normalize_model_card_stem(general_name);
@@ -399,6 +400,7 @@ ModelCard resolve_model_card(const std::string & gguf_path,
             if (file_exists(path)) {
                 std::string err;
                 ModelCard sidecar;
+                (void) family_fallback(general_architecture, sidecar);
                 if (load_sidecar(path, sidecar, err)) {
                     sidecar.source_label = path;
                     card = sidecar;
