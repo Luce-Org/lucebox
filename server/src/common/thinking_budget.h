@@ -21,6 +21,9 @@ struct BudgetHook {
     // whenever a hint carries a lead-in or a trailing transition. Empty
     // disables natural-close detection.
     std::vector<int32_t> marker_token_ids;
+    // A second way the model ends thinking: the marker spelled in ordinary
+    // pieces (--think-text-close). Empty disables it.
+    std::vector<int32_t> text_marker_token_ids;
     int hard_limit_remaining = 0;
     // Thinking that goes round in circles (greedy decoding's failure: the
     // same draft rewritten again and again, or an exact loop): once one span
@@ -62,9 +65,8 @@ public:
         : ThinkingBudget(&hook, n_gen) {}
     ThinkingBudget(const BudgetHook * hook, int n_gen)
         : hook_(hook), remaining_(n_gen) {
-        if (hook_ && !hook_->close_token_ids.empty() &&
-            hook_->marker_token_ids.size() > 1) {
-            marker_tail_.reserve(hook_->marker_token_ids.size() - 1);
+        if (hook_ && !hook_->close_token_ids.empty() && tail_size() > 0) {
+            marker_tail_.reserve(tail_size());
         }
         if (hook_ && !hook_->close_token_ids.empty() &&
             hook_->loop_repeats > 1 && hook_->loop_span > 0) {
@@ -174,15 +176,28 @@ public:
     }
 
 private:
-    bool completes_marker(int32_t token) const {
-        const auto & marker = hook_->marker_token_ids;
+    std::size_t tail_size() const {
+        const std::size_t a = hook_->marker_token_ids.size();
+        const std::size_t b = hook_->text_marker_token_ids.size();
+        const std::size_t m = a > b ? a : b;
+        return m > 1 ? m - 1 : 0;
+    }
+
+    // marker_tail_ holds the last tail_size() tokens, oldest first.
+    bool ends_marker(const std::vector<int32_t> & marker, int32_t token) const {
         if (marker.empty() || token != marker.back()) return false;
         const std::size_t need = marker.size() - 1;
         if (marker_tail_.size() < need) return false;
+        const std::size_t off = marker_tail_.size() - need;
         for (std::size_t i = 0; i < need; ++i) {
-            if (marker_tail_[i] != marker[i]) return false;
+            if (marker_tail_[off + i] != marker[i]) return false;
         }
         return true;
+    }
+
+    bool completes_marker(int32_t token) const {
+        return ends_marker(hook_->marker_token_ids, token) ||
+               ends_marker(hook_->text_marker_token_ids, token);
     }
 
     // Counts each loop_span-token window of thinking by a rolling hash.
@@ -199,10 +214,10 @@ private:
     }
 
     void remember(int32_t token) {
-        const auto size = hook_->marker_token_ids.size();
-        if (size < 2) return;
+        const auto keep = tail_size();
+        if (keep == 0) return;
         // Discard before appending so the once-reserved capacity never grows.
-        if (marker_tail_.size() == size - 1) {
+        if (marker_tail_.size() == keep) {
             marker_tail_.erase(marker_tail_.begin());
         }
         marker_tail_.push_back(token);

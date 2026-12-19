@@ -14,6 +14,7 @@
 //                                 [--port 8080]
 
 #include "http_server.h"
+#include "chat_codec.h"
 #include "admission.h"
 #include "chat_template.h"
 #include "launch_profiles.h"
@@ -324,6 +325,9 @@ static void print_usage(const char * prog) {
         "  --adaptive-experts [tau]  MoE expert-count gating on verify batches\n"
         "                       (near-lossless; default tau 0.80 when passed)\n"
         "  --no-cors            Disable CORS headers\n"
+        "  --think-text-close   Also end thinking at a \"</think>\" spelled in\n"
+        "                       ordinary tokens, for fine-tunes that write the\n"
+        "                       tag as text instead of the vocabulary's token\n"
         "  --think-max-tokens <N>     Phase-1 reasoning cap when a request opts in\n"
         "                             via thinking:{type:enabled} (default: 15488 =\n"
         "                             default_max_tokens - hard_limit_reply_budget;\n"
@@ -1159,6 +1163,8 @@ static int parse_model_options(int argc, char ** argv, ModelOptions & model,
             spark_vram_gib = std::atof(argv[++i]);
         } else if (std::strcmp(argv[i], "--no-cors") == 0) {
             sconfig.enable_cors = false;
+        } else if (std::strcmp(argv[i], "--think-text-close") == 0) {
+            sconfig.think_text_close = true;
         } else if (std::strcmp(argv[i], "--think-max-tokens") == 0 && i + 1 < argc) {
             sconfig.think_max_tokens = std::atoi(argv[++i]);
             cli_set.think_max_tokens = true;
@@ -3046,6 +3052,7 @@ static int load_model(ModelOptions & model, LoadedModel & loaded, bool multi_mod
     // a bare `<channel|>` left it mid-derivation). For each arch ship the
     // right `thinking_terminator_hint` in its sidecar; for new arches the
     // bare-marker fallback is safe but suboptimal. See spec §5.3.
+    luce::common::set_think_text_close(sconfig.think_text_close);
     if (sconfig.hard_limit_reply_budget > 0) {
         std::string marker = card.thinking_marker;
         if (marker.empty()) {
@@ -3062,6 +3069,14 @@ static int load_model(ModelOptions & model, LoadedModel & loaded, bool multi_mod
             // The marker alone is how the hook recognizes that the model
             // closed thinking itself, after which it no longer intervenes.
             sconfig.think_marker_token_ids = tokenizer.encode(marker);
+            if (sconfig.think_text_close) {
+                auto text_ids = tokenizer.encode(marker, /*match_control=*/false);
+                if (text_ids != sconfig.think_marker_token_ids) {
+                    sconfig.think_text_marker_token_ids = std::move(text_ids);
+                    std::fprintf(stderr, "[server] think text close: %s also closes in %zu plain tokens\n",
+                                 marker.c_str(), sconfig.think_text_marker_token_ids.size());
+                }
+            }
             const char * src = card.thinking_terminator_hint.empty()
                                    ? "marker-only" : "sidecar-hint";
             std::fprintf(stderr,

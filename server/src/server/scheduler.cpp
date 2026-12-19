@@ -1428,6 +1428,7 @@ private:
             server_.config_.hard_limit_reply_budget > 0) {
             s.hook.close_token_ids = server_.config_.think_close_token_ids;
             s.hook.marker_token_ids = server_.config_.think_marker_token_ids;
+            s.hook.text_marker_token_ids = server_.config_.think_text_marker_token_ids;
             s.hook.hard_limit_remaining = eff_reply_for_n_gen;
             s.hook.loop_repeats = server_.config_.thinking_loop_repeats;
         }

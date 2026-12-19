@@ -130,6 +130,9 @@ struct ServerConfig {
     int         client_stall_s = 30;     // drop a client that reads nothing for this long
     int         max_ctx     = 0;        // 0 = use backend's DevicePlacement default (8192)
     bool        enable_cors = true;
+    // --think-text-close: "</think>" spelled in ordinary pieces also closes
+    // the thinking (see set_think_text_close).
+    bool        think_text_close = false;
     std::string model_name  = "luce";
     // --swap-group <dir>: servers that share GPUs take turns on them (docs/specs/model-swap.md).
     std::string swap_group_dir;
@@ -225,6 +228,9 @@ struct ServerConfig {
     // The bare end-of-thinking marker, used as BudgetHook.marker_token_ids
     // so the hook stops once the model closes thinking on its own.
     std::vector<int32_t> think_marker_token_ids;
+    // --think-text-close: the marker spelled in ordinary pieces, which also
+    // closes the thinking for the budget hook. Empty when off.
+    std::vector<int32_t> think_text_marker_token_ids;
 
     // Phase-1 budgets per `reasoning.effort` tier (spec §4.2). Selected
     // by the request parser when `reasoning.effort` is present. Each

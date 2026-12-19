@@ -120,6 +120,10 @@ public:
     // (RenderedPrompt::markup). A buffered tool call still splits on the text.
     void set_think_tags_are_tokens(bool on) { think_tags_are_tokens_ = on; }
 
+    // --think-text-close: a "</think>" spelled in ordinary pieces also
+    // closes the thinking (fine-tunes that write the tag as text).
+    void set_text_think_close(bool on) { text_think_close_ = on; }
+
     // Flush remaining buffered content and emit final events.
     // `completion_tokens` is the total token count. `timings`, when
     // non-null, is folded into the terminal `usage` block (OpenAI:
@@ -308,6 +312,7 @@ private:
 
     StreamMode   mode_;
     bool         think_tags_are_tokens_ = false;
+    bool         text_think_close_ = false;
     bool         tool_from_reasoning_ = false;
     bool         tool_buffer_in_reasoning_ = false;
     size_t       reasoning_think_close_pos_ = std::string::npos;
