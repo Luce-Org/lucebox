@@ -11,6 +11,7 @@
 
 #include <cmath>
 #include <random>
+#include <stdexcept>
 #include <string>
 #include <vector>
 
@@ -115,6 +116,52 @@ TEST_CASE(OutputConstraintFixture, schema_grammar_accepts_documents_and_rejects_
     CHECK(!matches(grammar, "{\"a\": \"one\"}"));          // wrong type
     CHECK(!matches(grammar, "{\"a\": 1, \"b\": 2}"));      // additionalProperties
     CHECK(!matches(grammar, "```json\n{\"a\": 1}\n```"));  // fenced
+}
+
+TEST_CASE(OutputConstraintFixture, integer_bounds_keep_decimal_width_and_sign) {
+    using Schema = nlohmann::ordered_json;
+    struct Range {
+        Schema bounds;
+        std::vector<std::string> valid, invalid;
+    };
+    const Range ranges[] = {
+        {{{"minimum", 105}}, {"105", "110", "200", "1000"}, {"15", "99", "100", "104", "0105"}},
+        {{{"maximum", -100}}, {"-100", "-999", "-1000"}, {"-10", "-99", "-0100", "0"}},
+        {{{"minimum", -101}, {"maximum", 12}}, {"-101", "-9", "0", "12"}, {"-102", "13", "00"}},
+        {{{"minimum", 1.5}, {"maximum", 3.5}}, {"2", "3"}, {"1", "4"}},
+        {{{"exclusiveMinimum", -2.5}, {"exclusiveMaximum", -0.5}}, {"-2", "-1"}, {"-3", "0"}},
+        {{{"minimum", 1}, {"exclusiveMinimum", 9}, {"maximum", 100}, {"exclusiveMaximum", 11}},
+         {"10"}, {"1", "9", "11", "100"}},
+        {{{"exclusiveMinimum", 2147483647}}, {"2147483648", "3000000000"}, {"0", "2147483647"}},
+        {{{"maximum", -2147483648LL}}, {"-2147483648", "-3000000000"}, {"-2147483647", "1"}},
+        {{{"minimum", 9007199254740993ULL}}, {"9007199254740993", "9999999999999999"},
+         {"9007199254740992", "10000000000000000"}},
+    };
+    for (const auto & range : ranges) {
+        auto schema = range.bounds;
+        schema["type"] = "integer";
+        const auto root = compile(json_schema_to_grammar(schema));
+        REQUIRE(root != nullptr);
+        const auto accepts = [&](const std::string & text) {
+            auto matcher = *root;
+            matcher.accept_bytes(text);
+            return matcher.can_end();
+        };
+        for (const auto & text : range.valid) CHECK(accepts(text));
+        for (const auto & text : range.invalid) CHECK(!accepts(text));
+    }
+}
+
+TEST_CASE(OutputConstraintFixture, integer_bounds_reject_empty_intervals_before_decode) {
+    using Schema = nlohmann::ordered_json;
+    const auto schema = Schema::parse(R"({"type":"integer","minimum":1.1,"exclusiveMaximum":2})");
+    CHECK_THROW(std::runtime_error, json_schema_to_grammar(schema));
+    const auto outside = Schema::parse(R"({"type":"integer","minimum":18446744073709551615})");
+    CHECK_THROW(std::runtime_error, json_schema_to_grammar(outside));
+    const auto nested = Schema::parse(R"({
+        "type":"object","properties":{"id":{"type":"integer","minimum":100,"maximum":99}},
+        "required":["id"]})");
+    CHECK_THROW(std::runtime_error, http_detail::output_constraint_grammar(nested, {}));
 }
 
 TEST_CASE(OutputConstraintFixture, schema_grammar_keeps_property_order_and_enums) {
