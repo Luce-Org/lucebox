@@ -908,24 +908,124 @@ bool MuseGlimmerBackend::do_spec_decode(int committed, int32_t last_tok,
         if (budget.needs_ar_tail(q_len)) {
             std::fprintf(stderr,
                 "[budget-hook] muse-glimmer spec tail-off at committed=%d "
-                "(remaining=%d) — switching to AR\n", committed, need_commit_budget);
-            step_graph_destroy(draft_sg);
-            bool ok = do_decode(committed, out_tokens, io, budget, forced_close);
-            auto t_dec1 = std::chrono::steady_clock::now();
-            const double decode_s = std::chrono::duration<double>(t_dec1 - t_dec0).count();
-            const int total_draft_pos = std::max(1, n_offered_sum);
-            const double accept_pct = 100.0 * (double)n_accept_sum / (double)total_draft_pos;
-            std::fprintf(stderr,
-                "[muse-glimmer-spec] tail-off-stats tokens=%d time=%.3f s "
-                "speed=%.2f tok/s steps=%d accepted=%d/%d (%.1f%%)\n",
-                n_generated, decode_s,
-                n_generated > 0 ? n_generated / decode_s : 0.0,
-                n_draft_steps, n_accept_sum, total_draft_pos, accept_pct);
-            if (accept_rate_out) {
-                *accept_rate_out = (float)(n_accept_sum / (double)total_draft_pos);
+                "(remaining=%d) — closing thinking on AR, then resuming spec\n",
+                committed, need_commit_budget);
+            // The budget close sequence needs AR token-wise substitution.
+            // Run AR only until the close sequence has been injected and the
+            // budget settles, then hand the post-close seed back to DFlash2.
+            // (Previously do_decode consumed the entire remaining budget in
+            // AR at ~30 tok/s.)
+            int32_t candidate = last_tok;
+            bool ar_stop = false;
+            while (budget.remaining() > 0) {
+                budget.arm_loop_close();
+                const int32_t tok = budget.apply(candidate).token;
+                forced_close = budget.forced_close();
+                out_tokens.push_back(tok);
+                io.emit(tok);
+                cache_.last_tok = tok;
+                n_generated++;
+                if (repeat_guard > 0) {
+                    if (tok == repeat_tok) repeat_run++;
+                    else { repeat_tok = tok; repeat_run = 1; }
+                    if (repeat_run >= repeat_guard) {
+                        if (!budget.settled()) {
+                            std::fprintf(stderr, "[degenerate-decode] token %d repeated %d times - closing thinking\n",
+                                         tok, repeat_run);
+                            budget.request_loop_close();
+                        } else {
+                            std::fprintf(stderr, "[degenerate-decode] token %d repeated %d times - breaking Muse AR loop at committed=%d\n",
+                                         tok, repeat_run, committed);
+                            ar_stop = true;
+                            break;
+                        }
+                    }
+                }
+                if (const int lag = muse_repeated_ngram(out_tokens)) {
+                    if (!budget.settled()) {
+                        std::fprintf(stderr, "[degenerate-decode] ngram lag=%d repeated - closing thinking\n", lag);
+                        budget.request_loop_close();
+                    } else {
+                        std::fprintf(stderr, "[degenerate-decode] ngram lag=%d repeated - breaking Muse AR loop at committed=%d\n",
+                                     lag, committed);
+                        ar_stop = true;
+                        break;
+                    }
+                }
+                if (const int period = muse_repeated_period(out_tokens)) {
+                    if (!budget.settled()) {
+                        std::fprintf(stderr, "[degenerate-decode] period=%d repeated - closing thinking\n", period);
+                        budget.request_loop_close();
+                    } else {
+                        std::fprintf(stderr, "[degenerate-decode] period=%d repeated - breaking Muse AR loop at committed=%d\n",
+                                     period, committed);
+                        ar_stop = true;
+                        break;
+                    }
+                }
+                if (io.is_cancelled()) { ar_stop = true; break; }
+                if (tok == w_.eos_id || tok == w_.eot_id) { ar_stop = true; break; }
+                if (budget.remaining() <= 0) { ar_stop = true; break; }
+
+                std::vector<float> emb;
+                std::vector<float> logits;
+                if (!embed_one(tok, emb)) {
+                    std::fprintf(stderr, "[muse-glimmer-spec] AR embed failed\n");
+                    step_graph_destroy(draft_sg);
+                    return false;
+                }
+                const int cap_base = (cache_.target_feat && feature_mirror_.target_feat)
+                    ? committed : -1;
+                if (!do_step(emb.data(), 1, committed, logits, cap_base)) {
+                    std::fprintf(stderr, "[muse-glimmer-spec] AR step failed\n");
+                    step_graph_destroy(draft_sg);
+                    return false;
+                }
+                if (cap_base >= 0) {
+                    draft_feature_mirror_sync_range(cache_.target_feat, cache_.target_feat_cap,
+                                                    feature_mirror_, committed, 1);
+                }
+                committed++;
+                cache_.cur_pos = committed;
+                last_logits_ = std::move(logits);
+                if (sampler_.needs_logit_processing()) {
+                    candidate = sample_logits(last_logits_.data(), w_.n_vocab, sampler_,
+                                              out_tokens, sampler_rng_);
+                } else {
+                    const int vocab = w_.n_vocab;
+                    candidate = 0;
+                    float best = last_logits_[0];
+                    for (int j = 1; j < vocab; ++j) {
+                        if (last_logits_[(size_t)j] > best) {
+                            best = last_logits_[(size_t)j];
+                            candidate = j;
+                        }
+                    }
+                }
+                last_tok = candidate;
+                if (budget.settled()) break;
             }
-            io.emit(-1);
-            return ok;
+
+            if (ar_stop || budget.remaining() <= 0) {
+                auto t_dec1 = std::chrono::steady_clock::now();
+                const double decode_s = std::chrono::duration<double>(t_dec1 - t_dec0).count();
+                const int total_draft_pos = std::max(1, n_offered_sum);
+                const double accept_pct = 100.0 * (double)n_accept_sum / (double)total_draft_pos;
+                std::fprintf(stderr,
+                    "[muse-glimmer-spec] tail-off-stats tokens=%d time=%.3f s "
+                    "speed=%.2f tok/s steps=%d accepted=%d/%d (%.1f%%)\n",
+                    n_generated, decode_s,
+                    n_generated > 0 ? n_generated / decode_s : 0.0,
+                    n_draft_steps, n_accept_sum, total_draft_pos, accept_pct);
+                if (accept_rate_out) {
+                    *accept_rate_out = (float)(n_accept_sum / (double)total_draft_pos);
+                }
+                io.emit(-1);
+                return true;
+            }
+            // Budget settled: `last_tok` is the next uncommitted seed and
+            // `committed` is the live KV position. Continue speculative decode.
+            continue;
         }
 
         // 1. Noise input: [last_tok, MASK, ..., MASK]. The mask embedding
