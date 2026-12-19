@@ -110,6 +110,37 @@ bool qwen4exp_can_batch(const Qwen4ExpWeights & w,
                        const Qwen4ExpForwardSegment * segments, int n_segments, bool use_qsa,
                        bool qsa_rows = false);
 
+// One independent prompt segment for packed multi-slot prefill (qwen4exp_prefill_batched).
+struct Qwen4ExpPrefillRequest {
+    Qwen4ExpCache * cache = nullptr;
+    const int32_t * tokens = nullptr;
+    int n_tokens = 0;
+    int pos0 = 0;
+    const Qwen4ExpInputs * inputs = nullptr;   // optional pre-gathered inputs (lookahead)
+    bool mtp_prefill = false;                  // fill MTP draft K/V and return last trunk hidden row
+    bool need_logits = true;                   // false for non-final chunks (skips LM head)
+    bool recall_capture = false;               // append indexer queries into cache->recall_q
+};
+
+// Packed multi-slot prefill: runs `n_reqs` independent prompt segments through
+// the 48-layer trunk in a single graph so dense projections and MoE routed
+// experts are read once per group instead of once per sequence. On classic
+// expert-offload split, segments are balanced into 2 interleaved groups for
+// GPU0/GPU1 pipeline overlap even when individual prompts are < 1024 tokens.
+// On success: every cache's cur_pos, ple_prev, dirty counters, and indexer_blocks
+// are advanced; out_logits[s] has n_vocab floats when reqs[s].need_logits is true
+// (else empty); out_hidden[s] (when out_hidden != nullptr and reqs[s].mtp_prefill)
+// receives the final HC residual row (n_embd * n_hc floats).
+// If out_mutated is provided, it is set true once GPU compute has started and
+// may have mutated cache state (callers must NOT retry solo when true).
+bool qwen4exp_prefill_batched(ggml_backend_t backend,
+                              const Qwen4ExpWeights & w,
+                              const Qwen4ExpPrefillRequest * reqs,
+                              int n_reqs,
+                              std::vector<std::vector<float>> & out_logits,
+                              std::vector<std::vector<float>> * out_hidden = nullptr,
+                              bool * out_mutated = nullptr);
+
 // Run the trunk. `tokens` has n_tokens entries, processed as one contiguous
 // single-sequence span at positions [pos0, pos0 + n_tokens). On success the
 // cache is advanced to pos0 + n_tokens and out_logits holds n_vocab floats
@@ -184,7 +215,9 @@ bool qwen4exp_verify_rollback(ggml_backend_t backend, const Qwen4ExpWeights & w,
 // The default full-row/full-head path is retained as the smoke oracle.
 bool qwen4exp_mtp_forward(ggml_backend_t backend, const Qwen4ExpWeights & w, Qwen4ExpCache & cache,
                           const int32_t * tokens, const float * hidden, int n, int pos0,
-                          std::vector<float> & out_logits, std::vector<float> * out_hidden = nullptr, bool kv_only = false, bool last_only = false);
+                          std::vector<float> & out_logits, std::vector<float> * out_hidden = nullptr,
+                          bool kv_only = false, bool last_only = false,
+                          const float * emb_override = nullptr);
 
 // Catch up pending trunk pairs, then chain k predictions with the MTP residual.
 bool qwen4exp_mtp_draft(ggml_backend_t backend, const Qwen4ExpWeights & w, Qwen4ExpCache & cache,
@@ -201,7 +234,8 @@ bool qwen4exp_mtp_draft_slots(ggml_backend_t backend, const Qwen4ExpWeights & w,
 // Run all but `keep` pending pairs through the draft layer (K/V only), at most max_rows per forward.
 bool qwen4exp_mtp_catch_up(ggml_backend_t backend, const Qwen4ExpWeights & w, Qwen4ExpCache & cache,
                            Qwen4ExpMtpPending & pending, size_t keep,
-                           int max_rows = std::numeric_limits<int>::max());
+                           int max_rows = std::numeric_limits<int>::max(),
+                           const float * emb_override = nullptr);
 
 // How qwen4exp_mtp_step hands the verified logits rows to sample_row (Qwen4ExpRowOutputs).
 enum class Qwen4ExpRows {

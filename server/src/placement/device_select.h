@@ -7,12 +7,16 @@
 
 #include "common/backend_args.h"
 #include "common/model_capabilities.h"
+#include "common/paged_attention_config.h"
 #include "ggml.h"
 #include "placement_backend.h"
 #include "placement_config.h"
 
+#include <algorithm>
 #include <cstdint>
+#include <limits>
 #include <string>
+#include <tuple>
 #include <vector>
 
 namespace luce::common {
@@ -40,16 +44,80 @@ std::vector<GpuDeviceInfo> enumerate_gpu_devices(bool query_free = false);
 // of a split GGUF. Returns 0 when the file or any of its parts cannot be read.
 uint64_t gguf_model_bytes(const std::string & path);
 
-// Bytes the KV cache of one max_ctx sequence needs, for models whose cache
-// follows from the GGUF header: the Qwen3.5/3.6 hybrids, where only the
-// full-attention layers carry KV (kv_reservation_bytes_per_token), with the
-// cache types the backend resolves from the overrides (GGML_TYPE_COUNT: none)
-// and LUCE_KV_*. Returns 0 for other families, whose backends size their own
-// caches (DeepSeek4 compresses it, Gemma4 uses a sliding window), and for
-// unreadable files: the flat margin below is all they get.
+// GPU-resident weight breakdown read from the GGUF shard headers:
+//  - total_bytes: GPU-resident weights across all shards (excludes host-only
+//    tables per architecture: qwen4exp token_embd + per_layer_token_embd,
+//    deepseek4/4.1 token_embd + engram_embd; inkling2 uploads all raw tensors).
+//    Falls back to gguf_model_bytes() for architectures without a split
+//    breakdown or metadata-only test files.
+//  - dense_bytes / expert_bytes: non-expert vs routed MoE expert weight bytes
+//    when has_expert_split is true (total_bytes == dense_bytes + expert_bytes).
+//  - has_unstreamable_experts: true when routed experts use mixed-codebook
+//    qtypes (ROCmFP2/3 MIX) whose per-expert decode tables require resident
+//    stacks and cannot stream from storage.
+struct GgufModelMemory {
+    uint64_t total_bytes = 0;
+    uint64_t dense_bytes = 0;
+    uint64_t expert_bytes = 0;
+    bool     has_expert_split = false;
+    bool     has_unstreamable_experts = false;
+};
+
+GgufModelMemory gguf_model_memory(const std::string & path,
+                                  bool allow_missing_extra_shards = false);
+
+// Options for sizing a model's KV cache from its GGUF header.
+struct GgufKvCacheOptions {
+    ggml_type   cache_type_k = GGML_TYPE_COUNT;
+    ggml_type   cache_type_v = GGML_TYPE_COUNT;
+    int         max_concurrency = 1;
+    bool        paged_attention = false;
+    uint64_t    kv_pool_tokens = 0;
+    bool        with_vision = false;
+    // qwen4exp KVFlash pool: 0 = unpooled (full max_ctx), >0 = explicit pool
+    // tokens, <0 = "auto" pool (sized to remaining memory; MTP/recall still
+    // scale with logical max_ctx).
+    int         kvflash_pool = 0;
+    bool        kvflash_recall = false;
+    // inkling2/inkling2_loop drafter path (empty: check LUCE_INKLING2_DSPARK)
+    // and verify width (1 disables drafting).
+    std::string draft_path;
+    int         verify_width = 0;
+};
+
+// True when an Inkling 2 launch uses a 2DSD loop-context drafter (which keeps
+// all 60 planes and its 5-layer F16 draft KV on the target GPU without Split-KV).
+bool gguf_inkling2_uses_2dsd(const std::string & model_path,
+                             const std::string & draft_path,
+                             int verify_width = 0);
+
+// Bytes the KV cache needs at `max_ctx`, for models whose cache follows from
+// the GGUF header:
+//  - Qwen3.5/3.6 hybrids (1 sequence; paged serving sizes its pool from
+//    whatever memory is left)
+//  - Qwen3.8-Flash-Next / Qwen4 (qwen4exp: full-attention + indexer caches
+//    across `max_concurrency` slots, plus embedded MTP; respects KVFlash pool
+//    while keeping MTP and recall buffers at logical `max_ctx`)
+//  - Inkling 2 / LuceLoop (inkling2/inkling2_loop: global attention layers,
+//    plus 2DSD coda planes, 5-layer F16 draft KV and multi-slot cap when 2DSD
+//    is active)
+//  - DeepSeek V4 / V4.1 (deepseek4/deepseek41: contiguous or paged primary KV
+//    from layer compression geometry)
+// Returns 0 for other families (e.g. Gemma4) and unreadable/incomplete files:
+// the flat margin below is all they get.
 uint64_t gguf_kv_cache_bytes(const std::string & path, int max_ctx,
-                             ggml_type cache_type_k = GGML_TYPE_COUNT,
-                             ggml_type cache_type_v = GGML_TYPE_COUNT);
+                             const GgufKvCacheOptions & opts);
+
+inline uint64_t gguf_kv_cache_bytes(const std::string & path, int max_ctx,
+                                    ggml_type cache_type_k = GGML_TYPE_COUNT,
+                                    ggml_type cache_type_v = GGML_TYPE_COUNT,
+                                    int max_concurrency = 1) {
+    GgufKvCacheOptions opts;
+    opts.cache_type_k = cache_type_k;
+    opts.cache_type_v = cache_type_v;
+    opts.max_concurrency = max_concurrency;
+    return gguf_kv_cache_bytes(path, max_ctx, opts);
+}
 
 // Tokens a decode drafter proposes per step, from its GGUF header
 // (<arch>.dflash.block_size); 0 when the file is not a GGUF or has no such key.
@@ -63,16 +131,45 @@ uint32_t gguf_draft_block_size(const std::string & draft_path);
 uint64_t gguf_rollback_cache_bytes(const std::string & model_path, int max_verify_tokens,
                                    bool checkpoint_f32, bool specla);
 
-// Weights, the estimated KV cache (0 when unknown), and a margin for compute
-// buffers, runtime overhead and any cache the estimate does not cover: a tenth
-// of the weights, kept between 2 and 4 GiB.
-inline uint64_t auto_device_required_bytes(uint64_t model_bytes, uint64_t kv_bytes = 0) {
+inline uint64_t sat_add_u64(uint64_t a, uint64_t b) {
+    return a > std::numeric_limits<uint64_t>::max() - b
+        ? std::numeric_limits<uint64_t>::max()
+        : a + b;
+}
+
+inline uint64_t sat_mul_u64(uint64_t a, uint64_t b) {
+    if (a == 0 || b == 0) return 0;
+    return a > std::numeric_limits<uint64_t>::max() / b
+        ? std::numeric_limits<uint64_t>::max()
+        : a * b;
+}
+
+// Whether DeepSeek4/4.1 expert-parallel placement may stream overflow experts
+// from storage for this launch configuration.
+inline bool deepseek4_can_stream_expert_parallel(bool paged_attention,
+                                                 int max_concurrency,
+                                                 bool has_unstreamable_experts) {
+    if (has_unstreamable_experts) return false;
+    if (paged_attention && max_concurrency > DEEPSEEK4_MAX_STREAMED_PAGED_SEQUENCES) {
+        return false;
+    }
+    return true;
+}
+
+// Headroom for compute buffers, runtime overhead and any cache the estimate
+// does not cover: a tenth of the weights, kept between 2 and 4 GiB.
+inline uint64_t auto_device_margin(uint64_t model_bytes) {
     const uint64_t min_margin = 2ull << 30;
     const uint64_t max_margin = 4ull << 30;
     uint64_t margin = model_bytes / 10;
     if (margin < min_margin) margin = min_margin;
     if (margin > max_margin) margin = max_margin;
-    return model_bytes + kv_bytes + margin;
+    return margin;
+}
+
+// Weights, the estimated KV cache (0 when unknown), and the headroom margin.
+inline uint64_t auto_device_required_bytes(uint64_t model_bytes, uint64_t kv_bytes = 0) {
+    return sat_add_u64(sat_add_u64(model_bytes, kv_bytes), auto_device_margin(model_bytes));
 }
 
 struct AutoDeviceChoice {
@@ -134,24 +231,34 @@ inline const char * multi_gpu_technique_name(MultiGpuTechnique technique) {
     return "single device";
 }
 
-// The qualified multi-GPU path of each family: DeepSeek V4 / V4.1 pair a
-// discrete GPU with Strix Halo through expert parallelism, other families
-// with a layer-split adapter split by layer.
+// Architectures that support in-process multi-GPU expert parallelism via
+// `--expert-device`. Matches apply_expert_device() in server_main.cpp.
+inline bool arch_supports_expert_parallel(const std::string & arch) {
+    return arch_is_deepseek4_family(arch) ||
+           arch == "qwen4exp" ||
+           arch_is_inkling2_family(arch);
+}
+
+// The qualified multi-GPU path of each family: DeepSeek V4 / V4.1,
+// Qwen3.8-Flash-Next / Qwen4 (qwen4exp), and Inkling 2 pair a primary GPU with
+// an expert GPU through `--expert-device`; other families with a layer-split
+// adapter split by layer.
 inline MultiGpuTechnique arch_multi_gpu_technique(const std::string & arch) {
-    if (arch_is_deepseek4_family(arch)) return MultiGpuTechnique::ExpertParallel;
+    if (arch_supports_expert_parallel(arch)) return MultiGpuTechnique::ExpertParallel;
     if (arch_supports_layer_split(arch)) return MultiGpuTechnique::LayerSplit;
     return MultiGpuTechnique::None;
 }
 
 // Auto placement must not replace a working single-device feature with an
-// adapter that rejects or ignores it. Explicit split requests are still
-// validated by the normal feature gate.
+// adapter that rejects or ignores it, nor override an explicit --expert-device.
+// Explicit split requests are still validated by the normal feature gate.
 inline MultiGpuTechnique auto_multi_gpu_technique(
     const std::string & arch, const BackendArgs & args)
 {
     // A separately placed vision encoder is supported only by the
     // single-target DeepSeek layout, not by its expert-parallel path.
-    if (args.mmproj_device.has_value() || args.remote_target_shard.enabled() ||
+    if (args.expert_device.has_value() || args.mmproj_device.has_value() ||
+        args.remote_target_shard.enabled() ||
         args.device.split_mode != TargetSplitMode::Layer) {
         return MultiGpuTechnique::None;
     }
@@ -164,7 +271,11 @@ inline MultiGpuTechnique auto_multi_gpu_technique(
          (args.verify_width && caps->verify_width == kMono) ||
          (args.draft_block_size && caps->draft_block_size == kMono) ||
          (args.fa_window && caps->fa_window == kMono) ||
-         (args.draft_swa_window && caps->draft_swa == kMono))) {
+         (args.draft_swa_window && caps->draft_swa == kMono) ||
+         (!args.loras.empty() && caps->lora == kMono))) {
+        return MultiGpuTechnique::None;
+    }
+    if (technique == MultiGpuTechnique::ExpertParallel && !args.loras.empty()) {
         return MultiGpuTechnique::None;
     }
     return technique;
@@ -185,6 +296,12 @@ struct AutoPlacementRequest {
     // GPU once the drafter is used. 0: no such drafter, placement is unchanged.
     uint64_t draft_bytes = 0;
     uint64_t rollback_bytes = 0;
+    // Optional per-GPU weight lower bounds for ExpertParallel placement (0:
+    // split model_bytes across the pair).
+    uint64_t target_min_bytes = 0;       // weights required on target_device
+    uint64_t expert_min_bytes = 0;       // weights required on expert_device
+    bool     expert_kv_overflow = false; // KV may spill from target to expert
+    bool     expert_can_stream = false;  // excess experts may stream from storage
 };
 
 struct AutoPlacement {
@@ -293,7 +410,9 @@ inline AutoPlacement choose_auto_placement(
 
     if (request.technique != MultiGpuTechnique::None && available.size() >= 2) {
         uint64_t combined = 0;
-        for (const GpuDeviceInfo & device : available) combined += device.total_bytes;
+        for (const GpuDeviceInfo & device : available) {
+            combined = sat_add_u64(combined, device.total_bytes);
+        }
         if (request.technique == MultiGpuTechnique::LayerSplit && combined >= need) {
             placement.technique = MultiGpuTechnique::LayerSplit;
             for (const GpuDeviceInfo & device : available) {
@@ -301,26 +420,87 @@ inline AutoPlacement choose_auto_placement(
                 placement.layer_weights.push_back((double) device.total_bytes);
             }
         }
-        // Expert parallelism keeps the dense work on the discrete GPU and
-        // gives the roomiest other GPU the experts that do not fit there.
-        if (request.technique == MultiGpuTechnique::ExpertParallel && fastest) {
-            const GpuDeviceInfo * expert = nullptr;
+        // Expert parallelism evaluates every ordered (target, expert) pair
+        // against per-device weight minimums and combined remaining capacity.
+        bool expert_parallel_streams = false;
+        if (request.technique == MultiGpuTechnique::ExpertParallel) {
+            bool any_single_fits = false;
             for (const GpuDeviceInfo & device : available) {
-                if (&device == fastest) continue;
-                if (!expert || device.total_bytes > expert->total_bytes) expert = &device;
+                if (device.total_bytes >= need) { any_single_fits = true; break; }
             }
-            const bool paged_pair_supported = !request.paged_expert_parallel ||
-                (compiled_placement_backend() == PlacementBackend::Hip &&
-                 fastest->arch == "gfx1201" && expert->arch == "gfx1151");
-            if (paged_pair_supported && fastest->total_bytes + expert->total_bytes >= need) {
+            const uint64_t t_need = sat_add_u64(
+                sat_add_u64(request.target_min_bytes,
+                            request.expert_kv_overflow ? 0 : request.kv_bytes),
+                auto_device_margin(request.target_min_bytes));
+            const uint64_t e_need = sat_add_u64(
+                request.expert_min_bytes, auto_device_margin(request.expert_min_bytes));
+            const uint64_t fixed = sat_add_u64(request.target_min_bytes, request.expert_min_bytes);
+            const uint64_t flex_weights =
+                request.model_bytes > fixed ? request.model_bytes - fixed : 0;
+            const uint64_t shared_need =
+                sat_add_u64(flex_weights, request.expert_kv_overflow ? request.kv_bytes : 0);
+
+            struct Candidate {
+                int      target = -1;
+                int      expert = -1;
+                bool     streams = false;
+                bool     target_discrete = false;
+                bool     expert_discrete = false;
+                uint64_t headroom = 0;
+                uint64_t combined = 0;
+            };
+            auto rank = [](const Candidate & c) {
+                return std::make_tuple(
+                    !c.streams,
+                    c.target_discrete,
+                    c.streams ? c.combined : (uint64_t) c.expert_discrete,
+                    c.streams ? (uint64_t) c.expert_discrete : c.headroom,
+                    c.combined,
+                    -c.target,
+                    -c.expert);
+            };
+            Candidate best;
+            for (const GpuDeviceInfo & target : available) {
+                if (target.integrated && any_single_fits) continue;
+                if (target.total_bytes < t_need) continue;
+                for (const GpuDeviceInfo & expert : available) {
+                    if (expert.index == target.index || expert.total_bytes < e_need) continue;
+                    if (request.paged_expert_parallel &&
+                        (compiled_placement_backend() != PlacementBackend::Hip ||
+                         target.arch != "gfx1201" || expert.arch != "gfx1151")) {
+                        continue;
+                    }
+                    const uint64_t t_spare = target.total_bytes - t_need;
+                    const uint64_t e_spare = expert.total_bytes - e_need;
+                    const uint64_t total_spare = sat_add_u64(t_spare, e_spare);
+                    const bool resident = total_spare >= shared_need;
+                    if (!resident && !request.expert_can_stream) continue;
+                    Candidate cand;
+                    cand.target = target.index;
+                    cand.expert = expert.index;
+                    cand.streams = !resident;
+                    cand.target_discrete = !target.integrated;
+                    cand.expert_discrete = !expert.integrated;
+                    cand.combined = sat_add_u64(target.total_bytes, expert.total_bytes);
+                    cand.headroom = resident
+                        ? std::min(std::min(t_spare, e_spare), (total_spare - shared_need) / 2)
+                        : 0;
+                    if (best.target < 0 || rank(cand) > rank(best)) best = cand;
+                }
+            }
+            if (best.target >= 0) {
                 placement.technique = MultiGpuTechnique::ExpertParallel;
-                placement.gpus = {fastest->index, expert->index};
+                placement.gpus = {best.target, best.expert};
+                expert_parallel_streams = best.streams;
             }
         }
         if (!placement.gpus.empty()) {
             placement.fits = true;
             placement.reason = std::string(multi_gpu_technique_name(placement.technique)) +
-                               " over the available GPUs" + busy_note;
+                               " over the available GPUs" +
+                               (expert_parallel_streams
+                                    ? " (streaming overflow experts from storage)" : "") +
+                               busy_note;
             return placement;
         }
     }
@@ -328,7 +508,21 @@ inline AutoPlacement choose_auto_placement(
     const AutoDeviceChoice single = choose_auto_target_device(
         available, request.model_bytes, request.kv_bytes);
     if (!single.fits && !request.can_offload) {
-        placement.reason = "no available GPU has room for the model" + busy_note;
+        if (available.size() >= 2) {
+            if (request.technique == MultiGpuTechnique::ExpertParallel) {
+                placement.reason =
+                    "no available GPU or expert-parallel pair has room for the model" + busy_note;
+            } else if (request.technique == MultiGpuTechnique::LayerSplit) {
+                placement.reason =
+                    "no available GPU or layer-split group has room for the model" + busy_note;
+            } else {
+                placement.reason =
+                    "no available GPU has room for the model (architecture does not support "
+                    "multi-GPU auto split for these options)" + busy_note;
+            }
+        } else {
+            placement.reason = "no available GPU has room for the model" + busy_note;
+        }
         return placement;
     }
     placement.gpus = {single.index};

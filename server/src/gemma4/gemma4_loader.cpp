@@ -11,6 +11,7 @@
 //   ffn_gate_exps.weight, ffn_up_exps.weight, ffn_down_exps.weight, etc.
 
 #include "gemma4_internal.h"
+#include "common/lora.h"
 #include "internal.h"
 #include "luce.h"
 #include "common/tensor_file_reader.h"
@@ -429,7 +430,9 @@ bool load_gemma4_gguf_partial(const std::string & path,
         }
     }
 
-    // Set up CPU embedder (keeps mmap alive)
+    // Set up CPU embedder (keeps mmap alive); reset first so reloads never leak
+    // a previous mapping or file descriptor.
+    out.embedder.reset();
     out.embedder.mmap_addr      = mmap.addr;
     out.embedder.mmap_len       = mmap.len;
 #if defined(_WIN32)
@@ -522,9 +525,69 @@ bool load_gemma4_gguf_partial(const std::string & path,
 }
 
 void free_gemma4_weights(Gemma4Weights & w) {
+    w.lora.reset();
+    w.embedder.reset();
     if (w.buf) { ggml_backend_buffer_free(w.buf); w.buf = nullptr; }
     if (w.ctx) { ggml_free(w.ctx); w.ctx = nullptr; }
     w.layers.clear();
+}
+
+std::unordered_map<std::string, const ggml_tensor *> build_gemma4_lora_target_map(
+    const Gemma4Weights & w,
+    int layer_begin,
+    int layer_end,
+    bool include_output) {
+    std::unordered_map<std::string, const ggml_tensor *> map;
+    if (include_output && w.output) {
+        map.emplace("output.weight", w.output);
+    }
+    const int n_layers = (int)w.layers.size();
+    const int lo = std::max(0, layer_begin);
+    const int hi = (layer_end < 0) ? n_layers : std::min(layer_end, n_layers);
+    const bool has_per_layer =
+        (w.per_layer_tok_embd != nullptr && w.per_layer_model_proj != nullptr &&
+         w.per_layer_proj_norm != nullptr && w.n_embd_per_layer > 0);
+    bool shard_uses_per_layer = false;
+    if (has_per_layer) {
+        for (int il = lo; il < hi; ++il) {
+            const Gemma4Layer & L = w.layers[(size_t)il];
+            if (L.per_layer_inp_gate && L.per_layer_proj) {
+                shard_uses_per_layer = true;
+                break;
+            }
+        }
+    }
+    if (shard_uses_per_layer) {
+        map.emplace("per_layer_model_proj.weight", w.per_layer_model_proj);
+    }
+    char name[128];
+    auto add_layer_tensor = [&](int il, const char * suffix, const ggml_tensor * t) {
+        if (!t) return;
+        std::snprintf(name, sizeof(name), "blk.%d.%s", il, suffix);
+        map.emplace(name, t);
+    };
+    for (int il = lo; il < hi; ++il) {
+        const Gemma4Layer & L = w.layers[(size_t)il];
+        add_layer_tensor(il, "attn_q.weight",             L.wq);
+        if (gemma4_has_kv(w, il)) {
+            add_layer_tensor(il, "attn_k.weight",         L.wk);
+            add_layer_tensor(il, "attn_v.weight",         L.wv);
+        }
+        add_layer_tensor(il, "attn_output.weight",        L.wo);
+        add_layer_tensor(il, "ffn_gate.weight",           L.ffn_gate);
+        add_layer_tensor(il, "ffn_up.weight",             L.ffn_up);
+        add_layer_tensor(il, "ffn_down.weight",           L.ffn_down);
+        if (il >= w.n_layer_dense_lead && w.n_expert > 0 && L.ffn_gate_inp) {
+            add_layer_tensor(il, "ffn_gate_inp.weight",     L.ffn_gate_inp);
+            add_layer_tensor(il, "ffn_gate_up_exps.weight", L.ffn_gate_up_exps);
+            add_layer_tensor(il, "ffn_down_exps.weight",    L.ffn_down_exps);
+        }
+        if (has_per_layer && L.per_layer_inp_gate && L.per_layer_proj) {
+            add_layer_tensor(il, "per_layer_inp_gate.weight", L.per_layer_inp_gate);
+            add_layer_tensor(il, "per_layer_proj.weight",     L.per_layer_proj);
+        }
+    }
+    return map;
 }
 
 // ── Cache ──────────────────────────────────────────────────────────────

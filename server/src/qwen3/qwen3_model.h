@@ -14,7 +14,9 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <memory>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 struct ggml_context;
@@ -25,6 +27,8 @@ struct ggml_backend_buffer;
 typedef struct ggml_backend_buffer * ggml_backend_buffer_t;
 
 namespace luce::common {
+
+struct LoraWeights;
 
 struct Qwen3Layer {
     ggml_tensor * attn_norm   = nullptr;  // [hidden]
@@ -52,6 +56,7 @@ struct Qwen3Weights {
     ggml_tensor * output      = nullptr;  // [hidden, vocab] (lm_head)
 
     std::vector<Qwen3Layer> layers;  // size = n_layer = 28
+    std::shared_ptr<LoraWeights> lora;  // optional runtime LoRA adapters (--lora)
 
     // Architecture metadata.
     int n_layer    = 28;
@@ -70,5 +75,9 @@ bool load_qwen3_model(const std::string & gguf_path,
                       Qwen3Weights & out);
 
 void free_qwen3_model(Qwen3Weights & w);
+
+// Map canonical GGUF tensor names to LoRA-enabled 2D base weights in `w`.
+std::unordered_map<std::string, const ggml_tensor *> build_qwen3_lora_target_map(
+    const Qwen3Weights & w);
 
 } // namespace luce::common

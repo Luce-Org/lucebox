@@ -16,6 +16,7 @@
 #include "socket_handle.h"
 #include "client_send_buffer.h"
 #include "common/model_backend.h"
+#include "common/lora_spec.h"
 #include "common/batching/paged_kv_offload.h"
 #include "common/output_constraint.h"
 #include "common/spec_acceptance.h"
@@ -282,6 +283,8 @@ struct ServerConfig {
     std::string arch;                  // detected model arch (qwen35/36, laguna, gemma4, ...)
     std::string model_path;            // bargs.model_path
     std::string draft_path;            // bargs.draft_path (empty if no draft)
+    std::vector<LoraAdapterSpec> loras; // active --lora adapters (empty if none)
+    std::vector<std::array<uint8_t, 20>> lora_digests; // startup SHA-1 digests from backend
     std::string ple_path;              // bargs.ple_path (empty if embedded in model shards)
     std::string tokenizer_id;          // tokenizer name from GGUF metadata (best-effort)
     std::string kv_cache_k;            // effective KV K type ("q4_0", "tq3_0", "f16", ...)
@@ -291,6 +294,8 @@ struct ServerConfig {
     int         ddtree_budget       = 0;
     bool        speculative_enabled = false;
     bool        image_input_enabled = false;
+    // Maximum images accepted in one request (--max-request-images; 0 = unlimited).
+    size_t      max_request_images  = MAX_REQUEST_IMAGES;
     bool        target_sharding     = false;
     // Prefill chunk size (bargs.chunk). Exposed at /props.runtime.chunk so
     // bench/snapshot tooling can capture the full server config — needed
@@ -627,6 +632,7 @@ struct ParsedRequest {
     // A shared target, because the worker that builds the response owns a
     // copy of this request.
     std::shared_ptr<bool>     dropped_tool_call_out;
+    std::shared_ptr<std::vector<std::string>> dropped_tool_names_out;
     // Populated from SseEmitter::tool_calls() on local execution so
     // inner_chat_completion uses the emitter's exact finalized calls instead
     // of guessing completion from streamed SSE deltas.
@@ -820,6 +826,11 @@ const std::vector<int32_t> & ppp_tool_prefix_source(
     bool compressed, const std::vector<int32_t> & request_tokens,
     const std::vector<int32_t> & served_tokens);
 
+// Draft prefix for a stalled tool call. A JSON null or non-string function
+// name must not throw; recovery stays on the unnamed "\n<function=" stem so
+// the request can continue. Exposed so unit tests can call it directly.
+std::string build_stall_tool_prefix(const json & tools, const json & tool_choice);
+
 // Build the /props response body. Exposed (non-static) so unit tests
 // can assert on its shape without spinning up a real socket. See
 // docs/specs/props-endpoint.md for the wire contract.
@@ -915,7 +926,8 @@ private:
                                const nlohmann::ordered_json * ordered_tools = nullptr,
                                const std::string & client = {},
                                EngineLoad::Place * waiting = nullptr,
-                               InnerStreamSink * stream_sink = nullptr);
+                               InnerStreamSink * stream_sink = nullptr,
+                               std::vector<std::string> * dropped_tool_names = nullptr);
     json model_routing_status();
 
     // Worker thread: process jobs sequentially. process_job owns the

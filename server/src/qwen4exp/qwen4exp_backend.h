@@ -15,6 +15,7 @@
 #include "qwen4exp_mtp.h"
 #include "qwen4exp_recall.h"
 #include "qwen4exp_batch_engine.h"
+#include "qwen35/qwen35_vision.h"
 
 #include "ggml.h"
 #include "ggml-backend.h"
@@ -27,11 +28,15 @@
 namespace luce::common {
 
 struct Qwen4ExpChunkPlan;
+class Qwen35ImagePrompt;
+struct Qwen35ImageRows;
 
 struct Qwen4ExpBackendConfig {
     std::string     model_path;
     std::optional<std::string> draft_path; // MTP sidecar; absent = auto-discover
     std::optional<std::string> ple_path;   // standalone PLE (engram) table GGUF; absent = from model shards
+    std::string     mmproj_path;           // vision projector GGUF; empty = text-only
+    size_t          max_request_images = MAX_REQUEST_IMAGES; // 0 = unlimited
     int             verify_width = 0;     // 0 = adaptive, 1 = off, 2..8 = fixed
     DevicePlacement device;
     // Split mode: routed experts on this device; dense work, KV and the hot
@@ -48,6 +53,7 @@ struct Qwen4ExpBackendConfig {
     int             pflash_gpu = -1;
     size_t          pflash_bytes = 0;
     size_t          pflash_bytes_per_token = 0;
+    std::vector<LoraAdapterSpec> loras;
 };
 
 class Qwen4ExpBackend final : public ModelBackend {
@@ -61,7 +67,15 @@ public:
     bool init();
 
     // ModelBackend interface
+    bool supports_images() const override { return image_input_; }
+    std::string image_placeholder() const override;
+    ImagePrepareStatus prepare_images(std::vector<int32_t> & tokens, std::vector<EncodedImage> images,
+                                      uint64_t context_capacity, uint64_t output_reserve,
+                                      ImagePromptHandle & payload, std::string & error) const override;
     void print_ready_banner() const override;
+    std::vector<std::array<uint8_t, 20>> lora_content_digests() const override {
+        return lora_digests_;
+    }
     int prefill_chunk_size() const override { return chunk_; }
     std::string effective_ple_path() const override { return weights_.ple_source_path; }
     int context_limit() const override { return cache_.max_ctx; }
@@ -162,6 +176,9 @@ private:
     int expert_gpu() const { return cfg_.expert_device ? cfg_.expert_device->gpu : -1; }
     // ctx < 0: the cache's context (none before the cache exists).
     size_t pflash_reserve(ggml_backend_t device, int ctx = -1) const;
+    size_t vision_scratch_reserve(ggml_backend_t device) const;
+    bool load_vision();
+    bool encode_images(const Qwen35ImagePrompt & prompt, Qwen35ImageRows & rows, std::string & error);
     // Weights, caches, hot experts, the prefill chunk and the prefix allowance, then the slot engine: init and
     // unpark share it, so an unpark sizes itself for the memory free at that time. release_target() undoes it.
     bool load_target();
@@ -194,6 +211,7 @@ private:
     Qwen4ExpBackendConfig cfg_;
     ggml_backend_t        backend_ = nullptr;
     Qwen4ExpWeights       weights_;
+    std::vector<std::array<uint8_t, 20>> lora_digests_;
     Qwen4ExpCache         cache_;
     Qwen4ExpSlotStates    slot_states_;   // --max-concurrency > 1: every slot's recurrent state
     int                   chunk_                 = 0;
@@ -229,6 +247,10 @@ private:
     // carry across requests like the width controller's.
     PromptLookup          lookup_;
     PromptLookupPolicy    lookup_policy_{QWEN4EXP_MTP_MAX_VERIFY};
+    std::unique_ptr<vision::Qwen35VisionTower> vision_;
+    vision::Qwen35VisionConfig                 vision_config_;
+    bool                                       image_input_  = false;
+    int32_t                                    image_pad_id_ = -1;
 };
 
 }  // namespace luce::common

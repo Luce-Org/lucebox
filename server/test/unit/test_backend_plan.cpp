@@ -272,6 +272,42 @@ void test_no_draft_target_only_disables_speculation() {
     CHECK(plan.speculation().ddtree_budget == 0);
 }
 
+void test_max_request_images_lands_in_model_plan() {
+    for (const char * arch : {"qwen35", "qwen4exp", "deepseek4", "deepseek41"}) {
+        BackendPreparation def = resolve(plain_args(), arch);
+        CHECK(std::holds_alternative<BackendPlan>(def));
+        CHECK(std::get<BackendPlan>(def).model().max_request_images == MAX_REQUEST_IMAGES);
+
+        BackendArgs raised = plain_args();
+        raised.max_request_images = 48;
+        BackendPreparation raised_plan = resolve(std::move(raised), arch);
+        CHECK(std::holds_alternative<BackendPlan>(raised_plan));
+        CHECK(std::get<BackendPlan>(raised_plan).model().max_request_images == 48);
+
+        BackendArgs unlimited = plain_args();
+        unlimited.max_request_images = 0;
+        BackendPreparation unlimited_plan = resolve(std::move(unlimited), arch);
+        CHECK(std::holds_alternative<BackendPlan>(unlimited_plan));
+        CHECK(std::get<BackendPlan>(unlimited_plan).model().max_request_images == 0);
+    }
+}
+
+void test_plan_owns_lora_specs() {
+    BackendArgs args = plain_args();
+    args.loras.push_back(LoraAdapterSpec{"/models/a.gguf", 0.5f});
+    args.loras.push_back(LoraAdapterSpec{"/models/b.gguf", 1.25f});
+
+    BackendPreparation result = resolve(std::move(args), "qwen35");
+    CHECK(std::holds_alternative<BackendPlan>(result));
+    const BackendPlan & plan = std::get<BackendPlan>(result);
+    CHECK(plan.model().loras.size() == 2);
+    CHECK(plan.model().loras[0].path == "/models/a.gguf");
+    CHECK(plan.model().loras[0].scale == 0.5f);
+    CHECK(plan.model().loras[1].path == "/models/b.gguf");
+    CHECK(plan.model().loras[1].scale == 1.25f);
+    CHECK(plan.warnings().empty());
+}
+
 };
 
 }  // namespace
@@ -290,4 +326,6 @@ TEST_CASE(BackendPlanFixture, backend_plan_suite) {
     test_unsupported_specla_preserves_explicit_ddtree_options();
     test_supported_specla_requires_a_draft();
     test_no_draft_target_only_disables_speculation();
+    test_max_request_images_lands_in_model_plan();
+    test_plan_owns_lora_specs();
 }

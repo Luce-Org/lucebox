@@ -30,6 +30,11 @@ if os.environ['DECODER_CASE'] == 'failure':
     print('model unavailable', file=sys.stderr)
     sys.exit(23)
 
+if os.environ['DECODER_CASE'] == 'kv_env':
+    for name in ('LUCE_KV_F16', 'LUCE_KV_Q4', 'LUCE_KV_TQ3'):
+        print(f'{name}={os.environ.get(name)}', file=sys.stderr)
+    sys.exit(0)
+
 sys.stderr.write('startup diagnostic\\n' * 16384)
 sys.stderr.flush()
 fd = int(next(arg for arg in sys.argv if arg.startswith('--stream-fd=')).split('=')[1])
@@ -39,7 +44,7 @@ os.write(fd, struct.pack('<i', 42))
 
 @unittest.skipUnless(os.name == "posix", "the fake decoder uses POSIX pipe descriptors")
 class RunCliTests(unittest.TestCase):
-    def run_cli(self, case):
+    def run_cli(self, case, *extra_args):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             (root / "transformers.py").write_text(TOKENIZER, encoding="utf-8")
@@ -48,10 +53,11 @@ class RunCliTests(unittest.TestCase):
             decoder.chmod(0o755)
             draft = root / "draft.gguf"
             draft.touch()
+            env = {k: v for k, v in os.environ.items() if not k.startswith("LUCE_KV_")}
             return subprocess.run(
                 [sys.executable, str(RUN), "--raw", "--prompt", "test",
-                 "--bin", str(decoder), "--draft", str(draft)],
-                env={**os.environ, "PYTHONPATH": directory, "DECODER_CASE": case},
+                 "--bin", str(decoder), "--draft", str(draft), *extra_args],
+                env={**env, "PYTHONPATH": directory, "DECODER_CASE": case},
                 capture_output=True,
                 text=True,
                 timeout=3,
@@ -69,6 +75,18 @@ class RunCliTests(unittest.TestCase):
         self.assertEqual(result.returncode, 23)
         self.assertIn("model unavailable", result.stderr)
         self.assertNotIn("[run] generated", result.stderr)
+
+    def test_kv_shorthand_flags_reach_the_decoder(self):
+        names = ("LUCE_KV_F16", "LUCE_KV_Q4", "LUCE_KV_TQ3")
+        cases = ((None, None), ("--kv-f16", "LUCE_KV_F16"),
+                 ("--kv-q4", "LUCE_KV_Q4"), ("--kv-tq3", "LUCE_KV_TQ3"))
+        for flag, enabled in cases:
+            with self.subTest(flag=flag):
+                result = self.run_cli("kv_env", *([flag] if flag else []))
+                self.assertEqual(result.returncode, 0, result.stderr)
+                for name in names:
+                    value = "1" if name == enabled else "None"
+                    self.assertIn(f"{name}={value}\n", result.stderr)
 
 
 if __name__ == "__main__":

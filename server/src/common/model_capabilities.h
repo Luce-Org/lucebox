@@ -67,6 +67,7 @@ struct ArchCapabilities {
     FeatureSupport fa_window;     // --fa-window
     FeatureSupport draft_swa;     // --draft-swa
     FeatureSupport paged_attn;    // --paged-attention
+    FeatureSupport lora;          // --lora, --lora-scale
 };
 
 inline constexpr FeatureSupport kNever = FeatureSupport::Never;
@@ -74,19 +75,19 @@ inline constexpr FeatureSupport kMono  = FeatureSupport::Monolithic;
 inline constexpr FeatureSupport kBoth  = FeatureSupport::Both;
 
 inline constexpr ArchCapabilities kArchCapabilities[] = {
-//   arch          split  rdraft pflash offload kvflash  draft  ddtree vwidth dblock fa_win dswa    paged
-    {"qwen35",     true,  true,  true,  false,  true,    kBoth, kBoth, kNever, kMono,  kBoth, kBoth,  kMono},
-    {"qwen35moe",  false, false, false, true,   true,    kMono, kMono, kNever, kNever, kMono, kMono,  kNever},
-    {"bailingmoe3",false, false, false, false,  false,   kNever,kNever,kNever, kNever, kNever,kNever, kNever},
-    {"qwen4exp",   false, false, true,  false,  true,    kMono, kNever,kMono,  kNever, kNever,kNever, kNever},
-    {"laguna",     true,  false, false, true,   true,    kMono, kMono, kMono,  kNever, kNever,kNever, kNever},
-    {"qwen3",      false, false, true,  false,  false,   kNever, kNever, kNever, kNever, kNever,kNever, kNever},
-    {"gemma4",     true,  false, false, false,  true,    kMono, kNever, kNever, kNever, kBoth,kNever, kNever},
-    {"deepseek4",  true,  false, true,  false,  false,   kMono,  kNever, kNever, kNever, kNever,kNever, kMono},
-    {"deepseek41", false, false, true,  false,  false,   kMono,  kNever, kNever, kNever, kNever,kNever, kMono},
+//   arch          split  rdraft pflash offload kvflash  draft  ddtree vwidth dblock fa_win dswa    paged   lora
+    {"qwen35",     true,  true,  true,  false,  true,    kBoth, kBoth, kNever, kMono,  kBoth, kBoth,  kMono,  kBoth},
+    {"qwen35moe",  false, false, false, true,   true,    kMono, kMono, kNever, kNever, kMono, kMono,  kNever, kMono},
+    {"bailingmoe3",false, false, false, false,  false,   kNever,kNever,kNever, kNever, kNever,kNever, kNever, kNever},
+    {"qwen4exp",   false, false, true,  false,  true,    kMono, kNever,kMono,  kNever, kNever,kNever, kNever, kMono},
+    {"laguna",     true,  false, false, true,   true,    kMono, kMono, kMono,  kNever, kNever,kNever, kNever, kNever},
+    {"qwen3",      false, false, true,  false,  false,   kNever,kNever,kNever, kNever, kNever,kNever, kNever, kMono},
+    {"gemma4",     true,  false, false, false,  true,    kMono, kNever,kNever, kNever, kBoth, kNever, kNever, kBoth},
+    {"deepseek4",  true,  false, true,  false,  false,   kMono, kNever,kNever, kNever, kNever,kNever, kMono,  kBoth},
+    {"deepseek41", false, false, true,  false,  false,   kMono, kNever,kNever, kNever, kNever,kNever, kMono,  kMono},
     {"glm5-next",  true,  false, false, false,  false,   kNever, kNever, kNever, kNever, kNever,kNever, kNever},
-    {"inkling2_loop", false, false, true,  false, false, kMono,  kNever, kMono,  kNever, kNever,kNever, kNever},
-    {"inkling2",   false, false, true,  false,  false,   kMono,  kNever, kMono,  kNever, kNever,kNever, kNever},
+    {"inkling2_loop", false, false, true,  false, false, kMono, kNever,kMono,  kNever, kNever,kNever, kNever, kMono},
+    {"inkling2",   false, false, true,  false,  false,   kMono, kNever,kMono,  kNever, kNever,kNever, kNever, kMono},
 };
 
 inline constexpr std::size_t kArchCount =
@@ -126,7 +127,8 @@ constexpr bool row_has_both(const ArchCapabilities & c) {
            c.draft_block_size == FeatureSupport::Both ||
            c.fa_window    == FeatureSupport::Both ||
            c.draft_swa    == FeatureSupport::Both ||
-           c.paged_attn   == FeatureSupport::Both;
+           c.paged_attn   == FeatureSupport::Both ||
+           c.lora         == FeatureSupport::Both;
 }
 
 constexpr bool table_rows_named() {
@@ -278,6 +280,11 @@ inline bool arch_supports_draft_swa(const std::string & arch,
 inline bool arch_supports_paged_attention(const std::string & arch,
                                           bool is_layer_split) {
     return detail::arch_has(arch, &ArchCapabilities::paged_attn, is_layer_split);
+}
+
+inline bool arch_supports_lora(const std::string & arch,
+                               bool is_layer_split) {
+    return detail::arch_has(arch, &ArchCapabilities::lora, is_layer_split);
 }
 
 }  // namespace luce::common

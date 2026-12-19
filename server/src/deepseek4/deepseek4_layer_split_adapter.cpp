@@ -9,6 +9,7 @@
 #include "deepseek4_internal.h"
 #include "deepseek4_snapshot.h"
 #include "common/layer_split_runtime.h"
+#include "common/lora.h"
 #include "common/gguf_inspect.h"
 #include "common/platform_env.h"
 
@@ -188,10 +189,45 @@ int DeepSeek4LayerSplitAdapter::compute_auto_split_layers() const {
     return max_layers;
 }
 
+bool DeepSeek4LayerSplitAdapter::load_shard_loras() {
+    if (cfg_.loras.empty()) return true;
+    if (shards_.empty()) return false;
+    std::vector<LoraShardTarget> lora_shards;
+    lora_shards.reserve(shards_.size());
+    for (size_t i = 0; i < shards_.size(); ++i) {
+        auto & shard = shards_[i];
+        const bool is_last = (i + 1 == shards_.size());
+        lora_shards.push_back(LoraShardTarget{
+            build_deepseek4_lora_target_map(shard.weights, shard.layer_begin,
+                                            shard.layer_end, is_last),
+            shard.backend,
+            &shard.weights.lora,
+        });
+    }
+    const std::string expected_arch =
+        shards_.front().weights.arch.empty() ? "deepseek4" : shards_.front().weights.arch;
+    std::string lora_err;
+    if (!load_lora_adapters_sharded(cfg_.loras, expected_arch, lora_shards,
+                                    lora_digests_, lora_err)) {
+        std::fprintf(stderr, "[deepseek4-split] LoRA load failed: %s\n",
+                     lora_err.c_str());
+        return false;
+    }
+    return true;
+}
+
 bool DeepSeek4LayerSplitAdapter::init() {
     if (cfg_.target_path.empty()) {
         std::fprintf(stderr, "[deepseek4-split] target_path is empty\n");
         return false;
+    }
+    if (!cfg_.loras.empty()) {
+        const char * dense_tp = std::getenv("LUCE_DS4_DENSE_TP_MASK");
+        if (dense_tp && std::atoi(dense_tp) > 0) {
+            std::fprintf(stderr,
+                "[deepseek4-split] --lora is not supported with LUCE_DS4_DENSE_TP_MASK\n");
+            return false;
+        }
     }
 
     // Determine layer split configuration
@@ -244,6 +280,9 @@ bool DeepSeek4LayerSplitAdapter::init() {
             std::fprintf(stderr, "[deepseek4-split] failed to load single shard\n");
             return false;
         }
+        if (!load_shard_loras()) {
+            return false;
+        }
         if (!create_deepseek4_cache(shard.backend, shard.weights, max_ctx, shard.cache)) {
             std::fprintf(stderr, "[deepseek4-split] failed to create cache\n");
             return false;
@@ -264,7 +303,7 @@ bool DeepSeek4LayerSplitAdapter::init() {
         return false;
     }
 
-    // Load weights and create cache for each shard
+    // Load weights for each shard before attaching LoRAs and allocating caches.
     const int max_ctx = device.max_ctx > 0 ? device.max_ctx : 8192;
     for (size_t i = 0; i < shards_.size(); ++i) {
         auto & shard = shards_[i];
@@ -282,6 +321,13 @@ bool DeepSeek4LayerSplitAdapter::init() {
                          i, shard.layer_begin, shard.layer_end);
             return false;
         }
+    }
+    if (!load_shard_loras()) {
+        return false;
+    }
+    for (size_t i = 0; i < shards_.size(); ++i) {
+        auto & shard = shards_[i];
+        const bool is_last = (i == shards_.size() - 1);
 
         if (!create_deepseek4_cache(shard.backend, shard.weights, max_ctx, shard.cache)) {
             std::fprintf(stderr, "[deepseek4-split] failed to create cache for shard %zu\n", i);
@@ -303,6 +349,11 @@ bool DeepSeek4LayerSplitAdapter::init() {
 }
 
 bool DeepSeek4LayerSplitAdapter::init_mixed_target_split_full(const DevicePlacement & device) {
+    if (!cfg_.loras.empty()) {
+        std::fprintf(stderr,
+            "[deepseek4-split] --lora is not supported with remote target shard IPC\n");
+        return false;
+    }
     // Mixed target split: local CUDA shard + remote Halo shard via IPC daemon.
     // Only the first shard runs locally; remaining layers handled by remote daemon.
 
@@ -516,12 +567,14 @@ bool DeepSeek4LayerSplitAdapter::run_forward(
         }
     }
     cur_pos_ = base_pos + n_tokens;
-    last_tok = tokens.back();
-    last_tok_ = last_tok;
-
     if (logits_out && !logits_out->empty()) {
+        const auto best = std::max_element(logits_out->begin(), logits_out->end());
+        last_tok = (int)std::distance(logits_out->begin(), best);
         prefill_last_logits_ = *logits_out;
+    } else {
+        last_tok = tokens.back();
     }
+    last_tok_ = last_tok;
 
     if (timing) {
         const uint64_t total_us = split_elapsed_us(forward_t0, SplitClock::now());
@@ -670,7 +723,11 @@ bool DeepSeek4LayerSplitAdapter::decode_ar(
             int committed_pos,
             int & next_tok,
             std::vector<float> * logits_out) -> bool {
-        return run_forward(tokens, committed_pos, next_tok, logits_out);
+        const int kv_pos = std::max(0, committed_pos - 1);
+        std::vector<float> greedy_logits;
+        std::vector<float> * target_logits =
+            logits_out ? logits_out : (!use_mixed_target_split() ? &greedy_logits : nullptr);
+        return run_forward(tokens, kv_pos, next_tok, target_logits);
     };
 
     return run_layer_split_ar_decode(
@@ -1072,6 +1129,7 @@ void DeepSeek4LayerSplitAdapter::shutdown() {
         }
     }
     shards_.clear();
+    lora_digests_.clear();
 }
 
 }  // namespace luce::common

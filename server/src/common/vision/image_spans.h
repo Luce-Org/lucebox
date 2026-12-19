@@ -44,9 +44,10 @@ inline uint64_t last_image_end_in(ImageSpanView spans, uint64_t begin, uint64_t 
     return last;
 }
 
+// `max_images == 0` disables the per-request image count cap.
 inline bool valid_image_spans(ImageSpanView spans, uint64_t prompt_size,
                               size_t max_images, uint64_t max_block_tokens) {
-    if (spans.size > max_images || (spans.size && !spans.data)) return false;
+    if ((max_images > 0 && spans.size > max_images) || (spans.size && !spans.data)) return false;
     uint64_t previous_end = 0;
     for (size_t i = 0; i < spans.size; ++i) {
         const auto & span = spans.data[i];

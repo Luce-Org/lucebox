@@ -410,7 +410,6 @@ bool Qwen35LayerSplitDFlashTarget::verify_tree(
         return fail_precheck("visibility_size_lt_n_actual_sq");
     }
     if (committed < 0) return fail_precheck("negative_committed");
-    required_tree_slots_ = n_alloc;
 
     // Padded graph reuse is retained only behind the disabled production seam.
     // Padding is embedded as zeros and cannot enter posterior decisions.

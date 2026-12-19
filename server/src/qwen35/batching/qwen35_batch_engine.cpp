@@ -357,8 +357,11 @@ bool Qwen35BatchEngine::release_device_state(std::string & error) {
     }
     dummy_draft_kv_.clear();
     free_slot_feature_mirrors();
+    if (kvflash_ && !kvflash_->detach_tensors()) {
+        error = "qwen35: failed to drain KVFlash K2 GPU workspace before release";
+        return false;
+    }
     offload_.detach_tensors();
-    if (kvflash_) kvflash_->detach_tensors();
     return true;
 }
 
@@ -775,7 +778,8 @@ bool Qwen35BatchEngine::prepare_chain_drafts(
     if (!dflash2_select_chains_batched_device(
             dflash2_selector_cache_, dw, b_.draft_backend_, b_.w_.output,
             draft_real_hidden_scratch_, draft_width,
-            draft_real_roots_scratch_, draft_proposals_scratch_) ||
+            draft_real_roots_scratch_, draft_proposals_scratch_,
+            b_.w_.lora.get()) ||
         draft_proposals_scratch_.size() != draft_lanes_scratch_.size()) {
         reset_lanes();
         return false;
@@ -2420,6 +2424,11 @@ BatchEngine::StepResult Qwen35BatchEngine::step_chain_spec(
         const StepPlan & plan, const std::vector<uint8_t> & selected,
         PreparedChainRound & prepared_round) {
     StepResult result;
+    if (b_.target_parked_) {
+        result.error = "qwen35 target is parked";
+        return result;
+    }
+
     if (kvflash_ && !kvflash_->k2_ws_healthy()) {
         result.state_clean = false;
         result.error = "kvflash K2 workspace poisoned by prior device failure";
@@ -3417,6 +3426,10 @@ BatchEngine::StepResult Qwen35BatchEngine::step(const StepPlan & plan) {
         result.error = error;
         return std::move(result);
     };
+
+    if (b_.target_parked_) {
+        return fail_step("qwen35 target is parked");
+    }
 
     if (kvflash_ && !kvflash_->k2_ws_healthy()) {
         result.state_clean = false;

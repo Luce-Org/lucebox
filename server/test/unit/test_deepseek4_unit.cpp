@@ -3,6 +3,7 @@
 #include "ggml-backend.h"
 #include "../../deps/llama.cpp/ggml/src/ggml-backend-impl.h"
 #include "deepseek4/deepseek4_image_admission.h"
+#include "deepseek4/deepseek4_image_budget.h"
 #include "ggml-cpu.h"
 #include "../../deps/llama.cpp/ggml/src/ggml-cuda/ds4-causal.h"
 #if defined(GGML_USE_HIP)
@@ -3413,6 +3414,32 @@ static void test_image_batch_admission_before_execution(ggml_backend_t backend) 
     }
     TEST_ASSERT(deepseek4_validate_image_batch(weights, cache, nullptr, tokens.data(),
         int(tokens.size()), 0, spans, has_images, error) && has_images);
+    // Configurable and unlimited (0) max_request_images on DeepSeek4Cache.
+    {
+        const size_t many_count = MAX_REQUEST_IMAGES + 2;
+        std::vector<luce::vision::TokenSpan> many_spans;
+        std::vector<int32_t> many_tokens;
+        many_spans.reserve(many_count);
+        for (size_t i = 0; i < many_count; ++i) {
+            const uint64_t b = many_tokens.size();
+            many_spans.push_back({b, b + 1, b + 4, b + 5});
+            many_tokens.insert(many_tokens.end(), {129280, 129281, 129282, 129283, 129284});
+        }
+        const int saved_ctx = cache.max_ctx;
+        const size_t saved_cap = cache.max_request_images;
+        cache.max_ctx = int(many_tokens.size()) + 8;
+        const luce::vision::ImageSpanView many_view{many_spans.data(), many_spans.size()};
+        TEST_ASSERT(!deepseek4_validate_image_batch(weights, cache, nullptr, many_tokens.data(),
+            int(many_tokens.size()), 0, many_view, has_images, error));
+        cache.max_request_images = many_count;
+        TEST_ASSERT(deepseek4_validate_image_batch(weights, cache, nullptr, many_tokens.data(),
+            int(many_tokens.size()), 0, many_view, has_images, error) && has_images);
+        cache.max_request_images = 0;
+        TEST_ASSERT(deepseek4_validate_image_batch(weights, cache, nullptr, many_tokens.data(),
+            int(many_tokens.size()), 0, many_view, has_images, error) && has_images);
+        cache.max_ctx = saved_ctx;
+        cache.max_request_images = saved_cap;
+    }
     cache.prefill_mode = PrefillAttentionMode::Exact;
     TEST_ASSERT(!deepseek4_validate_image_batch(weights, cache, nullptr, tokens.data(),
         int(tokens.size()), 0, spans, has_images, error));
@@ -4436,6 +4463,154 @@ static void test_memory_report_matches_buffers() {
 
 // Paged serving keeps its KV in paged_cache_; with vision, each image slot
 // also owns a single-request staging cache. The report counts all of them.
+static void test_v41_index_selection_store_bounded_to_pass_span() {
+    std::fprintf(stderr, "  test_v41_index_selection_store_bounded_to_pass_span ...");
+
+    DeepSeek4Weights w;
+    w.n_layer = 40;
+    w.n_embd = 5120;
+    w.n_hc = 4;
+    w.head_dim = 512;
+    w.n_swa = 128;
+    w.n_indexer_head_dim = 128;
+    w.n_indexer_top_k = 512;
+    w.candidate_source_layer = 20;
+    w.candidate_topk_blocks = 2048;
+    w.compress_ratios.assign(40, 1);
+    w.compress_ratios[0] = 0;
+    w.compress_ratios[1] = 0;
+    for (int il = 2; il < 20; ++il) w.compress_ratios[(size_t) il] = 2;
+
+    // V4 (no shared top-k selection): store is not allocated.
+    w.shared_index_topk = false;
+    TEST_ASSERT(deepseek4_index_selection_store_columns(w, 204800) == 0);
+    TEST_ASSERT(deepseek4_index_selection_store_bytes(w, 204800) == 0);
+    const uint64_t v4_cache_bytes = deepseek4_estimate_cache_bytes(w, 204800);
+
+    // V4.1 (shared top-k selection): bounded to pass span + SWA tail, floored to
+    // DS4_MAX_LAYER_MAJOR_PREFILL_TOKENS for small contexts.
+    w.shared_index_topk = true;
+    TEST_ASSERT(deepseek4_index_selection_store_columns(w, 4096) == DS4_MAX_LAYER_MAJOR_PREFILL_TOKENS);
+    const int expected_span = DS4_LAYER_MAJOR_PROMPT_SPAN + w.n_swa;
+    TEST_ASSERT(deepseek4_index_selection_store_columns(w, 204800) == expected_span);
+    TEST_ASSERT(deepseek4_index_selection_store_columns(w, 262144) == expected_span);
+
+    const uint64_t expected_store_bytes =
+        (uint64_t)(512 + 2048) * (uint64_t)expected_span * sizeof(int32_t);
+    TEST_ASSERT(deepseek4_index_selection_store_bytes(w, 204800) == expected_store_bytes);
+    TEST_ASSERT(deepseek4_index_selection_store_bytes(w, 262144) == expected_store_bytes);
+    TEST_ASSERT(deepseek4_estimate_cache_bytes(w, 204800) == v4_cache_bytes + expected_store_bytes);
+
+    // Without candidate pre-selection, only top_k rows are reserved.
+    w.candidate_source_layer = -1;
+    TEST_ASSERT(deepseek4_index_selection_store_bytes(w, 204800) ==
+                (uint64_t)512 * (uint64_t)expected_span * sizeof(int32_t));
+
+    std::fprintf(stderr, g_failures ? " done\n" : " ok\n");
+}
+
+static void test_primary_kv_plan_counts_paged_and_staging_caches() {
+    std::fprintf(stderr, "  test_primary_kv_plan_counts_paged_and_staging_caches ...");
+
+    // DeepSeek V4.1 Flash geometry (4 kv sources, 8 index sources, shared top-k).
+    DeepSeek4Weights w;
+    w.n_layer = 40;
+    w.n_embd = 5120;
+    w.n_hc = 4;
+    w.head_dim = 512;
+    w.n_swa = 128;
+    w.n_indexer_head_dim = 128;
+    w.n_indexer_top_k = 512;
+    w.candidate_source_layer = 20;
+    w.candidate_topk_blocks = 2048;
+    w.shared_index_topk = true;
+    w.compress_ratios.assign(40, 1);
+    w.compress_ratios[0] = 0;
+    w.compress_ratios[1] = 0;
+    for (int il = 2; il < 20; ++il) w.compress_ratios[(size_t) il] = 2;
+    w.kv_src.assign(40, -1);
+    w.kv_source_flags.assign(40, 0);
+    for (int il : {2, 8, 14, 20}) w.kv_source_flags[(size_t) il] = 1;
+    for (int il = 2; il < 8; ++il) w.kv_src[(size_t) il] = 2;
+    for (int il = 8; il < 14; ++il) w.kv_src[(size_t) il] = 8;
+    for (int il = 14; il < 20; ++il) w.kv_src[(size_t) il] = 14;
+    for (int il = 20; il < 40; ++il) w.kv_src[(size_t) il] = 20;
+    w.idx_src.assign(40, -1);
+    w.index_source_flags.assign(40, 0);
+    for (int il : {2, 8, 14, 20, 24, 28, 32, 36}) w.index_source_flags[(size_t) il] = 1;
+    for (int il = 2; il < 8; ++il) w.idx_src[(size_t) il] = 2;
+    for (int il = 8; il < 14; ++il) w.idx_src[(size_t) il] = 8;
+    for (int il = 14; il < 20; ++il) w.idx_src[(size_t) il] = 14;
+    for (int il = 20; il < 24; ++il) w.idx_src[(size_t) il] = 20;
+    for (int il = 24; il < 28; ++il) w.idx_src[(size_t) il] = 24;
+    for (int il = 28; il < 32; ++il) w.idx_src[(size_t) il] = 28;
+    for (int il = 32; il < 36; ++il) w.idx_src[(size_t) il] = 32;
+    for (int il = 36; il < 40; ++il) w.idx_src[(size_t) il] = 36;
+
+    const int ctx = 204800;
+    const uint64_t one_cache = deepseek4_estimate_cache_bytes(w, ctx);
+
+    // Non-paged C=1: single cache (including bounded index selection store).
+    DeepSeek4PrimaryKvPlan c1_plan;
+    TEST_ASSERT(deepseek4_plan_primary_kv_bytes(
+        w, ctx, false, 1, 0, false, PrefillAttentionMode::Dense, c1_plan));
+    TEST_ASSERT(c1_plan.required_bytes == one_cache);
+    TEST_ASSERT(c1_plan.optional_staging_bytes == 0);
+
+    // Reference paged pool bytes for 4 slots, 204,800 pool tokens.
+    uint32_t blocks = 0;
+    DeepSeek4PagedCachePlan paged_plan;
+    TEST_ASSERT(plan_deepseek4_paged_pool_blocks((uint32_t)ctx, 4, (uint64_t)ctx, blocks));
+    TEST_ASSERT(plan_deepseek4_paged_cache(
+        (uint32_t)w.head_dim, (uint32_t)w.n_indexer_head_dim, 4, (uint32_t)ctx,
+        blocks, deepseek4_layer_geometries(w), paged_plan));
+
+    // Paged Vision C=4: paged pool + 4 staging caches are mandatory.
+    DeepSeek4PrimaryKvPlan vision_c4;
+    TEST_ASSERT(deepseek4_plan_primary_kv_bytes(
+        w, ctx, true, 4, (uint64_t)ctx, true, PrefillAttentionMode::Sparse, vision_c4));
+    TEST_ASSERT(vision_c4.required_bytes == paged_plan.total_persistent_bytes + 4 * one_cache);
+    TEST_ASSERT(vision_c4.optional_staging_bytes == 0);
+
+    // On a 32 GiB R9700 (31.86 GiB usable), 192 GB Vision C=4 @ 204,800 keeps
+    // the full 12,000 MiB hot-expert cap with 1.50 GiB headroom and 2.00 GiB vision scratch.
+    constexpr uint64_t MiB = 1024ULL * 1024;
+    const uint64_t r9700_budget = luce::vision::remaining_expert_budget(
+        32624ULL * MiB, 9500ULL * MiB, vision_c4.required_bytes,
+        256ULL * MiB, 1536ULL * MiB, 2048ULL * MiB);
+    TEST_ASSERT(r9700_budget >= 12000ULL * MiB);
+    // Larger concurrency must shrink the remaining expert budget proportionally.
+    DeepSeek4PrimaryKvPlan vision_c8;
+    TEST_ASSERT(deepseek4_plan_primary_kv_bytes(
+        w, ctx, true, 8, (uint64_t)ctx, true, PrefillAttentionMode::Sparse, vision_c8));
+    TEST_ASSERT(vision_c8.required_bytes > vision_c4.required_bytes);
+    const uint64_t r9700_budget_c8 = luce::vision::remaining_expert_budget(
+        32624ULL * MiB, 9500ULL * MiB, vision_c8.required_bytes,
+        256ULL * MiB, 1536ULL * MiB, 2048ULL * MiB);
+    TEST_ASSERT(r9700_budget_c8 < r9700_budget);
+
+    // Paged Sparse Text C=4 (no vision): staging caches are optional optimization.
+    DeepSeek4PrimaryKvPlan sparse_c4;
+    TEST_ASSERT(deepseek4_plan_primary_kv_bytes(
+        w, ctx, true, 4, (uint64_t)ctx, false, PrefillAttentionMode::Sparse, sparse_c4));
+    TEST_ASSERT(sparse_c4.required_bytes == paged_plan.total_persistent_bytes);
+    TEST_ASSERT(sparse_c4.optional_staging_bytes == 4 * one_cache);
+
+    // Paged Exact Text C=4 (no vision): no staging caches.
+    DeepSeek4PrimaryKvPlan exact_c4;
+    TEST_ASSERT(deepseek4_plan_primary_kv_bytes(
+        w, ctx, true, 4, (uint64_t)ctx, false, PrefillAttentionMode::Exact, exact_c4));
+    TEST_ASSERT(exact_c4.required_bytes == paged_plan.total_persistent_bytes);
+    TEST_ASSERT(exact_c4.optional_staging_bytes == 0);
+
+    // Invalid inputs fail cleanly.
+    DeepSeek4PrimaryKvPlan bad;
+    TEST_ASSERT(!deepseek4_plan_primary_kv_bytes(w, 0, false, 1, 0, false, PrefillAttentionMode::Dense, bad));
+    TEST_ASSERT(!deepseek4_plan_primary_kv_bytes(w, ctx, true, 0, (uint64_t)ctx, true, PrefillAttentionMode::Sparse, bad));
+
+    std::fprintf(stderr, g_failures ? " done\n" : " ok\n");
+}
+
 static void test_memory_report_counts_paged_and_staging_caches() {
     std::fprintf(stderr, "  test_memory_report_counts_paged_and_staging_caches ...");
 
@@ -9229,6 +9404,8 @@ int main(int argc, char ** argv) {
     test_state_only_snapshot_restores_with_deeper_rows();
     test_monolithic_snapshot_preserves_decode_state();
     test_memory_report_matches_buffers();
+    test_v41_index_selection_store_bounded_to_pass_span();
+    test_primary_kv_plan_counts_paged_and_staging_caches();
     test_memory_report_counts_paged_and_staging_caches();
     test_snapshot_bytes_estimate_matches_saved_snapshot();
     test_monolithic_snapshot_disk_roundtrip();

@@ -8,8 +8,12 @@
 #include <limits>
 #include <optional>
 #include <string>
+#include <vector>
 
 #include "ggml.h"
+
+#include "common/lora_spec.h"
+#include "image_prompt.h"
 
 #include "placement/draft_residency.h"
 #include "placement/placement_config.h"
@@ -58,11 +62,16 @@ struct BackendArgs {
     // Optional: standalone per-layer embedding (engram) table GGUF (qwen4exp only)
     std::optional<std::string> ple_path;
 
+    // Optional: GGUF LoRA adapters (--lora / --lora-scale).
+    std::vector<LoraAdapterSpec> loras;
+
     // Optional: vision projector .gguf (deepseek4 only)
     std::optional<std::string> mmproj_path;
     // Optional: GPU for the vision encoder when it should not share the
     // target's (deepseek4, one-GPU layout only).
     std::optional<DevicePlacement> mmproj_device;
+    // Maximum images accepted in one request (0 = unlimited).
+    size_t max_request_images = MAX_REQUEST_IMAGES;
 
     // Device placement
     DevicePlacement device;

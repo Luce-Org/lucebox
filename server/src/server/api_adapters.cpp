@@ -17,6 +17,7 @@
 #include "api_adapters.h"
 
 #include "prompt_normalize.h"
+#include "tool_parser.h"
 
 #include <string_view>
 #include <unordered_map>
@@ -123,7 +124,7 @@ std::vector<ChatMessage> normalize_chat_messages(
 
     auto append_call = [](ChatMessage & message, std::vector<const json *> & arguments,
                           const json & function, std::string id, const char * argument_key) {
-        message.tool_calls.push_back({std::move(id), function.value("name", ""), {}});
+        message.tool_calls.push_back({std::move(id), tool_json_string(function, "name"), {}});
         const auto supplied = function.find(argument_key);
         arguments.push_back(supplied == function.end() ? nullptr : &*supplied);
     };
@@ -164,8 +165,10 @@ std::vector<ChatMessage> normalize_chat_messages(
                 const std::string item_type = m.value("type", "message");
                 if (item_type == "function_call") {
                     response_turn.role = "assistant";
+                    std::string call_id = tool_json_string(m, "call_id");
+                    if (call_id.empty()) call_id = tool_json_string(m, "id");
                     append_call(response_turn, response_arguments, m,
-                                m.value("call_id", m.value("id", "")), "arguments");
+                                std::move(call_id), "arguments");
                     continue;
                 }
                 if (item_type == "reasoning") {
@@ -206,8 +209,10 @@ std::vector<ChatMessage> normalize_chat_messages(
                     } else if (m.contains("output")) {
                         output = m["output"].dump();
                     }
+                    std::string call_id = tool_json_string(m, "call_id");
+                    if (call_id.empty()) call_id = tool_json_string(m, "id");
                     chat_msgs.push_back({"tool", std::move(output),
-                                         m.value("call_id", m.value("id", ""))});
+                                         std::move(call_id)});
                     continue;
                 }
                 // Other items (reasoning, item references, built-in tool
@@ -273,7 +278,7 @@ std::vector<ChatMessage> normalize_chat_messages(
                     if (!tc.is_object()) continue;
                     const auto function = tc.find("function");
                     if (function == tc.end() || !function->is_object()) continue;
-                    append_call(cm, arguments, *function, tc.value("id", ""), "arguments");
+                    append_call(cm, arguments, *function, tool_json_string(tc, "id"), "arguments");
                 }
             }
             if (anthropic_blocks && cm.role == "assistant") {
@@ -291,7 +296,7 @@ std::vector<ChatMessage> normalize_chat_messages(
                         // Reasoning the client sent but nobody can read: not the remembered one.
                         thinking_sent = true;
                     } else if (ptype == "tool_use") {
-                        append_call(cm, arguments, part, part.value("id", ""), "input");
+                        append_call(cm, arguments, part, tool_json_string(part, "id"), "input");
                     }
                 }
                 if (thinking_sent && !cm.reasoning_sent) {
@@ -328,8 +333,8 @@ std::vector<ChatMessage> normalize_chat_messages(
                 }
             }
             if (cm.role == "tool" || cm.role == "function") {
-                cm.tool_call_id = m.value("tool_call_id", "");
-                cm.tool_name = m.value("name", "");
+                cm.tool_call_id = tool_json_string(m, "tool_call_id");
+                cm.tool_name = tool_json_string(m, "name");
             }
             if (response_assistant) continue;
 

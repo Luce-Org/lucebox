@@ -430,14 +430,6 @@ bool build_laguna_layer_step(
     int kv_start,
     const class KvFlashPager * kvflash = nullptr);
 
-bool compute_laguna_split_argmax(
-    ggml_backend_t backend,
-    const LagunaTargetWeights & w,
-    ggml_tensor * act,
-    int token_offset,
-    int n_tokens,
-    std::vector<int32_t> & out_argmax);
-
 bool compute_laguna_split_projection(
     ggml_backend_t backend,
     const LagunaTargetWeights & w,

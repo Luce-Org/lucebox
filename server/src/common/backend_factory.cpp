@@ -3,6 +3,7 @@
 #include "backend_factory.h"
 #include "backend_plan_internal.h"
 #include "gguf_inspect.h"
+#include "lora.h"
 #include "model_capabilities.h"
 
 #include "qwen35_backend.h"
@@ -57,6 +58,7 @@ LUCE_ARCH_FIELD_TRAIT(has_draft_swa,         draft_swa_window);
 LUCE_ARCH_FIELD_TRAIT(has_ddtree_mode,       ddtree_mode);
 LUCE_ARCH_FIELD_TRAIT(has_max_verify_tokens, max_verify_tokens);
 LUCE_ARCH_FIELD_TRAIT(has_paged_attention,   paged_attention);
+LUCE_ARCH_FIELD_TRAIT(has_loras,             loras);
 
 #undef LUCE_ARCH_FIELD_TRAIT
 
@@ -95,7 +97,8 @@ constexpr bool layer_split_carries(FeatureSupport support) {
     LUCE_CHECK_ARCH_OPTION(arch_name, Mono, Split, has_ddtree,       ddtree);       \
     LUCE_CHECK_ARCH_OPTION(arch_name, Mono, Split, has_verify_width, verify_width); \
     LUCE_CHECK_ARCH_OPTION(arch_name, Mono, Split, has_fa_window,    fa_window);    \
-    LUCE_CHECK_ARCH_OPTION(arch_name, Mono, Split, has_draft_swa,    draft_swa)
+    LUCE_CHECK_ARCH_OPTION(arch_name, Mono, Split, has_draft_swa,    draft_swa);    \
+    LUCE_CHECK_ARCH_OPTION(arch_name, Mono, Split, has_loras,        lora)
 
 LUCE_CHECK_ARCH("qwen35",    Qwen35Config,          Qwen35LayerSplitAdapterConfig);
 LUCE_CHECK_ARCH("qwen35moe", Qwen35Config,          NoLayerSplitConfig);
@@ -105,8 +108,8 @@ LUCE_CHECK_ARCH("laguna",    LagunaBackendArgs,     LagunaLayerSplitAdapterConfi
 LUCE_CHECK_ARCH("qwen3",     Qwen3BackendConfig,    NoLayerSplitConfig);
 LUCE_CHECK_ARCH("gemma4",    Gemma4BackendConfig,   Gemma4LayerSplitAdapterConfig);
 LUCE_CHECK_ARCH("deepseek4", DeepSeek4BackendConfig, DeepSeek4LayerSplitAdapterConfig);
-LUCE_CHECK_ARCH("deepseek41", DeepSeek4BackendConfig, DeepSeek4LayerSplitAdapterConfig);
 LUCE_CHECK_ARCH("glm5-next", Glm5BackendConfig,     NoLayerSplitConfig);
+LUCE_CHECK_ARCH("deepseek41", DeepSeek4BackendConfig, NoLayerSplitConfig);
 LUCE_CHECK_ARCH("inkling2_loop", Inkling2BackendConfig, NoLayerSplitConfig);
 LUCE_CHECK_ARCH("inkling2",      Inkling2BackendConfig, NoLayerSplitConfig);
 
@@ -120,7 +123,7 @@ LUCE_CHECK_ARCH_OPTION("deepseek4", DeepSeek4BackendConfig,
                          DeepSeek4LayerSplitAdapterConfig,
                          has_paged_attention, paged_attn);
 LUCE_CHECK_ARCH_OPTION("deepseek41", DeepSeek4BackendConfig,
-                         DeepSeek4LayerSplitAdapterConfig,
+                         NoLayerSplitConfig,
                          has_paged_attention, paged_attn);
 LUCE_CHECK_ARCH_OPTION("qwen35", Qwen35Config, Qwen35LayerSplitAdapterConfig,
                          has_draft_block_size, draft_block_size);
@@ -180,6 +183,7 @@ std::unique_ptr<ModelBackend> construct_backend(
             Qwen35LayerSplitAdapterConfig cfg;
             cfg.target_path        = model.path;
             cfg.draft_path         = speculation.draft_path;
+            cfg.loras              = model.loras;
             cfg.device             = placement.target;
             cfg.draft_gpu          = placement.draft.gpu;
             cfg.remote_draft       = placement.remote_draft;
@@ -208,6 +212,8 @@ std::unique_ptr<ModelBackend> construct_backend(
         cfg.target_path        = model.path;
         cfg.draft_path         = speculation.draft_path;
         cfg.mmproj_path        = model.mmproj_path.value_or("");
+        cfg.max_request_images = model.max_request_images;
+        cfg.loras              = model.loras;
         cfg.device             = placement.target;
         cfg.draft_gpu          = placement.draft.gpu;
         cfg.remote_draft       = placement.remote_draft;
@@ -246,6 +252,7 @@ std::unique_ptr<ModelBackend> construct_backend(
         Qwen35Config cfg;
         cfg.target_path        = model.path;
         cfg.draft_path         = speculation.draft_path;
+        cfg.loras              = model.loras;
         cfg.device             = placement.target;
         cfg.draft_gpu          = placement.draft.gpu;
         cfg.stream_fd          = execution.stream_fd;
@@ -289,7 +296,10 @@ std::unique_ptr<ModelBackend> construct_backend(
         Qwen4ExpBackendConfig cfg;
         cfg.model_path = model.path;
         cfg.draft_path = speculation.draft_path;
+        cfg.loras      = model.loras;
         cfg.ple_path = model.ple_path;
+        cfg.mmproj_path = model.mmproj_path.value_or("");
+        cfg.max_request_images = model.max_request_images;
         cfg.verify_width = speculation.verify_width;
         cfg.device = placement.target;
         cfg.expert_device = placement.expert;
@@ -313,6 +323,7 @@ std::unique_ptr<ModelBackend> construct_backend(
         Inkling2BackendConfig cfg;
         cfg.model_path    = model.path;
         cfg.draft_path    = speculation.draft_path;
+        cfg.loras         = model.loras;
         cfg.verify_width  = speculation.verify_width;
         cfg.device        = placement.target;
         cfg.expert_device = placement.expert;
@@ -373,6 +384,7 @@ std::unique_ptr<ModelBackend> construct_backend(
     } else if (arch == "qwen3") {
         Qwen3BackendConfig qcfg;
         qcfg.model_path = model.path;
+        qcfg.loras      = model.loras;
         qcfg.device     = placement.target;
         qcfg.stream_fd  = execution.stream_fd;
         qcfg.chunk      = execution.chunk;
@@ -388,6 +400,7 @@ std::unique_ptr<ModelBackend> construct_backend(
         if (placement.target.is_layer_split()) {
             Gemma4LayerSplitAdapterConfig cfg;
             cfg.target_path = model.path;
+            cfg.loras       = model.loras;
             cfg.device      = placement.target;
             cfg.remote_target_shard = placement.remote_target_shard;
             cfg.chunk       = execution.chunk;
@@ -406,6 +419,7 @@ std::unique_ptr<ModelBackend> construct_backend(
         Gemma4BackendConfig gcfg;
         gcfg.model_path    = model.path;
         gcfg.draft_path    = speculation.draft_path;
+        gcfg.loras         = model.loras;
         gcfg.draft_gpu     = placement.draft.gpu;
         gcfg.draft_ctx_max = cache.draft_ctx_max;
         gcfg.device        = placement.target;
@@ -434,8 +448,10 @@ std::unique_ptr<ModelBackend> construct_backend(
             !placement.remote_target_shard.enabled()) {
             DeepSeek4BackendConfig cfg;
             cfg.model_path = model.path;
+            cfg.loras      = model.loras;
             cfg.mmproj_path = model.mmproj_path.value_or("");
             cfg.mmproj_gpu  = model.mmproj_device ? model.mmproj_device->gpu : -1;
+            cfg.max_request_images = model.max_request_images;
             cfg.draft_path = speculation.draft_path.value_or("");
             cfg.device     = placement.target;
             cfg.draft_device = placement.draft;
@@ -463,9 +479,15 @@ std::unique_ptr<ModelBackend> construct_backend(
             return backend;
         }
 
+        if (arch == "deepseek41") {
+            std::fprintf(stderr, "[backend_factory] deepseek41 does not support layer split\n");
+            return nullptr;
+        }
+
         // Explicit local splits and CUDA/HIP remote splits use the adapter.
         DeepSeek4LayerSplitAdapterConfig cfg;
         cfg.target_path        = model.path;
+        cfg.loras              = model.loras;
         cfg.device             = placement.target;
         cfg.remote_target_shard = placement.remote_target_shard;
         cfg.chunk              = execution.chunk;
@@ -514,11 +536,23 @@ BackendPreparation prepare_backend(
     }
 
     GgufModelInfo model = inspect_gguf_model_info(args.model_path.c_str());
-    return detail::BackendPlanBuilder::resolve(
+    BackendPreparation prep = detail::BackendPlanBuilder::resolve(
         std::move(args),
         std::move(admission),
         std::move(model),
         compiled_placement_backend());
+    if (auto * plan = std::get_if<BackendPlan>(&prep)) {
+        for (const LoraAdapterSpec & spec : plan->model().loras) {
+            std::string lora_err;
+            if (!validate_lora_adapter_for_arch(spec, plan->arch(), lora_err)) {
+                return BackendPreparationFailure{
+                    BackendPreparationError::FeatureCompatibility,
+                    std::move(lora_err),
+                    plan->warnings()};
+            }
+        }
+    }
+    return prep;
 }
 
 std::unique_ptr<ModelBackend> create_backend(const BackendPlan & plan) {

@@ -70,14 +70,6 @@ struct KvFlashFusedGeom {
     int impl = 0;   // 0 auto (int8 WMMA on gfx12, dp4a elsewhere), 1 dp4a, 2 WMMA (fails off gfx12)
 };
 
-// Where the K of each chunk lives: layer l's q8_0 tensor [D, tokens, HK] in device memory, rows of 34-byte blocks.
-// src[c] >= 0: block src[c] of the pool tensors; src[c] < 0: chunk (-1 - src[c]) of the device copy.
-struct KvFlashFusedK {
-    std::vector<const uint8_t *> pool, copy;   // per layer, device pointers (copy may be empty when no chunk uses it)
-    size_t pool_nb2 = 0, copy_nb2 = 0;         // bytes between kv heads
-    std::vector<int> src;                      // [C]
-};
-
 struct KvFlashFusedTiming {
     double up_ms = 0, kernel_ms = 0, reduce_ms = 0, down_ms = 0;
     size_t partial_bytes = 0;   // peak device bytes of the partials tile
@@ -97,11 +89,6 @@ bool kvflash_fused_ws_try_drain(KvFlashFusedWs *);
 // There an allocation larger than the memory is not refused: the driver takes host pages until the kernel's OOM killer
 // runs. Always false on HIP, where an oversized hipMalloc fails cleanly.
 bool kvflash_fused_device_shares_host_memory();
-
-// q8 (host): [nq][L*Hq][D] int8 and qd: [nq][L*Hq][D/32] float scales. Outputs (host) [nq][C] each.
-bool kvflash_fused_run(KvFlashFusedWs * ws, const KvFlashFusedGeom & g, const KvFlashFusedK & k, const int8_t * q8, const float * qd,
-                       size_t max_partial_bytes, float * out_mean, float * out_top, float * out_max, KvFlashFusedTiming * tm,
-                       std::string * err);
 
 // ---- Upgrade A1: Paged Resident Q8_0 + Device 2-Bit K2 Archive ----
 
@@ -157,37 +144,5 @@ bool kvflash_fused_run_paged(
     const int8_t * q8, const float * qd, const float * qsum,
     size_t max_partial_bytes, float * out_mean, float * out_top, float * out_max,
     KvFlashFusedTiming * tm, std::string * err);
-
-// ---- Coalesced GPU Gather/Scatter + Double-Buffered Pinned DMA ----
-
-struct KvFlashPlaneDesc {
-    uint8_t * base = nullptr;   // device pointer (tensor->data + plane.offset)
-    size_t block_bytes = 0;     // bytes per physical block in this plane
-    size_t chunk_offset = 0;    // byte offset of this plane inside a flat host chunk
-};
-
-// Coalesced GPU gather (D2H) or scatter (H2D) for `n_chunks` paged KV chunks.
-// Packs/unpacks all planes and scattered physical blocks on GPU into/from a
-// contiguous device staging buffer and streams batches through double-buffered
-// pinned host RAM (up to 2 x ~16 MiB), turning 10,000s of small strided copies
-// into a handful of large contiguous PCIe DMAs.
-// `phys_blocks` has `n_chunks * blocks_per_chunk` entries; entries equal to
-// UINT32_MAX (partial tail chunk) zero the destination on D2H and are skipped
-// on H2D.
-// If `out_unsupported` is set to true on a false return, the caller may safely
-// fall back to PinnedTransfer (e.g. host/CPU tensors, multi-device planes, or
-// transient staging memory exhaustion prior to launching GPU work).
-bool kvflash_paged_transfer_gpu(
-    KvFlashFusedWs * ws,
-    const std::vector<KvFlashPlaneDesc> & planes,
-    int blocks_per_chunk,
-    size_t chunk_bytes,
-    const uint32_t * phys_blocks,
-    uint8_t * const * host_chunks,
-    int n_chunks,
-    bool is_d2h,
-    bool * out_unsupported = nullptr,
-    std::string * err = nullptr,
-    bool * out_synced = nullptr);
 
 }  // namespace luce::common

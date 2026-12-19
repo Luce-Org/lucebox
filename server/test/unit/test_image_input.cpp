@@ -93,6 +93,41 @@ int main() {
         limits.request_bytes = 11;
         check(extract_chat_images(messages, IMAGE_PLACEHOLDER, normalized, images, error, limits), "exact aggregate cap rejected");
 
+        // Configurable and unlimited (0) per-request image counts; byte caps stay enforced.
+        const size_t many_count = MAX_REQUEST_IMAGES + 4;
+        json many_content = json::array();
+        for (size_t i = 0; i < many_count; ++i) many_content.push_back(image_part(png));
+        const json many_messages = json::array({{{"role", "user"}, {"content", many_content}}});
+        check(!extract_chat_images(many_messages, IMAGE_PLACEHOLDER, normalized, images, error), "default image cap ignored");
+        check(error == "too many images in request", "unexpected default image cap error");
+        ImageInputLimits raised_limits;
+        raised_limits.image_count = many_count - 1;
+        check(!extract_chat_images(many_messages, IMAGE_PLACEHOLDER, normalized, images, error, raised_limits), "raised cap boundary ignored");
+        raised_limits.image_count = many_count;
+        check(extract_chat_images(many_messages, IMAGE_PLACEHOLDER, normalized, images, error, raised_limits) &&
+              images.size() == many_count, "raised image count cap rejected valid request");
+        ImageInputLimits unlimited_limits;
+        unlimited_limits.image_count = 0;
+        check(extract_chat_images(many_messages, IMAGE_PLACEHOLDER, normalized, images, error, unlimited_limits) &&
+              images.size() == many_count, "unlimited image count rejected valid request");
+        unlimited_limits.request_bytes = many_count * 8 - 1;
+        check(!extract_chat_images(many_messages, IMAGE_PLACEHOLDER, normalized, images, error, unlimited_limits),
+              "request byte cap ignored when image count is unlimited");
+        unlimited_limits.request_bytes = many_count * 8;
+        check(extract_chat_images(many_messages, IMAGE_PLACEHOLDER, normalized, images, error, unlimited_limits) &&
+              images.size() == many_count, "exact byte cap rejected when image count is unlimited");
+
+        // CLI parser helper for --max-request-images.
+        size_t parsed_limit = 99;
+        check(parse_max_request_images("0", parsed_limit) && parsed_limit == 0, "failed to parse 0");
+        check(parse_max_request_images("1", parsed_limit) && parsed_limit == 1, "failed to parse 1");
+        check(parse_max_request_images("64", parsed_limit) && parsed_limit == 64, "failed to parse 64");
+        for (const char * bad_limit : {"", "-1", "+1", "16x", "abc", " 16", "16 ", "99999999999999999999999999999"}) {
+            parsed_limit = 77;
+            check(!parse_max_request_images(bad_limit, parsed_limit) && parsed_limit == 77,
+                  "invalid --max-request-images value accepted or mutated output");
+        }
+
         json deep = plain;
         json * nested = &deep[0]["metadata"];
         for (int i = 0; i < 72; ++i) {

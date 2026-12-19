@@ -107,6 +107,7 @@ switches are documented in [PFlash configuration](PFLASH_CONFIGURATION.md).
 | `LUCE_MOE_TP_*` / `LUCE_MOE_HYBRID_PREFILL_EAGER` | unset | BURN-IN: model-neutral names for common heterogeneous-MoE scheduling and kernel policy. Existing `LUCE_DS4_*` names remain compatibility aliases. |
 | `LUCE_MMID_TELEMETRY` | unset | DEBUG: report MUL_MAT_ID dispatch, MMVQ variant, and per-node graph compatibility. |
 | `LUCE_KVFLASH` | unset | Prefer the CLI: `--kvflash` (token count or `auto`). |
+| `LUCE_KVFLASH_MAX_POOL` | `16384` | Overrides the `--kvflash auto` speed cap in tokens (floored at `256`, still bounded by VRAM budget and `max_ctx`). Raise it when `--kvflash auto` caps long-context prefix reuse too low on high-VRAM GPUs. |
 | `LUCE_KVFLASH_SESSION` | on (unset or any value but `0`) | The one switch for KVFlash session restore on the Qwen3.5 backend: the DeltaNet state ladder, live restore from the running session and the turn checkpoints (at generation end and after the last assistant header). Set `0` to turn all of them off, so every request re-prefills from the last server snapshot (this is the cold arm of the Gate A test). Only has an effect when `--kvflash` is active. It does not gate the 512-token prefill grid or the turn cuts (batch boundaries after each assistant header), which always apply to pooled prefill so that both arms run the same batches. See [PREFIX_CACHE.md](PREFIX_CACHE.md#kvflash-session-restore). |
 | `LUCE_KVFLASH_STATE_LADDER_MIB` | 3072 | Memory budget in MiB for the DeltaNet state ladder (the state-only checkpoints that make live restore possible); the least recently used checkpoints are evicted past it. Read once at first use. Lower it on small GPUs or when other buffers need the space; raise it for very long sessions that need more rungs. |
 | `LUCE_KVFLASH_RESTORE_CONSUME` | unset (off) | OPT-IN: `1` saves pooled KVFlash snapshots in the prefix cache and restores them, so a repeat request prefills only the suffix after the cached prefix. Unset or `0` keeps the old behavior: pooled snapshots are refused and the request re-prefills. Pooled snapshots are never written to the disk cache. |
@@ -138,7 +139,7 @@ switches are documented in [PFlash configuration](PFLASH_CONFIGURATION.md).
 | `LUCE_KVFLASH_RECALL_BLOCKS` | 6 with `--kvflash` on qwen35, else 0 | Recall budget in 10-chunk blocks (10 x N chunks) kept beside the newest chunks; `LUCE_KVFLASH_SELECT_UNIT` sets the size of each picked unit (default unit 2). A pool too small for the preamble pins, recall, and turn runs as a recency pool (logged). |
 | `LUCE_KVFLASH_SELECT_UNIT` | 2 with `--kvflash` on qwen35, else 10 | Chunks per recall unit; total recall budget stays 10 x `LUCE_KVFLASH_RECALL_BLOCKS` chunks. |
 | `LUCE_KVFLASH_PREAMBLE_ROWS` | 2048 with `--kvflash` on qwen35, else 0 | Pool rows (rounded up to a chunk) reserved inside `--kvflash N` for the pinned system+user[0] preamble, bounded dynamically to the actual preamble size. `0` turns the pin off. |
-| `LUCE_KVFLASH_THINK_REWIND` | 0 | Mode 5 Think-then-Rewind-to-R: number of buffered `<think>` queries captured before verifying residency with fused paged GPU exact attention mass over `prompt_tail + <think>` queries (e.g. `64`; `0` off). On trigger, restores the bit-exact snapshot at `R`, applies the Mode 5 union exact-mass plan, and re-prefills `[R..prompt_end)`. Requires `LUCE_KVFLASH_PREFILL_RESELECT=5`. |
+| `LUCE_KVFLASH_THINK_REWIND` | 64 under the qwen35 recall profile (0 otherwise; applies only with >1 slot) | Mode 5 Think-then-Rewind-to-R: number of buffered `<think>` queries captured before verifying residency with fused paged GPU exact attention mass over `prompt_tail + <think>` queries (e.g. `64`; `0` off). On trigger, restores the bit-exact snapshot at `R`, applies the Mode 5 union exact-mass plan, and re-prefills `[R..prompt_end)`. Requires `LUCE_KVFLASH_PREFILL_RESELECT=5`. |
 | `LUCE_KVFLASH_MAX_HOST_MB` | `min(avail*3/4, 64 GiB)` | Hard cap (MiB) on the concurrent KVFlash host-RAM archive and CoW prefix snapshots (`KvSlotResidency::Config::max_host_bytes`). |
 
 ## Full inventory (generated)
@@ -154,7 +155,6 @@ switches are documented in [PFlash configuration](PFLASH_CONFIGURATION.md).
 - `LUCE_KVFLASH_RECALL_BLOCKS` - qwen35_backend.cpp
 - `LUCE_KVFLASH_SELECT_UNIT` - qwen35_backend.cpp
 - `LUCE_KVFLASH_THINK_REWIND` - qwen35_backend.cpp, qwen35/batching/qwen35_batch_engine.cpp
-- `LUCE_KVFLASH_UQ_QUERIES` - kvflash_query_capture.h
 - `LUCE_KV_F16` - kv_quant.cpp
 - `LUCE_KV_K` - kv_quant.cpp, laguna_backend.cpp
 - `LUCE_KV_Q4` - kv_quant.cpp
@@ -305,11 +305,6 @@ switches are documented in [PFlash configuration](PFLASH_CONFIGURATION.md).
 - `LUCE_FEAT_RING_CAP` - dflash_feature_ring.h
 - `LUCE_FEATURE_DTYPE` - dflash_feature_ring.cpp
 - `LUCE_KV_ROTATE` - qwen35_target_graph.cpp (set to 1 to force FWHT K rotation on; off by default for f16/q8_0 caches, on for narrower types)
-- `LUCE_FP_DUMP_COUNTS` - flashprefill.cpp
-- `LUCE_FP_HIP_ROW` - flashprefill_kernels.cu
-- `LUCE_FP_PROFILE` - flashprefill.cpp
-- `LUCE_FP_USE_BSA` - flashprefill.cpp, server_main.cpp (Gemma 4 sliding-window prefill; the PFlash scorer does not read it)
-- `LUCE_G4_BSA_CHUNK` - gemma4_graph.cpp
 - `LUCE_GEMMA4_LAYER_SPLIT_UBATCH` - gemma4_layer_split_adapter.cpp
 - `LUCE_GEMMA4_NO_KVPAD` - gemma4_graph.cpp
 - `LUCE_GPU_ARGMAX` - sampler.cpp (gpu_argmax_enabled)

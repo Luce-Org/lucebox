@@ -6,6 +6,7 @@
 #include "../common/moe_hybrid_types_impl.h"
 #include "../common/dflash/dflash_capture.h"
 #include "../common/moe_hybrid_routing_stats.h"
+#include "common/lora.h"
 
 #include "ggml-alloc.h"
 #include "ggml-backend.h"
@@ -41,6 +42,24 @@ void CachedPrefnGraph::free() {
 }
 
 
+// Count extra graph nodes/metadata needed for LoRA pairs on this layer's
+// pre-FFN projections (DeltaNet or full attention plus router).
+static size_t prefn_layer_lora_pairs(const TargetWeights & w, int layer_idx, bool is_attn) {
+    if (!w.lora || layer_idx < 0 || layer_idx >= (int)w.layers.size()) return 0;
+    const TargetLayer & L = w.layers[(size_t)layer_idx];
+    const LoraWeights * lora = w.lora.get();
+    size_t n = lora->count_for(L.ffn_gate_inp);
+    if (is_attn) {
+        n += lora->count_for(L.wq) + lora->count_for(L.wk) +
+             lora->count_for(L.wv) + lora->count_for(L.wo);
+    } else {
+        n += lora->count_for(L.wqkv) + lora->count_for(L.wqkv_gate) +
+             lora->count_for(L.ssm_beta) + lora->count_for(L.ssm_alpha) +
+             lora->count_for(L.ssm_out);
+    }
+    return n;
+}
+
 // Build a cached pre-FFN graph for a DeltaNet layer.
 // DeltaNet layers have no kv_start-dependent views — the graph structure is
 // identical across tokens. We build once and reuse by updating inp_embed data.
@@ -55,8 +74,11 @@ static bool build_cached_deltanet_prefn(
 
     out.free();
 
+    const size_t lora_nodes = prefn_layer_lora_pairs(w, layer_idx, /*is_attn=*/false) * 5;
+    const size_t graph_cap = 16384 + lora_nodes;
     ggml_init_params ip{};
-    ip.mem_size   = 512 * 1024 * 1024;
+    ip.mem_size   = 512 * 1024 * 1024 + lora_nodes * ggml_tensor_overhead() +
+                    ggml_graph_overhead_custom(graph_cap, false);
     ip.mem_buffer = nullptr;
     ip.no_alloc   = true;
     out.ctx = ggml_init(ip);
@@ -68,7 +90,7 @@ static bool build_cached_deltanet_prefn(
     ggml_set_input(out.inp_embed);
 
     // DeltaNet layers don't use positions/mask (recurrent, not attention-based)
-    out.gf = ggml_new_graph_custom(out.ctx, 16384, false);
+    out.gf = ggml_new_graph_custom(out.ctx, graph_cap, false);
     QwenLayerPrefnOutputs go = build_qwen35_layer_prefn(
         out.ctx, out.gf, w, cache, layer_idx,
         out.inp_embed, /*positions=*/nullptr, /*attn_mask=*/nullptr,
@@ -123,8 +145,11 @@ static bool build_cached_attn_prefn(
     out.free();
     out.alloc = keep_alloc;
 
+    const size_t lora_nodes = prefn_layer_lora_pairs(w, layer_idx, /*is_attn=*/true) * 5;
+    const size_t graph_cap = 16384 + lora_nodes;
     ggml_init_params ip{};
-    ip.mem_size   = 512 * 1024 * 1024;
+    ip.mem_size   = 512 * 1024 * 1024 + lora_nodes * ggml_tensor_overhead() +
+                    ggml_graph_overhead_custom(graph_cap, false);
     ip.mem_buffer = nullptr;
     ip.no_alloc   = true;
     out.ctx = ggml_init(ip);
@@ -145,7 +170,7 @@ static bool build_cached_attn_prefn(
 
     // Bake the FA span: build with kv_start = kv_win-1 so win_len_padded == kv_win.
     // The actual write/read positions come from kv_write_rows + positions DATA.
-    out.gf = ggml_new_graph_custom(out.ctx, 16384, false);
+    out.gf = ggml_new_graph_custom(out.ctx, graph_cap, false);
     QwenLayerPrefnOutputs go = build_qwen35_layer_prefn(
         out.ctx, out.gf, w, cache, layer_idx,
         out.inp_embed, out.positions, /*attn_mask=*/nullptr,

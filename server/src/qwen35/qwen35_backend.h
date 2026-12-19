@@ -12,6 +12,7 @@
 #pragma once
 
 #include "common/model_backend.h"
+#include "common/lora_spec.h"
 #include "common/dflash/dflash_target.h"
 #include "common/dflash/dflash_draft_ipc.h"
 #include "common/specla_mode.h"
@@ -57,6 +58,8 @@ struct Qwen35Config {
     std::string target_path;
     std::optional<std::string> draft_path;
     std::string  mmproj_path;              // vision projector; empty = text only
+    size_t       max_request_images = MAX_REQUEST_IMAGES;  // 0 = unlimited
+    std::vector<LoraAdapterSpec> loras;    // optional GGUF LoRA adapters (--lora)
     DevicePlacement device;                // target GPU placement
     int          draft_gpu   = 0;
     RemoteDraftConfig remote_draft;
@@ -139,6 +142,9 @@ public:
     bool reinstate(std::string & error) override;
     bool unpark(ParkTarget target) override;
     bool is_target_parked() const override { return target_parked_; }
+    std::vector<std::array<uint8_t, 20>> lora_content_digests() const override {
+        return lora_digests_;
+    }
 
     GenerateResult generate_impl(const GenerateRequest & req,
                                  const DaemonIO & io) override;
@@ -222,12 +228,13 @@ public:
 
     void shutdown() override;
 
-    // Release oversized scratch buffers (gallocr, BSA cache) between requests
+    // Release oversized scratch buffers (gallocr) between requests
     // to prevent VRAM growth over time.
     void release_scratch() override;
 
 protected:
     virtual bool load_target_model(ggml_backend_t backend, TargetWeights & out);
+    bool load_target_loras(ggml_backend_t backend, TargetWeights & out);
     virtual bool run_ar_decode_path(int committed, ThinkingBudget & budget,
                                     std::vector<int32_t> & out_tokens,
                                     const DaemonIO & io,
@@ -542,6 +549,8 @@ private:
 
     bool sync_remote_draft_features(int start_pos, int n_tokens);
     bool sync_local_draft_features(int start_pos, int n_tokens);
+
+    std::vector<std::array<uint8_t, 20>> lora_digests_;
 };
 
 }  // namespace luce::common

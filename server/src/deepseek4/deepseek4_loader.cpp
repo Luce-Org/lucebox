@@ -72,13 +72,6 @@ struct DS4Mmap {
     int     fd   = -1;
 #endif
 
-    bool is_fd_open() const {
-#if defined(_WIN32)
-        return hFile != INVALID_HANDLE_VALUE;
-#else
-        return fd >= 0;
-#endif
-    }
     void close_fd() {
 #if defined(_WIN32)
         if (hFile != INVALID_HANDLE_VALUE) { CloseHandle(hFile); hFile = INVALID_HANDLE_VALUE; }
@@ -2922,6 +2915,7 @@ bool rematerialize_deepseek4_moe_hybrid_hot_experts(
 
 void free_deepseek4_weights(DeepSeek4Weights & w) {
     deepseek4_release_runtime_graphs(w);
+    w.lora.reset();
     // Drop expert registry entries before their GPU buffers. Otherwise reloads can
     // resolve a reused device address to stale decode tables.
     for (auto & L : w.layers) {
@@ -2971,6 +2965,67 @@ void free_deepseek4_weights(DeepSeek4Weights & w) {
     w.embedder.tok_embd_owned.clear();
     w.embedder.tok_embd_bytes = nullptr;
     w.moe_hybrid = false;
+}
+
+std::unordered_map<std::string, const ggml_tensor *> build_deepseek4_lora_target_map(
+        const DeepSeek4Weights & w,
+        int layer_begin,
+        int layer_end,
+        bool include_output) {
+    std::unordered_map<std::string, const ggml_tensor *> map;
+    auto reg = [&](const std::string & name, const ggml_tensor * t) {
+        if (t) map.emplace(name, t);
+    };
+
+    if (include_output) {
+        reg("output.weight", w.output);
+    }
+
+    const int n_layers = (int)w.layers.size();
+    const int lo = std::max(0, layer_begin);
+    const int hi = (layer_end < 0) ? n_layers : std::min(layer_end, n_layers);
+    for (int i = lo; i < hi; ++i) {
+        const DeepSeek4Layer & L = w.layers[(size_t)i];
+        const std::string p = "blk." + std::to_string(i) + ".";
+
+        // MLA attention projections
+        reg(p + "attn_q_a.weight", L.attn_q_a);
+        reg(p + "attn_q_b.weight", L.attn_q_b);
+        reg(p + "attn_kv.weight", L.attn_kv);
+        reg(p + "attn_output_a.weight", L.attn_output_a);
+        reg(p + "attn_output_b.weight", L.attn_output_b);
+
+        // Learned KV compressor projections
+        reg(p + "attn_compressor_kv.weight", L.attn_compressor_kv);
+        reg(p + "attn_compressor_gate.weight", L.attn_compressor_gate);
+
+        // Indexer projections (V4 + V4.1)
+        reg(p + "indexer.attn_q_b.weight", L.indexer_attn_q_b);
+        reg(p + "indexer.proj.weight", L.indexer_proj);
+        reg(p + "indexer_compressor_kv.weight", L.indexer_compressor_kv);
+        reg(p + "indexer_compressor_gate.weight", L.indexer_compressor_gate);
+        reg(p + "indexer.attn_k.weight", L.indexer_k);
+
+        // Engram (V4.1): accept both llama.cpp and DwarfStar naming conventions;
+        // load_lora_adapters deduplicates by base tensor pointer.
+        reg(p + "engram_wkv.weight", L.engram_wkv);
+        reg(p + "engram_kv.weight", L.engram_wkv);
+
+        // MoE router runs on backend_ in both monolithic and hybrid paths.
+        reg(p + "ffn_gate_inp.weight", L.ffn_gate_inp);
+
+        // Routed 3D experts and shared experts only run through the backend_
+        // graphs when the model is monolithic (not MoE-hybrid).
+        if (!w.moe_hybrid) {
+            reg(p + "ffn_gate_shexp.weight", L.ffn_gate_shexp);
+            reg(p + "ffn_up_shexp.weight", L.ffn_up_shexp);
+            reg(p + "ffn_down_shexp.weight", L.ffn_down_shexp);
+            reg(p + "ffn_gate_exps.weight", L.ffn_gate_exps);
+            reg(p + "ffn_up_exps.weight", L.ffn_up_exps);
+            reg(p + "ffn_down_exps.weight", L.ffn_down_exps);
+        }
+    }
+    return map;
 }
 
 }  // namespace luce::common

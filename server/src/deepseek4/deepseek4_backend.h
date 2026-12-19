@@ -83,6 +83,13 @@ inline int deepseek4_max_paged_sequences(bool streamed_experts) {
         : DEEPSEEK4_MAX_PAGED_SEQUENCES;
 }
 
+static_assert(
+    DEEPSEEK4_MAX_STREAMED_PAGED_SEQUENCES ==
+    (DEEPSEEK4_MAX_PAGED_SEQUENCES < MoeStreamedMailbox::kMaxTokens
+         ? DEEPSEEK4_MAX_PAGED_SEQUENCES
+         : MoeStreamedMailbox::kMaxTokens),
+    "DEEPSEEK4_MAX_STREAMED_PAGED_SEQUENCES must match MoeStreamedMailbox::kMaxTokens");
+
 class DeepSeek4Backend : public ModelBackend, public IClusterParticipant {
 public:
     explicit DeepSeek4Backend(DeepSeek4BackendConfig cfg);
@@ -111,6 +118,9 @@ public:
     bool park(ParkTarget target) override;
     bool unpark(ParkTarget target) override;
     bool is_target_parked() const override { return parked_; }
+    std::vector<std::array<uint8_t, 20>> lora_content_digests() const override {
+        return lora_digests_;
+    }
     Residency residency() const override;
     bool release_gpus(const std::vector<int> & gpus, std::string & error) override;
     bool reinstate(std::string & error) override;
@@ -189,6 +199,7 @@ private:
     ggml_backend_t         snap_backend_ = nullptr;
     ggml_backend_t         expert_backend_ = nullptr;
     DeepSeek4Weights       w_;
+    std::vector<std::array<uint8_t, 20>> lora_digests_;
     DeepSeek4Cache         cache_;
     DeepSeek4PagedCache    paged_cache_;
     std::unique_ptr<DeepSeek4BatchEngine> batch_engine_;

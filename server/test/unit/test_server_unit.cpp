@@ -13,6 +13,7 @@
 #include "server/admit_timing.h"
 #include "server/sse_emitter.h"
 #include "server/tool_parser.h"
+#include "server/tool_hint.h"
 #include "server/tool_checks.h"
 #include "server/model_card.h"
 #include "server/response_error.h"
@@ -556,11 +557,298 @@ TEST_CASE(ServerUnitFixture, test_gguf_kv_cache_bytes_counts_full_attention_laye
                 2ull * 2 * (f16_row + f16_row) * 1000);
     TEST_ASSERT(gguf_kv_cache_bytes(qwen, 0, GGML_TYPE_F16, GGML_TYPE_F16) == 0);
 
-    // Families that size their own caches are not estimated.
-    TEST_ASSERT(gguf_kv_cache_bytes(write("deepseek4", "luce_test_kv_ds4.gguf"), 1000,
+    // Unestimated families and missing files return 0.
+    TEST_ASSERT(gguf_kv_cache_bytes(write("gemma4", "luce_test_kv_gemma4.gguf"), 1000,
                                     GGML_TYPE_F16, GGML_TYPE_F16) == 0);
     TEST_ASSERT(gguf_kv_cache_bytes(test_tmp_path("luce_test_kv_missing.gguf").string(),
                                     1000) == 0);
+
+    // qwen4exp: full-attention layers (compress_ratios > 0) + indexer cache
+    // across max_concurrency slots, plus embedded MTP K/V when nextn == 1.
+    {
+        gguf_context * g = gguf_init_empty();
+        gguf_set_val_str(g, "general.architecture", "qwen4exp");
+        gguf_set_val_u32(g, "qwen4exp.block_count", 9);
+        gguf_set_val_u32(g, "qwen4exp.nextn_predict_layers", 1);
+        gguf_set_val_u32(g, "qwen4exp.full_attention_interval", 4);
+        gguf_set_val_u32(g, "qwen4exp.attention.head_count_kv", 2);
+        gguf_set_val_u32(g, "qwen4exp.attention.key_length", 256);
+        gguf_set_val_u32(g, "qwen4exp.attention.value_length", 256);
+        gguf_set_val_u32(g, "qwen4exp.attention.indexer.key_length", 128);
+        const int32_t ratios[8] = {0, 0, 0, 4, 0, 0, 0, 4};
+        gguf_set_arr_data(g, "qwen4exp.attention.compress_ratios", GGUF_TYPE_INT32, ratios, 8);
+        const std::string p = test_tmp_path("luce_test_kv_qwen4exp.gguf").string();
+        gguf_write_to_file(g, p.c_str(), /*only_meta=*/true);
+        gguf_free(g);
+
+        const uint64_t kv_f16 = 2ull * (ggml_row_size(GGML_TYPE_F16, 256) * 2);
+        // Per-layer indexer: 1000 raw F32 rows + (ceil(1000/4) + 1) = 251 compressed F32 rows.
+        const uint64_t idx_layer = 128ull * sizeof(float) * (1000ull + 251ull);
+        // 2 slots * 2 full layers * (kv*1000 + idx_layer) + 2 MTP slots * kv*1000
+        const uint64_t expect_2 = 2ull * 2 * (kv_f16 * 1000 + idx_layer) + 2ull * kv_f16 * 1000;
+        TEST_ASSERT(gguf_kv_cache_bytes(p, 1000, GGML_TYPE_COUNT, GGML_TYPE_COUNT, 2) == expect_2);
+        const uint64_t kv_q8 = 2ull * (ggml_row_size(GGML_TYPE_Q8_0, 256) * 2);
+        const uint64_t expect_q8 = 1ull * 2 * (kv_q8 * 1000 + idx_layer) + 1ull * kv_q8 * 1000;
+        TEST_ASSERT(gguf_kv_cache_bytes(p, 1000, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0, 1) == expect_q8);
+
+        // --verify-width 1 disables embedded MTP K/V allocation.
+        GgufKvCacheOptions no_mtp;
+        no_mtp.cache_type_k = GGML_TYPE_Q8_0;
+        no_mtp.cache_type_v = GGML_TYPE_Q8_0;
+        no_mtp.verify_width = 1;
+        TEST_ASSERT(gguf_kv_cache_bytes(p, 1000, no_mtp) == 2ull * (kv_q8 * 1000 + idx_layer));
+
+        // KVFlash pool (clamped to the 512-row minimum) shrinks only full-attention
+        // K/V rows; MTP and recall indexer (F16 raw + F32 compressed) remain sized
+        // to logical max_ctx.
+        GgufKvCacheOptions kvf;
+        kvf.max_concurrency = 1;
+        kvf.kvflash_pool = 256;  // normalizes up to 512-row floor
+        kvf.kvflash_recall = true;
+        const uint64_t recall_idx_layer =
+            compiled_placement_backend() == PlacementBackend::Hip
+                ? (128ull * sizeof(uint16_t) * 1000ull + 128ull * sizeof(float) * 251ull)
+                : 0ull;
+        const uint64_t expect_kvf = 2ull * kv_f16 * 512 + 2ull * recall_idx_layer + kv_f16 * 1000;
+        TEST_ASSERT(gguf_kv_cache_bytes(p, 1000, kvf) == expect_kvf);
+        kvf.kvflash_pool = -1;  // "auto" pool still budgets MTP + recall at max_ctx
+        TEST_ASSERT(gguf_kv_cache_bytes(p, 1000, kvf) == 2ull * recall_idx_layer + kv_f16 * 1000);
+    }
+
+    // Malformed GGUF metadata (string array for compress_ratios, unaligned
+    // head_dim) must return cleanly without aborting inside gguf/ggml.
+    {
+        gguf_context * g = gguf_init_empty();
+        gguf_set_val_str(g, "general.architecture", "qwen4exp");
+        gguf_set_val_u32(g, "qwen4exp.block_count", 4);
+        gguf_set_val_u32(g, "qwen4exp.full_attention_interval", 4);
+        gguf_set_val_u32(g, "qwen4exp.attention.head_count_kv", 2);
+        gguf_set_val_u32(g, "qwen4exp.attention.key_length", 17);  // unaligned for Q8_0
+        const char * bad_ratios[4] = {"0", "0", "0", "4"};
+        gguf_set_arr_str(g, "qwen4exp.attention.compress_ratios", bad_ratios, 4);
+        const std::string p = test_tmp_path("luce_test_kv_malformed.gguf").string();
+        gguf_write_to_file(g, p.c_str(), /*only_meta=*/true);
+        gguf_free(g);
+        TEST_ASSERT(gguf_kv_cache_bytes(p, 512, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0, 1) == 0);
+    }
+
+    // inkling2_loop: counts global layers across loop passes with the 2048
+    // context floor (default Q8_0), keeps 1 slot without 2DSD, and expands
+    // global coda planes + 5-layer F16 draft KV + slot cap (8) under 2DSD.
+    {
+        gguf_context * g = gguf_init_empty();
+        gguf_set_val_str(g, "general.architecture", "inkling2_loop");
+        gguf_set_val_u32(g, "inkling2_loop.block_count", 6);
+        // Real Inkling2 GGUFs store head_count_kv as an INT32 per-layer array.
+        const int32_t kv_heads[6] = {8, 8, 8, 8, 8, 8};
+        gguf_set_arr_data(g, "inkling2_loop.attention.head_count_kv", GGUF_TYPE_INT32, kv_heads, 6);
+        gguf_set_val_u32(g, "inkling2_loop.attention.key_length", 128);
+        gguf_set_val_u32(g, "inkling2_loop.loop.start", 2);
+        gguf_set_val_u32(g, "inkling2_loop.loop.end", 4);
+        gguf_set_val_u32(g, "inkling2_loop.loop.count", 3);
+        // Layer 0 (prelude): global (1); layer 2 (core): global (3); layer 5 (coda):
+        // global (1 without 2DSD, 3 with 2DSD) => 5 global slots (7 under 2DSD).
+        const int8_t swa[6] = {0, 1, 0, 1, 1, 0};
+        gguf_set_arr_data(g, "inkling2_loop.attention.sliding_window_pattern", GGUF_TYPE_BOOL, swa, 6);
+        const std::string p = test_tmp_path("luce_test_kv_inkling2.gguf").string();
+        gguf_write_to_file(g, p.c_str(), /*only_meta=*/true);
+        gguf_free(g);
+
+        const uint64_t q8_row = ggml_row_size(GGML_TYPE_Q8_0, 128);
+        // Without 2DSD, max_concurrency > 1 still allocates 1 sequence slot,
+        // and max_ctx=512 floors to 2048 matching create_inkling2_cache().
+        TEST_ASSERT(gguf_kv_cache_bytes(p, 512, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0, 4) ==
+                    5ull * 2 * 8 * q8_row * 2048);
+
+        const std::filesystem::path d2 = test_tmp_path("luce_test_2dsd_dir");
+        std::filesystem::create_directories(d2);
+        {
+            std::ofstream ofs(d2 / "config.json");
+            ofs << R"({"num_hidden_layers":5,"num_key_value_heads":8,"head_dim":128,"loopedtf_drafter":{}})";
+        }
+        TEST_ASSERT(gguf_inkling2_uses_2dsd(p, d2.string()));
+        TEST_ASSERT(!gguf_inkling2_uses_2dsd(p, d2.string(), /*verify_width=*/1));
+        GgufKvCacheOptions opts2;
+        opts2.cache_type_k = GGML_TYPE_Q8_0;
+        opts2.cache_type_v = GGML_TYPE_Q8_0;
+        opts2.max_concurrency = 10;  // capped to 8 slots
+        opts2.draft_path = d2.string();
+        const uint64_t expect_main = 8ull * 7ull * 2 * 8 * q8_row * 2048;
+        const uint64_t expect_draft = 8ull * 5ull * 2 * 8 * 128 * sizeof(uint16_t) * (2048 + 256);
+        TEST_ASSERT(gguf_kv_cache_bytes(p, 512, opts2) == expect_main + expect_draft);
+        std::error_code rm_ec;
+        std::filesystem::remove_all(d2, rm_ec);
+    }
+
+    // deepseek41: estimates contiguous and paged primary KV from layer geometry.
+    {
+        gguf_context * g = gguf_init_empty();
+        gguf_set_val_str(g, "general.architecture", "deepseek41");
+        gguf_set_val_u32(g, "deepseek41.block_count", 4);
+        gguf_set_val_u32(g, "deepseek41.embedding_length", 1024);
+        gguf_set_val_u32(g, "deepseek41.attention.key_length", 512);
+        gguf_set_val_u32(g, "deepseek41.attention.sliding_window", 128);
+        gguf_set_val_u32(g, "deepseek41.attention.indexer.key_length", 128);
+        gguf_set_val_u32(g, "deepseek41.hyper_connection.count", 4);
+        const int32_t ratios[4] = {0, 2, 2, 1};
+        const int32_t kv_src[2] = {1, 3};
+        const int32_t idx_src[1] = {1};
+        gguf_set_arr_data(g, "deepseek41.attention.compress_ratios", GGUF_TYPE_INT32, ratios, 4);
+        gguf_set_arr_data(g, "deepseek41.attention.kv_source_layers", GGUF_TYPE_INT32, kv_src, 2);
+        gguf_set_arr_data(g, "deepseek41.attention.index_source_layers", GGUF_TYPE_INT32, idx_src, 1);
+        const std::string p = test_tmp_path("luce_test_kv_ds41.gguf").string();
+        gguf_write_to_file(g, p.c_str(), /*only_meta=*/true);
+        gguf_free(g);
+
+        const uint64_t single_kv = gguf_kv_cache_bytes(p, 262144);
+        TEST_ASSERT(single_kv > (256ull << 20));  // > 256 MiB for 2 source layers at 256K
+        GgufKvCacheOptions paged;
+        paged.paged_attention = true;
+        paged.max_concurrency = 4;
+        TEST_ASSERT(gguf_kv_cache_bytes(p, 262144, paged) > single_kv);
+    }
+}
+
+// gguf_model_memory separates dense vs routed-expert GPU-resident bytes across
+// split shards and excludes host-only PLE / Engram / token embedding tables.
+TEST_CASE(ServerUnitFixture, test_gguf_model_memory_splits_dense_and_experts) {
+    auto add_f32_tensor = [](ggml_context * ctx, gguf_context * g, const char * name, int64_t ne0, int64_t ne1) {
+        ggml_tensor * t = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, ne0, ne1);
+        ggml_set_name(t, name);
+        gguf_add_tensor(g, t);
+        return (uint64_t) ggml_nbytes(t);
+    };
+
+    // 2-shard qwen4exp GGUF with host-only PLE + token_embd, trunk routed
+    // experts (blk.0..1), dense weights, and embedded MTP layer (blk.2).
+    const std::string s1 = test_tmp_path("luce_test_mem_q4-00001-of-00002.gguf").string();
+    const std::string s2 = test_tmp_path("luce_test_mem_q4-00002-of-00002.gguf").string();
+    uint64_t expect_dense = 0, expect_expert = 0;
+    {
+        ggml_init_params mp{ggml_tensor_overhead() * 16 + 4096, nullptr, true};
+        ggml_context * m1 = ggml_init(mp);
+        gguf_context * g1 = gguf_init_empty();
+        gguf_set_val_str(g1, "general.architecture", "qwen4exp");
+        gguf_set_val_u32(g1, "qwen4exp.block_count", 3);
+        gguf_set_val_u32(g1, "qwen4exp.nextn_predict_layers", 1);  // trunk: blk.0..1, MTP: blk.2
+        add_f32_tensor(m1, g1, "token_embd.weight", 64, 32);              // host-only
+        add_f32_tensor(m1, g1, "per_layer_token_embd.weight", 128, 64);   // host-only PLE
+        expect_dense += add_f32_tensor(m1, g1, "output.weight", 64, 16);
+        expect_dense += add_f32_tensor(m1, g1, "blk.0.attn_q.weight", 32, 32);
+        expect_dense += add_f32_tensor(m1, g1, "blk.2.ffn_gate_exps.weight", 32, 16);  // embedded MTP stays on target
+        gguf_write_to_file(g1, s1.c_str(), /*only_meta=*/true);
+        gguf_free(g1);
+        ggml_free(m1);
+
+        ggml_context * m2 = ggml_init(mp);
+        gguf_context * g2 = gguf_init_empty();
+        expect_expert += add_f32_tensor(m2, g2, "blk.0.ffn_gate_exps.weight", 64, 64);
+        expect_expert += add_f32_tensor(m2, g2, "blk.0.ffn_up_exps.weight", 64, 64);
+        expect_expert += add_f32_tensor(m2, g2, "blk.1.ffn_down_exps.weight", 64, 32);
+        gguf_write_to_file(g2, s2.c_str(), /*only_meta=*/true);
+        gguf_free(g2);
+        ggml_free(m2);
+    }
+    const GgufModelMemory q4 = gguf_model_memory(s1);
+    TEST_ASSERT(q4.has_expert_split);
+    TEST_ASSERT(q4.dense_bytes == expect_dense);
+    TEST_ASSERT(q4.expert_bytes == expect_expert);
+    TEST_ASSERT(q4.total_bytes == expect_dense + expect_expert);
+
+    // deepseek41 GGUF excludes .engram_embd. and token_embd.weight.
+    const std::string ds_path = test_tmp_path("luce_test_mem_ds41.gguf").string();
+    uint64_t ds_dense = 0, ds_expert = 0;
+    {
+        ggml_init_params mp{ggml_tensor_overhead() * 16 + 4096, nullptr, true};
+        ggml_context * m = ggml_init(mp);
+        gguf_context * g = gguf_init_empty();
+        gguf_set_val_str(g, "general.architecture", "deepseek41");
+        add_f32_tensor(m, g, "token_embd.weight", 64, 32);            // host-only
+        add_f32_tensor(m, g, "blk.1.engram_embd.weight", 256, 64);    // host-only Engram
+        ds_dense += add_f32_tensor(m, g, "output.weight", 64, 16);
+        ds_expert += add_f32_tensor(m, g, "blk.1.ffn_gate_exps.weight", 64, 32);
+        gguf_write_to_file(g, ds_path.c_str(), /*only_meta=*/true);
+        gguf_free(g);
+        ggml_free(m);
+    }
+    const GgufModelMemory ds = gguf_model_memory(ds_path);
+    TEST_ASSERT(ds.has_expert_split);
+    TEST_ASSERT(!ds.has_unstreamable_experts);
+    TEST_ASSERT(ds.dense_bytes == ds_dense);
+    TEST_ASSERT(ds.expert_bytes == ds_expert);
+    TEST_ASSERT(ds.total_bytes == ds_dense + ds_expert);
+
+    // Variable-width shard naming (model-1-of-2.gguf) and omitted PLE shard
+    // when allow_missing_extra_shards is set.
+    const std::string vw1 = test_tmp_path("luce_test_mem_vw-1-of-2.gguf").string();
+    const std::string vw2 = test_tmp_path("luce_test_mem_vw-2-of-2.gguf").string();
+    uint64_t vw_dense = 0, vw_expert = 0;
+    {
+        ggml_init_params mp{ggml_tensor_overhead() * 8 + 4096, nullptr, true};
+        ggml_context * m1 = ggml_init(mp);
+        gguf_context * g1 = gguf_init_empty();
+        gguf_set_val_str(g1, "general.architecture", "qwen4exp");
+        vw_dense += add_f32_tensor(m1, g1, "output.weight", 32, 16);
+        gguf_write_to_file(g1, vw1.c_str(), /*only_meta=*/true);
+        gguf_free(g1);
+        ggml_free(m1);
+
+        ggml_context * m2 = ggml_init(mp);
+        gguf_context * g2 = gguf_init_empty();
+        vw_expert += add_f32_tensor(m2, g2, "blk.0.ffn_gate_exps.weight", 32, 32);
+        gguf_write_to_file(g2, vw2.c_str(), /*only_meta=*/true);
+        gguf_free(g2);
+        ggml_free(m2);
+    }
+    const GgufModelMemory vw = gguf_model_memory(vw1);
+    TEST_ASSERT(vw.has_expert_split);
+    TEST_ASSERT(vw.dense_bytes == vw_dense);
+    TEST_ASSERT(vw.expert_bytes == vw_expert);
+    std::filesystem::remove(vw2);
+    TEST_ASSERT(gguf_model_memory(vw1, /*allow_missing_extra_shards=*/false).total_bytes == 0);
+    const GgufModelMemory vw_ple = gguf_model_memory(vw1, /*allow_missing_extra_shards=*/true);
+    TEST_ASSERT(vw_ple.dense_bytes == vw_dense);
+    TEST_ASSERT(vw_ple.total_bytes == vw_dense);
+
+    // inkling2_loop uploads token_embd.weight to the target GPU, so it stays
+    // in dense_bytes rather than being subtracted as host-only.
+    const std::string ink_path = test_tmp_path("luce_test_mem_ink.gguf").string();
+    uint64_t ink_dense = 0, ink_expert = 0;
+    {
+        ggml_init_params mp{ggml_tensor_overhead() * 8 + 4096, nullptr, true};
+        ggml_context * m = ggml_init(mp);
+        gguf_context * g = gguf_init_empty();
+        gguf_set_val_str(g, "general.architecture", "inkling2_loop");
+        ink_dense += add_f32_tensor(m, g, "token_embd.weight", 64, 32);
+        ink_dense += add_f32_tensor(m, g, "output.weight", 64, 16);
+        ink_expert += add_f32_tensor(m, g, "blk.0.ffn_gate_up_exps.weight", 64, 32);
+        gguf_write_to_file(g, ink_path.c_str(), /*only_meta=*/true);
+        gguf_free(g);
+        ggml_free(m);
+    }
+    const GgufModelMemory ink = gguf_model_memory(ink_path);
+    TEST_ASSERT(ink.has_expert_split);
+    TEST_ASSERT(ink.dense_bytes == ink_dense);
+    TEST_ASSERT(ink.expert_bytes == ink_expert);
+
+    // Mixed-codebook DeepSeek4 experts are flagged unstreamable.
+    const std::string mix_path = test_tmp_path("luce_test_mem_ds4_mix.gguf").string();
+    {
+        ggml_init_params mp{ggml_tensor_overhead() * 8 + 4096, nullptr, true};
+        ggml_context * m = ggml_init(mp);
+        gguf_context * g = gguf_init_empty();
+        gguf_set_val_str(g, "general.architecture", "deepseek41");
+        add_f32_tensor(m, g, "output.weight", 64, 16);
+        ggml_tensor * mix_exp = ggml_new_tensor_2d(m, GGML_TYPE_Q2_1_ROCMFP2_MIX, 256, 32);
+        ggml_set_name(mix_exp, "blk.0.ffn_gate_exps.weight");
+        gguf_add_tensor(g, mix_exp);
+        gguf_write_to_file(g, mix_path.c_str(), /*only_meta=*/true);
+        gguf_free(g);
+        ggml_free(m);
+    }
+    const GgufModelMemory mix = gguf_model_memory(mix_path);
+    TEST_ASSERT(mix.has_expert_split);
+    TEST_ASSERT(mix.has_unstreamable_experts);
 }
 
 TEST_CASE(ServerUnitFixture, test_api_format_names_are_total) {
@@ -2680,6 +2968,258 @@ TEST_CASE(ServerUnitFixture, test_tool_syntax_scanner_declared_name_guards) {
     pos = std::string::npos;
     TEST_ASSERT(!find_tool_syntax_start("<" + std::string(65, 'x') + ">",
                                         invalid, pos));
+
+    // Null name / null array entries must not throw (nlohmann value<T>() does).
+    json null_name = edit_tools();
+    null_name[0]["function"]["name"] = nullptr;
+    TEST_ASSERT(tool_syntax_holdback(null_name) == 21);
+    TEST_ASSERT(!is_tool_allowed(null_name, "edit"));
+    // json_string_field reads null as "". That must not match <function=>.
+    TEST_ASSERT(!is_tool_allowed(null_name, ""));
+    TEST_ASSERT(tool_parameter_properties(null_name, "").empty());
+    // No schema still allows every name, including empty. The guard applies
+    // only once a tool list is present.
+    TEST_ASSERT(is_tool_allowed(json::array(), ""));
+    TEST_ASSERT(is_tool_allowed(json(), ""));
+    pos = std::string::npos;
+    TEST_ASSERT(!find_tool_syntax_start("prefix<edit>", null_name, pos));
+
+    json null_entry = json::array({nullptr});
+    TEST_ASSERT(tool_syntax_holdback(null_entry) == 21);
+    TEST_ASSERT(!is_tool_allowed(null_entry, "edit"));
+    TEST_ASSERT(!is_tool_allowed(null_entry, ""));
+}
+
+TEST_CASE(ServerUnitFixture, test_null_named_tool_does_not_parse_empty_function) {
+    json tools = edit_tools();
+    tools[0]["function"]["name"] = nullptr;
+
+    const std::string bare =
+        "<tool_call><function=></function></tool_call>";
+    const ToolParseResult bare_result = parse_tool_calls(bare, tools);
+    TEST_ASSERT(bare_result.tool_calls.empty());
+    TEST_ASSERT(bare_result.cleaned_text.find("<function=") != std::string::npos);
+
+    const std::string with_param =
+        "<tool_call><function=>\n<parameter=edits>\n[]\n</parameter>\n"
+        "</function></tool_call>";
+    const ToolParseResult param_result = parse_tool_calls(with_param, tools);
+    TEST_ASSERT(param_result.tool_calls.empty());
+
+    // A real name on the same schema shape still parses.
+    const ToolParseResult named = parse_tool_calls(
+        "<tool_call><function=edit>\n<parameter=edits>\n[]\n</parameter>\n"
+        "</function></tool_call>",
+        edit_tools());
+    TEST_ASSERT(named.tool_calls.size() == 1);
+    if (!named.tool_calls.empty()) {
+        TEST_ASSERT(named.tool_calls[0].name == "edit");
+    }
+}
+
+TEST_CASE(ServerUnitFixture, test_null_named_tool_hint_stays_empty) {
+    Tokenizer tok;
+    ToolHintGenerator gen(tok);
+    json tools = edit_tools();
+    tools[0]["function"]["name"] = nullptr;
+
+    const ToolCallHint hint = gen.build_hint(tools, json("required"));
+    TEST_ASSERT(hint.function_name.empty());
+    TEST_ASSERT(hint.segments.empty());
+    TEST_ASSERT(hint.prefix_tokens.empty());
+
+    // A named singleton is still selected. Token ids depend on the vocab;
+    // the name and the segment list do not.
+    const ToolCallHint named = gen.build_hint(edit_tools(), json("required"));
+    TEST_ASSERT(named.function_name == "edit");
+    TEST_ASSERT(!named.segments.empty());
+
+    // Several tools + required still hints only the structural stem.
+    json multi = edit_tools();
+    multi.push_back(edit_tools()[0]);
+    multi[1]["function"]["name"] = "bash";
+    const ToolCallHint partial = gen.build_hint(multi, json("required"));
+    TEST_ASSERT(partial.function_name.empty());
+    TEST_ASSERT(!partial.segments.empty());
+
+    // [null] or multiple null-named tools must stay empty (not emit "\n<function=").
+    const ToolCallHint null_only = gen.build_hint(json::array({nullptr}), json("required"));
+    TEST_ASSERT(null_only.function_name.empty());
+    TEST_ASSERT(null_only.segments.empty());
+
+    json two_nulls = json::array({tools[0], tools[0]});
+    const ToolCallHint two_null_hint = gen.build_hint(two_nulls, json("required"));
+    TEST_ASSERT(two_null_hint.function_name.empty());
+    TEST_ASSERT(two_null_hint.segments.empty());
+
+    // A null placeholder beside one named tool still hints the named tool.
+    json mixed = json::array({nullptr, edit_tools()[0]});
+    const ToolCallHint mixed_hint = gen.build_hint(mixed, json("required"));
+    TEST_ASSERT(mixed_hint.function_name == "edit");
+    TEST_ASSERT(!mixed_hint.segments.empty());
+}
+
+TEST_CASE(ServerUnitFixture, test_null_named_tool_stall_prefix_does_not_throw) {
+    json tools = edit_tools();
+    tools[0]["function"]["name"] = nullptr;
+
+    // Both singleton branches used to select this function, then
+    // value<std::string>("name") threw. Recovery stays on the unnamed stem.
+    TEST_ASSERT(build_stall_tool_prefix(tools, json("required")) == "\n<function=");
+    TEST_ASSERT(build_stall_tool_prefix(tools, json("auto")) == "\n<function=");
+
+    tools[0]["function"]["name"] = 1;
+    TEST_ASSERT(build_stall_tool_prefix(tools, json("required")) == "\n<function=");
+
+    const std::string named =
+        build_stall_tool_prefix(edit_tools(), json("required"));
+    TEST_ASSERT(named == "\n<function=edit>\n<parameter=edits>\n");
+
+    // A null entry beside one named tool recovers that named tool.
+    json mixed = json::array({nullptr, edit_tools()[0]});
+    TEST_ASSERT(build_stall_tool_prefix(mixed, json("required")) ==
+                "\n<function=edit>\n<parameter=edits>\n");
+
+    json forced = {{"type", "function"}, {"function", {{"name", nullptr}}}};
+    TEST_ASSERT(build_stall_tool_prefix(edit_tools(), forced) == "\n<function=");
+}
+
+TEST_CASE(ServerUnitFixture, test_sanitize_tool_definitions_filters_malformed) {
+    TEST_ASSERT(sanitize_tool_definitions(json()).empty());
+    TEST_ASSERT(sanitize_tool_definitions(json(nullptr)).empty());
+    TEST_ASSERT(sanitize_tool_definitions(json("not-an-array")).empty());
+    TEST_ASSERT(!has_declared_tool(json::array({nullptr})));
+
+    json malformed = json::array({
+        nullptr,
+        42,
+        json::object(),
+        {{"type", "function"}, {"function", nullptr}},
+        {{"type", "function"}, {"function", {{"name", nullptr}}}},
+        {{"type", "function"}, {"function", {{"name", ""}}}},
+        {{"type", "function"}, {"function", {{"name", 123}}}},
+        {{"name", nullptr}},
+    });
+    TEST_ASSERT(!has_declared_tool(malformed));
+    TEST_ASSERT(sanitize_tool_definitions(malformed).empty());
+
+    // Preserves OpenAI wrapped, Anthropic flat, and Responses flat shapes while
+    // dropping malformed siblings — and preserves client key order in ordered_json.
+    const nlohmann::ordered_json raw = nlohmann::ordered_json::parse(R"([
+        null,
+        {"type": "function", "function": {"name": null, "parameters": {"type": "object"}}},
+        {"type": "function", "function": {"name": "edit", "parameters": {"properties": {"z": {}, "a": {}}}}},
+        {"name": "read_file", "input_schema": {"type": "object"}},
+        {"type": "function", "name": "bash", "parameters": {"type": "object"}}
+    ])");
+    const nlohmann::ordered_json clean = sanitize_tool_definitions(raw);
+    TEST_ASSERT(clean.is_array() && clean.size() == 3);
+    TEST_ASSERT(tool_definition_name(clean[0]) == "edit");
+    TEST_ASSERT(tool_definition_name(clean[1]) == "read_file");
+    TEST_ASSERT(tool_definition_name(clean[2]) == "bash");
+    TEST_ASSERT(has_declared_tool(clean));
+    // Client property key order ("z" before "a") survives sanitization.
+    const std::string dumped = clean[0].dump();
+    TEST_ASSERT(dumped.find("\"z\"") < dumped.find("\"a\""));
+}
+
+TEST_CASE(ServerUnitFixture, test_sse_emitter_tolerates_malformed_tools) {
+    json null_name = edit_tools();
+    null_name[0]["function"]["name"] = nullptr;
+    const json cases[] = {
+        null_name,
+        json::array({nullptr}),
+        json::array({{{"type", "function"}, {"function", nullptr}}}),
+    };
+
+    for (const auto & tools : cases) {
+        // Short plain-text reply hits emit_finish's bare-name check on the worker thread.
+        auto em = make_emitter(ApiFormat::OPENAI_CHAT, tools);
+        em.emit_start();
+        em.emit_token("Hi!");
+        em.emit_finish(1);
+        TEST_ASSERT(em.accumulated_text() == "Hi!");
+        TEST_ASSERT(em.tool_calls().empty());
+
+        // Reasoning with an XML tag + </think> exercises is_tool_tag inside
+        // find_top_level_think_close.
+        auto think_em = make_emitter(ApiFormat::OPENAI_CHAT, tools, /*started_in_thinking=*/true);
+        think_em.emit_start();
+        think_em.emit_token("checking <foo> tag</think>Done");
+        think_em.emit_finish(4);
+        TEST_ASSERT(think_em.accumulated_text() == "Done");
+        TEST_ASSERT(think_em.tool_calls().empty());
+
+        // An empty function tag must not match a null-named entry.
+        auto empty_fn = make_emitter(ApiFormat::OPENAI_CHAT, tools);
+        empty_fn.emit_start();
+        empty_fn.emit_token("<tool_call><function=></function></tool_call>");
+        empty_fn.emit_finish(4);
+        TEST_ASSERT(empty_fn.tool_calls().empty());
+    }
+}
+
+TEST_CASE(ServerUnitFixture, test_chat_codecs_and_templates_tolerate_malformed_tools) {
+    json null_name = edit_tools();
+    null_name[0]["function"]["name"] = nullptr;
+    const json bad_lists[] = {null_name, json::array({nullptr})};
+
+    const auto qwen = make_chat_codec("qwen3.8");
+    const auto ds41 = make_chat_codec("deepseek4.1");
+    const auto ink2 = make_chat_codec("inkling2");
+    TEST_ASSERT(qwen && ds41 && ink2);
+
+    for (const auto & tools : bad_lists) {
+        ToolParseResult out;
+        TEST_ASSERT(!qwen->parse_tool_calls(
+            "<tool_call>\n<function=edit>\n</function>\n</tool_call>", tools, out));
+        TEST_ASSERT(out.tool_calls.empty());
+        TEST_ASSERT(!qwen->parse_tool_calls(
+            "<tool_call>\n<function=>\n</function>\n</tool_call>", tools, out));
+        TEST_ASSERT(out.tool_calls.empty());
+
+        TEST_ASSERT(!ds41->parse_tool_calls(
+            "<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"edit\">\n</｜DSML｜ invoke>\n</｜DSML｜ calls>",
+            tools, out));
+        TEST_ASSERT(out.tool_calls.empty());
+
+        TEST_ASSERT(!ink2->parse_tool_calls(
+            "<|content_invoke_tool_json|>{\"name\":\"edit\",\"args\":{}}<|end_message|>",
+            tools, out));
+        TEST_ASSERT(out.tool_calls.empty());
+
+        // Inkling2 render tolerates malformed entries if called directly.
+        const std::vector<ChatMessage> msgs = {{"user", "hi"}};
+        const nlohmann::ordered_json ordered_tools = tools;
+        ChatCodecInput input;
+        input.messages = &msgs;
+        input.tools = &ordered_tools;
+        RenderedPrompt rendered;
+        std::string error;
+        TEST_ASSERT_MSG(ink2->render(input, rendered, error), error);
+    }
+
+    // Gemma4 template skips null / null-named entries and keeps valid siblings.
+    json gemma_tools = json::array({nullptr, null_name[0], edit_tools()[0]});
+    const std::string gemma_prompt = render_chat_template(
+        {{"user", "hi"}}, ChatFormat::GEMMA4, true, false, gemma_tools.dump());
+    TEST_ASSERT(gemma_prompt.find("declaration:edit") != std::string::npos);
+
+    // normalize_chat_messages tolerates null id/name fields in tool history.
+    ToolMemory memory;
+    const json history = json::array({
+        {{"role", "user"}, {"content", "hi"}},
+        {{"role", "assistant"}, {"content", ""},
+         {"tool_calls", json::array({
+             {{"id", nullptr}, {"type", "function"},
+              {"function", {{"name", nullptr}, {"arguments", "{}"}}}}})}},
+        {{"role", "tool"}, {"tool_call_id", nullptr}, {"name", nullptr}, {"content", "ok"}},
+    });
+    const auto normalized = normalize_chat_messages(
+        history, ApiFormat::OPENAI_CHAT, memory, false);
+    TEST_ASSERT(normalized.size() == 3);
+    TEST_ASSERT(normalized[1].tool_calls.size() == 1);
+    TEST_ASSERT(normalized[1].tool_calls[0].name.empty());
 }
 
 TEST_CASE(ServerUnitFixture, test_parse_undeclared_file_tag_stays_content) {
@@ -11300,6 +11840,108 @@ TEST_CASE(ServerUnitFixture, test_chat_codec_tool_checks_keep_tool_order) {
                     prompt);
 }
 
+// End-to-end repro of #1196: malformed tools entries (null name / null array
+// entries) with tool_choice="required" must be filtered at HTTP intake rather
+// than forcing a GBNF tool constraint or throwing on the serving worker.
+TEST_CASE(ServerUnitFixture, test_http_chat_completions_tolerates_malformed_tools_repro_1196) {
+    ChatGoldenTokenizer tok("", kQwenControlTokens, kQwenUserDefinedTokens);
+    struct Capture : ScriptedReplyBackend {
+        std::shared_ptr<OutputConstraint> constraint;
+        GenerateResult generate_impl(const GenerateRequest & req, const DaemonIO & io) override {
+            constraint = req.sampler.constraint ? req.sampler.constraint->snapshot() : nullptr;
+            return serve(req, io);
+        }
+    };
+    auto backend_owner = std::make_unique<Capture>();
+    Capture & backend = *backend_owner;
+    backend.reply = tok.tokenizer.encode("Hi!");
+    backend.reply.push_back(tok.tokenizer.eos_chat_id());
+    LuceEngine engine(std::move(backend_owner));
+    ServerConfig config;
+    config.arch = "qwen35";
+    config.max_ctx = 32768;
+    config.prefix_cache_cap = 0;
+    config.chat_codec = "qwen3.8";
+    HttpServer server(engine, tok.tokenizer, config);
+    server.set_chat_format(chat_format_for_arch(config.arch));
+    TEST_ASSERT(SchedulerTestHarness::start_worker(server));
+
+    const auto post = [&](const nlohmann::ordered_json & body) -> std::string {
+        int sockets[2] = {-1, -1};
+        TEST_ASSERT(socketpair(AF_UNIX, SOCK_STREAM, 0, sockets) == 0);
+        TEST_ASSERT(SchedulerTestHarness::route_body(
+            server, sockets[0], "/v1/chat/completions", body.dump()));
+        close(sockets[0]);
+        std::string wire;
+        char buf[4096];
+        for (ssize_t n; (n = read(sockets[1], buf, sizeof(buf))) > 0;) {
+            wire.append(buf, (size_t) n);
+        }
+        close(sockets[1]);
+        return wire;
+    };
+
+    // Exact #1196 payload (non-streaming and streaming): zero valid tools survive
+    // intake sanitization, so no GBNF grammar is attached and the reply succeeds.
+    for (const bool stream : {false, true}) {
+        const nlohmann::ordered_json body = {
+            {"model", "test"},
+            {"max_tokens", 32},
+            {"stream", stream},
+            {"tool_checks", false},
+            {"tool_choice", "required"},
+            {"tools", nlohmann::ordered_json::array({
+                nullptr,
+                {{"type", "function"},
+                 {"function", {{"name", nullptr}, {"parameters", {{"type", "object"}}}}}},
+            })},
+            {"messages", {{{"role", "user"}, {"content", "hi"}}}},
+        };
+        const std::string wire = post(body);
+        TEST_ASSERT_MSG(wire.rfind("HTTP/1.1 200 OK", 0) == 0, wire.substr(0, 300));
+        TEST_ASSERT(backend.constraint == nullptr);
+        if (!stream) {
+            const json resp = json::parse(wire.substr(wire.find("\r\n\r\n") + 4));
+            TEST_ASSERT(resp["choices"][0]["message"]["content"] == "Hi!");
+        } else {
+            TEST_ASSERT(wire.find("Hi!") != std::string::npos);
+            TEST_ASSERT(wire.find("data: [DONE]") != std::string::npos);
+        }
+    }
+
+    // Mixed valid + malformed tools: invalid entries are dropped while the valid
+    // tool keeps its client key order and still enforces tool_choice="required".
+    backend.prompts.clear();
+    backend.reply = tok.tokenizer.encode(
+        "<tool_call>\n<function=read>\n<parameter=path>\n/a\n</parameter>\n</function>\n</tool_call>");
+    backend.reply.push_back(tok.tokenizer.eos_chat_id());
+    const nlohmann::ordered_json mixed = nlohmann::ordered_json::parse(R"({
+        "model": "test",
+        "max_tokens": 64,
+        "stream": false,
+        "tool_checks": false,
+        "tool_choice": "required",
+        "tools": [
+            null,
+            {"type": "function", "function": {"name": null, "parameters": {"type": "object"}}},
+            {"type": "function", "function": {"name": "read", "parameters": {"type": "object", "properties": {"path": {"type": "string"}, "offset": {"type": "integer"}}}}}
+        ],
+        "messages": [{"role": "user", "content": "Read /a"}]
+    })");
+    const std::string mixed_wire = post(mixed);
+    TEST_ASSERT_MSG(mixed_wire.rfind("HTTP/1.1 200 OK", 0) == 0, mixed_wire.substr(0, 300));
+    TEST_ASSERT(backend.constraint != nullptr);
+    TEST_ASSERT(!backend.prompts.empty());
+    const std::string rendered_prompt = tok.tokenizer.decode(backend.prompts.back());
+    TEST_ASSERT_MSG(rendered_prompt.find("\"name\": null") == std::string::npos, rendered_prompt);
+    TEST_ASSERT_MSG(rendered_prompt.find("\"properties\": {\"path\": {\"type\": \"string\"}, \"offset\"") != std::string::npos,
+                    rendered_prompt);
+    const json mixed_resp = json::parse(mixed_wire.substr(mixed_wire.find("\r\n\r\n") + 4));
+    const json & msg = mixed_resp["choices"][0]["message"];
+    TEST_ASSERT_MSG(msg.contains("tool_calls") && msg["tool_calls"].size() == 1, mixed_resp.dump());
+    TEST_ASSERT(msg["tool_calls"][0]["function"]["name"] == "read");
+}
+
 TEST_CASE(ServerUnitFixture, test_default_reasoning_effort_applies_with_tool_checks) {
     ChatGoldenTokenizer tok("", kQwenControlTokens, kQwenUserDefinedTokens);
     const auto corpus = read_chat_golden<nlohmann::ordered_json>("cases.json");
@@ -18859,14 +19501,14 @@ TEST_CASE(ServerUnitFixture, test_props_model_card_wholesale_sidecar) {
 
 TEST_CASE(ServerUnitFixture, test_kvflash_recall_mode_is_the_backends_reselect_mode) {
     using luce::server::kvflash_recall_mode;
-    TEST_ASSERT(kvflash_recall_mode("qwen35", "4", "drafter", "exact").empty());   // standalone mode 4 is retired
-    TEST_ASSERT(kvflash_recall_mode("qwen35", "4", "lru", "exact").empty());       // --kvflash-policy lru turns recall off
-    TEST_ASSERT(kvflash_recall_mode("qwen35", "5", "drafter", "exact") == "prefill-reselect=5");  // mode 5 (PFlash v3)
-    TEST_ASSERT(kvflash_recall_mode("qwen35", "5", "lru", "exact").empty());       // --kvflash-policy lru turns recall off
-    TEST_ASSERT(kvflash_recall_mode("qwen35", "3", "drafter", "exact").empty());   // retired mode
-    TEST_ASSERT(kvflash_recall_mode("qwen35", "0", "drafter", "exact").empty());   // the user turned recall off
-    TEST_ASSERT(kvflash_recall_mode("qwen35", "", "drafter", "exact").empty());
-    TEST_ASSERT(kvflash_recall_mode("gemma4", "5", "drafter", "exact").empty());   // no recall on other architectures
+    TEST_ASSERT(kvflash_recall_mode("qwen35", "4", "drafter").empty());   // standalone mode 4 is retired
+    TEST_ASSERT(kvflash_recall_mode("qwen35", "4", "lru").empty());       // --kvflash-policy lru turns recall off
+    TEST_ASSERT(kvflash_recall_mode("qwen35", "5", "drafter") == "prefill-reselect=5");  // mode 5 (PFlash v3)
+    TEST_ASSERT(kvflash_recall_mode("qwen35", "5", "lru").empty());       // --kvflash-policy lru turns recall off
+    TEST_ASSERT(kvflash_recall_mode("qwen35", "3", "drafter").empty());   // retired mode
+    TEST_ASSERT(kvflash_recall_mode("qwen35", "0", "drafter").empty());   // the user turned recall off
+    TEST_ASSERT(kvflash_recall_mode("qwen35", "", "drafter").empty());
+    TEST_ASSERT(kvflash_recall_mode("gemma4", "5", "drafter").empty());   // no recall on other architectures
 }
 
 TEST_CASE(ServerUnitFixture, test_props_kvflash_disabled_without_the_flag) {
@@ -18888,7 +19530,7 @@ TEST_CASE(ServerUnitFixture, test_props_kvflash_reports_pool_and_recall) {
     cfg.arch                = "qwen35";
     cfg.kvflash_enabled     = true;
     cfg.kvflash_pool_tokens = 16384;
-    cfg.kvflash_recall_mode = luce::server::kvflash_recall_mode("qwen35", "5", "drafter", "");
+    cfg.kvflash_recall_mode = luce::server::kvflash_recall_mode("qwen35", "5", "drafter");
     Tokenizer   tok;
     PrefixCache pc(0, tok);
     ToolMemory  tm;
@@ -20872,6 +21514,24 @@ TEST_CASE(ServerUnitFixture, test_http_image_policy_preserves_text_without_image
     const json forged = json::array({{{"role", "user"}, {"content", IMAGE_PLACEHOLDER}}});
     TEST_ASSERT(!prepare_request_images(forged, {true, true, IMAGE_PLACEHOLDER}, normalized, images, error));
     TEST_ASSERT(normalized.is_null() && images.empty());
+
+    // ServerConfig::max_request_images defaults to MAX_REQUEST_IMAGES and wires
+    // raised or unlimited (0) image counts through ImageInputLimits.
+    ServerConfig default_cfg;
+    TEST_ASSERT(default_cfg.max_request_images == MAX_REQUEST_IMAGES);
+    const size_t many_count = MAX_REQUEST_IMAGES + 3;
+    json many_content = json::array();
+    for (size_t i = 0; i < many_count; ++i) many_content.push_back(image_transport_part());
+    const json many_messages = json::array({{{"role", "user"}, {"content", many_content}}});
+    TEST_ASSERT(!prepare_request_images(many_messages, {true, true, IMAGE_PLACEHOLDER}, normalized, images, error));
+    TEST_ASSERT(error == "too many images in request");
+    ImageInputLimits custom_limits;
+    custom_limits.image_count = many_count;
+    TEST_ASSERT(prepare_request_images(many_messages, {true, true, IMAGE_PLACEHOLDER}, normalized, images, error, custom_limits));
+    TEST_ASSERT(images.size() == many_count);
+    custom_limits.image_count = 0;
+    TEST_ASSERT(prepare_request_images(many_messages, {true, true, IMAGE_PLACEHOLDER}, normalized, images, error, custom_limits));
+    TEST_ASSERT(images.size() == many_count);
 }
 
 // A tool session's tool definitions.
@@ -23447,6 +24107,86 @@ TEST_CASE(ServerUnitFixture, test_dropped_note_names_declared_tools) {
     const std::string bare_note = tool_checks::dropped_call_note(bare);
     TEST_ASSERT(!bare_note.empty());
     TEST_ASSERT(bare_note.find("The tools you can call here are") == std::string::npos);
+
+    // Naming rejected undeclared tool(s) tells the model which call failed.
+    const std::string specific = tool_checks::dropped_call_note(request, {"rlm.end_turn"});
+    TEST_ASSERT(specific.find("rlm.end_turn") != std::string::npos);
+    TEST_ASSERT(specific.find(declared) != std::string::npos);
+    TEST_ASSERT(specific.find("run it through that tool instead") != std::string::npos);
+}
+
+TEST_CASE(ServerUnitFixture, test_emitter_undeclared_qwen4_tool_records_name_without_parse_failure) {
+    const json tools = json::array({
+        {{"type", "function"},
+         {"function", {{"name", "ipython"},
+                       {"parameters", {{"type", "object"},
+                                       {"properties", {{"code", {{"type", "string"}}}}}}}}}}
+    });
+    const auto codec = make_chat_codec("qwen4");
+    TEST_ASSERT(codec != nullptr);
+
+    StderrCapture capture;
+    SseEmitter em(ApiFormat::OPENAI_CHAT, "req_rlm_end_turn", "luceqwen4-35b-fast", 10, tools, nullptr);
+    em.set_chat_codec(codec.get());
+    em.emit_start();
+    const std::string payload = "<tool_call>\n<function=rlm.end_turn>\n</function>\n</tool_call>";
+    TEST_ASSERT(payload.size() == 60);
+    for (const auto & e : em.emit_token(payload)) (void) e;
+    for (const auto & e : em.emit_finish(18)) (void) e;
+    const std::string log = capture.str();
+
+    TEST_ASSERT(em.tool_calls().empty());
+    TEST_ASSERT(em.dropped_tool_call());
+    TEST_ASSERT((em.dropped_tool_names() == std::vector<std::string>{"rlm.end_turn"}));
+    TEST_ASSERT_MSG(log.find("[server] tool_call undeclared; suppressing buffered tool text") != std::string::npos, log);
+    TEST_ASSERT_MSG(log.find("bytes=60 count=1") != std::string::npos, log);
+    TEST_ASSERT_MSG(log.find("tool_call parse failed") == std::string::npos, log);
+    TEST_ASSERT_MSG(log.find("not in the qwen4/1 template's format") == std::string::npos, log);
+    // Privacy: never log model tool names to stderr.
+    TEST_ASSERT_MSG(log.find("rlm.end_turn") == std::string::npos, log);
+}
+
+TEST_CASE(ServerUnitFixture, test_emitter_python_function_repr_stays_prose) {
+    const json tools = json::array({
+        {{"type", "function"},
+         {"function", {{"name", "ipython"},
+                       {"parameters", {{"type", "object"},
+                                       {"properties", {{"code", {{"type", "string"}}}}}}}}}}
+    });
+
+    // Python reprs like `<function foo at 0x...>` and even `<function ipython at 0x...>`
+    // must remain ordinary content rather than entering TOOL_BUFFER and failing parse.
+    StderrCapture capture;
+    SseEmitter em(ApiFormat::OPENAI_CHAT, "req_py_repr", "luceqwen4-35b-fast", 10, tools, nullptr);
+    em.emit_start();
+    for (const char * tok : {
+             "Handler is <funct", "ion handle_batch at 0x7f123456>",
+             " and wrapper is <funct", "ion ipython at 0x7f999999>. Done."}) {
+        for (const auto & e : em.emit_token(tok)) (void) e;
+    }
+    for (const auto & e : em.emit_finish(20)) (void) e;
+    const std::string log = capture.str();
+
+    TEST_ASSERT(em.tool_calls().empty());
+    TEST_ASSERT(!em.dropped_tool_call());
+    TEST_ASSERT_MSG(em.accumulated_text() ==
+        "Handler is <function handle_batch at 0x7f123456> and wrapper is <function ipython at 0x7f999999>. Done.",
+        em.accumulated_text());
+    TEST_ASSERT_MSG(log.find("tool_call parse failed") == std::string::npos, log);
+
+    // Malformed `<function DECLARED_TOOL>` syntax still triggers detection and parses.
+    SseEmitter call_em(ApiFormat::OPENAI_CHAT, "req_space_fn", "luceqwen4-35b-fast", 10, tools, nullptr);
+    call_em.emit_start();
+    for (const char * tok : {
+             "Running.\n<funct", "ion ipython>\n<parameter=code>\nprint(1)\n</parameter>\n</function>"}) {
+        for (const auto & e : call_em.emit_token(tok)) (void) e;
+    }
+    for (const auto & e : call_em.emit_finish(20)) (void) e;
+    TEST_ASSERT(call_em.tool_calls().size() == 1);
+    if (!call_em.tool_calls().empty()) {
+        TEST_ASSERT(call_em.tool_calls()[0].name == "ipython");
+        TEST_ASSERT(json::parse(call_em.tool_calls()[0].arguments)["code"] == "print(1)");
+    }
 }
 
 #if !defined(_WIN32)  // socketpair(), poll(), MSG_DONTWAIT
@@ -24075,6 +24815,123 @@ TEST_CASE(ServerUnitFixture, test_tool_checks_streaming_multipass_continues_live
         TEST_ASSERT(calls.size() == 1);
         TEST_ASSERT(calls[0]["function"]["name"] == "write");
         TEST_ASSERT(fr == "tool_calls");
+    }
+}
+
+TEST_CASE(ServerUnitFixture, test_tool_checks_undeclared_tool_recovery_names_tool_retries_and_skips_final_check) {
+    ChatGoldenTokenizer tok("", kQwenControlTokens, kQwenUserDefinedTokens);
+    Tokenizer & t = tok.tokenizer;
+
+    const auto turn = [&](const std::string & text) {
+        auto ids = t.encode(text);
+        ids.push_back(t.eos_chat_id());
+        return ids;
+    };
+    const json tools = {{{"type", "function"},
+        {"function", {{"name", "ipython"},
+                      {"parameters", {{"type", "object"},
+                                      {"properties", {{"code", {{"type", "string"}}}}}}}}}}};
+    // Include prior tool history so needs_final_check() would fire on a final text/empty reply.
+    const json history_msgs = json::array({
+        {{"role", "user"}, {"content", "Run the batch and finish."}},
+        {{"role", "assistant"}, {"content", ""},
+         {"tool_calls", json::array({{{"id", "c1"}, {"type", "function"},
+                          {"function", {{"name", "ipython"}, {"arguments", "{\"code\":\"1+1\"}"}}}}})}},
+        {{"role", "tool"}, {"tool_call_id", "c1"}, {"content", "2"}},
+    });
+
+    const auto run_req = [&](std::vector<std::vector<int32_t>> replies,
+                             std::vector<std::string> & decoded_prompts) {
+        auto owner = std::make_unique<QueuedScriptedBackend>();
+        QueuedScriptedBackend & backend = *owner;
+        backend.replies = std::move(replies);
+        LuceEngine engine(std::move(owner));
+        ServerConfig config;
+        config.arch = "qwen35";
+        config.max_ctx = 32768;
+        config.prefix_cache_cap = 0;
+        config.chat_codec = "qwen4";
+        HttpServer server(engine, t, config);
+        server.set_chat_format(chat_format_for_arch(config.arch));
+        TEST_ASSERT(SchedulerTestHarness::start_worker(server));
+        const json body = {
+            {"model", "test"},
+            {"max_tokens", 128},
+            {"stream", false},
+            {"tools", tools},
+            {"messages", history_msgs},
+        };
+        int sockets[2] = {-1, -1};
+        TEST_ASSERT(socketpair(AF_UNIX, SOCK_STREAM, 0, sockets) == 0);
+        TEST_ASSERT(SchedulerTestHarness::route_body(server, sockets[0], "/v1/chat/completions", body.dump()));
+        close(sockets[0]);
+        std::string wire;
+        char buf[4096];
+        for (ssize_t n; (n = read(sockets[1], buf, sizeof(buf))) > 0;) wire.append(buf, (size_t) n);
+        close(sockets[1]);
+        decoded_prompts.clear();
+        for (const auto & p : backend.prompts) decoded_prompts.push_back(t.decode(p));
+        const size_t at = wire.find("\r\n\r\n");
+        return at == std::string::npos ? json() : json::parse(wire.substr(at + 4), nullptr, false);
+    };
+
+    // Case 1: Undeclared `rlm.end_turn` -> retry note names `rlm.end_turn` and `ipython` and recovers.
+    {
+        std::vector<std::string> prompts;
+        const json resp = run_req({
+            turn("Done.</think><tool_call>\n<function=rlm.end_turn>\n</function>\n</tool_call>"),
+            turn("Use ipython.</think><tool_call>\n<function=ipython>\n<parameter=code>\nrlm.end_turn()\n</parameter>\n</function>\n</tool_call>"),
+        }, prompts);
+        TEST_ASSERT_MSG(prompts.size() == 2, resp.dump());
+        TEST_ASSERT_MSG(prompts[1].find("tried to call rlm.end_turn") != std::string::npos, prompts[1]);
+        TEST_ASSERT_MSG(prompts[1].find("ipython") != std::string::npos, prompts[1]);
+        TEST_ASSERT_MSG(resp["choices"][0]["finish_reason"] == "tool_calls", resp.dump());
+        TEST_ASSERT_MSG(resp["choices"][0]["message"]["tool_calls"][0]["function"]["name"] == "ipython", resp.dump());
+    }
+
+    // Case 2: Pass 1 and Retry 1 both drop calls -> Retry 2 updates the note and recovers.
+    {
+        std::vector<std::string> prompts;
+        const json resp = run_req({
+            turn("Try 1.</think><tool_call>\n<function=rlm.end_turn>\n</function>\n</tool_call>"),
+            turn("Try 2.</think><tool_call>\n<function=rlm.finish>\n</function>\n</tool_call>"),
+            turn("Try 3.</think><tool_call>\n<function=ipython>\n<parameter=code>\nprint('ok')\n</parameter>\n</function>\n</tool_call>"),
+        }, prompts);
+        TEST_ASSERT_MSG(prompts.size() == 3, resp.dump());
+        TEST_ASSERT_MSG(prompts[1].find("rlm.end_turn") != std::string::npos, prompts[1]);
+        TEST_ASSERT_MSG(prompts[2].find("rlm.finish") != std::string::npos, prompts[2]);
+        TEST_ASSERT_MSG(resp["choices"][0]["finish_reason"] == "tool_calls", resp.dump());
+        TEST_ASSERT_MSG(resp["choices"][0]["message"]["tool_calls"][0]["function"]["name"] == "ipython", resp.dump());
+    }
+
+    // Case 3: Retry 1 returns an empty reply -> rejected, Retry 2 recovers with valid call.
+    {
+        std::vector<std::string> prompts;
+        const json resp = run_req({
+            turn("Try 1.</think><tool_call>\n<function=rlm.end_turn>\n</function>\n</tool_call>"),
+            turn("Just thinking without closing."),
+            turn("Try 3.</think><tool_call>\n<function=ipython>\n<parameter=code>\nprint('recovered')\n</parameter>\n</function>\n</tool_call>"),
+        }, prompts);
+        TEST_ASSERT_MSG(prompts.size() == 3, resp.dump());
+        TEST_ASSERT_MSG(resp["choices"][0]["finish_reason"] == "tool_calls", resp.dump());
+        TEST_ASSERT_MSG(resp["choices"][0]["message"]["tool_calls"][0]["function"]["name"] == "ipython", resp.dump());
+    }
+
+    // Case 4: All dropped-call retries fail -> must NOT invoke kFinalNote on the suppressed empty reply.
+    {
+        std::vector<std::string> prompts;
+        const json resp = run_req({
+            turn("Try 1.</think><tool_call>\n<function=rlm.end_turn>\n</function>\n</tool_call>"),
+            turn("Try 2.</think><tool_call>\n<function=rlm.end_turn>\n</function>\n</tool_call>"),
+            turn("Try 3.</think><tool_call>\n<function=rlm.end_turn>\n</function>\n</tool_call>"),
+            turn("Unexpected final check.</think>Should never run."),
+        }, prompts);
+        TEST_ASSERT_MSG(prompts.size() == 1 + tool_checks::kDroppedCallRetries,
+                        "expected no kFinalNote pass; got " + std::to_string(prompts.size()));
+        for (const auto & p : prompts) {
+            TEST_ASSERT_MSG(p.find(tool_checks::kFinalNote) == std::string::npos, p);
+        }
+        TEST_ASSERT_MSG(tool_checks::empty_reply(resp), resp.dump());
     }
 }
 
@@ -24750,6 +25607,106 @@ TEST_CASE(ServerUnitFixture, test_emitter_incremental_tool_split_qwen_function_h
     TEST_ASSERT_MSG(before_fin.find("echo hi") != std::string::npos, before_fin);
     (void) em.emit_finish(12);
     TEST_ASSERT(em.tool_calls().size() == 1);
+}
+
+// Batched Qwen calls where </tool_call> is omitted between </function> and the
+// next <tool_call> must still terminate call 1 cleanly and stream both calls.
+TEST_CASE(ServerUnitFixture, test_emitter_incremental_qwen_missing_tool_call_close_between_batched_calls) {
+    const json tools = weather_tools();
+    SseEmitter em(ApiFormat::OPENAI_CHAT, "req_qwen_missing_close", "test-model", 10, tools, nullptr);
+    (void) em.emit_start();
+    for (const char * p : {
+             "<tool_call>\n<function=terminal>\n<parameter=command>\necho first\n</parameter>\n</function>\n",
+             "<tool", "_call>\n<function=terminal>\n<parameter=command>\necho second\n</parameter>\n</function>\n</tool_call>"}) {
+        (void) em.emit_token(p);
+    }
+    (void) em.emit_finish(24);
+    TEST_ASSERT_MSG(em.tool_calls().size() == 2, std::to_string(em.tool_calls().size()));
+    if (em.tool_calls().size() == 2) {
+        TEST_ASSERT(em.tool_calls()[0].name == "terminal");
+        TEST_ASSERT(json::parse(em.tool_calls()[0].arguments)["command"] == "echo first");
+        TEST_ASSERT(em.tool_calls()[1].name == "terminal");
+        TEST_ASSERT(json::parse(em.tool_calls()[1].arguments)["command"] == "echo second");
+    }
+}
+
+// With token-boundary thinking (Qwen4), an unclosed tool tag quoted inside
+// <think> must not hide the real </think> boundary token from emit_finish().
+TEST_CASE(ServerUnitFixture, test_emitter_think_close_token_recovers_after_unclosed_tool_tag_in_reasoning) {
+    const auto codec = make_chat_codec("qwen4");
+    TEST_ASSERT(codec != nullptr);
+    const json tools = json::array({
+        {{"type", "function"},
+         {"function", {{"name", "ipython"},
+                       {"parameters", {{"type", "object"},
+                                       {"properties", {{"code", {{"type", "string"}}}}}}}}}}
+    });
+
+    // 1. Unclosed <tool_call> in thinking + real </think> token + plain answer.
+    {
+        StderrCapture capture;
+        SseEmitter em(ApiFormat::OPENAI_CHAT, "req_unclosed_think_prose", "luceqwen4-35b-fast",
+                      10, tools, nullptr, {}, /*started_in_thinking=*/true);
+        em.set_chat_codec(codec.get());
+        em.set_think_tags_are_tokens(true);
+        (void) em.emit_start();
+        (void) em.emit_token("I should not emit <tool_call> here, even with literal ");
+        (void) em.emit_token("</think>");  // literal text, NOT boundary token
+        (void) em.emit_token(" in my thought.");
+        (void) em.emit_token("</think>", /*think_tag=*/true);
+        (void) em.emit_token("Final answer after thinking.");
+        (void) em.emit_finish(5);
+        const std::string log = capture.str();
+        TEST_ASSERT(em.tool_calls().empty());
+        TEST_ASSERT(!em.dropped_tool_call());
+        TEST_ASSERT_MSG(em.reasoning_text() ==
+            "I should not emit <tool_call> here, even with literal </think> in my thought.",
+            em.reasoning_text());
+        TEST_ASSERT_MSG(em.accumulated_text() == "Final answer after thinking.",
+                        em.accumulated_text());
+        TEST_ASSERT(em.first_content_token_index() == 4);
+        TEST_ASSERT(em.reasoning_token_count() == 4);
+        TEST_ASSERT(em.content_token_count() == 1);
+        TEST_ASSERT_MSG(log.find("tool_call parse failed") == std::string::npos, log);
+    }
+
+    // 2. Unclosed <function=ipython> in thinking + real </think> token + real Qwen4 call ->
+    //    must parse cleanly via codec with no heuristic fallback and no duplicate tool calls.
+    {
+        StderrCapture capture;
+        SseEmitter em(ApiFormat::OPENAI_CHAT, "req_unclosed_think_call", "luceqwen4-35b-fast",
+                      10, tools, nullptr, {}, /*started_in_thinking=*/true);
+        em.set_chat_codec(codec.get());
+        em.set_think_tags_are_tokens(true);
+        (void) em.emit_start();
+        (void) em.emit_token("Let me invoke <function=ipython> next.");
+        (void) em.emit_token("</think>", /*think_tag=*/true);
+        (void) em.emit_token("\n<tool_call>\n<function=ipython>\n<parameter=code>\nprint(42)\n</parameter>\n</function>\n</tool_call>");
+        (void) em.emit_finish(3);
+        const std::string log = capture.str();
+        TEST_ASSERT_MSG(em.tool_calls().size() == 1, std::to_string(em.tool_calls().size()));
+        TEST_ASSERT(em.tool_calls()[0].name == "ipython");
+        TEST_ASSERT(json::parse(em.tool_calls()[0].arguments)["code"] == "print(42)");
+        TEST_ASSERT_MSG(em.reasoning_text() == "Let me invoke <function=ipython> next.",
+                        em.reasoning_text());
+        TEST_ASSERT(em.accumulated_text().empty());
+        TEST_ASSERT_MSG(log.find("not in the qwen4/1 template's format") == std::string::npos, log);
+    }
+
+    // 3. Complete drafted call in thinking followed by real </think> and nothing else still executes.
+    {
+        SseEmitter em(ApiFormat::OPENAI_CHAT, "req_drafted_only", "luceqwen4-35b-fast",
+                      10, tools, nullptr, {}, /*started_in_thinking=*/true);
+        em.set_chat_codec(codec.get());
+        em.set_think_tags_are_tokens(true);
+        (void) em.emit_start();
+        (void) em.emit_token("Drafting <tool_call>\n<function=ipython>\n<parameter=code>\n1+1\n</parameter>\n</function>\n</tool_call>");
+        (void) em.emit_token("</think>", /*think_tag=*/true);
+        (void) em.emit_finish(2);
+        TEST_ASSERT_MSG(em.tool_calls().size() == 1, std::to_string(em.tool_calls().size()));
+        TEST_ASSERT(em.tool_calls()[0].name == "ipython");
+        TEST_ASSERT(json::parse(em.tool_calls()[0].arguments)["code"] == "1+1");
+    }
 }
 
 // DeepSeek DSML token ending right after "<｜DSML｜ " must set

@@ -7,6 +7,7 @@
 #include "common/kvflash_scorer.h"
 #include "common/layer_split_backend.h"
 #include "common/layer_split_kvflash.h"
+#include "common/lora_spec.h"
 #include "common/dflash/dflash_feature_ring.h"
 #include "layer_split_types.h"
 #include "placement/placement_config.h"
@@ -19,6 +20,7 @@
 
 #include "ggml-backend.h"
 
+#include <array>
 #include <memory>
 #include <optional>
 #include <random>
@@ -30,6 +32,7 @@ namespace luce::common {
 struct Qwen35LayerSplitAdapterConfig {
     std::string target_path;
     std::optional<std::string> draft_path;
+    std::vector<LoraAdapterSpec> loras;
     DevicePlacement device;
     int draft_gpu = 0;
     RemoteDraftConfig remote_draft;
@@ -92,6 +95,9 @@ public:
     DFlashTarget * dflash_target() override;
     bool supports_remote_draft() const override { return true; }
     bool pflash_gives_candidate_scores() const override { return true; }
+    std::vector<std::array<uint8_t, 20>> lora_content_digests() const override {
+        return lora_digests_;
+    }
 
     void shutdown() override;
 
@@ -160,6 +166,7 @@ private:
     std::mt19937_64 sampler_rng_{std::random_device{}()};
     std::unique_ptr<DFlashTarget> dflash_target_;
     std::vector<float> prefill_last_logits_;
+    std::vector<std::array<uint8_t, 20>> lora_digests_;
 };
 
 }  // namespace luce::common

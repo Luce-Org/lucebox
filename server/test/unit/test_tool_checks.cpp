@@ -247,6 +247,23 @@ static void test_note() {
     CHECK(next["messages"][2]["content"] == kReplanNote);
 }
 
+static void test_dropped_call_note() {
+    const json request = {{"tools", tools()}};
+    const std::string generic = dropped_call_note(request);
+    CHECK(generic.find("not available in this session") != std::string::npos);
+    CHECK(generic.find("get_order, send_email") != std::string::npos);
+    CHECK(generic.find("run it through that tool instead") == std::string::npos);
+
+    const std::string specific = dropped_call_note(request, {"rlm.end_turn", "rlm.end_turn", ""});
+    CHECK(specific.find("tried to call rlm.end_turn, which is not available in this session.") != std::string::npos);
+    CHECK(specific.find("rlm.end_turn, rlm.end_turn") == std::string::npos);
+    CHECK(specific.find("get_order, send_email") != std::string::npos);
+    CHECK(specific.find("run it through that tool instead") != std::string::npos);
+
+    const std::string plural = dropped_call_note(request, {"foo", "bar"});
+    CHECK(plural.find("tried to call foo, bar, which are not available in this session.") != std::string::npos);
+}
+
 static void test_sse() {
     json response = {
         {"id", "chatcmpl-1"}, {"object", "chat.completion"}, {"created", 7}, {"model", "m"},
@@ -369,6 +386,7 @@ int main() {
     test_final_check();
     test_fresh_calls();
     test_note();
+    test_dropped_call_note();
     test_sse();
     test_sse_live_reasoning_flags_and_finish_details();
     std::printf("test_tool_checks: %d checks passed\n", g_checks);

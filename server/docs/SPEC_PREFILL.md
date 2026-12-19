@@ -20,23 +20,16 @@ single RTX 3090 (24 GB). No PyTorch at runtime.
 ## Build
 
 ```
-git submodule update --init --recursive
 mkdir build && cd build
 cmake -DCMAKE_CUDA_ARCHITECTURES=86 ..
-cmake --build . --target test_dflash test_flashprefill_kernels -- -j8
+cmake --build . --target test_dflash -- -j8
 ```
 
 Required:
-- CUDA Toolkit 12.0+ (sm_86 RTX 3090 is the reference target).
-- `git submodule update --init --recursive` to pull
-  `deps/Block-Sparse-Attention` (with cutlass). `deps/llama.cpp` is vendored
-  directly and keeps only the `ggml` subtree.
+- CUDA Toolkit 12.0+ (sm_86 RTX 3090 is the reference target). `deps/llama.cpp`
+  is vendored directly and keeps only the `ggml` subtree.
 
 CMake options:
-- `LUCE_ENABLE_BSA=ON` (default) — build the Block-Sparse-Attention
-  launcher for the FlashPrefill sparse forward, which Gemma 4's
-  sliding-window prefill uses. The PFlash scorer does not. Turn OFF on
-  sm<80.
 - `LUCE_FA_ALL_QUANTS=ON` (default) — compile ggml-cuda fattn for
   all KV-quant pairs (needed for asymmetric Q4_0 K + Q8_0 V cache). Off
   cuts build time ~3x but breaks the 128K target gen path.
@@ -44,8 +37,6 @@ CMake options:
 ## Runtime tunables
 
 PFlash's switches are listed in [PFlash configuration](PFLASH_CONFIGURATION.md).
-The `LUCE_FP_*` variables in `src/flashprefill.h` tune the FlashPrefill
-kernels, which the PFlash scorer does not run.
 
 ## Mixed backend placement
 
@@ -73,11 +64,6 @@ its own, no Python or Triton in the loop.
 
 ```
 src/
-  flashprefill.{h,cpp}         FlashPrefill C++ entry + dispatcher
-  flashprefill_kernels.cu       4 CUDA kernels (mean_K, score, select, sparse_fwd)
-  flashprefill_select.cpp       Host fallback for block_select (rarely used)
-  bsa_launcher.cu               BSA launcher: blockmask conversion + Flash_fwd_params
-  bsa_fwd_inst.cu               Single-TU instantiation of BSA's hdim128 kernel
   pflash/                  PFlash drafter (Qwen3.5-0.8B scorer) code
     qwen35_loader.cpp    GGUF → Qwen3.5-0.8B weights + scoring head + probe
     qwen35_drafter.{h,cpp}    block-15 head scorer + legacy running-max scorer
@@ -100,14 +86,11 @@ src/
     laguna_daemon.{h,cpp}       Laguna daemon protocol/runtime
   common/                       Shared runtime helpers
     sampler.{h,cpp}             Shared CPU sampler chain
-  kv_cache.cpp / kv_quant.cpp   Q4_0 KV cache + asymmetric quant
+    kv/kv_cache.cpp             KV cache + quantized KV helpers
 test/
-  test_dflash.cpp               daemon executable; supports
+  unit/test_dflash.cpp          daemon executable; supports
                                   `compress / generate / park / unpark / free drafter`
-  test_flashprefill_kernels.cpp parity tests for the 4 FP kernels
-  smoke_qwen3_forward.cpp  drafter forward smoke at S=8K-128K
+  smoke/smoke_qwen3_forward.cpp drafter forward smoke at S=8K-128K
 deps/
   llama.cpp/                    vendored ggml snapshot + extracted helpers (libllama not built)
-  Block-Sparse-Attention/       submodule (BSA + cutlass)
-  bsa_stubs/                    PyTorch ATen/c10 header shims (see its README)
 ```

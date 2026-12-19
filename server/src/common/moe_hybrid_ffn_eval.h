@@ -14,7 +14,6 @@
 #include "ggml-backend.h"
 
 #include <cstdint>
-#include <string>
 #include <vector>
 
 namespace luce::common {

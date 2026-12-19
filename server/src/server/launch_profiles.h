@@ -70,14 +70,29 @@ inline std::string_view launch_flag_name(std::string_view token) {
 }
 
 // Flags that select the same setting. A profile's --target-device yields to
-// an explicit --target-devices as well as to an explicit --target-device.
+// an explicit --target-devices as well as to an explicit --target-device, and
+// --ds4-expert-placement is an alias of --expert-placement.
 inline bool launch_flags_overlap(const std::string & a, const std::string & b) {
     const std::string_view fa = launch_flag_name(a);
     const std::string_view fb = launch_flag_name(b);
     auto target = [](std::string_view f) {
         return f == "--target-device" || f == "--target-devices";
     };
-    return fa == fb || (target(fa) && target(fb));
+    auto expert_placement = [](std::string_view f) {
+        return f == "--expert-placement" || f == "--ds4-expert-placement";
+    };
+    return fa == fb || (target(fa) && target(fb)) ||
+           (expert_placement(fa) && expert_placement(fb));
+}
+
+// Whether a profile targets a multi-GPU topology (via --expert-device or
+// --target-devices, matching exact flag names rather than --target-device).
+inline bool profile_is_multi_gpu(const LaunchProfile & profile) {
+    return std::any_of(profile.flags.begin(), profile.flags.end(),
+        [](const LaunchProfileFlag & entry) {
+            const std::string_view name = launch_flag_name(entry.flag);
+            return name == "--expert-device" || name == "--target-devices";
+        });
 }
 
 // The profiles of one model card, and the ones it applies by default.
@@ -392,6 +407,7 @@ struct KvflashRecallProfile {
     static constexpr int          recall_blocks    = 6;
     static constexpr int          select_unit      = 2;      // chunks per recall unit
     static constexpr int          preamble_rows    = 2048;   // pool rows reserved for pinned preamble (dynamic effective reserve)
+    static constexpr int          think_rewind     = 64;     // TF-Rewind buffered <think> queries; the qualified config (needs >1 slot)
 };
 
 // Startup line for the recall profile, rendered from the resolved environment
@@ -429,15 +445,16 @@ inline std::vector<LaunchProfileEnv> kvflash_recall_env(std::string_view arch) {
         {"LUCE_KVFLASH_RECALL_BLOCKS", std::to_string(P::recall_blocks)},
         {"LUCE_KVFLASH_SELECT_UNIT", std::to_string(P::select_unit)},
         {"LUCE_KVFLASH_PREAMBLE_ROWS", std::to_string(P::preamble_rows)},
+        {"LUCE_KVFLASH_THINK_REWIND", std::to_string(P::think_rewind)},
     };
 }
 
 // /props.kvflash.mode: the reselect mode the qwen35 backend resolves from LUCE_KVFLASH_PREFILL_RESELECT
 // and LUCE_KVFLASH_POLICY. Empty = recall off.
 inline std::string kvflash_recall_mode(std::string_view arch, const std::string & reselect,
-                                       const std::string & policy, const std::string & scorer) {
+                                       const std::string & policy) {
     const int mode = arch == "qwen35"
-        ? luce::common::kvflash_reselect_mode(std::atoi(reselect.c_str()), policy != "lru", scorer.c_str(), nullptr) : 0;
+        ? luce::common::kvflash_reselect_mode(std::atoi(reselect.c_str()), policy != "lru", nullptr) : 0;
     return mode ? "prefill-reselect=" + std::to_string(mode) : "";
 }
 
@@ -586,10 +603,14 @@ inline std::string dropped_profile_flag(const std::string & token) {
 // Profile flags the command line has not already set or dropped, flattened
 // into argv tokens. `given` holds the tokens of the model block the profile
 // applies to; `dropped` the flags its --no-<flag> tokens leave out.
+// `by_default` is true for an auto-applied default profile, whose fixed
+// `--expert-device` / `--draft-device` yield to `--target-device auto`; an
+// explicit `--profile` keeps its qualified multi-GPU `--expert-device`.
 inline std::vector<std::string> launch_profile_args(
     const LaunchProfile & profile,
     const std::vector<std::string> & given,
-    const std::set<std::string> & dropped = {})
+    const std::set<std::string> & dropped = {},
+    bool by_default = false)
 {
     // --draft-block-size reshapes a drafter loaded in process (--draft without
     // --draft-ipc-bin), and the engine refuses it otherwise; a profile sets it
@@ -598,9 +619,24 @@ inline std::vector<std::string> launch_profile_args(
         return std::find(given.begin(), given.end(), flag) != given.end();
     };
     const bool local_drafter = has("--draft") && !has("--draft-ipc-bin");
+    const bool multi_gpu_profile = profile_is_multi_gpu(profile);
+    bool target_auto = false;
+    bool target_list = false;
+    for (size_t i = 0; i < given.size(); ++i) {
+        const std::string_view tok = given[i];
+        const std::string_view name = launch_flag_name(tok);
+        if (name == "--target-devices") {
+            target_list = true;
+        } else if (tok == "--target-device=auto" ||
+                   (tok == "--target-device" && i + 1 < given.size() && given[i + 1] == "auto")) {
+            target_auto = true;
+        }
+    }
     std::vector<std::string> out;
     for (const LaunchProfileFlag & entry : profile.flags) {
         if (entry.flag == "--draft-block-size" && !local_drafter) continue;
+        if (entry.flag == "--expert-device" && (target_list || (target_auto && by_default))) continue;
+        if (entry.flag == "--draft-device" && target_auto && (by_default || !multi_gpu_profile)) continue;
         bool explicit_flag = std::any_of(dropped.begin(), dropped.end(),
             [&](const std::string & flag) { return launch_flags_overlap(flag, entry.flag); });
         for (const std::string & token : given) {

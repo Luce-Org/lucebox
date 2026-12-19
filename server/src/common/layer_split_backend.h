@@ -52,6 +52,7 @@ public:
     virtual DFlashTarget * dflash_target() { return nullptr; }
     virtual bool supports_remote_draft() const { return false; }
     virtual bool pflash_gives_candidate_scores() const { return false; }
+    virtual std::vector<std::array<uint8_t, 20>> lora_content_digests() const { return {}; }
 
     virtual const char * default_compress_drafter_path() const { return ""; }
     virtual ModelBackend::CompressResult
@@ -128,6 +129,10 @@ public:
     bool supports_remote_draft() const override;
     bool pflash_gives_candidate_scores() const override {
         return adapter_ && adapter_->pflash_gives_candidate_scores();
+    }
+    std::vector<std::array<uint8_t, 20>> lora_content_digests() const override {
+        return adapter_ ? adapter_->lora_content_digests()
+                        : std::vector<std::array<uint8_t, 20>>{};
     }
 
     void shutdown() override;

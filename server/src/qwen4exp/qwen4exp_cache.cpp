@@ -410,6 +410,7 @@ void free_qwen4exp_cache(Qwen4ExpCache & c) {
     c.full_layer_ids.clear();
     c.linear_layer_ids.clear();
     c.ple_prev.clear();
+    c.rope.clear();
     c.cur_pos = 0;
     c.max_ctx = 0;
     c.kv_dirty_rows = std::numeric_limits<int>::max();
@@ -454,6 +455,7 @@ void reset_qwen4exp_state(ggml_backend_t backend, Qwen4ExpCache & c, bool skip_z
     c.recall_capture = false;
     c.kv_bucket_base = 0;
     c.ple_prev.clear();
+    c.rope.clear();
 }
 
 namespace {
@@ -659,6 +661,7 @@ bool save_qwen4exp_snapshot(ggml_backend_t backend, ggml_backend_t store, const 
     s.mtp_prev_pos = save_mtp ? c.mtp_prev_pos : -1;
     s.kv_bucket_base = c.kv_bucket_base;
     s.ple_prev = c.ple_prev;
+    s.rope = c.rope;
     return true;
 }
 
@@ -811,6 +814,7 @@ bool restore_qwen4exp_snapshot(ggml_backend_t backend, const Qwen4ExpSnapshot & 
     c.mtp_prev_pos = mtp ? s.mtp_prev_pos : -1;   // no draft state: its request decodes without drafts
     c.kv_bucket_base = s.kv_bucket_base;
     c.ple_prev = s.ple_prev;
+    c.rope = s.rope;
     c.spec_pos = -1;
     c.spec_tokens = 0;
     // Restore KVFlash pager state: CoW archive restores exact pool + host chunks; identity snapshots sync identity.
@@ -868,6 +872,7 @@ bool drop_qwen4exp_snapshot_rows(const Qwen4ExpCache & c, Qwen4ExpSnapshot & s) 
     kept.ple_prev = std::move(s.ple_prev);
     kept.tokens = std::move(s.tokens);
     kept.logits = std::move(s.logits);
+    kept.rope = std::move(s.rope);
     free_qwen4exp_snapshot(s);
     s = std::move(kept);
     return true;
@@ -912,7 +917,8 @@ std::string qwen4exp_disk_layout(const Qwen4ExpCache & c) {
 // `take`: export_qwen4exp_snapshot's snapshot, handed over (take_qwen4exp_snapshot).
 static OwnedSnapshot qwen4exp_disk_form(const std::string & layout, const Qwen4ExpSnapshot & s,
                                         Qwen4ExpSnapshot * take) {
-    if (layout.empty() || !s.ctx || !s.buf || s.state_only || s.rows_in_pager || s.kvflash_snap || s.cur_pos <= 0) return {};
+    if (layout.empty() || !s.ctx || !s.buf || s.state_only || s.rows_in_pager || s.kvflash_snap ||
+        s.cur_pos <= 0 || s.rope.active()) return {};
     const size_t size = ggml_backend_buffer_get_size(s.buf);
     auto * base = (uint8_t *) ggml_backend_buffer_get_base(s.buf);
     std::vector<int32_t> meta = {kQwen4ExpDiskVersion, s.cur_pos, s.indexer_blocks, s.mtp ? 1 : 0, s.mtp_prev_pos};

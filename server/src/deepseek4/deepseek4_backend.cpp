@@ -75,8 +75,10 @@ private:
     friend class DeepSeek4Backend;
     DeepSeek4ImagePrompt(const DeepSeek4Backend * owner,
                         vision::PreparedImagePrompt prepared,
-                        std::vector<EncodedImage> encoded)
-        : owner_(owner), prepared_(std::move(prepared)), encoded_(std::move(encoded)) {
+                        std::vector<EncodedImage> encoded,
+                        size_t max_images)
+        : owner_(owner), prepared_(std::move(prepared)), encoded_(std::move(encoded)),
+          max_images_(max_images) {
         for (const auto & image : prepared_.images) spans_.push_back(image.layout.span);
     }
 
@@ -92,7 +94,7 @@ private:
             [&](const int32_t * ids, size_t n, float * rows) {
                 return n <= size_t(std::numeric_limits<int>::max()) &&
                     embedder.embed(ids, int(n), rows);
-            }, result, error);
+            }, result, error, max_images_);
         if (ok) std::copy(result.begin(), result.end(), output);
         return ok;
     }
@@ -165,6 +167,7 @@ private:
     const DeepSeek4Backend * const owner_;
     const vision::PreparedImagePrompt prepared_;
     const std::vector<EncodedImage> encoded_;
+    const size_t max_images_;
     std::vector<vision::TokenSpan> spans_;
     mutable std::vector<std::vector<float>> materialized_;
     mutable std::mutex stream_mutex_;
@@ -834,28 +837,7 @@ static void log_ds4_expert_memory_info(const char * tag,
 }
 
 static uint64_t estimate_ds4_cache_bytes(const DeepSeek4Weights & w, int max_ctx) {
-    size_t total_bytes = 0;
-    for (int il = 0; il < w.n_layer; ++il) {
-        const DeepSeek4LayerGeometry g = deepseek4_layer_geometry(w, il);
-        total_bytes += (size_t) g.raw_rows * (size_t) g.head_dim * sizeof(uint16_t);
-        if (!g.has_comp) continue;
-        const size_t comp_cap = (size_t) g.comp_capacity(max_ctx);
-        total_bytes += comp_cap * (size_t) g.head_dim * sizeof(uint16_t);
-        if (g.has_comp_state()) {
-            total_bytes += (size_t) g.comp_state_rows * (size_t) g.comp_width * sizeof(float) * 2;
-        }
-        if (g.has_index) {
-            // index_comp_kv is per-head. The full multi-head width lives
-            // only in fixed-size state scratch and does not scale with context.
-            total_bytes += comp_cap * (size_t) g.index_dim * sizeof(uint16_t);
-            if (g.has_index_state()) {
-                total_bytes += (size_t) g.index_state_rows * (size_t) g.index_state_width * sizeof(float) * 2;
-            }
-        }
-    }
-
-    total_bytes += (size_t) w.n_hc * (size_t) w.n_embd * sizeof(float);
-    return total_bytes;
+    return deepseek4_estimate_cache_bytes(w, max_ctx);
 }
 
 static void fill_prefix_hot_placement(const DeepSeek4Weights & w,
@@ -992,7 +974,8 @@ static bool compute_ds4_hybrid_budget_info(const DeepSeek4Weights & w,
                                            bool all_cold,
                                            bool with_vision,
                                            Ds4HybridBudgetInfo & out,
-                                           std::string * err) {
+                                           std::string * err,
+                                           uint64_t lora_bytes = 0) {
     out = {};
     if (!backend || !ggml_backend_get_device(backend)) {
         if (err) *err = "target backend has no device";
@@ -1011,6 +994,11 @@ static bool compute_ds4_hybrid_budget_info(const DeepSeek4Weights & w,
 
     out.core_bytes = moe_hybrid_core_bytes_from_memory(
         "deepseek4", out.gpu_free, out.gpu_total);
+    if (lora_bytes > 0) {
+        out.core_bytes = (out.core_bytes > UINT64_MAX - lora_bytes)
+            ? UINT64_MAX
+            : (out.core_bytes + lora_bytes);
+    }
     out.kv_bytes = kv_bytes;
     // Leave the same free-memory floor required by check_device_headroom()
     // after load, even when LUCE_EXPERT_BUDGET_MB does not cap the hot set.
@@ -1063,13 +1051,6 @@ static MoeHybridConfig make_ds4_parent_worker_cfg(const DeepSeek4Weights & w) {
     return cfg;
 }
 
-static MoeHybridConfig make_ds4_parent_cpu_tail_cfg(const DeepSeek4Weights & w) {
-    MoeHybridConfig cfg = make_ds4_parent_worker_cfg(w);
-    cfg.materialize_hot_experts = false;
-    cfg.materialize_cold_experts = true;
-    cfg.cold_expert_backend = MoeHybridColdBackend::Cpu;
-    return cfg;
-}
 
 static MoeLayerDesc make_ds4_expert_layer_desc(const DeepSeek4Layer & layer) {
     MoeLayerDesc desc;
@@ -1178,6 +1159,10 @@ bool DeepSeek4Backend::set_cluster(const cluster::ClusterConfig * cfg,
         cluster_.reset();
         cache_.cluster_rt = nullptr;
         return true;
+    }
+    if (!cfg_.loras.empty()) {
+        std::fprintf(stderr, "[deepseek4] --lora is not supported in cluster mode\n");
+        return false;
     }
     if (comm && (comm->size() != cfg->size || comm->rank() != cfg->rank)) {
         std::fprintf(stderr,
@@ -1390,7 +1375,7 @@ ImagePrepareStatus DeepSeek4Backend::prepare_images(
         return ImagePrepareStatus::invalid;
     }
     try {
-        if (images.size() > MAX_REQUEST_IMAGES) {
+        if (exceeds_request_image_limit(images.size(), cfg_.max_request_images)) {
             error = "too many images in request";
             return ImagePrepareStatus::invalid;
         }
@@ -1420,11 +1405,13 @@ ImagePrepareStatus DeepSeek4Backend::prepare_images(
         limits.context_capacity = context_capacity;
         limits.output_reserve = output_reserve;
         limits.max_expanded_tokens = std::min(context_capacity, vision::MAX_PREPARED_PROMPT_TOKENS);
+        limits.max_images = cfg_.max_request_images;
         auto prepared = vision::prepare_image_prompt(tokens, patches, limits, {}, image_recipe());
         if (!prepared) { error = prepared.message; return ImagePrepareStatus::invalid; }
         auto binding = std::shared_ptr<DeepSeek4ImagePrompt>(
-            new DeepSeek4ImagePrompt(this, std::move(prepared), std::move(images)));
+            new DeepSeek4ImagePrompt(this, std::move(prepared), std::move(images), cfg_.max_request_images));
         if (!vision::valid_image_spans(binding->spans(), binding->prepared_.tokens.size(),
+                                       cfg_.max_request_images,
                                        vision::max_image_block_tokens(deepseek4_is_v41(w_)))) {
             error = "invalid prepared image spans";
             return ImagePrepareStatus::invalid;
@@ -1498,6 +1485,7 @@ bool DeepSeek4Backend::begin_staged_prefill(StagedPrefill & item, const DeepSeek
     }
     reset_deepseek4_cache(*item.staging);
     item.staging->prefill_mode = PrefillAttentionMode::Sparse;
+    item.staging->max_request_images = cfg_.max_request_images;
     item.done = item.restored = 0;
     if (from) {
         if (!deepseek4_snapshot_restore(*from, *item.staging, rows_from)) {
@@ -1843,7 +1831,7 @@ void DeepSeek4Backend::encode_worker_loop() {
                         [this](const vision::PromptImage & image, vision::ImageRaster & raster,
                                std::string & encode_error) {
                             return encode_one_image(image, raster, encode_error);
-                        }, cancelled, one, error) && one.size() == 1;
+                        }, cancelled, one, error, cfg_.max_request_images) && one.size() == 1;
                 if (ok) images->publish_image(i, std::move(one.front()));
             }
         } catch (const std::exception & e) {
@@ -1968,7 +1956,7 @@ bool DeepSeek4Backend::materialize_images(const std::shared_ptr<const DeepSeek4I
                 [this](const vision::PromptImage & image, vision::ImageRaster & raster,
                        std::string & encode_error) {
                     return encode_one_image(image, raster, encode_error);
-                }, [&] { return io.is_cancelled(); }, rows, error)) return false;
+                }, [&] { return io.is_cancelled(); }, rows, error, cfg_.max_request_images)) return false;
         std::lock_guard<std::mutex> lock(images.stream_mutex_);
         images.materialized_ = std::move(rows);
         images.ready_ = images.materialized_.size();
@@ -1993,7 +1981,16 @@ bool DeepSeek4Backend::init_single_gpu_vision() {
     vision::ImageAdmissionReserves reserves;
     reserves.primary_domain = properties.integrated || std::getenv("GGML_CUDA_ENABLE_UNIFIED_MEMORY")
         ? vision::ImageMemoryDomain::HostShared : vision::ImageMemoryDomain::Dedicated;
-    reserves.primary_future_bytes = estimate_ds4_cache_bytes(w_, cfg_.max_ctx > 0 ? cfg_.max_ctx : 8192) +
+    const int admit_ctx = cfg_.max_ctx > 0 ? cfg_.max_ctx : 8192;
+    DeepSeek4PrimaryKvPlan kv_plan;
+    if (!deepseek4_plan_primary_kv_bytes(
+            w_, admit_ctx, cfg_.paged_attention, cfg_.max_concurrency,
+            cfg_.kv_pool_tokens > 0 ? (uint64_t) cfg_.kv_pool_tokens : 0,
+            /*with_vision=*/true, cfg_.prefill_mode, kv_plan)) {
+        std::fprintf(stderr, "[deepseek4] failed to plan KV memory for image admission\n");
+        return false;
+    }
+    reserves.primary_future_bytes = kv_plan.required_bytes +
         (vision_backend_ ? 0 : vision::SCRATCH_RESERVATION) + 256ULL * 1024 * 1024;
     uint64_t free_bytes = 0;
     std::string error;
@@ -2324,15 +2321,35 @@ static uint64_t ds4_stream_cache_request_bytes() {
     return (uint64_t) 4608 << 20;
 }
 
+static bool ds4_has_mix_experts(const DeepSeek4Weights & w) {
+    for (const auto & L : w.layers) {
+        for (const ggml_tensor * t : {L.ffn_gate_exps, L.ffn_up_exps, L.ffn_down_exps}) {
+            if (t && (t->type == GGML_TYPE_Q3_1_ROCMFP3_MIX ||
+                      t->type == GGML_TYPE_Q2_1_ROCMFP2_MIX)) {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
 // Replaces the uniform hot set with an explicit three-tier ownership: the
 // placement file (or the uniform placement when only protected experts are
-// given), protected experts pinned to the primary, fitted to the primary
-// budget (what the uniform placement spends) and the secondary device.
+// given, or when cold experts overflow the secondary device's carve and need
+// host-spill / storage streaming), protected experts pinned to the primary,
+// fitted to the primary budget (what the uniform placement spends) and the
+// secondary device.
 bool DeepSeek4Backend::apply_expert_ownership(bool secondary_owner, int secondary_gpu,
                                               MoeHybridConfig & hybrid_cfg) {
     if (!load_routing_adjustments()) return false;
-    if (cfg_.expert_placement_path.empty() && w_.protected_experts.empty()) return true;
+    const bool explicit_ownership =
+        !cfg_.expert_placement_path.empty() || !w_.protected_experts.empty();
+    if (!explicit_ownership && (!secondary_owner || cluster_)) return true;
 
+    // Match moe_hybrid_storage.cpp:71-76 (any non-empty value except "0").
+    const char * dup_raw = std::getenv("LUCE_MOE_DUPLICATE_HOT_ON_COLD");
+    const bool duplicate_hot_on_cold =
+        dup_raw && *dup_raw && std::strcmp(dup_raw, "0") != 0;
     std::vector<uint64_t> expert_bytes((size_t) w_.n_layer);
     for (int il = 0; il < w_.n_layer; ++il) {
         const DeepSeek4Layer & L = w_.layers[(size_t) il];
@@ -2340,14 +2357,52 @@ bool DeepSeek4Backend::apply_expert_ownership(bool secondary_owner, int secondar
                                      ggml_nbytes(L.ffn_down_exps)) / (uint64_t) w_.n_expert;
     }
     uint64_t primary_budget = 0;
+    uint64_t cold_need = 0;
     for (int il = 0; il < w_.n_layer; ++il) {
-        primary_budget += expert_bytes[(size_t) il] * (uint64_t) moe_placement_.hot_counts[(size_t) il];
+        const uint64_t hot = (uint64_t) moe_placement_.hot_counts[(size_t) il];
+        primary_budget += expert_bytes[(size_t) il] * hot;
+        const uint64_t cold_count = duplicate_hot_on_cold
+            ? (uint64_t) w_.n_expert
+            : ((uint64_t) w_.n_expert > hot ? (uint64_t) w_.n_expert - hot : 0);
+        cold_need += expert_bytes[(size_t) il] * cold_count;
     }
     uint64_t secondary_budget = 0;
     if (secondary_owner) {
         size_t free_bytes = 0, total_bytes = 0;
         ggml_backend_dev_memory(ggml_backend_get_device(expert_backend_), &free_bytes, &total_bytes);
         uint64_t carve_reserve = 4ULL << 30;   // compute buffers on the secondary
+        if (!explicit_ownership) {
+            // Keep the legacy all-resident path untouched when every cold
+            // expert already fits in the secondary device's carve; only enter
+            // host-spill / SSD-streaming demotion when they would overflow it.
+            // On an integrated APU, free_bytes (MemAvailable) omits the driver
+            // page pool, so prefer min(heap, uma_room) when available.
+            size_t carve_free = free_bytes;
+            if (secondary_gpu >= 0) {
+                size_t heap = 0, heap_total = 0, room = 0;
+                const bool have_heap =
+                    ggml_backend_cuda_get_device_room(secondary_gpu, &heap, &heap_total);
+                const bool have_uma = ggml_backend_cuda_get_uma_room(secondary_gpu, &room);
+                if (have_heap && have_uma) {
+                    carve_free = std::min(heap, room);
+                } else if (have_heap) {
+                    carve_free = std::min(carve_free, heap);
+                }
+            }
+            if (carve_free > carve_reserve && cold_need <= carve_free - carve_reserve) {
+                return true;
+            }
+            if (duplicate_hot_on_cold) {
+                std::fprintf(stderr,
+                    "[deepseek4] secondary device needs %.2f GiB for duplicated hot+cold experts "
+                    "(only %.2f GiB available after %.2f GiB reserve); unset "
+                    "LUCE_MOE_DUPLICATE_HOT_ON_COLD to enable host-spill/streaming\n",
+                    cold_need / 1073741824.0,
+                    (carve_free > carve_reserve ? carve_free - carve_reserve : 0) / 1073741824.0,
+                    carve_reserve / 1073741824.0);
+                return false;
+            }
+        }
         uint64_t host_bytes = 0;
         if (secondary_gpu >= 0) {
             // An integrated secondary also holds experts in locked host memory
@@ -2441,6 +2496,15 @@ bool DeepSeek4Backend::apply_expert_ownership(bool secondary_owner, int secondar
     const bool have_usage = usage_path && *usage_path && MoeHybridRoutingStats::load_csv(usage_path, usage, &err);
     if (!own.fit_budgets(expert_bytes, primary_budget, secondary_budget, have_usage ? &usage : nullptr, &err)) {
         std::fprintf(stderr, "[deepseek4] expert ownership: %s\n", err.c_str());
+        return false;
+    }
+    // Cluster ranks mark foreign experts as Stream; lines below reject any
+    // rank-local streamed expert regardless of weight type.
+    if (!cluster_ && own.count(MoeExpertOwnership::Stream) > 0 && ds4_has_mix_experts(w_)) {
+        std::fprintf(stderr,
+            "[deepseek4] %d mixed-codebook experts do not fit in primary/secondary memory and "
+            "cannot stream from storage (mixed ROCmFP decode tables require resident stacks)\n",
+            own.count(MoeExpertOwnership::Stream));
         return false;
     }
 
@@ -2679,6 +2743,15 @@ bool DeepSeek4Backend::load_model() {
         std::fprintf(stderr,
                      "[deepseek4] fused verifier F16 K/V unavailable with hybrid "
                      "expert placement; using F32 verifier attention\n");
+    }
+    if (!cfg_.loras.empty()) {
+        const auto target_map = build_deepseek4_lora_target_map(w_);
+        std::string lora_err;
+        if (!load_or_reload_lora_adapters(cfg_.loras, w_.arch, target_map, backend_,
+                                          w_.lora, lora_digests_, lora_err)) {
+            std::fprintf(stderr, "[deepseek4] LoRA load failed: %s\n", lora_err.c_str());
+            return false;
+        }
     }
     return true;
 }
@@ -3071,6 +3144,16 @@ bool DeepSeek4Backend::supports_batched_spec_feature_capture(
 
 bool DeepSeek4Backend::init() {
     if (cfg_.cluster.enabled() && !set_cluster(&cfg_.cluster, nullptr)) return false;
+    if (!cfg_.loras.empty()) {
+        const char * dense_tp = std::getenv("LUCE_DS4_DENSE_TP_MASK");
+        const bool dense_tp_enabled = dense_tp && std::atoi(dense_tp) > 0;
+        if (cluster_ || dense_tp_enabled) {
+            std::fprintf(stderr,
+                         "[deepseek4] --lora is not supported with cluster mode or "
+                         "LUCE_DS4_DENSE_TP_MASK\n");
+            return false;
+        }
+    }
     // --draft selects DSpark directly; LUCE_DS4_SPEC + LUCE_DS4_DRAFT remain
     // the environment spelling of the same request.
     spec_requested_ = !cfg_.draft_path.empty() || env_flag_enabled("LUCE_DS4_SPEC");
@@ -3192,10 +3275,12 @@ bool DeepSeek4Backend::init() {
             // slot. All of them are allocated now, so memory is committed at
             // startup rather than in the middle of a request.
             bool staged = create_deepseek4_cache(backend_, w_, max_ctx, cache_);
+            cache_.max_request_images = cfg_.max_request_images;
             image_staging_caches_.clear();
             for (int slot = 1; staged && slot < cfg_.max_concurrency; ++slot) {
                 auto cache = std::make_unique<DeepSeek4Cache>();
                 staged = create_deepseek4_cache(backend_, w_, max_ctx, *cache);
+                cache->max_request_images = cfg_.max_request_images;
                 if (staged) image_staging_caches_.push_back(std::move(cache));
             }
             if (!staged && vision_) {
@@ -3228,6 +3313,7 @@ bool DeepSeek4Backend::init() {
             return false;
         }
         cache_.prefill_mode = cfg_.prefill_mode;
+        cache_.max_request_images = cfg_.max_request_images;
     }
 
     if (env_flag_enabled("LUCE_DS4_MOE_TP") && !init_moe_tensor_parallel()) {
@@ -3398,6 +3484,11 @@ bool DeepSeek4Backend::init_streamed_expert_tier() {
             std::fprintf(stderr, "[deepseek4] streamed expert cache disabled: %s\n",
                          cache_opts.pool_bytes ? err.c_str() : "no room left on the device");
         }
+    }
+    if (hybrid->streams_cold_experts() && !hybrid->expert_cache && ds4_has_mix_experts(w_)) {
+        std::fprintf(stderr,
+            "[deepseek4] mixed-codebook experts cannot run on the uncached stream engine\n");
+        return false;
     }
     if (cfg_.paged_attention && hybrid->streams_cold_experts() && !hybrid->expert_cache) {
         std::fprintf(stderr,
@@ -3668,30 +3759,32 @@ bool DeepSeek4Backend::compute_uniform_hybrid_placement(const DeepSeek4Weights &
                                                        MoeHybridPlacement * decode_out,
                                                        std::string * err) const {
     if (decode_out) *decode_out = {};
-    uint64_t kv_bytes = cfg_.paged_attention
-        ? 0 : estimate_ds4_cache_bytes(w, max_ctx);
-    if (cfg_.paged_attention) {
-        uint32_t physical_blocks = 0;
-        DeepSeek4PagedCachePlan paged_plan;
-        if (!plan_deepseek4_paged_pool_blocks(
-                (uint32_t)max_ctx, (uint32_t)cfg_.max_concurrency,
-                cfg_.kv_pool_tokens > 0 ? (uint64_t)cfg_.kv_pool_tokens : 0,
-                physical_blocks) ||
-            !plan_deepseek4_paged_cache(
-                (uint32_t)w.head_dim, (uint32_t)w.n_indexer_head_dim,
-                (uint32_t)cfg_.max_concurrency, (uint32_t)max_ctx,
-                physical_blocks, deepseek4_layer_geometries(w), paged_plan) ||
-            kv_bytes > UINT64_MAX - paged_plan.total_persistent_bytes) {
-            if (err) *err = "failed to plan paged KV memory for hybrid placement";
-            return false;
-        }
-        kv_bytes += paged_plan.total_persistent_bytes;
+    DeepSeek4PrimaryKvPlan kv_plan;
+    if (!deepseek4_plan_primary_kv_bytes(
+            w, max_ctx, cfg_.paged_attention, cfg_.max_concurrency,
+            cfg_.kv_pool_tokens > 0 ? (uint64_t) cfg_.kv_pool_tokens : 0,
+            vision_ != nullptr, cfg_.prefill_mode, kv_plan)) {
+        if (err) *err = "failed to plan KV memory for hybrid placement";
+        return false;
     }
     Ds4HybridBudgetInfo budget;
     const Ds4MoeTpConfig tp = ds4_moe_tp_config(cfg_.device.gpu);
-    if (!compute_ds4_hybrid_budget_info(
+    const uint64_t lora_bytes = estimate_lora_adapters_bytes(cfg_.loras, backend_);
+    uint64_t kv_bytes = kv_plan.required_bytes;
+    bool budget_ok = false;
+    if (kv_plan.optional_staging_bytes > 0 &&
+        kv_bytes <= UINT64_MAX - kv_plan.optional_staging_bytes) {
+        std::string staging_err;
+        budget_ok = compute_ds4_hybrid_budget_info(
+            w, backend_, cfg_.device.gpu,
+            kv_bytes + kv_plan.optional_staging_bytes,
+            tp.all_on_secondary, vision_ != nullptr, budget, &staging_err, lora_bytes);
+        if (budget_ok) kv_bytes += kv_plan.optional_staging_bytes;
+    }
+    if (!budget_ok &&
+        !compute_ds4_hybrid_budget_info(
             w, backend_, cfg_.device.gpu, kv_bytes, tp.all_on_secondary,
-            vision_ != nullptr, budget, err)) {
+            vision_ != nullptr, budget, err, lora_bytes)) {
         return false;
     }
 
@@ -4138,7 +4231,15 @@ bool DeepSeek4Backend::init_hybrid_model() {
         reserves.cold_domain = cold_properties.integrated || unified
             ? vision::ImageMemoryDomain::HostShared : vision::ImageMemoryDomain::Dedicated;
         reserves.duplicate_hot_on_cold = env_flag_enabled("LUCE_MOE_DUPLICATE_HOT_ON_COLD");
-        reserves.primary_future_bytes = estimate_ds4_cache_bytes(w_, max_ctx) +
+        DeepSeek4PrimaryKvPlan kv_plan;
+        if (!deepseek4_plan_primary_kv_bytes(
+                w_, max_ctx, cfg_.paged_attention, cfg_.max_concurrency,
+                cfg_.kv_pool_tokens > 0 ? (uint64_t) cfg_.kv_pool_tokens : 0,
+                /*with_vision=*/true, cfg_.prefill_mode, kv_plan)) {
+            std::fprintf(stderr, "[deepseek4] failed to plan KV memory for image admission\n");
+            return fail_hybrid_init();
+        }
+        reserves.primary_future_bytes = kv_plan.required_bytes +
             vision::SCRATCH_RESERVATION - resident_workspace + (256 + 512) * mib;
         reserves.cold_future_bytes = 512 * mib;
         reserves.cold_runtime_reservation_bytes = 2048 * mib;
@@ -4478,6 +4579,9 @@ ModelBackend::Residency DeepSeek4Backend::residency() const {
         if (!m.cache.host) {
             r.bytes[0] = m.cache.kv_bytes + m.cache.recurrent_bytes + m.cache.other_bytes;
         }
+        if (!parked_ && w_.lora) {
+            r.bytes[0] += w_.lora->buffer_bytes();
+        }
     }
     if (keepable && (!released_ || kept)) {
         const size_t i = (size_t) (std::find(r.gpus.begin(), r.gpus.end(), expert_gpu_) - r.gpus.begin());
@@ -4682,6 +4786,7 @@ bool DeepSeek4Backend::unpark(ParkTarget target) {
     if (moe_hybrid_ && (!check_device_headroom(tier_kept) || !size_hybrid_prefill_chunk())) return false;
     if (!draft_swap_.host && !setup_draft_swap()) return false;
     cache_.prefill_mode = cfg_.prefill_mode;
+    cache_.max_request_images = cfg_.max_request_images;
     clock.lap("checks");
     std::fprintf(stderr, "[deepseek4] unpark stages (s): %s\n", clock.line.c_str());
     return true;

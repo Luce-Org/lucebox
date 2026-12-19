@@ -12,6 +12,7 @@
 #pragma once
 
 #include "common/model_backend.h"
+#include "common/lora_spec.h"
 #include "placement/placement_config.h"
 #include "qwen3_model.h"
 #include "pflash/pflash_drafter.h"
@@ -28,6 +29,7 @@ namespace luce::common {
 
 struct Qwen3BackendConfig {
     std::string     model_path;
+    std::vector<LoraAdapterSpec> loras;
     DevicePlacement device;
     int             stream_fd  = -1;
     int             chunk      = 512;
@@ -75,6 +77,9 @@ public:
 
     // ModelBackend interface
     void print_ready_banner() const override;
+    std::vector<std::array<uint8_t, 20>> lora_content_digests() const override {
+        return lora_digests_;
+    }
 
     bool park(ParkTarget target) override;
     bool unpark(ParkTarget target) override;
@@ -118,6 +123,8 @@ private:
     bool                  parked_ = false;
 
     // Pflash drafter (lazy-loaded, reuses the same model for compress)
+    bool load_loras(Qwen3Weights & w);
+    std::vector<std::array<uint8_t, 20>> lora_digests_;
     DrafterContext         drafter_ctx_;
     bool                  drafter_loaded_ = false;
 
