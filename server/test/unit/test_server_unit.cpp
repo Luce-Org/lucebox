@@ -11,6 +11,7 @@
 #include <fstream>
 
 #include "server/admit_timing.h"
+#include "common/daemon_loop.h"
 #include "server/sse_emitter.h"
 #include "server/tool_parser.h"
 #include "server/tool_hint.h"
@@ -18453,6 +18454,51 @@ TEST_CASE(ServerUnitFixture, test_disk_session_concurrent_large_capture_evicts_s
     unlink(path.c_str());
 }
 #endif
+
+TEST_CASE(ServerUnitFixture, test_daemon_prompt_files_validate_sizes) {
+    const auto path = test_tmp_path("luce_test_daemon_prompt.bin");
+    const std::string bad_counted = path.string();
+    {
+        std::ofstream out(bad_counted, std::ios::binary);
+        const uint32_t count = 0xFFFFFFFFu;
+        out.write(reinterpret_cast<const char *>(&count), sizeof(count));
+    }
+    TEST_ASSERT(daemon_detail::read_counted_i32_file(bad_counted).empty());
+    {
+        std::ofstream out(bad_counted, std::ios::binary);
+        const uint32_t count = 2;
+        const int32_t one = 7;
+        out.write(reinterpret_cast<const char *>(&count), sizeof(count));
+        out.write(reinterpret_cast<const char *>(&one), sizeof(one));
+    }
+    TEST_ASSERT(daemon_detail::read_counted_i32_file(bad_counted).empty());
+    {
+        std::ofstream out(bad_counted, std::ios::binary);
+        const uint32_t count = 2;
+        const int32_t values[2] = {7, 8};
+        out.write(reinterpret_cast<const char *>(&count), sizeof(count));
+        out.write(reinterpret_cast<const char *>(values), sizeof(values));
+    }
+    const auto valid_counted = daemon_detail::read_counted_i32_file(bad_counted);
+    TEST_ASSERT(valid_counted == std::vector<int32_t>({7, 8}));
+
+    const std::string malformed = path.string();
+    {
+        std::ofstream out(malformed, std::ios::binary);
+        const int32_t value = 1;
+        out.write(reinterpret_cast<const char *>(&value), sizeof(value));
+        out.write("ab", 2);
+    }
+    TEST_ASSERT(daemon_detail::read_uncounted_i32_file(malformed).empty());
+    {
+        std::ofstream out(malformed, std::ios::binary);
+        const int32_t values[3] = {1, 2, 3};
+        out.write(reinterpret_cast<const char *>(values), sizeof(values));
+    }
+    const auto valid_uncounted = daemon_detail::read_uncounted_i32_file(malformed);
+    TEST_ASSERT(valid_uncounted == std::vector<int32_t>({1, 2, 3}));
+    remove_test_path(malformed);
+}
 
 TEST_CASE(ServerUnitFixture, test_backend_ipc_rejects_file_work_dir) {
     const std::string file_path = test_tmp_path(
