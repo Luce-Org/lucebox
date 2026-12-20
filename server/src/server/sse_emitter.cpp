@@ -2674,7 +2674,7 @@ std::vector<std::string> SseEmitter::emit_finish(int completion_tokens,
         const bool prior_content_is_whitespace =
             accumulated_content_.find_first_not_of(ws) == std::string::npos;
         const size_t name_start = window_.find_first_not_of(ws);
-        if (tool_calls_allowed_ && has_request_tools(tools_) &&
+        if (bare_tool_name_call_ && tool_calls_allowed_ && has_request_tools(tools_) &&
             prior_content_is_whitespace && name_start != std::string::npos) {
             const size_t name_end = window_.find_last_not_of(ws);
             const std::string candidate =
