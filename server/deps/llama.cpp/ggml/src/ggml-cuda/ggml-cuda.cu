@@ -573,6 +573,7 @@ size_t ggml_backend_cuda_host_spill_bytes(int device) {
 static bool ggml_cuda_uma_ram_available(uint64_t * available, bool * pool_known = nullptr,
                                         uint64_t * mem_available = nullptr) {
     std::string meminfo;
+    std::string zoneinfo;
     uint64_t live_gpu_host = 0;
     const bool live_known = ggml_cuda_uma_live_gpu_host_bytes(&live_gpu_host);
     uint64_t cgroup_room = 0;
@@ -580,13 +581,17 @@ static bool ggml_cuda_uma_ram_available(uint64_t * available, bool * pool_known 
     if (pool_known) {
         *pool_known = live_known;
     }
-    if (!ggml_cuda_uma_read_meminfo(&meminfo) ||
-        !ggml_cuda_uma_available_bytes(meminfo.c_str(), live_known ? &live_gpu_host : nullptr,
-                                       limited ? &cgroup_room : nullptr, available)) {
+    if (!ggml_cuda_uma_read_meminfo(&meminfo)) {
+        return false;
+    }
+    (void) ggml_cuda_uma_read_zoneinfo(&zoneinfo);
+    const char * zone_ptr = zoneinfo.empty() ? nullptr : zoneinfo.c_str();
+    if (!ggml_cuda_uma_available_bytes(meminfo.c_str(), live_known ? &live_gpu_host : nullptr,
+                                       limited ? &cgroup_room : nullptr, available, zone_ptr)) {
         return false;
     }
     if (mem_available) {
-        (void) ggml_cuda_uma_available_bytes(meminfo.c_str(), nullptr, nullptr, mem_available);
+        (void) ggml_cuda_uma_available_bytes(meminfo.c_str(), nullptr, nullptr, mem_available, zone_ptr);
     }
     return true;
 }
@@ -10002,7 +10007,8 @@ static bool ggml_backend_cuda_get_available_uma_memory(long * available_memory_k
     *available_memory_kb = -1;
     *free_swap_kb = -1;
 
-    // Parse the file buffer line by line
+    // Parse the file buffer line by line (keep an unmodified copy for CMA parsing).
+    const std::string meminfo_copy(file_buffer.get(), bytes_read);
     char * line = file_buffer.get();
     char * line_next;
     while (line < file_buffer.get() + bytes_read) {
@@ -10036,6 +10042,14 @@ static bool ggml_backend_cuda_get_available_uma_memory(long * available_memory_k
 
         // Hugetlbfs pages are not swappable.
         *free_swap_kb = 0;
+    } else if (*available_memory_kb > 0) {
+        std::string zoneinfo;
+        (void) ggml_cuda_uma_read_zoneinfo(&zoneinfo);
+        const uint64_t cma_kb = ggml_cuda_uma_cma_unusable_bytes(
+            meminfo_copy.c_str(), zoneinfo.empty() ? nullptr : zoneinfo.c_str()) / 1024;
+        *available_memory_kb = (uint64_t) *available_memory_kb > cma_kb
+            ? (long) ((uint64_t) *available_memory_kb - cma_kb)
+            : 0;
     }
     if (huge_pages) {
         *huge_pages = huge_tlb_total_pages != 0 && huge_tlb_total_pages != -1;

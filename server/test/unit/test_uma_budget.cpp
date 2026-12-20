@@ -227,6 +227,97 @@ TEST_CASE(UmaBudget, tiered_capacity_keeps_the_host_tier_beside_a_large_carve) {
     CHECK_TRUE(ggml_cuda_uma_tiered_capacity(UINT64_MAX, 1, strix) == strix);
 }
 
+// Free CMA pages (`CmaFree`) are counted in MemAvailable but cannot satisfy
+// unmovable allocations (locked host buffers, GPU GTT, kernel pages):
+// lucebox5 hit the kernel OOM killer with 6.43 GiB available, 6.36 GiB CMA.
+// The driver's TTM page pool is non-CMA memory and still counts beside it.
+TEST_CASE(UmaBudget, excludes_free_cma_pages_before_adding_page_pool) {
+    const char * meminfo =
+        "MemTotal:       131072000 kB\n"
+        "MemFree:          6742016 kB\n"
+        "MemAvailable:     6742016 kB\n"
+        "CmaTotal:         6668944 kB\n"
+        "CmaFree:          6668944 kB\n"
+        "Cached:                 0 kB\n"
+        "AnonPages:      100000000 kB\n"
+        "Slab:             2330000 kB\n";
+    uint64_t available = 0;
+    CHECK_TRUE(ggml_cuda_uma_available_bytes(meminfo, nullptr, nullptr, &available));
+    CHECK_TRUE(available == (6742016ull - 6668944ull) * 1024);
+    CHECK_FALSE(ggml_cuda_uma_alloc_fits(GiB, (size_t) available, kStrixRam));
+
+    // With 20 GiB in the TTM page pool (unattributed RAM minus 1 GiB margin),
+    // the pool is still available, while CmaFree stays excluded.
+    const uint64_t live_gpu = 0;
+    CHECK_TRUE(ggml_cuda_uma_available_bytes(meminfo, &live_gpu, nullptr, &available));
+    const uint64_t expected_pool = ggml_cuda_uma_page_pool_bytes(meminfo, live_gpu);
+    CHECK_TRUE(expected_pool > 19 * (uint64_t) GiB);
+    CHECK_TRUE(available == (6742016ull - 6668944ull) * 1024 + expected_pool);
+}
+
+// On Linux 7.0 kernels without a boot `cma=` reservation, /proc/meminfo reports
+// CmaTotal: 0 kB while /proc/zoneinfo still carries GiB of MIGRATE_CMA
+// pageblocks (`cma <pages>`). When page cache from loading a large GGUF fills
+// those CMA pageblocks, CmaFree drops temporarily while MemAvailable still
+// counts the reclaimable file cache inside CMA; reclaiming it only turns it
+// back into CmaFree. Both snapshots must exclude the full CMA pageblock size.
+TEST_CASE(UmaBudget, excludes_linux7_zoneinfo_cma_even_when_filled_by_file_cache) {
+    // Live lucebox9 /proc/zoneinfo layout: DMA32 (64000) + Normal (3280896) = 3344896 4KiB pages.
+    const char * zoneinfo =
+        "Node 0, zone      DMA\n"
+        "        managed  3840\n"
+        "        cma      0\n"
+        "      nr_free_cma  0\n"
+        "Node 0, zone    DMA32\n"
+        "        managed  465264\n"
+        "        cma      64000\n"
+        "      nr_free_cma  64000\n"
+        "Node 0, zone   Normal\n"
+        "        managed  47916098\n"
+        "        cma      3280896\n"
+        "      nr_free_cma  104772\n";
+    const uint64_t zone_cma = ggml_cuda_uma_zoneinfo_cma_bytes(zoneinfo, 4096);
+    CHECK_TRUE(zone_cma == (64000ull + 3280896ull) * 4096);
+
+    // Snapshot A: CmaFree high (8.59 GiB), moderate file cache (60 GiB).
+    const char * meminfo_high_cma_free =
+        "MemTotal:       131072000 kB\n"
+        "MemAvailable:    59768832 kB\n"
+        "Active(file):     3705576 kB\n"
+        "Inactive(file):  59000000 kB\n"
+        "CmaTotal:               0 kB\n"
+        "CmaFree:          9012336 kB\n";
+    // Snapshot B: same 57 GiB MemAvailable, but GGUF file cache filled CMA so CmaFree dropped to 0.64 GiB.
+    const char * meminfo_low_cma_free =
+        "MemTotal:       131072000 kB\n"
+        "MemAvailable:    59768832 kB\n"
+        "Active(file):     3705576 kB\n"
+        "Inactive(file): 107811448 kB\n"
+        "CmaTotal:               0 kB\n"
+        "CmaFree:           675088 kB\n";
+    CHECK_TRUE(ggml_cuda_uma_cma_unusable_bytes(meminfo_high_cma_free, zoneinfo, 4096) == zone_cma);
+    CHECK_TRUE(ggml_cuda_uma_cma_unusable_bytes(meminfo_low_cma_free, zoneinfo, 4096) == zone_cma);
+
+    uint64_t avail_a = 0, avail_b = 0;
+    CHECK_TRUE(ggml_cuda_uma_available_bytes(meminfo_high_cma_free, nullptr, nullptr, &avail_a, zoneinfo, 4096));
+    CHECK_TRUE(ggml_cuda_uma_available_bytes(meminfo_low_cma_free, nullptr, nullptr, &avail_b, zoneinfo, 4096));
+    CHECK_TRUE(avail_a == avail_b);
+    CHECK_TRUE(avail_a == 59768832ull * 1024 - zone_cma);
+
+    // When file cache is tiny (0.5 GiB), occupied CMA pages hold non-reclaimable
+    // anonymous memory (already excluded from MemAvailable) and must not be
+    // subtracted a second time.
+    const char * meminfo_anon_in_cma =
+        "MemTotal:       131072000 kB\n"
+        "MemAvailable:    30000000 kB\n"
+        "Active(file):      262144 kB\n"
+        "Inactive(file):    262144 kB\n"
+        "CmaTotal:               0 kB\n"
+        "CmaFree:          2097152 kB\n";
+    CHECK_TRUE(ggml_cuda_uma_cma_unusable_bytes(meminfo_anon_in_cma, zoneinfo, 4096) ==
+               (2097152ull + 524288ull) * 1024);
+}
+
 #if defined(__linux__)
 // The carve comes from amdgpu's mem_info_vram_total and mem_info_vram_used
 // under the device's PCI directory; a device without them reports none.
