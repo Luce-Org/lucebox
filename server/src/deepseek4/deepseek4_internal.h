@@ -208,6 +208,16 @@ struct DeepSeek4Layer {
     ggml_tensor * ffn_up_exps        = nullptr;  // [n_embd, n_ff_exp, n_expert]
     ggml_tensor * ffn_down_exps      = nullptr;  // [n_ff_exp, n_embd, n_expert]
 
+    // Optional Lucechip LUT-VQ companion tensors per part (0=gate, 1=up, 2=down)
+    struct LutVqPartTensors {
+        ggml_tensor * codes  = nullptr;  // 1D I8 raw 256B-aligned variable-size codes slab
+        ggml_tensor * index  = nullptr;  // 1D I8 [n_expert * 32] luce_lutvq_expert_desc array
+        ggml_tensor * lut_d8 = nullptr;  // [8, 1024, n_sg] I8 Direct LUT (optional)
+        ggml_tensor * lut_d4 = nullptr;  // [4, 1024, n_sg] I8 Direct LUT (optional)
+        ggml_tensor * lut_d2 = nullptr;  // [2, 1024, n_sg] I8 Direct LUT (optional)
+    };
+    LutVqPartTensors lutvq[3];
+
     // Shared expert
     ggml_tensor * ffn_gate_shexp     = nullptr;  // [n_embd, n_ff_exp]
     ggml_tensor * ffn_up_shexp       = nullptr;  // [n_embd, n_ff_exp]
@@ -237,6 +247,7 @@ struct DeepSeek4Weights {
     ggml_tensor * tok_embd       = nullptr;  // [n_embd, n_vocab]
     ggml_tensor * out_norm       = nullptr;  // [n_embd]
     ggml_tensor * output         = nullptr;  // [n_embd, n_vocab]
+    ggml_tensor * lutvq_q256_signs = nullptr; // [256] I8 Rademacher signs (optional, LUT-VQ)
 
     // Output HC (final residual stream merge before lm_head)
     ggml_tensor * output_hc_fn    = nullptr;  // [n_hc * n_embd, hc_mix_dim]

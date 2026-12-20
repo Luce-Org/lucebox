@@ -53,6 +53,7 @@
 #include "ggml-cuda/rocmfp3_mix.cuh"
 #include "ggml-cuda/mxfp8.cuh"
 #include "ggml-cuda/rocmfp2_mix.cuh"
+#include "ggml-cuda/lutvq.cuh"
 #include "ggml-cuda/norm.cuh"
 #include "ggml-cuda/opt-step-adamw.cuh"
 #include "ggml-cuda/opt-step-sgd.cuh"
@@ -3434,7 +3435,8 @@ bool ggml_cuda_ds4_mix_glu_fusable(
         return false;
     }
     return src0->type == GGML_TYPE_Q2_1_ROCMFP2_MIX ||
-           src0->type == GGML_TYPE_Q3_1_ROCMFP3_MIX;
+           src0->type == GGML_TYPE_Q3_1_ROCMFP3_MIX ||
+           src0->type == GGML_TYPE_LUCE_LUTVQ;
 }
 
 #if defined(GGML_USE_HIP)
@@ -3534,6 +3536,13 @@ static bool ggml_cuda_try_fuse_mul_mat_glu(
     // fusing across two different mul_mat_ids would read one expert's rows with the other's
     // routing. Each launcher additionally returns false unless BOTH halves are registered,
     // so a partial registration keeps the correct unfused path.
+    // Lucechip LUT-VQ (qtype 108): sync-free fused Gate+Up+SwiGLU_DS4 across all batch widths.
+    if (src0->type == GGML_TYPE_LUCE_LUTVQ &&
+            ggml_cuda_ds4_mix_glu_fusable(gate, up, glu, direct_vector_layout) &&
+            ggml_cuda_lutvq_mul_mat_id_glu(ctx, gate, up, glu)) {
+        return true;
+    }
+
     if (src1->ne[2] <= ggml_cuda_ds4_mix_mmv_max_tokens &&
             ggml_cuda_ds4_mix_glu_fusable(gate, up, glu, direct_vector_layout)) {
         const float limit = ggml_get_op_params_f32(glu, 2);
@@ -3774,6 +3783,7 @@ static bool ggml_cuda_mul_mat_vec_q_eligible(const ggml_tensor * src0, const ggm
     const int max_ncols = src1_q8_1 ? MMVQ_MAX_BATCH_SIZE : ggml_cuda_mmvq_max_ncols();
     if (!ggml_is_quantized(src0->type) || src0->type == GGML_TYPE_MXFP8 ||
         src0->type == GGML_TYPE_Q3_1_ROCMFP3_MIX || src0->type == GGML_TYPE_Q2_1_ROCMFP2_MIX ||
+        src0->type == GGML_TYPE_LUCE_LUTVQ ||
         ggml_cuda_src0_bad_padding_clear(src0) || (src1->type != GGML_TYPE_F32 && !src1_q8_1) ||
         dst->type != GGML_TYPE_F32 || src1->ne[1] > max_ncols) {
         return false;
@@ -3820,7 +3830,7 @@ extern "C" const char * ggml_backend_cuda_row_stack_inexact(
     const ggml_type type = weight->type;
     if (!ggml_is_quantized(type) || type == GGML_TYPE_MXFP8 || type == GGML_TYPE_MXFP4 ||
         type == GGML_TYPE_Q2_1_ROCMFP2_MIX || type == GGML_TYPE_Q3_1_ROCMFP3_MIX ||
-        type == GGML_TYPE_Q2_0_ROCMFP2) {
+        type == GGML_TYPE_Q2_0_ROCMFP2 || type == GGML_TYPE_LUCE_LUTVQ) {
         return "weight type outside the plain MMQ path";
     }
     if (ncols <= MMVQ_MAX_BATCH_SIZE || ncols <= ggml_cuda_mmvq_max_ncols()) {
@@ -4139,6 +4149,11 @@ static void ggml_cuda_mul_mat_id(ggml_backend_cuda_context & ctx, ggml_tensor * 
     // both ordinary decode and the small speculative verification batch without
     // sorting or expanding the weights. Larger batches remain on the prefill path.
     // Kept in sync with the [TAG_MUL_MAT_ID_CUDA_GRAPHS] usability check below.
+    if (src0->type == GGML_TYPE_LUCE_LUTVQ
+            && ggml_cuda_lutvq_mul_mat_id(ctx, src0, src1, ids, dst)) {
+        return;
+    }
+
     if (src0->type == GGML_TYPE_Q3_1_ROCMFP3_MIX
             && src1->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32
             && ne12 <= ggml_cuda_ds4_mix_mmv_max_tokens
@@ -5752,14 +5767,19 @@ static bool ggml_cuda_graph_check_compability(ggml_cgraph * cgraph) {
             // graph-ineligible and silently disable capture for the whole FFN
             // subgraph -- forfeiting the win b21583c bought. Dispatch on the type,
             // matching the runtime gate exactly, as the comment above requires.
-            const bool is_mmid_105 = node->src[0]->type == GGML_TYPE_Q3_1_ROCMFP3_MIX;
-            const bool is_mmid_106 = node->src[0]->type == GGML_TYPE_Q2_1_ROCMFP2_MIX;
+            const bool is_mmid_105   = node->src[0]->type == GGML_TYPE_Q3_1_ROCMFP3_MIX;
+            const bool is_mmid_106   = node->src[0]->type == GGML_TYPE_Q2_1_ROCMFP2_MIX;
+            const bool is_mmid_lutvq = node->src[0]->type == GGML_TYPE_LUCE_LUTVQ;
             const bool mmid_rocmfp3_ok =
-                (is_mmid_105 || is_mmid_106) &&
-                node->src[1]->type == GGML_TYPE_F32 && node->type == GGML_TYPE_F32 &&
-                node->src[1]->ne[2] <= ggml_cuda_ds4_mix_mmv_max_tokens &&
-                (is_mmid_105 ? ggml_cuda_rocmfp3_mix_registered(node->src[0]->data)
-                             : ggml_cuda_rocmfp2_mix_registered(node->src[0]->data));
+                ((is_mmid_105 || is_mmid_106) &&
+                 node->src[1]->type == GGML_TYPE_F32 && node->type == GGML_TYPE_F32 &&
+                 node->src[1]->ne[2] <= ggml_cuda_ds4_mix_mmv_max_tokens &&
+                 (is_mmid_105 ? ggml_cuda_rocmfp3_mix_registered(node->src[0]->data)
+                              : ggml_cuda_rocmfp2_mix_registered(node->src[0]->data))) ||
+                (is_mmid_lutvq &&
+                 node->src[1]->type == GGML_TYPE_F32 && node->type == GGML_TYPE_F32 &&
+                 node->src[1]->ne[2] <= 65535 &&
+                 ggml_cuda_lutvq_registered(node->src[0]->data));
             if (mmid_telemetry) {
                 std::fprintf(stderr,
                     "[dflash-mmid] event=graph name=%s type=%s ne11=%lld width=%lld "

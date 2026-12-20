@@ -5703,6 +5703,7 @@ void ggml_compute_forward_clamp(
         case GGML_TYPE_Q3_1_ROCMFP3_MIX:
         case GGML_TYPE_Q2_1_ROCMFP2_MIX:
         case GGML_TYPE_Q2_0_ROCMFP2:
+        case GGML_TYPE_LUCE_LUTVQ:
         case GGML_TYPE_I8:
         case GGML_TYPE_I16:
         case GGML_TYPE_I32:

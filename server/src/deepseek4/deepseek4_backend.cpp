@@ -753,9 +753,19 @@ static double ms(uint64_t us) {
 static uint64_t layer_expert_bytes(const DeepSeek4Layer & layer, int n_expert) {
     if (n_expert <= 0) return 0;
     uint64_t bytes = 0;
-    if (layer.ffn_gate_exps) bytes += ggml_nbytes(layer.ffn_gate_exps) / (uint64_t) n_expert;
-    if (layer.ffn_up_exps) bytes += ggml_nbytes(layer.ffn_up_exps) / (uint64_t) n_expert;
-    if (layer.ffn_down_exps) bytes += ggml_nbytes(layer.ffn_down_exps) / (uint64_t) n_expert;
+    const ggml_tensor * exps[3] = { layer.ffn_gate_exps, layer.ffn_up_exps, layer.ffn_down_exps };
+    for (int p = 0; p < 3; ++p) {
+        if (!exps[p]) continue;
+        uint64_t part_bytes = ggml_nbytes(exps[p]);
+        if (exps[p]->type == GGML_TYPE_LUCE_LUTVQ) {
+            if (layer.lutvq[p].codes)  part_bytes += ggml_nbytes(layer.lutvq[p].codes);
+            if (layer.lutvq[p].index)  part_bytes += ggml_nbytes(layer.lutvq[p].index);
+            if (layer.lutvq[p].lut_d8) part_bytes += ggml_nbytes(layer.lutvq[p].lut_d8);
+            if (layer.lutvq[p].lut_d4) part_bytes += ggml_nbytes(layer.lutvq[p].lut_d4);
+            if (layer.lutvq[p].lut_d2) part_bytes += ggml_nbytes(layer.lutvq[p].lut_d2);
+        }
+        bytes += part_bytes / (uint64_t) n_expert;
+    }
     return bytes;
 }
 
@@ -2325,7 +2335,8 @@ static bool ds4_has_mix_experts(const DeepSeek4Weights & w) {
     for (const auto & L : w.layers) {
         for (const ggml_tensor * t : {L.ffn_gate_exps, L.ffn_up_exps, L.ffn_down_exps}) {
             if (t && (t->type == GGML_TYPE_Q3_1_ROCMFP3_MIX ||
-                      t->type == GGML_TYPE_Q2_1_ROCMFP2_MIX)) {
+                      t->type == GGML_TYPE_Q2_1_ROCMFP2_MIX ||
+                      t->type == GGML_TYPE_LUCE_LUTVQ)) {
                 return true;
             }
         }
@@ -2353,8 +2364,7 @@ bool DeepSeek4Backend::apply_expert_ownership(bool secondary_owner, int secondar
     std::vector<uint64_t> expert_bytes((size_t) w_.n_layer);
     for (int il = 0; il < w_.n_layer; ++il) {
         const DeepSeek4Layer & L = w_.layers[(size_t) il];
-        expert_bytes[(size_t) il] = (ggml_nbytes(L.ffn_gate_exps) + ggml_nbytes(L.ffn_up_exps) +
-                                     ggml_nbytes(L.ffn_down_exps)) / (uint64_t) w_.n_expert;
+        expert_bytes[(size_t) il] = layer_expert_bytes(L, w_.n_expert);
     }
     uint64_t primary_budget = 0;
     uint64_t cold_need = 0;
@@ -4101,6 +4111,9 @@ bool DeepSeek4Backend::init_hybrid_model() {
             { L.ffn_gate_exps, GGML_TYPE_Q2_1_ROCMFP2_MIX, "qtype-106 (mixed ROCmFP2) gate" },
             { L.ffn_up_exps,   GGML_TYPE_Q2_1_ROCMFP2_MIX, "qtype-106 (mixed ROCmFP2) up"   },
             { L.ffn_down_exps, GGML_TYPE_Q2_1_ROCMFP2_MIX, "qtype-106 (mixed ROCmFP2) down" },
+            { L.ffn_gate_exps, GGML_TYPE_LUCE_LUTVQ,       "qtype-108 (Lucechip LUT-VQ) gate" },
+            { L.ffn_up_exps,   GGML_TYPE_LUCE_LUTVQ,       "qtype-108 (Lucechip LUT-VQ) up"   },
+            { L.ffn_down_exps, GGML_TYPE_LUCE_LUTVQ,       "qtype-108 (Lucechip LUT-VQ) down" },
         };
         for (const auto & m : mix_experts) {
             if (!m.t || m.t->type != m.qtype) {

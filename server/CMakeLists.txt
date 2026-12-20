@@ -1991,6 +1991,31 @@ if(LUCE_TESTS)
         endif()
         list(APPEND _raw_unit_test_targets test_rocmfp_mix_gateup_glu)
     endif()
+    if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/test/unit/test_luce_lutvq_gpu.cpp")
+        add_executable(test_luce_lutvq_gpu test/unit/test_luce_lutvq_gpu.cpp)
+        if(LUCE_GPU_BACKEND STREQUAL "hip")
+            set_source_files_properties(test/unit/test_luce_lutvq_gpu.cpp PROPERTIES LANGUAGE HIP)
+            set_target_properties(test_luce_lutvq_gpu PROPERTIES HIP_ARCHITECTURES "${_luce_archs}")
+            target_compile_definitions(test_luce_lutvq_gpu PRIVATE GGML_USE_HIP)
+        else()
+            set_source_files_properties(test/unit/test_luce_lutvq_gpu.cpp PROPERTIES LANGUAGE CUDA)
+            set_target_properties(test_luce_lutvq_gpu PROPERTIES CUDA_ARCHITECTURES "${_luce_archs}")
+        endif()
+        target_include_directories(test_luce_lutvq_gpu PRIVATE
+            ${LUCE_SRC_INCLUDE_DIRS}
+            ${CMAKE_CURRENT_SOURCE_DIR}/deps/llama.cpp/ggml/include
+            ${CMAKE_CURRENT_SOURCE_DIR}/deps/llama.cpp/ggml/src
+            ${CMAKE_CURRENT_SOURCE_DIR}/deps/llama.cpp/ggml/src/ggml-cuda)
+        target_link_libraries(test_luce_lutvq_gpu PRIVATE
+            ggml ggml-base ${LUCE_GGML_BACKEND_TARGET})
+        if(LUCE_GPU_BACKEND STREQUAL "cuda")
+            find_package(CUDAToolkit REQUIRED)
+            target_link_libraries(test_luce_lutvq_gpu PRIVATE CUDA::cudart)
+        else()
+            target_link_libraries(test_luce_lutvq_gpu PRIVATE hip::host)
+        endif()
+        list(APPEND _raw_unit_test_targets test_luce_lutvq_gpu)
+    endif()
     if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/test/unit/test_rocmfp_mix_glu_fusable.cpp")
         # Pure admission logic on tensor metadata -- no device work, no kernels. Deliberately
         # OUTSIDE the hip-only block: the predicate it checks lives in ggml-cuda.cu and is
@@ -2948,6 +2973,7 @@ if(LUCE_TESTS)
         test_rocmfp3_mix_registry
         test_rocmfp_mix_slice_matvec
         test_rocmfp_mix_gateup_glu
+        test_luce_lutvq_gpu
         test_rocmfp_mix_glu_fusable
         test_cuda_copy_batch
         test_qn_split_fusions

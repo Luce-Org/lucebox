@@ -238,6 +238,14 @@ bool estimate_deepseek4_image_storage(
             uint64_t per_expert_table = 0;
             if (tensor->type == GGML_TYPE_Q3_1_ROCMFP3_MIX) per_expert_table = 33;
             if (tensor->type == GGML_TYPE_Q2_1_ROCMFP2_MIX) per_expert_table = 17;
+            if (tensor->type == GGML_TYPE_LUCE_LUTVQ) {
+                const size_t part_i = (tensor == layer.ffn_gate_exps) ? 0u
+                                    : (tensor == layer.ffn_up_exps)   ? 1u
+                                                                      : 2u;
+                const uint64_t codes_sz = layer.lutvq[part_i].codes ? ggml_nbytes(layer.lutvq[part_i].codes) : 0;
+                const uint64_t per_exp_codes = w.n_expert > 0 ? (codes_sz + (uint64_t) w.n_expert - 1) / (uint64_t) w.n_expert : 0;
+                per_expert_table = 32u + per_exp_codes;
+            }
             if (per_expert_table) {
                 uint64_t hot_table = 0, cold_table = 0, host_table = 0;
                 if (!mul(per_expert_table, hot_count, hot_table) ||

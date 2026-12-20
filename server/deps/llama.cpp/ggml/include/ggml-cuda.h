@@ -434,6 +434,25 @@ GGML_BACKEND_API bool ggml_cuda_rocmfp2_mix_register_host(
 GGML_BACKEND_API void ggml_cuda_rocmfp2_mix_unregister(const void * base);
 GGML_BACKEND_API void ggml_cuda_rocmfp3_mix_unregister(const void * base);
 
+// Attach Lucechip LUT-VQ (GGML_TYPE_LUCE_LUTVQ = 108) per-expert codes, descriptors,
+// Direct 1024xD INT8 LUTs, and Q256 rotation signs to a scales.f16 weight tensor.
+// - *_register_device borrows caller-owned device pointers (zero extra GPU copy; monolithic load).
+// - *_register_host copies host buffers onto the device owning `base` (dual-GPU hybrid load & tests).
+// Always call ggml_cuda_lutvq_unregister(base) before freeing the tensor's backing buffer.
+GGML_BACKEND_API bool ggml_cuda_lutvq_register_device(
+        const void * base, size_t scales_expert_stride, int n_experts, int out, int in,
+        const void * codes_dev, size_t codes_bytes,
+        const void * descs_dev, const void * descs_host_for_validation,
+        const int8_t * lut_d8_dev, const int8_t * lut_d4_dev, const int8_t * lut_d2_dev,
+        const int8_t * q256_signs_dev);
+GGML_BACKEND_API bool ggml_cuda_lutvq_register_host(
+        const void * base, size_t scales_expert_stride, int n_experts, int out, int in,
+        const void * codes_host, size_t codes_bytes,
+        const void * descs_host,
+        const int8_t * lut_d8_host, const int8_t * lut_d4_host, const int8_t * lut_d2_host,
+        const int8_t * q256_signs_host);
+GGML_BACKEND_API void ggml_cuda_lutvq_unregister(const void * base);
+
 // Calling-thread profile. Scoped qwen4exp callers restore the returned value;
 // other models keep the generic dispatcher. DEFAULT requires a supported backend
 // (checked once at load).

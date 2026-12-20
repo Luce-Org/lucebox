@@ -628,7 +628,8 @@ GgufModelMemory gguf_model_memory(const std::string & path, bool allow_missing_e
                 std::strstr(name, "_exps") != nullptr;
             if (is_expert) {
                 const ggml_type ttype = gguf_get_tensor_type(gctx, tid);
-                if (ttype == GGML_TYPE_Q3_1_ROCMFP3_MIX || ttype == GGML_TYPE_Q2_1_ROCMFP2_MIX) {
+                if (ttype == GGML_TYPE_Q3_1_ROCMFP3_MIX || ttype == GGML_TYPE_Q2_1_ROCMFP2_MIX ||
+                    ttype == GGML_TYPE_LUCE_LUTVQ) {
                     has_unstreamable = true;
                 }
                 experts = sat_add_u64(experts, sz);
