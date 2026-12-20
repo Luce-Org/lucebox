@@ -18505,6 +18505,34 @@ TEST_CASE(ServerUnitFixture, test_backend_ipc_unready_child_failure_does_not_han
     remove_test_path(script);
 }
 
+TEST_CASE(ServerUnitFixture, test_backend_ipc_unready_child_ignoring_sigterm_is_killed) {
+    const std::string script = test_tmp_path("luce_test_backend_ipc_unready_ignore_term.sh").string();
+    remove_test_path(script);
+    {
+        std::ofstream out(script);
+        out << "#!/bin/sh\n"
+               "trap '' TERM\n"
+               "for arg in \"$@\"; do\n"
+               "  case \"$arg\" in --stream-fd=*) fd=\"${arg#--stream-fd=}\" ;; esac\n"
+               "done\n"
+               "eval \"printf '\\\\001\\\\000\\\\000\\\\000' >&$fd\"\n"
+               "exec sleep 30\n";
+    }
+    TEST_ASSERT(chmod(script.c_str(), 0755) == 0);
+
+    BackendIpcLaunchConfig cfg;
+    cfg.bin = script;
+    cfg.payload_path = "/tmp/luce_test_backend_ipc_payload";
+    BackendIpcProcess proc;
+    const auto started = std::chrono::steady_clock::now();
+    TEST_ASSERT(!proc.start(cfg));
+    const double elapsed = std::chrono::duration<double>(
+        std::chrono::steady_clock::now() - started).count();
+    TEST_ASSERT(!proc.active());
+    TEST_ASSERT_MSG(elapsed < 5.0, "start() did not finish stopping an unready daemon: " + std::to_string(elapsed) + "s");
+    remove_test_path(script);
+}
+
 TEST_CASE(ServerUnitFixture, test_backend_ipc_payload_pipe_round_trip) {
     int payload_pipe[2] = {-1, -1};
     TEST_ASSERT(pipe(payload_pipe) == 0);
