@@ -432,7 +432,8 @@ static bool ggml_backend_cpu_device_supports_op(ggml_backend_dev_t dev, const st
     }
 
     // GGML_TYPE_LUCE_LUTVQ (108) decodes via GPU-side companion slabs and has
-    // no CPU compute kernels (to_float, from_float, and vec_dot are null).
+    // no CPU compute kernels (CPU vec_dot is null; generic to_float/from_float
+    // are unsupported).
     if (op->type == GGML_TYPE_LUCE_LUTVQ) {
         return false;
     }

@@ -3212,7 +3212,9 @@ static std::string write_deepseek4_lutvq_fixture(
         int up_n_experts,
         int down_in_dim,
         uint64_t bad_codes_offset,
-        int8_t bad_sign_val) {
+        int8_t bad_sign_val,
+        const char * up_layer_prefix = "blk.0",
+        bool lutvq_tok_embd = false) {
     ggml_init_params ip{};
     ip.mem_size = 16u << 20;
     ip.mem_buffer = nullptr;
@@ -3250,8 +3252,15 @@ static std::string write_deepseek4_lutvq_fixture(
     if (bad_sign_val != 1) static_cast<int8_t *>(signs->data)[0] = bad_sign_val;
     gguf_add_tensor(g, signs);
 
-    auto add_part = [&](const char * part, int in_d, int out_d, int exp_cnt, uint64_t off_bump) {
-        const std::string base = std::string("blk.0.") + part;
+    if (lutvq_tok_embd) {
+        ggml_tensor * tok = ggml_new_tensor_2d(ctx, GGML_TYPE_LUCE_LUTVQ, (int) n_embd, 8);
+        ggml_set_name(tok, "token_embd.weight");
+        std::memset(tok->data, 0, ggml_nbytes(tok));
+        gguf_add_tensor(g, tok);
+    }
+
+    auto add_part = [&](const char * layer_prefix, const char * part, int in_d, int out_d, int exp_cnt, uint64_t off_bump) {
+        const std::string base = std::string(layer_prefix) + "." + part;
         ggml_tensor * w = ggml_new_tensor_3d(ctx, GGML_TYPE_LUCE_LUTVQ, in_d, out_d, exp_cnt);
         ggml_set_name(w, (base + ".weight").c_str());
         std::memset(w->data, 0, ggml_nbytes(w));
@@ -3292,9 +3301,9 @@ static std::string write_deepseek4_lutvq_fixture(
         gguf_add_tensor(g, lut8);
     };
 
-    add_part("ffn_gate_exps", (int) n_embd, (int) n_ff, (int) n_exp, bad_codes_offset);
-    add_part("ffn_up_exps",   (int) n_embd, (int) n_ff, up_n_experts, 0);
-    add_part("ffn_down_exps", down_in_dim,  (int) n_embd, (int) n_exp, 0);
+    add_part("blk.0",         "ffn_gate_exps", (int) n_embd, (int) n_ff, (int) n_exp, bad_codes_offset);
+    add_part(up_layer_prefix, "ffn_up_exps",   (int) n_embd, (int) n_ff, up_n_experts, 0);
+    add_part("blk.0",         "ffn_down_exps", down_in_dim,  (int) n_embd, (int) n_exp, 0);
 
     const std::string path = make_temp_gguf_path("lutvq_prealloc");
     gguf_write_to_file(g, path.c_str(), /*only_meta=*/false);
@@ -3359,6 +3368,44 @@ static void test_loader_lutvq_prealloc_geometry_validation(ggml_backend_t backen
         const std::string p = write_deepseek4_lutvq_fixture(4, 256, 0, 0);
         DeepSeek4Weights w;
         TEST_ASSERT(!load_deepseek4_gguf_partial(p, backend, plan, w));
+        free_deepseek4_weights(w);
+        unlink(p.c_str());
+    }
+
+    // 6. Unsupported LUT-VQ tensor role (token_embd.weight) is rejected pre-alloc,
+    //    and CpuEmbedder::embed refuses GGML_TYPE_LUCE_LUTVQ cleanly without abort.
+    {
+        const std::string p = write_deepseek4_lutvq_fixture(4, 256, 0, 1, "blk.0", /*lutvq_tok_embd=*/true);
+        DeepSeek4Weights w;
+        TargetLoadPlan full_plan;
+        TEST_ASSERT(!load_deepseek4_gguf_partial(p, backend, full_plan, w));
+        TEST_ASSERT_MSG(std::string(luce_last_error()).find("unsupported or noncanonical") != std::string::npos,
+                        luce_last_error());
+        TEST_ASSERT(w.buf == nullptr);
+        free_deepseek4_weights(w);
+        unlink(p.c_str());
+
+        CpuEmbedder emb;
+        uint8_t dummy[16] = {};
+        emb.tok_embd_bytes = dummy;
+        emb.tok_embd_type  = GGML_TYPE_LUCE_LUTVQ;
+        emb.n_embd         = 256;
+        emb.n_vocab        = 1;
+        emb.row_bytes      = 2;
+        int32_t id = 0;
+        float out_row[256] = {};
+        TEST_ASSERT(!emb.embed(&id, 1, out_row));
+    }
+
+    // 7. Noncanonical zero-padded layer name (blk.00.ffn_up_exps.weight) is rejected pre-alloc.
+    {
+        const std::string p = write_deepseek4_lutvq_fixture(3, 256, 0, 1, "blk.00");
+        DeepSeek4Weights w;
+        TargetLoadPlan full_plan;
+        TEST_ASSERT(!load_deepseek4_gguf_partial(p, backend, full_plan, w));
+        TEST_ASSERT_MSG(std::string(luce_last_error()).find("unsupported or noncanonical") != std::string::npos,
+                        luce_last_error());
+        TEST_ASSERT(w.buf == nullptr);
         free_deepseek4_weights(w);
         unlink(p.c_str());
     }

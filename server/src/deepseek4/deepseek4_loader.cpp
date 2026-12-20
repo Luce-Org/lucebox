@@ -2314,38 +2314,78 @@ static bool ds4_register_lutvq_tensors(
     return true;
 }
 
+static bool ds4_parse_canonical_lutvq_weight_name(
+        const char * name,
+        uint32_t n_layer,
+        uint32_t * layer_out,
+        int * part_out) {
+    if (!name) return false;
+    int li = -1;
+    if (!parse_block_tensor_name(name, li) || li < 0 || (uint32_t) li >= n_layer) {
+        return false;
+    }
+    static const char * k_part_prefix[3] = {
+        "ffn_gate_exps", "ffn_up_exps", "ffn_down_exps"
+    };
+    for (int p = 0; p < 3; ++p) {
+        const std::string canonical =
+            "blk." + std::to_string(li) + "." + k_part_prefix[p] + ".weight";
+        if (canonical == name) {
+            if (layer_out) *layer_out = (uint32_t) li;
+            if (part_out)  *part_out  = p;
+            return true;
+        }
+    }
+    return false;
+}
+
 // Complete pre-allocation validation of all kept GGML_TYPE_LUCE_LUTVQ tensors and
 // their companion slabs (Q256 signs, descriptors, 256B-aligned code bounds, and
 // Direct INT8 LUTs) BEFORE allocating any GPU weight buffers.
 static bool ds4_validate_lutvq_file_prealloc(
         gguf_context * gctx,
-        ggml_context * meta_ctx,
+        const std::vector<DS4TensorAlloc> & allocs,
         const DS4Mmap & mmap,
         size_t data_offset,
         uint32_t n_layer,
         uint32_t n_embd,
         uint32_t n_ff_exp,
         uint32_t n_expert,
-        const TargetLoadPlan & plan,
         std::string & err_out) {
     static const char * k_part_prefix[3] = {
         "ffn_gate_exps", "ffn_up_exps", "ffn_down_exps"
     };
     const auto * file_bytes = static_cast<const uint8_t *>(mmap.addr);
 
-    bool any_lutvq = false;
-    for (uint32_t li = 0; li < n_layer && !any_lutvq; ++li) {
-        for (int p = 0; p < 3; ++p) {
-            const std::string wname = "blk." + std::to_string(li) + "." + k_part_prefix[p] + ".weight";
-            if (!should_keep_ds4_tensor(wname.c_str(), plan)) continue;
-            const ggml_tensor * t = find_tensor(meta_ctx, wname.c_str());
-            if (t && t->type == GGML_TYPE_LUCE_LUTVQ) {
-                any_lutvq = true;
-                break;
-            }
+    struct LutVqTarget {
+        const ggml_tensor * tensor;
+        uint32_t li;
+        int part;
+    };
+    std::vector<LutVqTarget> lutvq_targets;
+    std::vector<std::array<bool, 3>> seen(n_layer, std::array<bool, 3>{ false, false, false });
+
+    // 0. Inspect EVERY retained tensor in `allocs`: reject GGML_TYPE_LUCE_LUTVQ on
+    //    unsupported tensor roles (e.g. token_embd, dense/attn weights) and on
+    //    noncanonical names (e.g. zero-padded blk.00.*) BEFORE any GPU allocation.
+    for (const auto & a : allocs) {
+        if (!a.tensor || a.tensor->type != GGML_TYPE_LUCE_LUTVQ) continue;
+        const char * tname = ggml_get_name(a.tensor);
+        uint32_t li = 0;
+        int part = -1;
+        if (!ds4_parse_canonical_lutvq_weight_name(tname, n_layer, &li, &part)) {
+            err_out = "lutvq pre-alloc: unsupported or noncanonical GGML_TYPE_LUCE_LUTVQ tensor: " +
+                      std::string(tname ? tname : "<null>");
+            return false;
         }
+        if (seen[li][(size_t) part]) {
+            err_out = "lutvq pre-alloc: duplicate GGML_TYPE_LUCE_LUTVQ tensor: " + std::string(tname);
+            return false;
+        }
+        seen[li][(size_t) part] = true;
+        lutvq_targets.push_back({ a.tensor, li, part });
     }
-    if (!any_lutvq) return true;
+    if (lutvq_targets.empty()) return true;
 
     // 1. Validate global Q256 Rademacher signs tensor.
     const int64_t signs_tid = gguf_find_tensor(gctx, "luce.lutvq.q256_signs");
@@ -2368,125 +2408,123 @@ static bool ds4_validate_lutvq_file_prealloc(
     }
 
     // 2. Validate every kept LUT-VQ expert projection and its companions.
-    for (uint32_t li = 0; li < n_layer; ++li) {
-        for (int p = 0; p < 3; ++p) {
-            const std::string base_name = "blk." + std::to_string(li) + "." + k_part_prefix[p];
-            const std::string wname = base_name + ".weight";
-            if (!should_keep_ds4_tensor(wname.c_str(), plan)) continue;
-            const ggml_tensor * t = find_tensor(meta_ctx, wname.c_str());
-            if (!t || t->type != GGML_TYPE_LUCE_LUTVQ) continue;
+    for (const LutVqTarget & tgt : lutvq_targets) {
+        const ggml_tensor * t = tgt.tensor;
+        const uint32_t li = tgt.li;
+        const int p = tgt.part;
+        const std::string base_name = "blk." + std::to_string(li) + "." + k_part_prefix[p];
+        const std::string wname = base_name + ".weight";
 
-            if (t->ne[0] <= 0 || t->ne[1] <= 0 || t->ne[2] <= 0 || t->ne[3] != 1 ||
-                t->ne[0] > std::numeric_limits<int>::max() ||
-                t->ne[1] > std::numeric_limits<int>::max() ||
-                t->ne[2] > std::numeric_limits<int>::max() ||
-                (t->ne[0] % QK_LUCE_LUTVQ) != 0 ||
-                (t->ne[0] / QK_LUCE_LUTVQ) > 65535) {
-                err_out = "lutvq pre-alloc: invalid shape on " + wname;
-                return false;
-            }
-            if (!ds4_lutvq_shape_matches_model(t, p, n_embd, n_ff_exp, n_expert)) {
-                err_out = "lutvq pre-alloc: " + wname + " shape does not match model geometry";
-                return false;
-            }
-            const int in_dim  = (int) t->ne[0];
-            const int out_dim = (int) t->ne[1];
-            const int n_exp   = (int) t->ne[2];
-            const int n_sg    = in_dim / QK_LUCE_LUTVQ;
+        if (t->ne[0] <= 0 || t->ne[1] <= 0 || t->ne[2] <= 0 || t->ne[3] != 1 ||
+            t->ne[0] > std::numeric_limits<int>::max() ||
+            t->ne[1] > std::numeric_limits<int>::max() ||
+            t->ne[2] > std::numeric_limits<int>::max() ||
+            (t->ne[0] % QK_LUCE_LUTVQ) != 0 ||
+            (t->ne[0] / QK_LUCE_LUTVQ) > 65535) {
+            err_out = "lutvq pre-alloc: invalid shape on " + wname;
+            return false;
+        }
+        if (!ds4_lutvq_shape_matches_model(t, p, n_embd, n_ff_exp, n_expert)) {
+            err_out = "lutvq pre-alloc: " + wname + " shape does not match model geometry";
+            return false;
+        }
+        const int in_dim  = (int) t->ne[0];
+        const int out_dim = (int) t->ne[1];
+        const int n_exp   = (int) t->ne[2];
+        const int n_sg    = in_dim / QK_LUCE_LUTVQ;
 
-            const uint64_t want_scales = luce_lutvq_expected_scales_bytes(out_dim, in_dim);
-            size_t total_scales_bytes = 0;
-            if (want_scales == 0 || want_scales > std::numeric_limits<size_t>::max() ||
-                ds4_size_mul_overflow((size_t) n_exp, (size_t) want_scales, &total_scales_bytes) ||
-                ggml_nbytes(t) != total_scales_bytes) {
-                err_out = "lutvq pre-alloc: invalid scales byte size on " + wname;
-                return false;
-            }
+        const uint64_t want_scales = luce_lutvq_expected_scales_bytes(out_dim, in_dim);
+        size_t total_scales_bytes = 0;
+        if (want_scales == 0 || want_scales > std::numeric_limits<size_t>::max() ||
+            ds4_size_mul_overflow((size_t) n_exp, (size_t) want_scales, &total_scales_bytes) ||
+            ggml_nbytes(t) != total_scales_bytes) {
+            err_out = "lutvq pre-alloc: invalid scales byte size on " + wname;
+            return false;
+        }
 
-            size_t want_idx_bytes = 0;
-            if (ds4_size_mul_overflow((size_t) n_exp, sizeof(luce_lutvq_expert_desc), &want_idx_bytes)) {
-                err_out = "lutvq pre-alloc: descriptor table size overflow on " + base_name;
-                return false;
-            }
-            const int64_t idx_tid = gguf_find_tensor(gctx, (base_name + ".lutvq_index").c_str());
-            if (idx_tid < 0 || gguf_get_tensor_type(gctx, idx_tid) != GGML_TYPE_I8 ||
-                gguf_get_tensor_size(gctx, idx_tid) != want_idx_bytes) {
-                err_out = "lutvq pre-alloc: missing or invalid " + base_name + ".lutvq_index";
-                return false;
-            }
-            const size_t idx_off = gguf_get_tensor_offset(gctx, idx_tid);
-            if (!gguf_tensor_in_file(data_offset, idx_off, want_idx_bytes, mmap.len)) {
-                err_out = "lutvq pre-alloc: " + base_name + ".lutvq_index exceeds file bounds";
-                return false;
-            }
+        size_t want_idx_bytes = 0;
+        if (ds4_size_mul_overflow((size_t) n_exp, sizeof(luce_lutvq_expert_desc), &want_idx_bytes)) {
+            err_out = "lutvq pre-alloc: descriptor table size overflow on " + base_name;
+            return false;
+        }
+        const int64_t idx_tid = gguf_find_tensor(gctx, (base_name + ".lutvq_index").c_str());
+        if (idx_tid < 0 || gguf_get_tensor_type(gctx, idx_tid) != GGML_TYPE_I8 ||
+            gguf_get_tensor_size(gctx, idx_tid) != want_idx_bytes) {
+            err_out = "lutvq pre-alloc: missing or invalid " + base_name + ".lutvq_index";
+            return false;
+        }
+        const size_t idx_off = gguf_get_tensor_offset(gctx, idx_tid);
+        if (!gguf_tensor_in_file(data_offset, idx_off, want_idx_bytes, mmap.len)) {
+            err_out = "lutvq pre-alloc: " + base_name + ".lutvq_index exceeds file bounds";
+            return false;
+        }
 
-            const int64_t codes_tid = gguf_find_tensor(gctx, (base_name + ".lutvq_codes").c_str());
-            if (codes_tid < 0 || gguf_get_tensor_type(gctx, codes_tid) != GGML_TYPE_I8) {
-                err_out = "lutvq pre-alloc: missing or invalid " + base_name + ".lutvq_codes";
+        const int64_t codes_tid = gguf_find_tensor(gctx, (base_name + ".lutvq_codes").c_str());
+        if (codes_tid < 0 || gguf_get_tensor_type(gctx, codes_tid) != GGML_TYPE_I8) {
+            err_out = "lutvq pre-alloc: missing or invalid " + base_name + ".lutvq_codes";
+            return false;
+        }
+        const size_t codes_off = gguf_get_tensor_offset(gctx, codes_tid);
+        const size_t codes_sz  = gguf_get_tensor_size(gctx, codes_tid);
+        if (!gguf_tensor_in_file(data_offset, codes_off, codes_sz, mmap.len)) {
+            err_out = "lutvq pre-alloc: " + base_name + ".lutvq_codes exceeds file bounds";
+            return false;
+        }
+
+        bool has_lut[3] = { false, false, false };
+        const struct { const char * suffix; size_t D; } luts[3] = {
+            { ".lutvq_lut_d8", 8u }, { ".lutvq_lut_d4", 4u }, { ".lutvq_lut_d2", 2u },
+        };
+        for (int d_idx = 0; d_idx < 3; ++d_idx) {
+            const auto & lt = luts[d_idx];
+            const int64_t tid = gguf_find_tensor(gctx, (base_name + lt.suffix).c_str());
+            if (tid < 0) continue;
+            size_t sg_entries = 0, want_sz = 0;
+            if (ds4_size_mul_overflow((size_t) n_sg, (size_t) LUCE_LUTVQ_LUT_SIZE, &sg_entries) ||
+                ds4_size_mul_overflow(sg_entries, lt.D, &want_sz)) {
+                err_out = "lutvq pre-alloc: LUT size overflow on " + base_name + lt.suffix;
                 return false;
             }
-            const size_t codes_off = gguf_get_tensor_offset(gctx, codes_tid);
-            const size_t codes_sz  = gguf_get_tensor_size(gctx, codes_tid);
-            if (!gguf_tensor_in_file(data_offset, codes_off, codes_sz, mmap.len)) {
-                err_out = "lutvq pre-alloc: " + base_name + ".lutvq_codes exceeds file bounds";
+            const size_t lt_off = gguf_get_tensor_offset(gctx, tid);
+            const size_t lt_sz  = gguf_get_tensor_size(gctx, tid);
+            if (gguf_get_tensor_type(gctx, tid) != GGML_TYPE_I8 ||
+                lt_sz != want_sz ||
+                !gguf_tensor_in_file(data_offset, lt_off, lt_sz, mmap.len)) {
+                err_out = "lutvq pre-alloc: invalid " + base_name + lt.suffix + " type/size/bounds";
                 return false;
             }
+            has_lut[d_idx] = true;
+        }
 
-            bool has_lut[3] = { false, false, false };
-            const struct { const char * suffix; size_t D; } luts[3] = {
-                { ".lutvq_lut_d8", 8u }, { ".lutvq_lut_d4", 4u }, { ".lutvq_lut_d2", 2u },
-            };
-            for (int d_idx = 0; d_idx < 3; ++d_idx) {
-                const auto & lt = luts[d_idx];
-                const int64_t tid = gguf_find_tensor(gctx, (base_name + lt.suffix).c_str());
-                if (tid < 0) continue;
-                size_t sg_entries = 0, want_sz = 0;
-                if (ds4_size_mul_overflow((size_t) n_sg, (size_t) LUCE_LUTVQ_LUT_SIZE, &sg_entries) ||
-                    ds4_size_mul_overflow(sg_entries, lt.D, &want_sz)) {
-                    err_out = "lutvq pre-alloc: LUT size overflow on " + base_name + lt.suffix;
-                    return false;
-                }
-                const size_t lt_off = gguf_get_tensor_offset(gctx, tid);
-                const size_t lt_sz  = gguf_get_tensor_size(gctx, tid);
-                if (gguf_get_tensor_type(gctx, tid) != GGML_TYPE_I8 ||
-                    lt_sz != want_sz ||
-                    !gguf_tensor_in_file(data_offset, lt_off, lt_sz, mmap.len)) {
-                    err_out = "lutvq pre-alloc: invalid " + base_name + lt.suffix + " type/size/bounds";
-                    return false;
-                }
-                has_lut[d_idx] = true;
+        const auto * descs = reinterpret_cast<const luce_lutvq_expert_desc *>(
+                file_bytes + data_offset + idx_off);
+        for (int e = 0; e < n_exp; ++e) {
+            const luce_lutvq_expert_desc & d = descs[e];
+            if (!luce_lutvq_mode_valid(d.mode)) {
+                err_out = "lutvq pre-alloc: invalid mode on " + base_name + " expert " + std::to_string(e);
+                return false;
             }
-
-            const auto * descs = reinterpret_cast<const luce_lutvq_expert_desc *>(
-                    file_bytes + data_offset + idx_off);
-            for (int e = 0; e < n_exp; ++e) {
-                const luce_lutvq_expert_desc & d = descs[e];
-                if (!luce_lutvq_mode_valid(d.mode)) {
-                    err_out = "lutvq pre-alloc: invalid mode on " + base_name + " expert " + std::to_string(e);
-                    return false;
-                }
-                const uint64_t want_codes = luce_lutvq_expected_codes_bytes(d.mode, out_dim, in_dim);
-                if (want_codes == 0 ||
-                    (uint64_t) d.codes_bytes != want_codes ||
-                    (uint64_t) d.scales_bytes != want_scales ||
-                    (d.codes_offset % 256u) != 0 ||
-                    d.codes_offset > codes_sz || want_codes > codes_sz - d.codes_offset ||
-                    d.rotation_id != 0 || d.flags != LUCE_LUTVQ_FLAGS_V1) {
-                    err_out = "lutvq pre-alloc: corrupt or unaligned descriptor on " +
-                              base_name + " expert " + std::to_string(e);
-                    return false;
-                }
-                const luce_lutvq_mode_spec sp = luce_lutvq_get_mode_spec(d.mode);
-                if (!has_lut[sp.d_idx]) {
-                    err_out = "lutvq pre-alloc: " + base_name + " expert " + std::to_string(e) +
-                              " references missing D=" + std::to_string(sp.D) + " LUT";
-                    return false;
-                }
-                size_t aligned = 0;
-                if (!ds4_lutvq_align256_checked((size_t) d.codes_bytes, aligned)) {
-                    err_out = "lutvq pre-alloc: aligned code size overflow on " + base_name;
-                    return false;
-                }
+            const uint64_t want_codes = luce_lutvq_expected_codes_bytes(d.mode, out_dim, in_dim);
+            if (want_codes == 0 ||
+                (uint64_t) d.codes_bytes != want_codes ||
+                (uint64_t) d.scales_bytes != want_scales ||
+                (d.codes_offset % 256u) != 0 ||
+                d.codes_offset > codes_sz || want_codes > codes_sz - d.codes_offset ||
+                d.rotation_id != 0 || d.flags != LUCE_LUTVQ_FLAGS_V1) {
+                err_out = "lutvq pre-alloc: corrupt or unaligned descriptor on " +
+                          base_name + " expert " + std::to_string(e);
+                return false;
+            }
+            const luce_lutvq_mode_spec sp = luce_lutvq_get_mode_spec(d.mode);
+            if (!has_lut[sp.d_idx]) {
+                err_out = "lutvq pre-alloc: " + base_name + " expert " + std::to_string(e) +
+                          " references missing D=" + std::to_string(sp.D) + " LUT";
+                return false;
+            }
+            size_t aligned = 0;
+            if (!ds4_lutvq_align256_checked((size_t) d.codes_bytes, aligned)) {
+                err_out = "lutvq pre-alloc: aligned code size overflow on " + base_name;
+                return false;
             }
         }
     }
@@ -3189,8 +3227,8 @@ bool load_deepseek4_gguf_partial(const std::string & path,
     {
         std::string lutvq_err;
         if (!ds4_validate_lutvq_file_prealloc(
-                gctx, meta_ctx, mmap, data_offset, n_layer, n_embd, n_ff_exp, n_expert,
-                plan, lutvq_err)) {
+                gctx, allocs, mmap, data_offset, n_layer, n_embd, n_ff_exp, n_expert,
+                lutvq_err)) {
             mmap.close_map();
             return fail(lutvq_err);
         }

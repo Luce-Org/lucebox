@@ -22,6 +22,7 @@ using CppUnitTestFramework::CommonFixture;
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <limits>
 #include <random>
 #include <thread>
 #include <vector>
@@ -812,7 +813,12 @@ TEST_CASE(LuceLutVqGpuFixture, concurrent_replace_and_teardown_stress) {
     std::vector<float> gpu_out(n_out);
     auto max_diff = [&](const std::vector<float> & a, const std::vector<float> & b) {
         float m = 0.0f;
-        for (size_t i = 0; i < a.size(); ++i) m = std::max(m, std::fabs(a[i] - b[i]));
+        for (size_t i = 0; i < a.size(); ++i) {
+            if (!std::isfinite(a[i]) || !std::isfinite(b[i])) {
+                return std::numeric_limits<float>::infinity();
+            }
+            m = std::max(m, std::fabs(a[i] - b[i]));
+        }
         return m;
     };
 
