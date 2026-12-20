@@ -356,6 +356,22 @@ static size_t align_up_size(size_t x, size_t a) {
     return r == 0 ? x : x + (a - r);
 }
 
+static bool align_up_size_checked(size_t x, size_t a, size_t * out) {
+    if (a == 0) {
+        *out = x;
+        return true;
+    }
+    const size_t r = x % a;
+    if (r == 0) {
+        *out = x;
+        return true;
+    }
+    const size_t pad = a - r;
+    if (pad > std::numeric_limits<size_t>::max() - x) return false;
+    *out = x + pad;
+    return true;
+}
+
 static bool parse_block_tensor_name(const char * name, int & layer_id) {
     const char prefix[] = "blk.";
     const size_t prefix_len = sizeof(prefix) - 1;
@@ -1853,6 +1869,42 @@ static bool ds4_populate_lutvq_memory_metadata(
                 std::fprintf(stderr, "[deepseek4] lutvq: invalid %s.lutvq_index bounds/size\n", base_name.c_str());
                 ok = false; break;
             }
+            const int64_t codes_tid = gguf_find_tensor(gctx, (base_name + ".lutvq_codes").c_str());
+            if (codes_tid < 0 || gguf_get_tensor_type(gctx, codes_tid) != GGML_TYPE_I8) {
+                std::fprintf(stderr, "[deepseek4] lutvq: missing or non-I8 %s.lutvq_codes\n", base_name.c_str());
+                ok = false; break;
+            }
+            const size_t codes_off = gguf_get_tensor_offset(gctx, codes_tid);
+            const size_t codes_sz  = gguf_get_tensor_size(gctx, codes_tid);
+            if (!gguf_tensor_in_file(data_start, codes_off, codes_sz, mmap.len)) {
+                std::fprintf(stderr, "[deepseek4] lutvq: invalid %s.lutvq_codes file bounds\n", base_name.c_str());
+                ok = false; break;
+            }
+
+            uint64_t fixed_lut = 256u;  // replicated Q256 signs per owner registration
+            bool has_lut[3] = { false, false, false };
+            const struct { const char * suffix; size_t D; } luts[3] = {
+                { ".lutvq_lut_d8", 8u }, { ".lutvq_lut_d4", 4u }, { ".lutvq_lut_d2", 2u },
+            };
+            for (int li_d = 0; li_d < 3; ++li_d) {
+                const auto & lt = luts[li_d];
+                const int64_t tid = gguf_find_tensor(gctx, (base_name + lt.suffix).c_str());
+                if (tid < 0) continue;
+                const size_t want_sz = (size_t) n_sg * LUCE_LUTVQ_LUT_SIZE * lt.D;
+                const size_t lt_off  = gguf_get_tensor_offset(gctx, tid);
+                const size_t lt_sz   = gguf_get_tensor_size(gctx, tid);
+                if (gguf_get_tensor_type(gctx, tid) != GGML_TYPE_I8 ||
+                    lt_sz != want_sz ||
+                    !gguf_tensor_in_file(data_start, lt_off, lt_sz, mmap.len)) {
+                    std::fprintf(stderr, "[deepseek4] lutvq: invalid %s%s type/size/bounds\n",
+                                 base_name.c_str(), lt.suffix);
+                    ok = false; break;
+                }
+                has_lut[li_d] = true;
+                fixed_lut += (uint64_t) want_sz;
+            }
+            if (!ok) break;
+
             const auto * descs = reinterpret_cast<const luce_lutvq_expert_desc *>(
                     file_bytes + data_start + idx_off);
             L.lutvq[p].expert_codes_bytes.resize((size_t) n_exp);
@@ -1862,9 +1914,17 @@ static bool ds4_populate_lutvq_memory_metadata(
                 if (!luce_lutvq_mode_valid(d.mode) || want_codes == 0 ||
                     (uint64_t) d.codes_bytes != want_codes ||
                     (uint64_t) d.scales_bytes != want_scales ||
+                    (d.codes_offset % 256u) != 0 ||
+                    d.codes_offset > codes_sz || want_codes > codes_sz - d.codes_offset ||
                     d.rotation_id != 0 || d.flags != LUCE_LUTVQ_FLAGS_V1) {
                     std::fprintf(stderr, "[deepseek4] lutvq: invalid descriptor for %s expert %d\n",
                                  base_name.c_str(), e);
+                    ok = false; break;
+                }
+                const luce_lutvq_mode_spec sp = luce_lutvq_get_mode_spec(d.mode);
+                if (!has_lut[sp.d_idx]) {
+                    std::fprintf(stderr, "[deepseek4] lutvq: %s expert %d requires missing D=%u LUT\n",
+                                 base_name.c_str(), e, (unsigned) sp.D);
                     ok = false; break;
                 }
                 size_t aligned = 0;
@@ -1874,23 +1934,6 @@ static bool ds4_populate_lutvq_memory_metadata(
                 L.lutvq[p].expert_codes_bytes[(size_t) e] = (uint64_t) aligned;
             }
             if (!ok) break;
-
-            uint64_t fixed_lut = 256u;  // replicated Q256 signs per owner registration
-            const struct { const char * suffix; size_t D; } luts[3] = {
-                { ".lutvq_lut_d8", 8u }, { ".lutvq_lut_d4", 4u }, { ".lutvq_lut_d2", 2u },
-            };
-            for (const auto & lt : luts) {
-                const int64_t tid = gguf_find_tensor(gctx, (base_name + lt.suffix).c_str());
-                if (tid < 0) continue;
-                const size_t want_sz = (size_t) n_sg * LUCE_LUTVQ_LUT_SIZE * lt.D;
-                if (gguf_get_tensor_type(gctx, tid) != GGML_TYPE_I8 ||
-                    gguf_get_tensor_size(gctx, tid) != want_sz) {
-                    std::fprintf(stderr, "[deepseek4] lutvq: invalid %s%s type/size\n",
-                                 base_name.c_str(), lt.suffix);
-                    ok = false; break;
-                }
-                fixed_lut += (uint64_t) want_sz;
-            }
             L.lutvq[p].fixed_lut_bytes = fixed_lut;
         }
     }
@@ -2156,6 +2199,7 @@ static bool ds4_register_lutvq_tensors(
                         if (want_codes == 0 ||
                             (uint64_t) d.codes_bytes != want_codes ||
                             (uint64_t) d.scales_bytes != want_scales ||
+                            (d.codes_offset % 256u) != 0 ||
                             d.rotation_id != 0 || d.flags != LUCE_LUTVQ_FLAGS_V1 ||
                             d.codes_offset > codes_view.size ||
                             want_codes > codes_view.size - d.codes_offset) {
@@ -2252,6 +2296,178 @@ static bool ds4_register_lutvq_tensors(
                  hybrid ? (register_cold ? " [hybrid dual-owner compact slabs]"
                                          : " [hybrid primary-only compact slabs]")
                         : " [zero-copy device]");
+    return true;
+}
+
+// Complete pre-allocation validation of all kept GGML_TYPE_LUCE_LUTVQ tensors and
+// their companion slabs (Q256 signs, descriptors, 256B-aligned code bounds, and
+// Direct INT8 LUTs) BEFORE allocating any GPU weight buffers.
+static bool ds4_validate_lutvq_file_prealloc(
+        gguf_context * gctx,
+        ggml_context * meta_ctx,
+        const DS4Mmap & mmap,
+        size_t data_offset,
+        uint32_t n_layer,
+        const TargetLoadPlan & plan,
+        std::string & err_out) {
+    static const char * k_part_prefix[3] = {
+        "ffn_gate_exps", "ffn_up_exps", "ffn_down_exps"
+    };
+    const auto * file_bytes = static_cast<const uint8_t *>(mmap.addr);
+
+    bool any_lutvq = false;
+    for (uint32_t li = 0; li < n_layer && !any_lutvq; ++li) {
+        for (int p = 0; p < 3; ++p) {
+            const std::string wname = "blk." + std::to_string(li) + "." + k_part_prefix[p] + ".weight";
+            if (!should_keep_ds4_tensor(wname.c_str(), plan)) continue;
+            const ggml_tensor * t = find_tensor(meta_ctx, wname.c_str());
+            if (t && t->type == GGML_TYPE_LUCE_LUTVQ) {
+                any_lutvq = true;
+                break;
+            }
+        }
+    }
+    if (!any_lutvq) return true;
+
+    // 1. Validate global Q256 Rademacher signs tensor.
+    const int64_t signs_tid = gguf_find_tensor(gctx, "luce.lutvq.q256_signs");
+    if (signs_tid < 0 || gguf_get_tensor_type(gctx, signs_tid) != GGML_TYPE_I8 ||
+        gguf_get_tensor_size(gctx, signs_tid) != 256u) {
+        err_out = "lutvq pre-alloc: missing or invalid luce.lutvq.q256_signs (need 256 I8 bytes)";
+        return false;
+    }
+    const size_t signs_off = gguf_get_tensor_offset(gctx, signs_tid);
+    if (!gguf_tensor_in_file(data_offset, signs_off, 256u, mmap.len)) {
+        err_out = "lutvq pre-alloc: luce.lutvq.q256_signs exceeds file bounds";
+        return false;
+    }
+    const auto * signs = reinterpret_cast<const int8_t *>(file_bytes + data_offset + signs_off);
+    for (int i = 0; i < 256; ++i) {
+        if (signs[i] != 1 && signs[i] != -1) {
+            err_out = "lutvq pre-alloc: luce.lutvq.q256_signs[" + std::to_string(i) + "] is not +/-1";
+            return false;
+        }
+    }
+
+    // 2. Validate every kept LUT-VQ expert projection and its companions.
+    for (uint32_t li = 0; li < n_layer; ++li) {
+        for (int p = 0; p < 3; ++p) {
+            const std::string base_name = "blk." + std::to_string(li) + "." + k_part_prefix[p];
+            const std::string wname = base_name + ".weight";
+            if (!should_keep_ds4_tensor(wname.c_str(), plan)) continue;
+            const ggml_tensor * t = find_tensor(meta_ctx, wname.c_str());
+            if (!t || t->type != GGML_TYPE_LUCE_LUTVQ) continue;
+
+            if (t->ne[0] <= 0 || t->ne[1] <= 0 || t->ne[2] <= 0 || t->ne[3] != 1 ||
+                t->ne[0] > std::numeric_limits<int>::max() ||
+                t->ne[1] > std::numeric_limits<int>::max() ||
+                t->ne[2] > std::numeric_limits<int>::max() ||
+                (t->ne[0] % QK_LUCE_LUTVQ) != 0 ||
+                (t->ne[0] / QK_LUCE_LUTVQ) > 65535) {
+                err_out = "lutvq pre-alloc: invalid shape on " + wname;
+                return false;
+            }
+            const int in_dim  = (int) t->ne[0];
+            const int out_dim = (int) t->ne[1];
+            const int n_exp   = (int) t->ne[2];
+            const int n_sg    = in_dim / QK_LUCE_LUTVQ;
+
+            const uint64_t want_scales = luce_lutvq_expected_scales_bytes(out_dim, in_dim);
+            size_t total_scales_bytes = 0;
+            if (want_scales == 0 || want_scales > std::numeric_limits<size_t>::max() ||
+                ds4_size_mul_overflow((size_t) n_exp, (size_t) want_scales, &total_scales_bytes) ||
+                ggml_nbytes(t) != total_scales_bytes) {
+                err_out = "lutvq pre-alloc: invalid scales byte size on " + wname;
+                return false;
+            }
+
+            size_t want_idx_bytes = 0;
+            if (ds4_size_mul_overflow((size_t) n_exp, sizeof(luce_lutvq_expert_desc), &want_idx_bytes)) {
+                err_out = "lutvq pre-alloc: descriptor table size overflow on " + base_name;
+                return false;
+            }
+            const int64_t idx_tid = gguf_find_tensor(gctx, (base_name + ".lutvq_index").c_str());
+            if (idx_tid < 0 || gguf_get_tensor_type(gctx, idx_tid) != GGML_TYPE_I8 ||
+                gguf_get_tensor_size(gctx, idx_tid) != want_idx_bytes) {
+                err_out = "lutvq pre-alloc: missing or invalid " + base_name + ".lutvq_index";
+                return false;
+            }
+            const size_t idx_off = gguf_get_tensor_offset(gctx, idx_tid);
+            if (!gguf_tensor_in_file(data_offset, idx_off, want_idx_bytes, mmap.len)) {
+                err_out = "lutvq pre-alloc: " + base_name + ".lutvq_index exceeds file bounds";
+                return false;
+            }
+
+            const int64_t codes_tid = gguf_find_tensor(gctx, (base_name + ".lutvq_codes").c_str());
+            if (codes_tid < 0 || gguf_get_tensor_type(gctx, codes_tid) != GGML_TYPE_I8) {
+                err_out = "lutvq pre-alloc: missing or invalid " + base_name + ".lutvq_codes";
+                return false;
+            }
+            const size_t codes_off = gguf_get_tensor_offset(gctx, codes_tid);
+            const size_t codes_sz  = gguf_get_tensor_size(gctx, codes_tid);
+            if (!gguf_tensor_in_file(data_offset, codes_off, codes_sz, mmap.len)) {
+                err_out = "lutvq pre-alloc: " + base_name + ".lutvq_codes exceeds file bounds";
+                return false;
+            }
+
+            bool has_lut[3] = { false, false, false };
+            const struct { const char * suffix; size_t D; } luts[3] = {
+                { ".lutvq_lut_d8", 8u }, { ".lutvq_lut_d4", 4u }, { ".lutvq_lut_d2", 2u },
+            };
+            for (int d_idx = 0; d_idx < 3; ++d_idx) {
+                const auto & lt = luts[d_idx];
+                const int64_t tid = gguf_find_tensor(gctx, (base_name + lt.suffix).c_str());
+                if (tid < 0) continue;
+                size_t sg_entries = 0, want_sz = 0;
+                if (ds4_size_mul_overflow((size_t) n_sg, (size_t) LUCE_LUTVQ_LUT_SIZE, &sg_entries) ||
+                    ds4_size_mul_overflow(sg_entries, lt.D, &want_sz)) {
+                    err_out = "lutvq pre-alloc: LUT size overflow on " + base_name + lt.suffix;
+                    return false;
+                }
+                const size_t lt_off = gguf_get_tensor_offset(gctx, tid);
+                const size_t lt_sz  = gguf_get_tensor_size(gctx, tid);
+                if (gguf_get_tensor_type(gctx, tid) != GGML_TYPE_I8 ||
+                    lt_sz != want_sz ||
+                    !gguf_tensor_in_file(data_offset, lt_off, lt_sz, mmap.len)) {
+                    err_out = "lutvq pre-alloc: invalid " + base_name + lt.suffix + " type/size/bounds";
+                    return false;
+                }
+                has_lut[d_idx] = true;
+            }
+
+            const auto * descs = reinterpret_cast<const luce_lutvq_expert_desc *>(
+                    file_bytes + data_offset + idx_off);
+            for (int e = 0; e < n_exp; ++e) {
+                const luce_lutvq_expert_desc & d = descs[e];
+                if (!luce_lutvq_mode_valid(d.mode)) {
+                    err_out = "lutvq pre-alloc: invalid mode on " + base_name + " expert " + std::to_string(e);
+                    return false;
+                }
+                const uint64_t want_codes = luce_lutvq_expected_codes_bytes(d.mode, out_dim, in_dim);
+                if (want_codes == 0 ||
+                    (uint64_t) d.codes_bytes != want_codes ||
+                    (uint64_t) d.scales_bytes != want_scales ||
+                    (d.codes_offset % 256u) != 0 ||
+                    d.codes_offset > codes_sz || want_codes > codes_sz - d.codes_offset ||
+                    d.rotation_id != 0 || d.flags != LUCE_LUTVQ_FLAGS_V1) {
+                    err_out = "lutvq pre-alloc: corrupt or unaligned descriptor on " +
+                              base_name + " expert " + std::to_string(e);
+                    return false;
+                }
+                const luce_lutvq_mode_spec sp = luce_lutvq_get_mode_spec(d.mode);
+                if (!has_lut[sp.d_idx]) {
+                    err_out = "lutvq pre-alloc: " + base_name + " expert " + std::to_string(e) +
+                              " references missing D=" + std::to_string(sp.D) + " LUT";
+                    return false;
+                }
+                size_t aligned = 0;
+                if (!ds4_lutvq_align256_checked((size_t) d.codes_bytes, aligned)) {
+                    err_out = "lutvq pre-alloc: aligned code size overflow on " + base_name;
+                    return false;
+                }
+            }
+        }
+    }
     return true;
 }
 
@@ -2892,15 +3108,23 @@ bool load_deepseek4_gguf_partial(const std::string & path,
         }
         if (upload_to_backend) {
             if (a.dense_split) {
-                split_total_buf_size = align_up_size(
-                    split_total_buf_size, split_alignment);
-                a.buffer_offset = split_total_buf_size;
-                split_total_buf_size +=
-                    ggml_backend_buft_get_alloc_size(split_buft, t);
+                const size_t alloc_sz = ggml_backend_buft_get_alloc_size(split_buft, t);
+                size_t aligned_off = 0, next_total = 0;
+                if (!align_up_size_checked(split_total_buf_size, split_alignment, &aligned_off) ||
+                    ds4_size_add_overflow(aligned_off, alloc_sz, &next_total)) {
+                    return fail("dense TP split GPU buffer size overflow at " + std::string(tname));
+                }
+                a.buffer_offset = aligned_off;
+                split_total_buf_size = next_total;
             } else {
-                total_buf_size = align_up_size(total_buf_size, alignment);
-                a.buffer_offset = total_buf_size;
-                total_buf_size += ggml_backend_buft_get_alloc_size(buft, t);
+                const size_t alloc_sz = ggml_backend_buft_get_alloc_size(buft, t);
+                size_t aligned_off = 0, next_total = 0;
+                if (!align_up_size_checked(total_buf_size, alignment, &aligned_off) ||
+                    ds4_size_add_overflow(aligned_off, alloc_sz, &next_total)) {
+                    return fail("GPU buffer size overflow at " + std::string(tname));
+                }
+                a.buffer_offset = aligned_off;
+                total_buf_size = next_total;
             }
         }
         allocs.push_back(a);
@@ -2917,6 +3141,38 @@ bool load_deepseek4_gguf_partial(const std::string & path,
         return false;
     }
 
+    // ── Memory-map the file and validate all tensor bounds & LUT-VQ companions
+    //    BEFORE allocating any GPU buffers ──────────────────────────────────
+    DS4Mmap mmap;
+    std::string mmap_err;
+    if (!mmap.open_ro(path, mmap_err)) {
+        return fail("mmap: " + mmap_err);
+    }
+    for (auto & a : allocs) {
+        if (!gguf_tensor_in_file(data_offset, a.tensor_offset, a.file_size, mmap.len)) {
+            set_last_error(gguf_bounds_error("deepseek4 GGUF",
+                                             ggml_get_name(a.tensor),
+                                             ggml_type_name(a.tensor->type),
+                                             data_offset,
+                                             a.tensor_offset,
+                                             a.file_size,
+                                             mmap.len));
+            mmap.close_map();
+            gguf_free(gctx);
+            ggml_free(meta_ctx);
+            return false;
+        }
+        a.file_offset = data_offset + a.tensor_offset;
+    }
+    {
+        std::string lutvq_err;
+        if (!ds4_validate_lutvq_file_prealloc(
+                gctx, meta_ctx, mmap, data_offset, n_layer, plan, lutvq_err)) {
+            mmap.close_map();
+            return fail(lutvq_err);
+        }
+    }
+
     // ── Allocate GPU buffer ─────────────────────────────────────────────
     ggml_backend_buffer_t buf = nullptr;
     ggml_backend_buffer_t split_buf = nullptr;
@@ -2924,6 +3180,7 @@ bool load_deepseek4_gguf_partial(const std::string & path,
         buf = ggml_backend_alloc_buffer(backend, total_buf_size);
         if (!buf) {
             set_last_error("failed to allocate GPU buffer (" + std::to_string(total_buf_size) + " bytes)");
+            mmap.close_map();
             gguf_free(gctx);
             if (meta_ctx) ggml_free(meta_ctx);
             return false;
@@ -2936,6 +3193,7 @@ bool load_deepseek4_gguf_partial(const std::string & path,
         if (!split_buf) {
             set_last_error("failed to allocate dense TP split buffer (" +
                            std::to_string(split_total_buf_size) + " bytes)");
+            mmap.close_map();
             if (buf) ggml_backend_buffer_free(buf);
             gguf_free(gctx);
             if (meta_ctx) ggml_free(meta_ctx);
@@ -2959,34 +3217,6 @@ bool load_deepseek4_gguf_partial(const std::string & path,
                                       tensor_base + a.buffer_offset) !=
                 GGML_STATUS_SUCCESS) {
             set_last_error("ggml_backend_tensor_alloc failed");
-            if (split_buf) ggml_backend_buffer_free(split_buf);
-            if (buf) ggml_backend_buffer_free(buf);
-            gguf_free(gctx);
-            ggml_free(meta_ctx);
-            return false;
-        }
-    }
-
-    // ── Memory-map the file and copy tensor data ────────────────────────
-    DS4Mmap mmap;
-    std::string mmap_err;
-    if (!mmap.open_ro(path, mmap_err)) {
-        set_last_error("mmap: " + mmap_err);
-        if (split_buf) ggml_backend_buffer_free(split_buf);
-        if (buf) ggml_backend_buffer_free(buf);
-        gguf_free(gctx);
-        ggml_free(meta_ctx);
-        return false;
-    }
-    for (auto & a : allocs) {
-        if (!gguf_tensor_in_file(data_offset, a.tensor_offset, a.file_size, mmap.len)) {
-            set_last_error(gguf_bounds_error("deepseek4 GGUF",
-                                             ggml_get_name(a.tensor),
-                                             ggml_type_name(a.tensor->type),
-                                             data_offset,
-                                             a.tensor_offset,
-                                             a.file_size,
-                                             mmap.len));
             mmap.close_map();
             if (split_buf) ggml_backend_buffer_free(split_buf);
             if (buf) ggml_backend_buffer_free(buf);
@@ -2994,7 +3224,6 @@ bool load_deepseek4_gguf_partial(const std::string & path,
             ggml_free(meta_ctx);
             return false;
         }
-        a.file_offset = data_offset + a.tensor_offset;
     }
 
     // Tensors in one plain buffer are read from the file on several threads

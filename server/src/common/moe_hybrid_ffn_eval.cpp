@@ -1500,13 +1500,20 @@ bool build_moe_hybrid_ffn_graph(
     // skips its own quantization. Same kernel, same bytes: the result is unchanged.
     // Up to 8 tokens: every quantized type takes MMVQ there (decode, verify).
     ggml_tensor * inp_secondary = inp;
-    const ggml_tensor * secondary_w = secondary_owner.gate_up ? secondary_owner.gate_up : secondary_owner.gate;
+    auto q8_handoff_weight_ok = [](const ggml_tensor * w) {
+        return w && ggml_is_quantized(w->type) &&
+               w->type != GGML_TYPE_LUCE_LUTVQ &&
+               w->type != GGML_TYPE_Q2_1_ROCMFP2_MIX &&
+               w->type != GGML_TYPE_Q3_1_ROCMFP3_MIX &&
+               w->type != GGML_TYPE_MXFP8;
+    };
+    // Require every projection that consumes `inp_secondary` (`gate_up`, or both
+    // `gate` and `up` when split) to support Q8_1 MMVQ handoff.
     const bool secondary_q8_handoff_compat =
-        secondary_w && ggml_is_quantized(secondary_w->type) &&
-        secondary_w->type != GGML_TYPE_LUCE_LUTVQ &&
-        secondary_w->type != GGML_TYPE_Q2_1_ROCMFP2_MIX &&
-        secondary_w->type != GGML_TYPE_Q3_1_ROCMFP3_MIX &&
-        secondary_w->type != GGML_TYPE_MXFP8;
+        secondary_owner.gate_up
+            ? q8_handoff_weight_ok(secondary_owner.gate_up)
+            : (q8_handoff_weight_ok(secondary_owner.gate) &&
+               q8_handoff_weight_ok(secondary_owner.up));
     if (moe_q8_handoff_enabled() && schedule_graph && secondary_owner.available() &&
         secondary_q8_handoff_compat && inp->type == GGML_TYPE_F32 &&
         inp->ne[0] % 512 == 0 && inp->ne[1] == n_tokens && n_tokens <= 8) {

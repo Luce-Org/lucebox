@@ -40,3 +40,6 @@ bool ggml_cuda_lutvq_mul_mat_id_glu(
 // True if `vx` is a registered GGML_TYPE_LUCE_LUTVQ tensor base or valid expert slice.
 bool ggml_cuda_lutvq_registered(const void * vx);
 bool ggml_cuda_lutvq_registered_slice(const void * vx);
+
+// Shared eligibility predicate for `ggml_backend_cuda_device_supports_op` and runtime dispatch.
+bool ggml_cuda_lutvq_supports_op(int device, const ggml_tensor * op);

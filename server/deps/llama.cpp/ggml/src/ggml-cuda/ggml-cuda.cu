@@ -10542,11 +10542,7 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
                         return true;
                     case GGML_TYPE_LUCE_LUTVQ:
                         return !is_cuda_split &&
-                               op->type == GGML_TYPE_F32 &&
-                               b->type == GGML_TYPE_F32 &&
-                               (op->op == GGML_OP_MUL_MAT_ID || op->op == GGML_OP_MUL_MAT) &&
-                               (a->ne[0] % ggml_blck_size(GGML_TYPE_LUCE_LUTVQ)) == 0 &&
-                               (a->data == nullptr || ggml_cuda_lutvq_registered_slice(a->data));
+                               ggml_cuda_lutvq_supports_op(dev_ctx->device, op);
                     default:
                         return false;
                 }

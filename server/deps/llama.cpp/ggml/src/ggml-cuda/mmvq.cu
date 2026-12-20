@@ -1288,6 +1288,12 @@ bool ggml_cuda_mmvq_mmid_grouped_fuses(ggml_type type, int cc) {
 }
 
 static int get_mmvq_mmid_max_batch_arch(ggml_type type, int cc) {
+    if (type == GGML_TYPE_LUCE_LUTVQ ||
+        type == GGML_TYPE_Q2_1_ROCMFP2_MIX ||
+        type == GGML_TYPE_Q3_1_ROCMFP3_MIX ||
+        type == GGML_TYPE_MXFP8) {
+        return 0;
+    }
     static const bool moe_kernel_enabled =
         mmvq_env_flag("LUCE_CUDA_MMVQ_MOE_KERNEL", true);
     // NVIDIA: Volta, Ada Lovelace, and Blackwell always use MMVQ for MUL_MAT_ID.
@@ -1364,6 +1370,12 @@ static bool mmid_invariant_tokenwise(ggml_type type, int cc, int64_t ncols) {
 // Device constexpr: returns the max batch size for the current arch+type at compile time.
 template <ggml_type type>
 static constexpr __device__ int get_mmvq_mmid_max_batch_for_device() {
+    if constexpr (type == GGML_TYPE_LUCE_LUTVQ ||
+                  type == GGML_TYPE_Q2_1_ROCMFP2_MIX ||
+                  type == GGML_TYPE_Q3_1_ROCMFP3_MIX ||
+                  type == GGML_TYPE_MXFP8) {
+        return 0;
+    }
 #if defined(RDNA4)
     return get_mmvq_mmid_max_batch_rdna4(type);
 #elif defined(RDNA3)
