@@ -461,7 +461,7 @@ public:
                     seq.emplace_back("|", false);
                     i++;
                 } else if (c == '*' || c == '+' || c == '?') {
-                    if (seq.empty() || seq.back().first == "|") {
+                    if (seq.empty() || (seq.back().first == "|" && !seq.back().second)) {
                         _errors.push_back("Pattern quantifier has no preceding expression");
                         return std::make_pair("", false);
                     }
@@ -499,7 +499,7 @@ public:
                         _errors.push_back("Invalid number in curly brackets");
                         return std::make_pair("", false);
                     }
-                    if (seq.empty() || seq.back().first == "|") {
+                    if (seq.empty() || (seq.back().first == "|" && !seq.back().second)) {
                         _errors.push_back("Pattern quantifier has no preceding expression");
                         return std::make_pair("", false);
                     }

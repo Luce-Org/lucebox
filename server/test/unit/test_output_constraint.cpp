@@ -235,6 +235,13 @@ TEST_CASE(OutputConstraintFixture, schema_pattern_handles_empty_and_non_capturin
     CHECK(matches(group, "\"a\""));
     CHECK(matches(group, "\"b\""));
     CHECK(!matches(group, "\"c\""));
+
+    // An escaped literal pipe is an expression, not the alternation operator.
+    const auto escaped_pipe = json_schema_to_grammar(
+        Schema::parse(R"({"type":"string","pattern":"^\\|*$"})"));
+    CHECK(matches(escaped_pipe, "\"\""));
+    CHECK(matches(escaped_pipe, "\"||\""));
+    CHECK(!matches(escaped_pipe, "\"a\""));
 }
 
 TEST_CASE(OutputConstraintFixture, sampler_redraws_a_rejected_token_from_the_allowed_ones) {
