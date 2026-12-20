@@ -7,13 +7,6 @@ namespace luce::common {
 
 static constexpr std::string_view kBillingHeader = "x-anthropic-billing-header:";
 
-// Returns true if `s`, after skipping leading whitespace, starts with kBillingHeader.
-static bool is_billing_header_block(const std::string & s) {
-    auto pos = s.find_first_not_of(" \t\r\n");
-    if (pos == std::string::npos) return false;
-    return s.compare(pos, kBillingHeader.size(), kBillingHeader) == 0;
-}
-
 // Strip any line whose ltrimmed text starts with kBillingHeader from a multi-line string.
 static std::string strip_billing_header_lines(const std::string & s) {
     std::string out;
@@ -61,12 +54,12 @@ std::string normalize_system_for_cache(const json & system_or_messages) {
             }
             return "";
         }
-        // Anthropic content-block array: skip billing-header blocks entirely.
+        // Anthropic content-block array: strip billing-header lines from each
+        // text block, keeping any instructions that follow the header in it.
         std::string out;
         for (const auto & block : system_or_messages) {
             if (block.is_object() && block.value("type", "") == "text") {
-                std::string text = block.value("text", "");
-                if (!is_billing_header_block(text)) out += text;
+                out += strip_billing_header_lines(block.value("text", ""));
             }
         }
         return out;
