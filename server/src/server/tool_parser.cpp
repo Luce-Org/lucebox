@@ -182,7 +182,19 @@ bool find_tool_syntax_start(const std::string & text, const json & tools,
             [&](const char * open) {
                 return text.compare(idx, std::strlen(open), open) == 0;
             });
-        if (opener || declared_tool_open_at(text, idx, tools) ||
+        // The atem opener is Muse-only syntax, but this detector is
+        // model-agnostic: a bare quote of the literal in prose must not
+        // swallow following text. Require an invoke tag shortly after it;
+        // real Muse calls carry one immediately.
+        bool atem_only = opener &&
+            text.compare(idx, sizeof(ATEM_FUNCTION_CALLS_OPEN) - 1,
+                         ATEM_FUNCTION_CALLS_OPEN) == 0;
+        if (atem_only) {
+            const size_t window = std::min(text.size(), idx + 512);
+            atem_only = text.find("<atem:invoke", idx) > window &&
+                        text.find("<invoke", idx) > window;
+        }
+        if ((opener && !atem_only) || declared_tool_open_at(text, idx, tools) ||
             declared_space_function_open_at(text, idx, tools)) {
             pos = idx;
             return true;

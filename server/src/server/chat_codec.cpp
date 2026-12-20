@@ -1975,7 +1975,7 @@ std::string muse_current_date() {
 
 std::string muse_effort_strength(const ChatCodecInput & input) {
     // Template map: low=8, medium=32, high=256, xhigh=512 (default xhigh).
-    if (!input.enable_thinking) return "512";
+    if (!input.enable_thinking) return "0";
     const std::string & e = input.reasoning_effort;
     if (e.empty() || e == "x-high" || e == "xhigh" || e == "max") return "512";
     if (e == "low" || e == "minimal") return "8";

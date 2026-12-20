@@ -404,6 +404,15 @@ int SseEmitter::consume_muse_envelope_token(
             return 1;
         }
         if (!is_special) muse_envelope_header_ += piece;
+        if (muse_envelope_header_.size() > 128) {
+            // Safety fallback if the model went off-format without a
+            // message/close marker: flush the header as text instead of
+            // swallowing everything that follows.
+            out_text = std::move(muse_envelope_header_);
+            muse_envelope_header_.clear();
+            muse_envelope_ = MuseEnvelope::kNone;
+            return 2;
+        }
         return 1;
     case MuseEnvelope::kBody:
         if (raw_token == "<|eot|>" || raw_token == "<|eom|>" || raw_token == "<|start|>") {

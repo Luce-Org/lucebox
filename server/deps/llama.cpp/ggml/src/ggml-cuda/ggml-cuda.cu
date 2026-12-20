@@ -6278,7 +6278,7 @@ static bool ggml_cuda_can_fuse(const struct ggml_cgraph *                cgraph,
         const bool mrope_mode = (mode & GGML_ROPE_TYPE_MROPE) != 0;
         const bool normal_mode = (mode & ~GGML_ROPE_TYPE_TAIL) == GGML_ROPE_TYPE_NORMAL;
         const bool mode_ok = (mrope_mode && mode != GGML_ROPE_TYPE_VISION && !(mode & GGML_ROPE_TYPE_TAIL)) ||
-                             (normal_mode && ops.size() == 3);
+                             (normal_mode && !(mode & GGML_ROPE_TYPE_TAIL) && ops.size() == 3);
         bool ok = gamma != nullptr && rope->src[0] == mul && rope->src[2] == nullptr &&
             mode_ok &&
             x->type == GGML_TYPE_F32 && norm->type == GGML_TYPE_F32 && mul->type == GGML_TYPE_F32 &&

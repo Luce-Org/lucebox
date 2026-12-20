@@ -50,6 +50,9 @@ struct MuseGlimmerLayer {
 };
 
 struct MuseGlimmerWeights {
+    // Raw ownership: ctx/buf/embed_mmap are released only by
+    // free_muse_glimmer_model(); never move-assign over a live instance
+    // without freeing it first (park/unpark does this via the free call).
     ggml_context *        ctx     = nullptr;
     ggml_backend_t        backend = nullptr;
     ggml_backend_buffer_t buf     = nullptr;

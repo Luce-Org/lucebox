@@ -140,6 +140,10 @@ tools and the Anthropic and Responses endpoints are served as before.
 (top level or under `extra_body`) turns them off for one request, and
 `"tool_checks": true` turns them on when the server has them off.
 
+Muse Glimmer (`muse_glimmer` / `muse-glimmer`) is the exception: its tool
+calls are parsed natively, so the checks are off by default for that arch
+only. Set `LUCE_MUSE_TOOL_CHECKS=1` to opt back in (see ENVIRONMENT.md).
+
 ---
 
 ## POST `/v1/chat/completions` (OpenAI-compatible)

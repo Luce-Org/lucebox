@@ -376,17 +376,32 @@ std::vector<ChatMessage> normalize_chat_messages(
 TokenDelivery classify_generated_token(
         Tokenizer & tokenizer, SseEmitter & emitter,
         int32_t token, std::string & text) {
+    const std::string & raw = tokenizer.raw_token(token);
+    // Decode once and reuse below; the Muse block needs the piece too.
+    const std::string piece = tokenizer.token_text(token);
+
+    // Muse Glimmer turn envelope (only with the muse-glimmer codec).
+    // Match on raw_token: token_text() decodes BPE/SentencePiece and can
+    // return an empty or altered piece for control-shaped tokens. Run this
+    // before the EOS check so a closing < |eot|> that is also the EOS id
+    // still closes an open reasoning block.
+    {
+        const int muse = emitter.consume_muse_envelope_token(raw, piece, text);
+        if (muse == 1) return TokenDelivery::kSkip;
+        if (muse == 2) return TokenDelivery::kText;
+        if (muse == 3) return TokenDelivery::kThinkTag;
+    }
+
     if (token == tokenizer.eos_id() || token == tokenizer.eos_chat_id()) {
         return TokenDelivery::kSkip;
     }
 
-    const std::string & raw = tokenizer.raw_token(token);
     if (emitter.suppress_undeclared_tool_protocol_token(raw)) {
         return TokenDelivery::kSkip;
     }
 
     // Inkling 2 sub-message protocol (<|message_model|> [name] <|content_*|> ... <|end_message|>).
-    const int ink = emitter.consume_inkling_protocol_token(raw, tokenizer.token_text(token), text);
+    const int ink = emitter.consume_inkling_protocol_token(raw, piece, text);
     if (ink == 1) return TokenDelivery::kSkip;
     if (ink == 2) return TokenDelivery::kText;
     if (ink == 3) return TokenDelivery::kThinkTag;
@@ -419,17 +434,6 @@ TokenDelivery classify_generated_token(
         return TokenDelivery::kText;
     }
 
-    // Muse Glimmer turn envelope (only with the muse-glimmer codec).
-    // Match on raw_token: token_text() decodes BPE/SentencePiece and can
-    // return an empty or altered piece for control-shaped tokens.
-    {
-        const std::string piece = tokenizer.token_text(token);
-        const int muse = emitter.consume_muse_envelope_token(raw, piece, text);
-        if (muse == 1) return TokenDelivery::kSkip;
-        if (muse == 2) return TokenDelivery::kText;
-        if (muse == 3) return TokenDelivery::kThinkTag;
-    }
-
     // Other special tokens are internal control markers. Byte-fallback
     // tokens such as <0xAB> are text and must still reach the emitter.
     if (raw.size() >= 2 && raw[0] == '<' && raw[1] == '|') {
@@ -440,7 +444,7 @@ TokenDelivery classify_generated_token(
         return TokenDelivery::kSkip;
     }
 
-    text = tokenizer.token_text(token);
+    text = piece;
     return TokenDelivery::kText;
 }
 

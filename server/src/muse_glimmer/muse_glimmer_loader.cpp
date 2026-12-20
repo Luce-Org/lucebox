@@ -6,7 +6,7 @@
 //   output.weight                     [hidden, vocab] (untied lm_head)
 //
 //   blk.<i>.attn_norm.weight          [hidden]   (weight+1 folded at conversion)
-//   blk.<i>.attn_post_norm.weight     [hidden]
+//   blk.<i>.post_attention_norm.weight [hidden]
 //   blk.<i>.attn_q.weight             [hidden, q_dim]
 //   blk.<i>.attn_k.weight             [hidden, kv_dim]
 //   blk.<i>.attn_v.weight             [hidden, kv_dim]
@@ -15,7 +15,7 @@
 //   blk.<i>.attn_q_norm.weight        [head_dim] (qk_scale folded)
 //   blk.<i>.attn_k_norm.weight        [head_dim] (identity)
 //   blk.<i>.ffn_norm.weight           [hidden]
-//   blk.<i>.ffn_post_norm.weight      [hidden]
+//   blk.<i>.post_ffw_norm.weight      [hidden]
 //   blk.<i>.ffn_gate.weight           [hidden, ffn]
 //   blk.<i>.ffn_up.weight             [hidden, ffn]
 //   blk.<i>.ffn_down.weight           [ffn, hidden]
@@ -49,6 +49,12 @@ bool copy_tensor_from_file(gguf_context * gctx, const char * name,
     const ggml_type src_type = gguf_get_tensor_type(gctx, idx);
     const ggml_type dst_type = dst->type;
     const int64_t n = ggml_nelements(dst);
+    // The source tensor must hold exactly the destination's elements in its
+    // own type; a metadata/dimension mismatch would read past the source.
+    if (gguf_get_tensor_size(gctx, idx) != (size_t)ggml_row_size(src_type, n)) {
+        std::fprintf(stderr, "[muse-glimmer] tensor size mismatch: %s\n", name);
+        return false;
+    }
 
     if (src_type == dst_type) {
         ggml_backend_tensor_set(dst, src, 0, ggml_nbytes(dst));
@@ -226,6 +232,10 @@ bool load_muse_glimmer_model(const std::string & path,
     if (!mmap.open(path, mmap_err)) {
         set_last_error(mmap_err);
         gguf_free(gctx);
+        ggml_backend_buffer_free(out.buf);
+        ggml_free(out.ctx);
+        out.buf = nullptr;
+        out.ctx = nullptr;
         return false;
     }
     const void * mm        = mmap.data();
@@ -275,6 +285,10 @@ bool load_muse_glimmer_model(const std::string & path,
         if (tidx < 0) {
             set_last_error("Muse Glimmer GGUF: token_embd.weight missing");
             gguf_free(gctx);
+            ggml_backend_buffer_free(out.buf);
+            ggml_free(out.ctx);
+            out.buf = nullptr;
+            out.ctx = nullptr;
             return false;
         }
         const size_t toff = gguf_get_tensor_offset(gctx, tidx);
@@ -302,6 +316,9 @@ bool load_muse_glimmer_model(const std::string & path,
 void free_muse_glimmer_model(MuseGlimmerWeights & w) {
     if (w.buf) { ggml_backend_buffer_free(w.buf); w.buf = nullptr; }
     if (w.ctx) { ggml_free(w.ctx); w.ctx = nullptr; }
+    // Release the CPU-embedding mmap and its pointers into it.
+    w.embedder = CpuEmbedder{};
+    w.embed_mmap = GgufMmap{};
     w.layers.clear();
     w.tok_embd = w.out_norm = w.output = nullptr;
     w.backend = nullptr;

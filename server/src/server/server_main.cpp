@@ -2995,7 +2995,7 @@ static int load_model(ModelOptions & model, LoadedModel & loaded, bool multi_mod
     // tool-checks passes run several full model generations per turn and
     // dominate Pi/agent latency. Opt back in with LUCE_MUSE_TOOL_CHECKS=1.
     if ((arch == "muse_glimmer" || arch == "muse-glimmer") &&
-        !std::getenv("LUCE_MUSE_TOOL_CHECKS")) {
+        !env_flag_enabled("LUCE_MUSE_TOOL_CHECKS")) {
         sconfig.tool_checks = false;
     }
     sconfig.model_path   = backend_model.path;

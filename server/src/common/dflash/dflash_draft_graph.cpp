@@ -384,10 +384,11 @@ bool build_draft_step(
         for (int q = 0; q < q_len; q++) {
             for (int k = 0; k < vis_ctx; k++)
                 mask_data[(size_t)q * kv_pad + k] = ZERO;
-            // DFlash2 drafters declare attention.causal=false: the noise
-            // block attends bidirectionally (block diffusion), not causally.
+            // Noise keys (k = eff_ctx + j): visible if j <= q (causal).
+            // This block only runs when sg.attn_mask exists, which requires
+            // dw.attn_causal; non-causal drafters get no mask at all.
             for (int j = 0; j < q_len; j++) {
-                if (!dw.attn_causal || j <= q)
+                if (j <= q)
                     mask_data[(size_t)q * kv_pad + (eff_ctx + j)] = ZERO;
             }
         }

@@ -72,12 +72,12 @@ bool resolve_chat_markers(const Tokenizer & tok, ChatMarkers & out) {
         return true;
     }
 
-    // Try Muse Glimmer: <|start|> opens each role/sub-message, <|eot|> /
-    // <|eom|> close it. Checked before Laguna, whose XML text encodes under
+    // Try Muse Glimmer: < |start|> opens each role/sub-message, < |eot|> /
+    // < |eom|> close it. Checked before Laguna, whose XML text encodes under
     // any BPE tokenizer and would otherwise claim this vocabulary.
-    const int32_t muse_start = exact_control_token("<|start|>");
-    const int32_t muse_eot = exact_control_token("<|eot|>");
-    const int32_t muse_eom = exact_control_token("<|eom|>");
+    const int32_t muse_start = exact_control_token("< |start|>");
+    const int32_t muse_eot = exact_control_token("< |eot|>");
+    const int32_t muse_eom = exact_control_token("< |eom|>");
     if (muse_start >= 0 && muse_eot >= 0 && muse_eom >= 0) {
         out.family = "muse";
         out.sys_role_prefix = {muse_start};

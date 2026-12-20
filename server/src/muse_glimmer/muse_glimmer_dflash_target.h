@@ -60,6 +60,10 @@ private:
     std::vector<int> capture_ids_;
 
     MuseGlimmerSnapshot verify_snap_;
+
+    // Copy the first `rows` position-major rows of src into dst (whole
+    // tensor when rows covers it). Views are built in verify_snap_.ctx.
+    void copy_kv_prefix(const ggml_tensor * src, ggml_tensor * dst, int rows);
 };
 
 }  // namespace luce::common

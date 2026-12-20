@@ -793,7 +793,8 @@ void test_feature_warnings_report_inert_moe_options() {
 void test_model_capability_tables() {
     // arch_is_supported() must match create_backend()'s dispatch chain.
     for (const char * arch : {"qwen35", "qwen35moe", "qwen4exp", "laguna",
-                              "qwen3", "gemma4", "deepseek4"}) {
+                              "qwen3", "gemma4", "deepseek4", "muse_glimmer",
+                              "muse-glimmer"}) {
         CHECK(arch_is_supported(arch));
     }
     CHECK(!arch_is_supported(""));
@@ -815,6 +816,15 @@ void test_model_capability_tables() {
     CHECK(!arch_supports_layer_split("qwen4exp"));
     CHECK(!arch_supports_remote_draft("qwen4exp"));
     CHECK(arch_supports_pflash_compression("qwen4exp"));
+
+    // Muse Glimmer rows: decode_draft is monolithic-only, paged attention
+    // is unsupported in both placements.
+    for (const char * arch : {"muse_glimmer", "muse-glimmer"}) {
+        CHECK(arch_supports_decode_draft(arch, false));
+        CHECK(!arch_supports_decode_draft(arch, true));
+        CHECK(!arch_supports_paged_attention(arch, false));
+        CHECK(!arch_supports_paged_attention(arch, true));
+    }
 }
 
 void test_qwen4exp_mtp_options() {

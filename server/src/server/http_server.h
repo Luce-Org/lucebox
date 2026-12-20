@@ -321,7 +321,9 @@ struct ServerConfig {
     // this many times is going round in circles (BudgetHook::loop_repeats)
     // and is closed like an exhausted thinking budget: greedy decoding
     // otherwise rewrites the same draft until the budget runs out. The
-    // single-slot decoders do not read it. Off (zero) by default: like vLLM
+    // continuous-batching scheduler sets it on the hook; single-slot
+    // decoders that build a ThinkingBudget from the request budget_hook
+    // (e.g. Muse Glimmer) read it too. Off (zero) by default: like vLLM
     // and SGLang, the server does not rewrite what the model generates
     // unless asked to.
     int thinking_loop_repeats = 0;

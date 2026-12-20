@@ -37,7 +37,7 @@ constexpr float kPostNormEps = 1e-8f;  // post_norm_eps
 ggml_tensor * mg_norm_mul(ggml_context * ctx, ggml_tensor * x,
                           ggml_tensor * w, float eps) {
     ggml_tensor * n = ggml_rms_norm(ctx, x, eps);
-    return ggml_mul(ctx, n, w);
+    return ggml_mul(ctx, ggml_cont(ctx, n), w);
 }
 
 namespace {
@@ -262,6 +262,7 @@ bool MuseGlimmerBackend::unpark(ParkTarget target) {
                 std::fprintf(stderr, "[muse-glimmer] unpark reload failed\n");
                 return false;
             }
+            free_muse_glimmer_model(w_);
             w_ = std::move(w_new);
             parked_ = false;
             std::printf("[muse-glimmer] target unparked\n");
@@ -315,6 +316,9 @@ bool MuseGlimmerBackend::load_decode_draft() {
         }
     }
     dw_.n_target_layers = n_capture;
+    // The Muse drafter uses interleaved-pair (NORMAL) RoPE like the target;
+    // DraftWeights defaults to NEOX, which the generic loader never overrides.
+    dw_.rope_neox = false;
     if (std::getenv("LUCE_MUSE_NO_CONV")) dw_.conv_kernel_size = 0;
     // Muse Glimmer's DFlash2 drafter was trained with mask token 201818 and
     // its GGUF carries no dflash.mask_token_id metadata.
@@ -339,9 +343,9 @@ bool MuseGlimmerBackend::load_decode_draft() {
         free_decode_draft();
         return false;
     }
-    // DFlash2 draft block width. The GGUF's trained block is 16; a 13-wide
-    // noise block keeps the verifier at the width where the R9700 MMQ kernels
-    // are fastest while still giving the selector enough candidates to chain.
+    // DFlash2 draft block width. The GGUF's trained block is 16; the default keeps it.
+    // LUCE_MUSE_BLOCK_SIZE overrides it (valid range 1..32).
+    // Verify width is capped separately by LUCE_MUSE_VERIFY_WIDTH.
     {
         const int b = std::getenv("LUCE_MUSE_BLOCK_SIZE")
             ? std::atoi(std::getenv("LUCE_MUSE_BLOCK_SIZE")) : 16;
@@ -407,8 +411,6 @@ bool MuseGlimmerBackend::do_step(const float * embed, int n_tokens, int kv_start
     const int vocab  = w_.n_vocab;
     const int kv_len = kv_start + n_tokens;
     const int win    = w_.swa_window;
-
-    const ggml_type half_type = w_.compute_type;
 
     // DFlash capture adds one copy (plus its views) per token per capture
     // layer; size the graph and tensor/metadata arena for the largest
@@ -673,6 +675,12 @@ bool MuseGlimmerBackend::do_step(const float * embed, int n_tokens, int kv_start
     }
 
     auto st = ggml_backend_graph_compute(backend_, gf);
+    if (st != GGML_STATUS_SUCCESS) {
+        std::fprintf(stderr, "[muse-glimmer] graph compute failed (status=%d)\n", (int)st);
+        ggml_gallocr_free(galloc);
+        ggml_free(ctx);
+        return false;
+    }
     if (step_debug) {
         auto t_step2 = std::chrono::steady_clock::now();
         std::fprintf(stderr, "[muse-step-debug] n=%d kv_start=%d build_alloc=%.2fms compute=%.2fms\n",
@@ -1160,7 +1168,6 @@ bool MuseGlimmerBackend::do_spec_decode(int committed, int32_t last_tok,
 
         // 6. KV truncation to accepted positions.
         cache_.cur_pos = committed + accept_n;
-        last_tok = target_tok[commit_n - 1];
 
         // 7. Sync captured features into the mirror.
         if (feature_mirror_.target_feat && cache_.target_feat) {
@@ -1203,6 +1210,10 @@ bool MuseGlimmerBackend::do_spec_decode(int committed, int32_t last_tok,
         }
         committed   += emitted;
         cache_.cur_pos = committed;
+        // Next seed follows the last emitted token, not the full accepted
+        // prefix: the emit loop may have broken early (repeat guard, EOS,
+        // cancellation), leaving unemitted accepted tokens behind.
+        if (emitted > 0) last_tok = target_tok[emitted - 1];
         n_generated += emitted;
         n_accept_sum += std::min(accept_n, emitted);
         n_draft_steps++;

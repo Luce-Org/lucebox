@@ -42,6 +42,10 @@ nlohmann::ordered_json openai_tool_definitions(nlohmann::ordered_json tools) {
     if (!tools.is_array()) return tools;
     for (auto & tool : tools) {
         if (!tool.is_object()) continue;
+        // Namespaces group member functions under `tools`; normalizing them
+        // into a single `function` entry would hide the members from
+        // renderers that expand namespaces (e.g. Muse Glimmer).
+        if (tool.value("type", std::string()) == "namespace") continue;
         if (!tool.contains("function") && tool.contains("name")) {
             auto function = std::move(tool);
             function.erase("type");

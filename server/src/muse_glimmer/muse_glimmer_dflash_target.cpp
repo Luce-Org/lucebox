@@ -63,6 +63,20 @@ bool MuseGlimmerDFlashTarget::verify_batch(
     return true;
 }
 
+void MuseGlimmerDFlashTarget::copy_kv_prefix(const ggml_tensor * src,
+                                             ggml_tensor * dst, int rows) {
+    if (rows <= 0) return;
+    if (rows >= (int)src->ne[1] || !verify_snap_.ctx) {
+        ggml_backend_tensor_copy(src, dst);
+        return;
+    }
+    // Position-major [row_dim, max_ctx]: a view over the first `rows`
+    // columns shares the source strides, so the copy covers only the prefix.
+    ggml_tensor * src_view = ggml_view_2d(verify_snap_.ctx, const_cast<ggml_tensor *>(src), src->ne[0], rows, src->nb[1], 0);
+    ggml_tensor * dst_view = ggml_view_2d(verify_snap_.ctx, dst, dst->ne[0], rows, dst->nb[1], 0);
+    ggml_backend_tensor_copy(src_view, dst_view);
+}
+
 bool MuseGlimmerDFlashTarget::snapshot_kv() {
     verify_snap_.cur_pos = cache_.cur_pos;
     if (verify_snap_.k_snap.empty()) {
@@ -80,12 +94,21 @@ bool MuseGlimmerDFlashTarget::snapshot_kv() {
             }
         }
         verify_snap_.buf = ggml_backend_alloc_ctx_tensors(verify_snap_.ctx, backend_);
-        if (!verify_snap_.buf) return false;
+        if (!verify_snap_.buf) {
+            // Leave no populated-but-unallocated tensors behind: the next
+            // snapshot_kv() would skip initialization and copy into them.
+            free_muse_glimmer_snapshot(verify_snap_);
+            return false;
+        }
     }
+    // Copy only the live prefix (first cur_pos rows, position-major): the
+    // snapshot is restored to exactly this length, and copying the full
+    // max_ctx allocation every speculative step wastes bandwidth.
+    const int rows = std::min(cache_.cur_pos, cache_.k.empty() ? 0 : (int)cache_.k[0]->ne[1]);
     for (int il = 0; il < w_.n_layer; ++il) {
         if (cache_.k[il] && verify_snap_.k_snap[il]) {
-            ggml_backend_tensor_copy(cache_.k[il], verify_snap_.k_snap[il]);
-            ggml_backend_tensor_copy(cache_.v[il], verify_snap_.v_snap[il]);
+            copy_kv_prefix(cache_.k[il], verify_snap_.k_snap[il], rows);
+            copy_kv_prefix(cache_.v[il], verify_snap_.v_snap[il], rows);
         }
     }
     return true;
@@ -93,10 +116,11 @@ bool MuseGlimmerDFlashTarget::snapshot_kv() {
 
 bool MuseGlimmerDFlashTarget::restore_kv() {
     if (verify_snap_.k_snap.empty()) return false;
+    const int rows = std::min(verify_snap_.cur_pos, cache_.k.empty() ? 0 : (int)cache_.k[0]->ne[1]);
     for (int il = 0; il < w_.n_layer; ++il) {
         if (cache_.k[il] && verify_snap_.k_snap[il]) {
-            ggml_backend_tensor_copy(verify_snap_.k_snap[il], cache_.k[il]);
-            ggml_backend_tensor_copy(verify_snap_.v_snap[il], cache_.v[il]);
+            copy_kv_prefix(verify_snap_.k_snap[il], cache_.k[il], rows);
+            copy_kv_prefix(verify_snap_.v_snap[il], cache_.v[il], rows);
         }
     }
     cache_.cur_pos = verify_snap_.cur_pos;
@@ -118,7 +142,7 @@ bool MuseGlimmerDFlashTarget::project_hidden_to_tokens(
         const float * hidden,
         int n_tokens,
         std::vector<int32_t> & tokens_out) {
-    // rms_norm * out_norm → lm_head → per-column argmax. The final-logit
+    // lm_head → per-column argmax. The final-logit
     // scale and tanh softcap are monotonic, so argmax is unchanged.
     const int vocab = w_.n_vocab;
     tokens_out.assign((size_t)n_tokens, 0);
@@ -165,8 +189,8 @@ bool MuseGlimmerDFlashTarget::project_hidden_to_topk(
         float temperature,
         std::vector<float> & top_log_probs,
         std::vector<int32_t> & top_token_ids) {
-    // Full logits through the target lm_head (including logit scale and the
-    // tanh softcap), then log-softmax with temperature and per-row top-K on
+    // Raw full logits through the target lm_head (no logit scale or softcap),
+    // then log-softmax with temperature and per-row top-K on
     // the host. Used by the DFlash2 candidate selector.
     const int vocab = w_.n_vocab;
     top_log_probs.assign((size_t)n_tokens * K, 0.0f);

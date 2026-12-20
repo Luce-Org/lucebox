@@ -1114,6 +1114,30 @@ static std::string write_deepseek_marker_tokenizer_fixture() {
     return path;
 }
 
+static std::string write_muse_marker_tokenizer_fixture() {
+    gguf_context * g = gguf_init_empty();
+    const char * tokens[] = {
+        "x",
+        "< |start|>",
+        "< |eot|>",
+        "< |eom|>",
+    };
+    const uint32_t token_types[] = {1, 3, 3, 3};
+    gguf_set_arr_str(g, "tokenizer.ggml.tokens", tokens,
+                     sizeof(tokens) / sizeof(tokens[0]));
+    gguf_set_arr_data(g, "tokenizer.ggml.token_type", GGUF_TYPE_UINT32,
+                      token_types, sizeof(token_types) / sizeof(token_types[0]));
+    gguf_set_val_str(g, "tokenizer.ggml.model", "gpt2");
+    gguf_set_val_str(g, "tokenizer.ggml.pre", "qwen35");
+    gguf_set_val_u32(g, "tokenizer.ggml.bos_token_id", 1);
+    gguf_set_val_u32(g, "tokenizer.ggml.eos_token_id", 2);
+
+    const std::string path = test_tmp_path("luce_test_muse_markers.gguf").string();
+    gguf_write_to_file(g, path.c_str(), /*only_meta=*/false);
+    gguf_free(g);
+    return path;
+}
+
 // \s*[\r\n]+ backtracks to the last newline of a whitespace run, so HF splits
 // "a\n \nb" as a | \n \n | b. The engine used to split it as a | \n | " \n" | b.
 TEST_CASE(ServerUnitFixture, test_tokenizer_whitespace_run_ends_at_last_newline) {
@@ -5370,6 +5394,30 @@ TEST_CASE(ServerUnitFixture, test_resolve_deepseek_chat_markers) {
     // Tool-heavy requests pin the same system head.
     TEST_ASSERT(select_inline_snapshot_boundary(
                     find_all_boundaries(prompt, markers), 0, true) == 3);
+    remove_test_path(path);
+}
+
+TEST_CASE(ServerUnitFixture, test_resolve_muse_chat_markers) {
+    const std::string path = write_muse_marker_tokenizer_fixture();
+    Tokenizer tokenizer;
+    TEST_ASSERT(tokenizer.load_from_gguf(path.c_str()));
+
+    ChatMarkers markers;
+    TEST_ASSERT(resolve_chat_markers(tokenizer, markers));
+    TEST_ASSERT(markers.family == "muse");
+    TEST_ASSERT(markers.sys_role_prefix == std::vector<int32_t>({1}));
+    TEST_ASSERT(markers.end_msg_seqs ==
+                std::vector<std::vector<int32_t>>({{2}, {3}}));
+    TEST_ASSERT(markers.next_role_starts ==
+                std::vector<std::vector<int32_t>>({{1}}));
+    TEST_ASSERT(!markers.role_starts_delimit);
+
+    // [start 1, 100, eom 3, 101, eot 2] [start 1, 102, eot 2] [start 1, 103]
+    // The < |eom|> sub-message closes the first turn; boundaries sit just
+    // after each following < |start|>.
+    const std::vector<int32_t> prompt = {1, 100, 3, 101, 2, 1, 102, 2, 1, 103};
+    TEST_ASSERT(find_all_boundaries(prompt, markers) ==
+                std::vector<int>({6, 9}));
     remove_test_path(path);
 }
 

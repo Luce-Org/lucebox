@@ -140,7 +140,7 @@ bool load_draft_gguf(const std::string & path,
             arch_s != "gemma4-dflash-draft" &&
             arch_s != "dflash") {
             set_last_error(std::string("unexpected draft arch: ") + arch +
-                           " (expected qwen35-dflash-draft, dflash-draft, or gemma4-dflash-draft)");
+                           " (expected qwen35-dflash-draft, dflash-draft, gemma4-dflash-draft, or dflash)");
             gguf_free(gctx);
             return false;
         }
@@ -572,9 +572,12 @@ bool load_draft_gguf(const std::string & path,
                 return false;
             }
             out.conv_kernel_size = conv_k_fb;
-            out.conv_group_size  = (int)(read_u32("dflash.dflash2.conv_group_size", 0)
-                                         ? read_u32("dflash.dflash2.conv_group_size", 16)
-                                         : read_u32("conv_group_size", 16));
+            // Fall back only when the dflash-prefixed key is absent: an
+            // explicit 0 must reach the range check below, not be masked.
+            out.conv_group_size = (int)read_u32("dflash.dflash2.conv_group_size", 0);
+            if (gguf_find_key(gctx, (std::string(A) + ".dflash.dflash2.conv_group_size").c_str()) < 0) {
+                out.conv_group_size = (int)read_u32("conv_group_size", 16);
+            }
             if (out.conv_group_size <= 0 || out.n_embd % out.conv_group_size != 0) {
                 char b[192];
                 std::snprintf(b, sizeof(b),
@@ -629,9 +632,10 @@ bool load_draft_gguf(const std::string & path,
                 return false;
             }
             out.selector.rank  = sel_rank_fb ? (int)sel_rank_fb : (int)out.selector.hproj->ne[1];
-            out.selector.top_k = (int)(read_u32("dflash.dflash2.selector_top_k", 0)
-                                       ? read_u32("dflash.dflash2.selector_top_k", 16)
-                                       : read_u32("selector_top_k", 16));
+            out.selector.top_k = (int)read_u32("dflash.dflash2.selector_top_k", 0);
+            if (gguf_find_key(gctx, (std::string(A) + ".dflash.dflash2.selector_top_k").c_str()) < 0) {
+                out.selector.top_k = (int)read_u32("selector_top_k", 16);
+            }
             if (out.selector.top_k <= 0 || out.selector.top_k > 256) {
                 set_last_error("draft GGUF: dflash.dflash2.selector_top_k out of range (1..256)");
                 ggml_free(meta_ctx); out.ctx = nullptr; gguf_free(gctx);

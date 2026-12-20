@@ -48,11 +48,11 @@ struct MuseGlimmerCache {
     int max_ctx  = 0;
     int n_layer  = 0;
 
-    // Per-layer K/V: [head_dim, max_ctx, n_head_kv].
+    // Per-layer K/V: [head_dim * n_head_kv, max_ctx] (position-major).
     std::vector<ggml_tensor *> k;
     std::vector<ggml_tensor *> v;
 
-    // DFlash feature capture ring: [n_capture*hidden, cap] BF16.
+    // DFlash feature capture ring: [n_capture*hidden, cap] F32.
     ggml_tensor *         target_feat      = nullptr;
     int                   target_feat_cap  = 0;
     int                   n_capture_layers = 0;
@@ -165,7 +165,7 @@ private:
     SamplerCfg            sampler_;
     std::mt19937_64       sampler_rng_{std::random_device{}()};
 
-    static constexpr int PREFIX_SLOTS = 8;
+    static constexpr int PREFIX_SLOTS = ModelBackend::kMaxSlots;
     MuseGlimmerSnapshot   snapshots_[PREFIX_SLOTS];
 
     int do_prefill(const std::vector<int32_t> & tokens, const DaemonIO & io,

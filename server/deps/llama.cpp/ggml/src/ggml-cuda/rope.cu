@@ -1158,15 +1158,9 @@ static void rope_norm_norm_fused_cuda(
         const float freq_scale, const float freq_base, const float ext_factor, const float attn_factor,
         const rope_corr_dims corr_dims, cudaStream_t stream) {
     const float theta_scale = powf(freq_base, -2.0f / n_dims);
-    if (ncols <= 128) {
-        rope_norm_norm_fused_kernel<256><<<nrows, 256, 0, stream>>>(
-            x, dst, ncols, ne01, ne02, s01, s02, s03, s1, s2, s3,
-            eps, gamma, gamma_heads, n_dims, pos, freq_scale, ext_factor, attn_factor, corr_dims, theta_scale);
-    } else {
-        rope_norm_norm_fused_kernel<256><<<nrows, 256, 0, stream>>>(
-            x, dst, ncols, ne01, ne02, s01, s02, s03, s1, s2, s3,
-            eps, gamma, gamma_heads, n_dims, pos, freq_scale, ext_factor, attn_factor, corr_dims, theta_scale);
-    }
+    rope_norm_norm_fused_kernel<256><<<nrows, 256, 0, stream>>>(
+        x, dst, ncols, ne01, ne02, s01, s02, s03, s1, s2, s3,
+        eps, gamma, gamma_heads, n_dims, pos, freq_scale, ext_factor, attn_factor, corr_dims, theta_scale);
     (void)forward;
 }
 
