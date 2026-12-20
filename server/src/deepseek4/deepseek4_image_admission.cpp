@@ -5,6 +5,7 @@
 #include "common/moe_hybrid_placement.h"
 #include "common/moe_hybrid_types.h"
 #include "ggml-backend.h"
+#include "../../deps/llama.cpp/ggml/src/ggml-cuda/uma-budget.h"
 
 #include <algorithm>
 #include <array>
@@ -112,9 +113,13 @@ bool host_available(uint64_t & bytes, std::string & error) {
 #if defined(__linux__)
     std::ifstream input("/proc/meminfo");
     if (!input) return fail(error, "cannot read host MemAvailable");
+    std::ostringstream raw;
+    raw << input.rdbuf();
+    const std::string meminfo = raw.str();
+    std::istringstream lines(meminfo);
     std::string line;
     bool found = false;
-    while (std::getline(input, line)) {
+    while (std::getline(lines, line)) {
         if (line.compare(0, 13, "MemAvailable:") != 0) continue;
         if (found) return fail(error, "duplicate host MemAvailable field");
         std::istringstream fields(line.substr(13));
@@ -125,6 +130,12 @@ bool host_available(uint64_t & bytes, std::string & error) {
         found = true;
     }
     if (!found) return fail(error, "host MemAvailable is missing");
+    // Exclude MIGRATE_CMA pages that unmovable host/GPU allocations cannot use.
+    std::string zoneinfo;
+    (void) ggml_cuda_uma_read_zoneinfo(&zoneinfo);
+    const uint64_t cma_unusable = ggml_cuda_uma_cma_unusable_bytes(
+        meminfo.c_str(), zoneinfo.empty() ? nullptr : zoneinfo.c_str());
+    bytes = bytes > cma_unusable ? bytes - cma_unusable : 0;
     // MemAvailable leaves out pages the GPU driver holds for reuse.
     if (!add(bytes, common::reclaimable_gpu_page_pool_bytes())) return fail(error, "host availability overflow");
     return true;
