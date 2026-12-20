@@ -256,6 +256,7 @@ private:
         std::vector<float> spec_feat_window;
         std::vector<int32_t> tokens;
         bool has_tokens = false;
+        bool has_images = false;
         uint64_t gen = 0;
         bool used = false;
     };
@@ -313,6 +314,14 @@ private:
     // Once a long prompt selects the fragmentation-safe prefill shape, retain
     // it for later requests so the HIP arenas never switch back under load.
     int                            hybrid_prefill_chunk_cap_ = 0;
+    // A prompt ending within this many rows and the replay tail prefills as
+    // one band past the cap (0: none does).
+    int                            hybrid_short_prompt_rows_ = 0;
+    // The text parts of an image prompt prefill without bounded replay, as
+    // its image parts do.
+    bool                           prefill_replay_off_ = false;
+    static int staged_layer_major_band_cap(int band_cfg, int chunk_cap);
+    static int compute_short_prompt_rows(int base_cap, int fitted_rows, int env_rows);
     // Snapshot slot a restored request started from (-1: fresh prompt);
     // a failed prefill restores it before its one retry.
     int                            prefill_retry_slot_ = -1;

@@ -428,6 +428,43 @@ struct SchedulerTestHarness {
         return cache.snap_prepared ? cache.snap_cut : -1;
     }
 
+    static KvLease prepare_image_cache(
+            HttpServer & server, const std::vector<int32_t> & prompt,
+            ImagePromptHandle images, GenerateRequest & generate_request,
+            DiskPrefixCacheMode disk_mode = DiskPrefixCacheMode::Full,
+            const json & tools = json::array()) {
+        ParsedRequest req;
+        req.prompt_tokens = prompt;
+        req.response_id = "image-cache-test";
+        req.images = std::move(images);
+        req.disk_cache_policy.mode = disk_mode;
+        req.tools = tools;
+        HttpServer::PreparedPrompt prepared;
+        prepared.tokens = prompt;
+        prepared.images = req.images;
+        generate_request.prompt = prompt;
+        generate_request.images = req.images;
+        return server.prepare_generation_cache(req, prepared, generate_request);
+    }
+
+    static void finalize_image_cache(
+            HttpServer & server, const std::vector<int32_t> & prompt,
+            ImagePromptHandle images, KvLease & cache) {
+        ParsedRequest req;
+        req.prompt_tokens = prompt;
+        req.images = std::move(images);
+        HttpServer::PreparedPrompt prepared;
+        prepared.tokens = prompt;
+        prepared.images = req.images;
+        GenerateResult result;
+        result.error.reset();
+        server.finalize_generation_cache(
+            req, prepared, cache, result,
+            /*completion_tokens=*/1,
+            /*visible_output_seen=*/true,
+            /*client_disconnected=*/false);
+    }
+
     static PreparedCache prepare_cache(
             HttpServer & server, const std::vector<int32_t> & prompt,
             bool ends_with_tool_result = false, bool tool_checks_pass = false,
@@ -28358,4 +28395,123 @@ TEST_CASE(ServerUnitFixture, test_moe_spec_budget_mask_and_graph_nodes) {
         bargs, admission, "inkling2_loop", PlacementBackend::Hip, PlacementBackend::Hip).empty());
     TEST_ASSERT(!check_feature_compatibility(
         bargs, admission, "qwen35", PlacementBackend::Hip, PlacementBackend::Hip).empty());
+}
+
+TEST_CASE(ServerUnitFixture, test_single_sequence_image_prefix_cache) {
+    struct DefaultImagePayload final : ImagePromptPayload {
+        bool matches(const std::vector<int32_t> &) const override { return true; }
+    };
+    struct KeyedImagePayload final : ImagePromptPayload {
+        std::vector<int32_t> expected;
+        size_t span_begin = 0;
+        size_t span_end = 0;
+        int32_t tag = -100;
+        bool matches(const std::vector<int32_t> & tokens) const override {
+            return tokens == expected;
+        }
+        std::vector<int32_t> cache_key(const std::vector<int32_t> & tokens) const override {
+            if (!matches(tokens)) return {};
+            std::vector<int32_t> key = tokens;
+            for (size_t i = span_begin; i < span_end && i < key.size(); ++i) {
+                key[i] = tag - static_cast<int32_t>(i - span_begin);
+            }
+            return key;
+        }
+    };
+
+    const std::string path = write_deepseek_marker_tokenizer_fixture();
+    Tokenizer tokenizer;
+    TEST_ASSERT(tokenizer.load_from_gguf(path.c_str()));
+
+    auto backend_owner = std::make_unique<DiskPayloadBackend>();
+    DiskPayloadBackend & raw_backend = *backend_owner;
+    LuceEngine engine(std::move(backend_owner));
+    ServerConfig cfg;
+    cfg.arch = "deepseek41";
+    cfg.max_ctx = 4096;
+    cfg.prefix_cache_cap = 8;
+    HttpServer server(engine, tokenizer, cfg);
+
+    // Chat markers in write_deepseek_marker_tokenizer_fixture(): user=3, assistant=4.
+    // Prompt: [1, 10, 11, 3, <image x3 at 4..6>, 20, 4, 21, 3, 22, 4] so a
+    // user-turn boundary falls strictly after the image span (cut > 7).
+    const std::vector<int32_t> turn1 = {1, 10, 11, 3, 999, 999, 999, 20, 4, 21, 3, 22, 4};
+    const std::vector<int32_t> turn2 = {1, 10, 11, 3, 999, 999, 999, 20, 4, 21, 3, 22, 4, 23, 3, 24, 4};
+    const json tools = json::array({json{{"type", "function"}, {"function", {{"name", "read"}}}}});
+
+    // 1) A backend whose ImagePromptPayload does not override cache_key()
+    // keeps the prior bypass behavior (no restore, no inline snapshot).
+    {
+        GenerateRequest gen_req;
+        auto lease = SchedulerTestHarness::prepare_image_cache(
+            server, turn1, std::make_shared<DefaultImagePayload>(), gen_req,
+            DiskPrefixCacheMode::Full, tools);
+        TEST_ASSERT(!lease.using_restore);
+        TEST_ASSERT(!lease.snap_prepared);
+    }
+
+    // 2) Turn 1 with Image A: misses, plans RAM-only snapshot (disk forced Off),
+    // keeps raw served tokens in generate_request.prompt, and stores no disk key.
+    auto img_a_t1 = std::make_shared<KeyedImagePayload>();
+    img_a_t1->expected = turn1;
+    img_a_t1->span_begin = 4;
+    img_a_t1->span_end = 7;
+    img_a_t1->tag = -100;
+
+    int saved_slot = -1;
+    int saved_cut = 0;
+    {
+        GenerateRequest gen_req;
+        auto lease = SchedulerTestHarness::prepare_image_cache(
+            server, turn1, img_a_t1, gen_req, DiskPrefixCacheMode::Full, tools);
+        TEST_ASSERT(!lease.using_restore);
+        TEST_ASSERT(lease.snap_prepared);
+        TEST_ASSERT(lease.disk_policy.mode == DiskPrefixCacheMode::Off);
+        TEST_ASSERT(gen_req.prompt == turn1);
+        saved_slot = lease.snap.cache_slot();
+        saved_cut = lease.snap_cut;
+        TEST_ASSERT(saved_slot >= 0 && saved_cut > 7);
+
+        raw_backend.slots[saved_slot] = DiskPayloadBackend::make(saved_cut);
+        SchedulerTestHarness::finalize_image_cache(server, turn1, img_a_t1, lease);
+        TEST_ASSERT(SchedulerTestHarness::slot_tokens(server, saved_slot).empty());
+    }
+
+    // 3) Turn 2 with identical Image A hits the RAM snapshot after the image.
+    {
+        auto img_a_t2 = std::make_shared<KeyedImagePayload>();
+        img_a_t2->expected = turn2;
+        img_a_t2->span_begin = 4;
+        img_a_t2->span_end = 7;
+        img_a_t2->tag = -100;
+
+        GenerateRequest gen_req;
+        auto lease = SchedulerTestHarness::prepare_image_cache(
+            server, turn2, img_a_t2, gen_req, DiskPrefixCacheMode::Full, tools);
+        TEST_ASSERT(lease.using_restore);
+        TEST_ASSERT(lease.restore.cache_slot() == saved_slot);
+        TEST_ASSERT(lease.prefix_len == saved_cut);
+        TEST_ASSERT(lease.disk_policy.mode == DiskPrefixCacheMode::Off);
+        TEST_ASSERT(gen_req.prompt == turn2);
+        if (lease.snap_prepared) lease.snap_reservation.cancel();
+    }
+
+    // 4) Turn 2 with identical token IDs but DIFFERENT image bytes (Image B)
+    // must NOT restore the post-image snapshot from Image A.
+    {
+        auto img_b_t2 = std::make_shared<KeyedImagePayload>();
+        img_b_t2->expected = turn2;
+        img_b_t2->span_begin = 4;
+        img_b_t2->span_end = 7;
+        img_b_t2->tag = -200;
+
+        GenerateRequest gen_req;
+        auto lease = SchedulerTestHarness::prepare_image_cache(
+            server, turn2, img_b_t2, gen_req, DiskPrefixCacheMode::Full, tools);
+        TEST_ASSERT(!lease.using_restore || lease.prefix_len <= 4);
+        TEST_ASSERT(!lease.using_restore || lease.restore.cache_slot() != saved_slot);
+        if (lease.snap_prepared) lease.snap_reservation.cancel();
+    }
+
+    unlink(path.c_str());
 }

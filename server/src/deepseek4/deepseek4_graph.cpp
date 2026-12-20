@@ -13224,6 +13224,17 @@ bool deepseek4_prefill_layer_major(
         const size_t bytes = (size_t) n_tokens * hc_dim * sizeof(float);
         size_t free_b = 0, total_b = 0;
         ggml_backend_cuda_get_device_memory(device, &free_b, &total_b);
+        if ((size_t) n_tokens > deepseek4_layer_major_residual_rows(free_b, hc_dim * sizeof(float))) {
+            // Cached pool blocks count as used: release them and look again
+            // before falling back to the host residual.
+            ggml_backend_synchronize(backend);
+            ggml_backend_cuda_trim_pool(backend);
+            if (moe_hybrid->cold_backend && moe_hybrid->cold_backend != backend) {
+                ggml_backend_synchronize(moe_hybrid->cold_backend);
+                ggml_backend_cuda_trim_pool(moe_hybrid->cold_backend);
+            }
+            ggml_backend_cuda_get_device_memory(device, &free_b, &total_b);
+        }
         if ((size_t) n_tokens <= deepseek4_layer_major_residual_rows(free_b, hc_dim * sizeof(float))) {
             ggml_init_params p{};
             p.mem_size = 2 * ggml_tensor_overhead();
@@ -13353,6 +13364,14 @@ bool deepseek4_prefill_layer_major(
             const float * input = il == 0 ? embed + (size_t) first * n_embd
                                 : device_residual || expert_only ? nullptr
                                                   : residual.data() + (size_t) first * hc_dim;
+            if (!device_residual && !expert_only) {
+                // Host residual: ensure prior band copies/graphs finish before
+                // this band's graph capture begins.
+                ggml_backend_synchronize(backend);
+                if (moe_hybrid->cold_backend && moe_hybrid->cold_backend != backend) {
+                    ggml_backend_synchronize(moe_hybrid->cold_backend);
+                }
+            }
             ok = deepseek4_step_layer_range(
                 backend, device, w, cache, band_out, input, count, pos, il, il + 1,
                 /*out_logits=*/nullptr, token_ids + first, telemetry,
