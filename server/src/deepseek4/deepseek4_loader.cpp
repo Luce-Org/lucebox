@@ -1801,6 +1801,19 @@ static bool ds4_lutvq_align256_checked(size_t x, size_t & out) {
     return true;
 }
 
+static bool ds4_lutvq_shape_matches_model(
+        const ggml_tensor * t,
+        int part,
+        uint32_t n_embd,
+        uint32_t n_ff_exp,
+        uint32_t n_expert) {
+    if (!t || n_embd == 0 || n_ff_exp == 0 || n_expert == 0) return false;
+    const int64_t want_in  = (part == 2) ? (int64_t) n_ff_exp : (int64_t) n_embd;
+    const int64_t want_out = (part == 2) ? (int64_t) n_embd   : (int64_t) n_ff_exp;
+    return t->ne[0] == want_in && t->ne[1] == want_out &&
+           t->ne[2] == (int64_t) n_expert && t->ne[3] == 1;
+}
+
 static bool ds4_populate_lutvq_memory_metadata(
         const std::string & gguf_path,
         DeepSeek4Weights & out) {
@@ -1849,8 +1862,9 @@ static bool ds4_populate_lutvq_memory_metadata(
             const int in_dim  = (int) t->ne[0];
             const int out_dim = (int) t->ne[1];
             const int n_exp   = (int) t->ne[2];
-            if (in_dim <= 0 || out_dim <= 0 || n_exp <= 0 || (in_dim % QK_LUCE_LUTVQ) != 0) {
-                std::fprintf(stderr, "[deepseek4] lutvq: invalid shape on layer %zu %s\n",
+            if (in_dim <= 0 || out_dim <= 0 || n_exp <= 0 || (in_dim % QK_LUCE_LUTVQ) != 0 ||
+                !ds4_lutvq_shape_matches_model(t, p, (uint32_t) out.n_embd, (uint32_t) out.n_ff_exp, (uint32_t) out.n_expert)) {
+                std::fprintf(stderr, "[deepseek4] lutvq: invalid shape or model geometry on layer %zu %s\n",
                              li, k_part_prefix[p]);
                 ok = false; break;
             }
@@ -2057,8 +2071,9 @@ static bool ds4_register_lutvq_tensors(
             const int in_dim  = (int) t->ne[0];
             const int out_dim = (int) t->ne[1];
             const int n_exp   = (int) t->ne[2];
-            if (in_dim <= 0 || out_dim <= 0 || n_exp <= 0 || (in_dim % QK_LUCE_LUTVQ) != 0) {
-                std::fprintf(stderr, "[deepseek4] lutvq: invalid shape on layer %zu %s\n",
+            if (in_dim <= 0 || out_dim <= 0 || n_exp <= 0 || (in_dim % QK_LUCE_LUTVQ) != 0 ||
+                !ds4_lutvq_shape_matches_model(t, p, (uint32_t) out.n_embd, (uint32_t) out.n_ff_exp, (uint32_t) out.n_expert)) {
+                std::fprintf(stderr, "[deepseek4] lutvq: invalid shape or model geometry on layer %zu %s\n",
                              li, k_part_prefix[p]);
                 ok = false; break;
             }
@@ -2308,6 +2323,9 @@ static bool ds4_validate_lutvq_file_prealloc(
         const DS4Mmap & mmap,
         size_t data_offset,
         uint32_t n_layer,
+        uint32_t n_embd,
+        uint32_t n_ff_exp,
+        uint32_t n_expert,
         const TargetLoadPlan & plan,
         std::string & err_out) {
     static const char * k_part_prefix[3] = {
@@ -2365,6 +2383,10 @@ static bool ds4_validate_lutvq_file_prealloc(
                 (t->ne[0] % QK_LUCE_LUTVQ) != 0 ||
                 (t->ne[0] / QK_LUCE_LUTVQ) > 65535) {
                 err_out = "lutvq pre-alloc: invalid shape on " + wname;
+                return false;
+            }
+            if (!ds4_lutvq_shape_matches_model(t, p, n_embd, n_ff_exp, n_expert)) {
+                err_out = "lutvq pre-alloc: " + wname + " shape does not match model geometry";
                 return false;
             }
             const int in_dim  = (int) t->ne[0];
@@ -3167,7 +3189,8 @@ bool load_deepseek4_gguf_partial(const std::string & path,
     {
         std::string lutvq_err;
         if (!ds4_validate_lutvq_file_prealloc(
-                gctx, meta_ctx, mmap, data_offset, n_layer, plan, lutvq_err)) {
+                gctx, meta_ctx, mmap, data_offset, n_layer, n_embd, n_ff_exp, n_expert,
+                plan, lutvq_err)) {
             mmap.close_map();
             return fail(lutvq_err);
         }

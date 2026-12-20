@@ -16,6 +16,7 @@
 
 #include "CppUnitTestFramework.hpp"
 #include "common/moe_hybrid_placement.h"
+#include "ggml.h"
 
 #include <cstdint>
 #include <cstdio>
@@ -33,6 +34,8 @@ extern "C" bool ds4_should_keep_lutvq_signs_for_plan(
     bool load_output, bool skip_expert_tensors, bool expert_metadata_only);
 extern "C" bool ds4_should_upload_lutvq_signs_for_plan(
     bool load_output, bool skip_expert_tensors, bool expert_metadata_only);
+extern "C" bool ds4_moe_owner_allows_aligned_ids(
+    int gate_type, int up_type, int gate_up_type, int down_type);
 
 using namespace CppUnitTestFramework;
 
@@ -112,4 +115,22 @@ TEST_CASE(Ds4DmixEntryValidationFixture, exact_per_expert_budget_fitting_handles
     CHECK(own.bytes_exact(luce::common::MoeExpertOwnership::Secondary, exact_bytes) <= 1200u);
     CHECK(own.count(luce::common::MoeExpertOwnership::Stream) == 0);
     CHECK(own.count(luce::common::MoeExpertOwnership::Primary) == 2);
+}
+
+TEST_CASE(Ds4DmixEntryValidationFixture, skips_aligned_ids_for_lutvq_owners) {
+    const int q4k = static_cast<int>(GGML_TYPE_Q4_K);
+    const int lvq = static_cast<int>(GGML_TYPE_LUCE_LUTVQ);
+    const int none = -1;
+
+    // Conventional MMVQ quantized owners allow aligned shared IDs.
+    CHECK(ds4_moe_owner_allows_aligned_ids(q4k, q4k, none, q4k));
+    CHECK(ds4_moe_owner_allows_aligned_ids(none, none, q4k, q4k));
+
+    // Any LUT-VQ projection on the owner (gate, up, gate_up, or down) must skip aligned IDs.
+    CHECK(!ds4_moe_owner_allows_aligned_ids(lvq, lvq, none, lvq));
+    CHECK(!ds4_moe_owner_allows_aligned_ids(lvq, q4k, none, q4k));
+    CHECK(!ds4_moe_owner_allows_aligned_ids(q4k, lvq, none, q4k));
+    CHECK(!ds4_moe_owner_allows_aligned_ids(q4k, q4k, none, lvq));
+    CHECK(!ds4_moe_owner_allows_aligned_ids(none, none, lvq, q4k));
+    CHECK(!ds4_moe_owner_allows_aligned_ids(none, none, q4k, lvq));
 }

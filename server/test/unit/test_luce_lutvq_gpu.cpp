@@ -757,8 +757,33 @@ TEST_CASE(LuceLutVqGpuFixture, concurrent_replace_and_teardown_stress) {
     ggml_backend_tensor_set(x_t,   h_x.data(),   0, ggml_nbytes(x_t));
     ggml_backend_tensor_set(ids_t, h_ids.data(), 0, ggml_nbytes(ids_t));
 
+    // Precompute exact unrotated dequant references for v1 and v2 (all experts)
+    // so concurrent dequantization output is numerically verified too.
+    const size_t n_deq = (size_t) out * (size_t) in;
+    std::vector<std::vector<float>> ref_deq_v1((size_t) E, std::vector<float>(n_deq));
+    std::vector<std::vector<float>> ref_deq_v2((size_t) E, std::vector<float>(n_deq));
+    auto fill_deq_ref = [&](const SyntheticLutVqTensor & w, std::vector<std::vector<float>> & dst) {
+        for (int e = 0; e < E; ++e) {
+            const auto & d = w.descs[(size_t) e];
+            const auto sp = luce_lutvq_get_mode_spec(d.mode);
+            const int8_t * lut = (sp.D == 8) ? w.lut_d8.data()
+                               : (sp.D == 4) ? w.lut_d4.data() : w.lut_d2.data();
+            for (int r = 0; r < out; ++r) {
+                luce::lutvq::dequant_row_unrot_host(
+                        w.codes_slab.data() + d.codes_offset + (size_t) r * (size_t) n_sg * (size_t) sp.code_bytes_per_sg,
+                        w.scales_f16.data() + ((size_t) e * (size_t) out + (size_t) r) * (size_t) n_sg,
+                        lut, w.signs, d.mode, in,
+                        dst[(size_t) e].data() + (size_t) r * (size_t) in);
+            }
+        }
+    };
+    fill_deq_ref(w_up_v1, ref_deq_v1);
+    fill_deq_ref(w_up_v2, ref_deq_v2);
+
     half * d_fp16 = nullptr;
-    REQUIRE(cudaMalloc(&d_fp16, (size_t) out * (size_t) in * sizeof(half)) == cudaSuccess);
+    REQUIRE(cudaMalloc(&d_fp16, n_deq * sizeof(half)) == cudaSuccess);
+    std::vector<uint16_t> h_fp16(n_deq);
+    std::vector<float> gpu_deq(n_deq);
 
     std::atomic<bool> stop{false};
     std::atomic<bool> writer_ok{true};
@@ -791,7 +816,7 @@ TEST_CASE(LuceLutVqGpuFixture, concurrent_replace_and_teardown_stress) {
         return m;
     };
 
-    float worst_err = 0.0f;
+    float worst_err = 0.0f, worst_deq_err = 0.0f;
     for (int it = 0; it < 60; ++it) {
         // 1. Unfused MUL_MAT_ID submission concurrent with live replacement
         REQUIRE(ggml_backend_graph_compute(backend, gf_mmid) == GGML_STATUS_SUCCESS);
@@ -807,18 +832,24 @@ TEST_CASE(LuceLutVqGpuFixture, concurrent_replace_and_teardown_stress) {
         worst_err = std::max(worst_err, d_glu);
         REQUIRE(d_glu <= 1e-4f);
 
-        // 3. Direct dequantize_lutvq_to_fp16_cuda submission concurrent with live replacement
-        const void * slice = (const uint8_t *) t_up->data + (size_t) (it % E) * t_up->nb[2];
-        dequantize_lutvq_to_fp16_cuda(slice, d_fp16, (int64_t) out * (int64_t) in, 0);
-        REQUIRE(cudaDeviceSynchronize() == cudaSuccess);
+        // 3. Direct dequantize_lutvq_to_fp16_cuda submission concurrent with live replacement + parity check
+        const int e_cur = it % E;
+        const void * slice = (const uint8_t *) t_up->data + (size_t) e_cur * t_up->nb[2];
+        dequantize_lutvq_to_fp16_cuda(slice, d_fp16, (int64_t) n_deq, 0);
+        REQUIRE(cudaMemcpy(h_fp16.data(), d_fp16, n_deq * sizeof(uint16_t), cudaMemcpyDeviceToHost) == cudaSuccess);
+        for (size_t i = 0; i < n_deq; ++i) gpu_deq[i] = luce::lutvq::fp16_bits_to_f32(h_fp16[i]);
+        const float d_deq = std::min(max_diff(gpu_deq, ref_deq_v1[(size_t) e_cur]),
+                                     max_diff(gpu_deq, ref_deq_v2[(size_t) e_cur]));
+        worst_deq_err = std::max(worst_deq_err, d_deq);
+        REQUIRE(d_deq <= 5e-3f);
     }
 
     stop.store(true, std::memory_order_relaxed);
     writer.join();
     REQUIRE(writer_ok.load());
     REQUIRE(replacements.load() > 0);
-    std::printf("  [Concurrent replace/teardown stress: %d replacements, 60x3 submits] worst_err=%.6g\n",
-                replacements.load(), worst_err);
+    std::printf("  [Concurrent replace/teardown stress: %d replacements, 60x3 submits] worst_err=%.6g worst_deq_err=%.6g\n",
+                replacements.load(), worst_err, worst_deq_err);
 
     REQUIRE(cudaFree(d_fp16) == cudaSuccess);
     ggml_backend_buffer_free(cbuf);

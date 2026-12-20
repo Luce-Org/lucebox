@@ -1039,18 +1039,46 @@ static bool moe_q8_handoff_enabled() {
     return on;
 }
 
+static bool moe_proj_type_supports_aligned_ids(int ggml_t) {
+    if (ggml_t < 0) return true;
+    const ggml_type t = static_cast<ggml_type>(ggml_t);
+    return t != GGML_TYPE_LUCE_LUTVQ &&
+           t != GGML_TYPE_Q2_1_ROCMFP2_MIX &&
+           t != GGML_TYPE_Q3_1_ROCMFP3_MIX &&
+           t != GGML_TYPE_MXFP8;
+}
+
+static bool moe_owner_supports_aligned_ids(const MoeOwnerGraphSpec & owner) {
+    const auto proj_type = [](const ggml_tensor * w) -> int {
+        return w ? static_cast<int>(w->type) : -1;
+    };
+    return moe_proj_type_supports_aligned_ids(proj_type(owner.gate)) &&
+           moe_proj_type_supports_aligned_ids(proj_type(owner.up)) &&
+           moe_proj_type_supports_aligned_ids(proj_type(owner.gate_up)) &&
+           moe_proj_type_supports_aligned_ids(proj_type(owner.down));
+}
+
 static void align_moe_owner_routes(
         ggml_context * ctx,
         int n_tokens,
         MoeOwnerGraphSpec & owner) {
     if (!owner.available() || !owner.local_ids || n_tokens <= 1 ||
-        !moe_hybrid_graph_policy().align_shared_ids) {
+        !moe_hybrid_graph_policy().align_shared_ids ||
+        !moe_owner_supports_aligned_ids(owner)) {
         return;
     }
     owner.local_ids = ggml_ds4_moe_align_ids(ctx, owner.local_ids);
     if (owner.local_ids && owner.remap_nodes) {
         owner.remap_nodes->push_back(owner.local_ids);
     }
+}
+
+extern "C" bool ds4_moe_owner_allows_aligned_ids(
+        int gate_type, int up_type, int gate_up_type, int down_type) {
+    return moe_proj_type_supports_aligned_ids(gate_type) &&
+           moe_proj_type_supports_aligned_ids(up_type) &&
+           moe_proj_type_supports_aligned_ids(gate_up_type) &&
+           moe_proj_type_supports_aligned_ids(down_type);
 }
 
 // shared_rows: the rows of overlapping owners with batch-invariant products

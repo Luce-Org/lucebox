@@ -5,6 +5,8 @@
 
 #include "CppUnitTestFramework.hpp"
 #include "ggml.h"
+#include "ggml-backend.h"
+#include "ggml-cpu.h"
 #include "ggml-luce-lutvq.h"
 
 #include <algorithm>
@@ -220,4 +222,36 @@ TEST_CASE(LuceLutVqHostFixture, fwht256_all_9_modes_and_tw8_parity) {
         const double rel_q8 = std::fabs((double) y_tw8 - y_unrot) / denom;
         REQUIRE(rel_q8 <= 0.015);
     }
+}
+
+TEST_CASE(LuceLutVqHostFixture, cpu_backend_rejects_lutvq_compute_ops) {
+    ggml_backend_t cpu = ggml_backend_cpu_init();
+    REQUIRE(cpu != nullptr);
+    ggml_backend_dev_t cpu_dev = ggml_backend_get_device(cpu);
+    REQUIRE(cpu_dev != nullptr);
+
+    ggml_init_params gp{ /*mem_size=*/ 4 * 1024 * 1024, /*mem_buffer=*/ nullptr, /*no_alloc=*/ true };
+    ggml_context * ctx = ggml_init(gp);
+    REQUIRE(ctx != nullptr);
+
+    ggml_tensor * w     = ggml_new_tensor_3d(ctx, GGML_TYPE_LUCE_LUTVQ, 256, 64, 4);
+    ggml_tensor * w_2d  = ggml_view_2d(ctx, w, 256, 64, w->nb[1], 0);
+    ggml_tensor * x_3d  = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, 256, 1, 2);
+    ggml_tensor * x_2d  = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 256, 2);
+    ggml_tensor * ids   = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, 2, 2);
+    ggml_tensor * rows  = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, 2);
+    ggml_tensor * f32_d = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 256, 64);
+
+    // Metadata-only view remains allowed on CPU.
+    REQUIRE(ggml_backend_dev_supports_op(cpu_dev, w_2d));
+
+    // Every compute op touching GGML_TYPE_LUCE_LUTVQ must be rejected by CPU backend.
+    REQUIRE(!ggml_backend_dev_supports_op(cpu_dev, ggml_mul_mat(ctx, w_2d, x_2d)));
+    REQUIRE(!ggml_backend_dev_supports_op(cpu_dev, ggml_mul_mat_id(ctx, w, x_3d, ids)));
+    REQUIRE(!ggml_backend_dev_supports_op(cpu_dev, ggml_get_rows(ctx, w_2d, rows)));
+    REQUIRE(!ggml_backend_dev_supports_op(cpu_dev, ggml_cpy(ctx, w_2d, f32_d)));
+    REQUIRE(!ggml_backend_dev_supports_op(cpu_dev, ggml_cpy(ctx, f32_d, w_2d)));
+
+    ggml_free(ctx);
+    ggml_backend_free(cpu);
 }

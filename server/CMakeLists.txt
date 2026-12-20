@@ -1102,7 +1102,7 @@ if(LUCE_TESTS)
     add_executable(test_luce_lutvq_host test/unit/test_luce_lutvq_host.cpp)
     target_include_directories(test_luce_lutvq_host PRIVATE
         ${CMAKE_CURRENT_SOURCE_DIR}/deps/llama.cpp/ggml/include)
-    target_link_libraries(test_luce_lutvq_host PRIVATE ggml-base)
+    target_link_libraries(test_luce_lutvq_host PRIVATE ggml-cpu ggml-base)
 
     # Header-only platform shims must remain independently buildable and
     # runnable on hosted Windows workers without a GPU.
