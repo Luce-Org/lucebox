@@ -643,6 +643,17 @@ static void rocmfpx_mix_from_float_unsupported(const float * GGML_RESTRICT x, vo
 }
 
 
+static void luce_lutvq_to_float_unsupported(const void * GGML_RESTRICT x, float * GGML_RESTRICT y, int64_t k) {
+    GGML_UNUSED(x); GGML_UNUSED(y); GGML_UNUSED(k);
+    GGML_ABORT("luce_lutvq: generic CPU dequantization is unsupported -- packed trellis codes "
+               "and Direct INT8 LUTs are out-of-band. Use the CUDA/HIP lutvq path (mul_mat_id "
+               "or the registry-aware to_fp16 shim).");
+}
+static void luce_lutvq_from_float_unsupported(const float * GGML_RESTRICT x, void * GGML_RESTRICT y, int64_t k) {
+    GGML_UNUSED(x); GGML_UNUSED(y); GGML_UNUSED(k);
+    GGML_ABORT("luce_lutvq: offline quantization only (load pre-quantized GGUF tensors).");
+}
+
 static const struct ggml_type_traits type_traits[GGML_TYPE_COUNT] = {
     [GGML_TYPE_I8] = {
         .type_name                = "i8",
@@ -822,6 +833,18 @@ static const struct ggml_type_traits type_traits[GGML_TYPE_COUNT] = {
         .is_quantized             = true,
         .to_float                 = (ggml_to_float_t) rocmfpx_dequantize_row_fp2,
         .from_float_ref           = (ggml_from_float_t) rocmfpx_quantize_row_fp2_ref,
+    },
+    [GGML_TYPE_LUCE_LUTVQ] = {
+        // Lucechip L=10 shift-register trellis LUT-VQ (LuceDS41).
+        // The 3D tensor payload stores EXP_BIAS=-27 FP16 supergroup scales (2 B / 256 weights);
+        // variable-length per-expert trellis codes, 32 B descriptors, Direct 1024xD INT8 LUTs,
+        // and Q256 rotation signs are bound via ggml_cuda_lutvq_register_{device,host}.
+        .type_name                = "luce_lutvq",
+        .blck_size                = 256,
+        .type_size                = sizeof(ggml_fp16_t),
+        .is_quantized             = true,
+        .to_float                 = (ggml_to_float_t) luce_lutvq_to_float_unsupported,
+        .from_float_ref           = (ggml_from_float_t) luce_lutvq_from_float_unsupported,
     },
     [GGML_TYPE_Q6_0_ROCMFPX] = {
         .type_name                = "q6_0_rocmfpx",

@@ -32,6 +32,7 @@
 #include "../common/copied_source_upload.h"
 #include "../common/moe_hybrid_types.h"
 #include "ggml-cuda.h"
+#include "ggml-luce-lutvq.h"
 
 #include <algorithm>
 #include <cinttypes>
@@ -355,6 +356,22 @@ static size_t align_up_size(size_t x, size_t a) {
     return r == 0 ? x : x + (a - r);
 }
 
+static bool align_up_size_checked(size_t x, size_t a, size_t * out) {
+    if (a == 0) {
+        *out = x;
+        return true;
+    }
+    const size_t r = x % a;
+    if (r == 0) {
+        *out = x;
+        return true;
+    }
+    const size_t pad = a - r;
+    if (pad > std::numeric_limits<size_t>::max() - x) return false;
+    *out = x + pad;
+    return true;
+}
+
 static bool parse_block_tensor_name(const char * name, int & layer_id) {
     const char prefix[] = "blk.";
     const size_t prefix_len = sizeof(prefix) - 1;
@@ -435,6 +452,9 @@ static bool should_keep_ds4_tensor(const char * name,
     }
 
     // Global tensors
+    if (std::strcmp(name, "luce.lutvq.q256_signs") == 0) {
+        return !plan.skip_expert_tensors;
+    }
     if (std::strcmp(name, "token_embd.weight") == 0 ||
         std::strcmp(name, "output_norm.weight") == 0 ||
         std::strcmp(name, "output.weight") == 0 ||
@@ -1786,13 +1806,845 @@ static bool ds4_register_gumix_sidecar(const std::string & gguf_path,
     return true;
 }
 
+// ---- GGML_TYPE_LUCE_LUTVQ (108): Lucechip L=10 Trellis LUT-VQ metadata & registration ----
+static bool ds4_lutvq_checked_add(size_t & acc, size_t add) {
+    if (add > std::numeric_limits<size_t>::max() - acc) return false;
+    acc += add;
+    return true;
+}
+
+static bool ds4_lutvq_align256_checked(size_t x, size_t & out) {
+    if (x > std::numeric_limits<size_t>::max() - 255u) return false;
+    out = (x + 255u) & ~size_t(255u);
+    return true;
+}
+
+static bool ds4_lutvq_shape_matches_model(
+        const ggml_tensor * t,
+        int part,
+        uint32_t n_embd,
+        uint32_t n_ff_exp,
+        uint32_t n_expert) {
+    if (!t || n_embd == 0 || n_ff_exp == 0 || n_expert == 0) return false;
+    const int64_t want_in  = (part == 2) ? (int64_t) n_ff_exp : (int64_t) n_embd;
+    const int64_t want_out = (part == 2) ? (int64_t) n_embd   : (int64_t) n_ff_exp;
+    return t->ne[0] == want_in && t->ne[1] == want_out &&
+           t->ne[2] == (int64_t) n_expert && t->ne[3] == 1;
+}
+
+static bool ds4_populate_lutvq_memory_metadata(
+        const std::string & gguf_path,
+        DeepSeek4Weights & out) {
+    bool has_lutvq = false;
+    for (const DeepSeek4Layer & L : out.layers) {
+        if ((L.ffn_gate_exps && L.ffn_gate_exps->type == GGML_TYPE_LUCE_LUTVQ) ||
+            (L.ffn_up_exps   && L.ffn_up_exps->type   == GGML_TYPE_LUCE_LUTVQ) ||
+            (L.ffn_down_exps && L.ffn_down_exps->type == GGML_TYPE_LUCE_LUTVQ)) {
+            has_lutvq = true;
+            break;
+        }
+    }
+    if (!has_lutvq) return true;
+
+    ggml_context * tmp_meta = nullptr;
+    gguf_init_params gip{};
+    gip.no_alloc = true;
+    gip.ctx = &tmp_meta;
+    gguf_context * gctx = gguf_init_from_file(gguf_path.c_str(), gip);
+    if (!gctx) {
+        std::fprintf(stderr, "[deepseek4] lutvq: failed to open GGUF %s for metadata\n", gguf_path.c_str());
+        return false;
+    }
+    DS4Mmap mmap;
+    std::string mmap_err;
+    if (!mmap.open_ro(gguf_path, mmap_err)) {
+        std::fprintf(stderr, "[deepseek4] lutvq: mmap failed for %s: %s\n",
+                     gguf_path.c_str(), mmap_err.c_str());
+        gguf_free(gctx);
+        if (tmp_meta) ggml_free(tmp_meta);
+        return false;
+    }
+    const size_t data_start = gguf_get_data_offset(gctx);
+    const auto * file_bytes = static_cast<const uint8_t *>(mmap.addr);
+    static const char * k_part_prefix[3] = {
+        "ffn_gate_exps", "ffn_up_exps", "ffn_down_exps"
+    };
+
+    bool ok = true;
+    for (size_t li = 0; li < out.layers.size() && ok; ++li) {
+        DeepSeek4Layer & L = out.layers[li];
+        ggml_tensor * const ts[3] = { L.ffn_gate_exps, L.ffn_up_exps, L.ffn_down_exps };
+        for (int p = 0; p < 3 && ok; ++p) {
+            ggml_tensor * t = ts[p];
+            if (!t || t->type != GGML_TYPE_LUCE_LUTVQ) continue;
+            const int in_dim  = (int) t->ne[0];
+            const int out_dim = (int) t->ne[1];
+            const int n_exp   = (int) t->ne[2];
+            if (in_dim <= 0 || out_dim <= 0 || n_exp <= 0 || (in_dim % QK_LUCE_LUTVQ) != 0 ||
+                !ds4_lutvq_shape_matches_model(t, p, (uint32_t) out.n_embd, (uint32_t) out.n_ff_exp, (uint32_t) out.n_expert)) {
+                std::fprintf(stderr, "[deepseek4] lutvq: invalid shape or model geometry on layer %zu %s\n",
+                             li, k_part_prefix[p]);
+                ok = false; break;
+            }
+            const int n_sg = in_dim / QK_LUCE_LUTVQ;
+            const uint64_t want_scales = luce_lutvq_expected_scales_bytes(out_dim, in_dim);
+            const std::string base_name = "blk." + std::to_string(li) + "." + k_part_prefix[p];
+            const int64_t idx_tid = gguf_find_tensor(gctx, (base_name + ".lutvq_index").c_str());
+            if (idx_tid < 0 || gguf_get_tensor_type(gctx, idx_tid) != GGML_TYPE_I8) {
+                std::fprintf(stderr, "[deepseek4] lutvq: missing or non-I8 %s.lutvq_index\n", base_name.c_str());
+                ok = false; break;
+            }
+            const size_t idx_off = gguf_get_tensor_offset(gctx, idx_tid);
+            const size_t idx_sz  = gguf_get_tensor_size(gctx, idx_tid);
+            if (idx_sz != (size_t) n_exp * sizeof(luce_lutvq_expert_desc) ||
+                !gguf_tensor_in_file(data_start, idx_off, idx_sz, mmap.len)) {
+                std::fprintf(stderr, "[deepseek4] lutvq: invalid %s.lutvq_index bounds/size\n", base_name.c_str());
+                ok = false; break;
+            }
+            const int64_t codes_tid = gguf_find_tensor(gctx, (base_name + ".lutvq_codes").c_str());
+            if (codes_tid < 0 || gguf_get_tensor_type(gctx, codes_tid) != GGML_TYPE_I8) {
+                std::fprintf(stderr, "[deepseek4] lutvq: missing or non-I8 %s.lutvq_codes\n", base_name.c_str());
+                ok = false; break;
+            }
+            const size_t codes_off = gguf_get_tensor_offset(gctx, codes_tid);
+            const size_t codes_sz  = gguf_get_tensor_size(gctx, codes_tid);
+            if (!gguf_tensor_in_file(data_start, codes_off, codes_sz, mmap.len)) {
+                std::fprintf(stderr, "[deepseek4] lutvq: invalid %s.lutvq_codes file bounds\n", base_name.c_str());
+                ok = false; break;
+            }
+
+            uint64_t fixed_lut = 256u;  // replicated Q256 signs per owner registration
+            bool has_lut[3] = { false, false, false };
+            const struct { const char * suffix; size_t D; } luts[3] = {
+                { ".lutvq_lut_d8", 8u }, { ".lutvq_lut_d4", 4u }, { ".lutvq_lut_d2", 2u },
+            };
+            for (int li_d = 0; li_d < 3; ++li_d) {
+                const auto & lt = luts[li_d];
+                const int64_t tid = gguf_find_tensor(gctx, (base_name + lt.suffix).c_str());
+                if (tid < 0) continue;
+                const size_t want_sz = (size_t) n_sg * LUCE_LUTVQ_LUT_SIZE * lt.D;
+                const size_t lt_off  = gguf_get_tensor_offset(gctx, tid);
+                const size_t lt_sz   = gguf_get_tensor_size(gctx, tid);
+                if (gguf_get_tensor_type(gctx, tid) != GGML_TYPE_I8 ||
+                    lt_sz != want_sz ||
+                    !gguf_tensor_in_file(data_start, lt_off, lt_sz, mmap.len)) {
+                    std::fprintf(stderr, "[deepseek4] lutvq: invalid %s%s type/size/bounds\n",
+                                 base_name.c_str(), lt.suffix);
+                    ok = false; break;
+                }
+                has_lut[li_d] = true;
+                fixed_lut += (uint64_t) want_sz;
+            }
+            if (!ok) break;
+
+            const auto * descs = reinterpret_cast<const luce_lutvq_expert_desc *>(
+                    file_bytes + data_start + idx_off);
+            L.lutvq[p].expert_codes_bytes.resize((size_t) n_exp);
+            for (int e = 0; e < n_exp; ++e) {
+                const luce_lutvq_expert_desc & d = descs[e];
+                const uint64_t want_codes = luce_lutvq_expected_codes_bytes(d.mode, out_dim, in_dim);
+                if (!luce_lutvq_mode_valid(d.mode) || want_codes == 0 ||
+                    (uint64_t) d.codes_bytes != want_codes ||
+                    (uint64_t) d.scales_bytes != want_scales ||
+                    (d.codes_offset % 256u) != 0 ||
+                    d.codes_offset > codes_sz || want_codes > codes_sz - d.codes_offset ||
+                    d.rotation_id != 0 || d.flags != LUCE_LUTVQ_FLAGS_V1) {
+                    std::fprintf(stderr, "[deepseek4] lutvq: invalid descriptor for %s expert %d\n",
+                                 base_name.c_str(), e);
+                    ok = false; break;
+                }
+                const luce_lutvq_mode_spec sp = luce_lutvq_get_mode_spec(d.mode);
+                if (!has_lut[sp.d_idx]) {
+                    std::fprintf(stderr, "[deepseek4] lutvq: %s expert %d requires missing D=%u LUT\n",
+                                 base_name.c_str(), e, (unsigned) sp.D);
+                    ok = false; break;
+                }
+                size_t aligned = 0;
+                if (!ds4_lutvq_align256_checked((size_t) d.codes_bytes, aligned)) {
+                    ok = false; break;
+                }
+                L.lutvq[p].expert_codes_bytes[(size_t) e] = (uint64_t) aligned;
+            }
+            if (!ok) break;
+            L.lutvq[p].fixed_lut_bytes = fixed_lut;
+        }
+    }
+
+    mmap.close_map();
+    gguf_free(gctx);
+    if (tmp_meta) ggml_free(tmp_meta);
+    return ok;
+}
+
+static bool ds4_register_lutvq_tensors(
+        const std::string & gguf_path,
+        const TargetLoadPlan & plan,
+        const DeepSeek4Weights & out,
+        MoeHybridStorage * hybrid = nullptr,
+        bool register_cold = true) {
+    const size_t n_layers_out = out.layers.size();
+    int n_lutvq = 0;
+    for (size_t li = 0; li < n_layers_out; ++li) {
+        const ggml_tensor * ts[3] = {
+            out.layers[li].ffn_gate_exps,
+            out.layers[li].ffn_up_exps,
+            out.layers[li].ffn_down_exps,
+        };
+        for (int p = 0; p < 3; ++p) {
+            if (ts[p] && ts[p]->type == GGML_TYPE_LUCE_LUTVQ) n_lutvq++;
+        }
+    }
+    if (n_lutvq == 0) return true;
+
+    if (plan.skip_expert_tensors && !hybrid) {
+        std::fprintf(stderr, "[deepseek4] qtype-108 (Lucechip LUT-VQ) experts not resident "
+                     "on this shard (skip_expert_tensors)\n");
+        return true;
+    }
+
+    ggml_context * tmp_meta = nullptr;
+    gguf_init_params gip{};
+    gip.no_alloc = true;
+    gip.ctx = &tmp_meta;
+    gguf_context * gctx = gguf_init_from_file(gguf_path.c_str(), gip);
+    if (!gctx) {
+        std::fprintf(stderr, "[deepseek4] lutvq: failed to open GGUF %s\n", gguf_path.c_str());
+        return false;
+    }
+    DS4Mmap mmap;
+    std::string mmap_err;
+    if (!mmap.open_ro(gguf_path, mmap_err)) {
+        std::fprintf(stderr, "[deepseek4] lutvq: mmap failed for %s: %s\n",
+                     gguf_path.c_str(), mmap_err.c_str());
+        gguf_free(gctx);
+        if (tmp_meta) ggml_free(tmp_meta);
+        return false;
+    }
+    const size_t data_start = gguf_get_data_offset(gctx);
+    const auto * file_bytes = static_cast<const uint8_t *>(mmap.addr);
+
+    struct SliceView {
+        const uint8_t * ptr = nullptr;
+        size_t size = 0;
+        ggml_type type = GGML_TYPE_COUNT;
+        bool found = false;
+        bool valid = true;
+    };
+    auto find_slice = [&](const std::string & tname) -> SliceView {
+        SliceView v;
+        const int64_t tid = gguf_find_tensor(gctx, tname.c_str());
+        if (tid < 0) return v;
+        v.found = true;
+        v.type = gguf_get_tensor_type(gctx, tid);
+        const size_t off = gguf_get_tensor_offset(gctx, tid);
+        const size_t sz  = gguf_get_tensor_size(gctx, tid);
+        if (!gguf_tensor_in_file(data_start, off, sz, mmap.len)) {
+            v.valid = false;
+            return v;
+        }
+        v.ptr  = file_bytes + data_start + off;
+        v.size = sz;
+        return v;
+    };
+
+    static const char * k_part_prefix[3] = {
+        "ffn_gate_exps", "ffn_up_exps", "ffn_down_exps"
+    };
+
+    std::vector<const void *> registered_bases;
+    bool ok = true;
+
+    const SliceView signs_view = find_slice("luce.lutvq.q256_signs");
+    if (!signs_view.found || !signs_view.valid ||
+        signs_view.type != GGML_TYPE_I8 || signs_view.size != 256u) {
+        std::fprintf(stderr, "[deepseek4] lutvq: missing or invalid luce.lutvq.q256_signs (need 256 I8 bytes)\n");
+        ok = false;
+    } else {
+        const auto * sp = reinterpret_cast<const int8_t *>(signs_view.ptr);
+        for (int i = 0; i < 256; ++i) {
+            if (sp[i] != 1 && sp[i] != -1) {
+                std::fprintf(stderr, "[deepseek4] lutvq: invalid q256_signs[%d]=%d (expected +/-1)\n",
+                             i, (int) sp[i]);
+                ok = false; break;
+            }
+        }
+    }
+    if (ok && !hybrid) {
+        if (!out.lutvq_q256_signs || !out.lutvq_q256_signs->data ||
+            out.lutvq_q256_signs->type != GGML_TYPE_I8 ||
+            ggml_nbytes(out.lutvq_q256_signs) != 256u) {
+            std::fprintf(stderr, "[deepseek4] lutvq: resident luce.lutvq.q256_signs missing or invalid on device\n");
+            ok = false;
+        }
+    }
+
+    for (size_t li = 0; li < n_layers_out && ok; ++li) {
+        const DeepSeek4Layer & L = out.layers[li];
+        ggml_tensor * const ts[3] = { L.ffn_gate_exps, L.ffn_up_exps, L.ffn_down_exps };
+
+        for (int p = 0; p < 3 && ok; ++p) {
+            ggml_tensor * t = ts[p];
+            if (!t || t->type != GGML_TYPE_LUCE_LUTVQ) continue;
+
+            const int in_dim  = (int) t->ne[0];
+            const int out_dim = (int) t->ne[1];
+            const int n_exp   = (int) t->ne[2];
+            if (in_dim <= 0 || out_dim <= 0 || n_exp <= 0 || (in_dim % QK_LUCE_LUTVQ) != 0 ||
+                !ds4_lutvq_shape_matches_model(t, p, (uint32_t) out.n_embd, (uint32_t) out.n_ff_exp, (uint32_t) out.n_expert)) {
+                std::fprintf(stderr, "[deepseek4] lutvq: invalid shape or model geometry on layer %zu %s\n",
+                             li, k_part_prefix[p]);
+                ok = false; break;
+            }
+            const int n_sg = in_dim / QK_LUCE_LUTVQ;
+            const uint64_t want_scales = luce_lutvq_expected_scales_bytes(out_dim, in_dim);
+            const size_t want_d8 = (size_t) n_sg * LUCE_LUTVQ_LUT_SIZE * 8u;
+            const size_t want_d4 = (size_t) n_sg * LUCE_LUTVQ_LUT_SIZE * 4u;
+            const size_t want_d2 = (size_t) n_sg * LUCE_LUTVQ_LUT_SIZE * 2u;
+            const std::string base_name = "blk." + std::to_string(li) + "." + k_part_prefix[p];
+            const SliceView idx_view = find_slice(base_name + ".lutvq_index");
+            if (!idx_view.found || !idx_view.valid || idx_view.type != GGML_TYPE_I8 ||
+                idx_view.size != (size_t) n_exp * sizeof(luce_lutvq_expert_desc)) {
+                std::fprintf(stderr, "[deepseek4] lutvq: invalid %s.lutvq_index\n", base_name.c_str());
+                ok = false; break;
+            }
+
+            if (!hybrid) {
+                const auto & comp = L.lutvq[p];
+                if (!t->data || !t->buffer ||
+                    !comp.codes || !comp.codes->data || comp.codes->type != GGML_TYPE_I8 ||
+                    !comp.index || !comp.index->data || comp.index->type != GGML_TYPE_I8 ||
+                    ggml_nbytes(comp.index) != (size_t) n_exp * sizeof(luce_lutvq_expert_desc)) {
+                    std::fprintf(stderr, "[deepseek4] lutvq: missing or invalid resident tensors for %s\n",
+                                 base_name.c_str());
+                    ok = false; break;
+                }
+                int owner_dev = -1;
+                if (!ggml_backend_cuda_buffer_inspect(t->buffer, &owner_dev, nullptr) || owner_dev < 0) {
+                    std::fprintf(stderr, "[deepseek4] lutvq: cannot determine owning device for %s\n",
+                                 base_name.c_str());
+                    ok = false; break;
+                }
+                auto validate_dev_lut = [&](ggml_tensor * lt, size_t want_bytes, const char * tag,
+                                            const int8_t *& out_ptr, size_t & out_bytes) -> bool {
+                    out_ptr = nullptr;
+                    out_bytes = 0;
+                    if (!lt) return true;
+                    if (!lt->data || lt->type != GGML_TYPE_I8 || ggml_nbytes(lt) != want_bytes) {
+                        std::fprintf(stderr, "[deepseek4] lutvq: invalid resident %s.%s (bytes=%zu want=%zu)\n",
+                                     base_name.c_str(), tag, lt ? ggml_nbytes(lt) : 0u, want_bytes);
+                        return false;
+                    }
+                    out_ptr = (const int8_t *) lt->data;
+                    out_bytes = want_bytes;
+                    return true;
+                };
+                const int8_t * d8 = nullptr; size_t d8_bytes = 0;
+                const int8_t * d4 = nullptr; size_t d4_bytes = 0;
+                const int8_t * d2 = nullptr; size_t d2_bytes = 0;
+                if (!validate_dev_lut(comp.lut_d8, want_d8, "lutvq_lut_d8", d8, d8_bytes) ||
+                    !validate_dev_lut(comp.lut_d4, want_d4, "lutvq_lut_d4", d4, d4_bytes) ||
+                    !validate_dev_lut(comp.lut_d2, want_d2, "lutvq_lut_d2", d2, d2_bytes)) {
+                    ok = false; break;
+                }
+                if (!ggml_cuda_lutvq_register_device(
+                        owner_dev,
+                        t->data, t->nb[2], n_exp, out_dim, in_dim,
+                        comp.codes->data, ggml_nbytes(comp.codes),
+                        comp.index->data, idx_view.ptr,
+                        d8, d8_bytes, d4, d4_bytes, d2, d2_bytes,
+                        (const int8_t *) out.lutvq_q256_signs->data,
+                        (const int8_t *) signs_view.ptr, 256u)) {
+                    std::fprintf(stderr, "[deepseek4] lutvq: register_device failed for %s\n",
+                                 base_name.c_str());
+                    ok = false; break;
+                }
+                registered_bases.push_back(t->data);
+            } else {
+                const SliceView codes_view = find_slice(base_name + ".lutvq_codes");
+                const SliceView d8_view    = find_slice(base_name + ".lutvq_lut_d8");
+                const SliceView d4_view    = find_slice(base_name + ".lutvq_lut_d4");
+                const SliceView d2_view    = find_slice(base_name + ".lutvq_lut_d2");
+                if (!codes_view.found || !codes_view.valid || codes_view.type != GGML_TYPE_I8 ||
+                    !d8_view.valid || !d4_view.valid || !d2_view.valid) {
+                    std::fprintf(stderr, "[deepseek4] lutvq: invalid companion slabs for %s\n",
+                                 base_name.c_str());
+                    ok = false; break;
+                }
+                auto check_opt_lut = [&](const SliceView & v, size_t want, const char * tag,
+                                         const int8_t *& ptr_out) -> bool {
+                    ptr_out = nullptr;
+                    if (!v.found) return true;
+                    if (v.type != GGML_TYPE_I8 || v.size != want) {
+                        std::fprintf(stderr, "[deepseek4] lutvq: invalid %s.%s (type=%d size=%zu want=%zu)\n",
+                                     base_name.c_str(), tag, (int) v.type, v.size, want);
+                        return false;
+                    }
+                    ptr_out = (const int8_t *) v.ptr;
+                    return true;
+                };
+                const int8_t * h_d8 = nullptr;
+                const int8_t * h_d4 = nullptr;
+                const int8_t * h_d2 = nullptr;
+                if (!check_opt_lut(d8_view, want_d8, "lutvq_lut_d8", h_d8) ||
+                    !check_opt_lut(d4_view, want_d4, "lutvq_lut_d4", h_d4) ||
+                    !check_opt_lut(d2_view, want_d2, "lutvq_lut_d2", h_d2)) {
+                    ok = false; break;
+                }
+                const auto * full_descs = reinterpret_cast<const luce_lutvq_expert_desc *>(idx_view.ptr);
+
+                auto register_subset = [&](ggml_tensor * target,
+                                           const std::vector<int32_t> & global_ids,
+                                           const char * owner_tag) -> bool {
+                    if (!target) {
+                        return global_ids.empty();
+                    }
+                    if (global_ids.empty() || !target->data || !target->buffer ||
+                        target->type != GGML_TYPE_LUCE_LUTVQ ||
+                        target->ne[0] != in_dim || target->ne[1] != out_dim ||
+                        target->ne[2] != (int64_t) global_ids.size()) {
+                        std::fprintf(stderr, "[deepseek4] lutvq: invalid hybrid %s tensor for %s\n",
+                                     owner_tag, base_name.c_str());
+                        return false;
+                    }
+                    int owner_dev = -1;
+                    if (!ggml_backend_cuda_buffer_inspect(target->buffer, &owner_dev, nullptr) || owner_dev < 0) {
+                        std::fprintf(stderr, "[deepseek4] lutvq: cannot determine owning device for %s %s\n",
+                                     base_name.c_str(), owner_tag);
+                        return false;
+                    }
+                    std::vector<bool> seen((size_t) n_exp, false);
+                    size_t compact_total = 0;
+                    bool need_d8 = false, need_d4 = false, need_d2 = false;
+                    for (int32_t g : global_ids) {
+                        if (g < 0 || g >= n_exp || seen[(size_t) g]) {
+                            std::fprintf(stderr, "[deepseek4] lutvq: invalid/dup expert id %d in %s %s\n",
+                                         (int) g, base_name.c_str(), owner_tag);
+                            return false;
+                        }
+                        seen[(size_t) g] = true;
+                        const luce_lutvq_expert_desc & d = full_descs[g];
+                        if (!luce_lutvq_mode_valid(d.mode)) {
+                            std::fprintf(stderr, "[deepseek4] lutvq: invalid mode %u for expert %d in %s\n",
+                                         (unsigned) d.mode, (int) g, base_name.c_str());
+                            return false;
+                        }
+                        const uint64_t want_codes = luce_lutvq_expected_codes_bytes(d.mode, out_dim, in_dim);
+                        if (want_codes == 0 ||
+                            (uint64_t) d.codes_bytes != want_codes ||
+                            (uint64_t) d.scales_bytes != want_scales ||
+                            (d.codes_offset % 256u) != 0 ||
+                            d.rotation_id != 0 || d.flags != LUCE_LUTVQ_FLAGS_V1 ||
+                            d.codes_offset > codes_view.size ||
+                            want_codes > codes_view.size - d.codes_offset) {
+                            std::fprintf(stderr, "[deepseek4] lutvq: corrupt desc for expert %d in %s\n",
+                                         (int) g, base_name.c_str());
+                            return false;
+                        }
+                        const luce_lutvq_mode_spec sp = luce_lutvq_get_mode_spec(d.mode);
+                        if (sp.D == 8) {
+                            if (!h_d8) {
+                                std::fprintf(stderr, "[deepseek4] lutvq: missing D=8 LUT for %s expert %d\n",
+                                             base_name.c_str(), (int) g);
+                                return false;
+                            }
+                            need_d8 = true;
+                        } else if (sp.D == 4) {
+                            if (!h_d4) {
+                                std::fprintf(stderr, "[deepseek4] lutvq: missing D=4 LUT for %s expert %d\n",
+                                             base_name.c_str(), (int) g);
+                                return false;
+                            }
+                            need_d4 = true;
+                        } else {
+                            if (!h_d2) {
+                                std::fprintf(stderr, "[deepseek4] lutvq: missing D=2 LUT for %s expert %d\n",
+                                             base_name.c_str(), (int) g);
+                                return false;
+                            }
+                            need_d2 = true;
+                        }
+                        size_t aligned_codes = 0;
+                        if (!ds4_lutvq_align256_checked((size_t) d.codes_bytes, aligned_codes) ||
+                            !ds4_lutvq_checked_add(compact_total, aligned_codes)) {
+                            std::fprintf(stderr, "[deepseek4] lutvq: compact slab size overflow for %s %s\n",
+                                         base_name.c_str(), owner_tag);
+                            return false;
+                        }
+                    }
+                    std::vector<uint8_t> compact_codes(compact_total, 0);
+                    std::vector<luce_lutvq_expert_desc> compact_descs(global_ids.size());
+                    size_t cur_off = 0;
+                    for (size_t loc = 0; loc < global_ids.size(); ++loc) {
+                        const luce_lutvq_expert_desc & src_d = full_descs[global_ids[loc]];
+                        std::memcpy(compact_codes.data() + cur_off,
+                                    codes_view.ptr + src_d.codes_offset,
+                                    src_d.codes_bytes);
+                        luce_lutvq_expert_desc dst_d = src_d;
+                        dst_d.codes_offset  = cur_off;
+                        dst_d.scales_offset = loc * target->nb[2];
+                        compact_descs[loc]  = dst_d;
+                        size_t aligned_codes = 0;
+                        (void) ds4_lutvq_align256_checked((size_t) src_d.codes_bytes, aligned_codes);
+                        cur_off += aligned_codes;
+                    }
+                    if (!ggml_cuda_lutvq_register_host(
+                            owner_dev,
+                            target->data, target->nb[2], (int) global_ids.size(), out_dim, in_dim,
+                            compact_codes.data(), compact_codes.size(), compact_descs.data(),
+                            need_d8 ? h_d8 : nullptr, need_d8 ? want_d8 : 0u,
+                            need_d4 ? h_d4 : nullptr, need_d4 ? want_d4 : 0u,
+                            need_d2 ? h_d2 : nullptr, need_d2 ? want_d2 : 0u,
+                            (const int8_t *) signs_view.ptr, 256u)) {
+                        std::fprintf(stderr, "[deepseek4] lutvq: register_host failed for %s %s (dev=%d)\n",
+                                     base_name.c_str(), owner_tag, owner_dev);
+                        return false;
+                    }
+                    registered_bases.push_back(target->data);
+                    return true;
+                };
+
+                MoeHybridLayerStorage & st = hybrid->layers[li];
+                ggml_tensor * hot  = (p == 0) ? st.gate_hot  : (p == 1 ? st.up_hot  : st.down_hot);
+                ggml_tensor * cold = (p == 0) ? st.gate_cold : (p == 1 ? st.up_cold : st.down_cold);
+                if (!register_subset(hot, st.hot_expert_ids, "primary")) {
+                    ok = false; break;
+                }
+                if (register_cold && !register_subset(cold, st.cold_expert_ids, "secondary")) {
+                    ok = false; break;
+                }
+            }
+        }
+    }
+
+    mmap.close_map();
+    gguf_free(gctx);
+    if (tmp_meta) ggml_free(tmp_meta);
+
+    if (!ok) {
+        for (const void * b : registered_bases) ggml_cuda_lutvq_unregister(b);
+        return false;
+    }
+    std::fprintf(stderr, "[deepseek4] registered %d qtype-108 (Lucechip LUT-VQ) expert tensor(s)%s\n",
+                 n_lutvq,
+                 hybrid ? (register_cold ? " [hybrid dual-owner compact slabs]"
+                                         : " [hybrid primary-only compact slabs]")
+                        : " [zero-copy device]");
+    return true;
+}
+
+static bool ds4_parse_canonical_lutvq_weight_name(
+        const char * name,
+        uint32_t n_layer,
+        uint32_t * layer_out,
+        int * part_out) {
+    if (!name) return false;
+    int li = -1;
+    if (!parse_block_tensor_name(name, li) || li < 0 || (uint32_t) li >= n_layer) {
+        return false;
+    }
+    static const char * k_part_prefix[3] = {
+        "ffn_gate_exps", "ffn_up_exps", "ffn_down_exps"
+    };
+    for (int p = 0; p < 3; ++p) {
+        const std::string canonical =
+            "blk." + std::to_string(li) + "." + k_part_prefix[p] + ".weight";
+        if (canonical == name) {
+            if (layer_out) *layer_out = (uint32_t) li;
+            if (part_out)  *part_out  = p;
+            return true;
+        }
+    }
+    return false;
+}
+
+static bool ds4_parse_canonical_lutvq_companion_name(
+        const char * name,
+        uint32_t n_layer,
+        uint32_t * layer_out,
+        int * part_out,
+        int * role_out) {
+    if (!name) return false;
+    int li = -1;
+    if (!parse_block_tensor_name(name, li) || li < 0 || (uint32_t) li >= n_layer) {
+        return false;
+    }
+    static const char * k_part_prefix[3] = {
+        "ffn_gate_exps", "ffn_up_exps", "ffn_down_exps"
+    };
+    static const char * k_roles[5] = {
+        "codes", "index", "lut_d8", "lut_d4", "lut_d2"
+    };
+    for (int p = 0; p < 3; ++p) {
+        const std::string base = "blk." + std::to_string(li) + "." + k_part_prefix[p] + ".lutvq_";
+        for (int r = 0; r < 5; ++r) {
+            if (base + k_roles[r] == name) {
+                if (layer_out) *layer_out = (uint32_t) li;
+                if (part_out)  *part_out  = p;
+                if (role_out)  *role_out  = r;
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+static bool ds4_is_expert_weight_suffix(const char * name) {
+    if (!name) return false;
+    int li = -1;
+    if (!parse_block_tensor_name(name, li)) return false;
+    const char * p = name;
+    while (*p && *p != '.') ++p;
+    if (*p == '.') ++p;
+    while (*p && *p != '.') ++p;
+    if (*p == '.') ++p;
+    return std::strcmp(p, "ffn_gate_exps.weight") == 0 ||
+           std::strcmp(p, "ffn_up_exps.weight") == 0 ||
+           std::strcmp(p, "ffn_down_exps.weight") == 0;
+}
+
+// Complete pre-allocation validation of all kept GGML_TYPE_LUCE_LUTVQ tensors and
+// their companion slabs (Q256 signs, descriptors, 256B-aligned code bounds, and
+// Direct INT8 LUTs) BEFORE allocating any GPU weight buffers.
+static bool ds4_validate_lutvq_file_prealloc(
+        gguf_context * gctx,
+        const std::vector<DS4TensorAlloc> & allocs,
+        const DS4Mmap & mmap,
+        size_t data_offset,
+        uint32_t n_layer,
+        uint32_t n_embd,
+        uint32_t n_ff_exp,
+        uint32_t n_expert,
+        std::string & err_out) {
+    static const char * k_part_prefix[3] = {
+        "ffn_gate_exps", "ffn_up_exps", "ffn_down_exps"
+    };
+    const auto * file_bytes = static_cast<const uint8_t *>(mmap.addr);
+
+    struct LutVqTarget {
+        const ggml_tensor * tensor;
+        uint32_t li;
+        int part;
+    };
+    std::vector<LutVqTarget> lutvq_targets;
+    std::vector<std::array<bool, 3>> seen_exp(n_layer, std::array<bool, 3>{ false, false, false });
+    std::vector<std::array<std::array<bool, 5>, 3>> seen_comp(n_layer);
+    for (auto & layer_arr : seen_comp) {
+        for (auto & part_arr : layer_arr) part_arr.fill(false);
+    }
+    bool seen_signs = false;
+
+    // 0. Inspect EVERY retained tensor in `allocs`:
+    //    - Reject noncanonical or duplicate routed-expert weight bindings of ANY
+    //      tensor type (so zero-padded F16/quantized tensors can never shadow or
+    //      overwrite a validated canonical weight during binding).
+    //    - Reject GGML_TYPE_LUCE_LUTVQ on unsupported tensor roles (e.g. token_embd,
+    //      dense/attn weights) and noncanonical or duplicate LUT-VQ companions
+    //      BEFORE any GPU allocation.
+    for (const auto & a : allocs) {
+        if (!a.tensor) continue;
+        const char * tname = ggml_get_name(a.tensor);
+        if (a.tensor->type == GGML_TYPE_LUCE_LUTVQ) {
+            uint32_t li = 0;
+            int part = -1;
+            if (!ds4_parse_canonical_lutvq_weight_name(tname, n_layer, &li, &part)) {
+                err_out = "lutvq pre-alloc: unsupported or noncanonical GGML_TYPE_LUCE_LUTVQ tensor: " +
+                          std::string(tname ? tname : "<null>");
+                return false;
+            }
+            if (seen_exp[li][(size_t) part]) {
+                err_out = "lutvq pre-alloc: duplicate routed expert weight tensor: " + std::string(tname);
+                return false;
+            }
+            seen_exp[li][(size_t) part] = true;
+            lutvq_targets.push_back({ a.tensor, li, part });
+        } else if (ds4_is_expert_weight_suffix(tname)) {
+            uint32_t li = 0;
+            int part = -1;
+            if (!ds4_parse_canonical_lutvq_weight_name(tname, n_layer, &li, &part)) {
+                err_out = "lutvq pre-alloc: noncanonical routed expert weight tensor: " +
+                          std::string(tname ? tname : "<null>");
+                return false;
+            }
+            if (seen_exp[li][(size_t) part]) {
+                err_out = "lutvq pre-alloc: duplicate routed expert weight tensor: " + std::string(tname);
+                return false;
+            }
+            seen_exp[li][(size_t) part] = true;
+        } else if (tname && std::strcmp(tname, "luce.lutvq.q256_signs") == 0) {
+            if (seen_signs) {
+                err_out = "lutvq pre-alloc: duplicate luce.lutvq.q256_signs tensor";
+                return false;
+            }
+            seen_signs = true;
+        } else if (tname && std::strstr(tname, ".lutvq_") != nullptr) {
+            uint32_t li = 0;
+            int part = -1, role = -1;
+            if (!ds4_parse_canonical_lutvq_companion_name(tname, n_layer, &li, &part, &role)) {
+                err_out = "lutvq pre-alloc: unsupported or noncanonical LUT-VQ companion tensor: " +
+                          std::string(tname);
+                return false;
+            }
+            if (seen_comp[li][(size_t) part][(size_t) role]) {
+                err_out = "lutvq pre-alloc: duplicate LUT-VQ companion tensor: " + std::string(tname);
+                return false;
+            }
+            seen_comp[li][(size_t) part][(size_t) role] = true;
+        }
+    }
+    if (lutvq_targets.empty()) return true;
+
+    // 1. Validate global Q256 Rademacher signs tensor.
+    const int64_t signs_tid = gguf_find_tensor(gctx, "luce.lutvq.q256_signs");
+    if (signs_tid < 0 || gguf_get_tensor_type(gctx, signs_tid) != GGML_TYPE_I8 ||
+        gguf_get_tensor_size(gctx, signs_tid) != 256u) {
+        err_out = "lutvq pre-alloc: missing or invalid luce.lutvq.q256_signs (need 256 I8 bytes)";
+        return false;
+    }
+    const size_t signs_off = gguf_get_tensor_offset(gctx, signs_tid);
+    if (!gguf_tensor_in_file(data_offset, signs_off, 256u, mmap.len)) {
+        err_out = "lutvq pre-alloc: luce.lutvq.q256_signs exceeds file bounds";
+        return false;
+    }
+    const auto * signs = reinterpret_cast<const int8_t *>(file_bytes + data_offset + signs_off);
+    for (int i = 0; i < 256; ++i) {
+        if (signs[i] != 1 && signs[i] != -1) {
+            err_out = "lutvq pre-alloc: luce.lutvq.q256_signs[" + std::to_string(i) + "] is not +/-1";
+            return false;
+        }
+    }
+
+    // 2. Validate every kept LUT-VQ expert projection and its companions.
+    for (const LutVqTarget & tgt : lutvq_targets) {
+        const ggml_tensor * t = tgt.tensor;
+        const uint32_t li = tgt.li;
+        const int p = tgt.part;
+        const std::string base_name = "blk." + std::to_string(li) + "." + k_part_prefix[p];
+        const std::string wname = base_name + ".weight";
+
+        if (t->ne[0] <= 0 || t->ne[1] <= 0 || t->ne[2] <= 0 || t->ne[3] != 1 ||
+            t->ne[0] > std::numeric_limits<int>::max() ||
+            t->ne[1] > std::numeric_limits<int>::max() ||
+            t->ne[2] > std::numeric_limits<int>::max() ||
+            (t->ne[0] % QK_LUCE_LUTVQ) != 0 ||
+            (t->ne[0] / QK_LUCE_LUTVQ) > 65535) {
+            err_out = "lutvq pre-alloc: invalid shape on " + wname;
+            return false;
+        }
+        if (!ds4_lutvq_shape_matches_model(t, p, n_embd, n_ff_exp, n_expert)) {
+            err_out = "lutvq pre-alloc: " + wname + " shape does not match model geometry";
+            return false;
+        }
+        const int in_dim  = (int) t->ne[0];
+        const int out_dim = (int) t->ne[1];
+        const int n_exp   = (int) t->ne[2];
+        const int n_sg    = in_dim / QK_LUCE_LUTVQ;
+
+        const uint64_t want_scales = luce_lutvq_expected_scales_bytes(out_dim, in_dim);
+        size_t total_scales_bytes = 0;
+        if (want_scales == 0 || want_scales > std::numeric_limits<size_t>::max() ||
+            ds4_size_mul_overflow((size_t) n_exp, (size_t) want_scales, &total_scales_bytes) ||
+            ggml_nbytes(t) != total_scales_bytes) {
+            err_out = "lutvq pre-alloc: invalid scales byte size on " + wname;
+            return false;
+        }
+
+        size_t want_idx_bytes = 0;
+        if (ds4_size_mul_overflow((size_t) n_exp, sizeof(luce_lutvq_expert_desc), &want_idx_bytes)) {
+            err_out = "lutvq pre-alloc: descriptor table size overflow on " + base_name;
+            return false;
+        }
+        const int64_t idx_tid = gguf_find_tensor(gctx, (base_name + ".lutvq_index").c_str());
+        if (idx_tid < 0 || gguf_get_tensor_type(gctx, idx_tid) != GGML_TYPE_I8 ||
+            gguf_get_tensor_size(gctx, idx_tid) != want_idx_bytes) {
+            err_out = "lutvq pre-alloc: missing or invalid " + base_name + ".lutvq_index";
+            return false;
+        }
+        const size_t idx_off = gguf_get_tensor_offset(gctx, idx_tid);
+        if (!gguf_tensor_in_file(data_offset, idx_off, want_idx_bytes, mmap.len)) {
+            err_out = "lutvq pre-alloc: " + base_name + ".lutvq_index exceeds file bounds";
+            return false;
+        }
+
+        const int64_t codes_tid = gguf_find_tensor(gctx, (base_name + ".lutvq_codes").c_str());
+        if (codes_tid < 0 || gguf_get_tensor_type(gctx, codes_tid) != GGML_TYPE_I8) {
+            err_out = "lutvq pre-alloc: missing or invalid " + base_name + ".lutvq_codes";
+            return false;
+        }
+        const size_t codes_off = gguf_get_tensor_offset(gctx, codes_tid);
+        const size_t codes_sz  = gguf_get_tensor_size(gctx, codes_tid);
+        if (!gguf_tensor_in_file(data_offset, codes_off, codes_sz, mmap.len)) {
+            err_out = "lutvq pre-alloc: " + base_name + ".lutvq_codes exceeds file bounds";
+            return false;
+        }
+
+        bool has_lut[3] = { false, false, false };
+        const struct { const char * suffix; size_t D; } luts[3] = {
+            { ".lutvq_lut_d8", 8u }, { ".lutvq_lut_d4", 4u }, { ".lutvq_lut_d2", 2u },
+        };
+        for (int d_idx = 0; d_idx < 3; ++d_idx) {
+            const auto & lt = luts[d_idx];
+            const int64_t tid = gguf_find_tensor(gctx, (base_name + lt.suffix).c_str());
+            if (tid < 0) continue;
+            size_t sg_entries = 0, want_sz = 0;
+            if (ds4_size_mul_overflow((size_t) n_sg, (size_t) LUCE_LUTVQ_LUT_SIZE, &sg_entries) ||
+                ds4_size_mul_overflow(sg_entries, lt.D, &want_sz)) {
+                err_out = "lutvq pre-alloc: LUT size overflow on " + base_name + lt.suffix;
+                return false;
+            }
+            const size_t lt_off = gguf_get_tensor_offset(gctx, tid);
+            const size_t lt_sz  = gguf_get_tensor_size(gctx, tid);
+            if (gguf_get_tensor_type(gctx, tid) != GGML_TYPE_I8 ||
+                lt_sz != want_sz ||
+                !gguf_tensor_in_file(data_offset, lt_off, lt_sz, mmap.len)) {
+                err_out = "lutvq pre-alloc: invalid " + base_name + lt.suffix + " type/size/bounds";
+                return false;
+            }
+            has_lut[d_idx] = true;
+        }
+
+        const auto * descs = reinterpret_cast<const luce_lutvq_expert_desc *>(
+                file_bytes + data_offset + idx_off);
+        for (int e = 0; e < n_exp; ++e) {
+            const luce_lutvq_expert_desc & d = descs[e];
+            if (!luce_lutvq_mode_valid(d.mode)) {
+                err_out = "lutvq pre-alloc: invalid mode on " + base_name + " expert " + std::to_string(e);
+                return false;
+            }
+            const uint64_t want_codes = luce_lutvq_expected_codes_bytes(d.mode, out_dim, in_dim);
+            if (want_codes == 0 ||
+                (uint64_t) d.codes_bytes != want_codes ||
+                (uint64_t) d.scales_bytes != want_scales ||
+                (d.codes_offset % 256u) != 0 ||
+                d.codes_offset > codes_sz || want_codes > codes_sz - d.codes_offset ||
+                d.rotation_id != 0 || d.flags != LUCE_LUTVQ_FLAGS_V1) {
+                err_out = "lutvq pre-alloc: corrupt or unaligned descriptor on " +
+                          base_name + " expert " + std::to_string(e);
+                return false;
+            }
+            const luce_lutvq_mode_spec sp = luce_lutvq_get_mode_spec(d.mode);
+            if (!has_lut[sp.d_idx]) {
+                err_out = "lutvq pre-alloc: " + base_name + " expert " + std::to_string(e) +
+                          " references missing D=" + std::to_string(sp.D) + " LUT";
+                return false;
+            }
+            size_t aligned = 0;
+            if (!ds4_lutvq_align256_checked((size_t) d.codes_bytes, aligned)) {
+                err_out = "lutvq pre-alloc: aligned code size overflow on " + base_name;
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
 }  // namespace
 
 bool register_deepseek4_moe_hybrid_mix_tables(
         const std::string & path,
         const DeepSeek4Weights & w,
         MoeHybridStorage & storage,
-        std::string * err) {
+        std::string * err,
+        bool register_cold) {
     bool has_mix_experts = false;
     for (const DeepSeek4Layer & layer : w.layers) {
         const ggml_tensor * experts[] = {
@@ -1802,18 +2654,12 @@ bool register_deepseek4_moe_hybrid_mix_tables(
             has_mix_experts = has_mix_experts ||
                 (tensor &&
                  (tensor->type == GGML_TYPE_Q2_1_ROCMFP2_MIX ||
-                  tensor->type == GGML_TYPE_Q3_1_ROCMFP3_MIX));
+                  tensor->type == GGML_TYPE_Q3_1_ROCMFP3_MIX ||
+                  tensor->type == GGML_TYPE_LUCE_LUTVQ));
         }
     }
     if (!has_mix_experts) return true;
 
-    // Two storage shapes can be decoded. A GPU cold owner needs both halves
-    // materialized, because the primary and the secondary owner each get their
-    // own table. Cold owner None has no second owner at all: its resident set
-    // is exactly the hot experts, and ds4_register_compact_mix_tensor already
-    // returns success for a null tensor whose expert-id list is empty, which is
-    // precisely how an absent cold owner presents itself. Only this check stood
-    // in the way.
     const bool hot_only =
         storage.cold_backend_kind == MoeHybridColdBackend::None &&
         !storage.materialized_cold_experts;
@@ -1840,10 +2686,43 @@ bool register_deepseek4_moe_hybrid_mix_tables(
         if (err) *err = "failed to register compact qtype-105 expert tensors";
         return false;
     }
+    if (!ds4_register_lutvq_tensors(path, plan, w, &storage, register_cold)) {
+        if (register_cold) {
+            storage.unregister_mix_tensors();
+        } else {
+            for (MoeHybridLayerStorage & layer : storage.layers) {
+                for (ggml_tensor * t : { layer.gate_hot, layer.up_hot, layer.down_hot, layer.gate_up_hot }) {
+                    if (t && t->data && t->type == GGML_TYPE_LUCE_LUTVQ) {
+                        ggml_cuda_lutvq_unregister(t->data);
+                    }
+                }
+            }
+        }
+        if (err) *err = "failed to register compact qtype-108 (Lucechip LUT-VQ) expert tensors";
+        return false;
+    }
 
     std::fprintf(stderr,
                  "[deepseek4] compact mixed-expert decode tables registered\n");
     return true;
+}
+
+extern "C" bool ds4_should_keep_lutvq_signs_for_plan(
+        bool load_output, bool skip_expert_tensors, bool expert_metadata_only) {
+    TargetLoadPlan plan;
+    plan.load_output = load_output;
+    plan.skip_expert_tensors = skip_expert_tensors;
+    plan.expert_metadata_only = expert_metadata_only;
+    return should_keep_ds4_tensor("luce.lutvq.q256_signs", plan);
+}
+
+extern "C" bool ds4_should_upload_lutvq_signs_for_plan(
+        bool load_output, bool skip_expert_tensors, bool expert_metadata_only) {
+    TargetLoadPlan plan;
+    plan.load_output = load_output;
+    plan.skip_expert_tensors = skip_expert_tensors;
+    plan.expert_metadata_only = expert_metadata_only;
+    return should_upload_ds4_tensor("luce.lutvq.q256_signs", plan);
 }
 
 // Exported with C linkage purely so the unit test can reach the dmix entry rules: they live
@@ -2395,15 +3274,23 @@ bool load_deepseek4_gguf_partial(const std::string & path,
         }
         if (upload_to_backend) {
             if (a.dense_split) {
-                split_total_buf_size = align_up_size(
-                    split_total_buf_size, split_alignment);
-                a.buffer_offset = split_total_buf_size;
-                split_total_buf_size +=
-                    ggml_backend_buft_get_alloc_size(split_buft, t);
+                const size_t alloc_sz = ggml_backend_buft_get_alloc_size(split_buft, t);
+                size_t aligned_off = 0, next_total = 0;
+                if (!align_up_size_checked(split_total_buf_size, split_alignment, &aligned_off) ||
+                    ds4_size_add_overflow(aligned_off, alloc_sz, &next_total)) {
+                    return fail("dense TP split GPU buffer size overflow at " + std::string(tname));
+                }
+                a.buffer_offset = aligned_off;
+                split_total_buf_size = next_total;
             } else {
-                total_buf_size = align_up_size(total_buf_size, alignment);
-                a.buffer_offset = total_buf_size;
-                total_buf_size += ggml_backend_buft_get_alloc_size(buft, t);
+                const size_t alloc_sz = ggml_backend_buft_get_alloc_size(buft, t);
+                size_t aligned_off = 0, next_total = 0;
+                if (!align_up_size_checked(total_buf_size, alignment, &aligned_off) ||
+                    ds4_size_add_overflow(aligned_off, alloc_sz, &next_total)) {
+                    return fail("GPU buffer size overflow at " + std::string(tname));
+                }
+                a.buffer_offset = aligned_off;
+                total_buf_size = next_total;
             }
         }
         allocs.push_back(a);
@@ -2420,6 +3307,39 @@ bool load_deepseek4_gguf_partial(const std::string & path,
         return false;
     }
 
+    // ── Memory-map the file and validate all tensor bounds & LUT-VQ companions
+    //    BEFORE allocating any GPU buffers ──────────────────────────────────
+    DS4Mmap mmap;
+    std::string mmap_err;
+    if (!mmap.open_ro(path, mmap_err)) {
+        return fail("mmap: " + mmap_err);
+    }
+    for (auto & a : allocs) {
+        if (!gguf_tensor_in_file(data_offset, a.tensor_offset, a.file_size, mmap.len)) {
+            set_last_error(gguf_bounds_error("deepseek4 GGUF",
+                                             ggml_get_name(a.tensor),
+                                             ggml_type_name(a.tensor->type),
+                                             data_offset,
+                                             a.tensor_offset,
+                                             a.file_size,
+                                             mmap.len));
+            mmap.close_map();
+            gguf_free(gctx);
+            ggml_free(meta_ctx);
+            return false;
+        }
+        a.file_offset = data_offset + a.tensor_offset;
+    }
+    {
+        std::string lutvq_err;
+        if (!ds4_validate_lutvq_file_prealloc(
+                gctx, allocs, mmap, data_offset, n_layer, n_embd, n_ff_exp, n_expert,
+                lutvq_err)) {
+            mmap.close_map();
+            return fail(lutvq_err);
+        }
+    }
+
     // ── Allocate GPU buffer ─────────────────────────────────────────────
     ggml_backend_buffer_t buf = nullptr;
     ggml_backend_buffer_t split_buf = nullptr;
@@ -2427,6 +3347,7 @@ bool load_deepseek4_gguf_partial(const std::string & path,
         buf = ggml_backend_alloc_buffer(backend, total_buf_size);
         if (!buf) {
             set_last_error("failed to allocate GPU buffer (" + std::to_string(total_buf_size) + " bytes)");
+            mmap.close_map();
             gguf_free(gctx);
             if (meta_ctx) ggml_free(meta_ctx);
             return false;
@@ -2439,6 +3360,7 @@ bool load_deepseek4_gguf_partial(const std::string & path,
         if (!split_buf) {
             set_last_error("failed to allocate dense TP split buffer (" +
                            std::to_string(split_total_buf_size) + " bytes)");
+            mmap.close_map();
             if (buf) ggml_backend_buffer_free(buf);
             gguf_free(gctx);
             if (meta_ctx) ggml_free(meta_ctx);
@@ -2462,34 +3384,6 @@ bool load_deepseek4_gguf_partial(const std::string & path,
                                       tensor_base + a.buffer_offset) !=
                 GGML_STATUS_SUCCESS) {
             set_last_error("ggml_backend_tensor_alloc failed");
-            if (split_buf) ggml_backend_buffer_free(split_buf);
-            if (buf) ggml_backend_buffer_free(buf);
-            gguf_free(gctx);
-            ggml_free(meta_ctx);
-            return false;
-        }
-    }
-
-    // ── Memory-map the file and copy tensor data ────────────────────────
-    DS4Mmap mmap;
-    std::string mmap_err;
-    if (!mmap.open_ro(path, mmap_err)) {
-        set_last_error("mmap: " + mmap_err);
-        if (split_buf) ggml_backend_buffer_free(split_buf);
-        if (buf) ggml_backend_buffer_free(buf);
-        gguf_free(gctx);
-        ggml_free(meta_ctx);
-        return false;
-    }
-    for (auto & a : allocs) {
-        if (!gguf_tensor_in_file(data_offset, a.tensor_offset, a.file_size, mmap.len)) {
-            set_last_error(gguf_bounds_error("deepseek4 GGUF",
-                                             ggml_get_name(a.tensor),
-                                             ggml_type_name(a.tensor->type),
-                                             data_offset,
-                                             a.tensor_offset,
-                                             a.file_size,
-                                             mmap.len));
             mmap.close_map();
             if (split_buf) ggml_backend_buffer_free(split_buf);
             if (buf) ggml_backend_buffer_free(buf);
@@ -2497,7 +3391,6 @@ bool load_deepseek4_gguf_partial(const std::string & path,
             ggml_free(meta_ctx);
             return false;
         }
-        a.file_offset = data_offset + a.tensor_offset;
     }
 
     // Tensors in one plain buffer are read from the file on several threads
@@ -2659,6 +3552,7 @@ bool load_deepseek4_gguf_partial(const std::string & path,
         if (std::strcmp(name, "output_hc_base.weight") == 0) { out.output_hc_base = a.tensor; continue; }
         if (std::strcmp(name, "output_hc_fn.weight") == 0) { out.output_hc_fn = a.tensor; continue; }
         if (std::strcmp(name, "output_hc_scale.weight") == 0) { out.output_hc_scale = a.tensor; continue; }
+        if (std::strcmp(name, "luce.lutvq.q256_signs") == 0)  { out.lutvq_q256_signs = a.tensor; continue; }
 
         // Per-layer tensors
         int il = -1;
@@ -2717,9 +3611,32 @@ bool load_deepseek4_gguf_partial(const std::string & path,
         if (suffix == "ffn_gate_inp.weight")       { L.ffn_gate_inp = a.tensor; continue; }
         if (suffix == "exp_probs_b.bias")          { L.ffn_exp_probs_b = a.tensor; continue; }
         if (suffix == "ffn_gate_tid2eid.weight")   { L.ffn_gate_tid2eid = a.tensor; continue; }
-        if (suffix == "ffn_gate_exps.weight")      { L.ffn_gate_exps = a.tensor; continue; }
-        if (suffix == "ffn_up_exps.weight")        { L.ffn_up_exps = a.tensor; continue; }
-        if (suffix == "ffn_down_exps.weight")      { L.ffn_down_exps = a.tensor; continue; }
+        {
+            uint32_t exp_li = 0;
+            int exp_part = -1;
+            if (ds4_parse_canonical_lutvq_weight_name(name, n_layer, &exp_li, &exp_part) &&
+                exp_li == (uint32_t) il) {
+                if (exp_part == 0) { L.ffn_gate_exps = a.tensor; continue; }
+                if (exp_part == 1) { L.ffn_up_exps   = a.tensor; continue; }
+                if (exp_part == 2) { L.ffn_down_exps = a.tensor; continue; }
+            }
+        }
+        {
+            uint32_t comp_li = 0;
+            int lutvq_part = -1, lutvq_role = -1;
+            if (ds4_parse_canonical_lutvq_companion_name(
+                    name, n_layer, &comp_li, &lutvq_part, &lutvq_role) &&
+                comp_li == (uint32_t) il) {
+                switch (lutvq_role) {
+                    case 0: L.lutvq[lutvq_part].codes  = a.tensor; continue;
+                    case 1: L.lutvq[lutvq_part].index  = a.tensor; continue;
+                    case 2: L.lutvq[lutvq_part].lut_d8 = a.tensor; continue;
+                    case 3: L.lutvq[lutvq_part].lut_d4 = a.tensor; continue;
+                    case 4: L.lutvq[lutvq_part].lut_d2 = a.tensor; continue;
+                    default: break;
+                }
+            }
+        }
         if (suffix == "ffn_gate_shexp.weight")     { L.ffn_gate_shexp = a.tensor; continue; }
         if (suffix == "ffn_up_shexp.weight")       { L.ffn_up_shexp = a.tensor; continue; }
         if (suffix == "ffn_down_shexp.weight")     { L.ffn_down_shexp = a.tensor; continue; }
@@ -2735,6 +3652,15 @@ bool load_deepseek4_gguf_partial(const std::string & path,
     out.dense_split_buf = split_buf;
     gguf_free(gctx);
     // Note: meta_ctx is now owned by out.ctx — do NOT free it here.
+
+    // Populate exact per-expert LUT-VQ byte sizes and replicated LUT/sign overhead
+    // from `lutvq_index` before hybrid placement or image admission runs.
+    if (!ds4_populate_lutvq_memory_metadata(path, out)) {
+        std::fprintf(stderr, "[deepseek4] qtype-108 (Lucechip LUT-VQ) metadata validation failed for %s\n",
+                     path.c_str());
+        free_deepseek4_weights(out);
+        return false;
+    }
 
     // Register mixed-expert decode tables after tensor data pointers are final.
     // A missing or invalid table makes the corresponding qtype undecodable, so
@@ -2765,6 +3691,13 @@ bool load_deepseek4_gguf_partial(const std::string & path,
         // context + GPU buffer allocated above. free_deepseek4_weights is safe to
         // call here (it null-checks and its qtype-105 unregister loop is a no-op
         // for the entries the sidecar path already unwound).
+        free_deepseek4_weights(out);
+        return false;
+    }
+
+    if (!ds4_register_lutvq_tensors(path, plan, out)) {
+        std::fprintf(stderr, "[deepseek4] qtype-108 (Lucechip LUT-VQ) registration failed for %s\n",
+                     path.c_str());
         free_deepseek4_weights(out);
         return false;
     }
@@ -3033,6 +3966,8 @@ void free_deepseek4_weights(DeepSeek4Weights & w) {
                 ggml_cuda_rocmfp3_mix_unregister(t->data);
             } else if (t->type == GGML_TYPE_Q2_1_ROCMFP2_MIX) {
                 ggml_cuda_rocmfp2_mix_unregister(t->data);
+            } else if (t->type == GGML_TYPE_LUCE_LUTVQ) {
+                ggml_cuda_lutvq_unregister(t->data);
             }
         }
     }
@@ -3054,6 +3989,8 @@ void free_deepseek4_weights(DeepSeek4Weights & w) {
                 ggml_cuda_rocmfp3_mix_unregister(t->data);
             } else if (t->type == GGML_TYPE_Q2_1_ROCMFP2_MIX) {
                 ggml_cuda_rocmfp2_mix_unregister(t->data);
+            } else if (t->type == GGML_TYPE_LUCE_LUTVQ) {
+                ggml_cuda_lutvq_unregister(t->data);
             }
         }
     }

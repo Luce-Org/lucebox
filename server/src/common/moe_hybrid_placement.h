@@ -148,10 +148,18 @@ struct MoeExpertOwnership {
                      const MoeHybridRoutingStats * usage,
                      std::string * err = nullptr);
 
+    // Exact per-expert variant for variable-size formats (e.g. mixed-mode LUT-VQ).
+    // `per_expert_bytes` has length `n_layer * n_expert` indexed by `il * n_expert + e`.
+    bool fit_budgets_exact(const std::vector<uint64_t> & per_expert_bytes,
+                           uint64_t primary_budget, uint64_t secondary_budget,
+                           const MoeHybridRoutingStats * usage,
+                           std::string * err = nullptr);
+
     // Expert ids of one tier, per layer, in ascending order.
     std::vector<std::vector<int32_t>> expert_ids(Owner o) const;
     int count(Owner o) const;
     uint64_t bytes(Owner o, const std::vector<uint64_t> & layer_expert_bytes) const;
+    uint64_t bytes_exact(Owner o, const std::vector<uint64_t> & per_expert_bytes) const;
 };
 
 }  // namespace luce::common

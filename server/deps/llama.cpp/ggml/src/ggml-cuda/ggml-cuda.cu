@@ -53,6 +53,7 @@
 #include "ggml-cuda/rocmfp3_mix.cuh"
 #include "ggml-cuda/mxfp8.cuh"
 #include "ggml-cuda/rocmfp2_mix.cuh"
+#include "ggml-cuda/lutvq.cuh"
 #include "ggml-cuda/norm.cuh"
 #include "ggml-cuda/opt-step-adamw.cuh"
 #include "ggml-cuda/opt-step-sgd.cuh"
@@ -1523,6 +1524,95 @@ static void ggml_backend_cuda_buffer_set_tensor(ggml_backend_buffer_t buffer, gg
     }
     CUDA_CHECK(cudaMemcpyAsync((char *) tensor->data + offset, data, size, cudaMemcpyHostToDevice, cudaStreamPerThread));
     CUDA_CHECK(cudaStreamSynchronize(cudaStreamPerThread));
+}
+
+cudaError_t ggml_cuda_alloc_and_copy_weight(void ** ptr, const void * src, size_t size, int device) {
+    if (!ptr) return cudaErrorMemoryAllocation;
+    *ptr = nullptr;
+    if (!src || size == 0) return cudaSuccess;
+
+    bool is_managed = false;
+    cudaError_t err = ggml_cuda_device_malloc(ptr, size, device, &is_managed);
+    if (err != cudaSuccess) {
+        *ptr = nullptr;
+        return err;
+    }
+    if (is_managed) {
+        char * dst = static_cast<char *>(*ptr);
+        const char * s = static_cast<const char *>(src);
+        constexpr size_t par_threshold = (size_t) 16 * 1024 * 1024;
+        unsigned nth = std::thread::hardware_concurrency();
+        if (nth == 0) nth = 4;
+        if (nth > 16) nth = 16;
+        if (size >= par_threshold && nth > 1) {
+            std::vector<std::thread> workers;
+            workers.reserve(nth);
+            const size_t chunk = (size + nth - 1) / nth;
+            for (unsigned t = 0; t < nth; ++t) {
+                const size_t s0 = (size_t) t * chunk;
+                if (s0 >= size) break;
+                const size_t n = (chunk < size - s0) ? chunk : (size - s0);
+                workers.emplace_back([dst, s, s0, n]() {
+                    memcpy(dst + s0, s + s0, n);
+                });
+            }
+            for (auto & w : workers) w.join();
+        } else {
+            memcpy(dst, s, size);
+        }
+        return cudaSuccess;
+    }
+
+    ggml_cuda_set_device(device);
+    if (size >= GGML_CUDA_STAGED_COPY_MIN && ggml_cuda_copy_staging(0) && ggml_cuda_copy_staging(1)) {
+        char * dst = static_cast<char *>(*ptr);
+        const char * s = static_cast<const char *>(src);
+        cudaEvent_t done[2] = {nullptr, nullptr};
+        for (int i = 0; i < 2; ++i) {
+            err = cudaEventCreateWithFlags(&done[i], cudaEventDisableTiming);
+            if (err != cudaSuccess) break;
+        }
+        if (err == cudaSuccess) {
+            for (size_t at = 0, k = 0; at < size; at += GGML_CUDA_STAGED_COPY_CHUNK, ++k) {
+                const int slot = (int) (k & 1);
+                const size_t n = std::min(GGML_CUDA_STAGED_COPY_CHUNK, size - at);
+                char * staging = ggml_cuda_copy_staging(slot);
+                if (k >= 2) {
+                    err = cudaEventSynchronize(done[slot]);
+                    if (err != cudaSuccess) break;
+                }
+                memcpy(staging, s + at, n);
+                err = cudaMemcpyAsync(dst + at, staging, n, cudaMemcpyHostToDevice, cudaStreamPerThread);
+                if (err != cudaSuccess) break;
+                err = cudaEventRecord(done[slot], cudaStreamPerThread);
+                if (err != cudaSuccess) break;
+            }
+            if (err == cudaSuccess) {
+                err = cudaStreamSynchronize(cudaStreamPerThread);
+            } else {
+                (void) cudaStreamSynchronize(cudaStreamPerThread);
+            }
+        }
+        for (int i = 0; i < 2; ++i) {
+            if (done[i]) (void) cudaEventDestroy(done[i]);
+        }
+    } else {
+        err = cudaMemcpy(*ptr, src, size, cudaMemcpyHostToDevice);
+    }
+    if (err != cudaSuccess) {
+        (void) ggml_cuda_free_weight(*ptr, device);
+        *ptr = nullptr;
+    }
+    return err;
+}
+
+cudaError_t ggml_cuda_free_weight(void * ptr, int device) {
+    if (!ptr) return cudaSuccess;
+    ggml_cuda_set_device(device);
+    if (ggml_cuda_host_spill_take(ptr)) {
+        return cudaFreeHost(ptr);
+    }
+    return cudaFree(ptr);
 }
 
 static std::mutex ggml_cuda_live_ctxs_mutex;
@@ -3351,8 +3441,12 @@ static bool ggml_cuda_should_fuse_mul_mat_vec_q(const ggml_tensor * tensor) {
                                    src0->view_src;
 
     const int64_t ncols_dst = is_mul_mat_id ? dst->ne[2] : src1->ne[1];
-    // MXFP8 has its own matvec (ggml_cuda_mxfp8_mul_mat_vec); MMVQ has no kernel for it.
-    bool use_mul_mat_vec_q = ggml_is_quantized(src0->type) && src0->type != GGML_TYPE_MXFP8 && !bad_padding_clear &&
+    // MXFP8 and registry-backed mix/LUT-VQ formats have no generic MMVQ kernel.
+    bool use_mul_mat_vec_q = ggml_is_quantized(src0->type) && src0->type != GGML_TYPE_MXFP8 &&
+                             src0->type != GGML_TYPE_LUCE_LUTVQ &&
+                             src0->type != GGML_TYPE_Q2_1_ROCMFP2_MIX &&
+                             src0->type != GGML_TYPE_Q3_1_ROCMFP3_MIX &&
+                             !bad_padding_clear &&
                              src1->type == GGML_TYPE_F32 &&
                              dst->type == GGML_TYPE_F32 &&
                              ncols_dst <= (is_mul_mat_id ? MMVQ_MAX_MOE_BATCH_SIZE : MMVQ_MAX_BATCH_SIZE);
@@ -3439,7 +3533,8 @@ bool ggml_cuda_ds4_mix_glu_fusable(
         return false;
     }
     return src0->type == GGML_TYPE_Q2_1_ROCMFP2_MIX ||
-           src0->type == GGML_TYPE_Q3_1_ROCMFP3_MIX;
+           src0->type == GGML_TYPE_Q3_1_ROCMFP3_MIX ||
+           src0->type == GGML_TYPE_LUCE_LUTVQ;
 }
 
 #if defined(GGML_USE_HIP)
@@ -3539,6 +3634,17 @@ static bool ggml_cuda_try_fuse_mul_mat_glu(
     // fusing across two different mul_mat_ids would read one expert's rows with the other's
     // routing. Each launcher additionally returns false unless BOTH halves are registered,
     // so a partial registration keeps the correct unfused path.
+    // Lucechip LUT-VQ (qtype 108): sync-free fused Gate+Up+SwiGLU_DS4 across all batch widths.
+    // Never fall through to generic MMVQ/MMQ fusion if either operand is LUT-VQ.
+    if (src0->type == GGML_TYPE_LUCE_LUTVQ || gate->src[0]->type == GGML_TYPE_LUCE_LUTVQ) {
+        if (src0->type == GGML_TYPE_LUCE_LUTVQ &&
+                ggml_cuda_ds4_mix_glu_fusable(gate, up, glu, direct_vector_layout) &&
+                ggml_cuda_lutvq_mul_mat_id_glu(ctx, gate, up, glu)) {
+            return true;
+        }
+        return false;
+    }
+
     if (src1->ne[2] <= ggml_cuda_ds4_mix_mmv_max_tokens &&
             ggml_cuda_ds4_mix_glu_fusable(gate, up, glu, direct_vector_layout)) {
         const float limit = ggml_get_op_params_f32(glu, 2);
@@ -3779,6 +3885,7 @@ static bool ggml_cuda_mul_mat_vec_q_eligible(const ggml_tensor * src0, const ggm
     const int max_ncols = src1_q8_1 ? MMVQ_MAX_BATCH_SIZE : ggml_cuda_mmvq_max_ncols();
     if (!ggml_is_quantized(src0->type) || src0->type == GGML_TYPE_MXFP8 ||
         src0->type == GGML_TYPE_Q3_1_ROCMFP3_MIX || src0->type == GGML_TYPE_Q2_1_ROCMFP2_MIX ||
+        src0->type == GGML_TYPE_LUCE_LUTVQ ||
         ggml_cuda_src0_bad_padding_clear(src0) || (src1->type != GGML_TYPE_F32 && !src1_q8_1) ||
         dst->type != GGML_TYPE_F32 || src1->ne[1] > max_ncols) {
         return false;
@@ -3830,7 +3937,7 @@ extern "C" const char * ggml_backend_cuda_row_stack_inexact(
     const ggml_type type = weight->type;
     if (!ggml_is_quantized(type) || type == GGML_TYPE_MXFP8 || type == GGML_TYPE_MXFP4 ||
         type == GGML_TYPE_Q2_1_ROCMFP2_MIX || type == GGML_TYPE_Q3_1_ROCMFP3_MIX ||
-        type == GGML_TYPE_Q2_0_ROCMFP2) {
+        type == GGML_TYPE_Q2_0_ROCMFP2 || type == GGML_TYPE_LUCE_LUTVQ) {
         return "weight type outside the plain MMQ path";
     }
     if (ncols <= MMVQ_MAX_BATCH_SIZE || ncols <= ggml_cuda_mmvq_max_ncols()) {
@@ -4133,6 +4240,15 @@ static void ggml_cuda_mul_mat_id(ggml_backend_cuda_context & ctx, ggml_tensor * 
         }
     };
 
+    if (src0->type == GGML_TYPE_LUCE_LUTVQ) {
+        if (!ggml_cuda_lutvq_mul_mat_id(ctx, src0, src1, ids, dst)) {
+            GGML_ABORT("lutvq: unsupported or unregistered GGML_TYPE_LUCE_LUTVQ MUL_MAT_ID "
+                       "(src0=%p src1_type=%d dst_type=%d ids_type=%d)",
+                       src0->data, (int) src1->type, (int) dst->type, (int) ids->type);
+        }
+        return;
+    }
+
     if (src1->type == GGML_TYPE_Q8_1) {
         // Activations already quantized into MMVQ's rows (by the main owner).
         GGML_ASSERT(ggml_is_quantized(src0->type) && ne2 <= mmvq_mmid_max);
@@ -4149,6 +4265,7 @@ static void ggml_cuda_mul_mat_id(ggml_backend_cuda_context & ctx, ggml_tensor * 
     // both ordinary decode and the small speculative verification batch without
     // sorting or expanding the weights. Larger batches remain on the prefill path.
     // Kept in sync with the [TAG_MUL_MAT_ID_CUDA_GRAPHS] usability check below.
+
     if (src0->type == GGML_TYPE_Q3_1_ROCMFP3_MIX
             && src1->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32
             && ne12 <= ggml_cuda_ds4_mix_mmv_max_tokens
@@ -6240,6 +6357,14 @@ static bool ggml_cuda_graph_check_compability(ggml_cgraph * cgraph) {
             use_cuda_graph = false;
         }
 
+        // LUT-VQ (qtype 108) reads companion slabs from a mutable side registry.
+        // Keep graphs touching LUT-VQ weights eager until registry generations
+        // are tracked in the graph cache so re-registration/teardown cannot
+        // leave stale companion addresses in a cached graph.
+        if (node->src[0] && node->src[0]->type == GGML_TYPE_LUCE_LUTVQ) {
+            use_cuda_graph = false;
+        }
+
         // [TAG_MUL_MAT_ID_CUDA_GRAPHS]
         if (node->op == GGML_OP_MUL_MAT_ID) {
             const int cc = ggml_cuda_info().devices[ggml_cuda_get_device()].cc;
@@ -6265,8 +6390,8 @@ static bool ggml_cuda_graph_check_compability(ggml_cgraph * cgraph) {
             // graph-ineligible and silently disable capture for the whole FFN
             // subgraph -- forfeiting the win b21583c bought. Dispatch on the type,
             // matching the runtime gate exactly, as the comment above requires.
-            const bool is_mmid_105 = node->src[0]->type == GGML_TYPE_Q3_1_ROCMFP3_MIX;
-            const bool is_mmid_106 = node->src[0]->type == GGML_TYPE_Q2_1_ROCMFP2_MIX;
+            const bool is_mmid_105   = node->src[0]->type == GGML_TYPE_Q3_1_ROCMFP3_MIX;
+            const bool is_mmid_106   = node->src[0]->type == GGML_TYPE_Q2_1_ROCMFP2_MIX;
             const bool mmid_rocmfp3_ok =
                 (is_mmid_105 || is_mmid_106) &&
                 node->src[1]->type == GGML_TYPE_F32 && node->type == GGML_TYPE_F32 &&
@@ -10908,8 +11033,12 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
                 }
                 if (b->type == GGML_TYPE_Q8_1) {
                     // Pre-quantized activation rows: MMVQ only (MUL_MAT_ID cross-device or MUL_MAT from GGML_OP_HC_BOUNDARY).
-                    // Row-split weights dispatch through the F32 quantizer path and cannot consume packed Q8_1 activations.
-                    if (is_cuda_split) {
+                    // Row-split weights and formats without generic MMVQ kernels cannot consume packed Q8_1 activations.
+                    if (is_cuda_split ||
+                        a->type == GGML_TYPE_LUCE_LUTVQ ||
+                        a->type == GGML_TYPE_Q2_1_ROCMFP2_MIX ||
+                        a->type == GGML_TYPE_Q3_1_ROCMFP3_MIX ||
+                        a->type == GGML_TYPE_MXFP8) {
                         return false;
                     }
                     if (op->op == GGML_OP_MUL_MAT_ID) {
@@ -10969,6 +11098,9 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
                     case GGML_TYPE_IQ4_XS:
                     case GGML_TYPE_BF16:
                         return true;
+                    case GGML_TYPE_LUCE_LUTVQ:
+                        return !is_cuda_split &&
+                               ggml_cuda_lutvq_supports_op(dev_ctx->device, op);
                     default:
                         return false;
                 }
