@@ -1,17 +1,29 @@
 // Host-side C++17 unit test for GGML_TYPE_LUCE_LUTVQ (108) binary contract,
-// bit-packing, parallel group-boundary state formula, FWHT256 orthogonality,
-// and bit-exact ROT Q8 + TW=8 reference math across all 9 modes (lvq_10..lvq_40).
+// IEEE-754 FP16 boundary/UBSan safety, bit-packing, parallel group-boundary
+// state formula, FWHT256 orthogonality, and bit-exact ROT Q8 + TW=8 reference
+// math across all 9 modes (lvq_10..lvq_40).
 
+#include "CppUnitTestFramework.hpp"
 #include "ggml.h"
 #include "ggml-luce-lutvq.h"
 
+#include <algorithm>
+#include <cfloat>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
-#include <cstdlib>
 #include <cstring>
+#include <limits>
 #include <random>
 #include <vector>
+
+using namespace CppUnitTestFramework;
+
+namespace {
+
+struct LuceLutVqHostFixture : CommonFixture {
+    using CommonFixture::CommonFixture;
+};
 
 static void pack_symbols_host(
         const std::vector<uint8_t> & u,
@@ -36,25 +48,65 @@ static void pack_symbols_host(
     }
 }
 
-int main() {
+}  // namespace
+
+TEST_CASE(LuceLutVqHostFixture, ggml_traits_and_fp16_exhaustive_boundaries) {
     // 1. Verify GGML type traits for GGML_TYPE_LUCE_LUTVQ (108)
-    if (std::strcmp(ggml_type_name(GGML_TYPE_LUCE_LUTVQ), "luce_lutvq") != 0) {
-        std::fprintf(stderr, "FAIL: unexpected type name %s\n", ggml_type_name(GGML_TYPE_LUCE_LUTVQ));
-        return 1;
-    }
-    if (ggml_blck_size(GGML_TYPE_LUCE_LUTVQ) != 256 ||
-        ggml_type_size(GGML_TYPE_LUCE_LUTVQ) != 2 ||
-        !ggml_is_quantized(GGML_TYPE_LUCE_LUTVQ)) {
-        std::fprintf(stderr, "FAIL: bad ggml traits for GGML_TYPE_LUCE_LUTVQ\n");
-        return 1;
-    }
-    if (ggml_row_size(GGML_TYPE_LUCE_LUTVQ, 5120) != 40 ||
-        ggml_row_size(GGML_TYPE_LUCE_LUTVQ, 2304) != 18) {
-        std::fprintf(stderr, "FAIL: bad ggml_row_size\n");
-        return 1;
+    REQUIRE(std::strcmp(ggml_type_name(GGML_TYPE_LUCE_LUTVQ), "luce_lutvq") == 0);
+    REQUIRE(ggml_blck_size(GGML_TYPE_LUCE_LUTVQ) == 256);
+    REQUIRE(ggml_type_size(GGML_TYPE_LUCE_LUTVQ) == 2);
+    REQUIRE(ggml_is_quantized(GGML_TYPE_LUCE_LUTVQ));
+    REQUIRE(ggml_row_size(GGML_TYPE_LUCE_LUTVQ, 5120) == 40);
+    REQUIRE(ggml_row_size(GGML_TYPE_LUCE_LUTVQ, 2304) == 18);
+
+    // 2. Exhaustive IEEE-754 binary16 round-trip across all 65,536 bit patterns
+    for (uint32_t h = 0; h < 65536u; ++h) {
+        const uint16_t bits = (uint16_t) h;
+        const float f = luce::lutvq::fp16_bits_to_f32(bits);
+        const float gf = ggml_fp16_to_fp32(bits);
+        if (std::isnan(gf)) {
+            REQUIRE(std::isnan(f));
+            const uint16_t back = luce::lutvq::f32_to_fp16_bits(f);
+            REQUIRE((back & 0x7C00u) == 0x7C00u);
+            REQUIRE((back & 0x03FFu) != 0);
+        } else {
+            uint32_t fb = 0, gfb = 0;
+            std::memcpy(&fb, &f, 4);
+            std::memcpy(&gfb, &gf, 4);
+            REQUIRE(fb == gfb);
+            const uint16_t back = luce::lutvq::f32_to_fp16_bits(f);
+            REQUIRE(back == bits);
+        }
     }
 
-    // 2. Verify Q256 FWHT orthogonality: (x @ Q256) @ Q256^T == x
+    // 3. Boundary & UBSan-sensitive inputs (overflow threshold, subnormals, extreme underflow)
+    REQUIRE(luce::lutvq::f32_to_fp16_bits(65504.0f) == 0x7BFFu);
+    REQUIRE(luce::lutvq::f32_to_fp16_bits(-65504.0f) == 0xFBFFu);
+    REQUIRE(luce::lutvq::f32_to_fp16_bits(std::nextafter(65520.0f, 0.0f)) == 0x7BFFu);
+    REQUIRE(luce::lutvq::f32_to_fp16_bits(65520.0f) == 0x7C00u);
+    REQUIRE(luce::lutvq::f32_to_fp16_bits(-65520.0f) == 0xFC00u);
+    REQUIRE(luce::lutvq::f32_to_fp16_bits(std::ldexp(1.0f, -14)) == 0x0400u);
+    REQUIRE(luce::lutvq::f32_to_fp16_bits(std::ldexp(1.0f, -24)) == 0x0001u);
+    REQUIRE(luce::lutvq::f32_to_fp16_bits(std::ldexp(1.0f, -25)) == 0x0000u);  // tie to even (0)
+    REQUIRE(luce::lutvq::f32_to_fp16_bits(std::nextafter(std::ldexp(1.0f, -25), 1.0f)) == 0x0001u);
+    REQUIRE(luce::lutvq::f32_to_fp16_bits(std::ldexp(1.0f, -26)) == 0x0000u);
+    REQUIRE(luce::lutvq::f32_to_fp16_bits(-std::ldexp(1.0f, -26)) == 0x8000u);
+    REQUIRE(luce::lutvq::f32_to_fp16_bits(1e-38f) == 0x0000u);
+    REQUIRE(luce::lutvq::f32_to_fp16_bits(-1e-38f) == 0x8000u);
+    REQUIRE(luce::lutvq::f32_to_fp16_bits(FLT_MIN) == 0x0000u);
+    REQUIRE(luce::lutvq::f32_to_fp16_bits(std::numeric_limits<float>::denorm_min()) == 0x0000u);
+    REQUIRE(luce::lutvq::f32_to_fp16_bits(-0.0f) == 0x8000u);
+    REQUIRE(luce::lutvq::f32_to_fp16_bits(0.0f) == 0x0000u);
+    REQUIRE(luce::lutvq::f32_to_fp16_bits(std::numeric_limits<float>::infinity()) == 0x7C00u);
+    REQUIRE(luce::lutvq::f32_to_fp16_bits(-std::numeric_limits<float>::infinity()) == 0xFC00u);
+
+    // 4. Verify exact halfway ties match IEEE-754 RNE (e.g. -0.547119140625 -> -0.546875)
+    REQUIRE(luce::lutvq::f32_to_fp16_bits(-0.547119140625f) == 0xB860u);
+    REQUIRE(luce::lutvq::fp16_round_f32(-0.547119140625f) == -0.546875f);
+}
+
+TEST_CASE(LuceLutVqHostFixture, fwht256_all_9_modes_and_tw8_parity) {
+    // 1. Verify Q256 FWHT orthogonality: (x @ Q256) @ Q256^T == x
     std::mt19937 rng(2026);
     int8_t signs[256];
     for (int i = 0; i < 256; ++i) {
@@ -74,12 +126,9 @@ int main() {
         const float rec = buf[i] * 0.0625f * (float) signs[i];
         max_ortho_err = std::max(max_ortho_err, std::fabs(rec - x0[i]));
     }
-    if (max_ortho_err > 1e-5f) {
-        std::fprintf(stderr, "FAIL: FWHT256 orthogonality error %g\n", max_ortho_err);
-        return 1;
-    }
+    REQUIRE(max_ortho_err <= 1e-5f);
 
-    // 3. Verify all 9 modes: pack/unpack, GPU parallel group-boundary state, and unrotated dot parity
+    // 2. Verify all 9 modes: pack/unpack, GPU parallel group-boundary state, and unrotated dot parity
     const int in_f = 512;  // 2 supergroups = 4 chunks
     const int n_sg = in_f / 256;
     std::vector<float> x_vec((size_t) in_f);
@@ -106,38 +155,26 @@ int main() {
             for (int t = 0; t < sl; ++t) u[(size_t) t] = (uint8_t) (rng() & u_mask);
             std::vector<uint8_t> packed;
             pack_symbols_host(u, b, packed);
-            if ((int) packed.size() != (int) sp.code_bytes_per_chunk) {
-                std::fprintf(stderr, "FAIL: mode %u chunk size mismatch\n", mode);
-                return 1;
-            }
+            REQUIRE((int) packed.size() == (int) sp.code_bytes_per_chunk);
             luce::lutvq::unpack_chunk_edges_host(packed.data(), mode, edges_ref.data());
 
             // Verify sequential edge formula AND GPU parallel group-boundary formula:
-            // prev_for_grp(g) = (packed[(g-1)*b + (b-1)] >> (8 - b)) & s_mask
             for (int g = 0; g < sl / 8; ++g) {
                 const uint32_t gpu_prev = (g == 0)
                     ? 0u
                     : ((uint32_t) (packed[(size_t) (g - 1) * (size_t) b + (size_t) (b - 1)] >> (8 - b)) & sp.s_mask);
                 const uint32_t seq_prev = (g == 0) ? 0u : ((uint32_t) u[(size_t) (g * 8 - 1)] & sp.s_mask);
-                if (gpu_prev != seq_prev) {
-                    std::fprintf(stderr, "FAIL: mode %u grp %d gpu_prev=%u != seq_prev=%u\n",
-                                 mode, g, gpu_prev, seq_prev);
-                    return 1;
-                }
+                REQUIRE(gpu_prev == seq_prev);
             }
             for (int t = 0; t < sl; ++t) {
                 const uint32_t prev = (t == 0) ? 0u : ((uint32_t) u[(size_t) (t - 1)] & sp.s_mask);
                 const uint16_t want = (uint16_t) ((prev << b) | u[(size_t) t]);
-                if (edges_ref[(size_t) t] != want) {
-                    std::fprintf(stderr, "FAIL: mode %u t=%d edge %u != %u\n",
-                                 mode, t, edges_ref[(size_t) t], want);
-                    return 1;
-                }
+                REQUIRE(edges_ref[(size_t) t] == want);
             }
             row_codes.insert(row_codes.end(), packed.begin(), packed.end());
         }
 
-        // 3a. Verify exact algebraic identity: dot(x, W_unrot) == dot(x_rot, W_rot) to float32 eps!
+        // 2a. Verify exact algebraic identity: dot(x, W_unrot) == dot(x_rot, W_rot)
         std::vector<uint16_t> scales_f16((size_t) n_sg);
         for (int sg = 0; sg < n_sg; ++sg) {
             scales_f16[(size_t) sg] = luce::lutvq::f32_to_fp16_bits(0.005f * 256.0f);
@@ -146,8 +183,7 @@ int main() {
         luce::lutvq::dequant_row_unrot_host(
                 row_codes.data(), scales_f16.data(), lut.data(), signs,
                 mode, in_f, w_unrot.data());
-        double y_unrot = 0.0;
-        double norm_x2 = 0.0, norm_w2 = 0.0;
+        double y_unrot = 0.0, norm_x2 = 0.0, norm_w2 = 0.0;
         for (int i = 0; i < in_f; ++i) {
             y_unrot += (double) w_unrot[(size_t) i] * (double) x_vec[(size_t) i];
             norm_x2 += (double) x_vec[(size_t) i] * (double) x_vec[(size_t) i];
@@ -174,25 +210,14 @@ int main() {
                 }
             }
         }
-        if (std::fabs(y_rot_exact - y_unrot) > 1e-4) {
-            std::fprintf(stderr, "FAIL: mode %u rot/unrot identity mismatch: %g vs %g\n",
-                         mode, y_rot_exact, y_unrot);
-            return 1;
-        }
+        REQUIRE(std::fabs(y_rot_exact - y_unrot) <= 1e-4);
 
-        // 3b. Verify ROT Q8 + TW=8 matvec matches exact dot within Q8 quantization bound (~1/127)
+        // 2b. Verify ROT Q8 + TW=8 matvec matches exact dot within Q8 quantization bound
         const float y_tw8 = luce::lutvq::matvec_row_tw8_host(
                 row_codes.data(), scales_f16.data(), lut.data(),
                 mode, in_f, x_q8.data(), ax_s.data());
         const double denom = std::sqrt(norm_x2 * norm_w2) + 1e-9;
         const double rel_q8 = std::fabs((double) y_tw8 - y_unrot) / denom;
-        if (rel_q8 > 0.015) {
-            std::fprintf(stderr, "FAIL: mode %u ROT-Q8+TW8 (%g) vs FP32 (%g), rel_norm=%g\n",
-                         mode, (double) y_tw8, y_unrot, rel_q8);
-            return 1;
-        }
+        REQUIRE(rel_q8 <= 0.015);
     }
-
-    std::printf("PASS: test_luce_lutvq_host (all 9 modes, FWHT256, GPU boundary state, TW=8 parity)\n");
-    return 0;
 }

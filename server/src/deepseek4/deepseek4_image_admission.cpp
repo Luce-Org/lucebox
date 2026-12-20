@@ -242,9 +242,69 @@ bool estimate_deepseek4_image_storage(
                 const size_t part_i = (tensor == layer.ffn_gate_exps) ? 0u
                                     : (tensor == layer.ffn_up_exps)   ? 1u
                                                                       : 2u;
-                const uint64_t codes_sz = layer.lutvq[part_i].codes ? ggml_nbytes(layer.lutvq[part_i].codes) : 0;
-                const uint64_t per_exp_codes = w.n_expert > 0 ? (codes_sz + (uint64_t) w.n_expert - 1) / (uint64_t) w.n_expert : 0;
-                per_expert_table = 32u + per_exp_codes;
+                const auto & lpart = layer.lutvq[part_i];
+                uint64_t hot_codes = 0, cold_codes = 0;
+                if (lpart.expert_codes_bytes.size() == size_t(w.n_expert)) {
+                    std::vector<uint8_t> is_hot(size_t(w.n_expert), 0);
+                    for (int32_t e : placement.hot_expert_ids[size_t(layer_index)]) {
+                        if (e >= 0 && e < w.n_expert) {
+                            is_hot[size_t(e)] = 1;
+                            if (!add(hot_codes, lpart.expert_codes_bytes[size_t(e)])) {
+                                return fail(error, "LUT-VQ hot codes accounting overflow");
+                            }
+                        }
+                    }
+                    if (explicit_cold) {
+                        for (int32_t e : config.cold_expert_ids[size_t(layer_index)]) {
+                            if (e >= 0 && e < w.n_expert) {
+                                if (!add(cold_codes, lpart.expert_codes_bytes[size_t(e)])) {
+                                    return fail(error, "LUT-VQ cold codes accounting overflow");
+                                }
+                            }
+                        }
+                    } else {
+                        for (int e = 0; e < w.n_expert; ++e) {
+                            if (duplicate || !is_hot[size_t(e)]) {
+                                if (!add(cold_codes, lpart.expert_codes_bytes[size_t(e)])) {
+                                    return fail(error, "LUT-VQ cold codes accounting overflow");
+                                }
+                            }
+                        }
+                    }
+                } else {
+                    const uint64_t codes_sz = lpart.codes ? ggml_nbytes(lpart.codes) : 0;
+                    const uint64_t per_exp_codes = w.n_expert > 0
+                        ? ((codes_sz + uint64_t(w.n_expert) - 1) / uint64_t(w.n_expert) + 255u) & ~uint64_t(255u)
+                        : 0;
+                    if (!mul(per_exp_codes, hot_count, hot_codes) ||
+                        !mul(per_exp_codes, cold_count, cold_codes)) {
+                        return fail(error, "LUT-VQ codes accounting overflow");
+                    }
+                }
+                const uint64_t lut_bytes = lpart.fixed_lut_bytes > 0
+                    ? lpart.fixed_lut_bytes
+                    : ((lpart.lut_d8 ? ggml_nbytes(lpart.lut_d8) : 0) +
+                       (lpart.lut_d4 ? ggml_nbytes(lpart.lut_d4) : 0) +
+                       (lpart.lut_d2 ? ggml_nbytes(lpart.lut_d2) : 0) + 256u);
+                uint64_t hot_descs = 0, cold_descs = 0, hot_table = 0, cold_table = 0, host_table = 0;
+                if (!mul(32u, hot_count, hot_descs) || !mul(32u, cold_count, cold_descs) ||
+                    !add(hot_table, hot_codes) || !add(hot_table, hot_descs) ||
+                    (hot_count > 0 && !add(hot_table, lut_bytes)) ||
+                    !add(cold_table, cold_codes) || !add(cold_table, cold_descs) ||
+                    (cold_count > 0 && !add(cold_table, lut_bytes)) ||
+                    !add(out.hot_mix_table_bytes, hot_table) ||
+                    !add(out.cold_mix_table_bytes, cold_table) ||
+                    !add(host_table, std::max(hot_codes, cold_codes)) ||
+                    !add(host_table, std::max(hot_descs, cold_descs)) ||
+                    !add(host_table, uint64_t(w.n_expert))) {
+                    return fail(error, "LUT-VQ table accounting overflow");
+                }
+                out.host_mix_payload_peak_bytes = std::max(out.host_mix_payload_peak_bytes, host_table);
+                // codes + descs + up to 3 LUTs + signs = up to 6 device allocations per active owner.
+                if (!add(out.mix_device_allocation_count, 6 * uint64_t(hot_count > 0) +
+                                                          6 * uint64_t(cold_count > 0))) {
+                    return fail(error, "LUT-VQ allocation count overflow");
+                }
             }
             if (per_expert_table) {
                 uint64_t hot_table = 0, cold_table = 0, host_table = 0;

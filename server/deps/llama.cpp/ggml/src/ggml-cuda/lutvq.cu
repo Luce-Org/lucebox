@@ -1,7 +1,8 @@
 // Runtime decode & fused MoE matvec kernels for GGML_TYPE_LUCE_LUTVQ (108).
 //
-// Supports both NVIDIA CUDA (WARP_SIZE=32) and AMD ROCm/HIP (RDNA3 gfx1151,
-// RDNA4 gfx1201, CDNA WARP_SIZE=64) via ggml_cuda_dp4a and warp_reduce_sum.
+// Supports both NVIDIA CUDA and AMD ROCm/HIP (RDNA3 gfx1151, RDNA4 gfx1201,
+// CDNA) using ggml's logical WARP_SIZE=32 (4 supergroups per logical warp),
+// ggml_cuda_dp4a, and warp_reduce_sum.
 // Matches `STANDALONE_REF_DECODER_PY` and `ggml-luce-lutvq.h` bit-for-bit on
 // ROT Q8 + TW=8 silicon evaluation.
 
@@ -9,20 +10,12 @@
 #include "ggml-luce-lutvq.h"
 #include "unary.cuh"
 
+#include <algorithm>
 #include <cstdint>
 #include <cstring>
 #include <limits>
 #include <mutex>
 #include <vector>
-
-#if defined(GGML_USE_HIP)
-#ifndef cudaPointerAttributes
-#define cudaPointerAttributes    hipPointerAttribute_t
-#define cudaPointerGetAttributes hipPointerGetAttributes
-#define cudaMemoryTypeDevice     hipMemoryTypeDevice
-#define cudaMemoryTypeManaged    hipMemoryTypeManaged
-#endif
-#endif
 
 namespace {
 
@@ -40,26 +33,17 @@ struct LutVqEntry {
     const int8_t * lut_d4;                 // device [n_sg, 1024, 4] or nullptr if unused
     const int8_t * lut_d2;                 // device [n_sg, 1024, 2] or nullptr if unused
     const int8_t * q256_signs;             // device [256] Rademacher +/-1 signs
-    int device;                            // owning GPU device index
+    int device;                            // explicit owning GPU device index
     bool owns_device_buffers;              // true for register_host, false for register_device
+    std::vector<luce_lutvq_expert_desc> host_descs; // validated host copy (avoids D2H sync in dequant)
+    int8_t host_q256_signs[256];           // validated host copy (enforces matching signs in fused GLU)
 };
 
 std::recursive_mutex g_lutvq_mtx;
 std::vector<LutVqEntry> g_lutvq_registry;
 
-static int lutvq_device_of(const void * p) {
-    int dev = 0;
-    if (cudaGetDevice(&dev) != cudaSuccess) return 0;
-    cudaPointerAttributes attr{};
-    if (p && cudaPointerGetAttributes(&attr, p) == cudaSuccess) {
-        if ((attr.type == cudaMemoryTypeDevice || attr.type == cudaMemoryTypeManaged) &&
-            attr.device >= 0) {
-            return attr.device;
-        }
-    }
-    cudaGetLastError();
-    return dev;
-}
+thread_local size_t g_lutvq_mmid_launches = 0;
+thread_local size_t g_lutvq_glu_launches  = 0;
 
 struct LutVqDeviceGuard {
     int prev = -1;
@@ -77,9 +61,18 @@ struct LutVqDeviceGuard {
         }
     }
     ~LutVqDeviceGuard() {
-        if (active) cudaSetDevice(prev);
+        if (active) (void) cudaSetDevice(prev);
     }
 };
+
+static bool lutvq_device_valid(int device) {
+    int count = 0;
+    if (device < 0 || cudaGetDeviceCount(&count) != cudaSuccess || device >= count) {
+        (void) cudaGetLastError();
+        return false;
+    }
+    return true;
+}
 
 static void lutvq_free_entry_device(LutVqEntry & e) {
     if (!e.owns_device_buffers) {
@@ -96,9 +89,9 @@ static void lutvq_free_entry_device(LutVqEntry & e) {
         GGML_ABORT("lutvq: failed to select owning device during unregister");
     }
     CUDA_CHECK(cudaDeviceSynchronize());
-    auto free_ptr = [](const void *& p) {
+    auto free_ptr = [&](const void *& p) {
         if (p) {
-            const cudaError_t err = cudaFree(const_cast<void *>(p));
+            const cudaError_t err = ggml_cuda_free_weight(const_cast<void *>(p), e.device);
             p = nullptr;
             if (err != cudaSuccess) CUDA_CHECK(err);
         }
@@ -124,6 +117,7 @@ static void lutvq_free_entry_device(LutVqEntry & e) {
 }
 
 static bool lutvq_validate_registration(
+        int device,
         const void * base,
         size_t scales_expert_stride,
         int n_experts,
@@ -131,18 +125,81 @@ static bool lutvq_validate_registration(
         int in,
         const void * codes_ptr,
         size_t codes_bytes,
+        const void * descs_dev_or_null,
         const luce_lutvq_expert_desc * descs_host,
-        const int8_t * lut_d8,
-        const int8_t * lut_d4,
-        const int8_t * lut_d2,
-        const int8_t * q256_signs,
+        const int8_t * lut_d8, size_t lut_d8_bytes,
+        const int8_t * lut_d4, size_t lut_d4_bytes,
+        const int8_t * lut_d2, size_t lut_d2_bytes,
+        const int8_t * q256_signs_ptr,
+        const int8_t * q256_signs_host,
+        size_t q256_signs_bytes,
+        bool check_device_ptr_align,
         size_t * scales_expert_bytes_out) {
-    if (!base || !codes_ptr || !descs_host || !q256_signs ||
+    if (!lutvq_device_valid(device)) {
+        GGML_LOG_ERROR("lutvq: invalid owning device %d\n", device);
+        return false;
+    }
+    if (!base || !codes_ptr || !descs_host || !q256_signs_ptr || !q256_signs_host ||
         n_experts <= 0 || out <= 0 || in <= 0 || (in % QK_LUCE_LUTVQ) != 0) {
         GGML_LOG_ERROR("lutvq: invalid registration arguments (E=%d out=%d in=%d)\n",
                        n_experts, out, in);
         return false;
     }
+    if (q256_signs_bytes != 256u) {
+        GGML_LOG_ERROR("lutvq: q256_signs must be 256 bytes (got %zu)\n", q256_signs_bytes);
+        return false;
+    }
+    for (int i = 0; i < 256; ++i) {
+        if (q256_signs_host[i] != 1 && q256_signs_host[i] != -1) {
+            GGML_LOG_ERROR("lutvq: q256_signs[%d]=%d must be +/-1\n", i, (int) q256_signs_host[i]);
+            return false;
+        }
+    }
+    if (((uintptr_t) base % alignof(uint16_t)) != 0 ||
+        (scales_expert_stride % alignof(uint16_t)) != 0) {
+        GGML_LOG_ERROR("lutvq: scales base/stride must be 2-byte aligned\n");
+        return false;
+    }
+    const size_t n_sg = (size_t) (in / QK_LUCE_LUTVQ);
+    if (n_sg > (size_t) std::numeric_limits<size_t>::max() / (LUCE_LUTVQ_LUT_SIZE * 8u)) {
+        GGML_LOG_ERROR("lutvq: LUT byte size overflow\n");
+        return false;
+    }
+    const size_t want_d8 = n_sg * LUCE_LUTVQ_LUT_SIZE * 8u;
+    const size_t want_d4 = n_sg * LUCE_LUTVQ_LUT_SIZE * 4u;
+    const size_t want_d2 = n_sg * LUCE_LUTVQ_LUT_SIZE * 2u;
+
+    if (lut_d8 != nullptr && lut_d8_bytes != want_d8) {
+        GGML_LOG_ERROR("lutvq: lut_d8 size %zu != expected %zu\n", lut_d8_bytes, want_d8);
+        return false;
+    }
+    if (lut_d4 != nullptr && lut_d4_bytes != want_d4) {
+        GGML_LOG_ERROR("lutvq: lut_d4 size %zu != expected %zu\n", lut_d4_bytes, want_d4);
+        return false;
+    }
+    if (lut_d2 != nullptr && lut_d2_bytes != want_d2) {
+        GGML_LOG_ERROR("lutvq: lut_d2 size %zu != expected %zu\n", lut_d2_bytes, want_d2);
+        return false;
+    }
+    if (check_device_ptr_align) {
+        if (descs_dev_or_null && ((uintptr_t) descs_dev_or_null % alignof(uint64_t)) != 0) {
+            GGML_LOG_ERROR("lutvq: device descs pointer must be 8-byte aligned\n");
+            return false;
+        }
+        if (lut_d8 && ((uintptr_t) lut_d8 % alignof(int32_t)) != 0) {
+            GGML_LOG_ERROR("lutvq: device lut_d8 pointer must be 4-byte aligned\n");
+            return false;
+        }
+        if (lut_d4 && ((uintptr_t) lut_d4 % alignof(int32_t)) != 0) {
+            GGML_LOG_ERROR("lutvq: device lut_d4 pointer must be 4-byte aligned\n");
+            return false;
+        }
+        if (lut_d2 && ((uintptr_t) lut_d2 % alignof(uint16_t)) != 0) {
+            GGML_LOG_ERROR("lutvq: device lut_d2 pointer must be 2-byte aligned\n");
+            return false;
+        }
+    }
+
     const uint64_t expected_scales = luce_lutvq_expected_scales_bytes(out, in);
     if (expected_scales == 0 || expected_scales > std::numeric_limits<size_t>::max()) {
         GGML_LOG_ERROR("lutvq: scales byte size overflow\n");
@@ -174,7 +231,7 @@ static bool lutvq_validate_registration(
         }
         const luce_lutvq_mode_spec sp = luce_lutvq_get_mode_spec(d.mode);
         const uint64_t want_codes = luce_lutvq_expected_codes_bytes(d.mode, out, in);
-        if ((uint64_t) d.codes_bytes != want_codes) {
+        if (want_codes == 0 || (uint64_t) d.codes_bytes != want_codes) {
             GGML_LOG_ERROR("lutvq: expert %d mode %u codes_bytes=%u != expected %llu\n",
                            e, (unsigned) d.mode, (unsigned) d.codes_bytes,
                            (unsigned long long) want_codes);
@@ -197,9 +254,9 @@ static bool lutvq_validate_registration(
                            e, (unsigned) d.rotation_id);
             return false;
         }
-        if ((d.flags & LUCE_LUTVQ_FLAGS_V1) != LUCE_LUTVQ_FLAGS_V1) {
-            GGML_LOG_ERROR("lutvq: expert %d unsupported flags=0x%02x\n",
-                           e, (unsigned) d.flags);
+        if (d.flags != LUCE_LUTVQ_FLAGS_V1) {
+            GGML_LOG_ERROR("lutvq: expert %d unsupported flags=0x%02x (expected 0x%02x)\n",
+                           e, (unsigned) d.flags, (unsigned) LUCE_LUTVQ_FLAGS_V1);
             return false;
         }
         const int8_t * need_lut = (sp.D == 8) ? lut_d8 : (sp.D == 4 ? lut_d4 : lut_d2);
@@ -267,8 +324,19 @@ static __device__ __forceinline__ void fwht256_smem(float * s_x, int tid) {
     }
 }
 
+// Exact IEEE-754 float32 -> binary16 -> float32 rounding.
+// On AMDGPU (gfx1151/gfx1201), LLVM otherwise contracts fp_round(fmul(f32, f32))
+// into v_fma_mixlo_f16, skipping the intermediate FP32 rounding step and
+// diverging by 1 FP16 ULP from host/CUDA on exact halfway ties.
+static __device__ __forceinline__ float lutvq_round_fp16_strict(float x) {
+#if defined(__HIP_DEVICE_COMPILE__)
+    asm("" : "+v"(x));
+#endif
+    return __half2float(__float2half(x));
+}
+
 // Phase 1: Rotate input rows with Q256 and quantize per-256 supergroup to ROT Q8.
-// Grid: (n_sg, n_act_rows), Block: 256 threads.
+// Grid: (n_sg, min(n_act_rows, 65535)), Block: 256 threads.
 __global__ void lutvq_rot_q8_kernel(
         const float * __restrict__ src1,
         const int8_t * __restrict__ q256_signs,
@@ -276,48 +344,51 @@ __global__ void lutvq_rot_q8_kernel(
         float * __restrict__ ax_s_out,
         int n_sg,
         int ne11,
+        int64_t n_act_rows,
         int64_t src1_s1,
         int64_t src1_s2) {
     const int sg = (int) blockIdx.x;
-    const int act_row = (int) blockIdx.y;
     const int tid = (int) threadIdx.x;
-
-    const int tok = act_row / ne11;
-    const int slot = act_row - tok * ne11;
-    const float * x_row = src1 + (int64_t) tok * src1_s2 + (int64_t) slot * src1_s1;
 
     __shared__ float s_x[256];
     __shared__ float s_max[256];
 
-    s_x[tid] = x_row[sg * 256 + tid] * (float) q256_signs[tid];
-    __syncthreads();
+    for (int64_t act_row = (int64_t) blockIdx.y; act_row < n_act_rows; act_row += (int64_t) gridDim.y) {
+        const int64_t tok  = act_row / (int64_t) ne11;
+        const int64_t slot = act_row - tok * (int64_t) ne11;
+        const float * x_row = src1 + tok * src1_s2 + slot * src1_s1;
 
-    fwht256_smem(s_x, tid);
+        s_x[tid] = x_row[sg * 256 + tid] * (float) q256_signs[tid];
+        __syncthreads();
 
-    const float v = s_x[tid] * 0.0625f;
-    s_max[tid] = fabsf(v);
-    __syncthreads();
+        fwht256_smem(s_x, tid);
 
-    #pragma unroll
-    for (int stride = 128; stride > 0; stride >>= 1) {
-        if (tid < stride) {
-            const float o = s_max[tid + stride];
-            if (o > s_max[tid]) s_max[tid] = o;
+        const float v = s_x[tid] * 0.0625f;
+        s_max[tid] = fabsf(v);
+        __syncthreads();
+
+        #pragma unroll
+        for (int stride = 128; stride > 0; stride >>= 1) {
+            if (tid < stride) {
+                const float o = s_max[tid + stride];
+                if (o > s_max[tid]) s_max[tid] = o;
+            }
+            __syncthreads();
         }
+
+        const float ax_s = lutvq_round_fp16_strict(s_max[0] * (1.0f / 127.0f));
+        if (tid == 0) {
+            ax_s_out[act_row * (int64_t) n_sg + sg] = ax_s;
+        }
+
+        int qi = 0;
+        if (ax_s > 0.0f) {
+            qi = __float2int_rn(__fdiv_rn(v, ax_s));
+            qi = qi < -127 ? -127 : (qi > 127 ? 127 : qi);
+        }
+        x_q8_out[(act_row * (int64_t) n_sg + sg) * 256 + tid] = (int8_t) qi;
         __syncthreads();
     }
-
-    const float ax_s = __half2float(__float2half(s_max[0] * (1.0f / 127.0f)));
-    if (tid == 0) {
-        ax_s_out[(int64_t) act_row * n_sg + sg] = ax_s;
-    }
-
-    int qi = 0;
-    if (ax_s > 0.0f) {
-        qi = __float2int_rn(v / ax_s);
-        qi = qi < -127 ? -127 : (qi > 127 ? 127 : qi);
-    }
-    x_q8_out[((int64_t) act_row * n_sg + sg) * 256 + tid] = (int8_t) qi;
 }
 
 // Helper: unpack 8 LSB-packed b-bit symbols (b in {5, 6, 7, 8}) into uint64_t word.
@@ -414,8 +485,8 @@ static __device__ __forceinline__ int32_t lutvq_sub32_dot(
     return dot;
 }
 
-// Compute exact ROT Q8 + TW=8 output scalar for one `(expert, row)` using one warp.
-// `WARP_SIZE / 8` supergroups run concurrently per warp (`4` on CUDA/RDNA, `8` on CDNA).
+// Compute exact ROT Q8 + TW=8 output scalar for one `(expert, row)` using one logical warp.
+// `WARP_SIZE / 8` supergroups run concurrently per logical 32-lane warp (`4` on CUDA, RDNA, and CDNA).
 static __device__ __forceinline__ float lutvq_warp_eval_row(
         const uint8_t * __restrict__ exp_codes,
         const half * __restrict__ exp_scales,
@@ -454,7 +525,7 @@ static __device__ __forceinline__ float lutvq_warp_eval_row(
         dot += __shfl_xor_sync(0xffffffff, dot, 1, 8);
         if (sg < n_sg && sub == 0) {
             const float eff_rs = __half2float(row_scales[sg]) * LUCE_LUTVQ_EXP27_INV;
-            const float term = __half2float(__float2half((float) dot * (ax_s_row[sg] * eff_rs)));
+            const float term = lutvq_round_fp16_strict((float) dot * (ax_s_row[sg] * eff_rs));
             acc += term;
         }
     }
@@ -470,7 +541,7 @@ static __device__ __forceinline__ const int8_t * lutvq_select_lut(
 }
 
 // Phase 2: Sync-free MoE LUT-VQ matvec (GLU_MODE=0: plain; GLU_MODE=1: fused Gate+Up+SwiGLU_DS4).
-// Grid: (ceil(out / WARPS_PER_BLOCK), n_expert_used, n_tokens), Block: WARPS_PER_BLOCK * WARP_SIZE.
+// Grid: (ceil(out / WARPS_PER_BLOCK), n_expert_used, min(n_tokens, 65535)), Block: WARPS_PER_BLOCK * WARP_SIZE.
 template <int GLU_MODE, int WARPS_PER_BLOCK = 4>
 __global__ void lutvq_moe_matvec_kernel(
         // Up (or single) tensor registry fields
@@ -497,6 +568,7 @@ __global__ void lutvq_moe_matvec_kernel(
         int out,
         int n_sg,
         int n_experts,
+        int n_tokens,
         int ne11,
         int64_t ids_s0,
         int64_t ids_s1,
@@ -509,47 +581,48 @@ __global__ void lutvq_moe_matvec_kernel(
     if (row >= out) return;
 
     const int slot = (int) blockIdx.y;
-    const int tok  = (int) blockIdx.z;
 
-    const int32_t eid = ids[(int64_t) tok * ids_s1 + (int64_t) slot * ids_s0];
-    if (eid < 0 || eid >= n_experts) {
-        if (lane == 0) {
-            dst[(int64_t) tok * dst_s2 + (int64_t) slot * dst_s1 + row] = 0.0f;
+    for (int tok = (int) blockIdx.z; tok < n_tokens; tok += (int) gridDim.z) {
+        const int32_t eid = ids[(int64_t) tok * ids_s1 + (int64_t) slot * ids_s0];
+        if (eid < 0 || eid >= n_experts) {
+            if (lane == 0) {
+                dst[(int64_t) tok * dst_s2 + (int64_t) slot * dst_s1 + row] = 0.0f;
+            }
+            continue;
         }
-        return;
-    }
 
-    const int act_row = tok * ne11 + (slot % ne11);
-    const int8_t * x_q8_row = x_q8 + (int64_t) act_row * (int64_t) n_sg * 256;
-    const float  * ax_s_row = ax_s + (int64_t) act_row * (int64_t) n_sg;
+        const int64_t act_row = (int64_t) tok * (int64_t) ne11 + (int64_t) (slot % ne11);
+        const int8_t * x_q8_row = x_q8 + act_row * (int64_t) n_sg * 256;
+        const float  * ax_s_row = ax_s + act_row * (int64_t) n_sg;
 
-    const luce_lutvq_expert_desc ud = up_descs[eid];
-    const uint8_t * u_codes  = up_codes_base + ud.codes_offset;
-    const half    * u_scales = reinterpret_cast<const half *>(up_scales_base + (size_t) eid * up_scales_stride);
-    const int8_t  * u_lut    = lutvq_select_lut(ud.mode, up_lut_d8, up_lut_d4, up_lut_d2);
-    const float u_val = lutvq_warp_eval_row(
-            u_codes, u_scales, u_lut, ud.mode, row, n_sg, x_q8_row, ax_s_row, lane);
+        const luce_lutvq_expert_desc ud = up_descs[eid];
+        const uint8_t * u_codes  = up_codes_base + ud.codes_offset;
+        const half    * u_scales = reinterpret_cast<const half *>(up_scales_base + (size_t) eid * up_scales_stride);
+        const int8_t  * u_lut    = lutvq_select_lut(ud.mode, up_lut_d8, up_lut_d4, up_lut_d2);
+        const float u_val = lutvq_warp_eval_row(
+                u_codes, u_scales, u_lut, ud.mode, row, n_sg, x_q8_row, ax_s_row, lane);
 
-    if constexpr (GLU_MODE == 1) {
-        const luce_lutvq_expert_desc gd = gate_descs[eid];
-        const uint8_t * g_codes  = gate_codes_base + gd.codes_offset;
-        const half    * g_scales = reinterpret_cast<const half *>(gate_scales_base + (size_t) eid * gate_scales_stride);
-        const int8_t  * g_lut    = lutvq_select_lut(gd.mode, gate_lut_d8, gate_lut_d4, gate_lut_d2);
-        const float g_val = lutvq_warp_eval_row(
-                g_codes, g_scales, g_lut, gd.mode, row, n_sg, x_q8_row, ax_s_row, lane);
-        if (lane == 0) {
-            dst[(int64_t) tok * dst_s2 + (int64_t) slot * dst_s1 + row] =
-                ggml_cuda_op_swiglu_ds4_single(g_val, u_val, glu_limit);
-        }
-    } else {
-        if (lane == 0) {
-            dst[(int64_t) tok * dst_s2 + (int64_t) slot * dst_s1 + row] = u_val;
+        if constexpr (GLU_MODE == 1) {
+            const luce_lutvq_expert_desc gd = gate_descs[eid];
+            const uint8_t * g_codes  = gate_codes_base + gd.codes_offset;
+            const half    * g_scales = reinterpret_cast<const half *>(gate_scales_base + (size_t) eid * gate_scales_stride);
+            const int8_t  * g_lut    = lutvq_select_lut(gd.mode, gate_lut_d8, gate_lut_d4, gate_lut_d2);
+            const float g_val = lutvq_warp_eval_row(
+                    g_codes, g_scales, g_lut, gd.mode, row, n_sg, x_q8_row, ax_s_row, lane);
+            if (lane == 0) {
+                dst[(int64_t) tok * dst_s2 + (int64_t) slot * dst_s1 + row] =
+                    ggml_cuda_op_swiglu_ds4_single(g_val, u_val, glu_limit);
+            }
+        } else {
+            if (lane == 0) {
+                dst[(int64_t) tok * dst_s2 + (int64_t) slot * dst_s1 + row] = u_val;
+            }
         }
     }
 }
 
 // Generic unrotated FP16 dequantizer for one expert slice: W = W_rot @ Q256^T.
-// Grid: (n_sg, out), Block: 256 threads.
+// Grid: (n_sg, min(out, 65535)), Block: 256 threads.
 __global__ void dequantize_lutvq_to_fp16_kernel(
         const uint8_t * __restrict__ exp_codes,
         const half * __restrict__ exp_scales,
@@ -557,9 +630,9 @@ __global__ void dequantize_lutvq_to_fp16_kernel(
         const int8_t * __restrict__ q256_signs,
         half * __restrict__ y,
         uint8_t mode,
+        int out,
         int n_sg) {
     const int sg  = (int) blockIdx.x;
-    const int row = (int) blockIdx.y;
     const int tid = (int) threadIdx.x;
 
     const int D = (mode >= 5) ? 2 : (mode >= 1 ? 4 : 8);
@@ -569,44 +642,47 @@ __global__ void dequantize_lutvq_to_fp16_kernel(
     const int sl_chunk = 128 / D;
     const int ch_bytes = (sl_chunk * b) / 8;
     const size_t sg_code_bytes = (size_t) (2 * ch_bytes);
-    const uint8_t * row_codes = exp_codes + (size_t) row * (size_t) n_sg * sg_code_bytes;
-    const half * row_scales   = exp_scales + (size_t) row * (size_t) n_sg;
     const int8_t * C_sg = lut + (size_t) sg * (size_t) LUCE_LUTVQ_LUT_SIZE * (size_t) D;
 
     __shared__ float s_w[256];
 
-    // Each thread decodes 1 weight in [0..255]:
     const int half_idx = tid >> 7;        // 0 or 1
     const int w_in_ch  = tid & 127;       // 0..127
     const int sym_t    = w_in_ch / D;     // 0..sl_chunk-1
     const int d_off    = w_in_ch - sym_t * D;
-    const uint8_t * ch_ptr = row_codes + (size_t) (sg * 2 + half_idx) * (size_t) ch_bytes;
 
-    uint32_t u_cur = 0;
-    uint32_t u_prev = 0;
-    if (b == 8) {
-        u_cur = ch_ptr[sym_t];
-        u_prev = (sym_t == 0) ? 0u : (uint32_t) ch_ptr[sym_t - 1];
-    } else {
-        const int grp = sym_t >> 3;
-        const int k   = sym_t & 7;
-        const uint64_t word = lutvq_load_group_word(ch_ptr + grp * b, b);
-        u_cur = (uint32_t) ((word >> (k * b)) & u_mask);
-        if (k > 0) {
-            u_prev = (uint32_t) ((word >> ((k - 1) * b)) & u_mask);
-        } else if (grp > 0) {
-            u_prev = (uint32_t) (ch_ptr[(grp - 1) * b + (b - 1)] >> (8 - b));
+    for (int row = (int) blockIdx.y; row < out; row += (int) gridDim.y) {
+        const uint8_t * row_codes = exp_codes + (size_t) row * (size_t) n_sg * sg_code_bytes;
+        const half * row_scales   = exp_scales + (size_t) row * (size_t) n_sg;
+        const uint8_t * ch_ptr    = row_codes + (size_t) (sg * 2 + half_idx) * (size_t) ch_bytes;
+
+        uint32_t u_cur = 0;
+        uint32_t u_prev = 0;
+        if (b == 8) {
+            u_cur = ch_ptr[sym_t];
+            u_prev = (sym_t == 0) ? 0u : (uint32_t) ch_ptr[sym_t - 1];
+        } else {
+            const int grp = sym_t >> 3;
+            const int k   = sym_t & 7;
+            const uint64_t word = lutvq_load_group_word(ch_ptr + grp * b, b);
+            u_cur = (uint32_t) ((word >> (k * b)) & u_mask);
+            if (k > 0) {
+                u_prev = (uint32_t) ((word >> ((k - 1) * b)) & u_mask);
+            } else if (grp > 0) {
+                u_prev = (uint32_t) (ch_ptr[(grp - 1) * b + (b - 1)] >> (8 - b));
+            }
         }
-    }
-    const uint32_t edge = ((u_prev & s_mask) << b) | u_cur;
-    const float eff_rs = __half2float(row_scales[sg]) * LUCE_LUTVQ_EXP27_INV;
-    s_w[tid] = (float) C_sg[(size_t) edge * (size_t) D + d_off] * eff_rs;
-    __syncthreads();
+        const uint32_t edge = ((u_prev & s_mask) << b) | u_cur;
+        const float eff_rs = __half2float(row_scales[sg]) * LUCE_LUTVQ_EXP27_INV;
+        s_w[tid] = (float) C_sg[(size_t) edge * (size_t) D + d_off] * eff_rs;
+        __syncthreads();
 
-    // Unrotate: (W_rot @ Q256^T)[tid] = FWHT_256(W_rot)[tid] * 0.0625f * signs[tid]
-    fwht256_smem(s_w, tid);
-    y[((int64_t) row * n_sg + sg) * 256 + tid] =
-        __float2half(s_w[tid] * 0.0625f * (float) q256_signs[tid]);
+        // Unrotate: (W_rot @ Q256^T)[tid] = FWHT_256(W_rot)[tid] * 0.0625f * signs[tid]
+        fwht256_smem(s_w, tid);
+        y[((int64_t) row * n_sg + sg) * 256 + tid] =
+            __float2half(s_w[tid] * 0.0625f * (float) q256_signs[tid]);
+        __syncthreads();
+    }
 }
 
 }  // namespace
@@ -614,25 +690,28 @@ __global__ void dequantize_lutvq_to_fp16_kernel(
 // ──────────────────── Public C-ABI Registration & Unregistration ────────────────────
 
 extern "C" bool ggml_cuda_lutvq_register_device(
+        int device,
         const void * base, size_t scales_expert_stride, int n_experts, int out, int in,
         const void * codes_dev, size_t codes_bytes,
         const void * descs_dev, const void * descs_host_for_validation,
-        const int8_t * lut_d8_dev, const int8_t * lut_d4_dev, const int8_t * lut_d2_dev,
-        const int8_t * q256_signs_dev) {
+        const int8_t * lut_d8_dev, size_t lut_d8_bytes,
+        const int8_t * lut_d4_dev, size_t lut_d4_bytes,
+        const int8_t * lut_d2_dev, size_t lut_d2_bytes,
+        const int8_t * q256_signs_dev, const int8_t * q256_signs_host, size_t q256_signs_bytes) {
     if (!descs_dev || !descs_host_for_validation) {
         GGML_LOG_ERROR("lutvq: register_device requires both device and host descriptor pointers\n");
         return false;
     }
+    const auto * descs_h = reinterpret_cast<const luce_lutvq_expert_desc *>(descs_host_for_validation);
     size_t scales_expert_bytes = 0;
     if (!lutvq_validate_registration(
-            base, scales_expert_stride, n_experts, out, in,
-            codes_dev, codes_bytes,
-            reinterpret_cast<const luce_lutvq_expert_desc *>(descs_host_for_validation),
-            lut_d8_dev, lut_d4_dev, lut_d2_dev, q256_signs_dev,
-            &scales_expert_bytes)) {
+            device, base, scales_expert_stride, n_experts, out, in,
+            codes_dev, codes_bytes, descs_dev, descs_h,
+            lut_d8_dev, lut_d8_bytes, lut_d4_dev, lut_d4_bytes, lut_d2_dev, lut_d2_bytes,
+            q256_signs_dev, q256_signs_host, q256_signs_bytes,
+            /*check_device_ptr_align=*/true, &scales_expert_bytes)) {
         return false;
     }
-    const int dev = lutvq_device_of(base);
     LutVqEntry fresh{};
     fresh.base                 = base;
     fresh.scales_expert_stride = scales_expert_stride;
@@ -647,8 +726,10 @@ extern "C" bool ggml_cuda_lutvq_register_device(
     fresh.lut_d4               = lut_d4_dev;
     fresh.lut_d2               = lut_d2_dev;
     fresh.q256_signs           = q256_signs_dev;
-    fresh.device               = dev;
+    fresh.device               = device;
     fresh.owns_device_buffers  = false;
+    fresh.host_descs.assign(descs_h, descs_h + (size_t) n_experts);
+    std::memcpy(fresh.host_q256_signs, q256_signs_host, 256u);
 
     std::lock_guard<std::recursive_mutex> lock(g_lutvq_mtx);
     lutvq_install_entry_locked(fresh);
@@ -656,29 +737,31 @@ extern "C" bool ggml_cuda_lutvq_register_device(
 }
 
 extern "C" bool ggml_cuda_lutvq_register_host(
+        int device,
         const void * base, size_t scales_expert_stride, int n_experts, int out, int in,
         const void * codes_host, size_t codes_bytes,
         const void * descs_host,
-        const int8_t * lut_d8_host, const int8_t * lut_d4_host, const int8_t * lut_d2_host,
-        const int8_t * q256_signs_host) {
+        const int8_t * lut_d8_host, size_t lut_d8_bytes,
+        const int8_t * lut_d4_host, size_t lut_d4_bytes,
+        const int8_t * lut_d2_host, size_t lut_d2_bytes,
+        const int8_t * q256_signs_host, size_t q256_signs_bytes) {
     size_t scales_expert_bytes = 0;
     const auto * descs_h = reinterpret_cast<const luce_lutvq_expert_desc *>(descs_host);
     if (!lutvq_validate_registration(
-            base, scales_expert_stride, n_experts, out, in,
-            codes_host, codes_bytes, descs_h,
-            lut_d8_host, lut_d4_host, lut_d2_host, q256_signs_host,
-            &scales_expert_bytes)) {
+            device, base, scales_expert_stride, n_experts, out, in,
+            codes_host, codes_bytes, nullptr, descs_h,
+            lut_d8_host, lut_d8_bytes, lut_d4_host, lut_d4_bytes, lut_d2_host, lut_d2_bytes,
+            q256_signs_host, q256_signs_host, q256_signs_bytes,
+            /*check_device_ptr_align=*/false, &scales_expert_bytes)) {
         return false;
     }
 
-    const int dev = lutvq_device_of(base);
-    LutVqDeviceGuard guard(dev);
+    LutVqDeviceGuard guard(device);
     if (!guard.valid) {
-        GGML_LOG_ERROR("lutvq: failed to select device %d for host upload\n", dev);
+        GGML_LOG_ERROR("lutvq: failed to select device %d for host upload\n", device);
         return false;
     }
 
-    const size_t n_sg = (size_t) (in / QK_LUCE_LUTVQ);
     const size_t descs_bytes = (size_t) n_experts * sizeof(luce_lutvq_expert_desc);
 
     void * d_codes = nullptr;
@@ -689,38 +772,23 @@ extern "C" bool ggml_cuda_lutvq_register_host(
     void * d_signs = nullptr;
 
     auto cleanup = [&]() {
-        if (d_codes) cudaFree(d_codes);
-        if (d_descs) cudaFree(d_descs);
-        if (d_lut8)  cudaFree(d_lut8);
-        if (d_lut4)  cudaFree(d_lut4);
-        if (d_lut2)  cudaFree(d_lut2);
-        if (d_signs) cudaFree(d_signs);
+        if (d_codes) (void) ggml_cuda_free_weight(d_codes, device);
+        if (d_descs) (void) ggml_cuda_free_weight(d_descs, device);
+        if (d_lut8)  (void) ggml_cuda_free_weight(d_lut8,  device);
+        if (d_lut4)  (void) ggml_cuda_free_weight(d_lut4,  device);
+        if (d_lut2)  (void) ggml_cuda_free_weight(d_lut2,  device);
+        if (d_signs) (void) ggml_cuda_free_weight(d_signs, device);
     };
 
-    auto alloc_copy = [](void ** dst, const void * src, size_t nbytes) -> cudaError_t {
-        if (!src || nbytes == 0) {
-            *dst = nullptr;
-            return cudaSuccess;
-        }
-        cudaError_t err = cudaMalloc(dst, nbytes);
-        if (err != cudaSuccess) return err;
-        err = cudaMemcpy(*dst, src, nbytes, cudaMemcpyHostToDevice);
-        if (err != cudaSuccess) {
-            cudaFree(*dst);
-            *dst = nullptr;
-        }
-        return err;
-    };
-
-    cudaError_t err = alloc_copy(&d_codes, codes_host, codes_bytes);
-    if (err == cudaSuccess) err = alloc_copy(&d_descs, descs_host, descs_bytes);
-    if (err == cudaSuccess && lut_d8_host) err = alloc_copy(&d_lut8, lut_d8_host, n_sg * LUCE_LUTVQ_LUT_SIZE * 8u);
-    if (err == cudaSuccess && lut_d4_host) err = alloc_copy(&d_lut4, lut_d4_host, n_sg * LUCE_LUTVQ_LUT_SIZE * 4u);
-    if (err == cudaSuccess && lut_d2_host) err = alloc_copy(&d_lut2, lut_d2_host, n_sg * LUCE_LUTVQ_LUT_SIZE * 2u);
-    if (err == cudaSuccess) err = alloc_copy(&d_signs, q256_signs_host, 256u);
+    cudaError_t err = ggml_cuda_alloc_and_copy_weight(&d_codes, codes_host, codes_bytes, device);
+    if (err == cudaSuccess) err = ggml_cuda_alloc_and_copy_weight(&d_descs, descs_host, descs_bytes, device);
+    if (err == cudaSuccess && lut_d8_host) err = ggml_cuda_alloc_and_copy_weight(&d_lut8, lut_d8_host, lut_d8_bytes, device);
+    if (err == cudaSuccess && lut_d4_host) err = ggml_cuda_alloc_and_copy_weight(&d_lut4, lut_d4_host, lut_d4_bytes, device);
+    if (err == cudaSuccess && lut_d2_host) err = ggml_cuda_alloc_and_copy_weight(&d_lut2, lut_d2_host, lut_d2_bytes, device);
+    if (err == cudaSuccess) err = ggml_cuda_alloc_and_copy_weight(&d_signs, q256_signs_host, q256_signs_bytes, device);
 
     if (err != cudaSuccess) {
-        GGML_LOG_ERROR("lutvq: device upload failed: %s\n", cudaGetErrorString(err));
+        GGML_LOG_ERROR("lutvq: device %d upload failed: %s\n", device, cudaGetErrorString(err));
         cleanup();
         return false;
     }
@@ -739,8 +807,10 @@ extern "C" bool ggml_cuda_lutvq_register_host(
     fresh.lut_d4               = reinterpret_cast<const int8_t *>(d_lut4);
     fresh.lut_d2               = reinterpret_cast<const int8_t *>(d_lut2);
     fresh.q256_signs           = reinterpret_cast<const int8_t *>(d_signs);
-    fresh.device               = dev;
+    fresh.device               = device;
     fresh.owns_device_buffers  = true;
+    fresh.host_descs.assign(descs_h, descs_h + (size_t) n_experts);
+    std::memcpy(fresh.host_q256_signs, q256_signs_host, 256u);
 
     std::lock_guard<std::recursive_mutex> lock(g_lutvq_mtx);
     lutvq_install_entry_locked(fresh);
@@ -758,6 +828,14 @@ extern "C" void ggml_cuda_lutvq_unregister(const void * base) {
     }
 }
 
+extern "C" size_t ggml_backend_cuda_get_lutvq_mmid_launch_count(void) {
+    return g_lutvq_mmid_launches;
+}
+
+extern "C" size_t ggml_backend_cuda_get_lutvq_glu_launch_count(void) {
+    return g_lutvq_glu_launches;
+}
+
 // ──────────────────── Internal GGML-CUDA Dispatch Entry Points ────────────────────
 
 bool ggml_cuda_lutvq_registered(const void * vx) {
@@ -765,30 +843,69 @@ bool ggml_cuda_lutvq_registered(const void * vx) {
     return lutvq_find_base_locked(vx) != nullptr;
 }
 
-void dequantize_lutvq_to_fp16_cuda(const void * vx, half * y, int64_t k, cudaStream_t stream) {
+bool ggml_cuda_lutvq_registered_slice(const void * vx) {
     std::lock_guard<std::recursive_mutex> lock(g_lutvq_mtx);
     LutVqEntry e{};
-    int expert_idx = -1;
-    if (!lutvq_find_slice_locked(vx, &e, &expert_idx)) {
-        GGML_ABORT("lutvq: tensor slice %p not registered", vx);
-    }
-    if (k != (int64_t) e.out * (int64_t) e.in) {
-        GGML_ABORT("lutvq: dequantize expects full expert slice (%lld != %lld)",
-                   (long long) k, (long long) e.out * (long long) e.in);
-    }
+    int idx = -1;
+    return lutvq_find_slice_locked(vx, &e, &idx);
+}
+
+void dequantize_lutvq_to_fp16_cuda(const void * vx, half * y, int64_t k, cudaStream_t stream) {
     luce_lutvq_expert_desc h_desc{};
-    CUDA_CHECK(cudaMemcpyAsync(&h_desc, e.descs + expert_idx, sizeof(h_desc),
-                               cudaMemcpyDeviceToHost, stream));
-    CUDA_CHECK(cudaStreamSynchronize(stream));
+    const uint8_t * exp_codes = nullptr;
+    const half * exp_scales = nullptr;
+    const int8_t * lut = nullptr;
+    const int8_t * q256_signs = nullptr;
+    int out = 0;
+    int n_sg = 0;
 
-    const int n_sg = e.in / QK_LUCE_LUTVQ;
-    const int8_t * lut = (h_desc.mode >= 5) ? e.lut_d2 : (h_desc.mode >= 1 ? e.lut_d4 : e.lut_d8);
-    const uint8_t * exp_codes = e.codes + h_desc.codes_offset;
-    const half * exp_scales = reinterpret_cast<const half *>(
-            reinterpret_cast<const uint8_t *>(e.base) + (size_t) expert_idx * e.scales_expert_stride);
+    {
+        std::lock_guard<std::recursive_mutex> lock(g_lutvq_mtx);
+        LutVqEntry e{};
+        int expert_idx = -1;
+        if (!lutvq_find_slice_locked(vx, &e, &expert_idx)) {
+            GGML_ABORT("lutvq: tensor slice %p not registered", vx);
+        }
+        if (k != (int64_t) e.out * (int64_t) e.in) {
+            GGML_ABORT("lutvq: dequantize expects full expert slice (%lld != %lld)",
+                       (long long) k, (long long) e.out * (long long) e.in);
+        }
+        h_desc = e.host_descs[(size_t) expert_idx];
+        out    = e.out;
+        n_sg   = e.in / QK_LUCE_LUTVQ;
+        lut    = (h_desc.mode >= 5) ? e.lut_d2 : (h_desc.mode >= 1 ? e.lut_d4 : e.lut_d8);
+        exp_codes  = e.codes + h_desc.codes_offset;
+        exp_scales = reinterpret_cast<const half *>(
+                reinterpret_cast<const uint8_t *>(e.base) + (size_t) expert_idx * e.scales_expert_stride);
+        q256_signs = e.q256_signs;
+    }
 
-    dequantize_lutvq_to_fp16_kernel<<<dim3(n_sg, e.out), dim3(256), 0, stream>>>(
-            exp_codes, exp_scales, lut, e.q256_signs, y, h_desc.mode, n_sg);
+    const unsigned int grid_y = (unsigned int) std::min<int>(out, 65535);
+    dequantize_lutvq_to_fp16_kernel<<<dim3((unsigned int) n_sg, grid_y), dim3(256), 0, stream>>>(
+            exp_codes, exp_scales, lut, q256_signs, y, h_desc.mode, out, n_sg);
+    CUDA_CHECK(cudaGetLastError());
+}
+
+static bool lutvq_checked_act_sizes(
+        int n_tokens, int ne11, int in, int n_sg,
+        int64_t * n_act_rows_out, size_t * xq8_bytes_out, size_t * axs_elems_out) {
+    if (n_tokens <= 0 || ne11 <= 0 || in <= 0 || n_sg <= 0 || n_sg > 65535) {
+        return false;
+    }
+    if ((int64_t) n_tokens > std::numeric_limits<int64_t>::max() / (int64_t) ne11) {
+        return false;
+    }
+    const int64_t n_act_rows = (int64_t) n_tokens * (int64_t) ne11;
+    if ((uint64_t) n_act_rows > std::numeric_limits<size_t>::max() / (size_t) in) {
+        return false;
+    }
+    if ((uint64_t) n_act_rows > std::numeric_limits<size_t>::max() / (size_t) n_sg) {
+        return false;
+    }
+    *n_act_rows_out = n_act_rows;
+    *xq8_bytes_out  = (size_t) n_act_rows * (size_t) in;
+    *axs_elems_out  = (size_t) n_act_rows * (size_t) n_sg;
+    return true;
 }
 
 bool ggml_cuda_lutvq_mul_mat_id(
@@ -805,27 +922,40 @@ bool ggml_cuda_lutvq_mul_mat_id(
         return false;
     }
 
-    std::lock_guard<std::recursive_mutex> lock(g_lutvq_mtx);
-    const LutVqEntry * ent = lutvq_find_base_locked(src0->data);
-    if (!ent) return false;
+    LutVqEntry ent_copy{};
+    {
+        std::lock_guard<std::recursive_mutex> lock(g_lutvq_mtx);
+        const LutVqEntry * ent = lutvq_find_base_locked(src0->data);
+        if (!ent || ent->device != ctx.device) return false;
+        ent_copy = *ent;
+    }
 
-    const int in  = (int) src0->ne[0];
-    const int out = (int) src0->ne[1];
-    const int n_expert_used = (int) ids->ne[0];
-    const int n_tokens      = (int) src1->ne[2];
-    const int ne11          = (int) src1->ne[1];
-    if (in != ent->in || out != ent->out || (int) src0->ne[2] != ent->n_experts ||
-        n_expert_used <= 0 || n_tokens <= 0 || ne11 <= 0 || n_tokens > 65535) {
+    const int64_t in_64  = src0->ne[0];
+    const int64_t out_64 = src0->ne[1];
+    const int64_t k_64   = ids->ne[0];
+    const int64_t tok_64 = src1->ne[2];
+    const int64_t ne11_64 = src1->ne[1];
+    if (in_64 != ent_copy.in || out_64 != ent_copy.out || src0->ne[2] != ent_copy.n_experts ||
+        k_64 <= 0 || k_64 > 65535 || tok_64 <= 0 || tok_64 > std::numeric_limits<int>::max() ||
+        ne11_64 <= 0 || ne11_64 > std::numeric_limits<int>::max()) {
         return false;
     }
 
-    const int n_sg = in / QK_LUCE_LUTVQ;
-    const int n_act_rows = n_tokens * ne11;
-    const size_t xq8_bytes = (size_t) n_act_rows * (size_t) in;
-    const size_t axs_bytes = (size_t) n_act_rows * (size_t) n_sg * sizeof(float);
+    const int in  = (int) in_64;
+    const int out = (int) out_64;
+    const int n_expert_used = (int) k_64;
+    const int n_tokens      = (int) tok_64;
+    const int ne11          = (int) ne11_64;
+    const int n_sg          = in / QK_LUCE_LUTVQ;
+
+    int64_t n_act_rows = 0;
+    size_t xq8_bytes = 0, axs_elems = 0;
+    if (!lutvq_checked_act_sizes(n_tokens, ne11, in, n_sg, &n_act_rows, &xq8_bytes, &axs_elems)) {
+        return false;
+    }
 
     ggml_cuda_pool_alloc<int8_t> x_q8_buf(ctx.pool(), xq8_bytes);
-    ggml_cuda_pool_alloc<float>  ax_s_buf(ctx.pool(), axs_bytes / sizeof(float));
+    ggml_cuda_pool_alloc<float>  ax_s_buf(ctx.pool(), axs_elems);
 
     const int64_t ids_s0  = (int64_t) (ids->nb[0] / sizeof(int32_t));
     const int64_t ids_s1  = (int64_t) (ids->nb[1] / sizeof(int32_t));
@@ -835,23 +965,28 @@ bool ggml_cuda_lutvq_mul_mat_id(
     const int64_t dst_s2  = (int64_t) (dst->nb[2] / sizeof(float));
 
     cudaStream_t stream = ctx.stream();
-    lutvq_rot_q8_kernel<<<dim3(n_sg, n_act_rows), dim3(256), 0, stream>>>(
+    const unsigned int rot_grid_y = (unsigned int) std::min<int64_t>(n_act_rows, 65535);
+    lutvq_rot_q8_kernel<<<dim3((unsigned int) n_sg, rot_grid_y), dim3(256), 0, stream>>>(
             reinterpret_cast<const float *>(src1->data),
-            ent->q256_signs, x_q8_buf.get(), ax_s_buf.get(),
-            n_sg, ne11, src1_s1, src1_s2);
+            ent_copy.q256_signs, x_q8_buf.get(), ax_s_buf.get(),
+            n_sg, ne11, n_act_rows, src1_s1, src1_s2);
+    CUDA_CHECK(cudaGetLastError());
 
     constexpr int WARPS_PER_BLOCK = 4;
-    const int grid_x = (out + WARPS_PER_BLOCK - 1) / WARPS_PER_BLOCK;
+    const unsigned int grid_x = (unsigned int) ((out + WARPS_PER_BLOCK - 1) / WARPS_PER_BLOCK);
+    const unsigned int grid_z = (unsigned int) std::min<int>(n_tokens, 65535);
     lutvq_moe_matvec_kernel<0, WARPS_PER_BLOCK>
-        <<<dim3(grid_x, n_expert_used, n_tokens), dim3(WARPS_PER_BLOCK * WARP_SIZE), 0, stream>>>(
-            reinterpret_cast<const uint8_t *>(ent->base), ent->scales_expert_stride,
-            ent->codes, ent->descs, ent->lut_d8, ent->lut_d4, ent->lut_d2,
+        <<<dim3(grid_x, (unsigned int) n_expert_used, grid_z), dim3(WARPS_PER_BLOCK * WARP_SIZE), 0, stream>>>(
+            reinterpret_cast<const uint8_t *>(ent_copy.base), ent_copy.scales_expert_stride,
+            ent_copy.codes, ent_copy.descs, ent_copy.lut_d8, ent_copy.lut_d4, ent_copy.lut_d2,
             nullptr, 0, nullptr, nullptr, nullptr, nullptr, nullptr,
             x_q8_buf.get(), ax_s_buf.get(),
             reinterpret_cast<const int32_t *>(ids->data),
             reinterpret_cast<float *>(dst->data),
-            out, n_sg, ent->n_experts, ne11,
+            out, n_sg, ent_copy.n_experts, n_tokens, ne11,
             ids_s0, ids_s1, dst_s1, dst_s2, 0.0f);
+    CUDA_CHECK(cudaGetLastError());
+    ++g_lutvq_mmid_launches;
     return true;
 }
 
@@ -874,32 +1009,51 @@ bool ggml_cuda_lutvq_mul_mat_id_glu(
         return false;
     }
 
-    std::lock_guard<std::recursive_mutex> lock(g_lutvq_mtx);
-    const LutVqEntry * ent_u = lutvq_find_base_locked(w_up->data);
-    const LutVqEntry * ent_g = lutvq_find_base_locked(w_gate->data);
-    if (!ent_u || !ent_g) return false;
-    if (ent_u->in != ent_g->in || ent_u->out != ent_g->out ||
-        ent_u->n_experts != ent_g->n_experts || ent_u->device != ent_g->device) {
+    LutVqEntry ent_u{}, ent_g{};
+    {
+        std::lock_guard<std::recursive_mutex> lock(g_lutvq_mtx);
+        const LutVqEntry * pu = lutvq_find_base_locked(w_up->data);
+        const LutVqEntry * pg = lutvq_find_base_locked(w_gate->data);
+        if (!pu || !pg) return false;
+        if (pu->in != pg->in || pu->out != pg->out ||
+            pu->n_experts != pg->n_experts ||
+            pu->device != ctx.device || pg->device != ctx.device) {
+            return false;
+        }
+        // Enforce shared Q256 rotation signs before sharing ROT Q8 activations.
+        if (std::memcmp(pu->host_q256_signs, pg->host_q256_signs, 256u) != 0) {
+            return false;
+        }
+        ent_u = *pu;
+        ent_g = *pg;
+    }
+
+    const int64_t in_64   = w_up->ne[0];
+    const int64_t out_64  = w_up->ne[1];
+    const int64_t k_64    = ids->ne[0];
+    const int64_t tok_64  = src1->ne[2];
+    const int64_t ne11_64 = src1->ne[1];
+    if (in_64 != ent_u.in || out_64 != ent_u.out || w_up->ne[2] != ent_u.n_experts ||
+        k_64 <= 0 || k_64 > 65535 || tok_64 <= 0 || tok_64 > std::numeric_limits<int>::max() ||
+        ne11_64 <= 0 || ne11_64 > std::numeric_limits<int>::max()) {
         return false;
     }
 
-    const int in  = (int) w_up->ne[0];
-    const int out = (int) w_up->ne[1];
-    const int n_expert_used = (int) ids->ne[0];
-    const int n_tokens      = (int) src1->ne[2];
-    const int ne11          = (int) src1->ne[1];
-    if (in != ent_u->in || out != ent_u->out || (int) w_up->ne[2] != ent_u->n_experts ||
-        n_expert_used <= 0 || n_tokens <= 0 || ne11 <= 0 || n_tokens > 65535) {
+    const int in  = (int) in_64;
+    const int out = (int) out_64;
+    const int n_expert_used = (int) k_64;
+    const int n_tokens      = (int) tok_64;
+    const int ne11          = (int) ne11_64;
+    const int n_sg          = in / QK_LUCE_LUTVQ;
+
+    int64_t n_act_rows = 0;
+    size_t xq8_bytes = 0, axs_elems = 0;
+    if (!lutvq_checked_act_sizes(n_tokens, ne11, in, n_sg, &n_act_rows, &xq8_bytes, &axs_elems)) {
         return false;
     }
-
-    const int n_sg = in / QK_LUCE_LUTVQ;
-    const int n_act_rows = n_tokens * ne11;
-    const size_t xq8_bytes = (size_t) n_act_rows * (size_t) in;
-    const size_t axs_bytes = (size_t) n_act_rows * (size_t) n_sg * sizeof(float);
 
     ggml_cuda_pool_alloc<int8_t> x_q8_buf(ctx.pool(), xq8_bytes);
-    ggml_cuda_pool_alloc<float>  ax_s_buf(ctx.pool(), axs_bytes / sizeof(float));
+    ggml_cuda_pool_alloc<float>  ax_s_buf(ctx.pool(), axs_elems);
 
     const int64_t ids_s0  = (int64_t) (ids->nb[0] / sizeof(int32_t));
     const int64_t ids_s1  = (int64_t) (ids->nb[1] / sizeof(int32_t));
@@ -910,24 +1064,29 @@ bool ggml_cuda_lutvq_mul_mat_id_glu(
     const float glu_limit = ggml_get_op_params_f32(glu, 2);
 
     cudaStream_t stream = ctx.stream();
-    // Both gate & up share Q256 (seed 2026): rotate + quantize activations ONCE!
-    lutvq_rot_q8_kernel<<<dim3(n_sg, n_act_rows), dim3(256), 0, stream>>>(
+    const unsigned int rot_grid_y = (unsigned int) std::min<int64_t>(n_act_rows, 65535);
+    // Both gate & up verified above to share identical Q256 signs: rotate + quantize ONCE.
+    lutvq_rot_q8_kernel<<<dim3((unsigned int) n_sg, rot_grid_y), dim3(256), 0, stream>>>(
             reinterpret_cast<const float *>(src1->data),
-            ent_u->q256_signs, x_q8_buf.get(), ax_s_buf.get(),
-            n_sg, ne11, src1_s1, src1_s2);
+            ent_u.q256_signs, x_q8_buf.get(), ax_s_buf.get(),
+            n_sg, ne11, n_act_rows, src1_s1, src1_s2);
+    CUDA_CHECK(cudaGetLastError());
 
     constexpr int WARPS_PER_BLOCK = 4;
-    const int grid_x = (out + WARPS_PER_BLOCK - 1) / WARPS_PER_BLOCK;
+    const unsigned int grid_x = (unsigned int) ((out + WARPS_PER_BLOCK - 1) / WARPS_PER_BLOCK);
+    const unsigned int grid_z = (unsigned int) std::min<int>(n_tokens, 65535);
     lutvq_moe_matvec_kernel<1, WARPS_PER_BLOCK>
-        <<<dim3(grid_x, n_expert_used, n_tokens), dim3(WARPS_PER_BLOCK * WARP_SIZE), 0, stream>>>(
-            reinterpret_cast<const uint8_t *>(ent_u->base), ent_u->scales_expert_stride,
-            ent_u->codes, ent_u->descs, ent_u->lut_d8, ent_u->lut_d4, ent_u->lut_d2,
-            reinterpret_cast<const uint8_t *>(ent_g->base), ent_g->scales_expert_stride,
-            ent_g->codes, ent_g->descs, ent_g->lut_d8, ent_g->lut_d4, ent_g->lut_d2,
+        <<<dim3(grid_x, (unsigned int) n_expert_used, grid_z), dim3(WARPS_PER_BLOCK * WARP_SIZE), 0, stream>>>(
+            reinterpret_cast<const uint8_t *>(ent_u.base), ent_u.scales_expert_stride,
+            ent_u.codes, ent_u.descs, ent_u.lut_d8, ent_u.lut_d4, ent_u.lut_d2,
+            reinterpret_cast<const uint8_t *>(ent_g.base), ent_g.scales_expert_stride,
+            ent_g.codes, ent_g.descs, ent_g.lut_d8, ent_g.lut_d4, ent_g.lut_d2,
             x_q8_buf.get(), ax_s_buf.get(),
             reinterpret_cast<const int32_t *>(ids->data),
             reinterpret_cast<float *>(glu->data),
-            out, n_sg, ent_u->n_experts, ne11,
+            out, n_sg, ent_u.n_experts, n_tokens, ne11,
             ids_s0, ids_s1, dst_s1, dst_s2, glu_limit);
+    CUDA_CHECK(cudaGetLastError());
+    ++g_lutvq_glu_launches;
     return true;
 }

@@ -1045,6 +1045,7 @@ if(LUCE_TESTS)
         test_glue_fusions
         test_ds4_engram
         test_ds4_dmix_entry_validation
+        test_luce_lutvq_host
         test_recurrent_snapshot
         test_qwen35_split_tree_guard)
 
@@ -1095,6 +1096,13 @@ if(LUCE_TESTS)
         ${CMAKE_CURRENT_SOURCE_DIR}/src
         ${CMAKE_CURRENT_SOURCE_DIR}/deps/llama.cpp/ggml/include)
     target_link_libraries(test_glue_fusions PRIVATE ggml-base)
+
+    # Lucechip LUT-VQ (GGML_TYPE_LUCE_LUTVQ = 108) host binary contract, FP16
+    # boundary/UBSan coverage, FWHT256, and 9-mode reference parity (no GPU).
+    add_executable(test_luce_lutvq_host test/unit/test_luce_lutvq_host.cpp)
+    target_include_directories(test_luce_lutvq_host PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/deps/llama.cpp/ggml/include)
+    target_link_libraries(test_luce_lutvq_host PRIVATE ggml-base)
 
     # Header-only platform shims must remain independently buildable and
     # runnable on hosted Windows workers without a GPU.
@@ -2973,6 +2981,7 @@ if(LUCE_TESTS)
         test_rocmfp3_mix_registry
         test_rocmfp_mix_slice_matvec
         test_rocmfp_mix_gateup_glu
+        test_luce_lutvq_host
         test_luce_lutvq_gpu
         test_rocmfp_mix_glu_fusable
         test_cuda_copy_batch

@@ -1501,8 +1501,14 @@ bool build_moe_hybrid_ffn_graph(
     // Up to 8 tokens: every quantized type takes MMVQ there (decode, verify).
     ggml_tensor * inp_secondary = inp;
     const ggml_tensor * secondary_w = secondary_owner.gate_up ? secondary_owner.gate_up : secondary_owner.gate;
-    if (moe_q8_handoff_enabled() && schedule_graph && secondary_owner.available() && secondary_w &&
-        ggml_is_quantized(secondary_w->type) && inp->type == GGML_TYPE_F32 &&
+    const bool secondary_q8_handoff_compat =
+        secondary_w && ggml_is_quantized(secondary_w->type) &&
+        secondary_w->type != GGML_TYPE_LUCE_LUTVQ &&
+        secondary_w->type != GGML_TYPE_Q2_1_ROCMFP2_MIX &&
+        secondary_w->type != GGML_TYPE_Q3_1_ROCMFP3_MIX &&
+        secondary_w->type != GGML_TYPE_MXFP8;
+    if (moe_q8_handoff_enabled() && schedule_graph && secondary_owner.available() &&
+        secondary_q8_handoff_compat && inp->type == GGML_TYPE_F32 &&
         inp->ne[0] % 512 == 0 && inp->ne[1] == n_tokens && n_tokens <= 8) {
         ggml_tensor * src = ggml_is_contiguous(inp) ? inp : ggml_cont(ctx, inp);
         ggml_tensor * rows = ggml_new_tensor_2d(ctx, GGML_TYPE_Q8_1, inp->ne[0], n_tokens);

@@ -37,6 +37,6 @@ bool ggml_cuda_lutvq_mul_mat_id_glu(
         const ggml_tensor * up,
         ggml_tensor * glu);
 
-// True if `vx` is a registered GGML_TYPE_LUCE_LUTVQ tensor base (used by the
-// CUDA-graph usability check in ggml-cuda.cu).
+// True if `vx` is a registered GGML_TYPE_LUCE_LUTVQ tensor base or valid expert slice.
 bool ggml_cuda_lutvq_registered(const void * vx);
+bool ggml_cuda_lutvq_registered_slice(const void * vx);

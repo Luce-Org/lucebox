@@ -437,21 +437,31 @@ GGML_BACKEND_API void ggml_cuda_rocmfp3_mix_unregister(const void * base);
 // Attach Lucechip LUT-VQ (GGML_TYPE_LUCE_LUTVQ = 108) per-expert codes, descriptors,
 // Direct 1024xD INT8 LUTs, and Q256 rotation signs to a scales.f16 weight tensor.
 // - *_register_device borrows caller-owned device pointers (zero extra GPU copy; monolithic load).
-// - *_register_host copies host buffers onto the device owning `base` (dual-GPU hybrid load & tests).
+// - *_register_host copies host buffers onto `device` via ggml's spill/UMA-aware weight allocator
+//   (dual-GPU hybrid load & tests).
 // Always call ggml_cuda_lutvq_unregister(base) before freeing the tensor's backing buffer.
 GGML_BACKEND_API bool ggml_cuda_lutvq_register_device(
+        int device,
         const void * base, size_t scales_expert_stride, int n_experts, int out, int in,
         const void * codes_dev, size_t codes_bytes,
         const void * descs_dev, const void * descs_host_for_validation,
-        const int8_t * lut_d8_dev, const int8_t * lut_d4_dev, const int8_t * lut_d2_dev,
-        const int8_t * q256_signs_dev);
+        const int8_t * lut_d8_dev, size_t lut_d8_bytes,
+        const int8_t * lut_d4_dev, size_t lut_d4_bytes,
+        const int8_t * lut_d2_dev, size_t lut_d2_bytes,
+        const int8_t * q256_signs_dev, const int8_t * q256_signs_host, size_t q256_signs_bytes);
 GGML_BACKEND_API bool ggml_cuda_lutvq_register_host(
+        int device,
         const void * base, size_t scales_expert_stride, int n_experts, int out, int in,
         const void * codes_host, size_t codes_bytes,
         const void * descs_host,
-        const int8_t * lut_d8_host, const int8_t * lut_d4_host, const int8_t * lut_d2_host,
-        const int8_t * q256_signs_host);
+        const int8_t * lut_d8_host, size_t lut_d8_bytes,
+        const int8_t * lut_d4_host, size_t lut_d4_bytes,
+        const int8_t * lut_d2_host, size_t lut_d2_bytes,
+        const int8_t * q256_signs_host, size_t q256_signs_bytes);
 GGML_BACKEND_API void ggml_cuda_lutvq_unregister(const void * base);
+// Calling-thread launch counters for LUT-VQ MUL_MAT_ID and fused Gate+Up+SwiGLU_DS4 kernels.
+GGML_BACKEND_API size_t ggml_backend_cuda_get_lutvq_mmid_launch_count(void);
+GGML_BACKEND_API size_t ggml_backend_cuda_get_lutvq_glu_launch_count(void);
 
 // Calling-thread profile. Scoped qwen4exp callers restore the returned value;
 // other models keep the generic dispatcher. DEFAULT requires a supported backend

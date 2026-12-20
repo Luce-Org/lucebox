@@ -215,6 +215,11 @@ struct DeepSeek4Layer {
         ggml_tensor * lut_d8 = nullptr;  // [8, 1024, n_sg] I8 Direct LUT (optional)
         ggml_tensor * lut_d4 = nullptr;  // [4, 1024, n_sg] I8 Direct LUT (optional)
         ggml_tensor * lut_d2 = nullptr;  // [2, 1024, n_sg] I8 Direct LUT (optional)
+        // Exact per-expert 256B-aligned code bytes read from `lutvq_index` at load time
+        // so ownership fitting and image admission account for variable-mode experts exactly.
+        std::vector<uint64_t> expert_codes_bytes;
+        // Exact replicated per-owner LUT + Q256 signs overhead bytes for this projection.
+        uint64_t fixed_lut_bytes = 0;
     };
     LutVqPartTensors lutvq[3];
 
@@ -1172,12 +1177,14 @@ bool rematerialize_deepseek4_moe_hybrid_hot_experts(
     std::string *               err = nullptr);
 
 // Attach each compact GPU owner tensor to the learned decode-table rows for
-// the global experts stored in that tensor.
+// the global experts stored in that tensor. Pass `register_cold = false` on
+// target-only reinstates where cold stacks stayed resident and registered.
 bool register_deepseek4_moe_hybrid_mix_tables(
     const std::string &         path,
     const DeepSeek4Weights &    w,
     MoeHybridStorage &          storage,
-    std::string *               err = nullptr);
+    std::string *               err = nullptr,
+    bool                        register_cold = true);
 
 // Snapshot
 struct DeepSeek4Snapshot {

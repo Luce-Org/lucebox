@@ -758,15 +758,61 @@ static uint64_t layer_expert_bytes(const DeepSeek4Layer & layer, int n_expert) {
         if (!exps[p]) continue;
         uint64_t part_bytes = ggml_nbytes(exps[p]);
         if (exps[p]->type == GGML_TYPE_LUCE_LUTVQ) {
-            if (layer.lutvq[p].codes)  part_bytes += ggml_nbytes(layer.lutvq[p].codes);
-            if (layer.lutvq[p].index)  part_bytes += ggml_nbytes(layer.lutvq[p].index);
-            if (layer.lutvq[p].lut_d8) part_bytes += ggml_nbytes(layer.lutvq[p].lut_d8);
-            if (layer.lutvq[p].lut_d4) part_bytes += ggml_nbytes(layer.lutvq[p].lut_d4);
-            if (layer.lutvq[p].lut_d2) part_bytes += ggml_nbytes(layer.lutvq[p].lut_d2);
+            if (!layer.lutvq[p].expert_codes_bytes.empty()) {
+                uint64_t sum_codes = 0;
+                for (uint64_t cb : layer.lutvq[p].expert_codes_bytes) sum_codes += cb;
+                part_bytes += sum_codes + (uint64_t) n_expert * 32u;
+            } else {
+                if (layer.lutvq[p].codes) part_bytes += ggml_nbytes(layer.lutvq[p].codes);
+                if (layer.lutvq[p].index) part_bytes += ggml_nbytes(layer.lutvq[p].index);
+            }
         }
-        bytes += part_bytes / (uint64_t) n_expert;
+        bytes += (part_bytes + (uint64_t) n_expert - 1) / (uint64_t) n_expert;
     }
     return bytes;
+}
+
+static uint64_t layer_expert_bytes_exact(const DeepSeek4Layer & layer, int n_expert, int expert_id) {
+    if (n_expert <= 0 || expert_id < 0 || expert_id >= n_expert) return 0;
+    uint64_t bytes = 0;
+    const ggml_tensor * exps[3] = { layer.ffn_gate_exps, layer.ffn_up_exps, layer.ffn_down_exps };
+    for (int p = 0; p < 3; ++p) {
+        if (!exps[p]) continue;
+        if (exps[p]->type == GGML_TYPE_LUCE_LUTVQ &&
+            layer.lutvq[p].expert_codes_bytes.size() == (size_t) n_expert) {
+            bytes += (uint64_t) exps[p]->nb[2] +
+                     layer.lutvq[p].expert_codes_bytes[(size_t) expert_id] + 32u;
+        } else {
+            uint64_t part_bytes = ggml_nbytes(exps[p]);
+            if (exps[p]->type == GGML_TYPE_LUCE_LUTVQ) {
+                if (layer.lutvq[p].codes) part_bytes += ggml_nbytes(layer.lutvq[p].codes);
+                if (layer.lutvq[p].index) part_bytes += ggml_nbytes(layer.lutvq[p].index);
+            }
+            bytes += (part_bytes + (uint64_t) n_expert - 1) / (uint64_t) n_expert;
+        }
+    }
+    return bytes;
+}
+
+static uint64_t ds4_lutvq_fixed_overhead_bytes(const DeepSeek4Weights & w) {
+    uint64_t total = 0;
+    for (const DeepSeek4Layer & L : w.layers) {
+        for (int p = 0; p < 3; ++p) {
+            total += L.lutvq[p].fixed_lut_bytes;
+        }
+    }
+    return total;
+}
+
+static bool ds4_has_lutvq_experts(const DeepSeek4Weights & w) {
+    for (const DeepSeek4Layer & L : w.layers) {
+        if ((L.ffn_gate_exps && L.ffn_gate_exps->type == GGML_TYPE_LUCE_LUTVQ) ||
+            (L.ffn_up_exps   && L.ffn_up_exps->type   == GGML_TYPE_LUCE_LUTVQ) ||
+            (L.ffn_down_exps && L.ffn_down_exps->type == GGML_TYPE_LUCE_LUTVQ)) {
+            return true;
+        }
+    }
+    return false;
 }
 
 static uint64_t layer_shared_expert_bytes(const DeepSeek4Layer & layer) {
@@ -805,12 +851,21 @@ static bool compute_ds4_expert_memory_info(const DeepSeek4Weights & w,
                                            std::string * err) {
     out = {};
     out.layer_expert_bytes.assign((size_t) w.n_layer, 0);
+    const bool exact_lutvq = ds4_has_lutvq_experts(w);
+    const uint64_t lut_overhead = ds4_lutvq_fixed_overhead_bytes(w);
     for (int il = 0; il < w.n_layer; ++il) {
         const uint64_t bytes = layer_expert_bytes(w.layers[(size_t) il], w.n_expert);
         out.layer_expert_bytes[(size_t) il] = bytes;
-        out.total_expert_bytes += bytes * (uint64_t) w.n_expert;
+        if (exact_lutvq) {
+            for (int e = 0; e < w.n_expert; ++e) {
+                out.total_expert_bytes += layer_expert_bytes_exact(w.layers[(size_t) il], w.n_expert, e);
+            }
+        } else {
+            out.total_expert_bytes += bytes * (uint64_t) w.n_expert;
+        }
         out.bytes_per_uniform_round += bytes;
     }
+    out.total_expert_bytes += lut_overhead;
     if (out.bytes_per_uniform_round == 0) {
         if (err) *err = "expert tensor metadata missing after partial load";
         return false;
@@ -823,11 +878,25 @@ static bool compute_ds4_expert_memory_info(const DeepSeek4Weights & w,
     out.total_hot = placement->total_hot;
     out.total_cold = w.n_layer * w.n_expert - placement->total_hot;
     for (int il = 0; il < w.n_layer; ++il) {
-        const uint64_t layer_bytes = out.layer_expert_bytes[(size_t) il];
-        const uint64_t hot_count = (uint64_t) placement->hot_counts[(size_t) il];
-        out.hot_bytes += layer_bytes * hot_count;
-        out.cold_bytes += layer_bytes * ((uint64_t) w.n_expert - hot_count);
+        if (exact_lutvq) {
+            std::vector<uint8_t> is_hot((size_t) w.n_expert, 0);
+            for (int32_t e : placement->hot_expert_ids[(size_t) il]) {
+                if (e >= 0 && e < w.n_expert) is_hot[(size_t) e] = 1;
+            }
+            for (int e = 0; e < w.n_expert; ++e) {
+                const uint64_t eb = layer_expert_bytes_exact(w.layers[(size_t) il], w.n_expert, e);
+                if (is_hot[(size_t) e]) out.hot_bytes += eb;
+                else out.cold_bytes += eb;
+            }
+        } else {
+            const uint64_t layer_bytes = out.layer_expert_bytes[(size_t) il];
+            const uint64_t hot_count = (uint64_t) placement->hot_counts[(size_t) il];
+            out.hot_bytes += layer_bytes * hot_count;
+            out.cold_bytes += layer_bytes * ((uint64_t) w.n_expert - hot_count);
+        }
     }
+    if (out.total_hot > 0) out.hot_bytes += lut_overhead;
+    if (out.total_cold > 0) out.cold_bytes += lut_overhead;
     return true;
 }
 
@@ -2361,21 +2430,40 @@ bool DeepSeek4Backend::apply_expert_ownership(bool secondary_owner, int secondar
     const char * dup_raw = std::getenv("LUCE_MOE_DUPLICATE_HOT_ON_COLD");
     const bool duplicate_hot_on_cold =
         dup_raw && *dup_raw && std::strcmp(dup_raw, "0") != 0;
+    const bool has_lutvq = ds4_has_lutvq_experts(w_);
+    const uint64_t lut_overhead = ds4_lutvq_fixed_overhead_bytes(w_);
     std::vector<uint64_t> expert_bytes((size_t) w_.n_layer);
+    std::vector<uint64_t> per_expert_bytes((size_t) w_.n_layer * (size_t) w_.n_expert, 0);
     for (int il = 0; il < w_.n_layer; ++il) {
         const DeepSeek4Layer & L = w_.layers[(size_t) il];
         expert_bytes[(size_t) il] = layer_expert_bytes(L, w_.n_expert);
+        for (int e = 0; e < w_.n_expert; ++e) {
+            per_expert_bytes[(size_t) il * (size_t) w_.n_expert + (size_t) e] =
+                layer_expert_bytes_exact(L, w_.n_expert, e);
+        }
     }
     uint64_t primary_budget = 0;
-    uint64_t cold_need = 0;
+    uint64_t primary_need_exact = lut_overhead;
+    uint64_t cold_need = lut_overhead;
     for (int il = 0; il < w_.n_layer; ++il) {
         const uint64_t hot = (uint64_t) moe_placement_.hot_counts[(size_t) il];
         primary_budget += expert_bytes[(size_t) il] * hot;
-        const uint64_t cold_count = duplicate_hot_on_cold
-            ? (uint64_t) w_.n_expert
-            : ((uint64_t) w_.n_expert > hot ? (uint64_t) w_.n_expert - hot : 0);
-        cold_need += expert_bytes[(size_t) il] * cold_count;
+        std::vector<uint8_t> is_hot((size_t) w_.n_expert, 0);
+        for (int32_t e : moe_placement_.hot_expert_ids[(size_t) il]) {
+            if (e >= 0 && e < w_.n_expert) is_hot[(size_t) e] = 1;
+        }
+        for (int e = 0; e < w_.n_expert; ++e) {
+            const uint64_t eb = per_expert_bytes[(size_t) il * (size_t) w_.n_expert + (size_t) e];
+            if (is_hot[(size_t) e]) {
+                primary_need_exact += eb;
+                if (duplicate_hot_on_cold) cold_need += eb;
+            } else {
+                cold_need += eb;
+            }
+        }
     }
+    const uint64_t primary_budget_for_experts =
+        primary_budget > lut_overhead ? (primary_budget - lut_overhead) : 0;
     uint64_t secondary_budget = 0;
     if (secondary_owner) {
         size_t free_bytes = 0, total_bytes = 0;
@@ -2385,8 +2473,8 @@ bool DeepSeek4Backend::apply_expert_ownership(bool secondary_owner, int secondar
             // Keep the legacy all-resident path untouched when every cold
             // expert already fits in the secondary device's carve; only enter
             // host-spill / SSD-streaming demotion when they would overflow it.
-            // On an integrated APU, free_bytes (MemAvailable) omits the driver
-            // page pool, so prefer min(heap, uma_room) when available.
+            // For variable-mode LUT-VQ, only short-circuit when the exact
+            // primary allocation also fits primary_budget.
             size_t carve_free = free_bytes;
             if (secondary_gpu >= 0) {
                 size_t heap = 0, heap_total = 0, room = 0;
@@ -2399,7 +2487,8 @@ bool DeepSeek4Backend::apply_expert_ownership(bool secondary_owner, int secondar
                     carve_free = std::min(carve_free, heap);
                 }
             }
-            if (carve_free > carve_reserve && cold_need <= carve_free - carve_reserve) {
+            if (carve_free > carve_reserve && cold_need <= carve_free - carve_reserve &&
+                (!has_lutvq || primary_need_exact <= primary_budget)) {
                 return true;
             }
             if (duplicate_hot_on_cold) {
@@ -2416,9 +2505,11 @@ bool DeepSeek4Backend::apply_expert_ownership(bool secondary_owner, int secondar
         uint64_t host_bytes = 0;
         if (secondary_gpu >= 0) {
             // An integrated secondary also holds experts in locked host memory
-            // past its carve. The carve keeps the streamed expert cache, the
-            // headroom and a margin for the buffers allocated after the experts.
-            carve_reserve = ds4_device_headroom_bytes(secondary_gpu) + ds4_stream_cache_request_bytes() +
+            // past its carve. Mixed/LUT-VQ formats reject SSD streaming, so
+            // they do not need the 4.5 GiB streamed-expert cache reserve.
+            const uint64_t stream_cache_reserve =
+                ds4_has_mix_experts(w_) ? 0 : ds4_stream_cache_request_bytes();
+            carve_reserve = ds4_device_headroom_bytes(secondary_gpu) + stream_cache_reserve +
                             (1ULL << 30);
             const uint64_t avail = host_available_bytes();
             const uint64_t keep = ds4_host_reserve_bytes(w_, cfg_.max_ctx > 0 ? cfg_.max_ctx : 8192);
@@ -2441,17 +2532,10 @@ bool DeepSeek4Backend::apply_expert_ownership(bool secondary_owner, int secondar
         size_t heap = 0, total = 0, room = 0;
         if (secondary_gpu >= 0 && ggml_backend_cuda_get_device_room(secondary_gpu, &heap, &total) &&
             ggml_backend_cuda_get_uma_room(secondary_gpu, &room)) {
-            // An integrated device's free_bytes is MemAvailable, which leaves
-            // out the driver's page pool (60 GiB after DeepSeek stopped on a
-            // 125 GiB box), and the locked host tier is the same RAM again.
-            // The device heap takes what its runtime allows of the room (on an
-            // APU with a large carve, the carve), the host tier the rest, and
-            // the two no more than the room, its own VRAM left and the RAM with
-            // the pool, less the carve reserve.
             capacity = ggml_cuda_uma_tiered_capacity(heap > carve_reserve ? heap - carve_reserve : 0, host_bytes,
                                                      room > carve_reserve ? room - carve_reserve : 0);
         }
-        secondary_budget = capacity;
+        secondary_budget = capacity > lut_overhead ? (capacity - lut_overhead) : 0;
     }
 
     MoeExpertOwnership own;
@@ -2504,7 +2588,8 @@ bool DeepSeek4Backend::apply_expert_ownership(bool secondary_owner, int secondar
     MoeHybridRoutingStats usage;
     const char * usage_path = ds4_usage_profile_path();
     const bool have_usage = usage_path && *usage_path && MoeHybridRoutingStats::load_csv(usage_path, usage, &err);
-    if (!own.fit_budgets(expert_bytes, primary_budget, secondary_budget, have_usage ? &usage : nullptr, &err)) {
+    if (!own.fit_budgets_exact(per_expert_bytes, primary_budget_for_experts, secondary_budget,
+                               have_usage ? &usage : nullptr, &err)) {
         std::fprintf(stderr, "[deepseek4] expert ownership: %s\n", err.c_str());
         return false;
     }
@@ -4220,8 +4305,17 @@ bool DeepSeek4Backend::init_hybrid_model() {
             return fail_hybrid_init();
         }
     }
+    struct HostSpillGuard {
+        int gpu = -1;
+        void reset() {
+            if (gpu >= 0) {
+                ggml_backend_cuda_set_host_spill(gpu, 0, 0);
+                gpu = -1;
+            }
+        }
+        ~HostSpillGuard() { reset(); }
+    } host_spill_guard{host_spill_gpu};
     if (!apply_expert_ownership(inprocess_tp, host_spill_gpu, hybrid_cfg)) {
-        if (host_spill_gpu >= 0) ggml_backend_cuda_set_host_spill(host_spill_gpu, 0, 0);
         return fail_hybrid_init();
     }
     if (vision_) {
@@ -4285,16 +4379,11 @@ bool DeepSeek4Backend::init_hybrid_model() {
             cfg_.model_path, backend_, w_, moe_placement_, &hybrid_cfg,
             *hybrid, &err, expert_backend_)) {
         std::fprintf(stderr, "[deepseek4] failed to build hybrid expert storage: %s\n", err.c_str());
-        ggml_backend_cuda_set_host_spill(host_spill_gpu, 0, 0);
         return fail_hybrid_init();
     }
-    // Only the expert stacks go to host memory; everything allocated later
-    // stays in the carve.
-    ggml_backend_cuda_set_host_spill(host_spill_gpu, 0, 0);
-    if (const size_t spilled = ggml_backend_cuda_host_spill_bytes(host_spill_gpu)) {
-        std::fprintf(stderr, "[deepseek4] device %d: %.2f GiB of secondary experts in locked host memory\n",
-                     host_spill_gpu, spilled / 1073741824.0);
-    }
+    // Keep host spill active while registering mixed/LUT-VQ companion slabs so
+    // variable-length LUT-VQ code slabs (~114 GiB) follow the same carve + locked
+    // host-memory admission policy as the expert scale tensors.
     if (same_runtime_tp && has_mix_experts &&
         !register_deepseek4_moe_hybrid_mix_tables(
             cfg_.model_path, w_, *hybrid, &err)) {
@@ -4302,6 +4391,13 @@ bool DeepSeek4Backend::init_hybrid_model() {
                      "[deepseek4] failed to register hybrid mixed experts: %s\n",
                      err.c_str());
         return fail_hybrid_init();
+    }
+    // Only the expert stacks (and their companion slabs) go to host memory;
+    // everything allocated later stays in the carve.
+    host_spill_guard.reset();
+    if (const size_t spilled = ggml_backend_cuda_host_spill_bytes(host_spill_gpu)) {
+        std::fprintf(stderr, "[deepseek4] device %d: %.2f GiB of secondary experts in locked host memory\n",
+                     host_spill_gpu, spilled / 1073741824.0);
     }
 
     // The physical placement is shared by both phases. Decode may own only a
@@ -4464,7 +4560,8 @@ bool DeepSeek4Backend::reload_target_beside_expert_tier() {
             std::fprintf(stderr, "[deepseek4] reinstate: cannot select expert device %d\n", expert_gpu_);
             return false;
         }
-        const bool tables = register_deepseek4_moe_hybrid_mix_tables(cfg_.model_path, w_, hybrid, &err);
+        const bool tables = register_deepseek4_moe_hybrid_mix_tables(
+            cfg_.model_path, w_, hybrid, &err, /*register_cold=*/false);
         (void) cudaSetDevice(prev_device);
         if (!tables) {
             std::fprintf(stderr, "[deepseek4] reinstate: expert decode tables failed: %s\n", err.c_str());

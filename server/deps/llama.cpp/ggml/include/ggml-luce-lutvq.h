@@ -160,16 +160,17 @@ static inline uint16_t f32_to_fp16_bits(float f) {
         }
         return (uint16_t) (sign | 0x7C00u);
     }
-    if (abs_bits >= 0x477FE000u) {
-        // Overflow to +/- inf
+    if (abs_bits >= 0x477FF000u) {
+        // Overflow to +/- inf (IEEE-754 RNE threshold is 65520.0f = 0x477FF000; 65504.0f stays 0x7BFF)
         return (uint16_t) (sign | 0x7C00u);
     }
     const int32_t exp = (int32_t) ((abs_bits >> 23) & 0xFFu) - 127;
     const uint32_t mant = abs_bits & 0x007FFFFFu;
     if (exp < -14) {
-        // Subnormal or underflow
+        // Subnormal or underflow: half of smallest subnormal is 2^-25 (shift == 11).
+        // Anything strictly smaller (shift > 11) always rounds to +/-0.0 without shifting >= 32.
         const int shift = -14 - exp;
-        if (shift > 24) return sign;
+        if (shift > 11) return sign;
         const uint32_t sig = 0x00800000u | mant;
         const uint32_t round_bit = 1u << (shift + 12);
         const uint32_t sticky_mask = round_bit - 1u;
@@ -231,13 +232,12 @@ static inline void rot_q8_quantize_host(
             const float a = std::fabs(buf[i]);
             if (a > amax) amax = a;
         }
-        const float ax_s = fp16_round_f32(amax / 127.0f);
+        const float ax_s = fp16_round_f32(amax * (1.0f / 127.0f));
         ax_s_out[sg] = ax_s;
         int8_t * dst = x_q8_out + (size_t) sg * 256;
         if (ax_s > 0.0f) {
-            const float inv = 1.0f / ax_s;
             for (int i = 0; i < 256; ++i) {
-                const float r = std::nearbyint(buf[i] * inv);
+                const float r = std::nearbyint(buf[i] / ax_s);
                 const int qi = (int) std::max(-127.0f, std::min(127.0f, r));
                 dst[i] = (int8_t) qi;
             }

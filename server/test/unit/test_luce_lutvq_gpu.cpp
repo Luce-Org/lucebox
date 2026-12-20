@@ -1,9 +1,11 @@
 // GPU unit & numerical parity test for GGML_TYPE_LUCE_LUTVQ (108):
 //   - Exercises ALL 9 LUT-VQ modes (lvq_10..lvq_40) inside a single mixed-mode MoE tensor
-//   - Verifies ggml_cuda_lutvq_mul_mat_id across decode (T=1), verify (T=5), and prefill (T=24)
-//   - Verifies fused ggml_cuda_lutvq_mul_mat_id_glu with mismatched gate vs up modes
-//   - Verifies dequantize_lutvq_to_fp16_cuda against luce::lutvq::dequant_row_unrot_host
-//   - Verifies clean unregister + re-register lifecycle
+//   - Proves separate unfused MUL_MAT_ID vs fused Gate+Up+SwiGLU_DS4 dispatch via launch counters
+//   - Tests decode (T=1), verify (T=5), and prefill (T=24) with masked (-1) slots
+//   - Tests real DeepSeek-V4.1-Flash shapes: gate/up [5120 -> 2304] and 6-slot down [2304 -> 5120]
+//   - Verifies stream-sync-free dequantize_lutvq_to_fp16_cuda against host reference
+//   - Verifies clean unregister + re-register lifecycle with updated weights
+//   - Verifies failure injection (bad device, undersized LUT, bad signs, bad flags, mismatched GLU signs)
 
 #include "ds4_test_gpu_runtime.h"
 #include "CppUnitTestFramework.hpp"
@@ -50,12 +52,10 @@ struct SyntheticLutVqTensor {
     std::vector<int8_t> lut_d8, lut_d4, lut_d2;
     int8_t signs[256];
 
-    void build(uint32_t seed, int mode_shift) {
+    void build(uint32_t seed, int mode_shift, uint32_t signs_seed = 2026) {
         std::mt19937 rng(seed);
         const int n_sg = in / 256;
-        for (int i = 0; i < 256; ++i) signs[i] = (i & 1) ? 1 : -1;
-        // Deterministic signs (shared between gate & up!)
-        std::mt19937 srng(2026);
+        std::mt19937 srng(signs_seed);
         for (int i = 0; i < 256; ++i) signs[i] = (srng() & 1u) ? 1 : -1;
 
         lut_d8.resize((size_t) n_sg * 1024u * 8u);
@@ -103,6 +103,16 @@ struct SyntheticLutVqTensor {
         }
     }
 
+    bool register_on(int device, ggml_tensor * t) const {
+        return ggml_cuda_lutvq_register_host(
+                device, t->data, t->nb[2], n_experts, out, in,
+                codes_slab.data(), codes_slab.size(), descs.data(),
+                lut_d8.data(), lut_d8.size(),
+                lut_d4.data(), lut_d4.size(),
+                lut_d2.data(), lut_d2.size(),
+                signs, sizeof(signs));
+    }
+
     float eval_row_ref(int eid, int row, const int8_t * x_q8, const float * ax_s) const {
         const auto & d = descs[(size_t) eid];
         const auto sp = luce_lutvq_get_mode_spec(d.mode);
@@ -127,7 +137,7 @@ struct LuceLutVqGpuFixture : CommonFixture {
     using CommonFixture::CommonFixture;
 };
 
-TEST_CASE(LuceLutVqGpuFixture, all_9_modes_mul_mat_id_glu_and_dequant) {
+TEST_CASE(LuceLutVqGpuFixture, all_9_modes_unfused_and_fused_glu_with_counters) {
     ggml_backend_t backend = ggml_backend_cuda_init(0);
     if (!backend) {
         std::fprintf(stderr, "SKIP: no CUDA/HIP device available\n");
@@ -143,7 +153,6 @@ TEST_CASE(LuceLutVqGpuFixture, all_9_modes_mul_mat_id_glu_and_dequant) {
     const int in = w_up.in;
     const int n_sg = in / 256;
 
-    // Allocate weight scales tensors on GPU via ggml
     ggml_init_params gp{ /*mem_size=*/ 16 * 1024 * 1024, /*mem_buffer=*/ nullptr, /*no_alloc=*/ true };
     ggml_context * wctx = ggml_init(gp);
     ggml_tensor * t_up   = ggml_new_tensor_3d(wctx, GGML_TYPE_LUCE_LUTVQ, in, out, E);
@@ -152,19 +161,15 @@ TEST_CASE(LuceLutVqGpuFixture, all_9_modes_mul_mat_id_glu_and_dequant) {
     ggml_backend_tensor_set(t_up,   w_up.scales_f16.data(),   0, ggml_nbytes(t_up));
     ggml_backend_tensor_set(t_gate, w_gate.scales_f16.data(), 0, ggml_nbytes(t_gate));
 
-    REQUIRE(ggml_cuda_lutvq_register_host(
-            t_up->data, t_up->nb[2], E, out, in,
-            w_up.codes_slab.data(), w_up.codes_slab.size(), w_up.descs.data(),
-            w_up.lut_d8.data(), w_up.lut_d4.data(), w_up.lut_d2.data(), w_up.signs));
-    REQUIRE(ggml_cuda_lutvq_register_host(
-            t_gate->data, t_gate->nb[2], E, out, in,
-            w_gate.codes_slab.data(), w_gate.codes_slab.size(), w_gate.descs.data(),
-            w_gate.lut_d8.data(), w_gate.lut_d4.data(), w_gate.lut_d2.data(), w_gate.signs));
+    int dev = -1;
+    REQUIRE(ggml_backend_cuda_buffer_inspect(wbuf, &dev, nullptr));
+    REQUIRE(dev == 0);
+    REQUIRE(w_up.register_on(dev, t_up));
+    REQUIRE(w_gate.register_on(dev, t_gate));
 
     std::mt19937 rng(777);
     std::uniform_real_distribution<float> xdist(-1.5f, 1.5f);
 
-    // 1. Test unfused MUL_MAT_ID and fused Gate+Up+SwiGLU_DS4 across T in {1, 5, 24}
     for (int n_tokens : {1, 5, 24}) {
         const int k_used = 4;
         std::vector<float> h_x((size_t) n_tokens * (size_t) in);
@@ -173,32 +178,60 @@ TEST_CASE(LuceLutVqGpuFixture, all_9_modes_mul_mat_id_glu_and_dequant) {
         std::vector<int32_t> h_ids((size_t) n_tokens * (size_t) k_used);
         for (int t = 0; t < n_tokens; ++t) {
             for (int s = 0; s < k_used; ++s) {
-                // Include all 9 modes and occasional masked -1 slot
                 h_ids[(size_t) t * (size_t) k_used + (size_t) s] =
                     (t == n_tokens - 1 && s == k_used - 1) ? -1 : ((t * k_used + s) % E);
             }
         }
 
-        ggml_context * gctx = ggml_init(gp);
-        ggml_tensor * x_t   = ggml_new_tensor_3d(gctx, GGML_TYPE_F32, in, 1, n_tokens);
-        ggml_tensor * ids_t = ggml_new_tensor_2d(gctx, GGML_TYPE_I32, k_used, n_tokens);
-        ggml_tensor * up_o  = ggml_mul_mat_id(gctx, t_up, x_t, ids_t);
-        ggml_tensor * gt_o  = ggml_mul_mat_id(gctx, t_gate, x_t, ids_t);
-        ggml_tensor * glu_o = ggml_swiglu_ds4_split(gctx, gt_o, up_o, 10.0f);
-        ggml_cgraph * gf = ggml_new_graph(gctx);
-        ggml_build_forward_expand(gf, up_o);
-        ggml_build_forward_expand(gf, glu_o);
-
-        ggml_backend_buffer_t cbuf = ggml_backend_alloc_ctx_tensors(gctx, backend);
-        ggml_backend_tensor_set(x_t,   h_x.data(),   0, ggml_nbytes(x_t));
-        ggml_backend_tensor_set(ids_t, h_ids.data(), 0, ggml_nbytes(ids_t));
-
-        REQUIRE(ggml_backend_graph_compute(backend, gf) == GGML_STATUS_SUCCESS);
-
+        // 1a. Unfused MUL_MAT_ID graph (must take lutvq_mul_mat_id, NOT fused GLU)
         std::vector<float> gpu_up((size_t) out * (size_t) k_used * (size_t) n_tokens);
+        {
+            ggml_context * gctx = ggml_init(gp);
+            ggml_tensor * x_t   = ggml_new_tensor_3d(gctx, GGML_TYPE_F32, in, 1, n_tokens);
+            ggml_tensor * ids_t = ggml_new_tensor_2d(gctx, GGML_TYPE_I32, k_used, n_tokens);
+            ggml_tensor * up_o  = ggml_mul_mat_id(gctx, t_up, x_t, ids_t);
+            ggml_cgraph * gf = ggml_new_graph(gctx);
+            ggml_build_forward_expand(gf, up_o);
+            ggml_backend_buffer_t cbuf = ggml_backend_alloc_ctx_tensors(gctx, backend);
+            ggml_backend_tensor_set(x_t,   h_x.data(),   0, ggml_nbytes(x_t));
+            ggml_backend_tensor_set(ids_t, h_ids.data(), 0, ggml_nbytes(ids_t));
+
+            const size_t mmid_before = ggml_backend_cuda_get_lutvq_mmid_launch_count();
+            const size_t glu_before  = ggml_backend_cuda_get_lutvq_glu_launch_count();
+            REQUIRE(ggml_backend_graph_compute(backend, gf) == GGML_STATUS_SUCCESS);
+            REQUIRE(ggml_backend_cuda_get_lutvq_mmid_launch_count() == mmid_before + 1);
+            REQUIRE(ggml_backend_cuda_get_lutvq_glu_launch_count()  == glu_before);
+
+            ggml_backend_tensor_get(up_o, gpu_up.data(), 0, ggml_nbytes(up_o));
+            ggml_backend_buffer_free(cbuf);
+            ggml_free(gctx);
+        }
+
+        // 1b. Fused-only Gate + Up + SwiGLU_DS4 graph (expand ONLY glu_o so ggml fuses!)
         std::vector<float> gpu_glu((size_t) out * (size_t) k_used * (size_t) n_tokens);
-        ggml_backend_tensor_get(up_o,  gpu_up.data(),  0, ggml_nbytes(up_o));
-        ggml_backend_tensor_get(glu_o, gpu_glu.data(), 0, ggml_nbytes(glu_o));
+        {
+            ggml_context * gctx = ggml_init(gp);
+            ggml_tensor * x_t   = ggml_new_tensor_3d(gctx, GGML_TYPE_F32, in, 1, n_tokens);
+            ggml_tensor * ids_t = ggml_new_tensor_2d(gctx, GGML_TYPE_I32, k_used, n_tokens);
+            ggml_tensor * gt_o  = ggml_mul_mat_id(gctx, t_gate, x_t, ids_t);
+            ggml_tensor * up_o  = ggml_mul_mat_id(gctx, t_up, x_t, ids_t);
+            ggml_tensor * glu_o = ggml_swiglu_ds4_split(gctx, gt_o, up_o, 10.0f);
+            ggml_cgraph * gf = ggml_new_graph(gctx);
+            ggml_build_forward_expand(gf, glu_o);
+            ggml_backend_buffer_t cbuf = ggml_backend_alloc_ctx_tensors(gctx, backend);
+            ggml_backend_tensor_set(x_t,   h_x.data(),   0, ggml_nbytes(x_t));
+            ggml_backend_tensor_set(ids_t, h_ids.data(), 0, ggml_nbytes(ids_t));
+
+            const size_t mmid_before = ggml_backend_cuda_get_lutvq_mmid_launch_count();
+            const size_t glu_before  = ggml_backend_cuda_get_lutvq_glu_launch_count();
+            REQUIRE(ggml_backend_graph_compute(backend, gf) == GGML_STATUS_SUCCESS);
+            REQUIRE(ggml_backend_cuda_get_lutvq_glu_launch_count()  == glu_before + 1);
+            REQUIRE(ggml_backend_cuda_get_lutvq_mmid_launch_count() == mmid_before);
+
+            ggml_backend_tensor_get(glu_o, gpu_glu.data(), 0, ggml_nbytes(glu_o));
+            ggml_backend_buffer_free(cbuf);
+            ggml_free(gctx);
+        }
 
         float max_up_err = 0.0f, max_glu_err = 0.0f;
         std::vector<int8_t> x_q8((size_t) in);
@@ -220,23 +253,22 @@ TEST_CASE(LuceLutVqGpuFixture, all_9_modes_mul_mat_id_glu_and_dequant) {
                 }
             }
         }
-        std::printf("  [T=%2d] max_up_err=%.6g  max_glu_err=%.6g\n", n_tokens, max_up_err, max_glu_err);
-        REQUIRE(max_up_err <= 1e-4f);
-        REQUIRE(max_glu_err <= 1e-3f);
-        ggml_backend_buffer_free(cbuf);
-        ggml_free(gctx);
+        std::printf("  [T=%2d] max_up_err=%.6g  max_glu_err=%.6g (fused GLU verified)\n",
+                    n_tokens, max_up_err, max_glu_err);
+        REQUIRE(max_up_err  <= 1e-5f);
+        REQUIRE(max_glu_err <= 1e-4f);
     }
 
-    // 2. Test dequantize_lutvq_to_fp16_cuda on all 9 experts
+    // 2. Test stream-sync-free dequantize_lutvq_to_fp16_cuda on all 9 experts
     half * d_fp16 = nullptr;
-    cudaMalloc(&d_fp16, (size_t) out * (size_t) in * sizeof(half));
+    REQUIRE(cudaMalloc(&d_fp16, (size_t) out * (size_t) in * sizeof(half)) == cudaSuccess);
     std::vector<uint16_t> h_fp16((size_t) out * (size_t) in);
     std::vector<float> ref_row((size_t) in);
     float max_deq_err = 0.0f;
     for (int e = 0; e < E; ++e) {
         const void * slice = (const uint8_t *) t_up->data + (size_t) e * t_up->nb[2];
         dequantize_lutvq_to_fp16_cuda(slice, d_fp16, (int64_t) out * (int64_t) in, 0);
-        cudaMemcpy(h_fp16.data(), d_fp16, h_fp16.size() * sizeof(uint16_t), cudaMemcpyDeviceToHost);
+        REQUIRE(cudaMemcpy(h_fp16.data(), d_fp16, h_fp16.size() * sizeof(uint16_t), cudaMemcpyDeviceToHost) == cudaSuccess);
         const auto & d = w_up.descs[(size_t) e];
         const auto sp = luce_lutvq_get_mode_spec(d.mode);
         const int8_t * lut = (sp.D == 8) ? w_up.lut_d8.data()
@@ -252,15 +284,313 @@ TEST_CASE(LuceLutVqGpuFixture, all_9_modes_mul_mat_id_glu_and_dequant) {
             }
         }
     }
-    cudaFree(d_fp16);
+    REQUIRE(cudaFree(d_fp16) == cudaSuccess);
     std::printf("  [Dequant FP16 9 modes] max_abs_err=%.6g\n", max_deq_err);
     REQUIRE(max_deq_err <= 5e-3f);
 
-    // 3. Clean teardown
     ggml_cuda_lutvq_unregister(t_up->data);
     ggml_cuda_lutvq_unregister(t_gate->data);
     ggml_backend_buffer_free(wbuf);
     ggml_free(wctx);
     ggml_backend_free(backend);
-    std::printf("PASS: test_luce_lutvq_gpu (all 9 modes, decode/verify/prefill, fused SwiGLU, dequant)\n");
+}
+
+TEST_CASE(LuceLutVqGpuFixture, real_ds41_shapes_5120_2304_6slot_and_reregister) {
+    ggml_backend_t backend = ggml_backend_cuda_init(0);
+    if (!backend) {
+        std::fprintf(stderr, "SKIP: no CUDA/HIP device available\n");
+        return;
+    }
+
+    // Production DeepSeek-V4.1-Flash shapes:
+    //   - Gate/Up: in=5120 (n_sg=20), out=2304, k_used=6, ne11=1
+    //   - Down:    in=2304 (n_sg=9, non-multiple of 4!), out=5120, k_used=6, ne11=6
+    SyntheticLutVqTensor w_up, w_gate, w_down, w_down_v2;
+    w_up.n_experts   = 9; w_up.in   = 5120; w_up.out   = 2304; w_up.build(1111, 0);
+    w_gate.n_experts = 9; w_gate.in = 5120; w_gate.out = 2304; w_gate.build(2222, 4);
+    w_down.n_experts = 9; w_down.in = 2304; w_down.out = 5120; w_down.build(3333, 2);
+    w_down_v2.n_experts = 9; w_down_v2.in = 2304; w_down_v2.out = 5120; w_down_v2.build(4444, 5);
+
+    ggml_init_params gp{ /*mem_size=*/ 16 * 1024 * 1024, /*mem_buffer=*/ nullptr, /*no_alloc=*/ true };
+    ggml_context * wctx = ggml_init(gp);
+    ggml_tensor * t_up   = ggml_new_tensor_3d(wctx, GGML_TYPE_LUCE_LUTVQ, 5120, 2304, 9);
+    ggml_tensor * t_gate = ggml_new_tensor_3d(wctx, GGML_TYPE_LUCE_LUTVQ, 5120, 2304, 9);
+    ggml_tensor * t_down = ggml_new_tensor_3d(wctx, GGML_TYPE_LUCE_LUTVQ, 2304, 5120, 9);
+    ggml_backend_buffer_t wbuf = ggml_backend_alloc_ctx_tensors(wctx, backend);
+    ggml_backend_tensor_set(t_up,   w_up.scales_f16.data(),   0, ggml_nbytes(t_up));
+    ggml_backend_tensor_set(t_gate, w_gate.scales_f16.data(), 0, ggml_nbytes(t_gate));
+    ggml_backend_tensor_set(t_down, w_down.scales_f16.data(), 0, ggml_nbytes(t_down));
+
+    REQUIRE(w_up.register_on(0, t_up));
+    REQUIRE(w_gate.register_on(0, t_gate));
+    REQUIRE(w_down.register_on(0, t_down));
+
+    const int n_tokens = 3;
+    const int k_used = 6;
+    std::mt19937 rng(999);
+    std::uniform_real_distribution<float> xdist(-1.0f, 1.0f);
+    std::vector<float> h_x((size_t) n_tokens * 5120u);
+    for (auto & v : h_x) v = xdist(rng);
+    std::vector<int32_t> h_ids((size_t) n_tokens * (size_t) k_used);
+    for (int t = 0; t < n_tokens; ++t) {
+        for (int s = 0; s < k_used; ++s) {
+            h_ids[(size_t) t * (size_t) k_used + (size_t) s] = (t * 5 + s) % 9;
+        }
+    }
+
+    // 1. Standalone 6-slot down_proj [2304 -> 5120, n_sg=9, ne11=6] exact numerical check
+    {
+        std::vector<float> h_mid((size_t) n_tokens * (size_t) k_used * 2304u);
+        for (auto & v : h_mid) v = xdist(rng);
+
+        ggml_context * gctx = ggml_init(gp);
+        ggml_tensor * mid_t = ggml_new_tensor_3d(gctx, GGML_TYPE_F32, 2304, k_used, n_tokens);
+        ggml_tensor * ids_t = ggml_new_tensor_2d(gctx, GGML_TYPE_I32, k_used, n_tokens);
+        ggml_tensor * dn_o  = ggml_mul_mat_id(gctx, t_down, mid_t, ids_t);
+        ggml_cgraph * gf = ggml_new_graph(gctx);
+        ggml_build_forward_expand(gf, dn_o);
+        ggml_backend_buffer_t cbuf = ggml_backend_alloc_ctx_tensors(gctx, backend);
+        ggml_backend_tensor_set(mid_t, h_mid.data(), 0, ggml_nbytes(mid_t));
+        ggml_backend_tensor_set(ids_t, h_ids.data(), 0, ggml_nbytes(ids_t));
+
+        const size_t mmid_before = ggml_backend_cuda_get_lutvq_mmid_launch_count();
+        REQUIRE(ggml_backend_graph_compute(backend, gf) == GGML_STATUS_SUCCESS);
+        REQUIRE(ggml_backend_cuda_get_lutvq_mmid_launch_count() == mmid_before + 1);
+
+        std::vector<float> gpu_dn((size_t) 5120 * (size_t) k_used * (size_t) n_tokens);
+        ggml_backend_tensor_get(dn_o, gpu_dn.data(), 0, ggml_nbytes(dn_o));
+
+        std::vector<int8_t> h_q8(2304);
+        std::vector<float> h_axs(9);
+        float max_down_err = 0.0f;
+        for (int t = 0; t < n_tokens; ++t) {
+            for (int s = 0; s < k_used; ++s) {
+                const int32_t eid = h_ids[(size_t) t * (size_t) k_used + (size_t) s];
+                const float * mid_row = h_mid.data() + ((size_t) t * (size_t) k_used + (size_t) s) * 2304u;
+                luce::lutvq::rot_q8_quantize_host(mid_row, w_down.signs, 9, h_q8.data(), h_axs.data());
+                for (int r = 0; r < 5120; r += 67) {
+                    const float ref_d = w_down.eval_row_ref(eid, r, h_q8.data(), h_axs.data());
+                    const size_t oidx = ((size_t) t * (size_t) k_used + (size_t) s) * 5120u + (size_t) r;
+                    REQUIRE(std::isfinite(gpu_dn[oidx]));
+                    max_down_err = std::max(max_down_err, std::fabs(gpu_dn[oidx] - ref_d));
+                }
+            }
+        }
+        std::printf("  [DS4.1 6-slot down_proj 2304->5120 (n_sg=9, ne11=6)] max_err=%.6g\n", max_down_err);
+        REQUIRE(max_down_err <= 1e-4f);
+        ggml_backend_buffer_free(cbuf);
+        ggml_free(gctx);
+    }
+
+    // 2. Full FFN chain: fused Gate+Up+SwiGLU_DS4 [5120->2304] -> Down [2304->5120] + re-register
+    auto run_ffn_chain = [&](const SyntheticLutVqTensor & cur_down) {
+        ggml_context * gctx = ggml_init(gp);
+        ggml_tensor * x_t   = ggml_new_tensor_3d(gctx, GGML_TYPE_F32, 5120, 1, n_tokens);
+        ggml_tensor * ids_t = ggml_new_tensor_2d(gctx, GGML_TYPE_I32, k_used, n_tokens);
+        ggml_tensor * gt_o  = ggml_mul_mat_id(gctx, t_gate, x_t, ids_t);
+        ggml_tensor * up_o  = ggml_mul_mat_id(gctx, t_up, x_t, ids_t);
+        ggml_tensor * glu_o = ggml_swiglu_ds4_split(gctx, gt_o, up_o, 10.0f);
+        ggml_tensor * dn_o  = ggml_mul_mat_id(gctx, t_down, glu_o, ids_t);
+        ggml_cgraph * gf = ggml_new_graph(gctx);
+        ggml_build_forward_expand(gf, dn_o);
+        ggml_backend_buffer_t cbuf = ggml_backend_alloc_ctx_tensors(gctx, backend);
+        ggml_backend_tensor_set(x_t,   h_x.data(),   0, ggml_nbytes(x_t));
+        ggml_backend_tensor_set(ids_t, h_ids.data(), 0, ggml_nbytes(ids_t));
+
+        const size_t glu_before  = ggml_backend_cuda_get_lutvq_glu_launch_count();
+        const size_t mmid_before = ggml_backend_cuda_get_lutvq_mmid_launch_count();
+        REQUIRE(ggml_backend_graph_compute(backend, gf) == GGML_STATUS_SUCCESS);
+        REQUIRE(ggml_backend_cuda_get_lutvq_glu_launch_count()  == glu_before + 1);
+        REQUIRE(ggml_backend_cuda_get_lutvq_mmid_launch_count() == mmid_before + 1);
+
+        std::vector<float> gpu_glu((size_t) 2304 * (size_t) k_used * (size_t) n_tokens);
+        std::vector<float> gpu_dn((size_t) 5120 * (size_t) k_used * (size_t) n_tokens);
+        ggml_backend_tensor_get(glu_o, gpu_glu.data(), 0, ggml_nbytes(glu_o));
+        ggml_backend_tensor_get(dn_o,  gpu_dn.data(),  0, ggml_nbytes(dn_o));
+
+        std::vector<int8_t> x_q8(5120), h_q8(2304);
+        std::vector<float> x_axs(20), h_axs(9);
+        float max_glu_err = 0.0f, max_dn_err = 0.0f;
+        for (int t = 0; t < n_tokens; ++t) {
+            luce::lutvq::rot_q8_quantize_host(
+                    h_x.data() + (size_t) t * 5120u, w_up.signs, 20, x_q8.data(), x_axs.data());
+            for (int s = 0; s < k_used; ++s) {
+                const int32_t eid = h_ids[(size_t) t * (size_t) k_used + (size_t) s];
+                const float * gpu_glu_row = gpu_glu.data() + ((size_t) t * (size_t) k_used + (size_t) s) * 2304u;
+                for (int r = 0; r < 2304; r += 31) {
+                    const float gu = w_up.eval_row_ref(eid, r, x_q8.data(), x_axs.data());
+                    const float gg = w_gate.eval_row_ref(eid, r, x_q8.data(), x_axs.data());
+                    const float ref_g = swiglu_ds4_ref(gg, gu, 10.0f);
+                    max_glu_err = std::max(max_glu_err, std::fabs(gpu_glu_row[r] - ref_g));
+                }
+                // Feed exact GPU glu_o row into host down_proj ref so 1-ULP expf in SwiGLU
+                // does not mask any real down_proj error (down_proj must match bit-for-bit!).
+                luce::lutvq::rot_q8_quantize_host(
+                        gpu_glu_row, cur_down.signs, 9, h_q8.data(), h_axs.data());
+                for (int r = 0; r < 5120; r += 257) {
+                    const float ref_d = cur_down.eval_row_ref(eid, r, h_q8.data(), h_axs.data());
+                    const size_t oidx = ((size_t) t * (size_t) k_used + (size_t) s) * 5120u + (size_t) r;
+                    REQUIRE(std::isfinite(gpu_dn[oidx]));
+                    max_dn_err = std::max(max_dn_err, std::fabs(gpu_dn[oidx] - ref_d));
+                }
+            }
+        }
+        ggml_backend_buffer_free(cbuf);
+        ggml_free(gctx);
+        REQUIRE(max_glu_err <= 1e-4f);
+        return max_dn_err;
+    };
+
+    const float err_v1 = run_ffn_chain(w_down);
+    std::printf("  [DS4.1 5120/2304 6-slot chain v1] max_down_err=%.6g\n", err_v1);
+    REQUIRE(err_v1 <= 1e-4f);
+
+    // Unregister and re-register `t_down` with completely different weights at the SAME base address!
+    ggml_cuda_lutvq_unregister(t_down->data);
+    ggml_backend_tensor_set(t_down, w_down_v2.scales_f16.data(), 0, ggml_nbytes(t_down));
+    REQUIRE(w_down_v2.register_on(0, t_down));
+
+    const float err_v2 = run_ffn_chain(w_down_v2);
+    std::printf("  [DS4.1 5120/2304 6-slot chain v2 after re-register] max_down_err=%.6g\n", err_v2);
+    REQUIRE(err_v2 <= 1e-4f);
+
+    ggml_cuda_lutvq_unregister(t_up->data);
+    ggml_cuda_lutvq_unregister(t_gate->data);
+    ggml_cuda_lutvq_unregister(t_down->data);
+    ggml_backend_buffer_free(wbuf);
+    ggml_free(wctx);
+    ggml_backend_free(backend);
+}
+
+TEST_CASE(LuceLutVqGpuFixture, validation_failure_injection_and_mismatched_signs_fallback) {
+    ggml_backend_t backend = ggml_backend_cuda_init(0);
+    if (!backend) {
+        std::fprintf(stderr, "SKIP: no CUDA/HIP device available\n");
+        return;
+    }
+
+    SyntheticLutVqTensor w_up, w_gate_alt;
+    w_up.build(505, 0, /*signs_seed=*/2026);
+    w_gate_alt.build(606, 2, /*signs_seed=*/9999);  // DIFFERENT Q256 signs!
+
+    ggml_init_params gp{ /*mem_size=*/ 16 * 1024 * 1024, /*mem_buffer=*/ nullptr, /*no_alloc=*/ true };
+    ggml_context * wctx = ggml_init(gp);
+    ggml_tensor * t_up   = ggml_new_tensor_3d(wctx, GGML_TYPE_LUCE_LUTVQ, w_up.in, w_up.out, w_up.n_experts);
+    ggml_tensor * t_gate = ggml_new_tensor_3d(wctx, GGML_TYPE_LUCE_LUTVQ, w_up.in, w_up.out, w_up.n_experts);
+    ggml_backend_buffer_t wbuf = ggml_backend_alloc_ctx_tensors(wctx, backend);
+    ggml_backend_tensor_set(t_up,   w_up.scales_f16.data(),       0, ggml_nbytes(t_up));
+    ggml_backend_tensor_set(t_gate, w_gate_alt.scales_f16.data(), 0, ggml_nbytes(t_gate));
+
+    // 1. Failure injection on registration validation:
+    // Bad device index
+    REQUIRE(!w_up.register_on(-1, t_up));
+    REQUIRE(!w_up.register_on(999, t_up));
+    // Undersized LUT
+    REQUIRE(!ggml_cuda_lutvq_register_host(
+            0, t_up->data, t_up->nb[2], w_up.n_experts, w_up.out, w_up.in,
+            w_up.codes_slab.data(), w_up.codes_slab.size(), w_up.descs.data(),
+            w_up.lut_d8.data(), w_up.lut_d8.size() - 8u,
+            w_up.lut_d4.data(), w_up.lut_d4.size(),
+            w_up.lut_d2.data(), w_up.lut_d2.size(),
+            w_up.signs, sizeof(w_up.signs)));
+    // Invalid sign value (0 instead of +/-1)
+    {
+        int8_t bad_signs[256];
+        std::memcpy(bad_signs, w_up.signs, 256);
+        bad_signs[7] = 0;
+        REQUIRE(!ggml_cuda_lutvq_register_host(
+                0, t_up->data, t_up->nb[2], w_up.n_experts, w_up.out, w_up.in,
+                w_up.codes_slab.data(), w_up.codes_slab.size(), w_up.descs.data(),
+                w_up.lut_d8.data(), w_up.lut_d8.size(),
+                w_up.lut_d4.data(), w_up.lut_d4.size(),
+                w_up.lut_d2.data(), w_up.lut_d2.size(),
+                bad_signs, sizeof(bad_signs)));
+    }
+    // Invalid descriptor flags
+    {
+        auto bad_descs = w_up.descs;
+        bad_descs[0].flags = 0x01;
+        REQUIRE(!ggml_cuda_lutvq_register_host(
+                0, t_up->data, t_up->nb[2], w_up.n_experts, w_up.out, w_up.in,
+                w_up.codes_slab.data(), w_up.codes_slab.size(), bad_descs.data(),
+                w_up.lut_d8.data(), w_up.lut_d8.size(),
+                w_up.lut_d4.data(), w_up.lut_d4.size(),
+                w_up.lut_d2.data(), w_up.lut_d2.size(),
+                w_up.signs, sizeof(w_up.signs)));
+    }
+    // Invalid descriptor mode
+    {
+        auto bad_descs = w_up.descs;
+        bad_descs[0].mode = 9;
+        REQUIRE(!ggml_cuda_lutvq_register_host(
+                0, t_up->data, t_up->nb[2], w_up.n_experts, w_up.out, w_up.in,
+                w_up.codes_slab.data(), w_up.codes_slab.size(), bad_descs.data(),
+                w_up.lut_d8.data(), w_up.lut_d8.size(),
+                w_up.lut_d4.data(), w_up.lut_d4.size(),
+                w_up.lut_d2.data(), w_up.lut_d2.size(),
+                w_up.signs, sizeof(w_up.signs)));
+    }
+
+    // 2. Mismatched Q256 signs between gate & up must refuse fused GLU and fall back cleanly to 2x unfused MUL_MAT_ID!
+    REQUIRE(w_up.register_on(0, t_up));
+    REQUIRE(w_gate_alt.register_on(0, t_gate));
+
+    std::mt19937 rng(321);
+    std::uniform_real_distribution<float> xdist(-1.0f, 1.0f);
+    const int n_tokens = 2, k_used = 3;
+    std::vector<float> h_x((size_t) n_tokens * (size_t) w_up.in);
+    for (auto & v : h_x) v = xdist(rng);
+    std::vector<int32_t> h_ids = {0, 4, 8, 1, 5, 7};
+
+    ggml_context * gctx = ggml_init(gp);
+    ggml_tensor * x_t   = ggml_new_tensor_3d(gctx, GGML_TYPE_F32, w_up.in, 1, n_tokens);
+    ggml_tensor * ids_t = ggml_new_tensor_2d(gctx, GGML_TYPE_I32, k_used, n_tokens);
+    ggml_tensor * gt_o  = ggml_mul_mat_id(gctx, t_gate, x_t, ids_t);
+    ggml_tensor * up_o  = ggml_mul_mat_id(gctx, t_up, x_t, ids_t);
+    ggml_tensor * glu_o = ggml_swiglu_ds4_split(gctx, gt_o, up_o, 10.0f);
+    ggml_cgraph * gf = ggml_new_graph(gctx);
+    ggml_build_forward_expand(gf, glu_o);
+    ggml_backend_buffer_t cbuf = ggml_backend_alloc_ctx_tensors(gctx, backend);
+    ggml_backend_tensor_set(x_t,   h_x.data(),   0, ggml_nbytes(x_t));
+    ggml_backend_tensor_set(ids_t, h_ids.data(), 0, ggml_nbytes(ids_t));
+
+    const size_t glu_before  = ggml_backend_cuda_get_lutvq_glu_launch_count();
+    const size_t mmid_before = ggml_backend_cuda_get_lutvq_mmid_launch_count();
+    REQUIRE(ggml_backend_graph_compute(backend, gf) == GGML_STATUS_SUCCESS);
+    // Must NOT fuse when signs differ; must execute 2 separate unfused MUL_MAT_ID launches!
+    REQUIRE(ggml_backend_cuda_get_lutvq_glu_launch_count()  == glu_before);
+    REQUIRE(ggml_backend_cuda_get_lutvq_mmid_launch_count() == mmid_before + 2);
+
+    std::vector<float> gpu_glu((size_t) w_up.out * (size_t) k_used * (size_t) n_tokens);
+    ggml_backend_tensor_get(glu_o, gpu_glu.data(), 0, ggml_nbytes(glu_o));
+
+    std::vector<int8_t> xq_u((size_t) w_up.in), xq_g((size_t) w_up.in);
+    std::vector<float> axs_u((size_t) (w_up.in / 256)), axs_g((size_t) (w_up.in / 256));
+    float max_err = 0.0f;
+    for (int t = 0; t < n_tokens; ++t) {
+        luce::lutvq::rot_q8_quantize_host(
+                h_x.data() + (size_t) t * (size_t) w_up.in, w_up.signs, w_up.in / 256, xq_u.data(), axs_u.data());
+        luce::lutvq::rot_q8_quantize_host(
+                h_x.data() + (size_t) t * (size_t) w_up.in, w_gate_alt.signs, w_up.in / 256, xq_g.data(), axs_g.data());
+        for (int s = 0; s < k_used; ++s) {
+            const int32_t eid = h_ids[(size_t) t * (size_t) k_used + (size_t) s];
+            for (int r = 0; r < w_up.out; ++r) {
+                const float ref_u = w_up.eval_row_ref(eid, r, xq_u.data(), axs_u.data());
+                const float ref_g = w_gate_alt.eval_row_ref(eid, r, xq_g.data(), axs_g.data());
+                const float ref_glu = swiglu_ds4_ref(ref_g, ref_u, 10.0f);
+                const size_t oidx = ((size_t) t * (size_t) k_used + (size_t) s) * (size_t) w_up.out + (size_t) r;
+                max_err = std::max(max_err, std::fabs(gpu_glu[oidx] - ref_glu));
+            }
+        }
+    }
+    std::printf("  [Mismatched Q256 signs unfused fallback] max_err=%.6g\n", max_err);
+    REQUIRE(max_err <= 1e-4f);
+
+    ggml_backend_buffer_free(cbuf);
+    ggml_free(gctx);
+    ggml_cuda_lutvq_unregister(t_up->data);
+    ggml_cuda_lutvq_unregister(t_gate->data);
+    ggml_backend_buffer_free(wbuf);
+    ggml_free(wctx);
+    ggml_backend_free(backend);
 }
