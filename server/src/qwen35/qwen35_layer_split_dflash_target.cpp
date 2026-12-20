@@ -114,7 +114,7 @@ bool Qwen35LayerSplitDFlashTarget::verify_batch(
     Qwen35SplitCaptureStats capture_stats;
     const bool capture_selftest = std::getenv("LUCE_SPLIT_CAPTURE_SELFTEST") != nullptr;
     const bool capture_diag = std::getenv("LUCE_SPLIT_CHAIN_ROLLBACK_DIAG") != nullptr;
-    const bool local_only = !(remote_target_shard_ && remote_target_shard_->active());
+    const bool local_only = remote_target_shard_ == nullptr;
     const bool storage_ready = split_fast_rollback_storage_ready(shards_);
     const bool capture_enabled = capture_ssm_intermediates &&
         split_chain_fast_rollback_enabled() && local_only && storage_ready;
@@ -122,7 +122,7 @@ bool Qwen35LayerSplitDFlashTarget::verify_batch(
     if (capture_ssm_intermediates) capture_stats.requested++;
 
     bool ok = false;
-    if (remote_target_shard_ && remote_target_shard_->active()) {
+    if (remote_target_shard_ != nullptr) {
         ok = run_qwen35_mixed_layer_split_forward(
             shards_, *remote_target_shard_, shards_.front().weights, tokens,
             base_pos, (int)tokens.size(), last_tok, kq_stride_pad_, fa_window_,
@@ -204,14 +204,14 @@ bool Qwen35LayerSplitDFlashTarget::snapshot_kv() {
     for (auto & shard : shards_) {
         if (!snapshot_ssm_state(shard.cache, shard.backend)) return false;
     }
-    if (remote_target_shard_ && remote_target_shard_->active()) {
+    if (remote_target_shard_ != nullptr) {
         return remote_target_shard_->snapshot_kv();
     }
     return true;
 }
 
 bool Qwen35LayerSplitDFlashTarget::restore_kv() {
-    if (remote_target_shard_ && remote_target_shard_->active()) {
+    if (remote_target_shard_ != nullptr) {
         if (!remote_target_shard_->restore_kv()) {
             return false;
         }
@@ -225,7 +225,7 @@ bool Qwen35LayerSplitDFlashTarget::restore_kv() {
 
 bool Qwen35LayerSplitDFlashTarget::supports_fast_rollback() const {
     const bool env_enabled = split_chain_fast_rollback_enabled();
-    const bool local_only = !(remote_target_shard_ && remote_target_shard_->active());
+    const bool local_only = remote_target_shard_ == nullptr;
     const bool storage_ready = split_fast_rollback_storage_ready(shards_);
     const bool supported = env_enabled && local_only && storage_ready &&
         split_capture_validated_;
@@ -260,7 +260,7 @@ bool Qwen35LayerSplitDFlashTarget::rollback_to(int base_pos, int commit_n) {
     };
 
     if (!supports_fast_rollback()) return fail("unsupported_or_not_validated");
-    if (remote_target_shard_ && remote_target_shard_->active()) return fail("remote_target_shard_active");
+    if (remote_target_shard_ != nullptr) return fail("remote_target_shard_active");
     if (shards_.empty()) return fail("no_shards");
     if (commit_n <= 0) return fail("commit_n_nonpositive");
 
@@ -507,7 +507,7 @@ bool Qwen35LayerSplitDFlashTarget::rollback_to_tree(
 
     if (rollback_poisoned_) return fail("rollback_poisoned");
     if (!supports_tree_verify()) return fail("unsupported_or_not_validated");
-    if (remote_target_shard_ && remote_target_shard_->active()) return fail("remote_target_shard_active");
+    if (remote_target_shard_ != nullptr) return fail("remote_target_shard_active");
     if (shards_.empty()) return fail("no_shards");
     if (committed < 0) return fail("negative_committed");
     const int commit_n = (int)accepted_dfs.size();
@@ -823,7 +823,7 @@ bool Qwen35LayerSplitDFlashTarget::project_hidden_to_tokens(
         int n_tokens,
         std::vector<int32_t> & tokens_out) {
     if (shards_.empty() || n_tokens <= 0) return false;
-    if (remote_target_shard_ && remote_target_shard_->active()) {
+    if (remote_target_shard_ != nullptr) {
         return remote_target_shard_->project_hidden_to_tokens(hidden, n_tokens,
                                                               tokens_out);
     }

@@ -244,6 +244,7 @@ bool LagunaLayerSplitAdapter::init_mixed_target_split() {
         return false;
     }
     kvflash_history_snapshots_.resize(PREFIX_SLOTS);
+    mixed_target_split_ = true;
     return true;
 }
 

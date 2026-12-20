@@ -59,10 +59,14 @@ TEST_CASE(TargetShardIpcFixture, truncated_forward_reply_closes_session) {
         std::ofstream out(script);
         out << "#!/bin/sh\n"
                "for arg in \"$@\"; do\n"
-               "  case \"$arg\" in --stream-fd=*) fd=\"${arg#--stream-fd=}\" ;; esac\n"
+               "  case \"$arg\" in\n"
+               "    --stream-fd=*) fd=\"${arg#--stream-fd=}\" ;;\n"
+               "    --payload-fd=*) payload_fd=\"${arg#--payload-fd=}\" ;;\n"
+               "  esac\n"
                "done\n"
                "eval \"printf '\\\\000\\\\000\\\\000\\\\000' >&$fd\"\n"
                "IFS= read -r line || exit 0\n"
+               "eval \"head -c 16 <&$payload_fd >/dev/null\"\n"
                "eval \"printf '\\\\000\\\\000\\\\000\\\\000' >&$fd\"\n"
                "exit 0\n";
     }

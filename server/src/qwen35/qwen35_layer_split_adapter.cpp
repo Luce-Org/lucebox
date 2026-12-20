@@ -453,6 +453,7 @@ bool Qwen35LayerSplitAdapter::init_mixed_target_split() {
     if (kvflash_active()) {
         kvflash_history_snapshots_.resize(PREFIX_SLOTS);
     }
+    mixed_target_split_ = true;
     return true;
 }
 
