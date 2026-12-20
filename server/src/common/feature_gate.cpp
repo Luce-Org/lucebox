@@ -380,8 +380,8 @@ std::string check_feature_compatibility(
             const bool is_inkling2 = arch_is_inkling2_family(arch);
             if (arch != "qwen4exp" && !is_inkling2)
                 return "--max-concurrency requires --paged-attention";
-            if (is_inkling2 && !args.draft_path.has_value())
-                return "inkling2 concurrent serving requires a 2DSD --draft";
+            if (is_inkling2 && args.max_concurrency > 16)
+                return arch + " full-cache concurrency supports at most 16 slots";
             if (args.kv_pool_tokens != 0)
                 return arch + " full-cache concurrency does not use --kv-pool-tokens";
             if (args.device.max_ctx <= 0 && !args.device.fit_ctx)
