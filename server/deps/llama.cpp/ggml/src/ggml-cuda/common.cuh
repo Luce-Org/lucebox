@@ -1763,6 +1763,12 @@ cudaStream_t ggml_cuda_enter_stream(ggml_backend_cuda_context * ctx);
 // Creates the side copy stream and its two events on first use.
 void ggml_cuda_side_stream_init(ggml_backend_cuda_context * ctx);
 
+// Spill- and UMA-aware weight-slab allocator shared by side-registry weight tables (e.g. LUT-VQ).
+// Mirrors ggml_backend_cuda_buffer_type_alloc_buffer / free_buffer so companion weight slabs obey
+// the exact same host-spill and managed-memory admission policy as primary weight buffers.
+cudaError_t ggml_cuda_alloc_and_copy_weight(void ** ptr, const void * src, size_t size, int device);
+cudaError_t ggml_cuda_free_weight(void * ptr, int device);
+
 struct ggml_cuda_mm_fusion_args_host {
     const ggml_tensor * x_bias = nullptr;
     const ggml_tensor * gate = nullptr;

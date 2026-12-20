@@ -1,6 +1,7 @@
 #include "ggml.h"
 #include "ggml-alloc.h"
 #include "ggml-backend.h"
+#include "ggml-luce-lutvq.h"
 #include "../../deps/llama.cpp/ggml/src/ggml-backend-impl.h"
 #include "deepseek4/deepseek4_image_admission.h"
 #include "deepseek4/deepseek4_image_budget.h"
@@ -3209,6 +3210,259 @@ static void test_loader_rejects_truncated_tensor_data(ggml_backend_t backend) {
     std::fprintf(stderr, g_failures ? " done\n" : " ok\n");
 }
 
+
+static std::string write_deepseek4_lutvq_fixture(
+        int up_n_experts,
+        int down_in_dim,
+        uint64_t bad_codes_offset,
+        int8_t bad_sign_val,
+        const char * up_layer_prefix = "blk.0",
+        bool lutvq_tok_embd = false,
+        int extra_padded_up_index_order = 0,
+        int extra_padded_f16_up_weight_order = 0) {
+    ggml_init_params ip{};
+    ip.mem_size = 16u << 20;
+    ip.mem_buffer = nullptr;
+    ip.no_alloc = false;
+    ggml_context * ctx = ggml_init(ip);
+    gguf_context * g = gguf_init_empty();
+
+    const uint32_t n_embd = 256, n_ff = 256, n_exp = 4;
+    gguf_set_val_str(g, "general.architecture", "deepseek4");
+    gguf_set_val_u32(g, "deepseek4.block_count", 1);
+    gguf_set_val_u32(g, "deepseek4.embedding_length", n_embd);
+    gguf_set_val_u32(g, "deepseek4.vocab_size", 8);
+    gguf_set_val_u32(g, "deepseek4.attention.head_count", 1);
+    gguf_set_val_u32(g, "deepseek4.attention.head_count_kv", 1);
+    gguf_set_val_u32(g, "deepseek4.attention.key_length", 4);
+    gguf_set_val_u32(g, "deepseek4.rope.dimension_count", 4);
+    gguf_set_val_u32(g, "deepseek4.attention.q_lora_rank", 4);
+    gguf_set_val_u32(g, "deepseek4.attention.output_lora_rank", 4);
+    gguf_set_val_u32(g, "deepseek4.attention.output_group_count", 1);
+    gguf_set_val_u32(g, "deepseek4.expert_count", n_exp);
+    gguf_set_val_u32(g, "deepseek4.expert_used_count", 1);
+    gguf_set_val_u32(g, "deepseek4.expert_shared_count", 1);
+    gguf_set_val_u32(g, "deepseek4.expert_feed_forward_length", n_ff);
+    gguf_set_val_u32(g, "deepseek4.hash_layer_count", 0);
+    gguf_set_val_u32(g, "deepseek4.attention.sliding_window", 8);
+    gguf_set_val_u32(g, "deepseek4.attention.indexer.head_count", 1);
+    gguf_set_val_u32(g, "deepseek4.attention.indexer.key_length", 4);
+    gguf_set_val_u32(g, "deepseek4.attention.indexer.top_k", 1);
+    gguf_set_val_u32(g, "deepseek4.hyper_connection.count", 1);
+    gguf_set_val_u32(g, "deepseek4.hyper_connection.sinkhorn_iterations", 1);
+
+    ggml_tensor * signs = ggml_new_tensor_1d(ctx, GGML_TYPE_I8, 256);
+    ggml_set_name(signs, "luce.lutvq.q256_signs");
+    std::memset(signs->data, 1, 256);
+    if (bad_sign_val != 1) static_cast<int8_t *>(signs->data)[0] = bad_sign_val;
+    gguf_add_tensor(g, signs);
+
+    if (lutvq_tok_embd) {
+        ggml_tensor * tok = ggml_new_tensor_2d(ctx, GGML_TYPE_LUCE_LUTVQ, (int) n_embd, 8);
+        ggml_set_name(tok, "token_embd.weight");
+        std::memset(tok->data, 0, ggml_nbytes(tok));
+        gguf_add_tensor(g, tok);
+    }
+
+    auto add_part = [&](const char * layer_prefix, const char * part, int in_d, int out_d, int exp_cnt, uint64_t off_bump) {
+        const std::string base = std::string(layer_prefix) + "." + part;
+        ggml_tensor * w = ggml_new_tensor_3d(ctx, GGML_TYPE_LUCE_LUTVQ, in_d, out_d, exp_cnt);
+        ggml_set_name(w, (base + ".weight").c_str());
+        std::memset(w->data, 0, ggml_nbytes(w));
+        gguf_add_tensor(g, w);
+
+        const uint64_t c_bytes = luce_lutvq_expected_codes_bytes(0, out_d, in_d);
+        const uint64_t s_bytes = luce_lutvq_expected_scales_bytes(out_d, in_d);
+        const uint64_t c_stride = (c_bytes + 255u) & ~uint64_t(255u);
+        ggml_tensor * codes = ggml_new_tensor_1d(
+                ctx, GGML_TYPE_I8, (int64_t) (exp_cnt * c_stride + off_bump));
+        ggml_set_name(codes, (base + ".lutvq_codes").c_str());
+        std::memset(codes->data, 0, ggml_nbytes(codes));
+        gguf_add_tensor(g, codes);
+
+        ggml_tensor * idx = ggml_new_tensor_1d(
+                ctx, GGML_TYPE_I8, (int64_t) ((size_t) exp_cnt * sizeof(luce_lutvq_expert_desc)));
+        ggml_set_name(idx, (base + ".lutvq_index").c_str());
+        auto * descs = static_cast<luce_lutvq_expert_desc *>(idx->data);
+        for (int e = 0; e < exp_cnt; ++e) {
+            luce_lutvq_expert_desc d{};
+            d.codes_offset  = (uint64_t) e * c_stride + (e == 0 ? off_bump : 0u);
+            d.scales_offset = (uint64_t) e * s_bytes;
+            d.codes_bytes   = (uint32_t) c_bytes;
+            d.scales_bytes  = (uint32_t) s_bytes;
+            d.lut_id        = 0;
+            d.rotation_id   = 0;
+            d.mode          = 0;
+            d.flags         = LUCE_LUTVQ_FLAGS_V1;
+            descs[e] = d;
+        }
+        gguf_add_tensor(g, idx);
+
+        const int n_sg = in_d / QK_LUCE_LUTVQ;
+        ggml_tensor * lut8 = ggml_new_tensor_1d(
+                ctx, GGML_TYPE_I8, (int64_t) n_sg * LUCE_LUTVQ_LUT_SIZE * 8);
+        ggml_set_name(lut8, (base + ".lutvq_lut_d8").c_str());
+        std::memset(lut8->data, 0, ggml_nbytes(lut8));
+        gguf_add_tensor(g, lut8);
+    };
+
+    auto add_padded_up_index = [&]() {
+        ggml_tensor * pad_idx = ggml_new_tensor_1d(
+                ctx, GGML_TYPE_I8, (int64_t) ((size_t) n_exp * sizeof(luce_lutvq_expert_desc)));
+        ggml_set_name(pad_idx, "blk.00.ffn_up_exps.lutvq_index");
+        std::memset(pad_idx->data, 0, ggml_nbytes(pad_idx));
+        gguf_add_tensor(g, pad_idx);
+    };
+
+    auto add_padded_f16_up_weight = [&]() {
+        ggml_tensor * pad_w = ggml_new_tensor_3d(ctx, GGML_TYPE_F16, (int) n_embd, (int) n_ff, (int) n_exp);
+        ggml_set_name(pad_w, "blk.00.ffn_up_exps.weight");
+        std::memset(pad_w->data, 0, ggml_nbytes(pad_w));
+        gguf_add_tensor(g, pad_w);
+    };
+
+    if (extra_padded_up_index_order < 0) add_padded_up_index();
+    if (extra_padded_f16_up_weight_order < 0) add_padded_f16_up_weight();
+    add_part("blk.0",         "ffn_gate_exps", (int) n_embd, (int) n_ff, (int) n_exp, bad_codes_offset);
+    add_part(up_layer_prefix, "ffn_up_exps",   (int) n_embd, (int) n_ff, up_n_experts, 0);
+    add_part("blk.0",         "ffn_down_exps", down_in_dim,  (int) n_embd, (int) n_exp, 0);
+    if (extra_padded_up_index_order > 0) add_padded_up_index();
+    if (extra_padded_f16_up_weight_order > 0) add_padded_f16_up_weight();
+
+    const std::string path = make_temp_gguf_path("lutvq_prealloc");
+    gguf_write_to_file(g, path.c_str(), /*only_meta=*/false);
+    gguf_free(g);
+    ggml_free(ctx);
+    return path;
+}
+
+static void test_loader_lutvq_prealloc_geometry_validation(ggml_backend_t backend) {
+    std::fprintf(stderr, "  test_loader_lutvq_prealloc_geometry_validation ...");
+
+    TargetLoadPlan plan;
+    plan.expert_metadata_only = true;
+
+    // 1. Consistent 4/4/4 model geometry passes pre-alloc validation and populates metadata.
+    {
+        const std::string p = write_deepseek4_lutvq_fixture(4, 256, 0, 1);
+        DeepSeek4Weights w;
+        const bool ok = load_deepseek4_gguf_partial(p, backend, plan, w);
+        TEST_ASSERT_MSG(ok, luce_last_error());
+        TEST_ASSERT(w.layers.size() == 1);
+        TEST_ASSERT(w.layers[0].lutvq[0].expert_codes_bytes.size() == 4u);
+        TEST_ASSERT(w.layers[0].lutvq[1].expert_codes_bytes.size() == 4u);
+        TEST_ASSERT(w.layers[0].lutvq[2].expert_codes_bytes.size() == 4u);
+        free_deepseek4_weights(w);
+        unlink(p.c_str());
+    }
+
+    // 2. Inconsistent expert count (4/3/4 vs model n_expert=4) is rejected pre-alloc.
+    {
+        const std::string p = write_deepseek4_lutvq_fixture(3, 256, 0, 1);
+        DeepSeek4Weights w;
+        TEST_ASSERT(!load_deepseek4_gguf_partial(p, backend, plan, w));
+        TEST_ASSERT_MSG(std::string(luce_last_error()).find("model geometry") != std::string::npos,
+                        luce_last_error());
+        free_deepseek4_weights(w);
+        unlink(p.c_str());
+    }
+
+    // 3. Mismatched projection dimension (down in_dim=512 != n_ff_exp=256) is rejected pre-alloc.
+    {
+        const std::string p = write_deepseek4_lutvq_fixture(4, 512, 0, 1);
+        DeepSeek4Weights w;
+        TEST_ASSERT(!load_deepseek4_gguf_partial(p, backend, plan, w));
+        TEST_ASSERT_MSG(std::string(luce_last_error()).find("model geometry") != std::string::npos,
+                        luce_last_error());
+        free_deepseek4_weights(w);
+        unlink(p.c_str());
+    }
+
+    // 4. Unaligned codes_offset (64 != 0 mod 256) is rejected pre-alloc.
+    {
+        const std::string p = write_deepseek4_lutvq_fixture(4, 256, 64, 1);
+        DeepSeek4Weights w;
+        TEST_ASSERT(!load_deepseek4_gguf_partial(p, backend, plan, w));
+        free_deepseek4_weights(w);
+        unlink(p.c_str());
+    }
+
+    // 5. Invalid q256_signs (0 instead of +/-1) is rejected pre-alloc.
+    {
+        const std::string p = write_deepseek4_lutvq_fixture(4, 256, 0, 0);
+        DeepSeek4Weights w;
+        TEST_ASSERT(!load_deepseek4_gguf_partial(p, backend, plan, w));
+        free_deepseek4_weights(w);
+        unlink(p.c_str());
+    }
+
+    // 6. Unsupported LUT-VQ tensor role (token_embd.weight) is rejected pre-alloc,
+    //    and CpuEmbedder::embed refuses GGML_TYPE_LUCE_LUTVQ cleanly without abort.
+    {
+        const std::string p = write_deepseek4_lutvq_fixture(4, 256, 0, 1, "blk.0", /*lutvq_tok_embd=*/true);
+        DeepSeek4Weights w;
+        TargetLoadPlan full_plan;
+        TEST_ASSERT(!load_deepseek4_gguf_partial(p, backend, full_plan, w));
+        TEST_ASSERT_MSG(std::string(luce_last_error()).find("unsupported or noncanonical") != std::string::npos,
+                        luce_last_error());
+        TEST_ASSERT(w.buf == nullptr);
+        free_deepseek4_weights(w);
+        unlink(p.c_str());
+
+        CpuEmbedder emb;
+        uint8_t dummy[16] = {};
+        emb.tok_embd_bytes = dummy;
+        emb.tok_embd_type  = GGML_TYPE_LUCE_LUTVQ;
+        emb.n_embd         = 256;
+        emb.n_vocab        = 1;
+        emb.row_bytes      = 2;
+        int32_t id = 0;
+        float out_row[256] = {};
+        TEST_ASSERT(!emb.embed(&id, 1, out_row));
+    }
+
+    // 7. Noncanonical zero-padded layer name (blk.00.ffn_up_exps.weight) is rejected pre-alloc.
+    {
+        const std::string p = write_deepseek4_lutvq_fixture(3, 256, 0, 1, "blk.00");
+        DeepSeek4Weights w;
+        TargetLoadPlan full_plan;
+        TEST_ASSERT(!load_deepseek4_gguf_partial(p, backend, full_plan, w));
+        TEST_ASSERT_MSG(std::string(luce_last_error()).find("unsupported or noncanonical") != std::string::npos,
+                        luce_last_error());
+        TEST_ASSERT(w.buf == nullptr);
+        free_deepseek4_weights(w);
+        unlink(p.c_str());
+    }
+
+    // 8. Coexisting canonical and zero-padded I8 companions (blk.0.* + blk.00.*) are rejected pre-alloc in both orders.
+    for (int order : {-1, 1}) {
+        const std::string p = write_deepseek4_lutvq_fixture(4, 256, 0, 1, "blk.0", false, order);
+        DeepSeek4Weights w;
+        TargetLoadPlan full_plan;
+        TEST_ASSERT(!load_deepseek4_gguf_partial(p, backend, full_plan, w));
+        TEST_ASSERT_MSG(std::string(luce_last_error()).find("unsupported or noncanonical") != std::string::npos,
+                        luce_last_error());
+        TEST_ASSERT(w.buf == nullptr);
+        free_deepseek4_weights(w);
+        unlink(p.c_str());
+    }
+
+    // 9. Coexisting canonical LUT-VQ weight and zero-padded F16 weight (blk.00.ffn_up_exps.weight)
+    //    are rejected pre-alloc in both orders so noncanonical weights cannot shadow LUT-VQ weights.
+    for (int order : {-1, 1}) {
+        const std::string p = write_deepseek4_lutvq_fixture(4, 256, 0, 1, "blk.0", false, 0, order);
+        DeepSeek4Weights w;
+        TargetLoadPlan full_plan;
+        TEST_ASSERT(!load_deepseek4_gguf_partial(p, backend, full_plan, w));
+        TEST_ASSERT_MSG(std::string(luce_last_error()).find("noncanonical routed expert weight") != std::string::npos,
+                        luce_last_error());
+        TEST_ASSERT(w.buf == nullptr);
+        free_deepseek4_weights(w);
+        unlink(p.c_str());
+    }
+
+    std::fprintf(stderr, g_failures ? " done\n" : " ok\n");
+}
 
 static void test_image_bias_loader_opt_in_contract(ggml_backend_t backend) {
     std::fprintf(stderr, "  test_image_bias_loader_opt_in_contract ...");
@@ -9618,6 +9872,7 @@ int main(int argc, char ** argv) {
     test_loader_rejects_invalid_compress_ratio_type(backend);
     test_loader_reads_tokenizer_special_ids(backend);
     test_loader_rejects_truncated_tensor_data(backend);
+    test_loader_lutvq_prealloc_geometry_validation(backend);
     test_image_bias_loader_opt_in_contract(backend);
     test_image_batch_admission_before_execution(backend);
     test_image_storage_admission_metadata();

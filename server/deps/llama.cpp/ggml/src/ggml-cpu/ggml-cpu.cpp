@@ -431,6 +431,18 @@ static bool ggml_backend_cpu_device_supports_op(ggml_backend_dev_t dev, const st
         return true;
     }
 
+    // GGML_TYPE_LUCE_LUTVQ (108) decodes via GPU-side companion slabs and has
+    // no CPU compute kernels (CPU vec_dot is null; generic to_float/from_float
+    // are unsupported).
+    if (op->type == GGML_TYPE_LUCE_LUTVQ) {
+        return false;
+    }
+    for (int i = 0; i < GGML_MAX_SRC; ++i) {
+        if (op->src[i] && op->src[i]->type == GGML_TYPE_LUCE_LUTVQ) {
+            return false;
+        }
+    }
+
     // check extra buffer types
     // note: only the first sources are checked for extra buffer types to reduce overhead, increase if necessary
     for (int i = 0; i < 4; i++) {

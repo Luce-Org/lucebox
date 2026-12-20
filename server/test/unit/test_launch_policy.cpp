@@ -830,6 +830,19 @@ struct LaunchPolicyFixture : CommonFixture {
         const CardProfiles ds41 = card_profiles("deepseek-v4.1-flash");
         CHECK(ds41.find("ds41-lucebox") == ds41.find("ds41-halo"));
         CHECK(ds41.find("ds41-lucebox")->name == "ds41-halo");
+        // luceds41-128g is the dedicated resident profile for GGML_TYPE_LUCE_LUTVQ:
+        // it keeps dual-GPU R9700 + Strix Halo placement without SSD streaming
+        // placement files, router biases, or protected-expert overrides.
+        const LaunchProfile * lutvq_prof = ds41.find("luceds41-128g");
+        CHECK(lutvq_prof != nullptr);
+        CHECK(profile_is_multi_gpu(*lutvq_prof));
+        const std::vector<std::string> lutvq_args = launch_profile_args(*lutvq_prof, {}, {}, /*by_default=*/false);
+        CHECK(contains_flag(lutvq_args, "--target-device"));
+        CHECK(contains_flag(lutvq_args, "--expert-device"));
+        CHECK(contains_flag(lutvq_args, "--peer-access"));
+        CHECK(!contains_flag(lutvq_args, "--ds4-expert-placement"));
+        CHECK(!contains_flag(lutvq_args, "--ds4-router-bias"));
+        CHECK(!contains_flag(lutvq_args, "--ds4-protected-experts"));
         // A card that is missing has no profiles; one that cannot be read is an error.
         CardProfiles none;
         std::string error;

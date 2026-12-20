@@ -208,6 +208,21 @@ struct DeepSeek4Layer {
     ggml_tensor * ffn_up_exps        = nullptr;  // [n_embd, n_ff_exp, n_expert]
     ggml_tensor * ffn_down_exps      = nullptr;  // [n_ff_exp, n_embd, n_expert]
 
+    // Optional Lucechip LUT-VQ companion tensors per part (0=gate, 1=up, 2=down)
+    struct LutVqPartTensors {
+        ggml_tensor * codes  = nullptr;  // 1D I8 raw 256B-aligned variable-size codes slab
+        ggml_tensor * index  = nullptr;  // 1D I8 [n_expert * 32] luce_lutvq_expert_desc array
+        ggml_tensor * lut_d8 = nullptr;  // [8, 1024, n_sg] I8 Direct LUT (optional)
+        ggml_tensor * lut_d4 = nullptr;  // [4, 1024, n_sg] I8 Direct LUT (optional)
+        ggml_tensor * lut_d2 = nullptr;  // [2, 1024, n_sg] I8 Direct LUT (optional)
+        // Exact per-expert 256B-aligned code bytes read from `lutvq_index` at load time
+        // so ownership fitting and image admission account for variable-mode experts exactly.
+        std::vector<uint64_t> expert_codes_bytes;
+        // Exact replicated per-owner LUT + Q256 signs overhead bytes for this projection.
+        uint64_t fixed_lut_bytes = 0;
+    };
+    LutVqPartTensors lutvq[3];
+
     // Shared expert
     ggml_tensor * ffn_gate_shexp     = nullptr;  // [n_embd, n_ff_exp]
     ggml_tensor * ffn_up_shexp       = nullptr;  // [n_embd, n_ff_exp]
@@ -237,6 +252,7 @@ struct DeepSeek4Weights {
     ggml_tensor * tok_embd       = nullptr;  // [n_embd, n_vocab]
     ggml_tensor * out_norm       = nullptr;  // [n_embd]
     ggml_tensor * output         = nullptr;  // [n_embd, n_vocab]
+    ggml_tensor * lutvq_q256_signs = nullptr; // [256] I8 Rademacher signs (optional, LUT-VQ)
 
     // Output HC (final residual stream merge before lm_head)
     ggml_tensor * output_hc_fn    = nullptr;  // [n_hc * n_embd, hc_mix_dim]
@@ -1178,12 +1194,14 @@ bool rematerialize_deepseek4_moe_hybrid_hot_experts(
     std::string *               err = nullptr);
 
 // Attach each compact GPU owner tensor to the learned decode-table rows for
-// the global experts stored in that tensor.
+// the global experts stored in that tensor. Pass `register_cold = false` on
+// target-only reinstates where cold stacks stayed resident and registered.
 bool register_deepseek4_moe_hybrid_mix_tables(
     const std::string &         path,
     const DeepSeek4Weights &    w,
     MoeHybridStorage &          storage,
-    std::string *               err = nullptr);
+    std::string *               err = nullptr,
+    bool                        register_cold = true);
 
 // Snapshot
 struct DeepSeek4Snapshot {

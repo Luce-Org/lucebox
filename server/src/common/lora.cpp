@@ -121,7 +121,8 @@ bool is_supported_lora_src_type(ggml_type t) {
     }
     // Codebook-dependent ROCmFPX mix types register an unconditionally aborting
     // generic to_float callback in ggml.c and cannot be row-dequantized on CPU.
-    if (t == GGML_TYPE_Q3_1_ROCMFP3_MIX || t == GGML_TYPE_Q2_1_ROCMFP2_MIX) {
+    if (t == GGML_TYPE_Q3_1_ROCMFP3_MIX || t == GGML_TYPE_Q2_1_ROCMFP2_MIX ||
+        t == GGML_TYPE_LUCE_LUTVQ) {
         return false;
     }
     const ggml_type_traits * tr = ggml_get_type_traits(t);

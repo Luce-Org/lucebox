@@ -1039,18 +1039,46 @@ static bool moe_q8_handoff_enabled() {
     return on;
 }
 
+static bool moe_proj_type_supports_aligned_ids(int ggml_t) {
+    if (ggml_t < 0) return true;
+    const ggml_type t = static_cast<ggml_type>(ggml_t);
+    return t != GGML_TYPE_LUCE_LUTVQ &&
+           t != GGML_TYPE_Q2_1_ROCMFP2_MIX &&
+           t != GGML_TYPE_Q3_1_ROCMFP3_MIX &&
+           t != GGML_TYPE_MXFP8;
+}
+
+static bool moe_owner_supports_aligned_ids(const MoeOwnerGraphSpec & owner) {
+    const auto proj_type = [](const ggml_tensor * w) -> int {
+        return w ? static_cast<int>(w->type) : -1;
+    };
+    return moe_proj_type_supports_aligned_ids(proj_type(owner.gate)) &&
+           moe_proj_type_supports_aligned_ids(proj_type(owner.up)) &&
+           moe_proj_type_supports_aligned_ids(proj_type(owner.gate_up)) &&
+           moe_proj_type_supports_aligned_ids(proj_type(owner.down));
+}
+
 static void align_moe_owner_routes(
         ggml_context * ctx,
         int n_tokens,
         MoeOwnerGraphSpec & owner) {
     if (!owner.available() || !owner.local_ids || n_tokens <= 1 ||
-        !moe_hybrid_graph_policy().align_shared_ids) {
+        !moe_hybrid_graph_policy().align_shared_ids ||
+        !moe_owner_supports_aligned_ids(owner)) {
         return;
     }
     owner.local_ids = ggml_ds4_moe_align_ids(ctx, owner.local_ids);
     if (owner.local_ids && owner.remap_nodes) {
         owner.remap_nodes->push_back(owner.local_ids);
     }
+}
+
+extern "C" bool ds4_moe_owner_allows_aligned_ids(
+        int gate_type, int up_type, int gate_up_type, int down_type) {
+    return moe_proj_type_supports_aligned_ids(gate_type) &&
+           moe_proj_type_supports_aligned_ids(up_type) &&
+           moe_proj_type_supports_aligned_ids(gate_up_type) &&
+           moe_proj_type_supports_aligned_ids(down_type);
 }
 
 // shared_rows: the rows of overlapping owners with batch-invariant products
@@ -1500,9 +1528,22 @@ bool build_moe_hybrid_ffn_graph(
     // skips its own quantization. Same kernel, same bytes: the result is unchanged.
     // Up to 8 tokens: every quantized type takes MMVQ there (decode, verify).
     ggml_tensor * inp_secondary = inp;
-    const ggml_tensor * secondary_w = secondary_owner.gate_up ? secondary_owner.gate_up : secondary_owner.gate;
-    if (moe_q8_handoff_enabled() && schedule_graph && secondary_owner.available() && secondary_w &&
-        ggml_is_quantized(secondary_w->type) && inp->type == GGML_TYPE_F32 &&
+    auto q8_handoff_weight_ok = [](const ggml_tensor * w) {
+        return w && ggml_is_quantized(w->type) &&
+               w->type != GGML_TYPE_LUCE_LUTVQ &&
+               w->type != GGML_TYPE_Q2_1_ROCMFP2_MIX &&
+               w->type != GGML_TYPE_Q3_1_ROCMFP3_MIX &&
+               w->type != GGML_TYPE_MXFP8;
+    };
+    // Require every projection that consumes `inp_secondary` (`gate_up`, or both
+    // `gate` and `up` when split) to support Q8_1 MMVQ handoff.
+    const bool secondary_q8_handoff_compat =
+        secondary_owner.gate_up
+            ? q8_handoff_weight_ok(secondary_owner.gate_up)
+            : (q8_handoff_weight_ok(secondary_owner.gate) &&
+               q8_handoff_weight_ok(secondary_owner.up));
+    if (moe_q8_handoff_enabled() && schedule_graph && secondary_owner.available() &&
+        secondary_q8_handoff_compat && inp->type == GGML_TYPE_F32 &&
         inp->ne[0] % 512 == 0 && inp->ne[1] == n_tokens && n_tokens <= 8) {
         ggml_tensor * src = ggml_is_contiguous(inp) ? inp : ggml_cont(ctx, inp);
         ggml_tensor * rows = ggml_new_tensor_2d(ctx, GGML_TYPE_Q8_1, inp->ne[0], n_tokens);
