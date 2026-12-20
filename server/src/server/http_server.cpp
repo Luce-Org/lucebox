@@ -1211,6 +1211,10 @@ SamplerCfg parse_request_sampler(const json & body,
         const auto * value = non_null_request_field(body, name);
         return value ? value->get<float>() : fallback;
     };
+    const auto nullable_int = [&body](const char * name, int fallback) {
+        const auto * value = non_null_request_field(body, name);
+        return value ? value->get<int>() : fallback;
+    };
     SamplerCfg sampler;
     sampler.temp = nullable_float(
         "temperature",
@@ -1218,7 +1222,7 @@ SamplerCfg parse_request_sampler(const json & body,
     const bool card = !defaults.greedy || sampler.temp > 0.0f;
     sampler.top_p = nullable_float(
         "top_p", card && defaults.has_top_p ? defaults.top_p : 1.0f);
-    sampler.top_k = body.value(
+    sampler.top_k = nullable_int(
         "top_k", card && defaults.has_top_k ? defaults.top_k : 0);
     const json * min_p_field = non_null_request_field(body, "min_p");
     if (!min_p_field && body.contains("extra_body") && body["extra_body"].is_object()) {
@@ -1240,14 +1244,15 @@ SamplerCfg parse_request_sampler(const json & body,
     // HuggingFace-style multiplicative repetition penalty (also used by
     // vLLM, llama.cpp, etc.). Accepts both "repetition_penalty" and the
     // shorter "rep_pen" for daemon compatibility.
-    sampler.rep_pen = body.value(
-        "repetition_penalty",
-        body.value("rep_pen",
-                   card && defaults.has_repetition_penalty
-                       ? defaults.repetition_penalty
-                       : 1.0f));
-    if (body.contains("rep_window")) {
-        sampler.rep_window = body["rep_window"].get<int>();
+    const json * rep_pen = non_null_request_field(body, "repetition_penalty");
+    if (!rep_pen) rep_pen = non_null_request_field(body, "rep_pen");
+    sampler.rep_pen = rep_pen
+        ? rep_pen->get<float>()
+        : (card && defaults.has_repetition_penalty
+               ? defaults.repetition_penalty
+               : 1.0f);
+    if (const auto * window = non_null_request_field(body, "rep_window")) {
+        sampler.rep_window = window->get<int>();
     }
     return sampler;
 }
@@ -1266,7 +1271,7 @@ void apply_no_thinking_sampler_defaults(const json & body,
     if (no_thinking.has_top_p && !non_null_request_field(body, "top_p")) {
         sampler.top_p = no_thinking.top_p;
     }
-    if (no_thinking.has_top_k && !body.contains("top_k")) {
+    if (no_thinking.has_top_k && !non_null_request_field(body, "top_k")) {
         sampler.top_k = no_thinking.top_k;
     }
     if (no_thinking.has_min_p) {
@@ -1280,7 +1285,8 @@ void apply_no_thinking_sampler_defaults(const json & body,
         sampler.pres_pen = no_thinking.presence_penalty;
     }
     if (no_thinking.has_repetition_penalty &&
-        !body.contains("repetition_penalty") && !body.contains("rep_pen")) {
+        !non_null_request_field(body, "repetition_penalty") &&
+        !non_null_request_field(body, "rep_pen")) {
         sampler.rep_pen = no_thinking.repetition_penalty;
     }
 }
@@ -7774,6 +7780,9 @@ void HttpServer::remember_agent_turn(
         const SseEmitter & emitter, int completion_tokens,
         bool visible_output_seen, bool client_disconnected,
         bool replay_cache) {
+    // A stop may split a token. The generated IDs would replay text the
+    // client never received, and a cancelled backend may not have kept it.
+    if (emitter.stop_hit()) return;
     ChatMessage codec_turn;
     const bool codec_turn_read = chat_codec_ && result.ok() && !client_disconnected &&
         remember_codec_turn(req, result.tokens, replay_cache ? nullptr : &turn_memory_, codec_turn);
@@ -8051,12 +8060,17 @@ void HttpServer::configure_generation_io(
             output.visible_output_seen = true;
             broadcast_token(text);
         }
-        if (!req.stream) return true;
+        // Even without a stream the backend needs to stop on the matching
+        // token. Use the emitter's UTF-8, thinking and tool state for both.
+        if (!req.stream && req.stop_sequences.empty()) return true;
 
-        for (const auto & chunk : emitter.emit_token(text, delivery == TokenDelivery::kThinkTag)) {
-            if (!send_job_bytes(job, chunk.data(), chunk.size())) {
-                output.client_disconnected = true;
-                return false;
+        const auto chunks = emitter.emit_token(text, delivery == TokenDelivery::kThinkTag);
+        if (req.stream) {
+            for (const auto & chunk : chunks) {
+                if (!send_job_bytes(job, chunk.data(), chunk.size())) {
+                    output.client_disconnected = true;
+                    return false;
+                }
             }
         }
         // Only ordinary text is checked against stop sequences — think-tag
@@ -8081,6 +8095,7 @@ std::unique_ptr<SseEmitter> HttpServer::make_sse_emitter(
         emitter->set_think_token_markers("[THINK]", "[/THINK]");
     }
     emitter->set_think_tags_are_tokens(think_tags_are_tokens());
+    emitter->set_bare_tool_name_call(config_.arch == "laguna");
     emitter->set_thinking_opt_in(req.thinking_opt_in);
     if (req.stream) {
         emitter->set_openai_stream_usage(openai_stream_include_usage(req.raw_body));
@@ -8407,6 +8422,13 @@ void HttpServer::process_job(ServerJob * job) {
         req, prepared, cache, result, completion_tokens,
         visible_output_seen, client_disconnected);
 
+    // Some backends report Cancelled when on_token returns false. Keep
+    // that result for cache cleanup, but a requested stop is HTTP success.
+    if (emitter.stop_hit() && !client_disconnected && result.error &&
+        result.error->code == GenerateErrorCode::Cancelled) {
+        result.succeed();
+    }
+
     auto log_done = [&]() {
         const auto done_at = std::chrono::steady_clock::now();
         const double elapsed_s =
@@ -8558,8 +8580,18 @@ void HttpServer::process_job(ServerJob * job) {
             }
         }
     } else if (!req.stream && !client_disconnected) {
-        const json response = build_non_streaming_response(
-            req, result, n_gen_cap, gen_timings, tokenizer_, emitter);
+        json response;
+        if (emitter.emit_token_count() > 0) {
+            // Stop detection already consumed the pieces. Count through the
+            // match even if the backend collected a different speculative tail.
+            const int total = emitter.stop_hit() ? completion_tokens : (int) result.tokens.size();
+            emitter.emit_finish(total, nullptr, n_gen_cap, is_eos);
+            response = build_non_streaming_response(
+                req, result, n_gen_cap, gen_timings, emitter_token_counts(emitter, total), emitter, &tokenizer_);
+        } else {
+            response = build_non_streaming_response(
+                req, result, n_gen_cap, gen_timings, tokenizer_, emitter);
+        }
         // The tool buffer is parsed while the response is built, so the flag is
         // only readable now.
         if (req.dropped_tool_call_out && emitter.dropped_tool_call()) {

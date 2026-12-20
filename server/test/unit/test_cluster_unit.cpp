@@ -40,6 +40,23 @@
 #include <string>
 #include <vector>
 
+#if !defined(_WIN32)
+// ClusterDenseModeHandshake drives DeepSeek4Backend's cluster runtime without
+// loading anything (no GPU), with private access as test_deepseek4_unit has.
+#include "cluster/cluster_comm.h"
+#include "cluster/cluster_identity.h"
+#include "deepseek4/deepseek4_cluster.h"
+#include "ggml-cpu.h"
+#include <condition_variable>
+#include <deque>
+#include <memory>
+#include <mutex>
+#include <random>
+#define private public
+#include "deepseek4/deepseek4_backend.h"
+#undef private
+#endif
+
 using namespace CppUnitTestFramework;
 using namespace luce::cluster;
 
@@ -550,6 +567,29 @@ TEST_CASE(ClusterUnitFixture, ClusterConfigValidate) {
     eight.size = kClusterMaxSize;
     eight.rank = kClusterMaxSize - 1;
     CHECK(eight.validate().empty());
+}
+
+// --cluster-dense-rank: rank 0 is the head and the only sampler, so it is the
+// only rank that can own the dense work; -1 (the default) is the matched pair.
+TEST_CASE(ClusterUnitFixture, ClusterConfigDenseRankIsZeroOrOff) {
+    ClusterConfig c;
+    c.size = 2;
+    c.rank = 1;
+    c.head_host = "10.0.0.1";
+    CHECK_EQUAL(c.dense_rank, -1);
+    CHECK(c.validate().empty());
+    for (int ok : {-1, 0}) {
+        ClusterConfig good = c;
+        good.dense_rank = ok;
+        CHECK(good.validate().empty());
+    }
+    for (int bad : {1, 2, -2}) {
+        ClusterConfig refused = c;
+        refused.dense_rank = bad;
+        const std::string why = refused.validate();
+        CHECK_FALSE(why.empty());
+        CHECK(why.find("--cluster-dense-rank") != std::string::npos);
+    }
 }
 
 TEST_CASE(ClusterUnitFixture, ClusterConfigParsers) {
@@ -1145,6 +1185,85 @@ TEST_CASE(ClusterUnitFixture, HeadGatherFailsWhenWorkerGone) {
     CHECK_FALSE(lp.head.gather(MsgType::RequestReport, 500, frames, &err));
     CHECK_FALSE(err.empty());
     lp.head.close();
+}
+
+namespace {
+
+// Placement hash of the matched pair below (size 2, uniform, the DeepSeek V4
+// Flash shape), printed by the same code built from 5e84c5d. A change to a
+// matched pair's Hello fails ClusterDenseModeHandshake.
+constexpr uint64_t kMatchedPairPlacementHash5e84c5d = 0x45ae677e74a185f1ull;
+
+ClusterConfig dense_mode_test_config(int rank, int dense_rank) {
+    ClusterConfig c;
+    c.size = 2;
+    c.rank = rank;
+    c.head_host = "127.0.0.1";
+    c.dense_rank = dense_rank;
+    return c;
+}
+
+// The placement hash a rank puts in its Hello: DeepSeek4Backend's own
+// cluster_placement_hash over the placement ds4_cluster_build_placement makes.
+uint64_t dense_mode_hello_hash(int rank, int dense_rank) {
+    luce::common::DeepSeek4Backend b{luce::common::DeepSeek4BackendConfig{}};
+    const ClusterConfig cfg = dense_mode_test_config(rank, dense_rank);
+    if (!b.set_cluster(&cfg, nullptr)) return 0;
+    luce::common::DeepSeek4Weights w;
+    w.n_layer = kLayers;
+    w.n_expert = kExperts;
+    w.n_expert_used = kTopK;
+    w.n_ff_exp = 2048;
+    w.n_embd = 4096;
+    w.n_head = 64;
+    w.n_out_group = 8;
+    std::string err;
+    if (!luce::common::ds4_cluster_build_placement(cfg, w, nullptr, *b.cluster_, &err)) return 0;
+    return b.cluster_placement_hash();
+}
+
+}  // namespace
+
+// --cluster-dense-rank 0 is part of the placement hash: the head refuses a
+// worker started without the head's flag (and the reverse) at the
+// handshake, before RCCL; a matched pair's hash is the 5e84c5d one; the
+// second set_cluster call refuses a changed flag.
+TEST_CASE(ClusterUnitFixture, ClusterDenseModeHandshake) {
+    const uint64_t matched0 = dense_mode_hello_hash(0, -1);
+    const uint64_t matched1 = dense_mode_hello_hash(1, -1);
+    const uint64_t dense0 = dense_mode_hello_hash(0, 0);
+    const uint64_t dense1 = dense_mode_hello_hash(1, 0);
+    REQUIRE(matched0 != 0 && dense0 != 0);
+    CHECK_EQUAL(matched0, kMatchedPairPlacementHash5e84c5d);
+    CHECK_EQUAL(matched1, matched0);
+    CHECK_EQUAL(dense1, dense0);
+    CHECK(dense0 != matched0);
+
+    struct Case { uint64_t head, worker; bool accepted; };
+    const Case cases[] = {
+        {dense0, matched1, false},    // head dense, worker matched
+        {matched0, dense1, false},    // head matched, worker dense
+        {dense0, dense1, true},
+        {matched0, matched1, true},
+    };
+    for (const Case & c : cases) {
+        LoopbackPair lp;
+        if (lp.port == 0) SKIP("no loopback port available");
+        lp.head_id = cluster_identity(0, 2, "/models/target.gguf", c.head);
+        const HelloMsg wid = cluster_identity(1, 2, "/models/target.gguf", c.worker);
+        CHECK_EQUAL(lp.handshake(wid), c.accepted);
+        if (!c.accepted) CHECK(lp.head_err.find("placement_hash mismatch") != std::string::npos);
+        lp.worker.close();
+        lp.head.close();
+    }
+
+    luce::common::DeepSeek4Backend b{luce::common::DeepSeek4BackendConfig{}};
+    b.backend_ = ggml_backend_cpu_init();
+    const ClusterConfig first = dense_mode_test_config(1, 0);
+    REQUIRE(b.set_cluster(&first, nullptr));
+    const ClusterConfig second = dense_mode_test_config(1, -1);
+    auto comm = create_loopback_cluster_comm(1, 2);
+    CHECK_FALSE(b.set_cluster(&second, comm.get()));
 }
 
 #endif  // !_WIN32

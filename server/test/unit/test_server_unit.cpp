@@ -76,6 +76,7 @@
 #include <stdexcept>
 #include <functional>
 #include <map>
+#include <optional>
 #include <string>
 #include <unordered_set>
 #include <type_traits>
@@ -7726,6 +7727,55 @@ TEST_CASE(ServerUnitFixture, test_parse_request_sampler_tells_no_seed_from_seed_
         {{"temperature", 1.0f}, {"seed", max_seed}}, defaults)) == max_seed);
 }
 
+TEST_CASE(ServerUnitFixture, test_parse_request_sampler_treats_explicit_null_as_omitted) {
+    SamplingDefaults defaults;
+    defaults.has_top_k = true;
+    defaults.top_k = 40;
+    defaults.has_repetition_penalty = true;
+    defaults.repetition_penalty = 1.2f;
+
+    const SamplerCfg from_defaults = parse_request_sampler({
+        {"top_k", nullptr},
+        {"repetition_penalty", nullptr},
+        {"rep_pen", nullptr},
+        {"rep_window", nullptr},
+    }, defaults);
+    TEST_ASSERT(from_defaults.top_k == 40);
+    TEST_ASSERT(std::fabs(from_defaults.rep_pen - 1.2f) < 0.001f);
+    TEST_ASSERT(from_defaults.rep_window == 256);
+
+    const SamplerCfg hard_defaults = parse_request_sampler({
+        {"top_k", nullptr},
+        {"repetition_penalty", nullptr},
+        {"rep_window", nullptr},
+    }, SamplingDefaults{});
+    TEST_ASSERT(hard_defaults.top_k == 0);
+    TEST_ASSERT(std::fabs(hard_defaults.rep_pen - 1.0f) < 0.001f);
+    TEST_ASSERT(hard_defaults.rep_window == 256);
+
+    // An explicit rep_pen still wins when repetition_penalty is null.
+    const SamplerCfg alias = parse_request_sampler({
+        {"repetition_penalty", nullptr},
+        {"rep_pen", 1.3f},
+    }, defaults);
+    TEST_ASSERT(std::fabs(alias.rep_pen - 1.3f) < 0.001f);
+
+    // Null fields also receive the no-thinking card backfill.
+    SamplingDefaults no_thinking;
+    no_thinking.has_top_k = true;
+    no_thinking.top_k = 32;
+    no_thinking.has_repetition_penalty = true;
+    no_thinking.repetition_penalty = 1.15f;
+    SamplerCfg backfilled = parse_request_sampler({
+        {"top_k", nullptr},
+        {"rep_pen", nullptr},
+    }, SamplingDefaults{});
+    apply_no_thinking_sampler_defaults(
+        {{"top_k", nullptr}, {"rep_pen", nullptr}}, no_thinking, backfilled);
+    TEST_ASSERT(backfilled.top_k == 32);
+    TEST_ASSERT(std::fabs(backfilled.rep_pen - 1.15f) < 0.001f);
+}
+
 TEST_CASE(ServerUnitFixture, test_parse_request_sampler_rejects_wrong_non_null_types) {
     for (const char * field : {"temperature", "top_p", "frequency_penalty",
                               "presence_penalty", "seed"}) {
@@ -9897,7 +9947,7 @@ TEST_CASE(ServerUnitFixture, test_normalize_tool_history_cache_boundaries_all_ap
     const json arguments = {{"path", "/a"}};
     const std::string raw = "Checking.\n<tool_call>RAW ORIGINAL TURN</tool_call>\n";
     for (const auto & [format, input] : tool_history_inputs(arguments)) {
-        ToolMemory memory(2);
+        ToolMemory memory(3);
         const auto check = [&](bool replayed) {
             const auto chat = normalize_chat_messages(input, format, memory);
             // Responses message + adjacent calls must stay one assistant turn,
@@ -9923,9 +9973,15 @@ TEST_CASE(ServerUnitFixture, test_normalize_tool_history_cache_boundaries_all_ap
         check(false);
         memory.remember({"call_a"}, raw);
         check(false);  // A partial hit must not erase the uncached call.
+        memory.remember({"call_b"}, raw);
+        check(false);  // Identical text from two turns is not a joint turn.
+        memory.remember({"call_a", "call_b", "call_c"}, raw);
+        check(false);  // The client omitted a call: don't put it back.
+        memory.remember({"call_b", "call_a"}, raw);
+        check(false);  // Call order matters, even though result order does not.
         memory.remember({"call_a", "call_b"}, raw);
         check(true);
-        memory.remember({"unrelated"}, "Other turn");
+        memory.remember({"other_a", "other_b"}, "Other turn");
         check(false);  // Eviction of either ID invalidates replay of the turn.
         memory.remember({"call_a"}, raw);
         memory.remember({"call_b"}, "A different turn.");
@@ -9955,6 +10011,46 @@ TEST_CASE(ServerUnitFixture, test_normalize_tool_history_cache_boundaries_all_ap
             TEST_ASSERT(chat[1].tool_calls[1].name == "finish");
         }
     }
+}
+
+TEST_CASE(ServerUnitFixture, test_tool_memory_evicts_and_replaces_whole_turns) {
+    ToolMemory memory(3);
+    memory.remember({"a", "b"}, "both calls");
+    memory.remember({"c"}, "third");
+    TEST_ASSERT(memory.lookup({"a", "b"}) == "both calls");
+    memory.remember({"d"}, "fourth");
+    TEST_ASSERT(memory.lookup({"c"}).empty());
+
+    // Misses must not promote the turn ahead of d.
+    TEST_ASSERT(memory.lookup({"a"}).empty());
+    TEST_ASSERT(memory.lookup({"b", "b"}).empty());
+    memory.remember({"e"}, "fifth");
+    TEST_ASSERT(memory.stats().current_entries == 2);
+    TEST_ASSERT(memory.lookup({"a", "b"}).empty());
+    TEST_ASSERT(memory.lookup({"d"}) == "fourth");
+
+    memory.remember({"d", "e"}, "together");
+    memory.remember({"e"}, "replacement");
+    TEST_ASSERT(memory.stats().current_entries == 1);
+    TEST_ASSERT(memory.lookup({"d"}).empty());
+    TEST_ASSERT(memory.lookup({"e"}) == "replacement");
+}
+
+TEST_CASE(ServerUnitFixture, test_tool_memory_budget_never_leaves_a_partial_turn) {
+    ToolMemory memory(3, 10);
+    memory.remember({"a", ""}, "missing");
+    memory.remember({"b", "b"}, "duplicate");
+    TEST_ASSERT(memory.stats().current_entries == 0);
+
+    // Eight bytes of text and two one-byte IDs fit exactly.
+    memory.remember({"a", "b"}, "12345678");
+    TEST_ASSERT(memory.stats().current_bytes == 10);
+    memory.remember({"c"}, "too large to cache");
+    TEST_ASSERT(memory.lookup({"a", "b"}) == "12345678");
+    memory.remember({"c"}, "new");
+    TEST_ASSERT(memory.stats().current_entries == 1);
+    TEST_ASSERT(memory.lookup({"b"}).empty());
+    TEST_ASSERT(memory.lookup({"c"}) == "new");
 }
 
 TEST_CASE(ServerUnitFixture, test_jinja_normalized_tool_history_structure_and_replay) {
@@ -20257,6 +20353,10 @@ TEST_CASE(ServerUnitFixture, test_response_error_maps_every_generation_code) {
         {GenerateErrorCode::DecodeFailed, 500},
         {GenerateErrorCode::InvalidSnapshotSlot, 500},
         {GenerateErrorCode::ModelParked, 503},
+        {GenerateErrorCode::Cancelled, 500},
+        {GenerateErrorCode::OutputBackpressure, 503},
+        {GenerateErrorCode::Overloaded, 503},
+        {GenerateErrorCode::ShuttingDown, 503},
         {GenerateErrorCode::BackendSpecific, 500},
     };
 
@@ -20265,12 +20365,19 @@ TEST_CASE(ServerUnitFixture, test_response_error_maps_every_generation_code) {
         TEST_ASSERT(!error.code.empty());
         TEST_ASSERT(!error.message.empty());
         TEST_ASSERT(error.code == generate_error_code(c.code));
+        TEST_ASSERT(error.code != "unknown_error");
         TEST_ASSERT(response_error_http_status(error) == c.status);
     }
 
     const ResponseError detailed = to_response_error(
         {GenerateErrorCode::DecodeFailed, "device execution failed"});
     TEST_ASSERT(detailed.message == "device execution failed");
+
+    const ResponseError overloaded = to_response_error(
+        {GenerateErrorCode::Overloaded, "too many requests"});
+    TEST_ASSERT(overloaded.kind == ResponseErrorKind::Unavailable);
+    TEST_ASSERT(overloaded.code == "overloaded");
+    TEST_ASSERT(overloaded.message == "too many requests");
 }
 
 TEST_CASE(ServerUnitFixture, test_response_error_nonstream_formats) {
@@ -20395,6 +20502,19 @@ TEST_CASE(ServerUnitFixture, test_normalize_handles_leading_whitespace_header) {
     std::string out = luce::common::normalize_system_for_cache(system_blocks);
     TEST_ASSERT(out.find("x-anthropic-billing-header:") == std::string::npos);
     TEST_ASSERT(out.find("Be concise.") != std::string::npos);
+}
+
+TEST_CASE(ServerUnitFixture, test_normalize_keeps_text_after_billing_header_in_block) {
+    const std::string text =
+        "x-anthropic-billing-header: session=S1 turn=4 ts=1749430000\nYou help with Rust.";
+    const json as_string = text;
+    const json as_blocks = json::array({
+        {{"type", "text"}, {"text", text}},
+    });
+    const std::string from_string = luce::common::normalize_system_for_cache(as_string);
+    const std::string from_blocks = luce::common::normalize_system_for_cache(as_blocks);
+    TEST_ASSERT(from_string == "You help with Rust.");
+    TEST_ASSERT(from_blocks == from_string);
 }
 
 // Session feedback overrides the static/curve ratio.
@@ -21202,6 +21322,7 @@ TEST_CASE(ServerUnitFixture, test_emitter_tool_only_bare_name_remains_zero_arg_c
         }
     });
     auto em = make_emitter(ApiFormat::OPENAI_CHAT, tools);
+    em.set_bare_tool_name_call(true);
     em.emit_start();
     em.emit_token("ping");
     em.emit_finish(1);
@@ -21212,6 +21333,28 @@ TEST_CASE(ServerUnitFixture, test_emitter_tool_only_bare_name_remains_zero_arg_c
         TEST_ASSERT(em.tool_calls()[0].arguments == "{}");
     }
     TEST_ASSERT(em.accumulated_text().empty());
+}
+
+// Without the stripped-Laguna protocol, a reply that happens to equal a
+// declared tool name is ordinary text, not a zero-argument tool call.
+TEST_CASE(ServerUnitFixture, test_emitter_plain_answer_equal_to_tool_name_stays_content) {
+    json tools = json::array({
+        {
+            {"type", "function"},
+            {"function", {
+                {"name", "ping"},
+                {"parameters", {{"type", "object"}, {"properties", json::object()}}}
+            }}
+        }
+    });
+    auto em = make_emitter(ApiFormat::OPENAI_CHAT, tools);
+    em.emit_start();
+    em.emit_token("ping");
+    const std::string wire = concat(em.emit_finish(1));
+    TEST_ASSERT(em.tool_calls().empty());
+    TEST_ASSERT(em.finish_reason() == "stop");
+    TEST_ASSERT(em.accumulated_text() == "ping");
+    TEST_ASSERT(wire.find("\"content\":\"ping\"") != std::string::npos);
 }
 
 // Under tool_choice "none" there is no call to recognise: a reply that is
@@ -21325,10 +21468,33 @@ TEST_CASE(ServerUnitFixture, test_ignore_eos_at_cap_finishes_as_length) {
 }
 
 #if !defined(_WIN32)  // socketpair()
+static std::string stop_sequence_response(HttpServer & server, int cap, bool anthropic,
+                                          bool stream, const std::string & stop) {
+    json body = {
+        {"model", "test"},
+        {"messages", json::array({{{"role", "user"}, {"content", "Say hello."}}})},
+        {"max_tokens", cap},
+        {"stream", stream},
+        {"chat_template_kwargs", {{"enable_thinking", false}}},
+        {"tool_checks", false},
+    };
+    body[anthropic ? "stop_sequences" : "stop"] = json::array({stop});
+    int sockets[2] = {-1, -1};
+    TEST_ASSERT(socketpair(AF_UNIX, SOCK_STREAM, 0, sockets) == 0);
+    TEST_ASSERT(SchedulerTestHarness::route(
+        server, sockets[0], anthropic ? "/v1/messages" : "/v1/chat/completions", body));
+    close(sockets[0]);
+    std::string wire;
+    char buf[4096];
+    for (ssize_t n; (n = read(sockets[1], buf, sizeof(buf))) > 0;) wire.append(buf, (size_t) n);
+    close(sockets[1]);
+    const size_t body_at = wire.find("\r\n\r\n");
+    TEST_ASSERT_MSG(body_at != std::string::npos, wire);
+    return wire.substr(body_at + 4);
+}
+
 // A non-streamed reply that matched a stop sequence ended there, as when streamed, even at
 // max_tokens: "stop", and the stream's "end_turn" for Anthropic, not "length" / "max_tokens".
-// The serial path cuts the reply at the stop sequence once generated, so the reply can run
-// on to the cap; under continuous batching the stop sequence can end on the cap token.
 TEST_CASE(ServerUnitFixture, test_nonstream_stop_sequence_at_cap_finishes_as_stop) {
     const std::string path = write_thinking_tool_tokenizer_fixture();
     Tokenizer tokenizer;
@@ -21338,9 +21504,7 @@ TEST_CASE(ServerUnitFixture, test_nonstream_stop_sequence_at_cap_finishes_as_sto
     struct Case { bool concurrent; bool anthropic; };
     for (const Case c : {Case{false, false}, Case{false, true}, Case{true, false}, Case{true, true}}) {
         const bool concurrent = c.concurrent, anthropic = c.anthropic;
-        // No end of turn: the reply runs to max_tokens.
-        const std::vector<int32_t> reply =
-            tokenizer.encode(concurrent ? "Hello END" : "Hello END and more text");
+        const auto reply = tokenizer.encode("Hello END");
         std::unique_ptr<MockBackend> backend_owner;
         if (concurrent) {
             auto seq_backend = std::make_unique<ScriptedReplySeqBackend>();
@@ -21361,27 +21525,8 @@ TEST_CASE(ServerUnitFixture, test_nonstream_stop_sequence_at_cap_finishes_as_sto
         HttpServer server(engine, tokenizer, config);
         TEST_ASSERT(SchedulerTestHarness::start_worker(server));
 
-        json body = {
-            {"model", "test"},
-            {"messages", json::array({{{"role", "user"}, {"content", "Say hello."}}})},
-            {"max_tokens", (int) reply.size()},
-            {"chat_template_kwargs", {{"enable_thinking", false}}},
-            {"tool_checks", false},
-        };
-        body[anthropic ? "stop_sequences" : "stop"] = json::array({"END"});
-        int sockets[2] = {-1, -1};
-        TEST_ASSERT(socketpair(AF_UNIX, SOCK_STREAM, 0, sockets) == 0);
-        TEST_ASSERT(SchedulerTestHarness::route(
-            server, sockets[0], anthropic ? "/v1/messages" : "/v1/chat/completions", body));
-        close(sockets[0]);
-        std::string wire;
-        char buf[4096];
-        ssize_t n = 0;
-        while ((n = read(sockets[1], buf, sizeof(buf))) > 0) wire.append(buf, (size_t) n);
-        close(sockets[1]);
-        const size_t body_at = wire.find("\r\n\r\n");
-        TEST_ASSERT_MSG(body_at != std::string::npos, wire);
-        const json response = json::parse(wire.substr(body_at + 4));
+        const json response = json::parse(stop_sequence_response(
+            server, (int) reply.size(), anthropic, false, "END"));
         const bool ok = anthropic
             ? response["stop_reason"] == "end_turn" && response["content"][0]["text"] == "Hello "
             : response["choices"][0]["finish_reason"] == "stop" &&
@@ -24740,6 +24885,102 @@ struct QueuedScriptedBackend : ScriptedReplyBackend {
 };
 
 }  // namespace
+
+#if !defined(_WIN32)
+TEST_CASE(ServerUnitFixture, test_serial_stop_sequence_ends_decode_before_cap) {
+    const auto path = write_thinking_tool_tokenizer_fixture();
+    Tokenizer tokenizer;
+    TEST_ASSERT(tokenizer.load_from_gguf(path.c_str()));
+    unlink(path.c_str());
+
+    // Inkling 2 and Qwen4Exp report Cancelled when emit() asks them to stop.
+    struct Backend : MockBackend {
+        std::vector<int32_t> reply;
+        size_t generated = 0;
+        std::optional<GenerateErrorCode> failure;
+
+        GenerateResult generate_impl(const GenerateRequest &, const DaemonIO & io) override {
+            GenerateResult result;
+            result.succeed();
+            for (const auto token : reply) {
+                result.tokens.push_back(token);
+                io.emit(token);
+                if (io.is_cancelled()) {
+                    result.fail(GenerateErrorCode::Cancelled);
+                    break;
+                }
+            }
+            generated = result.tokens.size();
+            if (failure) result.fail(*failure);
+            return result;
+        }
+    };
+    auto owner = std::make_unique<Backend>();
+    Backend & backend = *owner;
+    backend.reply = tokenizer.encode("Hello END and more text");
+    const int cap = (int) backend.reply.size();
+    const size_t through_stop = tokenizer.encode("Hello END").size();
+    LuceEngine engine(std::move(owner));
+    ServerConfig config;
+    config.arch = "qwen35";
+    config.max_ctx = 4096;
+    config.prefix_cache_cap = 0;
+    HttpServer server(engine, tokenizer, config);
+    TEST_ASSERT(SchedulerTestHarness::start_worker(server));
+
+    for (bool anthropic : {false, true}) {
+        const auto body = json::parse(stop_sequence_response(server, cap, anthropic, false, "END"));
+        CHECK(backend.generated == through_stop);
+        CHECK(!body.contains("error"));
+        if (body.contains("error")) continue;
+        CHECK(body["usage"][anthropic ? "output_tokens" : "completion_tokens"] == through_stop);
+        CHECK((anthropic ? body["content"][0]["text"] : body["choices"][0]["message"]["content"]) == "Hello ");
+    }
+
+    bool done = false;
+    const auto events = parse_chat_sse_payloads(stop_sequence_response(server, cap, false, true, "END"), &done);
+    CHECK(done && backend.generated == through_stop);
+    std::string content;
+    int stops = 0;
+    int usage = 0;
+    for (const auto & event : events) {
+        CHECK(!event.contains("error"));
+        if (event.contains("usage") && !event["usage"].is_null()) {
+            usage = event["usage"].at("completion_tokens");
+        }
+        if (!event.contains("choices") || event["choices"].empty()) continue;
+        const auto & choice = event["choices"][0];
+        content += choice["delta"].value("content", "");
+        if (choice["finish_reason"] == "stop") ++stops;
+    }
+    CHECK(content == "Hello " && stops == 1);
+    CHECK(usage == (int) through_stop);
+
+    const auto messages = parse_named_sse_events(stop_sequence_response(server, cap, true, true, "END"));
+    CHECK(backend.generated == through_stop);
+    CHECK(!messages.empty() && messages.back().first == "message_stop");
+    content.clear();
+    stops = 0;
+    for (const auto & [name, event] : messages) {
+        CHECK(name != "error");
+        if (name == "content_block_delta") content += event.at("delta").value("text", "");
+        if (name == "message_delta") {
+            CHECK(event.at("usage").at("output_tokens") == through_stop);
+            if (event.at("delta").at("stop_reason") == "end_turn") ++stops;
+        }
+    }
+    CHECK(content == "Hello " && stops == 1);
+
+    // No match: neither replay the text twice nor swallow backend errors.
+    const auto full = json::parse(stop_sequence_response(server, cap, false, false, "OTHER"));
+    CHECK(full["choices"][0]["message"]["content"] == "Hello END and more text");
+    CHECK(full["choices"][0]["finish_reason"] == "length");
+    backend.failure = GenerateErrorCode::Cancelled;
+    CHECK(json::parse(stop_sequence_response(server, cap, false, false, "OTHER")).contains("error"));
+    backend.failure = GenerateErrorCode::DecodeFailed;
+    CHECK(json::parse(stop_sequence_response(server, cap, false, false, "END"))["error"]["code"] == "decode_failed");
+}
+#endif
 
 // /v1/chat/completions with stream=true, tools, and tool_checks enabled
 // streams delta.reasoning_content live BEFORE the check gate completes, while

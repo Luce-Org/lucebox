@@ -65,6 +65,13 @@ struct ClusterConfig {
     std::string ib_hca;
     int         gid_index = -1;
 
+    // Heterogeneous "dense owner" split (--cluster-dense-rank). -1 keeps the
+    // matched-pair behavior: attention heads and the shared expert are split
+    // evenly across the ranks. 0 makes rank 0 (the head and only sampler) the
+    // sole dense owner (all attention heads, the whole shared expert); every
+    // other rank holds routed experts only and needs no secondary HIP device.
+    int dense_rank = -1;
+
     // Expert placement.
     PlacementSource placement_source = PlacementSource::Uniform;
     std::string     placement_file;      // when placement_source == File

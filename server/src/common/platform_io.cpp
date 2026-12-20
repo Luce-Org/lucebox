@@ -337,27 +337,25 @@ bool query_file_identity(const std::string & path, FileIdentity & out) {
 bool query_host_available_bytes(uint64_t & out) {
     out = 0;
 #if defined(__linux__)
-    bool found = false;
-    uint64_t bytes = 0;
-    if (FILE * f = std::fopen("/proc/meminfo", "r")) {
-        char line[256];
-        unsigned long long kb = 0;
-        while (std::fgets(line, sizeof(line), f)) {
-            if (std::sscanf(line, "MemAvailable: %llu kB", &kb) == 1) {
-                bytes = (uint64_t) kb << 10;
-                found = true;
-                break;
-            }
-        }
-        std::fclose(f);
-    }
     uint64_t room = 0;
-    if (ggml_cuda_uma_cgroup_room_bytes(&room)) {
-        bytes = found ? std::min(bytes, room) : room;
-        found = true;
+    const bool limited = ggml_cuda_uma_cgroup_room_bytes(&room);
+    std::string meminfo;
+    if (ggml_cuda_uma_read_meminfo(&meminfo)) {
+        std::string zoneinfo;
+        (void) ggml_cuda_uma_read_zoneinfo(&zoneinfo);
+        // Subtract pages trapped in MIGRATE_CMA (unusable by mlock/pinned host
+        // tiers and GPU GTT allocations), matching lucebox-memory-guard.
+        if (ggml_cuda_uma_available_bytes(
+                meminfo.c_str(), nullptr, limited ? &room : nullptr, &out,
+                zoneinfo.empty() ? nullptr : zoneinfo.c_str())) {
+            return true;
+        }
     }
-    out = bytes;
-    return found;
+    if (limited) {
+        out = room;
+        return true;
+    }
+    return false;
 #else
     return false;
 #endif

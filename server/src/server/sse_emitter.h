@@ -106,6 +106,12 @@ public:
         openai_include_usage_ = include_usage;
     }
 
+    // A stripped-Laguna zero-argument call is just the bare declared tool
+    // name (the <tool_call> wrapper is a special token removed before the
+    // emitter). Enable for that model family only; otherwise a plain reply
+    // equal to a tool name must remain text.
+    void set_bare_tool_name_call(bool on) { bare_tool_name_call_ = on; }
+
     // Emit the initial SSE events (role delta, message_start, etc.)
     // Returns the formatted SSE strings to send.
     std::vector<std::string> emit_start();
@@ -329,6 +335,7 @@ private:
     bool         think_tags_are_tokens_ = false;
     std::string  think_open_marker_;
     std::string  think_close_marker_;
+    bool         bare_tool_name_call_ = false;
     bool         tool_from_reasoning_ = false;
     bool         tool_buffer_in_reasoning_ = false;
     size_t       reasoning_think_close_pos_ = std::string::npos;
