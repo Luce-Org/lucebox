@@ -192,6 +192,16 @@ bool ggml_backend_cuda_qsa_supported(ggml_backend_t backend) {
 #endif
 }
 
+bool ggml_backend_cuda_is_rdna4(ggml_backend_t backend) {
+#if defined(GGML_USE_HIP)
+    return ggml_backend_is_cuda(backend) &&
+        GGML_CUDA_CC_IS_RDNA4(ggml_cuda_info().devices[ggml_backend_cuda_get_device_id(backend)].cc);
+#else
+    GGML_UNUSED(backend);
+    return false;
+#endif
+}
+
 extern "C" bool ggml_backend_cuda_set_mmvq_batch_invariant(bool enabled) {
     const bool previous = ggml_cuda_mmvq_batch_invariant_enabled;
     ggml_cuda_mmvq_batch_invariant_enabled = enabled;

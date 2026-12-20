@@ -32,12 +32,34 @@ namespace {
 constexpr float kPreNormEps  = 1e-5f;  // rms_norm_eps
 constexpr float kPostNormEps = 1e-8f;  // post_norm_eps
 
-// The fused RMS_NORM+MUL HIP path crashes on gfx1151 with this graph shape;
-// force an explicit cont copy between the two ops to keep them unfused.
+// When `unfused` is set, an explicit cont copy between the two ops keeps the
+// RMS_NORM->MUL chain (and norm+RoPE) from fusing.
 ggml_tensor * mg_norm_mul(ggml_context * ctx, ggml_tensor * x,
-                          ggml_tensor * w, float eps) {
+                          ggml_tensor * w, float eps, bool unfused = false) {
     ggml_tensor * n = ggml_rms_norm(ctx, x, eps);
-    return ggml_mul(ctx, ggml_cont(ctx, n), w);
+    return ggml_mul(ctx, unfused ? ggml_cont(ctx, n) : n, w);
+}
+
+// Bucketed K/V span for maskless causal attention (same ladder as qwen35):
+// the full-attention layers' view length only changes at bucket boundaries, so
+// the graph topology stays step-invariant inside a bucket.
+inline int muse_causal_kv_bucket(int win_len) {
+    if (win_len <= 0) return 256;
+    if (win_len <= 2048) return ((win_len + 255) / 256) * 256;
+    if (win_len <= 16384) return ((win_len + 1023) / 1024) * 1024;
+    return ((win_len + 2047) / 2048) * 2048;
+}
+
+// Weight-row stacking (Q||gate, gate|up) is bit-exact on RDNA4, where the
+// backend computes each output row independently of the weight's row count
+// (ggml_backend_cuda_row_stack_inexact). Other devices keep separate GEMMs.
+inline bool use_muse_weight_stack(ggml_backend_t backend) {
+    static const int force = [] {
+        const char * e = std::getenv("LUCE_MUSE_WEIGHT_STACKS");
+        return e ? std::atoi(e) : -1;
+    }();
+    if (force >= 0) return force != 0;
+    return ggml_backend_cuda_is_rdna4(backend);
 }
 
 namespace {
@@ -218,8 +240,23 @@ bool MuseGlimmerBackend::init() {
         return false;
     }
     ggml_backend_synchronize(backend_);  // ensure async weight copies completed
-    std::printf("[muse-glimmer] cache allocated (max_ctx=%d)\n",
-                cfg_.device.max_ctx);
+    // Fusions: the RMS_NORM->MUL (and NORMAL norm+RoPE) chain stays fusible
+    // on CUDA/HIP. LUCE_MUSE_NORM_FUSE overrides (0 restores the unfused path).
+    norm_fuse_ = ggml_backend_is_cuda(backend_);
+    if (const char * e = std::getenv("LUCE_MUSE_NORM_FUSE")) {
+        norm_fuse_ = std::atoi(e) != 0;
+    }
+    // Maskless causal flash attention (RDNA WMMA 'CAUS' contract): two or more
+    // query tokens (prefill chunks and DFlash verify) and an F16/Q8_0 KV cache.
+    maskless_causal_ = ggml_backend_cuda_qsa_supported(backend_) &&
+        (w_.head_dim == 128 || w_.head_dim == 256) &&
+        (w_.compute_type == GGML_TYPE_F16 || w_.compute_type == GGML_TYPE_Q8_0) &&
+        (w_.n_head % w_.n_head_kv == 0);
+    if (const char * e = std::getenv("LUCE_MUSE_MASKLESS_CAUSAL")) {
+        maskless_causal_ = std::atoi(e) != 0;
+    }
+    std::printf("[muse-glimmer] cache allocated (max_ctx=%d) norm_fuse=%d maskless_causal=%d\n",
+                cfg_.device.max_ctx, (int)norm_fuse_, (int)maskless_causal_);
 
     if (cfg_.draft_path && !load_decode_draft()) {
         std::fprintf(stderr, "[muse-glimmer] draft unavailable; AR only\n");
@@ -316,9 +353,11 @@ bool MuseGlimmerBackend::load_decode_draft() {
         }
     }
     dw_.n_target_layers = n_capture;
-    // The Muse drafter uses interleaved-pair (NORMAL) RoPE like the target;
-    // DraftWeights defaults to NEOX, which the generic loader never overrides.
-    dw_.rope_neox = false;
+    // DFlash2 drafters use NEOX (split-half) RoPE, the DraftWeights default:
+    // forcing the target's NORMAL RoPE on the drafter halves acceptance
+    // (measured on the R9700: 26% vs 46% mean, 20% vs 70% on predictable
+    // text). Keep NEOX; LUCE_MUSE_DRAFT_NORMAL=1 selects NORMAL for A/B.
+    dw_.rope_neox = std::getenv("LUCE_MUSE_DRAFT_NORMAL") == nullptr;
     if (std::getenv("LUCE_MUSE_NO_CONV")) dw_.conv_kernel_size = 0;
     // Muse Glimmer's DFlash2 drafter was trained with mask token 201818 and
     // its GGUF carries no dflash.mask_token_id metadata.
@@ -411,6 +450,13 @@ bool MuseGlimmerBackend::do_step(const float * embed, int n_tokens, int kv_start
     const int vocab  = w_.n_vocab;
     const int kv_len = kv_start + n_tokens;
     const int win    = w_.swa_window;
+    const bool maskless_causal = n_tokens >= 2 && maskless_causal_;
+    const bool norm_unfused = !norm_fuse_;
+    const bool use_weight_stacks = use_muse_weight_stack(backend_);
+    bool used_full = false, used_swa = false;
+    for (const auto & L : w_.layers) {
+        if (L.is_swa) used_swa = true; else used_full = true;
+    }
 
     // DFlash capture adds one copy (plus its views) per token per capture
     // layer; size the graph and tensor/metadata arena for the largest
@@ -447,7 +493,8 @@ bool MuseGlimmerBackend::do_step(const float * embed, int n_tokens, int kv_start
     ggml_set_input(kv_idxs);
 
     // Attention masks.
-    // Full-attention layers: plain causal for prefill, none for decode.
+    // Full-attention layers: maskless causal (RDNA WMMA 'CAUS' contract) when
+    // supported, else a per-step causal mask.
     // SWA layers: only the trailing sliding window is ever visible, so the
     // graph reads a window-sized K/V view instead of the whole cache. For a
     // single query token in that view every column is visible: no mask.
@@ -455,13 +502,23 @@ bool MuseGlimmerBackend::do_step(const float * embed, int n_tokens, int kv_start
     const int swa_view_len  = kv_len - swa_key_start;
     ggml_tensor * mask_full = nullptr;
     ggml_tensor * mask_swa  = nullptr;
+    ggml_tensor * causal_kv_start = nullptr;
     if (n_tokens > 1) {
-        mask_full = ggml_new_tensor_2d(ctx, GGML_TYPE_F16, kv_len, n_tokens);
-        ggml_set_name(mask_full, "mask_full");
-        ggml_set_input(mask_full);
-        mask_swa = ggml_new_tensor_2d(ctx, GGML_TYPE_F16, swa_view_len, n_tokens);
-        ggml_set_name(mask_swa, "mask_swa");
-        ggml_set_input(mask_swa);
+        if (!maskless_causal && used_full) {
+            mask_full = ggml_new_tensor_2d(ctx, GGML_TYPE_F16, kv_len, n_tokens);
+            ggml_set_name(mask_full, "mask_full");
+            ggml_set_input(mask_full);
+        }
+        if (used_swa) {
+            mask_swa = ggml_new_tensor_2d(ctx, GGML_TYPE_F16, swa_view_len, n_tokens);
+            ggml_set_name(mask_swa, "mask_swa");
+            ggml_set_input(mask_swa);
+        }
+    }
+    if (maskless_causal) {
+        causal_kv_start = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, 1);
+        ggml_set_name(causal_kv_start, "causal_kv_start");
+        ggml_set_input(causal_kv_start);
     }
 
     for (int il = 0; il < w_.n_layer; ++il) {
@@ -472,7 +529,12 @@ bool MuseGlimmerBackend::do_step(const float * embed, int n_tokens, int kv_start
             for (int k = 0; k < (int)cache_.capture_layer_ids.size(); ++k) {
                 static const int capture_shift = [] {
                     const char * s = std::getenv("LUCE_MUSE_CAPTURE_SHIFT");
-                    return s ? std::atoi(s) : 0;
+                    // The capture at the top of layer il holds the residual
+                    // after layer il-1; feeding the layer one earlier than the
+                    // raw target_layers list lifts draft acceptance (measured
+                    // on the R9700: 7 vs 8 steps on a number list, 13 vs 14 on
+                    // code). LUCE_MUSE_CAPTURE_SHIFT=0 restores the raw list.
+                    return s ? std::atoi(s) : -1;
                 }();
                 if (cache_.capture_layer_ids[k] + capture_shift != il) continue;
                 const size_t elt = ggml_element_size(cache_.target_feat);
@@ -503,20 +565,39 @@ bool MuseGlimmerBackend::do_step(const float * embed, int n_tokens, int kv_start
             }
         }
 
-        ggml_tensor * normed = mg_norm_mul(ctx, cur, L.attn_norm, kPreNormEps);
+        ggml_tensor * normed = mg_norm_mul(ctx, cur, L.attn_norm, kPreNormEps, norm_unfused);
         // Gate input is the post-attn-norm hidden state (llama.cpp muse-glimmer).
         ggml_tensor * attn_inp = normed;
 
-        ggml_tensor * Q = ggml_mul_mat(ctx, L.wq, normed);
+        ggml_tensor * Q = nullptr;
+        ggml_tensor * gate = nullptr;
+        // Packed Q|gate projection (the Qwen3.8-27B Q||gate weight): one GEMM
+        // over the adjacent wq|wqkv_gate rows on RDNA4 at verify widths where
+        // the backend computes each output row independently of the row count.
+        if (use_weight_stacks && L.wq_gate &&
+            ggml_backend_cuda_row_stack_inexact(backend_, L.wq_gate,
+                                                (int64_t) H * D, n_tokens) == nullptr) {
+            ggml_tensor * qg = ggml_mul_mat(ctx, L.wq_gate, normed);  // [2*q_dim, n_tokens]
+            Q = ggml_view_3d(ctx, qg, D, H, n_tokens,
+                             (size_t) D * ggml_element_size(qg), qg->nb[1], 0);
+            ggml_tensor * gate_view = ggml_view_2d(
+                ctx, qg, (int64_t) H * D, n_tokens, qg->nb[1],
+                (size_t) ((int64_t) H * D) * ggml_element_size(qg));
+            gate = ggml_cont_2d(ctx, gate_view, (int64_t) H * D, n_tokens);
+        } else {
+            Q = ggml_mul_mat(ctx, L.wq, normed);
+            Q = ggml_reshape_3d(ctx, Q, D, H, n_tokens);
+            gate = ggml_mul_mat(ctx, L.wqkv_gate, attn_inp);
+        }
+
         ggml_tensor * K = ggml_mul_mat(ctx, L.wk, normed);
         ggml_tensor * V = ggml_mul_mat(ctx, L.wv, normed);
 
-        Q = ggml_reshape_3d(ctx, Q, D, H, n_tokens);
         K = ggml_reshape_3d(ctx, K, D, Hk, n_tokens);
         V = ggml_reshape_3d(ctx, V, D, Hk, n_tokens);
 
-        Q = mg_norm_mul(ctx, Q, L.q_norm, kPreNormEps);
-        K = mg_norm_mul(ctx, K, L.k_norm, kPreNormEps);
+        Q = mg_norm_mul(ctx, Q, L.q_norm, kPreNormEps, norm_unfused);
+        K = mg_norm_mul(ctx, K, L.k_norm, kPreNormEps, norm_unfused);
 
         // RoPE only on sliding-window layers; full-attention layers have
         // rope_pattern=0 in llama.cpp's muse-glimmer (no positional encoding).
@@ -540,7 +621,10 @@ bool MuseGlimmerBackend::do_step(const float * embed, int n_tokens, int kv_start
         ggml_build_forward_expand(gf, ggml_set_rows(ctx, cache_.v[il], V2d, kv_idxs));
 
         const int view_start = L.is_swa ? swa_key_start : 0;
-        const int view_len   = L.is_swa ? swa_view_len  : kv_len;
+        const int view_len   = L.is_swa ? swa_view_len
+            : (maskless_causal
+                ? std::min(muse_causal_kv_bucket(kv_len), (int) cache_.k[il]->ne[1])
+                : kv_len);
         const size_t kv_row_bytes = ggml_row_size(cache_.k[il]->type, D * Hk);
         const size_t head_bytes   = ggml_row_size(cache_.k[il]->type, D);
         ggml_tensor * K_full = ggml_view_3d(ctx, cache_.k[il],
@@ -555,31 +639,57 @@ bool MuseGlimmerBackend::do_step(const float * embed, int n_tokens, int kv_start
         ggml_tensor * Qfa = ggml_permute(ctx, Q, 0, 2, 1, 3);
         Qfa = ggml_cont(ctx, Qfa);
 
+        const bool layer_maskless = maskless_causal && !L.is_swa;
         ggml_tensor * mask = L.is_swa ? mask_swa : mask_full;
-        ggml_tensor * attn = ggml_flash_attn_ext(ctx, Qfa, K_full, V_full,
-                                                  mask,
-                                                  1.0f / std::sqrt((float)D),
-                                                  0.0f, 0.0f);
+        ggml_tensor * attn = ggml_flash_attn_ext(
+            ctx, Qfa, K_full, V_full,
+            layer_maskless ? nullptr : mask,
+            1.0f / std::sqrt((float)D),
+            0.0f, 0.0f);
+        if (layer_maskless) {
+            // Maskless causal contract (fattn-rdna-wmma): 'CAUS' in
+            // op_params[4], causal start in src[6] (a device int).
+            attn->op_params[4] = 0x43415553;
+            attn->op_params[5] = 0;
+            attn->src[6] = causal_kv_start;
+        }
         ggml_tensor * attn_2d = ggml_reshape_2d(ctx, attn, (int64_t)H * D, n_tokens);
 
         // Output gate: sigmoid(W_gate @ normed) * attn_out, then o_proj.
-        ggml_tensor * gate = ggml_mul_mat(ctx, L.wqkv_gate, attn_inp);
         gate = ggml_sigmoid(ctx, gate);
         attn_2d = ggml_mul(ctx, attn_2d, gate);
 
         ggml_tensor * attn_out = ggml_mul_mat(ctx, L.wo, attn_2d);
-        ggml_tensor * post = mg_norm_mul(ctx, attn_out, L.attn_post_norm, kPostNormEps);
+        ggml_tensor * post = mg_norm_mul(ctx, attn_out, L.attn_post_norm, kPostNormEps, norm_unfused);
         ggml_tensor * ffn_inp = ggml_add(ctx, post, cur);
 
-        ggml_tensor * ffn_in = mg_norm_mul(ctx, ffn_inp, L.ffn_norm, kPreNormEps);
+        ggml_tensor * ffn_in = mg_norm_mul(ctx, ffn_inp, L.ffn_norm, kPreNormEps, norm_unfused);
 
-        ggml_tensor * gate_f = ggml_mul_mat(ctx, L.ffn_gate, ffn_in);
-        ggml_tensor * up = ggml_mul_mat(ctx, L.ffn_up, ffn_in);
-        // Use the GLU node so the HIP backend's paired gate/up + SwiGLU
-        // fusion (shared activation quantization, fused epilogue) applies.
-        ggml_tensor * ffn_act = ggml_glu_split(ctx, gate_f, up, GGML_GLU_OP_SWIGLU);
+        // Gate|up stack (the Qwen3.8-27B FFN row stack): one GEMM over the
+        // adjacent ffn_gate|ffn_up rows, split into row views the SwiGLU reads
+        // in place, where the backend computes output rows independently of
+        // the weight's row count.
+        ggml_tensor * ffn_act = nullptr;
+        if (use_weight_stacks && L.ffn_gate_up &&
+            ggml_backend_cuda_row_stack_inexact(backend_, L.ffn_gate_up,
+                                                (int64_t) w_.n_ff, n_tokens) == nullptr) {
+            const int64_t n_ff = (int64_t) L.ffn_gate->ne[1];
+            ggml_tensor * gu = ggml_mul_mat(ctx, L.ffn_gate_up, ffn_in); // [2*n_ff, n_tokens]
+            ggml_tensor * gate_v = ggml_view_2d(
+                ctx, gu, n_ff, n_tokens, gu->nb[1], 0);
+            ggml_tensor * up_v = ggml_view_2d(
+                ctx, gu, n_ff, n_tokens, gu->nb[1],
+                (size_t) n_ff * ggml_element_size(gu));
+            ffn_act = ggml_swiglu_split(ctx, gate_v, up_v);
+        } else {
+            ggml_tensor * gate_f = ggml_mul_mat(ctx, L.ffn_gate, ffn_in);
+            ggml_tensor * up = ggml_mul_mat(ctx, L.ffn_up, ffn_in);
+            // Use the GLU node so the HIP backend's paired gate/up + SwiGLU
+            // fusion (shared activation quantization, fused epilogue) applies.
+            ffn_act = ggml_glu_split(ctx, gate_f, up, GGML_GLU_OP_SWIGLU);
+        }
         ggml_tensor * ffn_out = ggml_mul_mat(ctx, L.ffn_down, ffn_act);
-        ggml_tensor * ffn_post = mg_norm_mul(ctx, ffn_out, L.ffn_post_norm, kPostNormEps);
+        ggml_tensor * ffn_post = mg_norm_mul(ctx, ffn_out, L.ffn_post_norm, kPostNormEps, norm_unfused);
 
         cur = ggml_add(ctx, ffn_inp, ffn_post);
     }
@@ -593,20 +703,26 @@ bool MuseGlimmerBackend::do_step(const float * embed, int n_tokens, int kv_start
     } else {
         last_hidden = cur;
     }
-    ggml_tensor * normed_out = mg_norm_mul(ctx, last_hidden, w_.out_norm, kPreNormEps);
+    ggml_tensor * normed_out = mg_norm_mul(ctx, last_hidden, w_.out_norm, kPreNormEps, norm_unfused);
     ggml_tensor * logits = ggml_mul_mat(ctx, w_.output, normed_out);
-    if (w_.logit_scale != 1.0f) {
-        logits = ggml_scale(ctx, logits, w_.logit_scale);
-    }
-    if (w_.softcap > 0.0f) {
-        logits = ggml_scale(ctx, logits, 1.0f / w_.softcap);
-        logits = ggml_tanh(ctx, logits);
-        logits = ggml_scale(ctx, logits, w_.softcap);
+    const bool argmax_only = all_argmax && !all_logits;
+    // The logit scale and tanh softcap are monotonic, so the verify path's
+    // per-row argmax is unchanged without them (saves the transform passes
+    // over [vocab, n_tokens] every step). Full logits keep the transforms.
+    if (!argmax_only) {
+        if (w_.logit_scale != 1.0f) {
+            logits = ggml_scale(ctx, logits, w_.logit_scale);
+        }
+        if (w_.softcap > 0.0f) {
+            logits = ggml_scale(ctx, logits, 1.0f / w_.softcap);
+            logits = ggml_tanh(ctx, logits);
+            logits = ggml_scale(ctx, logits, w_.softcap);
+        }
     }
     ggml_set_output(logits);
     ggml_set_name(logits, "logits");
     ggml_tensor * argmax_t = nullptr;
-    if (all_argmax && !all_logits) {
+    if (argmax_only) {
         argmax_t = ggml_argmax(ctx, logits);
         ggml_set_name(argmax_t, "argmax_logits");
         ggml_set_output(argmax_t);
@@ -643,10 +759,6 @@ bool MuseGlimmerBackend::do_step(const float * embed, int n_tokens, int kv_start
 
     const ggml_fp16_t zero_h = ggml_fp32_to_fp16(0.0f);
     const ggml_fp16_t neg_inf_h = ggml_fp32_to_fp16(-INFINITY);
-    bool used_full = false, used_swa = false;
-    for (int il = 0; il < w_.n_layer; ++il) {
-        if (w_.layers[il].is_swa) used_swa = true; else used_full = true;
-    }
     if (mask_full && used_full) {
         std::vector<ggml_fp16_t> m((size_t)kv_len * n_tokens);
         for (int row = 0; row < n_tokens; ++row) {
@@ -672,6 +784,11 @@ bool MuseGlimmerBackend::do_step(const float * embed, int n_tokens, int kv_start
         }
         ggml_backend_tensor_set(mask_swa, m.data(), 0,
                                 sizeof(ggml_fp16_t) * m.size());
+    }
+    if (causal_kv_start) {
+        const int32_t causal_start = kv_start;
+        ggml_backend_tensor_set(causal_kv_start, &causal_start, 0,
+                                sizeof(causal_start));
     }
 
     auto st = ggml_backend_graph_compute(backend_, gf);
@@ -1121,8 +1238,10 @@ bool MuseGlimmerBackend::do_spec_decode(int committed, int32_t last_tok,
         }
         draft_tok[0] = last_tok;
         int verify_width = width_controller.next_width(q_len);
-        const int vw_limit = std::getenv("LUCE_MUSE_VERIFY_WIDTH")
-            ? std::atoi(std::getenv("LUCE_MUSE_VERIFY_WIDTH")) : 12;
+        // Default: verify the full drafted block (block 16), the widened draft
+        // horizon the Qwen3.8-27B profile uses. LUCE_MUSE_VERIFY_WIDTH caps it.
+        const char * vw_env = std::getenv("LUCE_MUSE_VERIFY_WIDTH");
+        const int vw_limit = vw_env ? std::atoi(vw_env) : q_len;
         if (vw_limit > 0) verify_width = std::min(verify_width, vw_limit);
         if ((int)draft_tok.size() > verify_width) {
             draft_tok.resize((size_t)verify_width);

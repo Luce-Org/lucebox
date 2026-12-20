@@ -202,10 +202,13 @@ bool load_muse_glimmer_model(const std::string & path,
         L.attn_norm      = ggml_new_tensor_1d(out.ctx, GGML_TYPE_F32, n_embd);
         L.attn_post_norm = ggml_new_tensor_1d(out.ctx, GGML_TYPE_F32, n_embd);
         L.wq        = ggml_new_tensor_2d(out.ctx, weight_type, n_embd, q_dim);
+        // Keep wqkv_gate adjacent to wq in the weight buffer: the graph runs
+        // the Q||gate pair as one stacked GEMM when the backend allows it
+        // (ggml_backend_cuda_row_stack_inexact).
+        L.wqkv_gate = ggml_new_tensor_2d(out.ctx, weight_type, n_embd, q_dim);
         L.wk        = ggml_new_tensor_2d(out.ctx, weight_type, n_embd, kv_dim);
         L.wv        = ggml_new_tensor_2d(out.ctx, weight_type, n_embd, kv_dim);
         L.wo        = ggml_new_tensor_2d(out.ctx, weight_type, q_dim, n_embd);
-        L.wqkv_gate = ggml_new_tensor_2d(out.ctx, weight_type, n_embd, q_dim);
         L.q_norm    = ggml_new_tensor_1d(out.ctx, GGML_TYPE_F32, out.head_dim);
         L.k_norm    = ggml_new_tensor_1d(out.ctx, GGML_TYPE_F32, out.head_dim);
         L.ffn_norm      = ggml_new_tensor_1d(out.ctx, GGML_TYPE_F32, n_embd);
@@ -310,10 +313,61 @@ bool load_muse_glimmer_model(const std::string & path,
         out.ctx = nullptr;
         return false;
     }
+    // Zero-copy row-stack aliases over adjacent weight pairs (Qwen3.8-27B
+    // glue fusions): wq|wqkv_gate and ffn_gate|ffn_up. An alias is created
+    // only when the two tensors share type/row width/row count and sit back
+    // to back in the weight buffer with no padding between them.
+    {
+        ggml_init_params sip{};
+        sip.mem_size = (size_t)(n_layer * 2 + 8) * ggml_tensor_overhead();
+        sip.no_alloc = true;
+        out.stack_ctx = ggml_init(sip);
+        const ggml_backend_buffer_type_t buft =
+            ggml_backend_buffer_get_type(out.buf);
+        auto make_stack = [&](ggml_tensor * first, ggml_tensor * second,
+                              const char * name) -> ggml_tensor * {
+            if (!out.stack_ctx || !first || !second) return nullptr;
+            if (first->type != second->type || first->ne[0] != second->ne[0] ||
+                first->ne[1] != second->ne[1]) return nullptr;
+            if (!ggml_is_contiguous(first) || !ggml_is_contiguous(second)) return nullptr;
+            const char * f = (const char *) first->data;
+            const char * s = (const char *) second->data;
+            if (!f || !s || s != f + ggml_nbytes(first)) return nullptr;
+            ggml_tensor * st = ggml_new_tensor_2d(
+                out.stack_ctx, first->type, first->ne[0],
+                first->ne[1] + second->ne[1]);
+            if (ggml_backend_buft_get_alloc_size(buft, st) != ggml_nbytes(st)) return nullptr;
+            ggml_set_name(st, name);
+            if (ggml_backend_tensor_alloc(out.buf, st, (void *) f) != GGML_STATUS_SUCCESS) {
+                return nullptr;
+            }
+            return st;
+        };
+        int n_gate_up = 0, n_qg = 0;
+        for (int il = 0; il < n_layer; il++) {
+            auto & L = out.layers[il];
+            char nm[96];
+            std::snprintf(nm, sizeof(nm), "blk.%d.wq_gate.stacked", il);
+            L.wq_gate = make_stack(L.wq, L.wqkv_gate, nm);
+            n_qg += L.wq_gate != nullptr;
+            std::snprintf(nm, sizeof(nm), "blk.%d.ffn_gate_up.stacked", il);
+            L.ffn_gate_up = make_stack(L.ffn_gate, L.ffn_up, nm);
+            n_gate_up += L.ffn_gate_up != nullptr;
+        }
+        if (n_qg > 0 || n_gate_up > 0) {
+            std::fprintf(stderr, "[muse-glimmer] weight stacks: Q||gate %d/%d, gate|up %d/%d\n",
+                         n_qg, n_layer, n_gate_up, n_layer);
+        }
+        if (n_qg == 0 && n_gate_up == 0 && out.stack_ctx) {
+            ggml_free(out.stack_ctx);
+            out.stack_ctx = nullptr;
+        }
+    }
     return true;
 }
 
 void free_muse_glimmer_model(MuseGlimmerWeights & w) {
+    if (w.stack_ctx) { ggml_free(w.stack_ctx); w.stack_ctx = nullptr; }
     if (w.buf) { ggml_backend_buffer_free(w.buf); w.buf = nullptr; }
     if (w.ctx) { ggml_free(w.ctx); w.ctx = nullptr; }
     // Release the CPU-embedding mmap and its pointers into it.

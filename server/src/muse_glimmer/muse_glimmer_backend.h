@@ -182,6 +182,8 @@ private:
 
     std::vector<float> last_logits_;
     ggml_backend_t snap_backend_ = nullptr;
+    bool           norm_fuse_ = false;      // expose RMS_NORM->MUL[->ROPE] to fusion
+    bool           maskless_causal_ = false;  // RDNA WMMA maskless causal attention
 };
 
 }  // namespace luce::common

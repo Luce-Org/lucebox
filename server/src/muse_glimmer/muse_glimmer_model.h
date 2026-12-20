@@ -46,6 +46,9 @@ struct MuseGlimmerLayer {
     ggml_tensor * ffn_gate       = nullptr;  // [hidden, ffn]
     ggml_tensor * ffn_up         = nullptr;  // [hidden, ffn]
     ggml_tensor * ffn_down       = nullptr;  // [ffn, hidden]
+    // Zero-copy row stacks over adjacent weights (Qwen3.8-27B glue fusions):
+    ggml_tensor * wq_gate        = nullptr;  // wq|wqkv_gate [hidden, 2*q_dim]
+    ggml_tensor * ffn_gate_up    = nullptr;  // ffn_gate|ffn_up [hidden, 2*ffn]
     bool          is_swa         = false;    // sliding-window layer
 };
 
@@ -54,6 +57,7 @@ struct MuseGlimmerWeights {
     // free_muse_glimmer_model(); never move-assign over a live instance
     // without freeing it first (park/unpark does this via the free call).
     ggml_context *        ctx     = nullptr;
+    ggml_context *        stack_ctx = nullptr;  // owns the stacked weight aliases
     ggml_backend_t        backend = nullptr;
     ggml_backend_buffer_t buf     = nullptr;
     ggml_type             weight_type  = GGML_TYPE_BF16;

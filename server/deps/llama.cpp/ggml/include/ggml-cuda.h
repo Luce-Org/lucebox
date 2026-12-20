@@ -469,6 +469,8 @@ enum ggml_cuda_qn_fusion {
 GGML_BACKEND_API size_t ggml_backend_cuda_get_qn_fusion_count(enum ggml_cuda_qn_fusion kind);
 // True when the QSA selected-attention kernels (qsa.cu) run on the backend's device: gfx1151 and RDNA4.
 GGML_BACKEND_API bool ggml_backend_cuda_qsa_supported(ggml_backend_t backend);
+// True when the backend's device is RDNA4 (gfx1201 family).
+GGML_BACKEND_API bool ggml_backend_cuda_is_rdna4(ggml_backend_t backend);
 // True when the backend's device runs GGML_CUDA_QN_MMVQ_TWIN (RDNA4).
 GGML_BACKEND_API bool ggml_backend_cuda_mmvq_twin_supported(ggml_backend_t backend);
 
