@@ -2339,6 +2339,37 @@ static bool ds4_parse_canonical_lutvq_weight_name(
     return false;
 }
 
+static bool ds4_parse_canonical_lutvq_companion_name(
+        const char * name,
+        uint32_t n_layer,
+        uint32_t * layer_out,
+        int * part_out,
+        int * role_out) {
+    if (!name) return false;
+    int li = -1;
+    if (!parse_block_tensor_name(name, li) || li < 0 || (uint32_t) li >= n_layer) {
+        return false;
+    }
+    static const char * k_part_prefix[3] = {
+        "ffn_gate_exps", "ffn_up_exps", "ffn_down_exps"
+    };
+    static const char * k_roles[5] = {
+        "codes", "index", "lut_d8", "lut_d4", "lut_d2"
+    };
+    for (int p = 0; p < 3; ++p) {
+        const std::string base = "blk." + std::to_string(li) + "." + k_part_prefix[p] + ".lutvq_";
+        for (int r = 0; r < 5; ++r) {
+            if (base + k_roles[r] == name) {
+                if (layer_out) *layer_out = (uint32_t) li;
+                if (part_out)  *part_out  = p;
+                if (role_out)  *role_out  = r;
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
 // Complete pre-allocation validation of all kept GGML_TYPE_LUCE_LUTVQ tensors and
 // their companion slabs (Q256 signs, descriptors, 256B-aligned code bounds, and
 // Direct INT8 LUTs) BEFORE allocating any GPU weight buffers.
@@ -2364,26 +2395,53 @@ static bool ds4_validate_lutvq_file_prealloc(
     };
     std::vector<LutVqTarget> lutvq_targets;
     std::vector<std::array<bool, 3>> seen(n_layer, std::array<bool, 3>{ false, false, false });
+    std::vector<std::array<std::array<bool, 5>, 3>> seen_comp(n_layer);
+    for (auto & layer_arr : seen_comp) {
+        for (auto & part_arr : layer_arr) part_arr.fill(false);
+    }
+    bool seen_signs = false;
 
     // 0. Inspect EVERY retained tensor in `allocs`: reject GGML_TYPE_LUCE_LUTVQ on
-    //    unsupported tensor roles (e.g. token_embd, dense/attn weights) and on
-    //    noncanonical names (e.g. zero-padded blk.00.*) BEFORE any GPU allocation.
+    //    unsupported tensor roles (e.g. token_embd, dense/attn weights), noncanonical
+    //    names (e.g. zero-padded blk.00.*), and noncanonical or duplicate LUT-VQ
+    //    companions BEFORE any GPU allocation.
     for (const auto & a : allocs) {
-        if (!a.tensor || a.tensor->type != GGML_TYPE_LUCE_LUTVQ) continue;
+        if (!a.tensor) continue;
         const char * tname = ggml_get_name(a.tensor);
-        uint32_t li = 0;
-        int part = -1;
-        if (!ds4_parse_canonical_lutvq_weight_name(tname, n_layer, &li, &part)) {
-            err_out = "lutvq pre-alloc: unsupported or noncanonical GGML_TYPE_LUCE_LUTVQ tensor: " +
-                      std::string(tname ? tname : "<null>");
-            return false;
+        if (a.tensor->type == GGML_TYPE_LUCE_LUTVQ) {
+            uint32_t li = 0;
+            int part = -1;
+            if (!ds4_parse_canonical_lutvq_weight_name(tname, n_layer, &li, &part)) {
+                err_out = "lutvq pre-alloc: unsupported or noncanonical GGML_TYPE_LUCE_LUTVQ tensor: " +
+                          std::string(tname ? tname : "<null>");
+                return false;
+            }
+            if (seen[li][(size_t) part]) {
+                err_out = "lutvq pre-alloc: duplicate GGML_TYPE_LUCE_LUTVQ tensor: " + std::string(tname);
+                return false;
+            }
+            seen[li][(size_t) part] = true;
+            lutvq_targets.push_back({ a.tensor, li, part });
+        } else if (tname && std::strcmp(tname, "luce.lutvq.q256_signs") == 0) {
+            if (seen_signs) {
+                err_out = "lutvq pre-alloc: duplicate luce.lutvq.q256_signs tensor";
+                return false;
+            }
+            seen_signs = true;
+        } else if (tname && std::strstr(tname, ".lutvq_") != nullptr) {
+            uint32_t li = 0;
+            int part = -1, role = -1;
+            if (!ds4_parse_canonical_lutvq_companion_name(tname, n_layer, &li, &part, &role)) {
+                err_out = "lutvq pre-alloc: unsupported or noncanonical LUT-VQ companion tensor: " +
+                          std::string(tname);
+                return false;
+            }
+            if (seen_comp[li][(size_t) part][(size_t) role]) {
+                err_out = "lutvq pre-alloc: duplicate LUT-VQ companion tensor: " + std::string(tname);
+                return false;
+            }
+            seen_comp[li][(size_t) part][(size_t) role] = true;
         }
-        if (seen[li][(size_t) part]) {
-            err_out = "lutvq pre-alloc: duplicate GGML_TYPE_LUCE_LUTVQ tensor: " + std::string(tname);
-            return false;
-        }
-        seen[li][(size_t) part] = true;
-        lutvq_targets.push_back({ a.tensor, li, part });
     }
     if (lutvq_targets.empty()) return true;
 
@@ -3509,21 +3567,19 @@ bool load_deepseek4_gguf_partial(const std::string & path,
         if (suffix == "ffn_up_exps.weight")        { L.ffn_up_exps = a.tensor; continue; }
         if (suffix == "ffn_down_exps.weight")      { L.ffn_down_exps = a.tensor; continue; }
         {
-            int lutvq_part = -1;
-            const char * lutvq_rest = nullptr;
-            if (suffix.rfind("ffn_gate_exps.lutvq_", 0) == 0) {
-                lutvq_part = 0; lutvq_rest = suffix.c_str() + sizeof("ffn_gate_exps.lutvq_") - 1;
-            } else if (suffix.rfind("ffn_up_exps.lutvq_", 0) == 0) {
-                lutvq_part = 1; lutvq_rest = suffix.c_str() + sizeof("ffn_up_exps.lutvq_") - 1;
-            } else if (suffix.rfind("ffn_down_exps.lutvq_", 0) == 0) {
-                lutvq_part = 2; lutvq_rest = suffix.c_str() + sizeof("ffn_down_exps.lutvq_") - 1;
-            }
-            if (lutvq_part >= 0 && lutvq_rest) {
-                if (std::strcmp(lutvq_rest, "codes") == 0)  { L.lutvq[lutvq_part].codes  = a.tensor; continue; }
-                if (std::strcmp(lutvq_rest, "index") == 0)  { L.lutvq[lutvq_part].index  = a.tensor; continue; }
-                if (std::strcmp(lutvq_rest, "lut_d8") == 0) { L.lutvq[lutvq_part].lut_d8 = a.tensor; continue; }
-                if (std::strcmp(lutvq_rest, "lut_d4") == 0) { L.lutvq[lutvq_part].lut_d4 = a.tensor; continue; }
-                if (std::strcmp(lutvq_rest, "lut_d2") == 0) { L.lutvq[lutvq_part].lut_d2 = a.tensor; continue; }
+            uint32_t comp_li = 0;
+            int lutvq_part = -1, lutvq_role = -1;
+            if (ds4_parse_canonical_lutvq_companion_name(
+                    name, n_layer, &comp_li, &lutvq_part, &lutvq_role) &&
+                comp_li == (uint32_t) il) {
+                switch (lutvq_role) {
+                    case 0: L.lutvq[lutvq_part].codes  = a.tensor; continue;
+                    case 1: L.lutvq[lutvq_part].index  = a.tensor; continue;
+                    case 2: L.lutvq[lutvq_part].lut_d8 = a.tensor; continue;
+                    case 3: L.lutvq[lutvq_part].lut_d4 = a.tensor; continue;
+                    case 4: L.lutvq[lutvq_part].lut_d2 = a.tensor; continue;
+                    default: break;
+                }
             }
         }
         if (suffix == "ffn_gate_shexp.weight")     { L.ffn_gate_shexp = a.tensor; continue; }

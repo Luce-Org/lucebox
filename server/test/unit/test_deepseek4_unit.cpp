@@ -3214,7 +3214,8 @@ static std::string write_deepseek4_lutvq_fixture(
         uint64_t bad_codes_offset,
         int8_t bad_sign_val,
         const char * up_layer_prefix = "blk.0",
-        bool lutvq_tok_embd = false) {
+        bool lutvq_tok_embd = false,
+        int extra_padded_up_index_order = 0) {
     ggml_init_params ip{};
     ip.mem_size = 16u << 20;
     ip.mem_buffer = nullptr;
@@ -3301,9 +3302,19 @@ static std::string write_deepseek4_lutvq_fixture(
         gguf_add_tensor(g, lut8);
     };
 
+    auto add_padded_up_index = [&]() {
+        ggml_tensor * pad_idx = ggml_new_tensor_1d(
+                ctx, GGML_TYPE_I8, (int64_t) ((size_t) n_exp * sizeof(luce_lutvq_expert_desc)));
+        ggml_set_name(pad_idx, "blk.00.ffn_up_exps.lutvq_index");
+        std::memset(pad_idx->data, 0, ggml_nbytes(pad_idx));
+        gguf_add_tensor(g, pad_idx);
+    };
+
+    if (extra_padded_up_index_order < 0) add_padded_up_index();
     add_part("blk.0",         "ffn_gate_exps", (int) n_embd, (int) n_ff, (int) n_exp, bad_codes_offset);
     add_part(up_layer_prefix, "ffn_up_exps",   (int) n_embd, (int) n_ff, up_n_experts, 0);
     add_part("blk.0",         "ffn_down_exps", down_in_dim,  (int) n_embd, (int) n_exp, 0);
+    if (extra_padded_up_index_order > 0) add_padded_up_index();
 
     const std::string path = make_temp_gguf_path("lutvq_prealloc");
     gguf_write_to_file(g, path.c_str(), /*only_meta=*/false);
@@ -3400,6 +3411,19 @@ static void test_loader_lutvq_prealloc_geometry_validation(ggml_backend_t backen
     // 7. Noncanonical zero-padded layer name (blk.00.ffn_up_exps.weight) is rejected pre-alloc.
     {
         const std::string p = write_deepseek4_lutvq_fixture(3, 256, 0, 1, "blk.00");
+        DeepSeek4Weights w;
+        TargetLoadPlan full_plan;
+        TEST_ASSERT(!load_deepseek4_gguf_partial(p, backend, full_plan, w));
+        TEST_ASSERT_MSG(std::string(luce_last_error()).find("unsupported or noncanonical") != std::string::npos,
+                        luce_last_error());
+        TEST_ASSERT(w.buf == nullptr);
+        free_deepseek4_weights(w);
+        unlink(p.c_str());
+    }
+
+    // 8. Coexisting canonical and zero-padded I8 companions (blk.0.* + blk.00.*) are rejected pre-alloc in both orders.
+    for (int order : {-1, 1}) {
+        const std::string p = write_deepseek4_lutvq_fixture(4, 256, 0, 1, "blk.0", false, order);
         DeepSeek4Weights w;
         TargetLoadPlan full_plan;
         TEST_ASSERT(!load_deepseek4_gguf_partial(p, backend, full_plan, w));
