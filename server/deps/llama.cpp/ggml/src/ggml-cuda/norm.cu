@@ -310,14 +310,16 @@ void ggml_cuda_op_rms_norm_scale(ggml_backend_cuda_context & ctx, ggml_tensor * 
 //   sum = a + b            (written to sum_out; it is the next residual)
 //   dst = rms_norm(sum) * w
 // All of a, b, sum_out, dst are contiguous [ncols, R]; w is [ncols].
-template <int block_size>
+template <int block_size, bool do_q8 = false>
 static __global__ void add_rms_norm_mul_f32(const float * __restrict__ a,
                                             const float * __restrict__ b,
                                             float *       __restrict__ sum_out,
                                             float *       __restrict__ dst,
                                             const float * __restrict__ w,
                                             const int     ncols,
-                                            const float   eps) {
+                                            const float   eps,
+                                            block_q8_1 *  __restrict__ q8 = nullptr,
+                                            const int     ncols_q8 = 0) {
     const int64_t row = blockIdx.x;
     const int     tid = threadIdx.x;
 
@@ -339,6 +341,27 @@ static __global__ void add_rms_norm_mul_f32(const float * __restrict__ a,
     const float mean  = tmp / ncols;
     const float scale = rsqrtf(mean + eps);
 
+    if constexpr (do_q8) {
+        block_q8_1 * yrow = q8 + row * (ncols_q8 / QK8_1);
+        for (int col = tid; col < ncols_q8; col += block_size) {
+            float v = 0.0f;
+            if (col < ncols) {
+                v = scale * sum_out[col] * w[col];
+                dst[col] = v;
+            }
+            float amax = fabsf(v);
+            float sum  = v;
+            amax = warp_reduce_max<QK8_1>(amax);
+            sum  = warp_reduce_sum<QK8_1>(sum);
+            const float  d = amax / 127.0f;
+            const int8_t q = amax == 0.0f ? 0 : roundf(v / d);
+            yrow[col / QK8_1].qs[col % QK8_1] = q;
+            if (col % QK8_1 == 0) {
+                yrow[col / QK8_1].ds = make_half2(d, sum);
+            }
+        }
+        return;
+    }
     for (int col = tid; col < ncols; col += block_size) {
         dst[col] = scale * sum_out[col] * w[col];
     }
@@ -346,14 +369,26 @@ static __global__ void add_rms_norm_mul_f32(const float * __restrict__ a,
 
 static void add_rms_norm_mul_f32_cuda(const float * a, const float * b, float * sum_out, float * dst,
                                       const float * w, const int ncols, const int64_t nrows,
-                                      const float eps, cudaStream_t stream) {
+                                      const float eps, block_q8_1 * q8, const int ncols_q8,
+                                      cudaStream_t stream) {
     const dim3 blocks_num(nrows, 1, 1);
+    if (q8 != nullptr) {
+        GGML_ASSERT(ncols % QK8_1 == 0 && ncols_q8 % QK8_1 == 0 && ncols_q8 >= ncols);
+        if (ncols < 1024) {
+            const dim3 block_dims(256, 1, 1);
+            add_rms_norm_mul_f32<256, true><<<blocks_num, block_dims, 32 * sizeof(float), stream>>>(a, b, sum_out, dst, w, ncols, eps, q8, ncols_q8);
+        } else {
+            const dim3 block_dims(1024, 1, 1);
+            add_rms_norm_mul_f32<1024, true><<<blocks_num, block_dims, 32 * sizeof(float), stream>>>(a, b, sum_out, dst, w, ncols, eps, q8, ncols_q8);
+        }
+        return;
+    }
     if (ncols < 1024) {
         const dim3 block_dims(256, 1, 1);
-        add_rms_norm_mul_f32<256><<<blocks_num, block_dims, 32 * sizeof(float), stream>>>(a, b, sum_out, dst, w, ncols, eps);
+        add_rms_norm_mul_f32<256, false><<<blocks_num, block_dims, 32 * sizeof(float), stream>>>(a, b, sum_out, dst, w, ncols, eps);
     } else {
         const dim3 block_dims(1024, 1, 1);
-        add_rms_norm_mul_f32<1024><<<blocks_num, block_dims, 32 * sizeof(float), stream>>>(a, b, sum_out, dst, w, ncols, eps);
+        add_rms_norm_mul_f32<1024, false><<<blocks_num, block_dims, 32 * sizeof(float), stream>>>(a, b, sum_out, dst, w, ncols, eps);
     }
 }
 
@@ -821,7 +856,9 @@ void ggml_cuda_op_rms_norm_gated(ggml_backend_cuda_context & ctx, ggml_tensor * 
 void ggml_cuda_op_add_rms_norm_mul_fused(ggml_backend_cuda_context & ctx,
                                          ggml_tensor *               add_tensor,
                                          ggml_tensor *               rms_tensor,
-                                         ggml_tensor *               mul_tensor) {
+                                         ggml_tensor *               mul_tensor,
+                                         void *                      q8_out,
+                                         int                         ncols_q8) {
     const ggml_tensor * a = add_tensor->src[0];
     const ggml_tensor * b = add_tensor->src[1];
     const ggml_tensor * w = (mul_tensor->src[0] == rms_tensor) ? mul_tensor->src[1] : mul_tensor->src[0];
@@ -842,7 +879,8 @@ void ggml_cuda_op_add_rms_norm_mul_fused(ggml_backend_cuda_context & ctx,
 
     add_rms_norm_mul_f32_cuda((const float *) a->data, (const float *) b->data,
                               (float *) add_tensor->data, (float *) mul_tensor->data,
-                              (const float *) w->data, ncols, nrows, eps, ctx.stream());
+                              (const float *) w->data, ncols, nrows, eps,
+                              (block_q8_1 *) q8_out, ncols_q8, ctx.stream());
 }
 
 void ggml_cuda_op_rms_norm_fused_add(ggml_backend_cuda_context & ctx,

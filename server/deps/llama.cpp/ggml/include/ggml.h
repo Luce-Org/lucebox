@@ -3288,6 +3288,14 @@ extern "C" {
             struct ggml_tensor  * conv_state,
             int                   q_rows, int k_rows, int v_rows,
             struct ggml_tensor  * spec_conv);
+    GGML_API struct ggml_tensor * ggml_nemo_gdn_conv_split(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * qk_proj,
+            struct ggml_tensor  * v_proj,
+            struct ggml_tensor  * conv_w,
+            struct ggml_tensor  * conv_state,
+            int                   q_rows, int k_rows, int v_rows,
+            struct ggml_tensor  * spec_conv);
     GGML_API struct ggml_tensor * ggml_nemo_gdn_post(
             struct ggml_context * ctx,
             struct ggml_tensor  * gdn,

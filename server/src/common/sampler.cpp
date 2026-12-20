@@ -262,24 +262,44 @@ int sample_logits_chain(const float * logits_in,
     }
 
     thread_local std::vector<std::pair<float, int>> cand;
-    cand.resize((size_t) vocab);
-    for (int i = 0; i < vocab; i++) cand[(size_t) i] = {logits_in[i], i};
-
-    // cand[i] is still token i here.
-    apply_sampler_penalties(cfg, history, history_len, vocab,
-                            [&](int t) -> float & { return cand[(size_t) t].first; });
-
-    // Min-p: drop tokens whose softmax probability is below min_p times the
-    // peak probability. On pre-temperature logits that is logit < max + log(p)
-    // (llama.cpp and vLLM both filter raw logits this way). Filtering before
-    // top_k/top_p keeps the surviving candidates' order intact.
-    if (cfg.min_p > 0.0f) {
+    const bool has_penalties = history && history_len > 0 && cfg.rep_window > 0 &&
+        (cfg.rep_pen > 1.0f || cfg.freq_pen != 0.0f || cfg.pres_pen != 0.0f);
+    if (cfg.min_p > 0.0f && !has_penalties) {
+        // Fast exact min_p pre-filter: find max over contiguous floats and collect
+        // only surviving tokens instead of materializing/compacting all `vocab` pairs.
         float max_logit = -INFINITY;
-        for (const auto & c : cand) max_logit = std::max(max_logit, c.first);
+        for (int i = 0; i < vocab; i++) {
+            if (logits_in[i] > max_logit) max_logit = logits_in[i];
+        }
         const float threshold = max_logit + std::log(std::min(cfg.min_p, 1.0f));
-        cand.erase(std::remove_if(cand.begin(), cand.end(),
-                                  [&](const auto & c) { return c.first < threshold; }),
-                   cand.end());
+        cand.clear();
+        for (int i = 0; i < vocab; i++) {
+            const float v = logits_in[i];
+            if (v >= threshold) cand.emplace_back(v, i);
+        }
+        if (cand.empty() && vocab > 0) {
+            cand.emplace_back(logits_in[0], 0);
+        }
+    } else {
+        cand.resize((size_t) vocab);
+        for (int i = 0; i < vocab; i++) cand[(size_t) i] = {logits_in[i], i};
+
+        // cand[i] is still token i here.
+        apply_sampler_penalties(cfg, history, history_len, vocab,
+                                [&](int t) -> float & { return cand[(size_t) t].first; });
+
+        // Min-p: drop tokens whose softmax probability is below min_p times the
+        // peak probability. On pre-temperature logits that is logit < max + log(p)
+        // (llama.cpp and vLLM both filter raw logits this way). Filtering before
+        // top_k/top_p keeps the surviving candidates' order intact.
+        if (cfg.min_p > 0.0f) {
+            float max_logit = -INFINITY;
+            for (const auto & c : cand) max_logit = std::max(max_logit, c.first);
+            const float threshold = max_logit + std::log(std::min(cfg.min_p, 1.0f));
+            cand.erase(std::remove_if(cand.begin(), cand.end(),
+                                      [&](const auto & c) { return c.first < threshold; }),
+                       cand.end());
+        }
     }
 
     // Only sort/truncate when top_k or top_p actually need it. Softmax and the

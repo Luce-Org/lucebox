@@ -748,10 +748,18 @@ BatchEngine::DecodeOutput NemochonkBatchEngine::decode_ar(int slot, int32_t inpu
     }
     std::vector<float> logits, hidden;
     const bool want_hidden = s.mtp_ok;
+    const bool use_gpu_greedy =
+        gpu_argmax_enabled() &&
+        (!s.sampler.needs_logit_processing() ||
+         (s.sampler.top_k == 1 && s.sampler.rep_pen <= 1.0f &&
+          s.sampler.freq_pen == 0.0f && s.sampler.pres_pen == 0.0f &&
+          s.sampler.constraint == nullptr));
+    int32_t greedy_tok = -1;
     if (!nemochonk_graph_forward_ex(owner_.backend_, owner_.expert_backend_,
                                     owner_.sched_, owner_.w_, cache,
                                     pos, 1, embed.data(), false, want_hidden, false,
-                                    logits, hidden)) {
+                                    logits, hidden, false, nullptr,
+                                    use_gpu_greedy ? &greedy_tok : nullptr)) {
         out.failed = true;
         out.error = luce_last_error();
         return out;
@@ -773,13 +781,16 @@ BatchEngine::DecodeOutput NemochonkBatchEngine::decode_ar(int slot, int32_t inpu
         }
     }
     cache.cur_pos = pos + 1;
-    if (logits.size() != (size_t) owner_.w_.n_vocab) {
-        out.failed = true;
-        out.error = "missing decode logits";
-        return out;
+    int32_t tok = greedy_tok;
+    if (!use_gpu_greedy) {
+        if (logits.size() != (size_t) owner_.w_.n_vocab) {
+            out.failed = true;
+            out.error = "missing decode logits";
+            return out;
+        }
+        tok = sample_logits(logits.data(), owner_.w_.n_vocab,
+                            s.sampler, s.history, s.rng);
     }
-    const int32_t tok = sample_logits(logits.data(), owner_.w_.n_vocab,
-                                      s.sampler, s.history, s.rng);
     s.history.push_back(tok);
     s.pending = tok;
     out.token = tok;
@@ -838,12 +849,23 @@ BatchEngine::DecodeOutput NemochonkBatchEngine::decode_mtp(
         out.error = "embedding failed";
         return out;
     }
+    const bool use_gpu_greedy =
+        gpu_argmax_enabled() &&
+        owner_.w_.output_expert == nullptr &&
+        (!s.sampler.needs_logit_processing() ||
+         (s.sampler.top_k == 1 && s.sampler.rep_pen <= 1.0f &&
+          s.sampler.freq_pen == 0.0f && s.sampler.pres_pen == 0.0f &&
+          s.sampler.constraint == nullptr));
     std::vector<float> v_logits, v_hidden;
+    std::vector<int32_t> greedy_toks((size_t) T, -1);
     ggml_tensor * logits_t = nullptr;
     if (!nemochonk_graph_forward_ex(owner_.backend_, owner_.expert_backend_,
                                     owner_.sched_, owner_.w_, cache,
                                     pos, T, v_embed.data(), true, true, true,
-                                    v_logits, v_hidden, true, &logits_t)) {
+                                    v_logits, v_hidden,
+                                    !use_gpu_greedy,
+                                    use_gpu_greedy ? nullptr : &logits_t,
+                                    use_gpu_greedy ? greedy_toks.data() : nullptr)) {
         out.failed = true;
         out.error = luce_last_error();
         return out;
@@ -868,8 +890,9 @@ BatchEngine::DecodeOutput NemochonkBatchEngine::decode_mtp(
     bool broke = false;
     int32_t final_tok = -1;
     for (int i = 0; i < k; ++i) {
-        const float * row = fetch_row(i);
-        int32_t sampled = sample_logits(row, vocab, s.sampler, s.history, s.rng);
+        int32_t sampled = use_gpu_greedy
+            ? greedy_toks[(size_t) i]
+            : sample_logits(fetch_row(i), vocab, s.sampler, s.history, s.rng);
         s.history.push_back(sampled);
         new_tokens.push_back(sampled);
         final_tok = sampled;
@@ -886,8 +909,9 @@ BatchEngine::DecodeOutput NemochonkBatchEngine::decode_mtp(
         break;
     }
     if (!broke) {
-        const float * row = fetch_row(k);
-        int32_t sampled = sample_logits(row, vocab, s.sampler, s.history, s.rng);
+        int32_t sampled = use_gpu_greedy
+            ? greedy_toks[(size_t) k]
+            : sample_logits(fetch_row(k), vocab, s.sampler, s.history, s.rng);
         s.history.push_back(sampled);
         new_tokens.push_back(sampled);
         final_tok = sampled;
@@ -901,22 +925,19 @@ BatchEngine::DecodeOutput NemochonkBatchEngine::decode_mtp(
         return out;
     }
 
-    // MTP cache catch-up for the retained input prefix.
-    std::vector<int32_t> ct(vt.begin(), vt.begin() + retained);
-    std::vector<float> c_embed, c_hidden((size_t) n_embd * (size_t) retained, 0.0f);
-    if ((int) s.pending_h.size() == n_embd) {
-        std::memcpy(c_hidden.data(), s.pending_h.data(), sizeof(float) * (size_t) n_embd);
-    }
-    for (int r = 1; r < retained; ++r) {
-        std::memcpy(c_hidden.data() + (size_t) r * n_embd,
-                    v_hidden.data() + (size_t) (r - 1) * n_embd,
-                    sizeof(float) * (size_t) n_embd);
-    }
-    bool catch_ok = embed_tokens(ct.data(), retained, c_embed);
-    if (catch_ok) {
-        catch_ok = nemochonk_mtp_kv_update(owner_.backend_, owner_.expert_backend_,
-                                           owner_.kv_sched_, owner_.w_, cache,
-                                           pos, retained, c_embed.data(), c_hidden.data());
+    // MTP cache catch-up: position `pos` (r=0) was already written by
+    // nemochonk_mtp_draft(i=0) using the exact same (input_token, s.pending_h),
+    // so only refresh positions [pos + 1, pos + retained) with trunk hidden.
+    bool catch_ok = true;
+    if (retained > 1) {
+        const int n_up = retained - 1;
+        std::vector<float> c_embed;
+        catch_ok = embed_tokens(vt.data() + 1, n_up, c_embed);
+        if (catch_ok) {
+            catch_ok = nemochonk_mtp_kv_update(owner_.backend_, owner_.expert_backend_,
+                                               owner_.kv_sched_, owner_.w_, cache,
+                                               pos + 1, n_up, c_embed.data(), v_hidden.data());
+        }
     }
     if (!catch_ok) {
         s.mtp_ok = false;

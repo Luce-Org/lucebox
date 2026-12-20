@@ -67,6 +67,7 @@ bool NemochonkBackend::create_scheduler() {
                                     kNemochonkGraphNodes, /*parallel=*/true, /*op_offload=*/false);
         if (!s) return nullptr;
         ggml_backend_sched_set_n_copies(s, 1);
+        ggml_backend_sched_set_anchored_copies(s, true);
         ggml_backend_sched_set_late_cross_input_split(s, true);
         return s;
     };
@@ -150,8 +151,13 @@ bool NemochonkBackend::init() {
         std::fprintf(stderr, "[nemochonk] cache allocation failed (max_ctx=%d)\n", max_ctx);
         return false;
     }
-    chunk_ = cfg_.chunk > 0 ? cfg_.chunk : 512;
-    chunk_ = std::min(chunk_, 64);
+    chunk_ = cfg_.chunk > 0 ? cfg_.chunk : 1024;
+    if (const char * v = std::getenv("NEMOCHONK_PREFILL_CHUNK")) {
+        if (v[0]) {
+            const int ov = std::atoi(v);
+            if (ov > 0) chunk_ = ov;
+        }
+    }
     chunk_ = std::max(1, std::min(chunk_, cache_.max_ctx));
     mtp_depth_ = 0;
     mtp_spec_ok_ = false;

@@ -2,10 +2,14 @@
 #pragma once
 
 #include "nemochonk_internal.h"
+#include "common/pinned_stage.h"
 
 #include <cstdint>
 #include <unordered_map>
 #include <vector>
+
+struct ggml_backend_sched;
+typedef struct ggml_backend_sched * ggml_backend_sched_t;
 
 namespace luce::common {
 
@@ -58,16 +62,25 @@ struct NemochonkCache {
         ggml_tensor * in_mask = nullptr;
         ggml_tensor * in_pos = nullptr;
         ggml_tensor * out_logits = nullptr;
+        ggml_tensor * out_logits_expert = nullptr;
         ggml_tensor * out_hidden = nullptr;
         ggml_tensor * out_best = nullptr;
+        ggml_tensor * out_best_val = nullptr;
+        ggml_tensor * out_best_expert = nullptr;
+        ggml_tensor * out_best_val_expert = nullptr;
         ggml_tensor * out_pack = nullptr;
         std::vector<ggml_tensor *> expert_nodes;
         void * gallocr = nullptr;
+        ggml_backend_sched_t sched = nullptr;
         bool direct = false;
+        bool split_cached = false;
         bool sched_ready = false;
         int verify_mode = 0;
     };
     std::vector<StableCtx> stable_ctxs;
+    ggml_backend_t split_cpu = nullptr;  // CPU backend shared by cached split schedulers
+    PinnedStage io_stage;                // pinned host staging for target decode/verify I/O
+    PinnedStage io_stage_expert;         // pinned host staging for expert-side LM head logits
     // Which graph a scheduler is currently allocated for (to reuse allocations).
     std::unordered_map<const void *, const void *> sched_current;
 };

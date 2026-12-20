@@ -58,7 +58,8 @@ bool nemochonk_graph_forward_ex(ggml_backend_t target_backend,
                                 std::vector<float> & out_logits,
                                 std::vector<float> & out_hidden,
                                 bool lazy_logits = false,
-                                ggml_tensor ** out_logits_tensor = nullptr);
+                                ggml_tensor ** out_logits_tensor = nullptr,
+                                int32_t * out_greedy_tok = nullptr);
 
 // MTP draft layer: KV-only catch-up for `n_tokens` tokens at positions
 // [pos0, pos0+n_tokens), paired with the shifted hidden rows.

@@ -17,7 +17,7 @@
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-Apache_2.0-e8e8ed?style=for-the-badge&labelColor=090909" alt="Apache 2.0"></a>
 </p>
 
-Lucebox is an open-source inference engine for AMD's R9700 and Ryzen AI MAX+, on their own or together in one machine. It runs Qwen 4 (LuceQwen4 35B Fast), Qwen 3.8, DeepSeek V4 and V4.1 (1214 Fast), Inkling 2 Mini (LuceLoop 26B Fast), and MOSS-Image, and it generates faster than llama.cpp, Strata and DwarfStar on the same hardware. It's the engine inside every [Lucebox](https://www.lucebox.com/).
+Lucebox is an open-source inference engine for AMD's R9700 and Ryzen AI MAX+, on their own or together in one machine. It runs Qwen 4 (LuceQwen4 35B Fast), Qwen 3.8, Mistral 5 Nano (NemoChonk), DeepSeek V4 and V4.1 (1214 Fast), Inkling 2 Mini (LuceLoop 26B Fast), and MOSS-Image, and it generates faster than llama.cpp, Strata and DwarfStar on the same hardware. It's the engine inside every [Lucebox](https://www.lucebox.com/).
 
 <p align="center">
   <a href="https://www.lucebox.com/engine"><img src="assets/engine-head-to-head.png" alt="Lucebox against llama.cpp, Strata and DwarfStar: decode, prefill and image generation" width="100%" /></a>
@@ -28,7 +28,7 @@ Lucebox is an open-source inference engine for AMD's R9700 and Ryzen AI MAX+, on
 
 Lucebox is fast with:
 
-- Speculative decoding on every model: DFlash2 for Qwen 3.8 27B, MTP for Flash-Next and LuceQwen4 35B Fast, DSpark for DeepSeek and Inkling 2 Mini
+- Speculative decoding on every model: DFlash2 for Qwen 3.8 27B, MTP for Flash-Next, LuceQwen4 35B Fast and Mistral 5 Nano, DSpark for DeepSeek and Inkling 2 Mini
 - Two chips as one machine: attention, KV cache and the busiest experts on the R9700, the other experts on the Ryzen AI MAX+
 - Paged attention and continuous batching for several users
 - A prefix cache built for agents, up to 92.2% hit rate on [AgentX](https://github.com/Luce-Org/lucebox/pull/989)
@@ -40,7 +40,7 @@ and easy to use with:
 
 - OpenAI Chat Completions and Responses, and the Anthropic Messages API
 - Claude Code, Codex, OpenCode, Hermes, [OMP](https://omp.sh/), Pi, OpenClaw and Open WebUI, out of the box
-- Image input on Qwen 3.8 27B and DeepSeek V4 and V4.1, and image generation with MOSS-Image
+- Image input on Qwen 3.8 27B, Mistral 5 Nano, and DeepSeek V4 and V4.1, and image generation with MOSS-Image
 - Launch profiles for each model, picked from the GPUs it finds
 
 ## Models
@@ -54,6 +54,7 @@ and easy to use with:
 | [DeepSeek V4 Flash](server/docs/DS4.md) | Ryzen AI MAX+ | 27.9 tok/s | [target](https://huggingface.co/Lucebox/DeepSeek-V4-Flash-0731-ROCmFP3/blob/main/DeepSeek-V4-Flash-0731-ROCMFPX-MIX-STRIX.gguf), [drafter](https://huggingface.co/Lucebox/DeepSeek-V4-Flash-0731-DSpark-GGUF/blob/main/DeepSeek-V4-Flash-0731-DSpark-draft-Q4RMFP4-denseF16.gguf) |
 | [LuceLoop 26B Fast](share/model_cards/inkling-2-mini.json) *(built on Inkling 2 Mini)* | R9700 + Ryzen AI MAX+, R9700, or Ryzen AI MAX+ alone | 119.7 tok/s R9700 (up to 155.4 dual-GPU), 2,628 tok/s 110K prefill, 2x faster answers | [IQ4_NL](https://huggingface.co/Lucebox/LuceLoop-26B-Fast-GGUF/blob/main/LuceLoop-26B-Fast-IQ4_NL.gguf), [16 GB](https://huggingface.co/Lucebox/LuceLoop-26B-Fast-GGUF/blob/main/LuceLoop-26B-Fast-IQ4_NL-16GB.gguf), [DSpark](https://huggingface.co/Lucebox/LuceLoop-26B-Fast-GGUF/blob/main/mtp.safetensors) |
 | [LuceQwen4 35B Fast](https://www.lucebox.com/blog/luceqwen4-fast) *(built on Qwen4-35B-A3B)* | R9700 (256K), or R9700 + Ryzen AI MAX+ (up to 10 × 256K) | 168.4 tok/s decode, 3,497 tok/s 114K prefill, 2.62x faster answers | [UD-Q4_K_XL](https://huggingface.co/Lucebox/LuceQwen4-35B-Fast-GGUF/tree/main/UD-Q4_K_XL) ([shard 1](https://huggingface.co/Lucebox/LuceQwen4-35B-Fast-GGUF/blob/main/UD-Q4_K_XL/LuceQwen4-35B-Fast-UD-Q4_K_XL-00001-of-00002.gguf), [PLE shard 2](https://huggingface.co/Lucebox/LuceQwen4-35B-Fast-GGUF/blob/main/UD-Q4_K_XL/LuceQwen4-35B-Fast-UD-Q4_K_XL-00002-of-00002.gguf)) |
+| [Mistral 5 Nano 95B-A7B](share/model_cards/nemochonk-nano-95b-a7b-preview.json) *(NemoChonk)* | R9700 + Ryzen AI MAX+, or Ryzen AI MAX+ alone, up to 2 users | 121.5–132.6 tok/s decode w/ MTP (~1,100 tok/s prefill) | [MXFP4](https://huggingface.co/Lucebox/NemoChonk-Nano-95B-A7B-Preview-GGUF/blob/main/NemoChonk-Nano-95B-A7B-Preview-MXFP4.gguf), [MTP](https://huggingface.co/Lucebox/NemoChonk-Nano-95B-A7B-Preview-GGUF/blob/main/MTP/mtp-NemoChonk-Nano-95B-A7B-Preview-MXFP4.gguf), [vision](https://huggingface.co/Lucebox/NemoChonk-Nano-95B-A7B-Preview-GGUF/blob/main/mmproj-NemoChonk-Nano-95B-A7B-Preview-Q8_0.gguf) |
 | [MOSS-Image 5B](optimizations/image_gen/README.md) | R9700 | 2.74 s per 1024x1024 image | [model](https://huggingface.co/Comfy-Org/MOSS-Image/blob/main/diffusion_models/moss_image_sft_bf16.safetensors) |
 
 Every model runs on both the 128 GB and the 192 GB Ryzen AI MAX+. The Qwen and DeepSeek models take PFlash, and the Qwen models KVFlash.
@@ -74,6 +75,7 @@ Together, the R9700 runs what every token touches and the iGPU holds what doesn'
 | DeepSeek V4.1 Flash, 192 GB | dense layers, drafter, about 12 GiB of the busiest experts | every other expert, about 150 GiB |
 | Inkling 2 Mini | dense layers, KV cache, DSpark drafter, 74% of MoE experts, 79% of output head | 26% of MoE experts and 21% of output head in parallel (or full model alone via `--profile inkling2-halo`) |
 | LuceQwen4 35B Fast | all active weights, GDN states, embedded MTP, 256K KV (10.7 GiB PLE mapped in RAM) | free for a second model, or up to 10 × 256K KV overflow slots |
+| Mistral 5 Nano (NemoChonk) | dense layers, KV cache, MTP draft layer (`blk.40`), dual-mode TP MoE slices | remaining routed experts in parallel (or full model alone via `--profile nemochonk-halo`) |
 | Qwen 3.8 27B | the whole model and its drafter | free for a second model |
 
 The R9700 can sit in a PCIe slot or an OCuLink dock; a x4 link is enough.
@@ -98,7 +100,7 @@ cmake -S server -B server/build-hip -DCMAKE_BUILD_TYPE=Release \
 cmake --build server/build-hip --target luce_server -j"$(nproc)"
 ```
 
-For Flash-Next, LuceLoop 26B Fast, and LuceQwen4 35B Fast, add `-DGGML_HIP_GRAPHS=ON`.
+For Flash-Next, Mistral 5 Nano, LuceLoop 26B Fast, and LuceQwen4 35B Fast, add `-DGGML_HIP_GRAPHS=ON`.
 
 **2. Give the iGPU its memory.** By default Linux lets the iGPU use only part of the RAM. Add these to `GRUB_CMDLINE_LINUX_DEFAULT` in `/etc/default/grub`, then `sudo update-grub` and reboot:
 
@@ -182,6 +184,18 @@ hf download Lucebox/LuceQwen4-35B-Fast-GGUF \
 LUCEBOX_HIP_GRAPHS=1 ./server/build-hip/luce_server \
   models/luceqwen4-35b-fast/UD-Q4_K_XL/LuceQwen4-35B-Fast-UD-Q4_K_XL-00001-of-00002.gguf \
   --target-device hip:0 --cache-type-k q8_0 --cache-type-v q8_0 --max-ctx auto
+```
+
+```bash
+# Mistral 5 Nano 95B-A7B (NemoChonk): auto-picks R9700 + iGPU or iGPU alone, auto-discovers MTP/ sidecar; add --mmproj for vision
+hf download Lucebox/NemoChonk-Nano-95B-A7B-Preview-GGUF \
+  NemoChonk-Nano-95B-A7B-Preview-MXFP4.gguf \
+  MTP/mtp-NemoChonk-Nano-95B-A7B-Preview-MXFP4.gguf \
+  mmproj-NemoChonk-Nano-95B-A7B-Preview-Q8_0.gguf \
+  --local-dir models/nemochonk
+./server/build-hip/luce_server \
+  models/nemochonk/NemoChonk-Nano-95B-A7B-Preview-MXFP4.gguf \
+  --mmproj models/nemochonk/mmproj-NemoChonk-Nano-95B-A7B-Preview-Q8_0.gguf
 ```
 
 Try it:

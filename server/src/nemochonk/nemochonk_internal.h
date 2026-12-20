@@ -19,6 +19,7 @@
 #include "internal.h"
 
 #include <cstdint>
+#include <memory>
 #include <string>
 #include <vector>
 
@@ -29,6 +30,14 @@ struct ggml_backend_buffer;
 typedef struct ggml_backend_buffer * ggml_backend_buffer_t;
 
 namespace luce::common {
+
+class NemochonkHotSet;
+
+enum class NemoChonkExpertMode {
+    LayerSplit,
+    AsymmetricTP,
+    DynamicHotEP,
+};
 
 enum class NemoChonkAttnKind {
     Recr,
@@ -75,9 +84,17 @@ struct NemoChonkLayer {
     ggml_tensor * indexer_q_norm   = nullptr;  // [3072]
     ggml_tensor * indexer_q_norm_b = nullptr;  // [3072]
 
-    // Fused GDN projection weight (q,k,v,wg,alpha,beta row-stacked Q4_K) and row counts.
+    // Fused GDN projection weight (q,k,v,wg,alpha,beta row-stacked Q4_K, or
+    // q,k,wg,alpha,beta when wv is Q6_K and fused_gdn_has_v == false).
     ggml_tensor * fused_gdn = nullptr;
+    bool fused_gdn_has_v = true;
     int gdn_rows[6] = {0, 0, 0, 0, 0, 0};
+
+    // Fused MQA projection weight (wq,wk,wv,indexer_attn_k row-stacked Q4_K,
+    // or wq,wk,indexer_attn_k when wv is Q6_K and fused_mqa_has_v == false).
+    ggml_tensor * fused_mqa = nullptr;
+    bool fused_mqa_has_v = true;
+    int mqa_rows[4] = {0, 0, 0, 0};
 
     // FFN common (present when ffn_kind != None).
     ggml_tensor * ffn_norm     = nullptr;
@@ -85,9 +102,13 @@ struct NemoChonkLayer {
     ggml_tensor * hc_ffn_write = nullptr;
     ggml_tensor * hc_ffn_mix   = nullptr;
 
-    // Dense FFN.
-    ggml_tensor * ffn_up   = nullptr;  // [n_embd, 12288]
-    ggml_tensor * ffn_down = nullptr;  // [12288, n_embd]
+    // Dense FFN (optionally TP-split across target and expert devices).
+    ggml_tensor * ffn_up          = nullptr;  // [n_embd, 12288]
+    ggml_tensor * ffn_down        = nullptr;  // [12288, n_embd]
+    ggml_tensor * ffn_up_target   = nullptr;  // [n_embd, ff_dense_target]
+    ggml_tensor * ffn_down_target = nullptr;  // [ff_dense_target, n_embd]
+    ggml_tensor * ffn_up_expert   = nullptr;  // [n_embd, ff_dense_expert]
+    ggml_tensor * ffn_down_expert = nullptr;  // [ff_dense_expert, n_embd]
 
     // MoE FFN.
     ggml_tensor * hc_moe_read      = nullptr;  // [3]
@@ -100,6 +121,23 @@ struct NemoChonkLayer {
     ggml_tensor * ffn_up_exps      = nullptr;  // [768, 4096, 512] (target or expert device)
     ggml_tensor * ffn_down_exps    = nullptr;  // [4096, 768, 512] (target or expert device)
     bool expert_on_target = false;             // routed expert stacks live on the target device
+    bool post_moe_on_expert = false;           // ffn_routed_norm + ffn_latent_up live on expert device
+    bool router_on_expert = false;             // ffn_gate_inp + exp_probs_b + ffn_latent_down live on expert device
+    // Asymmetric Expert TP: split ff_exp (QK_K=256 aligned) across target and expert.
+    ggml_tensor * ffn_up_exps_target   = nullptr;  // [768, ff_exp_target, 512] on target
+    ggml_tensor * ffn_down_exps_target = nullptr;  // [ff_exp_target, 768, 512] on target
+    ggml_tensor * ffn_up_exps_expert   = nullptr;  // [768, ff_exp_expert, 512] on expert
+    ggml_tensor * ffn_down_exps_expert = nullptr;  // [ff_exp_expert, 768, 512] on expert
+    int ff_exp_target = 0;
+    int ff_exp_expert = 0;
+    // Dual-Mode Prefill TP: on pure-expert decode layers (ff_exp_target == 0),
+    // mirror a balanced TP split for prompt chunks (T > NEMOCHONK_MTP_MAX_VERIFY)
+    // so both GPUs share prefill FLOPs without slowing decode.
+    ggml_tensor * ffn_up_exps_prefill_target   = nullptr;
+    ggml_tensor * ffn_down_exps_prefill_target = nullptr;
+    ggml_tensor * ffn_up_exps_prefill_expert   = nullptr;
+    ggml_tensor * ffn_down_exps_prefill_expert = nullptr;
+    int ff_exp_prefill_target = 0;
     ggml_tensor * ffn_up_shexp     = nullptr;  // [n_embd, 4096]
     ggml_tensor * ffn_down_shexp   = nullptr;  // [4096, n_embd]
 };
@@ -137,10 +175,15 @@ struct NemoChonkWeights {
     CpuEmbedder embedder;  // host token_embd rows (CPU dequant)
 
     // Tensor descriptors (not owned; allocated in ggml metadata contexts).
-    ggml_tensor * tok_embd    = nullptr;  // metadata only; data stays on host
-    ggml_tensor * output_norm = nullptr;
-    ggml_tensor * hc_head_read = nullptr;
-    ggml_tensor * output      = nullptr;
+    ggml_tensor * tok_embd      = nullptr;  // metadata only; data stays on host
+    ggml_tensor * output_norm   = nullptr;
+    ggml_tensor * hc_head_read  = nullptr;
+    ggml_tensor * output        = nullptr;
+    // Vocab-parallel LM head TP (zero cross-GPU logit transfer):
+    ggml_tensor * output_target = nullptr;  // [n_embd, vocab_target] on target
+    ggml_tensor * output_expert = nullptr;  // [n_embd, vocab_expert] on expert
+    int vocab_target = 0;
+    int vocab_expert = 0;
 
     std::vector<NemoChonkLayer> layers;
 
@@ -191,7 +234,10 @@ struct NemoChonkWeights {
     int32_t img_end_id = -1;    // [IMG_END] (13)
 
     bool expert_split = false;
+    NemoChonkExpertMode expert_mode = NemoChonkExpertMode::LayerSplit;
     ggml_context * fused_ctx = nullptr;
+    ggml_context * tp_ctx = nullptr;
+    std::shared_ptr<NemochonkHotSet> hot;
 
     NemoChonkMtpWeights mtp;
 };
