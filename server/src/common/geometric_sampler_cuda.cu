@@ -218,7 +218,7 @@ __global__ void geometric_sample_kernel(float * __restrict__ work, int vocab,
                               float * __restrict__ out_probs,
                               const int32_t * __restrict__ pen_ids,
                               const float * __restrict__ pen_add,
-                              int pen_m, float rep_pen, int rep_active) {
+                              int pen_m, float rep_pen, int rep_active, float min_p) {
     const int t        = threadIdx.x;
     const int nthreads = blockDim.x;
 
@@ -269,6 +269,10 @@ __global__ void geometric_sample_kernel(float * __restrict__ work, int vocab,
     block_reduce_argmax(lmax, largmax, s_val_scratch, s_idx_scratch);
     const float xmax   = lmax * inv_t;
     const int   argmax = largmax;
+    // Min-p is a threshold on raw (pre-temperature) logits: keep tokens with
+    // p >= min_p * p_max, i.e. logit >= max_logit + log(min_p). Matches vLLM's
+    // min_p kernel and llama.cpp's min_p sampler.
+    const float minp_thr = (min_p > 0.0f) ? lmax + logf(fminf(min_p, 1.0f)) : -FLT_MAX;
 
     if (mode == kModeGreedy) {
         if (t == 0) *out_token = argmax;
@@ -280,14 +284,16 @@ __global__ void geometric_sample_kernel(float * __restrict__ work, int vocab,
     // (double) on consumer GPUs (e.g. RTX 3090), where FP64 throughput is a
     // small fraction of FP32. The sums are ~vocab terms in (0,1], and float32
     // error is negligible for a stochastic sampling draw.
+    auto prob_exp = [&](float v) -> float {
+        return v >= minp_thr ? expf(v * inv_t - xmax) : 0.0f;
+    };
     float lz = 0.0f;
     for (int v = t; v < nvec; v += nthreads) {
         const float4 f = w4[v];
-        lz += expf(f.x * inv_t - xmax) + expf(f.y * inv_t - xmax)
-            + expf(f.z * inv_t - xmax) + expf(f.w * inv_t - xmax);
+        lz += prob_exp(f.x) + prob_exp(f.y) + prob_exp(f.z) + prob_exp(f.w);
     }
     for (int i = tail + t; i < vocab; i += nthreads)
-        lz += expf(work[i] * inv_t - xmax);
+        lz += prob_exp(work[i]);
     const float Z = block_reduce_sum(lz, s_val_scratch);
 
     if (mode == kModeEmitProbs) {
@@ -296,14 +302,14 @@ __global__ void geometric_sample_kernel(float * __restrict__ work, int vocab,
         for (int v = t; v < nvec; v += nthreads) {
             const float4 f = w4[v];
             float4 o;
-            o.x = expf(f.x * inv_t - xmax) * inv_z;
-            o.y = expf(f.y * inv_t - xmax) * inv_z;
-            o.z = expf(f.z * inv_t - xmax) * inv_z;
-            o.w = expf(f.w * inv_t - xmax) * inv_z;
+            o.x = prob_exp(f.x) * inv_z;
+            o.y = prob_exp(f.y) * inv_z;
+            o.z = prob_exp(f.z) * inv_z;
+            o.w = prob_exp(f.w) * inv_z;
             o4[v] = o;
         }
         for (int i = tail + t; i < vocab; i += nthreads)
-            out_probs[i] = expf(work[i] * inv_t - xmax) * inv_z;
+            out_probs[i] = prob_exp(work[i]) * inv_z;
         return;
     }
 
@@ -343,13 +349,13 @@ __global__ void geometric_sample_kernel(float * __restrict__ work, int vocab,
         for (int v = t; v < nvec; v += nthreads) {
             const float4 f    = w4[v];
             const int    base = v << 2;
-            acc += expf(f.x * inv_t - xmax); if (targetv < acc) { *out_token = base;     goto done; }
-            acc += expf(f.y * inv_t - xmax); if (targetv < acc) { *out_token = base + 1; goto done; }
-            acc += expf(f.z * inv_t - xmax); if (targetv < acc) { *out_token = base + 2; goto done; }
-            acc += expf(f.w * inv_t - xmax); if (targetv < acc) { *out_token = base + 3; goto done; }
+            acc += prob_exp(f.x); if (targetv < acc) { *out_token = base;     goto done; }
+            acc += prob_exp(f.y); if (targetv < acc) { *out_token = base + 1; goto done; }
+            acc += prob_exp(f.z); if (targetv < acc) { *out_token = base + 2; goto done; }
+            acc += prob_exp(f.w); if (targetv < acc) { *out_token = base + 3; goto done; }
         }
         for (int i = tail + t; i < vocab; i += nthreads) {
-            acc += expf(work[i] * inv_t - xmax);
+            acc += prob_exp(work[i]);
             if (targetv < acc) { *out_token = i; goto done; }
         }
         done:;
@@ -515,7 +521,7 @@ int geometric_sample_logits_cuda(const float * logits,
         geometric_sample_kernel<<<1, block, shmem_bytes>>>(scratch.d_work, vocab, inv_t, mode,
                                      r_uniform, scratch.d_out, /*out_probs=*/nullptr,
                                      scratch.d_pen_id, scratch.d_pen_add, m,
-                                     cfg.rep_pen, cfg.rep_pen > 1.0f ? 1 : 0);
+                                     cfg.rep_pen, cfg.rep_pen > 1.0f ? 1 : 0, cfg.min_p);
         int32_t tok = -1;
         if (cudaGetLastError() == cudaSuccess &&
             cudaMemcpy(&tok, scratch.d_out, sizeof(int32_t),
@@ -559,7 +565,7 @@ bool geometric_compute_probs_cuda(const float * logits,
         geometric_sample_kernel<<<1, block>>>(scratch.d_work, vocab, inv_t, kModeEmitProbs,
                                      /*r_uniform=*/0.0, /*out_token=*/nullptr, scratch.d_probs,
                                      scratch.d_pen_id, scratch.d_pen_add, m,
-                                     cfg.rep_pen, cfg.rep_pen > 1.0f ? 1 : 0);
+                                     cfg.rep_pen, cfg.rep_pen > 1.0f ? 1 : 0, cfg.min_p);
         if (cudaGetLastError() == cudaSuccess &&
             cudaMemcpy(out_probs, scratch.d_probs, (size_t)vocab * sizeof(float),
                        cudaMemcpyDeviceToHost) == cudaSuccess) {

@@ -325,6 +325,10 @@ struct ServerConfig {
     // and SGLang, the server does not rewrite what the model generates
     // unless asked to.
     int thinking_loop_repeats = 0;
+    // Thermal hint for the box fan controller: GET /v1/lucebox/thermal is
+    // always served; the file writer runs only when a path is set.
+    std::string thermal_hint_file;
+    int thermal_hint_interval_ms = 1000;
     // Auto resolves after all models load, before workers start. Zero disables.
     size_t decode_kv_offload_bytes = luce::common::kAutoKvOffloadBytes;
 
@@ -1090,6 +1094,14 @@ private:
     // Automatic concurrent prefix budget for `slots` checkpoints of `per_checkpoint` bytes.
     size_t concurrent_prefix_budget(size_t per_checkpoint, int slots) const;
 
+    // Thermal hint (seconds of full-power work ahead) from the live status and
+    // the request queue (aggregated across routed models when models_ is
+    // non-empty); served at GET /v1/lucebox/thermal and, with
+    // --thermal-hint-file, written atomically every thermal_hint_interval_ms.
+    ServerStatus::ThermalHint thermal_hint_single();
+    json thermal_hint_json();
+    void thermal_hint_writer_loop();
+
     // Non-blocking dequeue used for admission polling between decode steps.
     ServerJob * try_dequeue();
     // Bounded prefix-aware dequeue: scans up to `max_scan` queued jobs when at
@@ -1348,6 +1360,7 @@ private:
     std::map<std::string, uint64_t> pflash_unified_counts_;
     nlohmann::json pflash_failure_counters_json() const;
     nlohmann::json pflash_unified_json() const;
+    std::thread                     thermal_hint_thread_;
 
     // ── Residency: releasing and reinstating the model's GPUs (residency.cpp) ──
     // An operation queued by a client thread and run by the serving thread

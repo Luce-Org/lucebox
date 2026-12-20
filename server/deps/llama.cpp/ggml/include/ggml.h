@@ -639,6 +639,13 @@ extern "C" {
         GGML_OP_INKLING2_OP, // Fused Inkling2-Loop & DSpark ops (subop in op_params[0])
         GGML_OP_HC_BOUNDARY, // Fused hyper-connection boundary (combine + norm + down/up/mix + inject), T <= 8
 
+        GGML_OP_NEMO_HC_READ,  // NemoChonk stream read: rms_norm(sum_s w[s]*streams[s]) * gamma
+        GGML_OP_NEMO_HC_WRITE, // NemoChonk stream write: mix*streams + write_w*update
+        GGML_OP_NEMO_RELU_SQR, // NemoChonk clamped relu^2 activation
+        GGML_OP_NEMO_GDN_PREP, // NemoChonk GDN prepare (qkv norm/pad + gates)
+        GGML_OP_NEMO_GDN_CONV, // NemoChonk GDN fused qkv conv + silu + state update
+        GGML_OP_NEMO_GDN_POST, // NemoChonk GDN fused gate/rms_norm/scale
+
         GGML_OP_COUNT,
     };
 
@@ -3246,6 +3253,56 @@ extern "C" {
     GGML_API struct ggml_tensor * ggml_hc_boundary_mixed_q8(struct ggml_context * ctx, struct ggml_tensor * p); // Q8_1 [n_embd, T]
     // byte offsets of the parts inside the packed result (part 0 res, 1 mixed, 2 inject, 3 mixed_q8), for backends
     GGML_API size_t ggml_hc_boundary_part_offset(const struct ggml_tensor * p, int part);
+
+    // NemoChonk hyper-connection stream kernels (3 streams, interleaved layout).
+    // streams: F32 [3, n_embd*T]; w: F32 [3]; gamma: F32 [n_embd].
+    GGML_API struct ggml_tensor * ggml_nemo_hc_read(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * streams,
+            struct ggml_tensor  * w,
+            struct ggml_tensor  * gamma,
+            float                 eps);
+    // streams: F32 [3, n_embd*T]; mix: F16 [3,3]; write_w: F32 [3]; update: F32 [n_embd, T].
+    GGML_API struct ggml_tensor * ggml_nemo_hc_write(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * streams,
+            struct ggml_tensor  * mix,
+            struct ggml_tensor  * write_w,
+            struct ggml_tensor  * update);
+    GGML_API struct ggml_tensor * ggml_nemo_relu_sqr(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * a,
+            float                 clamp);
+    GGML_API struct ggml_tensor * ggml_nemo_gdn_prep(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * mixed,
+            struct ggml_tensor  * beta_raw,
+            struct ggml_tensor  * alpha_raw,
+            struct ggml_tensor  * dt,
+            struct ggml_tensor  * ssm_a,
+            int                   h, int d, int v, int r,
+            float                 decay_min);
+    GGML_API struct ggml_tensor * ggml_nemo_gdn_conv(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * proj,
+            struct ggml_tensor  * conv_w,
+            struct ggml_tensor  * conv_state,
+            int                   q_rows, int k_rows, int v_rows,
+            struct ggml_tensor  * spec_conv);
+    GGML_API struct ggml_tensor * ggml_nemo_gdn_conv_split(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * qk_proj,
+            struct ggml_tensor  * v_proj,
+            struct ggml_tensor  * conv_w,
+            struct ggml_tensor  * conv_state,
+            int                   q_rows, int k_rows, int v_rows,
+            struct ggml_tensor  * spec_conv);
+    GGML_API struct ggml_tensor * ggml_nemo_gdn_post(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * gdn,
+            struct ggml_tensor  * gate_proj,
+            struct ggml_tensor  * ssm_norm,
+            int                   h, int v, int r, float eps);
 
     // rms_norm(x) * gamma * sigmoid(z) per row of x->ne[0], written as F16 [x->ne[0]*x->ne[1], x->ne[2]].
     // x is [ncols, heads, tokens]; gamma has ncols or ncols*heads elements; z is [ncols*heads, tokens].

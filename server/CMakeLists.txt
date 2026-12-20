@@ -571,6 +571,7 @@ set(LUCE_SRC_INCLUDE_DIRS
     ${CMAKE_CURRENT_SOURCE_DIR}/src/qwen35moe
     ${CMAKE_CURRENT_SOURCE_DIR}/src/bailingmoe3
     ${CMAKE_CURRENT_SOURCE_DIR}/src/qwen4exp
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/nemochonk
     ${CMAKE_CURRENT_SOURCE_DIR}/src/laguna
     ${CMAKE_CURRENT_SOURCE_DIR}/src/qwen3
     ${CMAKE_CURRENT_SOURCE_DIR}/src/pflash
@@ -595,6 +596,15 @@ add_library(luce_common STATIC
     src/qwen4exp/qwen4exp_backend.cpp
     src/qwen4exp/qwen4exp_backend_images.cpp
     src/qwen4exp/qwen4exp_hot.cpp
+    src/nemochonk/nemochonk_loader.cpp
+    src/nemochonk/nemochonk_hot.cpp
+    src/nemochonk/nemochonk_cache.cpp
+    src/nemochonk/nemochonk_graph.cpp
+    src/nemochonk/nemochonk_vision.cpp
+    src/nemochonk/nemochonk_image_prompt.cpp
+    src/nemochonk/nemochonk_backend.cpp
+    src/nemochonk/nemochonk_batch_engine.cpp
+    src/nemochonk/nemochonk_backend_images.cpp
     src/inkling2/inkling2_loader.cpp
     src/inkling2/inkling2_cache.cpp
     src/inkling2/inkling2_graph.cpp
@@ -1028,7 +1038,8 @@ if(LUCE_TESTS)
         test_ds4_mix_converter
         test_deepseek4_roctx
         test_qwen35_roctx
-        test_qwen35_image)
+        test_qwen35_image
+        test_nemochonk_image)
     set(_luce_cpu_cppunit_targets
         test_feature_gate
         test_cluster_unit
@@ -2508,8 +2519,13 @@ if(LUCE_TESTS)
         src/common/vision/mmproj_file.cpp src/common/vision/image_resize.cpp)
     target_include_directories(test_qwen35_image PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
     target_link_libraries(test_qwen35_image PRIVATE ggml ggml-base)
+    add_executable(test_nemochonk_image test/unit/test_nemochonk_image.cpp
+        src/nemochonk/nemochonk_image_prompt.cpp src/nemochonk/nemochonk_vision.cpp
+        src/common/vision/mmproj_file.cpp src/common/vision/image_resize.cpp)
+    target_include_directories(test_nemochonk_image PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
+    target_link_libraries(test_nemochonk_image PRIVATE ggml ggml-base)
     list(APPEND _raw_unit_test_targets test_image_input test_image_resize test_gpu_page_pool
-        test_qwen35_image)
+        test_qwen35_image test_nemochonk_image)
 
     # DS4V image units: each test builds only the unit it covers.
     foreach(_ds4v_unit assembly integration policy prompt)

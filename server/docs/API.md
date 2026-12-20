@@ -13,9 +13,51 @@ backend (qwen35, qwen3, gemma4, laguna).
 | GET | `/health`, `/` | Health check | ✅ |
 | GET | `/props` | Server settings, capabilities and the load now | ✅ |
 | GET | `/v1/models` | List available models | ✅ |
+| GET | `/v1/lucebox/thermal` | Thermal hint for the box fan controller | ✅ |
 | POST | `/v1/chat/completions` | OpenAI Chat Completions | ✅ |
 | POST | `/v1/messages` | Anthropic Messages | ✅ |
 | POST | `/v1/responses` | OpenAI Responses API | ✅ |
+
+---
+
+## GET `/v1/lucebox/thermal`
+
+The engine's estimate of how many seconds of full-power GPU work lie ahead, for the
+appliance's fan controller: the live request's remaining prefill and decode plus every
+queued request, from the request's progress and the running prefill / decode rates.
+A controller that knows the work ahead can leave the fan at its floor for short jobs
+and go straight to the steady speed for long ones, instead of reacting to temperature.
+
+```json
+{"busy_s_ahead": 49.7, "phase": "decode", "active": 1, "queued": 2,
+ "queued_prompt_tokens": 3200, "prefill_tok_s": 1100.0, "decode_tok_s": 47.0,
+ "completion_len": 210.0, "elapsed_s": 1.8, "known_s": 12.4, "duty_60s": 0.78,
+ "agent_prior": 0.5, "continuation_s": 37.3, "session_over": false, "ts": 1789591779.3}
+```
+
+`known_s` is the live request plus the queue; `continuation_s` is a forecast from the
+higher of the busy fraction of the last 60 s (`duty_60s`) and `agent_prior`: the engine
+sees one request at a time, but an agent loop that kept the GPU busy 80 % of the last
+minute will very likely continue, so the rest of the 60 s window is assumed busy at
+that rate. `busy_s_ahead` is the sum.
+
+The completion length is learned per request shape (thinking on or off, max_tokens
+bucket), so a thinking request is forecast from thinking requests, not from chat turns;
+the prefill estimate is net of the restored prefix; and a request that carries tool
+definitions marks an agent loop, whose duty (`agent_prior`, 0.5) is assumed for the
+continuation from the first request instead of waiting for the measured fraction.
+
+`session_over` is set when the last request ended the session — an agent that answered
+without calling a tool or a client that disconnected — while no requests remain active:
+the continuation forecast stops at once instead of fading over a minute, and the next
+request clears it. Under `--max-concurrency` the scheduler publishes the exact remaining
+work of the live slots (falling back to half a completion per resident request only if
+no fresh progress snapshot is available), plus requests waiting inside scheduler queues.
+
+`--thermal-hint-file <path>` writes the same object atomically every
+`--thermal-hint-interval-ms` (default 1000) for controllers that read a file.
+Rates before the first completed request fall back to 2000 prefill tok/s, 40 decode
+tok/s and 300-token completions.
 
 ---
 

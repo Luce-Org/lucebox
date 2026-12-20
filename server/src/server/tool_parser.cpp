@@ -173,7 +173,9 @@ std::vector<std::string> tool_call_openers(const json & tools) {
 }
 
 bool find_tool_syntax_start(const std::string & text, const json & tools,
-                            size_t & pos) {
+                            size_t & pos,
+                            const std::vector<std::string> & extra_openers) {
+    size_t found = std::string::npos;
     size_t idx = text.find('<');
     while (idx != std::string::npos) {
         const bool opener = std::any_of(
@@ -183,8 +185,8 @@ bool find_tool_syntax_start(const std::string & text, const json & tools,
             });
         if (opener || declared_tool_open_at(text, idx, tools) ||
             declared_space_function_open_at(text, idx, tools)) {
-            pos = idx;
-            return true;
+            found = idx;
+            break;
         }
         if (text.compare(idx, sizeof(ARG_KEY_OPEN) - 1, ARG_KEY_OPEN) == 0) {
             size_t start = idx;
@@ -194,8 +196,8 @@ bool find_tool_syntax_start(const std::string & text, const json & tools,
             };
             while (start > 0 && is_ident(text[start - 1])) start--;
             if (start < idx) {
-                pos = start;
-                return true;
+                found = start;
+                break;
             }
         }
         // Check for bare tool tag without angle brackets if it follows a newline
@@ -208,16 +210,28 @@ bool find_tool_syntax_start(const std::string & text, const json & tools,
             };
             while (start > 0 && is_ident(text[start - 1])) start--;
             if (start < idx) {
-                pos = start;
-                return true;
+                found = start;
+                break;
             }
         }
         idx = text.find('<', idx + 1);
     }
+    for (const std::string & extra : extra_openers) {
+        if (extra.empty()) continue;
+        const size_t at = text.find(extra);
+        if (at != std::string::npos && (found == std::string::npos || at < found)) {
+            found = at;
+        }
+    }
+    if (found != std::string::npos) {
+        pos = found;
+        return true;
+    }
     return false;
 }
 
-size_t tool_syntax_holdback(const json & tools) {
+size_t tool_syntax_holdback(const json & tools,
+                            const std::vector<std::string> & extra_openers) {
     size_t holdback = std::max({(size_t)21,
                                 sizeof(ATTRIBUTE_PARAMETER_OPEN) - 2,
                                 sizeof(FUNCTION_CALLS_OPEN) - 2,
@@ -225,6 +239,11 @@ size_t tool_syntax_holdback(const json & tools) {
                                 sizeof(TOOL_CALLS_OPEN) - 2,
                                 sizeof(TOOL_OPEN) - 2,
                                 sizeof(BARE_FUNCTION_OPEN) - 2});
+    for (const std::string & extra : extra_openers) {
+        if (extra.size() > 1) {
+            holdback = std::max(holdback, extra.size() - 1);
+        }
+    }
     if (!tools.is_array()) return holdback;
     for (const auto & tool : tools) {
         const std::string name = declared_tool_name(tool);

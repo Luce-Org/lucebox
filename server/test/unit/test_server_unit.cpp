@@ -5950,7 +5950,7 @@ TEST_CASE(ServerUnitFixture, test_parse_dsml_v41_tool_calls) {
 }
 
 TEST_CASE(ServerUnitFixture, test_codec_only_archs_have_no_builtin_renderer) {
-    for (const char * arch : {"deepseek41", "deepseek4", "qwen4exp", "qwen35", "qwen35moe", "qwen3"}) {
+    for (const char * arch : {"deepseek41", "deepseek4", "qwen4exp", "qwen35", "qwen35moe", "qwen3", "nemochonk"}) {
         TEST_ASSERT_MSG(!chat_format_for_arch(arch).has_value(), arch);
     }
     TEST_ASSERT(chat_format_for_arch("gemma4") == ChatFormat::GEMMA4);
@@ -5961,7 +5961,200 @@ TEST_CASE(ServerUnitFixture, test_codec_only_archs_have_no_builtin_renderer) {
     TEST_ASSERT(default_chat_codec_for_arch("qwen35moe") == "qwen3.5");
     TEST_ASSERT(default_chat_codec_for_arch("inkling2_loop") == "inkling2");
     TEST_ASSERT(default_chat_codec_for_arch("inkling2") == "inkling2");
+    TEST_ASSERT(default_chat_codec_for_arch("nemochonk") == "nemochonk");
     TEST_ASSERT(default_chat_codec_for_arch("gemma4").empty());
+}
+
+TEST_CASE(ServerUnitFixture, test_nemochonk_codec_renders_mistral_template) {
+    auto codec = make_chat_codec("nemochonk");
+    TEST_ASSERT(codec != nullptr);
+    TEST_ASSERT(codec->id() == "nemochonk/1");
+    TEST_ASSERT(codec->default_effort() == "high");
+    TEST_ASSERT(codec->template_effort("") == "high");
+    TEST_ASSERT(codec->template_effort("low") == "low");
+    TEST_ASSERT(codec->template_effort("x-high") == "max");
+    const auto openers = codec->tool_call_openers();
+    TEST_ASSERT(std::find(openers.begin(), openers.end(), "[TOOL_CALLS]") != openers.end());
+
+    nlohmann::ordered_json tools = nlohmann::ordered_json::array({
+        {{"type", "function"},
+         {"function", {
+             {"name", "bash"},
+             {"description", "Run commands"},
+             {"parameters", {{{"type", "object"}, {"properties", {{"command", {{"type", "string"}}}}},
+                             {"required", {"command"}}}}},
+         }}},
+    });
+    std::vector<ChatMessage> msgs = {
+        {"system", "Rules", ""},
+        {"user", "Hi", ""},
+        {"assistant", "", ""},
+        {"tool", "tool output", "call_1"},
+        {"user", "Next", ""},
+    };
+    msgs[2].reasoning_content = "Think.";
+    msgs[2].content = "Calling.";
+    msgs[2].tool_calls = {{"call_1", "bash", nlohmann::ordered_json({{"command", "ls -la"}})}};
+
+    ChatCodecInput input;
+    input.messages = &msgs;
+    input.tools = &tools;
+    input.enable_thinking = true;
+    input.add_generation_prompt = true;
+    RenderedPrompt out;
+    std::string error;
+    TEST_ASSERT_MSG(codec->render(input, out, error), error);
+    const std::string expected =
+        "<s>[SYSTEM_PROMPT]Rules[/SYSTEM_PROMPT]"
+        "[AVAILABLE_TOOLS]" + python_json_dumps(openai_tool_definitions(tools)) + "[/AVAILABLE_TOOLS]"
+        "[MODEL_SETTINGS]{\"reasoning_effort\": \"high\"}[/MODEL_SETTINGS]"
+        "[INST]Hi[/INST]"
+        "[THINK]Think.[/THINK]Calling.[TOOL_CALLS]bash[ARGS]{\"command\": \"ls -la\"}</s>"
+        "[TOOL_RESULTS]tool output[/TOOL_RESULTS]"
+        "[INST]Next[/INST]";
+    TEST_ASSERT_MSG(out.text() == expected, out.text());
+    TEST_ASSERT(out.tools.valid());
+    TEST_ASSERT(out.messages[1].content.valid());
+    TEST_ASSERT(span_text(out, out.messages[1].content) == "Hi");
+    TEST_ASSERT(span_text(out, out.messages[2].content) == "Calling.");
+    TEST_ASSERT(span_text(out, out.messages[3].content) == "tool output");
+
+    input.reasoning_effort = "low";
+    TEST_ASSERT_MSG(codec->render(input, out, error), error);
+    TEST_ASSERT(out.text().find("[MODEL_SETTINGS]{\"reasoning_effort\": \"low\"}[/MODEL_SETTINGS]") !=
+                std::string::npos);
+
+    // enable_thinking=false overrides explicit high effort to low.
+    input.enable_thinking = false;
+    input.reasoning_effort = "high";
+    TEST_ASSERT_MSG(codec->render(input, out, error), error);
+    TEST_ASSERT(out.text().find("[MODEL_SETTINGS]{\"reasoning_effort\": \"low\"}[/MODEL_SETTINGS]") !=
+                std::string::npos);
+
+    // Consecutive assistant turns where the first has empty content (tool-call-only)
+    // must not insert a spurious "\n\n" before the second assistant's text, and
+    // each message's content span must match its own text.
+    std::vector<ChatMessage> consec = {
+        {"user", "Do two things", ""},
+        {"assistant", "", ""},
+        {"assistant", "Done.", ""},
+        {"user", "Thanks", ""},
+    };
+    consec[1].tool_calls = {{"c1", "bash", nlohmann::ordered_json({{"command", "true"}})}};
+    ChatCodecInput consec_in;
+    consec_in.messages = &consec;
+    consec_in.enable_thinking = true;
+    RenderedPrompt consec_out;
+    TEST_ASSERT_MSG(codec->render(consec_in, consec_out, error), error);
+    TEST_ASSERT(consec_out.text().find("[/INST]Done.") != std::string::npos);
+    TEST_ASSERT(consec_out.text().find("[/INST]\n\nDone.") == std::string::npos);
+    TEST_ASSERT(!consec_out.messages[1].content.valid());
+    TEST_ASSERT(span_text(consec_out, consec_out.messages[2].content) == "Done.");
+
+    // System-only prompt still emits [AVAILABLE_TOOLS] and [MODEL_SETTINGS].
+    std::vector<ChatMessage> sys_only = {{"system", "Only rules", ""}};
+    ChatCodecInput sys_in;
+    sys_in.messages = &sys_only;
+    sys_in.tools = &tools;
+    sys_in.enable_thinking = true;
+    RenderedPrompt sys_out;
+    TEST_ASSERT_MSG(codec->render(sys_in, sys_out, error), error);
+    TEST_ASSERT(sys_out.text().find("[AVAILABLE_TOOLS]") != std::string::npos);
+    TEST_ASSERT(sys_out.text().find("[MODEL_SETTINGS]{\"reasoning_effort\": \"high\"}[/MODEL_SETTINGS]") !=
+                std::string::npos);
+}
+
+TEST_CASE(ServerUnitFixture, test_nemochonk_codec_parses_mistral_tool_calls) {
+    auto codec = make_chat_codec("nemochonk");
+    TEST_ASSERT(codec != nullptr);
+    nlohmann::ordered_json tools = nlohmann::ordered_json::array({
+        {{"type", "function"}, {"function", {{"name", "bash"}}}},
+        {{"type", "function"}, {"function", {{"name", "read"}}}},
+    });
+    ToolParseResult result;
+    const std::string block =
+        "[TOOL_CALLS]bash[ARGS]{\"command\": \"ls -la\"}"
+        "[TOOL_CALLS]read[CALL_ID]call_9[ARGS]{\"path\": \"/a b\"}";
+    TEST_ASSERT_MSG(codec->parse_tool_calls(block, tools, result), block);
+    TEST_ASSERT(result.tool_calls.size() == 2);
+    if (result.tool_calls.size() == 2) {
+        TEST_ASSERT(result.tool_calls[0].name == "bash");
+        TEST_ASSERT(nlohmann::json::parse(result.tool_calls[0].arguments)["command"] == "ls -la");
+        TEST_ASSERT(result.tool_calls[1].name == "read");
+        TEST_ASSERT(result.tool_calls[1].id == "call_9");
+        TEST_ASSERT(nlohmann::json::parse(result.tool_calls[1].arguments)["path"] == "/a b");
+    }
+    ChatMessage turn;
+    TEST_ASSERT(codec->parse_turn("[THINK]plan[/THINK]Do it.[TOOL_CALLS]bash[ARGS]{\"command\": \"pwd\"}",
+                                  tools, turn));
+    TEST_ASSERT(turn.reasoning_content == "plan");
+    TEST_ASSERT(turn.content == "Do it.");
+    TEST_ASSERT(turn.tool_calls.size() == 1 && turn.tool_calls[0].name == "bash");
+    // Without declared tools, literal [TOOL_CALLS] remains content text.
+    ChatMessage no_tool_turn;
+    TEST_ASSERT(codec->parse_turn("[THINK]plan[/THINK]Literal [TOOL_CALLS]bash[ARGS]{}",
+                                  nlohmann::json::array(), no_tool_turn));
+    TEST_ASSERT(no_tool_turn.tool_calls.empty());
+    TEST_ASSERT(no_tool_turn.content == "Literal [TOOL_CALLS]bash[ARGS]{}");
+    TEST_ASSERT(!codec->parse_turn("[THINK]unclosed", tools, turn));
+    TEST_ASSERT(!codec->parse_tool_calls("[TOOL_CALLS]bash[ARGS]{bad json}", tools, result));
+    TEST_ASSERT_MSG(codec->parse_tool_calls("[TOOL_CALLS]nope[ARGS]{}", tools, result), "undeclared");
+    TEST_ASSERT(result.tool_calls.empty() && result.undeclared_tools.size() == 1 &&
+                result.undeclared_tools[0] == "nope");
+    // [TOOL_CALLS] is scoped to codecs that declare it in tool_call_openers(),
+    // so non-Mistral models do not buffer literal "[TOOL_CALLS]" text.
+    size_t pos = std::string::npos;
+    TEST_ASSERT(!find_tool_syntax_start("prefix [TOOL_CALLS]bash[ARGS]{}", tools, pos));
+    TEST_ASSERT(find_tool_syntax_start("prefix [TOOL_CALLS]bash[ARGS]{}", tools, pos,
+                                       codec->tool_call_openers()));
+    TEST_ASSERT(pos == 7);
+}
+
+TEST_CASE(ServerUnitFixture, test_emitter_nemochonk_think_tags_are_tokens_ignores_literal_close) {
+    auto codec = make_chat_codec("nemochonk");
+    TEST_ASSERT(codec != nullptr);
+    const json tools = json::array({
+        {{"type", "function"}, {"function", {{"name", "bash"}}}},
+    });
+    SseEmitter em(ApiFormat::OPENAI_CHAT, "req-nemo", "nemochonk", 1,
+                  tools, nullptr, {}, false, true);
+    em.set_chat_codec(codec.get());
+    em.set_think_token_markers("[THINK]", "[/THINK]");
+    em.set_think_tags_are_tokens(true);
+    em.emit_start();
+    em.emit_token("<think>", true);
+    em.emit_token("Checking literal [/THINK] inside thoughts.", false);
+    em.emit_token("</think>\n", true);
+    em.emit_token("Running it.", false);
+    em.emit_token("[TOOL_CALLS]bash[ARGS]{\"command\":\"echo ok\"}", false);
+    em.emit_finish(5, nullptr, 128, true);
+    TEST_ASSERT_MSG(em.reasoning_text() == "Checking literal [/THINK] inside thoughts.",
+                    em.reasoning_text());
+    TEST_ASSERT_MSG(em.accumulated_text() == "Running it.", em.accumulated_text());
+    TEST_ASSERT(em.tool_calls().size() == 1 && em.tool_calls()[0].name == "bash");
+    TEST_ASSERT(em.finish_reason() == "tool_calls");
+}
+
+TEST_CASE(ServerUnitFixture, test_tekken_pre_tokenize_unicode_punctuation) {
+    // Arabic word + Arabic comma (U+060C, Po — NOT \p{L}) + Arabic word +
+    // Arabic question mark (U+061F, Po — NOT \p{L}).
+    // The punctuation must NOT be folded into the preceding Arabic word.
+    const std::string arabic = "\xd9\x85\xd8\xb1\xd8\xad\xd8\xa8\xd8\xa7"  // مرحبا
+                               "\xd8\x8c"                                  // ، (U+060C)
+                               "\xd8\xb9\xd8\xa7\xd9\x84\xd9\x85"          // عالم
+                               "\xd8\x9f";                                 // ؟ (U+061F)
+    const auto pieces = Tokenizer::pre_tokenize_tekken(arabic, false);
+    TEST_ASSERT(pieces.size() == 3);
+    if (pieces.size() == 3) {
+        TEST_ASSERT(pieces[0] == "\xd9\x85\xd8\xb1\xd8\xad\xd8\xa8\xd8\xa7");
+        TEST_ASSERT(pieces[1] == "\xd8\x8c\xd8\xb9\xd8\xa7\xd9\x84\xd9\x85");
+        TEST_ASSERT(pieces[2] == "\xd8\x9f");
+    }
+    // Plain tekken splits digits one per piece; tekken-num3 groups by 3 from the right.
+    const auto d_plain = Tokenizer::pre_tokenize_tekken("12345", false);
+    TEST_ASSERT(d_plain == std::vector<std::string>({"1", "2", "3", "4", "5"}));
+    const auto d_num3 = Tokenizer::pre_tokenize_tekken("12345", true);
+    TEST_ASSERT(d_num3 == std::vector<std::string>({"12", "345"}));
 }
 
 TEST_CASE(ServerUnitFixture, test_inkling2_codec_and_sse_protocol) {
@@ -6160,6 +6353,42 @@ TEST_CASE(ServerUnitFixture, test_find_boundaries_qwen_user_first) {
     TEST_ASSERT(bounds[0] == 6);
     TEST_ASSERT(bounds[1] == 11);
     TEST_ASSERT(find_all_boundaries(std::vector<int32_t>{}, markers).empty());
+}
+
+TEST_CASE(ServerUnitFixture, test_find_boundaries_mistral_with_and_without_system) {
+    // Synthetic Mistral 5 / NemoChonk control IDs matching chat_boundaries.cpp:
+    // 17=[SYSTEM_PROMPT], 18=[/SYSTEM_PROMPT], 6=[AVAILABLE_TOOLS], 7=[/AVAILABLE_TOOLS],
+    // 43=[MODEL_SETTINGS], 44=[/MODEL_SETTINGS], 3=[INST], 4=[/INST], 2=</s>,
+    // 8=[TOOL_RESULTS], 9=[/TOOL_RESULTS].
+    ChatMarkers m;
+    m.family = "mistral";
+    m.sys_role_prefix = {17};
+    m.end_msg_seqs = {{18}, {4}, {2}, {9}, {7}, {44}};
+    m.next_role_starts = {{17}, {3}, {8}, {6}, {43}};
+    m.cut_after_end = true;
+
+    // System + tools + settings + user + assistant + tool_results + user.
+    const std::vector<int32_t> full = {
+        1,                       // 0: <s>
+        17, 100, 101, 18,        // 1..4: system -> cut at 5
+        6, 102, 7,               // 5..7: tools -> cut at 8
+        43, 103, 44,             // 8..10: settings -> cut at 11
+        3, 104, 105, 4,          // 11..14: user -> cut at 15
+        106, 107, 2,             // 15..17: assistant -> cut at 18
+        8, 108, 9,               // 18..20: tool results -> cut at 21
+        3, 109, 4,               // 21..23: user -> cut at 24
+    };
+    TEST_ASSERT(find_all_boundaries(full, m) == std::vector<int>({5, 8, 11, 15, 18, 21, 24}));
+
+    // No system prompt: starts directly at [MODEL_SETTINGS] / [INST].
+    const std::vector<int32_t> no_sys = {
+        1,                       // 0: <s>
+        43, 103, 44,             // 1..3: settings -> cut at 4
+        3, 104, 4,               // 4..6: user -> cut at 7
+        106, 2,                  // 7..8: assistant -> cut at 9
+        3, 109, 4,               // 9..11: user -> cut at 12
+    };
+    TEST_ASSERT(find_all_boundaries(no_sys, m) == std::vector<int>({4, 7, 9, 12}));
 }
 
 TEST_CASE(ServerUnitFixture, test_tool_schema_is_part_of_stable_system_boundary) {
@@ -7408,6 +7637,56 @@ TEST_CASE(ServerUnitFixture, test_concurrent_status_is_aggregate_only) {
     TEST_ASSERT(snapshot["phase"] == "idle");
     TEST_ASSERT(snapshot["active_requests"] == 0);
     TEST_ASSERT(snapshot["current"].is_null());
+}
+
+TEST_CASE(ServerUnitFixture, test_thermal_hint_concurrent_lifecycle_and_waiting) {
+    ServerStatus status;
+    // Seed a concurrent batch with exact progress, then go idle and start a
+    // fresh batch without yet publishing new progress: stale progress must not
+    // leak into the new batch's thermal hint.
+    status.set_concurrent_requests(2, 0);
+    status.note_request_start(/*has_tools=*/true);
+    status.set_concurrent_progress(/*remaining_decode_tokens=*/4000.0, /*remaining_prefill_tokens=*/2000);
+    auto h1 = status.thermal_hint(0, 0, 0.0);
+    TEST_ASSERT(h1.active == 2);
+    TEST_ASSERT(h1.known_s > 90.0);   // 4000/40 + 2000/2000 = 101s
+    TEST_ASSERT(h1.agent_prior > 0.0);
+    TEST_ASSERT(!h1.session_over);
+
+    // One slot finishes without tool calls while another live slot still has tools:
+    // session must NOT end and agent_prior must stay active.
+    status.note_request_end(/*had_tools=*/true, /*made_tool_calls=*/false,
+                            /*client_disconnected=*/false, /*other_live_has_tools=*/true);
+    auto h_still_agent = status.thermal_hint(0, 0, 0.0);
+    TEST_ASSERT(!h_still_agent.session_over);
+    TEST_ASSERT(h_still_agent.agent_prior > 0.0);
+
+    // All slots parked (resident==0 -> phase=="idle", active==1): session_over stays false.
+    status.set_concurrent_requests(1, 0, /*parked=*/1);
+    status.note_request_end(true, false, false, false);
+    auto h_parked = status.thermal_hint(0, 0, 0.0);
+    TEST_ASSERT(h_parked.active == 1);
+    TEST_ASSERT(!h_parked.session_over);
+
+    // Drain to 0 active -> session_over becomes true; then start a new batch and
+    // verify stale 4000-token progress was cleared (falls back to 0.5 * 300 / 40 = 3.75s).
+    status.set_concurrent_requests(0, 0);
+    auto h_idle = status.thermal_hint(0, 0, 0.0);
+    TEST_ASSERT(h_idle.session_over);
+    TEST_ASSERT(h_idle.continuation_s == 0.0);
+
+    status.set_concurrent_requests(1, 1);
+    auto h_fresh = status.thermal_hint(0, 0, 0.0);
+    TEST_ASSERT(h_fresh.active == 1);
+    TEST_ASSERT(!h_fresh.session_over);
+    TEST_ASSERT(h_fresh.known_s < 10.0);
+
+    // Scheduler-held waiting work round-trips through snapshot.
+    status.set_scheduler_waiting(3, 1500, 900.0);
+    int w_cnt = 0, w_prompt = 0;
+    double w_comp = 0.0;
+    status.scheduler_waiting_snapshot(w_cnt, w_prompt, w_comp);
+    TEST_ASSERT(w_cnt == 3 && w_prompt == 1500 && std::fabs(w_comp - 900.0) < 1e-6);
 }
 
 TEST_CASE(ServerUnitFixture, test_parse_request_sampler_applies_defaults_and_overrides) {
@@ -19221,6 +19500,13 @@ TEST_CASE(ServerUnitFixture, test_sampler_needs_logit_processing) {
 
     cfg.rep_pen = 1.0f;
     TEST_ASSERT(!cfg.needs_logit_processing());
+
+    // min_p has no effect on greedy (temp == 0) decoding, so it must not disable
+    // the argmax fast path.
+    cfg.min_p = 0.005f;
+    TEST_ASSERT(!cfg.needs_logit_processing());
+    cfg.temp = 0.5f;
+    TEST_ASSERT(cfg.needs_logit_processing());
 }
 
 TEST_CASE(ServerUnitFixture, test_auto_concurrent_prefix_budget) {
@@ -21595,8 +21881,10 @@ TEST_CASE(ServerUnitFixture, test_http_image_policy_preserves_text_without_image
     std::vector<EncodedImage> images;
     std::string error;
     const json forged = json::array({{{"role", "user"}, {"content", IMAGE_PLACEHOLDER}}});
-    TEST_ASSERT(!prepare_request_images(forged, {true, true, IMAGE_PLACEHOLDER}, normalized, images, error));
-    TEST_ASSERT(normalized.is_null() && images.empty());
+    TEST_ASSERT(prepare_request_images(forged, {true, true, IMAGE_PLACEHOLDER}, normalized, images, error));
+    TEST_ASSERT(images.empty() && error.empty());
+    TEST_ASSERT(normalized.is_array() && normalized.size() == 1);
+    TEST_ASSERT(normalized[0].at("content").get<std::string>() == std::string("<\xe2\x80\x8b") + "image>");
 
     // ServerConfig::max_request_images defaults to MAX_REQUEST_IMAGES and wires
     // raised or unlimited (0) image counts through ImageInputLimits.

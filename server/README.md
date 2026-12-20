@@ -146,6 +146,23 @@ LUCE_TARGET=models/Qwen3.6-27B-Q4_K_M.gguf python3 scripts/run.py --prompt "def 
 
 The default draft path is discovered under `models/draft/`. Scripts prefer `dflash-draft-*.gguf`, then any `.gguf`, then `model.safetensors`. Explicit `.gguf` and safetensors drafts still work via `LUCE_DRAFT` / `--draft`; qwen35-compatible targets remain swappable via `LUCE_TARGET` / `--target`.
 
+## Mistral 5 Nano 95B-A7B (NemoChonk)
+
+Mistral 5 Nano (`general.architecture = nemochonk`) runs natively on `luce_server` with auto-discovered `MTP/` speculative decoding, dual-GPU tensor/expert parallelism on an R9700 + Ryzen AI MAX+, 2-slot concurrent serving, and Pixtral vision via `--mmproj`. Official GGUF weights, MTP drafter, and Q8_0 vision projector are hosted at [Lucebox/NemoChonk-Nano-95B-A7B-Preview-GGUF](https://huggingface.co/Lucebox/NemoChonk-Nano-95B-A7B-Preview-GGUF).
+
+```bash
+hf download Lucebox/NemoChonk-Nano-95B-A7B-Preview-GGUF \
+  NemoChonk-Nano-95B-A7B-Preview-MXFP4.gguf \
+  MTP/mtp-NemoChonk-Nano-95B-A7B-Preview-MXFP4.gguf \
+  mmproj-NemoChonk-Nano-95B-A7B-Preview-Q8_0.gguf \
+  --local-dir models/nemochonk
+
+./build/luce_server models/nemochonk/NemoChonk-Nano-95B-A7B-Preview-MXFP4.gguf \
+  --mmproj models/nemochonk/mmproj-NemoChonk-Nano-95B-A7B-Preview-Q8_0.gguf
+```
+
+On a Lucebox (R9700 + Strix Halo) the model card (`share/model_cards/nemochonk-nano-95b-a7b-preview.json`) automatically applies `nemochonk-r9700-strix` (`--target-device hip:0 --expert-device hip:1 --max-ctx 65536`), and `nemochonk-strix` on a Strix Halo-only host. Pass `--profile nemochonk-halo` on a Lucebox to keep the R9700 free.
+
 ## Native C++ HTTP server
 
 `luce_server` serves the same client-facing local API surface used by the
@@ -232,7 +249,7 @@ The command shape is `luce_server <model.gguf> [options]`. The first positional 
 
 Placement order:
 1. A discrete GPU that holds the model alone.
-2. The model's supported multi-GPU technique when the available devices together hold it: expert parallel (`--expert-device`) for DeepSeek V4/V4.1 (streaming overflow experts from storage when needed), Qwen3.8-Flash-Next / Qwen4 (`qwen4exp`), and Inkling 2 (`inkling2`/`inkling2_loop`), or layer splitting (`--target-devices`) for families with a layer-split adapter.
+2. The model's supported multi-GPU technique when the available devices together hold it: expert parallel (`--expert-device`) for DeepSeek V4/V4.1 (streaming overflow experts from storage when needed), Qwen3.8-Flash-Next / Qwen4 (`qwen4exp`), Inkling 2 (`inkling2`/`inkling2_loop`), and Mistral 5 Nano (`nemochonk`), or layer splitting (`--target-devices`) for families with a layer-split adapter.
 3. One available GPU that holds it, discrete first.
 4. For backends with expert offload, the roomiest available GPU.
 
@@ -244,7 +261,7 @@ Availability is a startup snapshot, not a GPU reservation: near-simultaneous lau
 
 DeepSeek's hybrid hot-expert budget reserves the same headroom floor as its post-load check (1.5 GiB on a discrete primary, 4 GiB on an integrated primary). KV memory remains charged to the primary even when all routed experts run on the secondary. All-cold placement does not require room for a hot expert round.
 
-`--profile <name>` applies a qualified hardware and model configuration. The profiles live in the model cards (`share/model_cards/<model>.json`, field `profiles`): `qwen38-r9700` (Qwen 3.8 27B on an R9700), `qwen38-halo` (Qwen 3.8 27B on the Lucebox's Strix Halo, leaving the R9700 free), `ds4-strix` (DeepSeek V4 on Strix Halo), `ds4-r9700-strix` (DeepSeek V4 with experts split between an R9700 and Strix Halo), `ds41-halo` (DeepSeek V4.1 on an R9700, Strix Halo and an SSD), `ds41-r9700-gorgon` (DeepSeek V4.1 on an R9700 beside a 192 GB Ryzen AI Max+ PRO 495, every expert resident), `ds41-gorgon` (DeepSeek V4.1 fully resident on the 192 GB Ryzen AI Max+ PRO 495 alone; not yet measured on one) and `qwen-next-r9700-strix` (Qwen 3.8 Flash-Next split between an R9700 and Strix Halo). A model served alone gets the first of its card's default profiles whose qualified GPUs come first in device order, with the memory the profile needs: `qwen38-r9700` with an R9700 as `hip:0`; for DeepSeek V4.1, `ds41-r9700-gorgon` with an R9700 as `hip:0` and an iGPU with at least 160 GiB (KFD's figure, the GTT) as `hip:1`, `ds41-gorgon` with such an iGPU as `hip:0`, else `ds41-halo` with an R9700 and Strix Halo. `--profile none` turns that off. Flags on the command line replace the profile's value, `--no-<flag>` leaves a profile flag out (for example `--no-peer-access`), and environment variables that are already set keep theirs. The startup log lists what the profile applied, and `luce_server --list-devices <model.gguf>` names the default profile that would apply.
+`--profile <name>` applies a qualified hardware and model configuration. The profiles live in the model cards (`share/model_cards/<model>.json`, field `profiles`): `qwen38-r9700` (Qwen 3.8 27B on an R9700), `qwen38-halo` (Qwen 3.8 27B on the Lucebox's Strix Halo, leaving the R9700 free), `ds4-strix` (DeepSeek V4 on Strix Halo), `ds4-r9700-strix` (DeepSeek V4 with experts split between an R9700 and Strix Halo), `ds41-halo` (DeepSeek V4.1 on an R9700, Strix Halo and an SSD), `ds41-r9700-gorgon` (DeepSeek V4.1 on an R9700 beside a 192 GB Ryzen AI Max+ PRO 495, every expert resident), `ds41-gorgon` (DeepSeek V4.1 fully resident on the 192 GB Ryzen AI Max+ PRO 495 alone; not yet measured on one) and `qwen-next-r9700-strix` (Qwen 3.8 Flash-Next split between an R9700 and Strix Halo), plus `nemochonk-r9700-strix`, `nemochonk-strix`, and `nemochonk-halo` (Mistral 5 Nano 95B-A7B on an R9700 + Strix Halo or Strix Halo alone). A model served alone gets the first of its card's default profiles whose qualified GPUs come first in device order, with the memory the profile needs: `qwen38-r9700` with an R9700 as `hip:0`; for DeepSeek V4.1, `ds41-r9700-gorgon` with an R9700 as `hip:0` and an iGPU with at least 160 GiB (KFD's figure, the GTT) as `hip:1`, `ds41-gorgon` with such an iGPU as `hip:0`, else `ds41-halo` with an R9700 and Strix Halo. `--profile none` turns that off. Flags on the command line replace the profile's value, `--no-<flag>` leaves a profile flag out (for example `--no-peer-access`), and environment variables that are already set keep theirs. The startup log lists what the profile applied, and `luce_server --list-devices <model.gguf>` names the default profile that would apply.
 
 ### Core server
 
@@ -258,8 +275,10 @@ DeepSeek's hybrid hot-expert budget reserves the same headroom floor as its post
 | `--default-max-tokens <N>` | model card or `16000` | Output cap when a request omits a token limit. |
 | `--model-name <name>` | `luce` | API alias returned by `/v1/models` and responses. It does not change the loaded weights. |
 | `--chat-template-file <path>` | model default | Jinja chat-template override. |
-| `--chat-codec <name>` | the model card's codec, else the arch's | Renders the model's official chat template to tokens: `qwen3.8` (Qwen3.8 27B and Flash-Next), `qwen3.6` (Qwen3.6 27B and 35B-A3B), `qwen3.5` (Qwen3.5 27B and 35B-A3B, the `qwen35`/`qwen35moe` default without a card), `deepseek4.1` (DeepSeek V4.1 Flash), `deepseek4` (DeepSeek V4 Flash). `test/chat_golden` checks them against the official templates and lists the deliberate differences: control-token text in a message stays text, and Qwen3.5 keeps earlier thinking unless the request sets `preserve_thinking: false`. `none` uses the arch's built-in renderer, which only Gemma 4, Laguna and BailingMoE3 have; the Qwen and DeepSeek archs render with a codec or `--chat-template-file`. |
+| `--chat-codec <name>` | the model card's codec, else the arch's | Renders the model's official chat template to tokens: `qwen4` (Qwen4-35B-A3B), `qwen3.8` (Qwen3.8 27B and Flash-Next), `qwen3.6` (Qwen3.6 27B and 35B-A3B), `qwen3.5` (Qwen3.5 27B and 35B-A3B, the `qwen35`/`qwen35moe` default without a card), `deepseek4.1` (DeepSeek V4.1 Flash), `deepseek4` (DeepSeek V4 Flash), `inkling2` (Inkling 2), `nemochonk` (Mistral 5 Nano / NemoChonk). `test/chat_golden` checks them against the official templates and lists the deliberate differences: control-token text in a message stays text, and Qwen3.5 keeps earlier thinking unless the request sets `preserve_thinking: false`. `none` uses the arch's built-in renderer, which only Gemma 4, Laguna and BailingMoE3 have; the other archs render with a codec or `--chat-template-file`. |
 | `--no-cors` | CORS enabled | Disable CORS headers. |
+| `--thermal-hint-file <path>` | off | Write the engine's thermal hint (seconds of full-power work ahead, phase, queue, rates) to `<path>` for the box fan controller. Also served at `GET /v1/lucebox/thermal`. |
+| `--thermal-hint-interval-ms <N>` | `1000` | Thermal hint write period, 100 through 10000 ms. |
 
 ### Speculative decode
 
@@ -286,7 +305,7 @@ DeepSeek's hybrid hot-expert budget reserves the same headroom floor as its post
 |---|---|---|
 | `--target-device <backend:gpu\|auto>` | `auto:0` or `LUCE_TARGET_DEVICE` | Place the target on a CUDA or HIP device. `auto` uses available free memory and the model's supported topology, preserving requested features; see the placement policy above. |
 | `--draft-device <backend:gpu>` | `auto:0` | Place the draft on a CUDA or HIP device. DeepSeek V4 and `--target-device auto` default to the target GPU; auto chooses another GPU for the drafter when the target GPU does not have enough memory (see above). |
-| `--expert-device <backend:gpu>` | none | DeepSeek V4/V4.1, Qwen3.8-Flash-Next / Qwen4 (`qwen4exp`), and Inkling 2: keep dense work on the target and run routed experts (and overflow KV cache where supported) on this GPU in the same process. |
+| `--expert-device <backend:gpu>` | none | DeepSeek V4/V4.1, Qwen3.8-Flash-Next / Qwen4 (`qwen4exp`), Inkling 2, and NemoChonk (`nemochonk`): keep dense work on the target and run routed experts (and overflow KV cache where supported) on this GPU in the same process. |
 | `--target-devices <list>` | one device | Select multiple target devices, such as `cuda:0,cuda:1`. |
 | `--target-split-mode layer\|tensor` | `layer` | Select the multi-GPU target strategy. |
 | `--target-layer-split <weights>` | none | Optional layer-split weights. |

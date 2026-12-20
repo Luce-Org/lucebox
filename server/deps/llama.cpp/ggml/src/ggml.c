@@ -1250,9 +1250,15 @@ static const char * GGML_OP_NAME[GGML_OP_COUNT] = {
     "QSA_DECODE_IDS",
     "INKLING2_OP",
     "HC_BOUNDARY",
+    "NEMO_HC_READ",
+    "NEMO_HC_WRITE",
+    "NEMO_RELU_SQR",
+    "NEMO_GDN_PREP",
+    "NEMO_GDN_CONV",
+    "NEMO_GDN_POST",
 };
 
-static_assert(GGML_OP_COUNT == 115, "GGML_OP_COUNT != 115");
+static_assert(GGML_OP_COUNT == 121, "GGML_OP_COUNT != 121");
 
 static const char * GGML_OP_SYMBOL[GGML_OP_COUNT] = {
     "none",
@@ -1388,9 +1394,15 @@ static const char * GGML_OP_SYMBOL[GGML_OP_COUNT] = {
     "qsa_decode_ids(blocks,positions)",
     "inkling2_op(x)",
     "hc_boundary(inj,res,blk,gamma,wd,wu,wi)",
+    "nemo_hc_read(streams,w,gamma)",
+    "nemo_hc_write(streams,mix,write_w,update)",
+    "nemo_relu_sqr(x)",
+    "nemo_gdn_prep(mixed,beta,alpha,dt,a)",
+    "nemo_gdn_conv(proj,conv_w,state)",
+    "nemo_gdn_post(gdn,gate,norm)",
 };
 
-static_assert(GGML_OP_COUNT == 115, "GGML_OP_COUNT != 115");
+static_assert(GGML_OP_COUNT == 121, "GGML_OP_COUNT != 121");
 
 static_assert(GGML_OP_POOL_COUNT == 2, "GGML_OP_POOL_COUNT != 2");
 
@@ -4277,6 +4289,211 @@ struct ggml_tensor * ggml_set_rows_masked(
         struct ggml_tensor  * c) {
     struct ggml_tensor * result = ggml_set_rows(ctx, a, b, c);
     ggml_set_op_params_i32(result, 0, 1);
+    return result;
+}
+
+// ggml_nemo_hc_read / write (NemoChonk hyper-connection streams)
+
+struct ggml_tensor * ggml_nemo_hc_read(
+        struct ggml_context * ctx,
+        struct ggml_tensor  * streams,
+        struct ggml_tensor  * w,
+        struct ggml_tensor  * gamma,
+        float                 eps) {
+    GGML_ASSERT(streams && w && gamma);
+    GGML_ASSERT(streams->type == GGML_TYPE_F32 && w->type == GGML_TYPE_F32 && gamma->type == GGML_TYPE_F32);
+    GGML_ASSERT(streams->ne[0] == 3 && streams->ne[2] == 1 && streams->ne[3] == 1);
+    GGML_ASSERT(ggml_nelements(w) == 3);
+    const int64_t n_embd = gamma->ne[0];
+    GGML_ASSERT(n_embd > 0 && streams->ne[1] > 0 && streams->ne[1] % n_embd == 0);
+    const int64_t n_tokens = streams->ne[1] / n_embd;
+    GGML_ASSERT(ggml_is_contiguous(streams) && ggml_is_contiguous(w) && ggml_is_contiguous(gamma));
+    struct ggml_tensor * result = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n_embd, n_tokens);
+    ggml_set_op_params(result, &eps, sizeof(eps));
+    result->op     = GGML_OP_NEMO_HC_READ;
+    result->src[0] = streams;
+    result->src[1] = w;
+    result->src[2] = gamma;
+    return result;
+}
+
+struct ggml_tensor * ggml_nemo_hc_write(
+        struct ggml_context * ctx,
+        struct ggml_tensor  * streams,
+        struct ggml_tensor  * mix,
+        struct ggml_tensor  * write_w,
+        struct ggml_tensor  * update) {
+    GGML_ASSERT(streams && mix && write_w && update);
+    GGML_ASSERT(streams->type == GGML_TYPE_F32 && update->type == GGML_TYPE_F32);
+    GGML_ASSERT(streams->ne[0] == 3 && streams->ne[2] == 1 && streams->ne[3] == 1);
+    GGML_ASSERT(update->ne[2] == 1 && update->ne[3] == 1);
+    GGML_ASSERT((int64_t) update->ne[0] * update->ne[1] == streams->ne[1]);
+    GGML_ASSERT((mix->type == GGML_TYPE_F16 || mix->type == GGML_TYPE_BF16 || mix->type == GGML_TYPE_F32) &&
+                mix->ne[0] == 3 && mix->ne[1] == 3 &&
+                mix->ne[2] == 1 && mix->ne[3] == 1);
+    GGML_ASSERT(write_w->type == GGML_TYPE_F32 && ggml_nelements(write_w) == 3);
+    GGML_ASSERT(ggml_is_contiguous(streams) && ggml_is_contiguous(update) && ggml_is_contiguous(mix) && ggml_is_contiguous(write_w));
+    struct ggml_tensor * result = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 3, streams->ne[1]);
+    result->op     = GGML_OP_NEMO_HC_WRITE;
+    result->src[0] = streams;
+    result->src[1] = mix;
+    result->src[2] = write_w;
+    result->src[3] = update;
+    return result;
+}
+
+struct ggml_tensor * ggml_nemo_relu_sqr(
+        struct ggml_context * ctx,
+        struct ggml_tensor  * a,
+        float                 clamp) {
+    GGML_ASSERT(a && a->type == GGML_TYPE_F32 && ggml_is_contiguous(a));
+    struct ggml_tensor * result = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, a->ne[0], a->ne[1], a->ne[2], a->ne[3]);
+    ggml_set_op_params(result, &clamp, sizeof(clamp));
+    result->op     = GGML_OP_NEMO_RELU_SQR;
+    result->src[0] = a;
+    return result;
+}
+
+struct ggml_tensor * ggml_nemo_gdn_prep(
+        struct ggml_context * ctx,
+        struct ggml_tensor  * mixed,
+        struct ggml_tensor  * beta_raw,
+        struct ggml_tensor  * alpha_raw,
+        struct ggml_tensor  * dt,
+        struct ggml_tensor  * ssm_a,
+        int                   h, int d, int v, int r,
+        float                 decay_min) {
+    GGML_ASSERT(mixed && beta_raw && alpha_raw && dt && ssm_a);
+    GGML_ASSERT(mixed->type == GGML_TYPE_F32 && beta_raw->type == GGML_TYPE_F32 &&
+                alpha_raw->type == GGML_TYPE_F32 && dt->type == GGML_TYPE_F32 && ssm_a->type == GGML_TYPE_F32);
+    GGML_ASSERT(h > 0 && d > 0 && d <= 128 && v > 0 && v <= d && r > 0);
+    const int64_t T = mixed->ne[1];
+    const int64_t channels = (int64_t) h * (d + (int64_t) r * (d + v));
+    GGML_ASSERT(T > 0 && mixed->ne[0] == channels && mixed->ne[2] == 1 && mixed->ne[3] == 1 &&
+                ggml_is_contiguous(mixed));
+    GGML_ASSERT(beta_raw->ne[0] == (int64_t) h * r && beta_raw->ne[1] == T &&
+                beta_raw->ne[2] == 1 && beta_raw->ne[3] == 1 &&
+                ggml_is_contiguous_rows(beta_raw) && beta_raw->nb[1] % sizeof(float) == 0);
+    GGML_ASSERT(alpha_raw->ne[0] == h && alpha_raw->ne[1] == T &&
+                alpha_raw->ne[2] == 1 && alpha_raw->ne[3] == 1 &&
+                ggml_is_contiguous_rows(alpha_raw) && alpha_raw->nb[1] % sizeof(float) == 0);
+    GGML_ASSERT(ggml_nelements(dt) == h && ggml_is_contiguous(dt));
+    GGML_ASSERT(ggml_nelements(ssm_a) == h && ggml_is_contiguous(ssm_a));
+    const int64_t d64 = d, h64 = h, r64 = r;
+    const int64_t total = h64 * T * r64 * (3 * d64 + 2);
+    struct ggml_tensor * result = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, total);
+    int32_t params[4] = { h, d, v, r };
+    ggml_set_op_params(result, params, sizeof(params));
+    ggml_set_op_params_f32(result, 4, decay_min);
+    result->op     = GGML_OP_NEMO_GDN_PREP;
+    result->src[0] = mixed;
+    result->src[1] = beta_raw;
+    result->src[2] = alpha_raw;
+    result->src[3] = dt;
+    result->src[4] = ssm_a;
+    return result;
+}
+
+struct ggml_tensor * ggml_nemo_gdn_conv(
+        struct ggml_context * ctx,
+        struct ggml_tensor  * proj,
+        struct ggml_tensor  * conv_w,
+        struct ggml_tensor  * conv_state,
+        int                   q_rows, int k_rows, int v_rows,
+        struct ggml_tensor  * spec_conv) {
+    GGML_ASSERT(proj && conv_w && conv_state);
+    GGML_ASSERT(proj->type == GGML_TYPE_F32 && conv_w->type == GGML_TYPE_F32 && conv_state->type == GGML_TYPE_F32);
+    GGML_ASSERT(q_rows >= 0 && k_rows >= 0 && v_rows >= 0);
+    const int64_t channels = (int64_t) q_rows + k_rows + v_rows;
+    GGML_ASSERT(channels > 0 && proj->ne[0] >= channels);
+    GGML_ASSERT(proj->ne[1] > 0 && proj->ne[2] == 1 && proj->ne[3] == 1 && ggml_is_contiguous(proj));
+    const int64_t T = proj->ne[1];
+    GGML_ASSERT(conv_w->ne[0] == 4 && conv_w->ne[1] == channels &&
+                conv_w->ne[2] == 1 && conv_w->ne[3] == 1 && ggml_is_contiguous(conv_w));
+    GGML_ASSERT(conv_state->ne[0] == 3 && conv_state->ne[1] == channels &&
+                conv_state->ne[2] == 1 && conv_state->ne[3] == 1 && ggml_is_contiguous(conv_state));
+    if (spec_conv) {
+        GGML_ASSERT(spec_conv->type == GGML_TYPE_F32 && spec_conv->ne[0] == 3 &&
+                    spec_conv->ne[1] == channels && spec_conv->ne[2] >= T && spec_conv->ne[3] == 1 &&
+                    ggml_is_contiguous(spec_conv));
+    }
+    struct ggml_tensor * result = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, channels, T);
+    int32_t params[4] = { q_rows, k_rows, v_rows, 0 };
+    ggml_set_op_params(result, params, sizeof(params));
+    result->op     = GGML_OP_NEMO_GDN_CONV;
+    result->src[0] = proj;
+    result->src[1] = conv_w;
+    result->src[2] = conv_state;
+    result->src[3] = spec_conv;
+    return result;
+}
+
+struct ggml_tensor * ggml_nemo_gdn_conv_split(
+        struct ggml_context * ctx,
+        struct ggml_tensor  * qk_proj,
+        struct ggml_tensor  * v_proj,
+        struct ggml_tensor  * conv_w,
+        struct ggml_tensor  * conv_state,
+        int                   q_rows, int k_rows, int v_rows,
+        struct ggml_tensor  * spec_conv) {
+    GGML_ASSERT(qk_proj && v_proj && conv_w && conv_state);
+    GGML_ASSERT(qk_proj->type == GGML_TYPE_F32 && v_proj->type == GGML_TYPE_F32 &&
+                conv_w->type == GGML_TYPE_F32 && conv_state->type == GGML_TYPE_F32);
+    GGML_ASSERT(q_rows >= 0 && k_rows >= 0 && v_rows >= 0);
+    const int64_t qk_rows = (int64_t) q_rows + k_rows;
+    const int64_t channels = qk_rows + v_rows;
+    GGML_ASSERT(channels > 0 && qk_proj->ne[0] >= qk_rows && v_proj->ne[0] >= v_rows);
+    GGML_ASSERT(qk_proj->ne[1] > 0 && qk_proj->ne[1] == v_proj->ne[1] &&
+                qk_proj->ne[2] == 1 && qk_proj->ne[3] == 1 && ggml_is_contiguous(qk_proj) &&
+                v_proj->ne[2] == 1 && v_proj->ne[3] == 1 && ggml_is_contiguous(v_proj));
+    const int64_t T = qk_proj->ne[1];
+    GGML_ASSERT(conv_w->ne[0] == 4 && conv_w->ne[1] == channels &&
+                conv_w->ne[2] == 1 && conv_w->ne[3] == 1 && ggml_is_contiguous(conv_w));
+    GGML_ASSERT(conv_state->ne[0] == 3 && conv_state->ne[1] == channels &&
+                conv_state->ne[2] == 1 && conv_state->ne[3] == 1 && ggml_is_contiguous(conv_state));
+    if (spec_conv) {
+        GGML_ASSERT(spec_conv->type == GGML_TYPE_F32 && spec_conv->ne[0] == 3 &&
+                    spec_conv->ne[1] == channels && spec_conv->ne[2] >= T && spec_conv->ne[3] == 1 &&
+                    ggml_is_contiguous(spec_conv));
+    }
+    struct ggml_tensor * result = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, channels, T);
+    int32_t params[4] = { q_rows, k_rows, v_rows, 1 };
+    ggml_set_op_params(result, params, sizeof(params));
+    result->op     = GGML_OP_NEMO_GDN_CONV;
+    result->src[0] = qk_proj;
+    result->src[1] = conv_w;
+    result->src[2] = conv_state;
+    result->src[3] = v_proj;
+    result->src[4] = spec_conv;
+    return result;
+}
+
+struct ggml_tensor * ggml_nemo_gdn_post(
+        struct ggml_context * ctx,
+        struct ggml_tensor  * gdn,
+        struct ggml_tensor  * gate_proj,
+        struct ggml_tensor  * ssm_norm,
+        int                   h, int v, int r, float eps) {
+    GGML_ASSERT(gdn && gate_proj && ssm_norm);
+    GGML_ASSERT(gdn->type == GGML_TYPE_F32 && gate_proj->type == GGML_TYPE_F32 && ssm_norm->type == GGML_TYPE_F32);
+    GGML_ASSERT(h > 0 && v > 0 && v <= 128 && r > 0);
+    GGML_ASSERT(gdn->ne[0] % h == 0);
+    const int64_t d = gdn->ne[0] / h;
+    GGML_ASSERT(d >= v);
+    const int64_t T = gate_proj->ne[1];
+    GGML_ASSERT(T > 0 && gate_proj->ne[2] == 1 && gate_proj->ne[3] == 1);
+    GGML_ASSERT(gdn->ne[1] >= T * r && gdn->ne[2] == 1 && gdn->ne[3] == 1);
+    GGML_ASSERT(gate_proj->ne[0] == (int64_t) v * h && ggml_nelements(ssm_norm) == (int64_t) v * h);
+    GGML_ASSERT(ggml_is_contiguous(gdn) && ggml_is_contiguous_rows(gate_proj) &&
+                gate_proj->nb[1] % sizeof(float) == 0 && ggml_is_contiguous(ssm_norm));
+    struct ggml_tensor * result = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, (int64_t) v * h, T);
+    int32_t params[3] = { h, v, r };
+    ggml_set_op_params(result, params, sizeof(params));
+    ggml_set_op_params_f32(result, 3, eps);
+    result->op     = GGML_OP_NEMO_GDN_POST;
+    result->src[0] = gdn;
+    result->src[1] = gate_proj;
+    result->src[2] = ssm_norm;
     return result;
 }
 

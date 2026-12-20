@@ -2540,6 +2540,15 @@ static void ggml_compute_forward(struct ggml_compute_params * params, struct ggm
             {
                 // nop
             } break;
+        case GGML_OP_NEMO_HC_READ:
+        case GGML_OP_NEMO_HC_WRITE:
+        case GGML_OP_NEMO_RELU_SQR:
+        case GGML_OP_NEMO_GDN_PREP:
+        case GGML_OP_NEMO_GDN_CONV:
+        case GGML_OP_NEMO_GDN_POST:
+            {
+                GGML_ABORT("NemoChonk GPU-only op cannot run on CPU");
+            }
         case GGML_OP_COUNT:
             {
                 GGML_ABORT("fatal error");
@@ -2825,6 +2834,13 @@ static int ggml_get_n_tasks(struct ggml_tensor * node, int n_threads) {
             GGML_ABORT("explicit vision attention cannot be planned on CPU");
         case GGML_OP_INKLING2_OP:
             GGML_ABORT("GGML_OP_INKLING2_OP cannot be planned on CPU");
+        case GGML_OP_NEMO_HC_READ:
+        case GGML_OP_NEMO_HC_WRITE:
+        case GGML_OP_NEMO_RELU_SQR:
+        case GGML_OP_NEMO_GDN_PREP:
+        case GGML_OP_NEMO_GDN_CONV:
+        case GGML_OP_NEMO_GDN_POST:
+            GGML_ABORT("NemoChonk GPU-only op cannot be planned on CPU");
         case GGML_OP_RWKV_WKV6:
         case GGML_OP_GATED_LINEAR_ATTN:
         case GGML_OP_RWKV_WKV7:
@@ -3408,6 +3424,15 @@ struct ggml_cplan ggml_graph_plan(
                         const int64_t S_v = node->src[2]->ne[0];
                         cur = S_v * sizeof(float) * n_tasks;
                     } break;
+                case GGML_OP_NEMO_HC_READ:
+                case GGML_OP_NEMO_HC_WRITE:
+                case GGML_OP_NEMO_RELU_SQR:
+                case GGML_OP_NEMO_GDN_PREP:
+                case GGML_OP_NEMO_GDN_CONV:
+                case GGML_OP_NEMO_GDN_POST:
+                    {
+                        GGML_ABORT("NemoChonk GPU-only op cannot be planned on CPU");
+                    }
                 case GGML_OP_COUNT:
                     {
                         GGML_ABORT("fatal error");

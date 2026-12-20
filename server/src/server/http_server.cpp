@@ -56,6 +56,7 @@
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
+#include <filesystem>
 #include <system_error>
 #include <cstdlib>
 #include <cstring>
@@ -1223,6 +1224,13 @@ SamplerCfg parse_request_sampler(const json & body,
         "top_p", card && defaults.has_top_p ? defaults.top_p : 1.0f);
     sampler.top_k = nullable_int(
         "top_k", card && defaults.has_top_k ? defaults.top_k : 0);
+    const json * min_p_field = non_null_request_field(body, "min_p");
+    if (!min_p_field && body.contains("extra_body") && body["extra_body"].is_object()) {
+        min_p_field = non_null_request_field(body["extra_body"], "min_p");
+    }
+    sampler.min_p = std::max(0.0f, min_p_field
+        ? min_p_field->get<float>()
+        : (card && defaults.has_min_p ? defaults.min_p : 0.0f));
     if (const auto * seed = non_null_request_field(body, "seed")) {
         sampler.seed = seed->get<uint64_t>();
         sampler.has_seed = true;
@@ -1265,6 +1273,12 @@ void apply_no_thinking_sampler_defaults(const json & body,
     }
     if (no_thinking.has_top_k && !non_null_request_field(body, "top_k")) {
         sampler.top_k = no_thinking.top_k;
+    }
+    if (no_thinking.has_min_p) {
+        const bool min_p_set = non_null_request_field(body, "min_p") != nullptr ||
+            (body.contains("extra_body") && body["extra_body"].is_object() &&
+             non_null_request_field(body["extra_body"], "min_p") != nullptr);
+        if (!min_p_set) sampler.min_p = (std::max)(0.0f, no_thinking.min_p);
     }
     if (no_thinking.has_presence_penalty &&
         !non_null_request_field(body, "presence_penalty")) {
@@ -1493,6 +1507,10 @@ json build_props_body(const ServerConfig & config,
                 {"admission_coalesce_ms", config.admission_coalesce_ms},
                 {"shared_prefix_wait_min_tokens", config.shared_prefix_wait_min_tokens},
                 {"decode_kv_offload_bytes", config.decode_kv_offload_bytes},
+            }},
+            {"thermal_hint", {
+                {"file", config.thermal_hint_file},
+                {"interval_ms", config.thermal_hint_interval_ms},
             }},
             // Device placement strings (e.g. "auto:0", "cuda:0"). Empty
             // string when no draft model is loaded.
@@ -2313,6 +2331,7 @@ void HttpServer::shutdown() {
     }
     engine_.stop_serving();
     cancel_queued_residency_ops();
+    if (thermal_hint_thread_.joinable()) thermal_hint_thread_.join();
 
     // Close SSE client connections.
     {
@@ -2505,6 +2524,9 @@ int HttpServer::run(const std::vector<HttpServer *> & models) {
             }
         }
     }
+    if (!config_.thermal_hint_file.empty()) {
+        thermal_hint_thread_ = std::thread([this]() { thermal_hint_writer_loop(); });
+    }
 
     // Accept loop.
     while (!stopping_.load()) {
@@ -2582,6 +2604,7 @@ int HttpServer::run(const std::vector<HttpServer *> & models) {
     for (auto & model : models_) stop_worker(model.server);
     engine_.stop_serving();
     for (auto & model : models_) model.server->engine_.stop_serving();
+    if (thermal_hint_thread_.joinable()) thermal_hint_thread_.join();
     // The serving thread is gone: residency operations still queued never run.
     cancel_queued_residency_ops();
 
@@ -2633,6 +2656,13 @@ void HttpServer::handle_client(SocketHandle fd) {
     // reinstating them (residency.cpp, docs/specs/model-swap.md).
     if (hr.path == "/v1/residency" && (hr.method == "GET" || hr.method == "POST")) {
         handle_residency_request(fd, hr.method, hr.body);
+        socket_close(fd);
+        return;
+    }
+
+    // Thermal hint for the box fan controller (see ServerStatus::thermal_hint).
+    if (hr.method == "GET" && hr.path == "/v1/lucebox/thermal") {
+        send_response(fd, 200, "application/json", thermal_hint_json().dump() + "\n");
         socket_close(fd);
         return;
     }
@@ -3313,9 +3343,10 @@ void apply_request_reasoning(
     // Explicit thinking budgets override reasoning-effort tiers. Template
     // kwargs can still override whether the rendered prompt enables thinking.
     // Default: thinking OFF (Qwen3.6 thinking wrecks DFlash acceptance
-    // rates; clients opt in explicitly). Qwen3.8-Flash-Next's own template
-    // thinks by default, so it keeps the budget envelope on unless disabled.
-    bool enable_thinking = config.arch == "qwen4exp";
+    // rates; clients opt in explicitly). Qwen3.8-Flash-Next's and NemoChonk's
+    // own templates think by default, so they keep the budget envelope on
+    // unless disabled.
+    bool enable_thinking = config.arch == "qwen4exp" || config.arch == "nemochonk";
     int request_budget_tokens = -1;
     int request_reply_budget = -1;
     int effort_phase1_cap = -1;
@@ -3613,12 +3644,20 @@ bool HttpServer::render_messages_to_text(
         const std::string & eos = tokenizer_.eos_id() >= 0
             ? tokenizer_.raw_token(tokenizer_.eos_id())
             : std::string();
+        std::string template_effort;
+        if (config_.arch == "qwen4exp") {
+            template_effort = qwen4exp_template_effort(req.reasoning_effort);
+        } else if (config_.arch == "nemochonk") {
+            template_effort = req.thinking_enabled
+                ? nemochonk_template_effort(req.reasoning_effort)
+                : std::string("low");
+        }
         try {
             rendered = render_chat_template_jinja(
                 config_.chat_template_src, chat_messages, bos, eos,
                 add_generation_prompt,
                 req.thinking_enabled, tools_json,
-                config_.arch == "qwen4exp" ? qwen4exp_template_effort(req.reasoning_effort) : std::string(),
+                template_effort,
                 req.preserve_thinking);
         } catch (const std::exception & e) {
             error = std::string("chat template (jinja) render failed: ") + e.what();
@@ -7346,6 +7385,8 @@ KvLease HttpServer::prepare_generation_cache(
     status_.set_flags(
         cache.using_restore, prepared.compressed,
         !config_.draft_path.empty());
+    status_.set_prefill_tokens((int)effective_prompt.size() -
+                               (cache.using_restore ? cache.prefix_len : 0));
     broadcast_status();
     return cache;
 }
@@ -7567,8 +7608,13 @@ json HttpServer::memory_json() const {
 }
 
 bool HttpServer::think_tags_are_tokens() const {
-    return chat_codec_ &&
-        (think_close_token(tokenizer_) >= 0 || chat_codec_->id().rfind("inkling2/", 0) == 0);
+    // NemoChonk uses [THINK]/[/THINK] control tokens as thinking boundaries
+    // (think_close_token checks "</think>", so arch/codec match explicitly).
+    return config_.arch == "nemochonk" ||
+        (chat_codec_ &&
+         (think_close_token(tokenizer_) >= 0 ||
+          chat_codec_->id().rfind("inkling2/", 0) == 0 ||
+          chat_codec_->id().rfind("nemochonk/", 0) == 0));
 }
 
 bool HttpServer::save_generated_turn(
@@ -8043,6 +8089,11 @@ std::unique_ptr<SseEmitter> HttpServer::make_sse_emitter(
         req.started_in_thinking,
         tool_checks::tool_calls_allowed(req.tool_choice, req.tool_checks_pass));
     emitter->set_chat_codec(chat_codec_.get());
+    if (config_.arch == "nemochonk") {
+        // Mistral/NemoChonk reasoning boundaries are control tokens, not
+        // the generic </think> text.
+        emitter->set_think_token_markers("[THINK]", "[/THINK]");
+    }
     emitter->set_think_tags_are_tokens(think_tags_are_tokens());
     emitter->set_bare_tool_name_call(config_.arch == "laguna");
     emitter->set_thinking_opt_in(req.thinking_opt_in);
@@ -8171,6 +8222,7 @@ void HttpServer::process_job(ServerJob * job) {
         info.top_p = req.sampler.top_p;
         info.top_k = req.sampler.top_k;
         info.thinking_enabled = req.thinking_enabled;
+        info.has_tools = req.tools.is_array() && !req.tools.empty();
         status_.set_running(prompt_excerpt, (int)req.prompt_tokens.size(), req.stream, info);
     }
     // Store messages JSON for request inspection (truncate to avoid huge payloads).
@@ -8389,6 +8441,9 @@ void HttpServer::process_job(ServerJob * job) {
         const std::string finish = client_disconnected
             ? "client_disconnect"
             : (result.ok() ? emitter.finish_reason() : "error");
+        status_.note_request_end(req.tools.is_array() && !req.tools.empty(),
+                                 finish == "tool_calls" || !emitter.tool_calls().empty(),
+                                 client_disconnected);
 
         std::fprintf(stderr,
             "[server] chat DONE %s ok=%s in=%zu effective_in=%zu out=%d "
@@ -8483,6 +8538,9 @@ void HttpServer::process_job(ServerJob * job) {
     perf.pflash = pflash_compressed;
     perf.spec_decode = result.spec_decode_ran;
     perf.timestamp = std::chrono::steady_clock::now();
+    perf.thinking_enabled = req.thinking_enabled;
+    perf.max_output = req.max_output;
+    perf.has_tools = req.tools.is_array() && !req.tools.empty();
     status_.record_perf(perf);
     status_.update_completion_tokens(completion_tokens);
     broadcast_status();
@@ -8582,6 +8640,117 @@ void HttpServer::release_serial_slot(ServerJob * job) {
 }
 
 // ─── Job queue ──────────────────────────────────────────────────────────
+
+ServerStatus::ThermalHint HttpServer::thermal_hint_single() {
+    int queued = 0, queued_prompt_tokens = 0;
+    double queued_completion_tokens = 0.0;
+    {
+        std::lock_guard<std::mutex> lk(queue_mu_);
+        for (ServerJob * j = queue_head_; j; j = j->next) {
+            ++queued;
+            queued_prompt_tokens += (int)j->req.prompt_tokens.size();
+            queued_completion_tokens += status_.expected_completion_len(
+                j->req.thinking_enabled, j->req.max_output);
+        }
+    }
+    int sched_wait = 0, sched_prompt = 0;
+    double sched_comp = 0.0;
+    status_.scheduler_waiting_snapshot(sched_wait, sched_prompt, sched_comp);
+    queued += sched_wait;
+    queued_prompt_tokens += sched_prompt;
+    queued_completion_tokens += sched_comp;
+    return status_.thermal_hint(queued, queued_prompt_tokens, queued_completion_tokens);
+}
+
+json HttpServer::thermal_hint_json() {
+    if (models_.empty()) {
+        return ServerStatus::thermal_hint_to_json(thermal_hint_single());
+    }
+    // Multi-model routing mode: aggregate across every routed model plus
+    // requests waiting at the routing gate.
+    ServerStatus::ThermalHint agg;
+    bool saw_prefill = false, saw_decode = false, saw_mixed = false;
+    bool all_session_over = true;
+    double sum_prefill_tps = 0.0;
+    double sum_decode_tps = 0.0;
+    double max_comp_len = 0.0;
+    for (const auto & m : models_) {
+        const ServerStatus::ThermalHint h = m.server->thermal_hint_single();
+        agg.active += h.active;
+        agg.queued += h.queued;
+        agg.queued_prompt_tokens += h.queued_prompt_tokens;
+        if (h.known_s > agg.known_s) agg.known_s = h.known_s;
+        if (h.duty_60s > agg.duty_60s) agg.duty_60s = h.duty_60s;
+        if (h.agent_prior > agg.agent_prior) agg.agent_prior = h.agent_prior;
+        if (h.elapsed_s > agg.elapsed_s) agg.elapsed_s = h.elapsed_s;
+        sum_prefill_tps += h.prefill_tok_s;
+        sum_decode_tps += h.decode_tok_s;
+        if (h.completion_len > max_comp_len) max_comp_len = h.completion_len;
+        if (!h.session_over) all_session_over = false;
+        if (std::strcmp(h.phase, "mixed") == 0) saw_mixed = true;
+        else if (std::strcmp(h.phase, "prefill") == 0) saw_prefill = true;
+        else if (std::strcmp(h.phase, "decode") == 0) saw_decode = true;
+    }
+    int routing_waiters = 0;
+    {
+        std::lock_guard<std::mutex> lk(routing_mu_);
+        routing_waiters = routing_waiters_;
+    }
+    agg.queued += routing_waiters;
+    agg.prefill_tok_s = sum_prefill_tps > 0.0 ? sum_prefill_tps : ServerStatus::kDefaultPrefillTokS;
+    agg.decode_tok_s = sum_decode_tps > 0.0 ? sum_decode_tps : ServerStatus::kDefaultDecodeTokS;
+    agg.completion_len = max_comp_len > 0.0 ? max_comp_len : ServerStatus::kDefaultCompletionLen;
+    if (routing_waiters > 0) {
+        agg.known_s += (double)routing_waiters * agg.completion_len / agg.decode_tok_s;
+    }
+    if (saw_mixed || (saw_prefill && saw_decode)) agg.phase = "mixed";
+    else if (saw_prefill) agg.phase = "prefill";
+    else if (saw_decode) agg.phase = "decode";
+    else agg.phase = "idle";
+    agg.session_over = all_session_over && agg.active == 0 && routing_waiters == 0;
+    const double duty = agg.session_over
+        ? 0.0 : (agg.duty_60s > agg.agent_prior ? agg.duty_60s : agg.agent_prior);
+    agg.continuation_s = duty * (ServerStatus::kLookaheadS - agg.known_s > 0.0
+                                     ? ServerStatus::kLookaheadS - agg.known_s : 0.0);
+    agg.busy_s_ahead = agg.known_s + agg.continuation_s;
+    return ServerStatus::thermal_hint_to_json(agg);
+}
+
+void HttpServer::thermal_hint_writer_loop() {
+    // Write-then-rename so a reader never sees a partial file; a failed write
+    // is logged once and retried on the next tick. std::filesystem::rename
+    // uses MoveFileExW(..., MOVEFILE_REPLACE_EXISTING) on Windows and atomic
+    // rename(2) on POSIX.
+    const std::filesystem::path dst(config_.thermal_hint_file);
+    const std::filesystem::path tmp(config_.thermal_hint_file + ".tmp");
+    bool warned = false;
+    while (!stopping_.load()) {
+        const std::string body = thermal_hint_json().dump() + "\n";
+        bool ok = false;
+        {
+            std::ofstream ofs(tmp, std::ios::binary | std::ios::trunc);
+            ofs << body;
+            ofs.flush();
+            ofs.close();
+            ok = !ofs.fail();
+        }
+        std::error_code ec;
+        if (ok) {
+            std::filesystem::rename(tmp, dst, ec);
+            ok = !ec;
+        }
+        if (!ok && !warned) {
+            std::fprintf(stderr, "[server] thermal hint: cannot write %s%s%s\n",
+                         config_.thermal_hint_file.c_str(),
+                         ec ? ": " : "",
+                         ec ? ec.message().c_str() : "");
+            warned = true;
+        }
+        for (int waited = 0; waited < config_.thermal_hint_interval_ms && !stopping_.load(); waited += 50) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(50));
+        }
+    }
+}
 
 void HttpServer::enqueue(ServerJob * job) {
     job->arrived_at = std::chrono::steady_clock::now();

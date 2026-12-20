@@ -153,8 +153,8 @@ static void print_usage(const char * prog) {
         "  --lora-scale <float> LoRA adapter scale multiplier (default: 1.0; applies to\n"
         "                       the preceding --lora, or as default when given before --lora)\n"
         "  --ple <path>         Standalone per-layer n-gram (engram) table GGUF (qwen4exp)\n"
-        "  --mmproj <path>      Vision projector GGUF: enables image input (Qwen3.5/3.8/4, DS4V)\n"
-        "  --mmproj-device hip:N  Run the DS4V image encoder on another GPU (one-GPU layout)\n"
+        "  --mmproj <path>      Vision projector GGUF: enables image input (Qwen3.5/3.8/4, DS4V, NemoChonk)\n"
+        "  --mmproj-device hip:N  Run the image encoder on another GPU (DS4V one-GPU layout, NemoChonk)\n"
         "  --max-request-images <N> Max images per request (default: 16; 0 = unlimited;\n"
         "                       larger image-heavy requests use more encoder scratch, image\n"
         "                       tokens, and prefill time for concurrent text streams)\n"
@@ -191,9 +191,9 @@ static void print_usage(const char * prog) {
         "                                 --list-devices. Env: LUCE_TARGET_DEVICE\n"
         "  --draft-device <backend:gpu>   Draft device (default: auto:0; DeepSeek4\n"
         "                                 and --target-device auto: the target GPU)\n"
-        "  --expert-device <backend:gpu>  DeepSeek4, Qwen3.8-Flash-Next, Qwen4: keep dense\n"
-        "                                 work and hot/replica experts on the target and\n"
-        "                                 run remaining/split routed experts on this GPU\n"
+        "  --expert-device <backend:gpu>  DeepSeek4, Qwen3.8-Flash-Next, Qwen4, Inkling2,\n"
+        "                                 NemoChonk: keep dense work and hot/replica experts on\n"
+        "                                 the target and run remaining/split routed experts on this GPU\n"
         "  --draft-ipc-bin <path>         Remote backend IPC daemon for mixed backends\n"
         "  --draft-ipc-work-dir <path>    Remote draft IPC scratch directory\n"
         "  --draft-ipc-ring-cap <N>       Remote draft feature ring capacity\n"
@@ -280,6 +280,11 @@ static void print_usage(const char * prog) {
         "  --thinking-loop-repeats <N>  Continuous batching: close thinking once one\n"
         "                               64-token span of it has appeared N >= 2 times\n"
         "                               (default: 0, off; 6 closes greedy spirals)\n"
+        "  --thermal-hint-file <path>  Write the engine's thermal hint (seconds of\n"
+        "                       full-power work ahead, phase, queue) to <path> every\n"
+        "                       --thermal-hint-interval-ms for the box fan controller.\n"
+        "                       The same hint is always served at GET /v1/lucebox/thermal.\n"
+        "  --thermal-hint-interval-ms <N>  Hint write period (default: 1000; 100-10000)\n"
         "  --kv-pool-tokens <N> Total paged K/V pool shared by all\n"
         "                       --max-concurrency slots, in tokens\n"
         "                       By default, Qwen sizes the pool from available device\n"
@@ -431,7 +436,8 @@ static void print_usage(const char * prog) {
         "  --chat-codec <name>          Render the model's official template to tokens\n"
         "                               (qwen4: Qwen4; qwen3.8: Qwen3.8 27B and\n"
         "                               Flash-Next; qwen3.6: Qwen3.6; qwen3.5: Qwen3.5;\n"
-        "                               deepseek4.1, deepseek4: DeepSeek V4.1 and V4 Flash).\n"
+        "                               deepseek4.1, deepseek4: DeepSeek V4.1 and V4 Flash;\n"
+        "                               inkling2: Inkling 2; nemochonk: Mistral 5 Nano).\n"
         "                               Default: the\n"
         "                               model card's codec, else the arch's; none: the\n"
         "                               built-in renderer (Gemma 4, Laguna and\n"
@@ -593,7 +599,9 @@ static int parse_model_options(int argc, char ** argv, ModelOptions & model,
     for (int i = 2; i < argc; i++) {
         const std::string option = argv[i];
         if (!first_model &&
-            (option == "--host" || option == "--port" || option == "--no-cors" || option == "--routing-queue-limit")) {
+            (option == "--host" || option == "--port" || option == "--no-cors" ||
+             option == "--routing-queue-limit" || option == "--thermal-hint-file" ||
+             option == "--thermal-hint-interval-ms")) {
             std::fprintf(stderr, "[server] %s belongs in the first model block: there is one listener\n", argv[i]);
             return 2;
         }
@@ -1012,6 +1020,29 @@ static int parse_model_options(int argc, char ** argv, ModelOptions & model,
                 std::fprintf(stderr,
                     "[server] --thinking-loop-repeats must be 0 or at "
                     "least 2\n");
+                return 2;
+            }
+        } else if (std::strcmp(argv[i], "--thermal-hint-file") == 0 && i + 1 < argc) {
+            sconfig.thermal_hint_file = argv[++i];
+            if (sconfig.thermal_hint_file.empty()) {
+                std::fprintf(stderr, "[server] --thermal-hint-file needs a path\n");
+                return 2;
+            }
+        } else if (std::strcmp(argv[i], "--thermal-hint-interval-ms") == 0 &&
+                   i + 1 < argc) {
+            const char * value = argv[++i];
+            const char * end = value + std::strlen(value);
+            const auto parsed = std::from_chars(
+                value, end, sconfig.thermal_hint_interval_ms);
+            if (parsed.ec != std::errc{} || parsed.ptr != end) {
+                std::fprintf(stderr,
+                    "[server] --thermal-hint-interval-ms must be an integer\n");
+                return 2;
+            }
+            if (sconfig.thermal_hint_interval_ms < 100 ||
+                sconfig.thermal_hint_interval_ms > 10000) {
+                std::fprintf(stderr,
+                    "[server] --thermal-hint-interval-ms must be in [100,10000]\n");
                 return 2;
             }
         } else if (std::strcmp(argv[i], "--kv-pool-tokens") == 0 && i + 1 < argc) {
@@ -1814,9 +1845,10 @@ static bool apply_expert_device(const DevicePlacement & expert,
     const DevicePlacement & target = plan.placement().target;
     const bool qwen4exp = plan.arch() == "qwen4exp";
     const bool inkling2 = luce::common::arch_is_inkling2_family(plan.arch());
+    const bool nemochonk = plan.arch() == "nemochonk";
     if (!luce::common::arch_supports_expert_parallel(plan.arch())) {
         std::fprintf(stderr,
-            "[server] --expert-device is only valid for DeepSeek V4 / V4.1, Qwen3.8-Flash-Next, and Inkling 2 models "
+            "[server] --expert-device is only valid for DeepSeek V4 / V4.1, Qwen3.8-Flash-Next, Inkling 2, and NemoChonk models "
             "(detected '%s')\n",
             plan.arch().c_str());
         return false;
@@ -1834,7 +1866,7 @@ static bool apply_expert_device(const DevicePlacement & expert,
         std::fprintf(stderr, "[server] --expert-device must differ from the target device\n");
         return false;
     }
-    if (qwen4exp || inkling2) return true;
+    if (qwen4exp || inkling2 || nemochonk) return true;
     const std::string gpu = std::to_string(expert.gpu);
     set_environment_variable("LUCE_DS4_MOE_TP", "1", true);
     set_environment_variable("LUCE_DS4_MOE_TP_INPROC", "1", true);
@@ -3051,6 +3083,7 @@ static int load_model(ModelOptions & model, LoadedModel & loaded, bool multi_mod
         if (marker.empty()) {
             marker = (arch == "gemma4") ? "<channel|>"
                    : luce::common::arch_is_inkling2_family(arch) ? "<|end_message|>"
+                   : arch == "nemochonk" ? "[/THINK]"
                    : "</think>";
         }
         const std::string close_text = card.thinking_terminator_hint.empty()
@@ -3576,6 +3609,8 @@ int main(int argc, char ** argv) {
         option.sconfig.port = listener_config.port;
         option.sconfig.enable_cors = listener_config.enable_cors;
         option.sconfig.routing_queue_limit = listener_config.routing_queue_limit;
+        option.sconfig.thermal_hint_file = listener_config.thermal_hint_file;
+        option.sconfig.thermal_hint_interval_ms = listener_config.thermal_hint_interval_ms;
     }
     std::fprintf(stderr, "[server] load balancing %s; primary=%s target=%s\n",
         load_balancing ? "enabled" : "disabled", options.front().sconfig.model_name.c_str(),

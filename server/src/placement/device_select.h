@@ -236,7 +236,8 @@ inline const char * multi_gpu_technique_name(MultiGpuTechnique technique) {
 inline bool arch_supports_expert_parallel(const std::string & arch) {
     return arch_is_deepseek4_family(arch) ||
            arch == "qwen4exp" ||
-           arch_is_inkling2_family(arch);
+           arch_is_inkling2_family(arch) ||
+           arch == "nemochonk";
 }
 
 // The qualified multi-GPU path of each family: DeepSeek V4 / V4.1,

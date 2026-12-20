@@ -68,6 +68,7 @@ GenerateRequest request_from_msg(const RequestMsg & m) {
     req.sampler.temp = m.temperature;
     req.sampler.top_p = m.top_p;
     req.sampler.top_k = m.top_k;
+    req.sampler.min_p = m.min_p;
     req.sampler.rep_pen = m.repeat_penalty;
     req.sampler.seed = m.seed;
     req.do_sample = m.temperature > 0.0f;
