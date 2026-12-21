@@ -298,3 +298,132 @@ TEST_CASE(Ds4SpecSamplingFixture, row_pool_propagates_a_failing_row) {
         for (int h : hits) CHECK(h == 1);
     }
 }
+
+TEST_CASE(Ds4SpecSamplingFixture, min_p_and_top_p_boundary_matches_autoregressive_decode) {
+    // 5 equal logits with top_p=0.8, min_p=0.1 across top_k={0, 3, 5, 6, 40}:
+    // AR decides whether top_k truncates *after* min_p filtering, so both AR
+    // and sampler_distribution must pick identical cutoffs and masses.
+    std::vector<float> logits(128, -100.0f);
+    for (int i = 0; i < 5; ++i) logits[(size_t) i] = 0.0f;
+    std::vector<std::pair<float, int>> dist;
+    for (const int tk : {0, 3, 5, 6, 40}) {
+        SamplerCfg cfg;
+        cfg.temp = 1.0f;
+        cfg.top_k = tk;
+        cfg.top_p = 0.8f;
+        cfg.min_p = 0.1f;
+
+        sampler_distribution(logits.data(), (int) logits.size(), cfg, {}, dist);
+        REQUIRE_TRUE(!dist.empty());
+        std::mt19937_64 rng(777 + (uint64_t) tk);
+        std::map<int, long> counts;
+        const long n = 4000;
+        for (long i = 0; i < n; ++i) {
+            ++counts[sample_logits(logits.data(), (int) logits.size(), cfg, {}, rng)];
+        }
+        CHECK(frequencies_match(counts, n, as_map(dist)));
+    }
+
+    // Sparse min_p without top_p/top_k: only the 5 high logits survive.
+    SamplerCfg min_p_only;
+    min_p_only.temp = 1.0f;
+    min_p_only.min_p = 0.1f;
+    sampler_distribution(logits.data(), (int) logits.size(), min_p_only, {}, dist);
+    CHECK(dist.size() == 5);
+    std::map<int, double> want;
+    for (int i = 0; i < 5; ++i) want[i] = 0.2;
+    CHECK(max_abs_diff(as_map(dist), want) < 1e-6);
+}
+
+TEST_CASE(Ds4SpecSamplingFixture, distribution_and_draw_handle_nonfinite_and_empty) {
+    // Empty and degenerate inputs must never invoke UB in sampler_draw.
+    const std::vector<std::pair<float, int>> empty_dist;
+    CHECK(sampler_draw(empty_dist, 0.5) == 0);
+    const std::vector<std::pair<float, int>> zero_dist = {{0.0f, 3}, {-1.0f, 4}, {NAN, 5}};
+    CHECK(sampler_draw(zero_dist, 0.5) == 5);
+
+    const std::vector<std::vector<float>> bad_rows = {
+        std::vector<float>(16, -INFINITY),
+        std::vector<float>(16, NAN),
+    };
+    const std::vector<SamplerCfg> cfgs = [] {
+        std::vector<SamplerCfg> out(4);
+        out[0].temp = 1.0f;                                          // plain softmax
+        out[1].temp = 1.0f; out[1].min_p = 0.05f;                    // sparse min_p
+        out[2].temp = 1.0f; out[2].top_p = 0.9f;                     // nucleus
+        out[3].temp = 1.0f; out[3].top_k = 4; out[3].top_p = 0.9f;   // top_k + top_p
+        return out;
+    }();
+    std::vector<std::pair<float, int>> dist;
+    for (const auto & row : bad_rows) {
+        for (const auto & cfg : cfgs) {
+            sampler_distribution(row.data(), (int) row.size(), cfg, {}, dist);
+            REQUIRE_TRUE(!dist.empty());
+            CHECK(std::isfinite(dist[0].first) && dist[0].first > 0.0f);
+            CHECK(sampler_draw(dist, 0.5) == dist[0].second);
+        }
+    }
+
+    // +INFINITY and NaN mixed with finite logits must not steal top_k slots or
+    // break partial_sort strict weak ordering in either AR or sampler_distribution.
+    for (const float bad : {INFINITY, NAN}) {
+        std::vector<float> row = {bad, 2.0f, 2.0f};
+        for (const float mp : {0.0f, 0.1f}) {
+            SamplerCfg cfg;
+            cfg.temp = 1.0f;
+            cfg.top_k = 2;
+            cfg.min_p = mp;
+            sampler_distribution(row.data(), (int) row.size(), cfg, {}, dist);
+            const auto dm = as_map(dist);
+            REQUIRE_TRUE(dm.size() == 2);
+            CHECK(std::abs(dm.at(1) - 0.5) < 1e-6);
+            CHECK(std::abs(dm.at(2) - 0.5) < 1e-6);
+            std::mt19937_64 rng(99);
+            std::map<int, long> counts;
+            for (long i = 0; i < 2000; ++i) {
+                ++counts[sample_logits(row.data(), (int) row.size(), cfg, {}, rng)];
+            }
+            CHECK(frequencies_match(counts, 2000, dm));
+        }
+        SamplerCfg greedy;
+        greedy.temp = 0.0f;
+        sampler_distribution(row.data(), (int) row.size(), greedy, {}, dist);
+        CHECK(dist.size() == 1 && dist[0].second == 1);
+        std::mt19937_64 rng(1);
+        CHECK(sample_logits(row.data(), (int) row.size(), greedy, {}, rng) == 1);
+
+        // sample_logits_top must reject nonfinite candidates (including +INF)
+        // before consuming RNG so callers fall back to the full row chain.
+        SamplerCfg top_cfg;
+        top_cfg.temp = 1.0f;
+        top_cfg.top_k = 2;
+        const int vocab_top = 64;
+        const int need_n = sample_logits_top_n(top_cfg, vocab_top);
+        REQUIRE_TRUE(need_n > 0);
+        std::vector<float> vals((size_t) need_n, 0.0f);
+        std::vector<int32_t> ids((size_t) need_n);
+        for (int i = 0; i < need_n; ++i) ids[(size_t) i] = i;
+        vals[0] = bad;
+        vals[1] = 2.0f;
+        vals[2] = 2.0f;
+        std::mt19937_64 rng_before(42);
+        std::mt19937_64 rng_copy = rng_before;
+        CHECK(sample_logits_top(vals.data(), ids.data(), need_n, vocab_top, top_cfg,
+                                nullptr, 0, rng_before) == -1);
+        CHECK(rng_before == rng_copy);
+    }
+
+    // NaNs mixed with finite logits must not poison min_p or softmax.
+    std::vector<float> mixed(16, -INFINITY);
+    mixed[0] = NAN;
+    mixed[3] = 2.0f;
+    mixed[7] = 2.0f;
+    SamplerCfg min_p_cfg;
+    min_p_cfg.temp = 1.0f;
+    min_p_cfg.min_p = 0.1f;
+    sampler_distribution(mixed.data(), (int) mixed.size(), min_p_cfg, {}, dist);
+    CHECK(dist.size() == 2);
+    const auto m = as_map(dist);
+    CHECK(std::abs(m.at(3) - 0.5) < 1e-6);
+    CHECK(std::abs(m.at(7) - 0.5) < 1e-6);
+}

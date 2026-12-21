@@ -8,6 +8,7 @@
 #include "nemochonk_graph.h"
 #include "nemochonk_hot.h"
 #include "ggml-cuda.h"
+#include "ggml-cuda-gdn-chain.h"
 
 #include <algorithm>
 #include <atomic>
@@ -58,6 +59,42 @@ NemoChonkExpertMode parse_nemochonk_expert_mode(bool has_expert_backend) {
     const char * layers_ov = std::getenv("NEMOCHONK_TARGET_EXPERT_LAYERS");
     if (layers_ov && layers_ov[0]) return NemoChonkExpertMode::LayerSplit;
     return NemoChonkExpertMode::AsymmetricTP;
+}
+
+struct Q8_0Block {
+    ggml_fp16_t d;
+    int8_t qs[32];
+};
+struct Q4_0Block {
+    ggml_fp16_t d;
+    uint8_t qs[16];
+};
+static_assert(sizeof(Q8_0Block) == 34 && sizeof(Q4_0Block) == 18, "unexpected Q8_0/Q4_0 block size");
+
+void quantize_q8_0_to_q4_0(const uint8_t * src, uint8_t * dst, int64_t n_blocks) {
+    const auto * b8 = reinterpret_cast<const Q8_0Block *>(src);
+    auto * b4 = reinterpret_cast<Q4_0Block *>(dst);
+    for (int64_t i = 0; i < n_blocks; ++i) {
+        int max_abs = 0;
+        int max_q = 0;
+        for (int j = 0; j < 32; ++j) {
+            const int q = b8[i].qs[j];
+            const int a = q < 0 ? -q : q;
+            if (a > max_abs) {
+                max_abs = a;
+                max_q = q;
+            }
+        }
+        const float d8 = ggml_fp16_to_fp32(b8[i].d);
+        const float d4 = (d8 * (float) max_q) / -8.0f;
+        const float scale = (max_q != 0) ? (-8.0f / (float) max_q) : 0.0f;
+        b4[i].d = ggml_fp32_to_fp16(d4);
+        for (int j = 0; j < 16; ++j) {
+            const int q0 = std::clamp((int) ((float) b8[i].qs[j] * scale + 8.5f), 0, 15);
+            const int q1 = std::clamp((int) ((float) b8[i].qs[j + 16] * scale + 8.5f), 0, 15);
+            b4[i].qs[j] = (uint8_t) (q0 | (q1 << 4));
+        }
+    }
 }
 
 int parse_env_int_or(const char * name, int def) {
@@ -760,27 +797,26 @@ bool load_nemochonk_model(const std::string & path,
     // into one stacked matrix. Eliminates low-occupancy 256-row wk/wv launches
     // (~20 us each on RDNA4) and duplicate quantize_q8_1 calls.
     int n_mqa4 = 0, n_mqa3 = 0;
-    for (uint32_t il = 0; il < n_layer; ++il) {
-        NemoChonkLayer & L = out.layers[il];
-        if (L.attn_kind != NemoChonkAttnKind::Attn) continue;
+    auto try_fuse_mqa = [&](NemoChonkLayer & L, uint32_t il, bool keep_kvi) -> bool {
+        if (L.attn_kind != NemoChonkAttnKind::Attn) return true;
         const ggml_type base_t = L.wq ? L.wq->type : GGML_TYPE_COUNT;
-        if (base_t != GGML_TYPE_Q4_K && base_t != GGML_TYPE_Q8_0) continue;
+        if (base_t != GGML_TYPE_Q4_K && base_t != GGML_TYPE_Q8_0) return true;
         auto is_match_2d = [&](ggml_tensor * t) {
             return t && t->type == base_t &&
                    t->ne[0] == (int64_t) n_embd && t->ne[2] == 1 && t->ne[3] == 1;
         };
         const bool ok3 = is_match_2d(L.wq) && is_match_2d(L.wk) && is_match_2d(L.indexer_attn_k) &&
                          L.wv && L.wv->ne[0] == (int64_t) n_embd && L.wv->ne[2] == 1 && L.wv->ne[3] == 1;
-        if (!ok3) continue;
+        if (!ok3) return true;
         const bool has_v = is_match_2d(L.wv);
         const int64_t total_rows = L.wq->ne[1] + L.wk->ne[1] + (has_v ? L.wv->ne[1] : 0) +
                                    L.indexer_attn_k->ne[1];
         if (!out.fused_ctx) {
             ggml_init_params fip{};
-            fip.mem_size = ggml_tensor_overhead() * (size_t) (n_layer * 2 + 8) + 4096;
+            fip.mem_size = ggml_tensor_overhead() * (size_t) (n_layer * 2 + 16) + 4096;
             fip.no_alloc = true;
             out.fused_ctx = ggml_init(fip);
-            if (!out.fused_ctx) return fail("fused weight metadata allocation failed");
+            if (!out.fused_ctx) return false;
         }
         ggml_tensor * ft = ggml_new_tensor_2d(out.fused_ctx, base_t, n_embd, total_rows);
         char fname[64];
@@ -795,11 +831,23 @@ bool load_nemochonk_model(const std::string & path,
             if (!has_v && i == 2) continue;
             fused_srcs.push_back({ft, mqa_srcs[i], off});
             off += ggml_nbytes(mqa_srcs[i]);
-            skip_wanted.insert(mqa_srcs[i]);
+            // For the MTP block, keep wk/wv/indexer_attn_k separate for kv_update.
+            if (!keep_kvi || i == 0) skip_wanted.insert(mqa_srcs[i]);
         }
         fused_tensors.push_back(ft);
         if (has_v) ++n_mqa4;
         else ++n_mqa3;
+        return true;
+    };
+    for (uint32_t il = 0; il < n_layer; ++il) {
+        if (!try_fuse_mqa(out.layers[il], il, /*keep_kvi=*/false)) {
+            return fail("fused weight metadata allocation failed");
+        }
+    }
+    if (out.mtp.present) {
+        if (!try_fuse_mqa(out.mtp.layer, n_layer, /*keep_kvi=*/true)) {
+            return fail("fused MTP weight metadata allocation failed");
+        }
     }
     if (n_mqa4 > 0 || n_mqa3 > 0) {
         std::fprintf(stderr, "[nemochonk] MQA projection fusion: %d 4-way, %d 3-way (split attn_v)\n",
@@ -907,6 +955,8 @@ bool load_nemochonk_model(const std::string & path,
     for (ggml_tensor * ft : fused_tensors) {
         dense_bytes_est += ggml_backend_buft_get_alloc_size(buffer_type, ft);
     }
+    size_t total_expert_bytes = 0;
+    for (size_t b_il : layer_expert_bytes) total_expert_bytes += b_il;
     int n_attn_layers = 0, n_recr_layers = 0;
     for (const NemoChonkLayer & L : out.layers) {
         if (L.attn_kind == NemoChonkAttnKind::Attn) ++n_attn_layers;
@@ -919,6 +969,11 @@ bool load_nemochonk_model(const std::string & path,
         ? (size_t) std::min<uint32_t>((uint32_t) (((max_ctx_used + 255) / 256) * 256),
                                       (uint32_t) NEMOCHONK_MTP_CACHE_TOKENS)
         : 0;
+    const size_t rollback_bytes_one = out.mtp.present
+        ? (size_t) n_recr_layers *
+              ((size_t) (ssm_conv - 1) * ssm_channels * NEMOCHONK_MTP_MAX_VERIFY * sizeof(float) +
+               (size_t) ((3 * ssm_state + 2) * ssm_grp) * NEMOCHONK_MTP_MAX_VERIFY * 3 * sizeof(float))
+        : 0;
     const size_t cache_bytes_one =
         (size_t) n_attn_layers *
             ((size_t) (2 * (int) head_k + (int) idx_dim) * ctx_pad * 2) +
@@ -927,7 +982,8 @@ bool load_nemochonk_model(const std::string & path,
              (size_t) (ssm_conv - 1) * ssm_channels * sizeof(float)) +
         (out.mtp.present
             ? (size_t) (2 * (int) head_k + (int) idx_dim) * mtp_cache_tokens * 2
-            : 0);
+            : 0) +
+        rollback_bytes_one;
     // Two concurrent serving slots each own a cache. When reloading during
     // unpark(), those caches are already allocated on `backend` so target_free
     // already reflects them.
@@ -951,6 +1007,27 @@ bool load_nemochonk_model(const std::string & path,
     if (ggml_backend_dev_t target_dev = ggml_backend_get_device(backend)) {
         ggml_backend_dev_memory(target_dev, &target_free, &target_total);
     }
+    // Optional Q4_0 shadow copy of Q8_0 output.weight for speculative MTP
+    // drafting when MTP (including grouped-column rollback) is enabled and
+    // target VRAM reports comfortable headroom.
+    const bool mtp_rollback_ok =
+        ggml_backend_is_cuda(backend) &&
+        ggml_backend_cuda_gdn_chain_uses_grouped_cols(target_device, (int) ssm_state);
+    const bool mtp_enabled =
+        out.mtp.present && mtp_rollback_ok &&
+        parse_env_int_or("NEMOCHONK_MTP_DEPTH", 2) > 0;
+    const size_t synth_draft_q4_bytes =
+        (mtp_enabled && out.mtp.draft_output == nullptr &&
+         out.output != nullptr && out.output->type == GGML_TYPE_Q8_0 &&
+         (out.n_embd % 32) == 0 && out.n_vocab >= 4096)
+        ? ggml_row_size(GGML_TYPE_Q4_0, out.n_embd) * (size_t) out.n_vocab
+        : 0;
+    const size_t required_without_opt =
+        dense_bytes_est + cache_bytes + reserve_bytes + (expert_backend ? 0 : total_expert_bytes);
+    const bool synth_draft_q4 =
+        synth_draft_q4_bytes > 0 && target_free > 0 &&
+        (long long) target_free >= (long long) (required_without_opt + synth_draft_q4_bytes + ((size_t) 512 << 20));
+    if (synth_draft_q4) dense_bytes_est += synth_draft_q4_bytes;
     const long long target_budget = (long long) target_free - (long long) dense_bytes_est -
                                     (long long) cache_bytes - (long long) reserve_bytes;
 
@@ -975,6 +1052,8 @@ bool load_nemochonk_model(const std::string & path,
         //   => f* = (r * E_il - D_il) / ((r + 1) * E_il), where r = B0 / B1.
         const double bw_ratio = std::max(0.25, parse_env_double_or("NEMOCHONK_TP_BW_RATIO", 2.62));
         const int override_all = parse_env_int_or("NEMOCHONK_TP_TARGET_FF", -1);
+        const bool has_gdn_env = std::getenv("NEMOCHONK_TP_GDN_FF") != nullptr;
+        const bool has_mqa_env = std::getenv("NEMOCHONK_TP_MQA_FF") != nullptr;
         const int override_gdn = parse_env_int_or("NEMOCHONK_TP_GDN_FF", override_all >= 0 ? -1 : 0);
         const int override_q6k_gdn = parse_env_int_or("NEMOCHONK_TP_Q6K_GDN_FF", override_all >= 0 ? -1 : 1024);
         const int override_mqa = parse_env_int_or("NEMOCHONK_TP_MQA_FF", override_all >= 0 ? -1 : 1024);
@@ -1016,9 +1095,19 @@ bool load_nemochonk_model(const std::string & path,
 
             int want_ff = 0;
             const bool is_q6k_exp = (up->type == GGML_TYPE_Q6_K || dn->type == GGML_TYPE_Q6_K);
-            const int kind_ov = (L.attn_kind == NemoChonkAttnKind::Attn)
+            const bool is_mxfp4_mtp = (up->type == GGML_TYPE_MXFP4 && out.mtp.present);
+            int kind_ov = (L.attn_kind == NemoChonkAttnKind::Attn)
                 ? override_mqa
                 : ((is_q6k_exp && override_q6k_gdn >= 0) ? override_q6k_gdn : override_gdn);
+            if (is_mxfp4_mtp && override_all < 0 &&
+                ((L.attn_kind == NemoChonkAttnKind::Attn && !has_mqa_env) ||
+                 (L.attn_kind != NemoChonkAttnKind::Attn && !has_gdn_env))) {
+                // MXFP4 + MTP verifies T=3..5 tokens per step; MQA layers have
+                // lighter target dense work than GDN layers, so give MQA layers
+                // 2048/4096 on R9700 and GDN layers 1536/4096 for zero-idle
+                // balance across both GPUs with zero dual-mode duplication.
+                kind_ov = (L.attn_kind == NemoChonkAttnKind::Attn) ? 2048 : 1536;
+            }
             if (kind_ov >= 0) {
                 want_ff = (kind_ov / step) * step;
             } else if (override_all >= 0) {
@@ -1277,6 +1366,16 @@ bool load_nemochonk_model(const std::string & path,
         }
     }
 
+    // Synthesize a Q4_0 shadow copy of output.weight for speculative MTP
+    // drafting when the model ships Q8_0 output.weight without a dedicated
+    // draft_output. Target verification still uses the exact Q8_0 weights, and
+    // having draft_output also unlocks dual-GPU LM-head TP on target verify.
+    if (synth_draft_q4) {
+        if (!ensure_tp_ctx()) return fail("MTP draft_output metadata allocation failed");
+        out.mtp.draft_output = ggml_new_tensor_2d(out.tp_ctx, GGML_TYPE_Q4_0, out.n_embd, out.n_vocab);
+        ggml_set_name(out.mtp.draft_output, "mtp.draft_output.q4_0");
+    }
+
     // Dual-GPU offloading of post-MoE (ffn_routed_norm + ffn_latent_up) and
     // optionally pre-MoE (router + ffn_latent_down) onto expert_backend for
     // pure-expert layers, plus Asymmetric Dense FFN TP (blk.0,1,38,39) and
@@ -1284,8 +1383,49 @@ bool load_nemochonk_model(const std::string & path,
     const bool opt_post_moe = expert_backend != nullptr && parse_env_int_or("NEMOCHONK_EXPERT_POST_MOE", 0) != 0;
     const bool opt_router_exp = expert_backend != nullptr && parse_env_int_or("NEMOCHONK_EXPERT_ROUTER", 0) != 0;
     const int dense_tp_ff_e = expert_backend != nullptr ? parse_env_int_or("NEMOCHONK_DENSE_TP_FF", 0) : 0;
-    const int lmhead_tp_pct = (expert_backend != nullptr && (!out.mtp.present || out.mtp.draft_output != nullptr))
-        ? std::clamp(parse_env_int_or("NEMOCHONK_LMHEAD_TP_PCT", 29), 0, 60) : 0;
+    bool has_mxfp4_moe = false;
+    for (int il : moe_layers) {
+        if (il < out.n_layer && out.layers[(size_t) il].ffn_up_exps &&
+            out.layers[(size_t) il].ffn_up_exps->type == GGML_TYPE_MXFP4) {
+            has_mxfp4_moe = true;
+            break;
+        }
+    }
+    const int default_lmhead_pct = (has_mxfp4_moe && out.mtp.present) ? 25 : 29;
+    int lmhead_tp_pct = (expert_backend != nullptr && (!out.mtp.present || out.mtp.draft_output != nullptr))
+        ? std::clamp(parse_env_int_or("NEMOCHONK_LMHEAD_TP_PCT", default_lmhead_pct), 0, 60) : 0;
+    if (lmhead_tp_pct > 0 && expert_backend && out.output && out.n_vocab >= 512) {
+        size_t exp_free_chk = 0, exp_total_chk = 0;
+        if (ggml_backend_dev_t exp_dev = ggml_backend_get_device(expert_backend)) {
+            ggml_backend_dev_memory(exp_dev, &exp_free_chk, &exp_total_chk);
+        }
+        size_t exp_committed_est = 0;
+        for (int il : moe_layers) {
+            if (il >= out.n_layer) {
+                if (!layer_on_target[il]) exp_committed_est += layer_expert_bytes[il];
+                continue;
+            }
+            const NemoChonkLayer & L = out.layers[(size_t) il];
+            if (layer_is_tp[il]) {
+                exp_committed_est +=
+                    (size_t) ggml_nbytes(L.ffn_up_exps_expert) + (size_t) ggml_nbytes(L.ffn_down_exps_expert);
+            } else if (!layer_on_target[il]) {
+                exp_committed_est += layer_expert_bytes[il];
+                if (L.ffn_up_exps_prefill_expert && L.ffn_down_exps_prefill_expert) {
+                    exp_committed_est +=
+                        (size_t) ggml_nbytes(L.ffn_up_exps_prefill_expert) +
+                        (size_t) ggml_nbytes(L.ffn_down_exps_prefill_expert);
+                }
+            }
+        }
+        const int ve_est = (((int) ((int64_t) out.n_vocab * lmhead_tp_pct / 100)) / 256) * 256;
+        const size_t lm_exp_est = ve_est > 0
+            ? ggml_row_size(out.output->type, out.output->ne[0]) * (size_t) ve_est : 0;
+        if (exp_free_chk == 0 ||
+            (long long) exp_free_chk < (long long) (exp_committed_est + lm_exp_est + ((size_t) 1 << 30))) {
+            lmhead_tp_pct = 0;
+        }
+    }
 
     std::unordered_set<ggml_tensor *> extra_on_expert;
     int n_post_moe_exp = 0, n_router_exp = 0;
@@ -1412,7 +1552,13 @@ bool load_nemochonk_model(const std::string & path,
         tp_slices.push_back({layer, is_up, p.tensor, t_tgt, t_exp, off_t, off_e,
                              p.data_offset, p.tensor_offset, p.file_size, p.shard});
     };
+    PendingTensor output_src_info{};
+    bool has_output_src_info = false;
     for (const PendingTensor & p : pending) {
+        if (p.tensor == out.output) {
+            output_src_info = p;
+            has_output_src_info = true;
+        }
         if (out.output_expert && p.tensor == out.output) {
             add_tp_slice(-1, /*is_up=*/true, p, out.output_target, out.output_expert, /*is_exp_stack=*/false);
             continue;
@@ -1493,6 +1639,53 @@ bool load_nemochonk_model(const std::string & path,
         allocation_size += tensor_bytes;
         dense_alloc_size += tensor_bytes;
     }
+    const size_t alloc_before_draft = allocation_size;
+    const size_t fused_before_draft = fused_allocs.size();
+    const size_t dense_before_draft = dense_alloc_size;
+    if (synth_draft_q4 && out.mtp.draft_output) {
+        const size_t alignment = ggml_backend_buft_get_alignment(buffer_type);
+        allocation_size = align_up(allocation_size, alignment);
+        fused_allocs.push_back({out.mtp.draft_output, allocation_size});
+        const size_t tensor_bytes = ggml_backend_buft_get_alloc_size(buffer_type, out.mtp.draft_output);
+        allocation_size += tensor_bytes;
+        dense_alloc_size += tensor_bytes;
+    }
+    const size_t alloc_before_emb = allocation_size;
+    const size_t fused_before_emb = fused_allocs.size();
+    const size_t dense_before_emb = dense_alloc_size;
+    // Optional GPU copy of token_embd on target for zero-sync GPU-chained MTP
+    // drafting, allocated only when target VRAM reports >= 2 GiB spare headroom
+    // and the backend natively supports GET_ROWS on token_embd's quant type.
+    if (mtp_enabled && target_free > 0 && out.mtp.layer.expert_on_target && out.tok_embd &&
+        (out.tok_embd->type == GGML_TYPE_Q8_0 || out.tok_embd->type == GGML_TYPE_F16 ||
+         out.tok_embd->type == GGML_TYPE_BF16)) {
+        ggml_tensor probe_src = *out.tok_embd;
+        ggml_tensor probe_idx{};
+        probe_idx.type = GGML_TYPE_I32;
+        probe_idx.ne[0] = 1; probe_idx.ne[1] = probe_idx.ne[2] = probe_idx.ne[3] = 1;
+        probe_idx.nb[0] = sizeof(int32_t);
+        probe_idx.nb[1] = probe_idx.nb[2] = probe_idx.nb[3] = sizeof(int32_t);
+        ggml_tensor probe_op{};
+        probe_op.op = GGML_OP_GET_ROWS;
+        probe_op.type = GGML_TYPE_F32;
+        probe_op.ne[0] = out.tok_embd->ne[0]; probe_op.ne[1] = 1; probe_op.ne[2] = probe_op.ne[3] = 1;
+        probe_op.nb[0] = sizeof(float);
+        probe_op.nb[1] = probe_op.nb[2] = probe_op.nb[3] = (size_t) out.tok_embd->ne[0] * sizeof(float);
+        probe_op.src[0] = &probe_src;
+        probe_op.src[1] = &probe_idx;
+        const size_t emb_need = ggml_backend_buft_get_alloc_size(buffer_type, out.tok_embd);
+        const long long spare = target_budget - (long long) target_expert_size - ((long long) 2 << 30);
+        if (ggml_backend_supports_op(backend, &probe_op) && spare >= (long long) emb_need && ensure_tp_ctx()) {
+            out.tok_embd_gpu = ggml_new_tensor_2d(out.tp_ctx, out.tok_embd->type,
+                                                  out.tok_embd->ne[0], out.tok_embd->ne[1]);
+            ggml_set_name(out.tok_embd_gpu, "token_embd.gpu");
+            const size_t alignment = ggml_backend_buft_get_alignment(buffer_type);
+            allocation_size = align_up(allocation_size, alignment);
+            fused_allocs.push_back({out.tok_embd_gpu, allocation_size});
+            allocation_size += emb_need;
+            dense_alloc_size += emb_need;
+        }
+    }
     for (int il : moe_layers) {
         if (il < out.n_layer && layer_is_tp[il]) ++n_tp_moe;
         else if (expert_on_target(il)) ++n_target_moe;
@@ -1521,6 +1714,22 @@ bool load_nemochonk_model(const std::string & path,
     }
 
     out.buf = ggml_backend_alloc_buffer(backend, allocation_size);
+    if (!out.buf && out.tok_embd_gpu) {
+        std::fprintf(stderr, "[nemochonk] target buffer OOM; retrying without optional token_embd.gpu\n");
+        out.tok_embd_gpu = nullptr;
+        fused_allocs.resize(fused_before_emb);
+        allocation_size = alloc_before_emb;
+        dense_alloc_size = dense_before_emb;
+        out.buf = ggml_backend_alloc_buffer(backend, allocation_size);
+    }
+    if (!out.buf && synth_draft_q4 && out.mtp.draft_output && out.output_target == nullptr) {
+        std::fprintf(stderr, "[nemochonk] target buffer OOM; retrying without optional q4_0 draft_output\n");
+        out.mtp.draft_output = nullptr;
+        fused_allocs.resize(fused_before_draft);
+        allocation_size = alloc_before_draft;
+        dense_alloc_size = dense_before_draft;
+        out.buf = ggml_backend_alloc_buffer(backend, allocation_size);
+    }
     if (!out.buf) return fail("target weight buffer allocation failed (" +
                               std::to_string(allocation_size) + " bytes)");
     ggml_backend_buffer_set_usage(out.buf, GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
@@ -1631,6 +1840,67 @@ bool load_nemochonk_model(const std::string & path,
         size_t bytes = upload_pieces(pieces, 0, &upload_ok);
         if (!upload_ok) {
             return fail("weight upload failed");
+        }
+        if (synth_draft_q4 && out.mtp.draft_output && has_output_src_info) {
+            const GgufMmap & mmap = mmaps[output_src_info.shard];
+            if (!gguf_tensor_in_file(output_src_info.data_offset, output_src_info.tensor_offset,
+                                     output_src_info.file_size, mmap.size()) ||
+                output_src_info.file_size != ggml_nbytes(out.output)) {
+                return fail("output.weight out of GGUF bounds for Q4_0 draft shadow");
+            }
+            const auto t_q4 = std::chrono::steady_clock::now();
+            const uint8_t * src_base = static_cast<const uint8_t *>(mmap.data()) +
+                                       output_src_info.data_offset + output_src_info.tensor_offset;
+            const int64_t blocks_per_row = out.n_embd / 32;
+            const size_t src_row_b = ggml_row_size(GGML_TYPE_Q8_0, out.n_embd);
+            const size_t dst_row_b = ggml_row_size(GGML_TYPE_Q4_0, out.n_embd);
+            constexpr int64_t kChunkRows = 4096;
+            const int64_t n_chunks = (out.n_vocab + kChunkRows - 1) / kChunkRows;
+            const size_t n_workers = std::min<size_t>(
+                (size_t) std::max(1, std::min(8, (int) std::thread::hardware_concurrency())),
+                (size_t) n_chunks);
+            std::atomic<int64_t> next_chunk{0};
+            std::atomic<bool> failed_q4{false};
+            std::mutex mu_q4;
+            auto worker_q4 = [&]() {
+                try {
+                    std::vector<uint8_t> tmp;
+                    while (!failed_q4.load(std::memory_order_relaxed)) {
+                        const int64_t ci = next_chunk.fetch_add(1, std::memory_order_relaxed);
+                        if (ci >= n_chunks) break;
+                        const int64_t r0 = ci * kChunkRows;
+                        const int64_t rc = std::min<int64_t>(kChunkRows, (int64_t) out.n_vocab - r0);
+                        tmp.resize((size_t) rc * dst_row_b);
+                        quantize_q8_0_to_q4_0(src_base + (size_t) r0 * src_row_b, tmp.data(), rc * blocks_per_row);
+                        std::lock_guard<std::mutex> lk(mu_q4);
+                        ggml_backend_tensor_set(out.mtp.draft_output, tmp.data(),
+                                                (size_t) r0 * dst_row_b, tmp.size());
+                    }
+                } catch (...) {
+                    failed_q4.store(true, std::memory_order_relaxed);
+                }
+            };
+            {
+                std::vector<std::thread> q4_threads;
+                q4_threads.reserve(n_workers);
+                struct JoinAll {
+                    std::vector<std::thread> & ts;
+                    ~JoinAll() { for (std::thread & th : ts) if (th.joinable()) th.join(); }
+                } joiner{q4_threads};
+                try {
+                    for (size_t wi = 0; wi < n_workers; ++wi) q4_threads.emplace_back(worker_q4);
+                } catch (...) {
+                    failed_q4.store(true, std::memory_order_relaxed);
+                }
+            }
+            if (failed_q4.load(std::memory_order_relaxed)) {
+                return fail("Q4_0 MTP draft_output synthesis failed");
+            }
+            const size_t q4_bytes = ggml_nbytes(out.mtp.draft_output);
+            bytes += q4_bytes;
+            const double q4_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_q4).count();
+            std::fprintf(stderr, "[nemochonk] synthesized q4_0 MTP draft_output (%.0f MiB in %.2f s)\n",
+                         q4_bytes / 1048576.0, q4_s);
         }
         // Upload Asymmetric Expert TP slices in parallel across worker threads
         // (64-expert chunks per task so peak extra host staging RAM stays modest
@@ -1839,6 +2109,13 @@ bool load_nemochonk_model(const std::string & path,
     out.embedder.n_embd = out.n_embd;
     out.embedder.n_vocab = out.n_vocab;
     out.embedder.row_bytes = token_size / static_cast<size_t>(out.n_vocab);
+    if (out.tok_embd_gpu) {
+        std::vector<UploadPiece> emb_pieces;
+        append_upload_pieces(emb_pieces, out.tok_embd_gpu, out.embedder.tok_embd_owned.data(), token_size);
+        bool emb_ok = false;
+        upload_pieces(emb_pieces, 0, &emb_ok);
+        if (!emb_ok) return fail("GPU token_embd upload failed");
+    }
 
     for (ShardSource & shard : shards) {
         gguf_free(shard.gctx);
@@ -1883,6 +2160,7 @@ void free_nemochonk_weights(NemoChonkWeights & w) {
     w.layers.clear();
     w.mtp = NemoChonkMtpWeights{};
     w.tok_embd = nullptr;
+    w.tok_embd_gpu = nullptr;
     w.output = nullptr;
     w.output_target = nullptr;
     w.output_expert = nullptr;
