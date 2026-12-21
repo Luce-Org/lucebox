@@ -1092,6 +1092,22 @@ int deepseek4_layer_major_device_rows(int device, const DeepSeek4Weights & w);
 // their residual is on the host either way. The rest run as the next pass.
 int deepseek4_layer_major_pass_bands(const std::vector<int> & bands, int tail_rows, long long device_rows);
 
+// True when deepseek4_step_layer_range's layer-range FFN can join hot and cold
+// owners directly on the device instead of combining in host memory. Must stay
+// aligned with eval_ds4_layer_range_hybrid_ffn's device_ffn_input check: a
+// layer with streamed experts (n_streamed > 0) always runs on the host path
+// and never populates block_out / block_out_cold.
+bool deepseek4_ffn_device_join_possible(
+    bool device_input_enabled,
+    int n_streamed,
+    bool expert_major_enabled,
+    bool cold_on_gpu,
+    bool has_distinct_cold_backend,
+    int n_hot_stack,
+    int n_cold_stack,
+    int n_expert,
+    bool split_owner_device_join);
+
 // One sequence of a shared prefill pass: `n_tokens` rows of `embed` starting
 // at `kv_start` of `cache`, with the sequence's image spans in its own prompt
 // positions.

@@ -8188,6 +8188,26 @@ static int ds4_try_fused_decode_step(
     return 1;
 }
 
+bool deepseek4_ffn_device_join_possible(
+        bool device_input_enabled,
+        int n_streamed,
+        bool expert_major_enabled,
+        bool cold_on_gpu,
+        bool has_distinct_cold_backend,
+        int n_hot_stack,
+        int n_cold_stack,
+        int n_expert,
+        bool split_owner_device_join) {
+    return device_input_enabled &&
+           n_streamed == 0 &&
+           expert_major_enabled &&
+           cold_on_gpu &&
+           has_distinct_cold_backend &&
+           n_hot_stack > 0 &&
+           n_cold_stack > 0 &&
+           (n_cold_stack == n_expert || split_owner_device_join);
+}
+
 static bool eval_ds4_layer_range_hybrid_ffn(
         ggml_backend_t backend,
         const DeepSeek4Weights & w,
@@ -12765,21 +12785,18 @@ bool deepseek4_step_layer_range(
                     !device_input_env || !*device_input_env ||
                     std::strcmp(device_input_env, "0") != 0;
                 const bool ffn_device_join_possible =
-                    device_input_enabled &&
-                    moe_expert_major_prefill_enabled(n_tokens) &&
-                    layer_storage.cold_backend_kind ==
-                        MoeHybridColdBackend::Gpu &&
-                    layer_storage.cold_backend &&
-                    layer_storage.cold_backend != backend &&
-                    hot_stack && hot_stack->ne[2] > 0 &&
-                    // Only the full-secondary owner path publishes hot/cold
-                    // results into the device join tensors. A genuine split
-                    // uses the expert-major host-combine path; treating it as
-                    // device-resident makes HC-post read stale tensors.
-                    cold_stack &&
-                    (cold_stack->ne[2] == w.n_expert ||
-                     (moe_split_owner_device_join_enabled() &&
-                      cold_stack->ne[2] > 0));
+                    deepseek4_ffn_device_join_possible(
+                        device_input_enabled,
+                        layer_storage.n_streamed,
+                        moe_expert_major_prefill_enabled(n_tokens),
+                        layer_storage.cold_backend_kind ==
+                            MoeHybridColdBackend::Gpu,
+                        layer_storage.cold_backend &&
+                            layer_storage.cold_backend != backend,
+                        hot_stack ? (int) hot_stack->ne[2] : 0,
+                        cold_stack ? (int) cold_stack->ne[2] : 0,
+                        w.n_expert,
+                        moe_split_owner_device_join_enabled());
                 // Dense-owner split: rank 0 has no device join of its owners
                 // and the other rank's partial; it sums them from host memory.
                 ffn_device_join =

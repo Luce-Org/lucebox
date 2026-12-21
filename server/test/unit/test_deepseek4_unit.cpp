@@ -10035,6 +10035,41 @@ static void test_compute_short_prompt_rows() {
     std::fprintf(stderr, g_failures ? " done\n" : " ok\n");
 }
 
+static void test_ffn_device_join_possible() {
+    std::fprintf(stderr, "  test_ffn_device_join_possible ...");
+    // Full secondary stack, zero streamed experts -> device join allowed.
+    TEST_ASSERT(deepseek4_ffn_device_join_possible(
+        true, /*n_streamed=*/0, true, /*cold_on_gpu=*/true, true,
+        /*n_hot=*/32, /*n_cold=*/384, /*n_expert=*/384, /*split_join=*/false));
+    // Reduced secondary stack without split_owner_device_join -> host combine.
+    TEST_ASSERT(!deepseek4_ffn_device_join_possible(
+        true, /*n_streamed=*/0, true, /*cold_on_gpu=*/true, true,
+        /*n_hot=*/32, /*n_cold=*/352, /*n_expert=*/384, /*split_join=*/false));
+    // Reduced secondary stack with split_owner_device_join and zero streamed -> allowed.
+    TEST_ASSERT(deepseek4_ffn_device_join_possible(
+        true, /*n_streamed=*/0, true, /*cold_on_gpu=*/true, true,
+        /*n_hot=*/32, /*n_cold=*/352, /*n_expert=*/384, /*split_join=*/true));
+    // Any streamed experts on the layer -> MUST disable device join even when
+    // LUCE_DS4_SPLIT_DEVICE_JOIN=1, mirroring eval_ds4_layer_range_hybrid_ffn.
+    TEST_ASSERT(!deepseek4_ffn_device_join_possible(
+        true, /*n_streamed=*/1, true, /*cold_on_gpu=*/true, true,
+        /*n_hot=*/32, /*n_cold=*/351, /*n_expert=*/384, /*split_join=*/true));
+    TEST_ASSERT(!deepseek4_ffn_device_join_possible(
+        true, /*n_streamed=*/12, true, /*cold_on_gpu=*/true, true,
+        /*n_hot=*/32, /*n_cold=*/340, /*n_expert=*/384, /*split_join=*/true));
+    // Non-GPU cold backend or missing stacks -> disabled.
+    TEST_ASSERT(!deepseek4_ffn_device_join_possible(
+        true, /*n_streamed=*/0, true, /*cold_on_gpu=*/false, true,
+        /*n_hot=*/32, /*n_cold=*/352, /*n_expert=*/384, /*split_join=*/true));
+    TEST_ASSERT(!deepseek4_ffn_device_join_possible(
+        true, /*n_streamed=*/0, true, /*cold_on_gpu=*/true, false,
+        /*n_hot=*/32, /*n_cold=*/352, /*n_expert=*/384, /*split_join=*/true));
+    TEST_ASSERT(!deepseek4_ffn_device_join_possible(
+        false, /*n_streamed=*/0, true, /*cold_on_gpu=*/true, true,
+        /*n_hot=*/32, /*n_cold=*/352, /*n_expert=*/384, /*split_join=*/true));
+    std::fprintf(stderr, g_failures ? " done\n" : " ok\n");
+}
+
 static void test_image_prompt_cache_key_and_snapshots() {
     std::fprintf(stderr, "  test_image_prompt_cache_key_and_snapshots ...");
 
@@ -10297,6 +10332,7 @@ int main(int argc, char ** argv) {
     test_cluster_dense_forward_plan_agreement();
     test_staged_layer_major_band_cap();
     test_compute_short_prompt_rows();
+    test_ffn_device_join_possible();
     test_image_prompt_cache_key_and_snapshots();
 #if defined(GGML_USE_CUDA) || defined(GGML_USE_HIP)
     {
