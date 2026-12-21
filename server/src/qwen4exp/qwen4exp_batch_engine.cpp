@@ -60,7 +60,13 @@ Qwen4ExpBatchEngine::Qwen4ExpBatchEngine(
       encode_images_(std::move(encode_images)),
       slot_images_(caches_.size()),
       recall_(recall),
-      recall_state_(caches_.size()) {}
+      recall_state_(caches_.size()) {
+    size_t dev_free = 0, dev_total = 0;
+    if (backend_) ggml_backend_dev_memory(ggml_backend_get_device(backend_), &dev_free, &dev_total);
+    const size_t cap = (size_t)MoeSpecBufferPolicy::verify_workspace_cache_cap(dev_total, (int)caches_.size());
+    verify_workspaces_.resize(cap);
+    verify_ws_lru_.assign(cap, 0);
+}
 
 Qwen4ExpBatchEngine::~Qwen4ExpBatchEngine() {
     for (int s = 0; s < (int)next_inputs_.size(); ++s) clear_lookahead(s);
@@ -70,7 +76,7 @@ Qwen4ExpBatchEngine::~Qwen4ExpBatchEngine() {
     for (Qwen4ExpSnapshot & checkpoint : own_checkpoints_) free_qwen4exp_snapshot(checkpoint);
     for (Qwen4ExpSnapshot & checkpoint : own_displaced_) free_qwen4exp_snapshot(checkpoint);
     clear_qwen4exp_batched_decode_workspace(decode_workspace_);
-    clear_qwen4exp_batched_decode_workspace(verify_workspace_);
+    for (auto & ws : verify_workspaces_) clear_qwen4exp_batched_decode_workspace(ws);
     for (auto & ws : draft_workspace_) clear_qwen4exp_batched_decode_workspace(ws);
 }
 
@@ -245,7 +251,8 @@ void Qwen4ExpBatchEngine::release_device_state() {
     for (int s = 0; s < (int)slot_images_.size(); ++s) clear_slot_images(s);
     ggml_backend_synchronize(backend_);
     clear_qwen4exp_batched_decode_workspace(decode_workspace_);
-    clear_qwen4exp_batched_decode_workspace(verify_workspace_);
+    for (auto & ws : verify_workspaces_) clear_qwen4exp_batched_decode_workspace(ws);
+    std::fill(verify_ws_lru_.begin(), verify_ws_lru_.end(), 0);
     for (auto & ws : draft_workspace_) clear_qwen4exp_batched_decode_workspace(ws);
 }
 
@@ -673,6 +680,31 @@ int Qwen4ExpBatchEngine::batched_verify_width(const StepPlan & plan) const {
     return rows;
 }
 
+size_t Qwen4ExpBatchEngine::select_verify_workspace(Qwen4ExpCache * const * caches, const int32_t * positions,
+                                                    int n_slots, int rows, int top_n) {
+    if (verify_workspaces_.empty()) {
+        verify_workspaces_.resize(1);
+        verify_ws_lru_.assign(1, 0);
+    }
+    for (size_t i = 0; i < verify_workspaces_.size(); ++i) {
+        if (qwen4exp_verify_batched_matches(verify_workspaces_[i], backend_, weights_, caches, positions,
+                                            n_slots, rows, top_n)) {
+            verify_ws_lru_[i] = ++verify_ws_clock_;
+            return i;
+        }
+    }
+    size_t victim = 0;
+    for (size_t i = 0; i < verify_workspaces_.size(); ++i) {
+        if (!verify_workspaces_[i].gf) {
+            victim = i;
+            break;
+        }
+        if (verify_ws_lru_[i] < verify_ws_lru_[victim]) victim = i;
+    }
+    verify_ws_lru_[victim] = ++verify_ws_clock_;
+    return victim;
+}
+
 // Every decoding slot drafts rows - 1 tokens from its pending pairs and the graph verifies all of them at once. Each
 // slot then keeps its accepted prefix as its solo verify would (the accepted drafts and the verified token, the
 // trunk rows as pending pairs, the rollback to the last kept row).
@@ -734,8 +766,11 @@ BatchEngine::StepResult Qwen4ExpBatchEngine::batched_verify_step(const StepPlan 
     }
     std::vector<float> & hidden = verify_hidden_scratch_;
     hidden.clear();
+    const size_t ws_idx = select_verify_workspace(caches.data(), positions.data(), n, rows, out.top_n);
+    last_verify_ws_ = ws_idx;
+    Qwen4ExpBatchedDecodeWorkspace & verify_ws = verify_workspaces_[ws_idx];
     if (!qwen4exp_verify_batched(backend_, weights_, caches.data(), tokens.data(), positions.data(), n, rows,
-                                 verify_workspace_, out, hidden).ok ||
+                                 verify_ws, out, hidden).ok ||
         out.greedy.size() != (size_t)n * rows || hidden.size() != hd * n * rows) {
         result.error = "qwen4exp batched verify failed";
         return result;
@@ -764,7 +799,7 @@ BatchEngine::StepResult Qwen4ExpBatchEngine::batched_verify_step(const StepPlan 
             } else {
                 row.read = [&, r] {
                     if (row_read != r) {
-                        read_ok = read_ok && qwen4exp_verify_batched_row(verify_workspace_, weights_, r, row_logits);
+                        read_ok = read_ok && qwen4exp_verify_batched_row(verify_ws, weights_, r, row_logits);
                         row_read = r;
                     }
                     return (const float *)row_logits.data();
@@ -1545,14 +1580,19 @@ void Qwen4ExpBatchEngine::retire(int slot) {
     bool last = true;
     for (int s = 0; s < slot_count(); ++s) last = last && (s == slot || !slots_.is_active(s));
     if (last && batched_.steps > 0) {
+        uint64_t verify_builds_total = 0, verify_replays_total = 0;
+        for (const auto & ws : verify_workspaces_) {
+            verify_builds_total += ws.builds;
+            verify_replays_total += ws.replays;
+        }
         std::fprintf(stderr,
             "[qwen4exp-mtp] batched verify steps=%lld slots=%.2f tokens_per_step=%.2f step_ms=%.1f draft_ms=%.1f "
-            "verify_ms=%.1f builds=%llu replays=%llu plain_steps=%lld\n",
+            "verify_ms=%.1f builds=%llu replays=%llu ws_cache=%zu plain_steps=%lld\n",
             batched_.steps, (double)batched_.slots / (double)batched_.steps,
             (double)batched_.tokens / (double)batched_.steps, 1e3 * batched_.step_s / (double)batched_.steps,
             1e3 * batched_.draft_s / (double)batched_.steps, 1e3 * batched_.verify_s / (double)batched_.steps,
-            (unsigned long long)verify_workspace_.builds, (unsigned long long)verify_workspace_.replays,
-            batched_.plain_steps);
+            (unsigned long long)verify_builds_total, (unsigned long long)verify_replays_total,
+            verify_workspaces_.size(), batched_.plain_steps);
         const auto & rates = spec_arbiter_.rates();
         for (int k = 2; k < (int)rates.size(); ++k) {
             const auto & r = rates[(size_t)k];
