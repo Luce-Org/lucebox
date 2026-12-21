@@ -8818,6 +8818,8 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
                             cgraph->nodes[i+1]->src[0] == node &&
                             cgraph->nodes[i+2]->src[0] == cgraph->nodes[i+1] &&
                             cgraph->nodes[i+3]->src[0] == cgraph->nodes[i+2] &&
+                            ggml_get_op_params_f32(cgraph->nodes[i+1], 1) == 0.0f &&
+                            ggml_get_op_params_f32(cgraph->nodes[i+3], 1) == 0.0f &&
                             ggml_cuda_small_m_qgemm_softcap_supported(cc_smq, node->src[0], node->src[1], cgraph->nodes[i+3]) &&
                             ggml_cuda_check_fusion_memory_ranges(cgraph, i, 4, outs_sc, 1)) {
                             const float pre_scale  = ggml_get_op_params_f32(cgraph->nodes[i+1], 0);

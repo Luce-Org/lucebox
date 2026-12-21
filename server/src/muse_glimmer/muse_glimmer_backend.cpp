@@ -6,6 +6,7 @@
 // Optional DFlash2 speculative decode (fork of the gemma4 loop).
 
 #include "muse_glimmer_backend.h"
+#include "common/step_graph.h"
 #include "common/snapshot_backend.h"
 #include "muse_glimmer_dflash_target.h"
 #include "common/adaptive_spec_width.h"
@@ -137,6 +138,7 @@ struct MuseGlimmerBackend::MuseStepGraph {
     ggml_tensor * argmax_t = nullptr;
 
     std::vector<void *> saved_ptrs;
+    std::vector<ggml_tensor *> owned_tensors;
 
     ~MuseStepGraph() {
         retire_cuda_graph_arena(backend, ctx, arena);
@@ -901,7 +903,8 @@ bool MuseGlimmerBackend::do_step(const float * embed, int n_tokens, int kv_start
             shared_step_alloc_ = ggml_gallocr_new(ggml_backend_get_default_buffer_type(backend_));
             if (!shared_step_alloc_) return false;
         }
-        if (!ggml_gallocr_alloc_graph(shared_step_alloc_, gf)) {
+        collect_graph_owned_tensors(gf, built->owned_tensors);
+        if (!rebind_shared_graph(shared_step_alloc_, gf, built->owned_tensors)) {
             std::fprintf(stderr, "[muse-glimmer] graph alloc failed (n=%d kv_start=%d kv_len=%d)\n",
                          n_tokens, kv_start, kv_len);
             active_step_graph_ = nullptr;
@@ -919,12 +922,13 @@ bool MuseGlimmerBackend::do_step(const float * embed, int n_tokens, int kv_start
         sg = built.get();
         step_graphs_.push_back(std::move(built));
     } else if (active_step_graph_ != sg) {
-        if (!ggml_gallocr_alloc_graph(shared_step_alloc_, sg->gf)) {
+        bool ptrs_changed = false;
+        if (!rebind_shared_graph(shared_step_alloc_, sg->gf, sg->owned_tensors, &ptrs_changed)) {
             std::fprintf(stderr, "[muse-glimmer] graph realloc failed (n=%d)\n", n_tokens);
             active_step_graph_ = nullptr;
             return false;
         }
-        if (sg->node_ptrs_changed()) {
+        if (ptrs_changed || sg->node_ptrs_changed()) {
             sg->gf->uid = ggml_graph_next_uid();
             sg->snapshot_node_ptrs();
         }

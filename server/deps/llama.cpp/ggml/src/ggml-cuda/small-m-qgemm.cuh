@@ -44,6 +44,10 @@ __device__ __forceinline__ uint32_t smq_pack_bf2(const float a, const float b) {
 #endif
 }
 
+__device__ __forceinline__ float smq_clamp_f16(const float x) {
+    return fminf(fmaxf(x, -65504.0f), 65504.0f);
+}
+
 __device__ __forceinline__ uint32_t smq_pack_f16x2(const float a, const float b) {
     const half2 h = __floats2half2_rn(a, b);
     return *reinterpret_cast<const uint32_t *>(&h);
@@ -208,8 +212,10 @@ small_m_qgemm_wmma_kernel(
                     const float4 f1 = *reinterpret_cast<const float4 *>(xp + c + 4);
                     if constexpr (USE_F16) {
                         *reinterpret_cast<uint4 *>(dst32 + (c >> 1)) = make_uint4(
-                            smq_pack_f16x2(f0.x, f0.y), smq_pack_f16x2(f0.z, f0.w),
-                            smq_pack_f16x2(f1.x, f1.y), smq_pack_f16x2(f1.z, f1.w));
+                            smq_pack_f16x2(smq_clamp_f16(f0.x), smq_clamp_f16(f0.y)),
+                            smq_pack_f16x2(smq_clamp_f16(f0.z), smq_clamp_f16(f0.w)),
+                            smq_pack_f16x2(smq_clamp_f16(f1.x), smq_clamp_f16(f1.y)),
+                            smq_pack_f16x2(smq_clamp_f16(f1.z), smq_clamp_f16(f1.w)));
                     } else {
                         *reinterpret_cast<uint4 *>(dst32 + (c >> 1)) = make_uint4(
                             smq_pack_bf2(f0.x, f0.y), smq_pack_bf2(f0.z, f0.w),
@@ -731,8 +737,10 @@ small_m_qgemm_swiglu_wmma_kernel(
                     const float4 f1 = *reinterpret_cast<const float4 *>(xp + c + 4);
                     if constexpr (USE_F16) {
                         *reinterpret_cast<uint4 *>(dst32 + (c >> 1)) = make_uint4(
-                            smq_pack_f16x2(f0.x, f0.y), smq_pack_f16x2(f0.z, f0.w),
-                            smq_pack_f16x2(f1.x, f1.y), smq_pack_f16x2(f1.z, f1.w));
+                            smq_pack_f16x2(smq_clamp_f16(f0.x), smq_clamp_f16(f0.y)),
+                            smq_pack_f16x2(smq_clamp_f16(f0.z), smq_clamp_f16(f0.w)),
+                            smq_pack_f16x2(smq_clamp_f16(f1.x), smq_clamp_f16(f1.y)),
+                            smq_pack_f16x2(smq_clamp_f16(f1.z), smq_clamp_f16(f1.w)));
                     } else {
                         *reinterpret_cast<uint4 *>(dst32 + (c >> 1)) = make_uint4(
                             smq_pack_bf2(f0.x, f0.y), smq_pack_bf2(f0.z, f0.w),
@@ -1131,7 +1139,30 @@ static void ggml_cuda_small_m_qgemm_post_add_pre_norm(
     switch (src0->type) {
         case GGML_TYPE_Q8_0:    launch(std::integral_constant<int,0>{}); break;
         case GGML_TYPE_Q5_K:    launch(std::integral_constant<int,1>{}); break;
-        case GGML_TYPE_Q4_K:    launch(std::integral_constant<int,2>{}); break;
+        case GGML_TYPE_Q4_K: {
+            if (smq_use_f16_wmma()) {
+                if (use_bn32) {
+                    if (use_bm64) {
+                        small_m_qgemm_wmma_kernel<2, 64, 2, true><<<grid, block, 0, stream>>>(
+                            (const char *) src0->data, (const float *) src1->data, out_ptr, M, K, T, num_splits, is_split, split_stride);
+                    } else {
+                        small_m_qgemm_wmma_kernel<2, 32, 2, true><<<grid, block, 0, stream>>>(
+                            (const char *) src0->data, (const float *) src1->data, out_ptr, M, K, T, num_splits, is_split, split_stride);
+                    }
+                } else {
+                    if (use_bm64) {
+                        small_m_qgemm_wmma_kernel<2, 64, 1, true><<<grid, block, 0, stream>>>(
+                            (const char *) src0->data, (const float *) src1->data, out_ptr, M, K, T, num_splits, is_split, split_stride);
+                    } else {
+                        small_m_qgemm_wmma_kernel<2, 32, 1, true><<<grid, block, 0, stream>>>(
+                            (const char *) src0->data, (const float *) src1->data, out_ptr, M, K, T, num_splits, is_split, split_stride);
+                    }
+                }
+            } else {
+                launch(std::integral_constant<int,2>{});
+            }
+            break;
+        }
         case GGML_TYPE_IQ2_S:   launch(std::integral_constant<int,3>{}); break;
         case GGML_TYPE_IQ2_XS:  launch(std::integral_constant<int,4>{}); break;
         case GGML_TYPE_Q3_K:    launch(std::integral_constant<int,5>{}); break;
@@ -1218,8 +1249,10 @@ small_m_qgemm_argmax_wmma_kernel(
                     const float4 f1 = *reinterpret_cast<const float4 *>(xp + c + 4);
                     if constexpr (USE_F16) {
                         *reinterpret_cast<uint4 *>(dst32 + (c >> 1)) = make_uint4(
-                            smq_pack_f16x2(f0.x, f0.y), smq_pack_f16x2(f0.z, f0.w),
-                            smq_pack_f16x2(f1.x, f1.y), smq_pack_f16x2(f1.z, f1.w));
+                            smq_pack_f16x2(smq_clamp_f16(f0.x), smq_clamp_f16(f0.y)),
+                            smq_pack_f16x2(smq_clamp_f16(f0.z), smq_clamp_f16(f0.w)),
+                            smq_pack_f16x2(smq_clamp_f16(f1.x), smq_clamp_f16(f1.y)),
+                            smq_pack_f16x2(smq_clamp_f16(f1.z), smq_clamp_f16(f1.w)));
                     } else {
                         *reinterpret_cast<uint4 *>(dst32 + (c >> 1)) = make_uint4(
                             smq_pack_bf2(f0.x, f0.y), smq_pack_bf2(f0.z, f0.w),
@@ -1490,8 +1523,10 @@ small_m_qgemm_softcap_wmma_kernel(
                     const float4 f1 = *reinterpret_cast<const float4 *>(xp + c + 4);
                     if constexpr (USE_F16) {
                         *reinterpret_cast<uint4 *>(dst32 + (c >> 1)) = make_uint4(
-                            smq_pack_f16x2(f0.x, f0.y), smq_pack_f16x2(f0.z, f0.w),
-                            smq_pack_f16x2(f1.x, f1.y), smq_pack_f16x2(f1.z, f1.w));
+                            smq_pack_f16x2(smq_clamp_f16(f0.x), smq_clamp_f16(f0.y)),
+                            smq_pack_f16x2(smq_clamp_f16(f0.z), smq_clamp_f16(f0.w)),
+                            smq_pack_f16x2(smq_clamp_f16(f1.x), smq_clamp_f16(f1.y)),
+                            smq_pack_f16x2(smq_clamp_f16(f1.z), smq_clamp_f16(f1.w)));
                     } else {
                         *reinterpret_cast<uint4 *>(dst32 + (c >> 1)) = make_uint4(
                             smq_pack_bf2(f0.x, f0.y), smq_pack_bf2(f0.z, f0.w),
