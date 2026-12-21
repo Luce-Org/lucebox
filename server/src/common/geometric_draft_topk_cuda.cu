@@ -654,7 +654,11 @@ __global__ void dflash2_tree_scores_kernel(
         }
         #pragma unroll
         for (int off = 16; off > 0; off >>= 1) {
+#if defined(__HIP_PLATFORM_AMD__) || defined(__HIP__)
             dot += __shfl_xor(dot, off, 32);
+#else
+            dot += __shfl_xor_sync(0xFFFFFFFFu, dot, off, 32);
+#endif
         }
         if (lane == 0) {
             s_scores[s] = (d_lp[(size_t)pos * K + s] + dot) * inv_score_temp;

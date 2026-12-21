@@ -1389,6 +1389,34 @@ void ggml_cuda_op_norm_rope(ggml_backend_cuda_context & ctx, ggml_tensor * norm,
 
 // Fused Q norm[+RoPE] + K norm[+RoPE] + cache K/V write (F16 or Q8_0) for D=128.
 // grid = (H + 2*Hk, n_tokens, 1), block = (64, 1, 1) (2 wave32s, 1 pair per thread).
+template <bool KV_Q8_0>
+static __device__ __forceinline__ void qk_store_kv_pair_d128(
+        char * __restrict__ cache_base, const size_t row_bytes,
+        const int64_t dst_row, const int kh, const int t,
+        const float o0, const float o1) {
+    if constexpr (!KV_Q8_0) {
+        half * row_h = reinterpret_cast<half *>(cache_base + (size_t)dst_row * row_bytes);
+        const __half2 h2 = __floats2half2_rn(o0, o1);
+        *reinterpret_cast<__half2 *>(row_h + kh * 128 + 2 * t) = h2;
+    } else {
+        const int sub    = t >> 4;
+        const int lane16 = t & 15;
+        float amax = fmaxf(fabsf(o0), fabsf(o1));
+#pragma unroll
+        for (int delta = 8; delta >= 1; delta >>= 1) {
+            amax = fmaxf(amax, __shfl_xor_sync(0xffffffff, amax, delta, 16));
+        }
+        const float d     = amax / 127.0f;
+        const float inv_d = (d != 0.0f) ? (1.0f / d) : 0.0f;
+        block_q8_0 * bp = reinterpret_cast<block_q8_0 *>(cache_base + (size_t)dst_row * row_bytes) + kh * 4 + sub;
+        bp->qs[2 * lane16]     = (int8_t) roundf(o0 * inv_d);
+        bp->qs[2 * lane16 + 1] = (int8_t) roundf(o1 * inv_d);
+        if (lane16 == 0) {
+            bp->d = __float2half(d);
+        }
+    }
+}
+
 template <bool DO_ROPE, bool KV_Q8_0>
 static __global__ void __launch_bounds__(64) qk_norm_rope_kv_write_d128_kernel(
         const float * __restrict__ q_src,
@@ -1420,7 +1448,7 @@ static __global__ void __launch_bounds__(64) qk_norm_rope_kv_write_d128_kernel(
         const float * xr = q_src + (int64_t)h_idx * sq1 + (int64_t)tok * sq2;
         float x0 = xr[2 * t];
         float x1 = xr[2 * t + 1];
-        float ss = warp_reduce_sum(x0 * x0 + x1 * x1);
+        float ss = warp_reduce_sum<32>(x0 * x0 + x1 * x1);
         if (lane == 0) s_wave[wave] = ss;
         __syncthreads();
         const float scale = rsqrtf((s_wave[0] + s_wave[1]) * (1.0f / 128.0f) + eps_q);
@@ -1442,37 +1470,12 @@ static __global__ void __launch_bounds__(64) qk_norm_rope_kv_write_d128_kernel(
         return;
     }
 
-    auto store_kv_pair = [&](char * cache_base, size_t row_bytes, int kh, float o0, float o1) {
-        const int64_t dst_row = kv_idxs[tok];
-        if constexpr (!KV_Q8_0) {
-            half * row_h = reinterpret_cast<half *>(cache_base + (size_t)dst_row * row_bytes);
-            const __half2 h2 = __floats2half2_rn(o0, o1);
-            *reinterpret_cast<__half2 *>(row_h + kh * 128 + 2 * t) = h2;
-        } else {
-            const int sub    = t >> 4; // 0..3 (32 elems per block_q8_0)
-            const int lane16 = t & 15; // 0..15
-            float amax = fmaxf(fabsf(o0), fabsf(o1));
-#pragma unroll
-            for (int delta = 8; delta >= 1; delta >>= 1) {
-                amax = fmaxf(amax, __shfl_xor(amax, delta, 32));
-            }
-            const float d     = amax / 127.0f;
-            const float inv_d = (d != 0.0f) ? (1.0f / d) : 0.0f;
-            block_q8_0 * bp = reinterpret_cast<block_q8_0 *>(cache_base + (size_t)dst_row * row_bytes) + kh * 4 + sub;
-            bp->qs[2 * lane16]     = (int8_t) roundf(o0 * inv_d);
-            bp->qs[2 * lane16 + 1] = (int8_t) roundf(o1 * inv_d);
-            if (lane16 == 0) {
-                bp->d = __float2half(d);
-            }
-        }
-    };
-
     if (h_idx < H + Hk) {
         const int kh = h_idx - H;
         const float * xr = k_src + (int64_t)kh * sk1 + (int64_t)tok * sk2;
         float x0 = xr[2 * t];
         float x1 = xr[2 * t + 1];
-        float ss = warp_reduce_sum(x0 * x0 + x1 * x1);
+        float ss = warp_reduce_sum<32>(x0 * x0 + x1 * x1);
         if (lane == 0) s_wave[wave] = ss;
         __syncthreads();
         const float scale = rsqrtf((s_wave[0] + s_wave[1]) * (1.0f / 128.0f) + eps_k);
@@ -1488,11 +1491,11 @@ static __global__ void __launch_bounds__(64) qk_norm_rope_kv_write_d128_kernel(
             o0 = r0;
             o1 = r1;
         }
-        store_kv_pair(cache_k, ck_row_bytes, kh, o0, o1);
+        qk_store_kv_pair_d128<KV_Q8_0>(cache_k, ck_row_bytes, kv_idxs[tok], kh, t, o0, o1);
     } else {
         const int vh = h_idx - H - Hk;
         const float * xr = v_src + (int64_t)vh * sv1 + (int64_t)tok * sv2;
-        store_kv_pair(cache_v, cv_row_bytes, vh, xr[2 * t], xr[2 * t + 1]);
+        qk_store_kv_pair_d128<KV_Q8_0>(cache_v, cv_row_bytes, kv_idxs[tok], vh, t, xr[2 * t], xr[2 * t + 1]);
     }
 }
 

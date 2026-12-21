@@ -1967,7 +1967,11 @@ std::string muse_unescape_attr(const std::string & text) {
 std::string muse_current_date() {
     std::time_t now = std::time(nullptr);
     std::tm tm{};
+#ifdef _WIN32
+    gmtime_s(&tm, &now);
+#else
     gmtime_r(&now, &tm);
+#endif
     char buf[16] = {};
     std::strftime(buf, sizeof(buf), "%Y-%m-%d", &tm);
     return buf;
