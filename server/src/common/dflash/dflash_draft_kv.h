@@ -97,7 +97,8 @@ bool draft_kv_init(DraftKvState & st,
                    const DraftWeights & dw,
                    ggml_backend_t backend,
                    int cap,
-                   ggml_tensor * lm_head);
+                   ggml_tensor * lm_head,
+                   int a_step_override = 0);
 
 // Allocate persistent lane state without the single-lane graph. Concurrent
 // decoding binds these states to DraftKvBatchGraph instead.

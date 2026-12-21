@@ -128,6 +128,8 @@ GGML_BACKEND_API void ggml_backend_cuda_set_mmq_twins_override(bool rows64, bool
 // batch-dependent results turns it on: the concurrent (C>1) batched verify,
 // around its graph. Off by default; single-request paths never set it.
 GGML_BACKEND_API void ggml_backend_cuda_set_mmq_splitk_scope(bool on);
+// Scoped RDNA4 small_m_qgemm WMMA for Q4_K decode/verify (T in [9, 16], all M).
+GGML_BACKEND_API void ggml_backend_cuda_set_small_m_qgemm_q4k_scope(bool on);
 
 // Calling-thread launch counters for the scalar and grouped-column GDN
 // kernels. Focused qualification tests use these to reject silent fallback.

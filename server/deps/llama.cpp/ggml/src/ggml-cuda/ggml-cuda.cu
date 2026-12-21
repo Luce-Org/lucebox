@@ -4075,6 +4075,10 @@ static void ggml_cuda_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tensor
         // the custom F16 vector kernel can be used over batched cuBLAS GEMM
         // but this is only faster for GPUs without tensor cores or with a thin src0 matrix (particularly KQV in attention)
         ggml_cuda_mul_mat_vec_f(ctx, src0, src1, nullptr, dst);
+#if defined(GGML_USE_HIP)
+    } else if (!split && src0->type == GGML_TYPE_BF16 && ggml_cuda_small_m_qgemm_supported(cc, src0, src1, dst)) {
+        ggml_cuda_small_m_qgemm(ctx, src0, src1, dst);
+#endif // defined(GGML_USE_HIP)
     } else if (!split && use_mul_mat_f) {
         ggml_cuda_mul_mat_f(ctx, src0, src1, nullptr, dst);
     } else if (!split && use_mul_mat_vec_q) {

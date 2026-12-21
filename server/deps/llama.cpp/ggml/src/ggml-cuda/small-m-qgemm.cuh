@@ -106,7 +106,7 @@ small_m_qgemm_wmma_kernel(
         const float * __restrict__ X_ptr,
         float * __restrict__ out_ptr,
         const int M, const int K, const int T,
-        const int num_splits, const bool is_split) {
+        const int num_splits, const bool is_split, const size_t split_stride) {
 #if defined(RDNA4) || defined(RDNA3)
     constexpr int BN = 16 * N_TILES;
     constexpr int BK = 256;
@@ -142,6 +142,7 @@ small_m_qgemm_wmma_kernel(
         (WTYPE == 5) ? ((size_t)(K / QK_K)  * sizeof(block_q3_K)) :
         (WTYPE == 6) ? ((size_t)(K / QK_K)  * sizeof(block_iq3_s)) :
         (WTYPE == 7) ? ((size_t)(K / QK_K)  * sizeof(block_iq3_xxs)) :
+        (WTYPE == 9) ? ((size_t)K * sizeof(uint16_t)) :
                        ((size_t)(K / QK_K)  * sizeof(block_iq4_xs));
 
     const int mg_safe = min(m0 + wave * 16 + r, M - 1);
@@ -266,6 +267,12 @@ small_m_qgemm_wmma_kernel(
             } else if constexpr (WTYPE == 2) {
                 const block_q4_K * bp = reinterpret_cast<const block_q4_K *>(W_row) + ks;
                 const float d = __half2float(bp->dm.x), dmin = __half2float(bp->dm.y);
+                const uint32_t * sc32 = reinterpret_cast<const uint32_t *>(bp->scales);
+                const uint32_t sw0 = sc32[0], sw1 = sc32[1], sw2 = sc32[2];
+                const uint32_t sc_lo4 = sw0 & 0x3F3F3F3Fu;
+                const uint32_t mn_lo4 = sw1 & 0x3F3F3F3Fu;
+                const uint32_t sc_hi4 = (sw2 & 0x0F0F0F0Fu) | ((sw0 & 0xC0C0C0C0u) >> 2);
+                const uint32_t mn_hi4 = ((sw2 >> 4) & 0x0F0F0F0Fu) | ((sw1 & 0xC0C0C0C0u) >> 2);
                 auto unpack_q4 = [](const uint32_t q0, const uint32_t q1, const int qsh, const float ds, const float dm) -> uint4 {
                     return make_uint4(
                         smq_pack_bf2(ds * (float)((q0 >> ( 0 + qsh)) & 0xFu) - dm, ds * (float)((q0 >> ( 8 + qsh)) & 0xFu) - dm),
@@ -275,9 +282,13 @@ small_m_qgemm_wmma_kernel(
                 };
 #pragma unroll
                 for (int j = 0; j < 4; ++j) {
-                    uint8_t sc0, mn0, sc1, mn1;
-                    get_scale_min_k4(2 * j + 0, bp->scales, sc0, mn0);
-                    get_scale_min_k4(2 * j + 1, bp->scales, sc1, mn1);
+                    const int sh0 = (j < 2) ? (16 * j) : (16 * (j - 2));
+                    const uint32_t scw = (j < 2) ? sc_lo4 : sc_hi4;
+                    const uint32_t mnw = (j < 2) ? mn_lo4 : mn_hi4;
+                    const uint32_t sc0 = (scw >> (sh0 + 0)) & 0xFFu;
+                    const uint32_t mn0 = (mnw >> (sh0 + 0)) & 0xFFu;
+                    const uint32_t sc1 = (scw >> (sh0 + 8)) & 0xFFu;
+                    const uint32_t mn1 = (mnw >> (sh0 + 8)) & 0xFFu;
                     const float ds0 = d * (float)sc0, dm0 = dmin * (float)mn0;
                     const float ds1 = d * (float)sc1, dm1 = dmin * (float)mn1;
                     const uint8_t * qs = bp->qs + j * 32;
@@ -437,6 +448,13 @@ small_m_qgemm_wmma_kernel(
                     const uint32_t s1 = smq_ksign_iq2xs((aux32 >> (7 * il1)) & 127u);
                     smq_wmma_step<N_TILES>(acc, smq_unpack_grid8(g1_lo, g1_hi, dl, s1), X_tile + (2 * ib + 1) * 16, X_TILE_STRIDE, hi);
                 }
+            } else if constexpr (WTYPE == 9) {
+                const uint16_t * wp = reinterpret_cast<const uint16_t *>(W_row) + (size_t)ks * 256;
+#pragma unroll
+                for (int kt = 0; kt < 16; ++kt) {
+                    const uint4 w_u4 = *reinterpret_cast<const uint4 *>(wp + kt * 16 + hi * 8);
+                    smq_wmma_step<N_TILES>(acc, w_u4, X_tile + kt * 16, X_TILE_STRIDE, hi);
+                }
             } else {
                 const block_iq4_xs * bp = reinterpret_cast<const block_iq4_xs *>(W_row) + ks;
                 const float d_base = __half2float(bp->d);
@@ -482,7 +500,7 @@ small_m_qgemm_wmma_kernel(
 #endif
                 if (out_m < M) {
                     if (is_split) {
-                        out_ptr[((size_t)sp * T + tg) * M + out_m] = acc[nt][e];
+                        out_ptr[(size_t)sp * split_stride + (size_t)tg * M + out_m] = acc[nt][e];
                     } else {
                         out_ptr[(size_t)tg * M + out_m] = acc[nt][e];
                     }
@@ -496,18 +514,38 @@ small_m_qgemm_wmma_kernel(
 __global__ void small_m_qgemm_reduce_kernel(
         const float * __restrict__ part,
         float * __restrict__ dst,
-        const int M, const int T, const int num_splits) {
+        const int M, const int T, const int num_splits, const size_t split_stride) {
     const int idx = (int)blockIdx.x * blockDim.x + threadIdx.x;
     const int total = M * T;
     if (idx >= total) return;
     float s = 0.0f;
     for (int sp = 0; sp < num_splits; ++sp) {
-        s += part[(size_t)sp * total + idx];
+        s += part[(size_t)sp * split_stride + idx];
     }
     dst[idx] = s;
 }
 
+__global__ void small_m_qgemm_reduce_vec4_kernel(
+        const float4 * __restrict__ part4,
+        float4 * __restrict__ dst4,
+        const int total4, const int num_splits, const size_t split_stride4) {
+    const int idx = (int)blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= total4) return;
+    float4 s = make_float4(0.f, 0.f, 0.f, 0.f);
+    for (int sp = 0; sp < num_splits; ++sp) {
+        const float4 v = part4[(size_t)sp * split_stride4 + idx];
+        s.x += v.x; s.y += v.y; s.z += v.z; s.w += v.w;
+    }
+    dst4[idx] = s;
+}
+
 } // namespace
+
+static thread_local bool g_small_m_qgemm_q4k_scope = false;
+
+extern "C" void ggml_backend_cuda_set_small_m_qgemm_q4k_scope(bool on) {
+    g_small_m_qgemm_q4k_scope = on;
+}
 
 static bool ggml_cuda_small_m_qgemm_supported(const int cc, const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * dst) {
     const bool is_r4 = GGML_CUDA_CC_IS_RDNA4(cc);
@@ -522,6 +560,9 @@ static bool ggml_cuda_small_m_qgemm_supported(const int cc, const ggml_tensor * 
     const int64_t M = src0->ne[1];
     const int64_t T = src1->ne[1];
     if (K < 1024 || (K % 256) != 0 || M < 32) return false;
+    if (t == GGML_TYPE_BF16) {
+        return T >= 4 && T <= 64 && M <= 4096;
+    }
     // Concurrency T=17..64 (BN=32, 2x weight-register reuse):
     // - Q8_0 M<=512: 1.26x-2.24x on R9700, 2.00x-2.97x on Strix Halo!
     // - IQ2_S / IQ2_XS on R9700 T=17..32: 1.20x-1.30x!
@@ -538,6 +579,7 @@ static bool ggml_cuda_small_m_qgemm_supported(const int cc, const ggml_tensor * 
             t == GGML_TYPE_IQ3_XXS || t == GGML_TYPE_IQ3_S || t == GGML_TYPE_IQ4_XS) {
             return true;
         }
+        if (t == GGML_TYPE_Q4_K && g_small_m_qgemm_q4k_scope) return true;
         if (M <= 1024 && (t == GGML_TYPE_Q8_0 || t == GGML_TYPE_Q5_K || t == GGML_TYPE_Q4_K)) return true;
         return false;
     }
@@ -564,9 +606,18 @@ static void ggml_cuda_small_m_qgemm(ggml_backend_cuda_context & ctx, const ggml_
     const int t_blocks = (T + BN - 1) / BN;
     const int k_steps  = K / 256;
 
-    const int target_blocks = 128;
+    const bool is_bf16 = (src0->type == GGML_TYPE_BF16);
+    static const int smq_q4k_target = []() {
+        const char * e = std::getenv("LUCE_SMQ_TARGET_BLOCKS");
+        const int v = e ? std::atoi(e) : 256;
+        return (v >= 64 && v <= 512) ? v : 256;
+    }();
+    const bool is_r4_q4k_big = GGML_CUDA_CC_IS_RDNA4(ggml_cuda_info().devices[ggml_cuda_get_device()].cc) &&
+                               src0->type == GGML_TYPE_Q4_K && M > 1024;
+    const int target_blocks = is_bf16 ? 256 : (is_r4_q4k_big ? smq_q4k_target : 128);
+    const int max_splits = is_bf16 ? 26 : 20;
     int num_splits = std::max(1, (target_blocks + m_blocks * t_blocks - 1) / (m_blocks * t_blocks));
-    num_splits = std::min(num_splits, std::min(20, std::max(1, k_steps)));
+    num_splits = std::min(num_splits, std::min(max_splits, std::max(1, k_steps)));
     const int steps_per_sp = (k_steps + num_splits - 1) / num_splits;
     num_splits = (k_steps + steps_per_sp - 1) / steps_per_sp;
 
@@ -574,8 +625,9 @@ static void ggml_cuda_small_m_qgemm(ggml_backend_cuda_context & ctx, const ggml_
     ggml_cuda_pool_alloc<float> part_alloc(ctx.pool());
     float * out_ptr = (float *) dst->data;
     const bool is_split = (num_splits > 1);
+    const size_t split_stride = (size_t)M * (size_t)T + 64;
     if (is_split) {
-        out_ptr = part_alloc.alloc((size_t)num_splits * M * T);
+        out_ptr = part_alloc.alloc((size_t)num_splits * split_stride);
     }
 
     const dim3 grid((unsigned)m_blocks, (unsigned)num_splits, (unsigned)t_blocks);
@@ -586,18 +638,18 @@ static void ggml_cuda_small_m_qgemm(ggml_backend_cuda_context & ctx, const ggml_
         if (use_bn32) {
             if (use_bm64) {
                 small_m_qgemm_wmma_kernel<WT, 64, 2><<<grid, block, 0, stream>>>(
-                    (const char *) src0->data, (const float *) src1->data, out_ptr, M, K, T, num_splits, is_split);
+                    (const char *) src0->data, (const float *) src1->data, out_ptr, M, K, T, num_splits, is_split, split_stride);
             } else {
                 small_m_qgemm_wmma_kernel<WT, 32, 2><<<grid, block, 0, stream>>>(
-                    (const char *) src0->data, (const float *) src1->data, out_ptr, M, K, T, num_splits, is_split);
+                    (const char *) src0->data, (const float *) src1->data, out_ptr, M, K, T, num_splits, is_split, split_stride);
             }
         } else {
             if (use_bm64) {
                 small_m_qgemm_wmma_kernel<WT, 64, 1><<<grid, block, 0, stream>>>(
-                    (const char *) src0->data, (const float *) src1->data, out_ptr, M, K, T, num_splits, is_split);
+                    (const char *) src0->data, (const float *) src1->data, out_ptr, M, K, T, num_splits, is_split, split_stride);
             } else {
                 small_m_qgemm_wmma_kernel<WT, 32, 1><<<grid, block, 0, stream>>>(
-                    (const char *) src0->data, (const float *) src1->data, out_ptr, M, K, T, num_splits, is_split);
+                    (const char *) src0->data, (const float *) src1->data, out_ptr, M, K, T, num_splits, is_split, split_stride);
             }
         }
     };
@@ -611,13 +663,23 @@ static void ggml_cuda_small_m_qgemm(ggml_backend_cuda_context & ctx, const ggml_
         case GGML_TYPE_IQ3_S:   launch(std::integral_constant<int,6>{}); break;
         case GGML_TYPE_IQ3_XXS: launch(std::integral_constant<int,7>{}); break;
         case GGML_TYPE_IQ4_XS:  launch(std::integral_constant<int,8>{}); break;
+        case GGML_TYPE_BF16:    launch(std::integral_constant<int,9>{}); break;
         default: GGML_ABORT("unreachable");
     }
 
     if (is_split) {
         const int total = M * T;
-        const int rblocks = (total + 255) / 256;
-        small_m_qgemm_reduce_kernel<<<rblocks, 256, 0, stream>>>(out_ptr, (float *) dst->data, M, T, num_splits);
+        if ((total & 3) == 0 && (split_stride & 3) == 0) {
+            const int total4 = total >> 2;
+            const int rblocks = (total4 + 255) / 256;
+            small_m_qgemm_reduce_vec4_kernel<<<rblocks, 256, 0, stream>>>(
+                reinterpret_cast<const float4 *>(out_ptr),
+                reinterpret_cast<float4 *>(dst->data),
+                total4, num_splits, split_stride >> 2);
+        } else {
+            const int rblocks = (total + 255) / 256;
+            small_m_qgemm_reduce_kernel<<<rblocks, 256, 0, stream>>>(out_ptr, (float *) dst->data, M, T, num_splits, split_stride);
+        }
     }
 }
 

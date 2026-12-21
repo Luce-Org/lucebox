@@ -750,9 +750,8 @@ bool MuseGlimmerBackend::do_step(const float * embed, int n_tokens, int kv_start
                 ggml_tensor * qgkv = ggml_mul_mat(ctx, L.wq_gate_kv, normed);
                 const size_t elt = ggml_element_size(qgkv);
                 Q = ggml_view_3d(ctx, qgkv, D, H, n_tokens, (size_t)D * elt, qgkv->nb[1], 0);
-                ggml_tensor * gate_view = ggml_view_2d(ctx, qgkv, q_dim, n_tokens, qgkv->nb[1],
-                                                       (size_t)q_dim * elt);
-                gate = ggml_cont_2d(ctx, gate_view, q_dim, n_tokens);
+                gate = ggml_view_2d(ctx, qgkv, q_dim, n_tokens, qgkv->nb[1],
+                                    (size_t)q_dim * elt);
                 K = ggml_view_3d(ctx, qgkv, D, Hk, n_tokens, (size_t)D * elt, qgkv->nb[1],
                                  (size_t)(2 * q_dim) * elt);
                 V = ggml_view_3d(ctx, qgkv, D, Hk, n_tokens, (size_t)D * elt, qgkv->nb[1],
@@ -763,9 +762,8 @@ bool MuseGlimmerBackend::do_step(const float * embed, int n_tokens, int kv_start
                     ggml_tensor * qg = ggml_mul_mat(ctx, L.wq_gate, normed);
                     const size_t elt = ggml_element_size(qg);
                     Q = ggml_view_3d(ctx, qg, D, H, n_tokens, (size_t)D * elt, qg->nb[1], 0);
-                    ggml_tensor * gate_view = ggml_view_2d(ctx, qg, q_dim, n_tokens, qg->nb[1],
-                                                           (size_t)q_dim * elt);
-                    gate = ggml_cont_2d(ctx, gate_view, q_dim, n_tokens);
+                    gate = ggml_view_2d(ctx, qg, q_dim, n_tokens, qg->nb[1],
+                                        (size_t)q_dim * elt);
                 } else {
                     Q = ggml_reshape_3d(ctx, ggml_mul_mat(ctx, L.wq, normed), D, H, n_tokens);
                     gate = ggml_mul_mat(ctx, L.wqkv_gate, normed);
@@ -823,7 +821,7 @@ bool MuseGlimmerBackend::do_step(const float * embed, int n_tokens, int kv_start
             }
             ggml_tensor * attn_2d = ggml_reshape_2d(ctx, attn, q_dim, n_tokens);
             gate = ggml_sigmoid(ctx, gate);
-            attn_2d = ggml_mul(ctx, attn_2d, gate);
+            attn_2d = ggml_mul_inplace(ctx, attn_2d, gate);
 
             ggml_tensor * attn_out = ggml_mul_mat(ctx, L.wo, attn_2d);
             ggml_tensor * post = mg_norm_mul(ctx, attn_out, L.attn_post_norm, kPostNormEps, norm_unfused);
@@ -990,7 +988,14 @@ bool MuseGlimmerBackend::do_step(const float * embed, int n_tokens, int kv_start
             /*disable_graphs=*/no_graphs,
             /*mmvq_max_ncols=*/0,
             /*skip_property_check=*/(!no_graphs && sg->gf && sg->gf->uid != 0));
+        static const bool muse_smq_on = []() {
+            const char * e = std::getenv("LUCE_MUSE_SMQ_Q4K");
+            return !(e && e[0] == '0' && e[1] == '\0');
+        }();
+        const bool smq_on = muse_smq_on && n_tokens >= 9 && n_tokens <= 16;
+        if (smq_on) ggml_backend_cuda_set_small_m_qgemm_q4k_scope(true);
         st = ggml_backend_graph_compute(backend_, sg->gf);
+        if (smq_on) ggml_backend_cuda_set_small_m_qgemm_q4k_scope(false);
     }
     if (st != GGML_STATUS_SUCCESS) {
         std::fprintf(stderr, "[muse-glimmer] graph compute failed (status=%d)\n", (int)st);
@@ -1237,7 +1242,7 @@ bool MuseGlimmerBackend::do_spec_decode(int committed, int32_t last_tok,
     }
     if (use_draft_kv && !draft_kv_.gf) {
         const int kv_cap = std::min(feature_mirror_.cap, dw_.swa_window > 0 ? dw_.swa_window : 2048);
-        if (!draft_kv_init(draft_kv_, dw_, draft_backend_, kv_cap, nullptr)) {
+        if (!draft_kv_init(draft_kv_, dw_, draft_backend_, kv_cap, nullptr, dw_.block_size)) {
             draft_kv_free(draft_kv_);
             use_draft_kv = false;
             std::fprintf(stderr, "[muse-glimmer-spec] draft-kv init failed; legacy path\n");
@@ -1404,7 +1409,13 @@ bool MuseGlimmerBackend::do_spec_decode(int committed, int32_t last_tok,
                 ScopedCudaGraphOverrides dscope(
                     /*disable_graphs=*/no_graphs_d, 0,
                     /*skip_property_check=*/!no_graphs_d);
+                static const bool muse_smq_draft = []() {
+                    const char * e = std::getenv("LUCE_MUSE_SMQ_Q4K");
+                    return !(e && e[0] == '0' && e[1] == '\0');
+                }();
+                if (muse_smq_draft) ggml_backend_cuda_set_small_m_qgemm_q4k_scope(true);
                 st = ggml_backend_graph_compute(draft_backend_, draft_kv_.gf);
+                if (muse_smq_draft) ggml_backend_cuda_set_small_m_qgemm_q4k_scope(false);
             }
             if (st != GGML_STATUS_SUCCESS) {
                 std::fprintf(stderr, "[muse-glimmer-spec] draft-kv compute failed\n");
@@ -1469,10 +1480,16 @@ bool MuseGlimmerBackend::do_spec_decode(int committed, int32_t last_tok,
                 static const bool scaled_sel = std::getenv("LUCE_MUSE_SELECTOR_SCALED_LOGITS") != nullptr;
                 const float sel_scale = scaled_sel ? w_.logit_scale : 1.0f;
                 const float sel_cap   = scaled_sel ? w_.softcap : 0.0f;
+                static const bool muse_smq_sel = []() {
+                    const char * e = std::getenv("LUCE_MUSE_SMQ_Q4K");
+                    return !(e && e[0] == '0' && e[1] == '\0');
+                }();
+                if (muse_smq_sel) ggml_backend_cuda_set_small_m_qgemm_q4k_scope(true);
                 used_selector = dflash2_select_chain_device(
                     dflash2_selector_cache_, dw_, draft_backend_, w_.output,
                     draft_kv_.hidden_states, q_len, last_tok, draft_tok,
                     nullptr, sel_scale, sel_cap);
+                if (muse_smq_sel) ggml_backend_cuda_set_small_m_qgemm_q4k_scope(false);
             }
             if (!used_selector) {
                 if (!local_hidden_ready && draft_hidden_t) {

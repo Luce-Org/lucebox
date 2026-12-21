@@ -43,14 +43,15 @@ static bool draft_kv_init_impl(DraftKvState & st,
                                ggml_backend_t backend,
                                int cap,
                                ggml_tensor * lm_head,
-                               bool batched) {
+                               bool batched,
+                               int a_step_override = 0) {
     if (cap <= 0 || dw.block_size <= 0) return false;
     static const bool disable_swa =
         std::getenv("LUCE_DISABLE_DRAFT_SWA") != nullptr;
 
     st.cap        = cap;
     st.q_len      = dw.block_size;
-    st.a_step     = 2 * dw.block_size + 2;
+    st.a_step     = (a_step_override > 0) ? a_step_override : (2 * dw.block_size + 2);
     st.trash_slot = cap + dw.block_size;
     st.kv_total   = mask_align_up(cap + dw.block_size + 1, MASK_KV_PAD);
     st.fc_in      = dw.n_target_layers * dw.n_embd;
@@ -168,8 +169,9 @@ bool draft_kv_init(DraftKvState & st,
                    const DraftWeights & dw,
                    ggml_backend_t backend,
                    int cap,
-                   ggml_tensor * lm_head) {
-    return draft_kv_init_impl(st, dw, backend, cap, lm_head, false);
+                   ggml_tensor * lm_head,
+                   int a_step_override) {
+    return draft_kv_init_impl(st, dw, backend, cap, lm_head, false, a_step_override);
 }
 
 bool draft_kv_init_batched(DraftKvState & st,

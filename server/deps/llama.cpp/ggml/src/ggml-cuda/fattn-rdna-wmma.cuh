@@ -109,7 +109,7 @@ fattn_rdna_wmma_kernel(
         const float scale,
         const float logit_softcap,
         const int nq, const int Hq, const int Hk, const int S_kv,
-        const int num_splits,
+        const int num_splits, const size_t split_stride,
         const int nb01, const int nb02, const int nb03,
         const int nb11, const int nb12, const int64_t nb13,
         const int nb21, const int nb22, const int64_t nb23,
@@ -688,7 +688,7 @@ fattn_rdna_wmma_kernel(
                 }
             }
         } else {
-            const size_t slot = ((size_t)(batch * num_splits + split_id) * nq + q_tok) * Hq + head;
+            const size_t slot = (size_t)(batch * num_splits + split_id) * split_stride + (size_t)q_tok * Hq + head;
             float * out_row = dst_ptr + slot * D + d_base;
 #pragma unroll
             for (int dt = 0; dt < ND_SUB; ++dt) {
@@ -716,37 +716,40 @@ __global__ void fattn_rdna_splitk_reduce(
         const float2 * __restrict__ ml_part,
         const float * __restrict__ sinks_ptr,
         float * __restrict__ dst_ptr,
-        const int nq, const int Hq, const int num_splits) {
-    const int d     = threadIdx.x; // 0..D-1
+        const int nq, const int Hq, const int num_splits, const size_t split_stride) {
+    const int d4    = threadIdx.x; // 0..D/4-1
     const int head  = blockIdx.x;
     const int q_tok = blockIdx.y;
     const int batch = blockIdx.z;
 
     float m_global = sinks_ptr ? (sinks_ptr[head] * FA_LOG2E) : -INFINITY;
     for (int sp = 0; sp < num_splits; ++sp) {
-        const size_t slot = ((size_t)(batch * num_splits + sp) * nq + q_tok) * Hq + head;
+        const size_t slot = (size_t)(batch * num_splits + sp) * split_stride + (size_t)q_tok * Hq + head;
         m_global = fmaxf(m_global, ml_part[slot].x);
     }
 
-    float acc = 0.0f;
+    float4 acc = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
     float l_total = 0.0f;
     if (isfinite(m_global)) {
         if (sinks_ptr) {
             l_total += exp2f(sinks_ptr[head] * FA_LOG2E - m_global);
         }
         for (int sp = 0; sp < num_splits; ++sp) {
-            const size_t slot = ((size_t)(batch * num_splits + sp) * nq + q_tok) * Hq + head;
+            const size_t slot = (size_t)(batch * num_splits + sp) * split_stride + (size_t)q_tok * Hq + head;
             const float2 ml = ml_part[slot];
             if (isfinite(ml.x) && ml.y > 0.0f) {
                 const float w = exp2f(ml.x - m_global);
                 l_total += ml.y * w;
-                acc += O_part[slot * D + d] * w;
+                const float4 v = reinterpret_cast<const float4 *>(O_part + slot * D)[d4];
+                acc.x += v.x * w; acc.y += v.y * w; acc.z += v.z * w; acc.w += v.w * w;
             }
         }
     }
 
     const float inv_l = (l_total > 0.0f) ? (1.0f / l_total) : 0.0f;
-    dst_ptr[(((size_t)(batch * nq + q_tok) * Hq + head) * D) + d] = acc * inv_l;
+    const size_t out_base = ((size_t)(batch * nq + q_tok) * Hq + head) * D;
+    reinterpret_cast<float4 *>(dst_ptr + out_base)[d4] = make_float4(
+        acc.x * inv_l, acc.y * inv_l, acc.z * inv_l, acc.w * inv_l);
 }
 
 } // namespace
@@ -833,6 +836,10 @@ static void ggml_cuda_flash_attn_ext_rdna_wmma(ggml_backend_cuda_context & ctx, 
         int want = (target_blocks + base_blocks - 1) / base_blocks;
         int max_by_kv = std::max(1, eff_kv / (D == 256 ? 128 : 256));
         num_splits = std::max(1, std::min({want, max_by_kv, 32}));
+    } else if (base_blocks <= 8 && eff_kv >= 128) {
+        int want = (64 + base_blocks - 1) / base_blocks;
+        int max_by_kv = std::max(1, eff_kv / 64);
+        num_splits = std::max(1, std::min({want, max_by_kv, 16}));
     }
 
     const dim3 grid((unsigned)n_qblocks, (unsigned)Hk, (unsigned)(batch * num_splits));
@@ -852,8 +859,9 @@ static void ggml_cuda_flash_attn_ext_rdna_wmma(ggml_backend_cuda_context & ctx, 
     ggml_cuda_pool_alloc<float2> ml_part_alloc(ctx.pool());
     float * out_ptr = (float *) dst->data;
     float2 * ml_ptr = nullptr;
+    const size_t split_stride = (size_t)nq * Hq + 1;
     if (num_splits > 1) {
-        const size_t slots = (size_t)batch * num_splits * nq * Hq;
+        const size_t slots = (size_t)batch * num_splits * split_stride;
         out_ptr = o_part_alloc.alloc(slots * D);
         ml_ptr  = ml_part_alloc.alloc(slots);
     }
@@ -871,7 +879,7 @@ static void ggml_cuda_flash_attn_ext_rdna_wmma(ggml_backend_cuda_context & ctx, 
             sinks ? (const float *) sinks->data : nullptr,
             out_ptr, ml_ptr,
             scale, logit_softcap,
-            nq, Hq, Hk, S_kv, num_splits,
+            nq, Hq, Hk, S_kv, num_splits, split_stride,
             (int) Q->nb[1], (int) Q->nb[2], (int) Q->nb[3],
             (int) K->nb[1], (int) K->nb[2], (int64_t) K->nb[3],
             (int) V->nb[1], (int) V->nb[2], (int64_t) V->nb[3],
@@ -899,13 +907,13 @@ static void ggml_cuda_flash_attn_ext_rdna_wmma(ggml_backend_cuda_context & ctx, 
     if (num_splits > 1) {
         const dim3 rgrid((unsigned)Hq, (unsigned)nq, (unsigned)batch);
         if (D == 128) {
-            fattn_rdna_splitk_reduce<128><<<rgrid, 128, 0, stream>>>(
+            fattn_rdna_splitk_reduce<128><<<rgrid, 32, 0, stream>>>(
                 out_ptr, ml_ptr, sinks ? (const float *) sinks->data : nullptr,
-                (float *) dst->data, nq, Hq, num_splits);
+                (float *) dst->data, nq, Hq, num_splits, split_stride);
         } else {
-            fattn_rdna_splitk_reduce<256><<<rgrid, 256, 0, stream>>>(
+            fattn_rdna_splitk_reduce<256><<<rgrid, 64, 0, stream>>>(
                 out_ptr, ml_ptr, sinks ? (const float *) sinks->data : nullptr,
-                (float *) dst->data, nq, Hq, num_splits);
+                (float *) dst->data, nq, Hq, num_splits, split_stride);
         }
     }
     CUDA_CHECK(cudaGetLastError());
