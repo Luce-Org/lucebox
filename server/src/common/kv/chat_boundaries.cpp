@@ -84,7 +84,10 @@ bool resolve_chat_markers(const Tokenizer & tok, ChatMarkers & out) {
         out.sys_role_prefix = {muse_start};
         out.end_msg_seqs = {{muse_eot}, {muse_eom}};
         out.next_role_starts = {{muse_start}};
-// Try Mistral 5 / NemoChonk family: control tokens delimit system,
+        return true;
+    }
+
+    // Try Mistral 5 / NemoChonk family: control tokens delimit system,
     // tools, model settings, user, assistant and tool turns. Cut after each
     // closing marker so the next turn can reuse the full preceding prefix.
     const int32_t mis_sys = exact_control_token("[SYSTEM_PROMPT]");
