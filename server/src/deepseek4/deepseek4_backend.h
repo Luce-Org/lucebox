@@ -320,8 +320,8 @@ private:
     // The text parts of an image prompt prefill without bounded replay, as
     // its image parts do.
     bool                           prefill_replay_off_ = false;
-    static int staged_layer_major_band_cap(int band_cfg, int chunk_cap);
-    static int compute_short_prompt_rows(int base_cap, int fitted_rows, int env_rows);
+    static int staged_layer_major_band_cap(int default_band, int chunk_cap);
+    static int compute_short_prompt_rows(int base_cap, int fitted_rows);
     // Snapshot slot a restored request started from (-1: fresh prompt);
     // a failed prefill restores it before its one retry.
     int                            prefill_retry_slot_ = -1;

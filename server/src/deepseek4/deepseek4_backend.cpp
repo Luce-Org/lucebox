@@ -1817,21 +1817,19 @@ bool DeepSeek4Backend::staged_chunk_ready(const StagedPrefill & item, int max_ro
     return n <= 0 || images->images_ready(size_t(item.done), size_t(n));
 }
 
-int DeepSeek4Backend::staged_layer_major_band_cap(int band_cfg, int chunk_cap) {
-    // Default to 1024 rows when unset/below the two-band floor; clamp to max.
-    const int cfg = band_cfg >= 2 * DS4_MIN_LAYER_MAJOR_PREFILL_TOKENS
-        ? std::min(band_cfg, DS4_MAX_LAYER_MAJOR_PREFILL_TOKENS)
+int DeepSeek4Backend::staged_layer_major_band_cap(int default_band, int chunk_cap) {
+    // Fall back to 1024 rows when unset/below the two-band floor; clamp to max.
+    const int base = default_band >= 2 * DS4_MIN_LAYER_MAJOR_PREFILL_TOKENS
+        ? std::min(default_band, DS4_MAX_LAYER_MAJOR_PREFILL_TOKENS)
         : 1024;
-    // A cap of 0 means no memory bound was set (paged serving or ample VRAM): use the full band.
+    // A cap of 0 means no memory bound was set (ample VRAM): use the full band.
     return chunk_cap > 0
-        ? std::min(cfg, std::max(DS4_MIN_LAYER_MAJOR_PREFILL_TOKENS, chunk_cap))
-        : cfg;
+        ? std::min(base, std::max(DS4_MIN_LAYER_MAJOR_PREFILL_TOKENS, chunk_cap))
+        : base;
 }
 
-int DeepSeek4Backend::compute_short_prompt_rows(int base_cap, int fitted_rows, int env_rows) {
-    const int rows = env_rows > 0
-        ? std::min(env_rows, DS4_MAX_LAYER_MAJOR_PREFILL_TOKENS)
-        : std::min(fitted_rows, DS4_MAX_LAYER_MAJOR_PREFILL_TOKENS);
+int DeepSeek4Backend::compute_short_prompt_rows(int base_cap, int fitted_rows) {
+    const int rows = std::min(fitted_rows, DS4_MAX_LAYER_MAJOR_PREFILL_TOKENS);
     return rows > base_cap ? rows : 0;
 }
 
@@ -1855,11 +1853,11 @@ bool DeepSeek4Backend::run_staged_chunk(StagedPrefill & item, int max_rows,
     // 128-row raw ring for layers past the deepest KV compressor source).
     const int remaining = item.stop() - item.done;
     if (!images && moe_hybrid_ && remaining >= 2 * DS4_MIN_LAYER_MAJOR_PREFILL_TOKENS) {
-        static const int band_cfg = [] {
-            const int n = env_nonneg_int_or_default(
-                "LUCE_DS4_STAGED_BAND", 0, DS4_MAX_LAYER_MAJOR_PREFILL_TOKENS);
-            return n >= 2 * DS4_MIN_LAYER_MAJOR_PREFILL_TOKENS ? n : 1024;
-        }();
+        const int default_band = vision_
+            ? 1024
+            : deepseek4_hybrid_prefill_chunk_tokens(
+                  cfg_.chunk > 0 ? cfg_.chunk : 1024, item.prefix,
+                  hybrid_prefill_chunk_cap_, hybrid_long_context_chunk_);
         const int cut = bounded_replay_cut();
         const bool use_replay = (cut >= 0 && cut + 1 < w_.n_layer &&
                                  item.cuts.empty() &&
@@ -1877,7 +1875,7 @@ bool DeepSeek4Backend::run_staged_chunk(StagedPrefill & item, int max_rows,
             DS4_LAYER_MAJOR_PROMPT_SPAN,
             dev_rows >= 2 * DS4_MIN_LAYER_MAJOR_PREFILL_TOKENS ? dev_rows : DS4_LAYER_MAJOR_PROMPT_SPAN,
         });
-        const int band_cap = staged_layer_major_band_cap(band_cfg, hybrid_prefill_chunk_cap_);
+        const int band_cap = staged_layer_major_band_cap(default_band, hybrid_prefill_chunk_cap_);
         std::vector<int> bands;
         int span = 0;
         while (span < pass_cap) {
@@ -4005,10 +4003,8 @@ bool DeepSeek4Backend::size_hybrid_prefill_chunk() {
             if (fits >= rows) break;
             rows = fits;
         }
-        static const int rows_env = env_nonneg_int_or_default(
-            "LUCE_DS4_SHORT_PROMPT_ROWS", 0, DS4_MAX_LAYER_MAJOR_PREFILL_TOKENS);
         const int effective_cap = vision_ ? std::min(tokens, 1024) : tokens;
-        hybrid_short_prompt_rows_ = compute_short_prompt_rows(effective_cap, rows, rows_env);
+        hybrid_short_prompt_rows_ = compute_short_prompt_rows(effective_cap, rows);
         if (hybrid_short_prompt_rows_ > 0) {
             std::fprintf(stderr, "[deepseek4] a prompt of up to %d tokens prefills as one band of up to %d\n",
                          hybrid_short_prompt_rows_ + w_.n_swa, hybrid_short_prompt_rows_);
@@ -6246,8 +6242,7 @@ GenerateResult DeepSeek4Backend::generate_from_state(
     // text rows see an image only through the KV it leaves, and its routing
     // bias, attention mask and Engram gate apply to its own rows. Bounded
     // replay stays off throughout, as on the image path.
-    static const bool image_split_env = !env_flag_disabled("LUCE_DS4_IMAGE_SPLIT_PREFILL");
-    const bool image_split = prefill_images && image_split_env && moe_hybrid_ &&
+    const bool image_split = prefill_images && moe_hybrid_ &&
         (expert_runtime_.compute || expert_backend_) &&
         cache_.prefill_mode == PrefillAttentionMode::Dense;
     const auto run_image_split = [&]() {

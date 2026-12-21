@@ -10017,20 +10017,15 @@ static void test_staged_layer_major_band_cap() {
 static void test_compute_short_prompt_rows() {
     std::fprintf(stderr, "  test_compute_short_prompt_rows ...");
     // No override when fitted rows do not exceed the base cap.
-    TEST_ASSERT(DeepSeek4Backend::compute_short_prompt_rows(4096, 4096, 0) == 0);
-    TEST_ASSERT(DeepSeek4Backend::compute_short_prompt_rows(1024, 1024, 0) == 0);
-    TEST_ASSERT(DeepSeek4Backend::compute_short_prompt_rows(1024, 640, 0) == 0);
+    TEST_ASSERT(DeepSeek4Backend::compute_short_prompt_rows(4096, 4096) == 0);
+    TEST_ASSERT(DeepSeek4Backend::compute_short_prompt_rows(1024, 1024) == 0);
+    TEST_ASSERT(DeepSeek4Backend::compute_short_prompt_rows(1024, 640) == 0);
     // One-band short prompt enabled when fitted rows exceed base cap (e.g.
     // long-context 640 cap or vision 1024 cap).
-    TEST_ASSERT(DeepSeek4Backend::compute_short_prompt_rows(640, 4096, 0) == 4096);
-    TEST_ASSERT(DeepSeek4Backend::compute_short_prompt_rows(1024, 4096, 0) == 4096);
-    TEST_ASSERT(DeepSeek4Backend::compute_short_prompt_rows(1024, 2048, 0) == 2048);
-    TEST_ASSERT(DeepSeek4Backend::compute_short_prompt_rows(640, 20000, 0) ==
-                DS4_MAX_LAYER_MAJOR_PREFILL_TOKENS);
-    // Explicit LUCE_DS4_SHORT_PROMPT_ROWS override wins when > base_cap, clamped to max rows.
-    TEST_ASSERT(DeepSeek4Backend::compute_short_prompt_rows(640, 4096, 2048) == 2048);
-    TEST_ASSERT(DeepSeek4Backend::compute_short_prompt_rows(4096, 4096, 2048) == 0);
-    TEST_ASSERT(DeepSeek4Backend::compute_short_prompt_rows(640, 4096, 20000) ==
+    TEST_ASSERT(DeepSeek4Backend::compute_short_prompt_rows(640, 4096) == 4096);
+    TEST_ASSERT(DeepSeek4Backend::compute_short_prompt_rows(1024, 4096) == 4096);
+    TEST_ASSERT(DeepSeek4Backend::compute_short_prompt_rows(1024, 2048) == 2048);
+    TEST_ASSERT(DeepSeek4Backend::compute_short_prompt_rows(640, 20000) ==
                 DS4_MAX_LAYER_MAJOR_PREFILL_TOKENS);
     std::fprintf(stderr, g_failures ? " done\n" : " ok\n");
 }
