@@ -1,3 +1,4 @@
+#pragma once
 #include "common.cuh"
 
 void ggml_cuda_op_norm(ggml_backend_cuda_context & ctx, ggml_tensor * dst);
@@ -39,3 +40,9 @@ void ggml_cuda_op_l2_norm(ggml_backend_cuda_context & ctx, ggml_tensor * dst);
 
 // dflash: residual ADD + RMS_NORM + MUL fusion (see norm.cu)
 void ggml_cuda_op_add_rms_norm_mul_fused(ggml_backend_cuda_context & ctx, ggml_tensor * add_tensor, ggml_tensor * rms_tensor, ggml_tensor * mul_tensor);
+
+// 5-op post_norm + residual add + pre_norm fusion (Muse/Gemma-style blocks).
+void ggml_cuda_op_rms_norm_mul_add_rms_norm_mul(
+        ggml_backend_cuda_context & ctx,
+        ggml_tensor * norm1, ggml_tensor * mul1, ggml_tensor * add,
+        ggml_tensor * norm2, ggml_tensor * mul2);

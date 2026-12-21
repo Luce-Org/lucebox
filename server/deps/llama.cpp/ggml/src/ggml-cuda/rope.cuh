@@ -29,3 +29,9 @@ void ggml_cuda_op_rope_permuted(ggml_backend_cuda_context & ctx, ggml_tensor * r
 bool ggml_cuda_norm_rope_enabled(int device);
 void ggml_cuda_op_norm_rope(ggml_backend_cuda_context & ctx, ggml_tensor * norm, ggml_tensor * mul, ggml_tensor * rope,
                             ggml_tensor * cont);
+
+void ggml_cuda_op_qk_norm_rope_kv_write(
+        ggml_backend_cuda_context & ctx,
+        const ggml_tensor * k_norm, const ggml_tensor * k_mul, const ggml_tensor * k_rope,
+        ggml_tensor * set_k, ggml_tensor * set_v,
+        const ggml_tensor * q_norm, const ggml_tensor * q_mul, ggml_tensor * q_out);

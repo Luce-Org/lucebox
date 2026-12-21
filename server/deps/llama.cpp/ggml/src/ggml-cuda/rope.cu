@@ -1386,3 +1386,195 @@ void ggml_cuda_op_norm_rope(ggml_backend_cuda_context & ctx, ggml_tensor * norm,
     }
     ggml_cuda_op_rope_impl<true>(ctx, rope, nullptr, cont, norm, mul);
 }
+
+// Fused Q norm[+RoPE] + K norm[+RoPE] + cache K/V write (F16 or Q8_0) for D=128.
+// grid = (H + 2*Hk, n_tokens, 1), block = (64, 1, 1) (2 wave32s, 1 pair per thread).
+template <bool DO_ROPE, bool KV_Q8_0>
+static __global__ void __launch_bounds__(64) qk_norm_rope_kv_write_d128_kernel(
+        const float * __restrict__ q_src,
+        const float * __restrict__ k_src,
+        const float * __restrict__ v_src,
+        const float * __restrict__ gamma_q, const int gamma_q_heads, const float eps_q,
+        const float * __restrict__ gamma_k, const int gamma_k_heads, const float eps_k,
+        const int32_t * __restrict__ pos,
+        const float theta_scale,
+        const int64_t * __restrict__ kv_idxs,
+        float * __restrict__ q_dst,
+        char *  __restrict__ cache_k,
+        char *  __restrict__ cache_v,
+        const int H, const int Hk,
+        const int64_t sq1, const int64_t sq2,
+        const int64_t sk1, const int64_t sk2,
+        const int64_t sv1, const int64_t sv2,
+        const int64_t sd1, const int64_t sd2,
+        const size_t ck_row_bytes, const size_t cv_row_bytes) {
+    const int h_idx = (int) blockIdx.x;
+    const int tok   = (int) blockIdx.y;
+    const int t     = (int) threadIdx.x; // 0..63
+    const int wave  = t >> 5;
+    const int lane  = t & 31;
+
+    __shared__ float s_wave[2];
+
+    if (h_idx < H) {
+        const float * xr = q_src + (int64_t)h_idx * sq1 + (int64_t)tok * sq2;
+        float x0 = xr[2 * t];
+        float x1 = xr[2 * t + 1];
+        float ss = warp_reduce_sum(x0 * x0 + x1 * x1);
+        if (lane == 0) s_wave[wave] = ss;
+        __syncthreads();
+        const float scale = rsqrtf((s_wave[0] + s_wave[1]) * (1.0f / 128.0f) + eps_q);
+        const float * g = gamma_q + (gamma_q_heads > 1 ? (int64_t)(h_idx % gamma_q_heads) * 128 : 0);
+        float o0 = (scale * x0) * g[2 * t];
+        float o1 = (scale * x1) * g[2 * t + 1];
+        if constexpr (DO_ROPE) {
+            const double theta_base = rope_theta_fp64(pos[tok], theta_scale, t);
+            float c, s;
+            rope_yarn<true>(theta_base, 1.0f, {0.0f, 0.0f}, 2 * t, 0.0f, 1.0f, c, s);
+            const float r0 = o0 * c - o1 * s;
+            const float r1 = o0 * s + o1 * c;
+            o0 = r0;
+            o1 = r1;
+        }
+        float * dr = q_dst + (int64_t)h_idx * sd1 + (int64_t)tok * sd2;
+        dr[2 * t]     = o0;
+        dr[2 * t + 1] = o1;
+        return;
+    }
+
+    auto store_kv_pair = [&](char * cache_base, size_t row_bytes, int kh, float o0, float o1) {
+        const int64_t dst_row = kv_idxs[tok];
+        if constexpr (!KV_Q8_0) {
+            half * row_h = reinterpret_cast<half *>(cache_base + (size_t)dst_row * row_bytes);
+            const __half2 h2 = __floats2half2_rn(o0, o1);
+            *reinterpret_cast<__half2 *>(row_h + kh * 128 + 2 * t) = h2;
+        } else {
+            const int sub    = t >> 4; // 0..3 (32 elems per block_q8_0)
+            const int lane16 = t & 15; // 0..15
+            float amax = fmaxf(fabsf(o0), fabsf(o1));
+#pragma unroll
+            for (int delta = 8; delta >= 1; delta >>= 1) {
+                amax = fmaxf(amax, __shfl_xor(amax, delta, 32));
+            }
+            const float d     = amax / 127.0f;
+            const float inv_d = (d != 0.0f) ? (1.0f / d) : 0.0f;
+            block_q8_0 * bp = reinterpret_cast<block_q8_0 *>(cache_base + (size_t)dst_row * row_bytes) + kh * 4 + sub;
+            bp->qs[2 * lane16]     = (int8_t) roundf(o0 * inv_d);
+            bp->qs[2 * lane16 + 1] = (int8_t) roundf(o1 * inv_d);
+            if (lane16 == 0) {
+                bp->d = __float2half(d);
+            }
+        }
+    };
+
+    if (h_idx < H + Hk) {
+        const int kh = h_idx - H;
+        const float * xr = k_src + (int64_t)kh * sk1 + (int64_t)tok * sk2;
+        float x0 = xr[2 * t];
+        float x1 = xr[2 * t + 1];
+        float ss = warp_reduce_sum(x0 * x0 + x1 * x1);
+        if (lane == 0) s_wave[wave] = ss;
+        __syncthreads();
+        const float scale = rsqrtf((s_wave[0] + s_wave[1]) * (1.0f / 128.0f) + eps_k);
+        const float * g = gamma_k + (gamma_k_heads > 1 ? (int64_t)(kh % gamma_k_heads) * 128 : 0);
+        float o0 = (scale * x0) * g[2 * t];
+        float o1 = (scale * x1) * g[2 * t + 1];
+        if constexpr (DO_ROPE) {
+            const double theta_base = rope_theta_fp64(pos[tok], theta_scale, t);
+            float c, s;
+            rope_yarn<true>(theta_base, 1.0f, {0.0f, 0.0f}, 2 * t, 0.0f, 1.0f, c, s);
+            const float r0 = o0 * c - o1 * s;
+            const float r1 = o0 * s + o1 * c;
+            o0 = r0;
+            o1 = r1;
+        }
+        store_kv_pair(cache_k, ck_row_bytes, kh, o0, o1);
+    } else {
+        const int vh = h_idx - H - Hk;
+        const float * xr = v_src + (int64_t)vh * sv1 + (int64_t)tok * sv2;
+        store_kv_pair(cache_v, cv_row_bytes, vh, xr[2 * t], xr[2 * t + 1]);
+    }
+}
+
+void ggml_cuda_op_qk_norm_rope_kv_write(
+        ggml_backend_cuda_context & ctx,
+        const ggml_tensor * k_norm, const ggml_tensor * k_mul, const ggml_tensor * k_rope,
+        ggml_tensor * set_k, ggml_tensor * set_v,
+        const ggml_tensor * q_norm, const ggml_tensor * q_mul, ggml_tensor * q_out) {
+    const ggml_tensor * q_src = q_norm->src[0];
+    const ggml_tensor * k_src = k_norm->src[0];
+    const ggml_tensor * v_src = set_v->src[0];
+    const ggml_tensor * wq = (q_mul->src[0] == q_norm) ? q_mul->src[1] : q_mul->src[0];
+    const ggml_tensor * wk = (k_mul->src[0] == k_norm) ? k_mul->src[1] : k_mul->src[0];
+
+    float eps_q = 0.0f, eps_k = 0.0f;
+    memcpy(&eps_q, q_norm->op_params, sizeof(float));
+    memcpy(&eps_k, k_norm->op_params, sizeof(float));
+
+    const int H  = (int) q_src->ne[1];
+    const int Hk = (int) k_src->ne[1];
+    const int n_tokens = (int) q_src->ne[2];
+    const int64_t sq1 = q_src->nb[1] / sizeof(float);
+    const int64_t sq2 = q_src->nb[2] / sizeof(float);
+    const int64_t sk1 = k_src->nb[1] / sizeof(float);
+    const int64_t sk2 = k_src->nb[2] / sizeof(float);
+    const int64_t sv1 = 128;
+    const int64_t sv2 = v_src->nb[1] / sizeof(float);
+    const int64_t sd1 = q_out->nb[1] / sizeof(float);
+    const int64_t sd2 = q_out->nb[2] / sizeof(float);
+    const int gq_heads = (int) (wq->ne[1]);
+    const int gk_heads = (int) (wk->ne[1]);
+
+    const bool do_rope = (k_rope != nullptr);
+    const bool kv_q8   = (set_k->type == GGML_TYPE_Q8_0);
+    const int32_t * pos = nullptr;
+    float theta_scale = 1.0f;
+    if (do_rope) {
+        pos = (const int32_t *) k_rope->src[1]->data;
+        float freq_base = 10000.0f;
+        memcpy(&freq_base, (const float *) k_rope->op_params + 5, sizeof(float));
+        theta_scale = powf(freq_base, -2.0f / 128.0f);
+    }
+
+    const dim3 grid((unsigned)(H + 2 * Hk), (unsigned)n_tokens, 1);
+    const dim3 block(64, 1, 1);
+    cudaStream_t stream = ctx.stream();
+
+    if (do_rope) {
+        if (kv_q8) {
+            qk_norm_rope_kv_write_d128_kernel<true, true><<<grid, block, 0, stream>>>(
+                (const float *) q_src->data, (const float *) k_src->data, (const float *) v_src->data,
+                (const float *) wq->data, gq_heads, eps_q,
+                (const float *) wk->data, gk_heads, eps_k,
+                pos, theta_scale, (const int64_t *) set_k->src[1]->data,
+                (float *) q_out->data, (char *) set_k->data, (char *) set_v->data,
+                H, Hk, sq1, sq2, sk1, sk2, sv1, sv2, sd1, sd2, set_k->nb[1], set_v->nb[1]);
+        } else {
+            qk_norm_rope_kv_write_d128_kernel<true, false><<<grid, block, 0, stream>>>(
+                (const float *) q_src->data, (const float *) k_src->data, (const float *) v_src->data,
+                (const float *) wq->data, gq_heads, eps_q,
+                (const float *) wk->data, gk_heads, eps_k,
+                pos, theta_scale, (const int64_t *) set_k->src[1]->data,
+                (float *) q_out->data, (char *) set_k->data, (char *) set_v->data,
+                H, Hk, sq1, sq2, sk1, sk2, sv1, sv2, sd1, sd2, set_k->nb[1], set_v->nb[1]);
+        }
+    } else {
+        if (kv_q8) {
+            qk_norm_rope_kv_write_d128_kernel<false, true><<<grid, block, 0, stream>>>(
+                (const float *) q_src->data, (const float *) k_src->data, (const float *) v_src->data,
+                (const float *) wq->data, gq_heads, eps_q,
+                (const float *) wk->data, gk_heads, eps_k,
+                nullptr, 1.0f, (const int64_t *) set_k->src[1]->data,
+                (float *) q_out->data, (char *) set_k->data, (char *) set_v->data,
+                H, Hk, sq1, sq2, sk1, sk2, sv1, sv2, sd1, sd2, set_k->nb[1], set_v->nb[1]);
+        } else {
+            qk_norm_rope_kv_write_d128_kernel<false, false><<<grid, block, 0, stream>>>(
+                (const float *) q_src->data, (const float *) k_src->data, (const float *) v_src->data,
+                (const float *) wq->data, gq_heads, eps_q,
+                (const float *) wk->data, gk_heads, eps_k,
+                nullptr, 1.0f, (const int64_t *) set_k->src[1]->data,
+                (float *) q_out->data, (char *) set_k->data, (char *) set_v->data,
+                H, Hk, sq1, sq2, sk1, sk2, sv1, sv2, sd1, sd2, set_k->nb[1], set_v->nb[1]);
+        }
+    }
+}

@@ -774,4 +774,125 @@ bool dflash2_select_chain_device(
     return true;
 }
 
+
+bool dflash2_build_tree_device(
+        DFlash2BatchSelectorCache & selector_cache_owner,
+        const DraftWeights & dw,
+        ggml_backend_t backend,
+        ggml_tensor * lm_head,
+        ggml_tensor * draft_hidden,
+        int q_len,
+        int32_t last_tok,
+        int budget,
+        bool chain_seed,
+        float score_temp,
+        DDTree & out_tree,
+        const LoraWeights * lora,
+        float logit_scale,
+        float softcap) {
+    out_tree = DDTree{};
+    if (!draft_hidden || !lm_head || !backend || q_len < 2 || budget <= 0) return false;
+#if !defined(LUCE_HAVE_DRAFT_TOPK)
+    (void)selector_cache_owner; (void)dw; (void)last_tok; (void)chain_seed;
+    (void)score_temp; (void)lora; (void)logit_scale; (void)softcap;
+    return false;
+#else
+    const DraftSelectorWeights & sel = dw.selector;
+    if (!sel.enabled || !sel.hproj || !sel.pred_cb || !sel.succ_cb) return false;
+    const int n_cand = q_len - 1;
+    const int K = std::min(16, std::max(1, sel.top_k));
+    if (!geometric_draft_topk_cuda_supports_k(K)) return false;
+
+    auto map_dt = [](ggml_type t, DFlash2CodebookDtype & out_dt) -> bool {
+        switch (t) {
+            case GGML_TYPE_F32:  out_dt = DFlash2CodebookDtype::F32;  return true;
+            case GGML_TYPE_F16:  out_dt = DFlash2CodebookDtype::F16;  return true;
+            case GGML_TYPE_BF16: out_dt = DFlash2CodebookDtype::BF16; return true;
+            default: return false;
+        }
+    };
+    DFlash2CodebookDtype pred_dt{}, succ_dt{};
+    if (!map_dt(sel.pred_cb->type, pred_dt) || !map_dt(sel.succ_cb->type, succ_dt)) return false;
+
+    SelectorCache & cache = selector_cache_owner.impl();
+    cache.sync_generation(dflash2_selector_graph_generation());
+    ProjectionGraph * projection = ensure_projection_graph(
+        cache, dw, backend, lm_head, n_cand, lora, logit_scale, softcap);
+    if (!projection || !projection->logits || !projection->hproj) return false;
+
+    const int hdim = dw.n_embd;
+    const size_t view_mem = ggml_tensor_overhead() * 8;
+    if (cache.view_buf.size() < view_mem) cache.view_buf.resize(view_mem);
+    ggml_init_params vp{};
+    vp.mem_size = cache.view_buf.size();
+    vp.mem_buffer = cache.view_buf.data();
+    vp.no_alloc = true;
+    ggml_context * vctx = ggml_init(vp);
+    if (!vctx) return false;
+    ggml_tensor * src_view = ggml_view_2d(vctx, draft_hidden, hdim, n_cand,
+                                          draft_hidden->nb[1], draft_hidden->nb[1]);
+    src_view->buffer = draft_hidden->buffer;
+    ggml_tensor * dst_view = ggml_view_2d(vctx, projection->inp_hidden, hdim, n_cand,
+                                          projection->inp_hidden->nb[1], 0);
+    dst_view->buffer = projection->inp_hidden->buffer;
+    ggml_backend_tensor_copy_async(backend, backend, src_view, dst_view);
+    ggml_free(vctx);
+
+    if (ggml_backend_graph_compute(backend, projection->gf) != GGML_STATUS_SUCCESS) {
+        return false;
+    }
+
+    const int vocab = (int) lm_head->ne[1];
+    const int cb_vocab = (int) sel.pred_cb->ne[1];
+    const int rank = (int) sel.hproj->ne[1];
+    std::vector<int32_t> ids((size_t)n_cand * (size_t)K);
+    std::vector<float> root_lp((size_t)K);
+    std::vector<float> cond_lp((size_t)(n_cand > 1 ? (n_cand - 1) : 0) * (size_t)K * (size_t)K);
+    void * stream = ggml_backend_cuda_enter_stream(backend);
+    if (!geometric_extract_dflash2_tree_scores_cuda(
+            projection->logits->data,
+            projection->hproj->data,
+            sel.pred_cb->data,
+            sel.succ_cb->data,
+            pred_dt, succ_dt,
+            q_len, vocab, cb_vocab, rank, K,
+            last_tok, /*logit_temp=*/1.0f, score_temp,
+            ids.data(), root_lp.data(), cond_lp.data(), stream)) {
+        return false;
+    }
+
+    std::vector<std::pair<float, int32_t>> tmp((size_t)K);
+    auto cb = [&](const std::vector<int32_t> & prefix, int next_depth,
+                  std::vector<float> & out_lp, std::vector<int32_t> & out_ids) -> bool {
+        const int pos = next_depth - 1;
+        if (pos < 0 || pos >= n_cand) return false;
+        const float * row_lp = root_lp.data();
+        if (pos > 0) {
+            if (prefix.empty()) return false;
+            const int32_t ptok = prefix.back();
+            int p_idx = 0;
+            for (int j = 0; j < K; ++j) {
+                if (ids[(size_t)(pos - 1) * K + j] == ptok) { p_idx = j; break; }
+            }
+            row_lp = cond_lp.data() + ((size_t)(pos - 1) * K + p_idx) * K;
+        }
+        for (int k = 0; k < K; ++k) {
+            tmp[(size_t)k] = { row_lp[k], ids[(size_t)pos * K + k] };
+        }
+        std::sort(tmp.begin(), tmp.end(),
+                  [](const auto & a, const auto & b) { return a.first > b.first; });
+        out_lp.resize((size_t)K);
+        out_ids.resize((size_t)K);
+        for (int k = 0; k < K; ++k) {
+            out_lp[(size_t)k]  = tmp[(size_t)k].first;
+            out_ids[(size_t)k] = tmp[(size_t)k].second;
+        }
+        return true;
+    };
+
+    out_tree = build_ddtree_conditional(cb, n_cand, K, budget, chain_seed);
+    return out_tree.n_nodes > 0;
+#endif
+}
+
 }  // namespace luce::common

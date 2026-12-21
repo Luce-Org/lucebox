@@ -10,6 +10,8 @@
 #include "muse_glimmer_dflash_target.h"
 #include "common/adaptive_spec_width.h"
 #include "common/dflash/dflash2_head.h"
+#include "common/ddtree.h"
+#include "common/muse_kv_compact_cuda.h"
 #include "luce.h"
 #include "common/sampler.h"
 #include "common/io_utils.h"
@@ -113,6 +115,8 @@ struct MuseGlimmerBackend::MuseStepGraph {
     bool capture = false;
     MuseStepOutputMode out_mode = MuseStepOutputMode::None;
     bool maskless_causal = false;
+    bool swa_maskless = false;
+    bool tree_mode = false;
     bool use_stacks = false;
     bool use_4way_qkv = false;
 
@@ -143,9 +147,10 @@ struct MuseGlimmerBackend::MuseStepGraph {
     }
 
     bool matches(int n, int fv, int sv, bool cap, MuseStepOutputMode om,
-                 bool mc, bool stacks, bool qkv4) const {
+                 bool mc, bool sm, bool tm, bool stacks, bool qkv4) const {
         return n_tokens == n && full_view_len == fv && swa_view_len == sv &&
                capture == cap && out_mode == om && maskless_causal == mc &&
+               swa_maskless == sm && tree_mode == tm &&
                use_stacks == stacks && use_4way_qkv == qkv4;
     }
 
@@ -580,7 +585,8 @@ bool MuseGlimmerBackend::do_step(const float * embed, int n_tokens, int kv_start
                                  std::vector<float> * all_logits,
                                  std::vector<int32_t> * all_argmax,
                                  bool need_logits,
-                                 bool skip_host_logits_readback) {
+                                 bool skip_host_logits_readback,
+                                 const luce::common::DDTree * tree) {
     const bool step_debug = std::getenv("LUCE_MUSE_STEP_DEBUG") != nullptr;
     auto t_step0 = std::chrono::steady_clock::now();
     const int hidden = w_.n_embd;
@@ -590,7 +596,9 @@ bool MuseGlimmerBackend::do_step(const float * embed, int n_tokens, int kv_start
     const int vocab  = w_.n_vocab;
     const int kv_len = kv_start + n_tokens;
     const int win    = w_.swa_window;
+    const bool tree_mode = (tree != nullptr && n_tokens == 1 + tree->n_nodes && n_tokens <= 32);
     const bool maskless_causal = n_tokens >= 2 && maskless_causal_;
+    const bool swa_maskless = maskless_causal && (kv_len <= (cache_.swa_cap > 0 ? cache_.swa_cap : std::min(cache_.max_ctx, std::max(w_.swa_window + 512, 2560))));
     const bool norm_unfused = !norm_fuse_;
     const bool use_weight_stacks = use_muse_weight_stack(backend_);
     static const bool env_qkv_4way = [] {
@@ -632,6 +640,7 @@ bool MuseGlimmerBackend::do_step(const float * embed, int n_tokens, int kv_start
     for (size_t i = 0; i < step_graphs_.size(); ++i) {
         if (step_graphs_[i]->matches(n_tokens, full_view_len, swa_view_len,
                                      want_capture, out_mode, maskless_causal,
+                                     swa_maskless, tree_mode,
                                      use_weight_stacks, env_qkv_4way)) {
             sg = step_graphs_[i].get();
             if (i + 1 < step_graphs_.size()) {
@@ -655,6 +664,8 @@ bool MuseGlimmerBackend::do_step(const float * embed, int n_tokens, int kv_start
         built->capture = want_capture;
         built->out_mode = out_mode;
         built->maskless_causal = maskless_causal;
+        built->swa_maskless = swa_maskless;
+        built->tree_mode = tree_mode;
         built->use_stacks = use_weight_stacks;
         built->use_4way_qkv = env_qkv_4way;
 
@@ -696,13 +707,13 @@ bool MuseGlimmerBackend::do_step(const float * embed, int n_tokens, int kv_start
             ggml_set_name(built->mask_full, "mask_full");
             ggml_set_input(built->mask_full);
         }
-        if (used_swa) {
+        if (used_swa && !swa_maskless) {
             built->mask_swa = ggml_new_tensor_2d(ctx, GGML_TYPE_F16, swa_view_len, n_tokens);
             ggml_set_name(built->mask_swa, "mask_swa");
             ggml_set_input(built->mask_swa);
         }
         if (maskless_causal) {
-            built->causal_kv_start = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, 1);
+            built->causal_kv_start = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, tree_mode ? (1 + 2 * n_tokens) : 1);
             ggml_set_name(built->causal_kv_start, "causal_kv_start");
             ggml_set_input(built->causal_kv_start);
         }
@@ -722,22 +733,30 @@ bool MuseGlimmerBackend::do_step(const float * embed, int n_tokens, int kv_start
         for (int il = 0; il < w_.n_layer; ++il) {
             const auto & L = w_.layers[il];
 
+            ggml_tensor * normed = mg_norm_mul(ctx, cur, L.attn_norm, kPreNormEps, norm_unfused);
+
             if (feat_rows) {
                 for (int k = 0; k < n_cap; ++k) {
                     if (cache_.capture_layer_ids[k] + capture_shift != il) continue;
-                    ggml_tensor * fi = ggml_new_tensor_1d(ctx, GGML_TYPE_I64, n_tokens);
-                    char fname[48];
-                    std::snprintf(fname, sizeof(fname), "feat_idxs_%d", k);
-                    ggml_set_name(fi, fname);
-                    ggml_set_input(fi);
-                    built->feat_idxs[(size_t)k] = fi;
+                    ggml_tensor * fi = built->feat_idxs[0];
+                    if (!fi) {
+                        fi = ggml_new_tensor_1d(ctx, GGML_TYPE_I64, n_tokens);
+                        ggml_set_name(fi, "feat_idxs");
+                        ggml_set_input(fi);
+                        built->feat_idxs[0] = fi;
+                    }
+                    const size_t felt = ggml_element_size(cache_.target_feat);
+                    const int feat_slot = reverse_capture ? (n_cap - 1 - k) : k;
+                    ggml_tensor * feat_rows_k = ggml_view_2d(
+                        ctx, cache_.target_feat, hidden,
+                        (int64_t)n_cap * feat_cap - feat_slot,
+                        (size_t)hidden * felt,
+                        (size_t)feat_slot * (size_t)hidden * felt);
                     ggml_tensor * cur_2d = ggml_reshape_2d(ctx, cur, hidden, n_tokens);
-                    ggml_build_forward_expand(gf, ggml_set_rows(ctx, feat_rows, cur_2d, fi));
+                    ggml_build_forward_expand(gf, ggml_set_rows(ctx, feat_rows_k, cur_2d, fi));
                     break;
                 }
             }
-
-            ggml_tensor * normed = mg_norm_mul(ctx, cur, L.attn_norm, kPreNormEps, norm_unfused);
             ggml_tensor * Q = nullptr;
             ggml_tensor * gate = nullptr;
             ggml_tensor * K = nullptr;
@@ -808,7 +827,7 @@ bool MuseGlimmerBackend::do_step(const float * embed, int n_tokens, int kv_start
                                                  kv_row_bytes, head_bytes, 0);
 
             ggml_tensor * Qfa = ggml_permute(ctx, Q, 0, 2, 1, 3);
-            const bool layer_maskless = maskless_causal && !L.is_swa;
+            const bool layer_maskless = L.is_swa ? swa_maskless : maskless_causal;
             ggml_tensor * mask = L.is_swa ? built->mask_swa : built->mask_full;
             ggml_tensor * attn = ggml_flash_attn_ext(
                 ctx, Qfa, K_full, V_full,
@@ -817,6 +836,7 @@ bool MuseGlimmerBackend::do_step(const float * embed, int n_tokens, int kv_start
             if (layer_maskless) {
                 attn->op_params[4] = 0x43415553;
                 attn->op_params[5] = 0;
+                attn->op_params[8] = L.is_swa ? win : 0;
                 attn->src[6] = built->causal_kv_start;
             }
             ggml_tensor * attn_2d = ggml_reshape_2d(ctx, attn, q_dim, n_tokens);
@@ -929,7 +949,7 @@ bool MuseGlimmerBackend::do_step(const float * embed, int n_tokens, int kv_start
         std::vector<int64_t> idxs(n_tokens);
         std::vector<int64_t> idxs_swa(n_tokens);
         for (int i = 0; i < n_tokens; ++i) {
-            pos[i] = kv_start + i;
+            pos[i] = tree_mode ? (i == 0 ? kv_start : kv_start + tree->depths[i - 1]) : (kv_start + i);
             idxs[i] = kv_start + i;
             idxs_swa[i] = (kv_start + i) % swa_cap;
         }
@@ -937,17 +957,13 @@ bool MuseGlimmerBackend::do_step(const float * embed, int n_tokens, int kv_start
         step_io_stage_.set(backend_, sg->kv_idxs, idxs.data(), 0, sizeof(int64_t) * (size_t)n_tokens);
         step_io_stage_.set(backend_, sg->kv_idxs_swa, idxs_swa.data(), 0, sizeof(int64_t) * (size_t)n_tokens);
     }
-    if (want_capture && !sg->feat_idxs.empty()) {
+    if (want_capture && !sg->feat_idxs.empty() && sg->feat_idxs[0]) {
         std::vector<int64_t> fidx(n_tokens);
-        for (int k = 0; k < n_cap; ++k) {
-            if (!sg->feat_idxs[(size_t)k]) continue;
-            const int feat_slot = reverse_capture ? (n_cap - 1 - k) : k;
-            for (int i = 0; i < n_tokens; ++i) {
-                fidx[(size_t)i] = (int64_t)((capture_base + i) % feat_cap) * n_cap + feat_slot;
-            }
-            step_io_stage_.set(backend_, sg->feat_idxs[(size_t)k], fidx.data(), 0,
-                               sizeof(int64_t) * (size_t)n_tokens);
+        for (int i = 0; i < n_tokens; ++i) {
+            fidx[(size_t)i] = (int64_t)((capture_base + i) % feat_cap) * n_cap;
         }
+        step_io_stage_.set(backend_, sg->feat_idxs[0], fidx.data(), 0,
+                           sizeof(int64_t) * (size_t)n_tokens);
     }
 
     const ggml_fp16_t zero_h = ggml_fp32_to_fp16(0.0f);
@@ -955,10 +971,20 @@ bool MuseGlimmerBackend::do_step(const float * embed, int n_tokens, int kv_start
     if (sg->mask_full) {
         std::vector<ggml_fp16_t> m((size_t)full_view_len * n_tokens, neg_inf_h);
         for (int row = 0; row < n_tokens; ++row) {
-            const int last_visible = kv_start + row;
-            const int end_col = std::min(full_view_len, last_visible + 1);
-            for (int col = 0; col < end_col; ++col) {
-                m[(size_t)row * full_view_len + col] = zero_h;
+            if (tree_mode) {
+                const int end_pre = std::min(full_view_len, kv_start);
+                for (int col = 0; col < end_pre; ++col) m[(size_t)row * full_view_len + col] = zero_h;
+                for (int j = 0; j < n_tokens; ++j) {
+                    if (tree->visibility[(size_t)row * n_tokens + j] && kv_start + j < full_view_len) {
+                        m[(size_t)row * full_view_len + kv_start + j] = zero_h;
+                    }
+                }
+            } else {
+                const int last_visible = kv_start + row;
+                const int end_col = std::min(full_view_len, last_visible + 1);
+                for (int col = 0; col < end_col; ++col) {
+                    m[(size_t)row * full_view_len + col] = zero_h;
+                }
             }
         }
         step_io_stage_.set(backend_, sg->mask_full, m.data(), 0, sizeof(ggml_fp16_t) * m.size());
@@ -966,20 +992,49 @@ bool MuseGlimmerBackend::do_step(const float * embed, int n_tokens, int kv_start
     if (sg->mask_swa) {
         std::vector<ggml_fp16_t> m((size_t)swa_view_len * (size_t)n_tokens, neg_inf_h);
         for (int row = 0; row < n_tokens; ++row) {
-            const int last_visible = kv_start + row;
-            const int first_visible = std::max(0, last_visible - win + 1);
-            for (int abs_col = first_visible; abs_col <= last_visible; ++abs_col) {
-                const int slot = abs_col % swa_cap;
-                if (slot < swa_view_len) {
-                    m[(size_t)row * swa_view_len + slot] = zero_h;
+            if (tree_mode) {
+                const int q_depth = (row == 0) ? 0 : tree->depths[row - 1];
+                const int first_visible = std::max(0, kv_start + q_depth - win + 1);
+                for (int abs_col = first_visible; abs_col < kv_start; ++abs_col) {
+                    const int slot = abs_col % swa_cap;
+                    if (slot < swa_view_len) m[(size_t)row * swa_view_len + slot] = zero_h;
+                }
+                for (int j = 0; j < n_tokens; ++j) {
+                    if (tree->visibility[(size_t)row * n_tokens + j]) {
+                        const int slot = (kv_start + j) % swa_cap;
+                        if (slot < swa_view_len) m[(size_t)row * swa_view_len + slot] = zero_h;
+                    }
+                }
+            } else {
+                const int last_visible = kv_start + row;
+                const int first_visible = std::max(0, last_visible - win + 1);
+                for (int abs_col = first_visible; abs_col <= last_visible; ++abs_col) {
+                    const int slot = abs_col % swa_cap;
+                    if (slot < swa_view_len) {
+                        m[(size_t)row * swa_view_len + slot] = zero_h;
+                    }
                 }
             }
         }
         step_io_stage_.set(backend_, sg->mask_swa, m.data(), 0, sizeof(ggml_fp16_t) * m.size());
     }
     if (sg->causal_kv_start) {
-        const int32_t causal_start = kv_start;
-        step_io_stage_.set(backend_, sg->causal_kv_start, &causal_start, 0, sizeof(causal_start));
+        if (tree_mode) {
+            std::vector<int32_t> cs_buf((size_t)(1 + 2 * n_tokens), 0);
+            cs_buf[0] = kv_start;
+            for (int row = 0; row < n_tokens; ++row) {
+                uint32_t tmask = 0u;
+                for (int j = 0; j < n_tokens; ++j) {
+                    if (tree->visibility[(size_t)row * n_tokens + j]) tmask |= (1u << j);
+                }
+                cs_buf[(size_t)(1 + row)] = (int32_t) tmask;
+                cs_buf[(size_t)(1 + n_tokens + row)] = (row == 0) ? 0 : tree->depths[row - 1];
+            }
+            step_io_stage_.set(backend_, sg->causal_kv_start, cs_buf.data(), 0, sizeof(int32_t) * cs_buf.size());
+        } else {
+            const int32_t causal_start = kv_start;
+            step_io_stage_.set(backend_, sg->causal_kv_start, &causal_start, 0, sizeof(causal_start));
+        }
     }
 
     ggml_status st;
@@ -1036,6 +1091,34 @@ bool MuseGlimmerBackend::do_verify_device_logits(const std::vector<int32_t> & to
     return do_step(embed.data(), n_tokens, base_pos, dummy_last, base_pos,
                    &dummy_all, nullptr, /*need_logits=*/true,
                    /*skip_host_logits_readback=*/true);
+}
+
+bool MuseGlimmerBackend::do_verify_tree_argmax(const std::vector<int32_t> & tokens,
+                                               const luce::common::DDTree & tree,
+                                               int base_pos,
+                                               std::vector<int32_t> & out_argmax) {
+    const int n_tokens = (int)tokens.size();
+    if (n_tokens <= 0) return false;
+    std::vector<float> embed((size_t)n_tokens * w_.n_embd);
+    if (!w_.embedder.embed(tokens.data(), n_tokens, embed.data())) return false;
+    std::vector<float> dummy_last;
+    return do_step(embed.data(), n_tokens, base_pos, dummy_last, base_pos,
+                   nullptr, &out_argmax, /*need_logits=*/false,
+                   /*skip_host_logits_readback=*/false, &tree);
+}
+
+bool MuseGlimmerBackend::do_verify_tree_device_logits(const std::vector<int32_t> & tokens,
+                                                      const luce::common::DDTree & tree,
+                                                      int base_pos) {
+    const int n_tokens = (int)tokens.size();
+    if (n_tokens <= 0) return false;
+    std::vector<float> embed((size_t)n_tokens * w_.n_embd);
+    if (!w_.embedder.embed(tokens.data(), n_tokens, embed.data())) return false;
+    std::vector<float> dummy_last;
+    std::vector<float> dummy_all;
+    return do_step(embed.data(), n_tokens, base_pos, dummy_last, base_pos,
+                   &dummy_all, nullptr, /*need_logits=*/true,
+                   /*skip_host_logits_readback=*/true, &tree);
 }
 
 bool MuseGlimmerBackend::read_verify_row(int row, std::vector<float> & out) {
@@ -1221,6 +1304,7 @@ bool MuseGlimmerBackend::do_spec_decode(int committed, int32_t last_tok,
     ggml_tensor * draft_hidden_t = nullptr;
     bool local_hidden_ready = false;
 
+    bool used_tree_any = false;
     int n_generated = 0, n_draft_steps = 0, n_accept_sum = 0, n_offered_sum = 0;
     auto t_dec0 = std::chrono::steady_clock::now();
     const int repeat_guard = muse_degenerate_repeat_guard();
@@ -1470,6 +1554,25 @@ bool MuseGlimmerBackend::do_spec_decode(int committed, int32_t last_tok,
         // DFlash2 candidate selector, use it (top-k + low-rank path score);
         // otherwise fall back to the plain lm_head argmax projection.
         bool used_selector = false;
+        bool used_tree = false;
+        DDTree draft_tree;
+        std::vector<int> tree_accepted;
+        static const bool tree_enabled = []() {
+            const char * e = std::getenv("LUCE_MUSE_TREE");
+            return !(e && e[0] == '0' && e[1] == '\0');
+        }();
+        static const int tree_budget_env = []() {
+            const char * e = std::getenv("LUCE_MUSE_TREE_BUDGET");
+            return e ? std::max(1, std::min(31, std::atoi(e))) : 15;
+        }();
+        static const bool tree_chain_seed = []() {
+            const char * e = std::getenv("LUCE_MUSE_TREE_CHAIN_SEED");
+            return e && e[0] == '1';
+        }();
+        static const float tree_score_temp = []() {
+            const char * e = std::getenv("LUCE_MUSE_TREE_SCORE_TEMP");
+            return e ? (float)std::atof(e) : 1.0f;
+        }();
         static const bool disable_selector = std::getenv("LUCE_MUSE_NO_SELECTOR") != nullptr;
         if (!disable_selector && dw_.selector.enabled && q_len > 1) {
             if (use_draft_kv && w_.output && w_.output->buffer &&
@@ -1485,10 +1588,22 @@ bool MuseGlimmerBackend::do_spec_decode(int committed, int32_t last_tok,
                     return !(e && e[0] == '0' && e[1] == '\0');
                 }();
                 if (muse_smq_sel) ggml_backend_cuda_set_small_m_qgemm_q4k_scope(true);
-                used_selector = dflash2_select_chain_device(
-                    dflash2_selector_cache_, dw_, draft_backend_, w_.output,
-                    draft_kv_.hidden_states, q_len, last_tok, draft_tok,
-                    nullptr, sel_scale, sel_cap);
+                if (tree_enabled) {
+                    const int eff_budget = std::min(tree_budget_env, 31);
+                    used_tree = dflash2_build_tree_device(
+                        dflash2_selector_cache_, dw_, draft_backend_, w_.output,
+                        draft_kv_.hidden_states, q_len, last_tok,
+                        eff_budget, tree_chain_seed, tree_score_temp, draft_tree,
+                        nullptr, sel_scale, sel_cap);
+                    used_selector = used_tree;
+                    if (used_tree) used_tree_any = true;
+                }
+                if (!used_tree) {
+                    used_selector = dflash2_select_chain_device(
+                        dflash2_selector_cache_, dw_, draft_backend_, w_.output,
+                        draft_kv_.hidden_states, q_len, last_tok, draft_tok,
+                        nullptr, sel_scale, sel_cap);
+                }
                 if (muse_smq_sel) ggml_backend_cuda_set_small_m_qgemm_q4k_scope(false);
             }
             if (!used_selector) {
@@ -1519,15 +1634,23 @@ bool MuseGlimmerBackend::do_spec_decode(int committed, int32_t last_tok,
                 return false;
             }
         }
-        draft_tok[0] = last_tok;
-        int verify_width = width_controller.next_width(q_len);
-        // Default: verify the full drafted block (block 16), the widened draft
-        // horizon the Qwen3.8-27B profile uses. LUCE_MUSE_VERIFY_WIDTH caps it.
-        const char * vw_env = std::getenv("LUCE_MUSE_VERIFY_WIDTH");
-        const int vw_limit = vw_env ? std::atoi(vw_env) : q_len;
-        if (vw_limit > 0) verify_width = std::min(verify_width, vw_limit);
-        if ((int)draft_tok.size() > verify_width) {
+        int verify_width = 0;
+        if (used_tree) {
+            verify_width = 1 + draft_tree.n_nodes;
             draft_tok.resize((size_t)verify_width);
+            draft_tok[0] = last_tok;
+            for (int ti = 0; ti < draft_tree.n_nodes; ++ti) {
+                draft_tok[(size_t)(ti + 1)] = draft_tree.token_ids[(size_t)ti];
+            }
+        } else {
+            draft_tok[0] = last_tok;
+            verify_width = width_controller.next_width(q_len);
+            const char * vw_env = std::getenv("LUCE_MUSE_VERIFY_WIDTH");
+            const int vw_limit = vw_env ? std::atoi(vw_env) : q_len;
+            if (vw_limit > 0) verify_width = std::min(verify_width, vw_limit);
+            if ((int)draft_tok.size() > verify_width) {
+                draft_tok.resize((size_t)verify_width);
+            }
         }
 
         // 4. Verify (captures features at capture_base=committed).
@@ -1535,8 +1658,52 @@ bool MuseGlimmerBackend::do_spec_decode(int committed, int32_t last_tok,
         int verify_last_tok = -1;
         int accept_n = 1;
         int32_t sampled_next_seed = -1;
+        int32_t tree_next_tok = -1;
         auto t_verify0 = std::chrono::steady_clock::now();
-        if (sampled_mode) {
+        if (used_tree && sampled_mode) {
+            if (!do_verify_tree_device_logits(draft_tok, draft_tree, committed)) {
+                std::fprintf(stderr, "[muse-glimmer-spec] sampled tree verify failed\n");
+                step_graph_destroy(draft_sg);
+                return false;
+            }
+            if (spec_debug) {
+                t_verify_sum += std::chrono::duration<double>(std::chrono::steady_clock::now() - t_verify0).count();
+            }
+            std::vector<int32_t> verify_history = out_tokens;
+            verify_history.push_back(last_tok);
+            std::vector<float> verify_row_buf;
+            int cur_node = 0;
+            tree_accepted.push_back(0);
+            if (!read_verify_row(cur_node, verify_row_buf)) {
+                step_graph_destroy(draft_sg);
+                return false;
+            }
+            int32_t stok = sample_logits(verify_row_buf.data(), (int)verify_row_buf.size(),
+                                         sampler_, verify_history, sampler_rng_);
+            while (true) {
+                auto it = draft_tree.child_maps[(size_t)cur_node].find(stok);
+                if (it == draft_tree.child_maps[(size_t)cur_node].end()) break;
+                cur_node = it->second;
+                tree_accepted.push_back(cur_node);
+                verify_history.push_back(stok);
+                if (!read_verify_row(cur_node, verify_row_buf)) break;
+                stok = sample_logits(verify_row_buf.data(), (int)verify_row_buf.size(),
+                                     sampler_, verify_history, sampler_rng_);
+            }
+            accept_n = (int)tree_accepted.size();
+            sampled_next_seed = stok;
+        } else if (used_tree) {
+            if (!do_verify_tree_argmax(draft_tok, draft_tree, committed, target_tok)) {
+                std::fprintf(stderr, "[muse-glimmer-spec] tree verify failed\n");
+                step_graph_destroy(draft_sg);
+                return false;
+            }
+            if (spec_debug) {
+                t_verify_sum += std::chrono::duration<double>(std::chrono::steady_clock::now() - t_verify0).count();
+            }
+            tree_accepted = follow_verified_tree(draft_tree, target_tok.data(), tree_next_tok);
+            accept_n = (int)tree_accepted.size();
+        } else if (sampled_mode) {
             if (!do_verify_device_logits(draft_tok, committed)) {
                 std::fprintf(stderr, "[muse-glimmer-spec] sampled verify failed\n");
                 step_graph_destroy(draft_sg);
@@ -1612,18 +1779,13 @@ bool MuseGlimmerBackend::do_spec_decode(int committed, int32_t last_tok,
         // 6. KV truncation to accepted positions.
         cache_.cur_pos = committed + accept_n;
 
-        // 7. Sync captured features into the mirror.
-        if (feature_mirror_.target_feat && cache_.target_feat) {
-            if (feature_mirror_owning_)
-            draft_feature_mirror_sync_range(cache_.target_feat, cache_.target_feat_cap,
-                                            feature_mirror_, committed, commit_n);
-        }
-
         // 8. Emit committed tokens
         bool hit_eos = false;
         int emitted = 0;
         for (int i = 0; i < commit_n; i++) {
-            const int32_t candidate = draft_tok[i];
+            const int32_t candidate = used_tree
+                ? (tree_accepted[(size_t)i] == 0 ? last_tok : draft_tree.token_ids[(size_t)(tree_accepted[(size_t)i] - 1)])
+                : draft_tok[(size_t)i];
             const int32_t tok = budget.apply(candidate).token;
             out_tokens.push_back(tok);
             if (live_kv_valid_) live_kv_tokens_.push_back(tok);
@@ -1653,13 +1815,55 @@ bool MuseGlimmerBackend::do_spec_decode(int committed, int32_t last_tok,
             if (io.is_cancelled()) break;
             if (tok == w_.eos_id || tok == w_.eot_id) { hit_eos = true; break; }
         }
+        if (used_tree && emitted > 1) {
+            int src_off[32], dst_off[32], n_moves = 0;
+            for (int k = 1; k < emitted; ++k) {
+                if (tree_accepted[(size_t)k] != k && n_moves < 32) {
+                    src_off[n_moves] = tree_accepted[(size_t)k];
+                    dst_off[n_moves] = k;
+                    ++n_moves;
+                }
+            }
+            if (n_moves > 0) {
+                std::vector<void *> kv_ptrs;
+                std::vector<size_t> kv_rbs;
+                std::vector<int> kv_caps;
+                kv_ptrs.reserve((size_t)w_.n_layer * 2);
+                kv_rbs.reserve((size_t)w_.n_layer * 2);
+                kv_caps.reserve((size_t)w_.n_layer * 2);
+                for (int il = 0; il < w_.n_layer; ++il) {
+                    const bool is_swa = (il < (int)w_.layers.size()) ? w_.layers[il].is_swa : (il % 4 != 3);
+                    const int cap = is_swa ? cache_.swa_cap : 0;
+                    kv_ptrs.push_back(cache_.k[il]->data);
+                    kv_rbs.push_back(cache_.k[il]->nb[1]);
+                    kv_caps.push_back(cap);
+                    kv_ptrs.push_back(cache_.v[il]->data);
+                    kv_rbs.push_back(cache_.v[il]->nb[1]);
+                    kv_caps.push_back(cap);
+                }
+                void * fp = cache_.target_feat ? cache_.target_feat->data : nullptr;
+                const size_t frb = cache_.target_feat ? cache_.target_feat->nb[1] : 0;
+                const int fcap = cache_.target_feat_cap;
+                void * stream = ggml_backend_cuda_enter_stream(backend_);
+                if (!muse_compact_kv_and_feat_cuda(kv_ptrs, kv_rbs, kv_caps, fp, frb, fcap,
+                                                   committed, src_off, dst_off, n_moves, stream)) {
+                    std::fprintf(stderr, "[muse-glimmer-spec] GPU KV compaction failed\n");
+                    step_graph_destroy(draft_sg);
+                    return false;
+                }
+            }
+        }
+        // 7. Sync captured features into the mirror (after tree compaction).
+        if (feature_mirror_.target_feat && cache_.target_feat && feature_mirror_owning_) {
+            draft_feature_mirror_sync_range(cache_.target_feat, cache_.target_feat_cap,
+                                            feature_mirror_, committed, emitted);
+        }
         committed   += emitted;
         cache_.cur_pos = committed;
-        // Next seed follows the last emitted token, not the full accepted
-        // prefix: the emit loop may have broken early (repeat guard, EOS,
-        // cancellation), leaving unemitted accepted tokens behind.
         if (emitted > 0) {
-            last_tok = sampled_mode ? sampled_next_seed : target_tok[emitted - 1];
+            last_tok = sampled_mode ? sampled_next_seed
+                     : (used_tree ? target_tok[(size_t)tree_accepted[(size_t)(emitted - 1)]]
+                                  : target_tok[(size_t)(emitted - 1)]);
         }
         n_generated += emitted;
         n_accept_sum += std::min(accept_n, emitted);
@@ -1683,11 +1887,12 @@ bool MuseGlimmerBackend::do_spec_decode(int committed, int32_t last_tok,
                      1000.0 * t_verify_sum / std::max(1, t_draft_n));
     }
     std::fprintf(stderr, "[muse-glimmer-spec] tokens=%d time=%.3f s "
-                 "speed=%.2f tok/s steps=%d accepted=%d/%d (%.1f%%) avg_commit=%.2f\n",
+                 "speed=%.2f tok/s steps=%d accepted=%d/%d (%.1f%%) avg_commit=%.2f tree=%d\n",
                  n_generated, decode_s,
                  n_generated > 0 ? n_generated / decode_s : 0.0,
                  n_draft_steps, n_accept_sum, total_draft_pos, accept_pct,
-                 n_draft_steps > 0 ? (double)n_generated / (double)n_draft_steps : 0.0);
+                 n_draft_steps > 0 ? (double)n_generated / (double)n_draft_steps : 0.0,
+                 used_tree_any ? 1 : 0);
     if (accept_rate_out) {
         *accept_rate_out = (float)(n_accept_sum / (double)total_draft_pos);
     }

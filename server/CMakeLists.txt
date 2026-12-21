@@ -866,6 +866,9 @@ if(LUCE_GPU_BACKEND STREQUAL "hip")
     target_sources(luce_common PRIVATE src/common/specla_commit_cuda.cu)
     set_source_files_properties(src/common/specla_commit_cuda.cu
         PROPERTIES LANGUAGE HIP)
+    target_sources(luce_common PRIVATE src/common/muse_kv_compact_cuda.cu)
+    set_source_files_properties(src/common/muse_kv_compact_cuda.cu
+        PROPERTIES LANGUAGE HIP)
     # Fused exact chunk-mass kernel for the KVFlash GPU scorer (Amendment 10); same shared-.cu pattern.
     target_sources(luce_common PRIVATE
         src/common/kvflash_fused_mass_cuda.cu
@@ -886,6 +889,7 @@ elseif(LUCE_GPU_BACKEND STREQUAL "cuda")
     target_sources(luce_common PRIVATE
         src/common/geometric_draft_topk_cuda.cu
         src/common/specla_commit_cuda.cu
+        src/common/muse_kv_compact_cuda.cu
         src/common/kvflash_fused_mass_cuda.cu
         src/common/kvflash_paged_transfer_cuda.cu
         src/pflash/pflash_seg_kcos_cuda.cu)

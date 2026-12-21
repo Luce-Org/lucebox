@@ -982,3 +982,115 @@ void ggml_cuda_op_l2_norm(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
 
     l2_norm_f32_cuda(src0_d, dst_d, ne00, ne01, ne02, ne03, s01, s02, s03, eps, stream);
 }
+
+template <int block_size, bool REG_CACHE>
+static __global__ void rms_norm_mul_add_rms_norm_mul_f32(
+        const float * __restrict__ x,
+        const float * __restrict__ w1,
+        const float * __restrict__ residual,
+        float *       __restrict__ add_out,
+        const float * __restrict__ w2,
+        float *       __restrict__ dst,
+        const int ncols,
+        const float eps1,
+        const float eps2) {
+    const int64_t row = blockIdx.x;
+    const int tid = threadIdx.x;
+    x        += row * ncols;
+    residual += row * ncols;
+    add_out  += row * ncols;
+    dst      += row * ncols;
+
+    __shared__ float s_sum[32];
+    if constexpr (REG_CACHE) {
+        float v[8];
+        float ss1 = 0.0f;
+#pragma unroll
+        for (int it = 0; it < 8; ++it) {
+            const int col = tid + it * block_size;
+            if (col < ncols) {
+                const float xi = x[col];
+                v[it] = xi;
+                ss1 += xi * xi;
+            }
+        }
+        ss1 = block_reduce<block_reduce_method::SUM, block_size>(ss1, s_sum);
+        const float scale1 = rsqrtf(ss1 / ncols + eps1);
+
+        float ss2 = 0.0f;
+#pragma unroll
+        for (int it = 0; it < 8; ++it) {
+            const int col = tid + it * block_size;
+            if (col < ncols) {
+                const float res = (scale1 * v[it]) * w1[col] + residual[col];
+                add_out[col] = res;
+                v[it] = res;
+                ss2 += res * res;
+            }
+        }
+        __syncthreads();
+        ss2 = block_reduce<block_reduce_method::SUM, block_size>(ss2, s_sum);
+        const float scale2 = rsqrtf(ss2 / ncols + eps2);
+#pragma unroll
+        for (int it = 0; it < 8; ++it) {
+            const int col = tid + it * block_size;
+            if (col < ncols) {
+                dst[col] = (scale2 * v[it]) * w2[col];
+            }
+        }
+    } else {
+        float ss1 = 0.0f;
+        for (int col = tid; col < ncols; col += block_size) {
+            const float xi = x[col];
+            ss1 += xi * xi;
+        }
+        ss1 = block_reduce<block_reduce_method::SUM, block_size>(ss1, s_sum);
+        const float scale1 = rsqrtf(ss1 / ncols + eps1);
+
+        float ss2 = 0.0f;
+        for (int col = tid; col < ncols; col += block_size) {
+            const float res = (scale1 * x[col]) * w1[col] + residual[col];
+            add_out[col] = res;
+            ss2 += res * res;
+        }
+        __syncthreads();
+        ss2 = block_reduce<block_reduce_method::SUM, block_size>(ss2, s_sum);
+        const float scale2 = rsqrtf(ss2 / ncols + eps2);
+        for (int col = tid; col < ncols; col += block_size) {
+            dst[col] = (scale2 * add_out[col]) * w2[col];
+        }
+    }
+}
+
+void ggml_cuda_op_rms_norm_mul_add_rms_norm_mul(
+        ggml_backend_cuda_context & ctx,
+        ggml_tensor * norm1, ggml_tensor * mul1, ggml_tensor * add,
+        ggml_tensor * norm2, ggml_tensor * mul2) {
+    const ggml_tensor * x = norm1->src[0];
+    const ggml_tensor * w1 = (mul1->src[0] == norm1) ? mul1->src[1] : mul1->src[0];
+    const ggml_tensor * residual = (add->src[0] == mul1) ? add->src[1] : add->src[0];
+    const ggml_tensor * w2 = (mul2->src[0] == norm2) ? mul2->src[1] : mul2->src[0];
+    float eps1 = 0.0f, eps2 = 0.0f;
+    memcpy(&eps1, norm1->op_params, sizeof(float));
+    memcpy(&eps2, norm2->op_params, sizeof(float));
+    const int ncols = (int) x->ne[0];
+    const int64_t nrows = x->ne[1] * x->ne[2] * x->ne[3];
+    const dim3 grid((unsigned) nrows, 1, 1);
+    cudaStream_t stream = ctx.stream();
+    if (ncols <= 8192 && nrows * 1024 != 65536) {
+        rms_norm_mul_add_rms_norm_mul_f32<1024, true><<<grid, 1024, 0, stream>>>(
+            (const float *) x->data, (const float *) w1->data, (const float *) residual->data,
+            (float *) add->data, (const float *) w2->data, (float *) mul2->data,
+            ncols, eps1, eps2);
+    } else if (ncols <= 4096 && nrows * 512 != 65536) {
+        rms_norm_mul_add_rms_norm_mul_f32<512, true><<<grid, 512, 0, stream>>>(
+            (const float *) x->data, (const float *) w1->data, (const float *) residual->data,
+            (float *) add->data, (const float *) w2->data, (float *) mul2->data,
+            ncols, eps1, eps2);
+    } else {
+        rms_norm_mul_add_rms_norm_mul_f32<256, false><<<grid, 256, 0, stream>>>(
+            (const float *) x->data, (const float *) w1->data, (const float *) residual->data,
+            (float *) add->data, (const float *) w2->data, (float *) mul2->data,
+            ncols, eps1, eps2);
+    }
+}

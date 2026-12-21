@@ -151,8 +151,11 @@ public:
                  std::vector<float> * all_logits = nullptr,
                  std::vector<int32_t> * all_argmax = nullptr,
                  bool need_logits = true,
-                 bool skip_host_logits_readback = false);
+                 bool skip_host_logits_readback = false,
+                 const luce::common::DDTree * tree = nullptr);
     bool do_verify_device_logits(const std::vector<int32_t> & tokens, int base_pos);
+    bool do_verify_tree_argmax(const std::vector<int32_t> & tokens, const luce::common::DDTree & tree, int base_pos, std::vector<int32_t> & out_argmax);
+    bool do_verify_tree_device_logits(const std::vector<int32_t> & tokens, const luce::common::DDTree & tree, int base_pos);
     bool read_verify_row(int row, std::vector<float> & out);
 
     // Accessors for the DFlash target adapter.

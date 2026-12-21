@@ -118,4 +118,22 @@ bool dflash2_score_candidates(const DraftWeights & dw,
                               float temperature,
                               Dflash2TreeScores & out);
 
+
+struct DDTree;
+bool dflash2_build_tree_device(
+    DFlash2BatchSelectorCache & cache,
+    const DraftWeights & dw,
+    ggml_backend_t backend,
+    ggml_tensor * lm_head,
+    ggml_tensor * draft_hidden,
+    int q_len,
+    int32_t last_tok,
+    int budget,
+    bool chain_seed,
+    float score_temp,
+    DDTree & out_tree,
+    const LoraWeights * lora = nullptr,
+    float logit_scale = 1.0f,
+    float softcap = 0.0f);
+
 }  // namespace luce::common

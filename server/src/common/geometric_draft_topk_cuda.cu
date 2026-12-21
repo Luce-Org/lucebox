@@ -274,6 +274,14 @@ struct Scratch {
     int32_t * d_out_tokens  = nullptr;
     int32_t * h_pinned_last = nullptr;
     int32_t * h_pinned_out  = nullptr;
+    size_t    tree_ids_cap  = 0;
+    size_t    tree_root_cap = 0;
+    size_t    tree_cond_cap = 0;
+    float *   d_tree_root   = nullptr;
+    float *   d_tree_cond   = nullptr;
+    int32_t * h_pinned_tree_ids  = nullptr;
+    float *   h_pinned_tree_root = nullptr;
+    float *   h_pinned_tree_cond = nullptr;
 
     Scratch() = default;
     Scratch(const Scratch &) = delete;
@@ -305,18 +313,63 @@ struct Scratch {
         h_pinned_last = nullptr;
         if (h_pinned_out) (void)cudaFreeHost(h_pinned_out);
         h_pinned_out = nullptr;
+        if (d_tree_root) (void)cudaFree(d_tree_root);
+        d_tree_root = nullptr;
+        if (d_tree_cond) (void)cudaFree(d_tree_cond);
+        d_tree_cond = nullptr;
+        if (h_pinned_tree_ids) (void)cudaFreeHost(h_pinned_tree_ids);
+        h_pinned_tree_ids = nullptr;
+        if (h_pinned_tree_root) (void)cudaFreeHost(h_pinned_tree_root);
+        h_pinned_tree_root = nullptr;
+        if (h_pinned_tree_cond) (void)cudaFreeHost(h_pinned_tree_cond);
+        h_pinned_tree_cond = nullptr;
         if (previous >= 0 && previous != device) (void)cudaSetDevice(previous);
         device = -1;
         cap = 0;
         part_cap = 0;
         sel_lanes_cap = 0;
         sel_out_cap = 0;
+        tree_ids_cap = 0;
+        tree_root_cap = 0;
+        tree_cond_cap = 0;
     }
 };
 thread_local Scratch scratch;
 
 // Allocate output + partial buffers. n = n_positions*K outputs;
 // n_parts = n_positions*split partials (each carrying K entries).
+
+bool ensure_tree_scratch(int device, size_t n_ids, size_t n_root, size_t n_cond) {
+    if (scratch.device != device) return false;
+    if (scratch.tree_ids_cap >= n_ids &&
+        scratch.tree_root_cap >= n_root &&
+        scratch.tree_cond_cap >= n_cond) {
+        return true;
+    }
+    if (scratch.d_tree_root) (void)cudaFree(scratch.d_tree_root);
+    scratch.d_tree_root = nullptr;
+    if (scratch.d_tree_cond) (void)cudaFree(scratch.d_tree_cond);
+    scratch.d_tree_cond = nullptr;
+    if (scratch.h_pinned_tree_ids) (void)cudaFreeHost(scratch.h_pinned_tree_ids);
+    scratch.h_pinned_tree_ids = nullptr;
+    if (scratch.h_pinned_tree_root) (void)cudaFreeHost(scratch.h_pinned_tree_root);
+    scratch.h_pinned_tree_root = nullptr;
+    if (scratch.h_pinned_tree_cond) (void)cudaFreeHost(scratch.h_pinned_tree_cond);
+    scratch.h_pinned_tree_cond = nullptr;
+    scratch.tree_ids_cap = 0;
+    scratch.tree_root_cap = 0;
+    scratch.tree_cond_cap = 0;
+    if (cudaMalloc(&scratch.d_tree_root, n_root * sizeof(float)) != cudaSuccess) return false;
+    if (n_cond > 0 && cudaMalloc(&scratch.d_tree_cond, n_cond * sizeof(float)) != cudaSuccess) return false;
+    if (cudaMallocHost((void **)&scratch.h_pinned_tree_ids, n_ids * sizeof(int32_t)) != cudaSuccess) return false;
+    if (cudaMallocHost((void **)&scratch.h_pinned_tree_root, n_root * sizeof(float)) != cudaSuccess) return false;
+    if (n_cond > 0 && cudaMallocHost((void **)&scratch.h_pinned_tree_cond, n_cond * sizeof(float)) != cudaSuccess) return false;
+    scratch.tree_ids_cap = n_ids;
+    scratch.tree_root_cap = n_root;
+    scratch.tree_cond_cap = n_cond;
+    return true;
+}
+
 bool ensure_scratch(int device, size_t n, size_t n_parts) {
     const size_t n_part_lists = n_parts * (size_t)kMaxK;  // upper bound on K
     if (scratch.device == device && scratch.cap >= n &&
@@ -545,6 +598,78 @@ int pick_split(int vocab, int n_positions) {
     if (split < 1)         split = 1;
     if (split > kMaxSplit) split = kMaxSplit;
     return split;
+}
+
+
+template <typename PredReader, typename SuccReader>
+__global__ void dflash2_tree_scores_kernel(
+        const float * __restrict__ d_lp,
+        const int32_t * __restrict__ d_ids,
+        const float * __restrict__ d_hproj,
+        const void * __restrict__ d_pred_cb,
+        const void * __restrict__ d_succ_cb,
+        const int32_t last_tok,
+        float * __restrict__ out_root_lp,
+        float * __restrict__ out_cond_lp,
+        const int n_cand,
+        const int codebook_vocab,
+        const int rank,
+        const int K,
+        const float inv_score_temp) {
+    const int b = (int) blockIdx.x;
+    const int lane = (int) threadIdx.x; // 0..31
+    const int wave = (int) threadIdx.y; // 0..3
+    const int tid = wave * 32 + lane;   // 0..127
+
+    int pos = 0;
+    int32_t parent_tok = last_tok;
+    float * out_row = out_root_lp;
+    if (b > 0) {
+        const int idx = b - 1;
+        const int p_pos = idx / K;
+        const int p_k = idx - p_pos * K;
+        pos = p_pos + 1;
+        parent_tok = d_ids[(size_t)p_pos * K + p_k];
+        out_row = out_cond_lp + (size_t)idx * K;
+    }
+    if (pos >= n_cand || parent_tok < 0 || parent_tok >= codebook_vocab) return;
+
+    __shared__ float s_ph[kMaxSelectorRank];
+    __shared__ float s_scores[kMaxK];
+
+    const float * hrow = d_hproj + (size_t)pos * rank;
+    for (int r = tid; r < rank; r += 128) {
+        s_ph[r] = PredReader::load(d_pred_cb, (size_t)parent_tok * rank + r) * hrow[r];
+    }
+    __syncthreads();
+
+    for (int s = wave; s < K; s += 4) {
+        const int32_t cid = d_ids[(size_t)pos * K + s];
+        float dot = 0.0f;
+        if (cid >= 0 && cid < codebook_vocab) {
+            const size_t base = (size_t)cid * rank;
+            for (int r = lane; r < rank; r += 32) {
+                dot += s_ph[r] * SuccReader::load(d_succ_cb, base + r);
+            }
+        }
+        #pragma unroll
+        for (int off = 16; off > 0; off >>= 1) {
+            dot += __shfl_xor(dot, off, 32);
+        }
+        if (lane == 0) {
+            s_scores[s] = (d_lp[(size_t)pos * K + s] + dot) * inv_score_temp;
+        }
+    }
+    __syncthreads();
+
+    if (wave == 0 && lane == 0) {
+        float mx = s_scores[0];
+        for (int s = 1; s < K; ++s) mx = fmaxf(mx, s_scores[s]);
+        float sum = 0.0f;
+        for (int s = 0; s < K; ++s) sum += expf(s_scores[s] - mx);
+        const float lse = mx + logf(sum);
+        for (int s = 0; s < K; ++s) out_row[s] = s_scores[s] - lse;
+    }
 }
 
 }  // namespace
@@ -786,6 +911,133 @@ bool geometric_select_dflash2_chains_cuda(
         }
         (void)cudaGetLastError();
     }
+    if (dev != prev) (void)cudaSetDevice(prev);
+    return ok;
+}
+
+
+bool geometric_extract_dflash2_tree_scores_cuda(
+    const void * d_logits,
+    const void * d_hproj,
+    const void * d_pred_cb,
+    const void * d_succ_cb,
+    DFlash2CodebookDtype pred_dtype,
+    DFlash2CodebookDtype succ_dtype,
+    int q_len,
+    int vocab,
+    int codebook_vocab,
+    int rank,
+    int K,
+    int32_t last_tok,
+    float logit_temp,
+    float score_temp,
+    int32_t * out_ids,
+    float * out_root_lp,
+    float * out_cond_lp,
+    void * stream) {
+    auto valid_cb_dtype = [](DFlash2CodebookDtype dt) -> bool {
+        return dt == DFlash2CodebookDtype::F32 ||
+               dt == DFlash2CodebookDtype::F16 ||
+               dt == DFlash2CodebookDtype::BF16;
+    };
+    if (!d_logits || !d_hproj || !d_pred_cb || !d_succ_cb ||
+        !out_ids || !out_root_lp || !out_cond_lp ||
+        !valid_cb_dtype(pred_dtype) || !valid_cb_dtype(succ_dtype) ||
+        q_len < 2 || vocab <= 0 || codebook_vocab <= 0 ||
+        rank <= 0 || rank > kMaxSelectorRank ||
+        K <= 0 || K > vocab || !geometric_draft_topk_cuda_supports_k(K) ||
+        last_tok < 0 || last_tok >= codebook_vocab) {
+        return false;
+    }
+
+    int dev = -1, dev_h = -1, dev_p = -1, dev_s = -1;
+    if (!check_device_ptr(d_logits, dev) ||
+        !check_device_ptr(d_hproj, dev_h) ||
+        !check_device_ptr(d_pred_cb, dev_p) ||
+        !check_device_ptr(d_succ_cb, dev_s) ||
+        dev_h != dev || dev_p != dev || dev_s != dev) {
+        return false;
+    }
+
+    int prev = 0;
+    (void)cudaGetDevice(&prev);
+    if (dev != prev) (void)cudaSetDevice(dev);
+
+    const int n_cand = q_len - 1;
+    const int split = pick_split(vocab, n_cand);
+    const size_t n_topk = (size_t)n_cand * (size_t)K;
+    const size_t n_parts = (size_t)n_cand * (size_t)split;
+    const size_t n_cond = (size_t)(n_cand > 1 ? (n_cand - 1) : 0) * (size_t)K * (size_t)K;
+    const float inv_logit_t = 1.0f / fmaxf(1e-3f, logit_temp);
+    const float inv_score_t = 1.0f / fmaxf(1e-3f, score_temp);
+    cudaStream_t cu_stream = static_cast<cudaStream_t>(stream);
+
+    bool ok = false;
+    if (ensure_scratch(dev, n_topk, n_parts) &&
+        ensure_tree_scratch(dev, n_topk, (size_t)K, n_cond)) {
+        float * d_root = scratch.d_tree_root;
+        float * d_cond = scratch.d_tree_cond;
+        const bool topk_ok =
+            launch_topk_kernels(
+                static_cast<const float *>(d_logits),
+                n_cand, vocab, K, inv_logit_t, split, cu_stream) &&
+            (cudaGetLastError() == cudaSuccess);
+
+        bool launched = false;
+        if (topk_ok) {
+            const int n_blocks = 1 + (n_cand > 1 ? (n_cand - 1) * K : 0);
+            const dim3 grid((unsigned)n_blocks, 1, 1);
+            const dim3 block(32, 4, 1);
+            auto launch_ts = [&](auto pred_tag, auto succ_tag) {
+                using PredR = decltype(pred_tag);
+                using SuccR = decltype(succ_tag);
+                dflash2_tree_scores_kernel<PredR, SuccR><<<grid, block, 0, cu_stream>>>(
+                    scratch.d_lp, scratch.d_ids,
+                    static_cast<const float *>(d_hproj),
+                    d_pred_cb, d_succ_cb,
+                    last_tok, d_root, d_cond,
+                    n_cand, codebook_vocab, rank, K, inv_score_t);
+                launched = true;
+            };
+            auto dispatch_succ = [&](auto pred_tag) {
+                switch (succ_dtype) {
+                    case DFlash2CodebookDtype::F32:  launch_ts(pred_tag, CodebookReaderF32{});  break;
+                    case DFlash2CodebookDtype::F16:  launch_ts(pred_tag, CodebookReaderF16{});  break;
+                    case DFlash2CodebookDtype::BF16: launch_ts(pred_tag, CodebookReaderBF16{}); break;
+                    default: break;
+                }
+            };
+            switch (pred_dtype) {
+                case DFlash2CodebookDtype::F32:  dispatch_succ(CodebookReaderF32{});  break;
+                case DFlash2CodebookDtype::F16:  dispatch_succ(CodebookReaderF16{});  break;
+                case DFlash2CodebookDtype::BF16: dispatch_succ(CodebookReaderBF16{}); break;
+                default: break;
+            }
+        }
+        if (launched && cudaGetLastError() == cudaSuccess) {
+            const cudaError_t e1 = cudaMemcpyAsync(scratch.h_pinned_tree_ids, scratch.d_ids, n_topk * sizeof(int32_t), cudaMemcpyDeviceToHost, cu_stream);
+            const cudaError_t e2 = cudaMemcpyAsync(scratch.h_pinned_tree_root, d_root, (size_t)K * sizeof(float), cudaMemcpyDeviceToHost, cu_stream);
+            const cudaError_t e3 = (n_cond == 0) ? cudaSuccess
+                : cudaMemcpyAsync(scratch.h_pinned_tree_cond, d_cond, n_cond * sizeof(float), cudaMemcpyDeviceToHost, cu_stream);
+            if (e1 == cudaSuccess && e2 == cudaSuccess && e3 == cudaSuccess &&
+                cudaStreamSynchronize(cu_stream) == cudaSuccess) {
+                ok = true;
+                for (size_t i = 0; i < n_topk; ++i) {
+                    const int32_t tid_v = scratch.h_pinned_tree_ids[i];
+                    if (tid_v < 0 || tid_v >= vocab || tid_v >= codebook_vocab) {
+                        ok = false;
+                        break;
+                    }
+                }
+                if (ok) {
+                    std::memcpy(out_ids, scratch.h_pinned_tree_ids, n_topk * sizeof(int32_t));
+                    std::memcpy(out_root_lp, scratch.h_pinned_tree_root, (size_t)K * sizeof(float));
+                    if (n_cond > 0) std::memcpy(out_cond_lp, scratch.h_pinned_tree_cond, n_cond * sizeof(float));
+                }
+            }
+        }
+    }
+    if (!ok) (void)cudaGetLastError();
     if (dev != prev) (void)cudaSetDevice(prev);
     return ok;
 }
