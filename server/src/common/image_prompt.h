@@ -48,6 +48,14 @@ public:
     // unknown/unavailable. Tokens strictly before this offset are pure text
     // and safe to match/capture in the text prefix cache without pixel aliasing.
     virtual int first_image_begin() const { return -1; }
+    // `tokens` with every image block's ids replaced by negative ids derived
+    // from that image's bytes, so prefix-cache keys tell different images
+    // apart and never equal a text prompt. Empty when the backend cannot
+    // restore image prompts from a checkpoint.
+    virtual std::vector<int32_t> cache_key(const std::vector<int32_t> & tokens) const {
+        (void) tokens;
+        return {};
+    }
 };
 
 using ImagePromptHandle = std::shared_ptr<const ImagePromptPayload>;

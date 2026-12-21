@@ -7263,15 +7263,23 @@ KvLease HttpServer::prepare_generation_cache(
         const ParsedRequest & req, PreparedPrompt & prepared,
         GenerateRequest & generate_request) {
     request_session_slots_.clear();
-    if (req.images) return {};
-    auto & effective_prompt = prepared.tokens;
+    // An image prompt is keyed by its image-aware ids (RAM only): the
+    // backend still serves prepared.tokens.
+    std::vector<int32_t> image_key;
+    if (req.images) {
+        image_key = req.images->cache_key(prepared.tokens);
+        if (image_key.empty()) return {};
+    }
+    auto & effective_prompt = req.images ? image_key : prepared.tokens;
+    const auto & client_key = req.images ? image_key : req.prompt_tokens;
     // Tool-heavy requests capture inline even on a miss.
     const bool prefer_inline_snap = !req.tools.empty();
     const auto boundaries = find_all_boundaries(
         effective_prompt, prefix_cache_.chat_markers());
     // A request with tools or a long enough prefix before its first user
-    // turn captures that head first (shared_prefixes_).
-    const bool prefer_tools_boundary =
+    // turn captures that head first (shared_prefixes_). Image prompts take
+    // no part in the shared-prefix ring or its token rewrite.
+    const bool prefer_tools_boundary = !req.images &&
         shared_prefixes_.prefers_head(boundaries, prefer_inline_snap);
     int forced_cut = req.pin_end_token;
     if (forced_cut <= 0) forced_cut = prepared.snapshot_cut;
@@ -7323,16 +7331,16 @@ KvLease HttpServer::prepare_generation_cache(
 
     // A compressed prompt is not raw history: only a Full-scope policy keeps its disk entry.
     DiskPrefixCachePolicy disk_policy = req.disk_cache_policy;
-    if (prepared.compressed && disk_policy.mode != DiskPrefixCacheMode::Full) {
+    if ((prepared.compressed && disk_policy.mode != DiskPrefixCacheMode::Full) || req.images) {
         disk_policy.mode = DiskPrefixCacheMode::Off;
     }
 
     KvMatchQuery match;
     match.prompt = &effective_prompt;
-    match.client_prompt = &req.prompt_tokens;
+    match.client_prompt = &client_key;
     // A compressed prompt is keyed by the tokens it serves: the same messages can be served differently (a reset,
     // a new required span), and an entry keyed by the client's tokens would restore another view's KV.
-    match.key_by_served = ppp_rewrote || prepared.compressed;
+    match.key_by_served = ppp_rewrote || prepared.compressed || req.images;
     match.disk_policy = disk_policy;
     match.compressed = prepared.compressed;
     match.unified_view = prepared.unified_view;
@@ -7347,7 +7355,7 @@ KvLease HttpServer::prepare_generation_cache(
     admit.learned_cut = learned_cut;
     admit.keep_checkpoints = !req.tool_checks_note;
     admit.agent_step = !req.tool_checks_pass && req.ends_with_tool_result;
-    kv_cache_.admit(cache, effective_prompt, req.prompt_tokens, admit, generate_request);
+    kv_cache_.admit(cache, effective_prompt, client_key, admit, generate_request);
 
     if (cache.using_restore && disk_cache_digest_enabled()) {
         checkpoints_.flush_deferred();
@@ -7396,14 +7404,19 @@ void HttpServer::finalize_generation_cache(
         KvLease & cache, const GenerateResult & result,
         int completion_tokens, bool visible_output_seen,
         bool client_disconnected) {
-    if (req.images) return;
+    std::vector<int32_t> image_key;
+    if (req.images) {
+        image_key = req.images->cache_key(prepared.tokens);
+        if (image_key.empty()) return;
+    }
     const bool generation_produced_output = result.ok() &&
         completion_tokens > 0 && visible_output_seen && !client_disconnected;
     // A compressed prompt gets no disk key, except one served from a
-    // unified view (kept on disk too).
+    // unified view (kept on disk too); an image prompt gets none.
     const Checkpoint keyed = kv_cache_.release(
-        cache, prepared.tokens, req.prompt_tokens, generation_produced_output,
-        !prepared.compressed || prepared.unified_view);
+        cache, req.images ? image_key : prepared.tokens,
+        req.images ? image_key : req.prompt_tokens, generation_produced_output,
+        !req.images && (!prepared.compressed || prepared.unified_view));
     note_session_slot(keyed.cache_slot());
 }
 

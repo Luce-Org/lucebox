@@ -69,6 +69,21 @@ public:
     bool matches(const std::vector<int32_t> & tokens) const override {
         return tokens == prepared_.tokens;
     }
+    std::vector<int32_t> cache_key(const std::vector<int32_t> & tokens) const override {
+        if (!matches(tokens) || image_hashes_.size() != spans_.size()) return {};
+        std::vector<int32_t> key = tokens;
+        for (size_t i = 0; i < spans_.size(); ++i) {
+            const auto & span = spans_[i];
+            for (uint64_t p = span.block_begin; p < span.block_end; ++p) {
+                uint64_t h = image_hashes_[i] ^ ((p - span.block_begin + 1) * 0x9E3779B97F4A7C15ull);
+                h ^= h >> 33;
+                h *= 0xFF51AFD7ED558CCDull;
+                h ^= h >> 33;
+                key[(size_t) p] = -1 - int32_t(h & 0x3FFFFFFF);
+            }
+        }
+        return key;
+    }
     vision::ImageSpanView spans() const { return {spans_.data(), spans_.size()}; }
 
 private:
@@ -80,6 +95,26 @@ private:
         : owner_(owner), prepared_(std::move(prepared)), encoded_(std::move(encoded)),
           max_images_(max_images) {
         for (const auto & image : prepared_.images) spans_.push_back(image.layout.span);
+        if (encoded_.size() == spans_.size()) {
+            for (size_t i = 0; i < encoded_.size(); ++i) {
+                uint64_t h = 0xCBF29CE484222325ull;
+                for (uint8_t b : encoded_[i].bytes) h = (h ^ b) * 0x100000001B3ull;
+                image_hashes_.push_back(h ^ (spans_[i].block_end - spans_[i].block_begin));
+            }
+        }
+    }
+    // `tokens` is the prompt from `offset` on, or a leading part of it.
+    bool matches_suffix(const std::vector<int32_t> & tokens, size_t offset) const {
+        return offset <= prepared_.tokens.size() &&
+               tokens.size() <= prepared_.tokens.size() - offset &&
+               std::equal(tokens.begin(), tokens.end(), prepared_.tokens.begin() + (ptrdiff_t) offset);
+    }
+    bool has_image_from(uint64_t position) const {
+        return !spans_.empty() && spans_.back().block_end > position;
+    }
+    bool splits_image(uint64_t position) const {
+        const auto * span = vision::image_block_at(spans(), position);
+        return span && span->block_begin < position;
     }
 
     bool embed_chunk(const CpuEmbedder & embedder, size_t position, int count, float * output,
@@ -169,6 +204,7 @@ private:
     const std::vector<EncodedImage> encoded_;
     const size_t max_images_;
     std::vector<vision::TokenSpan> spans_;
+    std::vector<uint64_t> image_hashes_;
     mutable std::vector<std::vector<float>> materialized_;
     mutable std::mutex stream_mutex_;
     mutable std::condition_variable stream_ready_;
@@ -1781,6 +1817,22 @@ bool DeepSeek4Backend::staged_chunk_ready(const StagedPrefill & item, int max_ro
     return n <= 0 || images->images_ready(size_t(item.done), size_t(n));
 }
 
+int DeepSeek4Backend::staged_layer_major_band_cap(int default_band, int chunk_cap) {
+    // Fall back to 1024 rows when unset/below the two-band floor; clamp to max.
+    const int base = default_band >= 2 * DS4_MIN_LAYER_MAJOR_PREFILL_TOKENS
+        ? std::min(default_band, DS4_MAX_LAYER_MAJOR_PREFILL_TOKENS)
+        : 1024;
+    // A cap of 0 means no memory bound was set (ample VRAM): use the full band.
+    return chunk_cap > 0
+        ? std::min(base, std::max(DS4_MIN_LAYER_MAJOR_PREFILL_TOKENS, chunk_cap))
+        : base;
+}
+
+int DeepSeek4Backend::compute_short_prompt_rows(int base_cap, int fitted_rows) {
+    const int rows = std::min(fitted_rows, DS4_MAX_LAYER_MAJOR_PREFILL_TOKENS);
+    return rows > base_cap ? rows : 0;
+}
+
 bool DeepSeek4Backend::run_staged_chunk(StagedPrefill & item, int max_rows,
                                         std::string & error) {
     const auto * images = item.images
@@ -1801,7 +1853,11 @@ bool DeepSeek4Backend::run_staged_chunk(StagedPrefill & item, int max_rows,
     // 128-row raw ring for layers past the deepest KV compressor source).
     const int remaining = item.stop() - item.done;
     if (!images && moe_hybrid_ && remaining >= 2 * DS4_MIN_LAYER_MAJOR_PREFILL_TOKENS) {
-        constexpr int band_cfg = 1024;
+        const int default_band = vision_
+            ? 1024
+            : deepseek4_hybrid_prefill_chunk_tokens(
+                  cfg_.chunk > 0 ? cfg_.chunk : 1024, item.prefix,
+                  hybrid_prefill_chunk_cap_, hybrid_long_context_chunk_);
         const int cut = bounded_replay_cut();
         const bool use_replay = (cut >= 0 && cut + 1 < w_.n_layer &&
                                  item.cuts.empty() &&
@@ -1819,7 +1875,7 @@ bool DeepSeek4Backend::run_staged_chunk(StagedPrefill & item, int max_rows,
             DS4_LAYER_MAJOR_PROMPT_SPAN,
             dev_rows >= 2 * DS4_MIN_LAYER_MAJOR_PREFILL_TOKENS ? dev_rows : DS4_LAYER_MAJOR_PROMPT_SPAN,
         });
-        const int band_cap = std::min(band_cfg, std::max(DS4_MIN_LAYER_MAJOR_PREFILL_TOKENS, hybrid_prefill_chunk_cap_));
+        const int band_cap = staged_layer_major_band_cap(default_band, hybrid_prefill_chunk_cap_);
         std::vector<int> bands;
         int span = 0;
         while (span < pass_cap) {
@@ -3932,6 +3988,28 @@ bool DeepSeek4Backend::size_hybrid_prefill_chunk() {
         }
         tokens = std::min(tokens, fit(stream_cache_device_, per_token.second, 0));
     }
+    // A prompt that ends within one band and its replay tail runs with the
+    // context at its shortest: that band may exceed the long-context cap, up
+    // to the most rows whose scratch fits at that context. Disabled in cluster
+    // mode where all ranks must agree on one collective chunk plan.
+    if (prefill_sizing_extra_free_ == 0 && !cluster_) {
+        int rows = std::min(chunk, DS4_MAX_LAYER_MAJOR_PREFILL_TOKENS);
+        for (int it = 0; it < 4; ++it) {
+            const HybridPrefillScratch s = hybrid_prefill_scratch_per_token(w_, rows + w_.n_swa, rows);
+            int fits = fit(cfg_.device.gpu, s.target, s.target_fixed);
+            if (stream_cache_device_ >= 0 && stream_cache_device_ != cfg_.device.gpu) {
+                fits = std::min(fits, fit(stream_cache_device_, s.second, 0));
+            }
+            if (fits >= rows) break;
+            rows = fits;
+        }
+        const int effective_cap = vision_ ? std::min(tokens, 1024) : tokens;
+        hybrid_short_prompt_rows_ = compute_short_prompt_rows(effective_cap, rows);
+        if (hybrid_short_prompt_rows_ > 0) {
+            std::fprintf(stderr, "[deepseek4] a prompt of up to %d tokens prefills as one band of up to %d\n",
+                         hybrid_short_prompt_rows_ + w_.n_swa, hybrid_short_prompt_rows_);
+        }
+    }
     if (tokens < chunk) {
         hybrid_prefill_chunk_cap_ = hybrid_prefill_chunk_cap_ > 0
             ? std::min(hybrid_prefill_chunk_cap_, tokens) : tokens;
@@ -5324,17 +5402,23 @@ int DeepSeek4Backend::do_prefill(const std::vector<int32_t> & tokens,
     const bool bound_hybrid_scratch =
         moe_hybrid_ && hybrid_batch_supported &&
         cache_.prefill_mode != PrefillAttentionMode::Exact;
+    // With vision loaded, a text prompt that is one band runs it whole: only
+    // long prompts' bands need the vision bound's memory.
+    const bool short_prompt = !images && !cluster_ && hybrid_short_prompt_rows_ > 0 &&
+        kv_offset + n_total <= hybrid_short_prompt_rows_ + w_.n_swa;
     const int chunk = bound_hybrid_scratch
-        ? deepseek4_hybrid_prefill_chunk_tokens(
-              base_chunk, kv_offset + n_total,
-              hybrid_prefill_chunk_cap_, hybrid_long_context_chunk_)
+        ? short_prompt
+            ? hybrid_short_prompt_rows_
+            : deepseek4_hybrid_prefill_chunk_tokens(
+                  base_chunk, kv_offset + n_total,
+                  hybrid_prefill_chunk_cap_, hybrid_long_context_chunk_)
         : base_chunk;
-    if (chunk < base_chunk) {
+    if (chunk < base_chunk && !short_prompt) {
         hybrid_prefill_chunk_cap_ = hybrid_prefill_chunk_cap_ > 0
             ? std::min(hybrid_prefill_chunk_cap_, chunk)
             : chunk;
     }
-    if (chunk < base_chunk) {
+    if (chunk < base_chunk && !short_prompt) {
         std::fprintf(stderr,
                      "[deepseek4] hybrid prefill scratch bound: "
                      "chunk %d->%d for context_end=%d (sticky)\n",
@@ -5345,18 +5429,21 @@ int DeepSeek4Backend::do_prefill(const std::vector<int32_t> & tokens,
         deepseek4_hybrid_prefill_chunk_tokens(layer_major_cap, kv_offset + n_total, 0,
                                               hybrid_long_context_chunk_));
     const bool save_snapshot =
-        !images && snap_slot >= 0 && snap_slot < PREFIX_SLOTS &&
-        snap_pos > kv_offset && snap_pos <= kv_offset + n_total;
+        snap_slot >= 0 && snap_slot < PREFIX_SLOTS &&
+        snap_pos > kv_offset && snap_pos <= kv_offset + n_total &&
+        !(images && images->splits_image(uint64_t(snap_pos)));
     if (images) {
-        if (kv_offset != 0 || !images->matches(tokens)) return -1;
+        if (images->splits_image(uint64_t(kv_offset)) ||
+            !images->matches_suffix(tokens, size_t(kv_offset))) return -1;
         for (int offset = 0; offset < n_total;) {
-            const int proposed = deepseek4_hybrid_prefill_step_tokens(chunk, offset, n_total - offset);
-            const int count = vision::atomic_image_chunk(images->spans(), uint64_t(offset),
+            const int at = kv_offset + offset;
+            const int proposed = deepseek4_hybrid_prefill_step_tokens(chunk, at, n_total - offset);
+            const int count = vision::atomic_image_chunk(images->spans(), uint64_t(at),
                 proposed, uint64_t(n_total - offset), image_capacity);
             bool has_images = false;
             std::string error;
             if (!count || !deepseek4_validate_image_batch(w_, cache_, moe_hybrid_.get(),
-                    tokens.data() + offset, count, offset, images->spans(), has_images, error)) {
+                    tokens.data() + offset, count, at, images->spans(), has_images, error)) {
                 std::fprintf(stderr, "[deepseek4] image chunk admission failed: %s\n",
                              error.empty() ? "complete image exceeds configured chunk capacity" : error.c_str());
                 return -1;
@@ -5377,6 +5464,7 @@ int DeepSeek4Backend::do_prefill(const std::vector<int32_t> & tokens,
         live_source_gen_ = 0;
         live_source_pos_ = 0;
     } else if (images != nullptr || cache_has_images_) {
+        if (images) cache_has_images_ = true;
         live_tokens_.clear();
         live_tokens_valid_ = false;
         live_source_gen_ = 0;
@@ -5441,7 +5529,7 @@ int DeepSeek4Backend::do_prefill(const std::vector<int32_t> & tokens,
                          replay_cut, w_.n_swa, w_.n_layer);
         }
     }
-    const bool replay = bounded_replay_runs(images != nullptr) &&
+    const bool replay = bounded_replay_runs(images != nullptr || prefill_replay_off_) &&
         replay_from >= DS4_MIN_LAYER_MAJOR_PREFILL_TOKENS &&
         !(save_snapshot && snap_pos < kv_offset + n_total);
     DeepSeek4LayerMajorTail replay_tail;
@@ -5682,7 +5770,7 @@ int DeepSeek4Backend::do_prefill(const std::vector<int32_t> & tokens,
         std::vector<float> embed((size_t) w_.n_embd * n_tok);
         const auto embed_t0 = Clock::now();
         const bool embedded = images
-            ? images->embed_chunk(w_.embedder, size_t(i), n_tok, embed.data(),
+            ? images->embed_chunk(w_.embedder, size_t(pos), n_tok, embed.data(),
                                   [&] { return io.is_cancelled(); })
             : w_.embedder.embed(tokens.data() + i, n_tok, embed.data());
         if (!embedded) return -1;
@@ -6101,15 +6189,21 @@ GenerateResult DeepSeek4Backend::generate_from_state(
         const DeepSeek4ImagePrompt * images;
         ~ImageStreamStop() { if (images) images->cancel_stream(); }
     } image_stream_stop{images};
+    // The images the prefill still embeds: none when a restored snapshot
+    // already holds every image block, and the rest of the prompt is text.
+    const DeepSeek4ImagePrompt * prefill_images = images;
     if (req.images) {
         if (!images || images->owner_ != this || !images->matches(req.prompt) ||
-            kv_offset != 0 || req.snap_slot >= 0 || req.snap_pos >= 0 ||
+            images->splits_image(uint64_t(kv_offset)) ||
             req.prompt.size() + uint64_t(std::max(0, req.n_gen)) > uint64_t(cache_.max_ctx) ||
             // Two-GPU serving needs its in-process second owner; one GPU has neither.
             (moe_hybrid_ && !expert_backend_) || expert_runtime_.compute) {
             result.fail(GenerateErrorCode::PrefillFailed, "image request binding, context, or execution mode is invalid");
             return result;
         }
+        if (!images->has_image_from(uint64_t(kv_offset))) prefill_images = nullptr;
+    }
+    if (prefill_images) {
         std::string error;
         const auto encode_t0 = Clock::now();
         const bool encoded = materialize_images(image_handle, out_io, error);
@@ -6122,7 +6216,7 @@ GenerateResult DeepSeek4Backend::generate_from_state(
             result.fail(GenerateErrorCode::PrefillFailed, error.empty() ? "image materialization failed" : error);
             return result;
         }
-    } else if (image_capable_ &&
+    } else if (!req.images && image_capable_ &&
                std::any_of(req.prompt.begin(), req.prompt.end(), [&](int32_t token) {
                    return token < 0 || token >= w_.n_vocab ||
                           token == vision::ImageTokenizerContract{}.marker;
@@ -6141,9 +6235,47 @@ GenerateResult DeepSeek4Backend::generate_from_state(
     // there, both with replay, exactly as a later request that restores the
     // snapshot would run. A prompt that saves no such snapshot runs whole.
     const int prompt_end = (int) req.prompt.size();
-    const bool split_at_snapshot = bounded_replay_runs(images != nullptr) && req.snap_slot >= 0 &&
+    const bool split_at_snapshot = bounded_replay_runs(prefill_images != nullptr) && req.snap_slot >= 0 &&
         req.snap_pos > kv_offset && req.snap_pos < prompt_end;
+    // An image prompt on the layer-range hybrid's dense prefill runs its text
+    // on the layer-major path and only each image block on the image path:
+    // text rows see an image only through the KV it leaves, and its routing
+    // bias, attention mask and Engram gate apply to its own rows. Bounded
+    // replay stays off throughout, as on the image path.
+    const bool image_split = prefill_images && moe_hybrid_ &&
+        (expert_runtime_.compute || expert_backend_) &&
+        cache_.prefill_mode == PrefillAttentionMode::Dense;
+    const auto run_image_split = [&]() {
+        struct ReplayOff {
+            bool & flag;
+            explicit ReplayOff(bool & f) : flag(f) { flag = true; }
+            ~ReplayOff() { flag = false; }
+        } replay_off{prefill_replay_off_};
+        const auto run = [&](int begin, int end, const DeepSeek4ImagePrompt * imgs) {
+            const std::vector<int32_t> part(req.prompt.begin() + begin, req.prompt.begin() + end);
+            const bool snap_here = req.snap_slot >= 0 && req.snap_pos > begin && req.snap_pos <= end;
+            return do_prefill(part, out_io, begin, snap_here ? req.snap_slot : -1,
+                              snap_here ? req.snap_pos : 0, imgs, /*prefix_tokens=*/0,
+                              req.restore_points);
+        };
+        int at = kv_offset;
+        const vision::ImageSpanView spans = prefill_images->spans();
+        for (size_t i = 0; i < spans.size && at < prompt_end; ++i) {
+            const int begin = (int) spans.data[i].block_begin;
+            const int end = (int) spans.data[i].block_end;
+            if (end <= at) continue;
+            if (begin > at) {
+                const int done = run(at, begin, nullptr);
+                if (done != begin) return done;
+            }
+            const int done = run(begin, end, prefill_images);
+            if (done != end) return done;
+            at = end;
+        }
+        return at < prompt_end ? run(at, prompt_end, nullptr) : at;
+    };
     const auto run_prefill = [&]() {
+        if (image_split) return run_image_split();
         if (split_at_snapshot) {
             const std::vector<int32_t> head(req.prompt.begin() + kv_offset,
                                             req.prompt.begin() + req.snap_pos);
@@ -6156,14 +6288,14 @@ GenerateResult DeepSeek4Backend::generate_from_state(
         }
         if (kv_offset == 0) {
             return do_prefill(req.prompt, out_io, 0,
-                              req.snap_slot, req.snap_pos, images,
+                              req.snap_slot, req.snap_pos, prefill_images,
                               /*prefix_tokens=*/0, req.restore_points);
         }
         if (kv_offset < prompt_end) {
             std::vector<int32_t> suffix(req.prompt.begin() + kv_offset,
                                         req.prompt.end());
             return do_prefill(suffix, out_io, kv_offset,
-                              req.snap_slot, req.snap_pos, nullptr,
+                              req.snap_slot, req.snap_pos, prefill_images,
                               /*prefix_tokens=*/0, req.restore_points);
         }
         return kv_offset;
@@ -6455,7 +6587,6 @@ GenerateResult DeepSeek4Backend::generate_from_state(
 // ── Snapshots ───────────────────────────────────────────────────────────
 
 bool DeepSeek4Backend::snapshot_save(int slot) {
-    if (cache_has_images_) return false;
     if (slot < 0 || slot >= PREFIX_SLOTS || !snap_backend_ ||
         cache_.cur_pos <= 0 || last_logits_pos_ != cache_.cur_pos ||
         w_.n_vocab <= 0 ||
@@ -6488,7 +6619,8 @@ bool DeepSeek4Backend::snapshot_save(int slot) {
         aux.last_logits = last_logits_;
         aux.spec_feat_window = std::move(feat_tail);
         aux.gen = next_snap_gen_++;
-        if (live_tokens_valid_ && (int) live_tokens_.size() >= cache_.cur_pos) {
+        aux.has_images = cache_has_images_;
+        if (!cache_has_images_ && live_tokens_valid_ && (int) live_tokens_.size() >= cache_.cur_pos) {
             aux.tokens.assign(live_tokens_.begin(), live_tokens_.begin() + cache_.cur_pos);
             aux.has_tokens = true;
         } else {
@@ -6779,7 +6911,7 @@ bool DeepSeek4Backend::snapshot_restore(int slot, int rows_slot) {
 
     int skip_tokens = 0;
     const auto & aux = snapshot_aux_[slot];
-    if (!cache_has_images_) {
+    if (!cache_has_images_ && !aux.has_images) {
         if (live_tokens_valid_ && aux.has_tokens) {
             const int max_cmp = std::min({cache_.cur_pos, snapshots_[slot].cur_pos,
                                           (int) live_tokens_.size(), (int) aux.tokens.size()});
@@ -6804,7 +6936,7 @@ bool DeepSeek4Backend::snapshot_restore(int slot, int rows_slot) {
     last_logits_ = std::move(restored_logits);
     spec_feat_window_ = std::move(restored_features);
     last_logits_pos_ = cache_.cur_pos;
-    cache_has_images_ = false;
+    cache_has_images_ = aux.has_images;
     if (aux.has_tokens) {
         live_tokens_ = aux.tokens;
         live_tokens_valid_ = true;
@@ -6820,10 +6952,6 @@ bool DeepSeek4Backend::snapshot_restore(int slot, int rows_slot) {
 GenerateResult DeepSeek4Backend::restore_and_generate_impl(
         int slot, const GenerateRequest & req, const DaemonIO & io) {
     GenerateResult result;
-    if (req.images) {
-        result.fail(GenerateErrorCode::PrefillFailed, "image requests cannot restore token-only snapshots");
-        return result;
-    }
     if (!snapshot_used(slot)) {
         result.fail(GenerateErrorCode::InvalidSnapshotSlot);
         return result;

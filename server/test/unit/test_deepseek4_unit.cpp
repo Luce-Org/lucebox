@@ -9993,6 +9993,202 @@ static void test_lutvq_hybrid_f16_cur_backend_gpu() {
 }
 #endif
 
+static void test_staged_layer_major_band_cap() {
+    std::fprintf(stderr, "  test_staged_layer_major_band_cap ...");
+    // Uncapped hybrid prefill (chunk_cap == 0) must use the full staged band
+    // default (1024) or explicit config, never falling back to 5-row bands.
+    TEST_ASSERT(DeepSeek4Backend::staged_layer_major_band_cap(0, 0) == 1024);
+    TEST_ASSERT(DeepSeek4Backend::staged_layer_major_band_cap(1024, 0) == 1024);
+    TEST_ASSERT(DeepSeek4Backend::staged_layer_major_band_cap(4096, 0) == 4096);
+    TEST_ASSERT(DeepSeek4Backend::staged_layer_major_band_cap(20000, 0) ==
+                DS4_MAX_LAYER_MAJOR_PREFILL_TOKENS);
+    // Below-floor config falls back to the 1024 default.
+    TEST_ASSERT(DeepSeek4Backend::staged_layer_major_band_cap(2, 0) == 1024);
+    // Positive chunk_cap bounds the staged band cleanly, floored at min rows.
+    TEST_ASSERT(DeepSeek4Backend::staged_layer_major_band_cap(0, 640) == 640);
+    TEST_ASSERT(DeepSeek4Backend::staged_layer_major_band_cap(0, 2048) == 1024);
+    TEST_ASSERT(DeepSeek4Backend::staged_layer_major_band_cap(2048, 640) == 640);
+    TEST_ASSERT(DeepSeek4Backend::staged_layer_major_band_cap(2048, 4096) == 2048);
+    TEST_ASSERT(DeepSeek4Backend::staged_layer_major_band_cap(0, 2) ==
+                DS4_MIN_LAYER_MAJOR_PREFILL_TOKENS);
+    std::fprintf(stderr, g_failures ? " done\n" : " ok\n");
+}
+
+static void test_compute_short_prompt_rows() {
+    std::fprintf(stderr, "  test_compute_short_prompt_rows ...");
+    // No override when fitted rows do not exceed the base cap.
+    TEST_ASSERT(DeepSeek4Backend::compute_short_prompt_rows(4096, 4096) == 0);
+    TEST_ASSERT(DeepSeek4Backend::compute_short_prompt_rows(1024, 1024) == 0);
+    TEST_ASSERT(DeepSeek4Backend::compute_short_prompt_rows(1024, 640) == 0);
+    // One-band short prompt enabled when fitted rows exceed base cap (e.g.
+    // long-context 640 cap or vision 1024 cap).
+    TEST_ASSERT(DeepSeek4Backend::compute_short_prompt_rows(640, 4096) == 4096);
+    TEST_ASSERT(DeepSeek4Backend::compute_short_prompt_rows(1024, 4096) == 4096);
+    TEST_ASSERT(DeepSeek4Backend::compute_short_prompt_rows(1024, 2048) == 2048);
+    TEST_ASSERT(DeepSeek4Backend::compute_short_prompt_rows(640, 20000) ==
+                DS4_MAX_LAYER_MAJOR_PREFILL_TOKENS);
+    std::fprintf(stderr, g_failures ? " done\n" : " ok\n");
+}
+
+static void test_ffn_device_join_possible() {
+    std::fprintf(stderr, "  test_ffn_device_join_possible ...");
+    // Full secondary stack, zero streamed experts -> device join allowed.
+    TEST_ASSERT(deepseek4_ffn_device_join_possible(
+        true, /*n_streamed=*/0, true, /*cold_on_gpu=*/true, true,
+        /*n_hot=*/32, /*n_cold=*/384, /*n_expert=*/384, /*split_join=*/false));
+    // Reduced secondary stack without split_owner_device_join -> host combine.
+    TEST_ASSERT(!deepseek4_ffn_device_join_possible(
+        true, /*n_streamed=*/0, true, /*cold_on_gpu=*/true, true,
+        /*n_hot=*/32, /*n_cold=*/352, /*n_expert=*/384, /*split_join=*/false));
+    // Reduced secondary stack with split_owner_device_join and zero streamed -> allowed.
+    TEST_ASSERT(deepseek4_ffn_device_join_possible(
+        true, /*n_streamed=*/0, true, /*cold_on_gpu=*/true, true,
+        /*n_hot=*/32, /*n_cold=*/352, /*n_expert=*/384, /*split_join=*/true));
+    // Any streamed experts on the layer -> MUST disable device join even when
+    // LUCE_DS4_SPLIT_DEVICE_JOIN=1, mirroring eval_ds4_layer_range_hybrid_ffn.
+    TEST_ASSERT(!deepseek4_ffn_device_join_possible(
+        true, /*n_streamed=*/1, true, /*cold_on_gpu=*/true, true,
+        /*n_hot=*/32, /*n_cold=*/351, /*n_expert=*/384, /*split_join=*/true));
+    TEST_ASSERT(!deepseek4_ffn_device_join_possible(
+        true, /*n_streamed=*/12, true, /*cold_on_gpu=*/true, true,
+        /*n_hot=*/32, /*n_cold=*/340, /*n_expert=*/384, /*split_join=*/true));
+    // Non-GPU cold backend or missing stacks -> disabled.
+    TEST_ASSERT(!deepseek4_ffn_device_join_possible(
+        true, /*n_streamed=*/0, true, /*cold_on_gpu=*/false, true,
+        /*n_hot=*/32, /*n_cold=*/352, /*n_expert=*/384, /*split_join=*/true));
+    TEST_ASSERT(!deepseek4_ffn_device_join_possible(
+        true, /*n_streamed=*/0, true, /*cold_on_gpu=*/true, false,
+        /*n_hot=*/32, /*n_cold=*/352, /*n_expert=*/384, /*split_join=*/true));
+    TEST_ASSERT(!deepseek4_ffn_device_join_possible(
+        false, /*n_streamed=*/0, true, /*cold_on_gpu=*/true, true,
+        /*n_hot=*/32, /*n_cold=*/352, /*n_expert=*/384, /*split_join=*/true));
+    std::fprintf(stderr, g_failures ? " done\n" : " ok\n");
+}
+
+static void test_image_prompt_cache_key_and_snapshots() {
+    std::fprintf(stderr, "  test_image_prompt_cache_key_and_snapshots ...");
+
+    // 1x1 RGB PNG fixtures (red vs blue) for end-to-end prepare_images().
+    const std::vector<uint8_t> red_png = {
+        0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d,
+        0x49, 0x48, 0x44, 0x52, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01,
+        0x08, 0x02, 0x00, 0x00, 0x00, 0x90, 0x77, 0x53, 0xde, 0x00, 0x00, 0x00,
+        0x0c, 0x49, 0x44, 0x41, 0x54, 0x78, 0x9c, 0x63, 0xf8, 0xcf, 0xc0, 0x00,
+        0x00, 0x03, 0x01, 0x01, 0x00, 0xc9, 0xfe, 0x92, 0xef, 0x00, 0x00, 0x00,
+        0x00, 0x49, 0x45, 0x4e, 0x44, 0xae, 0x42, 0x60, 0x82
+    };
+    const std::vector<uint8_t> blue_png = {
+        0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d,
+        0x49, 0x48, 0x44, 0x52, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01,
+        0x08, 0x02, 0x00, 0x00, 0x00, 0x90, 0x77, 0x53, 0xde, 0x00, 0x00, 0x00,
+        0x0c, 0x49, 0x44, 0x41, 0x54, 0x78, 0x9c, 0x63, 0x60, 0x60, 0xf8, 0x0f,
+        0x00, 0x01, 0x03, 0x01, 0x00, 0x08, 0x89, 0xc2, 0xec, 0x00, 0x00, 0x00,
+        0x00, 0x49, 0x45, 0x4e, 0x44, 0xae, 0x42, 0x60, 0x82
+    };
+
+    {
+        DeepSeek4BackendConfig cfg;
+        DeepSeek4Backend backend(cfg);
+        backend.image_capable_ = true;
+        backend.w_.n_vocab = 129280;
+
+        const int32_t marker = luce::vision::ImageTokenizerContract{}.marker;
+        std::vector<int32_t> tok_red_1 = {10, 20, marker, 30, 40};
+        std::vector<int32_t> tok_red_2 = tok_red_1;
+        std::vector<int32_t> tok_blue  = tok_red_1;
+        ImagePromptHandle h_red_1, h_red_2, h_blue;
+        std::string err;
+
+        const auto st_red_1 = backend.prepare_images(
+            tok_red_1, {EncodedImage{"image/png", red_png}}, 8192, 256, h_red_1, err);
+        if (st_red_1 != ImagePrepareStatus::busy) {
+            TEST_ASSERT_MSG(st_red_1 == ImagePrepareStatus::ok, err.c_str());
+            TEST_ASSERT(backend.prepare_images(
+                tok_red_2, {EncodedImage{"image/png", red_png}}, 8192, 256, h_red_2, err) ==
+                ImagePrepareStatus::ok);
+            TEST_ASSERT(backend.prepare_images(
+                tok_blue, {EncodedImage{"image/png", blue_png}}, 8192, 256, h_blue, err) ==
+                ImagePrepareStatus::ok);
+            TEST_ASSERT(h_red_1 && h_red_2 && h_blue);
+            TEST_ASSERT(tok_red_1 == tok_red_2);
+            TEST_ASSERT(tok_red_1 == tok_blue);
+            TEST_ASSERT(tok_red_1.size() > 5);
+
+            const auto key_red_1 = h_red_1->cache_key(tok_red_1);
+            const auto key_red_2 = h_red_2->cache_key(tok_red_2);
+            const auto key_blue  = h_blue->cache_key(tok_blue);
+            TEST_ASSERT(key_red_1.size() == tok_red_1.size());
+            TEST_ASSERT(key_red_1 == key_red_2);
+            TEST_ASSERT(key_red_1 != key_blue);
+            // Leading and trailing text tokens remain unchanged.
+            TEST_ASSERT(key_red_1[0] == 10 && key_red_1[1] == 20);
+            TEST_ASSERT(key_red_1[key_red_1.size() - 2] == 30 &&
+                        key_red_1[key_red_1.size() - 1] == 40);
+            TEST_ASSERT(key_blue[0] == 10 && key_blue[1] == 20);
+            TEST_ASSERT(key_blue[key_blue.size() - 2] == 30 &&
+                        key_blue[key_blue.size() - 1] == 40);
+            // Image span positions receive negative image-derived IDs.
+            bool saw_negative = false;
+            for (size_t i = 2; i + 2 < key_red_1.size(); ++i) {
+                TEST_ASSERT(key_red_1[i] < 0);
+                TEST_ASSERT(key_blue[i] < 0);
+                TEST_ASSERT(key_red_1[i] != key_blue[i]);
+                saw_negative = true;
+            }
+            TEST_ASSERT(saw_negative);
+            // Mismatched tokens return an empty key.
+            std::vector<int32_t> wrong = tok_red_1;
+            wrong[0] = 99;
+            TEST_ASSERT(h_red_1->cache_key(wrong).empty());
+        }
+    }
+
+    // RAM snapshots track cache_has_images_ and disable live token delta skips.
+    {
+        DeepSeek4BackendConfig cfg;
+        DeepSeek4Backend backend(cfg);
+        TEST_ASSERT(init_monolithic_snapshot_test_backend(backend));
+        if (backend.cache_.buf && !backend.cache_.layers.empty()) {
+            auto & layer = backend.cache_.layers[0];
+            write_tensor_pattern(layer.raw_kv, 11);
+            write_tensor_pattern(layer.comp_kv, 23);
+            write_tensor_pattern(layer.index_comp_kv, 37);
+            const auto raw_saved = read_tensor_bytes(layer.raw_kv);
+            const auto comp_saved = read_tensor_rows(layer.comp_kv, 2);
+
+            backend.cache_.cur_pos = 8;
+            layer.n_comp = 2;
+            layer.n_index_comp = 2;
+            backend.last_logits_ = {1.0f, 3.0f, 2.0f};
+            backend.last_logits_pos_ = 8;
+            backend.cache_has_images_ = true;
+            backend.live_tokens_ = {1, 2, 3, 4, 5, 6, 7, 8};
+            backend.live_tokens_valid_ = true;
+
+            TEST_ASSERT(backend.snapshot_save(0));
+            TEST_ASSERT(backend.snapshot_aux_[0].has_images);
+            TEST_ASSERT(!backend.snapshot_aux_[0].has_tokens);
+
+            // Clobber live cache with different contents, claiming text tokens match.
+            write_tensor_pattern(layer.raw_kv, 99);
+            write_tensor_pattern(layer.comp_kv, 88);
+            backend.cache_has_images_ = false;
+            backend.live_tokens_ = {1, 2, 3, 4, 5, 6, 7, 8};
+            backend.live_tokens_valid_ = true;
+
+            TEST_ASSERT(backend.snapshot_restore(0));
+            TEST_ASSERT(backend.cache_has_images_);
+            TEST_ASSERT(!backend.live_tokens_valid_);
+            TEST_ASSERT(backend.cache_.cur_pos == 8);
+            TEST_ASSERT(read_tensor_bytes(layer.raw_kv) == raw_saved);
+            TEST_ASSERT(read_tensor_rows(layer.comp_kv, 2) == comp_saved);
+            backend.snapshot_free(0);
+        }
+    }
+
+    std::fprintf(stderr, g_failures ? " done\n" : " ok\n");
+}
+
 int main(int argc, char ** argv) {
 #if defined(GGML_USE_CUDA) || defined(GGML_USE_HIP)
     SharedGpuBackendGuard shared_gpu_guard;
@@ -10129,6 +10325,10 @@ int main(int argc, char ** argv) {
     test_adapter_guard_paths();
     test_target_shard_daemon_validation();
     test_cluster_dense_forward_plan_agreement();
+    test_staged_layer_major_band_cap();
+    test_compute_short_prompt_rows();
+    test_ffn_device_join_possible();
+    test_image_prompt_cache_key_and_snapshots();
 #if defined(GGML_USE_CUDA) || defined(GGML_USE_HIP)
     {
         auto gpu = get_shared_gpu_backend();
