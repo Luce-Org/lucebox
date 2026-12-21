@@ -72,7 +72,9 @@ bool dflash2_select_chains_batched_device(
     int q_len,
     const std::vector<int32_t> & last_tokens,
     std::vector<std::vector<int32_t>> & draft_tokens,
-    const LoraWeights * lora = nullptr);
+    const LoraWeights * lora = nullptr,
+    float logit_scale = 1.0f,
+    float softcap = 0.0f);
 
 // Single-lane variant keeping `draft_hidden` ([n_embd, q_len] f32) on-device
 // into the cached projection + selector graphs (no D2H/H2D round-trip).
@@ -85,7 +87,9 @@ bool dflash2_select_chain_device(
     int q_len,
     int32_t last_tok,
     std::vector<int32_t> & draft_tok,
-    const LoraWeights * lora = nullptr);
+    const LoraWeights * lora = nullptr,
+    float logit_scale = 1.0f,
+    float softcap = 0.0f);
 
 // Selector-scored candidates for DDTree construction (DARTree-style): the
 // same per-position top-k + selector projections as the chain path, kept on

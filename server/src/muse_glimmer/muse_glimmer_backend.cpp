@@ -13,10 +13,13 @@
 #include "luce.h"
 #include "common/sampler.h"
 #include "common/io_utils.h"
+#include "common/cuda_graph_overrides.h"
+#include "common/sampled_verify.h"
 #include "step_graph.h"
 
 #include "ggml-cuda.h"
 #include "ggml-alloc.h"
+#include "ggml-impl.h"
 
 #include <algorithm>
 #include <chrono>
@@ -59,7 +62,7 @@ inline bool use_muse_weight_stack(ggml_backend_t backend) {
         return e ? std::atoi(e) : -1;
     }();
     if (force >= 0) return force != 0;
-    return ggml_backend_cuda_is_rdna4(backend);
+    return ggml_backend_is_cuda(backend);
 }
 
 namespace {
@@ -93,6 +96,91 @@ void set_muse_glimmer_tool_openers(const std::vector<std::vector<int32_t>> & seq
     g_muse_tool_openers = seqs;
 }
 
+// ── Persistent step graph cache ────────────────────────────────────────
+
+enum class MuseStepOutputMode : int {
+    None       = 0,
+    LastLogits = 1,
+    AllLogits  = 2,
+    AllArgmax  = 3,
+};
+
+struct MuseGlimmerBackend::MuseStepGraph {
+    ggml_backend_t backend = nullptr;
+    int n_tokens = 0;
+    int full_view_len = 0;
+    int swa_view_len = 0;
+    bool capture = false;
+    MuseStepOutputMode out_mode = MuseStepOutputMode::None;
+    bool maskless_causal = false;
+    bool use_stacks = false;
+    bool use_4way_qkv = false;
+
+    std::vector<uint8_t> arena;
+    ggml_context * ctx = nullptr;
+    ggml_cgraph * gf = nullptr;
+
+    ggml_tensor * inp = nullptr;
+    ggml_tensor * positions = nullptr;
+    ggml_tensor * kv_idxs = nullptr;
+    ggml_tensor * kv_idxs_swa = nullptr;
+    ggml_tensor * mask_full = nullptr;
+    ggml_tensor * mask_swa = nullptr;
+    ggml_tensor * causal_kv_start = nullptr;
+    std::vector<ggml_tensor *> feat_idxs;
+
+    ggml_tensor * logits = nullptr;
+    ggml_tensor * argmax_t = nullptr;
+
+    std::vector<void *> saved_ptrs;
+
+    ~MuseStepGraph() {
+        retire_cuda_graph_arena(backend, ctx, arena);
+        if (ctx) {
+            ggml_free(ctx);
+            ctx = nullptr;
+        }
+    }
+
+    bool matches(int n, int fv, int sv, bool cap, MuseStepOutputMode om,
+                 bool mc, bool stacks, bool qkv4) const {
+        return n_tokens == n && full_view_len == fv && swa_view_len == sv &&
+               capture == cap && out_mode == om && maskless_causal == mc &&
+               use_stacks == stacks && use_4way_qkv == qkv4;
+    }
+
+    void snapshot_node_ptrs() {
+        if (!gf) return;
+        const int n = ggml_graph_n_nodes(gf);
+        saved_ptrs.resize((size_t)n);
+        for (int i = 0; i < n; ++i) {
+            saved_ptrs[(size_t)i] = ggml_graph_node(gf, i)->data;
+        }
+    }
+
+    bool node_ptrs_changed() const {
+        if (!gf) return true;
+        const int n = ggml_graph_n_nodes(gf);
+        if (saved_ptrs.size() != (size_t)n) return true;
+        for (int i = 0; i < n; ++i) {
+            if (saved_ptrs[(size_t)i] != ggml_graph_node(gf, i)->data) return true;
+        }
+        return false;
+    }
+};
+
+void MuseGlimmerBackend::clear_step_graphs() {
+    active_step_graph_ = nullptr;
+    last_step_graph_ = nullptr;
+    step_graphs_.clear();
+    if (shared_step_alloc_) {
+        ggml_gallocr_free(shared_step_alloc_);
+        shared_step_alloc_ = nullptr;
+    }
+    step_io_stage_.release();
+    draft_io_stage_.release();
+}
+
 // ── Cache management ───────────────────────────────────────────────────
 
 bool create_muse_glimmer_cache(ggml_backend_t backend, const MuseGlimmerWeights & w,
@@ -107,15 +195,27 @@ bool create_muse_glimmer_cache(ggml_backend_t backend, const MuseGlimmerWeights 
     out.ctx = ggml_init(ip);
     if (!out.ctx) return false;
 
-    const ggml_type half_type = w.compute_type;
+    // Hybrid KV: keep SWA layers in F16 for high DFlash acceptance while
+    // allowing global layers (il%4==3) to use Q8_0 (or whatever w.compute_type is).
+    const bool hybrid = std::getenv("LUCE_MUSE_KV_HYBRID")
+        ? (std::atoi(std::getenv("LUCE_MUSE_KV_HYBRID")) != 0)
+        : (w.compute_type == GGML_TYPE_Q8_0);
+    const ggml_type swa_type = hybrid ? GGML_TYPE_F16 : w.compute_type;
+    const ggml_type global_type = w.compute_type;
+    const int swa_cap = std::min(max_ctx, std::max(w.swa_window + 512, 2560));
 
+    out.swa_cap = swa_cap;
+    out.type_k_swa = swa_type;
+    out.type_k_global = global_type;
     out.k.resize(n_layer);
     out.v.resize(n_layer);
     for (int il = 0; il < n_layer; ++il) {
-        // Position-major KV cache (like llama.cpp's merged-dim layout):
-        // each position holds all KV heads contiguously: [D * Hk, max_ctx].
-        out.k[il] = ggml_new_tensor_2d(out.ctx, half_type, D * Hk, max_ctx);
-        out.v[il] = ggml_new_tensor_2d(out.ctx, half_type, D * Hk, max_ctx);
+        const bool is_swa = (il < (int)w.layers.size()) ? w.layers[il].is_swa : (il % 4 != 3);
+        const int cap = is_swa ? swa_cap : max_ctx;
+        const ggml_type t = is_swa ? swa_type : global_type;
+        // Position-major KV cache: each position holds all KV heads contiguously.
+        out.k[il] = ggml_new_tensor_2d(out.ctx, t, D * Hk, cap);
+        out.v[il] = ggml_new_tensor_2d(out.ctx, t, D * Hk, cap);
     }
 
     out.buf = ggml_backend_alloc_ctx_tensors(out.ctx, backend);
@@ -124,6 +224,7 @@ bool create_muse_glimmer_cache(ggml_backend_t backend, const MuseGlimmerWeights 
         out.ctx = nullptr;
         return false;
     }
+    ggml_backend_buffer_clear(out.buf, 0);
 
     out.cur_pos = 0;
     out.max_ctx = max_ctx;
@@ -156,7 +257,9 @@ bool create_muse_glimmer_target_feat(ggml_backend_t backend, MuseGlimmerCache & 
     if (!cache.feat_ctx) return false;
 
     const int fc_in = n_capture_layers * hidden_size;
-    cache.target_feat = ggml_new_tensor_2d(cache.feat_ctx, GGML_TYPE_F32, fc_in, cap);
+    // BF16 cuts feature ring memory and bandwidth in half (545 MB -> 272 MB).
+    const ggml_type feat_type = std::getenv("LUCE_MUSE_FEAT_F32") ? GGML_TYPE_F32 : GGML_TYPE_BF16;
+    cache.target_feat = ggml_new_tensor_2d(cache.feat_ctx, feat_type, fc_in, cap);
     ggml_set_name(cache.target_feat, "muse_glimmer_target_feat");
     cache.feat_buf = ggml_backend_alloc_ctx_tensors(cache.feat_ctx, backend);
     if (!cache.feat_buf) {
@@ -174,6 +277,12 @@ void free_muse_glimmer_snapshot(MuseGlimmerSnapshot & s) {
     if (s.ctx) { ggml_free(s.ctx); s.ctx = nullptr; }
     s.k_snap.clear();
     s.v_snap.clear();
+    s.feat_snap = nullptr;
+    s.swa_rows = 0;
+    s.feat_rows = 0;
+    s.tokens.clear();
+    s.last_logits.clear();
+    s.last_tok = -1;
     s.cur_pos = 0;
 }
 
@@ -213,14 +322,9 @@ bool MuseGlimmerBackend::init() {
             std::fprintf(stderr, "[muse-glimmer] cache-type-k/v must match; using F16\n");
             w_.compute_type = GGML_TYPE_F16;
         } else if (requested == GGML_TYPE_Q8_0) {
-            if (std::getenv("LUCE_MUSE_Q8_KV")) {
-                w_.compute_type = GGML_TYPE_Q8_0;
-            } else {
-                // Q8_0 KV is supported, but on RDNA4 it lowers DFlash draft
-                // acceptance enough to lose decode speed (F16 ~114 tok/s vs
-                // Q8 ~95 on the same prompt). Opt in with LUCE_MUSE_Q8_KV=1.
-                w_.compute_type = GGML_TYPE_F16;
-            }
+            // Hybrid KV (F16 SWA ring + Q8_0 global) preserves DFlash acceptance
+            // while cutting global snapshot & bandwidth in half.
+            w_.compute_type = GGML_TYPE_Q8_0;
         } else if (requested == GGML_TYPE_F16) {
             w_.compute_type = GGML_TYPE_F16;
         } else if (requested != GGML_TYPE_COUNT) {
@@ -278,6 +382,8 @@ void MuseGlimmerBackend::print_ready_banner() const {
 bool MuseGlimmerBackend::park(ParkTarget target) {
     if (target == ParkTarget::TargetModel || target == ParkTarget::All) {
         if (!parked_) {
+            snapshot_flush_deferred();
+            clear_step_graphs();
             if (w_.buf) {
                 ggml_backend_buffer_free(w_.buf);
                 w_.buf = nullptr;
@@ -320,7 +426,13 @@ bool MuseGlimmerBackend::load_decode_draft() {
     }
 
     const int draft_gpu = (cfg_.draft_gpu >= 0) ? cfg_.draft_gpu : cfg_.device.gpu;
-    draft_backend_ = ggml_backend_cuda_init(draft_gpu);
+    if (draft_gpu == cfg_.device.gpu && backend_) {
+        draft_backend_ = backend_;
+        owns_draft_backend_ = false;
+    } else {
+        draft_backend_ = ggml_backend_cuda_init(draft_gpu);
+        owns_draft_backend_ = true;
+    }
     if (!draft_backend_) {
         std::fprintf(stderr, "[muse-glimmer] draft backend init failed (gpu=%d)\n",
                      draft_gpu);
@@ -329,8 +441,11 @@ bool MuseGlimmerBackend::load_decode_draft() {
     if (!load_draft_gguf(*cfg_.draft_path, draft_backend_, dw_, nullptr)) {
         std::fprintf(stderr, "[muse-glimmer] draft load failed: %s\n",
                      luce_last_error());
-        ggml_backend_free(draft_backend_);
+        if (owns_draft_backend_) {
+            ggml_backend_free(draft_backend_);
+        }
         draft_backend_ = nullptr;
+        owns_draft_backend_ = true;
         return false;
     }
 
@@ -398,12 +513,26 @@ bool MuseGlimmerBackend::load_decode_draft() {
     }
 
     const int mirror_cap = std::min(cfg_.draft_ctx_max, feat_cap);
-    if (!draft_feature_mirror_init(feature_mirror_, draft_backend_,
-                                   draft_gpu, cfg_.device.gpu, mirror_cap,
-                                   n_capture, w_.n_embd)) {
-        std::fprintf(stderr, "[muse-glimmer] feature mirror init failed\n");
-        free_decode_draft();
-        return false;
+    if (draft_gpu == cfg_.device.gpu && cache_.target_feat) {
+        // Same GPU: share target_feat directly to avoid duplicate ring + sync copies.
+        feature_mirror_ = {};
+        feature_mirror_.target_feat     = cache_.target_feat;
+        feature_mirror_.cap             = cache_.target_feat_cap;
+        feature_mirror_.n_target_layers = n_capture;
+        feature_mirror_.hidden_size     = w_.n_embd;
+        feature_mirror_.device          = draft_gpu;
+        feature_mirror_.target_device   = cfg_.device.gpu;
+        feature_mirror_.storage_type    = cache_.target_feat->type;
+        feature_mirror_owning_          = false;
+    } else {
+        feature_mirror_owning_ = true;
+        if (!draft_feature_mirror_init(feature_mirror_, draft_backend_,
+                                       draft_gpu, cfg_.device.gpu, mirror_cap,
+                                       n_capture, w_.n_embd)) {
+            std::fprintf(stderr, "[muse-glimmer] feature mirror init failed\n");
+            free_decode_draft();
+            return false;
+        }
     }
 
     delete dflash_target_;
@@ -415,10 +544,16 @@ bool MuseGlimmerBackend::load_decode_draft() {
 }
 
 void MuseGlimmerBackend::free_decode_draft() {
+    clear_step_graphs();
     draft_kv_free(draft_kv_);
     delete dflash_target_;
     dflash_target_ = nullptr;
-    draft_feature_mirror_free(feature_mirror_);
+    if (feature_mirror_owning_) {
+        draft_feature_mirror_free(feature_mirror_);
+    } else {
+        feature_mirror_ = {};
+        feature_mirror_owning_ = true;
+    }
     if (cache_.feat_buf) {
         ggml_backend_buffer_free(cache_.feat_buf); cache_.feat_buf = nullptr;
     }
@@ -427,8 +562,11 @@ void MuseGlimmerBackend::free_decode_draft() {
     cache_.target_feat_cap = 0;
     if (dw_.ctx) free_draft_weights(dw_);
     if (draft_backend_) {
-        ggml_backend_free(draft_backend_);
+        if (owns_draft_backend_) {
+            ggml_backend_free(draft_backend_);
+        }
         draft_backend_ = nullptr;
+        owns_draft_backend_ = true;
     }
 }
 
@@ -440,7 +578,9 @@ bool MuseGlimmerBackend::do_step(const float * embed, int n_tokens, int kv_start
                                  std::vector<float> & out_logits,
                                  int capture_base,
                                  std::vector<float> * all_logits,
-                                 std::vector<int32_t> * all_argmax) {
+                                 std::vector<int32_t> * all_argmax,
+                                 bool need_logits,
+                                 bool skip_host_logits_readback) {
     const bool step_debug = std::getenv("LUCE_MUSE_STEP_DEBUG") != nullptr;
     auto t_step0 = std::chrono::steady_clock::now();
     const int hidden = w_.n_embd;
@@ -453,349 +593,407 @@ bool MuseGlimmerBackend::do_step(const float * embed, int n_tokens, int kv_start
     const bool maskless_causal = n_tokens >= 2 && maskless_causal_;
     const bool norm_unfused = !norm_fuse_;
     const bool use_weight_stacks = use_muse_weight_stack(backend_);
+    static const bool env_qkv_4way = [] {
+        const char * e = std::getenv("LUCE_MUSE_QKV_4WAY");
+        return e ? std::atoi(e) != 0 : true;
+    }();
+    static const bool no_graphs = std::getenv("LUCE_MUSE_NO_GRAPHS") != nullptr;
+    static const int capture_shift = [] {
+        const char * s = std::getenv("LUCE_MUSE_CAPTURE_SHIFT");
+        return s ? std::atoi(s) : -1;
+    }();
+    static const bool reverse_capture = std::getenv("LUCE_MUSE_CAPTURE_REVERSE") != nullptr;
+
     bool used_full = false, used_swa = false;
-    for (const auto & L : w_.layers) {
-        if (L.is_swa) used_swa = true; else used_full = true;
+    int full_max_cap = cache_.max_ctx;
+    for (int il = 0; il < w_.n_layer; ++il) {
+        if (w_.layers[il].is_swa) used_swa = true;
+        else {
+            used_full = true;
+            if (il < (int)cache_.k.size() && cache_.k[il]) {
+                full_max_cap = (int)cache_.k[il]->ne[1];
+            }
+        }
     }
 
-    // DFlash capture adds one copy (plus its views) per token per capture
-    // layer; size the graph and tensor/metadata arena for the largest
-    // prefill chunk instead of a fixed 8192-node cap.
-    const size_t n_capture_active = (capture_base >= 0 && cache_.target_feat)
-        ? cache_.capture_layer_ids.size() : 0;
-    const size_t capture_nodes = n_capture_active * (size_t)n_tokens * 3;
-    const size_t graph_nodes = 8192 + capture_nodes + 1024;
-    const size_t tensor_count = 16384 + capture_nodes;
-    ggml_init_params ip{};
-    ip.mem_size = ggml_tensor_overhead() * tensor_count
-                  + ggml_graph_overhead_custom(graph_nodes, false)
-                  + 256 * 1024;
-    ip.no_alloc = true;
-    ggml_context * ctx = ggml_init(ip);
-    if (!ctx) return false;
+    const int swa_cap = cache_.swa_cap > 0 ? cache_.swa_cap : cache_.max_ctx;
+    const int swa_view_len = (kv_len <= swa_cap)
+        ? std::min(swa_cap, muse_causal_kv_bucket(kv_len))
+        : swa_cap;
+    const int full_view_len = std::min(muse_causal_kv_bucket(kv_len), full_max_cap);
+    const bool want_capture = (capture_base >= 0 && cache_.target_feat != nullptr);
+    const bool argmax_only = (all_argmax && !all_logits);
+    MuseStepOutputMode out_mode = MuseStepOutputMode::None;
+    if (argmax_only) out_mode = MuseStepOutputMode::AllArgmax;
+    else if (all_logits) out_mode = MuseStepOutputMode::AllLogits;
+    else if (need_logits) out_mode = MuseStepOutputMode::LastLogits;
 
-    ggml_cgraph * gf = ggml_new_graph_custom(ctx, graph_nodes, false);
+    MuseStepGraph * sg = nullptr;
+    for (size_t i = 0; i < step_graphs_.size(); ++i) {
+        if (step_graphs_[i]->matches(n_tokens, full_view_len, swa_view_len,
+                                     want_capture, out_mode, maskless_causal,
+                                     use_weight_stacks, env_qkv_4way)) {
+            sg = step_graphs_[i].get();
+            if (i + 1 < step_graphs_.size()) {
+                auto u = std::move(step_graphs_[i]);
+                step_graphs_.erase(step_graphs_.begin() + (ptrdiff_t)i);
+                step_graphs_.push_back(std::move(u));
+            }
+            break;
+        }
+    }
 
-    ggml_tensor * inp = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, hidden, n_tokens);
-    ggml_set_name(inp, "inp_embed");
-    ggml_set_input(inp);
-    ggml_tensor * cur = inp;
+    const int n_cap = (int)cache_.capture_layer_ids.size();
+    const int feat_cap = cache_.target_feat_cap;
 
-    // Initial embedding RMS norm (llama.cpp muse-glimmer: build_norm with no
-    // weight right after build_inp_embd).
-    cur = ggml_rms_norm(ctx, cur, kPreNormEps);
+    if (!sg) {
+        auto built = std::make_unique<MuseStepGraph>();
+        built->backend = backend_;
+        built->n_tokens = n_tokens;
+        built->full_view_len = full_view_len;
+        built->swa_view_len = swa_view_len;
+        built->capture = want_capture;
+        built->out_mode = out_mode;
+        built->maskless_causal = maskless_causal;
+        built->use_stacks = use_weight_stacks;
+        built->use_4way_qkv = env_qkv_4way;
 
-    ggml_tensor * positions = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, n_tokens);
-    ggml_set_name(positions, "positions");
-    ggml_set_input(positions);
-    ggml_tensor * kv_idxs = ggml_new_tensor_1d(ctx, GGML_TYPE_I64, n_tokens);
-    ggml_set_name(kv_idxs, "kv_idxs");
-    ggml_set_input(kv_idxs);
+        const size_t capture_nodes = want_capture ? (size_t)n_cap * 16 : 0;
+        const size_t graph_nodes = 8192 + capture_nodes + 1024;
+        const size_t tensor_count = 16384 + capture_nodes;
+        const size_t arena_size = ggml_tensor_overhead() * tensor_count
+                                + ggml_graph_overhead_custom(graph_nodes, false)
+                                + 256 * 1024;
+        built->arena.assign(arena_size, 0);
+        ggml_init_params ip{};
+        ip.mem_size = built->arena.size();
+        ip.mem_buffer = built->arena.data();
+        ip.no_alloc = true;
+        ggml_context * ctx = ggml_init(ip);
+        if (!ctx) return false;
+        built->ctx = ctx;
 
-    // Attention masks.
-    // Full-attention layers: maskless causal (RDNA WMMA 'CAUS' contract) when
-    // supported, else a per-step causal mask.
-    // SWA layers: only the trailing sliding window is ever visible, so the
-    // graph reads a window-sized K/V view instead of the whole cache. For a
-    // single query token in that view every column is visible: no mask.
-    const int swa_key_start = std::max(0, kv_start - win + 1);
-    const int swa_view_len  = kv_len - swa_key_start;
-    ggml_tensor * mask_full = nullptr;
-    ggml_tensor * mask_swa  = nullptr;
-    ggml_tensor * causal_kv_start = nullptr;
-    if (n_tokens > 1) {
+        ggml_cgraph * gf = ggml_new_graph_custom(ctx, graph_nodes, false);
+        built->gf = gf;
+
+        built->inp = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, hidden, n_tokens);
+        ggml_set_name(built->inp, "inp_embed");
+        ggml_set_input(built->inp);
+        ggml_tensor * cur = ggml_rms_norm(ctx, built->inp, kPreNormEps);
+
+        built->positions = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, n_tokens);
+        ggml_set_name(built->positions, "positions");
+        ggml_set_input(built->positions);
+        built->kv_idxs = ggml_new_tensor_1d(ctx, GGML_TYPE_I64, n_tokens);
+        ggml_set_name(built->kv_idxs, "kv_idxs");
+        ggml_set_input(built->kv_idxs);
+        built->kv_idxs_swa = ggml_new_tensor_1d(ctx, GGML_TYPE_I64, n_tokens);
+        ggml_set_name(built->kv_idxs_swa, "kv_idxs_swa");
+        ggml_set_input(built->kv_idxs_swa);
+
         if (!maskless_causal && used_full) {
-            mask_full = ggml_new_tensor_2d(ctx, GGML_TYPE_F16, kv_len, n_tokens);
-            ggml_set_name(mask_full, "mask_full");
-            ggml_set_input(mask_full);
+            built->mask_full = ggml_new_tensor_2d(ctx, GGML_TYPE_F16, full_view_len, n_tokens);
+            ggml_set_name(built->mask_full, "mask_full");
+            ggml_set_input(built->mask_full);
         }
         if (used_swa) {
-            mask_swa = ggml_new_tensor_2d(ctx, GGML_TYPE_F16, swa_view_len, n_tokens);
-            ggml_set_name(mask_swa, "mask_swa");
-            ggml_set_input(mask_swa);
+            built->mask_swa = ggml_new_tensor_2d(ctx, GGML_TYPE_F16, swa_view_len, n_tokens);
+            ggml_set_name(built->mask_swa, "mask_swa");
+            ggml_set_input(built->mask_swa);
         }
-    }
-    if (maskless_causal) {
-        causal_kv_start = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, 1);
-        ggml_set_name(causal_kv_start, "causal_kv_start");
-        ggml_set_input(causal_kv_start);
-    }
+        if (maskless_causal) {
+            built->causal_kv_start = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, 1);
+            ggml_set_name(built->causal_kv_start, "causal_kv_start");
+            ggml_set_input(built->causal_kv_start);
+        }
 
-    for (int il = 0; il < w_.n_layer; ++il) {
-        const auto & L = w_.layers[il];
+        ggml_tensor * feat_rows = nullptr;
+        if (want_capture && cache_.target_feat && n_cap > 0 && feat_cap > 0) {
+            const size_t felt = ggml_element_size(cache_.target_feat);
+            feat_rows = ggml_view_2d(ctx, cache_.target_feat, hidden,
+                                     (int64_t)n_cap * feat_cap,
+                                     (size_t)hidden * felt, 0);
+            built->feat_idxs.assign((size_t)n_cap, nullptr);
+        }
 
-        // DFlash feature capture: pre-layer residual into the ring.
-        if (capture_base >= 0 && cache_.target_feat) {
-            for (int k = 0; k < (int)cache_.capture_layer_ids.size(); ++k) {
-                static const int capture_shift = [] {
-                    const char * s = std::getenv("LUCE_MUSE_CAPTURE_SHIFT");
-                    // The capture at the top of layer il holds the residual
-                    // after layer il-1; feeding the layer one earlier than the
-                    // raw target_layers list lifts draft acceptance (measured
-                    // on the R9700: 7 vs 8 steps on a number list, 13 vs 14 on
-                    // code). LUCE_MUSE_CAPTURE_SHIFT=0 restores the raw list.
-                    return s ? std::atoi(s) : -1;
-                }();
-                if (cache_.capture_layer_ids[k] + capture_shift != il) continue;
-                const size_t elt = ggml_element_size(cache_.target_feat);
-                const size_t col_stride = cache_.target_feat->nb[1];
-                const int cap = cache_.target_feat_cap;
-                ggml_tensor * cur_2d = ggml_reshape_2d(ctx, cur, hidden, n_tokens);
-                static const bool reverse_capture = std::getenv("LUCE_MUSE_CAPTURE_REVERSE") != nullptr;
-                const int feat_slot = reverse_capture
-                    ? (int)cache_.capture_layer_ids.size() - 1 - k : k;
-                // Bulk-copy contiguous ring segments (1-2 nodes per layer)
-                // instead of one cpy node per token: a prefill chunk used to
-                // emit 5*n_tokens separate copy launches/nodes.
-                int done = 0;
-                while (done < n_tokens) {
-                    const int slot = (capture_base + done) % cap;
-                    const int seg = std::min(n_tokens - done, cap - slot);
-                    const size_t dst_off = (size_t)slot * col_stride
-                                         + (size_t)feat_slot * hidden * elt;
-                    ggml_tensor * dst = ggml_view_2d(ctx, cache_.target_feat,
-                                                     hidden, seg, col_stride, dst_off);
-                    ggml_tensor * src = ggml_view_2d(ctx, cur_2d, hidden, seg,
-                                                     cur_2d->nb[1],
-                                                     (size_t)done * cur_2d->nb[1]);
-                    ggml_build_forward_expand(gf, ggml_cpy(ctx, src, dst));
-                    done += seg;
+        const int64_t q_dim = (int64_t)H * D;
+        const int64_t kv_dim = (int64_t)Hk * D;
+
+        for (int il = 0; il < w_.n_layer; ++il) {
+            const auto & L = w_.layers[il];
+
+            if (feat_rows) {
+                for (int k = 0; k < n_cap; ++k) {
+                    if (cache_.capture_layer_ids[k] + capture_shift != il) continue;
+                    ggml_tensor * fi = ggml_new_tensor_1d(ctx, GGML_TYPE_I64, n_tokens);
+                    char fname[48];
+                    std::snprintf(fname, sizeof(fname), "feat_idxs_%d", k);
+                    ggml_set_name(fi, fname);
+                    ggml_set_input(fi);
+                    built->feat_idxs[(size_t)k] = fi;
+                    ggml_tensor * cur_2d = ggml_reshape_2d(ctx, cur, hidden, n_tokens);
+                    ggml_build_forward_expand(gf, ggml_set_rows(ctx, feat_rows, cur_2d, fi));
+                    break;
                 }
-                break;
+            }
+
+            ggml_tensor * normed = mg_norm_mul(ctx, cur, L.attn_norm, kPreNormEps, norm_unfused);
+            ggml_tensor * Q = nullptr;
+            ggml_tensor * gate = nullptr;
+            ggml_tensor * K = nullptr;
+            ggml_tensor * V = nullptr;
+
+            const bool use_4way = use_weight_stacks && env_qkv_4way && L.wq_gate_kv &&
+                ggml_backend_cuda_row_stack_inexact(backend_, L.wq_gate_kv, q_dim, n_tokens) == nullptr &&
+                ggml_backend_cuda_row_stack_inexact(backend_, L.wq_gate_kv, kv_dim, n_tokens) == nullptr;
+            if (use_4way) {
+                ggml_tensor * qgkv = ggml_mul_mat(ctx, L.wq_gate_kv, normed);
+                const size_t elt = ggml_element_size(qgkv);
+                Q = ggml_view_3d(ctx, qgkv, D, H, n_tokens, (size_t)D * elt, qgkv->nb[1], 0);
+                ggml_tensor * gate_view = ggml_view_2d(ctx, qgkv, q_dim, n_tokens, qgkv->nb[1],
+                                                       (size_t)q_dim * elt);
+                gate = ggml_cont_2d(ctx, gate_view, q_dim, n_tokens);
+                K = ggml_view_3d(ctx, qgkv, D, Hk, n_tokens, (size_t)D * elt, qgkv->nb[1],
+                                 (size_t)(2 * q_dim) * elt);
+                V = ggml_view_3d(ctx, qgkv, D, Hk, n_tokens, (size_t)D * elt, qgkv->nb[1],
+                                 (size_t)(2 * q_dim + kv_dim) * elt);
+            } else {
+                if (use_weight_stacks && L.wq_gate &&
+                    ggml_backend_cuda_row_stack_inexact(backend_, L.wq_gate, q_dim, n_tokens) == nullptr) {
+                    ggml_tensor * qg = ggml_mul_mat(ctx, L.wq_gate, normed);
+                    const size_t elt = ggml_element_size(qg);
+                    Q = ggml_view_3d(ctx, qg, D, H, n_tokens, (size_t)D * elt, qg->nb[1], 0);
+                    ggml_tensor * gate_view = ggml_view_2d(ctx, qg, q_dim, n_tokens, qg->nb[1],
+                                                           (size_t)q_dim * elt);
+                    gate = ggml_cont_2d(ctx, gate_view, q_dim, n_tokens);
+                } else {
+                    Q = ggml_reshape_3d(ctx, ggml_mul_mat(ctx, L.wq, normed), D, H, n_tokens);
+                    gate = ggml_mul_mat(ctx, L.wqkv_gate, normed);
+                }
+                if (use_weight_stacks && L.wkv &&
+                    ggml_backend_cuda_row_stack_inexact(backend_, L.wkv, kv_dim, n_tokens) == nullptr) {
+                    ggml_tensor * kv = ggml_mul_mat(ctx, L.wkv, normed);
+                    const size_t elt = ggml_element_size(kv);
+                    K = ggml_view_3d(ctx, kv, D, Hk, n_tokens, (size_t)D * elt, kv->nb[1], 0);
+                    V = ggml_view_3d(ctx, kv, D, Hk, n_tokens, (size_t)D * elt, kv->nb[1],
+                                     (size_t)kv_dim * elt);
+                } else {
+                    K = ggml_reshape_3d(ctx, ggml_mul_mat(ctx, L.wk, normed), D, Hk, n_tokens);
+                    V = ggml_reshape_3d(ctx, ggml_mul_mat(ctx, L.wv, normed), D, Hk, n_tokens);
+                }
+            }
+
+            Q = mg_norm_mul(ctx, Q, L.q_norm, kPreNormEps, norm_unfused);
+            K = mg_norm_mul(ctx, K, L.k_norm, kPreNormEps, norm_unfused);
+
+            if (L.is_swa) {
+                Q = ggml_rope_ext(ctx, Q, built->positions, nullptr,
+                                  D, GGML_ROPE_TYPE_NORMAL, 0,
+                                  w_.rope_theta, 1.0f, 0.0f, 1.0f, 0.0f, 0.0f);
+                K = ggml_rope_ext(ctx, K, built->positions, nullptr,
+                                  D, GGML_ROPE_TYPE_NORMAL, 0,
+                                  w_.rope_theta, 1.0f, 0.0f, 1.0f, 0.0f, 0.0f);
+            }
+
+            ggml_tensor * K2d = ggml_view_2d(ctx, K, D * Hk, n_tokens, K->nb[2], 0);
+            ggml_tensor * V2d = ggml_view_2d(ctx, V, D * Hk, n_tokens, V->nb[2], 0);
+            ggml_tensor * layer_kv_idxs = L.is_swa ? built->kv_idxs_swa : built->kv_idxs;
+            ggml_build_forward_expand(gf, ggml_set_rows(ctx, cache_.k[il], K2d, layer_kv_idxs));
+            ggml_build_forward_expand(gf, ggml_set_rows(ctx, cache_.v[il], V2d, layer_kv_idxs));
+
+            const int view_len = L.is_swa ? swa_view_len : full_view_len;
+            const size_t kv_row_bytes = ggml_row_size(cache_.k[il]->type, D * Hk);
+            const size_t head_bytes   = ggml_row_size(cache_.k[il]->type, D);
+            ggml_tensor * K_full = ggml_view_3d(ctx, cache_.k[il], D, view_len, Hk,
+                                                 kv_row_bytes, head_bytes, 0);
+            ggml_tensor * V_full = ggml_view_3d(ctx, cache_.v[il], D, view_len, Hk,
+                                                 kv_row_bytes, head_bytes, 0);
+
+            ggml_tensor * Qfa = ggml_permute(ctx, Q, 0, 2, 1, 3);
+            const bool layer_maskless = maskless_causal && !L.is_swa;
+            ggml_tensor * mask = L.is_swa ? built->mask_swa : built->mask_full;
+            ggml_tensor * attn = ggml_flash_attn_ext(
+                ctx, Qfa, K_full, V_full,
+                layer_maskless ? nullptr : mask,
+                1.0f / std::sqrt((float)D), 0.0f, 0.0f);
+            if (layer_maskless) {
+                attn->op_params[4] = 0x43415553;
+                attn->op_params[5] = 0;
+                attn->src[6] = built->causal_kv_start;
+            }
+            ggml_tensor * attn_2d = ggml_reshape_2d(ctx, attn, q_dim, n_tokens);
+            gate = ggml_sigmoid(ctx, gate);
+            attn_2d = ggml_mul(ctx, attn_2d, gate);
+
+            ggml_tensor * attn_out = ggml_mul_mat(ctx, L.wo, attn_2d);
+            ggml_tensor * post = mg_norm_mul(ctx, attn_out, L.attn_post_norm, kPostNormEps, norm_unfused);
+            ggml_tensor * ffn_inp = ggml_add(ctx, post, cur);
+            ggml_tensor * ffn_in = mg_norm_mul(ctx, ffn_inp, L.ffn_norm, kPreNormEps, norm_unfused);
+
+            ggml_tensor * ffn_act = nullptr;
+            if (use_weight_stacks && L.ffn_gate_up &&
+                ggml_backend_cuda_row_stack_inexact(backend_, L.ffn_gate_up,
+                                                    (int64_t)w_.n_ff, n_tokens) == nullptr) {
+                const int64_t n_ff = (int64_t)L.ffn_gate->ne[1];
+                ggml_tensor * gu = ggml_mul_mat(ctx, L.ffn_gate_up, ffn_in);
+                ggml_tensor * gate_v = ggml_view_2d(ctx, gu, n_ff, n_tokens, gu->nb[1], 0);
+                ggml_tensor * up_v = ggml_view_2d(ctx, gu, n_ff, n_tokens, gu->nb[1],
+                                                  (size_t)n_ff * ggml_element_size(gu));
+                ffn_act = ggml_swiglu_split(ctx, gate_v, up_v);
+            } else {
+                ggml_tensor * gate_f = ggml_mul_mat(ctx, L.ffn_gate, ffn_in);
+                ggml_tensor * up = ggml_mul_mat(ctx, L.ffn_up, ffn_in);
+                ffn_act = ggml_glu_split(ctx, gate_f, up, GGML_GLU_OP_SWIGLU);
+            }
+            ggml_tensor * ffn_out = ggml_mul_mat(ctx, L.ffn_down, ffn_act);
+            ggml_tensor * ffn_post = mg_norm_mul(ctx, ffn_out, L.ffn_post_norm, kPostNormEps, norm_unfused);
+            cur = ggml_add(ctx, ffn_inp, ffn_post);
+        }
+
+        if (out_mode != MuseStepOutputMode::None) {
+            ggml_tensor * last_hidden = (n_tokens > 1 && out_mode == MuseStepOutputMode::LastLogits)
+                ? ggml_view_2d(ctx, cur, hidden, 1, cur->nb[1], (size_t)(n_tokens - 1) * cur->nb[1])
+                : cur;
+            ggml_tensor * normed_out = mg_norm_mul(ctx, last_hidden, w_.out_norm, kPreNormEps, norm_unfused);
+            ggml_tensor * logits = ggml_mul_mat(ctx, w_.output, normed_out);
+            if (out_mode != MuseStepOutputMode::AllArgmax) {
+                if (w_.logit_scale != 1.0f) logits = ggml_scale(ctx, logits, w_.logit_scale);
+                if (w_.softcap > 0.0f) {
+                    logits = ggml_scale(ctx, logits, 1.0f / w_.softcap);
+                    logits = ggml_tanh(ctx, logits);
+                    logits = ggml_scale(ctx, logits, w_.softcap);
+                }
+            }
+            ggml_set_output(logits);
+            ggml_set_name(logits, "logits");
+            built->logits = logits;
+            if (out_mode == MuseStepOutputMode::AllArgmax) {
+                ggml_tensor * argmax_t = ggml_argmax(ctx, logits);
+                ggml_set_name(argmax_t, "argmax_logits");
+                ggml_set_output(argmax_t);
+                built->argmax_t = argmax_t;
+                ggml_build_forward_expand(gf, argmax_t);
+            } else {
+                ggml_build_forward_expand(gf, logits);
             }
         }
 
-        ggml_tensor * normed = mg_norm_mul(ctx, cur, L.attn_norm, kPreNormEps, norm_unfused);
-        // Gate input is the post-attn-norm hidden state (llama.cpp muse-glimmer).
-        ggml_tensor * attn_inp = normed;
-
-        ggml_tensor * Q = nullptr;
-        ggml_tensor * gate = nullptr;
-        // Packed Q|gate projection (the Qwen3.8-27B Q||gate weight): one GEMM
-        // over the adjacent wq|wqkv_gate rows on RDNA4 at verify widths where
-        // the backend computes each output row independently of the row count.
-        if (use_weight_stacks && L.wq_gate &&
-            ggml_backend_cuda_row_stack_inexact(backend_, L.wq_gate,
-                                                (int64_t) H * D, n_tokens) == nullptr) {
-            ggml_tensor * qg = ggml_mul_mat(ctx, L.wq_gate, normed);  // [2*q_dim, n_tokens]
-            Q = ggml_view_3d(ctx, qg, D, H, n_tokens,
-                             (size_t) D * ggml_element_size(qg), qg->nb[1], 0);
-            ggml_tensor * gate_view = ggml_view_2d(
-                ctx, qg, (int64_t) H * D, n_tokens, qg->nb[1],
-                (size_t) ((int64_t) H * D) * ggml_element_size(qg));
-            gate = ggml_cont_2d(ctx, gate_view, (int64_t) H * D, n_tokens);
-        } else {
-            Q = ggml_mul_mat(ctx, L.wq, normed);
-            Q = ggml_reshape_3d(ctx, Q, D, H, n_tokens);
-            gate = ggml_mul_mat(ctx, L.wqkv_gate, attn_inp);
+        if (!shared_step_alloc_) {
+            shared_step_alloc_ = ggml_gallocr_new(ggml_backend_get_default_buffer_type(backend_));
+            if (!shared_step_alloc_) return false;
         }
-
-        ggml_tensor * K = ggml_mul_mat(ctx, L.wk, normed);
-        ggml_tensor * V = ggml_mul_mat(ctx, L.wv, normed);
-
-        K = ggml_reshape_3d(ctx, K, D, Hk, n_tokens);
-        V = ggml_reshape_3d(ctx, V, D, Hk, n_tokens);
-
-        Q = mg_norm_mul(ctx, Q, L.q_norm, kPreNormEps, norm_unfused);
-        K = mg_norm_mul(ctx, K, L.k_norm, kPreNormEps, norm_unfused);
-
-        // RoPE only on sliding-window layers; full-attention layers have
-        // rope_pattern=0 in llama.cpp's muse-glimmer (no positional encoding).
-        if (L.is_swa) {
-            Q = ggml_rope_ext(ctx, Q, positions, nullptr,
-                              D, GGML_ROPE_TYPE_NORMAL, 0,
-                              w_.rope_theta, 1.0f,
-                              0.0f, 1.0f, 0.0f, 0.0f);
-            K = ggml_rope_ext(ctx, K, positions, nullptr,
-                              D, GGML_ROPE_TYPE_NORMAL, 0,
-                              w_.rope_theta, 1.0f,
-                              0.0f, 1.0f, 0.0f, 0.0f);
+        if (!ggml_gallocr_alloc_graph(shared_step_alloc_, gf)) {
+            std::fprintf(stderr, "[muse-glimmer] graph alloc failed (n=%d kv_start=%d kv_len=%d)\n",
+                         n_tokens, kv_start, kv_len);
+            active_step_graph_ = nullptr;
+            return false;
         }
+        gf->uid = ggml_graph_next_uid();
+        built->snapshot_node_ptrs();
+        active_step_graph_ = built.get();
 
-        // Write K/V rows into the position-major cache with set_rows. The
-        // F32 source converts/caches directly to F16/Q8_0, and the graph
-        // fusion path folds RoPE + view + set_rows into one kernel.
-        ggml_tensor * K2d = ggml_view_2d(ctx, K, D * Hk, n_tokens, K->nb[2], 0);
-        ggml_tensor * V2d = ggml_view_2d(ctx, V, D * Hk, n_tokens, V->nb[2], 0);
-        ggml_build_forward_expand(gf, ggml_set_rows(ctx, cache_.k[il], K2d, kv_idxs));
-        ggml_build_forward_expand(gf, ggml_set_rows(ctx, cache_.v[il], V2d, kv_idxs));
-
-        const int view_start = L.is_swa ? swa_key_start : 0;
-        const int view_len   = L.is_swa ? swa_view_len
-            : (maskless_causal
-                ? std::min(muse_causal_kv_bucket(kv_len), (int) cache_.k[il]->ne[1])
-                : kv_len);
-        const size_t kv_row_bytes = ggml_row_size(cache_.k[il]->type, D * Hk);
-        const size_t head_bytes   = ggml_row_size(cache_.k[il]->type, D);
-        ggml_tensor * K_full = ggml_view_3d(ctx, cache_.k[il],
-                                             D, view_len, Hk,
-                                             kv_row_bytes, head_bytes,
-                                             kv_row_bytes * (size_t)view_start);
-        ggml_tensor * V_full = ggml_view_3d(ctx, cache_.v[il],
-                                             D, view_len, Hk,
-                                             kv_row_bytes, head_bytes,
-                                             kv_row_bytes * (size_t)view_start);
-
-        ggml_tensor * Qfa = ggml_permute(ctx, Q, 0, 2, 1, 3);
-        Qfa = ggml_cont(ctx, Qfa);
-
-        const bool layer_maskless = maskless_causal && !L.is_swa;
-        ggml_tensor * mask = L.is_swa ? mask_swa : mask_full;
-        ggml_tensor * attn = ggml_flash_attn_ext(
-            ctx, Qfa, K_full, V_full,
-            layer_maskless ? nullptr : mask,
-            1.0f / std::sqrt((float)D),
-            0.0f, 0.0f);
-        if (layer_maskless) {
-            // Maskless causal contract (fattn-rdna-wmma): 'CAUS' in
-            // op_params[4], causal start in src[6] (a device int).
-            attn->op_params[4] = 0x43415553;
-            attn->op_params[5] = 0;
-            attn->src[6] = causal_kv_start;
+        if (step_graphs_.size() >= kMaxStepGraphs) {
+            if (active_step_graph_ == step_graphs_.front().get()) active_step_graph_ = nullptr;
+            if (last_step_graph_ == step_graphs_.front().get()) last_step_graph_ = nullptr;
+            step_graphs_.erase(step_graphs_.begin());
         }
-        ggml_tensor * attn_2d = ggml_reshape_2d(ctx, attn, (int64_t)H * D, n_tokens);
-
-        // Output gate: sigmoid(W_gate @ normed) * attn_out, then o_proj.
-        gate = ggml_sigmoid(ctx, gate);
-        attn_2d = ggml_mul(ctx, attn_2d, gate);
-
-        ggml_tensor * attn_out = ggml_mul_mat(ctx, L.wo, attn_2d);
-        ggml_tensor * post = mg_norm_mul(ctx, attn_out, L.attn_post_norm, kPostNormEps, norm_unfused);
-        ggml_tensor * ffn_inp = ggml_add(ctx, post, cur);
-
-        ggml_tensor * ffn_in = mg_norm_mul(ctx, ffn_inp, L.ffn_norm, kPreNormEps, norm_unfused);
-
-        // Gate|up stack (the Qwen3.8-27B FFN row stack): one GEMM over the
-        // adjacent ffn_gate|ffn_up rows, split into row views the SwiGLU reads
-        // in place, where the backend computes output rows independently of
-        // the weight's row count.
-        ggml_tensor * ffn_act = nullptr;
-        if (use_weight_stacks && L.ffn_gate_up &&
-            ggml_backend_cuda_row_stack_inexact(backend_, L.ffn_gate_up,
-                                                (int64_t) w_.n_ff, n_tokens) == nullptr) {
-            const int64_t n_ff = (int64_t) L.ffn_gate->ne[1];
-            ggml_tensor * gu = ggml_mul_mat(ctx, L.ffn_gate_up, ffn_in); // [2*n_ff, n_tokens]
-            ggml_tensor * gate_v = ggml_view_2d(
-                ctx, gu, n_ff, n_tokens, gu->nb[1], 0);
-            ggml_tensor * up_v = ggml_view_2d(
-                ctx, gu, n_ff, n_tokens, gu->nb[1],
-                (size_t) n_ff * ggml_element_size(gu));
-            ffn_act = ggml_swiglu_split(ctx, gate_v, up_v);
-        } else {
-            ggml_tensor * gate_f = ggml_mul_mat(ctx, L.ffn_gate, ffn_in);
-            ggml_tensor * up = ggml_mul_mat(ctx, L.ffn_up, ffn_in);
-            // Use the GLU node so the HIP backend's paired gate/up + SwiGLU
-            // fusion (shared activation quantization, fused epilogue) applies.
-            ffn_act = ggml_glu_split(ctx, gate_f, up, GGML_GLU_OP_SWIGLU);
+        sg = built.get();
+        step_graphs_.push_back(std::move(built));
+    } else if (active_step_graph_ != sg) {
+        if (!ggml_gallocr_alloc_graph(shared_step_alloc_, sg->gf)) {
+            std::fprintf(stderr, "[muse-glimmer] graph realloc failed (n=%d)\n", n_tokens);
+            active_step_graph_ = nullptr;
+            return false;
         }
-        ggml_tensor * ffn_out = ggml_mul_mat(ctx, L.ffn_down, ffn_act);
-        ggml_tensor * ffn_post = mg_norm_mul(ctx, ffn_out, L.ffn_post_norm, kPostNormEps, norm_unfused);
-
-        cur = ggml_add(ctx, ffn_inp, ffn_post);
+        if (sg->node_ptrs_changed()) {
+            sg->gf->uid = ggml_graph_next_uid();
+            sg->snapshot_node_ptrs();
+        }
+        active_step_graph_ = sg;
     }
 
-    // Output norm + lm_head + logit scale + tanh softcap.
-    ggml_tensor * last_hidden;
-    if (n_tokens > 1 && !all_logits && !all_argmax) {
-        last_hidden = ggml_view_2d(ctx, cur, hidden, 1,
-                                    cur->nb[1],
-                                    (size_t)(n_tokens - 1) * cur->nb[1]);
-    } else {
-        last_hidden = cur;
-    }
-    ggml_tensor * normed_out = mg_norm_mul(ctx, last_hidden, w_.out_norm, kPreNormEps, norm_unfused);
-    ggml_tensor * logits = ggml_mul_mat(ctx, w_.output, normed_out);
-    const bool argmax_only = all_argmax && !all_logits;
-    // The logit scale and tanh softcap are monotonic, so the verify path's
-    // per-row argmax is unchanged without them (saves the transform passes
-    // over [vocab, n_tokens] every step). Full logits keep the transforms.
-    if (!argmax_only) {
-        if (w_.logit_scale != 1.0f) {
-            logits = ggml_scale(ctx, logits, w_.logit_scale);
-        }
-        if (w_.softcap > 0.0f) {
-            logits = ggml_scale(ctx, logits, 1.0f / w_.softcap);
-            logits = ggml_tanh(ctx, logits);
-            logits = ggml_scale(ctx, logits, w_.softcap);
-        }
-    }
-    ggml_set_output(logits);
-    ggml_set_name(logits, "logits");
-    ggml_tensor * argmax_t = nullptr;
-    if (argmax_only) {
-        argmax_t = ggml_argmax(ctx, logits);
-        ggml_set_name(argmax_t, "argmax_logits");
-        ggml_set_output(argmax_t);
-        ggml_build_forward_expand(gf, argmax_t);
-    } else {
-        ggml_build_forward_expand(gf, logits);
-    }
+    last_step_graph_ = sg;
 
-    ggml_gallocr_t galloc = ggml_gallocr_new(
-        ggml_backend_get_default_buffer_type(backend_));
-    if (!ggml_gallocr_alloc_graph(galloc, gf)) {
-        std::fprintf(stderr, "[muse-glimmer] graph alloc failed (n=%d kv_start=%d kv_len=%d)\n",
-                     n_tokens, kv_start, kv_len);
-        ggml_gallocr_free(galloc);
-        ggml_free(ctx);
-        return false;
-    }
+    const size_t stage_need =
+        sizeof(float) * (size_t)hidden * n_tokens
+        + sizeof(int32_t) * (size_t)n_tokens
+        + sizeof(int64_t) * (size_t)n_tokens * (size_t)(2 + (want_capture ? n_cap : 0))
+        + (sg->mask_full ? sizeof(ggml_fp16_t) * (size_t)full_view_len * n_tokens : 0)
+        + (sg->mask_swa ? sizeof(ggml_fp16_t) * (size_t)swa_view_len * n_tokens : 0)
+        + 4096;
+    step_io_stage_.reserve(backend_, stage_need);
+    step_io_stage_.reset();
 
     auto t_step1 = std::chrono::steady_clock::now();
-    ggml_backend_tensor_set(inp, embed, 0,
-                            sizeof(float) * (size_t)hidden * n_tokens);
+    step_io_stage_.set(backend_, sg->inp, embed, 0, sizeof(float) * (size_t)hidden * n_tokens);
     {
         std::vector<int32_t> pos(n_tokens);
         std::vector<int64_t> idxs(n_tokens);
+        std::vector<int64_t> idxs_swa(n_tokens);
         for (int i = 0; i < n_tokens; ++i) {
             pos[i] = kv_start + i;
             idxs[i] = kv_start + i;
+            idxs_swa[i] = (kv_start + i) % swa_cap;
         }
-        ggml_backend_tensor_set(positions, pos.data(), 0,
-                                sizeof(int32_t) * (size_t)n_tokens);
-        ggml_backend_tensor_set(kv_idxs, idxs.data(), 0,
-                                sizeof(int64_t) * (size_t)n_tokens);
+        step_io_stage_.set(backend_, sg->positions, pos.data(), 0, sizeof(int32_t) * (size_t)n_tokens);
+        step_io_stage_.set(backend_, sg->kv_idxs, idxs.data(), 0, sizeof(int64_t) * (size_t)n_tokens);
+        step_io_stage_.set(backend_, sg->kv_idxs_swa, idxs_swa.data(), 0, sizeof(int64_t) * (size_t)n_tokens);
+    }
+    if (want_capture && !sg->feat_idxs.empty()) {
+        std::vector<int64_t> fidx(n_tokens);
+        for (int k = 0; k < n_cap; ++k) {
+            if (!sg->feat_idxs[(size_t)k]) continue;
+            const int feat_slot = reverse_capture ? (n_cap - 1 - k) : k;
+            for (int i = 0; i < n_tokens; ++i) {
+                fidx[(size_t)i] = (int64_t)((capture_base + i) % feat_cap) * n_cap + feat_slot;
+            }
+            step_io_stage_.set(backend_, sg->feat_idxs[(size_t)k], fidx.data(), 0,
+                               sizeof(int64_t) * (size_t)n_tokens);
+        }
     }
 
     const ggml_fp16_t zero_h = ggml_fp32_to_fp16(0.0f);
     const ggml_fp16_t neg_inf_h = ggml_fp32_to_fp16(-INFINITY);
-    if (mask_full && used_full) {
-        std::vector<ggml_fp16_t> m((size_t)kv_len * n_tokens);
+    if (sg->mask_full) {
+        std::vector<ggml_fp16_t> m((size_t)full_view_len * n_tokens, neg_inf_h);
         for (int row = 0; row < n_tokens; ++row) {
             const int last_visible = kv_start + row;
-            for (int col = 0; col < kv_len; ++col) {
-                m[(size_t)row * kv_len + col] =
-                    (col <= last_visible) ? zero_h : neg_inf_h;
+            const int end_col = std::min(full_view_len, last_visible + 1);
+            for (int col = 0; col < end_col; ++col) {
+                m[(size_t)row * full_view_len + col] = zero_h;
             }
         }
-        ggml_backend_tensor_set(mask_full, m.data(), 0,
-                                sizeof(ggml_fp16_t) * m.size());
+        step_io_stage_.set(backend_, sg->mask_full, m.data(), 0, sizeof(ggml_fp16_t) * m.size());
     }
-    if (mask_swa && used_swa) {
-        std::vector<ggml_fp16_t> m((size_t)swa_view_len * (size_t)n_tokens);
+    if (sg->mask_swa) {
+        std::vector<ggml_fp16_t> m((size_t)swa_view_len * (size_t)n_tokens, neg_inf_h);
         for (int row = 0; row < n_tokens; ++row) {
             const int last_visible = kv_start + row;
             const int first_visible = std::max(0, last_visible - win + 1);
-            for (int col = 0; col < swa_view_len; ++col) {
-                const int abs_col = swa_key_start + col;
-                const bool ok = abs_col <= last_visible && abs_col >= first_visible;
-                m[(size_t)row * swa_view_len + col] = ok ? zero_h : neg_inf_h;
+            for (int abs_col = first_visible; abs_col <= last_visible; ++abs_col) {
+                const int slot = abs_col % swa_cap;
+                if (slot < swa_view_len) {
+                    m[(size_t)row * swa_view_len + slot] = zero_h;
+                }
             }
         }
-        ggml_backend_tensor_set(mask_swa, m.data(), 0,
-                                sizeof(ggml_fp16_t) * m.size());
+        step_io_stage_.set(backend_, sg->mask_swa, m.data(), 0, sizeof(ggml_fp16_t) * m.size());
     }
-    if (causal_kv_start) {
+    if (sg->causal_kv_start) {
         const int32_t causal_start = kv_start;
-        ggml_backend_tensor_set(causal_kv_start, &causal_start, 0,
-                                sizeof(causal_start));
+        step_io_stage_.set(backend_, sg->causal_kv_start, &causal_start, 0, sizeof(causal_start));
     }
 
-    auto st = ggml_backend_graph_compute(backend_, gf);
+    ggml_status st;
+    {
+        ScopedCudaGraphOverrides graph_scope(
+            /*disable_graphs=*/no_graphs,
+            /*mmvq_max_ncols=*/0,
+            /*skip_property_check=*/(!no_graphs && sg->gf && sg->gf->uid != 0));
+        st = ggml_backend_graph_compute(backend_, sg->gf);
+    }
     if (st != GGML_STATUS_SUCCESS) {
         std::fprintf(stderr, "[muse-glimmer] graph compute failed (status=%d)\n", (int)st);
-        ggml_gallocr_free(galloc);
-        ggml_free(ctx);
         return false;
     }
     if (step_debug) {
@@ -805,23 +1003,45 @@ bool MuseGlimmerBackend::do_step(const float * embed, int n_tokens, int kv_start
                      std::chrono::duration<double, std::milli>(t_step1 - t_step0).count(),
                      std::chrono::duration<double, std::milli>(t_step2 - t_step1).count());
     }
-    if (all_argmax && !all_logits) {
+    if (out_mode == MuseStepOutputMode::AllArgmax) {
         all_argmax->resize((size_t)n_tokens);
-        ggml_backend_tensor_get(argmax_t, all_argmax->data(), 0,
+        ggml_backend_tensor_get(sg->argmax_t, all_argmax->data(), 0,
                                 sizeof(int32_t) * all_argmax->size());
-    } else {
+    } else if (sg->logits && !skip_host_logits_readback) {
         out_logits.resize((size_t)vocab);
-        ggml_backend_tensor_get(logits, out_logits.data(), 0,
+        ggml_backend_tensor_get(sg->logits, out_logits.data(), 0,
                                 sizeof(float) * (size_t)vocab);
         if (all_logits) {
             all_logits->resize((size_t)vocab * (size_t)n_tokens);
-            ggml_backend_tensor_get(logits, all_logits->data(), 0,
+            ggml_backend_tensor_get(sg->logits, all_logits->data(), 0,
                                     sizeof(float) * all_logits->size());
         }
     }
 
-    ggml_gallocr_free(galloc);
-    ggml_free(ctx);
+    return true;
+}
+
+bool MuseGlimmerBackend::do_verify_device_logits(const std::vector<int32_t> & tokens, int base_pos) {
+    const int n_tokens = (int)tokens.size();
+    if (n_tokens <= 0) return false;
+    std::vector<float> embed((size_t)n_tokens * w_.n_embd);
+    if (!w_.embedder.embed(tokens.data(), n_tokens, embed.data())) return false;
+    std::vector<float> dummy_last;
+    std::vector<float> dummy_all;
+    return do_step(embed.data(), n_tokens, base_pos, dummy_last, base_pos,
+                   &dummy_all, nullptr, /*need_logits=*/true,
+                   /*skip_host_logits_readback=*/true);
+}
+
+bool MuseGlimmerBackend::read_verify_row(int row, std::vector<float> & out) {
+    if (!last_step_graph_ || !last_step_graph_->logits || row < 0 || row >= last_step_graph_->n_tokens) {
+        return false;
+    }
+    const int vocab = w_.n_vocab;
+    out.resize((size_t)vocab);
+    const size_t row_bytes = sizeof(float) * (size_t)vocab;
+    ggml_backend_tensor_get(last_step_graph_->logits, out.data(),
+                            (size_t)row * row_bytes, row_bytes);
     return true;
 }
 
@@ -836,37 +1056,66 @@ bool MuseGlimmerBackend::embed_one(int32_t tok, std::vector<float> & embed_buf) 
 // ── Prefill ────────────────────────────────────────────────────────────
 
 int MuseGlimmerBackend::do_prefill(const std::vector<int32_t> & tokens,
-                                    const DaemonIO & io, int kv_offset) {
+                                    const DaemonIO & io, int kv_offset,
+                                    int snap_slot, int snap_pos) {
     const int hidden = w_.n_embd;
     const int total  = (int)tokens.size();
     const int chunk  = std::max(1, cfg_.chunk);
-    int committed = 0;
+    const int total_end = kv_offset + total;
+    const int feat_cap = cache_.target_feat_cap > 0 ? cache_.target_feat_cap : 0;
+    int committed = kv_offset;
 
     std::vector<float> embed_buf((size_t)chunk * hidden);
 
-    for (int start = 0; start < total; start += chunk) {
+    for (int start = 0; start < total; ) {
         if (io.is_cancelled()) break;
-        const int n = std::min(chunk, total - start);
+        int n = std::min(chunk, total - start);
+        const int chunk_start = kv_offset + start;
+        if (snap_slot >= 0 && snap_pos > chunk_start && snap_pos < chunk_start + n) {
+            n = snap_pos - chunk_start;
+        }
 
         if (!w_.embedder.embed(tokens.data() + start, n, embed_buf.data())) {
             return -1;
         }
 
         std::vector<float> logits;
-        const int chunk_start = kv_offset + start;
-        const int capture_base = (cache_.target_feat && feature_mirror_.target_feat)
-            ? chunk_start : -1;
-        if (!do_step(embed_buf.data(), n, chunk_start, logits, capture_base)) {
+        const bool is_last_chunk = (start + n >= total);
+        const int chunk_end = chunk_start + n;
+        const bool need_feat_tail = (chunk_end > total_end - feat_cap);
+        const bool need_feat_snap = (snap_slot >= 0 && snap_pos > 0 &&
+                                     chunk_start < snap_pos && chunk_end > snap_pos - feat_cap);
+        const bool capture = cache_.target_feat && feature_mirror_.target_feat &&
+                             (feat_cap <= 0 || need_feat_tail || need_feat_snap);
+        const int capture_base = capture ? chunk_start : -1;
+        if (!do_step(embed_buf.data(), n, chunk_start, logits, capture_base,
+                     nullptr, nullptr, is_last_chunk)) {
             return -1;
         }
-        if (capture_base >= 0 && !draft_parked_) {
-            // Sync captured features to the draft mirror (gemma4 pattern).
+        if (capture_base >= 0 && !draft_parked_ && feature_mirror_owning_) {
             draft_feature_mirror_sync_range(cache_.target_feat, cache_.target_feat_cap,
                                             feature_mirror_, chunk_start, n);
         }
-        committed = chunk_start + n;
+        committed = chunk_end;
         cache_.cur_pos = committed;
-        last_logits_ = std::move(logits);
+        if ((int)live_kv_tokens_.size() == chunk_start) {
+            live_kv_tokens_.insert(live_kv_tokens_.end(),
+                                   tokens.begin() + start,
+                                   tokens.begin() + start + n);
+            live_kv_valid_ = true;
+        } else {
+            live_kv_valid_ = false;
+        }
+        if (is_last_chunk) {
+            last_logits_ = std::move(logits);
+        }
+        if (snap_slot >= 0 && committed == snap_pos) {
+            if (snapshot_save(snap_slot)) {
+                std::fprintf(stderr, "[muse-glimmer] inline-snap slot=%d cur_pos=%d\n",
+                             snap_slot, snap_pos);
+            }
+        }
+        start += n;
     }
 
     return committed;
@@ -969,7 +1218,6 @@ bool MuseGlimmerBackend::do_spec_decode(int committed, int32_t last_tok,
 
     int n_generated = 0, n_draft_steps = 0, n_accept_sum = 0, n_offered_sum = 0;
     auto t_dec0 = std::chrono::steady_clock::now();
-    bool forced_close = false;
     const int repeat_guard = muse_degenerate_repeat_guard();
     int repeat_tok = -1, repeat_run = 0;
     bool degenerate_stop = false;
@@ -1022,7 +1270,6 @@ bool MuseGlimmerBackend::do_spec_decode(int committed, int32_t last_tok,
             while (budget.remaining() > 0) {
                 budget.arm_loop_close();
                 const int32_t tok = budget.apply(candidate).token;
-                forced_close = budget.forced_close();
                 out_tokens.push_back(tok);
                 io.emit(tok);
                 cache_.last_tok = tok;
@@ -1067,6 +1314,7 @@ bool MuseGlimmerBackend::do_spec_decode(int committed, int32_t last_tok,
                     return false;
                 }
                 if (cap_base >= 0) {
+                    if (feature_mirror_owning_)
                     draft_feature_mirror_sync_range(cache_.target_feat, cache_.target_feat_cap,
                                                     feature_mirror_, committed, 1);
                 }
@@ -1138,15 +1386,26 @@ bool MuseGlimmerBackend::do_spec_decode(int committed, int32_t last_tok,
 
         auto t_draft0 = std::chrono::steady_clock::now();
         if (use_draft_kv) {
+            static const bool no_graphs_d = std::getenv("LUCE_MUSE_NO_GRAPHS") != nullptr;
+            draft_io_stage_.reserve(draft_backend_, sizeof(float) * noise_embed.size() + 65536);
+            draft_io_stage_.reset();
             if (!draft_kv_begin_step(draft_kv_, dw_, draft_backend_,
-                                     feature_mirror_, committed)) {
+                                     feature_mirror_, committed,
+                                     /*width=*/0, /*append_cap=*/0,
+                                     /*defer_sync=*/false, &draft_io_stage_)) {
                 std::fprintf(stderr, "[muse-glimmer-spec] draft-kv step prep failed\n");
                 step_graph_destroy(draft_sg);
                 return false;
             }
-            ggml_backend_tensor_set(draft_kv_.inp_embed, noise_embed.data(), 0,
-                                    sizeof(float) * noise_embed.size());
-            auto st = ggml_backend_graph_compute(draft_backend_, draft_kv_.gf);
+            draft_io_stage_.set(draft_backend_, draft_kv_.inp_embed, noise_embed.data(), 0,
+                                sizeof(float) * noise_embed.size());
+            ggml_status st;
+            {
+                ScopedCudaGraphOverrides dscope(
+                    /*disable_graphs=*/no_graphs_d, 0,
+                    /*skip_property_check=*/!no_graphs_d);
+                st = ggml_backend_graph_compute(draft_backend_, draft_kv_.gf);
+            }
             if (st != GGML_STATUS_SUCCESS) {
                 std::fprintf(stderr, "[muse-glimmer-spec] draft-kv compute failed\n");
                 step_graph_destroy(draft_sg);
@@ -1204,9 +1463,16 @@ bool MuseGlimmerBackend::do_spec_decode(int committed, int32_t last_tok,
         if (!disable_selector && dw_.selector.enabled && q_len > 1) {
             if (use_draft_kv && w_.output && w_.output->buffer &&
                 !ggml_backend_buft_is_meta(ggml_backend_buffer_get_type(w_.output->buffer))) {
+                // A/B measured on R9700: raw lm_head logits beat scaled+softcapped
+                // logits for the DFlash2 selector (51.4% / 170.8 tok/s vs 28.9% / 99.3 tok/s).
+                // Opt into scaled+softcapped selector logits with LUCE_MUSE_SELECTOR_SCALED_LOGITS=1.
+                static const bool scaled_sel = std::getenv("LUCE_MUSE_SELECTOR_SCALED_LOGITS") != nullptr;
+                const float sel_scale = scaled_sel ? w_.logit_scale : 1.0f;
+                const float sel_cap   = scaled_sel ? w_.softcap : 0.0f;
                 used_selector = dflash2_select_chain_device(
                     dflash2_selector_cache_, dw_, draft_backend_, w_.output,
-                    draft_kv_.hidden_states, q_len, last_tok, draft_tok);
+                    draft_kv_.hidden_states, q_len, last_tok, draft_tok,
+                    nullptr, sel_scale, sel_cap);
             }
             if (!used_selector) {
                 if (!local_hidden_ready && draft_hidden_t) {
@@ -1248,30 +1514,71 @@ bool MuseGlimmerBackend::do_spec_decode(int committed, int32_t last_tok,
         }
 
         // 4. Verify (captures features at capture_base=committed).
+        const bool sampled_mode = sampler_.needs_logit_processing();
         int verify_last_tok = -1;
-        auto t_verify0 = std::chrono::steady_clock::now();
-        if (!target->verify_batch(draft_tok, committed, verify_last_tok, &target_tok)) {
-            std::fprintf(stderr, "[muse-glimmer-spec] verify failed\n");
-            step_graph_destroy(draft_sg);
-            return false;
-        }
-
-        if (std::getenv("LUCE_MUSE_SPEC_DEBUG") && n_draft_steps < 3) {
-            std::fprintf(stderr, "[muse-spec-debug] step=%d ctx=%d mirror=%d selector=%d seed=%d\n  draft:",
-                         n_draft_steps, draft_ctx, (int)use_mirror_view, (int)used_selector, last_tok);
-            for (int i = 0; i < std::min(verify_width, 16); ++i) std::fprintf(stderr, " %d", draft_tok[i]);
-            std::fprintf(stderr, "\n  target:");
-            for (int i = 0; i < std::min(verify_width, 16); ++i) std::fprintf(stderr, " %d", target_tok[i]);
-            std::fprintf(stderr, "\n");
-        }
-        if (spec_debug) {
-            t_verify_sum += std::chrono::duration<double>(std::chrono::steady_clock::now() - t_verify0).count();
-        }
-        // 5. Longest matching prefix
         int accept_n = 1;
-        for (int i = 0; i < verify_width - 1; i++) {
-            if (draft_tok[i + 1] == target_tok[i]) accept_n++;
-            else break;
+        int32_t sampled_next_seed = -1;
+        auto t_verify0 = std::chrono::steady_clock::now();
+        if (sampled_mode) {
+            if (!do_verify_device_logits(draft_tok, committed)) {
+                std::fprintf(stderr, "[muse-glimmer-spec] sampled verify failed\n");
+                step_graph_destroy(draft_sg);
+                return false;
+            }
+            if (spec_debug) {
+                t_verify_sum += std::chrono::duration<double>(std::chrono::steady_clock::now() - t_verify0).count();
+            }
+            std::vector<int32_t> verify_history = out_tokens;
+            std::vector<float> verify_row_buf;
+            auto walk = sampled_verify_walk_draws(
+                [&](int row, const SamplerCfg & cfg,
+                    const std::vector<int32_t> & hist,
+                    std::mt19937_64 & rng) -> int32_t {
+                    if (!read_verify_row(row, verify_row_buf)) return -1;
+                    return sample_logits(verify_row_buf.data(), (int)verify_row_buf.size(),
+                                         cfg, hist, rng);
+                },
+                verify_width, draft_tok.data(), sampler_, verify_history, sampler_rng_,
+                [](int32_t, int) { return false; });
+            if (walk.accepted == 0) {
+                std::fprintf(stderr, "[muse-glimmer-spec] sampled verify row read failed\n");
+                step_graph_destroy(draft_sg);
+                return false;
+            }
+            accept_n = walk.accepted;
+            sampled_next_seed = walk.bonus;
+            if (sampled_next_seed < 0) {
+                if (!read_verify_row(verify_width - 1, verify_row_buf)) {
+                    std::fprintf(stderr, "[muse-glimmer-spec] sampled bonus read failed\n");
+                    step_graph_destroy(draft_sg);
+                    return false;
+                }
+                sampled_next_seed = sample_logits(verify_row_buf.data(),
+                                                  (int)verify_row_buf.size(),
+                                                  sampler_, verify_history, sampler_rng_);
+            }
+        } else {
+            if (!target->verify_batch(draft_tok, committed, verify_last_tok, &target_tok)) {
+                std::fprintf(stderr, "[muse-glimmer-spec] verify failed\n");
+                step_graph_destroy(draft_sg);
+                return false;
+            }
+            if (std::getenv("LUCE_MUSE_SPEC_DEBUG") && n_draft_steps < 3) {
+                std::fprintf(stderr, "[muse-spec-debug] step=%d ctx=%d mirror=%d selector=%d seed=%d\n  draft:",
+                             n_draft_steps, draft_ctx, (int)use_mirror_view, (int)used_selector, last_tok);
+                for (int i = 0; i < std::min(verify_width, 16); ++i) std::fprintf(stderr, " %d", draft_tok[i]);
+                std::fprintf(stderr, "\n  target:");
+                for (int i = 0; i < std::min(verify_width, 16); ++i) std::fprintf(stderr, " %d", target_tok[i]);
+                std::fprintf(stderr, "\n");
+            }
+            if (spec_debug) {
+                t_verify_sum += std::chrono::duration<double>(std::chrono::steady_clock::now() - t_verify0).count();
+            }
+            // 5. Longest matching prefix
+            for (int i = 0; i < verify_width - 1; i++) {
+                if (draft_tok[i + 1] == target_tok[i]) accept_n++;
+                else break;
+            }
         }
         width_controller.observe(accept_n, verify_width);
         n_offered_sum += verify_width;
@@ -1290,6 +1597,7 @@ bool MuseGlimmerBackend::do_spec_decode(int committed, int32_t last_tok,
 
         // 7. Sync captured features into the mirror.
         if (feature_mirror_.target_feat && cache_.target_feat) {
+            if (feature_mirror_owning_)
             draft_feature_mirror_sync_range(cache_.target_feat, cache_.target_feat_cap,
                                             feature_mirror_, committed, commit_n);
         }
@@ -1301,6 +1609,7 @@ bool MuseGlimmerBackend::do_spec_decode(int committed, int32_t last_tok,
             const int32_t candidate = draft_tok[i];
             const int32_t tok = budget.apply(candidate).token;
             out_tokens.push_back(tok);
+            if (live_kv_valid_) live_kv_tokens_.push_back(tok);
             io.emit(tok);
             emitted++;
             if (!in_tool_call && is_tool_opener_at_end(out_tokens)) {
@@ -1332,7 +1641,9 @@ bool MuseGlimmerBackend::do_spec_decode(int committed, int32_t last_tok,
         // Next seed follows the last emitted token, not the full accepted
         // prefix: the emit loop may have broken early (repeat guard, EOS,
         // cancellation), leaving unemitted accepted tokens behind.
-        if (emitted > 0) last_tok = target_tok[emitted - 1];
+        if (emitted > 0) {
+            last_tok = sampled_mode ? sampled_next_seed : target_tok[emitted - 1];
+        }
         n_generated += emitted;
         n_accept_sum += std::min(accept_n, emitted);
         n_draft_steps++;
@@ -1381,9 +1692,15 @@ GenerateResult MuseGlimmerBackend::generate_impl(const GenerateRequest & req,
         sampler_rng_.seed(request_rng_seed(sampler_));
     }
 
+    snapshot_flush_deferred();
+    live_kv_tokens_.clear();
+    live_kv_valid_ = false;
     cache_.cur_pos = 0;
 
-    const int committed = do_prefill(req.prompt, out_io, 0);
+    const auto t_prefill0 = std::chrono::steady_clock::now();
+    const int committed = do_prefill(req.prompt, out_io, 0, req.snap_slot, req.snap_pos);
+    result.prefill_s = std::chrono::duration<double>(
+        std::chrono::steady_clock::now() - t_prefill0).count();
     if (committed < 0) {
         result.fail(GenerateErrorCode::PrefillFailed);
         return result;
@@ -1393,29 +1710,23 @@ GenerateResult MuseGlimmerBackend::generate_impl(const GenerateRequest & req,
         return result;
     }
 
-    if (req.snap_slot >= 0 && req.snap_pos > 0 && req.snap_pos <= committed) {
-        cache_.cur_pos = req.snap_pos;
-        if (snapshot_save(req.snap_slot)) {
-            std::fprintf(stderr, "[muse-glimmer] inline-snap slot=%d cur_pos=%d\n",
-                         req.snap_slot, req.snap_pos);
-        }
-        cache_.cur_pos = committed;
-    }
-
     BudgetHook budget_hook = req.budget_hook;
     ThinkingBudget budget(budget_hook, req.n_gen);
     // Full feature mirror resync after prefill so the draft sees correct
     // features for the whole prompt context (gemma4 pattern).
     if (feature_mirror_.target_feat && cache_.target_feat && !draft_parked_ && committed > 0) {
+        if (feature_mirror_owning_)
         draft_feature_mirror_sync_tail(cache_.target_feat, cache_.target_feat_cap,
                                        feature_mirror_, committed);
     }
     if (req.n_gen > 0) {
+        const auto t_decode0 = std::chrono::steady_clock::now();
+        const bool sampled_verify = sampled_verify_switch(/*default_on=*/true);
         const bool can_spec = !req.force_ar_decode
             && dflash_target_
             && !draft_parked_
             && feature_mirror_.target_feat
-            && !sampler_.needs_logit_processing();
+            && chain_sampler_spec_capable(sampler_, sampled_verify);
 
         if (can_spec) {
             result.spec_decode_ran = true;
@@ -1475,29 +1786,74 @@ GenerateResult MuseGlimmerBackend::restore_and_generate_impl(
         return result;
     }
     DaemonIO out_io = io.with_token_callback(req.on_token);
-    if (slot < 0 || slot >= PREFIX_SLOTS || !snapshots_[slot].ctx) {
+    if (slot < 0 || slot >= PREFIX_SLOTS || !snapshot_used(slot)) {
         result.fail(GenerateErrorCode::InvalidSnapshotSlot);
         out_io.emit(-1);
         return result;
     }
 
-    const auto & snap = snapshots_[slot];
-    if (snap.cur_pos > (int)req.prompt.size()) {
-        std::fprintf(stderr,
-            "[pc] muse-glimmer snapshot longer than prompt (%d > %zu); fresh prefill\n",
-            snap.cur_pos, req.prompt.size());
-        return generate_impl(req, io);
+    int prefix_len = 0;
+    const bool live_hit = (slot == live_slot_);
+    if (live_hit) {
+        if (cache_.cur_pos > (int)req.prompt.size()) {
+            std::fprintf(stderr,
+                "[pc] muse-glimmer live snapshot longer than prompt (%d > %zu); fresh prefill\n",
+                cache_.cur_pos, req.prompt.size());
+            return generate_impl(req, io);
+        }
+        live_slot_ = -1;
+        prefix_len = cache_.cur_pos;
+    } else {
+        snapshot_flush_deferred();
+        const auto & snap = snapshots_[slot];
+        if (snap.cur_pos > (int)req.prompt.size()) {
+            std::fprintf(stderr,
+                "[pc] muse-glimmer snapshot longer than prompt (%d > %zu); fresh prefill\n",
+                snap.cur_pos, req.prompt.size());
+            return generate_impl(req, io);
+        }
+        {
+            auto xfer = pinned_xfer_.scope(backend_);
+            for (int il = 0; il < cache_.n_layer; ++il) {
+                if (!snap.k_snap[il] || !snap.v_snap[il]) continue;
+                const int rows = (int)snap.k_snap[il]->ne[1];
+                const size_t bytes = (size_t)rows * cache_.k[il]->nb[1];
+                xfer.h2d(cache_.k[il], 0, snap.k_snap[il]->data, bytes);
+                xfer.h2d(cache_.v[il], 0, snap.v_snap[il]->data, bytes);
+            }
+            if (snap.feat_snap && cache_.target_feat && snap.feat_rows > 0) {
+                const int feat_cap = cache_.target_feat_cap;
+                const size_t row_bytes = cache_.target_feat->nb[1];
+                const int start_pos = snap.cur_pos - snap.feat_rows;
+                int done = 0;
+                while (done < snap.feat_rows) {
+                    const int ring_slot = (start_pos + done) % feat_cap;
+                    const int seg = std::min(snap.feat_rows - done, feat_cap - ring_slot);
+                    xfer.h2d(cache_.target_feat,
+                             (size_t)ring_slot * row_bytes,
+                             (const uint8_t *)snap.feat_snap->data + (size_t)done * row_bytes,
+                             (size_t)seg * row_bytes);
+                    done += seg;
+                }
+            }
+            xfer.finish();
+        }
+        draft_kv_reset(draft_kv_);
+        cache_.cur_pos = snap.cur_pos;
+        cache_.last_tok = snap.last_tok;
+        live_kv_tokens_ = snap.tokens;
+        live_kv_valid_ = ((int)live_kv_tokens_.size() == snap.cur_pos);
+        if (!snap.last_logits.empty()) last_logits_ = snap.last_logits;
+        prefix_len = snap.cur_pos;
     }
-    const int snap_pos = snap.cur_pos;
-    const size_t bytes = (size_t)snap_pos * cache_.k[0]->nb[1];
-    for (int il = 0; il < cache_.n_layer; ++il) {
-        if (!snap.k_snap[il] || !snap.v_snap[il]) continue;
-        ggml_backend_tensor_set(cache_.k[il], snap.k_snap[il]->data, 0, bytes);
-        ggml_backend_tensor_set(cache_.v[il], snap.v_snap[il]->data, 0, bytes);
-    }
-    cache_.cur_pos = snap.cur_pos;
-    const int prefix_len = snap.cur_pos;
     result.restored_prefix_tokens = prefix_len;
+
+    if (req.snap_slot >= 0 && req.snap_pos == prefix_len) {
+        if (snapshot_save(req.snap_slot)) {
+            std::fprintf(stderr, "[muse-glimmer] inline-snap slot=%d cur_pos=%d\n",
+                         req.snap_slot, req.snap_pos);
+        }
+    }
 
     sampler_ = req.sampler;
     if (req.do_sample) {
@@ -1507,7 +1863,10 @@ GenerateResult MuseGlimmerBackend::restore_and_generate_impl(
     if (prefix_len < (int)req.prompt.size()) {
         std::vector<int32_t> remaining(req.prompt.begin() + prefix_len,
                                         req.prompt.end());
-        const int committed = do_prefill(remaining, out_io, prefix_len);
+        const auto t_prefill0 = std::chrono::steady_clock::now();
+        const int committed = do_prefill(remaining, out_io, prefix_len, req.snap_slot, req.snap_pos);
+        result.prefill_s = std::chrono::duration<double>(
+            std::chrono::steady_clock::now() - t_prefill0).count();
         if (committed < 0) {
             result.fail(GenerateErrorCode::BackendSpecific, "prefill after restore");
             return result;
@@ -1537,7 +1896,7 @@ GenerateResult MuseGlimmerBackend::restore_and_generate_impl(
         last_logits_ = std::move(logits);
         cache_.cur_pos = total_committed;
     }
-    if (feature_mirror_.target_feat && cache_.target_feat && !draft_parked_ && total_committed > 0) {
+    if (feature_mirror_owning_ && feature_mirror_.target_feat && cache_.target_feat && !draft_parked_ && total_committed > 0) {
         draft_feature_mirror_sync_tail(cache_.target_feat, cache_.target_feat_cap,
                                        feature_mirror_, total_committed);
     }
@@ -1545,22 +1904,29 @@ GenerateResult MuseGlimmerBackend::restore_and_generate_impl(
     BudgetHook budget_hook = req.budget_hook;
     ThinkingBudget budget(budget_hook, req.n_gen);
     if (req.n_gen > 0) {
+        const auto t_decode0 = std::chrono::steady_clock::now();
+        const bool sampled_verify = sampled_verify_switch(/*default_on=*/true);
         const bool can_spec = !req.force_ar_decode
             && dflash_target_
             && !draft_parked_
             && feature_mirror_.target_feat
-            && !sampler_.needs_logit_processing();
+            && chain_sampler_spec_capable(sampler_, sampled_verify);
         if (can_spec) {
             result.spec_decode_ran = true;
             int32_t last_tok = req.prompt.back();
             if (!last_logits_.empty()) {
-                const int vocab = w_.n_vocab;
-                float best = last_logits_[0];
-                last_tok = 0;
-                for (int j = 1; j < vocab; ++j) {
-                    if (last_logits_[(size_t)j] > best) {
-                        best = last_logits_[(size_t)j];
-                        last_tok = j;
+                if (sampler_.needs_logit_processing()) {
+                    last_tok = sample_logits(last_logits_.data(), w_.n_vocab,
+                                             sampler_, {}, sampler_rng_);
+                } else {
+                    const int vocab = w_.n_vocab;
+                    float best = last_logits_[0];
+                    last_tok = 0;
+                    for (int j = 1; j < vocab; ++j) {
+                        if (last_logits_[(size_t)j] > best) {
+                            best = last_logits_[(size_t)j];
+                            last_tok = j;
+                        }
                     }
                 }
             }
@@ -1578,7 +1944,8 @@ GenerateResult MuseGlimmerBackend::restore_and_generate_impl(
                 result.fail(GenerateErrorCode::DecodeFailed);
                 return result;
             }
-        }
+        }        result.decode_s = std::chrono::duration<double>(
+            std::chrono::steady_clock::now() - t_decode0).count();
     }
 
     out_io.emit(-1);
@@ -1591,8 +1958,24 @@ GenerateResult MuseGlimmerBackend::restore_and_generate_impl(
 bool MuseGlimmerBackend::snapshot_save(int slot) {
     if (parked_) return false;
     if (slot < 0 || slot >= PREFIX_SLOTS) return false;
+    if (live_slot_ == slot) live_slot_ = -1;
+    else if (live_slot_ >= 0) snapshot_flush_deferred();
+
     const int snap_pos = cache_.cur_pos;
     if (snap_pos <= 0 || snap_pos > cache_.max_ctx) return false;
+
+    const MuseGlimmerSnapshot * anc = nullptr;
+    if (live_kv_valid_ && (int)live_kv_tokens_.size() >= snap_pos) {
+        for (int a = 0; a < PREFIX_SLOTS; ++a) {
+            if (a == slot) continue;
+            const auto & cand = snapshots_[a];
+            if (!cand.ctx || !cand.buf || cand.cur_pos <= 0 || cand.cur_pos > snap_pos) continue;
+            if ((int)cand.tokens.size() != cand.cur_pos) continue;
+            if (!std::equal(cand.tokens.begin(), cand.tokens.end(), live_kv_tokens_.begin())) continue;
+            if (!anc || cand.cur_pos > anc->cur_pos) anc = &cand;
+        }
+    }
+
     snapshot_free(slot);
 
     auto & snap = snapshots_[slot];
@@ -1601,21 +1984,31 @@ bool MuseGlimmerBackend::snapshot_save(int slot) {
     const int Hk = w_.n_head_kv;
 
     ggml_init_params ip{};
-    ip.mem_size = ggml_tensor_overhead() * (size_t)(n_layer * 2 + 4) + 4096;
+    ip.mem_size = ggml_tensor_overhead() * (size_t)(n_layer * 2 + 10) + 4096;
     ip.no_alloc = true;
     snap.ctx = ggml_init(ip);
     if (!snap.ctx) return false;
 
+    const int swa_cap = cache_.swa_cap > 0 ? cache_.swa_cap : cache_.max_ctx;
+    snap.swa_rows = std::min(snap_pos, swa_cap);
+    snap.feat_rows = cache_.target_feat ? std::min(snap_pos, cache_.target_feat_cap) : 0;
     snap.k_snap.resize(n_layer);
     snap.v_snap.resize(n_layer);
     for (int il = 0; il < n_layer; ++il) {
-        snap.k_snap[il] = ggml_new_tensor_2d(snap.ctx, cache_.k[il]->type, D * Hk, snap_pos);
-        snap.v_snap[il] = ggml_new_tensor_2d(snap.ctx, cache_.v[il]->type, D * Hk, snap_pos);
+        const bool is_swa = (il < (int)w_.layers.size()) ? w_.layers[il].is_swa : (il % 4 != 3);
+        const int rows = is_swa ? snap.swa_rows : snap_pos;
+        snap.k_snap[il] = ggml_new_tensor_2d(snap.ctx, cache_.k[il]->type, D * Hk, rows);
+        snap.v_snap[il] = ggml_new_tensor_2d(snap.ctx, cache_.v[il]->type, D * Hk, rows);
         char name[64];
         std::snprintf(name, sizeof(name), "snap_muse_k_%d", il);
         ggml_set_name(snap.k_snap[il], name);
         std::snprintf(name, sizeof(name), "snap_muse_v_%d", il);
         ggml_set_name(snap.v_snap[il], name);
+    }
+    if (cache_.target_feat && snap.feat_rows > 0) {
+        snap.feat_snap = ggml_new_tensor_2d(snap.ctx, cache_.target_feat->type,
+                                            cache_.target_feat->ne[0], snap.feat_rows);
+        ggml_set_name(snap.feat_snap, "snap_muse_feat");
     }
     snap.buf = ggml_backend_alloc_ctx_tensors(snap.ctx, snap_backend_ ? snap_backend_ : backend_);
     if (!snap.buf) {
@@ -1623,42 +2016,114 @@ bool MuseGlimmerBackend::snapshot_save(int slot) {
         snap.ctx = nullptr;
         snap.k_snap.clear();
         snap.v_snap.clear();
+        snap.feat_snap = nullptr;
         return false;
     }
 
-    const size_t bytes = (size_t)snap_pos * cache_.k[0]->nb[1];
-    for (int il = 0; il < n_layer; ++il) {
-        ggml_backend_tensor_get(cache_.k[il], snap.k_snap[il]->data, 0, bytes);
-        ggml_backend_tensor_get(cache_.v[il], snap.v_snap[il]->data, 0, bytes);
+    {
+        auto xfer = pinned_xfer_.scope(backend_);
+        for (int il = 0; il < n_layer; ++il) {
+            const bool is_swa = (il < (int)w_.layers.size()) ? w_.layers[il].is_swa : (il % 4 != 3);
+            const int rows = (int)snap.k_snap[il]->ne[1];
+            const size_t row_bytes = cache_.k[il]->nb[1];
+            int anc_rows = 0;
+            if (!is_swa && anc && il < (int)anc->k_snap.size() &&
+                anc->k_snap[il] && anc->v_snap[il] &&
+                anc->k_snap[il]->type == cache_.k[il]->type &&
+                anc->cur_pos > 0 && anc->cur_pos <= rows) {
+                anc_rows = anc->cur_pos;
+                const size_t anc_bytes = (size_t)anc_rows * row_bytes;
+                std::memcpy(snap.k_snap[il]->data, anc->k_snap[il]->data, anc_bytes);
+                std::memcpy(snap.v_snap[il]->data, anc->v_snap[il]->data, anc_bytes);
+            }
+            const int delta_rows = rows - anc_rows;
+            if (delta_rows > 0) {
+                const size_t off = (size_t)anc_rows * row_bytes;
+                const size_t delta_bytes = (size_t)delta_rows * row_bytes;
+                xfer.d2h(cache_.k[il], off, (uint8_t *)snap.k_snap[il]->data + off, delta_bytes);
+                xfer.d2h(cache_.v[il], off, (uint8_t *)snap.v_snap[il]->data + off, delta_bytes);
+            }
+        }
+        if (snap.feat_snap && cache_.target_feat && snap.feat_rows > 0) {
+            const int feat_cap = cache_.target_feat_cap;
+            const size_t row_bytes = cache_.target_feat->nb[1];
+            const int start_pos = snap_pos - snap.feat_rows;
+            int done = 0;
+            while (done < snap.feat_rows) {
+                const int ring_slot = (start_pos + done) % feat_cap;
+                const int seg = std::min(snap.feat_rows - done, feat_cap - ring_slot);
+                xfer.d2h(cache_.target_feat,
+                         (size_t)ring_slot * row_bytes,
+                         (uint8_t *)snap.feat_snap->data + (size_t)done * row_bytes,
+                         (size_t)seg * row_bytes);
+                done += seg;
+            }
+        }
+        xfer.finish();
     }
     snap.cur_pos = snap_pos;
+    if (live_kv_valid_ && (int)live_kv_tokens_.size() >= snap_pos) {
+        snap.tokens.assign(live_kv_tokens_.begin(), live_kv_tokens_.begin() + snap_pos);
+    }
+    if (snap_pos == cache_.cur_pos) {
+        snap.last_logits = last_logits_;
+    }
+    snap.last_tok = cache_.last_tok;
     return true;
+}
+
+bool MuseGlimmerBackend::snapshot_save_deferred(int slot) {
+    if (parked_ || slot < 0 || slot >= PREFIX_SLOTS) return false;
+    if (cache_.cur_pos <= 0 || cache_.cur_pos > cache_.max_ctx) return false;
+    if (live_slot_ >= 0 && live_slot_ != slot) snapshot_flush_deferred();
+    snapshot_free(slot);
+    live_slot_ = slot;
+    return true;
+}
+
+void MuseGlimmerBackend::snapshot_flush_deferred() {
+    const int slot = live_slot_;
+    live_slot_ = -1;
+    if (slot >= 0) snapshot_save(slot);
 }
 
 size_t MuseGlimmerBackend::snapshot_bytes_estimate(int tokens) const {
     const int64_t clamped = std::max<int64_t>(0, std::min<int64_t>(tokens, cache_.max_ctx));
-    const ggml_type t = cache_.k.empty() || !cache_.k[0] ? w_.compute_type : cache_.k[0]->type;
-    const size_t row_bytes = ggml_row_size(t, (int64_t)w_.head_dim * w_.n_head_kv);
-    return (size_t)2 * (size_t)cache_.n_layer * row_bytes * (size_t)clamped;
+    const int64_t swa_rows = std::min<int64_t>(clamped, cache_.swa_cap > 0 ? cache_.swa_cap : cache_.max_ctx);
+    size_t total = 0;
+    for (int il = 0; il < cache_.n_layer; ++il) {
+        const bool is_swa = (il < (int)w_.layers.size()) ? w_.layers[il].is_swa : (il % 4 != 3);
+        const ggml_type t = (!cache_.k.empty() && cache_.k[il]) ? cache_.k[il]->type : w_.compute_type;
+        const size_t row_bytes = ggml_row_size(t, (int64_t)w_.head_dim * w_.n_head_kv);
+        total += 2 * row_bytes * (size_t)(is_swa ? swa_rows : clamped);
+    }
+    if (cache_.target_feat && cache_.target_feat_cap > 0) {
+        const int64_t feat_rows = std::min<int64_t>(clamped, cache_.target_feat_cap);
+        total += (size_t)feat_rows * cache_.target_feat->nb[1];
+    }
+    return total;
 }
 
 void MuseGlimmerBackend::snapshot_free(int slot) {
     if (slot < 0 || slot >= PREFIX_SLOTS) return;
+    if (slot == live_slot_) live_slot_ = -1;
     free_muse_glimmer_snapshot(snapshots_[slot]);
 }
 
 bool MuseGlimmerBackend::snapshot_used(int slot) const {
-    return slot >= 0 && slot < PREFIX_SLOTS && snapshots_[slot].ctx != nullptr;
+    return slot >= 0 && slot < PREFIX_SLOTS &&
+           (slot == live_slot_ || snapshots_[slot].ctx != nullptr);
 }
 
 int MuseGlimmerBackend::snapshot_cur_pos(int slot) const {
     if (slot < 0 || slot >= PREFIX_SLOTS) return -1;
+    if (slot == live_slot_) return cache_.cur_pos;
     return snapshots_[slot].cur_pos;
 }
 
 ModelBackend::SnapshotRef MuseGlimmerBackend::snapshot_ref(int slot) const {
     ModelBackend::SnapshotRef ref;
-    if (slot < 0 || slot >= PREFIX_SLOTS || !snapshots_[slot].ctx) return ref;
+    if (slot < 0 || slot >= PREFIX_SLOTS || slot == live_slot_ || !snapshots_[slot].ctx) return ref;
     ref.ctx = snapshots_[slot].ctx;
     ref.buf = snapshots_[slot].buf;
     ref.cur_pos = snapshots_[slot].cur_pos;
@@ -1694,6 +2159,7 @@ bool MuseGlimmerBackend::handle_compress(const std::string & line,
 }
 
 void MuseGlimmerBackend::shutdown() {
+    clear_step_graphs();
     free_decode_draft();
     for (int i = 0; i < PREFIX_SLOTS; ++i) snapshot_free(i);
     free_muse_glimmer_cache(cache_);

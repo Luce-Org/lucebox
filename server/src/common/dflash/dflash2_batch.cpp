@@ -28,6 +28,8 @@ struct ProjectionGraph {
     ggml_tensor * lm_head = nullptr;
     const LoraWeights * lora = nullptr;
     int n_positions = 0;
+    float logit_scale = 1.0f;
+    float softcap = 0.0f;
     std::vector<uint8_t> arena;
     ggml_context * ctx = nullptr;
     ggml_cgraph * gf = nullptr;
@@ -227,12 +229,15 @@ Graph * find_cached_graph(std::vector<std::unique_ptr<Graph>> & cached,
 ProjectionGraph * ensure_projection_graph(
         SelectorCache & cache, const DraftWeights & dw,
         ggml_backend_t backend, ggml_tensor * lm_head, int n_positions,
-        const LoraWeights * lora = nullptr) {
+        const LoraWeights * lora = nullptr,
+        float logit_scale = 1.0f,
+        float softcap = 0.0f) {
     if (ProjectionGraph * hit = find_cached_graph(
             cache.projections, cache.shared_proj_alloc, cache.active_proj,
             [&](const ProjectionGraph & g) {
                 return g.dw == &dw && g.backend == backend && g.lm_head == lm_head &&
-                       g.lora == lora && g.n_positions == n_positions;
+                       g.lora == lora && g.n_positions == n_positions &&
+                       g.logit_scale == logit_scale && g.softcap == softcap;
             })) {
         return hit;
     }
@@ -264,6 +269,14 @@ ProjectionGraph * ensure_projection_graph(
     // Fuse lm_head and selector.hproj into one launch so inp_hidden is copied
     // only once per draft round.
     graph->logits = lora_mul_mat(graph->ctx, lora, lm_head, graph->inp_hidden);
+    if (logit_scale != 1.0f) {
+        graph->logits = ggml_scale(graph->ctx, graph->logits, logit_scale);
+    }
+    if (softcap > 0.0f) {
+        graph->logits = ggml_scale(graph->ctx, graph->logits, 1.0f / softcap);
+        graph->logits = ggml_tanh(graph->ctx, graph->logits);
+        graph->logits = ggml_scale(graph->ctx, graph->logits, softcap);
+    }
     graph->hproj  = ggml_mul_mat(graph->ctx, selector.hproj, graph->inp_hidden);
     ggml_set_output(graph->logits);
     ggml_set_output(graph->hproj);
@@ -284,6 +297,8 @@ ProjectionGraph * ensure_projection_graph(
     graph->lm_head = lm_head;
     graph->lora = lora;
     graph->n_positions = n_positions;
+    graph->logit_scale = logit_scale;
+    graph->softcap = softcap;
     cache.projections.push_back(std::move(graph));
     return cache.projections.back().get();
 }
@@ -662,7 +677,9 @@ bool dflash2_select_chains_batched_device(
         int q_len,
         const std::vector<int32_t> & last_tokens,
         std::vector<std::vector<int32_t>> & draft_tokens,
-        const LoraWeights * lora) {
+        const LoraWeights * lora,
+        float logit_scale,
+        float softcap) {
     const int n_lanes = static_cast<int>(hidden_by_lane.size());
     if (!validate_common_inputs(dw, backend, lm_head, n_lanes, q_len, last_tokens)) {
         draft_tokens.clear();
@@ -684,7 +701,7 @@ bool dflash2_select_chains_batched_device(
     // mid-call while finish_batched_selection holds a reference to it.
     cache.sync_generation(dflash2_selector_graph_generation());
     ProjectionGraph * projection = ensure_projection_graph(
-        cache, dw, backend, lm_head, n_positions, lora);
+        cache, dw, backend, lm_head, n_positions, lora, logit_scale, softcap);
     if (!projection) {
         draft_tokens.clear();
         return false;
@@ -739,14 +756,17 @@ bool dflash2_select_chain_device(
         int q_len,
         int32_t last_tok,
         std::vector<int32_t> & draft_tok,
-        const LoraWeights * lora) {
+        const LoraWeights * lora,
+        float logit_scale,
+        float softcap) {
     if (!draft_hidden) return false;
     SelectorCache & cache = selector_cache_owner.impl();
     cache.single_hidden[0] = draft_hidden;
     cache.single_roots[0] = last_tok;
     if (!dflash2_select_chains_batched_device(
             selector_cache_owner, dw, backend, lm_head,
-            cache.single_hidden, q_len, cache.single_roots, cache.single_out, lora) ||
+            cache.single_hidden, q_len, cache.single_roots, cache.single_out, lora,
+            logit_scale, softcap) ||
         cache.single_out.size() != 1) {
         return false;
     }

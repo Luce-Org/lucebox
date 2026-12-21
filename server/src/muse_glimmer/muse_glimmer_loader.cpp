@@ -319,7 +319,7 @@ bool load_muse_glimmer_model(const std::string & path,
     // to back in the weight buffer with no padding between them.
     {
         ggml_init_params sip{};
-        sip.mem_size = (size_t)(n_layer * 2 + 8) * ggml_tensor_overhead();
+        sip.mem_size = (size_t)(n_layer * 4 + 8) * ggml_tensor_overhead();
         sip.no_alloc = true;
         out.stack_ctx = ggml_init(sip);
         const ggml_backend_buffer_type_t buft =
@@ -327,8 +327,7 @@ bool load_muse_glimmer_model(const std::string & path,
         auto make_stack = [&](ggml_tensor * first, ggml_tensor * second,
                               const char * name) -> ggml_tensor * {
             if (!out.stack_ctx || !first || !second) return nullptr;
-            if (first->type != second->type || first->ne[0] != second->ne[0] ||
-                first->ne[1] != second->ne[1]) return nullptr;
+            if (first->type != second->type || first->ne[0] != second->ne[0]) return nullptr;
             if (!ggml_is_contiguous(first) || !ggml_is_contiguous(second)) return nullptr;
             const char * f = (const char *) first->data;
             const char * s = (const char *) second->data;
@@ -343,22 +342,28 @@ bool load_muse_glimmer_model(const std::string & path,
             }
             return st;
         };
-        int n_gate_up = 0, n_qg = 0;
+        int n_gate_up = 0, n_qg = 0, n_kv = 0, n_qgkv = 0;
         for (int il = 0; il < n_layer; il++) {
             auto & L = out.layers[il];
             char nm[96];
             std::snprintf(nm, sizeof(nm), "blk.%d.wq_gate.stacked", il);
             L.wq_gate = make_stack(L.wq, L.wqkv_gate, nm);
             n_qg += L.wq_gate != nullptr;
+            std::snprintf(nm, sizeof(nm), "blk.%d.wkv.stacked", il);
+            L.wkv = make_stack(L.wk, L.wv, nm);
+            n_kv += L.wkv != nullptr;
+            std::snprintf(nm, sizeof(nm), "blk.%d.wq_gate_kv.stacked", il);
+            L.wq_gate_kv = (L.wq_gate && L.wkv) ? make_stack(L.wq_gate, L.wkv, nm) : nullptr;
+            n_qgkv += L.wq_gate_kv != nullptr;
             std::snprintf(nm, sizeof(nm), "blk.%d.ffn_gate_up.stacked", il);
             L.ffn_gate_up = make_stack(L.ffn_gate, L.ffn_up, nm);
             n_gate_up += L.ffn_gate_up != nullptr;
         }
-        if (n_qg > 0 || n_gate_up > 0) {
-            std::fprintf(stderr, "[muse-glimmer] weight stacks: Q||gate %d/%d, gate|up %d/%d\n",
-                         n_qg, n_layer, n_gate_up, n_layer);
+        if (n_qg > 0 || n_kv > 0 || n_qgkv > 0 || n_gate_up > 0) {
+            std::fprintf(stderr, "[muse-glimmer] weight stacks: Q||gate %d/%d, K|V %d/%d, Q||gate|K|V %d/%d, gate|up %d/%d\n",
+                         n_qg, n_layer, n_kv, n_layer, n_qgkv, n_layer, n_gate_up, n_layer);
         }
-        if (n_qg == 0 && n_gate_up == 0 && out.stack_ctx) {
+        if (n_qg == 0 && n_kv == 0 && n_qgkv == 0 && n_gate_up == 0 && out.stack_ctx) {
             ggml_free(out.stack_ctx);
             out.stack_ctx = nullptr;
         }

@@ -48,6 +48,8 @@ struct MuseGlimmerLayer {
     ggml_tensor * ffn_down       = nullptr;  // [ffn, hidden]
     // Zero-copy row stacks over adjacent weights (Qwen3.8-27B glue fusions):
     ggml_tensor * wq_gate        = nullptr;  // wq|wqkv_gate [hidden, 2*q_dim]
+    ggml_tensor * wkv            = nullptr;  // wk|wv [hidden, 2*kv_dim]
+    ggml_tensor * wq_gate_kv     = nullptr;  // wq|wqkv_gate|wk|wv [hidden, 2*q_dim+2*kv_dim]
     ggml_tensor * ffn_gate_up    = nullptr;  // ffn_gate|ffn_up [hidden, 2*ffn]
     bool          is_swa         = false;    // sliding-window layer
 };

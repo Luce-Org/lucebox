@@ -18,6 +18,9 @@
 #include "common/dflash/dflash2_head.h"
 #include "internal.h"
 #include "common/sampler.h"
+#include "common/pinned_transfer.h"
+#include "common/pinned_stage.h"
+#include <memory>
 
 #include "ggml.h"
 #include "ggml-backend.h"
@@ -48,7 +51,11 @@ struct MuseGlimmerCache {
     int max_ctx  = 0;
     int n_layer  = 0;
 
-    // Per-layer K/V: [head_dim * n_head_kv, max_ctx] (position-major).
+    // Per-layer K/V: [head_dim * n_head_kv, layer_cap] (position-major).
+    // SWA layers use a ring buffer of size swa_cap (<= max_ctx); global layers use max_ctx.
+    int swa_cap = 0;
+    ggml_type type_k_swa = GGML_TYPE_F16;
+    ggml_type type_k_global = GGML_TYPE_F16;
     std::vector<ggml_tensor *> k;
     std::vector<ggml_tensor *> v;
 
@@ -76,8 +83,14 @@ bool  create_muse_glimmer_target_feat(ggml_backend_t backend, MuseGlimmerCache &
 
 struct MuseGlimmerSnapshot {
     int  cur_pos = 0;
+    int  swa_rows = 0;
+    int  feat_rows = 0;
     std::vector<ggml_tensor *> k_snap;
     std::vector<ggml_tensor *> v_snap;
+    ggml_tensor *         feat_snap = nullptr;
+    std::vector<int32_t>  tokens;
+    std::vector<float>    last_logits;
+    int32_t               last_tok = -1;
     ggml_context *        ctx = nullptr;
     ggml_backend_buffer_t buf = nullptr;
 };
@@ -106,6 +119,8 @@ public:
                                  const DaemonIO & io) override;
 
     bool snapshot_save(int slot) override;
+    bool snapshot_save_deferred(int slot) override;
+    void snapshot_flush_deferred() override;
     void snapshot_free(int slot) override;
     bool snapshot_used(int slot) const override;
     int  snapshot_cur_pos(int slot) const override;
@@ -134,7 +149,11 @@ public:
     bool do_step(const float * embed, int n_tokens, int kv_start,
                  std::vector<float> & out_logits, int capture_base = -1,
                  std::vector<float> * all_logits = nullptr,
-                 std::vector<int32_t> * all_argmax = nullptr);
+                 std::vector<int32_t> * all_argmax = nullptr,
+                 bool need_logits = true,
+                 bool skip_host_logits_readback = false);
+    bool do_verify_device_logits(const std::vector<int32_t> & tokens, int base_pos);
+    bool read_verify_row(int row, std::vector<float> & out);
 
     // Accessors for the DFlash target adapter.
     MuseGlimmerWeights & weights() { return w_; }
@@ -156,8 +175,20 @@ private:
     // DFlash draft state
     DraftWeights          dw_;
     ggml_backend_t        draft_backend_ = nullptr;
+    bool                  owns_draft_backend_ = true;
     DraftFeatureMirror    feature_mirror_;
+    bool                  feature_mirror_owning_ = true;
     DraftKvState          draft_kv_;
+    PinnedTransfer        pinned_xfer_;
+    PinnedStage           step_io_stage_;
+    PinnedStage           draft_io_stage_;
+    struct MuseStepGraph;
+    static constexpr size_t kMaxStepGraphs = 8;
+    std::vector<std::unique_ptr<MuseStepGraph>> step_graphs_;
+    ggml_gallocr_t        shared_step_alloc_ = nullptr;
+    const MuseStepGraph * active_step_graph_ = nullptr;
+    MuseStepGraph *       last_step_graph_ = nullptr;
+    void clear_step_graphs();
     DFlash2BatchSelectorCache dflash2_selector_cache_;
     MuseGlimmerDFlashTarget * dflash_target_ = nullptr;
     bool                  draft_parked_ = false;
@@ -167,9 +198,12 @@ private:
 
     static constexpr int PREFIX_SLOTS = ModelBackend::kMaxSlots;
     MuseGlimmerSnapshot   snapshots_[PREFIX_SLOTS];
+    int                   live_slot_ = -1;
+    std::vector<int32_t>  live_kv_tokens_;
+    bool                  live_kv_valid_ = false;
 
     int do_prefill(const std::vector<int32_t> & tokens, const DaemonIO & io,
-                   int kv_offset = 0);
+                   int kv_offset = 0, int snap_slot = -1, int snap_pos = -1);
     bool do_decode(int committed, std::vector<int32_t> & out_tokens,
                    const DaemonIO & io, ThinkingBudget & budget,
                    bool & forced_close);

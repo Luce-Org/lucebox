@@ -104,9 +104,9 @@ bool MuseGlimmerDFlashTarget::snapshot_kv() {
     // Copy only the live prefix (first cur_pos rows, position-major): the
     // snapshot is restored to exactly this length, and copying the full
     // max_ctx allocation every speculative step wastes bandwidth.
-    const int rows = std::min(cache_.cur_pos, cache_.k.empty() ? 0 : (int)cache_.k[0]->ne[1]);
     for (int il = 0; il < w_.n_layer; ++il) {
         if (cache_.k[il] && verify_snap_.k_snap[il]) {
+            const int rows = std::min(cache_.cur_pos, (int)cache_.k[il]->ne[1]);
             copy_kv_prefix(cache_.k[il], verify_snap_.k_snap[il], rows);
             copy_kv_prefix(cache_.v[il], verify_snap_.v_snap[il], rows);
         }
@@ -116,9 +116,9 @@ bool MuseGlimmerDFlashTarget::snapshot_kv() {
 
 bool MuseGlimmerDFlashTarget::restore_kv() {
     if (verify_snap_.k_snap.empty()) return false;
-    const int rows = std::min(verify_snap_.cur_pos, cache_.k.empty() ? 0 : (int)cache_.k[0]->ne[1]);
     for (int il = 0; il < w_.n_layer; ++il) {
         if (cache_.k[il] && verify_snap_.k_snap[il]) {
+            const int rows = std::min(verify_snap_.cur_pos, (int)cache_.k[il]->ne[1]);
             copy_kv_prefix(verify_snap_.k_snap[il], cache_.k[il], rows);
             copy_kv_prefix(verify_snap_.v_snap[il], cache_.v[il], rows);
         }
@@ -144,7 +144,6 @@ bool MuseGlimmerDFlashTarget::project_hidden_to_tokens(
         std::vector<int32_t> & tokens_out) {
     // lm_head → per-column argmax. The final-logit
     // scale and tanh softcap are monotonic, so argmax is unchanged.
-    const int vocab = w_.n_vocab;
     tokens_out.assign((size_t)n_tokens, 0);
 
     ggml_init_params ip{};
@@ -206,9 +205,19 @@ bool MuseGlimmerDFlashTarget::project_hidden_to_topk(
     ggml_set_input(inp);
     // Draft hidden states are already final-RMSNorm'd by the drafter; skip
     // the target's out_norm (applying it twice destroys the candidate logits).
-    // Raw target lm_head logits (no target logit_scale/softcap): the DFlash2
-    // selector's compatibility score is calibrated against unscaled logits.
+    // Raw target lm_head logits by default (A/B measured on R9700: 51.4% vs 28.9%).
+    // Opt into target logit_scale + softcap with LUCE_MUSE_SELECTOR_SCALED_LOGITS=1.
     ggml_tensor * logits = ggml_mul_mat(ctx, w_.output, inp);
+    if (std::getenv("LUCE_MUSE_SELECTOR_SCALED_LOGITS")) {
+        if (w_.logit_scale != 1.0f) {
+            logits = ggml_scale(ctx, logits, w_.logit_scale);
+        }
+        if (w_.softcap > 0.0f) {
+            logits = ggml_scale(ctx, logits, 1.0f / w_.softcap);
+            logits = ggml_tanh(ctx, logits);
+            logits = ggml_scale(ctx, logits, w_.softcap);
+        }
+    }
     ggml_set_output(logits);
     ggml_cgraph * gf = ggml_new_graph(ctx);
     ggml_build_forward_expand(gf, logits);

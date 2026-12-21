@@ -1118,9 +1118,9 @@ static std::string write_muse_marker_tokenizer_fixture() {
     gguf_context * g = gguf_init_empty();
     const char * tokens[] = {
         "x",
-        "< |start|>",
-        "< |eot|>",
-        "< |eom|>",
+        "<|start|>",
+        "<|eot|>",
+        "<|eom|>",
     };
     const uint32_t token_types[] = {1, 3, 3, 3};
     gguf_set_arr_str(g, "tokenizer.ggml.tokens", tokens,
@@ -5413,8 +5413,8 @@ TEST_CASE(ServerUnitFixture, test_resolve_muse_chat_markers) {
     TEST_ASSERT(!markers.role_starts_delimit);
 
     // [start 1, 100, eom 3, 101, eot 2] [start 1, 102, eot 2] [start 1, 103]
-    // The < |eom|> sub-message closes the first turn; boundaries sit just
-    // after each following < |start|>.
+    // The <|eom|> sub-message closes the first turn; boundaries sit just
+    // after each following <|start|>.
     const std::vector<int32_t> prompt = {1, 100, 3, 101, 2, 1, 102, 2, 1, 103};
     TEST_ASSERT(find_all_boundaries(prompt, markers) ==
                 std::vector<int>({6, 9}));
