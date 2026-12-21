@@ -232,6 +232,20 @@ static bool env_flag_disabled(const char * name) {
     return value && std::strcmp(value, "0") == 0;
 }
 
+static int deepseek4_late_context_begin() {
+    static const int late_context_begin = [] {
+        const char * raw = std::getenv("LUCE_DS4_LATE_CONTEXT_BEGIN");
+        if (!raw || !*raw) return 32768;
+        char * end = nullptr;
+        const long parsed = std::strtol(raw, &end, 10);
+        return end && end != raw && *end == '\0' && parsed > 0 &&
+                       parsed <= 262144
+            ? (int) parsed
+            : 32768;
+    }();
+    return late_context_begin;
+}
+
 
 // The expert usage profile that ranks placement: LUCE_DS4_HOTNESS_CSV, or
 // else the route counts earlier runs learned into LUCE_DS4_ROUTING_STATS_OUT.
@@ -1789,7 +1803,17 @@ int DeepSeek4Backend::staged_chunk_rows(const StagedPrefill & item, int max_rows
     // per-chunk fixed cost); only the late-context scratch bound applies.
     // Same placement-aware cap as single-request sparse prefill: only the
     // qualified R9700 + Strix Halo placement takes 2K chunks at long context.
+    const int late_begin = deepseek4_late_context_begin();
+    const bool use_early_cap = !item.images && !cluster_ &&
+                               hybrid_early_context_chunk_cap_ > hybrid_prefill_chunk_cap_ &&
+                               item.done < late_begin;
+    const int effective_cap = use_early_cap
+        ? hybrid_early_context_chunk_cap_
+        : hybrid_prefill_chunk_cap_;
     const int capped = deepseek4_hybrid_prefill_chunk_tokens(
+        std::max(min_rows, max_rows), item.prefix,
+        effective_cap, hybrid_long_context_chunk_);
+    const int late_capped = deepseek4_hybrid_prefill_chunk_tokens(
         std::max(min_rows, max_rows), item.prefix,
         hybrid_prefill_chunk_cap_, hybrid_long_context_chunk_);
     const auto * images = item.images
@@ -1800,11 +1824,32 @@ int DeepSeek4Backend::staged_chunk_rows(const StagedPrefill & item, int max_rows
         return vision::staged_prefill_chunk(images->spans(), uint64_t(item.done), remaining,
                                             std::max(min_rows, capped), min_rows);
     }
-    int n = deepseek4_hybrid_prefill_step_tokens(
-        std::max(min_rows, capped), item.done, remaining);
-    n = std::min(n, remaining);
-    if (n < remaining && remaining - n < min_rows) n = remaining - min_rows;
-    if (n < min_rows) n = remaining;  // the whole short tail in one chunk
+    const int mem_cap = std::max(min_rows, capped);
+    int n = deepseek4_hybrid_prefill_step_tokens(mem_cap, item.done, remaining);
+    // Keep the hard early/late memory boundary independent of adaptive
+    // throughput flags whenever the early cap exceeds the long-context cap.
+    if (use_early_cap && item.done < late_begin && item.done + n > late_begin) {
+        n = late_begin - item.done;
+    }
+    n = std::min({n, remaining, mem_cap});
+    if (n < remaining && remaining - n < min_rows) {
+        const int merge_cap = (item.done + remaining <= late_begin)
+            ? mem_cap
+            : std::min(mem_cap, std::max(min_rows, late_capped));
+        if (remaining <= merge_cap) {
+            n = remaining;
+        } else if (n > min_rows) {
+            n = std::max(min_rows, remaining - min_rows);
+        }
+    }
+    if (n < min_rows) {
+        // Short boundary fragment (e.g. item.done just below late_begin with a
+        // large remaining prompt): never bypass the fitted memory limit.
+        const int safe_cap = (item.done + remaining <= late_begin)
+            ? mem_cap
+            : std::min(mem_cap, std::max(min_rows, late_capped));
+        n = std::min(remaining, std::max(min_rows, safe_cap));
+    }
     return n;
 }
 
@@ -1853,17 +1898,31 @@ bool DeepSeek4Backend::run_staged_chunk(StagedPrefill & item, int max_rows,
     // 128-row raw ring for layers past the deepest KV compressor source).
     const int remaining = item.stop() - item.done;
     if (!images && moe_hybrid_ && remaining >= 2 * DS4_MIN_LAYER_MAJOR_PREFILL_TOKENS) {
-        const int default_band = vision_
-            ? 1024
-            : deepseek4_hybrid_prefill_chunk_tokens(
-                  cfg_.chunk > 0 ? cfg_.chunk : 1024, item.prefix,
-                  hybrid_prefill_chunk_cap_, hybrid_long_context_chunk_);
+        const int late_begin = deepseek4_late_context_begin();
+        const auto staged_band_cap_at = [&](int pos) {
+            const int cap = (!cluster_ &&
+                             hybrid_early_context_chunk_cap_ > hybrid_prefill_chunk_cap_ &&
+                             pos < late_begin)
+                ? hybrid_early_context_chunk_cap_
+                : hybrid_prefill_chunk_cap_;
+            const int def_band = vision_
+                ? 1024
+                : deepseek4_hybrid_prefill_chunk_tokens(
+                      cfg_.chunk > 0 ? cfg_.chunk : 1024, item.prefix,
+                      cap, hybrid_long_context_chunk_);
+            return staged_layer_major_band_cap(def_band, cap);
+        };
         const int cut = bounded_replay_cut();
+        const int replay_tail_start = item.prefix - w_.n_swa;
+        const int replay_tail_cap = (item.prefix <= late_begin)
+            ? staged_band_cap_at(replay_tail_start)
+            : std::min(staged_band_cap_at(replay_tail_start), staged_band_cap_at(late_begin));
         const bool use_replay = (cut >= 0 && cut + 1 < w_.n_layer &&
                                  item.cuts.empty() &&
                                  item.prefix > w_.n_swa + 2 * DS4_MIN_LAYER_MAJOR_PREFILL_TOKENS &&
                                  w_.n_swa >= DS4_MIN_LAYER_MAJOR_PREFILL_TOKENS &&
-                                 item.done < item.prefix - w_.n_swa);
+                                 w_.n_swa <= replay_tail_cap &&
+                                 item.done < replay_tail_start);
         const int replay_from = use_replay ? (item.prefix - w_.n_swa) : item.stop();
         const int target_end  = use_replay ? replay_from : item.stop();
         const int rem_target  = target_end - item.done;
@@ -1875,29 +1934,45 @@ bool DeepSeek4Backend::run_staged_chunk(StagedPrefill & item, int max_rows,
             DS4_LAYER_MAJOR_PROMPT_SPAN,
             dev_rows >= 2 * DS4_MIN_LAYER_MAJOR_PREFILL_TOKENS ? dev_rows : DS4_LAYER_MAJOR_PROMPT_SPAN,
         });
-        const int band_cap = staged_layer_major_band_cap(default_band, hybrid_prefill_chunk_cap_);
         std::vector<int> bands;
+        std::vector<int> band_starts;
         int span = 0;
         while (span < pass_cap) {
+            const int band_pos = item.done + span;
+            const int band_cap = staged_band_cap_at(band_pos);
+            const int late_band_cap = staged_band_cap_at(late_begin);
             const int left_pass = pass_cap - span;
             const int left_total = rem_target - span;
-            int b = deepseek4_hybrid_prefill_step_tokens(band_cap, item.done + span, left_pass);
-            b = std::min(b, left_pass);
+            int b = deepseek4_hybrid_prefill_step_tokens(band_cap, band_pos, left_pass);
+            if (band_cap > late_band_cap && band_pos < late_begin && band_pos + b > late_begin) {
+                b = late_begin - band_pos;
+            }
+            b = std::min({b, left_pass, band_cap});
             if (b < left_total && left_total - b < DS4_MIN_LAYER_MAJOR_PREFILL_TOKENS) {
-                if (left_total <= pass_cap && left_total <= DS4_MAX_LAYER_MAJOR_PREFILL_TOKENS) {
+                const int merge_cap = (band_pos + left_total <= late_begin)
+                    ? band_cap : std::min(band_cap, late_band_cap);
+                if (left_total <= pass_cap && left_total <= merge_cap &&
+                    left_total <= DS4_MAX_LAYER_MAJOR_PREFILL_TOKENS) {
                     b = left_total;
                 } else if (b > DS4_MIN_LAYER_MAJOR_PREFILL_TOKENS) {
-                    b = left_total - DS4_MIN_LAYER_MAJOR_PREFILL_TOKENS;
+                    b = std::max(DS4_MIN_LAYER_MAJOR_PREFILL_TOKENS,
+                                 left_total - DS4_MIN_LAYER_MAJOR_PREFILL_TOKENS);
                 }
             }
             if (b < DS4_MIN_LAYER_MAJOR_PREFILL_TOKENS) break;
             bands.push_back(b);
+            band_starts.push_back(band_pos);
             span += b;
         }
         const bool with_tail = use_replay && !bands.empty() && (item.done + span == replay_from);
         const int tail_rows  = with_tail ? w_.n_swa : 0;
         if ((bands.size() >= 2 || with_tail) && span > 0) {
+            const int last_start = band_starts.back();
+            const int last_band_cap = (last_start + bands.back() + tail_rows <= late_begin)
+                ? staged_band_cap_at(last_start)
+                : std::min(staged_band_cap_at(last_start), staged_band_cap_at(late_begin));
             const bool tail_merged = with_tail &&
+                bands.back() + tail_rows <= last_band_cap &&
                 bands.back() + tail_rows <= DS4_MAX_LAYER_MAJOR_PREFILL_TOKENS;
             if (tail_merged) bands.back() += tail_rows;
             else if (with_tail) bands.push_back(tail_rows);
@@ -3843,9 +3918,14 @@ bool DeepSeek4Backend::init_streamed_expert_tier() {
 // which the model that ran meanwhile may have taken some of.
 // False when a device is below its limit.
 bool DeepSeek4Backend::log_device_memory(const char * when, bool expert_tier_serving) const {
+    const int secondary_mem_device =
+        (stream_cache_device_ >= 0 && stream_cache_device_ != cfg_.device.gpu)
+            ? stream_cache_device_
+            : (expert_gpu_same_runtime_ && expert_gpu_ >= 0 && expert_gpu_ != cfg_.device.gpu
+                   ? expert_gpu_ : -1);
     std::vector<int> devices = {cfg_.device.gpu};
-    if (stream_cache_device_ >= 0 && stream_cache_device_ != cfg_.device.gpu) {
-        devices.push_back(stream_cache_device_);
+    if (secondary_mem_device >= 0) {
+        devices.push_back(secondary_mem_device);
     }
     bool ok = true;
     for (int device : devices) {
@@ -3871,7 +3951,10 @@ bool DeepSeek4Backend::log_device_memory(const char * when, bool expert_tier_ser
 bool DeepSeek4Backend::check_device_headroom(bool expert_tier_serving) const {
     bool ok = log_device_memory(nullptr, expert_tier_serving);
     // Locked host memory cannot be reclaimed: the host keeps the OS reserve free.
-    const size_t locked = stream_cache_device_ >= 0 ? ggml_backend_cuda_host_spill_bytes(stream_cache_device_) : 0;
+    const int secondary_mem_device =
+        (stream_cache_device_ >= 0) ? stream_cache_device_
+        : (expert_gpu_same_runtime_ && expert_gpu_ >= 0 ? expert_gpu_ : -1);
+    const size_t locked = secondary_mem_device >= 0 ? ggml_backend_cuda_host_spill_bytes(secondary_mem_device) : 0;
     if (locked > 0) {
         const uint64_t avail = host_available_bytes();
         // Beside a kept tier nothing new is locked: the serving limit, as on the device.
@@ -3974,19 +4057,24 @@ bool DeepSeek4Backend::size_hybrid_prefill_chunk() {
         }
     }
     int tokens = fit(cfg_.device.gpu, per_token.target, per_token.target_fixed);
-    if (stream_cache_device_ >= 0 && stream_cache_device_ != cfg_.device.gpu) {
+    const int secondary_mem_device =
+        (stream_cache_device_ >= 0 && stream_cache_device_ != cfg_.device.gpu)
+            ? stream_cache_device_
+            : (expert_gpu_same_runtime_ && expert_gpu_ >= 0 && expert_gpu_ != cfg_.device.gpu
+                   ? expert_gpu_ : -1);
+    if (secondary_mem_device >= 0) {
         size_t free_b = 0, total_b = 0;
-        ggml_backend_cuda_get_device_room(stream_cache_device_, &free_b, &total_b);
-        const size_t keep = ds4_device_headroom_bytes(stream_cache_device_) / 2;
+        ggml_backend_cuda_get_device_room(secondary_mem_device, &free_b, &total_b);
+        const size_t keep = ds4_device_headroom_bytes(secondary_mem_device) / 2;
         if (free_b < keep + 64 * per_token.second) {
             std::fprintf(stderr,
                          "[deepseek4] device %d needs %.2f GiB free to prefill 64 tokens, %.2f GiB are; "
                          "lower the expert budgets\n",
-                         stream_cache_device_, (keep + 64 * per_token.second) / 1073741824.0,
+                         secondary_mem_device, (keep + 64 * per_token.second) / 1073741824.0,
                          free_b / 1073741824.0);
             return false;
         }
-        tokens = std::min(tokens, fit(stream_cache_device_, per_token.second, 0));
+        tokens = std::min(tokens, fit(secondary_mem_device, per_token.second, 0));
     }
     // A prompt that ends within one band and its replay tail runs with the
     // context at its shortest: that band may exceed the long-context cap, up
@@ -3997,8 +4085,8 @@ bool DeepSeek4Backend::size_hybrid_prefill_chunk() {
         for (int it = 0; it < 4; ++it) {
             const HybridPrefillScratch s = hybrid_prefill_scratch_per_token(w_, rows + w_.n_swa, rows);
             int fits = fit(cfg_.device.gpu, s.target, s.target_fixed);
-            if (stream_cache_device_ >= 0 && stream_cache_device_ != cfg_.device.gpu) {
-                fits = std::min(fits, fit(stream_cache_device_, s.second, 0));
+            if (secondary_mem_device >= 0) {
+                fits = std::min(fits, fit(secondary_mem_device, s.second, 0));
             }
             if (fits >= rows) break;
             rows = fits;
@@ -4008,6 +4096,32 @@ bool DeepSeek4Backend::size_hybrid_prefill_chunk() {
         if (hybrid_short_prompt_rows_ > 0) {
             std::fprintf(stderr, "[deepseek4] a prompt of up to %d tokens prefills as one band of up to %d\n",
                          hybrid_short_prompt_rows_ + w_.n_swa, hybrid_short_prompt_rows_);
+        }
+        // Deterministic position-based cap for pos < late_context_begin (32768
+        // by default): comp_rows is bounded by early_ctx instead of full 204K
+        // max_ctx. Sized strictly for UNSPLIT execution so direct/staged/retry
+        // (pipeline_off) paths keep identical numerical chunk boundaries and
+        // full primary/secondary VRAM headroom.
+        // Reset on every real sizing pass so a tighter post-unpark fit never
+        // retains a stale larger early-context cap from an earlier load.
+        hybrid_early_context_chunk_cap_ = 0;
+        const int late_begin = deepseek4_late_context_begin();
+        if (!vision_ && max_ctx > late_begin && tokens < chunk) {
+            const int early_ctx = std::min(max_ctx, late_begin);
+            const HybridPrefillScratch early_s =
+                hybrid_prefill_scratch_per_token(w_, early_ctx, chunk);
+            int early_tokens = fit(cfg_.device.gpu, early_s.target, early_s.target_fixed);
+            if (secondary_mem_device >= 0) {
+                early_tokens = std::min(early_tokens, fit(secondary_mem_device, early_s.second, 0));
+            }
+            early_tokens = std::min(early_tokens, chunk);
+            if (early_tokens > tokens) {
+                hybrid_early_context_chunk_cap_ = early_tokens;
+                std::fprintf(stderr,
+                             "[deepseek4] early-context (<%d) prefill chunk cap: %d tokens "
+                             "(unsplit fit, long-context cap=%d)\n",
+                             late_begin, early_tokens, tokens);
+            }
         }
     }
     if (tokens < chunk) {
@@ -5292,16 +5406,7 @@ int deepseek4_hybrid_prefill_step_tokens(
     // the conservative default (the 2K attention arena needs ~1.19 GiB at
     // ~80K and hits a fragmentation cliff on a 10.2 GB budget); operators
     // with more headroom may raise it (LUCE_DS4_LATE_CONTEXT_BEGIN).
-    static const int late_context_begin = [] {
-        const char * raw = std::getenv("LUCE_DS4_LATE_CONTEXT_BEGIN");
-        if (!raw || !*raw) return 32768;
-        char * end = nullptr;
-        const long parsed = std::strtol(raw, &end, 10);
-        return end && end != raw && *end == '\0' && parsed > 0 &&
-                       parsed <= 262144
-            ? (int) parsed
-            : 32768;
-    }();
+    const int late_context_begin = deepseek4_late_context_begin();
     constexpr int late_context_chunk = 1024;
     if (remaining_tokens <= 0) return 0;
 
@@ -5517,8 +5622,17 @@ int DeepSeek4Backend::do_prefill(const std::vector<int32_t> & tokens,
 
     bool snapshot_saved = false;
     bool late_context_chunk_logged = false;
+    const int late_begin = deepseek4_late_context_begin();
+    const int early_chunk = (!short_prompt && !images && !cluster_ &&
+                             bound_hybrid_scratch &&
+                             hybrid_early_context_chunk_cap_ > chunk)
+        ? deepseek4_hybrid_prefill_chunk_tokens(
+              base_chunk, kv_offset + n_total,
+              hybrid_early_context_chunk_cap_, hybrid_long_context_chunk_)
+        : chunk;
     // Decoder SWA bounded replay (bounded_replay_cut). Prompts that save a
-    // snapshot before their end keep the exact path.
+    // snapshot before their end, or whose unsplit SWA tail exceeds the fitted
+    // end-position memory cap, keep the standard chunked path.
     const int replay_cut = bounded_replay_cut();  // the last layer every prompt row runs
     const int replay_from = n_total - w_.n_swa;  // prompt index of the first replay row
     if (env_flag_enabled("LUCE_DS41_DECODER_BOUNDED_REPLAY")) {
@@ -5529,8 +5643,13 @@ int DeepSeek4Backend::do_prefill(const std::vector<int32_t> & tokens,
                          replay_cut, w_.n_swa, w_.n_layer);
         }
     }
+    const int replay_tail_rows = n_total - replay_from;
+    const int replay_tail_cap = bound_hybrid_scratch
+        ? ((kv_offset + n_total <= late_begin) ? early_chunk : chunk)
+        : DS4_MAX_LAYER_MAJOR_PREFILL_TOKENS;
     const bool replay = bounded_replay_runs(images != nullptr || prefill_replay_off_) &&
         replay_from >= DS4_MIN_LAYER_MAJOR_PREFILL_TOKENS &&
+        replay_tail_rows <= replay_tail_cap &&
         !(save_snapshot && snap_pos < kv_offset + n_total);
     DeepSeek4LayerMajorTail replay_tail;
     struct ReplayFloorReset {
@@ -5551,9 +5670,16 @@ int DeepSeek4Backend::do_prefill(const std::vector<int32_t> & tokens,
     // bound, then every boundary a snapshot, a restore or a DSpark capture
     // needs.
     const auto plan_chunk = [&](int i, int pos, bool snapshot_saved) {
+        const int chunk_for_pos = pos < late_begin ? early_chunk : chunk;
         int n_tok = bound_hybrid_scratch
-            ? deepseek4_hybrid_prefill_step_tokens(chunk, pos, n_total - i)
-            : std::min(chunk, n_total - i);
+            ? deepseek4_hybrid_prefill_step_tokens(chunk_for_pos, pos, n_total - i)
+            : std::min(chunk_for_pos, n_total - i);
+        // Hard early/late memory boundary: never allow an early-sized chunk to
+        // cross late_begin even when LUCE_DS4_DISABLE_ADAPTIVE_PREFILL=1.
+        if (bound_hybrid_scratch && early_chunk > chunk &&
+            pos < late_begin && pos + n_tok > late_begin) {
+            n_tok = late_begin - pos;
+        }
         // Keep the final heterogeneous band large enough for expert-major
         // execution. A tiny (<512) remainder falls back to grouped
         // mul_mat_id; the qualified affine MMQ path is deliberately disabled
@@ -5666,10 +5792,19 @@ int DeepSeek4Backend::do_prefill(const std::vector<int32_t> & tokens,
             const bool with_tail = replay && !bands.empty() &&
                 i + span == replay_from && n_total - replay_from >= DS4_MIN_LAYER_MAJOR_PREFILL_TOKENS;
             const int tail_rows = with_tail ? n_total - replay_from : 0;
-            // The tail joins the last band when it fits (one weight read per
-            // layer for both), else it is a band of its own.
-            const bool tail_merged = with_tail &&
-                bands.back() + tail_rows <= DS4_MAX_LAYER_MAJOR_PREFILL_TOKENS;
+            // The tail joins the last band when it fits the fitted cap at the
+            // merged end position (one weight read per layer for both), else
+            // it is a band of its own. Guard bands.back() strictly under with_tail.
+            bool tail_merged = false;
+            if (with_tail) {
+                const int last_band_start = pos + span - bands.back();
+                const int last_band_cap = bound_hybrid_scratch
+                    ? ((last_band_start + bands.back() + tail_rows <= late_begin) ? early_chunk : chunk)
+                    : DS4_MAX_LAYER_MAJOR_PREFILL_TOKENS;
+                tail_merged =
+                    bands.back() + tail_rows <= last_band_cap &&
+                    bands.back() + tail_rows <= DS4_MAX_LAYER_MAJOR_PREFILL_TOKENS;
+            }
             if (tail_merged) bands.back() += tail_rows;
             else if (with_tail) bands.push_back(tail_rows);
             if (layer_major) {

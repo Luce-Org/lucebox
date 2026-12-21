@@ -197,6 +197,23 @@ static inline float fp16_round_f32(float f) {
     return fp16_bits_to_f32(f32_to_fp16_bits(f));
 }
 
+// TW=8 supergroup term rounding: exact IEEE-754 binary16 RNE for all representable
+// magnitudes (|f| <= 65504.0f), while retaining exact FP32 for finite overflows
+// (|f| > 65504.0f) so cancelling supergroups never turn finite inputs into (+Inf)+(-Inf)=NaN.
+// Non-finite inputs (+/-Inf, NaN) propagate unchanged via fp16_round_f32.
+static inline float fp16_round_term_f32(float f) {
+    if (std::isfinite(f) && std::fabs(f) > 65504.0f) {
+        return f;
+    }
+    return fp16_round_f32(f);
+}
+
+static inline float fmax_nan_host(float a, float b) {
+    if (std::isnan(a)) return a;
+    if (std::isnan(b)) return b;
+    return a > b ? a : b;
+}
+
 // In-place unnormalized 256-point Sylvester Walsh-Hadamard transform.
 static inline void fwht256_inplace(float v[256]) {
     for (int len = 1; len < 256; len <<= 1) {
@@ -213,6 +230,12 @@ static inline void fwht256_inplace(float v[256]) {
 
 // Compute x_rot = (x @ Q256) and quantize per-256 supergroup to ROT Q8 (exact silicon match).
 // Q256[i, j] = signs[i] * H_256[i, j] / 16.0f.
+// Matches `lutvq_rot_q8_kernel` bit-for-bit including extreme finite and non-finite inputs:
+//   - Huge finite inputs (any finite |raw| > 1e35) use exact 2^-16 FWHT pre-scaling
+//   - NaN-preserving amax reduction propagates NaN cleanly
+//   - Finite-input FP16 activation-scale overflow clamps to 65504.0f (preventing Inf*0 = NaN
+//     on zero-scale weights), while genuine +/-Inf inputs retain ax_s = +Inf
+//   - Explicit NaN / Inf handling before integer rounding avoids UB on all inputs
 static inline void rot_q8_quantize_host(
         const float * x,
         const int8_t signs[256],
@@ -222,23 +245,62 @@ static inline void rot_q8_quantize_host(
     float buf[256];
     for (int sg = 0; sg < n_sg; ++sg) {
         const float * xs = x + (size_t) sg * 256;
+        bool huge_finite = false;
+        bool any_nonfinite = false;
         for (int i = 0; i < 256; ++i) {
-            buf[i] = xs[i] * (float) signs[i];
+            const float raw = xs[i] * (float) signs[i];
+            buf[i] = raw;
+            if (!std::isfinite(raw)) {
+                any_nonfinite = true;
+            } else if (std::fabs(raw) > 1.0e35f) {
+                huge_finite = true;
+            }
         }
-        fwht256_inplace(buf);
-        float amax = 0.0f;
-        for (int i = 0; i < 256; ++i) {
-            buf[i] *= 0.0625f;
-            const float a = std::fabs(buf[i]);
-            if (a > amax) amax = a;
+        if (huge_finite) {
+            for (int i = 0; i < 256; ++i) {
+                buf[i] *= (1.0f / 65536.0f);
+            }
+            fwht256_inplace(buf);
+            for (int i = 0; i < 256; ++i) {
+                buf[i] *= 4096.0f;
+            }
+        } else {
+            fwht256_inplace(buf);
+            for (int i = 0; i < 256; ++i) {
+                buf[i] *= 0.0625f;
+            }
         }
-        const float ax_s = fp16_round_f32(amax * (1.0f / 127.0f));
+        float amax = std::fabs(buf[0]);
+        for (int i = 1; i < 256; ++i) {
+            amax = fmax_nan_host(amax, std::fabs(buf[i]));
+        }
+        const float ax_s_raw = fp16_round_f32(amax * (1.0f / 127.0f));
+        const float ax_s = (!any_nonfinite && !std::isnan(ax_s_raw) && ax_s_raw > 65504.0f)
+            ? 65504.0f
+            : ax_s_raw;
         ax_s_out[sg] = ax_s;
         int8_t * dst = x_q8_out + (size_t) sg * 256;
-        if (ax_s > 0.0f) {
+        if (std::isnan(ax_s)) {
+            std::memset(dst, 0, 256);
+        } else if (std::isinf(ax_s)) {
             for (int i = 0; i < 256; ++i) {
-                const float r = std::nearbyint(buf[i] / ax_s);
-                const int qi = (int) std::max(-127.0f, std::min(127.0f, r));
+                const float v = buf[i];
+                dst[i] = std::isnan(v) ? 0 : (v > 0.0f ? 127 : (v < 0.0f ? -127 : 0));
+            }
+        } else if (ax_s > 0.0f) {
+            for (int i = 0; i < 256; ++i) {
+                const float v = buf[i];
+                int qi = 0;
+                if (std::isnan(v)) {
+                    qi = 0;
+                } else if (v >= 127.0f * ax_s) {
+                    qi = 127;
+                } else if (v <= -127.0f * ax_s) {
+                    qi = -127;
+                } else {
+                    const float r = std::nearbyint(v / ax_s);
+                    qi = (int) std::max(-127.0f, std::min(127.0f, r));
+                }
                 dst[i] = (int8_t) qi;
             }
         } else {
@@ -315,7 +377,7 @@ static inline float matvec_row_tw8_host(
             }
         }
         const float eff_rs = fp16_bits_to_f32(row_scales_f16[sg]) * LUCE_LUTVQ_EXP27_INV;
-        const float term = fp16_round_f32((float) dot * (ax_s[sg] * eff_rs));
+        const float term = fp16_round_term_f32((float) dot * (ax_s[sg] * eff_rs));
         acc += term;
     }
     return acc;

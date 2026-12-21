@@ -37,11 +37,13 @@ bool ggml_cuda_lutvq_mul_mat(
         ggml_tensor * dst);
 
 // Stream-sync-free MoE matmul (`GGML_OP_MUL_MAT_ID`) for GGML_TYPE_LUCE_LUTVQ.
-// For decode/verify (`n_tokens < 32`), applies Q256 FWHT + ROT Q8 activation
-// prep once per input row and computes exact ROT Q8 + TW=8 integer dot products
-// with Direct 1024xD INT8 LUTs. For prefill (`n_tokens >= 32` on RDNA3/4 when
-// `LUCE_LUTVQ_WMMA_PREFILL` is enabled), uses rotated FP16 activations + fused
-// WMMA FP16->FP32 accumulation (clamping extreme rotated inputs to finite FP16).
+// Applies Q256 FWHT + ROT Q8 activation prep once per input row and computes
+// exact ROT Q8 + TW=8 integer dot products with Direct 1024xD INT8 LUTs:
+//   - Decode/verify (`n_tokens < 32` or fallback): 16-row zero-barrier L0-cached
+//     direct/grouped matmul kernels.
+//   - Prefill (`n_tokens >= 32` on RDNA3/4 when `LUCE_LUTVQ_WMMA_PREFILL` is enabled):
+//     fused RDNA3/4 INT8 WMMA (`BN in {16, 32, 64}`) with per-supergroup TW=8
+//     rescaling (0 ULP parity with decode/verify and `ggml-luce-lutvq.h`).
 // Returns false if `src0->data` is not registered.
 bool ggml_cuda_lutvq_mul_mat_id(
         ggml_backend_cuda_context & ctx,
@@ -51,10 +53,10 @@ bool ggml_cuda_lutvq_mul_mat_id(
         ggml_tensor * dst);
 
 // Stream-sync-free fused Gate + Up + SwiGLU_DS4 MoE matmul in one activation prep
-// and one fused kernel launch (exact ROT Q8 + TW=8 for decode/verify; fused
-// register-resident WMMA FP16->FP32 on RDNA3/4 for prefill `n_tokens >= 32`).
-// Shares rotated activations between gate and up even when gate and up use
-// different per-expert LUT-VQ modes.
+// and one fused kernel launch (16-row zero-barrier L0-cached decode/verify or
+// register-resident RDNA3/4 INT8 WMMA for prefill `n_tokens >= 32`, both exact
+// ROT Q8 + TW=8). Shares rotated activations between gate and up even when gate
+// and up use different per-expert LUT-VQ modes.
 // Returns false unless both `up->src[0]` and `gate->src[0]` are registered with
 // matching shapes and Q256 rotation signs.
 bool ggml_cuda_lutvq_mul_mat_id_glu(

@@ -269,6 +269,71 @@ bool DeepSeek4EngramRuntime::prepare(DeepSeek4EngramTokens & ctx, const int32_t 
     return true;
 }
 
+bool DeepSeek4EngramRuntime::prepare_tree(const DeepSeek4EngramTokens & ctx, const int32_t * tokens,
+                                          const int32_t * parents, int first_pos, size_t count,
+                                          float * keys, std::string * err) const {
+    if (first_pos < 0) { if (err) *err = "engram: negative position"; return false; }
+    if (count == 0) return true;
+    if (!tokens || !parents || !keys) {
+        if (err) *err = "engram: missing tree input buffer";
+        return false;
+    }
+    if (parents[0] != -1) {
+        if (err) *err = "engram: tree root must have parent -1";
+        return false;
+    }
+    for (size_t i = 1; i < count; ++i) {
+        if (parents[i] < 0 || (size_t) parents[i] >= i) {
+            if (err) *err = "engram: invalid tree parent order";
+            return false;
+        }
+    }
+    const int n_layers = hasher_.n_layers();
+    const size_t cols = (size_t) hasher_.cols();
+    const int max_prev = hasher_.max_ngram() - 1;
+    std::vector<uint32_t> ids(count * (size_t) n_layers * cols);
+    for (size_t i = 0; i < count; ++i) {
+        DeepSeek4EngramHistory history;
+        int cur_parent = parents[i];
+        int j = 0;
+        while (j < max_prev && cur_parent >= 0) {
+            if ((size_t) cur_parent >= i) {
+                if (err) *err = "engram: invalid tree parent order";
+                return false;
+            }
+            const int32_t pt = tokens[cur_parent];
+            history.tail[j++] = hasher_.is_text(pt) ? hasher_.compress(pt) : DeepSeek4EngramHistory::kDead;
+            cur_parent = parents[cur_parent];
+        }
+        int back = 0;
+        while (j < max_prev) {
+            const int p = first_pos - 1 - back++;
+            if (p < 0) break;
+            const int32_t t = ctx.at(p);
+            if (t < 0) {
+                if (err) *err = "engram: the n-gram context before position " + std::to_string(first_pos) +
+                                " is not known";
+                return false;
+            }
+            history.tail[j++] = hasher_.is_text(t) ? hasher_.compress(t) : DeepSeek4EngramHistory::kDead;
+        }
+        hasher_.hash(history, tokens + i, nullptr, 1,
+                     ids.data() + i * (size_t) n_layers * cols);
+    }
+
+    std::vector<std::vector<uint32_t>> layer_ids((size_t) n_layers);
+    for (int l = 0; l < n_layers; ++l) {
+        split_layer_ids(ids, count, l, layer_ids[(size_t) l]);
+        tables_[(size_t) l].prefetch(layer_ids[(size_t) l].data(), count * cols);
+    }
+    for (int l = 0; l < n_layers; ++l) {
+        if (!read_layer_rows(l, layer_ids[(size_t) l], keys + (size_t) l * count * key_floats(), err)) {
+            return false;
+        }
+    }
+    return true;
+}
+
 bool DeepSeek4EngramRuntime::read_layer(const DeepSeek4EngramTokens & ctx, const int32_t * tokens,
                                         int first_pos, size_t count, int layer, float * keys,
                                         std::string * err) const {

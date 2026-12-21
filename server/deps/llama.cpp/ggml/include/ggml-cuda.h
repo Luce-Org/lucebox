@@ -179,6 +179,19 @@ GGML_BACKEND_API bool ggml_backend_cuda_copy_f32_to_f16_async_side(ggml_backend_
 GGML_BACKEND_API bool ggml_backend_cuda_copy_tensor_async_side(
         ggml_backend_t backend_src, ggml_backend_t backend_dst,
         const struct ggml_tensor * src, struct ggml_tensor * dst);
+// Source-only side-stream peer copies: touch only `backend_src`'s mutable
+// context, record `done_event` (owned by `backend_src`'s device) on the side
+// stream after the transfer, and leave `backend_dst`'s context untouched so
+// another host thread may drive `backend_dst` concurrently and call
+// `ggml_backend_event_wait(backend_dst, done_event)` when ready.
+GGML_BACKEND_API bool ggml_backend_cuda_copy_f32_to_f16_async_side_event(
+        ggml_backend_t backend_src, ggml_backend_t backend_dst,
+        const struct ggml_tensor * src, struct ggml_tensor * dst,
+        ggml_backend_event_t done_event);
+GGML_BACKEND_API bool ggml_backend_cuda_copy_tensor_async_side_event(
+        ggml_backend_t backend_src, ggml_backend_t backend_dst,
+        const struct ggml_tensor * src, struct ggml_tensor * dst,
+        ggml_backend_event_t done_event);
 // Order the backend's compute stream after its side-stream copies so far.
 GGML_BACKEND_API void ggml_backend_cuda_join_side_copies(ggml_backend_t backend);
 // Peer copy on the source's compute stream without a destination wait:
@@ -475,14 +488,17 @@ GGML_BACKEND_API bool ggml_cuda_lutvq_register_host(
 // or reuse borrowed device buffers (`register_device`) immediately upon return.
 GGML_BACKEND_API void ggml_cuda_lutvq_unregister(const void * base);
 // Calling-thread launch counters for LUT-VQ MUL_MAT_ID, fused Gate+Up+SwiGLU_DS4,
-// WMMA prefill (total and BN=64 specialization), direct rotated-X MUL_MAT, and
+// WMMA prefill (total and BN=16/32/64 specializations), direct rotated-X MUL_MAT, and
 // post-capture generation-mismatch eager retries.
 GGML_BACKEND_API size_t ggml_backend_cuda_get_lutvq_mmid_launch_count(void);
 GGML_BACKEND_API size_t ggml_backend_cuda_get_lutvq_glu_launch_count(void);
 GGML_BACKEND_API size_t ggml_backend_cuda_get_lutvq_wmma_launch_count(void);
+GGML_BACKEND_API size_t ggml_backend_cuda_get_lutvq_wmma_bn16_launch_count(void);
+GGML_BACKEND_API size_t ggml_backend_cuda_get_lutvq_wmma_bn32_launch_count(void);
 GGML_BACKEND_API size_t ggml_backend_cuda_get_lutvq_wmma_bn64_launch_count(void);
 GGML_BACKEND_API size_t ggml_backend_cuda_get_lutvq_mm_launch_count(void);
 GGML_BACKEND_API size_t ggml_backend_cuda_get_lutvq_graph_retry_count(void);
+GGML_BACKEND_API size_t ggml_backend_cuda_get_graph_launch_count(void);
 // Test-only hooks for deterministic post-capture invalidation and internal legacy-pool
 // reclamation coverage (zero-overhead relaxed atomic check when unset).
 GGML_BACKEND_API void ggml_backend_cuda_set_lutvq_pre_launch_test_hook(void (*hook)(void *), void * user_data);

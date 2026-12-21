@@ -255,3 +255,116 @@ TEST_CASE(LuceLutVqHostFixture, cpu_backend_rejects_lutvq_compute_ops) {
     ggml_free(ctx);
     ggml_backend_free(cpu);
 }
+
+TEST_CASE(LuceLutVqHostFixture, tw8_supergroup_overflow_and_rot_q8_extreme_inputs) {
+    // 1. fp16_round_term_f32 contract: exact binary16 RNE for |v| <= 65504,
+    //    exact FP32 passthrough for finite |v| > 65504, and +/-Inf/NaN propagation.
+    REQUIRE(luce::lutvq::fp16_round_term_f32(65504.0f) == 65504.0f);
+    REQUIRE(luce::lutvq::fp16_round_term_f32(-65504.0f) == -65504.0f);
+    REQUIRE(luce::lutvq::fp16_round_term_f32(65532.0f) == 65532.0f);
+    REQUIRE(luce::lutvq::fp16_round_term_f32(-65532.0f) == -65532.0f);
+    REQUIRE(luce::lutvq::fp16_round_term_f32(65520.0f) == 65520.0f);
+    REQUIRE(luce::lutvq::fp16_round_term_f32(-0.547119140625f) == -0.546875f);
+    REQUIRE(std::isinf(luce::lutvq::fp16_round_term_f32(std::numeric_limits<float>::infinity())));
+    REQUIRE(std::isinf(luce::lutvq::fp16_round_term_f32(-std::numeric_limits<float>::infinity())));
+    REQUIRE(std::isnan(luce::lutvq::fp16_round_term_f32(std::numeric_limits<float>::quiet_NaN())));
+
+    // 2. Supergroup cancellation reproducer (in=512, mode=0, codes=0, sg0 LUT=+64, sg1 LUT=-64,
+    //    scales=8, x=2048*signs -> +65532 + (-65532) must cancel cleanly to 0.0f, never NaN).
+    int8_t signs[256];
+    std::mt19937 rng(2026);
+    for (int i = 0; i < 256; ++i) signs[i] = (rng() & 1u) ? 1 : -1;
+    // Guarantee signs[0] == signs[1] for mixed-infinity test below.
+    signs[1] = signs[0];
+
+    {
+        const int in_f = 512, n_sg = 2;
+        std::vector<float> x((size_t) in_f);
+        for (int sg = 0; sg < n_sg; ++sg) {
+            for (int i = 0; i < 256; ++i) {
+                x[(size_t) sg * 256 + (size_t) i] = 2048.0f * (float) signs[i];
+            }
+        }
+        std::vector<int8_t> x_q8((size_t) in_f);
+        std::vector<float> ax_s((size_t) n_sg);
+        luce::lutvq::rot_q8_quantize_host(x.data(), signs, n_sg, x_q8.data(), ax_s.data());
+        REQUIRE(ax_s[0] == 258.0f);
+        REQUIRE(x_q8[0] == 127);
+
+        std::vector<uint8_t> codes(64, 0);  // mode 0: 32 bytes/sg * 2 sg
+        std::vector<uint16_t> scales(2, luce::lutvq::f32_to_fp16_bits(8.0f));
+        std::vector<int8_t> lut((size_t) n_sg * LUCE_LUTVQ_LUT_SIZE * 8u, 0);
+        std::fill(lut.begin(), lut.begin() + LUCE_LUTVQ_LUT_SIZE * 8u, (int8_t) 64);
+        std::fill(lut.begin() + LUCE_LUTVQ_LUT_SIZE * 8u, lut.end(), (int8_t) -64);
+
+        const float y = luce::lutvq::matvec_row_tw8_host(
+                codes.data(), scales.data(), lut.data(), /*mode=*/0, in_f, x_q8.data(), ax_s.data());
+        REQUIRE(std::isfinite(y));
+        REQUIRE(y == 0.0f);
+    }
+
+    // 3. Extreme finite & non-finite rot_q8_quantize_host contract (matches GPU bit-for-bit):
+    std::vector<uint8_t> zero_codes(32, 0);
+    std::vector<uint16_t> zero_scale(1, 0);
+    std::vector<uint16_t> unit_scale(1, luce::lutvq::f32_to_fp16_bits(256.0f));
+    std::vector<int8_t> lut_ones(LUCE_LUTVQ_LUT_SIZE * 8u, 1);
+
+    // 3a. Huge finite inputs: 1e7*signs, 2^121*signs, FLT_MAX*signs
+    for (float mag : { 1.0e7f, std::ldexp(1.0f, 121), FLT_MAX }) {
+        float x[256];
+        for (int i = 0; i < 256; ++i) x[i] = mag * (float) signs[i];
+        int8_t xq[256];
+        float axs = -1.0f;
+        luce::lutvq::rot_q8_quantize_host(x, signs, 1, xq, &axs);
+        REQUIRE(std::isfinite(axs));
+        REQUIRE(axs == 65504.0f);
+        REQUIRE(xq[0] == 127);
+        for (int i = 1; i < 256; ++i) REQUIRE(xq[i] == 0);
+        const float y_zero = luce::lutvq::matvec_row_tw8_host(
+                zero_codes.data(), zero_scale.data(), lut_ones.data(), 0, 256, xq, &axs);
+        REQUIRE(std::isfinite(y_zero));
+        REQUIRE(y_zero == 0.0f);
+    }
+
+    // 3b. Isolated NaN -> ax_s = NaN, all xq = 0, matvec = NaN
+    {
+        float x[256] = {};
+        x[0] = std::numeric_limits<float>::quiet_NaN();
+        int8_t xq[256];
+        float axs = 0.0f;
+        luce::lutvq::rot_q8_quantize_host(x, signs, 1, xq, &axs);
+        REQUIRE(std::isnan(axs));
+        for (int i = 0; i < 256; ++i) REQUIRE(xq[i] == 0);
+        const float y = luce::lutvq::matvec_row_tw8_host(
+                zero_codes.data(), unit_scale.data(), lut_ones.data(), 0, 256, xq, &axs);
+        REQUIRE(std::isnan(y));
+    }
+
+    // 3c. Positive and negative infinity -> ax_s = +Inf, |xq| == 127
+    for (float inf_val : { std::numeric_limits<float>::infinity(), -std::numeric_limits<float>::infinity() }) {
+        float x[256] = {};
+        x[0] = inf_val;
+        int8_t xq[256];
+        float axs = 0.0f;
+        luce::lutvq::rot_q8_quantize_host(x, signs, 1, xq, &axs);
+        REQUIRE(std::isinf(axs) && axs > 0.0f);
+        for (int i = 0; i < 256; ++i) {
+            REQUIRE(std::abs((int) xq[i]) == 127);
+        }
+    }
+
+    // 3d. Mixed infinities (+Inf and -Inf with equal sign -> FWHT produces NaN on even indices, +Inf on odd)
+    {
+        float x[256] = {};
+        x[0] = std::numeric_limits<float>::infinity();
+        x[1] = -std::numeric_limits<float>::infinity();
+        int8_t xq[256];
+        float axs = 0.0f;
+        luce::lutvq::rot_q8_quantize_host(x, signs, 1, xq, &axs);
+        REQUIRE(std::isnan(axs));
+        for (int i = 0; i < 256; ++i) REQUIRE(xq[i] == 0);
+        const float y = luce::lutvq::matvec_row_tw8_host(
+                zero_codes.data(), unit_scale.data(), lut_ones.data(), 0, 256, xq, &axs);
+        REQUIRE(std::isnan(y));
+    }
+}

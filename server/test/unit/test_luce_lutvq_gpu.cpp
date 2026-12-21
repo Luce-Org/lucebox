@@ -26,6 +26,7 @@ using CppUnitTestFramework::CommonFixture;
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <future>
 #include <limits>
 #include <random>
 #include <thread>
@@ -1166,13 +1167,14 @@ TEST_CASE(LuceLutVqGpuFixture, graph_capture_invalidation_batch_invariance_and_w
         ggml_free(gctx);
     }
 
-    // 3. Prefill T=64 (BN=32: mean_routes=28 < 48) AND T=128 (BN=64: mean_routes=56 >= 48)
-    //    Verifies BOTH RDNA3/4 Fused WMMA FP16 parity (against FP32 ref) AND exact ROT Q8 + TW=8
-    //    fallback parity (when WMMA is disabled or on non-RDNA3/4 GPUs), plus exact masked zeros.
+    // 3. Prefill T=32 (BN=16: mean_routes=14 < 20), T=64 (BN=32: mean_routes=28 < 48),
+    //    AND T=128 (BN=64: mean_routes=56 >= 48).
+    //    Verifies exact BN specialization counters, 0-ULP parity with ROT Q8 + TW=8 on BOTH
+    //    RDNA3/4 INT8 WMMA and fallback, exact masked +0.0f zeros, and independent FP32 weight quality.
     {
         const bool expect_wmma = device_expects_lutvq_wmma(0);
 
-        // Build exact unrotated FP32 weight matrices once for WMMA reference & rotated-X GEMM
+        // Build exact unrotated FP32 weight matrices once for independent quality & rotated-X MUL_MAT checks.
         auto dequant_all = [&](const SyntheticLutVqTensor & w) {
             std::vector<float> mat((size_t) E * (size_t) out * (size_t) in);
             for (int e = 0; e < E; ++e) {
@@ -1189,11 +1191,11 @@ TEST_CASE(LuceLutVqGpuFixture, graph_capture_invalidation_batch_invariance_and_w
             }
             return mat;
         };
-        const auto w_up_f32   = dequant_all(w_up_v1);
+        const auto w_up_f32 = dequant_all(w_up_v1);
         const auto w_gate_f32 = dequant_all(w_gate);
 
         std::vector<float> h_x_last;
-        for (int n_tokens : {64, 128}) {
+        for (int n_tokens : {32, 64, 128}) {
             const int k_used = 4;
             std::vector<float> h_x((size_t) n_tokens * (size_t) in);
             for (auto & v : h_x) v = xdist(rng);
@@ -1210,6 +1212,8 @@ TEST_CASE(LuceLutVqGpuFixture, graph_capture_invalidation_batch_invariance_and_w
             std::vector<float> gpu_up((size_t) out * (size_t) k_used * (size_t) n_tokens);
             std::vector<float> gpu_glu(gpu_up.size());
             const size_t wmma_before      = ggml_backend_cuda_get_lutvq_wmma_launch_count();
+            const size_t wmma_bn16_before = ggml_backend_cuda_get_lutvq_wmma_bn16_launch_count();
+            const size_t wmma_bn32_before = ggml_backend_cuda_get_lutvq_wmma_bn32_launch_count();
             const size_t wmma_bn64_before = ggml_backend_cuda_get_lutvq_wmma_bn64_launch_count();
 
             // 3a. Plain MUL_MAT_ID
@@ -1248,84 +1252,94 @@ TEST_CASE(LuceLutVqGpuFixture, graph_capture_invalidation_batch_invariance_and_w
                 ggml_free(gctx);
             }
             const size_t wmma_launches      = ggml_backend_cuda_get_lutvq_wmma_launch_count() - wmma_before;
+            const size_t wmma_bn16_launches = ggml_backend_cuda_get_lutvq_wmma_bn16_launch_count() - wmma_bn16_before;
+            const size_t wmma_bn32_launches = ggml_backend_cuda_get_lutvq_wmma_bn32_launch_count() - wmma_bn32_before;
             const size_t wmma_bn64_launches = ggml_backend_cuda_get_lutvq_wmma_bn64_launch_count() - wmma_bn64_before;
-            const bool expect_bn64 = ((n_tokens * k_used) / E) >= 48;
+            const int mean_r = (n_tokens * k_used) / E;
+            const int expect_bn = (mean_r < 20) ? 16 : ((mean_r < 48) ? 32 : 64);
             if (expect_wmma) {
                 REQUIRE(wmma_launches == 2);
-                REQUIRE(wmma_bn64_launches == (expect_bn64 ? 2u : 0u));
+                REQUIRE(wmma_bn16_launches == (expect_bn == 16 ? 2u : 0u));
+                REQUIRE(wmma_bn32_launches == (expect_bn == 32 ? 2u : 0u));
+                REQUIRE(wmma_bn64_launches == (expect_bn == 64 ? 2u : 0u));
             } else {
                 REQUIRE(wmma_launches == 0);
+                REQUIRE(wmma_bn16_launches == 0);
+                REQUIRE(wmma_bn32_launches == 0);
                 REQUIRE(wmma_bn64_launches == 0);
             }
 
+            // Both RDNA3/4 INT8 WMMA and the ROT Q8 fallback are 0-ULP exact to ROT Q8 + TW=8,
+            // AND we also validate EVERY output element (both up-projection and fused GLU)
+            // against the full independent unrotated FP32 weight reference (dequant_row_unrot_host).
+            std::vector<int8_t> x_q8((size_t) in);
+            std::vector<float> ax_s((size_t) n_sg);
+            float max_up_err = 0.0f, max_glu_err = 0.0f;
+            float max_up_fp32_err = 0.0f, max_glu_fp32_err = 0.0f;
+            float max_up_fp32_ref = 1e-6f, max_glu_fp32_ref = 1e-6f;
+            double fp32_sq_err = 0.0, fp32_sq_ref = 0.0;
+            double glu_fp32_sq_err = 0.0, glu_fp32_sq_ref = 0.0;
+            for (int t = 0; t < n_tokens; ++t) {
+                const float * xrow = h_x.data() + (size_t) t * (size_t) in;
+                luce::lutvq::rot_q8_quantize_host(xrow, w_up_v1.signs, n_sg, x_q8.data(), ax_s.data());
+                for (int s = 0; s < k_used; ++s) {
+                    const int32_t eid = h_ids[(size_t) t * (size_t) k_used + (size_t) s];
+                    for (int r = 0; r < out; ++r) {
+                        const size_t oidx = ((size_t) t * (size_t) k_used + (size_t) s) * (size_t) out + (size_t) r;
+                        REQUIRE(std::isfinite(gpu_up[oidx]));
+                        REQUIRE(std::isfinite(gpu_glu[oidx]));
+                        if (eid < 0) {
+                            REQUIRE(gpu_up[oidx]  == 0.0f && !std::signbit(gpu_up[oidx]));
+                            REQUIRE(gpu_glu[oidx] == 0.0f && !std::signbit(gpu_glu[oidx]));
+                            continue;
+                        }
+                        const float ref_u = w_up_v1.eval_row_ref(eid, r, x_q8.data(), ax_s.data());
+                        const float ref_g = w_gate.eval_row_ref(eid, r, x_q8.data(), ax_s.data());
+                        const float ref_glu = swiglu_ds4_ref(ref_g, ref_u, 10.0f);
+                        REQUIRE(std::isfinite(ref_u));
+                        REQUIRE(std::isfinite(ref_g));
+                        REQUIRE(std::isfinite(ref_glu));
+                        max_up_err  = std::max(max_up_err,  std::fabs(gpu_up[oidx]  - ref_u));
+                        max_glu_err = std::max(max_glu_err, std::fabs(gpu_glu[oidx] - ref_glu));
+
+                        const float * wu = w_up_f32.data() + ((size_t) eid * (size_t) out + (size_t) r) * (size_t) in;
+                        const float * wg = w_gate_f32.data() + ((size_t) eid * (size_t) out + (size_t) r) * (size_t) in;
+                        double ref_u_f32 = 0.0, ref_g_f32 = 0.0;
+                        for (int c = 0; c < in; ++c) {
+                            ref_u_f32 += (double) xrow[c] * (double) wu[c];
+                            ref_g_f32 += (double) xrow[c] * (double) wg[c];
+                        }
+                        const float ref_glu_f32 = swiglu_ds4_ref((float) ref_g_f32, (float) ref_u_f32, 10.0f);
+                        const double du = (double) gpu_up[oidx] - ref_u_f32;
+                        const double dg = (double) gpu_glu[oidx] - (double) ref_glu_f32;
+                        fp32_sq_err += du * du;
+                        fp32_sq_ref += ref_u_f32 * ref_u_f32;
+                        glu_fp32_sq_err += dg * dg;
+                        glu_fp32_sq_ref += (double) ref_glu_f32 * (double) ref_glu_f32;
+                        max_up_fp32_err  = std::max(max_up_fp32_err,  (float) std::fabs(du));
+                        max_glu_fp32_err = std::max(max_glu_fp32_err, (float) std::fabs(dg));
+                        max_up_fp32_ref  = std::max(max_up_fp32_ref,  (float) std::fabs(ref_u_f32));
+                        max_glu_fp32_ref = std::max(max_glu_fp32_ref, std::fabs(ref_glu_f32));
+                    }
+                }
+            }
+            const double rel_fp32     = std::sqrt(fp32_sq_err / (fp32_sq_ref + 1e-12));
+            const double rel_glu_fp32 = std::sqrt(glu_fp32_sq_err / (glu_fp32_sq_ref + 1e-12));
+            const float norm_up_max   = max_up_fp32_err / max_up_fp32_ref;
+            const float norm_glu_max  = max_glu_fp32_err / max_glu_fp32_ref;
+            REQUIRE(rel_fp32 <= 2e-2);
+            REQUIRE(rel_glu_fp32 <= 3e-2);
+            REQUIRE(norm_up_max <= 3e-2f);
+            REQUIRE(norm_glu_max <= 5e-2f);
             if (wmma_launches > 0) {
-                float max_up_err = 0.0f, max_glu_err = 0.0f;
-                float max_up_ref = 0.0f, max_glu_ref = 0.0f;
-                for (int t = 0; t < n_tokens; ++t) {
-                    const float * xrow = h_x.data() + (size_t) t * (size_t) in;
-                    for (int s = 0; s < k_used; ++s) {
-                        const int32_t eid = h_ids[(size_t) t * (size_t) k_used + (size_t) s];
-                        for (int r = 0; r < out; ++r) {
-                            const size_t oidx = ((size_t) t * (size_t) k_used + (size_t) s) * (size_t) out + (size_t) r;
-                            REQUIRE(std::isfinite(gpu_up[oidx]));
-                            REQUIRE(std::isfinite(gpu_glu[oidx]));
-                            if (eid < 0) {
-                                REQUIRE(gpu_up[oidx]  == 0.0f);
-                                REQUIRE(gpu_glu[oidx] == 0.0f);
-                                continue;
-                            }
-                            const float * wu = w_up_f32.data() + ((size_t) eid * (size_t) out + (size_t) r) * (size_t) in;
-                            const float * wg = w_gate_f32.data() + ((size_t) eid * (size_t) out + (size_t) r) * (size_t) in;
-                            float ref_u = 0.0f, ref_g = 0.0f;
-                            for (int c = 0; c < in; ++c) {
-                                ref_u += xrow[c] * wu[c];
-                                ref_g += xrow[c] * wg[c];
-                            }
-                            const float ref_glu = swiglu_ds4_ref(ref_g, ref_u, 10.0f);
-                            max_up_ref  = std::max(max_up_ref,  std::fabs(ref_u));
-                            max_glu_ref = std::max(max_glu_ref, std::fabs(ref_glu));
-                            max_up_err  = std::max(max_up_err,  std::fabs(gpu_up[oidx]  - ref_u));
-                            max_glu_err = std::max(max_glu_err, std::fabs(gpu_glu[oidx] - ref_glu));
-                        }
-                    }
-                }
-                const float rel_up  = max_up_err  / std::max(1.0f, max_up_ref);
-                const float rel_glu = max_glu_err / std::max(1.0f, max_glu_ref);
-                std::printf("  [Prefill T=%3d WMMA (BN=%d)] launches=%zu max_up_err=%.6g (rel=%.4g) max_glu_err=%.6g (rel=%.4g)\n",
-                            n_tokens, (n_tokens * k_used / E) < 48 ? 32 : 64,
-                            wmma_launches, max_up_err, rel_up, max_glu_err, rel_glu);
-                REQUIRE(rel_up  <= 5e-3f);
-                REQUIRE(rel_glu <= 5e-3f);
+                std::printf("  [Prefill T=%3d INT8 WMMA (BN=%d)] launches=%zu max_up_err=%.6g max_glu_err=%.6g rel_f32=%.4g rel_glu_f32=%.4g\n",
+                            n_tokens, expect_bn, wmma_launches, max_up_err, max_glu_err, rel_fp32, rel_glu_fp32);
+                REQUIRE(max_up_err  == 0.0f);
+                REQUIRE(max_glu_err <= 1e-4f);
             } else {
-                // Exact ROT Q8 + TW=8 fallback: verify bit-exact / 1e-5 parity against ROT Q8 reference!
-                std::vector<int8_t> x_q8((size_t) in);
-                std::vector<float> ax_s((size_t) n_sg);
-                float max_up_err = 0.0f, max_glu_err = 0.0f;
-                for (int t = 0; t < n_tokens; ++t) {
-                    luce::lutvq::rot_q8_quantize_host(
-                            h_x.data() + (size_t) t * (size_t) in, w_up_v1.signs, n_sg, x_q8.data(), ax_s.data());
-                    for (int s = 0; s < k_used; ++s) {
-                        const int32_t eid = h_ids[(size_t) t * (size_t) k_used + (size_t) s];
-                        for (int r = 0; r < out; ++r) {
-                            const size_t oidx = ((size_t) t * (size_t) k_used + (size_t) s) * (size_t) out + (size_t) r;
-                            REQUIRE(std::isfinite(gpu_up[oidx]));
-                            REQUIRE(std::isfinite(gpu_glu[oidx]));
-                            if (eid < 0) {
-                                REQUIRE(gpu_up[oidx]  == 0.0f);
-                                REQUIRE(gpu_glu[oidx] == 0.0f);
-                                continue;
-                            }
-                            const float ref_u = w_up_v1.eval_row_ref(eid, r, x_q8.data(), ax_s.data());
-                            const float ref_g = w_gate.eval_row_ref(eid, r, x_q8.data(), ax_s.data());
-                            const float ref_glu = swiglu_ds4_ref(ref_g, ref_u, 10.0f);
-                            max_up_err  = std::max(max_up_err,  std::fabs(gpu_up[oidx]  - ref_u));
-                            max_glu_err = std::max(max_glu_err, std::fabs(gpu_glu[oidx] - ref_glu));
-                        }
-                    }
-                }
-                std::printf("  [Prefill T=%3d ROT-Q8 fallback] wmma_launches=0 max_up_err=%.6g max_glu_err=%.6g\n",
-                            n_tokens, max_up_err, max_glu_err);
-                REQUIRE(max_up_err  <= 1e-5f);
+                std::printf("  [Prefill T=%3d ROT-Q8 fallback] wmma_launches=0 max_up_err=%.6g max_glu_err=%.6g rel_f32=%.4g rel_glu_f32=%.4g\n",
+                            n_tokens, max_up_err, max_glu_err, rel_fp32, rel_glu_fp32);
+                REQUIRE(max_up_err  == 0.0f);
                 REQUIRE(max_glu_err <= 1e-4f);
             }
         }
@@ -1880,5 +1894,550 @@ TEST_CASE(LuceLutVqGpuFixture, mixed_q8_memo_invalidation_and_fp16_rotation_clam
     ggml_cuda_lutvq_unregister(t_zero->data);
     ggml_backend_buffer_free(wbuf);
     ggml_free(wctx);
+    ggml_backend_free(backend);
+}
+
+TEST_CASE(LuceLutVqGpuFixture, overflow_nonfinite_wmma_boundaries_ne11_tails_and_side_event) {
+    ggml_backend_t backend = acquire_gpu_backend_or_skip(0);
+    if (!backend) return;
+
+    ggml_init_params gp{ /*mem_size=*/ 32 * 1024 * 1024, /*mem_buffer=*/ nullptr, /*no_alloc=*/ true };
+    const bool expect_wmma = device_expects_lutvq_wmma(0);
+
+    // 1. M1 supergroup cancellation regression (+65532 + -65532 == 0.0f, never NaN)
+    //    across direct decode (T=1), grouped verify (T=5), WMMA BN=16 (T=32), WMMA BN=32 (T=64).
+    {
+        SyntheticLutVqTensor w_cancel;
+        w_cancel.n_experts = 9; w_cancel.out = 128; w_cancel.in = 512;
+        w_cancel.build(2001, 0, 2026);
+        w_cancel.signs[1] = w_cancel.signs[0];
+        // Configure expert 0 (mode=0): codes=0, sg0 LUT=+64, sg1 LUT=-64, scales=8.0f.
+        const uint16_t s8 = luce::lutvq::f32_to_fp16_bits(8.0f);
+        std::fill(w_cancel.scales_f16.begin(), w_cancel.scales_f16.begin() + 128u * 2u, s8);
+        std::fill(w_cancel.codes_slab.begin(), w_cancel.codes_slab.begin() + w_cancel.descs[0].codes_bytes, (uint8_t) 0);
+        std::fill(w_cancel.lut_d8.begin(), w_cancel.lut_d8.begin() + LUCE_LUTVQ_LUT_SIZE * 8u, (int8_t) 64);
+        std::fill(w_cancel.lut_d8.begin() + LUCE_LUTVQ_LUT_SIZE * 8u, w_cancel.lut_d8.end(), (int8_t) -64);
+
+        ggml_context * wctx = ggml_init(gp);
+        ggml_tensor * t_w = ggml_new_tensor_3d(wctx, GGML_TYPE_LUCE_LUTVQ, 512, 128, 9);
+        ggml_backend_buffer_t wbuf = ggml_backend_alloc_ctx_tensors(wctx, backend);
+        ggml_backend_tensor_set(t_w, w_cancel.scales_f16.data(), 0, ggml_nbytes(t_w));
+        REQUIRE(w_cancel.register_on(0, t_w));
+
+        for (int n_tokens : {1, 5, 32, 64}) {
+            const int k_used = 4;
+            std::vector<float> h_x((size_t) n_tokens * 512u);
+            for (int t = 0; t < n_tokens; ++t) {
+                for (int sg = 0; sg < 2; ++sg) {
+                    for (int i = 0; i < 256; ++i) {
+                        h_x[(size_t) t * 512u + (size_t) sg * 256u + (size_t) i] = 2048.0f * (float) w_cancel.signs[i];
+                    }
+                }
+            }
+            std::vector<int32_t> h_ids((size_t) n_tokens * (size_t) k_used, 0);
+
+            ggml_context * gctx = ggml_init(gp);
+            ggml_tensor * x_t   = ggml_new_tensor_3d(gctx, GGML_TYPE_F32, 512, 1, n_tokens);
+            ggml_tensor * ids_t = ggml_new_tensor_2d(gctx, GGML_TYPE_I32, k_used, n_tokens);
+            ggml_tensor * out_t = ggml_mul_mat_id(gctx, t_w, x_t, ids_t);
+            ggml_cgraph * gf = ggml_new_graph(gctx);
+            ggml_build_forward_expand(gf, out_t);
+            ggml_backend_buffer_t cbuf = ggml_backend_alloc_ctx_tensors(gctx, backend);
+            ggml_backend_tensor_set(x_t, h_x.data(), 0, ggml_nbytes(x_t));
+            ggml_backend_tensor_set(ids_t, h_ids.data(), 0, ggml_nbytes(ids_t));
+            REQUIRE(ggml_backend_graph_compute(backend, gf) == GGML_STATUS_SUCCESS);
+
+            std::vector<float> got((size_t) 128u * (size_t) k_used * (size_t) n_tokens);
+            ggml_backend_tensor_get(out_t, got.data(), 0, ggml_nbytes(out_t));
+            for (float v : got) {
+                REQUIRE(std::isfinite(v));
+                REQUIRE(v == 0.0f);
+            }
+            ggml_backend_buffer_free(cbuf);
+            ggml_free(gctx);
+        }
+
+        // 2. M3 CPU/GPU ROT Q8 + TW=8 parity for extreme finite & non-finite inputs across T=1, 5, 32.
+        {
+            const float inf = std::numeric_limits<float>::infinity();
+            const float nan = std::numeric_limits<float>::quiet_NaN();
+            for (int n_tokens : {1, 5, 32}) {
+                const int k_used = 2;
+                std::vector<float> h_x((size_t) n_tokens * 512u, 0.0f);
+                for (int t = 0; t < n_tokens; ++t) {
+                    float * row = h_x.data() + (size_t) t * 512u;
+                    const int pat = t % 6;
+                    if (pat == 0) {
+                        for (int i = 0; i < 256; ++i) { row[i] = 1.0e7f * (float) w_cancel.signs[i]; row[256 + i] = 0.0f; }
+                    } else if (pat == 1) {
+                        for (int i = 0; i < 256; ++i) { row[i] = FLT_MAX * (float) w_cancel.signs[i]; row[256 + i] = 0.0f; }
+                    } else if (pat == 2) {
+                        row[0] = nan;
+                    } else if (pat == 3) {
+                        row[0] = inf;
+                    } else if (pat == 4) {
+                        row[0] = -inf;
+                    } else {
+                        row[0] = inf; row[1] = -inf;
+                    }
+                }
+                std::vector<int32_t> h_ids((size_t) n_tokens * (size_t) k_used);
+                for (int t = 0; t < n_tokens; ++t) {
+                    h_ids[(size_t) t * 2u + 0u] = 1;
+                    h_ids[(size_t) t * 2u + 1u] = 4;
+                }
+                ggml_context * gctx = ggml_init(gp);
+                ggml_tensor * x_t   = ggml_new_tensor_3d(gctx, GGML_TYPE_F32, 512, 1, n_tokens);
+                ggml_tensor * ids_t = ggml_new_tensor_2d(gctx, GGML_TYPE_I32, k_used, n_tokens);
+                ggml_tensor * out_t = ggml_mul_mat_id(gctx, t_w, x_t, ids_t);
+                ggml_cgraph * gf = ggml_new_graph(gctx);
+                ggml_build_forward_expand(gf, out_t);
+                ggml_backend_buffer_t cbuf = ggml_backend_alloc_ctx_tensors(gctx, backend);
+                ggml_backend_tensor_set(x_t, h_x.data(), 0, ggml_nbytes(x_t));
+                ggml_backend_tensor_set(ids_t, h_ids.data(), 0, ggml_nbytes(ids_t));
+                REQUIRE(ggml_backend_graph_compute(backend, gf) == GGML_STATUS_SUCCESS);
+
+                std::vector<float> got((size_t) 128u * (size_t) k_used * (size_t) n_tokens);
+                ggml_backend_tensor_get(out_t, got.data(), 0, ggml_nbytes(out_t));
+
+                std::vector<int8_t> x_q8(512);
+                std::vector<float> ax_s(2);
+                for (int t = 0; t < n_tokens; ++t) {
+                    luce::lutvq::rot_q8_quantize_host(
+                            h_x.data() + (size_t) t * 512u, w_cancel.signs, 2, x_q8.data(), ax_s.data());
+                    for (int s = 0; s < k_used; ++s) {
+                        const int32_t eid = h_ids[(size_t) t * (size_t) k_used + (size_t) s];
+                        for (int r = 0; r < 128; r += 7) {
+                            const float ref = w_cancel.eval_row_ref(eid, r, x_q8.data(), ax_s.data());
+                            const float val = got[((size_t) t * (size_t) k_used + (size_t) s) * 128u + (size_t) r];
+                            if (std::isnan(ref)) {
+                                REQUIRE(std::isnan(val));
+                            } else if (std::isinf(ref)) {
+                                REQUIRE(std::isinf(val));
+                                REQUIRE(std::signbit(val) == std::signbit(ref));
+                            } else {
+                                REQUIRE(std::isfinite(val));
+                                REQUIRE(val == ref);
+                            }
+                        }
+                    }
+                }
+                ggml_backend_buffer_free(cbuf);
+                ggml_free(gctx);
+            }
+        }
+
+        // 3. m2 exact BN boundary tests (E=9, k_used=4):
+        //    mean_routes = 19 (T=44) -> BN=16, 20 (T=45) -> BN=32, 47 (T=107) -> BN=32, 48 (T=108) -> BN=64
+        //    plus T=31 -> LDS (0 WMMA launches) vs T=32 -> BN=16 WMMA!
+        {
+            struct BoundaryCase { int n_tokens; int expect_bn; };
+            const BoundaryCase cases[] = {
+                { 31,  0 },
+                { 32, 16 },
+                { 44, 16 },
+                { 45, 32 },
+                { 107, 32 },
+                { 108, 64 },
+            };
+            std::mt19937 rng(3003);
+            std::uniform_real_distribution<float> xdist(-1.0f, 1.0f);
+            for (const auto & bc : cases) {
+                const int k_used = 4;
+                std::vector<float> h_x((size_t) bc.n_tokens * 512u);
+                for (auto & v : h_x) v = xdist(rng);
+                std::vector<int32_t> h_ids((size_t) bc.n_tokens * (size_t) k_used);
+                for (size_t i = 0; i < h_ids.size(); ++i) h_ids[i] = (int32_t) (i % 9u);
+
+                ggml_context * gctx = ggml_init(gp);
+                ggml_tensor * x_t   = ggml_new_tensor_3d(gctx, GGML_TYPE_F32, 512, 1, bc.n_tokens);
+                ggml_tensor * ids_t = ggml_new_tensor_2d(gctx, GGML_TYPE_I32, k_used, bc.n_tokens);
+                ggml_tensor * out_t = ggml_mul_mat_id(gctx, t_w, x_t, ids_t);
+                ggml_cgraph * gf = ggml_new_graph(gctx);
+                ggml_build_forward_expand(gf, out_t);
+                ggml_backend_buffer_t cbuf = ggml_backend_alloc_ctx_tensors(gctx, backend);
+                ggml_backend_tensor_set(x_t, h_x.data(), 0, ggml_nbytes(x_t));
+                ggml_backend_tensor_set(ids_t, h_ids.data(), 0, ggml_nbytes(ids_t));
+
+                const size_t w0  = ggml_backend_cuda_get_lutvq_wmma_launch_count();
+                const size_t b16 = ggml_backend_cuda_get_lutvq_wmma_bn16_launch_count();
+                const size_t b32 = ggml_backend_cuda_get_lutvq_wmma_bn32_launch_count();
+                const size_t b64 = ggml_backend_cuda_get_lutvq_wmma_bn64_launch_count();
+                REQUIRE(ggml_backend_graph_compute(backend, gf) == GGML_STATUS_SUCCESS);
+                const size_t dw  = ggml_backend_cuda_get_lutvq_wmma_launch_count() - w0;
+                const size_t d16 = ggml_backend_cuda_get_lutvq_wmma_bn16_launch_count() - b16;
+                const size_t d32 = ggml_backend_cuda_get_lutvq_wmma_bn32_launch_count() - b32;
+                const size_t d64 = ggml_backend_cuda_get_lutvq_wmma_bn64_launch_count() - b64;
+                if (expect_wmma && bc.expect_bn > 0) {
+                    REQUIRE(dw == 1u);
+                    REQUIRE(d16 == (bc.expect_bn == 16 ? 1u : 0u));
+                    REQUIRE(d32 == (bc.expect_bn == 32 ? 1u : 0u));
+                    REQUIRE(d64 == (bc.expect_bn == 64 ? 1u : 0u));
+                } else {
+                    REQUIRE(dw == 0u);
+                    REQUIRE(d16 == 0u && d32 == 0u && d64 == 0u);
+                }
+
+                std::vector<float> got((size_t) 128u * (size_t) k_used * (size_t) bc.n_tokens);
+                ggml_backend_tensor_get(out_t, got.data(), 0, ggml_nbytes(out_t));
+                std::vector<int8_t> x_q8(512);
+                std::vector<float> ax_s(2);
+                for (int t : { 0, bc.n_tokens / 2, bc.n_tokens - 1 }) {
+                    luce::lutvq::rot_q8_quantize_host(
+                            h_x.data() + (size_t) t * 512u, w_cancel.signs, 2, x_q8.data(), ax_s.data());
+                    for (int s = 0; s < k_used; ++s) {
+                        const int32_t eid = h_ids[(size_t) t * (size_t) k_used + (size_t) s];
+                        for (int r = 0; r < 128; r += 11) {
+                            const float ref = w_cancel.eval_row_ref(eid, r, x_q8.data(), ax_s.data());
+                            const float val = got[((size_t) t * (size_t) k_used + (size_t) s) * 128u + (size_t) r];
+                            REQUIRE(std::isfinite(ref));
+                            REQUIRE(std::isfinite(val));
+                            REQUIRE(val == ref);
+                        }
+                    }
+                }
+                ggml_backend_buffer_free(cbuf);
+                ggml_free(gctx);
+            }
+        }
+
+        // 4. m3 adversarial route IDs (all-masked, duplicates, invalid IDs) + padded src1/dst strides
+        //    at BOTH T=5 (grouped) and T=32 (WMMA).
+        {
+            std::mt19937 rng(4004);
+            std::uniform_real_distribution<float> xdist(-1.0f, 1.0f);
+            for (int n_tokens : {5, 32}) {
+                const int k_used = 4;
+                const int pad_in = 512 + 32;
+                const int pad_out = 128 + 16;
+                std::vector<float> h_x_pad((size_t) n_tokens * (size_t) pad_in, 77.0f);
+                for (int t = 0; t < n_tokens; ++t) {
+                    for (int c = 0; c < 512; ++c) {
+                        h_x_pad[(size_t) t * (size_t) pad_in + (size_t) c] = xdist(rng);
+                    }
+                }
+                std::vector<int32_t> h_ids((size_t) n_tokens * (size_t) k_used, -1);
+                for (int t = 0; t < n_tokens; ++t) {
+                    if (t == 0) {
+                        // All masked
+                        h_ids[0] = -1; h_ids[1] = -1; h_ids[2] = -1; h_ids[3] = -1;
+                    } else if (t == 1) {
+                        // Duplicate valid expert across all 4 slots
+                        h_ids[4] = 2; h_ids[5] = 2; h_ids[6] = 2; h_ids[7] = 2;
+                    } else if (t == 2) {
+                        // Out-of-range invalid IDs
+                        h_ids[8] = -2; h_ids[9] = 9; h_ids[10] = 999; h_ids[11] = INT32_MIN;
+                    } else {
+                        for (int s = 0; s < k_used; ++s) {
+                            h_ids[(size_t) t * (size_t) k_used + (size_t) s] = ((t + s) % 5 == 0) ? -1 : ((t * 3 + s) % 9);
+                        }
+                    }
+                }
+
+                ggml_context * gctx = ggml_init(gp);
+                ggml_tensor * x_base = ggml_new_tensor_3d(gctx, GGML_TYPE_F32, pad_in, 1, n_tokens);
+                ggml_tensor * x_view = ggml_view_3d(gctx, x_base, 512, 1, n_tokens,
+                                                    x_base->nb[1], x_base->nb[2], 0);
+                ggml_tensor * ids_t  = ggml_new_tensor_2d(gctx, GGML_TYPE_I32, k_used, n_tokens);
+                ggml_tensor * out_t  = ggml_mul_mat_id(gctx, t_w, x_view, ids_t);
+                // Force padded destination strides nb[1] = pad_out * sizeof(float), nb[2] = k_used * nb[1]
+                out_t->nb[1] = (size_t) pad_out * sizeof(float);
+                out_t->nb[2] = out_t->nb[1] * (size_t) k_used;
+                out_t->nb[3] = out_t->nb[2] * (size_t) n_tokens;
+
+                ggml_cgraph * gf = ggml_new_graph(gctx);
+                ggml_build_forward_expand(gf, out_t);
+                ggml_backend_buffer_t cbuf = ggml_backend_alloc_ctx_tensors(gctx, backend);
+                ggml_backend_tensor_set(x_base, h_x_pad.data(), 0, ggml_nbytes(x_base));
+                ggml_backend_tensor_set(ids_t,  h_ids.data(),   0, ggml_nbytes(ids_t));
+                const float canary = -123.5f;
+                const size_t dst_bytes = ggml_nbytes(out_t);
+                const size_t dst_nfloats = dst_bytes / sizeof(float);
+                std::vector<float> init_dst(dst_nfloats, canary);
+                REQUIRE(cudaMemcpy(out_t->data, init_dst.data(), dst_bytes, cudaMemcpyHostToDevice) == cudaSuccess);
+
+                REQUIRE(ggml_backend_graph_compute(backend, gf) == GGML_STATUS_SUCCESS);
+                ggml_backend_synchronize(backend);
+
+                std::vector<float> got(dst_nfloats);
+                REQUIRE(cudaMemcpy(got.data(), out_t->data, dst_bytes, cudaMemcpyDeviceToHost) == cudaSuccess);
+                std::vector<int8_t> x_q8(512);
+                std::vector<float> ax_s(2);
+                for (int t = 0; t < n_tokens; ++t) {
+                    luce::lutvq::rot_q8_quantize_host(
+                            h_x_pad.data() + (size_t) t * (size_t) pad_in, w_cancel.signs, 2, x_q8.data(), ax_s.data());
+                    for (int s = 0; s < k_used; ++s) {
+                        const int32_t eid = h_ids[(size_t) t * (size_t) k_used + (size_t) s];
+                        const size_t col_off = ((size_t) t * (size_t) k_used + (size_t) s) * (size_t) pad_out;
+                        const float * col = got.data() + col_off;
+                        for (int r = 0; r < 128; ++r) {
+                            if (eid < 0 || eid >= 9) {
+                                REQUIRE(col[r] == 0.0f && !std::signbit(col[r]));
+                            } else {
+                                const float ref = w_cancel.eval_row_ref(eid, r, x_q8.data(), ax_s.data());
+                                REQUIRE(std::isfinite(ref));
+                                REQUIRE(col[r] == ref);
+                            }
+                        }
+                        for (int r = 128; r < pad_out && col_off + (size_t) r < dst_nfloats; ++r) {
+                            REQUIRE(col[r] == canary);
+                        }
+                    }
+                }
+                ggml_backend_buffer_free(cbuf);
+                ggml_free(gctx);
+            }
+        }
+
+        ggml_cuda_lutvq_unregister(t_w->data);
+        ggml_backend_buffer_free(wbuf);
+        ggml_free(wctx);
+    }
+
+    // 5. m3 WMMA ne11=6 down-projection shape (T=32, ne11=6, in=2304, out=256) with distinct per-slot activations!
+    {
+        SyntheticLutVqTensor w_dn;
+        w_dn.n_experts = 9; w_dn.in = 2304; w_dn.out = 256; w_dn.build(5005, 1, 2026);
+        ggml_context * wctx = ggml_init(gp);
+        ggml_tensor * t_dn = ggml_new_tensor_3d(wctx, GGML_TYPE_LUCE_LUTVQ, 2304, 256, 9);
+        ggml_backend_buffer_t wbuf = ggml_backend_alloc_ctx_tensors(wctx, backend);
+        ggml_backend_tensor_set(t_dn, w_dn.scales_f16.data(), 0, ggml_nbytes(t_dn));
+        REQUIRE(w_dn.register_on(0, t_dn));
+
+        const int n_tokens = 32, k_used = 6;
+        std::mt19937 rng(5006);
+        std::uniform_real_distribution<float> xdist(-1.0f, 1.0f);
+        std::vector<float> h_mid((size_t) n_tokens * (size_t) k_used * 2304u);
+        for (int t = 0; t < n_tokens; ++t) {
+            for (int s = 0; s < k_used; ++s) {
+                const float slot_scale = 0.25f * (float) (s + 1);  // distinct scale per slot!
+                for (int c = 0; c < 2304; ++c) {
+                    h_mid[((size_t) t * (size_t) k_used + (size_t) s) * 2304u + (size_t) c] = xdist(rng) * slot_scale;
+                }
+            }
+        }
+        std::vector<int32_t> h_ids((size_t) n_tokens * (size_t) k_used);
+        for (size_t i = 0; i < h_ids.size(); ++i) h_ids[i] = (i % 19u == 0u) ? -1 : (int32_t) (i % 9u);
+
+        ggml_context * gctx = ggml_init(gp);
+        ggml_tensor * mid_t = ggml_new_tensor_3d(gctx, GGML_TYPE_F32, 2304, k_used, n_tokens);
+        ggml_tensor * ids_t = ggml_new_tensor_2d(gctx, GGML_TYPE_I32, k_used, n_tokens);
+        ggml_tensor * out_t = ggml_mul_mat_id(gctx, t_dn, mid_t, ids_t);
+        ggml_cgraph * gf = ggml_new_graph(gctx);
+        ggml_build_forward_expand(gf, out_t);
+        ggml_backend_buffer_t cbuf = ggml_backend_alloc_ctx_tensors(gctx, backend);
+        ggml_backend_tensor_set(mid_t, h_mid.data(), 0, ggml_nbytes(mid_t));
+        ggml_backend_tensor_set(ids_t, h_ids.data(), 0, ggml_nbytes(ids_t));
+
+        const size_t w0 = ggml_backend_cuda_get_lutvq_wmma_launch_count();
+        REQUIRE(ggml_backend_graph_compute(backend, gf) == GGML_STATUS_SUCCESS);
+        if (expect_wmma) {
+            REQUIRE(ggml_backend_cuda_get_lutvq_wmma_launch_count() == w0 + 1);
+        }
+
+        std::vector<float> got((size_t) 256u * (size_t) k_used * (size_t) n_tokens);
+        ggml_backend_tensor_get(out_t, got.data(), 0, ggml_nbytes(out_t));
+        std::vector<int8_t> h_q8(2304);
+        std::vector<float> h_axs(9);
+        for (int t = 0; t < n_tokens; t += 5) {
+            for (int s = 0; s < k_used; ++s) {
+                const int32_t eid = h_ids[(size_t) t * (size_t) k_used + (size_t) s];
+                const float * mid_row = h_mid.data() + ((size_t) t * (size_t) k_used + (size_t) s) * 2304u;
+                luce::lutvq::rot_q8_quantize_host(mid_row, w_dn.signs, 9, h_q8.data(), h_axs.data());
+                for (int r = 0; r < 256; r += 13) {
+                    const float val = got[((size_t) t * (size_t) k_used + (size_t) s) * 256u + (size_t) r];
+                    if (eid < 0) {
+                        REQUIRE(val == 0.0f && !std::signbit(val));
+                    } else {
+                        const float ref = w_dn.eval_row_ref(eid, r, h_q8.data(), h_axs.data());
+                        REQUIRE(std::isfinite(ref));
+                        REQUIRE(val == ref);
+                    }
+                }
+            }
+        }
+        ggml_backend_buffer_free(cbuf);
+        ggml_free(gctx);
+        ggml_cuda_lutvq_unregister(t_dn->data);
+        ggml_backend_buffer_free(wbuf);
+        ggml_free(wctx);
+    }
+
+    // 6. m3 non-multiple-of-128 output tails (out = 1, 15, 17, 31, 33) + 512 vs 513 pairs transition!
+    {
+        std::mt19937 rng(6006);
+        std::uniform_real_distribution<float> xdist(-1.0f, 1.0f);
+        for (int out_tail : {1, 15, 17, 31, 33}) {
+            SyntheticLutVqTensor w_tail;
+            w_tail.n_experts = 9; w_tail.in = 256; w_tail.out = out_tail; w_tail.build(6100 + (uint32_t) out_tail, 2, 2026);
+            ggml_context * wctx = ggml_init(gp);
+            ggml_tensor * t_wt = ggml_new_tensor_3d(wctx, GGML_TYPE_LUCE_LUTVQ, 256, out_tail, 9);
+            ggml_backend_buffer_t wbuf = ggml_backend_alloc_ctx_tensors(wctx, backend);
+            ggml_backend_tensor_set(t_wt, w_tail.scales_f16.data(), 0, ggml_nbytes(t_wt));
+            REQUIRE(w_tail.register_on(0, t_wt));
+
+            std::vector<std::pair<int, int>> tk_cases = { {1, 4}, {5, 4}, {32, 4} };
+            if (out_tail == 33) {
+                tk_cases.push_back({128, 4});  // 512 pairs -> grouped LDS
+                tk_cases.push_back({171, 3});  // 513 pairs -> direct LDS
+            }
+            for (const auto & tk : tk_cases) {
+                const int n_tokens = tk.first, k_used = tk.second;
+                std::vector<float> h_x((size_t) n_tokens * 256u);
+                for (auto & v : h_x) v = xdist(rng);
+                std::vector<int32_t> h_ids((size_t) n_tokens * (size_t) k_used);
+                for (size_t i = 0; i < h_ids.size(); ++i) h_ids[i] = (i == h_ids.size() - 1) ? -1 : (int32_t) (i % 9u);
+
+                ggml_context * gctx = ggml_init(gp);
+                ggml_tensor * x_t   = ggml_new_tensor_3d(gctx, GGML_TYPE_F32, 256, 1, n_tokens);
+                ggml_tensor * ids_t = ggml_new_tensor_2d(gctx, GGML_TYPE_I32, k_used, n_tokens);
+                ggml_tensor * out_t = ggml_mul_mat_id(gctx, t_wt, x_t, ids_t);
+                ggml_cgraph * gf = ggml_new_graph(gctx);
+                ggml_build_forward_expand(gf, out_t);
+                ggml_backend_buffer_t cbuf = ggml_backend_alloc_ctx_tensors(gctx, backend);
+                ggml_backend_tensor_set(x_t, h_x.data(), 0, ggml_nbytes(x_t));
+                ggml_backend_tensor_set(ids_t, h_ids.data(), 0, ggml_nbytes(ids_t));
+
+                const size_t w0 = ggml_backend_cuda_get_lutvq_wmma_launch_count();
+                REQUIRE(ggml_backend_graph_compute(backend, gf) == GGML_STATUS_SUCCESS);
+                REQUIRE(ggml_backend_cuda_get_lutvq_wmma_launch_count() == w0);  // WMMA declines non-128 out!
+
+                std::vector<float> got((size_t) out_tail * (size_t) k_used * (size_t) n_tokens);
+                ggml_backend_tensor_get(out_t, got.data(), 0, ggml_nbytes(out_t));
+                std::vector<int8_t> x_q8(256);
+                float ax_s = 0.0f;
+                for (int t : { 0, n_tokens / 2, n_tokens - 1 }) {
+                    luce::lutvq::rot_q8_quantize_host(
+                            h_x.data() + (size_t) t * 256u, w_tail.signs, 1, x_q8.data(), &ax_s);
+                    for (int s = 0; s < k_used; ++s) {
+                        const int32_t eid = h_ids[(size_t) t * (size_t) k_used + (size_t) s];
+                        for (int r = 0; r < out_tail; ++r) {
+                            const float val = got[((size_t) t * (size_t) k_used + (size_t) s) * (size_t) out_tail + (size_t) r];
+                            if (eid < 0) {
+                                REQUIRE(val == 0.0f && !std::signbit(val));
+                            } else {
+                                const float ref = w_tail.eval_row_ref(eid, r, x_q8.data(), &ax_s);
+                                REQUIRE(std::isfinite(ref));
+                                REQUIRE(val == ref);
+                            }
+                        }
+                    }
+                }
+                ggml_backend_buffer_free(cbuf);
+                ggml_free(gctx);
+            }
+
+            ggml_cuda_lutvq_unregister(t_wt->data);
+            ggml_backend_buffer_free(wbuf);
+            ggml_free(wctx);
+        }
+    }
+
+    // 7. M2 dual-GPU source-only side-copy event pipelining stress (single host owner per backend):
+    //    Simulates 2-band pipelined prefill across 2 GPUs with HIP/CUDA graphs enabled:
+    //    Primary thread owns be0 (side-copy_event + compute), worker owns be1 (event_wait + compute + nowait).
+    if (ggml_backend_cuda_get_device_count() >= 2) {
+        ggml_backend_t be0 = ggml_backend_cuda_init(0);
+        ggml_backend_t be1 = ggml_backend_cuda_init(1);
+        REQUIRE(be0 != nullptr);
+        REQUIRE(be1 != nullptr);
+
+        ggml_context * ctx0 = ggml_init(gp);
+        ggml_tensor * src0  = ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, 256, 32);
+        ggml_tensor * tmp0  = ggml_scale(ctx0, src0, 2.0f);
+        ggml_tensor * out0[2] = {
+            ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, 256, 32),
+            ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, 256, 32),
+        };
+        ggml_cgraph * gf0 = ggml_new_graph(ctx0);
+        ggml_build_forward_expand(gf0, tmp0);
+        ggml_backend_buffer_t buf0 = ggml_backend_alloc_ctx_tensors(ctx0, be0);
+
+        ggml_context * ctx1 = ggml_init(gp);
+        ggml_tensor * stage1[2] = {
+            ggml_new_tensor_2d(ctx1, GGML_TYPE_F32, 256, 32),
+            ggml_new_tensor_2d(ctx1, GGML_TYPE_F32, 256, 32),
+        };
+        ggml_tensor * scaled1[2] = {
+            ggml_scale(ctx1, stage1[0], 3.0f),
+            ggml_scale(ctx1, stage1[1], 3.0f),
+        };
+        ggml_cgraph * gf1[2] = { ggml_new_graph(ctx1), ggml_new_graph(ctx1) };
+        ggml_build_forward_expand(gf1[0], scaled1[0]);
+        ggml_build_forward_expand(gf1[1], scaled1[1]);
+        ggml_backend_buffer_t buf1 = ggml_backend_alloc_ctx_tensors(ctx1, be1);
+
+        ggml_backend_event_t in_ev[2] = {
+            ggml_backend_event_new(ggml_backend_get_device(be0)),
+            ggml_backend_event_new(ggml_backend_get_device(be0)),
+        };
+        ggml_backend_event_t done_ev[2] = {
+            ggml_backend_event_new(ggml_backend_get_device(be1)),
+            ggml_backend_event_new(ggml_backend_get_device(be1)),
+        };
+
+        if (in_ev[0] && in_ev[1] && done_ev[0] && done_ev[1]) {
+            std::shared_future<bool> slot_fut[2];
+            float slot_expected[2] = { 0.0f, 0.0f };
+            std::vector<float> host_in(256u * 32u), host_out(256u * 32u);
+
+            auto finish_slot = [&](int s) {
+                if (!slot_fut[s].valid()) return;
+                REQUIRE(slot_fut[s].get());
+                slot_fut[s] = {};
+                ggml_backend_event_wait(be0, done_ev[s]);
+                ggml_backend_tensor_get(out0[s], host_out.data(), 0, ggml_nbytes(out0[s]));
+                for (float v : host_out) {
+                    REQUIRE(std::fabs(v - slot_expected[s]) <= 1e-4f);
+                }
+            };
+
+            for (int iter = 0; iter < 16; ++iter) {
+                const int s = iter & 1;
+                const int other = 1 - s;
+                // Join this slot before reusing its staging input/output buffers (matching Ds4PrefillPipeline).
+                finish_slot(s);
+
+                const float val = (float) (iter + 1);
+                std::fill(host_in.begin(), host_in.end(), val);
+                ggml_backend_cuda_join_side_copies(be0);
+                ggml_backend_tensor_set(src0, host_in.data(), 0, ggml_nbytes(src0));
+                REQUIRE(ggml_backend_graph_compute(be0, gf0) == GGML_STATUS_SUCCESS);
+
+                // Source-only side copy: touches ONLY be0 while slot_fut[other] may own be1!
+                const bool copied = ggml_backend_cuda_copy_tensor_async_side_event(
+                        be0, be1, tmp0, stage1[s], in_ev[s]);
+                REQUIRE(copied);
+
+                std::shared_future<bool> after = slot_fut[other];
+                slot_expected[s] = val * 6.0f;
+                slot_fut[s] = std::async(std::launch::async, [&, s, after]() {
+                    if (after.valid() && !after.get()) return false;
+                    ggml_backend_event_wait(be1, in_ev[s]);
+                    if (ggml_backend_graph_compute(be1, gf1[s]) != GGML_STATUS_SUCCESS) return false;
+                    if (!ggml_backend_cuda_copy_tensor_async_nowait(be1, be0, scaled1[s], out0[s])) return false;
+                    ggml_backend_event_record(done_ev[s], be1);
+                    ggml_backend_synchronize(be1);
+                    return true;
+                }).share();
+            }
+            finish_slot(0);
+            finish_slot(1);
+            std::printf("  [Dual-GPU source-only side-copy_event pipelining stress (16 bands)] PASS\n");
+        }
+
+        for (int i = 0; i < 2; ++i) {
+            if (in_ev[i]) ggml_backend_event_free(in_ev[i]);
+            if (done_ev[i]) ggml_backend_event_free(done_ev[i]);
+        }
+        ggml_backend_buffer_free(buf1);
+        ggml_free(ctx1);
+        ggml_backend_buffer_free(buf0);
+        ggml_free(ctx0);
+        ggml_backend_free(be1);
+        ggml_backend_free(be0);
+    }
+
+    std::printf("  [M1 cancellation + M3 extreme/non-finite + m2 BN boundaries + m3 ne11/tails/strides/IDs] PASS\n");
     ggml_backend_free(backend);
 }
