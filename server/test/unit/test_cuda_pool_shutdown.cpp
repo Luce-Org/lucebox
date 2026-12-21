@@ -186,3 +186,58 @@ TEST_CASE(CudaPoolShutdownFixture, legacy_pool_reuses_only_near_sizes) {
     ggml_backend_free(backend);
 }
 #endif
+
+// Regression: destroying a backend whose legacy pool has >= MAX_BUFFERS (8192)
+// cached blocks while retaining LUCE_Q8_MEMO allocations triggers pool::free()
+// -> ggml_cuda_capture_quiesce_enter(). Memo release must run outside
+// ggml_cuda_lock so teardown completes without self-deadlocking.
+TEST_CASE(CudaPoolShutdownFixture, saturated_legacy_pool_shutdown_with_q8_memo) {
+    const luce_test::ScopedEnvVar q8_memo("LUCE_Q8_MEMO", "1");
+
+    ggml_backend_t backend = ggml_backend_cuda_init(0);
+    if (!backend) {
+        std::fprintf(stderr, "skip: no CUDA/HIP backend available\n");
+        return;
+    }
+
+    // Populate a retained LUCE_Q8_MEMO allocation (and lazily instantiate the pool).
+    ggml_init_params params{};
+    params.mem_size = 1024 * 1024;
+    params.no_alloc = true;
+    ggml_context * ctx = ggml_init(params);
+    REQUIRE(ctx != nullptr);
+    constexpr int64_t k = 256, n = 256;
+    ggml_tensor * weights = ggml_new_tensor_2d(ctx, GGML_TYPE_Q4_0, k, n);
+    ggml_tensor * input   = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, k, 1);
+    ggml_tensor * output  = ggml_mul_mat(ctx, weights, input);
+    ggml_set_input(input);
+    ggml_set_output(output);
+    ggml_cgraph * graph = ggml_new_graph(ctx);
+    ggml_build_forward_expand(graph, output);
+    ggml_backend_buffer_t buffer = ggml_backend_alloc_ctx_tensors(ctx, backend);
+    REQUIRE(buffer != nullptr);
+    std::vector<uint8_t> zeros_w(ggml_nbytes(weights), 0);
+    std::vector<float> zeros_x((size_t) k, 0.0f);
+    ggml_backend_tensor_set(weights, zeros_w.data(), 0, zeros_w.size());
+    ggml_backend_tensor_set(input, zeros_x.data(), 0, zeros_x.size() * sizeof(float));
+    REQUIRE(ggml_backend_graph_compute(backend, graph) == GGML_STATUS_SUCCESS);
+    ggml_backend_synchronize(backend);
+
+    if (!ggml_backend_cuda_has_legacy_pool(backend)) {
+        std::fprintf(stderr, "skip: the device uses the VMM pool\n");
+        ggml_backend_buffer_free(buffer);
+        ggml_free(ctx);
+        ggml_backend_free(backend);
+        return;
+    }
+
+    // Saturate the exact legacy pool owning the retained Q8 memo entry to
+    // MAX_BUFFERS (8192) inside the backend library (avoiding struct-layout
+    // divergence across GGML_HIP_GRAPHS / GGML_HIP_DS4V_VISION).
+    REQUIRE(ggml_backend_cuda_saturate_legacy_pool_for_test(backend));
+
+    ggml_backend_buffer_free(buffer);
+    ggml_free(ctx);
+    ggml_backend_free(backend);
+    REQUIRE_TRUE(true);
+}

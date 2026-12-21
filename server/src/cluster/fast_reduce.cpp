@@ -271,6 +271,9 @@ struct FastReduceImpl {
     }
 };
 
+static std::atomic<bool> g_release{false};
+void FastReduce::release() { g_release.store(true); }
+
 FastReduce::FastReduce() : p_(new FastReduceImpl()) {}
 uint32_t * FastReduceImpl::pub_counter(hipStream_t stm, int slot, int kind) {
     int dev = 0;
@@ -294,6 +297,8 @@ uint32_t * FastReduceImpl::pub_counter(hipStream_t stm, int slot, int kind) {
 FastReduce::~FastReduce() { shutdown(); }
 
 bool FastReduce::ok() const { return p_ && p_->up; }
+
+bool FastReduce::failed() const { return p_ && p_->failed.load(); }
 
 bool FastReduce::init(const Config & cfg, std::string * err) {
     auto & s = *p_;
@@ -522,11 +527,12 @@ bool FastReduce::init(const Config & cfg, std::string * err) {
             // server waits here between requests and that time is no stall.
             bool handed_out = false;
             auto handed_t0 = wait_t0;
-            while (*pub != (uint32_t) next) {
+            while (__atomic_load_n(pub, __ATOMIC_ACQUIRE) != (uint32_t) next) {
                 if (s.stop.load(std::memory_order_relaxed)) return;
                 if (++spins < 200000ull) continue;
                 spins = 0;
                 std::this_thread::yield();
+                if (g_release.load()) release_and_exit(oldest_in_flight(next));
                 if (!handed_out && s.seq.load() >= next) {
                     handed_out = true;
                     handed_t0 = std::chrono::steady_clock::now();
@@ -669,7 +675,7 @@ bool FastReduce::init(const Config & cfg, std::string * err) {
     return true;
 }
 
-bool FastReduce::submit(float * data, size_t n, void * stream, bool exact) {
+bool FastReduce::submit(float * data, size_t n, void * stream, bool exact, bool send_only) {
     auto & s = *p_;
     if (s.failed.load(std::memory_order_relaxed)) return true;   // stalled: drain, then exit
     if (!s.up || n == 0 || n > (size_t) s.cfg.max_elems) return false;
@@ -703,6 +709,7 @@ bool FastReduce::submit(float * data, size_t n, void * stream, bool exact) {
     if (!ctr) return false;
     fast_reduce_launch_pack(data, own_row, (int) n, wire_bf16,
                             s.flag_dev + s.pub_off(slot), (uint32_t) seq, ctr, stm);
+    if (send_only) return true;
     if (hipStreamWaitValue32(stm, s.flag_dev + s.visible_off(slot, peer), (uint32_t) seq,
                              hipStreamWaitValueEq, 0xffffffffu) != hipSuccess) return false;
     fast_reduce_launch_add(data, peer_row, (int) n, wire_bf16, stm);
@@ -774,14 +781,38 @@ bool FastReduce::hyb_import(float * data, size_t n, void * stream, uint64_t k) {
     return hipMemcpyAsync(data, s.hyb_part(1, slot), n * sizeof(float), hipMemcpyHostToDevice, stm) == hipSuccess;
 }
 
-bool FastReduce::submit_from_root(float * data, size_t n, void * stream, int root, bool exact) {
+bool FastReduce::submit_from_root(float * data, size_t n, void * stream, int root, bool exact, bool send_only) {
     auto & s = *p_;
     if (!s.up || n == 0 || n > (size_t) s.cfg.max_elems) return false;
     if (s.cfg.rank != root &&
         hipMemsetAsync(data, 0, n * sizeof(float), (hipStream_t) stream) != hipSuccess) {
         return false;
     }
-    return submit(data, n, stream, exact);
+    return submit(data, n, stream, exact, send_only && s.cfg.rank == root);
+}
+
+bool FastReduce::exchange_host(const float * own, float * peer, size_t n, const std::function<bool()> & give_up) {
+    auto & s = *p_;
+    if (!s.up || n == 0 || n > (size_t) s.cfg.max_elems || s.failed.load()) return false;
+    const uint64_t seq = s.seq.fetch_add(1, std::memory_order_relaxed) + 1;
+    const int slot = (int) (seq % (uint64_t) s.cfg.slots);
+    s.pending_n[(size_t) (seq % (uint64_t) FastReduceImpl::kPendingRing)] = -(int) n;   // exact
+    float * row = s.recv_row(slot, s.cfg.rank);
+    if (own) std::memcpy(row, own, n * sizeof(float));
+    else     std::memset(row, 0, n * sizeof(float));
+    __atomic_store_n(s.pub_flag(slot), (uint32_t) seq, __ATOMIC_RELEASE);
+    // Without the peer's row this rank may run one reduction ahead of it,
+    // well inside the ring.
+    if (!peer) return true;
+    const uint32_t * arrived = s.visible_flag(slot, 1 - s.cfg.rank);
+    for (uint64_t spins = 1; __atomic_load_n(arrived, __ATOMIC_ACQUIRE) != (uint32_t) seq; ++spins) {
+        std::this_thread::yield();
+        // Its number is taken: a later exchange would read the wrong row.
+        if (spins % 1024 == 0 && (s.failed.load() || give_up())) { s.failed.store(true); return false; }
+    }
+    if (s.failed.load()) return false;   // the stall release raised the flag
+    std::memcpy(peer, s.recv_row(slot, 1 - s.cfg.rank), n * sizeof(float));
+    return true;
 }
 
 void FastReduce::shutdown() {
@@ -830,8 +861,11 @@ bool FastReduce::init(const Config &, std::string * err) {
 
 void FastReduce::shutdown() {}
 bool FastReduce::ok() const { return false; }
-bool FastReduce::submit(float *, size_t, void *, bool) { return false; }
-bool FastReduce::submit_from_root(float *, size_t, void *, int, bool) { return false; }
+bool FastReduce::failed() const { return false; }
+void FastReduce::release() {}
+bool FastReduce::submit(float *, size_t, void *, bool, bool) { return false; }
+bool FastReduce::submit_from_root(float *, size_t, void *, int, bool, bool) { return false; }
+bool FastReduce::exchange_host(const float *, float *, size_t, const std::function<bool()> &) { return false; }
 bool FastReduce::hyb_available() const { return false; }
 bool FastReduce::hyb_export(const float *, size_t, void *, uint64_t) { return false; }
 bool FastReduce::hyb_combine(const float *, size_t, void *, uint64_t) { return false; }

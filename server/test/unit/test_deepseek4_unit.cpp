@@ -1,6 +1,7 @@
 #include "ggml.h"
 #include "ggml-alloc.h"
 #include "ggml-backend.h"
+#include "ggml-luce-lutvq.h"
 #include "../../deps/llama.cpp/ggml/src/ggml-backend-impl.h"
 #include "deepseek4/deepseek4_image_admission.h"
 #include "deepseek4/deepseek4_image_budget.h"
@@ -26,8 +27,11 @@
 #include "common/moe_hybrid_expert_cache.h"
 #include "deepseek4/deepseek4_dspark.h"
 #include "deepseek4/deepseek4_engram.h"
+#include "deepseek4/deepseek4_cluster.h"
 
+#include <condition_variable>
 #include <filesystem>
+#include <mutex>
 #include <memory>
 #include <random>
 #include <sstream>
@@ -3206,6 +3210,259 @@ static void test_loader_rejects_truncated_tensor_data(ggml_backend_t backend) {
     std::fprintf(stderr, g_failures ? " done\n" : " ok\n");
 }
 
+
+static std::string write_deepseek4_lutvq_fixture(
+        int up_n_experts,
+        int down_in_dim,
+        uint64_t bad_codes_offset,
+        int8_t bad_sign_val,
+        const char * up_layer_prefix = "blk.0",
+        bool lutvq_tok_embd = false,
+        int extra_padded_up_index_order = 0,
+        int extra_padded_f16_up_weight_order = 0) {
+    ggml_init_params ip{};
+    ip.mem_size = 16u << 20;
+    ip.mem_buffer = nullptr;
+    ip.no_alloc = false;
+    ggml_context * ctx = ggml_init(ip);
+    gguf_context * g = gguf_init_empty();
+
+    const uint32_t n_embd = 256, n_ff = 256, n_exp = 4;
+    gguf_set_val_str(g, "general.architecture", "deepseek4");
+    gguf_set_val_u32(g, "deepseek4.block_count", 1);
+    gguf_set_val_u32(g, "deepseek4.embedding_length", n_embd);
+    gguf_set_val_u32(g, "deepseek4.vocab_size", 8);
+    gguf_set_val_u32(g, "deepseek4.attention.head_count", 1);
+    gguf_set_val_u32(g, "deepseek4.attention.head_count_kv", 1);
+    gguf_set_val_u32(g, "deepseek4.attention.key_length", 4);
+    gguf_set_val_u32(g, "deepseek4.rope.dimension_count", 4);
+    gguf_set_val_u32(g, "deepseek4.attention.q_lora_rank", 4);
+    gguf_set_val_u32(g, "deepseek4.attention.output_lora_rank", 4);
+    gguf_set_val_u32(g, "deepseek4.attention.output_group_count", 1);
+    gguf_set_val_u32(g, "deepseek4.expert_count", n_exp);
+    gguf_set_val_u32(g, "deepseek4.expert_used_count", 1);
+    gguf_set_val_u32(g, "deepseek4.expert_shared_count", 1);
+    gguf_set_val_u32(g, "deepseek4.expert_feed_forward_length", n_ff);
+    gguf_set_val_u32(g, "deepseek4.hash_layer_count", 0);
+    gguf_set_val_u32(g, "deepseek4.attention.sliding_window", 8);
+    gguf_set_val_u32(g, "deepseek4.attention.indexer.head_count", 1);
+    gguf_set_val_u32(g, "deepseek4.attention.indexer.key_length", 4);
+    gguf_set_val_u32(g, "deepseek4.attention.indexer.top_k", 1);
+    gguf_set_val_u32(g, "deepseek4.hyper_connection.count", 1);
+    gguf_set_val_u32(g, "deepseek4.hyper_connection.sinkhorn_iterations", 1);
+
+    ggml_tensor * signs = ggml_new_tensor_1d(ctx, GGML_TYPE_I8, 256);
+    ggml_set_name(signs, "luce.lutvq.q256_signs");
+    std::memset(signs->data, 1, 256);
+    if (bad_sign_val != 1) static_cast<int8_t *>(signs->data)[0] = bad_sign_val;
+    gguf_add_tensor(g, signs);
+
+    if (lutvq_tok_embd) {
+        ggml_tensor * tok = ggml_new_tensor_2d(ctx, GGML_TYPE_LUCE_LUTVQ, (int) n_embd, 8);
+        ggml_set_name(tok, "token_embd.weight");
+        std::memset(tok->data, 0, ggml_nbytes(tok));
+        gguf_add_tensor(g, tok);
+    }
+
+    auto add_part = [&](const char * layer_prefix, const char * part, int in_d, int out_d, int exp_cnt, uint64_t off_bump) {
+        const std::string base = std::string(layer_prefix) + "." + part;
+        ggml_tensor * w = ggml_new_tensor_3d(ctx, GGML_TYPE_LUCE_LUTVQ, in_d, out_d, exp_cnt);
+        ggml_set_name(w, (base + ".weight").c_str());
+        std::memset(w->data, 0, ggml_nbytes(w));
+        gguf_add_tensor(g, w);
+
+        const uint64_t c_bytes = luce_lutvq_expected_codes_bytes(0, out_d, in_d);
+        const uint64_t s_bytes = luce_lutvq_expected_scales_bytes(out_d, in_d);
+        const uint64_t c_stride = (c_bytes + 255u) & ~uint64_t(255u);
+        ggml_tensor * codes = ggml_new_tensor_1d(
+                ctx, GGML_TYPE_I8, (int64_t) (exp_cnt * c_stride + off_bump));
+        ggml_set_name(codes, (base + ".lutvq_codes").c_str());
+        std::memset(codes->data, 0, ggml_nbytes(codes));
+        gguf_add_tensor(g, codes);
+
+        ggml_tensor * idx = ggml_new_tensor_1d(
+                ctx, GGML_TYPE_I8, (int64_t) ((size_t) exp_cnt * sizeof(luce_lutvq_expert_desc)));
+        ggml_set_name(idx, (base + ".lutvq_index").c_str());
+        auto * descs = static_cast<luce_lutvq_expert_desc *>(idx->data);
+        for (int e = 0; e < exp_cnt; ++e) {
+            luce_lutvq_expert_desc d{};
+            d.codes_offset  = (uint64_t) e * c_stride + (e == 0 ? off_bump : 0u);
+            d.scales_offset = (uint64_t) e * s_bytes;
+            d.codes_bytes   = (uint32_t) c_bytes;
+            d.scales_bytes  = (uint32_t) s_bytes;
+            d.lut_id        = 0;
+            d.rotation_id   = 0;
+            d.mode          = 0;
+            d.flags         = LUCE_LUTVQ_FLAGS_V1;
+            descs[e] = d;
+        }
+        gguf_add_tensor(g, idx);
+
+        const int n_sg = in_d / QK_LUCE_LUTVQ;
+        ggml_tensor * lut8 = ggml_new_tensor_1d(
+                ctx, GGML_TYPE_I8, (int64_t) n_sg * LUCE_LUTVQ_LUT_SIZE * 8);
+        ggml_set_name(lut8, (base + ".lutvq_lut_d8").c_str());
+        std::memset(lut8->data, 0, ggml_nbytes(lut8));
+        gguf_add_tensor(g, lut8);
+    };
+
+    auto add_padded_up_index = [&]() {
+        ggml_tensor * pad_idx = ggml_new_tensor_1d(
+                ctx, GGML_TYPE_I8, (int64_t) ((size_t) n_exp * sizeof(luce_lutvq_expert_desc)));
+        ggml_set_name(pad_idx, "blk.00.ffn_up_exps.lutvq_index");
+        std::memset(pad_idx->data, 0, ggml_nbytes(pad_idx));
+        gguf_add_tensor(g, pad_idx);
+    };
+
+    auto add_padded_f16_up_weight = [&]() {
+        ggml_tensor * pad_w = ggml_new_tensor_3d(ctx, GGML_TYPE_F16, (int) n_embd, (int) n_ff, (int) n_exp);
+        ggml_set_name(pad_w, "blk.00.ffn_up_exps.weight");
+        std::memset(pad_w->data, 0, ggml_nbytes(pad_w));
+        gguf_add_tensor(g, pad_w);
+    };
+
+    if (extra_padded_up_index_order < 0) add_padded_up_index();
+    if (extra_padded_f16_up_weight_order < 0) add_padded_f16_up_weight();
+    add_part("blk.0",         "ffn_gate_exps", (int) n_embd, (int) n_ff, (int) n_exp, bad_codes_offset);
+    add_part(up_layer_prefix, "ffn_up_exps",   (int) n_embd, (int) n_ff, up_n_experts, 0);
+    add_part("blk.0",         "ffn_down_exps", down_in_dim,  (int) n_embd, (int) n_exp, 0);
+    if (extra_padded_up_index_order > 0) add_padded_up_index();
+    if (extra_padded_f16_up_weight_order > 0) add_padded_f16_up_weight();
+
+    const std::string path = make_temp_gguf_path("lutvq_prealloc");
+    gguf_write_to_file(g, path.c_str(), /*only_meta=*/false);
+    gguf_free(g);
+    ggml_free(ctx);
+    return path;
+}
+
+static void test_loader_lutvq_prealloc_geometry_validation(ggml_backend_t backend) {
+    std::fprintf(stderr, "  test_loader_lutvq_prealloc_geometry_validation ...");
+
+    TargetLoadPlan plan;
+    plan.expert_metadata_only = true;
+
+    // 1. Consistent 4/4/4 model geometry passes pre-alloc validation and populates metadata.
+    {
+        const std::string p = write_deepseek4_lutvq_fixture(4, 256, 0, 1);
+        DeepSeek4Weights w;
+        const bool ok = load_deepseek4_gguf_partial(p, backend, plan, w);
+        TEST_ASSERT_MSG(ok, luce_last_error());
+        TEST_ASSERT(w.layers.size() == 1);
+        TEST_ASSERT(w.layers[0].lutvq[0].expert_codes_bytes.size() == 4u);
+        TEST_ASSERT(w.layers[0].lutvq[1].expert_codes_bytes.size() == 4u);
+        TEST_ASSERT(w.layers[0].lutvq[2].expert_codes_bytes.size() == 4u);
+        free_deepseek4_weights(w);
+        unlink(p.c_str());
+    }
+
+    // 2. Inconsistent expert count (4/3/4 vs model n_expert=4) is rejected pre-alloc.
+    {
+        const std::string p = write_deepseek4_lutvq_fixture(3, 256, 0, 1);
+        DeepSeek4Weights w;
+        TEST_ASSERT(!load_deepseek4_gguf_partial(p, backend, plan, w));
+        TEST_ASSERT_MSG(std::string(luce_last_error()).find("model geometry") != std::string::npos,
+                        luce_last_error());
+        free_deepseek4_weights(w);
+        unlink(p.c_str());
+    }
+
+    // 3. Mismatched projection dimension (down in_dim=512 != n_ff_exp=256) is rejected pre-alloc.
+    {
+        const std::string p = write_deepseek4_lutvq_fixture(4, 512, 0, 1);
+        DeepSeek4Weights w;
+        TEST_ASSERT(!load_deepseek4_gguf_partial(p, backend, plan, w));
+        TEST_ASSERT_MSG(std::string(luce_last_error()).find("model geometry") != std::string::npos,
+                        luce_last_error());
+        free_deepseek4_weights(w);
+        unlink(p.c_str());
+    }
+
+    // 4. Unaligned codes_offset (64 != 0 mod 256) is rejected pre-alloc.
+    {
+        const std::string p = write_deepseek4_lutvq_fixture(4, 256, 64, 1);
+        DeepSeek4Weights w;
+        TEST_ASSERT(!load_deepseek4_gguf_partial(p, backend, plan, w));
+        free_deepseek4_weights(w);
+        unlink(p.c_str());
+    }
+
+    // 5. Invalid q256_signs (0 instead of +/-1) is rejected pre-alloc.
+    {
+        const std::string p = write_deepseek4_lutvq_fixture(4, 256, 0, 0);
+        DeepSeek4Weights w;
+        TEST_ASSERT(!load_deepseek4_gguf_partial(p, backend, plan, w));
+        free_deepseek4_weights(w);
+        unlink(p.c_str());
+    }
+
+    // 6. Unsupported LUT-VQ tensor role (token_embd.weight) is rejected pre-alloc,
+    //    and CpuEmbedder::embed refuses GGML_TYPE_LUCE_LUTVQ cleanly without abort.
+    {
+        const std::string p = write_deepseek4_lutvq_fixture(4, 256, 0, 1, "blk.0", /*lutvq_tok_embd=*/true);
+        DeepSeek4Weights w;
+        TargetLoadPlan full_plan;
+        TEST_ASSERT(!load_deepseek4_gguf_partial(p, backend, full_plan, w));
+        TEST_ASSERT_MSG(std::string(luce_last_error()).find("unsupported or noncanonical") != std::string::npos,
+                        luce_last_error());
+        TEST_ASSERT(w.buf == nullptr);
+        free_deepseek4_weights(w);
+        unlink(p.c_str());
+
+        CpuEmbedder emb;
+        uint8_t dummy[16] = {};
+        emb.tok_embd_bytes = dummy;
+        emb.tok_embd_type  = GGML_TYPE_LUCE_LUTVQ;
+        emb.n_embd         = 256;
+        emb.n_vocab        = 1;
+        emb.row_bytes      = 2;
+        int32_t id = 0;
+        float out_row[256] = {};
+        TEST_ASSERT(!emb.embed(&id, 1, out_row));
+    }
+
+    // 7. Noncanonical zero-padded layer name (blk.00.ffn_up_exps.weight) is rejected pre-alloc.
+    {
+        const std::string p = write_deepseek4_lutvq_fixture(3, 256, 0, 1, "blk.00");
+        DeepSeek4Weights w;
+        TargetLoadPlan full_plan;
+        TEST_ASSERT(!load_deepseek4_gguf_partial(p, backend, full_plan, w));
+        TEST_ASSERT_MSG(std::string(luce_last_error()).find("unsupported or noncanonical") != std::string::npos,
+                        luce_last_error());
+        TEST_ASSERT(w.buf == nullptr);
+        free_deepseek4_weights(w);
+        unlink(p.c_str());
+    }
+
+    // 8. Coexisting canonical and zero-padded I8 companions (blk.0.* + blk.00.*) are rejected pre-alloc in both orders.
+    for (int order : {-1, 1}) {
+        const std::string p = write_deepseek4_lutvq_fixture(4, 256, 0, 1, "blk.0", false, order);
+        DeepSeek4Weights w;
+        TargetLoadPlan full_plan;
+        TEST_ASSERT(!load_deepseek4_gguf_partial(p, backend, full_plan, w));
+        TEST_ASSERT_MSG(std::string(luce_last_error()).find("unsupported or noncanonical") != std::string::npos,
+                        luce_last_error());
+        TEST_ASSERT(w.buf == nullptr);
+        free_deepseek4_weights(w);
+        unlink(p.c_str());
+    }
+
+    // 9. Coexisting canonical LUT-VQ weight and zero-padded F16 weight (blk.00.ffn_up_exps.weight)
+    //    are rejected pre-alloc in both orders so noncanonical weights cannot shadow LUT-VQ weights.
+    for (int order : {-1, 1}) {
+        const std::string p = write_deepseek4_lutvq_fixture(4, 256, 0, 1, "blk.0", false, 0, order);
+        DeepSeek4Weights w;
+        TargetLoadPlan full_plan;
+        TEST_ASSERT(!load_deepseek4_gguf_partial(p, backend, full_plan, w));
+        TEST_ASSERT_MSG(std::string(luce_last_error()).find("noncanonical routed expert weight") != std::string::npos,
+                        luce_last_error());
+        TEST_ASSERT(w.buf == nullptr);
+        free_deepseek4_weights(w);
+        unlink(p.c_str());
+    }
+
+    std::fprintf(stderr, g_failures ? " done\n" : " ok\n");
+}
 
 static void test_image_bias_loader_opt_in_contract(ggml_backend_t backend) {
     std::fprintf(stderr, "  test_image_bias_loader_opt_in_contract ...");
@@ -9288,9 +9545,657 @@ static void test_paged_cache_allocation(ggml_backend_t backend) {
     std::fprintf(stderr, " done\n");
 }
 
+// ─── Cluster: --cluster-dense-rank (mixed pair) ─────────────────────────
+// GPU-free: the backend is never initialised; the start-up agreement is
+// driven directly over a two-rank host-memory communicator.
+
+static luce::cluster::ClusterConfig ds4_cluster_test_config(int rank, int dense_rank) {
+    luce::cluster::ClusterConfig c;
+    c.size = 2;
+    c.rank = rank;
+    c.head_host = "127.0.0.1";
+    c.dense_rank = dense_rank;
+    return c;
+}
+
+// Two ranks in one process, exchanging through host memory: a stand-in for
+// RCCL under the host collectives of deepseek4_cluster.cpp, which run without
+// a GPU on a CPU backend (no device stream; the scratch buffer is host
+// memory). Every call is recorded per rank. A rank left alone times out with
+// an error instead of hanging.
+struct PairCommHub {
+    std::mutex m;
+    std::condition_variable cv;
+    std::vector<uint8_t> payload[2];
+    bool posted[2] = {false, false};
+    std::vector<uint8_t> result;
+    bool result_ok = false;
+    uint64_t round = 0;
+    std::vector<std::string> calls[2];
+};
+
+class PairComm final : public luce::cluster::IClusterComm {
+public:
+    PairComm(PairCommHub & hub, int rank) : hub_(hub), rank_(rank) {}
+    int rank() const override { return rank_; }
+    int size() const override { return 2; }
+    bool allreduce_sum_f32(void * p, size_t n, luce::cluster::DeviceStream, std::string * err) override {
+        return exchange("allreduce_sum_f32 n=" + std::to_string(n), p, n * sizeof(float), -1, err);
+    }
+    bool allreduce_sum_bf16_compressed(void *, size_t n, void *, luce::cluster::DeviceStream,
+                                       std::string * err) override {
+        record("allreduce_sum_bf16_compressed n=" + std::to_string(n));
+        if (err) *err = "not used here";
+        return false;
+    }
+    bool broadcast_bytes(void * p, size_t bytes, int root, luce::cluster::DeviceStream,
+                         std::string * err) override {
+        return exchange("broadcast_bytes root=" + std::to_string(root) + " bytes=" +
+                        std::to_string(bytes), p, bytes, root, err);
+    }
+    bool broadcast_host_i32(int32_t *, size_t count, int root, std::string * err) override {
+        record("broadcast_host_i32 root=" + std::to_string(root) + " n=" + std::to_string(count));
+        if (err) *err = "not used here";
+        return false;
+    }
+    bool barrier(std::string *) override { record("barrier"); return true; }
+    bool wait_stream(luce::cluster::DeviceStream, uint32_t, std::string *) override {
+        record("wait_stream");
+        return true;
+    }
+    void abort() override {}
+    bool async_error(std::string *) const override { return false; }
+    luce::cluster::ClusterCommStats stats() const override { return {}; }
+    void reset_stats() override {}
+    const char * backend_name() const override { return "pair"; }
+
+private:
+    void record(const std::string & call) {
+        std::lock_guard<std::mutex> lk(hub_.m);
+        hub_.calls[rank_].push_back(call);
+    }
+    // root < 0: f32 sum; else the root's bytes.
+    bool exchange(const std::string & call, void * p, size_t bytes, int root, std::string * err) {
+        std::unique_lock<std::mutex> lk(hub_.m);
+        hub_.calls[rank_].push_back(call);
+        const uint64_t round = hub_.round;
+        hub_.payload[rank_].assign((const uint8_t *) p, (const uint8_t *) p + bytes);
+        hub_.posted[rank_] = true;
+        hub_.cv.notify_all();
+        const bool joined = hub_.cv.wait_for(lk, std::chrono::seconds(10), [&] {
+            return hub_.round != round || (hub_.posted[0] && hub_.posted[1]);
+        });
+        if (!joined) {
+            hub_.posted[rank_] = false;
+            if (err) *err = "pair comm: the other rank did not join " + call;
+            return false;
+        }
+        if (hub_.round == round) {
+            const auto & a = hub_.payload[0];
+            const auto & b = hub_.payload[1];
+            hub_.result_ok = a.size() == b.size();
+            hub_.result = root >= 0 ? hub_.payload[root] : a;
+            if (hub_.result_ok && root < 0) {
+                float * out = (float *) hub_.result.data();
+                const float * rb = (const float *) b.data();
+                for (size_t i = 0; i < a.size() / sizeof(float); ++i) out[i] += rb[i];
+            }
+            hub_.posted[0] = hub_.posted[1] = false;
+            ++hub_.round;
+            hub_.cv.notify_all();
+        }
+        if (!hub_.result_ok || hub_.result.size() != bytes) {
+            if (err) *err = "pair comm: the ranks sent different sizes at " + call;
+            return false;
+        }
+        std::memcpy(p, hub_.result.data(), bytes);
+        return true;
+    }
+    PairCommHub & hub_;
+    int rank_;
+};
+
+struct Ds4PairStart {
+    bool first[2] = {false, false};
+    bool second[2] = {false, false};
+    std::vector<std::string> calls[2];
+    std::string log;
+};
+
+// Both ranks' set_cluster calls as server start-up makes them: the first
+// before loading, the second with the communicator (fast-reduce agreement,
+// prefill chunk, drafter, then the dense-mode forward plan).
+static Ds4PairStart ds4_cluster_pair_start(const DeepSeek4BackendConfig cfg[2],
+                                           const int dense_rank[2], const bool drafter[2]) {
+    Ds4PairStart out;
+    PairCommHub hub;
+    std::unique_ptr<DeepSeek4Backend> b[2];
+    luce::cluster::ClusterConfig cc[2];
+    std::unique_ptr<PairComm> comm[2];
+    std::fflush(stderr);
+    const int saved = dup(2);
+    std::FILE * cap = std::tmpfile();
+    if (cap) dup2(fileno(cap), 2);
+    for (int r = 0; r < 2; ++r) {
+        b[r] = std::make_unique<DeepSeek4Backend>(cfg[r]);
+        cc[r] = ds4_cluster_test_config(r, dense_rank[r]);
+        out.first[r] = b[r]->set_cluster(&cc[r], nullptr);
+        b[r]->backend_ = ggml_backend_cpu_init();
+        if (drafter[r]) {
+            b[r]->spec_drafter_ = std::make_unique<DSparkDrafter>();
+            b[r]->spec_enabled_ = true;
+        }
+        comm[r] = std::make_unique<PairComm>(hub, r);
+    }
+    if (out.first[0] && out.first[1]) {
+        std::thread t1([&] { out.second[1] = b[1]->set_cluster(&cc[1], comm[1].get()); });
+        out.second[0] = b[0]->set_cluster(&cc[0], comm[0].get());
+        t1.join();
+    }
+    std::fflush(stderr);
+    if (cap) {
+        dup2(saved, 2);
+        std::rewind(cap);
+        char line[512];
+        while (std::fgets(line, sizeof line, cap)) out.log += line;
+        std::fclose(cap);
+    }
+    close(saved);
+    for (int r = 0; r < 2; ++r) out.calls[r] = hub.calls[r];
+    return out;
+}
+
+// Start-up exchanges of set_cluster's second call, as (all-reduce, wait)
+// pairs: 1 fast-reduce agreement + 4 prefill chunk + 1 drafter; dense mode
+// adds 1 for the fast reduce's sizes.
+static constexpr size_t kDs4StartupGathers = 6;
+static constexpr size_t kDs4DenseStartupGathers = kDs4StartupGathers + 1;
+static constexpr size_t kDs4ForwardPlanSettings = 20;
+
+// The dense-mode forward plan: equal settings agree; a differing prefill
+// mode, --chunk, drafter presence, --ds4-expert-top-k or --max-ctx is
+// refused on both ranks, naming the setting; both ranks issue the same
+// start-up exchanges in the same order; a matched pair keeps the 5e84c5d
+// start-up (no forward plan).
+static void test_cluster_dense_forward_plan_agreement() {
+    std::fprintf(stderr, "  test_cluster_dense_forward_plan_agreement ...");
+    const int dense[2] = {0, 0};
+    const int matched[2] = {-1, -1};
+    const bool none[2] = {false, false};
+    auto gathers = [](const Ds4PairStart & s, int r) {
+        size_t n = 0;
+        for (const std::string & c : s.calls[r]) n += c.rfind("allreduce_sum_f32 n=2", 0) == 0;
+        return n;
+    };
+    {
+        DeepSeek4BackendConfig cfg[2];
+        const Ds4PairStart s = ds4_cluster_pair_start(cfg, dense, none);
+        TEST_ASSERT(s.first[0] && s.first[1] && s.second[0] && s.second[1]);
+        TEST_ASSERT(s.calls[0] == s.calls[1]);
+        TEST_ASSERT(gathers(s, 0) == kDs4DenseStartupGathers + kDs4ForwardPlanSettings);
+        TEST_ASSERT(s.calls[0].size() == 2 * (kDs4DenseStartupGathers + kDs4ForwardPlanSettings));
+    }
+    struct Refusal { const char * setting; size_t index; };
+    const Refusal refusals[] = {{"--ds4-prefill", 1}, {"--chunk", 2}, {"DSpark drafter (--draft)", 4},
+                                {"--ds4-expert-top-k", 16}, {"--max-ctx", 19}};
+    for (const Refusal & want : refusals) {
+        DeepSeek4BackendConfig cfg[2];
+        bool drafter[2] = {false, false};
+        if (want.index == 1) cfg[1].prefill_mode = PrefillAttentionMode::Dense;
+        if (want.index == 2) cfg[1].chunk = cfg[0].chunk / 2;
+        if (want.index == 4) drafter[1] = true;   // rank 0 without one accepts any worker's
+        if (want.index == 16) cfg[1].expert_top_k = 4;
+        if (want.index == 19) cfg[1].max_ctx = 131072;
+        const Ds4PairStart s = ds4_cluster_pair_start(cfg, dense, drafter);
+        TEST_ASSERT_MSG(s.first[0] && s.first[1], want.setting);
+        TEST_ASSERT_MSG(!s.second[0] && !s.second[1], want.setting);
+        TEST_ASSERT_MSG(s.calls[0] == s.calls[1], want.setting);
+        TEST_ASSERT_MSG(gathers(s, 0) == kDs4DenseStartupGathers + want.index, want.setting);
+        const std::string named = std::string("differs from rank 0 in ") + want.setting;
+        TEST_ASSERT_MSG(s.log.find(named) != std::string::npos, want.setting);
+    }
+    {
+        // Matched pair: unpatched start-up, nothing compared beyond 5e84c5d's.
+        DeepSeek4BackendConfig cfg[2];
+        cfg[1].prefill_mode = PrefillAttentionMode::Dense;
+        cfg[1].chunk = cfg[0].chunk / 2;
+        const Ds4PairStart s = ds4_cluster_pair_start(cfg, matched, none);
+        TEST_ASSERT(s.second[0] && s.second[1]);
+        TEST_ASSERT(s.calls[0] == s.calls[1]);
+        TEST_ASSERT(gathers(s, 0) == kDs4StartupGathers);
+    }
+    {
+        // Sparse prefill is refused at the first call in dense mode only.
+        DeepSeek4BackendConfig sparse;
+        sparse.prefill_mode = PrefillAttentionMode::Sparse;
+        DeepSeek4Backend d{sparse};
+        const luce::cluster::ClusterConfig dc = ds4_cluster_test_config(1, 0);
+        TEST_ASSERT(!d.set_cluster(&dc, nullptr));
+        DeepSeek4Backend m{sparse};
+        const luce::cluster::ClusterConfig mc = ds4_cluster_test_config(1, -1);
+        TEST_ASSERT(m.set_cluster(&mc, nullptr));
+    }
+    std::fprintf(stderr, g_failures ? " done\n" : " ok\n");
+}
+
+#if defined(GGML_USE_CUDA) || defined(GGML_USE_HIP)
+static void test_lutvq_hybrid_f16_cur_backend_gpu() {
+    std::fprintf(stderr, "  test_lutvq_hybrid_f16_cur_backend_gpu...");
+    ggml_backend_t gpu = get_shared_gpu_backend();
+    if (!gpu) {
+        std::fprintf(stderr, " skipped (no GPU)\n");
+        return;
+    }
+    ggml_backend_t cpu = ggml_backend_cpu_init();
+    TEST_ASSERT(cpu != nullptr);
+
+    // Verify eval_moe_hybrid_ffn_batched handles GGML_TYPE_F16 cur_backend on a
+    // GGML_TYPE_LUCE_LUTVQ stack cleanly (zero ggml_are_same_layout abort) across
+    // BOTH grouped MUL_MAT_ID (n_tokens=64) AND sliced fallback (n_tokens=64 with
+    // LUCE_MOE_GROUPED_MMID_PREFILL=0), matching F32 cur_backend output!
+    const int n_embd = 256, n_ff = 256, n_exp = 4, n_used = 2, n_tokens = 64;
+
+    auto make_lutvq_slab = [&](uint32_t seed, int in_dim, int out_dim,
+                               std::vector<uint16_t> & scales,
+                               std::vector<uint8_t> & codes,
+                               std::vector<luce_lutvq_expert_desc> & descs,
+                               std::vector<int8_t> & lut_d4,
+                               int8_t signs[256]) {
+        std::mt19937 rng(seed);
+        const int sg_cnt = in_dim / 256;
+        for (int i = 0; i < 256; ++i) signs[i] = (i & 1) ? 1 : -1;
+        lut_d4.resize((size_t) sg_cnt * 1024u * 4u);
+        for (auto & v : lut_d4) v = (int8_t) ((int) (rng() % 255) - 127);
+        scales.resize((size_t) n_exp * (size_t) out_dim * (size_t) sg_cnt);
+        descs.resize((size_t) n_exp);
+        codes.clear();
+        const uint8_t mode = 4;  // D=4, B=8 -> 64 bytes/sg
+        const auto sp = luce_lutvq_get_mode_spec(mode);
+        for (int e = 0; e < n_exp; ++e) {
+            const size_t c_off = codes.size();
+            for (int r = 0; r < out_dim; ++r) {
+                for (int sg = 0; sg < sg_cnt; ++sg) {
+                    scales[((size_t) e * (size_t) out_dim + (size_t) r) * (size_t) sg_cnt + (size_t) sg] =
+                        luce::lutvq::f32_to_fp16_bits(0.005f * 256.0f);
+                    for (uint32_t b = 0; b < sp.code_bytes_per_sg; ++b) {
+                        codes.push_back((uint8_t) (rng() & 0xFFu));
+                    }
+                }
+            }
+            const size_t c_len = codes.size() - c_off;
+            while ((codes.size() & 255u) != 0) codes.push_back(0);
+            luce_lutvq_expert_desc d{};
+            d.codes_offset  = c_off;
+            d.scales_offset = (uint64_t) e * (uint64_t) out_dim * (uint64_t) sg_cnt * 2u;
+            d.codes_bytes   = (uint32_t) c_len;
+            d.scales_bytes  = (uint32_t) (out_dim * sg_cnt * 2);
+            d.lut_id        = sp.d_idx;
+            d.rotation_id   = 0;
+            d.mode          = mode;
+            d.flags         = LUCE_LUTVQ_FLAGS_V1;
+            descs[(size_t) e] = d;
+        }
+    };
+
+    std::vector<uint16_t> s_g, s_u, s_d;
+    std::vector<uint8_t> c_g, c_u, c_d;
+    std::vector<luce_lutvq_expert_desc> d_g, d_u, d_d;
+    std::vector<int8_t> l_g, l_u, l_d;
+    int8_t signs[256];
+    make_lutvq_slab(3101, n_embd, n_ff,   s_g, c_g, d_g, l_g, signs);
+    make_lutvq_slab(3102, n_embd, n_ff,   s_u, c_u, d_u, l_u, signs);
+    make_lutvq_slab(3103, n_ff,   n_embd, s_d, c_d, d_d, l_d, signs);
+
+    ggml_init_params gp{ /*mem_size=*/ 16 * 1024 * 1024, /*mem_buffer=*/ nullptr, /*no_alloc=*/ true };
+    ggml_context * wctx = ggml_init(gp);
+    ggml_tensor * t_g = ggml_new_tensor_3d(wctx, GGML_TYPE_LUCE_LUTVQ, n_embd, n_ff,   n_exp);
+    ggml_tensor * t_u = ggml_new_tensor_3d(wctx, GGML_TYPE_LUCE_LUTVQ, n_embd, n_ff,   n_exp);
+    ggml_tensor * t_d = ggml_new_tensor_3d(wctx, GGML_TYPE_LUCE_LUTVQ, n_ff,   n_embd, n_exp);
+    ggml_tensor * cur_f32 = ggml_new_tensor_2d(wctx, GGML_TYPE_F32, n_embd, n_tokens);
+    ggml_tensor * cur_f16 = ggml_new_tensor_2d(wctx, GGML_TYPE_F16, n_embd, n_tokens);
+    ggml_tensor * cur_i32 = ggml_new_tensor_2d(wctx, GGML_TYPE_I32, n_embd, n_tokens);
+    ggml_backend_buffer_t wbuf = ggml_backend_alloc_ctx_tensors(wctx, gpu);
+    ggml_backend_tensor_set(t_g, s_g.data(), 0, ggml_nbytes(t_g));
+    ggml_backend_tensor_set(t_u, s_u.data(), 0, ggml_nbytes(t_u));
+    ggml_backend_tensor_set(t_d, s_d.data(), 0, ggml_nbytes(t_d));
+
+    int dev = 0;
+    TEST_ASSERT(ggml_backend_cuda_buffer_inspect(wbuf, &dev, nullptr));
+    TEST_ASSERT(ggml_cuda_lutvq_register_host(
+            dev, t_g->data, t_g->nb[2], n_exp, n_ff, n_embd,
+            c_g.data(), c_g.size(), d_g.data(), nullptr, 0, l_g.data(), l_g.size(), nullptr, 0, signs, 256));
+    TEST_ASSERT(ggml_cuda_lutvq_register_host(
+            dev, t_u->data, t_u->nb[2], n_exp, n_ff, n_embd,
+            c_u.data(), c_u.size(), d_u.data(), nullptr, 0, l_u.data(), l_u.size(), nullptr, 0, signs, 256));
+    TEST_ASSERT(ggml_cuda_lutvq_register_host(
+            dev, t_d->data, t_d->nb[2], n_exp, n_embd, n_ff,
+            c_d.data(), c_d.size(), d_d.data(), nullptr, 0, l_d.data(), l_d.size(), nullptr, 0, signs, 256));
+
+    std::mt19937 xrng(4242);
+    std::uniform_real_distribution<float> xdist(-0.5f, 0.5f);
+    std::vector<float> h_f32((size_t) n_embd * (size_t) n_tokens);
+    std::vector<ggml_fp16_t> h_f16(h_f32.size());
+    for (size_t i = 0; i < h_f32.size(); ++i) {
+        h_f16[i] = ggml_fp32_to_fp16(xdist(xrng));
+        h_f32[i] = ggml_fp16_to_fp32(h_f16[i]);  // exact F16-representable values for apples-to-apples match!
+    }
+    ggml_backend_tensor_set(cur_f32, h_f32.data(), 0, ggml_nbytes(cur_f32));
+    ggml_backend_tensor_set(cur_f16, h_f16.data(), 0, ggml_nbytes(cur_f16));
+
+    std::vector<int32_t> sel_ids((size_t) n_tokens * (size_t) n_used);
+    std::vector<float> sel_wts((size_t) n_tokens * (size_t) n_used, 0.5f);
+    for (int t = 0; t < n_tokens; ++t) {
+        sel_ids[(size_t) t * 2u + 0u] = t % n_exp;
+        sel_ids[(size_t) t * 2u + 1u] = (t + 1) % n_exp;
+    }
+
+    MoeHybridConfig cfg{};
+    cfg.n_embd = n_embd;
+    cfg.n_ff_exp = n_ff;
+    cfg.n_expert = n_exp;
+    cfg.n_expert_used = n_used;
+    cfg.swiglu_clamp = 10.0f;
+
+    MoeLayerDesc desc{};
+    desc.ffn_gate_exps = t_g;
+    desc.ffn_up_exps   = t_u;
+    desc.ffn_down_exps = t_d;
+
+    MoeHybridLayerStorage storage{};
+    storage.cold_backend_kind = MoeHybridColdBackend::None;
+    storage.gate_hot = t_g;
+    storage.up_hot   = t_u;
+    storage.down_hot = t_d;
+    storage.hot_expert_ids = {0, 1, 2, 3};
+    storage.hot_local_by_global = {0, 1, 2, 3};
+    storage.cold_local_by_global = {-1, -1, -1, -1};
+
+    // 1. Grouped MUL_MAT_ID path (n_tokens=64): F16 cur_backend must match F32 cur_backend cleanly!
+    std::vector<float> out_f32, out_f16, out_sliced_f16;
+    std::string err;
+    const char * prev_grp = std::getenv("LUCE_MOE_GROUPED_MMID_PREFILL");
+    std::string prev_grp_str = prev_grp ? prev_grp : "";
+    setenv("LUCE_MOE_GROUPED_MMID_PREFILL", "1", 1);
+    const size_t glu_before = ggml_backend_cuda_get_lutvq_glu_launch_count();
+    TEST_ASSERT(eval_moe_hybrid_ffn_batched(
+            gpu, cpu, cfg, desc, storage, nullptr, sel_ids.data(), sel_wts.data(),
+            n_tokens, out_f32, &err, nullptr, nullptr, nullptr, nullptr, nullptr, cur_f32));
+    TEST_ASSERT(eval_moe_hybrid_ffn_batched(
+            gpu, cpu, cfg, desc, storage, nullptr, sel_ids.data(), sel_wts.data(),
+            n_tokens, out_f16, &err, nullptr, nullptr, nullptr, nullptr, nullptr, cur_f16));
+    TEST_ASSERT(ggml_backend_cuda_get_lutvq_glu_launch_count() == glu_before + 2);
+    TEST_ASSERT(out_f32.size() == out_f16.size() && out_f32.size() == (size_t) n_embd * (size_t) n_tokens);
+    float max_grouped_diff = 0.0f;
+    for (size_t i = 0; i < out_f32.size(); ++i) {
+        TEST_ASSERT(std::isfinite(out_f32[i]) && std::isfinite(out_f16[i]));
+        max_grouped_diff = std::max(max_grouped_diff, std::fabs(out_f32[i] - out_f16[i]));
+    }
+    TEST_ASSERT(max_grouped_diff <= 1e-4f);
+
+    // 2. Sliced fallback path (n_tokens=64 with LUCE_MOE_GROUPED_MMID_PREFILL=0): F16 cur_backend
+    //    must cast cleanly and match sliced F32 cur_backend output instead of aborting on ggml_are_same_layout!
+    std::vector<float> out_sliced_f32;
+    setenv("LUCE_MOE_GROUPED_MMID_PREFILL", "0", 1);
+    const size_t mm_before = ggml_backend_cuda_get_lutvq_mm_launch_count();
+    TEST_ASSERT(eval_moe_hybrid_ffn_batched(
+            gpu, cpu, cfg, desc, storage, nullptr, sel_ids.data(), sel_wts.data(),
+            n_tokens, out_sliced_f32, &err, nullptr, nullptr, nullptr, nullptr, nullptr, cur_f32));
+    TEST_ASSERT(eval_moe_hybrid_ffn_batched(
+            gpu, cpu, cfg, desc, storage, nullptr, sel_ids.data(), sel_wts.data(),
+            n_tokens, out_sliced_f16, &err, nullptr, nullptr, nullptr, nullptr, nullptr, cur_f16));
+    if (prev_grp) setenv("LUCE_MOE_GROUPED_MMID_PREFILL", prev_grp_str.c_str(), 1);
+    else          unsetenv("LUCE_MOE_GROUPED_MMID_PREFILL");
+    TEST_ASSERT(ggml_backend_cuda_get_lutvq_mm_launch_count() > mm_before);
+    TEST_ASSERT(out_sliced_f16.size() == out_sliced_f32.size() && out_sliced_f16.size() == out_f32.size());
+    float max_sliced_diff = 0.0f;
+    for (size_t i = 0; i < out_sliced_f32.size(); ++i) {
+        TEST_ASSERT(std::isfinite(out_sliced_f32[i]) && std::isfinite(out_sliced_f16[i]));
+        max_sliced_diff = std::max(max_sliced_diff, std::fabs(out_sliced_f32[i] - out_sliced_f16[i]));
+    }
+    TEST_ASSERT(max_sliced_diff <= 1e-4f);
+
+    // 3. Unsupported cur_backend type (I32) and non-contiguous padded F16 view must return
+    //    recoverable false errors (no ggml_are_same_layout abort!).
+    std::vector<float> out_bad;
+    err.clear();
+    const bool bad_ok = eval_moe_hybrid_ffn_batched(
+            gpu, cpu, cfg, desc, storage, nullptr, sel_ids.data(), sel_wts.data(),
+            n_tokens, out_bad, &err, nullptr, nullptr, nullptr, nullptr, nullptr, cur_i32);
+    TEST_ASSERT(!bad_ok && !err.empty());
+
+    ggml_tensor * cur_f16_padded = ggml_view_2d(
+            wctx, cur_f16, n_embd, n_tokens, cur_f16->nb[1] + 64u, 0);
+    err.clear();
+    const bool pad_ok = eval_moe_hybrid_ffn_batched(
+            gpu, cpu, cfg, desc, storage, nullptr, sel_ids.data(), sel_wts.data(),
+            n_tokens, out_bad, &err, nullptr, nullptr, nullptr, nullptr, nullptr, cur_f16_padded);
+    TEST_ASSERT(!pad_ok && !err.empty());
+
+    // Singleton-stride F16 view passes ggml_is_contiguous() but fails ggml_are_same_layout().
+    // It must be rejected recoverably rather than tripping ggml_backend_tensor_copy's assert.
+    ggml_tensor * cur_f16_singleton = ggml_view_tensor(wctx, cur_f16);
+    cur_f16_singleton->nb[2] += 64u;
+    cur_f16_singleton->nb[3] = cur_f16_singleton->nb[2];
+    TEST_ASSERT(ggml_is_contiguous(cur_f16_singleton));
+    err.clear();
+    const bool sing_ok = eval_moe_hybrid_ffn_batched(
+            gpu, cpu, cfg, desc, storage, nullptr, sel_ids.data(), sel_wts.data(),
+            n_tokens, out_bad, &err, nullptr, nullptr, nullptr, nullptr, nullptr, cur_f16_singleton);
+    TEST_ASSERT(!sing_ok && !err.empty());
+
+    ggml_cuda_lutvq_unregister(t_g->data);
+    ggml_cuda_lutvq_unregister(t_u->data);
+    ggml_cuda_lutvq_unregister(t_d->data);
+    ggml_backend_buffer_free(wbuf);
+    ggml_free(wctx);
+    ggml_backend_free(cpu);
+    std::fprintf(stderr, " OK (max_grouped_diff=%.6g max_sliced_diff=%.6g)\n", max_grouped_diff, max_sliced_diff);
+}
+#endif
+
+static void test_staged_layer_major_band_cap() {
+    std::fprintf(stderr, "  test_staged_layer_major_band_cap ...");
+    // Uncapped hybrid prefill (chunk_cap == 0) must use the full staged band
+    // default (1024) or explicit config, never falling back to 5-row bands.
+    TEST_ASSERT(DeepSeek4Backend::staged_layer_major_band_cap(0, 0) == 1024);
+    TEST_ASSERT(DeepSeek4Backend::staged_layer_major_band_cap(1024, 0) == 1024);
+    TEST_ASSERT(DeepSeek4Backend::staged_layer_major_band_cap(4096, 0) == 4096);
+    TEST_ASSERT(DeepSeek4Backend::staged_layer_major_band_cap(20000, 0) ==
+                DS4_MAX_LAYER_MAJOR_PREFILL_TOKENS);
+    // Below-floor config falls back to the 1024 default.
+    TEST_ASSERT(DeepSeek4Backend::staged_layer_major_band_cap(2, 0) == 1024);
+    // Positive chunk_cap bounds the staged band cleanly, floored at min rows.
+    TEST_ASSERT(DeepSeek4Backend::staged_layer_major_band_cap(0, 640) == 640);
+    TEST_ASSERT(DeepSeek4Backend::staged_layer_major_band_cap(0, 2048) == 1024);
+    TEST_ASSERT(DeepSeek4Backend::staged_layer_major_band_cap(2048, 640) == 640);
+    TEST_ASSERT(DeepSeek4Backend::staged_layer_major_band_cap(2048, 4096) == 2048);
+    TEST_ASSERT(DeepSeek4Backend::staged_layer_major_band_cap(0, 2) ==
+                DS4_MIN_LAYER_MAJOR_PREFILL_TOKENS);
+    std::fprintf(stderr, g_failures ? " done\n" : " ok\n");
+}
+
+static void test_compute_short_prompt_rows() {
+    std::fprintf(stderr, "  test_compute_short_prompt_rows ...");
+    // No override when fitted rows do not exceed the base cap.
+    TEST_ASSERT(DeepSeek4Backend::compute_short_prompt_rows(4096, 4096) == 0);
+    TEST_ASSERT(DeepSeek4Backend::compute_short_prompt_rows(1024, 1024) == 0);
+    TEST_ASSERT(DeepSeek4Backend::compute_short_prompt_rows(1024, 640) == 0);
+    // One-band short prompt enabled when fitted rows exceed base cap (e.g.
+    // long-context 640 cap or vision 1024 cap).
+    TEST_ASSERT(DeepSeek4Backend::compute_short_prompt_rows(640, 4096) == 4096);
+    TEST_ASSERT(DeepSeek4Backend::compute_short_prompt_rows(1024, 4096) == 4096);
+    TEST_ASSERT(DeepSeek4Backend::compute_short_prompt_rows(1024, 2048) == 2048);
+    TEST_ASSERT(DeepSeek4Backend::compute_short_prompt_rows(640, 20000) ==
+                DS4_MAX_LAYER_MAJOR_PREFILL_TOKENS);
+    std::fprintf(stderr, g_failures ? " done\n" : " ok\n");
+}
+
+static void test_ffn_device_join_possible() {
+    std::fprintf(stderr, "  test_ffn_device_join_possible ...");
+    // Full secondary stack, zero streamed experts -> device join allowed.
+    TEST_ASSERT(deepseek4_ffn_device_join_possible(
+        true, /*n_streamed=*/0, true, /*cold_on_gpu=*/true, true,
+        /*n_hot=*/32, /*n_cold=*/384, /*n_expert=*/384, /*split_join=*/false));
+    // Reduced secondary stack without split_owner_device_join -> host combine.
+    TEST_ASSERT(!deepseek4_ffn_device_join_possible(
+        true, /*n_streamed=*/0, true, /*cold_on_gpu=*/true, true,
+        /*n_hot=*/32, /*n_cold=*/352, /*n_expert=*/384, /*split_join=*/false));
+    // Reduced secondary stack with split_owner_device_join and zero streamed -> allowed.
+    TEST_ASSERT(deepseek4_ffn_device_join_possible(
+        true, /*n_streamed=*/0, true, /*cold_on_gpu=*/true, true,
+        /*n_hot=*/32, /*n_cold=*/352, /*n_expert=*/384, /*split_join=*/true));
+    // Any streamed experts on the layer -> MUST disable device join even when
+    // LUCE_DS4_SPLIT_DEVICE_JOIN=1, mirroring eval_ds4_layer_range_hybrid_ffn.
+    TEST_ASSERT(!deepseek4_ffn_device_join_possible(
+        true, /*n_streamed=*/1, true, /*cold_on_gpu=*/true, true,
+        /*n_hot=*/32, /*n_cold=*/351, /*n_expert=*/384, /*split_join=*/true));
+    TEST_ASSERT(!deepseek4_ffn_device_join_possible(
+        true, /*n_streamed=*/12, true, /*cold_on_gpu=*/true, true,
+        /*n_hot=*/32, /*n_cold=*/340, /*n_expert=*/384, /*split_join=*/true));
+    // Non-GPU cold backend or missing stacks -> disabled.
+    TEST_ASSERT(!deepseek4_ffn_device_join_possible(
+        true, /*n_streamed=*/0, true, /*cold_on_gpu=*/false, true,
+        /*n_hot=*/32, /*n_cold=*/352, /*n_expert=*/384, /*split_join=*/true));
+    TEST_ASSERT(!deepseek4_ffn_device_join_possible(
+        true, /*n_streamed=*/0, true, /*cold_on_gpu=*/true, false,
+        /*n_hot=*/32, /*n_cold=*/352, /*n_expert=*/384, /*split_join=*/true));
+    TEST_ASSERT(!deepseek4_ffn_device_join_possible(
+        false, /*n_streamed=*/0, true, /*cold_on_gpu=*/true, true,
+        /*n_hot=*/32, /*n_cold=*/352, /*n_expert=*/384, /*split_join=*/true));
+    std::fprintf(stderr, g_failures ? " done\n" : " ok\n");
+}
+
+static void test_image_prompt_cache_key_and_snapshots() {
+    std::fprintf(stderr, "  test_image_prompt_cache_key_and_snapshots ...");
+
+    // 1x1 RGB PNG fixtures (red vs blue) for end-to-end prepare_images().
+    const std::vector<uint8_t> red_png = {
+        0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d,
+        0x49, 0x48, 0x44, 0x52, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01,
+        0x08, 0x02, 0x00, 0x00, 0x00, 0x90, 0x77, 0x53, 0xde, 0x00, 0x00, 0x00,
+        0x0c, 0x49, 0x44, 0x41, 0x54, 0x78, 0x9c, 0x63, 0xf8, 0xcf, 0xc0, 0x00,
+        0x00, 0x03, 0x01, 0x01, 0x00, 0xc9, 0xfe, 0x92, 0xef, 0x00, 0x00, 0x00,
+        0x00, 0x49, 0x45, 0x4e, 0x44, 0xae, 0x42, 0x60, 0x82
+    };
+    const std::vector<uint8_t> blue_png = {
+        0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d,
+        0x49, 0x48, 0x44, 0x52, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01,
+        0x08, 0x02, 0x00, 0x00, 0x00, 0x90, 0x77, 0x53, 0xde, 0x00, 0x00, 0x00,
+        0x0c, 0x49, 0x44, 0x41, 0x54, 0x78, 0x9c, 0x63, 0x60, 0x60, 0xf8, 0x0f,
+        0x00, 0x01, 0x03, 0x01, 0x00, 0x08, 0x89, 0xc2, 0xec, 0x00, 0x00, 0x00,
+        0x00, 0x49, 0x45, 0x4e, 0x44, 0xae, 0x42, 0x60, 0x82
+    };
+
+    {
+        DeepSeek4BackendConfig cfg;
+        DeepSeek4Backend backend(cfg);
+        backend.image_capable_ = true;
+        backend.w_.n_vocab = 129280;
+
+        const int32_t marker = luce::vision::ImageTokenizerContract{}.marker;
+        std::vector<int32_t> tok_red_1 = {10, 20, marker, 30, 40};
+        std::vector<int32_t> tok_red_2 = tok_red_1;
+        std::vector<int32_t> tok_blue  = tok_red_1;
+        ImagePromptHandle h_red_1, h_red_2, h_blue;
+        std::string err;
+
+        const auto st_red_1 = backend.prepare_images(
+            tok_red_1, {EncodedImage{"image/png", red_png}}, 8192, 256, h_red_1, err);
+        if (st_red_1 != ImagePrepareStatus::busy) {
+            TEST_ASSERT_MSG(st_red_1 == ImagePrepareStatus::ok, err.c_str());
+            TEST_ASSERT(backend.prepare_images(
+                tok_red_2, {EncodedImage{"image/png", red_png}}, 8192, 256, h_red_2, err) ==
+                ImagePrepareStatus::ok);
+            TEST_ASSERT(backend.prepare_images(
+                tok_blue, {EncodedImage{"image/png", blue_png}}, 8192, 256, h_blue, err) ==
+                ImagePrepareStatus::ok);
+            TEST_ASSERT(h_red_1 && h_red_2 && h_blue);
+            TEST_ASSERT(tok_red_1 == tok_red_2);
+            TEST_ASSERT(tok_red_1 == tok_blue);
+            TEST_ASSERT(tok_red_1.size() > 5);
+
+            const auto key_red_1 = h_red_1->cache_key(tok_red_1);
+            const auto key_red_2 = h_red_2->cache_key(tok_red_2);
+            const auto key_blue  = h_blue->cache_key(tok_blue);
+            TEST_ASSERT(key_red_1.size() == tok_red_1.size());
+            TEST_ASSERT(key_red_1 == key_red_2);
+            TEST_ASSERT(key_red_1 != key_blue);
+            // Leading and trailing text tokens remain unchanged.
+            TEST_ASSERT(key_red_1[0] == 10 && key_red_1[1] == 20);
+            TEST_ASSERT(key_red_1[key_red_1.size() - 2] == 30 &&
+                        key_red_1[key_red_1.size() - 1] == 40);
+            TEST_ASSERT(key_blue[0] == 10 && key_blue[1] == 20);
+            TEST_ASSERT(key_blue[key_blue.size() - 2] == 30 &&
+                        key_blue[key_blue.size() - 1] == 40);
+            // Image span positions receive negative image-derived IDs.
+            bool saw_negative = false;
+            for (size_t i = 2; i + 2 < key_red_1.size(); ++i) {
+                TEST_ASSERT(key_red_1[i] < 0);
+                TEST_ASSERT(key_blue[i] < 0);
+                TEST_ASSERT(key_red_1[i] != key_blue[i]);
+                saw_negative = true;
+            }
+            TEST_ASSERT(saw_negative);
+            // Mismatched tokens return an empty key.
+            std::vector<int32_t> wrong = tok_red_1;
+            wrong[0] = 99;
+            TEST_ASSERT(h_red_1->cache_key(wrong).empty());
+        }
+    }
+
+    // RAM snapshots track cache_has_images_ and disable live token delta skips.
+    {
+        DeepSeek4BackendConfig cfg;
+        DeepSeek4Backend backend(cfg);
+        TEST_ASSERT(init_monolithic_snapshot_test_backend(backend));
+        if (backend.cache_.buf && !backend.cache_.layers.empty()) {
+            auto & layer = backend.cache_.layers[0];
+            write_tensor_pattern(layer.raw_kv, 11);
+            write_tensor_pattern(layer.comp_kv, 23);
+            write_tensor_pattern(layer.index_comp_kv, 37);
+            const auto raw_saved = read_tensor_bytes(layer.raw_kv);
+            const auto comp_saved = read_tensor_rows(layer.comp_kv, 2);
+
+            backend.cache_.cur_pos = 8;
+            layer.n_comp = 2;
+            layer.n_index_comp = 2;
+            backend.last_logits_ = {1.0f, 3.0f, 2.0f};
+            backend.last_logits_pos_ = 8;
+            backend.cache_has_images_ = true;
+            backend.live_tokens_ = {1, 2, 3, 4, 5, 6, 7, 8};
+            backend.live_tokens_valid_ = true;
+
+            TEST_ASSERT(backend.snapshot_save(0));
+            TEST_ASSERT(backend.snapshot_aux_[0].has_images);
+            TEST_ASSERT(!backend.snapshot_aux_[0].has_tokens);
+
+            // Clobber live cache with different contents, claiming text tokens match.
+            write_tensor_pattern(layer.raw_kv, 99);
+            write_tensor_pattern(layer.comp_kv, 88);
+            backend.cache_has_images_ = false;
+            backend.live_tokens_ = {1, 2, 3, 4, 5, 6, 7, 8};
+            backend.live_tokens_valid_ = true;
+
+            TEST_ASSERT(backend.snapshot_restore(0));
+            TEST_ASSERT(backend.cache_has_images_);
+            TEST_ASSERT(!backend.live_tokens_valid_);
+            TEST_ASSERT(backend.cache_.cur_pos == 8);
+            TEST_ASSERT(read_tensor_bytes(layer.raw_kv) == raw_saved);
+            TEST_ASSERT(read_tensor_rows(layer.comp_kv, 2) == comp_saved);
+            backend.snapshot_free(0);
+        }
+    }
+
+    std::fprintf(stderr, g_failures ? " done\n" : " ok\n");
+}
+
 int main(int argc, char ** argv) {
 #if defined(GGML_USE_CUDA) || defined(GGML_USE_HIP)
     SharedGpuBackendGuard shared_gpu_guard;
+    if (argc == 2 && std::strcmp(argv[1], "--test-lutvq-hybrid-f16") == 0) {
+        test_lutvq_hybrid_f16_cur_backend_gpu();
+        return g_failures == 0 ? 0 : 1;
+    }
     if (argc == 2 && std::strcmp(argv[1], "--test-position-replay") == 0) {
         test_ds4_flash_attention_position_replay_gpu(/*require_gpu=*/true);
         return g_failures == 0 ? 0 : 1;
@@ -9382,6 +10287,7 @@ int main(int argc, char ** argv) {
     test_loader_rejects_invalid_compress_ratio_type(backend);
     test_loader_reads_tokenizer_special_ids(backend);
     test_loader_rejects_truncated_tensor_data(backend);
+    test_loader_lutvq_prealloc_geometry_validation(backend);
     test_image_bias_loader_opt_in_contract(backend);
     test_image_batch_admission_before_execution(backend);
     test_image_storage_admission_metadata();
@@ -9418,6 +10324,11 @@ int main(int argc, char ** argv) {
     test_reset_deepseek4_cache(backend);
     test_adapter_guard_paths();
     test_target_shard_daemon_validation();
+    test_cluster_dense_forward_plan_agreement();
+    test_staged_layer_major_band_cap();
+    test_compute_short_prompt_rows();
+    test_ffn_device_join_possible();
+    test_image_prompt_cache_key_and_snapshots();
 #if defined(GGML_USE_CUDA) || defined(GGML_USE_HIP)
     {
         auto gpu = get_shared_gpu_backend();
@@ -9464,6 +10375,7 @@ int main(int argc, char ** argv) {
     test_cuda_graph_overrides_restore_nested_state();
     test_cuda_graph_rebuild_generation_guard();
     test_hc_scratch_shape_capacity();
+    test_lutvq_hybrid_f16_cur_backend_gpu();
 #endif
 
     ggml_backend_free(backend);

@@ -15,7 +15,7 @@
 namespace luce::common {
 
 struct ChatMarkers {
-    std::string family;  // "deepseek", "qwen", "gemma", "inkling2", "muse", or "laguna"
+    std::string family;  // "deepseek", "qwen", "gemma", "inkling2", "muse", "mistral", or "laguna"
     // Token sequences for boundary detection
     std::vector<int32_t> sys_role_prefix;
     std::vector<std::vector<int32_t>> end_msg_seqs;
@@ -28,9 +28,14 @@ struct ChatMarkers {
     // distinct token and the generation prompt adds none, so the token before
     // <|end_message|> is a strict prefix of both continuations and retries).
     bool cut_before_end = false;
+    // Place the cut right after every end marker (Mistral: [/SYSTEM_PROMPT],
+    // [/AVAILABLE_TOOLS], [/MODEL_SETTINGS], [/INST], </s> and [/TOOL_RESULTS]
+    // close turns, and the next turn's opening marker is not adjacent to all
+    // of them).
+    bool cut_after_end = false;
 };
 
-// Resolve chat markers from the tokenizer (detects DeepSeek, Qwen, Gemma, Inkling 2, Muse, or Laguna family).
+// Resolve chat markers from the tokenizer (detects DeepSeek, Qwen, Gemma, Inkling 2, Muse, Mistral, or Laguna family).
 bool resolve_chat_markers(const Tokenizer & tok, ChatMarkers & out);
 
 // Find all turn-boundary cut points in a token stream.

@@ -286,3 +286,169 @@ TEST_CASE(GpuSamplerCudaFixture, independent_workers_sample_distinct_logits) {
     CHECK(ok[0]);
     CHECK(ok[1]);
 }
+
+// Reference min_p + softmax (and optional top_p) matching CPU sampler.cpp.
+static std::vector<double> cpu_min_p_dist(const std::vector<float> & logits, float temp,
+                                          float min_p, double top_p = 1.0) {
+    const double inv_t = 1.0 / std::max(1e-3f, temp);
+    float lmax = -1e30f;
+    for (float l : logits) lmax = std::max(lmax, l);
+    const float thr = min_p > 0.0f ? lmax + std::log(std::min(min_p, 1.0f)) : -1e30f;
+    const double xmax = (double)lmax * inv_t;
+    std::vector<double> p(logits.size(), 0.0);
+    double z = 0.0;
+    for (size_t i = 0; i < logits.size(); i++) {
+        if (logits[i] >= thr) {
+            p[i] = std::exp((double)logits[i] * inv_t - xmax);
+            z += p[i];
+        }
+    }
+    for (auto & x : p) x /= z;
+    if (top_p > 0.0 && top_p < 1.0) {
+        std::vector<int> idx(p.size());
+        for (size_t i = 0; i < idx.size(); i++) idx[i] = (int)i;
+        std::sort(idx.begin(), idx.end(), [&](int a, int b) { return p[a] > p[b]; });
+        std::vector<double> q(p.size(), 0.0);
+        double cum = 0.0, znuc = 0.0;
+        std::vector<int> keep;
+        for (int i : idx) {
+            if (p[i] <= 0.0) break;
+            keep.push_back(i);
+            cum += p[i];
+            if (cum >= top_p) break;
+        }
+        for (int i : keep) znuc += p[i];
+        for (int i : keep) q[i] = p[i] / znuc;
+        return q;
+    }
+    return p;
+}
+
+TEST_CASE(GpuSamplerCudaFixture, test_gpu_compute_probs_min_p) {
+    if (!gpu_sampler_test_available()) { std::fprintf(stderr, " (skip: no CUDA) "); return; }
+    const int vocab = 65;  // non-multiple of 4 to cover scalar tail
+    std::vector<float> logits(vocab, -20.0f);
+    logits[0] = -10.0f;
+    logits[1] = -6.0f;    // dropped for min_p=0.005 (threshold ~ -5.298)
+    logits[2] = -4.0f;    // kept for min_p=0.005, dropped for min_p>=1.0
+    logits[3] = 0.0f;     // peak
+    logits[64] = -3.5f;   // scalar tail token, kept for min_p=0.005
+
+    for (float min_p : {0.0f, 0.005f, 1.0f, 1.5f}) {
+        SamplerCfg cfg;
+        cfg.temp = 0.8f;
+        cfg.min_p = min_p;
+        std::vector<float> probs(vocab);
+        const bool ok = geometric_compute_probs_cuda(logits.data(), vocab, cfg, {},
+                                                     probs.data(), /*on_device=*/false);
+        TEST_ASSERT_MSG(ok, "geometric_compute_probs_cuda must succeed with min_p");
+        auto ref = cpu_min_p_dist(logits, cfg.temp, min_p);
+        double l1 = 0.0, sum = 0.0;
+        for (int i = 0; i < vocab; i++) {
+            l1 += std::fabs((double)probs[i] - ref[i]);
+            sum += probs[i];
+            if (min_p >= 0.005f && (i == 0 || i == 1 || (i >= 4 && i < 64))) {
+                TEST_ASSERT_MSG(probs[i] == 0.0f, "filtered tail token must have exact zero prob");
+            }
+            if (min_p >= 1.0f && i != 3) {
+                TEST_ASSERT_MSG(probs[i] == 0.0f, "min_p>=1.0 must keep only peak token(s)");
+            }
+        }
+        TEST_ASSERT_MSG(l1 < 1e-3, "GPU min_p probs must match CPU reference");
+        TEST_ASSERT_MSG(std::fabs(sum - 1.0) < 1e-3, "GPU min_p probs must sum to ~1");
+    }
+
+    // Tied peaks with min_p=1.0 keep all tied peaks equally; penalties shift peak before min_p.
+    std::vector<float> tied(vocab, -10.0f);
+    tied[5] = 2.0f;
+    tied[64] = 2.0f;
+    SamplerCfg tie_cfg;
+    tie_cfg.temp = 1.0f;
+    tie_cfg.min_p = 1.0f;
+    std::vector<float> tie_probs(vocab);
+    TEST_ASSERT_MSG(geometric_compute_probs_cuda(tied.data(), vocab, tie_cfg, {},
+                                                 tie_probs.data(), false),
+                    "tied min_p=1.0 probs must succeed");
+    TEST_ASSERT_MSG(std::fabs(tie_probs[5] - 0.5f) < 1e-4f && std::fabs(tie_probs[64] - 0.5f) < 1e-4f,
+                    "tied peaks must split mass 50/50 under min_p=1.0");
+
+    SamplerCfg pen_cfg = tie_cfg;
+    pen_cfg.pres_pen = 1.0f;
+    std::vector<int32_t> hist = {5};  // demotes token 5 from 2.0 to 1.0 -> token 64 alone survives
+    TEST_ASSERT_MSG(geometric_compute_probs_cuda(tied.data(), vocab, pen_cfg, hist,
+                                                 tie_probs.data(), false),
+                    "penalized min_p=1.0 probs must succeed");
+    TEST_ASSERT_MSG(tie_probs[5] == 0.0f && std::fabs(tie_probs[64] - 1.0f) < 1e-4f,
+                    "penalties must apply before min_p cutoff");
+}
+
+TEST_CASE(GpuSamplerCudaFixture, test_gpu_sampler_min_p_distribution) {
+    if (!gpu_sampler_test_available()) { std::fprintf(stderr, " (skip: no CUDA) "); return; }
+    const int vocab = 33;
+    std::vector<float> logits(vocab, -20.0f);
+    // Leading tokens 0..4 are filtered out; surviving tokens sit at 5, 12, 32.
+    logits[0] = -10.0f;
+    logits[1] = -6.0f;
+    logits[5] = -2.0f;
+    logits[12] = 0.0f;
+    logits[32] = -3.0f;
+
+    SamplerCfg cfg;
+    cfg.temp = 0.9f;
+    cfg.min_p = 0.01f;  // threshold ~ -4.605
+    auto ref = cpu_min_p_dist(logits, cfg.temp, cfg.min_p);
+
+    // Boundary check: r_uniform == 0.0 must never pick a filtered leading token.
+    const int zero_tok = geometric_sample_logits_cuda(logits.data(), vocab, cfg, {}, 0.0, false);
+    TEST_ASSERT_MSG(zero_tok == 5 || zero_tok == 12 || zero_tok == 32,
+                    "r_uniform=0.0 must pick a surviving token, not a filtered leading token");
+
+    const double l1 = gpu_empirical_l1(logits, cfg, ref, 80000);
+    TEST_ASSERT_MSG(l1 < 0.03, "GPU min_p sample dist must match CPU reference");
+
+    // All-equal logits with min_p=1.0 remain uniform across the full vocab.
+    std::vector<float> equal(16, 1.25f);
+    SamplerCfg eq_cfg;
+    eq_cfg.temp = 1.0f;
+    eq_cfg.min_p = 1.0f;
+    std::vector<double> uniform(16, 1.0 / 16.0);
+    const double eq_l1 = gpu_empirical_l1(equal, eq_cfg, uniform, 40000);
+    TEST_ASSERT_MSG(eq_l1 < 0.04, "all-equal logits with min_p=1.0 must stay uniform");
+
+    // Greedy ignores min_p even when min_p=1.0.
+    SamplerCfg greedy;
+    greedy.temp = 0.0f;
+    greedy.min_p = 1.0f;
+    TEST_ASSERT_MSG(geometric_sample_logits_cuda(logits.data(), vocab, greedy, {}, 0.5, false) == 12,
+                    "greedy GPU draw with min_p=1.0 must return argmax");
+}
+
+TEST_CASE(GpuSamplerCudaFixture, test_gpu_sampler_min_p_top_p_distribution) {
+    if (!gpu_sampler_test_available()) { std::fprintf(stderr, " (skip: no CUDA) "); return; }
+    const int vocab = 48;
+    auto logits = gpu_test_logits(vocab, 19);
+    SamplerCfg cfg;
+    cfg.temp = 1.0f;
+    cfg.min_p = 0.05f;
+    cfg.top_p = 0.85f;
+    std::vector<int32_t> history;
+    auto ref = cpu_min_p_dist(logits, cfg.temp, cfg.min_p, cfg.top_p);
+
+    std::mt19937_64 rng(777);
+    std::vector<int> hist(vocab, 0);
+    const int n = 80000;
+    int valid = 0;
+    for (int i = 0; i < n; i++) {
+        const int tok = sample_logits(logits.data(), vocab, cfg, history, rng);
+        if (tok >= 0 && tok < vocab) { hist[tok]++; valid++; }
+    }
+    TEST_ASSERT_MSG(valid == n, "GPU-assisted min_p+top_p must produce valid draws");
+    double l1 = 0.0;
+    for (int k = 0; k < vocab; k++) {
+        if (ref[k] == 0.0) {
+            TEST_ASSERT_MSG(hist[k] == 0, "filtered token must never be sampled under min_p+top_p");
+        }
+        l1 += std::fabs((double)hist[k] / valid - ref[k]);
+    }
+    TEST_ASSERT_MSG(l1 < 0.03, "GPU-assisted min_p+top_p dist must match CPU reference");
+}

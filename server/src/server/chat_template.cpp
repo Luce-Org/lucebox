@@ -74,6 +74,14 @@ std::string qwen4exp_template_effort(const std::string & effort) {
     return "xhigh";
 }
 
+std::string nemochonk_template_effort(const std::string & effort) {
+    if (effort == "high") return "high";
+    if (effort == "max" || effort == "x-high" || effort == "xhigh") return "max";
+    if (effort.empty()) return "high";  // upstream model card default is high
+    // low, minimal, medium -> low
+    return "low";
+}
+
 // Python's repr(float), which json.dumps writes: the shortest digits that
 // read back, in positional notation for decimal exponents -4 < e <= 16, else
 // as d.ddde+XX; whole numbers keep ".0".

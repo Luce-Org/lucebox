@@ -571,6 +571,7 @@ set(LUCE_SRC_INCLUDE_DIRS
     ${CMAKE_CURRENT_SOURCE_DIR}/src/qwen35moe
     ${CMAKE_CURRENT_SOURCE_DIR}/src/bailingmoe3
     ${CMAKE_CURRENT_SOURCE_DIR}/src/qwen4exp
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/nemochonk
     ${CMAKE_CURRENT_SOURCE_DIR}/src/laguna
     ${CMAKE_CURRENT_SOURCE_DIR}/src/qwen3
     ${CMAKE_CURRENT_SOURCE_DIR}/src/muse_glimmer
@@ -596,6 +597,15 @@ add_library(luce_common STATIC
     src/qwen4exp/qwen4exp_backend.cpp
     src/qwen4exp/qwen4exp_backend_images.cpp
     src/qwen4exp/qwen4exp_hot.cpp
+    src/nemochonk/nemochonk_loader.cpp
+    src/nemochonk/nemochonk_hot.cpp
+    src/nemochonk/nemochonk_cache.cpp
+    src/nemochonk/nemochonk_graph.cpp
+    src/nemochonk/nemochonk_vision.cpp
+    src/nemochonk/nemochonk_image_prompt.cpp
+    src/nemochonk/nemochonk_backend.cpp
+    src/nemochonk/nemochonk_batch_engine.cpp
+    src/nemochonk/nemochonk_backend_images.cpp
     src/inkling2/inkling2_loader.cpp
     src/inkling2/inkling2_cache.cpp
     src/inkling2/inkling2_graph.cpp
@@ -1036,7 +1046,8 @@ if(LUCE_TESTS)
         test_ds4_mix_converter
         test_deepseek4_roctx
         test_qwen35_roctx
-        test_qwen35_image)
+        test_qwen35_image
+        test_nemochonk_image)
     set(_luce_cpu_cppunit_targets
         test_feature_gate
         test_cluster_unit
@@ -1053,6 +1064,7 @@ if(LUCE_TESTS)
         test_glue_fusions
         test_ds4_engram
         test_ds4_dmix_entry_validation
+        test_luce_lutvq_host
         test_recurrent_snapshot
         test_qwen35_split_tree_guard)
 
@@ -1103,6 +1115,13 @@ if(LUCE_TESTS)
         ${CMAKE_CURRENT_SOURCE_DIR}/src
         ${CMAKE_CURRENT_SOURCE_DIR}/deps/llama.cpp/ggml/include)
     target_link_libraries(test_glue_fusions PRIVATE ggml-base)
+
+    # Lucechip LUT-VQ (GGML_TYPE_LUCE_LUTVQ = 108) host binary contract, FP16
+    # boundary/UBSan coverage, FWHT256, and 9-mode reference parity (no GPU).
+    add_executable(test_luce_lutvq_host test/unit/test_luce_lutvq_host.cpp)
+    target_include_directories(test_luce_lutvq_host PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/deps/llama.cpp/ggml/include)
+    target_link_libraries(test_luce_lutvq_host PRIVATE ggml-cpu ggml-base)
 
     # Header-only platform shims must remain independently buildable and
     # runnable on hosted Windows workers without a GPU.
@@ -1999,6 +2018,35 @@ if(LUCE_TESTS)
         endif()
         list(APPEND _raw_unit_test_targets test_rocmfp_mix_gateup_glu)
     endif()
+    if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/test/unit/test_luce_lutvq_gpu.cpp")
+        add_executable(test_luce_lutvq_gpu test/unit/test_luce_lutvq_gpu.cpp)
+        if(LUCE_GPU_BACKEND STREQUAL "hip")
+            set_source_files_properties(test/unit/test_luce_lutvq_gpu.cpp PROPERTIES LANGUAGE HIP)
+            set_target_properties(test_luce_lutvq_gpu PROPERTIES HIP_ARCHITECTURES "${_luce_archs}")
+            target_compile_definitions(test_luce_lutvq_gpu PRIVATE GGML_USE_HIP)
+        else()
+            set_source_files_properties(test/unit/test_luce_lutvq_gpu.cpp PROPERTIES LANGUAGE CUDA)
+            set_target_properties(test_luce_lutvq_gpu PROPERTIES CUDA_ARCHITECTURES "${_luce_archs}")
+        endif()
+        if((LUCE_GPU_BACKEND STREQUAL "cuda" AND GGML_CUDA_GRAPHS) OR
+           (LUCE_GPU_BACKEND STREQUAL "hip" AND GGML_HIP_GRAPHS))
+            target_compile_definitions(test_luce_lutvq_gpu PRIVATE GGML_TEST_GRAPHS_ENABLED=1)
+        endif()
+        target_include_directories(test_luce_lutvq_gpu PRIVATE
+            ${LUCE_SRC_INCLUDE_DIRS}
+            ${CMAKE_CURRENT_SOURCE_DIR}/deps/llama.cpp/ggml/include
+            ${CMAKE_CURRENT_SOURCE_DIR}/deps/llama.cpp/ggml/src
+            ${CMAKE_CURRENT_SOURCE_DIR}/deps/llama.cpp/ggml/src/ggml-cuda)
+        target_link_libraries(test_luce_lutvq_gpu PRIVATE
+            ggml ggml-base ${LUCE_GGML_BACKEND_TARGET})
+        if(LUCE_GPU_BACKEND STREQUAL "cuda")
+            find_package(CUDAToolkit REQUIRED)
+            target_link_libraries(test_luce_lutvq_gpu PRIVATE CUDA::cudart)
+        else()
+            target_link_libraries(test_luce_lutvq_gpu PRIVATE hip::host)
+        endif()
+        list(APPEND _raw_unit_test_targets test_luce_lutvq_gpu)
+    endif()
     if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/test/unit/test_rocmfp_mix_glu_fusable.cpp")
         # Pure admission logic on tensor metadata -- no device work, no kernels. Deliberately
         # OUTSIDE the hip-only block: the predicate it checks lives in ggml-cuda.cu and is
@@ -2483,8 +2531,13 @@ if(LUCE_TESTS)
         src/common/vision/mmproj_file.cpp src/common/vision/image_resize.cpp)
     target_include_directories(test_qwen35_image PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
     target_link_libraries(test_qwen35_image PRIVATE ggml ggml-base)
+    add_executable(test_nemochonk_image test/unit/test_nemochonk_image.cpp
+        src/nemochonk/nemochonk_image_prompt.cpp src/nemochonk/nemochonk_vision.cpp
+        src/common/vision/mmproj_file.cpp src/common/vision/image_resize.cpp)
+    target_include_directories(test_nemochonk_image PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
+    target_link_libraries(test_nemochonk_image PRIVATE ggml ggml-base)
     list(APPEND _raw_unit_test_targets test_image_input test_image_resize test_gpu_page_pool
-        test_qwen35_image)
+        test_qwen35_image test_nemochonk_image)
 
     # DS4V image units: each test builds only the unit it covers.
     foreach(_ds4v_unit assembly integration policy prompt)
@@ -2956,6 +3009,8 @@ if(LUCE_TESTS)
         test_rocmfp3_mix_registry
         test_rocmfp_mix_slice_matvec
         test_rocmfp_mix_gateup_glu
+        test_luce_lutvq_host
+        test_luce_lutvq_gpu
         test_rocmfp_mix_glu_fusable
         test_cuda_copy_batch
         test_qn_split_fusions

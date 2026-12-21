@@ -53,13 +53,14 @@ bool gpu_probs_path(const SamplerCfg & cfg, int vocab) {
 // work is O(cand.size()), not O(cand.size() log cand.size()) like a full sort,
 // regardless of where the cutoff lands.
 template <typename Mass, typename MassFn>
-size_t nucleus_cutoff(std::vector<std::pair<Mass, int>> & cand, double target, MassFn mass_of) {
+size_t nucleus_cutoff(std::vector<std::pair<Mass, int>> & cand, double target, MassFn mass_of,
+                      bool full_sort = false) {
     constexpr size_t kBaseCase = 64;
+    const auto desc = [](const auto & a, const auto & b) { return a.first > b.first; };
     size_t lo = 0, hi = cand.size();
-    while (hi - lo > kBaseCase) {
+    while (!full_sort && hi - lo > kBaseCase) {
         const size_t mid = lo + (hi - lo) / 2;
-        std::nth_element(cand.begin() + lo, cand.begin() + mid, cand.begin() + hi,
-                         [](auto & a, auto & b){ return a.first > b.first; });
+        std::nth_element(cand.begin() + lo, cand.begin() + mid, cand.begin() + hi, desc);
         double mass = 0.0;
         for (size_t i = lo; i < mid; i++) mass += mass_of(cand[i]);
         if (mass >= target) {
@@ -71,13 +72,25 @@ size_t nucleus_cutoff(std::vector<std::pair<Mass, int>> & cand, double target, M
     }
     // Base case: small enough range left, sort it and walk the exact cumulative
     // cutoff (cand[0, lo) is already fully confirmed included from above).
-    std::sort(cand.begin() + lo, cand.begin() + hi,
-             [](auto & a, auto & b){ return a.first > b.first; });
+    std::sort(cand.begin() + lo, cand.begin() + hi, desc);
     size_t cut = hi;
     double cum = 0.0;
     for (size_t i = lo; i < hi; i++) {
         cum += mass_of(cand[i]);
         if (cum >= target) { cut = i + 1; break; }
+    }
+    // Break a tie at the cut by lowest ID, as for top_k. The first excluded
+    // entry is either in the sorted range or the pivot that set hi. Equal
+    // masses can span earlier partitions, so collect them on both sides.
+    if (cut < cand.size() && cand[cut - 1].first == cand[cut].first) {
+        const Mass edge = cand[cut].first;
+        const auto mid = cand.begin() + cut;
+        const auto first = std::partition(cand.begin(), mid,
+                                          [edge](const auto & c) { return c.first > edge; });
+        const auto last = std::partition(mid, cand.end(),
+                                         [edge](const auto & c) { return c.first == edge; });
+        std::nth_element(first, mid, last,
+                         [](const auto & a, const auto & b) { return a.second < b.second; });
     }
     return cut;
 }
@@ -262,21 +275,55 @@ int sample_logits_chain(const float * logits_in,
     }
 
     thread_local std::vector<std::pair<float, int>> cand;
-    cand.resize((size_t) vocab);
-    for (int i = 0; i < vocab; i++) cand[(size_t) i] = {logits_in[i], i};
+    const bool has_penalties = history && history_len > 0 && cfg.rep_window > 0 &&
+        (cfg.rep_pen > 1.0f || cfg.freq_pen != 0.0f || cfg.pres_pen != 0.0f);
+    if (cfg.min_p > 0.0f && !has_penalties) {
+        // Fast exact min_p pre-filter: find max over contiguous floats and collect
+        // only surviving tokens instead of materializing/compacting all `vocab` pairs.
+        float max_logit = -INFINITY;
+        for (int i = 0; i < vocab; i++) {
+            if (logits_in[i] > max_logit) max_logit = logits_in[i];
+        }
+        const float threshold = max_logit + std::log(std::min(cfg.min_p, 1.0f));
+        cand.clear();
+        for (int i = 0; i < vocab; i++) {
+            const float v = logits_in[i];
+            if (v >= threshold) cand.emplace_back(v, i);
+        }
+        if (cand.empty() && vocab > 0) {
+            cand.emplace_back(logits_in[0], 0);
+        }
+    } else {
+        cand.resize((size_t) vocab);
+        for (int i = 0; i < vocab; i++) cand[(size_t) i] = {logits_in[i], i};
 
-    // cand[i] is still token i here.
-    apply_sampler_penalties(cfg, history, history_len, vocab,
-                            [&](int t) -> float & { return cand[(size_t) t].first; });
+        // cand[i] is still token i here.
+        apply_sampler_penalties(cfg, history, history_len, vocab,
+                                [&](int t) -> float & { return cand[(size_t) t].first; });
+
+        // Min-p: drop tokens whose softmax probability is below min_p times the
+        // peak probability. On pre-temperature logits that is logit < max + log(p)
+        // (llama.cpp and vLLM both filter raw logits this way). Filtering before
+        // top_k/top_p keeps the surviving candidates' order intact.
+        if (cfg.min_p > 0.0f) {
+            float max_logit = -INFINITY;
+            for (const auto & c : cand) max_logit = std::max(max_logit, c.first);
+            const float threshold = max_logit + std::log(std::min(cfg.min_p, 1.0f));
+            cand.erase(std::remove_if(cand.begin(), cand.end(),
+                                      [&](const auto & c) { return c.first < threshold; }),
+                       cand.end());
+        }
+    }
 
     // Only sort/truncate when top_k or top_p actually need it. Softmax and the
     // inverse-CDF draw below are order-independent, so the common case (plain
     // temperature sampling, no truncation) skips sorting entirely.
-    if (need_top_k) {
+    const bool cut_top_k = need_top_k && (size_t) cfg.top_k < cand.size();
+    if (cut_top_k) {
         std::partial_sort(cand.begin(), cand.begin() + cfg.top_k, cand.end(), ranks_before);
         cand.resize(cfg.top_k);
     }
-    return draw_after_cut(cand, cfg, need_top_k, need_top_p, r_uniform);
+    return draw_after_cut(cand, cfg, cut_top_k, need_top_p, r_uniform);
 }
 
 // The chain after the top_k cut: softmax(temp), top_p, the draw. `cand` holds the top_k candidates in rank order
@@ -349,7 +396,8 @@ bool gpu_argmax_enabled() {
 int sample_logits_top_n(const SamplerCfg & cfg, int vocab) {
     // A sampled top_k draw or a penalized greedy draw, no grammar, and penalties that can only
     // lower a logit: an outside token then stays at or below the candidates' floor.
-    if (cfg.constraint || cfg.freq_pen < 0.0f || cfg.pres_pen < 0.0f) {
+    if (cfg.constraint || (cfg.temp > 0.0f && cfg.min_p > 0.0f) ||
+        cfg.freq_pen < 0.0f || cfg.pres_pen < 0.0f) {
         return 0;
     }
     const bool penalized = cfg.rep_pen > 1.0f || cfg.freq_pen > 0.0f || cfg.pres_pen > 0.0f;
@@ -457,6 +505,14 @@ void sampler_distribution(const float * logits_in,
     z.assign(logits_in, logits_in + vocab);
     if (cfg.constraint && cfg.constraint->engaged()) cfg.constraint->mask(z.data(), vocab);
     apply_sampler_penalties(cfg, history, history_len, vocab, [&](int t) -> float & { return z[(size_t) t]; });
+    if (cfg.min_p > 0.0f) {
+        float max_logit = -INFINITY;
+        for (float v : z) max_logit = std::max(max_logit, v);
+        const float threshold = max_logit + std::log(std::min(cfg.min_p, 1.0f));
+        for (float & v : z) {
+            if (v < threshold) v = -INFINITY;
+        }
+    }
     if (cfg.temp <= 0.0f) {
         const int best = (int) (std::max_element(z.begin(), z.end()) - z.begin());
         cand.assign(1, {1.0f, best});
@@ -497,19 +553,8 @@ void sampler_distribution(const float * logits_in,
         for (int i = 0; i < vocab; i++) {
             if (zd[(size_t) i] >= tau) cd.push_back({zd[(size_t) i], i});
         }
-        const auto desc = [](auto & a, auto & b){ return a.first > b.first; };
-        size_t cut = 0;
-        if (cd.size() <= 4096) {
-            std::sort(cd.begin(), cd.end(), desc);
-            double cum = 0.0;
-            for (size_t i = 0; i < cd.size(); i++) {
-                cum += cd[i].first;
-                if (cum >= target) { cut = i + 1; break; }
-            }
-        }
-        if (cut == 0) {
-            cut = nucleus_cutoff(cd, target, [](auto & c){ return c.first; });
-        }
+        const size_t cut = nucleus_cutoff(cd, target, [](auto & c) { return c.first; },
+                                          /*full_sort=*/cd.size() <= 4096);
         double Zc = 0.0;
         for (size_t i = 0; i < cut; i++) Zc += cd[i].first;
         cand.resize(cut);

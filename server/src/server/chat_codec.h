@@ -231,14 +231,14 @@ std::string lucebox_effort_tier(const std::string & word);
 // message as text, and the emitter and turn memory split at the token.
 int32_t think_close_token(const Tokenizer & tokenizer);
 
-// The codec named `name` ("qwen4", "qwen3.8", "qwen3.6", "qwen3.5", "deepseek4.1", "deepseek4"), or null for an
-// unknown name.
+// The codec named `name` ("qwen4", "qwen3.8", "qwen3.6", "qwen3.5", "deepseek4.1", "deepseek4", "inkling2", "nemochonk"),
+// or null for an unknown name.
 std::unique_ptr<ChatCodec> make_chat_codec(const std::string & name);
 const std::vector<std::string> & chat_codec_names();
 // The codec an architecture renders with when neither the model card nor a
 // flag names one ("deepseek41": "deepseek4.1", "deepseek4": "deepseek4",
-// "qwen4exp": "qwen3.8", "qwen35" and "qwen35moe": "qwen3.5"); empty for the
-// others, which keep their built-in renderer.
+// "qwen4exp": "qwen3.8", "qwen35" and "qwen35moe": "qwen3.5",
+// "nemochonk": "nemochonk"); empty for the others, which keep their built-in renderer.
 std::string default_chat_codec_for_arch(const std::string & arch);
 
 // Python's str.strip(): Jinja's |trim in the Hugging Face templates.

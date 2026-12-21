@@ -214,36 +214,6 @@ void ggml_cuda_glue_q8_memo_clear(ggml_backend_cuda_context & ctx) {
     ctx.luce_glue_node = -1;
 }
 
-namespace {
-
-class mix_registry_dispatch_guard {
-public:
-    explicit mix_registry_dispatch_guard(ggml_type type) : type_(type) {
-        if (type_ == GGML_TYPE_Q2_1_ROCMFP2_MIX) {
-            ggml_cuda_rocmfp2_mix_registry_lock();
-        } else if (type_ == GGML_TYPE_Q3_1_ROCMFP3_MIX) {
-            ggml_cuda_rocmfp3_mix_registry_lock();
-        }
-    }
-
-    ~mix_registry_dispatch_guard() {
-        if (type_ == GGML_TYPE_Q2_1_ROCMFP2_MIX) {
-            ggml_cuda_rocmfp2_mix_registry_unlock();
-        } else if (type_ == GGML_TYPE_Q3_1_ROCMFP3_MIX) {
-            ggml_cuda_rocmfp3_mix_registry_unlock();
-        }
-    }
-
-    mix_registry_dispatch_guard(const mix_registry_dispatch_guard &) = delete;
-    mix_registry_dispatch_guard & operator=(
-        const mix_registry_dispatch_guard &) = delete;
-
-private:
-    ggml_type type_;
-};
-
-}  // namespace
-
 // Big-tile dispatch (see mmq_big.h): the default instances for the dense
 // hybrid types are 64x64 (GGML_CUDA_MMQ_SMALL_TILE, tuned for spec-decode
 // verify widths); at prefill widths the narrow x-tile re-streams the weights,
@@ -431,10 +401,6 @@ static __global__ void mmq_zero_masked_dst_kernel(
 }  // namespace
 
 static void ggml_cuda_mul_mat_q_switch_type(ggml_backend_cuda_context & ctx, const mmq_args & args, cudaStream_t stream) {
-    const bool is_mix_type =
-        args.type_x == GGML_TYPE_Q2_1_ROCMFP2_MIX ||
-        args.type_x == GGML_TYPE_Q3_1_ROCMFP3_MIX;
-    GGML_ASSERT(!is_mix_type || (args.mix_codebooks && args.mix_modes));
     ++g_mmq_launch_count;
     const bool skip_routed_big =
         args.expert_bounds != nullptr &&
@@ -585,21 +551,11 @@ static void ggml_cuda_mul_mat_q_impl(
     const float * src1_d = (const float *) src1->data;
     float       *  dst_d = (float       *)  dst->data;
 
-    // Keep mix side data alive until every MMQ launch using it is enqueued.
-    // Registry teardown takes the same lock and drains the owning device before
-    // freeing those buffers.
-    mix_registry_dispatch_guard mix_guard(src0->type);
-    const void * mix_codebooks_raw = nullptr;
+    // MIX side-data lookup and registry locking happen inside launch_mul_mat_q
+    // (after all pool allocs and before pool frees) so capture quiescence cannot
+    // form a lock-order cycle with g_mix_mtx.
+    const nv_bfloat16 * mix_codebooks = nullptr;
     const uint8_t * mix_modes = nullptr;
-    if (src0->type == GGML_TYPE_Q2_1_ROCMFP2_MIX) {
-        GGML_ASSERT(ggml_cuda_rocmfp2_mix_mmq_info(
-            src0->data, &mix_codebooks_raw, &mix_modes));
-    } else if (src0->type == GGML_TYPE_Q3_1_ROCMFP3_MIX) {
-        GGML_ASSERT(ggml_cuda_rocmfp3_mix_mmq_info(
-            src0->data, &mix_codebooks_raw, &mix_modes));
-    }
-    const nv_bfloat16 * mix_codebooks =
-        reinterpret_cast<const nv_bfloat16 *>(mix_codebooks_raw);
 
     // Temporary weight tensors may have an allocation tail read by tiled MMQ.
     // Clear it once for each projection before launching either multiply.
@@ -741,23 +697,6 @@ static void ggml_cuda_mul_mat_q_impl(
             pair_args.stride_channel_x = src0_pair->nb[2] / ggml_type_size(src0_pair->type);
             pair_args.stride_sample_x = src0_pair->nb[3] / ggml_type_size(src0_pair->type);
             pair_args.dst = (float *) dst_pair->data;
-            if (src0_pair->type == GGML_TYPE_Q2_1_ROCMFP2_MIX) {
-                const void * pair_codebooks = nullptr;
-                const uint8_t * pair_modes = nullptr;
-                GGML_ASSERT(ggml_cuda_rocmfp2_mix_mmq_info(
-                    src0_pair->data, &pair_codebooks, &pair_modes));
-                pair_args.mix_codebooks =
-                    reinterpret_cast<const nv_bfloat16 *>(pair_codebooks);
-                pair_args.mix_modes = pair_modes;
-            } else if (src0_pair->type == GGML_TYPE_Q3_1_ROCMFP3_MIX) {
-                const void * pair_codebooks = nullptr;
-                const uint8_t * pair_modes = nullptr;
-                GGML_ASSERT(ggml_cuda_rocmfp3_mix_mmq_info(
-                    src0_pair->data, &pair_codebooks, &pair_modes));
-                pair_args.mix_codebooks =
-                    reinterpret_cast<const nv_bfloat16 *>(pair_codebooks);
-                pair_args.mix_modes = pair_modes;
-            }
             ggml_cuda_mul_mat_q_switch_type(ctx, pair_args, stream);
         }
         luce_glue_q8_release(ctx, glue_q8);
@@ -881,23 +820,6 @@ static void ggml_cuda_mul_mat_q_impl(
         if (!fast_dst_zero) {
             CUDA_CHECK(cudaMemsetAsync(pair_args.dst, 0, ggml_nbytes(dst_pair), stream));
         }
-        if (src0_pair->type == GGML_TYPE_Q2_1_ROCMFP2_MIX) {
-            const void * pair_codebooks = nullptr;
-            const uint8_t * pair_modes = nullptr;
-            GGML_ASSERT(ggml_cuda_rocmfp2_mix_mmq_info(
-                src0_pair->data, &pair_codebooks, &pair_modes));
-            pair_args.mix_codebooks =
-                reinterpret_cast<const nv_bfloat16 *>(pair_codebooks);
-            pair_args.mix_modes = pair_modes;
-        } else if (src0_pair->type == GGML_TYPE_Q3_1_ROCMFP3_MIX) {
-            const void * pair_codebooks = nullptr;
-            const uint8_t * pair_modes = nullptr;
-            GGML_ASSERT(ggml_cuda_rocmfp3_mix_mmq_info(
-                src0_pair->data, &pair_codebooks, &pair_modes));
-            pair_args.mix_codebooks =
-                reinterpret_cast<const nv_bfloat16 *>(pair_codebooks);
-            pair_args.mix_modes = pair_modes;
-        }
         ggml_cuda_mul_mat_q_switch_type(ctx, pair_args, stream);
     }
 }
@@ -953,19 +875,10 @@ void ggml_cuda_op_mul_mat_q(
     const bool use_stream_k = ((GGML_CUDA_CC_IS_NVIDIA(cc) && ggml_cuda_highest_compiled_arch(cc) >= GGML_CUDA_CC_VOLTA)
                             || GGML_CUDA_CC_IS_CDNA(cc))
                             && src1_ncols == ne11;
-    mix_registry_dispatch_guard mix_guard(src0->type);
-    const void * mix_codebooks_raw = nullptr;
-    const uint8_t * mix_modes = nullptr;
-    if (src0->type == GGML_TYPE_Q2_1_ROCMFP2_MIX) {
-        GGML_ASSERT(ggml_cuda_rocmfp2_mix_mmq_info(
-            src0_dd_i, &mix_codebooks_raw, &mix_modes));
-    } else if (src0->type == GGML_TYPE_Q3_1_ROCMFP3_MIX) {
-        GGML_ASSERT(ggml_cuda_rocmfp3_mix_mmq_info(
-            src0_dd_i, &mix_codebooks_raw, &mix_modes));
-    }
+    // MIX side-data lookup and registry locking happen inside launch_mul_mat_q.
     const mmq_args args = {
         src0_dd_i, src0->type, (const int *) src1_ddq_i, nullptr, nullptr,
-        reinterpret_cast<const nv_bfloat16 *>(mix_codebooks_raw), mix_modes,
+        nullptr, nullptr,
         dst_dd_i,
         ne00, row_diff, src1_ncols, stride01, ne11, nrows_dst,
         1, 1, 0, 0, 0,

@@ -12,11 +12,15 @@
 #include <nlohmann/json.hpp>
 
 #include <algorithm>
+#include <cmath>
+#include <cstdint>
 #include <limits>
 #include <map>
 #include <regex>
 #include <sstream>
+#include <stdexcept>
 #include <string>
+#include <string_view>
 #include <unordered_map>
 #include <unordered_set>
 #include <vector>
@@ -26,13 +30,6 @@ namespace luce::common {
 namespace {
 
 using json = nlohmann::ordered_json;
-
-std::string string_repeat(const std::string & str, size_t n) {
-    std::string result;
-    result.reserve(str.length() * n);
-    for (size_t i = 0; i < n; ++i) result += str;
-    return result;
-}
 
 std::string string_join(const std::vector<std::string> & values, const std::string & separator) {
     std::ostringstream result;
@@ -83,10 +80,38 @@ static std::string build_repetition(const std::string & item_rule, int min_items
     return result;
 }
 
-static void _build_min_max_int(int min_value, int max_value, std::stringstream & out, int decimals_left = 16, bool top_level = true) {
-    auto has_min = min_value != std::numeric_limits<int>::min();
-    auto has_max = max_value != std::numeric_limits<int>::max();
+// Match the 16-digit integral-part rule. Keep one value beyond either end
+// so an impossible bound stays impossible, even after rounding or +/- 1.
+constexpr int64_t kMaxInteger = 9'999'999'999'999'999;
 
+static int64_t integer_bound(const json & value, bool round_up) {
+    constexpr int64_t outside = kMaxInteger + 1;
+    if (value.is_number_unsigned()) {
+        return static_cast<int64_t>(std::min<uint64_t>(value.get<uint64_t>(), outside));
+    }
+    if (value.is_number_integer()) {
+        return std::clamp(value.get<int64_t>(), -outside, outside);
+    }
+    if (!value.is_number_float() || !std::isfinite(value.get<double>())) {
+        throw std::runtime_error("integer bounds must be finite numbers");
+    }
+    const double n = std::clamp<double>(value.get<double>(), -outside, outside);
+    return static_cast<int64_t>(round_up ? std::ceil(n) : std::floor(n));
+}
+
+static std::string bounded_integer_rule(const json & schema) {
+    int64_t lower = -kMaxInteger, upper = kMaxInteger;
+    if (schema.contains("minimum")) lower = std::max(lower, integer_bound(schema["minimum"], true));
+    if (schema.contains("maximum")) upper = std::min(upper, integer_bound(schema["maximum"], false));
+    if (schema.contains("exclusiveMinimum")) {
+        lower = std::max(lower, integer_bound(schema["exclusiveMinimum"], false) + 1);
+    }
+    if (schema.contains("exclusiveMaximum")) {
+        upper = std::min(upper, integer_bound(schema["exclusiveMaximum"], true) - 1);
+    }
+    if (lower > upper) throw std::runtime_error("no integer within the schema's bounds and 16-digit limit");
+
+    std::ostringstream out;
     auto digit_range = [&](char from, char to) {
         out << "[";
         if (from == to) {
@@ -96,7 +121,7 @@ static void _build_min_max_int(int min_value, int max_value, std::stringstream &
         }
         out << "]";
     };
-    auto more_digits = [&](int min_digits, int max_digits) {
+    auto more_digits = [&](size_t min_digits, size_t max_digits) {
         out << "[0-9]";
         if (min_digits == max_digits && min_digits == 1) {
             return;
@@ -104,10 +129,7 @@ static void _build_min_max_int(int min_value, int max_value, std::stringstream &
         out << "{";
         out << min_digits;
         if (max_digits != min_digits) {
-            out << ",";
-            if (max_digits != std::numeric_limits<int>::max()) {
-                out << max_digits;
-            }
+            out << "," << max_digits;
         }
         out << "}";
     };
@@ -128,8 +150,14 @@ static void _build_min_max_int(int min_value, int max_value, std::stringstream &
                 if (sub_len > 0) {
                     auto from_sub = from.substr(i + 1);
                     auto to_sub = to.substr(i + 1);
-                    auto sub_zeros = string_repeat("0", sub_len);
-                    auto sub_nines = string_repeat("9", sub_len);
+                    const std::string sub_zeros(sub_len, '0');
+                    const std::string sub_nines(sub_len, '9');
+                    if (from_sub == sub_zeros && to_sub == sub_nines) {
+                        digit_range(from[i], to[i]);
+                        out << " ";
+                        more_digits(sub_len, sub_len);
+                        return;
+                    }
 
                     auto to_reached = false;
                     out << "(";
@@ -167,104 +195,35 @@ static void _build_min_max_int(int min_value, int max_value, std::stringstream &
             }
         };
 
-    if (has_min && has_max) {
-        if (min_value < 0 && max_value < 0) {
-            out << "\"-\" (";
-            _build_min_max_int(-max_value, -min_value, out, decimals_left, /* top_level= */ true);
-            out << ")";
+    // Compare endpoints at their original widths: the suffix of 105 is
+    // "05", not "5". All complete widths in between share one repetition.
+    const auto magnitude = [&](int64_t lo, int64_t hi) {
+        const auto from = std::to_string(lo), to = std::to_string(hi);
+        if (from.size() == to.size()) {
+            uniform_range(from, to);
             return;
         }
-
-        if (min_value < 0) {
-            out << "\"-\" (";
-            _build_min_max_int(0, -min_value, out, decimals_left, /* top_level= */ true);
-            out << ") | ";
-            min_value = 0;
+        uniform_range(from, std::string(from.size(), '9'));
+        const bool full_last = to.find_first_not_of('9') == std::string::npos;
+        const size_t last_width = full_last ? to.size() : to.size() - 1;
+        if (last_width > from.size()) {
+            out << " | [1-9] ";
+            more_digits(from.size(), last_width - 1);
         }
-
-        auto min_s = std::to_string(min_value);
-        auto max_s = std::to_string(max_value);
-        auto min_digits = min_s.length();
-        auto max_digits = max_s.length();
-
-        for (auto digits = min_digits; digits < max_digits; digits++) {
-            uniform_range(min_s, string_repeat("9", digits));
-            min_s = "1" + string_repeat("0", digits);
+        if (!full_last) {
             out << " | ";
+            uniform_range("1" + std::string(to.size() - 1, '0'), to);
         }
-        uniform_range(min_s, max_s);
-        return;
+    };
+    out << "(";
+    if (lower <= 0) {
+        out << "\"-\" (";
+        magnitude(std::max<int64_t>(0, -upper), -lower);
+        out << ")";
+        if (upper >= 0) out << " | ";
     }
-
-    auto less_decimals = std::max(decimals_left - 1, 1);
-
-    if (has_min) {
-        if (min_value < 0) {
-            out << "\"-\" (";
-            _build_min_max_int(std::numeric_limits<int>::min(), -min_value, out, decimals_left, /* top_level= */ false);
-            out << ") | [0] | [1-9] ";
-            more_digits(0, decimals_left - 1);
-        } else if (min_value == 0) {
-            if (top_level) {
-                out << "[0] | [1-9] ";
-                more_digits(0, less_decimals);
-            } else {
-                more_digits(1, decimals_left);
-            }
-        } else if (min_value <= 9) {
-            char c = '0' + min_value;
-            auto range_start = top_level ? '1' : '0';
-            if (c > range_start) {
-                digit_range(range_start, c - 1);
-                out << " ";
-                more_digits(1, less_decimals);
-                out << " | ";
-            }
-            digit_range(c, '9');
-            out << " ";
-            more_digits(0, less_decimals);
-        } else {
-            auto min_s = std::to_string(min_value);
-            auto len = min_s.length();
-            auto c = min_s[0];
-
-            if (c > '1') {
-                digit_range(top_level ? '1' : '0', c - 1);
-                out << " ";
-                more_digits(len, less_decimals);
-                out << " | ";
-            }
-            digit_range(c, c);
-            out << " (";
-            _build_min_max_int(std::stoi(min_s.substr(1)), std::numeric_limits<int>::max(), out, less_decimals, /* top_level= */ false);
-            out << ")";
-            if (c < '9') {
-                out << " | ";
-                digit_range(c + 1, '9');
-                out << " ";
-                more_digits(len - 1, less_decimals);
-            }
-        }
-        return;
-    }
-
-    if (has_max) {
-        if (max_value >= 0) {
-            if (top_level) {
-                out << "\"-\" [1-9] ";
-                more_digits(0, less_decimals);
-                out << " | ";
-            }
-            _build_min_max_int(0, max_value, out, decimals_left, /* top_level= */ true);
-        } else {
-            out << "\"-\" (";
-            _build_min_max_int(-max_value, std::numeric_limits<int>::max(), out, decimals_left, /* top_level= */ false);
-            out << ")";
-        }
-        return;
-    }
-
-    throw std::runtime_error("At least one of min_value or max_value must be set");
+    if (upper >= 0) magnitude(std::max<int64_t>(0, lower), upper);
+    return out.str() + ") space";
 }
 
 const std::string SPACE_RULE = "| \" \" | \"\\n\"{1,2} [ \\t]{0,20}";
@@ -966,23 +925,7 @@ public:
             int max_len = schema.contains("maxLength") ? schema["maxLength"].get<int>() : std::numeric_limits<int>::max();
             return _add_rule(rule_name, "\"\\\"\" " + build_repetition(char_rule, min_len, max_len) + " \"\\\"\" space");
         } else if (schema_type == "integer" && (schema.contains("minimum") || schema.contains("exclusiveMinimum") || schema.contains("maximum") || schema.contains("exclusiveMaximum"))) {
-            int min_value = std::numeric_limits<int>::min();
-            int max_value = std::numeric_limits<int>::max();
-            if (schema.contains("minimum")) {
-                min_value = schema["minimum"].get<int>();
-            } else if (schema.contains("exclusiveMinimum")) {
-                min_value = schema["exclusiveMinimum"].get<int>() + 1;
-            }
-            if (schema.contains("maximum")) {
-                max_value = schema["maximum"].get<int>();
-            } else if (schema.contains("exclusiveMaximum")) {
-                max_value = schema["exclusiveMaximum"].get<int>() - 1;
-            }
-            std::stringstream out;
-            out << "(";
-            _build_min_max_int(min_value, max_value, out);
-            out << ") space";
-            return _add_rule(rule_name, out.str());
+            return _add_rule(rule_name, bounded_integer_rule(schema));
         } else if (schema.empty() || schema_type == "object") {
             return _add_rule(rule_name, _add_primitive("object", PRIMITIVE_RULES.at("object")));
         } else {

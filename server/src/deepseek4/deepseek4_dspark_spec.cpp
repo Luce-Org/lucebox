@@ -1079,8 +1079,10 @@ bool run_deepseek4_dspark_spec_decode(
     // (half the heads and experts each, all-reduces in its graph), so every
     // rank runs it every step, in the same place in the collective order.
     const bool draft_split = cluster_spec && drafter.split_size > 1;
+    // Dense-owner mode: the expert-only rank loads the drafter whole (never
+    // split, see load_spec_drafter) and never runs it.
     const bool worker_skips_draft = cluster_spec && !cluster_spec_head && !draft_split &&
-        spec_env_flag("LUCE_CLUSTER_WORKER_SKIP_DRAFT");
+        ds4_cluster_worker_skips_draft(target_cache.cluster_rt);
     const uint64_t cluster_req = cluster_hooks ? cluster_hooks->current_request() : 0;
     // A cluster request that drafts carries no thinking budget (the head
     // decodes budgeted requests AR) and the head alone stops early (an empty
@@ -1315,7 +1317,7 @@ bool run_deepseek4_dspark_spec_decode(
     Ds4ClusterRuntime * split_rt = target_cache.cluster_rt;
     const bool draft_vocab_split = cluster_spec && split_rt && split_rt->size() == 2 &&
         split_rt->fast && split_rt->fast->ok() && q_cap >= 2 &&
-        spec_env_flag("LUCE_CLUSTER_DRAFT_VOCAB_SPLIT");
+        ds4_cluster_split_draft_vocab(split_rt);
     DsparkVocabSplit vocab_split;
     if (draft_vocab_split) {
         const int split_rank = split_rt->rank();

@@ -40,9 +40,12 @@ struct ToolParseResult {
 
 // Find the first supported tool-call opener in streamed text. In addition to
 // the built-in compatibility forms, this recognizes `<DECLARED_TOOL>` so the
-// streaming emitter and final parser agree on bare tool-name syntax.
+// streaming emitter and final parser agree on bare tool-name syntax, plus any
+// codec-specific openers supplied in `extra_openers` (such as NemoChonk's
+// `[TOOL_CALLS]`).
 bool find_tool_syntax_start(const std::string & text, const json & tools,
-                            size_t & pos);
+                            size_t & pos,
+                            const std::vector<std::string> & extra_openers = {});
 
 // The literal openers find_tool_syntax_start recognizes (declared tools'
 // `<NAME>` included): text starting with one of them is a tool call.
@@ -50,7 +53,8 @@ std::vector<std::string> tool_call_openers(const json & tools);
 
 // Number of trailing bytes the streaming emitter must retain to recognize an
 // opener split across token boundaries.
-size_t tool_syntax_holdback(const json & tools);
+size_t tool_syntax_holdback(const json & tools,
+                            const std::vector<std::string> & extra_openers = {});
 
 // A fresh tool-call ID ("call_" + 24 hex digits).
 std::string new_tool_call_id();

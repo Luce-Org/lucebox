@@ -107,7 +107,12 @@ CpuEmbedder::~CpuEmbedder() {
 }
 
 bool CpuEmbedder::embed(const int32_t * ids, int n, float * out_f32) const {
-    if (!tok_embd_bytes || tok_embd_type == GGML_TYPE_COUNT) return false;
+    if (!tok_embd_bytes || tok_embd_type == GGML_TYPE_COUNT ||
+        tok_embd_type == GGML_TYPE_LUCE_LUTVQ ||
+        tok_embd_type == GGML_TYPE_Q2_1_ROCMFP2_MIX ||
+        tok_embd_type == GGML_TYPE_Q3_1_ROCMFP3_MIX) {
+        return false;
+    }
     const ggml_type_traits * tr = ggml_get_type_traits(tok_embd_type);
     if (!tr || !tr->to_float) return false;
     for (int i = 0; i < n; i++) {

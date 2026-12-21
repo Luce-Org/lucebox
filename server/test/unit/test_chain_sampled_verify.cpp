@@ -491,3 +491,95 @@ TEST_CASE(ChainSampledVerifyFixture, top_candidates_draw_like_the_row) {
     CHECK(declined >= 12);   // every all-tied row declines
     CHECK(pow2_decided >= 100);
 }
+
+TEST_CASE(ChainSampledVerifyFixture, min_p_drops_the_tail) {
+    // The card's min_p (0.005) keeps tokens whose probability is at least
+    // min_p times the peak: on raw logits, logit >= max_logit + log(min_p).
+    // A peak at 0 leaves the threshold at -5.298, between -4 and -6 here.
+    const int vocab = 8;
+    std::vector<float> row((size_t) vocab, -20.0f);
+    row[0] = -10.0f;
+    row[1] = -6.0f;   // excluded by min_p=0.005
+    row[2] = -4.0f;   // kept
+    row[3] = 0.0f;    // peak
+    SamplerCfg cfg;
+    cfg.temp = 1.0f;
+    cfg.min_p = 0.005f;
+
+    std::vector<std::pair<float, int>> dist;
+    sampler_distribution(row.data(), vocab, cfg, {}, dist);
+    double mass = 0.0;
+    for (const auto & p : dist) {
+        mass += p.first;
+        if (p.first > 0.0f) CHECK(p.second == 2 || p.second == 3);
+    }
+    CHECK(std::fabs(mass - 1.0) < 1e-5);
+
+    // Force host-only dispatch (top_k = vocab - 1) so the CPU sample_logits
+    // min_p loop is exercised even on CUDA builds.
+    SamplerCfg cfg_host = cfg;
+    cfg_host.top_k = vocab - 1;
+    CHECK(sample_logits_host_only(cfg_host, vocab));
+    std::mt19937_64 rng(123);
+    int counts[8] = {0};
+    for (int i = 0; i < 20000; i++) counts[sample_logits(row.data(), vocab, cfg_host, {}, rng)]++;
+    CHECK(counts[0] == 0);
+    CHECK(counts[1] == 0);
+    CHECK(counts[2] > 0);
+    CHECK(counts[3] > counts[2]);
+    for (int i = 4; i < vocab; i++) CHECK(counts[i] == 0);
+
+    // Default dispatch (top_k = 0) also respects min_p.
+    std::mt19937_64 rng_def(456);
+    int dcounts[8] = {0};
+    for (int i = 0; i < 4000; i++) dcounts[sample_logits(row.data(), vocab, cfg, {}, rng_def)]++;
+    CHECK(dcounts[0] == 0);
+    CHECK(dcounts[1] == 0);
+    CHECK(dcounts[2] > 0);
+    CHECK(dcounts[3] > dcounts[2]);
+    for (int i = 4; i < vocab; i++) CHECK(dcounts[i] == 0);
+
+    // top_k and min_p combine: the tail is still excluded from the top_k subset.
+    SamplerCfg with_k = cfg;
+    with_k.top_k = 4;
+    std::mt19937_64 rng_k(7);
+    int kcounts[8] = {0};
+    for (int i = 0; i < 4000; i++) kcounts[sample_logits(row.data(), vocab, with_k, {}, rng_k)]++;
+    CHECK(kcounts[0] == 0);
+    CHECK(kcounts[1] == 0);
+    CHECK(kcounts[2] > 0);
+    CHECK(kcounts[3] > kcounts[2]);
+
+    // Top-candidate fast path: active for top_k=4 on vocab=64 without min_p,
+    // disabled once min_p>0 is active (for temp>0), and still active for
+    // penalized greedy where min_p has no effect.
+    const int top_vocab = 64;
+    SamplerCfg top_base;
+    top_base.temp = 1.0f;
+    top_base.top_k = 4;
+    CHECK(sample_logits_top_n(top_base, top_vocab) == 32);
+    SamplerCfg top_minp = top_base;
+    top_minp.min_p = 0.005f;
+    CHECK(sample_logits_top_n(top_minp, top_vocab) == 0);
+    std::vector<int32_t> ids = {3, 2, 1, 0};
+    std::vector<float> vals = {0.0f, -4.0f, -6.0f, -10.0f};
+    std::mt19937_64 rng_top(9);
+    CHECK(sample_logits_top(vals.data(), ids.data(), 4, top_vocab, top_minp, {}, rng_top) == -1);
+    SamplerCfg greedy_pen;
+    greedy_pen.temp = 0.0f;
+    greedy_pen.min_p = 0.005f;
+    greedy_pen.pres_pen = 0.5f;
+    CHECK(sample_logits_top_n(greedy_pen, top_vocab) == 32);
+
+    // Greedy ignores min_p (and keeps the argmax fast path); min_p=1 leaves only the peak.
+    SamplerCfg greedy = cfg;
+    greedy.temp = 0.0f;
+    CHECK(!greedy.needs_logit_processing());
+    CHECK(sample_logits_is_argmax(greedy));
+    CHECK(sample_logits(row.data(), vocab, greedy, {}, rng) == 3);
+    SamplerCfg peak = cfg;
+    peak.min_p = 1.0f;
+    std::vector<std::pair<float, int>> peak_dist;
+    sampler_distribution(row.data(), vocab, peak, {}, peak_dist);
+    for (const auto & p : peak_dist) if (p.first > 0.0f) CHECK(p.second == 3);
+}

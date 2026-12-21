@@ -726,10 +726,27 @@ bool MoeExpertOwnership::fit_budgets(const std::vector<uint64_t> & layer_expert_
         if (err) *err = "expert byte sizes do not match the ownership";
         return false;
     }
+    std::vector<uint64_t> flat((size_t) n_layer * (size_t) n_expert, 0);
+    for (int il = 0; il < n_layer; ++il) {
+        std::fill(flat.begin() + (size_t) il * (size_t) n_expert,
+                  flat.begin() + (size_t) (il + 1) * (size_t) n_expert,
+                  layer_expert_bytes[(size_t) il]);
+    }
+    return fit_budgets_exact(flat, primary_budget, secondary_budget, usage, err);
+}
+
+bool MoeExpertOwnership::fit_budgets_exact(const std::vector<uint64_t> & per_expert_bytes,
+                                           uint64_t primary_budget, uint64_t secondary_budget,
+                                           const MoeHybridRoutingStats * usage,
+                                           std::string * err) {
+    if (per_expert_bytes.size() != (size_t) n_layer * (size_t) n_expert) {
+        if (err) *err = "per-expert byte sizes do not match the ownership";
+        return false;
+    }
     if (usage && (usage->n_layer != n_layer || usage->n_expert != n_expert)) usage = nullptr;
 
     auto demote = [&](Owner from, uint64_t budget) -> bool {
-        uint64_t used = bytes(from, layer_expert_bytes);
+        uint64_t used = bytes_exact(from, per_expert_bytes);
         if (used <= budget) return true;
         struct Candidate { uint64_t use; int spread; int layer; int expert; };
         std::vector<Candidate> candidates;
@@ -748,8 +765,9 @@ bool MoeExpertOwnership::fit_budgets(const std::vector<uint64_t> & layer_expert_
         });
         for (const Candidate & c : candidates) {
             if (used <= budget) break;
+            const size_t idx = (size_t) c.layer * (size_t) n_expert + (size_t) c.expert;
             set(c.layer, c.expert, (Owner) (from + 1));
-            used -= layer_expert_bytes[(size_t) c.layer];
+            used -= per_expert_bytes[idx];
         }
         if (used > budget) {
             if (err) *err = "pinned experts exceed the primary expert budget";
@@ -779,6 +797,19 @@ uint64_t MoeExpertOwnership::bytes(Owner o, const std::vector<uint64_t> & layer_
     for (int il = 0; il < n_layer; ++il) {
         for (int e = 0; e < n_expert; ++e) {
             if (at(il, e) == o) total += layer_expert_bytes[(size_t) il];
+        }
+    }
+    return total;
+}
+
+uint64_t MoeExpertOwnership::bytes_exact(Owner o, const std::vector<uint64_t> & per_expert_bytes) const {
+    uint64_t total = 0;
+    for (int il = 0; il < n_layer; ++il) {
+        for (int e = 0; e < n_expert; ++e) {
+            const size_t idx = (size_t) il * (size_t) n_expert + (size_t) e;
+            if (owner[idx] == (uint8_t) o && idx < per_expert_bytes.size()) {
+                total += per_expert_bytes[idx];
+            }
         }
     }
     return total;

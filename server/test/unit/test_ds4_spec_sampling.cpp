@@ -38,7 +38,7 @@ std::map<int, double> reference_distribution(const std::vector<float> & logits,
     }
     std::vector<std::pair<double, int>> c;
     for (size_t i = 0; i < z.size(); i++) c.push_back({z[i], (int) i});
-    std::sort(c.begin(), c.end(), [](auto & a, auto & b) { return a.first > b.first; });
+    std::stable_sort(c.begin(), c.end(), [](auto & a, auto & b) { return a.first > b.first; });
     if (cfg.top_k > 0 && cfg.top_k < (int) c.size()) c.resize((size_t) cfg.top_k);
     const double m = c.front().first / cfg.temp;
     double Z = 0.0;
@@ -103,6 +103,42 @@ TEST_CASE(Ds4SpecSamplingFixture, distribution_matches_sample_logits_draws) {
     const long n = 20000;
     for (long i = 0; i < n; i++) counts[sample_logits(logits.data(), vocab, cfg, history, rng)]++;
     CHECK(frequencies_match(counts, n, as_map(dist)));
+}
+
+TEST_CASE(Ds4SpecSamplingFixture, nucleus_ties_keep_the_same_tokens_as_autoregressive_decode) {
+    // The cut lands halfway through the fourth token's mass. Pruning the
+    // tail leaves eight candidates in the first row, but all 8192 in the
+    // second: exercise both a sorted and a partitioned verifier row.
+    for (const int tied : {8, 8192}) {
+        const int vocab = 8192;
+        const int first = vocab - tied;
+        std::vector<float> logits(vocab, -40.0f);
+        std::fill(logits.begin() + first, logits.end(), 0.0f);
+        SamplerCfg cfg;
+        cfg.temp = 1.0f;
+        cfg.top_p = 3.5f / tied;
+        std::map<int, double> expected;
+        for (int i = 0; i < 4; ++i) expected[first + i] = 0.25;
+
+        std::vector<std::pair<float, int>> dist;
+        sampler_distribution(logits.data(), vocab, cfg, {}, dist);
+        CHECK(as_map(dist) == expected);
+
+        std::mt19937_64 rng(1234);
+        std::map<int, long> counts;
+        for (int i = 0; i < 128; ++i) ++counts[sample_logits(logits.data(), vocab, cfg, {}, rng)];
+        CHECK(frequencies_match(counts, 128, expected));
+    }
+
+    // The tied IDs need not be adjacent or the most likely tokens.
+    auto logits = random_logits(16384, 29, 1.0f);
+    for (float & logit : logits) logit = std::round(logit);
+    SamplerCfg cfg;
+    cfg.temp = 1.0f;
+    cfg.top_p = 0.8f;
+    std::vector<std::pair<float, int>> dist;
+    sampler_distribution(logits.data(), (int) logits.size(), cfg, {}, dist);
+    CHECK(max_abs_diff(as_map(dist), reference_distribution(logits, cfg, {})) < 1e-7);
 }
 
 TEST_CASE(Ds4SpecSamplingFixture, greedy_draft_acceptance_keeps_target_distribution) {

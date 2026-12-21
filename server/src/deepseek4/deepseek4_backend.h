@@ -192,6 +192,26 @@ private:
     // the drafter (none, whole or split).
     bool cluster_agree_prefill_chunk();
     bool cluster_agree_drafter();
+    // --cluster-dense-rank: every setting that shapes a forward's exchanges.
+    bool cluster_agree_forward_plan();
+    // --cluster-dense-rank: the prompt-chunk plan the ranks run in step, put
+    // back after a reload (unpark) re-derived it from this rank's hardware.
+    // The drafter swap as agreed at start-up; the chunk caps as they stood
+    // before the reload (agreed, with any sticky reduction since).
+    struct AgreedDraftSwap {
+        bool set = false;
+        bool on = false;
+        int cap_with = 0;
+        int cap_without = 0;
+    };
+    AgreedDraftSwap agreed_draft_swap_;
+    struct ChunkPlan {
+        int cap = 0;
+        int long_chunk = 0;
+        bool swap_live = false;
+    };
+    ChunkPlan chunk_plan() const;
+    bool keep_cluster_chunk_plan(const ChunkPlan & before);
     std::unique_ptr<Ds4ClusterRuntime> cluster_;
 
     DeepSeek4BackendConfig cfg_;
@@ -236,6 +256,7 @@ private:
         std::vector<float> spec_feat_window;
         std::vector<int32_t> tokens;
         bool has_tokens = false;
+        bool has_images = false;
         uint64_t gen = 0;
         bool used = false;
     };
@@ -293,6 +314,14 @@ private:
     // Once a long prompt selects the fragmentation-safe prefill shape, retain
     // it for later requests so the HIP arenas never switch back under load.
     int                            hybrid_prefill_chunk_cap_ = 0;
+    // A prompt ending within this many rows and the replay tail prefills as
+    // one band past the cap (0: none does).
+    int                            hybrid_short_prompt_rows_ = 0;
+    // The text parts of an image prompt prefill without bounded replay, as
+    // its image parts do.
+    bool                           prefill_replay_off_ = false;
+    static int staged_layer_major_band_cap(int default_band, int chunk_cap);
+    static int compute_short_prompt_rows(int base_cap, int fitted_rows);
     // Snapshot slot a restored request started from (-1: fresh prompt);
     // a failed prefill restores it before its one retry.
     int                            prefill_retry_slot_ = -1;
@@ -485,6 +514,7 @@ private:
 
     bool load_model();
     bool init_hybrid_model();
+    bool init_expert_only_shard();
     bool init_streamed_expert_tier();
     // `expert_tier_serving`: the expert device kept its tier through a release
     // and is checked as a serving device, not a loading one.

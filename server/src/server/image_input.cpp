@@ -14,24 +14,102 @@ int base64_value(char c) {
     if (c == '/') return 63;
     return -1;
 }
-bool reserved_placeholder(std::string_view text, std::string_view placeholder) {
-    return text.find(placeholder) != std::string_view::npos;
-}
 void require(bool valid, const char * message) {
     if (!valid) throw std::invalid_argument(message);
 }
-void validate_message_structure(const nlohmann::json & messages, std::string_view placeholder) {
+void validate_message_structure(const nlohmann::json & messages) {
     std::vector<std::pair<const nlohmann::json *, size_t>> pending{{&messages, 0}};
     while (!pending.empty()) {
         const auto [value, depth] = pending.back();
         pending.pop_back();
         require(depth <= 64, "image message nesting exceeds 64 levels");
-        if (value->is_string()) {
-            require(!reserved_placeholder(value->get_ref<const std::string &>(), placeholder),
-                    "text contains the reserved image placeholder");
-        } else if (value->is_structured()) {
+        if (value->is_structured()) {
             for (const auto & child : *value) pending.emplace_back(&child, depth + 1);
         }
+    }
+}
+// A model's image placeholder (e.g. Qwen's <|vision_start|><|image_pad|><|vision_end|>
+// or NemoChonk's [IMG]) can legitimately appear in conversation history
+// (assistant text, tool output, code samples). The chat codec treats the exact
+// marker as a control-token image slot, so neutralize occurrences in client
+// text with a zero-width space after the first byte instead of rejecting the
+// whole request. Image parts inserted by the server later carry the exact
+// marker and become control tokens as usual.
+void neutralize_placeholders(nlohmann::json & value, std::string_view placeholder, size_t depth = 0) {
+    require(depth <= 64, "image message nesting exceeds 64 levels");
+    if (value.is_string()) {
+        std::string & text = value.get_ref<std::string &>();
+        size_t pos = 0;
+        while ((pos = text.find(placeholder, pos)) != std::string::npos) {
+            if (placeholder.size() < 2) {
+                throw std::invalid_argument("text contains the reserved image placeholder");
+            }
+            text.insert(pos + 1, "\xe2\x80\x8b");
+            pos += placeholder.size() + 3;
+        }
+    } else if (value.is_structured()) {
+        for (auto & child : value) neutralize_placeholders(child, placeholder, depth + 1);
+    }
+}
+// A placeholder can be split across text parts of one content array when the
+// parts are joined with no separator — including across ignored non-text parts
+// (e.g. input_audio) that normalize_chat_messages drops before concatenating
+// the remaining text parts. Merge any text-part sequence between image parts
+// whose effective concatenation contains the placeholder so neutralization
+// catches it.
+void merge_placeholder_text_runs(nlohmann::json & messages, std::string_view placeholder) {
+    if (!messages.is_array()) return;
+    auto is_text = [](const nlohmann::json & p) {
+        if (!p.is_object() || !p.contains("type") || !p["type"].is_string()) return false;
+        const auto & t = p["type"].get_ref<const std::string &>();
+        return t == "text" || t == "input_text" || t == "output_text";
+    };
+    auto is_image = [](const nlohmann::json & p) {
+        if (!p.is_object() || !p.contains("type") || !p["type"].is_string()) return false;
+        const auto & t = p["type"].get_ref<const std::string &>();
+        return t == "image_url" || t == "image" || t == "input_image";
+    };
+    for (auto & message : messages) {
+        if (!message.is_object() || !message.contains("content")) continue;
+        auto & content = message["content"];
+        if (!content.is_array()) continue;
+        nlohmann::json rebuilt = nlohmann::json::array();
+        size_t i = 0;
+        while (i < content.size()) {
+            if (is_image(content[i])) {
+                rebuilt.push_back(content[i]);
+                ++i;
+                continue;
+            }
+            // Gather the segment up to the next image part (or end of array).
+            size_t j = i;
+            size_t first_text = std::string::npos;
+            size_t text_count = 0;
+            std::string combined;
+            while (j < content.size() && !is_image(content[j])) {
+                if (is_text(content[j])) {
+                    if (first_text == std::string::npos) first_text = j;
+                    combined += content[j].value("text", std::string());
+                    ++text_count;
+                }
+                ++j;
+            }
+            if (text_count > 1 && combined.find(placeholder) != std::string::npos) {
+                for (size_t k = i; k < j; ++k) {
+                    if (k == first_text) {
+                        nlohmann::json merged = content[k];
+                        merged["text"] = std::move(combined);
+                        rebuilt.push_back(std::move(merged));
+                    } else if (!is_text(content[k])) {
+                        rebuilt.push_back(content[k]);
+                    }
+                }
+            } else {
+                for (size_t k = i; k < j; ++k) rebuilt.push_back(content[k]);
+            }
+            i = j;
+        }
+        content = std::move(rebuilt);
     }
 }
 }
@@ -106,8 +184,10 @@ bool extract_chat_images(const nlohmann::json & messages, std::string_view place
     try {
         require(!placeholder.empty(), "the backend names no image placeholder");
         require(messages.is_array(), "image messages must be an array");
-        validate_message_structure(messages, placeholder);
+        validate_message_structure(messages);
         nlohmann::json result = messages;
+        if (part_separator.empty()) merge_placeholder_text_runs(result, placeholder);
+        neutralize_placeholders(result, placeholder);
         std::vector<EncodedImage> collected;
         size_t total_bytes = 0;
         for (auto & message : result) {
@@ -115,19 +195,15 @@ bool extract_chat_images(const nlohmann::json & messages, std::string_view place
             if (!message.contains("content")) continue;
             auto & content = message["content"];
             if (!content.is_array()) continue;
-            std::string text_segment;
             const size_t images_before = collected.size();
             for (auto & part : content) {
                 require(part.is_object(), "each content part must be an object");
                 const auto type = part.value("type", std::string());
                 if (type == "text" || type == "input_text" || type == "output_text") {
-                    text_segment += part.value("text", std::string());
                     continue;
                 }
                 require(type != "image" && type != "input_image", "use image_url content parts for images");
                 if (type != "image_url") continue;
-                require(!reserved_placeholder(text_segment, placeholder), "text contains the reserved image placeholder");
-                text_segment.clear();
                 require(message.value("role", std::string("user")) == "user", "images are supported only in user messages");
                 require(!exceeds_request_image_limit(collected.size() + 1, limits.image_count), "too many images in request");
                 require(part.contains("image_url") && part["image_url"].is_object() &&
@@ -151,7 +227,6 @@ bool extract_chat_images(const nlohmann::json & messages, std::string_view place
                 collected.push_back(std::move(decoded));
                 part = {{"type", "text"}, {"text", std::string(placeholder)}};
             }
-            require(!reserved_placeholder(text_segment, placeholder), "text contains the reserved image placeholder");
             if (!part_separator.empty() && collected.size() > images_before) {
                 // The model's encoder renders a message with images as its
                 // text parts, the image placeholders among them, joined by the
