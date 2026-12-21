@@ -18,6 +18,7 @@
 #include "common/dflash/dflash2_head.h"
 #include "internal.h"
 #include "common/sampler.h"
+#include "common/suffix_match.h"
 #include "common/pinned_transfer.h"
 #include "common/pinned_stage.h"
 #include <memory>
@@ -157,6 +158,10 @@ public:
     bool do_verify_tree_argmax(const std::vector<int32_t> & tokens, const luce::common::DDTree & tree, int base_pos, std::vector<int32_t> & out_argmax);
     bool do_verify_tree_device_logits(const std::vector<int32_t> & tokens, const luce::common::DDTree & tree, int base_pos);
     bool read_verify_row(int row, std::vector<float> & out);
+    int32_t sample_verify_row(int row, const SamplerCfg & cfg,
+                              const std::vector<int32_t> & hist,
+                              std::mt19937_64 & rng,
+                              std::vector<float> & fallback_buf);
 
     // Accessors for the DFlash target adapter.
     MuseGlimmerWeights & weights() { return w_; }
@@ -204,6 +209,7 @@ private:
     int                   live_slot_ = -1;
     std::vector<int32_t>  live_kv_tokens_;
     bool                  live_kv_valid_ = false;
+    SuffixMatchIndex      suffix_index_;
 
     int do_prefill(const std::vector<int32_t> & tokens, const DaemonIO & io,
                    int kv_offset = 0, int snap_slot = -1, int snap_pos = -1);

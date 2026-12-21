@@ -363,9 +363,8 @@ DraftGraphOutputs build_draft_graph(
             //     w_gate, w_up: [hidden, intermediate]
             //     w_down:       [intermediate, hidden]
             ggml_tensor * g  = ggml_mul_mat(ctx, L.w_gate, hf);  // [inter, q_len]
-            g = ggml_silu(ctx, g);
             ggml_tensor * u  = ggml_mul_mat(ctx, L.w_up,   hf);  // [inter, q_len]
-            ggml_tensor * gu = ggml_mul(ctx, g, u);
+            ggml_tensor * gu = ggml_swiglu_split(ctx, g, u);
             ggml_tensor * ffn_out = ggml_mul_mat(ctx, L.w_down, gu);  // [hidden, q_len]
             if (dyn_conv) {
                 ffn_out = draft_dyn_conv_apply(ctx, w, L.mlp_conv, mlp_dc, 1, ffn_out);
@@ -536,13 +535,25 @@ bool build_draft_kv_appends(
             tf_kv = ggml_rms_norm(ctx, tf_kv, eps);
             tf_kv = ggml_mul(ctx, tf_kv, layer.attn_norm);
         }
-        ggml_tensor * packed_k = ggml_mul_mat(ctx, layer.wk, tf_kv);
-        ggml_tensor * packed_v = ggml_mul_mat(ctx, layer.wv, tf_kv);
+        ggml_tensor * packed_v = nullptr;
+        ggml_tensor * K = nullptr;
+        if (layer.w_kv) {
+            const int64_t kv_dim = static_cast<int64_t>(w.head_dim) * w.n_head_kv;
+            ggml_tensor * kv = ggml_mul_mat(ctx, layer.w_kv, tf_kv);
+            const size_t elt = ggml_element_size(kv);
+            K = ggml_view_3d(ctx, kv, w.head_dim, w.n_head_kv, packed_width,
+                             static_cast<size_t>(w.head_dim) * elt, kv->nb[1], 0);
+            packed_v = ggml_view_2d(ctx, kv, kv_dim, packed_width,
+                                    kv->nb[1], static_cast<size_t>(kv_dim) * elt);
+        } else {
+            ggml_tensor * packed_k = ggml_mul_mat(ctx, layer.wk, tf_kv);
+            packed_v = ggml_mul_mat(ctx, layer.wv, tf_kv);
+            K = ggml_reshape_3d(
+                ctx, packed_k, w.head_dim, w.n_head_kv, packed_width);
+        }
 
         // k_norm and RoPE act per (head, position): one node each for all
         // lanes, with the lanes' positions packed alongside.
-        ggml_tensor * K = ggml_reshape_3d(
-            ctx, packed_k, w.head_dim, w.n_head_kv, packed_width);
         K = ggml_rms_norm(ctx, K, eps);
         K = ggml_mul(ctx, K, layer.k_norm);
         K = draft_rope(ctx, K, packed_positions, w);
@@ -632,16 +643,32 @@ std::vector<DraftGraphOutputs> build_draft_kv_steps(
                 ctx, w, layer.attn_conv, attn_dc, 0, hn, q_len, n_lanes);
         }
 
-        ggml_tensor * q_packed = ggml_mul_mat(ctx, layer.wq, hn);
-        ggml_tensor * k_packed = ggml_mul_mat(ctx, layer.wk, hn);
-        ggml_tensor * v_packed = ggml_mul_mat(ctx, layer.wv, hn);
+        ggml_tensor * q = nullptr;
+        ggml_tensor * kn = nullptr;
+        ggml_tensor * v_packed = nullptr;
+        if (layer.w_qkv) {
+            ggml_tensor * qkv = ggml_mul_mat(ctx, layer.w_qkv, hn);
+            const size_t elt = ggml_element_size(qkv);
+            q  = ggml_view_3d(ctx, qkv, head_dim, n_head, cols,
+                              static_cast<size_t>(head_dim) * elt, qkv->nb[1], 0);
+            kn = ggml_view_3d(ctx, qkv, head_dim, n_kv, cols,
+                              static_cast<size_t>(head_dim) * elt, qkv->nb[1],
+                              static_cast<size_t>(q_dim) * elt);
+            v_packed = ggml_view_2d(ctx, qkv, kv_dim, cols, qkv->nb[1],
+                                    static_cast<size_t>(q_dim + kv_dim) * elt);
+        } else {
+            ggml_tensor * q_packed = ggml_mul_mat(ctx, layer.wq, hn);
+            ggml_tensor * k_packed = ggml_mul_mat(ctx, layer.wk, hn);
+            v_packed = ggml_mul_mat(ctx, layer.wv, hn);
+            q  = ggml_reshape_3d(ctx, q_packed, head_dim, n_head, cols);
+            kn = ggml_reshape_3d(ctx, k_packed, head_dim, n_kv, cols);
+        }
         ggml_tensor * gate_packed = nullptr;
         if (!disable_attn_gate && layer.attn_gate) {
             gate_packed = ggml_mul_mat(ctx, layer.attn_gate, hn);
             gate_packed = ggml_softplus(ctx, gate_packed);
         }
 
-        ggml_tensor * q = ggml_reshape_3d(ctx, q_packed, head_dim, n_head, cols);
         q = ggml_rms_norm(ctx, q, eps);
         q = ggml_mul(ctx, q, layer.q_norm);
         q = draft_rope(ctx, q, pos_packed, w);
@@ -650,8 +677,6 @@ std::vector<DraftGraphOutputs> build_draft_kv_steps(
         ggml_tensor * qfa_packed = ggml_cont(ctx, ggml_permute(ctx,
             ggml_reshape_4d(ctx, q, head_dim, n_head, q_len, lanes_ne),
             0, 2, 1, 3));
-
-        ggml_tensor * kn = ggml_reshape_3d(ctx, k_packed, head_dim, n_kv, cols);
         kn = ggml_rms_norm(ctx, kn, eps);
         kn = ggml_mul(ctx, kn, layer.k_norm);
         kn = draft_rope(ctx, kn, pos_packed, w);
@@ -726,9 +751,8 @@ std::vector<DraftGraphOutputs> build_draft_kv_steps(
         }
 
         ggml_tensor * gate = ggml_mul_mat(ctx, layer.w_gate, hf);
-        gate = ggml_silu(ctx, gate);
         ggml_tensor * up = ggml_mul_mat(ctx, layer.w_up, hf);
-        ggml_tensor * ffn = ggml_mul(ctx, gate, up);
+        ggml_tensor * ffn = ggml_swiglu_split(ctx, gate, up);
         ggml_tensor * ffn_out = ggml_mul_mat(ctx, layer.w_down, ffn);
         if (dyn_conv) {
             ffn_out = draft_dyn_conv_apply_lanes(

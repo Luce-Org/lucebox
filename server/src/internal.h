@@ -365,6 +365,8 @@ struct DraftLayer {
     ggml_tensor * wk;
     ggml_tensor * wv;
     ggml_tensor * wo;
+    ggml_tensor * w_qkv = nullptr;
+    ggml_tensor * w_kv  = nullptr;
     ggml_tensor * attn_gate = nullptr;  // optional Laguna XS 2.1 attention gate
     ggml_tensor * q_norm;
     ggml_tensor * k_norm;
@@ -422,6 +424,9 @@ struct DraftWeights {
     ggml_context *    ctx = nullptr;
     ggml_backend_t    backend = nullptr;
     ggml_backend_buffer_t buf = nullptr;
+    ggml_context *    stack_ctx = nullptr;
+    ggml_context *    stack_alias_ctx = nullptr;
+    ggml_backend_buffer_t stack_buf = nullptr;
 
     ggml_tensor *          fc          = nullptr;   // [5*hidden, hidden]
     ggml_tensor *          hidden_norm = nullptr;   // [hidden]

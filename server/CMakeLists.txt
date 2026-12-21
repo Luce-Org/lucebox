@@ -895,6 +895,13 @@ if(LUCE_GPU_BACKEND STREQUAL "hip")
     target_compile_definitions(luce_common PUBLIC LUCE_HAVE_DRAFT_TOPK=1)
     target_compile_definitions(luce_common PUBLIC LUCE_HAVE_KVFLASH_FUSED_MASS=1)
     target_compile_definitions(luce_common PUBLIC LUCE_HAVE_PFLASH_SEG_KCOS=1)
+    option(LUCE_GPU_SAMPLER "Build the GPU sample_logits path" ON)
+    if(LUCE_GPU_SAMPLER)
+        target_sources(luce_common PRIVATE src/common/geometric_sampler_cuda.cu)
+        set_source_files_properties(src/common/geometric_sampler_cuda.cu
+            PROPERTIES LANGUAGE HIP)
+        target_compile_definitions(luce_common PUBLIC LUCE_HAVE_GPU_SAMPLER=1)
+    endif()
 elseif(LUCE_GPU_BACKEND STREQUAL "cuda")
     target_sources(luce_common PRIVATE
         src/common/geometric_draft_topk_cuda.cu

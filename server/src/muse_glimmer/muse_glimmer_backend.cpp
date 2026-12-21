@@ -15,6 +15,7 @@
 #include "common/muse_kv_compact_cuda.h"
 #include "luce.h"
 #include "common/sampler.h"
+#include "common/geometric_sampler_cuda.h"
 #include "common/io_utils.h"
 #include "common/cuda_graph_overrides.h"
 #include "common/sampled_verify.h"
@@ -1138,6 +1139,38 @@ bool MuseGlimmerBackend::read_verify_row(int row, std::vector<float> & out) {
     return true;
 }
 
+int32_t MuseGlimmerBackend::sample_verify_row(int row, const SamplerCfg & cfg,
+                                              const std::vector<int32_t> & hist,
+                                              std::mt19937_64 & rng,
+                                              std::vector<float> & fallback_buf) {
+#ifdef LUCE_HAVE_GPU_SAMPLER
+    if (gpu_sampler_enabled() &&
+        last_step_graph_ && last_step_graph_->logits && last_step_graph_->logits->data &&
+        row >= 0 && row < last_step_graph_->n_tokens &&
+        ggml_backend_is_cuda(backend_)) {
+        const float * d_row = static_cast<const float *>(last_step_graph_->logits->data)
+                            + (size_t)row * (size_t)w_.n_vocab;
+        std::vector<int32_t> pen_hist;
+        const bool has_pen = cfg.rep_pen > 1.0f || cfg.freq_pen != 0.0f || cfg.pres_pen != 0.0f;
+        if (has_pen && !hist.empty() && cfg.rep_window > 0) {
+            const size_t win = std::min<size_t>(hist.size(), (size_t)cfg.rep_window);
+            pen_hist.assign(hist.end() - (ptrdiff_t)win, hist.end());
+        }
+        double r_u = 0.0;
+        if (cfg.temp > 0.0f) {
+            std::uniform_real_distribution<double> u(0.0, 1.0);
+            r_u = u(rng);
+        }
+        void * stream = ggml_backend_cuda_enter_stream(backend_);
+        const int tok = geometric_sample_device_logits_cuda(
+            d_row, w_.n_vocab, cfg, pen_hist, r_u, stream);
+        if (tok >= 0) return tok;
+    }
+#endif
+    if (!read_verify_row(row, fallback_buf)) return -1;
+    return sample_logits(fallback_buf.data(), (int)fallback_buf.size(), cfg, hist, rng);
+}
+
 // ── Embed helper ───────────────────────────────────────────────────────
 
 bool MuseGlimmerBackend::embed_one(int32_t tok, std::vector<float> & embed_buf) {
@@ -1348,6 +1381,8 @@ bool MuseGlimmerBackend::do_spec_decode(int committed, int32_t last_tok,
     }
     while (budget.remaining() > 0) {
         const int need_commit_budget = budget.remaining();
+        local_hidden_ready = false;
+        draft_hidden_t = nullptr;
 
         if (budget.needs_ar_tail(q_len)) {
             std::fprintf(stderr,
@@ -1594,12 +1629,23 @@ bool MuseGlimmerBackend::do_spec_decode(int committed, int32_t last_tok,
                 }();
                 if (muse_smq_sel) ggml_backend_cuda_set_small_m_qgemm_q4k_scope(true);
                 if (tree_enabled) {
+                    static const bool suffix_tree_enabled = []() {
+                        const char * e = std::getenv("LUCE_MUSE_SUFFIX_TREE");
+                        return !(e && e[0] == '0' && e[1] == ' ');
+                    }();
+                    std::vector<int32_t> suffix_chain;
+                    int suffix_ml = 0;
+                    if (suffix_tree_enabled && live_kv_valid_ && (int)live_kv_tokens_.size() >= 4) {
+                        suffix_index_.sync(live_kv_tokens_);
+                        suffix_ml = suffix_index_.lookup(live_kv_tokens_, last_tok, q_len - 1, suffix_chain);
+                    }
                     const int eff_budget = std::min(tree_budget_env, 31);
                     used_tree = dflash2_build_tree_device(
                         dflash2_selector_cache_, dw_, draft_backend_, w_.output,
                         draft_kv_.hidden_states, q_len, last_tok,
                         eff_budget, tree_chain_seed, tree_score_temp, draft_tree,
-                        nullptr, sel_scale, sel_cap);
+                        nullptr, sel_scale, sel_cap,
+                        suffix_ml > 0 ? &suffix_chain : nullptr, suffix_ml);
                     used_selector = used_tree;
                     if (used_tree) used_tree_any = true;
                 }
@@ -1679,21 +1725,21 @@ bool MuseGlimmerBackend::do_spec_decode(int committed, int32_t last_tok,
             std::vector<float> verify_row_buf;
             int cur_node = 0;
             tree_accepted.push_back(0);
-            if (!read_verify_row(cur_node, verify_row_buf)) {
+            int32_t stok = sample_verify_row(cur_node, sampler_, verify_history,
+                                             sampler_rng_, verify_row_buf);
+            if (stok < 0) {
                 step_graph_destroy(draft_sg);
                 return false;
             }
-            int32_t stok = sample_logits(verify_row_buf.data(), (int)verify_row_buf.size(),
-                                         sampler_, verify_history, sampler_rng_);
             while (true) {
                 auto it = draft_tree.child_maps[(size_t)cur_node].find(stok);
                 if (it == draft_tree.child_maps[(size_t)cur_node].end()) break;
                 cur_node = it->second;
                 tree_accepted.push_back(cur_node);
                 verify_history.push_back(stok);
-                if (!read_verify_row(cur_node, verify_row_buf)) break;
-                stok = sample_logits(verify_row_buf.data(), (int)verify_row_buf.size(),
-                                     sampler_, verify_history, sampler_rng_);
+                stok = sample_verify_row(cur_node, sampler_, verify_history,
+                                         sampler_rng_, verify_row_buf);
+                if (stok < 0) break;
             }
             accept_n = (int)tree_accepted.size();
             sampled_next_seed = stok;
@@ -1723,9 +1769,7 @@ bool MuseGlimmerBackend::do_spec_decode(int committed, int32_t last_tok,
                 [&](int row, const SamplerCfg & cfg,
                     const std::vector<int32_t> & hist,
                     std::mt19937_64 & rng) -> int32_t {
-                    if (!read_verify_row(row, verify_row_buf)) return -1;
-                    return sample_logits(verify_row_buf.data(), (int)verify_row_buf.size(),
-                                         cfg, hist, rng);
+                    return sample_verify_row(row, cfg, hist, rng, verify_row_buf);
                 },
                 verify_width, draft_tok.data(), sampler_, verify_history, sampler_rng_,
                 [](int32_t, int) { return false; });
@@ -1737,14 +1781,14 @@ bool MuseGlimmerBackend::do_spec_decode(int committed, int32_t last_tok,
             accept_n = walk.accepted;
             sampled_next_seed = walk.bonus;
             if (sampled_next_seed < 0) {
-                if (!read_verify_row(verify_width - 1, verify_row_buf)) {
+                sampled_next_seed = sample_verify_row(verify_width - 1, sampler_,
+                                                      verify_history, sampler_rng_,
+                                                      verify_row_buf);
+                if (sampled_next_seed < 0) {
                     std::fprintf(stderr, "[muse-glimmer-spec] sampled bonus read failed\n");
                     step_graph_destroy(draft_sg);
                     return false;
                 }
-                sampled_next_seed = sample_logits(verify_row_buf.data(),
-                                                  (int)verify_row_buf.size(),
-                                                  sampler_, verify_history, sampler_rng_);
             }
         } else {
             if (!target->verify_batch(draft_tok, committed, verify_last_tok, &target_tok)) {

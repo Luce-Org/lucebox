@@ -770,6 +770,9 @@ void free_draft_weights(DraftWeights & w) {
     // cache must be invalidated when the weights go away.
     dflash2_selector_graph_invalidate();
 
+    if (w.stack_alias_ctx) { ggml_free(w.stack_alias_ctx); w.stack_alias_ctx = nullptr; }
+    if (w.stack_buf) { ggml_backend_buffer_free(w.stack_buf); w.stack_buf = nullptr; }
+    if (w.stack_ctx) { ggml_free(w.stack_ctx); w.stack_ctx = nullptr; }
     if (w.buf) { ggml_backend_buffer_free(w.buf); w.buf = nullptr; }
     if (w.ctx) { ggml_free(w.ctx);                w.ctx = nullptr; }
     w.layers.clear();

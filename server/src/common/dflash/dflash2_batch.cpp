@@ -789,12 +789,15 @@ bool dflash2_build_tree_device(
         DDTree & out_tree,
         const LoraWeights * lora,
         float logit_scale,
-        float softcap) {
+        float softcap,
+        const std::vector<int32_t> * suffix_chain,
+        int suffix_match_len) {
     out_tree = DDTree{};
     if (!draft_hidden || !lm_head || !backend || q_len < 2 || budget <= 0) return false;
 #if !defined(LUCE_HAVE_DRAFT_TOPK)
     (void)selector_cache_owner; (void)dw; (void)last_tok; (void)chain_seed;
     (void)score_temp; (void)lora; (void)logit_scale; (void)softcap;
+    (void)suffix_chain; (void)suffix_match_len;
     return false;
 #else
     const DraftSelectorWeights & sel = dw.selector;
@@ -861,6 +864,20 @@ bool dflash2_build_tree_device(
         return false;
     }
 
+    bool suffix_depth1_in_topk = false;
+    if (suffix_chain && !suffix_chain->empty()) {
+        const int32_t s0 = (*suffix_chain)[0];
+        for (int k = 0; k < K; ++k) {
+            if (ids[(size_t)k] == s0) { suffix_depth1_in_topk = true; break; }
+        }
+    }
+    const bool use_suffix = suffix_chain && !suffix_chain->empty() &&
+        (suffix_match_len >= 4 || (suffix_match_len == 3 && suffix_depth1_in_topk));
+    const float suffix_lp = (suffix_match_len >= 8) ? -0.02f
+                          : (suffix_match_len >= 5) ? -0.10f
+                          : (suffix_match_len == 4) ? -0.22f
+                                                    : -0.35f;
+
     std::vector<std::pair<float, int32_t>> tmp((size_t)K);
     auto cb = [&](const std::vector<int32_t> & prefix, int next_depth,
                   std::vector<float> & out_lp, std::vector<int32_t> & out_ids) -> bool {
@@ -878,6 +895,26 @@ bool dflash2_build_tree_device(
         }
         for (int k = 0; k < K; ++k) {
             tmp[(size_t)k] = { row_lp[k], ids[(size_t)pos * K + k] };
+        }
+        if (use_suffix && pos < (int)suffix_chain->size() && (int)prefix.size() == pos) {
+            bool pfx_match = true;
+            for (int i = 0; i < pos; ++i) {
+                if (prefix[(size_t)i] != (*suffix_chain)[(size_t)i]) { pfx_match = false; break; }
+            }
+            if (pfx_match) {
+                const int32_t stok = (*suffix_chain)[(size_t)pos];
+                int found = -1;
+                int min_k = 0;
+                for (int k = 0; k < K; ++k) {
+                    if (tmp[(size_t)k].second == stok) { found = k; break; }
+                    if (tmp[(size_t)k].first < tmp[(size_t)min_k].first) min_k = k;
+                }
+                if (found >= 0) {
+                    tmp[(size_t)found].first = std::max(tmp[(size_t)found].first, suffix_lp);
+                } else if (suffix_match_len >= 4) {
+                    tmp[(size_t)min_k] = { suffix_lp, stok };
+                }
+            }
         }
         std::sort(tmp.begin(), tmp.end(),
                   [](const auto & a, const auto & b) { return a.first > b.first; });

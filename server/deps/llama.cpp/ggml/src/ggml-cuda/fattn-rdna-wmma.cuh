@@ -350,6 +350,36 @@ fattn_rdna_wmma_kernel(
                         }
                     }
                 }
+            } else if constexpr (D == 128 && BN == 64) {
+                // 64 rows * 4 Q8_0 blocks/row = 256 blocks -> 1 block per thread!
+                const int ki = tid >> 2;
+                const int b  = tid & 3;
+                const int kg = kv0 + ki;
+                if (kg < eff_kv_end) {
+                    const block_q8_0 * bp = reinterpret_cast<const block_q8_0 *>(K_hb + (size_t)kg * nb11) + b;
+                    const float d = __half2float(bp->d);
+                    uint32_t qs[8];
+#ifdef __HIP_DEVICE_COMPILE__
+                    __builtin_memcpy(qs, bp->qs, sizeof(qs));
+#else
+                    std::memcpy(qs, bp->qs, sizeof(qs));
+#endif
+#pragma unroll
+                    for (int sub = 0; sub < 4; ++sub) {
+                        const int c  = b * 4 + sub;
+                        const int sc = fa_k_swiz_chunk(ki, c);
+                        *reinterpret_cast<uint4 *>(KV_lds + ki * D + sc * 8) =
+                            fa_dequant_q8_0_pair(d, qs[sub * 2], qs[sub * 2 + 1]);
+                    }
+                } else {
+                    const uint4 zv = make_uint4(0u, 0u, 0u, 0u);
+#pragma unroll
+                    for (int sub = 0; sub < 4; ++sub) {
+                        const int c  = b * 4 + sub;
+                        const int sc = fa_k_swiz_chunk(ki, c);
+                        *reinterpret_cast<uint4 *>(KV_lds + ki * D + sc * 8) = zv;
+                    }
+                }
             } else {
                 constexpr int chunks_per_row = D / 8;
                 constexpr int total_chunks = BN * chunks_per_row;
@@ -619,6 +649,62 @@ fattn_rdna_wmma_kernel(
                         fa_dequant_q8_0_pair(d2_r, q_r2_0, q_r2_1),
                         fa_dequant_q8_0_pair(d3_r, q_r3_0, q_r3_1));
                 }
+            } else if constexpr (D == 128 && BN == 64) {
+                // 16 row-groups * 4 rows * 4 blocks = 256 -> 1 block per thread, 2 groups per wave!
+                const int half_wave = lane >> 4;          // 0 or 1
+                const int sub_lane  = lane & 15;          // 0..15
+                const int g         = wave * 2 + half_wave;
+                const int b         = sub_lane & 3;       // 0..3
+                const int row_in_4  = sub_lane >> 2;      // 0..3
+                const int b0        = row_in_4 & 1;
+                const int b1        = row_in_4 >> 1;
+                const int kg        = kv0 + g * 4 + row_in_4;
+                float my_d = 0.0f;
+                uint32_t my_q[8] = {0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u};
+                if (kg < eff_kv_end) {
+                    const block_q8_0 * bp = reinterpret_cast<const block_q8_0 *>(V_hb + (size_t)kg * nb21) + b;
+                    my_d = __half2float(bp->d);
+#ifdef __HIP_DEVICE_COMPILE__
+                    __builtin_memcpy(my_q, bp->qs, sizeof(my_q));
+#else
+                    std::memcpy(my_q, bp->qs, sizeof(my_q));
+#endif
+                }
+                const int base_lane = (half_wave << 4) | b;
+                const float d0_r = __shfl(my_d, base_lane | 0,  32);
+                const float d1_r = __shfl(my_d, base_lane | 4,  32);
+                const float d2_r = __shfl(my_d, base_lane | 8,  32);
+                const float d3_r = __shfl(my_d, base_lane | 12, 32);
+
+                // Stage 1: exchange sub&1 != b0 with partner lane ^ 4
+                uint32_t s_a0 = my_q[b0 ? 0 : 2], s_a1 = my_q[b0 ? 1 : 3];
+                uint32_t s_b0 = my_q[b0 ? 4 : 6], s_b1 = my_q[b0 ? 5 : 7];
+                uint32_t r_a0 = __shfl_xor(s_a0, 4, 32), r_a1 = __shfl_xor(s_a1, 4, 32);
+                uint32_t r_b0 = __shfl_xor(s_b0, 4, 32), r_b1 = __shfl_xor(s_b1, 4, 32);
+
+                uint32_t lo_s0_0 = b0 ? r_a0 : my_q[0], lo_s0_1 = b0 ? r_a1 : my_q[1];
+                uint32_t lo_s1_0 = b0 ? my_q[2] : r_a0, lo_s1_1 = b0 ? my_q[3] : r_a1;
+                uint32_t hi_s0_0 = b0 ? r_b0 : my_q[4], hi_s0_1 = b0 ? r_b1 : my_q[5];
+                uint32_t hi_s1_0 = b0 ? my_q[6] : r_b0, hi_s1_1 = b0 ? my_q[7] : r_b1;
+
+                // Stage 2: exchange sub&2 != (b1*2) with partner lane ^ 8
+                uint32_t t0 = b1 ? lo_s0_0 : hi_s0_0, t1 = b1 ? lo_s0_1 : hi_s0_1;
+                uint32_t t2 = b1 ? lo_s1_0 : hi_s1_0, t3 = b1 ? lo_s1_1 : hi_s1_1;
+                uint32_t u0 = __shfl_xor(t0, 8, 32), u1 = __shfl_xor(t1, 8, 32);
+                uint32_t u2 = __shfl_xor(t2, 8, 32), u3 = __shfl_xor(t3, 8, 32);
+
+                const uint32_t q_r0_0 = b1 ? u0 : lo_s0_0, q_r0_1 = b1 ? u1 : lo_s0_1;
+                const uint32_t q_r1_0 = b1 ? u2 : lo_s1_0, q_r1_1 = b1 ? u3 : lo_s1_1;
+                const uint32_t q_r2_0 = b1 ? hi_s0_0 : u0, q_r2_1 = b1 ? hi_s0_1 : u1;
+                const uint32_t q_r3_0 = b1 ? hi_s1_0 : u2, q_r3_1 = b1 ? hi_s1_1 : u3;
+
+                const int sub = row_in_4;
+                const int d0  = (b * 4 + sub) * 8;
+                fa_store_v_4rows<BN>(KV_lds, d0, g,
+                    fa_dequant_q8_0_pair(d0_r, q_r0_0, q_r0_1),
+                    fa_dequant_q8_0_pair(d1_r, q_r1_0, q_r1_1),
+                    fa_dequant_q8_0_pair(d2_r, q_r2_0, q_r2_1),
+                    fa_dequant_q8_0_pair(d3_r, q_r3_0, q_r3_1));
             } else {
                 constexpr int chunks_per_row = D / 8;
                 constexpr int row_groups = BN / 4;
@@ -890,11 +976,17 @@ static void ggml_cuda_flash_attn_ext_rdna_wmma(ggml_backend_cuda_context & ctx, 
     const int eff_kv = (maskless_causal && !causal_start_ptr && causal_start_imm >= 0)
         ? std::min(S_kv, causal_start_imm + nq)
         : S_kv;
-    const int target_blocks = (eff_kv >= 16384) ? 256 : 128;
+    static const int max_splits_env = []() {
+        const char * e = std::getenv("LUCE_FA_MAX_SPLITS");
+        return e ? std::max(1, std::atoi(e)) : 0;
+    }();
+    const int default_max_splits = (eff_kv >= 65536) ? 128 : ((eff_kv >= 16384) ? 64 : 32);
+    const int max_splits = (max_splits_env > 0) ? max_splits_env : default_max_splits;
+    const int target_blocks = (eff_kv >= 65536) ? 512 : ((eff_kv >= 16384) ? 256 : 128);
     if (base_blocks < target_blocks && eff_kv >= 512) {
         int want = (target_blocks + base_blocks - 1) / base_blocks;
         int max_by_kv = std::max(1, eff_kv / (D == 256 ? 128 : 256));
-        num_splits = std::max(1, std::min({want, max_by_kv, 32}));
+        num_splits = std::max(1, std::min({want, max_by_kv, max_splits}));
     } else if (base_blocks <= 8 && eff_kv >= 128) {
         int want = (64 + base_blocks - 1) / base_blocks;
         int max_by_kv = std::max(1, eff_kv / 64);
@@ -952,10 +1044,19 @@ static void ggml_cuda_flash_attn_ext_rdna_wmma(ggml_backend_cuda_context & ctx, 
     };
 
     if (D == 128) {
+        static const bool force_bn32 = std::getenv("LUCE_FA_D128_Q8_BN32") != nullptr &&
+                                       std::getenv("LUCE_FA_D128_Q8_BN32")[0] != '0';
+        const bool use_bn64 = GGML_CUDA_CC_IS_RDNA4(ggml_cuda_info().devices[ctx.device].cc) && !force_bn32;
         if (!q8 && !sc) dispatch_cm(std::integral_constant<int,128>{}, std::integral_constant<int,32>{}, std::integral_constant<int,1>{}, std::false_type{}, std::false_type{});
         if (!q8 &&  sc) dispatch_cm(std::integral_constant<int,128>{}, std::integral_constant<int,32>{}, std::integral_constant<int,1>{}, std::false_type{}, std::true_type{});
-        if ( q8 && !sc) dispatch_cm(std::integral_constant<int,128>{}, std::integral_constant<int,32>{}, std::integral_constant<int,1>{}, std::true_type{},  std::false_type{});
-        if ( q8 &&  sc) dispatch_cm(std::integral_constant<int,128>{}, std::integral_constant<int,32>{}, std::integral_constant<int,1>{}, std::true_type{},  std::true_type{});
+        if ( q8 && !sc) {
+            if (use_bn64) dispatch_cm(std::integral_constant<int,128>{}, std::integral_constant<int,64>{}, std::integral_constant<int,1>{}, std::true_type{}, std::false_type{});
+            else          dispatch_cm(std::integral_constant<int,128>{}, std::integral_constant<int,32>{}, std::integral_constant<int,1>{}, std::true_type{}, std::false_type{});
+        }
+        if ( q8 &&  sc) {
+            if (use_bn64) dispatch_cm(std::integral_constant<int,128>{}, std::integral_constant<int,64>{}, std::integral_constant<int,1>{}, std::true_type{}, std::true_type{});
+            else          dispatch_cm(std::integral_constant<int,128>{}, std::integral_constant<int,32>{}, std::integral_constant<int,1>{}, std::true_type{}, std::true_type{});
+        }
     } else {
         if (!q8 && !sc) dispatch_cm(std::integral_constant<int,256>{}, std::integral_constant<int,64>{}, std::integral_constant<int,2>{}, std::false_type{}, std::false_type{});
         if (!q8 &&  sc) dispatch_cm(std::integral_constant<int,256>{}, std::integral_constant<int,64>{}, std::integral_constant<int,2>{}, std::false_type{}, std::true_type{});

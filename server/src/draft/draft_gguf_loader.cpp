@@ -869,6 +869,88 @@ bool load_draft_gguf(const std::string & path,
         }
     }
 
+    // Optional stacked Q|K|V and zero-copy K|V alias buffers for drafter GEMM fusion.
+    {
+        static const bool stack_enabled = []() {
+            const char * e = std::getenv("LUCE_DRAFT_STACK_WEIGHTS");
+            return !(e && e[0] == '0' && e[1] == ' ');
+        }();
+        bool can_stack = stack_enabled && out.n_layer > 0;
+        for (int il = 0; il < out.n_layer && can_stack; ++il) {
+            const DraftLayer & L = out.layers[(size_t)il];
+            if (!L.wq || !L.wk || !L.wv ||
+                L.wq->type != L.wk->type || L.wq->type != L.wv->type ||
+                L.wq->ne[0] != L.wk->ne[0] || L.wq->ne[0] != L.wv->ne[0] ||
+                !ggml_is_contiguous(L.wq) || !ggml_is_contiguous(L.wk) || !ggml_is_contiguous(L.wv)) {
+                can_stack = false;
+            }
+        }
+        if (can_stack) {
+            ggml_init_params sp{};
+            sp.mem_size = ggml_tensor_overhead() * (size_t)out.n_layer + 4096;
+            sp.no_alloc = true;
+            out.stack_ctx = ggml_init(sp);
+            if (out.stack_ctx) {
+                for (int il = 0; il < out.n_layer; ++il) {
+                    DraftLayer & L = out.layers[(size_t)il];
+                    ggml_tensor * qkv = ggml_new_tensor_2d(
+                        out.stack_ctx, L.wq->type, L.wq->ne[0],
+                        L.wq->ne[1] + L.wk->ne[1] + L.wv->ne[1]);
+                    char nm[64];
+                    std::snprintf(nm, sizeof(nm), "blk.%d.attn_qkv.weight", il);
+                    ggml_set_name(qkv, nm);
+                    L.w_qkv = qkv;
+                }
+                out.stack_buf = ggml_backend_alloc_ctx_tensors(out.stack_ctx, backend);
+            }
+            if (out.stack_buf) {
+                std::vector<uint8_t> tmp_q, tmp_k, tmp_v;
+                int n_qkv = 0, n_kv = 0;
+                ggml_init_params ap{};
+                ap.mem_size = ggml_tensor_overhead() * (size_t)out.n_layer + 4096;
+                ap.no_alloc = true;
+                out.stack_alias_ctx = ggml_init(ap);
+                ggml_backend_buffer_type_t buft = ggml_backend_buffer_get_type(out.stack_buf);
+                for (int il = 0; il < out.n_layer; ++il) {
+                    DraftLayer & L = out.layers[(size_t)il];
+                    const size_t sz_q = ggml_nbytes(L.wq);
+                    const size_t sz_k = ggml_nbytes(L.wk);
+                    const size_t sz_v = ggml_nbytes(L.wv);
+                    tmp_q.resize(sz_q);
+                    tmp_k.resize(sz_k);
+                    tmp_v.resize(sz_v);
+                    ggml_backend_tensor_get(L.wq, tmp_q.data(), 0, sz_q);
+                    ggml_backend_tensor_get(L.wk, tmp_k.data(), 0, sz_k);
+                    ggml_backend_tensor_get(L.wv, tmp_v.data(), 0, sz_v);
+                    ggml_backend_tensor_set(L.w_qkv, tmp_q.data(), 0, sz_q);
+                    ggml_backend_tensor_set(L.w_qkv, tmp_k.data(), sz_q, sz_k);
+                    ggml_backend_tensor_set(L.w_qkv, tmp_v.data(), sz_q + sz_k, sz_v);
+                    n_qkv++;
+                    if (out.stack_alias_ctx) {
+                        ggml_tensor * kv = ggml_new_tensor_2d(
+                            out.stack_alias_ctx, L.wk->type, L.wk->ne[0],
+                            L.wk->ne[1] + L.wv->ne[1]);
+                        if (ggml_backend_buft_get_alloc_size(buft, kv) == ggml_nbytes(kv) &&
+                            ggml_backend_tensor_alloc(
+                                out.stack_buf, kv,
+                                (char *)L.w_qkv->data + sz_q) == GGML_STATUS_SUCCESS) {
+                            char nm[64];
+                            std::snprintf(nm, sizeof(nm), "blk.%d.attn_kv.weight", il);
+                            ggml_set_name(kv, nm);
+                            L.w_kv = kv;
+                            n_kv++;
+                        }
+                    }
+                }
+                std::fprintf(stderr, "[draft GGUF] weight stacks: Q|K|V %d/%d, K|V %d/%d\n",
+                             n_qkv, out.n_layer, n_kv, out.n_layer);
+            } else {
+                if (out.stack_ctx) { ggml_free(out.stack_ctx); out.stack_ctx = nullptr; }
+                for (DraftLayer & L : out.layers) { L.w_qkv = nullptr; L.w_kv = nullptr; }
+            }
+        }
+    }
+
     char summary[192];
     std::snprintf(summary, sizeof(summary),
         "draft GGUF loaded: %" PRId64 " tensors, %.2f GiB on GPU",
