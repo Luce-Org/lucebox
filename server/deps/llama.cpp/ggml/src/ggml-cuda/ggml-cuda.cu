@@ -8799,6 +8799,35 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
                         }
                     }
 
+                    // Fused Q4_K small_m_qgemm + argmax (Muse greedy lm_head).
+                    if (node->op == GGML_OP_MUL_MAT && node->ne[0] >= 16384 && node->ne[1] >= 9 && node->ne[1] <= 32) {
+                        const int cc_smq = ggml_cuda_info().devices[cuda_ctx->device].cc;
+                        int outs_am[] = { i + 1 };
+                        if (ggml_can_fuse_subgraph(cgraph, i, { GGML_OP_MUL_MAT, GGML_OP_ARGMAX }, { i + 1 }) &&
+                            cgraph->nodes[i+1]->src[0] == node &&
+                            ggml_cuda_small_m_qgemm_argmax_supported(cc_smq, node->src[0], node->src[1], cgraph->nodes[i+1]) &&
+                            ggml_cuda_check_fusion_memory_ranges(cgraph, i, 2, outs_am, 1)) {
+                            ggml_cuda_small_m_qgemm_argmax(*cuda_ctx, node->src[0], node->src[1], cgraph->nodes[i+1]);
+                            i += 1;
+                            continue;
+                        }
+                        int outs_sc[] = { i + 3 };
+                        if (ggml_can_fuse_subgraph(cgraph, i,
+                                { GGML_OP_MUL_MAT, GGML_OP_SCALE, GGML_OP_UNARY, GGML_OP_SCALE }, { i + 3 }) &&
+                            ggml_get_unary_op(cgraph->nodes[i+2]) == GGML_UNARY_OP_TANH &&
+                            cgraph->nodes[i+1]->src[0] == node &&
+                            cgraph->nodes[i+2]->src[0] == cgraph->nodes[i+1] &&
+                            cgraph->nodes[i+3]->src[0] == cgraph->nodes[i+2] &&
+                            ggml_cuda_small_m_qgemm_softcap_supported(cc_smq, node->src[0], node->src[1], cgraph->nodes[i+3]) &&
+                            ggml_cuda_check_fusion_memory_ranges(cgraph, i, 4, outs_sc, 1)) {
+                            const float pre_scale  = ggml_get_op_params_f32(cgraph->nodes[i+1], 0);
+                            const float post_scale = ggml_get_op_params_f32(cgraph->nodes[i+3], 0);
+                            ggml_cuda_small_m_qgemm_softcap(*cuda_ctx, node->src[0], node->src[1], cgraph->nodes[i+3], pre_scale, post_scale);
+                            i += 3;
+                            continue;
+                        }
+                    }
+
                     fused_mul_mat_vec = false;
                     fused_node_count = 0;
 

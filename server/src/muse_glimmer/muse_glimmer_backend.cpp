@@ -875,14 +875,15 @@ bool MuseGlimmerBackend::do_step(const float * embed, int n_tokens, int kv_start
             ggml_tensor * normed_out = mg_norm_mul(ctx, last_hidden, w_.out_norm, kPreNormEps, norm_unfused);
             ggml_tensor * logits = ggml_mul_mat(ctx, w_.output, normed_out);
             if (out_mode != MuseStepOutputMode::AllArgmax) {
-                if (w_.logit_scale != 1.0f) logits = ggml_scale(ctx, logits, w_.logit_scale);
                 if (w_.softcap > 0.0f) {
-                    logits = ggml_scale(ctx, logits, 1.0f / w_.softcap);
+                    logits = ggml_scale(ctx, logits, w_.logit_scale / w_.softcap);
                     logits = ggml_tanh(ctx, logits);
                     logits = ggml_scale(ctx, logits, w_.softcap);
+                } else if (w_.logit_scale != 1.0f) {
+                    logits = ggml_scale(ctx, logits, w_.logit_scale);
                 }
+                ggml_set_output(logits);
             }
-            ggml_set_output(logits);
             ggml_set_name(logits, "logits");
             built->logits = logits;
             if (out_mode == MuseStepOutputMode::AllArgmax) {
@@ -1047,7 +1048,7 @@ bool MuseGlimmerBackend::do_step(const float * embed, int n_tokens, int kv_start
             const char * e = std::getenv("LUCE_MUSE_SMQ_Q4K");
             return !(e && e[0] == '0' && e[1] == '\0');
         }();
-        const bool smq_on = muse_smq_on && n_tokens >= 9 && n_tokens <= 16;
+        const bool smq_on = muse_smq_on && n_tokens >= 9 && n_tokens <= 32;
         if (smq_on) ggml_backend_cuda_set_small_m_qgemm_q4k_scope(true);
         st = ggml_backend_graph_compute(backend_, sg->gf);
         if (smq_on) ggml_backend_cuda_set_small_m_qgemm_q4k_scope(false);
