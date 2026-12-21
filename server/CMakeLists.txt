@@ -2020,6 +2020,10 @@ if(LUCE_TESTS)
             set_source_files_properties(test/unit/test_luce_lutvq_gpu.cpp PROPERTIES LANGUAGE CUDA)
             set_target_properties(test_luce_lutvq_gpu PROPERTIES CUDA_ARCHITECTURES "${_luce_archs}")
         endif()
+        if((LUCE_GPU_BACKEND STREQUAL "cuda" AND GGML_CUDA_GRAPHS) OR
+           (LUCE_GPU_BACKEND STREQUAL "hip" AND GGML_HIP_GRAPHS))
+            target_compile_definitions(test_luce_lutvq_gpu PRIVATE GGML_TEST_GRAPHS_ENABLED=1)
+        endif()
         target_include_directories(test_luce_lutvq_gpu PRIVATE
             ${LUCE_SRC_INCLUDE_DIRS}
             ${CMAKE_CURRENT_SOURCE_DIR}/deps/llama.cpp/ggml/include

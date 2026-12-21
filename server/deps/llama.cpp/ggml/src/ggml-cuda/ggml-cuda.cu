@@ -909,6 +909,21 @@ const ggml_cuda_device_info & ggml_cuda_info() {
 // #define DEBUG_CUDA_MALLOC
 
 // buffer pool for cuda (legacy)
+// Forward declarations for capture-quiescence coordination used by legacy/VMM pools.
+static std::mutex ggml_cuda_lock;
+static std::condition_variable ggml_cuda_lock_cv;
+static std::atomic<int> ggml_cuda_lock_counter{0};
+static int ggml_cuda_capture_blockers = 0;
+static thread_local int ggml_cuda_thread_capture_depth = 0;
+static std::atomic<void (*)(void *)> g_lutvq_pre_launch_hook{nullptr};
+static std::atomic<void *> g_lutvq_pre_launch_hook_ctx{nullptr};
+static thread_local size_t g_lutvq_graph_retries = 0;
+
+// Thrown internally when a pool expansion or OOM trim is required during an active
+// stream capture so ggml_cuda_graph_evaluate_and_capture can abandon capture cleanly
+// and restart eagerly (outside capture) before any device sync / cuMem* / cudaFree.
+struct ggml_cuda_capture_abort_retry {};
+
 struct ggml_cuda_pool_leg : public ggml_cuda_pool {
     // Free buffers keyed by size. alloc() takes the smallest cached buffer
     // that fits when it is not much larger than the request (serves() below),
@@ -938,6 +953,7 @@ struct ggml_cuda_pool_leg : public ggml_cuda_pool {
     int device;
     std::multimap<size_t, void *> free_buffers;
     size_t pool_size = 0;
+    std::atomic<uint64_t> reclaim_gen{0};
 
     explicit ggml_cuda_pool_leg(int device) :
         device(device) {
@@ -969,6 +985,12 @@ struct ggml_cuda_pool_leg : public ggml_cuda_pool {
         ggml_cuda_set_device(device);
         cudaError_t err = ggml_cuda_device_malloc(&ptr, look_ahead_size, device);
         if (err != cudaSuccess) {
+            if (ggml_cuda_thread_capture_depth > 0) {
+                // Never call trim()/cudaFree() during an active capture: abandon
+                // capture cleanly and restart eagerly so OOM reclaim runs safely.
+                (void) cudaGetLastError();
+                throw ggml_cuda_capture_abort_retry{};
+            }
             const size_t owned = pool_size;
             const bool   retry = !free_buffers.empty();
             size_t       cached = 0;
@@ -1003,25 +1025,46 @@ struct ggml_cuda_pool_leg : public ggml_cuda_pool {
             free_buffers.emplace(size, ptr);
             return;
         }
+        // Pool full: never physically cudaFree during an active capture; when
+        // outside a direct capture, exclude concurrent capture admission across
+        // cudaFree so another thread cannot start capturing mid-reclaim.
+        if (ggml_cuda_thread_capture_depth > 0) {
+            free_buffers.emplace(size, ptr);
+            return;
+        }
+        ggml_cuda_capture_quiesce_enter();
         GGML_LOG_DEBUG(GGML_CUDA_NAME " buffer pool full, increase MAX_CUDA_BUFFERS\n");
         ggml_cuda_set_device(device);
+        reclaim_gen.fetch_add(1, std::memory_order_acq_rel);
         CUDA_CHECK(cudaFree(ptr));
         pool_size -= size;
+        ggml_cuda_capture_quiesce_exit();
     }
 
     bool is_legacy() const override {
         return true;
     }
 
+    uint64_t reclaim_generation() const override {
+        return reclaim_gen.load(std::memory_order_acquire);
+    }
+
     size_t trim() override {
+        if (free_buffers.empty()) {
+            return 0;
+        }
+        GGML_ASSERT(ggml_cuda_thread_capture_depth == 0 && "trim() must not run during active graph capture");
+        ggml_cuda_capture_quiesce_enter();
         ggml_cuda_set_device(device);
         size_t freed = 0;
+        reclaim_gen.fetch_add(1, std::memory_order_acq_rel);
         for (auto & entry : free_buffers) {
             CUDA_CHECK(cudaFree(entry.second));
             freed += entry.first;
             pool_size -= entry.first;
         }
         free_buffers.clear();
+        ggml_cuda_capture_quiesce_exit();
         return freed;
     }
 };
@@ -1067,11 +1110,23 @@ struct ggml_cuda_pool_vmm : public ggml_cuda_pool {
         size_t avail = pool_size - pool_used;
 
         if (size > avail) {
+            if (ggml_cuda_thread_capture_depth > 0) {
+                // VMM extension requires cudaDeviceSynchronize() + cuMem*, which
+                // CUDA prohibits during active stream capture. Abandon capture
+                // cleanly and restart eagerly so extension runs outside capture.
+                throw ggml_cuda_capture_abort_retry{};
+            }
             // round up to the next multiple of the granularity
             size_t reserve_size = size - avail;
             reserve_size = granularity * ((reserve_size + granularity - 1) / granularity);
 
             GGML_ASSERT(pool_size + reserve_size <= CUDA_POOL_VMM_MAX_SIZE);
+
+            // Quiesce active graph captures on other backends before calling
+            // cudaDeviceSynchronize() + cuMem* so VMM extension never invalidates
+            // another backend's active capture on the same GPU.
+            ggml_cuda_capture_quiesce_enter();
+            ggml_cuda_set_device(device);
 
             // Pool extension via cuMem* must run with the device idle. Without
             // this sync, cuMemSetAccess below can fire while previously-queued
@@ -1130,6 +1185,8 @@ struct ggml_cuda_pool_vmm : public ggml_cuda_pool {
             // add to the pool
             pool_size += reserve_size;
 
+            ggml_cuda_capture_quiesce_exit();
+
             //printf("cuda pool[%d]: size increased to %llu MB (reserved %llu MB)\n",
             //       device, (unsigned long long) (pool_size/1024/1024),
             //       (unsigned long long) (reserve_size/1024/1024));
@@ -1184,45 +1241,35 @@ std::unique_ptr<ggml_cuda_pool> ggml_backend_cuda_context::new_pool_for_device(i
 // destroying a cuBLAS handle while a graph is being captured in a different thread can result in a CUDA error
 // this lock is used to ensure that no cuBLAS handle is destroyed while a graph is being captured
 
-static std::mutex ggml_cuda_lock;
-static std::condition_variable ggml_cuda_lock_cv;
-static std::atomic<int> ggml_cuda_lock_counter;
-
 #if defined(GGML_USE_HIP) && defined(USE_CUDA_GRAPH)
 static void ggml_cuda_tail_realize(ggml_backend_cuda_context * ctx, const ggml_cuda_copy_desc * descs, int n);
-// Contexts whose capture stays open for a tail (ggml_cuda_graph_evaluate_and_capture), with the thread that opened it.
-// The capture holds ggml_cuda_lock_counter until it ends, so a context destroyed on that thread ends them first instead
-// of waiting on itself (a forward that failed between the evaluation and its hop leaves one open). One list for every
-// thread, so a context freed on another thread than its opener's still leaves it.
-struct ggml_cuda_tail_open_entry {
-    ggml_backend_cuda_context * ctx;
-    std::thread::id opener;
-};
-static std::mutex ggml_cuda_tail_open_mutex;
-static std::vector<ggml_cuda_tail_open_entry> ggml_cuda_tail_open;
-
-static void ggml_cuda_tail_open_add(ggml_backend_cuda_context * ctx) {
-    std::lock_guard<std::mutex> lock(ggml_cuda_tail_open_mutex);
-    ggml_cuda_tail_open.push_back({ ctx, std::this_thread::get_id() });
-}
-
-static void ggml_cuda_tail_open_remove(ggml_backend_cuda_context * ctx) {
-    std::lock_guard<std::mutex> lock(ggml_cuda_tail_open_mutex);
-    ggml_cuda_tail_open.erase(std::remove_if(ggml_cuda_tail_open.begin(), ggml_cuda_tail_open.end(),
-                                             [ctx](const ggml_cuda_tail_open_entry & e) { return e.ctx == ctx; }),
-                              ggml_cuda_tail_open.end());
-}
-
-// The contexts this thread opened, newest first.
-static std::vector<ggml_backend_cuda_context *> ggml_cuda_tail_open_mine() {
-    std::lock_guard<std::mutex> lock(ggml_cuda_tail_open_mutex);
-    std::vector<ggml_backend_cuda_context *> mine;
-    for (auto it = ggml_cuda_tail_open.rbegin(); it != ggml_cuda_tail_open.rend(); ++it) {
-        if (it->opener == std::this_thread::get_id()) mine.push_back(it->ctx);
-    }
-    return mine;
-}
 #endif
+
+void ggml_cuda_capture_quiesce_enter() {
+    // Stream captures are always closed before graph_compute returns (including
+    // deferred HIP copy-tail graphs, which close with a patchable empty tail), so
+    // ggml_cuda_lock_counter is only > 0 during synchronous op capture and always
+    // drains without waiting on any other backend or thread.
+    std::unique_lock<std::mutex> lock(ggml_cuda_lock);
+    ++ggml_cuda_capture_blockers;
+    ggml_cuda_lock_cv.wait(lock, []{ return ggml_cuda_lock_counter.load(std::memory_order_relaxed) == 0; });
+}
+
+void ggml_cuda_capture_quiesce_exit() {
+    std::lock_guard<std::mutex> lock(ggml_cuda_lock);
+    if (--ggml_cuda_capture_blockers == 0) {
+        ggml_cuda_lock_cv.notify_all();
+    }
+}
+
+extern "C" void ggml_backend_cuda_set_lutvq_pre_launch_test_hook(void (*hook)(void *), void * user_data) {
+    g_lutvq_pre_launch_hook_ctx.store(user_data, std::memory_order_release);
+    g_lutvq_pre_launch_hook.store(hook, std::memory_order_release);
+}
+
+extern "C" size_t ggml_backend_cuda_get_lutvq_graph_retry_count(void) {
+    return g_lutvq_graph_retries;
+}
 
 // Raises the idle hold's flag (pinned host memory its kernel polls; ggml_backend_cuda_hold) after the host's earlier
 // writes: a release fence and a volatile store, which every host compiler takes (MSVC has no __atomic builtins).
@@ -1233,11 +1280,7 @@ static void ggml_cuda_hold_store(int * flag, int value) {
 
 ggml_backend_cuda_context::~ggml_backend_cuda_context() {
 #if defined(GGML_USE_HIP) && defined(USE_CUDA_GRAPH)
-    for (ggml_backend_cuda_context * open : ggml_cuda_tail_open_mine()) {
-        ggml_cuda_tail_realize(open, nullptr, 0);
-    }
     ggml_cuda_tail_realize(this, nullptr, 0);
-    ggml_cuda_tail_open_remove(this);
     if (tail_event != nullptr || !tail_retired.empty()) {
         // A launched graph may still record tail_event, and a retired instance may still be queued.
         ggml_cuda_set_device(device);
@@ -1251,16 +1294,21 @@ ggml_backend_cuda_context::~ggml_backend_cuda_context() {
         CUDA_CHECK(cudaEventDestroy(tail_event));
     }
 #endif
-    std::unique_lock<std::mutex> lock(ggml_cuda_lock);
-    ggml_cuda_lock_cv.wait(lock, []{ return ggml_cuda_lock_counter.load(std::memory_order_relaxed) == 0; });
-
     // Memo entries own allocations from pools that are destroyed before the
-    // memo vector by member destruction order. Release them while the pools
-    // are still alive, preserving the LIFO discipline required by VMM pools.
+    // memo vectors by member destruction order. Release them while the pools
+    // are still alive, preserving VMM LIFO order, and BEFORE locking
+    // ggml_cuda_lock: when a legacy pool holds >= MAX_BUFFERS cached blocks,
+    // pool::free() enters ggml_cuda_capture_quiesce_enter(), which acquires
+    // ggml_cuda_lock (and excludes concurrent captures across cudaFree).
+    while (!luce_glue_q8.empty()) {
+        luce_glue_q8.pop_back();
+    }
     while (!luce_q8_memo.empty()) {
         luce_q8_memo.pop_back();
     }
-    luce_glue_q8.clear();
+
+    std::unique_lock<std::mutex> lock(ggml_cuda_lock);
+    ggml_cuda_lock_cv.wait(lock, []{ return ggml_cuda_lock_counter.load(std::memory_order_relaxed) == 0; });
     if (ds4_hc_barrier != nullptr) {
         ggml_cuda_set_device(device);
         CUDA_CHECK(cudaFree(ds4_hc_barrier));
@@ -1319,6 +1367,13 @@ ggml_backend_cuda_context::~ggml_backend_cuda_context() {
         }
         if (cublas_handles[i] != nullptr) {
             CUBLAS_CHECK(cublasDestroy(cublas_handles[i]));
+        }
+    }
+    // Destroy device pools under ggml_cuda_lock (with lock_counter == 0) so
+    // cudaFree / cuMemUnmap cannot race with another backend's graph capture.
+    for (int i = 0; i < GGML_CUDA_MAX_DEVICES; ++i) {
+        for (int j = 0; j < GGML_CUDA_MAX_STREAMS; ++j) {
+            pools[i][j].reset();
         }
     }
 }
@@ -3982,6 +4037,14 @@ static void ggml_cuda_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tensor
         return;
     }
 
+    if (src0->type == GGML_TYPE_LUCE_LUTVQ) {
+        GGML_ASSERT(!split && "LUCE_LUTVQ does not support split buffers");
+        GGML_ASSERT(!grouped_src && "LUCE_LUTVQ has no grouped-source path");
+        if (ggml_cuda_lutvq_mul_mat(ctx, src0, src1, dst)) {
+            return;
+        }
+    }
+
 #if defined(GGML_USE_HIP)
     {
         const void * sh = ggml_cuda_mul_mat_bf16_shadow(src0, src1, dst);
@@ -5662,7 +5725,6 @@ static void ggml_cuda_tail_realize(ggml_backend_cuda_context * ctx, const ggml_c
     ctx->tail_graph     = nullptr;
     ggml_cuda_set_device(ctx->device);
     if (capturing) {
-        ggml_cuda_tail_open_remove(ctx);
         ggml_cuda_tail_end_capture(ctx, graph, descs, n);
     } else if (n != graph->tail_n || (n > 0 && memcmp(graph->tail_descs, descs, n * sizeof(*descs)) != 0)) {
         // The instance's last launch may still be queued. Its tail recorded tail_event, which only later launches on
@@ -5674,6 +5736,9 @@ static void ggml_cuda_tail_realize(ggml_backend_cuda_context * ctx, const ggml_c
         CUDA_CHECK(hipGraphExecKernelNodeSetParams(graph->instance, graph->tail_node, &kp));
         ggml_cuda_tail_remember(graph, descs, n);
     }
+    GGML_ASSERT(!graph->has_lutvq && "LUT-VQ graphs must not use deferred copy tails");
+    GGML_ASSERT(graph->pool_reclaim_gen == ctx->pool_reclaim_generation() &&
+                "deferred copy-tail graph outlived legacy pool reclamation");
     CUDA_CHECK(cudaGraphLaunch(graph->instance, ctx->stream()));
     if (n > 0) {
         g_copy_tail_count.fetch_add(1, std::memory_order_relaxed);
@@ -6357,11 +6422,12 @@ static bool ggml_cuda_graph_check_compability(ggml_cgraph * cgraph) {
             use_cuda_graph = false;
         }
 
-        // LUT-VQ (qtype 108) reads companion slabs from a mutable side registry.
-        // Keep graphs touching LUT-VQ weights eager until registry generations
-        // are tracked in the graph cache so re-registration/teardown cannot
-        // leave stale companion addresses in a cached graph.
-        if (node->src[0] && node->src[0]->type == GGML_TYPE_LUCE_LUTVQ) {
+        // LUT-VQ (qtype 108) reads companion slabs from a side registry tracked
+        // via ggml_cuda_lutvq_registry_generation(). Decode/verify MUL_MAT_ID
+        // graphs are stream-sync-free and safe to capture; keep non-MMID LUT-VQ
+        // ops (e.g. sliced MUL_MAT) eager.
+        if (node->src[0] && node->src[0]->type == GGML_TYPE_LUCE_LUTVQ &&
+            node->op != GGML_OP_MUL_MAT_ID) {
             use_cuda_graph = false;
         }
 
@@ -6398,16 +6464,21 @@ static bool ggml_cuda_graph_check_compability(ggml_cgraph * cgraph) {
                 node->src[1]->ne[2] <= ggml_cuda_ds4_mix_mmv_max_tokens &&
                 (is_mmid_105 ? ggml_cuda_rocmfp3_mix_registered(node->src[0]->data)
                              : ggml_cuda_rocmfp2_mix_registered(node->src[0]->data));
+            const bool is_mmid_lutvq = node->src[0]->type == GGML_TYPE_LUCE_LUTVQ;
+            const bool mmid_lutvq_ok =
+                is_mmid_lutvq &&
+                node->src[1]->ne[2] <= LUTVQ_GRAPH_MAX_TOKENS &&
+                ggml_cuda_lutvq_supports_op(ggml_cuda_get_device(), node);
             if (mmid_telemetry) {
                 std::fprintf(stderr,
                     "[dflash-mmid] event=graph name=%s type=%s ne11=%lld width=%lld "
-                    "mmvq_max=%d mmvq_ok=%d mmq_ok=%d rocmfp3_ok=%d node_eligible=%d\n",
+                    "mmvq_max=%d mmvq_ok=%d mmq_ok=%d rocmfp3_ok=%d lutvq_ok=%d node_eligible=%d\n",
                     node->name, ggml_type_name(node->src[0]->type),
                     (long long) node->src[1]->ne[1], (long long) node->ne[2],
-                    mmvq_mmid_max, mmid_mmvq_ok, mmid_mmq_ok, mmid_rocmfp3_ok,
-                    mmid_mmvq_ok || mmid_mmq_ok || mmid_rocmfp3_ok);
+                    mmvq_mmid_max, mmid_mmvq_ok, mmid_mmq_ok, mmid_rocmfp3_ok, mmid_lutvq_ok,
+                    mmid_mmvq_ok || mmid_mmq_ok || mmid_rocmfp3_ok || mmid_lutvq_ok);
             }
-            if (!mmid_mmvq_ok && !mmid_mmq_ok && !mmid_rocmfp3_ok) {
+            if (!mmid_mmvq_ok && !mmid_mmq_ok && !mmid_rocmfp3_ok && !mmid_lutvq_ok) {
                 // under these conditions, the mul_mat_id operation will need to synchronize the stream, so we cannot use CUDA graphs
                 // TODO: figure out a way to enable for larger batch sizes, without hurting performance
                 // ref: https://github.com/ggml-org/llama.cpp/pull/18958
@@ -6438,13 +6509,41 @@ static bool ggml_cuda_graph_update_required(ggml_backend_cuda_context * cuda_ctx
     const void * graph_key = ggml_cuda_graph_get_key(cgraph);
     ggml_cuda_graph * graph = cuda_ctx->cuda_graph(graph_key);
 
-    if (cgraph->uid != 0 &&
+    bool has_lutvq = false;
+    for (int i = 0; i < cgraph->n_nodes && !has_lutvq; ++i) {
+        for (int s = 0; s < GGML_MAX_SRC; ++s) {
+            if (cgraph->nodes[i]->src[s] && cgraph->nodes[i]->src[s]->type == GGML_TYPE_LUCE_LUTVQ) {
+                has_lutvq = true;
+                break;
+            }
+        }
+    }
+
+    const uint64_t cur_pool_gen  = cuda_ctx->pool_reclaim_generation();
+    const uint64_t cur_lutvq_gen = ggml_cuda_lutvq_registry_generation();
+    const bool pool_gen_changed  = graph->pool_reclaim_gen != cur_pool_gen;
+    const bool lutvq_gen_changed = (has_lutvq || graph->has_lutvq) &&
+                                   graph->lutvq_registry_gen != cur_lutvq_gen;
+
+    if (!pool_gen_changed &&
+        !lutvq_gen_changed &&
+        cgraph->uid != 0 &&
         cgraph->uid == graph->uid) {
         GGML_ASSERT((int)graph->node_props.size() == cgraph->n_nodes);
         return false;
     }
 
+    if (pool_gen_changed) {
+        res = true;
+        graph->pool_reclaim_gen = cur_pool_gen;
+    }
+    if (lutvq_gen_changed) {
+        res = true;
+        graph->lutvq_registry_gen = cur_lutvq_gen;
+    }
+
     graph->uid = cgraph->uid;
+    graph->has_lutvq = has_lutvq;
 
     // Check if the graph size has changed
     if ((int)graph->node_props.size() != cgraph->n_nodes) {
@@ -8634,7 +8733,7 @@ static int ggml_cuda_try_batch_copies(ggml_cgraph * cgraph, int i, int device, c
     return last;
 }
 
-static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, const bool use_cuda_graph, const bool cuda_graph_update_required, const void * graph_key) {
+static bool ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, const bool use_cuda_graph, const bool cuda_graph_update_required, const void * graph_key) {
     bool graph_evaluated_or_captured = false;
 
     // flag used to determine whether it is an integrated_gpu
@@ -8668,6 +8767,7 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
         // Only perform the graph execution if CUDA graphs are not enabled, or we are capturing the graph.
         // With the use of CUDA graphs, the execution will be performed by the graph launch.
         if (!use_cuda_graph || cuda_graph_update_required) {
+            try {
             [[maybe_unused]] int prev_i = 0;
 
             if (stream_ctx.concurrent_events.size() > 0) {
@@ -9550,17 +9650,74 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
             // Q8 memo entries never outlive the evaluation that made them
             // (unconditional: a test may turn the memo off between graphs).
             ggml_cuda_glue_q8_memo_clear(*cuda_ctx);
+            } catch (const ggml_cuda_capture_abort_retry &) {
+                // VMM pool growth or legacy OOM trim was needed mid-capture: abandon
+                // the open stream capture cleanly and signal ggml_backend_cuda_graph_compute
+                // to restart on the eager path (attempt = 1) outside capture.
+                // Select stream 0 BEFORE joining forked streams so cuda_ctx->stream()
+                // targets the origin capture stream rather than a worker stream.
+                cuda_ctx->curr_stream_no = 0;
+                if (is_concurrent_event_active && concurrent_event) {
+                    for (int s = 1; s <= concurrent_event->n_streams; ++s) {
+                        cudaStream_t st = cuda_ctx->stream(cuda_ctx->device, s);
+                        (void) cudaEventRecord(concurrent_event->join_events[s - 1], st);
+                        (void) cudaStreamWaitEvent(cuda_ctx->stream(), concurrent_event->join_events[s - 1]);
+                    }
+                    is_concurrent_event_active = false;
+                    concurrent_event = nullptr;
+                }
+                cuda_ctx->luce_glue_graph = nullptr;
+                cuda_ctx->luce_glue_node = -1;
+                ggml_cuda_glue_q8_memo_clear(*cuda_ctx);
+                while (!cuda_ctx->luce_q8_memo.empty()) {
+                    cuda_ctx->luce_q8_memo.pop_back();
+                }
+#ifdef USE_CUDA_GRAPH
+                cudaGraph_t discarded = nullptr;
+                const cudaError_t end_err = cudaStreamEndCapture(cuda_ctx->stream(), &discarded);
+                if (end_err != cudaSuccess) {
+                    (void) cudaGetLastError();
+                }
+                if (discarded != nullptr) {
+                    CUDA_CHECK(cudaGraphDestroy(discarded));
+                }
+                cudaStreamCaptureStatus cap_status = cudaStreamCaptureStatusNone;
+                CUDA_CHECK(cudaStreamIsCapturing(cuda_ctx->stream(), &cap_status));
+                GGML_ASSERT(cap_status == cudaStreamCaptureStatusNone);
+#if defined(GGML_USE_HIP)
+                GGML_ASSERT(end_err == cudaSuccess || end_err == hipErrorStreamCaptureInvalidated);
+#elif !defined(GGML_USE_MUSA)
+                GGML_ASSERT(end_err == cudaSuccess || end_err == cudaErrorStreamCaptureInvalidated);
+#endif
+                --ggml_cuda_thread_capture_depth;
+                {
+                    std::lock_guard<std::mutex> lock(ggml_cuda_lock);
+                    if (ggml_cuda_lock_counter.fetch_sub(1, std::memory_order_relaxed) == 1) {
+                        ggml_cuda_lock_cv.notify_all();
+                    }
+                }
+                ggml_cuda_graph * graph = cuda_ctx->cuda_graph(graph_key);
+                graph->warmup_complete = false;
+                graph->replay_streak = 0;
+#endif
+                return false;
+            }
         }
 
 #ifdef USE_CUDA_GRAPH
         ggml_cuda_graph * graph = cuda_ctx->cuda_graph(graph_key);
         if (use_cuda_graph && cuda_graph_update_required) { // End CUDA graph capture
 #if defined(GGML_USE_HIP)
-            if (graph->tail_seen) {
-                // The capture stays open for the tail (ggml_cuda_tail_realize ends it and launches).
+            if (graph->tail_seen && !graph->has_lutvq &&
+                graph->pool_reclaim_gen == cuda_ctx->pool_reclaim_generation()) {
+                // End capture immediately with a patchable empty tail so NO stream
+                // capture stays open across return of graph_compute (prevents any
+                // cross-thread capture-quiesce wait cycle or open-tail lifetime race).
+                // ggml_cuda_tail_realize() patches the tail node when hop copies arrive.
+                ggml_cuda_tail_end_capture(cuda_ctx, graph, nullptr, 0);
+                --ggml_cuda_thread_capture_depth;
                 cuda_ctx->tail_deferred = true;
-                cuda_ctx->tail_capturing = true;
-                ggml_cuda_tail_open_add(cuda_ctx);
+                cuda_ctx->tail_capturing = false;
                 cuda_ctx->tail_graph = graph;
                 graph_evaluated_or_captured = true;
                 continue;
@@ -9573,6 +9730,7 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
             }
 
             CUDA_CHECK(cudaStreamEndCapture(cuda_ctx->stream(), &graph->graph));
+            --ggml_cuda_thread_capture_depth;
             graph_evaluated_or_captured = true; // CUDA graph has been captured
 
             std::lock_guard<std::mutex> lock(ggml_cuda_lock);
@@ -9588,14 +9746,15 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
         ggml_cuda_graph * graph = cuda_ctx->cuda_graph(graph_key);
 #if defined(GGML_USE_HIP)
         if (cuda_ctx->tail_deferred) {
-            return;
+            return true;
         }
-        if (graph->tail_node != nullptr && !cuda_graph_update_required) {
+        if (graph->tail_node != nullptr && !cuda_graph_update_required && !graph->has_lutvq &&
+            graph->pool_reclaim_gen == cuda_ctx->pool_reclaim_generation()) {
             // A replay of a graph with a tail launches once the tail's copies are known.
             cuda_ctx->tail_deferred = true;
             cuda_ctx->tail_capturing = false;
             cuda_ctx->tail_graph = graph;
-            return;
+            return true;
         }
 #endif
         if (graph->instance == nullptr) { // Create executable graph from captured graph.
@@ -9604,13 +9763,58 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
         if (cuda_graph_update_required) { // Update graph executable
             ggml_cuda_graph_update_executable(cuda_ctx, graph_key);
         }
-        // Launch graph
-        CUDA_CHECK(cudaGraphLaunch(graph->instance, cuda_ctx->stream()));
+        // Optional one-shot test hook for deterministic post-capture / pre-launch invalidation tests.
+        if (graph->has_lutvq) {
+            if (auto * hook = g_lutvq_pre_launch_hook.exchange(nullptr, std::memory_order_acq_rel)) {
+                hook(g_lutvq_pre_launch_hook_ctx.load(std::memory_order_acquire));
+            }
+        }
+        // Launch graph. Verify no legacy pool reclaim invalidated captured temp
+        // pointers, and for LUT-VQ graphs re-check the registry generation under
+        // g_lutvq_mtx while submitting cudaGraphLaunch so concurrent replace or
+        // unregister cannot free slabs before this replay executes.
+        const bool pool_ok = graph->pool_reclaim_gen == cuda_ctx->pool_reclaim_generation();
+        bool gen_ok = pool_ok;
+        if (graph->has_lutvq) {
+            ggml_cuda_lutvq_registry_lock();
+            gen_ok = pool_ok && (graph->lutvq_registry_gen == ggml_cuda_lutvq_registry_generation());
+            if (gen_ok) {
+                CUDA_CHECK(cudaGraphLaunch(graph->instance, cuda_ctx->stream()));
+            }
+            ggml_cuda_lutvq_registry_unlock();
+        } else if (pool_ok) {
+            CUDA_CHECK(cudaGraphLaunch(graph->instance, cuda_ctx->stream()));
+        }
+        if (!gen_ok) {
+            // Generation mutated before launch: retire stale handles cleanly and
+            // signal ggml_backend_cuda_graph_compute to restart with full per-eval
+            // state reset (including Q8/MMB activation memos) on the eager path.
+            if (graph->has_lutvq) {
+                ++g_lutvq_graph_retries;
+            }
+            if (graph->instance != nullptr || graph->graph != nullptr) {
+                CUDA_CHECK(cudaStreamSynchronize(cuda_ctx->stream()));
+            }
+            if (graph->instance != nullptr) {
+                CUDA_CHECK(cudaGraphExecDestroy(graph->instance));
+                graph->instance = nullptr;
+            }
+            if (graph->graph != nullptr) {
+                CUDA_CHECK(cudaGraphDestroy(graph->graph));
+                graph->graph = nullptr;
+            }
+            graph->tail_node = nullptr;
+            graph->warmup_complete = false;
+            graph->replay_streak = 0;
+            graph->lutvq_registry_gen = 0;
+            return false;
+        }
 #else
         GGML_UNUSED(graph_key);
         graph_evaluated_or_captured = true;
 #endif  // USE_CUDA_GRAPH
     }
+    return true;
 }
 
 #ifdef USE_CUDA_GRAPH
@@ -9769,6 +9973,60 @@ extern "C" size_t ggml_backend_cuda_trim_pool(ggml_backend_t backend) {
     return freed;
 }
 
+extern "C" bool ggml_backend_cuda_saturate_legacy_pool_for_test(ggml_backend_t backend) {
+    if (!backend || !ggml_backend_is_cuda(backend)) {
+        return false;
+    }
+    auto * cuda_ctx = static_cast<ggml_backend_cuda_context *>(backend->context);
+    if (cuda_ctx->luce_q8_memo.empty() || !cuda_ctx->luce_q8_memo.back().buf ||
+        !cuda_ctx->luce_q8_memo.back().buf->pool) {
+        return false;
+    }
+    ggml_cuda_pool & pool = *cuda_ctx->luce_q8_memo.back().buf->pool;
+    if (!pool.is_legacy()) {
+        return false;
+    }
+    constexpr size_t kMaxLegacyBuffers = ggml_cuda_pool_leg::MAX_BUFFERS;
+    std::vector<std::pair<void *, size_t>> blocks;
+    blocks.reserve(kMaxLegacyBuffers);
+    for (size_t i = 0; i < kMaxLegacyBuffers; ++i) {
+        size_t actual = 0;
+        void * p = pool.alloc(256, &actual);
+        if (!p) {
+            for (const auto & blk : blocks) {
+                pool.free(blk.first, blk.second);
+            }
+            return false;
+        }
+        blocks.push_back({p, actual});
+    }
+    for (const auto & blk : blocks) {
+        pool.free(blk.first, blk.second);
+    }
+    return true;
+}
+
+extern "C" size_t ggml_backend_cuda_test_trim_pool_preserve_graphs(ggml_backend_t backend) {
+    if (!ggml_backend_is_cuda(backend)) {
+        return 0;
+    }
+    ggml_backend_synchronize(backend);
+    auto * cuda_ctx = static_cast<ggml_backend_cuda_context *>(backend->context);
+    while (!cuda_ctx->luce_q8_memo.empty()) {
+        cuda_ctx->luce_q8_memo.pop_back();
+    }
+    ggml_cuda_glue_q8_memo_clear(*cuda_ctx);
+    size_t freed = 0;
+    for (int device = 0; device < GGML_CUDA_MAX_DEVICES; ++device) {
+        for (int stream = 0; stream < GGML_CUDA_MAX_STREAMS; ++stream) {
+            if (cuda_ctx->pools[device][stream] != nullptr) {
+                freed += cuda_ctx->pools[device][stream]->trim();
+            }
+        }
+    }
+    return freed;
+}
+
 static enum ggml_status ggml_backend_cuda_graph_compute(ggml_backend_t backend, ggml_cgraph * cgraph) {
     ggml_backend_cuda_context * cuda_ctx = (ggml_backend_cuda_context *) backend->context;
 
@@ -9781,6 +10039,8 @@ static enum ggml_status ggml_backend_cuda_graph_compute(ggml_backend_t backend, 
     ggml_cuda_set_device(cuda_ctx->device);
     ggml_cuda_backend_entry(cuda_ctx);
 
+    for (int attempt = 0; attempt < 2; ++attempt) {
+        const bool force_eager = (attempt > 0);
 #if defined(GGML_USE_HIP)
     // Drop last graph's mmb activation cache: keyed by raw data pointers the pool recycles.
     // Empty containers are left alone: graphs without the qwen4exp profile never fill them,
@@ -9956,14 +10216,24 @@ static enum ggml_status ggml_backend_cuda_graph_compute(ggml_backend_t backend, 
     // scheduler uid) can land in the same metadata arena: that is a new graph
     // at an old key, not a graph whose properties keep flipping, so its churn
     // history (and an eager verdict from it) does not carry over.
-    const bool new_generation = cgraph->uid != 0 && graph->uid != 0 && cgraph->uid != graph->uid;
+    const uint64_t cur_pool_gen  = cuda_ctx->pool_reclaim_generation();
+    const uint64_t cur_lutvq_gen = ggml_cuda_lutvq_registry_generation();
+    const bool pool_gen_changed  = graph->pool_reclaim_gen != cur_pool_gen &&
+                                   (graph->warmup_complete || graph->instance != nullptr);
+    const bool lutvq_gen_changed = graph->has_lutvq &&
+                                   graph->lutvq_registry_gen != 0 &&
+                                   graph->lutvq_registry_gen != cur_lutvq_gen;
+    const bool new_generation = (cgraph->uid != 0 && graph->uid != 0 && cgraph->uid != graph->uid) ||
+                                pool_gen_changed ||
+                                lutvq_gen_changed;
     if (new_generation && graph->disable_due_to_churn) {
         graph->disable_due_to_churn = false;
         graph->churn = 0;
         graph->replay_streak = 0;
         graph->warmup_complete = false;
     }
-    if (!ggml_cuda_graphs_disabled_override &&
+    if (!force_eager &&
+        !ggml_cuda_graphs_disabled_override &&
         !ggml_cuda_graphs_disabled_for_device(cuda_ctx->device) &&
         graph->is_enabled()) {
         static const bool log_graph_warmup =
@@ -9978,7 +10248,9 @@ static enum ggml_status ggml_backend_cuda_graph_compute(ggml_backend_t backend, 
             // A non-zero graph uid is required to bypass property inspection.
             // Direct graphs with uid=0 retain ordinary property inspection.
             const bool same_graph_generation = cgraph->uid != 0 &&
-                                               cgraph->uid == graph->uid;
+                                               cgraph->uid == graph->uid &&
+                                               !pool_gen_changed &&
+                                               !lutvq_gen_changed;
             const bool can_skip_props_check = ggml_cuda_skip_props_check
                                            && graph->warmup_complete
                                            && graph->instance != nullptr
@@ -10050,7 +10322,7 @@ static enum ggml_status ggml_backend_cuda_graph_compute(ggml_backend_t backend, 
     if (use_cuda_graph && !cuda_graph_update_required) {
         // A graph seen before a tail-sized flush is captured again, this time with the tail.
         ggml_cuda_graph * g = cuda_ctx->cuda_graph(graph_key);
-        if (g->tail_seen && g->tail_node == nullptr) {
+        if (g->tail_seen && g->tail_node == nullptr && !g->has_lutvq) {
             cuda_graph_update_required = true;
         }
     }
@@ -10082,19 +10354,36 @@ static enum ggml_status ggml_backend_cuda_graph_compute(ggml_backend_t backend, 
 #endif // USE_CUDA_GRAPH
 
     if (use_cuda_graph && cuda_graph_update_required) {
-        // Start CUDA graph capture
+        // Start CUDA graph capture (wait if a LUT-VQ registry mutation or pool
+        // extension is quiescing captures). Captures always end before returning
+        // from graph_compute, so no caller thread can hold lock_counter while waiting.
         {
-            std::lock_guard<std::mutex> lock(ggml_cuda_lock);
+            std::unique_lock<std::mutex> lock(ggml_cuda_lock);
+            ggml_cuda_lock_cv.wait(lock, []{ return ggml_cuda_capture_blockers == 0; });
             ggml_cuda_lock_counter.fetch_add(1, std::memory_order_relaxed);
+            ++ggml_cuda_thread_capture_depth;
         }
+#ifdef USE_CUDA_GRAPH
+        {
+            // Snapshot exact generations once capture has excluded concurrent LUT-VQ mutations.
+            ggml_cuda_graph * g = cuda_ctx->cuda_graph(graph_key);
+            g->lutvq_registry_gen = ggml_cuda_lutvq_registry_generation();
+            g->pool_reclaim_gen   = cuda_ctx->pool_reclaim_generation();
+        }
+#endif
 
         CUDA_CHECK(cudaStreamBeginCapture(cuda_ctx->stream(), cudaStreamCaptureModeRelaxed));
     }
 
-    ggml_cuda_graph_evaluate_and_capture(cuda_ctx, cgraph, use_cuda_graph, cuda_graph_update_required, graph_key);
+    if (!ggml_cuda_graph_evaluate_and_capture(cuda_ctx, cgraph, use_cuda_graph, cuda_graph_update_required, graph_key)) {
+        continue;
+    }
 #if defined(GGML_USE_HIP) && defined(USE_CUDA_GRAPH)
-    cuda_ctx->tail_clean_key = use_cuda_graph && cuda_ctx->copy_tail ? graph_key : nullptr;
+    cuda_ctx->tail_clean_key = (use_cuda_graph && cuda_ctx->copy_tail && !cuda_ctx->cuda_graph(graph_key)->has_lutvq)
+        ? graph_key : nullptr;
 #endif
+    break;
+    }
 
     return GGML_STATUS_SUCCESS;
 }
