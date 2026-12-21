@@ -2646,7 +2646,15 @@ static int load_model(ModelOptions & model, LoadedModel & loaded, bool multi_mod
         sconfig.card_chat_codec = card.chat_codec;
     }
     if (!chat_codec_set && sconfig.chat_template_src.empty()) {
-        const std::string name = !card.chat_codec.empty() ? card.chat_codec : default_chat_codec_for_arch(general_arch);
+        std::string name = !card.chat_codec.empty() ? card.chat_codec : default_chat_codec_for_arch(general_arch);
+        if (card.chat_codec.empty() && general_arch == "qwen4exp") {
+            std::string lower_name = general_name;
+            std::transform(lower_name.begin(), lower_name.end(), lower_name.begin(),
+                           [](unsigned char c) { return (char)std::tolower(c); });
+            if (lower_name.find("qwen4") != std::string::npos) {
+                name = "qwen4";
+            }
+        }
         if (make_chat_codec(name)) {
             sconfig.chat_codec = name;
         } else if (!name.empty()) {

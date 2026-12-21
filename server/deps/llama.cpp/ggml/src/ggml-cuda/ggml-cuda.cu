@@ -4587,7 +4587,6 @@ static void ggml_cuda_mul_mat_id(ggml_backend_cuda_context & ctx, ggml_tensor * 
         nb1, nb2, nb3, stream);
 }
 
-#if defined(GGML_USE_HIP)
 // HC_COMBINE_NORM: new residual and normalized stream in one launch. out_q8_1: also write xn's q8_1 rows there (an
 // MMVQ memo buffer, see ggml_cuda_try_hc_cn_q8). add set: the ADD whose [n_embd, 1, T] reshape is dst's block output
 // (ggml_cuda_try_hc_cn_add); the launch adds its two sources itself.
@@ -4605,7 +4604,11 @@ static void ggml_cuda_hc_combine_norm_node(ggml_backend_cuda_context & ctx, ggml
         a.moe_w        = dst->src[4];
         a.moe_shared   = dst->src[5];
         a.moe_sh_logit = dst->src[6];
+#if defined(GGML_USE_HIP)
         a.moe_down_f16 = ggml_cuda_mmb_is_f16_only(dst->src[2]);
+#else
+        a.moe_down_f16 = false;
+#endif
     } else if (add) {
         a.block_out  = add->src[0];
         a.block_out2 = add->src[1];
@@ -4617,6 +4620,7 @@ static void ggml_cuda_hc_combine_norm_node(ggml_backend_cuda_context & ctx, ggml
     ggml_tensor xn_t = res_t;
     xn_t.data = base + (size_t) n_embd * hc * n_tokens;
     a.out_res = &res_t;
+#if defined(GGML_USE_HIP)
     // A marked xn is bf16-only: write that channel in place (consumers read bf16 there) and skip its f32 form.
     auto it = g_hc_marked_xn.find(dst);
     const bool marked = it != g_hc_marked_xn.end();
@@ -4624,6 +4628,11 @@ static void ggml_cuda_hc_combine_norm_node(ggml_backend_cuda_context & ctx, ggml
     a.out_xn_bf16  = marked ? (uint16_t *) it->second->data : nullptr;
     a.store_xn_f32 = !marked;
     if (marked && g_hc_q8_xn.count(dst)) a.out_q8 = ggml_cuda_mmb_q8_reserve(ctx, it->second, ggml_cuda_mmb_w8a8_tile_bytes((int) n_tokens, (int) (n_embd * hc)));
+#else
+    a.out_xn       = &xn_t;
+    a.out_xn_bf16  = nullptr;
+    a.store_xn_f32 = true;
+#endif
     a.s1 = ggml_get_op_params_f32(dst, 0);
     a.b1 = ggml_get_op_params_f32(dst, 1);
     a.s2 = ggml_get_op_params_f32(dst, 2);
@@ -4632,7 +4641,6 @@ static void ggml_cuda_hc_combine_norm_node(ggml_backend_cuda_context & ctx, ggml
     a.out_q8_1 = out_q8_1;
     ggml_cuda_op_hc_combine_norm(ctx, a);
 }
-#endif // defined(GGML_USE_HIP)
 
 static __global__ void nemo_gdn_post_kernel(
         const float * __restrict__ gdn,
@@ -5344,12 +5352,12 @@ static bool ggml_cuda_compute_forward(ggml_backend_cuda_context & ctx, struct gg
         case GGML_OP_HC_BOUNDARY:
             ggml_cuda_op_hc_boundary(ctx, dst);
             break;
+        case GGML_OP_HC_COMBINE_NORM:
+            ggml_cuda_hc_combine_norm_node(ctx, dst, nullptr);
+            break;
 #if defined(GGML_USE_HIP)
         case GGML_OP_GATED_RMS_NORM_F16:
             ggml_cuda_op_gated_rms_norm_f16(ctx, dst);
-            break;
-        case GGML_OP_HC_COMBINE_NORM:
-            ggml_cuda_hc_combine_norm_node(ctx, dst, nullptr);
             break;
 #endif // defined(GGML_USE_HIP)
         case GGML_OP_GROUP_NORM:
@@ -11250,17 +11258,16 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
                     (op->src[2]->type == GGML_TYPE_F32 &&
                      op->src[2]->view_offs % sizeof(float4) == 0 &&
                      op->src[2]->nb[1] % sizeof(float4) == 0));
-#if defined(GGML_USE_HIP)
-        case GGML_OP_GATED_RMS_NORM_F16:
-            return op->src[0]->type == GGML_TYPE_F32 && (!op->src[1] || op->src[1]->type == GGML_TYPE_F32) &&
-                   op->src[2]->type == GGML_TYPE_F32 && op->src[0]->ne[0] <= 256;
         case GGML_OP_HC_COMBINE_NORM:
             return op->src[0]->type == GGML_TYPE_F32 && op->src[1]->type == GGML_TYPE_F32 &&
                    op->src[2]->type == GGML_TYPE_F32 && op->src[3]->type == GGML_TYPE_F32 &&
                    ggml_is_contiguous(op->src[0]) && ggml_is_contiguous(op->src[1]) &&
                    ggml_is_contiguous(op->src[2]) && ggml_is_contiguous(op->src[3]);
+#if defined(GGML_USE_HIP)
+        case GGML_OP_GATED_RMS_NORM_F16:
+            return op->src[0]->type == GGML_TYPE_F32 && (!op->src[1] || op->src[1]->type == GGML_TYPE_F32) &&
+                   op->src[2]->type == GGML_TYPE_F32 && op->src[0]->ne[0] <= 256;
 #else
-        case GGML_OP_HC_COMBINE_NORM:
         case GGML_OP_GATED_RMS_NORM_F16:
             return false;
 #endif

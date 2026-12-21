@@ -298,7 +298,11 @@ int qwen4exp_select_chunk(ggml_backend_t backend, const Qwen4ExpWeights & w,
     for (const ggml_tensor * t : cache.spec_conv) rollback += ggml_nbytes(t);
     const size_t mtp_state = draft_kv + rollback;
     const bool mtp = qwen4exp_verify_supported(cache);
-    const bool slot_mtp = mtp && MoeSpecBufferPolicy::slot_keeps_mtp(1, slots);
+    size_t dev_free = 0, dev_total = 0;
+    ggml_backend_dev_memory(ggml_backend_get_device(backend), &dev_free, &dev_total);
+    const int max_all_slot_mtp = MoeSpecBufferPolicy::all_slot_mtp_ceiling(
+        dev_total, kQwen4ExpMaxBatchedSlots);
+    const bool slot_mtp = mtp && MoeSpecBufferPolicy::slot_keeps_mtp(1, slots, max_all_slot_mtp);
     const int verify_rows = std::min(kQwen4ExpBatchedVerifyRows, cache.mtp_draft + 1);
     const size_t slot_state = (state > mtp_state ? state - mtp_state : 0) +
         (slot_mtp ? draft_kv + rollback / (size_t) (cache.mtp_draft + 1) * (size_t) verify_rows : 0);
@@ -370,7 +374,8 @@ int qwen4exp_select_chunk(ggml_backend_t backend, const Qwen4ExpWeights & w,
             if (!retain(m, resident)) return 0;
             batched_verify = std::max(batched_verify, resident);
         }
-        batched += batched_verify;
+        const int verify_ws_cap = MoeSpecBufferPolicy::verify_workspace_cache_cap(dev_total, slots);
+        batched += (size_t) verify_ws_cap * batched_verify;
         // And the batched draft's later ranks (qwen4exp_mtp_draft_slots: ranks 1 .. verify_rows - 2), each a graph of
         // every slot's row, attending over the widest draft K/V span.
         if (slot_mtp && verify_rows > 2) {
@@ -1115,15 +1120,20 @@ int Qwen4ExpBackend::remote_layers_for(const Qwen4ExpChunkPlan & plan, size_t mi
 bool Qwen4ExpBackend::create_seq_caches() {
     seq_caches_.resize((size_t)cfg_.max_concurrency - 1);
     int state_slot = 1;
+    size_t dev_free = 0, dev_total = 0;
+    if (backend_) ggml_backend_dev_memory(ggml_backend_get_device(backend_), &dev_free, &dev_total);
+    const int max_all_slot_mtp = MoeSpecBufferPolicy::all_slot_mtp_ceiling(
+        dev_total, kQwen4ExpMaxBatchedSlots);
     for (Qwen4ExpCache & cache : seq_caches_) {
         const int slot = state_slot++;
-        // With MTP, each slot drafts and verifies up to 4 slots; above 4 slots, slot 0 keeps solo MTP
-        // while secondary slots decode cleanly in the batched graph to save ~8+ GiB of target VRAM.
-        const bool mtp = MoeSpecBufferPolicy::slot_keeps_mtp(slot, cfg_.max_concurrency) &&
+        // With MTP, each slot drafts and verifies up to max_all_slot_mtp slots; above that ceiling
+        // on smaller VRAM GPUs, slot 0 keeps solo MTP while secondary slots decode cleanly.
+        const bool mtp = MoeSpecBufferPolicy::slot_keeps_mtp(slot, cfg_.max_concurrency, max_all_slot_mtp) &&
                          cfg_.verify_width != 1 && qwen4exp_verify_supported(cache_);
         const int draft_cap = mtp
             ? std::max(1, MoeSpecBufferPolicy::slot_mtp_draft_cap(
-                              slot, cfg_.max_concurrency, cache_.mtp_draft, kQwen4ExpBatchedVerifyRows))
+                              slot, cfg_.max_concurrency, cache_.mtp_draft, kQwen4ExpBatchedVerifyRows,
+                              max_all_slot_mtp))
             : 1;
         if (!create_qwen4exp_cache(backend_, weights_, cfg_.device.max_ctx, cache, mtp,
                                    draft_cap,

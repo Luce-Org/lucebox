@@ -119,14 +119,13 @@ if (CUDAToolkit_FOUND)
     file(GLOB   SRCS "template-instances/mmf*.cu")
     list(APPEND GGML_SOURCES_CUDA ${SRCS})
 
-    # mmb.cu (bf16 WMMA dequant GEMM) uses AMD-specific intrinsics
-    # (__builtin_amdgcn_perm, v16s/v8f, _Float16) and is only built through
-    # the HIP backend (ggml-hip globs ggml-cuda/*.cu). This CUDA-language
-    # file must not hand them to nvcc.
+    # mmb.cu (bf16 WMMA dequant GEMM), hc-mix.cu, and qsa.cu use AMD-specific
+    # intrinsics and are only built through the HIP backend (ggml-hip globs
+    # ggml-cuda/*.cu). hc-cn.cu (GGML_OP_HC_COMBINE_NORM) is portable CUDA/HIP
+    # and is required by qwen4exp graphs on NVIDIA CUDA as well as HIP.
     list(REMOVE_ITEM GGML_SOURCES_CUDA
         "${CMAKE_CURRENT_SOURCE_DIR}/mmb.cu"
         "${CMAKE_CURRENT_SOURCE_DIR}/hc-mix.cu"
-        "${CMAKE_CURRENT_SOURCE_DIR}/hc-cn.cu"
         "${CMAKE_CURRENT_SOURCE_DIR}/qsa.cu"
     )
 

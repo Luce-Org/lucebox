@@ -337,6 +337,11 @@ Qwen4ExpGraphMemory qwen4exp_batched_verify_graph_memory(ggml_backend_t backend,
 bool qwen4exp_verify_batched_supported(ggml_backend_t backend, const Qwen4ExpWeights & w,
                                        Qwen4ExpCache * const * caches, const int32_t * positions, int n_slots,
                                        int rows);
+// True when `workspace` already holds a live, non-stale batched verify graph matching this exact step shape.
+bool qwen4exp_verify_batched_matches(const Qwen4ExpBatchedDecodeWorkspace & workspace,
+                                     ggml_backend_t backend, const Qwen4ExpWeights & w,
+                                     Qwen4ExpCache * const * caches, const int32_t * positions,
+                                     int n_slots, int rows, int top_n);
 Qwen4ExpForwardResult qwen4exp_verify_batched(ggml_backend_t backend, const Qwen4ExpWeights & w,
         Qwen4ExpCache * const * caches, const int32_t * tokens, const int32_t * positions, int n_slots, int rows,
         Qwen4ExpBatchedDecodeWorkspace & workspace, Qwen4ExpRowOutputs & out, std::vector<float> & hidden);

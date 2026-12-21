@@ -2636,6 +2636,20 @@ static ggml_status compute_and_queue_reads(ggml_backend_t backend, ggml_backend_
     return status;
 }
 
+// Batch-invariant matmul reductions guarantee bit-exact agreement between solo T=1 decode
+// and multi-row verify/batched forwards. On AMD HIP (RDNA3.5/RDNA4) the hand-tuned Q8_0
+// LDS-staged single-column/wide-invariant kernels are both bit-exact and faster than generic
+// multi-column paths; on NVIDIA CUDA (multi-warp single-column MMVQ), forcing invariance
+// disables Hopper/Ada/Blackwell MMQ Tensor Cores, multi-col MMVQ, and grouped MoE
+// (`mmid_grouped`), regressing batched verify to linear-in-T latency.
+static constexpr bool qwen4exp_batch_invariant_enabled() {
+#if defined(GGML_USE_HIP)
+    return true;
+#else
+    return false;
+#endif
+}
+
 // Replay a retained graph with this forward's inputs and read its logits (and hidden rows). A failed compute drops
 // the graph.
 static bool run_stable_graph(Qwen4ExpStableInputs & in, Qwen4ExpDecodeWorkspace & ws, ggml_backend_sched_t short_sched,
@@ -2654,8 +2668,9 @@ static bool run_stable_graph(Qwen4ExpStableInputs & in, Qwen4ExpDecodeWorkspace 
     }
     ggml_status status;
     Qwen4ExpPinnedReads reads;
-    {   // verify: as built, with batch-invariant matmul columns (see forward_impl)
-        ScopedCudaGraphOverrides invariant(false, 0, false, 0, /*mmvq_batch_invariant=*/verify);
+    {   // verify: as built, with optional batch-invariant matmul columns (see forward_impl)
+        const bool batch_inv = verify && qwen4exp_batch_invariant_enabled();
+        ScopedCudaGraphOverrides invariant(false, 0, false, 0, /*mmvq_batch_invariant=*/batch_inv);
         ggml_backend_sched_t sched = in.split ? (ws.sched ? ws.sched : short_sched) : nullptr;
         status = compute_and_queue_reads(in.backend, sched, ws.gf, reads, ws.host_out, std::move(rs));
     }
@@ -3505,7 +3520,8 @@ static Qwen4ExpForwardResult forward_impl(ggml_backend_t backend,
     {   // verify: every matmul column equals its single-token product (see ggml_backend_cuda_set_mmvq_batch_invariant)
         // Split prompt chunks: no HIP graph capture (long kernels gain nothing, and
         // capture fails on allocating kernels such as the CUB segmented sort).
-        ScopedCudaGraphOverrides invariant(split && T > kSplitShortRows, 0, false, 0, /*mmvq_batch_invariant=*/verify);
+        const bool batch_inv = verify && qwen4exp_batch_invariant_enabled();
+        ScopedCudaGraphOverrides invariant(split && T > kSplitShortRows, 0, false, 0, /*mmvq_batch_invariant=*/batch_inv);
         if (split && w.hot) w.hot->tick(backend, w, T <= QWEN4EXP_MTP_MAX_VERIFY ? 0 : (int) T);
         if ((int) kv_len > cache.kv_dirty_rows) cache.kv_dirty_rows = (int) kv_len;
         if (qsa_ratio(w) > 0) {
@@ -5173,9 +5189,10 @@ Qwen4ExpForwardResult qwen4exp_forward_batched(
     ggml_status status;
     Qwen4ExpPinnedReads reads;
     {
-        // Match solo MMVQ arithmetic regardless of the number of active slots (up to 16 columns on RDNA4).
-        const ScopedCudaGraphOverrides overrides(false, 0, false, 0, /*mmvq_batch_invariant=*/true,
-                                                 workspace.split_plan.mmvq_invariant_max_ncols);
+        // Match solo MMVQ arithmetic when batch-invariant mode is active (default on HIP; opt-in on CUDA).
+        const bool batch_inv = qwen4exp_batch_invariant_enabled();
+        const ScopedCudaGraphOverrides overrides(false, 0, false, 0, /*mmvq_batch_invariant=*/batch_inv,
+                                                 batch_inv ? workspace.split_plan.mmvq_invariant_max_ncols : 0);
         if (use_sched && w.hot) w.hot->tick(backend, w);
         status = compute_and_queue_reads(backend, use_sched ? workspace.sched : nullptr, workspace.gf, reads,
                                          workspace.host_out, std::move(rs));
@@ -5260,6 +5277,28 @@ ggml_tensor * build_full_attn_verify(ggml_context * c, ggml_cgraph * gf, ggml_te
             rows = rows ? ggml_concat(c, rows, attn, 1) : attn;
             continue;
         }
+        // When batch-invariance is off and all R rows of this dense slot share the group's mask width,
+        // execute one batched FlashAttention call over all R query rows instead of R separate 1-row calls
+        // (reading K/V once per slot instead of R times and eliminating R-1 concat copies per layer).
+        bool slot_all_dense = (mask != nullptr) && !qwen4exp_batch_invariant_enabled();
+        int64_t slot_span = 0;
+        for (int j = 0; slot_all_dense && j < R; ++j) {
+            const int64_t sp = spans[s * R + j];
+            if (sp <= 0) slot_all_dense = false;
+            else slot_span = std::max(slot_span, sp);
+        }
+        if (slot_all_dense && mask->ne[0] == slot_span &&
+            slot_span <= k_cache->ne[1] && slot_span <= v_cache->ne[1]) {
+            ggml_tensor * kfull = ggml_view_3d(c, k_cache, D, slot_span, Hk, k_cache->nb[1], k_cache->nb[2], 0);
+            ggml_tensor * vfull = ggml_view_3d(c, v_cache, D, slot_span, Hk, v_cache->nb[1], v_cache->nb[2], 0);
+            ggml_tensor * qs = ggml_view_3d(c, qfa, D, R, Hq, qfa->nb[1], qfa->nb[2], (size_t) (s * R) * qfa->nb[1]);
+            ggml_tensor * mr = ggml_view_2d(c, mask, slot_span, R, mask->nb[1], (size_t) (s * R) * mask->nb[1]);
+            ggml_tensor * attn = ggml_flash_attn_ext(c, qs, kfull, vfull, mr, 1.0f / sqrtf((float) D), 0.0f, 0.0f);
+            ggml_flash_attn_ext_set_prec(attn, GGML_PREC_F32);
+            attn = ggml_reshape_2d(c, attn, D * Hq, R);
+            rows = rows ? ggml_concat(c, rows, attn, 1) : attn;
+            continue;
+        }
         for (int j = 0; j < R; ++j) {
             const int r = s * R + j;
             const int64_t span = spans[r];
@@ -5339,9 +5378,15 @@ bool build_batched_verify_nodes(ggml_backend_t backend, ggml_context * ctx, cons
         HcPending pend;
         Qwen4ExpMoeRoute route;
     };
-    const int max_group_rows = !split_plan.use_multi_backend_sched && hc_boundary_on(backend, w, 1)
-        ? std::min(verify_group_rows(offload_groups), (int) GGML_HC_BOUNDARY_MAX_T)
-        : verify_group_rows(offload_groups);
+    const int wide_group_rows = verify_group_rows(offload_groups);
+    // Keep B=3..4 (T=12..16) in one single group on both AMD HIP and NVIDIA CUDA so dense and
+    // MoE weights are read once per step instead of twice; T <= GGML_HC_BOUNDARY_MAX_T (B=1..2)
+    // still takes fused GGML_OP_HC_BOUNDARY automatically.
+    const bool clamp_hcb = !split_plan.use_multi_backend_sched && T <= GGML_HC_BOUNDARY_MAX_T &&
+                           hc_boundary_on(backend, w, T);
+    const int max_group_rows = clamp_hcb
+        ? std::min(wide_group_rows, (int) GGML_HC_BOUNDARY_MAX_T)
+        : wide_group_rows;
     const int per_group = std::max(1, max_group_rows / R);
     int n_groups = (n_slots + per_group - 1) / per_group;
     if (offload_groups && n_groups < 2 && n_slots >= 2) n_groups = 2;
@@ -5373,13 +5418,21 @@ bool build_batched_verify_nodes(ggml_backend_t backend, ggml_context * ctx, cons
         const int64_t n = (int64_t) G.ns * R;
         Qwen4ExpCache * const * gc = caches + G.s0;
         if (L.is_ple && has_ple) {
+            // Batch PLE table projections once over all group rows (matching build_batched_decode_nodes);
+            // only the stateful conv windows branch per slot.
+            ggml_tensor * ple_all = ggml_view_2d(ctx, ws.ple_in, ws.ple_in->ne[0], n, ws.ple_in->nb[1],
+                                                 (size_t) G.s0 * R * ws.ple_in->nb[1]);
+            ggml_tensor * key_all = mm(ctx, w.lora.get(), L.ple_key, ple_all);
+            ggml_tensor * val_all = mm(ctx, w.lora.get(), L.ple_value, ple_all);
             ggml_tensor * rows = nullptr;
             for (int j = 0; j < G.ns; ++j) {
                 ggml_tensor * hidden = ggml_view_3d(ctx, G.res_hc, w.n_embd, w.n_hc, R,
                     G.res_hc->nb[1], G.res_hc->nb[2], (size_t) j * R * G.res_hc->nb[2]);
-                ggml_tensor * ple = ggml_view_2d(ctx, ws.ple_in, ws.ple_in->ne[0], R, ws.ple_in->nb[1],
-                    (size_t) (G.s0 + j) * R * ws.ple_in->nb[1]);
-                ggml_tensor * row = build_ple(ctx, gf, hidden, ple, L, w,
+                ggml_tensor * key_j = ggml_view_2d(ctx, key_all, key_all->ne[0], R, key_all->nb[1],
+                    (size_t) j * R * key_all->nb[1]);
+                ggml_tensor * val_j = ggml_view_2d(ctx, val_all, val_all->ne[0], R, val_all->nb[1],
+                    (size_t) j * R * val_all->nb[1]);
+                ggml_tensor * row = build_ple_projected(ctx, gf, hidden, key_j, val_j, L, w,
                     gc[j]->ple_conv_state[(size_t) lb.ple_idx[il]], gc[j]->spec_ple);
                 rows = rows ? ggml_concat(ctx, rows, row, 2) : row;
             }
@@ -5519,14 +5572,65 @@ bool build_batched_verify_nodes(ggml_backend_t backend, ggml_context * ctx, cons
 // decode is. A slot's QSA rows share the K/V bucket of its last row, as its solo verify's do.
 std::vector<int64_t> verify_row_spans(const Qwen4ExpWeights & w, Qwen4ExpCache * const * caches,
                                       const int32_t * positions, int n_slots, int R) {
+    const bool uniform_dense = !qwen4exp_batch_invariant_enabled();
     std::vector<int64_t> spans;
+    spans.reserve((size_t) n_slots * (size_t) R);
+    int64_t max_dense = 0;
     for (int s = 0; s < n_slots; ++s) {
         for (int j = 0; j < R; ++j) {
             const bool qsa = qsa_mode(w, *caches[s], 1, positions[s] + j, w.qsa) != QSA_DENSE;
-            spans.push_back(batched_span(*caches[s], positions[s] + (qsa ? R - 1 : j), qsa));
+            const int64_t sp = batched_span(*caches[s], positions[s] + ((qsa || uniform_dense) ? R - 1 : j), qsa);
+            spans.push_back(sp);
+            if (sp > max_dense) max_dense = sp;
+        }
+    }
+    // When batch-invariance is off, align nearby dense slots to the batch's largest dense span so
+    // staggered slots step up together (one rebuild instead of N*R) and every dense slot matches
+    // mask->ne[0] for single-launch batched FlashAttention.
+    if (uniform_dense && max_dense > 0) {
+        for (int s = 0; s < n_slots; ++s) {
+            const int64_t cap = qwen4exp_attn_cap(*caches[s]);
+            bool slot_all_dense = true;
+            int64_t slot_span = 0;
+            for (int j = 0; j < R; ++j) {
+                const int64_t sp = spans[(size_t) s * (size_t) R + (size_t) j];
+                if (sp <= 0) { slot_all_dense = false; break; }
+                slot_span = std::max(slot_span, sp);
+            }
+            if (slot_all_dense && max_dense <= cap && max_dense <= slot_span + 1024) {
+                for (int j = 0; j < R; ++j) spans[(size_t) s * (size_t) R + (size_t) j] = max_dense;
+            }
         }
     }
     return spans;
+}
+
+// True when an existing batched-verify workspace's spans can safely replay this step without
+// rebuilding the graph. QSA rows must match bucket exactly; dense rows reuse any existing span
+// that already covers [0..pos+j] within cache bounds and is not grossly oversized past the
+// requested span (eliminating staggered single-step rebuilds across 256-token boundaries).
+bool verify_spans_compatible(const std::vector<int64_t> & ws_spans,
+                             const std::vector<int64_t> & req_spans,
+                             Qwen4ExpCache * const * caches,
+                             const int32_t * positions,
+                             int n_slots, int R) {
+    if (ws_spans.size() != req_spans.size()) return false;
+    for (int s = 0; s < n_slots; ++s) {
+        const int64_t cap = qwen4exp_attn_cap(*caches[s]);
+        for (int j = 0; j < R; ++j) {
+            const size_t r = (size_t) s * (size_t) R + (size_t) j;
+            const int64_t ws_sp = ws_spans[r];
+            const int64_t req_sp = req_spans[r];
+            if (req_sp < 0 || ws_sp < 0) {
+                if (ws_sp != req_sp) return false;
+            } else {
+                const int64_t kv_len = (int64_t) positions[s] + j + 1;
+                if (ws_sp < kv_len || ws_sp > cap) return false;
+                if (ws_sp > req_sp + std::max<int64_t>(1024, req_sp)) return false;
+            }
+        }
+    }
+    return true;
 }
 
 }  // namespace
@@ -5571,6 +5675,23 @@ bool qwen4exp_verify_batched_supported(ggml_backend_t backend, const Qwen4ExpWei
             !stable_qsa_supported(backend, w, *c, (int64_t) positions[s] + rows)) return false;
     }
     return true;
+}
+
+bool qwen4exp_verify_batched_matches(const Qwen4ExpBatchedDecodeWorkspace & ws,
+        ggml_backend_t backend, const Qwen4ExpWeights & w,
+        Qwen4ExpCache * const * caches, const int32_t * positions,
+        int n_slots, int rows, int top_n) {
+    if (!ws.gf || !backend || !caches || !positions || n_slots < 1 || !caches[0]) return false;
+    const int eff_top_n = std::max(0, top_n);
+    if (ws.rows != rows || ws.top_n != eff_top_n || ws.caches.size() != (size_t) n_slots ||
+        !std::equal(ws.caches.begin(), ws.caches.end(), caches) ||
+        stable_workspace_stale(ws, backend, w, caches[0]->max_ctx)) {
+        return false;
+    }
+    const MoeSplitPlan desired_split = qwen4exp_batched_split_plan(w, *caches[0], n_slots, rows, /*is_verify=*/true);
+    if (ws.split_plan != desired_split) return false;
+    const std::vector<int64_t> req_spans = verify_row_spans(w, caches, positions, n_slots, rows);
+    return verify_spans_compatible(ws.spans, req_spans, caches, positions, n_slots, rows);
 }
 
 Qwen4ExpForwardResult qwen4exp_verify_batched(ggml_backend_t backend, const Qwen4ExpWeights & w,
@@ -5626,8 +5747,9 @@ Qwen4ExpForwardResult qwen4exp_verify_batched(ggml_backend_t backend, const Qwen
     const bool replay = ws.gf && ws.rows == R && ws.top_n == top_n &&
         !stable_workspace_stale(ws, backend, w, caches[0]->max_ctx) &&
         ws.split_plan == desired_split &&
-        ws.spans == spans && ws.caches.size() == (size_t) n_slots &&
-        std::equal(ws.caches.begin(), ws.caches.end(), caches);
+        ws.caches.size() == (size_t) n_slots &&
+        std::equal(ws.caches.begin(), ws.caches.end(), caches) &&
+        verify_spans_compatible(ws.spans, spans, caches, positions, n_slots, R);
     if (!replay) {
         ggml_context * ctx = graph_context(&ws, backend, w, caches[0]->max_ctx, /*verify=*/true);
         if (!ctx || !build_batched_verify_nodes(backend, ctx, w, caches, n_slots, R, has_ple, spans, top_n, desired_split, ws)) {
@@ -5708,14 +5830,14 @@ Qwen4ExpForwardResult qwen4exp_verify_batched(ggml_backend_t backend, const Qwen
         ggml_fp16_t * mask_dst = ws.scratch_mask.data() + mask_off;
         for (int j = 0; j < G.n; ++j) {
             const int r = G.s0 + j;
-            if (spans[(size_t) r] < 0) continue;
-            qwen4exp_causal_mask(*caches[r / R], mask_dst + (size_t) j * cols, spans[(size_t) r],
+            if (ws.spans[(size_t) r] < 0) continue;
+            qwen4exp_causal_mask(*caches[r / R], mask_dst + (size_t) j * cols, ws.spans[(size_t) r],
                                  positions[r / R] + r % R);
         }
         in.set(m, mask_dst, (size_t) (cols * G.n) * sizeof(ggml_fp16_t));
         mask_off += (size_t) (cols * G.n);
     }
-    upload_slot_qsa(caches, positions, spans, R, ws, in);
+    upload_slot_qsa(caches, positions, ws.spans, R, ws, in);
     in.finish();
     ws.host_in_need = in.stage_need;
     if (ws.qsa_params) {
@@ -5750,8 +5872,9 @@ Qwen4ExpForwardResult qwen4exp_verify_batched(ggml_backend_t backend, const Qwen
     ggml_status status;
     Qwen4ExpPinnedReads reads;
     {
-        const ScopedCudaGraphOverrides overrides(false, 0, false, 0, /*mmvq_batch_invariant=*/true,
-                                                 /*mmvq_invariant_max_ncols=*/verify_group_rows(offload_groups));
+        const bool batch_inv = qwen4exp_batch_invariant_enabled();
+        const ScopedCudaGraphOverrides overrides(false, 0, false, 0, /*mmvq_batch_invariant=*/batch_inv,
+                                                 /*mmvq_invariant_max_ncols=*/batch_inv ? verify_group_rows(offload_groups) : 0);
         if (use_sched && w.hot) w.hot->tick(backend, w);
         status = compute_and_queue_reads(backend, use_sched ? ws.sched : nullptr, ws.gf, reads, ws.host_out,
                                          std::move(rs));
