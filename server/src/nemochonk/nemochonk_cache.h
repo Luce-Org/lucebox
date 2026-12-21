@@ -54,6 +54,8 @@ struct NemochonkCache {
         int kind = 0;
         int a = 0;
         int b = 0;
+        int c = 0;
+        uint64_t last_use = 0;
         ggml_context * ctx = nullptr;
         ggml_cgraph * gf = nullptr;
         ggml_tensor * in_all = nullptr;
@@ -61,6 +63,8 @@ struct NemochonkCache {
         ggml_tensor * in_hidden = nullptr;
         ggml_tensor * in_mask = nullptr;
         ggml_tensor * in_pos = nullptr;
+        ggml_tensor * in_mask2 = nullptr;
+        ggml_tensor * in_pos2 = nullptr;
         ggml_tensor * out_logits = nullptr;
         ggml_tensor * out_logits_expert = nullptr;
         ggml_tensor * out_hidden = nullptr;
@@ -68,6 +72,10 @@ struct NemochonkCache {
         ggml_tensor * out_best_val = nullptr;
         ggml_tensor * out_best_expert = nullptr;
         ggml_tensor * out_best_val_expert = nullptr;
+        ggml_tensor * out_top_ids = nullptr;
+        ggml_tensor * out_top_vals = nullptr;
+        ggml_tensor * out_top_ids_expert = nullptr;
+        ggml_tensor * out_top_vals_expert = nullptr;
         ggml_tensor * out_pack = nullptr;
         std::vector<ggml_tensor *> expert_nodes;
         void * gallocr = nullptr;
@@ -80,6 +88,7 @@ struct NemochonkCache {
     std::vector<StableCtx> stable_ctxs;
     ggml_backend_t split_cpu = nullptr;  // CPU backend shared by cached split schedulers
     PinnedStage io_stage;                // pinned host staging for target decode/verify I/O
+    PinnedStage io_stage_kv;             // dedicated pinned staging for async MTP KV catch-up
     PinnedStage io_stage_expert;         // pinned host staging for expert-side LM head logits
     // Which graph a scheduler is currently allocated for (to reuse allocations).
     std::unordered_map<const void *, const void *> sched_current;
