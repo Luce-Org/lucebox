@@ -5,6 +5,8 @@
 #include "vecdotq.cuh"
 #include "mma.cuh"
 #include "mmq-streamk-schedule.h"
+#include "rocmfp2_mix.cuh"
+#include "rocmfp3_mix.cuh"
 
 #include <cstdint>
 #include <cstdlib>
@@ -5159,6 +5161,39 @@ static size_t mmq_get_nbytes_shared(const int mmq_x, const int mmq_y, const int 
     return nbs_ids + nbs_x + GGML_PAD(nbs_y, nwarps*warp_size*sizeof(int));
 }
 
+template <ggml_type type>
+struct mmq_mix_launch_guard {
+    const nv_bfloat16 * codebooks = nullptr;
+    const uint8_t *     modes     = nullptr;
+
+    explicit mmq_mix_launch_guard(const char * x) {
+        if constexpr (type == GGML_TYPE_Q2_1_ROCMFP2_MIX) {
+            ggml_cuda_rocmfp2_mix_registry_lock();
+            const void * raw = nullptr;
+            GGML_ASSERT(ggml_cuda_rocmfp2_mix_mmq_info(x, &raw, &modes));
+            codebooks = reinterpret_cast<const nv_bfloat16 *>(raw);
+        } else if constexpr (type == GGML_TYPE_Q3_1_ROCMFP3_MIX) {
+            ggml_cuda_rocmfp3_mix_registry_lock();
+            const void * raw = nullptr;
+            GGML_ASSERT(ggml_cuda_rocmfp3_mix_mmq_info(x, &raw, &modes));
+            codebooks = reinterpret_cast<const nv_bfloat16 *>(raw);
+        } else {
+            GGML_UNUSED(x);
+        }
+    }
+
+    ~mmq_mix_launch_guard() {
+        if constexpr (type == GGML_TYPE_Q2_1_ROCMFP2_MIX) {
+            ggml_cuda_rocmfp2_mix_registry_unlock();
+        } else if constexpr (type == GGML_TYPE_Q3_1_ROCMFP3_MIX) {
+            ggml_cuda_rocmfp3_mix_registry_unlock();
+        }
+    }
+
+    mmq_mix_launch_guard(const mmq_mix_launch_guard &) = delete;
+    mmq_mix_launch_guard & operator=(const mmq_mix_launch_guard &) = delete;
+};
+
 template <ggml_type type, int mmq_x>
 static void launch_mul_mat_q(ggml_backend_cuda_context & ctx, const mmq_args & args, cudaStream_t stream) {
     const int id = ggml_cuda_get_device();
@@ -5263,11 +5298,14 @@ static void launch_mul_mat_q(ggml_backend_cuda_context & ctx, const mmq_args & a
 #endif
 
     if (!args.use_stream_k) {
+        // Hold the MIX registry lock only across kernel enqueue (never across pool
+        // alloc/free/trim) so capture quiescence cannot form a lock-order cycle.
+        mmq_mix_launch_guard<type> mix_guard(args.x);
         if (args.nrows_x % mmq_y == 0) {
             constexpr bool need_check = false;
             mul_mat_q<type, mmq_x, need_check><<<block_nums_xy_tiling, block_dims, nbytes_shared, stream>>>
                 (args.x, args.y, args.ids_dst, args.expert_bounds,
-                 args.mix_codebooks, args.mix_modes, args.dst, nullptr,
+                 mix_guard.codebooks, mix_guard.modes, args.dst, nullptr,
                  blocks_per_ne00_fd, args.nrows_x, args.ncols_dst, args.stride_row_x, args.ncols_y, args.nrows_dst,
                  channel_ratio_fd, nchannels_y_fd, args.stride_channel_x, args.stride_channel_y, args.stride_channel_dst,
                  sample_ratio_fd, nsamples_y_fd, args.stride_sample_x, args.stride_sample_y, args.stride_sample_dst,
@@ -5276,7 +5314,7 @@ static void launch_mul_mat_q(ggml_backend_cuda_context & ctx, const mmq_args & a
             constexpr bool need_check = true;
             mul_mat_q<type, mmq_x, need_check><<<block_nums_xy_tiling, block_dims, nbytes_shared, stream>>>
                 (args.x, args.y, args.ids_dst, args.expert_bounds,
-                 args.mix_codebooks, args.mix_modes, args.dst, nullptr,
+                 mix_guard.codebooks, mix_guard.modes, args.dst, nullptr,
                  blocks_per_ne00_fd, args.nrows_x, args.ncols_dst, args.stride_row_x, args.ncols_y, args.nrows_dst,
                  channel_ratio_fd, nchannels_y_fd, args.stride_channel_x, args.stride_channel_y, args.stride_channel_dst,
                  sample_ratio_fd, nsamples_y_fd, args.stride_sample_x, args.stride_sample_y, args.stride_sample_dst,
@@ -5320,13 +5358,18 @@ static void launch_mul_mat_q(ggml_backend_cuda_context & ctx, const mmq_args & a
 
     if (args.nrows_x % mmq_y == 0) {
         constexpr bool need_check = false;
-        mul_mat_q<type, mmq_x, need_check><<<block_nums_stream_k, block_dims, nbytes_shared, stream>>>
-            (args.x, args.y, args.ids_dst, args.expert_bounds,
-             args.mix_codebooks, args.mix_modes, args.dst, tmp_fixup.ptr,
-             blocks_per_ne00_fd, args.nrows_x, args.ncols_dst, args.stride_row_x, args.ncols_y, args.nrows_dst,
-             channel_ratio_fd, nchannels_y_fd, args.stride_channel_x, args.stride_channel_y, args.stride_channel_dst,
-             sample_ratio_fd, nsamples_y_fd, args.stride_sample_x, args.stride_sample_y, args.stride_sample_dst,
-             ntx_fd);
+        {
+            // Acquire MIX registry lock strictly AFTER tmp_fixup.alloc() and release
+            // BEFORE ~tmp_fixup() so pool alloc/free/trim never runs under g_mix_mtx.
+            mmq_mix_launch_guard<type> mix_guard(args.x);
+            mul_mat_q<type, mmq_x, need_check><<<block_nums_stream_k, block_dims, nbytes_shared, stream>>>
+                (args.x, args.y, args.ids_dst, args.expert_bounds,
+                 mix_guard.codebooks, mix_guard.modes, args.dst, tmp_fixup.ptr,
+                 blocks_per_ne00_fd, args.nrows_x, args.ncols_dst, args.stride_row_x, args.ncols_y, args.nrows_dst,
+                 channel_ratio_fd, nchannels_y_fd, args.stride_channel_x, args.stride_channel_y, args.stride_channel_dst,
+                 sample_ratio_fd, nsamples_y_fd, args.stride_sample_x, args.stride_sample_y, args.stride_sample_dst,
+                 ntx_fd);
+        }
 
         if (!fixup_needed) {
             return;
@@ -5339,13 +5382,16 @@ static void launch_mul_mat_q(ggml_backend_cuda_context & ctx, const mmq_args & a
              ntx_fd);
     } else {
         constexpr bool need_check = true;
-        mul_mat_q<type, mmq_x, need_check><<<block_nums_stream_k, block_dims, nbytes_shared, stream>>>
-            (args.x, args.y, args.ids_dst, args.expert_bounds,
-             args.mix_codebooks, args.mix_modes, args.dst, tmp_fixup.ptr,
-             blocks_per_ne00_fd, args.nrows_x, args.ncols_dst, args.stride_row_x, args.ncols_y, args.nrows_dst,
-             channel_ratio_fd, nchannels_y_fd, args.stride_channel_x, args.stride_channel_y, args.stride_channel_dst,
-             sample_ratio_fd, nsamples_y_fd, args.stride_sample_x, args.stride_sample_y, args.stride_sample_dst,
-             ntx_fd);
+        {
+            mmq_mix_launch_guard<type> mix_guard(args.x);
+            mul_mat_q<type, mmq_x, need_check><<<block_nums_stream_k, block_dims, nbytes_shared, stream>>>
+                (args.x, args.y, args.ids_dst, args.expert_bounds,
+                 mix_guard.codebooks, mix_guard.modes, args.dst, tmp_fixup.ptr,
+                 blocks_per_ne00_fd, args.nrows_x, args.ncols_dst, args.stride_row_x, args.ncols_y, args.nrows_dst,
+                 channel_ratio_fd, nchannels_y_fd, args.stride_channel_x, args.stride_channel_y, args.stride_channel_dst,
+                 sample_ratio_fd, nsamples_y_fd, args.stride_sample_x, args.stride_sample_y, args.stride_sample_dst,
+                 ntx_fd);
+        }
 
         if (!fixup_needed) {
             return;

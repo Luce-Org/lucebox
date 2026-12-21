@@ -9778,9 +9778,228 @@ static void test_cluster_dense_forward_plan_agreement() {
     std::fprintf(stderr, g_failures ? " done\n" : " ok\n");
 }
 
+#if defined(GGML_USE_CUDA) || defined(GGML_USE_HIP)
+static void test_lutvq_hybrid_f16_cur_backend_gpu() {
+    std::fprintf(stderr, "  test_lutvq_hybrid_f16_cur_backend_gpu...");
+    ggml_backend_t gpu = get_shared_gpu_backend();
+    if (!gpu) {
+        std::fprintf(stderr, " skipped (no GPU)\n");
+        return;
+    }
+    ggml_backend_t cpu = ggml_backend_cpu_init();
+    TEST_ASSERT(cpu != nullptr);
+
+    // Verify eval_moe_hybrid_ffn_batched handles GGML_TYPE_F16 cur_backend on a
+    // GGML_TYPE_LUCE_LUTVQ stack cleanly (zero ggml_are_same_layout abort) across
+    // BOTH grouped MUL_MAT_ID (n_tokens=64) AND sliced fallback (n_tokens=64 with
+    // LUCE_MOE_GROUPED_MMID_PREFILL=0), matching F32 cur_backend output!
+    const int n_embd = 256, n_ff = 256, n_exp = 4, n_used = 2, n_tokens = 64;
+
+    auto make_lutvq_slab = [&](uint32_t seed, int in_dim, int out_dim,
+                               std::vector<uint16_t> & scales,
+                               std::vector<uint8_t> & codes,
+                               std::vector<luce_lutvq_expert_desc> & descs,
+                               std::vector<int8_t> & lut_d4,
+                               int8_t signs[256]) {
+        std::mt19937 rng(seed);
+        const int sg_cnt = in_dim / 256;
+        for (int i = 0; i < 256; ++i) signs[i] = (i & 1) ? 1 : -1;
+        lut_d4.resize((size_t) sg_cnt * 1024u * 4u);
+        for (auto & v : lut_d4) v = (int8_t) ((int) (rng() % 255) - 127);
+        scales.resize((size_t) n_exp * (size_t) out_dim * (size_t) sg_cnt);
+        descs.resize((size_t) n_exp);
+        codes.clear();
+        const uint8_t mode = 4;  // D=4, B=8 -> 64 bytes/sg
+        const auto sp = luce_lutvq_get_mode_spec(mode);
+        for (int e = 0; e < n_exp; ++e) {
+            const size_t c_off = codes.size();
+            for (int r = 0; r < out_dim; ++r) {
+                for (int sg = 0; sg < sg_cnt; ++sg) {
+                    scales[((size_t) e * (size_t) out_dim + (size_t) r) * (size_t) sg_cnt + (size_t) sg] =
+                        luce::lutvq::f32_to_fp16_bits(0.005f * 256.0f);
+                    for (uint32_t b = 0; b < sp.code_bytes_per_sg; ++b) {
+                        codes.push_back((uint8_t) (rng() & 0xFFu));
+                    }
+                }
+            }
+            const size_t c_len = codes.size() - c_off;
+            while ((codes.size() & 255u) != 0) codes.push_back(0);
+            luce_lutvq_expert_desc d{};
+            d.codes_offset  = c_off;
+            d.scales_offset = (uint64_t) e * (uint64_t) out_dim * (uint64_t) sg_cnt * 2u;
+            d.codes_bytes   = (uint32_t) c_len;
+            d.scales_bytes  = (uint32_t) (out_dim * sg_cnt * 2);
+            d.lut_id        = sp.d_idx;
+            d.rotation_id   = 0;
+            d.mode          = mode;
+            d.flags         = LUCE_LUTVQ_FLAGS_V1;
+            descs[(size_t) e] = d;
+        }
+    };
+
+    std::vector<uint16_t> s_g, s_u, s_d;
+    std::vector<uint8_t> c_g, c_u, c_d;
+    std::vector<luce_lutvq_expert_desc> d_g, d_u, d_d;
+    std::vector<int8_t> l_g, l_u, l_d;
+    int8_t signs[256];
+    make_lutvq_slab(3101, n_embd, n_ff,   s_g, c_g, d_g, l_g, signs);
+    make_lutvq_slab(3102, n_embd, n_ff,   s_u, c_u, d_u, l_u, signs);
+    make_lutvq_slab(3103, n_ff,   n_embd, s_d, c_d, d_d, l_d, signs);
+
+    ggml_init_params gp{ /*mem_size=*/ 16 * 1024 * 1024, /*mem_buffer=*/ nullptr, /*no_alloc=*/ true };
+    ggml_context * wctx = ggml_init(gp);
+    ggml_tensor * t_g = ggml_new_tensor_3d(wctx, GGML_TYPE_LUCE_LUTVQ, n_embd, n_ff,   n_exp);
+    ggml_tensor * t_u = ggml_new_tensor_3d(wctx, GGML_TYPE_LUCE_LUTVQ, n_embd, n_ff,   n_exp);
+    ggml_tensor * t_d = ggml_new_tensor_3d(wctx, GGML_TYPE_LUCE_LUTVQ, n_ff,   n_embd, n_exp);
+    ggml_tensor * cur_f32 = ggml_new_tensor_2d(wctx, GGML_TYPE_F32, n_embd, n_tokens);
+    ggml_tensor * cur_f16 = ggml_new_tensor_2d(wctx, GGML_TYPE_F16, n_embd, n_tokens);
+    ggml_tensor * cur_i32 = ggml_new_tensor_2d(wctx, GGML_TYPE_I32, n_embd, n_tokens);
+    ggml_backend_buffer_t wbuf = ggml_backend_alloc_ctx_tensors(wctx, gpu);
+    ggml_backend_tensor_set(t_g, s_g.data(), 0, ggml_nbytes(t_g));
+    ggml_backend_tensor_set(t_u, s_u.data(), 0, ggml_nbytes(t_u));
+    ggml_backend_tensor_set(t_d, s_d.data(), 0, ggml_nbytes(t_d));
+
+    int dev = 0;
+    TEST_ASSERT(ggml_backend_cuda_buffer_inspect(wbuf, &dev, nullptr));
+    TEST_ASSERT(ggml_cuda_lutvq_register_host(
+            dev, t_g->data, t_g->nb[2], n_exp, n_ff, n_embd,
+            c_g.data(), c_g.size(), d_g.data(), nullptr, 0, l_g.data(), l_g.size(), nullptr, 0, signs, 256));
+    TEST_ASSERT(ggml_cuda_lutvq_register_host(
+            dev, t_u->data, t_u->nb[2], n_exp, n_ff, n_embd,
+            c_u.data(), c_u.size(), d_u.data(), nullptr, 0, l_u.data(), l_u.size(), nullptr, 0, signs, 256));
+    TEST_ASSERT(ggml_cuda_lutvq_register_host(
+            dev, t_d->data, t_d->nb[2], n_exp, n_embd, n_ff,
+            c_d.data(), c_d.size(), d_d.data(), nullptr, 0, l_d.data(), l_d.size(), nullptr, 0, signs, 256));
+
+    std::mt19937 xrng(4242);
+    std::uniform_real_distribution<float> xdist(-0.5f, 0.5f);
+    std::vector<float> h_f32((size_t) n_embd * (size_t) n_tokens);
+    std::vector<ggml_fp16_t> h_f16(h_f32.size());
+    for (size_t i = 0; i < h_f32.size(); ++i) {
+        h_f16[i] = ggml_fp32_to_fp16(xdist(xrng));
+        h_f32[i] = ggml_fp16_to_fp32(h_f16[i]);  // exact F16-representable values for apples-to-apples match!
+    }
+    ggml_backend_tensor_set(cur_f32, h_f32.data(), 0, ggml_nbytes(cur_f32));
+    ggml_backend_tensor_set(cur_f16, h_f16.data(), 0, ggml_nbytes(cur_f16));
+
+    std::vector<int32_t> sel_ids((size_t) n_tokens * (size_t) n_used);
+    std::vector<float> sel_wts((size_t) n_tokens * (size_t) n_used, 0.5f);
+    for (int t = 0; t < n_tokens; ++t) {
+        sel_ids[(size_t) t * 2u + 0u] = t % n_exp;
+        sel_ids[(size_t) t * 2u + 1u] = (t + 1) % n_exp;
+    }
+
+    MoeHybridConfig cfg{};
+    cfg.n_embd = n_embd;
+    cfg.n_ff_exp = n_ff;
+    cfg.n_expert = n_exp;
+    cfg.n_expert_used = n_used;
+    cfg.swiglu_clamp = 10.0f;
+
+    MoeLayerDesc desc{};
+    desc.ffn_gate_exps = t_g;
+    desc.ffn_up_exps   = t_u;
+    desc.ffn_down_exps = t_d;
+
+    MoeHybridLayerStorage storage{};
+    storage.cold_backend_kind = MoeHybridColdBackend::None;
+    storage.gate_hot = t_g;
+    storage.up_hot   = t_u;
+    storage.down_hot = t_d;
+    storage.hot_expert_ids = {0, 1, 2, 3};
+    storage.hot_local_by_global = {0, 1, 2, 3};
+    storage.cold_local_by_global = {-1, -1, -1, -1};
+
+    // 1. Grouped MUL_MAT_ID path (n_tokens=64): F16 cur_backend must match F32 cur_backend cleanly!
+    std::vector<float> out_f32, out_f16, out_sliced_f16;
+    std::string err;
+    const char * prev_grp = std::getenv("LUCE_MOE_GROUPED_MMID_PREFILL");
+    std::string prev_grp_str = prev_grp ? prev_grp : "";
+    setenv("LUCE_MOE_GROUPED_MMID_PREFILL", "1", 1);
+    const size_t glu_before = ggml_backend_cuda_get_lutvq_glu_launch_count();
+    TEST_ASSERT(eval_moe_hybrid_ffn_batched(
+            gpu, cpu, cfg, desc, storage, nullptr, sel_ids.data(), sel_wts.data(),
+            n_tokens, out_f32, &err, nullptr, nullptr, nullptr, nullptr, nullptr, cur_f32));
+    TEST_ASSERT(eval_moe_hybrid_ffn_batched(
+            gpu, cpu, cfg, desc, storage, nullptr, sel_ids.data(), sel_wts.data(),
+            n_tokens, out_f16, &err, nullptr, nullptr, nullptr, nullptr, nullptr, cur_f16));
+    TEST_ASSERT(ggml_backend_cuda_get_lutvq_glu_launch_count() == glu_before + 2);
+    TEST_ASSERT(out_f32.size() == out_f16.size() && out_f32.size() == (size_t) n_embd * (size_t) n_tokens);
+    float max_grouped_diff = 0.0f;
+    for (size_t i = 0; i < out_f32.size(); ++i) {
+        TEST_ASSERT(std::isfinite(out_f32[i]) && std::isfinite(out_f16[i]));
+        max_grouped_diff = std::max(max_grouped_diff, std::fabs(out_f32[i] - out_f16[i]));
+    }
+    TEST_ASSERT(max_grouped_diff <= 1e-4f);
+
+    // 2. Sliced fallback path (n_tokens=64 with LUCE_MOE_GROUPED_MMID_PREFILL=0): F16 cur_backend
+    //    must cast cleanly and match sliced F32 cur_backend output instead of aborting on ggml_are_same_layout!
+    std::vector<float> out_sliced_f32;
+    setenv("LUCE_MOE_GROUPED_MMID_PREFILL", "0", 1);
+    const size_t mm_before = ggml_backend_cuda_get_lutvq_mm_launch_count();
+    TEST_ASSERT(eval_moe_hybrid_ffn_batched(
+            gpu, cpu, cfg, desc, storage, nullptr, sel_ids.data(), sel_wts.data(),
+            n_tokens, out_sliced_f32, &err, nullptr, nullptr, nullptr, nullptr, nullptr, cur_f32));
+    TEST_ASSERT(eval_moe_hybrid_ffn_batched(
+            gpu, cpu, cfg, desc, storage, nullptr, sel_ids.data(), sel_wts.data(),
+            n_tokens, out_sliced_f16, &err, nullptr, nullptr, nullptr, nullptr, nullptr, cur_f16));
+    if (prev_grp) setenv("LUCE_MOE_GROUPED_MMID_PREFILL", prev_grp_str.c_str(), 1);
+    else          unsetenv("LUCE_MOE_GROUPED_MMID_PREFILL");
+    TEST_ASSERT(ggml_backend_cuda_get_lutvq_mm_launch_count() > mm_before);
+    TEST_ASSERT(out_sliced_f16.size() == out_sliced_f32.size() && out_sliced_f16.size() == out_f32.size());
+    float max_sliced_diff = 0.0f;
+    for (size_t i = 0; i < out_sliced_f32.size(); ++i) {
+        TEST_ASSERT(std::isfinite(out_sliced_f32[i]) && std::isfinite(out_sliced_f16[i]));
+        max_sliced_diff = std::max(max_sliced_diff, std::fabs(out_sliced_f32[i] - out_sliced_f16[i]));
+    }
+    TEST_ASSERT(max_sliced_diff <= 1e-4f);
+
+    // 3. Unsupported cur_backend type (I32) and non-contiguous padded F16 view must return
+    //    recoverable false errors (no ggml_are_same_layout abort!).
+    std::vector<float> out_bad;
+    err.clear();
+    const bool bad_ok = eval_moe_hybrid_ffn_batched(
+            gpu, cpu, cfg, desc, storage, nullptr, sel_ids.data(), sel_wts.data(),
+            n_tokens, out_bad, &err, nullptr, nullptr, nullptr, nullptr, nullptr, cur_i32);
+    TEST_ASSERT(!bad_ok && !err.empty());
+
+    ggml_tensor * cur_f16_padded = ggml_view_2d(
+            wctx, cur_f16, n_embd, n_tokens, cur_f16->nb[1] + 64u, 0);
+    err.clear();
+    const bool pad_ok = eval_moe_hybrid_ffn_batched(
+            gpu, cpu, cfg, desc, storage, nullptr, sel_ids.data(), sel_wts.data(),
+            n_tokens, out_bad, &err, nullptr, nullptr, nullptr, nullptr, nullptr, cur_f16_padded);
+    TEST_ASSERT(!pad_ok && !err.empty());
+
+    // Singleton-stride F16 view passes ggml_is_contiguous() but fails ggml_are_same_layout().
+    // It must be rejected recoverably rather than tripping ggml_backend_tensor_copy's assert.
+    ggml_tensor * cur_f16_singleton = ggml_view_tensor(wctx, cur_f16);
+    cur_f16_singleton->nb[2] += 64u;
+    cur_f16_singleton->nb[3] = cur_f16_singleton->nb[2];
+    TEST_ASSERT(ggml_is_contiguous(cur_f16_singleton));
+    err.clear();
+    const bool sing_ok = eval_moe_hybrid_ffn_batched(
+            gpu, cpu, cfg, desc, storage, nullptr, sel_ids.data(), sel_wts.data(),
+            n_tokens, out_bad, &err, nullptr, nullptr, nullptr, nullptr, nullptr, cur_f16_singleton);
+    TEST_ASSERT(!sing_ok && !err.empty());
+
+    ggml_cuda_lutvq_unregister(t_g->data);
+    ggml_cuda_lutvq_unregister(t_u->data);
+    ggml_cuda_lutvq_unregister(t_d->data);
+    ggml_backend_buffer_free(wbuf);
+    ggml_free(wctx);
+    ggml_backend_free(cpu);
+    std::fprintf(stderr, " OK (max_grouped_diff=%.6g max_sliced_diff=%.6g)\n", max_grouped_diff, max_sliced_diff);
+}
+#endif
+
 int main(int argc, char ** argv) {
 #if defined(GGML_USE_CUDA) || defined(GGML_USE_HIP)
     SharedGpuBackendGuard shared_gpu_guard;
+    if (argc == 2 && std::strcmp(argv[1], "--test-lutvq-hybrid-f16") == 0) {
+        test_lutvq_hybrid_f16_cur_backend_gpu();
+        return g_failures == 0 ? 0 : 1;
+    }
     if (argc == 2 && std::strcmp(argv[1], "--test-position-replay") == 0) {
         test_ds4_flash_attention_position_replay_gpu(/*require_gpu=*/true);
         return g_failures == 0 ? 0 : 1;
@@ -9956,6 +10175,7 @@ int main(int argc, char ** argv) {
     test_cuda_graph_overrides_restore_nested_state();
     test_cuda_graph_rebuild_generation_guard();
     test_hc_scratch_shape_capacity();
+    test_lutvq_hybrid_f16_cur_backend_gpu();
 #endif
 
     ggml_backend_free(backend);

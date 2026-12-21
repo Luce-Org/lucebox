@@ -3042,18 +3042,44 @@ static bool eval_moe_owner_expert_major_batched(
         return true;
     }
 
+    if (cur_backend) {
+        if (cur_backend->type != GGML_TYPE_F32 && cur_backend->type != GGML_TYPE_F16) {
+            if (err) *err = "expert-major unsupported cur_backend activation type";
+            return false;
+        }
+        const size_t expected_nb0 = ggml_type_size(cur_backend->type);
+        const size_t expected_nb1 = expected_nb0 * (size_t)n_embd;
+        const size_t expected_nb2 = expected_nb1 * (size_t)n_tokens;
+        if (!ggml_is_contiguous(cur_backend) ||
+            cur_backend->ne[0] != n_embd || cur_backend->ne[1] != n_tokens ||
+            cur_backend->ne[2] != 1 || cur_backend->ne[3] != 1 ||
+            cur_backend->nb[0] != expected_nb0 ||
+            cur_backend->nb[1] != expected_nb1 ||
+            cur_backend->nb[2] != expected_nb2 ||
+            cur_backend->nb[3] != expected_nb2) {
+            if (err) *err = "expert-major cur_backend must be a canonical contiguous [n_embd, n_tokens] tensor";
+            return false;
+        }
+    }
+
+    const bool is_lutvq_stack =
+        gate_tensor && up_tensor && down_tensor && !gate_up_tensor &&
+        gate_tensor->type == GGML_TYPE_LUCE_LUTVQ &&
+        up_tensor->type == GGML_TYPE_LUCE_LUTVQ &&
+        down_tensor->type == GGML_TYPE_LUCE_LUTVQ;
     const bool grouped_mmid_types =
-        ((gate_tensor && up_tensor &&
-          gate_tensor->type == GGML_TYPE_Q2_0_ROCMFP2 &&
-          up_tensor->type == GGML_TYPE_Q2_0_ROCMFP2) ||
-         (gate_up_tensor &&
-          gate_up_tensor->type == GGML_TYPE_Q2_0_ROCMFP2)) &&
-        (down_tensor->type == GGML_TYPE_Q3_0_ROCMFPX ||
-         // All-ROCmFP2 experts (DS4.1 ROCMFP2S): the same grouped
-         // MUL_MAT_ID graph instead of one sliced matmul chain per expert.
-         (down_tensor->type == GGML_TYPE_Q2_0_ROCMFP2 &&
-          (grouped_fp2_down_prefill_mode() >= 2 ||
-           (grouped_fp2_down_prefill_mode() == 1 && secondary_owner))));
+        is_lutvq_stack ||
+        (((gate_tensor && up_tensor &&
+           gate_tensor->type == GGML_TYPE_Q2_0_ROCMFP2 &&
+           up_tensor->type == GGML_TYPE_Q2_0_ROCMFP2) ||
+          (gate_up_tensor &&
+           gate_up_tensor->type == GGML_TYPE_Q2_0_ROCMFP2)) &&
+         (down_tensor->type == GGML_TYPE_Q3_0_ROCMFPX ||
+          // All-ROCmFP2 experts (DS4.1 ROCMFP2S): the same grouped
+          // MUL_MAT_ID graph instead of one sliced matmul chain per expert.
+          (down_tensor->type == GGML_TYPE_Q2_0_ROCMFP2 &&
+           (grouped_fp2_down_prefill_mode() >= 2 ||
+            (grouped_fp2_down_prefill_mode() == 1 && secondary_owner)))));
     const bool use_grouped_mmid = grouped_mmid_types && []() {
         const char * raw = std::getenv("LUCE_MOE_GROUPED_MMID_PREFILL");
         return !raw || !*raw || std::strcmp(raw, "0") != 0;
@@ -3069,7 +3095,7 @@ static bool eval_moe_owner_expert_major_batched(
                 const int32_t global = selected_ids[route];
                 if (global >= 0 && (size_t)global < local_by_global.size()) {
                     const int32_t local = local_by_global[(size_t)global];
-                    if (local >= 0 && local < n_stack && selected_weights[route] > 0.0f) {
+                    if (local >= 0 && local < n_stack && selected_weights[route] != 0.0f) {
                         local_ids_vec[route] = local;
                         owner_weights_vec[route] = selected_weights[route];
                         any_local = true;
@@ -3114,7 +3140,9 @@ static bool eval_moe_owner_expert_major_batched(
         ggml_tensor * owner_weights_tensor = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n_used, n_tokens);
         ggml_set_input(owner_weights_tensor);
 
-        ggml_tensor * cur_3d = ggml_reshape_3d(ctx, inp, n_embd, 1, n_tokens);
+        ggml_tensor * inp_op = (is_lutvq_stack && inp->type != GGML_TYPE_F32)
+            ? ggml_cast(ctx, inp, GGML_TYPE_F32) : inp;
+        ggml_tensor * cur_3d = ggml_reshape_3d(ctx, inp_op, n_embd, 1, n_tokens);
         ggml_tensor * gu = nullptr;
         if (gate_up_tensor) {
             ggml_tensor * gate_up_e = apply_scale2(ctx,
@@ -3142,13 +3170,13 @@ static bool eval_moe_owner_expert_major_batched(
 
         ggml_tensor * shared_out = nullptr;
         if (has_shared) {
-            shared_out = build_shared_expert_subgraph(ctx, desc, inp, cfg.swiglu_clamp);
+            shared_out = build_shared_expert_subgraph(ctx, desc, inp_op, cfg.swiglu_clamp);
         }
 
         ggml_tensor * combined_out = nullptr;
-        // The type-107 grouped prefill takes the fused combine on its own
-        // (prefill only; decode keeps LUCE_MOE_FUSED_COMBINE's choice).
-        if (moe_hybrid_graph_policy().fused_combine || grouped_fp2_down_prefill_mode() > 0) {
+        // The type-107 and type-108 grouped prefills take the fused combine on
+        // their own (prefill only; decode keeps LUCE_MOE_FUSED_COMBINE's choice).
+        if (moe_hybrid_graph_policy().fused_combine || grouped_fp2_down_prefill_mode() > 0 || is_lutvq_stack) {
             // The production expert-major MMID path used to materialize the
             // weighted route tensor, transpose it, reduce it, and finally add
             // the shared expert. Reduce the owner-local routes directly from
@@ -3353,20 +3381,24 @@ static bool eval_moe_owner_expert_major_batched(
     ggml_tensor * packed_in = nullptr;
     ggml_tensor * packed_out = nullptr;
     ggml_tensor * owner_input = nullptr;
+    ggml_tensor * owner_input_f32 = nullptr;
     ggml_tensor * packed_token_ids = nullptr;
     ggml_tensor * inverse_routes = nullptr;
     ggml_tensor * route_weights = nullptr;
     if (cur_backend && (n_pairs > 0 || has_shared)) {
-        owner_input = ggml_new_tensor_2d(ctx, GGML_TYPE_F32,
+        owner_input = ggml_new_tensor_2d(ctx, cur_backend->type,
                                          n_embd, n_tokens);
         ggml_set_input(owner_input);
+        owner_input_f32 = (cur_backend->type == GGML_TYPE_F32)
+            ? owner_input
+            : ggml_cast(ctx, owner_input, GGML_TYPE_F32);
     }
     if (n_pairs > 0) {
-        if (owner_input) {
+        if (owner_input_f32) {
             packed_token_ids = ggml_new_tensor_1d(
                 ctx, GGML_TYPE_I32, (int64_t)n_pairs);
             ggml_set_input(packed_token_ids);
-            packed_in = ggml_get_rows(ctx, owner_input, packed_token_ids);
+            packed_in = ggml_get_rows(ctx, owner_input_f32, packed_token_ids);
         } else {
             packed_in = ggml_new_tensor_2d(ctx, GGML_TYPE_F32,
                                            n_embd, (int64_t)n_pairs);
@@ -3436,8 +3468,8 @@ static bool eval_moe_owner_expert_major_batched(
     ggml_tensor * shared_in = nullptr;
     ggml_tensor * shared_out = nullptr;
     if (has_shared) {
-        if (owner_input) {
-            shared_in = owner_input;
+        if (owner_input_f32) {
+            shared_in = owner_input_f32;
         } else {
             shared_in = ggml_new_tensor_2d(ctx, GGML_TYPE_F32,
                                            n_embd, n_tokens);

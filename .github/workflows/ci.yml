@@ -377,6 +377,7 @@ jobs:
             test_cuda_copy_batch
             test_ds4_fused_ops_cuda
             test_qn_split_fusions
+            test_luce_lutvq_gpu
           )
           cmake --build build --target "${targets[@]}" -j"$(nproc)"
           command -v ccache >/dev/null && ccache -s || true
@@ -386,6 +387,7 @@ jobs:
           ./server/build/test_deepseek4_mmid_grouped_cuda
           ./server/build/test_deepseek4_unit
           ./server/build/test_ds4_fused_ops_cuda
+          ./server/build/test_luce_lutvq_gpu
           ctest --test-dir server/build --output-on-failure \
             -R 'cuda_pool_shutdown|rocmfp3_mix_registry|rocmfp_mix_slice_matvec|rocmfp_mix_gateup_glu|ds4_mix_registry_teardown|ggml_cluster_allreduce|test_cuda_copy_batch\.|test_cuda_copy_batch_disabled$'
 
@@ -634,6 +636,7 @@ jobs:
               test_qwen4exp_qsa_ids test_qwen4exp_indexer_score test_rope_tail \
               test_mmb_cublas_diff test_convert_vec test_getrows_scalar \
               test_rms_norm_scale test_mul_mat_host_input test_mmid_regression test_qn_split_fusions \
+              test_luce_lutvq_gpu \
             --parallel "$jobs"
           ccache -s
 
@@ -658,6 +661,8 @@ jobs:
           "$b/test_ggml_cluster_allreduce"
           "$b/test_cuda_copy_batch"
           "$b/test_rope_tail"
+          "$b/test_luce_lutvq_gpu"
+          LUCE_LUTVQ_WMMA_PREFILL=0 "$b/test_luce_lutvq_gpu"
           # Keep PagedAttention in ctest so DirectPath cases get fresh
           # processes for their process-cached FORCE_PARTITIONS override.
           ctest --test-dir "$b" \
