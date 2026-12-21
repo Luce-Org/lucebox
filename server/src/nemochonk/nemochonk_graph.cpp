@@ -780,17 +780,18 @@ struct Builder {
                 }
                 ggml_tensor * packed = ggml_nemo_gdn_prep(c, mixed, beta_raw, alpha_raw,
                     L.ssm_dt, L.ssm_a, (int) h, (int) d, (int) v, (int) r, w.ssm_decay_min);
-                const int64_t gsize = (int64_t) h * R * r;
+                const int64_t rr = (int64_t) R * r;
+                const int64_t gsize = (int64_t) h * rr;
                 const int64_t qsz = (int64_t) d * gsize;
-                ggml_tensor * q4 = ggml_view_4d(c, packed, d, h, R * r, 1,
+                ggml_tensor * q4 = ggml_view_4d(c, packed, d, h, rr, 1,
                     (size_t) d * 4, (size_t) d * h * 4, (size_t) qsz * 4, 0);
-                ggml_tensor * k4 = ggml_view_4d(c, packed, d, h, R * r, 1,
+                ggml_tensor * k4 = ggml_view_4d(c, packed, d, h, rr, 1,
                     (size_t) d * 4, (size_t) d * h * 4, (size_t) qsz * 4, (size_t) qsz * 4);
-                ggml_tensor * v4 = ggml_view_4d(c, packed, d, h, R * r, 1,
+                ggml_tensor * v4 = ggml_view_4d(c, packed, d, h, rr, 1,
                     (size_t) d * 4, (size_t) d * h * 4, (size_t) qsz * 4, (size_t) 2 * qsz * 4);
-                ggml_tensor * g4 = ggml_view_4d(c, packed, 1, h, R * r, 1,
+                ggml_tensor * g4 = ggml_view_4d(c, packed, 1, h, rr, 1,
                     (size_t) 4, (size_t) h * 4, (size_t) gsize * 4, (size_t) 3 * qsz * 4);
-                ggml_tensor * b4 = ggml_view_4d(c, packed, 1, h, R * r, 1,
+                ggml_tensor * b4 = ggml_view_4d(c, packed, 1, h, rr, 1,
                     (size_t) 4, (size_t) h * 4, (size_t) gsize * 4, (size_t) (3 * qsz + gsize) * 4);
                 ggml_tensor * state4 = ggml_reshape_4d(c, ca.state[il], d, d, h, 1);
                 ggml_tensor * gdn = ggml_gated_delta_net_mapped_verify(c, q4, k4, v4, g4, b4, state4, ca.spec_slot0);
