@@ -429,6 +429,9 @@ std::unique_ptr<ModelBackend> construct_backend(
         mgcfg.chunk         = execution.chunk;
         mgcfg.cache_type_k  = cache.cache_type_k;
         mgcfg.cache_type_v  = cache.cache_type_v;
+        mgcfg.mmproj_path        = model.mmproj_path.value_or("");
+        mgcfg.mmproj_gpu         = model.mmproj_device ? model.mmproj_device->gpu : -1;
+        mgcfg.max_request_images = model.max_request_images;
 
         auto backend = std::make_unique<MuseGlimmerBackend>(std::move(mgcfg));
         if (!backend->init()) {

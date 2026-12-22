@@ -374,6 +374,11 @@ bool MuseGlimmerBackend::init() {
         std::fprintf(stderr, "[muse-glimmer] draft unavailable; AR only\n");
     }
 
+    if (!load_vision()) {
+        std::fprintf(stderr, "[muse-glimmer] vision projector load failed\n");
+        return false;
+    }
+
     std::fflush(stdout);
     return true;
 }
@@ -392,6 +397,7 @@ bool MuseGlimmerBackend::park(ParkTarget target) {
         if (!parked_) {
             snapshot_flush_deferred();
             clear_step_graphs();
+            vision_.reset();
             if (w_.buf) {
                 ggml_backend_buffer_free(w_.buf);
                 w_.buf = nullptr;
@@ -415,6 +421,10 @@ bool MuseGlimmerBackend::unpark(ParkTarget target) {
             }
             free_muse_glimmer_model(w_);
             w_ = std::move(w_new);
+            if (!load_vision()) {
+                std::fprintf(stderr, "[muse-glimmer] unpark vision reload failed\n");
+                return false;
+            }
             parked_ = false;
             std::printf("[muse-glimmer] target unparked\n");
             std::fflush(stdout);
@@ -1183,7 +1193,8 @@ bool MuseGlimmerBackend::embed_one(int32_t tok, std::vector<float> & embed_buf) 
 
 int MuseGlimmerBackend::do_prefill(const std::vector<int32_t> & tokens,
                                     const DaemonIO & io, int kv_offset,
-                                    int snap_slot, int snap_pos) {
+                                    int snap_slot, int snap_pos,
+                                    const MuseGlimmerImageRows * images) {
     const int hidden = w_.n_embd;
     const int total  = (int)tokens.size();
     const int chunk  = std::max(1, cfg_.chunk);
@@ -1203,6 +1214,9 @@ int MuseGlimmerBackend::do_prefill(const std::vector<int32_t> & tokens,
 
         if (!w_.embedder.embed(tokens.data() + start, n, embed_buf.data())) {
             return -1;
+        }
+        if (images) {
+            images->overwrite(embed_buf.data(), chunk_start, n, hidden);
         }
 
         std::vector<float> logits;
@@ -1224,7 +1238,7 @@ int MuseGlimmerBackend::do_prefill(const std::vector<int32_t> & tokens,
         }
         committed = chunk_end;
         cache_.cur_pos = committed;
-        if ((int)live_kv_tokens_.size() == chunk_start) {
+        if (!images && (int)live_kv_tokens_.size() == chunk_start) {
             live_kv_tokens_.insert(live_kv_tokens_.end(),
                                    tokens.begin() + start,
                                    tokens.begin() + start + n);
@@ -1631,7 +1645,7 @@ bool MuseGlimmerBackend::do_spec_decode(int committed, int32_t last_tok,
                 if (tree_enabled) {
                     static const bool suffix_tree_enabled = []() {
                         const char * e = std::getenv("LUCE_MUSE_SUFFIX_TREE");
-                        return !(e && e[0] == '0' && e[1] == ' ');
+                        return !(e && e[0] == '0' && e[1] == '\0');
                     }();
                     std::vector<int32_t> suffix_chain;
                     int suffix_ml = 0;
@@ -1968,8 +1982,28 @@ GenerateResult MuseGlimmerBackend::generate_impl(const GenerateRequest & req,
     live_kv_valid_ = false;
     cache_.cur_pos = 0;
 
+    MuseGlimmerImageRows image_rows;
+    const MuseGlimmerImageRows * images = nullptr;
+    if (req.images) {
+        const auto * prompt = dynamic_cast<const MuseGlimmerImagePrompt *>(req.images.get());
+        if (!prompt || !prompt->matches(req.prompt)) {
+            result.fail(GenerateErrorCode::BackendSpecific,
+                        "image payload does not match prompt tokens");
+            return result;
+        }
+        std::string image_error;
+        if (!encode_images(*prompt, image_rows, image_error)) {
+            result.fail(GenerateErrorCode::BackendSpecific, image_error);
+            return result;
+        }
+        images = &image_rows;
+    }
+
     const auto t_prefill0 = std::chrono::steady_clock::now();
-    const int committed = do_prefill(req.prompt, out_io, 0, req.snap_slot, req.snap_pos);
+    const int committed = do_prefill(req.prompt, out_io, 0,
+                                     images ? -1 : req.snap_slot,
+                                     images ? -1 : req.snap_pos,
+                                     images);
     result.prefill_s = std::chrono::duration<double>(
         std::chrono::steady_clock::now() - t_prefill0).count();
     if (committed < 0) {
@@ -2131,11 +2165,34 @@ GenerateResult MuseGlimmerBackend::restore_and_generate_impl(
         sampler_rng_.seed(request_rng_seed(sampler_));
     }
 
+    MuseGlimmerImageRows image_rows;
+    const MuseGlimmerImageRows * images = nullptr;
+    if (req.images) {
+        const auto * prompt = dynamic_cast<const MuseGlimmerImagePrompt *>(req.images.get());
+        if (!prompt || !prompt->matches(req.prompt)) {
+            result.fail(GenerateErrorCode::BackendSpecific,
+                        "image payload does not match prompt tokens");
+            return result;
+        }
+        if (prefix_len > prompt->first_image_begin()) {
+            return generate_impl(req, io);
+        }
+        std::string image_error;
+        if (!encode_images(*prompt, image_rows, image_error)) {
+            result.fail(GenerateErrorCode::BackendSpecific, image_error);
+            return result;
+        }
+        images = &image_rows;
+    }
+
     if (prefix_len < (int)req.prompt.size()) {
         std::vector<int32_t> remaining(req.prompt.begin() + prefix_len,
                                         req.prompt.end());
         const auto t_prefill0 = std::chrono::steady_clock::now();
-        const int committed = do_prefill(remaining, out_io, prefix_len, req.snap_slot, req.snap_pos);
+        const int committed = do_prefill(remaining, out_io, prefix_len,
+                                         images ? -1 : req.snap_slot,
+                                         images ? -1 : req.snap_pos,
+                                         images);
         result.prefill_s = std::chrono::duration<double>(
             std::chrono::steady_clock::now() - t_prefill0).count();
         if (committed < 0) {
@@ -2431,6 +2488,12 @@ bool MuseGlimmerBackend::handle_compress(const std::string & line,
 
 void MuseGlimmerBackend::shutdown() {
     clear_step_graphs();
+    vision_.reset();
+    if (vision_backend_owned_ && vision_backend_) {
+        ggml_backend_free(vision_backend_);
+    }
+    vision_backend_ = nullptr;
+    vision_backend_owned_ = false;
     free_decode_draft();
     for (int i = 0; i < PREFIX_SLOTS; ++i) snapshot_free(i);
     free_muse_glimmer_cache(cache_);

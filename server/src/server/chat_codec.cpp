@@ -2428,6 +2428,9 @@ namespace {
 const char kMuseSystemPreamble[] =
     "You are an open source large language model trained by Meta Superintelligence Labs";
 
+// Escape caller text while preserving the server's image marker verbatim.
+std::string muse_escape_keep_marker(const std::string & text, const std::string & marker);
+
 // The template's esc(): neutralize control sequences in caller text.
 std::string muse_escape(const std::string & text) {
     std::string out;
@@ -2438,6 +2441,20 @@ std::string muse_escape(const std::string & text) {
         else if (text.compare(i, 8, "<video>") == 0) { out += "< video>"; i += 8; }
         else { out.push_back(text[i]); ++i; }
     }
+    return out;
+}
+
+std::string muse_escape_keep_marker(const std::string & text, const std::string & marker) {
+    if (marker.empty()) return muse_escape(text);
+    std::string out;
+    out.reserve(text.size());
+    size_t pos = 0;
+    for (size_t found; (found = text.find(marker, pos)) != std::string::npos;
+         pos = found + marker.size()) {
+        out += muse_escape(text.substr(pos, found - pos));
+        out += marker;
+    }
+    out += muse_escape(text.substr(pos));
     return out;
 }
 
@@ -2770,13 +2787,13 @@ bool MuseGlimmerCodec::render(const ChatCodecInput & input, RenderedPrompt & out
             w.control("<|start|>");
             w.text(msg.role);
             w.control("<|message|>");
-            w.content(muse_escape(msg.content), input.image_marker, layout.content);
+            w.content(muse_escape_keep_marker(msg.content, input.image_marker), input.image_marker, layout.content);
             w.control("<|eot|>");
         } else if (msg.role == "user") {
             w.control("<|start|>");
             w.text("user");
             w.control("<|message|>");
-            w.content(muse_escape(msg.content), input.image_marker, layout.content);
+            w.content(muse_escape_keep_marker(msg.content, input.image_marker), input.image_marker, layout.content);
             w.control("<|eot|>");
         } else if (msg.role == "tool") {
             const std::string tname = resolve_tool_name(msg);
@@ -2789,12 +2806,12 @@ bool MuseGlimmerCodec::render(const ChatCodecInput & input, RenderedPrompt & out
             w.text("tool " + safe_name);
             w.control("<|message|>");
             w.text("<tool_output name=\"" + muse_esc_attr(tname) + "\">\n");
-            w.content(muse_escape(msg.content), input.image_marker, layout.content);
+            w.content(muse_escape_keep_marker(msg.content, input.image_marker), input.image_marker, layout.content);
             w.text("\n</tool_output>");
             w.control("<|eot|>");
         } else if (msg.role == "assistant") {
             const std::string reasoning = muse_escape(msg.reasoning_content);
-            const std::string body = muse_escape(msg.content);
+            const std::string body = muse_escape_keep_marker(msg.content, input.image_marker);
             if (!reasoning.empty()) {
                 w.control("<|start|>");
                 w.text("assistant to=self");

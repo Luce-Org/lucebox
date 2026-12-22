@@ -635,7 +635,10 @@ add_library(luce_common STATIC
     src/qwen3/qwen3_backend.cpp
     src/qwen3/qwen3_daemon.cpp
     src/muse_glimmer/muse_glimmer_loader.cpp
+    src/muse_glimmer/muse_glimmer_vision.cpp
+    src/muse_glimmer/muse_glimmer_image_prompt.cpp
     src/muse_glimmer/muse_glimmer_backend.cpp
+    src/muse_glimmer/muse_glimmer_backend_images.cpp
     src/muse_glimmer/muse_glimmer_dflash_target.cpp
     src/gemma4/gemma4_loader.cpp
     src/gemma4/gemma4_graph.cpp
@@ -2543,6 +2546,11 @@ if(LUCE_TESTS)
         src/common/vision/mmproj_file.cpp src/common/vision/image_resize.cpp)
     target_include_directories(test_nemochonk_image PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
     target_link_libraries(test_nemochonk_image PRIVATE ggml ggml-base)
+    add_executable(test_muse_glimmer_image test/unit/test_muse_glimmer_image.cpp
+        src/muse_glimmer/muse_glimmer_image_prompt.cpp src/muse_glimmer/muse_glimmer_vision.cpp
+        src/common/vision/image_resize.cpp src/common/vision/mmproj_file.cpp)
+    target_include_directories(test_muse_glimmer_image PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
+    target_link_libraries(test_muse_glimmer_image PRIVATE ggml ggml-base)
     list(APPEND _raw_unit_test_targets test_image_input test_image_resize test_gpu_page_pool
         test_qwen35_image test_nemochonk_image)
 

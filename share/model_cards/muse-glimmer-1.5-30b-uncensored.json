@@ -1,0 +1,17 @@
+{
+  "name": "Muse Glimmer 1.5 30B Uncensored",
+  "source": "https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-GGUF",
+  "verified_at": "2026-12-22",
+  "max_tokens": 32768,
+  "complex_problem_max_tokens": 65536,
+  "hard_limit_reply_budget": 4096,
+  "default_sampling": "sampling",
+  "sampling": {
+    "temperature": 1.0,
+    "top_p": 0.95,
+    "top_k": 64,
+    "min_p": 0.0,
+    "presence_penalty": 0.0,
+    "repetition_penalty": 1.0
+  }
+}

@@ -12,6 +12,8 @@
 #include "common/model_backend.h"
 #include "placement/placement_config.h"
 #include "muse_glimmer_model.h"
+#include "muse_glimmer_image_prompt.h"
+#include "muse_glimmer_vision.h"
 #include "common/dflash/dflash_feature_ring.h"
 #include "common/dflash/dflash_draft_graph.h"
 #include "common/dflash/dflash_draft_kv.h"
@@ -43,6 +45,9 @@ struct MuseGlimmerBackendConfig {
     int             chunk      = 512;
     ggml_type       cache_type_k = GGML_TYPE_COUNT;
     ggml_type       cache_type_v = GGML_TYPE_COUNT;
+    std::string     mmproj_path;
+    int             mmproj_gpu = -1;
+    size_t          max_request_images = MAX_REQUEST_IMAGES;
 };
 
 // Persistent KV cache for incremental decode.
@@ -112,6 +117,15 @@ public:
 
     void print_ready_banner() const override;
 
+    bool supports_images() const override { return image_input_; }
+    std::string image_placeholder() const override;
+    ImagePrepareStatus prepare_images(std::vector<int32_t> & tokens,
+                                      std::vector<EncodedImage> images,
+                                      uint64_t context_capacity,
+                                      uint64_t output_reserve,
+                                      ImagePromptHandle & payload,
+                                      std::string & error) const override;
+
     bool park(ParkTarget target) override;
     bool unpark(ParkTarget target) override;
     bool is_target_parked() const override { return parked_; }
@@ -180,6 +194,13 @@ private:
     MuseGlimmerCache      cache_;
     bool                  parked_ = false;
 
+    std::unique_ptr<vision::MuseGlimmerVisionTower> vision_;
+    vision::MuseGlimmerVisionConfig vision_config_;
+    ggml_backend_t        vision_backend_ = nullptr;
+    bool                  vision_backend_owned_ = false;
+    bool                  image_input_ = false;
+    int32_t               image_pad_id_ = -1;
+
     // DFlash draft state
     DraftWeights          dw_;
     ggml_backend_t        draft_backend_ = nullptr;
@@ -211,8 +232,13 @@ private:
     bool                  live_kv_valid_ = false;
     SuffixMatchIndex      suffix_index_;
 
+    bool load_vision();
+    bool encode_images(const MuseGlimmerImagePrompt & prompt,
+                       MuseGlimmerImageRows & rows,
+                       std::string & error);
     int do_prefill(const std::vector<int32_t> & tokens, const DaemonIO & io,
-                   int kv_offset = 0, int snap_slot = -1, int snap_pos = -1);
+                   int kv_offset = 0, int snap_slot = -1, int snap_pos = -1,
+                   const MuseGlimmerImageRows * images = nullptr);
     bool do_decode(int committed, std::vector<int32_t> & out_tokens,
                    const DaemonIO & io, ThinkingBudget & budget,
                    bool & forced_close);

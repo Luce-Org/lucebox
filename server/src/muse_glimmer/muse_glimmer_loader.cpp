@@ -166,15 +166,38 @@ bool load_muse_glimmer_model(const std::string & path,
     out.eos_id = (int)u32({"tokenizer.ggml.eos_token_id"}, 200001);
     out.eot_id = (int)u32({"tokenizer.ggml.eot_token_id"}, 200008);
 
-    // Weight type follows the file (Q4_K INT4 GGUF stays Q4_K on device).
-    ggml_type wtype = GGML_TYPE_BF16;
-    {
-        int64_t tidx = gguf_find_tensor(gctx, "blk.0.attn_q.weight");
-        if (tidx >= 0) wtype = gguf_get_tensor_type(gctx, tidx);
-    }
+    // Weight type follows the file (per-tensor types support mixed quants like Q4_K_M).
+    auto tensor_type_from_gguf = [&](const char * name, ggml_type fallback) -> ggml_type {
+        const int64_t tidx = gguf_find_tensor(gctx, name);
+        return tidx >= 0 ? gguf_get_tensor_type(gctx, tidx) : fallback;
+    };
+    ggml_type wtype = tensor_type_from_gguf("blk.0.attn_q.weight", GGML_TYPE_BF16);
     out.weight_type = wtype;
-    std::fprintf(stderr, "[muse-glimmer] detected weight type: %s\n",
-                 ggml_type_name(wtype));
+    bool saw_mixed_quant = false;
+    auto weight_type_for = [&](const char * name) -> ggml_type {
+        const ggml_type t = tensor_type_from_gguf(name, wtype);
+        if (t != wtype) saw_mixed_quant = true;
+        return t;
+    };
+
+    // Resolve Muse Glimmer vision special token ids from the GGUF vocabulary.
+    out.image_pad_id = -1;
+    out.image_start_id = -1;
+    out.image_end_id = -1;
+    {
+        const int64_t tok_key = gguf_find_key(gctx, "tokenizer.ggml.tokens");
+        if (tok_key >= 0 && gguf_get_kv_type(gctx, tok_key) == GGUF_TYPE_ARRAY &&
+            gguf_get_arr_type(gctx, tok_key) == GGUF_TYPE_STRING) {
+            const int64_t n_tok = gguf_get_arr_n(gctx, tok_key);
+            for (int64_t i = 0; i < n_tok; ++i) {
+                const char * s = gguf_get_arr_str(gctx, tok_key, i);
+                if (!s) continue;
+                if (std::strcmp(s, "<|patch|>") == 0) out.image_pad_id = (int) i;
+                else if (std::strcmp(s, "<|image_start|>") == 0) out.image_start_id = (int) i;
+                else if (std::strcmp(s, "<|image_end|>") == 0) out.image_end_id = (int) i;
+            }
+        }
+    }
 
     const int n_layer = out.n_layer;
     const int n_tensors_per_layer = 14;
@@ -189,36 +212,47 @@ bool load_muse_glimmer_model(const std::string & path,
     const int n_ff   = out.n_ff;
     const int q_dim  = out.n_head * out.head_dim;
     const int kv_dim = out.n_head_kv * out.head_dim;
-    const ggml_type weight_type = out.weight_type;
 
     out.out_norm = ggml_new_tensor_1d(out.ctx, GGML_TYPE_F32, n_embd);
-    out.output   = ggml_new_tensor_2d(out.ctx, weight_type, n_embd, out.n_vocab);
+    out.output   = ggml_new_tensor_2d(out.ctx, weight_type_for("output.weight"), n_embd, out.n_vocab);
     ggml_set_name(out.out_norm, "output_norm.weight");
     ggml_set_name(out.output,   "output.weight");
 
     out.layers.resize(n_layer);
+    char tnm[128];
     for (int il = 0; il < n_layer; ++il) {
         auto & L = out.layers[il];
         L.attn_norm      = ggml_new_tensor_1d(out.ctx, GGML_TYPE_F32, n_embd);
         L.attn_post_norm = ggml_new_tensor_1d(out.ctx, GGML_TYPE_F32, n_embd);
-        L.wq        = ggml_new_tensor_2d(out.ctx, weight_type, n_embd, q_dim);
+        std::snprintf(tnm, sizeof(tnm), "blk.%d.attn_q.weight", il);
+        L.wq        = ggml_new_tensor_2d(out.ctx, weight_type_for(tnm), n_embd, q_dim);
         // Keep wqkv_gate adjacent to wq in the weight buffer: the graph runs
         // the Q||gate pair as one stacked GEMM when the backend allows it
         // (ggml_backend_cuda_row_stack_inexact).
-        L.wqkv_gate = ggml_new_tensor_2d(out.ctx, weight_type, n_embd, q_dim);
-        L.wk        = ggml_new_tensor_2d(out.ctx, weight_type, n_embd, kv_dim);
-        L.wv        = ggml_new_tensor_2d(out.ctx, weight_type, n_embd, kv_dim);
-        L.wo        = ggml_new_tensor_2d(out.ctx, weight_type, q_dim, n_embd);
+        std::snprintf(tnm, sizeof(tnm), "blk.%d.attn_gate.weight", il);
+        L.wqkv_gate = ggml_new_tensor_2d(out.ctx, weight_type_for(tnm), n_embd, q_dim);
+        std::snprintf(tnm, sizeof(tnm), "blk.%d.attn_k.weight", il);
+        L.wk        = ggml_new_tensor_2d(out.ctx, weight_type_for(tnm), n_embd, kv_dim);
+        std::snprintf(tnm, sizeof(tnm), "blk.%d.attn_v.weight", il);
+        L.wv        = ggml_new_tensor_2d(out.ctx, weight_type_for(tnm), n_embd, kv_dim);
+        std::snprintf(tnm, sizeof(tnm), "blk.%d.attn_output.weight", il);
+        L.wo        = ggml_new_tensor_2d(out.ctx, weight_type_for(tnm), q_dim, n_embd);
         L.q_norm    = ggml_new_tensor_1d(out.ctx, GGML_TYPE_F32, out.head_dim);
         L.k_norm    = ggml_new_tensor_1d(out.ctx, GGML_TYPE_F32, out.head_dim);
         L.ffn_norm      = ggml_new_tensor_1d(out.ctx, GGML_TYPE_F32, n_embd);
         L.ffn_post_norm = ggml_new_tensor_1d(out.ctx, GGML_TYPE_F32, n_embd);
-        L.ffn_gate = ggml_new_tensor_2d(out.ctx, weight_type, n_embd, n_ff);
-        L.ffn_up   = ggml_new_tensor_2d(out.ctx, weight_type, n_embd, n_ff);
-        L.ffn_down = ggml_new_tensor_2d(out.ctx, weight_type, n_ff, n_embd);
+        std::snprintf(tnm, sizeof(tnm), "blk.%d.ffn_gate.weight", il);
+        L.ffn_gate = ggml_new_tensor_2d(out.ctx, weight_type_for(tnm), n_embd, n_ff);
+        std::snprintf(tnm, sizeof(tnm), "blk.%d.ffn_up.weight", il);
+        L.ffn_up   = ggml_new_tensor_2d(out.ctx, weight_type_for(tnm), n_embd, n_ff);
+        std::snprintf(tnm, sizeof(tnm), "blk.%d.ffn_down.weight", il);
+        L.ffn_down = ggml_new_tensor_2d(out.ctx, weight_type_for(tnm), n_ff, n_embd);
         // Hybrid SWA: full attention every swa_pattern-th layer (il%4==3).
         L.is_swa = (il % out.swa_pattern) != (out.swa_pattern - 1);
     }
+    std::fprintf(stderr, "[muse-glimmer] detected weight type: %s%s (output=%s, img_pad=%d)\n",
+                 ggml_type_name(wtype), saw_mixed_quant ? " (mixed-quant)" : "",
+                 ggml_type_name(out.output->type), out.image_pad_id);
 
     out.buf = ggml_backend_alloc_ctx_tensors(out.ctx, backend);
     if (!out.buf) {

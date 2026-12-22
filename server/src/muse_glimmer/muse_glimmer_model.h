@@ -92,6 +92,9 @@ struct MuseGlimmerWeights {
     float logit_scale = 0.19611613513818404f; // output_multiplier
     int   eos_id     = 200001;
     int   eot_id     = 200008;
+    int   image_pad_id   = -1;
+    int   image_start_id = -1;
+    int   image_end_id   = -1;
 };
 
 bool load_muse_glimmer_model(const std::string & gguf_path,
