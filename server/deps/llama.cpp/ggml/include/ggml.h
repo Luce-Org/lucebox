@@ -2715,6 +2715,13 @@ extern "C" {
             int                   tree_scratch_base,
             int                   tree_scratch_stride);
 
+    // Optional sliding-window bound on a GGML_OP_PAGED_ATTN tensor (0 = full
+    // attention). When swa_window > 0, each query attends only to tokens within
+    // the last swa_window positions and block_table columns wrap modulo ne[0].
+    GGML_API void ggml_paged_attn_set_swa_window(
+            struct ggml_tensor * tensor,
+            int                  swa_window);
+
     // TurboQuant FWHT rotation. direction: 0 = forward, 1 = inverse.
     // Applies signs1 -> FWHT -> signs2 (forward) or signs2 -> FWHT -> signs1 (inverse).
     // Used for KV cache rotation in TurboQuant quantization types (TQ3_0).

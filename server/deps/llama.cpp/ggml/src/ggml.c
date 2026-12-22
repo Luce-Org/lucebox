@@ -6338,6 +6338,7 @@ static struct ggml_tensor * ggml_paged_attn_ext_impl(
     ggml_set_op_params_i32(result, 3, tree_width);
     ggml_set_op_params_i32(result, 4, tree_scratch_base);
     ggml_set_op_params_i32(result, 5, tree_scratch_stride);
+    ggml_set_op_params_i32(result, 6, 0);
 
     result->op     = GGML_OP_PAGED_ATTN;
     result->src[0] = q;
@@ -6395,6 +6396,14 @@ struct ggml_tensor * ggml_paged_attn_ext_tree(
         active_slot_ids, query_positions, scale, block_size,
         max_kv_seq_len, parent_ids, tree_sizes, tree_width,
         tree_scratch_base, tree_scratch_stride);
+}
+
+void ggml_paged_attn_set_swa_window(
+        struct ggml_tensor * tensor,
+        int                  swa_window) {
+    GGML_ASSERT(tensor != NULL && tensor->op == GGML_OP_PAGED_ATTN);
+    GGML_ASSERT(swa_window >= 0);
+    ggml_set_op_params_i32(tensor, 6, swa_window);
 }
 
 // ggml_flash_attn_back

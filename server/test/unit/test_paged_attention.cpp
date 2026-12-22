@@ -709,3 +709,241 @@ TEST_CASE(PagedAttention, RaggedCausalPositionsMatchReference) {
         false,
     }, active_slot_ids, query_positions);
 }
+
+TEST_CASE(PagedAttention, MuseD128FullAndSwaRingMatchReference) {
+    // Muse Glimmer exact geometry: D=128, n_head=32, n_head_kv=2 (GQA=16),
+    // testing both full attention and ring-wrapped SWA (window=64, ring=128
+    // tokens = 8 blocks/slot, kv_seq_len=210 > 128!) across ragged prefill +
+    // decode and 16-node speculative tree verify, for both F16 and Q8_0 KV.
+    constexpr int MD = 128;
+    constexpr int MH = 32;
+    constexpr int MHK = 2;
+    constexpr int MBLK = 16;
+    constexpr int N_SLOTS = 3;
+    constexpr int RING_BLOCKS = 8; // 128 tokens per slot ring
+    constexpr int RING_TOKS = RING_BLOCKS * MBLK;
+    constexpr int SWA_WIN = 64;
+    constexpr int TREE_W = 16;
+    constexpr int TREE_STRIDE = 16;
+
+    ggml_backend_t backend = ggml_backend_cuda_init(0);
+    REQUIRE_NOT_NULL(backend);
+
+    auto run_muse_case = [&](ggml_type kv_type, int swa_window, bool tree_mode) {
+        const std::vector<int32_t> kv_lens = {210, 45, 129};
+        const int prefix_pool_toks = N_SLOTS * (swa_window > 0 ? RING_TOKS : 256);
+        const int max_blocks = swa_window > 0 ? RING_BLOCKS : 16;
+        const int tree_base = tree_mode ? prefix_pool_toks : 0;
+        const int pool_toks = prefix_pool_toks + (tree_mode ? N_SLOTS * TREE_STRIDE : 0);
+        const int n_rows = tree_mode ? (2 * TREE_W) : 20;
+
+        std::vector<int32_t> bt((size_t) max_blocks * N_SLOTS, -1);
+        for (int s = 0; s < N_SLOTS; ++s) {
+            for (int b = 0; b < max_blocks; ++b) {
+                bt[(size_t) s * max_blocks + b] = s * max_blocks + b;
+            }
+        }
+
+        std::vector<int32_t> slot_ids(n_rows, -1);
+        std::vector<int32_t> qpos(n_rows, -1);
+        std::vector<int32_t> parents;
+        std::vector<int32_t> tree_sizes;
+        if (tree_mode) {
+            parents.assign((size_t) 2 * TREE_W, -1);
+            tree_sizes = {16, 11};
+            for (int ts = 0; ts < 2; ++ts) {
+                const int slot = (ts == 0) ? 0 : 2;
+                for (int i = 0; i < TREE_W; ++i) {
+                    slot_ids[(size_t) ts * TREE_W + i] = slot;
+                    // Branching tree: 0<-1<-2<-3<-4, 0<-5<-6, 2<-7<-8, ...
+                    if (i == 0) parents[(size_t) ts * TREE_W + i] = -1;
+                    else if (i == 5) parents[(size_t) ts * TREE_W + i] = 0;
+                    else if (i == 7) parents[(size_t) ts * TREE_W + i] = 2;
+                    else parents[(size_t) ts * TREE_W + i] = i - 1;
+                }
+            }
+        } else {
+            // Mix of wrapped slot 0 (rows at 195..209), slot 1 (rows at 0, 44), slot 2 (128), and padding
+            for (int i = 0; i < 15; ++i) {
+                slot_ids[i] = 0;
+                qpos[i] = 195 + i;
+            }
+            slot_ids[15] = 1; qpos[15] = 0;
+            slot_ids[16] = 1; qpos[16] = 44;
+            slot_ids[17] = 2; qpos[17] = 128;
+            slot_ids[18] = 0; qpos[18] = 209;
+            slot_ids[19] = -1; qpos[19] = -1;
+        }
+
+        // Deterministic synthetic Q, K, V
+        std::vector<float> q_f32((size_t) MD * n_rows * MH);
+        std::vector<float> k_f32((size_t) MD * pool_toks * MHK);
+        std::vector<float> v_f32((size_t) MD * pool_toks * MHK);
+        for (size_t i = 0; i < q_f32.size(); ++i) q_f32[i] = std::sin((float) (i * 13 + 3) * 0.017f) * 0.6f;
+        for (size_t i = 0; i < k_f32.size(); ++i) k_f32[i] = std::cos((float) (i * 7 + 5) * 0.013f) * 0.6f;
+        for (size_t i = 0; i < v_f32.size(); ++i) v_f32[i] = std::sin((float) (i * 11 + 1) * 0.019f) * 0.5f;
+
+        // Quantize K/V to kv_type and dequantize back for exact reference match
+        const size_t kv_row_bytes = ggml_row_size(kv_type, MD);
+        const size_t kv_total_rows = (size_t) pool_toks * MHK;
+        std::vector<uint8_t> k_raw(kv_total_rows * kv_row_bytes);
+        std::vector<uint8_t> v_raw(kv_total_rows * kv_row_bytes);
+        std::vector<float> k_ref(k_f32.size());
+        std::vector<float> v_ref(v_f32.size());
+        const auto * traits = ggml_get_type_traits(kv_type);
+        for (size_t r = 0; r < kv_total_rows; ++r) {
+            traits->from_float_ref(k_f32.data() + r * MD, k_raw.data() + r * kv_row_bytes, MD);
+            traits->to_float(k_raw.data() + r * kv_row_bytes, k_ref.data() + r * MD, MD);
+            traits->from_float_ref(v_f32.data() + r * MD, v_raw.data() + r * kv_row_bytes, MD);
+            traits->to_float(v_raw.data() + r * kv_row_bytes, v_ref.data() + r * MD, MD);
+        }
+
+        const float scale = 1.0f / std::sqrt((float) MD);
+
+        // Compute exact CPU reference
+        std::vector<float> ref((size_t) MD * n_rows * MH, 0.0f);
+        const int gqa = MH / MHK;
+        for (int row = 0; row < n_rows; ++row) {
+            const int s = slot_ids[row];
+            if (s < 0 || s >= N_SLOTS) continue;
+            int kv_len = kv_lens[s];
+            int win_start = 0;
+            int tree_seq = 0, qnode = -1, tsz = 0;
+            if (tree_mode) {
+                tree_seq = row / TREE_W;
+                qnode = row % TREE_W;
+                tsz = tree_sizes[tree_seq];
+                if (qnode >= tsz) continue;
+                int depth = 0, cur = qnode;
+                while (cur >= 0) {
+                    int par = parents[(size_t) tree_seq * TREE_W + cur];
+                    if (par < 0) break;
+                    cur = par;
+                    ++depth;
+                }
+                if (swa_window > 0 && kv_len + depth >= swa_window) {
+                    win_start = kv_len + depth - swa_window + 1;
+                }
+            } else {
+                if (qpos[row] < 0) continue;
+                kv_len = std::min(kv_len, qpos[row] + 1);
+                if (swa_window > 0 && kv_len - 1 >= swa_window) {
+                    win_start = kv_len - swa_window;
+                }
+            }
+
+            std::vector<int> phys_rows;
+            for (int t = win_start; t < kv_len; ++t) {
+                int lb = t / MBLK;
+                int bc = (swa_window > 0) ? (lb % max_blocks) : lb;
+                int pb = bt[(size_t) s * max_blocks + bc];
+                phys_rows.push_back(pb * MBLK + (t % MBLK));
+            }
+            if (tree_mode) {
+                for (int cand = 0; cand < tsz; ++cand) {
+                    int cur = qnode;
+                    bool vis = false;
+                    while (cur >= 0) {
+                        if (cur == cand) { vis = true; break; }
+                        cur = parents[(size_t) tree_seq * TREE_W + cur];
+                    }
+                    if (vis) {
+                        phys_rows.push_back(tree_base + s * TREE_STRIDE + cand);
+                    }
+                }
+            }
+
+            for (int h = 0; h < MH; ++h) {
+                const int hk = h / gqa;
+                const float * qv = q_f32.data() + ((size_t) h * n_rows + row) * MD;
+                std::vector<float> scores(phys_rows.size());
+                float max_s = -INFINITY;
+                for (size_t i = 0; i < phys_rows.size(); ++i) {
+                    const float * kv = k_ref.data() + ((size_t) hk * pool_toks + phys_rows[i]) * MD;
+                    double dot = 0.0;
+                    for (int d = 0; d < MD; ++d) dot += (double) qv[d] * (double) kv[d];
+                    scores[i] = (float) (dot * scale);
+                    if (scores[i] > max_s) max_s = scores[i];
+                }
+                double sum_w = 0.0;
+                std::vector<double> acc(MD, 0.0);
+                for (size_t i = 0; i < phys_rows.size(); ++i) {
+                    const double w = std::exp((double) (scores[i] - max_s));
+                    sum_w += w;
+                    const float * vv = v_ref.data() + ((size_t) hk * pool_toks + phys_rows[i]) * MD;
+                    for (int d = 0; d < MD; ++d) acc[d] += w * (double) vv[d];
+                }
+                float * ov = ref.data() + ((size_t) h * n_rows + row) * MD;
+                for (int d = 0; d < MD; ++d) ov[d] = sum_w > 0.0 ? (float) (acc[d] / sum_w) : 0.0f;
+            }
+        }
+
+        // Run GPU graph
+        const size_t ctx_sz = ggml_tensor_overhead() * 32 + ggml_graph_overhead();
+        std::vector<uint8_t> arena(ctx_sz);
+        ggml_init_params gp{arena.size(), arena.data(), true};
+        ggml_context * gctx = ggml_init(gp);
+        REQUIRE_NOT_NULL(gctx);
+
+        ggml_tensor * tq  = ggml_new_tensor_3d(gctx, GGML_TYPE_F32, MD, n_rows, MH);
+        ggml_tensor * tk  = ggml_new_tensor_3d(gctx, kv_type, MD, pool_toks, MHK);
+        ggml_tensor * tv  = ggml_new_tensor_3d(gctx, kv_type, MD, pool_toks, MHK);
+        ggml_tensor * tbt = ggml_new_tensor_2d(gctx, GGML_TYPE_I32, max_blocks, N_SLOTS);
+        ggml_tensor * tkl = ggml_new_tensor_1d(gctx, GGML_TYPE_I32, N_SLOTS);
+        ggml_tensor * tas = ggml_new_tensor_1d(gctx, GGML_TYPE_I32, n_rows);
+        ggml_tensor * tqp = tree_mode ? nullptr : ggml_new_tensor_1d(gctx, GGML_TYPE_I32, n_rows);
+        ggml_tensor * tpa = tree_mode ? ggml_new_tensor_2d(gctx, GGML_TYPE_I32, TREE_W, 2) : nullptr;
+        ggml_tensor * tts = tree_mode ? ggml_new_tensor_1d(gctx, GGML_TYPE_I32, 2) : nullptr;
+
+        ggml_tensor * out = tree_mode
+            ? ggml_paged_attn_ext_tree(gctx, tq, tk, tv, tbt, tkl, tas, nullptr,
+                                       scale, MBLK, 210, tpa, tts, tree_base, TREE_STRIDE)
+            : ggml_paged_attn_ext(gctx, tq, tk, tv, tbt, tkl, tas, tqp, scale, MBLK, 210);
+        if (swa_window > 0) {
+            ggml_paged_attn_set_swa_window(out, swa_window);
+        }
+
+        ggml_cgraph * gf = ggml_new_graph(gctx);
+        ggml_build_forward_expand(gf, out);
+
+        ggml_backend_buffer_t buf = ggml_backend_alloc_ctx_tensors(gctx, backend);
+        REQUIRE_NOT_NULL(buf);
+
+        ggml_backend_tensor_set(tq, q_f32.data(), 0, ggml_nbytes(tq));
+        ggml_backend_tensor_set(tk, k_raw.data(), 0, ggml_nbytes(tk));
+        ggml_backend_tensor_set(tv, v_raw.data(), 0, ggml_nbytes(tv));
+        ggml_backend_tensor_set(tbt, bt.data(), 0, ggml_nbytes(tbt));
+        ggml_backend_tensor_set(tkl, kv_lens.data(), 0, ggml_nbytes(tkl));
+        ggml_backend_tensor_set(tas, slot_ids.data(), 0, ggml_nbytes(tas));
+        if (tqp) ggml_backend_tensor_set(tqp, qpos.data(), 0, ggml_nbytes(tqp));
+        if (tpa) ggml_backend_tensor_set(tpa, parents.data(), 0, ggml_nbytes(tpa));
+        if (tts) ggml_backend_tensor_set(tts, tree_sizes.data(), 0, ggml_nbytes(tts));
+
+        CHECK_EQUAL(ggml_backend_graph_compute(backend, gf), GGML_STATUS_SUCCESS);
+
+        std::vector<float> got(ref.size());
+        ggml_backend_tensor_get(out, got.data(), 0, ggml_nbytes(out));
+
+        float max_err = 0.0f;
+        for (size_t i = 0; i < ref.size(); ++i) {
+            max_err = std::max(max_err, std::fabs(got[i] - ref[i]));
+        }
+        std::printf("[test_paged_attn_d128] kv=%s swa=%d tree=%d max_err=%.6g\n",
+                    ggml_type_name(kv_type), swa_window, (int) tree_mode, max_err);
+        CHECK(max_err < 2.0e-3f);
+
+        ggml_backend_buffer_free(buf);
+        ggml_free(gctx);
+    };
+
+    run_muse_case(GGML_TYPE_F16,  0,       false);
+    run_muse_case(GGML_TYPE_Q8_0, 0,       false);
+    run_muse_case(GGML_TYPE_F16,  SWA_WIN, false);
+    run_muse_case(GGML_TYPE_Q8_0, SWA_WIN, false);
+    run_muse_case(GGML_TYPE_F16,  0,       true);
+    run_muse_case(GGML_TYPE_Q8_0, 0,       true);
+    run_muse_case(GGML_TYPE_F16,  SWA_WIN, true);
+    run_muse_case(GGML_TYPE_Q8_0, SWA_WIN, true);
+
+    ggml_backend_free(backend);
+}
