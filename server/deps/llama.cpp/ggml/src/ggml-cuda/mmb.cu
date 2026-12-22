@@ -6,6 +6,8 @@
 #include "mmid.cuh"
 #include <vector>
 #include <unordered_set>
+#include <atomic>
+#include <mutex>
 
 #if defined(__gfx1151__) || !defined(__HIP_DEVICE_COMPILE__)
 
@@ -851,27 +853,68 @@ __global__ void mmb_build_desc2(const int32_t * __restrict__ bounds, uint32_t * 
 }
 
 struct mmb_cache_entry { const ggml_tensor * root; const void * data; size_t n; ggml_cuda_pool_alloc<uint16_t> * buf; };
-static std::vector<mmb_cache_entry> g_mmb_cache;
-static mmb_cache_entry g_mmb_slots[4] = {{nullptr,nullptr,0,nullptr},{nullptr,nullptr,0,nullptr},{nullptr,nullptr,0,nullptr},{nullptr,nullptr,0,nullptr}};
-static std::unordered_set<const ggml_tensor *> g_mmb_bf16_only;
-// Tensors whose buffer holds only an F16 form in place (the routed down rows read by the MoE-mode HC combine).
-static std::unordered_set<const ggml_tensor *> g_mmb_f16_only;
+
+// All MMB graph state, one instance per device, kept for the life of the process (never torn down with a thread).
+// In a pipelined pair pass the deferred cold owner computes graphs on its own thread and device while the main
+// thread computes the next band, so neither may clear or grow the other's containers. Each instance's lock is held
+// around every host-side read or change of its fields. A kernel already reading a returned cache buffer is not covered
+// by that lock, so two graphs on one device still must not run at once; the pair keeps one graph per device.
+struct mmb_dev_state {
+    std::mutex mu;
+    std::vector<mmb_cache_entry> cache;
+    // F16 twin of the bf16 activation cache (Q8_0 -> F16 WMMA route).
+    std::vector<mmb_cache_entry> f16_cache;
+    mmb_cache_entry slots[4] = {{nullptr,nullptr,0,nullptr},{nullptr,nullptr,0,nullptr},{nullptr,nullptr,0,nullptr},{nullptr,nullptr,0,nullptr}};
+    size_t slot_cap[4] = {0, 0, 0, 0};
+    std::unordered_set<const ggml_tensor *> bf16_only;
+    // bf16_only.size() + f16_only.size(), kept with the sets, so the per-node check needs no lock.
+    std::atomic<size_t> n_marks{0};
+    // Tensors whose buffer holds only an F16 form in place (the routed down rows read by the MoE-mode HC combine).
+    std::unordered_set<const ggml_tensor *> f16_only;
+    // Q8 activation tile buffer (ggml_cuda_mmb_q8_reserve) and the tensor it was last written for.
+    ggml_cuda_pool_alloc<int8_t> * q8_buf = nullptr;
+    size_t q8_cap = 0;
+    const ggml_tensor * q8_root = nullptr;
+    const void * q8_data = nullptr;
+    // BF16 weight shadows (raw cudaMalloc on this device) keyed by weight data pointer: built once, reused by every
+    // graph on this device until ggml_cuda_mmb_release_all.
+    std::unordered_map<const void *, uint16_t *> shadow;
+    size_t shadow_bytes = 0;
+};
+static mmb_dev_state g_mmb_dev[GGML_CUDA_MAX_DEVICES];
+static mmb_dev_state & mmb_state(const ggml_backend_cuda_context & ctx) { return g_mmb_dev[ctx.device]; }
+// Valid only inside graph compute, where the current device is the graph's.
+static mmb_dev_state & mmb_state() { return g_mmb_dev[ggml_cuda_get_device()]; }
 
 static size_t mmb_cache_max() { return 4; }
 static const ggml_tensor * mmb_root(const ggml_tensor * t) { return t->view_src ? t->view_src : t; }
-static uint16_t * mmb_cache_insert(ggml_backend_cuda_context & ctx, const ggml_tensor * t, const size_t n) {
-    if (g_mmb_cache.size() >= mmb_cache_max()) { delete g_mmb_cache.front().buf; g_mmb_cache.erase(g_mmb_cache.begin()); }
+// ggml_cuda_mmb_bf16_src for a caller that holds s.mu.
+static const uint16_t * mmb_bf16_src_locked(const mmb_dev_state & s, const ggml_tensor * t) {
+    if (!t) return nullptr;
+    if (s.bf16_only.count(t) > 0) return (const uint16_t *) t->data;
+    const ggml_tensor * tr = mmb_root(t);
+    for (const ggml_tensor * m : s.bf16_only) {
+        if (mmb_root(m) == tr && t->view_offs == m->view_offs && t->data == m->data) {
+            return (const uint16_t *) t->data;
+        }
+    }
+    return nullptr;
+}
+static uint16_t * mmb_cache_insert(mmb_dev_state & s, ggml_backend_cuda_context & ctx, const ggml_tensor * t, const size_t n) {
+    if (s.cache.size() >= mmb_cache_max()) { delete s.cache.front().buf; s.cache.erase(s.cache.begin()); }
     auto * buf = new ggml_cuda_pool_alloc<uint16_t>(ctx.pool(), n);
-    g_mmb_cache.push_back({mmb_root(t), t->data, n, buf});
+    s.cache.push_back({mmb_root(t), t->data, n, buf});
     return buf->get();
 }
 static const uint16_t * mmb_bf16_activation(ggml_backend_cuda_context & ctx, const ggml_tensor * src1, const size_t n, cudaStream_t stream) {
+    mmb_dev_state & s = mmb_state(ctx);
+    std::lock_guard<std::mutex> lock(s.mu);
     // A bf16-only tensor holds its bf16 form in place; never re-convert it.
-    if (const uint16_t * b = ggml_cuda_mmb_bf16_src(src1)) return b;
+    if (const uint16_t * b = mmb_bf16_src_locked(s, src1)) return b;
     const ggml_tensor * root = mmb_root(src1);
-    for (auto & e : g_mmb_slots) if (e.buf && e.root == root && e.data == src1->data && e.n == n) return e.buf->get();
-    for (auto & e : g_mmb_cache) if (e.root == root && e.data == src1->data && e.n == n) return e.buf->get();
-    uint16_t * buf = mmb_cache_insert(ctx, src1, n);
+    for (auto & e : s.slots) if (e.buf && e.root == root && e.data == src1->data && e.n == n) return e.buf->get();
+    for (auto & e : s.cache) if (e.root == root && e.data == src1->data && e.n == n) return e.buf->get();
+    uint16_t * buf = mmb_cache_insert(s, ctx, src1, n);
     mmb_cvt_f32_bf16<<<(unsigned)((n / 8 + 255) / 256), 256, 0, stream>>>((const float *) src1->data, buf, n);
     return buf;
 }
@@ -879,17 +922,18 @@ static const uint16_t * mmb_bf16_activation(ggml_backend_cuda_context & ctx, con
 // F16 twin of the bf16 activation cache for the Q8_0 -> F16 WMMA route: an F32 activation is converted once per
 // graph and shared by every GEMM that reads it (qkv/gate, q/k/v); converting in the tile load instead re-reads F32
 // per row tile and ran ssm_out/HC down at half speed (docs/performance/qwen4exp-q8-dense).
-static std::vector<mmb_cache_entry> g_mmb_f16_cache;
 __global__ void mmb_cvt_f32_f16(const float * __restrict__ x, _Float16 * __restrict__ y, const size_t n) {
     const size_t i = (size_t) blockIdx.x * blockDim.x + threadIdx.x;
     if (i < n) y[i] = mq_f2h_sat(x[i]);
 }
 static const _Float16 * mmb_f16_activation(ggml_backend_cuda_context & ctx, const ggml_tensor * src1, const size_t n, cudaStream_t stream) {
+    mmb_dev_state & s = mmb_state(ctx);
+    std::lock_guard<std::mutex> lock(s.mu);
     const ggml_tensor * root = mmb_root(src1);
-    for (auto & e : g_mmb_f16_cache) if (e.root == root && e.data == src1->data && e.n == n) return (const _Float16 *) e.buf->get();
-    if (g_mmb_f16_cache.size() >= mmb_cache_max()) { delete g_mmb_f16_cache.front().buf; g_mmb_f16_cache.erase(g_mmb_f16_cache.begin()); }
+    for (auto & e : s.f16_cache) if (e.root == root && e.data == src1->data && e.n == n) return (const _Float16 *) e.buf->get();
+    if (s.f16_cache.size() >= mmb_cache_max()) { delete s.f16_cache.front().buf; s.f16_cache.erase(s.f16_cache.begin()); }
     auto * buf = new ggml_cuda_pool_alloc<uint16_t>(ctx.pool(), n);
-    g_mmb_f16_cache.push_back({root, src1->data, n, buf});
+    s.f16_cache.push_back({root, src1->data, n, buf});
     mmb_cvt_f32_f16<<<(unsigned) ((n + 255) / 256), 256, 0, stream>>>((const float *) src1->data, (_Float16 *) buf->get(), n);
     return (const _Float16 *) buf->get();
 }
@@ -937,16 +981,17 @@ __global__ void mmb_dq_iq4nl_bf16_kernel(const uint8_t * __restrict__ W, uint16_
         o[2*w] = q4x_pack2(l0, l1); o[2*w + 1] = q4x_pack2(l2, l3); o[8 + 2*w] = q4x_pack2(h0, h1); o[8 + 2*w + 1] = q4x_pack2(h2, h3);
     }
 }
-static std::unordered_map<const void *, uint16_t *> g_mmb_shadow;
-static size_t g_mmb_shadow_bytes = 0;
 constexpr size_t MMB_SHADOW_CAP = size_t{6144} << 20;
+// The cap counts every device's shadows together, as it did when one process-wide map held them all.
+static std::atomic<size_t> g_mmb_shadow_total{0};
 static bool mmb_is_resident_q6k(const ggml_tensor * w) { return w && w->type == GGML_TYPE_Q6_K && w->op == GGML_OP_NONE && w->data && w->buffer && w->ne[2] == 1 && w->ne[3] == 1 && ggml_is_contiguous(w) && w->ne[0] % 256 == 0 && w->ne[1] <= 32768; }
 static bool mmb_is_resident_iq4(const ggml_tensor * w) { return w && w->type == GGML_TYPE_IQ4_NL && w->op == GGML_OP_NONE && w->data && w->buffer && w->ne[2] == 1 && w->ne[3] == 1 && ggml_is_contiguous(w); }
 // Q5_K is a handful of attn_output weights; shadowing them routes the GEMM to
 // cuBLAS instead of the ~7 TFLOP/s hand-rolled Q5_K mmb path.
 static bool mmb_is_resident_q5k(const ggml_tensor * w) { return w && w->type == GGML_TYPE_Q5_K && w->op == GGML_OP_NONE && w->data && w->buffer && w->ne[2] == 1 && w->ne[3] == 1 && ggml_is_contiguous(w) && w->ne[0] % 256 == 0 && w->ne[1] <= 32768; }
-static const uint16_t * mmb_shadow_lookup(const ggml_tensor * w) {
-    auto it = g_mmb_shadow.find(w->data); return it == g_mmb_shadow.end() ? nullptr : it->second;
+// Caller holds s.mu.
+static const uint16_t * mmb_shadow_lookup(const mmb_dev_state & s, const ggml_tensor * w) {
+    auto it = s.shadow.find(w->data); return it == s.shadow.end() ? nullptr : it->second;
 }
 
 // Only the scoped qwen4exp profile enables MMB; other models retain their numerics.
@@ -963,7 +1008,10 @@ int mmb_mmid_min_t() { return 32; }
 // bf16 weight shadow (mmb_shadow_prepare) as a raw pointer, so a GEMM can feed
 // it to cuBLAS/hipBLASLt instead of running the hand-rolled mmb kernel.
 const void * ggml_cuda_mmb_shadow_ptr(const ggml_tensor * w) {
-    return (!w || !mmb_enabled()) ? nullptr : (const void *) mmb_shadow_lookup(w);
+    if (!w || !mmb_enabled()) return nullptr;
+    mmb_dev_state & s = mmb_state();
+    std::lock_guard<std::mutex> lock(s.mu);
+    return (const void *) mmb_shadow_lookup(s, w);
 }
 
 // The bf16-only mark is set on the xn view created by hc_combine_norm, but its
@@ -971,77 +1019,124 @@ const void * ggml_cuda_mmb_shadow_ptr(const ggml_tensor * w) {
 // misses them. Resolve by shared root tensor + view offset + data pointer.
 const uint16_t * ggml_cuda_mmb_bf16_src(const ggml_tensor * t) {
     if (!t) return nullptr;
-    if (g_mmb_bf16_only.count(t) > 0) return (const uint16_t *) t->data;
-    const ggml_tensor * tr = mmb_root(t);
-    for (const ggml_tensor * m : g_mmb_bf16_only) {
-        if (mmb_root(m) == tr && t->view_offs == m->view_offs && t->data == m->data) {
-            return (const uint16_t *) t->data;
-        }
-    }
-    return nullptr;
+    mmb_dev_state & s = mmb_state();
+    std::lock_guard<std::mutex> lock(s.mu);
+    return mmb_bf16_src_locked(s, t);
 }
 
 const uint16_t * ggml_cuda_mmb_cache_lookup(const ggml_tensor * t) {
+    mmb_dev_state & s = mmb_state();
+    std::lock_guard<std::mutex> lock(s.mu);
     // A bf16-only tensor holds its form in place, so there is no cache slot to race.
-    if (const uint16_t * b = ggml_cuda_mmb_bf16_src(t)) return b;
+    if (const uint16_t * b = mmb_bf16_src_locked(s, t)) return b;
     const ggml_tensor * root = mmb_root(t);
-    for (auto & e : g_mmb_slots) if (e.buf && e.root == root && e.data == t->data) return e.buf->get();
-    for (auto & e : g_mmb_cache) if (e.root == root && e.data == t->data) return e.buf->get();
+    for (auto & e : s.slots) if (e.buf && e.root == root && e.data == t->data) return e.buf->get();
+    for (auto & e : s.cache) if (e.root == root && e.data == t->data) return e.buf->get();
     return nullptr;
 }
-static size_t g_mmb_slot_cap[4] = {0, 0, 0};
 uint16_t * ggml_cuda_mmb_slot_reserve(ggml_backend_cuda_context & ctx, int slot, const ggml_tensor * t, size_t n) {
-    mmb_cache_entry & e = g_mmb_slots[slot];
-    if (e.buf && g_mmb_slot_cap[slot] < n) { delete e.buf; e.buf = nullptr; }
-    if (!e.buf) { e.buf = new ggml_cuda_pool_alloc<uint16_t>(ctx.pool(), n); g_mmb_slot_cap[slot] = n; }
+    mmb_dev_state & s = mmb_state(ctx);
+    std::lock_guard<std::mutex> lock(s.mu);
+    mmb_cache_entry & e = s.slots[slot];
+    if (e.buf && s.slot_cap[slot] < n) { delete e.buf; e.buf = nullptr; }
+    if (!e.buf) { e.buf = new ggml_cuda_pool_alloc<uint16_t>(ctx.pool(), n); s.slot_cap[slot] = n; }
     e.root = mmb_root(t); e.data = t->data; e.n = n;
     return e.buf->get();
 }
 // One persistent buffer of Q8 activation tiles (mmb-w8a8.cuh layout), written by hc_combine_norm for its bf16-only xn
 // and read by the next HC down projection. Keyed like the bf16 slots; the graph consumes it before the next combine.
-static ggml_cuda_pool_alloc<int8_t> * g_mmb_q8_buf = nullptr;
-static size_t g_mmb_q8_cap = 0;
-static const ggml_tensor * g_mmb_q8_root = nullptr;
-static const void * g_mmb_q8_data = nullptr;
 int8_t * ggml_cuda_mmb_q8_reserve(ggml_backend_cuda_context & ctx, const ggml_tensor * t, size_t bytes) {
-    if (g_mmb_q8_buf && g_mmb_q8_cap < bytes) { delete g_mmb_q8_buf; g_mmb_q8_buf = nullptr; }
-    if (!g_mmb_q8_buf) { g_mmb_q8_buf = new ggml_cuda_pool_alloc<int8_t>(ctx.pool(), bytes); g_mmb_q8_cap = bytes; }
-    g_mmb_q8_root = mmb_root(t); g_mmb_q8_data = t->data;
-    return g_mmb_q8_buf->get();
+    mmb_dev_state & s = mmb_state(ctx);
+    std::lock_guard<std::mutex> lock(s.mu);
+    if (s.q8_buf && s.q8_cap < bytes) { delete s.q8_buf; s.q8_buf = nullptr; }
+    if (!s.q8_buf) { s.q8_buf = new ggml_cuda_pool_alloc<int8_t>(ctx.pool(), bytes); s.q8_cap = bytes; }
+    s.q8_root = mmb_root(t); s.q8_data = t->data;
+    return s.q8_buf->get();
 }
-static const int8_t * mmb_q8_lookup(const ggml_tensor * t) {
-    return g_mmb_q8_buf && g_mmb_q8_root == mmb_root(t) && g_mmb_q8_data == t->data ? g_mmb_q8_buf->get() : nullptr;
+static const int8_t * mmb_q8_lookup(ggml_backend_cuda_context & ctx, const ggml_tensor * t) {
+    mmb_dev_state & s = mmb_state(ctx);
+    std::lock_guard<std::mutex> lock(s.mu);
+    return s.q8_buf && s.q8_root == mmb_root(t) && s.q8_data == t->data ? s.q8_buf->get() : nullptr;
 }
 size_t ggml_cuda_mmb_w8a8_tile_bytes(int T, int K) { return mmb_w8a8_tile_bytes(T, K); }
-size_t ggml_cuda_mmb_marks_count() { return g_mmb_bf16_only.size() + g_mmb_f16_only.size(); }
-void ggml_cuda_mmb_mark_f16_only(const ggml_tensor * t) { if (mmb_arch()) g_mmb_f16_only.insert(t); }
-bool ggml_cuda_mmb_is_f16_only(const ggml_tensor * t) { return g_mmb_f16_only.count(t) > 0; }
-void ggml_cuda_mmb_mark_bf16_only(const ggml_tensor * t) { if (mmb_arch()) g_mmb_bf16_only.insert(t); }
-bool ggml_cuda_mmb_is_bf16_only(const ggml_tensor * t) { return g_mmb_bf16_only.count(t) > 0; }
-// True when no graph left MMB state behind. Only graphs computed under the qwen4exp profile create any, so a graph
-// without it (another model's backend, e.g. the PFlash drafter scoring on its own thread beside a serving target)
-// then only reads these process-wide containers instead of clearing them under the other thread.
-static bool mmb_graph_state_empty() {
-    if (!g_mmb_cache.empty() || !g_mmb_f16_cache.empty() || !g_mmb_bf16_only.empty() || !g_mmb_f16_only.empty()) return false;
-    if (g_mmb_q8_root || g_mmb_q8_data) return false;
-    for (const auto & e : g_mmb_slots) if (e.root || e.data || e.n) return false;
+size_t ggml_cuda_mmb_marks_count(const ggml_backend_cuda_context & ctx) {
+    return mmb_state(ctx).n_marks.load(std::memory_order_relaxed);
+}
+void ggml_cuda_mmb_mark_f16_only(const ggml_tensor * t) {
+    if (!mmb_arch()) return;
+    mmb_dev_state & s = mmb_state();
+    std::lock_guard<std::mutex> lock(s.mu);
+    s.f16_only.insert(t);
+    s.n_marks.store(s.bf16_only.size() + s.f16_only.size(), std::memory_order_relaxed);
+}
+bool ggml_cuda_mmb_is_f16_only(const ggml_tensor * t) {
+    mmb_dev_state & s = mmb_state();
+    std::lock_guard<std::mutex> lock(s.mu);
+    return s.f16_only.count(t) > 0;
+}
+void ggml_cuda_mmb_mark_bf16_only(const ggml_tensor * t) {
+    if (!mmb_arch()) return;
+    mmb_dev_state & s = mmb_state();
+    std::lock_guard<std::mutex> lock(s.mu);
+    s.bf16_only.insert(t);
+    s.n_marks.store(s.bf16_only.size() + s.f16_only.size(), std::memory_order_relaxed);
+}
+bool ggml_cuda_mmb_is_bf16_only(const ggml_tensor * t) {
+    mmb_dev_state & s = mmb_state();
+    std::lock_guard<std::mutex> lock(s.mu);
+    return s.bf16_only.count(t) > 0;
+}
+// True when no graph left MMB state behind on this device. Only graphs computed under the qwen4exp profile create
+// any, so a graph without it (another model's backend, e.g. the PFlash drafter scoring on its own thread beside a
+// serving target) then only reads these containers instead of clearing them. Caller holds s.mu.
+static bool mmb_graph_state_empty(const mmb_dev_state & s) {
+    if (!s.cache.empty() || !s.f16_cache.empty() || !s.bf16_only.empty() || !s.f16_only.empty()) return false;
+    if (s.q8_root || s.q8_data) return false;
+    for (const auto & e : s.slots) if (e.root || e.data || e.n) return false;
     return true;
 }
-static bool mmb_buffers_empty() {
-    if (g_mmb_q8_buf || !g_mmb_shadow.empty()) return false;
-    for (const auto & e : g_mmb_slots) if (e.buf) return false;
+static bool mmb_buffers_empty(const mmb_dev_state & s) {
+    if (s.q8_buf || !s.shadow.empty()) return false;
+    for (const auto & e : s.slots) if (e.buf) return false;
     return true;
 }
-void ggml_cuda_mmb_begin_graph() { if (!mmb_enabled() && mmb_graph_state_empty()) return; for (auto & e : g_mmb_cache) delete e.buf; g_mmb_cache.clear(); for (auto & e : g_mmb_f16_cache) delete e.buf; g_mmb_f16_cache.clear(); for (auto & e : g_mmb_slots) { e.root = nullptr; e.data = nullptr; e.n = 0; } g_mmb_bf16_only.clear(); g_mmb_f16_only.clear(); g_mmb_q8_root = nullptr; g_mmb_q8_data = nullptr; }
+// Caller holds s.mu. Each pool buffer is freed to the pool it came from (ggml_cuda_pool_alloc keeps it).
+static void mmb_clear_graph_state(mmb_dev_state & s) {
+    for (auto & e : s.cache) delete e.buf;
+    s.cache.clear();
+    for (auto & e : s.f16_cache) delete e.buf;
+    s.f16_cache.clear();
+    for (auto & e : s.slots) { e.root = nullptr; e.data = nullptr; e.n = 0; }
+    s.bf16_only.clear(); s.f16_only.clear();
+    s.n_marks.store(0, std::memory_order_relaxed);
+    s.q8_root = nullptr; s.q8_data = nullptr;
+}
+// Clears only the calling device's state: a graph on another device (the cold owner's thread) keeps its own.
+void ggml_cuda_mmb_begin_graph() {
+    mmb_dev_state & s = mmb_state();
+    std::lock_guard<std::mutex> lock(s.mu);
+    if (!mmb_enabled() && mmb_graph_state_empty(s)) return;
+    mmb_clear_graph_state(s);
+}
 void ggml_cuda_mmb_release_all() {
-    if (mmb_graph_state_empty() && mmb_buffers_empty()) return;
-    ggml_cuda_mmb_begin_graph();
-    delete g_mmb_q8_buf; g_mmb_q8_buf = nullptr; g_mmb_q8_cap = 0;
-    for (int i = 0; i < 4; ++i) { if (g_mmb_slots[i].buf) delete g_mmb_slots[i].buf; g_mmb_slots[i].buf = nullptr; g_mmb_slot_cap[i] = 0; }
-    // Shadow weights are raw cudaMalloc keyed by data pointer: freed here (backend free or pool trim).
-    for (auto & e : g_mmb_shadow) { if (e.second) CUDA_CHECK(cudaFree(e.second)); }
-    g_mmb_shadow.clear();
-    g_mmb_shadow_bytes = 0;
+    const int previous_device = ggml_cuda_get_device();
+    for (int device = 0; device < GGML_CUDA_MAX_DEVICES; ++device) {
+        mmb_dev_state & s = g_mmb_dev[device];
+        std::lock_guard<std::mutex> lock(s.mu);
+        if (mmb_graph_state_empty(s) && mmb_buffers_empty(s)) continue;
+        mmb_clear_graph_state(s);
+        delete s.q8_buf; s.q8_buf = nullptr; s.q8_cap = 0;
+        for (int i = 0; i < 4; ++i) { if (s.slots[i].buf) delete s.slots[i].buf; s.slots[i].buf = nullptr; s.slot_cap[i] = 0; }
+        // Shadow weights are raw cudaMalloc keyed by data pointer: freed here (backend free or pool trim).
+        if (!s.shadow.empty()) {
+            ggml_cuda_set_device(device);
+            for (auto & e : s.shadow) { if (e.second) CUDA_CHECK(cudaFree(e.second)); }
+        }
+        s.shadow.clear();
+        g_mmb_shadow_total -= s.shadow_bytes;
+        s.shadow_bytes = 0;
+    }
+    ggml_cuda_set_device(previous_device);
 }
 
 // True when a MUL_MAT with weight w and n_tokens rows would take the Q8_0 -> F16 route and can read an F16 activation.
@@ -1138,7 +1233,7 @@ void ggml_cuda_mul_mat_mmb(ggml_backend_cuda_context & ctx, const ggml_tensor * 
     }
     if (src0->type == GGML_TYPE_Q8_0) {
         // Q8 activation tiles from hc_combine_norm (qwen4exp profile): the HC down projection on int8 WMMA.
-        if (const int8_t * xq = mmb_q8_lookup(src1)) {
+        if (const int8_t * xq = mmb_q8_lookup(ctx, src1)) {
             if (mmb_w8a8_launch((const uint8_t *) src0->data, xq, (float *) dst->data, T, M, K, stream)) {
                 CUDA_CHECK(cudaGetLastError()); return;
             }
@@ -1166,7 +1261,12 @@ void ggml_cuda_mul_mat_mmb(ggml_backend_cuda_context & ctx, const ggml_tensor * 
         CUDA_CHECK(cudaGetLastError());
         return;
     }
-    const uint16_t * shadow_pre = (src0->type == GGML_TYPE_IQ4_NL || src0->type == GGML_TYPE_Q6_K || src0->type == GGML_TYPE_Q5_K) ? mmb_shadow_lookup(src0) : nullptr;
+    const uint16_t * shadow_pre = nullptr;
+    if (src0->type == GGML_TYPE_IQ4_NL || src0->type == GGML_TYPE_Q6_K || src0->type == GGML_TYPE_Q5_K) {
+        mmb_dev_state & s = mmb_state(ctx);
+        std::lock_guard<std::mutex> lock(s.mu);
+        shadow_pre = mmb_shadow_lookup(s, src0);
+    }
     const bool big = (M >= 6144 && K >= 2560) || (shadow_pre && K >= 2560 && T >= 4096);
     uint16_t * Dh = (K == 320 && M == 10240) ? ggml_cuda_mmb_slot_reserve(ctx, 1, dst, (size_t) T * M) : nullptr;
     bool store_f32 = !(Dh && ggml_cuda_mmb_is_bf16_only(dst));
@@ -1330,21 +1430,24 @@ void ggml_cuda_mul_mat_id_mmb_glu(ggml_backend_cuda_context & ctx, const ggml_te
 // Called from graph_optimize (outside stream capture): create the shadow for an eligible IQ4_NL dense weight.
 void ggml_cuda_mmb_shadow_prepare(ggml_backend_cuda_context & ctx, const ggml_tensor * w) {
     if (!w || !mmb_enabled()) return;
+    // The shadow lives with the device that computes the weight's graphs and is reused by every later graph there.
+    mmb_dev_state & s = mmb_state(ctx);
+    std::lock_guard<std::mutex> lock(s.mu);
     if (mmb_is_resident_q6k(w)) {
-        if (g_mmb_shadow.count(w->data) > 0) return;
+        if (s.shadow.count(w->data) > 0) return;
         const size_t n = (size_t) w->ne[0] * w->ne[1], bytes = n * 2;
-        if (g_mmb_shadow_bytes + bytes > MMB_SHADOW_CAP) { GGML_LOG_INFO("MMB_SHADOW cap reached; %s stays Q6_K\n", w->name); return; }
+        if (g_mmb_shadow_total.load() + bytes > MMB_SHADOW_CAP) { GGML_LOG_INFO("MMB_SHADOW cap reached; %s stays Q6_K\n", w->name); return; }
         uint16_t * buf = nullptr;
         if (cudaMalloc((void **) &buf, bytes) != cudaSuccess) { GGML_LOG_WARN("MMB_SHADOW alloc failed (%zu bytes)\n", bytes); return; }
         mmb_dq_q6k_bf16_kernel<<<(unsigned) ((n / 256 + 255) / 256), 256, 0, ctx.stream()>>>((const uint8_t *) w->data, buf, n / 256);
         CUDA_CHECK(cudaGetLastError());
-        g_mmb_shadow[w->data] = buf; g_mmb_shadow_bytes += bytes;
+        s.shadow[w->data] = buf; s.shadow_bytes += bytes; g_mmb_shadow_total += bytes;
         return;
     }
     if (mmb_is_resident_q5k(w)) {
-        if (g_mmb_shadow.count(w->data) > 0) return;
+        if (s.shadow.count(w->data) > 0) return;
         const size_t n = (size_t) w->ne[0] * w->ne[1], bytes = n * 2;
-        if (g_mmb_shadow_bytes + bytes > MMB_SHADOW_CAP) { GGML_LOG_INFO("MMB_SHADOW cap reached; %s stays Q5_K\n", w->name); return; }
+        if (g_mmb_shadow_total.load() + bytes > MMB_SHADOW_CAP) { GGML_LOG_INFO("MMB_SHADOW cap reached; %s stays Q5_K\n", w->name); return; }
         // No Q5_K->bf16 dequant; go via F16 (dequantize_row_q5_K) then F16->bf16.
         const to_fp16_cuda_t to_f16  = ggml_get_to_fp16_cuda(GGML_TYPE_Q5_K);
         const to_bf16_cuda_t to_bf16 = ggml_get_to_bf16_cuda(GGML_TYPE_F16);
@@ -1360,19 +1463,21 @@ void ggml_cuda_mmb_shadow_prepare(ggml_backend_cuda_context & ctx, const ggml_te
         to_bf16((const void *) tmp, (nv_bfloat16 *) buf, (int64_t) n, ctx.stream());
         CUDA_CHECK(cudaFree(tmp));
         CUDA_CHECK(cudaGetLastError());
-        g_mmb_shadow[w->data] = buf; g_mmb_shadow_bytes += bytes;
+        s.shadow[w->data] = buf; s.shadow_bytes += bytes; g_mmb_shadow_total += bytes;
         return;
     }
-    if (!mmb_is_resident_iq4(w) || g_mmb_shadow.count(w->data) > 0) return;
+    if (!mmb_is_resident_iq4(w) || s.shadow.count(w->data) > 0) return;
     const size_t n = (size_t) w->ne[0] * w->ne[1];
     const size_t bytes = n * 2;
-    if (g_mmb_shadow_bytes + bytes > MMB_SHADOW_CAP) { static bool warned = false; if (!warned) { GGML_LOG_INFO("MMB_SHADOW cap reached at %.1f MB; further weights stay IQ4_NL\n", g_mmb_shadow_bytes / 1048576.0); warned = true; } return; }
+    const size_t total = g_mmb_shadow_total.load();
+    if (total + bytes > MMB_SHADOW_CAP) { static std::atomic<bool> warned{false}; if (!warned.exchange(true)) { GGML_LOG_INFO("MMB_SHADOW cap reached at %.1f MB; further weights stay IQ4_NL\n", total / 1048576.0); } return; }
     uint16_t * buf = nullptr;
     if (cudaMalloc((void **) &buf, bytes) != cudaSuccess) { GGML_LOG_WARN("MMB_SHADOW alloc failed (%zu bytes)\n", bytes); return; }
     mmb_dq_iq4nl_bf16_kernel<<<(unsigned) ((n / 32 + 255) / 256), 256, 0, ctx.stream()>>>((const uint8_t *) w->data, buf, n / 32);
-    g_mmb_shadow[w->data] = buf;
+    s.shadow[w->data] = buf;
     CUDA_CHECK(cudaGetLastError());
-    g_mmb_shadow_bytes += bytes;
+    s.shadow_bytes += bytes;
+    g_mmb_shadow_total += bytes;
 }
 
 #else
@@ -1391,7 +1496,7 @@ const uint16_t * ggml_cuda_mmb_cache_lookup(const ggml_tensor *) { return nullpt
 const uint16_t * ggml_cuda_mmb_bf16_src(const ggml_tensor *) { return nullptr; }
 const void * ggml_cuda_mmb_shadow_ptr(const ggml_tensor *) { return nullptr; }
 uint16_t * ggml_cuda_mmb_slot_reserve(ggml_backend_cuda_context &, int, const ggml_tensor *, size_t) { return nullptr; }
-size_t ggml_cuda_mmb_marks_count() { return 0; }
+size_t ggml_cuda_mmb_marks_count(const ggml_backend_cuda_context &) { return 0; }
 void ggml_cuda_mmb_mark_bf16_only(const ggml_tensor *) {}
 bool ggml_cuda_mmb_is_bf16_only(const ggml_tensor *) { return false; }
 bool ggml_cuda_hc_gate_mix(ggml_backend_cuda_context &, const ggml_tensor *, const ggml_tensor *, const ggml_tensor *, ggml_tensor *, int, float, float) { return false; }

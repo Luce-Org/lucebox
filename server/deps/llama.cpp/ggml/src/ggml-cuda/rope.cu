@@ -1,3 +1,4 @@
+#include <atomic>
 #include "convert.cuh"
 #include "ggml-cuda/common.cuh"
 #include "ggml.h"
@@ -748,7 +749,8 @@ struct rope_table_entry {
 
 static rope_table_entry g_rope_tab[2];   // main + pooled positions; grow when a model needs more
 static int              g_rope_tab_next = 0;
-static uint64_t         g_rope_gen      = 1;
+// Bumped at every graph start, possibly by two threads at once.
+static std::atomic<uint64_t> g_rope_gen{1};
 
 void ggml_cuda_rope_begin_graph() { ++g_rope_gen; }
 
