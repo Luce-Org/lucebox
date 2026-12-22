@@ -19,11 +19,51 @@ switches are documented in [PFlash configuration](PFLASH_CONFIGURATION.md).
 
 | Variable | Default | Purpose |
 |---|---|---|
+| `LUCE_MUSE_TOOL_CHECKS` | unset (on for Muse Glimmer) | Legacy opt-in for Muse Glimmer (`muse_glimmer` / `muse-glimmer`) tool-use checks; the checks now run by default for that arch, so this variable is a no-op. Use `--no-tool-checks` or a per-request `"tool_checks": false` to turn them off. |
+| `LUCE_FA_D128_Q8_BN32` | unset | KILL SWITCH (burn-in, remove-by: 2027-03-01): =1 forces the BN=32 RDNA WMMA FlashAttention tile for D=128 Q8_0 KV on RDNA4 instead of the default BN=64 tile. |
+| `LUCE_FA_MAX_SPLITS` | auto (32/64/128 by KV len) | Override the maximum split-KV partition count in `fattn-rdna-wmma.cuh` (>=1). |
+| `LUCE_FATTN_RDNA_GATE` | 1 | KILL SWITCH (burn-in, remove-by: 2027-03-01): =0 disables fused RDNA WMMA FlashAttention + sigmoid output gating in `ggml-cuda.cu`. |
+| `LUCE_MUSE_FUSED_QKV_WRITE` | 1 | KILL SWITCH (burn-in, remove-by: 2027-03-01): =0 disables fused D=128 Q/K norm+RoPE and K/V `set_rows` cache write in `ggml-cuda.cu`. |
+| `LUCE_SMQ_POST_ADD_PRE` | 1 | KILL SWITCH (burn-in, remove-by: 2027-03-01): =0 disables fused split-K `small_m_qgemm` reduce + post-norm + residual add + pre-norm in `ggml-cuda.cu`. |
+| `LUCE_SMQ_ARGMAX` | 1 | KILL SWITCH (burn-in, remove-by: 2027-03-01): =0 disables fused `small_m_qgemm` + argmax on RDNA4 (`small-m-qgemm.cuh`). |
+| `LUCE_SMQ_F16_WMMA` | 1 | KILL SWITCH (burn-in, remove-by: 2027-03-01): =0 forces BF16 WMMA instead of F16 WMMA in `small-m-qgemm.cuh`. |
+| `LUCE_SMQ_SOFTCAP` | 1 | KILL SWITCH (burn-in, remove-by: 2027-03-01): =0 disables fused `small_m_qgemm` + logit softcap on RDNA4 (`small-m-qgemm.cuh`). |
+| `LUCE_SMQ_SWIGLU` | 1 | KILL SWITCH (burn-in, remove-by: 2027-03-01): =0 disables fused `small_m_qgemm` gate/up + SwiGLU on RDNA4 (`small-m-qgemm.cuh`). |
+| `LUCE_SMQ_TARGET_BLOCKS` | 256 | Override the split-K target CTA count (64..512) for Q4_K `small_m_qgemm` (`small-m-qgemm.cuh`). |
+| `LUCE_DRAFT_STACK_WEIGHTS` | 1 | KILL SWITCH (burn-in, remove-by: 2027-03-01): =0 disables stacked Q+K+V and aliased K+V draft projection buffers in `draft_gguf_loader.cpp`. |
+| `LUCE_MUSE_CONV_MODE` | 0 | A/B: control Muse Glimmer drafter dynamic-conv passes (`0` both, `1` skip finish, `2` skip prepare, `3` skip both). |
+| `LUCE_MUSE_BLOCK_SIZE` | 16 | Override Muse Glimmer DFlash2 draft block size (valid range 1..32). |
+| `LUCE_MUSE_CAPTURE_REVERSE` | unset | A/B: when set, reverse Muse Glimmer hidden-state feature capture order. |
+| `LUCE_MUSE_CAPTURE_SHIFT` | -1 (auto) | A/B: shift Muse Glimmer feature capture layer indices by the given integer offset. |
+| `LUCE_MUSE_DRAFT_NORMAL` | unset | A/B: when set, force NORMAL RoPE instead of NEOX RoPE on the Muse Glimmer DFlash2 drafter. |
+| `LUCE_MUSE_FEAT_F32` | unset | A/B: when set, allocate the Muse Glimmer drafter target-feature ring in F32 instead of BF16. |
+| `LUCE_MUSE_KV_HYBRID` | 1 when Q8_0 KV, else 0 | KILL SWITCH (burn-in, remove-by: 2027-03-01): =0 stores Muse Glimmer SWA layers in the compute KV type instead of keeping them in F16 alongside Q8_0 full-attention layers. |
+| `LUCE_MUSE_MASKLESS_CAUSAL` | 1 on eligible GPU configs | KILL SWITCH (burn-in, remove-by: 2027-03-01): =0 disables maskless causal attention on Muse Glimmer. |
+| `LUCE_MUSE_NORM_FUSE` | 1 on CUDA/HIP | KILL SWITCH (burn-in, remove-by: 2027-03-01): =0 disables fused RMS_NORM + MUL / RoPE chains in Muse Glimmer. |
+| `LUCE_MUSE_NO_CONV` | unset | A/B: when set, disables the Muse Glimmer drafter dynamic convolution (`conv_kernel_size = 0`). |
+| `LUCE_MUSE_NO_GRAPHS` | unset | DEBUG: when set, disables CUDA/HIP graph capture for Muse Glimmer target and draft steps. |
+| `LUCE_MUSE_NO_SELECTOR` | unset | A/B: when set, disables the DFlash2 top-K selector in Muse Glimmer speculative decoding. |
+| `LUCE_MUSE_QKV_4WAY` | 1 | KILL SWITCH (burn-in, remove-by: 2027-03-01): =0 disables 4-way stacked Q+K+V+gate projection in Muse Glimmer. |
+| `LUCE_MUSE_SELECTOR_SCALED_LOGITS` | unset | A/B: when set, applies target `logit_scale` and softcap to Muse Glimmer DFlash2 selector logits instead of raw `lm_head` logits. |
+| `LUCE_MUSE_SMQ_Q4K` | 1 | KILL SWITCH (burn-in, remove-by: 2027-03-01): =0 disables scoped RDNA4 Q4_K `small_m_qgemm` in Muse Glimmer target/draft/selector steps. |
+| `LUCE_MUSE_SPEC_DEBUG` | unset | DEBUG: when set, logs per-step Muse Glimmer speculative decoding acceptance and timing diagnostics to stderr. |
+| `LUCE_MUSE_STEP_DEBUG` | unset | DEBUG: when set, logs Muse Glimmer `do_step()` timing diagnostics to stderr. |
+| `LUCE_MUSE_SUFFIX_TREE` | 1 | KILL SWITCH (burn-in, remove-by: 2027-03-01): =0 disables n-gram suffix continuation grafting into Muse Glimmer DDTree. |
+| `LUCE_MUSE_TREE` | 1 | KILL SWITCH (burn-in, remove-by: 2027-03-01): =0 disables DDTree verification in Muse Glimmer speculative decoding (reverts to chain verify). |
+| `LUCE_MUSE_TREE_BUDGET` | 15 | Override Muse Glimmer DDTree node budget (clamped to 1..31). |
+| `LUCE_MUSE_TREE_CHAIN_SEED` | unset | A/B: =1 seeds Muse Glimmer DDTree with the draft chain before branching. |
+| `LUCE_MUSE_TREE_SCORE_TEMP` | 1.0 | Override temperature applied to Muse Glimmer DDTree branch scoring. |
+| `LUCE_MUSE_VERIFY_WIDTH` | draft block size (16) | Cap Muse Glimmer speculative verification width. |
+| `LUCE_MUSE_VISION_F32` | auto (0 on RDNA4/CDNA/Volta+, 1 elsewhere) | KILL SWITCH (burn-in, remove-by: 2027-03-01): =1 forces FP32 matmul accumulation in the Muse Glimmer vision tower; =0 forces FP16 matmul accumulation. |
+| `LUCE_MUSE_WEIGHT_STACKS` | auto (1 on CUDA/HIP) | KILL SWITCH (burn-in, remove-by: 2027-03-01): =0 disables stacked target weight projections (`Q+gate`, `gate+up`) in Muse Glimmer; =1 forces them on. |
+| `LUCE_RDNA4_Q4K_BLAS_MIN_N` | 1024 | Minimum dense batch size (`ne11`, `n_experts == 0`) where RDNA4 (`gfx1201`) routes `Q4_K` `MUL_MAT` through dequant + hipBLAS FP16 WMMA instead of MMQ INT8; `0` disables the hipBLAS FP16 route. |
+| `LUCE_MMB_RDNA4` | 0 | A/B: =1 opts RDNA4 (`gfx1201`) into the general MMB BF16 WMMA quantized dense prefill path (default off on RDNA4 where MMQ/hipBLAS FP16 are faster; always enabled on RDNA3.5 `gfx1151`). |
+| `LUCE_MMB_DENSE_GLU` | 1 | KILL SWITCH (burn-in, remove-by: 2027-03-01): =0 disables the fused MMB dense SwiGLU (`gate+up -> silu(gate)*up`) prefill kernel on RDNA3.5 (`gfx1151`, and RDNA4 when `LUCE_MMB_RDNA4=1`). |
 | `LUCE_ADAPTIVE_SPEC_WIDTH` | unset | BURN-IN: =1 enables the shared acceptance-feedback verify-width controller for single-request speculative decoding. Fixed width is the production default there; backend-specific overrides take precedence. In the Qwen3.5/3.6/3.8 concurrent engine (`--max-concurrency` > 1), DFlash2 chain speculation (fixed-chain rounds with a local drafter) uses the controller by default, choosing 4/6/8/block per round from per-depth acceptance and measured round cost; =0 restores the fixed block width there. Other drafters and non-speculative serving are unaffected. |
 | `LUCE_FA256_MMA` | 1 on RDNA4 | KILL SWITCH (burn-in): =0 restores the generic tile kernel for head-256 attention on RDNA4. With the default 1, prefill-sized head-256 batches take the rocWMMA kernel below ~32K KV and the raw-MMA kernel beyond (rocWMMA requires a `GGML_HIP_ROCWMMA_FATTN` build; without it the raw-MMA kernel covers all shapes). |
 | `LUCE_FA256_WMMA` | unset | A/B: =1 forces the rocWMMA kernel on head-256 RDNA4 shapes whose KV length is a multiple of 256, bypassing the KV-length crossover (requires a `GGML_HIP_ROCWMMA_FATTN` build). |
 | `LUCE_FA256_WMMA_MAX_KV` | 32768 | KV length above which the head-256 tensor-core route switches from the rocWMMA kernel to the raw-MMA kernel in `GGML_HIP_ROCWMMA_FATTN` builds (measured crossover on gfx1201). |
-| `LUCE_PAGED_WMMA` | 1 | KILL SWITCH: =0 returns paged full-attention layers (RDNA4, head 256, F16/Q8_0/Q4_0 KV, non-tree) from the WMMA kernel to the V_DOT2 decode kernel. Differential-tested against it; on the R9700 (Qwen 3.8 27B, 8 slots, q8_0 KV) a 31K prompt prefills in 33.8 s (was 54.1) and a 62K one in 82.4 s (was 167.4), and 8 streams decode 5% faster. |
+| `LUCE_PAGED_WMMA` | 1 | KILL SWITCH: =0 returns paged attention layers (RDNA3.5/RDNA4 head 128/256, F16/Q8_0/Q4_0 KV, ragged/tree/SWA ring) from the WMMA kernel to the V_DOT2 decode kernel. Differential-tested against it; on the R9700 (Qwen 3.8 27B, 8 slots, q8_0 KV) a 31K prompt prefills in 33.8 s (was 54.1) and a 62K one in 82.4 s (was 167.4), and 8 streams decode 5% faster. Also accelerates Muse Glimmer D=128 full and sliding-window ring paged attention + speculative tree verify on RDNA3.5 and RDNA4. |
 | `LUCE_MIX_WMMA_PREFILL` | 1 on RDNA3.5 | KILL SWITCH (burn-in): =0 returns prefill-sized ROCmFP2/FP3 MIX mul_mat_id batches to MMQ. By default they run on the F16 WMMA routed-expert GEMM (F16 operands, F32 accumulation, so not bit-identical to MMQ). |
 | `LUCE_MIX_WMMA_MIN_TOKENS` | 64 | Smallest batch (tokens) that takes the MIX WMMA GEMM; a whole number >= 1, anything else keeps the default. |
 | `LUCE_MIX_WMMA_BN` | auto (64 or 128) | A/B: force the MIX WMMA route-tile width (64, 96 or 128); by default it follows the mean routes per expert. |
@@ -162,7 +202,10 @@ switches are documented in [PFlash configuration](PFLASH_CONFIGURATION.md).
 - `LUCE_KV_Q4` - kv_quant.cpp
 - `LUCE_KV_TQ3` - kv_quant.cpp, qwen3_drafter.cpp
 - `LUCE_KV_V` - kv_quant.cpp, laguna_backend.cpp
-- `LUCE_PAGED_WMMA` - paged-attn.cu (ggml-cuda) (default on: paged full-attention layers run the WMMA kernel; =0 returns them to V_DOT2; RDNA4 only, F16/Q8_0/Q4_0, non-tree)
+- `LUCE_PAGED_WMMA` - paged-attn.cu, paged-attn-rdna-wmma.cuh (ggml-cuda) (default on: paged attention layers run the RDNA WMMA kernel for D=128/256, F16/Q8_0/Q4_0, ragged/tree/SWA ring; =0 returns them to V_DOT2)
+- `LUCE_RDNA4_Q4K_BLAS_MIN_N` - ggml-cuda/mmq.cu (default 1024: RDNA4 dense Q4_K batch size threshold to route via dequant + hipBLAS FP16 instead of MMQ; 0 disables)
+- `LUCE_MMB_RDNA4` - ggml-cuda/mmb.cu (default 0: =1 opts RDNA4 into general MMB quantized dense prefill)
+- `LUCE_MMB_DENSE_GLU` - ggml-cuda/mmb.cu (default 1: =0 disables fused MMB dense SwiGLU prefill kernel)
 - `LUCE_DS4_LATE_CONTEXT_BEGIN` - deepseek4/deepseek4_backend.cpp (hybrid prefill position where chunks shrink to 1K; default 32768)
 - `LUCE_DS4_LONG_CONTEXT_CHUNK` - deepseek4/deepseek4_backend.cpp (hybrid prefill chunk cap for prompts ending above 4K; default 2048 on R9700 + Strix Halo, 1024 elsewhere)
 - `LUCE_DS41_DECODER_BOUNDED_REPLAY` - deepseek4/deepseek4_backend.cpp (=1: the V4.1 decoder SWA bounded replay: prompt rows before the last n_swa run only the layers up to the last KV source; approximate by design, the model is trained for it; set by `--profile ds41-r9700-gorgon`)

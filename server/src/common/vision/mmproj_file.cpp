@@ -67,9 +67,14 @@ bool MmprojFile::load(const std::string & path, ggml_backend_t backend, std::str
 
 std::string MmprojFile::projector_type() const {
     if (!gguf_) return {};
-    const int64_t id = gguf_find_key(gguf_, "clip.projector_type");
-    if (id < 0 || gguf_get_kv_type(gguf_, id) != GGUF_TYPE_STRING) return {};
-    return gguf_get_val_str(gguf_, id);
+    for (const char * key : {"clip.projector_type", "clip.vision.projector_type"}) {
+        const int64_t id = gguf_find_key(gguf_, key);
+        if (id >= 0 && gguf_get_kv_type(gguf_, id) == GGUF_TYPE_STRING) {
+            const char * val = gguf_get_val_str(gguf_, id);
+            if (val && val[0] != '\0') return val;
+        }
+    }
+    return {};
 }
 
 bool MmprojFile::u32(const char * key, uint32_t & out) const {

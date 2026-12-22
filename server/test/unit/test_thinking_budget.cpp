@@ -539,6 +539,26 @@ TEST_CASE(BudgetHookFixture, a_thinking_loop_closes_once_armed) {
     REQUIRE(!budget.looping());
 }
 
+TEST_CASE(BudgetHookFixture, request_loop_close_forces_close_on_next_token) {
+    auto hook = make_hook(kClose3, kMarker, 2);
+    ThinkingBudget budget(hook, 1000);
+    expect_step(budget, 7, 7, false);
+    REQUIRE(!budget.looping());
+    REQUIRE(!budget.needs_ar_tail(4));
+    budget.request_loop_close();
+    REQUIRE(budget.looping());
+    REQUIRE(budget.needs_ar_tail(4));
+    expect_step(budget, 8, 101, true);
+    expect_step(budget, 9, 102, true);
+    expect_step(budget, 103, 103, false);
+    REQUIRE(budget.forced_close());
+    REQUIRE(budget.settled());
+    // A request on a settled budget is a no-op.
+    budget.request_loop_close();
+    REQUIRE(!budget.looping());
+    expect_step(budget, 7, 7, false);
+}
+
 TEST_CASE(BudgetHookFixture, thinking_that_varies_or_closes_is_no_loop) {
     auto hook = make_hook(kClose3, kMarker, 2);
     hook.loop_span = 4;

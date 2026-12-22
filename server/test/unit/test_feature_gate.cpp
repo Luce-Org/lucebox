@@ -793,7 +793,8 @@ void test_feature_warnings_report_inert_moe_options() {
 void test_model_capability_tables() {
     // arch_is_supported() must match create_backend()'s dispatch chain.
     for (const char * arch : {"qwen35", "qwen35moe", "qwen4exp", "laguna",
-                              "qwen3", "gemma4", "deepseek4"}) {
+                              "qwen3", "gemma4", "deepseek4", "muse_glimmer",
+                              "muse-glimmer"}) {
         CHECK(arch_is_supported(arch));
     }
     CHECK(!arch_is_supported(""));
@@ -815,6 +816,23 @@ void test_model_capability_tables() {
     CHECK(!arch_supports_layer_split("qwen4exp"));
     CHECK(!arch_supports_remote_draft("qwen4exp"));
     CHECK(arch_supports_pflash_compression("qwen4exp"));
+
+    // Muse Glimmer rows: supports layer splitting and decode_draft in both
+    // placements; paged attention is monolithic-only.
+    for (const char * arch : {"muse_glimmer", "muse-glimmer"}) {
+        CHECK(arch_supports_layer_split(arch));
+        CHECK(arch_supports_decode_draft(arch, false));
+        CHECK(arch_supports_decode_draft(arch, true));
+        CHECK(arch_supports_paged_attention(arch, false));
+        CHECK(!arch_supports_paged_attention(arch, true));
+
+        BackendArgs conc = gate_args_hip_deepseek4();
+        conc.paged_attention = true;
+        conc.max_concurrency = 4;
+        conc.draft_path = "/nonexistent/dflash.gguf";
+        conc.draft_device = conc.device;
+        CHECK(gate_result(conc, arch, PlacementBackend::Hip).empty());
+    }
 }
 
 void test_qwen4exp_mtp_options() {
@@ -858,6 +876,10 @@ void test_feature_gate_vision_projector_by_architecture() {
     CHECK(gate_result(args, "qwen35", PlacementBackend::Hip).empty());
     CHECK(gate_result(args, "qwen4exp", PlacementBackend::Hip).empty());
     CHECK(gate_result(args, "qwen4exp", PlacementBackend::Cuda).empty());
+    for (const char * arch : {"muse_glimmer", "muse-glimmer"}) {
+        CHECK(gate_result(args, arch, PlacementBackend::Hip).empty());
+        CHECK(gate_result(args, arch, PlacementBackend::Cuda).empty());
+    }
     CHECK(!gate_result(args, "laguna", PlacementBackend::Hip).empty());
     // Qwen4Exp accepts --mmproj with concurrent slots and --expert-device, but
     // refuses layer split, tensor parallel, remote target shard, and --mmproj-device.
@@ -896,6 +918,19 @@ void test_feature_gate_vision_projector_by_architecture() {
     encoder.gpu = 0;
     args.mmproj_device = encoder;
     CHECK(!gate_result(args, "deepseek41", PlacementBackend::Hip).empty());
+    // MuseGlimmer also accepts --mmproj-device on a separate HIP GPU only.
+    for (const char * arch : {"muse_glimmer", "muse-glimmer"}) {
+        BackendArgs mg = gate_args_hip_deepseek4();
+        mg.mmproj_path = "/nonexistent/vision.gguf";
+        DevicePlacement mg_enc;
+        mg_enc.backend = PlacementBackend::Hip;
+        mg_enc.gpu = 1;
+        mg.mmproj_device = mg_enc;
+        CHECK(gate_result(mg, arch, PlacementBackend::Hip).empty());
+        mg_enc.gpu = 0;
+        mg.mmproj_device = mg_enc;
+        CHECK(!gate_result(mg, arch, PlacementBackend::Hip).empty());
+    }
 }
 
 void test_feature_gate_kvflash_requires_reading_arch() {

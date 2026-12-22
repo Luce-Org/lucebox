@@ -240,6 +240,17 @@ public:
         const std::string & piece_text,
         std::string & out_text);
 
+    // Muse Glimmer turn envelope: the model generates
+    // "start|>assistant to=<recipient><|message|>" as ordinary text tokens
+    // (only the "...|>" specials are single tokens). When the Muse Glimmer
+    // codec is active, this strips the envelope: the recipient header and
+    // "message|>" open a turn, "eot|>" / "eom|>" close it. Returns 0 when not
+    // Muse protocol, 1 to skip, 2 to emit `out_text` as content, 3 to emit a
+    // thinking-boundary tag.
+    int consume_muse_envelope_token(const std::string & raw_token,
+                                    const std::string & piece_text,
+                                    std::string & out_text);
+
     // Read tool calls with the chat codec's parser (the reverse of its
     // template) before the heuristic one. Null: the heuristic parser only.
     void set_chat_codec(const ChatCodec * codec);
@@ -251,6 +262,10 @@ public:
         suppress_inkling_tool_ = false;
         inkling_header_ = false;
         inkling_header_name_.clear();
+        muse_envelope_ = MuseEnvelope::kNone;
+        muse_envelope_recipient_.clear();
+        muse_envelope_header_.clear();
+        muse_envelope_stage_ = 0;
     }
 
 private:
@@ -343,6 +358,12 @@ private:
     bool         suppress_inkling_tool_ = false;
     bool         inkling_header_ = false;
     std::string  inkling_header_name_;
+    // Muse Glimmer envelope state (only active with the muse-glimmer codec).
+    enum class MuseEnvelope { kNone, kHeader, kBody };
+    MuseEnvelope muse_envelope_ = MuseEnvelope::kNone;
+    std::string  muse_envelope_recipient_;
+    std::string  muse_envelope_header_;
+    int          muse_envelope_stage_ = 0;
     std::string  window_;           // holdback buffer
     // Incomplete trailing UTF-8 bytes from the previous token piece.
     // BPE tokens can split a multi-byte codepoint (emoji arrive as two

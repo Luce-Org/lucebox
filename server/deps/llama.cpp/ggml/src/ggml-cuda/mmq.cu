@@ -1081,8 +1081,18 @@ bool ggml_cuda_should_use_mmq(const ggml_tensor * op, int cc, int64_t ne11, int6
             }
         }
 
-        // For RDNA4 MMQ is consistently faster than dequantization + hipBLAS:
-        // https://github.com/ggml-org/llama.cpp/pull/18537#issuecomment-3706422301
+        // On RDNA4, wide dense Q4_K prefill batches (N >= 1024) amortize weight
+        // dequantization and run ~25-30% faster through hipBLAS FP16 WMMA than
+        // MMQ INT8 (which rescales every 32 elements). Override threshold via
+        // LUCE_RDNA4_Q4K_BLAS_MIN_N (0 disables).
+        static const int rdna4_blas_min_n = []() {
+            const char * e = std::getenv("LUCE_RDNA4_Q4K_BLAS_MIN_N");
+            return e ? std::atoi(e) : 1024;
+        }();
+        if (rdna4_blas_min_n > 0 && n_experts == 0 &&
+            type == GGML_TYPE_Q4_K && ne11 >= rdna4_blas_min_n) {
+            return false;
+        }
         return true;
     }
 

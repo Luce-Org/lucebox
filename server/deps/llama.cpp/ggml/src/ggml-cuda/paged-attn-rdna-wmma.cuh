@@ -86,7 +86,7 @@ __device__ __forceinline__ void pa_store_v_4rows32(
     write_pair(6, r0.w, r1.w, r2.w, r3.w);
 }
 
-template <bool KV_Q8_0, int SPLIT_D, int NQ_GROUPS, bool IS_TREE>
+template <int D, bool KV_Q8_0, int SPLIT_D, int NQ_GROUPS, bool IS_TREE>
 __launch_bounds__(NQ_GROUPS * SPLIT_D * 32, 1)
 __global__ void paged_attn_rdna_wmma_kernel(
         const char * __restrict__ q,
@@ -120,20 +120,24 @@ __global__ void paged_attn_rdna_wmma_kernel(
         int32_t tree_width,
         int32_t tree_scratch_base,
         int32_t tree_scratch_stride,
+        int32_t swa_window,
         int32_t min_partitions,
         int32_t n_partitions,
         int32_t write_partials,
         float scale) {
 #if defined(RDNA4) || defined(RDNA3)
-    constexpr int D        = 256;
-    constexpr int BN       = 32;
-    constexpr int NT       = 2;
-    constexpr int D_SUB    = D / SPLIT_D;   // 128 (SPLIT_D=2) or 64 (SPLIT_D=4)
-    constexpr int ND_SUB   = D_SUB / 16;    // 8   (SPLIT_D=2) or 4  (SPLIT_D=4)
-    constexpr int NWARPS   = NQ_GROUPS * SPLIT_D;
-    constexpr int NTHREADS = NWARPS * 32;
-    constexpr int BLOCK_SZ = 16;
-    static_assert(NWARPS <= 8, "NWARPS must be <= 8 so S_red fits inside 16 KB KV_lds");
+    constexpr int BN             = 32;
+    constexpr int NT             = 2;
+    constexpr int D_SUB          = D / SPLIT_D;
+    constexpr int ND_SUB         = D_SUB / 16;
+    constexpr int NWARPS         = NQ_GROUPS * SPLIT_D;
+    constexpr int NTHREADS       = NWARPS * 32;
+    constexpr int BLOCK_SZ       = 16;
+    constexpr int CHUNKS_PER_ROW = D / 8;
+    constexpr int CHUNKS_SHIFT   = (D == 128) ? 4 : 5;
+    constexpr int CHUNKS_MASK    = CHUNKS_PER_ROW - 1;
+    static_assert(D == 128 || D == 256, "D must be 128 or 256");
+    static_assert(SPLIT_D == 1 || NWARPS <= 8, "NWARPS must be <= 8 so S_red fits inside KV_lds");
 
     __shared__ _Float16 KV_lds[BN * D];
     __shared__ int32_t  phys_lds[BN];
@@ -146,15 +150,16 @@ __global__ void paged_attn_rdna_wmma_kernel(
     const int tid    = wave * 32 + lane;
     const int r      = lane & 15;
     const int hi     = lane >> 4;
-    const int q_wave = (SPLIT_D == 2) ? (wave >> 1) : (wave >> 2);
-    const int dh     = wave & (SPLIT_D - 1);
+    const int q_wave = (SPLIT_D == 1) ? wave : ((SPLIT_D == 2) ? (wave >> 1) : (wave >> 2));
+    const int dh     = (SPLIT_D == 1) ? 0 : (wave & (SPLIT_D - 1));
     const int d_base = dh * D_SUB;
 
     const int kv_head   = blockIdx.x;
     const int partition = blockIdx.z;
     const int gqa_ratio = n_head / n_head_kv;
-    const int32_t n_physical_blocks = pool_tokens / BLOCK_SZ;
-    const int64_t table_capacity    = (int64_t) max_blocks * BLOCK_SZ;
+    const int32_t prefix_pool_tokens = (IS_TREE && tree_scratch_base > 0) ? tree_scratch_base : pool_tokens;
+    const int32_t n_physical_blocks  = prefix_pool_tokens / BLOCK_SZ;
+    const int64_t table_capacity     = (int64_t) max_blocks * BLOCK_SZ;
 
     int32_t tree_seq      = 0;
     int32_t group_in_tree = 0;
@@ -185,6 +190,7 @@ __global__ void paged_attn_rdna_wmma_kernel(
     int32_t my_phys_seq   = -1;
     int32_t my_kv_len     = 0;
     int32_t my_query_node = -1;
+    int32_t my_win_start  = 0;
     bool    valid_q       = false;
     uint64_t tree_vis_mask = 0ull;
 
@@ -199,23 +205,27 @@ __global__ void paged_attn_rdna_wmma_kernel(
                 my_query_node < tree_size) {
                 my_phys_seq = ps_raw;
                 const int32_t ksl = *(const int32_t *)(kv_seq_lens + (int64_t) my_phys_seq * ksl_nb0);
-                my_kv_len = ksl <= 0 ? 0 : (ksl < table_capacity ? ksl : (int32_t) table_capacity);
+                my_kv_len = ksl <= 0 ? 0 : (swa_window > 0 ? ksl : (ksl < table_capacity ? ksl : (int32_t) table_capacity));
                 valid_q = true;
-                // Precompute 64-bit ancestor bitmask ONCE before the KV loop!
-                if (tree_size <= 64) {
-                    int32_t cur = my_query_node;
-                    uint64_t m = 0ull;
-                    for (int32_t depth = 0; depth < tree_size; ++depth) {
-                        if (cur < 0 || cur >= tree_size) { m = 0ull; break; }
-                        m |= (1ull << cur);
-                        const int32_t par = *(const int32_t *)(
-                            parent_ids + (int64_t) cur * parent_nb0 +
-                            (int64_t) tree_seq * parent_nb1);
-                        if (par == -1) break;
-                        if (par < 0 || par >= cur) { m = 0ull; break; }
-                        cur = par;
-                    }
-                    tree_vis_mask = m;
+                // Precompute 64-bit ancestor bitmask (and node depth for SWA) ONCE before the KV loop.
+                int32_t my_depth = 0;
+                int32_t cur = my_query_node;
+                uint64_t m = 0ull;
+                for (int32_t depth = 0; depth < tree_size; ++depth) {
+                    if (cur < 0 || cur >= tree_size) { m = 0ull; break; }
+                    if (cur < 64) m |= (1ull << cur);
+                    const int32_t par = *(const int32_t *)(
+                        parent_ids + (int64_t) cur * parent_nb0 +
+                        (int64_t) tree_seq * parent_nb1);
+                    if (par == -1) break;
+                    if (par < 0 || par >= cur) { m = 0ull; break; }
+                    cur = par;
+                    ++my_depth;
+                }
+                if (tree_size <= 64) tree_vis_mask = m;
+                if (swa_window > 0) {
+                    const int32_t eff_pos = my_kv_len + my_depth;
+                    my_win_start = (eff_pos >= swa_window) ? (eff_pos - swa_window + 1) : 0;
                 }
             }
         } else {
@@ -228,8 +238,12 @@ __global__ void paged_attn_rdna_wmma_kernel(
                 if (query_positions && qpos < ksl) {
                     ksl = qpos + 1;
                 }
-                my_kv_len = ksl <= 0 ? 0 : (ksl < table_capacity ? ksl : (int32_t) table_capacity);
+                my_kv_len = ksl <= 0 ? 0 : (swa_window > 0 ? ksl : (ksl < table_capacity ? ksl : (int32_t) table_capacity));
                 valid_q = (my_kv_len > 0);
+                if (valid_q && swa_window > 0) {
+                    const int32_t eff_pos = my_kv_len - 1;
+                    my_win_start = (eff_pos >= swa_window) ? (eff_pos - swa_window + 1) : 0;
+                }
             }
         }
     }
@@ -250,7 +264,7 @@ __global__ void paged_attn_rdna_wmma_kernel(
                 if (query_positions && qpos < ksl) {
                     ksl = qpos + 1;
                 }
-                const int32_t kl = ksl <= 0 ? 0 : (ksl < table_capacity ? ksl : (int32_t) table_capacity);
+                const int32_t kl = ksl <= 0 ? 0 : (swa_window > 0 ? ksl : (ksl < table_capacity ? ksl : (int32_t) table_capacity));
                 if (kl > 0) {
                     ps_out = ps_raw;
                     kv_out = kl;
@@ -315,7 +329,7 @@ __global__ void paged_attn_rdna_wmma_kernel(
                     if (ps >= 0 && ps < n_table_seq) {
                         cur_seq = ps;
                         const int32_t ksl = *(const int32_t *)(kv_seq_lens + (int64_t) cur_seq * ksl_nb0);
-                        cur_max_kv = ksl <= 0 ? 0 : (ksl < table_capacity ? ksl : (int32_t) table_capacity);
+                        cur_max_kv = ksl <= 0 ? 0 : (swa_window > 0 ? ksl : (ksl < table_capacity ? ksl : (int32_t) table_capacity));
                         cur_min_kv = cur_max_kv;
                     }
                 }
@@ -340,15 +354,29 @@ __global__ void paged_attn_rdna_wmma_kernel(
             }
         }
 
+        int32_t cur_min_win_start = 0;
+        int32_t cur_max_win_start = 0;
+        if (swa_window > 0) {
+            if constexpr (IS_TREE) {
+                cur_min_win_start = (cur_max_kv >= swa_window) ? (cur_max_kv - swa_window + 1) : 0;
+                cur_max_win_start = (cur_max_kv + tree_size >= swa_window) ? (cur_max_kv + tree_size - swa_window + 1) : 0;
+            } else {
+                cur_min_win_start = (cur_min_kv > swa_window) ? (cur_min_kv - swa_window) : 0;
+                cur_max_win_start = (cur_max_kv > swa_window) ? (cur_max_kv - swa_window) : 0;
+            }
+        }
+        const int32_t win_start_block = cur_min_win_start / BLOCK_SZ;
+
         const int64_t virtual_tokens = (int64_t) cur_max_kv + (IS_TREE ? (int64_t) tree_width : 0);
         const int32_t n_logical_blocks = paged_attn_ceil_div(virtual_tokens, BLOCK_SZ);
-        const int32_t active_partitions = paged_attn_partitions(n_logical_blocks, min_partitions, n_partitions);
+        const int32_t n_active_blocks  = n_logical_blocks > win_start_block ? (n_logical_blocks - win_start_block) : 0;
+        const int32_t active_partitions = paged_attn_partitions(n_active_blocks, min_partitions, n_partitions);
         if (partition >= active_partitions) {
             continue;
         }
 
-        const int32_t logical_block_begin = ((int64_t) n_logical_blocks * partition) / active_partitions;
-        const int32_t logical_block_end   = ((int64_t) n_logical_blocks * (partition + 1)) / active_partitions;
+        const int32_t logical_block_begin = win_start_block + ((int64_t) n_active_blocks * partition) / active_partitions;
+        const int32_t logical_block_end   = win_start_block + ((int64_t) n_active_blocks * (partition + 1)) / active_partitions;
         const int32_t token_begin         = logical_block_begin * BLOCK_SZ;
         const int32_t token_end_blocks    = logical_block_end * BLOCK_SZ;
         const int32_t token_end           = virtual_tokens < token_end_blocks ? (int32_t) virtual_tokens : token_end_blocks;
@@ -358,40 +386,43 @@ __global__ void paged_attn_rdna_wmma_kernel(
 
         const bool row_for_cur_seq = valid_q && (my_phys_seq == cur_seq);
 
-        // Pre-resolve first tile phys indices
-        if (tid < 32) {
-            const int32_t tok = token_begin + tid;
-            int32_t phys = -1;
-            if (tok < token_end) {
-                if (tok < cur_max_kv) {
-                    const int32_t lb = tok >> 4;
-                    const int32_t pb = *(const int32_t *)(block_table + (int64_t) lb * bt_nb0 + (int64_t) cur_seq * bt_nb1);
-                    if (pb >= 0 && pb < n_physical_blocks) phys = pb * BLOCK_SZ + (tok & 15);
-                } else if constexpr (IS_TREE) {
-                    const int32_t cand = tok - cur_max_kv;
-                    if (cand >= 0 && cand < tree_size) {
-                        const int64_t p64 = (int64_t) tree_scratch_base + (int64_t) cur_seq * tree_scratch_stride + cand;
-                        if (p64 >= 0 && p64 < pool_tokens) phys = (int32_t) p64;
+        auto resolve_phys_tile = [&](const int32_t base_tok) {
+            if (tid < 32) {
+                const int32_t tok = base_tok + tid;
+                int32_t phys = -1;
+                if (tok >= cur_min_win_start && tok < token_end) {
+                    if (tok < cur_max_kv) {
+                        const int32_t lb = tok >> 4;
+                        const int32_t bt_col = (swa_window > 0) ? (lb % max_blocks) : lb;
+                        const int32_t pb = *(const int32_t *)(block_table + (int64_t) bt_col * bt_nb0 + (int64_t) cur_seq * bt_nb1);
+                        if (pb >= 0 && pb < n_physical_blocks) phys = pb * BLOCK_SZ + (tok & 15);
+                    } else if constexpr (IS_TREE) {
+                        const int32_t cand = tok - cur_max_kv;
+                        if (cand >= 0 && cand < tree_size) {
+                            const int64_t p64 = (int64_t) tree_scratch_base + (int64_t) cur_seq * tree_scratch_stride + cand;
+                            if (p64 >= 0 && p64 < pool_tokens) phys = (int32_t) p64;
+                        }
                     }
                 }
+                phys_lds[tid] = phys;
+                const int inv = __any(phys < 0);
+                if (tid == 0) tile_inv_lds = inv;
             }
-            phys_lds[tid] = phys;
-            const int inv = __any(phys < 0);
-            if (tid == 0) tile_inv_lds = inv;
-        }
+        };
+
+        resolve_phys_tile(token_begin);
         __syncthreads();
 
         for (int32_t kv0 = token_begin; kv0 < token_end; kv0 += BN) {
             const bool tile_has_inv = (tile_inv_lds != 0);
 
-            // 1. Load K[kv0..kv0+31, 0..255] into XOR-swizzled KV_lds[32][256]
+            // 1. Load K[kv0..kv0+31, 0..D-1] into XOR-swizzled KV_lds[32][D]
             {
-                constexpr int chunks_per_row = D / 8;
-                constexpr int total_chunks   = BN * chunks_per_row;
+                constexpr int total_chunks = BN * CHUNKS_PER_ROW;
 #pragma unroll 1
                 for (int idx = tid; idx < total_chunks; idx += NTHREADS) {
-                    const int ki = idx >> 5;
-                    const int c  = idx & 31;
+                    const int ki = idx >> CHUNKS_SHIFT;
+                    const int c  = idx & CHUNKS_MASK;
                     const int32_t phys = phys_lds[ki];
                     uint4 val = make_uint4(0u, 0u, 0u, 0u);
                     if (phys >= 0) {
@@ -456,8 +487,8 @@ __global__ void paged_attn_rdna_wmma_kernel(
 #endif
             }
 
-            // 3. Warp-Split-D reduction of S across SPLIT_D warps via KV_lds
-            {
+            // 3. Warp-Split-D reduction of S across SPLIT_D warps via KV_lds (skipped when SPLIT_D==1)
+            if constexpr (SPLIT_D > 1) {
                 __syncthreads();
                 float * S_red = reinterpret_cast<float *>(KV_lds);
                 const int my_base = (q_wave * SPLIT_D + dh) * (NT * 256);
@@ -496,6 +527,7 @@ __global__ void paged_attn_rdna_wmma_kernel(
 
             // 4. Masking (fast-path skips completely on full interior tiles; 1-insn bit test for tree!)
             const bool need_mask = !row_for_cur_seq || tile_has_inv || (kv0 + BN > token_end) ||
+                (swa_window > 0 && kv0 < cur_max_win_start) ||
                 (IS_TREE ? (kv0 + BN > cur_max_kv) : (!all_same_seq || (kv0 + BN > cur_min_kv)));
             if (need_mask) {
 #pragma unroll
@@ -509,6 +541,9 @@ __global__ void paged_attn_rdna_wmma_kernel(
 #endif
                         const int32_t tok = kv0 + kv_local;
                         bool masked = (!row_for_cur_seq || tok >= token_end || phys_lds[kv_local] < 0);
+                        if (!masked && swa_window > 0 && tok < my_win_start) {
+                            masked = true;
+                        }
                         if (!masked) {
                             if constexpr (IS_TREE) {
                                 if (tok >= my_kv_len) {
@@ -579,15 +614,14 @@ __global__ void paged_attn_rdna_wmma_kernel(
 
             __syncthreads();
 
-            // 6. Load V[kv0..kv0+31, 0..255] TRANSPOSED into XOR-swizzled KV_lds[256][32]
+            // 6. Load V[kv0..kv0+31, 0..D-1] TRANSPOSED into XOR-swizzled KV_lds[D][32]
             {
-                constexpr int chunks_per_row   = D / 8;
                 constexpr int row_groups       = BN / 4;
-                constexpr int total_4row_tasks = row_groups * chunks_per_row;
+                constexpr int total_4row_tasks = row_groups * CHUNKS_PER_ROW;
 #pragma unroll 1
                 for (int idx = tid; idx < total_4row_tasks; idx += NTHREADS) {
-                    const int g   = idx >> 5;
-                    const int c   = idx & 31;
+                    const int g   = idx >> CHUNKS_SHIFT;
+                    const int c   = idx & CHUNKS_MASK;
                     const int ki0 = g * 4;
                     const int d0  = c * 8;
 
@@ -663,25 +697,8 @@ __global__ void paged_attn_rdna_wmma_kernel(
 
             // Pre-resolve next tile phys indices before end-of-tile barrier
             const int32_t next_kv0 = kv0 + BN;
-            if (next_kv0 < token_end && tid < 32) {
-                const int32_t tok = next_kv0 + tid;
-                int32_t phys = -1;
-                if (tok < token_end) {
-                    if (tok < cur_max_kv) {
-                        const int32_t lb = tok >> 4;
-                        const int32_t pb = *(const int32_t *)(block_table + (int64_t) lb * bt_nb0 + (int64_t) cur_seq * bt_nb1);
-                        if (pb >= 0 && pb < n_physical_blocks) phys = pb * BLOCK_SZ + (tok & 15);
-                    } else if constexpr (IS_TREE) {
-                        const int32_t cand = tok - cur_max_kv;
-                        if (cand >= 0 && cand < tree_size) {
-                            const int64_t p64 = (int64_t) tree_scratch_base + (int64_t) cur_seq * tree_scratch_stride + cand;
-                            if (p64 >= 0 && p64 < pool_tokens) phys = (int32_t) p64;
-                        }
-                    }
-                }
-                phys_lds[tid] = phys;
-                const int inv = __any(phys < 0);
-                if (tid == 0) tile_inv_lds = inv;
+            if (next_kv0 < token_end) {
+                resolve_phys_tile(next_kv0);
             }
             __syncthreads();
         }
@@ -736,23 +753,19 @@ __global__ void paged_attn_rdna_wmma_kernel(
 #endif // defined(RDNA4) || defined(RDNA3)
 }
 
-} // anonymous namespace
+} // namespace
 
 static bool try_launch_paged_attn_rdna_wmma(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
     static const bool enabled = []() {
         const char * e = getenv("LUCE_PAGED_WMMA");
         return !(e && atoi(e) == 0);
     }();
-    if (!enabled) {
-        return false;
-    }
+    if (!enabled) return false;
 
     const int cc = ggml_cuda_info().devices[ctx.device].cc;
     const bool is_r4 = GGML_CUDA_CC_IS_RDNA4(cc);
     const bool is_r3 = GGML_CUDA_CC_IS_RDNA3(cc);
-    if (!is_r4 && !is_r3) {
-        return false;
-    }
+    if (!is_r4 && !is_r3) return false;
 
     const ggml_tensor * q               = dst->src[0];
     const ggml_tensor * k               = dst->src[1];
@@ -764,7 +777,12 @@ static bool try_launch_paged_attn_rdna_wmma(ggml_backend_cuda_context & ctx, ggm
     const ggml_tensor * parent_ids      = dst->src[7];
     const ggml_tensor * tree_sizes      = dst->src[8];
 
-    if (q->ne[0] != 256) return false;
+    const int32_t head_dim = (int32_t) q->ne[0];
+    if (head_dim != 128 && head_dim != 256) return false;
+    const bool is_d128 = (head_dim == 128);
+    const int32_t swa_window = ggml_get_op_params_i32(dst, 6);
+    if (!is_d128 && swa_window != 0) return false;
+    if (swa_window < 0) return false;
     if (k->type != v->type) return false;
     if (k->type != GGML_TYPE_F16 && k->type != GGML_TYPE_Q8_0) return false;
 
@@ -772,13 +790,13 @@ static bool try_launch_paged_attn_rdna_wmma(ggml_backend_cuda_context & ctx, ggm
     const int32_t n_head_kv = (int32_t) k->ne[2];
     if (n_head_kv <= 0 || (n_head % n_head_kv) != 0) return false;
     const int32_t gqa_ratio = n_head / n_head_kv;
-    if (gqa_ratio < 1 || gqa_ratio > 8) return false;
+    if (gqa_ratio < 1 || gqa_ratio > (is_d128 ? 16 : 8)) return false;
 
     float scale = 0.0f;
     int32_t block_size = 0, max_kv_seq_len = 0;
-    memcpy(&scale,          dst->op_params,                                       sizeof(float));
-    memcpy(&block_size,     (const char *) dst->op_params + sizeof(float),        sizeof(int32_t));
-    memcpy(&max_kv_seq_len, (const char *) dst->op_params + sizeof(float) + 4,    sizeof(int32_t));
+    memcpy(&scale,          dst->op_params,                                    sizeof(float));
+    memcpy(&block_size,     (const char *) dst->op_params + sizeof(float),     sizeof(int32_t));
+    memcpy(&max_kv_seq_len, (const char *) dst->op_params + sizeof(float) + 4, sizeof(int32_t));
     if (block_size != 16 || max_kv_seq_len <= 0) return false;
 
     const int32_t n_rows = (int32_t) q->ne[1];
@@ -788,79 +806,64 @@ static bool try_launch_paged_attn_rdna_wmma(ggml_backend_cuda_context & ctx, ggm
     const bool is_tree = (parent_ids != nullptr && tree_sizes != nullptr);
     if ((parent_ids != nullptr) != (tree_sizes != nullptr)) return false;
 
-    // Strictly-winning default dispatch (mode==1, microbench-verified on gfx1201 + gfx1151):
-    // - R9700 (gfx1201): wins on ALL tree verify (1.55x-2.77x) AND non-tree decode (1.11x-1.17x)!
-    //   For non-tree prefill (n_rows > 16), only wins on single-seq; legacy paged_attn_wmma is competitive.
-    // - Strix Halo (gfx1151): wins on tree verify, F16 decode, and Q8_0 prefill (n_rows > 16, 2.01x)!
-    //   For Q8_0 single-row decode (n_rows <= 16), DP4A paged_attn_decode is faster -> defer!
-    if (!is_tree && is_r3 && k->type == GGML_TYPE_Q8_0 && n_rows <= 16) {
-        return false;
-    }
-    if (!is_tree && is_r4 && n_rows > 16 && n_rows < 128) {
-        return false;
+    if (is_d128) {
+        if (!is_tree && is_r3 && k->type == GGML_TYPE_Q8_0 && n_rows <= 2) return false;
+    } else {
+        if (!is_tree && is_r3 && k->type == GGML_TYPE_Q8_0 && n_rows <= 16) return false;
+        if (!is_tree && is_r4 && n_rows > 16 && n_rows < 128) return false;
     }
 
-    int32_t tree_width = 0, tree_scratch_base = 0, tree_scratch_stride = 0;
-    int32_t n_tree_seqs = 0;
+    int32_t tree_width = 0, tree_scratch_base = 0, tree_scratch_stride = 0, n_tree_seqs = 0;
     if (is_tree) {
         tree_width          = ggml_get_op_params_i32(dst, 3);
         tree_scratch_base   = ggml_get_op_params_i32(dst, 4);
         tree_scratch_stride = ggml_get_op_params_i32(dst, 5);
         n_tree_seqs         = (int32_t) parent_ids->ne[1];
-        if (tree_width <= 0 || n_tree_seqs <= 0) return false;
-        const int32_t tree_row_offset = n_rows - n_tree_seqs * tree_width;
-        if (tree_row_offset != 0) return false;
+        if (tree_width <= 0 || n_tree_seqs <= 0 || n_rows != n_tree_seqs * tree_width) return false;
     }
 
-    int split_d = 4;
+    int split_d = is_d128 ? 1 : 4;
     int nq_groups = 1;
-    int32_t rows_per_blk = 1;
-    int32_t groups_per_tree = 1;
-    int32_t grid_y = 1;
+    int32_t rows_per_blk = 1, groups_per_tree = 1, grid_y = 1;
 
-    if (is_tree) {
+    if (is_d128) {
         const int32_t max_r1 = 16 / gqa_ratio;
         const int32_t max_r2 = 32 / gqa_ratio;
-        const int32_t max_r4 = 64 / gqa_ratio;
-        if (tree_width <= max_r1) {
-            split_d      = 4;
-            nq_groups    = 1;
-            rows_per_blk = tree_width;
-        } else if (tree_width <= max_r2) {
-            // On R9700, 4-warp SPLIT_D=2 beats 8-warp SPLIT_D=4 at high B (n_tree_seqs >= 6)
-            split_d      = (is_r4 && n_tree_seqs >= 6) ? 2 : 4;
-            nq_groups    = 2;
-            rows_per_blk = tree_width;
-        } else if (is_r4) {
-            split_d      = 2;
-            nq_groups    = 4;
-            rows_per_blk = std::min(tree_width, std::min(max_r4, 16));
+        const int32_t max_r4 = std::min<int32_t>(64 / gqa_ratio, 32);
+        const int32_t max_r8 = std::min<int32_t>(128 / gqa_ratio, 32);
+        if (is_tree) {
+            if (tree_width <= max_r1)      { nq_groups = 1; rows_per_blk = tree_width; }
+            else if (tree_width <= max_r2) { nq_groups = 2; rows_per_blk = tree_width; }
+            else if (tree_width <= max_r4) { nq_groups = 4; rows_per_blk = tree_width; }
+            else                           { nq_groups = 8; rows_per_blk = std::min(tree_width, max_r8); }
+            groups_per_tree = (tree_width + rows_per_blk - 1) / rows_per_blk;
+            grid_y = n_tree_seqs * groups_per_tree;
         } else {
-            split_d      = 4;
-            nq_groups    = 2;
-            rows_per_blk = std::min(tree_width, max_r2);
+            if (n_rows <= 4)       { nq_groups = 1; rows_per_blk = std::min<int32_t>(1, max_r1); }
+            else if (n_rows <= 32) { nq_groups = 4; rows_per_blk = std::min<int32_t>(max_r4, n_rows); }
+            else                   { nq_groups = 8; rows_per_blk = std::min<int32_t>(max_r8, n_rows); }
+            grid_y = (n_rows + rows_per_blk - 1) / rows_per_blk;
         }
+    } else if (is_tree) {
+        const int32_t max_r1 = 16 / gqa_ratio, max_r2 = 32 / gqa_ratio, max_r4 = 64 / gqa_ratio;
+        if (tree_width <= max_r1)      { split_d = 4; nq_groups = 1; rows_per_blk = tree_width; }
+        else if (tree_width <= max_r2) { split_d = (is_r4 && n_tree_seqs >= 6) ? 2 : 4; nq_groups = 2; rows_per_blk = tree_width; }
+        else if (is_r4)                { split_d = 2; nq_groups = 4; rows_per_blk = std::min(tree_width, std::min(max_r4, 16)); }
+        else                           { split_d = 4; nq_groups = 2; rows_per_blk = std::min(tree_width, max_r2); }
         groups_per_tree = (tree_width + rows_per_blk - 1) / rows_per_blk;
         grid_y = n_tree_seqs * groups_per_tree;
     } else {
-        if (n_rows <= 16) {
-            split_d      = 4;
-            nq_groups    = 1;
-            rows_per_blk = 1;
-        } else if (is_r4) {
-            split_d      = 2;
-            nq_groups    = 4;
-            rows_per_blk = std::min<int32_t>(std::min<int32_t>(64 / gqa_ratio, 16), n_rows);
-        } else {
-            split_d      = 4;
-            nq_groups    = 2;
-            rows_per_blk = std::min<int32_t>(32 / gqa_ratio, n_rows);
-        }
+        if (n_rows <= 16) { split_d = 4; nq_groups = 1; rows_per_blk = 1; }
+        else if (is_r4)   { split_d = 2; nq_groups = 4; rows_per_blk = std::min<int32_t>(std::min<int32_t>(64 / gqa_ratio, 16), n_rows); }
+        else              { split_d = 4; nq_groups = 2; rows_per_blk = std::min<int32_t>(32 / gqa_ratio, n_rows); }
         grid_y = (n_rows + rows_per_blk - 1) / rows_per_blk;
     }
 
-    const int64_t max_virtual_tokens = (int64_t) max_kv_seq_len + (is_tree ? (int64_t) tree_width : 0);
-    const int32_t n_logical_blocks   = paged_attn_ceil_div(max_virtual_tokens, block_size);
+    const int64_t live_raw = (int64_t) max_kv_seq_len + (is_tree ? (int64_t) tree_width : 0);
+    const int64_t live_tokens = swa_window > 0
+        ? std::min<int64_t>(live_raw, (int64_t) swa_window + block_size + (is_tree ? (int64_t) tree_width : (int64_t) rows_per_blk))
+        : live_raw;
+    const int32_t n_logical_blocks     = paged_attn_ceil_div(live_tokens, block_size);
     const int32_t partitionable_blocks = std::max<int32_t>(1, n_logical_blocks);
 
     static const int force_partitions = []() {
@@ -870,28 +873,20 @@ static bool try_launch_paged_attn_rdna_wmma(ggml_backend_cuda_context & ctx, ggm
 
     const int32_t work_groups = grid_y * n_head_kv;
     const int32_t nsm = ggml_cuda_info().devices[ctx.device].nsm;
-    const int32_t target_blocks = (nq_groups * split_d >= 8) ? (nsm * 2) : (nsm * 3);
-    int32_t min_partitions = (target_blocks + work_groups - 1) / work_groups;
-    if (min_partitions < 1) min_partitions = 1;
-
-    int32_t partition_limit = PAGED_ATTN_MAX_PARTITIONS / std::max<int32_t>(1, grid_y);
-    if (partition_limit < 16) partition_limit = 16;
-    if (min_partitions > partition_limit) min_partitions = partition_limit;
-
-    const int32_t partition_cap = paged_attn_partials_cap((int64_t) n_rows * n_head, 256);
-    if (min_partitions > partition_cap) min_partitions = partition_cap;
-    if (min_partitions > partitionable_blocks) min_partitions = partitionable_blocks;
+    const int32_t nwarps = nq_groups * split_d;
+    const int32_t target_blocks = (nwarps >= 8) ? (nsm * 2) : (is_d128 && nwarps < 4 ? (nsm * 4) : (nsm * 3));
+    int32_t min_partitions = std::max<int32_t>(1, (target_blocks + work_groups - 1) / work_groups);
+    const int32_t partition_limit = std::max<int32_t>(16, PAGED_ATTN_MAX_PARTITIONS / std::max<int32_t>(1, grid_y));
+    const int32_t partition_cap   = paged_attn_partials_cap((int64_t) n_rows * n_head, head_dim);
+    min_partitions = std::min({min_partitions, partition_limit, partition_cap, partitionable_blocks});
 
     int32_t n_partitions = paged_attn_partitions(n_logical_blocks, min_partitions, partition_cap);
-    if (force_partitions >= 1 &&
-        force_partitions <= PAGED_ATTN_MAX_PARTITIONS &&
-        force_partitions <= partitionable_blocks) {
-        min_partitions = force_partitions;
-        n_partitions   = force_partitions;
+    if (force_partitions >= 1 && force_partitions <= PAGED_ATTN_MAX_PARTITIONS && force_partitions <= partitionable_blocks) {
+        min_partitions = n_partitions = force_partitions;
     }
 
     const dim3 grid(n_head_kv, grid_y, n_partitions);
-    const dim3 block(32, nq_groups * split_d);
+    const dim3 block(32, nwarps);
 
     const int64_t output_rows = (int64_t) n_rows * n_head;
     ggml_cuda_pool_alloc<half>   acc_scratch(ctx.pool());
@@ -900,17 +895,18 @@ static bool try_launch_paged_attn_rdna_wmma(ggml_backend_cuda_context & ctx, ggm
     float2 * partial_meta = nullptr;
     if (n_partitions > 1) {
         const size_t partial_rows = (size_t) output_rows * n_partitions;
-        partial_acc  = acc_scratch.alloc(partial_rows * 256);
+        partial_acc  = acc_scratch.alloc(partial_rows * (size_t) head_dim);
         partial_meta = meta_scratch.alloc(partial_rows);
     }
     const int32_t write_partials = (n_partitions > 1) ? 1 : 0;
 
-    auto launch = [&](auto q8_tag, auto sd_tag, auto ng_tag, auto tree_tag) {
+    auto launch = [&](auto d_tag, auto q8_tag, auto sd_tag, auto ng_tag, auto tree_tag) {
+        constexpr int  D    = decltype(d_tag)::value;
         constexpr bool Q8   = decltype(q8_tag)::value;
         constexpr int  SD   = decltype(sd_tag)::value;
         constexpr int  NG   = decltype(ng_tag)::value;
         constexpr bool TREE = decltype(tree_tag)::value;
-        paged_attn_rdna_wmma_kernel<Q8, SD, NG, TREE><<<grid, block, 0, ctx.stream()>>>(
+        paged_attn_rdna_wmma_kernel<D, Q8, SD, NG, TREE><<<grid, block, 0, ctx.stream()>>>(
             (const char *) q->data, (const char *) k->data, (const char *) v->data,
             (const char *) block_table->data, (const char *) kv_seq_lens->data,
             active_slot_ids ? (const char *) active_slot_ids->data : nullptr,
@@ -930,16 +926,26 @@ static bool try_launch_paged_attn_rdna_wmma(ggml_backend_cuda_context & ctx, ggm
             (int32_t) k->ne[1], (int32_t) block_table->ne[0],
             n_rows, rows_per_blk, groups_per_tree,
             tree_width, tree_scratch_base, tree_scratch_stride,
-            min_partitions, n_partitions, write_partials, scale);
+            swa_window, min_partitions, n_partitions, write_partials, scale);
     };
 
     auto dispatch_cfg = [&](auto q8_tag, auto tree_tag) {
-        if (split_d == 4) {
-            if (nq_groups == 1) launch(q8_tag, std::integral_constant<int, 4>{}, std::integral_constant<int, 1>{}, tree_tag);
-            else                launch(q8_tag, std::integral_constant<int, 4>{}, std::integral_constant<int, 2>{}, tree_tag);
+        if (is_d128) {
+            constexpr auto D128 = std::integral_constant<int, 128>{};
+            constexpr auto SD1  = std::integral_constant<int, 1>{};
+            if (nq_groups == 1)      launch(D128, q8_tag, SD1, std::integral_constant<int, 1>{}, tree_tag);
+            else if (nq_groups == 2) launch(D128, q8_tag, SD1, std::integral_constant<int, 2>{}, tree_tag);
+            else if (nq_groups == 4) launch(D128, q8_tag, SD1, std::integral_constant<int, 4>{}, tree_tag);
+            else                     launch(D128, q8_tag, SD1, std::integral_constant<int, 8>{}, tree_tag);
         } else {
-            if (nq_groups == 2) launch(q8_tag, std::integral_constant<int, 2>{}, std::integral_constant<int, 2>{}, tree_tag);
-            else                launch(q8_tag, std::integral_constant<int, 2>{}, std::integral_constant<int, 4>{}, tree_tag);
+            constexpr auto D256 = std::integral_constant<int, 256>{};
+            if (split_d == 4) {
+                if (nq_groups == 1) launch(D256, q8_tag, std::integral_constant<int, 4>{}, std::integral_constant<int, 1>{}, tree_tag);
+                else                launch(D256, q8_tag, std::integral_constant<int, 4>{}, std::integral_constant<int, 2>{}, tree_tag);
+            } else {
+                if (nq_groups == 2) launch(D256, q8_tag, std::integral_constant<int, 2>{}, std::integral_constant<int, 2>{}, tree_tag);
+                else                launch(D256, q8_tag, std::integral_constant<int, 2>{}, std::integral_constant<int, 4>{}, tree_tag);
+            }
         }
     };
 
@@ -953,13 +959,17 @@ static bool try_launch_paged_attn_rdna_wmma(ggml_backend_cuda_context & ctx, ggm
 
     if (n_partitions > 1) {
         const dim3 combine_grid((unsigned int) n_head, (unsigned int) n_rows, 1);
-        paged_attn_combine<256><<<combine_grid, dim3(256, 1, 1), 0, ctx.stream()>>>(
-            partial_acc, partial_meta, (char *) dst->data,
-            dst->nb[1], dst->nb[2], n_partitions);
+        if (is_d128) {
+            paged_attn_combine<128><<<combine_grid, dim3(128, 1, 1), 0, ctx.stream()>>>(
+                partial_acc, partial_meta, (char *) dst->data, dst->nb[1], dst->nb[2], n_partitions);
+        } else {
+            paged_attn_combine<256><<<combine_grid, dim3(256, 1, 1), 0, ctx.stream()>>>(
+                partial_acc, partial_meta, (char *) dst->data, dst->nb[1], dst->nb[2], n_partitions);
+        }
     }
 
     CUDA_CHECK(cudaGetLastError());
-    ggml_backend_cuda_record_paged_attn_wmma256_launch();
+    if (!is_d128) ggml_backend_cuda_record_paged_attn_wmma256_launch();
     return true;
 }
 

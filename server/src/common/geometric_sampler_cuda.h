@@ -89,4 +89,14 @@ inline bool gpu_sampler_supports(const SamplerCfg & cfg) {
     return true;
 }
 
+// Device-resident exact sampler supporting greedy, temperature, top_k, top_p,
+// and penalties directly on a device logits row without copying the full vocab
+// to host memory. Returns -1 when the caller should fall back to CPU sampling.
+int geometric_sample_device_logits_cuda(const float * d_logits,
+                                        int vocab,
+                                        const SamplerCfg & cfg,
+                                        const std::vector<int32_t> & history,
+                                        double r_uniform,
+                                        void * stream = nullptr);
+
 }  // namespace luce::common

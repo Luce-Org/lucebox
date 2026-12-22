@@ -28,6 +28,8 @@ struct ProjectionGraph {
     ggml_tensor * lm_head = nullptr;
     const LoraWeights * lora = nullptr;
     int n_positions = 0;
+    float logit_scale = 1.0f;
+    float softcap = 0.0f;
     std::vector<uint8_t> arena;
     ggml_context * ctx = nullptr;
     ggml_cgraph * gf = nullptr;
@@ -227,12 +229,15 @@ Graph * find_cached_graph(std::vector<std::unique_ptr<Graph>> & cached,
 ProjectionGraph * ensure_projection_graph(
         SelectorCache & cache, const DraftWeights & dw,
         ggml_backend_t backend, ggml_tensor * lm_head, int n_positions,
-        const LoraWeights * lora = nullptr) {
+        const LoraWeights * lora = nullptr,
+        float logit_scale = 1.0f,
+        float softcap = 0.0f) {
     if (ProjectionGraph * hit = find_cached_graph(
             cache.projections, cache.shared_proj_alloc, cache.active_proj,
             [&](const ProjectionGraph & g) {
                 return g.dw == &dw && g.backend == backend && g.lm_head == lm_head &&
-                       g.lora == lora && g.n_positions == n_positions;
+                       g.lora == lora && g.n_positions == n_positions &&
+                       g.logit_scale == logit_scale && g.softcap == softcap;
             })) {
         return hit;
     }
@@ -264,6 +269,14 @@ ProjectionGraph * ensure_projection_graph(
     // Fuse lm_head and selector.hproj into one launch so inp_hidden is copied
     // only once per draft round.
     graph->logits = lora_mul_mat(graph->ctx, lora, lm_head, graph->inp_hidden);
+    if (logit_scale != 1.0f) {
+        graph->logits = ggml_scale(graph->ctx, graph->logits, logit_scale);
+    }
+    if (softcap > 0.0f) {
+        graph->logits = ggml_scale(graph->ctx, graph->logits, 1.0f / softcap);
+        graph->logits = ggml_tanh(graph->ctx, graph->logits);
+        graph->logits = ggml_scale(graph->ctx, graph->logits, softcap);
+    }
     graph->hproj  = ggml_mul_mat(graph->ctx, selector.hproj, graph->inp_hidden);
     ggml_set_output(graph->logits);
     ggml_set_output(graph->hproj);
@@ -284,6 +297,8 @@ ProjectionGraph * ensure_projection_graph(
     graph->lm_head = lm_head;
     graph->lora = lora;
     graph->n_positions = n_positions;
+    graph->logit_scale = logit_scale;
+    graph->softcap = softcap;
     cache.projections.push_back(std::move(graph));
     return cache.projections.back().get();
 }
@@ -662,7 +677,9 @@ bool dflash2_select_chains_batched_device(
         int q_len,
         const std::vector<int32_t> & last_tokens,
         std::vector<std::vector<int32_t>> & draft_tokens,
-        const LoraWeights * lora) {
+        const LoraWeights * lora,
+        float logit_scale,
+        float softcap) {
     const int n_lanes = static_cast<int>(hidden_by_lane.size());
     if (!validate_common_inputs(dw, backend, lm_head, n_lanes, q_len, last_tokens)) {
         draft_tokens.clear();
@@ -684,7 +701,7 @@ bool dflash2_select_chains_batched_device(
     // mid-call while finish_batched_selection holds a reference to it.
     cache.sync_generation(dflash2_selector_graph_generation());
     ProjectionGraph * projection = ensure_projection_graph(
-        cache, dw, backend, lm_head, n_positions, lora);
+        cache, dw, backend, lm_head, n_positions, lora, logit_scale, softcap);
     if (!projection) {
         draft_tokens.clear();
         return false;
@@ -739,19 +756,185 @@ bool dflash2_select_chain_device(
         int q_len,
         int32_t last_tok,
         std::vector<int32_t> & draft_tok,
-        const LoraWeights * lora) {
+        const LoraWeights * lora,
+        float logit_scale,
+        float softcap) {
     if (!draft_hidden) return false;
     SelectorCache & cache = selector_cache_owner.impl();
     cache.single_hidden[0] = draft_hidden;
     cache.single_roots[0] = last_tok;
     if (!dflash2_select_chains_batched_device(
             selector_cache_owner, dw, backend, lm_head,
-            cache.single_hidden, q_len, cache.single_roots, cache.single_out, lora) ||
+            cache.single_hidden, q_len, cache.single_roots, cache.single_out, lora,
+            logit_scale, softcap) ||
         cache.single_out.size() != 1) {
         return false;
     }
     draft_tok = std::move(cache.single_out[0]);
     return true;
+}
+
+
+bool dflash2_build_tree_device(
+        DFlash2BatchSelectorCache & selector_cache_owner,
+        const DraftWeights & dw,
+        ggml_backend_t backend,
+        ggml_tensor * lm_head,
+        ggml_tensor * draft_hidden,
+        int q_len,
+        int32_t last_tok,
+        int budget,
+        bool chain_seed,
+        float score_temp,
+        DDTree & out_tree,
+        const LoraWeights * lora,
+        float logit_scale,
+        float softcap,
+        const std::vector<int32_t> * suffix_chain,
+        int suffix_match_len) {
+    out_tree = DDTree{};
+    if (!draft_hidden || !lm_head || !backend || q_len < 2 || budget <= 0) return false;
+#if !defined(LUCE_HAVE_DRAFT_TOPK)
+    (void)selector_cache_owner; (void)dw; (void)last_tok; (void)chain_seed;
+    (void)score_temp; (void)lora; (void)logit_scale; (void)softcap;
+    (void)suffix_chain; (void)suffix_match_len;
+    return false;
+#else
+    const DraftSelectorWeights & sel = dw.selector;
+    if (!sel.enabled || !sel.hproj || !sel.pred_cb || !sel.succ_cb) return false;
+    const int n_cand = q_len - 1;
+    const int K = std::min(16, std::max(1, sel.top_k));
+    if (!geometric_draft_topk_cuda_supports_k(K)) return false;
+
+    auto map_dt = [](ggml_type t, DFlash2CodebookDtype & out_dt) -> bool {
+        switch (t) {
+            case GGML_TYPE_F32:  out_dt = DFlash2CodebookDtype::F32;  return true;
+            case GGML_TYPE_F16:  out_dt = DFlash2CodebookDtype::F16;  return true;
+            case GGML_TYPE_BF16: out_dt = DFlash2CodebookDtype::BF16; return true;
+            default: return false;
+        }
+    };
+    DFlash2CodebookDtype pred_dt{}, succ_dt{};
+    if (!map_dt(sel.pred_cb->type, pred_dt) || !map_dt(sel.succ_cb->type, succ_dt)) return false;
+
+    SelectorCache & cache = selector_cache_owner.impl();
+    cache.sync_generation(dflash2_selector_graph_generation());
+    ProjectionGraph * projection = ensure_projection_graph(
+        cache, dw, backend, lm_head, n_cand, lora, logit_scale, softcap);
+    if (!projection || !projection->logits || !projection->hproj) return false;
+
+    const int hdim = dw.n_embd;
+    const size_t view_mem = ggml_tensor_overhead() * 8;
+    if (cache.view_buf.size() < view_mem) cache.view_buf.resize(view_mem);
+    ggml_init_params vp{};
+    vp.mem_size = cache.view_buf.size();
+    vp.mem_buffer = cache.view_buf.data();
+    vp.no_alloc = true;
+    ggml_context * vctx = ggml_init(vp);
+    if (!vctx) return false;
+    ggml_tensor * src_view = ggml_view_2d(vctx, draft_hidden, hdim, n_cand,
+                                          draft_hidden->nb[1], draft_hidden->nb[1]);
+    src_view->buffer = draft_hidden->buffer;
+    ggml_tensor * dst_view = ggml_view_2d(vctx, projection->inp_hidden, hdim, n_cand,
+                                          projection->inp_hidden->nb[1], 0);
+    dst_view->buffer = projection->inp_hidden->buffer;
+    ggml_backend_tensor_copy_async(backend, backend, src_view, dst_view);
+    ggml_free(vctx);
+
+    {
+        static const bool no_graphs = std::getenv("LUCE_MUSE_NO_GRAPHS") != nullptr;
+        ScopedCudaGraphOverrides pscope(
+            /*disable_graphs=*/no_graphs, 0, /*skip_property_check=*/!no_graphs);
+        if (ggml_backend_graph_compute(backend, projection->gf) != GGML_STATUS_SUCCESS) {
+            return false;
+        }
+    }
+
+    const int vocab = (int) lm_head->ne[1];
+    const int cb_vocab = (int) sel.pred_cb->ne[1];
+    const int rank = (int) sel.hproj->ne[1];
+    std::vector<int32_t> ids((size_t)n_cand * (size_t)K);
+    std::vector<float> root_lp((size_t)K);
+    std::vector<float> cond_lp((size_t)(n_cand > 1 ? (n_cand - 1) : 0) * (size_t)K * (size_t)K);
+    void * stream = ggml_backend_cuda_enter_stream(backend);
+    if (!geometric_extract_dflash2_tree_scores_cuda(
+            projection->logits->data,
+            projection->hproj->data,
+            sel.pred_cb->data,
+            sel.succ_cb->data,
+            pred_dt, succ_dt,
+            q_len, vocab, cb_vocab, rank, K,
+            last_tok, /*logit_temp=*/1.0f, score_temp,
+            ids.data(), root_lp.data(), cond_lp.data(), stream)) {
+        return false;
+    }
+
+    bool suffix_depth1_in_topk = false;
+    if (suffix_chain && !suffix_chain->empty()) {
+        const int32_t s0 = (*suffix_chain)[0];
+        for (int k = 0; k < K; ++k) {
+            if (ids[(size_t)k] == s0) { suffix_depth1_in_topk = true; break; }
+        }
+    }
+    const bool use_suffix = suffix_chain && !suffix_chain->empty() &&
+        (suffix_match_len >= 4 || (suffix_match_len == 3 && suffix_depth1_in_topk));
+    const float suffix_lp = (suffix_match_len >= 8) ? -0.02f
+                          : (suffix_match_len >= 5) ? -0.10f
+                          : (suffix_match_len == 4) ? -0.22f
+                                                    : -0.35f;
+
+    std::vector<std::pair<float, int32_t>> tmp((size_t)K);
+    auto cb = [&](const std::vector<int32_t> & prefix, int next_depth,
+                  std::vector<float> & out_lp, std::vector<int32_t> & out_ids) -> bool {
+        const int pos = next_depth - 1;
+        if (pos < 0 || pos >= n_cand) return false;
+        const float * row_lp = root_lp.data();
+        if (pos > 0) {
+            if (prefix.empty()) return false;
+            const int32_t ptok = prefix.back();
+            int p_idx = 0;
+            for (int j = 0; j < K; ++j) {
+                if (ids[(size_t)(pos - 1) * K + j] == ptok) { p_idx = j; break; }
+            }
+            row_lp = cond_lp.data() + ((size_t)(pos - 1) * K + p_idx) * K;
+        }
+        for (int k = 0; k < K; ++k) {
+            tmp[(size_t)k] = { row_lp[k], ids[(size_t)pos * K + k] };
+        }
+        if (use_suffix && pos < (int)suffix_chain->size() && (int)prefix.size() == pos) {
+            bool pfx_match = true;
+            for (int i = 0; i < pos; ++i) {
+                if (prefix[(size_t)i] != (*suffix_chain)[(size_t)i]) { pfx_match = false; break; }
+            }
+            if (pfx_match) {
+                const int32_t stok = (*suffix_chain)[(size_t)pos];
+                int found = -1;
+                int min_k = 0;
+                for (int k = 0; k < K; ++k) {
+                    if (tmp[(size_t)k].second == stok) { found = k; break; }
+                    if (tmp[(size_t)k].first < tmp[(size_t)min_k].first) min_k = k;
+                }
+                if (found >= 0) {
+                    tmp[(size_t)found].first = std::max(tmp[(size_t)found].first, suffix_lp);
+                } else if (suffix_match_len >= 4) {
+                    tmp[(size_t)min_k] = { suffix_lp, stok };
+                }
+            }
+        }
+        std::sort(tmp.begin(), tmp.end(),
+                  [](const auto & a, const auto & b) { return a.first > b.first; });
+        out_lp.resize((size_t)K);
+        out_ids.resize((size_t)K);
+        for (int k = 0; k < K; ++k) {
+            out_lp[(size_t)k]  = tmp[(size_t)k].first;
+            out_ids[(size_t)k] = tmp[(size_t)k].second;
+        }
+        return true;
+    };
+
+    out_tree = build_ddtree_conditional(cb, n_cand, K, budget, chain_seed);
+    return out_tree.n_nodes > 0;
+#endif
 }
 
 }  // namespace luce::common

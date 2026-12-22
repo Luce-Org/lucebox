@@ -574,6 +574,7 @@ set(LUCE_SRC_INCLUDE_DIRS
     ${CMAKE_CURRENT_SOURCE_DIR}/src/nemochonk
     ${CMAKE_CURRENT_SOURCE_DIR}/src/laguna
     ${CMAKE_CURRENT_SOURCE_DIR}/src/qwen3
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/muse_glimmer
     ${CMAKE_CURRENT_SOURCE_DIR}/src/pflash
     ${CMAKE_CURRENT_SOURCE_DIR}/src/gemma4
     ${CMAKE_CURRENT_SOURCE_DIR}/src/deepseek4
@@ -633,6 +634,13 @@ add_library(luce_common STATIC
     src/qwen3/qwen3_loader.cpp
     src/qwen3/qwen3_backend.cpp
     src/qwen3/qwen3_daemon.cpp
+    src/muse_glimmer/muse_glimmer_loader.cpp
+    src/muse_glimmer/muse_glimmer_vision.cpp
+    src/muse_glimmer/muse_glimmer_image_prompt.cpp
+    src/muse_glimmer/muse_glimmer_backend.cpp
+    src/muse_glimmer/muse_glimmer_backend_images.cpp
+    src/muse_glimmer/muse_glimmer_batch_engine.cpp
+    src/muse_glimmer/muse_glimmer_dflash_target.cpp
     src/gemma4/gemma4_loader.cpp
     src/gemma4/gemma4_graph.cpp
     src/gemma4/gemma4_backend.cpp
@@ -872,6 +880,9 @@ if(LUCE_GPU_BACKEND STREQUAL "hip")
     target_sources(luce_common PRIVATE src/common/specla_commit_cuda.cu)
     set_source_files_properties(src/common/specla_commit_cuda.cu
         PROPERTIES LANGUAGE HIP)
+    target_sources(luce_common PRIVATE src/common/muse_kv_compact_cuda.cu)
+    set_source_files_properties(src/common/muse_kv_compact_cuda.cu
+        PROPERTIES LANGUAGE HIP)
     # Fused exact chunk-mass kernel for the KVFlash GPU scorer (Amendment 10); same shared-.cu pattern.
     target_sources(luce_common PRIVATE
         src/common/kvflash_fused_mass_cuda.cu
@@ -888,10 +899,18 @@ if(LUCE_GPU_BACKEND STREQUAL "hip")
     target_compile_definitions(luce_common PUBLIC LUCE_HAVE_DRAFT_TOPK=1)
     target_compile_definitions(luce_common PUBLIC LUCE_HAVE_KVFLASH_FUSED_MASS=1)
     target_compile_definitions(luce_common PUBLIC LUCE_HAVE_PFLASH_SEG_KCOS=1)
+    option(LUCE_GPU_SAMPLER "Build the GPU sample_logits path" ON)
+    if(LUCE_GPU_SAMPLER)
+        target_sources(luce_common PRIVATE src/common/geometric_sampler_cuda.cu)
+        set_source_files_properties(src/common/geometric_sampler_cuda.cu
+            PROPERTIES LANGUAGE HIP)
+        target_compile_definitions(luce_common PUBLIC LUCE_HAVE_GPU_SAMPLER=1)
+    endif()
 elseif(LUCE_GPU_BACKEND STREQUAL "cuda")
     target_sources(luce_common PRIVATE
         src/common/geometric_draft_topk_cuda.cu
         src/common/specla_commit_cuda.cu
+        src/common/muse_kv_compact_cuda.cu
         src/common/kvflash_fused_mass_cuda.cu
         src/common/kvflash_paged_transfer_cuda.cu
         src/pflash/pflash_seg_kcos_cuda.cu)
@@ -2532,6 +2551,11 @@ if(LUCE_TESTS)
         src/common/vision/mmproj_file.cpp src/common/vision/image_resize.cpp)
     target_include_directories(test_nemochonk_image PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
     target_link_libraries(test_nemochonk_image PRIVATE ggml ggml-base)
+    add_executable(test_muse_glimmer_image test/unit/test_muse_glimmer_image.cpp
+        src/muse_glimmer/muse_glimmer_image_prompt.cpp src/muse_glimmer/muse_glimmer_vision.cpp
+        src/common/vision/image_resize.cpp src/common/vision/mmproj_file.cpp)
+    target_include_directories(test_muse_glimmer_image PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
+    target_link_libraries(test_muse_glimmer_image PRIVATE ggml ggml-base)
     list(APPEND _raw_unit_test_targets test_image_input test_image_resize test_gpu_page_pool
         test_qwen35_image test_nemochonk_image)
 

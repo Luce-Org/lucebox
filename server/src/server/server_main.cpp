@@ -20,6 +20,7 @@
 #include "luce.h"
 #include "model_card.h"
 #include "common/backend_factory.h"
+#include "muse_glimmer/muse_glimmer_backend.h"
 #include "cluster/cluster_config.h"
 #include "cluster/cluster_head_backend.h"
 #include "cluster/cluster_worker_main.h"
@@ -153,8 +154,8 @@ static void print_usage(const char * prog) {
         "  --lora-scale <float> LoRA adapter scale multiplier (default: 1.0; applies to\n"
         "                       the preceding --lora, or as default when given before --lora)\n"
         "  --ple <path>         Standalone per-layer n-gram (engram) table GGUF (qwen4exp)\n"
-        "  --mmproj <path>      Vision projector GGUF: enables image input (Qwen3.5/3.8/4, DS4V, NemoChonk)\n"
-        "  --mmproj-device hip:N  Run the image encoder on another GPU (DS4V one-GPU layout, NemoChonk)\n"
+        "  --mmproj <path>      Vision projector GGUF: enables image input (Qwen3.5/3.8/4, DS4V, NemoChonk, MuseGlimmer)\n"
+        "  --mmproj-device hip:N  Run the image encoder on another GPU (DS4V one-GPU layout, NemoChonk, MuseGlimmer)\n"
         "  --max-request-images <N> Max images per request (default: 16; 0 = unlimited;\n"
         "                       larger image-heavy requests use more encoder scratch, image\n"
         "                       tokens, and prefill time for concurrent text streams)\n"
@@ -257,9 +258,10 @@ static void print_usage(const char * prog) {
         "  --fa-window <N>     Flash-attention sliding window (default: 0=full).\n"
         "                       WARNING: >0 drops system prompt / tool definitions\n"
         "                       from attention at long contexts. Use 0 for tools.\n"
-        "  --paged-attention   Use paged autoregressive decode for dense Qwen3.5 and\n"
-        "                       Qwen3.6 targets with 16-token blocks, or DeepSeek4\n"
-        "                       targets with 128-token blocks. This mode is experimental.\n"
+        "  --paged-attention   Use paged autoregressive decode for dense Qwen3.5,\n"
+        "                       Qwen3.6, Qwen3.8, and Muse Glimmer targets with\n"
+        "                       16-token blocks, or DeepSeek4 targets with 128-token\n"
+        "                       blocks.\n"
         "  --routing-queue-limit <N> Maximum waiting auto requests (default: 32)\n"
         "  --queue-limit <N>   Requests that may wait while every slot is busy;\n"
         "                       past them a request gets 503 with Retry-After\n"
@@ -437,7 +439,8 @@ static void print_usage(const char * prog) {
         "                               (qwen4: Qwen4; qwen3.8: Qwen3.8 27B and\n"
         "                               Flash-Next; qwen3.6: Qwen3.6; qwen3.5: Qwen3.5;\n"
         "                               deepseek4.1, deepseek4: DeepSeek V4.1 and V4 Flash;\n"
-        "                               inkling2: Inkling 2; nemochonk: Mistral 5 Nano).\n"
+        "                               inkling2: Inkling 2; muse-glimmer: Muse Glimmer 1.5;\n"
+        "                               nemochonk: Mistral 5 Nano).\n"
         "                               Default: the\n"
         "                               model card's codec, else the arch's; none: the\n"
         "                               built-in renderer (Gemma 4, Laguna and\n"
@@ -2481,6 +2484,25 @@ static int load_model(ModelOptions & model, LoadedModel & loaded, bool multi_mod
         return 1;
     }
 
+    // Muse Glimmer: give the backend the token sequences that open a tool
+    // call so its loop/thinking-budget guard can disarm once the payload
+    // begins (code edits legitimately repeat long blocks and used to trip
+    // the loop detector, truncating the tool call).
+    if (backend_plan.arch() == "muse_glimmer" || backend_plan.arch() == "muse-glimmer") {
+        std::vector<std::vector<int32_t>> openers;
+        for (const char * text : {"<atem:function_calls>", "<atem:invoke"}) {
+            auto ids = tokenizer.encode(text);
+            if (!ids.empty()) openers.push_back(std::move(ids));
+        }
+        std::fprintf(stderr, "[server] muse tool-openers:");
+        for (const auto & ids : openers) {
+            for (int32_t id : ids) std::fprintf(stderr, " %d", (int)id);
+            std::fprintf(stderr, " |");
+        }
+        std::fprintf(stderr, "\n");
+        set_muse_glimmer_tool_openers(openers);
+    }
+
     // Load pflash drafter tokenizer (if pflash enabled).
     Tokenizer & drafter_tokenizer = loaded.drafter_tokenizer;
     if (pflash_enabled) {
@@ -3088,15 +3110,20 @@ static int load_model(ModelOptions & model, LoadedModel & loaded, bool multi_mod
     // bare-marker fallback is safe but suboptimal. See spec §5.3.
     if (sconfig.hard_limit_reply_budget > 0) {
         std::string marker = card.thinking_marker;
+        const bool muse = arch == "muse_glimmer" || arch == "muse-glimmer";
         if (marker.empty()) {
             marker = (arch == "gemma4") ? "<channel|>"
                    : luce::common::arch_is_inkling2_family(arch) ? "<|end_message|>"
+                   : muse ? "<|eom|>"
                    : arch == "nemochonk" ? "[/THINK]"
                    : "</think>";
         }
-        const std::string close_text = card.thinking_terminator_hint.empty()
-                                           ? marker
-                                           : card.thinking_terminator_hint;
+        // Muse's assistant turn is recipient-envelope messages; closing
+        // thinking ends the current self message and opens a user answer.
+        const std::string muse_close = "<|eom|><|start|>assistant to=user<|message|>";
+        const std::string close_text = !card.thinking_terminator_hint.empty()
+                                           ? card.thinking_terminator_hint
+                                           : (muse ? muse_close : marker);
         auto close_ids = tokenizer.encode(close_text);
         if (!close_ids.empty()) {
             sconfig.think_close_token_ids = close_ids;

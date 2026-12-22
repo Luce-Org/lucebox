@@ -356,6 +356,105 @@ int SseEmitter::consume_inkling_protocol_token(
     return 0;
 }
 
+// ─── Muse Glimmer turn envelope ────────────────────────────────────────
+
+// The Muse Glimmer template writes assistant turns as
+//   "start|>assistant to=<recipient><|message|>" ... "eot|>" (final) or
+//   "eom|>" (continuing).
+// Only the "...|>" specials are single tokens; "start|>assistant to=" and
+// the recipient arrive as ordinary text. The model opens its reply with the
+// envelope, so the filter strips header tokens and the recipient, and drops
+// the closing marker. Content between "message|>" and the close is kept.
+int SseEmitter::consume_muse_envelope_token(
+        const std::string & raw_token,
+        const std::string & piece_text,
+        std::string & out_text) {
+    if (!chat_codec_ || chat_codec_->id().rfind("muse-glimmer/", 0) != 0) return 0;
+
+    const bool is_special = raw_token.size() >= 2 && raw_token[0] == '<' && raw_token[1] == '|';
+    const std::string piece = is_special ? raw_token : (piece_text.empty() ? raw_token : piece_text);
+    const auto trim = [](const std::string & s) {
+        size_t a = s.find_first_not_of(" \t\r\n");
+        if (a == std::string::npos) return std::string();
+        size_t b = s.find_last_not_of(" \t\r\n");
+        return s.substr(a, b - a + 1);
+    };
+    const auto open_body = [&]() {
+        std::string hdr = trim(muse_envelope_header_);
+        muse_envelope_header_.clear();
+        const size_t eq = hdr.rfind('=');
+        const std::string recipient = eq == std::string::npos ? std::string() : trim(hdr.substr(eq + 1));
+        muse_envelope_recipient_ = recipient;
+        muse_envelope_ = MuseEnvelope::kBody;
+        muse_envelope_stage_ = 2;
+        if (recipient == "self") {
+            out_text = "<think>";
+            return 3;
+        }
+        if (mode_ == StreamMode::REASONING) {
+            out_text = "</think>\n";
+            return 3;
+        }
+        return 1;
+    };
+
+    switch (muse_envelope_) {
+    case MuseEnvelope::kNone:
+        if (raw_token == "assistant") {
+            muse_envelope_ = MuseEnvelope::kHeader;
+            muse_envelope_header_.clear();
+            muse_envelope_recipient_.clear();
+            muse_envelope_stage_ = 0;
+            return 1;
+        }
+        if (raw_token == "<|start|>") return 1;
+        if (raw_token == "Ġto" || piece == " to" || raw_token == " to" ||
+            piece == "to" || raw_token == "to" || piece == " to=" || piece == "to=" ||
+            piece.rfind(" to=", 0) == 0 || piece.rfind("to=", 0) == 0) {
+            muse_envelope_ = MuseEnvelope::kHeader;
+            muse_envelope_header_ = piece;
+            muse_envelope_recipient_.clear();
+            muse_envelope_stage_ = 1;
+            return 1;
+        }
+        return 0;
+    case MuseEnvelope::kHeader:
+        if (raw_token == "<|message|>" || piece == "<|message|>" ||
+            muse_envelope_header_.find("<|message|>") != std::string::npos) {
+            return open_body();
+        }
+        if (raw_token == "<|start|>" || raw_token == "<|eot|>" || raw_token == "<|eom|>") {
+            muse_envelope_ = MuseEnvelope::kNone;
+            muse_envelope_header_.clear();
+            return 1;
+        }
+        if (!is_special) muse_envelope_header_ += piece;
+        if (muse_envelope_header_.size() > 128) {
+            // Safety fallback if the model went off-format without a
+            // message/close marker: flush the header as text instead of
+            // swallowing everything that follows.
+            out_text = std::move(muse_envelope_header_);
+            muse_envelope_header_.clear();
+            muse_envelope_ = MuseEnvelope::kNone;
+            return 2;
+        }
+        return 1;
+    case MuseEnvelope::kBody:
+        if (raw_token == "<|eot|>" || raw_token == "<|eom|>" || raw_token == "<|start|>") {
+            muse_envelope_ = MuseEnvelope::kNone;
+            muse_envelope_recipient_.clear();
+            muse_envelope_header_.clear();
+            muse_envelope_stage_ = 0;
+            if (mode_ == StreamMode::REASONING) {
+                out_text = "</think>\n";
+                return 3;
+            }
+            return 1;
+        }
+        return 0;
+    }
+    return 0;
+}
 // ─── SSE formatting helpers ─────────────────────────────────────────────
 
 std::string SseEmitter::sse_data(const std::string & json_str) {
@@ -785,6 +884,16 @@ void SseEmitter::run_window(std::vector<std::string> & out) {
                                               think_marker_holdback()});
             if (window_.size() > holdback) {
                 size_t cut = utf8_safe_len(window_, window_.size() - holdback);
+                // Keep a pending Muse <atem:function_calls> opener intact until
+                // <atem:invoke arrives (short tool names yield a 21-byte holdback
+                // that would otherwise flush the opener as prose).
+                if (cut > 0 && has_request_tools(tools_)) {
+                    const size_t atem_pos = window_.rfind("<atem:function_calls>");
+                    if (atem_pos != std::string::npos && atem_pos < cut &&
+                        window_.size() - atem_pos <= 64) {
+                        cut = atem_pos;
+                    }
+                }
                 if (cut == 0) break;  // not enough complete chars yet
                 std::string safe = window_.substr(0, cut);
                 reasoning_text_ += safe;
@@ -869,6 +978,16 @@ void SseEmitter::run_window(std::vector<std::string> & out) {
                                           think_marker_holdback()});
         if (window_.size() > holdback) {
             size_t cut = utf8_safe_len(window_, window_.size() - holdback);
+            // Keep a pending Muse <atem:function_calls> opener intact until
+            // <atem:invoke arrives; bounded to 64 bytes so bare prose quotes
+            // still flush cleanly once the lookahead passes.
+            if (cut > 0 && has_request_tools(tools_)) {
+                const size_t atem_pos = window_.rfind("<atem:function_calls>");
+                if (atem_pos != std::string::npos && atem_pos < cut &&
+                    window_.size() - atem_pos <= 64) {
+                    cut = atem_pos;
+                }
+            }
             // When tools are declared, a trailing identifier run may be a
             // Laguna tool name whose <arg_key> has not streamed in yet (the
             // <tool_call> wrapper is a stripped special token). Hold it back
@@ -2361,6 +2480,12 @@ void SseEmitter::run_incremental_tool(std::vector<std::string> & out, bool at_eo
                 const size_t holdback = std::max(tool_holdback(), BASE_HOLDBACK);
                 if (inc_.buf[0] == '<' && inc_.buf.size() <= holdback) {
                     // Could be a split opener like <tool_call> or <function=.
+                    size_t dummy = 0;
+                    if (!find_tool_start(inc_.buf, dummy)) return;
+                }
+                if (has_request_tools(tools_) &&
+                    starts_at(inc_.buf, 0, "<atem:function_calls>") &&
+                    inc_.buf.size() <= 64) {
                     size_t dummy = 0;
                     if (!find_tool_start(inc_.buf, dummy)) return;
                 }

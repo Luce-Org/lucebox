@@ -33,6 +33,8 @@ struct Coefficients {
     std::vector<std::int32_t> weights;
 };
 
+enum class FilterKind { Bicubic, Lanczos3 };
+
 // Pillow 12.3.0 Resample.c reference used for byte parity:
 // https://github.com/python-pillow/Pillow/blob/12.3.0/src/libImaging/Resample.c
 double bicubic(double x) {
@@ -49,7 +51,20 @@ double bicubic(double x) {
     return 0.0;
 }
 
-Status precompute_coefficients(int input_size, int output_size, Coefficients & out) {
+double sinc(double x) {
+    if (x == 0.0) return 1.0;
+    constexpr double kPi = 3.14159265358979323846;
+    const double px = kPi * x;
+    return std::sin(px) / px;
+}
+
+double lanczos3(double x) {
+    if (x < 0.0) x = -x;
+    if (x < 3.0) return sinc(x) * sinc(x / 3.0);
+    return 0.0;
+}
+
+Status precompute_coefficients(int input_size, int output_size, FilterKind kind, Coefficients & out) {
     if (input_size <= 0 || output_size <= 0) {
         return fail("resample dimensions must be positive");
     }
@@ -61,7 +76,8 @@ Status precompute_coefficients(int input_size, int output_size, Coefficients & o
     if (filter_scale < 1.0) {
         filter_scale = 1.0;
     }
-    const double support = 2.0 * filter_scale;
+    const double base_support = (kind == FilterKind::Lanczos3) ? 3.0 : 2.0;
+    const double support = base_support * filter_scale;
     const int kernel_size = static_cast<int>(std::ceil(support)) * 2 + 1;
     std::uint64_t coefficient_count = 0;
     if (!checked_mul(static_cast<std::uint64_t>(output_size),
@@ -88,8 +104,8 @@ Status precompute_coefficients(int input_size, int output_size, Coefficients & o
         double sum = 0.0;
         const std::size_t base = static_cast<std::size_t>(output) * kernel_size;
         for (int index = 0; index < count; ++index) {
-            const double weight = bicubic(
-                (index + first - center + 0.5) * inverse_filter_scale);
+            const double arg = (index + first - center + 0.5) * inverse_filter_scale;
+            const double weight = (kind == FilterKind::Lanczos3) ? lanczos3(arg) : bicubic(arg);
             floating[base + index] = weight;
             sum += weight;
         }
@@ -122,9 +138,10 @@ Status resize_horizontal(
     int input_width,
     int input_height,
     int output_width,
+    FilterKind kind,
     std::vector<std::uint8_t> & output) {
     Coefficients coeffs;
-    if (const auto status = precompute_coefficients(input_width, output_width, coeffs); !status) {
+    if (const auto status = precompute_coefficients(input_width, output_width, kind, coeffs); !status) {
         return status;
     }
     output.resize(static_cast<std::size_t>(output_width) * input_height * 3);
@@ -155,9 +172,10 @@ Status resize_vertical(
     int input_width,
     int input_height,
     int output_height,
+    FilterKind kind,
     std::vector<std::uint8_t> & output) {
     Coefficients coeffs;
-    if (const auto status = precompute_coefficients(input_height, output_height, coeffs); !status) {
+    if (const auto status = precompute_coefficients(input_height, output_height, kind, coeffs); !status) {
         return status;
     }
     output.resize(static_cast<std::size_t>(input_width) * output_height * 3);
@@ -189,6 +207,7 @@ Status resize_impl(
     int input_height,
     int output_width,
     int output_height,
+    FilterKind kind,
     std::vector<std::uint8_t> & output) {
     if (input_width == output_width && input_height == output_height) {
         output = input;
@@ -202,7 +221,7 @@ Status resize_impl(
         output_height < input_height;
     if (vertical_first) {
         if (const auto status = resize_vertical(
-                input, input_width, input_height, output_height, intermediate);
+                input, input_width, input_height, output_height, kind, intermediate);
             !status) {
             return status;
         }
@@ -211,14 +230,14 @@ Status resize_impl(
             return ok();
         }
         return resize_horizontal(
-            intermediate, input_width, output_height, output_width, output);
+            intermediate, input_width, output_height, output_width, kind, output);
     }
 
     const std::vector<std::uint8_t> * vertical_input = &input;
     int vertical_width = input_width;
     if (output_width != input_width) {
         if (const auto status = resize_horizontal(
-                input, input_width, input_height, output_width, intermediate);
+                input, input_width, input_height, output_width, kind, intermediate);
             !status) {
             return status;
         }
@@ -227,7 +246,7 @@ Status resize_impl(
     }
     if (output_height != input_height) {
         return resize_vertical(
-            *vertical_input, vertical_width, input_height, output_height, output);
+            *vertical_input, vertical_width, input_height, output_height, kind, output);
     }
     output = *vertical_input;
     return ok();
@@ -235,9 +254,9 @@ Status resize_impl(
 
 }  // namespace
 
-bool resize_rgb_bicubic(const std::vector<std::uint8_t> & input, int input_width, int input_height,
-                        int output_width, int output_height,
-                        std::vector<std::uint8_t> & output, std::string & error) {
+static bool resize_rgb_kind(const std::vector<std::uint8_t> & input, int input_width, int input_height,
+                            int output_width, int output_height, FilterKind kind,
+                            std::vector<std::uint8_t> & output, std::string & error) {
     error.clear();
     if (input_width <= 0 || input_height <= 0 || output_width <= 0 || output_height <= 0 ||
         input.size() != static_cast<std::size_t>(input_width) * input_height * 3) {
@@ -245,13 +264,27 @@ bool resize_rgb_bicubic(const std::vector<std::uint8_t> & input, int input_width
         return false;
     }
     try {
-        const Status status = resize_impl(input, input_width, input_height, output_width, output_height, output);
+        const Status status = resize_impl(input, input_width, input_height, output_width, output_height, kind, output);
         if (!status) error = status.message;
         return bool(status);
     } catch (const std::bad_alloc &) {
         error = "resize allocation failed";
         return false;
     }
+}
+
+bool resize_rgb_bicubic(const std::vector<std::uint8_t> & input, int input_width, int input_height,
+                        int output_width, int output_height,
+                        std::vector<std::uint8_t> & output, std::string & error) {
+    return resize_rgb_kind(input, input_width, input_height, output_width, output_height,
+                           FilterKind::Bicubic, output, error);
+}
+
+bool resize_rgb_lanczos(const std::vector<std::uint8_t> & input, int input_width, int input_height,
+                        int output_width, int output_height,
+                        std::vector<std::uint8_t> & output, std::string & error) {
+    return resize_rgb_kind(input, input_width, input_height, output_width, output_height,
+                           FilterKind::Lanczos3, output, error);
 }
 
 }  // namespace luce::vision

@@ -109,14 +109,18 @@ fattn_rdna_wmma_kernel(
         const float scale,
         const float logit_softcap,
         const int nq, const int Hq, const int Hk, const int S_kv,
-        const int num_splits,
+        const int num_splits, const size_t split_stride,
         const int nb01, const int nb02, const int nb03,
         const int nb11, const int nb12, const int64_t nb13,
         const int nb21, const int nb22, const int64_t nb23,
         const int ne32, const int ne33,
         const int nb31, const int nb32, const int64_t nb33,
         const int * __restrict__ causal_start_ptr = nullptr,
-        const int causal_start_imm = -1) {
+        const int causal_start_imm = -1,
+        const int swa_window = 0,
+        const bool tree_mode = false,
+        const float * __restrict__ gate_ptr = nullptr,
+        const int gate_stride_row = 0) {
 #if defined(RDNA4) || defined(RDNA3)
     constexpr int NWARPS = 8;
     constexpr int BM     = (NWARPS / SPLIT_D) * 16; // 128 (D=128) or 64 (D=256)
@@ -163,19 +167,48 @@ fattn_rdna_wmma_kernel(
         ? reinterpret_cast<const half *>(M_b + (size_t)(head % ne32) * nb32 + (size_t)q_tok * nb31)
         : nullptr;
 
-    int eff_kv_end   = kv_end;
-    int min_q_limit  = kv_end;
-    int row_kv_limit = kv_end;
+    int eff_kv_begin     = kv_begin;
+    int eff_kv_end       = kv_end;
+    int min_q_limit      = kv_end;
+    int row_kv_limit     = kv_end;
+    int min_row_kv_start = 0;
+    int max_row_kv_start = 0;
+    int row_kv_start     = 0;
+    int cs_val           = 0;
+    uint32_t row_tree_mask = 0u;
     if constexpr (CAUSAL_MASKLESS) {
-        int cs = causal_start_ptr ? *causal_start_ptr : causal_start_imm;
+        int cs = causal_start_ptr ? causal_start_ptr[0] : causal_start_imm;
         if (cs < 0) cs = S_kv - nq;
+        cs_val = cs;
         const int max_q_row = min(total_q - 1, q_base + BM - 1);
         const int max_q_tok = (max_q_row >= 0) ? (max_q_row / gqa) : 0;
         const int min_q_row = min(total_q - 1, q_base);
         const int min_q_tok = (min_q_row >= 0) ? (min_q_row / gqa) : 0;
-        eff_kv_end   = min(kv_end, cs + max_q_tok + 1);
-        min_q_limit  = min(kv_end, cs + min_q_tok + 1);
-        row_kv_limit = valid_q ? min(eff_kv_end, cs + q_tok + 1) : 0;
+        int min_q_depth = min_q_tok;
+        int max_q_depth = max_q_tok;
+        int row_depth   = q_tok;
+        if (tree_mode && causal_start_ptr) {
+            min_q_depth = causal_start_ptr[1 + nq + min_q_tok];
+            max_q_depth = min_q_depth;
+            for (int qt = min_q_tok + 1; qt <= max_q_tok; ++qt) {
+                const int d = causal_start_ptr[1 + nq + qt];
+                min_q_depth = min(min_q_depth, d);
+                max_q_depth = max(max_q_depth, d);
+            }
+            if (valid_q) {
+                row_depth = causal_start_ptr[1 + nq + q_tok];
+                row_tree_mask = (uint32_t) causal_start_ptr[1 + q_tok];
+            }
+        }
+        if (swa_window > 0) {
+            min_row_kv_start = max(0, cs + min_q_depth - swa_window + 1);
+            max_row_kv_start = max(0, cs + max_q_depth - swa_window + 1);
+            row_kv_start     = valid_q ? max(0, cs + row_depth - swa_window + 1) : 0;
+            eff_kv_begin     = max(kv_begin, (min_row_kv_start / BN) * BN);
+        }
+        eff_kv_end   = min(kv_end, cs + (tree_mode ? nq : (max_q_tok + 1)));
+        min_q_limit  = tree_mode ? min(kv_end, cs) : min(kv_end, cs + min_q_tok + 1);
+        row_kv_limit = valid_q ? min(eff_kv_end, cs + (tree_mode ? nq : (q_tok + 1))) : 0;
     }
 
     // 1. Load Q[head, q_tok, d_base..+127] directly into Q_reg[8] (32 VGPRs)
@@ -228,7 +261,7 @@ fattn_rdna_wmma_kernel(
         : nullptr;
 
     // 2. Main loop over KV blocks of BN within [kv_begin, eff_kv_end)
-    for (int kv0 = kv_begin; kv0 < eff_kv_end; kv0 += BN) {
+    for (int kv0 = eff_kv_begin; kv0 < eff_kv_end; kv0 += BN) {
         bool tile_has_nonzero_mask = false;
         if constexpr (!CAUSAL_MASKLESS) {
             if (M_b) {
@@ -315,6 +348,36 @@ fattn_rdna_wmma_kernel(
                             const int sc = fa_k_swiz_chunk(ki, c);
                             *reinterpret_cast<uint4 *>(KV_lds + ki * D + sc * 8) = zv;
                         }
+                    }
+                }
+            } else if constexpr (D == 128 && BN == 64) {
+                // 64 rows * 4 Q8_0 blocks/row = 256 blocks -> 1 block per thread!
+                const int ki = tid >> 2;
+                const int b  = tid & 3;
+                const int kg = kv0 + ki;
+                if (kg < eff_kv_end) {
+                    const block_q8_0 * bp = reinterpret_cast<const block_q8_0 *>(K_hb + (size_t)kg * nb11) + b;
+                    const float d = __half2float(bp->d);
+                    uint32_t qs[8];
+#ifdef __HIP_DEVICE_COMPILE__
+                    __builtin_memcpy(qs, bp->qs, sizeof(qs));
+#else
+                    std::memcpy(qs, bp->qs, sizeof(qs));
+#endif
+#pragma unroll
+                    for (int sub = 0; sub < 4; ++sub) {
+                        const int c  = b * 4 + sub;
+                        const int sc = fa_k_swiz_chunk(ki, c);
+                        *reinterpret_cast<uint4 *>(KV_lds + ki * D + sc * 8) =
+                            fa_dequant_q8_0_pair(d, qs[sub * 2], qs[sub * 2 + 1]);
+                    }
+                } else {
+                    const uint4 zv = make_uint4(0u, 0u, 0u, 0u);
+#pragma unroll
+                    for (int sub = 0; sub < 4; ++sub) {
+                        const int c  = b * 4 + sub;
+                        const int sc = fa_k_swiz_chunk(ki, c);
+                        *reinterpret_cast<uint4 *>(KV_lds + ki * D + sc * 8) = zv;
                     }
                 }
             } else {
@@ -423,7 +486,7 @@ fattn_rdna_wmma_kernel(
         }
 
         if constexpr (CAUSAL_MASKLESS) {
-            if (kv0 + BN > min_q_limit) {
+            if (kv0 < max_row_kv_start || kv0 + BN > min_q_limit) {
 #pragma unroll
                 for (int t = 0; t < NT; ++t) {
 #pragma unroll
@@ -433,8 +496,12 @@ fattn_rdna_wmma_kernel(
 #else
                         const int kv_i = kv0 + t * 16 + 2 * e + hi;
 #endif
-                        if (kv_i >= row_kv_limit) {
+                        if (kv_i < row_kv_start || kv_i >= row_kv_limit) {
                             S[t][e] = -INFINITY;
+                        } else if (tree_mode && kv_i >= cs_val) {
+                            if (!((row_tree_mask >> (kv_i - cs_val)) & 1u)) {
+                                S[t][e] = -INFINITY;
+                            }
                         }
                     }
                 }
@@ -582,6 +649,62 @@ fattn_rdna_wmma_kernel(
                         fa_dequant_q8_0_pair(d2_r, q_r2_0, q_r2_1),
                         fa_dequant_q8_0_pair(d3_r, q_r3_0, q_r3_1));
                 }
+            } else if constexpr (D == 128 && BN == 64) {
+                // 16 row-groups * 4 rows * 4 blocks = 256 -> 1 block per thread, 2 groups per wave!
+                const int half_wave = lane >> 4;          // 0 or 1
+                const int sub_lane  = lane & 15;          // 0..15
+                const int g         = wave * 2 + half_wave;
+                const int b         = sub_lane & 3;       // 0..3
+                const int row_in_4  = sub_lane >> 2;      // 0..3
+                const int b0        = row_in_4 & 1;
+                const int b1        = row_in_4 >> 1;
+                const int kg        = kv0 + g * 4 + row_in_4;
+                float my_d = 0.0f;
+                uint32_t my_q[8] = {0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u};
+                if (kg < eff_kv_end) {
+                    const block_q8_0 * bp = reinterpret_cast<const block_q8_0 *>(V_hb + (size_t)kg * nb21) + b;
+                    my_d = __half2float(bp->d);
+#ifdef __HIP_DEVICE_COMPILE__
+                    __builtin_memcpy(my_q, bp->qs, sizeof(my_q));
+#else
+                    std::memcpy(my_q, bp->qs, sizeof(my_q));
+#endif
+                }
+                const int base_lane = (half_wave << 4) | b;
+                const float d0_r = __shfl(my_d, base_lane | 0,  32);
+                const float d1_r = __shfl(my_d, base_lane | 4,  32);
+                const float d2_r = __shfl(my_d, base_lane | 8,  32);
+                const float d3_r = __shfl(my_d, base_lane | 12, 32);
+
+                // Stage 1: exchange sub&1 != b0 with partner lane ^ 4
+                uint32_t s_a0 = my_q[b0 ? 0 : 2], s_a1 = my_q[b0 ? 1 : 3];
+                uint32_t s_b0 = my_q[b0 ? 4 : 6], s_b1 = my_q[b0 ? 5 : 7];
+                uint32_t r_a0 = __shfl_xor(s_a0, 4, 32), r_a1 = __shfl_xor(s_a1, 4, 32);
+                uint32_t r_b0 = __shfl_xor(s_b0, 4, 32), r_b1 = __shfl_xor(s_b1, 4, 32);
+
+                uint32_t lo_s0_0 = b0 ? r_a0 : my_q[0], lo_s0_1 = b0 ? r_a1 : my_q[1];
+                uint32_t lo_s1_0 = b0 ? my_q[2] : r_a0, lo_s1_1 = b0 ? my_q[3] : r_a1;
+                uint32_t hi_s0_0 = b0 ? r_b0 : my_q[4], hi_s0_1 = b0 ? r_b1 : my_q[5];
+                uint32_t hi_s1_0 = b0 ? my_q[6] : r_b0, hi_s1_1 = b0 ? my_q[7] : r_b1;
+
+                // Stage 2: exchange sub&2 != (b1*2) with partner lane ^ 8
+                uint32_t t0 = b1 ? lo_s0_0 : hi_s0_0, t1 = b1 ? lo_s0_1 : hi_s0_1;
+                uint32_t t2 = b1 ? lo_s1_0 : hi_s1_0, t3 = b1 ? lo_s1_1 : hi_s1_1;
+                uint32_t u0 = __shfl_xor(t0, 8, 32), u1 = __shfl_xor(t1, 8, 32);
+                uint32_t u2 = __shfl_xor(t2, 8, 32), u3 = __shfl_xor(t3, 8, 32);
+
+                const uint32_t q_r0_0 = b1 ? u0 : lo_s0_0, q_r0_1 = b1 ? u1 : lo_s0_1;
+                const uint32_t q_r1_0 = b1 ? u2 : lo_s1_0, q_r1_1 = b1 ? u3 : lo_s1_1;
+                const uint32_t q_r2_0 = b1 ? hi_s0_0 : u0, q_r2_1 = b1 ? hi_s0_1 : u1;
+                const uint32_t q_r3_0 = b1 ? hi_s1_0 : u2, q_r3_1 = b1 ? hi_s1_1 : u3;
+
+                const int sub = row_in_4;
+                const int d0  = (b * 4 + sub) * 8;
+                fa_store_v_4rows<BN>(KV_lds, d0, g,
+                    fa_dequant_q8_0_pair(d0_r, q_r0_0, q_r0_1),
+                    fa_dequant_q8_0_pair(d1_r, q_r1_0, q_r1_1),
+                    fa_dequant_q8_0_pair(d2_r, q_r2_0, q_r2_1),
+                    fa_dequant_q8_0_pair(d3_r, q_r3_0, q_r3_1));
             } else {
                 constexpr int chunks_per_row = D / 8;
                 constexpr int row_groups = BN / 4;
@@ -684,11 +807,16 @@ fattn_rdna_wmma_kernel(
 #else
                     const int d = dt * 16 + 2 * e + hi;
 #endif
-                    dst_row[d] = O[dt][e] * inv_l;
+                    float out_v = O[dt][e] * inv_l;
+                    if (gate_ptr) {
+                        const float gv = gate_ptr[(size_t)q_tok * gate_stride_row + (size_t)head * D + d_base + d];
+                        out_v *= 1.0f / (1.0f + expf(-gv));
+                    }
+                    dst_row[d] = out_v;
                 }
             }
         } else {
-            const size_t slot = ((size_t)(batch * num_splits + split_id) * nq + q_tok) * Hq + head;
+            const size_t slot = (size_t)(batch * num_splits + split_id) * split_stride + (size_t)q_tok * Hq + head;
             float * out_row = dst_ptr + slot * D + d_base;
 #pragma unroll
             for (int dt = 0; dt < ND_SUB; ++dt) {
@@ -716,37 +844,50 @@ __global__ void fattn_rdna_splitk_reduce(
         const float2 * __restrict__ ml_part,
         const float * __restrict__ sinks_ptr,
         float * __restrict__ dst_ptr,
-        const int nq, const int Hq, const int num_splits) {
-    const int d     = threadIdx.x; // 0..D-1
+        const int nq, const int Hq, const int num_splits, const size_t split_stride,
+        const float * __restrict__ gate_ptr = nullptr,
+        const int gate_stride_row = 0) {
+    const int d4    = threadIdx.x; // 0..D/4-1
     const int head  = blockIdx.x;
     const int q_tok = blockIdx.y;
     const int batch = blockIdx.z;
 
     float m_global = sinks_ptr ? (sinks_ptr[head] * FA_LOG2E) : -INFINITY;
     for (int sp = 0; sp < num_splits; ++sp) {
-        const size_t slot = ((size_t)(batch * num_splits + sp) * nq + q_tok) * Hq + head;
+        const size_t slot = (size_t)(batch * num_splits + sp) * split_stride + (size_t)q_tok * Hq + head;
         m_global = fmaxf(m_global, ml_part[slot].x);
     }
 
-    float acc = 0.0f;
+    float4 acc = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
     float l_total = 0.0f;
     if (isfinite(m_global)) {
         if (sinks_ptr) {
             l_total += exp2f(sinks_ptr[head] * FA_LOG2E - m_global);
         }
         for (int sp = 0; sp < num_splits; ++sp) {
-            const size_t slot = ((size_t)(batch * num_splits + sp) * nq + q_tok) * Hq + head;
+            const size_t slot = (size_t)(batch * num_splits + sp) * split_stride + (size_t)q_tok * Hq + head;
             const float2 ml = ml_part[slot];
             if (isfinite(ml.x) && ml.y > 0.0f) {
                 const float w = exp2f(ml.x - m_global);
                 l_total += ml.y * w;
-                acc += O_part[slot * D + d] * w;
+                const float4 v = reinterpret_cast<const float4 *>(O_part + slot * D)[d4];
+                acc.x += v.x * w; acc.y += v.y * w; acc.z += v.z * w; acc.w += v.w * w;
             }
         }
     }
 
     const float inv_l = (l_total > 0.0f) ? (1.0f / l_total) : 0.0f;
-    dst_ptr[(((size_t)(batch * nq + q_tok) * Hq + head) * D) + d] = acc * inv_l;
+    const size_t out_base = ((size_t)(batch * nq + q_tok) * Hq + head) * D;
+    float4 out4 = make_float4(acc.x * inv_l, acc.y * inv_l, acc.z * inv_l, acc.w * inv_l);
+    if (gate_ptr) {
+        const float4 g4 = reinterpret_cast<const float4 *>(
+            gate_ptr + (size_t)q_tok * gate_stride_row + (size_t)head * D)[d4];
+        out4.x *= 1.0f / (1.0f + expf(-g4.x));
+        out4.y *= 1.0f / (1.0f + expf(-g4.y));
+        out4.z *= 1.0f / (1.0f + expf(-g4.z));
+        out4.w *= 1.0f / (1.0f + expf(-g4.w));
+    }
+    reinterpret_cast<float4 *>(dst_ptr + out_base)[d4] = out4;
 }
 
 } // namespace
@@ -768,8 +909,9 @@ static bool ggml_cuda_fattn_rdna_wmma_supported(const int device, const ggml_ten
     if (maskless_causal) {
         if (Q->ne[1] < 1) return false;
         if (dst->src[6] != nullptr) {
-            if (dst->src[6]->type != GGML_TYPE_I32 || !ggml_is_contiguous(dst->src[6]) ||
-                ggml_nelements(dst->src[6]) < 1) {
+            const int64_t ne6 = ggml_nelements(dst->src[6]);
+            const bool ok_len = (ne6 == 1) || (Q->ne[1] <= 32 && ne6 >= 1 + 2 * Q->ne[1]);
+            if (dst->src[6]->type != GGML_TYPE_I32 || !ggml_is_contiguous(dst->src[6]) || !ok_len) {
                 return false;
             }
         }
@@ -792,7 +934,7 @@ static bool ggml_cuda_fattn_rdna_wmma_supported(const int device, const ggml_ten
     return true;
 }
 
-static void ggml_cuda_flash_attn_ext_rdna_wmma(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
+static void ggml_cuda_flash_attn_ext_rdna_wmma(ggml_backend_cuda_context & ctx, ggml_tensor * dst, const ggml_tensor * gate_src = nullptr, ggml_tensor * final_dst = nullptr) {
     const ggml_tensor * Q     = dst->src[0];
     const ggml_tensor * K     = dst->src[1];
     const ggml_tensor * V     = dst->src[2];
@@ -814,6 +956,12 @@ static void ggml_cuda_flash_attn_ext_rdna_wmma(ggml_backend_cuda_context & ctx, 
     const bool maskless_causal = !mask && ggml_get_op_params_i32(dst, 4) == 0x43415553 && !ggml_flash_attn_ext_is_ds4(dst);
     const int * causal_start_ptr = (maskless_causal && dst->src[6] != nullptr) ? (const int *) dst->src[6]->data : nullptr;
     const int   causal_start_imm = maskless_causal ? ggml_get_op_params_i32(dst, 5) : -1;
+    const int   swa_window       = maskless_causal ? ggml_get_op_params_i32(dst, 8) : 0;
+    const bool  tree_mode        = maskless_causal && dst->src[6] != nullptr &&
+                                   nq <= 32 && ggml_nelements(dst->src[6]) >= 1 + 2 * nq;
+    const float * gate_ptr       = gate_src ? (const float *) gate_src->data : nullptr;
+    const int gate_stride_row    = gate_src ? (int) (gate_src->nb[1] / sizeof(float)) : 0;
+    float * final_out_ptr        = (float *) (final_dst ? final_dst->data : dst->data);
 
     if (D == 256 && (S_kv % 256 == 0)) {
         ggml_backend_cuda_record_fattn_mma256_launch();
@@ -828,11 +976,21 @@ static void ggml_cuda_flash_attn_ext_rdna_wmma(ggml_backend_cuda_context & ctx, 
     const int eff_kv = (maskless_causal && !causal_start_ptr && causal_start_imm >= 0)
         ? std::min(S_kv, causal_start_imm + nq)
         : S_kv;
-    const int target_blocks = (eff_kv >= 16384) ? 256 : 128;
+    static const int max_splits_env = []() {
+        const char * e = std::getenv("LUCE_FA_MAX_SPLITS");
+        return e ? std::max(1, std::atoi(e)) : 0;
+    }();
+    const int default_max_splits = (eff_kv >= 65536) ? 128 : ((eff_kv >= 16384) ? 64 : 32);
+    const int max_splits = (max_splits_env > 0) ? max_splits_env : default_max_splits;
+    const int target_blocks = (eff_kv >= 65536) ? 512 : ((eff_kv >= 16384) ? 256 : 128);
     if (base_blocks < target_blocks && eff_kv >= 512) {
         int want = (target_blocks + base_blocks - 1) / base_blocks;
         int max_by_kv = std::max(1, eff_kv / (D == 256 ? 128 : 256));
-        num_splits = std::max(1, std::min({want, max_by_kv, 32}));
+        num_splits = std::max(1, std::min({want, max_by_kv, max_splits}));
+    } else if (base_blocks <= 8 && eff_kv >= 128) {
+        int want = (64 + base_blocks - 1) / base_blocks;
+        int max_by_kv = std::max(1, eff_kv / 64);
+        num_splits = std::max(1, std::min({want, max_by_kv, 16}));
     }
 
     const dim3 grid((unsigned)n_qblocks, (unsigned)Hk, (unsigned)(batch * num_splits));
@@ -850,10 +1008,11 @@ static void ggml_cuda_flash_attn_ext_rdna_wmma(ggml_backend_cuda_context & ctx, 
 
     ggml_cuda_pool_alloc<float>  o_part_alloc(ctx.pool());
     ggml_cuda_pool_alloc<float2> ml_part_alloc(ctx.pool());
-    float * out_ptr = (float *) dst->data;
+    float * out_ptr = final_out_ptr;
     float2 * ml_ptr = nullptr;
+    const size_t split_stride = (size_t)nq * Hq + 1;
     if (num_splits > 1) {
-        const size_t slots = (size_t)batch * num_splits * nq * Hq;
+        const size_t slots = (size_t)batch * num_splits * split_stride;
         out_ptr = o_part_alloc.alloc(slots * D);
         ml_ptr  = ml_part_alloc.alloc(slots);
     }
@@ -871,12 +1030,12 @@ static void ggml_cuda_flash_attn_ext_rdna_wmma(ggml_backend_cuda_context & ctx, 
             sinks ? (const float *) sinks->data : nullptr,
             out_ptr, ml_ptr,
             scale, logit_softcap,
-            nq, Hq, Hk, S_kv, num_splits,
+            nq, Hq, Hk, S_kv, num_splits, split_stride,
             (int) Q->nb[1], (int) Q->nb[2], (int) Q->nb[3],
             (int) K->nb[1], (int) K->nb[2], (int64_t) K->nb[3],
             (int) V->nb[1], (int) V->nb[2], (int64_t) V->nb[3],
             ne32, ne33, nb31, nb32, nb33,
-            causal_start_ptr, causal_start_imm);
+            causal_start_ptr, causal_start_imm, swa_window, tree_mode, gate_ptr, gate_stride_row);
     };
 
     auto dispatch_cm = [&](auto D_tag, auto BN_tag, auto SD_tag, auto Q8_tag, auto SC_tag) {
@@ -885,10 +1044,19 @@ static void ggml_cuda_flash_attn_ext_rdna_wmma(ggml_backend_cuda_context & ctx, 
     };
 
     if (D == 128) {
+        static const bool force_bn32 = std::getenv("LUCE_FA_D128_Q8_BN32") != nullptr &&
+                                       std::getenv("LUCE_FA_D128_Q8_BN32")[0] != '0';
+        const bool use_bn64 = GGML_CUDA_CC_IS_RDNA4(ggml_cuda_info().devices[ctx.device].cc) && !force_bn32;
         if (!q8 && !sc) dispatch_cm(std::integral_constant<int,128>{}, std::integral_constant<int,32>{}, std::integral_constant<int,1>{}, std::false_type{}, std::false_type{});
         if (!q8 &&  sc) dispatch_cm(std::integral_constant<int,128>{}, std::integral_constant<int,32>{}, std::integral_constant<int,1>{}, std::false_type{}, std::true_type{});
-        if ( q8 && !sc) dispatch_cm(std::integral_constant<int,128>{}, std::integral_constant<int,32>{}, std::integral_constant<int,1>{}, std::true_type{},  std::false_type{});
-        if ( q8 &&  sc) dispatch_cm(std::integral_constant<int,128>{}, std::integral_constant<int,32>{}, std::integral_constant<int,1>{}, std::true_type{},  std::true_type{});
+        if ( q8 && !sc) {
+            if (use_bn64) dispatch_cm(std::integral_constant<int,128>{}, std::integral_constant<int,64>{}, std::integral_constant<int,1>{}, std::true_type{}, std::false_type{});
+            else          dispatch_cm(std::integral_constant<int,128>{}, std::integral_constant<int,32>{}, std::integral_constant<int,1>{}, std::true_type{}, std::false_type{});
+        }
+        if ( q8 &&  sc) {
+            if (use_bn64) dispatch_cm(std::integral_constant<int,128>{}, std::integral_constant<int,64>{}, std::integral_constant<int,1>{}, std::true_type{}, std::true_type{});
+            else          dispatch_cm(std::integral_constant<int,128>{}, std::integral_constant<int,32>{}, std::integral_constant<int,1>{}, std::true_type{}, std::true_type{});
+        }
     } else {
         if (!q8 && !sc) dispatch_cm(std::integral_constant<int,256>{}, std::integral_constant<int,64>{}, std::integral_constant<int,2>{}, std::false_type{}, std::false_type{});
         if (!q8 &&  sc) dispatch_cm(std::integral_constant<int,256>{}, std::integral_constant<int,64>{}, std::integral_constant<int,2>{}, std::false_type{}, std::true_type{});
@@ -899,16 +1067,26 @@ static void ggml_cuda_flash_attn_ext_rdna_wmma(ggml_backend_cuda_context & ctx, 
     if (num_splits > 1) {
         const dim3 rgrid((unsigned)Hq, (unsigned)nq, (unsigned)batch);
         if (D == 128) {
-            fattn_rdna_splitk_reduce<128><<<rgrid, 128, 0, stream>>>(
+            fattn_rdna_splitk_reduce<128><<<rgrid, 32, 0, stream>>>(
                 out_ptr, ml_ptr, sinks ? (const float *) sinks->data : nullptr,
-                (float *) dst->data, nq, Hq, num_splits);
+                final_out_ptr, nq, Hq, num_splits, split_stride, gate_ptr, gate_stride_row);
         } else {
-            fattn_rdna_splitk_reduce<256><<<rgrid, 256, 0, stream>>>(
+            fattn_rdna_splitk_reduce<256><<<rgrid, 64, 0, stream>>>(
                 out_ptr, ml_ptr, sinks ? (const float *) sinks->data : nullptr,
-                (float *) dst->data, nq, Hq, num_splits);
+                final_out_ptr, nq, Hq, num_splits, split_stride, gate_ptr, gate_stride_row);
         }
     }
     CUDA_CHECK(cudaGetLastError());
+}
+
+
+bool ggml_cuda_fattn_rdna_wmma_supported_ext(const int device, const ggml_tensor * dst) {
+    return ggml_cuda_fattn_rdna_wmma_supported(device, dst);
+}
+
+void ggml_cuda_flash_attn_ext_rdna_wmma_gated(ggml_backend_cuda_context & ctx, ggml_tensor * dst,
+                                              const ggml_tensor * gate_src, ggml_tensor * final_dst) {
+    ggml_cuda_flash_attn_ext_rdna_wmma(ctx, dst, gate_src, final_dst);
 }
 
 #endif // defined(GGML_USE_HIP)

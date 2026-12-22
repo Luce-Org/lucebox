@@ -1,6 +1,9 @@
 #include "chat_codec.h"
 
 #include <map>
+#include <ctime>
+#include <cctype>
+#include <cstdio>
 
 #include "tokenizer.h"
 #include "common/sha256.h"
@@ -2421,6 +2424,670 @@ std::string lucebox_effort_tier(const std::string & word) {
 
 std::string ChatCodec::effort_tier(const std::string & word) const { return lucebox_effort_tier(word); }
 
+namespace {
+
+// Muse Glimmer 1.5 template (models/muse-glimmer-1.5-30b/chat_template.jinja).
+const char kMuseSystemPreamble[] =
+    "You are an open source large language model trained by Meta Superintelligence Labs";
+
+// Escape caller text while preserving the server's image marker verbatim.
+std::string muse_escape_keep_marker(const std::string & text, const std::string & marker);
+
+// The template's esc(): neutralize control sequences in caller text.
+std::string muse_escape(const std::string & text) {
+    std::string out;
+    out.reserve(text.size());
+    for (size_t i = 0; i < text.size();) {
+        if (text.compare(i, 2, "<|") == 0) { out += "< |"; i += 2; }
+        else if (text.compare(i, 7, "<image>") == 0) { out += "< image>"; i += 7; }
+        else if (text.compare(i, 8, "<video>") == 0) { out += "< video>"; i += 8; }
+        else { out.push_back(text[i]); ++i; }
+    }
+    return out;
+}
+
+std::string muse_escape_keep_marker(const std::string & text, const std::string & marker) {
+    if (marker.empty()) return muse_escape(text);
+    std::string out;
+    out.reserve(text.size());
+    size_t pos = 0;
+    for (size_t found; (found = text.find(marker, pos)) != std::string::npos;
+         pos = found + marker.size()) {
+        out += muse_escape(text.substr(pos, found - pos));
+        out += marker;
+    }
+    out += muse_escape(text.substr(pos));
+    return out;
+}
+
+std::string muse_esc_header(const std::string & text) {
+    std::string out = muse_escape(text);
+    for (char & c : out) {
+        if (c == '\r' || c == '\n') c = ' ';
+    }
+    return out;
+}
+
+std::string muse_esc_attr(const std::string & text) {
+    std::string out = muse_esc_header(text);
+    auto replace_all = [&out](const std::string & from, const std::string & to) {
+        size_t pos = 0;
+        while ((pos = out.find(from, pos)) != std::string::npos) {
+            out.replace(pos, from.size(), to);
+            pos += to.size();
+        }
+    };
+    replace_all("&", "&amp;");
+    replace_all("\"", "&quot;");
+    replace_all("'", "&#39;");
+    replace_all("<", "&lt;");
+    replace_all(">", "&gt;");
+    return out;
+}
+
+std::string muse_unescape_attr(const std::string & text) {
+    std::string out = text;
+    auto replace_all = [&out](const std::string & from, const std::string & to) {
+        size_t pos = 0;
+        while ((pos = out.find(from, pos)) != std::string::npos) {
+            out.replace(pos, from.size(), to);
+            pos += to.size();
+        }
+    };
+    replace_all("&lt;", "<");
+    replace_all("&gt;", ">");
+    replace_all("&quot;", "\"");
+    replace_all("&#39;", "'");
+    replace_all("&amp;", "&");
+    return out;
+}
+
+std::string muse_current_date() {
+    std::time_t now = std::time(nullptr);
+    std::tm tm{};
+#ifdef _WIN32
+    gmtime_s(&tm, &now);
+#else
+    gmtime_r(&now, &tm);
+#endif
+    char buf[16] = {};
+    std::strftime(buf, sizeof(buf), "%Y-%m-%d", &tm);
+    return buf;
+}
+
+std::string muse_effort_strength(const ChatCodecInput & input) {
+    // Template map: low=8, medium=32, high=256, xhigh=512 (default xhigh).
+    if (!input.enable_thinking) return "0";
+    const std::string & e = input.reasoning_effort;
+    if (e.empty() || e == "x-high" || e == "xhigh" || e == "max") return "512";
+    if (e == "low" || e == "minimal") return "8";
+    if (e == "medium") return "32";
+    if (e == "high") return "256";
+    return "512";
+}
+
+std::string muse_fn_line(const std::string & name, const nlohmann::ordered_json & fn, bool deferred) {
+    std::string desc = tool_json_string(fn, "description");
+    nlohmann::ordered_json p = nlohmann::ordered_json::object();
+    if (fn.contains("parameters") && fn["parameters"].is_object()) p = fn["parameters"];
+    std::string line = "\n{\"name\": " + muse_escape(python_json_dumps(name));
+    if (deferred) {
+        desc += (desc.empty() ? "" : " ") + std::string("[deferred: use tool_search to load full schema]");
+        line += ", \"description\": " + muse_escape(python_json_dumps(desc)) + ", \"defer_loading\": true}";
+        return line;
+    }
+    if (p.empty()) {
+        p = nlohmann::ordered_json::object();
+        p["type"] = "object";
+        p["properties"] = nlohmann::ordered_json::object();
+    }
+    if (p.is_object() && !p.contains("additionalProperties")) p["additionalProperties"] = false;
+    line += ", \"description\": " + muse_escape(python_json_dumps(desc));
+    line += ", \"parameters\": " + muse_escape(python_json_dumps(p)) + "}";
+    return line;
+}
+
+std::string muse_render_tool_defs(const nlohmann::ordered_json & tools) {
+    std::string meta, fns;
+    bool loose = false;
+    for (const auto & tool : openai_tool_definitions(tools)) {
+        const std::string type = tool_json_string(tool, "type");
+        if (type == "namespace") {
+            const std::string ns = tool_json_string(tool, "name");
+            const std::string desc = tool_json_string(tool, "description");
+            meta += "\n{\"name\": " + muse_escape(python_json_dumps(ns)) +
+                    ", \"description\": " + muse_escape(python_json_dumps(desc)) + "}";
+            if (tool.contains("tools") && tool["tools"].is_array()) {
+                for (const auto & member : tool["tools"]) {
+                    const auto * fn = tool_function_object(member);
+                    if (!fn) continue;
+                    fns += muse_fn_line(ns + "." + tool_json_string(*fn, "name"), *fn, false);
+                }
+            }
+            continue;
+        }
+        const auto * fn = tool_function_object(tool);
+        if (!fn) continue;
+        if (!loose) {
+            meta += "\n{\"name\": \"\", \"description\": \"\"}";
+            loose = true;
+        }
+        bool deferred = false;
+        if (fn->contains("defer_loading") && (*fn)["defer_loading"].is_boolean()) {
+            deferred = (*fn)["defer_loading"].get<bool>();
+        }
+        fns += muse_fn_line(tool_json_string(*fn, "name"), *fn, deferred);
+    }
+    return std::string(
+        "In this environment you have access to a set of tools you can use to answer the user's question.\n\n"
+        "You can invoke a function by writing a \"<atem:function_calls>\" block like the following:\n"
+        "<atem:function_calls>\n<atem:invoke name=\"$FUNCTION_NAME\">\n"
+        "<atem:parameter name=\"$PARAMETER_NAME\">$PARAMETER_VALUE</atem:parameter>\n...\n"
+        "</atem:invoke>\n</atem:function_calls>\n\n"
+        "String and scalar parameters should be specified as is, while lists and objects should use JSON format. "
+        "Note that spaces for string values are not stripped. The output is not expected to be valid XML and is parsed with regular expressions.\n"
+        "Here are the functions available in JSONSchema format:\n"
+        "// Tool metadata") + meta + "\n// Function schemas" + fns +
+        "\n\nHere are examples of how to call functions in the tool set. To make parallel tool calls, emit each call as its own message (one tool call per message) in consecutive messages, as shown below:\n"
+        "(If the tool namespace is not specified, invoke the function directly as `example_function_name_1` rather than `example_tool_name_1.example_function_name_1`)\n\n"
+        "to=example_tool_name_1.example_function_name_1\n\n"
+        "<atem:function_calls>\n<atem:invoke name=\"example_tool_name_1.example_function_name_1\">\n"
+        "<atem:parameter name=\"example_parameter_1\">value_1</atem:parameter>\n"
+        "</atem:invoke>\n</atem:function_calls>\n\n"
+        "to=example_tool_name_2.example_function_name_2\n\n"
+        "<atem:function_calls>\n<atem:invoke name=\"example_tool_name_2.example_function_name_2\">\n"
+        "<atem:parameter name=\"example_parameter_2\">This is the value for the second parameter\nthat can span\n\"multiple\" lines\n</atem:parameter>\n"
+        "<atem:parameter name=\"example_parameter_3\">value_3</atem:parameter>\n"
+        "</atem:invoke>\n</atem:function_calls>\n\n"
+        "Tool Use Constraints:\n"
+        "You can only invoke one tool call in a single message. To invoke multiple tools in parallel, emit them across separate messages in the same assistant turn, one per message.";
+}
+
+std::string muse_valid_recipients(const nlohmann::ordered_json & tools) {
+    std::string out =
+        "Use the appropriate recipient for each message:\n\n"
+        "- \"self\": private reasoning and tool planning.\n"
+        "- \"commentary\": user-visible intermediate updates while the assistant will continue working, including messages sent to the user before or between tool calls.\n";
+    const bool has_tools = tools.is_array() && !tools.empty();
+    std::vector<std::string> names;
+    if (has_tools) {
+        bool got_plain = false;
+        for (const auto & tool : openai_tool_definitions(tools)) {
+            const std::string type = tool_json_string(tool, "type");
+            if (type == "namespace") {
+                names.push_back(tool_json_string(tool, "name") + ".*");
+            } else if (!got_plain) {
+                const auto * fn = tool_function_object(tool);
+                if (!fn) continue;
+                got_plain = true;
+                names.push_back(std::string("[func_name] (e.g., ") + tool_json_string(*fn, "name") + ")");
+            }
+        }
+        out += "- \"tool\" or \"[tool name]\": the name of the tool to call.\n";
+    }
+    out += "- \"user\": messages that end the assistant turn, such as a completed response or clarification question that waits for the user's reply; do not use for pre-tool updates or partial responses.\n\n";
+    std::vector<std::string> recipients = {"\"self\"", "\"commentary\""};
+    std::sort(names.begin(), names.end());
+    names.erase(std::unique(names.begin(), names.end()), names.end());
+    for (const auto & n : names) recipients.push_back("\"" + muse_esc_header(n) + "\"");
+    recipients.push_back("\"user\"");
+    out += "# Valid recipients: ";
+    for (size_t i = 0; i < recipients.size(); ++i) {
+        if (i) out += ", ";
+        out += recipients[i];
+    }
+    out += ".";
+    return out;
+}
+
+std::string muse_render_atem(const ChatToolCall & call) {
+    std::string out = "<atem:function_calls>\n<atem:invoke name=\"" + muse_esc_attr(call.name) + "\">\n";
+    if (call.arguments.is_object()) {
+        for (auto it = call.arguments.begin(); it != call.arguments.end(); ++it) {
+            out += "<atem:parameter name=\"" + muse_esc_attr(it.key()) + "\">";
+            const auto & v = it.value();
+            if (v.is_boolean()) out += v.get<bool>() ? "true" : "false";
+            else if (v.is_null()) out += "null";
+            else if (v.is_string()) out += muse_escape(v.get<std::string>());
+            else if (v.is_object() || v.is_array()) out += muse_escape(python_json_dumps(v));
+            else out += v.dump();
+            out += "</atem:parameter>\n";
+        }
+    }
+    out += "</atem:invoke>\n</atem:function_calls>";
+    return out;
+}
+
+class MuseGlimmerCodec final : public ChatCodec {
+public:
+    MuseGlimmerCodec() : id_("muse-glimmer/2") {}
+    const std::string & id() const override { return id_; }
+
+    std::vector<std::string> tool_call_openers() const override {
+        return {"<atem:function_calls>"};
+    }
+
+    bool render(const ChatCodecInput & input, RenderedPrompt & out,
+                std::string & error) const override;
+    bool parse_tool_calls(const std::string & block, const nlohmann::json & tools,
+                          ToolParseResult & out) const override;
+    bool parse_turn(const std::string & turn, const nlohmann::json & tools,
+                    ChatMessage & out) const override;
+    bool generated_turn(const std::string & rendered, const std::vector<int32_t> & prompt_tokens,
+                        const std::vector<int32_t> & generated, const Tokenizer & tokenizer,
+                        const nlohmann::json & tools, ChatMessage & message,
+                        TurnMemory::Turn & turn) const override;
+
+private:
+    std::string id_;
+};
+
+bool MuseGlimmerCodec::render(const ChatCodecInput & input, RenderedPrompt & out,
+                              std::string & error) const {
+    out = RenderedPrompt();
+    if (!input.messages || input.messages->empty()) {
+        error = "No messages provided.";
+        return false;
+    }
+    const auto & messages = *input.messages;
+    out.messages.assign(messages.size(), MessageLayout());
+    out.literal = {
+        "<|start|>", "<|message|>", "<|eot|>", "<|eom|>",
+        "<|begin_of_text|>", "<|endoftext|>",
+    };
+    PromptWriter w(out);
+
+    w.control("<|begin_of_text|>");
+    w.control("<|start|>");
+    w.text("system");
+    w.control("<|message|>");
+
+    size_t first_rest = 0;
+    bool has_instructions = false;
+    std::string instructions;
+    if (!messages.empty() && (messages[0].role == "system" || messages[0].role == "developer")) {
+        first_rest = 1;
+        has_instructions = true;
+        instructions = muse_escape(messages[0].content);
+        auto replace_all = [&instructions](const std::string & from, const std::string & to) {
+            size_t pos = 0;
+            while ((pos = instructions.find(from, pos)) != std::string::npos) {
+                instructions.replace(pos, from.size(), to);
+                pos += to.size();
+            }
+        };
+        // The template normalizes "Reasoning effort" to "Reasoning strength".
+        replace_all("Reasoning effort", "Reasoning strength");
+        replace_all("Reasoning Effort", "Reasoning Strength");
+        replace_all("reasoning effort", "reasoning strength");
+        replace_all("REASONING EFFORT", "REASONING STRENGTH");
+        out.messages[0].turn.begin = 0;
+    }
+
+    const bool has_tools = input.tools && input.tools->is_array() && !input.tools->empty();
+    nlohmann::ordered_json tools_value = nlohmann::ordered_json::array();
+    if (has_tools) tools_value = *input.tools;
+
+    bool first_part = true;
+    const auto part_sep = [&]() {
+        if (!first_part) w.text("\n\n");
+        first_part = false;
+    };
+
+    part_sep();
+    w.text(kMuseSystemPreamble);
+    part_sep();
+    w.text("Knowledge cutoff: 2026-02-28.");
+    part_sep();
+    w.text("Current date: " + muse_current_date() + ".");
+    if (has_instructions) {
+        part_sep();
+        out.messages[0].content.begin = w.at();
+        w.data(instructions);
+        out.messages[0].content.end = w.at();
+    }
+    if (has_tools) {
+        part_sep();
+        out.tools.begin = w.at();
+        w.text(muse_render_tool_defs(tools_value));
+        out.tools.end = w.at();
+    }
+
+    std::string lowered = instructions;
+    std::transform(lowered.begin(), lowered.end(), lowered.begin(),
+                   [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+    if (lowered.find("reasoning strength:") == std::string::npos) {
+        part_sep();
+        w.text("Reasoning strength: " + muse_effort_strength(input) + ".");
+    }
+    part_sep();
+    w.text(muse_valid_recipients(tools_value));
+    w.control("<|eot|>");
+    if (has_instructions) out.messages[0].turn.end = w.at();
+
+    const auto resolve_tool_name = [&](const ChatMessage & msg) -> std::string {
+        if (!msg.tool_name.empty()) return msg.tool_name;
+        if (!msg.tool_call_id.empty()) {
+            for (const auto & prev : messages) {
+                if (prev.role != "assistant") continue;
+                for (const auto & tc : prev.tool_calls) {
+                    if (tc.id == msg.tool_call_id && !tc.name.empty()) return tc.name;
+                }
+            }
+        }
+        return {};
+    };
+
+    for (size_t i = first_rest; i < messages.size(); ++i) {
+        const ChatMessage & msg = messages[i];
+        auto & layout = out.messages[i];
+        layout.turn.begin = w.at();
+        const std::string next_role = (i + 1 < messages.size()) ? messages[i + 1].role : std::string();
+        const bool same_role_next = next_role == msg.role;
+
+        if (msg.role == "system" || msg.role == "developer") {
+            w.control("<|start|>");
+            w.text(msg.role);
+            w.control("<|message|>");
+            w.content(muse_escape_keep_marker(msg.content, input.image_marker), input.image_marker, layout.content);
+            w.control("<|eot|>");
+        } else if (msg.role == "user") {
+            w.control("<|start|>");
+            w.text("user");
+            w.control("<|message|>");
+            w.content(muse_escape_keep_marker(msg.content, input.image_marker), input.image_marker, layout.content);
+            w.control("<|eot|>");
+        } else if (msg.role == "tool") {
+            const std::string tname = resolve_tool_name(msg);
+            if (tname.empty()) {
+                error = "tool message has no name and no matching tool_call_id";
+                return false;
+            }
+            const std::string safe_name = muse_esc_header(tname);
+            w.control("<|start|>");
+            w.text("tool " + safe_name);
+            w.control("<|message|>");
+            w.text("<tool_output name=\"" + muse_esc_attr(tname) + "\">\n");
+            w.content(muse_escape_keep_marker(msg.content, input.image_marker), input.image_marker, layout.content);
+            w.text("\n</tool_output>");
+            w.control("<|eot|>");
+        } else if (msg.role == "assistant") {
+            const std::string reasoning = muse_escape(msg.reasoning_content);
+            const std::string body = muse_escape_keep_marker(msg.content, input.image_marker);
+            if (!reasoning.empty()) {
+                w.control("<|start|>");
+                w.text("assistant to=self");
+                w.control("<|message|>");
+                w.data(reasoning);
+                w.control("<|eom|>");
+            }
+            if (!msg.tool_calls.empty()) {
+                if (!body.empty()) {
+                    w.control("<|start|>");
+                    w.text("assistant to=commentary");
+                    w.control("<|message|>");
+                    layout.content.begin = w.at();
+                    w.content(body, input.image_marker, layout.content);
+                    w.control("<|eom|>");
+                }
+                for (size_t c = 0; c < msg.tool_calls.size(); ++c) {
+                    const auto & tc = msg.tool_calls[c];
+                    if (tc.name.empty()) {
+                        error = "tool call function name must be non-empty";
+                        return false;
+                    }
+                    w.control("<|start|>");
+                    w.text("assistant to=" + muse_esc_header(tc.name));
+                    w.control("<|message|>");
+                    w.data(muse_render_atem(tc));
+                    if (c + 1 == msg.tool_calls.size()) {
+                        w.control(same_role_next ? "<|eom|>" : "<|eot|>");
+                    } else {
+                        w.control("<|eom|>");
+                    }
+                }
+            } else if (!body.empty() || reasoning.empty()) {
+                w.control("<|start|>");
+                w.text("assistant to=user");
+                w.control("<|message|>");
+                layout.content.begin = w.at();
+                w.content(body, input.image_marker, layout.content);
+                w.control("<|eot|>");
+            }
+        } else {
+            error = "Unsupported message role: " + msg.role;
+            return false;
+        }
+        layout.turn.end = w.at();
+    }
+
+    if (input.add_generation_prompt) {
+        w.control("<|start|>");
+        w.text("assistant");
+        out.context = w.context();
+    }
+    return true;
+}
+
+bool MuseGlimmerCodec::parse_tool_calls(const std::string & block,
+                                        const nlohmann::json & tools,
+                                        ToolParseResult & out) const {
+    static const std::string kOpen = "<atem:function_calls>";
+    static const std::string kClose = "</atem:function_calls>";
+    static const std::string kInvokeOpen = "<atem:invoke";
+    static const std::string kInvokeClose = "</atem:invoke>";
+    static const std::string kParamOpen = "<atem:parameter";
+    static const std::string kParamClose = "</atem:parameter>";
+
+    auto trim = [](const std::string & s) {
+        size_t a = s.find_first_not_of(" \t\r\n");
+        if (a == std::string::npos) return std::string();
+        size_t b = s.find_last_not_of(" \t\r\n");
+        return s.substr(a, b - a + 1);
+    };
+    auto attr_value = [&](const std::string & tag, const std::string & name) -> std::string {
+        const std::string needle = name + "=";
+        size_t p = tag.find(needle);
+        if (p == std::string::npos) return {};
+        p += needle.size();
+        while (p < tag.size() && (tag[p] == ' ' || tag[p] == '\t')) ++p;
+        if (p >= tag.size() || (tag[p] != '"' && tag[p] != '\'')) return {};
+        const char quote = tag[p++];
+        size_t e = tag.find(quote, p);
+        if (e == std::string::npos) return {};
+        return muse_unescape_attr(tag.substr(p, e - p));
+    };
+
+    std::vector<ToolCall> calls;
+    std::vector<std::string> undeclared;
+    std::string cleaned;
+    size_t pos = 0;
+    bool found_block = false;
+    while (pos < block.size()) {
+        const size_t open = block.find(kOpen, pos);
+        if (open == std::string::npos) {
+            std::string tail = trim(block.substr(pos));
+            // A repetition-guarded repeat can leave a truncated opener such as
+            // "<atem:function_calls" after the last complete block. It is
+            // model syntax, not user-visible content, so drop it.
+            if (tail.rfind("<atem:", 0) == 0 || tail.rfind("<atem", 0) == 0)
+                tail.clear();
+            if (!tail.empty()) {
+                if (!cleaned.empty()) cleaned += "\n";
+                cleaned += tail;
+            }
+            break;
+        }
+        if (open > pos) {
+            const std::string pre = trim(block.substr(pos, open - pos));
+            if (!pre.empty()) {
+                if (!cleaned.empty()) cleaned += "\n";
+                cleaned += pre;
+            }
+        }
+        const size_t close = block.find(kClose, open + kOpen.size());
+        if (close == std::string::npos) {
+            // A repeated/truncated call after one complete block (the Muse
+            // repetition guard can cut the second call mid-opener): keep the
+            // complete calls and drop the trailing fragment instead of
+            // letting it leak into content via the heuristic fallback.
+            if (!calls.empty()) break;
+            return false;
+        }
+        found_block = true;
+        size_t ipos = open + kOpen.size();
+        while (ipos < close) {
+            const size_t invoke = block.find(kInvokeOpen, ipos);
+            if (invoke == std::string::npos || invoke >= close) break;
+            const size_t tag_end = block.find('>', invoke + kInvokeOpen.size());
+            if (tag_end == std::string::npos || tag_end >= close) return false;
+            const std::string open_tag = block.substr(invoke, tag_end - invoke + 1);
+            const std::string name = attr_value(open_tag, "name");
+            if (name.empty()) return false;
+            const size_t invoke_end = block.find(kInvokeClose, tag_end + 1);
+            if (invoke_end == std::string::npos || invoke_end > close) return false;
+            const bool declared = is_tool_allowed(tools, name);
+            const nlohmann::json props = tool_parameter_properties(tools, name);
+            nlohmann::ordered_json args = nlohmann::ordered_json::object();
+            size_t ppos = tag_end + 1;
+            while (ppos < invoke_end) {
+                const size_t param = block.find(kParamOpen, ppos);
+                if (param == std::string::npos || param >= invoke_end) break;
+                const size_t ptag_end = block.find('>', param + kParamOpen.size());
+                if (ptag_end == std::string::npos || ptag_end >= invoke_end) return false;
+                const std::string ptag = block.substr(param, ptag_end - param + 1);
+                const std::string pname = attr_value(ptag, "name");
+                if (pname.empty()) return false;
+                const size_t value_start = ptag_end + 1;
+                const size_t value_end = block.find(kParamClose, value_start);
+                if (value_end == std::string::npos || value_end > invoke_end) return false;
+                const std::string value = block.substr(value_start, value_end - value_start);
+                const nlohmann::json coerced = coerce_tool_param_value(value, pname, props, false);
+                args[pname] = nlohmann::ordered_json::parse(coerced.dump());
+                ppos = value_end + kParamClose.size();
+            }
+            if (declared) {
+                calls.push_back({new_tool_call_id(), name, args.dump()});
+            } else {
+                undeclared.push_back(name);
+            }
+            ipos = invoke_end + kInvokeClose.size();
+        }
+        pos = close + kClose.size();
+    }
+    if (!found_block) return false;
+    if (calls.empty() && undeclared.empty()) return false;
+    out = {};
+    out.cleaned_text = std::move(cleaned);
+    out.tool_calls = std::move(calls);
+    out.undeclared_tools = std::move(undeclared);
+    return true;
+}
+
+bool MuseGlimmerCodec::parse_turn(const std::string & turn,
+                                  const nlohmann::json & tools,
+                                  ChatMessage & out) const {
+    static const std::string kMsg = "<|message|>";
+    static const std::string kStart = "<|start|>";
+    static const std::string kEom = "<|eom|>";
+    static const std::string kEot = "<|eot|>";
+    auto trim = [](const std::string & s) {
+        size_t a = s.find_first_not_of(" \t\r\n");
+        if (a == std::string::npos) return std::string();
+        size_t b = s.find_last_not_of(" \t\r\n");
+        return s.substr(a, b - a + 1);
+    };
+
+    out = {};
+    out.role = "assistant";
+    size_t pos = 0;
+    size_t chunks = 0;
+    while (pos < turn.size()) {
+        while (pos < turn.size() && (turn[pos] == ' ' || turn[pos] == '\n' ||
+                                     turn[pos] == '\r' || turn[pos] == '\t')) ++pos;
+        if (pos >= turn.size()) break;
+        if (turn.compare(pos, kStart.size(), kStart) == 0) {
+            pos += kStart.size();
+            continue;
+        }
+        if (turn.compare(pos, 9, "assistant") == 0) {
+            // The prompt already ends with <|start|>assistant; a replayed turn
+            // may begin right after it or include it.
+            pos += 9;
+            continue;
+        }
+        if (turn.compare(pos, 3, "to=") != 0) {
+            if (chunks == 0) {
+                out.content = trim(turn.substr(pos));
+                return !out.content.empty();
+            }
+            return false;
+        }
+        const size_t hdr_start = pos + 3;
+        const size_t msg_pos = turn.find(kMsg, hdr_start);
+        if (msg_pos == std::string::npos) return false;
+        const std::string recipient = trim(turn.substr(hdr_start, msg_pos - hdr_start));
+        if (recipient.empty()) return false;
+        const size_t body_start = msg_pos + kMsg.size();
+        size_t body_end = turn.size();
+        size_t end_len = 0;
+        for (const std::string * marker : {&kEom, &kEot, &kStart}) {
+            const size_t at = turn.find(*marker, body_start);
+            if (at != std::string::npos &&
+                (at < body_end || (at == body_end && marker != &kStart))) {
+                body_end = at;
+                end_len = marker->size();
+            }
+        }
+        const std::string body = turn.substr(body_start, body_end - body_start);
+        if (recipient == "self") {
+            if (!out.reasoning_content.empty()) out.reasoning_content += "\n";
+            out.reasoning_content += body;
+        } else if (recipient == "commentary" || recipient == "user") {
+            out.content += body;
+        } else {
+            ToolParseResult parsed;
+            if (!parse_tool_calls(body, tools, parsed)) return false;
+            for (const auto & tc : parsed.tool_calls) {
+                ChatToolCall call;
+                call.id = tc.id;
+                call.name = tc.name;
+                call.arguments = nlohmann::ordered_json::parse(tc.arguments, nullptr, false);
+                if (call.arguments.is_discarded()) call.arguments = nlohmann::ordered_json::object();
+                out.tool_calls.push_back(std::move(call));
+            }
+            if (out.tool_calls.empty()) return false;
+        }
+        ++chunks;
+        pos = body_end + end_len;
+    }
+    return chunks > 0;
+}
+
+bool MuseGlimmerCodec::generated_turn(const std::string & rendered,
+                                      const std::vector<int32_t> & prompt_tokens,
+                                      const std::vector<int32_t> & generated,
+                                      const Tokenizer & tokenizer,
+                                      const nlohmann::json & tools,
+                                      ChatMessage & message,
+                                      TurnMemory::Turn & turn) const {
+    (void)rendered;
+    (void)prompt_tokens;
+    if (generated.empty()) return false;
+    std::string text;
+    for (int32_t id : generated) text += tokenizer.token_text(id);
+    if (text.empty()) return false;
+    if (!parse_turn(text, tools, message)) return false;
+    turn.context = rendered;
+    turn.text = text;
+    turn.tokens = generated;
+    turn.thinking = !message.reasoning_content.empty();
+    turn.reasoning = message.reasoning_content;
+    return true;
+}
+
+}  // namespace
+
 std::unique_ptr<ChatCodec> make_chat_codec(const std::string & name) {
     if (name == "qwen4") return std::make_unique<Qwen4Codec>();
     if (name == "qwen3.8") return std::make_unique<QwenCodec>(QwenVersion::k38);
@@ -2429,6 +3096,7 @@ std::unique_ptr<ChatCodec> make_chat_codec(const std::string & name) {
     if (name == "deepseek4") return std::make_unique<DeepSeekCodec>(kDeepSeek4);
     if (name == "deepseek4.1") return std::make_unique<DeepSeekCodec>(kDeepSeek41);
     if (name == "inkling2") return std::make_unique<Inkling2Codec>();
+    if (name == "muse-glimmer") return std::make_unique<MuseGlimmerCodec>();
     if (name == "nemochonk") return std::make_unique<NemochonkCodec>();
     return nullptr;
 }
@@ -2438,6 +3106,7 @@ std::string default_chat_codec_for_arch(const std::string & arch) {
     if (arch == "deepseek4") return "deepseek4";
     if (arch == "qwen4exp") return "qwen3.8";
     if (arch == "inkling2_loop" || arch == "inkling2") return "inkling2";
+    if (arch == "muse_glimmer" || arch == "muse-glimmer") return "muse-glimmer";
     if (arch == "nemochonk") return "nemochonk";
     // Qwen3.5 27B and 35B-A3B; the Qwen3.6 and Qwen3.8 27B cards name their own codec.
     if (arch == "qwen35" || arch == "qwen35moe") return "qwen3.5";
@@ -2445,7 +3114,7 @@ std::string default_chat_codec_for_arch(const std::string & arch) {
 }
 
 const std::vector<std::string> & chat_codec_names() {
-    static const std::vector<std::string> kNames = {"qwen4", "qwen3.8", "qwen3.6", "qwen3.5", "deepseek4.1", "deepseek4", "inkling2", "nemochonk"};
+    static const std::vector<std::string> kNames = {"qwen4", "qwen3.8", "qwen3.6", "qwen3.5", "deepseek4.1", "deepseek4", "inkling2", "muse-glimmer", "nemochonk"};
     return kNames;
 }
 

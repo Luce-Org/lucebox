@@ -365,6 +365,8 @@ struct DraftLayer {
     ggml_tensor * wk;
     ggml_tensor * wv;
     ggml_tensor * wo;
+    ggml_tensor * w_qkv = nullptr;
+    ggml_tensor * w_kv  = nullptr;
     ggml_tensor * attn_gate = nullptr;  // optional Laguna XS 2.1 attention gate
     ggml_tensor * q_norm;
     ggml_tensor * k_norm;
@@ -416,12 +418,17 @@ struct DraftSelectorWeights {
     ggml_tensor * hproj   = nullptr;   // [hidden, rank]
     ggml_tensor * pred_cb = nullptr;   // [rank, vocab]  predecessor codebook
     ggml_tensor * succ_cb = nullptr;   // [rank, vocab]  successor codebook
+    ggml_context * cb_ctx = nullptr;
+    ggml_backend_buffer_t cb_buf = nullptr;
 };
 
 struct DraftWeights {
     ggml_context *    ctx = nullptr;
     ggml_backend_t    backend = nullptr;
     ggml_backend_buffer_t buf = nullptr;
+    ggml_context *    stack_ctx = nullptr;
+    ggml_context *    stack_alias_ctx = nullptr;
+    ggml_backend_buffer_t stack_buf = nullptr;
 
     ggml_tensor *          fc          = nullptr;   // [5*hidden, hidden]
     ggml_tensor *          hidden_norm = nullptr;   // [hidden]
@@ -439,7 +446,10 @@ struct DraftWeights {
     int n_ff      = LUCE_TARGET_INTERMEDIATE;     // 17408
     int swa_window = 0;                 // sliding window size (0 = disabled)
     bool swa_pattern_loaded = false;    // GGUF supplied sliding_window_pattern
+    bool attn_causal = true;            // GGUF attention.causal (DFlash2 blocks are non-causal)
     float rope_theta = 0.0f;  // RoPE frequency base (must come from GGUF)
+    float rms_eps = 1e-6f;    // attention.layer_norm_rms_epsilon
+    bool rope_neox = true;    // NEOX (split-half) RoPE; false = NORMAL (interleaved, Muse/llama)
 
     // YaRN rope scaling (populated by loader; 0 = disabled / plain RoPE).
     float rope_freq_scale = 1.0f;   // 1/factor (e.g. 1/64 for factor=64)
