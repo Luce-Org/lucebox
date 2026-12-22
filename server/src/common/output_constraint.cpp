@@ -49,6 +49,7 @@ OutputConstraint::OutputConstraint(const OutputConstraint & other)
       tail_(other.tail_),
       head_(other.head_),
       release_window_(other.release_window_),
+      token_match_len_(other.token_match_len_),
       started_(other.started_) {}
 
 std::shared_ptr<OutputConstraint> OutputConstraint::snapshot() const {
@@ -56,7 +57,10 @@ std::shared_ptr<OutputConstraint> OutputConstraint::snapshot() const {
 }
 
 OutputConstraint::State OutputConstraint::initial_state() const {
-    return options_.wait_for.empty() && options_.wait_for_token < 0 ? State::engaged : State::waiting;
+    return options_.wait_for.empty() && options_.wait_for_token < 0 &&
+           options_.wait_for_tokens.empty()
+        ? State::engaged
+        : State::waiting;
 }
 
 void OutputConstraint::reset() {
@@ -66,6 +70,7 @@ void OutputConstraint::reset() {
     head_.clear();
     started_ = false;
     release_window_ = 0;
+    token_match_len_ = 0;
     for (const auto & prefix : options_.release_prefixes) {
         release_window_ = std::max(release_window_, prefix.size());
     }
@@ -152,6 +157,33 @@ void OutputConstraint::accept(int32_t token) {
     const std::string & piece = known ? vocab_->pieces[(size_t) token] : no_text;
     if (state_ == State::waiting) {
         if (!known) return;
+        if (!options_.wait_for_tokens.empty()) {
+            const auto & seq = options_.wait_for_tokens;
+            if (token == seq[token_match_len_]) {
+                ++token_match_len_;
+                if (token_match_len_ == seq.size()) {
+                    token_match_len_ = 0;
+                    state_ = State::engaged;
+                }
+            } else {
+                // Fall back to the longest proper suffix of the matched prefix
+                // plus `token` that is still a prefix of `seq`.
+                size_t next_len = 0;
+                for (size_t k = token_match_len_; k > 0; --k) {
+                    if (seq[k - 1] != token) continue;
+                    bool ok = true;
+                    for (size_t j = 0; j + 1 < k; ++j) {
+                        if (seq[j] != seq[token_match_len_ - k + 1 + j]) {
+                            ok = false;
+                            break;
+                        }
+                    }
+                    if (ok) { next_len = k; break; }
+                }
+                token_match_len_ = next_len;
+            }
+            return;
+        }
         if (options_.wait_for_token >= 0) {
             if (token == options_.wait_for_token) state_ = State::engaged;
             return;

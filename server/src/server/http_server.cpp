@@ -3202,7 +3202,16 @@ bool HttpServer::attach_output_constraint(SocketHandle fd, ParsedRequest & req) 
         options.wait_for = config_.think_marker_token_ids.empty()
             ? std::string("</think>")
             : tokenizer_.decode(config_.think_marker_token_ids);
-        if (think_tags_are_tokens()) options.wait_for_token = think_close_token(tokenizer_);
+        if (think_tags_are_tokens()) {
+            if (!config_.think_marker_token_ids.empty()) {
+                options.wait_for_tokens = config_.think_marker_token_ids;
+                if (config_.think_marker_token_ids.size() == 1) {
+                    options.wait_for_token = config_.think_marker_token_ids[0];
+                }
+            } else {
+                options.wait_for_token = think_close_token(tokenizer_);
+            }
+        }
     }
     options.release_prefixes = std::move(openers);
     options.calls_only = must_call;
@@ -7623,7 +7632,12 @@ json HttpServer::memory_json() const {
 bool HttpServer::think_tags_are_tokens() const {
     // NemoChonk uses [THINK]/[/THINK] control tokens as thinking boundaries
     // (think_close_token checks "</think>", so arch/codec match explicitly).
+    // Gemma4 uses <|channel>/<channel|> control tokens (classified as kThinkTag
+    // by classify_generated_token) without a ChatCodec.
+    const int32_t gemma_close = config_.arch == "gemma4"
+        ? tokenizer_.token_to_id("<channel|>") : -1;
     return config_.arch == "nemochonk" ||
+        (gemma_close >= 0 && tokenizer_.is_added_token(gemma_close)) ||
         (chat_codec_ &&
          (think_close_token(tokenizer_) >= 0 ||
           chat_codec_->id().rfind("inkling2/", 0) == 0 ||

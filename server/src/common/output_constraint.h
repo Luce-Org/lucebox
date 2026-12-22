@@ -50,9 +50,11 @@ public:
         // until the output has closed it with this text (`</think>`); what
         // follows it in the same token is constrained.
         std::string wait_for;
-        // With a thinking-boundary token, only it ends the wait: the text
-        // spelled in ordinary pieces stays thinking, as the emitter reads it.
+        // With a thinking-boundary token (or token sequence), only it ends the
+        // wait: the text spelled in ordinary pieces stays thinking, as the
+        // emitter reads it.
         int32_t wait_for_token = -1;
+        std::vector<int32_t> wait_for_tokens;
         // Openers of the tool-call syntax. Once the output (after leading
         // whitespace) starts with one, the request is calling a tool and the
         // constraint lets go; the grammar admits them for that hand-over.
@@ -110,6 +112,7 @@ private:
     std::string tail_;               // output tail while waiting
     std::string head_;               // output start, for release detection
     size_t release_window_ = 0;      // longest release prefix
+    size_t token_match_len_ = 0;     // matched prefix of wait_for_tokens
     bool started_ = false;           // the output has more than whitespace
 };
 

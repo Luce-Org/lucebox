@@ -564,3 +564,170 @@ TEST_CASE(OutputConstraintFixture, custom_grammar_constrains_tokens) {
     CHECK(!constraint.allows(YES));
     CHECK(!constraint.allows(NO));
 }
+
+TEST_CASE(OutputConstraintFixture, waits_for_architecture_thinking_token_not_literal_text) {
+    enum ArchTok : int32_t {
+        A_OBJ_OPEN, A_OBJ_CLOSE, A_KEY_A, A_COLON, A_ONE, A_PROSE,
+        A_BRACKET_SLASH, A_THINK_WORD, A_NEMOCHONK_CLOSE, A_END, A_N_TOK,
+    };
+    std::vector<std::string> pieces(A_N_TOK);
+    pieces[A_OBJ_OPEN] = "{";
+    pieces[A_OBJ_CLOSE] = "}";
+    pieces[A_KEY_A] = "\"a\"";
+    pieces[A_COLON] = ":";
+    pieces[A_ONE] = "1";
+    pieces[A_PROSE] = "Sure";
+    pieces[A_BRACKET_SLASH] = "[/";
+    pieces[A_THINK_WORD] = "THINK]";
+    pieces[A_NEMOCHONK_CLOSE] = "[/THINK]";
+    pieces[A_END] = "</s>";
+    auto vocab = ConstraintVocab::build(std::move(pieces), {A_END});
+
+    // NemoChonk with natural marker resolved (even when hard_limit_reply_budget == 0
+    // or default): wait_for="[/THINK]" and wait_for_tokens={A_NEMOCHONK_CLOSE}.
+    OutputConstraint::Options options;
+    options.wait_for = "[/THINK]";
+    options.wait_for_token = A_NEMOCHONK_CLOSE;
+    options.wait_for_tokens = {A_NEMOCHONK_CLOSE};
+    OutputConstraint constraint(vocab, compile(json_schema_to_grammar(nlohmann::ordered_json::parse(kSchemaA))), options);
+
+    CHECK(!constraint.engaged());
+    CHECK(constraint.allows(A_PROSE));
+
+    // Ordinary text pieces spelling "[/THINK]" must not engage the grammar.
+    constraint.accept(A_PROSE);
+    constraint.accept(A_BRACKET_SLASH);
+    constraint.accept(A_THINK_WORD);
+    CHECK(!constraint.engaged());
+    CHECK(constraint.allows(A_PROSE));
+
+    // The actual [/THINK] control token engages the JSON grammar.
+    constraint.accept(A_NEMOCHONK_CLOSE);
+    CHECK(constraint.engaged());
+    CHECK(!constraint.allows(A_PROSE));
+    CHECK(constraint.allows(A_OBJ_OPEN));
+
+    // Gemma4 <channel|> control token vs. literal "<channel|>" text pieces.
+    enum GemmaTok : int32_t {
+        G_OBJ_OPEN, G_PROSE, G_CH_PREFIX, G_CH_SUFFIX, G_CH_CLOSE, G_END, G_N_TOK,
+    };
+    std::vector<std::string> g_pieces(G_N_TOK);
+    g_pieces[G_OBJ_OPEN] = "{";
+    g_pieces[G_PROSE] = "Sure";
+    g_pieces[G_CH_PREFIX] = "<channel";
+    g_pieces[G_CH_SUFFIX] = "|>";
+    g_pieces[G_CH_CLOSE] = "<channel|>";
+    g_pieces[G_END] = "<eos>";
+    auto g_vocab = ConstraintVocab::build(std::move(g_pieces), {G_END});
+
+    OutputConstraint::Options g_opts;
+    g_opts.wait_for = "<channel|>";
+    g_opts.wait_for_token = G_CH_CLOSE;
+    g_opts.wait_for_tokens = {G_CH_CLOSE};
+    OutputConstraint g_constraint(g_vocab, compile(json_schema_to_grammar(nlohmann::ordered_json::parse(kSchemaA))), g_opts);
+    g_constraint.accept(G_CH_PREFIX);
+    g_constraint.accept(G_CH_SUFFIX);
+    CHECK(!g_constraint.engaged());
+    CHECK(g_constraint.allows(G_PROSE));
+    g_constraint.accept(G_CH_CLOSE);
+    CHECK(g_constraint.engaged());
+    CHECK(!g_constraint.allows(G_PROSE));
+    CHECK(g_constraint.allows(G_OBJ_OPEN));
+}
+
+TEST_CASE(OutputConstraintFixture, waits_for_multi_token_thinking_sequence_with_overlap) {
+    enum SeqTok : int32_t {
+        S_OBJ_OPEN, S_OBJ_CLOSE, S_KEY_A, S_COLON, S_ONE, S_PROSE,
+        S_TOK_A, S_TOK_B, S_TEXT_AB, S_END, S_N_TOK,
+    };
+    std::vector<std::string> pieces(S_N_TOK);
+    pieces[S_OBJ_OPEN] = "{";
+    pieces[S_OBJ_CLOSE] = "}";
+    pieces[S_KEY_A] = "\"a\"";
+    pieces[S_COLON] = ":";
+    pieces[S_ONE] = "1";
+    pieces[S_PROSE] = "Sure";
+    pieces[S_TOK_A] = "<t1>";
+    pieces[S_TOK_B] = "<t2>";
+    pieces[S_TEXT_AB] = "<t1><t1><t2>";
+    pieces[S_END] = "</s>";
+    auto vocab = ConstraintVocab::build(std::move(pieces), {S_END});
+
+    OutputConstraint::Options options;
+    options.wait_for = "<t1><t1><t2>";
+    options.wait_for_tokens = {S_TOK_A, S_TOK_A, S_TOK_B};
+    OutputConstraint constraint(vocab, compile(json_schema_to_grammar(nlohmann::ordered_json::parse(kSchemaA))), options);
+
+    // Ordinary text token with identical spelling must not engage.
+    constraint.accept(S_TEXT_AB);
+    CHECK(!constraint.engaged());
+
+    // Overlapping prefix: <t1>, <t1>, <t1>, <t2> must match at the last three tokens.
+    constraint.accept(S_TOK_A);
+    constraint.accept(S_TOK_A);
+    CHECK(!constraint.engaged());
+    constraint.accept(S_TOK_A);
+    CHECK(!constraint.engaged());
+    constraint.accept(S_TOK_B);
+    CHECK(constraint.engaged());
+    CHECK(!constraint.allows(S_PROSE));
+    CHECK(constraint.allows(S_OBJ_OPEN));
+}
+
+TEST_CASE(OutputConstraintFixture, multi_token_thinking_sequence_snapshot_and_reset) {
+    enum SeqTok : int32_t {
+        S_OBJ_OPEN, S_OBJ_CLOSE, S_KEY_A, S_COLON, S_ONE, S_PROSE,
+        S_TOK_A, S_TOK_B, S_END, S_N_TOK,
+    };
+    std::vector<std::string> pieces(S_N_TOK);
+    pieces[S_OBJ_OPEN] = "{";
+    pieces[S_OBJ_CLOSE] = "}";
+    pieces[S_KEY_A] = "\"a\"";
+    pieces[S_COLON] = ":";
+    pieces[S_ONE] = "1";
+    pieces[S_PROSE] = "Sure";
+    pieces[S_TOK_A] = "<t1>";
+    pieces[S_TOK_B] = "<t2>";
+    pieces[S_END] = "</s>";
+    auto vocab = ConstraintVocab::build(std::move(pieces), {S_END});
+
+    OutputConstraint::Options options;
+    options.wait_for = "<t1><t1><t2>";
+    options.wait_for_tokens = {S_TOK_A, S_TOK_A, S_TOK_B};
+    OutputConstraint constraint(vocab, compile(json_schema_to_grammar(nlohmann::ordered_json::parse(kSchemaA))), options);
+
+    // Feed first token of multi-token marker, then snapshot while token_match_len_ > 0.
+    constraint.accept(S_TOK_A);
+    CHECK(!constraint.engaged());
+    auto snap = constraint.snapshot();
+    CHECK(!snap->engaged());
+
+    // Snapshot preserves partial match: second <t1> does not engage yet, <t2> engages.
+    snap->accept(S_TOK_A);
+    CHECK(!snap->engaged());
+    snap->accept(S_TOK_B);
+    CHECK(snap->engaged());
+    CHECK(!snap->allows(S_PROSE));
+    CHECK(snap->allows(S_OBJ_OPEN));
+
+    // Original constraint remains independent and still waiting.
+    CHECK(!constraint.engaged());
+    CHECK(constraint.allows(S_PROSE));
+
+    // Advance original to 2/3 matched, then reset() and verify old partial match is cleared.
+    constraint.accept(S_TOK_A);
+    CHECK(!constraint.engaged());
+    constraint.reset();
+    CHECK(!constraint.engaged());
+    constraint.accept(S_TOK_B);
+    CHECK(!constraint.engaged());  // Must not combine pre-reset <t1><t1> with post-reset <t2>.
+
+    // A complete new marker after reset engages cleanly.
+    constraint.accept(S_TOK_A);
+    constraint.accept(S_TOK_A);
+    CHECK(!constraint.engaged());
+    constraint.accept(S_TOK_B);
+    CHECK(constraint.engaged());
+    CHECK(!constraint.allows(S_PROSE));
+    CHECK(constraint.allows(S_OBJ_OPEN));
+}
