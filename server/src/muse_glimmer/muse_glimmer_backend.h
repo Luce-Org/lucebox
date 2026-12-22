@@ -163,6 +163,40 @@ struct MuseGlimmerPagedCache {
     ggml_backend_buffer_t feat_buf = nullptr;
 };
 
+// Shared graph-building helpers used by both single-stream MuseGlimmerBackend
+// and concurrent MuseGlimmerBatchEngine so transformer math stays single-source.
+struct MuseQkvProj {
+    ggml_tensor * Q    = nullptr;
+    ggml_tensor * gate = nullptr;
+    ggml_tensor * K    = nullptr;
+    ggml_tensor * V    = nullptr;
+};
+
+MuseQkvProj mg_project_qkv_gate(
+    ggml_context * ctx, ggml_backend_t backend, const MuseGlimmerWeights & w,
+    const MuseGlimmerLayer & L, ggml_tensor * cur, ggml_tensor * positions,
+    int n_tokens, bool use_stacks, bool use_4way_qkv, bool norm_unfused);
+
+ggml_tensor * mg_finish_attn_and_ffn(
+    ggml_context * ctx, ggml_backend_t backend, const MuseGlimmerWeights & w,
+    const MuseGlimmerLayer & L, ggml_tensor * cur, ggml_tensor * attn_2d,
+    ggml_tensor * gate, int n_tokens, bool use_stacks, bool norm_unfused);
+
+void mg_build_lm_head(
+    ggml_context * ctx, ggml_cgraph * gf, const MuseGlimmerWeights & w,
+    ggml_tensor * hidden_in, bool norm_unfused, bool argmax_only,
+    ggml_tensor *& logits_out, ggml_tensor *& argmax_out);
+
+void mg_append_feature_capture(
+    ggml_context * ctx, ggml_cgraph * gf, ggml_tensor * target_feat,
+    int64_t total_feat_rows, int n_cap, int feat_slot,
+    ggml_tensor * src_2d, ggml_tensor * feat_idxs, int hidden);
+
+int32_t mg_sample_or_argmax_row(
+    ggml_backend_t backend, ggml_tensor * logits_t, int row, int vocab,
+    const SamplerCfg & cfg, const std::vector<int32_t> & hist,
+    std::mt19937_64 & rng, std::vector<float> & host_row);
+
 class MuseGlimmerBackend : public ModelBackend {
     friend class MuseGlimmerBatchEngine;
 public:
@@ -318,6 +352,8 @@ private:
                         const DaemonIO & io, ThinkingBudget & budget,
                         float * accept_rate_out = nullptr);
 
+    bool finish_decode(int committed, int32_t prompt_back, const GenerateRequest & req,
+                       const DaemonIO & out_io, GenerateResult & result);
     bool embed_one(int32_t tok, std::vector<float> & embed_buf);
 
     std::vector<float> last_logits_;

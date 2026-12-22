@@ -54,6 +54,7 @@ switches are documented in [PFlash configuration](PFLASH_CONFIGURATION.md).
 | `LUCE_MUSE_TREE_CHAIN_SEED` | unset | A/B: =1 seeds Muse Glimmer DDTree with the draft chain before branching. |
 | `LUCE_MUSE_TREE_SCORE_TEMP` | 1.0 | Override temperature applied to Muse Glimmer DDTree branch scoring. |
 | `LUCE_MUSE_VERIFY_WIDTH` | draft block size (16) | Cap Muse Glimmer speculative verification width. |
+| `LUCE_MUSE_VISION_F32` | auto (0 on RDNA4/CDNA/Volta+, 1 elsewhere) | KILL SWITCH (burn-in, remove-by: 2027-03-01): =1 forces FP32 matmul accumulation in the Muse Glimmer vision tower; =0 forces FP16 matmul accumulation. |
 | `LUCE_MUSE_WEIGHT_STACKS` | auto (1 on CUDA/HIP) | KILL SWITCH (burn-in, remove-by: 2027-03-01): =0 disables stacked target weight projections (`Q+gate`, `gate+up`) in Muse Glimmer; =1 forces them on. |
 | `LUCE_RDNA4_Q4K_BLAS_MIN_N` | 1024 | Minimum dense batch size (`ne11`, `n_experts == 0`) where RDNA4 (`gfx1201`) routes `Q4_K` `MUL_MAT` through dequant + hipBLAS FP16 WMMA instead of MMQ INT8; `0` disables the hipBLAS FP16 route. |
 | `LUCE_MMB_RDNA4` | 0 | A/B: =1 opts RDNA4 (`gfx1201`) into the general MMB BF16 WMMA quantized dense prefill path (default off on RDNA4 where MMQ/hipBLAS FP16 are faster; always enabled on RDNA3.5 `gfx1151`). |
