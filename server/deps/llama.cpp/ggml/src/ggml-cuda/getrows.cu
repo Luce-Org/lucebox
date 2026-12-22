@@ -328,6 +328,20 @@ static void get_rows_cuda_float(
         s10, s11, s12/*, s13*/);
 }
 
+template<ggml_type qtype>
+static __device__ __forceinline__ void dequant_sb_row(
+        const void * row, const int64_t ib, float * out, const int tid) {
+    if constexpr (qtype == GGML_TYPE_Q4_K) {
+        dequantize_q4_K<float, float *>(row, ib, out, tid);
+    } else if constexpr (qtype == GGML_TYPE_Q5_K) {
+        dequantize_q5_K<float, float *>(row, ib, out, tid);
+    } else if constexpr (qtype == GGML_TYPE_Q6_K) {
+        dequantize_q6_K<float, float *>(row, ib, out, tid);
+    } else if constexpr (qtype == GGML_TYPE_IQ4_XS) {
+        dequantize_iq4_xs<float, float *>(row, ib, out, tid);
+    }
+}
+
 template<ggml_type qtype, int threads_per_block, typename dst_t>
 static __global__ void k_get_rows_superblock(
         const void * __restrict__ src0, const int32_t * __restrict__ src1, dst_t * __restrict__ dst,
@@ -336,17 +350,6 @@ static __global__ void k_get_rows_superblock(
         const size_t nb01, const size_t nb02, const size_t nb03,
         const size_t s10, const size_t s11, const size_t s12) {
     const int64_t n_blocks = ne00 / QK_K;
-    auto dequant_sb = [](const void * row, int64_t ib, float * out, int tid) {
-        if constexpr (qtype == GGML_TYPE_Q4_K) {
-            dequantize_q4_K<float, float *>(row, ib, out, tid);
-        } else if constexpr (qtype == GGML_TYPE_Q5_K) {
-            dequantize_q5_K<float, float *>(row, ib, out, tid);
-        } else if constexpr (qtype == GGML_TYPE_Q6_K) {
-            dequantize_q6_K<float, float *>(row, ib, out, tid);
-        } else if constexpr (qtype == GGML_TYPE_IQ4_XS) {
-            dequantize_iq4_xs<float, float *>(row, ib, out, tid);
-        }
-    };
     for (int64_t z = blockIdx.z; z < ne11 * ne12; z += gridDim.z) {
         const int i10 = blockIdx.x;
         const int i11 = z / ne12;
@@ -356,10 +359,10 @@ static __global__ void k_get_rows_superblock(
         const void * src0_row = (const char *) src0 + i01 * nb01 + i11 * nb02 + i12 * nb03;
         for (int64_t ib = blockIdx.y; ib < n_blocks; ib += gridDim.y) {
             if constexpr (std::is_same<dst_t, float>::value) {
-                dequant_sb(src0_row, ib, dst_row + ib * QK_K, (int) threadIdx.x);
+                dequant_sb_row<qtype>(src0_row, ib, dst_row + ib * QK_K, (int) threadIdx.x);
             } else {
                 __shared__ float tmp[QK_K];
-                dequant_sb(src0_row, ib, tmp, (int) threadIdx.x);
+                dequant_sb_row<qtype>(src0_row, ib, tmp, (int) threadIdx.x);
                 __syncthreads();
                 for (int k = threadIdx.x; k < QK_K; k += threads_per_block) {
                     dst_row[ib * QK_K + k] = ggml_cuda_cast<dst_t>(tmp[k]);

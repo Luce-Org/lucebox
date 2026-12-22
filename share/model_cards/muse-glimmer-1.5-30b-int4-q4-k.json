@@ -5,6 +5,7 @@
   "max_tokens": 32768,
   "complex_problem_max_tokens": 65536,
   "hard_limit_reply_budget": 4096,
+  "chat_codec": "muse-glimmer",
   "default_sampling": "sampling",
   "sampling": {
     "temperature": 1.0,
@@ -13,5 +14,66 @@
     "min_p": 0.0,
     "presence_penalty": 0.0,
     "repetition_penalty": 1.0
+  },
+  "default_profile": [
+    "muse-r9700",
+    "muse-strix"
+  ],
+  "profiles": {
+    "muse-r9700": {
+      "summary": "Muse Glimmer 1.5 30B INT4 (Q4_K) with DFlash2 on one R9700 (gfx1201): 65,536-token context with 2048-token hipBLAS FP16 prefill chunks and Q8_0 full-layer KV; add --paged-attention --max-concurrency 8 (or use --profile muse-r9700-concurrent) to serve up to eight streams concurrently",
+      "gpus": ["gfx1201"],
+      "min_gpu_memory_gib": [24],
+      "flags": {
+        "--target-device": "hip:0",
+        "--draft-device": "hip:0",
+        "--draft-block-size": "16",
+        "--max-ctx": "65536",
+        "--chunk": "2048",
+        "--cache-type-k": "q8_0",
+        "--cache-type-v": "q8_0"
+      }
+    },
+    "muse-r9700-concurrent": {
+      "summary": "Muse Glimmer 1.5 30B INT4 (Q4_K) concurrent serving (up to 8 streams) with paged attention, native D=128 RDNA4 WMMA, solo DDTree, and batched DFlash2 chains on one R9700 (gfx1201)",
+      "gpus": ["gfx1201"],
+      "min_gpu_memory_gib": [24],
+      "flags": {
+        "--target-device": "hip:0",
+        "--draft-device": "hip:0",
+        "--draft-block-size": "16",
+        "--paged-attention": true,
+        "--max-concurrency": "8",
+        "--max-ctx": "65536",
+        "--cache-type-k": "q8_0",
+        "--cache-type-v": "q8_0"
+      }
+    },
+    "muse-strix": {
+      "summary": "Muse Glimmer 1.5 30B INT4 (Q4_K) with DFlash2 on a Strix Halo-only host (gfx1151, hip:0) with fused MMB dense SwiGLU prefill and Q8_0 full-layer KV",
+      "gpus": ["gfx1151"],
+      "min_gpu_memory_gib": [24],
+      "flags": {
+        "--target-device": "hip:0",
+        "--draft-device": "hip:0",
+        "--draft-block-size": "16",
+        "--max-ctx": "65536",
+        "--cache-type-k": "q8_0",
+        "--cache-type-v": "q8_0"
+      }
+    },
+    "muse-halo": {
+      "summary": "Muse Glimmer 1.5 30B INT4 (Q4_K) with DFlash2 on a Lucebox's Strix Halo (gfx1151, hip:1), leaving the R9700 (hip:0) free",
+      "gpus": ["gfx1201", "gfx1151"],
+      "min_gpu_memory_gib": [0, 24],
+      "flags": {
+        "--target-device": "hip:1",
+        "--draft-device": "hip:1",
+        "--draft-block-size": "16",
+        "--max-ctx": "65536",
+        "--cache-type-k": "q8_0",
+        "--cache-type-v": "q8_0"
+      }
+    }
   }
 }

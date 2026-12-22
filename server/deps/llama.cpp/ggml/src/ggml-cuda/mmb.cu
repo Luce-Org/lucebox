@@ -1019,7 +1019,7 @@ static const uint16_t * mmb_shadow_lookup(const ggml_tensor * w) {
 }
 
 // Only the scoped qwen4exp profile enables full MMB; general quantized dense
-// prefill runs on both RDNA3.5 (gfx1151) and RDNA4 (gfx1201, disable via LUCE_MMB_RDNA4=0).
+// prefill runs on RDNA3.5 (gfx1151) by default (RDNA4 opt-in via LUCE_MMB_RDNA4=1).
 bool mmb_arch() { return GGML_CUDA_CC_IS_RDNA3_5(ggml_cuda_info().devices[ggml_cuda_get_device()].cc); }
 bool mmb_general_arch() {
     const int cc = ggml_cuda_info().devices[ggml_cuda_get_device()].cc;
