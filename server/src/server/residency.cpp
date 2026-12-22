@@ -326,7 +326,7 @@ void HttpServer::attach_swap_group(std::unique_ptr<luce::server::SwapGroup> grou
                 }
             }
             // An empty gpu list on a release op means "release every GPU". Do
-            // not queue one when every GPU is keepable or already released.
+            // not queue one when every GPU is keepable.
             if (!release->gpus.empty()) {
                 startup_release_ = std::move(release);
                 std::lock_guard<std::mutex> lk(queue_mu_);
