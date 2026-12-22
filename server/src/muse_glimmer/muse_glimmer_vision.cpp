@@ -51,9 +51,9 @@ ggml_tensor * layer_norm(ggml_context * ctx, ggml_tensor * x,
 }
 
 ggml_tensor * linear(ggml_context * ctx, ggml_tensor * w, ggml_tensor * b,
-                     ggml_tensor * x) {
+                     ggml_tensor * x, bool force_f32) {
     ggml_tensor * cur = ggml_mul_mat(ctx, w, x);
-    ggml_mul_mat_set_prec(cur, GGML_PREC_F32);
+    if (force_f32) ggml_mul_mat_set_prec(cur, GGML_PREC_F32);
     if (b) cur = ggml_add(ctx, cur, b);
     return cur;
 }
@@ -170,6 +170,7 @@ struct MuseGlimmerVisionTower::Impl {
     MmprojFile file;
     ggml_backend_t backend = nullptr;
     ggml_gallocr_t allocator = nullptr;
+    bool force_f32_matmul = true;
     std::vector<Block> blocks;
     ggml_tensor * patch_w = nullptr;
     ggml_tensor * pos_embd = nullptr;
@@ -322,10 +323,12 @@ MuseGlimmerVisionTower::MuseGlimmerVisionTower() : impl_(std::make_unique<Impl>(
 MuseGlimmerVisionTower::~MuseGlimmerVisionTower() = default;
 
 const MuseGlimmerVisionConfig & MuseGlimmerVisionTower::config() const { return impl_->config; }
+bool MuseGlimmerVisionTower::force_f32_matmul() const { return impl_->force_f32_matmul; }
 size_t MuseGlimmerVisionTower::weight_bytes() const { return impl_->file.weight_bytes(); }
 
 bool MuseGlimmerVisionTower::load(const std::string & path, ggml_backend_t backend,
-                                  int language_dimension, std::string & error) {
+                                  int language_dimension, std::string & error,
+                                  bool force_f32_matmul) {
     Impl & m = *impl_;
     if (!m.file.load(path, backend, error)) return false;
     const std::string pt = m.file.projector_type();
@@ -334,6 +337,7 @@ bool MuseGlimmerVisionTower::load(const std::string & path, ggml_backend_t backe
         return false;
     }
     m.backend = backend;
+    m.force_f32_matmul = force_f32_matmul;
     return m.read_config(language_dimension, error) && m.bind_tensors(error);
 }
 
@@ -415,9 +419,9 @@ bool MuseGlimmerVisionTower::encode(const MuseGlimmerPixels & pixels,
         ggml_tensor * attn_mask = is_global ? nullptr : sp_mask;
 
         ggml_tensor * cur = layer_norm(ctx, x, b.ln1_w, b.ln1_b, c.epsilon);
-        ggml_tensor * q = ggml_reshape_4d(ctx, linear(ctx, b.q_w, b.q_b, cur), head, c.heads, n_tok, 1);
-        ggml_tensor * k = ggml_reshape_4d(ctx, linear(ctx, b.k_w, b.k_b, cur), head, c.heads, n_tok, 1);
-        ggml_tensor * v = ggml_reshape_4d(ctx, linear(ctx, b.v_w, b.v_b, cur), head, c.heads, n_tok, 1);
+        ggml_tensor * q = ggml_reshape_4d(ctx, linear(ctx, b.q_w, b.q_b, cur, m.force_f32_matmul), head, c.heads, n_tok, 1);
+        ggml_tensor * k = ggml_reshape_4d(ctx, linear(ctx, b.k_w, b.k_b, cur, m.force_f32_matmul), head, c.heads, n_tok, 1);
+        ggml_tensor * v = ggml_reshape_4d(ctx, linear(ctx, b.v_w, b.v_b, cur, m.force_f32_matmul), head, c.heads, n_tok, 1);
         q = rope_2d_muse(ctx, q, pos_w, pos_h, c.rope_theta);
         k = rope_2d_muse(ctx, k, pos_w, pos_h, c.rope_theta);
 
@@ -428,13 +432,13 @@ bool MuseGlimmerVisionTower::encode(const MuseGlimmerPixels & pixels,
                                                   attention_scale, 0.0f, 0.0f);
         ggml_flash_attn_ext_set_prec(mixed, GGML_PREC_F32);
         cur = ggml_reshape_2d(ctx, mixed, d, n_tok);
-        cur = linear(ctx, b.out_w, b.out_b, cur);
+        cur = linear(ctx, b.out_w, b.out_b, cur, m.force_f32_matmul);
         x = ggml_add(ctx, x, cur);
 
         cur = layer_norm(ctx, x, b.ln2_w, b.ln2_b, c.epsilon);
-        cur = linear(ctx, b.up_w, b.up_b, cur);
+        cur = linear(ctx, b.up_w, b.up_b, cur, m.force_f32_matmul);
         cur = ggml_gelu_erf(ctx, cur);
-        cur = linear(ctx, b.down_w, b.down_b, cur);
+        cur = linear(ctx, b.down_w, b.down_b, cur, m.force_f32_matmul);
         x = ggml_add(ctx, x, cur);
     }
 
@@ -454,11 +458,11 @@ bool MuseGlimmerVisionTower::encode(const MuseGlimmerPixels & pixels,
     x = ggml_reshape_2d(ctx, x, d * ds * ds, n_out);
 
     // Adapter MLP (6144 -> 4096 -> 4096) + vision projection (4096 -> language_dim).
-    x = linear(ctx, m.mm_0_w, nullptr, x);
+    x = linear(ctx, m.mm_0_w, nullptr, x, m.force_f32_matmul);
     x = ggml_gelu_erf(ctx, x);
-    x = linear(ctx, m.mm_1_w, nullptr, x);
+    x = linear(ctx, m.mm_1_w, nullptr, x, m.force_f32_matmul);
     x = ggml_gelu_erf(ctx, x);
-    x = linear(ctx, m.mm_2_w, nullptr, x);
+    x = linear(ctx, m.mm_2_w, nullptr, x, m.force_f32_matmul);
     ggml_set_output(x);
     ggml_build_forward_expand(graph, x);
 

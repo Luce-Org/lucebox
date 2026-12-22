@@ -106,8 +106,10 @@ public:
         if (start >= end) return 0;
         out_chain.reserve(end - start);
         for (size_t i = start; i < end; ++i) {
+            if (ctx[i] < 0) break;  // never draft synthetic negative image-key ids
             out_chain.push_back(ctx[i]);
         }
+        if (out_chain.empty()) return 0;
         return best_ml;
     }
 

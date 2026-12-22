@@ -1,6 +1,7 @@
 // Muse Glimmer 1.5 image input unit tests (no GPU required): target size,
 // Lanczos preprocessing, <|patch|> prompt expansion, payload matching, and
 // chunk-spanning embedding overwrites.
+#include "common/suffix_match.h"
 #include "muse_glimmer/muse_glimmer_image_prompt.h"
 #include "muse_glimmer/muse_glimmer_vision.h"
 
@@ -123,10 +124,67 @@ static void test_prompt_expansion_and_overwrite() {
           "marker mismatch rejected");
 }
 
+void test_cache_key_and_suffix_guard() {
+    const int32_t PATCH = 200092;
+    std::vector<int32_t> tokens = {10, 11, PATCH, PATCH, 12, 13, PATCH, PATCH, PATCH, 14};
+    MuseGlimmerImagePrompt prompt;
+    prompt.expanded_tokens = tokens;
+    prompt.slots = {{2, 2, 1}, {6, 3, 1}};
+    const uint8_t img_a[] = {1, 2, 3, 4};
+    const uint8_t img_b[] = {5, 6, 7, 8};
+    const uint8_t img_a2[] = {1, 2, 3, 9};
+    prompt.image_keys = {
+        muse_glimmer_hash_image_key(img_a, sizeof(img_a), 2, 1),
+        muse_glimmer_hash_image_key(img_b, sizeof(img_b), 3, 1),
+    };
+
+    auto k1 = prompt.cache_key(tokens);
+    auto k2 = prompt.cache_key(tokens);
+    check(k1 == k2 && k1.size() == tokens.size(), "cache_key is deterministic");
+    check(k1[0] == 10 && k1[1] == 11 && k1[4] == 12 && k1[5] == 13 && k1[9] == 14,
+          "cache_key preserves text tokens");
+    check(k1[2] < 0 && k1[3] < 0 && k1[6] < 0 && k1[7] < 0 && k1[8] < 0,
+          "cache_key assigns negative synthetic ids to patch spans");
+
+    auto p_diff = prompt;
+    p_diff.image_keys[0] = muse_glimmer_hash_image_key(img_a2, sizeof(img_a2), 2, 1);
+    auto k_diff = p_diff.cache_key(tokens);
+    check(k_diff[2] != k1[2] && k_diff[6] == k1[6],
+          "cache_key changes only modified image span");
+
+    auto p_grid = prompt;
+    p_grid.image_keys[0] = muse_glimmer_hash_image_key(img_a, sizeof(img_a), 1, 2);
+    check(p_grid.cache_key(tokens)[2] != k1[2], "cache_key sensitive to grid dims");
+
+    check(!prompt.splits_image(2) && prompt.splits_image(3) && !prompt.splits_image(4),
+          "splits_image boundaries");
+    check(prompt.has_image_from(0) && prompt.has_image_from(8) && !prompt.has_image_from(9),
+          "has_image_from boundaries");
+
+    // Partial overwrite skips empty prefix rows.
+    MuseGlimmerImageRows rows;
+    rows.prompt = &prompt;
+    rows.rows.resize(2);
+    rows.rows[1] = {1.0f, 2.0f, 3.0f, 4.0f, 5.0f, 6.0f};
+    std::vector<float> emb(tokens.size() * 2, -9.0f);
+    rows.overwrite(emb.data(), 0, (int) tokens.size(), 2);
+    check(emb[2 * 2] == -9.0f && emb[6 * 2] == 1.0f && emb[8 * 2 + 1] == 6.0f,
+          "partial overwrite skips empty prefix rows and writes suffix rows");
+
+    // SuffixMatchIndex stops before negative synthetic image-key tokens.
+    SuffixMatchIndex idx;
+    std::vector<int32_t> ctx = {10, 11, 12, 13, -100, -101, 20, 10, 11, 12};
+    idx.sync(ctx);
+    std::vector<int32_t> chain;
+    int ml = idx.lookup(ctx, 13, 8, chain);
+    check(ml == 0 && chain.empty(), "suffix match does not emit negative image ids");
+}
+
 int main() {
     test_target_size();
     test_preprocess();
     test_prompt_expansion_and_overwrite();
+    test_cache_key_and_suffix_guard();
     if (failures > 0) {
         std::fprintf(stderr, "%d test(s) failed\n", failures);
         return 1;

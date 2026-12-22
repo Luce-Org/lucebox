@@ -23,7 +23,9 @@
 #include "common/suffix_match.h"
 #include "common/pinned_transfer.h"
 #include "common/pinned_stage.h"
+#include <list>
 #include <memory>
+#include <unordered_map>
 
 #include "ggml.h"
 #include "ggml-backend.h"
@@ -258,6 +260,15 @@ private:
     bool                  vision_backend_owned_ = false;
     bool                  image_input_ = false;
     int32_t               image_pad_id_ = -1;
+    static constexpr size_t kVisionEmbedCacheMax = 32;
+    struct VisionCacheEntry {
+        MuseGlimmerImageKey key;
+        std::vector<float>  rows;
+    };
+    std::list<VisionCacheEntry> vision_embed_lru_;
+    std::unordered_map<MuseGlimmerImageKey,
+                       std::list<VisionCacheEntry>::iterator,
+                       MuseGlimmerImageKeyHash> vision_embed_index_;
 
     // DFlash draft state
     DraftWeights          dw_;
@@ -293,10 +304,12 @@ private:
     bool load_vision();
     bool encode_images(const MuseGlimmerImagePrompt & prompt,
                        MuseGlimmerImageRows & rows,
-                       std::string & error);
+                       std::string & error,
+                       int min_pos = 0);
     int do_prefill(const std::vector<int32_t> & tokens, const DaemonIO & io,
                    int kv_offset = 0, int snap_slot = -1, int snap_pos = -1,
-                   const MuseGlimmerImageRows * images = nullptr);
+                   const MuseGlimmerImageRows * images = nullptr,
+                   const std::vector<int32_t> * key_tokens = nullptr);
     bool do_decode(int committed, std::vector<int32_t> & out_tokens,
                    const DaemonIO & io, ThinkingBudget & budget,
                    bool & forced_close);

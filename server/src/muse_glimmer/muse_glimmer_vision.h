@@ -85,9 +85,10 @@ public:
     // `backend` must outlive the tower. `language_dimension` is the text
     // model's hidden size; a projector built for another model is refused.
     bool load(const std::string & path, ggml_backend_t backend, int language_dimension,
-              std::string & error);
+              std::string & error, bool force_f32_matmul = true);
 
     const MuseGlimmerVisionConfig & config() const;
+    bool force_f32_matmul() const;
     size_t weight_bytes() const;
 
     // Runs the tower. `rows` receives image_tokens() * language_dimension
