@@ -338,3 +338,89 @@ TEST_CASE(DeepSeek4EngramFixture, table_read_rejects_nan_codes) {
     const uint32_t id = 0;
     CHECK(!table.read(&id, 1, vals.data(), 1));
 }
+
+TEST_CASE(DeepSeek4EngramFixture, prepare_tree_matches_per_path_hash_and_rejects_invalid) {
+    // Exercise the actual DeepSeek4EngramRuntime::prepare_tree() implementation
+    // end-to-end against real TempTable files and compare every tree node's
+    // decoded float keys byte-for-byte against per-path prepare().
+    DeepSeek4EngramHasher hasher;
+    CHECK(make_hasher(hasher, nullptr));
+    std::vector<uint64_t> offsets, rows;
+    running_sums(offsets, rows);
+
+    // Build two small synthetic tables large enough to cover rows[0] and rows[1],
+    // with distinct non-NaN E4M3 codes per row so any row-id mismatch is detected.
+    const std::vector<uint8_t> base0 = synthetic_row(0);
+    const std::vector<uint8_t> base1 = synthetic_row(1);
+    std::vector<std::vector<uint8_t>> layer0_rows((size_t) rows[0], base0);
+    std::vector<std::vector<uint8_t>> layer1_rows((size_t) rows[1], base1);
+    for (size_t i = 0; i < layer0_rows.size(); ++i) {
+        layer0_rows[i][0] = (uint8_t) ((i % 120u) + 1u);
+        layer0_rows[i][1] = (uint8_t) (((i / 120u) % 120u) + 1u);
+    }
+    for (size_t i = 0; i < layer1_rows.size(); ++i) {
+        layer1_rows[i][0] = (uint8_t) (((i + 17u) % 120u) + 1u);
+        layer1_rows[i][1] = (uint8_t) (((i / 120u) % 120u) + 1u);
+    }
+    TempTable file0(layer0_rows);
+    TempTable file1(layer1_rows);
+    std::vector<DeepSeek4EngramTable> tables(2);
+    std::string err;
+    CHECK(tables[0].open(file0.path, file0.offset, rows[0], &err));
+    CHECK(tables[1].open(file1.path, file1.offset, rows[1], &err));
+
+    DeepSeek4EngramRuntime rt;
+    CHECK(rt.init_raw(std::move(hasher), std::move(tables)));
+    CHECK(rt.present());
+
+    DeepSeek4EngramTokens ctx;
+    for (int p = 0; p < 5; ++p) ctx.put(p, kTokens[(size_t) p]);
+    const DeepSeek4EngramTokens before = ctx;
+
+    // 5-node branched tree starting at pos=5:
+    //   0 (tok=5) -> 1 (tok=33) -> 3 (tok=18)
+    //             -> 2 (tok=2)  -> 4 (tok=27)
+    const int32_t tree_toks[5]    = {5, 33, 2, 18, 27};
+    const int32_t tree_parents[5] = {-1, 0, 0, 1, 2};
+    const size_t kf = rt.key_floats();
+    std::vector<float> tree_keys((size_t) kLayers * 5u * kf, -1.0f);
+    CHECK(rt.prepare_tree(ctx, tree_toks, tree_parents, 5, 5, tree_keys.data(), &err));
+    // Context must remain completely unmutated after prepare_tree.
+    for (int p = 0; p < 5; ++p) CHECK(ctx.at(p) == before.at(p));
+    CHECK(ctx.at(5) == -1);
+
+    const int paths[5][3] = {
+        {0, -1, -1},
+        {0, 1, -1},
+        {0, 2, -1},
+        {0, 1, 3},
+        {0, 2, 4},
+    };
+    for (int node = 0; node < 5; ++node) {
+        std::vector<int32_t> path_toks;
+        for (int k = 0; k < 3 && paths[node][k] >= 0; ++k) {
+            path_toks.push_back(tree_toks[paths[node][k]]);
+        }
+        DeepSeek4EngramTokens path_ctx = before;
+        std::vector<float> ref_keys((size_t) kLayers * path_toks.size() * kf, 0.0f);
+        CHECK(rt.prepare(path_ctx, path_toks.data(), 5, path_toks.size(), ref_keys.data(), &err));
+        const size_t last = path_toks.size() - 1;
+        for (int l = 0; l < kLayers; ++l) {
+            const float * got  = tree_keys.data() + ((size_t) l * 5u + (size_t) node) * kf;
+            const float * want = ref_keys.data()  + ((size_t) l * path_toks.size() + last) * kf;
+            CHECK(std::memcmp(got, want, kf * sizeof(float)) == 0);
+        }
+    }
+
+    // Invalid inputs rejected by DeepSeek4EngramRuntime::prepare_tree.
+    float dummy = 0.0f;
+    CHECK(!rt.prepare_tree(ctx, nullptr, tree_parents, 5, 5, &dummy, &err));
+    CHECK(!rt.prepare_tree(ctx, tree_toks, nullptr, 5, 5, &dummy, &err));
+    CHECK(!rt.prepare_tree(ctx, tree_toks, tree_parents, 5, 5, nullptr, &err));
+    const int32_t bad_root[2] = {0, 0};
+    CHECK(!rt.prepare_tree(ctx, tree_toks, bad_root, 5, 2, &dummy, &err));
+    const int32_t bad_child[2] = {-1, -1};
+    CHECK(!rt.prepare_tree(ctx, tree_toks, bad_child, 5, 2, &dummy, &err));
+    const int32_t bad_cycle[2] = {-1, 1};
+    CHECK(!rt.prepare_tree(ctx, tree_toks, bad_cycle, 5, 2, &dummy, &err));
+}

@@ -14,6 +14,7 @@
 #include <algorithm>
 #include <cstring>
 #include <filesystem>
+#include <fstream>
 #include <map>
 #include <set>
 #include <string>
@@ -831,8 +832,8 @@ struct LaunchPolicyFixture : CommonFixture {
         CHECK(ds41.find("ds41-lucebox") == ds41.find("ds41-halo"));
         CHECK(ds41.find("ds41-lucebox")->name == "ds41-halo");
         // luceds41-128g is the dedicated resident profile for GGML_TYPE_LUCE_LUTVQ:
-        // it keeps dual-GPU R9700 + Strix Halo placement without SSD streaming
-        // placement files, router biases, or protected-expert overrides.
+        // it uses the lossless 1214 hot-expert placement (primary + secondary only,
+        // zero streamed experts) without router biases or protected-expert overrides.
         const LaunchProfile * lutvq_prof = ds41.find("luceds41-128g");
         CHECK(lutvq_prof != nullptr);
         CHECK(profile_is_multi_gpu(*lutvq_prof));
@@ -840,9 +841,63 @@ struct LaunchPolicyFixture : CommonFixture {
         CHECK(contains_flag(lutvq_args, "--target-device"));
         CHECK(contains_flag(lutvq_args, "--expert-device"));
         CHECK(contains_flag(lutvq_args, "--peer-access"));
-        CHECK(!contains_flag(lutvq_args, "--ds4-expert-placement"));
+        CHECK(value_of(lutvq_args, "--ds4-expert-placement") == "share/deepseek41/placement_luceds41_128g.json");
         CHECK(!contains_flag(lutvq_args, "--ds4-router-bias"));
         CHECK(!contains_flag(lutvq_args, "--ds4-protected-experts"));
+        auto env_of = [](const LaunchProfile & prof, const std::string & name) -> std::string {
+            for (const LaunchProfileEnv & entry : prof.env) {
+                if (entry.name == name) return entry.value;
+            }
+            return {};
+        };
+        CHECK(env_of(*lutvq_prof, "LUCE_EXPERT_BUDGET_MB") == "12000");
+        CHECK(env_of(*lutvq_prof, "LUCE_DS4_SPLIT_DEVICE_JOIN") == "1");
+        CHECK(env_of(*lutvq_prof, "LUCE_DS4_GROUPED_HYBRID_PREFILL") == "2");
+        CHECK(env_of(*lutvq_prof, "LUCE_DS4_PREFILL_PIPELINE") == "2");
+        CHECK(env_of(*lutvq_prof, "LUCE_DS4_PREFILL_ARENA_CHUNK_MB") == "0");
+        CHECK(env_of(*lutvq_prof, "LUCE_MOE_SIDE_COPY") == "1");
+        CHECK(env_of(*lutvq_prof, "LUCE_DS4_SPEC_Q") == "5");
+        CHECK(env_of(*lutvq_prof, "LUCE_MMVQ_MAX_NCOLS") == "8");
+        CHECK(env_of(*lutvq_prof, "LUCE_DS4_TP_FUSED_CACHE_SLOTS") == "32");
+        CHECK(env_of(*lutvq_prof, "LUCE_DS4_TP_CAPTURE_CACHE_SLOTS") == "32");
+        CHECK(env_of(*lutvq_prof, "LUCE_DS4_VERIFY_FORCE_GRAPH_REPLAY") == "1");
+        {
+            const std::filesystem::path placement_path =
+                std::filesystem::path(LUCE_SERVER_SOURCE_DIR) / "share/deepseek41/placement_luceds41_128g.json";
+            std::ifstream placement_stream(placement_path);
+            CHECK(placement_stream.good());
+            const nlohmann::json placement_json = nlohmann::json::parse(placement_stream);
+            CHECK(placement_json.contains("owners") && placement_json["owners"].is_array());
+            const auto & owners = placement_json["owners"];
+            CHECK(owners.size() == 40u * 384u);
+            size_t n_primary = 0;
+            size_t n_secondary = 0;
+            size_t n_other = 0;
+            for (size_t layer = 0; layer < 40u; ++layer) {
+                size_t layer_primary = 0;
+                size_t layer_secondary = 0;
+                for (size_t exp = 0; exp < 384u; ++exp) {
+                    const auto & entry = owners[layer * 384u + exp];
+                    CHECK(entry.is_string());
+                    const std::string owner = entry.get<std::string>();
+                    if (owner == "primary") {
+                        ++n_primary;
+                        ++layer_primary;
+                    } else if (owner == "secondary") {
+                        ++n_secondary;
+                        ++layer_secondary;
+                    } else {
+                        ++n_other;
+                    }
+                }
+                CHECK(layer_primary > 0);
+                CHECK(layer_secondary > 0);
+            }
+            CHECK(n_primary == 1104u);
+            CHECK(n_secondary == 14256u);
+            CHECK(n_other == 0u);
+            CHECK(n_primary + n_secondary == 40u * 384u);
+        }
         // A card that is missing has no profiles; one that cannot be read is an error.
         CardProfiles none;
         std::string error;

@@ -314,6 +314,11 @@ private:
     // Once a long prompt selects the fragmentation-safe prefill shape, retain
     // it for later requests so the HIP arenas never switch back under load.
     int                            hybrid_prefill_chunk_cap_ = 0;
+    // Deterministic prefill chunk cap for positions < late_context_begin
+    // (32768 by default), sized against that shorter context and pipeline band
+    // count so prompts up to 32K keep full 4K chunks while >= 32K safely falls
+    // back to hybrid_prefill_chunk_cap_ / late_context_chunk.
+    int                            hybrid_early_context_chunk_cap_ = 0;
     // A prompt ending within this many rows and the replay tail prefills as
     // one band past the cap (0: none does).
     int                            hybrid_short_prompt_rows_ = 0;

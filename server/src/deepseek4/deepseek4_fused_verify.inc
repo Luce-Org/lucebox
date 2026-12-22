@@ -32,6 +32,85 @@ static int ds4_fused_lane_padded(const DeepSeek4Weights & w, const DeepSeek4Laye
     return ds4_padded_comp_rows(n_comp, (int) clc.comp_kv->ne[1]);
 }
 
+// Compressed rows spanned by a V4.1 DDTree verify graph: committed rows
+// [0, kv_start / ratio) plus q per-node scratch rows, padded to replay stride.
+static int ds4_fused_tree_padded(const DeepSeek4Weights & w, const DeepSeek4LayerCache & clc,
+                                 int il, int kv_start, int q) {
+    const int ratio = (int) w.compress_ratios[(size_t) il];
+    if (ratio <= 0 || !clc.comp_kv) return 0;
+    const int n_comp0 = kv_start / ratio;
+    return ds4_padded_comp_rows(n_comp0 + q, (int) clc.comp_kv->ne[1]);
+}
+
+bool deepseek4_fused_tree_verify_supported(const DeepSeek4Weights & w,
+                                           const DeepSeek4Cache & cache,
+                                           const MoeHybridStorage * hybrid,
+                                           int kv_start, int q) {
+    const int max_q = deepseek4_fused_verify_max_tokens(w, hybrid);
+    if (!w.hc_staggered_pre || !w.shared_index_topk ||
+        w.head_dim != 512 || w.n_rot != 64 || (w.n_head % 4) != 0 ||
+        !w.fused_verify_f16_kv ||
+        !ds4_env_flag("LUCE_DS4_FUSED_VERIFY") ||
+        !ds4_env_flag("LUCE_DS4_F16_KV_LANES") ||
+        !ds4_env_flag("LUCE_DS4_EXPLICIT_SPLIT") ||
+        ds4_env_flag("LUCE_DS4_SPARSE_DECODE_FLASH") ||
+        ds4_env_flag("GGML_CUDA_MLA_NO_SPLIT_KV") ||
+        ds4_env_flag("GGML_DS4_FA_NO_SPLIT_KV") ||
+        !ds4_segmented_kv_enabled(w) ||
+        q < 2 || q > max_q ||
+        kv_start < 0 || kv_start != cache.cur_pos ||
+        (cache.max_ctx > 0 && kv_start > cache.max_ctx - q) ||
+        w.n_layer <= 0 || w.n_swa <= 0 ||
+        (int) cache.layers.size() != w.n_layer ||
+        (int) w.compress_ratios.size() < w.n_layer) {
+        return false;
+    }
+    const int cb = w.candidate_source_layer >= 0 ? w.candidate_block_size : 0;
+    const int cb_thresh = cb > 0 ? w.candidate_topk_blocks * cb : 0;
+    for (int il = 0; il < w.n_layer; ++il) {
+        const DeepSeek4Layer & L = w.layers[(size_t) il];
+        const DeepSeek4LayerCache & lc = cache.layers[(size_t) il];
+        const DeepSeek4LayerCache & comp_lc = ds4_comp_cache(cache, w, il);
+        const int ratio = (int) w.compress_ratios[(size_t) il];
+        if (!lc.raw_kv || lc.raw_kv->type != GGML_TYPE_F16 ||
+            lc.raw_kv->ne[1] != w.n_swa) {
+            return false;
+        }
+        if (ratio < 0 || ratio > 2) return false;
+        if (ratio > 0) {
+            if (L.attn_compressor_ape) return false;
+            if (!comp_lc.comp_kv || comp_lc.comp_kv->type != GGML_TYPE_F16) return false;
+            const int n_comp0 = kv_start / ratio;
+            if (comp_lc.n_comp != n_comp0) return false;
+            if (n_comp0 + q > (int) comp_lc.comp_kv->ne[1]) return false;
+            if (comp_lc.index_comp_kv &&
+                (comp_lc.index_comp_kv->type != GGML_TYPE_F16 ||
+                 comp_lc.n_index_comp != n_comp0 ||
+                 n_comp0 + q > (int) comp_lc.index_comp_kv->ne[1])) {
+                return false;
+            }
+            if (w.n_indexer_top_k > 0 &&
+                n_comp0 < w.n_indexer_top_k && n_comp0 + q > w.n_indexer_top_k) {
+                return false;
+            }
+            if (cb > 0 && n_comp0 + q > cb_thresh &&
+                (n_comp0 / cb) != ((n_comp0 + q - 1) / cb)) {
+                return false;
+            }
+            if (deepseek4_is_kv_source(w, il)) {
+                if (!L.attn_compressor_kv || !L.attn_compressor_norm) return false;
+                if (ratio == 2 &&
+                    (!L.attn_compressor_gate ||
+                     !lc.attn_compressor.state_kv ||
+                     !lc.attn_compressor.state_score)) {
+                    return false;
+                }
+            }
+        }
+    }
+    return true;
+}
+
 struct Ds4MixedMoePolicy {
     bool owner_local_reduction = false;
     bool direct_device_join = false;
@@ -424,13 +503,12 @@ static size_t ds4_fused_verify_hybrid_slot_limit() {
         // q<=4: the shape set needs four slots and an adaptive width moving
         // between q=2, 3 and 4 needs more; eight stay under the nine that
         // were model-qualified at 28.5 GiB peak on the 31.9 GiB R9700.
-        // q5 (adaptive q2..q5): four widths across four ratio-4 phases plus
-        // the boundary shapes, i.e. every one of the kSlotCount resident
-        // shapes stays warm. Device scratch is shared (about 0.8 MiB per
-        // slot); each built slot also keeps its 32 MiB host metadata arena,
-        // so a fully populated q5 cache holds up to 768 MiB of host memory.
+        // q5 (adaptive q2..q5): default stays 24 so existing profiles keep their
+        // original host-memory footprint; profiles using q=6 or DDTree opt into
+        // 32 slots explicitly via LUCE_DS4_TP_FUSED_CACHE_SLOTS=32.
+        constexpr long kDefaultQ5Slots = 24;
         const long default_slots = ds4_env_flag("LUCE_DS4_Q5_VERIFY")
-            ? (long) Ds4FusedVerifyCache::kSlotCount : 8;
+            ? kDefaultQ5Slots : 8;
         const long requested = raw ? std::strtol(raw, nullptr, 10)
                                    : default_slots;
         return (size_t) std::max<long>(
@@ -444,6 +522,19 @@ static size_t ds4_fused_capture_hybrid_slot_limit() {
     static const size_t limit = []() {
         const char * raw = std::getenv("LUCE_DS4_TP_CAPTURE_CACHE_SLOTS");
         const long requested = raw ? std::strtol(raw, nullptr, 10) : 4;
+        return (size_t) std::max<long>(
+            1, std::min<long>(requested,
+                              (long) Ds4FusedVerifyCache::kSlotCount));
+    }();
+    return limit;
+}
+
+static size_t ds4_fused_verify_single_slot_limit() {
+    static const size_t limit = []() {
+        const char * raw = std::getenv("LUCE_DS4_TP_FUSED_CACHE_SLOTS");
+        constexpr long kDefaultSingleSlots = 24;
+        const long requested = raw ? std::strtol(raw, nullptr, 10)
+                                   : kDefaultSingleSlots;
         return (size_t) std::max<long>(
             1, std::min<long>(requested,
                               (long) Ds4FusedVerifyCache::kSlotCount));
@@ -535,7 +626,10 @@ static bool ds4_build_fused_verify_graph(
         Ds4EngramAsync * engram_upload = nullptr,
         // Pinned staging for the expert LUT uploads; nullptr copies them one
         // blocking set at a time.
-        PinnedStage * lut_stage = nullptr) {
+        PinnedStage * lut_stage = nullptr,
+        // Dynamic Verified Tree (V4.1 DDTree): arbitrary ancestor-closed tree
+        // verified in one graph without mutating committed raw_kv/state rows.
+        bool is_tree = false) {
     const bool report_build_timing =
         ds4_env_flag("LUCE_DS4_VERIFY_BUILD_TIMING");
     const auto build_t0 = Ds4TimingClock::now();
@@ -600,6 +694,8 @@ static bool ds4_build_fused_verify_graph(
     fg.reset_nodes();
     ex.reset();
     ex.vocab_split = vocab_split;
+    ex.is_tree = is_tree;
+    if (is_tree && paged_mode) return false;
     fg.hash_ids.assign((size_t) w.n_layer, nullptr);
     ex.boundary_checkpoint.layers.resize((size_t) w.n_layer);
     if (hybrid) {
@@ -686,6 +782,21 @@ static bool ds4_build_fused_verify_graph(
         ex.pos_rows = ggml_new_tensor_1d(ctx, GGML_TYPE_I64, q);
         ggml_set_input(ex.pos_rows);
     }
+    if (is_tree) {
+        ex.tree_r0_gather = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, w.n_swa, q);
+        ggml_set_input(ex.tree_r0_gather);
+        ex.tree_partners = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, q);
+        ggml_set_input(ex.tree_partners);
+        ex.tree_r2_pos = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, q);
+        ggml_set_input(ex.tree_r2_pos);
+        ex.tree_r2_rows = ggml_new_tensor_1d(ctx, GGML_TYPE_I64, q);
+        ggml_set_input(ex.tree_r2_rows);
+        ex.tree_raw_kv.assign((size_t) w.n_layer, nullptr);
+        ex.tree_comp_emit_kv.assign((size_t) w.n_layer, nullptr);
+        ex.tree_comp_emit_index.assign((size_t) w.n_layer, nullptr);
+        ex.tree_r2_kv.assign((size_t) w.n_layer, nullptr);
+        ex.tree_r2_score.assign((size_t) w.n_layer, nullptr);
+    }
     for (uint32_t ratio : w.compress_ratios) {
         if (ratio == 0 || ex.rows_for((int) ratio)) continue;
         auto & rows = ex.ratio_rows.emplace_back();
@@ -727,6 +838,12 @@ static bool ds4_build_fused_verify_graph(
                 mask_total += (int64_t) rows.raw_history.size() + 1 +
                               rows.compressed_history.size() + emitted;
             }
+        }
+    } else if (is_tree) {
+        for (int il = 0; il < w.n_layer; ++il) {
+            const DeepSeek4LayerCache & clc = ds4_comp_cache(*cache, w, il);
+            const int padded = ds4_fused_tree_padded(w, clc, il, kv_start, q);
+            mask_total += (int64_t) (w.n_swa + padded) * q;
         }
     } else if (!paged_mode) {
         for (int il = 0; il < w.n_layer; ++il) {
@@ -820,7 +937,7 @@ static bool ds4_build_fused_verify_graph(
     // Tokenwise lanes record every token's compressor window row so a
     // rejected suffix can be rolled back (Ds4VerifyWindowRows).
     std::vector<ggml_tensor *> window_kv_rows, window_score_rows;
-    if (n_lanes > 1) {
+    if (n_lanes > 1 && !is_tree) {
         for (int il = 0; il < w.n_layer; ++il) {
             if (deepseek4_is_window_state(cache->layers[(size_t) il].attn_compressor,
                                           (int) w.compress_ratios[il])) {
@@ -851,6 +968,8 @@ static bool ds4_build_fused_verify_graph(
     // latest index source's selection for all lanes (lane_selection's twin).
     Ds4LaneBatchSelections lane_batch_selections;
     ggml_tensor * lane_batch_carrier = nullptr;
+    std::vector<ggml_tensor *> tree_comp_source(is_tree ? (size_t) w.n_layer : 0u, nullptr);
+    std::vector<ggml_tensor *> tree_index_source(is_tree ? (size_t) w.n_layer : 0u, nullptr);
 
     // An Engram layer's projection engram_wkv @ keys depends only on the
     // step's tokens, so it is computed ahead in row chunks, one in each of the
@@ -910,7 +1029,6 @@ static bool ds4_build_fused_verify_graph(
 
         const int lane_q = q;
         const int lane_start = 0;
-        const int lane_kv_start = kv_start + lane_start;
         const size_t hybrid_idx = (size_t) il;
 
         // ── Engram: the n-gram memory enters the residual copies ──
@@ -1286,8 +1404,234 @@ static bool ds4_build_fused_verify_graph(
             attn_out = ggml_reshape_2d(ctx, attn_out, (int64_t) w.head_dim * w.n_head, q);
             attn_out = build_mla_output_projection(
                 ctx, attn_out, w, L, q, /*allow_grouped=*/false, projection_columns);
+        } else if (is_tree) {
+        // ── V4.1 Dynamic Verified Tree (DDTree) attention ──
+        // All q tree nodes share one batched Q/KV projection + RoPE, one batched
+        // ratio-2 or ratio-1 compressor pass (writing into tail scratch rows
+        // [n_comp0, n_comp0 + q) without mutating committed state), and one
+        // ancestor-masked lane-batch flash attention op per layer.
+        ggml_tensor * normed_all = build_rms_norm(ctx, attn_in, L.attn_norm, w.rms_eps);
+        DeepSeek4PreparedProjectedLane batched_lanes =
+            build_mla_qkv_projection(ctx, normed_all, w, L, q, 0,
+                                     attn_head_begin, attn_head_count);
+        build_mla_qkv_rope(ctx, batched_lanes, w, ds4_rope_params(w, ratio), q, ex.pos_q,
+                           /*fuse_q_rope=*/false);
+        const int padded = ds4_fused_tree_padded(w, *comp_lc, il, kv_start, q);
+        const int64_t n_attn = (int64_t) w.n_swa + padded;
+        const int64_t layer_mask_off = mask_off;
+        mask_off += n_attn * q;
+        ggml_tensor * lane_contexts = nullptr;
+        ggml_tensor * raw_kv_out = nullptr;
+        if (ratio == 0) {
+            // Match native ratio-0 explicit QK -> sink-softmax -> PV arithmetic
+            // bit-for-bit using a non-mutating ancestor gather over [raw_kv | lane_kv].
+            ggml_tensor * lane_kv = ggml_cast(ctx, batched_lanes.kv, GGML_TYPE_F16);
+            ggml_set_output(lane_kv);
+            ggml_build_forward_expand(gf, lane_kv);
+            ex.tree_raw_kv[(size_t) il] = lane_kv;
+            ggml_tensor * raw_pool = ggml_concat(ctx, lc->raw_kv, lane_kv, 1);
+            static const bool f16_kv_lanes = ds4_env_flag("LUCE_DS4_F16_KV_LANES");
+            const bool use_f16_kv = w.fused_verify_f16_kv && f16_kv_lanes;
+            const bool explicit_f16_f32_kv_short =
+                use_f16_kv && w.n_swa <= DS4_FUSED_VERIFY_F16_F32_KV_MAX_ATTN;
+            const float kq_scale = 1.0f / sqrtf((float) w.head_dim);
+            ggml_tensor * sinks_w = (L.attn_sinks && attn_head_count > 0)
+                ? ggml_view_1d(ctx, L.attn_sinks, attn_n_head,
+                               (size_t) attn_head_begin * ggml_type_size(L.attn_sinks->type))
+                : L.attn_sinks;
+            for (int t = 0; t < q; ++t) {
+                ggml_tensor * gather_t = ggml_view_1d(
+                    ctx, ex.tree_r0_gather, w.n_swa, (size_t) t * ex.tree_r0_gather->nb[1]);
+                ggml_tensor * kv_i = ggml_get_rows(ctx, raw_pool, gather_t);
+                if (use_f16_kv) kv_i = ggml_cast(ctx, kv_i, GGML_TYPE_F16);
+                ggml_tensor * q_t = ggml_view_2d(
+                    ctx, batched_lanes.q, w.head_dim, attn_n_head,
+                    batched_lanes.q->nb[1], (size_t) t * batched_lanes.q->nb[2]);
+                ggml_tensor * scores = ggml_mul_mat(ctx, kv_i, q_t);
+                if (explicit_f16_f32_kv_short) ggml_mul_mat_set_prec(scores, GGML_PREC_F32);
+                ggml_tensor * mask_t = ggml_view_2d(
+                    ctx, fg.mask_bundle, w.n_swa, 1, (size_t) w.n_swa * sizeof(float),
+                    (size_t) (layer_mask_off + (int64_t) t * w.n_swa) * sizeof(float));
+                ggml_tensor * probs = nullptr;
+                if (sinks_w && w.n_swa <= 2048) {
+                    ggml_tensor * sinks_1d = ggml_reshape_1d(ctx, sinks_w, attn_n_head);
+                    probs = ggml_reshape_2d(
+                        ctx,
+                        ggml_soft_max_ext_sink_col_mask(
+                            ctx, ggml_reshape_3d(ctx, scores, w.n_swa, 1, attn_n_head),
+                            mask_t, sinks_1d, kq_scale),
+                        w.n_swa, attn_n_head);
+                } else {
+                    scores = ggml_add(ctx, ggml_scale(ctx, scores, kq_scale), mask_t);
+                    if (sinks_w) {
+                        ggml_tensor * sink_scores = ggml_reshape_2d(ctx, sinks_w, 1, attn_n_head);
+                        ggml_tensor * sws = ggml_concat(ctx, scores, sink_scores, 0);
+                        ggml_tensor * pws = ggml_soft_max(ctx, sws);
+                        probs = ggml_view_2d(ctx, pws, w.n_swa, attn_n_head, pws->nb[1], 0);
+                    } else {
+                        probs = ggml_soft_max(ctx, scores);
+                    }
+                }
+                ggml_tensor * kv_t = ggml_cont(ctx, ggml_transpose(ctx, kv_i));
+                ggml_tensor * ctx_t = ggml_mul_mat(ctx, kv_t, probs);
+                if (explicit_f16_f32_kv_short) ggml_mul_mat_set_prec(ctx_t, GGML_PREC_F32);
+                ctx_t = ggml_reshape_2d(ctx, ctx_t, (int64_t) w.head_dim * attn_n_head, 1);
+                lane_contexts = lane_contexts ? ggml_concat(ctx, lane_contexts, ctx_t, 1) : ctx_t;
+            }
         } else {
-        // ── Batched speculative attention ──
+            ggml_tensor * mask_f16 = fg.mask_bundle_f16
+                ? ggml_view_2d(ctx, fg.mask_bundle_f16, n_attn, q,
+                               n_attn * sizeof(ggml_fp16_t),
+                               (size_t) layer_mask_off * sizeof(ggml_fp16_t))
+                : ggml_cast(ctx, ggml_view_2d(ctx, fg.mask_bundle, n_attn, q,
+                                              n_attn * sizeof(float),
+                                              (size_t) layer_mask_off * sizeof(float)),
+                            GGML_TYPE_F16);
+            if (deepseek4_is_kv_source(w, il)) {
+                const float c_rope_scale = w.rope_scale_factor > 0.0f
+                    ? (1.0f / w.rope_scale_factor) : 1.0f;
+                float c_rope_attn = 1.0f;
+                if (c_rope_scale > 0.0f) {
+                    c_rope_attn /= (1.0f + 0.1f * logf(1.0f / c_rope_scale));
+                }
+                ggml_tensor * latent = nullptr;
+                ggml_tensor * comp_pos_t = nullptr;
+                ggml_tensor * comp_rows_t = nullptr;
+                if (ratio == 2) {
+                    ggml_tensor * kv_all = lora_mul_mat(ctx, w.lora.get(), L.attn_compressor_kv, normed_all);
+                    ggml_tensor * sc_all = lora_mul_mat(ctx, w.lora.get(), L.attn_compressor_gate, normed_all);
+                    ggml_tensor * kv_save = ds4_cast_if_needed(ctx, kv_all, lc->attn_compressor.state_kv->type);
+                    ggml_tensor * sc_save = ds4_cast_if_needed(ctx, sc_all, lc->attn_compressor.state_score->type);
+                    ggml_set_output(kv_save);
+                    ggml_set_output(sc_save);
+                    ggml_build_forward_expand(gf, kv_save);
+                    ggml_build_forward_expand(gf, sc_save);
+                    ex.tree_r2_kv[(size_t) il] = kv_save;
+                    ex.tree_r2_score[(size_t) il] = sc_save;
+
+                    ggml_tensor * s0_kv = ds4_cast_if_needed(ctx, ggml_view_2d(
+                        ctx, lc->attn_compressor.state_kv, w.head_dim, 1,
+                        lc->attn_compressor.state_kv->nb[1], 0), GGML_TYPE_F32);
+                    ggml_tensor * s0_sc = ds4_cast_if_needed(ctx, ggml_view_2d(
+                        ctx, lc->attn_compressor.state_score, w.head_dim, 1,
+                        lc->attn_compressor.state_score->nb[1], 0), GGML_TYPE_F32);
+                    ggml_tensor * pool_kv = ggml_concat(ctx, s0_kv, kv_all, 1);
+                    ggml_tensor * pool_sc = ggml_concat(ctx, s0_sc, sc_all, 1);
+                    ggml_tensor * partner_kv = ggml_get_rows(ctx, pool_kv, ex.tree_partners);
+                    ggml_tensor * partner_sc = ggml_get_rows(ctx, pool_sc, ex.tree_partners);
+                    ggml_tensor * sv_kv = ggml_concat(
+                        ctx,
+                        ggml_reshape_3d(ctx, partner_kv, w.head_dim, 1, q),
+                        ggml_reshape_3d(ctx, kv_all, w.head_dim, 1, q), 1);
+                    ggml_tensor * sv_sc = ggml_concat(
+                        ctx,
+                        ggml_reshape_3d(ctx, partner_sc, w.head_dim, 1, q),
+                        ggml_reshape_3d(ctx, sc_all, w.head_dim, 1, q), 1);
+                    ggml_tensor * sc_T = ggml_cont(ctx, ggml_transpose(ctx, sv_sc));
+                    ggml_tensor * kv_T = ggml_cont(ctx, ggml_transpose(ctx, sv_kv));
+                    ggml_tensor * probs_T = ggml_soft_max(ctx, sc_T);
+                    ggml_tensor * weighted_T = ggml_mul(ctx, probs_T, kv_T);
+                    ggml_tensor * pooled_sum = ggml_sum_rows(ctx, weighted_T);
+                    latent = ggml_cont(ctx, ggml_reshape_2d(ctx, pooled_sum, w.head_dim, q));
+                    latent = build_rms_norm(ctx, latent, L.attn_compressor_norm, w.rms_eps);
+                    comp_pos_t = ex.tree_r2_pos;
+                    comp_rows_t = ex.tree_r2_rows;
+                } else {
+                    // ratio == 1: per-node latent projection, no pooling state.
+                    latent = lora_mul_mat(ctx, w.lora.get(), L.attn_compressor_kv, normed_all);
+                    latent = build_rms_norm(ctx, latent, L.attn_compressor_norm, w.rms_eps);
+                    comp_pos_t = ex.pos_q;
+                    comp_rows_t = ex.pos_rows;
+                }
+                if (L.indexer_k && L.indexer_k_norm && comp_lc->index_comp_kv) {
+                    const int index_dim = (int) comp_lc->index_comp_kv->ne[0];
+                    ggml_tensor * index_key = lora_mul_mat(ctx, w.lora.get(), L.indexer_k, latent);
+                    index_key = build_rms_norm(ctx, index_key, L.indexer_k_norm, w.rms_eps);
+                    index_key = build_tail_rope_2d(
+                        ctx, index_key, comp_pos_t, w.n_rot, index_dim, q,
+                        w.compress_rope_freq_base, c_rope_scale, 1.0f, c_rope_attn,
+                        w.rope_yarn_beta_fast, w.rope_yarn_beta_slow, (int) w.rope_orig_ctx);
+                    index_key = ggml_ds4_indexer_qat_plain(ctx, ggml_cont(ctx, index_key));
+                    ggml_tensor * idx_emit = ggml_cast(ctx, index_key, comp_lc->index_comp_kv->type);
+                    ggml_set_output(idx_emit);
+                    ggml_build_forward_expand(gf, idx_emit);
+                    ex.tree_comp_emit_index[(size_t) il] = idx_emit;
+                    ggml_tensor * idx_src = ggml_set_rows(ctx, comp_lc->index_comp_kv, index_key, comp_rows_t);
+                    ggml_build_forward_expand(gf, idx_src);
+                    tree_index_source[(size_t) il] = idx_src;
+                }
+                latent = build_tail_rope_2d(
+                    ctx, latent, comp_pos_t, w.n_rot, w.head_dim, q,
+                    w.compress_rope_freq_base, c_rope_scale, 1.0f, c_rope_attn,
+                    w.rope_yarn_beta_fast, w.rope_yarn_beta_slow, (int) w.rope_orig_ctx);
+                ggml_tensor * comp_emit = ggml_cast(ctx, latent, comp_lc->comp_kv->type);
+                ggml_set_output(comp_emit);
+                ggml_build_forward_expand(gf, comp_emit);
+                ex.tree_comp_emit_kv[(size_t) il] = comp_emit;
+                ggml_tensor * comp_src = ggml_set_rows(ctx, comp_lc->comp_kv, latent, comp_rows_t);
+                ggml_build_forward_expand(gf, comp_src);
+                tree_comp_source[(size_t) il] = comp_src;
+            }
+            const int kv_src_layer = deepseek4_kv_source_layer(w, il);
+            ggml_tensor * comp_source =
+                (kv_src_layer >= 0 && kv_src_layer < w.n_layer && tree_comp_source[(size_t) kv_src_layer])
+                    ? tree_comp_source[(size_t) kv_src_layer] : comp_lc->comp_kv;
+            ggml_tensor * index_source =
+                (kv_src_layer >= 0 && kv_src_layer < w.n_layer && tree_index_source[(size_t) kv_src_layer])
+                    ? tree_index_source[(size_t) kv_src_layer] : comp_lc->index_comp_kv;
+            ggml_tensor * selection = nullptr;
+            if (padded > w.n_indexer_top_k) {
+                ggml_tensor * visibility = deepseek4_is_index_source(w, il)
+                    ? ggml_cont(ctx, ggml_view_2d(
+                          ctx, fg.mask_bundle, padded, q,
+                          n_attn * sizeof(float),
+                          (size_t) (layer_mask_off + w.n_swa) * sizeof(float)))
+                    : nullptr;
+                // Force first_scored == 0 so every tree node ranks all rows
+                // under its exact tree visibility_mask.
+                const int tree_idx_kv_start =
+                    std::max(kv_start, ratio * (w.n_indexer_top_k + 1) - 1);
+                selection = ds4_lane_batch_shared_selection(
+                    ctx, w, L, il, batched_lanes.normalized_q_lora, normed_all,
+                    index_source, padded, tree_idx_kv_start, ex.pos_q,
+                    visibility, &lane_batch_carrier);
+                if (!selection) {
+                    std::fprintf(stderr,
+                        "[ds4-fused-verify] layer %d: tree shared selection failed\n", il);
+                    return false;
+                }
+            } else {
+                for (const auto & entry : ex.tree_identities) {
+                    if (entry.first == padded) { selection = entry.second; break; }
+                }
+                if (!selection) {
+                    selection = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, padded, q);
+                    ggml_set_input(selection);
+                    ex.tree_identities.emplace_back(padded, selection);
+                }
+                if (deepseek4_is_index_source(w, il)) {
+                    lane_batch_carrier = nullptr;
+                }
+            }
+            lane_contexts = build_mla_lane_batch_attention(
+                ctx, gf, w, L, lc->raw_kv, batched_lanes.q, batched_lanes.kv,
+                ex.saved_rawrows, ex.rawrows, mask_f16, selection,
+                comp_source, padded, attn_head_begin, attn_head_count,
+                /*write_raw_ring=*/false, &raw_kv_out);
+            if (!lane_contexts || !raw_kv_out) return false;
+            ggml_set_output(raw_kv_out);
+            ggml_build_forward_expand(gf, raw_kv_out);
+            ex.tree_raw_kv[(size_t) il] = raw_kv_out;
+        }
+        const Ds4RopeParams rope = ds4_rope_params(w, ratio);
+        attn_out = build_tail_rope_3d(
+            ctx, ggml_reshape_3d(ctx, lane_contexts, w.head_dim, attn_n_head, q), ex.neg_q,
+            w.n_rot, w.head_dim, attn_n_head, q, rope.freq, rope.scale, rope.ext, rope.attn,
+            w.rope_yarn_beta_fast, w.rope_yarn_beta_slow, rope.n_ctx_orig);
+        attn_out = build_mla_output_projection(
+            ctx, ggml_reshape_2d(ctx, attn_out, (int64_t) w.head_dim * attn_n_head, q),
+            w, L, q, /*allow_grouped=*/false, 0, attn_head_begin, attn_head_count);
+        } else {
         // One lane for the batch, or one per token (ds4_fused_attention_lanes):
         // each lane is the attention core of a decode step at its position,
         // built in position order, so its ring write, compressor step and
@@ -2227,6 +2571,16 @@ static bool ds4_build_fused_verify_graph(
         pin_main(ex.rawrows);
         pin_main(ex.saved_rawrows);
         pin_main(ex.pos_rows);
+        pin_main(ex.tree_r0_gather);
+        pin_main(ex.tree_partners);
+        pin_main(ex.tree_r2_pos);
+        pin_main(ex.tree_r2_rows);
+        for (const auto & id_pair : ex.tree_identities) pin_main(id_pair.second);
+        for (ggml_tensor * t : ex.tree_raw_kv) pin_main(t);
+        for (ggml_tensor * t : ex.tree_comp_emit_kv) pin_main(t);
+        for (ggml_tensor * t : ex.tree_comp_emit_index) pin_main(t);
+        for (ggml_tensor * t : ex.tree_r2_kv) pin_main(t);
+        for (ggml_tensor * t : ex.tree_r2_score) pin_main(t);
         for (const auto & rows : ex.ratio_rows) {
             pin_main(rows.ape);
             pin_main(rows.state);
@@ -2433,6 +2787,8 @@ static size_t ds4_fused_stage_bytes(const DeepSeek4Weights & w,
     const auto add = [&](const ggml_tensor * t) { if (t) up += ggml_nbytes(t) + 64; };
     add(fg.inp_embed); add(ex.engram_keys); add(ex.pos_q); add(ex.neg_q);
     add(ex.rawrows); add(ex.saved_rawrows); add(ex.pos_rows);
+    add(ex.tree_r0_gather); add(ex.tree_partners); add(ex.tree_r2_pos); add(ex.tree_r2_rows);
+    for (const auto & id_pair : ex.tree_identities) add(id_pair.second);
     for (const auto & rows : ex.ratio_rows) { add(rows.ape); add(rows.state); }
     add(fg.i32_bundle); add(fg.i64_bundle); add(fg.identity_rows); add(fg.mask_bundle);
     for (const ggml_tensor * hids : fg.hash_ids) add(hids);
@@ -2442,6 +2798,37 @@ static size_t ds4_fused_stage_bytes(const DeepSeek4Weights & w,
     }
     // The sparse mask path uploads ranges; give them room beside the rest.
     return std::max(up, down) + up / 4;
+}
+
+// Maximum tokens supported by ds4_try_fused_verify_step for this model:
+// ROCMFP2/3_MIX kernels are bounded by GGML_CUDA_DS4_MIX_MMV_MAX_TOKENS (5);
+// V4.1 tokenwise verify on LUT-VQ or standard dense/MoE weights runs batch-invariant
+// MMVQ (<= 8 cols) and lane-batch flash (MAX_LANES = 8) up to DS4_TOKENWISE_VERIFY_MAX_TOKENS (8).
+int deepseek4_fused_verify_max_tokens(
+        const DeepSeek4Weights & w,
+        const MoeHybridStorage * hybrid) {
+    if (!w.hc_staggered_pre) return GGML_CUDA_DS4_MIX_MMV_MAX_TOKENS;
+    auto is_mix_qtype = [](const ggml_tensor * t) {
+        return t && (t->type == GGML_TYPE_Q2_1_ROCMFP2_MIX ||
+                     t->type == GGML_TYPE_Q3_1_ROCMFP3_MIX);
+    };
+    for (int il = 0; il < w.n_layer; ++il) {
+        const DeepSeek4Layer & L = w.layers[(size_t) il];
+        if (is_mix_qtype(L.ffn_gate_exps) || is_mix_qtype(L.ffn_up_exps) ||
+            is_mix_qtype(L.ffn_down_exps)) {
+            return GGML_CUDA_DS4_MIX_MMV_MAX_TOKENS;
+        }
+        if (hybrid && (size_t) il < hybrid->layers.size()) {
+            const MoeHybridLayerStorage & hl = hybrid->layers[(size_t) il];
+            if (is_mix_qtype(hl.gate_hot) || is_mix_qtype(hl.up_hot) ||
+                is_mix_qtype(hl.down_hot) || is_mix_qtype(hl.gate_up_hot) ||
+                is_mix_qtype(hl.gate_cold) || is_mix_qtype(hl.up_cold) ||
+                is_mix_qtype(hl.down_cold) || is_mix_qtype(hl.gate_up_cold)) {
+                return GGML_CUDA_DS4_MIX_MMV_MAX_TOKENS;
+            }
+        }
+    }
+    return DS4_TOKENWISE_VERIFY_MAX_TOKENS;
 }
 
 static int ds4_try_fused_verify_step(
@@ -2464,10 +2851,14 @@ static int ds4_try_fused_verify_step(
         DeepSeek4StepTelemetry * telemetry,
         MoeHybridStorage * hybrid,
         MoeHybridRoutingStats * routing_stats) {
+    if (hooks && hooks->tree) {
+        hooks->tree->used_tree_graph = false;
+        hooks->tree->status = Ds4TreeVerifyStatus::Declined;
+    }
     if (vc.disabled || mc.disabled) return 0;
     if (!hooks || !hooks->capture_layer_ids) return 0;
     if (n_tokens < 1 ||
-        n_tokens > GGML_CUDA_DS4_MIX_MMV_MAX_TOKENS) return 0;
+        n_tokens > deepseek4_fused_verify_max_tokens(w, hybrid)) return 0;
     if (!w.hc_staggered_pre &&
         (!hc_out_weights.loaded || hc_out_weights.scale_data.empty() ||
          !w.output_hc_fn || !w.output_hc_base)) { vc.disabled = true; return 0; }
@@ -2500,8 +2891,29 @@ static int ds4_try_fused_verify_step(
     }
 
     const int q = n_tokens;
+    const bool is_tree = hooks->tree != nullptr;
+    if (is_tree) {
+        Ds4VerifyTree & tr = *hooks->tree;
+        if (!tr.depths || !tr.parents || !tr.vis_mask ||
+            !deepseek4_fused_tree_verify_supported(w, cache, hybrid, kv_start, q)) {
+            return 0;
+        }
+        if (tr.depths[0] != 0 || tr.parents[0] != -1 || tr.vis_mask[0] != 1u) {
+            return 0;
+        }
+        for (int i = 1; i < q; ++i) {
+            const int p = tr.parents[i];
+            if (p < 0 || p >= i || tr.depths[i] != tr.depths[p] + 1) {
+                return 0;
+            }
+            const uint8_t expected_mask = (uint8_t) (tr.vis_mask[p] | (1u << i));
+            if (tr.vis_mask[i] != expected_mask) {
+                return 0;
+            }
+        }
+    }
     std::vector<int64_t> key;
-    key.reserve((size_t) w.n_layer + hooks->capture_layer_ids->size() + 5);
+    key.reserve((size_t) w.n_layer + hooks->capture_layer_ids->size() + 6);
     key.push_back(w.n_swa);
     key.push_back(q);
     key.push_back(token_ids ? 1 : 0);
@@ -2514,6 +2926,7 @@ static int ds4_try_fused_verify_step(
     const bool vocab_split = vocab_split_env && hybrid && hooks->prefer_argmax_only && hooks->argmax_out &&
                              cache.cluster_rt && cache.cluster_rt->size() == 2 && !dense_split;
     key.push_back(vocab_split ? 1 : 0);
+    key.push_back(is_tree ? 1 : 0);
     const int n_lanes = ds4_fused_attention_lanes(w, q);
     const int attn_lane_q = q / n_lanes;
     // Per layer: the fewest padded compressed rows a lane of this shape spans, and the fewest any later verify of
@@ -2525,22 +2938,28 @@ static int ds4_try_fused_verify_step(
     for (int il = 0; il < w.n_layer; ++il) {
         const int ratio = (int) w.compress_ratios[il];
         DeepSeek4LayerCache & lc = ds4_comp_cache(cache, w, il);
-        int lane_min = std::numeric_limits<int>::max();
-        for (int lane = 0; lane < n_lanes; ++lane) {
-            const int lane_kv_start = kv_start + lane * attn_lane_q;
-            const int padded = ds4_fused_lane_padded(
-                w, lc, il, lane_kv_start + attn_lane_q - 1);
-            lane_min = std::min(lane_min, padded);
-            int b_idx = -1;
-            if (ratio > 0) {
-                for (int t = 0; t < attn_lane_q; ++t) {
-                    if (((lane_kv_start + t + 1) % ratio) == 0) { b_idx = t; break; }
+        if (is_tree) {
+            const int padded = ds4_fused_tree_padded(w, lc, il, kv_start, q);
+            key.push_back((int64_t) padded);
+            key_min_padded[(size_t) il] = padded;
+        } else {
+            int lane_min = std::numeric_limits<int>::max();
+            for (int lane = 0; lane < n_lanes; ++lane) {
+                const int lane_kv_start = kv_start + lane * attn_lane_q;
+                const int padded = ds4_fused_lane_padded(
+                    w, lc, il, lane_kv_start + attn_lane_q - 1);
+                lane_min = std::min(lane_min, padded);
+                int b_idx = -1;
+                if (ratio > 0) {
+                    for (int t = 0; t < attn_lane_q; ++t) {
+                        if (((lane_kv_start + t + 1) % ratio) == 0) { b_idx = t; break; }
+                    }
                 }
+                key.push_back(
+                    ((int64_t) padded << 4) | (int64_t) (b_idx + 1));
             }
-            key.push_back(
-                ((int64_t) padded << 4) | (int64_t) (b_idx + 1));
+            key_min_padded[(size_t) il] = lane_min;
         }
-        key_min_padded[(size_t) il] = lane_min;
         if (ratio > 0 && lc.comp_kv) {
             const int cap = (int) lc.comp_kv->ne[1];
             live_min_padded[(size_t) il] = ds4_padded_comp_rows(std::min((kv_start + 1) / ratio, cap), cap);
@@ -2551,7 +2970,7 @@ static int ds4_try_fused_verify_step(
     const size_t slot_limit = hybrid
         ? (capture_cache ? ds4_fused_capture_hybrid_slot_limit()
                          : ds4_fused_verify_hybrid_slot_limit())
-        : vc.slots.size();
+        : ds4_fused_verify_single_slot_limit();
     static bool reported_verify_slot_limit = false;
     static bool reported_capture_slot_limit = false;
     bool & reported_slot_limit = capture_cache
@@ -2617,11 +3036,13 @@ static int ds4_try_fused_verify_step(
                                           hc_weights, hc_out_weights, hash_tables,
                                           kv_start, q, token_ids != nullptr,
                                           *hooks->capture_layer_ids, hybrid, vocab_split,
-                                          std::move(key), nullptr, nullptr, false, engram_upload,
-                                          &vc.stage)) {
+                                          std::move(key), nullptr, nullptr, false,
+                                          is_tree ? nullptr : engram_upload,
+                                          &vc.stage, is_tree)) {
             fg->destroy(vc.backend, vc.peer_backend);
             ex->reset();
-            vc.disabled = true;
+            // Isolate tree-specific graph build failures from ordinary chain verification.
+            if (!is_tree) vc.disabled = true;
             return 0;
         }
         ex->min_padded = std::move(key_min_padded);
@@ -2630,6 +3051,11 @@ static int ds4_try_fused_verify_step(
     fg->last_use = vc.counter;
 
     // ── Fill inputs ──
+    // Past admission & graph build: any error from here (Engram prepare, GPU
+    // compute, readback) is a real execution error rather than a clean decline.
+    if (is_tree && hooks->tree) {
+        hooks->tree->status = Ds4TreeVerifyStatus::ExecutionError;
+    }
     // With pinned step I/O the mask bundle and the readbacks go through pinned
     // slices (one wait for all of them, below) and the Engram rows are read on
     // a worker while the graph already runs.
@@ -2648,18 +3074,31 @@ static int ds4_try_fused_verify_step(
     bool engram_async = false;
     if (ex->engram_keys) {
         const DeepSeek4EngramRuntime * engram = w.engram_runtime.get();
-        if (pinned_io && (engram_rt || ex->engram_upload) && engram && token_ids && ex->engram_keys->buffer) {
-            if (!vc.engram_async) vc.engram_async = std::make_unique<Ds4EngramAsync>();
-            engram_async = vc.engram_async->start(
-                backend, w, cache.engram_tokens, token_ids, kv_start, q,
-                (size_t) engram->n_layers() * (size_t) q * engram->key_floats());
-        }
-        if (!engram_async) {
-            std::vector<float> keys;
-            if (!ds4_engram_read_keys(w, cache.engram_tokens, token_ids, kv_start, q, keys, telemetry)) {
+        if (is_tree && engram && token_ids) {
+            const auto eg_t0 = Ds4TimingClock::now();
+            std::vector<float> keys((size_t) engram->n_layers() * (size_t) q * engram->key_floats(), 0.0f);
+            std::string err;
+            if (!engram->prepare_tree(cache.engram_tokens, token_ids, hooks->tree->parents,
+                                      kv_start, (size_t) q, keys.data(), &err)) {
+                std::fprintf(stderr, "[ds4-fused-verify] tree engram prepare failed: %s\n", err.c_str());
                 return -1;
             }
+            if (telemetry) telemetry->engram_read_us += ds4_elapsed_us(eg_t0, Ds4TimingClock::now());
             set_input(ex->engram_keys, keys.data(), sizeof(float) * keys.size());
+        } else {
+            if (pinned_io && (engram_rt || ex->engram_upload) && engram && token_ids && ex->engram_keys->buffer) {
+                if (!vc.engram_async) vc.engram_async = std::make_unique<Ds4EngramAsync>();
+                engram_async = vc.engram_async->start(
+                    backend, w, cache.engram_tokens, token_ids, kv_start, q,
+                    (size_t) engram->n_layers() * (size_t) q * engram->key_floats());
+            }
+            if (!engram_async) {
+                std::vector<float> keys;
+                if (!ds4_engram_read_keys(w, cache.engram_tokens, token_ids, kv_start, q, keys, telemetry)) {
+                    return -1;
+                }
+                set_input(ex->engram_keys, keys.data(), sizeof(float) * keys.size());
+            }
         }
     }
     // A started read must be waited for on every exit, or the worker could
@@ -2682,63 +3121,127 @@ static int ds4_try_fused_verify_step(
     set_input(fg->inp_embed, embed, sizeof(float) * (size_t) w.n_embd * q);
     std::vector<int32_t> iv(q);
     std::vector<int64_t> lv(q);
-    for (int i = 0; i < q; ++i) iv[(size_t) i] = kv_start + i;
-    set_input(ex->pos_q, iv.data(), sizeof(int32_t) * q);
-    for (int i = 0; i < q; ++i) iv[(size_t) i] = -(kv_start + i);
-    set_input(ex->neg_q, iv.data(), sizeof(int32_t) * q);
-    for (int i = 0; i < q; ++i) lv[(size_t) i] = (kv_start + i) % w.n_swa;
-    set_input(ex->rawrows, lv.data(), sizeof(int64_t) * q);
-    for (int i = 0; i < q; ++i) iv[(size_t) i] = (int32_t) lv[(size_t) i];
-    set_input(ex->saved_rawrows, iv.data(), sizeof(int32_t) * q);
-    if (ex->pos_rows && ex->pos_rows->buffer) {
-        for (int i = 0; i < q; ++i) lv[(size_t) i] = kv_start + i;
-        set_input(ex->pos_rows, lv.data(), sizeof(int64_t) * q);
-    }
-    for (const auto & rows : ex->ratio_rows) {
-        for (int i = 0; i < q; ++i) iv[(size_t) i] = (kv_start + i) % rows.ratio;
-        set_input(rows.ape, iv.data(), sizeof(int32_t) * q);
+    if (is_tree) {
+        const Ds4VerifyTree & tr = *hooks->tree;
+        for (int i = 0; i < q; ++i) iv[(size_t) i] = kv_start + tr.depths[i];
+        set_input(ex->pos_q, iv.data(), sizeof(int32_t) * q);
+        for (int i = 0; i < q; ++i) iv[(size_t) i] = -(kv_start + tr.depths[i]);
+        set_input(ex->neg_q, iv.data(), sizeof(int32_t) * q);
+        for (int i = 0; i < q; ++i) lv[(size_t) i] = (kv_start + tr.depths[i]) % w.n_swa;
+        set_input(ex->rawrows, lv.data(), sizeof(int64_t) * q);
         for (int i = 0; i < q; ++i) {
-            lv[(size_t) i] = ds4_compressor_state_row(rows.ratio, kv_start + i);
+            const uint32_t ring = (uint32_t) ((kv_start + tr.depths[i]) % w.n_swa);
+            iv[(size_t) i] = (int32_t) (ring | ((uint32_t) tr.vis_mask[i] << 16) | 0x01000000u);
         }
-        set_input(rows.state, lv.data(), sizeof(int64_t) * q);
+        set_input(ex->saved_rawrows, iv.data(), sizeof(int32_t) * q);
+        if (ex->pos_rows && ex->pos_rows->buffer) {
+            for (int i = 0; i < q; ++i) lv[(size_t) i] = kv_start + i;
+            set_input(ex->pos_rows, lv.data(), sizeof(int64_t) * q);
+        }
+        if (ex->tree_r0_gather && ex->tree_r0_gather->buffer) {
+            std::vector<int32_t> r0_gather((size_t) w.n_swa * q);
+            for (int i = 0; i < q; ++i) {
+                int32_t * col = r0_gather.data() + (size_t) i * w.n_swa;
+                for (int r = 0; r < w.n_swa; ++r) col[r] = r;
+                for (int j = 0; j <= i; ++j) {
+                    if (((tr.vis_mask[i] >> j) & 1u) != 0u) {
+                        const int ring_r = (kv_start + tr.depths[j]) % w.n_swa;
+                        col[ring_r] = w.n_swa + j;
+                    }
+                }
+            }
+            set_input(ex->tree_r0_gather, r0_gather.data(), sizeof(int32_t) * r0_gather.size());
+        }
+        if (ex->tree_partners && ex->tree_partners->buffer) {
+            for (int i = 0; i < q; ++i) {
+                iv[(size_t) i] = tr.depths[i] == 0 ? 0 : (1 + tr.parents[i]);
+            }
+            set_input(ex->tree_partners, iv.data(), sizeof(int32_t) * q);
+        }
+        if (ex->tree_r2_pos && ex->tree_r2_pos->buffer) {
+            for (int i = 0; i < q; ++i) {
+                iv[(size_t) i] = std::max(0, kv_start + tr.depths[i] - 1);
+            }
+            set_input(ex->tree_r2_pos, iv.data(), sizeof(int32_t) * q);
+        }
+        if (ex->tree_r2_rows && ex->tree_r2_rows->buffer) {
+            const int n_comp0_r2 = kv_start / 2;
+            for (int i = 0; i < q; ++i) lv[(size_t) i] = n_comp0_r2 + i;
+            set_input(ex->tree_r2_rows, lv.data(), sizeof(int64_t) * q);
+        }
+        for (const auto & id_pair : ex->tree_identities) {
+            const int span = id_pair.first;
+            ggml_tensor * t = id_pair.second;
+            if (!t || !t->buffer) continue;
+            std::vector<int32_t> idv((size_t) span * q);
+            for (int lane = 0; lane < q; ++lane) {
+                for (int r = 0; r < span; ++r) {
+                    idv[(size_t) lane * span + r] = r;
+                }
+            }
+            set_input(t, idv.data(), sizeof(int32_t) * idv.size());
+        }
+    } else {
+        for (int i = 0; i < q; ++i) iv[(size_t) i] = kv_start + i;
+        set_input(ex->pos_q, iv.data(), sizeof(int32_t) * q);
+        for (int i = 0; i < q; ++i) iv[(size_t) i] = -(kv_start + i);
+        set_input(ex->neg_q, iv.data(), sizeof(int32_t) * q);
+        for (int i = 0; i < q; ++i) lv[(size_t) i] = (kv_start + i) % w.n_swa;
+        set_input(ex->rawrows, lv.data(), sizeof(int64_t) * q);
+        for (int i = 0; i < q; ++i) iv[(size_t) i] = (int32_t) lv[(size_t) i];
+        set_input(ex->saved_rawrows, iv.data(), sizeof(int32_t) * q);
+        if (ex->pos_rows && ex->pos_rows->buffer) {
+            for (int i = 0; i < q; ++i) lv[(size_t) i] = kv_start + i;
+            set_input(ex->pos_rows, lv.data(), sizeof(int64_t) * q);
+        }
     }
+    if (!is_tree) {
+        for (const auto & rows : ex->ratio_rows) {
+            for (int i = 0; i < q; ++i) iv[(size_t) i] = (kv_start + i) % rows.ratio;
+            set_input(rows.ape, iv.data(), sizeof(int32_t) * q);
+            for (int i = 0; i < q; ++i) {
+                lv[(size_t) i] = ds4_compressor_state_row(rows.ratio, kv_start + i);
+            }
+            set_input(rows.state, lv.data(), sizeof(int64_t) * q);
+        }
 
-    std::vector<int32_t> i32v((size_t) w.n_layer * n_lanes * 2, 0);
-    std::vector<int64_t> i64v((size_t) w.n_layer * n_lanes * 2, 0);
-    for (int il = 0; il < w.n_layer; ++il) {
-        const int ratio = (int) w.compress_ratios[il];
-        if (ratio <= 0) continue;
-        for (int lane = 0; lane < n_lanes; ++lane) {
-            const size_t slot = ((size_t) il * n_lanes + (size_t) lane) * 2;
-            const int lane_kv_start = kv_start + lane * attn_lane_q;
-            const int lane_token_pos = lane_kv_start + attn_lane_q - 1;
-            int n_flush = 0;
-            for (int t = 0; t < attn_lane_q; ++t) {
-                if (((lane_kv_start + t + 1) % ratio) != 0) continue;
-                GGML_ASSERT(n_flush < 2);
-                const int pos_b = lane_kv_start + t;
-                i32v[slot + (size_t) n_flush] = pos_b + 1 - ratio;
-                i64v[slot + (size_t) n_flush] = pos_b / ratio;
-                ++n_flush;
-            }
-            if (n_flush == 0) {
-                // The graph does not consume these values in a no-flush shape,
-                // but initialize them deterministically for diagnostics.
-                i32v[slot] = lane_token_pos + 1 - ratio;
-                i64v[slot] = lane_token_pos / ratio;
+        std::vector<int32_t> i32v((size_t) w.n_layer * n_lanes * 2, 0);
+        std::vector<int64_t> i64v((size_t) w.n_layer * n_lanes * 2, 0);
+        for (int il = 0; il < w.n_layer; ++il) {
+            const int ratio = (int) w.compress_ratios[il];
+            if (ratio <= 0) continue;
+            for (int lane = 0; lane < n_lanes; ++lane) {
+                const size_t slot = ((size_t) il * n_lanes + (size_t) lane) * 2;
+                const int lane_kv_start = kv_start + lane * attn_lane_q;
+                const int lane_token_pos = lane_kv_start + attn_lane_q - 1;
+                int n_flush = 0;
+                for (int t = 0; t < attn_lane_q; ++t) {
+                    if (((lane_kv_start + t + 1) % ratio) != 0) continue;
+                    GGML_ASSERT(n_flush < 2);
+                    const int pos_b = lane_kv_start + t;
+                    i32v[slot + (size_t) n_flush] = pos_b + 1 - ratio;
+                    i64v[slot + (size_t) n_flush] = pos_b / ratio;
+                    ++n_flush;
+                }
+                if (n_flush == 0) {
+                    // The graph does not consume these values in a no-flush shape,
+                    // but initialize them deterministically for diagnostics.
+                    i32v[slot] = lane_token_pos + 1 - ratio;
+                    i64v[slot] = lane_token_pos / ratio;
+                }
             }
         }
-    }
-    set_input(fg->i32_bundle, i32v.data(), sizeof(int32_t) * i32v.size());
-    if (fg->identity_rows) {
-        static thread_local std::vector<int32_t> identity;
-        if (identity.size() != (size_t) fg->identity_rows->ne[0]) {
-            identity.resize((size_t) fg->identity_rows->ne[0]);
-            for (size_t i = 0; i < identity.size(); ++i) identity[i] = (int32_t) i;
+        set_input(fg->i32_bundle, i32v.data(), sizeof(int32_t) * i32v.size());
+        if (fg->identity_rows) {
+            static thread_local std::vector<int32_t> identity;
+            if (identity.size() != (size_t) fg->identity_rows->ne[0]) {
+                identity.resize((size_t) fg->identity_rows->ne[0]);
+                for (size_t i = 0; i < identity.size(); ++i) identity[i] = (int32_t) i;
+            }
+            set_input(fg->identity_rows, identity.data(), sizeof(int32_t) * identity.size());
         }
-        set_input(fg->identity_rows, identity.data(), sizeof(int32_t) * identity.size());
+        set_input(fg->i64_bundle, i64v.data(), sizeof(int64_t) * i64v.size());
     }
-    set_input(fg->i64_bundle, i64v.data(), sizeof(int64_t) * i64v.size());
 
     // Causal mask values.  At long context this tensor is multi-megabyte,
     // while only the ring slots overwritten by this q-wide batch and the
@@ -2755,6 +3258,45 @@ static int ds4_try_fused_verify_step(
             if (begin < end) next_negative.emplace_back(begin, end);
         };
         size_t off = 0;
+        if (is_tree) {
+            const Ds4VerifyTree & tr = *hooks->tree;
+            for (int il = 0; il < w.n_layer; ++il) {
+                const int ratio = (int) w.compress_ratios[il];
+                DeepSeek4LayerCache & lc = ds4_comp_cache(cache, w, il);
+                const int padded = ds4_fused_tree_padded(w, lc, il, kv_start, q);
+                const size_t n_attn = (size_t) w.n_swa + (size_t) padded;
+                const int n_comp0 = ratio > 0 ? kv_start / ratio : 0;
+                for (int i = 0; i < q; ++i) {
+                    const size_t col = off + (size_t) i * n_attn;
+                    const int pos_i = kv_start + tr.depths[i];
+
+                    DeepSeek4RawRingSpan raw_spans[2];
+                    const int n_raw_spans = deepseek4_verify_raw_mask_spans(
+                        pos_i, w.n_swa, 1, 0, raw_spans);
+                    for (int span = 0; span < n_raw_spans; ++span) {
+                        const auto & range = raw_spans[span];
+                        add_range(col + (size_t) range.row,
+                                  col + (size_t) (range.row + range.count));
+                    }
+
+                    if (ratio > 0) {
+                        const uint8_t mask_i = tr.vis_mask[i];
+                        for (int j = 0; j < q; ++j) {
+                            const int pos_j = kv_start + tr.depths[j];
+                            const bool emits = ((pos_j + 1) % ratio) == 0;
+                            const bool vis = ((mask_i >> j) & 1u) != 0u && emits;
+                            if (!vis) {
+                                const size_t r = col + (size_t) w.n_swa + (size_t) (n_comp0 + j);
+                                add_range(r, r + 1);
+                            }
+                        }
+                        add_range(col + (size_t) w.n_swa + (size_t) (n_comp0 + q),
+                                  col + (size_t) w.n_swa + (size_t) padded);
+                    }
+                }
+                off += n_attn * (size_t) q;
+            }
+        } else {
         for (int il = 0; il < w.n_layer; ++il) {
           const int ratio = (int) w.compress_ratios[il];
           DeepSeek4LayerCache & lc = ds4_comp_cache(cache, w, il);
@@ -2795,6 +3337,7 @@ static int ds4_try_fused_verify_step(
             }
             off += n_attn * lane_q;
           }
+        }
         }
         GGML_ASSERT(off == mask_count);
 
@@ -3029,6 +3572,16 @@ static int ds4_try_fused_verify_step(
             rows.score_dev[il].assign(ex->window_score_rows.begin() + i * per_layer,
                                       ex->window_score_rows.begin() + (i + 1) * per_layer);
         }
+    }
+    if (is_tree && hooks->tree) {
+        Ds4VerifyTree & tr = *hooks->tree;
+        tr.raw_kv_out.assign(ex->tree_raw_kv.begin(), ex->tree_raw_kv.end());
+        tr.comp_emit_kv_out.assign(ex->tree_comp_emit_kv.begin(), ex->tree_comp_emit_kv.end());
+        tr.comp_emit_index_out.assign(ex->tree_comp_emit_index.begin(), ex->tree_comp_emit_index.end());
+        tr.r2_state_kv_out.assign(ex->tree_r2_kv.begin(), ex->tree_r2_kv.end());
+        tr.r2_state_score_out.assign(ex->tree_r2_score.begin(), ex->tree_r2_score.end());
+        tr.used_tree_graph = true;
+        tr.status = Ds4TreeVerifyStatus::ExecutedOk;
     }
     if (telemetry) {
         telemetry->full_graph_read_us += ds4_elapsed_us(read_t0, Ds4TimingClock::now());
