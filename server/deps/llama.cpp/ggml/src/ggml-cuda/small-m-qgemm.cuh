@@ -1432,7 +1432,7 @@ static bool ggml_cuda_small_m_qgemm_argmax_supported(
         const int cc, const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * argmax_dst) {
     static const bool enabled = []() {
         const char * e = std::getenv("LUCE_SMQ_ARGMAX");
-        return !(e && e[0] == 0 && e[1] == 0);
+        return !(e && e[0] == '0' && e[1] == '\0');
     }();
     if (!enabled) return false;
     const bool is_r4 = GGML_CUDA_CC_IS_RDNA4(cc);
@@ -1626,7 +1626,7 @@ static bool ggml_cuda_small_m_qgemm_softcap_supported(
         const int cc, const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * dst) {
     static const bool enabled = []() {
         const char * e = std::getenv("LUCE_SMQ_SOFTCAP");
-        return !(e && e[0] == 0 && e[1] == 0);
+        return !(e && e[0] == '0' && e[1] == '\0');
     }();
     if (!enabled) return false;
     const bool is_r4 = GGML_CUDA_CC_IS_RDNA4(cc);
@@ -1666,6 +1666,7 @@ static void ggml_cuda_small_m_qgemm_softcap(
 }
 
 #else
+extern "C" void ggml_backend_cuda_set_small_m_qgemm_q4k_scope(bool) {}
 static bool ggml_cuda_small_m_qgemm_argmax_supported(int, const ggml_tensor *, const ggml_tensor *, const ggml_tensor *) { return false; }
 static void ggml_cuda_small_m_qgemm_argmax(ggml_backend_cuda_context &, const ggml_tensor *, const ggml_tensor *, ggml_tensor *) {}
 static bool ggml_cuda_small_m_qgemm_softcap_supported(int, const ggml_tensor *, const ggml_tensor *, const ggml_tensor *) { return false; }
