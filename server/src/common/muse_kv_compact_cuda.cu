@@ -1,5 +1,6 @@
 #include "muse_kv_compact_cuda.h"
 #include <cuda_runtime.h>
+#include <algorithm>
 #include <cstdint>
 #include <cstring>
 
@@ -159,6 +160,217 @@ bool muse_compact_kv_and_feat_cuda(
     }
     ok = (cudaGetLastError() == cudaSuccess);
     if (dev != prev) (void)cudaSetDevice(prev);
+    return ok;
+}
+
+namespace {
+
+__global__ void muse_promote_planes_kernel(
+        void * const * __restrict__ planes,
+        const size_t row_bytes,
+        const int64_t * __restrict__ src_rows,
+        const int64_t * __restrict__ dst_rows) {
+    const int plane_idx = (int) blockIdx.x;
+    const int move_idx  = (int) blockIdx.y;
+    char * base = static_cast<char *>(planes[plane_idx]);
+    const int64_t sr = src_rows[move_idx];
+    const int64_t dr = dst_rows[move_idx];
+    if (sr < 0 || dr < 0 || sr == dr) return;
+    const size_t rb_u32 = row_bytes >> 2;
+    const uint32_t * sp = reinterpret_cast<const uint32_t *>(base + (size_t) sr * row_bytes);
+    uint32_t * dp = reinterpret_cast<uint32_t *>(base + (size_t) dr * row_bytes);
+    for (size_t w = threadIdx.x; w < rb_u32; w += blockDim.x) {
+        dp[w] = sp[w];
+    }
+}
+
+__global__ void muse_promote_feat_rows_kernel(
+        char * __restrict__ feat_base,
+        const size_t row_bytes,
+        const int64_t * __restrict__ src_rows,
+        const int64_t * __restrict__ dst_rows) {
+    const int move_idx = (int) blockIdx.y;
+    const int64_t sr = src_rows[move_idx];
+    const int64_t dr = dst_rows[move_idx];
+    if (sr < 0 || dr < 0 || sr == dr) return;
+    const size_t rb_u16 = row_bytes >> 4;
+    const size_t stride = (size_t) gridDim.x * blockDim.x;
+    const size_t tid    = (size_t) blockIdx.x * blockDim.x + threadIdx.x;
+    const uint4 * sp = reinterpret_cast<const uint4 *>(feat_base + (size_t) sr * row_bytes);
+    uint4 * dp = reinterpret_cast<uint4 *>(feat_base + (size_t) dr * row_bytes);
+    for (size_t w = tid; w < rb_u16; w += stride) {
+        dp[w] = sp[w];
+    }
+}
+
+struct PromoteDesc {
+    int device = -1;
+    std::vector<void *> full_planes;
+    std::vector<void *> swa_planes;
+    void ** d_full_planes = nullptr;
+    void ** d_swa_planes = nullptr;
+    size_t full_cap = 0;
+    size_t swa_cap = 0;
+    int64_t * d_rows = nullptr;
+    int64_t * h_rows = nullptr;
+    size_t moves_cap = 0;
+
+    void reset() {
+        if (device < 0) return;
+        int prev = -1;
+        (void)cudaGetDevice(&prev);
+        if (prev != device) (void)cudaSetDevice(device);
+        if (d_full_planes) (void)cudaFree(d_full_planes);
+        if (d_swa_planes)  (void)cudaFree(d_swa_planes);
+        if (d_rows)        (void)cudaFree(d_rows);
+        if (h_rows)        (void)cudaFreeHost(h_rows);
+        d_full_planes = nullptr;
+        d_swa_planes = nullptr;
+        d_rows = nullptr;
+        h_rows = nullptr;
+        full_cap = swa_cap = moves_cap = 0;
+        full_planes.clear();
+        swa_planes.clear();
+        if (prev >= 0 && prev != device) (void)cudaSetDevice(prev);
+        device = -1;
+    }
+
+    ~PromoteDesc() { reset(); }
+};
+
+thread_local PromoteDesc g_promote_desc;
+
+}  // namespace
+
+bool muse_promote_paged_kv_and_feat_cuda(
+        const std::vector<void *> & full_planes, size_t full_row_bytes,
+        const int64_t * full_src_rows, const int64_t * full_dst_rows,
+        const std::vector<void *> & swa_planes, size_t swa_row_bytes,
+        const int64_t * swa_src_rows, const int64_t * swa_dst_rows,
+        void * feat_ptr, size_t feat_row_bytes,
+        const int64_t * feat_src_rows, const int64_t * feat_dst_rows,
+        int n_moves,
+        void * stream) {
+    if (n_moves <= 0) return true;
+    const bool do_full = !full_planes.empty() && full_row_bytes > 0 && (full_row_bytes & 3) == 0 &&
+                         full_src_rows && full_dst_rows;
+    const bool do_swa  = !swa_planes.empty() && swa_row_bytes > 0 && (swa_row_bytes & 3) == 0 &&
+                         swa_src_rows && swa_dst_rows;
+    const bool do_feat = feat_ptr && feat_row_bytes > 0 && (feat_row_bytes & 15) == 0 &&
+                         feat_src_rows && feat_dst_rows;
+    if (!do_full && !do_swa && !do_feat) return true;
+
+    int prev = 0;
+    (void)cudaGetDevice(&prev);
+    int dev = prev;
+    void * probe = do_full ? full_planes[0] : (do_swa ? swa_planes[0] : feat_ptr);
+    if (probe) {
+        cudaPointerAttributes attr{};
+        if (cudaPointerGetAttributes(&attr, probe) == cudaSuccess && attr.device >= 0) {
+            dev = attr.device;
+        } else {
+            (void)cudaGetLastError();
+        }
+    }
+    if (dev != prev) (void)cudaSetDevice(dev);
+    if (g_promote_desc.device != dev) {
+        g_promote_desc.reset();
+        g_promote_desc.device = dev;
+    }
+
+    cudaStream_t cu_stream = static_cast<cudaStream_t>(stream);
+    auto restore_dev = [&]() {
+        if (dev != prev) (void)cudaSetDevice(prev);
+    };
+
+    if ((size_t) n_moves > g_promote_desc.moves_cap) {
+        if (g_promote_desc.d_rows) (void)cudaFree(g_promote_desc.d_rows);
+        if (g_promote_desc.h_rows) (void)cudaFreeHost(g_promote_desc.h_rows);
+        g_promote_desc.d_rows = nullptr;
+        g_promote_desc.h_rows = nullptr;
+        const size_t new_cap = std::max<size_t>((size_t) n_moves, 256);
+        if (cudaMalloc(&g_promote_desc.d_rows, new_cap * 6 * sizeof(int64_t)) != cudaSuccess ||
+            cudaMallocHost(&g_promote_desc.h_rows, new_cap * 6 * sizeof(int64_t)) != cudaSuccess) {
+            restore_dev();
+            return false;
+        }
+        g_promote_desc.moves_cap = new_cap;
+    }
+
+    const size_t stride = (size_t) n_moves;
+    int64_t * h = g_promote_desc.h_rows;
+    int64_t * d = g_promote_desc.d_rows;
+    if (do_full) {
+        std::memcpy(h + 0 * stride, full_src_rows, stride * sizeof(int64_t));
+        std::memcpy(h + 1 * stride, full_dst_rows, stride * sizeof(int64_t));
+    }
+    if (do_swa) {
+        std::memcpy(h + 2 * stride, swa_src_rows, stride * sizeof(int64_t));
+        std::memcpy(h + 3 * stride, swa_dst_rows, stride * sizeof(int64_t));
+    }
+    if (do_feat) {
+        std::memcpy(h + 4 * stride, feat_src_rows, stride * sizeof(int64_t));
+        std::memcpy(h + 5 * stride, feat_dst_rows, stride * sizeof(int64_t));
+    }
+    if (cudaMemcpyAsync(d, h, stride * 6 * sizeof(int64_t), cudaMemcpyHostToDevice, cu_stream) != cudaSuccess) {
+        restore_dev();
+        return false;
+    }
+
+    if (do_full) {
+        if (g_promote_desc.full_planes != full_planes) {
+            if (g_promote_desc.full_cap < full_planes.size()) {
+                if (g_promote_desc.d_full_planes) (void)cudaFree(g_promote_desc.d_full_planes);
+                g_promote_desc.d_full_planes = nullptr;
+                if (cudaMalloc(&g_promote_desc.d_full_planes, full_planes.size() * sizeof(void *)) != cudaSuccess) {
+                    restore_dev();
+                    return false;
+                }
+                g_promote_desc.full_cap = full_planes.size();
+            }
+            if (cudaMemcpyAsync(g_promote_desc.d_full_planes, full_planes.data(),
+                                full_planes.size() * sizeof(void *), cudaMemcpyHostToDevice, cu_stream) != cudaSuccess) {
+                restore_dev();
+                return false;
+            }
+            g_promote_desc.full_planes = full_planes;
+        }
+        const dim3 grid((unsigned) full_planes.size(), (unsigned) n_moves, 1);
+        muse_promote_planes_kernel<<<grid, 64, 0, cu_stream>>>(
+            g_promote_desc.d_full_planes, full_row_bytes, d + 0 * stride, d + 1 * stride);
+    }
+
+    if (do_swa) {
+        if (g_promote_desc.swa_planes != swa_planes) {
+            if (g_promote_desc.swa_cap < swa_planes.size()) {
+                if (g_promote_desc.d_swa_planes) (void)cudaFree(g_promote_desc.d_swa_planes);
+                g_promote_desc.d_swa_planes = nullptr;
+                if (cudaMalloc(&g_promote_desc.d_swa_planes, swa_planes.size() * sizeof(void *)) != cudaSuccess) {
+                    restore_dev();
+                    return false;
+                }
+                g_promote_desc.swa_cap = swa_planes.size();
+            }
+            if (cudaMemcpyAsync(g_promote_desc.d_swa_planes, swa_planes.data(),
+                                swa_planes.size() * sizeof(void *), cudaMemcpyHostToDevice, cu_stream) != cudaSuccess) {
+                restore_dev();
+                return false;
+            }
+            g_promote_desc.swa_planes = swa_planes;
+        }
+        const dim3 grid((unsigned) swa_planes.size(), (unsigned) n_moves, 1);
+        muse_promote_planes_kernel<<<grid, 64, 0, cu_stream>>>(
+            g_promote_desc.d_swa_planes, swa_row_bytes, d + 2 * stride, d + 3 * stride);
+    }
+
+    if (do_feat) {
+        const dim3 grid(32, (unsigned) n_moves, 1);
+        muse_promote_feat_rows_kernel<<<grid, 256, 0, cu_stream>>>(
+            static_cast<char *>(feat_ptr), feat_row_bytes, d + 4 * stride, d + 5 * stride);
+    }
+
+    const bool ok = (cudaGetLastError() == cudaSuccess);
+    restore_dev();
     return ok;
 }
 

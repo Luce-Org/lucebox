@@ -278,7 +278,8 @@ std::string check_feature_compatibility(
     }
 
     const bool concurrent_local_chain =
-        arch == "qwen35" && args.paged_attention &&
+        (arch == "qwen35" || arch == "muse_glimmer" || arch == "muse-glimmer") &&
+        args.paged_attention &&
         args.max_concurrency > 1 && args.draft_path.has_value() &&
         !args.ddtree_mode && !args.remote_draft.enabled() &&
         !args.device.is_layer_split() &&
@@ -301,8 +302,8 @@ std::string check_feature_compatibility(
     // instead would hide the memory behavior the flag was chosen for.
     if (args.paged_attention) {
         if (!arch_supports_paged_attention(arch, /*is_layer_split=*/false)) {
-            return "--paged-attention requires a dense Qwen3.5/Qwen3.6 or "
-                   "DeepSeek4 target (architecture '" + arch +
+            return "--paged-attention requires a dense Qwen3.5/Qwen3.6, "
+                   "DeepSeek4, or MuseGlimmer target (architecture '" + arch +
                    "' has no paged decode path)";
         }
         // No rule for "requires a CUDA or HIP build": those are the only two

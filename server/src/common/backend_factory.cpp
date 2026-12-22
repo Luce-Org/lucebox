@@ -128,6 +128,12 @@ LUCE_CHECK_ARCH_OPTION("deepseek4", DeepSeek4BackendConfig,
 LUCE_CHECK_ARCH_OPTION("deepseek41", DeepSeek4BackendConfig,
                          NoLayerSplitConfig,
                          has_paged_attention, paged_attn);
+LUCE_CHECK_ARCH_OPTION("muse_glimmer", MuseGlimmerBackendConfig,
+                         NoLayerSplitConfig,
+                         has_paged_attention, paged_attn);
+LUCE_CHECK_ARCH_OPTION("muse-glimmer", MuseGlimmerBackendConfig,
+                         NoLayerSplitConfig,
+                         has_paged_attention, paged_attn);
 LUCE_CHECK_ARCH_OPTION("qwen35", Qwen35Config, Qwen35LayerSplitAdapterConfig,
                          has_draft_block_size, draft_block_size);
 
@@ -429,6 +435,10 @@ std::unique_ptr<ModelBackend> construct_backend(
         mgcfg.chunk         = execution.chunk;
         mgcfg.cache_type_k  = cache.cache_type_k;
         mgcfg.cache_type_v  = cache.cache_type_v;
+        mgcfg.paged_attention       = cache.paged_attention;
+        mgcfg.max_concurrency       = execution.max_concurrency;
+        mgcfg.kv_pool_tokens        = cache.kv_pool_tokens;
+        mgcfg.kv_pool_reserve_bytes = cache.kv_pool_reserve_bytes;
         mgcfg.mmproj_path        = model.mmproj_path.value_or("");
         mgcfg.mmproj_gpu         = model.mmproj_device ? model.mmproj_device->gpu : -1;
         mgcfg.max_request_images = model.max_request_images;

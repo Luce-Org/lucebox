@@ -639,6 +639,7 @@ add_library(luce_common STATIC
     src/muse_glimmer/muse_glimmer_image_prompt.cpp
     src/muse_glimmer/muse_glimmer_backend.cpp
     src/muse_glimmer/muse_glimmer_backend_images.cpp
+    src/muse_glimmer/muse_glimmer_batch_engine.cpp
     src/muse_glimmer/muse_glimmer_dflash_target.cpp
     src/gemma4/gemma4_loader.cpp
     src/gemma4/gemma4_graph.cpp

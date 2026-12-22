@@ -87,8 +87,8 @@ inline constexpr ArchCapabilities kArchCapabilities[] = {
     {"deepseek41", false, false, true,  false,  false,   kMono, kNever,kNever, kNever, kNever,kNever, kMono,  kMono},
     {"inkling2_loop", false, false, true,  false, false, kMono, kNever,kMono,  kNever, kNever,kNever, kNever, kMono},
     {"inkling2",   false, false, true,  false,  false,   kMono, kNever,kMono,  kNever, kNever,kNever, kNever, kMono},
-    {"muse_glimmer", true,  false, false, false, false, kBoth, kNever,kNever, kNever, kNever,kNever, kNever, kNever},
-    {"muse-glimmer", true,  false, false, false, false, kBoth, kNever,kNever, kNever, kNever,kNever, kNever, kNever},
+    {"muse_glimmer", true,  false, false, false, false, kBoth, kNever,kNever, kNever, kNever,kNever, kMono,  kNever},
+    {"muse-glimmer", true,  false, false, false, false, kBoth, kNever,kNever, kNever, kNever,kNever, kMono,  kNever},
     {"nemochonk",  false, false, false, false,  false,   kNever, kNever, kNever, kNever, kNever,kNever, kNever, kNever},
 };
 

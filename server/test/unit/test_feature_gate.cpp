@@ -818,13 +818,20 @@ void test_model_capability_tables() {
     CHECK(arch_supports_pflash_compression("qwen4exp"));
 
     // Muse Glimmer rows: supports layer splitting and decode_draft in both
-    // placements; paged attention is unsupported in both placements.
+    // placements; paged attention is monolithic-only.
     for (const char * arch : {"muse_glimmer", "muse-glimmer"}) {
         CHECK(arch_supports_layer_split(arch));
         CHECK(arch_supports_decode_draft(arch, false));
         CHECK(arch_supports_decode_draft(arch, true));
-        CHECK(!arch_supports_paged_attention(arch, false));
+        CHECK(arch_supports_paged_attention(arch, false));
         CHECK(!arch_supports_paged_attention(arch, true));
+
+        BackendArgs conc = gate_args_hip_deepseek4();
+        conc.paged_attention = true;
+        conc.max_concurrency = 4;
+        conc.draft_path = "/nonexistent/dflash.gguf";
+        conc.draft_device = conc.device;
+        CHECK(gate_result(conc, arch, PlacementBackend::Hip).empty());
     }
 }
 

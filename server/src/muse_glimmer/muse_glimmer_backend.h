@@ -45,6 +45,10 @@ struct MuseGlimmerBackendConfig {
     int             chunk      = 512;
     ggml_type       cache_type_k = GGML_TYPE_COUNT;
     ggml_type       cache_type_v = GGML_TYPE_COUNT;
+    bool            paged_attention = false;
+    int             max_concurrency = 1;
+    int64_t         kv_pool_tokens = 0;
+    size_t          kv_pool_reserve_bytes = 0;
     std::string     mmproj_path;
     int             mmproj_gpu = -1;
     size_t          max_request_images = MAX_REQUEST_IMAGES;
@@ -111,8 +115,54 @@ struct MuseGlimmerSnapshot {
 void free_muse_glimmer_snapshot(MuseGlimmerSnapshot & s);
 
 class MuseGlimmerDFlashTarget;
+class MuseGlimmerBatchEngine;
+class PagedKvPool;
+
+// Hybrid paged KV cache for concurrent serving (--paged-attention):
+//   - Full layers (il % 4 == 3): dynamic PagedKvPool-backed [D, full_rows, Hk]
+//   - SWA layers (il % 4 != 3): per-slot 4096-token ring [D, swa_rows, Hk]
+struct MuseGlimmerPagedCache {
+    bool active = false;
+    int n_slots = 0;
+    int max_ctx = 0;
+    int n_layer = 0;
+    int max_blocks_per_seq = 0;
+    int swa_ring_blocks = 0;
+    int swa_ring_tokens = 0;
+    int pool_tokens = 0;
+    int full_tree_scratch_base = 0;
+    int swa_tree_scratch_base = 0;
+    int tree_scratch_stride = 0;
+    int64_t full_scratch_row = 0;
+    int64_t swa_scratch_row = 0;
+    ggml_type type_k_full = GGML_TYPE_Q8_0;
+    ggml_type type_v_full = GGML_TYPE_Q8_0;
+    ggml_type type_k_swa  = GGML_TYPE_F16;
+    ggml_type type_v_swa  = GGML_TYPE_F16;
+
+    std::vector<ggml_tensor *> k;
+    std::vector<ggml_tensor *> v;
+    ggml_tensor * full_block_table = nullptr;  // [max_blocks_per_seq, n_slots] I32
+    ggml_tensor * swa_block_table  = nullptr;  // [swa_ring_blocks, n_slots] I32
+    ggml_tensor * kv_seq_lens      = nullptr;  // [n_slots] I32
+
+    // Contiguous per-slot DFlash2 feature ring + tree scratch tail + dead row.
+    ggml_tensor * target_feat_all = nullptr;
+    int feat_cap = 0;
+    int feat_tree_base = 0;
+    int feat_scratch_row = 0;
+    int n_capture_layers = 0;
+    std::vector<int> capture_layer_ids;
+    std::vector<DraftFeatureMirror> slot_mirrors;
+
+    ggml_context *        ctx = nullptr;
+    ggml_backend_buffer_t buf = nullptr;
+    ggml_context *        feat_ctx = nullptr;
+    ggml_backend_buffer_t feat_buf = nullptr;
+};
 
 class MuseGlimmerBackend : public ModelBackend {
+    friend class MuseGlimmerBatchEngine;
 public:
     explicit MuseGlimmerBackend(MuseGlimmerBackendConfig cfg);
     ~MuseGlimmerBackend() override;
@@ -123,6 +173,7 @@ public:
     bool init();
 
     void print_ready_banner() const override;
+    BatchEngine * batch_engine() override;
 
     bool supports_images() const override { return image_input_; }
     std::string image_placeholder() const override;
@@ -260,6 +311,14 @@ private:
     ggml_backend_t snap_backend_ = nullptr;
     bool           norm_fuse_ = false;      // expose RMS_NORM->MUL[->ROPE] to fusion
     bool           maskless_causal_ = false;  // RDNA WMMA maskless causal attention
+
+    MuseGlimmerPagedCache                   paged_cache_;
+    std::unique_ptr<PagedKvPool>            paged_pool_;
+    std::unique_ptr<MuseGlimmerBatchEngine> batch_engine_;
+    bool init_paged_cache_and_engine();
+    bool alloc_paged_target_feat();
+    void free_paged_target_feat();
+    void free_paged_cache();
 };
 
 }  // namespace luce::common
