@@ -190,6 +190,10 @@ public:
     virtual bool drop_thinking_kwarg() const { return false; }
     // Whether reasoning_effort="off" disables thinking (as Qwen4's template spells it).
     virtual bool off_disables_thinking() const { return false; }
+    // Whether the codec can render a direct non-thinking turn. False for
+    // Mistral 5 / NemoChonk, whose [MODEL_SETTINGS] only accepts low/high/max
+    // and therefore still opens [THINK] when thinking is disabled.
+    virtual bool supports_disabling_thinking() const { return true; }
     // Whether Qwen XML parameter values also recognize Python literals
     // (True, False, None), as Qwen3.5's template renders them.
     virtual bool qwen_python_literals() const { return false; }

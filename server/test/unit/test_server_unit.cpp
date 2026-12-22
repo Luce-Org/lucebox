@@ -6172,6 +6172,149 @@ TEST_CASE(ServerUnitFixture, test_emitter_nemochonk_think_tags_are_tokens_ignore
     TEST_ASSERT(em.finish_reason() == "tool_calls");
 }
 
+TEST_CASE(ServerUnitFixture, test_nemochonk_disabled_thinking_keeps_budget_without_truncating_or_breaking_grammar) {
+    ServerConfig config;
+    config.arch = "nemochonk";
+    config.card_chat_codec = "nemochonk";
+    config.default_max_tokens = 32768;
+    config.hard_limit_reply_budget = 4096;
+    config.think_max_tokens = 28672;
+    config.effort_tiers = {3584, 14336, 28672, 126976, 126976};
+
+    // 1. reasoning_effort="none", "off", thinking.type="disabled", and
+    //    enable_thinking=false keep thinking_enabled=false (so NemochonkCodec
+    //    renders low) while arming the budget hook without capping max_output.
+    for (const json & body : {
+            json{{"reasoning_effort", "none"}},
+            json{{"reasoning_effort", "off"}},
+            json{{"thinking", {{"type", "disabled"}}}},
+            json{{"thinking", {{"type", "disabled"}, {"reply_budget", 0}}}},
+            json{{"thinking", {{"type", "disabled"}, {"budget_tokens", 4}}}},
+            json{{"chat_template_kwargs", {{"enable_thinking", false}}}},
+        }) {
+        ParsedRequest req;
+        req.max_output = 32;
+        req.max_output_from_client = true;
+        apply_request_reasoning(body, config, req);
+        TEST_ASSERT(!req.thinking_enabled);
+        TEST_ASSERT(req.reasoning_effort.empty());
+        TEST_ASSERT(req.thinking_opt_in);
+        TEST_ASSERT(req.thinking_unbounded_total);
+        TEST_ASSERT(req.per_req_phase1_cap == -1);
+        TEST_ASSERT(req.per_req_reply_budget == -1);
+    }
+
+    // 2. Long max_tokens with disabled thinking is NOT narrowed to low+reply (7,680).
+    {
+        ParsedRequest req;
+        req.max_output = 32768;
+        req.max_output_from_client = true;
+        apply_request_reasoning(json{{"reasoning_effort", "none"}}, config, req);
+        TEST_ASSERT(req.thinking_opt_in);
+        TEST_ASSERT(req.thinking_unbounded_total);
+        const int reply_budget = luce::common::reply_reserve_within(
+            config.hard_limit_reply_budget, req.max_output);
+        const int cap = (req.thinking_opt_in && !req.thinking_unbounded_total)
+            ? std::min(config.think_max_tokens + reply_budget, req.max_output)
+            : req.max_output;
+        TEST_ASSERT(cap == 32768);
+        TEST_ASSERT(reply_budget == 4096);
+    }
+
+    // 3. Conflicting controls: thinking.type="disabled" (even with budget_tokens
+    //    / reply_budget) + enable_thinking=true must keep the budget hook active
+    //    at high effort and must not resurrect budgets from the disabled object.
+    {
+        ParsedRequest req;
+        req.max_output = 32768;
+        req.max_output_from_client = true;
+        apply_request_reasoning(
+            json{{"reasoning_effort", "off"},
+                 {"thinking", {{"type", "disabled"}, {"budget_tokens", 4}, {"reply_budget", 0}}},
+                 {"chat_template_kwargs", {{"enable_thinking", true}}}},
+            config, req);
+        TEST_ASSERT(req.thinking_enabled);
+        TEST_ASSERT(req.reasoning_effort == "high");
+        TEST_ASSERT(req.thinking_opt_in);
+        TEST_ASSERT(!req.thinking_unbounded_total);
+        TEST_ASSERT(req.per_req_phase1_cap == config.effort_tiers.high);
+        TEST_ASSERT(req.per_req_reply_budget == -1);
+    }
+
+    // 3b. OutputConstraint waiting on NemoChonk's [/THINK] control token must
+    //     ignore ordinary text spelling "[/THINK]" and engage only on the
+    //     control token id.
+    {
+        std::vector<std::string> pieces = {"<eos>", "a", "[/THINK]", "[/THINK]"};
+        auto vocab = luce::common::ConstraintVocab::build(pieces, {0});
+        std::string gerr;
+        auto matcher = luce::common::gbnf::Matcher::compile("root ::= \"aaaaaa\"", "root", gerr);
+        TEST_ASSERT(matcher != nullptr);
+        luce::common::OutputConstraint::Options opts;
+        opts.wait_for = "[/THINK]";
+        opts.wait_for_token = 3;  // control token id (2 is ordinary text)
+        luce::common::OutputConstraint constraint(vocab, std::move(matcher), opts);
+        TEST_ASSERT(!constraint.engaged());
+        constraint.accept(2);  // ordinary text "[/THINK]" inside reasoning
+        TEST_ASSERT(!constraint.engaged());
+        constraint.accept(3);  // actual [/THINK] control token
+        TEST_ASSERT(constraint.engaged());
+        for (int i = 0; i < 6; ++i) constraint.accept(1);
+        TEST_ASSERT(constraint.complete());
+        TEST_ASSERT(!constraint.broken());
+    }
+
+    // 4. Custom --chat-template-file preserves enable_thinking=false without
+    //    forcing the native codec's compatibility guard.
+    {
+        ServerConfig custom = config;
+        custom.chat_template_src = "{% if enable_thinking %}on{% else %}off{% endif %}";
+        ParsedRequest req;
+        req.max_output = 32;
+        req.max_output_from_client = true;
+        apply_request_reasoning(
+            json{{"chat_template_kwargs", {{"enable_thinking", false}}}},
+            custom, req);
+        TEST_ASSERT(!req.thinking_enabled);
+        TEST_ASSERT(!req.thinking_opt_in);
+        TEST_ASSERT(!req.thinking_unbounded_total);
+    }
+
+    // 5. Constrained JSON/grammar generation on NemoChonk starts at [/INST]
+    //    (started_in_thinking=false): ThinkingBudget with open_token_ids={[THINK]}
+    //    disarms on token 0 so it never injects [/THINK] mid-grammar.
+    {
+        std::vector<std::string> pieces = {"<eos>", "a", "[THINK]", "[/THINK]"};
+        auto vocab = luce::common::ConstraintVocab::build(pieces, {0});
+        std::string gerr;
+        auto matcher = luce::common::gbnf::Matcher::compile("root ::= \"aaaaaa\"", "root", gerr);
+        TEST_ASSERT(matcher != nullptr);
+        luce::common::OutputConstraint constraint(vocab, std::move(matcher), {});
+        luce::common::BudgetHook hook;
+        hook.close_token_ids = {3};
+        hook.marker_token_ids = {3};
+        hook.open_token_ids = {2};
+        hook.hard_limit_remaining = 4;
+        luce::common::ThinkingBudget budget(hook, 8);
+        std::string out;
+        for (int step = 0; step < 8; ++step) {
+            std::vector<float> logits = {1.0f, 5.0f, 10.0f, 10.0f};
+            TEST_ASSERT(constraint.mask(logits.data(), 4, false) > 0);
+            int32_t tok = 0;
+            for (int32_t t = 1; t < 4; ++t) if (logits[(size_t)t] > logits[(size_t)tok]) tok = t;
+            tok = budget.apply(tok).token;
+            constraint.accept(tok);
+            if (tok == 0) break;
+            out += pieces[(size_t)tok];
+        }
+        TEST_ASSERT_MSG(out == "aaaaaa", out);
+        TEST_ASSERT(!budget.forced_close());
+        TEST_ASSERT(constraint.engaged());
+        TEST_ASSERT(!constraint.broken());
+        TEST_ASSERT(constraint.complete());
+    }
+}
+
 TEST_CASE(ServerUnitFixture, test_tekken_pre_tokenize_unicode_punctuation) {
     // Arabic word + Arabic comma (U+060C, Po — NOT \p{L}) + Arabic word +
     // Arabic question mark (U+061F, Po — NOT \p{L}).
