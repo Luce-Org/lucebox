@@ -205,6 +205,60 @@ TEST_CASE(OutputConstraintFixture, schema_grammar_escapes_backslashes_in_literal
     CHECK(!matches(slash_key, R"({"a\b": 1})"));
 }
 
+namespace {
+
+std::string pattern_grammar(const std::string & pattern) {
+    return json_schema_to_grammar({{"type", "string"}, {"pattern", pattern}});
+}
+
+}  // namespace
+
+TEST_CASE(OutputConstraintFixture, schema_pattern_keeps_the_string_valid_json) {
+    // '.' and a negated class match a quote, a backslash or a tab, but JSON
+    // only allows them escaped.
+    for (const char * pattern : {"^.+$", "^[^,]+$"}) {
+        const auto grammar = pattern_grammar(pattern);
+        CHECK(matches(grammar, R"("plain é 😀")"));
+        CHECK(matches(grammar, R"("he\"llo")"));
+        CHECK(matches(grammar, R"("C:\\tmp")"));
+        CHECK(matches(grammar, R"("a\tb")"));
+        CHECK(!matches(grammar, R"("he"llo")"));
+        CHECK(!matches(grammar, R"("C:\")"));
+        CHECK(!matches(grammar, R"("C:\qmp")"));
+        CHECK(!matches(grammar, "\"a\tb\""));
+    }
+    CHECK(!matches(pattern_grammar("^.+$"), R"("a\nb")"));  // '.' excludes line breaks
+    CHECK(!matches(pattern_grammar("^[^,]+$"), R"("a,b")"));
+    CHECK(!matches(pattern_grammar("^[^\"]+$"), R"("a\"b")"));  // excluded, escaped or not
+}
+
+TEST_CASE(OutputConstraintFixture, schema_pattern_escapes_json_specials_in_literals) {
+    const auto quoted = pattern_grammar("^a\"b$");
+    CHECK(matches(quoted, R"("a\"b")"));
+    CHECK(!matches(quoted, R"("a"b")"));
+
+    const auto path = pattern_grammar(R"(^C:\\[a-z]+$)");
+    CHECK(matches(path, R"("C:\\tmp")"));
+    CHECK(!matches(path, R"("C:\tmp")"));
+
+    const auto newline = pattern_grammar(R"(^a\nb$)");
+    CHECK(matches(newline, R"("a\nb")"));
+    CHECK(!matches(newline, "\"a\nb\""));
+}
+
+TEST_CASE(OutputConstraintFixture, schema_pattern_quantifies_one_character) {
+    const auto dots = pattern_grammar(R"(^a\.+$)");
+    CHECK(matches(dots, R"("a...")"));
+    CHECK(!matches(dots, R"("a.a.")"));
+
+    const auto accents = pattern_grammar("^caf\xC3\xA9+$");
+    CHECK(matches(accents, "\"caf\xC3\xA9\xC3\xA9\""));
+
+    const auto hex = pattern_grammar(R"(^\x41+[\-\]]$)");
+    CHECK(matches(hex, R"("AA-")"));
+    CHECK(matches(hex, R"("A]")"));
+}
+
 TEST_CASE(OutputConstraintFixture, sampler_redraws_a_rejected_token_from_the_allowed_ones) {
     auto constraint = schema_constraint();
     SamplerCfg cfg;
