@@ -226,6 +226,18 @@ GGML_BACKEND_API bool ggml_backend_cuda_get_device_room(int device, size_t * fre
 // runtime reports, which on an APU with a large carve may be the carve alone. False,
 // `room` untouched, where ggml_backend_cuda_get_device_room returns false.
 GGML_BACKEND_API bool ggml_backend_cuda_get_uma_room(int device, size_t * room);
+// Same as ggml_backend_cuda_get_device_room / ggml_backend_cuda_get_uma_room without
+// subtracting the 1/16 managed-buffer reserve from available RAM (still excludes
+// MIGRATE_CMA, credits the reclaimable driver page pool, and respects cgroup limits).
+// Used by non-managed tiered stacks (e.g. resident per-layer mixed/LUT-VQ experts)
+// that enforce their own explicit device headroom and host reserve so reserves are
+// not double-subtracted.
+GGML_BACKEND_API bool ggml_backend_cuda_get_device_available_room(int device, size_t * free, size_t * total);
+GGML_BACKEND_API bool ggml_backend_cuda_get_uma_available_room(int device, size_t * room);
+// Whether a buffer allocation of `size` bytes on `device` would route to managed
+// (unified) memory under the current runtime policy (GGML_CUDA_ENABLE_UNIFIED_MEMORY,
+// LUCE_HIP_NO_AUTO_UMA, LUCE_HIP_UMA_MIN_FRAC).
+GGML_BACKEND_API bool ggml_backend_cuda_will_use_managed_memory(int device, size_t size);
 
 // Current compute stream of a CUDA/HIP backend (cudaStream_t / hipStream_t
 // returned as an opaque pointer), so work submitted outside ggml can be

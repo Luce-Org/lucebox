@@ -150,10 +150,14 @@ struct MoeExpertOwnership {
 
     // Exact per-expert variant for variable-size formats (e.g. mixed-mode LUT-VQ).
     // `per_expert_bytes` has length `n_layer * n_expert` indexed by `il * n_expert + e`.
+    // When `promote_to_primary` is true and secondary still overflows after primary
+    // demotion while primary has spare budget, promotes secondary experts (and applies
+    // bounded size-class swaps if needed) into primary to minimize streaming.
     bool fit_budgets_exact(const std::vector<uint64_t> & per_expert_bytes,
                            uint64_t primary_budget, uint64_t secondary_budget,
                            const MoeHybridRoutingStats * usage,
-                           std::string * err = nullptr);
+                           std::string * err = nullptr,
+                           bool promote_to_primary = false);
 
     // Expert ids of one tier, per layer, in ascending order.
     std::vector<std::vector<int32_t>> expert_ids(Owner o) const;

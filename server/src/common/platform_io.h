@@ -79,6 +79,11 @@ bool query_file_identity_handle(intptr_t handle, FileIdentity & out);
 uint64_t host_available_bytes();
 // Same as host_available_bytes(), distinguishing a real 0 (cgroup full) from unknown.
 bool query_host_available_bytes(uint64_t & out);
+// Same as host_available_bytes(), also crediting reclaimable amdgpu TTM page-pool
+// pages on Linux (still excluding MIGRATE_CMA and bounded by cgroups). Use ONLY
+// when the caller enforces an aggregate UMA budget so shared RAM is never double-counted.
+uint64_t host_available_bytes_with_gpu_pool();
+bool query_host_available_bytes_with_gpu_pool(uint64_t & out);
 
 // Allocates `size` bytes (rounded up to direct_align()) of anonymous pages
 // marked MADV_DONTFORK (and optionally MADV_HUGEPAGE) on Linux so O_DIRECT

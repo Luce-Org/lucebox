@@ -29,4 +29,5 @@ server/models/
 *.tmp
 *.swp
 **/*.bin
+!server/share/deepseek41/*.bin
 **/*.npy

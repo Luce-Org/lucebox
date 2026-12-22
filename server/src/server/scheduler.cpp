@@ -351,20 +351,21 @@ private:
 
         const size_t configured = server_.config_.concurrent_prefix_cache_max_bytes;
         const size_t allowance = server_.backend_.snapshot_allowance_bytes();
-        const size_t bytes = std::min(configured, allowance);
-        if (bytes == 0) {
+        const bool bounded = (configured > 0) || (allowance != SIZE_MAX);
+        const size_t bytes = configured > 0
+            ? std::min(configured, allowance)
+            : (allowance != SIZE_MAX ? allowance : 0);
+        if (bounded && bytes == 0) {
             server_.prefix_cache_.disable();
             std::fprintf(stderr,
-                "[pc] concurrent prefix cache disabled: %s\n",
-                allowance == 0 ? "backend snapshot allowance is 0 bytes"
-                               : "configured budget is 0 bytes");
+                "[pc] concurrent prefix cache disabled: backend snapshot allowance is 0 bytes\n");
         } else {
-            if (bytes < configured) {
+            if (configured > 0 && bytes < configured) {
                 std::fprintf(stderr,
                     "[pc] concurrent prefix budget clamped to backend allowance: %zu MiB (configured %zu MiB)\n",
                     bytes / (1024 * 1024), configured / (1024 * 1024));
             }
-            server_.prefix_cache_.set_max_resident_bytes(bytes);
+            server_.prefix_cache_.set_resident_budget(bytes, bounded);
         }
     }
 

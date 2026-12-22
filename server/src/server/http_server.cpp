@@ -1695,6 +1695,37 @@ static void append_file_identity(std::vector<uint8_t> & buf,
     buf.insert(buf.end(), digest, digest + 20);
 }
 
+// Hashes full file contents (up to 64 MiB) plus path/size/mtime so small
+// configuration/routing assets (even padded > 2 MiB) have zero middle blind spots.
+static void append_full_file_identity(std::vector<uint8_t> & buf, const std::string & path) {
+    uint32_t plen = (uint32_t)path.size();
+    buf.insert(buf.end(), (uint8_t *)&plen, (uint8_t *)&plen + 4);
+    buf.insert(buf.end(), path.begin(), path.end());
+    if (path.empty()) return;
+    struct stat st{};
+    int64_t file_size = 0, file_mtime = 0;
+    if (::stat(path.c_str(), &st) == 0) {
+        file_size  = (int64_t)st.st_size;
+        file_mtime = (int64_t)st.st_mtime;
+    }
+    buf.insert(buf.end(), (uint8_t *)&file_size,  (uint8_t *)&file_size  + 8);
+    buf.insert(buf.end(), (uint8_t *)&file_mtime, (uint8_t *)&file_mtime + 8);
+    constexpr int64_t kMaxFullHashBytes = 64LL << 20;
+    if (file_size > kMaxFullHashBytes) {
+        append_file_identity(buf, path, /*content=*/true);
+        return;
+    }
+    uint8_t digest[20] = {};
+    std::ifstream in(path, std::ios::binary);
+    if (in && file_size > 0) {
+        std::vector<uint8_t> data((size_t)file_size);
+        in.read(reinterpret_cast<char *>(data.data()), (std::streamsize)file_size);
+        data.resize((size_t)std::max<std::streamsize>(0, in.gcount()));
+        sha1_hash(data.data(), data.size(), digest);
+    }
+    buf.insert(buf.end(), digest, digest + 20);
+}
+
 static uint64_t disk_cache_ttl_seconds(double hours) {
     if (!(hours > 0.0)) return 0;  // 0 (or invalid) = never expire
     const double secs = hours * 3600.0;
@@ -1770,6 +1801,22 @@ static std::array<uint8_t, 16> compute_disk_cache_salt(const ServerConfig & cfg)
     append_file_identity(buf, cfg.draft_path, /*content=*/false);
     if (!cfg.ple_path.empty()) {
         append_file_identity(buf, cfg.ple_path, /*content=*/true);
+    }
+    if (cfg.ds4_routing_digest.has_value()) {
+        static constexpr char kRoutingDigestTag[] = "ds4-routing-digest";
+        buf.insert(buf.end(), std::begin(kRoutingDigestTag), std::end(kRoutingDigestTag));
+        buf.insert(buf.end(), cfg.ds4_routing_digest->begin(), cfg.ds4_routing_digest->end());
+    } else {
+        if (!cfg.ds4_router_bias_path.empty()) {
+            static constexpr char kRouterBiasTag[] = "ds4-router-bias";
+            buf.insert(buf.end(), std::begin(kRouterBiasTag), std::end(kRouterBiasTag));
+            append_full_file_identity(buf, cfg.ds4_router_bias_path);
+        }
+        if (!cfg.ds4_protected_experts_path.empty()) {
+            static constexpr char kProtectedExpertsTag[] = "ds4-protected-experts";
+            buf.insert(buf.end(), std::begin(kProtectedExpertsTag), std::end(kProtectedExpertsTag));
+            append_full_file_identity(buf, cfg.ds4_protected_experts_path);
+        }
     }
     if (!cfg.loras.empty()) {
         static constexpr char kLoraTag[] = "lora";
@@ -1900,17 +1947,30 @@ size_t HttpServer::concurrent_prefix_budget(size_t per_checkpoint, int slots) co
 PrefixCacheBudget resolve_prefix_cache_budget(const ServerConfig & config,
                                               const ModelBackend & backend) {
     PrefixCacheBudget out;
-    // No prefix cache, nothing to bound (e.g. single-sequence paged serving).
-    if (config.prefix_cache_cap <= 0) return out;
+    const size_t allowance = backend.snapshot_allowance_bytes();
+    // Neither inline nor full-prompt prefix caching enabled: still expose any
+    // finite backend allowance (including 0) so disk staging stays bounded.
+    if (config.prefix_cache_cap <= 0 && config.prefill_cache_cap <= 0) {
+        if (allowance != SIZE_MAX) {
+            out.bytes = allowance;
+            out.bounded = true;
+        }
+        return out;
+    }
     if (config.concurrent_prefix_cache) {
         out.automatic = config.concurrent_prefix_cache_max_bytes ==
             ServerConfig::kPrefixCacheBudgetAuto;
         // Auto starts at the old 4 GiB default; the scheduler resizes it once
         // the batch engine, which owns paged checkpoints, can size one
         // (concurrent_prefix_budget below).
-        out.bytes = out.automatic ? ServerConfig::kConcurrentPrefixBudgetFloor
-                                  : config.concurrent_prefix_cache_max_bytes;
-        out.bytes = std::min(out.bytes, backend.snapshot_allowance_bytes());
+        const size_t base = out.automatic ? ServerConfig::kConcurrentPrefixBudgetFloor
+                                          : config.concurrent_prefix_cache_max_bytes;
+        out.uncapped_bytes = base;
+        out.uncapped_bounded = (base > 0);
+        out.bytes = out.uncapped_bounded
+            ? std::min(base, allowance)
+            : (allowance != SIZE_MAX ? allowance : 0);
+        out.bounded = out.uncapped_bounded || (allowance != SIZE_MAX);
         return out;
     }
     out.automatic =
@@ -1920,28 +1980,47 @@ PrefixCacheBudget resolve_prefix_cache_budget(const ServerConfig & config,
     out.sized = full_context_bytes > 0;
     if (!out.sized) {
         // The cache cannot check a capture it cannot size, so a requested
-        // limit would never apply. Auto stays unlimited, as before.
+        // limit would never apply. Auto stays unlimited unless the backend
+        // reports zero allowance (no snapshots permitted).
         if (!out.automatic && config.prefix_cache_max_bytes != 0) {
             out.error = "--prefix-cache-max-mib needs a backend that can size "
                         "prefix snapshots (Qwen or DeepSeek4 single-sequence "
                         "serving); this one cannot. Use --prefix-cache-slots "
                         "to bound memory.";
+        } else if (allowance == 0) {
+            out.bytes = 0;
+            out.bounded = true;
         }
         return out;
     }
     if (!out.automatic) {
-        out.bytes = config.prefix_cache_max_bytes;
+        if (config.prefix_cache_max_bytes == 0) {
+            out.uncapped_bytes = 0;
+            out.uncapped_bounded = false;
+            if (allowance != SIZE_MAX) {
+                out.bytes = allowance;
+                out.bounded = true;
+            }
+        } else {
+            out.uncapped_bytes = config.prefix_cache_max_bytes;
+            out.uncapped_bounded = true;
+            out.bytes = std::min(config.prefix_cache_max_bytes, allowance);
+            out.bounded = true;
+        }
         return out;
     }
     // Room for three snapshots at the backend's full context: the
     // system/tools head, the conversation's restore point, and the capture
     // in flight. Never more than a quarter of the memory available.
-    out.bytes = full_context_bytes * 3;
+    size_t base = full_context_bytes * 3;
     const size_t memory = budgetable_memory_bytes();
-    if (memory > 0) out.bytes = std::min(out.bytes, memory / 4);
-    // A backend that sized its snapshot allowance against device memory (a
-    // split model's smaller target GPU) refuses captures past it; evict first.
-    out.bytes = std::min(out.bytes, backend.snapshot_allowance_bytes());
+    if (memory > 0) base = std::min(base, memory / 4);
+    out.uncapped_bytes = base;
+    out.uncapped_bounded = true;
+    // A backend that sized its snapshot allowance against device/shared memory
+    // refuses captures past it; enforce even when allowance is 0.
+    out.bytes = std::min(base, allowance);
+    out.bounded = true;
     return out;
 }
 
@@ -1988,6 +2067,20 @@ HttpServer::HttpServer(luce::engine::LuceEngine & engine,
     #ifdef LUCE_HAS_CURL
     curl_global_init(CURL_GLOBAL_DEFAULT);
     #endif
+    {
+        const PrefixCacheBudget init_budget = resolve_prefix_cache_budget(config_, backend_);
+        // Apply resident and peak bounds unconditionally: full-prompt caching
+        // (--prefill-cache-slots) and disk staging remain active even when
+        // inline prefix caching (--prefix-cache-slots 0) is disabled.
+        prefix_cache_.set_resident_budget(init_budget.bytes, init_budget.bounded);
+        // Preserve the pre-allowance ceiling separately from the applied budget so
+        // rebudget_prefix_cache() can recover up to the configured/auto limit if
+        // backend allowance increases after reinstatement.
+        prefix_budget_cap_ = init_budget.uncapped_bytes;
+        prefix_budget_cap_bounded_ = init_budget.uncapped_bounded;
+        prefix_budget_applied_ = init_budget.bytes;
+        prefix_budget_applied_bounded_ = init_budget.bounded;
+    }
     prefix_cache_.init_full_cache(config.prefill_cache_cap);
     // Commits prune the snapshots they supersede: single-sequence serving in
     // KvCache::trim_after_commit, the concurrent scheduler as each capture lands.

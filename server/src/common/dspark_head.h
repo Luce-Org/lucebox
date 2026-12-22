@@ -1,6 +1,5 @@
 #pragma once
 
-#include "common/ddtree.h"
 #include "common/dflash/dflash_target.h"
 #include "internal.h"
 
@@ -98,28 +97,5 @@ bool dspark_markov_project_topk(const DraftWeights & dw,
                                 int32_t last_tok,
                                 std::vector<float> & top_log_probs,
                                 std::vector<int32_t> & top_token_ids);
-
-// Explicitly release thread-local DDTree Markov head caches while the backend
-// is still alive (called from reset_deepseek4_dspark_runtime_cache()).
-void dspark_reset_tree_caches();
-
-// Branch-conditioned DDTree builder over the DSpark Markov head:
-// computes base = lm_head @ local_hidden[0..L-1] ONCE on device, then evaluates
-// the exact rank-R Markov bias for each expanded branch node using a cached
-// single-step graph + device-side top-K log-softmax (no full-vocab D2H reads),
-// feeding directly into build_ddtree_conditional() with SpecLA tau_tree pruning.
-// `local_hidden` is UN-PADDED [n_embd, L] (column 0 predicts depth 1).
-bool dspark_markov_build_ddtree_gpu(const DraftWeights & dw,
-                                    ggml_backend_t backend,
-                                    ggml_tensor * lm_head,
-                                    const float * local_hidden,
-                                    int L,
-                                    int K,
-                                    int budget,
-                                    int32_t last_tok,
-                                    float temperature,
-                                    float tau_tree,
-                                    bool chain_seed,
-                                    DDTree & tree_out);
 
 }  // namespace luce::common

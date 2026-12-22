@@ -121,6 +121,12 @@ public:
     std::vector<std::array<uint8_t, 20>> lora_content_digests() const override {
         return lora_digests_;
     }
+    bool routing_content_digest(std::array<uint8_t, 20> & out) const override {
+        if (!has_routing_digest_) return false;
+        out = routing_content_digest_;
+        return true;
+    }
+    size_t snapshot_allowance_bytes() const override;
     Residency residency() const override;
     bool release_gpus(const std::vector<int> & gpus, std::string & error) override;
     bool reinstate(std::string & error) override;
@@ -144,6 +150,7 @@ public:
     // tensors carry stable names plus a meta/logits/feature sidecar, so they
     // serialize and rebind like the Qwen snapshots do.
     SnapshotRef snapshot_ref(int slot) const override;
+    OwnedSnapshot snapshot_detach(int slot) override;
     bool snapshot_adopt(int slot, ggml_context * ctx,
                         ggml_backend_buffer_t buf, int cur_pos,
                         int32_t last_tok = -1) override;
@@ -525,6 +532,9 @@ private:
     // and is checked as a serving device, not a loading one.
     bool check_device_headroom(bool expert_tier_serving = false) const;
     bool log_device_memory(const char * when, bool expert_tier_serving = false) const;
+    bool secondary_uses_unreserved_uma(int device) const;
+    size_t resident_snapshot_bytes() const;
+    size_t live_snapshot_spare_bytes() const;
     bool size_hybrid_prefill_chunk();
     bool requires_monolithic_model() const;
     bool validate_prefill_mode() const;
@@ -554,6 +564,14 @@ private:
     MoeExpertComputeRuntime            expert_runtime_;
     std::shared_ptr<MoeHybridRoutingStats> routing_stats_;
     std::string                       routing_stats_out_path_;
+    // Immutable lifetime snapshot of loaded routing adjustments so park/unpark
+    // and swap-group reinstatement never load mutated files from disk beneath a
+    // fixed disk-cache salt.
+    bool                              routing_pinned_ = false;
+    std::vector<float>                pinned_router_bias_delta_;
+    std::vector<uint8_t>              pinned_protected_experts_;
+    bool                              has_routing_digest_ = false;
+    std::array<uint8_t, 20>           routing_content_digest_{};
     friend class DeepSeek4BatchEngine;
 };
 

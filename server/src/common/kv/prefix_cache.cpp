@@ -250,6 +250,7 @@ PrefixCache::PrefixCache(int cap, const Tokenizer & tokenizer,
                          size_t max_resident_bytes)
     : cap_(std::min(cap, MAX_CACHE_SLOTS))
     , max_resident_bytes_(max_resident_bytes)
+    , resident_budget_bounded_(max_resident_bytes > 0)
 {
     max_resident_bytes_published_.store(max_resident_bytes_, std::memory_order_relaxed);
     if (cap_ <= 0) {
@@ -264,7 +265,7 @@ PrefixCache::PrefixCache(int cap, const Tokenizer & tokenizer,
         return;
     }
     disabled_ = false;
-    if (max_resident_bytes_ > 0) {
+    if (resident_budget_bounded_) {
         std::fprintf(stderr, "[pc] enabled: cap=%d family=%s resident_budget=%zu MiB\n",
                      cap_.load(std::memory_order_relaxed), markers_.family.c_str(), max_resident_bytes_ / (1024 * 1024));
     } else {
@@ -758,7 +759,7 @@ PrefixCache::InlineReservation PrefixCache::reserve_inline_snap(
         int restore_kv_slot,
         const std::vector<int> * precomputed_boundaries,
         bool credit_superseded) {
-    if (disabled_) return {};
+    if (disabled_ || (resident_budget_bounded_ && max_resident_bytes_ == 0)) return {};
     // The rows this request restores with stay where they are while it is
     // planned: slot_reserved() answers for them until the plan is made.
     struct PlanningScope {
@@ -792,7 +793,7 @@ PrefixCache::InlineReservation PrefixCache::reserve_inline_snap(
     static const int deep_first_min = env_nonneg_int("LUCE_PC_DEEP_FIRST_MIN", 4096);
     static const int deep_first_max_head = env_nonneg_int("LUCE_PC_DEEP_FIRST_MAX_HEAD", 2048);
     const auto deep_candidate_fits = [&]() {
-        if (max_resident_bytes_ == 0) return true;
+        if (!resident_budget_bounded_) return true;
         const int deep_cut = !candidates.empty() ? candidates.back() : (int) prompt_ids.size();
         const size_t bytes = estimate_bytes ? estimate_bytes(deep_cut) : 0;
         return bytes != 0 && bytes <= max_resident_bytes_;
@@ -939,7 +940,7 @@ PrefixCache::InlineReservation PrefixCache::reserve_inline_snap(
     std::vector<PrefixHash> extra_victims;
     std::vector<int> extra_slots;
     std::vector<int> credited_slots;
-    if (max_resident_bytes_ > 0) {
+    if (resident_budget_bounded_) {
         estimated_bytes = estimate_bytes ? estimate_bytes(target_cut) : 0;
         // When the caller prunes after every commit, the entries this
         // capture supersedes (including its restore source) are freed as it
@@ -1358,7 +1359,7 @@ std::vector<int> PrefixCache::prune_superseded_ancestors(
     }
     if (previous >= 0) others -= entries_[(size_t)previous].resident_bytes;
     if (previous >= 0 &&
-        (max_resident_bytes_ == 0 || resident_bytes_ - others <= max_resident_bytes_)) {
+        (!resident_budget_bounded_ || resident_bytes_ - others <= max_resident_bytes_)) {
         superseded.erase(std::find(superseded.begin(), superseded.end(), previous));
         entries_[(size_t)previous].edit_backup = true;
     }
@@ -1383,19 +1384,49 @@ std::vector<int> PrefixCache::prune_superseded_ancestors(
 std::vector<PrefixCache::Evicted> PrefixCache::enforce_resident_budget(
         int keep_slot) {
     std::vector<Evicted> evicted;
-    if (disabled_ || max_resident_bytes_ == 0) return evicted;
+    if (!resident_budget_bounded_) return evicted;
     const size_t before = resident_bytes_;
-    while (resident_bytes_ > max_resident_bytes_) {
-        const int keep = keep_slot >= 0 ? find_slot_entry(keep_slot) : -1;
-        if (keep_slot >= 0 && keep < 0) break;
-        // Oldest unprotected leaf first, then the shallowest unprotected
-        // ancestor, then the oldest pin that is a leaf; never the new entry
-        // or a pinned ancestor of it.
-        const int victim = pick_evict_victim(keep);
-        if (victim < 0) break;
-        evicted.push_back(evicted_record(entries_[(size_t)victim]));
-        record_eviction(victim);
-        erase_inline_entry(victim);
+    bool keep_is_full = false;
+    if (keep_slot >= 0) {
+        for (const auto & fe : full_entries_) {
+            if (fe.entry.slot == keep_slot) {
+                keep_is_full = true;
+                break;
+            }
+        }
+    }
+    if (!disabled_) {
+        while (resident_bytes_ > max_resident_bytes_ ||
+               (max_resident_bytes_ == 0 && !entries_.empty())) {
+            const int keep = keep_slot >= 0 ? find_slot_entry(keep_slot) : -1;
+            if (keep_slot >= 0 && keep < 0 && !keep_is_full) break;
+            // Oldest unprotected leaf first, then the shallowest unprotected
+            // ancestor, then the oldest pin that is a leaf; never the new entry
+            // or a pinned ancestor of it.
+            const int victim = pick_evict_victim(keep);
+            if (victim < 0) break;
+            evicted.push_back(evicted_record(entries_[(size_t)victim]));
+            record_eviction(victim);
+            erase_inline_entry(victim);
+        }
+    }
+    if (!full_disabled_) {
+        while (!full_entries_.empty() &&
+               (max_resident_bytes_ == 0 || resident_bytes_ > max_resident_bytes_)) {
+            int victim = -1;
+            for (int i = 0; i < (int)full_entries_.size(); ++i) {
+                if (full_entries_[(size_t)i].entry.slot != keep_slot) {
+                    victim = i;
+                    break;
+                }
+            }
+            if (victim < 0) break;
+            Evicted rec;
+            rec.slot = full_entries_[(size_t)victim].entry.slot;
+            rec.persist = false;
+            evicted.push_back(std::move(rec));
+            erase_full_entry(victim);
+        }
     }
     if (!evicted.empty()) {
         std::fprintf(stderr,
@@ -1565,8 +1596,10 @@ void PrefixCache::mark_all_cleared() {
     len_index_.clear();
     len_index_dirty_ = true;
     entries_size_count_.store(0, std::memory_order_relaxed);
-    resident_bytes_ = 0;
-    resident_bytes_count_.store(0, std::memory_order_relaxed);
+    size_t full_bytes = 0;
+    for (const auto & fe : full_entries_) full_bytes += fe.entry.resident_bytes;
+    resident_bytes_ = full_bytes;
+    resident_bytes_count_.store((uint64_t)resident_bytes_, std::memory_order_relaxed);
     next_slot_ = 0;
     active_reservations_.clear();
     std::fprintf(stderr, "[pc] all-cleared — dropped %d LRU entries\n", n);
@@ -1619,14 +1652,34 @@ std::pair<int, int> PrefixCache::lookup_full(const std::vector<int32_t> & prompt
     return {slot, cur_ids_len};
 }
 
-int PrefixCache::prepare_full_snap(const std::vector<int32_t> & prompt_ids) {
+void PrefixCache::erase_full_entry(int idx) {
+    if (idx < 0 || idx >= (int)full_entries_.size()) return;
+    const size_t bytes = full_entries_[(size_t)idx].entry.resident_bytes;
+    resident_bytes_ = bytes <= resident_bytes_ ? resident_bytes_ - bytes : 0;
+    resident_bytes_count_.store((uint64_t)resident_bytes_, std::memory_order_relaxed);
+    full_entries_.erase(full_entries_.begin() + idx);
+    full_entries_size_count_.fetch_sub(1, std::memory_order_relaxed);
+}
+
+int PrefixCache::prepare_full_snap(const std::vector<int32_t> & prompt_ids,
+                                   size_t estimated_bytes) {
     if (full_disabled_) return -1;
+    if (resident_budget_bounded_ &&
+        (max_resident_bytes_ == 0 ||
+         (estimated_bytes > 0 && estimated_bytes > max_resident_bytes_))) {
+        return -1;
+    }
 
     auto key = hash_prefix(prompt_ids.data(), (int)prompt_ids.size());
     if (find_full_entry(key) >= 0) return -1;  // already cached
 
+    const bool budget_evict =
+        resident_budget_bounded_ && estimated_bytes > 0 &&
+        !full_entries_.empty() &&
+        (resident_bytes_ > max_resident_bytes_ ||
+         estimated_bytes > max_resident_bytes_ - resident_bytes_);
     int abs_slot;
-    if ((int)full_entries_.size() >= full_cap_) {
+    if ((int)full_entries_.size() >= full_cap_ || budget_evict) {
         // Evict LRU
         full_pending_evict_key_ = full_entries_.front().hash;
         full_has_pending_evict_ = true;
@@ -1640,16 +1693,50 @@ int PrefixCache::prepare_full_snap(const std::vector<int32_t> & prompt_ids) {
     return abs_slot;
 }
 
+std::vector<PrefixCache::Evicted> PrefixCache::evict_for_full_snap(
+        int target_slot, size_t estimated_bytes) {
+    std::vector<Evicted> evicted;
+    if (full_disabled_) return evicted;
+    for (int i = (int)full_entries_.size() - 1; i >= 0; --i) {
+        if (full_entries_[(size_t)i].entry.slot == target_slot) {
+            erase_full_entry(i);
+        }
+    }
+    full_has_pending_evict_ = false;
+    if (!resident_budget_bounded_ || estimated_bytes == 0 ||
+        estimated_bytes > max_resident_bytes_) {
+        return evicted;
+    }
+    const size_t limit = max_resident_bytes_ - estimated_bytes;
+    if (!disabled_) {
+        while (resident_bytes_ > limit) {
+            const int victim = pick_evict_victim(-1);
+            if (victim < 0) break;
+            evicted.push_back(evicted_record(entries_[(size_t)victim]));
+            record_eviction(victim);
+            erase_inline_entry(victim);
+        }
+    }
+    while (!full_entries_.empty() && resident_bytes_ > limit) {
+        Evicted rec;
+        rec.slot = full_entries_.front().entry.slot;
+        rec.persist = false;
+        evicted.push_back(std::move(rec));
+        erase_full_entry(0);
+    }
+    return evicted;
+}
+
 void PrefixCache::confirm_full_snap(int slot,
                                     const std::vector<int32_t> & prompt_ids,
-                                    int cur_ids_len) {
+                                    int cur_ids_len,
+                                    size_t resident_bytes) {
     if (full_disabled_) return;
 
     if (full_has_pending_evict_) {
         int idx = find_full_entry(full_pending_evict_key_);
         if (idx >= 0) {
-            full_entries_.erase(full_entries_.begin() + idx);
-            full_entries_size_count_.fetch_sub(1, std::memory_order_relaxed);
+            erase_full_entry(idx);
         }
         full_has_pending_evict_ = false;
     }
@@ -1658,8 +1745,7 @@ void PrefixCache::confirm_full_snap(int slot,
         if (full_entries_[(size_t)i].entry.slot == slot) {
             std::fprintf(stderr,
                 "[pc] dropping stale full-cache entry for reused slot=%d\n", slot);
-            full_entries_.erase(full_entries_.begin() + i);
-            full_entries_size_count_.fetch_sub(1, std::memory_order_relaxed);
+            erase_full_entry(i);
         }
     }
 
@@ -1671,8 +1757,11 @@ void PrefixCache::confirm_full_snap(int slot,
     entry.last_used_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
         std::chrono::steady_clock::now().time_since_epoch()).count();
     entry.hits = 0;
+    entry.resident_bytes = resident_bytes;
     full_entries_.push_back({key, std::move(entry)});
     full_entries_size_count_.fetch_add(1, std::memory_order_relaxed);
+    resident_bytes_ += resident_bytes;
+    resident_bytes_count_.store((uint64_t)resident_bytes_, std::memory_order_relaxed);
 
     std::fprintf(stderr, "[pc] full-cache committed slot=%d cur_ids_len=%d\n",
                  slot, cur_ids_len);
@@ -1685,8 +1774,7 @@ void PrefixCache::abort_full_snap(int slot) {
     // sparse pool where no LRU eviction key was recorded.
     for (int i = (int)full_entries_.size() - 1; i >= 0; --i) {
         if (full_entries_[(size_t)i].entry.slot == slot) {
-            full_entries_.erase(full_entries_.begin() + i);
-            full_entries_size_count_.fetch_sub(1, std::memory_order_relaxed);
+            erase_full_entry(i);
         }
     }
     full_has_pending_evict_ = false;

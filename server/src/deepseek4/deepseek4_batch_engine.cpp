@@ -250,17 +250,39 @@ DeepSeek4BatchEngine::Checkpoint * DeepSeek4BatchEngine::find_checkpoint(PrefixS
 void DeepSeek4BatchEngine::discard_prefix_store(PrefixStoreRef ref) {
     if (Checkpoint * checkpoint = find_checkpoint(ref)) {
         free_deepseek4_snapshot(checkpoint->snap);
-        checkpoint->tokens.clear();
+        std::vector<int32_t>().swap(checkpoint->tokens);
     }
 }
 
 size_t DeepSeek4BatchEngine::estimate_prefix_state_bytes(int tokens) const {
-    return supports_prefix_store() && tokens > 0 ? b_.staged_checkpoint_state_bytes() : 0;
+    if (!supports_prefix_store() || tokens <= 0) return 0;
+    const size_t base = b_.staged_checkpoint_state_bytes();
+    const size_t clamped = static_cast<size_t>(std::min(tokens, std::max(0, b_.cache_.max_ctx)));
+    return base ? (base + clamped * sizeof(int32_t)) : 0;
 }
 
 bool DeepSeek4BatchEngine::drop_prefix_kv(PrefixStoreRef ref) {
     Checkpoint * checkpoint = find_checkpoint(ref);
-    return checkpoint && deepseek4_snapshot_drop_rows(checkpoint->snap);
+    if (!checkpoint) return false;
+    // Compaction allocates the replacement state-only ggml buffer before freeing
+    // the full buffer; check live headroom before allocating.
+    const size_t state_buf_bytes = b_.staged_checkpoint_state_bytes();
+    const size_t spare = b_.live_snapshot_spare_bytes();
+    if (spare != SIZE_MAX && state_buf_bytes > spare) {
+        return false;
+    }
+    return deepseek4_snapshot_drop_rows(checkpoint->snap);
+}
+
+size_t DeepSeek4BatchEngine::checkpoint_resident_bytes() const {
+    size_t total = 0;
+    for (const Checkpoint & cp : checkpoints_) {
+        if (cp.snap.buf) {
+            total += ggml_backend_buffer_get_size(cp.snap.buf);
+        }
+        total += cp.tokens.capacity() * sizeof(int32_t);
+    }
+    return total;
 }
 
 BatchEngine::AdmitResult DeepSeek4BatchEngine::admit_with_prefix(
@@ -342,14 +364,30 @@ void DeepSeek4BatchEngine::save_capture(PendingImage & pending) {
     if (staged.done != tokens || staged.staging->cur_pos != tokens) {
         event.error = "staged prefill did not stop at the capture cut";
     } else {
-        ggml_backend_synchronize(b_.backend_);
-        checkpoint.tokens.clear();
-        if (deepseek4_snapshot_save(*staged.staging, b_.snap_backend_, checkpoint.snap)) {
-            checkpoint.tokens.assign(staged.prompt.begin(), staged.prompt.begin() + tokens);
-            event.status = PrefixStoreEvent::Status::saved;
-            event.bytes = ggml_backend_buffer_get_size(checkpoint.snap.buf);
+        const size_t need_bytes = b_.staged_checkpoint_bytes(tokens);
+        const size_t old_bytes =
+            (checkpoint.snap.buf ? ggml_backend_buffer_get_size(checkpoint.snap.buf) : 0) +
+            checkpoint.tokens.capacity() * sizeof(int32_t);
+        const size_t net_need = need_bytes > old_bytes ? (need_bytes - old_bytes) : 0;
+        const size_t spare = b_.live_snapshot_spare_bytes();
+        if (spare != SIZE_MAX && net_need > spare) {
+            std::fprintf(stderr,
+                "[parallel-pc] headroom guard skipped checkpoint=%llu tokens=%d need=%zu old=%zu spare=%zu\n",
+                (unsigned long long)ticket.checkpoint.id, tokens, need_bytes, old_bytes, spare);
+            event.error = "prefix checkpoint headroom exhausted";
         } else {
-            event.error = "prefix checkpoint could not be saved";
+            ggml_backend_synchronize(b_.backend_);
+            std::vector<int32_t>().swap(checkpoint.tokens);
+            if (deepseek4_snapshot_save(*staged.staging, b_.snap_backend_, checkpoint.snap)) {
+                std::vector<int32_t>(staged.prompt.begin(), staged.prompt.begin() + tokens)
+                    .swap(checkpoint.tokens);
+                checkpoint.tokens.shrink_to_fit();
+                event.status = PrefixStoreEvent::Status::saved;
+                event.bytes = ggml_backend_buffer_get_size(checkpoint.snap.buf) +
+                              checkpoint.tokens.capacity() * sizeof(int32_t);
+            } else {
+                event.error = "prefix checkpoint could not be saved";
+            }
         }
     }
     event.elapsed_us = uint64_t(std::chrono::duration_cast<std::chrono::microseconds>(

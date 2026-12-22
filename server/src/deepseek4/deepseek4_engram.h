@@ -171,14 +171,6 @@ public:
     // `gguf_path`. False when the model has Engram layers but a table is
     // missing (the PR-dialect files without tables refuse here).
     bool init(const DeepSeek4Weights & w, const std::string & gguf_path, std::string * err);
-    // Test helper: initialize directly from a prepared hasher and opened tables.
-    bool init_raw(DeepSeek4EngramHasher hasher, std::vector<DeepSeek4EngramTable> tables) {
-        if (!hasher.present() || (int) tables.size() != hasher.n_layers()) return false;
-        hasher_ = std::move(hasher);
-        tables_ = std::move(tables);
-        rows_read_.store(0, std::memory_order_relaxed);
-        return true;
-    }
     bool present() const { return hasher_.present(); }
     const DeepSeek4EngramHasher & hasher() const { return hasher_; }
     int n_layers() const { return hasher_.n_layers(); }
@@ -193,13 +185,6 @@ public:
     // when `ctx` does not hold the tokens before first_pos.
     bool prepare(DeepSeek4EngramTokens & ctx, const int32_t * tokens, int first_pos,
                  size_t count, float * keys, std::string * err) const;
-    // Tree variant (DDTree verify): hashes each tree node `i` along its exact
-    // ancestor chain `parents` (parent[0] == -1 for root at first_pos,
-    // parents[i] < i for children) without mutating `ctx`; caller records only
-    // the accepted path into `ctx` after verification.
-    bool prepare_tree(const DeepSeek4EngramTokens & ctx, const int32_t * tokens,
-                      const int32_t * parents, int first_pos, size_t count,
-                      float * keys, std::string * err) const;
     // The rows of Engram layer index `layer` alone, for the same arguments,
     // into keys[count][key_floats()] (prepare's block for that layer); the
     // tokens are not recorded in `ctx`.

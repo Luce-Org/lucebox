@@ -7,6 +7,7 @@
 #include <cmath>
 #include <fstream>
 #include <limits>
+#include <map>
 #include <numeric>
 
 namespace luce::common {
@@ -738,7 +739,8 @@ bool MoeExpertOwnership::fit_budgets(const std::vector<uint64_t> & layer_expert_
 bool MoeExpertOwnership::fit_budgets_exact(const std::vector<uint64_t> & per_expert_bytes,
                                            uint64_t primary_budget, uint64_t secondary_budget,
                                            const MoeHybridRoutingStats * usage,
-                                           std::string * err) {
+                                           std::string * err,
+                                           bool promote_to_primary) {
     if (per_expert_bytes.size() != (size_t) n_layer * (size_t) n_expert) {
         if (err) *err = "per-expert byte sizes do not match the ownership";
         return false;
@@ -775,7 +777,100 @@ bool MoeExpertOwnership::fit_budgets_exact(const std::vector<uint64_t> & per_exp
         }
         return true;
     };
-    return demote(Primary, primary_budget) && demote(Secondary, secondary_budget);
+
+    if (!demote(Primary, primary_budget)) return false;
+
+    if (promote_to_primary) {
+        uint64_t primary_used = bytes_exact(Primary, per_expert_bytes);
+        uint64_t secondary_used = bytes_exact(Secondary, per_expert_bytes);
+        if (secondary_used > secondary_budget && primary_used < primary_budget) {
+            // 1. Greedy promotion: hottest first, then largest size first to reclaim
+            //    secondary bytes fastest while primary has spare budget.
+            struct Promo { uint64_t use; uint64_t bytes; int layer; int expert; };
+            std::vector<Promo> cands;
+            for (int il = 0; il < n_layer; ++il) {
+                for (int e = 0; e < n_expert; ++e) {
+                    const size_t idx = (size_t) il * (size_t) n_expert + (size_t) e;
+                    if (owner[idx] != Secondary || per_expert_bytes[idx] == 0) continue;
+                    cands.push_back({usage ? usage->count(il, e) : 0, per_expert_bytes[idx], il, e});
+                }
+            }
+            std::sort(cands.begin(), cands.end(), [](const Promo & a, const Promo & b) {
+                if (a.use != b.use) return a.use > b.use;
+                if (a.bytes != b.bytes) return a.bytes > b.bytes;
+                if (a.layer != b.layer) return a.layer < b.layer;
+                return a.expert < b.expert;
+            });
+            for (const Promo & c : cands) {
+                if (secondary_used <= secondary_budget) break;
+                if (c.bytes > primary_budget - primary_used) continue;
+                set(c.layer, c.expert, Primary);
+                primary_used += c.bytes;
+                secondary_used -= c.bytes;
+            }
+            // 2. Bounded class-swap refinement (1-for-1, 1-for-2, 2-for-1) when
+            //    variable-size LUT-VQ experts leave primary spare but secondary still
+            //    slightly over budget.
+            while (secondary_used > secondary_budget && primary_used < primary_budget) {
+                const uint64_t rem = primary_budget - primary_used;
+                const uint64_t need = secondary_used - secondary_budget;
+                std::map<uint64_t, std::vector<size_t>> pri_cls, sec_cls;
+                for (size_t i = 0; i < owner.size(); ++i) {
+                    if (per_expert_bytes[i] == 0) continue;
+                    if (owner[i] == Primary && !pinned[i]) pri_cls[per_expert_bytes[i]].push_back(i);
+                    else if (owner[i] == Secondary) sec_cls[per_expert_bytes[i]].push_back(i);
+                }
+                std::vector<size_t> best_out, best_in;
+                uint64_t best_gain = 0;
+                auto consider = [&](uint64_t gain, std::initializer_list<size_t> out_ids,
+                                    std::initializer_list<size_t> in_ids) {
+                    if (gain == 0 || gain > rem) return;
+                    const bool better = best_gain == 0 ||
+                        (best_gain < need && gain > best_gain) ||
+                        (best_gain >= need && gain >= need && gain < best_gain);
+                    if (better) {
+                        best_gain = gain;
+                        best_out.assign(out_ids.begin(), out_ids.end());
+                        best_in.assign(in_ids.begin(), in_ids.end());
+                    }
+                };
+                // 0-out-1-in
+                for (const auto & [sb, sv] : sec_cls) consider(sb, {}, {sv.front()});
+                // 1-out-1-in and 1-out-2-in
+                for (const auto & [pb, pv] : pri_cls) {
+                    for (auto it1 = sec_cls.begin(); it1 != sec_cls.end(); ++it1) {
+                        if (it1->first > pb) consider(it1->first - pb, {pv.back()}, {it1->second.front()});
+                        for (auto it2 = it1; it2 != sec_cls.end(); ++it2) {
+                            if (it1 == it2 && it1->second.size() < 2) continue;
+                            const uint64_t sum = it1->first + it2->first;
+                            if (sum > pb) {
+                                const size_t i2 = (it1 == it2) ? it1->second[1] : it2->second.front();
+                                consider(sum - pb, {pv.back()}, {it1->second.front(), i2});
+                            }
+                        }
+                    }
+                }
+                // 2-out-1-in
+                for (auto it1 = pri_cls.begin(); it1 != pri_cls.end(); ++it1) {
+                    for (auto it2 = it1; it2 != pri_cls.end(); ++it2) {
+                        if (it1 == it2 && it1->second.size() < 2) continue;
+                        const uint64_t psum = it1->first + it2->first;
+                        const size_t o2 = (it1 == it2) ? it1->second[it1->second.size() - 2] : it2->second.back();
+                        for (const auto & [sb, sv] : sec_cls) {
+                            if (sb > psum) consider(sb - psum, {it1->second.back(), o2}, {sv.front()});
+                        }
+                    }
+                }
+                if (best_gain == 0) break;
+                for (size_t i : best_out) owner[i] = Secondary;
+                for (size_t i : best_in) owner[i] = Primary;
+                primary_used += best_gain;
+                secondary_used -= best_gain;
+            }
+        }
+    }
+
+    return demote(Secondary, secondary_budget);
 }
 
 std::vector<std::vector<int32_t>> MoeExpertOwnership::expert_ids(Owner o) const {

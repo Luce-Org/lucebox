@@ -21,6 +21,7 @@
 #include "common/peer_access.h"
 #include "common/platform_env.h"
 #include "common/sampler.h"
+#include "common/sha1.h"
 #include "common/dspark_head.h"
 #include "pflash/pflash_compress.h"
 #include "pflash/pflash_window.h"
@@ -213,6 +214,7 @@ private:
     mutable std::atomic<bool> cancelled_{false};
 };
 
+static bool ds4_device_integrated(int device);
 static size_t ds4_device_headroom_bytes(int device);
 
 namespace {
@@ -2543,6 +2545,16 @@ bool DeepSeek4Backend::init_engram() {
 // --ds4-protected-experts ({"<layer>": [expert ids], ...}) into the weights.
 bool DeepSeek4Backend::load_routing_adjustments() {
     const size_t n = (size_t) w_.n_layer * (size_t) w_.n_expert;
+    if (routing_pinned_) {
+        if ((!pinned_router_bias_delta_.empty() && pinned_router_bias_delta_.size() != n) ||
+            (!pinned_protected_experts_.empty() && pinned_protected_experts_.size() != n)) {
+            std::fprintf(stderr, "[deepseek4] pinned routing adjustments shape mismatch on reload\n");
+            return false;
+        }
+        w_.router_bias_delta = pinned_router_bias_delta_;
+        w_.protected_experts = pinned_protected_experts_;
+        return true;
+    }
     w_.router_bias_delta.clear();
     w_.protected_experts.clear();
     if (!cfg_.router_bias_path.empty()) {
@@ -2598,6 +2610,35 @@ bool DeepSeek4Backend::load_routing_adjustments() {
                 w_.protected_experts[(size_t) layer * (size_t) w_.n_expert + (size_t) expert] = 1;
             }
         }
+    }
+    pinned_router_bias_delta_ = w_.router_bias_delta;
+    pinned_protected_experts_ = w_.protected_experts;
+    routing_pinned_ = true;
+    has_routing_digest_ = !pinned_router_bias_delta_.empty() || !pinned_protected_experts_.empty();
+    if (has_routing_digest_) {
+        std::vector<uint8_t> canonical;
+        static constexpr char kTag[] = "ds4-routing-v1";
+        canonical.insert(canonical.end(), std::begin(kTag), std::end(kTag));
+        auto append_u32 = [&](uint32_t v) {
+            for (int shift = 0; shift < 32; shift += 8) {
+                canonical.push_back(static_cast<uint8_t>((v >> shift) & 0xffu));
+            }
+        };
+        append_u32(static_cast<uint32_t>(w_.n_layer));
+        append_u32(static_cast<uint32_t>(w_.n_expert));
+        append_u32(static_cast<uint32_t>(pinned_router_bias_delta_.size()));
+        for (float v : pinned_router_bias_delta_) {
+            const float norm = (v == 0.0f) ? 0.0f : v;
+            uint32_t bits = 0;
+            static_assert(sizeof(bits) == sizeof(norm));
+            std::memcpy(&bits, &norm, sizeof(bits));
+            append_u32(bits);
+        }
+        append_u32(static_cast<uint32_t>(pinned_protected_experts_.size()));
+        canonical.insert(canonical.end(),
+                         pinned_protected_experts_.begin(),
+                         pinned_protected_experts_.end());
+        sha1_hash(canonical.data(), canonical.size(), routing_content_digest_.data());
     }
     return true;
 }
@@ -2798,6 +2839,19 @@ bool DeepSeek4Backend::apply_expert_ownership(bool secondary_owner, int secondar
             }
         }
         uint64_t host_bytes = 0;
+        uint64_t host_keep = 0;
+        uint64_t avail = 0;
+        bool have_host_avail = false;
+        size_t heap = 0, total = 0, room = 0;
+        const bool secondary_integrated = secondary_gpu >= 0 && ds4_device_integrated(secondary_gpu);
+        const bool resident_unreserved = secondary_uses_unreserved_uma(secondary_gpu);
+        const bool have_heap = secondary_integrated && (resident_unreserved
+            ? ggml_backend_cuda_get_device_available_room(secondary_gpu, &heap, &total)
+            : ggml_backend_cuda_get_device_room(secondary_gpu, &heap, &total));
+        const bool have_uma = secondary_integrated && (resident_unreserved
+            ? ggml_backend_cuda_get_uma_available_room(secondary_gpu, &room)
+            : ggml_backend_cuda_get_uma_room(secondary_gpu, &room));
+        const bool have_aggregate_uma = have_heap && have_uma;
         if (secondary_gpu >= 0) {
             // An integrated secondary also holds experts in locked host memory
             // past its carve. Mixed/LUT-VQ formats reject SSD streaming, so
@@ -2806,10 +2860,22 @@ bool DeepSeek4Backend::apply_expert_ownership(bool secondary_owner, int secondar
                 ds4_has_mix_experts(w_) ? 0 : ds4_stream_cache_request_bytes();
             carve_reserve = ds4_device_headroom_bytes(secondary_gpu) + stream_cache_reserve +
                             (1ULL << 30);
-            const uint64_t avail = host_available_bytes();
-            const uint64_t keep = ds4_host_reserve_bytes(w_, cfg_.max_ctx > 0 ? cfg_.max_ctx : 8192);
-            const uint64_t host_want = avail > keep ? avail - keep : 0;
-            host_bytes = ggml_backend_cuda_set_host_spill(secondary_gpu, carve_reserve, host_want);
+            // Credit the reclaimable amdgpu TTM page pool ONLY when an integrated
+            // secondary's aggregate UMA probes both succeed so
+            // ggml_cuda_uma_tiered_capacity bounds unified RAM. Otherwise use plain
+            // conservative host availability (distinguishing known-zero from unknown).
+            have_host_avail = have_aggregate_uma
+                ? query_host_available_bytes_with_gpu_pool(avail)
+                : query_host_available_bytes(avail);
+            if (!have_host_avail) avail = 0;
+            host_keep = ds4_host_reserve_bytes(w_, cfg_.max_ctx > 0 ? cfg_.max_ctx : 8192);
+            const uint64_t host_want = avail > host_keep ? avail - host_keep : 0;
+            const uint64_t spill_used_before = ggml_backend_cuda_host_spill_bytes(secondary_gpu);
+            const uint64_t spill_req = host_want > UINT64_MAX - spill_used_before
+                ? UINT64_MAX : (spill_used_before + host_want);
+            const uint64_t gross_host_bytes =
+                ggml_backend_cuda_set_host_spill(secondary_gpu, carve_reserve, spill_req);
+            host_bytes = gross_host_bytes > spill_used_before ? (gross_host_bytes - spill_used_before) : 0;
             if (host_bytes + (1ULL << 30) < host_want) {
                 std::fprintf(stderr, "[deepseek4] device %d: only %.2f of %.2f GiB of host memory can be locked "
                              "(RLIMIT_MEMLOCK); the rest of these experts stream from the drive. Run as a "
@@ -2820,15 +2886,29 @@ bool DeepSeek4Backend::apply_expert_ownership(bool secondary_owner, int secondar
                 std::fprintf(stderr, "[deepseek4] device %d: experts past the carve (keeping %.2f GiB free) "
                              "go to locked host memory, up to %.2f GiB (%.2f GiB available, %.2f GiB kept)\n",
                              secondary_gpu, carve_reserve / 1073741824.0, host_bytes / 1073741824.0,
-                             avail / 1073741824.0, keep / 1073741824.0);
+                             avail / 1073741824.0, host_keep / 1073741824.0);
             }
         }
-        uint64_t capacity = (free_bytes > carve_reserve ? free_bytes - carve_reserve : 0) + host_bytes;
-        size_t heap = 0, total = 0, room = 0;
-        if (secondary_gpu >= 0 && ggml_backend_cuda_get_device_room(secondary_gpu, &heap, &total) &&
-            ggml_backend_cuda_get_uma_room(secondary_gpu, &room)) {
-            capacity = ggml_cuda_uma_tiered_capacity(heap > carve_reserve ? heap - carve_reserve : 0, host_bytes,
-                                                     room > carve_reserve ? room - carve_reserve : 0);
+        const uint64_t dev_net = free_bytes > carve_reserve ? free_bytes - carve_reserve : 0;
+        uint64_t capacity = dev_net + host_bytes;
+        if (have_aggregate_uma) {
+            // When using unreserved UMA room (no 1/16 managed reserve), keep at
+            // least `max(carve_reserve, host_keep)` free on aggregate unified RAM
+            // so RAM-backed hipMalloc allocations cannot consume the host reserve.
+            const uint64_t room_reserve = resident_unreserved
+                ? std::max(carve_reserve, host_keep) : carve_reserve;
+            capacity = ggml_cuda_uma_tiered_capacity(
+                heap > room_reserve ? heap - room_reserve : 0,
+                host_bytes,
+                room > room_reserve ? room - room_reserve : 0);
+        } else if (secondary_integrated && have_host_avail) {
+            // Integrated secondary fallback without aggregate UMA room probes:
+            // device GTT and host memory overlap the same physical RAM, so never
+            // sum them past conservative available RAM (including known-zero avail)
+            // minus the larger reserve. Discrete secondaries keep independent VRAM.
+            const uint64_t fallback_reserve = std::max(carve_reserve, host_keep);
+            const uint64_t conservative_cap = avail > fallback_reserve ? (avail - fallback_reserve) : 0;
+            capacity = std::min(capacity, conservative_cap);
         }
         secondary_budget = capacity > lut_overhead ? (capacity - lut_overhead) : 0;
     }
@@ -2884,7 +2964,8 @@ bool DeepSeek4Backend::apply_expert_ownership(bool secondary_owner, int secondar
     const char * usage_path = ds4_usage_profile_path();
     const bool have_usage = usage_path && *usage_path && MoeHybridRoutingStats::load_csv(usage_path, usage, &err);
     if (!own.fit_budgets_exact(per_expert_bytes, primary_budget_for_experts, secondary_budget,
-                               have_usage ? &usage : nullptr, &err)) {
+                               have_usage ? &usage : nullptr, &err,
+                               /*promote_to_primary=*/!cluster_ && ds4_has_mix_experts(w_))) {
         std::fprintf(stderr, "[deepseek4] expert ownership: %s\n", err.c_str());
         return false;
     }
@@ -2930,9 +3011,9 @@ bool DeepSeek4Backend::apply_expert_ownership(bool secondary_owner, int secondar
     std::fprintf(stderr,
                  "[deepseek4] expert ownership: primary %d experts %.2f GiB (budget %.2f GiB), "
                  "secondary %d experts %.2f GiB (budget %.2f GiB), streamed %d experts %.2f GiB\n",
-                 own.count(O::Primary), gib(own.bytes(O::Primary, expert_bytes)), gib(primary_budget),
-                 own.count(O::Secondary), gib(own.bytes(O::Secondary, expert_bytes)), gib(secondary_budget),
-                 own.count(O::Stream), gib(own.bytes(O::Stream, expert_bytes)));
+                 own.count(O::Primary), gib(own.bytes_exact(O::Primary, per_expert_bytes)), gib(primary_budget),
+                 own.count(O::Secondary), gib(own.bytes_exact(O::Secondary, per_expert_bytes)), gib(secondary_budget),
+                 own.count(O::Stream), gib(own.bytes_exact(O::Stream, per_expert_bytes)));
     std::fprintf(stderr, "[deepseek4] expert ownership from %s; demotions ranked by %s\n",
                  cfg_.expert_placement_path.empty() ? "the uniform placement" : cfg_.expert_placement_path.c_str(),
                  have_usage ? usage_path : "layer balance");
@@ -3917,6 +3998,121 @@ bool DeepSeek4Backend::init_streamed_expert_tier() {
 // On an integrated GPU that matters, since its free memory is the system's,
 // which the model that ran meanwhile may have taken some of.
 // False when a device is below its limit.
+bool DeepSeek4Backend::secondary_uses_unreserved_uma(int device) const {
+    if (device < 0 || !ds4_has_mix_experts(w_) || !ds4_device_integrated(device)) {
+        return false;
+    }
+    // Only bypass the 1/16 managed-buffer reserve when per-layer cold expert
+    // allocations stay on hipMalloc/host-spill (not hipMallocManaged).
+    size_t max_layer_bytes = 0;
+    for (int il = 0; il < w_.n_layer; ++il) {
+        const uint64_t lb = layer_expert_bytes(w_.layers[(size_t) il], w_.n_expert) *
+                            static_cast<uint64_t>(std::max(1, w_.n_expert));
+        if (lb > max_layer_bytes) max_layer_bytes = static_cast<size_t>(lb);
+    }
+    return !ggml_backend_cuda_will_use_managed_memory(device, max_layer_bytes);
+}
+
+size_t DeepSeek4Backend::resident_snapshot_bytes() const {
+    size_t total = 0;
+    for (int i = 0; i < PREFIX_SLOTS; ++i) {
+        if (snapshots_[i].buf) {
+            total += ggml_backend_buffer_get_size(snapshots_[i].buf);
+        }
+        total += (snapshot_aux_[i].last_logits.capacity() +
+                  snapshot_aux_[i].spec_feat_window.capacity()) * sizeof(float);
+        total += snapshot_aux_[i].tokens.capacity() * sizeof(int32_t);
+    }
+    if (batch_engine_) {
+        total += batch_engine_->checkpoint_resident_bytes();
+    }
+    return total;
+}
+
+size_t DeepSeek4Backend::live_snapshot_spare_bytes() const {
+    const int secondary_mem_device =
+        (stream_cache_device_ >= 0 && stream_cache_device_ != cfg_.device.gpu)
+            ? stream_cache_device_
+            : (expert_gpu_same_runtime_ && expert_gpu_ >= 0 && expert_gpu_ != cfg_.device.gpu
+                   ? expert_gpu_ : -1);
+    if (!moe_hybrid_ || secondary_mem_device < 0 || !ds4_device_integrated(secondary_mem_device)) {
+        return SIZE_MAX;
+    }
+    // On an integrated secondary (e.g. 128 GB Strix Halo), CPU prefix snapshots,
+    // secondary prefill scratch, and the OS all draw from the same unified RAM.
+    // Keep serving headroom floor (headroom/2 = 2 GiB) + secondary prefill scratch + 1 GiB OS margin.
+    const int max_ctx = cfg_.max_ctx > 0 ? cfg_.max_ctx : 8192;
+    const int chunk = std::max({1, hybrid_prefill_chunk_cap_, hybrid_early_context_chunk_cap_,
+                                cfg_.chunk > 0 ? cfg_.chunk : w_.n_swa});
+    const HybridPrefillScratch scratch = hybrid_prefill_scratch_per_token(w_, max_ctx, chunk);
+    const size_t secondary_prefill_bytes = static_cast<size_t>(chunk) * scratch.second;
+    const size_t min_keep =
+        ds4_device_headroom_bytes(secondary_mem_device) / 2 + secondary_prefill_bytes + (1ULL << 30);
+
+    size_t dev_free = 0, dev_total = 0;
+    const bool have_dev = secondary_uses_unreserved_uma(secondary_mem_device)
+        ? ggml_backend_cuda_get_device_available_room(secondary_mem_device, &dev_free, &dev_total)
+        : ggml_backend_cuda_get_device_room(secondary_mem_device, &dev_free, &dev_total);
+    if (have_dev) {
+        const size_t dev_spare = dev_free > min_keep ? (dev_free - min_keep) : 0;
+        uint64_t host_avail = 0;
+        if (query_host_available_bytes_with_gpu_pool(host_avail)) {
+            const size_t host_spare = host_avail > min_keep ? static_cast<size_t>(host_avail - min_keep) : 0;
+            return std::min(dev_spare, host_spare);
+        }
+        return dev_spare;
+    }
+    // Fallback when device room probe is unavailable: do not credit GPU pool.
+    uint64_t host_avail = 0;
+    if (query_host_available_bytes(host_avail)) {
+        return host_avail > min_keep ? static_cast<size_t>(host_avail - min_keep) : 0;
+    }
+    return 0;
+}
+
+size_t DeepSeek4Backend::snapshot_allowance_bytes() const {
+    const int secondary_mem_device =
+        (stream_cache_device_ >= 0 && stream_cache_device_ != cfg_.device.gpu)
+            ? stream_cache_device_
+            : (expert_gpu_same_runtime_ && expert_gpu_ >= 0 && expert_gpu_ != cfg_.device.gpu
+                   ? expert_gpu_ : -1);
+    if (!moe_hybrid_ || secondary_mem_device < 0 || !ds4_device_integrated(secondary_mem_device)) {
+        return SIZE_MAX;
+    }
+    // Total snapshot bytes admitted (matching ModelBackend::snapshot_allowance_bytes
+    // contract): current free memory + already-held DS4 snapshots minus min_keep.
+    const int max_ctx = cfg_.max_ctx > 0 ? cfg_.max_ctx : 8192;
+    const int chunk = std::max({1, hybrid_prefill_chunk_cap_, hybrid_early_context_chunk_cap_,
+                                cfg_.chunk > 0 ? cfg_.chunk : w_.n_swa});
+    const HybridPrefillScratch scratch = hybrid_prefill_scratch_per_token(w_, max_ctx, chunk);
+    const size_t secondary_prefill_bytes = static_cast<size_t>(chunk) * scratch.second;
+    const size_t min_keep =
+        ds4_device_headroom_bytes(secondary_mem_device) / 2 + secondary_prefill_bytes + (1ULL << 30);
+    const size_t held = resident_snapshot_bytes();
+    const auto total_allowance = [&](uint64_t free_b) -> size_t {
+        const uint64_t sum = free_b > UINT64_MAX - held ? UINT64_MAX : (free_b + held);
+        return sum > min_keep ? static_cast<size_t>(sum - min_keep) : 0;
+    };
+
+    size_t dev_free = 0, dev_total = 0;
+    const bool have_dev = secondary_uses_unreserved_uma(secondary_mem_device)
+        ? ggml_backend_cuda_get_device_available_room(secondary_mem_device, &dev_free, &dev_total)
+        : ggml_backend_cuda_get_device_room(secondary_mem_device, &dev_free, &dev_total);
+    if (have_dev) {
+        const size_t dev_allow = total_allowance(dev_free);
+        uint64_t host_avail = 0;
+        if (query_host_available_bytes_with_gpu_pool(host_avail)) {
+            return std::min(dev_allow, total_allowance(host_avail));
+        }
+        return dev_allow;
+    }
+    uint64_t host_avail = 0;
+    if (query_host_available_bytes(host_avail)) {
+        return total_allowance(host_avail);
+    }
+    return 0;
+}
+
 bool DeepSeek4Backend::log_device_memory(const char * when, bool expert_tier_serving) const {
     const int secondary_mem_device =
         (stream_cache_device_ >= 0 && stream_cache_device_ != cfg_.device.gpu)
@@ -3930,7 +4126,11 @@ bool DeepSeek4Backend::log_device_memory(const char * when, bool expert_tier_ser
     bool ok = true;
     for (int device : devices) {
         size_t free_b = 0, total_b = 0;
-        ggml_backend_cuda_get_device_room(device, &free_b, &total_b);
+        if (device == secondary_mem_device && secondary_uses_unreserved_uma(device)) {
+            ggml_backend_cuda_get_device_available_room(device, &free_b, &total_b);
+        } else {
+            ggml_backend_cuda_get_device_room(device, &free_b, &total_b);
+        }
         const size_t headroom = ds4_device_headroom_bytes(device);
         const bool serving = when || (expert_tier_serving && device == expert_gpu_ && device != cfg_.device.gpu);
         const size_t need = serving ? headroom / 2 : headroom;
@@ -3956,7 +4156,21 @@ bool DeepSeek4Backend::check_device_headroom(bool expert_tier_serving) const {
         : (expert_gpu_same_runtime_ && expert_gpu_ >= 0 ? expert_gpu_ : -1);
     const size_t locked = secondary_mem_device >= 0 ? ggml_backend_cuda_host_spill_bytes(secondary_mem_device) : 0;
     if (locked > 0) {
-        const uint64_t avail = host_available_bytes();
+        bool have_aggregate_uma = false;
+        if (secondary_mem_device >= 0 && ds4_device_integrated(secondary_mem_device)) {
+            size_t heap_b = 0, total_b = 0, room_b = 0;
+            const bool unreserved = secondary_uses_unreserved_uma(secondary_mem_device);
+            const bool have_heap = unreserved
+                ? ggml_backend_cuda_get_device_available_room(secondary_mem_device, &heap_b, &total_b)
+                : ggml_backend_cuda_get_device_room(secondary_mem_device, &heap_b, &total_b);
+            const bool have_uma = unreserved
+                ? ggml_backend_cuda_get_uma_available_room(secondary_mem_device, &room_b)
+                : ggml_backend_cuda_get_uma_room(secondary_mem_device, &room_b);
+            have_aggregate_uma = have_heap && have_uma;
+        }
+        const uint64_t avail = have_aggregate_uma
+            ? host_available_bytes_with_gpu_pool()
+            : host_available_bytes();
         // Beside a kept tier nothing new is locked: the serving limit, as on the device.
         const uint64_t need = expert_tier_serving ? 2ULL << 30 : 4ULL << 30;
         std::fprintf(stderr, "[deepseek4] host memory: %.2f GiB available beside %.2f GiB of locked experts "
@@ -4035,9 +4249,21 @@ bool DeepSeek4Backend::size_hybrid_prefill_chunk() {
     const int chunk = std::max(1, cfg_.chunk > 0 ? cfg_.chunk : w_.n_swa);
     const int max_ctx = cfg_.max_ctx > 0 ? cfg_.max_ctx : 8192;
     const HybridPrefillScratch per_token = hybrid_prefill_scratch_per_token(w_, max_ctx, chunk);
-    const auto fit = [this](int device, size_t bytes, size_t fixed) {
+    const int secondary_mem_device =
+        (stream_cache_device_ >= 0 && stream_cache_device_ != cfg_.device.gpu)
+            ? stream_cache_device_
+            : (expert_gpu_same_runtime_ && expert_gpu_ >= 0 && expert_gpu_ != cfg_.device.gpu
+                   ? expert_gpu_ : -1);
+    const auto query_device_free = [&](int device, size_t * free_b, size_t * total_b) {
+        if (device == secondary_mem_device && secondary_uses_unreserved_uma(device)) {
+            ggml_backend_cuda_get_device_available_room(device, free_b, total_b);
+        } else {
+            ggml_backend_cuda_get_device_room(device, free_b, total_b);
+        }
+    };
+    const auto fit = [this, &query_device_free](int device, size_t bytes, size_t fixed) {
         size_t free_b = 0, total_b = 0;
-        ggml_backend_cuda_get_device_room(device, &free_b, &total_b);
+        query_device_free(device, &free_b, &total_b);
         if (device == cfg_.device.gpu) free_b += prefill_sizing_extra_free_;
         return hybrid_prefill_fit_tokens(free_b, ds4_device_headroom_bytes(device) / 2 + fixed, bytes);
     };
@@ -4045,7 +4271,7 @@ bool DeepSeek4Backend::size_hybrid_prefill_chunk() {
         // A context the smallest chunk cannot prefill at its end is refused
         // at load rather than failing an allocation in the middle of a prompt.
         size_t free_b = 0, total_b = 0;
-        ggml_backend_cuda_get_device_room(cfg_.device.gpu, &free_b, &total_b);
+        query_device_free(cfg_.device.gpu, &free_b, &total_b);
         const size_t keep = ds4_device_headroom_bytes(cfg_.device.gpu) / 2 + per_token.target_fixed;
         const size_t smallest = 64 * per_token.target;
         if (free_b < keep + smallest) {
@@ -4057,14 +4283,9 @@ bool DeepSeek4Backend::size_hybrid_prefill_chunk() {
         }
     }
     int tokens = fit(cfg_.device.gpu, per_token.target, per_token.target_fixed);
-    const int secondary_mem_device =
-        (stream_cache_device_ >= 0 && stream_cache_device_ != cfg_.device.gpu)
-            ? stream_cache_device_
-            : (expert_gpu_same_runtime_ && expert_gpu_ >= 0 && expert_gpu_ != cfg_.device.gpu
-                   ? expert_gpu_ : -1);
     if (secondary_mem_device >= 0) {
         size_t free_b = 0, total_b = 0;
-        ggml_backend_cuda_get_device_room(secondary_mem_device, &free_b, &total_b);
+        query_device_free(secondary_mem_device, &free_b, &total_b);
         const size_t keep = ds4_device_headroom_bytes(secondary_mem_device) / 2;
         if (free_b < keep + 64 * per_token.second) {
             std::fprintf(stderr,
@@ -6729,6 +6950,25 @@ bool DeepSeek4Backend::snapshot_save(int slot) {
         return false;
     }
 
+    const size_t token_bytes =
+        (!cache_has_images_ && live_tokens_valid_ &&
+         (int) live_tokens_.size() >= cache_.cur_pos)
+            ? (size_t) cache_.cur_pos * sizeof(int32_t) : 0;
+    const size_t need_bytes = snapshot_bytes_estimate(cache_.cur_pos) + token_bytes;
+    const size_t old_bytes =
+        (snapshots_[slot].buf ? ggml_backend_buffer_get_size(snapshots_[slot].buf) : 0) +
+        (snapshot_aux_[slot].last_logits.capacity() +
+         snapshot_aux_[slot].spec_feat_window.capacity()) * sizeof(float) +
+        snapshot_aux_[slot].tokens.capacity() * sizeof(int32_t);
+    const size_t net_need = need_bytes > old_bytes ? (need_bytes - old_bytes) : 0;
+    const size_t spare = live_snapshot_spare_bytes();
+    if (spare != SIZE_MAX && net_need > spare) {
+        std::fprintf(stderr,
+                     "[deepseek4] snapshot skipped slot=%d pos=%d: need=%zu old=%zu spare=%zu\n",
+                     slot, cache_.cur_pos, need_bytes, old_bytes, spare);
+        return false;
+    }
+
     snapshot_free(slot);
 
     // Host-side decode state travels inside the snapshot context as well, so
@@ -6752,14 +6992,18 @@ bool DeepSeek4Backend::snapshot_save(int slot) {
     try {
         auto & aux = snapshot_aux_[slot];
         aux.last_logits = last_logits_;
+        aux.last_logits.shrink_to_fit();
         aux.spec_feat_window = std::move(feat_tail);
+        aux.spec_feat_window.shrink_to_fit();
         aux.gen = next_snap_gen_++;
         aux.has_images = cache_has_images_;
         if (!cache_has_images_ && live_tokens_valid_ && (int) live_tokens_.size() >= cache_.cur_pos) {
-            aux.tokens.assign(live_tokens_.begin(), live_tokens_.begin() + cache_.cur_pos);
+            std::vector<int32_t>(live_tokens_.begin(), live_tokens_.begin() + cache_.cur_pos)
+                .swap(aux.tokens);
+            aux.tokens.shrink_to_fit();
             aux.has_tokens = true;
         } else {
-            aux.tokens.clear();
+            std::vector<int32_t>().swap(aux.tokens);
             aux.has_tokens = false;
         }
         live_source_gen_ = aux.gen;
@@ -6826,7 +7070,9 @@ static size_t ds4_declared_snapshot_bytes(const DeepSeek4Cache & cache, const De
 
 size_t DeepSeek4Backend::staged_checkpoint_bytes(int tokens) const {
     if (!cfg_.paged_attention || !cache_.ctx || !snap_backend_ || tokens <= 0) return 0;
-    return ds4_declared_snapshot_bytes(cache_, w_, snap_backend_, tokens, nullptr);
+    const size_t buf_bytes = ds4_declared_snapshot_bytes(cache_, w_, snap_backend_, tokens, nullptr);
+    const size_t clamped_tokens = static_cast<size_t>(std::min(tokens, std::max(0, cache_.max_ctx)));
+    return buf_bytes ? (buf_bytes + clamped_tokens * sizeof(int32_t)) : 0;
 }
 
 size_t DeepSeek4Backend::staged_checkpoint_state_bytes() const {
@@ -6846,6 +7092,12 @@ size_t DeepSeek4Backend::snapshot_state_bytes_estimate(int tokens) const {
 
 bool DeepSeek4Backend::snapshot_drop_kv(int slot) {
     if (cluster_ || cfg_.paged_attention || !snapshot_used(slot)) return false;
+    // Compaction allocates the state-only buffer before freeing the full snapshot.
+    const size_t state_buf_bytes = snapshot_bytes(snapshots_[slot].cur_pos, /*rows=*/false);
+    const size_t spare = live_snapshot_spare_bytes();
+    if (spare != SIZE_MAX && state_buf_bytes > spare) {
+        return false;
+    }
     return deepseek4_snapshot_drop_rows(snapshots_[slot]);
 }
 
@@ -6968,6 +7220,24 @@ ModelBackend::SnapshotRef DeepSeek4Backend::snapshot_ref(int slot) const {
     return ref;
 }
 
+OwnedSnapshot DeepSeek4Backend::snapshot_detach(int slot) {
+    if (cfg_.paged_attention || !snapshot_used(slot)) return {};
+    auto & snap = snapshots_[slot];
+    if (snap.state_only || !snap.owns_storage ||
+        !snap.meta_snap || !snap.last_logits_snap || !snap.spec_feat_snap) {
+        snapshot_free(slot);
+        return {};
+    }
+    // Zero-copy transfer of the host ggml context and buffer out of the slot.
+    OwnedSnapshot out(snap.ctx, snap.buf, snap.cur_pos, -1);
+    snap.ctx = nullptr;
+    snap.buf = nullptr;
+    snap.owns_storage = false;
+    snap = DeepSeek4Snapshot{};
+    snapshot_aux_[slot] = SnapshotAux{};
+    return out;
+}
+
 bool DeepSeek4Backend::snapshot_adopt(int slot, ggml_context * ctx,
                                       ggml_backend_buffer_t buf, int cur_pos,
                                       int32_t last_tok) {
@@ -6998,6 +7268,25 @@ bool DeepSeek4Backend::snapshot_adopt(int slot, ggml_context * ctx,
     std::string why;
     if (!deepseek4_snapshot_validate(w_, have_cache ? cache_.max_ctx : 0, snap, &why)) {
         return reject(why);
+    }
+
+    const size_t new_buf_bytes = ggml_backend_buffer_get_size(buf);
+    const size_t old_slot_bytes =
+        (snapshots_[slot].buf ? ggml_backend_buffer_get_size(snapshots_[slot].buf) : 0) +
+        (snapshot_aux_[slot].last_logits.capacity() +
+         snapshot_aux_[slot].spec_feat_window.capacity()) * sizeof(float) +
+        snapshot_aux_[slot].tokens.capacity() * sizeof(int32_t);
+    const size_t new_aux_bytes =
+        ((size_t) info.n_vocab + (size_t) info.n_spec_feat) * sizeof(float);
+    const size_t spare = live_snapshot_spare_bytes();
+    if (spare != SIZE_MAX) {
+        const size_t allow = snapshot_allowance_bytes();
+        const size_t existing_other = resident_snapshot_bytes() - old_slot_bytes;
+        if (allow == 0 || new_aux_bytes > spare ||
+            (new_buf_bytes > old_slot_bytes && spare == 0) ||
+            existing_other + new_aux_bytes > allow) {
+            return reject("snapshot headroom exhausted");
+        }
     }
 
     SnapshotAux aux;

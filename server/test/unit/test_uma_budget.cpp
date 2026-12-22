@@ -362,3 +362,54 @@ TEST_CASE(UmaBudget, cgroup_limit_without_usage_still_bounds_the_room) {
     fs::remove_all(root);
 }
 #endif // defined(__linux__)
+
+// Regression for 128 GB Lucebox (LB0-006) loading resident LuceDS41-128G after
+// another model exits: 68.11 GiB MemAvailable + ~47 GiB in the AMD TTM page pool
+// must credit the pool and avoid double-subtracting the 1/16 managed-buffer
+// reserve on top of the explicit 5 GiB carve_reserve.
+TEST_CASE(UmaBudget, resident_mix_128gb_credits_ttm_pool_without_double_reserve) {
+    // 122.8 GiB MemTotal; 75.6 GiB attributed (68.11 GiB MemAvailable + 7.5 GiB active)
+    // leaving 47.2 GiB unattributed in the reclaimable TTM page pool (0 live GPU GTT).
+    const char * meminfo =
+        "MemTotal:       128765132 kB\n"
+        "MemFree:         66000000 kB\n"
+        "MemAvailable:    71422840 kB\n"
+        "Cached:           5422840 kB\n"
+        "AnonPages:        6500000 kB\n"
+        "Slab:             1342292 kB\n"
+        "HugePages_Total:        0\n"
+        "Hugepagesize:        2048 kB\n";
+    const uint64_t live_gpu = 0;
+    uint64_t avail_with_pool = 0;
+    CHECK_TRUE(ggml_cuda_uma_available_bytes(meminfo, &live_gpu, nullptr, &avail_with_pool));
+    // With the TTM pool credited (~46.2 GiB after the 1 GiB driver margin),
+    // available RAM is ~114.3 GiB rather than 68.11 GiB.
+    CHECK_TRUE(avail_with_pool > 113 * (uint64_t) GiB);
+
+    constexpr uint64_t carve_reserve = 5 * (uint64_t) GiB;
+    constexpr uint64_t host_keep = 6 * (uint64_t) GiB + (576ULL << 20);  // ~6.56 GiB ds4_host_reserve_bytes
+    const uint64_t room_reserve = carve_reserve > host_keep ? carve_reserve : host_keep;
+    constexpr uint64_t need_secondary = 106 * (uint64_t) GiB + (800ULL << 20);  // 106.78 GiB
+    const uint64_t unreserved_room = ggml_cuda_uma_room_bytes(512ULL << 20, 0, avail_with_pool);
+    const uint64_t resident_cap = ggml_cuda_uma_tiered_capacity(
+        unreserved_room - room_reserve, avail_with_pool - host_keep,
+        unreserved_room - room_reserve);
+    CHECK_TRUE(resident_cap >= need_secondary);
+
+    // Tight box (111.5 GiB available + 0.5 GiB carve = 112.0 GiB) keeps full
+    // 6.56 GiB host reserve free (105.44 GiB < 106.78 GiB) so RAM-backed hipMalloc
+    // cannot erode serving headroom.
+    const uint64_t tight_room = ggml_cuda_uma_room_bytes(512ULL << 20, 0, 111 * (uint64_t) GiB + (512ULL << 20));
+    const uint64_t tight_cap = ggml_cuda_uma_tiered_capacity(
+        tight_room - room_reserve, 111 * (uint64_t) GiB + (512ULL << 20) - host_keep,
+        tight_room - room_reserve);
+    CHECK_TRUE(tight_cap < need_secondary);
+
+    // Without aggregate UMA room probes (e.g. LUCE_HIP_UMA_RAM_CHECK=0 or transient probe failure),
+    // fallback must NOT credit the GPU TTM pool and must NOT sum overlapping GTT + host RAM.
+    uint64_t avail_no_pool = 0;
+    CHECK_TRUE(ggml_cuda_uma_available_bytes(meminfo, nullptr, nullptr, &avail_no_pool));
+    CHECK_TRUE(avail_no_pool < 70 * (uint64_t) GiB);
+    const uint64_t fallback_cap = avail_no_pool > room_reserve ? (avail_no_pool - room_reserve) : 0;
+    CHECK_TRUE(fallback_cap < 64 * (uint64_t) GiB);
+}
