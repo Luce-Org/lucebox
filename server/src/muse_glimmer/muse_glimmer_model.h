@@ -54,14 +54,24 @@ struct MuseGlimmerLayer {
     bool          is_swa         = false;    // sliding-window layer
 };
 
+struct MuseGlimmerShardSpec {
+    ggml_backend_t backend     = nullptr;
+    int            layer_begin = 0;
+    int            layer_end   = 0;
+};
+
 struct MuseGlimmerWeights {
-    // Raw ownership: ctx/buf/embed_mmap are released only by
-    // free_muse_glimmer_model(); never move-assign over a live instance
-    // without freeing it first (park/unpark does this via the free call).
-    ggml_context *        ctx     = nullptr;
-    ggml_context *        stack_ctx = nullptr;  // owns the stacked weight aliases
-    ggml_backend_t        backend = nullptr;
-    ggml_backend_buffer_t buf     = nullptr;
+    // Raw ownership: shard_ctxs/shard_bufs/shard_stack_ctxs/embed_mmap are
+    // released only by free_muse_glimmer_model(); never move-assign over a live
+    // instance without freeing it first (park/unpark does this via free).
+    // ctx/stack_ctx/buf/backend alias the last shard (which owns output/out_norm).
+    ggml_context *        ctx       = nullptr;
+    ggml_context *        stack_ctx = nullptr;
+    ggml_backend_t        backend   = nullptr;
+    ggml_backend_buffer_t buf       = nullptr;
+    std::vector<ggml_context *>        shard_ctxs;
+    std::vector<ggml_context *>        shard_stack_ctxs;
+    std::vector<ggml_backend_buffer_t> shard_bufs;
     ggml_type             weight_type  = GGML_TYPE_BF16;
     ggml_type             compute_type = GGML_TYPE_BF16;
 
@@ -97,9 +107,15 @@ struct MuseGlimmerWeights {
     int   image_end_id   = -1;
 };
 
+int  read_muse_glimmer_layer_count(const std::string & gguf_path);
+
 bool load_muse_glimmer_model(const std::string & gguf_path,
                              ggml_backend_t backend,
                              MuseGlimmerWeights & out);
+
+bool load_muse_glimmer_model_sharded(const std::string & gguf_path,
+                                     const std::vector<MuseGlimmerShardSpec> & shards,
+                                     MuseGlimmerWeights & out);
 
 void free_muse_glimmer_model(MuseGlimmerWeights & w);
 

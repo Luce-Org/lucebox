@@ -104,11 +104,41 @@ bool copy_tensor_from_file(gguf_context * gctx, const char * name,
 
 } // namespace
 
+int read_muse_glimmer_layer_count(const std::string & path) {
+    gguf_init_params iparams{ /*no_alloc=*/ true, /*ctx=*/ nullptr };
+    gguf_context * gctx = gguf_init_from_file(path.c_str(), iparams);
+    if (!gctx) return 0;
+    int n_layer = 52;
+    for (const char * k : {"muse_glimmer.block_count", "muse-glimmer.block_count"}) {
+        const int idx = gguf_find_key(gctx, k);
+        if (idx >= 0) {
+            n_layer = (int)gguf_get_val_u32(gctx, idx);
+            break;
+        }
+    }
+    gguf_free(gctx);
+    return n_layer;
+}
+
 bool load_muse_glimmer_model(const std::string & path,
                              ggml_backend_t backend,
                              MuseGlimmerWeights & out) {
-    out.backend = backend;
-    const BackendPrecisionPolicy precision = select_drafter_precision_policy(backend);
+    std::vector<MuseGlimmerShardSpec> single(1);
+    single[0].backend = backend;
+    single[0].layer_begin = 0;
+    single[0].layer_end = 0;
+    return load_muse_glimmer_model_sharded(path, single, out);
+}
+
+bool load_muse_glimmer_model_sharded(const std::string & path,
+                                     const std::vector<MuseGlimmerShardSpec> & shards_in,
+                                     MuseGlimmerWeights & out) {
+    if (shards_in.empty()) {
+        set_last_error("Muse Glimmer: no shards provided");
+        return false;
+    }
+    out.backend = shards_in.back().backend;
+    const BackendPrecisionPolicy precision = select_drafter_precision_policy(out.backend);
     // Activations are always F32 in this backend; compute_type only selects
     // the K/V cache precision. F16 matches llama.cpp's default KV cache and
     // avoids BF16 attention drift across 52 layers.
@@ -200,68 +230,126 @@ bool load_muse_glimmer_model(const std::string & path,
     }
 
     const int n_layer = out.n_layer;
+    std::vector<MuseGlimmerShardSpec> shards = shards_in;
+    if (shards.size() == 1 && shards[0].layer_begin == 0 && shards[0].layer_end <= 0) {
+        shards[0].layer_end = n_layer;
+    }
+    const size_t n_shards = shards.size();
+    for (size_t si = 0; si < n_shards; ++si) {
+        if (!shards[si].backend ||
+            shards[si].layer_begin < 0 || shards[si].layer_end > n_layer ||
+            shards[si].layer_begin >= shards[si].layer_end) {
+            set_last_error("Muse Glimmer: invalid shard layer range");
+            gguf_free(gctx);
+            return false;
+        }
+        if (si == 0 && shards[si].layer_begin != 0) {
+            set_last_error("Muse Glimmer: first shard must start at layer 0");
+            gguf_free(gctx);
+            return false;
+        }
+        if (si > 0 && shards[si].layer_begin != shards[si - 1].layer_end) {
+            set_last_error("Muse Glimmer: shard layer ranges must be contiguous");
+            gguf_free(gctx);
+            return false;
+        }
+    }
+    if (shards.back().layer_end != n_layer) {
+        set_last_error("Muse Glimmer: last shard must cover all layers");
+        gguf_free(gctx);
+        return false;
+    }
+
     const int n_tensors_per_layer = 14;
-    const int total_tensors = 3 + n_layer * n_tensors_per_layer;
-
-    ggml_init_params ip{};
-    ip.mem_size = ggml_tensor_overhead() * total_tensors + 16 * 1024;
-    ip.no_alloc = true;
-    out.ctx = ggml_init(ip);
-
     const int n_embd = out.n_embd;
     const int n_ff   = out.n_ff;
     const int q_dim  = out.n_head * out.head_dim;
     const int kv_dim = out.n_head_kv * out.head_dim;
 
-    out.out_norm = ggml_new_tensor_1d(out.ctx, GGML_TYPE_F32, n_embd);
-    out.output   = ggml_new_tensor_2d(out.ctx, weight_type_for("output.weight"), n_embd, out.n_vocab);
-    ggml_set_name(out.out_norm, "output_norm.weight");
-    ggml_set_name(out.output,   "output.weight");
-
+    out.shard_ctxs.assign(n_shards, nullptr);
+    out.shard_stack_ctxs.assign(n_shards, nullptr);
+    out.shard_bufs.assign(n_shards, nullptr);
     out.layers.resize(n_layer);
+
+    auto cleanup_allocs = [&]() {
+        free_muse_glimmer_model(out);
+    };
+
     char tnm[128];
-    for (int il = 0; il < n_layer; ++il) {
-        auto & L = out.layers[il];
-        L.attn_norm      = ggml_new_tensor_1d(out.ctx, GGML_TYPE_F32, n_embd);
-        L.attn_post_norm = ggml_new_tensor_1d(out.ctx, GGML_TYPE_F32, n_embd);
-        std::snprintf(tnm, sizeof(tnm), "blk.%d.attn_q.weight", il);
-        L.wq        = ggml_new_tensor_2d(out.ctx, weight_type_for(tnm), n_embd, q_dim);
-        // Keep wqkv_gate adjacent to wq in the weight buffer: the graph runs
-        // the Q||gate pair as one stacked GEMM when the backend allows it
-        // (ggml_backend_cuda_row_stack_inexact).
-        std::snprintf(tnm, sizeof(tnm), "blk.%d.attn_gate.weight", il);
-        L.wqkv_gate = ggml_new_tensor_2d(out.ctx, weight_type_for(tnm), n_embd, q_dim);
-        std::snprintf(tnm, sizeof(tnm), "blk.%d.attn_k.weight", il);
-        L.wk        = ggml_new_tensor_2d(out.ctx, weight_type_for(tnm), n_embd, kv_dim);
-        std::snprintf(tnm, sizeof(tnm), "blk.%d.attn_v.weight", il);
-        L.wv        = ggml_new_tensor_2d(out.ctx, weight_type_for(tnm), n_embd, kv_dim);
-        std::snprintf(tnm, sizeof(tnm), "blk.%d.attn_output.weight", il);
-        L.wo        = ggml_new_tensor_2d(out.ctx, weight_type_for(tnm), q_dim, n_embd);
-        L.q_norm    = ggml_new_tensor_1d(out.ctx, GGML_TYPE_F32, out.head_dim);
-        L.k_norm    = ggml_new_tensor_1d(out.ctx, GGML_TYPE_F32, out.head_dim);
-        L.ffn_norm      = ggml_new_tensor_1d(out.ctx, GGML_TYPE_F32, n_embd);
-        L.ffn_post_norm = ggml_new_tensor_1d(out.ctx, GGML_TYPE_F32, n_embd);
-        std::snprintf(tnm, sizeof(tnm), "blk.%d.ffn_gate.weight", il);
-        L.ffn_gate = ggml_new_tensor_2d(out.ctx, weight_type_for(tnm), n_embd, n_ff);
-        std::snprintf(tnm, sizeof(tnm), "blk.%d.ffn_up.weight", il);
-        L.ffn_up   = ggml_new_tensor_2d(out.ctx, weight_type_for(tnm), n_embd, n_ff);
-        std::snprintf(tnm, sizeof(tnm), "blk.%d.ffn_down.weight", il);
-        L.ffn_down = ggml_new_tensor_2d(out.ctx, weight_type_for(tnm), n_ff, n_embd);
-        // Hybrid SWA: full attention every swa_pattern-th layer (il%4==3).
-        L.is_swa = (il % out.swa_pattern) != (out.swa_pattern - 1);
+    for (size_t si = 0; si < n_shards; ++si) {
+        const bool is_last = (si + 1 == n_shards);
+        const int sh_layers = shards[si].layer_end - shards[si].layer_begin;
+        const int total_tensors = (is_last ? 3 : 0) + sh_layers * n_tensors_per_layer;
+
+        ggml_init_params ip{};
+        ip.mem_size = ggml_tensor_overhead() * (size_t)total_tensors + 16 * 1024;
+        ip.no_alloc = true;
+        ggml_context * sctx = ggml_init(ip);
+        if (!sctx) {
+            set_last_error("ggml_init failed for Muse Glimmer shard");
+            gguf_free(gctx);
+            cleanup_allocs();
+            return false;
+        }
+        out.shard_ctxs[si] = sctx;
+
+        if (is_last) {
+            out.out_norm = ggml_new_tensor_1d(sctx, GGML_TYPE_F32, n_embd);
+            out.output   = ggml_new_tensor_2d(sctx, weight_type_for("output.weight"), n_embd, out.n_vocab);
+            ggml_set_name(out.out_norm, "output_norm.weight");
+            ggml_set_name(out.output,   "output.weight");
+        }
+
+        for (int il = shards[si].layer_begin; il < shards[si].layer_end; ++il) {
+            auto & L = out.layers[il];
+            L.attn_norm      = ggml_new_tensor_1d(sctx, GGML_TYPE_F32, n_embd);
+            L.attn_post_norm = ggml_new_tensor_1d(sctx, GGML_TYPE_F32, n_embd);
+            std::snprintf(tnm, sizeof(tnm), "blk.%d.attn_q.weight", il);
+            L.wq        = ggml_new_tensor_2d(sctx, weight_type_for(tnm), n_embd, q_dim);
+            // Keep wqkv_gate adjacent to wq in the weight buffer: the graph runs
+            // the Q||gate pair as one stacked GEMM when the backend allows it
+            // (ggml_backend_cuda_row_stack_inexact).
+            std::snprintf(tnm, sizeof(tnm), "blk.%d.attn_gate.weight", il);
+            L.wqkv_gate = ggml_new_tensor_2d(sctx, weight_type_for(tnm), n_embd, q_dim);
+            std::snprintf(tnm, sizeof(tnm), "blk.%d.attn_k.weight", il);
+            L.wk        = ggml_new_tensor_2d(sctx, weight_type_for(tnm), n_embd, kv_dim);
+            std::snprintf(tnm, sizeof(tnm), "blk.%d.attn_v.weight", il);
+            L.wv        = ggml_new_tensor_2d(sctx, weight_type_for(tnm), n_embd, kv_dim);
+            std::snprintf(tnm, sizeof(tnm), "blk.%d.attn_output.weight", il);
+            L.wo        = ggml_new_tensor_2d(sctx, weight_type_for(tnm), q_dim, n_embd);
+            L.q_norm    = ggml_new_tensor_1d(sctx, GGML_TYPE_F32, out.head_dim);
+            L.k_norm    = ggml_new_tensor_1d(sctx, GGML_TYPE_F32, out.head_dim);
+            L.ffn_norm      = ggml_new_tensor_1d(sctx, GGML_TYPE_F32, n_embd);
+            L.ffn_post_norm = ggml_new_tensor_1d(sctx, GGML_TYPE_F32, n_embd);
+            std::snprintf(tnm, sizeof(tnm), "blk.%d.ffn_gate.weight", il);
+            L.ffn_gate = ggml_new_tensor_2d(sctx, weight_type_for(tnm), n_embd, n_ff);
+            std::snprintf(tnm, sizeof(tnm), "blk.%d.ffn_up.weight", il);
+            L.ffn_up   = ggml_new_tensor_2d(sctx, weight_type_for(tnm), n_embd, n_ff);
+            std::snprintf(tnm, sizeof(tnm), "blk.%d.ffn_down.weight", il);
+            L.ffn_down = ggml_new_tensor_2d(sctx, weight_type_for(tnm), n_ff, n_embd);
+            // Hybrid SWA: full attention every swa_pattern-th layer (il%4==3).
+            L.is_swa = (il % out.swa_pattern) != (out.swa_pattern - 1);
+        }
+
+        out.shard_bufs[si] = ggml_backend_alloc_ctx_tensors(sctx, shards[si].backend);
+        if (!out.shard_bufs[si]) {
+            set_last_error("ggml_backend_alloc_ctx_tensors failed for Muse Glimmer shard");
+            gguf_free(gctx);
+            cleanup_allocs();
+            return false;
+        }
+        if (n_shards > 1) {
+            std::fprintf(stderr, "[muse-glimmer] shard %zu layers=[%d,%d) weights=%.2f GiB%s\n",
+                         si, shards[si].layer_begin, shards[si].layer_end,
+                         ggml_backend_buffer_get_size(out.shard_bufs[si]) / (1024.0 * 1024.0 * 1024.0),
+                         is_last ? " (+lm_head)" : "");
+        }
     }
+    out.ctx = out.shard_ctxs.back();
+    out.buf = out.shard_bufs.back();
     std::fprintf(stderr, "[muse-glimmer] detected weight type: %s%s (output=%s, img_pad=%d)\n",
                  ggml_type_name(wtype), saw_mixed_quant ? " (mixed-quant)" : "",
                  ggml_type_name(out.output->type), out.image_pad_id);
-
-    out.buf = ggml_backend_alloc_ctx_tensors(out.ctx, backend);
-    if (!out.buf) {
-        set_last_error("ggml_backend_alloc_ctx_tensors failed for Muse Glimmer");
-        gguf_free(gctx);
-        ggml_free(out.ctx);
-        out.ctx = nullptr;
-        return false;
-    }
 
     const size_t data_off = gguf_get_data_offset(gctx);
     GgufMmap mmap;
@@ -269,10 +357,7 @@ bool load_muse_glimmer_model(const std::string & path,
     if (!mmap.open(path, mmap_err)) {
         set_last_error(mmap_err);
         gguf_free(gctx);
-        ggml_backend_buffer_free(out.buf);
-        ggml_free(out.ctx);
-        out.buf = nullptr;
-        out.ctx = nullptr;
+        cleanup_allocs();
         return false;
     }
     const void * mm        = mmap.data();
@@ -286,10 +371,7 @@ bool load_muse_glimmer_model(const std::string & path,
             set_last_error(std::string("Muse Glimmer GGUF is truncated or corrupt: tensor '")
                 + gguf_get_tensor_name(gctx, i) + "'");
             gguf_free(gctx);
-            ggml_backend_buffer_free(out.buf);
-            ggml_free(out.ctx);
-            out.buf = nullptr;
-            out.ctx = nullptr;
+            cleanup_allocs();
             return false;
         }
     }
@@ -322,10 +404,7 @@ bool load_muse_glimmer_model(const std::string & path,
         if (tidx < 0) {
             set_last_error("Muse Glimmer GGUF: token_embd.weight missing");
             gguf_free(gctx);
-            ggml_backend_buffer_free(out.buf);
-            ggml_free(out.ctx);
-            out.buf = nullptr;
-            out.ctx = nullptr;
+            cleanup_allocs();
             return false;
         }
         const size_t toff = gguf_get_tensor_offset(gctx, tidx);
@@ -341,74 +420,92 @@ bool load_muse_glimmer_model(const std::string & path,
 
     if (!ok) {
         set_last_error("one or more Muse Glimmer tensors failed to load");
-        ggml_backend_buffer_free(out.buf);
-        ggml_free(out.ctx);
-        out.buf = nullptr;
-        out.ctx = nullptr;
+        cleanup_allocs();
         return false;
     }
     // Zero-copy row-stack aliases over adjacent weight pairs (Qwen3.8-27B
-    // glue fusions): wq|wqkv_gate and ffn_gate|ffn_up. An alias is created
-    // only when the two tensors share type/row width/row count and sit back
-    // to back in the weight buffer with no padding between them.
+    // glue fusions): wq|wqkv_gate and ffn_gate|ffn_up, created per shard buffer.
     {
-        ggml_init_params sip{};
-        sip.mem_size = (size_t)(n_layer * 4 + 8) * ggml_tensor_overhead();
-        sip.no_alloc = true;
-        out.stack_ctx = ggml_init(sip);
-        const ggml_backend_buffer_type_t buft =
-            ggml_backend_buffer_get_type(out.buf);
-        auto make_stack = [&](ggml_tensor * first, ggml_tensor * second,
-                              const char * name) -> ggml_tensor * {
-            if (!out.stack_ctx || !first || !second) return nullptr;
-            if (first->type != second->type || first->ne[0] != second->ne[0]) return nullptr;
-            if (!ggml_is_contiguous(first) || !ggml_is_contiguous(second)) return nullptr;
-            const char * f = (const char *) first->data;
-            const char * s = (const char *) second->data;
-            if (!f || !s || s != f + ggml_nbytes(first)) return nullptr;
-            ggml_tensor * st = ggml_new_tensor_2d(
-                out.stack_ctx, first->type, first->ne[0],
-                first->ne[1] + second->ne[1]);
-            if (ggml_backend_buft_get_alloc_size(buft, st) != ggml_nbytes(st)) return nullptr;
-            ggml_set_name(st, name);
-            if (ggml_backend_tensor_alloc(out.buf, st, (void *) f) != GGML_STATUS_SUCCESS) {
-                return nullptr;
-            }
-            return st;
-        };
         int n_gate_up = 0, n_qg = 0, n_kv = 0, n_qgkv = 0;
-        for (int il = 0; il < n_layer; il++) {
-            auto & L = out.layers[il];
-            char nm[96];
-            std::snprintf(nm, sizeof(nm), "blk.%d.wq_gate.stacked", il);
-            L.wq_gate = make_stack(L.wq, L.wqkv_gate, nm);
-            n_qg += L.wq_gate != nullptr;
-            std::snprintf(nm, sizeof(nm), "blk.%d.wkv.stacked", il);
-            L.wkv = make_stack(L.wk, L.wv, nm);
-            n_kv += L.wkv != nullptr;
-            std::snprintf(nm, sizeof(nm), "blk.%d.wq_gate_kv.stacked", il);
-            L.wq_gate_kv = (L.wq_gate && L.wkv) ? make_stack(L.wq_gate, L.wkv, nm) : nullptr;
-            n_qgkv += L.wq_gate_kv != nullptr;
-            std::snprintf(nm, sizeof(nm), "blk.%d.ffn_gate_up.stacked", il);
-            L.ffn_gate_up = make_stack(L.ffn_gate, L.ffn_up, nm);
-            n_gate_up += L.ffn_gate_up != nullptr;
+        for (size_t si = 0; si < n_shards; ++si) {
+            const int sh_layers = shards[si].layer_end - shards[si].layer_begin;
+            ggml_init_params sip{};
+            sip.mem_size = (size_t)(sh_layers * 4 + 8) * ggml_tensor_overhead();
+            sip.no_alloc = true;
+            ggml_context * sstack = ggml_init(sip);
+            ggml_backend_buffer_t sbuf = out.shard_bufs[si];
+            const ggml_backend_buffer_type_t buft =
+                ggml_backend_buffer_get_type(sbuf);
+            auto make_stack = [&](ggml_tensor * first, ggml_tensor * second,
+                                  const char * name) -> ggml_tensor * {
+                if (!sstack || !first || !second) return nullptr;
+                if (first->type != second->type || first->ne[0] != second->ne[0]) return nullptr;
+                if (!ggml_is_contiguous(first) || !ggml_is_contiguous(second)) return nullptr;
+                const char * f = (const char *) first->data;
+                const char * s = (const char *) second->data;
+                if (!f || !s || s != f + ggml_nbytes(first)) return nullptr;
+                ggml_tensor * st = ggml_new_tensor_2d(
+                    sstack, first->type, first->ne[0],
+                    first->ne[1] + second->ne[1]);
+                if (ggml_backend_buft_get_alloc_size(buft, st) != ggml_nbytes(st)) return nullptr;
+                ggml_set_name(st, name);
+                if (ggml_backend_tensor_alloc(sbuf, st, (void *) f) != GGML_STATUS_SUCCESS) {
+                    return nullptr;
+                }
+                return st;
+            };
+            int sh_any = 0;
+            for (int il = shards[si].layer_begin; il < shards[si].layer_end; ++il) {
+                auto & L = out.layers[il];
+                char snm[96];
+                std::snprintf(snm, sizeof(snm), "blk.%d.wq_gate.stacked", il);
+                L.wq_gate = make_stack(L.wq, L.wqkv_gate, snm);
+                n_qg += L.wq_gate != nullptr;
+                sh_any += L.wq_gate != nullptr;
+                std::snprintf(snm, sizeof(snm), "blk.%d.wkv.stacked", il);
+                L.wkv = make_stack(L.wk, L.wv, snm);
+                n_kv += L.wkv != nullptr;
+                sh_any += L.wkv != nullptr;
+                std::snprintf(snm, sizeof(snm), "blk.%d.wq_gate_kv.stacked", il);
+                L.wq_gate_kv = (L.wq_gate && L.wkv) ? make_stack(L.wq_gate, L.wkv, snm) : nullptr;
+                n_qgkv += L.wq_gate_kv != nullptr;
+                sh_any += L.wq_gate_kv != nullptr;
+                std::snprintf(snm, sizeof(snm), "blk.%d.ffn_gate_up.stacked", il);
+                L.ffn_gate_up = make_stack(L.ffn_gate, L.ffn_up, snm);
+                n_gate_up += L.ffn_gate_up != nullptr;
+                sh_any += L.ffn_gate_up != nullptr;
+            }
+            if (sh_any == 0 && sstack) {
+                ggml_free(sstack);
+                sstack = nullptr;
+            }
+            out.shard_stack_ctxs[si] = sstack;
         }
+        out.stack_ctx = out.shard_stack_ctxs.back();
         if (n_qg > 0 || n_kv > 0 || n_qgkv > 0 || n_gate_up > 0) {
             std::fprintf(stderr, "[muse-glimmer] weight stacks: Q||gate %d/%d, K|V %d/%d, Q||gate|K|V %d/%d, gate|up %d/%d\n",
                          n_qg, n_layer, n_kv, n_layer, n_qgkv, n_layer, n_gate_up, n_layer);
-        }
-        if (n_qg == 0 && n_kv == 0 && n_qgkv == 0 && n_gate_up == 0 && out.stack_ctx) {
-            ggml_free(out.stack_ctx);
-            out.stack_ctx = nullptr;
         }
     }
     return true;
 }
 
 void free_muse_glimmer_model(MuseGlimmerWeights & w) {
-    if (w.stack_ctx) { ggml_free(w.stack_ctx); w.stack_ctx = nullptr; }
-    if (w.buf) { ggml_backend_buffer_free(w.buf); w.buf = nullptr; }
-    if (w.ctx) { ggml_free(w.ctx); w.ctx = nullptr; }
+    for (ggml_context * c : w.shard_stack_ctxs) {
+        if (c) ggml_free(c);
+    }
+    w.shard_stack_ctxs.clear();
+    w.stack_ctx = nullptr;
+    for (ggml_backend_buffer_t b : w.shard_bufs) {
+        if (b) ggml_backend_buffer_free(b);
+    }
+    w.shard_bufs.clear();
+    w.buf = nullptr;
+    for (ggml_context * c : w.shard_ctxs) {
+        if (c) ggml_free(c);
+    }
+    w.shard_ctxs.clear();
+    w.ctx = nullptr;
     // Release the CPU-embedding mmap and its pointers into it.
     w.embedder = CpuEmbedder{};
     w.embed_mmap = GgufMmap{};

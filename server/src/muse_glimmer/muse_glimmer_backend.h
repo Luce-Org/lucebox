@@ -75,6 +75,8 @@ struct MuseGlimmerCache {
 
     ggml_context *        ctx = nullptr;
     ggml_backend_buffer_t buf = nullptr;
+    std::vector<ggml_context *>        shard_ctxs;
+    std::vector<ggml_backend_buffer_t> shard_bufs;
 };
 
 // Token-id sequences that start a Muse tool call; once observed, the
@@ -84,6 +86,10 @@ void  set_muse_glimmer_tool_openers(const std::vector<std::vector<int32_t>> & se
 bool  create_muse_glimmer_cache(ggml_backend_t backend, const MuseGlimmerWeights & w,
                                 int max_ctx, MuseGlimmerCache & out,
                                 int min_swa_headroom = 2048);
+bool  create_muse_glimmer_cache_sharded(const std::vector<MuseGlimmerShardSpec> & shards,
+                                        const MuseGlimmerWeights & w,
+                                        int max_ctx, MuseGlimmerCache & out,
+                                        int min_swa_headroom = 2048);
 void  free_muse_glimmer_cache(MuseGlimmerCache & c);
 bool  create_muse_glimmer_target_feat(ggml_backend_t backend, MuseGlimmerCache & cache,
                                       int n_capture_layers, int hidden_size, int cap);
@@ -213,12 +219,12 @@ private:
     PinnedStage           step_io_stage_;
     PinnedStage           draft_io_stage_;
     struct MuseStepGraph;
+    struct ShardState;
     static constexpr size_t kMaxStepGraphs = 8;
-    std::vector<std::unique_ptr<MuseStepGraph>> step_graphs_;
-    ggml_gallocr_t        shared_step_alloc_ = nullptr;
-    const MuseStepGraph * active_step_graph_ = nullptr;
+    std::vector<std::unique_ptr<ShardState>> shards_;
     MuseStepGraph *       last_step_graph_ = nullptr;
     void clear_step_graphs();
+    std::vector<MuseGlimmerShardSpec> shard_specs() const;
     DFlash2BatchSelectorCache dflash2_selector_cache_;
     MuseGlimmerDFlashTarget * dflash_target_ = nullptr;
     bool                  draft_parked_ = false;
