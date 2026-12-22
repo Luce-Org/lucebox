@@ -771,6 +771,8 @@ void free_draft_weights(DraftWeights & w) {
     dflash2_selector_graph_invalidate();
 
     if (w.stack_alias_ctx) { ggml_free(w.stack_alias_ctx); w.stack_alias_ctx = nullptr; }
+    if (w.selector.cb_buf) { ggml_backend_buffer_free(w.selector.cb_buf); w.selector.cb_buf = nullptr; }
+    if (w.selector.cb_ctx) { ggml_free(w.selector.cb_ctx); w.selector.cb_ctx = nullptr; }
     if (w.stack_buf) { ggml_backend_buffer_free(w.stack_buf); w.stack_buf = nullptr; }
     if (w.stack_ctx) { ggml_free(w.stack_ctx); w.stack_ctx = nullptr; }
     if (w.buf) { ggml_backend_buffer_free(w.buf); w.buf = nullptr; }

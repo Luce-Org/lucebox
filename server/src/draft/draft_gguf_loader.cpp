@@ -873,7 +873,7 @@ bool load_draft_gguf(const std::string & path,
     {
         static const bool stack_enabled = []() {
             const char * e = std::getenv("LUCE_DRAFT_STACK_WEIGHTS");
-            return !(e && e[0] == '0' && e[1] == ' ');
+            return !(e && e[0] == '0' && e[1] == '\0');
         }();
         bool can_stack = stack_enabled && out.n_layer > 0;
         for (int il = 0; il < out.n_layer && can_stack; ++il) {
@@ -947,6 +947,79 @@ bool load_draft_gguf(const std::string & path,
             } else {
                 if (out.stack_ctx) { ggml_free(out.stack_ctx); out.stack_ctx = nullptr; }
                 for (DraftLayer & L : out.layers) { L.w_qkv = nullptr; L.w_kv = nullptr; }
+            }
+        }
+    }
+
+    // Dequantize quantized DFlash2 selector codebooks to F16 on device so
+    // dflash2_build_tree_device() can run the full 16-node DDTree kernel.
+    if (out.selector.enabled && out.selector.pred_cb && out.selector.succ_cb &&
+        (ggml_is_quantized(out.selector.pred_cb->type) ||
+         ggml_is_quantized(out.selector.succ_cb->type))) {
+        const bool dq_pred = ggml_is_quantized(out.selector.pred_cb->type);
+        const bool dq_succ = ggml_is_quantized(out.selector.succ_cb->type);
+        ggml_init_params cp{};
+        cp.mem_size = ggml_tensor_overhead() * 4 + 4096;
+        cp.no_alloc = true;
+        out.selector.cb_ctx = ggml_init(cp);
+        if (out.selector.cb_ctx) {
+            ggml_tensor * new_pred = dq_pred
+                ? ggml_new_tensor_2d(out.selector.cb_ctx, GGML_TYPE_F16,
+                                     out.selector.pred_cb->ne[0], out.selector.pred_cb->ne[1])
+                : nullptr;
+            ggml_tensor * new_succ = dq_succ
+                ? ggml_new_tensor_2d(out.selector.cb_ctx, GGML_TYPE_F16,
+                                     out.selector.succ_cb->ne[0], out.selector.succ_cb->ne[1])
+                : nullptr;
+            if (new_pred) ggml_set_name(new_pred, "selector_predecessor.f16");
+            if (new_succ) ggml_set_name(new_succ, "selector_successor.f16");
+            out.selector.cb_buf = ggml_backend_alloc_ctx_tensors(out.selector.cb_ctx, backend);
+            if (out.selector.cb_buf) {
+                auto dequant_to_f16 = [&](ggml_tensor * src, ggml_tensor * dst) -> bool {
+                    const int64_t ne0 = src->ne[0];
+                    const int64_t ne1 = src->ne[1];
+                    const ggml_type_traits * traits = ggml_get_type_traits(src->type);
+                    if (!traits || !traits->to_float) return false;
+                    std::vector<uint8_t> raw(ggml_nbytes(src));
+                    ggml_backend_tensor_get(src, raw.data(), 0, raw.size());
+                    const size_t src_row_bytes = ggml_row_size(src->type, ne0);
+                    std::vector<float> f32_row((size_t) ne0);
+                    std::vector<ggml_fp16_t> f16_data((size_t) ne0 * (size_t) ne1);
+                    for (int64_t r = 0; r < ne1; ++r) {
+                        traits->to_float(raw.data() + (size_t) r * src_row_bytes,
+                                         f32_row.data(), ne0);
+                        ggml_fp32_to_fp16_row(f32_row.data(),
+                                              f16_data.data() + (size_t) r * (size_t) ne0, ne0);
+                    }
+                    ggml_backend_tensor_set(dst, f16_data.data(), 0,
+                                            f16_data.size() * sizeof(ggml_fp16_t));
+                    return true;
+                };
+                bool dq_ok = true;
+                size_t dq_bytes = 0;
+                if (new_pred) {
+                    dq_ok = dq_ok && dequant_to_f16(out.selector.pred_cb, new_pred);
+                    dq_bytes += ggml_nbytes(new_pred);
+                }
+                if (new_succ) {
+                    dq_ok = dq_ok && dequant_to_f16(out.selector.succ_cb, new_succ);
+                    dq_bytes += ggml_nbytes(new_succ);
+                }
+                if (dq_ok) {
+                    if (new_pred) out.selector.pred_cb = new_pred;
+                    if (new_succ) out.selector.succ_cb = new_succ;
+                    std::fprintf(stderr,
+                                 "[draft GGUF] selector codebooks dequantized to f16 (%.1f MiB)\n",
+                                 dq_bytes / (1024.0 * 1024.0));
+                } else {
+                    ggml_backend_buffer_free(out.selector.cb_buf);
+                    out.selector.cb_buf = nullptr;
+                    ggml_free(out.selector.cb_ctx);
+                    out.selector.cb_ctx = nullptr;
+                }
+            } else {
+                ggml_free(out.selector.cb_ctx);
+                out.selector.cb_ctx = nullptr;
             }
         }
     }

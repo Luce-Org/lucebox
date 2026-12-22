@@ -418,6 +418,8 @@ struct DraftSelectorWeights {
     ggml_tensor * hproj   = nullptr;   // [hidden, rank]
     ggml_tensor * pred_cb = nullptr;   // [rank, vocab]  predecessor codebook
     ggml_tensor * succ_cb = nullptr;   // [rank, vocab]  successor codebook
+    ggml_context * cb_ctx = nullptr;
+    ggml_backend_buffer_t cb_buf = nullptr;
 };
 
 struct DraftWeights {
