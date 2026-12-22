@@ -1236,7 +1236,7 @@ private:
             req.per_req_reply_budget >= 0 ? req.per_req_reply_budget
                                           : server_.config_.hard_limit_reply_budget,
             req.max_output);
-        const int n_gen_cap = budget_active
+        const int n_gen_cap = (budget_active && !req.thinking_unbounded_total)
             ? (std::min)(effective_think_ceiling + eff_reply_for_n_gen,
                          req.max_output)
             : req.max_output;
@@ -1463,6 +1463,9 @@ private:
             server_.config_.hard_limit_reply_budget > 0) {
             s.hook.close_token_ids = server_.config_.think_close_token_ids;
             s.hook.marker_token_ids = server_.config_.think_marker_token_ids;
+            if (!req.started_in_thinking) {
+                s.hook.open_token_ids = server_.resolve_think_open_token_ids();
+            }
             s.hook.hard_limit_remaining = eff_reply_for_n_gen;
             s.hook.loop_repeats = server_.config_.thinking_loop_repeats;
         }

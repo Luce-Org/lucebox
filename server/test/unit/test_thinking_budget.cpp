@@ -567,4 +567,69 @@ TEST_CASE(BudgetHookFixture, thinking_that_varies_or_closes_is_no_loop) {
     expect_step(closed, 7, 7, false);
 }
 
+TEST_CASE(BudgetHookFixture, open_marker_disarms_when_generation_starts_directly) {
+    // NemoChonk prompts end at [/INST]; when constrained JSON or a required
+    // tool call forces token 0 to be non-[THINK], the hook must disarm instead
+    // of injecting [/THINK] mid-answer.
+    auto hook = make_hook({35}, {35}, 4);
+    hook.open_token_ids = {34};
+    ThinkingBudget budget(hook, 8);
+    REQUIRE(!budget.settled());
+    expect_step(budget, 50, 50, false);  // not [THINK]
+    REQUIRE(budget.settled());
+    REQUIRE(!budget.naturally_closed());
+    REQUIRE(!budget.forced_close());
+    REQUIRE(!budget.needs_ar_tail(4));
+    for (int i = 0; i < 7; ++i) {
+        expect_step(budget, 50, 50, false);
+    }
+    REQUIRE(budget.remaining() == 0);
+    REQUIRE(!budget.forced_close());
+
+    // Speculative block starting with direct content passes untouched.
+    ThinkingBudget spec_budget(hook, 6);
+    std::vector<int32_t> block = {50, 51, 52, 53, 54, 55};
+    const auto want = block;
+    REQUIRE(spec_budget.apply_block(block.data(), 6) == 6);
+    REQUIRE(block == want);
+    REQUIRE(spec_budget.settled());
+    REQUIRE(!spec_budget.forced_close());
+}
+
+TEST_CASE(BudgetHookFixture, open_marker_arms_and_force_closes_when_thinking_opens) {
+    auto hook = make_hook({35}, {35}, 4);
+    hook.open_token_ids = {34};
+    ThinkingBudget budget(hook, 8);
+    expect_step(budget, 34, 34, false);  // [THINK] opens thinking
+    REQUIRE(!budget.settled());
+    expect_step(budget, 60, 60, false);
+    expect_step(budget, 61, 61, false);
+    expect_step(budget, 62, 62, false);
+    expect_step(budget, 63, 35, true);   // forced [/THINK] at remaining=4
+    REQUIRE(budget.forced_close());
+    REQUIRE(budget.settled());
+    for (int32_t tok : {70, 71, 72}) expect_step(budget, tok, tok, false);
+    REQUIRE(budget.remaining() == 0);
+
+    // Multi-token open prefix mismatch disarms without injecting.
+    auto multi = make_hook({35}, {35}, 3);
+    multi.open_token_ids = {34, 36};
+    ThinkingBudget mismatch(multi, 5);
+    expect_step(mismatch, 34, 34, false);
+    expect_step(mismatch, 99, 99, false);  // mismatch on second token
+    REQUIRE(mismatch.settled());
+    expect_step(mismatch, 50, 50, false);
+    expect_step(mismatch, 51, 51, false);
+    expect_step(mismatch, 52, 52, false);
+    REQUIRE(!mismatch.forced_close());
+
+    // Never injects an orphan [/THINK] on the opening token itself.
+    auto tight = make_hook({35}, {35}, 2);
+    tight.open_token_ids = {34};
+    ThinkingBudget tight_budget(tight, 2);
+    expect_step(tight_budget, 34, 34, false);
+    expect_step(tight_budget, 60, 35, true);
+    REQUIRE(tight_budget.forced_close());
+}
+
 }  // namespace BudgetHookTests

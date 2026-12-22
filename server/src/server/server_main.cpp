@@ -3103,6 +3103,12 @@ static int load_model(ModelOptions & model, LoadedModel & loaded, bool multi_mod
             // The marker alone is how the hook recognizes that the model
             // closed thinking itself, after which it no longer intervenes.
             sconfig.think_marker_token_ids = tokenizer.encode(marker);
+            if (arch == "nemochonk") {
+                const int32_t open_id = tokenizer.token_to_id("[THINK]");
+                sconfig.think_open_token_ids = open_id >= 0
+                    ? std::vector<int32_t>{open_id}
+                    : tokenizer.encode("[THINK]");
+            }
             const char * src = card.thinking_terminator_hint.empty()
                                    ? "marker-only" : "sidecar-hint";
             std::fprintf(stderr,
