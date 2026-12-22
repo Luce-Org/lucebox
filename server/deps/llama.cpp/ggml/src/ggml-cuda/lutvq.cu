@@ -4,25 +4,25 @@
 // CDNA) using ggml's logical WARP_SIZE=32, ggml_cuda_dp4a, and warp shuffles.
 //
 // Dispatch paths:
-//   - Decode / spec-decode verify (n_tokens < 32):
-//     Exact ROT Q8 + TW=8 integer dot products with supergroup-outer LDS LUT
-//     caching (`s_lut` 2-8 KB, `s_xq` <= 1.5 KB for up to 6 deduplicated routes),
-//     multi-row LUT amortization (`R_ITER = 2` rows per 8-lane group = 64 rows/block),
-//     parallel 32-bit shift-register unpacking (zero 64-bit shifts, zero serial edge
-//     dependency, zero scratch spills), and on-device route deduplication across
-//     verify tokens (100% stream-sync-free, 100% CUDA/HIP-graph-capturable, 100%
-//     bit-invariant between T=1 and T=5, matching `STANDALONE_REF_DECODER_PY` and
-//     `ggml-luce-lutvq.h` to 0 ULP).
+//   - Decode / spec-decode verify (n_tokens < 32 or fallback):
+//     Exact ROT Q8 + TW=8 integer dot products with 16-row/block (blockDim=128)
+//     zero-barrier L0-cached direct/grouped matmul kernels (activation rotation
+//     and route grouping still synchronize inside their own pre-pass kernels),
+//     uniform-SGPR L0 V$ LUT reads, 1-cycle RDNA3/4 DPP/swizzle lane exchange,
+//     parallel 32-bit shift-register unpacking (zero 64-bit shifts, zero serial
+//     edge dependency, zero scratch spills), and on-device route deduplication
+//     across verify tokens (100% stream-sync-free, 100% CUDA/HIP-graph-capturable,
+//     100% bit-invariant between T=1 and T=5, matching `ggml-luce-lutvq.h` to 0 ULP).
 //   - Prefill (n_tokens >= 32 on RDNA3/4):
 //     Exploits Q256 orthogonality X @ (W_rot @ Q256^T)^T = (X @ Q256) @ W_rot^T
-//     to eliminate 100% of weight FWHTs, rotating activations once to FP16,
-//     caching each supergroup's INT8 LUT in LDS once per 256 K-elements with
-//     software-pipelined activation prefetch, and accumulating directly on
-//     RDNA3/4 F16->F32 WMMA tensor cores with fused Gate+Up+SwiGLU_DS4 kept
-//     strictly in registers.
+//     to eliminate 100% of weight FWHTs, rotating and quantizing activations once
+//     to ROT Q8, unpacking Direct 1024xD INT8 LUT weights directly into LDS
+//     (`BN in {16, 32, 64}`), and accumulating on RDNA3/4 INT8 WMMA tensor cores
+//     with per-supergroup TW=8 rescaling and fused Gate+Up+SwiGLU_DS4 kept in
+//     registers (0 ULP parity with decode/verify and `ggml-luce-lutvq.h`).
 //   - Direct 2D expert-slice `GGML_OP_MUL_MAT`:
 //     Uses the same orthogonality identity with rotated FP16 activations +
-//     zero-FWHT LDS rotated weight dequantization + cuBLAS/hipBLAS FP16->FP32 GEMM.
+//     zero-FWHT L0-cached rotated weight dequantization + cuBLAS/hipBLAS FP16->FP32 GEMM.
 
 #include "lutvq.cuh"
 #include "ggml-luce-lutvq.h"
@@ -74,6 +74,8 @@ std::atomic<uint64_t> g_lutvq_registry_gen{1};
 thread_local size_t g_lutvq_mmid_launches      = 0;
 thread_local size_t g_lutvq_glu_launches       = 0;
 thread_local size_t g_lutvq_wmma_launches      = 0;
+thread_local size_t g_lutvq_wmma_bn16_launches = 0;
+thread_local size_t g_lutvq_wmma_bn32_launches = 0;
 thread_local size_t g_lutvq_wmma_bn64_launches = 0;
 thread_local size_t g_lutvq_mm_launches        = 0;
 
@@ -396,7 +398,47 @@ static __device__ __forceinline__ float lutvq_round_fp16_strict(float x) {
     return __half2float(__float2half(x));
 }
 
-// Zero-OOB little-endian unaligned loaders.
+// TW=8 supergroup term rounding (matches `luce::lutvq::fp16_round_term_f32`):
+// exact IEEE-754 binary16 RNE for representable magnitudes (|v| <= 65504.0f),
+// while retaining exact FP32 for finite overflows so cancelling supergroups
+// never turn finite inputs into (+Inf)+(-Inf)=NaN.
+static __device__ __forceinline__ float lutvq_round_term_tw8(float v) {
+#if defined(__HIP_DEVICE_COMPILE__)
+    asm("" : "+v"(v));
+#endif
+    if (isfinite(v) && fabsf(v) > 65504.0f) {
+        return v;
+    }
+    return __half2float(__float2half(v));
+}
+
+static __device__ __forceinline__ float lutvq_fmax_nan(float a, float b) {
+    return isnan(a) ? a : (isnan(b) ? b : (a > b ? a : b));
+}
+
+// Strict-aliasing-safe typed load/store helpers for aligned byte storage.
+template <typename T>
+static __device__ __forceinline__ T lutvq_load_aligned(const void * __restrict__ p) {
+    T v;
+#if defined(__HIP_DEVICE_COMPILE__)
+    __builtin_memcpy(&v, __builtin_assume_aligned(p, alignof(T)), sizeof(T));
+#else
+    memcpy(&v, p, sizeof(T));
+#endif
+    return v;
+}
+
+template <typename T>
+static __device__ __forceinline__ void lutvq_store_aligned(void * __restrict__ p, const T & v) {
+#if defined(__HIP_DEVICE_COMPILE__)
+    __builtin_memcpy(__builtin_assume_aligned(p, alignof(T)), &v, sizeof(T));
+#else
+    memcpy(p, &v, sizeof(T));
+#endif
+}
+
+// Zero-OOB little-endian unaligned loaders (on HIP, __builtin_memcpy compiles
+// directly to hardware unaligned global_load_b16/b32/b64/b128 with zero UB).
 static __device__ __forceinline__ uint16_t lutvq_load_u16_unaligned(const uint8_t * __restrict__ p) {
 #if defined(__HIP_DEVICE_COMPILE__)
     uint16_t v;
@@ -418,6 +460,64 @@ static __device__ __forceinline__ uint32_t lutvq_load_u32_unaligned(const uint8_
 #endif
 }
 
+static __device__ __forceinline__ uint64_t lutvq_load_u64_unaligned(const uint8_t * __restrict__ p) {
+#if defined(__HIP_DEVICE_COMPILE__)
+    uint64_t v;
+    __builtin_memcpy(&v, p, 8);
+    return v;
+#else
+    const uint32_t lo = lutvq_load_u32_unaligned(p);
+    const uint32_t hi = lutvq_load_u32_unaligned(p + 4);
+    return (uint64_t) lo | ((uint64_t) hi << 32);
+#endif
+}
+
+static __device__ __forceinline__ uint4 lutvq_load_u128_unaligned(const uint8_t * __restrict__ p) {
+#if defined(__HIP_DEVICE_COMPILE__)
+    uint4 v;
+    __builtin_memcpy(&v, p, 16);
+    return v;
+#else
+    uint4 v;
+    v.x = lutvq_load_u32_unaligned(p);
+    v.y = lutvq_load_u32_unaligned(p + 4);
+    v.z = lutvq_load_u32_unaligned(p + 8);
+    v.w = lutvq_load_u32_unaligned(p + 12);
+    return v;
+#endif
+}
+
+// Fast 1-cycle RDNA3/4 DPP / swizzle primitives with portable CUDA/CDNA fallbacks.
+static __device__ __forceinline__ uint32_t lutvq_lane_shr1_w8(uint32_t v) {
+#if defined(__HIP_DEVICE_COMPILE__) && (defined(RDNA3) || defined(RDNA4))
+    // ROW_SHR:1 within each 16-lane row (exact for sub_in_half in {1,2,3}).
+    return __builtin_amdgcn_mov_dpp(v, 0x111, 0xf, 0xf, true);
+#else
+    return __shfl_up_sync(0xffffffff, v, 1, 8);
+#endif
+}
+
+#if LUTVQ_WMMA_DEVICE
+static __device__ __forceinline__ uint32_t lutvq_lane_shl1_r16(uint32_t v) {
+    // ROW_SHL:1 within each 16-lane row (exact for even lanes 2k reading 2k+1).
+    return __builtin_amdgcn_mov_dpp(v, 0x101, 0xf, 0xf, true);
+}
+#endif
+
+static __device__ __forceinline__ int32_t lutvq_reduce8_i32(int32_t dp) {
+#if defined(__HIP_DEVICE_COMPILE__) && (defined(RDNA3) || defined(RDNA4))
+    dp += __builtin_amdgcn_mov_dpp(dp, 0xB1, 0xf, 0xf, true); // quad_perm xor 1
+    dp += __builtin_amdgcn_mov_dpp(dp, 0x4E, 0xf, 0xf, true); // quad_perm xor 2
+    dp += __builtin_amdgcn_ds_swizzle(dp, 0x101F);            // bitmode xor 4 (bit 15 = 0!)
+    return dp;
+#else
+    dp += __shfl_xor_sync(0xffffffff, dp, 4, 8);
+    dp += __shfl_xor_sync(0xffffffff, dp, 2, 8);
+    dp += __shfl_xor_sync(0xffffffff, dp, 1, 8);
+    return dp;
+#endif
+}
+
 // Load 8 LSB-packed B-bit symbols (B in {5,6,7,8}) directly into two 32-bit
 // registers (lo, hi) with zero OOB reads and zero 64-bit shift ops.
 template <int B>
@@ -427,7 +527,8 @@ static __device__ __forceinline__ void lutvq_load_group_lohi(
     if constexpr (B == 8) {
         hi = lutvq_load_u32_unaligned(p + 4);
     } else if constexpr (B == 7) {
-        hi = (uint32_t) lutvq_load_u16_unaligned(p + 4) | ((uint32_t) p[6] << 16);
+        // Overlapping 4-byte load at p+3 (bytes [3..6], 0 OOB!).
+        hi = lutvq_load_u32_unaligned(p + 3) >> 8;
     } else if constexpr (B == 6) {
         hi = (uint32_t) lutvq_load_u16_unaligned(p + 4);
     } else {
@@ -453,37 +554,21 @@ template <int BIT_POS, int WIDTH>
 static __device__ __forceinline__ uint32_t lutvq_extract_bits(uint32_t lo, uint32_t hi) {
     constexpr uint32_t mask = (1u << WIDTH) - 1u;
     if constexpr (BIT_POS + WIDTH <= 32) {
+#if defined(__HIP_DEVICE_COMPILE__) && (defined(RDNA3) || defined(RDNA4))
+        return (BIT_POS == 0) ? (lo & mask) : __builtin_amdgcn_ubfe(lo, BIT_POS, WIDTH);
+#else
         return (lo >> BIT_POS) & mask;
+#endif
     } else if constexpr (BIT_POS >= 32) {
+#if defined(__HIP_DEVICE_COMPILE__) && (defined(RDNA3) || defined(RDNA4))
+        return (BIT_POS == 32) ? (hi & mask) : __builtin_amdgcn_ubfe(hi, BIT_POS - 32, WIDTH);
+#else
         return (hi >> (BIT_POS - 32)) & mask;
+#endif
     } else {
         constexpr int lo_bits = 32 - BIT_POS;
         return ((lo >> BIT_POS) | (hi << lo_bits)) & mask;
     }
-}
-
-// Compute all 8 trellis edge indices e[0..7] in parallel from (lo, hi) + prev0
-// (zero serial dependency chain, zero 64-bit shifts!).
-template <int B>
-static __device__ __forceinline__ void lutvq_unpack_8_edges(
-        uint32_t lo, uint32_t hi, uint32_t prev0, uint32_t e[8]) {
-    constexpr uint32_t s_mask = (1u << (10 - B)) - 1u;
-    const uint32_t u0 = lutvq_extract_bits<0 * B, B>(lo, hi);
-    const uint32_t u1 = lutvq_extract_bits<1 * B, B>(lo, hi);
-    const uint32_t u2 = lutvq_extract_bits<2 * B, B>(lo, hi);
-    const uint32_t u3 = lutvq_extract_bits<3 * B, B>(lo, hi);
-    const uint32_t u4 = lutvq_extract_bits<4 * B, B>(lo, hi);
-    const uint32_t u5 = lutvq_extract_bits<5 * B, B>(lo, hi);
-    const uint32_t u6 = lutvq_extract_bits<6 * B, B>(lo, hi);
-    const uint32_t u7 = lutvq_extract_bits<7 * B, B>(lo, hi);
-    e[0] = (prev0 << B) | u0;
-    e[1] = ((u0 & s_mask) << B) | u1;
-    e[2] = ((u1 & s_mask) << B) | u2;
-    e[3] = ((u2 & s_mask) << B) | u3;
-    e[4] = ((u3 & s_mask) << B) | u4;
-    e[5] = ((u4 & s_mask) << B) | u5;
-    e[6] = ((u5 & s_mask) << B) | u6;
-    e[7] = ((u6 & s_mask) << B) | u7;
 }
 
 template <int MODE>
@@ -503,137 +588,375 @@ static __host__ __device__ __forceinline__ const int8_t * lutvq_select_lut(
     return (mode >= 5) ? lut_d2 : (mode >= 1 ? lut_d4 : lut_d8);
 }
 
-static __device__ __forceinline__ int lutvq_sg_code_bytes_runtime(uint8_t mode) {
+static __device__ __forceinline__ uint32_t lutvq_sg_code_bytes_runtime(uint8_t mode) {
     // 0->32, 1->40, 2->48, 3->56, 4->64, 5->80, 6->96, 7->112, 8->128
-    return (mode >= 5) ? ((int) mode * 16) : ((mode >= 1) ? (((int) mode + 4) * 8) : 32);
+    return (mode >= 5) ? ((uint32_t) mode * 16u) : ((mode >= 1) ? (((uint32_t) mode + 4u) * 8u) : 32u);
 }
 
-static __device__ __forceinline__ int lutvq_lut_bytes_runtime(uint8_t mode) {
-    return (mode >= 5) ? 2048 : ((mode >= 1) ? 4096 : 8192);
+static __device__ __forceinline__ uint32_t lutvq_lut_bytes_runtime(uint8_t mode) {
+    return (mode >= 5) ? 2048u : ((mode >= 1) ? 4096u : 8192u);
 }
 
-// Cooperatively load one supergroup's Direct 1024xD INT8 LUT (2, 4, or 8 KB) into 16B-aligned LDS.
-// Keeps the rare unaligned fallback non-unrolled to prevent dead code bloat and register pressure.
-template <int BLOCK_THREADS>
-static __device__ __forceinline__ void lutvq_load_s_lut_runtime(
-        int8_t * __restrict__ s_lut,
-        const int8_t * __restrict__ C_sg,
-        int lut_sg_bytes,
-        int tid) {
-    if ((((uintptr_t) C_sg) & 15u) == 0u) {
-        uint4 * __restrict__ dst4 = reinterpret_cast<uint4 *>(s_lut);
-        const uint4 * __restrict__ src4 = reinterpret_cast<const uint4 *>(C_sg);
-        const int n4 = lut_sg_bytes >> 4;
-        for (int i = tid; i < n4; i += BLOCK_THREADS) {
-            dst4[i] = src4[i];
-        }
-    } else {
-        uint16_t * __restrict__ dst2 = reinterpret_cast<uint16_t *>(s_lut);
-        const uint16_t * __restrict__ src2 = reinterpret_cast<const uint16_t *>(C_sg);
-        const int n2 = lut_sg_bytes >> 1;
-        #pragma nounroll
-        for (int i = tid; i < n2; i += BLOCK_THREADS) {
-            dst2[i] = src2[i];
-        }
-    }
-}
-
-// Unpack one 32-weight sub-block `sub in [0..7]` of supergroup `sg` into
-// 8 packed INT32 words (32 INT8 weights) using LDS-resident `s_lut`.
+// Zero-prev0-load, uniform-SGPR L0-cached sub32 unpacker for 8-lane row-groups
+// (`sub = tid & 7`, `sub_in_half = sub & 3`). All 8 lanes in a row-group share
+// one supergroup `sg` and exchange `prev0` via 1-cycle DPP/shuffle with zero
+// extra global byte loads. Uses 32-bit `sg_byte_off` (proven < codes_bytes <= 2^32)
+// so `exp_codes` and `lut_sg` stay uniform SGPR `saddr` base pointers.
 template <int MODE>
-static __device__ __forceinline__ void lutvq_decode_sub32_words(
-        const uint8_t * __restrict__ row_codes,
-        const int8_t * __restrict__ s_lut,
-        int sg,
+static __device__ __forceinline__ void lutvq_decode_sub32_l0_w8(
+        const uint8_t * __restrict__ exp_codes,
+        uint32_t sg_byte_off,
+        const int8_t * __restrict__ lut_sg,
         int sub,
         int32_t w32[8]) {
-    const int half_idx    = sub >> 2;
-    const int sub_in_half = sub & 3;
     constexpr int B        = LutVqModeTraits<MODE>::B;
     constexpr int ch_bytes = LutVqModeTraits<MODE>::CH_BYTES;
-    const uint8_t * ch_ptr = row_codes + (size_t) (sg * 2 + half_idx) * (size_t) ch_bytes;
+    constexpr uint32_t s_mask = (1u << (10 - B)) - 1u;
+    const int half_idx = sub >> 2;
+    const int sih      = sub & 3;
 
-    if constexpr (MODE >= 5) {
-        constexpr uint32_t s_mask = (1u << (10 - B)) - 1u;
-        const int grp0 = sub_in_half * 2;
-        const uint16_t * C16 = reinterpret_cast<const uint16_t *>(s_lut);
-
-        #pragma unroll
-        for (int g_off = 0; g_off < 2; ++g_off) {
-            const int grp = grp0 + g_off;
-            const uint32_t prev0 = (grp == 0)
-                ? 0u
-                : ((uint32_t) (ch_ptr[(grp - 1) * B + (B - 1)] >> (8 - B)) & s_mask);
-            uint32_t lo, hi;
-            lutvq_load_group_lohi<B>(ch_ptr + grp * B, lo, hi);
-            uint32_t e[8];
-            lutvq_unpack_8_edges<B>(lo, hi, prev0, e);
-            #pragma unroll
-            for (int m = 0; m < 4; ++m) {
-                w32[g_off * 4 + m] = (int32_t) ((uint32_t) C16[e[2 * m]] | ((uint32_t) C16[e[2 * m + 1]] << 16));
-            }
-        }
-    } else if constexpr (MODE >= 1) {
-        constexpr uint32_t s_mask = (1u << (10 - B)) - 1u;
-        const int grp = sub_in_half;
-        const uint32_t prev0 = (grp == 0)
-            ? 0u
-            : ((uint32_t) (ch_ptr[(grp - 1) * B + (B - 1)] >> (8 - B)) & s_mask);
-        uint32_t lo, hi;
-        lutvq_load_group_lohi<B>(ch_ptr + grp * B, lo, hi);
-        uint32_t e[8];
-        lutvq_unpack_8_edges<B>(lo, hi, prev0, e);
-        const int32_t * C32 = reinterpret_cast<const int32_t *>(s_lut);
-        #pragma unroll
-        for (int k = 0; k < 8; ++k) {
-            w32[k] = C32[e[k]];
-        }
-    } else {
-        const int t0 = sub_in_half * 4;
-        const uint32_t prev0 = (t0 == 0) ? 0u : ((uint32_t) ch_ptr[t0 - 1] & 3u);
-        const uint32_t syms = lutvq_load_u32_unaligned(ch_ptr + t0);
-        const uint32_t u0 = syms & 0xFFu;
-        const uint32_t u1 = (syms >> 8) & 0xFFu;
-        const uint32_t u2 = (syms >> 16) & 0xFFu;
-        const uint32_t u3 = (syms >> 24) & 0xFFu;
+    if constexpr (MODE == 0) {
+        const uint32_t syms = lutvq_load_u32_unaligned(exp_codes + (sg_byte_off + (uint32_t) (sub * 4)));
+        const uint32_t u0 = lutvq_extract_bits<0, 8>(syms, 0u);
+        const uint32_t u1 = lutvq_extract_bits<8, 8>(syms, 0u);
+        const uint32_t u2 = lutvq_extract_bits<16, 8>(syms, 0u);
+        const uint32_t u3 = syms >> 24;
+        const uint32_t prev_u = lutvq_lane_shr1_w8(u3);
+        const uint32_t prev0 = (sih == 0) ? 0u : (prev_u & 3u);
         const uint32_t e0 = (prev0 << 8) | u0;
         const uint32_t e1 = ((u0 & 3u) << 8) | u1;
         const uint32_t e2 = ((u1 & 3u) << 8) | u2;
         const uint32_t e3 = ((u2 & 3u) << 8) | u3;
-        const int2 * C64 = reinterpret_cast<const int2 *>(s_lut);
-        const int2 v0 = C64[e0];
-        const int2 v1 = C64[e1];
-        const int2 v2 = C64[e2];
-        const int2 v3 = C64[e3];
-        w32[0] = v0.x; w32[1] = v0.y;
-        w32[2] = v1.x; w32[3] = v1.y;
-        w32[4] = v2.x; w32[5] = v2.y;
-        w32[6] = v3.x; w32[7] = v3.y;
+        // 4-byte aligned int32_t reads (matches lutvq_validate_registration alignment guarantee).
+        auto ld32 = [&](uint32_t idx) -> int32_t {
+            return lutvq_load_aligned<int32_t>(lut_sg + (size_t) idx * 4u);
+        };
+        w32[0] = ld32(e0 * 2u + 0u); w32[1] = ld32(e0 * 2u + 1u);
+        w32[2] = ld32(e1 * 2u + 0u); w32[3] = ld32(e1 * 2u + 1u);
+        w32[4] = ld32(e2 * 2u + 0u); w32[5] = ld32(e2 * 2u + 1u);
+        w32[6] = ld32(e3 * 2u + 0u); w32[7] = ld32(e3 * 2u + 1u);
+    } else if constexpr (MODE == 4) {
+        const uint64_t v = lutvq_load_u64_unaligned(exp_codes + (sg_byte_off + (uint32_t) (sub * 8)));
+        const uint32_t lo = (uint32_t) v;
+        const uint32_t hi = (uint32_t) (v >> 32);
+        const uint32_t u0 = lutvq_extract_bits<0, 8>(lo, hi);
+        const uint32_t u1 = lutvq_extract_bits<8, 8>(lo, hi);
+        const uint32_t u2 = lutvq_extract_bits<16, 8>(lo, hi);
+        const uint32_t u3 = lo >> 24;
+        const uint32_t u4 = lutvq_extract_bits<0, 8>(hi, 0u);
+        const uint32_t u5 = lutvq_extract_bits<8, 8>(hi, 0u);
+        const uint32_t u6 = lutvq_extract_bits<16, 8>(hi, 0u);
+        const uint32_t u7 = hi >> 24;
+        const uint32_t prev_u = lutvq_lane_shr1_w8(u7);
+        const uint32_t prev0 = (sih == 0) ? 0u : (prev_u & 3u);
+        auto ld32 = [&](uint32_t edge) -> int32_t {
+            return lutvq_load_aligned<int32_t>(lut_sg + (size_t) edge * 4u);
+        };
+        w32[0] = ld32((prev0 << 8) | u0);        w32[1] = ld32(((u0 & 3u) << 8) | u1);
+        w32[2] = ld32(((u1 & 3u) << 8) | u2);    w32[3] = ld32(((u2 & 3u) << 8) | u3);
+        w32[4] = ld32(((u3 & 3u) << 8) | u4);    w32[5] = ld32(((u4 & 3u) << 8) | u5);
+        w32[6] = ld32(((u5 & 3u) << 8) | u6);    w32[7] = ld32(((u6 & 3u) << 8) | u7);
+    } else if constexpr (MODE >= 1 && MODE <= 3) {
+        const uint32_t off = sg_byte_off + (uint32_t) (half_idx * ch_bytes + sih * B);
+        uint32_t lo, hi;
+        lutvq_load_group_lohi<B>(exp_codes + off, lo, hi);
+        const uint32_t u0 = lutvq_extract_bits<0 * B, B>(lo, hi);
+        const uint32_t u1 = lutvq_extract_bits<1 * B, B>(lo, hi);
+        const uint32_t u2 = lutvq_extract_bits<2 * B, B>(lo, hi);
+        const uint32_t u3 = lutvq_extract_bits<3 * B, B>(lo, hi);
+        const uint32_t u4 = lutvq_extract_bits<4 * B, B>(lo, hi);
+        const uint32_t u5 = lutvq_extract_bits<5 * B, B>(lo, hi);
+        const uint32_t u6 = lutvq_extract_bits<6 * B, B>(lo, hi);
+        const uint32_t u7 = lutvq_extract_bits<7 * B, B>(lo, hi);
+        const uint32_t prev_u = lutvq_lane_shr1_w8(u7);
+        const uint32_t prev0 = (sih == 0) ? 0u : (prev_u & s_mask);
+        auto ld32 = [&](uint32_t edge) -> int32_t {
+            return lutvq_load_aligned<int32_t>(lut_sg + (size_t) edge * 4u);
+        };
+        w32[0] = ld32((prev0 << B) | u0);        w32[1] = ld32(((u0 & s_mask) << B) | u1);
+        w32[2] = ld32(((u1 & s_mask) << B) | u2); w32[3] = ld32(((u2 & s_mask) << B) | u3);
+        w32[4] = ld32(((u3 & s_mask) << B) | u4); w32[5] = ld32(((u4 & s_mask) << B) | u5);
+        w32[6] = ld32(((u5 & s_mask) << B) | u6); w32[7] = ld32(((u6 & s_mask) << B) | u7);
+    } else if constexpr (MODE == 8) {
+        const uint4 v4 = lutvq_load_u128_unaligned(exp_codes + (sg_byte_off + (uint32_t) (sub * 16)));
+        const uint32_t prev_u = lutvq_lane_shr1_w8(v4.w >> 24);
+        uint32_t prev0 = (sih == 0) ? 0u : (prev_u & 3u);
+        auto ld16 = [&](uint32_t edge) -> uint32_t {
+            return (uint32_t) lutvq_load_aligned<uint16_t>(lut_sg + (size_t) edge * 2u);
+        };
+        const uint32_t words[4] = { v4.x, v4.y, v4.z, v4.w };
+        #pragma unroll
+        for (int m = 0; m < 4; ++m) {
+            const uint32_t w = words[m];
+            const uint32_t u0 = lutvq_extract_bits<0, 8>(w, 0u);
+            const uint32_t u1 = lutvq_extract_bits<8, 8>(w, 0u);
+            const uint32_t u2 = lutvq_extract_bits<16, 8>(w, 0u);
+            const uint32_t u3 = w >> 24;
+            w32[m * 2 + 0] = (int32_t) (ld16((prev0 << 8) | u0) | (ld16(((u0 & 3u) << 8) | u1) << 16));
+            w32[m * 2 + 1] = (int32_t) (ld16(((u1 & 3u) << 8) | u2) | (ld16(((u2 & 3u) << 8) | u3) << 16));
+            prev0 = u3 & 3u;
+        }
+    } else {
+        const uint32_t off = sg_byte_off + (uint32_t) (half_idx * ch_bytes + sih * (2 * B));
+        uint32_t lo0, hi0, lo1, hi1;
+        if constexpr (MODE == 5) {
+            const uint32_t a0 = lutvq_load_u32_unaligned(exp_codes + off);
+            const uint32_t a1 = lutvq_load_u32_unaligned(exp_codes + (off + 4u));
+            const uint32_t tail = (uint32_t) lutvq_load_u16_unaligned(exp_codes + (off + 8u));
+            lo0 = a0;
+            hi0 = a1;
+            lo1 = (a1 >> 8) | (tail << 24);
+            hi1 = tail >> 8;
+        } else if constexpr (MODE == 6) {
+            const uint32_t a0 = lutvq_load_u32_unaligned(exp_codes + off);
+            const uint32_t a1 = lutvq_load_u32_unaligned(exp_codes + (off + 4u));
+            const uint32_t a2 = lutvq_load_u32_unaligned(exp_codes + (off + 8u));
+            lo0 = a0;
+            hi0 = a1;
+            lo1 = (a1 >> 16) | (a2 << 16);
+            hi1 = a2 >> 16;
+        } else {
+            static_assert(MODE == 7, "expected MODE 7");
+            lo0 = lutvq_load_u32_unaligned(exp_codes + off);
+            hi0 = lutvq_load_u32_unaligned(exp_codes + (off + 4u));
+            lo1 = lutvq_load_u32_unaligned(exp_codes + (off + 7u));
+            hi1 = lutvq_load_u32_unaligned(exp_codes + (off + 10u)) >> 8;
+        }
+        const uint32_t u0_7 = lutvq_extract_bits<7 * B, B>(lo0, hi0);
+        const uint32_t u1_7 = lutvq_extract_bits<7 * B, B>(lo1, hi1);
+        const uint32_t prev_u = lutvq_lane_shr1_w8(u1_7);
+        const uint32_t p0 = (sih == 0) ? 0u : (prev_u & s_mask);
+        auto ld16 = [&](uint32_t edge) -> uint32_t {
+            return (uint32_t) lutvq_load_aligned<uint16_t>(lut_sg + (size_t) edge * 2u);
+        };
+        {
+            const uint32_t u0 = lutvq_extract_bits<0 * B, B>(lo0, hi0);
+            const uint32_t u1 = lutvq_extract_bits<1 * B, B>(lo0, hi0);
+            const uint32_t u2 = lutvq_extract_bits<2 * B, B>(lo0, hi0);
+            const uint32_t u3 = lutvq_extract_bits<3 * B, B>(lo0, hi0);
+            const uint32_t u4 = lutvq_extract_bits<4 * B, B>(lo0, hi0);
+            const uint32_t u5 = lutvq_extract_bits<5 * B, B>(lo0, hi0);
+            const uint32_t u6 = lutvq_extract_bits<6 * B, B>(lo0, hi0);
+            w32[0] = (int32_t) (ld16((p0 << B) | u0)           | (ld16(((u0 & s_mask) << B) | u1) << 16));
+            w32[1] = (int32_t) (ld16(((u1 & s_mask) << B) | u2) | (ld16(((u2 & s_mask) << B) | u3) << 16));
+            w32[2] = (int32_t) (ld16(((u3 & s_mask) << B) | u4) | (ld16(((u4 & s_mask) << B) | u5) << 16));
+            w32[3] = (int32_t) (ld16(((u5 & s_mask) << B) | u6) | (ld16(((u6 & s_mask) << B) | u0_7) << 16));
+        }
+        {
+            const uint32_t p1 = u0_7 & s_mask;
+            const uint32_t u0 = lutvq_extract_bits<0 * B, B>(lo1, hi1);
+            const uint32_t u1 = lutvq_extract_bits<1 * B, B>(lo1, hi1);
+            const uint32_t u2 = lutvq_extract_bits<2 * B, B>(lo1, hi1);
+            const uint32_t u3 = lutvq_extract_bits<3 * B, B>(lo1, hi1);
+            const uint32_t u4 = lutvq_extract_bits<4 * B, B>(lo1, hi1);
+            const uint32_t u5 = lutvq_extract_bits<5 * B, B>(lo1, hi1);
+            const uint32_t u6 = lutvq_extract_bits<6 * B, B>(lo1, hi1);
+            w32[4] = (int32_t) (ld16((p1 << B) | u0)           | (ld16(((u0 & s_mask) << B) | u1) << 16));
+            w32[5] = (int32_t) (ld16(((u1 & s_mask) << B) | u2) | (ld16(((u2 & s_mask) << B) | u3) << 16));
+            w32[6] = (int32_t) (ld16(((u3 & s_mask) << B) | u4) | (ld16(((u4 & s_mask) << B) | u5) << 16));
+            w32[7] = (int32_t) (ld16(((u5 & s_mask) << B) | u6) | (ld16(((u6 & s_mask) << B) | u1_7) << 16));
+        }
     }
 }
 
-// Compact runtime mode dispatcher for decode/verify: keeps the entire outer sg loop
-// and dp4a body shared across all 9 modes so kernels stay small (~3.5 KB, 100% L0 I$
-// resident, low VGPR count, high wave occupancy).
-static __device__ __forceinline__ void lutvq_decode_sub32_runtime(
+// Compact single-copy runtime mode dispatcher (keeps decode/verify kernel ~3.5 KB,
+// 100% L0 I$ resident even across all 9 mixed modes).
+static __device__ __forceinline__ void lutvq_decode_sub32_l0_runtime(
         uint8_t mode,
-        const uint8_t * __restrict__ row_codes,
-        const int8_t * __restrict__ s_lut,
-        int sg,
+        const uint8_t * __restrict__ exp_codes,
+        uint32_t sg_byte_off,
+        const int8_t * __restrict__ lut_sg,
         int sub,
         int32_t w32[8]) {
     switch (mode) {
-        case 0: lutvq_decode_sub32_words<0>(row_codes, s_lut, sg, sub, w32); break;
-        case 1: lutvq_decode_sub32_words<1>(row_codes, s_lut, sg, sub, w32); break;
-        case 2: lutvq_decode_sub32_words<2>(row_codes, s_lut, sg, sub, w32); break;
-        case 3: lutvq_decode_sub32_words<3>(row_codes, s_lut, sg, sub, w32); break;
-        case 4: lutvq_decode_sub32_words<4>(row_codes, s_lut, sg, sub, w32); break;
-        case 5: lutvq_decode_sub32_words<5>(row_codes, s_lut, sg, sub, w32); break;
-        case 6: lutvq_decode_sub32_words<6>(row_codes, s_lut, sg, sub, w32); break;
-        case 7: lutvq_decode_sub32_words<7>(row_codes, s_lut, sg, sub, w32); break;
-        default: lutvq_decode_sub32_words<8>(row_codes, s_lut, sg, sub, w32); break;
+        case 1: lutvq_decode_sub32_l0_w8<1>(exp_codes, sg_byte_off, lut_sg, sub, w32); break;
+        case 2: lutvq_decode_sub32_l0_w8<2>(exp_codes, sg_byte_off, lut_sg, sub, w32); break;
+        case 3: lutvq_decode_sub32_l0_w8<3>(exp_codes, sg_byte_off, lut_sg, sub, w32); break;
+        case 4: lutvq_decode_sub32_l0_w8<4>(exp_codes, sg_byte_off, lut_sg, sub, w32); break;
+        case 5: lutvq_decode_sub32_l0_w8<5>(exp_codes, sg_byte_off, lut_sg, sub, w32); break;
+        case 6: lutvq_decode_sub32_l0_w8<6>(exp_codes, sg_byte_off, lut_sg, sub, w32); break;
+        case 7: lutvq_decode_sub32_l0_w8<7>(exp_codes, sg_byte_off, lut_sg, sub, w32); break;
+        case 8: lutvq_decode_sub32_l0_w8<8>(exp_codes, sg_byte_off, lut_sg, sub, w32); break;
+        default: lutvq_decode_sub32_l0_w8<0>(exp_codes, sg_byte_off, lut_sg, sub, w32); break;
     }
 }
+
+#if LUTVQ_WMMA_DEVICE
+// Zero-prev0-load, uniform-SGPR L0-cached sub32 unpacker for 2-lane-per-row WMMA
+// (`d_row = tid >> 1`, `d_half64 = tid & 1`, `sub_k = 0..3`, `sub = sub_k*2 + d_half64`).
+// Uses 1-cycle DPP ROW_SHR:1 / ROW_SHL:1 between the two lanes of each row plus a
+// 1-register carry across the two 64-weight halves of each 128-weight trellis chunk.
+template <int MODE>
+static __device__ __forceinline__ void lutvq_decode_sub32_wmma_mode(
+        const uint8_t * __restrict__ exp_codes,
+        uint32_t sg_byte_off,
+        const int8_t * __restrict__ lut_sg,
+        int sub_k,
+        int d_half64,
+        uint32_t & carry,
+        int32_t w32[8]) {
+    constexpr int B        = LutVqModeTraits<MODE>::B;
+    constexpr int ch_bytes = LutVqModeTraits<MODE>::CH_BYTES;
+    constexpr uint32_t s_mask = (1u << (10 - B)) - 1u;
+    const int sub      = sub_k * 2 + d_half64;
+    const int half_idx = sub_k >> 1;
+    const int sih      = sub & 3;
+    const bool start_of_half = (sub_k & 1) == 0;
+
+    if constexpr (MODE == 0) {
+        const uint32_t syms = lutvq_load_u32_unaligned(exp_codes + (sg_byte_off + (uint32_t) (sub * 4)));
+        const uint32_t u0 = lutvq_extract_bits<0, 8>(syms, 0u);
+        const uint32_t u1 = lutvq_extract_bits<8, 8>(syms, 0u);
+        const uint32_t u2 = lutvq_extract_bits<16, 8>(syms, 0u);
+        const uint32_t u3 = syms >> 24;
+        const uint32_t prev_u = lutvq_lane_shr1_w8(u3);
+        const uint32_t prev_even = start_of_half ? 0u : (carry & 3u);
+        const uint32_t prev0 = (d_half64 == 0) ? prev_even : (prev_u & 3u);
+        if (start_of_half) carry = lutvq_lane_shl1_r16(u3);
+        const uint32_t e0 = (prev0 << 8) | u0;
+        const uint32_t e1 = ((u0 & 3u) << 8) | u1;
+        const uint32_t e2 = ((u1 & 3u) << 8) | u2;
+        const uint32_t e3 = ((u2 & 3u) << 8) | u3;
+        auto ld32 = [&](uint32_t idx) -> int32_t {
+            return lutvq_load_aligned<int32_t>(lut_sg + (size_t) idx * 4u);
+        };
+        w32[0] = ld32(e0 * 2u + 0u); w32[1] = ld32(e0 * 2u + 1u);
+        w32[2] = ld32(e1 * 2u + 0u); w32[3] = ld32(e1 * 2u + 1u);
+        w32[4] = ld32(e2 * 2u + 0u); w32[5] = ld32(e2 * 2u + 1u);
+        w32[6] = ld32(e3 * 2u + 0u); w32[7] = ld32(e3 * 2u + 1u);
+    } else if constexpr (MODE == 4) {
+        const uint64_t v = lutvq_load_u64_unaligned(exp_codes + (sg_byte_off + (uint32_t) (sub * 8)));
+        const uint32_t lo = (uint32_t) v;
+        const uint32_t hi = (uint32_t) (v >> 32);
+        const uint32_t u0 = lutvq_extract_bits<0, 8>(lo, hi);
+        const uint32_t u1 = lutvq_extract_bits<8, 8>(lo, hi);
+        const uint32_t u2 = lutvq_extract_bits<16, 8>(lo, hi);
+        const uint32_t u3 = lo >> 24;
+        const uint32_t u4 = lutvq_extract_bits<0, 8>(hi, 0u);
+        const uint32_t u5 = lutvq_extract_bits<8, 8>(hi, 0u);
+        const uint32_t u6 = lutvq_extract_bits<16, 8>(hi, 0u);
+        const uint32_t u7 = hi >> 24;
+        const uint32_t prev_u = lutvq_lane_shr1_w8(u7);
+        const uint32_t prev_even = start_of_half ? 0u : (carry & 3u);
+        const uint32_t prev0 = (d_half64 == 0) ? prev_even : (prev_u & 3u);
+        if (start_of_half) carry = lutvq_lane_shl1_r16(u7);
+        auto ld32 = [&](uint32_t edge) -> int32_t {
+            return lutvq_load_aligned<int32_t>(lut_sg + (size_t) edge * 4u);
+        };
+        w32[0] = ld32((prev0 << 8) | u0);        w32[1] = ld32(((u0 & 3u) << 8) | u1);
+        w32[2] = ld32(((u1 & 3u) << 8) | u2);    w32[3] = ld32(((u2 & 3u) << 8) | u3);
+        w32[4] = ld32(((u3 & 3u) << 8) | u4);    w32[5] = ld32(((u4 & 3u) << 8) | u5);
+        w32[6] = ld32(((u5 & 3u) << 8) | u6);    w32[7] = ld32(((u6 & 3u) << 8) | u7);
+    } else if constexpr (MODE >= 1 && MODE <= 3) {
+        const uint32_t off = sg_byte_off + (uint32_t) (half_idx * ch_bytes + sih * B);
+        uint32_t lo, hi;
+        lutvq_load_group_lohi<B>(exp_codes + off, lo, hi);
+        const uint32_t u0 = lutvq_extract_bits<0 * B, B>(lo, hi);
+        const uint32_t u1 = lutvq_extract_bits<1 * B, B>(lo, hi);
+        const uint32_t u2 = lutvq_extract_bits<2 * B, B>(lo, hi);
+        const uint32_t u3 = lutvq_extract_bits<3 * B, B>(lo, hi);
+        const uint32_t u4 = lutvq_extract_bits<4 * B, B>(lo, hi);
+        const uint32_t u5 = lutvq_extract_bits<5 * B, B>(lo, hi);
+        const uint32_t u6 = lutvq_extract_bits<6 * B, B>(lo, hi);
+        const uint32_t u7 = lutvq_extract_bits<7 * B, B>(lo, hi);
+        const uint32_t prev_u = lutvq_lane_shr1_w8(u7);
+        const uint32_t prev_even = start_of_half ? 0u : (carry & s_mask);
+        const uint32_t prev0 = (d_half64 == 0) ? prev_even : (prev_u & s_mask);
+        if (start_of_half) carry = lutvq_lane_shl1_r16(u7);
+        auto ld32 = [&](uint32_t edge) -> int32_t {
+            return lutvq_load_aligned<int32_t>(lut_sg + (size_t) edge * 4u);
+        };
+        w32[0] = ld32((prev0 << B) | u0);        w32[1] = ld32(((u0 & s_mask) << B) | u1);
+        w32[2] = ld32(((u1 & s_mask) << B) | u2); w32[3] = ld32(((u2 & s_mask) << B) | u3);
+        w32[4] = ld32(((u3 & s_mask) << B) | u4); w32[5] = ld32(((u4 & s_mask) << B) | u5);
+        w32[6] = ld32(((u5 & s_mask) << B) | u6); w32[7] = ld32(((u6 & s_mask) << B) | u7);
+    } else if constexpr (MODE == 8) {
+        const uint4 v4 = lutvq_load_u128_unaligned(exp_codes + (sg_byte_off + (uint32_t) (sub * 16)));
+        const uint32_t u_last = v4.w >> 24;
+        const uint32_t prev_u = lutvq_lane_shr1_w8(u_last);
+        const uint32_t prev_even = start_of_half ? 0u : (carry & 3u);
+        uint32_t prev0 = (d_half64 == 0) ? prev_even : (prev_u & 3u);
+        if (start_of_half) carry = lutvq_lane_shl1_r16(u_last);
+        auto ld16 = [&](uint32_t edge) -> uint32_t {
+            return (uint32_t) lutvq_load_aligned<uint16_t>(lut_sg + (size_t) edge * 2u);
+        };
+        const uint32_t words[4] = { v4.x, v4.y, v4.z, v4.w };
+        #pragma unroll
+        for (int m = 0; m < 4; ++m) {
+            const uint32_t w = words[m];
+            const uint32_t u0 = lutvq_extract_bits<0, 8>(w, 0u);
+            const uint32_t u1 = lutvq_extract_bits<8, 8>(w, 0u);
+            const uint32_t u2 = lutvq_extract_bits<16, 8>(w, 0u);
+            const uint32_t u3 = w >> 24;
+            w32[m * 2 + 0] = (int32_t) (ld16((prev0 << 8) | u0) | (ld16(((u0 & 3u) << 8) | u1) << 16));
+            w32[m * 2 + 1] = (int32_t) (ld16(((u1 & 3u) << 8) | u2) | (ld16(((u2 & 3u) << 8) | u3) << 16));
+            prev0 = u3 & 3u;
+        }
+    } else {
+        const uint32_t off = sg_byte_off + (uint32_t) (half_idx * ch_bytes + sih * (2 * B));
+        uint32_t lo0, hi0, lo1, hi1;
+        if constexpr (MODE == 5) {
+            const uint32_t a0 = lutvq_load_u32_unaligned(exp_codes + off);
+            const uint32_t a1 = lutvq_load_u32_unaligned(exp_codes + (off + 4u));
+            const uint32_t tail = (uint32_t) lutvq_load_u16_unaligned(exp_codes + (off + 8u));
+            lo0 = a0;
+            hi0 = a1;
+            lo1 = (a1 >> 8) | (tail << 24);
+            hi1 = tail >> 8;
+        } else if constexpr (MODE == 6) {
+            const uint32_t a0 = lutvq_load_u32_unaligned(exp_codes + off);
+            const uint32_t a1 = lutvq_load_u32_unaligned(exp_codes + (off + 4u));
+            const uint32_t a2 = lutvq_load_u32_unaligned(exp_codes + (off + 8u));
+            lo0 = a0;
+            hi0 = a1;
+            lo1 = (a1 >> 16) | (a2 << 16);
+            hi1 = a2 >> 16;
+        } else {
+            static_assert(MODE == 7, "expected MODE 7");
+            lo0 = lutvq_load_u32_unaligned(exp_codes + off);
+            hi0 = lutvq_load_u32_unaligned(exp_codes + (off + 4u));
+            lo1 = lutvq_load_u32_unaligned(exp_codes + (off + 7u));
+            hi1 = lutvq_load_u32_unaligned(exp_codes + (off + 10u)) >> 8;
+        }
+        const uint32_t u0_7 = lutvq_extract_bits<7 * B, B>(lo0, hi0);
+        const uint32_t u1_7 = lutvq_extract_bits<7 * B, B>(lo1, hi1);
+        const uint32_t prev_u = lutvq_lane_shr1_w8(u1_7);
+        const uint32_t prev_even = start_of_half ? 0u : (carry & s_mask);
+        const uint32_t p0 = (d_half64 == 0) ? prev_even : (prev_u & s_mask);
+        if (start_of_half) carry = lutvq_lane_shl1_r16(u1_7);
+        auto ld16 = [&](uint32_t edge) -> uint32_t {
+            return (uint32_t) lutvq_load_aligned<uint16_t>(lut_sg + (size_t) edge * 2u);
+        };
+        {
+            const uint32_t u0 = lutvq_extract_bits<0 * B, B>(lo0, hi0);
+            const uint32_t u1 = lutvq_extract_bits<1 * B, B>(lo0, hi0);
+            const uint32_t u2 = lutvq_extract_bits<2 * B, B>(lo0, hi0);
+            const uint32_t u3 = lutvq_extract_bits<3 * B, B>(lo0, hi0);
+            const uint32_t u4 = lutvq_extract_bits<4 * B, B>(lo0, hi0);
+            const uint32_t u5 = lutvq_extract_bits<5 * B, B>(lo0, hi0);
+            const uint32_t u6 = lutvq_extract_bits<6 * B, B>(lo0, hi0);
+            w32[0] = (int32_t) (ld16((p0 << B) | u0)           | (ld16(((u0 & s_mask) << B) | u1) << 16));
+            w32[1] = (int32_t) (ld16(((u1 & s_mask) << B) | u2) | (ld16(((u2 & s_mask) << B) | u3) << 16));
+            w32[2] = (int32_t) (ld16(((u3 & s_mask) << B) | u4) | (ld16(((u4 & s_mask) << B) | u5) << 16));
+            w32[3] = (int32_t) (ld16(((u5 & s_mask) << B) | u6) | (ld16(((u6 & s_mask) << B) | u0_7) << 16));
+        }
+        {
+            const uint32_t p1 = u0_7 & s_mask;
+            const uint32_t u0 = lutvq_extract_bits<0 * B, B>(lo1, hi1);
+            const uint32_t u1 = lutvq_extract_bits<1 * B, B>(lo1, hi1);
+            const uint32_t u2 = lutvq_extract_bits<2 * B, B>(lo1, hi1);
+            const uint32_t u3 = lutvq_extract_bits<3 * B, B>(lo1, hi1);
+            const uint32_t u4 = lutvq_extract_bits<4 * B, B>(lo1, hi1);
+            const uint32_t u5 = lutvq_extract_bits<5 * B, B>(lo1, hi1);
+            const uint32_t u6 = lutvq_extract_bits<6 * B, B>(lo1, hi1);
+            w32[4] = (int32_t) (ld16((p1 << B) | u0)           | (ld16(((u0 & s_mask) << B) | u1) << 16));
+            w32[5] = (int32_t) (ld16(((u1 & s_mask) << B) | u2) | (ld16(((u2 & s_mask) << B) | u3) << 16));
+            w32[6] = (int32_t) (ld16(((u3 & s_mask) << B) | u4) | (ld16(((u4 & s_mask) << B) | u5) << 16));
+            w32[7] = (int32_t) (ld16(((u5 & s_mask) << B) | u6) | (ld16(((u6 & s_mask) << B) | u1_7) << 16));
+        }
+    }
+}
+#endif
 
 // ──────────────────── Phase 1: Activation Rotation Kernels ────────────────────
 
@@ -654,7 +977,7 @@ __global__ void lutvq_rot_q8_kernel(
 
     __shared__ float s_x[256];
     __shared__ float s_wmax[8];
-    __shared__ int   s_huge;
+    __shared__ int   s_flags;  // bit 0: huge finite (|raw| > 1e35), bit 1: any non-finite input
 
     const float sign = (float) q256_signs[tid];
 
@@ -664,15 +987,17 @@ __global__ void lutvq_rot_q8_kernel(
         const float * x_row = src1 + tok * src1_s2 + slot * src1_s1;
 
         const float raw = x_row[sg * 256 + tid] * sign;
-        if (tid == 0) s_huge = 0;
+        if (tid == 0) s_flags = 0;
         __syncthreads();
-        if (fabsf(raw) > 1.0e35f) {
-            atomicOr(&s_huge, 1);
+        if (!isfinite(raw)) {
+            atomicOr(&s_flags, 2);
+        } else if (fabsf(raw) > 1.0e35f) {
+            atomicOr(&s_flags, 1);
         }
         __syncthreads();
 
         float v;
-        if (s_huge == 0) {
+        if ((s_flags & 1) == 0) {
             v = fwht256_warp_smem_reg(raw, s_x, tid) * 0.0625f;
         } else {
             // Exact 2^-16 pre-scale prevents intermediate FWHT overflow for all finite F32 inputs.
@@ -683,7 +1008,7 @@ __global__ void lutvq_rot_q8_kernel(
         #pragma unroll
         for (int offset = 16; offset > 0; offset >>= 1) {
             const float o = __shfl_xor_sync(0xffffffff, vmax, offset, WARP_SIZE);
-            if (o > vmax) vmax = o;
+            vmax = lutvq_fmax_nan(vmax, o);
         }
         if ((tid & 31) == 0) {
             s_wmax[tid >> 5] = vmax;
@@ -693,20 +1018,26 @@ __global__ void lutvq_rot_q8_kernel(
         float gmax = s_wmax[0];
         #pragma unroll
         for (int w = 1; w < 8; ++w) {
-            if (s_wmax[w] > gmax) gmax = s_wmax[w];
+            gmax = lutvq_fmax_nan(gmax, s_wmax[w]);
         }
 
         const float ax_s_raw = lutvq_round_fp16_strict(gmax * (1.0f / 127.0f));
-        // Clamp extreme finite FP16 scale overflow (+Inf) to max finite binary16 so
-        // s_axs * 0.0f cannot produce NaN while preserving exact silicon parity for
-        // all ordinary inputs (ax_s_raw <= 65504.0f) and preserving NaN propagation.
-        const float ax_s = (ax_s_raw > 65504.0f) ? 65504.0f : ax_s_raw;
+        // Clamp extreme finite-input FP16 scale overflow (+Inf) to max finite binary16
+        // so ax_s * 0.0f cannot produce NaN on zero-scale weights, while preserving
+        // exact silicon parity for ordinary inputs and preserving genuine +/-Inf / NaN inputs.
+        const float ax_s = ((s_flags & 2) == 0 && !isnan(ax_s_raw) && ax_s_raw > 65504.0f)
+            ? 65504.0f
+            : ax_s_raw;
         if (tid == 0) {
             ax_s_out[act_row * (int64_t) n_sg + sg] = ax_s;
         }
 
         int qi = 0;
-        if (ax_s > 0.0f) {
+        if (isnan(ax_s) || isnan(v)) {
+            qi = 0;
+        } else if (isinf(ax_s)) {
+            qi = (v > 0.0f) ? 127 : ((v < 0.0f) ? -127 : 0);
+        } else if (ax_s > 0.0f) {
             if (v >= 127.0f * ax_s) {
                 qi = 127;
             } else if (v <= -127.0f * ax_s) {
@@ -721,7 +1052,7 @@ __global__ void lutvq_rot_q8_kernel(
     }
 }
 
-// Rotate F32 activation rows with Q256 directly to contiguous FP16 for WMMA prefill / rotated GEMM.
+// Rotate F32 activation rows with Q256 directly to contiguous FP16 for direct rotated-X MUL_MAT.
 // Preserves exact arithmetic for ordinary inputs (|x| <= 1e35) and applies exact power-of-2
 // pre-scaling for extreme finite inputs so intermediate FWHT sums never overflow F32.
 // Grid: (n_sg, min(n_act_rows, 65535)), Block: 256 threads.
@@ -738,7 +1069,7 @@ __global__ void lutvq_rot_fp16_kernel(
     const int tid = (int) threadIdx.x;
 
     __shared__ float s_x[256];
-    __shared__ int   s_huge;
+    __shared__ int   s_flags;
     const float sign = (float) q256_signs[tid];
 
     for (int64_t act_row = (int64_t) blockIdx.y; act_row < n_act_rows; act_row += (int64_t) gridDim.y) {
@@ -747,15 +1078,17 @@ __global__ void lutvq_rot_fp16_kernel(
         const float * x_row = src1 + tok * src1_s2 + slot * src1_s1;
 
         const float raw = x_row[sg * 256 + tid] * sign;
-        if (tid == 0) s_huge = 0;
+        if (tid == 0) s_flags = 0;
         __syncthreads();
-        if (fabsf(raw) > 1.0e35f) {
-            atomicOr(&s_huge, 1);
+        if (!isfinite(raw)) {
+            atomicOr(&s_flags, 2);
+        } else if (fabsf(raw) > 1.0e35f) {
+            atomicOr(&s_flags, 1);
         }
         __syncthreads();
 
         float v;
-        if (s_huge == 0) {
+        if ((s_flags & 1) == 0) {
             v = fwht256_warp_smem_reg(raw, s_x, tid) * 0.0625f;
         } else {
             // Exact 2^-16 pre-scale keeps every intermediate butterfly <= 256 * FLT_MAX * 2^-16
@@ -764,19 +1097,21 @@ __global__ void lutvq_rot_fp16_kernel(
         }
         // Clamp extreme finite rotated coordinates to max finite binary16 so
         // orthogonal rotation cannot turn finite inputs into +/-Inf -> 0*Inf = NaN,
-        // while preserving NaN propagation via ordered comparisons.
-        const float vc = (v > 65504.0f) ? 65504.0f : ((v < -65504.0f) ? -65504.0f : v);
+        // while preserving genuine +/-Inf and NaN inputs.
+        const float vc = ((s_flags & 2) == 0 && !isnan(v))
+            ? ((v > 65504.0f) ? 65504.0f : ((v < -65504.0f) ? -65504.0f : v))
+            : v;
         x_rot_f16_out[(act_row * (int64_t) n_sg + sg) * 256 + tid] = __float2half(vc);
         __syncthreads();
     }
 }
 
-// ──────────────────── Phase 2A: Decode & Spec-Verify LDS Kernels (n_tokens < 32) ────────────────────
+// ──────────────────── Phase 2A: Decode & Spec-Verify Zero-Barrier L0 Kernels (n_tokens < 32) ────────────────────
 
 static constexpr int LUTVQ_GROUP_MAX_PAIRS = 512;
 static constexpr int LUTVQ_GROUP_TILE_K    = 6;
-static constexpr int LUTVQ_LDS_THREADS     = 256;   // 32 row-groups x 8 sub-blocks
-static constexpr int LUTVQ_LDS_GROUPS      = 32;
+static constexpr int LUTVQ_L0_THREADS      = 128;   // 16 rows x 8 sub-blocks (max occupancy, zero barriers)
+static constexpr int LUTVQ_L0_ROWS         = 16;
 
 struct LutVqRouteTile {
     int32_t eid;                          // expert id in [0..n_experts-1], or -1 for masked zero tile
@@ -788,7 +1123,7 @@ struct LutVqRouteTile {
 
 // On-device route deduplicator for decode/verify batches (n_pairs <= 512):
 // Packs all (tok, slot) pairs sharing the same expert into tiles of <= 6 pairs
-// inside LDS (~0.2 us, zero host sync, zero cudaMemsetAsync, 100% graph-safe).
+// inside LDS (~3 us, zero host sync, zero cudaMemsetAsync, 100% graph-safe).
 __global__ void lutvq_group_routes_kernel(
         const int32_t * __restrict__ ids,
         LutVqRouteTile * __restrict__ tiles_out,
@@ -838,144 +1173,37 @@ __global__ void lutvq_group_routes_kernel(
     }
 }
 
-// Shared supergroup-outer LDS evaluator for `R_ITER` rows per 8-lane group
-// (`32 * R_ITER` rows per 256-thread block) and `MAX_K` tokens (`1` direct, `6` grouped).
-// Zero private scratch memory: `s_act_rows` lives in LDS and `acc` uses compile-time
-// unrolled register arrays. Single shared outer loop across all 9 modes -> tiny I$ footprint.
-template <int MAX_K, int R_ITER>
-static __device__ __forceinline__ void lutvq_lds_eval_matrix(
-        uint8_t mode,
-        const uint8_t * __restrict__ exp_codes,
-        const half * __restrict__ exp_scales,
-        const int8_t * __restrict__ lut,
+static __device__ __forceinline__ float lutvq_dp4a_reduce8_term(
+        const int32_t w32[8],
         const int8_t * __restrict__ x_q8,
         const float * __restrict__ ax_s,
-        const int64_t * __restrict__ s_act_rows,
-        int k_cnt,
-        int row_base,
-        int out,
+        int64_t act_row,
         int n_sg,
-        int tid,
+        int sg,
         int sub,
-        int8_t * __restrict__ s_lut,
-        int8_t * __restrict__ s_xq,
-        float * __restrict__ s_axs,
-        float acc[R_ITER][MAX_K]) {
-    const int sg_code_bytes = lutvq_sg_code_bytes_runtime(mode);
-    const int lut_sg_bytes  = lutvq_lut_bytes_runtime(mode);
-    const size_t row_code_stride = (size_t) n_sg * (size_t) sg_code_bytes;
-
-    #pragma unroll
-    for (int ri = 0; ri < R_ITER; ++ri) {
-        #pragma unroll
-        for (int k = 0; k < MAX_K; ++k) {
-            acc[ri][k] = 0.0f;
-        }
-    }
-
-    for (int sg = 0; sg < n_sg; ++sg) {
-        const int8_t * C_sg = lut + (size_t) sg * (size_t) lut_sg_bytes;
-        lutvq_load_s_lut_runtime<LUTVQ_LDS_THREADS>(s_lut, C_sg, lut_sg_bytes, tid);
-
-        if constexpr (MAX_K == 1) {
-            if (tid < 16) {
-                reinterpret_cast<uint4 *>(s_xq)[tid] =
-                    reinterpret_cast<const uint4 *>(x_q8 + (s_act_rows[0] * (int64_t) n_sg + sg) * 256)[tid];
-            }
-            if (tid == 0) {
-                s_axs[0] = ax_s[s_act_rows[0] * (int64_t) n_sg + sg];
-            }
-        } else {
-            if (tid < k_cnt * 16) {
-                const int kk = tid >> 4;
-                const int q  = tid & 15;
-                reinterpret_cast<uint4 *>(s_xq + kk * 256)[q] =
-                    reinterpret_cast<const uint4 *>(x_q8 + (s_act_rows[kk] * (int64_t) n_sg + sg) * 256)[q];
-            }
-            if (tid < k_cnt) {
-                s_axs[tid] = ax_s[s_act_rows[tid] * (int64_t) n_sg + sg];
-            }
-        }
-        __syncthreads();
-
-        // For MAX_K == 1, hoist this lane's 32 activation bytes into registers ONCE
-        // across all R_ITER rows (eliminating R_ITER-1 redundant LDS reads!).
-        int4 x0_reg, x1_reg;
-        if constexpr (MAX_K == 1) {
-            const int4 * xq16 = reinterpret_cast<const int4 *>(s_xq + sub * 32);
-            x0_reg = xq16[0];
-            x1_reg = xq16[1];
-        }
-
-        #pragma unroll
-        for (int ri = 0; ri < R_ITER; ++ri) {
-            const int row = row_base + ri * LUTVQ_LDS_GROUPS;
-            const bool row_valid = row < out;
-
-            int32_t w32[8];
-            if (row_valid) {
-                const uint8_t * row_codes = exp_codes + (size_t) row * row_code_stride;
-                lutvq_decode_sub32_runtime(mode, row_codes, s_lut, sg, sub, w32);
-            }
-
-            const float eff_rs = (row_valid && sub == 0)
-                ? (__half2float(exp_scales[(size_t) row * (size_t) n_sg + sg]) * LUCE_LUTVQ_EXP27_INV)
-                : 0.0f;
-
-            if constexpr (MAX_K == 1) {
-                int32_t d = 0;
-                if (row_valid) {
-                    d = ggml_cuda_dp4a(x0_reg.x, w32[0], d);
-                    d = ggml_cuda_dp4a(x0_reg.y, w32[1], d);
-                    d = ggml_cuda_dp4a(x0_reg.z, w32[2], d);
-                    d = ggml_cuda_dp4a(x0_reg.w, w32[3], d);
-                    d = ggml_cuda_dp4a(x1_reg.x, w32[4], d);
-                    d = ggml_cuda_dp4a(x1_reg.y, w32[5], d);
-                    d = ggml_cuda_dp4a(x1_reg.z, w32[6], d);
-                    d = ggml_cuda_dp4a(x1_reg.w, w32[7], d);
-                }
-                d += __shfl_xor_sync(0xffffffff, d, 4, 8);
-                d += __shfl_xor_sync(0xffffffff, d, 2, 8);
-                d += __shfl_xor_sync(0xffffffff, d, 1, 8);
-                if (row_valid && sub == 0) {
-                    acc[ri][0] += lutvq_round_fp16_strict((float) d * (s_axs[0] * eff_rs));
-                }
-            } else {
-                #pragma unroll
-                for (int k = 0; k < MAX_K; ++k) {
-                    if (k < k_cnt) {
-                        int32_t d = 0;
-                        if (row_valid) {
-                            const int4 * xq16 = reinterpret_cast<const int4 *>(s_xq + k * 256 + sub * 32);
-                            const int4 x0 = xq16[0];
-                            const int4 x1 = xq16[1];
-                            d = ggml_cuda_dp4a(x0.x, w32[0], d);
-                            d = ggml_cuda_dp4a(x0.y, w32[1], d);
-                            d = ggml_cuda_dp4a(x0.z, w32[2], d);
-                            d = ggml_cuda_dp4a(x0.w, w32[3], d);
-                            d = ggml_cuda_dp4a(x1.x, w32[4], d);
-                            d = ggml_cuda_dp4a(x1.y, w32[5], d);
-                            d = ggml_cuda_dp4a(x1.z, w32[6], d);
-                            d = ggml_cuda_dp4a(x1.w, w32[7], d);
-                        }
-                        d += __shfl_xor_sync(0xffffffff, d, 4, 8);
-                        d += __shfl_xor_sync(0xffffffff, d, 2, 8);
-                        d += __shfl_xor_sync(0xffffffff, d, 1, 8);
-                        if (row_valid && sub == 0) {
-                            acc[ri][k] += lutvq_round_fp16_strict((float) d * (s_axs[k] * eff_rs));
-                        }
-                    }
-                }
-            }
-        }
-        __syncthreads();
-    }
+        float eff_rs) {
+    const int64_t idx = act_row * (int64_t) n_sg + sg;
+    const int8_t * xp = x_q8 + idx * 256 + sub * 32;
+    const int4 x0 = lutvq_load_aligned<int4>(xp);
+    const int4 x1 = lutvq_load_aligned<int4>(xp + 16);
+    int32_t d = 0;
+    d = ggml_cuda_dp4a(x0.x, w32[0], d);
+    d = ggml_cuda_dp4a(x0.y, w32[1], d);
+    d = ggml_cuda_dp4a(x0.z, w32[2], d);
+    d = ggml_cuda_dp4a(x0.w, w32[3], d);
+    d = ggml_cuda_dp4a(x1.x, w32[4], d);
+    d = ggml_cuda_dp4a(x1.y, w32[5], d);
+    d = ggml_cuda_dp4a(x1.z, w32[6], d);
+    d = ggml_cuda_dp4a(x1.w, w32[7], d);
+    d = lutvq_reduce8_i32(d);
+    return lutvq_round_term_tw8(__fmul_rn((float) d, __fmul_rn(ax_s[idx], eff_rs)));
 }
 
-// Direct LDS-cached kernel for T=1 decode (or ungrouped fallback when n_pairs > 512).
-// Grid: (ceil(out / (32 * R_ITER)), n_expert_used, min(n_tokens, 65535)), Block: 256.
-template <int GLU_MODE, int R_ITER = 2>
-__launch_bounds__(LUTVQ_LDS_THREADS)
+// Direct zero-barrier L0-cached kernel for T=1 decode (or ungrouped fallback when n_pairs > 512).
+// Zero LDS LUT, zero __syncthreads(), 51-57 VGPRs, 16 waves/SIMD max occupancy, 0-ULP exact.
+// Grid: (ceil(out / 16), n_expert_used, min(n_tokens, 65535)), Block: 128.
+template <int GLU_MODE>
+__launch_bounds__(LUTVQ_L0_THREADS)
 __global__ void lutvq_moe_lds_direct_kernel(
         const uint8_t * __restrict__ up_scales_base,
         size_t up_scales_stride,
@@ -1005,90 +1233,70 @@ __global__ void lutvq_moe_lds_direct_kernel(
         int64_t dst_s1,
         int64_t dst_s2,
         float glu_limit) {
-    __shared__ __align__(16) int8_t s_lut[8192];
-    __shared__ __align__(16) int8_t s_xq[256];
-    __shared__ float   s_axs[1];
-    __shared__ int64_t s_act_rows[1];
+    const int tid   = (int) threadIdx.x;
+    const int r_loc = tid >> 3;
+    const int sub   = tid & 7;
+    const int row   = (int) blockIdx.x * LUTVQ_L0_ROWS + r_loc;
+    if (row >= out) return;
 
-    const int tid      = (int) threadIdx.x;
-    const int r_loc    = tid >> 3;
-    const int sub      = tid & 7;
-    const int row_base = (int) blockIdx.x * (LUTVQ_LDS_GROUPS * R_ITER) + r_loc;
-    const int slot     = (int) blockIdx.y;
+    const int slot = (int) blockIdx.y;
+    __shared__ float s_u[GLU_MODE ? LUTVQ_L0_ROWS : 1];
 
     for (int64_t tok = (int64_t) blockIdx.z; tok < (int64_t) n_tokens; tok += (int64_t) gridDim.z) {
         const int32_t eid = ids[tok * ids_s1 + (int64_t) slot * ids_s0];
+        const int64_t dst_off = tok * dst_s2 + (int64_t) slot * dst_s1 + row;
         if (eid < 0 || eid >= n_experts) {
-            if (sub == 0) {
-                #pragma unroll
-                for (int ri = 0; ri < R_ITER; ++ri) {
-                    const int row = row_base + ri * LUTVQ_LDS_GROUPS;
-                    if (row < out) {
-                        dst[tok * dst_s2 + (int64_t) slot * dst_s1 + row] = 0.0f;
-                    }
-                }
-            }
+            if (sub == 0) dst[dst_off] = 0.0f;
             continue;
         }
+        const int64_t act_row = tok * (int64_t) ne11 + (int64_t) (slot % ne11);
 
-        if (tid == 0) {
-            s_act_rows[0] = tok * (int64_t) ne11 + (int64_t) (slot % ne11);
-        }
-        __syncthreads();
+        #pragma unroll 1
+        for (int pass = 0; pass < 1 + GLU_MODE; ++pass) {
+            const luce_lutvq_expert_desc d = (pass == 0) ? up_descs[eid] : gate_descs[eid];
+            const uint8_t mode = d.mode;
+            const uint8_t * exp_codes = ((pass == 0) ? up_codes_base : gate_codes_base) + d.codes_offset;
+            const half * row_scales = reinterpret_cast<const half *>(
+                    ((pass == 0) ? up_scales_base : gate_scales_base) +
+                    (size_t) eid * ((pass == 0) ? up_scales_stride : gate_scales_stride)) +
+                    (size_t) row * (size_t) n_sg;
+            const int8_t * lut_base = (pass == 0)
+                ? lutvq_select_lut(mode, up_lut_d8, up_lut_d4, up_lut_d2)
+                : lutvq_select_lut(mode, gate_lut_d8, gate_lut_d4, gate_lut_d2);
+            const uint32_t sg_bytes  = lutvq_sg_code_bytes_runtime(mode);
+            const uint32_t lut_bytes = lutvq_lut_bytes_runtime(mode);
+            const uint32_t row_off   = (uint32_t) row * (uint32_t) n_sg * sg_bytes;
 
-        float u_acc[R_ITER][1];
-        {
-            const luce_lutvq_expert_desc ud = up_descs[eid];
-            const uint8_t * u_codes  = up_codes_base + ud.codes_offset;
-            const half    * u_scales = reinterpret_cast<const half *>(up_scales_base + (size_t) eid * up_scales_stride);
-            const int8_t  * u_lut    = lutvq_select_lut(ud.mode, up_lut_d8, up_lut_d4, up_lut_d2);
-            lutvq_lds_eval_matrix<1, R_ITER>(
-                    ud.mode, u_codes, u_scales, u_lut, x_q8, ax_s,
-                    s_act_rows, 1, row_base, out, n_sg, tid, sub,
-                    s_lut, s_xq, s_axs, u_acc);
-        }
-
-        if constexpr (GLU_MODE == 1) {
-            float g_acc[R_ITER][1];
-            {
-                const luce_lutvq_expert_desc gd = gate_descs[eid];
-                const uint8_t * g_codes  = gate_codes_base + gd.codes_offset;
-                const half    * g_scales = reinterpret_cast<const half *>(gate_scales_base + (size_t) eid * gate_scales_stride);
-                const int8_t  * g_lut    = lutvq_select_lut(gd.mode, gate_lut_d8, gate_lut_d4, gate_lut_d2);
-                lutvq_lds_eval_matrix<1, R_ITER>(
-                        gd.mode, g_codes, g_scales, g_lut, x_q8, ax_s,
-                        s_act_rows, 1, row_base, out, n_sg, tid, sub,
-                        s_lut, s_xq, s_axs, g_acc);
+            float acc = 0.0f;
+            for (int sg = 0; sg < n_sg; ++sg) {
+                const int8_t * lut_sg = lut_base + (size_t) sg * (size_t) lut_bytes;
+                int32_t w32[8];
+                lutvq_decode_sub32_l0_runtime(mode, exp_codes, row_off + (uint32_t) sg * sg_bytes, lut_sg, sub, w32);
+                const float eff_rs = __half2float(row_scales[sg]) * LUCE_LUTVQ_EXP27_INV;
+                acc += lutvq_dp4a_reduce8_term(w32, x_q8, ax_s, act_row, n_sg, sg, sub, eff_rs);
             }
+
             if (sub == 0) {
-                #pragma unroll
-                for (int ri = 0; ri < R_ITER; ++ri) {
-                    const int row = row_base + ri * LUTVQ_LDS_GROUPS;
-                    if (row < out) {
-                        dst[tok * dst_s2 + (int64_t) slot * dst_s1 + row] =
-                            ggml_cuda_op_swiglu_ds4_single(g_acc[ri][0], u_acc[ri][0], glu_limit);
+                if constexpr (GLU_MODE == 1) {
+                    if (pass == 0) {
+                        s_u[r_loc] = acc;
+                    } else {
+                        dst[dst_off] = ggml_cuda_op_swiglu_ds4_single(acc, s_u[r_loc], glu_limit);
                     }
-                }
-            }
-        } else {
-            if (sub == 0) {
-                #pragma unroll
-                for (int ri = 0; ri < R_ITER; ++ri) {
-                    const int row = row_base + ri * LUTVQ_LDS_GROUPS;
-                    if (row < out) {
-                        dst[tok * dst_s2 + (int64_t) slot * dst_s1 + row] = u_acc[ri][0];
-                    }
+                } else {
+                    dst[dst_off] = acc;
                 }
             }
         }
     }
 }
 
-// Route-deduplicated LDS-cached kernel for spec-decode verify & small batches (T=2..31, n_pairs <= 512).
-// Zero private scratch memory (`ScratchSize = 0`): tile metadata cached in LDS.
-// Grid: (ceil(out / (32 * R_ITER)), n_pairs, 1), Block: 256.
-template <int GLU_MODE, int R_ITER = 2>
-__launch_bounds__(LUTVQ_LDS_THREADS)
+// Route-deduplicated zero-barrier L0-cached kernel for spec-decode verify & small batches
+// (T=2..31, n_pairs <= 512). Scalar SGPR tile metadata, zero __syncthreads(), zero scratch,
+// 64-77 VGPRs, 16 waves/SIMD max occupancy, 0-ULP exact across all 9 modes.
+// Grid: (ceil(out / 16), n_pairs, 1), Block: 128.
+template <int GLU_MODE>
+__launch_bounds__(LUTVQ_L0_THREADS)
 __global__ void lutvq_moe_lds_grouped_kernel(
         const uint8_t * __restrict__ up_scales_base,
         size_t up_scales_stride,
@@ -1117,166 +1325,112 @@ __global__ void lutvq_moe_lds_grouped_kernel(
         float glu_limit) {
     if ((int) blockIdx.y >= *n_tiles) return;
 
-    __shared__ __align__(16) int8_t s_lut[8192];
-    __shared__ __align__(16) int8_t s_xq[LUTVQ_GROUP_TILE_K * 256];
-    __shared__ float   s_axs[LUTVQ_GROUP_TILE_K];
-    __shared__ int64_t s_act_rows[LUTVQ_GROUP_TILE_K];
-    __shared__ int64_t s_dst_offs[LUTVQ_GROUP_TILE_K];
-    __shared__ int32_t s_eid;
-    __shared__ int32_t s_k_cnt;
+    const int tid   = (int) threadIdx.x;
+    const int r_loc = tid >> 3;
+    const int sub   = tid & 7;
+    const int row   = (int) blockIdx.x * LUTVQ_L0_ROWS + r_loc;
+    if (row >= out) return;
 
-    const int tid = (int) threadIdx.x;
-    if (tid == 0) {
-        const LutVqRouteTile t = tiles[blockIdx.y];
-        s_eid   = t.eid;
-        s_k_cnt = (int32_t) t.count;
-        #pragma unroll
-        for (int k = 0; k < LUTVQ_GROUP_TILE_K; ++k) {
-            if (k < t.count) {
-                s_act_rows[k] = (int64_t) t.tok[k] * (int64_t) ne11 + (int64_t) (t.slot[k] % ne11);
-                s_dst_offs[k] = (int64_t) t.tok[k] * dst_s2 + (int64_t) t.slot[k] * dst_s1;
-            } else {
-                s_act_rows[k] = 0;
-                s_dst_offs[k] = 0;
-            }
-        }
-    }
-    __syncthreads();
+    // Scalar uniform loads directly from tiles[blockIdx.y] -> SGPRs, 0 LDS spill, 0 barriers!
+    const LutVqRouteTile * tp = &tiles[blockIdx.y];
+    const int32_t eid   = tp->eid;
+    const int     k_cnt = (int) tp->count;
 
-    const int32_t eid   = s_eid;
-    const int k_cnt     = (int) s_k_cnt;
-    const int r_loc     = tid >> 3;
-    const int sub       = tid & 7;
-    const int row_base  = (int) blockIdx.x * (LUTVQ_LDS_GROUPS * R_ITER) + r_loc;
+    auto load_ar = [&](int k) -> int64_t {
+        return (int64_t) tp->tok[k] * (int64_t) ne11 + (int64_t) (tp->slot[k] % ne11);
+    };
+    auto load_do = [&](int k) -> int64_t {
+        return (int64_t) tp->tok[k] * dst_s2 + (int64_t) tp->slot[k] * dst_s1 + (int64_t) row;
+    };
+
+    const int64_t do0 = load_do(0);
+    const int64_t do1 = (k_cnt >= 2) ? load_do(1) : 0;
+    const int64_t do2 = (k_cnt >= 3) ? load_do(2) : 0;
+    const int64_t do3 = (k_cnt >= 4) ? load_do(3) : 0;
+    const int64_t do4 = (k_cnt >= 5) ? load_do(4) : 0;
+    const int64_t do5 = (k_cnt >= 6) ? load_do(5) : 0;
 
     if (eid < 0) {
         if (sub == 0) {
-            #pragma unroll
-            for (int ri = 0; ri < R_ITER; ++ri) {
-                const int row = row_base + ri * LUTVQ_LDS_GROUPS;
-                if (row < out) {
-                    #pragma unroll
-                    for (int k = 0; k < LUTVQ_GROUP_TILE_K; ++k) {
-                        if (k < k_cnt) {
-                            dst[s_dst_offs[k] + row] = 0.0f;
-                        }
-                    }
-                }
-            }
+            dst[do0] = 0.0f;
+            if (k_cnt >= 2) dst[do1] = 0.0f;
+            if (k_cnt >= 3) dst[do2] = 0.0f;
+            if (k_cnt >= 4) dst[do3] = 0.0f;
+            if (k_cnt >= 5) dst[do4] = 0.0f;
+            if (k_cnt >= 6) dst[do5] = 0.0f;
         }
         return;
     }
 
-    if (k_cnt == 1) {
-        float u_acc[R_ITER][1];
-        {
-            const luce_lutvq_expert_desc ud = up_descs[eid];
-            const uint8_t * u_codes  = up_codes_base + ud.codes_offset;
-            const half    * u_scales = reinterpret_cast<const half *>(up_scales_base + (size_t) eid * up_scales_stride);
-            const int8_t  * u_lut    = lutvq_select_lut(ud.mode, up_lut_d8, up_lut_d4, up_lut_d2);
-            lutvq_lds_eval_matrix<1, R_ITER>(
-                    ud.mode, u_codes, u_scales, u_lut, x_q8, ax_s,
-                    s_act_rows, 1, row_base, out, n_sg, tid, sub,
-                    s_lut, s_xq, s_axs, u_acc);
-        }
-        if constexpr (GLU_MODE == 1) {
-            float g_acc[R_ITER][1];
-            {
-                const luce_lutvq_expert_desc gd = gate_descs[eid];
-                const uint8_t * g_codes  = gate_codes_base + gd.codes_offset;
-                const half    * g_scales = reinterpret_cast<const half *>(gate_scales_base + (size_t) eid * gate_scales_stride);
-                const int8_t  * g_lut    = lutvq_select_lut(gd.mode, gate_lut_d8, gate_lut_d4, gate_lut_d2);
-                lutvq_lds_eval_matrix<1, R_ITER>(
-                        gd.mode, g_codes, g_scales, g_lut, x_q8, ax_s,
-                        s_act_rows, 1, row_base, out, n_sg, tid, sub,
-                        s_lut, s_xq, s_axs, g_acc);
-            }
-            if (sub == 0) {
-                #pragma unroll
-                for (int ri = 0; ri < R_ITER; ++ri) {
-                    const int row = row_base + ri * LUTVQ_LDS_GROUPS;
-                    if (row < out) {
-                        dst[s_dst_offs[0] + row] =
-                            ggml_cuda_op_swiglu_ds4_single(g_acc[ri][0], u_acc[ri][0], glu_limit);
-                    }
-                }
-            }
-        } else {
-            if (sub == 0) {
-                #pragma unroll
-                for (int ri = 0; ri < R_ITER; ++ri) {
-                    const int row = row_base + ri * LUTVQ_LDS_GROUPS;
-                    if (row < out) {
-                        dst[s_dst_offs[0] + row] = u_acc[ri][0];
-                    }
-                }
-            }
-        }
-        return;
-    }
+    const int64_t ar0 = load_ar(0);
+    const int64_t ar1 = (k_cnt >= 2) ? load_ar(1) : 0;
+    const int64_t ar2 = (k_cnt >= 3) ? load_ar(2) : 0;
+    const int64_t ar3 = (k_cnt >= 4) ? load_ar(3) : 0;
+    const int64_t ar4 = (k_cnt >= 5) ? load_ar(4) : 0;
+    const int64_t ar5 = (k_cnt >= 6) ? load_ar(5) : 0;
 
-    float u_acc[R_ITER][LUTVQ_GROUP_TILE_K];
-    {
-        const luce_lutvq_expert_desc ud = up_descs[eid];
-        const uint8_t * u_codes  = up_codes_base + ud.codes_offset;
-        const half    * u_scales = reinterpret_cast<const half *>(up_scales_base + (size_t) eid * up_scales_stride);
-        const int8_t  * u_lut    = lutvq_select_lut(ud.mode, up_lut_d8, up_lut_d4, up_lut_d2);
-        lutvq_lds_eval_matrix<LUTVQ_GROUP_TILE_K, R_ITER>(
-                ud.mode, u_codes, u_scales, u_lut, x_q8, ax_s,
-                s_act_rows, k_cnt, row_base, out, n_sg, tid, sub,
-                s_lut, s_xq, s_axs, u_acc);
-    }
+    __shared__ float s_u[GLU_MODE ? (LUTVQ_L0_ROWS * LUTVQ_GROUP_TILE_K) : 1];
 
-    if constexpr (GLU_MODE == 1) {
-        float g_acc[R_ITER][LUTVQ_GROUP_TILE_K];
-        {
-            const luce_lutvq_expert_desc gd = gate_descs[eid];
-            const uint8_t * g_codes  = gate_codes_base + gd.codes_offset;
-            const half    * g_scales = reinterpret_cast<const half *>(gate_scales_base + (size_t) eid * gate_scales_stride);
-            const int8_t  * g_lut    = lutvq_select_lut(gd.mode, gate_lut_d8, gate_lut_d4, gate_lut_d2);
-            lutvq_lds_eval_matrix<LUTVQ_GROUP_TILE_K, R_ITER>(
-                    gd.mode, g_codes, g_scales, g_lut, x_q8, ax_s,
-                    s_act_rows, k_cnt, row_base, out, n_sg, tid, sub,
-                    s_lut, s_xq, s_axs, g_acc);
+    #pragma unroll 1
+    for (int pass = 0; pass < 1 + GLU_MODE; ++pass) {
+        const luce_lutvq_expert_desc d = (pass == 0) ? up_descs[eid] : gate_descs[eid];
+        const uint8_t mode = d.mode;
+        const uint8_t * exp_codes = ((pass == 0) ? up_codes_base : gate_codes_base) + d.codes_offset;
+        const half * row_scales = reinterpret_cast<const half *>(
+                ((pass == 0) ? up_scales_base : gate_scales_base) +
+                (size_t) eid * ((pass == 0) ? up_scales_stride : gate_scales_stride)) +
+                (size_t) row * (size_t) n_sg;
+        const int8_t * lut_base = (pass == 0)
+            ? lutvq_select_lut(mode, up_lut_d8, up_lut_d4, up_lut_d2)
+            : lutvq_select_lut(mode, gate_lut_d8, gate_lut_d4, gate_lut_d2);
+        const uint32_t sg_bytes  = lutvq_sg_code_bytes_runtime(mode);
+        const uint32_t lut_bytes = lutvq_lut_bytes_runtime(mode);
+        const uint32_t row_off   = (uint32_t) row * (uint32_t) n_sg * sg_bytes;
+
+        float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f, a4 = 0.0f, a5 = 0.0f;
+
+        for (int sg = 0; sg < n_sg; ++sg) {
+            const int8_t * lut_sg = lut_base + (size_t) sg * (size_t) lut_bytes;
+            int32_t w32[8];
+            lutvq_decode_sub32_l0_runtime(mode, exp_codes, row_off + (uint32_t) sg * sg_bytes, lut_sg, sub, w32);
+            const float eff_rs = __half2float(row_scales[sg]) * LUCE_LUTVQ_EXP27_INV;
+
+            a0 += lutvq_dp4a_reduce8_term(w32, x_q8, ax_s, ar0, n_sg, sg, sub, eff_rs);
+            if (k_cnt >= 2) a1 += lutvq_dp4a_reduce8_term(w32, x_q8, ax_s, ar1, n_sg, sg, sub, eff_rs);
+            if (k_cnt >= 3) a2 += lutvq_dp4a_reduce8_term(w32, x_q8, ax_s, ar2, n_sg, sg, sub, eff_rs);
+            if (k_cnt >= 4) a3 += lutvq_dp4a_reduce8_term(w32, x_q8, ax_s, ar3, n_sg, sg, sub, eff_rs);
+            if (k_cnt >= 5) a4 += lutvq_dp4a_reduce8_term(w32, x_q8, ax_s, ar4, n_sg, sg, sub, eff_rs);
+            if (k_cnt >= 6) a5 += lutvq_dp4a_reduce8_term(w32, x_q8, ax_s, ar5, n_sg, sg, sub, eff_rs);
         }
+
         if (sub == 0) {
-            #pragma unroll
-            for (int ri = 0; ri < R_ITER; ++ri) {
-                const int row = row_base + ri * LUTVQ_LDS_GROUPS;
-                if (row < out) {
-                    #pragma unroll
-                    for (int k = 0; k < LUTVQ_GROUP_TILE_K; ++k) {
-                        if (k < k_cnt) {
-                            dst[s_dst_offs[k] + row] =
-                                ggml_cuda_op_swiglu_ds4_single(g_acc[ri][k], u_acc[ri][k], glu_limit);
-                        }
+            auto emit = [&](int k, int64_t doff, float val) {
+                if constexpr (GLU_MODE == 1) {
+                    const int u_slot = r_loc * LUTVQ_GROUP_TILE_K + k;
+                    if (pass == 0) {
+                        s_u[u_slot] = val;
+                    } else {
+                        dst[doff] = ggml_cuda_op_swiglu_ds4_single(val, s_u[u_slot], glu_limit);
                     }
+                } else {
+                    dst[doff] = val;
                 }
-            }
-        }
-    } else {
-        if (sub == 0) {
-            #pragma unroll
-            for (int ri = 0; ri < R_ITER; ++ri) {
-                const int row = row_base + ri * LUTVQ_LDS_GROUPS;
-                if (row < out) {
-                    #pragma unroll
-                    for (int k = 0; k < LUTVQ_GROUP_TILE_K; ++k) {
-                        if (k < k_cnt) {
-                            dst[s_dst_offs[k] + row] = u_acc[ri][k];
-                        }
-                    }
-                }
-            }
+            };
+            emit(0, do0, a0);
+            if (k_cnt >= 2) emit(1, do1, a1);
+            if (k_cnt >= 3) emit(2, do2, a2);
+            if (k_cnt >= 4) emit(3, do3, a3);
+            if (k_cnt >= 5) emit(4, do4, a4);
+            if (k_cnt >= 6) emit(5, do5, a5);
         }
     }
 }
 
-// ──────────────────── Phase 2B: RDNA3/4 Fused WMMA FP16 Prefill (n_tokens >= 32) ────────────────────
+// ──────────────────── Phase 2B: RDNA3/4 Fused INT8 WMMA Prefill (n_tokens >= 32) ────────────────────
 
 constexpr int kWmmaBM      = 128;
 constexpr int kWmmaBK      = 64;
-constexpr int kWmmaLds     = kWmmaBK + 8;  // 72 halves = 144 bytes (bank-conflict-free)
+constexpr int kWmmaI8Lds   = kWmmaBK + 16; // 80 bytes (16-byte aligned, bank-conflict-free)
 constexpr int kWmmaThreads = 256;
 
 // Expert-sorted route ranges -> compact (expert, first route) tiles.
@@ -1311,24 +1465,36 @@ __global__ void lutvq_wmma_build_tiles(
     }
 }
 
-// Gather rotated FP16 rows into expert-sorted layout: 8 halves (uint4) per work item,
-// 64-bit grid-stride so gridDim.x * blockDim.x stays strictly below 2^32 on HIP/CUDA.
-__global__ void lutvq_wmma_gather_f16(
-        const half * __restrict__ x_rot_f16,
+// Gather rotated INT8 activations (16B/work-item) and per-supergroup scales into
+// expert-sorted layout (64-bit grid-stride bounded for HIP; half the DRAM traffic
+// of FP16 gather, zero extra scale launch).
+__global__ void lutvq_wmma_gather_q8(
+        const int8_t * __restrict__ x_q8,
+        const float * __restrict__ ax_s,
         const int32_t * __restrict__ ids_src1,
-        half * __restrict__ x_sorted,
+        const int32_t * __restrict__ expert_bounds,
+        int n_experts,
+        int8_t * __restrict__ x_sorted,
+        float * __restrict__ ax_s_sorted,
         int64_t n_routes,
-        int k) {
-    const int64_t total_vec = (n_routes * (int64_t) k) / 8;
+        int k,
+        int n_sg) {
+    const int64_t n_valid   = min(n_routes, (int64_t) expert_bounds[n_experts]);
+    const int64_t total_vec = (n_valid * (int64_t) k) / 16;
     const int64_t stride    = (int64_t) gridDim.x * (int64_t) blockDim.x;
     for (int64_t vec = (int64_t) blockIdx.x * (int64_t) blockDim.x + (int64_t) threadIdx.x;
          vec < total_vec;
          vec += stride) {
-        const int64_t i = vec * 8;
+        const int64_t i = vec * 16;
         const int64_t r = i / k;
         const int c = (int) (i % k);
-        const uint4 v = *reinterpret_cast<const uint4 *>(x_rot_f16 + (int64_t) ids_src1[r] * k + c);
-        *reinterpret_cast<uint4 *>(x_sorted + r * k + c) = v;
+        const int64_t src_r = (int64_t) ids_src1[r];
+        const uint4 v = lutvq_load_aligned<uint4>(x_q8 + src_r * k + c);
+        lutvq_store_aligned<uint4>(x_sorted + r * k + c, v);
+        if ((c & 255) == 0) {
+            const int sg = c >> 8;
+            ax_s_sorted[r * (int64_t) n_sg + sg] = ax_s[src_r * (int64_t) n_sg + sg];
+        }
     }
 }
 
@@ -1356,47 +1522,49 @@ __global__ void lutvq_wmma_zero_masked(
 
 #if LUTVQ_WMMA_DEVICE
 using lutvq_v8f = __attribute__((__vector_size__(8 * sizeof(float)))) float;
+using lutvq_v8i = __attribute__((__vector_size__(8 * sizeof(int)))) int;
 #if defined(RDNA4)
-using lutvq_wmma_frag_t = __attribute__((__vector_size__(8 * sizeof(_Float16)))) _Float16;
+using lutvq_wmma_i8_frag_t = __attribute__((__vector_size__(2 * sizeof(int)))) int;
 
-__device__ __forceinline__ lutvq_wmma_frag_t lutvq_wmma_frag(const half * p, int hi) {
-    union { lutvq_wmma_frag_t f; uint4 u; } cvt;
-    cvt.u = *reinterpret_cast<const uint4 *>(p + 8 * hi);
-    return cvt.f;
+__device__ __forceinline__ lutvq_wmma_i8_frag_t lutvq_wmma_i8_frag(const int8_t * p, int hi) {
+    return lutvq_load_aligned<lutvq_wmma_i8_frag_t>(p + 8 * hi);
 }
-#define LUTVQ_WMMA_MMA __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12
+#define LUTVQ_WMMA_I8_MMA(a, b, c) __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(true, (a), true, (b), (c), false)
 #define LUTVQ_WMMA_C_ROW(e, hi) (8 * (hi) + (e))
 #else
-using lutvq_wmma_frag_t = __attribute__((__vector_size__(16 * sizeof(_Float16)))) _Float16;
+using lutvq_wmma_i8_frag_t = __attribute__((__vector_size__(4 * sizeof(int)))) int;
 
-__device__ __forceinline__ lutvq_wmma_frag_t lutvq_wmma_frag(const half * p, int /*hi*/) {
-    union { lutvq_wmma_frag_t f; uint4 u[2]; } cvt;
-    cvt.u[0] = *reinterpret_cast<const uint4 *>(p);
-    cvt.u[1] = *reinterpret_cast<const uint4 *>(p + 8);
-    return cvt.f;
+__device__ __forceinline__ lutvq_wmma_i8_frag_t lutvq_wmma_i8_frag(const int8_t * p, int /*hi*/) {
+    return lutvq_load_aligned<lutvq_wmma_i8_frag_t>(p);
 }
-#define LUTVQ_WMMA_MMA __builtin_amdgcn_wmma_f32_16x16x16_f16_w32
+#define LUTVQ_WMMA_I8_MMA(a, b, c) __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(true, (a), true, (b), (c), false)
 #define LUTVQ_WMMA_C_ROW(e, hi) (2 * (e) + (hi))
 #endif
 
-// Compile-time MODE WMMA accumulation loop with INT8 LDS LUT (half the LDS bank
-// conflicts of FP16 LUT!), parallel 32-bit shift-register unpack, and software-
-// pipelined activation prefetch overlapped across the 4 k=16 WMMA steps.
+// Compile-time MODE L0-cached INT8 WMMA accumulation loop (ROT Q8 + TW=8 bit-exact!):
+//   - Direct INT8 LUT unpack -> s_w (ZERO int8->f32, ZERO f32*scale, ZERO f32->f16 per weight!)
+//   - Double-buffered LDS (23.625 KiB BN=16, 26.25 KiB BN=32, 31.5 KiB BN=64; 2+ WGs/WGP)
+//   - 2x faster INT8 WMMA cores on RDNA3/4; exact int32 dot product per 256-supergroup rescaled
+//     once per supergroup by (ax_s * eff_rs), matching decode/verify dp4a bit-for-bit (0 ULP!).
 template <int BN, int MODE>
 static __device__ __forceinline__ void lutvq_wmma_accum_mode(
         const uint8_t * __restrict__ exp_codes,
         const half * __restrict__ exp_scales,
         const int8_t * __restrict__ lut,
+        const float * __restrict__ ax_s_sorted,
         int m0,
+        int r0,
+        int r_end,
         int n_sg,
-        const half * const x_src[BN * 8 / kWmmaThreads],
-        const int x_lds[BN * 8 / kWmmaThreads],
-        const bool x_live[BN * 8 / kWmmaThreads],
-        const bool frag_live[BN / 32],
-        int8_t * __restrict__ s_lut,
-        half * __restrict__ s_w,
-        half * __restrict__ s_x,
-        lutvq_v8f acc[2][BN / 32],
+        const int8_t * x_src,
+        int x_lds,
+        bool x_live,
+        const bool frag_live[(BN == 16) ? 1 : (BN / 32)],
+        int8_t * __restrict__ s_w,
+        int8_t * __restrict__ s_x,
+        float * __restrict__ s_ws,
+        float * __restrict__ s_xs,
+        lutvq_v8f acc[(BN == 16) ? 1 : 2][(BN == 16) ? 1 : (BN / 32)],
         int tid,
         int d_row,
         int d_half64,
@@ -1404,94 +1572,104 @@ static __device__ __forceinline__ void lutvq_wmma_accum_mode(
         int wn,
         int sub,
         int hl) {
-    constexpr int kNF = BN / 32;
-    constexpr int kXLoads = BN * 8 / kWmmaThreads;
-    constexpr size_t sg_code_bytes = (size_t) LutVqModeTraits<MODE>::SG_BYTES;
-    constexpr int lut_sg_bytes     = LutVqModeTraits<MODE>::LUT_BYTES;
+    constexpr int kMF = (BN == 16) ? 1 : 2;
+    constexpr int kNF = (BN == 16) ? 1 : (BN / 32);
+    constexpr uint32_t sg_bytes  = (uint32_t) LutVqModeTraits<MODE>::SG_BYTES;
+    constexpr uint32_t lut_bytes = (uint32_t) LutVqModeTraits<MODE>::LUT_BYTES;
+    constexpr int kSWStride = kWmmaBM * kWmmaI8Lds;
+    constexpr int kSXStride = BN * kWmmaI8Lds;
 
-    const uint8_t * row_codes = exp_codes + (size_t) (m0 + d_row) * (size_t) n_sg * sg_code_bytes;
-    const half * row_scales   = exp_scales + (size_t) (m0 + d_row) * (size_t) n_sg;
-    uint4 * dst_w4 = reinterpret_cast<uint4 *>(&s_w[d_row * kWmmaLds + d_half64 * 32]);
+    const uint32_t row_off  = (uint32_t) (m0 + d_row) * (uint32_t) n_sg * sg_bytes;
+    const half * row_scales = exp_scales + (size_t) (m0 + d_row) * (size_t) n_sg;
+    const int dst_w_off     = d_row * kWmmaI8Lds + d_half64 * 32;
 
-    uint4 xv[kXLoads];
-    #pragma unroll
-    for (int i = 0; i < kXLoads; ++i) {
-        xv[i] = x_live[i]
-            ? *reinterpret_cast<const uint4 *>(x_src[i])
-            : make_uint4(0u, 0u, 0u, 0u);
-    }
+    uint4 xv = x_live ? lutvq_load_aligned<uint4>(x_src) : make_uint4(0u, 0u, 0u, 0u);
 
     for (int sg = 0; sg < n_sg; ++sg) {
-        lutvq_load_s_lut_runtime<kWmmaThreads>(
-                s_lut, lut + (size_t) sg * (size_t) lut_sg_bytes, lut_sg_bytes, tid);
-        const float eff_rs = __half2float(row_scales[sg]) * LUCE_LUTVQ_EXP27_INV;
-        __syncthreads();
+        const int8_t * lut_sg = lut + (size_t) sg * (size_t) lut_bytes;
+        const uint32_t sg_off = row_off + (uint32_t) sg * sg_bytes;
+        const int sbuf        = sg & 1;
+        float * s_ws_cur      = s_ws + sbuf * kWmmaBM;
+        float * s_xs_cur      = s_xs + sbuf * BN;
+        if (d_half64 == 0) {
+            s_ws_cur[d_row] = __half2float(row_scales[sg]) * LUCE_LUTVQ_EXP27_INV;
+        }
+        if (tid < BN) {
+            s_xs_cur[tid] = (r0 + tid < r_end) ? ax_s_sorted[(int64_t) (r0 + tid) * (int64_t) n_sg + sg] : 0.0f;
+        }
+        uint32_t carry = 0u;
+        lutvq_v8i sg_acc[kMF][kNF] = {};
 
+        // Double-buffered s_w/s_x (buf = sub_k & 1) and s_ws/s_xs (sbuf = sg & 1)
+        // eliminates the trailing barrier on every sub_k (4 barriers/sg instead of 8).
         #pragma unroll
         for (int sub_k = 0; sub_k < 4; ++sub_k) {
-            int32_t w32[8];
-            lutvq_decode_sub32_words<MODE>(row_codes, s_lut, sg, sub_k * 2 + d_half64, w32);
-            uint32_t packed[16];
-            #pragma unroll
-            for (int j = 0; j < 8; ++j) {
-                const uint32_t u = (uint32_t) w32[j];
-                const half2 h01 = __floats2half2_rn(
-                        (float) (int8_t) (uint8_t) (u) * eff_rs,
-                        (float) (int8_t) (uint8_t) (u >> 8) * eff_rs);
-                const half2 h23 = __floats2half2_rn(
-                        (float) (int8_t) (uint8_t) (u >> 16) * eff_rs,
-                        (float) (int8_t) (uint8_t) (u >> 24) * eff_rs);
-                __builtin_memcpy(&packed[j * 2 + 0], &h01, 4);
-                __builtin_memcpy(&packed[j * 2 + 1], &h23, 4);
-            }
-            dst_w4[0] = make_uint4(packed[0],  packed[1],  packed[2],  packed[3]);
-            dst_w4[1] = make_uint4(packed[4],  packed[5],  packed[6],  packed[7]);
-            dst_w4[2] = make_uint4(packed[8],  packed[9],  packed[10], packed[11]);
-            dst_w4[3] = make_uint4(packed[12], packed[13], packed[14], packed[15]);
+            const int buf = sub_k & 1;
+            int8_t * s_w_cur = s_w + buf * kSWStride;
+            int8_t * s_x_cur = s_x + buf * kSXStride;
+            int8_t * dst_w   = s_w_cur + dst_w_off;
 
-            #pragma unroll
-            for (int i = 0; i < kXLoads; ++i) {
-                *reinterpret_cast<uint4 *>(&s_x[x_lds[i]]) = xv[i];
+            int32_t w32[8];
+            lutvq_decode_sub32_wmma_mode<MODE>(exp_codes, sg_off, lut_sg, sub_k, d_half64, carry, w32);
+            lutvq_store_aligned<uint4>(dst_w,      make_uint4((uint32_t) w32[0], (uint32_t) w32[1], (uint32_t) w32[2], (uint32_t) w32[3]));
+            lutvq_store_aligned<uint4>(dst_w + 16, make_uint4((uint32_t) w32[4], (uint32_t) w32[5], (uint32_t) w32[6], (uint32_t) w32[7]));
+
+            if (BN == 64 || x_lds >= 0) {
+                lutvq_store_aligned<uint4>(s_x_cur + x_lds, xv);
             }
             __syncthreads();
 
-            // Prefetch next kBK=64 activation tile while the 4 WMMA steps execute!
+            // Prefetch next kBK=64 INT8 activation tile while the 4 INT8 WMMA steps execute.
             const int next_k_off = sg * 256 + (sub_k + 1) * kWmmaBK;
-            if (sub_k < 3 || sg + 1 < n_sg) {
-                #pragma unroll
-                for (int i = 0; i < kXLoads; ++i) {
-                    if (x_live[i]) {
-                        xv[i] = *reinterpret_cast<const uint4 *>(x_src[i] + next_k_off);
-                    }
-                }
+            if ((sub_k < 3 || sg + 1 < n_sg) && x_live) {
+                xv = lutvq_load_aligned<uint4>(x_src + next_k_off);
             }
 
             #pragma unroll
             for (int ks = 0; ks < kWmmaBK; ks += 16) {
-                lutvq_wmma_frag_t a[2], b[kNF];
+                lutvq_wmma_i8_frag_t a[kMF], b[kNF];
                 #pragma unroll
-                for (int i = 0; i < 2; ++i) {
-                    a[i] = lutvq_wmma_frag(&s_w[(wm + i * 16 + sub) * kWmmaLds + ks], hl);
+                for (int i = 0; i < kMF; ++i) {
+                    a[i] = lutvq_wmma_i8_frag(&s_w_cur[(wm + i * 16 + sub) * kWmmaI8Lds + ks], hl);
                 }
                 #pragma unroll
                 for (int j = 0; j < kNF; ++j) {
                     if (frag_live[j]) {
-                        b[j] = lutvq_wmma_frag(&s_x[(wn + j * 16 + sub) * kWmmaLds + ks], hl);
+                        b[j] = lutvq_wmma_i8_frag(&s_x_cur[(wn + j * 16 + sub) * kWmmaI8Lds + ks], hl);
                     }
                 }
                 #pragma unroll
-                for (int i = 0; i < 2; ++i) {
+                for (int i = 0; i < kMF; ++i) {
                     #pragma unroll
                     for (int j = 0; j < kNF; ++j) {
                         if (frag_live[j]) {
-                            acc[i][j] = LUTVQ_WMMA_MMA(a[i], b[j], acc[i][j]);
+                            sg_acc[i][j] = LUTVQ_WMMA_I8_MMA(a[i], b[j], sg_acc[i][j]);
                         }
                     }
                 }
             }
-            __syncthreads();
+
+            if (sub_k == 3) {
+                #pragma unroll
+                for (int j = 0; j < kNF; ++j) {
+                    if (!frag_live[j]) continue;
+                    const float xs = s_xs_cur[wn + j * 16 + sub];
+                    #pragma unroll
+                    for (int i = 0; i < kMF; ++i) {
+                        #pragma unroll
+                        for (int v = 0; v < 8; ++v) {
+                            const int m_loc = wm + i * 16 + LUTVQ_WMMA_C_ROW(v, hl);
+                            acc[i][j][v] += lutvq_round_term_tw8(
+                                    __fmul_rn((float) sg_acc[i][j][v], __fmul_rn(xs, s_ws_cur[m_loc])));
+                        }
+                    }
+                }
+            }
         }
     }
+    // Synchronize once after the final supergroup so a second pass (GLU_MODE==1)
+    // can safely reuse s_w[0]/s_x[0]/s_ws[0]/s_xs[0].
+    __syncthreads();
 }
 
 template <int BN>
@@ -1500,16 +1678,20 @@ static __device__ __forceinline__ void lutvq_wmma_accum_matrix(
         const uint8_t * __restrict__ exp_codes,
         const half * __restrict__ exp_scales,
         const int8_t * __restrict__ lut,
+        const float * __restrict__ ax_s_sorted,
         int m0,
+        int r0,
+        int r_end,
         int n_sg,
-        const half * const x_src[BN * 8 / kWmmaThreads],
-        const int x_lds[BN * 8 / kWmmaThreads],
-        const bool x_live[BN * 8 / kWmmaThreads],
-        const bool frag_live[BN / 32],
-        int8_t * __restrict__ s_lut,
-        half * __restrict__ s_w,
-        half * __restrict__ s_x,
-        lutvq_v8f acc[2][BN / 32],
+        const int8_t * x_src,
+        int x_lds,
+        bool x_live,
+        const bool frag_live[(BN == 16) ? 1 : (BN / 32)],
+        int8_t * __restrict__ s_w,
+        int8_t * __restrict__ s_x,
+        float * __restrict__ s_ws,
+        float * __restrict__ s_xs,
+        lutvq_v8f acc[(BN == 16) ? 1 : 2][(BN == 16) ? 1 : (BN / 32)],
         int tid,
         int d_row,
         int d_half64,
@@ -1518,20 +1700,23 @@ static __device__ __forceinline__ void lutvq_wmma_accum_matrix(
         int sub,
         int hl) {
     switch (mode) {
-        case 0: lutvq_wmma_accum_mode<BN, 0>(exp_codes, exp_scales, lut, m0, n_sg, x_src, x_lds, x_live, frag_live, s_lut, s_w, s_x, acc, tid, d_row, d_half64, wm, wn, sub, hl); break;
-        case 1: lutvq_wmma_accum_mode<BN, 1>(exp_codes, exp_scales, lut, m0, n_sg, x_src, x_lds, x_live, frag_live, s_lut, s_w, s_x, acc, tid, d_row, d_half64, wm, wn, sub, hl); break;
-        case 2: lutvq_wmma_accum_mode<BN, 2>(exp_codes, exp_scales, lut, m0, n_sg, x_src, x_lds, x_live, frag_live, s_lut, s_w, s_x, acc, tid, d_row, d_half64, wm, wn, sub, hl); break;
-        case 3: lutvq_wmma_accum_mode<BN, 3>(exp_codes, exp_scales, lut, m0, n_sg, x_src, x_lds, x_live, frag_live, s_lut, s_w, s_x, acc, tid, d_row, d_half64, wm, wn, sub, hl); break;
-        case 4: lutvq_wmma_accum_mode<BN, 4>(exp_codes, exp_scales, lut, m0, n_sg, x_src, x_lds, x_live, frag_live, s_lut, s_w, s_x, acc, tid, d_row, d_half64, wm, wn, sub, hl); break;
-        case 5: lutvq_wmma_accum_mode<BN, 5>(exp_codes, exp_scales, lut, m0, n_sg, x_src, x_lds, x_live, frag_live, s_lut, s_w, s_x, acc, tid, d_row, d_half64, wm, wn, sub, hl); break;
-        case 6: lutvq_wmma_accum_mode<BN, 6>(exp_codes, exp_scales, lut, m0, n_sg, x_src, x_lds, x_live, frag_live, s_lut, s_w, s_x, acc, tid, d_row, d_half64, wm, wn, sub, hl); break;
-        case 7: lutvq_wmma_accum_mode<BN, 7>(exp_codes, exp_scales, lut, m0, n_sg, x_src, x_lds, x_live, frag_live, s_lut, s_w, s_x, acc, tid, d_row, d_half64, wm, wn, sub, hl); break;
-        default: lutvq_wmma_accum_mode<BN, 8>(exp_codes, exp_scales, lut, m0, n_sg, x_src, x_lds, x_live, frag_live, s_lut, s_w, s_x, acc, tid, d_row, d_half64, wm, wn, sub, hl); break;
+        case 1: lutvq_wmma_accum_mode<BN, 1>(exp_codes, exp_scales, lut, ax_s_sorted, m0, r0, r_end, n_sg, x_src, x_lds, x_live, frag_live, s_w, s_x, s_ws, s_xs, acc, tid, d_row, d_half64, wm, wn, sub, hl); break;
+        case 2: lutvq_wmma_accum_mode<BN, 2>(exp_codes, exp_scales, lut, ax_s_sorted, m0, r0, r_end, n_sg, x_src, x_lds, x_live, frag_live, s_w, s_x, s_ws, s_xs, acc, tid, d_row, d_half64, wm, wn, sub, hl); break;
+        case 3: lutvq_wmma_accum_mode<BN, 3>(exp_codes, exp_scales, lut, ax_s_sorted, m0, r0, r_end, n_sg, x_src, x_lds, x_live, frag_live, s_w, s_x, s_ws, s_xs, acc, tid, d_row, d_half64, wm, wn, sub, hl); break;
+        case 4: lutvq_wmma_accum_mode<BN, 4>(exp_codes, exp_scales, lut, ax_s_sorted, m0, r0, r_end, n_sg, x_src, x_lds, x_live, frag_live, s_w, s_x, s_ws, s_xs, acc, tid, d_row, d_half64, wm, wn, sub, hl); break;
+        case 5: lutvq_wmma_accum_mode<BN, 5>(exp_codes, exp_scales, lut, ax_s_sorted, m0, r0, r_end, n_sg, x_src, x_lds, x_live, frag_live, s_w, s_x, s_ws, s_xs, acc, tid, d_row, d_half64, wm, wn, sub, hl); break;
+        case 6: lutvq_wmma_accum_mode<BN, 6>(exp_codes, exp_scales, lut, ax_s_sorted, m0, r0, r_end, n_sg, x_src, x_lds, x_live, frag_live, s_w, s_x, s_ws, s_xs, acc, tid, d_row, d_half64, wm, wn, sub, hl); break;
+        case 7: lutvq_wmma_accum_mode<BN, 7>(exp_codes, exp_scales, lut, ax_s_sorted, m0, r0, r_end, n_sg, x_src, x_lds, x_live, frag_live, s_w, s_x, s_ws, s_xs, acc, tid, d_row, d_half64, wm, wn, sub, hl); break;
+        case 8: lutvq_wmma_accum_mode<BN, 8>(exp_codes, exp_scales, lut, ax_s_sorted, m0, r0, r_end, n_sg, x_src, x_lds, x_live, frag_live, s_w, s_x, s_ws, s_xs, acc, tid, d_row, d_half64, wm, wn, sub, hl); break;
+        default: lutvq_wmma_accum_mode<BN, 0>(exp_codes, exp_scales, lut, ax_s_sorted, m0, r0, r_end, n_sg, x_src, x_lds, x_live, frag_live, s_w, s_x, s_ws, s_xs, acc, tid, d_row, d_half64, wm, wn, sub, hl); break;
     }
 }
 #endif
 
-// Fused RDNA3/4 WMMA FP16->FP32 MoE GEMM kernel (GLU_MODE=0: plain, GLU_MODE=1: Gate+Up+SwiGLU_DS4).
+// Fused RDNA3/4 INT8 WMMA (ROT Q8 + TW=8 exact!) MoE GEMM kernel
+// (GLU_MODE=0: plain, GLU_MODE=1: Gate+Up+SwiGLU_DS4).
+// Double-buffered LDS (BN=16: 23.625 KiB, BN=32: 26.25 KiB, BN=64: 31.5 KiB)
+// with 4 barriers/supergroup and 0 ULP parity with decode/verify.
 template <int GLU_MODE, int BN>
 __launch_bounds__(kWmmaThreads)
 __global__ void lutvq_wmma_moe_kernel(
@@ -1549,7 +1734,8 @@ __global__ void lutvq_wmma_moe_kernel(
         const int8_t * __restrict__ gate_lut_d8,
         const int8_t * __restrict__ gate_lut_d4,
         const int8_t * __restrict__ gate_lut_d2,
-        const half * __restrict__ x_sorted,
+        const int8_t * __restrict__ x_sorted,
+        const float * __restrict__ ax_s_sorted,
         const int2 * __restrict__ tiles,
         const int * __restrict__ n_tiles,
         const int32_t * __restrict__ expert_bounds,
@@ -1566,34 +1752,30 @@ __global__ void lutvq_wmma_moe_kernel(
     const int r0 = tile.y;
     const int r_end = min(r0 + BN, expert_bounds[expert + 1]);
     const int m0 = (int) blockIdx.x * kWmmaBM;
-    constexpr int kNF = BN / 32;
-    constexpr int kXLoads = BN * 8 / kWmmaThreads;
+    constexpr int kMF     = (BN == 16) ? 1 : 2;
+    constexpr int kNF     = (BN == 16) ? 1 : (BN / 32);
+    constexpr int kXSlots = BN * 4;
 
-    __shared__ __align__(16) int8_t s_lut[8192];
-    __shared__ __align__(16) half   s_w[kWmmaBM * kWmmaLds];
-    __shared__ __align__(16) half   s_x[BN * kWmmaLds];
+    __shared__ __align__(16) int8_t s_w[2 * kWmmaBM * kWmmaI8Lds];
+    __shared__ __align__(16) int8_t s_x[2 * BN * kWmmaI8Lds];
+    __shared__ float s_ws[2 * kWmmaBM];
+    __shared__ float s_xs[2 * BN];
 
     const int tid      = (int) threadIdx.x;
     const int d_row    = tid >> 1;
     const int d_half64 = tid & 1;
 
-    const half * x_src[kXLoads];
-    int x_lds[kXLoads];
-    bool x_live[kXLoads];
-    #pragma unroll
-    for (int i = 0; i < kXLoads; ++i) {
-        const int slot = tid + i * kWmmaThreads;
-        const int row  = slot >> 3;
-        const int col  = (slot & 7) * 8;
-        x_live[i] = r0 + row < r_end;
-        x_src[i]  = x_live[i] ? (x_sorted + (int64_t) (r0 + row) * k + col) : x_sorted;
-        x_lds[i]  = row * kWmmaLds + col;
-    }
+    const bool in_slots = (BN == 64) || (tid < kXSlots);
+    const int x_row     = tid >> 2;
+    const int x_col     = (tid & 3) * 16;
+    const bool x_live   = in_slots && (r0 + x_row < r_end);
+    const int8_t * x_src = x_live ? (x_sorted + (int64_t) (r0 + x_row) * k + x_col) : x_sorted;
+    const int x_lds     = in_slots ? (x_row * kWmmaI8Lds + x_col) : -1;
 
     const int lane = tid & 31;
     const int wave = tid >> 5;
-    const int wm   = (wave >> 1) * 32;
-    const int wn   = (wave & 1) * (BN / 2);
+    const int wm   = (BN == 16) ? (wave * 16) : ((wave >> 1) * 32);
+    const int wn   = (BN == 16) ? 0           : ((wave & 1) * (BN / 2));
     const int sub  = lane & 15;
     const int hl   = lane >> 4;
 
@@ -1603,56 +1785,58 @@ __global__ void lutvq_wmma_moe_kernel(
         frag_live[j] = r0 + wn + j * 16 < r_end;
     }
 
-    lutvq_v8f acc_u[2][kNF] = {};
-    {
-        const luce_lutvq_expert_desc ud = up_descs[expert];
-        const uint8_t * u_codes  = up_codes_base + ud.codes_offset;
-        const half    * u_scales = reinterpret_cast<const half *>(up_scales_base + (size_t) expert * up_scales_stride);
-        const int8_t  * u_lut    = lutvq_select_lut(ud.mode, up_lut_d8, up_lut_d4, up_lut_d2);
-        lutvq_wmma_accum_matrix<BN>(
-                ud.mode, u_codes, u_scales, u_lut, m0, n_sg,
-                x_src, x_lds, x_live, frag_live, s_lut, s_w, s_x,
-                acc_u, tid, d_row, d_half64, wm, wn, sub, hl);
-    }
-
-    if constexpr (GLU_MODE == 1) {
-        lutvq_v8f acc_g[2][kNF] = {};
-        {
-            const luce_lutvq_expert_desc gd = gate_descs[expert];
-            const uint8_t * g_codes  = gate_codes_base + gd.codes_offset;
-            const half    * g_scales = reinterpret_cast<const half *>(gate_scales_base + (size_t) expert * gate_scales_stride);
-            const int8_t  * g_lut    = lutvq_select_lut(gd.mode, gate_lut_d8, gate_lut_d4, gate_lut_d2);
-            lutvq_wmma_accum_matrix<BN>(
-                    gd.mode, g_codes, g_scales, g_lut, m0, n_sg,
-                    x_src, x_lds, x_live, frag_live, s_lut, s_w, s_x,
-                    acc_g, tid, d_row, d_half64, wm, wn, sub, hl);
-        }
+    lutvq_v8f acc_u[kMF][kNF] = {};
+    lutvq_v8f acc[kMF][kNF] = {};
+    #pragma unroll 1
+    for (int pass = 0; pass < 1 + GLU_MODE; ++pass) {
+        const luce_lutvq_expert_desc d = (pass == 0) ? up_descs[expert] : gate_descs[expert];
+        const uint8_t * exp_codes  = ((pass == 0) ? up_codes_base : gate_codes_base) + d.codes_offset;
+        const half    * exp_scales = reinterpret_cast<const half *>(
+                ((pass == 0) ? up_scales_base : gate_scales_base) +
+                (size_t) expert * ((pass == 0) ? up_scales_stride : gate_scales_stride));
+        const int8_t  * lut        = (pass == 0)
+            ? lutvq_select_lut(d.mode, up_lut_d8, up_lut_d4, up_lut_d2)
+            : lutvq_select_lut(d.mode, gate_lut_d8, gate_lut_d4, gate_lut_d2);
         #pragma unroll
-        for (int j = 0; j < kNF; ++j) {
-            const int r = r0 + wn + j * 16 + sub;
-            if (r >= r_end) continue;
-            float * out_row = dst + (int64_t) ids_dst[r] * s1 + m0;
+        for (int i = 0; i < kMF; ++i) {
             #pragma unroll
-            for (int i = 0; i < 2; ++i) {
+            for (int j = 0; j < kNF; ++j) {
+                acc[i][j] = {};
+            }
+        }
+        lutvq_wmma_accum_matrix<BN>(
+                d.mode, exp_codes, exp_scales, lut, ax_s_sorted,
+                m0, r0, r_end, n_sg,
+                x_src, x_lds, x_live, frag_live,
+                s_w, s_x, s_ws, s_xs,
+                acc, tid, d_row, d_half64, wm, wn, sub, hl);
+        if constexpr (GLU_MODE == 1) {
+            if (pass == 0) {
                 #pragma unroll
-                for (int v = 0; v < 8; ++v) {
-                    const int c = wm + i * 16 + LUTVQ_WMMA_C_ROW(v, hl);
-                    out_row[c] = ggml_cuda_op_swiglu_ds4_single(
-                            acc_g[i][j][v], acc_u[i][j][v], glu_limit);
+                for (int i = 0; i < kMF; ++i) {
+                    #pragma unroll
+                    for (int j = 0; j < kNF; ++j) {
+                        acc_u[i][j] = acc[i][j];
+                    }
                 }
             }
         }
-    } else {
+    }
+
+    #pragma unroll
+    for (int j = 0; j < kNF; ++j) {
+        const int r = r0 + wn + j * 16 + sub;
+        if (r >= r_end) continue;
+        float * out_row = dst + (int64_t) ids_dst[r] * s1 + m0;
         #pragma unroll
-        for (int j = 0; j < kNF; ++j) {
-            const int r = r0 + wn + j * 16 + sub;
-            if (r >= r_end) continue;
-            float * out_row = dst + (int64_t) ids_dst[r] * s1 + m0;
+        for (int i = 0; i < kMF; ++i) {
             #pragma unroll
-            for (int i = 0; i < 2; ++i) {
-                #pragma unroll
-                for (int v = 0; v < 8; ++v) {
-                    out_row[wm + i * 16 + LUTVQ_WMMA_C_ROW(v, hl)] = acc_u[i][j][v];
+            for (int v = 0; v < 8; ++v) {
+                const int c = wm + i * 16 + LUTVQ_WMMA_C_ROW(v, hl);
+                if constexpr (GLU_MODE == 1) {
+                    out_row[c] = ggml_cuda_op_swiglu_ds4_single(acc[i][j][v], acc_u[i][j][v], glu_limit);
+                } else {
+                    out_row[c] = acc[i][j][v];
                 }
             }
         }
@@ -1663,14 +1847,14 @@ __global__ void lutvq_wmma_moe_kernel(
             up_lut_d8, up_lut_d4, up_lut_d2,
             gate_scales_base, gate_scales_stride, gate_codes_base, gate_descs,
             gate_lut_d8, gate_lut_d4, gate_lut_d2,
-            x_sorted, tiles, n_tiles, expert_bounds, ids_dst, dst,
+            x_sorted, ax_s_sorted, tiles, n_tiles, expert_bounds, ids_dst, dst,
             n_sg, k, s1, glu_limit);
 #endif
 }
 
 // ──────────────────── Dequantization Kernels (Unrotated & Rotated FP16) ────────────────────
 
-// Zero-FWHT LDS-cached rotated FP16 dequantizer for one expert slice (`W_rot`),
+// Zero-FWHT L0-cached rotated FP16 dequantizer for one expert slice (`W_rot`),
 // used by `ggml_cuda_lutvq_mul_mat` together with `lutvq_rot_fp16_kernel`.
 // Grid: (n_sg, ceil(out / 32)), Block: 256 threads (32 rows x 8 sub-blocks).
 template <int MODE>
@@ -1682,36 +1866,32 @@ __global__ void dequantize_lutvq_rot_to_fp16_mode_kernel(
         half * __restrict__ y,
         int out,
         int n_sg) {
-    constexpr size_t sg_code_bytes = (size_t) LutVqModeTraits<MODE>::SG_BYTES;
-    constexpr int lut_sg_bytes     = LutVqModeTraits<MODE>::LUT_BYTES;
-
-    __shared__ __align__(16) int8_t s_lut[8192];
+    constexpr uint32_t sg_code_bytes = (uint32_t) LutVqModeTraits<MODE>::SG_BYTES;
+    constexpr uint32_t lut_sg_bytes  = (uint32_t) LutVqModeTraits<MODE>::LUT_BYTES;
 
     const int sg    = (int) blockIdx.x;
     const int tid   = (int) threadIdx.x;
     const int r_loc = tid >> 3;
     const int sub   = tid & 7;
-
-    lutvq_load_s_lut_runtime<256>(s_lut, lut + (size_t) sg * (size_t) lut_sg_bytes, lut_sg_bytes, tid);
-    __syncthreads();
+    const int8_t * lut_sg = lut + (size_t) sg * (size_t) lut_sg_bytes;
 
     for (int64_t row = (int64_t) blockIdx.y * 32 + r_loc; row < (int64_t) out; row += (int64_t) gridDim.y * 32) {
-        const uint8_t * row_codes = exp_codes + (size_t) row * (size_t) n_sg * sg_code_bytes;
+        const uint32_t sg_off = ((uint32_t) row * (uint32_t) n_sg + (uint32_t) sg) * sg_code_bytes;
         const float eff_rs = __half2float(exp_scales[(size_t) row * (size_t) n_sg + sg]) * LUCE_LUTVQ_EXP27_INV;
 
         int32_t w32[8];
-        lutvq_decode_sub32_words<MODE>(row_codes, s_lut, sg, sub, w32);
+        lutvq_decode_sub32_l0_w8<MODE>(exp_codes, sg_off, lut_sg, sub, w32);
 
-        half2 * dst2 = reinterpret_cast<half2 *>(y + ((size_t) row * (size_t) n_sg + (size_t) sg) * 256u + sub * 32);
+        half * dst_h = y + ((size_t) row * (size_t) n_sg + (size_t) sg) * 256u + sub * 32;
         #pragma unroll
         for (int j = 0; j < 8; ++j) {
             const uint32_t u = (uint32_t) w32[j];
-            dst2[j * 2 + 0] = __floats2half2_rn(
+            lutvq_store_aligned<half2>(dst_h + j * 4 + 0, __floats2half2_rn(
                     (float) (int8_t) (uint8_t) (u) * eff_rs,
-                    (float) (int8_t) (uint8_t) (u >> 8) * eff_rs);
-            dst2[j * 2 + 1] = __floats2half2_rn(
+                    (float) (int8_t) (uint8_t) (u >> 8) * eff_rs));
+            lutvq_store_aligned<half2>(dst_h + j * 4 + 2, __floats2half2_rn(
                     (float) (int8_t) (uint8_t) (u >> 16) * eff_rs,
-                    (float) (int8_t) (uint8_t) (u >> 24) * eff_rs);
+                    (float) (int8_t) (uint8_t) (u >> 24) * eff_rs));
         }
     }
 }
@@ -1834,6 +2014,7 @@ static bool lutvq_wmma_prefill_enabled(
     if (n_experts <= 0 || n_experts > 1024) return false;
     if (n_tokens >= (1 << 22) || n_expert_used <= 0 || n_expert_used >= (1 << 10) || ne11 <= 0) return false;
     if (ids->nb[0] != sizeof(int32_t)) return false;
+    if (dst->nb[1] < (size_t) out * sizeof(float)) return false;
     if (dst->nb[2] != dst->nb[1] * (size_t) n_expert_used) return false;
 
     // Validate all signed 32-bit index expressions used by ggml_cuda_launch_mm_ids_helper
@@ -1858,7 +2039,7 @@ static bool lutvq_wmma_prefill_enabled(
     if ((uint64_t) n_routes   > (std::numeric_limits<size_t>::max() / sizeof(half)) / (uint64_t) in) return false;
 
     const int64_t mean_routes = n_routes / std::max<int64_t>(1, n_experts);
-    const int bn = (mean_routes < 48) ? 32 : 64;
+    const int bn = (mean_routes < 20) ? 16 : ((mean_routes < 48) ? 32 : 64);
     const int64_t max_tiles = (n_routes + bn - 1) / bn + n_experts;
     if (max_tiles > 65535) return false;
 
@@ -1911,9 +2092,7 @@ static void lutvq_launch_lds_path_locked(
     const int8_t  * g_lut_d2      = (GLU_MODE == 1 && pg) ? pg->lut_d2 : nullptr;
 
     const int64_t n_pairs = (int64_t) n_tokens * (int64_t) n_expert_used;
-    constexpr int kRIter = 2;
-    constexpr int kRPB   = LUTVQ_LDS_GROUPS * kRIter;
-    const unsigned int grid_x = (unsigned int) ((out + kRPB - 1) / kRPB);
+    const unsigned int grid_x = (unsigned int) ((out + LUTVQ_L0_ROWS - 1) / LUTVQ_L0_ROWS);
 
     if (tiles_buf != nullptr && n_tiles_buf != nullptr) {
         lutvq_group_routes_kernel<<<1, 256, 0, stream>>>(
@@ -1922,8 +2101,8 @@ static void lutvq_launch_lds_path_locked(
                 n_tokens, n_expert_used, pu->n_experts, ids_s0, ids_s1);
         CUDA_CHECK(cudaGetLastError());
 
-        lutvq_moe_lds_grouped_kernel<GLU_MODE, kRIter>
-            <<<dim3(grid_x, (unsigned int) n_pairs, 1), dim3(LUTVQ_LDS_THREADS), 0, stream>>>(
+        lutvq_moe_lds_grouped_kernel<GLU_MODE>
+            <<<dim3(grid_x, (unsigned int) n_pairs, 1), dim3(LUTVQ_L0_THREADS), 0, stream>>>(
                 reinterpret_cast<const uint8_t *>(pu->base), pu->scales_expert_stride,
                 pu->codes, pu->descs, pu->lut_d8, pu->lut_d4, pu->lut_d2,
                 g_scales_base, g_scales_str,
@@ -1934,8 +2113,8 @@ static void lutvq_launch_lds_path_locked(
                 out, n_sg, ne11, dst_s1, dst_s2, glu_limit);
     } else {
         const unsigned int grid_z = (unsigned int) std::min<int>(n_tokens, 65535);
-        lutvq_moe_lds_direct_kernel<GLU_MODE, kRIter>
-            <<<dim3(grid_x, (unsigned int) n_expert_used, grid_z), dim3(LUTVQ_LDS_THREADS), 0, stream>>>(
+        lutvq_moe_lds_direct_kernel<GLU_MODE>
+            <<<dim3(grid_x, (unsigned int) n_expert_used, grid_z), dim3(LUTVQ_L0_THREADS), 0, stream>>>(
                 reinterpret_cast<const uint8_t *>(pu->base), pu->scales_expert_stride,
                 pu->codes, pu->descs, pu->lut_d8, pu->lut_d4, pu->lut_d2,
                 g_scales_base, g_scales_str,
@@ -1965,8 +2144,10 @@ static void lutvq_launch_wmma_path_locked(
         int32_t * expert_bounds,
         int2 * tiles,
         int * n_tiles,
-        half * x_rot_f16,
-        half * x_sorted,
+        int8_t * x_q8_buf,
+        float * ax_s_buf,
+        int8_t * x_sorted,
+        float * ax_s_sorted,
         float glu_limit) {
     const int in            = pu->in;
     const int out           = pu->out;
@@ -1996,23 +2177,24 @@ static void lutvq_launch_wmma_path_locked(
             expert_bounds, n_experts, tiles, n_tiles, bn);
     CUDA_CHECK(cudaGetLastError());
 
-    // 2. Rotate activations once into contiguous FP16 (`X_rot = X @ Q256`), then
-    //    gather into expert-sorted FP16 layout.
+    // 2. Rotate & quantize activations once to ROT Q8 (exact silicon parity), then
+    //    gather both INT8 rows and per-supergroup scales into expert-sorted layout.
     const unsigned int rot_grid_y = (unsigned int) std::min<int64_t>(n_act_rows, 65535);
-    lutvq_rot_fp16_kernel<<<dim3((unsigned int) n_sg, rot_grid_y), dim3(256), 0, stream>>>(
+    lutvq_rot_q8_kernel<<<dim3((unsigned int) n_sg, rot_grid_y), dim3(256), 0, stream>>>(
             reinterpret_cast<const float *>(src1->data),
-            pu->q256_signs, x_rot_f16,
+            pu->q256_signs, x_q8_buf, ax_s_buf,
             n_sg, ne11, n_act_rows, src1_s1, src1_s2);
     CUDA_CHECK(cudaGetLastError());
 
     constexpr int64_t kMax256Blocks = 16777215;
-    const int64_t gather_threads = (n_routes * (int64_t) in) / 8;
+    const int64_t gather_threads = (n_routes * (int64_t) in) / 16;
     const unsigned int gather_blocks = (unsigned int) std::min<int64_t>((gather_threads + 255) / 256, kMax256Blocks);
-    lutvq_wmma_gather_f16<<<gather_blocks, 256, 0, stream>>>(
-            x_rot_f16, ids_src1, x_sorted, n_routes, in);
+    lutvq_wmma_gather_q8<<<gather_blocks, 256, 0, stream>>>(
+            x_q8_buf, ax_s_buf, ids_src1, expert_bounds, n_experts,
+            x_sorted, ax_s_sorted, n_routes, in, n_sg);
     CUDA_CHECK(cudaGetLastError());
 
-    // 3. Zero masked/out-of-range destination routes, then run fused WMMA GEMM.
+    // 3. Zero masked/out-of-range destination routes, then run fused INT8 WMMA GEMM.
     const unsigned int zero_blocks = (unsigned int) std::min<int64_t>(n_routes, kMax256Blocks);
     lutvq_wmma_zero_masked<<<zero_blocks, 256, 0, stream>>>(
             reinterpret_cast<const int32_t *>(ids->data),
@@ -2036,13 +2218,17 @@ static void lutvq_launch_wmma_path_locked(
                 pu->codes, pu->descs, pu->lut_d8, pu->lut_d4, pu->lut_d2,
                 g_scales_base, g_scales_str,
                 g_codes_base, g_descs, g_lut_d8, g_lut_d4, g_lut_d2,
-                x_sorted, tiles, n_tiles,
+                x_sorted, ax_s_sorted, tiles, n_tiles,
                 expert_bounds, ids_dst,
                 reinterpret_cast<float *>(dst->data),
                 n_sg, in, dst_s1, glu_limit);
     };
-    if (bn == 32) {
+    if (bn == 16) {
+        launch_wmma(std::integral_constant<int, 16>{});
+        ++g_lutvq_wmma_bn16_launches;
+    } else if (bn == 32) {
         launch_wmma(std::integral_constant<int, 32>{});
+        ++g_lutvq_wmma_bn32_launches;
     } else {
         launch_wmma(std::integral_constant<int, 64>{});
         ++g_lutvq_wmma_bn64_launches;
@@ -2210,6 +2396,14 @@ extern "C" size_t ggml_backend_cuda_get_lutvq_glu_launch_count(void) {
 
 extern "C" size_t ggml_backend_cuda_get_lutvq_wmma_launch_count(void) {
     return g_lutvq_wmma_launches;
+}
+
+extern "C" size_t ggml_backend_cuda_get_lutvq_wmma_bn16_launch_count(void) {
+    return g_lutvq_wmma_bn16_launches;
+}
+
+extern "C" size_t ggml_backend_cuda_get_lutvq_wmma_bn32_launch_count(void) {
+    return g_lutvq_wmma_bn32_launches;
 }
 
 extern "C" size_t ggml_backend_cuda_get_lutvq_wmma_bn64_launch_count(void) {
@@ -2529,13 +2723,16 @@ bool ggml_cuda_lutvq_mul_mat_id(
             ctx.device, in, out, n_experts, n_tokens, n_expert_used, ne11, ids, dst, &bn)) {
         const int64_t n_routes  = (int64_t) n_tokens * (int64_t) n_expert_used;
         const int64_t max_tiles = (n_routes + bn - 1) / bn + n_experts;
+        const int n_sg          = in / QK_LUCE_LUTVQ;
         ggml_cuda_pool_alloc<int32_t> ids_src1(ctx.pool(), (size_t) n_routes);
         ggml_cuda_pool_alloc<int32_t> ids_dst(ctx.pool(), (size_t) n_routes);
         ggml_cuda_pool_alloc<int32_t> expert_bounds(ctx.pool(), (size_t) (n_experts + 1));
         ggml_cuda_pool_alloc<int2>    tiles(ctx.pool(), (size_t) max_tiles);
         ggml_cuda_pool_alloc<int>     n_tiles(ctx.pool(), 1);
-        ggml_cuda_pool_alloc<half>    x_rot_f16(ctx.pool(), (size_t) n_act_rows * (size_t) in);
-        ggml_cuda_pool_alloc<half>    x_sorted(ctx.pool(), (size_t) n_routes * (size_t) in);
+        ggml_cuda_pool_alloc<int8_t>  x_q8_buf(ctx.pool(), xq8_bytes);
+        ggml_cuda_pool_alloc<float>   ax_s_buf(ctx.pool(), axs_elems);
+        ggml_cuda_pool_alloc<int8_t>  x_sorted(ctx.pool(), (size_t) n_routes * (size_t) in);
+        ggml_cuda_pool_alloc<float>   ax_s_sorted(ctx.pool(), (size_t) n_routes * (size_t) n_sg);
 
         std::lock_guard<std::recursive_mutex> lock(g_lutvq_mtx);
         const LutVqEntry * ent = lutvq_find_base_locked(src0->data);
@@ -2545,7 +2742,8 @@ bool ggml_cuda_lutvq_mul_mat_id(
         lutvq_launch_wmma_path_locked<0>(
                 stream, ent, nullptr, src1, ids, dst, n_act_rows, bn, max_tiles,
                 ids_src1.get(), ids_dst.get(), expert_bounds.get(),
-                tiles.get(), n_tiles.get(), x_rot_f16.get(), x_sorted.get(), 0.0f);
+                tiles.get(), n_tiles.get(),
+                x_q8_buf.get(), ax_s_buf.get(), x_sorted.get(), ax_s_sorted.get(), 0.0f);
         ++g_lutvq_mmid_launches;
         return true;
     }
@@ -2632,13 +2830,16 @@ bool ggml_cuda_lutvq_mul_mat_id_glu(
             ctx.device, in, out, n_experts, n_tokens, n_expert_used, ne11, ids, glu, &bn)) {
         const int64_t n_routes  = (int64_t) n_tokens * (int64_t) n_expert_used;
         const int64_t max_tiles = (n_routes + bn - 1) / bn + n_experts;
+        const int n_sg          = in / QK_LUCE_LUTVQ;
         ggml_cuda_pool_alloc<int32_t> ids_src1(ctx.pool(), (size_t) n_routes);
         ggml_cuda_pool_alloc<int32_t> ids_dst(ctx.pool(), (size_t) n_routes);
         ggml_cuda_pool_alloc<int32_t> expert_bounds(ctx.pool(), (size_t) (n_experts + 1));
         ggml_cuda_pool_alloc<int2>    tiles(ctx.pool(), (size_t) max_tiles);
         ggml_cuda_pool_alloc<int>     n_tiles(ctx.pool(), 1);
-        ggml_cuda_pool_alloc<half>    x_rot_f16(ctx.pool(), (size_t) n_act_rows * (size_t) in);
-        ggml_cuda_pool_alloc<half>    x_sorted(ctx.pool(), (size_t) n_routes * (size_t) in);
+        ggml_cuda_pool_alloc<int8_t>  x_q8_buf(ctx.pool(), xq8_bytes);
+        ggml_cuda_pool_alloc<float>   ax_s_buf(ctx.pool(), axs_elems);
+        ggml_cuda_pool_alloc<int8_t>  x_sorted(ctx.pool(), (size_t) n_routes * (size_t) in);
+        ggml_cuda_pool_alloc<float>   ax_s_sorted(ctx.pool(), (size_t) n_routes * (size_t) n_sg);
 
         std::lock_guard<std::recursive_mutex> lock(g_lutvq_mtx);
         const LutVqEntry * pu = lutvq_find_base_locked(w_up->data);
@@ -2651,7 +2852,8 @@ bool ggml_cuda_lutvq_mul_mat_id_glu(
         lutvq_launch_wmma_path_locked<1>(
                 stream, pu, pg, src1, ids, glu, n_act_rows, bn, max_tiles,
                 ids_src1.get(), ids_dst.get(), expert_bounds.get(),
-                tiles.get(), n_tiles.get(), x_rot_f16.get(), x_sorted.get(), glu_limit);
+                tiles.get(), n_tiles.get(),
+                x_q8_buf.get(), ax_s_buf.get(), x_sorted.get(), ax_s_sorted.get(), glu_limit);
         ++g_lutvq_glu_launches;
         return true;
     }

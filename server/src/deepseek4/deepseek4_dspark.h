@@ -213,11 +213,58 @@ bool deepseek4_dspark_verify_forward(ggml_backend_t backend,
                                          boundary_checkpoint_out = nullptr,
                                      Ds4VerifyWindowRows * window_rows = nullptr);
 
+// V4.1 Dynamic Verified Tree (DDTree) target verify forward: verifies a
+// DFS-ordered ancestor-closed tree of `n_tokens` nodes at `kv_start` in one
+// fused graph without mutating committed raw_kv, ratio-2 window state,
+// cur_pos, n_comp, or engram_tokens. Caller commits the winning path via
+// deepseek4_spec_commit_tree().
+bool deepseek4_dspark_verify_tree_forward(ggml_backend_t backend,
+                                          int device,
+                                          const DeepSeek4Weights & w,
+                                          DeepSeek4Cache & cache,
+                                          const std::vector<int> & capture_layer_ids,
+                                          const float * embed,
+                                          const int32_t * token_ids,
+                                          int n_tokens,
+                                          int kv_start,
+                                          Ds4VerifyTree & tree,
+                                          std::vector<int32_t> & argmax_out,
+                                          std::vector<float> * logits_out,
+                                          std::vector<float> & capture_out,
+                                          DeepSeek4StepTelemetry * telemetry = nullptr,
+                                          bool allow_graph_reuse = true,
+                                          MoeHybridStorage * moe_hybrid = nullptr,
+                                          MoeExpertComputeRuntime * expert_runtime = nullptr,
+                                          MoeHybridRoutingStats * routing_stats = nullptr);
+
+// Validates a V4.1 DDTree commit (Phase 1 only, zero side effects): verifies
+// starting cursor (kv_start == cache.cur_pos), overflow-safe logical context
+// capacity (cache.max_ctx), strict root-to-node chain, compressed/index
+// counters, and every source/destination tensor bound.
+bool deepseek4_spec_validate_tree_commit(ggml_backend_t backend,
+                                         const DeepSeek4Weights & w,
+                                         const DeepSeek4Cache & cache,
+                                         const Ds4VerifyTree & tree,
+                                         int kv_start,
+                                         const std::vector<int> & accepted_nodes,
+                                         const std::vector<int32_t> & accepted_tokens);
+
+// Compacts the winning root-to-node path `accepted_nodes` (accepted_nodes[0] == 0)
+// of a verified V4.1 DDTree into `cache` in one race-free batched device copy,
+// advancing cur_pos, n_comp, n_index_comp, ratio-2 window state, and engram_tokens.
+bool deepseek4_spec_commit_tree(ggml_backend_t backend,
+                                const DeepSeek4Weights & w,
+                                DeepSeek4Cache & cache,
+                                const Ds4VerifyTree & tree,
+                                int kv_start,
+                                const std::vector<int> & accepted_nodes,
+                                const std::vector<int32_t> & accepted_tokens);
+
 // Minimal speculative-decode rollback state. Rejected positions must restore
 // the physical SWA rows they overwrote after the ring wraps; otherwise a later
 // causal verify reads rejected-token KV as if it were older committed history.
 // This remains much smaller than a full target-cache snapshot because the
-// verifier width is bounded by the DSpark block (currently q <= 5). Compressor
+// verifier width is bounded by DS4_TOKENWISE_VERIFY_MAX_TOKENS (q <= 8). Compressor
 // staging holds both ratio-4 windows and the touched ratio-128 ring rows.
 struct DeepSeek4SpecRollback {
     int raw_pos = 0;

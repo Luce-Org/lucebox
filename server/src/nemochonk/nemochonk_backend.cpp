@@ -162,7 +162,15 @@ bool NemochonkBackend::init() {
     mtp_depth_ = 0;
     mtp_spec_ok_ = false;
     if (w_.mtp.present && cache_.mtp_k && cache_.verify_rollback_ok) {
-        int d = 2;
+        bool has_mxfp4_moe = false;
+        for (const NemoChonkLayer & L : w_.layers) {
+            if (L.ffn_kind == NemoChonkFfnKind::Moe && L.ffn_up_exps &&
+                L.ffn_up_exps->type == GGML_TYPE_MXFP4) {
+                has_mxfp4_moe = true;
+                break;
+            }
+        }
+        int d = (has_mxfp4_moe && w_.mtp.draft_output != nullptr) ? 3 : 2;
         if (const char * v = std::getenv("NEMOCHONK_MTP_DEPTH")) {
             d = std::atoi(v);
         }
@@ -214,20 +222,28 @@ void NemochonkBackend::warmup_mtp_graphs() {
         return;
     }
     const int warm_pos = 64;
+    const int warm_n = std::max(2, std::min(mtp_depth_ + 1, NEMOCHONK_MTP_MAX_VERIFY));
     int32_t dummy_tok = 1;
     std::vector<float> emb((size_t) w_.n_embd);
     if (w_.embedder.embed(&dummy_tok, 1, emb.data())) {
-        std::vector<float> v_embed((size_t) w_.n_embd * 3);
-        for (int t = 0; t < 3; ++t)
+        std::vector<float> v_embed((size_t) w_.n_embd * (size_t) warm_n);
+        for (int t = 0; t < warm_n; ++t)
             std::memcpy(v_embed.data() + (size_t) t * w_.n_embd, emb.data(),
                         sizeof(float) * (size_t) w_.n_embd);
         std::vector<float> v_logits, v_hidden;
         for (int p = 0; p < 3; ++p) {
             nemochonk_graph_forward_ex(backend_, expert_backend_, sched_, w_, cache_,
-                                       warm_pos, 3, v_embed.data(), true, true, true,
+                                       warm_pos, warm_n, v_embed.data(), true, true, true,
                                        v_logits, v_hidden);
         }
         std::vector<float> hidden((size_t) w_.n_embd, 0.0f);
+        if (w_.tok_embd_gpu && w_.mtp.layer.expert_on_target) {
+            int32_t chain_out[NEMOCHONK_MTP_MAX_DEPTH] = {};
+            for (int p = 0; p < 3; ++p) {
+                nemochonk_mtp_draft_chain(backend_, expert_backend_, w_, cache_,
+                                          warm_pos, mtp_depth_, emb.data(), hidden.data(), chain_out);
+            }
+        }
         for (int p = 0; p < 3; ++p) {
             int32_t best = 0;
             std::vector<float> d_hidden;
@@ -235,6 +251,7 @@ void NemochonkBackend::warmup_mtp_graphs() {
                                 warm_pos, emb.data(), hidden.data(), best, d_hidden, nullptr);
         }
     }
+    if (backend_) ggml_backend_synchronize(backend_);
     ggml_backend_buffer_clear(cache_.buf, 0);
     if (cache_.spec_slot0) {
         const int32_t slab = 0;
@@ -299,6 +316,9 @@ bool NemochonkBackend::unpark(ParkTarget target) {
 }
 
 void NemochonkBackend::reset_recurrent_state() {
+    if (backend_) {
+        ggml_backend_synchronize(backend_);
+    }
     for (int il = 0; il < w_.n_layer; ++il) {
         if (cache_.state[il]) {
             ggml_backend_tensor_memset(cache_.state[il], 0, 0, ggml_nbytes(cache_.state[il]));
@@ -307,7 +327,9 @@ void NemochonkBackend::reset_recurrent_state() {
             ggml_backend_tensor_memset(cache_.conv[il], 0, 0, ggml_nbytes(cache_.conv[il]));
         }
     }
-    ggml_backend_synchronize(backend_);
+    if (backend_) {
+        ggml_backend_synchronize(backend_);
+    }
 }
 
 bool NemochonkBackend::forward_embed(const float * embed, int n_tokens, int pos0,
@@ -590,9 +612,11 @@ bool NemochonkBackend::decode_loop(const GenerateRequest & req, const DaemonIO &
             const auto tacc0 = std::chrono::steady_clock::now();
 
             if (mtp_debug && debug_rounds < 6) {
-                std::fprintf(stderr, "[mtp-debug] round=%d pos=%d seed=%d drafts=[%d,%d,%d] T=%d\n",
-                             debug_rounds, pos, next_tok,
-                             k > 0 ? dr[0] : -1, k > 1 ? dr[1] : -1, k > 2 ? dr[2] : -1, T);
+                std::fprintf(stderr, "[mtp-debug] round=%d pos=%d seed=%d drafts=[", debug_rounds, pos, next_tok);
+                for (int di = 0; di < k; ++di) {
+                    std::fprintf(stderr, "%s%d", di ? "," : "", dr[(size_t) di]);
+                }
+                std::fprintf(stderr, "] T=%d\n", T);
                 for (int rr = 0; rr <= k; ++rr) {
                     const float * rowp = v_logits.data() + (size_t) rr * vocab;
                     int am = 0; float av = rowp[0];

@@ -3038,6 +3038,9 @@ static bool eval_moe_owner_expert_major_batched(
         if (device_output) {
             ggml_backend_tensor_memset(
                 device_output, 0, 0, ggml_nbytes(device_output));
+            if (device_output_done) {
+                ggml_backend_event_record(device_output_done, backend);
+            }
         }
         return true;
     }
@@ -3108,6 +3111,9 @@ static bool eval_moe_owner_expert_major_batched(
             if (device_output) {
                 ggml_backend_tensor_memset(
                     device_output, 0, 0, ggml_nbytes(device_output));
+                if (device_output_done) {
+                    ggml_backend_event_record(device_output_done, backend);
+                }
             }
             return true;
         }
@@ -3255,6 +3261,12 @@ static bool eval_moe_owner_expert_major_batched(
                 if (!side_copied) {
                     ggml_backend_tensor_copy_async(
                         cur_backend_owner, backend, cur_backend, inp);
+                    if (cur_backend_owner != backend && ggml_backend_is_cuda(cur_backend_owner)) {
+                        // Settle any thread-local batched peer copy targeting
+                        // cur_backend_owner before input_ready() hands ownership
+                        // back to the primary thread.
+                        ggml_backend_cuda_enter_stream(cur_backend_owner);
+                    }
                 }
             } else {
                 ggml_backend_tensor_copy(cur_backend, inp);
@@ -3288,20 +3300,22 @@ static bool eval_moe_owner_expert_major_batched(
         }
 
         if (device_output && !device_output_local) {
-            // With a done event the output's owner waits on it when it reads
-            // the output, not at an arbitrary point of its stream now.
-            if (!device_output_done ||
-                !ggml_backend_cuda_copy_tensor_async_nowait(
+            // Queue the peer transfer on `backend`'s own stream without mutating
+            // `device_output_owner`'s host context (which the primary thread may
+            // be driving concurrently). Synchronizing `backend` guarantees both
+            // the peer write to `device_output` and reads from the shared scratch
+            // arena have completed before returning.
+            if (ggml_backend_cuda_copy_tensor_async_nowait(
                     backend, device_output_owner, combined_out, device_output)) {
-                ggml_backend_tensor_copy_async(
-                    backend, device_output_owner, combined_out, device_output);
-                ggml_backend_synchronize(device_output_owner);
-            }
-            if (device_output_done) {
-                ggml_backend_event_record(device_output_done, backend);
-                // The next owner on this device writes its inputs into the
-                // shared arena outside this stream: let the copy finish.
+                if (device_output_done) {
+                    ggml_backend_event_record(device_output_done, backend);
+                }
                 ggml_backend_synchronize(backend);
+            } else {
+                ggml_backend_tensor_copy(combined_out, device_output);
+                if (device_output_done) {
+                    ggml_backend_event_record(device_output_done, backend);
+                }
             }
         } else if (!device_output) {
             out.resize((size_t)n_embd * (size_t)n_tokens);
@@ -3536,6 +3550,9 @@ static bool eval_moe_owner_expert_major_batched(
         if (cur_backend_owner) {
             ggml_backend_tensor_copy_async(
                 cur_backend_owner, backend, cur_backend, owner_input);
+            if (cur_backend_owner != backend && ggml_backend_is_cuda(cur_backend_owner)) {
+                ggml_backend_cuda_enter_stream(cur_backend_owner);
+            }
         } else {
             ggml_backend_tensor_copy(cur_backend, owner_input);
         }
@@ -3581,12 +3598,27 @@ static bool eval_moe_owner_expert_major_batched(
             if (err) *err = "invalid expert-major device output";
             return false;
         }
-        // Publish the owner result directly to the target GPU. Synchronizing
-        // the destination before releasing this graph keeps the source arena
-        // alive until the peer/local copy has retired.
-        ggml_backend_tensor_copy_async(
-            backend, device_output_owner, combined_out, device_output);
-        ggml_backend_synchronize(device_output_owner);
+        // Publish the owner result directly to the target GPU without touching
+        // `device_output_owner`'s mutable host context when running asynchronously
+        // on a secondary backend.
+        if (device_output_owner != backend) {
+            if (ggml_backend_cuda_copy_tensor_async_nowait(
+                    backend, device_output_owner, combined_out, device_output)) {
+                if (device_output_done) {
+                    ggml_backend_event_record(device_output_done, backend);
+                }
+                ggml_backend_synchronize(backend);
+            } else {
+                ggml_backend_tensor_copy(combined_out, device_output);
+                if (device_output_done) {
+                    ggml_backend_event_record(device_output_done, backend);
+                }
+            }
+        } else {
+            ggml_backend_tensor_copy_async(
+                backend, device_output_owner, combined_out, device_output);
+            ggml_backend_synchronize(device_output_owner);
+        }
     } else if (gpu_reduce) {
         const size_t output_bytes = sizeof(float) * out.size();
         if (expert_major_pinned_output_enabled()) {
@@ -3948,12 +3980,15 @@ bool eval_moe_hybrid_ffn_batched(
         const auto wall_t0 = HybridClock::now();
         MoeDeferredColdJoin * defer =
             device_join && device_outputs->defer && !device_outputs->defer->pending() &&
-            device_outputs->defer->input && device_outputs->defer->done &&
+            device_outputs->defer->input && device_outputs->defer->input_ready &&
+            device_outputs->defer->done &&
             device_outputs->defer->input->ne[0] == cfg.n_embd &&
             device_outputs->defer->input->ne[1] >= n_tokens
                 ? device_outputs->defer : nullptr;
         // The deferred cold owner's input: a view of the slot's staging tensor
-        // on the cold device, filled now on the producer's side stream.
+        // on the cold device, filled now on the producer's side stream without
+        // touching cold_backend's mutable host state (which a previous band's
+        // cold worker may own concurrently).
         struct DeferredCold {
             MoeHybridConfig cfg;
             MoeLayerDesc desc;
@@ -3994,8 +4029,9 @@ bool eval_moe_hybrid_ffn_batched(
                     view->nb[2] = view->nb[1] * (size_t) n_tokens;
                     view->nb[3] = view->nb[2];
                     if (ggml_backend_view_init(view) == GGML_STATUS_SUCCESS &&
-                        ggml_backend_cuda_copy_f32_to_f16_async_side(
-                            gpu_backend, storage.cold_backend, cur_backend, view)) {
+                        ggml_backend_cuda_copy_f32_to_f16_async_side_event(
+                            gpu_backend, storage.cold_backend, cur_backend, view,
+                            defer->input_ready)) {
                         copied = true;
                     }
                 }
@@ -4006,8 +4042,9 @@ bool eval_moe_hybrid_ffn_batched(
                                    defer->input->nb[1], 0)
                     : nullptr;
                 copied = view && ggml_backend_view_init(view) == GGML_STATUS_SUCCESS &&
-                    ggml_backend_cuda_copy_tensor_async_side(gpu_backend, storage.cold_backend,
-                                                             cur_backend, view);
+                    ggml_backend_cuda_copy_tensor_async_side_event(
+                        gpu_backend, storage.cold_backend, cur_backend, view,
+                        defer->input_ready);
             }
             if (copied) {
                 deferred->input = view;
@@ -4036,15 +4073,19 @@ bool eval_moe_hybrid_ffn_batched(
             const std::shared_future<bool> after =
                 defer->after && defer->after->pending() ? defer->after->future
                                                         : std::shared_future<bool>{};
+            ggml_backend_event_t input_ready_ev = defer->input_ready;
             ggml_backend_event_t done = defer->done;
             defer->future = std::async(std::launch::async,
-                [ctx, st, cold_dst, cold_dst_owner, p_cold_alloc, eager, n_tok, after, done]() {
+                [ctx, st, cold_dst, cold_dst_owner, p_cold_alloc, eager, n_tok, after, input_ready_ev, done]() {
                     if (after.valid() && !after.get()) {
                         ctx->err = "the preceding cold owner failed";
                         return false;
                     }
                     bool ok = false;
                     try {
+                        // Now the sole host owner of `st->cold_backend`: install
+                        // the stream wait on the producer's side-copy completion event.
+                        ggml_backend_event_wait(st->cold_backend, input_ready_ev);
                         ScopedCudaGraphOverrides graph_scope(eager);
                         ok = eval_moe_owner_expert_major_batched(
                             st->cold_backend, ctx->cfg, ctx->desc,
@@ -4092,9 +4133,15 @@ bool eval_moe_hybrid_ffn_batched(
         std::string hot_err;
         std::string cold_err;
         const auto cold_t0 = HybridClock::now();
-        const bool wait_for_cold_input = moe_cold_input_first_policy_enabled(
-            cur_backend != nullptr, cold_input_first_enabled(),
-            batched_peer_copies_enabled());
+        // Always synchronize the input-copy handoff when cur_backend is on
+        // gpu_backend so the cold worker finishes touching gpu_backend's host
+        // context (side-stream init / peer-copy flush) before the primary thread
+        // launches hot compute on gpu_backend.
+        const bool wait_for_cold_input =
+            (cur_backend != nullptr) ||
+            moe_cold_input_first_policy_enabled(
+                cur_backend != nullptr, cold_input_first_enabled(),
+                batched_peer_copies_enabled());
         std::unique_ptr<MoeInputReady> cold_input_ready;
         std::function<void()> signal_cold_input;
         std::future<bool> cold_future;

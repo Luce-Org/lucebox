@@ -82,9 +82,9 @@
       }
     },
     "luceds41-128g": {
-      "summary": "LuceDS41-128G (LuceQuant LUT-VQ) on the 128 GB Lucebox: dense weights, drafter, KV cache and hot experts on the R9700 (gfx1201), all remaining routed experts resident on Strix Halo (gfx1151, carve plus locked host memory) with native routing and zero SSD expert streaming. One request at a time with --draft; for several at once add --paged-attention --max-concurrency N --ds4-prefill sparse, without --draft",
+      "summary": "LuceDS41-128G (DeepSeek-V4.1-Flash-1214 LuceQuant LUT-VQ) on the 128 GB Lucebox: dense weights, drafter, KV cache and hot routed experts on the R9700 (gfx1201), all remaining routed experts resident on Strix Halo (gfx1151, carve plus locked host memory) with native routing and zero SSD expert streaming. One request at a time with --draft; for several at once add --paged-attention --max-concurrency N --ds4-prefill sparse, without --draft",
       "gpus": ["gfx1201", "gfx1151"],
-      "notes": "Dedicated resident profile for GGML_TYPE_LUCE_LUTVQ (117.93 GiB all-in routed experts). Deliberately omits placement_lucebox.json (which assigns 4,519 experts to SSD streaming), router_bias_lucebox_40x384_f32.bin, and massive_experts.json so all 384/384 experts stay resident with unmodified native routing. Primary expert budget is capped at 12,000 MiB on the 32 GiB R9700 to leave headroom for dense weights, 204,800-token KV cache, the DSpark drafter, and prefill buffers; Strix Halo holds the remaining ~106 GiB in carve + locked host memory. Enables grouped MUL_MAT_ID WMMA prefill, F16 verify KV lanes, 8-way split-KV flash, adaptive q_cap=5 verify, and fine-grain pinned PCIe while keeping LUCE_DS4_SPLIT_DEVICE_JOIN and pipelined prefill arenas opt-in until long-context 128 GB qualification completes.",
+      "notes": "Dedicated resident profile for GGML_TYPE_LUCE_LUTVQ (`DeepSeek-V4.1-Flash-1214-LuceDS41-128G.gguf`, 117.93 GiB all-in routed experts). Uses share/deepseek41/placement_luceds41_128g.json to request 1,104 primary experts (~8.52 GiB on R9700 for the 1214 checkpoint) and 14,256 secondary experts (~109.40 GiB on Strix Halo, 0 requested streamed experts); runtime budget fitting may demote primary experts to secondary if primary VRAM is tighter, and LUT-VQ rejects SSD expert streaming. Deliberately omits router_bias_lucebox_40x384_f32.bin and massive_experts.json so all 384/384 experts run with unmodified native routing (zero routing bias vs unmodified DeepSeek-V4.1-Flash-1214-LuceDS41-128G.gguf). Primary expert budget is capped at 12,000 MiB on the 32 GiB R9700 to leave headroom for dense weights, 204,800-token KV cache, the DSpark drafter, and prefill buffers; Strix Halo holds the remaining experts in carve + locked host memory. Enables grouped MUL_MAT_ID INT8 WMMA prefill, device-resident hot+cold owner join (LUCE_DS4_SPLIT_DEVICE_JOIN), 2-band pipelined layer-major prefill (LUCE_DS4_PREFILL_PIPELINE=2), single prefill arena, side-stream PCIe cold input copies, F16 verify KV lanes, 8-way split-KV flash, adaptive q_cap=5 verify (32 fused/capture graph slots), and fine-grain pinned PCIe. Measured on a 128 GB Lucebox (R9700 + Strix Halo) with the Q2K-Q4K DSpark drafter: warm steady-state decode at q_cap=5 is 42.1-69.6 tok/s (prose 42.1, code 59.8, math 69.6; 3/3 exact greedy parity with q_cap=6); longer-context prompts measured at q_cap=6 (identical prefill path) run at 859-969 tok/s prefill (3.3K 861.3, 5.9K 859.3, 18.9K 969.0) and 56.2-60.6 tok/s decode.",
       "flags": {
         "--target-device": "hip:0",
         "--expert-device": "hip:1",
@@ -92,7 +92,8 @@
         "--peer-access": true,
         "--max-ctx": "204800",
         "--chunk": "4096",
-        "--ds4-prefill": "dense"
+        "--ds4-prefill": "dense",
+        "--ds4-expert-placement": "share/deepseek41/placement_luceds41_128g.json"
       },
       "env": {
         "LUCE_EXPERT_BUDGET_MB": "12000",
@@ -100,8 +101,12 @@
         "LUCE_DS41_DECODER_BOUNDED_REPLAY": "1",
         "LUCE_DS4_LAYER_MAJOR_DEVICE_RESIDUAL": "1",
         "LUCE_DS4_ENGRAM_DEVICE": "1",
+        "LUCE_DS4_SPLIT_DEVICE_JOIN": "1",
         "LUCE_DS4_GROUPED_HYBRID_PREFILL": "2",
+        "LUCE_DS4_PREFILL_PIPELINE": "2",
+        "LUCE_DS4_PREFILL_ARENA_CHUNK_MB": "0",
         "LUCE_DS4_DEVICE_TOPK": "1",
+        "LUCE_MOE_SIDE_COPY": "1",
         "LUCE_DS4_PREFILL_F16_KV_ALL": "1",
         "GGML_CUDA_MLA_STREAM_WMMA": "1",
         "GGML_CUDA_MLA_STREAM_WMMA_HEAD_GROUPS": "2",
@@ -117,6 +122,8 @@
         "LUCE_DS4_MASK_F16_ONCE": "1",
         "LUCE_DS4_SPEC_Q": "5",
         "LUCE_DS4_Q5_VERIFY": "1",
+        "LUCE_MMVQ_MAX_NCOLS": "8",
+        "LUCE_DS4_VERIFY_FORCE_GRAPH_REPLAY": "1",
         "LUCE_DS4_COMP_PAD_STRIDE": "128",
         "LUCE_DS4_ADAPTIVE_WIDTH": "1",
         "LUCE_DS4_FUSED_VERIFY": "1",
@@ -130,7 +137,8 @@
         "LUCE_DS4_TP_COARSE_OWNER": "1",
         "LUCE_DS4_TP_NATIVE_ROUTE_WIDTH": "1",
         "LUCE_DS4_TP_MASKED_ROUTES": "1",
-        "LUCE_DS4_TP_CAPTURE_CACHE_SLOTS": "4",
+        "LUCE_DS4_TP_FUSED_CACHE_SLOTS": "32",
+        "LUCE_DS4_TP_CAPTURE_CACHE_SLOTS": "32",
         "LUCE_MOE_FULL_COLD_PARALLEL": "1",
         "GGML_CUDA_BATCH_PEER_COPIES": "1",
         "LUCE_CUDA_I32_REPEAT": "1",

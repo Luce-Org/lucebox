@@ -782,17 +782,24 @@ static std::string context_overflow_message(int max_ctx, int prompt_tokens, int 
            " in the completion). Please reduce the length of the messages or completion.";
 }
 
-static bool prompt_ends_in_open_think(const std::string & prompt) {
+static bool prompt_ends_in_open_think(const std::string & prompt,
+                                      const std::string & arch = {}) {
     static constexpr const char * kThinkOpen = "<think>";
     static constexpr size_t kThinkOpenLen = 7;
+    static constexpr const char * kNemoThinkOpen = "[THINK]";
+    static constexpr size_t kNemoThinkOpenLen = 7;
     size_t end = prompt.size();
     while (end > 0) {
         char c = prompt[end - 1];
         if (c != ' ' && c != '\n' && c != '\r' && c != '\t') break;
         --end;
     }
-    return end >= kThinkOpenLen &&
-           prompt.compare(end - kThinkOpenLen, kThinkOpenLen, kThinkOpen) == 0;
+    if (end >= kThinkOpenLen &&
+        prompt.compare(end - kThinkOpenLen, kThinkOpenLen, kThinkOpen) == 0) {
+        return true;
+    }
+    return arch == "nemochonk" && end >= kNemoThinkOpenLen &&
+           prompt.compare(end - kNemoThinkOpenLen, kNemoThinkOpenLen, kNemoThinkOpen) == 0;
 }
 
 // ─── piecewise keep-ratio curve ─────────────────────────────────────────
@@ -3199,10 +3206,23 @@ bool HttpServer::attach_output_constraint(SocketHandle fd, ParsedRequest & req) 
     }
     OutputConstraint::Options options;
     if (req.started_in_thinking) {
+        const bool is_nemochonk = config_.arch == "nemochonk" ||
+            (chat_codec_ && chat_codec_->id().rfind("nemochonk/", 0) == 0);
         options.wait_for = config_.think_marker_token_ids.empty()
-            ? std::string("</think>")
+            ? std::string(is_nemochonk ? "[/THINK]" : "</think>")
             : tokenizer_.decode(config_.think_marker_token_ids);
-        if (think_tags_are_tokens()) options.wait_for_token = think_close_token(tokenizer_);
+        if (think_tags_are_tokens()) {
+            if (config_.think_marker_token_ids.size() == 1) {
+                options.wait_for_token = config_.think_marker_token_ids.front();
+            } else if (is_nemochonk) {
+                const int32_t close_id = tokenizer_.token_to_id("[/THINK]");
+                if (close_id >= 0 && tokenizer_.is_added_token(close_id)) {
+                    options.wait_for_token = close_id;
+                }
+            } else {
+                options.wait_for_token = think_close_token(tokenizer_);
+            }
+        }
     }
     options.release_prefixes = std::move(openers);
     options.calls_only = must_call;
@@ -3356,6 +3376,7 @@ void apply_request_reasoning(
     std::string normalized_effort;
 
     req.thinking_opt_in = enable_thinking;
+    req.thinking_unbounded_total = false;
     req.per_req_phase1_cap = -1;
     req.per_req_reply_budget = -1;
     req.preserve_thinking = -1;
@@ -3421,6 +3442,7 @@ void apply_request_reasoning(
     }
     if (body.contains("thinking") && body["thinking"].is_object()) {
         const auto & thinking = body["thinking"];
+        bool thinking_disabled = false;
         // "adaptive" (Claude Code's default) leaves thinking to the model: the
         // same as no thinking field.
         if (thinking.contains("type") && thinking.value("type", "") != "adaptive") {
@@ -3428,13 +3450,17 @@ void apply_request_reasoning(
             const bool enabled = thinking.value("type", "") == "enabled";
             enable_thinking = enabled;
             req.thinking_opt_in = enabled;
+            thinking_disabled = !enabled;
         }
-        if (thinking.contains("budget_tokens") &&
+        // Ignore budget_tokens / reply_budget on an explicitly disabled
+        // thinking object so a later enable_thinking=true kwarg cannot
+        // resurrect tiny budgets from a disabled block.
+        if (!thinking_disabled && thinking.contains("budget_tokens") &&
             thinking["budget_tokens"].is_number_integer()) {
             client_chose_thinking = true;
             request_budget_tokens = thinking["budget_tokens"].get<int>();
         }
-        if (thinking.contains("reply_budget") &&
+        if (!thinking_disabled && thinking.contains("reply_budget") &&
             thinking["reply_budget"].is_number_integer()) {
             const int reply_budget = thinking["reply_budget"].get<int>();
             if (reply_budget >= 0) {
@@ -3478,6 +3504,18 @@ void apply_request_reasoning(
     if (req.default_reasoning_applied) {
         apply_reasoning_effort(config.default_reasoning_effort);
     }
+    // Native codecs whose template cannot disable thinking (e.g. Mistral 5 /
+    // NemoChonk, whose [MODEL_SETTINGS] only accepts low/high/max) still emit
+    // [THINK] when thinking is disabled. Keep the budget force-close hook
+    // armed whenever the native codec renders the prompt, without mutating
+    // enable_thinking (custom --chat-template-file stays untouched) and
+    // without shrinking the client's total max_tokens allowance.
+    const bool native_cannot_disable =
+        codec && !codec->supports_disabling_thinking() &&
+        config.chat_template_src.empty() && config.chat_codec != "none";
+    if (native_cannot_disable) {
+        req.thinking_opt_in = true;
+    }
     // The template's effort when thinking is on without one (DeepSeek: high).
     // Only API-style thinking.type="enabled" also selects the high budget
     // tier; bare template toggles affect rendering alone.
@@ -3491,15 +3529,21 @@ void apply_request_reasoning(
     }
     if (!enable_thinking) {
         normalized_effort.clear();
-        req.thinking_opt_in = false;
+        if (native_cannot_disable) {
+            req.thinking_unbounded_total = true;
+        } else {
+            req.thinking_opt_in = false;
+        }
     }
     req.thinking_enabled = enable_thinking;
     req.reasoning_effort = normalized_effort;
 
     // Spec §4.3 combined precedence + §4.4 clamping: thinking.budget_tokens
     // (if set) wins over reasoning.effort for the phase-1 cap; either is
-    // clamped to the server ceilings.
-    if (req.thinking_opt_in && request_budget_tokens >= 0) {
+    // clamped to the server ceilings. When thinking was disabled on a native
+    // codec that cannot disable it, keep per_req_phase1_cap / reply_budget
+    // unset so the force-close guard preserves the client's max_tokens.
+    if (req.thinking_enabled && req.thinking_opt_in && request_budget_tokens >= 0) {
         req.per_req_phase1_cap =
             (std::min)(request_budget_tokens, config.think_max_tokens);
         if (request_budget_tokens > config.think_max_tokens) {
@@ -3508,7 +3552,7 @@ void apply_request_reasoning(
                 "think_max_tokens=%d\n",
                 request_budget_tokens, config.think_max_tokens);
         }
-    } else if (req.thinking_opt_in && effort_set) {
+    } else if (req.thinking_enabled && req.thinking_opt_in && effort_set) {
         // Spec §4.4: when the client omitted max_tokens (leaving req.max_output
         // at default_max_tokens) and selected a complex tier ("x-high"/"max")
         // backed by a higher card ceiling (complex_problem_max_tokens), expand
@@ -3544,7 +3588,7 @@ void apply_request_reasoning(
                 req.max_output, reply_reserve);
         }
     }
-    if (req.thinking_opt_in && request_reply_budget >= 0) {
+    if (req.thinking_enabled && req.thinking_opt_in && request_reply_budget >= 0) {
         req.per_req_reply_budget =
             (std::min)(request_reply_budget, config.hard_limit_reply_budget);
         if (request_reply_budget > config.hard_limit_reply_budget) {
@@ -3689,7 +3733,7 @@ bool HttpServer::render_and_tokenize_request(
         send_error(fd, 400, error);
         return false;
     }
-    req.started_in_thinking = prompt_ends_in_open_think(req.rendered_prompt);
+    req.started_in_thinking = prompt_ends_in_open_think(req.rendered_prompt, config_.arch);
     return true;
 }
 
@@ -3986,7 +4030,7 @@ bool HttpServer::handle_model_request(SocketHandle fd, ParsedRequest & req,
                     req.rendered_prompt = std::move(best_rendered);
                     req.prompt_tokens = std::move(best_tokens);
                     req.prompt_context = std::move(best_ctx);
-                    req.started_in_thinking = prompt_ends_in_open_think(req.rendered_prompt);
+                    req.started_in_thinking = prompt_ends_in_open_think(req.rendered_prompt, config_.arch);
                     req.context_pruned = true;
                     std::fprintf(stderr,
                         "[server] context-prune %s: %d -> %d tokens (max_prompt=%d, "
@@ -7954,7 +7998,9 @@ void HttpServer::prepare_generation_inputs(
         req.per_req_reply_budget >= 0 ? req.per_req_reply_budget
                                       : config_.hard_limit_reply_budget,
         max_output);
-    inputs.generation_cap = budget_active
+    // When thinking was disabled on an always-thinking codec, keep the
+    // force-close guard active without capping total output below max_output.
+    inputs.generation_cap = (budget_active && !req.thinking_unbounded_total)
         ? (std::min)(thinking_ceiling + reply_budget, max_output)
         : max_output;
 
@@ -7983,6 +8029,10 @@ void HttpServer::prepare_generation_inputs(
             config_.think_close_token_ids;
         inputs.request.budget_hook.marker_token_ids =
             config_.think_marker_token_ids;
+        if (!req.started_in_thinking) {
+            inputs.request.budget_hook.open_token_ids =
+                resolve_think_open_token_ids();
+        }
         inputs.request.budget_hook.hard_limit_remaining = reply_budget;
         inputs.request.budget_hook.loop_repeats = config_.thinking_loop_repeats;
     }
@@ -8091,6 +8141,18 @@ void HttpServer::configure_generation_io(
         // markers never terminate generation.
         return delivery == TokenDelivery::kThinkTag || !emitter.stop_hit();
     };
+}
+
+std::vector<int32_t> HttpServer::resolve_think_open_token_ids() const {
+    if (!config_.think_open_token_ids.empty()) {
+        return config_.think_open_token_ids;
+    }
+    const bool is_nemochonk = config_.arch == "nemochonk" ||
+        (chat_codec_ && chat_codec_->id().rfind("nemochonk/", 0) == 0);
+    if (!is_nemochonk) return {};
+    const int32_t open_id = tokenizer_.token_to_id("[THINK]");
+    if (open_id >= 0) return {open_id};
+    return tokenizer_.encode("[THINK]");
 }
 
 std::unique_ptr<SseEmitter> HttpServer::make_sse_emitter(

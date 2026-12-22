@@ -146,7 +146,7 @@ struct NemoChonkLayer {
 // proposals verified by the target, so a request past this position simply
 // stops speculating; keeping the cache small keeps it off the placement budget.
 constexpr int NEMOCHONK_MTP_CACHE_TOKENS = 65536;
-constexpr int NEMOCHONK_MTP_MAX_DEPTH = 3;
+constexpr int NEMOCHONK_MTP_MAX_DEPTH = 4;
 constexpr int NEMOCHONK_MTP_MAX_VERIFY = NEMOCHONK_MTP_MAX_DEPTH + 1;
 
 struct NemoChonkMtpWeights {
@@ -176,6 +176,7 @@ struct NemoChonkWeights {
 
     // Tensor descriptors (not owned; allocated in ggml metadata contexts).
     ggml_tensor * tok_embd      = nullptr;  // metadata only; data stays on host
+    ggml_tensor * tok_embd_gpu  = nullptr;  // optional GPU copy on target for chained MTP draft
     ggml_tensor * output_norm   = nullptr;
     ggml_tensor * hc_head_read  = nullptr;
     ggml_tensor * output        = nullptr;

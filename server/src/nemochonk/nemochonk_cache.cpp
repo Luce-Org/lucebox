@@ -282,6 +282,7 @@ void clear_nemochonk_stable_graphs(NemochonkCache & c,
 void free_nemochonk_cache(NemochonkCache & c, ggml_backend_t expert_backend) {
     clear_nemochonk_stable_graphs(c, c.backend, expert_backend);
     c.io_stage.release();
+    c.io_stage_kv.release();
     c.io_stage_expert.release();
     if (c.split_cpu) { ggml_backend_free(c.split_cpu); c.split_cpu = nullptr; }
     if (c.buf) { ggml_backend_buffer_free(c.buf); c.buf = nullptr; }

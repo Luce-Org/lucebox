@@ -133,8 +133,12 @@ private:
 
     PrefillOutput prefill_slot(int slot, int max_tokens);
     DecodeOutput decode_slot(int slot, int32_t input_token, bool allow_spec);
+    enum class PairStatus { Ineligible, Ok, Fatal };
     DecodeOutput decode_ar(int slot, int32_t input_token);
     DecodeOutput decode_mtp(int slot, int32_t input_token, int k);
+    PairStatus decode_mtp_pair(const StepInput & in0, const StepInput & in1,
+                               DecodeOutput & out0, DecodeOutput & out1,
+                               std::string & fatal_error);
     bool rollback_slot(int slot, int total_rows, int retained_rows);
     bool embed_tokens(const int32_t * tokens, int n, std::vector<float> & out);
 };

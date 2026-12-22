@@ -59,7 +59,26 @@ bool nemochonk_graph_forward_ex(ggml_backend_t target_backend,
                                 std::vector<float> & out_hidden,
                                 bool lazy_logits = false,
                                 ggml_tensor ** out_logits_tensor = nullptr,
-                                int32_t * out_greedy_tok = nullptr);
+                                int32_t * out_greedy_tok = nullptr,
+                                ggml_tensor ** out_logits_expert_tensor = nullptr,
+                                int top_k = 0,
+                                std::vector<int32_t> * out_top_ids = nullptr,
+                                std::vector<float> * out_top_vals = nullptr);
+
+// Batched two-slot speculative verify: processes `n_per_slot` verify tokens
+// for both `cache0` and `cache1` in a single dual-GPU trunk pass (T = 2 * R),
+// sharing all dense and routed-MoE weight reads across both concurrent users.
+bool nemochonk_graph_verify_batch2(ggml_backend_t target_backend,
+                                   ggml_backend_t expert_backend,
+                                   ggml_backend_sched_t sched,
+                                   const NemoChonkWeights & w,
+                                   NemochonkCache & cache0,
+                                   NemochonkCache & cache1,
+                                   int pos0, int pos1, int n_per_slot,
+                                   const float * embed,
+                                   std::vector<float> & out_logits,
+                                   std::vector<float> & out_hidden,
+                                   int32_t * out_greedy_tok = nullptr);
 
 // MTP draft layer: KV-only catch-up for `n_tokens` tokens at positions
 // [pos0, pos0+n_tokens), paired with the shifted hidden rows.
@@ -72,7 +91,7 @@ bool nemochonk_mtp_kv_update(ggml_backend_t target_backend,
                              const float * embed, const float * hidden);
 
 // One MTP draft step (T=1) at absolute position `pos`, returning the MTP
-// hidden row (for chaining) and vocab logits.
+// hidden row (for chaining) and optional vocab logits or GPU top-k candidates.
 bool nemochonk_mtp_draft(ggml_backend_t target_backend,
                          ggml_backend_t expert_backend,
                          ggml_backend_sched_t sched,
@@ -82,6 +101,20 @@ bool nemochonk_mtp_draft(ggml_backend_t target_backend,
                          const float * embed, const float * hidden,
                          int32_t & out_best,
                          std::vector<float> & out_hidden,
-                         std::vector<float> * out_logits_opt = nullptr);
+                         std::vector<float> * out_logits_opt = nullptr,
+                         int top_k = 0,
+                         std::vector<int32_t> * out_top_ids = nullptr,
+                         std::vector<float> * out_top_vals = nullptr);
+
+// Chained greedy MTP draft: executes `k` sequential draft steps inside a
+// single direct GPU graph using `w.tok_embd_gpu`, eliminating host syncs and
+// CPU embedding round-trips between steps 0..k-1.
+bool nemochonk_mtp_draft_chain(ggml_backend_t target_backend,
+                               ggml_backend_t expert_backend,
+                               const NemoChonkWeights & w,
+                               NemochonkCache & cache,
+                               int pos, int k,
+                               const float * embed, const float * hidden,
+                               int32_t * out_tokens);
 
 }  // namespace luce::common

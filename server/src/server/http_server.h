@@ -225,6 +225,10 @@ struct ServerConfig {
     // The bare end-of-thinking marker, used as BudgetHook.marker_token_ids
     // so the hook stops once the model closes thinking on its own.
     std::vector<int32_t> think_marker_token_ids;
+    // The opening thinking marker (e.g. `[THINK]` for NemoChonk), forwarded
+    // into BudgetHook.open_token_ids when the prompt did not start inside an
+    // open thinking block.
+    std::vector<int32_t> think_open_token_ids;
 
     // Phase-1 budgets per `reasoning.effort` tier (spec §4.2). Selected
     // by the request parser when `reasoning.effort` is present. Each
@@ -681,6 +685,10 @@ struct ParsedRequest {
     // overrides. Bare chat-template toggles remain renderer-only. When true,
     // the response includes a `finish_details` block.
     bool                      thinking_opt_in = false;
+    // True when thinking was disabled on a native codec that cannot suppress
+    // thinking (e.g. NemoChonk): keeps the force-close guard active without
+    // capping total output below max_output.
+    bool                      thinking_unbounded_total = false;
     // True when apply_request_reasoning applied config.default_reasoning_effort.
     bool                      default_reasoning_applied = false;
     // Per-request thinking-budget envelope (spec §4). Populated from
@@ -1139,6 +1147,7 @@ private:
 
     std::unique_ptr<SseEmitter> make_sse_emitter(
         const ParsedRequest & req, int prompt_tokens);
+    std::vector<int32_t> resolve_think_open_token_ids() const;
 
     // Concurrent-scheduler token delivery and shared response construction.
     // A send buffer keeps slow clients off the shared decode loop.

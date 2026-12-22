@@ -21,6 +21,7 @@
 #include "deepseek4_page_layout.h"
 #include "internal.h"
 #include "../common/step_graph.h"
+#include "../common/dspark_head.h"
 #include "../common/immutable_graph_input_pool.h"
 #include "../common/cuda_graph_overrides.h"
 #include "../common/dynamic_backend.h"
@@ -3993,14 +3994,16 @@ static ggml_tensor * build_mla_lane_batch_attention(
         ggml_tensor * raw_kv,         // F16 [head_dim, n_swa] ring of this layer
         ggml_tensor * q,              // [head_dim, n_head, lanes] after RoPE
         ggml_tensor * kv,             // F32 [head_dim, lanes] after RoPE
-        ggml_tensor * ring_rows_i32,  // [lanes] ring row of each lane
+        ggml_tensor * ring_rows_i32,  // [lanes] ring row of each lane (or packed tree mask)
         ggml_tensor * ring_rows_i64,  // [lanes] the same rows for SET_ROWS
         ggml_tensor * mask_f16,       // F16 [n_swa + compressed, lanes]
         ggml_tensor * selection,      // I32 [rows, lanes]
         ggml_tensor * comp_source,    // compressed rows after the lanes' updates
         int n_comp_attn,
         int head_begin = 0,           // cluster head split: this rank's heads
-        int head_count = 0) {
+        int head_count = 0,
+        bool write_raw_ring = true,
+        ggml_tensor ** lane_kv_out = nullptr) {
     const int head_dim = w.head_dim;
     const int n_head = head_count > 0 ? head_count : w.n_head;
     const int64_t lanes = q->ne[2];
@@ -4040,10 +4043,13 @@ static ggml_tensor * build_mla_lane_batch_attention(
     ggml_tensor * lane_kv = ggml_cast(ctx, kv, GGML_TYPE_F16);
     ggml_flash_attn_ext_set_ds4_lane_rows(context, ring_rows_i32, lane_kv);
     ggml_build_forward_expand(gf, context);
+    if (lane_kv_out) *lane_kv_out = lane_kv;
 
-    // Write the ring after the op read its old rows (same stream, graph order).
-    ggml_tensor * kv_rows = ggml_is_contiguous(kv) ? kv : ggml_cont(ctx, kv);
-    ggml_build_forward_expand(gf, ggml_set_rows(ctx, raw_kv, kv_rows, ring_rows_i64));
+    if (write_raw_ring) {
+        // Write the ring after the op read its old rows (same stream, graph order).
+        ggml_tensor * kv_rows = ggml_is_contiguous(kv) ? kv : ggml_cont(ctx, kv);
+        ggml_build_forward_expand(gf, ggml_set_rows(ctx, raw_kv, kv_rows, ring_rows_i64));
+    }
 
     return ggml_reshape_2d(ctx, context, (int64_t) head_dim * n_head, lanes);
 }
@@ -7058,7 +7064,7 @@ struct Ds4FusedVerifyCache {
     // ratio-128 boundary variants, so the default gfx1151 path never rebuilds
     // a warm graph. ds4_fused_verify_hybrid_slot_limit() derives its q5
     // default from this constant.
-    static constexpr size_t kSlotCount = 24;
+    static constexpr size_t kSlotCount = 32;
 
     const ggml_context * owner_ctx = nullptr;
     ggml_backend_t backend = nullptr;
@@ -7140,6 +7146,19 @@ struct Ds4FusedVerifyCache {
         int q = 0;
         // Per layer: the fewest padded compressed rows a lane of the slot's shape spans (ds4_try_fused_verify_step).
         std::vector<int> min_padded;
+        // DDTree verify (V4.1): graph inputs & device outputs for winning-path KV compaction.
+        bool is_tree = false;
+        ggml_tensor * tree_r0_gather = nullptr; // i32 [n_swa, q]: raw-only ancestor ring gather
+        ggml_tensor * tree_partners  = nullptr; // i32 [q]: 0 = state[0], 1+p = tree node p
+        ggml_tensor * tree_r2_pos   = nullptr; // i32 [q]: max(0, kv_start + depth[i] - 1)
+        ggml_tensor * tree_r2_rows  = nullptr; // i64 [q]: n_comp0_r2 + i
+        // Per distinct padded <= top_k span: contiguous I32 [padded, q] identity selection.
+        std::vector<std::pair<int, ggml_tensor *>> tree_identities;
+        std::vector<ggml_tensor *> tree_raw_kv;          // [n_layer] F16 [head_dim, q]
+        std::vector<ggml_tensor *> tree_comp_emit_kv;    // [n_layer] KV sources: F16 [head_dim, q]
+        std::vector<ggml_tensor *> tree_comp_emit_index; // [n_layer] KV+idx sources: F16 [index_dim, q]
+        std::vector<ggml_tensor *> tree_r2_kv;           // [n_layer] ratio-2 KV sources: state_kv type [head_dim, q]
+        std::vector<ggml_tensor *> tree_r2_score;        // [n_layer] ratio-2 KV sources: state_score type [head_dim, q]
 
         void reset() { *this = Extra{}; }
     };
@@ -10884,14 +10903,16 @@ struct Ds4PrefillPipelineSlot {
 
 struct Ds4PrefillPipeline {
     Ds4PrefillPipelineSlot slots[2];
-    // Per slot: the staging input on the cold device and the event its cold
-    // owner records after copying the partial back.
+    // Per slot: the staging input on the cold device, the primary-device event
+    // recorded after its side-stream input copy, and the cold-device event its
+    // cold owner records after copying the partial back.
     ggml_context * ctx = nullptr;
     ggml_backend_buffer_t buf = nullptr;
+    ggml_backend_event_t input_events[2] = {nullptr, nullptr};
     ggml_backend_event_t events[2] = {nullptr, nullptr};
     unsigned launches = 0;
 
-    bool init(ggml_backend_t cold_backend, int n_embd, int max_rows) {
+    bool init(ggml_backend_t primary_backend, ggml_backend_t cold_backend, int n_embd, int max_rows) {
         ggml_init_params p{};
         p.mem_size = 3 * ggml_tensor_overhead();
         p.no_alloc = true;
@@ -10903,13 +10924,16 @@ struct Ds4PrefillPipeline {
         buf = ggml_backend_alloc_ctx_tensors(ctx, cold_backend);
         if (!buf) return false;
         for (int i = 0; i < 2; ++i) {
+            input_events[i] = ggml_backend_event_new(ggml_backend_get_device(primary_backend));
             events[i] = ggml_backend_event_new(ggml_backend_get_device(cold_backend));
-            if (!events[i]) return false;
+            if (!input_events[i] || !events[i]) return false;
+            slots[i].cold.input_ready = input_events[i];
             slots[i].cold.done = events[i];
         }
         return true;
     }
     ~Ds4PrefillPipeline() {
+        for (ggml_backend_event_t e : input_events) if (e) ggml_backend_event_free(e);
         for (ggml_backend_event_t e : events) if (e) ggml_backend_event_free(e);
         if (buf) ggml_backend_buffer_free(buf);
         if (ctx) ggml_free(ctx);
@@ -11232,6 +11256,18 @@ bool deepseek4_step_layer_range(
         // this graph: it decides none, only runs a verify batch that neither
         // rank splits (decode_tokenwise_verify).
         (!dense_split || (w.hc_staggered_pre && verify_hooks->all_logits_out && allow_decode_graph_reuse));
+    // Fail closed for DDTree before any splitting or ordinary per-layer path
+    // can touch committed KV/compressor/Engram state.
+    if (verify_hooks && verify_hooks->tree) {
+        verify_hooks->tree->used_tree_graph = false;
+        if (!fused_verify_candidate) {
+            verify_hooks->tree->status = Ds4TreeVerifyStatus::Declined;
+            std::fprintf(stderr,
+                "[ds4-fused-verify] tree verify requires eligible fused verifier (q=%d)\n",
+                n_tokens);
+            return false;
+        }
+    }
     // Fused verify has many preconditions and declining any of them is
     // invisible: the request still decodes, still reports a healthy acceptance
     // rate, and only the throughput differs. Name the failed condition once so
@@ -11644,13 +11680,21 @@ bool deepseek4_step_layer_range(
         }
         if (vrc < 0) return false;
         if (vrc > 0) {
-            const int np = kv_start + n_tokens;
-            for (int il = layer_begin; il < layer_end; ++il) {
-                ds4_advance_comp_counters(w, cache, il, np);
+            if (!(verify_hooks && verify_hooks->tree && verify_hooks->tree->used_tree_graph)) {
+                const int np = kv_start + n_tokens;
+                for (int il = layer_begin; il < layer_end; ++il) {
+                    ds4_advance_comp_counters(w, cache, il, np);
+                }
+                cache.cur_pos = np;
             }
-            cache.cur_pos = np;
             if (telemetry) telemetry->total_us += ds4_elapsed_us(step_t0, Ds4TimingClock::now());
             return true;
+        }
+        if (verify_hooks && verify_hooks->tree) {
+            std::fprintf(stderr,
+                         "[ds4-fused-verify] tree verify graph unavailable for q=%d\n",
+                         n_tokens);
+            return false;
         }
         // The generic dynamic graph cannot safely span a learned-compressor
         // boundary. A fused candidate deliberately bypassed the splitter
@@ -12361,6 +12405,12 @@ bool deepseek4_step_layer_range(
                     ggml_gallocr_free(sizing);
 
                     if (required_bytes > attn_bytes_before) {
+                        Ds4PrefillPipeline * growth_pipe =
+                            cache.layer_major_band ? cache.layer_major_band->pipeline : nullptr;
+                        if (growth_pipe && !ds4_pipeline_finish_all(*growth_pipe, backend, true)) {
+                            ggml_free(ctx);
+                            return false;
+                        }
                         size_t free_bytes = 0;
                         size_t total_bytes = 0;
                         ggml_backend_cuda_get_device_memory(
@@ -12462,6 +12512,12 @@ bool deepseek4_step_layer_range(
                 bool attn_allocated = attn_alloc.alloc &&
                     ggml_gallocr_alloc_graph(attn_alloc.alloc, gf);
                 if (!attn_allocated && shared_layer_major_prefill && single_chunk_arena) {
+                    Ds4PrefillPipeline * recovery_pipe =
+                        cache.layer_major_band ? cache.layer_major_band->pipeline : nullptr;
+                    if (recovery_pipe && !ds4_pipeline_finish_all(*recovery_pipe, backend, true)) {
+                        ggml_free(ctx);
+                        return false;
+                    }
                     ggml_backend_synchronize(backend);
                     if (moe_hybrid && moe_hybrid->cold_backend &&
                         moe_hybrid->cold_backend != backend) {
@@ -13339,7 +13395,7 @@ bool deepseek4_prefill_layer_major(
     if (pipelined && run_bands.size() >= 2) {
         int max_rows = 0;
         for (int c : run_bands) max_rows = std::max(max_rows, c);
-        if (pipeline_state.init(moe_hybrid->cold_backend, n_embd, max_rows)) {
+        if (pipeline_state.init(backend, moe_hybrid->cold_backend, n_embd, max_rows)) {
             band.pipeline = &pipeline_state;
         } else {
             std::fprintf(stderr, "[deepseek4] pipeline staging allocation failed; bands run in turn\n");
@@ -14181,6 +14237,7 @@ void reset_deepseek4_dspark_runtime_cache() {
     cache = DsparkDraftCache{};
 
     g_dspark_ctx_kv.release();
+    dspark_reset_tree_caches();
 }
 
 static bool deepseek4_dspark_draft_forward_impl(

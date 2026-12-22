@@ -347,11 +347,14 @@ struct MoeDeferredColdJoin {
     std::string * err = nullptr;
     // Set by the caller. input: an F32 [n_embd, >= n_tokens] tensor on the
     // cold owner's device the routed input crosses into (side stream), so
-    // the caller may route again at once; done: an event on that device the
-    // cold owner records after its partial's copy (wait on it before reading
-    // the cold output); after: the join this cold owner runs behind (one
-    // owner at a time drives the cold device).
+    // the caller may route again at once; input_ready: an event on the primary
+    // device recorded on the side stream after that input transfer so the cold
+    // owner waits on it once it owns the cold backend; done: an event on the
+    // cold device the cold owner records after its partial's copy (wait on it
+    // before reading the cold output); after: the join this cold owner runs
+    // behind (one owner at a time drives the cold device).
     ggml_tensor * input = nullptr;
+    ggml_backend_event_t input_ready = nullptr;
     ggml_backend_event_t done = nullptr;
     const MoeDeferredColdJoin * after = nullptr;
     bool pending() const { return future.valid(); }

@@ -1997,6 +1997,8 @@ public:
         return "high";
     }
     std::string default_effort() const override { return "high"; }
+    bool off_disables_thinking() const override { return true; }
+    bool supports_disabling_thinking() const override { return false; }
     std::vector<std::string> effort_tiers() const override { return {"low", "high", "max"}; }
 
     bool render(const ChatCodecInput & input, RenderedPrompt & out,

@@ -1799,6 +1799,10 @@ if(LUCE_TESTS)
                 LUCE_BACKEND_CUDA=1
                 LUCE_CUDA_MIN_SM=${_luce_cuda_min_sm})
         endif()
+        if((LUCE_GPU_BACKEND STREQUAL "cuda" AND GGML_CUDA_GRAPHS) OR
+           (LUCE_GPU_BACKEND STREQUAL "hip" AND GGML_HIP_GRAPHS))
+            target_compile_definitions(test_deepseek4_unit PRIVATE GGML_TEST_GRAPHS_ENABLED=1)
+        endif()
         target_link_libraries(test_deepseek4_unit PRIVATE luce_common ggml ggml-cpu ${LUCE_GGML_BACKEND_TARGET} ggml-base)
         if(LUCE_GPU_BACKEND STREQUAL "cuda")
             find_package(CUDAToolkit REQUIRED)

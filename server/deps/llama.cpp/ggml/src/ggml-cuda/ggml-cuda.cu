@@ -1277,8 +1277,14 @@ extern "C" void ggml_backend_cuda_set_lutvq_pre_launch_test_hook(void (*hook)(vo
     g_lutvq_pre_launch_hook.store(hook, std::memory_order_release);
 }
 
+static std::atomic<size_t> g_cuda_graph_launches{0};
+
 extern "C" size_t ggml_backend_cuda_get_lutvq_graph_retry_count(void) {
     return g_lutvq_graph_retries;
+}
+
+extern "C" size_t ggml_backend_cuda_get_graph_launch_count(void) {
+    return g_cuda_graph_launches.load(std::memory_order_relaxed);
 }
 
 // Raises the idle hold's flag (pinned host memory its kernel polls; ggml_backend_cuda_hold) after the host's earlier
@@ -4622,7 +4628,6 @@ static void ggml_cuda_mul_mat_id(ggml_backend_cuda_context & ctx, ggml_tensor * 
         nb1, nb2, nb3, stream);
 }
 
-#if defined(GGML_USE_HIP)
 // HC_COMBINE_NORM: new residual and normalized stream in one launch. out_q8_1: also write xn's q8_1 rows there (an
 // MMVQ memo buffer, see ggml_cuda_try_hc_cn_q8). add set: the ADD whose [n_embd, 1, T] reshape is dst's block output
 // (ggml_cuda_try_hc_cn_add); the launch adds its two sources itself.
@@ -4640,7 +4645,11 @@ static void ggml_cuda_hc_combine_norm_node(ggml_backend_cuda_context & ctx, ggml
         a.moe_w        = dst->src[4];
         a.moe_shared   = dst->src[5];
         a.moe_sh_logit = dst->src[6];
+#if defined(GGML_USE_HIP)
         a.moe_down_f16 = ggml_cuda_mmb_is_f16_only(dst->src[2]);
+#else
+        a.moe_down_f16 = false;
+#endif
     } else if (add) {
         a.block_out  = add->src[0];
         a.block_out2 = add->src[1];
@@ -4652,6 +4661,7 @@ static void ggml_cuda_hc_combine_norm_node(ggml_backend_cuda_context & ctx, ggml
     ggml_tensor xn_t = res_t;
     xn_t.data = base + (size_t) n_embd * hc * n_tokens;
     a.out_res = &res_t;
+#if defined(GGML_USE_HIP)
     // A marked xn is bf16-only: write that channel in place (consumers read bf16 there) and skip its f32 form.
     auto it = g_hc_marked_xn.find(dst);
     const bool marked = it != g_hc_marked_xn.end();
@@ -4659,6 +4669,11 @@ static void ggml_cuda_hc_combine_norm_node(ggml_backend_cuda_context & ctx, ggml
     a.out_xn_bf16  = marked ? (uint16_t *) it->second->data : nullptr;
     a.store_xn_f32 = !marked;
     if (marked && g_hc_q8_xn.count(dst)) a.out_q8 = ggml_cuda_mmb_q8_reserve(ctx, it->second, ggml_cuda_mmb_w8a8_tile_bytes((int) n_tokens, (int) (n_embd * hc)));
+#else
+    a.out_xn       = &xn_t;
+    a.out_xn_bf16  = nullptr;
+    a.store_xn_f32 = true;
+#endif
     a.s1 = ggml_get_op_params_f32(dst, 0);
     a.b1 = ggml_get_op_params_f32(dst, 1);
     a.s2 = ggml_get_op_params_f32(dst, 2);
@@ -4667,7 +4682,6 @@ static void ggml_cuda_hc_combine_norm_node(ggml_backend_cuda_context & ctx, ggml
     a.out_q8_1 = out_q8_1;
     ggml_cuda_op_hc_combine_norm(ctx, a);
 }
-#endif // defined(GGML_USE_HIP)
 
 static __global__ void nemo_gdn_post_kernel(
         const float * __restrict__ gdn,
@@ -5379,12 +5393,12 @@ static bool ggml_cuda_compute_forward(ggml_backend_cuda_context & ctx, struct gg
         case GGML_OP_HC_BOUNDARY:
             ggml_cuda_op_hc_boundary(ctx, dst);
             break;
+        case GGML_OP_HC_COMBINE_NORM:
+            ggml_cuda_hc_combine_norm_node(ctx, dst, nullptr);
+            break;
 #if defined(GGML_USE_HIP)
         case GGML_OP_GATED_RMS_NORM_F16:
             ggml_cuda_op_gated_rms_norm_f16(ctx, dst);
-            break;
-        case GGML_OP_HC_COMBINE_NORM:
-            ggml_cuda_hc_combine_norm_node(ctx, dst, nullptr);
             break;
 #endif // defined(GGML_USE_HIP)
         case GGML_OP_GROUP_NORM:
@@ -6091,17 +6105,22 @@ bool ggml_backend_cuda_mix_wmma_f16_src1_supported(
     return ggml_cuda_mix_wmma_moe_supports_f16_src1(src0, n_tokens, n_expert_used, cc);
 }
 
-bool ggml_backend_cuda_copy_f32_to_f16_async_side(
+static bool ggml_cuda_copy_f32_to_f16_async_side_impl(
         ggml_backend_t backend_src, ggml_backend_t backend_dst,
-        const ggml_tensor * src, ggml_tensor * dst) {
+        const ggml_tensor * src, ggml_tensor * dst,
+        ggml_backend_event_t done_event) {
 #ifdef GGML_CUDA_NO_PEER_COPY
-    GGML_UNUSED_VARS(backend_src, backend_dst, src, dst);
+    GGML_UNUSED_VARS(backend_src, backend_dst, src, dst, done_event);
     return false;
 #else
     if (!backend_src || !backend_dst || !src || !dst ||
         !ggml_backend_is_cuda(backend_src) || !ggml_backend_is_cuda(backend_dst) ||
         src->type != GGML_TYPE_F32 || dst->type != GGML_TYPE_F16 ||
         !ggml_is_contiguous(src) || !ggml_is_contiguous(dst)) {
+        return false;
+    }
+    if (done_event != nullptr &&
+        (done_event->context == nullptr || done_event->device != backend_src->device)) {
         return false;
     }
     const int64_t n = ggml_nelements(src);
@@ -6125,16 +6144,30 @@ bool ggml_backend_cuda_copy_f32_to_f16_async_side(
 
     const size_t bytes_f16 = (size_t) n * sizeof(half);
 #if defined(GGML_USE_HIP)
-    ggml_cuda_flush_peer_copy_batch("side-copy-f16");
+    if (done_event != nullptr) {
+        const auto & batch = ggml_cuda_pending_peer_copies;
+        if (batch.copies > 0 &&
+            (batch.src == ctx_src || batch.dst == ctx_src) &&
+            (batch.src == ctx_dst || batch.dst == ctx_dst)) {
+            return false;
+        }
+        ggml_cuda_flush_peer_copies_of(ctx_src);
+    } else {
+        ggml_cuda_flush_peer_copy_batch("side-copy-f16");
+    }
 #endif
 #if defined(GGML_USE_HIP) && defined(USE_CUDA_GRAPH)
     ggml_cuda_tail_realize(ctx_src, nullptr, 0);
-    ggml_cuda_tail_realize(ctx_dst, nullptr, 0);
     ctx_src->tail_clean_key = nullptr;
-    ctx_dst->tail_clean_key = nullptr;
+    if (done_event == nullptr) {
+        ggml_cuda_tail_realize(ctx_dst, nullptr, 0);
+        ctx_dst->tail_clean_key = nullptr;
+    }
 #endif
     ggml_cuda_release_hold(ctx_src);
-    ggml_cuda_release_hold(ctx_dst);
+    if (done_event == nullptr) {
+        ggml_cuda_release_hold(ctx_dst);
+    }
     ggml_cuda_set_device(ctx_src->device);
     ggml_cuda_side_stream_init(ctx_src);
 
@@ -6163,34 +6196,76 @@ bool ggml_backend_cuda_copy_f32_to_f16_async_side(
         (const float *) src->data, ctx_src->side_f16_buf, n);
     CUDA_CHECK(cudaMemcpyPeerAsync(dst->data, ctx_dst->device, ctx_src->side_f16_buf, ctx_src->device, bytes_f16, side));
     CUDA_CHECK(cudaEventRecord(ctx_src->side_copy_done, side));
-    ggml_cuda_set_device(ctx_dst->device);
-    CUDA_CHECK(cudaStreamWaitEvent(ctx_dst->stream(), ctx_src->side_copy_done, 0));
+    if (done_event != nullptr) {
+        CUDA_CHECK(cudaEventRecord((cudaEvent_t) done_event->context, side));
+    } else {
+        ggml_cuda_set_device(ctx_dst->device);
+        CUDA_CHECK(cudaStreamWaitEvent(ctx_dst->stream(), ctx_src->side_copy_done, 0));
+    }
     return true;
 #endif
 }
 
-bool ggml_backend_cuda_copy_tensor_async_side(ggml_backend_t backend_src, ggml_backend_t backend_dst,
-                                              const ggml_tensor * src, ggml_tensor * dst) {
+bool ggml_backend_cuda_copy_f32_to_f16_async_side(
+        ggml_backend_t backend_src, ggml_backend_t backend_dst,
+        const ggml_tensor * src, ggml_tensor * dst) {
+    return ggml_cuda_copy_f32_to_f16_async_side_impl(backend_src, backend_dst, src, dst, nullptr);
+}
+
+bool ggml_backend_cuda_copy_f32_to_f16_async_side_event(
+        ggml_backend_t backend_src, ggml_backend_t backend_dst,
+        const ggml_tensor * src, ggml_tensor * dst,
+        ggml_backend_event_t done_event) {
+    if (!done_event) {
+        return false;
+    }
+    return ggml_cuda_copy_f32_to_f16_async_side_impl(backend_src, backend_dst, src, dst, done_event);
+}
+
+static bool ggml_cuda_copy_tensor_async_side_impl(
+        ggml_backend_t backend_src, ggml_backend_t backend_dst,
+        const ggml_tensor * src, ggml_tensor * dst,
+        ggml_backend_event_t done_event) {
     if (!ggml_cuda_peer_copy_qualifies(backend_src, backend_dst, src, dst)) {
+        return false;
+    }
+    if (done_event != nullptr &&
+        (done_event->context == nullptr || done_event->device != backend_src->device)) {
         return false;
     }
     ggml_backend_cuda_context * ctx_src = (ggml_backend_cuda_context *) backend_src->context;
     ggml_backend_cuda_context * ctx_dst = (ggml_backend_cuda_context *) backend_dst->context;
 #if defined(GGML_USE_HIP)
     // Batched peer copies record their completion later on the source
-    // stream; settle them before ordering against that stream.
-    ggml_cuda_flush_peer_copy_batch("side-copy");
+    // stream; settle them before ordering against that stream. Never flush a
+    // batch that also touches ctx_dst when done_event != nullptr (source-only
+    // mode where another thread may concurrently own ctx_dst).
+    if (done_event != nullptr) {
+        const auto & batch = ggml_cuda_pending_peer_copies;
+        if (batch.copies > 0 &&
+            (batch.src == ctx_src || batch.dst == ctx_src) &&
+            (batch.src == ctx_dst || batch.dst == ctx_dst)) {
+            return false;
+        }
+        ggml_cuda_flush_peer_copies_of(ctx_src);
+    } else {
+        ggml_cuda_flush_peer_copy_batch("side-copy");
+    }
 #endif
     // The side stream follows the copy batches already on it; only an idle hold must end first.
 #if defined(GGML_USE_HIP) && defined(USE_CUDA_GRAPH)
     // And an open tail (the record below goes on the source's compute stream).
     ggml_cuda_tail_realize(ctx_src, nullptr, 0);
-    ggml_cuda_tail_realize(ctx_dst, nullptr, 0);
     ctx_src->tail_clean_key = nullptr;
-    ctx_dst->tail_clean_key = nullptr;
+    if (done_event == nullptr) {
+        ggml_cuda_tail_realize(ctx_dst, nullptr, 0);
+        ctx_dst->tail_clean_key = nullptr;
+    }
 #endif
     ggml_cuda_release_hold(ctx_src);
-    ggml_cuda_release_hold(ctx_dst);
+    if (done_event == nullptr) {
+        ggml_cuda_release_hold(ctx_dst);
+    }
     ggml_cuda_set_device(ctx_src->device);
     ggml_cuda_side_stream_init(ctx_src);
     cudaStream_t side = ctx_src->side_copy_stream;
@@ -6199,9 +6274,28 @@ bool ggml_backend_cuda_copy_tensor_async_side(ggml_backend_t backend_src, ggml_b
     CUDA_CHECK(cudaMemcpyPeerAsync(dst->data, ctx_dst->device, src->data, ctx_src->device,
                                    ggml_nbytes(dst), side));
     CUDA_CHECK(cudaEventRecord(ctx_src->side_copy_done, side));
-    ggml_cuda_set_device(ctx_dst->device);
-    CUDA_CHECK(cudaStreamWaitEvent(ctx_dst->stream(), ctx_src->side_copy_done, 0));
+    if (done_event != nullptr) {
+        CUDA_CHECK(cudaEventRecord((cudaEvent_t) done_event->context, side));
+    } else {
+        ggml_cuda_set_device(ctx_dst->device);
+        CUDA_CHECK(cudaStreamWaitEvent(ctx_dst->stream(), ctx_src->side_copy_done, 0));
+    }
     return true;
+}
+
+bool ggml_backend_cuda_copy_tensor_async_side(ggml_backend_t backend_src, ggml_backend_t backend_dst,
+                                              const ggml_tensor * src, ggml_tensor * dst) {
+    return ggml_cuda_copy_tensor_async_side_impl(backend_src, backend_dst, src, dst, nullptr);
+}
+
+bool ggml_backend_cuda_copy_tensor_async_side_event(
+        ggml_backend_t backend_src, ggml_backend_t backend_dst,
+        const ggml_tensor * src, ggml_tensor * dst,
+        ggml_backend_event_t done_event) {
+    if (!done_event) {
+        return false;
+    }
+    return ggml_cuda_copy_tensor_async_side_impl(backend_src, backend_dst, src, dst, done_event);
 }
 
 // A peer copy queued on the source's compute stream with no wait on the
@@ -6215,7 +6309,15 @@ bool ggml_backend_cuda_copy_tensor_async_nowait(ggml_backend_t backend_src, ggml
     ggml_backend_cuda_context * ctx_src = (ggml_backend_cuda_context *) backend_src->context;
     ggml_backend_cuda_context * ctx_dst = (ggml_backend_cuda_context *) backend_dst->context;
 #if defined(GGML_USE_HIP)
-    ggml_cuda_flush_peer_copy_batch("nowait-copy");
+    {
+        const auto & batch = ggml_cuda_pending_peer_copies;
+        if (batch.copies > 0 &&
+            (batch.src == ctx_src || batch.dst == ctx_src) &&
+            (batch.src == ctx_dst || batch.dst == ctx_dst)) {
+            return false;
+        }
+    }
+    ggml_cuda_flush_peer_copies_of(ctx_src);
 #endif
     ggml_cuda_backend_entry(ctx_src);
     ggml_cuda_set_device(ctx_src->device);
@@ -10131,10 +10233,12 @@ static bool ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
             gen_ok = pool_ok && (graph->lutvq_registry_gen == ggml_cuda_lutvq_registry_generation());
             if (gen_ok) {
                 CUDA_CHECK(cudaGraphLaunch(graph->instance, cuda_ctx->stream()));
+                g_cuda_graph_launches.fetch_add(1, std::memory_order_relaxed);
             }
             ggml_cuda_lutvq_registry_unlock();
         } else if (pool_ok) {
             CUDA_CHECK(cudaGraphLaunch(graph->instance, cuda_ctx->stream()));
+            g_cuda_graph_launches.fetch_add(1, std::memory_order_relaxed);
         }
         if (!gen_ok) {
             // Generation mutated before launch: retire stale handles cleanly and
@@ -10752,6 +10856,7 @@ static void ggml_backend_cuda_event_wait(ggml_backend_t backend, ggml_backend_ev
 
     if (ggml_backend_is_cuda(backend)) {
         ggml_cuda_backend_entry(cuda_ctx);
+        ggml_cuda_set_device(cuda_ctx->device);
         CUDA_CHECK(cudaStreamWaitEvent(
             cuda_ctx->stream(), (cudaEvent_t) event->context, 0));
     } else {
@@ -11601,17 +11706,16 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
                     (op->src[2]->type == GGML_TYPE_F32 &&
                      op->src[2]->view_offs % sizeof(float4) == 0 &&
                      op->src[2]->nb[1] % sizeof(float4) == 0));
-#if defined(GGML_USE_HIP)
-        case GGML_OP_GATED_RMS_NORM_F16:
-            return op->src[0]->type == GGML_TYPE_F32 && (!op->src[1] || op->src[1]->type == GGML_TYPE_F32) &&
-                   op->src[2]->type == GGML_TYPE_F32 && op->src[0]->ne[0] <= 256;
         case GGML_OP_HC_COMBINE_NORM:
             return op->src[0]->type == GGML_TYPE_F32 && op->src[1]->type == GGML_TYPE_F32 &&
                    op->src[2]->type == GGML_TYPE_F32 && op->src[3]->type == GGML_TYPE_F32 &&
                    ggml_is_contiguous(op->src[0]) && ggml_is_contiguous(op->src[1]) &&
                    ggml_is_contiguous(op->src[2]) && ggml_is_contiguous(op->src[3]);
+#if defined(GGML_USE_HIP)
+        case GGML_OP_GATED_RMS_NORM_F16:
+            return op->src[0]->type == GGML_TYPE_F32 && (!op->src[1] || op->src[1]->type == GGML_TYPE_F32) &&
+                   op->src[2]->type == GGML_TYPE_F32 && op->src[0]->ne[0] <= 256;
 #else
-        case GGML_OP_HC_COMBINE_NORM:
         case GGML_OP_GATED_RMS_NORM_F16:
             return false;
 #endif

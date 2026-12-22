@@ -31,6 +31,7 @@
 #include "deepseek4_roctx.h"
 #include "internal.h"
 #include "common/adaptive_spec_width.h"
+#include "common/ddtree.h"
 #include "common/dspark_head.h"
 #include "common/platform_env.h"
 #include "common/cuda_graph_overrides.h"
@@ -144,6 +145,43 @@ public:
         last_tok = am.back();
         verify_n_ = n;
         if (all_argmax) *all_argmax = std::move(am);
+        return true;
+    }
+
+    using DFlashTarget::verify_tree;
+    bool verify_tree(const std::vector<int32_t> & tokens,
+                     const std::vector<int32_t> & depths,
+                     const std::vector<int32_t> & parents,
+                     const std::vector<uint8_t> & vis_mask,
+                     int base_pos,
+                     std::vector<int32_t> & all_argmax,
+                     Ds4VerifyTree & tree_out) {
+        const int n = (int) tokens.size();
+        if (n < 2 || (int) depths.size() != n || (int) parents.size() != n ||
+            (int) vis_mask.size() != n) {
+            return false;
+        }
+        embed_buf_.resize((size_t) n * w_.n_embd);
+        if (!w_.embedder.embed(tokens.data(), n, embed_buf_.data())) {
+            std::fprintf(stderr, "[ds4-verify-tree] embed FAILED n=%d\n", n);
+            return false;
+        }
+        tree_out = {};
+        tree_out.depths = depths.data();
+        tree_out.parents = parents.data();
+        tree_out.vis_mask = vis_mask.data();
+        std::vector<int32_t> am;
+        if (!deepseek4_dspark_verify_tree_forward(
+                backend_, device_, w_, cache_, capture_ids_,
+                embed_buf_.data(), tokens.data(), n, base_pos, tree_out,
+                am, keep_logits_ ? &verify_logits_ : nullptr,
+                verify_features_, telemetry_, /*allow_graph_reuse=*/true,
+                moe_hybrid_, expert_runtime_, routing_stats_)) {
+            return false;
+        }
+        if ((int) am.size() != n || !tree_out.used_tree_graph) return false;
+        verify_n_ = n;
+        all_argmax = std::move(am);
         return true;
     }
 
@@ -348,8 +386,8 @@ constexpr int kDs4AdaptiveMinWidth = 2;
 // score is shown calibrated (see the per-depth calibration line under
 // LUCE_DS4_TIMING).
 constexpr int kDs4ConfidenceDepths = 3;
-constexpr float kDs4VerifyWidthCostMs[DS4_Q5_VERIFY_TOKENS + 1] = {
-    0.0f, 0.0f, 75.0f, 100.0f, 122.0f, 123.0f};
+constexpr float kDs4VerifyWidthCostMs[DS4_TOKENWISE_VERIFY_MAX_TOKENS + 1] = {
+    0.0f, 0.0f, 75.0f, 100.0f, 122.0f, 123.0f, 130.0f, 138.0f, 146.0f};
 
 // ── Light rollback state ────────────────────────────────────────────────
 // Save the ratio-4 rolling state, HC state, and the ring rows a speculative
@@ -357,7 +395,7 @@ constexpr float kDs4VerifyWidthCostMs[DS4_Q5_VERIFY_TOKENS + 1] = {
 // rollback state on its stream before the verifier without a host fence.
 // prev-half = first 4 rows of a [comp_width, 8] ratio-4 rolling state.
 // Ratio-128 states need only the touched ring rows, not the full 128 rows.
-constexpr int kRollbackMaxTokens = 6; // Preserve the existing raw-ring staging capacity.
+constexpr int kRollbackMaxTokens = DS4_TOKENWISE_VERIFY_MAX_TOKENS; // Covers DSpark (<=6) & lookup/tree (<=8).
 // Default V4.1 verify width (seed + two drafts): q=3 beat q=4..6 on the
 // hybrid tier (count 13.0, code 15.0 tok/s against 13.4/13.7 at q=4).
 constexpr int kDs4TokenwiseVerifyDefaultWidth = 3;
@@ -1045,6 +1083,324 @@ bool deepseek4_dspark_verify_forward(ggml_backend_t backend,
     return true;
 }
 
+bool deepseek4_dspark_verify_tree_forward(ggml_backend_t backend,
+                                          int device,
+                                          const DeepSeek4Weights & w,
+                                          DeepSeek4Cache & cache,
+                                          const std::vector<int> & capture_layer_ids,
+                                          const float * embed,
+                                          const int32_t * token_ids,
+                                          int n_tokens,
+                                          int kv_start,
+                                          Ds4VerifyTree & tree,
+                                          std::vector<int32_t> & argmax_out,
+                                          std::vector<float> * logits_out,
+                                          std::vector<float> & capture_out,
+                                          DeepSeek4StepTelemetry * telemetry,
+                                          bool allow_graph_reuse,
+                                          MoeHybridStorage * moe_hybrid,
+                                          MoeExpertComputeRuntime * expert_runtime,
+                                          MoeHybridRoutingStats * routing_stats) {
+    const DeepSeek4RoctxPhaseScope roctx_phase(InferencePhase::Verify);
+    std::vector<float> hc_state;
+    std::vector<float> all_logits;
+    std::vector<float> last_logits;
+    std::vector<int32_t> gpu_argmax;
+    Ds4VerifyHooks hooks;
+    hooks.capture_layer_ids = &capture_layer_ids;
+    hooks.capture_out = &capture_out;
+    hooks.all_logits_out = &all_logits;
+    hooks.argmax_out = &gpu_argmax;
+    hooks.tree = &tree;
+    hooks.prefer_argmax_only =
+        spec_env_flag("LUCE_DS4_GPU_ARGMAX_VERIFY") && logits_out == nullptr;
+    if (!deepseek4_step_layer_range(backend, device, w, cache, hc_state, embed, n_tokens, kv_start,
+                                    0, w.n_layer, &last_logits, token_ids,
+                                    telemetry, allow_graph_reuse,
+                                    &hooks, moe_hybrid, expert_runtime,
+                                    routing_stats)) {
+        if (tree.status != Ds4TreeVerifyStatus::Declined) {
+            tree.status = Ds4TreeVerifyStatus::ExecutionError;
+            std::fprintf(stderr, "[ds4-verify-tree] step_layer_range execution failed (n_tokens=%d kv_start=%d)\n",
+                         n_tokens, kv_start);
+        }
+        return false;
+    }
+    if (!tree.used_tree_graph || tree.status != Ds4TreeVerifyStatus::ExecutedOk) {
+        if (tree.status != Ds4TreeVerifyStatus::Declined) {
+            tree.status = Ds4TreeVerifyStatus::ExecutionError;
+        }
+        return false;
+    }
+    if (hooks.prefer_argmax_only && (int) gpu_argmax.size() == n_tokens) {
+        argmax_out = std::move(gpu_argmax);
+        return true;
+    }
+    if ((int) all_logits.size() < w.n_vocab * n_tokens) {
+        tree.status = Ds4TreeVerifyStatus::ExecutionError;
+        std::fprintf(stderr, "[ds4-verify-tree] all_logits too small: got=%zu need=%d\n",
+                     all_logits.size(), w.n_vocab * n_tokens);
+        return false;
+    }
+    argmax_out.resize((size_t) n_tokens);
+    for (int t = 0; t < n_tokens; ++t) {
+        const float * row = all_logits.data() + (size_t) t * w.n_vocab;
+        int best = 0;
+        float bv = row[0];
+        for (int i = 1; i < w.n_vocab; ++i) {
+            if (row[i] > bv) { bv = row[i]; best = i; }
+        }
+        argmax_out[(size_t) t] = best;
+    }
+    if (logits_out) *logits_out = std::move(all_logits);
+    return true;
+}
+
+namespace {
+
+struct Ds4PlannedTreeCopy {
+    const ggml_tensor * src = nullptr;
+    size_t src_off = 0;
+    ggml_tensor * dst = nullptr;
+    size_t dst_off = 0;
+    size_t row_bytes = 0;
+    bool on_dev_batch = false;
+};
+
+bool ds4_plan_tree_commit(ggml_backend_t backend,
+                          const DeepSeek4Weights & w,
+                          const DeepSeek4Cache & cache,
+                          const Ds4VerifyTree & tree,
+                          int kv_start,
+                          const std::vector<int> & accepted_nodes,
+                          const std::vector<int32_t> & accepted_tokens,
+                          std::vector<Ds4PlannedTreeCopy> * plan_out,
+                          bool validate_all_prefixes) {
+    // Phase 1: Validate starting cursor, logical context capacity, tree
+    // metadata, strict root-to-node chain, compressed/index counters, and
+    // every source/destination tensor before writing any byte or counter.
+    if (!tree.used_tree_graph || !tree.depths || !tree.parents ||
+        kv_start < 0 || kv_start != cache.cur_pos ||
+        accepted_nodes.empty() || accepted_nodes[0] != 0 ||
+        accepted_nodes.size() != accepted_tokens.size() ||
+        (int) accepted_nodes.size() > DS4_TOKENWISE_VERIFY_MAX_TOKENS ||
+        (int) tree.raw_kv_out.size() != w.n_layer ||
+        (int) cache.layers.size() != w.n_layer ||
+        w.n_layer <= 0 || w.n_swa <= 0 ||
+        (int) w.compress_ratios.size() < w.n_layer) {
+        return false;
+    }
+    const ggml_tensor * raw0 = tree.raw_kv_out[0];
+    if (!raw0 || raw0->ne[1] < 1 || raw0->ne[1] > DS4_TOKENWISE_VERIFY_MAX_TOKENS) {
+        return false;
+    }
+    const int q_tree = (int) raw0->ne[1];
+    const int accept = (int) accepted_nodes.size();
+    if (accept > q_tree || tree.depths[0] != 0 || tree.parents[0] != -1) {
+        return false;
+    }
+    if (kv_start > std::numeric_limits<int>::max() - accept) {
+        return false;
+    }
+    if (cache.max_ctx > 0 && kv_start > cache.max_ctx - accept) {
+        return false;
+    }
+    for (int k = 1; k < accept; ++k) {
+        const int node = accepted_nodes[(size_t) k];
+        const int prev = accepted_nodes[(size_t) (k - 1)];
+        if (node <= prev || node >= q_tree ||
+            tree.parents[node] != prev || tree.depths[node] != k) {
+            return false;
+        }
+    }
+    const int commit_pos = kv_start + accept;
+    const bool use_batch_cuda = backend && ggml_backend_is_cuda(backend);
+    ggml_backend_buffer_type_t dev_buft =
+        use_batch_cuda ? ggml_backend_get_default_buffer_type(backend) : nullptr;
+
+    if (plan_out) {
+        plan_out->clear();
+        plan_out->reserve((size_t) w.n_layer * (size_t) accept + 32u);
+    }
+
+    auto plan_row = [&](const ggml_tensor * src, int src_row,
+                        ggml_tensor * dst, int dst_row) -> bool {
+        if (!src || !dst || !src->buffer || !dst->buffer ||
+            src->type != dst->type || src->ne[0] != dst->ne[0] ||
+            src_row < 0 || src_row >= src->ne[1] ||
+            dst_row < 0 || dst_row >= dst->ne[1]) {
+            return false;
+        }
+        const size_t row_bytes = ggml_row_size(dst->type, dst->ne[0]);
+        if (row_bytes == 0 || src->nb[1] < row_bytes || dst->nb[1] < row_bytes) {
+            return false;
+        }
+        if (plan_out) {
+            const bool dev_ok = use_batch_cuda &&
+                ggml_backend_buffer_get_type(src->buffer) == dev_buft &&
+                ggml_backend_buffer_get_type(dst->buffer) == dev_buft;
+            plan_out->push_back({
+                src, (size_t) src_row * src->nb[1],
+                dst, (size_t) dst_row * dst->nb[1],
+                row_bytes, dev_ok
+            });
+        }
+        return true;
+    };
+
+    for (int il = 0; il < w.n_layer; ++il) {
+        const DeepSeek4LayerCache & lc = cache.layers[(size_t) il];
+        const int ratio = (int) w.compress_ratios[(size_t) il];
+        const ggml_tensor * raw_src = tree.raw_kv_out[(size_t) il];
+        if (!raw_src || raw_src->ne[1] != q_tree) return false;
+        for (int k = 0; k < accept; ++k) {
+            const int dst_row = (kv_start + k) % w.n_swa;
+            if (!plan_row(raw_src, accepted_nodes[(size_t) k], lc.raw_kv, dst_row)) {
+                return false;
+            }
+        }
+        if (ratio > 0 && deepseek4_is_kv_source(w, il)) {
+            const int expected_comp0 = kv_start / ratio;
+            if (lc.n_comp != expected_comp0) return false;
+            if (lc.index_comp_kv && lc.n_index_comp != expected_comp0) return false;
+            const ggml_tensor * comp_src =
+                (size_t) il < tree.comp_emit_kv_out.size() ? tree.comp_emit_kv_out[(size_t) il] : nullptr;
+            const ggml_tensor * idx_src =
+                (size_t) il < tree.comp_emit_index_out.size() ? tree.comp_emit_index_out[(size_t) il] : nullptr;
+            if (ratio == 1) {
+                if (!lc.comp_kv || commit_pos > lc.comp_kv->ne[1]) return false;
+                if (lc.index_comp_kv && commit_pos > lc.index_comp_kv->ne[1]) return false;
+                for (int k = 0; k < accept; ++k) {
+                    const int dst_row = kv_start + k;
+                    if (!plan_row(comp_src, accepted_nodes[(size_t) k], lc.comp_kv, dst_row)) {
+                        return false;
+                    }
+                    if (lc.index_comp_kv &&
+                        !plan_row(idx_src, accepted_nodes[(size_t) k], lc.index_comp_kv, dst_row)) {
+                        return false;
+                    }
+                }
+            } else if (ratio == 2) {
+                if (!lc.comp_kv || (commit_pos / 2) > lc.comp_kv->ne[1]) return false;
+                if (lc.index_comp_kv && (commit_pos / 2) > lc.index_comp_kv->ne[1]) return false;
+                for (int k = 0; k < accept; ++k) {
+                    const int pos_k = kv_start + k;
+                    if ((pos_k & 1) == 1) {
+                        const int dst_row = pos_k / 2;
+                        if (!plan_row(comp_src, accepted_nodes[(size_t) k], lc.comp_kv, dst_row)) {
+                            return false;
+                        }
+                        if (lc.index_comp_kv &&
+                            !plan_row(idx_src, accepted_nodes[(size_t) k], lc.index_comp_kv, dst_row)) {
+                            return false;
+                        }
+                    }
+                }
+                if (validate_all_prefixes) {
+                    // Preflight validation must guarantee EVERY cancellation /
+                    // callback-stop prefix (1..accept) that ends at an odd
+                    // position has valid ratio-2 compressor state tensors.
+                    const ggml_tensor * r2_kv =
+                        (size_t) il < tree.r2_state_kv_out.size() ? tree.r2_state_kv_out[(size_t) il] : nullptr;
+                    const ggml_tensor * r2_sc =
+                        (size_t) il < tree.r2_state_score_out.size() ? tree.r2_state_score_out[(size_t) il] : nullptr;
+                    for (int k = 0; k < accept; ++k) {
+                        if (((kv_start + k + 1) & 1) == 1) {
+                            const int node_k = accepted_nodes[(size_t) k];
+                            if (!plan_row(r2_kv, node_k, lc.attn_compressor.state_kv, 0) ||
+                                !plan_row(r2_sc, node_k, lc.attn_compressor.state_score, 0)) {
+                                return false;
+                            }
+                        }
+                    }
+                } else if ((commit_pos & 1) == 1) {
+                    const int last_node = accepted_nodes.back();
+                    const ggml_tensor * r2_kv =
+                        (size_t) il < tree.r2_state_kv_out.size() ? tree.r2_state_kv_out[(size_t) il] : nullptr;
+                    const ggml_tensor * r2_sc =
+                        (size_t) il < tree.r2_state_score_out.size() ? tree.r2_state_score_out[(size_t) il] : nullptr;
+                    if (!plan_row(r2_kv, last_node, lc.attn_compressor.state_kv, 0) ||
+                        !plan_row(r2_sc, last_node, lc.attn_compressor.state_score, 0)) {
+                        return false;
+                    }
+                }
+            } else {
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
+}  // namespace
+
+bool deepseek4_spec_validate_tree_commit(ggml_backend_t backend,
+                                         const DeepSeek4Weights & w,
+                                         const DeepSeek4Cache & cache,
+                                         const Ds4VerifyTree & tree,
+                                         int kv_start,
+                                         const std::vector<int> & accepted_nodes,
+                                         const std::vector<int32_t> & accepted_tokens) {
+    return ds4_plan_tree_commit(backend, w, cache, tree, kv_start,
+                                accepted_nodes, accepted_tokens, nullptr,
+                                /*validate_all_prefixes=*/true);
+}
+
+bool deepseek4_spec_commit_tree(ggml_backend_t backend,
+                                const DeepSeek4Weights & w,
+                                DeepSeek4Cache & cache,
+                                const Ds4VerifyTree & tree,
+                                int kv_start,
+                                const std::vector<int> & accepted_nodes,
+                                const std::vector<int32_t> & accepted_tokens) {
+    std::vector<Ds4PlannedTreeCopy> plan;
+    if (!ds4_plan_tree_commit(backend, w, cache, tree, kv_start,
+                              accepted_nodes, accepted_tokens, &plan,
+                              /*validate_all_prefixes=*/false)) {
+        return false;
+    }
+    const int accept = (int) accepted_nodes.size();
+    const int commit_pos = kv_start + accept;
+
+    // Phase 2: Execute validated copies (zero failure exits from here on).
+    std::vector<ggml_cuda_copy_desc> descs;
+    descs.reserve(plan.size());
+    std::vector<uint8_t> host_bounce;
+    for (const Ds4PlannedTreeCopy & c : plan) {
+        if (c.on_dev_batch) {
+            descs.push_back({
+                (const uint8_t *) c.src->data + c.src_off,
+                (uint8_t *) c.dst->data + c.dst_off,
+                c.row_bytes
+            });
+        } else {
+            host_bounce.resize(c.row_bytes);
+            ggml_backend_tensor_get(c.src, host_bounce.data(), c.src_off, c.row_bytes);
+            ggml_backend_tensor_set(c.dst, host_bounce.data(), c.dst_off, c.row_bytes);
+        }
+    }
+    if (!descs.empty()) {
+        ggml_backend_cuda_copy_batch_async(backend, descs.data(), (int) descs.size());
+    }
+
+    // Phase 3: Atomically publish counters, Engram history, and cur_pos.
+    for (int il = 0; il < w.n_layer; ++il) {
+        const int ratio = (int) w.compress_ratios[(size_t) il];
+        if (ratio > 0 && deepseek4_is_kv_source(w, il)) {
+            DeepSeek4LayerCache & lc = cache.layers[(size_t) il];
+            lc.n_comp = commit_pos / ratio;
+            if (lc.index_comp_kv) lc.n_index_comp = commit_pos / ratio;
+        }
+    }
+    if (w.engram_runtime) {
+        for (int k = 0; k < accept; ++k) {
+            cache.engram_tokens.put(kv_start + k, accepted_tokens[(size_t) k]);
+        }
+    }
+    cache.cur_pos = commit_pos;
+    return true;
+}
+
 bool run_deepseek4_dspark_spec_decode(
         ggml_backend_t backend,
         int device,
@@ -1202,7 +1558,7 @@ bool run_deepseek4_dspark_spec_decode(
         q_cap, kDs4AdaptiveMinWidth, adaptive_width && !seq_verify_mode);
     std::vector<float> width_cost_ms((size_t) q_cap + 1, 0.0f);
     for (int width = kDs4AdaptiveMinWidth;
-         width <= std::min(q_cap, DS4_Q5_VERIFY_TOKENS); ++width) {
+         width <= std::min(q_cap, DS4_TOKENWISE_VERIFY_MAX_TOKENS); ++width) {
         width_cost_ms[(size_t) width] = kDs4VerifyWidthCostMs[width];
     }
     // The table is one machine's curve: a shape that prices the widths this
@@ -1294,6 +1650,49 @@ bool run_deepseek4_dspark_spec_decode(
     out_tokens.reserve(out_tokens.size() + (size_t) std::max(0, n_gen));
     std::vector<float> draft_confidence;
     std::vector<float> step_confidence;
+
+    // Dynamic Verified Tree (V4.1 DDTree): uses the DSpark Markov head's real
+    // branch-conditioned top-K distributions to expand high-probability branches
+    // when uncertain (e.g. prose) and collapse to a straight chain when confident.
+    const int ddtree_max_q = deepseek4_fused_verify_max_tokens(target_w, moe_hybrid);
+    const bool ddtree_fused_eligible =
+        spec_env_flag("LUCE_DS4_FUSED_VERIFY") &&
+        (!moe_hybrid ||
+         (!expert_runtime && moe_hybrid->materialized_cold_experts &&
+          moe_hybrid->cold_backend_kind == MoeHybridColdBackend::Gpu &&
+          moe_hybrid->cold_backend && moe_hybrid->cold_backend != backend));
+    const bool ddtree_enabled = spec_env_flag("LUCE_DS4_DDTREE") &&
+        tokenwise_verify && ddtree_fused_eligible && ddtree_max_q >= 3 &&
+        !sampling && !cluster_spec && !seq_verify_mode &&
+        !full_snap && !target.lm_head_has_lora() &&
+        dw.dspark.enabled && dw.dspark.markov_w1 && dw.dspark.markov_w2;
+    const int ddtree_budget = [&] {
+        const char * v = std::getenv("LUCE_DS4_DDTREE_BUDGET");
+        const int req = (v && *v) ? std::atoi(v) : 6;
+        return std::clamp(req, 2, std::max(2, ddtree_max_q - 1));
+    }();
+    const float ddtree_tau = [&] {
+        const char * v = std::getenv("LUCE_DS4_DDTREE_TAU");
+        if (!v || !*v) return 2.5f;
+        const float req = std::strtof(v, nullptr);
+        return req > 0.0f ? req : std::numeric_limits<float>::infinity();
+    }();
+    const int ddtree_topk = [&] {
+        const char * v = std::getenv("LUCE_DS4_DDTREE_TOPK");
+        const int req = (v && *v) ? std::atoi(v) : 4;
+        return std::clamp(req, 2, 8);
+    }();
+    const float ddtree_temp = [&] {
+        const char * v = std::getenv("LUCE_DS4_DDTREE_TEMP");
+        const float req = (v && *v) ? std::strtof(v, nullptr) : 1.0f;
+        return req > 0.05f ? req : 1.0f;
+    }();
+    const bool ddtree_chain_seed = spec_env_flag("LUCE_DS4_DDTREE_CHAIN_SEED");
+    long ddtree_tree_steps = 0;
+    long ddtree_chain_steps = 0;
+    long ddtree_nodes_sum = 0;
+    long ddtree_commit_sum = 0;
+    std::vector<float> tree_feats_buf;
 
     // Cumulative phase timings (ms).
     double tm_draft = 0, tm_head = 0, tm_save = 0, tm_verify = 0, tm_apply = 0, tm_feat = 0;
@@ -1469,7 +1868,201 @@ bool run_deepseek4_dspark_spec_decode(
             q_step_cap = width_controller.next_width_cost_aware(
                 {}, q_step_cap);
         }
-        if (forcing) {
+        // ── Dynamic Verified Tree (V4.1 DDTree) branch ──
+        // Runs when LUCE_DS4_DDTREE=1 and this step has room in the KV cache
+        // and does not straddle a top-k or candidate-block boundary. Straight
+        // trees fall straight through into the chain verifier below with zero
+        // tree-compaction overhead.
+        const int remaining_out_tree = std::max(1, n_gen - n_generated);
+        bool ddtree_handled_head = false;
+        if (ddtree_enabled && !forcing && remaining_out_tree >= 2 && !worker_skips_draft) {
+            const int tree_L = std::min(block, remaining_out_tree - 1);
+            const int tree_budget = std::min(ddtree_budget, ddtree_max_q - 1);
+            DDTree tree;
+            bool tree_ok = false;
+            {
+                const ScopedCudaGraphOverrides head_products(
+                    /*disable_graphs=*/false, /*mmvq_max_ncols=*/0,
+                    /*skip_property_check=*/false, /*ds4_mix_mmv_max_tokens=*/0,
+                    /*mmvq_batch_invariant=*/true);
+                tree_ok = dspark_markov_build_ddtree_gpu(
+                    dw, backend, target.lm_head_tensor(), local_hidden.data(),
+                    tree_L, ddtree_topk, tree_budget, lt,
+                    ddtree_temp, ddtree_tau, ddtree_chain_seed, tree);
+            }
+            if (tree_ok && tree.n_nodes >= 1) {
+                bool is_chain = true;
+                for (int i = 1; i <= tree.n_nodes; ++i) {
+                    if (tree.parents[(size_t) i] != i - 1) {
+                        is_chain = false;
+                        break;
+                    }
+                }
+                const int q_tree = 1 + tree.n_nodes;
+                // Shared exactness, KV capacity, and boundary predicate matching
+                // the fused tree verifier (zero arithmetic or admission drift).
+                const bool tree_safe = !is_chain &&
+                    deepseek4_fused_tree_verify_supported(
+                        target_w, target_cache, moe_hybrid, pos, q_tree);
+                if (tree_safe) {
+                    tm_head += spec_ms_since(t0);
+                    std::vector<int32_t> tree_tokens((size_t) q_tree);
+                    std::vector<int32_t> tree_depths((size_t) q_tree);
+                    std::vector<int32_t> tree_parents((size_t) q_tree);
+                    std::vector<uint8_t> tree_vis((size_t) q_tree, 0);
+                    tree_tokens[0] = lt;
+                    tree_depths[0] = 0;
+                    tree_parents[0] = -1;
+                    for (int i = 0; i < tree.n_nodes; ++i) {
+                        tree_tokens[(size_t) (1 + i)] = tree.token_ids[(size_t) i];
+                        tree_depths[(size_t) (1 + i)] = tree.depths[(size_t) i];
+                        tree_parents[(size_t) (1 + i)] = tree.parents[(size_t) (1 + i)];
+                    }
+                    for (int i = 0; i < q_tree; ++i) {
+                        uint8_t mask = 0;
+                        for (int j = 0; j < q_tree; ++j) {
+                            if (tree.visibility[(size_t) i * q_tree + j]) mask |= (uint8_t) (1u << j);
+                        }
+                        tree_vis[(size_t) i] = mask;
+                    }
+                    t0 = SpecClock::now();
+                    Ds4VerifyTree tree_res;
+                    const bool v_ok = target.verify_tree(
+                        tree_tokens, tree_depths, tree_parents, tree_vis,
+                        pos, tgt_am, tree_res);
+                    tm_verify += spec_ms_since(t0);
+                    if (!v_ok && tree_res.status == Ds4TreeVerifyStatus::Declined) {
+                        // Fused tree verifier explicitly declined admission or
+                        // graph build before execution (committed state untouched):
+                        // fall through cleanly to rank-0 linear chain.
+                    } else if (!v_ok) {
+                        std::fprintf(stderr, "[ds4-spec] tree verify execution failed\n");
+                        ok = false;
+                        break;
+                    } else {
+                        int bonus = -1;
+                        int last_node = 0;
+                        std::vector<int> path = follow_verified_tree(tree, tgt_am.data(), bonus, &last_node);
+                        int accept = (int) path.size();
+                        std::vector<int32_t> accepted_tokens((size_t) accept);
+                        for (int k = 0; k < accept; ++k) {
+                            accepted_tokens[(size_t) k] = tree_tokens[(size_t) path[(size_t) k]];
+                        }
+                        // Phase 1 validation of the full accepted path (and thus
+                        // every prefix) BEFORE invoking callbacks or budget.
+                        if (!deepseek4_spec_validate_tree_commit(
+                                backend, target_w, target_cache, tree_res,
+                                pos, path, accepted_tokens)) {
+                            std::fprintf(stderr, "[ds4-spec] tree commit validation failed\n");
+                            ok = false;
+                            break;
+                        }
+                        // Emit token-by-token matching the linear chain contract
+                        // (deepseek4_dspark.h): cancellation, callback stop, EOS,
+                        // and ThinkingBudget cuts truncate `accept` before commit,
+                        // feature push, and acceptance accounting.
+                        const bool budget_was_forced = budget.forced_close();
+                        bool hit_eos = false;
+                        for (int i = 1; i <= accept; ++i) {
+                            if (is_cancelled && is_cancelled()) {
+                                stop_requested = true;
+                                accept = std::max(1, i - 1);
+                                bonus = accepted_tokens[(size_t) (i - 1)];
+                                break;
+                            }
+                            const int32_t candidate = i < accept ? accepted_tokens[(size_t) i] : bonus;
+                            const ThinkingBudget::Decision decision = budget.apply(candidate);
+                            const int32_t t = decision.token;
+                            if (decision.cut) {
+                                accept = i;
+                                bonus = t;
+                            }
+                            if (token_trace) {
+                                std::fprintf(stderr,
+                                             "[ds4-spec-token] out=%d step=%ld slot=%d token=%d%s (tree)\n",
+                                             n_generated, steps, i, t,
+                                             i == accept ? " bonus" : "");
+                            }
+                            out_tokens.push_back(t);
+                            n_generated++;
+                            if (on_token && !stop_requested && !on_token(t)) stop_requested = true;
+                            hit_eos = target.is_eos(t);
+                            if (hit_eos || stop_requested) {
+                                accept = i;
+                                bonus = t;
+                                break;
+                            }
+                        }
+                        path.resize((size_t) accept);
+                        accepted_tokens.resize((size_t) accept);
+                        const bool close_bonus = !budget_was_forced && budget.forced_close();
+
+                        t0 = SpecClock::now();
+                        if (!deepseek4_spec_commit_tree(
+                                backend, target_w, target_cache, tree_res,
+                                pos, path, accepted_tokens)) {
+                            std::fprintf(stderr, "[ds4-spec] tree commit failed\n");
+                            ok = false;
+                            break;
+                        }
+                        tm_apply += spec_ms_since(t0);
+
+                        t0 = SpecClock::now();
+                        const std::vector<float> & feats = target.last_features();
+                        tree_feats_buf.resize((size_t) accept * feat_row);
+                        for (int k = 0; k < accept; ++k) {
+                            std::memcpy(
+                                tree_feats_buf.data() + (size_t) k * feat_row,
+                                feats.data() + (size_t) path[(size_t) k] * feat_row,
+                                sizeof(float) * (size_t) feat_row);
+                        }
+                        push_features(tree_feats_buf.data(), accept);
+                        tm_feat += spec_ms_since(t0);
+
+                        pos += accept;
+                        lt = bonus;
+                        const bool hook_step = close_bonus;
+                        if (!hook_step) {
+                            accept_sum += (accept - 1);
+                            offered_sum += tree.n_nodes;
+                        }
+                        ddtree_tree_steps++;
+                        ddtree_nodes_sum += q_tree;
+                        ddtree_commit_sum += accept;
+                        steps++;
+                        if (timing && (steps <= 4 || (steps & 31) == 0)) {
+                            std::fprintf(stderr,
+                                "[ds4-spec-t] step=%ld q=%d(tree) acc=%d | draft=%.1f head=%.1f save=%.1f "
+                                "verify=%.1f apply=%.1f feat=%.1f ms (cum means)\n",
+                                steps, q_tree, accept,
+                                tm_draft / steps, tm_head / steps, tm_save / steps,
+                                tm_verify / steps, tm_apply / steps, tm_feat / steps);
+                        }
+                        if (hit_eos || stop_requested) break;
+                        continue;
+                    }
+                }
+                // Straight chain (or boundary step): follow the tree's rank-0 chain
+                // through the zero-overhead chain verifier below!
+                draft_tok.push_back(lt);
+                int cur_n = 0;
+                while ((int) draft_tok.size() < q_step_cap) {
+                    int next_n = -1;
+                    for (int i = 1; i <= tree.n_nodes; ++i) {
+                        if (tree.parents[(size_t) i] == cur_n) { next_n = i; break; }
+                    }
+                    if (next_n < 0) break;
+                    draft_tok.push_back(tree.token_ids[(size_t) (next_n - 1)]);
+                    cur_n = next_n;
+                }
+                ds_ok = true;
+                ddtree_handled_head = true;
+                ddtree_chain_steps++;
+            }
+        }
+        if (ddtree_handled_head) {
+            // Chain extracted from DDTree above; skip duplicate Markov chain head.
+        } else if (forcing) {
             draft_tok.push_back(lt);
             const int pending = (int) budget.pending_close_tokens();
             const int k = std::min(pending, std::max(0, q_step_cap - 1));
@@ -1547,12 +2140,15 @@ bool run_deepseek4_dspark_spec_decode(
         // width with the best predicted committed-tokens/step-cost ratio;
         // this avoids treating a narrower verifier as proportionally cheaper
         // when q3 and q4 are nearly the same cost on gfx1151.
-        if (forcing) {
-            // Forced drafts keep their width.
+        if (forcing || ddtree_handled_head) {
+            // Forced drafts and DDTree-pruned chains keep their width.
         } else if (use_confidence_width && !draft_confidence.empty()) {
-            if (draft_confidence.size() > (size_t) kDs4ConfidenceDepths) {
+            const size_t conf_limit = tokenwise_verify
+                ? draft_confidence.size()
+                : (size_t) kDs4ConfidenceDepths;
+            if (draft_confidence.size() > conf_limit) {
                 step_confidence.assign(draft_confidence.begin(),
-                                       draft_confidence.begin() + kDs4ConfidenceDepths);
+                                       draft_confidence.begin() + (ptrdiff_t) conf_limit);
             } else {
                 step_confidence = draft_confidence;
             }
@@ -2040,13 +2636,13 @@ bool run_deepseek4_dspark_spec_decode(
                  (int) full_snap, sampling ? 1 : 0,
                  steps ? tm_sample / steps : 0.0);
     if (width_controller.enabled()) {
-        std::fprintf(
-            stderr,
-            "[ds4-spec] adaptive widths q2=%ld q3=%ld q4=%ld q5=%ld\n",
-            q_cap >= 2 ? width_steps[2] : 0,
-            q_cap >= 3 ? width_steps[3] : 0,
-            q_cap >= 4 ? width_steps[4] : 0,
-            q_cap >= 5 ? width_steps[5] : 0);
+        std::string widths = "[ds4-spec] adaptive widths";
+        for (int w = kDs4AdaptiveMinWidth; w <= q_cap; ++w) {
+            char buf[32];
+            std::snprintf(buf, sizeof(buf), " q%d=%ld", w, width_steps[(size_t) w]);
+            widths += buf;
+        }
+        std::fprintf(stderr, "%s\n", widths.c_str());
         {
             std::lock_guard<std::mutex> lock(width_costs_mu);
             width_costs.store(width_controller, committed);
@@ -2074,6 +2670,15 @@ bool run_deepseek4_dspark_spec_decode(
             }
             std::fprintf(stderr, "%s\n", line.c_str());
         }
+    }
+    if (ddtree_enabled && (ddtree_tree_steps > 0 || ddtree_chain_steps > 0)) {
+        std::fprintf(stderr,
+            "[ds4-ddtree] budget=%d tau=%.2f topk=%d tree_steps=%ld chain_steps=%ld "
+            "mean_tree_nodes=%.2f mean_tree_commit=%.2f\n",
+            ddtree_budget, ddtree_tau, ddtree_topk,
+            ddtree_tree_steps, ddtree_chain_steps,
+            ddtree_tree_steps ? (double) ddtree_nodes_sum / ddtree_tree_steps : 0.0,
+            ddtree_tree_steps ? (double) ddtree_commit_sum / ddtree_tree_steps : 0.0);
     }
     if (steps > 0) {
         std::fprintf(stderr,

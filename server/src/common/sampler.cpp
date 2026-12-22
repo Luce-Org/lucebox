@@ -199,8 +199,13 @@ int sample_logits_chain(const float * logits_in,
     // card) to scan it there.
     if (vocab > 0 && (greedy_scan(cfg) || (cfg.temp <= 0.0f && history_len == 0))) {
         int best = 0;
-        for (int i = 1; i < vocab; ++i) {
-            if (logits_in[i] > logits_in[best]) best = i;
+        float best_v = -INFINITY;
+        for (int i = 0; i < vocab; ++i) {
+            const float v = logits_in[i];
+            if (std::isfinite(v) && v > best_v) {
+                best_v = v;
+                best = i;
+            }
         }
         return best;
     }
@@ -271,7 +276,16 @@ int sample_logits_chain(const float * logits_in,
         z.assign(logits_in, logits_in + vocab);
         apply_sampler_penalties(cfg, history, history_len, vocab,
                                 [&](int t) -> float & { return z[(size_t) t]; });
-        return static_cast<int>(std::max_element(z.begin(), z.end()) - z.begin());
+        int best = 0;
+        float best_v = -INFINITY;
+        for (int i = 0; i < vocab; ++i) {
+            const float v = z[(size_t) i];
+            if (std::isfinite(v) && v > best_v) {
+                best_v = v;
+                best = i;
+            }
+        }
+        return best;
     }
 
     thread_local std::vector<std::pair<float, int>> cand;
@@ -282,17 +296,17 @@ int sample_logits_chain(const float * logits_in,
         // only surviving tokens instead of materializing/compacting all `vocab` pairs.
         float max_logit = -INFINITY;
         for (int i = 0; i < vocab; i++) {
-            if (logits_in[i] > max_logit) max_logit = logits_in[i];
+            const float v = logits_in[i];
+            if (std::isfinite(v) && v > max_logit) max_logit = v;
         }
+        if (!std::isfinite(max_logit)) return 0;
         const float threshold = max_logit + std::log(std::min(cfg.min_p, 1.0f));
         cand.clear();
         for (int i = 0; i < vocab; i++) {
             const float v = logits_in[i];
-            if (v >= threshold) cand.emplace_back(v, i);
+            if (std::isfinite(v) && v >= threshold) cand.emplace_back(v, i);
         }
-        if (cand.empty() && vocab > 0) {
-            cand.emplace_back(logits_in[0], 0);
-        }
+        if (cand.empty()) return 0;
     } else {
         cand.resize((size_t) vocab);
         for (int i = 0; i < vocab; i++) cand[(size_t) i] = {logits_in[i], i};
@@ -300,6 +314,9 @@ int sample_logits_chain(const float * logits_in,
         // cand[i] is still token i here.
         apply_sampler_penalties(cfg, history, history_len, vocab,
                                 [&](int t) -> float & { return cand[(size_t) t].first; });
+        for (auto & c : cand) {
+            if (!std::isfinite(c.first)) c.first = -INFINITY;
+        }
 
         // Min-p: drop tokens whose softmax probability is below min_p times the
         // peak probability. On pre-temperature logits that is logit < max + log(p)
@@ -307,11 +324,15 @@ int sample_logits_chain(const float * logits_in,
         // top_k/top_p keeps the surviving candidates' order intact.
         if (cfg.min_p > 0.0f) {
             float max_logit = -INFINITY;
-            for (const auto & c : cand) max_logit = std::max(max_logit, c.first);
+            for (const auto & c : cand) {
+                if (std::isfinite(c.first) && c.first > max_logit) max_logit = c.first;
+            }
+            if (!std::isfinite(max_logit)) return 0;
             const float threshold = max_logit + std::log(std::min(cfg.min_p, 1.0f));
             cand.erase(std::remove_if(cand.begin(), cand.end(),
-                                      [&](const auto & c) { return c.first < threshold; }),
+                                      [&](const auto & c) { return !(c.first >= threshold); }),
                        cand.end());
+            if (cand.empty()) return 0;
         }
     }
 
@@ -330,11 +351,13 @@ int sample_logits_chain(const float * logits_in,
 // when need_top_k, otherwise the whole row.
 int draw_after_cut(std::vector<std::pair<float, int>> & cand, const SamplerCfg & cfg, bool need_top_k,
                    bool need_top_p, double r_uniform) {
+    if (cand.empty()) return 0;
     const float inv_t = 1.0f / std::max(1e-3f, cfg.temp);
     const float maxv_logit = need_top_k
         ? cand.front().first
         : std::max_element(cand.begin(), cand.end(),
                            [](auto & a, auto & b){ return a.first < b.first; })->first;
+    if (!std::isfinite(maxv_logit)) return 0;
     const float maxv = maxv_logit * inv_t;
 
     if (need_top_p && !need_top_k) {
@@ -425,7 +448,7 @@ int sample_logits_top(const float * vals, const int32_t * ids, int n, int vocab,
     cand.resize((size_t) n);
     float floor = INFINITY;
     for (int i = 0; i < n; ++i) {
-        if (std::isnan(vals[i])) return -1;   // the whole row's chain decides how a NaN ranks
+        if (!std::isfinite(vals[i])) return -1;   // the whole row's chain decides how nonfinite logits rank
         cand[(size_t) i] = {vals[i], (int) ids[i]};
         floor = std::min(floor, vals[i]);
     }
@@ -436,6 +459,9 @@ int sample_logits_top(const float * vals, const int32_t * ids, int n, int vocab,
         }
         return outside;
     });
+    for (const auto & c : cand) {
+        if (!std::isfinite(c.first)) return -1;
+    }
     if (cfg.temp <= 0.0f) {
         const auto best = std::min_element(cand.begin(), cand.end(), ranks_before);
         return (best->first > floor) ? best->second : -1;
@@ -500,46 +526,111 @@ void sampler_distribution(const float * logits_in,
     // bound tau that the nucleus cannot extend below, and sorts those
     // (nucleus_cutoff when more than 4096 survive): the verifier builds this
     // for up to five rows per speculative step over the full vocabulary.
+    if (vocab <= 0) {
+        cand.clear();
+        return;
+    }
     thread_local std::vector<float> z;
     thread_local std::vector<double> zd;
     z.assign(logits_in, logits_in + vocab);
     if (cfg.constraint && cfg.constraint->engaged()) cfg.constraint->mask(z.data(), vocab);
     apply_sampler_penalties(cfg, history, history_len, vocab, [&](int t) -> float & { return z[(size_t) t]; });
+    for (float & v : z) {
+        if (!std::isfinite(v)) v = -INFINITY;
+    }
+    int survivors = vocab;
     if (cfg.min_p > 0.0f) {
         float max_logit = -INFINITY;
-        for (float v : z) max_logit = std::max(max_logit, v);
+        for (float v : z) {
+            if (std::isfinite(v) && v > max_logit) max_logit = v;
+        }
+        if (!std::isfinite(max_logit)) {
+            cand.assign(1, {1.0f, 0});
+            return;
+        }
         const float threshold = max_logit + std::log(std::min(cfg.min_p, 1.0f));
+        survivors = 0;
         for (float & v : z) {
-            if (v < threshold) v = -INFINITY;
+            if (v >= threshold) {
+                ++survivors;
+            } else {
+                v = -INFINITY;
+            }
+        }
+        if (survivors == 0) {
+            cand.assign(1, {1.0f, 0});
+            return;
         }
     }
     if (cfg.temp <= 0.0f) {
-        const int best = (int) (std::max_element(z.begin(), z.end()) - z.begin());
+        int best = 0;
+        float best_v = -INFINITY;
+        for (int i = 0; i < vocab; ++i) {
+            if (std::isfinite(z[(size_t) i]) && z[(size_t) i] > best_v) {
+                best_v = z[(size_t) i];
+                best = i;
+            }
+        }
         cand.assign(1, {1.0f, best});
         return;
     }
 
     const bool need_top_k = cfg.top_k > 0 && cfg.top_k < vocab;
+    const bool cut_top_k = need_top_k && (cfg.min_p <= 0.0f || cfg.top_k < survivors);
     const bool need_top_p = cfg.top_p > 0.0f && cfg.top_p < 1.0f;
     const float inv_t = 1.0f / std::max(1e-3f, cfg.temp);
-    if (need_top_k) {
-        cand.resize(vocab);
-        for (int i = 0; i < vocab; i++) cand[i] = {z[i], i};
+    if (cut_top_k) {
+        if (cfg.min_p > 0.0f) {
+            cand.clear();
+            cand.reserve((size_t) survivors);
+            for (int i = 0; i < vocab; i++) {
+                if (std::isfinite(z[(size_t) i])) cand.emplace_back(z[(size_t) i], i);
+            }
+        } else {
+            cand.resize(vocab);
+            for (int i = 0; i < vocab; i++) cand[i] = {z[i], i};
+        }
         std::partial_sort(cand.begin(), cand.begin() + cfg.top_k, cand.end(), ranks_before);
         cand.resize(cfg.top_k);
     } else {
         // Masses as sample_logits computes them for its cutoff:
         // exp((double) logit * inv_t - maxv) with a float maxv.
-        const float maxv = *std::max_element(z.begin(), z.end()) * inv_t;
+        float max_z = -INFINITY;
+        for (float v : z) {
+            if (std::isfinite(v) && v > max_z) max_z = v;
+        }
+        if (!std::isfinite(max_z)) {
+            cand.assign(1, {1.0f, 0});
+            return;
+        }
+        const float maxv = max_z * inv_t;
         zd.resize((size_t) vocab);
         double Z = 0.0;
+        const bool sparse_min_p = cfg.min_p > 0.0f;
         for (int i = 0; i < vocab; i++) {
-            zd[(size_t) i] = std::exp((double) z[i] * inv_t - maxv);
-            Z += zd[(size_t) i];
+            if (!std::isfinite(z[i])) {
+                zd[(size_t) i] = 0.0;
+                continue;
+            }
+            const double w = std::exp((double) z[i] * inv_t - maxv);
+            zd[(size_t) i] = w;
+            Z += w;
+        }
+        if (!std::isfinite(Z) || !(Z > 0.0)) {
+            cand.assign(1, {1.0f, 0});
+            return;
         }
         if (!need_top_p) {
-            cand.resize(vocab);
-            for (int i = 0; i < vocab; i++) cand[i] = {(float) (zd[(size_t) i] / Z), i};
+            if (sparse_min_p) {
+                cand.clear();
+                for (int i = 0; i < vocab; i++) {
+                    if (zd[(size_t) i] > 0.0) cand.push_back({(float) (zd[(size_t) i] / Z), i});
+                }
+                if (cand.empty()) cand.assign(1, {1.0f, 0});
+            } else {
+                cand.resize(vocab);
+                for (int i = 0; i < vocab; i++) cand[i] = {(float) (zd[(size_t) i] / Z), i};
+            }
             return;
         }
         const double target = (double) cfg.top_p * Z;
@@ -551,24 +642,44 @@ void sampler_distribution(const float * logits_in,
         thread_local std::vector<std::pair<double, int>> cd;
         cd.clear();
         for (int i = 0; i < vocab; i++) {
-            if (zd[(size_t) i] >= tau) cd.push_back({zd[(size_t) i], i});
+            if (zd[(size_t) i] > 0.0 && zd[(size_t) i] >= tau) cd.push_back({zd[(size_t) i], i});
+        }
+        if (cd.empty()) {
+            cand.assign(1, {1.0f, 0});
+            return;
         }
         const size_t cut = nucleus_cutoff(cd, target, [](auto & c) { return c.first; },
                                           /*full_sort=*/cd.size() <= 4096);
         double Zc = 0.0;
         for (size_t i = 0; i < cut; i++) Zc += cd[i].first;
+        if (cut == 0 || !std::isfinite(Zc) || !(Zc > 0.0)) {
+            cand.assign(1, {1.0f, 0});
+            return;
+        }
         cand.resize(cut);
         for (size_t i = 0; i < cut; i++) cand[i] = {(float) (cd[i].first / Zc), cd[i].second};
         return;
     }
     // top_k path: softmax over the kept candidates, then top_p within them.
-    const float maxv = cand.front().first * inv_t;
+    float max_k = -INFINITY;
+    for (const auto & e : cand) {
+        if (std::isfinite(e.first) && e.first > max_k) max_k = e.first;
+    }
+    if (!std::isfinite(max_k)) {
+        cand.assign(1, {1.0f, 0});
+        return;
+    }
+    const float maxv = max_k * inv_t;
     thread_local std::vector<float> probs;
     probs.resize(cand.size());
     double Z = 0.0;
     for (size_t i = 0; i < cand.size(); i++) {
-        probs[i] = std::exp(cand[i].first * inv_t - maxv);
+        probs[i] = std::isfinite(cand[i].first) ? std::exp(cand[i].first * inv_t - maxv) : 0.0f;
         Z       += probs[i];
+    }
+    if (!std::isfinite(Z) || !(Z > 0.0)) {
+        cand.assign(1, {1.0f, 0});
+        return;
     }
     for (auto & p : probs) p = (float)(p / Z);
     if (need_top_p) {
@@ -581,6 +692,10 @@ void sampler_distribution(const float * logits_in,
         probs.resize(cut); cand.resize(cut);
         double Zc = 0.0;
         for (float p : probs) Zc += p;
+        if (cut == 0 || !std::isfinite(Zc) || !(Zc > 0.0)) {
+            cand.assign(1, {1.0f, 0});
+            return;
+        }
         for (auto & p : probs) p = (float)(p / Zc);
     }
     for (size_t i = 0; i < cand.size(); i++) cand[i].first = probs[i];
@@ -590,13 +705,16 @@ int sampler_draw(const std::vector<std::pair<float, int>> & cand, double r_unifo
     // Same inverse-CDF walk as draw_from_weights, but zero-weight entries are
     // never returned: speculative sampling zeroes a rejected candidate in place
     // and a uniform of exactly 0 would otherwise select it when it leads.
+    if (cand.empty()) return 0;
     double Z = 0.0;
-    for (auto & c : cand) Z += c.first;
+    for (auto & c : cand) {
+        if (std::isfinite(c.first) && c.first > 0.0f) Z += c.first;
+    }
     const double r = r_uniform * Z;
     double acc = 0.0;
     int last = -1;
     for (auto & c : cand) {
-        if (c.first <= 0.0f) continue;
+        if (!std::isfinite(c.first) || c.first <= 0.0f) continue;
         acc += c.first;
         last = c.second;
         if (r <= acc) return c.second;
