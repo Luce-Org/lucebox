@@ -107,6 +107,9 @@ struct Ds4ClusterRuntime {
     ggml_tensor *         scratch_bf16 = nullptr;
     size_t                scratch_elems = 0;
 
+    // Dense-owner split: an FFN input of at least this many floats crosses as
+    // F16, which rank 1's kernels round it to anyway (agreed at start-up).
+    size_t ffn_input_f16_min = SIZE_MAX;
     // A dense owner's FFN input is still on its way out.
     bool ffn_input_sending = false;
 
@@ -259,7 +262,8 @@ bool ds4_cluster_broadcast_host(Ds4ClusterRuntime & rt,
 // batch goes whole from host memory and fills `normed_host`. A larger one sends
 // the routes and then the input from the device (rank 0's `normed_dev`, or
 // `normed_host` when that is null); the expert-only rank finds that input in
-// rt.scratch_f32 and `normed_host` empty. With `aside` rank 0 gets back at once
+// rt.scratch_f32 and `normed_host` empty. From rt.ffn_input_f16_min on it is F16
+// (`normed_dev` too), in ds4_cluster_f16_scratch. With `aside` rank 0 gets back at once
 // and must not change that input before ds4_cluster_ffn_input_sent, which an
 // all-reduce from host memory calls itself.
 bool ds4_cluster_ffn_input_sent(Ds4ClusterRuntime & rt);
@@ -272,6 +276,18 @@ bool ds4_cluster_broadcast_ffn_input(Ds4ClusterRuntime & rt,
                                      std::vector<float> & weights,
                                      std::string * err,
                                      bool aside = false);
+// [n_embd, n_tokens] in the second half of rt.scratch_f32, which the routes
+// before an input do not reach. Without its data until it is in a graph, or
+// ggml_backend_view_init. nullptr on failure.
+ggml_tensor * ds4_cluster_f16_scratch(Ds4ClusterRuntime & rt, ggml_backend_t backend, ggml_context * ctx,
+                                      int n_embd, int n_tokens);
+// Dense-owner split, pipelined prompt: starts a block's sum aside, behind its
+// FFN input and with zeros as this rank's part, so that `part` gets the other
+// rank's: there after rt.comm->wait_aside(kDs4ClusterSumMark + slot), for slot 0
+// or 1. The scratch must hold the pass's largest block already.
+constexpr int kDs4ClusterSumMark = 1;
+bool ds4_cluster_sum_ahead(Ds4ClusterRuntime & rt, ggml_backend_t backend, ggml_tensor * part, int slot,
+                           std::string * err);
 // Copies the first floats of rt.scratch_f32, where an all-reduce with
 // read_back false left its sum, into `dst` on the same device.
 bool ds4_cluster_copy_scratch(const Ds4ClusterRuntime & rt, ggml_tensor * dst);

@@ -70,7 +70,8 @@ const char * placement_source_label(cluster::PlacementSource s) {
 // RCCL paths below; decode-sized partials stay far below it.
 constexpr size_t kPrefillPartialMinElems = 262144;
 
-// Enqueue the collective for n floats at dev_ptr on the backend stream.
+// Enqueue the collective for n floats at dev_ptr on the backend stream, or
+// `stream`.
 // force_wait: block the host until the reduction completed (host-resident
 // consumers need this); otherwise stay stream-ordered unless rt.trace.
 bool allreduce_device(Ds4ClusterRuntime & rt,
@@ -80,7 +81,8 @@ bool allreduce_device(Ds4ClusterRuntime & rt,
                       int layer,
                       bool force_wait,
                       DeepSeek4StepTelemetry * telemetry,
-                      std::string * err) {
+                      std::string * err,
+                      cluster::DeviceStream stream = nullptr) {
     if (!rt.cfg) {
         set_err(err, "cluster runtime has no config");
         return false;
@@ -98,7 +100,7 @@ bool allreduce_device(Ds4ClusterRuntime & rt,
     // ggml_backend_cuda_get_stream returns the stream ggml_backend_graph_compute
     // enqueues on (cuda_ctx->stream()), so the collective is ordered after the
     // producing kernels.
-    cluster::DeviceStream stream = ggml_backend_cuda_get_stream(backend);
+    if (!stream) stream = ggml_backend_cuda_get_stream(backend);
 
     const uint64_t bytes_f32 = (uint64_t) n * sizeof(float);
     const cluster::AllreduceDType dtype = rt.cfg->allreduce_dtype;
@@ -967,6 +969,15 @@ bool ds4_cluster_broadcast_host(Ds4ClusterRuntime & rt,
     return true;
 }
 
+ggml_tensor * ds4_cluster_f16_scratch(Ds4ClusterRuntime & rt, ggml_backend_t backend, ggml_context * ctx,
+                                      int n_embd, int n_tokens) {
+    if (!ctx || !rt.ensure_scratch(backend, (size_t) n_embd * (size_t) n_tokens, nullptr)) return nullptr;
+    ggml_tensor * t = ggml_new_tensor_2d(ctx, GGML_TYPE_F16, n_embd, n_tokens);
+    t->view_src = rt.scratch_f32;
+    t->view_offs = rt.scratch_elems * sizeof(ggml_fp16_t);
+    return t;
+}
+
 bool ds4_cluster_ffn_input_sent(Ds4ClusterRuntime & rt) {
     if (!rt.ffn_input_sending) return true;
     rt.ffn_input_sending = false;
@@ -987,6 +998,7 @@ bool ds4_cluster_broadcast_ffn_input(Ds4ClusterRuntime & rt,
                                      bool aside) {
     const bool owner = rt.rank() == 0;
     const size_t n_routes = selected.size();
+    const bool f16 = n_normed >= rt.ffn_input_f16_min;
     if (n_normed == 0 || n_routes == 0 || weights.size() != n_routes ||
         (owner && normed_host.size() != n_normed && !normed_dev)) {
         set_err(err, "cluster FFN input: invalid buffers");
@@ -1024,19 +1036,33 @@ bool ds4_cluster_broadcast_ffn_input(Ds4ClusterRuntime & rt,
         dev = normed_dev->data;
     } else {
         if (!rt.ensure_scratch(backend, n_normed, err)) return false;
-        dev = rt.scratch_f32->data;
+        dev = (char *) rt.scratch_f32->data + (f16 ? rt.scratch_elems * sizeof(ggml_fp16_t) : 0);
         if (owner) ggml_backend_tensor_set(rt.scratch_f32, normed_host.data(), 0, n_normed * sizeof(float));
     }
     cluster::DeviceStream stream = ggml_backend_cuda_get_stream(backend);
+    const size_t bytes = n_normed * (f16 ? sizeof(ggml_fp16_t) : sizeof(float));
     if (aside && owner) {
         // Set only once it is queued: nothing waits on a send that failed.
         rt.ffn_input_sending = rt.comm->aside(stream, kFfnInputMark, [&](cluster::DeviceStream own) {
-            return rt.comm->broadcast_bytes(dev, n_normed * sizeof(float), 0, own, err);
+            return rt.comm->broadcast_bytes(dev, bytes, 0, own, err);
         });
         return rt.ffn_input_sending;
     }
-    if (!rt.comm->broadcast_bytes(dev, n_normed * sizeof(float), 0, stream, err)) return false;
+    if (!rt.comm->broadcast_bytes(dev, bytes, 0, stream, err)) return false;
     return rt.comm->wait_stream(stream, rt.cfg ? rt.cfg->timeout_ms : 30000u, err);
+}
+
+bool ds4_cluster_sum_ahead(Ds4ClusterRuntime & rt, ggml_backend_t backend, ggml_tensor * part, int slot,
+                           std::string * err) {
+    const size_t n = (size_t) ggml_nelements(part);
+    // Not what the other rank's sum takes, or one that would move the scratch
+    // under the block before.
+    if (dense_fast_takes(rt, n, /*root=*/-1) || rt.scratch_elems < n) return false;
+    ggml_backend_tensor_memset(part, 0, 0, ggml_nbytes(part));
+    return rt.comm->aside(ggml_backend_cuda_get_stream(backend), kDs4ClusterSumMark + slot,
+                          [&](cluster::DeviceStream own) {
+        return allreduce_device(rt, backend, part->data, n, /*layer=*/-1, /*force_wait=*/false, nullptr, err, own);
+    });
 }
 
 bool ds4_cluster_copy_scratch(const Ds4ClusterRuntime & rt, ggml_tensor * dst) {

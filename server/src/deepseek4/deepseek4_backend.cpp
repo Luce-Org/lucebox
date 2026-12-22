@@ -25,6 +25,7 @@
 #include "pflash/pflash_compress.h"
 #include "pflash/pflash_window.h"
 #include "common/moe_hybrid_expert_cache.h"
+#include "common/moe_hybrid_ffn_eval.h"
 #include "common/moe_hybrid_routing_stats.h"
 
 #include <optional>
@@ -1637,6 +1638,17 @@ bool DeepSeek4Backend::cluster_agree_forward_plan() {
             return false;
         }
     }
+    // Where rank 1's prompt kernels round an FFN input to F16, it crosses so.
+    constexpr int kF16MinTokens = 512;
+    const bool f16 = ds4_cluster_is_expert_only_rank(*cluster_) && moe_hybrid_ &&
+        moe_hot_only_prefill_reads_f16(backend_, *moe_hybrid_, kF16MinTokens, w_.n_expert_used);
+    std::vector<int32_t> all_f16;
+    std::string f16_err;
+    if (!ds4_cluster_allgather_i32(*cluster_, backend_, f16, all_f16, &f16_err)) {
+        std::fprintf(stderr, "[deepseek4-cluster] FFN input agreement failed: %s\n", f16_err.c_str());
+        return false;
+    }
+    cluster_->ffn_input_f16_min = all_f16[1] ? (size_t) w_.n_embd * kF16MinTokens : SIZE_MAX;
     return true;
 }
 
@@ -5772,8 +5784,11 @@ int DeepSeek4Backend::do_prefill(const std::vector<int32_t> & tokens,
             if (layer_major && bands.size() > 2 && (!cluster_ranks || dense_split)) {
                 const int tail_if_last = replay && i + span == replay_from &&
                     n_total - replay_from >= DS4_MIN_LAYER_MAJOR_PREFILL_TOKENS ? n_total - replay_from : 0;
-                int run = deepseek4_layer_major_pass_bands(
-                    bands, tail_if_last, deepseek4_layer_major_device_rows(cfg_.device.gpu, w_));
+                // Beside a dense owner's pipeline, if two bands fit so.
+                int rows = deepseek4_layer_major_device_rows(
+                    cfg_.device.gpu, w_, deepseek4_dense_pipeline_bytes(cache_, w_, bands));
+                if (rows < bands[0] + bands[1]) rows = deepseek4_layer_major_device_rows(cfg_.device.gpu, w_);
+                int run = deepseek4_layer_major_pass_bands(bands, tail_if_last, rows);
                 if (dense_split) {
                     std::vector<int32_t> runs;
                     std::string err;

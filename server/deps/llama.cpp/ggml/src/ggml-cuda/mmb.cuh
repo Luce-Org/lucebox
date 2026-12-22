@@ -22,7 +22,7 @@ const uint16_t * ggml_cuda_mmb_bf16_src(const ggml_tensor * t);
 const void * ggml_cuda_mmb_shadow_ptr(const ggml_tensor * w);
 // producer slots (pinned until the next producer of the same kind): 1 = HC gate, 2 = routed GLU output, 3 = HC mix output
 uint16_t * ggml_cuda_mmb_slot_reserve(ggml_backend_cuda_context & ctx, int slot, const ggml_tensor * t, size_t n);
-size_t ggml_cuda_mmb_marks_count();
+size_t ggml_cuda_mmb_marks_count(const ggml_backend_cuda_context & ctx);
 void ggml_cuda_mmb_mark_bf16_only(const ggml_tensor * t);
 bool ggml_cuda_mmb_is_bf16_only(const ggml_tensor * t);
 bool ggml_cuda_hc_gate_mix(ggml_backend_cuda_context & ctx, const ggml_tensor * w, const ggml_tensor * lo, const ggml_tensor * xn, ggml_tensor * dst, int hc, float scale, float bias);
