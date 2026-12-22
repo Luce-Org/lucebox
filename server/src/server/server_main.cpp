@@ -3086,7 +3086,10 @@ static int load_model(ModelOptions & model, LoadedModel & loaded, bool multi_mod
     // a bare `<channel|>` left it mid-derivation). For each arch ship the
     // right `thinking_terminator_hint` in its sidecar; for new arches the
     // bare-marker fallback is safe but suboptimal. See spec §5.3.
-    if (sconfig.hard_limit_reply_budget > 0) {
+    // Resolve the natural thinking-close marker unconditionally so structured
+    // output constraints (attach_output_constraint) know the architecture's
+    // terminator even when --hard-limit-reply-budget 0 disables force-close.
+    {
         std::string marker = card.thinking_marker;
         if (marker.empty()) {
             marker = (arch == "gemma4") ? "<channel|>"
@@ -3094,33 +3097,33 @@ static int load_model(ModelOptions & model, LoadedModel & loaded, bool multi_mod
                    : arch == "nemochonk" ? "[/THINK]"
                    : "</think>";
         }
-        const std::string close_text = card.thinking_terminator_hint.empty()
-                                           ? marker
-                                           : card.thinking_terminator_hint;
-        auto close_ids = tokenizer.encode(close_text);
-        if (!close_ids.empty()) {
-            sconfig.think_close_token_ids = close_ids;
-            // The marker alone is how the hook recognizes that the model
-            // closed thinking itself, after which it no longer intervenes.
-            sconfig.think_marker_token_ids = tokenizer.encode(marker);
-            const char * src = card.thinking_terminator_hint.empty()
-                                   ? "marker-only" : "sidecar-hint";
-            std::fprintf(stderr,
-                "[server] level-2 force-close (%s, %zu chars → %zu tokens, "
-                "hard_limit_reply_budget = %d)\n",
-                src, close_text.size(), close_ids.size(),
-                sconfig.hard_limit_reply_budget);
-            std::fprintf(stderr,
-                "[server] level-2 force-close token ids: ");
-            for (size_t i = 0; i < std::min<size_t>(close_ids.size(), 16); ++i) {
-                std::fprintf(stderr, "%s%d", i ? "," : "", close_ids[i]);
+        sconfig.think_marker_token_ids = tokenizer.encode(marker);
+        if (sconfig.hard_limit_reply_budget > 0) {
+            const std::string close_text = card.thinking_terminator_hint.empty()
+                                               ? marker
+                                               : card.thinking_terminator_hint;
+            auto close_ids = tokenizer.encode(close_text);
+            if (!close_ids.empty()) {
+                sconfig.think_close_token_ids = close_ids;
+                const char * src = card.thinking_terminator_hint.empty()
+                                       ? "marker-only" : "sidecar-hint";
+                std::fprintf(stderr,
+                    "[server] level-2 force-close (%s, %zu chars → %zu tokens, "
+                    "hard_limit_reply_budget = %d)\n",
+                    src, close_text.size(), close_ids.size(),
+                    sconfig.hard_limit_reply_budget);
+                std::fprintf(stderr,
+                    "[server] level-2 force-close token ids: ");
+                for (size_t i = 0; i < std::min<size_t>(close_ids.size(), 16); ++i) {
+                    std::fprintf(stderr, "%s%d", i ? "," : "", close_ids[i]);
+                }
+                if (close_ids.size() > 16) std::fprintf(stderr, ",...");
+                std::fprintf(stderr, "\n");
+            } else {
+                std::fprintf(stderr,
+                    "[server] level-2 force-close DISABLED: text %.40s... "
+                    "tokenizes to empty.\n", close_text.c_str());
             }
-            if (close_ids.size() > 16) std::fprintf(stderr, ",...");
-            std::fprintf(stderr, "\n");
-        } else {
-            std::fprintf(stderr,
-                "[server] level-2 force-close DISABLED: text %.40s... "
-                "tokenizes to empty.\n", close_text.c_str());
         }
     }
 
