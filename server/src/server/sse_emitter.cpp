@@ -884,6 +884,16 @@ void SseEmitter::run_window(std::vector<std::string> & out) {
                                               think_marker_holdback()});
             if (window_.size() > holdback) {
                 size_t cut = utf8_safe_len(window_, window_.size() - holdback);
+                // Keep a pending Muse <atem:function_calls> opener intact until
+                // <atem:invoke arrives (short tool names yield a 21-byte holdback
+                // that would otherwise flush the opener as prose).
+                if (cut > 0 && has_request_tools(tools_)) {
+                    const size_t atem_pos = window_.rfind("<atem:function_calls>");
+                    if (atem_pos != std::string::npos && atem_pos < cut &&
+                        window_.size() - atem_pos <= 64) {
+                        cut = atem_pos;
+                    }
+                }
                 if (cut == 0) break;  // not enough complete chars yet
                 std::string safe = window_.substr(0, cut);
                 reasoning_text_ += safe;
@@ -968,6 +978,16 @@ void SseEmitter::run_window(std::vector<std::string> & out) {
                                           think_marker_holdback()});
         if (window_.size() > holdback) {
             size_t cut = utf8_safe_len(window_, window_.size() - holdback);
+            // Keep a pending Muse <atem:function_calls> opener intact until
+            // <atem:invoke arrives; bounded to 64 bytes so bare prose quotes
+            // still flush cleanly once the lookahead passes.
+            if (cut > 0 && has_request_tools(tools_)) {
+                const size_t atem_pos = window_.rfind("<atem:function_calls>");
+                if (atem_pos != std::string::npos && atem_pos < cut &&
+                    window_.size() - atem_pos <= 64) {
+                    cut = atem_pos;
+                }
+            }
             // When tools are declared, a trailing identifier run may be a
             // Laguna tool name whose <arg_key> has not streamed in yet (the
             // <tool_call> wrapper is a stripped special token). Hold it back
@@ -2460,6 +2480,12 @@ void SseEmitter::run_incremental_tool(std::vector<std::string> & out, bool at_eo
                 const size_t holdback = std::max(tool_holdback(), BASE_HOLDBACK);
                 if (inc_.buf[0] == '<' && inc_.buf.size() <= holdback) {
                     // Could be a split opener like <tool_call> or <function=.
+                    size_t dummy = 0;
+                    if (!find_tool_start(inc_.buf, dummy)) return;
+                }
+                if (has_request_tools(tools_) &&
+                    starts_at(inc_.buf, 0, "<atem:function_calls>") &&
+                    inc_.buf.size() <= 64) {
                     size_t dummy = 0;
                     if (!find_tool_start(inc_.buf, dummy)) return;
                 }

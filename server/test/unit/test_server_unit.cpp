@@ -28563,3 +28563,60 @@ TEST_CASE(ServerUnitFixture, test_single_sequence_image_prefix_cache) {
 
     unlink(path.c_str());
 }
+
+TEST_CASE(ServerUnitFixture, test_sse_emitter_muse_atem_short_tool_name) {
+    const json tools = json::array({{
+        {"type", "function"},
+        {"function", {
+            {"name", "get_weather"},
+            {"description", "Get weather"},
+            {"parameters", {
+                {"type", "object"},
+                {"properties", {{"city", {{"type", "string"}}}}},
+                {"required", json::array({"city"})},
+            }},
+        }},
+    }});
+    const auto codec = make_chat_codec("muse-glimmer");
+    TEST_ASSERT(codec != nullptr);
+
+    // 1) Token-by-token streaming with a short tool name must not flush
+    //    <atem:function_calls> as prose before <atem:invoke arrives.
+    {
+        auto em = make_emitter(ApiFormat::OPENAI_CHAT, tools);
+        em.set_chat_codec(codec.get());
+        em.emit_start();
+        const char * toks[] = {
+            "Checking now.\n",
+            "<atem:function_calls>", "\n", "<atem", ":invoke",
+            " name=\"get_weather\">\n",
+            "<atem:parameter name=\"city\">Rome</atem:parameter>\n",
+            "</atem:invoke>\n</atem:function_calls>"
+        };
+        for (const char * t : toks) em.emit_token(t);
+        em.emit_finish(9);
+        TEST_ASSERT(em.accumulated_text().find("<atem:") == std::string::npos);
+        TEST_ASSERT(em.accumulated_text().find("Checking now.") != std::string::npos);
+        TEST_ASSERT(em.tool_calls().size() == 1);
+        TEST_ASSERT(em.tool_calls()[0].name == "get_weather");
+        TEST_ASSERT(em.tool_calls()[0].arguments.find("Rome") != std::string::npos);
+    }
+
+    // 2) Bare prose quoting <atem:function_calls> without <atem:invoke must
+    //    flush cleanly as prose once the 64-byte lookahead passes.
+    {
+        auto em = make_emitter(ApiFormat::OPENAI_CHAT, tools);
+        em.set_chat_codec(codec.get());
+        em.emit_start();
+        const char * toks[] = {
+            "Write ", "<atem:function_calls>",
+            " in your documentation to explain the XML wrapper format ",
+            "when no actual tool call is being emitted right now."
+        };
+        for (const char * t : toks) em.emit_token(t);
+        em.emit_finish(4);
+        TEST_ASSERT(em.tool_calls().empty());
+        TEST_ASSERT(em.accumulated_text().find("<atem:function_calls>") != std::string::npos);
+        TEST_ASSERT(em.accumulated_text().find("right now.") != std::string::npos);
+    }
+}
