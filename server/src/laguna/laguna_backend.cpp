@@ -8,6 +8,7 @@
 
 #include "laguna_backend.h"
 #include "laguna_internal.h"
+#include "common/daemon_loop.h"
 #include "pflash/kvflash_drafter_scorer.h"
 #include "luce.h"
 #include "common/ddtree.h"
@@ -1696,20 +1697,6 @@ GenerateResult LagunaBackend::restore_and_generate_impl(int slot,
 
 // ── Compress (pflash) ───────────────────────────────────────────────────
 
-static std::vector<int32_t> read_uncounted_i32_local(const std::string & path) {
-    std::ifstream f(path, std::ios::binary | std::ios::ate);
-    if (!f) return {};
-    const auto sz = (size_t)f.tellg();
-    f.seekg(0);
-    std::vector<int32_t> ids(sz / sizeof(int32_t));
-    if (!ids.empty()) {
-        f.read(reinterpret_cast<char *>(ids.data()),
-               (std::streamsize)ids.size() * sizeof(int32_t));
-        if (!f) return {};
-    }
-    return ids;
-}
-
 bool LagunaBackend::handle_compress(const std::string & line,
                                       const DaemonIO & io) {
     char ppath[1024];
@@ -1723,7 +1710,7 @@ bool LagunaBackend::handle_compress(const std::string & line,
         io.emit(-1);
         return true;
     }
-    auto src_ids = read_uncounted_i32_local(ppath);
+    auto src_ids = daemon_detail::read_uncounted_i32_file(ppath);
     if (src_ids.empty()) {
         std::fprintf(stderr, "[compress] empty input\n");
         io.emit(-1);
