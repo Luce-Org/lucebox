@@ -841,8 +841,13 @@ bool dflash2_build_tree_device(
     ggml_backend_tensor_copy_async(backend, backend, src_view, dst_view);
     ggml_free(vctx);
 
-    if (ggml_backend_graph_compute(backend, projection->gf) != GGML_STATUS_SUCCESS) {
-        return false;
+    {
+        static const bool no_graphs = std::getenv("LUCE_MUSE_NO_GRAPHS") != nullptr;
+        ScopedCudaGraphOverrides pscope(
+            /*disable_graphs=*/no_graphs, 0, /*skip_property_check=*/!no_graphs);
+        if (ggml_backend_graph_compute(backend, projection->gf) != GGML_STATUS_SUCCESS) {
+            return false;
+        }
     }
 
     const int vocab = (int) lm_head->ne[1];

@@ -82,7 +82,8 @@ struct MuseGlimmerCache {
 void  set_muse_glimmer_tool_openers(const std::vector<std::vector<int32_t>> & seqs);
 
 bool  create_muse_glimmer_cache(ggml_backend_t backend, const MuseGlimmerWeights & w,
-                                int max_ctx, MuseGlimmerCache & out);
+                                int max_ctx, MuseGlimmerCache & out,
+                                int min_swa_headroom = 2048);
 void  free_muse_glimmer_cache(MuseGlimmerCache & c);
 bool  create_muse_glimmer_target_feat(ggml_backend_t backend, MuseGlimmerCache & cache,
                                       int n_capture_layers, int hidden_size, int cap);

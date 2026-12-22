@@ -192,7 +192,8 @@ void MuseGlimmerBackend::clear_step_graphs() {
 // ── Cache management ───────────────────────────────────────────────────
 
 bool create_muse_glimmer_cache(ggml_backend_t backend, const MuseGlimmerWeights & w,
-                               int max_ctx, MuseGlimmerCache & out) {
+                               int max_ctx, MuseGlimmerCache & out,
+                               int min_swa_headroom) {
     const int n_layer = w.n_layer;
     const int D       = w.head_dim;
     const int Hk      = w.n_head_kv;
@@ -210,7 +211,10 @@ bool create_muse_glimmer_cache(ggml_backend_t backend, const MuseGlimmerWeights 
         : (w.compute_type == GGML_TYPE_Q8_0);
     const ggml_type swa_type = hybrid ? GGML_TYPE_F16 : w.compute_type;
     const ggml_type global_type = w.compute_type;
-    const int swa_cap = std::min(max_ctx, std::max(w.swa_window + 512, 2560));
+    // Keep ring capacity >= swa_window + chunk so large prefill chunks (up to
+    // 2048+) never overwrite live sliding-window tokens in-flight.
+    const int headroom = std::max(min_swa_headroom, 2048);
+    const int swa_cap = std::min(max_ctx, std::max(w.swa_window + headroom, 4096));
 
     out.swa_cap = swa_cap;
     out.type_k_swa = swa_type;
@@ -347,7 +351,8 @@ bool MuseGlimmerBackend::init() {
                 cfg_.model_path.c_str(), w_.n_layer, w_.n_embd, w_.n_vocab,
                 w_.swa_window, ggml_type_name(w_.compute_type));
 
-    if (!create_muse_glimmer_cache(backend_, w_, cfg_.device.max_ctx, cache_)) {
+    if (!create_muse_glimmer_cache(backend_, w_, cfg_.device.max_ctx, cache_,
+                                   std::max(cfg_.chunk, 2048))) {
         std::fprintf(stderr, "[muse-glimmer] cache creation failed\n");
         return false;
     }
@@ -1393,6 +1398,17 @@ bool MuseGlimmerBackend::do_spec_decode(int committed, int32_t last_tok,
             return false;
         }
     }
+    for (int i = 1; i < q_len; i++) {
+        std::memcpy(noise_embed.data() + (size_t)i * hidden,
+                    mask_embed.data(), sizeof(float) * (size_t)hidden);
+    }
+    if (use_draft_kv && q_len > 1) {
+        // Upload constant mask rows 1..q_len-1 once; each step only updates row 0.
+        ggml_backend_tensor_set(draft_kv_.inp_embed,
+                                noise_embed.data() + (size_t)hidden,
+                                sizeof(float) * (size_t)hidden,
+                                sizeof(float) * (size_t)hidden * (size_t)(q_len - 1));
+    }
     while (budget.remaining() > 0) {
         const int need_commit_budget = budget.remaining();
         local_hidden_ready = false;
@@ -1505,17 +1521,13 @@ bool MuseGlimmerBackend::do_spec_decode(int committed, int32_t last_tok,
         }
 
         // 1. Noise input: [last_tok, MASK, ..., MASK]. The mask embedding
-        // is constant across steps, so only the anchor token is decoded.
+        // is constant across steps, so only row 0 is updated per step.
         noise_ids[0] = last_tok;
         for (int i = 1; i < q_len; i++) noise_ids[i] = target->mask_token_id();
         if (!target->embed_tokens(noise_ids.data(), 1, noise_embed.data())) {
             std::fprintf(stderr, "[muse-glimmer-spec] noise embed failed\n");
             step_graph_destroy(draft_sg);
             return false;
-        }
-        for (int i = 1; i < q_len; i++) {
-            std::memcpy(noise_embed.data() + (size_t)i * hidden,
-                        mask_embed.data(), sizeof(float) * (size_t)hidden);
         }
 
         // 2. Draft compute
@@ -1530,7 +1542,7 @@ bool MuseGlimmerBackend::do_spec_decode(int committed, int32_t last_tok,
         auto t_draft0 = std::chrono::steady_clock::now();
         if (use_draft_kv) {
             static const bool no_graphs_d = std::getenv("LUCE_MUSE_NO_GRAPHS") != nullptr;
-            draft_io_stage_.reserve(draft_backend_, sizeof(float) * noise_embed.size() + 65536);
+            draft_io_stage_.reserve(draft_backend_, sizeof(float) * (size_t)hidden + 65536);
             draft_io_stage_.reset();
             if (!draft_kv_begin_step(draft_kv_, dw_, draft_backend_,
                                      feature_mirror_, committed,
@@ -1541,7 +1553,7 @@ bool MuseGlimmerBackend::do_spec_decode(int committed, int32_t last_tok,
                 return false;
             }
             draft_io_stage_.set(draft_backend_, draft_kv_.inp_embed, noise_embed.data(), 0,
-                                sizeof(float) * noise_embed.size());
+                                sizeof(float) * (size_t)hidden);
             ggml_status st;
             {
                 ScopedCudaGraphOverrides dscope(

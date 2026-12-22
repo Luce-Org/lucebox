@@ -3625,6 +3625,16 @@ static bool ggml_cuda_try_fuse_mul_mat_glu(
                 src1, glu, (int) glu->ne[0], (int) src1->ne[0], (int) src1->ne[1]);
             return true;
         }
+#if defined(GGML_USE_HIP)
+        if (ggml_cuda_mmb_supported_dense_glu(gate->src[0], up->src[0], src1, glu) &&
+            gate->src[0]->ne[1] == up->src[0]->ne[1] &&
+            gate->src[0]->ne[1] == glu->ne[0]) {
+            ggml_cuda_mul_mat_mmb_dense_glu(
+                ctx, (const uint8_t *) gate->src[0]->data, (const uint8_t *) up->src[0]->data,
+                gate->src[0]->type, src1, glu, (int) glu->ne[0], (int) src1->ne[0], (int) src1->ne[1]);
+            return true;
+        }
+#endif
     }
 
     // F16 routed activations (half-width PCIe handoff): dispatch directly to
@@ -9531,6 +9541,19 @@ static bool ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
                             i += 3;
                             continue;
                         }
+#if defined(GGML_USE_HIP)
+                        if (views_ok &&
+                            ggml_cuda_mmb_supported_dense_glu(mm->src[0], mm->src[0], mm->src[1], glu) &&
+                            ggml_cuda_check_fusion_memory_ranges(cgraph, i, 4, &out_idx, 1)) {
+                            const uint8_t * W_gate = (const uint8_t *) mm->src[0]->data;
+                            const uint8_t * W_up   = W_gate + (size_t)M_half * mm->src[0]->nb[1];
+                            ggml_cuda_mul_mat_mmb_dense_glu(
+                                *cuda_ctx, W_gate, W_up, mm->src[0]->type, mm->src[1], glu,
+                                (int)M_half, (int)mm->src[0]->ne[0], (int)mm->src[1]->ne[1]);
+                            i += 3;
+                            continue;
+                        }
+#endif
                     }
 
                     // Split-K small_m_qgemm reduce + post_norm + add [+ pre_norm] (Muse wo / ffn_down).
@@ -11744,6 +11767,10 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
                     case GGML_TYPE_Q6_0_ROCMFPX:
                     case GGML_TYPE_Q8_0_ROCMFPX:
                     case GGML_TYPE_TQ3_0:
+                    case GGML_TYPE_Q4_K:
+                    case GGML_TYPE_Q5_K:
+                    case GGML_TYPE_Q6_K:
+                    case GGML_TYPE_IQ4_XS:
                         return true;
                     default:
                         return false;
