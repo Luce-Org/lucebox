@@ -290,6 +290,10 @@ struct ServerConfig {
     std::vector<LoraAdapterSpec> loras; // active --lora adapters (empty if none)
     std::vector<std::array<uint8_t, 20>> lora_digests; // startup SHA-1 digests from backend
     std::string ple_path;              // bargs.ple_path (empty if embedded in model shards)
+    std::string ds4_router_bias_path;       // effective --ds4-router-bias path (affects KV state)
+    std::string ds4_protected_experts_path; // effective --ds4-protected-experts path (affects KV state)
+    // Backend-pinned canonical SHA-1 digest of immutable DS4 routing adjustments.
+    std::optional<std::array<uint8_t, 20>> ds4_routing_digest;
     std::string tokenizer_id;          // tokenizer name from GGUF metadata (best-effort)
     std::string kv_cache_k;            // effective KV K type ("q4_0", "tq3_0", "f16", ...)
     std::string kv_cache_v;            // effective KV V type
@@ -747,9 +751,14 @@ inline int usage_prompt_tokens(const ParsedRequest & req) {
 // mode, else --prefix-cache-max-mib, with auto sized from the backend's
 // snapshot at full context.
 struct PrefixCacheBudget {
-    size_t bytes = 0;         // 0 = unlimited
+    size_t bytes = 0;         // 0 with bounded=false => unlimited; 0 with bounded=true => strictly 0 bytes
     bool automatic = false;   // sized by auto
     bool sized = true;        // false: the backend cannot size snapshots
+    bool bounded = false;     // true when a finite resident limit (including 0) applies
+    // Pre-allowance configured or auto ceiling so reinstatement can recover
+    // up to the user/auto budget when backend allowance later increases.
+    size_t uncapped_bytes = 0;
+    bool uncapped_bounded = false;
     std::string error;        // set when an explicit limit cannot apply;
                               // startup rejects that configuration
 };
@@ -1410,12 +1419,13 @@ private:
         return residency_head_ != nullptr || residency_released_.load(std::memory_order_acquire);
     }
     void fail_unstarted_job(ServerJob * job, const std::string & message);
-    // In a swap group, the automatic RAM prefix budget follows the memory
-    // available now (peers on an integrated GPU take system memory after this
-    // server sized its budget at start-up); never above its start-up size.
+    // Keep the RAM prefix budget within both swap-group memory availability and
+    // any finite backend snapshot allowance (even in standalone serving).
     void rebudget_prefix_cache();
-    size_t prefix_budget_cap_ = 0;       // the budget as sized without the group (start-up, or the scheduler's)
+    size_t prefix_budget_cap_ = 0;       // the budget as sized without the group / allowance (start-up, or the scheduler's)
+    bool prefix_budget_cap_bounded_ = false;
     size_t prefix_budget_applied_ = 0;   // the last budget rebudget_prefix_cache() set
+    bool prefix_budget_applied_bounded_ = false;
 
     // Active client thread tracking.
     std::atomic<int>                active_clients_{0};

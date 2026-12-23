@@ -718,6 +718,7 @@ void DiskStore::scan_all() {
             entry.cur_pos     = hdr.cur_pos;
             entry.last_used   = hdr.last_used & ~DISK_CACHE_PINNED_BIT;
             entry.pinned      = (hdr.last_used & DISK_CACHE_PINNED_BIT) != 0;
+            entry.payload_bytes = hdr.payload_bytes;
             entry.file_size   = size;
             std::memcpy(entry.salt.data(), hdr.identity_salt, 16);
             total_bytes_ += entry.file_size;
@@ -773,6 +774,7 @@ void DiskStore::merge_locked(const std::vector<ScannedFile> & files) {
             if (e.pending || local_locked(e)) continue;
             e.last_used = file.hdr.last_used & ~DISK_CACHE_PINNED_BIT;
             e.pinned = (file.hdr.last_used & DISK_CACHE_PINNED_BIT) != 0;
+            e.payload_bytes = file.hdr.payload_bytes;
             if (e.file_size != file.size) {
                 total_bytes_ = total_bytes_ - std::min<size_t>(total_bytes_, e.file_size) + file.size;
                 e.file_size = file.size;
@@ -792,6 +794,7 @@ void DiskStore::merge_locked(const std::vector<ScannedFile> & files) {
         entry.cur_pos     = file.hdr.cur_pos;
         entry.last_used   = file.hdr.last_used & ~DISK_CACHE_PINNED_BIT;
         entry.pinned      = (file.hdr.last_used & DISK_CACHE_PINNED_BIT) != 0;
+        entry.payload_bytes = file.hdr.payload_bytes;
         entry.file_size   = file.size;
         total_bytes_ += entry.file_size;
         entries_.push_back(std::move(entry));

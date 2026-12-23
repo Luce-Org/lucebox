@@ -150,12 +150,16 @@ void KvCache::match_disk(KvLease & lease, const KvMatchQuery & query) {
         lookup_lengths.assign(1, disk_probe.len);
         disk_lookup = true;
     }
-    if (disk_lookup && !disk_.disabled()) {
+    const size_t staging_limit = index_.resident_budget_bounded()
+        ? index_.max_resident_bytes() : SIZE_MAX;
+    if (disk_lookup && !disk_.disabled() && staging_limit > 0) {
         const Checkpoint staging = checkpoints_.staging();
         for (int lookup_length : lookup_lengths) {
+            const size_t est = checkpoints_.estimate_bytes(lookup_length);
+            if (est > 0 && est > staging_limit) continue;
             const std::vector<int32_t> prefix_tokens(
                 prompt.begin(), prompt.begin() + lookup_length);
-            if (!disk_.lookup(prefix_tokens, staging)) continue;
+            if (!disk_.lookup(prefix_tokens, staging, staging_limit)) continue;
 
             const int hit_pos = checkpoints_.position(staging);
             if (hit_pos <= 0 || hit_pos > (int) prompt.size()) {
@@ -187,8 +191,12 @@ void KvCache::match_disk(KvLease & lease, const KvMatchQuery & query) {
 
     // Scoped entries must prefill exactly to their hashed boundary before
     // the staging snapshot can be used for the remaining prompt.
-    if (!lease.using_restore && !disk_.disabled() && lease.scoped_cut > 0) {
-        prefill_scoped(lease, prompt, query.forced_cut);
+    if (!lease.using_restore && !disk_.disabled() && lease.scoped_cut > 0 &&
+        staging_limit > 0) {
+        const size_t est = checkpoints_.estimate_bytes(lease.scoped_cut);
+        if (est == 0 || est <= staging_limit) {
+            prefill_scoped(lease, prompt, query.forced_cut);
+        }
     }
 }
 
@@ -252,7 +260,9 @@ void KvCache::admit(KvLease & lease, const std::vector<int32_t> & prompt,
     };
     auto prepare_full = [&]() {
         const auto & full_key = lease.full_snap_key_effective ? prompt : client_prompt;
-        lease.full_snap = Checkpoint::of_cache_slot(index_.prepare_full_snap(full_key));
+        const size_t est_bytes = checkpoints_.estimate_bytes((int) prompt.size());
+        lease.full_snap = Checkpoint::of_cache_slot(
+            index_.prepare_full_snap(full_key, est_bytes));
         if (lease.full_snap.valid()) {
             lease.full_snap_pos = (int) prompt.size();
             checkpoints_.bind_capture(request, lease.full_snap, lease.full_snap_pos);
@@ -309,6 +319,13 @@ void KvCache::admit(KvLease & lease, const std::vector<int32_t> & prompt,
         checkpoints_.bind_capture(request, lease.snap, lease.snap_cut);
     }
     if (lease.full_snap_prepared) {
+        const size_t est_bytes = checkpoints_.estimate_bytes(lease.full_snap_pos);
+        for (const auto & entry : index_.evict_for_full_snap(
+                 lease.full_snap.cache_slot(), est_bytes)) {
+            write_out_slot(entry, "ram eviction");
+            free_payload(entry.slot, (int)entry.ids.size());
+        }
+        free_orphaned_state_backups();
         checkpoints_.free(lease.full_snap);
     }
 }
@@ -336,8 +353,22 @@ Checkpoint KvCache::release(KvLease & lease, const std::vector<int32_t> & prompt
         const int saved_position = produced_output && checkpoints_.used(lease.full_snap)
             ? checkpoints_.position(lease.full_snap) : 0;
         if (saved_position > 0 && saved_position <= lease.full_snap_pos) {
-            const auto & full_key = lease.full_snap_key_effective ? prompt : client_prompt;
-            index_.confirm_full_snap(lease.full_snap.cache_slot(), full_key, saved_position);
+            size_t full_bytes = checkpoints_.estimate_bytes(saved_position);
+            if (full_bytes == 0) {
+                const auto ref = checkpoints_.ref(lease.full_snap);
+                if (ref.buf) full_bytes = ggml_backend_buffer_get_size(ref.buf);
+            }
+            if (index_.resident_budget_bounded() &&
+                (index_.max_resident_bytes() == 0 ||
+                 (full_bytes > 0 && full_bytes > index_.max_resident_bytes()))) {
+                checkpoints_.free(lease.full_snap);
+                index_.abort_full_snap(lease.full_snap.cache_slot());
+            } else {
+                const auto & full_key = lease.full_snap_key_effective ? prompt : client_prompt;
+                index_.confirm_full_snap(lease.full_snap.cache_slot(), full_key,
+                                         saved_position, full_bytes);
+                enforce_budget(lease.full_snap.cache_slot());
+            }
         } else {
             checkpoints_.free(lease.full_snap);
             index_.abort_full_snap(lease.full_snap.cache_slot());
@@ -463,8 +494,14 @@ KvCache::PlanStatus KvCache::plan(const KvPlanQuery & query, KvPlan & out) {
         ? disk_.longest_prefix(prompt,
             mode == DiskPrefixCacheMode::Full ? nullptr : &scoped_lengths)
         : DiskPrefixCache::PrefixProbe{};
+    const size_t staging_limit = index_.resident_budget_bounded()
+        ? index_.max_resident_bytes() : SIZE_MAX;
+    const size_t probe_est = probe.cur_pos > 0 ? estimate_bytes(probe.cur_pos) : 0;
     const bool wants_disk = probe.cur_pos > plan.restore.tokens &&
-        probe.cur_pos == probe.len && probe.cur_pos < (int)prompt.size();
+        probe.cur_pos == probe.len && probe.cur_pos < (int)prompt.size() &&
+        staging_limit > 0 &&
+        probe.payload_bytes <= staging_limit &&
+        (probe_est == 0 || probe_est <= staging_limit);
     if (wants_disk) {
         // Another request's disk read is already in flight: do not cancel it
         // (the scheduler holds loading requests in a side list so unrelated
@@ -478,8 +515,8 @@ KvCache::PlanStatus KvCache::plan(const KvPlanQuery & query, KvPlan & out) {
             read_->result = std::make_shared<DiskRead::Result>();
             read_->reader = std::thread(
                 [this, key = std::vector<int32_t>(prompt.begin(), prompt.begin() + probe.len),
-                 result = read_->result]() {
-                    result->snap = disk_.load(key);
+                 staging_limit, result = read_->result]() {
+                    result->snap = disk_.load(key, staging_limit);
                     result->done.store(true, std::memory_order_release);
                 });
             std::fprintf(stderr,

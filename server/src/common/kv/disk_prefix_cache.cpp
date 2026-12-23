@@ -305,8 +305,9 @@ void DiskPrefixCache::learn_layout(Checkpoint checkpoint) {
 
 // ─── Lookup ─────────────────────────────────────────────────────────────
 
-OwnedSnapshot DiskPrefixCache::load(const std::vector<int32_t> & prompt_ids) {
-    if (off()) return {};
+OwnedSnapshot DiskPrefixCache::load(const std::vector<int32_t> & prompt_ids,
+                                    size_t max_bytes) {
+    if (off() || max_bytes == 0) return {};
     const PrefixHash hash = hash_prefix(prompt_ids.data(), (int)prompt_ids.size());
     std::shared_ptr<DiskStore::PendingWrite> pending;
     std::array<uint8_t, 16> layout{};
@@ -325,6 +326,8 @@ OwnedSnapshot DiskPrefixCache::load(const std::vector<int32_t> & prompt_ids) {
             return {};
         }
         const DiskStore::DiskEntry & e = disk_->entries_[(size_t)idx];
+        const uint64_t need = e.pending ? e.pending->snap.bytes() : e.payload_bytes;
+        if (need > max_bytes) return {};
         id = e.id;
         pending = e.pending;
         path = e.path;
@@ -403,8 +406,8 @@ bool DiskPrefixCache::adopt(OwnedSnapshot snap, Checkpoint checkpoint) {
 }
 
 bool DiskPrefixCache::lookup(const std::vector<int32_t> & prompt_ids,
-                             Checkpoint checkpoint) {
-    return adopt(load(prompt_ids), checkpoint);
+                             Checkpoint checkpoint, size_t max_bytes) {
+    return adopt(load(prompt_ids, max_bytes), checkpoint);
 }
 
 void DiskPrefixCache::for_each_aux(
@@ -448,8 +451,10 @@ DiskPrefixCache::PrefixProbe DiskPrefixCache::longest_prefix(
     for (uint32_t len : lengths) {
         const int idx = find_entry(hash_prefix(prompt_ids.data(), (int)len));
         if (idx >= 0) {
+            const auto & e = disk_->entries_[(size_t)idx];
             out.len = (int)len;
-            out.cur_pos = (int)disk_->entries_[(size_t)idx].cur_pos;
+            out.cur_pos = (int)e.cur_pos;
+            out.payload_bytes = e.pending ? e.pending->snap.bytes() : e.payload_bytes;
             return out;
         }
     }
@@ -642,6 +647,7 @@ bool DiskPrefixCache::save_async(OwnedSnapshot snap,
     entry.cur_pos     = (uint32_t)job->snap.cur_pos();
     entry.last_used   = job->created_at;
     entry.salt        = identity_salt_;
+    entry.payload_bytes = job->snap.bytes();
     entry.file_size   = est_size;
     entry.pending     = job;
     disk_->total_bytes_ += est_size;

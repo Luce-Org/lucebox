@@ -12,6 +12,9 @@
 #include "common/kvflash_prefill_reselect.h"
 
 #include <algorithm>
+#include <charconv>
+#include <cmath>
+#include <cstdint>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
@@ -832,8 +835,9 @@ struct LaunchPolicyFixture : CommonFixture {
         CHECK(ds41.find("ds41-lucebox") == ds41.find("ds41-halo"));
         CHECK(ds41.find("ds41-lucebox")->name == "ds41-halo");
         // luceds41-128g is the dedicated resident profile for GGML_TYPE_LUCE_LUTVQ:
-        // it uses the lossless 1214 hot-expert placement (primary + secondary only,
-        // zero streamed experts) without router biases or protected-expert overrides.
+        // it uses the packed 1214 hot-expert placement (primary + secondary only,
+        // zero streamed experts) paired with the KL-calibrated 1214 router bias
+        // and 75 protected 1214 massive experts pinned on R9700.
         const LaunchProfile * lutvq_prof = ds41.find("luceds41-128g");
         CHECK(lutvq_prof != nullptr);
         CHECK(profile_is_multi_gpu(*lutvq_prof));
@@ -842,8 +846,8 @@ struct LaunchPolicyFixture : CommonFixture {
         CHECK(contains_flag(lutvq_args, "--expert-device"));
         CHECK(contains_flag(lutvq_args, "--peer-access"));
         CHECK(value_of(lutvq_args, "--ds4-expert-placement") == "share/deepseek41/placement_luceds41_128g.json");
-        CHECK(!contains_flag(lutvq_args, "--ds4-router-bias"));
-        CHECK(!contains_flag(lutvq_args, "--ds4-protected-experts"));
+        CHECK(value_of(lutvq_args, "--ds4-router-bias") == "share/deepseek41/router_bias_luceds41_128g_40x384_f32.bin");
+        CHECK(value_of(lutvq_args, "--ds4-protected-experts") == "share/deepseek41/massive_experts_luceds41_128g.json");
         auto env_of = [](const LaunchProfile & prof, const std::string & name) -> std::string {
             for (const LaunchProfileEnv & entry : prof.env) {
                 if (entry.name == name) return entry.value;
@@ -858,12 +862,13 @@ struct LaunchPolicyFixture : CommonFixture {
         CHECK(env_of(*lutvq_prof, "LUCE_MOE_SIDE_COPY") == "1");
         CHECK(env_of(*lutvq_prof, "LUCE_DS4_SPEC_Q") == "5");
         CHECK(env_of(*lutvq_prof, "LUCE_MMVQ_MAX_NCOLS") == "8");
-        CHECK(env_of(*lutvq_prof, "LUCE_DS4_TP_FUSED_CACHE_SLOTS") == "32");
-        CHECK(env_of(*lutvq_prof, "LUCE_DS4_TP_CAPTURE_CACHE_SLOTS") == "32");
+        CHECK(env_of(*lutvq_prof, "LUCE_DS4_TP_FUSED_CACHE_SLOTS") == "16");
+        CHECK(env_of(*lutvq_prof, "LUCE_DS4_TP_CAPTURE_CACHE_SLOTS") == "16");
         CHECK(env_of(*lutvq_prof, "LUCE_DS4_VERIFY_FORCE_GRAPH_REPLAY") == "1");
         {
-            const std::filesystem::path placement_path =
-                std::filesystem::path(LUCE_SERVER_SOURCE_DIR) / "share/deepseek41/placement_luceds41_128g.json";
+            const std::filesystem::path ds41_share =
+                std::filesystem::path(LUCE_SERVER_SOURCE_DIR) / "share/deepseek41";
+            const std::filesystem::path placement_path = ds41_share / "placement_luceds41_128g.json";
             std::ifstream placement_stream(placement_path);
             CHECK(placement_stream.good());
             const nlohmann::json placement_json = nlohmann::json::parse(placement_stream);
@@ -873,30 +878,100 @@ struct LaunchPolicyFixture : CommonFixture {
             size_t n_primary = 0;
             size_t n_secondary = 0;
             size_t n_other = 0;
-            for (size_t layer = 0; layer < 40u; ++layer) {
-                size_t layer_primary = 0;
-                size_t layer_secondary = 0;
-                for (size_t exp = 0; exp < 384u; ++exp) {
-                    const auto & entry = owners[layer * 384u + exp];
-                    CHECK(entry.is_string());
-                    const std::string owner = entry.get<std::string>();
-                    if (owner == "primary") {
-                        ++n_primary;
-                        ++layer_primary;
-                    } else if (owner == "secondary") {
-                        ++n_secondary;
-                        ++layer_secondary;
-                    } else {
-                        ++n_other;
+            std::vector<uint8_t> is_primary(40u * 384u, 0);
+            if (owners.size() == 40u * 384u) {
+                for (size_t layer = 0; layer < 40u; ++layer) {
+                    size_t layer_primary = 0;
+                    size_t layer_secondary = 0;
+                    for (size_t exp = 0; exp < 384u; ++exp) {
+                        const auto & entry = owners[layer * 384u + exp];
+                        CHECK(entry.is_string());
+                        if (!entry.is_string()) continue;
+                        const std::string owner = entry.get<std::string>();
+                        if (owner == "primary") {
+                            ++n_primary;
+                            ++layer_primary;
+                            is_primary[layer * 384u + exp] = 1;
+                        } else if (owner == "secondary") {
+                            ++n_secondary;
+                            ++layer_secondary;
+                        } else {
+                            ++n_other;
+                        }
                     }
+                    CHECK(layer_primary > 0);
+                    CHECK(layer_secondary > 0);
                 }
-                CHECK(layer_primary > 0);
-                CHECK(layer_secondary > 0);
             }
-            CHECK(n_primary == 1104u);
-            CHECK(n_secondary == 14256u);
+            CHECK(n_primary == 1328u);
+            CHECK(n_secondary == 14032u);
             CHECK(n_other == 0u);
             CHECK(n_primary + n_secondary == 40u * 384u);
+
+            // Verify every protected 1214 massive expert matches backend parser rules
+            // (exact integer layer key in [0, 40), integer expert id in [0, 384)),
+            // is unique, and is pinned primary.
+            std::ifstream prot_stream(ds41_share / "massive_experts_luceds41_128g.json");
+            CHECK(prot_stream.good());
+            const nlohmann::json prot_json = nlohmann::json::parse(prot_stream);
+            CHECK(prot_json.is_object());
+            CHECK(prot_json.size() == 40u);
+            std::vector<uint8_t> is_protected(40u * 384u, 0);
+            size_t n_protected = 0;
+            if (prot_json.is_object()) {
+                for (const auto & [layer_key, exp_ids] : prot_json.items()) {
+                    int layer = -1;
+                    const auto parsed = std::from_chars(
+                        layer_key.data(), layer_key.data() + layer_key.size(), layer);
+                    const bool layer_ok = parsed.ec == std::errc() &&
+                                          parsed.ptr == layer_key.data() + layer_key.size() &&
+                                          layer >= 0 && layer < 40;
+                    CHECK(layer_ok);
+                    CHECK(exp_ids.is_array());
+                    if (!layer_ok || !exp_ids.is_array()) continue;
+                    for (const auto & eid : exp_ids) {
+                        const bool exp_int = eid.is_number_integer();
+                        CHECK(exp_int);
+                        if (!exp_int) continue;
+                        const int exp = eid.get<int>();
+                        const bool exp_ok = exp >= 0 && exp < 384;
+                        CHECK(exp_ok);
+                        if (!exp_ok) continue;
+                        const size_t idx = static_cast<size_t>(layer) * 384u + static_cast<size_t>(exp);
+                        CHECK(is_primary[idx] == 1u);
+                        CHECK(is_protected[idx] == 0u);
+                        is_protected[idx] = 1u;
+                        ++n_protected;
+                    }
+                }
+            }
+            CHECK(n_protected == 75u);
+
+            // Verify router_bias binary shape, finiteness, zero on primary, negative on secondary.
+            std::ifstream bias_stream(ds41_share / "router_bias_luceds41_128g_40x384_f32.bin",
+                                      std::ios::binary | std::ios::ate);
+            CHECK(bias_stream.good());
+            const bool bias_size_ok =
+                bias_stream.good() &&
+                bias_stream.tellg() == static_cast<std::streampos>(40u * 384u * sizeof(float));
+            CHECK(bias_size_ok);
+            if (bias_size_ok) {
+                std::vector<float> bias(40u * 384u, 0.0f);
+                bias_stream.seekg(0);
+                bias_stream.read(reinterpret_cast<char *>(bias.data()),
+                                 static_cast<std::streamsize>(bias.size() * sizeof(float)));
+                CHECK(bias_stream.good());
+                if (bias_stream.good()) {
+                    for (size_t i = 0; i < bias.size(); ++i) {
+                        CHECK(std::isfinite(bias[i]));
+                        if (is_primary[i]) {
+                            CHECK(bias[i] == 0.0f);
+                        } else {
+                            CHECK(bias[i] < 0.0f);
+                        }
+                    }
+                }
+            }
         }
         // A card that is missing has no profiles; one that cannot be read is an error.
         CardProfiles none;

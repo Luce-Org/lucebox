@@ -2574,24 +2574,20 @@ static __device__ __forceinline__ const KV * ds4_fa_segmented_row(
 }
 
 // Lane rows (ggml_flash_attn_ext_set_ds4_lane_rows): query token t reads lane
-// j's own K/V row in place of ring row lane_row_index[j] for every visible j <= t.
-// Packing: bits 0..15 hold the ring row index; if bit 24 (0x01000000) is set,
-// bits 16..23 hold an explicit 8-bit ancestor visibility mask (DDTree verify);
-// otherwise all lanes 0..token are visible (chain verify). Visible ancestors
-// have strictly distinct depths and therefore distinct ring rows.
+// j's own K/V row in place of ring row lane_row_index[j] for every j <= t.
+// Lanes write distinct ring rows, so at most one lane matches.
 template <typename KV>
 static __device__ __forceinline__ const KV * ds4_fa_lane_row(
         const KV  * row_ptr,
         const KV  * lane_kv,
         const int * lane_row_index,
-        uint32_t    lane_vis_mask,
         int         token,
         int         row,
         int         raw_rows) {
     constexpr int D = 512;
     if (row < raw_rows) {
         for (int j = 0; j <= token; ++j) {
-            if (((lane_vis_mask >> j) & 1u) && lane_row_index[j] == row) {
+            if (lane_row_index[j] == row) {
                 return lane_kv + (size_t) j * D;
             }
         }
@@ -2652,15 +2648,10 @@ __global__ static void ds4_flash_attn_d512_indexed_split_stage1_kernel(
     float * q_rope_tail = reduction + (size_t) HEADS_PER_BLOCK * N_THREADS;
 
     __shared__ int lane_row_index[MAX_LANES];
-    uint32_t lane_vis_mask = 0u;
     if constexpr (LANE_ROWS) {
         if (tid <= token && tid < MAX_LANES) {
-            lane_row_index[tid] = lane_rows[tid] & 0xFFFF;
+            lane_row_index[tid] = lane_rows[tid];
         }
-        const uint32_t tok_packed = (uint32_t) lane_rows[token];
-        lane_vis_mask = (tok_packed & 0x01000000u)
-            ? ((tok_packed >> 16) & 0xFFu)
-            : ((1u << (token + 1)) - 1u);
         __syncthreads();
     }
 
@@ -2724,7 +2715,7 @@ __global__ static void ds4_flash_attn_d512_indexed_split_stage1_kernel(
                   materialized_kv_rows, compressed_kv_rows)
             : k + (size_t) row * D;
         if constexpr (LANE_ROWS) {
-            kr = ds4_fa_lane_row(kr, lane_kv, lane_row_index, lane_vis_mask, token, row, raw_rows);
+            kr = ds4_fa_lane_row(kr, lane_kv, lane_row_index, token, row, raw_rows);
         }
         float dot[HEADS_PER_BLOCK] = {};
 #pragma unroll
@@ -2823,7 +2814,7 @@ __global__ static void ds4_flash_attn_d512_indexed_split_stage1_kernel(
                       materialized_kv_rows, compressed_kv_rows)
                 : v + (size_t) row * D;
             if constexpr (LANE_ROWS) {
-                vr = ds4_fa_lane_row(vr, lane_kv, lane_row_index, lane_vis_mask, token, row, raw_rows);
+                vr = ds4_fa_lane_row(vr, lane_kv, lane_row_index, token, row, raw_rows);
             }
             ds4_fa_load_quad<KV>(vr + d0,
                                  vv0, vv1, vv2, vv3);
@@ -3275,9 +3266,8 @@ static bool ggml_cuda_ds4_flash_attn_d512_f32_supported(const ggml_tensor * dst)
     const ggml_tensor * lane_kv = dst->src[9];
     const int lane_n_comp = n_kv - raw_rows;
     if ((rope_flags & 4) != 0) {
-        // Lane rows: src[6] holds the lanes' ring rows (I32, optional packed
-        // ancestor bitmask in bits 16..24), src[9] their K/V rows. Only the
-        // split-KV segmented+indexed decode schedule implements them.
+        // Lane rows: src[6] holds the lanes' ring rows (I32), src[9] their
+        // K/V rows. Only the split-KV segmented+indexed decode schedule implements them.
         const int lane_raw_window = raw_window > 0 ? raw_window : raw_rows;
         if ((rope_flags & 3) != 0 || causal_ratio != 0 ||
             !rope_positions || !lane_kv ||

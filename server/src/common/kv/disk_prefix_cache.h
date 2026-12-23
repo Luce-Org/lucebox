@@ -85,14 +85,17 @@ public:
 
     // Look up a prompt on disk. On hit, adopts the snapshot into
     // `checkpoint`. Returns true if loaded successfully.
-    // Equivalent to adopt(load(prompt_ids), checkpoint).
-    bool lookup(const std::vector<int32_t> & prompt_ids, Checkpoint checkpoint);
+    // Equivalent to adopt(load(prompt_ids, max_bytes), checkpoint).
+    bool lookup(const std::vector<int32_t> & prompt_ids, Checkpoint checkpoint,
+                size_t max_bytes = SIZE_MAX);
 
     // Read the snapshot keyed by exactly `prompt_ids` into host memory: from
     // the file (verifying key tokens and checksum; a bad file is deleted),
     // or from memory while its write is still queued. Touches the backend
-    // not at all, so it may run on another thread. Empty on miss.
-    OwnedSnapshot load(const std::vector<int32_t> & prompt_ids);
+    // not at all, so it may run on another thread. Empty on miss or when the
+    // entry's payload exceeds `max_bytes`.
+    OwnedSnapshot load(const std::vector<int32_t> & prompt_ids,
+                       size_t max_bytes = SIZE_MAX);
 
     // Hand a loaded snapshot to the store in `checkpoint` (checks the layout
     // against the live model on the first hit after startup).
@@ -125,7 +128,7 @@ public:
     // Index-only probe (no file read): the deepest restorable entry whose
     // key is a prefix of `prompt_ids`. len = key tokens, cur_pos = KV rows
     // the snapshot holds (<= len). {0, 0} on miss.
-    struct PrefixProbe { int len = 0; int cur_pos = 0; };
+    struct PrefixProbe { int len = 0; int cur_pos = 0; uint64_t payload_bytes = 0; };
     // With allowed_lengths, only those exact scoped boundaries qualify.
     PrefixProbe longest_prefix(const std::vector<int32_t> & prompt_ids,
                                const std::vector<int> * allowed_lengths = nullptr);

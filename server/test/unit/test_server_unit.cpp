@@ -23,6 +23,7 @@
 #include "server/utf8_utils.h"
 #include "server/api_types.h"
 #include "server/http_server.h"
+#include "server/swap_group.h"
 #include "server/launch_profiles.h"
 #include "server/api_adapters.h"
 #include "server/image_input.h"
@@ -240,6 +241,9 @@ struct SchedulerTestHarness {
     }
     static bool residency_release(HttpServer & server, const std::vector<int> & gpus, std::string & error) {
         return server.residency_release(gpus, error);
+    }
+    static bool ensure_resident(HttpServer & server, std::string & error) {
+        return server.ensure_resident(error);
     }
     static ServerJob * try_dequeue(HttpServer & server) { return server.try_dequeue(); }
     static ServerJob * try_dequeue_prefix_aware(
@@ -17010,6 +17014,183 @@ TEST_CASE(ServerUnitFixture, test_disk_session_ple_path_changes_identity) {
     unlink(tok_path.c_str());
 }
 
+// Disk prefix cache identity must include effective --ds4-router-bias and
+// --ds4-protected-experts paths and contents so enabling or modifying routing
+// adjustments never reuses KV/logit/spec snapshots computed under native routing.
+TEST_CASE(ServerUnitFixture, test_disk_session_ds4_routing_changes_identity) {
+    const std::string tok_path = write_deepseek_marker_tokenizer_fixture();
+    Tokenizer tokenizer;
+    TEST_ASSERT(tokenizer.load_from_gguf(tok_path.c_str()));
+    const std::string dir = test_tmp_path("luce_test_session_ds4_routing_salt").string();
+    const std::string model_file = test_tmp_path("luce_test_ds4_route_model.gguf").string();
+    const std::string bias_a = test_tmp_path("luce_test_ds4_bias_a.bin").string();
+    const std::string bias_b = test_tmp_path("luce_test_ds4_bias_b.bin").string();
+    const std::string prot_a = test_tmp_path("luce_test_ds4_prot_a.json").string();
+    const std::string prot_b = test_tmp_path("luce_test_ds4_prot_b.json").string();
+    rm_rf(dir);
+    {
+        std::ofstream(model_file, std::ios::binary) << "MODEL_BYTES_V1";
+        std::ofstream(bias_a, std::ios::binary) << "ROUTER_BIAS_A_BYTES";
+        std::ofstream(bias_b, std::ios::binary) << "ROUTER_BIAS_B_BYTES";
+        std::ofstream(prot_a, std::ios::binary) << "{\"0\": [1]}";
+        std::ofstream(prot_b, std::ios::binary) << "{\"0\": [2]}";
+    }
+    const std::vector<int32_t> prompt = {1, 100, 3, 101, 4};
+    // 1. Save under native routing (no router bias, no protected experts).
+    {
+        auto owner = std::make_unique<DiskPayloadBackend>();
+        auto & backend = *owner;
+        LuceEngine engine(std::move(owner));
+        ServerConfig config = disk_session_config(dir);
+        config.model_path = model_file;
+        HttpServer server(engine, tokenizer, config);
+        TEST_ASSERT(commit_turn(server, backend, prompt) >= 0);
+        SchedulerTestHarness::flush_sessions(server);
+        TEST_ASSERT(SchedulerTestHarness::disk_cache(server).longest_prefix(prompt).len == 5);
+    }
+    // 2. Enabling router bias + protected experts must invalidate native snapshot.
+    {
+        auto owner = std::make_unique<DiskPayloadBackend>();
+        auto & backend = *owner;
+        LuceEngine engine(std::move(owner));
+        ServerConfig config = disk_session_config(dir);
+        config.model_path = model_file;
+        config.ds4_router_bias_path = bias_a;
+        config.ds4_protected_experts_path = prot_a;
+        HttpServer server(engine, tokenizer, config);
+        TEST_ASSERT(SchedulerTestHarness::disk_cache(server).longest_prefix(prompt).len == 0);
+        TEST_ASSERT(commit_turn(server, backend, prompt) >= 0);
+        SchedulerTestHarness::flush_sessions(server);
+        TEST_ASSERT(SchedulerTestHarness::disk_cache(server).longest_prefix(prompt).len == 5);
+    }
+    // 3. Same router bias + protected experts -> disk cache hit.
+    {
+        auto owner = std::make_unique<DiskPayloadBackend>();
+        LuceEngine engine(std::move(owner));
+        ServerConfig config = disk_session_config(dir);
+        config.model_path = model_file;
+        config.ds4_router_bias_path = bias_a;
+        config.ds4_protected_experts_path = prot_a;
+        HttpServer server(engine, tokenizer, config);
+        TEST_ASSERT(SchedulerTestHarness::disk_cache(server).longest_prefix(prompt).len == 5);
+    }
+    // 4. Different router bias -> disk cache miss.
+    {
+        auto owner = std::make_unique<DiskPayloadBackend>();
+        LuceEngine engine(std::move(owner));
+        ServerConfig config = disk_session_config(dir);
+        config.model_path = model_file;
+        config.ds4_router_bias_path = bias_b;
+        config.ds4_protected_experts_path = prot_a;
+        HttpServer server(engine, tokenizer, config);
+        TEST_ASSERT(SchedulerTestHarness::disk_cache(server).longest_prefix(prompt).len == 0);
+    }
+    // 5. Different protected experts -> disk cache miss.
+    {
+        auto owner = std::make_unique<DiskPayloadBackend>();
+        LuceEngine engine(std::move(owner));
+        ServerConfig config = disk_session_config(dir);
+        config.model_path = model_file;
+        config.ds4_router_bias_path = bias_a;
+        config.ds4_protected_experts_path = prot_b;
+        HttpServer server(engine, tokenizer, config);
+        TEST_ASSERT(SchedulerTestHarness::disk_cache(server).longest_prefix(prompt).len == 0);
+    }
+    // 6. Same-path in-place content mutation (same file size) -> disk cache miss.
+    {
+        std::ofstream(bias_a, std::ios::binary | std::ios::trunc) << "ROUTER_BIAS_X_BYTES";
+        auto owner = std::make_unique<DiskPayloadBackend>();
+        LuceEngine engine(std::move(owner));
+        ServerConfig config = disk_session_config(dir);
+        config.model_path = model_file;
+        config.ds4_router_bias_path = bias_a;
+        config.ds4_protected_experts_path = prot_a;
+        HttpServer server(engine, tokenizer, config);
+        TEST_ASSERT(SchedulerTestHarness::disk_cache(server).longest_prefix(prompt).len == 0);
+    }
+    // 7. >2 MiB padded protected-experts file with a middle-byte mutation (same size) -> miss.
+    const std::string big_prot = test_tmp_path("luce_test_ds4_prot_big.json").string();
+    {
+        std::string payload(size_t(3) << 20, ' ');
+        const std::string head = "{\"0\": [";
+        const std::string tail = "]}";
+        payload.replace(0, head.size(), head);
+        payload.replace(size_t(3) << 19, 1, "1");
+        payload.replace(payload.size() - tail.size(), tail.size(), tail);
+        std::ofstream(big_prot, std::ios::binary | std::ios::trunc) << payload;
+        {
+            auto owner = std::make_unique<DiskPayloadBackend>();
+            auto & backend = *owner;
+            LuceEngine engine(std::move(owner));
+            ServerConfig config = disk_session_config(dir);
+            config.model_path = model_file;
+            config.ds4_router_bias_path = bias_a;
+            config.ds4_protected_experts_path = big_prot;
+            HttpServer server(engine, tokenizer, config);
+            TEST_ASSERT(commit_turn(server, backend, prompt) >= 0);
+            SchedulerTestHarness::flush_sessions(server);
+            TEST_ASSERT(SchedulerTestHarness::disk_cache(server).longest_prefix(prompt).len == 5);
+        }
+        payload.replace(size_t(3) << 19, 1, "2");
+        std::ofstream(big_prot, std::ios::binary | std::ios::trunc) << payload;
+        {
+            auto owner = std::make_unique<DiskPayloadBackend>();
+            LuceEngine engine(std::move(owner));
+            ServerConfig config = disk_session_config(dir);
+            config.model_path = model_file;
+            config.ds4_router_bias_path = bias_a;
+            config.ds4_protected_experts_path = big_prot;
+            HttpServer server(engine, tokenizer, config);
+            TEST_ASSERT(SchedulerTestHarness::disk_cache(server).longest_prefix(prompt).len == 0);
+        }
+    }
+    // 8. Backend-pinned ds4_routing_digest isolates cache across routing changes
+    //    and stays stable even if files on disk change after load.
+    {
+        std::array<uint8_t, 20> dig_a{}, dig_b{};
+        dig_a.fill(0x11);
+        dig_b.fill(0x22);
+        {
+            auto owner = std::make_unique<DiskPayloadBackend>();
+            auto & backend = *owner;
+            LuceEngine engine(std::move(owner));
+            ServerConfig config = disk_session_config(dir);
+            config.model_path = model_file;
+            config.ds4_routing_digest = dig_a;
+            HttpServer server(engine, tokenizer, config);
+            TEST_ASSERT(commit_turn(server, backend, prompt) >= 0);
+            SchedulerTestHarness::flush_sessions(server);
+            TEST_ASSERT(SchedulerTestHarness::disk_cache(server).longest_prefix(prompt).len == 5);
+        }
+        {
+            auto owner = std::make_unique<DiskPayloadBackend>();
+            LuceEngine engine(std::move(owner));
+            ServerConfig config = disk_session_config(dir);
+            config.model_path = model_file;
+            config.ds4_routing_digest = dig_a;
+            HttpServer server(engine, tokenizer, config);
+            TEST_ASSERT(SchedulerTestHarness::disk_cache(server).longest_prefix(prompt).len == 5);
+        }
+        {
+            auto owner = std::make_unique<DiskPayloadBackend>();
+            LuceEngine engine(std::move(owner));
+            ServerConfig config = disk_session_config(dir);
+            config.model_path = model_file;
+            config.ds4_routing_digest = dig_b;
+            HttpServer server(engine, tokenizer, config);
+            TEST_ASSERT(SchedulerTestHarness::disk_cache(server).longest_prefix(prompt).len == 0);
+        }
+    }
+    rm_rf(dir);
+    unlink(model_file.c_str());
+    unlink(bias_a.c_str());
+    unlink(bias_b.c_str());
+    unlink(prot_a.c_str());
+    unlink(prot_b.c_str());
+    unlink(big_prot.c_str());
+    unlink(tok_path.c_str());
+}
+
 TEST_CASE(ServerUnitFixture, test_disk_session_failed_init_keeps_ram_cache_working) {
     const std::string path = write_deepseek_marker_tokenizer_fixture();
     Tokenizer tokenizer;
@@ -19906,6 +20087,245 @@ TEST_CASE(ServerUnitFixture, test_concurrent_prefix_budget_allowance_clamping) {
         worker.join();
 
         TEST_ASSERT(cache.disabled());
+    }
+
+    // 9. Explicit concurrent 0 (unlimited) stays enabled and clamps to finite backend allowance
+    {
+        auto backend_owner = std::make_unique<AllowancePrefixBackend>();
+        backend_owner->allowance = 512 * MiB;
+        AllowancePrefixBackend & backend = *backend_owner;
+        LuceEngine engine(std::move(backend_owner));
+        ServerConfig config;
+        config.arch = "qwen35";
+        config.max_ctx = 64;
+        config.prefix_cache_cap = 8;
+        config.concurrent_prefix_cache = true;
+        config.concurrent_prefix_cache_max_bytes = 0;
+        const PrefixCacheBudget resolved = resolve_prefix_cache_budget(config, backend);
+        TEST_ASSERT(resolved.bounded && resolved.bytes == 512 * MiB);
+
+        HttpServer server(engine, tokenizer, config);
+        PrefixCache & cache = SchedulerTestHarness::prefix_cache(server);
+        std::thread worker([&] {
+            SchedulerTestHarness::run(server, backend.engine);
+        });
+        SchedulerTestHarness::stop(server);
+        worker.join();
+
+        TEST_ASSERT(!cache.disabled());
+        TEST_ASSERT(cache.resident_budget_bounded());
+        TEST_ASSERT(cache.max_resident_bytes() == 512 * MiB);
+    }
+
+    unlink(path.c_str());
+}
+
+struct StandaloneAllowanceBackend : MockBackend {
+    size_t allowance = SIZE_MAX;
+    size_t full_ctx_snap_bytes = 256ULL << 20;
+    bool released = false;
+    size_t snapshot_allowance_bytes() const override { return allowance; }
+    size_t snapshot_bytes_estimate(int) const override { return full_ctx_snap_bytes; }
+    Residency residency() const override {
+        Residency r;
+        r.supported = true;
+        r.gpus = {0};
+        if (released) r.released = {0};
+        r.bytes = {released ? 0u : 1024u};
+        return r;
+    }
+    bool release_gpus(const std::vector<int> &, std::string &) override {
+        released = true;
+        return true;
+    }
+    bool reinstate(std::string &) override {
+        released = false;
+        return true;
+    }
+};
+
+TEST_CASE(ServerUnitFixture, test_snapshot_allowance_zero_standalone_and_peak_budget) {
+    const std::string path = write_deepseek_marker_tokenizer_fixture();
+    Tokenizer tokenizer;
+    TEST_ASSERT(tokenizer.load_from_gguf(path.c_str()));
+    const size_t MiB = 1024 * 1024, GiB = 1024 * MiB;
+    const std::vector<int32_t> prompt_a = {1, 100, 3, 101, 4};
+    const std::vector<int32_t> prompt_b = {1, 200, 3, 201, 4};
+
+    // 1. Zero allowance in single-sequence auto mode must be strictly 0 bounded (NOT unlimited).
+    {
+        auto backend_owner = std::make_unique<StandaloneAllowanceBackend>();
+        backend_owner->allowance = 0;
+        LuceEngine engine(std::move(backend_owner));
+        ServerConfig config;
+        config.prefix_cache_cap = 8;
+        config.prefix_cache_max_bytes = ServerConfig::kPrefixCacheBudgetAuto;
+        const PrefixCacheBudget resolved = resolve_prefix_cache_budget(config, engine.backend());
+        TEST_ASSERT(resolved.bounded);
+        TEST_ASSERT(resolved.bytes == 0);
+
+        HttpServer server(engine, tokenizer, config);
+        PrefixCache & cache = SchedulerTestHarness::prefix_cache(server);
+        TEST_ASSERT(cache.resident_budget_bounded());
+        TEST_ASSERT(cache.max_resident_bytes() == 0);
+        auto res = cache.reserve_inline_snap(
+            prompt_a, 0, false, 0, -1, [&](int) { return GiB; });
+        TEST_ASSERT(!res.active());
+    }
+
+    // 2. Standalone explicit budget (2 GiB) is clamped to backend allowance (512 MiB)
+    //    at startup AND updates on manual reinstate without a swap group.
+    {
+        auto backend_owner = std::make_unique<StandaloneAllowanceBackend>();
+        backend_owner->allowance = 512 * MiB;
+        StandaloneAllowanceBackend & backend = *backend_owner;
+        LuceEngine engine(std::move(backend_owner));
+        ServerConfig config;
+        config.prefix_cache_cap = 8;
+        config.prefix_cache_max_bytes = 2 * GiB;
+        const PrefixCacheBudget resolved = resolve_prefix_cache_budget(config, backend);
+        TEST_ASSERT(resolved.bounded);
+        TEST_ASSERT(resolved.bytes == 512 * MiB);
+
+        HttpServer server(engine, tokenizer, config);
+        PrefixCache & cache = SchedulerTestHarness::prefix_cache(server);
+        TEST_ASSERT(cache.max_resident_bytes() == 512 * MiB);
+        auto too_big = cache.reserve_inline_snap(
+            prompt_a, 0, false, 0, -1, [&](int) { return GiB; });
+        TEST_ASSERT(!too_big.active());
+        auto fits = cache.reserve_inline_snap(
+            prompt_a, 0, false, 0, -1, [&](int) { return 256 * MiB; });
+        TEST_ASSERT(fits.active());
+        fits.commit(prompt_a, 256 * MiB);
+        TEST_ASSERT(cache.resident_bytes() == 256 * MiB);
+
+        // Release and reinstate with 0 allowance (standalone, no swap_group_):
+        // budget must shrink to strictly bounded 0 and evict existing snapshots.
+        std::string err;
+        TEST_ASSERT(SchedulerTestHarness::residency_release(server, {0}, err));
+        backend.allowance = 0;
+        TEST_ASSERT(SchedulerTestHarness::ensure_resident(server, err));
+        TEST_ASSERT(cache.resident_budget_bounded());
+        TEST_ASSERT(cache.max_resident_bytes() == 0);
+        TEST_ASSERT(cache.resident_bytes() == 0);
+        auto blocked = cache.reserve_inline_snap(
+            prompt_b, 0, false, 0, -1, [&](int) { return 64 * MiB; });
+        TEST_ASSERT(!blocked.active());
+    }
+
+    // 3. Standalone budget recovery across explicit, unlimited, and automatic configs after reinstatement.
+    {
+        auto check_recovery = [&](size_t configured_bytes, size_t init_allow, size_t new_allow, size_t expected_after) {
+            auto backend_owner = std::make_unique<StandaloneAllowanceBackend>();
+            backend_owner->allowance = init_allow;
+            backend_owner->full_ctx_snap_bytes = 2 * GiB;
+            StandaloneAllowanceBackend & backend = *backend_owner;
+            LuceEngine engine(std::move(backend_owner));
+            ServerConfig config;
+            config.prefix_cache_cap = 8;
+            config.prefix_cache_max_bytes = configured_bytes;
+            const PrefixCacheBudget resolved = resolve_prefix_cache_budget(config, backend);
+            config.prefix_cache_budget_auto = resolved.automatic;
+            if (!config.concurrent_prefix_cache && resolved.automatic &&
+                resolved.uncapped_bounded && resolved.uncapped_bytes > 0) {
+                config.prefix_cache_max_bytes = resolved.uncapped_bytes;
+            }
+            HttpServer server(engine, tokenizer, config);
+            PrefixCache & cache = SchedulerTestHarness::prefix_cache(server);
+            TEST_ASSERT(cache.max_resident_bytes() == init_allow);
+            std::string err;
+            TEST_ASSERT(SchedulerTestHarness::residency_release(server, {0}, err));
+            backend.allowance = new_allow;
+            TEST_ASSERT(SchedulerTestHarness::ensure_resident(server, err));
+            const size_t expected = (configured_bytes == ServerConfig::kPrefixCacheBudgetAuto && resolved.uncapped_bounded)
+                ? std::min(resolved.uncapped_bytes, new_allow)
+                : expected_after;
+            TEST_ASSERT(cache.resident_budget_bounded());
+            TEST_ASSERT(cache.max_resident_bytes() == expected);
+        };
+        check_recovery(2 * GiB, 512 * MiB, 1024 * MiB, 1024 * MiB);
+        check_recovery(0, 512 * MiB, 1024 * MiB, 1024 * MiB);
+        check_recovery(0, 0, 1024 * MiB, 1024 * MiB);
+        check_recovery(ServerConfig::kPrefixCacheBudgetAuto, 0, 1024 * MiB, 1024 * MiB);
+    }
+
+#if !defined(_WIN32)
+    // 4. Swap-group recovery across disk-only (0->SIZE_MAX), explicit 2 GiB (0->SIZE_MAX),
+    //    and automatic (0->128 MiB, bypassing 256 MiB hysteresis floor when leaving 0).
+    {
+        const std::string swap_dir = (fs::temp_directory_path() /
+            ("luce_test_swap_r9_" + std::to_string(current_pid()))).string();
+        rm_rf(swap_dir);
+        for (int mode = 0; mode < 3; ++mode) {
+            auto backend_owner = std::make_unique<StandaloneAllowanceBackend>();
+            backend_owner->allowance = 0;
+            backend_owner->full_ctx_snap_bytes = 2 * GiB;
+            StandaloneAllowanceBackend & backend = *backend_owner;
+            LuceEngine engine(std::move(backend_owner));
+            ServerConfig config;
+            config.port = 19090 + mode;
+            config.swap_group_dir = swap_dir;
+            if (mode == 0) {
+                config.prefix_cache_cap = 0;
+                config.prefill_cache_cap = 0;
+            } else if (mode == 1) {
+                config.prefix_cache_cap = 8;
+                config.prefix_cache_max_bytes = 2 * GiB;
+                config.prefix_cache_budget_auto = false;
+            } else {
+                config.prefix_cache_cap = 8;
+                config.prefix_cache_max_bytes = ServerConfig::kPrefixCacheBudgetAuto;
+                const PrefixCacheBudget resolved = resolve_prefix_cache_budget(config, backend);
+                config.prefix_cache_budget_auto = resolved.automatic;
+                if (resolved.automatic && resolved.uncapped_bounded && resolved.uncapped_bytes > 0) {
+                    config.prefix_cache_max_bytes = resolved.uncapped_bytes;
+                }
+            }
+            HttpServer server(engine, tokenizer, config);
+            std::string swap_err;
+            auto group = luce::server::SwapGroup::open(swap_dir, config.port, swap_err);
+            TEST_ASSERT(group != nullptr);
+            server.attach_swap_group(std::move(group));
+            PrefixCache & cache = SchedulerTestHarness::prefix_cache(server);
+            TEST_ASSERT(cache.resident_budget_bounded());
+            TEST_ASSERT(cache.max_resident_bytes() == 0);
+
+            std::string err;
+            TEST_ASSERT(SchedulerTestHarness::residency_release(server, {0}, err));
+            backend.allowance = (mode == 2) ? (128 * MiB) : SIZE_MAX;
+            TEST_ASSERT(SchedulerTestHarness::ensure_resident(server, err));
+            if (mode == 0) {
+                TEST_ASSERT(!cache.resident_budget_bounded());
+            } else if (mode == 1) {
+                TEST_ASSERT(cache.resident_budget_bounded());
+                TEST_ASSERT(cache.max_resident_bytes() == 2 * GiB);
+            } else {
+                TEST_ASSERT(cache.resident_budget_bounded());
+                TEST_ASSERT(cache.max_resident_bytes() > 0);
+            }
+        }
+        rm_rf(swap_dir);
+    }
+#endif
+
+    // 5. Full-prompt cache respects positive resident limits on admission and eviction.
+    {
+        PrefixCache cache(0, tokenizer, 0);
+        cache.init_full_cache(2);
+        cache.set_resident_budget(1 * MiB, true);
+        const std::vector<int32_t> p1 = {10, 11, 12, 13};
+        const std::vector<int32_t> p2 = {20, 21, 22, 23};
+        TEST_ASSERT(cache.prepare_full_snap(p1, 2 * MiB) < 0);
+        const int s1 = cache.prepare_full_snap(p1, 512 * 1024);
+        TEST_ASSERT(s1 >= 0);
+        cache.confirm_full_snap(s1, p1, 4, 512 * 1024);
+        TEST_ASSERT(cache.resident_bytes() == 512 * 1024);
+        cache.set_resident_budget(256 * 1024, true);
+        const auto evicted = cache.enforce_resident_budget(-1);
+        TEST_ASSERT(evicted.size() == 1 && evicted[0].slot == s1);
+        TEST_ASSERT(cache.resident_bytes() == 0);
+        TEST_ASSERT(cache.lookup_full(p1).first < 0);
+        TEST_ASSERT(cache.prepare_full_snap(p2, 256 * 1024) >= 0);
     }
 
     unlink(path.c_str());

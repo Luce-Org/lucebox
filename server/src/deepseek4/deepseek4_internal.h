@@ -71,10 +71,8 @@ inline constexpr int DS4_STAGED_PREFILL_LAYERS_PER_STEP = 6;
 // explicit opt-in whose fused graph models a second boundary.
 inline constexpr int DS4_CONSERVATIVE_VERIFY_MAX_TOKENS = 4;
 inline constexpr int DS4_Q5_VERIFY_TOKENS = 5;
-// V4.1 tokenwise verify on non-ROCMFP2/3_MIX weights (e.g. GGML_TYPE_LUCE_LUTVQ)
-// runs batch-invariant dense MMVQ (<= 8 cols), lane-batch flash (MAX_LANES = 8),
-// and sync-free LUT-VQ decode/verify (LUTVQ_GRAPH_MAX_TOKENS = 16) up to 8 tokens.
-inline constexpr int DS4_TOKENWISE_VERIFY_MAX_TOKENS = 8;
+// V4.1 tokenwise verify handles up to six tokens (matching DSpark rollback staging).
+inline constexpr int DS4_TOKENWISE_VERIFY_MAX_TOKENS = 6;
 
 struct MoeHybridPlacement;
 struct MoeHybridConfig;
@@ -1023,46 +1021,6 @@ struct Ds4VerifyWindowRows {
     std::vector<std::vector<const ggml_tensor *>> score_dev;
 };
 
-// Maximum verify tokens supported by the fused verifier for these weights
-// (5 for ROCMFP2/3 mixed experts; DS4_TOKENWISE_VERIFY_MAX_TOKENS for V4.1 LUT-VQ/dense).
-int deepseek4_fused_verify_max_tokens(
-    const DeepSeek4Weights & w,
-    const MoeHybridStorage * hybrid);
-
-// Shared eligibility predicate for V4.1 fused Dynamic Verified Tree (DDTree)
-// verification. Enforces identical split-KV F16 attention arithmetic as the
-// ordinary tokenwise verify path plus runtime/cache/capacity invariants.
-bool deepseek4_fused_tree_verify_supported(
-    const DeepSeek4Weights & w,
-    const DeepSeek4Cache & cache,
-    const MoeHybridStorage * hybrid,
-    int kv_start,
-    int q);
-
-enum class Ds4TreeVerifyStatus {
-    Declined       = 0,  // Admission/eligibility/graph-build declined before compute (state untouched)
-    ExecutedOk     = 1,  // Tree graph executed and outputs populated cleanly
-    ExecutionError = 2,  // Failed during Engram prepare, GPU compute, or readback (do not fallback)
-};
-
-// Dynamic Verified Tree (DDTree) verification descriptor for V4.1 tokenwise
-// fused verify (q <= DS4_TOKENWISE_VERIFY_MAX_TOKENS). Nodes are DFS-ordered
-// with slot 0 = root (at kv_start, depth 0) and parents[i] < i.
-struct Ds4VerifyTree {
-    const int32_t * depths   = nullptr;  // [q]: depth[0] = 0, depth[i] >= 1
-    const int32_t * parents  = nullptr;  // [q]: parents[0] = -1, parents[i] < i
-    const uint8_t * vis_mask = nullptr;  // [q]: bit j set iff j is ancestor of i (incl. 0 and i)
-    // Output: device pointers for race-free winning-path KV compaction on commit
-    // (owned by the active fused verify graph slot, valid until next verify).
-    std::vector<const ggml_tensor *> raw_kv_out;          // [n_layer] F16 [head_dim, q]
-    std::vector<const ggml_tensor *> comp_emit_kv_out;    // [n_layer] KV sources: F16 [head_dim, q]
-    std::vector<const ggml_tensor *> comp_emit_index_out; // [n_layer] KV+idx sources: F16 [index_dim, q]
-    std::vector<const ggml_tensor *> r2_state_kv_out;     // [n_layer] ratio-2 KV sources: [head_dim, q]
-    std::vector<const ggml_tensor *> r2_state_score_out;  // [n_layer] ratio-2 KV sources: [head_dim, q]
-    bool used_tree_graph = false;
-    Ds4TreeVerifyStatus status = Ds4TreeVerifyStatus::ExecutionError;
-};
-
 struct Ds4VerifyHooks {
     const std::vector<int> * capture_layer_ids = nullptr;  // e.g. {40,41,42}
     std::vector<float> *     capture_out = nullptr;         // [n_cap*n_embd * n_tokens]
@@ -1075,7 +1033,6 @@ struct Ds4VerifyHooks {
     bool                     prefer_argmax_only = false;     // skip logits D2H when available
     DeepSeek4SpecBoundaryCheckpoint * boundary_checkpoint_out = nullptr;
     Ds4VerifyWindowRows *    window_rows = nullptr;         // V4.1 tokenwise verify
-    Ds4VerifyTree *          tree = nullptr;                // V4.1 DDTree verify (optional)
 };
 
 // True for a compressor state that is one pooled window of `ratio` rows
@@ -1085,6 +1042,13 @@ inline bool deepseek4_is_window_state(const DeepSeek4CompressorState & st, int r
     return ratio > 1 && ratio < 4 && st.state_kv && st.state_score &&
            st.state_kv->ne[1] == ratio && st.state_score->ne[1] == ratio;
 }
+
+// Maximum tokens supported by ds4_try_fused_verify_step for this model:
+// ROCMFP2/3_MIX kernels are bounded by GGML_CUDA_DS4_MIX_MMV_MAX_TOKENS (5);
+// V4.1 tokenwise verify on non-MIX weights supports up to DS4_TOKENWISE_VERIFY_MAX_TOKENS (6).
+int deepseek4_fused_verify_max_tokens(
+    const DeepSeek4Weights & w,
+    const MoeHybridStorage * hybrid);
 
 bool deepseek4_step_layer_range(
     ggml_backend_t              backend,

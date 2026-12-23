@@ -64,6 +64,7 @@ struct FullCacheEntry {
     int         raw_prompt_len = 0;
     int64_t     last_used_ns = 0;
     int         hits = 0;
+    size_t      resident_bytes = 0;
 };
 
 // ─── PrefixCache ────────────────────────────────────────────────────────
@@ -79,6 +80,7 @@ public:
                 size_t max_resident_bytes = 0);
 
     bool disabled() const { return disabled_.load(std::memory_order_acquire); }
+    bool full_disabled() const { return full_disabled_; }
     void disable() {
         cap_.store(0, std::memory_order_relaxed);
         disabled_.store(true, std::memory_order_release);
@@ -158,12 +160,18 @@ public:
     using InlineSnapshotSize = std::function<size_t(int target_cut)>;
 
     // Resize the resident budget (the concurrent scheduler sizes it once the
-    // batch engine can estimate a checkpoint).
-    void set_max_resident_bytes(size_t bytes) {
+    // batch engine can estimate a checkpoint). `bounded=true` with `bytes=0`
+    // enforces a strict zero-byte cap instead of unlimited.
+    void set_resident_budget(size_t bytes, bool bounded) {
         max_resident_bytes_ = bytes;
+        resident_budget_bounded_ = bounded;
         max_resident_bytes_published_.store(bytes, std::memory_order_relaxed);
     }
+    void set_max_resident_bytes(size_t bytes) {
+        set_resident_budget(bytes, bytes > 0);
+    }
     size_t max_resident_bytes() const { return max_resident_bytes_; }
+    bool resident_budget_bounded() const { return resident_budget_bounded_; }
     size_t resident_bytes() const { return resident_bytes_; }
 
     // Select a boundary, destination, and optional budget victim as one owned
@@ -358,11 +366,17 @@ public:
     std::pair<int, int> lookup_full(const std::vector<int32_t> & prompt_ids);
 
     // Reserve a slot. Returns slot or -1.
-    int prepare_full_snap(const std::vector<int32_t> & prompt_ids);
+    int prepare_full_snap(const std::vector<int32_t> & prompt_ids,
+                          size_t estimated_bytes = 0);
+
+    // Reclaim inline and full-cache entries before capturing a full-prompt
+    // snapshot into `target_slot` so peak resident bytes stay within budget.
+    std::vector<Evicted> evict_for_full_snap(int target_slot,
+                                             size_t estimated_bytes);
 
     // Confirm after successful snapshot save.
     void confirm_full_snap(int slot, const std::vector<int32_t> & prompt_ids,
-                           int cur_ids_len);
+                           int cur_ids_len, size_t resident_bytes = 0);
 
     // Abort reservation.
     void abort_full_snap(int slot);
@@ -468,6 +482,7 @@ private:
     std::vector<ActiveReservation> active_reservations_;
     uint64_t next_inline_reservation_ = 1;
     size_t max_resident_bytes_ = 0;
+    bool resident_budget_bounded_ = false;
     size_t state_backup_bytes_ = 0;
     // The reservation being planned restores with this slot's rows.
     int planning_kv_slot_ = -1;
@@ -564,6 +579,7 @@ private:
                               bool protect, size_t resident_bytes);
 
     int find_full_entry(const PrefixHash & h) const;
+    void erase_full_entry(int idx);
     void move_full_to_end(int idx);
 };
 

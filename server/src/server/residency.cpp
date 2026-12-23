@@ -273,29 +273,89 @@ void HttpServer::handle_residency_request(SocketHandle fd, const std::string & m
 }
 
 void HttpServer::rebudget_prefix_cache() {
-    if (!swap_group_ || !config_.prefix_cache_budget_auto || prefix_cache_.disabled()) return;
+    const size_t allowance = backend_.snapshot_allowance_bytes();
+    const bool has_allowance = (allowance != SIZE_MAX);
+    const size_t current = prefix_cache_.max_resident_bytes();
+    const bool current_bounded = prefix_cache_.resident_budget_bounded();
     // Sized by someone else since the last call (start-up, or the concurrent scheduler once it can size a
     // checkpoint): that is the size without the group.
-    if (prefix_cache_.max_resident_bytes() != prefix_budget_applied_) {
-        prefix_budget_cap_ = prefix_cache_.max_resident_bytes();
+    if (current != prefix_budget_applied_ || current_bounded != prefix_budget_applied_bounded_) {
+        prefix_budget_cap_ = current;
+        prefix_budget_cap_bounded_ = current_bounded;
     }
-    if (prefix_budget_cap_ == 0) return;   // unlimited: nothing to follow
+    if (!swap_group_ && !has_allowance) {
+        if (current != prefix_budget_cap_ || current_bounded != prefix_budget_cap_bounded_) {
+            prefix_budget_applied_ = prefix_budget_cap_;
+            prefix_budget_applied_bounded_ = prefix_budget_cap_bounded_;
+            prefix_cache_.set_resident_budget(prefix_budget_cap_, prefix_budget_cap_bounded_);
+            if (prefix_budget_cap_bounded_ &&
+                (prefix_cache_.resident_bytes() > prefix_budget_cap_ || prefix_budget_cap_ == 0)) {
+                kv_cache_.enforce_budget(-1);
+            }
+        }
+        return;
+    }
+
+    const auto apply = [&](size_t target, bool target_bounded, const char * suffix) {
+        prefix_budget_applied_ = target;
+        prefix_budget_applied_bounded_ = target_bounded;
+        if (target == current && target_bounded == current_bounded) return;
+        if (current_bounded && target_bounded) {
+            std::fprintf(stderr, "[%s] RAM prefix budget %zu -> %zu MiB (%zu MiB held%s)\n",
+                         swap_group_ ? "swap" : "pc",
+                         current >> 20, target >> 20, prefix_cache_.resident_bytes() >> 20, suffix);
+        } else {
+            std::fprintf(stderr, "[%s] RAM prefix budget %s -> %s (%zu MiB held%s)\n",
+                         swap_group_ ? "swap" : "pc",
+                         current_bounded ? "bounded" : "unlimited",
+                         target_bounded ? (std::to_string(target >> 20) + " MiB").c_str() : "unlimited",
+                         prefix_cache_.resident_bytes() >> 20, suffix);
+        }
+        prefix_cache_.set_resident_budget(target, target_bounded);
+        if (target_bounded && (prefix_cache_.resident_bytes() > target || target == 0)) {
+            kv_cache_.enforce_budget(-1);
+        }
+    };
+
+    if (prefix_cache_.disabled() && prefix_cache_.full_disabled() && !has_allowance) {
+        apply(prefix_budget_cap_, prefix_budget_cap_bounded_, "");
+        return;
+    }
+    if (!swap_group_ || !config_.prefix_cache_budget_auto) {
+        if (!has_allowance) {
+            apply(prefix_budget_cap_, prefix_budget_cap_bounded_, "");
+            return;
+        }
+        const size_t target = prefix_budget_cap_bounded_
+            ? std::min(prefix_budget_cap_, allowance)
+            : allowance;
+        apply(target, /*target_bounded=*/true, ", backend allowance");
+        return;
+    }
+    if (!prefix_budget_cap_bounded_ && !has_allowance) {
+        apply(0, /*target_bounded=*/false, "");
+        return;
+    }
     // A quarter of what is available, as at start-up, counting what this cache holds as available.
-    const size_t memory = budgetable_memory_bytes() + prefix_cache_.resident_bytes();
-    size_t bytes = std::min(prefix_budget_cap_, memory / 4);
-    const size_t current = prefix_cache_.max_resident_bytes();
+    const size_t held = prefix_cache_.resident_bytes();
+    const size_t memory = budgetable_memory_bytes() + held;
+    size_t bytes = prefix_budget_cap_bounded_
+        ? std::min(prefix_budget_cap_, memory / 4)
+        : (memory / 4);
+    if (has_allowance) {
+        bytes = std::min(bytes, allowance);
+    }
     const size_t step = std::max<size_t>((size_t) 256 << 20, current / 20);
-    // Small moves of the available memory leave the budget where it is, unless the cache is over the new one.
-    if ((bytes > current ? bytes - current : current - bytes) < step && prefix_cache_.resident_bytes() <= bytes) {
+    // Hysteresis applies only when leaving a non-zero bounded budget within the
+    // active backend allowance; never suppress recovery out of a 0-byte budget
+    // or retain an unlimited budget when a finite bound applies.
+    if (current_bounded && current > 0 &&
+        (!has_allowance || current <= allowance) &&
+        (bytes > current ? bytes - current : current - bytes) < step &&
+        held <= bytes) {
         bytes = current;
     }
-    prefix_budget_applied_ = bytes;
-    if (bytes == current) return;
-    std::fprintf(stderr, "[swap] RAM prefix budget %zu -> %zu MiB (%zu MiB held)\n",
-                 prefix_cache_.max_resident_bytes() >> 20, bytes >> 20, prefix_cache_.resident_bytes() >> 20);
-    prefix_cache_.set_max_resident_bytes(bytes);
-    // Over it: evict the least recently used, to the SSD session cache when it is on.
-    if (prefix_cache_.resident_bytes() > bytes) kv_cache_.enforce_budget(-1);
+    apply(bytes, /*target_bounded=*/true, "");
 }
 
 void HttpServer::fail_unstarted_job(ServerJob * job, const std::string & message) {

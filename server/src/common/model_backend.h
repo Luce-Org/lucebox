@@ -172,6 +172,12 @@ struct ModelBackend {
     // Full-file SHA-1 digests pinned when LoRA adapters were loaded at startup
     // (in CLI spec order), reused by HTTP disk-cache salting without reopening.
     virtual std::vector<std::array<uint8_t, 20>> lora_content_digests() const { return {}; }
+    // Canonical SHA-1 digest of immutable routing adjustments (e.g. DS4 router
+    // bias + protected experts) loaded by the backend; false when unused.
+    virtual bool routing_content_digest(std::array<uint8_t, 20> & out) const {
+        (void) out;
+        return false;
+    }
     // The context one sequence can hold, from a backend that can fit it to
     // its devices (DevicePlacement::fit_ctx); 0 from one that cannot.
     virtual int context_limit() const { return 0; }

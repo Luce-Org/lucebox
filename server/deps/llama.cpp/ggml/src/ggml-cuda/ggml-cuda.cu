@@ -413,7 +413,7 @@ static bool ggml_cuda_device_has_managed_memory(int device) {
     return device >= 0 && device < GGML_CUDA_MAX_DEVICES && managed[device];
 }
 
-static bool ggml_cuda_device_use_uma(int device, size_t size) {
+static bool ggml_cuda_device_use_uma(int device, size_t size, bool log = true) {
     if (getenv("GGML_CUDA_ENABLE_UNIFIED_MEMORY") != nullptr) {
         return true;
     }
@@ -434,7 +434,7 @@ static bool ggml_cuda_device_use_uma(int device, size_t size) {
         if (v > 0.0 && v < 1.0) { frac = v; }
     }
     bool use = (double) size > frac * (double) total_ram;
-    if (use) {
+    if (use && log) {
         GGML_LOG_INFO("ggml_cuda: device %d integrated, alloc %.1f GiB (> %.0f%% of %.1f GiB RAM) "
                       "-> unified (managed) memory; small models stay on hipMalloc "
                       "(LUCE_HIP_NO_AUTO_UMA=1 to disable)\n",
@@ -11224,13 +11224,18 @@ static bool ggml_cuda_device_carve(int device, uint64_t * total, uint64_t * used
            ggml_cuda_uma_carve_bytes(pci_bus_ids[device], total, used);
 }
 
+enum class ggml_cuda_uma_room_mode {
+    SHARED_RAM,    // ggml_backend_cuda_get_device_memory: ggml_cuda_uma_shared_ram_bytes
+    KEEP_RESERVE,  // ggml_backend_cuda_get_device_room / get_uma_room: ram - 1/16 managed reserve
+    UNRESERVED,    // ggml_backend_cuda_get_device_available_room / get_uma_available_room: full ram_avail
+};
+
 // What an integrated GPU's allocations can take, in parts: the RAM available
-// now, less the reserve of the managed-buffer check when `keep_reserve`, else
-// as the device interface counts it (ggml_cuda_uma_shared_ram_bytes), and its
-// own VRAM (ggml_cuda_uma_room_bytes adds them up). False for a discrete GPU,
-// an unknown RAM or LUCE_HIP_UMA_NO_RAM_CHECK set.
-static bool ggml_cuda_uma_room_parts(int device, bool keep_reserve, uint64_t * ram, uint64_t * carve_total,
-                                     uint64_t * carve_used) {
+// now (mode-dependent reserve handling), and its own VRAM
+// (ggml_cuda_uma_room_bytes adds them up). False for a discrete GPU, an
+// unknown RAM or LUCE_HIP_UMA_NO_RAM_CHECK set.
+static bool ggml_cuda_uma_room_parts(int device, ggml_cuda_uma_room_mode mode, uint64_t * ram,
+                                     uint64_t * carve_total, uint64_t * carve_used) {
     if (getenv("LUCE_HIP_UMA_NO_RAM_CHECK") != nullptr || !ggml_cuda_device_is_integrated(device)) {
         return false;
     }
@@ -11243,10 +11248,10 @@ static bool ggml_cuda_uma_room_parts(int device, bool keep_reserve, uint64_t * r
     if (total_ram == 0) {
         return false;
     }
-    if (keep_reserve) {
+    if (mode == ggml_cuda_uma_room_mode::KEEP_RESERVE) {
         const uint64_t reserve = ggml_cuda_uma_reserve_bytes(total_ram);
         *ram = *ram > reserve ? *ram - reserve : 0;
-    } else {
+    } else if (mode == ggml_cuda_uma_room_mode::SHARED_RAM) {
         *ram = ggml_cuda_uma_shared_ram_bytes(mem_available, *ram, total_ram);
     }
     // A device that does not report its own VRAM is taken to have none.
@@ -11259,9 +11264,9 @@ static bool ggml_cuda_uma_room_parts(int device, bool keep_reserve, uint64_t * r
 // Bounds an integrated GPU's runtime figures by that room
 // (ggml_cuda_uma_bound_device_memory); false, the figures as they are, where
 // ggml_cuda_uma_room_parts has none.
-static bool ggml_cuda_uma_bound(int device, size_t * free, size_t * total, bool keep_reserve) {
+static bool ggml_cuda_uma_bound(int device, size_t * free, size_t * total, ggml_cuda_uma_room_mode mode) {
     uint64_t ram = 0, carve_total = 0, carve_used = 0;
-    if (!ggml_cuda_uma_room_parts(device, keep_reserve, &ram, &carve_total, &carve_used)) {
+    if (!ggml_cuda_uma_room_parts(device, mode, &ram, &carve_total, &carve_used)) {
         return false;
     }
     ggml_cuda_uma_bound_device_memory(free, total, carve_total, carve_used, ram, ggml_cuda_total_ram_bytes());
@@ -11276,7 +11281,7 @@ void ggml_backend_cuda_get_device_memory(int device, size_t * free, size_t * tot
 #if defined(__linux__)
     // lucebox: an integrated GPU's runtime free need not follow what it has
     // allocated; at most its own VRAM left plus the RAM available (uma-budget.h).
-    ggml_cuda_uma_bound(device, free, total, false);
+    ggml_cuda_uma_bound(device, free, total, ggml_cuda_uma_room_mode::SHARED_RAM);
 #endif // defined(__linux__)
 }
 
@@ -11284,7 +11289,7 @@ bool ggml_backend_cuda_get_device_room(int device, size_t * free, size_t * total
     ggml_cuda_set_device(device);
     CUDA_CHECK(cudaMemGetInfo(free, total));
 #if defined(__linux__)
-    return ggml_cuda_uma_bound(device, free, total, true);
+    return ggml_cuda_uma_bound(device, free, total, ggml_cuda_uma_room_mode::KEEP_RESERVE);
 #else
     GGML_UNUSED(device);
     return false;
@@ -11294,7 +11299,7 @@ bool ggml_backend_cuda_get_device_room(int device, size_t * free, size_t * total
 bool ggml_backend_cuda_get_uma_room(int device, size_t * room) {
 #if defined(__linux__)
     uint64_t ram = 0, carve_total = 0, carve_used = 0;
-    if (!ggml_cuda_uma_room_parts(device, true, &ram, &carve_total, &carve_used)) {
+    if (!ggml_cuda_uma_room_parts(device, ggml_cuda_uma_room_mode::KEEP_RESERVE, &ram, &carve_total, &carve_used)) {
         return false;
     }
     *room = (size_t) ggml_cuda_uma_room_bytes(carve_total, carve_used, ram);
@@ -11304,6 +11309,37 @@ bool ggml_backend_cuda_get_uma_room(int device, size_t * room) {
     GGML_UNUSED(room);
     return false;
 #endif // defined(__linux__)
+}
+
+bool ggml_backend_cuda_get_device_available_room(int device, size_t * free, size_t * total) {
+    ggml_cuda_set_device(device);
+    CUDA_CHECK(cudaMemGetInfo(free, total));
+#if defined(__linux__)
+    return ggml_cuda_uma_bound(device, free, total, ggml_cuda_uma_room_mode::UNRESERVED);
+#else
+    GGML_UNUSED(device);
+    return false;
+#endif // defined(__linux__)
+}
+
+bool ggml_backend_cuda_get_uma_available_room(int device, size_t * room) {
+#if defined(__linux__)
+    uint64_t ram = 0, carve_total = 0, carve_used = 0;
+    if (!ggml_cuda_uma_room_parts(device, ggml_cuda_uma_room_mode::UNRESERVED, &ram, &carve_total, &carve_used)) {
+        return false;
+    }
+    *room = (size_t) ggml_cuda_uma_room_bytes(carve_total, carve_used, ram);
+    return true;
+#else
+    GGML_UNUSED(device);
+    GGML_UNUSED(room);
+    return false;
+#endif // defined(__linux__)
+}
+
+bool ggml_backend_cuda_will_use_managed_memory(int device, size_t size) {
+    return ggml_cuda_device_has_managed_memory(device) &&
+           ggml_cuda_device_use_uma(device, size, /*log=*/false);
 }
 
 void * ggml_backend_cuda_get_stream(ggml_backend_t backend) {

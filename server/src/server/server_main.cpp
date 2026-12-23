@@ -3000,14 +3000,18 @@ static int load_model(ModelOptions & model, LoadedModel & loaded, bool multi_mod
             "serving; use --concurrent-prefix-cache-max-mib\n");
     }
     sconfig.prefix_cache_budget_auto = prefix_ram.automatic;
-    // Store the resolved value: auto depends on the memory available now,
-    // and the budget printed here must be the one the server enforces.
-    if (!sconfig.concurrent_prefix_cache) {
-        sconfig.prefix_cache_max_bytes = prefix_ram.bytes;
+    // Store the pre-allowance ceiling for automatic mode so HttpServer enforces
+    // the exact memory/4 budget logged at startup while still recovering up to
+    // that ceiling (or to an explicit user limit) if backend allowance expands
+    // after reinstatement. Never overwrite an explicit user budget with an
+    // allowance-clamped value.
+    if (!sconfig.concurrent_prefix_cache && prefix_ram.automatic &&
+        prefix_ram.uncapped_bounded && prefix_ram.uncapped_bytes > 0) {
+        sconfig.prefix_cache_max_bytes = prefix_ram.uncapped_bytes;
     }
-    if (sconfig.prefix_cache_cap <= 0) {
+    if (sconfig.prefix_cache_cap <= 0 && sconfig.prefill_cache_cap <= 0 && !prefix_ram.bounded) {
         std::fprintf(stderr, "[server] │  prefix_cache_ram= n/a (prefix cache off)\n");
-    } else if (prefix_ram.bytes == 0) {
+    } else if (!prefix_ram.bounded) {
         std::fprintf(stderr, "[server] │  prefix_cache_ram= unlimited%s\n",
                      prefix_ram.sized ? "" : " (backend cannot size snapshots)");
     } else {
@@ -3064,6 +3068,14 @@ static int load_model(ModelOptions & model, LoadedModel & loaded, bool multi_mod
     const std::string resolved_ple = backend->effective_ple_path();
     sconfig.ple_path     = (!resolved_ple.empty() && resolved_ple != sconfig.model_path)
         ? resolved_ple : backend_model.ple_path.value_or("");
+    if (arch_is_deepseek4_family(arch)) {
+        sconfig.ds4_router_bias_path       = backend_execution.router_bias;
+        sconfig.ds4_protected_experts_path = backend_execution.protected_experts;
+        std::array<uint8_t, 20> routing_digest{};
+        if (backend->routing_content_digest(routing_digest)) {
+            sconfig.ds4_routing_digest = routing_digest;
+        }
+    }
     sconfig.fa_window    = backend_cache.fa_window;
     sconfig.ddtree_budget = backend_speculation.ddtree_budget;
     sconfig.speculative_enabled = backend_speculation.ddtree_mode;
