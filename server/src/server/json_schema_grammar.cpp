@@ -797,6 +797,53 @@ public:
         return format_literal(value.dump());
     }
 
+    // Array made of the `prefixItems` elements (all required, like a plain tuple)
+    // followed by elements matching `items`, where true is any value and false none.
+    std::string _generate_rest_array_rule(const json & schema, const std::string & name) {
+        const std::string dash = name.empty() ? "" : "-";
+        const json & items = schema["items"];
+        const json prefix = schema.contains("prefixItems") && schema["prefixItems"].is_array()
+            ? schema["prefixItems"] : json::array();
+        const int prefix_len = static_cast<int>(prefix.size());
+
+        const int min_items = schema.contains("minItems") ? schema["minItems"].get<int>() : 0;
+        int max_items = schema.contains("maxItems") && schema["maxItems"].is_number_integer()
+            ? schema["maxItems"].get<int>() : std::numeric_limits<int>::max();
+        const bool closed = items.is_boolean() && !items.get<bool>();
+        if (min_items > max_items || (closed && min_items > prefix_len)) {
+            _errors.push_back("Unsatisfiable array schema: " + schema.dump());
+            return "";
+        }
+        if (closed) {
+            max_items = std::min(max_items, prefix_len);
+        }
+
+        std::string rule = "\"[\" space ";
+        const int used = std::min(prefix_len, max_items);
+        for (int i = 0; i < used; i++) {
+            if (i > 0) {
+                rule += " \",\" space ";
+            }
+            rule += visit(prefix[i], name + dash + "tuple-" + std::to_string(i));
+        }
+
+        const int rest_min = std::max(0, min_items - used);
+        const int rest_max = max_items == std::numeric_limits<int>::max() ? max_items : max_items - used;
+        if (rest_max > 0) {
+            const std::string item_rule = items.is_boolean()
+                ? _add_primitive("value", PRIMITIVE_RULES.at("value"))
+                : visit(items, name + dash + "item");
+            if (used == 0) {
+                rule += build_repetition(item_rule, rest_min, rest_max, "\",\" space");
+            } else {
+                const std::string more = _add_rule(name + dash + "more", "\",\" space " + item_rule);
+                rule += " " + build_repetition(more, rest_min, rest_max);
+            }
+        }
+        rule += " \"]\" space";
+        return rule;
+    }
+
     std::string visit(const json & schema, const std::string & name) {
         json schema_type = schema.contains("type") ? schema["type"] : json();
         std::string schema_format = schema.contains("format") ? schema["format"].get<std::string>() : "";
@@ -893,6 +940,12 @@ public:
             }
             return _add_rule(rule_name, _build_object_rule(properties, required, hybrid_name, json()));
         } else if ((schema_type.is_null() || schema_type == "array") && (schema.contains("items") || schema.contains("prefixItems"))) {
+            const bool has_prefix = schema.contains("prefixItems") && schema["prefixItems"].is_array();
+            // `items` next to `prefixItems`, or a boolean `items`, only describes the
+            // elements after the prefix.
+            if (schema.contains("items") && (schema["items"].is_boolean() || (has_prefix && !schema["items"].is_array()))) {
+                return _add_rule(rule_name, _generate_rest_array_rule(schema, name));
+            }
             json items = schema.contains("items") ? schema["items"] : schema["prefixItems"];
             if (items.is_array()) {
                 std::string rule = "\"[\" space ";
