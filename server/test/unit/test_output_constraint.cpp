@@ -205,6 +205,83 @@ TEST_CASE(OutputConstraintFixture, schema_grammar_escapes_backslashes_in_literal
     CHECK(!matches(slash_key, R"({"a\b": 1})"));
 }
 
+// Pydantic v1 and OpenAPI 3.0 generators wrap a reference in a one-item allOf
+// to give it a description or a default.
+TEST_CASE(OutputConstraintFixture, schema_grammar_follows_a_ref_wrapped_in_allof) {
+    // A self-referential model: copying the target's properties in never ends.
+    const auto node = nlohmann::ordered_json::parse(R"({
+        "$ref": "#/definitions/Node",
+        "definitions": {"Node": {
+            "title": "Node",
+            "type": "object",
+            "properties": {
+                "value": {"title": "Value", "type": "integer"},
+                "next": {"title": "Next", "description": "next node",
+                         "allOf": [{"$ref": "#/definitions/Node"}]}
+            },
+            "required": ["value"]
+        }}
+    })");
+    const std::string list = http_detail::output_constraint_grammar(node, {});
+    CHECK(matches(list, R"({"value": 1})"));
+    CHECK(matches(list, R"({"value": 1, "next": {"value": 2, "next": {"value": 3}}})"));
+    CHECK(!matches(list, R"({"value": 1, "next": {}})"));
+    CHECK(!matches(list, R"({"next": {"value": 2}})"));
+
+    // The target keeps its own required list and its own type.
+    const auto wrapped = nlohmann::ordered_json::parse(R"({
+        "type": "object",
+        "properties": {
+            "home": {"description": "where", "allOf": [{"$ref": "#/$defs/Address"}]},
+            "tags": {"default": [], "allOf": [{"$ref": "#/$defs/Tags"}]}
+        },
+        "required": ["home", "tags"],
+        "$defs": {
+            "Address": {"type": "object",
+                        "properties": {"city": {"type": "string"}, "zip": {"type": "string"}},
+                        "required": ["city"]},
+            "Tags": {"type": "array", "items": {"type": "string"}}
+        }
+    })");
+    const std::string grammar = json_schema_to_grammar(wrapped);
+    CHECK(matches(grammar, R"({"home": {"city": "x"}, "tags": ["a"]})"));
+    CHECK(matches(grammar, R"({"home": {"city": "x", "zip": "1"}, "tags": []})"));
+    CHECK(!matches(grammar, R"({"home": {"zip": "1"}, "tags": []})"));
+    CHECK(!matches(grammar, R"({"home": {"city": "x"}, "tags": {}})"));
+}
+
+// Merging several components copies the referenced properties in, so a model
+// that reaches the same allOf again has no finite grammar: refuse it.
+TEST_CASE(OutputConstraintFixture, schema_grammar_refuses_a_recursive_allof_merge) {
+    const auto throws = [](const char * text) {
+        try {
+            json_schema_to_grammar(nlohmann::ordered_json::parse(text));
+        } catch (const std::runtime_error &) {
+            return true;
+        }
+        return false;
+    };
+    CHECK(throws(R"({
+        "$ref": "#/$defs/Node",
+        "$defs": {"Node": {"type": "object", "properties": {
+            "value": {"type": "integer"},
+            "next": {"allOf": [{"$ref": "#/$defs/Node"},
+                               {"properties": {"note": {"type": "string"}}}]}
+        }}}
+    })"));
+    CHECK(throws(R"({
+        "allOf": [{"$ref": "#/$defs/A"}, {"properties": {"note": {"type": "string"}}}],
+        "$defs": {"A": {"$ref": "#/$defs/B"}, "B": {"$ref": "#/$defs/A"}}
+    })"));
+
+    // A merge that does not come back to itself still builds.
+    const std::string merged = json_schema_to_grammar(nlohmann::ordered_json::parse(R"({
+        "allOf": [{"$ref": "#/$defs/A"}, {"properties": {"b": {"type": "integer"}}}],
+        "$defs": {"A": {"type": "object", "properties": {"a": {"type": "integer"}}}}
+    })"));
+    CHECK(matches(merged, R"({"a": 1, "b": 2})"));
+}
+
 TEST_CASE(OutputConstraintFixture, sampler_redraws_a_rejected_token_from_the_allowed_ones) {
     auto constraint = schema_constraint();
     SamplerCfg cfg;

@@ -311,6 +311,7 @@ public:
     std::map<std::string, std::string> _rules;
     std::unordered_map<std::string, json> _refs;
     std::unordered_set<std::string> _refs_being_resolved;
+    std::unordered_set<std::string> _allof_being_merged;
     std::vector<std::string> _errors;
     std::vector<std::string> _warnings;
 
@@ -845,13 +846,34 @@ public:
                     properties, required, name,
                     schema.contains("additionalProperties") ? schema["additionalProperties"] : json()));
         } else if ((schema_type.is_null() || schema_type == "object" || schema_type == "string") && schema.contains("allOf")) {
+            // One component is that component. Generators wrap a $ref this
+            // way to give it a description or a default; visiting it keeps
+            // the target's own type and required list, and a recursive model
+            // goes through _resolve_ref instead of being copied in forever.
+            if (schema["allOf"].is_array() && schema["allOf"].size() == 1) {
+                return visit(schema["allOf"][0], name);
+            }
+            // A merge copies the referenced properties in, so a model that
+            // reaches this same allOf again would never finish.
+            const std::string merge_key = schema.dump();
+            if (!_allof_being_merged.insert(merge_key).second) {
+                _errors.push_back("Recursive allOf is not supported: " + merge_key);
+                return "";
+            }
             std::unordered_set<std::string> required;
             std::vector<std::pair<std::string, json>> properties;
             std::map<std::string, size_t> enum_values;
             std::string hybrid_name = name;
+            std::unordered_set<std::string> ref_chain;
             std::function<void(const json &, bool)> add_component = [&](const json & comp_schema, bool is_required) {
                 if (comp_schema.contains("$ref")) {
-                    add_component(_refs[comp_schema["$ref"]], is_required);
+                    const std::string ref = comp_schema["$ref"];
+                    if (!ref_chain.insert(ref).second) {
+                        _errors.push_back("Circular $ref in allOf: " + ref);
+                        return;
+                    }
+                    add_component(_refs[ref], is_required);
+                    ref_chain.erase(ref);
                 } else if (comp_schema.contains("properties")) {
                     for (const auto & prop : comp_schema["properties"].items()) {
                         properties.emplace_back(prop.key(), prop.value());
@@ -880,6 +902,7 @@ public:
                     add_component(t, true);
                 }
             }
+            std::string merged_rule;
             if (!enum_values.empty()) {
                 std::vector<std::string> enum_intersection;
                 for (const auto & p : enum_values) {
@@ -888,10 +911,14 @@ public:
                     }
                 }
                 if (!enum_intersection.empty()) {
-                    return _add_rule(rule_name, "(" + string_join(enum_intersection, " | ") + ") space");
+                    merged_rule = "(" + string_join(enum_intersection, " | ") + ") space";
                 }
             }
-            return _add_rule(rule_name, _build_object_rule(properties, required, hybrid_name, json()));
+            if (merged_rule.empty()) {
+                merged_rule = _build_object_rule(properties, required, hybrid_name, json());
+            }
+            _allof_being_merged.erase(merge_key);
+            return _add_rule(rule_name, merged_rule);
         } else if ((schema_type.is_null() || schema_type == "array") && (schema.contains("items") || schema.contains("prefixItems"))) {
             json items = schema.contains("items") ? schema["items"] : schema["prefixItems"];
             if (items.is_array()) {
