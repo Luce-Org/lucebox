@@ -272,10 +272,14 @@ public:
     int find_entry_id(uint64_t id) const;
     // The snapshot in `path`, checked against its key, `layout_id` and the
     // reading model's identity `salt`; a bad file is rejected (logged).
+    // Empty when the file cannot be used. `unavailable` is set when that is
+    // not the file's doing: it could not be opened, read or given memory this
+    // time, so it may be perfectly good.
     OwnedSnapshot read_file(const std::string & path,
                             const std::vector<int32_t> & prompt_ids,
                             const std::array<uint8_t, 16> & layout_id,
-                            const std::array<uint8_t, 16> & salt);
+                            const std::array<uint8_t, 16> & salt,
+                            bool * unavailable = nullptr);
     static bool write_header(FILE * f, const DiskCacheHeader & hdr);
     static bool read_header(FILE * f, DiskCacheHeader & hdr);
     // The auxiliary blob of the file at `path` (reads only its metadata).
