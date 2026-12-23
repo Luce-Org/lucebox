@@ -96,6 +96,8 @@
 #include <sys/wait.h>
 #include <unistd.h>
 #include <sys/socket.h>
+#include <arpa/inet.h>
+#include <netinet/in.h>
 #else
 #include <io.h>
 #include <process.h>
@@ -19215,6 +19217,50 @@ TEST_CASE(ServerUnitFixture, test_backend_ipc_rejects_file_work_dir) {
 }
 
 #if !defined(_WIN32)
+TEST_CASE(ServerUnitFixture, test_backend_ipc_child_does_not_inherit_parent_fds) {
+    const std::string script = test_tmp_path("luce_test_backend_ipc_fds.sh").string();
+    remove_test_path(script);
+    {
+        std::ofstream out(script);
+        out << "#!/bin/sh\n"
+               "for arg in \"$@\"; do\n"
+               "  case \"$arg\" in --stream-fd=*) fd=\"${arg#--stream-fd=}\" ;; esac\n"
+               "done\n"
+               "eval \"printf '\\\\000\\\\000\\\\000\\\\000' >&$fd\"\n"
+               "exec cat >/dev/null\n";
+    }
+    TEST_ASSERT(chmod(script.c_str(), 0755) == 0);
+
+    // A socket the parent owns before starting the daemon must not be kept
+    // open by the exec'd child after the parent closes its copy.
+    const int listener = ::socket(AF_INET, SOCK_STREAM, 0);
+    TEST_ASSERT(listener >= 0);
+    sockaddr_in addr{};
+    addr.sin_family = AF_INET;
+    addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    addr.sin_port = 0;
+    TEST_ASSERT(::bind(listener, reinterpret_cast<sockaddr *>(&addr), sizeof(addr)) == 0);
+    TEST_ASSERT(::listen(listener, 1) == 0);
+    socklen_t addr_len = sizeof(addr);
+    TEST_ASSERT(::getsockname(listener, reinterpret_cast<sockaddr *>(&addr), &addr_len) == 0);
+
+    BackendIpcLaunchConfig cfg;
+    cfg.bin = script;
+    cfg.payload_path = "/tmp/luce_test_backend_ipc_payload";
+    BackendIpcProcess proc;
+    TEST_ASSERT(proc.start(cfg));
+    ::close(listener);
+
+    const int probe = ::socket(AF_INET, SOCK_STREAM, 0);
+    TEST_ASSERT(probe >= 0);
+    const int bound = ::bind(probe, reinterpret_cast<sockaddr *>(&addr), sizeof(addr));
+    const int bind_errno = errno;
+    ::close(probe);
+    proc.close();
+    remove_test_path(script);
+    TEST_ASSERT_MSG(bound == 0, "daemon kept the parent's listening socket: errno=" + std::to_string(bind_errno));
+}
+
 TEST_CASE(ServerUnitFixture, test_backend_ipc_payload_pipe_round_trip) {
     int payload_pipe[2] = {-1, -1};
     TEST_ASSERT(pipe(payload_pipe) == 0);
