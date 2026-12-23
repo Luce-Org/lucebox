@@ -196,16 +196,57 @@ bool SwapGroup::ask_release(const SwapMember & peer, const std::vector<int> & gp
 int local_http_post(int port, const std::string & path, const std::string & body,
                     std::string & response, int timeout_s) {
     response.clear();
-    const int fd = ::socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
+    constexpr size_t kMaxResponseBytes = 1u << 20;
+    const auto deadline = std::chrono::steady_clock::now() +
+                           std::chrono::seconds(std::max(0, timeout_s));
+    if (timeout_s <= 0) return 0;
+
+    const int fd = ::socket(AF_INET, SOCK_STREAM, 0);
     if (fd < 0) return 0;
+    const int flags = ::fcntl(fd, F_GETFL, 0);
+    if (flags < 0 || ::fcntl(fd, F_SETFL, flags | O_NONBLOCK) != 0) {
+        ::close(fd);
+        return 0;
+    }
+    (void)::fcntl(fd, F_SETFD, FD_CLOEXEC);
+
+    const auto fail = [&]() {
+        response.clear();
+        ::close(fd);
+        return 0;
+    };
+    const auto wait_for = [&](short events) -> int {
+        for (;;) {
+            const auto now = std::chrono::steady_clock::now();
+            if (now >= deadline) return 0;
+            const auto left = std::chrono::duration_cast<std::chrono::milliseconds>(
+                deadline - now).count();
+            pollfd p{fd, events, 0};
+            const int ready = ::poll(&p, 1, (int) std::min<long long>(
+                                                 std::max<long long>(left, 1), 1000));
+            if (ready < 0 && errno == EINTR) continue;
+            if (ready < 0) return -1;
+            if (ready == 0) continue;
+            if (p.revents & (POLLERR | POLLNVAL)) return -1;
+            if (p.revents & (events | POLLHUP)) return 1;
+        }
+    };
+
     sockaddr_in addr{};
     addr.sin_family = AF_INET;
     addr.sin_port = htons((uint16_t) port);
     addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
-    if (::connect(fd, reinterpret_cast<sockaddr *>(&addr), sizeof(addr)) != 0) {
-        ::close(fd);
-        return 0;
+    const int connected = ::connect(fd, reinterpret_cast<sockaddr *>(&addr), sizeof(addr));
+    if (connected != 0) {
+        if (errno != EINPROGRESS && errno != EWOULDBLOCK) return fail();
+        if (wait_for(POLLOUT) <= 0) return fail();
+        int so_error = 0;
+        socklen_t len = sizeof(so_error);
+        if (::getsockopt(fd, SOL_SOCKET, SO_ERROR, &so_error, &len) != 0 || so_error != 0) {
+            return fail();
+        }
     }
+
     std::ostringstream req;
     req << "POST " << path << " HTTP/1.1\r\nHost: 127.0.0.1:" << port
         << "\r\nContent-Type: application/json\r\nContent-Length: " << body.size()
@@ -213,31 +254,34 @@ int local_http_post(int port, const std::string & path, const std::string & body
     const std::string bytes = req.str();
     for (size_t sent = 0; sent < bytes.size();) {
         const ssize_t n = ::send(fd, bytes.data() + sent, bytes.size() - sent, MSG_NOSIGNAL);
-        if (n <= 0) {
-            ::close(fd);
-            return 0;
+        if (n > 0) {
+            sent += (size_t) n;
+            continue;
         }
-        sent += (size_t) n;
+        if (n < 0 && errno == EINTR) continue;
+        if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
+            if (wait_for(POLLOUT) <= 0) return fail();
+            continue;
+        }
+        return fail();
     }
+
     std::string in;
     char buf[4096];
-    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(timeout_s);
-    while (true) {
-        const auto left = std::chrono::duration_cast<std::chrono::milliseconds>(
-            deadline - std::chrono::steady_clock::now()).count();
-        if (left <= 0) {
-            ::close(fd);
-            return 0;
-        }
-        pollfd p{fd, POLLIN, 0};
-        const int ready = ::poll(&p, 1, (int) std::min<long long>(left, 1000));
-        if (ready < 0 && errno == EINTR) continue;
-        if (ready < 0) break;
-        if (ready == 0) continue;
+    for (;;) {
         const ssize_t n = ::recv(fd, buf, sizeof(buf), 0);
-        if (n < 0 && errno == EINTR) continue;
-        if (n <= 0) break;
-        in.append(buf, (size_t) n);
+        if (n > 0) {
+            if (in.size() + (size_t) n > kMaxResponseBytes) return fail();
+            in.append(buf, (size_t) n);
+            continue;
+        }
+        if (n == 0) break;
+        if (errno == EINTR) continue;
+        if (errno == EAGAIN || errno == EWOULDBLOCK) {
+            if (wait_for(POLLIN) <= 0) return fail();
+            continue;
+        }
+        return fail();
     }
     ::close(fd);
     int status = 0;
