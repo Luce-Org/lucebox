@@ -255,6 +255,70 @@ bool SseEmitter::find_tool_start(const std::string & text, size_t & pos) const {
     return find_tool_syntax_start(text, tools_, pos, codec_extra_tool_openers_);
 }
 
+// Cut `text` at the earliest stop sequence that starts in [from, limit).
+bool SseEmitter::cut_at_stop_sequence(std::string & text, size_t from, size_t limit) const {
+    size_t best = std::string::npos;
+    for (const auto & seq : stop_sequences_) {
+        const size_t pos = text.find(seq, from);
+        if (pos < limit && pos < best) best = pos;
+    }
+    if (best == std::string::npos) return false;
+    text.resize(best);
+    return true;
+}
+
+// The text buffered as a possible bare JSON tool call (tool_buffer_ with
+// tool_buffer_fallback_to_content_). A call's arguments are not searched for
+// stop sequences, but most replies that open with "{" are JSON answers: once
+// the first JSON value has closed without being a call, the buffer is content
+// and a stop sequence ends it as it would have without tools. emit_finish
+// covers the replies this cannot settle early (a value that never closes, or
+// one that only stops being a call when more text follows it).
+void SseEmitter::watch_buffered_json_reply() {
+    if (!tool_buffer_fallback_to_content_ || stop_sequences_.empty()) return;
+    if (!leading_json_.closed) {
+        LeadingJson & j = leading_json_;
+        for (; j.pos < tool_buffer_.size() && !j.closed; ++j.pos) {
+            const char c = tool_buffer_[j.pos];
+            if (j.in_string) {
+                if (j.escaped) j.escaped = false;
+                else if (c == '\\') j.escaped = true;
+                else if (c == '"') j.in_string = false;
+            } else if (c == '"') {
+                j.in_string = true;
+            } else if (c == '{' || c == '[') {
+                ++j.depth;
+            } else if (c == '}' || c == ']') {
+                j.closed = --j.depth <= 0;
+            }
+        }
+        if (!j.closed) return;
+        const std::string value = tool_buffer_.substr(0, j.pos);
+        ToolParseResult parsed;
+        if (!chat_codec_ || !chat_codec_->parse_tool_calls(value, tools_, parsed)) {
+            parsed = parse_tool_calls(value, tools_);
+        }
+        tool_buffer_is_content_ = parsed.tool_calls.empty() && parsed.undeclared_tools.empty();
+    }
+    if (!tool_buffer_is_content_) return;
+
+    // Search what is new, up to a tool call that opens in it: from there on
+    // the text is that call's.
+    const size_t overlap = std::max(stop_holdback_, tool_holdback());
+    const size_t from = tool_buffer_stop_scanned_ > overlap ? tool_buffer_stop_scanned_ - overlap : 0;
+    size_t limit = tool_buffer_.size();
+    size_t opener = 0;
+    if (find_tool_start(tool_buffer_.substr(from), opener)) {
+        limit = from + opener;
+        tool_buffer_is_content_ = false;
+    }
+    if (cut_at_stop_sequence(tool_buffer_, from, limit)) {
+        stop_hit_ = true;
+        return;
+    }
+    tool_buffer_stop_scanned_ = limit;
+}
+
 size_t SseEmitter::tool_holdback() const {
     return tool_syntax_holdback(tools_, codec_extra_tool_openers_);
 }
@@ -830,6 +894,7 @@ void SseEmitter::run_window(std::vector<std::string> & out) {
             }
             tool_buffer_ += window_;
             window_.clear();
+            watch_buffered_json_reply();
             break;
         }
 
@@ -3009,6 +3074,8 @@ std::vector<std::string> SseEmitter::emit_finish(int completion_tokens,
             default: break;
             }
         } else if (tool_buffer_fallback_to_content_) {
+            // Not a call after all, so content from its first byte.
+            if (cut_at_stop_sequence(tool_buffer_, 0, tool_buffer_.size())) stop_hit_ = true;
             accumulated_content_ += tool_buffer_;
             emit_content_delta(out, tool_buffer_);
         } else if (!parsed.undeclared_tools.empty()) {

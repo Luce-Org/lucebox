@@ -372,6 +372,19 @@ private:
     std::string  utf8_tail_;
     std::string  tool_buffer_;      // accumulated tool text
     bool         tool_buffer_fallback_to_content_ = false;
+    // A reply that opens with "{" while tools are declared is buffered in
+    // case it is a bare JSON tool call. Where its first JSON value ends is
+    // followed as the text arrives: a value that is not a call makes the
+    // buffer content, and stop sequences apply to content.
+    struct LeadingJson {
+        size_t pos = 0;      // bytes of tool_buffer_ scanned
+        int    depth = 0;
+        bool   in_string = false;
+        bool   escaped = false;
+        bool   closed = false;
+    } leading_json_;
+    bool         tool_buffer_is_content_ = false;
+    size_t       tool_buffer_stop_scanned_ = 0;
     bool         dropped_tool_call_ = false;
     std::vector<std::string> dropped_tool_names_;
     std::string  accumulated_content_;
@@ -488,6 +501,8 @@ private:
     // are not part of the generic XML opener table.
     std::vector<std::string> codec_extra_tool_openers_;
     bool find_tool_start(const std::string & text, size_t & pos) const;
+    void watch_buffered_json_reply();
+    bool cut_at_stop_sequence(std::string & text, size_t from, size_t limit) const;
     size_t tool_holdback() const;
 
     // Longest tool/reasoning opener minus one, retained so an opener split
