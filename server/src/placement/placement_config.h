@@ -85,6 +85,11 @@ inline std::string placement_device_name(const DevicePlacement & device) {
            std::to_string(device.primary_gpu());
 }
 
+// The device parsers replace the devices and leave layer_split_weights alone:
+// the weights belong to --target-layer-split, which may come before or after
+// the device flag. Weights that do not fit the devices are an error
+// (validate_device_placement, check_feature_compatibility), never a silent
+// even split.
 inline bool parse_placement_device(const std::string & value,
                                    DevicePlacement & out) {
     const std::size_t sep = value.find(':');
@@ -110,7 +115,6 @@ inline bool parse_placement_device(const std::string & value,
     out.gpu = static_cast<int>(gpu);
     out.layer_split_backends.clear();
     out.layer_split_gpus.clear();
-    out.layer_split_weights.clear();
     return true;
 }
 
@@ -150,7 +154,6 @@ inline bool parse_placement_device_list(const std::string & value,
     out.layer_split_backends =
         gpus.size() > 1 ? backends : std::vector<PlacementBackend>{};
     out.layer_split_gpus = gpus.size() > 1 ? gpus : std::vector<int>{};
-    out.layer_split_weights.clear();
     return true;
 }
 
