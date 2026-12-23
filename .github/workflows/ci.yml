@@ -891,7 +891,7 @@ jobs:
     needs: [plan]
     if: ${{ !cancelled() && needs.plan.outputs.windows != 'false' }}
     runs-on: windows-2022
-    timeout-minutes: 45
+    timeout-minutes: 60
     env:
       SCCACHE_GHA_ENABLED: "true"
     steps:

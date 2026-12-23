@@ -22088,6 +22088,33 @@ TEST_CASE(ServerUnitFixture, test_eos_at_cap_finishes_as_stop) {
     }
 }
 
+// An unbounded generation cap (-1) must not be reported as a length/max_tokens stop.
+TEST_CASE(ServerUnitFixture, test_nonstream_unbounded_generation_cap_finishes_as_stop) {
+    const GenTimings timings{};
+    CompletionTokenCounts counts;
+    counts.total = counts.content = 1;
+    for (const auto format : {ApiFormat::OPENAI_CHAT, ApiFormat::ANTHROPIC, ApiFormat::RESPONSES}) {
+        ParsedRequest req;
+        req.format = format;
+        GenerateResult result;
+        result.succeed();
+        result.tokens = {0};
+        auto em = make_emitter(format);
+        em.emit_start();
+        em.emit_token("Hello");
+        em.emit_finish(1, nullptr, -1, /*ended_on_eos=*/false);
+        const json body = build_non_streaming_response(
+            req, result, /*generation_cap=*/-1, timings, counts, em, nullptr);
+        if (format == ApiFormat::OPENAI_CHAT) {
+            TEST_ASSERT_MSG(body["choices"][0]["finish_reason"] == "stop", body.dump());
+        } else if (format == ApiFormat::ANTHROPIC) {
+            TEST_ASSERT_MSG(body["stop_reason"] == "end_turn", body.dump());
+        } else {
+            TEST_ASSERT_MSG(body["status"] == "completed", body.dump());
+        }
+    }
+}
+
 // With ignore_eos an end token does not stop the generation, so one on the cap token was cut off.
 TEST_CASE(ServerUnitFixture, test_ignore_eos_at_cap_finishes_as_length) {
     Tokenizer tok;
