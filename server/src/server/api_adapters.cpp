@@ -640,7 +640,9 @@ json build_anthropic_response(
         stop_reason = "max_tokens";
     } else if (emitter.finish_reason() == "tool_calls") {
         stop_reason = "tool_use";
-    } else if (!emitter.stop_hit() && !is_eos && counts.total >= generation_cap) {
+    } else if (emitter.stop_hit()) {
+        stop_reason = "stop_sequence";
+    } else if (!is_eos && counts.total >= generation_cap) {
         stop_reason = "max_tokens";
     } else {
         stop_reason = "end_turn";
@@ -660,6 +662,7 @@ json build_anthropic_response(
         {"model", req.model},
         {"content", content},
         {"stop_reason", stop_reason},
+        {"stop_sequence", emitter.stop_hit() ? json(emitter.matched_stop_sequence()) : json(nullptr)},
         {"usage", usage},
     };
     if (req.thinking_opt_in) {

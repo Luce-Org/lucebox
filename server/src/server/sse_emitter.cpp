@@ -672,6 +672,12 @@ std::vector<std::string> SseEmitter::emit_token(const std::string & raw_piece, b
                     emit_content_delta(out, pre);
                 }
             }
+            for (const auto & seq : stop_sequences_) {
+                if (window_.compare(best, seq.size(), seq) == 0) {
+                    matched_stop_sequence_row_ = seq;
+                    break;
+                }
+            }
             window_.clear();
             stop_hit_ = true;
             return out;
@@ -3173,6 +3179,7 @@ std::vector<std::string> SseEmitter::emit_finish(int completion_tokens,
         }
         const char * stop_reason = degenerate ? "max_tokens"
             : !tool_calls_.empty() ? "tool_use"
+            : stop_hit_ ? "stop_sequence"
             : fr == "length" ? "max_tokens" : "end_turn";
         json anth_usage = {{"output_tokens", completion_tokens}};
         if (timings) {
@@ -3180,7 +3187,8 @@ std::vector<std::string> SseEmitter::emit_finish(int completion_tokens,
         }
         json msg_delta = {
             {"type", "message_delta"},
-            {"delta", {{"stop_reason", stop_reason}, {"stop_sequence", nullptr}}},
+            {"delta", {{"stop_reason", stop_reason},
+                       {"stop_sequence", stop_hit_ ? json(matched_stop_sequence_row_) : json(nullptr)}}},
             {"usage", anth_usage}
         };
         if (thinking_opt_in_) {

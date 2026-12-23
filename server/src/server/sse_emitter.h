@@ -171,6 +171,8 @@ public:
 
     // Check if a stop sequence was hit (signals caller to stop generation).
     bool stop_hit() const { return stop_hit_; }
+    // The matched stop sequence, or empty when none matched.
+    const std::string & matched_stop_sequence() const { return matched_stop_sequence_row_; }
 
     // Whether generation ran into generation_cap (after emit_finish): not
     // ended by EOS or a stop sequence. A reply with tool calls can hit it too.
@@ -399,6 +401,7 @@ private:
     // Stop sequences support
     std::vector<std::string> stop_sequences_;
     size_t       stop_holdback_ = 0;  // max length of any stop sequence
+    std::string  matched_stop_sequence_row_;
     bool         stop_hit_ = false;
     bool         hit_output_cap_ = false;
 
