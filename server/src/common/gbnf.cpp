@@ -16,6 +16,11 @@ namespace {
 // request chooses the numbers.
 constexpr int kMaxRepetitions = 2000;
 
+// The most elements the repetitions of one grammar may add to it. A count
+// within kMaxRepetitions still multiplies: by a count stacked on it, by the
+// length of the item it repeats, and by the number of rules that use one.
+constexpr uint64_t kMaxRepetitionElements = 1u << 22;
+
 // NOTE: assumes valid UTF-8 (but checks for overrun).
 std::pair<uint32_t, const char *> decode_utf8_char(const char * src) {
     static const int lookup[] = { 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 2, 2, 3, 4 };
@@ -92,6 +97,18 @@ const char * parse_int(const char * src) {
         throw std::runtime_error(std::string("expecting integer at ") + src);
     }
     return pos;
+}
+
+// A repetition count as written. One above the bound stops just above it, so
+// a count too large for an int stays "above the bound" and cannot wrap into
+// a small one.
+int parse_count(const char * begin, const char * end) {
+    int count = 0;
+    for (const char * pos = begin; pos < end; pos++) {
+        count = count * 10 + (*pos - '0');
+        if (count > kMaxRepetitions) return kMaxRepetitions + 1;
+    }
+    return count;
 }
 
 std::pair<uint32_t, const char *> parse_char(const char * src) {
@@ -564,6 +581,17 @@ const char * Parser::parse_sequence(const char * src, const std::string & rule_n
             throw std::runtime_error("a repetition count above " + std::to_string(kMaxRepetitions) + " is not supported");
         }
         if (max_times > kMaxRepetitions) max_times = -1;
+        // What the expansion below adds: the item (min_times - 1) more times,
+        // and a rule holding the item for each optional repetition.
+        const uint64_t item = rule.size() - last_sym_start;
+        const uint64_t n_copies = min_times > 1 ? min_times - 1 : 0;
+        const uint64_t n_opt_rules = max_times < 0 ? 1 : std::max(0, max_times - min_times);
+        const uint64_t added = item * n_copies + (item + 3) * n_opt_rules;
+        if (added > kMaxRepetitionElements - repetition_elements) {
+            throw std::runtime_error("repetitions expand the grammar beyond " +
+                                     std::to_string(kMaxRepetitionElements) + " elements");
+        }
+        repetition_elements += added;
         Rule prev_rule(rule.begin() + last_sym_start, rule.end());
         if (min_times == 0) {
             rule.resize(last_sym_start);
@@ -662,7 +690,7 @@ const char * Parser::parse_sequence(const char * src, const std::string & rule_n
             pos = parse_space(pos + 1, is_nested);
             if (!is_digit_char(*pos)) throw std::runtime_error(std::string("expecting an int at ") + pos);
             const char * int_end = parse_int(pos);
-            const int min_times = std::stoul(std::string(pos, int_end - pos));
+            const int min_times = parse_count(pos, int_end);
             pos = parse_space(int_end, is_nested);
 
             int max_times = -1;
@@ -673,7 +701,7 @@ const char * Parser::parse_sequence(const char * src, const std::string & rule_n
                 pos = parse_space(pos + 1, is_nested);
                 if (is_digit_char(*pos)) {
                     const char * max_end = parse_int(pos);
-                    max_times = std::stoul(std::string(pos, max_end - pos));
+                    max_times = parse_count(pos, max_end);
                     pos = parse_space(max_end, is_nested);
                 }
                 if (*pos != '}') throw std::runtime_error(std::string("expecting '}' at ") + pos);
@@ -713,6 +741,7 @@ const char * Parser::parse_rule(const char * src) {
 }
 
 bool Parser::parse(const char * src) {
+    repetition_elements = 0;
     try {
         const char * pos = parse_space(src, true);
         while (*pos) pos = parse_rule(pos);

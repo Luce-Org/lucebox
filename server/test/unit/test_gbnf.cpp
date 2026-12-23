@@ -313,3 +313,39 @@ TEST_CASE(GbnfUtf8Fixture, gbnf_repetition_counts_are_bounded) {
     const auto schema = nlohmann::ordered_json::parse(R"({"type": "string", "maxLength": 2000000000})");
     CHECK(compile(json_schema_to_grammar(schema))->rules().size() < 64);
 }
+
+// A count within the bound still multiplies: by a count stacked on it, by the
+// length of the item it repeats, and by the number of rules that use one.
+TEST_CASE(GbnfUtf8Fixture, gbnf_repetition_expansion_is_bounded) {
+    const auto refused = [](const std::string & grammar) {
+        std::string error;
+        return !gbnf::Matcher::compile(grammar, "root", error) &&
+               error.find("repetitions expand the grammar") != std::string::npos;
+    };
+    CHECK(refused("root ::= \"a\"{2000}{2000}{3}\n"));
+    CHECK(refused("root ::= \"" + std::string(3000, 'a') + "\"{2000}\n"));
+    CHECK(refused("root ::= \"" + std::string(3000, 'a') + "\"{0,2000}\n"));
+    std::string many = "root ::= r0\n";
+    for (int i = 0; i < 3000; i++) many += "r" + std::to_string(i) + " ::= \"a\"{2000}\n";
+    CHECK(refused(many));
+
+    // Stacked counts that stay small mean what they say.
+    CHECK(fed("root ::= \"a\"{20}{30}\n", { std::string(600, 'a') })->can_end());
+    CHECK(fed("root ::= \"a\"{20}{30}\n", { std::string(599, 'a') })->can_end() == false);
+    CHECK(fed("root ::= \"a\"{20}{30}\n", { std::string(601, 'a') })->dead());
+    // So does a group, which is repeated by reference.
+    auto grouped = fed("root ::= (\"a\"{2000}){2000}\n", { std::string(4000, 'a') });
+    CHECK(!grouped->dead() && !grouped->can_end());
+
+    // A count too large for an int is above the bound like any other.
+    std::string error;
+    CHECK(!gbnf::Matcher::compile("root ::= \"a\"{4294967297}\n", "root", error));
+    CHECK(error.find("repetition count") != std::string::npos);
+    CHECK(!gbnf::Matcher::compile("root ::= \"a\"{2147483649}\n", "root", error));
+    CHECK(!gbnf::Matcher::compile("root ::= \"a\"{99999999999999999999999}\n", "root", error));
+    for (const char * grammar : { "root ::= \"a\"{3,4294967298}\n", "root ::= \"a\"{3,99999999999999999999999}\n" }) {
+        CHECK(fed(grammar, { "aa" })->can_end() == false);
+        auto open = fed(grammar, { std::string(5000, 'a') });
+        CHECK(!open->dead() && open->can_end());
+    }
+}
