@@ -200,6 +200,44 @@ void test_feature_gate_validates_target_split_topology() {
         two_boundaries, "qwen35", PlacementBackend::Cuda).empty());
 }
 
+// The CLI applies flags in argv order, so --target-layer-split may already
+// be stored when a device flag is parsed into the same placement.
+void test_feature_gate_layer_split_weights_survive_device_flags() {
+    const std::vector<double> weights = {1.0, 3.0};
+
+    BackendArgs split;
+    split.model_path = "/nonexistent/model.gguf";
+    split.device.layer_split_weights = weights;
+    CHECK(parse_placement_device_list("cuda:0,cuda:1", split.device));
+    CHECK(split.device.layer_split_weights == weights);
+    CHECK(gate_result(split, "qwen35", PlacementBackend::Cuda).empty());
+
+    // Weights that no longer match the devices are refused, not replaced by
+    // an even split.
+    BackendArgs three = split;
+    CHECK(parse_placement_device_list(
+        "cuda:0,cuda:1,cuda:2", three.device));
+    CHECK(three.device.layer_split_weights == weights);
+    CHECK(gate_result(three, "qwen35", PlacementBackend::Cuda)
+              .find("layer_split_weights size") != std::string::npos);
+
+    // A single target device reports the unusable flag in either order.
+    for (const char * device : {"cuda:0", "cuda:1"}) {
+        BackendArgs single;
+        single.model_path = "/nonexistent/model.gguf";
+        single.device.layer_split_weights = weights;
+        CHECK(parse_placement_device(device, single.device));
+        CHECK(single.device.layer_split_weights == weights);
+        CHECK(gate_result(single, "qwen35", PlacementBackend::Cuda) ==
+              "--target-layer-split requires --target-devices");
+
+        BackendArgs list = single;
+        CHECK(parse_placement_device_list(device, list.device));
+        CHECK(gate_result(list, "qwen35", PlacementBackend::Cuda) ==
+              "--target-layer-split requires --target-devices");
+    }
+}
+
 void test_feature_gate_tensor_parallel_requirements() {
     BackendArgs valid;
     valid.model_path = "/nonexistent/model.gguf";
@@ -1136,6 +1174,7 @@ TEST_CASE(FeatureGateFixture, feature_gate_suite) {
     test_feature_gate_pflash_requires_drafter_and_supported_arch();
     test_feature_gate_ds4_pflash_rejects_layer_split();
     test_feature_gate_validates_target_split_topology();
+    test_feature_gate_layer_split_weights_survive_device_flags();
     test_feature_gate_tensor_parallel_requirements();
     test_feature_gate_ds4_prefill_requires_deepseek4();
     test_feature_gate_approximate_ds4_prefill_requires_local_hip();
