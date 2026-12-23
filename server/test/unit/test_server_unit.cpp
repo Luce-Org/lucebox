@@ -4585,6 +4585,49 @@ TEST_CASE(ServerUnitFixture, test_emitter_function_call_tool_buffer_detection) {
     TEST_ASSERT(em.accumulated_text().find("bash") == std::string::npos);
 }
 
+// The JSON form of a call inside <tool_call>...</tool_call> (Hermes and
+// Qwen 2.5 write it so) is one call, wrapper included: none of it is reply
+// text for the client to show and send back as the assistant's words.
+TEST_CASE(ServerUnitFixture, test_emitter_json_tool_call_wrapper_does_not_leak) {
+    const std::string call = "{\"name\": \"bash\", \"arguments\": {\"command\": \"ls -la\"}}";
+    struct Shape { std::string text; size_t calls; std::string content; };
+    const std::vector<Shape> shapes = {
+        {"<tool_call>\n" + call + "\n</tool_call>", 1, ""},
+        {"<tool_call>" + call + "</tool_call>", 1, ""},
+        {"<tool_call>\n" + call, 1, ""},  // cut off before the close
+        {"<tool_call>\n" + call + "\n</tool_call>\n<tool_call>\n" + call + "\n</tool_call>", 2, ""},
+        {"<tool_call>\n" + call + "\n" + call + "\n</tool_call>", 2, ""},
+        {"I'll list the files.\n\n<tool_call>\n" + call + "\n</tool_call>", 1, "I'll list the files."},
+    };
+    const auto trimmed = [](std::string text) {
+        const size_t first = text.find_first_not_of(" \t\r\n");
+        if (first == std::string::npos) return std::string();
+        return text.substr(first, text.find_last_not_of(" \t\r\n") - first + 1);
+    };
+    for (ApiFormat fmt : {ApiFormat::OPENAI_CHAT, ApiFormat::ANTHROPIC, ApiFormat::RESPONSES}) {
+        for (const auto & shape : shapes) {
+            auto em = make_emitter(fmt, bash_tools());
+            em.emit_start();
+            for (size_t i = 0; i < shape.text.size(); i += 7) em.emit_token(shape.text.substr(i, 7));
+            em.emit_finish(40);
+            TEST_ASSERT_MSG(em.tool_calls().size() == shape.calls, shape.text.c_str());
+            for (const auto & tc : em.tool_calls()) {
+                TEST_ASSERT(tc.name == "bash");
+                TEST_ASSERT(json::parse(tc.arguments)["command"] == "ls -la");
+            }
+            TEST_ASSERT_MSG(trimmed(em.accumulated_text()) == shape.content,
+                            (shape.text + " left " + em.accumulated_text()).c_str());
+        }
+    }
+    const auto wrapped = parse_tool_calls("<tool_call>\n" + call + "\n</tool_call>", bash_tools());
+    TEST_ASSERT(wrapped.tool_calls.size() == 1 && wrapped.cleaned_text.empty());
+    // Only a wrapper that holds nothing but the call goes with it.
+    const auto prose = parse_tool_calls("<tool_call> is the tag; then " + call + " runs it", bash_tools());
+    TEST_ASSERT(prose.tool_calls.size() == 1);
+    TEST_ASSERT(prose.cleaned_text.find("<tool_call> is the tag; then") != std::string::npos);
+    TEST_ASSERT(prose.cleaned_text.find("runs it") != std::string::npos);
+}
+
 TEST_CASE(ServerUnitFixture, test_emitter_bare_function_json_tool_buffer_detection) {
     // When the emitter sees <function>, it should buffer and parse tools.
     auto em = make_emitter(ApiFormat::OPENAI_CHAT, bash_tools());

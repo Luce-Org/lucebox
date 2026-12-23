@@ -2318,12 +2318,17 @@ static ToolParseResult parse_tool_calls_on_this_stack(const std::string & raw_te
             // Parse the exact brace-balanced substring.
             std::string json_str = text.substr(start, end_pos - start);
             json obj2 = json::parse(json_str, nullptr, false);
+            // A JSON call may sit in a <tool_call> wrapper (the Hermes and
+            // Qwen 2.5 form). The wrapper belongs to the call, as it does
+            // around the XML forms, or it is left behind as reply text.
+            const size_t call_start = include_preceding_tool_call_open(text, start);
+            const size_t call_end = include_following_tool_call_close(text, end_pos);
             if (obj2.is_discarded()) {
                 std::string name;
                 std::string raw_args;
                 if (extract_raw_json_tool_fallback(json_str, name, raw_args)) {
                     if (tool_allowed(tools, name)) {
-                        add_call(name, json::object(), start, end_pos, raw_args);
+                        add_call(name, json::object(), call_start, call_end, raw_args);
                         cursor = end_pos;
                         continue;
                     }
@@ -2337,7 +2342,7 @@ static ToolParseResult parse_tool_calls_on_this_stack(const std::string & raw_te
             json args;
             std::string raw_args;
             if (parse_json_tool_call(obj2, name, args, raw_args)) {
-                add_call(name, args, start, end_pos, raw_args);
+                add_call(name, args, call_start, call_end, raw_args);
             } else if (span_covers_non_ws(text, start, end_pos) &&
                        parse_single_tool_arg_object(obj2, tools, name, args)) {
                 add_call(name, args, start, end_pos);
