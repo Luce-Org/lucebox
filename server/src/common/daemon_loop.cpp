@@ -10,12 +10,14 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <cinttypes>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <iostream>
+#include <new>
 #include <sstream>
 #include <string>
 #include <vector>
@@ -152,34 +154,76 @@ static void emit_generate_error(const GenerateResult & result) {
 }
 
 // Read a prompt file: raw int32 stream (file size implies token count).
-static std::vector<int32_t> read_uncounted_i32(const std::string & path) {
+std::vector<int32_t> daemon_detail::read_uncounted_i32_file(const std::string & path) {
     std::ifstream f(path, std::ios::binary | std::ios::ate);
     if (!f) return {};
-    const auto sz = (size_t)f.tellg();
-    f.seekg(0);
-    std::vector<int32_t> ids(sz / sizeof(int32_t));
-    if (!ids.empty()) {
-        f.read(reinterpret_cast<char *>(ids.data()),
-               (std::streamsize)ids.size() * sizeof(int32_t));
-        if (!f) return {};
+    const std::streampos end = f.tellg();
+    if (end < std::streampos(0)) return {};
+    const uint64_t bytes = static_cast<uint64_t>(end);
+    if (bytes % sizeof(int32_t) != 0) {
+        std::fprintf(stderr, "[daemon] invalid prompt file %s: size %" PRIu64 " is not a multiple of 4\n",
+                     path.c_str(), bytes);
+        return {};
     }
-    return ids;
+    try {
+        std::vector<int32_t> ids((size_t)(bytes / sizeof(int32_t)));
+        if (!ids.empty()) {
+            f.seekg(0, std::ios::beg);
+            if (!f) return {};
+            f.read(reinterpret_cast<char *>(ids.data()),
+                   (std::streamsize)ids.size() * sizeof(int32_t));
+            if (!f) return {};
+        }
+        return ids;
+    } catch (const std::bad_alloc &) {
+        std::fprintf(stderr, "[daemon] prompt file %s too large to allocate (%" PRIu64 " bytes)\n",
+                     path.c_str(), bytes);
+        return {};
+    }
 }
 
 // Read a prompt file with uint32 length prefix + N int32 token IDs.
-static std::vector<int32_t> read_counted_i32(const std::string & path) {
-    std::ifstream f(path, std::ios::binary);
+std::vector<int32_t> daemon_detail::read_counted_i32_file(const std::string & path) {
+    std::ifstream f(path, std::ios::binary | std::ios::ate);
     if (!f) return {};
+    const std::streampos end = f.tellg();
+    if (end < std::streampos(sizeof(uint32_t))) {
+        std::fprintf(stderr, "[daemon] invalid counted prompt file %s: truncated header\n",
+                     path.c_str());
+        return {};
+    }
+    const uint64_t file_bytes = static_cast<uint64_t>(end);
+    if ((file_bytes - sizeof(uint32_t)) % sizeof(int32_t) != 0) {
+        std::fprintf(stderr, "[daemon] invalid counted prompt file %s: payload size %" PRIu64 " is not a multiple of 4\n",
+                     path.c_str(), file_bytes - sizeof(uint32_t));
+        return {};
+    }
     uint32_t n = 0;
+    f.seekg(0, std::ios::beg);
+    if (!f) return {};
     f.read(reinterpret_cast<char *>(&n), sizeof(n));
     if (!f) return {};
-    std::vector<int32_t> ids((size_t)n);
-    if (n > 0) {
-        f.read(reinterpret_cast<char *>(ids.data()),
-               (std::streamsize)ids.size() * sizeof(int32_t));
-        if (!f) return {};
+    // The declared count must match the bytes actually in the file before it
+    // can size an allocation.
+    const uint64_t available = (file_bytes - sizeof(uint32_t)) / sizeof(int32_t);
+    if (static_cast<uint64_t>(n) != available) {
+        std::fprintf(stderr, "[daemon] invalid counted prompt file %s: declared %" PRIu32 " tokens, file has %" PRIu64 "\n",
+                     path.c_str(), n, available);
+        return {};
     }
-    return ids;
+    try {
+        std::vector<int32_t> ids((size_t)n);
+        if (n > 0) {
+            f.read(reinterpret_cast<char *>(ids.data()),
+                   (std::streamsize)ids.size() * sizeof(int32_t));
+            if (!f) return {};
+        }
+        return ids;
+    } catch (const std::bad_alloc &) {
+        std::fprintf(stderr, "[daemon] counted prompt file %s too large to allocate (%" PRIu32 " tokens)\n",
+                     path.c_str(), n);
+        return {};
+    }
 }
 
 static bool write_counted_i32(const std::string & path,
@@ -329,7 +373,7 @@ int run_daemon(ModelBackend & backend, const DaemonLoopArgs & args) {
                 std::printf("err bad_args\n"); std::fflush(stdout);
                 continue;
             }
-            auto prompt = read_counted_i32(in_path);
+            auto prompt = daemon_detail::read_counted_i32_file(in_path);
             if (prompt.empty()) {
                 std::printf("err empty_prompt\n"); std::fflush(stdout);
                 continue;
@@ -378,7 +422,7 @@ int run_daemon(ModelBackend & backend, const DaemonLoopArgs & args) {
                 io.emit(-1);
                 continue;
             }
-            auto prompt = read_uncounted_i32(in_path);
+            auto prompt = daemon_detail::read_uncounted_i32_file(in_path);
             if (prompt.empty()) {
                 std::printf("err empty_prompt\n"); std::fflush(stdout);
                 io.emit(-1);
@@ -426,7 +470,7 @@ int run_daemon(ModelBackend & backend, const DaemonLoopArgs & args) {
                 std::printf("err no_stream_fd\n"); std::fflush(stdout);
                 continue;
             }
-            auto prompt = read_uncounted_i32(in_path);
+            auto prompt = daemon_detail::read_uncounted_i32_file(in_path);
             if (prompt.empty()) {
                 std::printf("err empty_prompt\n"); std::fflush(stdout);
                 io.emit(-1);

@@ -11,7 +11,17 @@
 
 #include "model_backend.h"
 
+#include <string>
+#include <vector>
+
 namespace luce::common {
+
+namespace daemon_detail {
+// Prompt file readers used by run_daemon(); reject malformed sizes before
+// allocating from untrusted file contents.
+std::vector<int32_t> read_counted_i32_file(const std::string & path);
+std::vector<int32_t> read_uncounted_i32_file(const std::string & path);
+}  // namespace daemon_detail
 
 struct DaemonLoopArgs {
     int stream_fd = -1;
