@@ -9275,6 +9275,41 @@ TEST_CASE(ServerUnitFixture, test_bailingmoe3_render_official_role_format) {
         "<role>ASSISTANT</role>\n<think></think>");
 }
 
+// Chat Completions' "developer" role is the system role: the instructions a
+// client sends under it reach the model, first in the conversation or later.
+TEST_CASE(ServerUnitFixture, test_builtin_templates_render_developer_as_system) {
+    const std::string tools =
+        R"([{"type":"function","function":{"name":"weather","parameters":{"type":"object"}}}])";
+    for (ChatFormat format : {ChatFormat::LAGUNA, ChatFormat::BAILINGMOE3}) {
+        for (const std::string & tools_json : {std::string(), tools}) {
+            for (bool thinking : {false, true}) {
+                const auto render = [&](const char * role) {
+                    const std::vector<ChatMessage> msgs = {
+                        {role, "Answer only in French.", ""},
+                        {"user", "hi", ""},
+                        {"assistant", "Bonjour.", ""},
+                        {role, "From now on, answer in German.", ""},
+                        {"user", "and now?", ""},
+                    };
+                    return render_chat_template(msgs, format, /*add_generation_prompt=*/true,
+                                                thinking, tools_json);
+                };
+                const std::string as_developer = render("developer");
+                TEST_ASSERT_MSG(as_developer.find("Answer only in French.") != std::string::npos,
+                                as_developer.c_str());
+                TEST_ASSERT_MSG(as_developer.find("From now on, answer in German.") != std::string::npos,
+                                as_developer.c_str());
+                TEST_ASSERT_MSG(as_developer == render("system"), as_developer.c_str());
+            }
+        }
+    }
+    // Laguna has a default system prompt, which the client's replaces.
+    const std::string laguna = render_chat_template(
+        {{"developer", "Answer only in French.", ""}, {"user", "hi", ""}}, ChatFormat::LAGUNA,
+        /*add_generation_prompt=*/true, /*enable_thinking=*/false, "");
+    TEST_ASSERT_MSG(laguna.find("made by Poolside") == std::string::npos, laguna.c_str());
+}
+
 TEST_CASE(ServerUnitFixture, test_bailingmoe3_render_thinking_and_tools) {
     const std::vector<ChatMessage> msgs = {
         {"system", "Be concise.", ""},
