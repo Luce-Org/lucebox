@@ -118,6 +118,92 @@ TEST_CASE(OutputConstraintFixture, schema_grammar_accepts_documents_and_rejects_
     CHECK(!matches(grammar, "```json\n{\"a\": 1}\n```"));  // fenced
 }
 
+// Each $ref is its own rule, whatever its last path segment is called.
+TEST_CASE(OutputConstraintFixture, schema_grammar_gives_each_ref_its_own_rule) {
+    const auto grammar_of = [](const char * text) {
+        return http_detail::output_constraint_grammar(nlohmann::ordered_json::parse(text), {});
+    };
+
+    // Two references that both end in "items" (zod-to-json-schema writes a
+    // reused schema as the path to its first use).
+    const std::string paths = grammar_of(R"({
+        "type": "object",
+        "properties": {
+            "tags": {"type": "array", "items": {
+                "type": "object", "properties": {"label": {"type": "string"}},
+                "required": ["label"], "additionalProperties": false}},
+            "people": {"type": "array", "items": {
+                "type": "object", "properties": {"id": {"type": "integer"}},
+                "required": ["id"], "additionalProperties": false}},
+            "moreTags": {"type": "array", "items": {"$ref": "#/properties/tags/items"}},
+            "morePeople": {"type": "array", "items": {"$ref": "#/properties/people/items"}}
+        },
+        "required": ["tags", "people", "moreTags", "morePeople"],
+        "additionalProperties": false
+    })");
+    CHECK(matches(paths, R"({"tags": [], "people": [], "moreTags": [{"label": "a"}], "morePeople": [{"id": 1}]})"));
+    CHECK(!matches(paths, R"({"tags": [], "people": [], "moreTags": [{"label": "a"}], "morePeople": [{"label": "b"}]})"));
+    CHECK(!matches(paths, R"({"tags": [], "people": [], "moreTags": [{"id": 1}], "morePeople": [{"id": 1}]})"));
+
+    // A definition named like a built-in rule is still the definition.
+    const std::string builtin = grammar_of(R"({
+        "type": "object",
+        "properties": {"price": {"type": "number"}, "phone": {"$ref": "#/$defs/number"}},
+        "required": ["price", "phone"],
+        "$defs": {"number": {
+            "type": "object",
+            "properties": {"country": {"type": "string"}, "digits": {"type": "string"}},
+            "required": ["country", "digits"]}}
+    })");
+    CHECK(matches(builtin, R"({"price": 1.5, "phone": {"country": "US", "digits": "555"}})"));
+    CHECK(!matches(builtin, R"({"price": 1.5, "phone": 42})"));
+
+    const std::string space = grammar_of(R"({
+        "type": "object",
+        "properties": {"where": {"$ref": "#/$defs/space"}},
+        "required": ["where"],
+        "$defs": {"space": {"enum": ["indoor", "outdoor"]}}
+    })");
+    CHECK(matches(space, R"({"where": "indoor"})"));
+    CHECK(!matches(space, R"({"where": })"));
+}
+
+// A recursive reference is given the rule's name before the rule exists, so
+// it has to be the name the rule ends up with.
+TEST_CASE(OutputConstraintFixture, schema_grammar_names_recursive_refs_as_their_rules) {
+    // Tree[int].model_json_schema() from Pydantic 2: the definition's name
+    // is not a valid rule name as written.
+    const std::string tree = http_detail::output_constraint_grammar(nlohmann::ordered_json::parse(R"({
+        "$defs": {"Tree_int_": {
+            "properties": {
+                "value": {"title": "Value", "type": "integer"},
+                "children": {"default": [], "items": {"$ref": "#/$defs/Tree_int_"},
+                             "title": "Children", "type": "array"}
+            },
+            "required": ["value"],
+            "title": "Tree[int]",
+            "type": "object"
+        }},
+        "$ref": "#/$defs/Tree_int_"
+    })"), {});
+    CHECK(compile(tree) != nullptr);
+    CHECK(matches(tree, R"({"value": 1})"));
+    CHECK(matches(tree, R"({"value": 1, "children": [{"value": 2, "children": [{"value": 3}]}, {"value": 4}]})"));
+    CHECK(!matches(tree, R"({"value": 1, "children": [{"children": []}]})"));
+
+    // A recursive definition named like a built-in rule.
+    const std::string value = http_detail::output_constraint_grammar(nlohmann::ordered_json::parse(R"({
+        "$ref": "#/$defs/value",
+        "$defs": {"value": {
+            "type": "object",
+            "properties": {"v": {"type": "integer"}, "next": {"$ref": "#/$defs/value"}},
+            "required": ["v"]}}
+    })"), {});
+    CHECK(compile(value) != nullptr);
+    CHECK(matches(value, R"({"v": 1, "next": {"v": 2}})"));
+    CHECK(!matches(value, R"({"v": 1, "next": "text"})"));
+}
+
 TEST_CASE(OutputConstraintFixture, integer_bounds_keep_decimal_width_and_sign) {
     using Schema = nlohmann::ordered_json;
     struct Range {

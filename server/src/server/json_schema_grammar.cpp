@@ -600,15 +600,45 @@ public:
         return out.str();
     }
 
+    // The rule of each $ref, by the whole reference: two references that end
+    // in the same path segment are two rules.
+    std::unordered_map<std::string, std::string> _ref_rules;
+    std::unordered_set<std::string> _ref_rule_names;
+    std::unordered_set<std::string> _ref_rules_named_early;
+
     std::string _resolve_ref(const std::string & ref) {
-        std::string ref_name = ref.substr(ref.find_last_of('/') + 1);
-        if (_rules.find(ref_name) == _rules.end() && _refs_being_resolved.find(ref) == _refs_being_resolved.end()) {
-            _refs_being_resolved.insert(ref);
-            json resolved = _refs[ref];
-            ref_name = visit(resolved, ref_name);
-            _refs_being_resolved.erase(ref);
+        const auto known = _ref_rules.find(ref);
+        if (known != _ref_rules.end()) {
+            if (_refs_being_resolved.find(ref) != _refs_being_resolved.end()) {
+                _ref_rules_named_early.insert(known->second);
+            }
+            return known->second;
         }
-        return ref_name;
+        // A recursive reference is given the rule's name before the rule
+        // exists, so settle now on the name the rule will be stored under:
+        // valid, not a built-in rule, and not in use.
+        std::string base = regex_replace(ref.substr(ref.find_last_of('/') + 1), INVALID_RULE_CHARS_RE, "-");
+        if (base.empty()) {
+            base = "ref";
+        }
+        if (is_reserved_name(base)) {
+            base += "-";
+        }
+        std::string name = base;
+        for (int i = 0; _rules.find(name) != _rules.end() || _ref_rule_names.find(name) != _ref_rule_names.end(); i++) {
+            name = base + std::to_string(i);
+        }
+        _ref_rule_names.insert(name);
+        _ref_rules[ref] = name;
+        _refs_being_resolved.insert(ref);
+        json resolved = _refs[ref];
+        const std::string rule = visit(resolved, name);
+        _refs_being_resolved.erase(ref);
+        if (rule != name && _ref_rules_named_early.find(name) != _ref_rules_named_early.end()) {
+            _errors.push_back("Recursive $ref " + ref + " did not resolve to its own rule");
+        }
+        _ref_rules[ref] = rule;
+        return rule;
     }
 
     std::string _build_object_rule(
