@@ -306,7 +306,17 @@ bool prepare_request_images(const nlohmann::json & messages,
         normalized = std::move(prepared);
         images = std::move(extracted);
     } else {
-        normalized = messages;
+        // No image part can come in here, but the text goes through the same
+        // chat codec: a marker left in it becomes an image slot the request
+        // has no image for, and the backend refuses the prompt.
+        nlohmann::json prepared = messages;
+        try {
+            if (!policy.placeholder.empty()) neutralize_placeholders(prepared, policy.placeholder);
+        } catch (const std::exception & e) {
+            error = e.what();
+            return false;
+        }
+        normalized = std::move(prepared);
     }
     return true;
 }
