@@ -3,16 +3,19 @@
 #include "backend_ipc.h"
 #include "io_utils.h"
 
+#include <chrono>
 #include <cstdint>
 #include <cstring>
 #include <cstdio>
 #include <cstdlib>
 #include <string>
+#include <thread>
 #include <vector>
 
 #if !defined(_WIN32)
 #  include <cerrno>
 #  include <fcntl.h>
+#  include <signal.h>
 #  include <sys/mman.h>
 #  include <sys/stat.h>
 #  include <sys/wait.h>
@@ -211,7 +214,35 @@ bool BackendIpcProcess::start(const BackendIpcLaunchConfig & cfg) {
     int32_t status = -1;
     if (!read_exact_fd(stream_fd_, &status, sizeof(status)) || status != 0) {
         int child_status = 0;
-        const pid_t exited = ::waitpid(pid_, &child_status, WNOHANG);
+        const auto wait_nohang = [&]() {
+            pid_t result;
+            do {
+                result = ::waitpid(pid_, &child_status, WNOHANG);
+            } while (result < 0 && errno == EINTR);
+            return result;
+        };
+        pid_t exited = wait_nohang();
+        if (exited == 0) {
+            // The child reported failure (or closed the status pipe) but did
+            // not exit. Stop it before close() waits for it, so a stuck daemon
+            // cannot hang startup forever in blocking waitpid().
+            ::kill(pid_, SIGTERM);
+            const auto term_deadline = std::chrono::steady_clock::now() + std::chrono::seconds(1);
+            while (std::chrono::steady_clock::now() < term_deadline) {
+                exited = wait_nohang();
+                if (exited != 0) break;
+                std::this_thread::sleep_for(std::chrono::milliseconds(10));
+            }
+            if (exited == 0) {
+                ::kill(pid_, SIGKILL);
+                const auto kill_deadline = std::chrono::steady_clock::now() + std::chrono::seconds(1);
+                while (std::chrono::steady_clock::now() < kill_deadline) {
+                    exited = wait_nohang();
+                    if (exited != 0) break;
+                    std::this_thread::sleep_for(std::chrono::milliseconds(10));
+                }
+            }
+        }
         if (exited == pid_) {
             if (WIFEXITED(child_status)) {
                 std::fprintf(stderr,
@@ -228,7 +259,15 @@ bool BackendIpcProcess::start(const BackendIpcLaunchConfig & cfg) {
             }
             pid_ = -1;
         } else {
+            if (exited == 0) {
+                std::fprintf(stderr,
+                             "backend-ipc daemon did not exit after SIGKILL; detaching pid=%d\n",
+                             (int) pid_);
+            }
             std::fprintf(stderr, "backend-ipc daemon did not become ready (status=%d)\n", status);
+            // Do not let close() block in waitpid() on a child that is not
+            // reapable here (for example one stuck in uninterruptible sleep).
+            pid_ = -1;
         }
         close();
         return false;
