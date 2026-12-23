@@ -388,28 +388,90 @@ std::vector<Candidate> reject_for_stack(const Rules & rules, const Stack & stack
     return rejects;
 }
 
+// A rule can produce the empty string when it has an empty alternative, or an
+// alternative consisting only of rule references that can produce the empty
+// string. Propagate that through rule references to a fixed point before the
+// left-recursion walk. A worklist over reverse references avoids rescanning
+// every rule each time another rule becomes nullable.
+void compute_nullable_rules(const Rules & rules, std::vector<bool> & rules_may_be_empty) {
+    const size_t n_rules = rules.size();
+    rules_may_be_empty.assign(n_rules, false);
+
+    std::vector<std::vector<std::vector<uint32_t>>> ref_alternatives(n_rules);
+    std::vector<std::vector<uint32_t>> dependents(n_rules);
+    std::vector<size_t> worklist;
+
+    for (size_t rule_index = 0; rule_index < n_rules; ++rule_index) {
+        std::vector<uint32_t> refs;
+        bool only_refs = true;
+        const auto finish_alternative = [&]() {
+            if (only_refs) {
+                if (refs.empty()) {
+                    if (!rules_may_be_empty[rule_index]) {
+                        rules_may_be_empty[rule_index] = true;
+                        worklist.push_back(rule_index);
+                    }
+                } else {
+                    ref_alternatives[rule_index].push_back(refs);
+                }
+            }
+            refs.clear();
+            only_refs = true;
+        };
+        for (const Element & elem : rules[rule_index]) {
+            if (is_end_of_sequence(&elem)) {
+                finish_alternative();
+            } else if (only_refs && elem.type == ElementType::RULE_REF) {
+                refs.push_back(elem.value);
+            } else {
+                only_refs = false;
+            }
+        }
+    }
+
+    for (size_t rule_index = 0; rule_index < n_rules; ++rule_index) {
+        for (const auto & alt : ref_alternatives[rule_index]) {
+            for (uint32_t ref : alt) {
+                if (ref < n_rules) dependents[ref].push_back(rule_index);
+            }
+        }
+    }
+    for (auto & deps : dependents) {
+        std::sort(deps.begin(), deps.end());
+        deps.erase(std::unique(deps.begin(), deps.end()), deps.end());
+    }
+
+    while (!worklist.empty()) {
+        const size_t changed_rule = worklist.back();
+        worklist.pop_back();
+        for (size_t dependent : dependents[changed_rule]) {
+            if (rules_may_be_empty[dependent]) continue;
+            for (const auto & alt : ref_alternatives[dependent]) {
+                bool nullable = true;
+                for (uint32_t ref : alt) {
+                    if (ref >= n_rules || !rules_may_be_empty[ref]) {
+                        nullable = false;
+                        break;
+                    }
+                }
+                if (nullable) {
+                    rules_may_be_empty[dependent] = true;
+                    worklist.push_back(dependent);
+                    break;
+                }
+            }
+        }
+    }
+}
+
 bool detect_left_recursion(const Rules & rules, size_t rule_index,
                            std::vector<bool> & rules_visited,
                            std::vector<bool> & rules_in_progress,
-                           std::vector<bool> & rules_may_be_empty) {
+                           const std::vector<bool> & rules_may_be_empty) {
     if (rules_in_progress[rule_index]) return true;
     rules_in_progress[rule_index] = true;
 
     const Rule & rule = rules[rule_index];
-
-    // Can the rule produce the empty string?
-    bool at_rule_start = true;
-    for (size_t i = 0; i < rule.size(); i++) {
-        if (is_end_of_sequence(&rule[i])) {
-            if (at_rule_start) {
-                rules_may_be_empty[rule_index] = true;
-                break;
-            }
-            at_rule_start = true;
-        } else {
-            at_rule_start = false;
-        }
-    }
 
     // Recurse into leftmost nonterminals (or next-leftmost while the previous
     // nonterminal may be empty).
@@ -769,6 +831,7 @@ std::unique_ptr<Matcher> Matcher::compile(const std::string & text,
     std::vector<bool> rules_visited(n_rules);
     std::vector<bool> rules_in_progress(n_rules);
     std::vector<bool> rules_may_be_empty(n_rules);
+    compute_nullable_rules(parser.rules, rules_may_be_empty);
     for (size_t i = 0; i < n_rules; i++) {
         if (rules_visited[i]) continue;
         if (detect_left_recursion(parser.rules, i, rules_visited, rules_in_progress,

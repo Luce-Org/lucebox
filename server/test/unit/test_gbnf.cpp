@@ -297,6 +297,23 @@ TEST_CASE(GbnfUtf8Fixture, gbnf_utf8_schema_pattern_without_surrogates_admits_ed
     CHECK(constraint.complete());
 }
 
+TEST_CASE(GbnfUtf8Fixture, gbnf_rejects_indirect_left_recursion_through_nullable_rules) {
+    std::string error;
+    CHECK(gbnf::Matcher::compile(
+        "root ::= a root \"x\" | \"y\"\na ::= b\nb ::= \"\"\n",
+        "root", error) == nullptr);
+    CHECK(error.find("left recursion") != std::string::npos);
+
+    // Nullable chains that are not left-recursive still compile and match.
+    auto optional_prefix = fed("root ::= a \"x\" | \"y\"\na ::= b\nb ::= \"\"\n", { "x" });
+    CHECK(optional_prefix->can_end());
+    CHECK(!fed("root ::= a \"x\" | \"y\"\na ::= b\nb ::= \"\"\n", { "z" })->can_end());
+
+    auto right = fed("root ::= \"a\" root | \"\"\n", {});
+    CHECK(right->can_end());
+    CHECK(fed("root ::= \"a\" root | \"\"\n", { "aaa" })->can_end());
+}
+
 TEST_CASE(GbnfUtf8Fixture, gbnf_repetition_counts_are_bounded) {
     // Within the bound, a count means what it says.
     CHECK(fed("root ::= \"a\"{2,3}\n", { "aa" })->can_end());
