@@ -5303,6 +5303,115 @@ TEST_CASE(ServerUnitFixture, test_stop_sequence_basic) {
     TEST_ASSERT(em.accumulated_text().find("more") == std::string::npos);
 }
 
+// With tools declared, a reply that opens with "{" is held back in case it is
+// a bare JSON tool call. Holding it back must not switch stop sequences off:
+// a JSON answer ends at a stop sequence exactly as it does without tools.
+TEST_CASE(ServerUnitFixture, test_stop_sequence_applies_to_json_reply_with_tools) {
+    struct Reply { std::string text; std::vector<std::string> stops; std::string content; };
+    const std::vector<Reply> replies = {
+        {"{\"answer\": \"forty-two\"}\nEND\nmore text the client asked not to get", {"END"},
+         "{\"answer\": \"forty-two\"}\n"},
+        // A stop sequence inside the JSON value.
+        {"{\n  \"answer\": 1\n}\nmore", {"\n"}, "{"},
+        {"{\"a\": [1, {\"b\": \"}\"}], \"c\": \"x\\\"}\"} STOP {\"d\": 2}", {"STOP", "{\"d\""},
+         "{\"a\": [1, {\"b\": \"}\"}], \"c\": \"x\\\"}\"} "},
+    };
+    for (ApiFormat fmt : {ApiFormat::OPENAI_CHAT, ApiFormat::ANTHROPIC, ApiFormat::RESPONSES}) {
+        for (const auto & reply : replies) {
+            for (size_t step : {size_t(1), size_t(3), reply.text.size()}) {
+                SseEmitter plain(fmt, "test_id_001", "test-model", 10, json::array(), nullptr, reply.stops);
+                SseEmitter em(fmt, "test_id_001", "test-model", 10, read_and_bash_tools(), nullptr,
+                              reply.stops);
+                plain.emit_start();
+                em.emit_start();
+                size_t fed = 0;
+                for (; fed < reply.text.size() && !em.stop_hit(); fed += step) {
+                    plain.emit_token(reply.text.substr(fed, step));
+                    em.emit_token(reply.text.substr(fed, step));
+                }
+                // Decoding is told to end where it is without tools.
+                TEST_ASSERT(em.stop_hit());
+                TEST_ASSERT(plain.stop_hit() || step == 1 || reply.stops[0] == "\n");
+                plain.emit_finish(8);
+                em.emit_finish(8);
+                TEST_ASSERT(em.tool_calls().empty());
+                TEST_ASSERT(em.accumulated_text() == reply.content);
+                TEST_ASSERT(plain.accumulated_text() == reply.content);
+                TEST_ASSERT(em.finish_reason() == "stop");
+            }
+        }
+    }
+}
+
+// What the emitter cannot settle while the text arrives is settled at the
+// end: a "{" that never closes, and bare arguments that stop being a call
+// when prose follows them.
+TEST_CASE(ServerUnitFixture, test_stop_sequence_applies_to_unsettled_json_reply) {
+    struct Reply { json tools; std::string text; std::string content; };
+    const std::vector<Reply> replies = {
+        {read_and_bash_tools(), "{not JSON, only a brace END and more", "{not JSON, only a brace "},
+        {shell_tools(), "{\"command\": \"git status\"} then END and more", "{\"command\": \"git status\"} then "},
+    };
+    for (const auto & reply : replies) {
+        SseEmitter em(ApiFormat::OPENAI_CHAT, "test_id_001", "test-model", 10, reply.tools, nullptr, {"END"});
+        em.emit_start();
+        for (size_t i = 0; i < reply.text.size(); i += 4) em.emit_token(reply.text.substr(i, 4));
+        // Every token was used and the cap reached: the stop still decides.
+        em.emit_finish(64, nullptr, 64);
+        TEST_ASSERT(em.stop_hit());
+        TEST_ASSERT(em.tool_calls().empty());
+        TEST_ASSERT(em.accumulated_text() == reply.content);
+        TEST_ASSERT(em.finish_reason() == "stop");
+    }
+}
+
+// A stop sequence inside a call's arguments is not a stop, bare JSON or not.
+TEST_CASE(ServerUnitFixture, test_stop_sequence_leaves_bare_json_tool_calls_whole) {
+    {
+        SseEmitter em(ApiFormat::ANTHROPIC, "test_id_001", "test-model", 10, shell_tools(), nullptr, {"\n"});
+        em.emit_start();
+        for (const char * piece : {"{", "\n  \"command\": \"git branch --show-current\"\n", "}"}) {
+            em.emit_token(piece);
+        }
+        em.emit_finish(16);
+        TEST_ASSERT(!em.stop_hit());
+        TEST_ASSERT(em.tool_calls().size() == 1);
+        TEST_ASSERT(em.accumulated_text().empty());
+        if (!em.tool_calls().empty()) {
+            TEST_ASSERT(json::parse(em.tool_calls()[0].arguments)["command"] == "git branch --show-current");
+        }
+    }
+    {
+        SseEmitter em(ApiFormat::OPENAI_CHAT, "test_id_001", "test-model", 10, read_and_bash_tools(), nullptr,
+                      {"pwd"});
+        em.emit_start();
+        em.emit_token("{\"function\":\"bash\",");
+        em.emit_token("\"parameters\":{\"command\":\"pwd\"}}");
+        em.emit_finish(20);
+        TEST_ASSERT(!em.stop_hit());
+        TEST_ASSERT(em.tool_calls().size() == 1);
+        if (!em.tool_calls().empty()) {
+            TEST_ASSERT(json::parse(em.tool_calls()[0].arguments)["command"] == "pwd");
+        }
+    }
+    {
+        // A tagged call after a JSON answer: the stop applies up to the call.
+        const std::string text = "{\"status\":\"ok\"}\n<tool_call>\n<function=bash>\n<parameter=command>\n"
+                                 "ls -la\n</parameter>\n</function>\n</tool_call>";
+        SseEmitter em(ApiFormat::OPENAI_CHAT, "test_id_001", "test-model", 10, read_and_bash_tools(), nullptr,
+                      {"-la"});
+        em.emit_start();
+        for (size_t i = 0; i < text.size(); i += 5) em.emit_token(text.substr(i, 5));
+        em.emit_finish(40);
+        TEST_ASSERT(!em.stop_hit());
+        TEST_ASSERT(em.tool_calls().size() == 1);
+        if (!em.tool_calls().empty()) {
+            TEST_ASSERT(json::parse(em.tool_calls()[0].arguments)["command"] == "ls -la");
+        }
+        TEST_ASSERT(em.accumulated_text() == "{\"status\":\"ok\"}");
+    }
+}
+
 TEST_CASE(ServerUnitFixture, test_stop_sequence_mid_token) {
     // Stop sequence may span multiple tokens due to holdback buffering.
     auto em = make_emitter_with_stops(ApiFormat::OPENAI_CHAT,{"END"});
