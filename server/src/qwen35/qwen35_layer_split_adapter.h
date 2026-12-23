@@ -111,7 +111,7 @@ private:
     void kvflash_sync_history(const std::vector<int32_t> & tokens, int base_pos);
     void kvflash_maybe_reselect(int generated);
     bool use_mixed_target_split() const {
-        return remote_target_shard_.active() && !shards_.empty();
+        return mixed_target_split_ && !shards_.empty();
     }
     bool snapshot_slot_valid(int slot) const;
     bool rebuild_disk_snapshot(int slot);
@@ -127,6 +127,7 @@ private:
     DraftFeatureMirror feature_ring_;
     DFlashDraftIpcClient remote_draft_;
     Qwen35TargetShardIpcClient remote_target_shard_;
+    bool mixed_target_split_ = false;
     StepGraph draft_sg_;
     StepGraph proj_sg_;
     ggml_type activation_type_ = GGML_TYPE_F32;

@@ -100,7 +100,7 @@ private:
                                 ggml_tensor *& logits) const;
     size_t split_snapshot_ctx_bytes() const;
     bool use_mixed_target_split() const {
-        return remote_target_shard_.active() && !shards_.empty();
+        return mixed_target_split_ && !shards_.empty();
     }
     int compute_auto_split_layers() const;
     static int estimate_cuda_layers_from_free_bytes(size_t free_bytes);
@@ -113,6 +113,7 @@ private:
     DeepSeek4LayerSplitAdapterConfig cfg_;
     std::vector<DeepSeek4LayerSplitShard> shards_;
     TargetShardIpcSession remote_target_shard_;
+    bool mixed_target_split_ = false;
     // Filled by the shared layer-split runtime helpers; DeepSeek snapshots
     // do not use them (one merged host context per slot, see snapshot_save).
     std::vector<ggml_backend_t> snapshot_backends_;

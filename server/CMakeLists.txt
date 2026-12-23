@@ -2774,7 +2774,8 @@ if(LUCE_TESTS)
             test/unit/test_meta_buffer_oom.cpp
             test/unit/test_tensor_file_reader.cpp
             test/unit/test_lora.cpp
-            test/unit/test_context_prune.cpp)
+            test/unit/test_context_prune.cpp
+            test/unit/test_target_shard_ipc.cpp)
         # Swap groups are POSIX only (flock, kill, sockets).
         if(NOT WIN32)
             list(APPEND _server_unit_sources test/unit/test_swap_group.cpp)

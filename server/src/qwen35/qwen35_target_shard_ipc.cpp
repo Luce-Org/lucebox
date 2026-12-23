@@ -163,29 +163,36 @@ bool Qwen35TargetShardIpcClient::forward(
     const int forward_ubatch = ubatch > 0 ? ubatch : n_tokens;
     if (captures_out) captures_out->clear();
 
+    const auto fail = [&]() {
+        close();
+        return false;
+    };
+
     if (session_.resolved_payload_transport() == BackendIpcPayloadTransport::Shared) {
         uint64_t seq = 0;
         if (!session_.write_shared_payload(boundary_activation.data(), bytes, seq)) {
             std::fprintf(stderr,
                          "qwen35-target-shard shared payload too large bytes=%zu capacity=%zu\n",
                          bytes, session_.shared_payload_capacity());
-            return false;
+            return fail();
         }
-        std::fprintf(cmd, "forward_shared %d %d %d %d %zu %" PRIu64 " %d %d\n",
-                     base_pos, n_tokens, want_argmax, want_logits, bytes, seq,
-                     want_captures, forward_ubatch);
-        std::fflush(cmd);
+        if (std::fprintf(cmd, "forward_shared %d %d %d %d %zu %" PRIu64 " %d %d\n",
+                         base_pos, n_tokens, want_argmax, want_logits, bytes, seq,
+                         want_captures, forward_ubatch) < 0 || std::fflush(cmd) != 0) {
+            return fail();
+        }
     } else if (payload_fd >= 0) {
-        std::fprintf(cmd, "forward_pipe %d %d %d %d %zu %d %d\n",
-                     base_pos, n_tokens, want_argmax, want_logits, bytes,
-                     want_captures, forward_ubatch);
-        std::fflush(cmd);
+        if (std::fprintf(cmd, "forward_pipe %d %d %d %d %zu %d %d\n",
+                         base_pos, n_tokens, want_argmax, want_logits, bytes,
+                         want_captures, forward_ubatch) < 0 || std::fflush(cmd) != 0) {
+            return fail();
+        }
         if (!write_exact_fd(payload_fd, boundary_activation.data(), bytes)) {
             std::fprintf(stderr, "qwen35-target-shard payload write failed\n");
-            return false;
+            return fail();
         }
     } else {
-        return false;
+        return fail();
     }
 
     int32_t status = -1;
@@ -193,7 +200,7 @@ bool Qwen35TargetShardIpcClient::forward(
     if (!read_exact_fd(stream_fd, &status, sizeof(status)) || status != 0 ||
         !read_exact_fd(stream_fd, &remote_last_tok, sizeof(remote_last_tok))) {
         std::fprintf(stderr, "qwen35-target-shard forward failed status=%d\n", status);
-        return false;
+        return fail();
     }
     last_tok = remote_last_tok;
 
@@ -201,23 +208,23 @@ bool Qwen35TargetShardIpcClient::forward(
         argmax_out->assign((size_t)n_tokens, 0);
         if (!read_exact_fd(stream_fd, argmax_out->data(),
                            sizeof(int32_t) * (size_t)n_tokens)) {
-            return false;
+            return fail();
         }
     }
     if (need_logits) {
-        if (!logits_out) return false;
+        if (!logits_out) return fail();
         const int logits_tokens = argmax_out ? n_tokens : 1;
         logits_out->assign((size_t)vocab_ * (size_t)logits_tokens, 0.0f);
         if (!read_exact_fd(stream_fd, logits_out->data(),
                            sizeof(float) * logits_out->size())) {
-            return false;
+            return fail();
         }
     }
     if (captures_out) {
         int32_t n_captures = 0;
         if (!read_exact_fd(stream_fd, &n_captures, sizeof(n_captures)) ||
             n_captures < 0) {
-            return false;
+            return fail();
         }
         captures_out->resize((size_t)n_captures);
         for (int32_t i = 0; i < n_captures; ++i) {
@@ -231,7 +238,7 @@ bool Qwen35TargetShardIpcClient::forward(
                 !read_exact_fd(stream_fd, &capture_elems, sizeof(capture_elems)) ||
                 capture_idx < 0 || capture_start_pos < 0 || capture_n_tokens <= 0 ||
                 capture_elems != capture_n_tokens * hidden_) {
-                return false;
+                return fail();
             }
             auto & capture = (*captures_out)[(size_t)i];
             capture.capture_idx = capture_idx;
@@ -240,7 +247,7 @@ bool Qwen35TargetShardIpcClient::forward(
             capture.data.assign((size_t)capture_elems, 0.0f);
             if (!read_exact_fd(stream_fd, capture.data.data(),
                                sizeof(float) * capture.data.size())) {
-                return false;
+                return fail();
             }
         }
     }
@@ -263,20 +270,29 @@ bool Qwen35TargetShardIpcClient::project_hidden_to_tokens(
         n_tokens <= 0 || hidden_ <= 0) {
         return false;
     }
+    const auto fail = [&]() {
+        close();
+        return false;
+    };
     const size_t elems = (size_t)n_tokens * (size_t)hidden_;
     const size_t bytes = elems * sizeof(float);
-    std::fprintf(cmd, "project_pipe %d %zu\n", n_tokens, bytes);
-    std::fflush(cmd);
+    if (std::fprintf(cmd, "project_pipe %d %zu\n", n_tokens, bytes) < 0 ||
+        std::fflush(cmd) != 0) {
+        return fail();
+    }
     if (!write_exact_fd(payload_fd, hidden, bytes)) {
-        return false;
+        return fail();
     }
     int32_t status = -1;
     if (!read_exact_fd(stream_fd, &status, sizeof(status)) || status != 0) {
-        return false;
+        return fail();
     }
     tokens_out.assign((size_t)n_tokens, 0);
-    return read_exact_fd(stream_fd, tokens_out.data(),
-                         sizeof(int32_t) * (size_t)n_tokens);
+    if (!read_exact_fd(stream_fd, tokens_out.data(),
+                       sizeof(int32_t) * (size_t)n_tokens)) {
+        return fail();
+    }
+    return true;
 #endif
 }
 
@@ -287,10 +303,16 @@ bool Qwen35TargetShardIpcClient::snapshot_kv() {
     FILE * cmd = session_.command_stream();
     const int stream_fd = session_.stream_fd();
     if (!session_.active() || !cmd || stream_fd < 0) return false;
-    std::fprintf(cmd, "snapshot\n");
-    std::fflush(cmd);
+    if (std::fprintf(cmd, "snapshot\n") < 0 || std::fflush(cmd) != 0) {
+        close();
+        return false;
+    }
     int32_t status = -1;
-    return read_exact_fd(stream_fd, &status, sizeof(status)) && status == 0;
+    if (!read_exact_fd(stream_fd, &status, sizeof(status)) || status != 0) {
+        close();
+        return false;
+    }
+    return true;
 #endif
 }
 
@@ -301,10 +323,16 @@ bool Qwen35TargetShardIpcClient::restore_kv() {
     FILE * cmd = session_.command_stream();
     const int stream_fd = session_.stream_fd();
     if (!session_.active() || !cmd || stream_fd < 0) return false;
-    std::fprintf(cmd, "restore\n");
-    std::fflush(cmd);
+    if (std::fprintf(cmd, "restore\n") < 0 || std::fflush(cmd) != 0) {
+        close();
+        return false;
+    }
     int32_t status = -1;
-    return read_exact_fd(stream_fd, &status, sizeof(status)) && status == 0;
+    if (!read_exact_fd(stream_fd, &status, sizeof(status)) || status != 0) {
+        close();
+        return false;
+    }
+    return true;
 #endif
 }
 
@@ -339,8 +367,14 @@ bool Qwen35TargetShardIpcClient::snapshot_export(
     const int stream_fd = session_.stream_fd();
     if (!session_.active() || !cmd || stream_fd < 0 || slot < 0) return false;
     out = Qwen35TargetShardSnapshotData{};
-    std::fprintf(cmd, "prefix_snapshot_export %d\n", slot);
-    std::fflush(cmd);
+    const auto fail = [&]() {
+        close();
+        return false;
+    };
+    if (std::fprintf(cmd, "prefix_snapshot_export %d\n", slot) < 0 ||
+        std::fflush(cmd) != 0) {
+        return fail();
+    }
 
     int32_t status = -1;
     int32_t cur_pos = 0;
@@ -356,7 +390,7 @@ bool Qwen35TargetShardIpcClient::snapshot_export(
         !read_exact_fd(stream_fd, &logits_count, sizeof(logits_count)) ||
         cur_pos <= 0 || shard_count <= 0 || n_tensors <= 0 ||
         logits_count <= 0) {
-        return false;
+        return fail();
     }
 
     out.shard_count = shard_count;
@@ -366,18 +400,21 @@ bool Qwen35TargetShardIpcClient::snapshot_export(
     for (int32_t i = 0; i < n_tensors; ++i) {
         if (!read_snapshot_tensor_header_fd(stream_fd, out.tensors[(size_t)i]) ||
             out.tensors[(size_t)i].shard >= shard_count) {
-            return false;
+            return fail();
         }
     }
     for (auto & t : out.tensors) {
         if (!t.data.empty() &&
             !read_exact_fd(stream_fd, t.data.data(), t.data.size())) {
-            return false;
+            return fail();
         }
     }
     out.logits.assign((size_t)logits_count, 0.0f);
-    return read_exact_fd(stream_fd, out.logits.data(),
-                         sizeof(float) * out.logits.size());
+    if (!read_exact_fd(stream_fd, out.logits.data(),
+                       sizeof(float) * out.logits.size())) {
+        return fail();
+    }
+    return true;
 #endif
 }
 
@@ -407,36 +444,44 @@ bool Qwen35TargetShardIpcClient::snapshot_import(
             return false;
         }
     }
-    std::fprintf(cmd, "prefix_snapshot_import %d %d %d %d %d %d\n",
-                 slot, data.cur_pos, data.last_tok, data.shard_count,
-                 n_tensors, logits_count);
-    std::fflush(cmd);
+    const auto fail = [&]() {
+        close();
+        return false;
+    };
+    if (std::fprintf(cmd, "prefix_snapshot_import %d %d %d %d %d %d\n",
+                     slot, data.cur_pos, data.last_tok, data.shard_count,
+                     n_tensors, logits_count) < 0 || std::fflush(cmd) != 0) {
+        return fail();
+    }
 
     int32_t status = -1;
     if (!read_exact_fd(stream_fd, &status, sizeof(status)) || status != 0) {
-        return false;
+        return fail();
     }
 
     for (const auto & t : data.tensors) {
         if (!write_snapshot_tensor_header_fd(payload_fd, t)) {
-            return false;
+            return fail();
         }
     }
     if (!read_exact_fd(stream_fd, &status, sizeof(status)) || status != 0) {
-        return false;
+        return fail();
     }
 
     for (const auto & t : data.tensors) {
         if (!t.data.empty() &&
             !write_exact_fd(payload_fd, t.data.data(), t.data.size())) {
-            return false;
+            return fail();
         }
     }
     if (!write_exact_fd(payload_fd, data.logits.data(),
                         sizeof(float) * data.logits.size())) {
-        return false;
+        return fail();
     }
-    return read_exact_fd(stream_fd, &status, sizeof(status)) && status == 0;
+    if (!read_exact_fd(stream_fd, &status, sizeof(status)) || status != 0) {
+        return fail();
+    }
+    return true;
 #endif
 }
 

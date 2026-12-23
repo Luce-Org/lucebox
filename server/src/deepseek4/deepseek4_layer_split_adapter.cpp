@@ -454,6 +454,7 @@ bool DeepSeek4LayerSplitAdapter::init_mixed_target_split_full(const DevicePlacem
         return false;
     }
 
+    mixed_target_split_ = true;
     std::fprintf(stderr, "[deepseek4-split] initialized mixed split: %d local + %d remote layers\n",
                  local_shard.layer_end - local_shard.layer_begin,
                  remote_layer_ends.back() - remote_layer_begins.front());
@@ -484,7 +485,7 @@ void DeepSeek4LayerSplitAdapter::reset_request_state() {
         reset_deepseek4_cache(shard.cache);
     }
 
-    if (remote_target_shard_.active() &&
+    if (use_mixed_target_split() &&
         !remote_target_shard_.reset_request_state()) {
         std::fprintf(stderr,
                      "[deepseek4-split] remote shard reset_request_state failed\n");

@@ -97,12 +97,13 @@ private:
     void kvflash_sync_history(const std::vector<int32_t> & tokens, int base_pos);
     void kvflash_maybe_reselect(int generated);
     bool use_mixed_target_split() const {
-        return remote_target_shard_.active() && !shards_.empty();
+        return mixed_target_split_ && !shards_.empty();
     }
 
     LagunaLayerSplitAdapterConfig cfg_;
     std::vector<LagunaLayerSplitShard> shards_;
     TargetShardIpcSession remote_target_shard_;
+    bool mixed_target_split_ = false;
     std::vector<ggml_backend_t> snapshot_backends_;
     std::vector<LagunaLayerSplitSnapshot> snapshots_;
     std::vector<std::vector<ggml_tensor *>> snapshot_prefill_logit_tensors_;
