@@ -284,9 +284,18 @@ using CodePointRanges = std::vector<std::pair<uint32_t, uint32_t>>;
 // Reads one pattern character at `pos`, plain or escaped, as a code point and
 // moves past it. Returns false on an escape that is not a single character
 // (such as \d) or on malformed UTF-8.
-bool read_pattern_char(const std::string & pattern, size_t & pos, uint32_t & code_point) {
+bool read_pattern_char(const std::string & pattern, size_t & pos, uint32_t & code_point, bool in_class) {
     const auto byte = [&](size_t i) -> uint32_t {
         return i < pattern.size() ? static_cast<unsigned char>(pattern[i]) : 0;
+    };
+    const auto read_hex = [&](size_t digits, uint32_t & value) {
+        value = 0;
+        for (size_t i = 0; i < digits; ++i) {
+            const char digit = static_cast<char>(byte(pos++));
+            if (!std::isxdigit(static_cast<unsigned char>(digit))) return false;
+            value = value * 16 + std::stoi(std::string(1, digit), nullptr, 16);
+        }
+        return true;
     };
     uint32_t c = byte(pos++);
     if (c == '\\' && pos < pattern.size()) {
@@ -296,17 +305,26 @@ bool read_pattern_char(const std::string & pattern, size_t & pos, uint32_t & cod
             case 'n': code_point = '\n'; return true;
             case 'r': code_point = '\r'; return true;
             case 't': code_point = '\t'; return true;
-            case 'x':
+            case 'x': return read_hex(2, code_point);
             case 'u': {
-                const size_t digits = c == 'x' ? 2 : 4;
-                code_point = 0;
-                for (size_t i = 0; i < digits; ++i) {
-                    const char digit = static_cast<char>(byte(pos++));
-                    if (!std::isxdigit(static_cast<unsigned char>(digit))) return false;
-                    code_point = code_point * 16 + std::stoi(std::string(1, digit), nullptr, 16);
+                if (!read_hex(4, code_point)) return false;
+                // A high and a low surrogate in a row spell one character above U+FFFF.
+                if (code_point < 0xD800 || code_point > 0xDBFF) return true;
+                if (byte(pos) != '\\' || byte(pos + 1) != 'u') return true;
+                const size_t after_high = pos;
+                uint32_t low = 0;
+                pos += 2;
+                if (read_hex(4, low) && low >= 0xDC00 && low <= 0xDFFF) {
+                    code_point = 0x10000 + ((code_point - 0xD800) << 10) + (low - 0xDC00);
+                } else {
+                    pos = after_high;
                 }
                 return true;
             }
+            case 'b':
+                // Backspace in a character class, a word boundary outside one.
+                code_point = '\b';
+                return in_class;
             default: break;
         }
         if (std::isalnum(static_cast<int>(c))) return false;
@@ -369,13 +387,23 @@ std::string json_string_char_class(CodePointRanges ranges, bool negated) {
         ranges = std::move(complement);
     }
 
+    const auto in_ranges = [&](uint32_t code_point) {
+        return std::any_of(ranges.begin(), ranges.end(), [&](const auto & range) {
+            return range.first <= code_point && code_point <= range.second;
+        });
+    };
+    std::vector<std::string> alternatives;
     std::string escapes;
     for (const auto & [escaped, letter] : JSON_SHORT_ESCAPES) {
-        for (const auto & [first, last] : ranges) {
-            if (first <= escaped && escaped <= last) {
-                escapes += grammar_char(static_cast<unsigned char>(letter));
-                break;
-            }
+        if (in_ranges(escaped)) escapes += grammar_char(static_cast<unsigned char>(letter));
+    }
+    // The other control characters are written \u0000 to \u001F.
+    std::string unicode_escapes[2];
+    for (uint32_t control = 0; control < 0x20; ++control) {
+        const bool has_short_escape = std::any_of(JSON_SHORT_ESCAPES.begin(), JSON_SHORT_ESCAPES.end(),
+                                                  [&](const auto & escape) { return escape.first == control; });
+        if (!has_short_escape && in_ranges(control)) {
+            unicode_escapes[control / 16] += "0123456789ABCDEF"[control % 16];
         }
     }
 
@@ -391,9 +419,19 @@ std::string json_string_char_class(CodePointRanges ranges, bool negated) {
         }
     }
 
-    if (escapes.empty()) return plain.empty() ? "" : "[" + plain + "]";
-    escapes = "\"\\\\\" [" + escapes + "]";
-    return "(" + (plain.empty() ? escapes : "[" + plain + "] | " + escapes) + ")";
+    if (!plain.empty()) alternatives.push_back("[" + plain + "]");
+    if (!escapes.empty()) alternatives.push_back("\"\\\\\" [" + escapes + "]");
+    for (int i = 0; i < 2; ++i) {
+        if (unicode_escapes[i].empty()) continue;
+        alternatives.push_back("\"\\\\u00" + std::to_string(i) + "\" [" + unicode_escapes[i] + "]");
+    }
+    if (alternatives.empty()) return "";
+    if (alternatives.size() == 1 && !plain.empty()) return alternatives[0];
+    std::string joined;
+    for (const auto & alternative : alternatives) {
+        joined += (joined.empty() ? "" : " | ") + alternative;
+    }
+    return "(" + joined + ")";
 }
 
 static std::string replacePattern(const std::string & input, const std::regex & regex, const std::function<std::string(const std::smatch  &)> & replacement) {
@@ -541,11 +579,11 @@ public:
                     CodePointRanges ranges;
                     while (i < length && sub_pattern[i] != ']') {
                         uint32_t first = 0;
-                        bool ok = read_pattern_char(sub_pattern, i, first);
+                        bool ok = read_pattern_char(sub_pattern, i, first, true);
                         uint32_t last = first;
                         if (ok && i + 1 < length && sub_pattern[i] == '-' && sub_pattern[i + 1] != ']') {
                             i++;
-                            ok = read_pattern_char(sub_pattern, i, last);
+                            ok = read_pattern_char(sub_pattern, i, last, true);
                         }
                         if (!ok || last < first) {
                             _errors.push_back("Unsupported character class in pattern");
@@ -626,7 +664,7 @@ public:
                     while (i < length && !is_non_literal(sub_pattern[i])) {
                         size_t next = i;
                         uint32_t code_point = 0;
-                        if (!read_pattern_char(sub_pattern, next, code_point)) {
+                        if (!read_pattern_char(sub_pattern, next, code_point, false)) {
                             _errors.push_back("Unsupported escape sequence in pattern");
                             return std::make_pair("", false);
                         }

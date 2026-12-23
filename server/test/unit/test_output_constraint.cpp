@@ -246,6 +246,24 @@ TEST_CASE(OutputConstraintFixture, schema_pattern_escapes_json_specials_in_liter
     CHECK(!matches(newline, "\"a\nb\""));
 }
 
+TEST_CASE(OutputConstraintFixture, schema_pattern_reads_escaped_characters) {
+    // Two \u escapes spell one emoji.
+    for (const char * pattern : {R"(^\uD83D\uDE00+$)", R"(^[\uD83D\uDE00]+$)"}) {
+        CHECK(matches(pattern_grammar(pattern), "\"\xF0\x9F\x98\x80\xF0\x9F\x98\x80\""));
+    }
+
+    const auto backspace = pattern_grammar(R"(^[\b]$)");
+    CHECK(matches(backspace, R"("\b")"));
+    CHECK(!matches(backspace, R"("b")"));
+
+    // Control characters without a short escape are written as \u00XX.
+    for (const char * pattern : {"^.$", R"(^[\x01]$)", R"(^[^a]$)"}) {
+        CHECK(matches(pattern_grammar(pattern), R"("\u0001")"));
+    }
+    CHECK(matches(pattern_grammar(R"(^[\x10-\x1F]$)"), R"("\u001F")"));
+    CHECK(!matches(pattern_grammar(R"(^[^\x01]$)"), R"("\u0001")"));
+}
+
 TEST_CASE(OutputConstraintFixture, schema_pattern_quantifies_one_character) {
     const auto dots = pattern_grammar(R"(^a\.+$)");
     CHECK(matches(dots, R"("a...")"));
