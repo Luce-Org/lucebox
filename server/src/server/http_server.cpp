@@ -3576,7 +3576,8 @@ void apply_request_reasoning(
             client_chose_thinking = true;
             enable_thinking = kwargs["thinking"].get<bool>();
         }
-        if (kwargs.contains("enable_thinking")) {
+        if (kwargs.contains("enable_thinking") &&
+            kwargs["enable_thinking"].is_boolean()) {
             client_chose_thinking = true;
             enable_thinking = kwargs["enable_thinking"].get<bool>();
         }
