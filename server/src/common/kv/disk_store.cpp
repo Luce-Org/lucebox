@@ -460,12 +460,20 @@ static bool remove_stale_temp(const std::string & path) {
 // tensor table, payload sum and exact file size. A file cut short by a crash
 // or a full disk, or written by an older format, fails here. Bit corruption
 // inside the file is caught by the checksum when it is read (read_file).
+//
+// `unopened` is set when the file is there and could not be opened (out of
+// descriptors, permissions, an I/O error): nothing was learned about it.
 static bool validate_snapshot_file(const std::string & path,
                                    DiskCacheHeader & hdr,
                                    uint64_t & file_size,
-                                   const char *& why) {
+                                   const char *& why,
+                                   bool & unopened) {
     FILE * f = std::fopen(path.c_str(), "rb");
-    if (!f) { why = "unreadable"; return false; }
+    if (!f) {
+        unopened = errno != ENOENT;
+        why = "unreadable";
+        return false;
+    }
     // The size of the file opened, which another server may unlink or
     // replace meanwhile; the open file stays readable.
     if (!open_file_size(f, file_size)) {
@@ -696,7 +704,15 @@ void DiskStore::scan_all() {
             DiskCacheHeader hdr{};
             uint64_t size = 0;
             const char * why = "";
-            bool ok = validate_snapshot_file(path, hdr, size, why);
+            bool unopened = false;
+            bool ok = validate_snapshot_file(path, hdr, size, why, unopened);
+            if (unopened) {
+                // Neither indexed nor deleted: a later start can read it.
+                std::fprintf(stderr, "[disk-cache] leaving %s: it could not be opened\n",
+                             path.c_str());
+                kept_any = true;
+                continue;
+            }
             if (ok && (hex_string(hdr.layout_id, 16) != base ||
                        hex_string(hdr.token_hash, 16) + ".dkv" != name)) {
                 ok = false;
@@ -736,13 +752,18 @@ void DiskStore::scan_all() {
 
 std::vector<DiskStore::ScannedFile> DiskStore::scan_files() const {
     std::vector<ScannedFile> out;
+    // The scan runs on the writer thread, so a listing that fails part way
+    // ends the scan instead of throwing. What it did not reach is not
+    // "deleted": merge_locked checks before it forgets a file.
     std::error_code ec;
-    for (const auto & de : fs::directory_iterator(config_.cache_dir, ec)) {
+    for (fs::directory_iterator dit(config_.cache_dir, ec), end; !ec && dit != end; dit.increment(ec)) {
+        const fs::directory_entry & de = *dit;
         const std::string base = de.path().filename().string();
         std::error_code dec;
         if (base.empty() || base[0] == '.' || !de.is_directory(dec)) continue;
         std::error_code sec;
-        for (const auto & se : fs::directory_iterator(de.path(), sec)) {
+        for (fs::directory_iterator sit(de.path(), sec); !sec && sit != end; sit.increment(sec)) {
+            const fs::directory_entry & se = *sit;
             const std::string name = se.path().filename().string();
             if (!has_suffix(name, ".dkv")) continue;
             ScannedFile file;
@@ -800,9 +821,14 @@ void DiskStore::merge_locked(const std::vector<ScannedFile> & files) {
         entries_.push_back(std::move(entry));
         ++added;
     }
-    // Files another server deleted (queued writes are not on disk yet).
+    // Files another server deleted (queued writes are not on disk yet). A
+    // file the scan did not return is only gone if it is not there: a scan
+    // that could not list a directory or open a file returns less than the
+    // directory holds, and this process never re-adds its own files.
     for (size_t i = seen.size(); i-- > 0;) {
         if (seen[i] || entries_[i].pending) continue;
+        std::error_code ec;
+        if (fs::exists(entries_[i].path, ec) || ec) continue;
         forget_entry_locked(i);
         ++gone;
     }
@@ -1199,16 +1225,26 @@ bool DiskStore::write_file(FILE * f, const PendingWrite & job) {
 OwnedSnapshot DiskStore::read_file(const std::string & path,
                                    const std::vector<int32_t> & prompt_ids,
                                    const std::array<uint8_t, 16> & layout_id,
-                                   const std::array<uint8_t, 16> & salt) {
+                                   const std::array<uint8_t, 16> & salt,
+                                   bool * unavailable) {
+    const auto set_unavailable = [&] { if (unavailable) *unavailable = true; };
     FILE * f = std::fopen(path.c_str(), "rb");
     if (!f) {
-        if (errno == ENOENT) {
+        const int err = errno;
+        if (err == ENOENT) {
             std::fprintf(stderr, "[disk-cache] %s is gone (another server evicted it)\n",
                          path.c_str());
+        } else {
+            std::fprintf(stderr, "[disk-cache] cannot open %s: %s\n", path.c_str(),
+                         std::strerror(err));
+            set_unavailable();
         }
         return {};
     }
     const auto fail = [&](const char * why) {
+        // A read that failed, unlike one that came up short, says nothing
+        // about what the file holds.
+        if (std::ferror(f)) set_unavailable();
         if (why) std::fprintf(stderr, "[disk-cache] rejecting %s: %s\n", path.c_str(), why);
         std::fclose(f);
         return OwnedSnapshot{};
@@ -1281,7 +1317,10 @@ OwnedSnapshot DiskStore::read_file(const std::string & path,
     ip.mem_size = ggml_tensor_overhead() * (size_t)(hdr.n_tensors + 4) + 4096;
     ip.no_alloc = true;
     ggml_context * ctx = ggml_init(ip);
-    if (!ctx) return fail("ggml_init");
+    if (!ctx) {
+        set_unavailable();
+        return fail("ggml_init");
+    }
     for (const auto & ent : table) {
         ggml_tensor * t = ggml_new_tensor(ctx, (ggml_type)ent.type, 4, ent.ne);
         if (!t || ggml_nbytes(t) != ent.nbytes) {
@@ -1296,6 +1335,7 @@ OwnedSnapshot DiskStore::read_file(const std::string & path,
         ggml_backend_alloc_ctx_tensors_from_buft(ctx, ggml_backend_cpu_buffer_type());
     if (!buf) {
         ggml_free(ctx);
+        set_unavailable();
         return fail("buffer allocation");
     }
     OwnedSnapshot out(ctx, buf, (int)hdr.cur_pos, hdr.last_tok);

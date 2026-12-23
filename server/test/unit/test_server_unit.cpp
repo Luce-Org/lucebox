@@ -16798,6 +16798,99 @@ TEST_CASE(ServerUnitFixture, test_disk_cache_write_failure_is_not_fatal) {
     rm_rf(dir);
 }
 
+// A snapshot that could not be opened has not been found corrupt: the lookup
+// is a miss, and the file, its entry and its pin stay for the next one. The
+// start-up scan leaves such a file alone as well.
+TEST_CASE(ServerUnitFixture, test_disk_cache_keeps_a_snapshot_it_could_not_open) {
+#if !defined(_WIN32)
+    if (geteuid() == 0) return;  // root opens a mode-0 file
+    MockBackendWithAdopt backend;
+    const std::string dir = test_tmp_path("luce_test_disk_unopened").string();
+    rm_rf(dir);
+    DiskCacheConfig cfg; cfg.cache_dir = dir; cfg.min_tokens = 1;
+    const auto key = disk_test_key(40, 1);
+    std::string file;
+    {
+        DiskPrefixCache cache(cfg, backend);
+        TEST_ASSERT(cache.init());
+        cache.learn_layout(Checkpoint::of_cache_slot(0));
+        TEST_ASSERT(cache.save(Checkpoint::of_cache_slot(0), key));
+        cache.drain();
+        TEST_ASSERT(!cache.pin(key, true).empty());
+        file = dkv_files(dir).at(0);
+
+        TEST_ASSERT(chmod(file.c_str(), 0) == 0);
+        const bool hit_while_unopenable = cache.lookup(key, Checkpoint::of_cache_slot(1));
+        TEST_ASSERT(chmod(file.c_str(), 0644) == 0);
+        TEST_ASSERT(!hit_while_unopenable);
+        TEST_ASSERT(cache.stats().load_failures == 1);
+        TEST_ASSERT(fs::exists(file));
+        TEST_ASSERT(cache.entry_count() == 1);
+        TEST_ASSERT(cache.pinned_files().size() == 1);
+        TEST_ASSERT(cache.lookup(key, Checkpoint::of_cache_slot(1)));
+    }
+    TEST_ASSERT(chmod(file.c_str(), 0) == 0);
+    {
+        DiskPrefixCache restarted(cfg, backend);
+        const bool started = restarted.init();
+        const size_t indexed = restarted.entry_count();
+        TEST_ASSERT(chmod(file.c_str(), 0644) == 0);
+        TEST_ASSERT(started);
+        TEST_ASSERT(indexed == 0);
+        TEST_ASSERT(fs::exists(file));
+    }
+    DiskPrefixCache again(cfg, backend);
+    TEST_ASSERT(again.init());
+    again.learn_layout(Checkpoint::of_cache_slot(0));
+    TEST_ASSERT(again.entry_count() == 1);
+    TEST_ASSERT(again.lookup(key, Checkpoint::of_cache_slot(1)));
+    rm_rf(dir);
+#endif
+}
+
+// Publishing a write rescans the directory for other servers' files. A scan
+// that could not list the directory has not seen its files deleted: they stay
+// indexed, usable and counted against the budget.
+TEST_CASE(ServerUnitFixture, test_disk_cache_failed_directory_scan_forgets_nothing) {
+#if !defined(_WIN32)
+    if (geteuid() == 0) return;  // root lists a directory without the read bit
+    MockBackendWithAdopt backend;
+    const std::string dir = test_tmp_path("luce_test_disk_scan_fail").string();
+    rm_rf(dir);
+    DiskCacheConfig cfg; cfg.cache_dir = dir; cfg.min_tokens = 1;
+    DiskPrefixCache cache(cfg, backend);
+    TEST_ASSERT(cache.init());
+    cache.learn_layout(Checkpoint::of_cache_slot(0));
+    const auto a = disk_test_key(40, 1), b = disk_test_key(40, 500), c = disk_test_key(40, 900);
+    TEST_ASSERT(cache.save(Checkpoint::of_cache_slot(0), a));
+    TEST_ASSERT(cache.save(Checkpoint::of_cache_slot(0), b));
+    cache.drain();
+    const std::string layout_dir = fs::path(dkv_files(dir).at(0)).parent_path().string();
+    // Files can be created and opened in it, but it cannot be listed.
+    TEST_ASSERT(chmod(layout_dir.c_str(), 0300) == 0);
+    const bool queued = cache.save(Checkpoint::of_cache_slot(0), c);
+    cache.drain();
+    TEST_ASSERT(chmod(layout_dir.c_str(), 0755) == 0);
+    TEST_ASSERT(queued);
+    TEST_ASSERT(dkv_files(dir).size() == 3);
+    TEST_ASSERT(cache.entry_count() == 3);
+    size_t on_disk = 0;
+    for (const auto & f : dkv_files(dir)) on_disk += (size_t) fs::file_size(f);
+    TEST_ASSERT(cache.total_bytes() == on_disk);
+    TEST_ASSERT(cache.lookup(a, Checkpoint::of_cache_slot(1)));
+    TEST_ASSERT(cache.lookup(b, Checkpoint::of_cache_slot(1)));
+
+    // A file that really is gone is still forgotten by the next scan.
+    const size_t before = cache.entry_count();
+    fs::remove(dkv_files(dir).at(0));
+    TEST_ASSERT(cache.save(Checkpoint::of_cache_slot(0), disk_test_key(40, 1300)));
+    cache.drain();
+    TEST_ASSERT(cache.entry_count() == before);
+    TEST_ASSERT(cache.entry_count() == dkv_files(dir).size());
+    rm_rf(dir);
+#endif
+}
+
 // ─── SSD session cache: eviction writes, edit backups, shutdown, paged ──
 
 namespace {

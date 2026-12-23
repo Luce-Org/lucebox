@@ -334,6 +334,7 @@ OwnedSnapshot DiskPrefixCache::load(const std::vector<int32_t> & prompt_ids,
         cur_pos = e.cur_pos;
     }
     OwnedSnapshot out;
+    bool unavailable = false;
     const auto t_read = std::chrono::steady_clock::now();
     if (pending) {
         // Still queued for the writer: copy it from memory. The shared
@@ -344,11 +345,17 @@ OwnedSnapshot DiskPrefixCache::load(const std::vector<int32_t> & prompt_ids,
                                            pending->snap.last_tok());
         if (out.empty()) return {};
     } else {
-        out = disk_->read_file(path, prompt_ids, layout, identity_salt_);
+        out = disk_->read_file(path, prompt_ids, layout, identity_salt_, &unavailable);
     }
     std::lock_guard<std::mutex> lock(disk_->mu_);
     const int idx = disk_->find_entry_id(id);
     if (out.empty()) {
+        if (unavailable) {
+            // A miss for now. The file and its entry stay: only a file that
+            // was read and found wrong is deleted.
+            ++disk_->stats_.load_failures;
+            return {};
+        }
         if (idx >= 0 && !disk_->entries_[(size_t)idx].pending) {
             std::error_code ec;
             if (!pending && !fs::exists(path, ec)) {
