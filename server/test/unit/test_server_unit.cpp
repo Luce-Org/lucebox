@@ -22510,6 +22510,59 @@ TEST_CASE(ServerUnitFixture, test_http_image_policy_requires_chat_endpoint_and_e
     TEST_ASSERT(images.size() == 1);
 }
 
+// The marker in ordinary text is text on every endpoint, not only on Chat
+// Completions: tool output, a code sample or an earlier reply can hold it, and
+// an agent resends that history with every request.
+TEST_CASE(ServerUnitFixture, test_http_image_policy_reads_marker_text_as_text_on_every_endpoint) {
+    const std::string marker = IMAGE_PLACEHOLDER;
+    const std::string text = "BBCode: " + marker + "http://x/y.png[/IMG], twice: " + marker;
+    const json anthropic = json::array({
+        {{"role", "system"}, {"content", text}},
+        {{"role", "user"}, {"content", json::array({{{"type", "text"}, {"text", text}}})}},
+        {{"role", "assistant"}, {"content", json::array({
+            {{"type", "text"}, {"text", text}},
+            {{"type", "tool_use"}, {"id", "toolu_1"}, {"name", "read"}, {"input", {{"path", text}}}}})}},
+        {{"role", "user"}, {"content", json::array({
+            {{"type", "tool_result"}, {"tool_use_id", "toolu_1"},
+             {"content", json::array({{{"type", "text"}, {"text", text}}})}}})}},
+    });
+    const json responses = json::array({
+        {{"role", "developer"}, {"content", text}},
+        {{"role", "user"}, {"content", json::array({{{"type", "input_text"}, {"text", text}}})}},
+        {{"type", "function_call"}, {"call_id", "call_1"}, {"name", "read"},
+         {"arguments", json({{"path", text}}).dump()}},
+        {{"type", "function_call_output"}, {"call_id", "call_1"}, {"output", text}},
+    });
+    const ImageRequestPolicy not_chat{false, true, IMAGE_PLACEHOLDER};
+    for (const json * messages : {&anthropic, &responses}) {
+        json normalized;
+        std::vector<EncodedImage> images{{"stale", {1}}};
+        std::string error;
+        TEST_ASSERT(prepare_request_images(*messages, not_chat, normalized, images, error));
+        TEST_ASSERT(images.empty() && error.empty());
+        // No marker is left for the codec to read as an image slot, and
+        // nothing else about the text has changed.
+        std::string rendered = normalized.dump();
+        TEST_ASSERT(rendered.find(marker) == std::string::npos);
+        const std::string zero_width_space = "\xe2\x80\x8b";
+        for (size_t at; (at = rendered.find(zero_width_space)) != std::string::npos;) {
+            rendered.erase(at, zero_width_space.size());
+        }
+        TEST_ASSERT(rendered == messages->dump());
+    }
+    // Text without the marker is not touched, and an image part is refused
+    // here as before.
+    const json plain = json::array({{{"role", "user"}, {"content", "an <image tag, almost"}}});
+    json normalized;
+    std::vector<EncodedImage> images;
+    std::string error;
+    TEST_ASSERT(prepare_request_images(plain, not_chat, normalized, images, error));
+    TEST_ASSERT(normalized == plain);
+    const json with_image = json::array({{{"role", "user"}, {"content", json::array({image_transport_part()})}}});
+    TEST_ASSERT(!prepare_request_images(with_image, not_chat, normalized, images, error));
+    TEST_ASSERT(error.find("/v1/chat/completions") != std::string::npos);
+}
+
 TEST_CASE(ServerUnitFixture, test_http_image_policy_preserves_text_without_image_capability) {
     const json messages = json::array({
         {{"role", "system"}, {"content", "instructions"}},
