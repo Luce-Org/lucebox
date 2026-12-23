@@ -696,6 +696,81 @@ static std::string encode_gpt2_bpe(const std::string & text) {
     return out;
 }
 
+// Apply the merge table to one piece's symbols: join the adjacent pair with
+// the lowest rank, the leftmost one first among equals, until no listed pair
+// is left.
+//
+// A piece has no length limit (a line of base64, a run of dashes), so the
+// pair is not found by rescanning the piece after every merge. The symbols
+// are a linked list, every listed pair waits in a heap ordered by rank and
+// then position, and a merge only looks at the two pairs it creates. An
+// entry whose symbols have changed since it was pushed is skipped when it
+// comes up.
+static void bpe_merge_symbols(std::vector<std::string> & symbols,
+                              const std::unordered_map<std::string, int> & merge_rank) {
+    const uint32_t n = static_cast<uint32_t>(symbols.size());
+    const uint32_t none = std::numeric_limits<uint32_t>::max();
+
+    struct Pair {
+        int rank;
+        uint32_t left;           // index of the left symbol
+        uint32_t left_version;   // the two symbols as they were when pushed
+        uint32_t right_version;
+    };
+    const auto later = [](const Pair & a, const Pair & b) {
+        return a.rank != b.rank ? a.rank > b.rank : a.left > b.left;
+    };
+    std::vector<Pair> heap;
+    heap.reserve(n);
+
+    // A symbol keeps the index it started at; a merge grows the left symbol
+    // and unlinks the right one, and both get a new version.
+    std::vector<uint32_t> prev(n), next(n), version(n, 0);
+    for (uint32_t i = 0; i < n; i++) {
+        prev[i] = i == 0 ? none : i - 1;
+        next[i] = i + 1 == n ? none : i + 1;
+    }
+
+    std::string key;
+    const auto push_pair = [&](uint32_t left) {
+        const uint32_t right = next[left];
+        if (right == none) return;
+        key.assign(symbols[left]);
+        key += ' ';
+        key += symbols[right];
+        const auto it = merge_rank.find(key);
+        if (it == merge_rank.end()) return;
+        heap.push_back({ it->second, left, version[left], version[right] });
+        std::push_heap(heap.begin(), heap.end(), later);
+    };
+    for (uint32_t i = 0; i + 1 < n; i++) push_pair(i);
+
+    while (!heap.empty()) {
+        std::pop_heap(heap.begin(), heap.end(), later);
+        const Pair best = heap.back();
+        heap.pop_back();
+        if (version[best.left] != best.left_version) continue;
+        const uint32_t right = next[best.left];
+        if (right == none || version[right] != best.right_version) continue;
+
+        symbols[best.left] += symbols[right];
+        ++version[best.left];
+        ++version[right];
+        next[best.left] = next[right];
+        if (next[right] != none) prev[next[right]] = best.left;
+        if (prev[best.left] != none) push_pair(prev[best.left]);
+        push_pair(best.left);
+    }
+
+    // Close the gaps the unlinked symbols left.
+    uint32_t kept = 0;
+    for (uint32_t i = 0; i != none; i = next[i]) {
+        if (kept != i) symbols[kept] = std::move(symbols[i]);
+        ++kept;
+    }
+    symbols.resize(kept);
+}
+
 // Encode a single pre-tokenized piece using BPE merges.
 std::vector<int32_t> Tokenizer::bpe_encode_piece(const std::string & piece) const {
     if (piece.empty()) return {};
@@ -782,26 +857,8 @@ std::vector<int32_t> Tokenizer::bpe_encode_piece(const std::string & piece) cons
         return {};  // unknown token
     }
 
-    // Iteratively merge the highest-priority pair until no more merges apply.
-    while (symbols.size() > 1) {
-        int best_rank = std::numeric_limits<int>::max();
-        size_t best_pos = SIZE_MAX;
-
-        for (size_t i = 0; i + 1 < symbols.size(); i++) {
-            std::string pair = symbols[i] + " " + symbols[i + 1];
-            auto mit = merge_rank_.find(pair);
-            if (mit != merge_rank_.end() && mit->second < best_rank) {
-                best_rank = mit->second;
-                best_pos = i;
-            }
-        }
-
-        if (best_pos == SIZE_MAX) break;  // no more merges
-
-        // Merge the best pair.
-        symbols[best_pos] = symbols[best_pos] + symbols[best_pos + 1];
-        symbols.erase(symbols.begin() + best_pos + 1);
-    }
+    // Merge the highest-priority pair until no more merges apply.
+    bpe_merge_symbols(symbols, merge_rank_);
 
     // Convert merged symbols to token IDs.
     std::vector<int32_t> ids;
