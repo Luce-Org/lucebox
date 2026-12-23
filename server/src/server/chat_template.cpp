@@ -19,6 +19,12 @@
 
 namespace luce::common {
 
+// Chat Completions' "developer" is the system role under its newer name. The
+// chat codecs and the Jinja path read it that way; so do the renderers here.
+static bool is_system_role(const std::string & role) {
+    return role == "system" || role == "developer";
+}
+
 // Appends "<available_tools>\n{tool}\n...</available_tools>\n\n" to result.
 // Each tool is pretty-printed as compact JSON; falls back to the raw
 // tools_json string if parsing fails.
@@ -355,7 +361,7 @@ std::string render_chat_template(
         // AntLing's shipped Bailing V3 template. The system turn is always
         // present because it carries the model's thinking-mode directive.
         const bool has_system =
-            !messages.empty() && messages[0].role == "system";
+            !messages.empty() && is_system_role(messages[0].role);
         const std::string system_content = has_system
             ? messages[0].content : std::string();
         const char * thinking_option = enable_thinking ? "on" : "off";
@@ -419,7 +425,7 @@ std::string render_chat_template(
                 result += "<role>HUMAN</role>";
                 result += msg.content;
                 result += "<|role_end|>";
-            } else if (msg.role == "system") {
+            } else if (is_system_role(msg.role)) {
                 result += "<role>SYSTEM</role>";
                 result += msg.content;
                 result += "<|role_end|>";
@@ -489,7 +495,7 @@ std::string render_chat_template(
         result = "〈|EOS|〉";
 
         const bool has_system =
-            !messages.empty() && messages[0].role == "system";
+            !messages.empty() && is_system_role(messages[0].role);
         const std::string system_content = has_system
             ? messages[0].content
             : DEFAULT_SYSTEM;
@@ -552,7 +558,7 @@ std::string render_chat_template(
                 result += "<tool_response>\n";
                 result += msg.content;
                 result += "\n</tool_response>\n";
-            } else if (msg.role == "system") {
+            } else if (is_system_role(msg.role)) {
                 // Additional system messages beyond the first
                 result += "<system>\n";
                 result += msg.content;
