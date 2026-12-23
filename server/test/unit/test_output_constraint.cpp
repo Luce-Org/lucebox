@@ -205,6 +205,45 @@ TEST_CASE(OutputConstraintFixture, schema_grammar_escapes_backslashes_in_literal
     CHECK(!matches(slash_key, R"({"a\b": 1})"));
 }
 
+TEST_CASE(OutputConstraintFixture, schema_pattern_rejects_malformed_quantifiers_without_crashing) {
+    using Schema = nlohmann::ordered_json;
+    for (const char * text : {
+             R"({"type":"string","pattern":"^*$"})",
+             R"({"type":"string","pattern":"^+$"})",
+             R"({"type":"string","pattern":"^?$"})",
+             R"({"type":"string","pattern":"^{2}$"})",
+             R"({"type":"string","pattern":"^a|*$"})",
+             R"({"type":"string","pattern":"^(a$"})",
+         }) {
+        const auto schema = Schema::parse(text);
+        CHECK_THROW(std::runtime_error, json_schema_to_grammar(schema));
+    }
+}
+
+TEST_CASE(OutputConstraintFixture, schema_pattern_handles_empty_and_non_capturing_groups) {
+    using Schema = nlohmann::ordered_json;
+    const auto any = json_schema_to_grammar(Schema::parse(R"({"type":"string","pattern":""})"));
+    CHECK(matches(any, "\"\""));
+    CHECK(matches(any, "\"anything\""));
+    CHECK(!matches(any, "123"));
+
+    const auto empty = json_schema_to_grammar(Schema::parse(R"({"type":"string","pattern":"^$"})"));
+    CHECK(matches(empty, "\"\""));
+    CHECK(!matches(empty, "\"a\""));
+
+    const auto group = json_schema_to_grammar(Schema::parse(R"({"type":"string","pattern":"^(?:a|b)$"})"));
+    CHECK(matches(group, "\"a\""));
+    CHECK(matches(group, "\"b\""));
+    CHECK(!matches(group, "\"c\""));
+
+    // An escaped literal pipe is an expression, not the alternation operator.
+    const auto escaped_pipe = json_schema_to_grammar(
+        Schema::parse(R"({"type":"string","pattern":"^\\|*$"})"));
+    CHECK(matches(escaped_pipe, "\"\""));
+    CHECK(matches(escaped_pipe, "\"||\""));
+    CHECK(!matches(escaped_pipe, "\"a\""));
+}
+
 TEST_CASE(OutputConstraintFixture, sampler_redraws_a_rejected_token_from_the_allowed_ones) {
     auto constraint = schema_constraint();
     SamplerCfg cfg;

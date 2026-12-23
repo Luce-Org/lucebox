@@ -339,11 +339,19 @@ public:
     }
 
     std::string _visit_pattern(const std::string & pattern, const std::string & name) {
-        if (!(pattern.front() == '^' && pattern.back() == '$')) {
+        if (pattern.empty()) {
+            // An empty JSON Schema pattern matches every string.
+            return _add_primitive(name == "root" ? "root" : "string",
+                                  PRIMITIVE_RULES.at("string"));
+        }
+        if (pattern.size() < 2 || pattern.front() != '^' || pattern.back() != '$') {
             _errors.push_back("Pattern must start with '^' and end with '$'");
             return "";
         }
         std::string sub_pattern = pattern.substr(1, pattern.length() - 2);
+        if (sub_pattern.empty()) {
+            return _add_rule(name, "\"\\\"\" \"\\\"\" space");
+        }
         std::unordered_map<std::string, std::string> sub_rule_ids;
 
         size_t i = 0;
@@ -355,7 +363,8 @@ public:
             auto s = ls.first;
             return is_literal ? "\"" + s + "\"" : s;
         };
-        std::function<literal_or_rule()> transform = [&]() -> literal_or_rule {
+        std::function<literal_or_rule(bool, bool *)> transform =
+            [&](bool nested, bool * saw_close) -> literal_or_rule {
             size_t start = i;
             std::vector<literal_or_rule> seq;
 
@@ -408,17 +417,27 @@ public:
                     i++;
                 } else if (c == '(') {
                     i++;
-                    if (i < length) {
-                        if (sub_pattern[i] == '?') {
-                            _warnings.push_back("Unsupported pattern syntax");
+                    if (i < length && sub_pattern[i] == '?') {
+                        if (i + 1 < length && sub_pattern[i + 1] == ':') {
+                            i += 2;  // non-capturing group
+                        } else {
+                            _errors.push_back("Unsupported pattern group syntax");
+                            return std::make_pair("", false);
                         }
                     }
-                    seq.emplace_back("(" + to_rule(transform()) + ")", false);
-                } else if (c == ')') {
-                    i++;
-                    if (start > 0 && sub_pattern[start - 1] != '(') {
+                    bool inner_closed = false;
+                    auto inner = transform(true, &inner_closed);
+                    if (!inner_closed) {
                         _errors.push_back("Unbalanced parentheses");
                     }
+                    seq.emplace_back("(" + to_rule(inner) + ")", false);
+                } else if (c == ')') {
+                    i++;
+                    if (!nested) {
+                        _errors.push_back("Unbalanced parentheses");
+                        return std::make_pair("", false);
+                    }
+                    if (saw_close) *saw_close = true;
                     return join_seq();
                 } else if (c == '[') {
                     std::string square_brackets = std::string(1, c);
@@ -442,6 +461,10 @@ public:
                     seq.emplace_back("|", false);
                     i++;
                 } else if (c == '*' || c == '+' || c == '?') {
+                    if (seq.empty() || (seq.back().first == "|" && !seq.back().second)) {
+                        _errors.push_back("Pattern quantifier has no preceding expression");
+                        return std::make_pair("", false);
+                    }
                     seq.back() = std::make_pair(to_rule(seq.back()) + c, false);
                     i++;
                 } else if (c == '{') {
@@ -472,8 +495,12 @@ public:
                                 max_times = std::stoi(nums[1]);
                             }
                         }
-                    } catch (const std::invalid_argument & e) {
+                    } catch (const std::exception & e) {
                         _errors.push_back("Invalid number in curly brackets");
+                        return std::make_pair("", false);
+                    }
+                    if (seq.empty() || (seq.back().first == "|" && !seq.back().second)) {
+                        _errors.push_back("Pattern quantifier has no preceding expression");
                         return std::make_pair("", false);
                     }
                     auto &last = seq.back();
@@ -528,7 +555,7 @@ public:
             }
             return join_seq();
         };
-        return _add_rule(name, "\"\\\"\" (" + to_rule(transform()) + ") \"\\\"\" space");
+        return _add_rule(name, "\"\\\"\" (" + to_rule(transform(false, nullptr)) + ") \"\\\"\" space");
     }
 
     /*
