@@ -61,6 +61,7 @@ struct SchedSlot {
     double prefill_s = 0.0;
     double queue_s = 0.0;
     int cached_prefix_tokens = 0;
+    std::vector<int32_t> image_prefix_key;
     PrefixCaptureTxn cache_capture;
     // O(1) sampled cut fingerprint for find_prefix_leader() rejection.
     int leader_fp_cut = 0;
@@ -641,7 +642,7 @@ private:
             SchedSlot & s = slots_[(size_t)i];
             if (!s.job || !s.prefilling || parked(i)) continue;
             const int cut = s.cache_capture.target_tokens();
-            const std::vector<int32_t> & other = s.job->req.prompt_tokens;
+            const std::vector<int32_t> & other = !s.image_prefix_key.empty() ? s.image_prefix_key : s.job->req.prompt_tokens;
             if (cut < min_tokens || cut <= best_cut ||
                 cut >= (int)prompt.size() || cut > (int)other.size()) {
                 continue;
@@ -931,13 +932,15 @@ private:
         // s.keep_prefix_slot (the prompt checkpoint) as fallback.
         if (!s.error && !s.client_disconnected && !s.capture_orphan &&
             !s.degenerate_close && (!s.emitter || !s.emitter->stop_hit()) &&
-            server_.kv_cache_.plans(req.images != nullptr)) {
+            server_.kv_cache_.plans(req.images != nullptr && s.image_prefix_key.empty())) {
             constexpr size_t kMinPostDecodeTokens = 256;
             std::vector<int32_t> full_tokens;
-            const size_t prompt_len = req.prompt_tokens.size();
+            const auto & key_tokens = !s.image_prefix_key.empty()
+                ? s.image_prefix_key : req.prompt_tokens;
+            const size_t prompt_len = key_tokens.size();
             if (engine_.slot_committed_history(idx, full_tokens) &&
                 full_tokens.size() >= prompt_len + kMinPostDecodeTokens &&
-                std::equal(req.prompt_tokens.begin(), req.prompt_tokens.end(),
+                std::equal(key_tokens.begin(), key_tokens.end(),
                            full_tokens.begin())) {
                 const size_t gen_n = full_tokens.size() - prompt_len;
                 // Require the engine's committed generated suffix to match the
@@ -967,7 +970,8 @@ private:
                         const PrefixStoreEvent ev =
                             engine_.capture_slot_prefix(idx, post.ticket());
                         server_.kv_cache_.captured(
-                            post, ev, full_tokens, req.disk_cache_policy.mode,
+                            post, ev, full_tokens,
+                            req.images ? DiskPrefixCacheMode::Off : req.disk_cache_policy.mode,
                             [&]() { return server_.session_replay_blob(req, s.emitter.get()); },
                             /*trim=*/false);
                     }
@@ -1282,15 +1286,22 @@ private:
         // Unsupported engines never receive a plan, so cold fallback cannot
         // invalidate a valid entry.
         KvPlan cache_plan;
-        const int img_prefix_cap = req.images ? req.images->first_image_begin() : -1;
-        const bool prefix_supported = req.images
+        std::vector<int32_t> image_key;
+        if (req.images && engine_.supports_image_prefix_keys()) {
+            image_key = req.images->cache_key(req.prompt_tokens);
+        }
+        const bool use_image_key = !image_key.empty();
+        const auto & key_tokens = use_image_key ? image_key : req.prompt_tokens;
+        const int img_prefix_cap = (req.images && !use_image_key)
+            ? req.images->first_image_begin() : -1;
+        const bool prefix_supported = (req.images && !use_image_key)
             ? server_.kv_cache_.plans_text_head(img_prefix_cap)
             : server_.kv_cache_.plans(false);
         if (prefix_supported) {
             KvPlanQuery query;
             query.owner = job;
             query.request_id = req.response_id.c_str();
-            query.prompt = &req.prompt_tokens;
+            query.prompt = &key_tokens;
             query.disk_policy = req.images
                 ? DiskPrefixCachePolicy{DiskPrefixCacheMode::Off, 0}
                 : req.disk_cache_policy;
@@ -1298,27 +1309,27 @@ private:
             // The shared-prefix cut, as on the single-sequence path: found
             // once, before this request's own region joins the ring.
             const auto boundaries = find_all_boundaries(
-                req.prompt_tokens, server_.prefix_cache_.chat_markers());
+                key_tokens, server_.prefix_cache_.chat_markers());
             query.precomputed_boundaries = &boundaries;
-            query.prefer_head =
+            query.prefer_head = !req.images &&
                 server_.shared_prefixes_.prefers_head(boundaries, !req.tools.empty());
             query.forced_cut = req.pin_end_token;
             if (query.prefer_head && query.forced_cut <= 0) {
                 if (job->shared_prefix_cut < 0) {
                     job->shared_prefix_cut =
-                        server_.shared_prefixes_.cut(req.prompt_tokens, boundaries);
+                        server_.shared_prefixes_.cut(key_tokens, boundaries);
                     if (job->shared_prefix_cut > 0) {
                         std::fprintf(stderr, "[shared-prefix] %s cut=%d prompt=%zu\n",
                                      req.response_id.c_str(), job->shared_prefix_cut,
-                                     req.prompt_tokens.size());
+                                     key_tokens.size());
                     }
-                    server_.kv_cache_.remember_prefix(req.prompt_tokens, boundaries);
+                    server_.kv_cache_.remember_prefix(key_tokens, boundaries);
                 }
                 query.forced_cut = job->shared_prefix_cut;
                 query.learned_cut = query.forced_cut > 0;
             }
-            query.queued_shared_prefix = [this, &req]() {
-                return server_.queued_shared_prefix(req.prompt_tokens);
+            query.queued_shared_prefix = [this, &key_tokens]() {
+                return server_.queued_shared_prefix(key_tokens);
             };
             query.shared_prefix_min_tokens = server_.config_.shared_prefix_wait_min_tokens;
             if (server_.kv_cache_.plan(query, cache_plan) == KvCache::PlanStatus::loading) {
@@ -1404,7 +1415,7 @@ private:
             return AdmissionDisposition::Retired;
         }
         next_request_id_++;
-        server_.kv_cache_.restored(cache_plan, prefix, req.prompt_tokens, req.client);
+        server_.kv_cache_.restored(cache_plan, prefix, key_tokens, req.client);
 
         // Commit response bytes only after admission. A busy routed request
         // can still try another model; no tokenizer/model identity is on wire.
@@ -1451,6 +1462,7 @@ private:
         s.queue_s = admit_timing(started_at, attempt_at, attempt_at).queue_s;
         s.decode_started_at = attempt_at;  // sane on prefill failure
         s.cached_prefix_tokens = prefix.restored.tokens;
+        s.image_prefix_key = std::move(image_key);
         s.prompt_left = (int)req.prompt_tokens.size() - prefix.restored.tokens;
         s.prompt_new = s.prompt_left;
         s.cache_capture = std::move(prepared_capture);
@@ -2087,8 +2099,10 @@ private:
             if (!s.job) continue;
             if (out.prefix_store.attempted()) {
                 const ParsedRequest & captured_req = s.job->req;
+                const auto & key_tokens = !s.image_prefix_key.empty()
+                    ? s.image_prefix_key : captured_req.prompt_tokens;
                 server_.kv_cache_.captured(
-                    s.cache_capture, out.prefix_store, captured_req.prompt_tokens,
+                    s.cache_capture, out.prefix_store, key_tokens,
                     captured_req.images
                         ? DiskPrefixCacheMode::Off
                         : captured_req.disk_cache_policy.mode,
@@ -2103,14 +2117,14 @@ private:
                     out.status != PrefillStatus::completed &&
                     out.status != PrefillStatus::failed &&
                     !s.capture_orphan && !s.cache_capture.active() &&
-                    !captured_req.images) {
+                    (!captured_req.images || !s.image_prefix_key.empty())) {
                     const int committed_tok =
                         out.prefix_store.ticket.checkpoint.tokens;
                     const int committed_slot =
                         EngineCheckpoints::of(out.prefix_store.ticket.checkpoint)
                             .cache_slot();
                     auto followup = server_.kv_cache_.plan_followup_capture(
-                        captured_req.prompt_tokens, committed_tok, committed_slot);
+                        key_tokens, committed_tok, committed_slot);
                     if (followup.active() &&
                         engine_.arm_followup_capture(
                             out.slot, followup.ticket(), committed_tok)) {

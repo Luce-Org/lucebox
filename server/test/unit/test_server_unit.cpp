@@ -28685,6 +28685,65 @@ TEST_CASE(ServerUnitFixture, test_vision_text_head_prefix_bound) {
     unlink(path.c_str());
 }
 
+TEST_CASE(ServerUnitFixture, test_image_prefix_key_cache_isolation_and_no_pin) {
+    const std::string path = write_deepseek_marker_tokenizer_fixture();
+    Tokenizer tokenizer;
+    TEST_ASSERT(tokenizer.load_from_gguf(path.c_str()));
+
+    auto backend = std::make_unique<DiskPayloadBackend>();
+    DiskPayloadBackend & raw_backend = *backend;
+    PrefixSnapshotEngine batch_engine;
+    TEST_ASSERT(!batch_engine.supports_image_prefix_keys());
+
+    LuceEngine engine(std::move(backend));
+    ServerConfig cfg;
+    cfg.concurrent_prefix_cache = true;
+    HttpServer server(engine, tokenizer, cfg);
+    BackendCheckpoints checkpoints(raw_backend);
+    EngineCheckpoints engine_checkpoints(batch_engine, checkpoints);
+    KvCache & kv = SchedulerTestHarness::kv_cache(server);
+    kv.attach_engine(engine_checkpoints);
+    PrefixCache & pc = SchedulerTestHarness::prefix_cache(server);
+
+    std::vector<int32_t> head(120, 10);
+    head.front() = 1;
+    head.back() = 3;
+    std::vector<int32_t> key_a = head;
+    for (int i = 0; i < 8; ++i) key_a.push_back(-1001 - i);
+    key_a.push_back(42);
+    key_a.push_back(43);
+
+    std::vector<int32_t> key_b = head;
+    for (int i = 0; i < 8; ++i) key_b.push_back(-2001 - i);
+    key_b.push_back(42);
+    key_b.push_back(43);
+
+    raw_backend.slots[0] = DiskPayloadBackend::make((int)head.size());
+    pc.confirm_inline_snap(0, (int)head.size(), head, /*protect=*/false, 1920);
+    raw_backend.slots[1] = DiskPayloadBackend::make((int)key_a.size());
+    pc.confirm_inline_snap(1, (int)key_a.size(), key_a, /*protect=*/false, 2080);
+
+    // 1) Follow-up turn for image A gets full post-image hit.
+    std::vector<int32_t> next_a = key_a;
+    next_a.push_back(99);
+    TEST_ASSERT(pc.fast_cached_prefix_len(next_a) == (int)key_a.size());
+
+    // 2) Same-length prompt with image B ONLY matches the shared text head.
+    std::vector<int32_t> next_b = key_b;
+    next_b.push_back(99);
+    TEST_ASSERT(pc.fast_cached_prefix_len(next_b) == (int)head.size());
+
+    // 3) Synthetic negative-ID entries are RAM-only and never pinned.
+    KvPlan plan_a;
+    plan_a.restore_slot = 1;
+    PrefixStoreAdmission adm;
+    adm.restored = {2, (int)key_a.size()};
+    kv.restored(plan_a, adm, next_a, "test-client");
+    TEST_ASSERT(!pc.pinned(1));
+
+    unlink(path.c_str());
+}
+
 TEST_CASE(ServerUnitFixture, test_concurrent_post_decode_prefix_capture_and_fallback) {
     const std::string path = write_deepseek_marker_tokenizer_fixture();
     Tokenizer tokenizer;

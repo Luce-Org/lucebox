@@ -15,7 +15,9 @@
 #include "ggml-impl.h"
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
+#include <limits>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -127,6 +129,8 @@ MuseGlimmerBatchEngine::MuseGlimmerBatchEngine(
     slot_has_images_.assign((size_t)n_slots, 0);
     slot_suffix_.resize((size_t)n_slots);
     slot_draft_kv_.resize((size_t)n_slots);
+    prefix_snaps_.resize((size_t)MuseGlimmerBackend::PREFIX_SLOTS);
+    gpu_prefix_pins_.resize((size_t)MuseGlimmerBackend::PREFIX_SLOTS);
 
     const int safe_chunk = std::min(std::max(b_.cfg_.chunk, 2048),
                                     std::max(512, pc.swa_ring_tokens - b_.w_.swa_window));
@@ -169,6 +173,7 @@ MuseGlimmerBatchEngine::MuseGlimmerBatchEngine(
 }
 
 MuseGlimmerBatchEngine::~MuseGlimmerBatchEngine() {
+    unpin_all_gpu_prefixes();
     release_draft_graphs();
     release_target_graphs();
 }
@@ -263,37 +268,543 @@ void MuseGlimmerBatchEngine::set_tree_scratch_row(int row, int slot, int node, i
     step_active_slots_[(size_t)row]    = slot;
 }
 
-BatchEngine::AdmitResult MuseGlimmerBatchEngine::admit(
-        uint64_t request_id, const std::vector<int32_t> & prompt, const SamplerCfg & sampler) {
-    AdmitResult res = slots_.admit(request_id, prompt, sampler);
-    if (res.status == AdmitResult::Status::admitted) {
-        slot_images_[(size_t)res.slot] = SlotImages{};
-        slot_has_images_[(size_t)res.slot] = 0;
-        reset_slot_state(res.slot);
+int MuseGlimmerBatchEngine::swa_keep_cap() const {
+    return std::min(b_.paged_cache_.swa_ring_tokens,
+                    b_.w_.swa_window + (int)PAGED_BLOCK_SIZE);
+}
+
+int MuseGlimmerBatchEngine::checkpoint_index(PrefixStoreRef ref) const {
+    if (!ref.valid() || ref.id > (uint64_t)MuseGlimmerBackend::PREFIX_SLOTS) return -1;
+    return (int)ref.id - 1;
+}
+
+size_t MuseGlimmerBatchEngine::estimate_prefix_store_bytes(int tokens) const {
+    if (tokens <= 0) return 0;
+    const auto & pc = b_.paged_cache_;
+    const auto & w = b_.w_;
+    if (!pc.active || pc.n_layer <= 0) return 0;
+    int n_full = 0, n_swa = 0;
+    for (int il = 0; il < w.n_layer; ++il) {
+        if (w.layers[il].is_swa) ++n_swa;
+        else ++n_full;
+    }
+    const size_t Hk = (size_t)w.n_head_kv;
+    const size_t full_rb = (size_t)ggml_row_size(pc.type_k_full, w.head_dim);
+    const size_t swa_rb  = (size_t)ggml_row_size(pc.type_k_swa, w.head_dim);
+    const size_t swa_rows = (size_t)std::min(tokens, swa_keep_cap());
+    size_t bytes = (size_t)n_full * 2 * Hk * (size_t)tokens * full_rb +
+                   (size_t)n_swa * 2 * Hk * swa_rows * swa_rb;
+    if (pc.target_feat_all && pc.feat_cap > 0) {
+        bytes += (size_t)std::min(tokens, pc.feat_cap) * (size_t)pc.target_feat_all->nb[1];
+    }
+    return bytes;
+}
+
+void MuseGlimmerBatchEngine::unpin_gpu_prefix(int index) {
+    if (index < 0 || (size_t)index >= gpu_prefix_pins_.size()) return;
+    GpuPinnedPrefix & pin = gpu_prefix_pins_[(size_t)index];
+    if (!pin.blocks.empty()) {
+        pool_.unpin_prefix_blocks(pin.blocks);
+        pin.blocks.clear();
+    }
+    pin.tokens = 0;
+    pin.last_use = 0;
+    pin.snapshot_generation = 0;
+}
+
+void MuseGlimmerBatchEngine::unpin_all_gpu_prefixes() {
+    for (size_t i = 0; i < gpu_prefix_pins_.size(); ++i) unpin_gpu_prefix((int)i);
+}
+
+const MuseGlimmerBatchEngine::GpuPinnedPrefix * MuseGlimmerBatchEngine::live_gpu_prefix(int index) {
+    if (index < 0 || (size_t)index >= gpu_prefix_pins_.size()) return nullptr;
+    GpuPinnedPrefix & pin = gpu_prefix_pins_[(size_t)index];
+    if (pin.blocks.empty()) return nullptr;
+    if (!prefix_snaps_[(size_t)index].valid ||
+        pin.snapshot_generation != prefix_snaps_[(size_t)index].generation) {
+        unpin_gpu_prefix(index);
+        return nullptr;
+    }
+    return &pin;
+}
+
+bool MuseGlimmerBatchEngine::pin_gpu_prefix(int index, int slot, int tokens) {
+    if (index < 0 || (size_t)index >= gpu_prefix_pins_.size()) return false;
+    unpin_gpu_prefix(index);
+    const uint32_t full_blocks = (uint32_t)tokens / pool_.block_size();
+    if (full_blocks == 0) return false;
+    GpuPinnedPrefix & pin = gpu_prefix_pins_[(size_t)index];
+    if (pool_.pin_prefix_blocks(slots_.slot(slot).handle, full_blocks, pin.blocks) != PagedKvStatus::Ok) {
+        return false;
+    }
+    pin.tokens = tokens;
+    pin.last_use = ++gpu_prefix_clock_;
+    pin.snapshot_generation = prefix_snaps_[(size_t)index].generation;
+    return true;
+}
+
+bool MuseGlimmerBatchEngine::evict_one_gpu_prefix(int skip_index) {
+    if (pool_.pinned_only_block_count() == 0) return false;
+    int victim = -1;
+    uint64_t oldest = std::numeric_limits<uint64_t>::max();
+    int shared_victim = -1;
+    uint64_t oldest_shared = std::numeric_limits<uint64_t>::max();
+    for (size_t i = 0; i < gpu_prefix_pins_.size(); ++i) {
+        if ((int)i == skip_index) continue;
+        const GpuPinnedPrefix & pin = gpu_prefix_pins_[i];
+        if (pin.blocks.empty()) continue;
+        if (pool_.reclaimable_on_unpin(pin.blocks) > 0) {
+            if (victim < 0 || pin.last_use < oldest) { oldest = pin.last_use; victim = (int)i; }
+        } else if (victim < 0 && pool_.pinned_only_in(pin.blocks) > 0) {
+            if (shared_victim < 0 || pin.last_use < oldest_shared) { oldest_shared = pin.last_use; shared_victim = (int)i; }
+        }
+    }
+    const int chosen = victim >= 0 ? victim : shared_victim;
+    if (chosen < 0) return false;
+    unpin_gpu_prefix(chosen);
+    return true;
+}
+
+bool MuseGlimmerBatchEngine::short_of_blocks(const AdmitResult & result) const {
+    if (result.status != AdmitResult::Status::busy) return false;
+    bool free_slot = false;
+    for (int i = 0; i < slots_.slot_count(); ++i) {
+        if (!slots_.is_active(i)) free_slot = true;
+        else if (slots_.slot(i).parked()) return false;
+    }
+    return free_slot;
+}
+
+void MuseGlimmerBatchEngine::discard_prefix_store(PrefixStoreRef checkpoint) {
+    const int idx = checkpoint_index(checkpoint);
+    if (idx < 0) return;
+    unpin_gpu_prefix(idx);
+    prefix_snaps_[(size_t)idx] = PagedPrefixSnapshot{};
+}
+
+bool MuseGlimmerBatchEngine::arm_followup_capture(
+        int slot, PrefixCaptureTicket ticket, int restored_tokens) {
+    if (!slots_.is_active(slot) || !ticket.valid() || checkpoint_index(ticket.checkpoint) < 0) return false;
+    BatchSlot & s = slots_.slot(slot);
+    if (s.parked()) return false;
+    if (slot_has_images_[(size_t)slot]) {
+        const auto * p = dynamic_cast<const MuseGlimmerImagePrompt *>(slot_images_[(size_t)slot].payload.get());
+        if (p && p->splits_image(ticket.checkpoint.tokens)) return false;
+    }
+    if (ticket.checkpoint.tokens <= restored_tokens ||
+        ticket.checkpoint.tokens <= s.cur_pos ||
+        ticket.checkpoint.tokens > s.prompt_len) return false;
+    s.pending_capture = ticket;
+    return true;
+}
+
+bool MuseGlimmerBatchEngine::slot_committed_history(int slot, std::vector<int32_t> & out) const {
+    out.clear();
+    if (!slots_.is_active(slot)) return false;
+    const BatchSlot & s = slots_.slot(slot);
+    if (s.parked() || !s.staged_tokens.empty() || s.cur_pos <= 0 || s.cur_pos > (int)s.sample_history.size()) return false;
+    if (slot_has_images_[(size_t)slot]) {
+        const auto & key = slot_images_[(size_t)slot].cache_key;
+        if (key.empty() || (int)key.size() > s.cur_pos) return false;
+        out.reserve((size_t)s.cur_pos);
+        out.insert(out.end(), key.begin(), key.end());
+        out.insert(out.end(), s.sample_history.begin() + (ptrdiff_t)key.size(), s.sample_history.begin() + s.cur_pos);
+        return (int)out.size() == s.cur_pos;
+    }
+    out.assign(s.sample_history.begin(), s.sample_history.begin() + s.cur_pos);
+    return true;
+}
+
+PrefixStoreEvent MuseGlimmerBatchEngine::capture_slot_prefix(int slot, PrefixCaptureTicket ticket) {
+    return capture_prefix(slot, ticket);
+}
+
+PrefixStoreEvent MuseGlimmerBatchEngine::capture_prefix(int slot, PrefixCaptureTicket ticket) {
+    PrefixStoreEvent ev;
+    ev.ticket = ticket;
+    ev.status = PrefixStoreEvent::Status::failed;
+    const auto t0 = std::chrono::steady_clock::now();
+    auto finish_us = [&]() {
+        return (uint64_t)std::max<int64_t>(
+            1, std::chrono::duration_cast<std::chrono::microseconds>(
+                   std::chrono::steady_clock::now() - t0).count());
+    };
+    const int idx = checkpoint_index(ticket.checkpoint);
+    if (!ticket.valid() || idx < 0 || !slots_.is_active(slot)) {
+        ev.error = "invalid prefix capture request";
+        ev.elapsed_us = finish_us();
+        return ev;
+    }
+    const BatchSlot & s = slots_.slot(slot);
+    if (s.parked() || s.cur_pos != ticket.checkpoint.tokens) {
+        ev.error = "slot position mismatch for prefix capture";
+        ev.elapsed_us = finish_us();
+        return ev;
+    }
+    if (slot_has_images_[(size_t)slot]) {
+        const auto * p = dynamic_cast<const MuseGlimmerImagePrompt *>(slot_images_[(size_t)slot].payload.get());
+        if (p && p->splits_image(s.cur_pos)) {
+            ev.error = "cannot capture prefix splitting an image span";
+            ev.elapsed_us = finish_us();
+            return ev;
+        }
+    }
+    PagedKvSequenceSnapshot seq;
+    if (pool_.sequence(s.handle, seq) != PagedKvStatus::Ok) {
+        ev.error = "paged sequence lookup failed";
+        ev.elapsed_us = finish_us();
+        return ev;
+    }
+
+    const auto & pc = b_.paged_cache_;
+    const auto & w = b_.w_;
+    const int cur_pos = s.cur_pos;
+    const int block_sz = (int)pool_.block_size();
+    const int total_blocks = (cur_pos + block_sz - 1) / block_sz;
+    if ((int)seq.block_table.size() < total_blocks) {
+        ev.error = "block table shorter than cur_pos";
+        ev.elapsed_us = finish_us();
+        return ev;
+    }
+
+    int n_full = 0, n_swa = 0;
+    for (int il = 0; il < w.n_layer; ++il) {
+        if (w.layers[il].is_swa) ++n_swa;
+        else ++n_full;
+    }
+    const int Hk = w.n_head_kv;
+    const size_t full_rb = (size_t)ggml_row_size(pc.type_k_full, w.head_dim);
+    const size_t swa_rb  = (size_t)ggml_row_size(pc.type_k_swa, w.head_dim);
+    const int swa_rows = std::min(cur_pos, swa_keep_cap());
+    const int swa_start = cur_pos - swa_rows;
+    const int ring = pc.swa_ring_tokens;
+
+    PagedPrefixSnapshot snap;
+    snap.cur_pos = cur_pos;
+    snap.swa_start = swa_start;
+    snap.swa_rows = swa_rows;
+    try {
+        snap.full_k.resize((size_t)n_full * (size_t)Hk * (size_t)cur_pos * full_rb);
+        snap.full_v.resize((size_t)n_full * (size_t)Hk * (size_t)cur_pos * full_rb);
+        snap.swa_k.resize((size_t)n_swa * (size_t)Hk * (size_t)swa_rows * swa_rb);
+        snap.swa_v.resize((size_t)n_swa * (size_t)Hk * (size_t)swa_rows * swa_rb);
+        if (pc.target_feat_all && pc.feat_cap > 0) {
+            snap.feat_rows = std::min(cur_pos, pc.feat_cap);
+            snap.feat_start = cur_pos - snap.feat_rows;
+            snap.target_feat.resize((size_t)snap.feat_rows * (size_t)pc.target_feat_all->nb[1]);
+        }
+    } catch (const std::bad_alloc &) {
+        ev.error = "host allocation failed for prefix snapshot";
+        ev.elapsed_us = finish_us();
+        return ev;
+    }
+
+    unpin_gpu_prefix(idx);
+    {
+        auto xfer = b_.pinned_xfer_.scope(b_.backend_);
+        size_t full_off = 0, swa_off = 0;
+        for (int il = 0; il < w.n_layer; ++il) {
+            if (!w.layers[il].is_swa) {
+                const size_t nb2 = pc.k[il]->nb[2];
+                for (int h = 0; h < Hk; ++h) {
+                    const size_t h_off = (size_t)h * nb2;
+                    int lb = 0;
+                    while (lb < total_blocks) {
+                        const uint32_t pb0 = seq.block_table[(size_t)lb];
+                        int rows = std::min(block_sz, cur_pos - lb * block_sz);
+                        int run_blocks = 1;
+                        while (lb + run_blocks < total_blocks &&
+                               seq.block_table[(size_t)(lb + run_blocks)] == pb0 + (uint32_t)run_blocks) {
+                            rows += std::min(block_sz, cur_pos - (lb + run_blocks) * block_sz);
+                            ++run_blocks;
+                        }
+                        const size_t src_off = h_off + (size_t)pb0 * (size_t)block_sz * full_rb;
+                        const size_t nbytes = (size_t)rows * full_rb;
+                        xfer.d2h(pc.k[il], src_off, snap.full_k.data() + full_off, nbytes);
+                        xfer.d2h(pc.v[il], src_off, snap.full_v.data() + full_off, nbytes);
+                        full_off += nbytes;
+                        lb += run_blocks;
+                    }
+                }
+            } else {
+                const size_t nb2 = pc.k[il]->nb[2];
+                const int start_off = swa_start % ring;
+                const int seg1 = std::min(swa_rows, ring - start_off);
+                const int seg2 = swa_rows - seg1;
+                for (int h = 0; h < Hk; ++h) {
+                    const size_t base = (size_t)h * nb2 + (size_t)slot * (size_t)ring * swa_rb;
+                    if (seg1 > 0) {
+                        const size_t n1 = (size_t)seg1 * swa_rb;
+                        xfer.d2h(pc.k[il], base + (size_t)start_off * swa_rb, snap.swa_k.data() + swa_off, n1);
+                        xfer.d2h(pc.v[il], base + (size_t)start_off * swa_rb, snap.swa_v.data() + swa_off, n1);
+                    }
+                    if (seg2 > 0) {
+                        const size_t n2 = (size_t)seg2 * swa_rb;
+                        xfer.d2h(pc.k[il], base, snap.swa_k.data() + swa_off + (size_t)seg1 * swa_rb, n2);
+                        xfer.d2h(pc.v[il], base, snap.swa_v.data() + swa_off + (size_t)seg1 * swa_rb, n2);
+                    }
+                    swa_off += (size_t)swa_rows * swa_rb;
+                }
+            }
+        }
+        if (snap.feat_rows > 0 && pc.target_feat_all) {
+            const size_t frb = pc.target_feat_all->nb[1];
+            const int fcap = pc.feat_cap;
+            const int fstart_off = snap.feat_start % fcap;
+            const int seg1 = std::min(snap.feat_rows, fcap - fstart_off);
+            const int seg2 = snap.feat_rows - seg1;
+            const size_t fbase = (size_t)slot * (size_t)fcap * frb;
+            if (seg1 > 0) xfer.d2h(pc.target_feat_all, fbase + (size_t)fstart_off * frb, snap.target_feat.data(), (size_t)seg1 * frb);
+            if (seg2 > 0) xfer.d2h(pc.target_feat_all, fbase, snap.target_feat.data() + (size_t)seg1 * frb, (size_t)seg2 * frb);
+        }
+        xfer.finish();
+    }
+
+    snap.generation = ++prefix_gen_clock_;
+    snap.payload_bytes = snap.full_k.size() + snap.full_v.size() +
+                         snap.swa_k.size() + snap.swa_v.size() + snap.target_feat.size();
+    snap.valid = true;
+    prefix_snaps_[(size_t)idx] = std::move(snap);
+    (void)pin_gpu_prefix(idx, slot, cur_pos);
+
+    ev.status = PrefixStoreEvent::Status::saved;
+    ev.bytes = prefix_snaps_[(size_t)idx].payload_bytes;
+    ev.elapsed_us = finish_us();
+    return ev;
+}
+
+bool MuseGlimmerBatchEngine::restore_prefix_to_slot(
+        const PagedPrefixSnapshot & snap, int slot,
+        const std::vector<uint32_t> & block_table, size_t shared_blocks) {
+    const auto & pc = b_.paged_cache_;
+    const auto & w = b_.w_;
+    const int cur_pos = snap.cur_pos;
+    const int block_sz = (int)pool_.block_size();
+    const int total_blocks = (cur_pos + block_sz - 1) / block_sz;
+    if ((int)block_table.size() < total_blocks) return false;
+    const int Hk = w.n_head_kv;
+    const size_t full_rb = (size_t)ggml_row_size(pc.type_k_full, w.head_dim);
+    const size_t swa_rb  = (size_t)ggml_row_size(pc.type_k_swa, w.head_dim);
+    const int ring = pc.swa_ring_tokens;
+
+    auto xfer = b_.pinned_xfer_.scope(b_.backend_);
+    size_t full_off = 0, swa_off = 0;
+    for (int il = 0; il < w.n_layer; ++il) {
+        if (!w.layers[il].is_swa) {
+            const size_t nb2 = pc.k[il]->nb[2];
+            for (int h = 0; h < Hk; ++h) {
+                const size_t h_off = (size_t)h * nb2;
+                int lb = 0;
+                while (lb < total_blocks) {
+                    if ((size_t)lb < shared_blocks) {
+                        full_off += (size_t)std::min(block_sz, cur_pos - lb * block_sz) * full_rb;
+                        ++lb;
+                        continue;
+                    }
+                    const uint32_t pb0 = block_table[(size_t)lb];
+                    int rows = std::min(block_sz, cur_pos - lb * block_sz);
+                    int run_blocks = 1;
+                    while (lb + run_blocks < total_blocks &&
+                           block_table[(size_t)(lb + run_blocks)] == pb0 + (uint32_t)run_blocks) {
+                        rows += std::min(block_sz, cur_pos - (lb + run_blocks) * block_sz);
+                        ++run_blocks;
+                    }
+                    const size_t dst_off = h_off + (size_t)pb0 * (size_t)block_sz * full_rb;
+                    const size_t nbytes = (size_t)rows * full_rb;
+                    xfer.h2d(pc.k[il], dst_off, snap.full_k.data() + full_off, nbytes);
+                    xfer.h2d(pc.v[il], dst_off, snap.full_v.data() + full_off, nbytes);
+                    full_off += nbytes;
+                    lb += run_blocks;
+                }
+            }
+        } else {
+            const size_t nb2 = pc.k[il]->nb[2];
+            const int start_off = snap.swa_start % ring;
+            const int seg1 = std::min(snap.swa_rows, ring - start_off);
+            const int seg2 = snap.swa_rows - seg1;
+            for (int h = 0; h < Hk; ++h) {
+                const size_t base = (size_t)h * nb2 + (size_t)slot * (size_t)ring * swa_rb;
+                if (seg1 > 0) {
+                    const size_t n1 = (size_t)seg1 * swa_rb;
+                    xfer.h2d(pc.k[il], base + (size_t)start_off * swa_rb, snap.swa_k.data() + swa_off, n1);
+                    xfer.h2d(pc.v[il], base + (size_t)start_off * swa_rb, snap.swa_v.data() + swa_off, n1);
+                }
+                if (seg2 > 0) {
+                    const size_t n2 = (size_t)seg2 * swa_rb;
+                    xfer.h2d(pc.k[il], base, snap.swa_k.data() + swa_off + (size_t)seg1 * swa_rb, n2);
+                    xfer.h2d(pc.v[il], base, snap.swa_v.data() + swa_off + (size_t)seg1 * swa_rb, n2);
+                }
+                swa_off += (size_t)snap.swa_rows * swa_rb;
+            }
+        }
+    }
+    if (snap.feat_rows > 0 && pc.target_feat_all && !snap.target_feat.empty()) {
+        const size_t frb = pc.target_feat_all->nb[1];
+        const int fcap = pc.feat_cap;
+        const int fstart_off = snap.feat_start % fcap;
+        const int seg1 = std::min(snap.feat_rows, fcap - fstart_off);
+        const int seg2 = snap.feat_rows - seg1;
+        const size_t fbase = (size_t)slot * (size_t)fcap * frb;
+        if (seg1 > 0) xfer.h2d(pc.target_feat_all, fbase + (size_t)fstart_off * frb, snap.target_feat.data(), (size_t)seg1 * frb);
+        if (seg2 > 0) xfer.h2d(pc.target_feat_all, fbase, snap.target_feat.data() + (size_t)seg1 * frb, (size_t)seg2 * frb);
+    }
+    xfer.finish();
+    return true;
+}
+
+BatchEngine::AdmitResult MuseGlimmerBatchEngine::admit_impl(
+        uint64_t request_id, const std::vector<int32_t> & prompt, const SamplerCfg & sampler,
+        const PrefixStorePlan * plan, const MuseGlimmerImagePrompt * img_payload,
+        const ImagePromptHandle * img_handle) {
+    const uint32_t block_sz = pool_.block_size();
+    int restore_index = -1, pin_src_idx = -1;
+    uint32_t pre_shared_blocks = 0;
+    const PagedPrefixSnapshot * snap = nullptr;
+
+    if (plan && plan->restore.valid()) {
+        restore_index = checkpoint_index(plan->restore);
+        const bool ok_meta = restore_index >= 0 && plan->restore.tokens < (int)prompt.size() &&
+                             (!img_payload || !img_payload->splits_image(plan->restore.tokens));
+        if (ok_meta && prefix_snaps_[(size_t)restore_index].valid &&
+            prefix_snaps_[(size_t)restore_index].cur_pos == plan->restore.tokens) {
+            snap = &prefix_snaps_[(size_t)restore_index];
+            const uint32_t full_blocks = (uint32_t)plan->restore.tokens / block_sz;
+            if (full_blocks > 0) {
+                const GpuPinnedPrefix * p = live_gpu_prefix(restore_index);
+                if (p && p->tokens == plan->restore.tokens && p->blocks.size() >= full_blocks) {
+                    pin_src_idx = restore_index;
+                    pre_shared_blocks = full_blocks;
+                }
+            }
+        }
+    }
+
+    AdmitResult res = slots_.admit(request_id, prompt, sampler, pre_shared_blocks);
+    while (short_of_blocks(res) && evict_one_gpu_prefix(pin_src_idx)) {
+        res = slots_.admit(request_id, prompt, sampler, pre_shared_blocks);
+    }
+    if (short_of_blocks(res) && pin_src_idx >= 0) {
+        const uint32_t reclaimable = pool_.reclaimable_on_unpin(gpu_prefix_pins_[(size_t)pin_src_idx].blocks);
+        if (reclaimable > pre_shared_blocks) {
+            unpin_gpu_prefix(pin_src_idx);
+            pin_src_idx = -1;
+            pre_shared_blocks = 0;
+            res = slots_.admit(request_id, prompt, sampler, 0);
+        }
+    }
+    if (res.status != AdmitResult::Status::admitted) return res;
+
+    auto reset_admitted = [&](int s) {
+        slot_images_[(size_t)s] = SlotImages{};
+        slot_has_images_[(size_t)s] = 0;
+        reset_slot_state(s);
+        slots_.slot(s).pending_capture = {};
+    };
+    reset_admitted(res.slot);
+
+    size_t shared_blocks_used = 0;
+    if (plan && plan->restore.valid()) {
+        const int slot = res.slot;
+        const auto rt0 = std::chrono::steady_clock::now();
+        res.prefix_store.restore_attempted = true;
+        bool restored = false;
+        if (snap) {
+            BatchSlotManager::PrefillChunk seeded;
+            if (pin_src_idx >= 0) {
+                GpuPinnedPrefix & pin = gpu_prefix_pins_[(size_t)pin_src_idx];
+                seeded = slots_.seed_shared_prefix(slot, pin.blocks.data(), pre_shared_blocks, plan->restore.tokens);
+                if (seeded.ok) { shared_blocks_used = pre_shared_blocks; pin.last_use = ++gpu_prefix_clock_; }
+            } else {
+                seeded = slots_.seed_restored_prefix(slot, plan->restore.tokens);
+            }
+            PagedKvSequenceSnapshot seq;
+            const bool pool_ok = seeded.ok && pool_.sequence(slots_.slot(slot).handle, seq) == PagedKvStatus::Ok;
+            const bool table_ok = pool_ok && upload_block_table(slot, seeded.first_new_block, seeded.new_blocks.data(), (int)seeded.new_blocks.size());
+            restored = table_ok && restore_prefix_to_slot(*snap, slot, seq.block_table, shared_blocks_used);
+            if (restored) {
+                host_kv_lens_[(size_t)slot] = plan->restore.tokens;
+                if (shared_blocks_used == 0 && !live_gpu_prefix(restore_index)) {
+                    (void)pin_gpu_prefix(restore_index, slot, plan->restore.tokens);
+                }
+            }
+        }
+        const uint64_t rus = (uint64_t)std::max<int64_t>(
+            1, std::chrono::duration_cast<std::chrono::microseconds>(
+                   std::chrono::steady_clock::now() - rt0).count());
+        res.prefix_store.restore_elapsed_us = rus;
+        if (restored) {
+            res.prefix_store.restored = plan->restore;
+        } else {
+            retire(slot);
+            res = slots_.admit(request_id, prompt, sampler, 0);
+            while (short_of_blocks(res) && evict_one_gpu_prefix()) {
+                res = slots_.admit(request_id, prompt, sampler, 0);
+            }
+            res.prefix_store.restore_attempted = true;
+            res.prefix_store.invalidated = plan->restore;
+            res.prefix_store.restore_elapsed_us = rus;
+            if (res.status != AdmitResult::Status::admitted) return res;
+            reset_admitted(res.slot);
+        }
+    }
+
+    const int restored_tokens = res.prefix_store.restored.valid() ? res.prefix_store.restored.tokens : 0;
+
+    if (img_payload && img_handle) {
+        MuseGlimmerImageRows rows;
+        if (img_payload->has_image_from(restored_tokens)) {
+            std::string err = "image encoding failed";
+            if (!b_.encode_images(*img_payload, rows, err, restored_tokens)) {
+                retire(res.slot);
+                AdmitResult refused; refused.status = AdmitResult::Status::failed; refused.error = err;
+                return refused;
+            }
+        } else {
+            rows.prompt = img_payload;
+        }
+        SlotImages & si = slot_images_[(size_t)res.slot];
+        si.payload = *img_handle;
+        si.rows = std::move(rows);
+        si.rows.prompt = img_payload;
+        si.cache_key = img_payload->cache_key(prompt);
+        slot_has_images_[(size_t)res.slot] = 1;
+    }
+
+    if (plan && plan->capture.valid() && !res.prefix_store.invalidated.valid()) {
+        const int cap_tok = plan->capture.checkpoint.tokens;
+        if (checkpoint_index(plan->capture.checkpoint) >= 0 &&
+            cap_tok > restored_tokens && cap_tok <= (int)prompt.size() &&
+            (!img_payload || !img_payload->splits_image(cap_tok))) {
+            slots_.slot(res.slot).pending_capture = plan->capture;
+            res.prefix_store.capture = plan->capture;
+        }
     }
     return res;
+}
+
+BatchEngine::AdmitResult MuseGlimmerBatchEngine::admit(
+        uint64_t request_id, const std::vector<int32_t> & prompt, const SamplerCfg & sampler) {
+    return admit_impl(request_id, prompt, sampler, nullptr, nullptr, nullptr);
+}
+
+BatchEngine::AdmitResult MuseGlimmerBatchEngine::admit_with_prefix(
+        uint64_t request_id, const std::vector<int32_t> & prompt, const SamplerCfg & sampler,
+        const PrefixStorePlan & plan) {
+    return admit_impl(request_id, prompt, sampler, &plan, nullptr, nullptr);
 }
 
 bool MuseGlimmerBatchEngine::supports_images() const { return b_.supports_images(); }
 
 BatchEngine::AdmitResult MuseGlimmerBatchEngine::admit_images(
         uint64_t request_id, const std::vector<int32_t> & prompt, const SamplerCfg & sampler,
-        const ImagePromptHandle & images, const PrefixStorePlan *) {
+        const ImagePromptHandle & images, const PrefixStorePlan * prefix) {
     AdmitResult refused; refused.status = AdmitResult::Status::failed;
     const auto * payload = dynamic_cast<const MuseGlimmerImagePrompt *>(images.get());
     if (!payload || payload->owner != &b_ || !payload->matches(prompt)) {
         refused.error = "image binding does not match this prompt";
         return refused;
     }
-    AdmitResult res = admit(request_id, prompt, sampler);
-    if (res.status != AdmitResult::Status::admitted) return res;
-    MuseGlimmerImageRows rows;
-    std::string err = "image encoding failed";
-    if (!b_.encode_images(*payload, rows, err)) { retire(res.slot); refused.error = err; return refused; }
-    slot_images_[(size_t)res.slot] = {images, std::move(rows)};
-    slot_images_[(size_t)res.slot].rows.prompt = payload;
-    slot_has_images_[(size_t)res.slot] = 1;
-    return res;
+    return admit_impl(request_id, prompt, sampler, prefix, payload, &images);
 }
 
 StepPlanLimits MuseGlimmerBatchEngine::step_plan_limits(int decode_rows) const {
@@ -321,7 +832,9 @@ bool MuseGlimmerBatchEngine::reserve_decode(const StepPlan & plan) {
                         chain_sampler_spec_capable(slots_.slot(in.slot).sampler, sampled_verify_on_))
                     ? spec_w : 1;
             })) return false;
-    return slots_.reserve_decode(step_scratch_.reserve_growth);
+    bool ok = slots_.reserve_decode(step_scratch_.reserve_growth);
+    while (!ok && evict_one_gpu_prefix()) ok = slots_.reserve_decode(step_scratch_.reserve_growth);
+    return ok;
 }
 
 bool MuseGlimmerBatchEngine::offload_kv(int slot, size_t bytes, std::string & error) {
@@ -332,12 +845,16 @@ bool MuseGlimmerBatchEngine::restore_kv(int slot, std::string & error) {
     error.clear();
     if (slot < 0 || slot >= slots_.slot_count()) { error = "invalid slot for restore_kv"; return false; }
     if (slots_.slot(slot).recomputing()) {
-        if (!slots_.resume_recompute(slot)) return false;
+        bool ok = slots_.resume_recompute(slot);
+        while (!ok && evict_one_gpu_prefix()) ok = slots_.resume_recompute(slot);
+        if (!ok) return false;
         reset_slot_state(slot);
         return true;
     }
     std::vector<int32_t> blocks;
-    if (!offload_.restore(slot, blocks, error)) return false;
+    bool ok = offload_.restore(slot, blocks, error);
+    while (!ok && error.empty() && evict_one_gpu_prefix()) ok = offload_.restore(slot, blocks, error);
+    if (!ok) return false;
     int32_t * col = host_full_bt_.data() + (size_t)slot * (size_t)max_blocks_per_seq_;
     std::fill_n(col, max_blocks_per_seq_, -1);
     const int n = std::min((int)blocks.size(), max_blocks_per_seq_);
@@ -611,7 +1128,13 @@ bool MuseGlimmerBatchEngine::run_ragged_step(const StepPlan & plan, StepResult &
     int total_prefill = 0;
     for (const PrefillSlice & ps : plan.prefills) {
         const BatchSlot & s = slots_.slot(ps.slot);
-        const int chunk = std::min(ps.max_tokens, s.prompt_len - s.cur_pos);
+        int remaining = s.prompt_len - s.cur_pos;
+        if (s.pending_capture.valid() &&
+            s.pending_capture.checkpoint.tokens > s.cur_pos &&
+            s.pending_capture.checkpoint.tokens - s.cur_pos < remaining) {
+            remaining = s.pending_capture.checkpoint.tokens - s.cur_pos;
+        }
+        const int chunk = std::min(ps.max_tokens, remaining);
         if (chunk <= 0) { result.error = "prefill slice has zero remaining tokens"; result.state_clean = true; return false; }
         prefills.push_back({ps.slot, s.cur_pos, chunk, -1, s.cur_pos + chunk == s.prompt_len});
         total_prefill += chunk;
@@ -635,7 +1158,10 @@ bool MuseGlimmerBatchEngine::run_ragged_step(const StepPlan & plan, StepResult &
 
     for (PrefillEntry & pe : prefills) {
         int first_blk = -1;
-        if (!slots_.append_prefill_into(pe.slot, pe.chunk, prefill_rows_scratch_, prefill_blocks_scratch_, first_blk))
+        bool app_ok = slots_.append_prefill_into(pe.slot, pe.chunk, prefill_rows_scratch_, prefill_blocks_scratch_, first_blk);
+        while (!app_ok && evict_one_gpu_prefix())
+            app_ok = slots_.append_prefill_into(pe.slot, pe.chunk, prefill_rows_scratch_, prefill_blocks_scratch_, first_blk);
+        if (!app_ok)
             return fail_clean("paged KV prefill append failed");
         staged.prefill(pe.slot, pe.chunk);
         if (!prefill_blocks_scratch_.empty() &&
@@ -666,6 +1192,7 @@ bool MuseGlimmerBatchEngine::run_ragged_step(const StepPlan & plan, StepResult &
 
     for (const StepInput & in : plan.decode) {
         auto app = slots_.append_token(in.slot, in.token);
+        while (!app.ok && app.busy && evict_one_gpu_prefix()) app = slots_.append_token(in.slot, in.token);
         if (!app.ok) return fail_clean(app.busy ? "paged KV pool exhausted during decode" : "decode token append failed");
         staged.decode(in.slot);
         if (app.new_block >= 0 && !upload_block_table(in.slot, app.new_block_index, &app.new_block, 1))
@@ -713,6 +1240,14 @@ bool MuseGlimmerBatchEngine::run_ragged_step(const StepPlan & plan, StepResult &
             po.status = PrefillOutput::Status::completed;
             po.token = pick_tok(slots_.slot(pe.slot), pe.gather_idx);
             if (po.token < 0 || po.token >= vocab) { po.status = PrefillOutput::Status::failed; po.token = -1; po.error = "invalid sampled token"; }
+        }
+        if (po.status != PrefillOutput::Status::failed) {
+            BatchSlot & s = slots_.slot(pe.slot);
+            if (s.pending_capture.valid() && s.cur_pos == s.pending_capture.checkpoint.tokens) {
+                const PrefixCaptureTicket ticket = s.pending_capture;
+                s.pending_capture = {};
+                po.prefix_store = capture_prefix(pe.slot, ticket);
+            }
         }
         result.prefills.push_back(std::move(po));
     }
@@ -850,6 +1385,8 @@ bool MuseGlimmerBatchEngine::run_solo_tree_step(const StepInput & in, StepResult
     BatchSlotManager::StepAppend app;
     while (accepted >= 1) {
         app = slots_.append_tokens(slot, acc_toks.data(), accepted);
+        while (!app.ok && app.busy && evict_one_gpu_prefix())
+            app = slots_.append_tokens(slot, acc_toks.data(), accepted);
         if (app.ok) break;
         --accepted;
         if (accepted >= 1) bonus_tok = sampled ? acc_toks[(size_t)accepted] : step_argmax_[(size_t)acc_nodes[(size_t)(accepted - 1)]];
@@ -1053,6 +1590,8 @@ bool MuseGlimmerBatchEngine::run_batched_chain_step(const StepPlan & plan, StepR
         BatchSlotManager::StepAppend app;
         while (lo.accepted >= 1) {
             app = slots_.append_tokens(in.slot, lo.toks.data(), lo.accepted);
+            while (!app.ok && app.busy && evict_one_gpu_prefix())
+                app = slots_.append_tokens(in.slot, lo.toks.data(), lo.accepted);
             if (app.ok) break;
             --lo.accepted;
             if (lo.accepted >= 1) lo.bonus = lo.toks[(size_t)lo.accepted];
