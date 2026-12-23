@@ -5138,6 +5138,10 @@ static void test_monolithic_snapshot_disk_roundtrip() {
     dcfg.cache_dir = dir;
     dcfg.min_tokens = 1;
     DiskPrefixCache disk(dcfg, backend);
+    // The runner's filesystem may have less free space than the cache's
+    // production reserve; this test exercises the on-disk roundtrip, not the
+    // ambient free-space clamp.
+    disk.set_free_space_probe([] { return (uint64_t)1 << 40; });
     TEST_ASSERT(disk.init());
     TEST_ASSERT(!disk.disabled());
     const std::vector<int32_t> prompt = {11, 12, 13, 14, 15, 16, 17};

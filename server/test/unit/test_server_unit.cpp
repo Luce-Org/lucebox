@@ -8238,6 +8238,39 @@ TEST_CASE(ServerUnitFixture, test_greedy_card_samples_only_when_the_request_does
     TEST_ASSERT(std::fabs(penalized.pres_pen - 0.5f) < 0.001f);
 }
 
+TEST_CASE(ServerUnitFixture, test_partial_model_card_inherits_family_defaults) {
+    namespace fs = std::filesystem;
+    const auto root = fs::temp_directory_path() / "luce-mc-partial-test";
+    fs::remove_all(root);
+    fs::create_directories(root / "share" / "model_cards");
+    const auto write = [&](const char * stem, const char * json_text) {
+        std::ofstream((root / "share" / "model_cards" / (std::string(stem) + ".json")).string())
+            << json_text;
+    };
+    write("partial-inkling", R"({"name":"partial-inkling","source":"test","verified_at":"2026-12-19",
+        "sampling":{"temperature":0.4}})");
+    write("partial-bailing", R"({"name":"partial-bailing","source":"test","verified_at":"2026-12-19",
+        "max_tokens":16384})");
+    const auto inkling =
+        luce::common::resolve_model_card("", "partial-inkling", "inkling2", root.string());
+    const auto bailing =
+        luce::common::resolve_model_card("", "partial-bailing", "bailingmoe3", root.string());
+    fs::remove_all(root);
+
+    TEST_ASSERT_MSG(inkling.max_tokens == 32768, std::to_string(inkling.max_tokens));
+    TEST_ASSERT(inkling.complex_problem_max_tokens == 65536);
+    TEST_ASSERT(inkling.source_label.find("partial-inkling.json") != std::string::npos);
+    TEST_ASSERT(std::fabs(inkling.sampling.temperature - 0.4f) < 1.0e-6f);
+    TEST_ASSERT(inkling.sampling.has_top_p && std::fabs(inkling.sampling.top_p - 0.95f) < 1.0e-6f);
+    TEST_ASSERT(inkling.sampling.has_temperature);
+
+    TEST_ASSERT(bailing.max_tokens == 16384);
+    TEST_ASSERT(bailing.sampling.has_temperature &&
+                std::fabs(bailing.sampling.temperature - 0.6f) < 1.0e-6f);
+    TEST_ASSERT(bailing.sampling.has_top_p && std::fabs(bailing.sampling.top_p - 0.95f) < 1.0e-6f);
+    TEST_ASSERT(bailing.sampling.has_top_k && bailing.sampling.top_k == 20);
+}
+
 TEST_CASE(ServerUnitFixture, test_model_card_parses_default_sampling) {
     namespace fs = std::filesystem;
     const auto root = fs::temp_directory_path() / "luce-mc-default-sampling-test";
