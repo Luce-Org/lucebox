@@ -164,6 +164,34 @@ TEST_CASE(OutputConstraintFixture, integer_bounds_reject_empty_intervals_before_
     CHECK_THROW(std::runtime_error, http_detail::output_constraint_grammar(nested, {}));
 }
 
+TEST_CASE(OutputConstraintFixture, schema_grammar_applies_items_after_prefix_items) {
+    const auto grammar = [](const char * schema) {
+        return json_schema_to_grammar(nlohmann::ordered_json::parse(schema));
+    };
+
+    const auto typed = grammar(R"({"type":"array","prefixItems":[{"type":"integer"}],"items":{"type":"string"}})");
+    CHECK(matches(typed, "[1]"));
+    CHECK(matches(typed, "[1,\"a\",\"b\"]"));
+    CHECK(!matches(typed, "[\"a\"]"));
+    CHECK(!matches(typed, "[1,2]"));
+
+    const auto closed = grammar(R"({"type":"array","prefixItems":[{"type":"integer"}],"items":false})");
+    CHECK(matches(closed, "[1]"));
+    CHECK(!matches(closed, "[1,2]"));
+
+    const auto open = grammar(R"({"type":"array","prefixItems":[{"type":"integer"}],"items":true,"maxItems":2})");
+    CHECK(matches(open, "[1,\"a\"]"));
+    CHECK(!matches(open, "[1,2,3]"));
+
+    const auto any = grammar(R"({"type":"array","items":true,"minItems":1})");
+    CHECK(matches(any, "[1,\"a\",null]"));
+    CHECK(!matches(any, "[]"));
+
+    const auto none = grammar(R"({"type":"array","items":false})");
+    CHECK(matches(none, "[]"));
+    CHECK(!matches(none, "[1]"));
+}
+
 TEST_CASE(OutputConstraintFixture, schema_grammar_keeps_property_order_and_enums) {
     const auto schema = nlohmann::ordered_json::parse(R"({
         "type": "object",
