@@ -387,6 +387,12 @@ struct SchedulerTestHarness {
         return server.handle_model_request(fd, req, count_tokens_only, &admission);
     }
 
+    static bool parse_endpoint(HttpServer & server, const std::string & path,
+                               const json & body, ParsedRequest & req) {
+        bool count_tokens_only = false;
+        return server.parse_endpoint_request(path, body, req, count_tokens_only);
+    }
+
     // `own_snapshot_slot` is the inline snapshot the request itself took,
     // `restored_slot` the checkpoint it restored from.
     static bool save_generated_turn(
@@ -26296,6 +26302,55 @@ TEST_CASE(ServerUnitFixture, test_responses_streaming_reasoning_lifecycle_and_re
 
 // Multi-turn replay via normalize_chat_messages attaches non-empty reasoning items
 // while still skipping empty reasoning items.
+TEST_CASE(ServerUnitFixture, test_responses_empty_instructions_add_no_system_message) {
+    ChatGoldenTokenizer tok("", kQwenControlTokens, kQwenUserDefinedTokens);
+    auto owner = std::make_unique<MockBackend>();
+    LuceEngine engine(std::move(owner));
+    ServerConfig config;
+    config.arch = "qwen35";
+    HttpServer server(engine, tok.tokenizer, config);
+
+    // String input: absent, null, empty, and non-string instructions all
+    // resolve to the same single user message.
+    for (const json & instructions : {json(nullptr), json(""), json(123)}) {
+        ParsedRequest req;
+        const json body = {
+            {"model", "test"},
+            {"input", "hello"},
+            {"instructions", instructions},
+        };
+        TEST_ASSERT(SchedulerTestHarness::parse_endpoint(server, "/v1/responses", body, req));
+        TEST_ASSERT(req.messages.is_string() && req.messages == "hello");
+    }
+    // Array input: same absence of an injected empty system turn.
+    for (const json & instructions : {json(nullptr), json("")}) {
+        ParsedRequest req;
+        const json input = json::array({{{"role", "user"}, {"content", "hello"}}});
+        const json body = {
+            {"model", "test"},
+            {"input", input},
+            {"instructions", instructions},
+        };
+        TEST_ASSERT(SchedulerTestHarness::parse_endpoint(server, "/v1/responses", body, req));
+        TEST_ASSERT(req.messages == input);
+    }
+    // Non-empty instructions still insert and normalize the system turn.
+    {
+        ParsedRequest req;
+        const json body = {
+            {"model", "test"},
+            {"input", "hello"},
+            {"instructions", "x-anthropic-billing-header: session=1\nBe brief."},
+        };
+        TEST_ASSERT(SchedulerTestHarness::parse_endpoint(server, "/v1/responses", body, req));
+        TEST_ASSERT(req.messages.is_array() && req.messages.size() == 2);
+        TEST_ASSERT(req.messages[0].value("role", "") == "system");
+        TEST_ASSERT(req.messages[0].value("content", "") == "Be brief.");
+        TEST_ASSERT(req.messages[1].value("role", "") == "user");
+        TEST_ASSERT(req.messages[1].value("content", "") == "hello");
+    }
+}
+
 TEST_CASE(ServerUnitFixture, test_normalize_responses_replays_non_empty_reasoning_and_skips_empty) {
     ToolMemory memory;
     const json input = json::array({
