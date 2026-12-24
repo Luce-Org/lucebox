@@ -5377,6 +5377,32 @@ TEST_CASE(ServerUnitFixture, test_stop_sequence_in_reasoning_mode) {
     TEST_ASSERT(em.reasoning_text().find("CUTOFF") == std::string::npos);
 }
 
+TEST_CASE(ServerUnitFixture, test_stop_sequence_parses_think_tags_before_match) {
+    // A stop sequence in the same window must not emit the preceding think
+    // markers as raw content: the prefix before the match still goes through
+    // the thinking state machine.
+    const std::string open = std::string("\x3c") + "think" + ">";
+    const std::string close = std::string("\x3c") + "/think" + ">";
+    {
+        auto em = make_emitter_with_stops(ApiFormat::OPENAI_CHAT, {"END"});
+        em.emit_start();
+        em.emit_token("Hello " + open + "worldEND dropped");
+        TEST_ASSERT(em.stop_hit());
+        em.emit_finish(3);
+        TEST_ASSERT(em.accumulated_text() == "Hello ");
+        TEST_ASSERT(em.reasoning_text() == "world");
+    }
+    {
+        auto em = make_emitter_with_stops(ApiFormat::OPENAI_CHAT, {"END"});
+        em.emit_token("Hello " + open + "world");
+        em.emit_token(close + "answerEND");
+        TEST_ASSERT(em.stop_hit());
+        em.emit_finish(5);
+        TEST_ASSERT(em.accumulated_text() == "Hello answer");
+        TEST_ASSERT(em.reasoning_text() == "world");
+    }
+}
+
 TEST_CASE(ServerUnitFixture, test_stop_sequence_holdback_extends) {
     // A stop sequence longer than the tool-syntax holdback (21 bytes) must
     // extend the holdback, or its head streams out before its tail arrives
