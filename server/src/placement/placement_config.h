@@ -110,7 +110,6 @@ inline bool parse_placement_device(const std::string & value,
     out.gpu = static_cast<int>(gpu);
     out.layer_split_backends.clear();
     out.layer_split_gpus.clear();
-    out.layer_split_weights.clear();
     return true;
 }
 
@@ -150,7 +149,6 @@ inline bool parse_placement_device_list(const std::string & value,
     out.layer_split_backends =
         gpus.size() > 1 ? backends : std::vector<PlacementBackend>{};
     out.layer_split_gpus = gpus.size() > 1 ? gpus : std::vector<int>{};
-    out.layer_split_weights.clear();
     return true;
 }
 
