@@ -386,6 +386,29 @@ struct SchedulerTestHarness {
         }
         return server.handle_model_request(fd, req, count_tokens_only, &admission);
     }
+    static int read_raw_http(HttpServer & server, const std::string & raw,
+                             std::string & method, std::string & path,
+                             std::string & body, std::string & user_agent) {
+        int sp[2] = {-1, -1};
+        if (socketpair(AF_UNIX, SOCK_STREAM, 0, sp) != 0) return -1;
+        size_t sent = 0;
+        while (sent < raw.size()) {
+            const ssize_t n = write(sp[1], raw.data() + sent, raw.size() - sent);
+            if (n <= 0) break;
+            sent += (size_t) n;
+        }
+        HttpServer::HttpRequest request;
+        const int rc = server.read_http_request(sp[0], request);
+        close(sp[0]);
+        close(sp[1]);
+        if (rc == 0) {
+            method = request.method;
+            path = request.path;
+            body = request.body;
+            user_agent = request.user_agent;
+        }
+        return rc;
+    }
 
     // `own_snapshot_slot` is the inline snapshot the request itself took,
     // `restored_slot` the checkpoint it restored from.
@@ -29183,3 +29206,58 @@ TEST_CASE(ServerUnitFixture, test_sse_emitter_muse_atem_short_tool_name) {
         TEST_ASSERT(em.accumulated_text().find("right now.") != std::string::npos);
     }
 }
+
+#if !defined(_WIN32)
+TEST_CASE(ServerUnitFixture, test_http_request_content_length_header_parsing) {
+    ChatGoldenTokenizer tok("", kQwenControlTokens, kQwenUserDefinedTokens);
+    auto owner = std::make_unique<MockBackend>();
+    LuceEngine engine(std::move(owner));
+    ServerConfig config;
+    config.arch = "qwen35";
+    config.http_read.first_byte_ms = 1000;
+    config.http_read.header_ms = 1000;
+    config.http_read.body_idle_ms = 1000;
+    config.http_read.body_total_ms = 1000;
+    HttpServer server(engine, tok.tokenizer, config);
+
+    const auto read = [&](const std::string & raw, std::string & method,
+                          std::string & path, std::string & body,
+                          std::string & user_agent) {
+        return SchedulerTestHarness::read_raw_http(server, raw, method, path,
+                                                   body, user_agent);
+    };
+
+    const std::string body = "{\"a\":1}";
+    const std::string prefix = "POST /v1/chat/completions HTTP/1.1\r\nHost: x\r\n";
+    // A Content-Length-like substring in another header name or value must not
+    // supply the request body length.
+    for (const char * extra : {"X-Content-Length: 0\r\n", "X-Foo: content-length: 0\r\n"}) {
+        std::string method, path, got_body, user_agent;
+        const std::string raw = prefix + extra + "Content-Length: 7\r\n\r\n" + body;
+        TEST_ASSERT(read(raw, method, path, got_body, user_agent) == 0);
+        TEST_ASSERT(got_body == body);
+        TEST_ASSERT(method == "POST");
+        TEST_ASSERT(path == "/v1/chat/completions");
+    }
+    // Duplicate identical values are accepted.
+    {
+        std::string method, path, got_body, user_agent;
+        const std::string raw = prefix +
+            "Content-Length: 7\r\nContent-Length: 7\r\n\r\n" + body;
+        TEST_ASSERT(read(raw, method, path, got_body, user_agent) == 0);
+        TEST_ASSERT(got_body == body);
+    }
+    // Non-numeric suffixes, conflicting duplicate values, and unsupported
+    // transfer encodings are rejected instead of silently mis-framed.
+    for (const char * headers : {
+             "Content-Length: 7junk\r\n",
+             "Content-Length: -1\r\n",
+             "Content-Length:\r\n",
+             "Content-Length: 0\r\nContent-Length: 7\r\n",
+             "Transfer-Encoding: chunked\r\n"}) {
+        std::string method, path, got_body, user_agent;
+        const std::string raw = prefix + headers + "\r\n" + body;
+        TEST_ASSERT(read(raw, method, path, got_body, user_agent) == 400);
+    }
+}
+#endif
