@@ -117,6 +117,10 @@ has_arg() {  # has_arg <flag> <args...>
 # Drafts are architecture-specific (a Qwen3.6 DFlash draft crashes a Gemma
 # target and vice versa), so a draft directory is searched with the target's
 # family patterns first. DeepSeek V4 only takes its DSpark drafter.
+is_deepseek4_family() {  # DeepSeek V4 Flash (deepseek4) and V4.1 Flash (deepseek41)
+    [ "$1" = deepseek4 ] || [ "$1" = deepseek41 ]
+}
+
 resolve_draft() {  # sets DRAFT_ARG
     local arch="$1"
     DRAFT_ARG=""
@@ -144,7 +148,7 @@ resolve_draft() {  # sets DRAFT_ARG
 
     local target_name family=() generic=()
     target_name="$(basename "$LUCE_TARGET" .gguf | tr 'A-Z' 'a-z')"
-    if [ "$arch" = deepseek4 ]; then
+    if is_deepseek4_family "$arch"; then
         family=('*dspark*.gguf')
     else
         case "$target_name" in
@@ -158,7 +162,7 @@ resolve_draft() {  # sets DRAFT_ARG
 
     # Projectors are never drafts, and DSpark drafters only serve DeepSeek V4.
     local exclude=(-not -iname '*mmproj*')
-    [ "$arch" = deepseek4 ] || exclude+=(-not -iname '*dspark*')
+    is_deepseek4_family "$arch" || exclude+=(-not -iname '*dspark*')
     local pattern file
     for pattern in "${family[@]}" "${generic[@]}"; do
         # Sorted so the pick does not depend on filesystem order.
@@ -310,14 +314,14 @@ case "$(basename "$LUCE_TARGET")" in
         fi ;;
 esac
 
-if [ "$MODEL_ARCH" = deepseek4 ] && [ "$PAGED" = 1 ]; then
+if is_deepseek4_family "$MODEL_ARCH" && [ "$PAGED" = 1 ]; then
     DRAFT_ARG=""
     info "DeepSeek V4 concurrent serving decodes autoregressively; not loading a DSpark drafter"
 else
     resolve_draft "$MODEL_ARCH"
 fi
 
-if [ "$MODEL_ARCH" = deepseek4 ] && [ -z "$APPLIED_PROFILE" ] && [ "$PAGED" = 0 ]; then
+if is_deepseek4_family "$MODEL_ARCH" && [ -z "$APPLIED_PROFILE" ] && [ "$PAGED" = 0 ]; then
     case "$(awk -v dev="$USED_DEVICE" '$1 == "device" && $2 == dev { print $3 }' <<<"$PROBE")" in
         arch=gfx1151) info "DeepSeek V4 on Strix Halo: add --profile ds4-strix for the qualified serving profile" ;;
     esac
@@ -382,7 +386,7 @@ CMD=("$LUCE_SERVER_BIN" "$LUCE_TARGET"
 if [ -n "$DRAFT_ARG" ]; then
     CMD+=(--draft "$DRAFT_ARG")
     # DeepSeek V4 verifies DSpark proposals itself; DDTree is a DFlash mode.
-    [ "$MODEL_ARCH" = deepseek4 ] || CMD+=(--ddtree --ddtree-budget "$LUCE_BUDGET")
+    is_deepseek4_family "$MODEL_ARCH" || CMD+=(--ddtree --ddtree-budget "$LUCE_BUDGET")
 fi
 [ -n "${LUCE_DEFAULT_MAX_TOKENS:-}" ] && CMD+=(--default-max-tokens "$LUCE_DEFAULT_MAX_TOKENS")
 [ -n "${LUCE_QUEUE_LIMIT:-}" ]        && CMD+=(--queue-limit "$LUCE_QUEUE_LIMIT")

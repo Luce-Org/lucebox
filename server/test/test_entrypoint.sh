@@ -32,6 +32,10 @@ DUAL_AMD_DS4='device hip:0 arch=gfx1201 type=discrete total_mib=32624 free_mib=3
 device hip:1 arch=gfx1151 type=integrated total_mib=98304 free_mib=98000 name=AMD Radeon Graphics
 model arch=deepseek4 size_mib=93741 path=/models/ds4.gguf
 auto hip:1 fits=yes total_mib=98304 reason=first integrated GPU that fits the model'
+DUAL_AMD_DS41='device hip:0 arch=gfx1201 type=discrete total_mib=32624 free_mib=32000 name=AMD Radeon AI PRO R9700
+device hip:1 arch=gfx1151 type=integrated total_mib=98304 free_mib=98000 name=AMD Radeon Graphics
+model arch=deepseek41 size_mib=63000 path=/models/ds41.gguf
+auto hip:1 fits=yes total_mib=98304 reason=first integrated GPU that fits the model'
 DUAL_AMD_QWEN='device hip:0 arch=gfx1201 type=discrete total_mib=32624 free_mib=32000 name=AMD Radeon AI PRO R9700
 device hip:1 arch=gfx1151 type=integrated total_mib=98304 free_mib=98000 name=AMD Radeon Graphics
 model arch=qwen35 size_mib=13592 path=/models/qwen.gguf
@@ -228,6 +232,17 @@ out="$(run_entrypoint FAKE_PROBE="$DUAL_AMD_DS4" LUCE_DRAFT="$TMP_DIR/drafts" \
 has_flag "$out" --draft && fail "DSpark drafter passed to paged DeepSeek V4"
 out="$(run_entrypoint FAKE_PROBE="$DUAL_AMD_DS4" LUCE_DRAFT="$TMP_DIR/drafts" -- --max-concurrency 1)"
 has_flag "$out" --draft || fail "single-lane DeepSeek V4 lost its DSpark drafter"
+# DeepSeek V4.1 is served by the same backend and uses the same DSpark draft
+# without DDTree, including the autoregressive concurrent/paged path.
+out="$(run_entrypoint FAKE_PROBE="$DUAL_AMD_DS41" LUCE_DRAFT="$TMP_DIR/drafts" --)"
+[ "$(last_value "$out" --draft)" = "$TMP_DIR/drafts/DeepSeek-V4-Flash-DSpark-draft.gguf" ] ||
+    fail "DeepSeek V4.1 did not get its DSpark drafter"
+has_flag "$out" --ddtree && fail "DDTree requested for a DeepSeek V4.1 DSpark drafter"
+out="$(run_entrypoint FAKE_PROBE="$DUAL_AMD_DS41" LUCE_DRAFT="$TMP_DIR/drafts" -- --max-concurrency 4)"
+has_flag "$out" --draft && fail "DSpark drafter passed to concurrent DeepSeek V4.1"
+out="$(run_entrypoint FAKE_PROBE="$DUAL_AMD_DS41" LUCE_DRAFT="$TMP_DIR/drafts" \
+    LUCE_ARGS="--paged-attention" --)"
+has_flag "$out" --draft && fail "DSpark drafter passed to paged DeepSeek V4.1"
 
 # ── retired variables are ignored with a warning ───────────────────────────
 run_entrypoint LUCE_THINK_SOFT_CLOSE_MIN_RATIO=0.5 LUCE_DEBUG_THINKING_LOGITS=1 -- >/dev/null
