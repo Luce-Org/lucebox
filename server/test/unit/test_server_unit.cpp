@@ -20418,6 +20418,24 @@ TEST_CASE(ServerUnitFixture, test_model_card_family_fallback_deepseek4) {
     TEST_ASSERT(unknown.source_label != "family:not-a-real-arch");
 }
 
+TEST_CASE(ServerUnitFixture, test_model_card_family_fallback_muse_glimmer) {
+    // GGUF metadata spells the architecture either muse_glimmer or
+    // muse-glimmer; both must inherit the same family defaults.
+    for (const char * arch : {"muse_glimmer", "muse-glimmer"}) {
+        auto card = luce::common::resolve_model_card("", "", arch, "");
+        TEST_ASSERT_MSG(card.source_label == "family:muse-glimmer", arch);
+        TEST_ASSERT(card.max_tokens == 32768);
+        TEST_ASSERT(card.complex_problem_max_tokens == 65536);
+        TEST_ASSERT(card.hard_limit_reply_budget == 4096);
+        TEST_ASSERT(card.sampling.has_temperature);
+        TEST_ASSERT(std::abs(card.sampling.temperature - 1.0f) < 1.0e-6f);
+        TEST_ASSERT(card.sampling.has_top_p);
+        TEST_ASSERT(std::abs(card.sampling.top_p - 0.95f) < 1.0e-6f);
+        TEST_ASSERT(card.sampling.has_top_k);
+        TEST_ASSERT(card.sampling.top_k == 64);
+    }
+}
+
 TEST_CASE(ServerUnitFixture, test_model_card_family_fallback_bailingmoe3) {
     auto card = luce::common::resolve_model_card("", "", "bailingmoe3", "");
     TEST_ASSERT(card.source_label == "family:bailingmoe3");

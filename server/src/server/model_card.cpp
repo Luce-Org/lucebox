@@ -372,7 +372,7 @@ static bool family_fallback(const std::string & arch, ModelCard & out) {
         out.source_label               = "family:inkling2";
         return true;
     }
-    if (arch == "muse-glimmer") {
+    if (arch == "muse-glimmer" || arch == "muse_glimmer") {
         out.max_tokens                 = 32768;
         out.complex_problem_max_tokens = 65536;
         out.hard_limit_reply_budget    = 4096;
