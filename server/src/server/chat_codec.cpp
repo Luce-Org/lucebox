@@ -621,12 +621,7 @@ bool QwenCodec::render(const ChatCodecInput & input, RenderedPrompt & out,
 // share one canonical parameter coercion rule.
 
 bool tool_declared(const nlohmann::json & tools, const std::string & name) {
-    if (name.empty() || !tools.is_array()) return false;
-    for (const auto & tool : tools) {
-        const std::string declared = tool_definition_name(tool);
-        if (!declared.empty() && declared == name) return true;
-    }
-    return false;
+    return is_tool_allowed(tools, name);
 }
 
 // Where a raw value from `pos` ends: at the first `close` that `next` or
@@ -1564,13 +1559,7 @@ public:
 
 private:
     static bool tool_allowed_name(const nlohmann::json & tools, const std::string & name) {
-        if (!tools.is_array() || tools.empty()) return true;
-        if (name.empty()) return false;
-        for (const auto & t : tools) {
-            const std::string declared = tool_definition_name(t);
-            if (!declared.empty() && declared == name) return true;
-        }
-        return false;
+        return is_tool_allowed(tools, name);
     }
 
     static bool parse_call_json(const std::string & json_str, const nlohmann::json & tools,

@@ -84,35 +84,84 @@ inline const Json * tool_function_object(const Json & tool) {
     return &tool;
 }
 
-// Return the declared non-empty string name of a tool definition, or "" when
-// the entry is null, non-object, or lacks a non-empty string name.
+// True when the entry is an OpenAI tool namespace grouping member functions.
+template <typename Json>
+inline bool tool_is_namespace(const Json & tool) {
+    return tool.is_object() && tool_json_string(tool, "type") == "namespace";
+}
+
+// Visit every callable function declared by `tools`. Namespace entries
+// ({"type":"namespace","name":"ns","tools":[...]}) expose their members under
+// the qualified name "ns.member", matching the Muse Glimmer prompt renderer.
+template <typename Json, typename Fn>
+inline void for_each_tool_function(const Json & tools, Fn && fn) {
+    if (!tools.is_array()) return;
+    for (const auto & tool : tools) {
+        if (tool_is_namespace(tool)) {
+            const std::string ns = tool_json_string(tool, "name");
+            if (ns.empty() || !tool.contains("tools") || !tool["tools"].is_array()) {
+                continue;
+            }
+            for (const auto & member : tool["tools"]) {
+                const Json * fn_obj = tool_function_object(member);
+                if (!fn_obj) continue;
+                const std::string member_name = tool_json_string(*fn_obj, "name");
+                if (member_name.empty()) continue;
+                fn(ns + "." + member_name, *fn_obj);
+            }
+            continue;
+        }
+        const Json * fn_obj = tool_function_object(tool);
+        if (!fn_obj) continue;
+        const std::string name = tool_json_string(*fn_obj, "name");
+        if (!name.empty()) fn(name, *fn_obj);
+    }
+}
+
+// Return the declared non-empty string name of a single (non-namespace) tool
+// definition, or "" when the entry is null, malformed, a namespace, or lacks
+// a non-empty string name.
 template <typename Json>
 inline std::string tool_definition_name(const Json & tool) {
+    if (tool_is_namespace(tool)) return {};
     const Json * fn = tool_function_object(tool);
     return fn ? tool_json_string(*fn, "name") : std::string();
 }
 
-// True when `tools` is an array containing at least one tool definition with
-// a non-empty string name.
+// True when `tools` is an array declaring at least one callable function,
+// including functions inside a namespace entry.
 template <typename Json>
 inline bool has_declared_tool(const Json & tools) {
-    if (!tools.is_array()) return false;
-    for (const auto & tool : tools) {
-        if (!tool_definition_name(tool).empty()) return true;
-    }
-    return false;
+    bool found = false;
+    for_each_tool_function(tools, [&](const std::string &, const Json &) {
+        found = true;
+    });
+    return found;
 }
 
-// Filter a raw "tools" JSON value to an array of well-formed tool entries
-// (each an object with a non-empty string name). Non-array values (including
-// null) normalize to an empty array. Works for both nlohmann::json and
-// nlohmann::ordered_json.
+// Filter a raw "tools" JSON value to an array of well-formed tool entries.
+// Namespace entries are kept when they contain at least one nameable member.
+// Non-array values (including null) normalize to an empty array. Works for
+// both nlohmann::json and nlohmann::ordered_json.
 template <typename Json>
 inline Json sanitize_tool_definitions(const Json & tools) {
     Json out = Json::array();
     if (!tools.is_array()) return out;
     for (const auto & tool : tools) {
-        if (!tool_definition_name(tool).empty()) {
+        if (tool_is_namespace(tool)) {
+            const std::string ns = tool_json_string(tool, "name");
+            bool has_member = false;
+            if (!ns.empty() && tool.contains("tools") && tool["tools"].is_array()) {
+                for (const auto & member : tool["tools"]) {
+                    const Json * fn_obj = tool_function_object(member);
+                    if (fn_obj && !tool_json_string(*fn_obj, "name").empty()) {
+                        has_member = true;
+                        break;
+                    }
+                }
+            }
+            if (has_member) out.push_back(tool);
+        } else if (!tool_definition_name(tool).empty()) {
             out.push_back(tool);
         }
     }
