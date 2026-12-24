@@ -3189,6 +3189,78 @@ TEST_CASE(ServerUnitFixture, test_sanitize_tool_definitions_filters_malformed) {
     TEST_ASSERT(dumped.find("\"z\"") < dumped.find("\"a\""));
 }
 
+TEST_CASE(ServerUnitFixture, test_muse_namespaced_tools_resolve_members) {
+    const json tools = json::array({{
+        {"type", "namespace"},
+        {"name", "mcp"},
+        {"tools", json::array({{
+            {"type", "function"},
+            {"function", {
+                {"name", "search"},
+                {"parameters", {
+                    {"type", "object"},
+                    {"properties", {
+                        {"q", {{"type", "string"}}},
+                        {"n", {{"type", "integer"}}},
+                    }},
+                }},
+            }},
+        }})},
+    }});
+    TEST_ASSERT(sanitize_tool_definitions(tools).size() == 1);
+    TEST_ASSERT(has_declared_tool(tools));
+    TEST_ASSERT(is_tool_allowed(tools, "mcp.search"));
+    TEST_ASSERT(!is_tool_allowed(tools, "mcp"));
+    TEST_ASSERT(!is_tool_allowed(tools, "mcp.missing"));
+    const json props = tool_parameter_properties(tools, "mcp.search");
+    TEST_ASSERT(props.value("q", json::object()).value("type", "") == "string");
+    TEST_ASSERT(props.value("n", json::object()).value("type", "") == "integer");
+
+    // A namespace without a callable member is not a tool declaration.
+    const json empty_ns = json::array({{{"type", "namespace"}, {"name", "empty"},
+                                        {"tools", json::array()}}});
+    TEST_ASSERT(sanitize_tool_definitions(empty_ns).empty());
+    TEST_ASSERT(!has_declared_tool(empty_ns));
+    TEST_ASSERT(!is_tool_allowed(empty_ns, "empty.fn"));
+
+    const auto codec = make_chat_codec("muse-glimmer");
+    TEST_ASSERT(codec != nullptr);
+    const char * block =
+        "<atem:function_calls>\n"
+        "<atem:invoke name=\"mcp.search\">\n"
+        "<atem:parameter name=\"q\">hello</atem:parameter>\n"
+        "<atem:parameter name=\"n\">3</atem:parameter>\n"
+        "</atem:invoke>\n"
+        "</atem:function_calls>";
+    ToolParseResult parsed;
+    TEST_ASSERT(codec->parse_tool_calls(block, tools, parsed));
+    TEST_ASSERT(parsed.tool_calls.size() == 1);
+    TEST_ASSERT(parsed.undeclared_tools.empty());
+    TEST_ASSERT(parsed.tool_calls[0].name == "mcp.search");
+    TEST_ASSERT(json::parse(parsed.tool_calls[0].arguments) ==
+                json({{"q", "hello"}, {"n", 3}}));
+
+    // The streaming path resolves the same namespace member and schema.
+    SseEmitter em(ApiFormat::OPENAI_CHAT, "req_muse_ns", "muse", 4, tools, nullptr);
+    em.set_chat_codec(codec.get());
+    em.emit_start();
+    const char * pieces[] = {
+        "Checking.\n",
+        "<atem:function_calls>",
+        "\n<atem:invoke name=\"mcp.search\">\n",
+        "<atem:parameter name=\"q\">hello</atem:parameter>\n",
+        "<atem:parameter name=\"n\">3</atem:parameter>\n",
+        "</atem:invoke>\n</atem:function_calls>",
+    };
+    for (const char * piece : pieces) em.emit_token(piece);
+    em.emit_finish(8);
+    TEST_ASSERT(em.tool_calls().size() == 1);
+    TEST_ASSERT(em.tool_calls()[0].name == "mcp.search");
+    TEST_ASSERT(json::parse(em.tool_calls()[0].arguments) ==
+                json({{"q", "hello"}, {"n", 3}}));
+    TEST_ASSERT(em.accumulated_text() == "Checking.\n");
+}
+
 TEST_CASE(ServerUnitFixture, test_sse_emitter_tolerates_malformed_tools) {
     json null_name = edit_tools();
     null_name[0]["function"]["name"] = nullptr;

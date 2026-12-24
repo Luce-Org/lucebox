@@ -276,11 +276,11 @@ bool is_tool_allowed(const json & tools, const std::string & name) {
     // tool_definition_name maps a null/malformed name to "". An empty parsed
     // name (<function=>) must not treat that definition as declared.
     if (name.empty()) return false;
-    for (const auto & t : tools) {
-        const std::string declared = tool_definition_name(t);
-        if (!declared.empty() && declared == name) return true;
-    }
-    return false;
+    bool found = false;
+    for_each_tool_function(tools, [&](const std::string & declared, const json &) {
+        if (declared == name) found = true;
+    });
+    return found;
 }
 
 static bool tool_allowed(const json & tools, const std::string & name) {
@@ -290,25 +290,24 @@ static bool tool_allowed(const json & tools, const std::string & name) {
 // Find parameter schema properties for a function.
 static json find_tool_properties(const json & tools, const std::string & name) {
     if (name.empty() || tools.is_null() || !tools.is_array()) return json::object();
-    for (const auto & t : tools) {
-        const json * fn = tool_function_object(t);
-        if (!fn) continue;
-        const std::string declared = tool_json_string(*fn, "name");
-        if (declared.empty() || declared != name) continue;
-        if (fn->contains("parameters") && (*fn)["parameters"].is_object()) {
-            const auto & params = (*fn)["parameters"];
+    json properties = json::object();
+    for_each_tool_function(tools, [&](const std::string & declared, const json & fn) {
+        if (declared != name || !properties.empty()) return;
+        if (fn.contains("parameters") && fn["parameters"].is_object()) {
+            const auto & params = fn["parameters"];
             if (params.contains("properties") && params["properties"].is_object()) {
-                return params["properties"];
+                properties = params["properties"];
+                return;
             }
         }
-        if (fn->contains("input_schema") && (*fn)["input_schema"].is_object()) {
-            const auto & params = (*fn)["input_schema"];
+        if (fn.contains("input_schema") && fn["input_schema"].is_object()) {
+            const auto & params = fn["input_schema"];
             if (params.contains("properties") && params["properties"].is_object()) {
-                return params["properties"];
+                properties = params["properties"];
             }
         }
-    }
-    return json::object();
+    });
+    return properties;
 }
 
 std::string new_tool_call_id() { return generate_call_id(); }
