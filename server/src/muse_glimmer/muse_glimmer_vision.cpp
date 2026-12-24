@@ -124,8 +124,12 @@ bool muse_glimmer_vision_target_size(const MuseGlimmerVisionConfig & config,
         }
     }
     if (best_nph < 0) {
-        best_nph = std::max(1, (int) std::lround(i_nph));
-        best_npw = std::max(1, (int) std::lround(i_npw));
+        // No rounded grid fit the cap (an extreme aspect ratio where one
+        // dimension rounded to zero before clamping). Pick a feasible grid
+        // under max_tokens instead of rounding both dimensions independently.
+        best_nph = std::max(1, std::min(max_tokens, (int) std::lround(i_nph)));
+        const int max_npw = std::max(1, max_tokens / best_nph);
+        best_npw = std::max(1, std::min(max_npw, (int) std::lround(i_npw)));
     }
     out_width = best_npw * patch_hw;
     out_height = best_nph * patch_hw;

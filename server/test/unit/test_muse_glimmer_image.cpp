@@ -53,6 +53,14 @@ static void test_target_size() {
     check(muse_glimmer_vision_target_size(c, 1500, 3000, w, h, error) &&
           w % 28 == 0 && h % 28 == 0 && (w / 28) * (h / 28) <= c.max_image_tokens && h > w,
           "oversized portrait image shrinks under cap");
+    // Extreme aspect ratios still respect max_image_tokens.
+    for (const auto & size : std::vector<std::pair<int, int>>{
+             {1, 65535}, {65535, 1}, {28, 65535}, {65535, 28}, {7, 65535}}) {
+        check(muse_glimmer_vision_target_size(c, size.first, size.second, w, h, error),
+              "extreme aspect ratio target size succeeds");
+        check(w % 28 == 0 && h % 28 == 0 && (w / 28) * (h / 28) <= c.max_image_tokens,
+              "extreme aspect ratio target size stays within token cap");
+    }
     // Invalid inputs rejected.
     check(!muse_glimmer_vision_target_size(c, 0, 100, w, h, error), "zero width rejected");
     check(!muse_glimmer_vision_target_size(c, 100, -5, w, h, error), "negative height rejected");
