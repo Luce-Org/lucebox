@@ -661,19 +661,16 @@ std::vector<std::string> SseEmitter::emit_token(const std::string & raw_piece, b
             }
         }
         if (best != std::string::npos) {
-            // Emit everything before the stop sequence
+            // Process everything before the stop sequence through the normal
+            // window state machine so think/tool tags in that prefix are
+            // parsed exactly as they would be without a stop sequence.
             std::string pre = window_.substr(0, best);
-            if (!pre.empty()) {
-                if (mode_ == StreamMode::REASONING) {
-                    reasoning_text_ += pre;
-                    emit_reasoning_delta(out, pre);
-                } else {
-                    accumulated_content_ += pre;
-                    emit_content_delta(out, pre);
-                }
-            }
             window_.clear();
             stop_hit_ = true;
+            if (!pre.empty()) {
+                window_ = std::move(pre);
+                run_window(out);
+            }
             return out;
         }
     }
