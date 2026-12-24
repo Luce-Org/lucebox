@@ -16,6 +16,24 @@ namespace {
 // request chooses the numbers.
 constexpr int kMaxRepetitions = 2000;
 
+// Upper bound on total elements added by repetition expansion across an entire
+// grammar so nested quantifiers, long literals, or many rules cannot multiply
+// past kMaxRepetitions.
+constexpr size_t kMaxRepetitionElements = 100000;
+
+// Parse a non-negative repetition count, saturating at kMaxRepetitions + 1 so
+// arbitrarily large values never wrap or throw std::out_of_range.
+int parse_repetition_count(const char * begin, const char * end) {
+    int value = 0;
+    for (const char * p = begin; p < end; ++p) {
+        if (value > kMaxRepetitions) {
+            return kMaxRepetitions + 1;
+        }
+        value = value * 10 + (*p - '0');
+    }
+    return value > kMaxRepetitions ? kMaxRepetitions + 1 : value;
+}
+
 // NOTE: assumes valid UTF-8 (but checks for overrun).
 std::pair<uint32_t, const char *> decode_utf8_char(const char * src) {
     static const int lookup[] = { 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 2, 2, 3, 4 };
@@ -564,6 +582,28 @@ const char * Parser::parse_sequence(const char * src, const std::string & rule_n
             throw std::runtime_error("a repetition count above " + std::to_string(kMaxRepetitions) + " is not supported");
         }
         if (max_times > kMaxRepetitions) max_times = -1;
+        const size_t prev_size = rule.size() - last_sym_start;
+        const size_t fixed_copies = min_times > 1 ? static_cast<size_t>(min_times - 1) : 0;
+        const size_t n_opt_count = max_times < 0
+            ? 1
+            : (max_times > min_times ? static_cast<size_t>(max_times - min_times) : 0);
+        const size_t opt_rule_cost = prev_size + 3;
+        const size_t remaining = kMaxRepetitionElements - repetition_elements;
+        auto exceeds_budget = [&](size_t count, size_t unit, size_t avail) {
+            return count > 0 && unit > 0 && count > avail / unit;
+        };
+        if (exceeds_budget(fixed_copies, prev_size, remaining)) {
+            throw std::runtime_error(
+                "grammar repetition expansion exceeds the limit of " +
+                std::to_string(kMaxRepetitionElements) + " elements");
+        }
+        const size_t fixed_added = fixed_copies * prev_size;
+        if (exceeds_budget(n_opt_count, opt_rule_cost, remaining - fixed_added)) {
+            throw std::runtime_error(
+                "grammar repetition expansion exceeds the limit of " +
+                std::to_string(kMaxRepetitionElements) + " elements");
+        }
+        repetition_elements += fixed_added + n_opt_count * opt_rule_cost;
         Rule prev_rule(rule.begin() + last_sym_start, rule.end());
         if (min_times == 0) {
             rule.resize(last_sym_start);
@@ -662,7 +702,7 @@ const char * Parser::parse_sequence(const char * src, const std::string & rule_n
             pos = parse_space(pos + 1, is_nested);
             if (!is_digit_char(*pos)) throw std::runtime_error(std::string("expecting an int at ") + pos);
             const char * int_end = parse_int(pos);
-            const int min_times = std::stoul(std::string(pos, int_end - pos));
+            const int min_times = parse_repetition_count(pos, int_end);
             pos = parse_space(int_end, is_nested);
 
             int max_times = -1;
@@ -673,7 +713,7 @@ const char * Parser::parse_sequence(const char * src, const std::string & rule_n
                 pos = parse_space(pos + 1, is_nested);
                 if (is_digit_char(*pos)) {
                     const char * max_end = parse_int(pos);
-                    max_times = std::stoul(std::string(pos, max_end - pos));
+                    max_times = parse_repetition_count(pos, max_end);
                     pos = parse_space(max_end, is_nested);
                 }
                 if (*pos != '}') throw std::runtime_error(std::string("expecting '}' at ") + pos);
@@ -713,6 +753,7 @@ const char * Parser::parse_rule(const char * src) {
 }
 
 bool Parser::parse(const char * src) {
+    repetition_elements = 0;
     try {
         const char * pos = parse_space(src, true);
         while (*pos) pos = parse_rule(pos);
