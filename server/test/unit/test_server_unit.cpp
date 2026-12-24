@@ -11791,6 +11791,7 @@ public:
     int32_t eos = -1;
     std::vector<int32_t> reply;
     std::vector<std::vector<int32_t>> prompts;
+    std::atomic<bool> saw_eos{false};
 
     int slot_count() const override { return 1; }
     int max_context() const override { return 4096; }
@@ -11806,14 +11807,19 @@ public:
     }
     StepResult step(const StepPlan & plan) override {
         StepResult result;
+        const auto next_token = [&]() {
+            const int32_t token = reply[std::min(next_++, reply.size() - 1)];
+            if (token == eos) saw_eos.store(true, std::memory_order_release);
+            return token;
+        };
         for (const StepInput & input : plan.decode) {
-            result.decode.push_back({input.slot, reply[std::min(next_++, reply.size() - 1)], false, {}});
+            result.decode.push_back({input.slot, next_token(), false, {}});
         }
         for (const PrefillSlice & slice : plan.prefills) {
             PrefillOutput out;
             out.slot = slice.slot;
             out.status = PrefillOutput::Status::completed;
-            out.token = reply[std::min(next_++, reply.size() - 1)];
+            out.token = next_token();
             result.prefills.push_back(out);
         }
         return result;
@@ -11867,6 +11873,77 @@ TEST_CASE(ServerUnitFixture, test_concurrent_thinking_tool_turn_replays_as_gener
     unlink(path.c_str());
     TEST_ASSERT_MSG(failures.empty(), failures);
 }
+// A non-streaming response larger than the old 1 MiB slot-buffer cap must
+// still be delivered to a healthy client. The scheduler used to drop the
+// response at retirement when the first non-blocking flush left more than
+// kMaxSlotSendBuffer bytes pending.
+TEST_CASE(ServerUnitFixture, test_concurrent_large_nonstream_response_is_delivered) {
+    const std::string chunk(4096, 'a');
+    std::string printable = "\n";
+    for (char c = ' '; c <= '~'; ++c) printable += c;
+    const std::string path = write_pflash_bpe_tokenizer_fixture({chunk}, printable);
+    Tokenizer tokenizer;
+    TEST_ASSERT(tokenizer.load_from_gguf(path.c_str()));
+    const int32_t chunk_id = tokenizer.token_to_id(test_gpt2_encode(chunk));
+    const int32_t eos = tokenizer.eos_chat_id();
+    TEST_ASSERT(chunk_id >= 0 && eos >= 0);
+
+    const int n_chunks = 400;  // 1.6 MiB of visible text
+    auto backend_owner = std::make_unique<ScriptedReplySeqBackend>();
+    ScriptedReplyEngine & seq = backend_owner->engine;
+    seq.eos = eos;
+    seq.reply.assign((size_t) n_chunks, chunk_id);
+    seq.reply.push_back(eos);
+    LuceEngine engine(std::move(backend_owner));
+    ServerConfig config;
+    config.arch = "qwen35";
+    config.max_ctx = 4096;
+    config.prefix_cache_cap = 0;
+    config.admission_coalesce_ms = 0;
+    HttpServer server(engine, tokenizer, config);
+    TEST_ASSERT(SchedulerTestHarness::start_worker(server));
+
+    int sp[2] = {-1, -1};
+    TEST_ASSERT(socketpair(AF_UNIX, SOCK_STREAM, 0, sp) == 0);
+    int sndbuf = 8192;
+    setsockopt(sp[0], SOL_SOCKET, SO_SNDBUF, &sndbuf, sizeof(sndbuf));
+    const json body = {
+        {"model", "test"},
+        {"messages", json::array({{{"role", "user"}, {"content", "hi"}}})},
+        {"max_tokens", n_chunks + 8},
+        {"tool_checks", false},
+    };
+    bool route_ok = false;
+    std::thread client([&] {
+        route_ok = SchedulerTestHarness::route_body(
+            server, sp[0], "/v1/chat/completions", body.dump());
+        close(sp[0]);
+    });
+    // Let the response materialize and reach retirement before the client
+    // reads, so a single non-blocking flush cannot empty the socket buffer.
+    for (int i = 0; i < 5000 && !seq.saw_eos.load(std::memory_order_acquire); ++i) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    TEST_ASSERT(seq.saw_eos.load(std::memory_order_acquire));
+    std::this_thread::sleep_for(std::chrono::milliseconds(100));
+
+    std::string wire;
+    char buf[65536];
+    for (ssize_t n; (n = read(sp[1], buf, sizeof(buf))) > 0;) wire.append(buf, (size_t) n);
+    close(sp[1]);
+    client.join();
+    unlink(path.c_str());
+
+    TEST_ASSERT(route_ok);
+    const size_t body_at = wire.find("\r\n\r\n");
+    TEST_ASSERT_MSG(body_at != std::string::npos, wire.substr(0, 200));
+    const json response = json::parse(wire.substr(body_at + 4), nullptr, false);
+    TEST_ASSERT_MSG(!response.is_discarded(), wire.substr(body_at + 4, 200));
+    TEST_ASSERT(response["choices"][0]["message"]["content"].get<std::string>() ==
+                std::string((size_t) n_chunks * chunk.size(), 'a'));
+    TEST_ASSERT(wire.size() > (1u << 20));
+}
+
 #endif  // !defined(_WIN32)
 
 // ── Chat codec ─────────────────────────────────────────────────────────────
