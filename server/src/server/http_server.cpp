@@ -7254,7 +7254,17 @@ HttpServer::PreparedPrompt HttpServer::prepare_prompt(
                             config_.max_ctx, prepared.error.c_str());
                         std::fflush(stderr);
                     }
-                    prepared.error_status = 500;
+                    if (decision.refused == "raw_exceeds_max_ctx") {
+                        // The raw prompt plus the reply budget does not fit this
+                        // model's context: a request-contract refusal (400), not
+                        // an internal failure, so routed requests can try another
+                        // model and direct requests get a context-overflow error.
+                        prepared.error_status = 400;
+                        prepared.error = context_overflow_message(
+                            config_.max_ctx, prompt_tokens, fallback_max_output);
+                    } else {
+                        prepared.error_status = 500;
+                    }
                     return prepared;
                 }
                 std::fprintf(stderr,

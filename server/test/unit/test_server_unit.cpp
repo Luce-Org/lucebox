@@ -15494,7 +15494,10 @@ struct PflashFallbackRun {
 };
 
 template <typename Backend>
-static PflashFallbackRun run_pflash_fallback_case(int max_ctx, int max_output) {
+static PflashFallbackRun run_pflash_fallback_case(
+        int max_ctx, int max_output, bool routed = false,
+        bool client_sized = false,
+        std::vector<std::string> pflash_required = {}) {
     char trace_path[] = "/tmp/pflash_fallback_view_XXXXXX";
     const int trace_fd = mkstemp(trace_path);
     TEST_ASSERT(trace_fd >= 0);
@@ -15526,6 +15529,9 @@ static PflashFallbackRun run_pflash_fallback_case(int max_ctx, int max_output) {
         request.messages = prompt.messages;
         request.prompt_tokens = run.ids;
         request.max_output = max_output;
+        request.routed = routed;
+        request.max_output_from_client = client_sized;
+        request.pflash_required = std::move(pflash_required);
         run.prepared = HttpServerTestAccess::prepare_prompt(server, request);
         run.counters = HttpServerTestAccess::pflash_failure_counters(server);
     }
@@ -15548,6 +15554,25 @@ TEST_CASE(ServerUnitFixture, test_pflash_fail_closed_switch_keeps_the_error) {
     TEST_ASSERT(run.counters.value("fail_closed", false));
     TEST_ASSERT(run.counters.value("fallback_served", 0) == 0);
     TEST_ASSERT(run.counters["refused_reasons"].value("fail_closed", 0) == 1);
+}
+
+TEST_CASE(ServerUnitFixture, test_pflash_raw_exceeds_ctx_refusal_is_400) {
+    luce_test::ScopedEnvVar fail_closed{"PFLASH_FAIL_CLOSED", nullptr};
+    // A routed client-sized reply stays whole for failover; strict-selection
+    // mapping fails and the raw prompt plus that reply cannot fit max_ctx.
+    // This is a request-context refusal (400) so routing can try a larger-context
+    // model, not an internal 500.
+    const auto run = run_pflash_fallback_case<MockPflashCompressBackend>(
+        8192, 7000, /*routed=*/true, /*client_sized=*/true,
+        {"absent text not in the prompt"});
+    TEST_ASSERT_MSG(run.prepared.error_status == 400, run.prepared.error);
+    TEST_ASSERT_MSG(run.prepared.error.find("maximum context length") != std::string::npos,
+                    run.prepared.error);
+    TEST_ASSERT(run.counters.value("fail_closed", false) == false);
+    TEST_ASSERT_MSG(run.counters["refused_reasons"].value("raw_exceeds_max_ctx", 0) == 1,
+                    run.counters.dump());
+    TEST_ASSERT(run.counters.value("fallback_served", 0) == 0);
+    TEST_ASSERT(run.counters.value("fallback_refused", 0) == 1);
 }
 
 TEST_CASE(ServerUnitFixture, test_pflash_success_path_has_no_fallback) {
