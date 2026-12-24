@@ -205,6 +205,47 @@ TEST_CASE(OutputConstraintFixture, schema_grammar_escapes_backslashes_in_literal
     CHECK(!matches(slash_key, R"({"a\b": 1})"));
 }
 
+TEST_CASE(OutputConstraintFixture, schema_grammar_applies_array_bounds_without_items) {
+    const auto grammar = [](const char * schema) {
+        return json_schema_to_grammar(nlohmann::ordered_json::parse(schema));
+    };
+
+    const auto at_most_one = grammar(R"({"type":"array","maxItems":1})");
+    CHECK(matches(at_most_one, "[]"));
+    CHECK(matches(at_most_one, "[1]"));
+    CHECK(matches(at_most_one, "[[1,2,3]]"));  // only the outer array is bounded
+    CHECK(!matches(at_most_one, "[1,2]"));
+
+    const auto at_least_one = grammar(R"({"type":"array","minItems":1})");
+    CHECK(matches(at_least_one, "[1]"));
+    CHECK(matches(at_least_one, "[1,2,3]"));
+    CHECK(!matches(at_least_one, "[]"));
+
+    const auto mixed = grammar(R"({"type":"array","minItems":2,"maxItems":3})");
+    CHECK(matches(mixed, R"([{"a": 1}, "b"])"));
+    CHECK(matches(mixed, "[1.5, true, null]"));
+    CHECK(!matches(mixed, "[1]"));
+    CHECK(!matches(mixed, "[1,2,3,4]"));
+
+    const auto empty = grammar(R"({"type":"array","maxItems":0})");
+    CHECK(matches(empty, "[]"));
+    CHECK(!matches(empty, "[1]"));
+
+    const auto property = grammar(
+        R"({"type":"object","properties":{"tags":{"type":"array","maxItems":1}},"required":["tags"]})");
+    CHECK(matches(property, R"({"tags": ["a"]})"));
+    CHECK(!matches(property, R"({"tags": ["a", "b"]})"));
+
+    const auto nullable = grammar(R"({"type":["array","null"],"minItems":1})");
+    CHECK(matches(nullable, "null"));
+    CHECK(matches(nullable, "[1]"));
+    CHECK(!matches(nullable, "[]"));
+
+    const auto unbounded = grammar(R"({"type":"array"})");
+    CHECK(matches(unbounded, "[]"));
+    CHECK(matches(unbounded, "[1,2,3]"));
+}
+
 TEST_CASE(OutputConstraintFixture, sampler_redraws_a_rejected_token_from_the_allowed_ones) {
     auto constraint = schema_constraint();
     SamplerCfg cfg;
