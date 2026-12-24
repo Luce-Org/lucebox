@@ -15,9 +15,11 @@
 #include <atomic>
 #include <thread>
 #include <algorithm>
+#include <cfloat>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <memory>
 #include <random>
 #include <unordered_map>
 #include <vector>
@@ -95,6 +97,46 @@ TEST_CASE(GpuSamplerCudaFixture, test_gpu_sampler_greedy_matches_cpu) {
         const int gpu_tok = geometric_sample_logits_cuda(logits.data(), vocab, cfg, history,
                                                0.0, /*on_device=*/false);
         TEST_ASSERT_MSG(gpu_tok == cpu_tok, "greedy GPU token must equal CPU argmax");
+    }
+}
+
+TEST_CASE(GpuSamplerCudaFixture, test_gpu_sampler_extreme_rows) {
+    if (!gpu_sampler_test_available()) { std::fprintf(stderr, " (skip: no CUDA) "); return; }
+    for (int vocab : {3, 1024, 1025}) {
+        float * device = nullptr;
+        REQUIRE(cudaMalloc(&device, vocab * sizeof(float)) == cudaSuccess);
+        std::unique_ptr<float, decltype(&cudaFree)> storage(device, cudaFree);
+        for (float fill : {-FLT_MAX, -INFINITY}) {
+            std::vector<float> logits(vocab, fill);
+            REQUIRE(cudaMemcpy(device, logits.data(), vocab * sizeof(float), cudaMemcpyHostToDevice) == cudaSuccess);
+            SamplerCfg cfg;
+            CHECK(geometric_sample_logits_cuda(logits.data(), vocab, cfg, {}, 0.5, false) == 0);
+            CHECK(geometric_sample_device_logits_cuda(device, vocab, cfg, {}, 0.5) == 0);
+
+            cfg.temp = 1.0f;
+            const int host_tok = geometric_sample_logits_cuda(logits.data(), vocab, cfg, {}, 0.5, false);
+            const int dev_tok = geometric_sample_device_logits_cuda(device, vocab, cfg, {}, 0.5);
+            if (fill == -INFINITY) {
+                CHECK(host_tok == 0);
+                CHECK(dev_tok == 0);
+            } else {
+                CHECK(host_tok >= 0 && host_tok < vocab);
+                CHECK(dev_tok >= 0 && dev_tok < vocab);
+            }
+            std::vector<float> probs(vocab);
+            REQUIRE(geometric_compute_probs_cuda(logits.data(), vocab, cfg, {}, probs.data(), false));
+            for (int i = 0; i < vocab; ++i) {
+                const float expected = fill == -INFINITY ? (i == 0 ? 1.0f : 0.0f) : 1.0f / vocab;
+                REQUIRE(std::fabs(probs[i] - expected) < 1e-6f);
+            }
+        }
+
+        // A single finite logit must beat masked tokens even at the lowest float.
+        std::vector<float> logits(vocab, -INFINITY);
+        logits.back() = -FLT_MAX;
+        REQUIRE(cudaMemcpy(device, logits.data(), vocab * sizeof(float), cudaMemcpyHostToDevice) == cudaSuccess);
+        CHECK(geometric_sample_logits_cuda(logits.data(), vocab, {}, {}, 0.5, false) == vocab - 1);
+        CHECK(geometric_sample_device_logits_cuda(device, vocab, {}, {}, 0.5) == vocab - 1);
     }
 }
 
