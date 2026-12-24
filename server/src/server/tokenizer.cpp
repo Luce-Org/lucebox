@@ -1131,33 +1131,40 @@ std::vector<int32_t> Tokenizer::encode_matching(
     };
 
     // Split text into segments: alternating normal text and special tokens.
-    // Special tokens are matched greedily (longest first).
+    // Special tokens are matched greedily (longest first). Cache each token's
+    // next occurrence instead of rescanning the remaining text for every added
+    // token after each match: that was O(matches * added * text) on prompts
+    // with many repeated control tokens.
+    std::vector<size_t> next_pos(added.size(), std::string::npos);
+    for (size_t i = 0; i < added.size(); ++i) {
+        next_pos[i] = text.find(added[i].first, 0);
+    }
     size_t pos = 0;
     while (pos < text.size()) {
         // Try to match any added token at current position.
-        bool matched = false;
-        for (const auto & [tok_str, tok_id] : added) {
-            if (pos + tok_str.size() <= text.size() &&
-                text.compare(pos, tok_str.size(), tok_str) == 0) {
-                if (stays_text(pos, tok_id)) plain(tok_str);
-                else ids.push_back(tok_id);
-                pos += tok_str.size();
-                matched = true;
-                break;
+        size_t chosen = added.size();
+        size_t next_special = std::string::npos;
+        for (size_t i = 0; i < added.size(); ++i) {
+            const std::string & tok_str = added[i].first;
+            if (next_pos[i] != std::string::npos && next_pos[i] < pos) {
+                next_pos[i] = text.find(tok_str, pos);
             }
-        }
-        if (matched) continue;
-
-        // Find the next special token (or end of string).
-        size_t next_special = text.size();
-        for (const auto & [tok_str, tok_id] : added) {
-            size_t found = text.find(tok_str, pos);
-            if (found != std::string::npos && found < next_special) {
-                next_special = found;
+            if (next_pos[i] == pos && chosen == added.size()) {
+                chosen = i;
             }
+            if (next_pos[i] < next_special) next_special = next_pos[i];
+        }
+        if (chosen != added.size()) {
+            const std::string & tok_str = added[chosen].first;
+            const int32_t tok_id = added[chosen].second;
+            if (stays_text(pos, tok_id)) plain(tok_str);
+            else ids.push_back(tok_id);
+            pos += tok_str.size();
+            continue;
         }
 
-        // Pre-tokenize + BPE the normal segment.
+        // Pre-tokenize + BPE the normal segment up to the next special token.
+        if (next_special == std::string::npos) next_special = text.size();
         plain(text.substr(pos, next_special - pos));
         pos = next_special;
     }
