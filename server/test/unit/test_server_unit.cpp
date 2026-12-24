@@ -1194,6 +1194,35 @@ TEST_CASE(ServerUnitFixture, test_tokenizer_whitespace_run_ends_at_last_newline)
     TEST_ASSERT(tok.decode(tok.encode(x)) == x);
 }
 
+// A prompt with many repeated special/control tokens must encode in linear
+// time: rescanning the rest of the text for every added-token definition after
+// each match made tokenization quadratic.
+TEST_CASE(ServerUnitFixture, test_tokenizer_repeated_special_tokens_scale) {
+    std::vector<std::string> controls = {"<|im_start|>", "<|im_end|>"};
+    for (int i = 0; i < 240; ++i) {
+        controls.push_back("<|extra_" + std::to_string(i) + "|>");
+    }
+    std::string text;
+    text.reserve(5000 * 14);
+    for (int i = 0; i < 5000; ++i) text += "x<|im_start|>";
+    const std::string path = write_pflash_bpe_tokenizer_fixture({}, "x", controls);
+    Tokenizer tok;
+    TEST_ASSERT(tok.load_from_gguf(path.c_str()));
+    unlink(path.c_str());
+
+    const int32_t marker = tok.token_to_id("<|im_start|>");
+    const int32_t x = tok.token_to_id("x");
+    TEST_ASSERT(marker >= 0 && x >= 0);
+    const auto t0 = std::chrono::steady_clock::now();
+    const std::vector<int32_t> ids = tok.encode(text, /*match_control=*/true);
+    const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::steady_clock::now() - t0).count();
+    TEST_ASSERT(ids.size() == 10000);
+    TEST_ASSERT(ids[0] == x && ids[1] == marker && ids[9998] == x && ids[9999] == marker);
+    TEST_ASSERT_MSG(ms < 2000, "repeated special-token encoding took " +
+                    std::to_string(ms) + " ms");
+}
+
 // DeepSeek V3/V4 (`deepseek-v3`, `joyai-llm` pre) isolates \p{N}{1,3} and
 // [一-龥぀-ゟ゠-ヿ]+ before its main split, so a whitespace run in front of a
 // number or CJK text ends its segment and stays one piece: HF splits "a  1" as
