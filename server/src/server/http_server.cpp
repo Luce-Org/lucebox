@@ -3435,15 +3435,17 @@ bool HttpServer::parse_endpoint_request(
         if (body.contains("instructions")) {
             // Strip billing header from codex instructions before hashing.
             std::string instructions = normalize_system_for_cache(body["instructions"]);
-            json system_message = {{"role", "system"}, {"content", instructions}};
-            if (req.messages.is_array()) {
-                req.messages.insert(req.messages.begin(), system_message);
-            } else {
-                req.messages = json::array({
-                    system_message,
-                    {{"role", "user"},
-                     {"content", body.value("input", json())}},
-                });
+            if (!instructions.empty()) {
+                json system_message = {{"role", "system"}, {"content", instructions}};
+                if (req.messages.is_array()) {
+                    req.messages.insert(req.messages.begin(), system_message);
+                } else {
+                    req.messages = json::array({
+                        system_message,
+                        {{"role", "user"},
+                         {"content", body.value("input", json())}},
+                    });
+                }
             }
         }
         return true;
