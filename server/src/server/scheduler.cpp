@@ -457,7 +457,7 @@ private:
             std::lock_guard<std::mutex> lock(job->write_mu);
             drained = buf.flush(job->fd) ? buf.empty() : true;
         }
-        if (drained || buf.pending() > kMaxSlotSendBuffer) {
+        if (drained) {
             finish_job(job);
         } else {
             DrainJob d;
@@ -997,14 +997,6 @@ private:
             }
         }
         if (drained) {
-            finish_job(s.job);
-        } else if (s.send_buffer.pending() > kMaxSlotSendBuffer) {
-            // Non-streaming output is materialized only at retirement, after
-            // the live-slot cap check. Do not park an oversized final
-            // response in drains when the client cannot accept it now.
-            std::fprintf(stderr,
-                "[parallel] slot %d final response exceeds client buffer "
-                "cap -- dropping response\n", idx);
             finish_job(s.job);
         } else {
             DrainJob d;
