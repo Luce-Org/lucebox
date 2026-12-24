@@ -9226,30 +9226,85 @@ int HttpServer::read_http_request(SocketHandle fd, HttpRequest & out) {
     }
     out.query = std::move(query_string);
 
-    // Find Content-Length.
-    long content_length = 0;
+    // Parse header fields line by line. Substring searches over the whole
+    // header block matched names inside values or other headers (for example
+    // X-Content-Length: 0) and accepted trailing garbage after digits.
+    long long content_length = 0;
+    bool have_content_length = false;
+    bool bad_headers = false;
     {
-        std::string headers = buf.substr(0, hend);
-        std::string lower_headers = headers;
-        std::transform(lower_headers.begin(), lower_headers.end(),
-                       lower_headers.begin(), ::tolower);
-        const size_t ua_pos = lower_headers.find("\r\nuser-agent:");
-        if (ua_pos != std::string::npos) {
-            size_t start = ua_pos + 13;
-            while (start < headers.size() && headers[start] == ' ') ++start;
-            const size_t end = headers.find("\r\n", start);
-            out.user_agent = headers.substr(start, end == std::string::npos ? std::string::npos : end - start);
-        }
-        size_t cl_pos = lower_headers.find("content-length:");
-        if (cl_pos != std::string::npos) {
-            size_t val_start = cl_pos + 15;
-            while (val_start < lower_headers.size() &&
-                   lower_headers[val_start] == ' ') val_start++;
-            content_length = std::strtol(headers.c_str() + val_start, nullptr, 10);
+        size_t pos = line_end + 1;
+        const auto lower_ascii = [](std::string value) {
+            std::transform(value.begin(), value.end(), value.begin(),
+                           [](unsigned char c) { return (char) std::tolower(c); });
+            return value;
+        };
+        while (pos < (size_t) hend) {
+            size_t nl = buf.find('\n', pos);
+            size_t end = (nl == std::string::npos || nl > (size_t) hend)
+                             ? (size_t) hend : nl;
+            std::string header_line = buf.substr(pos, end - pos);
+            if (!header_line.empty() && header_line.back() == '\r') {
+                header_line.pop_back();
+            }
+            pos = (nl == std::string::npos || nl >= (size_t) hend)
+                      ? (size_t) hend : nl + 1;
+            if (header_line.empty()) continue;
+            const size_t colon = header_line.find(':');
+            if (colon == std::string::npos) continue;
+            std::string name = header_line.substr(0, colon);
+            while (!name.empty() && (name.back() == ' ' || name.back() == '\t')) {
+                name.pop_back();
+            }
+            const std::string lname = lower_ascii(std::move(name));
+            if (lname == "user-agent") {
+                if (out.user_agent.empty()) {
+                    size_t value_start = colon + 1;
+                    while (value_start < header_line.size() &&
+                           (header_line[value_start] == ' ' || header_line[value_start] == '\t')) {
+                        ++value_start;
+                    }
+                    out.user_agent = header_line.substr(value_start);
+                }
+            } else if (lname == "content-length") {
+                size_t value_start = colon + 1;
+                while (value_start < header_line.size() &&
+                       (header_line[value_start] == ' ' || header_line[value_start] == '\t')) {
+                    ++value_start;
+                }
+                size_t value_end = header_line.size();
+                while (value_end > value_start &&
+                       (header_line[value_end - 1] == ' ' || header_line[value_end - 1] == '\t')) {
+                    --value_end;
+                }
+                const std::string value = header_line.substr(value_start, value_end - value_start);
+                if (value.empty() ||
+                    value.find_first_not_of("0123456789") != std::string::npos) {
+                    bad_headers = true;
+                    continue;
+                }
+                errno = 0;
+                char * parse_end = nullptr;
+                const long long parsed = std::strtoll(value.c_str(), &parse_end, 10);
+                if (errno == ERANGE || parse_end != value.c_str() + value.size() ||
+                    parsed < 0) {
+                    bad_headers = true;
+                    continue;
+                }
+                if (have_content_length && parsed != content_length) {
+                    bad_headers = true;
+                    continue;
+                }
+                content_length = parsed;
+                have_content_length = true;
+            } else if (lname == "transfer-encoding") {
+                // Chunked/other transfer codings are not implemented here;
+                // refuse rather than reading a wrong or empty body.
+                bad_headers = true;
+            }
         }
     }
-
-    if (content_length < 0 || content_length > 64 * 1024 * 1024) return 400;
+    if (bad_headers || content_length < 0 || content_length > 64 * 1024 * 1024) return 400;
 
     // Read body.
     const auto body_limit = Clock::now() + std::chrono::milliseconds(lim.body_total_ms);
