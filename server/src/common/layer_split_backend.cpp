@@ -178,6 +178,10 @@ bool LayerSplitBackend::snapshot_adopt(int slot,
     return adapter_ && adapter_->snapshot_adopt(slot, ctx, buf, cur_pos, last_tok);
 }
 
+ModelBackend::MemoryReport LayerSplitBackend::memory_report() const {
+    return adapter_ ? adapter_->memory_report() : MemoryReport{};
+}
+
 GenerateResult LayerSplitBackend::restore_and_generate_impl(
         int slot, const GenerateRequest & req, const DaemonIO & io) {
     GenerateResult result;

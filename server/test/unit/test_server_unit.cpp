@@ -28,6 +28,8 @@
 #include "server/api_adapters.h"
 #include "server/image_input.h"
 #include "qwen35/qwen35_backend.h"
+#include "inkling2/inkling2_backend.h"
+#include "qwen4exp/qwen4exp_backend.h"
 #include "qwen4exp/qwen4exp_graph.h"
 #include "common/cuda_graph_overrides.h"
 #include "engine/luce_engine.h"
@@ -29182,4 +29184,687 @@ TEST_CASE(ServerUnitFixture, test_sse_emitter_muse_atem_short_tool_name) {
         TEST_ASSERT(em.accumulated_text().find("<atem:function_calls>") != std::string::npos);
         TEST_ASSERT(em.accumulated_text().find("right now.") != std::string::npos);
     }
+}
+
+TEST_CASE(ServerUnitFixture, test_props_memory_disk_summary) {
+    const std::string tok_path = write_deepseek_marker_tokenizer_fixture();
+    Tokenizer tokenizer;
+    TEST_ASSERT(tokenizer.load_from_gguf(tok_path.c_str()));
+
+    // 1. Disk cache disabled -> memory.disk is null.
+    {
+        LuceEngine engine(std::make_unique<DiskPayloadBackend>());
+        ServerConfig config;
+        config.prefix_cache_cap = 2;
+        HttpServer server(engine, tokenizer, config);
+        SchedulerTestHarness::publish_memory_report(server);
+        const json mem = SchedulerTestHarness::memory_json(server);
+        TEST_ASSERT(mem.contains("disk"));
+        TEST_ASSERT(mem["disk"].is_null());
+    }
+
+    // 2. Disk cache enabled with >32 entries and another model's entry in the
+    //    same directory: exact bytes/budget/count, sorted newest-first, capped
+    //    at 32, scoped to this model's salt, and free of paths/hashes/prompts.
+    const std::string dir = test_tmp_path("luce_test_props_memory_disk").string();
+    rm_rf(dir);
+    {
+        auto backend_owner = std::make_unique<DiskPayloadBackend>();
+        DiskPayloadBackend & backend = *backend_owner;
+        LuceEngine engine(std::move(backend_owner));
+        ServerConfig config = disk_session_config(dir);
+        config.disk_cache_ttl_hours = 0.0;
+        HttpServer server(engine, tokenizer, config);
+
+        DiskPrefixCache & disk = SchedulerTestHarness::disk_cache(server);
+        TEST_ASSERT(!disk.disabled());
+        std::atomic<uint64_t> now_s{1000};
+        disk.set_clock([&]() { return now_s.load(std::memory_order_relaxed); });
+        backend.put(0, 40);
+        disk.learn_layout(Checkpoint::of_cache_slot(0));
+
+        constexpr int kModelAEntries = 35;
+        for (int i = 0; i < kModelAEntries; ++i) {
+            now_s.store(1000 + static_cast<uint64_t>(i) * 10, std::memory_order_relaxed);
+            TEST_ASSERT(disk.save(Checkpoint::of_cache_slot(0),
+                                  disk_test_key(40, 1000 + i * 100)));
+        }
+        disk.drain();
+        const uint64_t model_a_bytes = disk.total_bytes();
+        TEST_ASSERT(model_a_bytes > 0);
+
+        // Save one newer entry from a different model identity in the same dir.
+        {
+            DiskPayloadBackend other_backend;
+            other_backend.put(0, 40);
+            DiskCacheConfig other_cfg;
+            other_cfg.cache_dir = dir;
+            other_cfg.min_tokens = 1;
+            other_cfg.ttl_seconds = 0;
+            DiskPrefixCache other_disk(other_cfg, other_backend);
+            std::array<uint8_t, 16> other_salt{};
+            other_salt[0] = 0xAB;
+            other_disk.set_identity_salt(other_salt);
+            TEST_ASSERT(other_disk.init() && !other_disk.disabled());
+            other_disk.learn_layout(Checkpoint::of_cache_slot(0));
+            now_s.store(99999, std::memory_order_relaxed);
+            TEST_ASSERT(other_disk.save(Checkpoint::of_cache_slot(0),
+                                        disk_test_key(40, 90000)));
+            other_disk.drain();
+        }
+        TEST_ASSERT(disk.total_bytes() > model_a_bytes);
+        TEST_ASSERT(disk.entry_count() == kModelAEntries + 1);
+
+        SchedulerTestHarness::publish_memory_report(server);
+        const json mem = SchedulerTestHarness::memory_json(server);
+        TEST_ASSERT(mem.contains("disk") && mem["disk"].is_object());
+        const json & dj = mem["disk"];
+        TEST_ASSERT(dj.size() == 4);
+        TEST_ASSERT(dj["bytes"].get<uint64_t>() == model_a_bytes);
+        TEST_ASSERT(dj["budget_bytes"].get<uint64_t>() == disk.budget_bytes());
+        TEST_ASSERT(dj["count"].get<size_t>() == kModelAEntries);
+        TEST_ASSERT(dj["entries"].is_array());
+        TEST_ASSERT(dj["entries"].size() == 32);
+
+        uint64_t prev_ts = UINT64_MAX;
+        for (size_t i = 0; i < dj["entries"].size(); ++i) {
+            const json & entry = dj["entries"][i];
+            TEST_ASSERT(entry.size() == 3);
+            TEST_ASSERT(entry.contains("tokens") && entry.contains("bytes") &&
+                        entry.contains("last_used_s"));
+            const uint64_t expected_ts =
+                1000 + static_cast<uint64_t>(kModelAEntries - 1 - i) * 10;
+            const uint64_t ts = entry["last_used_s"].get<uint64_t>();
+            TEST_ASSERT(ts == expected_ts);
+            TEST_ASSERT(ts <= prev_ts);
+            TEST_ASSERT(entry["tokens"].get<uint32_t>() == 40);
+            TEST_ASSERT(entry["bytes"].get<uint64_t>() > 0);
+            prev_ts = ts;
+        }
+
+        const std::string dumped = dj.dump();
+        TEST_ASSERT(dumped.find(dir) == std::string::npos);
+        TEST_ASSERT(dumped.find(".dkv") == std::string::npos);
+        TEST_ASSERT(dumped.find("hash") == std::string::npos);
+        TEST_ASSERT(dumped.find("path") == std::string::npos);
+        TEST_ASSERT(dumped.find("prompt") == std::string::npos);
+
+        // Drain before now_s leaves scope so the background writer cannot
+        // invoke the captured clock callback after stack teardown.
+        disk.drain();
+    }
+
+    // 3. Expired entries are excluded from committed memory.disk totals.
+    rm_rf(dir);
+    {
+        auto backend_owner = std::make_unique<DiskPayloadBackend>();
+        DiskPayloadBackend & backend = *backend_owner;
+        LuceEngine engine(std::move(backend_owner));
+        ServerConfig config = disk_session_config(dir);
+        config.disk_cache_ttl_hours = 1.0;  // 3600 s
+        HttpServer server(engine, tokenizer, config);
+
+        DiskPrefixCache & disk = SchedulerTestHarness::disk_cache(server);
+        std::atomic<uint64_t> now_s{1000};
+        disk.set_clock([&]() { return now_s.load(std::memory_order_relaxed); });
+        backend.put(0, 40);
+        disk.learn_layout(Checkpoint::of_cache_slot(0));
+        TEST_ASSERT(disk.save(Checkpoint::of_cache_slot(0), disk_test_key(40, 1)));
+        disk.drain();
+        TEST_ASSERT(SchedulerTestHarness::memory_json(server)["disk"]["count"].get<size_t>() == 1);
+
+        now_s.store(1000 + 3601, std::memory_order_relaxed);
+        const json expired_dj = SchedulerTestHarness::memory_json(server)["disk"];
+        TEST_ASSERT(expired_dj["count"].get<size_t>() == 0);
+        TEST_ASSERT(expired_dj["bytes"].get<uint64_t>() == 0);
+        TEST_ASSERT(expired_dj["entries"].empty());
+        disk.drain();
+    }
+
+    // 4. Concurrent engine whose checkpoints do not live in backend slots
+    //    reports memory.disk == null even when a disk cache dir is configured.
+    rm_rf(dir);
+    {
+        struct NonBackendSlotEngine final : BatchEngine {
+            int slot_count() const override { return 1; }
+            int max_context() const override { return 64; }
+            bool supports_prefix_store() const override { return true; }
+            bool prefix_store_in_backend_snapshots() const override { return false; }
+            size_t estimate_prefix_store_bytes(int) const override { return 256; }
+            bool token_is_eos(int32_t t) const override { return t == 2; }
+            StepPlanLimits step_plan_limits(int) const override { return {1, 64, 64, 64}; }
+            AdmitResult admit(uint64_t, const std::vector<int32_t> &, const SamplerCfg &) override { return {}; }
+            StepResult step(const StepPlan &) override { return {}; }
+            void retire(int) override {}
+        };
+        auto backend_owner = std::make_unique<DiskPayloadBackend>();
+        DiskPayloadBackend & backend = *backend_owner;
+        LuceEngine engine(std::move(backend_owner));
+        ServerConfig config = disk_session_config(dir);
+        HttpServer server(engine, tokenizer, config);
+        NonBackendSlotEngine batch_engine;
+        BackendCheckpoints backend_checkpoints(backend);
+        EngineCheckpoints engine_checkpoints(batch_engine, backend_checkpoints);
+        SchedulerTestHarness::kv_cache(server).attach_engine(engine_checkpoints);
+        const json mem = SchedulerTestHarness::memory_json(server);
+        TEST_ASSERT(mem.contains("disk") && mem["disk"].is_null());
+    }
+
+    rm_rf(dir);
+    unlink(tok_path.c_str());
+}
+
+#if !defined(_WIN32)
+TEST_CASE(ServerUnitFixture, test_scheduler_publishes_memory_report_on_mid_prefill_capture) {
+    const std::string tok_path = write_deepseek_marker_tokenizer_fixture();
+    Tokenizer tokenizer;
+    TEST_ASSERT(tokenizer.load_from_gguf(tok_path.c_str()));
+
+    struct ReportingPayloadBackend : DiskPayloadBackend {
+        MemoryReport memory_report() const override {
+            MemoryReport r;
+            r.available = true;
+            r.cache.capacity_tokens = 64;
+            r.cache.live_tokens = 0;
+            for (const auto & [slot, p] : slots) {
+                r.snapshots.push_back({slot, p.pos, 256, true});
+            }
+            return r;
+        }
+    };
+
+    // Case 1: mid-prefill capture publishes before the job finishes or retires.
+    {
+        struct MidCaptureEngine final : BatchEngine {
+            DiskPayloadBackend & backend;
+            std::mutex mu;
+            std::condition_variable cv;
+            int chunk = 0;
+            bool in_chunk2 = false;
+            bool release_chunk2 = false;
+            PrefixCaptureTicket active_capture;
+
+            explicit MidCaptureEngine(DiskPayloadBackend & b) : backend(b) {}
+            int slot_count() const override { return 2; }
+            int max_context() const override { return 64; }
+            bool supports_prefix_store() const override { return true; }
+            bool prefix_store_in_backend_snapshots() const override { return true; }
+            size_t estimate_prefix_store_bytes(int) const override { return 256; }
+            bool token_is_eos(int32_t token) const override { return token == 2; }
+            StepPlanLimits step_plan_limits(int) const override { return {1, 3, 3, 3}; }
+            AdmitResult admit(uint64_t id, const std::vector<int32_t> & p,
+                              const SamplerCfg & s) override {
+                return admit_with_prefix(id, p, s, {});
+            }
+            AdmitResult admit_with_prefix(uint64_t, const std::vector<int32_t> &,
+                                          const SamplerCfg &,
+                                          const PrefixStorePlan & plan) override {
+                std::lock_guard<std::mutex> lk(mu);
+                active_capture = plan.capture;
+                AdmitResult r;
+                r.status = AdmitResult::Status::admitted;
+                r.slot = 0;
+                r.prefix_store.capture = plan.capture;
+                return r;
+            }
+            StepResult step(const StepPlan & plan) override {
+                std::unique_lock<std::mutex> lk(mu);
+                StepResult res;
+                for (const auto & sl : plan.prefills) {
+                    ++chunk;
+                    PrefillOutput out;
+                    out.slot = sl.slot;
+                    if (chunk == 1) {
+                        out.status = PrefillOutput::Status::advanced;
+                        if (active_capture.valid()) {
+                            const int idx = static_cast<int>(active_capture.checkpoint.id) - 1;
+                            backend.slots[idx] = DiskPayloadBackend::make(
+                                active_capture.checkpoint.tokens);
+                            out.prefix_store.status = PrefixStoreEvent::Status::saved;
+                            out.prefix_store.ticket = active_capture;
+                            out.prefix_store.bytes = 256;
+                            active_capture = {};
+                        }
+                    } else {
+                        in_chunk2 = true;
+                        cv.notify_all();
+                        cv.wait_for(lk, std::chrono::seconds(5),
+                                    [&] { return release_chunk2; });
+                        out.status = PrefillOutput::Status::completed;
+                        out.token = 2;
+                    }
+                    res.prefills.push_back(std::move(out));
+                }
+                return res;
+            }
+            void retire(int) override {}
+            void discard_prefix_store(PrefixStoreRef cp) override {
+                backend.drop(static_cast<int>(cp.id) - 1);
+            }
+        };
+        struct MidCaptureBackend final : ReportingPayloadBackend {
+            MidCaptureEngine engine{*this};
+            BatchEngine * batch_engine() override { return &engine; }
+        };
+
+        auto backend_owner = std::make_unique<MidCaptureBackend>();
+        MidCaptureBackend & backend = *backend_owner;
+        LuceEngine engine(std::move(backend_owner));
+        ServerConfig config;
+        config.arch = "qwen35";
+        config.max_ctx = 64;
+        config.prefix_cache_cap = 4;
+        config.concurrent_prefix_cache = true;
+        config.concurrent_prefix_cache_max_bytes = 4096;
+        config.admission_coalesce_ms = 0;
+        HttpServer server(engine, tokenizer, config);
+
+        int fds[2]{-1, -1};
+        TEST_ASSERT(socketpair(AF_UNIX, SOCK_STREAM, 0, fds) == 0);
+        ServerJob job;
+        job.fd = fds[0];
+        job.req.format = ApiFormat::OPENAI_CHAT;
+        job.req.tools = json::array({{{"type", "function"},
+                                      {"function", {{"name", "ls"}}}}});
+        job.req.prompt_tokens = {1, 100, 3, 101, 4, 102, 2, 3, 103, 4};
+        job.req.max_output = 1;
+        job.req.stream = false;
+        job.req.model = "scheduler-test";
+        job.req.response_id = "mid-capture-telemetry";
+
+        std::thread sched([&] { SchedulerTestHarness::run(server, backend.engine); });
+        SchedulerTestHarness::enqueue(server, &job);
+
+        {
+            std::unique_lock<std::mutex> lk(backend.engine.mu);
+            TEST_ASSERT(backend.engine.cv.wait_for(lk, std::chrono::seconds(5),
+                [&] { return backend.engine.in_chunk2; }));
+        }
+
+        // Report #1 came from BatchScheduler construction; report #2 must
+        // already be published mid-prefill before chunk 2 finishes or retires.
+        const json mid_mem = SchedulerTestHarness::memory_json(server);
+        TEST_ASSERT(mid_mem["reports_published"].get<uint64_t>() >= 2);
+        TEST_ASSERT(mid_mem["snapshots"]["count"].get<size_t>() == 1);
+        TEST_ASSERT(mid_mem["snapshots"]["slots"][0]["tokens"].get<int>() == 3);
+
+        {
+            std::lock_guard<std::mutex> lk(backend.engine.mu);
+            backend.engine.release_chunk2 = true;
+            backend.engine.cv.notify_all();
+        }
+        {
+            std::unique_lock<std::mutex> lk(job.mu);
+            TEST_ASSERT(job.cv.wait_for(lk, std::chrono::seconds(5),
+                                        [&] { return job.done; }));
+        }
+        SchedulerTestHarness::stop(server);
+        sched.join();
+        close(fds[0]);
+        close(fds[1]);
+    }
+
+    // Case 2: invalidation during admit_job() publishes immediately before step() finishes.
+    {
+        struct InvalidateOnAdmitEngine final : BatchEngine {
+            DiskPayloadBackend & backend;
+            std::mutex mu;
+            std::condition_variable cv;
+            bool in_step = false;
+            bool release_step = false;
+
+            explicit InvalidateOnAdmitEngine(DiskPayloadBackend & b) : backend(b) {}
+            int slot_count() const override { return 2; }
+            int max_context() const override { return 64; }
+            bool supports_prefix_store() const override { return true; }
+            bool prefix_store_in_backend_snapshots() const override { return true; }
+            size_t estimate_prefix_store_bytes(int) const override { return 256; }
+            bool token_is_eos(int32_t token) const override { return token == 2; }
+            StepPlanLimits step_plan_limits(int) const override { return {1, 64, 64, 64}; }
+            AdmitResult admit(uint64_t id, const std::vector<int32_t> & p,
+                              const SamplerCfg & s) override {
+                return admit_with_prefix(id, p, s, {});
+            }
+            AdmitResult admit_with_prefix(uint64_t, const std::vector<int32_t> &,
+                                          const SamplerCfg &,
+                                          const PrefixStorePlan & plan) override {
+                AdmitResult r;
+                r.status = AdmitResult::Status::admitted;
+                r.slot = 0;
+                if (plan.restore.valid()) {
+                    r.prefix_store.restore_attempted = true;
+                    r.prefix_store.invalidated = plan.restore;
+                    backend.drop(static_cast<int>(plan.restore.id) - 1);
+                }
+                return r;
+            }
+            StepResult step(const StepPlan & plan) override {
+                std::unique_lock<std::mutex> lk(mu);
+                in_step = true;
+                cv.notify_all();
+                cv.wait_for(lk, std::chrono::seconds(5),
+                            [&] { return release_step; });
+                StepResult res;
+                for (const auto & sl : plan.prefills) {
+                    res.prefills.push_back({sl.slot, PrefillOutput::Status::completed, 2, {}});
+                }
+                return res;
+            }
+            void retire(int) override {}
+            void discard_prefix_store(PrefixStoreRef cp) override {
+                backend.drop(static_cast<int>(cp.id) - 1);
+            }
+        };
+        struct InvalidateBackend final : ReportingPayloadBackend {
+            InvalidateOnAdmitEngine engine{*this};
+            BatchEngine * batch_engine() override { return &engine; }
+        };
+
+        auto backend_owner = std::make_unique<InvalidateBackend>();
+        InvalidateBackend & backend = *backend_owner;
+        LuceEngine engine(std::move(backend_owner));
+        ServerConfig config;
+        config.arch = "qwen35";
+        config.max_ctx = 64;
+        config.prefix_cache_cap = 4;
+        config.concurrent_prefix_cache = true;
+        config.concurrent_prefix_cache_max_bytes = 4096;
+        config.admission_coalesce_ms = 0;
+        HttpServer server(engine, tokenizer, config);
+
+        backend.slots[0] = DiskPayloadBackend::make(2);
+        SchedulerTestHarness::prefix_cache(server).confirm_inline_snap(
+            0, 2, {1, 100}, false, 256);
+
+        int fds[2]{-1, -1};
+        TEST_ASSERT(socketpair(AF_UNIX, SOCK_STREAM, 0, fds) == 0);
+        ServerJob job;
+        job.fd = fds[0];
+        job.req.format = ApiFormat::OPENAI_CHAT;
+        job.req.prompt_tokens = {1, 100, 999};
+        job.req.max_output = 1;
+        job.req.stream = false;
+        job.req.model = "scheduler-test";
+        job.req.response_id = "invalidate-telemetry";
+
+        std::thread sched([&] { SchedulerTestHarness::run(server, backend.engine); });
+        SchedulerTestHarness::enqueue(server, &job);
+
+        {
+            std::unique_lock<std::mutex> lk(backend.engine.mu);
+            TEST_ASSERT(backend.engine.cv.wait_for(lk, std::chrono::seconds(5),
+                [&] { return backend.engine.in_step; }));
+        }
+
+        const json admit_mem = SchedulerTestHarness::memory_json(server);
+        TEST_ASSERT(admit_mem["reports_published"].get<uint64_t>() >= 2);
+        TEST_ASSERT(admit_mem["snapshots"]["count"].get<size_t>() == 0);
+
+        {
+            std::lock_guard<std::mutex> lk(backend.engine.mu);
+            backend.engine.release_step = true;
+            backend.engine.cv.notify_all();
+        }
+        {
+            std::unique_lock<std::mutex> lk(job.mu);
+            TEST_ASSERT(job.cv.wait_for(lk, std::chrono::seconds(5),
+                                        [&] { return job.done; }));
+        }
+        SchedulerTestHarness::stop(server);
+        sched.join();
+        close(fds[0]);
+        close(fds[1]);
+    }
+
+    unlink(tok_path.c_str());
+}
+#endif  // !defined(_WIN32)
+
+TEST_CASE(ServerUnitFixture, test_layer_split_backend_forwards_memory_report) {
+    struct MinimalLayerSplitAdapter : LayerSplitAdapter {
+        const char * name() const override { return "minimal"; }
+        bool init() override { return true; }
+        int max_context() const override { return 2048; }
+        void reset_request_state() override {}
+        bool prefill(const std::vector<int32_t> &, int, int &) override { return true; }
+        bool decode_ar(int, int, ThinkingBudget &, const std::vector<int32_t> &,
+                       std::vector<int32_t> &, const DaemonIO &) override { return true; }
+        void free_drafter() override {}
+        void shutdown() override {}
+    };
+
+    struct ReportingLayerSplitAdapter final : MinimalLayerSplitAdapter {
+        ModelBackend::MemoryReport memory_report() const override {
+            ModelBackend::MemoryReport r;
+            r.available = true;
+            r.cache.host = true;
+            r.cache.capacity_tokens = 2048;
+            r.cache.live_tokens = 512;
+            r.cache.kv_bytes = 4096;
+            r.cache.recurrent_bytes = 1024;
+            r.cache.draft_feature_bytes = 512;
+            r.cache.other_bytes = 64;
+            r.cache.host_state_bytes = 128;
+            r.snapshots.push_back({0, 512, 2048, true, 256});
+            return r;
+        }
+    };
+
+    // Null adapter returns default unavailable report.
+    {
+        LayerSplitBackend backend(nullptr);
+        const auto r = backend.memory_report();
+        TEST_ASSERT(!r.available);
+        TEST_ASSERT(r.snapshots.empty());
+    }
+
+    // Adapter without override returns default unavailable report.
+    {
+        LayerSplitBackend backend(std::make_unique<MinimalLayerSplitAdapter>());
+        const auto r = backend.memory_report();
+        TEST_ASSERT(!r.available);
+        TEST_ASSERT(r.snapshots.empty());
+    }
+
+    // Adapter overriding memory_report() is forwarded verbatim.
+    {
+        LayerSplitBackend backend(std::make_unique<ReportingLayerSplitAdapter>());
+        const auto r = backend.memory_report();
+        TEST_ASSERT(r.available);
+        TEST_ASSERT(r.cache.host);
+        TEST_ASSERT(r.cache.capacity_tokens == 2048);
+        TEST_ASSERT(r.cache.live_tokens == 512);
+        TEST_ASSERT(r.cache.kv_bytes == 4096);
+        TEST_ASSERT(r.cache.recurrent_bytes == 1024);
+        TEST_ASSERT(r.cache.draft_feature_bytes == 512);
+        TEST_ASSERT(r.cache.other_bytes == 64);
+        TEST_ASSERT(r.cache.host_state_bytes == 128);
+        TEST_ASSERT(r.snapshots.size() == 1);
+        TEST_ASSERT(r.snapshots[0].slot == 0);
+        TEST_ASSERT(r.snapshots[0].tokens == 512);
+        TEST_ASSERT(r.snapshots[0].bytes == 2048);
+        TEST_ASSERT(r.snapshots[0].host);
+        TEST_ASSERT(r.snapshots[0].host_copy_bytes == 256);
+    }
+}
+
+TEST_CASE(ServerUnitFixture, test_inkling2_and_qwen4exp_memory_report_aliasing_and_cow_dedup) {
+    ggml_backend_t cpu = ggml_backend_cpu_init();
+    TEST_ASSERT(cpu != nullptr);
+    if (!cpu) return;
+
+    // 1. Inkling2Backend: normal mode + 2DSD tree.active alias guard + snapshot.
+    {
+        Inkling2Cache empty;
+        TEST_ASSERT(!Inkling2Backend::memory_report_for(empty, nullptr, 0).available);
+
+        ggml_init_params p{ggml_tensor_overhead() * 16 + 4096, nullptr, true};
+        ggml_context * ctx = ggml_init(p);
+        ggml_tensor * k = ggml_new_tensor_2d(ctx, GGML_TYPE_F16, 16, 8);
+        ggml_tensor * v = ggml_new_tensor_2d(ctx, GGML_TYPE_F16, 16, 8);
+        ggml_tensor * conv = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 8, 4);
+        ggml_tensor * draft_k = ggml_new_tensor_2d(ctx, GGML_TYPE_F16, 8, 4);
+        ggml_backend_buffer_t buf = ggml_backend_alloc_ctx_tensors(ctx, cpu);
+        TEST_ASSERT(buf != nullptr);
+
+        Inkling2Cache cache;
+        cache.ctx = ctx;
+        cache.buf = buf;
+        cache.max_ctx = 128;
+        cache.cur_pos = 32;
+        cache.k_cache = {k};
+        cache.v_cache = {v};
+        cache.conv_state = {conv};
+        cache.dspark_k = {draft_k};
+
+        // Snapshot on slot 1.
+        ggml_context * sctx = ggml_init(p);
+        (void) ggml_new_tensor_1d(sctx, GGML_TYPE_F16, 64);
+        ggml_backend_buffer_t sbuf = ggml_backend_alloc_ctx_tensors(sctx, cpu);
+        Inkling2Snapshot snaps[2];
+        snaps[1].used = true;
+        snaps[1].cur_pos = 24;
+        snaps[1].ctx = sctx;
+        snaps[1].buf = sbuf;
+        snaps[1].logits.resize(8);
+
+        const auto normal = Inkling2Backend::memory_report_for(cache, snaps, 2);
+        TEST_ASSERT(normal.available);
+        TEST_ASSERT(normal.cache.host);
+        TEST_ASSERT(normal.cache.capacity_tokens == 128);
+        TEST_ASSERT(normal.cache.live_tokens == 32);
+        TEST_ASSERT(normal.cache.kv_bytes == ggml_nbytes(k) + ggml_nbytes(v));
+        TEST_ASSERT(normal.cache.recurrent_bytes == ggml_nbytes(conv));
+        TEST_ASSERT(normal.cache.draft_feature_bytes == ggml_nbytes(draft_k));
+        TEST_ASSERT(normal.cache.kv_bytes + normal.cache.recurrent_bytes +
+                    normal.cache.draft_feature_bytes + normal.cache.other_bytes ==
+                    ggml_backend_buffer_get_size(buf));
+        TEST_ASSERT(normal.snapshots.size() == 1);
+        TEST_ASSERT(normal.snapshots[0].slot == 1);
+        TEST_ASSERT(normal.snapshots[0].tokens == 24);
+        TEST_ASSERT(normal.snapshots[0].bytes == ggml_backend_buffer_get_size(sbuf));
+        TEST_ASSERT(normal.snapshots[0].host_copy_bytes ==
+                    snaps[1].logits.capacity() * sizeof(float));
+
+        // 2DSD tree.active aliases k_cache/v_cache/conv_state onto tree.prefix_*:
+        // must NOT double-count both.
+        cache.tree.active = true;
+        cache.tree.prefix_len = 20;
+        cache.tree.n_seq_slots = 1;
+        cache.tree.prefix_k = {k};
+        cache.tree.prefix_v = {v};
+        cache.tree.prefix_conv = {conv};
+        cache.tree.draft_k = {draft_k};
+        const auto tree_rep = Inkling2Backend::memory_report_for(cache, snaps, 2);
+        TEST_ASSERT(tree_rep.cache.live_tokens == 20);
+        TEST_ASSERT(tree_rep.cache.kv_bytes == ggml_nbytes(k) + ggml_nbytes(v));
+        TEST_ASSERT(tree_rep.cache.recurrent_bytes == ggml_nbytes(conv));
+        TEST_ASSERT(tree_rep.cache.draft_feature_bytes == ggml_nbytes(draft_k));
+
+        // Parked backend (cache.buf == nullptr) still exposes preserved host snapshots.
+        Inkling2Cache parked;
+        const auto parked_rep = Inkling2Backend::memory_report_for(parked, snaps, 2);
+        TEST_ASSERT(!parked_rep.available);
+        TEST_ASSERT(parked_rep.snapshots.size() == 1);
+        TEST_ASSERT(parked_rep.snapshots[0].slot == 1);
+        TEST_ASSERT(parked_rep.snapshots[0].bytes == ggml_backend_buffer_get_size(sbuf));
+
+        ggml_backend_buffer_free(sbuf);
+        ggml_free(sctx);
+        ggml_backend_buffer_free(buf);
+        ggml_free(ctx);
+    }
+
+    // 2. Qwen4ExpBackend: slot_states_ aliasing guard, live_slot_ skip, and CoW chunk dedup.
+    {
+        ggml_init_params p{ggml_tensor_overhead() * 16 + 4096, nullptr, true};
+        ggml_context * cctx = ggml_init(p);
+        ggml_tensor * ak = ggml_new_tensor_3d(cctx, GGML_TYPE_F16, 8, 16, 1);
+        ggml_tensor * av = ggml_new_tensor_3d(cctx, GGML_TYPE_F16, 8, 16, 1);
+        ggml_backend_buffer_t cbuf = ggml_backend_alloc_ctx_tensors(cctx, cpu);
+
+        ggml_context * ssctx = ggml_init(p);
+        ggml_tensor * ssm = ggml_new_tensor_2d(ssctx, GGML_TYPE_F32, 8, 4);
+        ggml_backend_buffer_t ssbuf = ggml_backend_alloc_ctx_tensors(ssctx, cpu);
+
+        Qwen4ExpSlotStates slot_states;
+        slot_states.ctx = ssctx;
+        slot_states.buf = ssbuf;
+        slot_states.ssm = {ssm};
+
+        Qwen4ExpCache cache;
+        cache.ctx = cctx;
+        cache.buf = cbuf;
+        cache.max_ctx = 64;
+        cache.cur_pos = 16;
+        cache.attn_k = {ak};
+        cache.attn_v = {av};
+        // Alias into slot_states: must be counted once via slot_states, not twice.
+        cache.slot_states = &slot_states;
+        cache.ssm_state = {ssm};
+
+        // Shared CoW chunk across two snapshots (slots 0 and 2); slot 1 is live_slot_ (skipped).
+        auto shared_chunk = KvFlashHostChunk::alloc(1024, /*pinned=*/false);
+        auto unique_chunk = KvFlashHostChunk::alloc(512, /*pinned=*/false);
+        TEST_ASSERT(shared_chunk != nullptr && unique_chunk != nullptr);
+
+        auto make_entry = [](std::shared_ptr<KvFlashHostChunk> ch) {
+            KvFlashCowSnapshot::ChunkEntry ce;
+            ce.host = std::move(ch);
+            ce.materialized = true;
+            return ce;
+        };
+
+        Qwen4ExpSnapshot snaps[3];
+        snaps[0].cur_pos = 16;
+        snaps[0].kvflash_snap = std::make_unique<KvFlashCowSnapshot>();
+        snaps[0].kvflash_snap->chunks.push_back(make_entry(shared_chunk));
+
+        snaps[1].cur_pos = 16;
+        snaps[1].kvflash_snap = std::make_unique<KvFlashCowSnapshot>();
+        snaps[1].kvflash_snap->chunks.push_back(make_entry(shared_chunk));
+
+        snaps[2].cur_pos = 32;
+        snaps[2].kvflash_snap = std::make_unique<KvFlashCowSnapshot>();
+        snaps[2].kvflash_snap->chunks.push_back(make_entry(shared_chunk));
+        snaps[2].kvflash_snap->chunks.push_back(make_entry(unique_chunk));
+
+        std::vector<Qwen4ExpCache> seq_caches;
+        const auto rep = Qwen4ExpBackend::memory_report_for(
+            cache, seq_caches, slot_states, snaps, 3, /*live_slot=*/1);
+        TEST_ASSERT(rep.available);
+        TEST_ASSERT(rep.cache.kv_bytes == ggml_nbytes(ak) + ggml_nbytes(av));
+        TEST_ASSERT(rep.cache.recurrent_bytes == ggml_nbytes(ssm));
+        TEST_ASSERT(rep.snapshots.size() == 2);
+        TEST_ASSERT(rep.snapshots[0].slot == 0);
+        TEST_ASSERT(rep.snapshots[1].slot == 2);
+        // shared_chunk (1024) counted once on slot 0; slot 2 only bills unique_chunk (512).
+        TEST_ASSERT(rep.snapshots[0].host_copy_bytes == 1024);
+        TEST_ASSERT(rep.snapshots[1].host_copy_bytes == 512);
+
+        // Released target with keep_experts=true still reports kept_remote_bufs_
+        // and preserved snapshots, and displaced_ is counted with CoW dedup.
+        auto displaced_chunk = KvFlashHostChunk::alloc(256, /*pinned=*/false);
+        Qwen4ExpSnapshot displaced[3];
+        displaced[0].kvflash_snap = std::make_unique<KvFlashCowSnapshot>();
+        displaced[0].kvflash_snap->chunks.push_back(make_entry(shared_chunk));
+        displaced[0].kvflash_snap->chunks.push_back(make_entry(displaced_chunk));
+
+        Qwen4ExpCache empty_cache;
+        std::vector<ggml_backend_buffer_t> kept_remote = {cbuf};
+        const auto released_rep = Qwen4ExpBackend::memory_report_for(
+            empty_cache, seq_caches, Qwen4ExpSlotStates{}, snaps, 3, /*live_slot=*/1,
+            displaced, &kept_remote);
+        TEST_ASSERT(released_rep.available);
+        TEST_ASSERT(released_rep.cache.kv_bytes == ggml_backend_buffer_get_size(cbuf));
+        TEST_ASSERT(released_rep.cache.host_state_bytes == 256);
+        TEST_ASSERT(released_rep.snapshots.size() == 2);
+
+        ggml_backend_buffer_free(ssbuf);
+        ggml_free(ssctx);
+        ggml_backend_buffer_free(cbuf);
+        ggml_free(cctx);
+    }
+
+    ggml_backend_free(cpu);
 }

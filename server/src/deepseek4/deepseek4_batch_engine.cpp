@@ -285,6 +285,29 @@ size_t DeepSeek4BatchEngine::checkpoint_resident_bytes() const {
     return total;
 }
 
+size_t DeepSeek4BatchEngine::offload_host_bytes() const {
+    size_t total = static_cast<size_t>(offload_.pinned_transfer_bytes());
+    for (int s = 0; s < slots_.slot_count(); ++s) {
+        total += offload_.state(s).bytes;
+    }
+    return total;
+}
+
+void DeepSeek4BatchEngine::append_checkpoint_memory(
+        std::vector<ModelBackend::MemoryReport::Snapshot> & out) const {
+    for (size_t i = 0; i < checkpoints_.size(); ++i) {
+        const Checkpoint & cp = checkpoints_[i];
+        if (!cp.snap.ctx || !cp.snap.buf) continue;
+        ModelBackend::MemoryReport::Snapshot s;
+        s.slot = static_cast<int>(i);
+        s.tokens = cp.snap.cur_pos;
+        s.bytes = static_cast<uint64_t>(ggml_backend_buffer_get_size(cp.snap.buf));
+        s.host = ggml_backend_buffer_is_host(cp.snap.buf);
+        s.host_copy_bytes = static_cast<uint64_t>(cp.tokens.capacity() * sizeof(int32_t));
+        out.push_back(s);
+    }
+}
+
 BatchEngine::AdmitResult DeepSeek4BatchEngine::admit_with_prefix(
         uint64_t request_id, const std::vector<int32_t> & prompt,
         const SamplerCfg & sampler, const PrefixStorePlan & plan) {

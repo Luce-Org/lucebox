@@ -71,6 +71,7 @@ public:
     // context (ls<shard>_ prefix + adapter-level meta/hc/logits tensors).
     // Mixed (remote IPC) target splits stay memory-only.
     ModelBackend::SnapshotRef snapshot_ref(int slot) const override;
+    ModelBackend::MemoryReport memory_report() const override;
     bool snapshot_adopt(int slot, ggml_context * ctx,
                         ggml_backend_buffer_t buf, int cur_pos,
                         int32_t last_tok) override;

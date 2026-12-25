@@ -4680,6 +4680,8 @@ static void test_memory_report_matches_buffers() {
     backend.last_logits_ = {1.0f, 4.0f, 2.0f};
     backend.last_logits_pos_ = 8;
     backend.spec_feat_window_ = {9.0f, 8.0f};
+    backend.live_tokens_ = {1, 2, 3, 4, 5, 6, 7, 8};
+    backend.live_tokens_valid_ = true;
     TEST_ASSERT(backend.snapshot_save(2));
 
     const auto report = backend.memory_report();
@@ -4705,7 +4707,17 @@ static void test_memory_report_matches_buffers() {
                 ggml_backend_buffer_get_size(backend.snapshots_[2].buf));
     TEST_ASSERT(report.snapshots[0].host_copy_bytes ==
                 (aux.last_logits.capacity() + aux.spec_feat_window.capacity()) *
-                    sizeof(float));
+                    sizeof(float) +
+                    aux.tokens.capacity() * sizeof(int32_t));
+    // Parked backend (cache_.buf == nullptr) still reports preserved host snapshots.
+    ggml_backend_buffer_t saved_buf = backend.cache_.buf;
+    backend.cache_.buf = nullptr;
+    const auto parked_report = backend.memory_report();
+    TEST_ASSERT(!parked_report.available);
+    TEST_ASSERT(parked_report.snapshots.size() == 1);
+    TEST_ASSERT(parked_report.snapshots[0].slot == 2);
+    backend.cache_.buf = saved_buf;
+
     backend.snapshot_free(2);
     TEST_ASSERT(backend.memory_report().snapshots.empty());
 
@@ -4921,6 +4933,91 @@ static void test_memory_report_counts_paged_and_staging_caches() {
 
     backend.shutdown();
     ggml_backend_free(cpu);
+    std::fprintf(stderr, g_failures ? " done\n" : " ok\n");
+}
+
+static void test_memory_report_counts_concurrent_checkpoints() {
+    std::fprintf(stderr, "  test_memory_report_counts_concurrent_checkpoints ...");
+
+    constexpr int ctx = 256;
+    ggml_backend_t cpu = ggml_backend_cpu_init();
+    TEST_ASSERT(cpu != nullptr);
+    if (!cpu) return;
+
+    DeepSeek4BackendConfig cfg;
+    cfg.paged_attention = true;
+    DeepSeek4Backend backend(cfg);
+    backend.backend_ = cpu;
+    backend.snap_backend_ = ggml_backend_cpu_init();
+    backend.text_staging_ = true;
+    backend.w_.n_layer = 1;
+    backend.w_.n_embd = 4;
+    backend.w_.n_hc = 1;
+    backend.w_.n_vocab = 3;
+    backend.w_.head_dim = 4;
+    backend.w_.n_indexer_head_dim = 2;
+    backend.w_.compress_ratios = {4};
+    backend.image_staging_caches_.push_back(std::make_unique<DeepSeek4Cache>());
+    if (!backend.snap_backend_ ||
+        !create_deepseek4_paged_cache(cpu, backend.w_, 2, ctx, 5, backend.paged_cache_) ||
+        !create_deepseek4_cache(cpu, backend.w_, ctx, backend.cache_) ||
+        !create_deepseek4_cache(cpu, backend.w_, ctx, *backend.image_staging_caches_[0])) {
+        TEST_ASSERT_MSG(false, "concurrent checkpoint memory test caches failed");
+        backend.shutdown();
+        return;
+    }
+
+    auto pool = std::make_unique<PagedKvPool>(5, 2, 128);
+    backend.batch_engine_ = std::make_unique<DeepSeek4BatchEngine>(backend, *pool, ctx, 4);
+    DeepSeek4BatchEngine & engine = *backend.batch_engine_;
+
+    // Empty engine reports no snapshots.
+    TEST_ASSERT(backend.memory_report().snapshots.empty());
+
+    // Capture a real checkpoint at cut=64 via the batch engine.
+    std::vector<int32_t> prompt(80);
+    std::iota(prompt.begin(), prompt.end(), 1);
+    PrefixStorePlan plan;
+    plan.restore_points = {30, 64};
+    plan.capture = {2, {3, 64}};
+    auto admitted = engine.admit_with_prefix(10, prompt, SamplerCfg{}, plan);
+    TEST_ASSERT(admitted.status == BatchEngine::AdmitResult::Status::admitted);
+    auto * pending = engine.pending_image(admitted.slot);
+    TEST_ASSERT(pending != nullptr);
+    if (pending) {
+        DeepSeek4Cache & sc = *pending->staged.staging;
+        write_tensor_pattern(sc.layers[0].raw_kv, 13);
+        write_tensor_pattern(sc.layers[0].comp_kv, 31);
+        write_tensor_pattern(sc.hc_state, 47);
+        sc.cur_pos = pending->staged.done = 64;
+        sc.layers[0].n_comp = sc.layers[0].n_index_comp = 16;
+        engine.save_capture(*pending);
+
+        const int cp_slot = static_cast<int>(plan.capture.checkpoint.id - 1);
+        const auto & cp = engine.checkpoints_[static_cast<size_t>(cp_slot)];
+        const uint64_t want_bytes =
+            static_cast<uint64_t>(ggml_backend_buffer_get_size(cp.snap.buf));
+        const uint64_t want_host_copy =
+            static_cast<uint64_t>(cp.tokens.capacity() * sizeof(int32_t));
+
+        const auto report = backend.memory_report();
+        TEST_ASSERT(report.available);
+        TEST_ASSERT(report.cache.live_tokens == -1);
+        TEST_ASSERT(report.snapshots.size() == 1);
+        if (report.snapshots.size() == 1) {
+            TEST_ASSERT(report.snapshots[0].slot == cp_slot);
+            TEST_ASSERT(report.snapshots[0].tokens == 64);
+            TEST_ASSERT(report.snapshots[0].host);
+            TEST_ASSERT(report.snapshots[0].bytes == want_bytes);
+            TEST_ASSERT(report.snapshots[0].host_copy_bytes == want_host_copy);
+        }
+        engine.retire(admitted.slot);
+        engine.discard_prefix_store(plan.capture.checkpoint);
+        TEST_ASSERT(backend.memory_report().snapshots.empty());
+    }
+
+    backend.batch_engine_.reset();
+    backend.shutdown();
     std::fprintf(stderr, g_failures ? " done\n" : " ok\n");
 }
 
@@ -10313,6 +10410,7 @@ int main(int argc, char ** argv) {
     test_v41_index_selection_store_bounded_to_pass_span();
     test_primary_kv_plan_counts_paged_and_staging_caches();
     test_memory_report_counts_paged_and_staging_caches();
+    test_memory_report_counts_concurrent_checkpoints();
     test_snapshot_bytes_estimate_matches_saved_snapshot();
     test_monolithic_snapshot_disk_roundtrip();
     test_layer_split_snapshot_disk_roundtrip();

@@ -7754,6 +7754,27 @@ json HttpServer::memory_json() const {
         out["reports_published"] = memory_report_requests_;
     }
     out["process"] = process_memory_json();
+    const auto disk = kv_cache_.disk_enabled_for_serving()
+        ? disk_cache_.memory_summary(32)
+        : DiskPrefixCache::DiskMemorySummary{};
+    if (!disk.enabled) {
+        out["disk"] = nullptr;
+    } else {
+        json entries = json::array();
+        for (const auto & e : disk.entries) {
+            entries.push_back({
+                {"tokens", e.tokens},
+                {"bytes", e.bytes},
+                {"last_used_s", e.last_used_s},
+            });
+        }
+        out["disk"] = {
+            {"bytes", disk.bytes},
+            {"budget_bytes", disk.budget_bytes},
+            {"count", disk.count},
+            {"entries", std::move(entries)},
+        };
+    }
     return out;
 }
 

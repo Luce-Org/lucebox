@@ -2,6 +2,7 @@
 #include "deepseek4_roctx.h"
 
 #include "deepseek4_backend.h"
+#include "deepseek4_batch_engine.h"
 #include "deepseek4_cluster.h"
 #include "cluster/cluster_decision_hooks.h"
 #include "thinking_budget.h"
@@ -7161,43 +7162,60 @@ void add_deepseek4_cache_memory(ModelBackend::MemoryReport::Cache & out,
 ModelBackend::MemoryReport DeepSeek4Backend::memory_report() const {
     MemoryReport report;
     const bool paged = paged_cache_.buf != nullptr;
-    if (!paged && !cache_.buf) return report;
-    report.available = true;
-    report.cache.host = ggml_backend_buffer_is_host(paged ? paged_cache_.buf : cache_.buf);
-    if (paged) {
-        report.cache.capacity_tokens = paged_cache_.plan.max_ctx;
-        add_deepseek4_cache_memory(report.cache, paged_cache_.layers, nullptr,
-                                   paged_cache_.buf);
-    } else {
-        report.cache.capacity_tokens = cache_.max_ctx;
-        report.cache.live_tokens = cache_.cur_pos;
+    if (paged || cache_.buf) {
+        report.available = true;
+        report.cache.host = ggml_backend_buffer_is_host(paged ? paged_cache_.buf : cache_.buf);
+        if (paged) {
+            report.cache.capacity_tokens = paged_cache_.plan.max_ctx;
+            add_deepseek4_cache_memory(report.cache, paged_cache_.layers, nullptr,
+                                       paged_cache_.buf);
+        } else {
+            report.cache.capacity_tokens = cache_.max_ctx;
+            report.cache.live_tokens = cache_.cur_pos;
+        }
+        // The single-request cache: the whole cache in classic serving, image
+        // slot 0's staging cache in paged serving, beside the other slots' ones.
+        if (cache_.buf) {
+            add_deepseek4_cache_memory(report.cache, cache_.layers, cache_.hc_state,
+                                       cache_.buf);
+            report.cache.other_bytes += deepseek4_cache_index_selection_bytes(cache_);
+        }
+        for (const auto & staging : image_staging_caches_) {
+            if (!staging || !staging->buf) continue;
+            add_deepseek4_cache_memory(report.cache, staging->layers,
+                                       staging->hc_state, staging->buf);
+            report.cache.other_bytes += deepseek4_cache_index_selection_bytes(*staging);
+        }
+        // DSpark reads its feature window and the last logits from host vectors.
+        // Trimming a vector keeps its allocation, so count capacity, not size.
+        report.cache.host_state_bytes =
+            (last_logits_.capacity() + spec_feat_window_.capacity()) * sizeof(float);
+        if (batch_engine_) {
+            report.cache.host_state_bytes += batch_engine_->offload_host_bytes();
+        }
     }
-    // The single-request cache: the whole cache in classic serving, image
-    // slot 0's staging cache in paged serving, beside the other slots' ones.
-    if (cache_.buf) {
-        add_deepseek4_cache_memory(report.cache, cache_.layers, cache_.hc_state,
-                                   cache_.buf);
-    }
-    for (const auto & staging : image_staging_caches_) {
-        if (!staging || !staging->buf) continue;
-        add_deepseek4_cache_memory(report.cache, staging->layers,
-                                   staging->hc_state, staging->buf);
-    }
-    // DSpark reads its feature window and the last logits from host vectors.
-    // Trimming a vector keeps its allocation, so count capacity, not size.
-    report.cache.host_state_bytes =
-        (last_logits_.capacity() + spec_feat_window_.capacity()) * sizeof(float);
     for (int slot = 0; slot < PREFIX_SLOTS; ++slot) {
         const auto & snap = snapshots_[slot];
         if (!snap.ctx || !snap.buf) continue;
         const auto & aux = snapshot_aux_[slot];
         const uint64_t host_copies =
             (aux.last_logits.capacity() + aux.spec_feat_window.capacity()) *
-            sizeof(float);
+            sizeof(float) +
+            aux.tokens.capacity() * sizeof(int32_t);
         report.snapshots.push_back({slot, snap.cur_pos,
                                     ggml_backend_buffer_get_size(snap.buf),
                                     ggml_backend_buffer_is_host(snap.buf),
                                     host_copies});
+    }
+    if (batch_engine_) {
+        std::vector<MemoryReport::Snapshot> concurrent;
+        batch_engine_->append_checkpoint_memory(concurrent);
+        for (const auto & cp : concurrent) {
+            const bool dup = std::any_of(
+                report.snapshots.begin(), report.snapshots.end(),
+                [&cp](const MemoryReport::Snapshot & s) { return s.slot == cp.slot; });
+            if (!dup) report.snapshots.push_back(cp);
+        }
     }
     return report;
 }

@@ -656,6 +656,80 @@ int Inkling2Backend::snapshot_cur_pos(int slot) const {
     return snapshot_used(slot) ? snapshots_[slot].cur_pos : 0;
 }
 
+ModelBackend::MemoryReport Inkling2Backend::memory_report() const {
+    MemoryReport report =
+        memory_report_for(cache_, snapshots_.data(), kMaxSlots);
+    if (report.available) {
+        if (seq_engine_) report.cache.live_tokens = -1;
+        report.cache.host_state_bytes =
+            (uint64_t) (last_logits_.capacity() * sizeof(float));
+    }
+    return report;
+}
+
+ModelBackend::MemoryReport Inkling2Backend::memory_report_for(
+        const Inkling2Cache & cache, const Inkling2Snapshot * snapshots,
+        int n_snapshots) {
+    MemoryReport report;
+    const auto bytes = [](const ggml_tensor * t) {
+        return t ? (uint64_t) ggml_nbytes(t) : (uint64_t) 0;
+    };
+    if (cache.buf) {
+        report.available = true;
+        report.cache.host = ggml_backend_buffer_is_host(cache.buf);
+        report.cache.capacity_tokens = cache.max_ctx;
+        report.cache.live_tokens = cache.tree.n_seq_slots > 1
+            ? -1
+            : (cache.tree.active ? cache.tree.prefix_len : cache.cur_pos);
+
+        uint64_t allocated = ggml_backend_buffer_get_size(cache.buf);
+        if (cache.remote_buf) {
+            allocated += ggml_backend_buffer_get_size(cache.remote_buf);
+        }
+        if (cache.dspark_kv_buf) {
+            allocated += ggml_backend_buffer_get_size(cache.dspark_kv_buf);
+        }
+
+        // When cache.tree.active is true, k_cache/v_cache/conv_state are zero-copy
+        // aliases (alias_ctx) into tree.prefix_* inside cache.buf.
+        if (cache.tree.active) {
+            for (const ggml_tensor * t : cache.tree.prefix_k) report.cache.kv_bytes += bytes(t);
+            for (const ggml_tensor * t : cache.tree.prefix_v) report.cache.kv_bytes += bytes(t);
+            for (const ggml_tensor * t : cache.tree.tree_k) report.cache.kv_bytes += bytes(t);
+            for (const ggml_tensor * t : cache.tree.tree_v) report.cache.kv_bytes += bytes(t);
+            for (const ggml_tensor * t : cache.tree.prefix_conv) report.cache.recurrent_bytes += bytes(t);
+            for (const ggml_tensor * t : cache.tree.draft_k) report.cache.draft_feature_bytes += bytes(t);
+            for (const ggml_tensor * t : cache.tree.draft_v) report.cache.draft_feature_bytes += bytes(t);
+            report.cache.draft_feature_bytes += bytes(cache.tree.node_features);
+        } else {
+            for (const ggml_tensor * t : cache.k_cache) report.cache.kv_bytes += bytes(t);
+            for (const ggml_tensor * t : cache.v_cache) report.cache.kv_bytes += bytes(t);
+            for (const ggml_tensor * t : cache.remote_k) report.cache.kv_bytes += bytes(t);
+            for (const ggml_tensor * t : cache.remote_v) report.cache.kv_bytes += bytes(t);
+            for (const ggml_tensor * t : cache.conv_state) report.cache.recurrent_bytes += bytes(t);
+            for (const ggml_tensor * t : cache.dspark_k) report.cache.draft_feature_bytes += bytes(t);
+            for (const ggml_tensor * t : cache.dspark_v) report.cache.draft_feature_bytes += bytes(t);
+        }
+
+        const uint64_t named = report.cache.kv_bytes + report.cache.recurrent_bytes +
+                               report.cache.draft_feature_bytes;
+        report.cache.other_bytes = allocated > named ? allocated - named : 0;
+    }
+
+    for (int slot = 0; slot < n_snapshots; ++slot) {
+        const auto & s = snapshots[slot];
+        if (!s.used || !s.ctx || !s.buf) continue;
+        report.snapshots.push_back({
+            slot,
+            s.cur_pos,
+            ggml_backend_buffer_get_size(s.buf),
+            ggml_backend_buffer_is_host(s.buf),
+            (uint64_t) (s.logits.capacity() * sizeof(float))
+        });
+    }
+    return report;
+}
+
 GenerateResult Inkling2Backend::restore_and_generate_impl(int slot,
                                                           const GenerateRequest & req,
                                                           const DaemonIO & io) {
