@@ -10586,6 +10586,16 @@ TEST_CASE(ServerUnitFixture, test_validate_layer_split_weights_shape) {
 
     placement.layer_split_weights = {1.0, 2.0};
     TEST_ASSERT(validate_device_placement(placement, -1).empty());
+
+    // Weights set before the device flag must be preserved, not cleared.
+    TEST_ASSERT(parse_placement_device_list("cuda:0,hip:0", placement));
+    TEST_ASSERT(placement.layer_split_weights.size() == 2);
+    TEST_ASSERT(placement.layer_split_weights[0] == 1.0);
+    TEST_ASSERT(placement.layer_split_weights[1] == 2.0);
+
+    TEST_ASSERT(parse_placement_device("cuda:0", placement));
+    TEST_ASSERT(placement.layer_split_weights.size() == 2);
+    TEST_ASSERT(validate_device_placement(placement, -1).empty());
 }
 
 TEST_CASE(ServerUnitFixture, test_target_shard_plan) {
