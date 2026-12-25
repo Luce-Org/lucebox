@@ -243,12 +243,14 @@ TEST_CASE(RopeTailFixture, cpu_matches_split_rotate_concat) {
 TEST_CASE(RopeTailFixture, gpu_matches_split_rotate_concat) {
     if (ggml_backend_cuda_get_device_count() == 0) SKIP("no CUDA/HIP device available");
     backend = ggml_backend_cuda_init(0);
+    if (!backend) SKIP("CUDA/HIP device 0 unavailable");
     compare();
 }
 
 TEST_CASE(RopeTailFixture, gpu_mrope_cont_position_alias) {
     if (ggml_backend_cuda_get_device_count() == 0) SKIP("no CUDA/HIP device available");
     backend = ggml_backend_cuda_init(0);
+    if (!backend) SKIP("CUDA/HIP device 0 unavailable");
     ggml_backend_cuda_set_graphs_disabled_override(true);
     const auto previous = ggml_backend_cuda_set_qwen4exp_profile(GGML_CUDA_QWEN4EXP_DEFAULT);
     const bool ok = check_mrope_cont_alias(backend, 24, 1) &&

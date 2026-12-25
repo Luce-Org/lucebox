@@ -7,6 +7,7 @@
 // Run:   ./test_server_unit
 
 #include "CppUnitTestFramework.hpp"
+#include "hip_compat/hip_arch_guard.h"
 #include "scoped_env.h"
 #include <cstdint>
 #include <fstream>
@@ -32498,4 +32499,38 @@ TEST_CASE(ServerUnitFixture, test_muse_glimmer_snapshot_drop_kv) {
     verify_drop_layout(/*paged_layout=*/true);
 
     ggml_backend_free(cpu);
+}
+
+TEST_CASE(ServerUnitFixture, test_hip_arch_guard_matching) {
+    // Null/empty fail-open behavior
+    TEST_ASSERT(luce_hip_arch_in_compiled_list("gfx1201", nullptr));
+    TEST_ASSERT(luce_hip_arch_in_compiled_list("gfx1201", ""));
+    TEST_ASSERT(luce_hip_arch_in_compiled_list(nullptr, "gfx1151"));
+    TEST_ASSERT(luce_hip_arch_in_compiled_list("", "gfx1151"));
+
+    // Exact match and mismatch
+    TEST_ASSERT(luce_hip_arch_in_compiled_list("gfx1151", "gfx1151"));
+    TEST_ASSERT(!luce_hip_arch_in_compiled_list("gfx1201", "gfx1151"));
+
+    // Multi-arch CSV/semicolon lists with whitespace
+    TEST_ASSERT(luce_hip_arch_in_compiled_list("gfx1201", "gfx1151, gfx1201"));
+    TEST_ASSERT(luce_hip_arch_in_compiled_list("gfx1151", " gfx1201 ; gfx1151 "));
+    TEST_ASSERT(!luce_hip_arch_in_compiled_list("gfx942", "gfx1151,gfx1201"));
+
+    // Target-ID feature suffixes stripped on both sides
+    TEST_ASSERT(luce_hip_arch_in_compiled_list("gfx1201:sramecc-:xnack-", "gfx1201"));
+    TEST_ASSERT(luce_hip_arch_in_compiled_list("gfx1151", "gfx1151:sramecc-:xnack-"));
+    TEST_ASSERT(luce_hip_arch_in_compiled_list("gfx1201:xnack-", "gfx1151,gfx1201:sramecc-"));
+    TEST_ASSERT(!luce_hip_arch_in_compiled_list("gfx1201:sramecc-:xnack-", "gfx1151:xnack-"));
+
+    // Official generic targets
+    TEST_ASSERT(luce_hip_arch_in_compiled_list("gfx1201", "gfx12-generic"));
+    TEST_ASSERT(luce_hip_arch_in_compiled_list("gfx1200:xnack-", "gfx12-generic"));
+    TEST_ASSERT(!luce_hip_arch_in_compiled_list("gfx1151", "gfx12-generic"));
+    TEST_ASSERT(luce_hip_arch_in_compiled_list("gfx1151", "gfx11-generic"));
+    TEST_ASSERT(luce_hip_arch_in_compiled_list("gfx1030", "gfx10-3-generic"));
+    TEST_ASSERT(!luce_hip_arch_in_compiled_list("gfx1010", "gfx10-3-generic"));
+    TEST_ASSERT(luce_hip_arch_in_compiled_list("gfx942", "gfx9-4-generic"));
+    TEST_ASSERT(luce_hip_arch_in_compiled_list("gfx90a", "gfx9-generic"));
+    TEST_ASSERT(!luce_hip_arch_in_compiled_list("gfx1151", "gfx9-generic"));
 }

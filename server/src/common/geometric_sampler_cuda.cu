@@ -40,8 +40,12 @@
 #include <climits>
 #include <cmath>
 #include <algorithm>
+#include <atomic>
 #include <cstdlib>
 #include <unordered_map>
+#if defined(__HIP_PLATFORM_AMD__) && defined(LUCE_COMPILED_HIP_ARCHS)
+#include "hip_compat/hip_arch_guard.h"
+#endif
 
 namespace luce::common {
 
@@ -492,6 +496,31 @@ bool stage_and_penalize(int dev, const float * logits, int vocab, const SamplerC
 
 }  // namespace
 
+#if defined(__HIP_PLATFORM_AMD__) && defined(LUCE_COMPILED_HIP_ARCHS)
+namespace {
+bool hip_device_arch_compiled(int dev) {
+    if (dev < 0 || dev >= 64) return false;
+    static std::atomic<int8_t> cached[64]{};
+    const int8_t state = cached[dev].load(std::memory_order_acquire);
+    if (state != 0) return state == 1;
+    int8_t val = 1;
+    for (int id = 0; id <= dev; ++id) {
+        hipDeviceProp_t prop{};
+        if (hipGetDeviceProperties(&prop, id) != hipSuccess) {
+            (void)hipGetLastError();
+            return false;
+        }
+        if (!luce_hip_arch_in_compiled_list(prop.gcnArchName, LUCE_COMPILED_HIP_ARCHS)) {
+            val = -1;
+            break;
+        }
+    }
+    cached[dev].store(val, std::memory_order_release);
+    return val == 1;
+}
+}  // namespace
+#endif
+
 bool gpu_sampler_enabled() {
     static const bool on = []() {
         const char * v = std::getenv("LUCE_GPU_SAMPLE");
@@ -524,8 +553,11 @@ int geometric_sample_logits_cuda(const float * logits,
         if (attr.type != cudaMemoryTypeDevice) return -1;
         dev = attr.device;
     } else {
-        cudaGetDevice(&dev);
+        if (cudaGetDevice(&dev) != cudaSuccess) { cudaGetLastError(); return -1; }
     }
+#if defined(__HIP_PLATFORM_AMD__) && defined(LUCE_COMPILED_HIP_ARCHS)
+    if (!hip_device_arch_compiled(dev)) return -1;
+#endif
     int prev = 0;
     cudaGetDevice(&prev);
     if (dev != prev) cudaSetDevice(dev);
@@ -570,8 +602,11 @@ bool geometric_compute_probs_cuda(const float * logits,
         if (attr.type != cudaMemoryTypeDevice) return false;
         dev = attr.device;
     } else {
-        cudaGetDevice(&dev);
+        if (cudaGetDevice(&dev) != cudaSuccess) { cudaGetLastError(); return false; }
     }
+#if defined(__HIP_PLATFORM_AMD__) && defined(LUCE_COMPILED_HIP_ARCHS)
+    if (!hip_device_arch_compiled(dev)) return false;
+#endif
     int prev = 0;
     cudaGetDevice(&prev);
     if (dev != prev) cudaSetDevice(dev);
@@ -878,6 +913,9 @@ int geometric_sample_device_logits_cuda(const float * d_logits,
     }
     if (attr.type != cudaMemoryTypeDevice) return -1;
     const int dev = attr.device;
+#if defined(__HIP_PLATFORM_AMD__) && defined(LUCE_COMPILED_HIP_ARCHS)
+    if (!hip_device_arch_compiled(dev)) return -1;
+#endif
     int prev = 0;
     cudaGetDevice(&prev);
     if (dev != prev) cudaSetDevice(dev);

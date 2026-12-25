@@ -1,4 +1,7 @@
 #include "ggml-cuda.h"
+#if defined(GGML_USE_HIP) && defined(LUCE_COMPILED_HIP_ARCHS)
+#include "hip_arch_guard.h"
+#endif
 #include "ggml-impl.h"
 #include "ggml-backend-impl.h"
 
@@ -13281,6 +13284,29 @@ ggml_backend_t ggml_backend_cuda_init(int device) {
         GGML_LOG_ERROR("%s: invalid device %d\n", __func__, device);
         return nullptr;
     }
+#if defined(GGML_USE_HIP) && defined(LUCE_COMPILED_HIP_ARCHS)
+    for (int id = 0; id <= device; ++id) {
+        cudaDeviceProp prop{};
+        if (cudaGetDeviceProperties(&prop, id) == cudaSuccess &&
+            !luce_hip_arch_in_compiled_list(prop.gcnArchName, LUCE_COMPILED_HIP_ARCHS)) {
+            if (id == device) {
+                GGML_LOG_ERROR(
+                    "%s: device %d (%s, %s) is not in compiled HIP architectures (%s); "
+                    "refusing to initialize (rebuild with -DLUCE_HIP_ARCHITECTURES=... "
+                    "or select a compiled device via ROCR_VISIBLE_DEVICES)\n",
+                    __func__, device, prop.name, prop.gcnArchName, LUCE_COMPILED_HIP_ARCHS);
+            } else {
+                GGML_LOG_ERROR(
+                    "%s: refusing device %d because earlier visible device %d (%s, %s) "
+                    "is not in compiled HIP architectures (%s) and breaks ROCm fatbin loading "
+                    "(hide uncompiled devices via ROCR_VISIBLE_DEVICES/HIP_VISIBLE_DEVICES "
+                    "or rebuild with -DLUCE_HIP_ARCHITECTURES=...)\n",
+                    __func__, device, id, prop.name, prop.gcnArchName, LUCE_COMPILED_HIP_ARCHS);
+            }
+            return nullptr;
+        }
+    }
+#endif
 
     ggml_backend_cuda_context * ctx = new ggml_backend_cuda_context(device);
     if (ctx == nullptr) {

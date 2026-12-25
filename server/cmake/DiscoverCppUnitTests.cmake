@@ -19,6 +19,14 @@ if(NOT DEFINED TEST_LABELS)
     set(TEST_LABELS "")
 endif()
 
+# TEST_HIDE_GPU: when ON, hide GPUs and disable the GPU sampler in every
+# discovered CTest entry so `ctest -L cpu` never touches a live GPU.
+if(TEST_HIDE_GPU)
+    set(_env_prop " ENVIRONMENT [==[ROCR_VISIBLE_DEVICES=;HIP_VISIBLE_DEVICES=-1;CUDA_VISIBLE_DEVICES=;LUCE_GPU_SAMPLE=0]==]")
+else()
+    set(_env_prop "")
+endif()
+
 execute_process(
     COMMAND "${TEST_EXECUTABLE}" --discover_tests --adapter_info
     WORKING_DIRECTORY "${TEST_WORKING_DIR}"
@@ -67,7 +75,7 @@ if(_discover_output)
 
         file(APPEND "${CTEST_FILE}"
             "add_test([==[${_ctest_name}]==] [==[${TEST_EXECUTABLE}]==] --exact [==[${_test_keyword}]==])\n"
-            "set_tests_properties([==[${_ctest_name}]==] PROPERTIES WORKING_DIRECTORY [==[${TEST_WORKING_DIR}]==] SKIP_RETURN_CODE 77 LABELS [==[${TEST_LABELS}]==])\n")
+            "set_tests_properties([==[${_ctest_name}]==] PROPERTIES WORKING_DIRECTORY [==[${TEST_WORKING_DIR}]==] SKIP_RETURN_CODE 77 LABELS [==[${TEST_LABELS}]==]${_env_prop})\n")
         list(APPEND _discovered_ctest_names "${_ctest_name}")
     endforeach()
 endif()

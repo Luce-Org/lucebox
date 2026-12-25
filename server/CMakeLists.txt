@@ -519,6 +519,23 @@ if(LUCE_GPU_BACKEND STREQUAL "hip" OR
     )
     target_include_directories(ggml-hip BEFORE PRIVATE
         ${CMAKE_CURRENT_SOURCE_DIR}/src/hip_compat)
+    if(LUCE_GPU_BACKEND STREQUAL "hip")
+        set(_luce_hip_guard_archs "${_luce_archs}")
+    else()
+        set(_luce_hip_guard_archs "${_luce_mixed_hip_archs}")
+    endif()
+    string(JOIN "," _luce_compiled_hip_archs_csv ${_luce_hip_guard_archs})
+    get_target_property(_ggml_hip_srcs ggml-hip SOURCES)
+    if(_ggml_hip_srcs)
+        foreach(_src IN LISTS _ggml_hip_srcs)
+            if(_src MATCHES "(^|/)ggml-cuda\\.cu$")
+                set_property(SOURCE "${_src}" TARGET_DIRECTORY ggml-hip APPEND PROPERTY
+                    COMPILE_DEFINITIONS "LUCE_COMPILED_HIP_ARCHS=\"${_luce_compiled_hip_archs_csv}\"")
+            endif()
+        endforeach()
+    endif()
+    unset(_ggml_hip_srcs)
+    unset(_luce_hip_guard_archs)
     # HIP's clang driver otherwise finds Ubuntu's older libamdhip64 before the
     # configured ROCm runtime when it expands --hip-link.
     get_filename_component(_luce_hip_runtime_dir "${hip_DIR}/../.." ABSOLUTE)
@@ -904,6 +921,8 @@ if(LUCE_GPU_BACKEND STREQUAL "hip")
         target_sources(luce_common PRIVATE src/common/geometric_sampler_cuda.cu)
         set_source_files_properties(src/common/geometric_sampler_cuda.cu
             PROPERTIES LANGUAGE HIP)
+        set_property(SOURCE src/common/geometric_sampler_cuda.cu APPEND PROPERTY
+            COMPILE_DEFINITIONS "LUCE_COMPILED_HIP_ARCHS=\"${_luce_compiled_hip_archs_csv}\"")
         target_compile_definitions(luce_common PUBLIC LUCE_HAVE_GPU_SAMPLER=1)
     endif()
 elseif(LUCE_GPU_BACKEND STREQUAL "cuda")
@@ -2833,7 +2852,9 @@ if(LUCE_TESTS)
             # host. Register one aggregate test instead; CMake prepends the
             # target's CROSSCOMPILING_EMULATOR when one is configured.
             add_test(NAME server_unit COMMAND test_server_unit)
-            set_tests_properties(server_unit PROPERTIES LABELS cpu)
+            set_tests_properties(server_unit PROPERTIES
+                ENVIRONMENT "ROCR_VISIBLE_DEVICES=;HIP_VISIBLE_DEVICES=-1;CUDA_VISIBLE_DEVICES=;LUCE_GPU_SAMPLE=0"
+                LABELS cpu)
         else()
             set(_server_unit_ctest_generated
                 "${CMAKE_CURRENT_BINARY_DIR}/test_server_unit_discovered_tests.cmake")
@@ -2850,6 +2871,7 @@ if(LUCE_TESTS)
                     -DCTEST_FILE=${_server_unit_ctest_generated}
                     -DTEST_PREFIX=test_server_unit.
                     -DTEST_LABELS=cpu
+                    -DTEST_HIDE_GPU=ON
                     -P ${CMAKE_CURRENT_SOURCE_DIR}/cmake/DiscoverCppUnitTests.cmake
                 VERBATIM
                 COMMENT "Discovering CppUnitTestFramework tests for test_server_unit")
@@ -2861,7 +2883,8 @@ if(LUCE_TESTS)
         add_test(NAME server_unit_qwen35_mask_full_width
             COMMAND test_server_unit Qwen35MaskUploadFixture)
         set_tests_properties(server_unit_qwen35_mask_full_width PROPERTIES
-            ENVIRONMENT "LUCE_QWEN35_MASK_FULL_WIDTH=1" LABELS cpu)
+            ENVIRONMENT "LUCE_QWEN35_MASK_FULL_WIDTH=1;ROCR_VISIBLE_DEVICES=;HIP_VISIBLE_DEVICES=-1;CUDA_VISIBLE_DEVICES=;LUCE_GPU_SAMPLE=0"
+            LABELS cpu)
         unset(_server_unit_sources)
         list(APPEND _raw_unit_test_targets test_server_unit)
         list(APPEND _luce_cpu_test_targets test_server_unit)
@@ -3562,7 +3585,12 @@ if(LUCE_TESTS)
             "    set(_parallel_args --parallel \"${_luce_cpu_test_jobs}\")\n"
             "endif()\n"
             "execute_process(\n"
-            "    COMMAND \"${CMAKE_CTEST_COMMAND}\" --output-on-failure \${_parallel_args} -L cpu --no-tests=error\n"
+            "    COMMAND \"${CMAKE_COMMAND}\" -E env\n"
+            "        \"ROCR_VISIBLE_DEVICES=\"\n"
+            "        \"HIP_VISIBLE_DEVICES=-1\"\n"
+            "        \"CUDA_VISIBLE_DEVICES=\"\n"
+            "        \"LUCE_GPU_SAMPLE=0\"\n"
+            "        \"${CMAKE_CTEST_COMMAND}\" --output-on-failure \${_parallel_args} -L cpu --no-tests=error\n"
             "    WORKING_DIRECTORY \"${CMAKE_CURRENT_BINARY_DIR}\"\n"
             "    RESULT_VARIABLE _rc\n"
             ")\n"

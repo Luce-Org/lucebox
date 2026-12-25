@@ -154,6 +154,8 @@ hosted CI job runs the same target:
 cmake --build server/build --target check-cpu
 ```
 
+`check-cpu` hides GPUs (`ROCR_VISIBLE_DEVICES=`, `HIP_VISIBLE_DEVICES=-1`, `CUDA_VISIBLE_DEVICES=`, `LUCE_GPU_SAMPLE=0`) so it is safe to run alongside a live `luce_server`.
+
 ### C++ tests (require GPU + model files)
 
 After building:
