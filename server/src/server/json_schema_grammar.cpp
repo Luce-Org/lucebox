@@ -912,6 +912,14 @@ public:
 
                 return _add_rule(rule_name, "\"[\" space " + build_repetition(item_rule_name, min_items, max_items, "\",\" space") + " \"]\" space");
             }
+        } else if (schema_type == "array" && (schema.contains("minItems") || schema.contains("maxItems"))) {
+            // Without `items` the elements can be any value; the length bounds still apply.
+            const std::string value_rule = _add_primitive("value", PRIMITIVE_RULES.at("value"));
+            int min_items = schema.contains("minItems") ? schema["minItems"].get<int>() : 0;
+            json max_items_json = schema.contains("maxItems") ? schema["maxItems"] : json();
+            int max_items = max_items_json.is_number_integer() ? max_items_json.get<int>() : std::numeric_limits<int>::max();
+
+            return _add_rule(rule_name, "\"[\" space " + build_repetition(value_rule, min_items, max_items, "\",\" space") + " \"]\" space");
         } else if ((schema_type.is_null() || schema_type == "string") && schema.contains("pattern")) {
             return _visit_pattern(schema["pattern"], rule_name);
         } else if ((schema_type.is_null() || schema_type == "string") && std::regex_match(schema_format, std::regex("^uuid[1-5]?$"))) {
