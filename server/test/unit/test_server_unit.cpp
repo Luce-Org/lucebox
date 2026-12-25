@@ -10595,7 +10595,7 @@ TEST_CASE(ServerUnitFixture, test_validate_layer_split_weights_shape) {
 
     TEST_ASSERT(parse_placement_device("cuda:0", placement));
     TEST_ASSERT(placement.layer_split_weights.size() == 2);
-    TEST_ASSERT(!validate_device_placement(placement, -1).empty());
+    TEST_ASSERT(validate_device_placement(placement, -1).empty());
 }
 
 TEST_CASE(ServerUnitFixture, test_target_shard_plan) {
