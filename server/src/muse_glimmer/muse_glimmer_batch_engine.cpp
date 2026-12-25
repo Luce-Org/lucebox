@@ -377,7 +377,9 @@ bool MuseGlimmerBatchEngine::short_of_blocks(const AdmitResult & result) const {
 
 void MuseGlimmerBatchEngine::discard_prefix_store(PrefixStoreRef checkpoint) {
     const int idx = checkpoint_index(checkpoint);
-    if (idx < 0) return;
+    if (idx < 0 || (size_t)idx >= prefix_snaps_.size() ||
+        !prefix_snaps_[(size_t)idx].valid ||
+        prefix_snaps_[(size_t)idx].cur_pos != checkpoint.tokens) return;
     unpin_gpu_prefix(idx);
     prefix_snaps_[(size_t)idx] = PagedPrefixSnapshot{};
 }
