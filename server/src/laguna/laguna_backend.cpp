@@ -493,6 +493,51 @@ int LagunaBackend::snapshot_cur_pos(int slot) const {
     return -1;
 }
 
+ModelBackend::MemoryReport LagunaBackend::memory_report() const {
+    MemoryReport report;
+    const auto bytes = [](const ggml_tensor * t) {
+        return t ? (uint64_t) ggml_nbytes(t) : (uint64_t) 0;
+    };
+    if (cache_.base_buf) {
+        report.available = true;
+        report.cache.host = ggml_backend_buffer_is_host(cache_.base_buf);
+        report.cache.capacity_tokens = cache_.max_ctx;
+        report.cache.live_tokens = cache_.cur_pos;
+        for (size_t il = 0; il < cache_.attn_k.size(); ++il) {
+            report.cache.kv_bytes += bytes(cache_.attn_k[il]);
+        }
+        for (size_t il = 0; il < cache_.attn_v.size(); ++il) {
+            report.cache.kv_bytes += bytes(cache_.attn_v[il]);
+        }
+        report.cache.draft_feature_bytes = bytes(cache_.target_feat);
+        uint64_t allocated = ggml_backend_buffer_get_size(cache_.base_buf);
+        if (cache_.feat_buf) allocated += ggml_backend_buffer_get_size(cache_.feat_buf);
+        const uint64_t named = report.cache.kv_bytes + report.cache.draft_feature_bytes;
+        report.cache.other_bytes =
+            (allocated > named ? allocated - named : 0) +
+            draft_kv_.device_bytes();
+        report.cache.host_state_bytes =
+            (uint64_t) (kvflash_scores_.capacity() * sizeof(float)) +
+            draft_kv_.host_bytes();
+        feature_mirror_.add_memory_bytes(
+            report.cache.draft_feature_bytes,
+            report.cache.other_bytes,
+            report.cache.host_state_bytes);
+        if (kvflash_active()) {
+            const int64_t hb = kvflash_pager_.stats().host_bytes;
+            if (hb > 0) report.cache.host_state_bytes += (uint64_t) hb;
+        }
+    }
+    for (int slot = 0; slot < kMaxSlots; ++slot) {
+        const auto & snap = snapshots_[slot];
+        if (!snap.used || !snap.ctx || !snap.buf) continue;
+        report.snapshots.push_back({slot, snap.cur_pos,
+                                    ggml_backend_buffer_get_size(snap.buf),
+                                    ggml_backend_buffer_is_host(snap.buf), 0});
+    }
+    return report;
+}
+
 // Speculative decode
 
 bool LagunaBackend::do_spec_decode(int committed, int n_gen,

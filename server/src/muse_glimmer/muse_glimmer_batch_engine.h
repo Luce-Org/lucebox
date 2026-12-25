@@ -61,6 +61,12 @@ public:
 
     size_t kv_offload_capacity() const override { return offload_.capacity(); }
     KvOffloadState kv_offload_state(int slot) const override { return offload_.state(slot); }
+    uint64_t offload_host_bytes() const {
+        uint64_t total = offload_.pinned_transfer_bytes();
+        const int n = slots_.slot_count();
+        for (int s = 0; s < n; ++s) total += offload_.state(s).bytes;
+        return total;
+    }
     KvOffloadFootprint kv_offload_footprint(int slot) const override {
         return slots_.kv_offload_footprint(slot);
     }

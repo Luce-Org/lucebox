@@ -197,7 +197,7 @@ public:
             server_.shared_prefix_ram_cap(
                 engine_checkpoints_.estimate_bytes(engine_.max_context())),
             engine_.max_context());
-        server_.publish_memory_report();
+        publish_memory_report();
 
         // Hoisted per-iteration buffers — capacity persists across iterations.
         step_plan_.decode.reserve((size_t)n_slots_);
@@ -281,6 +281,7 @@ private:
     int published_prefill_count_ = -1;
     int published_parked_count_ = -1;
     size_t published_offloaded_bytes_ = 0;
+    uint64_t published_dynamic_memory_bytes_ = 0;
     size_t offload_budget_ = 0;
 
     // Hoisted per-step planning, validation, and victim-ranking scratch.
@@ -404,6 +405,11 @@ private:
         server_.broadcast_status();
     }
 
+    void publish_memory_report() {
+        server_.publish_memory_report();
+        published_dynamic_memory_bytes_ = engine_.dynamic_memory_bytes();
+    }
+
     void finish_job(ServerJob * job) {
         server_.stop_job_stream(job);
         {
@@ -411,7 +417,7 @@ private:
             job->done = true;
             job->cv.notify_one();
         }
-        server_.publish_memory_report();
+        publish_memory_report();
     }
 
     // ── Non-blocking Drain Helpers ──────────────────────────────────────────
@@ -970,12 +976,14 @@ private:
                             post, ev, full_tokens, req.disk_cache_policy.mode,
                             [&]() { return server_.session_replay_blob(req, s.emitter.get()); },
                             /*trim=*/false);
+                        publish_memory_report();
                     }
                 }
             }
         }
 
         engine_.retire(idx);
+        published_dynamic_memory_bytes_ = engine_.dynamic_memory_bytes();
         // A retirement may have released the blocks the head job needs.
         deferred_.clear_backoff();
         // Before the reply goes out: the client's next request finds the
@@ -1013,6 +1021,9 @@ private:
             d.send_buffer = std::move(s.send_buffer);
             d.deadline = std::chrono::steady_clock::now() + kClientStallTimeout;
             drains_.push_back(std::move(d));
+            // Publish freed live slot memory immediately rather than waiting
+            // up to kClientStallTimeout for slow socket drains.
+            publish_memory_report();
         }
         s = SchedSlot{};
         publish_live_count();
@@ -1163,7 +1174,7 @@ private:
                        return server_.has_pending_jobs() || server_.stopping_.load();
                    })) {
                 server_.backend_.release_scratch();
-                server_.publish_memory_report();
+                publish_memory_report();
             }
             if (!cand.job) {
                 cand.job = !server_.kv_cache_.reads_to_reap()
@@ -1351,6 +1362,10 @@ private:
             cache_plan, prefix,
             ar.status == BatchEngine::AdmitResult::Status::admitted,
             req.response_id.c_str());
+        if (!prefix_protocol_error.empty() || prefix.invalidated.valid() ||
+            cache_plan.disk_restore) {
+            publish_memory_report();
+        }
         PrefixCaptureTxn & prepared_capture = cache_plan.capture;
         if (!prefix_protocol_error.empty()) {
             if (ar.status == BatchEngine::AdmitResult::Status::admitted)
@@ -1675,6 +1690,7 @@ private:
                     "[parallel] slot %d resumed from RAM\n", oldest);
             }
             publish_live_count();
+            publish_memory_report();
         } else if (!error.empty() && !oldest_state.recompute &&
                    engine_.evict_kv(oldest, slots_[(size_t)oldest].pending_tok, error)) {
             // A checkpoint copy that fails for a real reason does not
@@ -1683,6 +1699,7 @@ private:
                 "[parallel] slot %d checkpoint lost; parked for recompute\n",
                 oldest);
             publish_live_count();
+            publish_memory_report();
         } else if (drained || !error.empty()) {
             auto & s = slots_[(size_t)oldest];
             s.error = to_response_error({GenerateErrorCode::DecodeFailed,
@@ -1887,6 +1904,7 @@ private:
                         victim, engine_.kv_offload_state(victim).bytes);
                     saved = true;
                     publish_live_count();
+                    publish_memory_report();
                     break;
                 }
             }
@@ -1915,6 +1933,7 @@ private:
             std::fprintf(stderr,
                 "[parallel] slot %d parked for KV recompute\n", victim);
             publish_live_count();
+            publish_memory_report();
         } else {
             s.error = to_response_error({GenerateErrorCode::DecodeFailed,
                 error.empty()
@@ -1960,6 +1979,10 @@ private:
 
     BatchEngine::StepResult run_validated_step() {
         BatchEngine::StepResult result = engine_.step(step_plan_);
+        const uint64_t dyn_bytes = engine_.dynamic_memory_bytes();
+        if (dyn_bytes != published_dynamic_memory_bytes_) {
+            publish_memory_report();
+        }
         const std::string protocol_error =
             validate_step_result(step_plan_, result, n_slots_, validation_scratch_);
         if (!protocol_error.empty()) {
@@ -2095,6 +2118,7 @@ private:
                     [this, &captured_req]() {
                         return server_.session_replay_blob(captured_req, nullptr);
                     });
+                publish_memory_report();
                 if (out.prefix_store.status == PrefixStoreEvent::Status::saved) {
                     s.keep_prefix_slot =
                         EngineCheckpoints::of(out.prefix_store.ticket.checkpoint).cache_slot();

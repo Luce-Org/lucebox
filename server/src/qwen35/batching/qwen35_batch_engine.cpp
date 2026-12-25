@@ -1840,6 +1840,17 @@ Qwen35BatchEngine::TrOutcome Qwen35BatchEngine::kvflash_tr_evaluate(int slot, bo
     return outcome;
 }
 
+void Qwen35BatchEngine::rollback_deferred_capture(PrefixStoreRef checkpoint) {
+    const int idx = checkpoint_index(checkpoint);
+    if (idx < 0) return;
+    discard_prefix_store(checkpoint);
+    if (b_.displaced_snapshots_[idx].ctx) {
+        using std::swap;
+        swap(b_.prefix_snapshots_[idx], b_.displaced_snapshots_[idx]);
+        free_prefix_snapshot(b_.displaced_snapshots_[idx]);
+    }
+}
+
 void Qwen35BatchEngine::kvflash_clear_slot(int slot) {
     if (!kvflash_ || slot < 0 || slot >= (int)kvflash_uploaded_epoch_.size()) return;
     if (kvflash_async_enabled_ && slot < (int)kvflash_score_slots_.size()) {
@@ -1859,7 +1870,7 @@ void Qwen35BatchEngine::kvflash_clear_slot(int slot) {
     if (slot < (int)kvflash_tr_slots_.size()) {
         const auto & p1 = kvflash_tr_slots_[(size_t)slot].pass1_capture;
         if (p1.status == PrefixStoreEvent::Status::saved && p1.ticket.checkpoint.valid()) {
-            discard_prefix_store(p1.ticket.checkpoint);
+            rollback_deferred_capture(p1.ticket.checkpoint);
         }
         kvflash_tr_slots_[(size_t)slot].clear();
     }
@@ -4420,7 +4431,7 @@ BatchEngine::StepResult Qwen35BatchEngine::step(const StepPlan & plan) {
             auto discard_p1 = [&]() {
                 if (p1_cap.status == PrefixStoreEvent::Status::saved &&
                     p1_cap.ticket.checkpoint.valid()) {
-                    discard_prefix_store(p1_cap.ticket.checkpoint);
+                    rollback_deferred_capture(p1_cap.ticket.checkpoint);
                 }
             };
             if (!kvflash_->k2_ws_healthy()) {
@@ -4430,6 +4441,10 @@ BatchEngine::StepResult Qwen35BatchEngine::step(const StepPlan & plan) {
                 return false;
             }
             if (tr_res == TrOutcome::Rewound) {
+                // Restore the displaced incumbent before re-arming Pass 2 so a
+                // cancellation before Pass 2 captures never leaves Pass 1's KV
+                // behind under the victim's key.
+                discard_p1();
                 if (p1_cap.ticket.valid()) {
                     slots_.slot(slot).pending_capture = p1_cap.ticket;
                 }

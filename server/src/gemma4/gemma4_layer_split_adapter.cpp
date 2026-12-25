@@ -1189,9 +1189,9 @@ void Gemma4LayerSplitAdapter::snapshot_free(int slot) {
     }
     snap.cur_pos = 0;
     snap.last_tok = -1;
-    snap.prefill_last_logits.clear();
+    std::vector<float>{}.swap(snap.prefill_last_logits);
     if (kvflash_history_snapshots_.size() == (size_t)PREFIX_SLOTS) {
-        kvflash_history_snapshots_[(size_t)slot].clear();
+        std::vector<int32_t>{}.swap(kvflash_history_snapshots_[(size_t)slot]);
     }
     if (snap.shards.size() != shards_.size()) snap.shards.resize(shards_.size());
     if (use_mixed_target_split()) {
@@ -1257,6 +1257,71 @@ bool Gemma4LayerSplitAdapter::snapshot_restore(int slot) {
             kvflash_history_, kvflash_history_snapshots_, slot, snap.cur_pos);
     }
     return true;
+}
+
+ModelBackend::MemoryReport Gemma4LayerSplitAdapter::memory_report() const {
+    ModelBackend::MemoryReport report;
+    const auto bytes = [](const ggml_tensor * t) {
+        return t ? static_cast<uint64_t>(ggml_nbytes(t)) : static_cast<uint64_t>(0);
+    };
+    ggml_backend_buffer_t first_buf = nullptr;
+    for (const auto & shard : shards_) {
+        const auto & cache = shard.cache;
+        if (!cache.buf) continue;
+        if (!first_buf) first_buf = cache.buf;
+        uint64_t kv = 0;
+        for (size_t i = 0; i < cache.k.size(); ++i) {
+            kv += bytes(cache.k[i]) + (i < cache.v.size() ? bytes(cache.v[i]) : 0);
+        }
+        const uint64_t feat = bytes(cache.target_feat);
+        uint64_t allocated = static_cast<uint64_t>(ggml_backend_buffer_get_size(cache.buf));
+        if (cache.feat_buf) {
+            allocated += static_cast<uint64_t>(ggml_backend_buffer_get_size(cache.feat_buf));
+        }
+        const uint64_t named = kv + feat;
+        report.cache.kv_bytes += kv;
+        report.cache.draft_feature_bytes += feat;
+        report.cache.other_bytes += allocated > named ? allocated - named : 0;
+    }
+    if (first_buf) {
+        report.available = true;
+        report.cache.host = ggml_backend_buffer_is_host(first_buf);
+        report.cache.capacity_tokens = shards_.front().cache.max_ctx;
+        report.cache.live_tokens = shards_.front().cache.cur_pos;
+        report.cache.host_state_bytes =
+            kvflash_history_.capacity() * sizeof(int32_t) +
+            kvflash_scores_.capacity() * sizeof(float) +
+            prefill_last_logits_.capacity() * sizeof(float) +
+            (kvflash_active() ? static_cast<uint64_t>(std::max<int64_t>(0, kvflash_pager_.stats().host_bytes)) : 0);
+    }
+    for (size_t slot = 0; slot < snapshots_.size(); ++slot) {
+        const auto & snap = snapshots_[slot];
+        if (snap.cur_pos <= 0) continue;
+        std::vector<ggml_backend_buffer_t> seen_bufs;
+        uint64_t dev_bytes = 0;
+        uint64_t host_buf_bytes = 0;
+        for (const auto & ss : snap.shards) {
+            if (!ss.ctx || !ss.buf) continue;
+            if (std::find(seen_bufs.begin(), seen_bufs.end(), ss.buf) != seen_bufs.end()) {
+                continue;
+            }
+            seen_bufs.push_back(ss.buf);
+            const uint64_t sz = static_cast<uint64_t>(ggml_backend_buffer_get_size(ss.buf));
+            if (ggml_backend_buffer_is_host(ss.buf)) host_buf_bytes += sz;
+            else dev_bytes += sz;
+        }
+        if (seen_bufs.empty()) continue;
+        const bool snap_host = (dev_bytes == 0);
+        const uint64_t snap_bytes = snap_host ? host_buf_bytes : dev_bytes;
+        uint64_t host_copy = (snap_host ? 0 : host_buf_bytes) +
+                             snap.prefill_last_logits.capacity() * sizeof(float);
+        if (slot < kvflash_history_snapshots_.size()) {
+            host_copy += kvflash_history_snapshots_[slot].capacity() * sizeof(int32_t);
+        }
+        report.snapshots.push_back({static_cast<int>(slot), snap.cur_pos,
+                                    snap_bytes, snap_host, host_copy});
+    }
+    return report;
 }
 
 int Gemma4LayerSplitAdapter::current_last_token() const {

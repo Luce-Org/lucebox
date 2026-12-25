@@ -88,6 +88,23 @@ struct DraftKvState {
     int                   last_mask_width = -1;
     bool                  mask_initialized = false;
     std::vector<uint16_t> mask_hbuf;
+
+    uint64_t device_bytes() const {
+        if (!mem_buf || ggml_backend_buffer_is_host(mem_buf)) return 0;
+        return static_cast<uint64_t>(ggml_backend_buffer_get_size(mem_buf));
+    }
+    uint64_t host_bytes() const {
+        uint64_t total =
+            static_cast<uint64_t>(meta_arena.capacity()) +
+            static_cast<uint64_t>((slot_pos.capacity() + i32_hbuf.capacity()) * sizeof(int32_t)) +
+            static_cast<uint64_t>((mask_full_row0.capacity() +
+                                   mask_swa_row0.capacity() +
+                                   mask_hbuf.capacity()) * sizeof(uint16_t));
+        if (mem_buf && ggml_backend_buffer_is_host(mem_buf)) {
+            total += static_cast<uint64_t>(ggml_backend_buffer_get_size(mem_buf));
+        }
+        return total;
+    }
     std::vector<int32_t>  i32_hbuf;
 };
 

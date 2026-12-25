@@ -548,12 +548,13 @@ after a four-turn tool conversation and one compacted request: the
 four turn snapshots are all still held.
 
 Where the model's memory goes. The generation thread rebuilds
-`cache` and `snapshots` from the backend's real buffers at startup
-and after every request (`reports_published` counts those
-rebuilds), so they describe the state between requests. `process`
-is read when `/props` is served. Only Qwen and DeepSeek4 backends
-report `cache` and `snapshots`; other backends return `cache: null`
-and an empty snapshot list.
+`cache` and `snapshots` from the backend's real buffers at startup,
+after every request, and on snapshot, residency, or dynamic KVFlash
+transitions (`reports_published` counts those rebuilds). `process`
+and `disk` are read when `/props` is served. All supported backends and layer-split adapters report `cache` and
+`snapshots`; when a backend releases its live cache on park or GPU
+release, `cache` is `null` (unless kept remote buffers remain) while
+preserved host snapshots stay listed under `snapshots`.
 
 - `cache` — the live cache the model decodes from, allocated once
   for `--max-ctx` and reused across requests. In concurrent serving it
@@ -571,7 +572,7 @@ and an empty snapshot list.
     allocation. `other_bytes` — the rest of the cache allocation
     (rollback and scratch tensors).
   - `host_state_bytes` — live decode state kept in system RAM beside
-    the cache (Qwen KVFlash bookkeeping and DFlash feature staging;
+    the cache (Qwen KVFlash bookkeeping and pinned transfer buffers;
     DeepSeek4 last logits and DSpark feature window), counted by
     allocated capacity: a trimmed buffer still holds its memory.
 - `snapshots` — saved prefix-cache snapshots. On discrete GPUs they
@@ -589,6 +590,17 @@ and an empty snapshot list.
   so compare `rss_bytes` over time to see growth. On unified-memory
   parts RSS also counts the model weights and the cache (about 100 GB
   for the example above).
+- `disk` — zero-I/O summary of committed, unexpired SSD prefix-cache
+  entries scoped to this model's identity salt and layout (`null`
+  when the disk cache is disabled or unused by the active concurrent
+  engine):
+  - `bytes` / `budget_bytes` — total committed bytes for this model
+    and the directory's effective byte budget.
+  - `count` — total committed entries for this model before
+    truncation.
+  - `entries` — up to 32 newest entries (`tokens`, `bytes`,
+    `last_used_s`), sorted by `last_used_s` descending, with no
+    prompt text, file paths, or hashes.
 
 ## 5. Schema versioning
 

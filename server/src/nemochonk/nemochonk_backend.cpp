@@ -1029,28 +1029,54 @@ size_t NemochonkBackend::snapshot_bytes_estimate(int tokens) const {
     return nemochonk_snapshot_bytes_estimate(cache_, tokens);
 }
 
-ModelBackend::MemoryReport NemochonkBackend::memory_report() const {
-    MemoryReport report;
-    if (!cache_.buf) return report;
-    report.available = true;
-    report.cache.host = ggml_backend_buffer_is_host(cache_.buf);
-    report.cache.capacity_tokens = cache_.max_ctx;
-    report.cache.live_tokens = cache_.cur_pos;
-    for (int il = 0; il < w_.n_layer; ++il) {
-        if (cache_.k[il]) {
-            report.cache.kv_bytes += (uint64_t) ggml_nbytes(cache_.k[il]) +
-                                     (uint64_t) ggml_nbytes(cache_.v[il]) +
-                                     (uint64_t) ggml_nbytes(cache_.indexer_k[il]);
+namespace {
+
+void add_nemochonk_cache_memory(const NemochonkCache & cache, int n_layer,
+                                ModelBackend::MemoryReport::Cache & out) {
+    if (!cache.buf) return;
+    const auto bytes = [](const ggml_tensor * t) {
+        return t ? static_cast<uint64_t>(ggml_nbytes(t)) : static_cast<uint64_t>(0);
+    };
+    uint64_t kv = 0;
+    uint64_t recurrent = 0;
+    for (int il = 0; il < n_layer; ++il) {
+        if (il < static_cast<int>(cache.k.size()) && cache.k[static_cast<size_t>(il)]) {
+            kv += bytes(cache.k[static_cast<size_t>(il)]) +
+                  (il < static_cast<int>(cache.v.size()) ? bytes(cache.v[static_cast<size_t>(il)]) : 0) +
+                  (il < static_cast<int>(cache.indexer_k.size()) ? bytes(cache.indexer_k[static_cast<size_t>(il)]) : 0);
         }
-        if (cache_.state[il]) {
-            report.cache.recurrent_bytes += (uint64_t) ggml_nbytes(cache_.state[il]) +
-                                            (uint64_t) ggml_nbytes(cache_.conv[il]);
+        if (il < static_cast<int>(cache.state.size()) && cache.state[static_cast<size_t>(il)]) {
+            recurrent += bytes(cache.state[static_cast<size_t>(il)]) +
+                         (il < static_cast<int>(cache.conv.size()) ? bytes(cache.conv[static_cast<size_t>(il)]) : 0);
         }
     }
-    const uint64_t allocated = (uint64_t) ggml_backend_buffer_get_size(cache_.buf);
-    const uint64_t named = report.cache.kv_bytes + report.cache.recurrent_bytes;
-    report.cache.other_bytes = allocated > named ? allocated - named : 0;
-    report.cache.host_state_bytes = last_logits_.capacity() * sizeof(float);
+    kv += bytes(cache.mtp_k) + bytes(cache.mtp_v) + bytes(cache.mtp_indexer_k);
+    const uint64_t allocated = static_cast<uint64_t>(ggml_backend_buffer_get_size(cache.buf));
+    const uint64_t named = kv + recurrent;
+    out.kv_bytes += kv;
+    out.recurrent_bytes += recurrent;
+    out.other_bytes += allocated > named ? allocated - named : 0;
+}
+
+}  // namespace
+
+ModelBackend::MemoryReport NemochonkBackend::memory_report() const {
+    MemoryReport report;
+    if (cache_.buf) {
+        report.available = true;
+        report.cache.host = ggml_backend_buffer_is_host(cache_.buf);
+        report.cache.capacity_tokens = cache_.max_ctx;
+        report.cache.live_tokens = batch_engine_ ? -1 : cache_.cur_pos;
+        add_nemochonk_cache_memory(cache_, w_.n_layer, report.cache);
+        if (batch_engine_ && batch_engine_->has_cache1()) {
+            add_nemochonk_cache_memory(batch_engine_->cache1(), w_.n_layer, report.cache);
+        }
+        report.cache.host_state_bytes =
+            (last_logits_.capacity() + pending_h_.capacity()) * sizeof(float);
+        if (batch_engine_) {
+            report.cache.host_state_bytes += batch_engine_->host_state_bytes();
+        }
+    }
     for (int slot = 0; slot < PREFIX_SLOTS; ++slot) {
         const NemochonkSnapshot & snap = snapshots_[slot];
         if (!snap.ctx || !snap.buf) continue;
@@ -1061,6 +1087,16 @@ ModelBackend::MemoryReport NemochonkBackend::memory_report() const {
         s.host = ggml_backend_buffer_is_host(snap.buf);
         s.host_copy_bytes = snap.logits.capacity() * sizeof(float);
         report.snapshots.push_back(s);
+    }
+    if (batch_engine_) {
+        std::vector<MemoryReport::Snapshot> concurrent;
+        batch_engine_->append_checkpoint_memory(concurrent);
+        for (const auto & cp : concurrent) {
+            const bool dup = std::any_of(
+                report.snapshots.begin(), report.snapshots.end(),
+                [&cp](const MemoryReport::Snapshot & s) { return s.slot == cp.slot; });
+            if (!dup) report.snapshots.push_back(cp);
+        }
     }
     return report;
 }

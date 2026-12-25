@@ -1447,6 +1447,13 @@ public:
         return true;
     }
 
+    template <typename Fn>
+    void for_each_host_chunk(Fn && fn) const {
+        for (const auto & st : chunks_) {
+            if (st.host) fn(st.host.get(), st.host->size);
+        }
+    }
+
 private:
     static constexpr uint64_t kBlobMagic2 = 0x4b56464c41534832ULL;  // "KVFLASH2": header, chunks, ledger
     static constexpr uint64_t kBlobMagic3 = 0x4b56464c41534833ULL;  // "KVFLASH3": KVFLASH2 + pool layout

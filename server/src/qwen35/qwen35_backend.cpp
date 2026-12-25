@@ -865,8 +865,9 @@ ModelBackend::Residency Qwen35Backend::residency() const {
         const MemoryReport m = memory_report();
         if (!m.cache.host) {
             bytes = m.cache.kv_bytes + m.cache.recurrent_bytes + m.cache.draft_feature_bytes + m.cache.other_bytes;
+        } else if (batch_engine_) {
+            bytes += batch_engine_->kvflash_k2_device_bytes();
         }
-        if (batch_engine_) bytes += batch_engine_->kvflash_k2_device_bytes();
         if (!target_parked_) {
             bytes += size(w_.buf);
             if (w_.lora) bytes += w_.lora->buffer_bytes();
@@ -1706,15 +1707,66 @@ size_t Qwen35Backend::snapshot_bytes_estimate(int tokens) const {
 ModelBackend::MemoryReport Qwen35Backend::memory_report() const {
     MemoryReport report =
         memory_report_for(cache_, prefix_snapshots_, PREFIX_SLOTS);
-    // Paged serving keeps sequences in blocks; cur_pos is not one of them.
-    if (cfg_.paged_attention) report.cache.live_tokens = -1;
-    // KVFlash bookkeeping and the DFlash feature mirror's staging buffer live
-    // in host memory beside the cache.
-    report.cache.host_state_bytes =
-        kvflash_history_.capacity() * sizeof(int32_t) +
-        kvflash_scores_.capacity() * sizeof(float) +
-        kvflash_mask_buf_.capacity() * sizeof(uint16_t) +
-        feature_mirror_.staging_bytes;
+    if (report.available) {
+        // Paged serving keeps sequences in blocks; cur_pos is not one of them.
+        if (cfg_.paged_attention) report.cache.live_tokens = -1;
+        // KVFlash bookkeeping, pinned transfer bounce buffers, and draft KV host
+        // vectors live in system RAM beside the cache.
+        report.cache.host_state_bytes =
+            kvflash_history_.capacity() * sizeof(int32_t) +
+            kvflash_scores_.capacity() * sizeof(float) +
+            kvflash_mask_buf_.capacity() * sizeof(uint16_t) +
+            cache_.pinned_transfer.allocated_bytes() +
+            draft_kv_.host_bytes();
+        report.cache.other_bytes += draft_kv_.device_bytes();
+        feature_mirror_.add_memory_bytes(
+            report.cache.draft_feature_bytes,
+            report.cache.other_bytes,
+            report.cache.host_state_bytes);
+        auto add_aux_snapshot = [&](const PrefixSnapshot & s) {
+            if (s.buf) {
+                const uint64_t sz = static_cast<uint64_t>(ggml_backend_buffer_get_size(s.buf));
+                if (ggml_backend_buffer_is_host(s.buf)) {
+                    report.cache.host_state_bytes += sz;
+                } else {
+                    report.cache.other_bytes += sz;
+                }
+            }
+            report.cache.host_state_bytes +=
+                static_cast<uint64_t>(s.kvflash_blob.capacity() +
+                                      s.tokens.capacity() * sizeof(int32_t));
+        };
+        for (const auto & [pos, ck] : state_ladder_) {
+            (void) pos;
+            add_aux_snapshot(ck.snap);
+        }
+        for (int slot = 0; slot < PREFIX_SLOTS; ++slot) {
+            add_aux_snapshot(displaced_snapshots_[slot]);
+        }
+        if (batch_engine_) {
+            uint64_t tr_host = 0, tr_dev = 0;
+            uint64_t dk_host = 0, dk_dev = 0;
+            batch_engine_->think_rewind_memory_bytes(tr_host, tr_dev);
+            batch_engine_->draft_kv_memory_bytes(dk_host, dk_dev);
+            report.cache.other_bytes +=
+                batch_engine_->kvflash_k2_device_bytes() + tr_dev + dk_dev;
+            report.cache.host_state_bytes +=
+                batch_engine_->offload_host_bytes() +
+                batch_engine_->kvflash_live_host_bytes() +
+                tr_host + dk_host;
+        } else if (kvflash_active()) {
+            report.cache.host_state_bytes +=
+                static_cast<uint64_t>(std::max<int64_t>(0, kvflash_pager_.stats().host_bytes));
+        }
+    }
+    if (batch_engine_) {
+        std::unordered_set<const luce::common::KvSlotResidency::HostChunkBuf *> seen_chunks;
+        for (auto & s : report.snapshots) {
+            if (s.slot < 0 || s.slot >= PREFIX_SLOTS) continue;
+            s.host_copy_bytes += batch_engine_->kvflash_prefix_snapshot_bytes(
+                s.slot, prefix_snapshots_[s.slot].generation, seen_chunks);
+        }
+    }
     return report;
 }
 
@@ -1722,35 +1774,40 @@ ModelBackend::MemoryReport Qwen35Backend::memory_report_for(
         const TargetCache & cache, const PrefixSnapshot * snapshots,
         int n_snapshots) {
     MemoryReport report;
-    if (!cache.base_buf) return report;
     const auto bytes = [](const ggml_tensor * t) {
         return t ? (uint64_t) ggml_nbytes(t) : (uint64_t) 0;
     };
-    report.available = true;
-    report.cache.host = ggml_backend_buffer_is_host(cache.base_buf);
-    report.cache.capacity_tokens = cache.max_ctx;
-    report.cache.live_tokens = cache.n_seq_slots > 1 ? -1 : cache.cur_pos;
-    for (size_t i = 0; i < cache.attn_k.size(); ++i) {
-        report.cache.kv_bytes += bytes(cache.attn_k[i]) + bytes(cache.attn_v[i]);
+    if (cache.base_buf) {
+        report.available = true;
+        report.cache.host = ggml_backend_buffer_is_host(cache.base_buf);
+        report.cache.capacity_tokens = cache.max_ctx;
+        report.cache.live_tokens = cache.n_seq_slots > 1 ? -1 : cache.cur_pos;
+        for (size_t i = 0; i < cache.attn_k.size(); ++i) {
+            report.cache.kv_bytes += bytes(cache.attn_k[i]) + bytes(cache.attn_v[i]);
+        }
+        for (size_t i = 0; i < cache.ssm_state.size(); ++i) {
+            report.cache.recurrent_bytes +=
+                bytes(cache.ssm_state[i]) + bytes(cache.conv_state[i]);
+        }
+        report.cache.draft_feature_bytes = bytes(cache.target_feat);
+        uint64_t allocated = ggml_backend_buffer_get_size(cache.base_buf);
+        if (cache.rollback_buf) {
+            allocated += ggml_backend_buffer_get_size(cache.rollback_buf);
+        }
+        const uint64_t named = report.cache.kv_bytes + report.cache.recurrent_bytes +
+                               report.cache.draft_feature_bytes;
+        report.cache.other_bytes = allocated > named ? allocated - named : 0;
     }
-    for (size_t i = 0; i < cache.ssm_state.size(); ++i) {
-        report.cache.recurrent_bytes +=
-            bytes(cache.ssm_state[i]) + bytes(cache.conv_state[i]);
-    }
-    report.cache.draft_feature_bytes = bytes(cache.target_feat);
-    uint64_t allocated = ggml_backend_buffer_get_size(cache.base_buf);
-    if (cache.rollback_buf) {
-        allocated += ggml_backend_buffer_get_size(cache.rollback_buf);
-    }
-    const uint64_t named = report.cache.kv_bytes + report.cache.recurrent_bytes +
-                           report.cache.draft_feature_bytes;
-    report.cache.other_bytes = allocated > named ? allocated - named : 0;
     for (int slot = 0; slot < n_snapshots; ++slot) {
         const auto & snap = snapshots[slot];
         if (!snap.ctx || !snap.buf) continue;
+        const uint64_t host_copy_bytes =
+            static_cast<uint64_t>(snap.kvflash_blob.capacity() +
+                                  snap.tokens.capacity() * sizeof(int32_t));
         report.snapshots.push_back({slot, snap.cur_pos,
                                     ggml_backend_buffer_get_size(snap.buf),
-                                    ggml_backend_buffer_is_host(snap.buf)});
+                                    ggml_backend_buffer_is_host(snap.buf),
+                                    host_copy_bytes});
     }
     return report;
 }

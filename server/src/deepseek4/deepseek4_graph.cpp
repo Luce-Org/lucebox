@@ -13579,6 +13579,20 @@ void free_deepseek4_cache(DeepSeek4Cache & c) {
     c.hc_state = nullptr;
 }
 
+uint64_t deepseek4_cache_index_selection_bytes(const DeepSeek4Cache & c) {
+    uint64_t total = 0;
+    if (c.layer_range_cache && c.layer_range_cache->index_selection.buf) {
+        total += static_cast<uint64_t>(
+            ggml_backend_buffer_get_size(c.layer_range_cache->index_selection.buf));
+    }
+    if (c.ctx && ds4_hybrid_runtime.owner_ctx == c.ctx &&
+        ds4_hybrid_runtime.index_selection.buf) {
+        total += static_cast<uint64_t>(
+            ggml_backend_buffer_get_size(ds4_hybrid_runtime.index_selection.buf));
+    }
+    return total;
+}
+
 void reset_deepseek4_cache(DeepSeek4Cache & c) {
     c.cur_pos = 0;
     c.engram_tokens.reset();

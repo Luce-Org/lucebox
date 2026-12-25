@@ -2520,6 +2520,67 @@ size_t MuseGlimmerBackend::snapshot_bytes_estimate(int tokens) const {
     return total;
 }
 
+ModelBackend::MemoryReport MuseGlimmerBackend::memory_report() const {
+    MemoryReport report;
+    const auto bytes = [](const ggml_tensor * t) {
+        return t ? (uint64_t) ggml_nbytes(t) : (uint64_t) 0;
+    };
+    uint64_t allocated = 0;
+    if (paged_cache_.active && paged_cache_.buf) {
+        report.available = true;
+        report.cache.host = ggml_backend_buffer_is_host(paged_cache_.buf);
+        report.cache.capacity_tokens = paged_cache_.max_ctx;
+        report.cache.live_tokens = -1;
+        for (const ggml_tensor * t : paged_cache_.k) report.cache.kv_bytes += bytes(t);
+        for (const ggml_tensor * t : paged_cache_.v) report.cache.kv_bytes += bytes(t);
+        report.cache.draft_feature_bytes = bytes(paged_cache_.target_feat_all);
+        allocated = ggml_backend_buffer_get_size(paged_cache_.buf);
+        if (paged_cache_.feat_buf) {
+            allocated += ggml_backend_buffer_get_size(paged_cache_.feat_buf);
+        }
+    } else if (!paged_cache_.active && !cache_.shard_bufs.empty() && cache_.shard_bufs.front()) {
+        report.available = true;
+        report.cache.host = ggml_backend_buffer_is_host(cache_.shard_bufs.front());
+        report.cache.capacity_tokens = cache_.max_ctx;
+        report.cache.live_tokens = cache_.cur_pos;
+        for (const ggml_tensor * t : cache_.k) report.cache.kv_bytes += bytes(t);
+        for (const ggml_tensor * t : cache_.v) report.cache.kv_bytes += bytes(t);
+        report.cache.draft_feature_bytes = bytes(cache_.target_feat);
+        for (ggml_backend_buffer_t b : cache_.shard_bufs) {
+            if (b) allocated += ggml_backend_buffer_get_size(b);
+        }
+        if (cache_.feat_buf) {
+            allocated += ggml_backend_buffer_get_size(cache_.feat_buf);
+        }
+    }
+
+    if (report.available) {
+        const uint64_t named = report.cache.kv_bytes + report.cache.draft_feature_bytes;
+        report.cache.other_bytes = allocated > named ? allocated - named : 0;
+        if (paged_cache_.active && batch_engine_) {
+            report.cache.host_state_bytes += batch_engine_->offload_host_bytes();
+        }
+        report.cache.host_state_bytes +=
+            pinned_xfer_.allocated_bytes() +
+            (uint64_t) (last_logits_.capacity() * sizeof(float)) +
+            (uint64_t) (live_kv_tokens_.capacity() * sizeof(int32_t));
+    }
+
+    for (int slot = 0; slot < PREFIX_SLOTS; ++slot) {
+        if (slot == live_slot_) continue;
+        const auto & snap = snapshots_[slot];
+        if (!snap.ctx || !snap.buf) continue;
+        const uint64_t host_copy_bytes =
+            (uint64_t) (snap.tokens.capacity() * sizeof(int32_t)) +
+            (uint64_t) (snap.last_logits.capacity() * sizeof(float));
+        report.snapshots.push_back({slot, snap.cur_pos,
+                                    ggml_backend_buffer_get_size(snap.buf),
+                                    ggml_backend_buffer_is_host(snap.buf),
+                                    host_copy_bytes});
+    }
+    return report;
+}
+
 void MuseGlimmerBackend::snapshot_free(int slot) {
     if (slot < 0 || slot >= PREFIX_SLOTS) return;
     if (slot == live_slot_) live_slot_ = -1;

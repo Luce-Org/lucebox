@@ -73,6 +73,7 @@ public:
     bool snapshot_used(int slot) const override;
     int snapshot_cur_pos(int slot) const override;
     bool snapshot_restore(int slot) override;
+    ModelBackend::MemoryReport memory_report() const override;
     int current_last_token() const override;
 
     void free_drafter() override {}

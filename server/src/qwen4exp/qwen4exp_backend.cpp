@@ -27,6 +27,7 @@
 #include <random>
 #include <string>
 #include <utility>
+#include <unordered_set>
 #include <vector>
 
 namespace luce::common {
@@ -2018,6 +2019,141 @@ int Qwen4ExpBackend::snapshot_cur_pos(int slot) const {
 
 size_t Qwen4ExpBackend::snapshot_bytes_estimate(int tokens) const {
     return snapshot_bytes(tokens, /*rows=*/true);
+}
+
+ModelBackend::MemoryReport Qwen4ExpBackend::memory_report() const {
+    MemoryReport report = memory_report_for(
+        cache_, seq_caches_, slot_states_, snapshots_.data(), kMaxSlots,
+        live_slot_, displaced_.data(), &kept_remote_bufs_);
+    if (report.available) {
+        if (batch_engine_) report.cache.live_tokens = -1;
+        report.cache.host_state_bytes +=
+            (uint64_t) (tokens_.capacity() * sizeof(int32_t)) +
+            (uint64_t) (logits_.capacity() * sizeof(float));
+    }
+    return report;
+}
+
+ModelBackend::MemoryReport Qwen4ExpBackend::memory_report_for(
+        const Qwen4ExpCache & cache,
+        const std::vector<Qwen4ExpCache> & seq_caches,
+        const Qwen4ExpSlotStates & slot_states,
+        const Qwen4ExpSnapshot * snapshots,
+        int n_snapshots,
+        int live_slot,
+        const Qwen4ExpSnapshot * displaced,
+        const std::vector<ggml_backend_buffer_t> * kept_remote_bufs) {
+    MemoryReport report;
+    const auto bytes = [](const ggml_tensor * t) {
+        return t ? (uint64_t) ggml_nbytes(t) : (uint64_t) 0;
+    };
+
+    std::unordered_set<const KvFlashHostChunk *> seen_kvflash_chunks;
+    for (int slot = 0; slot < n_snapshots; ++slot) {
+        if (slot == live_slot) continue;
+        const auto & s = snapshots[slot];
+        if (!s.buf && !s.kvflash_snap) continue;
+        const uint64_t buf_bytes = s.buf ? (uint64_t) ggml_backend_buffer_get_size(s.buf) : 0;
+        const bool host = s.buf ? ggml_backend_buffer_is_host(s.buf) : true;
+        uint64_t kvflash_snap_bytes = 0;
+        if (s.kvflash_snap) {
+            for (const auto & ch : s.kvflash_snap->chunks) {
+                if (ch.host && seen_kvflash_chunks.insert(ch.host.get()).second) {
+                    kvflash_snap_bytes += static_cast<uint64_t>(ch.host->size);
+                }
+            }
+        }
+        const uint64_t host_copy_bytes =
+            kvflash_snap_bytes +
+            (uint64_t) ((s.tokens.capacity() + s.ple_prev.capacity()) * sizeof(int32_t)) +
+            (uint64_t) (s.logits.capacity() * sizeof(float));
+        report.snapshots.push_back({slot, s.cur_pos, buf_bytes, host, host_copy_bytes});
+    }
+
+    if (cache.buf) {
+        report.available = true;
+        report.cache.host = ggml_backend_buffer_is_host(cache.buf);
+        report.cache.capacity_tokens = cache.max_ctx;
+        report.cache.live_tokens = !seq_caches.empty() ? -1 : cache.cur_pos;
+
+        uint64_t allocated = 0;
+        auto add_cache = [&](const Qwen4ExpCache & c) {
+            if (!c.buf) return;
+            allocated += ggml_backend_buffer_get_size(c.buf);
+            if (c.remote_buf) allocated += ggml_backend_buffer_get_size(c.remote_buf);
+            for (const ggml_tensor * t : c.attn_k) report.cache.kv_bytes += bytes(t);
+            for (const ggml_tensor * t : c.attn_v) report.cache.kv_bytes += bytes(t);
+            for (const ggml_tensor * t : c.indexer_k) report.cache.kv_bytes += bytes(t);
+            for (const ggml_tensor * t : c.indexer_raw) report.cache.kv_bytes += bytes(t);
+            for (const ggml_tensor * t : c.ple_conv_state) report.cache.recurrent_bytes += bytes(t);
+            // When c.slot_states != nullptr, ssm_state/conv_state are views into slot_states.
+            if (c.slot_states == nullptr) {
+                for (const ggml_tensor * t : c.ssm_state) report.cache.recurrent_bytes += bytes(t);
+                for (const ggml_tensor * t : c.conv_state) report.cache.recurrent_bytes += bytes(t);
+            }
+            report.cache.draft_feature_bytes +=
+                bytes(c.mtp_k) + bytes(c.mtp_v) + bytes(c.mtp_prev_hidden);
+            report.cache.host_state_bytes +=
+                c.local_transfer.allocated_bytes() + c.remote_transfer.allocated_bytes();
+            if (c.kvflash) {
+                c.kvflash->for_each_host_chunk([&](const KvFlashHostChunk * ch, size_t sz) {
+                    if (seen_kvflash_chunks.insert(ch).second) {
+                        report.cache.host_state_bytes += static_cast<uint64_t>(sz);
+                    }
+                });
+            }
+        };
+
+        add_cache(cache);
+        for (const Qwen4ExpCache & sc : seq_caches) add_cache(sc);
+
+        // Count shared recurrent slot states once.
+        if (slot_states.buf) {
+            allocated += ggml_backend_buffer_get_size(slot_states.buf);
+            for (const ggml_tensor * t : slot_states.ssm) report.cache.recurrent_bytes += bytes(t);
+            for (const ggml_tensor * t : slot_states.conv) report.cache.recurrent_bytes += bytes(t);
+        }
+
+        const uint64_t named = report.cache.kv_bytes + report.cache.recurrent_bytes +
+                               report.cache.draft_feature_bytes;
+        report.cache.other_bytes = allocated > named ? allocated - named : 0;
+    } else if (kept_remote_bufs) {
+        // Target released with keep_experts=true: remote KV row buffers remain
+        // allocated on the expert device.
+        for (ggml_backend_buffer_t b : *kept_remote_bufs) {
+            if (!b) continue;
+            if (!report.available) {
+                report.available = true;
+                report.cache.host = ggml_backend_buffer_is_host(b);
+                report.cache.live_tokens = -1;
+            }
+            report.cache.kv_bytes += static_cast<uint64_t>(ggml_backend_buffer_get_size(b));
+        }
+    }
+
+    if (displaced && report.available) {
+        for (int slot = 0; slot < n_snapshots; ++slot) {
+            const auto & d = displaced[slot];
+            if (!d.buf && !d.kvflash_snap) continue;
+            if (d.buf) {
+                const uint64_t sz = static_cast<uint64_t>(ggml_backend_buffer_get_size(d.buf));
+                if (ggml_backend_buffer_is_host(d.buf)) report.cache.host_state_bytes += sz;
+                else report.cache.other_bytes += sz;
+            }
+            if (d.kvflash_snap) {
+                for (const auto & ch : d.kvflash_snap->chunks) {
+                    if (ch.host && seen_kvflash_chunks.insert(ch.host.get()).second) {
+                        report.cache.host_state_bytes += static_cast<uint64_t>(ch.host->size);
+                    }
+                }
+            }
+            report.cache.host_state_bytes +=
+                static_cast<uint64_t>((d.tokens.capacity() + d.ple_prev.capacity()) * sizeof(int32_t) +
+                                      d.logits.capacity() * sizeof(float));
+        }
+    }
+
+    return report;
 }
 
 size_t Qwen4ExpBackend::snapshot_state_bytes_estimate(int tokens) const {

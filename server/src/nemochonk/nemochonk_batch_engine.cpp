@@ -156,6 +156,41 @@ void NemochonkBatchEngine::clear_stable_graphs() {
     }
 }
 
+uint64_t NemochonkBatchEngine::host_state_bytes() const {
+    uint64_t total = 0;
+    for (const Slot & s : slots_) {
+        total += static_cast<uint64_t>(s.pending_h.capacity() * sizeof(float));
+    }
+    return total;
+}
+
+void NemochonkBatchEngine::append_checkpoint_memory(
+        std::vector<ModelBackend::MemoryReport::Snapshot> & out) const {
+    const auto sum_vec_vec = [](const std::vector<std::vector<uint8_t>> & vv) {
+        uint64_t total = 0;
+        for (const auto & v : vv) total += static_cast<uint64_t>(v.capacity());
+        return total;
+    };
+    for (int i = 0; i < kPrefixCheckpoints; ++i) {
+        const Checkpoint & cp = checkpoints_[static_cast<size_t>(i)];
+        if (cp.cur_pos <= 0) continue;
+        ModelBackend::MemoryReport::Snapshot s;
+        s.slot = i;
+        s.tokens = cp.cur_pos;
+        s.host = true;
+        s.bytes = sum_vec_vec(cp.k) + sum_vec_vec(cp.v) +
+                  sum_vec_vec(cp.indexer_k) + sum_vec_vec(cp.state) +
+                  sum_vec_vec(cp.conv) +
+                  static_cast<uint64_t>(cp.mtp_k.capacity()) +
+                  static_cast<uint64_t>(cp.mtp_v.capacity()) +
+                  static_cast<uint64_t>(cp.mtp_indexer_k.capacity());
+        s.host_copy_bytes =
+            static_cast<uint64_t>(cp.pending_h.capacity() * sizeof(float) +
+                                  cp.tokens.capacity() * sizeof(int32_t));
+        out.push_back(s);
+    }
+}
+
 bool NemochonkBatchEngine::init() {
     const int max_ctx = owner_.cache_.max_ctx;
     if (!create_nemochonk_cache(owner_.backend_, owner_.w_, max_ctx, cache1_)) {
@@ -180,19 +215,7 @@ int NemochonkBatchEngine::checkpoint_index(PrefixStoreRef checkpoint) const {
 }
 
 void NemochonkBatchEngine::free_checkpoint(Checkpoint & checkpoint) {
-    checkpoint.k.clear();
-    checkpoint.v.clear();
-    checkpoint.indexer_k.clear();
-    checkpoint.state.clear();
-    checkpoint.conv.clear();
-    checkpoint.mtp_k.clear();
-    checkpoint.mtp_v.clear();
-    checkpoint.mtp_indexer_k.clear();
-    checkpoint.mtp_tokens = 0;
-    checkpoint.has_mtp = false;
-    checkpoint.pending_h.clear();
-    checkpoint.tokens.clear();
-    checkpoint.cur_pos = 0;
+    checkpoint = Checkpoint{};
 }
 
 bool NemochonkBatchEngine::supports_prefix_store() const {

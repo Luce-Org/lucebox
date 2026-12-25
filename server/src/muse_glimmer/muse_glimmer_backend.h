@@ -243,6 +243,7 @@ public:
                         ggml_backend_buffer_t buf, int cur_pos,
                         int32_t last_tok = -1) override;
     size_t snapshot_bytes_estimate(int tokens) const override;
+    MemoryReport memory_report() const override;
 
     void free_drafter() override;
 

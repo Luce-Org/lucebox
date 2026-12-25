@@ -199,6 +199,12 @@ public:
     // checkpoints in backend snapshot slots (logged when it does not).
     void attach_engine(EngineCheckpoints & engine);
     bool concurrent_disk() const { return concurrent_disk_; }
+    // Thread-safe check for /props -> memory.disk: false when the disk cache
+    // is disabled or an attached concurrent engine does not participate in it.
+    bool disk_enabled_for_serving() const {
+        return !disk_.disabled() &&
+               !disk_disabled_by_engine_.load(std::memory_order_acquire);
+    }
     // Whether a request is planned at all: the engine takes prefix plans,
     // RAM slots are on, and it has no images (tokens alone do not identify
     // an image).
@@ -410,6 +416,7 @@ private:
     // Concurrent path.
     EngineCheckpoints * engine_ = nullptr;
     bool concurrent_disk_ = false;
+    std::atomic<bool> disk_disabled_by_engine_{false};
     uint64_t next_capture_id_ = 1;
     struct DiskRead {
         const void * owner = nullptr;

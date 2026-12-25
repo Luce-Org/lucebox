@@ -60,6 +60,14 @@ public:
         need_final_sync_ = false;
     }
 
+    uint64_t allocated_bytes() const {
+        uint64_t total = 0;
+        for (int i = 0; i < 2; ++i) {
+            if (buf_[i]) total += static_cast<uint64_t>(ggml_backend_buffer_get_size(buf_[i]));
+        }
+        return total;
+    }
+
     // RAII guard pairing begin(backend) with finish(), so early returns and
     // exceptions (e.g. std::bad_alloc) can never leave GPU DMA in flight.
     class Scope {
