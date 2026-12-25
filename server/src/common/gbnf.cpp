@@ -587,7 +587,7 @@ const char * Parser::parse_sequence(const char * src, const std::string & rule_n
         const size_t n_opt_count = max_times < 0
             ? 1
             : (max_times > min_times ? static_cast<size_t>(max_times - min_times) : 0);
-        const size_t opt_rule_cost = prev_size + 3;
+        const size_t opt_rule_cost = prev_size + 3 + (max_times < 0 ? 1 : 0);
         const size_t remaining = kMaxRepetitionElements - repetition_elements;
         auto exceeds_budget = [&](size_t count, size_t unit, size_t avail) {
             return count > 0 && unit > 0 && count > avail / unit;
