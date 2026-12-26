@@ -4056,12 +4056,14 @@ std::unordered_map<std::string, const ggml_tensor *> build_deepseek4_lora_target
         // MoE router runs on backend_ in both monolithic and hybrid paths.
         reg(p + "ffn_gate_inp.weight", L.ffn_gate_inp);
 
-        // Routed 3D experts and shared experts only run through the backend_
-        // graphs when the model is monolithic (not MoE-hybrid).
+        // Shared experts run on backend_ in both monolithic and MoE-hybrid paths.
+        reg(p + "ffn_gate_shexp.weight", L.ffn_gate_shexp);
+        reg(p + "ffn_up_shexp.weight", L.ffn_up_shexp);
+        reg(p + "ffn_down_shexp.weight", L.ffn_down_shexp);
+
+        // Routed 3D experts run through backend_ graphs directly when monolithic;
+        // in MoE-hybrid mode they are bound per-owner in DeepSeek4Backend::load_model_weights.
         if (!w.moe_hybrid) {
-            reg(p + "ffn_gate_shexp.weight", L.ffn_gate_shexp);
-            reg(p + "ffn_up_shexp.weight", L.ffn_up_shexp);
-            reg(p + "ffn_down_shexp.weight", L.ffn_down_shexp);
             reg(p + "ffn_gate_exps.weight", L.ffn_gate_exps);
             reg(p + "ffn_up_exps.weight", L.ffn_up_exps);
             reg(p + "ffn_down_exps.weight", L.ffn_down_exps);

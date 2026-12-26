@@ -438,6 +438,7 @@ struct CachedHotGraphOptions {
     bool gpu_remap = false;
     int n_expert = 0;
     ggml_mixed_mmq_policy mixed_mmq_policy = GGML_MIXED_MMQ_DEFAULT;
+    const LoraWeights * owner_lora = nullptr;
 };
 
 // Build/rebuild cached hot FFN graph.
@@ -474,7 +475,8 @@ bool build_cached_cold_graph(
     int n_ff_exp,
     int n_cold,
     float swiglu_clamp = 0.0f,
-    ggml_mixed_mmq_policy mixed_mmq_policy = GGML_MIXED_MMQ_DEFAULT);
+    ggml_mixed_mmq_policy mixed_mmq_policy = GGML_MIXED_MMQ_DEFAULT,
+    const LoraWeights * owner_lora = nullptr);
 
 // Shared expert only, batched [n_embd, n_tokens] on the GPU backend. Used by
 // the cluster expert-parallel path, which evaluates routed experts without

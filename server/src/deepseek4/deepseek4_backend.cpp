@@ -16,11 +16,13 @@
 #include "luce.h"
 #include "deepseek4_snapshot.h"
 #include "deepseek4_page_layout.h"
+#include "deepseek4_residual_dump.h"
 #include "common/dynamic_backend.h"
 #include "common/io_utils.h"
 #include "common/parallel_upload.h"
 #include "common/peer_access.h"
 #include "common/platform_env.h"
+#include "server/launch_profiles.h"
 #include "common/sampler.h"
 #ifdef LUCE_HAVE_GPU_SAMPLER
 #include "common/geometric_sampler_cuda.h"
@@ -2778,8 +2780,18 @@ bool DeepSeek4Backend::apply_routing_adjustments() {
 // own host buffers (a layer-major pass keeps its HC state and embeddings,
 // (n_hc + 1) * n_embd floats per token of at most one pass span, on the host).
 static uint64_t ds4_host_reserve_bytes(const DeepSeek4Weights & w, int max_ctx) {
+    uint64_t base = 5ULL << 30;
+    if (const char * raw = std::getenv("LUCE_DS4_HOST_RESERVE_MB")) {
+        if (*raw) {
+            char * end = nullptr;
+            const long mb = std::strtol(raw, &end, 10);
+            if (end != raw && *end == '\0' && mb >= 1024) {
+                base = static_cast<uint64_t>(mb) << 20;
+            }
+        }
+    }
     const int span = std::min(std::max(0, max_ctx), DS4_LAYER_MAJOR_PROMPT_SPAN);
-    return (5ULL << 30) + (uint64_t) span * (uint64_t) (w.n_hc + 1) * (uint64_t) w.n_embd * sizeof(float);
+    return base + (uint64_t) span * (uint64_t) (w.n_hc + 1) * (uint64_t) w.n_embd * sizeof(float);
 }
 
 // The streamed expert cache an integrated secondary keeps in its carve when
@@ -3293,10 +3305,84 @@ bool DeepSeek4Backend::load_model() {
     if (!cfg_.loras.empty()) {
         const auto target_map = build_deepseek4_lora_target_map(w_);
         std::string lora_err;
-        if (!load_or_reload_lora_adapters(cfg_.loras, w_.arch, target_map, backend_,
-                                          w_.lora, lora_digests_, lora_err)) {
-            std::fprintf(stderr, "[deepseek4] LoRA load failed: %s\n", lora_err.c_str());
-            return false;
+        if (moe_hybrid_) {
+            LoraBoundShardTarget hot_shard;
+            hot_shard.backend = backend_;
+            hot_shard.out = &w_.lora;
+            for (const auto & kv : target_map) {
+                hot_shard.target_bindings.emplace(
+                    kv.first, LoraTargetBinding{kv.second, nullptr, 0});
+            }
+
+            LoraBoundShardTarget cold_shard;
+            cold_shard.backend = moe_hybrid_->cold_backend
+                ? moe_hybrid_->cold_backend : moe_hybrid_->cpu_backend;
+            cold_shard.out = &moe_hybrid_->cold_lora;
+
+            const bool streamed_any = moe_hybrid_->streams_cold_experts();
+            for (int il = 0; il < w_.n_layer && il < (int)moe_hybrid_->layers.size(); ++il) {
+                const auto & st = moe_hybrid_->layers[(size_t)il];
+                const std::string p = "blk." + std::to_string(il) + ".";
+                if (!streamed_any) {
+                    if (st.gate_hot && !st.hot_expert_ids.empty()) {
+                        hot_shard.target_bindings.emplace(
+                            p + "ffn_gate_exps.weight",
+                            LoraTargetBinding{st.gate_hot, &st.hot_expert_ids, w_.n_expert});
+                    }
+                    if (st.up_hot && !st.hot_expert_ids.empty()) {
+                        hot_shard.target_bindings.emplace(
+                            p + "ffn_up_exps.weight",
+                            LoraTargetBinding{st.up_hot, &st.hot_expert_ids, w_.n_expert});
+                    }
+                    if (st.down_hot && !st.hot_expert_ids.empty()) {
+                        hot_shard.target_bindings.emplace(
+                            p + "ffn_down_exps.weight",
+                            LoraTargetBinding{st.down_hot, &st.hot_expert_ids, w_.n_expert});
+                    }
+                    if (cold_shard.backend) {
+                        if (st.gate_cold && !st.cold_expert_ids.empty()) {
+                            cold_shard.target_bindings.emplace(
+                                p + "ffn_gate_exps.weight",
+                                LoraTargetBinding{st.gate_cold, &st.cold_expert_ids, w_.n_expert});
+                        }
+                        if (st.up_cold && !st.cold_expert_ids.empty()) {
+                            cold_shard.target_bindings.emplace(
+                                p + "ffn_up_exps.weight",
+                                LoraTargetBinding{st.up_cold, &st.cold_expert_ids, w_.n_expert});
+                        }
+                        if (st.down_cold && !st.cold_expert_ids.empty()) {
+                            cold_shard.target_bindings.emplace(
+                                p + "ffn_down_exps.weight",
+                                LoraTargetBinding{st.down_cold, &st.cold_expert_ids, w_.n_expert});
+                        }
+                    }
+                }
+            }
+
+            std::vector<LoraBoundShardTarget> shards;
+            shards.push_back(std::move(hot_shard));
+            if (cold_shard.backend && !cold_shard.target_bindings.empty()) {
+                shards.push_back(std::move(cold_shard));
+            }
+            const auto * expected = lora_digests_.empty() ? nullptr : &lora_digests_;
+            std::vector<std::array<uint8_t, 20>> digests;
+            if (!load_lora_adapters_bound(cfg_.loras, w_.arch, shards, digests, lora_err, expected)) {
+                std::fprintf(stderr, "[deepseek4] LoRA load failed: %s\n", lora_err.c_str());
+                return false;
+            }
+            if (lora_digests_.empty()) {
+                lora_digests_ = std::move(digests);
+            }
+            for (auto & st : moe_hybrid_->layers) {
+                st.hot_lora = w_.lora.get();
+                st.cold_lora = moe_hybrid_->cold_lora.get();
+            }
+        } else {
+            if (!load_or_reload_lora_adapters(cfg_.loras, w_.arch, target_map, backend_,
+                                              w_.lora, lora_digests_, lora_err)) {
+                std::fprintf(stderr, "[deepseek4] LoRA load failed: %s\n", lora_err.c_str());
+                return false;
+            }
         }
     }
     return true;
@@ -3690,7 +3776,59 @@ bool DeepSeek4Backend::supports_batched_spec_feature_capture(
     return true;
 }
 
+// Two HIP architectures in one process: rocBLAS 7.2's legacy Tensile path
+// (ROCBLAS_USE_HIPBLASLT=0) caches its kernels process-wide, so interleaved
+// gfx1201 and gfx1151 F32 GEMMs (a hot/cold owner pair evaluating an adapter,
+// for one) poison that cache and the next gfx1201 call fails with
+// hipErrorNoBinaryForGpu. hipBLASLt keeps per-architecture kernel state, so
+// prefer it whenever the launch spans two different architectures. A value
+// the operator set is left alone; a launch-profile default is revised.
+static bool configure_heterogeneous_hipblaslt_default(int target_gpu, int secondary_gpu) {
+#if defined(LUCE_BACKEND_HIP) || defined(GGML_USE_HIP)
+    if (secondary_gpu < 0 || secondary_gpu == target_gpu) {
+        return true;
+    }
+    cudaDeviceProp target{};
+    cudaDeviceProp secondary{};
+    if (cudaGetDeviceProperties(&target, target_gpu) != cudaSuccess ||
+        cudaGetDeviceProperties(&secondary, secondary_gpu) != cudaSuccess) {
+        return true;
+    }
+    if (std::strcmp(target.gcnArchName, secondary.gcnArchName) == 0) {
+        return true;
+    }
+    const char * current = std::getenv("ROCBLAS_USE_HIPBLASLT");
+    if (current != nullptr &&
+        (!luce::server::env_default_installed("ROCBLAS_USE_HIPBLASLT") ||
+         std::strcmp(current, "1") == 0)) {
+        return true;
+    }
+    if (set_environment_variable("ROCBLAS_USE_HIPBLASLT", "1", true) != 0) {
+        std::fprintf(stderr,
+                     "[deepseek4] failed to enable rocBLAS hipBLASLt for the %s + %s launch\n",
+                     target.gcnArchName, secondary.gcnArchName);
+        return false;
+    }
+    std::fprintf(stderr,
+                 "[deepseek4] %s + %s: enabling rocBLAS hipBLASLt (the legacy Tensile "
+                 "path is unsafe across two architectures in one process)\n",
+                 target.gcnArchName, secondary.gcnArchName);
+    return true;
+#else
+    (void) target_gpu;
+    (void) secondary_gpu;
+    return true;
+#endif
+}
+
 bool DeepSeek4Backend::init() {
+    {
+        const Ds4MoeTpConfig tp = ds4_moe_tp_config(cfg_.device.gpu);
+        if (tp.requested && tp.secondary_gpu != cfg_.device.gpu &&
+            !configure_heterogeneous_hipblaslt_default(cfg_.device.gpu, tp.secondary_gpu)) {
+            return false;
+        }
+    }
     if (cfg_.cluster.enabled() && !set_cluster(&cfg_.cluster, nullptr)) return false;
     if (!cfg_.loras.empty()) {
         const char * dense_tp = std::getenv("LUCE_DS4_DENSE_TP_MASK");
@@ -4001,7 +4139,19 @@ static bool ds4_device_integrated(int device) {
 }
 
 static size_t ds4_device_headroom_bytes(int device) {
-    return ds4_device_integrated(device) ? ((size_t) 4 << 30) : ((size_t) 3 << 29);
+    if (ds4_device_integrated(device)) {
+        if (const char * raw = std::getenv("LUCE_DS4_SECONDARY_HEADROOM_MB")) {
+            if (*raw) {
+                char * end = nullptr;
+                const long mb = std::strtol(raw, &end, 10);
+                if (end != raw && *end == '\0' && mb >= 1024) {
+                    return static_cast<size_t>(mb) << 20;
+                }
+            }
+        }
+        return (size_t) 4 << 30;
+    }
+    return (size_t) 3 << 29;
 }
 
 // Streamed expert cache, sized from what is left after
@@ -4251,7 +4401,17 @@ bool DeepSeek4Backend::check_device_headroom(bool expert_tier_serving) const {
             ? host_available_bytes_with_gpu_pool()
             : host_available_bytes();
         // Beside a kept tier nothing new is locked: the serving limit, as on the device.
-        const uint64_t need = expert_tier_serving ? 2ULL << 30 : 4ULL << 30;
+        uint64_t need = expert_tier_serving ? 2ULL << 30 : 4ULL << 30;
+        if (const char * raw = std::getenv("LUCE_DS4_HOST_RESERVE_MB")) {
+            if (*raw) {
+                char * end = nullptr;
+                const long mb = std::strtol(raw, &end, 10);
+                if (end != raw && *end == '\0' && mb >= 1024) {
+                    const uint64_t override_bytes = static_cast<uint64_t>(mb) << 20;
+                    need = std::min(need, override_bytes);
+                }
+            }
+        }
         std::fprintf(stderr, "[deepseek4] host memory: %.2f GiB available beside %.2f GiB of locked experts "
                      "(headroom %.2f GiB)%s\n", avail / 1073741824.0, locked / 1073741824.0,
                      need / 1073741824.0, avail < need ? ": does not fit" : "");
@@ -5965,7 +6125,10 @@ int DeepSeek4Backend::do_prefill(const std::vector<int32_t> & tokens,
     const int replay_tail_cap = bound_hybrid_scratch
         ? ((kv_offset + n_total <= late_begin) ? early_chunk : chunk)
         : DS4_MAX_LAYER_MAJOR_PREFILL_TOKENS;
-    const bool replay = bounded_replay_runs(images != nullptr || prefill_replay_off_) &&
+    const std::string residual_dump_path = deepseek4_residual_dump_path();
+    const bool want_residual_dump = !residual_dump_path.empty();
+    const bool replay = !want_residual_dump &&
+        bounded_replay_runs(images != nullptr || prefill_replay_off_) &&
         replay_from >= DS4_MIN_LAYER_MAJOR_PREFILL_TOKENS &&
         replay_tail_rows <= replay_tail_cap &&
         !(save_snapshot && snap_pos < kv_offset + n_total);
@@ -6286,6 +6449,9 @@ int DeepSeek4Backend::do_prefill(const std::vector<int32_t> & tokens,
             tail_band.selection_columns = replay_tail.selection_columns;
             cache_.layer_major_band = &tail_band;
         }
+        const bool dump_this_chunk = want_residual_dump && (i + n_tok >= n_total) && !tail_chunk;
+        DeepSeek4ResidualDump residual_dump;
+        DeepSeek4ResidualDump * residual_dump_ptr = dump_this_chunk ? &residual_dump : nullptr;
         if (layer_range_hybrid) {
             ok = deepseek4_step_layer_range(
                 backend_, cfg_.device.gpu, w_, cache_, hc_state,
@@ -6296,7 +6462,8 @@ int DeepSeek4Backend::do_prefill(const std::vector<int32_t> & tokens,
                 /*allow_decode_graph_reuse=*/true, hp,
                 moe_hybrid_.get(),
                 expert_runtime_.compute ? &expert_runtime_ : nullptr,
-                routing_stats_.get(), images ? images->spans() : vision::ImageSpanView{});
+                routing_stats_.get(), images ? images->spans() : vision::ImageSpanView{},
+                residual_dump_ptr);
         } else if (moe_hybrid_) {
             ok = deepseek4_step(backend_, cfg_.device.gpu, w_, cache_, embed.data(), n_tok, pos, logits,
                                 moe_hybrid_.get(), tokens.data() + i,
@@ -6305,7 +6472,8 @@ int DeepSeek4Backend::do_prefill(const std::vector<int32_t> & tokens,
                                 routing_stats_.get(),
                                 hp,
                                 expert_runtime_.compute ? &expert_runtime_ : nullptr,
-                                need_logits);
+                                need_logits,
+                                residual_dump_ptr);
         } else {
             ok = deepseek4_step_layer_range(backend_, cfg_.device.gpu, w_, cache_, hc_state,
                                             embed.data(), n_tok, pos,
@@ -6316,7 +6484,15 @@ int DeepSeek4Backend::do_prefill(const std::vector<int32_t> & tokens,
                                             cache_.prefill_mode != PrefillAttentionMode::Sparse, hp,
                                             /*moe_hybrid=*/nullptr, /*expert_runtime=*/nullptr,
                                             /*routing_stats=*/nullptr,
-                                            images ? images->spans() : vision::ImageSpanView{});
+                                            images ? images->spans() : vision::ImageSpanView{},
+                                            residual_dump_ptr);
+        }
+        if (ok && residual_dump_ptr) {
+            std::string dump_err;
+            if (!residual_dump.write_to_file(residual_dump_path, &dump_err)) {
+                std::fprintf(stderr, "[deepseek4] residual dump failed: %s\n",
+                             dump_err.c_str());
+            }
         }
         cache_.layer_major_band = nullptr;
         if (tail_chunk) replay_tail = DeepSeek4LayerMajorTail{};

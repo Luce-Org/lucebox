@@ -9,6 +9,7 @@
 //   6. MoE FFN (hash routing + top-k + shared expert + clamped SwiGLU)
 
 #include "deepseek4_internal.h"
+#include "deepseek4_residual_dump.h"
 #include "deepseek4_cluster.h"
 #include "cluster/cluster_config.h"
 #include "common/platform_env.h"
@@ -4806,7 +4807,8 @@ static MoeHybridConfig make_ds4_moe_hybrid_config(const DeepSeek4Weights & w) {
     return cfg;
 }
 
-static MoeLayerDesc make_ds4_moe_layer_desc(const DeepSeek4Layer & L) {
+static MoeLayerDesc make_ds4_moe_layer_desc(const DeepSeek4Layer & L,
+                                            const LoraWeights * lora = nullptr) {
     MoeLayerDesc desc;
     desc.ffn_gate_exps = L.ffn_gate_exps;
     desc.ffn_up_exps = L.ffn_up_exps;
@@ -4816,6 +4818,7 @@ static MoeLayerDesc make_ds4_moe_layer_desc(const DeepSeek4Layer & L) {
     desc.ffn_up_shexp = L.ffn_up_shexp;
     desc.ffn_down_shexp = L.ffn_down_shexp;
     desc.ffn_gate_inp_shexp = nullptr;
+    desc.lora = lora;
     return desc;
 }
 
@@ -6157,7 +6160,8 @@ static bool deepseek4_step_hybrid(
         DeepSeek4StepTelemetry * telemetry,
         MoeHybridRoutingStats * routing_stats,
         MoeExpertComputeRuntime * expert_runtime,
-        bool need_logits = true) {
+        bool need_logits = true,
+        DeepSeek4ResidualDump * residual_dump = nullptr) {
     const auto step_t0 = Ds4TimingClock::now();
     const int n_embd = w.n_embd;
     const int n_hc = w.n_hc;
@@ -6216,6 +6220,9 @@ static bool deepseek4_step_hybrid(
         return false;
     }
 
+    if (residual_dump) {
+        residual_dump->reset(w.n_layer, n_embd);
+    }
     for (int il = 0; il < w.n_layer; ++il) {
         const DeepSeek4Layer & L = w.layers[(size_t) il];
         DeepSeek4LayerCache & lc = cache.layers[(size_t) il];
@@ -6245,6 +6252,10 @@ static bool deepseek4_step_hybrid(
             memcpy(cur.data(), hc_state.data(), (size_t)n_embd * (size_t)n_tokens * sizeof(float));
         }
         if (telemetry) telemetry->hc_pre_attn_us += ds4_elapsed_us(hc_pre_attn_t0, Ds4TimingClock::now());
+        if (residual_dump) {
+            residual_dump->record_layer(
+                il, cur.data() + (size_t)(n_tokens - 1) * (size_t)n_embd, n_embd);
+        }
 
         // ── Build attention graph ───────────────────────────────────
         const auto attn_build_t0 = Ds4TimingClock::now();
@@ -6453,7 +6464,7 @@ static bool deepseek4_step_hybrid(
             }
 
             MoeHybridConfig hybrid_cfg = make_ds4_moe_hybrid_config(w);
-            MoeLayerDesc desc = make_ds4_moe_layer_desc(L);
+            MoeLayerDesc desc = make_ds4_moe_layer_desc(L, w.lora.get());
             auto & storage = moe_hybrid.layers[(size_t) il];
             MoeExpertCompute * expert_compute =
                 expert_runtime ? expert_runtime->compute_ptr() : nullptr;
@@ -6565,7 +6576,7 @@ static bool deepseek4_step_hybrid(
 
             MoeHybridConfig hybrid_cfg = make_ds4_moe_hybrid_config(w);
             hybrid_cfg.n_expert_used = route_width;
-            MoeLayerDesc desc = make_ds4_moe_layer_desc(L);
+            MoeLayerDesc desc = make_ds4_moe_layer_desc(L, w.lora.get());
             auto & storage = moe_hybrid.layers[(size_t) il];
             MoeExpertCompute * expert_compute =
                 expert_runtime ? expert_runtime->compute_ptr() : nullptr;
@@ -6700,7 +6711,8 @@ bool deepseek4_step(
         MoeHybridRoutingStats * routing_stats,
         Ds4VerifyHooks * verify_hooks,
         MoeExpertComputeRuntime * expert_runtime,
-        bool need_logits) {
+        bool need_logits,
+        DeepSeek4ResidualDump * residual_dump) {
     if (cache.cluster_rt && moe_hybrid != nullptr) {
         // Cluster rank: the legacy CPU-HC hybrid step has no all-reduce
         // insertion point. Route through the per-layer forward, which reduces
@@ -6711,7 +6723,7 @@ bool deepseek4_step(
             backend, device, w, cache, hc_state, embed, n_tokens, kv_start,
             0, w.n_layer, &out_logits, token_ids, telemetry,
             /*allow_decode_graph_reuse=*/verify_hooks == nullptr, verify_hooks,
-            moe_hybrid, expert_runtime, routing_stats);
+            moe_hybrid, expert_runtime, routing_stats, {}, residual_dump);
     }
     if (w.moe_hybrid && moe_hybrid != nullptr) {
         if (!deepseek4_cuda_hc_set_device(device)) {
@@ -6723,7 +6735,7 @@ bool deepseek4_step(
         return deepseek4_step_hybrid(backend, w, cache, *moe_hybrid,
                                      embed, n_tokens, kv_start, out_logits,
                                      token_ids, stream_engine, telemetry, routing_stats,
-                                     expert_runtime, need_logits);
+                                     expert_runtime, need_logits, residual_dump);
     }
 
     if (!need_logits) out_logits.clear();
@@ -6733,7 +6745,7 @@ bool deepseek4_step(
         0, w.n_layer, need_logits ? &out_logits : nullptr,
         token_ids, telemetry,
         /*allow_decode_graph_reuse=*/verify_hooks == nullptr, verify_hooks,
-        /*moe_hybrid=*/nullptr, expert_runtime, routing_stats);
+        /*moe_hybrid=*/nullptr, expert_runtime, routing_stats, {}, residual_dump);
 }
 
 // ─── Fused single-graph decode (n_tokens == 1) ──────────────────────────
@@ -7245,6 +7257,7 @@ struct Ds4FusedVerifyCache {
             return nullptr;
         }
         ggml_tensor * capture = nullptr;  // f32 [n_embd*ncap,q], token-major
+        std::vector<ggml_tensor *> residual_dump_layers;  // [n_layer], each f32 [n_embd,q] when dumping
         ggml_tensor * argmax = nullptr;   // i32 [q], optional greedy output
         bool vocab_split = false;         // built with the cluster vocabulary split head
         DeepSeek4SpecBoundaryCheckpoint boundary_checkpoint;
@@ -8776,7 +8789,7 @@ static bool eval_ds4_layer_range_hybrid_ffn(
 
     MoeHybridConfig cfg = make_ds4_moe_hybrid_config(w);
     cfg.n_expert_used = route_width;
-    MoeLayerDesc desc = make_ds4_moe_layer_desc(L);
+    MoeLayerDesc desc = make_ds4_moe_layer_desc(L, w.lora.get());
     // Cluster: the shared expert is replicated on every rank and must not be
     // part of the reduced partial. Evaluate the routed experts with the shexp
     // tensors cleared (per-layer equivalent of include_shared=false) and add
@@ -10562,7 +10575,9 @@ bool deepseek4_paged_gathered_step(
         MoeHybridStorage * hybrid,
         MoeHybridRoutingStats * routing_stats,
         DeepSeek4StepTelemetry * telemetry,
-        Ds4PagedSpecHooks * spec_hooks) {
+        Ds4PagedSpecHooks * spec_hooks,
+        DeepSeek4ResidualDump * residual_dump,
+        int residual_dump_lane) {
     const auto step_t0 = Ds4TimingClock::now();
     if (!backend || !embeddings || !positions || !slots || !block_tables ||
         !logit_lanes ||
@@ -10663,12 +10678,15 @@ bool deepseek4_paged_gathered_step(
     const bool want_window_rows = has_multi_row && spec_hooks && spec_hooks->window_rows != nullptr;
     static const bool paged_async_engram_enabled = [] {
         const char * v = std::getenv("LUCE_DS4_PAGED_ASYNC_ENGRAM");
-        return !(v && v[0] == '0' && v[1] == '\0');
+        return !(v && v[0] == '0' && v[1] == ' ');
     }();
+    const bool want_residual_dump =
+        residual_dump != nullptr && residual_dump_lane >= 0 &&
+        residual_dump_lane < (int) lanes;
 
     std::vector<int64_t> & key = rt->shape_key;
     key.clear();
-    key.reserve(8 + capture_ids.size() + (size_t) lanes + (size_t) w.n_layer * lanes * 3);
+    key.reserve(10 + capture_ids.size() + (size_t) lanes + (size_t) w.n_layer * lanes * 3);
     key.push_back(0x5041474544LL);
     key.push_back((int64_t) lanes);
     key.push_back(token_ids ? 1 : 0);
@@ -10677,6 +10695,9 @@ bool deepseek4_paged_gathered_step(
     key.push_back((int64_t) capture_ids.size());
     for (int cid : capture_ids) key.push_back(cid);
     key.push_back(want_window_rows ? 1 : 0);
+    if (want_residual_dump) {
+        key.push_back(0x52455344LL);
+    }
     for (uint32_t lane = 0; lane < lanes; ++lane) key.push_back(slots[lane]);
     // Check whether all lanes form contiguous per-slot runs (1..16) eligible for
     // parity-invariant per-slot lane-batch attention on ratio>0 layers.
@@ -10845,7 +10866,7 @@ bool deepseek4_paged_gathered_step(
                 rt->model.hash_routing_tables, 0, (int) lanes,
                 token_ids != nullptr, capture_ids, hybrid, /*vocab_split=*/false, std::move(owned_key),
                 &cache, &prepared, bucket_history, paged_engram_upload, &vc.stage,
-                hybrid ? &vc : nullptr)) {
+                hybrid ? &vc : nullptr, /*dump_residuals=*/want_residual_dump)) {
             std::fprintf(stderr,
                 "[deepseek4-paged] failed to build gathered graph "
                 "(lanes=%u)\n", lanes);
@@ -11295,6 +11316,13 @@ bool deepseek4_paged_gathered_step(
                                        ex->window_score_rows.begin() + (i + 1) * per_layer);
         }
     }
+    if (want_residual_dump && ex->residual_dump_layers.size() == (size_t) w.n_layer) {
+        residual_dump->reset(w.n_layer, w.n_embd);
+        for (int il = 0; il < w.n_layer; ++il) {
+            residual_dump->record_layer_from_tensor(
+                il, ex->residual_dump_layers[(size_t) il], residual_dump_lane);
+        }
+    }
     for (uint32_t lane = 0; lane < lanes; ++lane) {
         if (slots[lane] >= 0) continue;
         if (!out_logits.empty()) {
@@ -11584,7 +11612,7 @@ static bool ds4_expert_only_ffn(
         MoeHybridConfig cfg = make_ds4_moe_hybrid_config(w);
         cfg.n_expert_used = route_width;
         // This rank loaded no shared expert, so the descriptor holds none.
-        const MoeLayerDesc desc = make_ds4_moe_layer_desc(w.layers[(size_t) layer]);
+        const MoeLayerDesc desc = make_ds4_moe_layer_desc(w.layers[(size_t) layer], w.lora.get());
         ggml_gallocr_t * alloc = n_tokens >= 512 ? &hybrid.prefill_hot_alloc : nullptr;
         const bool ok = eval_ds4_hybrid(
             backend, hybrid.cpu_backend, cfg, desc, &hybrid, hybrid.layers[(size_t) layer], nullptr,
@@ -11659,7 +11687,8 @@ bool deepseek4_step_layer_range(
         MoeHybridStorage * moe_hybrid,
         MoeExpertComputeRuntime * expert_runtime,
         MoeHybridRoutingStats * routing_stats,
-        vision::ImageSpanView image_spans) {
+        vision::ImageSpanView image_spans,
+        DeepSeek4ResidualDump * residual_dump) {
     const auto step_t0 = Ds4TimingClock::now();
     // This band's HC graph slot may still hold an earlier band's pending
     // join: complete it before the slot's graphs are reused.
@@ -11790,7 +11819,7 @@ bool deepseek4_step_layer_range(
     // the request into ratio-sized (typically four-token) forwards. It also
     // owns DSpark feature capture, so the final capture window stays batched.
     const bool standard_layer_major_prefill =
-        !w.moe_hybrid && cache.prefill_mode != PrefillAttentionMode::Exact &&
+        !w.moe_hybrid && !residual_dump && cache.prefill_mode != PrefillAttentionMode::Exact &&
         n_tokens > 4 && n_tokens <= DS4_MAX_LAYER_MAJOR_PREFILL_TOKENS &&
         layer_begin == 0 && is_last_shard &&
         ds4_backend_is_gpu(backend) && layer_major_hooks_supported;
@@ -11890,7 +11919,8 @@ bool deepseek4_step_layer_range(
                     out_logits ? &chunk_out : nullptr,
                     token_ids ? token_ids + off : nullptr,
                     telemetry, allow_decode_graph_reuse, chunk_hooks_ptr,
-                    moe_hybrid, expert_runtime, routing_stats, image_spans)) {
+                    moe_hybrid, expert_runtime, routing_stats, image_spans,
+                    (off + chunk >= n_tokens) ? residual_dump : nullptr)) {
                 return false;
             }
             hc_all.insert(hc_all.end(), chunk_hc.begin(), chunk_hc.end());
@@ -12135,7 +12165,7 @@ bool deepseek4_step_layer_range(
             hc_layer_weights_range, hc_output_weights_range, hash_routing_tables_range,
             scratch.hash_expert_ids, embed, n_tokens, kv_start, *out_logits, token_ids,
             fused_graph_hooks, telemetry, fused_hybrid_ready ? moe_hybrid : nullptr,
-            routing_stats);
+            routing_stats, residual_dump);
         if (dense_split && cache.cluster_rt->fast && cache.cluster_rt->fast->failed()) {
             cache.cluster_rt->node_error = "fast reduce stalled";   // no sum came back
         }
@@ -12176,7 +12206,7 @@ bool deepseek4_step_layer_range(
         }
     }
     std::vector<float> fused_debug_logits;
-    if (!moe_hybrid && n_tokens == 1 && allow_decode_graph_reuse && layer_begin == 0 && is_last_shard &&
+    if (!moe_hybrid && !residual_dump && n_tokens == 1 && allow_decode_graph_reuse && layer_begin == 0 && is_last_shard &&
         !(verify_hooks && verify_hooks->capture_layer_ids &&
           verify_hooks->capture_out) &&
         out_logits && ds4_backend_is_gpu(backend) &&
@@ -12418,6 +12448,9 @@ bool deepseek4_step_layer_range(
             }
         }
     };
+    if (residual_dump && layer_begin == 0) {
+        residual_dump->reset(w.n_layer, n_embd);
+    }
     for (int il = layer_begin; il < layer_end; ++il) {
         const DeepSeek4Layer & L = w.layers[(size_t)il];
         DeepSeek4LayerCache & lc = cache.layers[(size_t)il];
@@ -12592,6 +12625,14 @@ bool deepseek4_step_layer_range(
             }
         }
         if (telemetry) telemetry->hc_pre_attn_us += ds4_elapsed_us(hc_pre_attn_t0, Ds4TimingClock::now());
+        if (residual_dump) {
+            if (attn_in_backend) {
+                residual_dump->record_layer_from_tensor(il, attn_in_backend, n_tokens - 1);
+            } else {
+                residual_dump->record_layer(
+                    il, cur.data() + (size_t)(n_tokens - 1) * (size_t)n_embd, n_embd);
+            }
+        }
 
         // ── Build & run attention graph ─────────────────────────────
         {

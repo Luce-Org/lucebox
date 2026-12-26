@@ -1,5 +1,6 @@
 #include "moe_hybrid_storage.h"
 #include "moe_hybrid_types.h"
+#include "lora.h"
 #include "moe_source_page_range.h"
 #include "copied_source_reclaim.h"
 
@@ -296,6 +297,7 @@ void free_hot_stack(MoeHybridLayerStorage & layer) {
     layer.up_hot = nullptr;
     layer.down_hot = nullptr;
     layer.gate_up_hot = nullptr;
+    layer.hot_lora = nullptr;
 }
 
 } // namespace

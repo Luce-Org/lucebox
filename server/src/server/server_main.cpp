@@ -1930,6 +1930,10 @@ static std::set<std::string> & installed_env_defaults() {
     return names;
 }
 
+bool luce::server::env_default_installed(const char * name) {
+    return installed_env_defaults().count(name) != 0;
+}
+
 // Install a set of environment defaults. Variables that are already set keep
 // their value, and the log names the ones the operator set.
 // `leave_out` (optional) names defaults this launch must not install.

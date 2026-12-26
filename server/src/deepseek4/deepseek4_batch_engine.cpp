@@ -3,6 +3,7 @@
 #include "deepseek4_backend.h"
 #include "deepseek4_dspark.h"
 #include "deepseek4_page_layout.h"
+#include "deepseek4_residual_dump.h"
 #include "deepseek4_snapshot.h"
 #include "deepseek4_spec_sampling.h"
 #include "common/dspark_head.h"
@@ -1537,6 +1538,19 @@ BatchEngine::StepResult DeepSeek4BatchEngine::step(const StepPlan & plan) {
         plain_spec_hooks.capture_layer_ids = &b_.spec_drafter_->capture_layer_ids;
         plain_spec_hooks.capture_out = &plain_capture_out_;
     }
+    const std::string residual_dump_path = deepseek4_residual_dump_path();
+    int residual_dump_lane = -1;
+    if (!residual_dump_path.empty()) {
+        for (const PrefillLane & prefill : prefill_lanes) {
+            if (prefill.commit) {
+                residual_dump_lane = prefill.lane;
+            }
+        }
+    }
+    DeepSeek4ResidualDump residual_dump;
+    DeepSeek4ResidualDump * residual_dump_ptr =
+        (residual_dump_lane >= 0) ? &residual_dump : nullptr;
+
     staged_rollback.commit();
     if (!deepseek4_paged_gathered_step(
             b_.backend_, b_.cfg_.device.gpu, b_.w_, b_.paged_cache_,
@@ -1546,7 +1560,8 @@ BatchEngine::StepResult DeepSeek4BatchEngine::step(const StepPlan & plan) {
             logit_lanes_.data(), logits, argmax,
             b_.moe_hybrid_.get(), b_.routing_stats_.get(),
             timing ? &telemetry : nullptr,
-            capture_plain ? &plain_spec_hooks : nullptr)) {
+            capture_plain ? &plain_spec_hooks : nullptr,
+            residual_dump_ptr, residual_dump_lane)) {
         return fail_step("DeepSeek4 gathered paged graph failed");
     }
     if (capture_plain && !plain_capture_out_.empty()) {
@@ -1561,6 +1576,13 @@ BatchEngine::StepResult DeepSeek4BatchEngine::step(const StepPlan & plan) {
                 append_slot_features(sid, plain_capture_out_.data() + lane * feat_row, (int) run);
                 lane += run;
             }
+        }
+    }
+    if (residual_dump_ptr) {
+        std::string dump_err;
+        if (!residual_dump.write_to_file(residual_dump_path, &dump_err)) {
+            std::fprintf(stderr, "[deepseek4] residual dump failed: %s\n",
+                         dump_err.c_str());
         }
     }
 

@@ -180,6 +180,22 @@ struct LoraShardTarget {
     std::shared_ptr<LoraWeights> *                       out     = nullptr;
 };
 
+// Target binding for either a full tensor (expert_ids == nullptr) or an
+// owner-local slice of a 3D MoE expert stack (expert_ids lists the global
+// expert IDs packed into base_weight along ne[2], while full_experts is the
+// unsplit expert count expected in the adapter GGUF).
+struct LoraTargetBinding {
+    const ggml_tensor *          base_weight  = nullptr;
+    const std::vector<int32_t> * expert_ids   = nullptr;
+    int64_t                      full_experts = 0;
+};
+
+struct LoraBoundShardTarget {
+    std::unordered_map<std::string, LoraTargetBinding> target_bindings;
+    ggml_backend_t                                     backend = nullptr;
+    std::shared_ptr<LoraWeights> *                     out     = nullptr;
+};
+
 // Load and validate one or more GGUF LoRA adapters across a layer-split model's
 // shards in a single pass per file. Every tensor pair in each adapter must
 // match at least one shard (replicated globals such as Gemma4's
@@ -193,6 +209,16 @@ bool load_lora_adapters_sharded(
     std::string & err,
     const std::vector<std::array<uint8_t, 20>> * expected_digests = nullptr);
 
+// Generalized multi-shard loader supporting both full-tensor bindings and
+// owner-local 3D expert slices (e.g. MoE-hybrid hot/cold GPU stacks).
+bool load_lora_adapters_bound(
+    const std::vector<LoraAdapterSpec> & specs,
+    const std::string & expected_arch,
+    const std::vector<LoraBoundShardTarget> & shards,
+    std::vector<std::array<uint8_t, 20>> & out_digests,
+    std::string & err,
+    const std::vector<std::array<uint8_t, 20>> * expected_digests = nullptr);
+
 // Apply all LoRA adapters bound to `base_weight` onto `base_out = W @ input`.
 // Zero-overhead fast path when `lora` is null or empty. When `prec != GGML_PREC_DEFAULT`,
 // propagates the precision requirement onto both adapter matmuls.
@@ -201,7 +227,8 @@ ggml_tensor * lora_apply(ggml_context * ctx,
                          const ggml_tensor * base_weight,
                          ggml_tensor * input,
                          ggml_tensor * base_out,
-                         ggml_prec prec = GGML_PREC_DEFAULT);
+                         ggml_prec prec = GGML_PREC_DEFAULT,
+                         std::vector<ggml_tensor *> * track_nodes = nullptr);
 
 // Shorthand for base projection + LoRA delta when no post-matmul scale wraps base_out.
 inline ggml_tensor * lora_mul_mat(ggml_context * ctx,
@@ -224,7 +251,17 @@ ggml_tensor * lora_apply_id(ggml_context * ctx,
                             const ggml_tensor * base_weight,
                             ggml_tensor * input,
                             ggml_tensor * ids,
-                            ggml_tensor * base_out);
+                            ggml_tensor * base_out,
+                            std::vector<ggml_tensor *> * track_nodes = nullptr);
+
+// Apply a single expert slice (`expert_idx` along ne[2]) of all 3D MoE LoRA
+// adapters bound to `base_weight` onto `base_out = W_e @ input`.
+ggml_tensor * lora_apply_expert_slice(ggml_context * ctx,
+                                      const LoraWeights * lora,
+                                      const ggml_tensor * base_weight,
+                                      int expert_idx,
+                                      ggml_tensor * input,
+                                      ggml_tensor * base_out);
 
 inline ggml_tensor * lora_mul_mat_id(ggml_context * ctx,
                                      const LoraWeights * lora,

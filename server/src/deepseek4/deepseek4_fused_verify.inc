@@ -538,7 +538,8 @@ static bool ds4_build_fused_verify_graph(
         PinnedStage * lut_stage = nullptr,
         // Optional parent cache supplying shared GPU scratch buffers across
         // serially-executed paged hybrid slots.
-        Ds4FusedVerifyCache * shared_vc = nullptr) {
+        Ds4FusedVerifyCache * shared_vc = nullptr,
+        bool dump_residuals = false) {
     const bool report_build_timing =
         ds4_env_flag("LUCE_DS4_VERIFY_BUILD_TIMING");
     const auto build_t0 = Ds4TimingClock::now();
@@ -585,8 +586,11 @@ static bool ds4_build_fused_verify_graph(
                 ? 1 : std::min(DEEPSEEK4_MAX_MOE_ROWS_PER_PART, active_rows);
         }
     }
-    const size_t lora_extra = lora_extra_graph_nodes(w.lora.get()) * (size_t) std::max(2, 2 * q + 2);
-    const size_t graph_capacity = (q > 32 ? 262144u : (q > 16 ? 196608u : (q > 8 ? 131072u : 65536u))) + lora_extra;
+    const size_t cold_lora_nodes =
+        (hybrid && hybrid->cold_lora) ? lora_extra_graph_nodes(hybrid->cold_lora.get()) : 0;
+    const size_t lora_extra = (lora_extra_graph_nodes(w.lora.get()) + cold_lora_nodes) * (size_t) std::max(2, 2 * q + 2);
+    const size_t dump_extra = dump_residuals ? (size_t) w.n_layer * 4 : 0;
+    const size_t graph_capacity = (q > 32 ? 262144u : (q > 16 ? 196608u : (q > 8 ? 131072u : 65536u))) + lora_extra + dump_extra;
     std::array<ggml_backend_t, 3> sched_backends{};
     if (hybrid) {
         sched_backends = {backend, hybrid->cold_backend, hybrid->cpu_backend};
@@ -605,6 +609,9 @@ static bool ds4_build_fused_verify_graph(
     ex.vocab_split = vocab_split;
     fg.hash_ids.assign((size_t) w.n_layer, nullptr);
     ex.boundary_checkpoint.layers.resize((size_t) w.n_layer);
+    if (dump_residuals) {
+        ex.residual_dump_layers.assign((size_t) w.n_layer, nullptr);
+    }
     if (hybrid) {
         fg.hybrid_inputs.assign((size_t) w.n_layer, {});
     }
@@ -636,8 +643,8 @@ static bool ds4_build_fused_verify_graph(
     // cost (and retained UMA footprint) of zero-filling 256 MiB for every
     // compressor-boundary shape in the cache.
     const size_t arena_size = (q > 32 ? 64u : (q > 16 ? 48u : 32u)) * 1024 * 1024 +
-                              lora_extra * ggml_tensor_overhead() * 4 +
-                              (lora_extra > 0 ? ggml_graph_overhead_custom(lora_extra, false) : 0);
+                              (lora_extra + dump_extra) * ggml_tensor_overhead() * 4 +
+                              ((lora_extra + dump_extra) > 0 ? ggml_graph_overhead_custom(lora_extra + dump_extra, false) : 0);
     if (fg.sg.meta_arena.size() < arena_size) fg.sg.meta_arena.resize(arena_size);
     const auto arena_t1 = Ds4TimingClock::now();
     ggml_init_params params{};
@@ -1168,6 +1175,11 @@ static bool ds4_build_fused_verify_graph(
         ggml_tensor * attn_in = w.hc_staggered_pre
             ? ds4_build_hc_collapse(ctx, hc_flat, carried_pre, n_embd, n_hc)
             : ggml_cont(ctx, attn_working);
+        if (dump_residuals) {
+            ggml_tensor * dump_node = ggml_cont(ctx, attn_in);
+            ggml_set_output(dump_node);
+            ex.residual_dump_layers[(size_t) il] = dump_node;
+        }
         if (w.hc_staggered_pre) carried_pre = ds4_hc_split_pre(ctx, split_attn, n_hc);
 
         // ── Attention ──
@@ -2493,7 +2505,7 @@ static bool ds4_build_fused_verify_graph(
                     : MoeHybridJoinMode::CanonicalRouteOrder;
             MoeHybridConfig hybrid_cfg = make_ds4_moe_hybrid_config(w);
             hybrid_cfg.n_expert_used = (int) selected->ne[0];
-            MoeLayerDesc desc = make_ds4_moe_layer_desc(L);
+            MoeLayerDesc desc = make_ds4_moe_layer_desc(L, w.lora.get());
             MoeHybridGraphInputs & inputs = fg.hybrid_inputs[hybrid_idx];
             // Experts neither owner holds come from the streamed-expert
             // cache, whose slots must live beside the secondary owner.
@@ -2854,6 +2866,13 @@ static bool ds4_build_fused_verify_graph(
         ggml_set_output(ex.capture);
         ggml_build_forward_expand(gf, ex.capture);
     }
+    if (dump_residuals) {
+        for (ggml_tensor * node : ex.residual_dump_layers) {
+            if (node) {
+                ggml_build_forward_expand(gf, node);
+            }
+        }
+    }
     // The window rows stay where the lanes wrote them (no concat, no
     // readback): a rejected suffix copies the few it needs back on the device.
     ex.window_kv_rows = window_kv_rows;
@@ -3087,6 +3106,9 @@ static bool ds4_build_fused_verify_graph(
             pin_main(fg.logits);
             pin_main(ex.argmax);
             pin_main(ex.capture);
+            for (ggml_tensor * node : ex.residual_dump_layers) {
+                pin_main(node);
+            }
             for (ggml_tensor * t : ex.window_kv_rows) pin_main(t);
             for (ggml_tensor * t : ex.window_score_rows) pin_main(t);
             for (const DeepSeek4SpecBoundaryCheckpointLayer & checkpoint :
@@ -3378,7 +3400,8 @@ static int ds4_try_fused_verify_step(
         Ds4VerifyHooks * hooks,
         DeepSeek4StepTelemetry * telemetry,
         MoeHybridStorage * hybrid,
-        MoeHybridRoutingStats * routing_stats) {
+        MoeHybridRoutingStats * routing_stats,
+        DeepSeek4ResidualDump * residual_dump = nullptr) {
     if (vc.disabled || mc.disabled) return 0;
     if (!hooks || !hooks->capture_layer_ids) return 0;
     if (n_tokens < 1 ||
@@ -3429,6 +3452,9 @@ static int ds4_try_fused_verify_step(
     const bool vocab_split = vocab_split_env && hybrid && hooks->prefer_argmax_only && hooks->argmax_out &&
                              cache.cluster_rt && cache.cluster_rt->size() == 2 && !dense_split;
     key.push_back(vocab_split ? 1 : 0);
+    if (residual_dump) {
+        key.push_back(0x52455344LL);
+    }
     const int n_lanes = ds4_fused_attention_lanes(w, q);
     const int attn_lane_q = q / n_lanes;
     // Per layer: the fewest padded compressed rows a lane of this shape spans, and the fewest any later verify of
@@ -3533,7 +3559,7 @@ static int ds4_try_fused_verify_step(
                                           kv_start, q, token_ids != nullptr,
                                           *hooks->capture_layer_ids, hybrid, vocab_split,
                                           std::move(key), nullptr, nullptr, false, engram_upload,
-                                          &vc.stage)) {
+                                          &vc.stage, nullptr, /*dump_residuals=*/residual_dump != nullptr)) {
             fg->destroy(vc.backend, vc.peer_backend);
             ex->reset();
             vc.disabled = true;
@@ -3943,6 +3969,12 @@ static int ds4_try_fused_verify_step(
                                    ex->window_kv_rows.begin() + (i + 1) * per_layer);
             rows.score_dev[il].assign(ex->window_score_rows.begin() + i * per_layer,
                                       ex->window_score_rows.begin() + (i + 1) * per_layer);
+        }
+    }
+    if (residual_dump && ex->residual_dump_layers.size() == (size_t) w.n_layer) {
+        residual_dump->reset(w.n_layer, w.n_embd);
+        for (int il = 0; il < w.n_layer; ++il) {
+            residual_dump->record_layer_from_tensor(il, ex->residual_dump_layers[(size_t) il], q - 1);
         }
     }
     if (telemetry) {

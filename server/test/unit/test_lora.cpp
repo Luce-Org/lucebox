@@ -1643,7 +1643,7 @@ TEST_CASE(LoraUnitFixture, test_backend_lora_target_maps) {
         dw.moe_hybrid = true;
         auto dm_hyb = build_deepseek4_lora_target_map(dw);
         CHECK(dm_hyb.count("blk.0.ffn_gate_inp.weight") == 1);
-        CHECK(dm_hyb.count("blk.0.ffn_gate_shexp.weight") == 0);
+        CHECK(dm_hyb.count("blk.0.ffn_gate_shexp.weight") == 1);
         CHECK(dm_hyb.count("blk.0.ffn_gate_exps.weight") == 0);
         CHECK(dm_hyb.count("blk.0.ffn_down_exps.weight") == 0);
     }
@@ -2213,4 +2213,146 @@ TEST_CASE(LoraUnitFixture, test_sharded_lora_loading_and_layer_split_parity) {
 
     ggml_backend_free(cpu0);
     ggml_backend_free(cpu1);
+}
+
+TEST_CASE(LoraUnitFixture, test_bound_moe_hybrid_expert_slice_lora_parity) {
+    // Verify load_lora_adapters_bound splits a 3D MoE expert LoRA across hot
+    // and cold owner stacks according to expert_ids and produces exact parity
+    // with both lora_apply_id and lora_apply_expert_slice.
+    constexpr int kIn = 8;
+    constexpr int kOut = 6;
+    constexpr int kRank = 1;
+    constexpr int kExperts = 5;
+    const std::vector<int32_t> hot_ids = {1, 3};
+    const std::vector<int32_t> cold_ids = {0, 2, 4};
+
+    const std::vector<float> W_full = make_deterministic((size_t)(kIn * kOut * kExperts), 501, 0.5f);
+    const std::vector<float> A_full = make_deterministic((size_t)(kIn * kRank * kExperts), 502, 0.4f);
+    const std::vector<float> B_full = make_deterministic((size_t)(kRank * kOut * kExperts), 503, 0.4f);
+    const std::vector<float> x_vals = make_deterministic((size_t)kIn, 504, 0.7f);
+
+    TempFile f_moe("bound_moe_lora");
+    SyntheticLoraDesc d;
+    d.arch = "deepseek41";
+    d.write_alpha = true;
+    d.alpha = 1.0f;
+    d.tensors.push_back({"blk.0.ffn_down_exps.weight.lora_a", GGML_TYPE_F32, kIn, kRank, A_full, kExperts});
+    d.tensors.push_back({"blk.0.ffn_down_exps.weight.lora_b", GGML_TYPE_F32, kRank, kOut, B_full, kExperts});
+    CHECK(write_synthetic_lora_gguf(f_moe.path, d));
+
+    ggml_backend_t cpu_hot = ggml_backend_cpu_init();
+    ggml_backend_t cpu_cold = ggml_backend_cpu_init();
+    REQUIRE(cpu_hot != nullptr && cpu_cold != nullptr);
+
+    auto make_stack = [&](ggml_backend_t be, const std::vector<int32_t> & eids,
+                          ggml_context *& ctx_out, ggml_backend_buffer_t & buf_out) {
+        ggml_init_params ip{};
+        ip.mem_size = 4 * ggml_tensor_overhead();
+        ip.no_alloc = true;
+        ctx_out = ggml_init(ip);
+        ggml_tensor * w = ggml_new_tensor_3d(ctx_out, GGML_TYPE_F32, kIn, kOut, (int64_t)eids.size());
+        buf_out = ggml_backend_alloc_ctx_tensors(ctx_out, be);
+        std::vector<float> packed((size_t)(kIn * kOut) * eids.size());
+        for (size_t li = 0; li < eids.size(); ++li) {
+            std::memcpy(packed.data() + li * (size_t)(kIn * kOut),
+                        W_full.data() + (size_t)eids[li] * (size_t)(kIn * kOut),
+                        (size_t)(kIn * kOut) * sizeof(float));
+        }
+        ggml_backend_tensor_set(w, packed.data(), 0, packed.size() * sizeof(float));
+        return w;
+    };
+
+    ggml_context * ctx_hot = nullptr, * ctx_cold = nullptr;
+    ggml_backend_buffer_t buf_hot = nullptr, buf_cold = nullptr;
+    ggml_tensor * down_hot = make_stack(cpu_hot, hot_ids, ctx_hot, buf_hot);
+    ggml_tensor * down_cold = make_stack(cpu_cold, cold_ids, ctx_cold, buf_cold);
+
+    std::shared_ptr<LoraWeights> hot_lora, cold_lora;
+    LoraBoundShardTarget s0;
+    s0.backend = cpu_hot;
+    s0.out = &hot_lora;
+    s0.target_bindings.emplace("blk.0.ffn_down_exps.weight",
+                               LoraTargetBinding{down_hot, &hot_ids, kExperts});
+    LoraBoundShardTarget s1;
+    s1.backend = cpu_cold;
+    s1.out = &cold_lora;
+    s1.target_bindings.emplace("blk.0.ffn_down_exps.weight",
+                               LoraTargetBinding{down_cold, &cold_ids, kExperts});
+
+    std::vector<std::array<uint8_t, 20>> digests;
+    std::string err;
+    CHECK(load_lora_adapters_bound({{f_moe.path, 1.0f}}, "deepseek41", {s0, s1}, digests, err));
+    REQUIRE(hot_lora != nullptr && cold_lora != nullptr);
+    CHECK(hot_lora->has(down_hot));
+    CHECK(cold_lora->has(down_cold));
+
+    auto ref_expert = [&](int gid) {
+        std::vector<float> y((size_t)kOut, 0.0f);
+        for (int o = 0; o < kOut; ++o) {
+            float acc = 0.0f;
+            for (int i = 0; i < kIn; ++i) {
+                acc += W_full[(size_t)((gid * kOut + o) * kIn + i)] * x_vals[(size_t)i];
+            }
+            float ax = 0.0f;
+            for (int i = 0; i < kIn; ++i) {
+                ax += A_full[(size_t)(gid * kIn + i)] * x_vals[(size_t)i];
+            }
+            acc += B_full[(size_t)(gid * kOut + o)] * ax;
+            y[(size_t)o] = acc;
+        }
+        return y;
+    };
+
+    auto eval_owner = [&](ggml_backend_t be, ggml_tensor * stack, const LoraWeights * lw,
+                          const std::vector<int32_t> & eids) {
+        for (int li = 0; li < (int)eids.size(); ++li) {
+            ggml_init_params ip{};
+            ip.mem_size = 64 * ggml_tensor_overhead() + ggml_graph_overhead();
+            ip.no_alloc = true;
+            ggml_context * ctx = ggml_init(ip);
+            ggml_tensor * inp = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, kIn, 1, 1);
+            ggml_tensor * ids = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, 1, 1);
+            ggml_set_input(inp);
+            ggml_set_input(ids);
+            ggml_tensor * base_id = ggml_mul_mat_id(ctx, stack, inp, ids);
+            ggml_tensor * out_id = lora_apply_id(ctx, lw, stack, inp, ids, base_id);
+
+            ggml_tensor * inp2 = ggml_reshape_2d(ctx, inp, kIn, 1);
+            ggml_tensor * w_slice = ggml_view_2d(ctx, stack, stack->ne[0], stack->ne[1],
+                                                 stack->nb[1], (size_t)li * stack->nb[2]);
+            ggml_tensor * base_sl = ggml_mul_mat(ctx, w_slice, inp2);
+            ggml_tensor * out_sl = lora_apply_expert_slice(ctx, lw, stack, li, inp2, base_sl);
+
+            ggml_cgraph * gf = ggml_new_graph(ctx);
+            ggml_build_forward_expand(gf, out_id);
+            ggml_build_forward_expand(gf, out_sl);
+            ggml_gallocr_t alloc = ggml_gallocr_new(ggml_backend_get_default_buffer_type(be));
+            CHECK(ggml_gallocr_alloc_graph(alloc, gf));
+            ggml_backend_tensor_set(inp, x_vals.data(), 0, x_vals.size() * sizeof(float));
+            int32_t lid = li;
+            ggml_backend_tensor_set(ids, &lid, 0, sizeof(lid));
+            CHECK(ggml_backend_graph_compute(be, gf) == GGML_STATUS_SUCCESS);
+
+            std::vector<float> y_id((size_t)kOut), y_sl((size_t)kOut);
+            ggml_backend_tensor_get(out_id, y_id.data(), 0, y_id.size() * sizeof(float));
+            ggml_backend_tensor_get(out_sl, y_sl.data(), 0, y_sl.size() * sizeof(float));
+            const std::vector<float> y_ref = ref_expert(eids[(size_t)li]);
+            CHECK(max_abs_diff_finite(y_id, y_ref) < 1e-5f);
+            CHECK(max_abs_diff_finite(y_sl, y_ref) < 1e-5f);
+            ggml_gallocr_free(alloc);
+            ggml_free(ctx);
+        }
+    };
+
+    eval_owner(cpu_hot, down_hot, hot_lora.get(), hot_ids);
+    eval_owner(cpu_cold, down_cold, cold_lora.get(), cold_ids);
+
+    hot_lora.reset();
+    cold_lora.reset();
+    ggml_backend_buffer_free(buf_hot);
+    ggml_backend_buffer_free(buf_cold);
+    ggml_free(ctx_hot);
+    ggml_free(ctx_cold);
+    ggml_backend_free(cpu_hot);
+    ggml_backend_free(cpu_cold);
 }

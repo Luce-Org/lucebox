@@ -937,9 +937,10 @@ bool restore_deepseek4_paged_slot(const DeepSeek4Snapshot & snap,
 void reset_deepseek4_paged_slot(DeepSeek4PagedCache & c, uint32_t slot);
 void free_deepseek4_paged_cache(DeepSeek4PagedCache & c);
 struct Ds4VerifyWindowRows;
+struct DeepSeek4ResidualDump;
 
 // Optional hooks for batched DSpark speculative verification on paged slots.
-// All fields are optional; leaving `spec_hooks` null preserves plain AR decode.
+// All fields are optional; leaving spec_hooks null preserves plain AR decode.
 struct Ds4PagedSpecHooks {
     const std::vector<int> * capture_layer_ids = nullptr;  // e.g. {37, 38, 39}
     std::vector<float> *     capture_out = nullptr;         // [n_cap * n_embd * lanes]
@@ -963,7 +964,9 @@ bool deepseek4_paged_gathered_step(
     MoeHybridStorage * moe_hybrid = nullptr,
     MoeHybridRoutingStats * routing_stats = nullptr,
     DeepSeek4StepTelemetry * telemetry = nullptr,
-    Ds4PagedSpecHooks * spec_hooks = nullptr);
+    Ds4PagedSpecHooks * spec_hooks = nullptr,
+    DeepSeek4ResidualDump * residual_dump = nullptr,
+    int residual_dump_lane = -1);
 void log_deepseek4_step_telemetry(
     const char * phase, int tokens, int steps, double wall_s,
     const DeepSeek4StepTelemetry & telemetry);
@@ -1046,7 +1049,8 @@ bool deepseek4_step(
     MoeHybridRoutingStats *     routing_stats = nullptr,
     Ds4VerifyHooks *            verify_hooks = nullptr,
     MoeExpertComputeRuntime *   expert_runtime = nullptr,
-    bool                        need_logits = true);
+    bool                        need_logits = true,
+    DeepSeek4ResidualDump *     residual_dump = nullptr);
 
 // Optional hooks for the DSpark spec-decode batched verify (deepseek4_dspark).
 // When set on a multi-token deepseek4_step_layer_range call they add: per-layer
@@ -1115,7 +1119,8 @@ bool deepseek4_step_layer_range(
     MoeHybridStorage *          moe_hybrid = nullptr,
     MoeExpertComputeRuntime *   expert_runtime = nullptr,
     MoeHybridRoutingStats *     routing_stats = nullptr,
-    vision::ImageSpanView       image_spans = {});
+    vision::ImageSpanView       image_spans = {},
+    DeepSeek4ResidualDump *     residual_dump = nullptr);
 
 // Whole-prompt layer-major prefill of `bands` (token counts, in order) starting
 // at kv_start: every layer runs over all bands before the next layer starts,

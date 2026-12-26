@@ -10,11 +10,13 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <memory>
 #include <string>
 #include <vector>
 
 namespace luce::common {
 
+struct LoraWeights;
 struct MoeHybridRoutingStats;
 class MoeHybridStreamEngine;
 class MoeStreamedExpertCache;
@@ -83,6 +85,7 @@ struct MoeHybridLayerStorage {
     ggml_tensor * up_hot = nullptr;
     ggml_tensor * down_hot = nullptr;
     ggml_tensor * gate_up_hot = nullptr;
+    const LoraWeights * hot_lora = nullptr;
 
     ggml_context * cold_ctx = nullptr;
     ggml_backend_buffer_t cold_buf = nullptr;
@@ -90,6 +93,7 @@ struct MoeHybridLayerStorage {
     ggml_tensor * up_cold = nullptr;
     ggml_tensor * down_cold = nullptr;
     ggml_tensor * gate_up_cold = nullptr;
+    const LoraWeights * cold_lora = nullptr;
     ggml_backend_t cold_backend = nullptr; // Alias: either CPU backend or caller-owned GPU/HIP backend.
     MoeHybridColdBackend cold_backend_kind = MoeHybridColdBackend::Cpu;
 
@@ -258,6 +262,10 @@ struct MoeHybridStorage {
     } route_counts;
     void count_routes(int layer, const int32_t * expert_ids, size_t n);
     std::vector<MoeHybridLayerStorage> layers;
+
+    // Optional LoRA weights for cold routed experts on cold_backend.
+    // Hot routed experts and shared experts live in the model's primary LoraWeights.
+    std::shared_ptr<LoraWeights> cold_lora;
 
     // Long heterogeneous prefill uses one routing graph and one owner graph
     // per layer, but never executes two graphs of the same class concurrently.

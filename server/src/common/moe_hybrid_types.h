@@ -16,6 +16,8 @@
 
 namespace luce::common {
 
+struct LoraWeights;
+
 // LUCE_EXPERT_BUDGET_MB: the operator's budget, in bytes, for the hot experts
 // on the target GPU; `fallback` when unset or not positive. Backends that size
 // their tier from free memory take it as a cap (fallback 0: no cap).
@@ -112,6 +114,9 @@ struct MoeLayerDesc {
     float ffn_up_shexp_s       = 1.0f;
     float ffn_down_shexp_s     = 1.0f;
     float ffn_gate_inp_shexp_s = 1.0f;
+
+    // Optional LoRA adapter weights bound to dense/shared-expert tensors on the primary backend.
+    const LoraWeights * lora = nullptr;
 
     bool has_fused_gate_up() const { return ffn_gate_up_exps != nullptr; }
     bool has_shared_expert() const { return ffn_up_shexp != nullptr; }

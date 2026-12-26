@@ -654,6 +654,7 @@ add_library(luce_common STATIC
     src/deepseek4/deepseek4_engram.cpp
     src/deepseek4/deepseek4_engram_apply.cpp
     src/deepseek4/deepseek4_snapshot.cpp
+    src/deepseek4/deepseek4_residual_dump.cpp
     src/deepseek4/deepseek4_roctx.cpp
     src/deepseek4/deepseek4_paged_cache.cpp
     src/deepseek4/deepseek4_batch_engine.cpp
@@ -1251,6 +1252,15 @@ if(LUCE_TESTS)
         target_link_libraries(test_ds4_mix_converter PRIVATE m)
     endif()
     list(APPEND _raw_unit_test_targets test_ds4_mix_converter)
+
+    add_executable(test_residual_dump
+        test/deepseek4/test_residual_dump.cpp
+        src/deepseek4/deepseek4_residual_dump.cpp)
+    target_include_directories(test_residual_dump PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/src
+        ${CMAKE_CURRENT_SOURCE_DIR}/test)
+    target_link_libraries(test_residual_dump PRIVATE ggml ggml-base ggml-cpu)
+    list(APPEND _raw_unit_test_targets test_residual_dump)
 
     if(LUCE_GPU_BACKEND STREQUAL "hip")
         add_executable(test_rocmfp4_hip_tail test/unit/test_rocmfp4_hip_tail.cpp)

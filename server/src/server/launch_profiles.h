@@ -652,4 +652,9 @@ inline std::vector<std::string> launch_profile_args(
     return out;
 }
 
+// True when `name`'s current value was installed by a launch profile's
+// environment defaults (not set by the operator). A backend may then revise
+// the default when the launch makes it unsafe; an explicit operator value
+// always stands.
+bool env_default_installed(const char * name);
 }  // namespace luce::server

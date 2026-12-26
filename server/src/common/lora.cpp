@@ -400,47 +400,126 @@ ggml_type select_lora_device_type(ggml_type src_type, ggml_backend_t backend) {
 bool upload_lora_tensor(const ParsedLoraFile & file,
                         const ParsedTensorRef & src_ref,
                         ggml_tensor * dst,
-                        std::string & err) {
+                        std::string & err,
+                        const std::vector<int32_t> * expert_ids = nullptr) {
     const uint8_t * src_bytes =
         static_cast<const uint8_t *>(file.mmap.data()) + file.data_start + src_ref.offset;
     const ggml_type src_type = src_ref.meta->type;
     const ggml_type dst_type = dst->type;
 
-    if (src_type == dst_type) {
-        ggml_backend_tensor_set(dst, src_bytes, 0, src_ref.size);
-        return true;
+    if (!expert_ids) {
+        if (src_type == dst_type) {
+            ggml_backend_tensor_set(dst, src_bytes, 0, src_ref.size);
+            return true;
+        }
+
+        const int64_t n = ggml_nelements(src_ref.meta);
+        if (dst_type == GGML_TYPE_F32) {
+            std::vector<float> tmp((size_t)n);
+            if (src_type == GGML_TYPE_BF16) {
+                ggml_bf16_to_fp32_row(reinterpret_cast<const ggml_bf16_t *>(src_bytes), tmp.data(), n);
+            } else if (src_type == GGML_TYPE_F16) {
+                ggml_fp16_to_fp32_row(reinterpret_cast<const ggml_fp16_t *>(src_bytes), tmp.data(), n);
+            } else {
+                const ggml_type_traits * tr = ggml_get_type_traits(src_type);
+                if (!tr || !tr->to_float) {
+                    err = "LoRA adapter '" + file.path + "': cannot dequantize type " +
+                          ggml_type_name(src_type) + " for '" + src_ref.meta->name + "'";
+                    return false;
+                }
+                const int64_t n_cols = src_ref.meta->ne[0];
+                const int64_t n_rows = ggml_nrows(src_ref.meta);
+                const size_t row_bytes = ggml_row_size(src_type, n_cols);
+                for (int64_t r = 0; r < n_rows; ++r) {
+                    tr->to_float(src_bytes + (size_t)r * row_bytes,
+                                 tmp.data() + (size_t)r * n_cols,
+                                 n_cols);
+                }
+            }
+            ggml_backend_tensor_set(dst, tmp.data(), 0, tmp.size() * sizeof(float));
+            return true;
+        }
+
+        err = "LoRA adapter '" + file.path + "': unsupported conversion " +
+              ggml_type_name(src_type) + " -> " + ggml_type_name(dst_type);
+        return false;
     }
 
-    const int64_t n = ggml_nelements(src_ref.meta);
-    if (dst_type == GGML_TYPE_F32) {
-        std::vector<float> tmp((size_t)n);
-        if (src_type == GGML_TYPE_BF16) {
-            ggml_bf16_to_fp32_row(reinterpret_cast<const ggml_bf16_t *>(src_bytes), tmp.data(), n);
-        } else if (src_type == GGML_TYPE_F16) {
-            ggml_fp16_to_fp32_row(reinterpret_cast<const ggml_fp16_t *>(src_bytes), tmp.data(), n);
-        } else {
-            const ggml_type_traits * tr = ggml_get_type_traits(src_type);
-            if (!tr || !tr->to_float) {
-                err = "LoRA adapter '" + file.path + "': cannot dequantize type " +
-                      ggml_type_name(src_type) + " for '" + src_ref.meta->name + "'";
+    // 3D expert-sliced upload: pack selected global expert slices along ne[2].
+    const int64_t n_cols = src_ref.meta->ne[0];
+    const int64_t n_rows = src_ref.meta->ne[1];
+    const int64_t n_src_exp = src_ref.meta->ne[2];
+    const size_t src_row_bytes = ggml_row_size(src_type, n_cols);
+    const size_t src_slice_bytes = src_row_bytes * (size_t)n_rows;
+    const size_t dst_slice_elems = (size_t)n_cols * (size_t)n_rows;
+    const size_t dst_slice_bytes = ggml_row_size(dst_type, n_cols) * (size_t)n_rows;
+    const size_t n_local = expert_ids->size();
+
+    if (src_type == dst_type) {
+        std::vector<uint8_t> packed(n_local * dst_slice_bytes);
+        for (size_t li = 0; li < n_local; ++li) {
+            const int32_t gid = (*expert_ids)[li];
+            if (gid < 0 || gid >= n_src_exp) {
+                err = "LoRA adapter '" + file.path + "': invalid expert slice index " +
+                      std::to_string(gid) + " for '" + src_ref.meta->name + "'";
                 return false;
             }
-            const int64_t n_cols = src_ref.meta->ne[0];
-            const int64_t n_rows = ggml_nrows(src_ref.meta);
-            const size_t row_bytes = ggml_row_size(src_type, n_cols);
-            for (int64_t r = 0; r < n_rows; ++r) {
-                tr->to_float(src_bytes + (size_t)r * row_bytes,
-                             tmp.data() + (size_t)r * n_cols,
-                             n_cols);
-            }
+            std::memcpy(packed.data() + li * dst_slice_bytes,
+                        src_bytes + (size_t)gid * src_slice_bytes,
+                        dst_slice_bytes);
         }
-        ggml_backend_tensor_set(dst, tmp.data(), 0, tmp.size() * sizeof(float));
+        ggml_backend_tensor_set(dst, packed.data(), 0, packed.size());
         return true;
     }
 
-    err = "LoRA adapter '" + file.path + "': unsupported conversion " +
+    if (dst_type == GGML_TYPE_F32) {
+        std::vector<float> packed(n_local * dst_slice_elems);
+        const ggml_type_traits * tr = ggml_get_type_traits(src_type);
+        if (src_type != GGML_TYPE_BF16 && src_type != GGML_TYPE_F16 && (!tr || !tr->to_float)) {
+            err = "LoRA adapter '" + file.path + "': cannot dequantize type " +
+                  ggml_type_name(src_type) + " for '" + src_ref.meta->name + "'";
+            return false;
+        }
+        for (size_t li = 0; li < n_local; ++li) {
+            const int32_t gid = (*expert_ids)[li];
+            if (gid < 0 || gid >= n_src_exp) {
+                err = "LoRA adapter '" + file.path + "': invalid expert slice index " +
+                      std::to_string(gid) + " for '" + src_ref.meta->name + "'";
+                return false;
+            }
+            const uint8_t * s = src_bytes + (size_t)gid * src_slice_bytes;
+            float * d = packed.data() + li * dst_slice_elems;
+            if (src_type == GGML_TYPE_BF16) {
+                ggml_bf16_to_fp32_row(reinterpret_cast<const ggml_bf16_t *>(s), d, (int64_t)dst_slice_elems);
+            } else if (src_type == GGML_TYPE_F16) {
+                ggml_fp16_to_fp32_row(reinterpret_cast<const ggml_fp16_t *>(s), d, (int64_t)dst_slice_elems);
+            } else {
+                for (int64_t r = 0; r < n_rows; ++r) {
+                    tr->to_float(s + (size_t)r * src_row_bytes,
+                                 d + (size_t)r * n_cols,
+                                 n_cols);
+                }
+            }
+        }
+        ggml_backend_tensor_set(dst, packed.data(), 0, packed.size() * sizeof(float));
+        return true;
+    }
+
+    err = "LoRA adapter '" + file.path + "': unsupported sliced conversion " +
           ggml_type_name(src_type) + " -> " + ggml_type_name(dst_type);
     return false;
+}
+
+const LoraTargetBinding * resolve_target_binding(
+    const std::string & base_name,
+    const std::unordered_map<std::string, LoraTargetBinding> & target_bindings) {
+    auto it = target_bindings.find(base_name);
+    if (it != target_bindings.end()) return &it->second;
+    if (!ends_with(base_name, ".weight")) {
+        auto it_w = target_bindings.find(base_name + ".weight");
+        if (it_w != target_bindings.end()) return &it_w->second;
+    }
+    return nullptr;
 }
 
 const ggml_tensor * resolve_target_tensor(
@@ -588,9 +667,10 @@ bool validate_lora_adapter_for_arch(const LoraAdapterSpec & spec,
 namespace {
 
 struct ShardTargetView {
-    const std::unordered_map<std::string, const ggml_tensor *> * target_weights = nullptr;
-    ggml_backend_t                                               backend        = nullptr;
-    LoraWeights *                                                out            = nullptr;
+    const std::unordered_map<std::string, const ggml_tensor *> * target_weights  = nullptr;
+    const std::unordered_map<std::string, LoraTargetBinding> *   target_bindings = nullptr;
+    ggml_backend_t                                               backend         = nullptr;
+    LoraWeights *                                                out             = nullptr;
 };
 
 bool load_lora_adapters_multi(
@@ -615,7 +695,7 @@ bool load_lora_adapters_multi(
         return false;
     }
     for (const ShardTargetView & s : shards) {
-        if (!s.backend || !s.target_weights || !s.out) {
+        if (!s.backend || (!s.target_weights && !s.target_bindings) || !s.out) {
             err = "LoRA load failed: null ggml backend";
             return false;
         }
@@ -679,9 +759,10 @@ bool load_lora_adapters_multi(
         // Resolve, deduplicate, shape-check, and compute finite effective
         // scales for every pair across all shards before allocating VRAM.
         struct ResolvedPair {
-            const ParsedLoraPair * src             = nullptr;
-            const ggml_tensor *    base            = nullptr;
-            float                  effective_scale = 0.0f;
+            const ParsedLoraPair *       src             = nullptr;
+            const ggml_tensor *          base            = nullptr;
+            const std::vector<int32_t> * expert_ids      = nullptr;
+            float                        effective_scale = 0.0f;
         };
         std::vector<std::vector<ResolvedPair>> shard_resolved(n_shards);
         std::vector<std::unordered_set<const ggml_tensor *>> seen_targets(n_shards);
@@ -694,8 +775,20 @@ bool load_lora_adapters_multi(
             bool matched_any = false;
             bool pair_nonzero = false;
             for (size_t s = 0; s < n_shards; ++s) {
-                const ggml_tensor * base =
-                    resolve_target_tensor(pair.base_name, *shards[s].target_weights);
+                const ggml_tensor * base = nullptr;
+                const std::vector<int32_t> * expert_ids = nullptr;
+                int64_t expected_experts = 0;
+                if (shards[s].target_bindings) {
+                    const LoraTargetBinding * b =
+                        resolve_target_binding(pair.base_name, *shards[s].target_bindings);
+                    if (b && b->base_weight) {
+                        base = b->base_weight;
+                        expert_ids = b->expert_ids;
+                        expected_experts = b->full_experts;
+                    }
+                } else {
+                    base = resolve_target_tensor(pair.base_name, *shards[s].target_weights);
+                }
                 if (!base) continue;
                 matched_any = true;
                 if (!seen_targets[s].insert(base).second) {
@@ -712,7 +805,13 @@ bool load_lora_adapters_multi(
                 }
                 const int64_t in_dim   = base->ne[0];
                 const int64_t out_dim  = base->ne[1];
-                const int64_t n_expert = base->ne[2];
+                const int64_t n_expert = expert_ids ? expected_experts : base->ne[2];
+                if (expert_ids && (int64_t)expert_ids->size() > base->ne[2]) {
+                    err = "LoRA adapter '" + spec.path + "': expert slice list exceeds owner stack for '" +
+                          pair.base_name + "'";
+                    free_all();
+                    return false;
+                }
                 if (pair.a.meta->ne[0] != in_dim || pair.b.meta->ne[1] != out_dim ||
                     pair.a.meta->ne[2] != n_expert || pair.b.meta->ne[2] != n_expert) {
                     char buf[416];
@@ -742,7 +841,7 @@ bool load_lora_adapters_multi(
                 }
                 const float eff_f = static_cast<float>(eff_d);
                 if (eff_f != 0.0f) pair_nonzero = true;
-                shard_resolved[s].push_back({&pair, base, eff_f});
+                shard_resolved[s].push_back({&pair, base, expert_ids, eff_f});
             }
             if (!matched_any) {
                 err = "LoRA adapter '" + spec.path + "': tensor '" + pair.base_name +
@@ -800,11 +899,15 @@ bool load_lora_adapters_multi(
             for (const ResolvedPair * rp : active_pairs) {
                 const ggml_type type_a = select_lora_device_type(rp->src->a.meta->type, shards[s].backend);
                 const ggml_type type_b = select_lora_device_type(rp->src->b.meta->type, shards[s].backend);
-                ggml_tensor * a = (rp->src->a.meta->ne[2] > 1)
-                    ? ggml_new_tensor_3d(ctx, type_a, rp->src->a.meta->ne[0], rp->src->a.meta->ne[1], rp->src->a.meta->ne[2])
+                const int64_t dst_ne2 = rp->expert_ids
+                    ? (int64_t)rp->expert_ids->size()
+                    : rp->src->a.meta->ne[2];
+                const bool is_3d = rp->expert_ids != nullptr || dst_ne2 > 1;
+                ggml_tensor * a = is_3d
+                    ? ggml_new_tensor_3d(ctx, type_a, rp->src->a.meta->ne[0], rp->src->a.meta->ne[1], dst_ne2)
                     : ggml_new_tensor_2d(ctx, type_a, rp->src->a.meta->ne[0], rp->src->a.meta->ne[1]);
-                ggml_tensor * b = (rp->src->b.meta->ne[2] > 1)
-                    ? ggml_new_tensor_3d(ctx, type_b, rp->src->b.meta->ne[0], rp->src->b.meta->ne[1], rp->src->b.meta->ne[2])
+                ggml_tensor * b = is_3d
+                    ? ggml_new_tensor_3d(ctx, type_b, rp->src->b.meta->ne[0], rp->src->b.meta->ne[1], dst_ne2)
                     : ggml_new_tensor_2d(ctx, type_b, rp->src->b.meta->ne[0], rp->src->b.meta->ne[1]);
                 ggml_set_name(a, rp->src->a.meta->name);
                 ggml_set_name(b, rp->src->b.meta->name);
@@ -822,8 +925,8 @@ bool load_lora_adapters_multi(
             total_bytes += ggml_backend_buffer_get_size(buf);
 
             for (const CreatedPair & cp : created) {
-                if (!upload_lora_tensor(parsed, cp.resolved->src->a, cp.a, err) ||
-                    !upload_lora_tensor(parsed, cp.resolved->src->b, cp.b, err)) {
+                if (!upload_lora_tensor(parsed, cp.resolved->src->a, cp.a, err, cp.resolved->expert_ids) ||
+                    !upload_lora_tensor(parsed, cp.resolved->src->b, cp.b, err, cp.resolved->expert_ids)) {
                     free_all();
                     return false;
                 }
@@ -865,7 +968,7 @@ bool load_lora_adapters(
     const std::vector<std::array<uint8_t, 20>> * expected_digests) {
     std::vector<std::array<uint8_t, 20>> digests;
     const std::vector<ShardTargetView> views = {
-        ShardTargetView{&target_weights, backend, &out}
+        ShardTargetView{&target_weights, nullptr, backend, &out}
     };
     return load_lora_adapters_multi(specs, expected_arch, views, digests, err, expected_digests);
 }
@@ -920,7 +1023,47 @@ bool load_lora_adapters_sharded(
             return false;
         }
         built.push_back(std::make_shared<LoraWeights>());
-        views.push_back(ShardTargetView{&s.target_weights, s.backend, built.back().get()});
+        views.push_back(ShardTargetView{&s.target_weights, nullptr, s.backend, built.back().get()});
+    }
+
+    if (!load_lora_adapters_multi(specs, expected_arch, views, out_digests, err,
+                                  expected_digests)) {
+        return false;
+    }
+    for (size_t i = 0; i < shards.size(); ++i) {
+        *shards[i].out = built[i]->empty() ? nullptr : std::move(built[i]);
+    }
+    return true;
+}
+
+bool load_lora_adapters_bound(
+    const std::vector<LoraAdapterSpec> & specs,
+    const std::string & expected_arch,
+    const std::vector<LoraBoundShardTarget> & shards,
+    std::vector<std::array<uint8_t, 20>> & out_digests,
+    std::string & err,
+    const std::vector<std::array<uint8_t, 20>> * expected_digests) {
+    out_digests.clear();
+    for (const LoraBoundShardTarget & s : shards) {
+        if (s.out) s.out->reset();
+    }
+    if (specs.empty()) return true;
+    if (shards.empty()) {
+        err = "LoRA load failed: no target shards";
+        return false;
+    }
+
+    std::vector<std::shared_ptr<LoraWeights>> built;
+    built.reserve(shards.size());
+    std::vector<ShardTargetView> views;
+    views.reserve(shards.size());
+    for (const LoraBoundShardTarget & s : shards) {
+        if (!s.out) {
+            err = "LoRA load failed: null shard output slot";
+            return false;
+        }
+        built.push_back(std::make_shared<LoraWeights>());
+        views.push_back(ShardTargetView{nullptr, &s.target_bindings, s.backend, built.back().get()});
     }
 
     if (!load_lora_adapters_multi(specs, expected_arch, views, out_digests, err,
@@ -938,7 +1081,8 @@ ggml_tensor * lora_apply(ggml_context * ctx,
                          const ggml_tensor * base_weight,
                          ggml_tensor * input,
                          ggml_tensor * base_out,
-                         ggml_prec prec) {
+                         ggml_prec prec,
+                         std::vector<ggml_tensor *> * track_nodes) {
     if (!lora || lora->by_tensor.empty() || !base_weight) {
         return base_out;
     }
@@ -946,27 +1090,31 @@ ggml_tensor * lora_apply(ggml_context * ctx,
     if (it == lora->by_tensor.end()) {
         return base_out;
     }
+    auto track = [&](ggml_tensor * t) -> ggml_tensor * {
+        if (track_nodes && t) track_nodes->push_back(t);
+        return t;
+    };
     // ggml_mul_mat supports F32 activations against F32/F16/BF16 adapter
     // weights across CPU, CUDA, and HIP. Cast half-precision inputs to F32
     // once for the adapter branch.
     ggml_tensor * lora_in = (input->type == GGML_TYPE_F32)
         ? input
-        : ggml_cast(ctx, input, GGML_TYPE_F32);
+        : track(ggml_cast(ctx, input, GGML_TYPE_F32));
     ggml_tensor * out = base_out;
     for (const LoraWeightEntry & entry : it->second) {
         if (entry.scale == 0.0f) continue;
-        ggml_tensor * cur = ggml_mul_mat(ctx, entry.a, lora_in);
+        ggml_tensor * cur = track(ggml_mul_mat(ctx, entry.a, lora_in));
         if (prec != GGML_PREC_DEFAULT) {
             ggml_mul_mat_set_prec(cur, prec);
         }
-        cur = ggml_mul_mat(ctx, entry.b, cur);
+        cur = track(ggml_mul_mat(ctx, entry.b, cur));
         if (prec != GGML_PREC_DEFAULT) {
             ggml_mul_mat_set_prec(cur, prec);
         }
         if (entry.scale != 1.0f) {
-            cur = ggml_scale(ctx, cur, entry.scale);
+            cur = track(ggml_scale(ctx, cur, entry.scale));
         }
-        out = ggml_add(ctx, out, cur);
+        out = track(ggml_add(ctx, out, cur));
     }
     return out;
 }
@@ -976,8 +1124,42 @@ ggml_tensor * lora_apply_id(ggml_context * ctx,
                             const ggml_tensor * base_weight,
                             ggml_tensor * input,
                             ggml_tensor * ids,
-                            ggml_tensor * base_out) {
+                            ggml_tensor * base_out,
+                            std::vector<ggml_tensor *> * track_nodes) {
     if (!lora || lora->by_tensor.empty() || !base_weight) {
+        return base_out;
+    }
+    auto it = lora->by_tensor.find(base_weight);
+    if (it == lora->by_tensor.end()) {
+        return base_out;
+    }
+    auto track = [&](ggml_tensor * t) -> ggml_tensor * {
+        if (track_nodes && t) track_nodes->push_back(t);
+        return t;
+    };
+    ggml_tensor * lora_in = (input->type == GGML_TYPE_F32)
+        ? input
+        : track(ggml_cast(ctx, input, GGML_TYPE_F32));
+    ggml_tensor * out = base_out;
+    for (const LoraWeightEntry & entry : it->second) {
+        if (entry.scale == 0.0f) continue;
+        ggml_tensor * cur = track(ggml_mul_mat_id(ctx, entry.a, lora_in, ids));
+        cur = track(ggml_mul_mat_id(ctx, entry.b, cur, ids));
+        if (entry.scale != 1.0f) {
+            cur = track(ggml_scale(ctx, cur, entry.scale));
+        }
+        out = track(ggml_add(ctx, out, cur));
+    }
+    return out;
+}
+
+ggml_tensor * lora_apply_expert_slice(ggml_context * ctx,
+                                      const LoraWeights * lora,
+                                      const ggml_tensor * base_weight,
+                                      int expert_idx,
+                                      ggml_tensor * input,
+                                      ggml_tensor * base_out) {
+    if (!lora || lora->by_tensor.empty() || !base_weight || expert_idx < 0) {
         return base_out;
     }
     auto it = lora->by_tensor.find(base_weight);
@@ -990,8 +1172,12 @@ ggml_tensor * lora_apply_id(ggml_context * ctx,
     ggml_tensor * out = base_out;
     for (const LoraWeightEntry & entry : it->second) {
         if (entry.scale == 0.0f) continue;
-        ggml_tensor * cur = ggml_mul_mat_id(ctx, entry.a, lora_in, ids);
-        cur = ggml_mul_mat_id(ctx, entry.b, cur, ids);
+        ggml_tensor * a_e = ggml_view_2d(ctx, entry.a, entry.a->ne[0], entry.a->ne[1],
+                                         entry.a->nb[1], (size_t)expert_idx * entry.a->nb[2]);
+        ggml_tensor * b_e = ggml_view_2d(ctx, entry.b, entry.b->ne[0], entry.b->ne[1],
+                                         entry.b->nb[1], (size_t)expert_idx * entry.b->nb[2]);
+        ggml_tensor * cur = ggml_mul_mat(ctx, a_e, lora_in);
+        cur = ggml_mul_mat(ctx, b_e, cur);
         if (entry.scale != 1.0f) {
             cur = ggml_scale(ctx, cur, entry.scale);
         }

@@ -1,4 +1,5 @@
 #include "moe_hybrid_ffn_eval.h"
+#include "lora.h"
 #include "moe_overlap.h"
 #include "moe_spec_budget.h"
 #include "cuda_graph_overrides.h"
@@ -394,11 +395,14 @@ static ggml_tensor * build_shared_expert_subgraph(
         return nullptr;
     ggml_tensor * sh_gate = apply_scale2(ctx,
         ggml_mul_mat(ctx, desc.ffn_gate_shexp, inp), desc.ffn_gate_shexp_s);
+    sh_gate = lora_apply(ctx, desc.lora, desc.ffn_gate_shexp, inp, sh_gate);
     ggml_tensor * sh_up = apply_scale2(ctx,
         ggml_mul_mat(ctx, desc.ffn_up_shexp, inp), desc.ffn_up_shexp_s);
+    sh_up = lora_apply(ctx, desc.lora, desc.ffn_up_shexp, inp, sh_up);
     ggml_tensor * sh_gu = swiglu_maybe_clamped(ctx, sh_gate, sh_up, swiglu_clamp);
     ggml_tensor * shared = apply_scale2(ctx,
         ggml_mul_mat(ctx, desc.ffn_down_shexp, sh_gu), desc.ffn_down_shexp_s);
+    shared = lora_apply(ctx, desc.lora, desc.ffn_down_shexp, sh_gu, shared);
     if (desc.ffn_gate_inp_shexp) {
         // The shared-expert gate is a single-row weight (M=1): out[0,n] = sum_k W[k]*inp[k,n].
         // Computing it as ggml_mul_mat routes to cublas, and on the shipped CUDA 12.0
@@ -454,7 +458,8 @@ static bool run_routed_subset(ggml_backend_t backend,
                               const float * selected_weights,
                               int n_selected,
                               std::vector<float> & out,
-                              std::string * err) {
+                              std::string * err,
+                              const LoraWeights * owner_lora = nullptr) {
     out.assign((size_t)n_embd, 0.0f);
     if (n_selected <= 0) return true;
 
@@ -501,6 +506,7 @@ static bool run_routed_subset(ggml_backend_t backend,
     if (gate_up_tensor) {
         ggml_tensor * gate_up_e = apply_scale2(ctx,
             ggml_mul_mat_id(ctx, gate_up_tensor, cur_3d, ids), gate_up_scale);
+        gate_up_e = lora_apply_id(ctx, owner_lora, gate_up_tensor, cur_3d, ids, gate_up_e);
         ggml_tensor * gate_e = ggml_view_3d(ctx, gate_up_e,
             n_ff_exp, gate_up_e->ne[1], gate_up_e->ne[2],
             gate_up_e->nb[1], gate_up_e->nb[2], 0);
@@ -514,13 +520,16 @@ static bool run_routed_subset(ggml_backend_t backend,
     } else {
         ggml_tensor * gate_e = apply_scale2(ctx,
             ggml_mul_mat_id(ctx, gate_tensor, cur_3d, ids), gate_scale);
+        gate_e = lora_apply_id(ctx, owner_lora, gate_tensor, cur_3d, ids, gate_e);
         ggml_tensor * up_e = apply_scale2(ctx,
             ggml_mul_mat_id(ctx, up_tensor, cur_3d, ids), up_scale);
+        up_e = lora_apply_id(ctx, owner_lora, up_tensor, cur_3d, ids, up_e);
         gu = swiglu_maybe_clamped(ctx, gate_e, up_e, swiglu_clamp);
     }
 
     ggml_tensor * experts = apply_scale2(ctx,
         ggml_mul_mat_id(ctx, down_tensor, gu, ids), down_scale);
+    experts = lora_apply_id(ctx, owner_lora, down_tensor, gu, ids, experts);
     ggml_tensor * w_view = ggml_reshape_3d(ctx, weights, 1, n_selected, 1);
     experts = ggml_mul(ctx, experts, w_view);
 
@@ -582,7 +591,8 @@ static bool run_hot_and_shared_ffn_gpu(
     const float * hot_weights,
     int n_hot,
     std::vector<float> & out,
-    std::string * err) {
+    std::string * err,
+    const LoraWeights * owner_lora = nullptr) {
 
     out.assign((size_t)n_embd, 0.0f);
 
@@ -618,6 +628,7 @@ static bool run_hot_and_shared_ffn_gpu(
         if (gate_up_tensor) {
             ggml_tensor * gate_up_e = apply_scale2(ctx,
                 ggml_mul_mat_id(ctx, gate_up_tensor, cur_3d, ids_tensor), gate_up_scale);
+            gate_up_e = lora_apply_id(ctx, owner_lora, gate_up_tensor, cur_3d, ids_tensor, gate_up_e);
             ggml_tensor * gate_e = ggml_view_3d(ctx, gate_up_e,
                 n_ff_exp, gate_up_e->ne[1], gate_up_e->ne[2],
                 gate_up_e->nb[1], gate_up_e->nb[2], 0);
@@ -631,13 +642,16 @@ static bool run_hot_and_shared_ffn_gpu(
         } else {
             ggml_tensor * gate_e = apply_scale2(ctx,
                 ggml_mul_mat_id(ctx, gate_tensor, cur_3d, ids_tensor), gate_scale);
+            gate_e = lora_apply_id(ctx, owner_lora, gate_tensor, cur_3d, ids_tensor, gate_e);
             ggml_tensor * up_e = apply_scale2(ctx,
                 ggml_mul_mat_id(ctx, up_tensor, cur_3d, ids_tensor), up_scale);
+            up_e = lora_apply_id(ctx, owner_lora, up_tensor, cur_3d, ids_tensor, up_e);
             gu = swiglu_maybe_clamped(ctx, gate_e, up_e, swiglu_clamp);
         }
 
         ggml_tensor * experts = apply_scale2(ctx,
             ggml_mul_mat_id(ctx, down_tensor, gu, ids_tensor), down_scale);
+        experts = lora_apply_id(ctx, owner_lora, down_tensor, gu, ids_tensor, experts);
         ggml_tensor * w_view = ggml_reshape_3d(ctx, weights_tensor, 1, n_hot, 1);
         experts = ggml_mul(ctx, experts, w_view);
 
@@ -720,7 +734,8 @@ static bool build_batched_routed_graph(
     ggml_tensor * combine_valid = nullptr,
     ggml_tensor * combine_ids = nullptr,
     bool input_on_owner = false,
-    bool shared_rows = false)
+    bool shared_rows = false,
+    const LoraWeights * owner_lora = nullptr)
 {
     const auto track = [&](ggml_tensor * t) -> ggml_tensor * {
         if (backend_nodes && t) backend_nodes->push_back(t);
@@ -758,7 +773,8 @@ static bool build_batched_routed_graph(
                     n_embd, n_ff_exp, n_used, 1, swiglu_clamp, mixed_mmq_policy,
                     &routed_col, false, backend_nodes,
                     allow_fused_combine, force_fused_combine,
-                    defer_route_reduction)) {
+                    defer_route_reduction,
+                    nullptr, nullptr, false, false, owner_lora)) {
                 return false;
             }
             // Reduced owner outputs concatenate by token columns. Canonical
@@ -779,7 +795,11 @@ static bool build_batched_routed_graph(
         !defer_route_reduction &&
         moe_hybrid_graph_policy().coarse_owner &&
         moe_hybrid_graph_policy().coarse_owner_split;
+    const bool has_routed_lora = owner_lora && (
+        owner_lora->has(gate_tensor) || owner_lora->has(up_tensor) ||
+        owner_lora->has(down_tensor) || owner_lora->has(gate_up_tensor));
     const bool coarse_split_eligible =
+        !has_routed_lora &&
         gate_tensor && up_tensor &&
         gate_tensor->type == GGML_TYPE_Q2_0_ROCMFP2 &&
         up_tensor->type == GGML_TYPE_Q2_0_ROCMFP2 &&
@@ -807,6 +827,7 @@ static bool build_batched_routed_graph(
             gate_scale, up_scale, down_scale));
         return *out_routed != nullptr;
     } else if (!defer_route_reduction &&
+        !has_routed_lora &&
         moe_hybrid_graph_policy().coarse_owner &&
         gate_up_tensor &&
         gate_up_scale == 1.0f &&
@@ -817,6 +838,7 @@ static bool build_batched_routed_graph(
             n_ff_exp, swiglu_clamp, down_scale));
         return *out_routed != nullptr;
     } else if (gate_up_tensor &&
+        !(owner_lora && owner_lora->has(gate_up_tensor)) &&
         moe_hybrid_graph_policy().fused_gate_up &&
         gate_up_scale == 1.0f) {
         GGML_ASSERT(gate_up_tensor->ne[1] == 2 * n_ff_exp);
@@ -837,6 +859,7 @@ static bool build_batched_routed_graph(
     } else if (gate_up_tensor) {
         ggml_tensor * gate_up_e = track(apply_scale2(ctx,
             expert_product(gate_up_tensor, cur_3d), gate_up_scale));
+        gate_up_e = lora_apply_id(ctx, owner_lora, gate_up_tensor, cur_3d, sel, gate_up_e, backend_nodes);
         ggml_tensor * gate_e = ggml_view_3d(ctx, gate_up_e,
             n_ff_exp, gate_up_e->ne[1], gate_up_e->ne[2],
             gate_up_e->nb[1], gate_up_e->nb[2], 0);
@@ -850,13 +873,16 @@ static bool build_batched_routed_graph(
     } else {
         ggml_tensor * gate_e = track(apply_scale2(ctx,
             expert_product(gate_tensor, cur_3d), gate_scale));
+        gate_e = lora_apply_id(ctx, owner_lora, gate_tensor, cur_3d, sel, gate_e, backend_nodes);
         ggml_tensor * up_e = track(apply_scale2(ctx,
             expert_product(up_tensor, cur_3d), up_scale));
+        up_e = lora_apply_id(ctx, owner_lora, up_tensor, cur_3d, sel, up_e, backend_nodes);
         gu = track(swiglu_maybe_clamped(ctx, gate_e, up_e, swiglu_clamp));
     }
 
     ggml_tensor * experts = track(apply_scale2(ctx,
         expert_product(down_tensor, gu), down_scale));
+    experts = lora_apply_id(ctx, owner_lora, down_tensor, gu, sel, experts, backend_nodes);
 
     // The owner's route mask, weights and route sum in one launch (wts are the
     // unmasked router weights then; see build_moe_owner_remap).
@@ -912,6 +938,7 @@ struct MoeOwnerGraphSpec {
     ggml_tensor * combine_valid = nullptr;
     ggml_tensor * combine_ids = nullptr;
     ggml_tensor * output = nullptr;
+    const LoraWeights * lora = nullptr;
 
     bool available() const {
         return (gate_up || (gate && up)) && down;
@@ -1022,6 +1049,10 @@ static bool moe_owner_branch_tokenwise(const MoeOwnerGraphSpec & owner, int n_to
 static bool moe_owner_takes_coarse_op(const MoeOwnerGraphSpec & owner, const MoeLayerDesc & desc) {
     const MoeHybridGraphPolicy & policy = moe_hybrid_graph_policy();
     if (!policy.coarse_owner || !owner.down) return false;
+    if (owner.lora && (owner.lora->has(owner.gate) || owner.lora->has(owner.up) ||
+                       owner.lora->has(owner.down) || owner.lora->has(owner.gate_up))) {
+        return false;
+    }
     const bool down_fpx = owner.down->type == GGML_TYPE_Q3_0_ROCMFPX;
     const bool split = policy.coarse_owner_split && owner.gate && owner.up &&
         owner.gate->type == GGML_TYPE_Q2_0_ROCMFP2 && owner.up->type == GGML_TYPE_Q2_0_ROCMFP2 && down_fpx;
@@ -1108,7 +1139,8 @@ static bool build_moe_owner_branch(
         cfg.swiglu_clamp, cfg.mixed_mmq_policy, &owner.output, tokenwise,
         owner.branch_nodes, allow_fused_combine,
         /*force_fused_combine=*/false, canonical_route_join,
-        owner.combine_valid, owner.combine_ids, input_on_owner, shared_rows);
+        owner.combine_valid, owner.combine_ids, input_on_owner, shared_rows,
+        owner.lora);
 }
 
 ggml_tensor * build_moe_routed_experts(
@@ -1402,12 +1434,14 @@ bool build_moe_hybrid_ffn_graph(
         main_has_experts ? storage.gate_up_hot : nullptr,
         &out.hot_local_lut, &out.hot_valid_lut,
         &out.hot_remap_nodes, &out.hot_nodes};
+    primary_owner.lora = storage.hot_lora;
     MoeOwnerGraphSpec secondary_owner{
         owner_maps.peer,
         storage.gate_cold, storage.up_cold, storage.down_cold,
         storage.gate_up_cold,
         &out.cold_local_lut, &out.cold_valid_lut,
         &out.cold_remap_nodes, &out.cold_nodes};
+    secondary_owner.lora = storage.cold_lora;
 
     if (dynamic_main_slots_x4 > 0) {
         static std::once_flag active_log;
@@ -1607,6 +1641,7 @@ bool build_cached_hot_graph(
     const float swiglu_clamp = options.swiglu_clamp;
     const bool gpu_remap = options.gpu_remap;
     const int n_expert = options.n_expert;
+    const LoraWeights * owner_lora = options.owner_lora;
 
     out.free();
     out.n_hot = n_hot;
@@ -1650,6 +1685,7 @@ bool build_cached_hot_graph(
         if (gate_up_tensor) {
             ggml_tensor * gate_up_e = apply_scale2(out.ctx,
                 ggml_mul_mat_id(out.ctx, gate_up_tensor, cur_3d, out.ids), gate_up_scale);
+            gate_up_e = lora_apply_id(out.ctx, owner_lora, gate_up_tensor, cur_3d, out.ids, gate_up_e);
             ggml_tensor * gate_e = ggml_view_3d(out.ctx, gate_up_e,
                 n_ff_exp, gate_up_e->ne[1], gate_up_e->ne[2],
                 gate_up_e->nb[1], gate_up_e->nb[2], 0);
@@ -1663,13 +1699,16 @@ bool build_cached_hot_graph(
         } else {
             ggml_tensor * gate_e = apply_scale2(out.ctx,
                 ggml_mul_mat_id(out.ctx, gate_tensor, cur_3d, out.ids), gate_scale);
+            gate_e = lora_apply_id(out.ctx, owner_lora, gate_tensor, cur_3d, out.ids, gate_e);
             ggml_tensor * up_e = apply_scale2(out.ctx,
                 ggml_mul_mat_id(out.ctx, up_tensor, cur_3d, out.ids), up_scale);
+            up_e = lora_apply_id(out.ctx, owner_lora, up_tensor, cur_3d, out.ids, up_e);
             gu = swiglu_maybe_clamped(out.ctx, gate_e, up_e, swiglu_clamp);
         }
 
         ggml_tensor * experts = apply_scale2(out.ctx,
             ggml_mul_mat_id(out.ctx, down_tensor, gu, out.ids), down_scale);
+        experts = lora_apply_id(out.ctx, owner_lora, down_tensor, gu, out.ids, experts);
         ggml_tensor * w_view = ggml_reshape_3d(out.ctx, out.weights, 1, n_hot, 1);
         experts = ggml_mul(out.ctx, experts, w_view);
 
@@ -1719,7 +1758,8 @@ bool build_cached_cold_graph(
     int n_ff_exp,
     int n_cold,
     float swiglu_clamp,
-    ggml_mixed_mmq_policy mixed_mmq_policy) {
+    ggml_mixed_mmq_policy mixed_mmq_policy,
+    const LoraWeights * owner_lora) {
 
     out.free();
     out.n_hot = n_cold;  // reuse field for "n experts in this graph"
@@ -1743,6 +1783,7 @@ bool build_cached_cold_graph(
     if (gate_up_tensor) {
         ggml_tensor * gate_up_e = apply_scale2(out.ctx,
             ggml_mul_mat_id(out.ctx, gate_up_tensor, cur_3d, out.ids), gate_up_scale);
+        gate_up_e = lora_apply_id(out.ctx, owner_lora, gate_up_tensor, cur_3d, out.ids, gate_up_e);
         ggml_tensor * gate_e = ggml_view_3d(out.ctx, gate_up_e,
             n_ff_exp, gate_up_e->ne[1], gate_up_e->ne[2],
             gate_up_e->nb[1], gate_up_e->nb[2], 0);
@@ -1756,13 +1797,16 @@ bool build_cached_cold_graph(
     } else {
         ggml_tensor * gate_e = apply_scale2(out.ctx,
             ggml_mul_mat_id(out.ctx, gate_tensor, cur_3d, out.ids), gate_scale);
+        gate_e = lora_apply_id(out.ctx, owner_lora, gate_tensor, cur_3d, out.ids, gate_e);
         ggml_tensor * up_e = apply_scale2(out.ctx,
             ggml_mul_mat_id(out.ctx, up_tensor, cur_3d, out.ids), up_scale);
+        up_e = lora_apply_id(out.ctx, owner_lora, up_tensor, cur_3d, out.ids, up_e);
         gu = swiglu_maybe_clamped(out.ctx, gate_e, up_e, swiglu_clamp);
     }
 
     ggml_tensor * experts = apply_scale2(out.ctx,
         ggml_mul_mat_id(out.ctx, down_tensor, gu, out.ids), down_scale);
+    experts = lora_apply_id(out.ctx, owner_lora, down_tensor, gu, out.ids, experts);
     ggml_tensor * w_view = ggml_reshape_3d(out.ctx, out.weights, 1, n_cold, 1);
     experts = ggml_mul(out.ctx, experts, w_view);
 
@@ -1825,7 +1869,8 @@ bool build_cached_hot_batched_graph(
             desc.ffn_gate_exps_s, desc.ffn_up_exps_s, desc.ffn_down_exps_s, desc.ffn_gate_up_exps_s,
             out.inp, out.sel, out.wts, n_embd, n_ff_exp, n_used, n_tokens,
             cfg.swiglu_clamp, cfg.mixed_mmq_policy, &routed, false, nullptr,
-            backend_is_gpu(gpu_backend));
+            backend_is_gpu(gpu_backend), false, false, nullptr, nullptr, false, false,
+            storage.hot_lora);
     }
 
     // Shared expert (always on GPU)
@@ -1887,7 +1932,8 @@ static bool build_cached_cold_batched_graph(
         desc.ffn_gate_exps_s, desc.ffn_up_exps_s, desc.ffn_down_exps_s, desc.ffn_gate_up_exps_s,
         out.inp, out.sel, out.wts, n_embd, n_ff_exp, n_used, n_tokens,
         cfg.swiglu_clamp, cfg.mixed_mmq_policy, &routed, false, nullptr,
-        backend_is_gpu(cpu_backend));
+        backend_is_gpu(cpu_backend), false, false, nullptr, nullptr, false, false,
+        storage.cold_lora);
     if (!routed) { out.free(); return false; }
     out.output = routed;
 
@@ -2040,7 +2086,7 @@ bool eval_moe_hybrid_ffn_single(
                                    storage.gate_hot, storage.up_hot, storage.down_hot, storage.gate_up_hot,
                                    desc.ffn_gate_exps_s, desc.ffn_up_exps_s, desc.ffn_down_exps_s, desc.ffn_gate_up_exps_s,
                                    desc, cfg.n_embd, cfg.n_ff_exp, n_hot_graph,
-                                   CachedHotGraphOptions{cfg.swiglu_clamp, false, 0, cfg.mixed_mmq_policy});
+                                   CachedHotGraphOptions{cfg.swiglu_clamp, false, 0, cfg.mixed_mmq_policy, storage.hot_lora});
             if (telemetry) telemetry->hot_graph_build_us += elapsed_us(graph_build_t0, HybridClock::now());
         } else if (telemetry) {
             telemetry->hot_graph_hits++;
@@ -2075,7 +2121,7 @@ bool eval_moe_hybrid_ffn_single(
                                             cur_host,
                                             hot_ids.empty() ? nullptr : hot_ids.data(),
                                             hot_weights.empty() ? nullptr : hot_weights.data(),
-                                            n_hot, hot_and_shared, err)) {
+                                            n_hot, hot_and_shared, err, storage.hot_lora)) {
                 return false;
             }
         }
@@ -2107,7 +2153,8 @@ bool eval_moe_hybrid_ffn_single(
             build_cached_cold_graph(cold_graph, cold_backend,
                                     storage.gate_cold, storage.up_cold, storage.down_cold, storage.gate_up_cold,
                                     desc.ffn_gate_exps_s, desc.ffn_up_exps_s, desc.ffn_down_exps_s, desc.ffn_gate_up_exps_s,
-                                    cfg.n_embd, cfg.n_ff_exp, n_cold_graph, cfg.swiglu_clamp, cfg.mixed_mmq_policy);
+                                    cfg.n_embd, cfg.n_ff_exp, n_cold_graph, cfg.swiglu_clamp, cfg.mixed_mmq_policy,
+                                    storage.cold_lora);
             if (telemetry) telemetry->cold_graph_build_us += elapsed_us(graph_build_t0, HybridClock::now());
         } else if (telemetry) {
             telemetry->cold_graph_hits++;
@@ -2135,7 +2182,8 @@ bool eval_moe_hybrid_ffn_single(
                                    storage.gate_cold, storage.up_cold, storage.down_cold, storage.gate_up_cold,
                                    desc.ffn_gate_exps_s, desc.ffn_up_exps_s, desc.ffn_down_exps_s, desc.ffn_gate_up_exps_s,
                                    cfg.n_embd, cfg.n_ff_exp, cfg.swiglu_clamp, cfg.mixed_mmq_policy,
-                                   cur_host, cold_ids.data(), cold_weights.data(), n_cold, cold, err)) {
+                                   cur_host, cold_ids.data(), cold_weights.data(), n_cold, cold, err,
+                                   storage.cold_lora)) {
                 if (hot_async_launched) ggml_backend_synchronize(gpu_backend);
                 return false;
             }
@@ -2554,7 +2602,8 @@ static bool eval_moe_hybrid_ffn_batched_core(
                 desc.ffn_gate_exps_s, desc.ffn_up_exps_s, desc.ffn_down_exps_s, desc.ffn_gate_up_exps_s,
                 inp, sel, wts, n_embd, n_ff_exp, n_used, n_tokens,
                 cfg.swiglu_clamp, cfg.mixed_mmq_policy, &routed, false, nullptr,
-                backend_is_gpu(gpu_backend));
+                backend_is_gpu(gpu_backend), false, false, nullptr, nullptr, false, false,
+                storage.hot_lora);
         }
 
         // Shared expert (always on GPU)
@@ -2668,7 +2717,8 @@ static bool eval_moe_hybrid_ffn_batched_core(
             inp, sel, wts, n_embd, n_ff_exp, n_used, n_tokens,
             cfg.swiglu_clamp, cfg.mixed_mmq_policy, &cold_routed, false, nullptr,
             backend_is_gpu(cold_backend),
-            /*force_fused_combine=*/mask_skipped_cold);
+            /*force_fused_combine=*/mask_skipped_cold,
+            false, nullptr, nullptr, false, false, storage.cold_lora);
 
         ggml_cgraph * cold_gf = ggml_new_graph_custom(cold_ctx, 4096, false);
         ggml_set_output(cold_routed);
@@ -2985,7 +3035,8 @@ static bool eval_moe_owner_expert_major_batched(
     ggml_backend_t                  device_output_owner = nullptr,
     ggml_gallocr_t *                p_alloc = nullptr,
     const std::function<void()> &   input_ready = {},
-    ggml_backend_event_t            device_output_done = nullptr) {
+    ggml_backend_event_t            device_output_done = nullptr,
+    const LoraWeights *             owner_lora = nullptr) {
     // The secondary (cold) owner: its input comes from, or its output goes
     // to, another device (the input may be staged on its own device first).
     const bool secondary_owner =
@@ -3153,6 +3204,7 @@ static bool eval_moe_owner_expert_major_batched(
         if (gate_up_tensor) {
             ggml_tensor * gate_up_e = apply_scale2(ctx,
                 mixed_mmq(ggml_mul_mat_id(ctx, gate_up_tensor, cur_3d, local_ids_tensor), cfg.mixed_mmq_policy), desc.ffn_gate_up_exps_s);
+            gate_up_e = lora_apply_id(ctx, owner_lora, gate_up_tensor, cur_3d, local_ids_tensor, gate_up_e);
             ggml_tensor * gate_e = ggml_view_3d(ctx, gate_up_e,
                 n_ff, gate_up_e->ne[1], gate_up_e->ne[2],
                 gate_up_e->nb[1], gate_up_e->nb[2], 0);
@@ -3166,13 +3218,16 @@ static bool eval_moe_owner_expert_major_batched(
         } else {
             ggml_tensor * gate_e = apply_scale2(ctx,
                 mixed_mmq(ggml_mul_mat_id(ctx, gate_tensor, cur_3d, local_ids_tensor), cfg.mixed_mmq_policy), desc.ffn_gate_exps_s);
+            gate_e = lora_apply_id(ctx, owner_lora, gate_tensor, cur_3d, local_ids_tensor, gate_e);
             ggml_tensor * up_e = apply_scale2(ctx,
                 mixed_mmq(ggml_mul_mat_id(ctx, up_tensor, cur_3d, local_ids_tensor), cfg.mixed_mmq_policy), desc.ffn_up_exps_s);
+            up_e = lora_apply_id(ctx, owner_lora, up_tensor, cur_3d, local_ids_tensor, up_e);
             gu = swiglu_maybe_clamped(ctx, gate_e, up_e, cfg.swiglu_clamp);
         }
 
         ggml_tensor * down_e = apply_scale2(ctx,
             mixed_mmq(ggml_mul_mat_id(ctx, down_tensor, gu, local_ids_tensor), cfg.mixed_mmq_policy), desc.ffn_down_exps_s);
+        down_e = lora_apply_id(ctx, owner_lora, down_tensor, gu, local_ids_tensor, down_e);
 
         ggml_tensor * shared_out = nullptr;
         if (has_shared) {
@@ -3203,7 +3258,7 @@ static bool eval_moe_owner_expert_major_batched(
                 : routed_out;
         }
 
-        ggml_cgraph * gf = ggml_new_graph_custom(ctx, 256, false);
+        ggml_cgraph * gf = ggml_new_graph_custom(ctx, 512, false);
         // An output on another owner's device is copied after compute on the
         // source stream (as the sliced path does), never written in-graph.
         // (Only under LUCE_DS4_SPLIT_DEVICE_JOIN; otherwise the in-graph copy
@@ -3449,6 +3504,7 @@ static bool eval_moe_owner_expert_major_batched(
                 ctx, mixed_mmq(ggml_mul_mat(ctx, expert_view(gate_up_tensor, local),
                                   expert_in), cfg.mixed_mmq_policy),
                 desc.ffn_gate_up_exps_s);
+            gate_up = lora_apply_expert_slice(ctx, owner_lora, gate_up_tensor, local, expert_in, gate_up);
             ggml_tensor * gate = ggml_view_2d(
                 ctx, gate_up, n_ff, count, gate_up->nb[1], 0);
             ggml_tensor * up = ggml_view_2d(
@@ -3462,15 +3518,18 @@ static bool eval_moe_owner_expert_major_batched(
                 ctx, mixed_mmq(ggml_mul_mat(ctx, expert_view(gate_tensor, local),
                                   expert_in), cfg.mixed_mmq_policy),
                 desc.ffn_gate_exps_s);
+            gate = lora_apply_expert_slice(ctx, owner_lora, gate_tensor, local, expert_in, gate);
             ggml_tensor * up = apply_scale2(
                 ctx, mixed_mmq(ggml_mul_mat(ctx, expert_view(up_tensor, local),
                                   expert_in), cfg.mixed_mmq_policy),
                 desc.ffn_up_exps_s);
+            up = lora_apply_expert_slice(ctx, owner_lora, up_tensor, local, expert_in, up);
             mid = swiglu_maybe_clamped(ctx, gate, up, cfg.swiglu_clamp);
         }
         ggml_tensor * expert_out = apply_scale2(
             ctx, mixed_mmq(ggml_mul_mat(ctx, expert_view(down_tensor, local), mid), cfg.mixed_mmq_policy),
             desc.ffn_down_exps_s);
+        expert_out = lora_apply_expert_slice(ctx, owner_lora, down_tensor, local, mid, expert_out);
         ggml_tensor * dst = ggml_view_2d(
             ctx, packed_out, n_embd, count, packed_out->nb[1],
             begin * packed_out->nb[1]);
@@ -3803,7 +3862,8 @@ bool eval_moe_hot_only_batched(
         desc.ffn_gate_exps_s, desc.ffn_up_exps_s, desc.ffn_down_exps_s, desc.ffn_gate_up_exps_s,
         inp, sel, wts, n_embd, n_ff_exp, n_used, n_tokens,
         cfg.swiglu_clamp, cfg.mixed_mmq_policy, &routed, false, nullptr,
-        backend_is_gpu(gpu_backend));
+        backend_is_gpu(gpu_backend), false, false, nullptr, nullptr, false, false,
+        storage.hot_lora);
 
     // Shared expert (always on GPU)
     ggml_tensor * combined = routed;
@@ -3948,7 +4008,7 @@ bool eval_moe_hybrid_ffn_batched(
             /*include_shared=*/false, out, &owner_err,
             cur_backend, gpu_backend,
             /*device_output=*/nullptr, /*device_output_owner=*/nullptr,
-            p_hot_alloc);
+            p_hot_alloc, {}, nullptr, storage.hot_lora);
         if (!ok) {
             if (err) *err = owner_err;
             return false;
@@ -4094,7 +4154,7 @@ bool eval_moe_hybrid_ffn_batched(
                             /*cur_host=*/nullptr, ctx->ids.data(), ctx->weights.data(), n_tok,
                             /*include_shared=*/false, ctx->partial, &ctx->err,
                             ctx->input, st->cold_backend, cold_dst, cold_dst_owner,
-                            p_cold_alloc, /*input_ready=*/{}, done);
+                            p_cold_alloc, /*input_ready=*/{}, done, st->cold_lora);
                     } catch (...) {
                         ctx->err = "deferred cold owner threw";
                         ok = false;
@@ -4113,7 +4173,7 @@ bool eval_moe_hybrid_ffn_batched(
                 /*include_shared=*/true, unused_host_partial(), &hot_err_text,
                 cur_backend, gpu_backend,
                 device_outputs->hot, device_outputs->backend,
-                p_hot_alloc);
+                p_hot_alloc, {}, nullptr, storage.hot_lora);
             if (!hot_ok) {
                 std::string cold_err_text;
                 defer->wait(&cold_err_text);
@@ -4161,7 +4221,7 @@ bool eval_moe_hybrid_ffn_batched(
                     cur_backend, gpu_backend,
                     device_join ? device_outputs->cold : nullptr,
                     device_join ? device_outputs->backend : nullptr,
-                    p_cold_alloc, signal_cold_input);
+                    p_cold_alloc, signal_cold_input, nullptr, storage.cold_lora);
             });
             cold_input_ready->wait();
         } else {
@@ -4180,7 +4240,7 @@ bool eval_moe_hybrid_ffn_batched(
                     cur_backend, gpu_backend,
                     device_join ? device_outputs->cold : nullptr,
                     device_join ? device_outputs->backend : nullptr,
-                    p_cold_alloc);
+                    p_cold_alloc, {}, nullptr, storage.cold_lora);
             });
         }
         const auto hot_t0 = HybridClock::now();
@@ -4193,7 +4253,7 @@ bool eval_moe_hybrid_ffn_batched(
             cur_backend, gpu_backend,
             device_join ? device_outputs->hot : nullptr,
             device_join ? device_outputs->backend : nullptr,
-            p_hot_alloc);
+            p_hot_alloc, {}, nullptr, storage.hot_lora);
         const auto hot_t1 = HybridClock::now();
         const bool cold_ok = cold_future.get();
         const auto done = HybridClock::now();
@@ -4312,7 +4372,7 @@ bool eval_moe_hybrid_ffn_batched(
             cur_backend, gpu_backend,
             device_join ? device_outputs->hot : nullptr,
             device_join ? device_outputs->backend : nullptr,
-            p_hot_alloc);
+            p_hot_alloc, {}, nullptr, storage.hot_lora);
         const auto hot_t1 = HybridClock::now();
         if (has_cold_routes && parallel_owners) {
             cold_ok = cold_future.get();
@@ -4630,7 +4690,7 @@ bool eval_moe_hybrid_ffn_gpu_resident(
                                    storage.gate_hot, storage.up_hot, storage.down_hot, storage.gate_up_hot,
                                    desc.ffn_gate_exps_s, desc.ffn_up_exps_s, desc.ffn_down_exps_s, desc.ffn_gate_up_exps_s,
                                    desc, n_embd, cfg.n_ff_exp, n_selected,
-                                   CachedHotGraphOptions{cfg.swiglu_clamp, true, cfg.n_expert, cfg.mixed_mmq_policy});
+                                   CachedHotGraphOptions{cfg.swiglu_clamp, true, cfg.n_expert, cfg.mixed_mmq_policy, storage.hot_lora});
         }
         if (!storage.hot_graph.valid() || !storage.hot_graph.global_ids ||
             !storage.hot_graph.hot_local_lut || !storage.hot_graph.valid_lut ||
@@ -4678,7 +4738,8 @@ bool eval_moe_hybrid_ffn_gpu_resident(
                 build_cached_cold_graph(storage.cold_graph, cpu_backend,
                                         storage.gate_cold, storage.up_cold, storage.down_cold, storage.gate_up_cold,
                                         desc.ffn_gate_exps_s, desc.ffn_up_exps_s, desc.ffn_down_exps_s, desc.ffn_gate_up_exps_s,
-                                        n_embd, cfg.n_ff_exp, n_cold2, cfg.swiglu_clamp, cfg.mixed_mmq_policy);
+                                        n_embd, cfg.n_ff_exp, n_cold2, cfg.swiglu_clamp, cfg.mixed_mmq_policy,
+                                        storage.cold_lora);
             }
             if (!storage.cold_graph.valid() || storage.cold_graph.n_hot != n_cold2) return false;
             ggml_backend_tensor_set(storage.cold_graph.inp, post_host.data(), 0, sizeof(float) * (size_t)n_embd);
@@ -4705,7 +4766,7 @@ bool eval_moe_hybrid_ffn_gpu_resident(
                                    storage.gate_hot, storage.up_hot, storage.down_hot, storage.gate_up_hot,
                                    desc.ffn_gate_exps_s, desc.ffn_up_exps_s, desc.ffn_down_exps_s, desc.ffn_gate_up_exps_s,
                                    desc, n_embd, cfg.n_ff_exp, n_hot,
-                                   CachedHotGraphOptions{cfg.swiglu_clamp, false, 0, cfg.mixed_mmq_policy});
+                                   CachedHotGraphOptions{cfg.swiglu_clamp, false, 0, cfg.mixed_mmq_policy, storage.hot_lora});
         }
         if (storage.hot_graph.valid() && storage.hot_graph.n_hot == n_hot) {
             // GPU→GPU copy: ffn_post → hot_graph.inp (no PCIe!)
@@ -4762,7 +4823,8 @@ bool eval_moe_hybrid_ffn_gpu_resident(
                 build_cached_cold_graph(storage.cold_graph, cold_backend,
                                         storage.gate_cold, storage.up_cold, storage.down_cold, storage.gate_up_cold,
                                         desc.ffn_gate_exps_s, desc.ffn_up_exps_s, desc.ffn_down_exps_s, desc.ffn_gate_up_exps_s,
-                                        n_embd, cfg.n_ff_exp, n_cold, cfg.swiglu_clamp, cfg.mixed_mmq_policy);
+                                        n_embd, cfg.n_ff_exp, n_cold, cfg.swiglu_clamp, cfg.mixed_mmq_policy,
+                                        storage.cold_lora);
             }
             if (!storage.cold_graph.valid() || storage.cold_graph.n_hot != n_cold) {
                 if (hot_async_launched) ggml_backend_synchronize(gpu_backend);
