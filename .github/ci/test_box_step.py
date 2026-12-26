@@ -211,24 +211,52 @@ def test_box_step_reports_configured_hostname(tmp_path: Path) -> None:
     )
     (kfd / "511111").mkdir()
 
-    def clear_soon() -> None:
-        time.sleep(0.15)
-        (kfd / "511111").rmdir()
+    script = tmp_path / "step.sh"
+    script.write_text("echo ok\n")
+    env = os.environ.copy()
+    env.update(
+        {
+            "RUNNER_TEMP": str(tmp_path),
+            "RUNNER_TRACKING_ID": "test-job-123",
+            "BOX_KFD_PROC": str(kfd),
+            "BOX_PROC": str(proc),
+            "BOX_VMSTAT": str(vmstat),
+            "BOX_QUIET_SECONDS": "0",
+            "BOX_POLL_SECONDS": "0.05",
+            "BOX_WAIT_POLL_SECONDS": "0.05",
+            "BOX_WAIT_MINUTES": "1",
+            "BOX_STEP_MINUTES": "1",
+            "BOX_HOST": "lucebox6",
+        }
+    )
 
-    thread = threading.Thread(target=clear_soon, daemon=True)
-    thread.start()
+    child = subprocess.Popen(
+        ["bash", str(BOX_STEP), str(script)],
+        env=env,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+    seen_lines: list[str] = []
+    released = False
     try:
-        res = _run_box_step(
-            tmp_path,
-            "echo ok\n",
-            kfd=kfd,
-            proc=proc,
-            vmstat=vmstat,
-            extra_env={"BOX_HOST": "lucebox6"},
-        )
+        assert child.stdout is not None
+        for line in child.stdout:
+            seen_lines.append(line)
+            if not released and "Waiting until lucebox6's GPUs stay free" in line:
+                (kfd / "511111").rmdir()
+                released = True
+        stderr = child.stderr.read() if child.stderr else ""
+        rc = child.wait(timeout=30)
     finally:
-        thread.join(timeout=5.0)
+        if not released and (kfd / "511111").exists():
+            (kfd / "511111").rmdir()
+        if child.poll() is None:
+            child.kill()
+            child.wait(timeout=5)
         assert pdir.exists()
 
-    assert res.returncode == 0, res.stderr
-    assert "Waiting until lucebox6's GPUs stay free" in res.stdout
+    stdout = "".join(seen_lines)
+    assert rc == 0, stderr
+    assert released, stdout
+    assert "Waiting until lucebox6's GPUs stay free" in stdout

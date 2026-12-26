@@ -4,11 +4,13 @@ from __future__ import annotations
 
 from pathlib import Path
 
+import pytest
 from runner_gate import (
     GateConfig,
     GateController,
     HostState,
     ProcInfo,
+    build_parser,
     detect_cpu_busy,
     detect_kfd_busy,
     detect_worker_running,
@@ -98,6 +100,39 @@ def test_gate_never_stops_while_runner_worker_is_active() -> None:
     assert d2.action == "stop"
 
 
+def test_gate_refuses_stop_when_cgroup_unreadable() -> None:
+    ctrl = GateController(GateConfig(quiet_seconds=120.0))
+    d = ctrl.step(
+        HostState(
+            runner_active=True,
+            worker_running=False,
+            kfd_busy=["pid=500(luce_server)"],
+            interactive_busy=[],
+            cpu_busy=[],
+            cgroup_ok=False,
+        ),
+        now=10.0,
+    )
+    assert d.action == "noop"
+    assert "cgroup unreadable" in d.reason
+
+
+def test_gate_never_starts_while_worker_still_running_during_transition() -> None:
+    ctrl = GateController(GateConfig(quiet_seconds=0.0))
+    d = ctrl.step(
+        HostState(
+            runner_active=False,
+            worker_running=True,
+            kfd_busy=[],
+            interactive_busy=[],
+            cpu_busy=[],
+        ),
+        now=10.0,
+    )
+    assert d.action == "noop"
+    assert "CI job still running" in d.reason
+
+
 def test_gate_waits_for_quiet_window_before_resuming_and_resets_on_blip() -> None:
     ctrl = GateController(GateConfig(quiet_seconds=120.0))
     free = HostState(False, False, [], [], [])
@@ -114,7 +149,7 @@ def test_gate_waits_for_quiet_window_before_resuming_and_resets_on_blip() -> Non
     assert resumed.action == "start"
 
 
-def test_gate_debounces_single_cpu_spike() -> None:
+def test_gate_debounces_single_cpu_spike_and_handles_zero_debounce() -> None:
     ctrl = GateController(GateConfig(quiet_seconds=120.0, cpu_debounce_polls=2))
     cpu_spike = HostState(True, False, [], [], ["pid=777(python3 40%)"])
     free = HostState(True, False, [], [], [])
@@ -125,6 +160,17 @@ def test_gate_debounces_single_cpu_spike() -> None:
     # Two consecutive busy polls pause the runner.
     assert ctrl.step(cpu_spike, now=20.0).action == "noop"
     assert ctrl.step(cpu_spike, now=25.0).action == "stop"
+
+    # Defensive: even if constructed programmatically with debounce=0, empty
+    # cpu_busy must never trigger a stop.
+    zero_ctrl = GateController(GateConfig(quiet_seconds=120.0, cpu_debounce_polls=0))
+    assert zero_ctrl.step(free, now=10.0).action == "noop"
+
+
+def test_cli_rejects_zero_cpu_debounce() -> None:
+    parser = build_parser()
+    with pytest.raises(SystemExit):
+        parser.parse_args(["--unit", "runner.service", "--cpu-debounce", "0"])
 
 
 def test_kfd_and_worker_detection_with_cgroup_isolation(tmp_path: Path) -> None:
@@ -154,9 +200,13 @@ def test_kfd_and_worker_detection_with_cgroup_isolation(tmp_path: Path) -> None:
     for pid in (102, 200, 201, 300, 999999):
         (kfd / str(pid)).mkdir(parents=True)
 
-    runner_pids = read_cgroup_pids(cg_root, "/system.slice/actions.runner.test.service")
-    procs = scan_procs(proc)
+    runner_pids, ok = read_cgroup_pids(cg_root, "/system.slice/actions.runner.test.service")
+    assert ok is True
+    missing_pids, missing_ok = read_cgroup_pids(cg_root, "/system.slice/no-such.service")
+    assert missing_pids == set()
+    assert missing_ok is False
 
+    procs = scan_procs(proc)
     assert detect_worker_running(procs, runner_pids) is True
     busy = detect_kfd_busy(kfd, procs, runner_pids, proc)
     assert busy == ["pid=300(luce_server)"]
