@@ -1541,10 +1541,18 @@ BatchEngine::StepResult DeepSeek4BatchEngine::step(const StepPlan & plan) {
     const std::string residual_dump_path = deepseek4_residual_dump_path();
     int residual_dump_lane = -1;
     if (!residual_dump_path.empty()) {
+        int committing = 0;
         for (const PrefillLane & prefill : prefill_lanes) {
             if (prefill.commit) {
                 residual_dump_lane = prefill.lane;
+                ++committing;
             }
+        }
+        if (committing > 1) {
+            std::fprintf(stderr,
+                         "[deepseek4] LUCE_DUMP_RESIDUALS: %d prompts commit in one step; "
+                         "only lane %d is dumped (run without --paged-attention for a full set)\n",
+                         committing, residual_dump_lane);
         }
     }
     DeepSeek4ResidualDump residual_dump;

@@ -22,7 +22,7 @@
 #include "common/parallel_upload.h"
 #include "common/peer_access.h"
 #include "common/platform_env.h"
-#include "server/launch_profiles.h"
+#include "common/env_defaults.h"
 #include "common/sampler.h"
 #ifdef LUCE_HAVE_GPU_SAMPLER
 #include "common/geometric_sampler_cuda.h"
@@ -2785,7 +2785,7 @@ static uint64_t ds4_host_reserve_bytes(const DeepSeek4Weights & w, int max_ctx) 
         if (*raw) {
             char * end = nullptr;
             const long mb = std::strtol(raw, &end, 10);
-            if (end != raw && *end == '\0' && mb >= 1024) {
+            if (end != raw && *end == '\0' && mb >= 1024 && mb <= (1L << 20)) {
                 base = static_cast<uint64_t>(mb) << 20;
             }
         }
@@ -3776,6 +3776,13 @@ bool DeepSeek4Backend::supports_batched_spec_feature_capture(
     return true;
 }
 
+// Same GCN architecture: compare the base target name only (gcnArchName may
+// carry feature suffixes such as ":sramecc+:xnack-").
+static bool same_gcn_arch(const char * a, const char * b) {
+    const size_t la = std::strcspn(a, ":");
+    const size_t lb = std::strcspn(b, ":");
+    return la == lb && std::strncmp(a, b, la) == 0;
+}
 // Two HIP architectures in one process: rocBLAS 7.2's legacy Tensile path
 // (ROCBLAS_USE_HIPBLASLT=0) caches its kernels process-wide, so interleaved
 // gfx1201 and gfx1151 F32 GEMMs (a hot/cold owner pair evaluating an adapter,
@@ -3794,12 +3801,12 @@ static bool configure_heterogeneous_hipblaslt_default(int target_gpu, int second
         cudaGetDeviceProperties(&secondary, secondary_gpu) != cudaSuccess) {
         return true;
     }
-    if (std::strcmp(target.gcnArchName, secondary.gcnArchName) == 0) {
+    if (same_gcn_arch(target.gcnArchName, secondary.gcnArchName)) {
         return true;
     }
     const char * current = std::getenv("ROCBLAS_USE_HIPBLASLT");
     if (current != nullptr &&
-        (!luce::server::env_default_installed("ROCBLAS_USE_HIPBLASLT") ||
+        (!env_default_installed("ROCBLAS_USE_HIPBLASLT") ||
          std::strcmp(current, "1") == 0)) {
         return true;
     }
@@ -3824,7 +3831,9 @@ static bool configure_heterogeneous_hipblaslt_default(int target_gpu, int second
 bool DeepSeek4Backend::init() {
     {
         const Ds4MoeTpConfig tp = ds4_moe_tp_config(cfg_.device.gpu);
-        if (tp.requested && tp.secondary_gpu != cfg_.device.gpu &&
+        if (tp.requested && tp.in_process && tp.backend_valid &&
+            tp.secondary_backend == PlacementBackend::Hip &&
+            tp.secondary_gpu != cfg_.device.gpu &&
             !configure_heterogeneous_hipblaslt_default(cfg_.device.gpu, tp.secondary_gpu)) {
             return false;
         }
@@ -4144,7 +4153,7 @@ static size_t ds4_device_headroom_bytes(int device) {
             if (*raw) {
                 char * end = nullptr;
                 const long mb = std::strtol(raw, &end, 10);
-                if (end != raw && *end == '\0' && mb >= 1024) {
+                if (end != raw && *end == '\0' && mb >= 1024 && mb <= (1L << 20)) {
                     return static_cast<size_t>(mb) << 20;
                 }
             }
@@ -4406,7 +4415,7 @@ bool DeepSeek4Backend::check_device_headroom(bool expert_tier_serving) const {
             if (*raw) {
                 char * end = nullptr;
                 const long mb = std::strtol(raw, &end, 10);
-                if (end != raw && *end == '\0' && mb >= 1024) {
+                if (end != raw && *end == '\0' && mb >= 1024 && mb <= (1L << 20)) {
                     const uint64_t override_bytes = static_cast<uint64_t>(mb) << 20;
                     need = std::min(need, override_bytes);
                 }
@@ -5590,6 +5599,7 @@ size_t DeepSeek4Backend::expert_tier_bytes() const {
         if (layer.cold_buf) bytes += ggml_backend_buffer_get_size(layer.cold_buf);
     }
     if (expert_cache_.ready()) bytes += (size_t) expert_cache_.n_slots() * expert_cache_.slot_bytes();
+    if (moe_hybrid_->cold_lora) bytes += moe_hybrid_->cold_lora->buffer_bytes();
     return bytes;
 }
 

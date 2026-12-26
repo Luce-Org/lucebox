@@ -3,11 +3,14 @@
 #include "ggml.h"
 #include "ggml-backend.h"
 
+#include <algorithm>
 #include <atomic>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
-#include <sys/stat.h>
+#include <filesystem>
+#include <limits>
+#include <mutex>
 
 namespace luce::common {
 
@@ -19,16 +22,42 @@ bool is_directory_target(const std::string & path) {
     if (path.empty()) return false;
     const char back = path.back();
     if (back == '/' || back == '\\') return true;
-    struct stat st{};
-    if (stat(path.c_str(), &st) == 0 && S_ISDIR(st.st_mode)) {
-        return true;
+    std::error_code ec;
+    return std::filesystem::is_directory(std::filesystem::path(path), ec);
+}
+// First free residual_NNNNNN.bin index in `dir`, so a restart does not
+// overwrite the dumps of an earlier run.
+uint64_t first_free_dir_dump_index(const std::string & dir) {
+    uint64_t next = 0;
+    std::error_code ec;
+    std::filesystem::directory_iterator it(std::filesystem::path(dir), ec);
+    const std::filesystem::directory_iterator end;
+    for (; !ec && it != end; it.increment(ec)) {
+        const std::string name = it->path().filename().string();
+        const std::string prefix = "residual_";
+        const std::string suffix = ".bin";
+        if (name.size() <= prefix.size() + suffix.size() ||
+            name.compare(0, prefix.size(), prefix) != 0 ||
+            name.compare(name.size() - suffix.size(), suffix.size(), suffix) != 0) {
+            continue;
+        }
+        const std::string digits = name.substr(prefix.size(),
+                                                name.size() - prefix.size() - suffix.size());
+        char * endp = nullptr;
+        const unsigned long long v = std::strtoull(digits.c_str(), &endp, 10);
+        if (endp == digits.c_str() + digits.size()) {
+            next = std::max(next, (uint64_t) v + 1);
+        }
     }
-    return false;
+    return next;
 }
 
 std::string resolve_dump_output_path(const std::string & path) {
     if (!is_directory_target(path)) return path;
-    const uint64_t seq = g_dir_dump_counter.fetch_add(1, std::memory_order_relaxed);
+    static std::once_flag init_flag;
+    static uint64_t base = 0;
+    std::call_once(init_flag, [&]() { base = first_free_dir_dump_index(path); });
+    const uint64_t seq = base + g_dir_dump_counter.fetch_add(1, std::memory_order_relaxed);
     char name[64];
     std::snprintf(name, sizeof(name), "residual_%06llu.bin",
                   static_cast<unsigned long long>(seq));
@@ -79,6 +108,7 @@ bool DeepSeek4ResidualDump::record_layer_from_tensor(int layer,
     }
     if (tensor->type != GGML_TYPE_F32 ||
         tensor->ne[0] != static_cast<int64_t>(n_embd) ||
+        tensor->ne[2] != 1 || tensor->ne[3] != 1 ||
         token_idx < 0 ||
         token_idx >= tensor->ne[1] ||
         tensor->nb[0] != sizeof(float)) {
@@ -86,6 +116,9 @@ bool DeepSeek4ResidualDump::record_layer_from_tensor(int layer,
     }
     const size_t offset = static_cast<size_t>(token_idx) * tensor->nb[1];
     const size_t bytes  = static_cast<size_t>(n_embd) * sizeof(float);
+    if (ggml_nbytes(tensor) < offset + bytes) {
+        return false;
+    }
     float * dst = data.data() + static_cast<size_t>(layer) * static_cast<size_t>(n_embd);
 
     if (tensor->buffer != nullptr) {
@@ -179,6 +212,17 @@ bool read_deepseek4_residual_dump(const std::string & path,
     }
 
     const size_t count = static_cast<size_t>(hdr.n_layers) * static_cast<size_t>(hdr.n_embd);
+    if (count > (std::numeric_limits<size_t>::max() / sizeof(float))) {
+        std::fclose(fp);
+        return fail("residual dump dimensions overflow in: " + path);
+    }
+    std::error_code size_ec;
+    const uintmax_t fsize = std::filesystem::file_size(path, size_ec);
+    const uintmax_t want = sizeof(hdr) + (uintmax_t) count * sizeof(float);
+    if (!size_ec && fsize != want) {
+        std::fclose(fp);
+        return fail("residual dump size does not match its header in: " + path);
+    }
     data.resize(count);
     if (std::fread(data.data(), sizeof(float), count, fp) != count) {
         std::fclose(fp);

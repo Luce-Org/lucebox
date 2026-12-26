@@ -810,6 +810,8 @@ def compute_rank1_lora_2d(
         raise ValueError(f"Direction dim {direction.shape} != weight out_dim ({n_out},)")
     v = direction.astype(np.float64, copy=False)
     v_norm = float(np.linalg.norm(v))
+    if not np.isfinite(v_norm):
+        raise ValueError("direction is not finite")
     if v_norm > 0.0:
         v = v / v_norm
     a = (v @ weight.astype(np.float64, copy=False)).reshape((1, n_in)).astype(np.float32)
@@ -845,6 +847,8 @@ def compute_rank1_lora_3d_streaming(
 
     v = direction.astype(np.float64, copy=False)
     v_norm = float(np.linalg.norm(v))
+    if not np.isfinite(v_norm):
+        raise ValueError("direction is not finite")
     if v_norm > 0.0:
         v = v / v_norm
 
@@ -984,7 +988,10 @@ def build_lora_adapter(
             if layer < 0 or layer >= n_dir_layers:
                 raise ValueError(f"Layer index {layer} out of range [0, {n_dir_layers})")
             v = directions[layer]
-            if float(np.linalg.norm(v)) == 0.0:
+            v_norm = float(np.linalg.norm(v))
+            if not np.isfinite(v_norm):
+                raise ValueError(f"Layer {layer}: direction is not finite")
+            if v_norm == 0.0:
                 continue
 
             prefix = f"blk.{layer}."

@@ -111,6 +111,9 @@ switches are documented in [PFlash configuration](PFLASH_CONFIGURATION.md).
 | `LUCE_DS4_MOE_TP_GPU` | peer backend device 0 in a mixed build; other local device otherwise | Device index within the cold DeepSeek4 expert backend. |
 | `LUCE_DS4_MOE_TP_CONCENTRATE_COLD` | unset | BURN-IN: use complete peer-owned expert layers to reduce cross-runtime joins; falls back when the placement would exceed the target budget. |
 | `LUCE_DS4_MOE_TP_PEER_HOT` | unset | BURN-IN: with `LUCE_DS4_HOTNESS_CSV`, reserve the profile's hottest experts for the secondary owner. |
+| `LUCE_DUMP_RESIDUALS` | unset | Debug/calibration: file or directory target; the deepseek41 hybrid prefill path dumps the per-layer last-token block-input activation (float32, header `LRSD`, then n_layers x n_embd) for each prompt it completes; a directory receives `residual_NNNNNN.bin`. Read by `server/scripts/residual_direction.py` and `server/scripts/lora_adapter.py`. |
+| `LUCE_DS4_HOST_RESERVE_MB` | 5120 | Host RAM (MiB, 1024..1048576) the deepseek4 secondary expert owner keeps free when sizing its locked host tier (the layer-major span term is added on top). |
+| `LUCE_DS4_SECONDARY_HEADROOM_MB` | 4096 | VRAM (MiB, 1024..1048576) headroom kept on an integrated deepseek4 secondary GPU. |
 | `LUCE_DS4_CROSS_VENDOR_OWNER_SUMS` | unset | BURN-IN: reduce each mixed-vendor owner's routed outputs locally before the final owner add. This changes floating-point association and is not the byte-identity mode. |
 | `LUCE_DS4_TP_SCHEDULE_BRANCHES` | unset | BURN-IN: expose independent mixed-vendor expert branches to the common multi-backend scheduler. |
 | `LUCE_DS4_TP_TARGETED_JOIN_SPLIT` / `LUCE_MOE_TP_TARGETED_JOIN_SPLIT` | unset | BURN-IN: start a main-GPU split only at each peer-result join, avoiding an extra peer fence per MoE layer. |

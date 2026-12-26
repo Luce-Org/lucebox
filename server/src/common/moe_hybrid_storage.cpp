@@ -373,6 +373,8 @@ MoeHybridStorage::~MoeHybridStorage() {
         layer.down_cold = nullptr;
         layer.gate_up_cold = nullptr;
     }
+    // The cold adapter owns buffers on cpu_backend: release it first.
+    cold_lora.reset();
     if (cpu_backend) {
         ggml_backend_free(cpu_backend);
         cpu_backend = nullptr;

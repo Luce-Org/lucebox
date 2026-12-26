@@ -806,8 +806,12 @@ bool load_lora_adapters_multi(
                 const int64_t in_dim   = base->ne[0];
                 const int64_t out_dim  = base->ne[1];
                 const int64_t n_expert = expert_ids ? expected_experts : base->ne[2];
-                if (expert_ids && (int64_t)expert_ids->size() > base->ne[2]) {
-                    err = "LoRA adapter '" + spec.path + "': expert slice list exceeds owner stack for '" +
+                if (expert_ids &&
+                    (expert_ids->empty() || (int64_t)expert_ids->size() != base->ne[2])) {
+                    err = "LoRA adapter '" + spec.path + "': expert slice list (" +
+                          std::to_string(expert_ids->size()) +
+                          ") must cover exactly the owner stack (" +
+                          std::to_string((long long)base->ne[2]) + ") of '" +
                           pair.base_name + "'";
                     free_all();
                     return false;
@@ -1172,6 +1176,7 @@ ggml_tensor * lora_apply_expert_slice(ggml_context * ctx,
     ggml_tensor * out = base_out;
     for (const LoraWeightEntry & entry : it->second) {
         if (entry.scale == 0.0f) continue;
+        if (expert_idx >= entry.a->ne[2] || expert_idx >= entry.b->ne[2]) continue;
         ggml_tensor * a_e = ggml_view_2d(ctx, entry.a, entry.a->ne[0], entry.a->ne[1],
                                          entry.a->nb[1], (size_t)expert_idx * entry.a->nb[2]);
         ggml_tensor * b_e = ggml_view_2d(ctx, entry.b, entry.b->ne[0], entry.b->ne[1],

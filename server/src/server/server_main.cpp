@@ -17,6 +17,7 @@
 #include "admission.h"
 #include "chat_template.h"
 #include "launch_profiles.h"
+#include "common/env_defaults.h"
 #include "luce.h"
 #include "model_card.h"
 #include "common/backend_factory.h"
@@ -1687,10 +1688,6 @@ static void auto_drafter_bytes(const ModelOptions & model,
         /*specla=*/args.specla_mode && args.fast_rollback && !kvflash);
 }
 
-// Forward declaration: resolve_auto_target_device may roll back an auto-applied
-// multi-GPU default profile's environment defaults on single-GPU fallback.
-static std::set<std::string> & installed_env_defaults();
-
 // --target-device auto: bind the model block to the placement the policy picks.
 static bool resolve_auto_target_device(ModelOptions & model) {
     const std::vector<GpuDeviceInfo> devices = enumerate_gpu_devices(/*query_free=*/true);
@@ -1921,17 +1918,6 @@ static bool apply_expert_device(const DevicePlacement & expert,
     set_environment_variable("LUCE_DS4_MOE_TP_BACKEND",
                              placement_backend_name(expert_backend), true);
     return true;
-}
-
-// Variables an earlier set of defaults installed (cluster mode before a
-// launch profile): a later set leaves them alone without calling them explicit.
-static std::set<std::string> & installed_env_defaults() {
-    static std::set<std::string> names;
-    return names;
-}
-
-bool luce::server::env_default_installed(const char * name) {
-    return installed_env_defaults().count(name) != 0;
 }
 
 // Install a set of environment defaults. Variables that are already set keep
