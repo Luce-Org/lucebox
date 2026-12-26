@@ -1097,7 +1097,8 @@ static std::string write_pflash_bpe_tokenizer_fixture(
         const std::vector<std::string> & control_tokens =
             {"<|im_start|>", "<|im_end|>"},
         const std::vector<std::string> & user_defined_tokens = {},
-        const char * pre = "qwen35") {
+        const char * pre = "qwen35",
+        const std::vector<std::string> & merges = {}) {
     std::vector<std::string> tokens = control_tokens;
     std::vector<uint32_t> types(tokens.size(), 3);
     tokens.insert(tokens.end(), user_defined_tokens.begin(), user_defined_tokens.end());
@@ -1122,6 +1123,12 @@ static std::string write_pflash_bpe_tokenizer_fixture(
     gguf_set_val_str(g, "tokenizer.ggml.pre", pre);
     gguf_set_val_u32(g, "tokenizer.ggml.bos_token_id", 0);
     gguf_set_val_u32(g, "tokenizer.ggml.eos_token_id", 1);
+    std::vector<const char *> merge_ptrs;
+    for (const auto & merge : merges) merge_ptrs.push_back(merge.c_str());
+    if (!merges.empty()) {
+        gguf_set_arr_str(g, "tokenizer.ggml.merges", merge_ptrs.data(),
+                         (int32_t) merge_ptrs.size());
+    }
     // A case may build several (test_tmp_path is per process).
     static int fixture_serial = 0;
     const std::string path = test_tmp_path((
@@ -1178,6 +1185,98 @@ static std::string write_muse_marker_tokenizer_fixture() {
     gguf_write_to_file(g, path.c_str(), /*only_meta=*/false);
     gguf_free(g);
     return path;
+}
+
+// BPE joins the adjacent pair with the lowest merge rank, the leftmost one
+// first among equals, until no listed pair is left. The encoder has to give
+// exactly that for every input, however it finds the pair.
+TEST_CASE(ServerUnitFixture, test_tokenizer_bpe_merges_lowest_rank_leftmost_first) {
+    // Ranks chosen so merges compete: "b c" outranks "a b" inside "a b c",
+    // and "aa a" and "a aa" overlap in a run of a.
+    const std::vector<std::string> merges = {
+        "a a", "b c", "a b", "aa a", "c a", "bc bc", "ab c", "a aa", "ca b",
+        "aaa aa", "c c", "cc ab", "bcbc a", "b b", "aa bb", "c bb", "ab ab",
+    };
+    std::vector<std::string> vocab;
+    for (const auto & merge : merges) {
+        vocab.push_back(merge.substr(0, merge.find(' ')) + merge.substr(merge.find(' ') + 1));
+    }
+    const std::string path = write_pflash_bpe_tokenizer_fixture(
+        vocab, "abc", {"<|im_start|>", "<|im_end|>"}, {}, "qwen35", merges);
+    Tokenizer tok;
+    TEST_ASSERT(tok.load_from_gguf(path.c_str()));
+    unlink(path.c_str());
+
+    std::unordered_map<std::string, int> rank;
+    for (size_t i = 0; i < merges.size(); ++i) rank[merges[i]] = (int) i;
+    const auto reference = [&](const std::string & text) {
+        std::vector<std::string> symbols;
+        for (char ch : text) symbols.push_back(std::string(1, ch));
+        for (;;) {
+            int best = INT_MAX;
+            size_t at = SIZE_MAX;
+            for (size_t i = 0; i + 1 < symbols.size(); ++i) {
+                const auto it = rank.find(symbols[i] + " " + symbols[i + 1]);
+                if (it != rank.end() && it->second < best) {
+                    best = it->second;
+                    at = i;
+                }
+            }
+            if (at == SIZE_MAX) return symbols;
+            symbols[at] += symbols[at + 1];
+            symbols.erase(symbols.begin() + (long) at + 1);
+        }
+    };
+    const auto encoded = [&](const std::string & text) {
+        std::vector<std::string> pieces;
+        for (int32_t id : tok.encode(text)) pieces.push_back(tok.decode({id}));
+        return pieces;
+    };
+
+    TEST_ASSERT((encoded("abcabc") == std::vector<std::string>{"a", "bc", "a", "bc"}));
+    TEST_ASSERT((encoded("aaaaaaa") == std::vector<std::string>{"aa", "aa", "aaa"}));
+    uint32_t state = 12345;
+    const auto next = [&]() {
+        state = state * 1664525u + 1013904223u;
+        return state >> 8;
+    };
+    for (int round = 0; round < 4000; ++round) {
+        // Two letters often, so long runs of one pair show up as well.
+        const uint32_t letters = round % 3 == 0 ? 2 : 3;
+        std::string text(6 + next() % 60, 'a');
+        for (char & ch : text) ch = (char) ('a' + next() % letters);
+        if (encoded(text) != reference(text)) {
+            TEST_ASSERT_MSG(false, ("BPE merge order differs for " + text).c_str());
+        }
+    }
+}
+
+// One piece has no length limit: a line of base64, a sequence of bases or a
+// ruler of dashes is a single run for the pre-tokenizer. Rescanning the
+// piece after each merge made that quadratic, minutes for 100 KB.
+TEST_CASE(ServerUnitFixture, test_tokenizer_bpe_long_piece_is_not_quadratic) {
+    const std::string path = write_pflash_bpe_tokenizer_fixture(
+        {"aa", "aaaa", "aaaaaaaa", "ac", "gt", "acgt"}, "acgt",
+        {"<|im_start|>", "<|im_end|>"}, {}, "qwen35",
+        {"a a", "aa aa", "aaaa aaaa", "a c", "g t", "ac gt"});
+    Tokenizer tok;
+    TEST_ASSERT(tok.load_from_gguf(path.c_str()));
+    unlink(path.c_str());
+    const int32_t a8 = tok.encode("aaaaaaaa").at(0);
+    const int32_t acgt = tok.encode("acgt").at(0);
+
+    const size_t n = 400000;
+    std::string bases;
+    for (size_t i = 0; i < n / 4; ++i) bases += "acgt";
+    const auto started = std::chrono::steady_clock::now();
+    const auto run = tok.encode(std::string(n, 'a'));
+    const auto sequence = tok.encode(bases);
+    const auto elapsed = std::chrono::steady_clock::now() - started;
+
+    TEST_ASSERT(run == std::vector<int32_t>(n / 8, a8));
+    TEST_ASSERT(sequence == std::vector<int32_t>(n / 4, acgt));
+    TEST_ASSERT_MSG(elapsed < std::chrono::seconds(60),
+                    "encoding one 400 KB piece took over a minute");
 }
 
 // \s*[\r\n]+ backtracks to the last newline of a whitespace run, so HF splits
