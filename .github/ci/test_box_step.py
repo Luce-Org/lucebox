@@ -195,3 +195,40 @@ def test_live_external_gpu_process_yields_and_reruns(tmp_path: Path) -> None:
     assert "Permission denied" not in res.stderr
     assert "completed" in res.stdout
     assert len(runs_file.read_text().splitlines()) == 2
+
+
+def test_box_step_reports_configured_hostname(tmp_path: Path) -> None:
+    """Wait notices should name the host running the job rather than hardcoding lucebox3."""
+    kfd = tmp_path / "kfd"
+    proc = tmp_path / "proc"
+    vmstat = tmp_path / "vmstat"
+    kfd.mkdir()
+    proc.mkdir()
+    vmstat.write_text("oom_kill 0\n")
+
+    pdir = _write_fake_proc(
+        proc, 511111, state="R", ppid=1, sid=1, environ=b"USER=dev\x00"
+    )
+    (kfd / "511111").mkdir()
+
+    def clear_soon() -> None:
+        time.sleep(0.15)
+        (kfd / "511111").rmdir()
+
+    thread = threading.Thread(target=clear_soon, daemon=True)
+    thread.start()
+    try:
+        res = _run_box_step(
+            tmp_path,
+            "echo ok\n",
+            kfd=kfd,
+            proc=proc,
+            vmstat=vmstat,
+            extra_env={"BOX_HOST": "lucebox6"},
+        )
+    finally:
+        thread.join(timeout=5.0)
+        assert pdir.exists()
+
+    assert res.returncode == 0, res.stderr
+    assert "Waiting until lucebox6's GPUs stay free" in res.stdout

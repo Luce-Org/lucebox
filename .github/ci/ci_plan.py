@@ -2,7 +2,7 @@
 """Pick which CI jobs run for a pull request, from the files it changes.
 
 Prints `<job>=true|false` lines for $GITHUB_OUTPUT covering Python checks,
-hosted C++/megakernel/Windows builds, DGX GB10, and the lucebox3 ROCm jobs.
+hosted C++/megakernel/Windows builds, DGX GB10, and the self-hosted ROCm jobs.
 Each changed path takes the first rule in RULES that matches it, and the pull
 request runs every job any of its paths needs. A C, C++ or CUDA source, header
 or CMake file always keeps a build lane, even when its directory rule would

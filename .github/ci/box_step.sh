@@ -1,9 +1,9 @@
 #!/usr/bin/env bash
-# The shell of the run steps of lucebox3's jobs:
+# The shell of the run steps of self-hosted ROCm CI jobs (e.g. lucebox3, lucebox6):
 #
 #   defaults: {run: {shell: "bash ${{ github.workspace }}/.github/ci/box_step.sh {0}"}}
 #
-# Development work on lucebox3 has priority over CI, and a step that runs beside
+# Development work on a shared Lucebox has priority over CI, and a step that runs beside
 # it can fail out of GPU memory or RAM (the Strix Halo's memory is the box's RAM)
 # for reasons unrelated to the change under test. So a step:
 # - starts only when no other process is using a GPU. After waiting for one,
@@ -33,6 +33,7 @@ kfd=${BOX_KFD_PROC:-/sys/class/kfd/kfd/proc}
 proc=${BOX_PROC:-/proc}
 vmstat=${BOX_VMSTAT:-/proc/vmstat}
 job=${RUNNER_TRACKING_ID:-}
+host=${BOX_HOST:-$(hostname -s 2>/dev/null || echo lucebox)}
 waited_file=${RUNNER_TEMP:-/tmp}/box_waited_${job:-$PPID}
 step=
 
@@ -114,10 +115,10 @@ wait_for_gpus() {
   local pids start=$SECONDS free_since='' shown=''
   pids=$(others)
   [[ -z $pids && -z ${1:-} ]] && return 0
-  echo "::notice::Waiting until lucebox3's GPUs stay free for $quiet s."
+  echo "::notice::Waiting until ${host}'s GPUs stay free for $quiet s."
   while :; do
     if (( $(waited) + SECONDS - start >= wait_limit )); then
-      echo "::error::lucebox3's GPUs stayed in use; this job waited $(( wait_limit / 60 )) min for them. In use by:"
+      echo "::error::${host}'s GPUs stayed in use; this job waited $(( wait_limit / 60 )) min for them. In use by:"
       describe "$(others)"
       exit 1
     fi
