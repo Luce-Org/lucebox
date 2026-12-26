@@ -43,20 +43,28 @@ uint64_t first_free_dir_dump_index(const std::string & dir) {
         }
         const std::string digits = name.substr(prefix.size(),
                                                 name.size() - prefix.size() - suffix.size());
-        char * endp = nullptr;
-        const unsigned long long v = std::strtoull(digits.c_str(), &endp, 10);
-        if (endp == digits.c_str() + digits.size()) {
-            next = std::max(next, (uint64_t) v + 1);
+        if (digits.empty() ||
+            digits.find_first_not_of("0123456789") != std::string::npos) {
+            continue;
         }
+        const unsigned long long v = std::strtoull(digits.c_str(), nullptr, 10);
+        next = std::max(next, (uint64_t) v + 1);
     }
     return next;
 }
 
 std::string resolve_dump_output_path(const std::string & path) {
     if (!is_directory_target(path)) return path;
-    static std::once_flag init_flag;
+    static std::mutex init_mu;
+    static std::string init_dir;
     static uint64_t base = 0;
-    std::call_once(init_flag, [&]() { base = first_free_dir_dump_index(path); });
+    {
+        const std::lock_guard<std::mutex> lock(init_mu);
+        if (init_dir != path) {
+            base = first_free_dir_dump_index(path);
+            init_dir = path;
+        }
+    }
     const uint64_t seq = base + g_dir_dump_counter.fetch_add(1, std::memory_order_relaxed);
     char name[64];
     std::snprintf(name, sizeof(name), "residual_%06llu.bin",
@@ -212,7 +220,7 @@ bool read_deepseek4_residual_dump(const std::string & path,
     }
 
     const size_t count = static_cast<size_t>(hdr.n_layers) * static_cast<size_t>(hdr.n_embd);
-    if (count > (std::numeric_limits<size_t>::max() / sizeof(float))) {
+    if (count > ((std::numeric_limits<size_t>::max() - sizeof(hdr)) / sizeof(float))) {
         std::fclose(fp);
         return fail("residual dump dimensions overflow in: " + path);
     }

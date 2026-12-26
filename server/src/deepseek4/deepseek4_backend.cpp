@@ -3776,13 +3776,6 @@ bool DeepSeek4Backend::supports_batched_spec_feature_capture(
     return true;
 }
 
-// Same GCN architecture: compare the base target name only (gcnArchName may
-// carry feature suffixes such as ":sramecc+:xnack-").
-static bool same_gcn_arch(const char * a, const char * b) {
-    const size_t la = std::strcspn(a, ":");
-    const size_t lb = std::strcspn(b, ":");
-    return la == lb && std::strncmp(a, b, la) == 0;
-}
 // Two HIP architectures in one process: rocBLAS 7.2's legacy Tensile path
 // (ROCBLAS_USE_HIPBLASLT=0) caches its kernels process-wide, so interleaved
 // gfx1201 and gfx1151 F32 GEMMs (a hot/cold owner pair evaluating an adapter,
@@ -3792,6 +3785,13 @@ static bool same_gcn_arch(const char * a, const char * b) {
 // the operator set is left alone; a launch-profile default is revised.
 static bool configure_heterogeneous_hipblaslt_default(int target_gpu, int secondary_gpu) {
 #if defined(LUCE_BACKEND_HIP) || defined(GGML_USE_HIP)
+    // Compare the base GCN target name only: gcnArchName may carry feature
+    // suffixes such as ":sramecc+:xnack-".
+    auto same_gcn_arch = [](const char * a, const char * b) {
+        const size_t la = std::strcspn(a, ":");
+        const size_t lb = std::strcspn(b, ":");
+        return la == lb && std::strncmp(a, b, la) == 0;
+    };
     if (secondary_gpu < 0 || secondary_gpu == target_gpu) {
         return true;
     }
