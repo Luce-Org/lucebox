@@ -734,20 +734,72 @@ bool Inkling2KvFlash::score_sealed_chunks(
 
             // Collect non-resident chunks (or all chunks when converting non-Q8_0 -> Q8_0).
             std::vector<int> upload_chunks;
-            std::vector<int> src((size_t) sealed_chunks, 0);
+            std::vector<int32_t> chunk_k2_slot((size_t) sealed_chunks, -1);
+            std::vector<int32_t> chunk_blocks((size_t) sealed_chunks, -1);
             for (int c = 0; c < sealed_chunks; ++c) {
                 if (native_q8 && block_of[(size_t) c] >= 0) {
-                    src[(size_t) c] = block_of[(size_t) c];
+                    chunk_blocks[(size_t) c] = block_of[(size_t) c];
                 } else {
                     const int slot = (int) upload_chunks.size();
                     upload_chunks.push_back(c);
-                    src[(size_t) c] = -1 - slot;
+                    if (native_q8) {
+                        chunk_k2_slot[(size_t) c] = slot;
+                    } else {
+                        chunk_blocks[(size_t) c] = slot;
+                    }
                 }
             }
 
             ScopedGpuDevice guard(s_gpu);
+            if (!fused_ws_) fused_ws_ = kvflash_fused_ws_new();
             bool copy_ok = true;
-            if (!upload_chunks.empty()) {
+            void * k2_dev = nullptr;
+            std::string why;
+
+            if (!upload_chunks.empty() && native_q8) {
+                const size_t q8_row = ggml_row_size(GGML_TYPE_Q8_0, head_dim_);
+                const size_t q8_seg = (size_t) ct * q8_row;
+                const size_t q8_chunk = (size_t) n_global_ * (size_t) n_head_kv_ * q8_seg;
+                const size_t n_up = upload_chunks.size();
+                std::vector<uint8_t> flat_q8;
+                std::vector<const uint8_t *> host_ptrs(n_up, nullptr);
+                std::vector<int32_t> dst_slots(n_up, 0);
+                try {
+                    flat_q8.resize(n_up * q8_chunk);
+                } catch (const std::bad_alloc &) {
+                    copy_ok = false;
+                }
+                for (size_t u = 0; copy_ok && u < n_up; ++u) {
+                    const int c = upload_chunks[u];
+                    const bool from_t0 = (!tier0_stage_idx.empty() && tier0_stage_idx[(size_t) c] >= 0);
+                    uint8_t * chunk_dst = flat_q8.data() + u * q8_chunk;
+                    host_ptrs[u] = chunk_dst;
+                    dst_slots[u] = (int32_t) u;
+                    for (int l = 0; l < n_global_; ++l) {
+                        for (int h = 0; h < n_head_kv_; ++h) {
+                            const uint8_t * raw = from_t0
+                                ? (tier0_host_stage.data() + (size_t) tier0_stage_idx[(size_t) c] * chunk_k_bytes +
+                                   ((size_t) l * n_head_kv_ + h) * k_seg)
+                                : pager_->host_k_seg(c, l, h);
+                            if (!raw) { copy_ok = false; break; }
+                            std::memcpy(chunk_dst + ((size_t) l * (size_t) n_head_kv_ + (size_t) h) * q8_seg,
+                                        raw, q8_seg);
+                        }
+                        if (!copy_ok) break;
+                    }
+                }
+                if (copy_ok) {
+                    const size_t k2_bytes = n_up * kvflash_k2_chunk_bytes(n_global_, n_head_kv_, ct, head_dim_);
+                    k2_dev = kvflash_k2_device_alloc(k2_bytes, &why);
+                    if (!k2_dev) {
+                        copy_ok = false;
+                    } else if (!kvflash_k2_quantize_flat_q8(
+                                   fused_ws_, n_global_, n_head_kv_, head_dim_, ct,
+                                   host_ptrs, dst_slots, k2_dev, &why)) {
+                        copy_ok = false;
+                    }
+                }
+            } else if (!upload_chunks.empty()) {
                 const int need_cap = (int) upload_chunks.size();
                 if (!score_copy_buf_ || score_copy_cap_ < need_cap || score_copy_gpu_ != s_gpu ||
                     (int) score_copy_k_.size() != n_global_) {
@@ -778,12 +830,8 @@ bool Inkling2KvFlash::score_sealed_chunks(
                 if (copy_ok) {
                     const size_t q8_row = ggml_row_size(GGML_TYPE_Q8_0, head_dim_);
                     const size_t q8_seg = (size_t) ct * q8_row;
-                    std::vector<float> tmp_f32;
-                    std::vector<uint8_t> tmp_q8;
-                    if (!native_q8) {
-                        tmp_f32.resize((size_t) ct * head_dim_);
-                        tmp_q8.resize(q8_seg);
-                    }
+                    std::vector<float> tmp_f32((size_t) ct * head_dim_);
+                    std::vector<uint8_t> tmp_q8(q8_seg);
                     for (size_t u = 0; u < upload_chunks.size(); ++u) {
                         const int c = upload_chunks[u];
                         const bool from_t0 = (!tier0_stage_idx.empty() && tier0_stage_idx[(size_t) c] >= 0);
@@ -796,22 +844,18 @@ bool Inkling2KvFlash::score_sealed_chunks(
                                        ((size_t) l * n_head_kv_ + h) * k_seg)
                                     : pager_->host_k_seg(c, l, h);
                                 if (!raw) { copy_ok = false; break; }
-                                const uint8_t * src_q8 = raw;
-                                if (!native_q8) {
-                                    const float * fsrc = nullptr;
-                                    if (kt == GGML_TYPE_F32) {
-                                        fsrc = reinterpret_cast<const float *>(raw);
-                                    } else {
-                                        tt->to_float(raw, tmp_f32.data(), (int64_t) ct * head_dim_);
-                                        fsrc = tmp_f32.data();
-                                    }
-                                    for (int t = 0; t < ct; ++t) {
-                                        ggml_quantize_chunk(GGML_TYPE_Q8_0, fsrc + (size_t) t * head_dim_,
-                                                            tmp_q8.data() + (size_t) t * q8_row, 0, 1, head_dim_, nullptr);
-                                    }
-                                    src_q8 = tmp_q8.data();
+                                const float * fsrc = nullptr;
+                                if (kt == GGML_TYPE_F32) {
+                                    fsrc = reinterpret_cast<const float *>(raw);
+                                } else {
+                                    tt->to_float(raw, tmp_f32.data(), (int64_t) ct * head_dim_);
+                                    fsrc = tmp_f32.data();
                                 }
-                                ggml_backend_tensor_set(ck, src_q8, dst_base + (size_t) h * ck->nb[2], q8_seg);
+                                for (int t = 0; t < ct; ++t) {
+                                    ggml_quantize_chunk(GGML_TYPE_Q8_0, fsrc + (size_t) t * head_dim_,
+                                                        tmp_q8.data() + (size_t) t * q8_row, 0, 1, head_dim_, nullptr);
+                                }
+                                ggml_backend_tensor_set(ck, tmp_q8.data(), dst_base + (size_t) h * ck->nb[2], q8_seg);
                             }
                             if (!copy_ok) break;
                         }
@@ -821,25 +865,19 @@ bool Inkling2KvFlash::score_sealed_chunks(
             }
 
             if (copy_ok) {
-                if (!fused_ws_) fused_ws_ = kvflash_fused_ws_new();
                 const int nblk = head_dim_ / 32;
                 std::vector<int8_t> q8((size_t) nq * n_planes * head_dim_);
                 std::vector<float>  qd((size_t) nq * n_planes * nblk);
+                std::vector<float>  qsum((size_t) nq * n_planes * nblk);
                 for (int i = 0; i < nq; ++i) {
                     const float * qi = qs[(size_t) i];
                     for (int x = 0; x < n_planes; ++x) {
-                        const float * row_f = qi + (size_t) x * head_dim_;
-                        int8_t * dst_q = q8.data() + ((size_t) i * n_planes + x) * head_dim_;
-                        float  * dst_d = qd.data() + ((size_t) i * n_planes + x) * nblk;
-                        for (int b = 0; b < nblk; ++b) {
-                            float amax = 0.0f;
-                            for (int j = 0; j < 32; ++j) amax = std::max(amax, std::fabs(row_f[b * 32 + j]));
-                            const float d_inv = amax > 0.0f ? 127.0f / amax : 0.0f;
-                            dst_d[b] = amax > 0.0f ? 1.0f / d_inv : 0.0f;
-                            for (int j = 0; j < 32; ++j) {
-                                dst_q[b * 32 + j] = amax > 0.0f ? (int8_t) std::round(row_f[b * 32 + j] * d_inv) : 0;
-                            }
-                        }
+                        const size_t row = (size_t) i * (size_t) n_planes + (size_t) x;
+                        kvflash_quantize_q8_1_with_sum(
+                            qi + (size_t) x * (size_t) head_dim_, head_dim_,
+                            q8.data() + row * (size_t) head_dim_,
+                            qd.data() + row * (size_t) nblk,
+                            qsum.data() + row * (size_t) nblk);
                     }
                 }
 
@@ -847,30 +885,26 @@ bool Inkling2KvFlash::score_sealed_chunks(
                 g.L = n_global_; g.HK = n_head_kv_; g.Hq = n_head_q_;
                 g.D = head_dim_; g.ct = ct; g.C = sealed_chunks; g.nq = nq; g.impl = 0;
 
-                KvFlashFusedK fk;
+                KvFlashFusedPagedK fk;
                 fk.pool.resize((size_t) n_global_);
                 for (int l = 0; l < n_global_; ++l) {
                     fk.pool[(size_t) l] = static_cast<const uint8_t *>(
                         native_q8 ? pool_k[(size_t) l]->data : score_copy_k_[(size_t) l]->data);
                 }
                 fk.pool_nb2 = native_q8 ? pool_k[0]->nb[2] : score_copy_k_[0]->nb[2];
-                if (!upload_chunks.empty()) {
-                    fk.copy.resize((size_t) n_global_);
-                    for (int l = 0; l < n_global_; ++l) {
-                        fk.copy[(size_t) l] = static_cast<const uint8_t *>(score_copy_k_[(size_t) l]->data);
-                    }
-                    fk.copy_nb2 = score_copy_k_[0]->nb[2];
-                }
-                fk.src = std::move(src);
+                fk.block_size = ct;
+                fk.k2_dev = k2_dev;
+                fk.chunk_k2_slot = std::move(chunk_k2_slot);
+                fk.chunk_blocks = std::move(chunk_blocks);
 
                 std::vector<float> out_mean((size_t) nq * sealed_chunks, 0.0f);
                 std::vector<float> out_top((size_t) nq * sealed_chunks, 0.0f);
                 std::vector<float> out_max((size_t) nq * sealed_chunks, 0.0f);
                 KvFlashFusedTiming ftm;
-                std::string why;
                 constexpr size_t kMaxPartialBytes = 128ULL << 20;
-                if (kvflash_fused_run(fused_ws_, g, fk, q8.data(), qd.data(), kMaxPartialBytes,
-                                      out_mean.data(), out_top.data(), out_max.data(), &ftm, &why)) {
+                if (kvflash_fused_run_paged(fused_ws_, g, fk, q8.data(), qd.data(), qsum.data(),
+                                            kMaxPartialBytes, out_mean.data(), out_top.data(),
+                                            out_max.data(), &ftm, &why)) {
                     out_chunk_scores.assign((size_t) sealed_chunks, 0.0f);
                     for (int i = 0; i < nq; ++i) {
                         const float * row = out_top.data() + (size_t) i * sealed_chunks;
@@ -891,6 +925,7 @@ bool Inkling2KvFlash::score_sealed_chunks(
                     std::fprintf(stderr, "[inkling2-kvflash] fused gpu scorer fallback to CPU: %s\n", why.c_str());
                 }
             }
+            if (k2_dev) kvflash_k2_device_free(k2_dev);
             // Release transient scorer GPU buffers immediately so multi-slot concurrency
             // does not pin O(N_slots * sealed_chunks) VRAM on the target GPU.
             reset_scorer_();
