@@ -28593,6 +28593,8 @@ TEST_CASE(ServerUnitFixture, test_scheduler_ready_waiter_wave_coalescing) {
 
 struct PrefixSnapshotEngine final : BatchEngine {
     int max_restorable_tokens = 0;
+    bool image_prefix_keys = false;
+    bool supports_image_prefix_keys() const override { return image_prefix_keys; }
     bool prefix_checkpoint_restorable(PrefixStoreRef ref) const override {
         return max_restorable_tokens <= 0 || ref.tokens <= max_restorable_tokens;
     }
@@ -28682,6 +28684,108 @@ TEST_CASE(ServerUnitFixture, test_vision_text_head_prefix_bound) {
         TEST_ASSERT(!vp2.plan.capture.valid());
     }
 
+    unlink(path.c_str());
+}
+
+TEST_CASE(ServerUnitFixture, test_image_prefix_key_cache_isolation_and_no_pin) {
+    const std::string path = write_deepseek_marker_tokenizer_fixture();
+    Tokenizer tokenizer;
+    TEST_ASSERT(tokenizer.load_from_gguf(path.c_str()));
+    const std::string dir = test_tmp_path("luce_test_image_prefix_key_cache").string();
+    rm_rf(dir);
+
+    auto backend = std::make_unique<DiskPayloadBackend>();
+    DiskPayloadBackend & raw_backend = *backend;
+    PrefixSnapshotEngine batch_engine;
+    batch_engine.image_prefix_keys = true;
+    TEST_ASSERT(batch_engine.supports_image_prefix_keys());
+
+    LuceEngine engine(std::move(backend));
+    ServerConfig cfg;
+    cfg.concurrent_prefix_cache = true;
+    cfg.disk_cache_dir = dir;
+    cfg.disk_cache_min_tokens = 1;
+    cfg.prefix_cache_cap = 8;
+    cfg.prefix_cache_max_bytes = 0;
+    HttpServer server(engine, tokenizer, cfg);
+    BackendCheckpoints checkpoints(raw_backend);
+    EngineCheckpoints engine_checkpoints(batch_engine, checkpoints);
+    KvCache & kv = SchedulerTestHarness::kv_cache(server);
+    kv.attach_engine(engine_checkpoints);
+    PrefixCache & pc = SchedulerTestHarness::prefix_cache(server);
+
+    // Shared text head (ends with the user marker, token 3: a boundary).
+    std::vector<int32_t> head(120, 10);
+    head.front() = 1;
+    head.back() = 3;
+    // Image keys end with the assistant marker (token 4: a boundary at the
+    // cut), so consider_pin reaches the synthetic-ID check on them.
+    std::vector<int32_t> key_a = head;
+    for (int i = 0; i < 8; ++i) key_a.push_back(-1001 - i);
+    key_a.push_back(42);
+    key_a.push_back(43);
+    key_a.push_back(4);
+    std::vector<int32_t> key_b = head;
+    for (int i = 0; i < 8; ++i) key_b.push_back(-2001 - i);
+    key_b.push_back(42);
+    key_b.push_back(43);
+    key_b.push_back(4);
+    // Pure-text control: identical shape, no negative IDs.
+    std::vector<int32_t> text_key = head;
+    text_key.push_back(42);
+    text_key.push_back(43);
+    text_key.push_back(4);
+
+    // Seed protected entries from a longer capturing prompt, so each entry
+    // has capture_len past its cut and a disk key: the setup consider_pin
+    // needs before the synthetic-ID check can matter.
+    auto seed = [&](int slot, const std::vector<int32_t> & key) {
+        std::vector<int32_t> full = key;
+        full.push_back(20);
+        full.push_back(4);
+        raw_backend.slots[slot] = DiskPayloadBackend::make((int)key.size());
+        pc.confirm_inline_snap(slot, (int)key.size(), full, /*protect=*/true,
+                               (int)key.size() * 16);
+        pc.set_disk_key(slot, (int)key.size());
+    };
+    seed(0, head);
+    seed(1, key_a);
+    seed(2, text_key);
+
+    // 1) Follow-up turn for image A gets full post-image hit.
+    std::vector<int32_t> next_a = key_a;
+    next_a.push_back(99);
+    TEST_ASSERT(pc.fast_cached_prefix_len(next_a) == (int)key_a.size());
+
+    // 2) Same-length prompt with image B ONLY matches the shared text head.
+    std::vector<int32_t> next_b = key_b;
+    next_b.push_back(99);
+    TEST_ASSERT(pc.fast_cached_prefix_len(next_b) == (int)head.size());
+
+    // 3) Synthetic negative-ID entries are RAM-only and never pinned. Plan
+    // the real restore, then report it through kv.restored() (consider_pin),
+    // for the synthetic entry and for the pure-text control.
+    auto restore_and_pin = [&](const std::vector<int32_t> & prompt, int expected_slot) {
+        KvPlanQuery q;
+        q.prompt = &prompt;
+        q.request_id = "image-key-test";
+        KvPlan plan;
+        TEST_ASSERT(kv.plan(q, plan) == KvCache::PlanStatus::ready);
+        TEST_ASSERT(plan.restore_slot == expected_slot);
+        TEST_ASSERT(plan.plan.restore.valid());
+        PrefixStoreAdmission adm;
+        adm.restored = plan.plan.restore;
+        kv.restored(plan, adm, prompt, "test-client");
+        plan.capture.cancel();
+    };
+    restore_and_pin(next_a, 1);
+    TEST_ASSERT(!pc.pinned(1));
+    std::vector<int32_t> next_text = text_key;
+    next_text.push_back(99);
+    restore_and_pin(next_text, 2);
+    TEST_ASSERT(pc.pinned(2));
+
+    rm_rf(dir);
     unlink(path.c_str());
 }
 
