@@ -708,6 +708,7 @@ static std::string encode_gpt2_bpe(const std::string & text) {
 // comes up.
 static void bpe_merge_symbols(std::vector<std::string> & symbols,
                               const std::unordered_map<std::string, int> & merge_rank) {
+    if (symbols.size() < 2) return;
     const uint32_t n = static_cast<uint32_t>(symbols.size());
     const uint32_t none = std::numeric_limits<uint32_t>::max();
 
@@ -754,6 +755,7 @@ static void bpe_merge_symbols(std::vector<std::string> & symbols,
         if (right == none || version[right] != best.right_version) continue;
 
         symbols[best.left] += symbols[right];
+        std::string().swap(symbols[right]);
         ++version[best.left];
         ++version[right];
         next[best.left] = next[right];
