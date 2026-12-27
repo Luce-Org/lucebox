@@ -225,8 +225,15 @@ if [ -z "$PROBE" ] || [ "$GPU_COUNT" = 0 ]; then
     warn "No GPU visible to luce_server. CUDA: --gpus all. ROCm: --device /dev/kfd --device /dev/dri --group-add video --group-add render."
 fi
 
-# A --profile in the arguments replaces LUCE_PROFILE; luce_server takes one.
-PROFILE_ARG="$(arg_value --profile "${ALL_ARGS[@]}")"
+# The positional target owns the flags before the first --model.
+PRIMARY_ARGS=()
+for arg in "${ALL_ARGS[@]}"; do
+    [ "$arg" = --model ] && break
+    PRIMARY_ARGS+=("$arg")
+done
+
+# An explicit profile for the first model overrides LUCE_PROFILE.
+PROFILE_ARG="$(arg_value --profile "${PRIMARY_ARGS[@]}")"
 PROFILE="${PROFILE_ARG:-${LUCE_PROFILE:-}}"
 # Without one, luce_server applies the model card's default profile to a model
 # served alone when the GPUs it was qualified on come first (the probe names
@@ -241,10 +248,10 @@ fi
 # the auto choice. A profile may name its own device, so with a profile only an
 # explicit one is known here. Multi-device placements (--target-devices) keep
 # the server's own defaults and are reported as given.
-TARGET_DEVICES="$(arg_value --target-devices "${ALL_ARGS[@]}")"
+TARGET_DEVICES="$(arg_value --target-devices "${PRIMARY_ARGS[@]}")"
 USED_DEVICE=""
 if [ -z "$TARGET_DEVICES" ]; then
-    USED_DEVICE="$(arg_value --target-device "${ALL_ARGS[@]}")"
+    USED_DEVICE="$(arg_value --target-device "${PRIMARY_ARGS[@]}")"
     if [ -z "$USED_DEVICE" ] && [ "$LUCE_TARGET_DEVICE" != auto ]; then
         USED_DEVICE="$LUCE_TARGET_DEVICE"
     fi
@@ -265,8 +272,8 @@ fi
 # DeepSeek V4 serves concurrent requests (paged attention) autoregressively,
 # so it takes no drafter there.
 PAGED=0
-CONCURRENCY="$(arg_value --max-concurrency "${ALL_ARGS[@]}")"
-if has_arg --paged-attention "${ALL_ARGS[@]}" || [ "${CONCURRENCY:-1}" -gt 1 ] 2>/dev/null; then
+CONCURRENCY="$(arg_value --max-concurrency "${PRIMARY_ARGS[@]}")"
+if has_arg --paged-attention "${PRIMARY_ARGS[@]}" || [ "${CONCURRENCY:-1}" -gt 1 ] 2>/dev/null; then
     PAGED=1
 fi
 
@@ -274,7 +281,7 @@ fi
 # Only when the operator set neither LUCE_MAX_CTX nor a profile: a profile's
 # --max-ctx is part of its qualified configuration. An explicit --max-ctx flag
 # still gets the memory-based draft settings, but its context is the one used.
-MAX_CTX_ARG="$(arg_value --max-ctx "${ALL_ARGS[@]}")"
+MAX_CTX_ARG="$(arg_value --max-ctx "${PRIMARY_ARGS[@]}")"
 LAZY_EXPLICIT="${LUCE_LAZY:-}"
 GPU_GB=$((GPU_MIB / 1024))
 if [ -z "${LUCE_MAX_CTX:-}" ] && [ -z "$APPLIED_PROFILE" ] && [ "$GPU_GB" -gt 0 ]; then
@@ -332,22 +339,20 @@ fi
 [ -z "${LUCE_PREFILL_MODE:-}" ] || die "LUCE_PREFILL_MODE was replaced by LUCE_PFLASH=on|off|auto"
 
 # Operator flags for the primary target override environment values.
-# luce_server starts a new model block at each --model.
 PFLASH_MODE="$LUCE_PFLASH"
 PREFILL_DRAFTER="${LUCE_PREFILL_DRAFTER:-}"
 PFLASH_FROM_CLI=0
 PREFILL_DRAFTER_FROM_CLI=0
-for ((i = 0; i < ${#ALL_ARGS[@]}; i++)); do
-    case "${ALL_ARGS[i]}" in
-        --model) break ;;
+for ((i = 0; i < ${#PRIMARY_ARGS[@]}; i++)); do
+    case "${PRIMARY_ARGS[i]}" in
         --pflash)
-            PFLASH_MODE="${ALL_ARGS[++i]-}"
+            PFLASH_MODE="${PRIMARY_ARGS[++i]-}"
             PFLASH_FROM_CLI=1 ;;
         --pflash=*)
-            PFLASH_MODE="${ALL_ARGS[i]#*=}"
+            PFLASH_MODE="${PRIMARY_ARGS[i]#*=}"
             PFLASH_FROM_CLI=1 ;;
         --prefill-drafter)
-            PREFILL_DRAFTER="${ALL_ARGS[++i]-}"
+            PREFILL_DRAFTER="${PRIMARY_ARGS[++i]-}"
             PREFILL_DRAFTER_FROM_CLI=1 ;;
     esac
 done

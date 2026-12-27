@@ -206,6 +206,24 @@ has_pair "$out" --profile none || fail "--profile none not forwarded"
 out="$(run_entrypoint FAKE_PROBE="$LUCEBOX_QWEN38" -- --model /models/second.gguf)"
 has_flag "$out" --max-ctx || fail "the default profile is assumed for a launch of two models"
 
+# A second model has its own device, context and concurrency settings.
+out="$(run_entrypoint FAKE_PROBE="$DUAL_AMD_DS4" LUCE_MAX_CTX=65536 LUCE_DRAFT="$TMP_DIR/drafts" \
+    -- serve --target-device hip:0 --model second.gguf --target-device hip:1 --max-ctx 4096 --max-concurrency 4)"
+primary_args="$(sed '/^SERVER_ARG=--model$/,$d' <<<"$out")"
+secondary_args="$(sed -n '/^SERVER_ARG=--model$/,$p' <<<"$out")"
+has_pair "$primary_args" --target-device hip:0 || fail "first model lost its device"
+has_pair "$primary_args" --max-ctx 65536 || fail "second model dropped the first model's context"
+has_flag "$primary_args" --draft || fail "second model's concurrency disabled the first model's draft"
+grep -q "device=hip:0 max_ctx=65536" "$TMP_DIR/stderr" || fail "startup log describes the second model"
+has_pair "$secondary_args" --target-device hip:1 || fail "second model lost its device"
+has_pair "$secondary_args" --max-ctx 4096 || fail "second model lost its context"
+has_pair "$secondary_args" --max-concurrency 4 || fail "second model lost its concurrency"
+
+out="$(run_entrypoint LUCE_PROFILE=ds4-strix LUCE_ARGS="--model second.gguf" -- --profile none)"
+primary_args="$(sed '/^SERVER_ARG=--model$/,$d' <<<"$out")"
+has_pair "$primary_args" --profile ds4-strix || fail "second model replaced the first model's profile"
+has_pair "$out" --profile none || fail "second model lost its profile"
+
 # ── drafts follow the target architecture ──────────────────────────────────
 out="$(run_entrypoint FAKE_PROBE="$DUAL_AMD_DS4" LUCE_DRAFT="$TMP_DIR/drafts" --)"
 [ "$(last_value "$out" --draft)" = "$TMP_DIR/drafts/DeepSeek-V4-Flash-DSpark-draft.gguf" ] ||
