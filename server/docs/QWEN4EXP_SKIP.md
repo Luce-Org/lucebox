@@ -10,15 +10,16 @@ Use [Qwen3.8-Flash-Next and its MTP sidecar](QWEN4EXP.md). For example, on a
 compatible ROCm machine with both files already available, run
 
 ```bash
-LUCE_QWEN4EXP_SKIP_THRESHOLD=0.99 LUCE_QWEN4EXP_SKIP_MAX=2 \
-  server/build-hip/luce_server "$MODEL" --draft "$MTP" \
-  --host 127.0.0.1 --max-concurrency 1 --verify-width 4
+server/build-hip/luce_server "$MODEL" --draft "$MTP" \
+  --host 127.0.0.1 --max-concurrency 1 --verify-width 4 \
+  --mtp-skip-threshold 0.99 --mtp-skip-max 2
 ```
 
-- Unset `LUCE_QWEN4EXP_SKIP_THRESHOLD` and restart to restore exact decoding.
+- Omit both `--mtp-skip-threshold` and `--mtp-skip-max` to restore exact decoding.
   A threshold in `(0, 1]` enables the experiment. Even 1 can match rounded scores.
-- `LUCE_QWEN4EXP_SKIP_MAX` is a positive integer, default 2. Invalid settings
-  disable skipping. For fixed width `W` (2 through 7 including the seed), the
+- `--mtp-skip-max` is a positive integer, default 2. An invalid threshold or
+  cap, or a cap without a threshold, fails startup. For fixed width `W`
+  (2 through 7 including the seed), the
   effective maximum is `min(max, W - 1, 8 - W)`, at most three tokens. It also
   shrinks to fit the remaining context and output budget.
 - Only text requests with one slot and the device greedy path qualify. Sampling, penalties
@@ -104,7 +105,7 @@ export MTP=/data/flash/MTP/mtp.gguf
 export CASES=/data/eval/gsm8k-test.jsonl
 export RUN="$HOME/luce-mtp-$(git rev-parse --short HEAD)-$(date -u +%Y%m%dT%H%M%SZ)"
 mkdir "$RUN"
-unset LUCE_QWEN4EXP_SKIP_THRESHOLD LUCE_QWEN4EXP_SKIP_MAX LUCE_QWEN4EXP_MTP_STATS
+unset LUCE_QWEN4EXP_MTP_STATS
 unset LUCE_GPU_ARGMAX LUCE_QWEN4EXP_LOOKUP
 unset LUCE_KVFLASH LUCE_Q4_INDEXER_RECALL
 cmake -S server -B server/build-hip -DCMAKE_BUILD_TYPE=Release \
