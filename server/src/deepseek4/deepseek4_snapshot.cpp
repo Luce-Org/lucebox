@@ -334,8 +334,8 @@ bool deepseek4_snapshot_declare_at(ggml_context * ctx,
             ? compress_ratios[(size_t) il] : 0;
         layer.n_comp = layer.comp_kv && ratio > 0
             ? (int) std::min<int64_t>(at.cur_pos / ratio, layer.comp_kv->ne[1]) : 0;
-        layer.n_index_comp = layer.index_comp_kv && ratio == 4
-            ? (int) std::min<int64_t>(at.cur_pos / 4, layer.index_comp_kv->ne[1]) : 0;
+        layer.n_index_comp = layer.index_comp_kv && ratio > 0
+            ? (int) std::min<int64_t>(at.cur_pos / ratio, layer.index_comp_kv->ne[1]) : 0;
     }
     return deepseek4_snapshot_declare(ctx, at, name_prefix, aux, out);
 }

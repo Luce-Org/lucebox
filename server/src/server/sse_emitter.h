@@ -15,6 +15,7 @@
 #include <functional>
 #include <optional>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace luce::common {
@@ -105,6 +106,12 @@ public:
         openai_include_usage_ = include_usage;
     }
 
+    // A stripped-Laguna zero-argument call is just the bare declared tool
+    // name (the <tool_call> wrapper is a special token removed before the
+    // emitter). Enable for that model family only; otherwise a plain reply
+    // equal to a tool name must remain text.
+    void set_bare_tool_name_call(bool on) { bare_tool_name_call_ = on; }
+
     // Emit the initial SSE events (role delta, message_start, etc.)
     // Returns the formatted SSE strings to send.
     std::vector<std::string> emit_start();
@@ -119,6 +126,17 @@ public:
     // ordinary pieces stay text, as the codec shows them in a message
     // (RenderedPrompt::markup). A buffered tool call still splits on the text.
     void set_think_tags_are_tokens(bool on) { think_tags_are_tokens_ = on; }
+
+    // The architecture's raw thinking-boundary tokens (NemoChonk's
+    // "[THINK]" / "[/THINK]" control tokens). classify_generated_token maps
+    // them to the canonical <think> / </think> form; the raw strings also let
+    // a marker split across text pieces still switch modes.
+    void set_think_token_markers(std::string open, std::string close) {
+        think_open_marker_ = std::move(open);
+        think_close_marker_ = std::move(close);
+    }
+    const std::string & think_open_marker() const { return think_open_marker_; }
+    const std::string & think_close_marker() const { return think_close_marker_; }
 
     // Flush remaining buffered content and emit final events.
     // `completion_tokens` is the total token count. `timings`, when
@@ -222,9 +240,20 @@ public:
         const std::string & piece_text,
         std::string & out_text);
 
+    // Muse Glimmer turn envelope: the model generates
+    // "start|>assistant to=<recipient><|message|>" as ordinary text tokens
+    // (only the "...|>" specials are single tokens). When the Muse Glimmer
+    // codec is active, this strips the envelope: the recipient header and
+    // "message|>" open a turn, "eot|>" / "eom|>" close it. Returns 0 when not
+    // Muse protocol, 1 to skip, 2 to emit `out_text` as content, 3 to emit a
+    // thinking-boundary tag.
+    int consume_muse_envelope_token(const std::string & raw_token,
+                                    const std::string & piece_text,
+                                    std::string & out_text);
+
     // Read tool calls with the chat codec's parser (the reverse of its
     // template) before the heuristic one. Null: the heuristic parser only.
-    void set_chat_codec(const ChatCodec * codec) { chat_codec_ = codec; }
+    void set_chat_codec(const ChatCodec * codec);
 
     // Forget an open suppressed block before the same tokens are classified
     // again from the start (the non-streaming replay).
@@ -233,6 +262,10 @@ public:
         suppress_inkling_tool_ = false;
         inkling_header_ = false;
         inkling_header_name_.clear();
+        muse_envelope_ = MuseEnvelope::kNone;
+        muse_envelope_recipient_.clear();
+        muse_envelope_header_.clear();
+        muse_envelope_stage_ = 0;
     }
 
 private:
@@ -285,8 +318,15 @@ private:
 
     // Run the state machine over window_.
     void run_window(std::vector<std::string> & out);
-    // Where `tag` is spelled in window_, when the text form switches modes.
-    size_t find_text_tag(const char * tag) const;
+    // Position and byte length of the first text thinking marker in window_
+    // (canonical form when text tags switch modes, plus the architecture's
+    // configured raw marker strings). npos, 0 when none.
+    std::pair<size_t, size_t> find_text_think_tag(const char * canonical,
+                                                  size_t canonical_len,
+                                                  const std::string & raw_marker) const;
+    std::pair<size_t, size_t> find_text_think_open() const;
+    std::pair<size_t, size_t> find_text_think_close() const;
+    size_t think_marker_holdback() const;
     // A thinking-boundary token (`tag`), after the held-back text `before`.
     void take_think_tag(std::vector<std::string> & out, const std::string & before, const std::string & tag);
 
@@ -308,6 +348,9 @@ private:
 
     StreamMode   mode_;
     bool         think_tags_are_tokens_ = false;
+    std::string  think_open_marker_;
+    std::string  think_close_marker_;
+    bool         bare_tool_name_call_ = false;
     bool         tool_from_reasoning_ = false;
     bool         tool_buffer_in_reasoning_ = false;
     size_t       reasoning_think_close_pos_ = std::string::npos;
@@ -315,6 +358,12 @@ private:
     bool         suppress_inkling_tool_ = false;
     bool         inkling_header_ = false;
     std::string  inkling_header_name_;
+    // Muse Glimmer envelope state (only active with the muse-glimmer codec).
+    enum class MuseEnvelope { kNone, kHeader, kBody };
+    MuseEnvelope muse_envelope_ = MuseEnvelope::kNone;
+    std::string  muse_envelope_recipient_;
+    std::string  muse_envelope_header_;
+    int          muse_envelope_stage_ = 0;
     std::string  window_;           // holdback buffer
     // Incomplete trailing UTF-8 bytes from the previous token piece.
     // BPE tokens can split a multi-byte codepoint (emoji arrive as two
@@ -434,6 +483,12 @@ private:
     int              inc_call_idx_ = 0;
     bool             inc_truncated_call_ = false;
     IncToolStateData inc_;
+
+    // Codec-scoped tool-call openers (e.g. NemoChonk's "[TOOL_CALLS]") that
+    // are not part of the generic XML opener table.
+    std::vector<std::string> codec_extra_tool_openers_;
+    bool find_tool_start(const std::string & text, size_t & pos) const;
+    size_t tool_holdback() const;
 
     // Longest tool/reasoning opener minus one, retained so an opener split
     // across streamed tokens is still recognized on the next token.

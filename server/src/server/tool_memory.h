@@ -12,6 +12,7 @@
 #include <list>
 #include <mutex>
 #include <string>
+#include <string_view>
 #include <unordered_map>
 #include <vector>
 
@@ -25,18 +26,17 @@ public:
     explicit ToolMemory(size_t max_entries = 50000,
                         size_t max_bytes = 64 * 1024 * 1024);
 
-    // Remember the raw text associated with a set of tool call IDs.
+    // Remember one assistant turn. Its IDs must be nonempty and distinct.
     void remember(const std::vector<std::string> & call_ids,
                   const std::string & raw_text);
 
-    // Look up the raw text for a set of tool call IDs.
-    // Returns empty string if not all IDs map to the same block.
+    // Only the complete sequence of calls, in the generated order, can
+    // replay the raw text. Otherwise the caller renders its own history.
     std::string lookup(const std::vector<std::string> & call_ids);
 
     bool disabled() const { return max_entries_ == 0 || max_bytes_ == 0; }
 
-    // Snapshot for /props. Two successive reads under the same thread,
-    // matching the Python implementation's "may tear by one entry" semantics.
+    // /props counts call IDs as entries and the bytes of IDs and raw text.
     struct Stats {
         size_t max_entries;
         size_t max_bytes;
@@ -50,27 +50,21 @@ public:
 
 private:
     mutable std::mutex mu_;
-    struct Block {
-        size_t      size_bytes;
-        size_t      refs = 0;
+    struct Turn {
+        std::vector<std::string> ids;
+        std::string text;
     };
 
-    void touch(const std::string & call_id);
-    void prune();
-    void drop_entry(const std::string & call_id);
+    void drop(std::list<Turn>::iterator turn);
 
     size_t max_entries_;
     size_t max_bytes_;
     size_t total_bytes_ = 0;
 
-    // Block storage: keyed by raw_text content
-    std::unordered_map<std::string, Block> blocks_;
-    // call_id → raw_text (the key into blocks_)
-    std::unordered_map<std::string, std::string> by_id_;
-    // LRU order: front = oldest, back = newest
-    std::list<std::string> lru_;
-    // call_id → iterator in lru_ for O(1) move-to-back
-    std::unordered_map<std::string, std::list<std::string>::iterator> lru_map_;
+    // Views point into the list's immutable IDs. Splicing a turn keeps
+    // those strings in place; drop() removes the views before the turn.
+    std::list<Turn> lru_;  // front: oldest
+    std::unordered_map<std::string_view, std::list<Turn>::iterator> by_id_;
 };
 
 }  // namespace luce::common

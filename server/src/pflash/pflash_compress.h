@@ -1,7 +1,7 @@
 // PFlash scoring pipeline glue: everything between per-token scores and the
 // compressed id list.
 //
-//   - env_int / env_float      process knobs used across the drafter
+//   - env_int                  process knobs used across the drafter
 //   - count_nonfinite_scores   score post-processing helper
 //   - PFlashTraceFields / write_compression_trace
 //                              JSONL compression trace (PFLASH_TRACE_PATH)
@@ -23,7 +23,6 @@
 namespace luce::common {
 
 int env_int(const char * name, int fallback);
-float env_float(const char * name, float def);
 void force_chunk_neighborhood(std::vector<uint8_t> & forced, int n_chunks,
                               int chunk, int radius);
 

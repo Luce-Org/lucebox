@@ -221,6 +221,7 @@ public:
         std::array<uint8_t, 16> salt{};  // the identity salt it was written with
         uint32_t    token_count = 0;
         uint32_t    cur_pos     = 0;
+        uint64_t    payload_bytes = 0;
         uint64_t    file_size   = 0;
         uint64_t    last_used   = 0;
         bool        pinned      = false;  // DISK_CACHE_PINNED_BIT

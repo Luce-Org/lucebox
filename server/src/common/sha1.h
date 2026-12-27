@@ -6,9 +6,9 @@
 
 #pragma once
 
+#include <cstddef>
 #include <cstdint>
 #include <cstring>
-#include <vector>
 
 namespace luce::common {
 
@@ -20,23 +20,13 @@ inline void sha1_hash(const void * data, size_t len, uint8_t out[20]) {
     uint32_t h0 = 0x67452301, h1 = 0xEFCDAB89, h2 = 0x98BADCFE,
              h3 = 0x10325476, h4 = 0xC3D2E1F0;
 
-    size_t new_len = len + 1;
-    while (new_len % 64 != 56) new_len++;
-    std::vector<uint8_t> msg(new_len + 8, 0);
-    std::memcpy(msg.data(), data, len);
-    msg[len] = 0x80;
-    uint64_t bit_len = (uint64_t)len * 8;
-    for (int i = 0; i < 8; i++) {
-        msg[new_len + i] = (uint8_t)(bit_len >> (56 - 8 * i));
-    }
-
-    for (size_t offset = 0; offset < msg.size(); offset += 64) {
+    auto process_block = [&](const uint8_t * block) {
         uint32_t w[80];
         for (int i = 0; i < 16; i++) {
-            w[i] = ((uint32_t)msg[offset + 4*i]   << 24) |
-                   ((uint32_t)msg[offset + 4*i+1] << 16) |
-                   ((uint32_t)msg[offset + 4*i+2] <<  8) |
-                   ((uint32_t)msg[offset + 4*i+3]);
+            w[i] = ((uint32_t)block[4*i]   << 24) |
+                   ((uint32_t)block[4*i+1] << 16) |
+                   ((uint32_t)block[4*i+2] <<  8) |
+                   ((uint32_t)block[4*i+3]);
         }
         for (int i = 16; i < 80; i++) {
             w[i] = rotl(w[i-3] ^ w[i-8] ^ w[i-14] ^ w[i-16], 1);
@@ -53,6 +43,28 @@ inline void sha1_hash(const void * data, size_t len, uint8_t out[20]) {
             e = d; d = c; c = rotl(b, 30); b = a; a = temp;
         }
         h0 += a; h1 += b; h2 += c; h3 += d; h4 += e;
+    };
+
+    const uint8_t * ptr = static_cast<const uint8_t *>(data);
+    const size_t full_bytes = len & ~size_t{63};
+    for (size_t offset = 0; offset < full_bytes; offset += 64) {
+        process_block(ptr + offset);
+    }
+
+    uint8_t tail[128] = {};
+    const size_t rem = len - full_bytes;
+    if (rem > 0) {
+        std::memcpy(tail, ptr + full_bytes, rem);
+    }
+    tail[rem] = 0x80;
+    const size_t tail_len = (rem < 56) ? 64 : 128;
+    const uint64_t bit_len = static_cast<uint64_t>(len) * 8;
+    for (int i = 0; i < 8; i++) {
+        tail[tail_len - 8 + i] = static_cast<uint8_t>(bit_len >> (56 - 8 * i));
+    }
+    process_block(tail);
+    if (tail_len == 128) {
+        process_block(tail + 64);
     }
 
     auto store32 = [](uint8_t * p, uint32_t v) {

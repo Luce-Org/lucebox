@@ -17,6 +17,7 @@
 #include "api_adapters.h"
 
 #include "prompt_normalize.h"
+#include "tool_parser.h"
 
 #include <string_view>
 #include <unordered_map>
@@ -123,7 +124,7 @@ std::vector<ChatMessage> normalize_chat_messages(
 
     auto append_call = [](ChatMessage & message, std::vector<const json *> & arguments,
                           const json & function, std::string id, const char * argument_key) {
-        message.tool_calls.push_back({std::move(id), function.value("name", ""), {}});
+        message.tool_calls.push_back({std::move(id), tool_json_string(function, "name"), {}});
         const auto supplied = function.find(argument_key);
         arguments.push_back(supplied == function.end() ? nullptr : &*supplied);
     };
@@ -164,8 +165,10 @@ std::vector<ChatMessage> normalize_chat_messages(
                 const std::string item_type = m.value("type", "message");
                 if (item_type == "function_call") {
                     response_turn.role = "assistant";
+                    std::string call_id = tool_json_string(m, "call_id");
+                    if (call_id.empty()) call_id = tool_json_string(m, "id");
                     append_call(response_turn, response_arguments, m,
-                                m.value("call_id", m.value("id", "")), "arguments");
+                                std::move(call_id), "arguments");
                     continue;
                 }
                 if (item_type == "reasoning") {
@@ -206,8 +209,10 @@ std::vector<ChatMessage> normalize_chat_messages(
                     } else if (m.contains("output")) {
                         output = m["output"].dump();
                     }
+                    std::string call_id = tool_json_string(m, "call_id");
+                    if (call_id.empty()) call_id = tool_json_string(m, "id");
                     chat_msgs.push_back({"tool", std::move(output),
-                                         m.value("call_id", m.value("id", ""))});
+                                         std::move(call_id)});
                     continue;
                 }
                 // Other items (reasoning, item references, built-in tool
@@ -273,7 +278,7 @@ std::vector<ChatMessage> normalize_chat_messages(
                     if (!tc.is_object()) continue;
                     const auto function = tc.find("function");
                     if (function == tc.end() || !function->is_object()) continue;
-                    append_call(cm, arguments, *function, tc.value("id", ""), "arguments");
+                    append_call(cm, arguments, *function, tool_json_string(tc, "id"), "arguments");
                 }
             }
             if (anthropic_blocks && cm.role == "assistant") {
@@ -291,7 +296,7 @@ std::vector<ChatMessage> normalize_chat_messages(
                         // Reasoning the client sent but nobody can read: not the remembered one.
                         thinking_sent = true;
                     } else if (ptype == "tool_use") {
-                        append_call(cm, arguments, part, part.value("id", ""), "input");
+                        append_call(cm, arguments, part, tool_json_string(part, "id"), "input");
                     }
                 }
                 if (thinking_sent && !cm.reasoning_sent) {
@@ -328,8 +333,8 @@ std::vector<ChatMessage> normalize_chat_messages(
                 }
             }
             if (cm.role == "tool" || cm.role == "function") {
-                cm.tool_call_id = m.value("tool_call_id", "");
-                cm.tool_name = m.value("name", "");
+                cm.tool_call_id = tool_json_string(m, "tool_call_id");
+                cm.tool_name = tool_json_string(m, "name");
             }
             if (response_assistant) continue;
 
@@ -371,17 +376,32 @@ std::vector<ChatMessage> normalize_chat_messages(
 TokenDelivery classify_generated_token(
         Tokenizer & tokenizer, SseEmitter & emitter,
         int32_t token, std::string & text) {
+    const std::string & raw = tokenizer.raw_token(token);
+    // Decode once and reuse below; the Muse block needs the piece too.
+    const std::string piece = tokenizer.token_text(token);
+
+    // Muse Glimmer turn envelope (only with the muse-glimmer codec).
+    // Match on raw_token: token_text() decodes BPE/SentencePiece and can
+    // return an empty or altered piece for control-shaped tokens. Run this
+    // before the EOS check so a closing < |eot|> that is also the EOS id
+    // still closes an open reasoning block.
+    {
+        const int muse = emitter.consume_muse_envelope_token(raw, piece, text);
+        if (muse == 1) return TokenDelivery::kSkip;
+        if (muse == 2) return TokenDelivery::kText;
+        if (muse == 3) return TokenDelivery::kThinkTag;
+    }
+
     if (token == tokenizer.eos_id() || token == tokenizer.eos_chat_id()) {
         return TokenDelivery::kSkip;
     }
 
-    const std::string & raw = tokenizer.raw_token(token);
     if (emitter.suppress_undeclared_tool_protocol_token(raw)) {
         return TokenDelivery::kSkip;
     }
 
     // Inkling 2 sub-message protocol (<|message_model|> [name] <|content_*|> ... <|end_message|>).
-    const int ink = emitter.consume_inkling_protocol_token(raw, tokenizer.token_text(token), text);
+    const int ink = emitter.consume_inkling_protocol_token(raw, piece, text);
     if (ink == 1) return TokenDelivery::kSkip;
     if (ink == 2) return TokenDelivery::kText;
     if (ink == 3) return TokenDelivery::kThinkTag;
@@ -393,29 +413,39 @@ TokenDelivery classify_generated_token(
     // hit the generic "<...>" strip below and be silently dropped, the
     // emitter would never see the reasoning→content transition, and the
     // whole answer would land in reasoning_content with empty content.
-    if (raw == "<|channel>" || raw == "<think>") {
+    // An architecture's own thinking-boundary tokens (NemoChonk's
+    // [THINK]/[/THINK] control tokens) share the same canonical dialect.
+    const bool arch_think_open = !emitter.think_open_marker().empty() &&
+                                 raw == emitter.think_open_marker();
+    const bool arch_think_close = !emitter.think_close_marker().empty() &&
+                                  raw == emitter.think_close_marker();
+    if (raw == "<|channel>" || raw == "<think>" || arch_think_open) {
         text = "<think>";
         return TokenDelivery::kThinkTag;
     }
-    if (raw == "<channel|>" || raw == "</think>") {
+    if (raw == "<channel|>" || raw == "</think>" || arch_think_close) {
         text = "</think>\n";
         return TokenDelivery::kThinkTag;
     }
 
-    // Bailing V3 stores its tool-call XML delimiters as added special
-    // tokens. They are part of the model's public output protocol, not chat
-    // control markers: keep them so the shared parser can reconstruct an
-    // OpenAI `tool_calls` object. Stripping them leaves only three unrelated
-    // text lines (function name, argument name, value).
+    // Bailing V3 and Mistral/NemoChonk store their tool-call delimiters as
+    // added special/control tokens. Keep them so the parser can reconstruct
+    // OpenAI `tool_calls` objects (undeclared calls were already suppressed
+    // above by suppress_undeclared_tool_protocol_token).
     if (raw == "<tool_call>" || raw == "</tool_call>" ||
         raw == "<arg_key>" || raw == "</arg_key>" ||
-        raw == "<arg_value>" || raw == "</arg_value>") {
+        raw == "<arg_value>" || raw == "</arg_value>" ||
+        raw == "[TOOL_CALLS]" || raw == "[ARGS]" || raw == "[CALL_ID]") {
         text = raw;
         return TokenDelivery::kText;
     }
 
-    // Other special tokens are internal control markers. Byte-fallback
-    // tokens such as <0xAB> are text and must still reach the emitter.
+    // Other special/control tokens are internal chat control markers.
+    // Byte-fallback tokens such as <0xAB> are text and must still reach the
+    // emitter.
+    if (tokenizer.is_control_token(token)) {
+        return TokenDelivery::kSkip;
+    }
     if (raw.size() >= 2 && raw[0] == '<' && raw[1] == '|') {
         return TokenDelivery::kSkip;
     }
@@ -424,7 +454,7 @@ TokenDelivery classify_generated_token(
         return TokenDelivery::kSkip;
     }
 
-    text = tokenizer.token_text(token);
+    text = piece;
     return TokenDelivery::kText;
 }
 

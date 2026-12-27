@@ -26,6 +26,7 @@
 #include "common/backend_precision.h"
 #include "common/gguf_inspect.h"
 #include "common/gguf_mmap.h"
+#include "common/lora.h"
 #include "internal.h"
 
 #include <cstdio>
@@ -306,11 +307,37 @@ bool load_qwen3_model(const std::string & path,
 }
 
 void free_qwen3_model(Qwen3Weights & w) {
+    w.lora.reset();
     if (w.buf) { ggml_backend_buffer_free(w.buf); w.buf = nullptr; }
     if (w.ctx) { ggml_free(w.ctx); w.ctx = nullptr; }
     w.layers.clear();
     w.tok_embd = w.out_norm = w.output = nullptr;
     w.backend = nullptr;
+}
+
+std::unordered_map<std::string, const ggml_tensor *> build_qwen3_lora_target_map(
+    const Qwen3Weights & w) {
+    std::unordered_map<std::string, const ggml_tensor *> map;
+    if (w.output) {
+        map.emplace("output.weight", w.output);
+    }
+    char name[128];
+    auto add_layer_tensor = [&](int il, const char * suffix, const ggml_tensor * t) {
+        if (!t) return;
+        std::snprintf(name, sizeof(name), "blk.%d.%s", il, suffix);
+        map.emplace(name, t);
+    };
+    for (int il = 0; il < (int)w.layers.size(); ++il) {
+        const Qwen3Layer & L = w.layers[(size_t)il];
+        add_layer_tensor(il, "attn_q.weight",      L.wq);
+        add_layer_tensor(il, "attn_k.weight",      L.wk);
+        add_layer_tensor(il, "attn_v.weight",      L.wv);
+        add_layer_tensor(il, "attn_output.weight", L.wo);
+        add_layer_tensor(il, "ffn_gate.weight",    L.ffn_gate);
+        add_layer_tensor(il, "ffn_up.weight",      L.ffn_up);
+        add_layer_tensor(il, "ffn_down.weight",    L.ffn_down);
+    }
+    return map;
 }
 
 } // namespace luce::common

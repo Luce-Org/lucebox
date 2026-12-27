@@ -264,11 +264,15 @@ bool build_ar_step_with_inputs(
     int n_embd,
     int32_t rope_pos);
 
-// LM-head projection: project draft hidden states through the target output matrix.
+// LM-head projection: project hidden states through the target output matrix
+// (plus optional final RMSNorm + out_norm when projecting unnormalized target
+// residual hidden states).
 bool build_lm_head_projection_step(
     StepGraph & sg,
     const TargetWeights & w,
     ggml_backend_t backend,
-    int n_tokens);
+    int n_tokens,
+    bool apply_out_norm = false,
+    bool with_argmax = true);
 
 }  // namespace luce::common

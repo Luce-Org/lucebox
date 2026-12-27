@@ -26,6 +26,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <string>
 
@@ -70,18 +71,34 @@ public:
 
     bool ok() const;
 
+    // For a process about to exit: frees a GPU parked on a peer that is gone
+    // now, not at the stall limit.
+    static void release();
+
+    // It stalled or lost its peer: it drains the GPU and exits soon, and
+    // until then submits do nothing.
+    bool failed() const;
+
     // Enqueue a sum-reduction of `n` floats at `data` on `stream`. `data` must
     // be device-visible and is updated in place. Returns false when the
     // payload is larger than the fabric was built for, so the caller can fall
     // back rather than corrupt the step. Rows cross as bf16; `exact` keeps
     // this payload in f32 on the wire and in the add, for values that must
-    // arrive bit for bit.
-    bool submit(float * data, size_t n, void * stream, bool exact = false);
+    // arrive bit for bit. `send_only` neither waits for the peer's row nor adds
+    // it: for a row of zeros, when the peer's next one waits for this one.
+    bool submit(float * data, size_t n, void * stream, bool exact = false, bool send_only = false);
 
     // Broadcast from `root` as a sum: every other rank zeroes its copy on the
     // stream first, so the sum is the root's data everywhere (with `exact`,
-    // the root's data itself: x + 0 is x).
-    bool submit_from_root(float * data, size_t n, void * stream, int root, bool exact = false);
+    // the root's data itself: x + 0 is x). `send_only` is the root's.
+    bool submit_from_root(float * data, size_t n, void * stream, int root, bool exact = false,
+                          bool send_only = false);
+
+    // An exact exchange that starts and ends in host memory, for a rank with
+    // no device work in it: `own` goes out (null: zeros), and unless `peer` is
+    // null the call returns with the peer's row in it. Same wire as submit.
+    // `give_up` is polled during the wait; false when it or the fabric ended it.
+    bool exchange_host(const float * own, float * peer, size_t n, const std::function<bool()> & give_up);
 
     // Hybrid exchange (LUCE_CLUSTER_HYBRID_EXCHANGE=1): a rank whose partial is
     // split between a dGPU (hot experts plus shared expert, exported as one

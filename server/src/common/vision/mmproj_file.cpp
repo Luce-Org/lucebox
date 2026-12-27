@@ -24,9 +24,13 @@ bool MmprojFile::load(const std::string & path, ggml_backend_t backend, std::str
     if (!gguf_ || !ctx_) { error = "cannot read projector GGUF: " + path; return false; }
 
     const int64_t arch = gguf_find_key(gguf_, "general.architecture");
-    if (arch < 0 || gguf_get_kv_type(gguf_, arch) != GGUF_TYPE_STRING ||
-        std::string(gguf_get_val_str(gguf_, arch)) != "clip") {
-        error = "not a clip projector file (general.architecture != clip)";
+    const std::string arch_name = arch >= 0 && gguf_get_kv_type(gguf_, arch) == GGUF_TYPE_STRING
+        ? std::string(gguf_get_val_str(gguf_, arch)) : std::string();
+    // llama.cpp clip projectors write "clip"; newer exporters (e.g. Qwen4's
+    // unsloth mmproj) write "mmproj". The tower validates the projector type,
+    // metadata and tensor names/shapes itself.
+    if (arch_name != "clip" && arch_name != "mmproj") {
+        error = "not a clip or mmproj projector file (general.architecture is '" + arch_name + "')";
         return false;
     }
 
@@ -63,9 +67,14 @@ bool MmprojFile::load(const std::string & path, ggml_backend_t backend, std::str
 
 std::string MmprojFile::projector_type() const {
     if (!gguf_) return {};
-    const int64_t id = gguf_find_key(gguf_, "clip.projector_type");
-    if (id < 0 || gguf_get_kv_type(gguf_, id) != GGUF_TYPE_STRING) return {};
-    return gguf_get_val_str(gguf_, id);
+    for (const char * key : {"clip.projector_type", "clip.vision.projector_type"}) {
+        const int64_t id = gguf_find_key(gguf_, key);
+        if (id >= 0 && gguf_get_kv_type(gguf_, id) == GGUF_TYPE_STRING) {
+            const char * val = gguf_get_val_str(gguf_, id);
+            if (val && val[0] != '\0') return val;
+        }
+    }
+    return {};
 }
 
 bool MmprojFile::u32(const char * key, uint32_t & out) const {

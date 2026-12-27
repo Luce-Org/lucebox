@@ -136,20 +136,22 @@ Use `POST /v1/chat/completions` with user-message content parts in display order
 ```
 
 Only base64 JPEG/PNG data URLs are supported. Remote URLs, images outside user
-content arrays, and image parts through other API formats are rejected. The
-server counts images across the entire message history. The default is 16 per
-request. Both `--max-request-images 32` and `--max-request-images=32` allow 32
-images. Set the value to `0` to disable the count limit. For vision models,
-the startup banner shows `max_req_images` as a number or `unlimited`.
-Larger requests can use more encoder scratch memory and context tokens,
-and their prefill can stall concurrent text streams for longer.
+content arrays, and image parts through other API formats are rejected. By
+default a request carries at most 16 images, 16 MiB encoded each and 32 MiB
+combined. Pass `--max-request-images <N>` at startup to change the image count
+cap (`--max-request-images 0` removes the count cap, e.g. for agent sessions
+that resend accumulated screenshots across turns). Per-image (16 MiB) and
+per-request (32 MiB) encoded byte bounds, context limits, and decoder pixel and
+aspect limits still apply. Raising or removing the image count cap trades
+headroom for flexibility: larger image-heavy requests need more encoder
+scratch/host memory, consume more image tokens per request, and cause longer
+prefill stalls for concurrent text streams. A model's image marker cannot be
+supplied as ordinary text.
 
-Encoded images are still limited to 16 MiB each and 32 MiB combined.
-The server checks the remaining context before it allocates each image's
-resized pixels or patches. DeepSeek also limits BF16 patches to 1 GiB per
-request to leave room for the prompt copy and temporary buffers. Decoder pixel
-and aspect limits still apply. A model's image marker cannot be supplied as
-ordinary text.
+Qwen3.5, Qwen3.8, Qwen4 and DeepSeek check the remaining context before they
+allocate each image's resized pixels or patches. DeepSeek also limits BF16
+patches to 1 GiB per request to leave room for the prompt copy and temporary
+buffers.
 
 The server expands image markers after final rendering and tokenization, and
 the expanded image tokens count toward context and usage. Image requests

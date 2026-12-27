@@ -146,8 +146,9 @@ bool MoeStreamedExpertCache::init(const MoeHybridConfig & cfg,
         fused = r.fused_gate_up;
         any = true;
         for (const ggml_tensor * t : {d.ffn_gate_exps, d.ffn_up_exps, d.ffn_down_exps, d.ffn_gate_up_exps}) {
-            if (t && (t->type == GGML_TYPE_Q3_1_ROCMFP3_MIX || t->type == GGML_TYPE_Q2_1_ROCMFP2_MIX)) {
-                return fail("mixed-codebook expert types need per-expert decode tables");
+            if (t && (t->type == GGML_TYPE_Q3_1_ROCMFP3_MIX || t->type == GGML_TYPE_Q2_1_ROCMFP2_MIX ||
+                      t->type == GGML_TYPE_LUCE_LUTVQ)) {
+                return fail("mixed-codebook or LUT-VQ expert types need per-expert decode tables");
             }
         }
         stride_gate_ = std::max(stride_gate_, fused ? r.expert_bytes_gate_up : r.expert_bytes_gate);

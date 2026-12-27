@@ -86,7 +86,10 @@ def main() -> None:
         do_q = (len(shape) == 2 and any(s in t.name for s in QUANT_SUBSTR)
                 and shape[0] % 256 == 0)
         if do_q:
-            f32 = dequantize(t.data, t.tensor_type).reshape(shape[::-1])
+            if t.tensor_type == GGMLQuantizationType.BF16:
+                f32 = (np.frombuffer(t.data, dtype=np.uint16).astype(np.uint32) << 16).view(np.float32).reshape(shape[::-1])
+            else:
+                f32 = dequantize(t.data, t.tensor_type).reshape(shape[::-1])
             qt = GGMLQuantizationType.Q8_0
             if args.variant == "q4" and "dflash.fc" not in t.name:
                 qt = GGMLQuantizationType.Q4_0

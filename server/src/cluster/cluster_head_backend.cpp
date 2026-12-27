@@ -3,6 +3,7 @@
 #include "cluster/cluster_head_backend.h"
 
 #include "cluster/cluster_identity.h"
+#include "cluster/fast_reduce.h"
 #include "deepseek4/deepseek4_cluster.h"
 
 #include <algorithm>
@@ -94,7 +95,7 @@ RequestMsg ClusterHeadBackend::build_request_msg(uint64_t request_id, const Gene
     m.temperature = req.sampler.temp;
     m.top_p = req.sampler.top_p;
     m.top_k = req.sampler.top_k;
-    m.min_p = 0.0f;  // SamplerCfg has no min_p
+    m.min_p = req.sampler.min_p;
     m.repeat_penalty = req.sampler.rep_pen;
     m.seed = req.sampler.seed;
     const bool budget_requires_ar = !req.budget_hook.close_token_ids.empty();
@@ -298,6 +299,7 @@ void ClusterHeadBackend::request_fatal_exit(const std::string & reason, int code
     // already enqueued on the GPU return an error instead of waiting for a
     // rank that will never arrive. Without it the forward never returns.
     if (comm_) comm_->abort();
+    if (cfg_.dense_rank >= 0) FastReduce::release();   // its exchanges too
     AbortMsg abort;
     abort.rank = 0;
     abort.code = code;

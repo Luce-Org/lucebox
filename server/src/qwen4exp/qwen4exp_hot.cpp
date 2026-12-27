@@ -112,7 +112,6 @@ bool Qwen4ExpHotSet::init(ggml_backend_t target, const Qwen4ExpWeights & w, uint
 
     staging_buf_ = ggml_backend_buft_alloc_buffer(ggml_backend_cuda_host_buffer_type(), largest);
     if (!staging_buf_) return false;
-    staging_bytes_ = largest;
     // A tick writes at most every slot's table entry twice (an eviction and a finished copy).
     lut_written_ = ggml_backend_event_new(ggml_backend_get_device(target));
     if (!lut_written_ || !lut_stage_.reserve(target, 2 * (size_t) w.n_layer * slots * 64)) return false;

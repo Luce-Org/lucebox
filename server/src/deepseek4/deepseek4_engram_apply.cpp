@@ -60,7 +60,8 @@ ggml_tensor * deepseek4_build_engram_apply(ggml_context * ctx,
                                            float rms_eps,
                                            ggml_tensor ** gate_out,
                                            ggml_tensor * kv_pre,
-                                           ggml_tensor * keep) {
+                                           ggml_tensor * keep,
+                                           const LoraWeights * lora) {
     if (!ctx || !h || !keys || !L.engram_wkv || !L.engram_q || !L.engram_k) return nullptr;
     const int64_t n_tokens = keys->ne[1];
     GGML_ASSERT(h->ne[0] == n_embd && h->ne[1] == n_hc && h->ne[2] == n_tokens);
@@ -74,6 +75,7 @@ ggml_tensor * deepseek4_build_engram_apply(ggml_context * ctx,
         // The F16 projection must accumulate in F32: with F16 accumulation (the
         // BLAS default on gfx1151) the update drifts past 2e-3 of its RMS.
         ggml_mul_mat_set_prec(kv, GGML_PREC_F32);
+        kv = lora_apply(ctx, lora, L.engram_wkv, keys, kv, GGML_PREC_F32);
     }
     GGML_ASSERT(kv->ne[0] == L.engram_wkv->ne[1] && kv->ne[1] == n_tokens);
     ggml_tensor * key = ggml_view_3d(ctx, kv, n_embd, n_hc, n_tokens,
@@ -114,25 +116,27 @@ void DeepSeek4EngramApplyRunner::release() {
 
 bool DeepSeek4EngramApplyRunner::run(ggml_backend_t backend, const DeepSeek4Layer & L, int n_embd, int n_hc,
                                      float rms_eps, float * hc, const float * keys, int n_tokens,
-                                     const uint8_t * dead) {
-    return hc && run_chunks(backend, L, n_embd, n_hc, rms_eps, hc, nullptr, keys, n_tokens, dead);
+                                     const uint8_t * dead, const LoraWeights * lora) {
+    return hc && run_chunks(backend, L, n_embd, n_hc, rms_eps, hc, nullptr, keys, n_tokens, dead, lora);
 }
 
 bool DeepSeek4EngramApplyRunner::run_device(ggml_backend_t backend, const DeepSeek4Layer & L, int n_embd,
                                             int n_hc, float rms_eps, ggml_tensor * hc_dev,
-                                            const float * keys, int n_tokens, const uint8_t * dead) {
+                                            const float * keys, int n_tokens, const uint8_t * dead,
+                                            const LoraWeights * lora) {
     if (!hc_dev || hc_dev->type != GGML_TYPE_F32 || !ggml_is_contiguous(hc_dev) ||
         ggml_nelements(hc_dev) != (int64_t) n_embd * n_hc * n_tokens) {
         return false;
     }
-    return run_chunks(backend, L, n_embd, n_hc, rms_eps, nullptr, hc_dev, keys, n_tokens, dead);
+    return run_chunks(backend, L, n_embd, n_hc, rms_eps, nullptr, hc_dev, keys, n_tokens, dead, lora);
 }
 
 // The residual comes from and returns to host memory (hc_host) or is
 // updated in place on the device (hc_dev); only the keys upload then.
 bool DeepSeek4EngramApplyRunner::run_chunks(ggml_backend_t backend, const DeepSeek4Layer & L, int n_embd,
                                             int n_hc, float rms_eps, float * hc_host, ggml_tensor * hc_dev,
-                                            const float * keys, int n_tokens, const uint8_t * dead) {
+                                            const float * keys, int n_tokens, const uint8_t * dead,
+                                            const LoraWeights * lora) {
     if (!backend || !L.engram_wkv || n_tokens <= 0) return false;
     if (alloc_backend_ != backend) {
         release();
@@ -142,7 +146,9 @@ bool DeepSeek4EngramApplyRunner::run_chunks(ggml_backend_t backend, const DeepSe
     }
     const int64_t key_width = L.engram_wkv->ne[0];
     const size_t hc_width = (size_t) n_embd * n_hc;
-    if (meta_.empty()) meta_.resize(ggml_tensor_overhead() * 64 + ggml_graph_overhead_custom(64, false));
+    const size_t graph_cap = 64 + lora_extra_graph_nodes_for(lora, L.engram_wkv);
+    const size_t need_meta = ggml_tensor_overhead() * graph_cap + ggml_graph_overhead_custom(graph_cap, false);
+    if (meta_.size() < need_meta) meta_.resize(need_meta);
     for (int first = 0; first < n_tokens; first += kMaxTokens) {
         const int count = std::min(kMaxTokens, n_tokens - first);
         ggml_init_params params{};
@@ -171,11 +177,11 @@ bool DeepSeek4EngramApplyRunner::run_chunks(ggml_backend_t backend, const DeepSe
             ggml_set_input(keep);
         }
         ggml_tensor * out = deepseek4_build_engram_apply(ctx, h, k, L, n_embd, n_hc, rms_eps,
-                                                         nullptr, nullptr, keep);
+                                                         nullptr, nullptr, keep, lora);
         if (!out) { ggml_free(ctx); return false; }
         if (hc_dev) out = ggml_cpy(ctx, out, h);
         ggml_set_output(out);
-        ggml_cgraph * gf = ggml_new_graph_custom(ctx, 64, false);
+        ggml_cgraph * gf = ggml_new_graph_custom(ctx, graph_cap, false);
         ggml_build_forward_expand(gf, out);
         bool ok = ggml_gallocr_alloc_graph(alloc_, gf);
         if (ok) {
@@ -249,7 +255,8 @@ bool ds4_engram_apply_host(ggml_backend_t backend, const DeepSeek4Weights & w, i
     const float * layer_keys = keys.data() + (size_t) e * (size_t) n_tokens * engram->key_floats();
     const std::vector<uint8_t> dead = ds4_engram_dead(w, token_ids, n_tokens);
     if (!runner.run(backend, w.layers[(size_t) il], w.n_embd, w.n_hc, w.rms_eps,
-                    hc_state, layer_keys, n_tokens, dead.empty() ? nullptr : dead.data())) {
+                    hc_state, layer_keys, n_tokens, dead.empty() ? nullptr : dead.data(),
+                    w.lora.get())) {
         std::fprintf(stderr, "[deepseek4] engram apply failed at layer %d\n", il);
         return false;
     }
@@ -268,7 +275,8 @@ bool ds4_engram_apply_device(ggml_backend_t backend, const DeepSeek4Weights & w,
     const float * layer_keys = keys.data() + (size_t) e * (size_t) n_tokens * engram->key_floats();
     const std::vector<uint8_t> dead = ds4_engram_dead(w, token_ids, n_tokens);
     if (!runner.run_device(backend, w.layers[(size_t) il], w.n_embd, w.n_hc, w.rms_eps,
-                           hc_dev, layer_keys, n_tokens, dead.empty() ? nullptr : dead.data())) {
+                           hc_dev, layer_keys, n_tokens, dead.empty() ? nullptr : dead.data(),
+                           w.lora.get())) {
         std::fprintf(stderr, "[deepseek4] engram device apply failed at layer %d\n", il);
         return false;
     }

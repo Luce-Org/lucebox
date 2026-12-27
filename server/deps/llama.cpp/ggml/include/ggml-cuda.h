@@ -72,6 +72,12 @@ GGML_BACKEND_API bool ggml_backend_cuda_has_legacy_pool(ggml_backend_t backend);
 // reusable arena and are left intact. Returns total bytes released.
 GGML_BACKEND_API size_t ggml_backend_cuda_trim_pool(ggml_backend_t backend);
 
+// Tests only: saturate the legacy pool owning the backend's retained Q8 memo
+// entry to MAX_BUFFERS cached blocks so tearing down the backend exercises the
+// physical cudaFree + capture-quiesce path inside ~ggml_backend_cuda_context().
+// Returns false on VMM pools or when no Q8 memo allocation is retained.
+GGML_BACKEND_API bool ggml_backend_cuda_saturate_legacy_pool_for_test(ggml_backend_t backend);
+
 // Disable CUDA/HIP graph capture and replay on the calling thread. Returns the
 // previous value so scoped callers can restore nested overrides correctly.
 GGML_BACKEND_API bool ggml_backend_cuda_set_graphs_disabled_override(bool disabled);
@@ -128,6 +134,8 @@ GGML_BACKEND_API void ggml_backend_cuda_set_mmq_twins_override(bool rows64, bool
 // batch-dependent results turns it on: the concurrent (C>1) batched verify,
 // around its graph. Off by default; single-request paths never set it.
 GGML_BACKEND_API void ggml_backend_cuda_set_mmq_splitk_scope(bool on);
+// Scoped RDNA4 small_m_qgemm WMMA for Q4_K decode/verify (T in [9, 16], all M).
+GGML_BACKEND_API void ggml_backend_cuda_set_small_m_qgemm_q4k_scope(bool on);
 
 // Calling-thread launch counters for the scalar and grouped-column GDN
 // kernels. Focused qualification tests use these to reject silent fallback.
@@ -173,6 +181,19 @@ GGML_BACKEND_API bool ggml_backend_cuda_copy_f32_to_f16_async_side(ggml_backend_
 GGML_BACKEND_API bool ggml_backend_cuda_copy_tensor_async_side(
         ggml_backend_t backend_src, ggml_backend_t backend_dst,
         const struct ggml_tensor * src, struct ggml_tensor * dst);
+// Source-only side-stream peer copies: touch only `backend_src`'s mutable
+// context, record `done_event` (owned by `backend_src`'s device) on the side
+// stream after the transfer, and leave `backend_dst`'s context untouched so
+// another host thread may drive `backend_dst` concurrently and call
+// `ggml_backend_event_wait(backend_dst, done_event)` when ready.
+GGML_BACKEND_API bool ggml_backend_cuda_copy_f32_to_f16_async_side_event(
+        ggml_backend_t backend_src, ggml_backend_t backend_dst,
+        const struct ggml_tensor * src, struct ggml_tensor * dst,
+        ggml_backend_event_t done_event);
+GGML_BACKEND_API bool ggml_backend_cuda_copy_tensor_async_side_event(
+        ggml_backend_t backend_src, ggml_backend_t backend_dst,
+        const struct ggml_tensor * src, struct ggml_tensor * dst,
+        ggml_backend_event_t done_event);
 // Order the backend's compute stream after its side-stream copies so far.
 GGML_BACKEND_API void ggml_backend_cuda_join_side_copies(ggml_backend_t backend);
 // Peer copy on the source's compute stream without a destination wait:
@@ -207,6 +228,18 @@ GGML_BACKEND_API bool ggml_backend_cuda_get_device_room(int device, size_t * fre
 // runtime reports, which on an APU with a large carve may be the carve alone. False,
 // `room` untouched, where ggml_backend_cuda_get_device_room returns false.
 GGML_BACKEND_API bool ggml_backend_cuda_get_uma_room(int device, size_t * room);
+// Same as ggml_backend_cuda_get_device_room / ggml_backend_cuda_get_uma_room without
+// subtracting the 1/16 managed-buffer reserve from available RAM (still excludes
+// MIGRATE_CMA, credits the reclaimable driver page pool, and respects cgroup limits).
+// Used by non-managed tiered stacks (e.g. resident per-layer mixed/LUT-VQ experts)
+// that enforce their own explicit device headroom and host reserve so reserves are
+// not double-subtracted.
+GGML_BACKEND_API bool ggml_backend_cuda_get_device_available_room(int device, size_t * free, size_t * total);
+GGML_BACKEND_API bool ggml_backend_cuda_get_uma_available_room(int device, size_t * room);
+// Whether a buffer allocation of `size` bytes on `device` would route to managed
+// (unified) memory under the current runtime policy (GGML_CUDA_ENABLE_UNIFIED_MEMORY,
+// LUCE_HIP_NO_AUTO_UMA, LUCE_HIP_UMA_MIN_FRAC).
+GGML_BACKEND_API bool ggml_backend_cuda_will_use_managed_memory(int device, size_t size);
 
 // Current compute stream of a CUDA/HIP backend (cudaStream_t / hipStream_t
 // returned as an opaque pointer), so work submitted outside ggml can be
@@ -434,6 +467,57 @@ GGML_BACKEND_API bool ggml_cuda_rocmfp2_mix_register_host(
 GGML_BACKEND_API void ggml_cuda_rocmfp2_mix_unregister(const void * base);
 GGML_BACKEND_API void ggml_cuda_rocmfp3_mix_unregister(const void * base);
 
+// Attach Lucechip LUT-VQ (GGML_TYPE_LUCE_LUTVQ = 108) per-expert codes, descriptors,
+// Direct 1024xD INT8 LUTs, and Q256 rotation signs to a scales.f16 weight tensor.
+// - *_register_device borrows caller-owned device pointers (zero extra GPU copy; monolithic load).
+// - *_register_host copies host buffers onto `device` via ggml's spill/UMA-aware weight allocator
+//   (dual-GPU hybrid load & tests).
+// Re-registering an existing `base` quiesces active graph captures, increments the registry
+// generation, synchronizes the owning device, and retires the previous entry (freeing any
+// registry-owned slabs), so replaced borrowed buffers are safe to free or reuse on return.
+// Always call ggml_cuda_lutvq_unregister(base) before freeing the tensor's backing buffer;
+// removing a registration while a caller still executes graphs referencing that tensor is
+// a caller contract violation (just like freeing an in-use weight buffer) and will abort.
+GGML_BACKEND_API bool ggml_cuda_lutvq_register_device(
+        int device,
+        const void * base, size_t scales_expert_stride, int n_experts, int out, int in,
+        const void * codes_dev, size_t codes_bytes,
+        const void * descs_dev, const void * descs_host_for_validation,
+        const int8_t * lut_d8_dev, size_t lut_d8_bytes,
+        const int8_t * lut_d4_dev, size_t lut_d4_bytes,
+        const int8_t * lut_d2_dev, size_t lut_d2_bytes,
+        const int8_t * q256_signs_dev, const int8_t * q256_signs_host, size_t q256_signs_bytes);
+GGML_BACKEND_API bool ggml_cuda_lutvq_register_host(
+        int device,
+        const void * base, size_t scales_expert_stride, int n_experts, int out, int in,
+        const void * codes_host, size_t codes_bytes,
+        const void * descs_host,
+        const int8_t * lut_d8_host, size_t lut_d8_bytes,
+        const int8_t * lut_d4_host, size_t lut_d4_bytes,
+        const int8_t * lut_d2_host, size_t lut_d2_bytes,
+        const int8_t * q256_signs_host, size_t q256_signs_bytes);
+// Unregisters `base`, quiesces active graph captures, synchronizes the owning
+// device so all queued GPU work / graph replays referencing the entry finish,
+// and frees any registry-owned companion buffers. Safe for callers to release
+// or reuse borrowed device buffers (`register_device`) immediately upon return.
+GGML_BACKEND_API void ggml_cuda_lutvq_unregister(const void * base);
+// Calling-thread launch counters for LUT-VQ MUL_MAT_ID, fused Gate+Up+SwiGLU_DS4,
+// WMMA prefill (total and BN=16/32/64 specializations), direct rotated-X MUL_MAT, and
+// post-capture generation-mismatch eager retries.
+GGML_BACKEND_API size_t ggml_backend_cuda_get_lutvq_mmid_launch_count(void);
+GGML_BACKEND_API size_t ggml_backend_cuda_get_lutvq_glu_launch_count(void);
+GGML_BACKEND_API size_t ggml_backend_cuda_get_lutvq_wmma_launch_count(void);
+GGML_BACKEND_API size_t ggml_backend_cuda_get_lutvq_wmma_bn16_launch_count(void);
+GGML_BACKEND_API size_t ggml_backend_cuda_get_lutvq_wmma_bn32_launch_count(void);
+GGML_BACKEND_API size_t ggml_backend_cuda_get_lutvq_wmma_bn64_launch_count(void);
+GGML_BACKEND_API size_t ggml_backend_cuda_get_lutvq_mm_launch_count(void);
+GGML_BACKEND_API size_t ggml_backend_cuda_get_lutvq_graph_retry_count(void);
+GGML_BACKEND_API size_t ggml_backend_cuda_get_graph_launch_count(void);
+// Test-only hooks for deterministic post-capture invalidation and internal legacy-pool
+// reclamation coverage (zero-overhead relaxed atomic check when unset).
+GGML_BACKEND_API void ggml_backend_cuda_set_lutvq_pre_launch_test_hook(void (*hook)(void *), void * user_data);
+GGML_BACKEND_API size_t ggml_backend_cuda_test_trim_pool_preserve_graphs(ggml_backend_t backend);
+
 // Calling-thread profile. Scoped qwen4exp callers restore the returned value;
 // other models keep the generic dispatcher. DEFAULT requires a supported backend
 // (checked once at load).
@@ -469,6 +553,8 @@ enum ggml_cuda_qn_fusion {
 GGML_BACKEND_API size_t ggml_backend_cuda_get_qn_fusion_count(enum ggml_cuda_qn_fusion kind);
 // True when the QSA selected-attention kernels (qsa.cu) run on the backend's device: gfx1151 and RDNA4.
 GGML_BACKEND_API bool ggml_backend_cuda_qsa_supported(ggml_backend_t backend);
+// True when the backend's device is RDNA4 (gfx1201 family).
+GGML_BACKEND_API bool ggml_backend_cuda_is_rdna4(ggml_backend_t backend);
 // True when the backend's device runs GGML_CUDA_QN_MMVQ_TWIN (RDNA4).
 GGML_BACKEND_API bool ggml_backend_cuda_mmvq_twin_supported(ggml_backend_t backend);
 

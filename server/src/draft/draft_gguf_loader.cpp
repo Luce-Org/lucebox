@@ -137,9 +137,10 @@ bool load_draft_gguf(const std::string & path,
         arch_s = arch;
         if (arch_s != "qwen35-dflash-draft" &&
             arch_s != "dflash-draft" &&
-            arch_s != "gemma4-dflash-draft") {
+            arch_s != "gemma4-dflash-draft" &&
+            arch_s != "dflash") {
             set_last_error(std::string("unexpected draft arch: ") + arch +
-                           " (expected qwen35-dflash-draft, dflash-draft, or gemma4-dflash-draft)");
+                           " (expected qwen35-dflash-draft, dflash-draft, gemma4-dflash-draft, or dflash)");
             gguf_free(gctx);
             return false;
         }
@@ -159,6 +160,18 @@ bool load_draft_gguf(const std::string & path,
         if (id < 0) return fallback;
         return gguf_get_val_f32(gctx, id);
     };
+    auto read_bool = [&](const char * suffix, bool fallback) -> bool {
+        std::snprintf(key, sizeof(key), "%s.%s", A, suffix);
+        int64_t id = gguf_find_key(gctx, key);
+        if (id < 0) return fallback;
+        if (gguf_get_kv_type(gctx, id) == GGUF_TYPE_BOOL) {
+            return gguf_get_val_bool(gctx, id);
+        }
+        if (gguf_get_kv_type(gctx, id) == GGUF_TYPE_UINT32) {
+            return gguf_get_val_u32(gctx, id) != 0;
+        }
+        return fallback;
+    };
 
     const uint32_t n_embd    = read_u32("embedding_length",        0);
     const uint32_t n_layer   = read_u32("block_count",             0);
@@ -167,6 +180,7 @@ bool load_draft_gguf(const std::string & path,
     const uint32_t n_head_kv = read_u32("attention.head_count_kv", 0);
     const uint32_t head_dim  = read_u32("attention.key_length",    0);
     const uint32_t block_sz  = read_u32("dflash.block_size",       0);
+    const uint32_t block_sz_fb = block_sz ? block_sz : read_u32("block_size", 0);
     uint32_t n_tgt_lay       = read_u32("dflash.n_target_layers",  0);
     const uint32_t domino_meta_enabled = read_u32("dflash.domino.enabled", 0);
     const uint32_t domino_meta_gru     = read_u32("dflash.domino.gru_hidden_dim", 0);
@@ -180,16 +194,37 @@ bool load_draft_gguf(const std::string & path,
     // load without a hardcoded per-arch set; the array length also backstops
     // n_target_layers when the scalar KV is absent.
     {
-        std::snprintf(key, sizeof(key), "%s.%s", A, "dflash.target_layer_ids");
-        const int64_t target_ids_id = gguf_find_key(gctx, key);
-        if (target_ids_id >= 0 &&
-            gguf_get_kv_type(gctx, target_ids_id) == GGUF_TYPE_ARRAY &&
-            gguf_get_arr_type(gctx, target_ids_id) == GGUF_TYPE_INT32) {
+        // Metadata spellings seen in the wild: the trained Muse/DFlash2
+        // GGUF uses "<arch>.target_layers" (array), some converters use
+        // "<arch>.target_layer_ids"; older builds prefixed it with the arch
+        // twice. Accept any of them, INT32 or INT64.
+        const char * keys[] = {
+            "target_layers",
+            "target_layer_ids",
+            "dflash.target_layer_ids",
+            "dflash.target_layers",
+        };
+        for (const char * suffix : keys) {
+            std::snprintf(key, sizeof(key), "%s.%s", A, suffix);
+            const int64_t target_ids_id = gguf_find_key(gctx, key);
+            if (target_ids_id < 0) continue;
+            if (gguf_get_kv_type(gctx, target_ids_id) != GGUF_TYPE_ARRAY) continue;
+            const gguf_type atype = gguf_get_arr_type(gctx, target_ids_id);
+            if (atype != GGUF_TYPE_INT32 && atype != GGUF_TYPE_INT64) continue;
             const uint32_t n = (uint32_t)gguf_get_arr_n(gctx, target_ids_id);
-            const int32_t * vals =
-                (const int32_t *)gguf_get_arr_data(gctx, target_ids_id);
-            out.capture_layer_ids.assign(vals, vals + n);
+            if (n == 0) continue;
+            out.capture_layer_ids.resize((size_t)n);
+            if (atype == GGUF_TYPE_INT32) {
+                const int32_t * vals =
+                    (const int32_t *)gguf_get_arr_data(gctx, target_ids_id);
+                for (uint32_t i = 0; i < n; ++i) out.capture_layer_ids[i] = (int)vals[i];
+            } else {
+                const int64_t * vals =
+                    (const int64_t *)gguf_get_arr_data(gctx, target_ids_id);
+                for (uint32_t i = 0; i < n; ++i) out.capture_layer_ids[i] = (int)vals[i];
+            }
             if (n_tgt_lay == 0) n_tgt_lay = n;
+            break;
         }
     }
     if (n_tgt_lay == 0 && n_embd != 0) {
@@ -212,7 +247,7 @@ bool load_draft_gguf(const std::string & path,
     }
 
     // Store GGUF-declared config into DraftWeights (replaces hardcoded defaults).
-    out.block_size = (int)block_sz;
+    out.block_size = (int)block_sz_fb;
     out.n_target_layers = (int)n_tgt_lay;
 
     // Propagate target model properties if available.
@@ -267,6 +302,8 @@ bool load_draft_gguf(const std::string & path,
     out.n_embd    = (int)n_embd;
     out.n_ff      = (int)n_ff;
     out.rope_theta = read_f32("rope.freq_base", 0.0f);
+    out.attn_causal = read_bool("attention.causal", true);
+    out.rms_eps = read_f32("attention.layer_norm_rms_epsilon", 1e-6f);
     if (out.rope_theta == 0.0f) {
         fprintf(stderr, "[draft-gguf] WARNING: rope.freq_base not found in GGUF, draft RoPE will be wrong\n");
     }
@@ -302,12 +339,19 @@ bool load_draft_gguf(const std::string & path,
         return ggml_get_tensor(meta_ctx, name);
     };
     auto g_any = [&](const char * a, const char * b) -> ggml_tensor * {
-        if (ggml_tensor * t = g(a)) return t;
-        return g(b);
+        if (a) { if (ggml_tensor * t = g(a)) return t; }
+        if (b) { if (ggml_tensor * t = g(b)) return t; }
+        return nullptr;
     };
 
-    out.fc          = g_any("dflash.fc.weight", "dflash_fc.weight");
-    out.hidden_norm = g_any("dflash.hidden_norm.weight", "dflash_hidden_norm.weight");
+    auto g_any3 = [&](const char * a, const char * b, const char * c) -> ggml_tensor * {
+        if (ggml_tensor * t = g_any(a, b)) return t;
+        if (c) { if (ggml_tensor * t = g(c)) return t; }
+        return nullptr;
+    };
+
+    out.fc          = g_any3("dflash.fc.weight", "dflash_fc.weight", "fc.weight");
+    out.hidden_norm = g_any3("dflash.hidden_norm.weight", "dflash_hidden_norm.weight", "enc.output_norm.weight");
     out.out_norm    = g("output_norm.weight");
     if (!out.fc || !out.hidden_norm || !out.out_norm) {
         set_last_error("draft GGUF: missing top-level tensors "
@@ -353,10 +397,14 @@ bool load_draft_gguf(const std::string & path,
         L.w_up      = fnd("ffn_up.weight");
         L.w_down    = fnd("ffn_down.weight");
         // DFlash 2 grouped dynamic convs (optional)
-        L.attn_conv.base = fnd("attn_conv.base");
-        L.attn_conv.proj = fnd("attn_conv.proj.weight");
-        L.mlp_conv.base  = fnd("ffn_conv.base");
-        L.mlp_conv.proj  = fnd("ffn_conv.proj.weight");
+        auto fnd_any = [&](const char * a, const char * b) -> ggml_tensor * {
+            if (ggml_tensor * t = fnd(a)) return t;
+            return fnd(b);
+        };
+        L.attn_conv.base = fnd_any("attn_conv.base", "attn_conv_base");
+        L.attn_conv.proj = fnd_any("attn_conv.proj.weight", "attn_conv_proj.weight");
+        L.mlp_conv.base  = fnd_any("ffn_conv.base", "ffn_conv_base");
+        L.mlp_conv.proj  = fnd_any("ffn_conv.proj.weight", "ffn_conv_proj.weight");
         if (!L.attn_norm || !L.ffn_norm || !L.wq || !L.wk || !L.wv || !L.wo ||
             !L.q_norm || !L.k_norm || !L.w_gate || !L.w_up || !L.w_down) {
             char b[128];
@@ -510,20 +558,26 @@ bool load_draft_gguf(const std::string & path,
     // DFlash 2: dynamic convs in every layer + candidate selector head.
     {
         const int conv_k = (int)read_u32("dflash.dflash2.conv_kernel_size", 0);
+        const int conv_k_fb = conv_k ? conv_k : (int)read_u32("conv_kernel_size", 0);
         int n_conv = 0;
         for (const DraftLayer & L : out.layers) {
             if (L.attn_conv.present() && L.mlp_conv.present()) n_conv++;
         }
-        if (n_conv > 0 || conv_k > 0) {
-            if (n_conv != out.n_layer || conv_k <= 0) {
+        if (n_conv > 0 || conv_k_fb > 0) {
+            if (n_conv != out.n_layer || conv_k_fb <= 0) {
                 set_last_error("draft GGUF: DFlash 2 conv tensors/metadata incomplete "
                                "(need attn_conv/ffn_conv base+proj in every layer and "
                                "dflash.dflash2.conv_kernel_size)");
                 ggml_free(meta_ctx); out.ctx = nullptr; gguf_free(gctx);
                 return false;
             }
-            out.conv_kernel_size = conv_k;
-            out.conv_group_size  = (int)read_u32("dflash.dflash2.conv_group_size", 16);
+            out.conv_kernel_size = conv_k_fb;
+            // Fall back only when the dflash-prefixed key is absent: an
+            // explicit 0 must reach the range check below, not be masked.
+            out.conv_group_size = (int)read_u32("dflash.dflash2.conv_group_size", 0);
+            if (gguf_find_key(gctx, (std::string(A) + ".dflash.dflash2.conv_group_size").c_str()) < 0) {
+                out.conv_group_size = (int)read_u32("conv_group_size", 16);
+            }
             if (out.conv_group_size <= 0 || out.n_embd % out.conv_group_size != 0) {
                 char b[192];
                 std::snprintf(b, sizeof(b),
@@ -549,10 +603,10 @@ bool load_draft_gguf(const std::string & path,
                     std::snprintf(proj_name, sizeof(proj_name),
                                   "blk.%d.%s.proj", il, kinds[ci]);
                     shapes_ok =
-                        check_shape_3d(convs[ci]->base, out.n_embd, conv_k, 2,
+                        check_shape_3d(convs[ci]->base, out.n_embd, out.conv_kernel_size, 2,
                                        base_name, shape_err, sizeof(shape_err)) &&
                         check_shape_2d(convs[ci]->proj, out.n_embd,
-                                       2 * conv_k * groups, proj_name,
+                                       2 * out.conv_kernel_size * groups, proj_name,
                                        shape_err, sizeof(shape_err));
                 }
             }
@@ -565,10 +619,11 @@ bool load_draft_gguf(const std::string & path,
                          out.conv_kernel_size, out.conv_group_size);
         }
         out.selector = DraftSelectorWeights{};
-        out.selector.hproj   = g("dflash.selector.hproj.weight");
-        out.selector.pred_cb = g("dflash.selector.pred_cb");
-        out.selector.succ_cb = g("dflash.selector.succ_cb");
+        out.selector.hproj   = g_any3("dflash.selector.hproj.weight", "selector_hidden.weight", nullptr);
+        out.selector.pred_cb = g_any3("dflash.selector.pred_cb", "selector_predecessor.weight", nullptr);
+        out.selector.succ_cb = g_any3("dflash.selector.succ_cb", "selector_successor.weight", nullptr);
         const uint32_t sel_rank = read_u32("dflash.dflash2.selector_rank", 0);
+        const uint32_t sel_rank_fb = sel_rank ? sel_rank : read_u32("selector_rank", 0);
         if (out.selector.hproj || out.selector.pred_cb || out.selector.succ_cb || sel_rank) {
             if (!out.selector.hproj || !out.selector.pred_cb || !out.selector.succ_cb) {
                 set_last_error("draft GGUF: DFlash 2 selector tensors incomplete "
@@ -576,8 +631,11 @@ bool load_draft_gguf(const std::string & path,
                 ggml_free(meta_ctx); out.ctx = nullptr; gguf_free(gctx);
                 return false;
             }
-            out.selector.rank  = sel_rank ? (int)sel_rank : (int)out.selector.hproj->ne[1];
-            out.selector.top_k = (int)read_u32("dflash.dflash2.selector_top_k", 16);
+            out.selector.rank  = sel_rank_fb ? (int)sel_rank_fb : (int)out.selector.hproj->ne[1];
+            out.selector.top_k = (int)read_u32("dflash.dflash2.selector_top_k", 0);
+            if (gguf_find_key(gctx, (std::string(A) + ".dflash.dflash2.selector_top_k").c_str()) < 0) {
+                out.selector.top_k = (int)read_u32("selector_top_k", 16);
+            }
             if (out.selector.top_k <= 0 || out.selector.top_k > 256) {
                 set_last_error("draft GGUF: dflash.dflash2.selector_top_k out of range (1..256)");
                 ggml_free(meta_ctx); out.ctx = nullptr; gguf_free(gctx);
@@ -808,6 +866,161 @@ bool load_draft_gguf(const std::string & path,
         if (out.context_kv_layer_norm) {
             std::fprintf(stderr,
                          "[draft GGUF] context K/V layer input norm enabled\n");
+        }
+    }
+
+    // Optional stacked Q|K|V and zero-copy K|V alias buffers for drafter GEMM fusion.
+    {
+        static const bool stack_enabled = []() {
+            const char * e = std::getenv("LUCE_DRAFT_STACK_WEIGHTS");
+            return !(e && e[0] == '0' && e[1] == '\0');
+        }();
+        bool can_stack = stack_enabled && out.n_layer > 0;
+        for (int il = 0; il < out.n_layer && can_stack; ++il) {
+            const DraftLayer & L = out.layers[(size_t)il];
+            if (!L.wq || !L.wk || !L.wv ||
+                L.wq->type != L.wk->type || L.wq->type != L.wv->type ||
+                L.wq->ne[0] != L.wk->ne[0] || L.wq->ne[0] != L.wv->ne[0] ||
+                !ggml_is_contiguous(L.wq) || !ggml_is_contiguous(L.wk) || !ggml_is_contiguous(L.wv)) {
+                can_stack = false;
+            }
+        }
+        if (can_stack) {
+            ggml_init_params sp{};
+            sp.mem_size = ggml_tensor_overhead() * (size_t)out.n_layer + 4096;
+            sp.no_alloc = true;
+            out.stack_ctx = ggml_init(sp);
+            if (out.stack_ctx) {
+                for (int il = 0; il < out.n_layer; ++il) {
+                    DraftLayer & L = out.layers[(size_t)il];
+                    ggml_tensor * qkv = ggml_new_tensor_2d(
+                        out.stack_ctx, L.wq->type, L.wq->ne[0],
+                        L.wq->ne[1] + L.wk->ne[1] + L.wv->ne[1]);
+                    char nm[64];
+                    std::snprintf(nm, sizeof(nm), "blk.%d.attn_qkv.weight", il);
+                    ggml_set_name(qkv, nm);
+                    L.w_qkv = qkv;
+                }
+                out.stack_buf = ggml_backend_alloc_ctx_tensors(out.stack_ctx, backend);
+            }
+            if (out.stack_buf) {
+                std::vector<uint8_t> tmp_q, tmp_k, tmp_v;
+                int n_qkv = 0, n_kv = 0;
+                ggml_init_params ap{};
+                ap.mem_size = ggml_tensor_overhead() * (size_t)out.n_layer + 4096;
+                ap.no_alloc = true;
+                out.stack_alias_ctx = ggml_init(ap);
+                ggml_backend_buffer_type_t buft = ggml_backend_buffer_get_type(out.stack_buf);
+                for (int il = 0; il < out.n_layer; ++il) {
+                    DraftLayer & L = out.layers[(size_t)il];
+                    const size_t sz_q = ggml_nbytes(L.wq);
+                    const size_t sz_k = ggml_nbytes(L.wk);
+                    const size_t sz_v = ggml_nbytes(L.wv);
+                    tmp_q.resize(sz_q);
+                    tmp_k.resize(sz_k);
+                    tmp_v.resize(sz_v);
+                    ggml_backend_tensor_get(L.wq, tmp_q.data(), 0, sz_q);
+                    ggml_backend_tensor_get(L.wk, tmp_k.data(), 0, sz_k);
+                    ggml_backend_tensor_get(L.wv, tmp_v.data(), 0, sz_v);
+                    ggml_backend_tensor_set(L.w_qkv, tmp_q.data(), 0, sz_q);
+                    ggml_backend_tensor_set(L.w_qkv, tmp_k.data(), sz_q, sz_k);
+                    ggml_backend_tensor_set(L.w_qkv, tmp_v.data(), sz_q + sz_k, sz_v);
+                    n_qkv++;
+                    if (out.stack_alias_ctx) {
+                        ggml_tensor * kv = ggml_new_tensor_2d(
+                            out.stack_alias_ctx, L.wk->type, L.wk->ne[0],
+                            L.wk->ne[1] + L.wv->ne[1]);
+                        if (ggml_backend_buft_get_alloc_size(buft, kv) == ggml_nbytes(kv) &&
+                            ggml_backend_tensor_alloc(
+                                out.stack_buf, kv,
+                                (char *)L.w_qkv->data + sz_q) == GGML_STATUS_SUCCESS) {
+                            char nm[64];
+                            std::snprintf(nm, sizeof(nm), "blk.%d.attn_kv.weight", il);
+                            ggml_set_name(kv, nm);
+                            L.w_kv = kv;
+                            n_kv++;
+                        }
+                    }
+                }
+                std::fprintf(stderr, "[draft GGUF] weight stacks: Q|K|V %d/%d, K|V %d/%d\n",
+                             n_qkv, out.n_layer, n_kv, out.n_layer);
+            } else {
+                if (out.stack_ctx) { ggml_free(out.stack_ctx); out.stack_ctx = nullptr; }
+                for (DraftLayer & L : out.layers) { L.w_qkv = nullptr; L.w_kv = nullptr; }
+            }
+        }
+    }
+
+    // Dequantize quantized DFlash2 selector codebooks to F16 on device so
+    // dflash2_build_tree_device() can run the full 16-node DDTree kernel.
+    if (out.selector.enabled && out.selector.pred_cb && out.selector.succ_cb &&
+        (ggml_is_quantized(out.selector.pred_cb->type) ||
+         ggml_is_quantized(out.selector.succ_cb->type))) {
+        const bool dq_pred = ggml_is_quantized(out.selector.pred_cb->type);
+        const bool dq_succ = ggml_is_quantized(out.selector.succ_cb->type);
+        ggml_init_params cp{};
+        cp.mem_size = ggml_tensor_overhead() * 4 + 4096;
+        cp.no_alloc = true;
+        out.selector.cb_ctx = ggml_init(cp);
+        if (out.selector.cb_ctx) {
+            ggml_tensor * new_pred = dq_pred
+                ? ggml_new_tensor_2d(out.selector.cb_ctx, GGML_TYPE_F16,
+                                     out.selector.pred_cb->ne[0], out.selector.pred_cb->ne[1])
+                : nullptr;
+            ggml_tensor * new_succ = dq_succ
+                ? ggml_new_tensor_2d(out.selector.cb_ctx, GGML_TYPE_F16,
+                                     out.selector.succ_cb->ne[0], out.selector.succ_cb->ne[1])
+                : nullptr;
+            if (new_pred) ggml_set_name(new_pred, "selector_predecessor.f16");
+            if (new_succ) ggml_set_name(new_succ, "selector_successor.f16");
+            out.selector.cb_buf = ggml_backend_alloc_ctx_tensors(out.selector.cb_ctx, backend);
+            if (out.selector.cb_buf) {
+                auto dequant_to_f16 = [&](ggml_tensor * src, ggml_tensor * dst) -> bool {
+                    const int64_t ne0 = src->ne[0];
+                    const int64_t ne1 = src->ne[1];
+                    const ggml_type_traits * traits = ggml_get_type_traits(src->type);
+                    if (!traits || !traits->to_float) return false;
+                    std::vector<uint8_t> raw(ggml_nbytes(src));
+                    ggml_backend_tensor_get(src, raw.data(), 0, raw.size());
+                    const size_t src_row_bytes = ggml_row_size(src->type, ne0);
+                    std::vector<float> f32_row((size_t) ne0);
+                    std::vector<ggml_fp16_t> f16_data((size_t) ne0 * (size_t) ne1);
+                    for (int64_t r = 0; r < ne1; ++r) {
+                        traits->to_float(raw.data() + (size_t) r * src_row_bytes,
+                                         f32_row.data(), ne0);
+                        ggml_fp32_to_fp16_row(f32_row.data(),
+                                              f16_data.data() + (size_t) r * (size_t) ne0, ne0);
+                    }
+                    ggml_backend_tensor_set(dst, f16_data.data(), 0,
+                                            f16_data.size() * sizeof(ggml_fp16_t));
+                    return true;
+                };
+                bool dq_ok = true;
+                size_t dq_bytes = 0;
+                if (new_pred) {
+                    dq_ok = dq_ok && dequant_to_f16(out.selector.pred_cb, new_pred);
+                    dq_bytes += ggml_nbytes(new_pred);
+                }
+                if (new_succ) {
+                    dq_ok = dq_ok && dequant_to_f16(out.selector.succ_cb, new_succ);
+                    dq_bytes += ggml_nbytes(new_succ);
+                }
+                if (dq_ok) {
+                    if (new_pred) out.selector.pred_cb = new_pred;
+                    if (new_succ) out.selector.succ_cb = new_succ;
+                    std::fprintf(stderr,
+                                 "[draft GGUF] selector codebooks dequantized to f16 (%.1f MiB)\n",
+                                 dq_bytes / (1024.0 * 1024.0));
+                } else {
+                    ggml_backend_buffer_free(out.selector.cb_buf);
+                    out.selector.cb_buf = nullptr;
+                    ggml_free(out.selector.cb_ctx);
+                    out.selector.cb_ctx = nullptr;
+                }
+            } else {
+                ggml_free(out.selector.cb_ctx);
+                out.selector.cb_ctx = nullptr;
+            }
         }
     }
 

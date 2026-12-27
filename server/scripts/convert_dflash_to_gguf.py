@@ -150,8 +150,10 @@ def load_arch(safetensors: Path, header: dict) -> dict:
         # and DFlash 2). HF: layer_types + sliding_window; a top-level
         # is_causal=false (DFlash 2) makes every layer bidirectional, which is
         # our default (no SWA pattern emitted).
+        if "is_causal" in c and c["is_causal"] is not None:
+            a["is_causal"] = bool(c["is_causal"])
         lt = c.get("layer_types")
-        if lt and c.get("sliding_window") and c.get("is_causal", None) is not False:
+        if lt and c.get("sliding_window"):
             a["swa_window"]  = int(c["sliding_window"])
             a["swa_pattern"] = [str(x) == "sliding_attention" for x in lt]
         print(f"[info] read arch from {cfg_path}")
@@ -535,6 +537,8 @@ def main():
     writer.add_uint32(f"{ARCH}.vocab_size",              a["vocab"])
     writer.add_float32(f"{ARCH}.attention.layer_norm_rms_epsilon", a["rms_eps"])
     writer.add_float32(f"{ARCH}.rope.freq_base",         a["rope_theta"])
+    if "is_causal" in a:
+        writer.add_bool(f"{ARCH}.attention.causal",    a["is_causal"])
     if a.get("yarn_factor", 0.0) > 1.0:
         writer.add_string(f"{ARCH}.rope.scaling.type", "yarn")
         writer.add_float32(f"{ARCH}.rope.scaling.factor", a["yarn_factor"])

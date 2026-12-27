@@ -38,7 +38,9 @@ public:
         std::string path;
         std::optional<std::string> mmproj_path;
         std::optional<DevicePlacement> mmproj_device;
+        size_t max_request_images = MAX_REQUEST_IMAGES;
         std::optional<std::string> ple_path;
+        std::vector<LoraAdapterSpec> loras;
         GgufModelInfo metadata;
     };
 

@@ -35,6 +35,7 @@
 #include "internal.h"
 #include "cluster/cluster_config.h"
 #include "common/layer_split_utils.h"
+#include "common/lora.h"
 #include "common/paged_attention_config.h"
 #include "common/prefill_attention_mode.h"
 #include "deepseek4_image_spans.h"
@@ -70,6 +71,8 @@ inline constexpr int DS4_STAGED_PREFILL_LAYERS_PER_STEP = 6;
 // explicit opt-in whose fused graph models a second boundary.
 inline constexpr int DS4_CONSERVATIVE_VERIFY_MAX_TOKENS = 4;
 inline constexpr int DS4_Q5_VERIFY_TOKENS = 5;
+// V4.1 tokenwise verify handles up to six tokens (matching DSpark rollback staging).
+inline constexpr int DS4_TOKENWISE_VERIFY_MAX_TOKENS = 6;
 
 struct MoeHybridPlacement;
 struct MoeHybridConfig;
@@ -207,6 +210,21 @@ struct DeepSeek4Layer {
     ggml_tensor * ffn_up_exps        = nullptr;  // [n_embd, n_ff_exp, n_expert]
     ggml_tensor * ffn_down_exps      = nullptr;  // [n_ff_exp, n_embd, n_expert]
 
+    // Optional Lucechip LUT-VQ companion tensors per part (0=gate, 1=up, 2=down)
+    struct LutVqPartTensors {
+        ggml_tensor * codes  = nullptr;  // 1D I8 raw 256B-aligned variable-size codes slab
+        ggml_tensor * index  = nullptr;  // 1D I8 [n_expert * 32] luce_lutvq_expert_desc array
+        ggml_tensor * lut_d8 = nullptr;  // [8, 1024, n_sg] I8 Direct LUT (optional)
+        ggml_tensor * lut_d4 = nullptr;  // [4, 1024, n_sg] I8 Direct LUT (optional)
+        ggml_tensor * lut_d2 = nullptr;  // [2, 1024, n_sg] I8 Direct LUT (optional)
+        // Exact per-expert 256B-aligned code bytes read from `lutvq_index` at load time
+        // so ownership fitting and image admission account for variable-mode experts exactly.
+        std::vector<uint64_t> expert_codes_bytes;
+        // Exact replicated per-owner LUT + Q256 signs overhead bytes for this projection.
+        uint64_t fixed_lut_bytes = 0;
+    };
+    LutVqPartTensors lutvq[3];
+
     // Shared expert
     ggml_tensor * ffn_gate_shexp     = nullptr;  // [n_embd, n_ff_exp]
     ggml_tensor * ffn_up_shexp       = nullptr;  // [n_embd, n_ff_exp]
@@ -236,6 +254,7 @@ struct DeepSeek4Weights {
     ggml_tensor * tok_embd       = nullptr;  // [n_embd, n_vocab]
     ggml_tensor * out_norm       = nullptr;  // [n_embd]
     ggml_tensor * output         = nullptr;  // [n_embd, n_vocab]
+    ggml_tensor * lutvq_q256_signs = nullptr; // [256] I8 Rademacher signs (optional, LUT-VQ)
 
     // Output HC (final residual stream merge before lm_head)
     ggml_tensor * output_hc_fn    = nullptr;  // [n_hc * n_embd, hc_mix_dim]
@@ -395,6 +414,8 @@ struct DeepSeek4Weights {
     std::vector<float>   selection_bias_host;
     bool fused_decode        = false;
     bool fused_verify_f16_kv = false;
+
+    std::shared_ptr<LoraWeights> lora;
 };
 
 // True when the image router biases were loaded, i.e. the backend was started
@@ -433,10 +454,6 @@ inline bool deepseek4_is_index_source(const DeepSeek4Weights & w, int il) {
 // Layer whose compressed rows (and index keys) `il` attends over.
 inline int deepseek4_kv_source_layer(const DeepSeek4Weights & w, int il) {
     return (il >= 0 && (size_t) il < w.kv_src.size()) ? w.kv_src[(size_t) il] : il;
-}
-// Layer whose top-k `il` reuses (see DeepSeek4Weights::shared_index_topk).
-inline int deepseek4_index_source_layer(const DeepSeek4Weights & w, int il) {
-    return (il >= 0 && (size_t) il < w.idx_src.size()) ? w.idx_src[(size_t) il] : il;
 }
 
 // ─── KV Cache ───────────────────────────────────────────────────────────
@@ -552,6 +569,7 @@ struct DeepSeek4Cache {
     int cur_pos  = 0;
     int max_ctx  = 0;
     int n_layer  = 0;
+    size_t max_request_images = MAX_REQUEST_IMAGES;  // 0 = unlimited
 
     std::vector<DeepSeek4LayerCache> layers;
     PrefillAttentionMode prefill_mode = PrefillAttentionMode::Exact;
@@ -613,6 +631,7 @@ struct DeepSeek4BackendConfig {
     std::string  model_path;
     std::string  mmproj_path;
     int          mmproj_gpu   = -1;    // vision encoder GPU; -1 = the target's
+    size_t       max_request_images = MAX_REQUEST_IMAGES;  // 0 = unlimited
     std::string  draft_path;   // DSpark drafter; empty falls back to LUCE_DS4_DRAFT
     DevicePlacement device;
     DevicePlacement draft_device;  // auto backend: LUCE_DS4_DRAFT_GPU/_BACKEND, else the target
@@ -632,6 +651,7 @@ struct DeepSeek4BackendConfig {
     std::string  protected_experts_path;  // {"layer": [expert ids]} (JSON)
     // Expert-parallel cluster rank (--cluster-*); size 0 = a single box.
     cluster::ClusterConfig cluster;
+    std::vector<LoraAdapterSpec> loras;
 };
 
 // ─── Function declarations ──────────────────────────────────────────────
@@ -727,6 +747,15 @@ bool load_deepseek4_gguf_partial(const std::string & path,
                                   DeepSeek4Weights & out);
 
 void free_deepseek4_weights(DeepSeek4Weights & w);
+
+// Map GGUF tensor names to live DeepSeek4/4.1 base tensors eligible for LoRA.
+// For layer-split shards, restrict to [layer_begin, layer_end) and pass
+// include_output=true only on the shard that owns the LM head.
+std::unordered_map<std::string, const ggml_tensor *> build_deepseek4_lora_target_map(
+    const DeepSeek4Weights & w,
+    int layer_begin = 0,
+    int layer_end = -1,
+    bool include_output = true);
 
 // Release graph allocators and host mirrors that retain model tensor pointers.
 // This must run before the owning ggml context is destroyed.
@@ -1014,6 +1043,13 @@ inline bool deepseek4_is_window_state(const DeepSeek4CompressorState & st, int r
            st.state_kv->ne[1] == ratio && st.state_score->ne[1] == ratio;
 }
 
+// Maximum tokens supported by ds4_try_fused_verify_step for this model:
+// ROCMFP2/3_MIX kernels are bounded by GGML_CUDA_DS4_MIX_MMV_MAX_TOKENS (5);
+// V4.1 tokenwise verify on non-MIX weights supports up to DS4_TOKENWISE_VERIFY_MAX_TOKENS (6).
+int deepseek4_fused_verify_max_tokens(
+    const DeepSeek4Weights & w,
+    const MoeHybridStorage * hybrid);
+
 bool deepseek4_step_layer_range(
     ggml_backend_t              backend,
     int                         device,
@@ -1064,6 +1100,22 @@ int deepseek4_layer_major_device_rows(int device, const DeepSeek4Weights & w);
 // that fit, two at least; all of them when not even the first two fit, since
 // their residual is on the host either way. The rest run as the next pass.
 int deepseek4_layer_major_pass_bands(const std::vector<int> & bands, int tail_rows, long long device_rows);
+
+// True when deepseek4_step_layer_range's layer-range FFN can join hot and cold
+// owners directly on the device instead of combining in host memory. Must stay
+// aligned with eval_ds4_layer_range_hybrid_ffn's device_ffn_input check: a
+// layer with streamed experts (n_streamed > 0) always runs on the host path
+// and never populates block_out / block_out_cold.
+bool deepseek4_ffn_device_join_possible(
+    bool device_input_enabled,
+    int n_streamed,
+    bool expert_major_enabled,
+    bool cold_on_gpu,
+    bool has_distinct_cold_backend,
+    int n_hot_stack,
+    int n_cold_stack,
+    int n_expert,
+    bool split_owner_device_join);
 
 // One sequence of a shared prefill pass: `n_tokens` rows of `embed` starting
 // at `kv_start` of `cache`, with the sequence's image spans in its own prompt
@@ -1129,6 +1181,23 @@ bool deepseek4_validate_image_batch(
     int count, int position, vision::ImageSpanView spans,
     bool & has_images, std::string & error);
 
+bool build_deepseek4_moe_hybrid_storage_from_file(
+    const std::string &         path,
+    ggml_backend_t              backend,
+    const DeepSeek4Weights &    w,
+    const MoeHybridPlacement &  placement,
+    const MoeHybridConfig *     cfg_override,
+    MoeHybridStorage &          out,
+    std::string *               err = nullptr);
+
+bool build_deepseek4_moe_hybrid_storage_from_file(
+    const std::string &         path,
+    ggml_backend_t              backend,
+    const DeepSeek4Weights &    w,
+    const MoeHybridPlacement &  placement,
+    MoeHybridStorage &          out,
+    std::string *               err = nullptr);
+
 bool build_deepseek4_moe_hybrid_storage_from_file_with_mmap(
     const std::string &         path,
     ggml_backend_t              backend,
@@ -1150,12 +1219,14 @@ bool rematerialize_deepseek4_moe_hybrid_hot_experts(
     std::string *               err = nullptr);
 
 // Attach each compact GPU owner tensor to the learned decode-table rows for
-// the global experts stored in that tensor.
+// the global experts stored in that tensor. Pass `register_cold = false` on
+// target-only reinstates where cold stacks stayed resident and registered.
 bool register_deepseek4_moe_hybrid_mix_tables(
     const std::string &         path,
     const DeepSeek4Weights &    w,
     MoeHybridStorage &          storage,
-    std::string *               err = nullptr);
+    std::string *               err = nullptr,
+    bool                        register_cold = true);
 
 // Snapshot
 struct DeepSeek4Snapshot {

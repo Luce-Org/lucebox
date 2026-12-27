@@ -377,6 +377,7 @@ jobs:
             test_cuda_copy_batch
             test_ds4_fused_ops_cuda
             test_qn_split_fusions
+            test_luce_lutvq_gpu
           )
           cmake --build build --target "${targets[@]}" -j"$(nproc)"
           command -v ccache >/dev/null && ccache -s || true
@@ -386,6 +387,7 @@ jobs:
           ./server/build/test_deepseek4_mmid_grouped_cuda
           ./server/build/test_deepseek4_unit
           ./server/build/test_ds4_fused_ops_cuda
+          ./server/build/test_luce_lutvq_gpu
           ctest --test-dir server/build --output-on-failure \
             -R 'cuda_pool_shutdown|rocmfp3_mix_registry|rocmfp_mix_slice_matvec|rocmfp_mix_gateup_glu|ds4_mix_registry_teardown|ggml_cluster_allreduce|test_cuda_copy_batch\.|test_cuda_copy_batch_disabled$'
 
@@ -437,16 +439,17 @@ jobs:
 
   gpu-tests-amd:
     name: GPU tests (${{ matrix.device_name }}, ${{ matrix.arch }} / ROCm)
-    # Companion to the NVIDIA jobs: lucebox3 carries both an R9700 and the Strix
-    # Halo iGPU. Run the same HIP suite once per device with an explicit visibility
-    # mask. GitHub-hosted runners cannot execute these kernels.
-    # hipcc is not on the runner's minimal PATH, so invoke it by absolute path.
+    # Companion to the NVIDIA jobs: each ROCm CI box (e.g. lucebox3, lucebox6)
+    # carries both an R9700 and the Strix Halo iGPU. Run the same HIP suite once
+    # per device with an explicit visibility mask. GitHub-hosted runners cannot
+    # execute these kernels. hipcc is not on the runner's minimal PATH, so
+    # invoke it by absolute path.
     #
     # SECURITY: same model as gpu-tests - fork PRs run only after a maintainer
     # approves the workflow run (approval_policy=all_external_contributors).
     # Gate only on the fast plan step so ROCm jobs start in parallel with
-    # uv-workspace. The two AMD matrix jobs share one physical runner and
-    # therefore execute one at a time.
+    # uv-workspace. Boxes in the `lucebox-rocm-ci` pool run .github/ci/runner_gate.py
+    # so busy boxes pause their listener between jobs and free boxes pick up work.
     # !cancelled() keeps a failed plan from skipping the job: it then runs.
     needs: [plan]
     if: ${{ !cancelled() && needs.plan.outputs.gpu != 'false' }}
@@ -460,7 +463,7 @@ jobs:
           - device_name: Strix Halo Radeon 8060S
             arch: gfx1151
             device_index: "1"
-    runs-on: [self-hosted, lucebox3]
+    runs-on: [self-hosted, lucebox-rocm-ci]
     # Up to 120 minutes waiting for development work on the box, and room to
     # rerun steps stopped for it (.github/ci/box_step.sh). Lightweight setup and
     # health checks run immediately outside box_step.sh; heavy ROCm builds and
@@ -483,10 +486,10 @@ jobs:
       LUCE_TEST_MODEL_QWEN35: /opt/models/Qwen3.8-27B-UD-IQ4_XS.gguf
       LUCE_TEST_MODEL_DEEPSEEK41_DRAFT: /opt/models/DeepSeek-V4.1-Flash-1017-DSpark-draft-MXFP4-Q8.gguf
     # Collapse queued main pushes per arch (at most one active + one pending) so
-    # rapid merges don't pile redundant lucebox3 builds, while keeping each PR
-    # run in its own group so PRs never cancel one another on lucebox3.
+    # rapid merges don't pile redundant ROCm builds, while keeping each PR run
+    # in its own group so PRs never cancel one another across the ROCm CI pool.
     concurrency:
-      group: ${{ github.event_name == 'push' && format('lucebox3-main-{0}', matrix.arch) || format('lucebox3-run-{0}-{1}', github.run_id, matrix.arch) }}
+      group: ${{ github.event_name == 'push' && format('rocm-main-{0}', matrix.arch) || format('rocm-run-{0}-{1}', github.run_id, matrix.arch) }}
       cancel-in-progress: false
     steps:
       - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
@@ -634,6 +637,7 @@ jobs:
               test_qwen4exp_qsa_ids test_qwen4exp_indexer_score test_rope_tail \
               test_mmb_cublas_diff test_convert_vec test_getrows_scalar \
               test_rms_norm_scale test_mul_mat_host_input test_mmid_regression test_qn_split_fusions \
+              test_luce_lutvq_gpu \
             --parallel "$jobs"
           ccache -s
 
@@ -658,6 +662,8 @@ jobs:
           "$b/test_ggml_cluster_allreduce"
           "$b/test_cuda_copy_batch"
           "$b/test_rope_tail"
+          "$b/test_luce_lutvq_gpu"
+          LUCE_LUTVQ_WMMA_PREFILL=0 "$b/test_luce_lutvq_gpu"
           # Keep PagedAttention in ctest so DirectPath cases get fresh
           # processes for their process-cached FORCE_PARTITIONS override.
           ctest --test-dir "$b" \
@@ -745,21 +751,22 @@ jobs:
             -R 'rocmfpx_reference|rocmfpx_mmq|deepseek4_mmid_grouped_cuda'
 
   serve-smoke-amd:
-    name: Serve Qwen 3.8 27B and DeepSeek V4.1 Flash (lucebox3 / ROCm)
-    # The two models lucebox3 serves, started as Lucebox Manage starts them, each
+    name: Serve Qwen 3.8 27B and DeepSeek V4.1 Flash (ROCm)
+    # The two models a ROCm CI box serves, started as Lucebox Manage starts them, each
     # asked to count to 30 with its drafter's drafts accepted (.github/ci/serve_smoke.sh).
     # Qwen 3.8 27B runs on the R9700 with the DFlash2 drafter, eight at once. DeepSeek
     # V4.1 Flash is 383 GB, so it runs only across both GPUs and the SSD (the
     # ds41-halo profile), with the DSpark drafter; it replaces the V4 the per-device
     # job loaded for ds4_load_transactional, a qtype-105 load V4.1 files (qtype 107)
-    # cannot run. After gpu-tests-amd on the same runner, so a kernel failure stops it
-    # before the model loads. Each model's step runs when plan says the
-    # change can affect it.
+    # cannot run. Uses the `lucebox-rocm-serve` capability label so only boxes with
+    # the full 383 GB DS4.1 weights staged accept this job. Runs after gpu-tests-amd
+    # so a kernel failure stops it before the model loads. Each model's step runs
+    # when plan says the change can affect it.
     needs: [gpu-tests-amd, plan]
     if: >-
       ${{ !cancelled() && needs.gpu-tests-amd.result == 'success' &&
       (needs.plan.outputs.qwen38 != 'false' || needs.plan.outputs.ds41 != 'false') }}
-    runs-on: [self-hosted, lucebox3]
+    runs-on: [self-hosted, lucebox-rocm-serve]
     # Up to 120 minutes waiting for development work on the box, and room to
     # rerun GPU serve steps stopped for it (.github/ci/box_step.sh).
     timeout-minutes: 210
@@ -774,8 +781,8 @@ jobs:
       LUCE_TEST_MODEL_QWEN38_DRAFT: /opt/models/Qwen3.8-27B-DFlash2-Q8_0.gguf
       LUCE_TEST_MODEL_DEEPSEEK41: /opt/models/DeepSeek-V4.1-Flash-1017-ROCMFP2S-IM1017.gguf
       LUCE_TEST_MODEL_DEEPSEEK41_DRAFT: /opt/models/DeepSeek-V4.1-Flash-1017-DSpark-draft-MXFP4-Q8.gguf
-    # No job concurrency group, as in gpu-tests: lucebox3's one runner queues its jobs
-    # (and gpu-tests-amd above already collapses queued main pushes).
+    # No job concurrency group, as in gpu-tests: each runner executes one job at a
+    # time (and gpu-tests-amd above already collapses queued main pushes).
     steps:
       - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
 

@@ -64,6 +64,10 @@ public:
     int32_t bos_id() const { return bos_id_; }
     int32_t vocab_size() const { return (int32_t)id_to_token_.size(); }
 
+    // The GGUF-embedded chat template (tokenizer.chat_template), empty if the
+    // file has none.
+    const std::string & chat_template() const { return chat_template_; }
+
     // Look up a token by its exact string. Returns -1 if not found.
     int32_t token_to_id(const std::string & token) const;
 
@@ -73,6 +77,9 @@ public:
 
     // True for a control token (GGUF token type control).
     bool is_control_token(int32_t id) const;
+
+    // Tekken / Pixtral pre-tokenizer (exposed for unit tests).
+    static std::vector<std::string> pre_tokenize_tekken(const std::string & text, bool num3);
 
 private:
     // Pre-tokenize text into pieces using Qwen3/3.5 regex pattern.
@@ -111,10 +118,16 @@ private:
     int32_t eos_id_ = -1;
     int32_t eos_chat_id_ = -1;  // <|im_end|> for Qwen3
 
+    std::string chat_template_;
+
     // Pre-tokenizer type
     // DEEPSEEK3 (`deepseek-v3`/`joyai-llm` pre): \p{N}{1,3} and
     // [一-龥぀-ゟ゠-ヿ]+ are split off before the main pattern.
-    enum class PreTokenizer { QWEN2, QWEN35, QWEN4, DEEPSEEK3 };
+    // TEKKEN (`tekken`/`pixtral` pre): Mistral Tekken pattern with
+    // case-transition splits and one character per digit.
+    // TEKKEN_NUM3 (`tekken-num3` pre): same, with digit runs grouped into
+    // right-aligned groups of three (1,234,567).
+    enum class PreTokenizer { QWEN2, QWEN35, QWEN4, DEEPSEEK3, TEKKEN, TEKKEN_NUM3 };
     PreTokenizer pre_type_ = PreTokenizer::QWEN35;
 
     // Decode mode: SentencePiece tokens use UTF-8 with ▁ for space;

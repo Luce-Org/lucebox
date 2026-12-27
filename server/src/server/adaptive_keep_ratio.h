@@ -79,7 +79,6 @@ public:
         std::lock_guard<std::mutex> lock(mu_);
         auto it = map_.find(session_id);
         if (it == map_.end()) return fallback;
-        lru_.splice(lru_.begin(), lru_, it->second.lru_it);
         return it->second.state.last_keep;
     }
 
@@ -87,7 +86,6 @@ public:
         std::lock_guard<std::mutex> lock(mu_);
         auto it = map_.find(session_id);
         if (it == map_.end()) return 0.0f;
-        lru_.splice(lru_.begin(), lru_, it->second.lru_it);
         return it->second.state.ema;
     }
 
@@ -95,7 +93,6 @@ public:
         std::lock_guard<std::mutex> lock(mu_);
         auto it = map_.find(session_id);
         if (it == map_.end()) return 0;
-        lru_.splice(lru_.begin(), lru_, it->second.lru_it);
         return it->second.state.turn_count;
     }
 

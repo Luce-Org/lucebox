@@ -3,6 +3,7 @@
 #include "tq3-quant.cuh"
 #include "rocmfp3_mix.cuh"
 #include "rocmfp2_mix.cuh"
+#include "lutvq.cuh"
 #include "../../rocmfp4/rocmfp4_hip_scale.cuh"
 
 #include <cstdint>
@@ -956,6 +957,8 @@ to_fp16_cuda_t ggml_get_to_fp16_cuda(ggml_type type) {
             return dequantize_rocmfp3_mix_to_fp16_cuda;
         case GGML_TYPE_Q2_1_ROCMFP2_MIX:
             return dequantize_rocmfp2_mix_to_fp16_cuda;
+        case GGML_TYPE_LUCE_LUTVQ:
+            return dequantize_lutvq_to_fp16_cuda;
         case GGML_TYPE_Q6_0_ROCMFPX:
             return dequantize_block_cont_cuda<QK_ROCMFP6, QR_ROCMFP6, dequantize_rocmfpx_fp6>;
         case GGML_TYPE_Q8_0_ROCMFPX:

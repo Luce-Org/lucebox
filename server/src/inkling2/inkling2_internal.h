@@ -15,6 +15,7 @@
 #pragma once
 
 #include "internal.h"
+#include "common/lora.h"
 #include "ggml-cuda.h"
 
 #include <array>
@@ -319,6 +320,7 @@ struct Inkling2Weights {
 
     std::vector<Inkling2Layer>     layers;      // size = n_layer_phys (24)
     std::vector<Inkling2LoopLayer> loop_layers; // size = core_end - core_start (12)
+    std::shared_ptr<LoraWeights>   lora;        // optional GGUF LoRA adapters (--lora)
 
     Inkling2DSparkWeights dspark;
     Inkling2TwoDSDWeights twodsd;
@@ -392,6 +394,114 @@ bool load_inkling2_gguf(const std::string & path,
                         ggml_backend_t expert_backend,
                         Inkling2Weights & out,
                         std::string & error);
+
+// Build canonical GGUF tensor name -> base ggml_tensor* map for LoRA binding.
+std::unordered_map<std::string, const ggml_tensor *> build_inkling2_lora_target_map(
+    const Inkling2Weights & w);
+
+inline bool inkling2_has_wqgrs_lora(const LoraWeights * lora, const Inkling2Layer & L) {
+    return lora && (lora->has(L.wq) || lora->has(L.wqkv_gate) ||
+                    lora->has(L.attn_rel) || lora->has(L.attn_sink_proj));
+}
+
+inline bool inkling2_has_wqkvgrs_lora(const LoraWeights * lora, const Inkling2Layer & L) {
+    return inkling2_has_wqgrs_lora(lora, L) ||
+           (lora && (lora->has(L.wk) || lora->has(L.wv)));
+}
+
+inline bool inkling2_has_wk_dyn_lora(const LoraWeights * lora, const Inkling2Layer & L) {
+    return lora && (lora->has(L.wk) || lora->has(L.attn_k_conv_proj));
+}
+
+inline bool inkling2_has_wv_dyn_lora(const LoraWeights * lora, const Inkling2Layer & L) {
+    return lora && (lora->has(L.wv) || lora->has(L.attn_v_conv_proj));
+}
+
+inline bool inkling2_has_expert_lora(const LoraWeights * lora, const Inkling2Layer & L) {
+    return lora && (lora->has(L.ffn_gate_up_exps) || lora->has(L.ffn_down_exps));
+}
+
+inline bool inkling2_has_ctrl_down_qkv_lora(const LoraWeights * lora, const Inkling2LoopLayer & loop) {
+    return lora && (lora->has(loop.ctrl_down[0]) || lora->has(loop.ctrl_down[1]) ||
+                    lora->has(loop.ctrl_down[2]));
+}
+
+inline bool inkling2_has_ctrl_gf_qkv_lora(const LoraWeights * lora, const Inkling2LoopLayer & loop) {
+    return lora && (lora->has(loop.ctrl_gain[0]) || lora->has(loop.ctrl_forget[0]) ||
+                    lora->has(loop.ctrl_gain[1]) || lora->has(loop.ctrl_forget[1]) ||
+                    lora->has(loop.ctrl_gain[2]) || lora->has(loop.ctrl_forget[2]));
+}
+
+inline bool inkling2_has_ctrl_gf_ffn_lora(const LoraWeights * lora, const Inkling2LoopLayer & loop) {
+    return lora && (lora->has(loop.ctrl_gain[Inkling2LoopLayer::CTRL_FFN]) ||
+                    lora->has(loop.ctrl_forget[Inkling2LoopLayer::CTRL_FFN]));
+}
+
+inline ggml_tensor * inkling2_ctrl_down_qkv_lora(
+        ggml_context * c, const LoraWeights * lora, const Inkling2LoopLayer & loop, ggml_tensor * cpre) {
+    const int64_t H2 = cpre->ne[0];
+    const int64_t T  = cpre->ne[1];
+    ggml_tensor * gs[3] = {};
+    for (int j = 0; j < 3; ++j) {
+        ggml_tensor * cpre_j = ggml_view_2d(c, cpre, H2, T, cpre->nb[1], (size_t) j * cpre->nb[2]);
+        ggml_tensor * wj = loop.ctrl_down_f16[j] ? loop.ctrl_down_f16[j] : loop.ctrl_down[j];
+        ggml_tensor * gj = lora_apply(c, lora, loop.ctrl_down[j], cpre_j, ggml_mul_mat(c, wj, cpre_j));
+        gs[j] = ggml_reshape_3d(c, gj, gj->ne[0], T, 1);
+    }
+    return ggml_concat(c, ggml_concat(c, gs[0], gs[1], 2), gs[2], 2);
+}
+
+inline ggml_tensor * inkling2_ctrl_gf_qkv_lora(
+        ggml_context * c, const LoraWeights * lora, const Inkling2LoopLayer & loop, ggml_tensor * gate) {
+    // Keep the derived Q8_0 base product intact so adapting one gain/forget
+    // projection does not alter the base quantization of any sibling channel.
+    ggml_tensor * base = ggml_mul_mat(c, loop.ctrl_gf_qkv, gate); // [2*H, T, 3]
+    const int64_t R  = gate->ne[0];
+    const int64_t T  = gate->ne[1];
+    const int64_t H2 = base->ne[0];
+    const int64_t H  = H2 / 2;
+    ggml_tensor * gfs[3] = {};
+    for (int j = 0; j < 3; ++j) {
+        ggml_tensor * base_j = ggml_view_2d(c, base, H2, T, base->nb[1], (size_t) j * base->nb[2]);
+        const bool has_g = lora && lora->has(loop.ctrl_gain[j]);
+        const bool has_f = lora && lora->has(loop.ctrl_forget[j]);
+        ggml_tensor * cat_j = nullptr;
+        if (!has_g && !has_f) {
+            cat_j = base_j;
+        } else {
+            ggml_tensor * gate_j = ggml_view_2d(c, gate, R, T, gate->nb[1], (size_t) j * gate->nb[2]);
+            ggml_tensor * gain_j = ggml_view_2d(c, base_j, H, T, base_j->nb[1], 0);
+            ggml_tensor * fgt_j  = ggml_view_2d(c, base_j, H, T, base_j->nb[1], (size_t) H * base_j->nb[0]);
+            if (has_g) gain_j = lora_apply(c, lora, loop.ctrl_gain[j], gate_j, ggml_cont(c, gain_j));
+            if (has_f) fgt_j  = lora_apply(c, lora, loop.ctrl_forget[j], gate_j, ggml_cont(c, fgt_j));
+            cat_j = ggml_concat(c, gain_j, fgt_j, 0);
+        }
+        gfs[j] = ggml_reshape_3d(c, ggml_cont(c, cat_j), H2, T, 1);
+    }
+    return ggml_concat(c, ggml_concat(c, gfs[0], gfs[1], 2), gfs[2], 2);
+}
+
+inline ggml_tensor * inkling2_ctrl_gf_ffn_lora(
+        ggml_context * c, const LoraWeights * lora, const Inkling2LoopLayer & loop, ggml_tensor * gate) {
+    ggml_tensor * base = ggml_mul_mat(c, loop.ctrl_gf[Inkling2LoopLayer::CTRL_FFN], gate); // [2*H, T]
+    const int64_t H = base->ne[0] / 2;
+    const int64_t T = base->ne[1];
+    const bool has_g = lora && lora->has(loop.ctrl_gain[Inkling2LoopLayer::CTRL_FFN]);
+    const bool has_f = lora && lora->has(loop.ctrl_forget[Inkling2LoopLayer::CTRL_FFN]);
+    if (!has_g && !has_f) return base;
+    ggml_tensor * gain = ggml_view_2d(c, base, H, T, base->nb[1], 0);
+    ggml_tensor * fgt  = ggml_view_2d(c, base, H, T, base->nb[1], (size_t) H * base->nb[0]);
+    if (has_g) gain = lora_apply(c, lora, loop.ctrl_gain[Inkling2LoopLayer::CTRL_FFN], gate, ggml_cont(c, gain));
+    if (has_f) fgt  = lora_apply(c, lora, loop.ctrl_forget[Inkling2LoopLayer::CTRL_FFN], gate, ggml_cont(c, fgt));
+    return ggml_concat(c, gain, fgt, 0);
+}
+
+inline size_t inkling2_lora_extra_nodes(const Inkling2Weights & w, int pass_mult = 1) {
+    if (!w.lora || w.lora->empty()) return 0;
+    // Account for unstacked/view/concat ops + 5 ops per LoRA pair across loop passes.
+    return static_cast<size_t>(lora_extra_graph_nodes(w.lora.get())) *
+           static_cast<size_t>(std::max(1, pass_mult)) * 3;
+}
 
 bool load_inkling2_dspark_safetensors(const std::string & path,
                                       ggml_backend_t backend,

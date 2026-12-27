@@ -1221,6 +1221,8 @@ struct ggml_cuda_device_info {
 const ggml_cuda_device_info & ggml_cuda_info();
 
 void ggml_cuda_set_device(int device);
+void ggml_cuda_capture_quiesce_enter();
+void ggml_cuda_capture_quiesce_exit();
 bool ggml_cuda_qwen4exp_enabled();
 bool ggml_cuda_qwen4exp_graph();
 void ggml_cuda_qn_fusion_taken(ggml_cuda_qn_fusion kind);   // ggml_backend_cuda_get_qn_fusion_count
@@ -1233,6 +1235,7 @@ struct ggml_cuda_pool {
     virtual void free(void * ptr, size_t size) = 0;
     virtual bool is_legacy() const = 0;
     virtual size_t trim() = 0;
+    virtual uint64_t reclaim_generation() const { return 0; }
 };
 
 template<typename T>
@@ -1322,6 +1325,9 @@ struct ggml_cuda_graph {
     // GGML_CUDA_GRAPH_STATS=1 counters
     uint64_t stat_total = 0, stat_replay = 0, stat_capture = 0, stat_eager = 0;
     uint64_t uid = 0;
+    uint64_t lutvq_registry_gen = 0;
+    uint64_t pool_reclaim_gen = 0;
+    bool has_lutvq = false;
     struct node_properties {
         ggml_tensor node;
         void *   node_src_data_ptrs[GGML_MAX_SRC];
@@ -1693,6 +1699,18 @@ struct ggml_backend_cuda_context {
         }
         return false;
     }
+
+    uint64_t pool_reclaim_generation() const {
+        uint64_t sum = 0;
+        for (int dev = 0; dev < GGML_CUDA_MAX_DEVICES; ++dev) {
+            for (int st = 0; st < GGML_CUDA_MAX_STREAMS; ++st) {
+                if (pools[dev][st] != nullptr) {
+                    sum += pools[dev][st]->reclaim_generation();
+                }
+            }
+        }
+        return sum;
+    }
 #endif // USE_CUDA_GRAPH
 
     explicit ggml_backend_cuda_context(int device) :
@@ -1762,6 +1780,12 @@ void ggml_cuda_backend_entry(ggml_backend_cuda_context * ctx);
 cudaStream_t ggml_cuda_enter_stream(ggml_backend_cuda_context * ctx);
 // Creates the side copy stream and its two events on first use.
 void ggml_cuda_side_stream_init(ggml_backend_cuda_context * ctx);
+
+// Spill- and UMA-aware weight-slab allocator shared by side-registry weight tables (e.g. LUT-VQ).
+// Mirrors ggml_backend_cuda_buffer_type_alloc_buffer / free_buffer so companion weight slabs obey
+// the exact same host-spill and managed-memory admission policy as primary weight buffers.
+cudaError_t ggml_cuda_alloc_and_copy_weight(void ** ptr, const void * src, size_t size, int device);
+cudaError_t ggml_cuda_free_weight(void * ptr, int device);
 
 struct ggml_cuda_mm_fusion_args_host {
     const ggml_tensor * x_bias = nullptr;

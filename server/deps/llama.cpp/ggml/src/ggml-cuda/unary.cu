@@ -301,8 +301,37 @@ static __global__ void unary_gated_q8_kernel(const float * x, const float * g, f
     }
 }
 
+template <float (*op)(float)>
+static __global__ void unary_gated_op_kernel_vec4(
+        const float * __restrict__ x, const float * __restrict__ g, float * __restrict__ dst,
+        const int64_t n4, const int64_t o0_4, const int64_t o1_4) {
+    const int64_t row = blockIdx.y;
+    const int64_t col = int64_t(blockDim.x) * blockIdx.x + threadIdx.x;
+    if (col >= n4) return;
+    const float4 xv = reinterpret_cast<const float4 *>(x)[row * o0_4 + col];
+    const float4 gv = reinterpret_cast<const float4 *>(g)[row * o1_4 + col];
+    float4 out;
+    out.x = op(xv.x) * gv.x;
+    out.y = op(xv.y) * gv.y;
+    out.z = op(xv.z) * gv.z;
+    out.w = op(xv.w) * gv.w;
+    reinterpret_cast<float4 *>(dst)[row * n4 + col] = out;
+}
+
 template <float (*op)(float), typename T>
 static void unary_gated_cuda(const T * x, const T * g, T * dst, const int64_t k, const int64_t n, const int64_t o0, const int64_t o1, cudaStream_t stream) {
+    if constexpr (std::is_same<T, float>::value) {
+        if (k > 0 && n > 0 && (n & 3) == 0 && (o0 & 3) == 0 && (o1 & 3) == 0 &&
+            (reinterpret_cast<uintptr_t>(x) & 15) == 0 &&
+            (reinterpret_cast<uintptr_t>(g) & 15) == 0 &&
+            (reinterpret_cast<uintptr_t>(dst) & 15) == 0) {
+            const int64_t rows = k / n;
+            const int64_t n4 = n >> 2;
+            const dim3 grid((unsigned)((n4 + CUDA_GLU_BLOCK_SIZE - 1) / CUDA_GLU_BLOCK_SIZE), (unsigned)rows, 1);
+            unary_gated_op_kernel_vec4<op><<<grid, CUDA_GLU_BLOCK_SIZE, 0, stream>>>(x, g, dst, n4, o0 >> 2, o1 >> 2);
+            return;
+        }
+    }
     const int64_t num_blocks = (k + CUDA_GLU_BLOCK_SIZE - 1) / CUDA_GLU_BLOCK_SIZE;
     unary_gated_op_kernel<op><<<num_blocks, CUDA_GLU_BLOCK_SIZE, 0, stream>>>(x, g, dst, k, n, o0, o1);
 }

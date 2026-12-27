@@ -83,6 +83,13 @@ inline int deepseek4_max_paged_sequences(bool streamed_experts) {
         : DEEPSEEK4_MAX_PAGED_SEQUENCES;
 }
 
+static_assert(
+    DEEPSEEK4_MAX_STREAMED_PAGED_SEQUENCES ==
+    (DEEPSEEK4_MAX_PAGED_SEQUENCES < MoeStreamedMailbox::kMaxTokens
+         ? DEEPSEEK4_MAX_PAGED_SEQUENCES
+         : MoeStreamedMailbox::kMaxTokens),
+    "DEEPSEEK4_MAX_STREAMED_PAGED_SEQUENCES must match MoeStreamedMailbox::kMaxTokens");
+
 class DeepSeek4Backend : public ModelBackend, public IClusterParticipant {
 public:
     explicit DeepSeek4Backend(DeepSeek4BackendConfig cfg);
@@ -106,12 +113,20 @@ public:
                                       uint64_t context_capacity,
                                       uint64_t output_reserve,
                                       ImagePromptHandle & payload,
-                                      std::string & error,
-                                      size_t max_request_images = MAX_REQUEST_IMAGES) const override;
+                                      std::string & error) const override;
 
     bool park(ParkTarget target) override;
     bool unpark(ParkTarget target) override;
     bool is_target_parked() const override { return parked_; }
+    std::vector<std::array<uint8_t, 20>> lora_content_digests() const override {
+        return lora_digests_;
+    }
+    bool routing_content_digest(std::array<uint8_t, 20> & out) const override {
+        if (!has_routing_digest_) return false;
+        out = routing_content_digest_;
+        return true;
+    }
+    size_t snapshot_allowance_bytes() const override;
     Residency residency() const override;
     bool release_gpus(const std::vector<int> & gpus, std::string & error) override;
     bool reinstate(std::string & error) override;
@@ -135,6 +150,7 @@ public:
     // tensors carry stable names plus a meta/logits/feature sidecar, so they
     // serialize and rebind like the Qwen snapshots do.
     SnapshotRef snapshot_ref(int slot) const override;
+    OwnedSnapshot snapshot_detach(int slot) override;
     bool snapshot_adopt(int slot, ggml_context * ctx,
                         ggml_backend_buffer_t buf, int cur_pos,
                         int32_t last_tok = -1) override;
@@ -183,6 +199,26 @@ private:
     // the drafter (none, whole or split).
     bool cluster_agree_prefill_chunk();
     bool cluster_agree_drafter();
+    // --cluster-dense-rank: every setting that shapes a forward's exchanges.
+    bool cluster_agree_forward_plan();
+    // --cluster-dense-rank: the prompt-chunk plan the ranks run in step, put
+    // back after a reload (unpark) re-derived it from this rank's hardware.
+    // The drafter swap as agreed at start-up; the chunk caps as they stood
+    // before the reload (agreed, with any sticky reduction since).
+    struct AgreedDraftSwap {
+        bool set = false;
+        bool on = false;
+        int cap_with = 0;
+        int cap_without = 0;
+    };
+    AgreedDraftSwap agreed_draft_swap_;
+    struct ChunkPlan {
+        int cap = 0;
+        int long_chunk = 0;
+        bool swap_live = false;
+    };
+    ChunkPlan chunk_plan() const;
+    bool keep_cluster_chunk_plan(const ChunkPlan & before);
     std::unique_ptr<Ds4ClusterRuntime> cluster_;
 
     DeepSeek4BackendConfig cfg_;
@@ -190,6 +226,7 @@ private:
     ggml_backend_t         snap_backend_ = nullptr;
     ggml_backend_t         expert_backend_ = nullptr;
     DeepSeek4Weights       w_;
+    std::vector<std::array<uint8_t, 20>> lora_digests_;
     DeepSeek4Cache         cache_;
     DeepSeek4PagedCache    paged_cache_;
     std::unique_ptr<DeepSeek4BatchEngine> batch_engine_;
@@ -226,6 +263,7 @@ private:
         std::vector<float> spec_feat_window;
         std::vector<int32_t> tokens;
         bool has_tokens = false;
+        bool has_images = false;
         uint64_t gen = 0;
         bool used = false;
     };
@@ -283,6 +321,19 @@ private:
     // Once a long prompt selects the fragmentation-safe prefill shape, retain
     // it for later requests so the HIP arenas never switch back under load.
     int                            hybrid_prefill_chunk_cap_ = 0;
+    // Deterministic prefill chunk cap for positions < late_context_begin
+    // (32768 by default), sized against that shorter context and pipeline band
+    // count so prompts up to 32K keep full 4K chunks while >= 32K safely falls
+    // back to hybrid_prefill_chunk_cap_ / late_context_chunk.
+    int                            hybrid_early_context_chunk_cap_ = 0;
+    // A prompt ending within this many rows and the replay tail prefills as
+    // one band past the cap (0: none does).
+    int                            hybrid_short_prompt_rows_ = 0;
+    // The text parts of an image prompt prefill without bounded replay, as
+    // its image parts do.
+    bool                           prefill_replay_off_ = false;
+    static int staged_layer_major_band_cap(int default_band, int chunk_cap);
+    static int compute_short_prompt_rows(int base_cap, int fitted_rows);
     // Snapshot slot a restored request started from (-1: fresh prompt);
     // a failed prefill restores it before its one retry.
     int                            prefill_retry_slot_ = -1;
@@ -475,11 +526,15 @@ private:
 
     bool load_model();
     bool init_hybrid_model();
+    bool init_expert_only_shard();
     bool init_streamed_expert_tier();
     // `expert_tier_serving`: the expert device kept its tier through a release
     // and is checked as a serving device, not a loading one.
     bool check_device_headroom(bool expert_tier_serving = false) const;
     bool log_device_memory(const char * when, bool expert_tier_serving = false) const;
+    bool secondary_uses_unreserved_uma(int device) const;
+    size_t resident_snapshot_bytes() const;
+    size_t live_snapshot_spare_bytes() const;
     bool size_hybrid_prefill_chunk();
     bool requires_monolithic_model() const;
     bool validate_prefill_mode() const;
@@ -509,6 +564,14 @@ private:
     MoeExpertComputeRuntime            expert_runtime_;
     std::shared_ptr<MoeHybridRoutingStats> routing_stats_;
     std::string                       routing_stats_out_path_;
+    // Immutable lifetime snapshot of loaded routing adjustments so park/unpark
+    // and swap-group reinstatement never load mutated files from disk beneath a
+    // fixed disk-cache salt.
+    bool                              routing_pinned_ = false;
+    std::vector<float>                pinned_router_bias_delta_;
+    std::vector<uint8_t>              pinned_protected_experts_;
+    bool                              has_routing_digest_ = false;
+    std::array<uint8_t, 20>           routing_content_digest_{};
     friend class DeepSeek4BatchEngine;
 };
 

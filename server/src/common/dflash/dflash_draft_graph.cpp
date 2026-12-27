@@ -156,7 +156,7 @@ static bool build_draft_graph_internal(
     // Shape: [kv_pad, q_len] F16 (directly, no cast needed — matches attn_masks.h pattern).
     sg.attn_mask = nullptr;
     const bool has_swa = draft_has_swa_layers(dw);
-    if (has_swa) {
+    if (has_swa && dw.attn_causal) {
         // SWA layers' effective KV length (windowed or full ctx)
         const bool swa_active = dw.swa_window > 0 && ctx_len > dw.swa_window;
         const int eff_ctx = swa_active ? dw.swa_window : ctx_len;
@@ -384,8 +384,13 @@ bool build_draft_step(
         for (int q = 0; q < q_len; q++) {
             for (int k = 0; k < vis_ctx; k++)
                 mask_data[(size_t)q * kv_pad + k] = ZERO;
-            for (int j = 0; j <= q; j++)
-                mask_data[(size_t)q * kv_pad + (eff_ctx + j)] = ZERO;
+            // Noise keys (k = eff_ctx + j): visible if j <= q (causal).
+            // This block only runs when sg.attn_mask exists, which requires
+            // dw.attn_causal; non-causal drafters get no mask at all.
+            for (int j = 0; j < q_len; j++) {
+                if (j <= q)
+                    mask_data[(size_t)q * kv_pad + (eff_ctx + j)] = ZERO;
+            }
         }
         ggml_backend_tensor_set(sg.attn_mask, mask_data.data(), 0,
                                 sizeof(uint16_t) * mask_data.size());

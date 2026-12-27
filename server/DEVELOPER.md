@@ -10,9 +10,6 @@
 | VRAM | 22 GB | 24 GB |
 | OS | Ubuntu 22.04 (jammy) | Ubuntu 24.04 (noble) |
 
-> **Note:** FlashPrefill and BSA (Block-Sparse Attention) require **sm_80+** (Ampere or newer).
-> On Turing (sm_75) the drafter falls back to ggml's `flash_attn_ext`.
-
 ### System packages
 
 ```
@@ -61,9 +58,6 @@ daemon that the Python server drives via stdin/stdout.
 ```bash
 cd server
 
-# Initialize the remaining submodule (Block-Sparse-Attention)
-git submodule update --init --recursive
-
 # Configure
 cmake -B build -S . -DCMAKE_BUILD_TYPE=Release
 
@@ -79,7 +73,6 @@ The binary lands at `server/build/test_dflash`.
 |--------|---------|-------------|
 | `CMAKE_CUDA_ARCHITECTURES` | `75;86` (auto-extended) | Target GPU architectures |
 | `LUCE_FA_ALL_QUANTS` | `ON` | Build all FA KV-quant pairs (3× longer compile) |
-| `LUCE_ENABLE_BSA` | `ON` | Block-Sparse Attention for spec-prefill (needs sm_80+) |
 | `LUCE_TESTS` | `ON` | Build C++ numerics tests |
 
 ---
@@ -229,11 +222,10 @@ pytest server/test/python/test_prefill_cache.py -v
 server/
 ├── CMakeLists.txt              # C++ build (cmake)
 ├── include/                    # C++ headers
-├── src/                        # C++ sources (target/draft graph, KV cache, FlashPrefill)
+├── src/                        # C++ sources (target/draft graph, KV cache, PFlash)
 ├── test/                       # unit/, smoke/, bench/ (C++), python/ (pytest), fixtures/ + shared helpers
 ├── deps/
-│   ├── llama.cpp/              # Vendored ggml snapshot + extracted helpers
-│   └── Block-Sparse-Attention/ # BSA kernels (submodule)
+│   └── llama.cpp/              # Vendored ggml snapshot + extracted helpers
 ├── models/                     # Model files (not in git)
 │   ├── Qwen3.6-27B-Q4_K_M.gguf
 │   └── draft/dflash-draft-3.6-q4_k_m.gguf

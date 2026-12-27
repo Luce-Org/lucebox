@@ -610,6 +610,10 @@ struct gguf_context * gguf_init_from_file_ptr(FILE * file, struct gguf_init_para
                 GGML_LOG_ERROR("%s: encountered bad_alloc error while reading key %" PRIi64 "\n", __func__, i);
                 ok = false;
             }
+            if (ok && key.empty()) {
+                GGML_LOG_ERROR("%s: key %" PRIi64 " is empty\n", __func__, i);
+                ok = false;
+            }
             if (ok) {
                 const auto [it, inserted] = seen_keys.emplace(key, static_cast<size_t>(i));
                 if (!inserted) {
@@ -730,9 +734,9 @@ struct gguf_context * gguf_init_from_file_ptr(FILE * file, struct gguf_init_para
                     ok = ok && gr.read(info.t.ne[j]);
                 }
 
-                // check that all ne are non-negative
-                if (info.t.ne[j] < 0) {
-                    GGML_LOG_ERROR("%s: tensor '%s' dimension %" PRIu32 " has invalid number of elements: %" PRIi64 " < 0\n",
+                // check that all ne are positive (0 would divide by zero below)
+                if (info.t.ne[j] <= 0) {
+                    GGML_LOG_ERROR("%s: tensor '%s' dimension %" PRIu32 " has invalid number of elements: %" PRIi64 " <= 0\n",
                         __func__, info.t.name, j, info.t.ne[j]);
                     ok = false;
                     break;

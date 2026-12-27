@@ -14,9 +14,8 @@
 namespace luce::common {
 
 // LUCE_KVFLASH_PREFILL_RESELECT: 0 off (LRU), 5 reselect by PFlash v3 drafter scorer (+ TF-Rewind).
-// Standalone modes 1-4 and LUCE_KVFLASH_RESELECT_SCORER are retired.
-inline int kvflash_reselect_mode(int env_mode, bool recall_policy, const char * scorer = nullptr, std::string * why = nullptr) {
-    (void)scorer;
+// Standalone modes 1-4 are retired.
+inline int kvflash_reselect_mode(int env_mode, bool recall_policy, std::string * why = nullptr) {
     if (why) why->clear();
     if (!recall_policy) return 0;
     if (env_mode == 5) return 5;

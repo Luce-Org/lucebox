@@ -13,6 +13,7 @@ Makefile
 .DS_Store
 /tmp/
 *.bin
+!share/deepseek41/*.bin
 *.log
 __pycache__/
 *.pyc

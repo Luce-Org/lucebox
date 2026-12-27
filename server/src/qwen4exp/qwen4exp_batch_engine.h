@@ -178,6 +178,9 @@ private:
     int batched_verify_width(const StepPlan & plan) const;
     // `width` (batched_verify_width) when the batched verify is this step's mode (spec_arbiter_), else 0.
     int batched_verify_rows(const StepPlan & plan, int width) const;
+    // Pick a cached batched-verify workspace matching this step's shape (or the LRU slot to rebuild).
+    size_t select_verify_workspace(Qwen4ExpCache * const * caches, const int32_t * positions,
+                                   int n_slots, int rows, int top_n);
     StepResult batched_verify_step(const StepPlan & plan, int rows);
 
     ggml_backend_t backend_;
@@ -199,7 +202,10 @@ private:
     int mtp_slot_ = -1;
     int verify_width_ = 1;
     std::vector<MtpState> mtp_;   // per slot
-    Qwen4ExpBatchedDecodeWorkspace verify_workspace_;
+    std::vector<Qwen4ExpBatchedDecodeWorkspace> verify_workspaces_;
+    std::vector<uint64_t> verify_ws_lru_;
+    uint64_t verify_ws_clock_ = 0;
+    size_t last_verify_ws_ = 0;
     std::vector<Qwen4ExpBatchedDecodeWorkspace> draft_workspace_;   // per draft rank: the slots' batched rank graph
     struct BatchedStats {
         long long steps = 0, slots = 0, tokens = 0, plain_steps = 0;
@@ -246,6 +252,26 @@ private:
     std::vector<InputGather> next_inputs_;   // per slot (prompt_inputs)
     std::vector<int> staged_decode_;
     std::vector<std::pair<int, int>> staged_prefill_;
+    struct PendingPrefill {
+        int slot;
+        int count;
+        bool complete;
+        bool failed = false;
+        std::string error;
+        size_t segment;
+    };
+    std::vector<PendingPrefill> pending_prefills_scratch_;
+    std::vector<Qwen4ExpForwardSegment> forward_segments_scratch_;
+    std::vector<size_t> decode_rows_scratch_;
+    std::vector<int> decode_positions_scratch_;
+    std::vector<std::vector<float>> logits_scratch_;
+    std::vector<int32_t> greedy_scratch_, dec_tokens_scratch_, dec_positions_scratch_;
+    std::vector<Qwen4ExpCache *> dec_caches_scratch_;
+    std::vector<float> dec_hidden_scratch_;
+    std::vector<uint8_t> dec_sampled_scratch_;
+    std::vector<int32_t> verify_tokens_scratch_;
+    std::vector<std::vector<int32_t>> verify_drafts_scratch_;
+    std::vector<float> verify_hidden_scratch_, verify_row_logits_scratch_;
     struct RecallState {
         bool recall = false;
         bool tail_armed = false;

@@ -8,11 +8,13 @@
 
 #include "CppUnitTestFramework.hpp"
 #include "scoped_env.h"
+#include <cstdint>
 #include <fstream>
 
 #include "server/admit_timing.h"
 #include "server/sse_emitter.h"
 #include "server/tool_parser.h"
+#include "server/tool_hint.h"
 #include "server/tool_checks.h"
 #include "server/model_card.h"
 #include "server/response_error.h"
@@ -22,6 +24,7 @@
 #include "server/utf8_utils.h"
 #include "server/api_types.h"
 #include "server/http_server.h"
+#include "server/swap_group.h"
 #include "server/launch_profiles.h"
 #include "server/api_adapters.h"
 #include "server/image_input.h"
@@ -75,6 +78,7 @@
 #include <stdexcept>
 #include <functional>
 #include <map>
+#include <optional>
 #include <string>
 #include <unordered_set>
 #include <type_traits>
@@ -238,6 +242,9 @@ struct SchedulerTestHarness {
     }
     static bool residency_release(HttpServer & server, const std::vector<int> & gpus, std::string & error) {
         return server.residency_release(gpus, error);
+    }
+    static bool ensure_resident(HttpServer & server, std::string & error) {
+        return server.ensure_resident(error);
     }
     static ServerJob * try_dequeue(HttpServer & server) { return server.try_dequeue(); }
     static ServerJob * try_dequeue_prefix_aware(
@@ -426,6 +433,43 @@ struct SchedulerTestHarness {
         return cache.snap_prepared ? cache.snap_cut : -1;
     }
 
+    static KvLease prepare_image_cache(
+            HttpServer & server, const std::vector<int32_t> & prompt,
+            ImagePromptHandle images, GenerateRequest & generate_request,
+            DiskPrefixCacheMode disk_mode = DiskPrefixCacheMode::Full,
+            const json & tools = json::array()) {
+        ParsedRequest req;
+        req.prompt_tokens = prompt;
+        req.response_id = "image-cache-test";
+        req.images = std::move(images);
+        req.disk_cache_policy.mode = disk_mode;
+        req.tools = tools;
+        HttpServer::PreparedPrompt prepared;
+        prepared.tokens = prompt;
+        prepared.images = req.images;
+        generate_request.prompt = prompt;
+        generate_request.images = req.images;
+        return server.prepare_generation_cache(req, prepared, generate_request);
+    }
+
+    static void finalize_image_cache(
+            HttpServer & server, const std::vector<int32_t> & prompt,
+            ImagePromptHandle images, KvLease & cache) {
+        ParsedRequest req;
+        req.prompt_tokens = prompt;
+        req.images = std::move(images);
+        HttpServer::PreparedPrompt prepared;
+        prepared.tokens = prompt;
+        prepared.images = req.images;
+        GenerateResult result;
+        result.error.reset();
+        server.finalize_generation_cache(
+            req, prepared, cache, result,
+            /*completion_tokens=*/1,
+            /*visible_output_seen=*/true,
+            /*client_disconnected=*/false);
+    }
+
     static PreparedCache prepare_cache(
             HttpServer & server, const std::vector<int32_t> & prompt,
             bool ends_with_tool_result = false, bool tool_checks_pass = false,
@@ -556,11 +600,298 @@ TEST_CASE(ServerUnitFixture, test_gguf_kv_cache_bytes_counts_full_attention_laye
                 2ull * 2 * (f16_row + f16_row) * 1000);
     TEST_ASSERT(gguf_kv_cache_bytes(qwen, 0, GGML_TYPE_F16, GGML_TYPE_F16) == 0);
 
-    // Families that size their own caches are not estimated.
-    TEST_ASSERT(gguf_kv_cache_bytes(write("deepseek4", "luce_test_kv_ds4.gguf"), 1000,
+    // Unestimated families and missing files return 0.
+    TEST_ASSERT(gguf_kv_cache_bytes(write("gemma4", "luce_test_kv_gemma4.gguf"), 1000,
                                     GGML_TYPE_F16, GGML_TYPE_F16) == 0);
     TEST_ASSERT(gguf_kv_cache_bytes(test_tmp_path("luce_test_kv_missing.gguf").string(),
                                     1000) == 0);
+
+    // qwen4exp: full-attention layers (compress_ratios > 0) + indexer cache
+    // across max_concurrency slots, plus embedded MTP K/V when nextn == 1.
+    {
+        gguf_context * g = gguf_init_empty();
+        gguf_set_val_str(g, "general.architecture", "qwen4exp");
+        gguf_set_val_u32(g, "qwen4exp.block_count", 9);
+        gguf_set_val_u32(g, "qwen4exp.nextn_predict_layers", 1);
+        gguf_set_val_u32(g, "qwen4exp.full_attention_interval", 4);
+        gguf_set_val_u32(g, "qwen4exp.attention.head_count_kv", 2);
+        gguf_set_val_u32(g, "qwen4exp.attention.key_length", 256);
+        gguf_set_val_u32(g, "qwen4exp.attention.value_length", 256);
+        gguf_set_val_u32(g, "qwen4exp.attention.indexer.key_length", 128);
+        const int32_t ratios[8] = {0, 0, 0, 4, 0, 0, 0, 4};
+        gguf_set_arr_data(g, "qwen4exp.attention.compress_ratios", GGUF_TYPE_INT32, ratios, 8);
+        const std::string p = test_tmp_path("luce_test_kv_qwen4exp.gguf").string();
+        gguf_write_to_file(g, p.c_str(), /*only_meta=*/true);
+        gguf_free(g);
+
+        const uint64_t kv_f16 = 2ull * (ggml_row_size(GGML_TYPE_F16, 256) * 2);
+        // Per-layer indexer: 1000 raw F32 rows + (ceil(1000/4) + 1) = 251 compressed F32 rows.
+        const uint64_t idx_layer = 128ull * sizeof(float) * (1000ull + 251ull);
+        // 2 slots * 2 full layers * (kv*1000 + idx_layer) + 2 MTP slots * kv*1000
+        const uint64_t expect_2 = 2ull * 2 * (kv_f16 * 1000 + idx_layer) + 2ull * kv_f16 * 1000;
+        TEST_ASSERT(gguf_kv_cache_bytes(p, 1000, GGML_TYPE_COUNT, GGML_TYPE_COUNT, 2) == expect_2);
+        const uint64_t kv_q8 = 2ull * (ggml_row_size(GGML_TYPE_Q8_0, 256) * 2);
+        const uint64_t expect_q8 = 1ull * 2 * (kv_q8 * 1000 + idx_layer) + 1ull * kv_q8 * 1000;
+        TEST_ASSERT(gguf_kv_cache_bytes(p, 1000, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0, 1) == expect_q8);
+
+        // --verify-width 1 disables embedded MTP K/V allocation.
+        GgufKvCacheOptions no_mtp;
+        no_mtp.cache_type_k = GGML_TYPE_Q8_0;
+        no_mtp.cache_type_v = GGML_TYPE_Q8_0;
+        no_mtp.verify_width = 1;
+        TEST_ASSERT(gguf_kv_cache_bytes(p, 1000, no_mtp) == 2ull * (kv_q8 * 1000 + idx_layer));
+
+        // KVFlash pool (clamped to the 512-row minimum) shrinks only full-attention
+        // K/V rows; MTP and recall indexer (F16 raw + F32 compressed) remain sized
+        // to logical max_ctx.
+        GgufKvCacheOptions kvf;
+        kvf.max_concurrency = 1;
+        kvf.kvflash_pool = 256;  // normalizes up to 512-row floor
+        kvf.kvflash_recall = true;
+        const uint64_t recall_idx_layer =
+            compiled_placement_backend() == PlacementBackend::Hip
+                ? (128ull * sizeof(uint16_t) * 1000ull + 128ull * sizeof(float) * 251ull)
+                : 0ull;
+        const uint64_t expect_kvf = 2ull * kv_f16 * 512 + 2ull * recall_idx_layer + kv_f16 * 1000;
+        TEST_ASSERT(gguf_kv_cache_bytes(p, 1000, kvf) == expect_kvf);
+        kvf.kvflash_pool = -1;  // "auto" pool still budgets MTP + recall at max_ctx
+        TEST_ASSERT(gguf_kv_cache_bytes(p, 1000, kvf) == 2ull * recall_idx_layer + kv_f16 * 1000);
+    }
+
+    // Malformed GGUF metadata (string array for compress_ratios, unaligned
+    // head_dim) must return cleanly without aborting inside gguf/ggml.
+    {
+        gguf_context * g = gguf_init_empty();
+        gguf_set_val_str(g, "general.architecture", "qwen4exp");
+        gguf_set_val_u32(g, "qwen4exp.block_count", 4);
+        gguf_set_val_u32(g, "qwen4exp.full_attention_interval", 4);
+        gguf_set_val_u32(g, "qwen4exp.attention.head_count_kv", 2);
+        gguf_set_val_u32(g, "qwen4exp.attention.key_length", 17);  // unaligned for Q8_0
+        const char * bad_ratios[4] = {"0", "0", "0", "4"};
+        gguf_set_arr_str(g, "qwen4exp.attention.compress_ratios", bad_ratios, 4);
+        const std::string p = test_tmp_path("luce_test_kv_malformed.gguf").string();
+        gguf_write_to_file(g, p.c_str(), /*only_meta=*/true);
+        gguf_free(g);
+        TEST_ASSERT(gguf_kv_cache_bytes(p, 512, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0, 1) == 0);
+    }
+
+    // inkling2_loop: counts global layers across loop passes with the 2048
+    // context floor (default Q8_0), keeps 1 slot without 2DSD, and expands
+    // global coda planes + 5-layer F16 draft KV + slot cap (8) under 2DSD.
+    {
+        gguf_context * g = gguf_init_empty();
+        gguf_set_val_str(g, "general.architecture", "inkling2_loop");
+        gguf_set_val_u32(g, "inkling2_loop.block_count", 6);
+        // Real Inkling2 GGUFs store head_count_kv as an INT32 per-layer array.
+        const int32_t kv_heads[6] = {8, 8, 8, 8, 8, 8};
+        gguf_set_arr_data(g, "inkling2_loop.attention.head_count_kv", GGUF_TYPE_INT32, kv_heads, 6);
+        gguf_set_val_u32(g, "inkling2_loop.attention.key_length", 128);
+        gguf_set_val_u32(g, "inkling2_loop.loop.start", 2);
+        gguf_set_val_u32(g, "inkling2_loop.loop.end", 4);
+        gguf_set_val_u32(g, "inkling2_loop.loop.count", 3);
+        // Layer 0 (prelude): global (1); layer 2 (core): global (3); layer 5 (coda):
+        // global (1 without 2DSD, 3 with 2DSD) => 5 global slots (7 under 2DSD).
+        const int8_t swa[6] = {0, 1, 0, 1, 1, 0};
+        gguf_set_arr_data(g, "inkling2_loop.attention.sliding_window_pattern", GGUF_TYPE_BOOL, swa, 6);
+        const std::string p = test_tmp_path("luce_test_kv_inkling2.gguf").string();
+        gguf_write_to_file(g, p.c_str(), /*only_meta=*/true);
+        gguf_free(g);
+
+        const uint64_t q8_row = ggml_row_size(GGML_TYPE_Q8_0, 128);
+        // Without 2DSD, max_concurrency > 1 still allocates 1 sequence slot,
+        // and max_ctx=512 floors to 2048 matching create_inkling2_cache().
+        TEST_ASSERT(gguf_kv_cache_bytes(p, 512, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0, 4) ==
+                    5ull * 2 * 8 * q8_row * 2048);
+
+        const std::filesystem::path d2 = test_tmp_path("luce_test_2dsd_dir");
+        std::filesystem::create_directories(d2);
+        {
+            std::ofstream ofs(d2 / "config.json");
+            ofs << R"({"num_hidden_layers":5,"num_key_value_heads":8,"head_dim":128,"loopedtf_drafter":{}})";
+        }
+        TEST_ASSERT(gguf_inkling2_uses_2dsd(p, d2.string()));
+        TEST_ASSERT(!gguf_inkling2_uses_2dsd(p, d2.string(), /*verify_width=*/1));
+        GgufKvCacheOptions opts2;
+        opts2.cache_type_k = GGML_TYPE_Q8_0;
+        opts2.cache_type_v = GGML_TYPE_Q8_0;
+        opts2.max_concurrency = 10;  // capped to 8 slots
+        opts2.draft_path = d2.string();
+        const uint64_t expect_main = 8ull * 7ull * 2 * 8 * q8_row * 2048;
+        const uint64_t expect_draft = 8ull * 5ull * 2 * 8 * 128 * sizeof(uint16_t) * (2048 + 256);
+        TEST_ASSERT(gguf_kv_cache_bytes(p, 512, opts2) == expect_main + expect_draft);
+        std::error_code rm_ec;
+        std::filesystem::remove_all(d2, rm_ec);
+    }
+
+    // deepseek41: estimates contiguous and paged primary KV from layer geometry.
+    {
+        gguf_context * g = gguf_init_empty();
+        gguf_set_val_str(g, "general.architecture", "deepseek41");
+        gguf_set_val_u32(g, "deepseek41.block_count", 4);
+        gguf_set_val_u32(g, "deepseek41.embedding_length", 1024);
+        gguf_set_val_u32(g, "deepseek41.attention.key_length", 512);
+        gguf_set_val_u32(g, "deepseek41.attention.sliding_window", 128);
+        gguf_set_val_u32(g, "deepseek41.attention.indexer.key_length", 128);
+        gguf_set_val_u32(g, "deepseek41.hyper_connection.count", 4);
+        const int32_t ratios[4] = {0, 2, 2, 1};
+        const int32_t kv_src[2] = {1, 3};
+        const int32_t idx_src[1] = {1};
+        gguf_set_arr_data(g, "deepseek41.attention.compress_ratios", GGUF_TYPE_INT32, ratios, 4);
+        gguf_set_arr_data(g, "deepseek41.attention.kv_source_layers", GGUF_TYPE_INT32, kv_src, 2);
+        gguf_set_arr_data(g, "deepseek41.attention.index_source_layers", GGUF_TYPE_INT32, idx_src, 1);
+        const std::string p = test_tmp_path("luce_test_kv_ds41.gguf").string();
+        gguf_write_to_file(g, p.c_str(), /*only_meta=*/true);
+        gguf_free(g);
+
+        const uint64_t single_kv = gguf_kv_cache_bytes(p, 262144);
+        TEST_ASSERT(single_kv > (256ull << 20));  // > 256 MiB for 2 source layers at 256K
+        GgufKvCacheOptions paged;
+        paged.paged_attention = true;
+        paged.max_concurrency = 4;
+        TEST_ASSERT(gguf_kv_cache_bytes(p, 262144, paged) > single_kv);
+    }
+}
+
+// gguf_model_memory separates dense vs routed-expert GPU-resident bytes across
+// split shards and excludes host-only PLE / Engram / token embedding tables.
+TEST_CASE(ServerUnitFixture, test_gguf_model_memory_splits_dense_and_experts) {
+    auto add_f32_tensor = [](ggml_context * ctx, gguf_context * g, const char * name, int64_t ne0, int64_t ne1) {
+        ggml_tensor * t = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, ne0, ne1);
+        ggml_set_name(t, name);
+        gguf_add_tensor(g, t);
+        return (uint64_t) ggml_nbytes(t);
+    };
+
+    // 2-shard qwen4exp GGUF with host-only PLE + token_embd, trunk routed
+    // experts (blk.0..1), dense weights, and embedded MTP layer (blk.2).
+    const std::string s1 = test_tmp_path("luce_test_mem_q4-00001-of-00002.gguf").string();
+    const std::string s2 = test_tmp_path("luce_test_mem_q4-00002-of-00002.gguf").string();
+    uint64_t expect_dense = 0, expect_expert = 0;
+    {
+        ggml_init_params mp{ggml_tensor_overhead() * 16 + 4096, nullptr, true};
+        ggml_context * m1 = ggml_init(mp);
+        gguf_context * g1 = gguf_init_empty();
+        gguf_set_val_str(g1, "general.architecture", "qwen4exp");
+        gguf_set_val_u32(g1, "qwen4exp.block_count", 3);
+        gguf_set_val_u32(g1, "qwen4exp.nextn_predict_layers", 1);  // trunk: blk.0..1, MTP: blk.2
+        add_f32_tensor(m1, g1, "token_embd.weight", 64, 32);              // host-only
+        add_f32_tensor(m1, g1, "per_layer_token_embd.weight", 128, 64);   // host-only PLE
+        expect_dense += add_f32_tensor(m1, g1, "output.weight", 64, 16);
+        expect_dense += add_f32_tensor(m1, g1, "blk.0.attn_q.weight", 32, 32);
+        expect_dense += add_f32_tensor(m1, g1, "blk.2.ffn_gate_exps.weight", 32, 16);  // embedded MTP stays on target
+        gguf_write_to_file(g1, s1.c_str(), /*only_meta=*/true);
+        gguf_free(g1);
+        ggml_free(m1);
+
+        ggml_context * m2 = ggml_init(mp);
+        gguf_context * g2 = gguf_init_empty();
+        expect_expert += add_f32_tensor(m2, g2, "blk.0.ffn_gate_exps.weight", 64, 64);
+        expect_expert += add_f32_tensor(m2, g2, "blk.0.ffn_up_exps.weight", 64, 64);
+        expect_expert += add_f32_tensor(m2, g2, "blk.1.ffn_down_exps.weight", 64, 32);
+        gguf_write_to_file(g2, s2.c_str(), /*only_meta=*/true);
+        gguf_free(g2);
+        ggml_free(m2);
+    }
+    const GgufModelMemory q4 = gguf_model_memory(s1);
+    TEST_ASSERT(q4.has_expert_split);
+    TEST_ASSERT(q4.dense_bytes == expect_dense);
+    TEST_ASSERT(q4.expert_bytes == expect_expert);
+    TEST_ASSERT(q4.total_bytes == expect_dense + expect_expert);
+
+    // deepseek41 GGUF excludes .engram_embd. and token_embd.weight.
+    const std::string ds_path = test_tmp_path("luce_test_mem_ds41.gguf").string();
+    uint64_t ds_dense = 0, ds_expert = 0;
+    {
+        ggml_init_params mp{ggml_tensor_overhead() * 16 + 4096, nullptr, true};
+        ggml_context * m = ggml_init(mp);
+        gguf_context * g = gguf_init_empty();
+        gguf_set_val_str(g, "general.architecture", "deepseek41");
+        add_f32_tensor(m, g, "token_embd.weight", 64, 32);            // host-only
+        add_f32_tensor(m, g, "blk.1.engram_embd.weight", 256, 64);    // host-only Engram
+        ds_dense += add_f32_tensor(m, g, "output.weight", 64, 16);
+        ds_expert += add_f32_tensor(m, g, "blk.1.ffn_gate_exps.weight", 64, 32);
+        gguf_write_to_file(g, ds_path.c_str(), /*only_meta=*/true);
+        gguf_free(g);
+        ggml_free(m);
+    }
+    const GgufModelMemory ds = gguf_model_memory(ds_path);
+    TEST_ASSERT(ds.has_expert_split);
+    TEST_ASSERT(!ds.has_unstreamable_experts);
+    TEST_ASSERT(ds.dense_bytes == ds_dense);
+    TEST_ASSERT(ds.expert_bytes == ds_expert);
+    TEST_ASSERT(ds.total_bytes == ds_dense + ds_expert);
+
+    // Variable-width shard naming (model-1-of-2.gguf) and omitted PLE shard
+    // when allow_missing_extra_shards is set.
+    const std::string vw1 = test_tmp_path("luce_test_mem_vw-1-of-2.gguf").string();
+    const std::string vw2 = test_tmp_path("luce_test_mem_vw-2-of-2.gguf").string();
+    uint64_t vw_dense = 0, vw_expert = 0;
+    {
+        ggml_init_params mp{ggml_tensor_overhead() * 8 + 4096, nullptr, true};
+        ggml_context * m1 = ggml_init(mp);
+        gguf_context * g1 = gguf_init_empty();
+        gguf_set_val_str(g1, "general.architecture", "qwen4exp");
+        vw_dense += add_f32_tensor(m1, g1, "output.weight", 32, 16);
+        gguf_write_to_file(g1, vw1.c_str(), /*only_meta=*/true);
+        gguf_free(g1);
+        ggml_free(m1);
+
+        ggml_context * m2 = ggml_init(mp);
+        gguf_context * g2 = gguf_init_empty();
+        vw_expert += add_f32_tensor(m2, g2, "blk.0.ffn_gate_exps.weight", 32, 32);
+        gguf_write_to_file(g2, vw2.c_str(), /*only_meta=*/true);
+        gguf_free(g2);
+        ggml_free(m2);
+    }
+    const GgufModelMemory vw = gguf_model_memory(vw1);
+    TEST_ASSERT(vw.has_expert_split);
+    TEST_ASSERT(vw.dense_bytes == vw_dense);
+    TEST_ASSERT(vw.expert_bytes == vw_expert);
+    std::filesystem::remove(vw2);
+    TEST_ASSERT(gguf_model_memory(vw1, /*allow_missing_extra_shards=*/false).total_bytes == 0);
+    const GgufModelMemory vw_ple = gguf_model_memory(vw1, /*allow_missing_extra_shards=*/true);
+    TEST_ASSERT(vw_ple.dense_bytes == vw_dense);
+    TEST_ASSERT(vw_ple.total_bytes == vw_dense);
+
+    // inkling2_loop uploads token_embd.weight to the target GPU, so it stays
+    // in dense_bytes rather than being subtracted as host-only.
+    const std::string ink_path = test_tmp_path("luce_test_mem_ink.gguf").string();
+    uint64_t ink_dense = 0, ink_expert = 0;
+    {
+        ggml_init_params mp{ggml_tensor_overhead() * 8 + 4096, nullptr, true};
+        ggml_context * m = ggml_init(mp);
+        gguf_context * g = gguf_init_empty();
+        gguf_set_val_str(g, "general.architecture", "inkling2_loop");
+        ink_dense += add_f32_tensor(m, g, "token_embd.weight", 64, 32);
+        ink_dense += add_f32_tensor(m, g, "output.weight", 64, 16);
+        ink_expert += add_f32_tensor(m, g, "blk.0.ffn_gate_up_exps.weight", 64, 32);
+        gguf_write_to_file(g, ink_path.c_str(), /*only_meta=*/true);
+        gguf_free(g);
+        ggml_free(m);
+    }
+    const GgufModelMemory ink = gguf_model_memory(ink_path);
+    TEST_ASSERT(ink.has_expert_split);
+    TEST_ASSERT(ink.dense_bytes == ink_dense);
+    TEST_ASSERT(ink.expert_bytes == ink_expert);
+
+    // Mixed-codebook DeepSeek4 experts are flagged unstreamable.
+    const std::string mix_path = test_tmp_path("luce_test_mem_ds4_mix.gguf").string();
+    {
+        ggml_init_params mp{ggml_tensor_overhead() * 8 + 4096, nullptr, true};
+        ggml_context * m = ggml_init(mp);
+        gguf_context * g = gguf_init_empty();
+        gguf_set_val_str(g, "general.architecture", "deepseek41");
+        add_f32_tensor(m, g, "output.weight", 64, 16);
+        ggml_tensor * mix_exp = ggml_new_tensor_2d(m, GGML_TYPE_Q2_1_ROCMFP2_MIX, 256, 32);
+        ggml_set_name(mix_exp, "blk.0.ffn_gate_exps.weight");
+        gguf_add_tensor(g, mix_exp);
+        gguf_write_to_file(g, mix_path.c_str(), /*only_meta=*/true);
+        gguf_free(g);
+        ggml_free(m);
+    }
+    const GgufModelMemory mix = gguf_model_memory(mix_path);
+    TEST_ASSERT(mix.has_expert_split);
+    TEST_ASSERT(mix.has_unstreamable_experts);
 }
 
 TEST_CASE(ServerUnitFixture, test_api_format_names_are_total) {
@@ -767,7 +1098,8 @@ static std::string write_pflash_bpe_tokenizer_fixture(
         const std::vector<std::string> & control_tokens =
             {"<|im_start|>", "<|im_end|>"},
         const std::vector<std::string> & user_defined_tokens = {},
-        const char * pre = "qwen35") {
+        const char * pre = "qwen35",
+        const std::vector<std::string> & merges = {}) {
     std::vector<std::string> tokens = control_tokens;
     std::vector<uint32_t> types(tokens.size(), 3);
     tokens.insert(tokens.end(), user_defined_tokens.begin(), user_defined_tokens.end());
@@ -792,6 +1124,12 @@ static std::string write_pflash_bpe_tokenizer_fixture(
     gguf_set_val_str(g, "tokenizer.ggml.pre", pre);
     gguf_set_val_u32(g, "tokenizer.ggml.bos_token_id", 0);
     gguf_set_val_u32(g, "tokenizer.ggml.eos_token_id", 1);
+    std::vector<const char *> merge_ptrs;
+    for (const auto & merge : merges) merge_ptrs.push_back(merge.c_str());
+    if (!merges.empty()) {
+        gguf_set_arr_str(g, "tokenizer.ggml.merges", merge_ptrs.data(),
+                         (int32_t) merge_ptrs.size());
+    }
     // A case may build several (test_tmp_path is per process).
     static int fixture_serial = 0;
     const std::string path = test_tmp_path((
@@ -824,6 +1162,122 @@ static std::string write_deepseek_marker_tokenizer_fixture() {
     gguf_write_to_file(g, path.c_str(), /*only_meta=*/false);
     gguf_free(g);
     return path;
+}
+
+static std::string write_muse_marker_tokenizer_fixture() {
+    gguf_context * g = gguf_init_empty();
+    const char * tokens[] = {
+        "x",
+        "<|start|>",
+        "<|eot|>",
+        "<|eom|>",
+    };
+    const uint32_t token_types[] = {1, 3, 3, 3};
+    gguf_set_arr_str(g, "tokenizer.ggml.tokens", tokens,
+                     sizeof(tokens) / sizeof(tokens[0]));
+    gguf_set_arr_data(g, "tokenizer.ggml.token_type", GGUF_TYPE_UINT32,
+                      token_types, sizeof(token_types) / sizeof(token_types[0]));
+    gguf_set_val_str(g, "tokenizer.ggml.model", "gpt2");
+    gguf_set_val_str(g, "tokenizer.ggml.pre", "qwen35");
+    gguf_set_val_u32(g, "tokenizer.ggml.bos_token_id", 1);
+    gguf_set_val_u32(g, "tokenizer.ggml.eos_token_id", 2);
+
+    const std::string path = test_tmp_path("luce_test_muse_markers.gguf").string();
+    gguf_write_to_file(g, path.c_str(), /*only_meta=*/false);
+    gguf_free(g);
+    return path;
+}
+
+// BPE joins the adjacent pair with the lowest merge rank, the leftmost one
+// first among equals, until no listed pair is left. The encoder has to give
+// exactly that for every input, however it finds the pair.
+TEST_CASE(ServerUnitFixture, test_tokenizer_bpe_merges_lowest_rank_leftmost_first) {
+    // Ranks chosen so merges compete: "b c" outranks "a b" inside "a b c",
+    // and "aa a" and "a aa" overlap in a run of a.
+    const std::vector<std::string> merges = {
+        "a a", "b c", "a b", "aa a", "c a", "bc bc", "ab c", "a aa", "ca b",
+        "aaa aa", "c c", "cc ab", "bcbc a", "b b", "aa bb", "c bb", "ab ab",
+    };
+    std::vector<std::string> vocab;
+    for (const auto & merge : merges) {
+        vocab.push_back(merge.substr(0, merge.find(' ')) + merge.substr(merge.find(' ') + 1));
+    }
+    const std::string path = write_pflash_bpe_tokenizer_fixture(
+        vocab, "abc", {"<|im_start|>", "<|im_end|>"}, {}, "qwen35", merges);
+    Tokenizer tok;
+    TEST_ASSERT(tok.load_from_gguf(path.c_str()));
+    unlink(path.c_str());
+
+    std::unordered_map<std::string, int> rank;
+    for (size_t i = 0; i < merges.size(); ++i) rank[merges[i]] = (int) i;
+    const auto reference = [&](const std::string & text) {
+        std::vector<std::string> symbols;
+        for (char ch : text) symbols.push_back(std::string(1, ch));
+        for (;;) {
+            int best = INT_MAX;
+            size_t at = SIZE_MAX;
+            for (size_t i = 0; i + 1 < symbols.size(); ++i) {
+                const auto it = rank.find(symbols[i] + " " + symbols[i + 1]);
+                if (it != rank.end() && it->second < best) {
+                    best = it->second;
+                    at = i;
+                }
+            }
+            if (at == SIZE_MAX) return symbols;
+            symbols[at] += symbols[at + 1];
+            symbols.erase(symbols.begin() + (long) at + 1);
+        }
+    };
+    const auto encoded = [&](const std::string & text) {
+        std::vector<std::string> pieces;
+        for (int32_t id : tok.encode(text)) pieces.push_back(tok.decode({id}));
+        return pieces;
+    };
+
+    TEST_ASSERT((encoded("abcabc") == std::vector<std::string>{"a", "bc", "a", "bc"}));
+    TEST_ASSERT((encoded("aaaaaaa") == std::vector<std::string>{"aa", "aa", "aaa"}));
+    uint32_t state = 12345;
+    const auto next = [&]() {
+        state = state * 1664525u + 1013904223u;
+        return state >> 8;
+    };
+    for (int round = 0; round < 4000; ++round) {
+        // Two letters often, so long runs of one pair show up as well.
+        const uint32_t letters = round % 3 == 0 ? 2 : 3;
+        std::string text(6 + next() % 60, 'a');
+        for (char & ch : text) ch = (char) ('a' + next() % letters);
+        if (encoded(text) != reference(text)) {
+            TEST_ASSERT_MSG(false, ("BPE merge order differs for " + text).c_str());
+        }
+    }
+}
+
+// One piece has no length limit: a line of base64, a sequence of bases or a
+// ruler of dashes is a single run for the pre-tokenizer. Rescanning the
+// piece after each merge made that quadratic, minutes for 100 KB.
+TEST_CASE(ServerUnitFixture, test_tokenizer_bpe_long_piece_is_not_quadratic) {
+    const std::string path = write_pflash_bpe_tokenizer_fixture(
+        {"aa", "aaaa", "aaaaaaaa", "ac", "gt", "acgt"}, "acgt",
+        {"<|im_start|>", "<|im_end|>"}, {}, "qwen35",
+        {"a a", "aa aa", "aaaa aaaa", "a c", "g t", "ac gt"});
+    Tokenizer tok;
+    TEST_ASSERT(tok.load_from_gguf(path.c_str()));
+    unlink(path.c_str());
+    const int32_t a8 = tok.encode("aaaaaaaa").at(0);
+    const int32_t acgt = tok.encode("acgt").at(0);
+
+    const size_t n = 400000;
+    std::string bases;
+    for (size_t i = 0; i < n / 4; ++i) bases += "acgt";
+    const auto started = std::chrono::steady_clock::now();
+    const auto run = tok.encode(std::string(n, 'a'));
+    const auto sequence = tok.encode(bases);
+    const auto elapsed = std::chrono::steady_clock::now() - started;
+
+    TEST_ASSERT(run == std::vector<int32_t>(n / 8, a8));
+    TEST_ASSERT(sequence == std::vector<int32_t>(n / 4, acgt));
+    TEST_ASSERT_MSG(elapsed < std::chrono::seconds(60),
+                    "encoding one 400 KB piece took over a minute");
 }
 
 // \s*[\r\n]+ backtracks to the last newline of a whitespace run, so HF splits
@@ -2680,6 +3134,258 @@ TEST_CASE(ServerUnitFixture, test_tool_syntax_scanner_declared_name_guards) {
     pos = std::string::npos;
     TEST_ASSERT(!find_tool_syntax_start("<" + std::string(65, 'x') + ">",
                                         invalid, pos));
+
+    // Null name / null array entries must not throw (nlohmann value<T>() does).
+    json null_name = edit_tools();
+    null_name[0]["function"]["name"] = nullptr;
+    TEST_ASSERT(tool_syntax_holdback(null_name) == 21);
+    TEST_ASSERT(!is_tool_allowed(null_name, "edit"));
+    // json_string_field reads null as "". That must not match <function=>.
+    TEST_ASSERT(!is_tool_allowed(null_name, ""));
+    TEST_ASSERT(tool_parameter_properties(null_name, "").empty());
+    // No schema still allows every name, including empty. The guard applies
+    // only once a tool list is present.
+    TEST_ASSERT(is_tool_allowed(json::array(), ""));
+    TEST_ASSERT(is_tool_allowed(json(), ""));
+    pos = std::string::npos;
+    TEST_ASSERT(!find_tool_syntax_start("prefix<edit>", null_name, pos));
+
+    json null_entry = json::array({nullptr});
+    TEST_ASSERT(tool_syntax_holdback(null_entry) == 21);
+    TEST_ASSERT(!is_tool_allowed(null_entry, "edit"));
+    TEST_ASSERT(!is_tool_allowed(null_entry, ""));
+}
+
+TEST_CASE(ServerUnitFixture, test_null_named_tool_does_not_parse_empty_function) {
+    json tools = edit_tools();
+    tools[0]["function"]["name"] = nullptr;
+
+    const std::string bare =
+        "<tool_call><function=></function></tool_call>";
+    const ToolParseResult bare_result = parse_tool_calls(bare, tools);
+    TEST_ASSERT(bare_result.tool_calls.empty());
+    TEST_ASSERT(bare_result.cleaned_text.find("<function=") != std::string::npos);
+
+    const std::string with_param =
+        "<tool_call><function=>\n<parameter=edits>\n[]\n</parameter>\n"
+        "</function></tool_call>";
+    const ToolParseResult param_result = parse_tool_calls(with_param, tools);
+    TEST_ASSERT(param_result.tool_calls.empty());
+
+    // A real name on the same schema shape still parses.
+    const ToolParseResult named = parse_tool_calls(
+        "<tool_call><function=edit>\n<parameter=edits>\n[]\n</parameter>\n"
+        "</function></tool_call>",
+        edit_tools());
+    TEST_ASSERT(named.tool_calls.size() == 1);
+    if (!named.tool_calls.empty()) {
+        TEST_ASSERT(named.tool_calls[0].name == "edit");
+    }
+}
+
+TEST_CASE(ServerUnitFixture, test_null_named_tool_hint_stays_empty) {
+    Tokenizer tok;
+    ToolHintGenerator gen(tok);
+    json tools = edit_tools();
+    tools[0]["function"]["name"] = nullptr;
+
+    const ToolCallHint hint = gen.build_hint(tools, json("required"));
+    TEST_ASSERT(hint.function_name.empty());
+    TEST_ASSERT(hint.segments.empty());
+    TEST_ASSERT(hint.prefix_tokens.empty());
+
+    // A named singleton is still selected. Token ids depend on the vocab;
+    // the name and the segment list do not.
+    const ToolCallHint named = gen.build_hint(edit_tools(), json("required"));
+    TEST_ASSERT(named.function_name == "edit");
+    TEST_ASSERT(!named.segments.empty());
+
+    // Several tools + required still hints only the structural stem.
+    json multi = edit_tools();
+    multi.push_back(edit_tools()[0]);
+    multi[1]["function"]["name"] = "bash";
+    const ToolCallHint partial = gen.build_hint(multi, json("required"));
+    TEST_ASSERT(partial.function_name.empty());
+    TEST_ASSERT(!partial.segments.empty());
+
+    // [null] or multiple null-named tools must stay empty (not emit "\n<function=").
+    const ToolCallHint null_only = gen.build_hint(json::array({nullptr}), json("required"));
+    TEST_ASSERT(null_only.function_name.empty());
+    TEST_ASSERT(null_only.segments.empty());
+
+    json two_nulls = json::array({tools[0], tools[0]});
+    const ToolCallHint two_null_hint = gen.build_hint(two_nulls, json("required"));
+    TEST_ASSERT(two_null_hint.function_name.empty());
+    TEST_ASSERT(two_null_hint.segments.empty());
+
+    // A null placeholder beside one named tool still hints the named tool.
+    json mixed = json::array({nullptr, edit_tools()[0]});
+    const ToolCallHint mixed_hint = gen.build_hint(mixed, json("required"));
+    TEST_ASSERT(mixed_hint.function_name == "edit");
+    TEST_ASSERT(!mixed_hint.segments.empty());
+}
+
+TEST_CASE(ServerUnitFixture, test_null_named_tool_stall_prefix_does_not_throw) {
+    json tools = edit_tools();
+    tools[0]["function"]["name"] = nullptr;
+
+    // Both singleton branches used to select this function, then
+    // value<std::string>("name") threw. Recovery stays on the unnamed stem.
+    TEST_ASSERT(build_stall_tool_prefix(tools, json("required")) == "\n<function=");
+    TEST_ASSERT(build_stall_tool_prefix(tools, json("auto")) == "\n<function=");
+
+    tools[0]["function"]["name"] = 1;
+    TEST_ASSERT(build_stall_tool_prefix(tools, json("required")) == "\n<function=");
+
+    const std::string named =
+        build_stall_tool_prefix(edit_tools(), json("required"));
+    TEST_ASSERT(named == "\n<function=edit>\n<parameter=edits>\n");
+
+    // A null entry beside one named tool recovers that named tool.
+    json mixed = json::array({nullptr, edit_tools()[0]});
+    TEST_ASSERT(build_stall_tool_prefix(mixed, json("required")) ==
+                "\n<function=edit>\n<parameter=edits>\n");
+
+    json forced = {{"type", "function"}, {"function", {{"name", nullptr}}}};
+    TEST_ASSERT(build_stall_tool_prefix(edit_tools(), forced) == "\n<function=");
+}
+
+TEST_CASE(ServerUnitFixture, test_sanitize_tool_definitions_filters_malformed) {
+    TEST_ASSERT(sanitize_tool_definitions(json()).empty());
+    TEST_ASSERT(sanitize_tool_definitions(json(nullptr)).empty());
+    TEST_ASSERT(sanitize_tool_definitions(json("not-an-array")).empty());
+    TEST_ASSERT(!has_declared_tool(json::array({nullptr})));
+
+    json malformed = json::array({
+        nullptr,
+        42,
+        json::object(),
+        {{"type", "function"}, {"function", nullptr}},
+        {{"type", "function"}, {"function", {{"name", nullptr}}}},
+        {{"type", "function"}, {"function", {{"name", ""}}}},
+        {{"type", "function"}, {"function", {{"name", 123}}}},
+        {{"name", nullptr}},
+    });
+    TEST_ASSERT(!has_declared_tool(malformed));
+    TEST_ASSERT(sanitize_tool_definitions(malformed).empty());
+
+    // Preserves OpenAI wrapped, Anthropic flat, and Responses flat shapes while
+    // dropping malformed siblings — and preserves client key order in ordered_json.
+    const nlohmann::ordered_json raw = nlohmann::ordered_json::parse(R"([
+        null,
+        {"type": "function", "function": {"name": null, "parameters": {"type": "object"}}},
+        {"type": "function", "function": {"name": "edit", "parameters": {"properties": {"z": {}, "a": {}}}}},
+        {"name": "read_file", "input_schema": {"type": "object"}},
+        {"type": "function", "name": "bash", "parameters": {"type": "object"}}
+    ])");
+    const nlohmann::ordered_json clean = sanitize_tool_definitions(raw);
+    TEST_ASSERT(clean.is_array() && clean.size() == 3);
+    TEST_ASSERT(tool_definition_name(clean[0]) == "edit");
+    TEST_ASSERT(tool_definition_name(clean[1]) == "read_file");
+    TEST_ASSERT(tool_definition_name(clean[2]) == "bash");
+    TEST_ASSERT(has_declared_tool(clean));
+    // Client property key order ("z" before "a") survives sanitization.
+    const std::string dumped = clean[0].dump();
+    TEST_ASSERT(dumped.find("\"z\"") < dumped.find("\"a\""));
+}
+
+TEST_CASE(ServerUnitFixture, test_sse_emitter_tolerates_malformed_tools) {
+    json null_name = edit_tools();
+    null_name[0]["function"]["name"] = nullptr;
+    const json cases[] = {
+        null_name,
+        json::array({nullptr}),
+        json::array({{{"type", "function"}, {"function", nullptr}}}),
+    };
+
+    for (const auto & tools : cases) {
+        // Short plain-text reply hits emit_finish's bare-name check on the worker thread.
+        auto em = make_emitter(ApiFormat::OPENAI_CHAT, tools);
+        em.emit_start();
+        em.emit_token("Hi!");
+        em.emit_finish(1);
+        TEST_ASSERT(em.accumulated_text() == "Hi!");
+        TEST_ASSERT(em.tool_calls().empty());
+
+        // Reasoning with an XML tag + </think> exercises is_tool_tag inside
+        // find_top_level_think_close.
+        auto think_em = make_emitter(ApiFormat::OPENAI_CHAT, tools, /*started_in_thinking=*/true);
+        think_em.emit_start();
+        think_em.emit_token("checking <foo> tag</think>Done");
+        think_em.emit_finish(4);
+        TEST_ASSERT(think_em.accumulated_text() == "Done");
+        TEST_ASSERT(think_em.tool_calls().empty());
+
+        // An empty function tag must not match a null-named entry.
+        auto empty_fn = make_emitter(ApiFormat::OPENAI_CHAT, tools);
+        empty_fn.emit_start();
+        empty_fn.emit_token("<tool_call><function=></function></tool_call>");
+        empty_fn.emit_finish(4);
+        TEST_ASSERT(empty_fn.tool_calls().empty());
+    }
+}
+
+TEST_CASE(ServerUnitFixture, test_chat_codecs_and_templates_tolerate_malformed_tools) {
+    json null_name = edit_tools();
+    null_name[0]["function"]["name"] = nullptr;
+    const json bad_lists[] = {null_name, json::array({nullptr})};
+
+    const auto qwen = make_chat_codec("qwen3.8");
+    const auto ds41 = make_chat_codec("deepseek4.1");
+    const auto ink2 = make_chat_codec("inkling2");
+    TEST_ASSERT(qwen && ds41 && ink2);
+
+    for (const auto & tools : bad_lists) {
+        ToolParseResult out;
+        TEST_ASSERT(!qwen->parse_tool_calls(
+            "<tool_call>\n<function=edit>\n</function>\n</tool_call>", tools, out));
+        TEST_ASSERT(out.tool_calls.empty());
+        TEST_ASSERT(!qwen->parse_tool_calls(
+            "<tool_call>\n<function=>\n</function>\n</tool_call>", tools, out));
+        TEST_ASSERT(out.tool_calls.empty());
+
+        TEST_ASSERT(!ds41->parse_tool_calls(
+            "<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"edit\">\n</｜DSML｜ invoke>\n</｜DSML｜ calls>",
+            tools, out));
+        TEST_ASSERT(out.tool_calls.empty());
+
+        TEST_ASSERT(!ink2->parse_tool_calls(
+            "<|content_invoke_tool_json|>{\"name\":\"edit\",\"args\":{}}<|end_message|>",
+            tools, out));
+        TEST_ASSERT(out.tool_calls.empty());
+
+        // Inkling2 render tolerates malformed entries if called directly.
+        const std::vector<ChatMessage> msgs = {{"user", "hi"}};
+        const nlohmann::ordered_json ordered_tools = tools;
+        ChatCodecInput input;
+        input.messages = &msgs;
+        input.tools = &ordered_tools;
+        RenderedPrompt rendered;
+        std::string error;
+        TEST_ASSERT_MSG(ink2->render(input, rendered, error), error);
+    }
+
+    // Gemma4 template skips null / null-named entries and keeps valid siblings.
+    json gemma_tools = json::array({nullptr, null_name[0], edit_tools()[0]});
+    const std::string gemma_prompt = render_chat_template(
+        {{"user", "hi"}}, ChatFormat::GEMMA4, true, false, gemma_tools.dump());
+    TEST_ASSERT(gemma_prompt.find("declaration:edit") != std::string::npos);
+
+    // normalize_chat_messages tolerates null id/name fields in tool history.
+    ToolMemory memory;
+    const json history = json::array({
+        {{"role", "user"}, {"content", "hi"}},
+        {{"role", "assistant"}, {"content", ""},
+         {"tool_calls", json::array({
+             {{"id", nullptr}, {"type", "function"},
+              {"function", {{"name", nullptr}, {"arguments", "{}"}}}}})}},
+        {{"role", "tool"}, {"tool_call_id", nullptr}, {"name", nullptr}, {"content", "ok"}},
+    });
+    const auto normalized = normalize_chat_messages(
+        history, ApiFormat::OPENAI_CHAT, memory, false);
+    TEST_ASSERT(normalized.size() == 3);
+    TEST_ASSERT(normalized[1].tool_calls.size() == 1);
+    TEST_ASSERT(normalized[1].tool_calls[0].name.empty());
 }
 
 TEST_CASE(ServerUnitFixture, test_parse_undeclared_file_tag_stays_content) {
@@ -4833,6 +5539,30 @@ TEST_CASE(ServerUnitFixture, test_resolve_deepseek_chat_markers) {
     remove_test_path(path);
 }
 
+TEST_CASE(ServerUnitFixture, test_resolve_muse_chat_markers) {
+    const std::string path = write_muse_marker_tokenizer_fixture();
+    Tokenizer tokenizer;
+    TEST_ASSERT(tokenizer.load_from_gguf(path.c_str()));
+
+    ChatMarkers markers;
+    TEST_ASSERT(resolve_chat_markers(tokenizer, markers));
+    TEST_ASSERT(markers.family == "muse");
+    TEST_ASSERT(markers.sys_role_prefix == std::vector<int32_t>({1}));
+    TEST_ASSERT(markers.end_msg_seqs ==
+                std::vector<std::vector<int32_t>>({{2}, {3}}));
+    TEST_ASSERT(markers.next_role_starts ==
+                std::vector<std::vector<int32_t>>({{1}}));
+    TEST_ASSERT(!markers.role_starts_delimit);
+
+    // [start 1, 100, eom 3, 101, eot 2] [start 1, 102, eot 2] [start 1, 103]
+    // The <|eom|> sub-message closes the first turn; boundaries sit just
+    // after each following <|start|>.
+    const std::vector<int32_t> prompt = {1, 100, 3, 101, 2, 1, 102, 2, 1, 103};
+    TEST_ASSERT(find_all_boundaries(prompt, markers) ==
+                std::vector<int>({6, 9}));
+    remove_test_path(path);
+}
+
 TEST_CASE(ServerUnitFixture, test_resolve_inkling2_chat_markers) {
     // Inkling 2 opens each role with a distinct control token and closes each
     // message with <|end_message|>. Cuts sit before <|end_message|> so both
@@ -5409,7 +6139,7 @@ TEST_CASE(ServerUnitFixture, test_parse_dsml_v41_tool_calls) {
 }
 
 TEST_CASE(ServerUnitFixture, test_codec_only_archs_have_no_builtin_renderer) {
-    for (const char * arch : {"deepseek41", "deepseek4", "qwen4exp", "qwen35", "qwen35moe", "qwen3"}) {
+    for (const char * arch : {"deepseek41", "deepseek4", "qwen4exp", "qwen35", "qwen35moe", "qwen3", "nemochonk"}) {
         TEST_ASSERT_MSG(!chat_format_for_arch(arch).has_value(), arch);
     }
     TEST_ASSERT(chat_format_for_arch("gemma4") == ChatFormat::GEMMA4);
@@ -5420,7 +6150,343 @@ TEST_CASE(ServerUnitFixture, test_codec_only_archs_have_no_builtin_renderer) {
     TEST_ASSERT(default_chat_codec_for_arch("qwen35moe") == "qwen3.5");
     TEST_ASSERT(default_chat_codec_for_arch("inkling2_loop") == "inkling2");
     TEST_ASSERT(default_chat_codec_for_arch("inkling2") == "inkling2");
+    TEST_ASSERT(default_chat_codec_for_arch("nemochonk") == "nemochonk");
     TEST_ASSERT(default_chat_codec_for_arch("gemma4").empty());
+}
+
+TEST_CASE(ServerUnitFixture, test_nemochonk_codec_renders_mistral_template) {
+    auto codec = make_chat_codec("nemochonk");
+    TEST_ASSERT(codec != nullptr);
+    TEST_ASSERT(codec->id() == "nemochonk/1");
+    TEST_ASSERT(codec->default_effort() == "high");
+    TEST_ASSERT(codec->template_effort("") == "high");
+    TEST_ASSERT(codec->template_effort("low") == "low");
+    TEST_ASSERT(codec->template_effort("x-high") == "max");
+    const auto openers = codec->tool_call_openers();
+    TEST_ASSERT(std::find(openers.begin(), openers.end(), "[TOOL_CALLS]") != openers.end());
+
+    nlohmann::ordered_json tools = nlohmann::ordered_json::array({
+        {{"type", "function"},
+         {"function", {
+             {"name", "bash"},
+             {"description", "Run commands"},
+             {"parameters", {{{"type", "object"}, {"properties", {{"command", {{"type", "string"}}}}},
+                             {"required", {"command"}}}}},
+         }}},
+    });
+    std::vector<ChatMessage> msgs = {
+        {"system", "Rules", ""},
+        {"user", "Hi", ""},
+        {"assistant", "", ""},
+        {"tool", "tool output", "call_1"},
+        {"user", "Next", ""},
+    };
+    msgs[2].reasoning_content = "Think.";
+    msgs[2].content = "Calling.";
+    msgs[2].tool_calls = {{"call_1", "bash", nlohmann::ordered_json({{"command", "ls -la"}})}};
+
+    ChatCodecInput input;
+    input.messages = &msgs;
+    input.tools = &tools;
+    input.enable_thinking = true;
+    input.add_generation_prompt = true;
+    RenderedPrompt out;
+    std::string error;
+    TEST_ASSERT_MSG(codec->render(input, out, error), error);
+    const std::string expected =
+        "<s>[SYSTEM_PROMPT]Rules[/SYSTEM_PROMPT]"
+        "[AVAILABLE_TOOLS]" + python_json_dumps(openai_tool_definitions(tools)) + "[/AVAILABLE_TOOLS]"
+        "[MODEL_SETTINGS]{\"reasoning_effort\": \"high\"}[/MODEL_SETTINGS]"
+        "[INST]Hi[/INST]"
+        "[THINK]Think.[/THINK]Calling.[TOOL_CALLS]bash[ARGS]{\"command\": \"ls -la\"}</s>"
+        "[TOOL_RESULTS]tool output[/TOOL_RESULTS]"
+        "[INST]Next[/INST]";
+    TEST_ASSERT_MSG(out.text() == expected, out.text());
+    TEST_ASSERT(out.tools.valid());
+    TEST_ASSERT(out.messages[1].content.valid());
+    TEST_ASSERT(span_text(out, out.messages[1].content) == "Hi");
+    TEST_ASSERT(span_text(out, out.messages[2].content) == "Calling.");
+    TEST_ASSERT(span_text(out, out.messages[3].content) == "tool output");
+
+    input.reasoning_effort = "low";
+    TEST_ASSERT_MSG(codec->render(input, out, error), error);
+    TEST_ASSERT(out.text().find("[MODEL_SETTINGS]{\"reasoning_effort\": \"low\"}[/MODEL_SETTINGS]") !=
+                std::string::npos);
+
+    // enable_thinking=false overrides explicit high effort to low.
+    input.enable_thinking = false;
+    input.reasoning_effort = "high";
+    TEST_ASSERT_MSG(codec->render(input, out, error), error);
+    TEST_ASSERT(out.text().find("[MODEL_SETTINGS]{\"reasoning_effort\": \"low\"}[/MODEL_SETTINGS]") !=
+                std::string::npos);
+
+    // Consecutive assistant turns where the first has empty content (tool-call-only)
+    // must not insert a spurious "\n\n" before the second assistant's text, and
+    // each message's content span must match its own text.
+    std::vector<ChatMessage> consec = {
+        {"user", "Do two things", ""},
+        {"assistant", "", ""},
+        {"assistant", "Done.", ""},
+        {"user", "Thanks", ""},
+    };
+    consec[1].tool_calls = {{"c1", "bash", nlohmann::ordered_json({{"command", "true"}})}};
+    ChatCodecInput consec_in;
+    consec_in.messages = &consec;
+    consec_in.enable_thinking = true;
+    RenderedPrompt consec_out;
+    TEST_ASSERT_MSG(codec->render(consec_in, consec_out, error), error);
+    TEST_ASSERT(consec_out.text().find("[/INST]Done.") != std::string::npos);
+    TEST_ASSERT(consec_out.text().find("[/INST]\n\nDone.") == std::string::npos);
+    TEST_ASSERT(!consec_out.messages[1].content.valid());
+    TEST_ASSERT(span_text(consec_out, consec_out.messages[2].content) == "Done.");
+
+    // System-only prompt still emits [AVAILABLE_TOOLS] and [MODEL_SETTINGS].
+    std::vector<ChatMessage> sys_only = {{"system", "Only rules", ""}};
+    ChatCodecInput sys_in;
+    sys_in.messages = &sys_only;
+    sys_in.tools = &tools;
+    sys_in.enable_thinking = true;
+    RenderedPrompt sys_out;
+    TEST_ASSERT_MSG(codec->render(sys_in, sys_out, error), error);
+    TEST_ASSERT(sys_out.text().find("[AVAILABLE_TOOLS]") != std::string::npos);
+    TEST_ASSERT(sys_out.text().find("[MODEL_SETTINGS]{\"reasoning_effort\": \"high\"}[/MODEL_SETTINGS]") !=
+                std::string::npos);
+}
+
+TEST_CASE(ServerUnitFixture, test_nemochonk_codec_parses_mistral_tool_calls) {
+    auto codec = make_chat_codec("nemochonk");
+    TEST_ASSERT(codec != nullptr);
+    nlohmann::ordered_json tools = nlohmann::ordered_json::array({
+        {{"type", "function"}, {"function", {{"name", "bash"}}}},
+        {{"type", "function"}, {"function", {{"name", "read"}}}},
+    });
+    ToolParseResult result;
+    const std::string block =
+        "[TOOL_CALLS]bash[ARGS]{\"command\": \"ls -la\"}"
+        "[TOOL_CALLS]read[CALL_ID]call_9[ARGS]{\"path\": \"/a b\"}";
+    TEST_ASSERT_MSG(codec->parse_tool_calls(block, tools, result), block);
+    TEST_ASSERT(result.tool_calls.size() == 2);
+    if (result.tool_calls.size() == 2) {
+        TEST_ASSERT(result.tool_calls[0].name == "bash");
+        TEST_ASSERT(nlohmann::json::parse(result.tool_calls[0].arguments)["command"] == "ls -la");
+        TEST_ASSERT(result.tool_calls[1].name == "read");
+        TEST_ASSERT(result.tool_calls[1].id == "call_9");
+        TEST_ASSERT(nlohmann::json::parse(result.tool_calls[1].arguments)["path"] == "/a b");
+    }
+    ChatMessage turn;
+    TEST_ASSERT(codec->parse_turn("[THINK]plan[/THINK]Do it.[TOOL_CALLS]bash[ARGS]{\"command\": \"pwd\"}",
+                                  tools, turn));
+    TEST_ASSERT(turn.reasoning_content == "plan");
+    TEST_ASSERT(turn.content == "Do it.");
+    TEST_ASSERT(turn.tool_calls.size() == 1 && turn.tool_calls[0].name == "bash");
+    // Without declared tools, literal [TOOL_CALLS] remains content text.
+    ChatMessage no_tool_turn;
+    TEST_ASSERT(codec->parse_turn("[THINK]plan[/THINK]Literal [TOOL_CALLS]bash[ARGS]{}",
+                                  nlohmann::json::array(), no_tool_turn));
+    TEST_ASSERT(no_tool_turn.tool_calls.empty());
+    TEST_ASSERT(no_tool_turn.content == "Literal [TOOL_CALLS]bash[ARGS]{}");
+    TEST_ASSERT(!codec->parse_turn("[THINK]unclosed", tools, turn));
+    TEST_ASSERT(!codec->parse_tool_calls("[TOOL_CALLS]bash[ARGS]{bad json}", tools, result));
+    TEST_ASSERT_MSG(codec->parse_tool_calls("[TOOL_CALLS]nope[ARGS]{}", tools, result), "undeclared");
+    TEST_ASSERT(result.tool_calls.empty() && result.undeclared_tools.size() == 1 &&
+                result.undeclared_tools[0] == "nope");
+    // [TOOL_CALLS] is scoped to codecs that declare it in tool_call_openers(),
+    // so non-Mistral models do not buffer literal "[TOOL_CALLS]" text.
+    size_t pos = std::string::npos;
+    TEST_ASSERT(!find_tool_syntax_start("prefix [TOOL_CALLS]bash[ARGS]{}", tools, pos));
+    TEST_ASSERT(find_tool_syntax_start("prefix [TOOL_CALLS]bash[ARGS]{}", tools, pos,
+                                       codec->tool_call_openers()));
+    TEST_ASSERT(pos == 7);
+}
+
+TEST_CASE(ServerUnitFixture, test_emitter_nemochonk_think_tags_are_tokens_ignores_literal_close) {
+    auto codec = make_chat_codec("nemochonk");
+    TEST_ASSERT(codec != nullptr);
+    const json tools = json::array({
+        {{"type", "function"}, {"function", {{"name", "bash"}}}},
+    });
+    SseEmitter em(ApiFormat::OPENAI_CHAT, "req-nemo", "nemochonk", 1,
+                  tools, nullptr, {}, false, true);
+    em.set_chat_codec(codec.get());
+    em.set_think_token_markers("[THINK]", "[/THINK]");
+    em.set_think_tags_are_tokens(true);
+    em.emit_start();
+    em.emit_token("<think>", true);
+    em.emit_token("Checking literal [/THINK] inside thoughts.", false);
+    em.emit_token("</think>\n", true);
+    em.emit_token("Running it.", false);
+    em.emit_token("[TOOL_CALLS]bash[ARGS]{\"command\":\"echo ok\"}", false);
+    em.emit_finish(5, nullptr, 128, true);
+    TEST_ASSERT_MSG(em.reasoning_text() == "Checking literal [/THINK] inside thoughts.",
+                    em.reasoning_text());
+    TEST_ASSERT_MSG(em.accumulated_text() == "Running it.", em.accumulated_text());
+    TEST_ASSERT(em.tool_calls().size() == 1 && em.tool_calls()[0].name == "bash");
+    TEST_ASSERT(em.finish_reason() == "tool_calls");
+}
+
+TEST_CASE(ServerUnitFixture, test_nemochonk_disabled_thinking_keeps_budget_without_truncating_or_breaking_grammar) {
+    ServerConfig config;
+    config.arch = "nemochonk";
+    config.card_chat_codec = "nemochonk";
+    config.default_max_tokens = 32768;
+    config.hard_limit_reply_budget = 4096;
+    config.think_max_tokens = 28672;
+    config.effort_tiers = {3584, 14336, 28672, 126976, 126976};
+
+    // 1. reasoning_effort="none", "off", thinking.type="disabled", and
+    //    enable_thinking=false keep thinking_enabled=false (so NemochonkCodec
+    //    renders low) while arming the budget hook without capping max_output.
+    for (const json & body : {
+            json{{"reasoning_effort", "none"}},
+            json{{"reasoning_effort", "off"}},
+            json{{"thinking", {{"type", "disabled"}}}},
+            json{{"thinking", {{"type", "disabled"}, {"reply_budget", 0}}}},
+            json{{"thinking", {{"type", "disabled"}, {"budget_tokens", 4}}}},
+            json{{"chat_template_kwargs", {{"enable_thinking", false}}}},
+        }) {
+        ParsedRequest req;
+        req.max_output = 32;
+        req.max_output_from_client = true;
+        apply_request_reasoning(body, config, req);
+        TEST_ASSERT(!req.thinking_enabled);
+        TEST_ASSERT(req.reasoning_effort.empty());
+        TEST_ASSERT(req.thinking_opt_in);
+        TEST_ASSERT(req.thinking_unbounded_total);
+        TEST_ASSERT(req.per_req_phase1_cap == -1);
+        TEST_ASSERT(req.per_req_reply_budget == -1);
+    }
+
+    // 2. Long max_tokens with disabled thinking is NOT narrowed to low+reply (7,680).
+    {
+        ParsedRequest req;
+        req.max_output = 32768;
+        req.max_output_from_client = true;
+        apply_request_reasoning(json{{"reasoning_effort", "none"}}, config, req);
+        TEST_ASSERT(req.thinking_opt_in);
+        TEST_ASSERT(req.thinking_unbounded_total);
+        const int reply_budget = luce::common::reply_reserve_within(
+            config.hard_limit_reply_budget, req.max_output);
+        const int cap = (req.thinking_opt_in && !req.thinking_unbounded_total)
+            ? std::min(config.think_max_tokens + reply_budget, req.max_output)
+            : req.max_output;
+        TEST_ASSERT(cap == 32768);
+        TEST_ASSERT(reply_budget == 4096);
+    }
+
+    // 3. Conflicting controls: thinking.type="disabled" (even with budget_tokens
+    //    / reply_budget) + enable_thinking=true must keep the budget hook active
+    //    at high effort and must not resurrect budgets from the disabled object.
+    {
+        ParsedRequest req;
+        req.max_output = 32768;
+        req.max_output_from_client = true;
+        apply_request_reasoning(
+            json{{"reasoning_effort", "off"},
+                 {"thinking", {{"type", "disabled"}, {"budget_tokens", 4}, {"reply_budget", 0}}},
+                 {"chat_template_kwargs", {{"enable_thinking", true}}}},
+            config, req);
+        TEST_ASSERT(req.thinking_enabled);
+        TEST_ASSERT(req.reasoning_effort == "high");
+        TEST_ASSERT(req.thinking_opt_in);
+        TEST_ASSERT(!req.thinking_unbounded_total);
+        TEST_ASSERT(req.per_req_phase1_cap == config.effort_tiers.high);
+        TEST_ASSERT(req.per_req_reply_budget == -1);
+    }
+
+    // 3b. OutputConstraint waiting on NemoChonk's [/THINK] control token must
+    //     ignore ordinary text spelling "[/THINK]" and engage only on the
+    //     control token id.
+    {
+        std::vector<std::string> pieces = {"<eos>", "a", "[/THINK]", "[/THINK]"};
+        auto vocab = luce::common::ConstraintVocab::build(pieces, {0});
+        std::string gerr;
+        auto matcher = luce::common::gbnf::Matcher::compile("root ::= \"aaaaaa\"", "root", gerr);
+        TEST_ASSERT(matcher != nullptr);
+        luce::common::OutputConstraint::Options opts;
+        opts.wait_for = "[/THINK]";
+        opts.wait_for_token = 3;  // control token id (2 is ordinary text)
+        luce::common::OutputConstraint constraint(vocab, std::move(matcher), opts);
+        TEST_ASSERT(!constraint.engaged());
+        constraint.accept(2);  // ordinary text "[/THINK]" inside reasoning
+        TEST_ASSERT(!constraint.engaged());
+        constraint.accept(3);  // actual [/THINK] control token
+        TEST_ASSERT(constraint.engaged());
+        for (int i = 0; i < 6; ++i) constraint.accept(1);
+        TEST_ASSERT(constraint.complete());
+        TEST_ASSERT(!constraint.broken());
+    }
+
+    // 4. Custom --chat-template-file preserves enable_thinking=false without
+    //    forcing the native codec's compatibility guard.
+    {
+        ServerConfig custom = config;
+        custom.chat_template_src = "{% if enable_thinking %}on{% else %}off{% endif %}";
+        ParsedRequest req;
+        req.max_output = 32;
+        req.max_output_from_client = true;
+        apply_request_reasoning(
+            json{{"chat_template_kwargs", {{"enable_thinking", false}}}},
+            custom, req);
+        TEST_ASSERT(!req.thinking_enabled);
+        TEST_ASSERT(!req.thinking_opt_in);
+        TEST_ASSERT(!req.thinking_unbounded_total);
+    }
+
+    // 5. Constrained JSON/grammar generation on NemoChonk starts at [/INST]
+    //    (started_in_thinking=false): ThinkingBudget with open_token_ids={[THINK]}
+    //    disarms on token 0 so it never injects [/THINK] mid-grammar.
+    {
+        std::vector<std::string> pieces = {"<eos>", "a", "[THINK]", "[/THINK]"};
+        auto vocab = luce::common::ConstraintVocab::build(pieces, {0});
+        std::string gerr;
+        auto matcher = luce::common::gbnf::Matcher::compile("root ::= \"aaaaaa\"", "root", gerr);
+        TEST_ASSERT(matcher != nullptr);
+        luce::common::OutputConstraint constraint(vocab, std::move(matcher), {});
+        luce::common::BudgetHook hook;
+        hook.close_token_ids = {3};
+        hook.marker_token_ids = {3};
+        hook.open_token_ids = {2};
+        hook.hard_limit_remaining = 4;
+        luce::common::ThinkingBudget budget(hook, 8);
+        std::string out;
+        for (int step = 0; step < 8; ++step) {
+            std::vector<float> logits = {1.0f, 5.0f, 10.0f, 10.0f};
+            TEST_ASSERT(constraint.mask(logits.data(), 4, false) > 0);
+            int32_t tok = 0;
+            for (int32_t t = 1; t < 4; ++t) if (logits[(size_t)t] > logits[(size_t)tok]) tok = t;
+            tok = budget.apply(tok).token;
+            constraint.accept(tok);
+            if (tok == 0) break;
+            out += pieces[(size_t)tok];
+        }
+        TEST_ASSERT_MSG(out == "aaaaaa", out);
+        TEST_ASSERT(!budget.forced_close());
+        TEST_ASSERT(constraint.engaged());
+        TEST_ASSERT(!constraint.broken());
+        TEST_ASSERT(constraint.complete());
+    }
+}
+
+TEST_CASE(ServerUnitFixture, test_tekken_pre_tokenize_unicode_punctuation) {
+    // Arabic word + Arabic comma (U+060C, Po — NOT \p{L}) + Arabic word +
+    // Arabic question mark (U+061F, Po — NOT \p{L}).
+    // The punctuation must NOT be folded into the preceding Arabic word.
+    const std::string arabic = "\xd9\x85\xd8\xb1\xd8\xad\xd8\xa8\xd8\xa7"  // مرحبا
+                               "\xd8\x8c"                                  // ، (U+060C)
+                               "\xd8\xb9\xd8\xa7\xd9\x84\xd9\x85"          // عالم
+                               "\xd8\x9f";                                 // ؟ (U+061F)
+    const auto pieces = Tokenizer::pre_tokenize_tekken(arabic, false);
+    TEST_ASSERT(pieces.size() == 3);
+    if (pieces.size() == 3) {
+        TEST_ASSERT(pieces[0] == "\xd9\x85\xd8\xb1\xd8\xad\xd8\xa8\xd8\xa7");
+        TEST_ASSERT(pieces[1] == "\xd8\x8c\xd8\xb9\xd8\xa7\xd9\x84\xd9\x85");
+        TEST_ASSERT(pieces[2] == "\xd8\x9f");
+    }
+    // Plain tekken splits digits one per piece; tekken-num3 groups by 3 from the right.
+    const auto d_plain = Tokenizer::pre_tokenize_tekken("12345", false);
+    TEST_ASSERT(d_plain == std::vector<std::string>({"1", "2", "3", "4", "5"}));
+    const auto d_num3 = Tokenizer::pre_tokenize_tekken("12345", true);
+    TEST_ASSERT(d_num3 == std::vector<std::string>({"12", "345"}));
 }
 
 TEST_CASE(ServerUnitFixture, test_inkling2_codec_and_sse_protocol) {
@@ -5619,6 +6685,42 @@ TEST_CASE(ServerUnitFixture, test_find_boundaries_qwen_user_first) {
     TEST_ASSERT(bounds[0] == 6);
     TEST_ASSERT(bounds[1] == 11);
     TEST_ASSERT(find_all_boundaries(std::vector<int32_t>{}, markers).empty());
+}
+
+TEST_CASE(ServerUnitFixture, test_find_boundaries_mistral_with_and_without_system) {
+    // Synthetic Mistral 5 / NemoChonk control IDs matching chat_boundaries.cpp:
+    // 17=[SYSTEM_PROMPT], 18=[/SYSTEM_PROMPT], 6=[AVAILABLE_TOOLS], 7=[/AVAILABLE_TOOLS],
+    // 43=[MODEL_SETTINGS], 44=[/MODEL_SETTINGS], 3=[INST], 4=[/INST], 2=</s>,
+    // 8=[TOOL_RESULTS], 9=[/TOOL_RESULTS].
+    ChatMarkers m;
+    m.family = "mistral";
+    m.sys_role_prefix = {17};
+    m.end_msg_seqs = {{18}, {4}, {2}, {9}, {7}, {44}};
+    m.next_role_starts = {{17}, {3}, {8}, {6}, {43}};
+    m.cut_after_end = true;
+
+    // System + tools + settings + user + assistant + tool_results + user.
+    const std::vector<int32_t> full = {
+        1,                       // 0: <s>
+        17, 100, 101, 18,        // 1..4: system -> cut at 5
+        6, 102, 7,               // 5..7: tools -> cut at 8
+        43, 103, 44,             // 8..10: settings -> cut at 11
+        3, 104, 105, 4,          // 11..14: user -> cut at 15
+        106, 107, 2,             // 15..17: assistant -> cut at 18
+        8, 108, 9,               // 18..20: tool results -> cut at 21
+        3, 109, 4,               // 21..23: user -> cut at 24
+    };
+    TEST_ASSERT(find_all_boundaries(full, m) == std::vector<int>({5, 8, 11, 15, 18, 21, 24}));
+
+    // No system prompt: starts directly at [MODEL_SETTINGS] / [INST].
+    const std::vector<int32_t> no_sys = {
+        1,                       // 0: <s>
+        43, 103, 44,             // 1..3: settings -> cut at 4
+        3, 104, 4,               // 4..6: user -> cut at 7
+        106, 2,                  // 7..8: assistant -> cut at 9
+        3, 109, 4,               // 9..11: user -> cut at 12
+    };
+    TEST_ASSERT(find_all_boundaries(no_sys, m) == std::vector<int>({4, 7, 9, 12}));
 }
 
 TEST_CASE(ServerUnitFixture, test_tool_schema_is_part_of_stable_system_boundary) {
@@ -6869,6 +7971,56 @@ TEST_CASE(ServerUnitFixture, test_concurrent_status_is_aggregate_only) {
     TEST_ASSERT(snapshot["current"].is_null());
 }
 
+TEST_CASE(ServerUnitFixture, test_thermal_hint_concurrent_lifecycle_and_waiting) {
+    ServerStatus status;
+    // Seed a concurrent batch with exact progress, then go idle and start a
+    // fresh batch without yet publishing new progress: stale progress must not
+    // leak into the new batch's thermal hint.
+    status.set_concurrent_requests(2, 0);
+    status.note_request_start(/*has_tools=*/true);
+    status.set_concurrent_progress(/*remaining_decode_tokens=*/4000.0, /*remaining_prefill_tokens=*/2000);
+    auto h1 = status.thermal_hint(0, 0, 0.0);
+    TEST_ASSERT(h1.active == 2);
+    TEST_ASSERT(h1.known_s > 90.0);   // 4000/40 + 2000/2000 = 101s
+    TEST_ASSERT(h1.agent_prior > 0.0);
+    TEST_ASSERT(!h1.session_over);
+
+    // One slot finishes without tool calls while another live slot still has tools:
+    // session must NOT end and agent_prior must stay active.
+    status.note_request_end(/*had_tools=*/true, /*made_tool_calls=*/false,
+                            /*client_disconnected=*/false, /*other_live_has_tools=*/true);
+    auto h_still_agent = status.thermal_hint(0, 0, 0.0);
+    TEST_ASSERT(!h_still_agent.session_over);
+    TEST_ASSERT(h_still_agent.agent_prior > 0.0);
+
+    // All slots parked (resident==0 -> phase=="idle", active==1): session_over stays false.
+    status.set_concurrent_requests(1, 0, /*parked=*/1);
+    status.note_request_end(true, false, false, false);
+    auto h_parked = status.thermal_hint(0, 0, 0.0);
+    TEST_ASSERT(h_parked.active == 1);
+    TEST_ASSERT(!h_parked.session_over);
+
+    // Drain to 0 active -> session_over becomes true; then start a new batch and
+    // verify stale 4000-token progress was cleared (falls back to 0.5 * 300 / 40 = 3.75s).
+    status.set_concurrent_requests(0, 0);
+    auto h_idle = status.thermal_hint(0, 0, 0.0);
+    TEST_ASSERT(h_idle.session_over);
+    TEST_ASSERT(h_idle.continuation_s == 0.0);
+
+    status.set_concurrent_requests(1, 1);
+    auto h_fresh = status.thermal_hint(0, 0, 0.0);
+    TEST_ASSERT(h_fresh.active == 1);
+    TEST_ASSERT(!h_fresh.session_over);
+    TEST_ASSERT(h_fresh.known_s < 10.0);
+
+    // Scheduler-held waiting work round-trips through snapshot.
+    status.set_scheduler_waiting(3, 1500, 900.0);
+    int w_cnt = 0, w_prompt = 0;
+    double w_comp = 0.0;
+    status.scheduler_waiting_snapshot(w_cnt, w_prompt, w_comp);
+    TEST_ASSERT(w_cnt == 3 && w_prompt == 1500 && std::fabs(w_comp - 900.0) < 1e-6);
+}
+
 TEST_CASE(ServerUnitFixture, test_parse_request_sampler_applies_defaults_and_overrides) {
     SamplingDefaults defaults;
     defaults.has_temperature = true;
@@ -6905,6 +8057,55 @@ TEST_CASE(ServerUnitFixture, test_parse_request_sampler_tells_no_seed_from_seed_
         {{"temperature", 1.0f}, {"seed", 0}}, defaults)) == 0);
     TEST_ASSERT(request_rng_seed(parse_request_sampler(
         {{"temperature", 1.0f}, {"seed", max_seed}}, defaults)) == max_seed);
+}
+
+TEST_CASE(ServerUnitFixture, test_parse_request_sampler_treats_explicit_null_as_omitted) {
+    SamplingDefaults defaults;
+    defaults.has_top_k = true;
+    defaults.top_k = 40;
+    defaults.has_repetition_penalty = true;
+    defaults.repetition_penalty = 1.2f;
+
+    const SamplerCfg from_defaults = parse_request_sampler({
+        {"top_k", nullptr},
+        {"repetition_penalty", nullptr},
+        {"rep_pen", nullptr},
+        {"rep_window", nullptr},
+    }, defaults);
+    TEST_ASSERT(from_defaults.top_k == 40);
+    TEST_ASSERT(std::fabs(from_defaults.rep_pen - 1.2f) < 0.001f);
+    TEST_ASSERT(from_defaults.rep_window == 256);
+
+    const SamplerCfg hard_defaults = parse_request_sampler({
+        {"top_k", nullptr},
+        {"repetition_penalty", nullptr},
+        {"rep_window", nullptr},
+    }, SamplingDefaults{});
+    TEST_ASSERT(hard_defaults.top_k == 0);
+    TEST_ASSERT(std::fabs(hard_defaults.rep_pen - 1.0f) < 0.001f);
+    TEST_ASSERT(hard_defaults.rep_window == 256);
+
+    // An explicit rep_pen still wins when repetition_penalty is null.
+    const SamplerCfg alias = parse_request_sampler({
+        {"repetition_penalty", nullptr},
+        {"rep_pen", 1.3f},
+    }, defaults);
+    TEST_ASSERT(std::fabs(alias.rep_pen - 1.3f) < 0.001f);
+
+    // Null fields also receive the no-thinking card backfill.
+    SamplingDefaults no_thinking;
+    no_thinking.has_top_k = true;
+    no_thinking.top_k = 32;
+    no_thinking.has_repetition_penalty = true;
+    no_thinking.repetition_penalty = 1.15f;
+    SamplerCfg backfilled = parse_request_sampler({
+        {"top_k", nullptr},
+        {"rep_pen", nullptr},
+    }, SamplingDefaults{});
+    apply_no_thinking_sampler_defaults(
+        {{"top_k", nullptr}, {"rep_pen", nullptr}}, no_thinking, backfilled);
+    TEST_ASSERT(backfilled.top_k == 32);
+    TEST_ASSERT(std::fabs(backfilled.rep_pen - 1.15f) < 0.001f);
 }
 
 TEST_CASE(ServerUnitFixture, test_parse_request_sampler_rejects_wrong_non_null_types) {
@@ -7025,6 +8226,17 @@ TEST_CASE(ServerUnitFixture, test_sampler_defaults_no_thinking_applied_when_thin
     TEST_ASSERT(sampler.top_k == 20);
     TEST_ASSERT(std::fabs(sampler.pres_pen - 1.5f) < 0.001f);
     TEST_ASSERT(std::fabs(sampler.rep_pen - 1.0f) < 0.001f);
+}
+
+TEST_CASE(ServerUnitFixture, test_non_boolean_enable_thinking_ignored) {
+    const ServerConfig config = qwen4exp_dual_sampling_config();
+    for (const json & bad : {json("yes"), json(nullptr), json(1)}) {
+        const json body = {
+            {"chat_template_kwargs", {{"enable_thinking", bad}}},
+        };
+        const SamplerCfg sampler = resolve_request_sampler(body, config);
+        TEST_ASSERT(std::fabs(sampler.temp - 1.0f) < 0.001f);
+    }
 }
 
 TEST_CASE(ServerUnitFixture, test_null_sampler_fields_use_thinking_mode_defaults) {
@@ -7193,6 +8405,45 @@ TEST_CASE(ServerUnitFixture, test_max_output_alias_precedence_ignores_shadowed_i
     TEST_ASSERT(
         resolve_max_output_tokens({{"max_output_tokens", 200}}, 400) == 200);
     TEST_ASSERT(resolve_max_output_tokens(json::object(), 400) == 400);
+
+    // Explicit null fields represent unset optional fields (the OpenAI API
+    // default) and must fall back to the default or lower-priority aliases.
+    TEST_ASSERT(
+        resolve_max_output_tokens({{"max_tokens", nullptr}}, 400) == 400);
+    TEST_ASSERT(
+        resolve_max_output_tokens({{"max_output_tokens", nullptr}}, 400) == 400);
+    TEST_ASSERT(
+        resolve_max_output_tokens({{"max_completion_tokens", nullptr}}, 400) == 400);
+    TEST_ASSERT(
+        resolve_max_output_tokens({{"max_tokens", nullptr},
+                                   {"max_output_tokens", nullptr},
+                                   {"max_completion_tokens", nullptr}}, 400) == 400);
+    TEST_ASSERT(
+        resolve_max_output_tokens({{"max_tokens", nullptr},
+                                   {"max_completion_tokens", 256}}, 400) == 256);
+    TEST_ASSERT(
+        resolve_max_output_tokens({{"max_tokens", nullptr},
+                                   {"max_output_tokens", 250},
+                                   {"max_completion_tokens", 500}}, 400) == 250);
+
+    // Unshadowed invalid types on selected aliases must throw json::type_error.
+    bool threw = false;
+    try {
+        resolve_max_output_tokens({{"max_tokens", "invalid"}}, 400);
+    } catch (const json::type_error &) {
+        threw = true;
+    }
+    TEST_ASSERT(threw);
+
+    threw = false;
+    try {
+        resolve_max_output_tokens({{"max_tokens", nullptr},
+                                   {"max_completion_tokens", "invalid"}}, 400);
+    } catch (const json::type_error &) {
+        threw = true;
+    }
+    TEST_ASSERT(threw);
+
     // "Unlimited" sentinels from clients such as PocketPal must fall back
     // to the default rather than yielding a zero-token budget.
     TEST_ASSERT(
@@ -7205,6 +8456,52 @@ TEST_CASE(ServerUnitFixture, test_max_output_alias_precedence_ignores_shadowed_i
         resolve_max_output_tokens({{"max_output_tokens", -1}}, 400) == 400);
     TEST_ASSERT(
         resolve_max_output_tokens({{"max_completion_tokens", 8}}, 400) == 8);
+
+    // Boundary checks: INT_MAX, signed and unsigned values exceeding INT_MAX clamp safely.
+    TEST_ASSERT(
+        resolve_max_output_tokens({{"max_tokens", std::numeric_limits<int>::max()}}, 400) ==
+        std::numeric_limits<int>::max());
+    TEST_ASSERT(
+        resolve_max_output_tokens({{"max_tokens", 3000000000LL}}, 400) ==
+        std::numeric_limits<int>::max());
+    TEST_ASSERT(
+        resolve_max_output_tokens(
+            {{"max_tokens", static_cast<std::uint64_t>(std::numeric_limits<int>::max()) + 1ULL}}, 400) ==
+        std::numeric_limits<int>::max());
+
+    // Floating-point inputs: integral values within range convert safely,
+    // values exceeding INT_MAX clamp without overflow, non-positive values fall back
+    // to default, and positive fractional or non-finite values throw json::type_error.
+    TEST_ASSERT(
+        resolve_max_output_tokens({{"max_tokens", 1e100}}, 400) ==
+        std::numeric_limits<int>::max());
+    TEST_ASSERT(
+        resolve_max_output_tokens({{"max_tokens", 3000000000.0}}, 400) ==
+        std::numeric_limits<int>::max());
+    TEST_ASSERT(
+        resolve_max_output_tokens({{"max_tokens", 2048.0}}, 400) == 2048);
+    TEST_ASSERT(
+        resolve_max_output_tokens({{"max_tokens", 0.0}}, 400) == 400);
+    TEST_ASSERT(
+        resolve_max_output_tokens({{"max_tokens", -1.0}}, 400) == 400);
+
+    threw = false;
+    try {
+        resolve_max_output_tokens({{"max_tokens", 1.5}}, 400);
+    } catch (const json::type_error &) {
+        threw = true;
+    }
+    TEST_ASSERT(threw);
+
+    threw = false;
+    try {
+        json j;
+        j["max_tokens"] = std::numeric_limits<double>::infinity();
+        resolve_max_output_tokens(j, 400);
+    } catch (const json::type_error &) {
+        threw = true;
+    }
+    TEST_ASSERT(threw);
 }
 
 TEST_CASE(ServerUnitFixture, test_complex_max_tokens_ceiling_and_effort_tier_headroom) {
@@ -8174,6 +9471,41 @@ TEST_CASE(ServerUnitFixture, test_bailingmoe3_render_official_role_format) {
         "<role>ASSISTANT</role>\n<think></think>");
 }
 
+// Chat Completions' "developer" role is the system role: the instructions a
+// client sends under it reach the model, first in the conversation or later.
+TEST_CASE(ServerUnitFixture, test_builtin_templates_render_developer_as_system) {
+    const std::string tools =
+        R"([{"type":"function","function":{"name":"weather","parameters":{"type":"object"}}}])";
+    for (ChatFormat format : {ChatFormat::LAGUNA, ChatFormat::BAILINGMOE3}) {
+        for (const std::string & tools_json : {std::string(), tools}) {
+            for (bool thinking : {false, true}) {
+                const auto render = [&](const char * role) {
+                    const std::vector<ChatMessage> msgs = {
+                        {role, "Answer only in French.", ""},
+                        {"user", "hi", ""},
+                        {"assistant", "Bonjour.", ""},
+                        {role, "From now on, answer in German.", ""},
+                        {"user", "and now?", ""},
+                    };
+                    return render_chat_template(msgs, format, /*add_generation_prompt=*/true,
+                                                thinking, tools_json);
+                };
+                const std::string as_developer = render("developer");
+                TEST_ASSERT_MSG(as_developer.find("Answer only in French.") != std::string::npos,
+                                as_developer.c_str());
+                TEST_ASSERT_MSG(as_developer.find("From now on, answer in German.") != std::string::npos,
+                                as_developer.c_str());
+                TEST_ASSERT_MSG(as_developer == render("system"), as_developer.c_str());
+            }
+        }
+    }
+    // Laguna has a default system prompt, which the client's replaces.
+    const std::string laguna = render_chat_template(
+        {{"developer", "Answer only in French.", ""}, {"user", "hi", ""}}, ChatFormat::LAGUNA,
+        /*add_generation_prompt=*/true, /*enable_thinking=*/false, "");
+    TEST_ASSERT_MSG(laguna.find("made by Poolside") == std::string::npos, laguna.c_str());
+}
+
 TEST_CASE(ServerUnitFixture, test_bailingmoe3_render_thinking_and_tools) {
     const std::vector<ChatMessage> msgs = {
         {"system", "Be concise.", ""},
@@ -9078,7 +10410,7 @@ TEST_CASE(ServerUnitFixture, test_normalize_tool_history_cache_boundaries_all_ap
     const json arguments = {{"path", "/a"}};
     const std::string raw = "Checking.\n<tool_call>RAW ORIGINAL TURN</tool_call>\n";
     for (const auto & [format, input] : tool_history_inputs(arguments)) {
-        ToolMemory memory(2);
+        ToolMemory memory(3);
         const auto check = [&](bool replayed) {
             const auto chat = normalize_chat_messages(input, format, memory);
             // Responses message + adjacent calls must stay one assistant turn,
@@ -9104,9 +10436,15 @@ TEST_CASE(ServerUnitFixture, test_normalize_tool_history_cache_boundaries_all_ap
         check(false);
         memory.remember({"call_a"}, raw);
         check(false);  // A partial hit must not erase the uncached call.
+        memory.remember({"call_b"}, raw);
+        check(false);  // Identical text from two turns is not a joint turn.
+        memory.remember({"call_a", "call_b", "call_c"}, raw);
+        check(false);  // The client omitted a call: don't put it back.
+        memory.remember({"call_b", "call_a"}, raw);
+        check(false);  // Call order matters, even though result order does not.
         memory.remember({"call_a", "call_b"}, raw);
         check(true);
-        memory.remember({"unrelated"}, "Other turn");
+        memory.remember({"other_a", "other_b"}, "Other turn");
         check(false);  // Eviction of either ID invalidates replay of the turn.
         memory.remember({"call_a"}, raw);
         memory.remember({"call_b"}, "A different turn.");
@@ -9136,6 +10474,46 @@ TEST_CASE(ServerUnitFixture, test_normalize_tool_history_cache_boundaries_all_ap
             TEST_ASSERT(chat[1].tool_calls[1].name == "finish");
         }
     }
+}
+
+TEST_CASE(ServerUnitFixture, test_tool_memory_evicts_and_replaces_whole_turns) {
+    ToolMemory memory(3);
+    memory.remember({"a", "b"}, "both calls");
+    memory.remember({"c"}, "third");
+    TEST_ASSERT(memory.lookup({"a", "b"}) == "both calls");
+    memory.remember({"d"}, "fourth");
+    TEST_ASSERT(memory.lookup({"c"}).empty());
+
+    // Misses must not promote the turn ahead of d.
+    TEST_ASSERT(memory.lookup({"a"}).empty());
+    TEST_ASSERT(memory.lookup({"b", "b"}).empty());
+    memory.remember({"e"}, "fifth");
+    TEST_ASSERT(memory.stats().current_entries == 2);
+    TEST_ASSERT(memory.lookup({"a", "b"}).empty());
+    TEST_ASSERT(memory.lookup({"d"}) == "fourth");
+
+    memory.remember({"d", "e"}, "together");
+    memory.remember({"e"}, "replacement");
+    TEST_ASSERT(memory.stats().current_entries == 1);
+    TEST_ASSERT(memory.lookup({"d"}).empty());
+    TEST_ASSERT(memory.lookup({"e"}) == "replacement");
+}
+
+TEST_CASE(ServerUnitFixture, test_tool_memory_budget_never_leaves_a_partial_turn) {
+    ToolMemory memory(3, 10);
+    memory.remember({"a", ""}, "missing");
+    memory.remember({"b", "b"}, "duplicate");
+    TEST_ASSERT(memory.stats().current_entries == 0);
+
+    // Eight bytes of text and two one-byte IDs fit exactly.
+    memory.remember({"a", "b"}, "12345678");
+    TEST_ASSERT(memory.stats().current_bytes == 10);
+    memory.remember({"c"}, "too large to cache");
+    TEST_ASSERT(memory.lookup({"a", "b"}) == "12345678");
+    memory.remember({"c"}, "new");
+    TEST_ASSERT(memory.stats().current_entries == 1);
+    TEST_ASSERT(memory.lookup({"b"}).empty());
+    TEST_ASSERT(memory.lookup({"c"}) == "new");
 }
 
 TEST_CASE(ServerUnitFixture, test_jinja_normalized_tool_history_structure_and_replay) {
@@ -9438,6 +10816,16 @@ TEST_CASE(ServerUnitFixture, test_validate_layer_split_weights_shape) {
     TEST_ASSERT(!validate_device_placement(placement, -1).empty());
 
     placement.layer_split_weights = {1.0, 2.0};
+    TEST_ASSERT(validate_device_placement(placement, -1).empty());
+
+    // Weights set before the device flag must be preserved, not cleared.
+    TEST_ASSERT(parse_placement_device_list("cuda:0,hip:0", placement));
+    TEST_ASSERT(placement.layer_split_weights.size() == 2);
+    TEST_ASSERT(placement.layer_split_weights[0] == 1.0);
+    TEST_ASSERT(placement.layer_split_weights[1] == 2.0);
+
+    TEST_ASSERT(parse_placement_device("cuda:0", placement));
+    TEST_ASSERT(placement.layer_split_weights.size() == 2);
     TEST_ASSERT(validate_device_placement(placement, -1).empty());
 }
 
@@ -11248,6 +12636,108 @@ TEST_CASE(ServerUnitFixture, test_chat_codec_tool_checks_keep_tool_order) {
     const std::string prompt = tok.tokenizer.decode(backend.prompts.front());
     TEST_ASSERT_MSG(prompt.find("\"properties\": {\"path\": {\"type\": \"string\"}, \"offset\"") != std::string::npos,
                     prompt);
+}
+
+// End-to-end repro of #1196: malformed tools entries (null name / null array
+// entries) with tool_choice="required" must be filtered at HTTP intake rather
+// than forcing a GBNF tool constraint or throwing on the serving worker.
+TEST_CASE(ServerUnitFixture, test_http_chat_completions_tolerates_malformed_tools_repro_1196) {
+    ChatGoldenTokenizer tok("", kQwenControlTokens, kQwenUserDefinedTokens);
+    struct Capture : ScriptedReplyBackend {
+        std::shared_ptr<OutputConstraint> constraint;
+        GenerateResult generate_impl(const GenerateRequest & req, const DaemonIO & io) override {
+            constraint = req.sampler.constraint ? req.sampler.constraint->snapshot() : nullptr;
+            return serve(req, io);
+        }
+    };
+    auto backend_owner = std::make_unique<Capture>();
+    Capture & backend = *backend_owner;
+    backend.reply = tok.tokenizer.encode("Hi!");
+    backend.reply.push_back(tok.tokenizer.eos_chat_id());
+    LuceEngine engine(std::move(backend_owner));
+    ServerConfig config;
+    config.arch = "qwen35";
+    config.max_ctx = 32768;
+    config.prefix_cache_cap = 0;
+    config.chat_codec = "qwen3.8";
+    HttpServer server(engine, tok.tokenizer, config);
+    server.set_chat_format(chat_format_for_arch(config.arch));
+    TEST_ASSERT(SchedulerTestHarness::start_worker(server));
+
+    const auto post = [&](const nlohmann::ordered_json & body) -> std::string {
+        int sockets[2] = {-1, -1};
+        TEST_ASSERT(socketpair(AF_UNIX, SOCK_STREAM, 0, sockets) == 0);
+        TEST_ASSERT(SchedulerTestHarness::route_body(
+            server, sockets[0], "/v1/chat/completions", body.dump()));
+        close(sockets[0]);
+        std::string wire;
+        char buf[4096];
+        for (ssize_t n; (n = read(sockets[1], buf, sizeof(buf))) > 0;) {
+            wire.append(buf, (size_t) n);
+        }
+        close(sockets[1]);
+        return wire;
+    };
+
+    // Exact #1196 payload (non-streaming and streaming): zero valid tools survive
+    // intake sanitization, so no GBNF grammar is attached and the reply succeeds.
+    for (const bool stream : {false, true}) {
+        const nlohmann::ordered_json body = {
+            {"model", "test"},
+            {"max_tokens", 32},
+            {"stream", stream},
+            {"tool_checks", false},
+            {"tool_choice", "required"},
+            {"tools", nlohmann::ordered_json::array({
+                nullptr,
+                {{"type", "function"},
+                 {"function", {{"name", nullptr}, {"parameters", {{"type", "object"}}}}}},
+            })},
+            {"messages", {{{"role", "user"}, {"content", "hi"}}}},
+        };
+        const std::string wire = post(body);
+        TEST_ASSERT_MSG(wire.rfind("HTTP/1.1 200 OK", 0) == 0, wire.substr(0, 300));
+        TEST_ASSERT(backend.constraint == nullptr);
+        if (!stream) {
+            const json resp = json::parse(wire.substr(wire.find("\r\n\r\n") + 4));
+            TEST_ASSERT(resp["choices"][0]["message"]["content"] == "Hi!");
+        } else {
+            TEST_ASSERT(wire.find("Hi!") != std::string::npos);
+            TEST_ASSERT(wire.find("data: [DONE]") != std::string::npos);
+        }
+    }
+
+    // Mixed valid + malformed tools: invalid entries are dropped while the valid
+    // tool keeps its client key order and still enforces tool_choice="required".
+    backend.prompts.clear();
+    backend.reply = tok.tokenizer.encode(
+        "<tool_call>\n<function=read>\n<parameter=path>\n/a\n</parameter>\n</function>\n</tool_call>");
+    backend.reply.push_back(tok.tokenizer.eos_chat_id());
+    const nlohmann::ordered_json mixed = nlohmann::ordered_json::parse(R"({
+        "model": "test",
+        "max_tokens": 64,
+        "stream": false,
+        "tool_checks": false,
+        "tool_choice": "required",
+        "tools": [
+            null,
+            {"type": "function", "function": {"name": null, "parameters": {"type": "object"}}},
+            {"type": "function", "function": {"name": "read", "parameters": {"type": "object", "properties": {"path": {"type": "string"}, "offset": {"type": "integer"}}}}}
+        ],
+        "messages": [{"role": "user", "content": "Read /a"}]
+    })");
+    const std::string mixed_wire = post(mixed);
+    TEST_ASSERT_MSG(mixed_wire.rfind("HTTP/1.1 200 OK", 0) == 0, mixed_wire.substr(0, 300));
+    TEST_ASSERT(backend.constraint != nullptr);
+    TEST_ASSERT(!backend.prompts.empty());
+    const std::string rendered_prompt = tok.tokenizer.decode(backend.prompts.back());
+    TEST_ASSERT_MSG(rendered_prompt.find("\"name\": null") == std::string::npos, rendered_prompt);
+    TEST_ASSERT_MSG(rendered_prompt.find("\"properties\": {\"path\": {\"type\": \"string\"}, \"offset\"") != std::string::npos,
+                    rendered_prompt);
+    const json mixed_resp = json::parse(mixed_wire.substr(mixed_wire.find("\r\n\r\n") + 4));
+    const json & msg = mixed_resp["choices"][0]["message"];
+    TEST_ASSERT_MSG(msg.contains("tool_calls") && msg["tool_calls"].size() == 1, mixed_resp.dump());
+    TEST_ASSERT(msg["tool_calls"][0]["function"]["name"] == "read");
 }
 
 TEST_CASE(ServerUnitFixture, test_default_reasoning_effort_applies_with_tool_checks) {
@@ -15765,6 +17255,183 @@ TEST_CASE(ServerUnitFixture, test_disk_session_ple_path_changes_identity) {
     unlink(tok_path.c_str());
 }
 
+// Disk prefix cache identity must include effective --ds4-router-bias and
+// --ds4-protected-experts paths and contents so enabling or modifying routing
+// adjustments never reuses KV/logit/spec snapshots computed under native routing.
+TEST_CASE(ServerUnitFixture, test_disk_session_ds4_routing_changes_identity) {
+    const std::string tok_path = write_deepseek_marker_tokenizer_fixture();
+    Tokenizer tokenizer;
+    TEST_ASSERT(tokenizer.load_from_gguf(tok_path.c_str()));
+    const std::string dir = test_tmp_path("luce_test_session_ds4_routing_salt").string();
+    const std::string model_file = test_tmp_path("luce_test_ds4_route_model.gguf").string();
+    const std::string bias_a = test_tmp_path("luce_test_ds4_bias_a.bin").string();
+    const std::string bias_b = test_tmp_path("luce_test_ds4_bias_b.bin").string();
+    const std::string prot_a = test_tmp_path("luce_test_ds4_prot_a.json").string();
+    const std::string prot_b = test_tmp_path("luce_test_ds4_prot_b.json").string();
+    rm_rf(dir);
+    {
+        std::ofstream(model_file, std::ios::binary) << "MODEL_BYTES_V1";
+        std::ofstream(bias_a, std::ios::binary) << "ROUTER_BIAS_A_BYTES";
+        std::ofstream(bias_b, std::ios::binary) << "ROUTER_BIAS_B_BYTES";
+        std::ofstream(prot_a, std::ios::binary) << "{\"0\": [1]}";
+        std::ofstream(prot_b, std::ios::binary) << "{\"0\": [2]}";
+    }
+    const std::vector<int32_t> prompt = {1, 100, 3, 101, 4};
+    // 1. Save under native routing (no router bias, no protected experts).
+    {
+        auto owner = std::make_unique<DiskPayloadBackend>();
+        auto & backend = *owner;
+        LuceEngine engine(std::move(owner));
+        ServerConfig config = disk_session_config(dir);
+        config.model_path = model_file;
+        HttpServer server(engine, tokenizer, config);
+        TEST_ASSERT(commit_turn(server, backend, prompt) >= 0);
+        SchedulerTestHarness::flush_sessions(server);
+        TEST_ASSERT(SchedulerTestHarness::disk_cache(server).longest_prefix(prompt).len == 5);
+    }
+    // 2. Enabling router bias + protected experts must invalidate native snapshot.
+    {
+        auto owner = std::make_unique<DiskPayloadBackend>();
+        auto & backend = *owner;
+        LuceEngine engine(std::move(owner));
+        ServerConfig config = disk_session_config(dir);
+        config.model_path = model_file;
+        config.ds4_router_bias_path = bias_a;
+        config.ds4_protected_experts_path = prot_a;
+        HttpServer server(engine, tokenizer, config);
+        TEST_ASSERT(SchedulerTestHarness::disk_cache(server).longest_prefix(prompt).len == 0);
+        TEST_ASSERT(commit_turn(server, backend, prompt) >= 0);
+        SchedulerTestHarness::flush_sessions(server);
+        TEST_ASSERT(SchedulerTestHarness::disk_cache(server).longest_prefix(prompt).len == 5);
+    }
+    // 3. Same router bias + protected experts -> disk cache hit.
+    {
+        auto owner = std::make_unique<DiskPayloadBackend>();
+        LuceEngine engine(std::move(owner));
+        ServerConfig config = disk_session_config(dir);
+        config.model_path = model_file;
+        config.ds4_router_bias_path = bias_a;
+        config.ds4_protected_experts_path = prot_a;
+        HttpServer server(engine, tokenizer, config);
+        TEST_ASSERT(SchedulerTestHarness::disk_cache(server).longest_prefix(prompt).len == 5);
+    }
+    // 4. Different router bias -> disk cache miss.
+    {
+        auto owner = std::make_unique<DiskPayloadBackend>();
+        LuceEngine engine(std::move(owner));
+        ServerConfig config = disk_session_config(dir);
+        config.model_path = model_file;
+        config.ds4_router_bias_path = bias_b;
+        config.ds4_protected_experts_path = prot_a;
+        HttpServer server(engine, tokenizer, config);
+        TEST_ASSERT(SchedulerTestHarness::disk_cache(server).longest_prefix(prompt).len == 0);
+    }
+    // 5. Different protected experts -> disk cache miss.
+    {
+        auto owner = std::make_unique<DiskPayloadBackend>();
+        LuceEngine engine(std::move(owner));
+        ServerConfig config = disk_session_config(dir);
+        config.model_path = model_file;
+        config.ds4_router_bias_path = bias_a;
+        config.ds4_protected_experts_path = prot_b;
+        HttpServer server(engine, tokenizer, config);
+        TEST_ASSERT(SchedulerTestHarness::disk_cache(server).longest_prefix(prompt).len == 0);
+    }
+    // 6. Same-path in-place content mutation (same file size) -> disk cache miss.
+    {
+        std::ofstream(bias_a, std::ios::binary | std::ios::trunc) << "ROUTER_BIAS_X_BYTES";
+        auto owner = std::make_unique<DiskPayloadBackend>();
+        LuceEngine engine(std::move(owner));
+        ServerConfig config = disk_session_config(dir);
+        config.model_path = model_file;
+        config.ds4_router_bias_path = bias_a;
+        config.ds4_protected_experts_path = prot_a;
+        HttpServer server(engine, tokenizer, config);
+        TEST_ASSERT(SchedulerTestHarness::disk_cache(server).longest_prefix(prompt).len == 0);
+    }
+    // 7. >2 MiB padded protected-experts file with a middle-byte mutation (same size) -> miss.
+    const std::string big_prot = test_tmp_path("luce_test_ds4_prot_big.json").string();
+    {
+        std::string payload(size_t(3) << 20, ' ');
+        const std::string head = "{\"0\": [";
+        const std::string tail = "]}";
+        payload.replace(0, head.size(), head);
+        payload.replace(size_t(3) << 19, 1, "1");
+        payload.replace(payload.size() - tail.size(), tail.size(), tail);
+        std::ofstream(big_prot, std::ios::binary | std::ios::trunc) << payload;
+        {
+            auto owner = std::make_unique<DiskPayloadBackend>();
+            auto & backend = *owner;
+            LuceEngine engine(std::move(owner));
+            ServerConfig config = disk_session_config(dir);
+            config.model_path = model_file;
+            config.ds4_router_bias_path = bias_a;
+            config.ds4_protected_experts_path = big_prot;
+            HttpServer server(engine, tokenizer, config);
+            TEST_ASSERT(commit_turn(server, backend, prompt) >= 0);
+            SchedulerTestHarness::flush_sessions(server);
+            TEST_ASSERT(SchedulerTestHarness::disk_cache(server).longest_prefix(prompt).len == 5);
+        }
+        payload.replace(size_t(3) << 19, 1, "2");
+        std::ofstream(big_prot, std::ios::binary | std::ios::trunc) << payload;
+        {
+            auto owner = std::make_unique<DiskPayloadBackend>();
+            LuceEngine engine(std::move(owner));
+            ServerConfig config = disk_session_config(dir);
+            config.model_path = model_file;
+            config.ds4_router_bias_path = bias_a;
+            config.ds4_protected_experts_path = big_prot;
+            HttpServer server(engine, tokenizer, config);
+            TEST_ASSERT(SchedulerTestHarness::disk_cache(server).longest_prefix(prompt).len == 0);
+        }
+    }
+    // 8. Backend-pinned ds4_routing_digest isolates cache across routing changes
+    //    and stays stable even if files on disk change after load.
+    {
+        std::array<uint8_t, 20> dig_a{}, dig_b{};
+        dig_a.fill(0x11);
+        dig_b.fill(0x22);
+        {
+            auto owner = std::make_unique<DiskPayloadBackend>();
+            auto & backend = *owner;
+            LuceEngine engine(std::move(owner));
+            ServerConfig config = disk_session_config(dir);
+            config.model_path = model_file;
+            config.ds4_routing_digest = dig_a;
+            HttpServer server(engine, tokenizer, config);
+            TEST_ASSERT(commit_turn(server, backend, prompt) >= 0);
+            SchedulerTestHarness::flush_sessions(server);
+            TEST_ASSERT(SchedulerTestHarness::disk_cache(server).longest_prefix(prompt).len == 5);
+        }
+        {
+            auto owner = std::make_unique<DiskPayloadBackend>();
+            LuceEngine engine(std::move(owner));
+            ServerConfig config = disk_session_config(dir);
+            config.model_path = model_file;
+            config.ds4_routing_digest = dig_a;
+            HttpServer server(engine, tokenizer, config);
+            TEST_ASSERT(SchedulerTestHarness::disk_cache(server).longest_prefix(prompt).len == 5);
+        }
+        {
+            auto owner = std::make_unique<DiskPayloadBackend>();
+            LuceEngine engine(std::move(owner));
+            ServerConfig config = disk_session_config(dir);
+            config.model_path = model_file;
+            config.ds4_routing_digest = dig_b;
+            HttpServer server(engine, tokenizer, config);
+            TEST_ASSERT(SchedulerTestHarness::disk_cache(server).longest_prefix(prompt).len == 0);
+        }
+    }
+    rm_rf(dir);
+    unlink(model_file.c_str());
+    unlink(bias_a.c_str());
+    unlink(bias_b.c_str());
+    unlink(prot_a.c_str());
+    unlink(prot_b.c_str());
+    unlink(big_prot.c_str());
+    unlink(tok_path.c_str());
+}
+
 TEST_CASE(ServerUnitFixture, test_disk_session_failed_init_keeps_ram_cache_working) {
     const std::string path = write_deepseek_marker_tokenizer_fixture();
     Tokenizer tokenizer;
@@ -18483,6 +20150,13 @@ TEST_CASE(ServerUnitFixture, test_sampler_needs_logit_processing) {
 
     cfg.rep_pen = 1.0f;
     TEST_ASSERT(!cfg.needs_logit_processing());
+
+    // min_p has no effect on greedy (temp == 0) decoding, so it must not disable
+    // the argmax fast path.
+    cfg.min_p = 0.005f;
+    TEST_ASSERT(!cfg.needs_logit_processing());
+    cfg.temp = 0.5f;
+    TEST_ASSERT(cfg.needs_logit_processing());
 }
 
 TEST_CASE(ServerUnitFixture, test_auto_concurrent_prefix_budget) {
@@ -18656,6 +20330,245 @@ TEST_CASE(ServerUnitFixture, test_concurrent_prefix_budget_allowance_clamping) {
         TEST_ASSERT(cache.disabled());
     }
 
+    // 9. Explicit concurrent 0 (unlimited) stays enabled and clamps to finite backend allowance
+    {
+        auto backend_owner = std::make_unique<AllowancePrefixBackend>();
+        backend_owner->allowance = 512 * MiB;
+        AllowancePrefixBackend & backend = *backend_owner;
+        LuceEngine engine(std::move(backend_owner));
+        ServerConfig config;
+        config.arch = "qwen35";
+        config.max_ctx = 64;
+        config.prefix_cache_cap = 8;
+        config.concurrent_prefix_cache = true;
+        config.concurrent_prefix_cache_max_bytes = 0;
+        const PrefixCacheBudget resolved = resolve_prefix_cache_budget(config, backend);
+        TEST_ASSERT(resolved.bounded && resolved.bytes == 512 * MiB);
+
+        HttpServer server(engine, tokenizer, config);
+        PrefixCache & cache = SchedulerTestHarness::prefix_cache(server);
+        std::thread worker([&] {
+            SchedulerTestHarness::run(server, backend.engine);
+        });
+        SchedulerTestHarness::stop(server);
+        worker.join();
+
+        TEST_ASSERT(!cache.disabled());
+        TEST_ASSERT(cache.resident_budget_bounded());
+        TEST_ASSERT(cache.max_resident_bytes() == 512 * MiB);
+    }
+
+    unlink(path.c_str());
+}
+
+struct StandaloneAllowanceBackend : MockBackend {
+    size_t allowance = SIZE_MAX;
+    size_t full_ctx_snap_bytes = 256ULL << 20;
+    bool released = false;
+    size_t snapshot_allowance_bytes() const override { return allowance; }
+    size_t snapshot_bytes_estimate(int) const override { return full_ctx_snap_bytes; }
+    Residency residency() const override {
+        Residency r;
+        r.supported = true;
+        r.gpus = {0};
+        if (released) r.released = {0};
+        r.bytes = {released ? 0u : 1024u};
+        return r;
+    }
+    bool release_gpus(const std::vector<int> &, std::string &) override {
+        released = true;
+        return true;
+    }
+    bool reinstate(std::string &) override {
+        released = false;
+        return true;
+    }
+};
+
+TEST_CASE(ServerUnitFixture, test_snapshot_allowance_zero_standalone_and_peak_budget) {
+    const std::string path = write_deepseek_marker_tokenizer_fixture();
+    Tokenizer tokenizer;
+    TEST_ASSERT(tokenizer.load_from_gguf(path.c_str()));
+    const size_t MiB = 1024 * 1024, GiB = 1024 * MiB;
+    const std::vector<int32_t> prompt_a = {1, 100, 3, 101, 4};
+    const std::vector<int32_t> prompt_b = {1, 200, 3, 201, 4};
+
+    // 1. Zero allowance in single-sequence auto mode must be strictly 0 bounded (NOT unlimited).
+    {
+        auto backend_owner = std::make_unique<StandaloneAllowanceBackend>();
+        backend_owner->allowance = 0;
+        LuceEngine engine(std::move(backend_owner));
+        ServerConfig config;
+        config.prefix_cache_cap = 8;
+        config.prefix_cache_max_bytes = ServerConfig::kPrefixCacheBudgetAuto;
+        const PrefixCacheBudget resolved = resolve_prefix_cache_budget(config, engine.backend());
+        TEST_ASSERT(resolved.bounded);
+        TEST_ASSERT(resolved.bytes == 0);
+
+        HttpServer server(engine, tokenizer, config);
+        PrefixCache & cache = SchedulerTestHarness::prefix_cache(server);
+        TEST_ASSERT(cache.resident_budget_bounded());
+        TEST_ASSERT(cache.max_resident_bytes() == 0);
+        auto res = cache.reserve_inline_snap(
+            prompt_a, 0, false, 0, -1, [&](int) { return GiB; });
+        TEST_ASSERT(!res.active());
+    }
+
+    // 2. Standalone explicit budget (2 GiB) is clamped to backend allowance (512 MiB)
+    //    at startup AND updates on manual reinstate without a swap group.
+    {
+        auto backend_owner = std::make_unique<StandaloneAllowanceBackend>();
+        backend_owner->allowance = 512 * MiB;
+        StandaloneAllowanceBackend & backend = *backend_owner;
+        LuceEngine engine(std::move(backend_owner));
+        ServerConfig config;
+        config.prefix_cache_cap = 8;
+        config.prefix_cache_max_bytes = 2 * GiB;
+        const PrefixCacheBudget resolved = resolve_prefix_cache_budget(config, backend);
+        TEST_ASSERT(resolved.bounded);
+        TEST_ASSERT(resolved.bytes == 512 * MiB);
+
+        HttpServer server(engine, tokenizer, config);
+        PrefixCache & cache = SchedulerTestHarness::prefix_cache(server);
+        TEST_ASSERT(cache.max_resident_bytes() == 512 * MiB);
+        auto too_big = cache.reserve_inline_snap(
+            prompt_a, 0, false, 0, -1, [&](int) { return GiB; });
+        TEST_ASSERT(!too_big.active());
+        auto fits = cache.reserve_inline_snap(
+            prompt_a, 0, false, 0, -1, [&](int) { return 256 * MiB; });
+        TEST_ASSERT(fits.active());
+        fits.commit(prompt_a, 256 * MiB);
+        TEST_ASSERT(cache.resident_bytes() == 256 * MiB);
+
+        // Release and reinstate with 0 allowance (standalone, no swap_group_):
+        // budget must shrink to strictly bounded 0 and evict existing snapshots.
+        std::string err;
+        TEST_ASSERT(SchedulerTestHarness::residency_release(server, {0}, err));
+        backend.allowance = 0;
+        TEST_ASSERT(SchedulerTestHarness::ensure_resident(server, err));
+        TEST_ASSERT(cache.resident_budget_bounded());
+        TEST_ASSERT(cache.max_resident_bytes() == 0);
+        TEST_ASSERT(cache.resident_bytes() == 0);
+        auto blocked = cache.reserve_inline_snap(
+            prompt_b, 0, false, 0, -1, [&](int) { return 64 * MiB; });
+        TEST_ASSERT(!blocked.active());
+    }
+
+    // 3. Standalone budget recovery across explicit, unlimited, and automatic configs after reinstatement.
+    {
+        auto check_recovery = [&](size_t configured_bytes, size_t init_allow, size_t new_allow, size_t expected_after) {
+            auto backend_owner = std::make_unique<StandaloneAllowanceBackend>();
+            backend_owner->allowance = init_allow;
+            backend_owner->full_ctx_snap_bytes = 2 * GiB;
+            StandaloneAllowanceBackend & backend = *backend_owner;
+            LuceEngine engine(std::move(backend_owner));
+            ServerConfig config;
+            config.prefix_cache_cap = 8;
+            config.prefix_cache_max_bytes = configured_bytes;
+            const PrefixCacheBudget resolved = resolve_prefix_cache_budget(config, backend);
+            config.prefix_cache_budget_auto = resolved.automatic;
+            if (!config.concurrent_prefix_cache && resolved.automatic &&
+                resolved.uncapped_bounded && resolved.uncapped_bytes > 0) {
+                config.prefix_cache_max_bytes = resolved.uncapped_bytes;
+            }
+            HttpServer server(engine, tokenizer, config);
+            PrefixCache & cache = SchedulerTestHarness::prefix_cache(server);
+            TEST_ASSERT(cache.max_resident_bytes() == init_allow);
+            std::string err;
+            TEST_ASSERT(SchedulerTestHarness::residency_release(server, {0}, err));
+            backend.allowance = new_allow;
+            TEST_ASSERT(SchedulerTestHarness::ensure_resident(server, err));
+            const size_t expected = (configured_bytes == ServerConfig::kPrefixCacheBudgetAuto && resolved.uncapped_bounded)
+                ? std::min(resolved.uncapped_bytes, new_allow)
+                : expected_after;
+            TEST_ASSERT(cache.resident_budget_bounded());
+            TEST_ASSERT(cache.max_resident_bytes() == expected);
+        };
+        check_recovery(2 * GiB, 512 * MiB, 1024 * MiB, 1024 * MiB);
+        check_recovery(0, 512 * MiB, 1024 * MiB, 1024 * MiB);
+        check_recovery(0, 0, 1024 * MiB, 1024 * MiB);
+        check_recovery(ServerConfig::kPrefixCacheBudgetAuto, 0, 1024 * MiB, 1024 * MiB);
+    }
+
+#if !defined(_WIN32)
+    // 4. Swap-group recovery across disk-only (0->SIZE_MAX), explicit 2 GiB (0->SIZE_MAX),
+    //    and automatic (0->128 MiB, bypassing 256 MiB hysteresis floor when leaving 0).
+    {
+        const std::string swap_dir = (fs::temp_directory_path() /
+            ("luce_test_swap_r9_" + std::to_string(current_pid()))).string();
+        rm_rf(swap_dir);
+        for (int mode = 0; mode < 3; ++mode) {
+            auto backend_owner = std::make_unique<StandaloneAllowanceBackend>();
+            backend_owner->allowance = 0;
+            backend_owner->full_ctx_snap_bytes = 2 * GiB;
+            StandaloneAllowanceBackend & backend = *backend_owner;
+            LuceEngine engine(std::move(backend_owner));
+            ServerConfig config;
+            config.port = 19090 + mode;
+            config.swap_group_dir = swap_dir;
+            if (mode == 0) {
+                config.prefix_cache_cap = 0;
+                config.prefill_cache_cap = 0;
+            } else if (mode == 1) {
+                config.prefix_cache_cap = 8;
+                config.prefix_cache_max_bytes = 2 * GiB;
+                config.prefix_cache_budget_auto = false;
+            } else {
+                config.prefix_cache_cap = 8;
+                config.prefix_cache_max_bytes = ServerConfig::kPrefixCacheBudgetAuto;
+                const PrefixCacheBudget resolved = resolve_prefix_cache_budget(config, backend);
+                config.prefix_cache_budget_auto = resolved.automatic;
+                if (resolved.automatic && resolved.uncapped_bounded && resolved.uncapped_bytes > 0) {
+                    config.prefix_cache_max_bytes = resolved.uncapped_bytes;
+                }
+            }
+            HttpServer server(engine, tokenizer, config);
+            std::string swap_err;
+            auto group = luce::server::SwapGroup::open(swap_dir, config.port, swap_err);
+            TEST_ASSERT(group != nullptr);
+            server.attach_swap_group(std::move(group));
+            PrefixCache & cache = SchedulerTestHarness::prefix_cache(server);
+            TEST_ASSERT(cache.resident_budget_bounded());
+            TEST_ASSERT(cache.max_resident_bytes() == 0);
+
+            std::string err;
+            TEST_ASSERT(SchedulerTestHarness::residency_release(server, {0}, err));
+            backend.allowance = (mode == 2) ? (128 * MiB) : SIZE_MAX;
+            TEST_ASSERT(SchedulerTestHarness::ensure_resident(server, err));
+            if (mode == 0) {
+                TEST_ASSERT(!cache.resident_budget_bounded());
+            } else if (mode == 1) {
+                TEST_ASSERT(cache.resident_budget_bounded());
+                TEST_ASSERT(cache.max_resident_bytes() == 2 * GiB);
+            } else {
+                TEST_ASSERT(cache.resident_budget_bounded());
+                TEST_ASSERT(cache.max_resident_bytes() > 0);
+            }
+        }
+        rm_rf(swap_dir);
+    }
+#endif
+
+    // 5. Full-prompt cache respects positive resident limits on admission and eviction.
+    {
+        PrefixCache cache(0, tokenizer, 0);
+        cache.init_full_cache(2);
+        cache.set_resident_budget(1 * MiB, true);
+        const std::vector<int32_t> p1 = {10, 11, 12, 13};
+        const std::vector<int32_t> p2 = {20, 21, 22, 23};
+        TEST_ASSERT(cache.prepare_full_snap(p1, 2 * MiB) < 0);
+        const int s1 = cache.prepare_full_snap(p1, 512 * 1024);
+        TEST_ASSERT(s1 >= 0);
+        cache.confirm_full_snap(s1, p1, 4, 512 * 1024);
+        TEST_ASSERT(cache.resident_bytes() == 512 * 1024);
+        cache.set_resident_budget(256 * 1024, true);
+        const auto evicted = cache.enforce_resident_budget(-1);
+        TEST_ASSERT(evicted.size() == 1 && evicted[0].slot == s1);
+        TEST_ASSERT(cache.resident_bytes() == 0);
+        TEST_ASSERT(cache.lookup_full(p1).first < 0);
+        TEST_ASSERT(cache.prepare_full_snap(p2, 256 * 1024) >= 0);
+    }
+
     unlink(path.c_str());
 }
 
@@ -18797,14 +20710,14 @@ TEST_CASE(ServerUnitFixture, test_props_model_card_wholesale_sidecar) {
 
 TEST_CASE(ServerUnitFixture, test_kvflash_recall_mode_is_the_backends_reselect_mode) {
     using luce::server::kvflash_recall_mode;
-    TEST_ASSERT(kvflash_recall_mode("qwen35", "4", "drafter", "exact").empty());   // standalone mode 4 is retired
-    TEST_ASSERT(kvflash_recall_mode("qwen35", "4", "lru", "exact").empty());       // --kvflash-policy lru turns recall off
-    TEST_ASSERT(kvflash_recall_mode("qwen35", "5", "drafter", "exact") == "prefill-reselect=5");  // mode 5 (PFlash v3)
-    TEST_ASSERT(kvflash_recall_mode("qwen35", "5", "lru", "exact").empty());       // --kvflash-policy lru turns recall off
-    TEST_ASSERT(kvflash_recall_mode("qwen35", "3", "drafter", "exact").empty());   // retired mode
-    TEST_ASSERT(kvflash_recall_mode("qwen35", "0", "drafter", "exact").empty());   // the user turned recall off
-    TEST_ASSERT(kvflash_recall_mode("qwen35", "", "drafter", "exact").empty());
-    TEST_ASSERT(kvflash_recall_mode("gemma4", "5", "drafter", "exact").empty());   // no recall on other architectures
+    TEST_ASSERT(kvflash_recall_mode("qwen35", "4", "drafter").empty());   // standalone mode 4 is retired
+    TEST_ASSERT(kvflash_recall_mode("qwen35", "4", "lru").empty());       // --kvflash-policy lru turns recall off
+    TEST_ASSERT(kvflash_recall_mode("qwen35", "5", "drafter") == "prefill-reselect=5");  // mode 5 (PFlash v3)
+    TEST_ASSERT(kvflash_recall_mode("qwen35", "5", "lru").empty());       // --kvflash-policy lru turns recall off
+    TEST_ASSERT(kvflash_recall_mode("qwen35", "3", "drafter").empty());   // retired mode
+    TEST_ASSERT(kvflash_recall_mode("qwen35", "0", "drafter").empty());   // the user turned recall off
+    TEST_ASSERT(kvflash_recall_mode("qwen35", "", "drafter").empty());
+    TEST_ASSERT(kvflash_recall_mode("gemma4", "5", "drafter").empty());   // no recall on other architectures
 }
 
 TEST_CASE(ServerUnitFixture, test_props_kvflash_disabled_without_the_flag) {
@@ -18826,7 +20739,7 @@ TEST_CASE(ServerUnitFixture, test_props_kvflash_reports_pool_and_recall) {
     cfg.arch                = "qwen35";
     cfg.kvflash_enabled     = true;
     cfg.kvflash_pool_tokens = 16384;
-    cfg.kvflash_recall_mode = luce::server::kvflash_recall_mode("qwen35", "5", "drafter", "");
+    cfg.kvflash_recall_mode = luce::server::kvflash_recall_mode("qwen35", "5", "drafter");
     Tokenizer   tok;
     PrefixCache pc(0, tok);
     ToolMemory  tm;
@@ -19329,6 +21242,10 @@ TEST_CASE(ServerUnitFixture, test_response_error_maps_every_generation_code) {
         {GenerateErrorCode::DecodeFailed, 500},
         {GenerateErrorCode::InvalidSnapshotSlot, 500},
         {GenerateErrorCode::ModelParked, 503},
+        {GenerateErrorCode::Cancelled, 500},
+        {GenerateErrorCode::OutputBackpressure, 503},
+        {GenerateErrorCode::Overloaded, 503},
+        {GenerateErrorCode::ShuttingDown, 503},
         {GenerateErrorCode::BackendSpecific, 500},
     };
 
@@ -19337,12 +21254,19 @@ TEST_CASE(ServerUnitFixture, test_response_error_maps_every_generation_code) {
         TEST_ASSERT(!error.code.empty());
         TEST_ASSERT(!error.message.empty());
         TEST_ASSERT(error.code == generate_error_code(c.code));
+        TEST_ASSERT(error.code != "unknown_error");
         TEST_ASSERT(response_error_http_status(error) == c.status);
     }
 
     const ResponseError detailed = to_response_error(
         {GenerateErrorCode::DecodeFailed, "device execution failed"});
     TEST_ASSERT(detailed.message == "device execution failed");
+
+    const ResponseError overloaded = to_response_error(
+        {GenerateErrorCode::Overloaded, "too many requests"});
+    TEST_ASSERT(overloaded.kind == ResponseErrorKind::Unavailable);
+    TEST_ASSERT(overloaded.code == "overloaded");
+    TEST_ASSERT(overloaded.message == "too many requests");
 }
 
 TEST_CASE(ServerUnitFixture, test_response_error_nonstream_formats) {
@@ -19467,6 +21391,19 @@ TEST_CASE(ServerUnitFixture, test_normalize_handles_leading_whitespace_header) {
     std::string out = luce::common::normalize_system_for_cache(system_blocks);
     TEST_ASSERT(out.find("x-anthropic-billing-header:") == std::string::npos);
     TEST_ASSERT(out.find("Be concise.") != std::string::npos);
+}
+
+TEST_CASE(ServerUnitFixture, test_normalize_keeps_text_after_billing_header_in_block) {
+    const std::string text =
+        "x-anthropic-billing-header: session=S1 turn=4 ts=1749430000\nYou help with Rust.";
+    const json as_string = text;
+    const json as_blocks = json::array({
+        {{"type", "text"}, {"text", text}},
+    });
+    const std::string from_string = luce::common::normalize_system_for_cache(as_string);
+    const std::string from_blocks = luce::common::normalize_system_for_cache(as_blocks);
+    TEST_ASSERT(from_string == "You help with Rust.");
+    TEST_ASSERT(from_blocks == from_string);
 }
 
 // Session feedback overrides the static/curve ratio.
@@ -20274,6 +22211,7 @@ TEST_CASE(ServerUnitFixture, test_emitter_tool_only_bare_name_remains_zero_arg_c
         }
     });
     auto em = make_emitter(ApiFormat::OPENAI_CHAT, tools);
+    em.set_bare_tool_name_call(true);
     em.emit_start();
     em.emit_token("ping");
     em.emit_finish(1);
@@ -20284,6 +22222,28 @@ TEST_CASE(ServerUnitFixture, test_emitter_tool_only_bare_name_remains_zero_arg_c
         TEST_ASSERT(em.tool_calls()[0].arguments == "{}");
     }
     TEST_ASSERT(em.accumulated_text().empty());
+}
+
+// Without the stripped-Laguna protocol, a reply that happens to equal a
+// declared tool name is ordinary text, not a zero-argument tool call.
+TEST_CASE(ServerUnitFixture, test_emitter_plain_answer_equal_to_tool_name_stays_content) {
+    json tools = json::array({
+        {
+            {"type", "function"},
+            {"function", {
+                {"name", "ping"},
+                {"parameters", {{"type", "object"}, {"properties", json::object()}}}
+            }}
+        }
+    });
+    auto em = make_emitter(ApiFormat::OPENAI_CHAT, tools);
+    em.emit_start();
+    em.emit_token("ping");
+    const std::string wire = concat(em.emit_finish(1));
+    TEST_ASSERT(em.tool_calls().empty());
+    TEST_ASSERT(em.finish_reason() == "stop");
+    TEST_ASSERT(em.accumulated_text() == "ping");
+    TEST_ASSERT(wire.find("\"content\":\"ping\"") != std::string::npos);
 }
 
 // Under tool_choice "none" there is no call to recognise: a reply that is
@@ -20397,10 +22357,33 @@ TEST_CASE(ServerUnitFixture, test_ignore_eos_at_cap_finishes_as_length) {
 }
 
 #if !defined(_WIN32)  // socketpair()
+static std::string stop_sequence_response(HttpServer & server, int cap, bool anthropic,
+                                          bool stream, const std::string & stop) {
+    json body = {
+        {"model", "test"},
+        {"messages", json::array({{{"role", "user"}, {"content", "Say hello."}}})},
+        {"max_tokens", cap},
+        {"stream", stream},
+        {"chat_template_kwargs", {{"enable_thinking", false}}},
+        {"tool_checks", false},
+    };
+    body[anthropic ? "stop_sequences" : "stop"] = json::array({stop});
+    int sockets[2] = {-1, -1};
+    TEST_ASSERT(socketpair(AF_UNIX, SOCK_STREAM, 0, sockets) == 0);
+    TEST_ASSERT(SchedulerTestHarness::route(
+        server, sockets[0], anthropic ? "/v1/messages" : "/v1/chat/completions", body));
+    close(sockets[0]);
+    std::string wire;
+    char buf[4096];
+    for (ssize_t n; (n = read(sockets[1], buf, sizeof(buf))) > 0;) wire.append(buf, (size_t) n);
+    close(sockets[1]);
+    const size_t body_at = wire.find("\r\n\r\n");
+    TEST_ASSERT_MSG(body_at != std::string::npos, wire);
+    return wire.substr(body_at + 4);
+}
+
 // A non-streamed reply that matched a stop sequence ended there, as when streamed, even at
 // max_tokens: "stop", and the stream's "end_turn" for Anthropic, not "length" / "max_tokens".
-// The serial path cuts the reply at the stop sequence once generated, so the reply can run
-// on to the cap; under continuous batching the stop sequence can end on the cap token.
 TEST_CASE(ServerUnitFixture, test_nonstream_stop_sequence_at_cap_finishes_as_stop) {
     const std::string path = write_thinking_tool_tokenizer_fixture();
     Tokenizer tokenizer;
@@ -20410,9 +22393,7 @@ TEST_CASE(ServerUnitFixture, test_nonstream_stop_sequence_at_cap_finishes_as_sto
     struct Case { bool concurrent; bool anthropic; };
     for (const Case c : {Case{false, false}, Case{false, true}, Case{true, false}, Case{true, true}}) {
         const bool concurrent = c.concurrent, anthropic = c.anthropic;
-        // No end of turn: the reply runs to max_tokens.
-        const std::vector<int32_t> reply =
-            tokenizer.encode(concurrent ? "Hello END" : "Hello END and more text");
+        const auto reply = tokenizer.encode("Hello END");
         std::unique_ptr<MockBackend> backend_owner;
         if (concurrent) {
             auto seq_backend = std::make_unique<ScriptedReplySeqBackend>();
@@ -20433,27 +22414,8 @@ TEST_CASE(ServerUnitFixture, test_nonstream_stop_sequence_at_cap_finishes_as_sto
         HttpServer server(engine, tokenizer, config);
         TEST_ASSERT(SchedulerTestHarness::start_worker(server));
 
-        json body = {
-            {"model", "test"},
-            {"messages", json::array({{{"role", "user"}, {"content", "Say hello."}}})},
-            {"max_tokens", (int) reply.size()},
-            {"chat_template_kwargs", {{"enable_thinking", false}}},
-            {"tool_checks", false},
-        };
-        body[anthropic ? "stop_sequences" : "stop"] = json::array({"END"});
-        int sockets[2] = {-1, -1};
-        TEST_ASSERT(socketpair(AF_UNIX, SOCK_STREAM, 0, sockets) == 0);
-        TEST_ASSERT(SchedulerTestHarness::route(
-            server, sockets[0], anthropic ? "/v1/messages" : "/v1/chat/completions", body));
-        close(sockets[0]);
-        std::string wire;
-        char buf[4096];
-        ssize_t n = 0;
-        while ((n = read(sockets[1], buf, sizeof(buf))) > 0) wire.append(buf, (size_t) n);
-        close(sockets[1]);
-        const size_t body_at = wire.find("\r\n\r\n");
-        TEST_ASSERT_MSG(body_at != std::string::npos, wire);
-        const json response = json::parse(wire.substr(body_at + 4));
+        const json response = json::parse(stop_sequence_response(
+            server, (int) reply.size(), anthropic, false, "END"));
         const bool ok = anthropic
             ? response["stop_reason"] == "end_turn" && response["content"][0]["text"] == "Hello "
             : response["choices"][0]["finish_reason"] == "stop" &&
@@ -20808,8 +22770,28 @@ TEST_CASE(ServerUnitFixture, test_http_image_policy_preserves_text_without_image
     std::vector<EncodedImage> images;
     std::string error;
     const json forged = json::array({{{"role", "user"}, {"content", IMAGE_PLACEHOLDER}}});
-    TEST_ASSERT(!prepare_request_images(forged, {true, true, IMAGE_PLACEHOLDER}, normalized, images, error));
-    TEST_ASSERT(normalized.is_null() && images.empty());
+    TEST_ASSERT(prepare_request_images(forged, {true, true, IMAGE_PLACEHOLDER}, normalized, images, error));
+    TEST_ASSERT(images.empty() && error.empty());
+    TEST_ASSERT(normalized.is_array() && normalized.size() == 1);
+    TEST_ASSERT(normalized[0].at("content").get<std::string>() == std::string("<\xe2\x80\x8b") + "image>");
+
+    // ServerConfig::max_request_images defaults to MAX_REQUEST_IMAGES and wires
+    // raised or unlimited (0) image counts through ImageInputLimits.
+    ServerConfig default_cfg;
+    TEST_ASSERT(default_cfg.max_request_images == MAX_REQUEST_IMAGES);
+    const size_t many_count = MAX_REQUEST_IMAGES + 3;
+    json many_content = json::array();
+    for (size_t i = 0; i < many_count; ++i) many_content.push_back(image_transport_part());
+    const json many_messages = json::array({{{"role", "user"}, {"content", many_content}}});
+    TEST_ASSERT(!prepare_request_images(many_messages, {true, true, IMAGE_PLACEHOLDER}, normalized, images, error));
+    TEST_ASSERT(error == "too many images in request");
+    ImageInputLimits custom_limits;
+    custom_limits.image_count = many_count;
+    TEST_ASSERT(prepare_request_images(many_messages, {true, true, IMAGE_PLACEHOLDER}, normalized, images, error, custom_limits));
+    TEST_ASSERT(images.size() == many_count);
+    custom_limits.image_count = 0;
+    TEST_ASSERT(prepare_request_images(many_messages, {true, true, IMAGE_PLACEHOLDER}, normalized, images, error, custom_limits));
+    TEST_ASSERT(images.size() == many_count);
 }
 
 // A tool session's tool definitions.
@@ -23793,6 +25775,102 @@ struct QueuedScriptedBackend : ScriptedReplyBackend {
 
 }  // namespace
 
+#if !defined(_WIN32)
+TEST_CASE(ServerUnitFixture, test_serial_stop_sequence_ends_decode_before_cap) {
+    const auto path = write_thinking_tool_tokenizer_fixture();
+    Tokenizer tokenizer;
+    TEST_ASSERT(tokenizer.load_from_gguf(path.c_str()));
+    unlink(path.c_str());
+
+    // Inkling 2 and Qwen4Exp report Cancelled when emit() asks them to stop.
+    struct Backend : MockBackend {
+        std::vector<int32_t> reply;
+        size_t generated = 0;
+        std::optional<GenerateErrorCode> failure;
+
+        GenerateResult generate_impl(const GenerateRequest &, const DaemonIO & io) override {
+            GenerateResult result;
+            result.succeed();
+            for (const auto token : reply) {
+                result.tokens.push_back(token);
+                io.emit(token);
+                if (io.is_cancelled()) {
+                    result.fail(GenerateErrorCode::Cancelled);
+                    break;
+                }
+            }
+            generated = result.tokens.size();
+            if (failure) result.fail(*failure);
+            return result;
+        }
+    };
+    auto owner = std::make_unique<Backend>();
+    Backend & backend = *owner;
+    backend.reply = tokenizer.encode("Hello END and more text");
+    const int cap = (int) backend.reply.size();
+    const size_t through_stop = tokenizer.encode("Hello END").size();
+    LuceEngine engine(std::move(owner));
+    ServerConfig config;
+    config.arch = "qwen35";
+    config.max_ctx = 4096;
+    config.prefix_cache_cap = 0;
+    HttpServer server(engine, tokenizer, config);
+    TEST_ASSERT(SchedulerTestHarness::start_worker(server));
+
+    for (bool anthropic : {false, true}) {
+        const auto body = json::parse(stop_sequence_response(server, cap, anthropic, false, "END"));
+        CHECK(backend.generated == through_stop);
+        CHECK(!body.contains("error"));
+        if (body.contains("error")) continue;
+        CHECK(body["usage"][anthropic ? "output_tokens" : "completion_tokens"] == through_stop);
+        CHECK((anthropic ? body["content"][0]["text"] : body["choices"][0]["message"]["content"]) == "Hello ");
+    }
+
+    bool done = false;
+    const auto events = parse_chat_sse_payloads(stop_sequence_response(server, cap, false, true, "END"), &done);
+    CHECK(done && backend.generated == through_stop);
+    std::string content;
+    int stops = 0;
+    int usage = 0;
+    for (const auto & event : events) {
+        CHECK(!event.contains("error"));
+        if (event.contains("usage") && !event["usage"].is_null()) {
+            usage = event["usage"].at("completion_tokens");
+        }
+        if (!event.contains("choices") || event["choices"].empty()) continue;
+        const auto & choice = event["choices"][0];
+        content += choice["delta"].value("content", "");
+        if (choice["finish_reason"] == "stop") ++stops;
+    }
+    CHECK(content == "Hello " && stops == 1);
+    CHECK(usage == (int) through_stop);
+
+    const auto messages = parse_named_sse_events(stop_sequence_response(server, cap, true, true, "END"));
+    CHECK(backend.generated == through_stop);
+    CHECK(!messages.empty() && messages.back().first == "message_stop");
+    content.clear();
+    stops = 0;
+    for (const auto & [name, event] : messages) {
+        CHECK(name != "error");
+        if (name == "content_block_delta") content += event.at("delta").value("text", "");
+        if (name == "message_delta") {
+            CHECK(event.at("usage").at("output_tokens") == through_stop);
+            if (event.at("delta").at("stop_reason") == "end_turn") ++stops;
+        }
+    }
+    CHECK(content == "Hello " && stops == 1);
+
+    // No match: neither replay the text twice nor swallow backend errors.
+    const auto full = json::parse(stop_sequence_response(server, cap, false, false, "OTHER"));
+    CHECK(full["choices"][0]["message"]["content"] == "Hello END and more text");
+    CHECK(full["choices"][0]["finish_reason"] == "length");
+    backend.failure = GenerateErrorCode::Cancelled;
+    CHECK(json::parse(stop_sequence_response(server, cap, false, false, "OTHER")).contains("error"));
+    backend.failure = GenerateErrorCode::DecodeFailed;
+    CHECK(json::parse(stop_sequence_response(server, cap, false, false, "END"))["error"]["code"] == "decode_failed");
+}
+#endif
+
 // /v1/chat/completions with stream=true, tools, and tool_checks enabled
 // streams delta.reasoning_content live BEFORE the check gate completes, while
 // holding post-</think> content and tool_calls until the check passes.
@@ -26756,6 +28834,8 @@ TEST_CASE(ServerUnitFixture, test_scheduler_ready_waiter_wave_coalescing) {
 
 struct PrefixSnapshotEngine final : BatchEngine {
     int max_restorable_tokens = 0;
+    bool image_prefix_keys = false;
+    bool supports_image_prefix_keys() const override { return image_prefix_keys; }
     bool prefix_checkpoint_restorable(PrefixStoreRef ref) const override {
         return max_restorable_tokens <= 0 || ref.tokens <= max_restorable_tokens;
     }
@@ -26845,6 +28925,108 @@ TEST_CASE(ServerUnitFixture, test_vision_text_head_prefix_bound) {
         TEST_ASSERT(!vp2.plan.capture.valid());
     }
 
+    unlink(path.c_str());
+}
+
+TEST_CASE(ServerUnitFixture, test_image_prefix_key_cache_isolation_and_no_pin) {
+    const std::string path = write_deepseek_marker_tokenizer_fixture();
+    Tokenizer tokenizer;
+    TEST_ASSERT(tokenizer.load_from_gguf(path.c_str()));
+    const std::string dir = test_tmp_path("luce_test_image_prefix_key_cache").string();
+    rm_rf(dir);
+
+    auto backend = std::make_unique<DiskPayloadBackend>();
+    DiskPayloadBackend & raw_backend = *backend;
+    PrefixSnapshotEngine batch_engine;
+    batch_engine.image_prefix_keys = true;
+    TEST_ASSERT(batch_engine.supports_image_prefix_keys());
+
+    LuceEngine engine(std::move(backend));
+    ServerConfig cfg;
+    cfg.concurrent_prefix_cache = true;
+    cfg.disk_cache_dir = dir;
+    cfg.disk_cache_min_tokens = 1;
+    cfg.prefix_cache_cap = 8;
+    cfg.prefix_cache_max_bytes = 0;
+    HttpServer server(engine, tokenizer, cfg);
+    BackendCheckpoints checkpoints(raw_backend);
+    EngineCheckpoints engine_checkpoints(batch_engine, checkpoints);
+    KvCache & kv = SchedulerTestHarness::kv_cache(server);
+    kv.attach_engine(engine_checkpoints);
+    PrefixCache & pc = SchedulerTestHarness::prefix_cache(server);
+
+    // Shared text head (ends with the user marker, token 3: a boundary).
+    std::vector<int32_t> head(120, 10);
+    head.front() = 1;
+    head.back() = 3;
+    // Image keys end with the assistant marker (token 4: a boundary at the
+    // cut), so consider_pin reaches the synthetic-ID check on them.
+    std::vector<int32_t> key_a = head;
+    for (int i = 0; i < 8; ++i) key_a.push_back(-1001 - i);
+    key_a.push_back(42);
+    key_a.push_back(43);
+    key_a.push_back(4);
+    std::vector<int32_t> key_b = head;
+    for (int i = 0; i < 8; ++i) key_b.push_back(-2001 - i);
+    key_b.push_back(42);
+    key_b.push_back(43);
+    key_b.push_back(4);
+    // Pure-text control: identical shape, no negative IDs.
+    std::vector<int32_t> text_key = head;
+    text_key.push_back(42);
+    text_key.push_back(43);
+    text_key.push_back(4);
+
+    // Seed protected entries from a longer capturing prompt, so each entry
+    // has capture_len past its cut and a disk key: the setup consider_pin
+    // needs before the synthetic-ID check can matter.
+    auto seed = [&](int slot, const std::vector<int32_t> & key) {
+        std::vector<int32_t> full = key;
+        full.push_back(20);
+        full.push_back(4);
+        raw_backend.slots[slot] = DiskPayloadBackend::make((int)key.size());
+        pc.confirm_inline_snap(slot, (int)key.size(), full, /*protect=*/true,
+                               (int)key.size() * 16);
+        pc.set_disk_key(slot, (int)key.size());
+    };
+    seed(0, head);
+    seed(1, key_a);
+    seed(2, text_key);
+
+    // 1) Follow-up turn for image A gets full post-image hit.
+    std::vector<int32_t> next_a = key_a;
+    next_a.push_back(99);
+    TEST_ASSERT(pc.fast_cached_prefix_len(next_a) == (int)key_a.size());
+
+    // 2) Same-length prompt with image B ONLY matches the shared text head.
+    std::vector<int32_t> next_b = key_b;
+    next_b.push_back(99);
+    TEST_ASSERT(pc.fast_cached_prefix_len(next_b) == (int)head.size());
+
+    // 3) Synthetic negative-ID entries are RAM-only and never pinned. Plan
+    // the real restore, then report it through kv.restored() (consider_pin),
+    // for the synthetic entry and for the pure-text control.
+    auto restore_and_pin = [&](const std::vector<int32_t> & prompt, int expected_slot) {
+        KvPlanQuery q;
+        q.prompt = &prompt;
+        q.request_id = "image-key-test";
+        KvPlan plan;
+        TEST_ASSERT(kv.plan(q, plan) == KvCache::PlanStatus::ready);
+        TEST_ASSERT(plan.restore_slot == expected_slot);
+        TEST_ASSERT(plan.plan.restore.valid());
+        PrefixStoreAdmission adm;
+        adm.restored = plan.plan.restore;
+        kv.restored(plan, adm, prompt, "test-client");
+        plan.capture.cancel();
+    };
+    restore_and_pin(next_a, 1);
+    TEST_ASSERT(!pc.pinned(1));
+    std::vector<int32_t> next_text = text_key;
+    next_text.push_back(99);
+    restore_and_pin(next_text, 2);
+    TEST_ASSERT(pc.pinned(2));
+
+    rm_rf(dir);
     unlink(path.c_str());
 }
 
@@ -27169,4 +29351,180 @@ TEST_CASE(ServerUnitFixture, test_moe_spec_budget_mask_and_graph_nodes) {
         bargs, admission, "inkling2_loop", PlacementBackend::Hip, PlacementBackend::Hip).empty());
     TEST_ASSERT(!check_feature_compatibility(
         bargs, admission, "qwen35", PlacementBackend::Hip, PlacementBackend::Hip).empty());
+}
+
+TEST_CASE(ServerUnitFixture, test_single_sequence_image_prefix_cache) {
+    struct DefaultImagePayload final : ImagePromptPayload {
+        bool matches(const std::vector<int32_t> &) const override { return true; }
+    };
+    struct KeyedImagePayload final : ImagePromptPayload {
+        std::vector<int32_t> expected;
+        size_t span_begin = 0;
+        size_t span_end = 0;
+        int32_t tag = -100;
+        bool matches(const std::vector<int32_t> & tokens) const override {
+            return tokens == expected;
+        }
+        std::vector<int32_t> cache_key(const std::vector<int32_t> & tokens) const override {
+            if (!matches(tokens)) return {};
+            std::vector<int32_t> key = tokens;
+            for (size_t i = span_begin; i < span_end && i < key.size(); ++i) {
+                key[i] = tag - static_cast<int32_t>(i - span_begin);
+            }
+            return key;
+        }
+    };
+
+    const std::string path = write_deepseek_marker_tokenizer_fixture();
+    Tokenizer tokenizer;
+    TEST_ASSERT(tokenizer.load_from_gguf(path.c_str()));
+
+    auto backend_owner = std::make_unique<DiskPayloadBackend>();
+    DiskPayloadBackend & raw_backend = *backend_owner;
+    LuceEngine engine(std::move(backend_owner));
+    ServerConfig cfg;
+    cfg.arch = "deepseek41";
+    cfg.max_ctx = 4096;
+    cfg.prefix_cache_cap = 8;
+    HttpServer server(engine, tokenizer, cfg);
+
+    // Chat markers in write_deepseek_marker_tokenizer_fixture(): user=3, assistant=4.
+    // Prompt: [1, 10, 11, 3, <image x3 at 4..6>, 20, 4, 21, 3, 22, 4] so a
+    // user-turn boundary falls strictly after the image span (cut > 7).
+    const std::vector<int32_t> turn1 = {1, 10, 11, 3, 999, 999, 999, 20, 4, 21, 3, 22, 4};
+    const std::vector<int32_t> turn2 = {1, 10, 11, 3, 999, 999, 999, 20, 4, 21, 3, 22, 4, 23, 3, 24, 4};
+    const json tools = json::array({json{{"type", "function"}, {"function", {{"name", "read"}}}}});
+
+    // 1) A backend whose ImagePromptPayload does not override cache_key()
+    // keeps the prior bypass behavior (no restore, no inline snapshot).
+    {
+        GenerateRequest gen_req;
+        auto lease = SchedulerTestHarness::prepare_image_cache(
+            server, turn1, std::make_shared<DefaultImagePayload>(), gen_req,
+            DiskPrefixCacheMode::Full, tools);
+        TEST_ASSERT(!lease.using_restore);
+        TEST_ASSERT(!lease.snap_prepared);
+    }
+
+    // 2) Turn 1 with Image A: misses, plans RAM-only snapshot (disk forced Off),
+    // keeps raw served tokens in generate_request.prompt, and stores no disk key.
+    auto img_a_t1 = std::make_shared<KeyedImagePayload>();
+    img_a_t1->expected = turn1;
+    img_a_t1->span_begin = 4;
+    img_a_t1->span_end = 7;
+    img_a_t1->tag = -100;
+
+    int saved_slot = -1;
+    int saved_cut = 0;
+    {
+        GenerateRequest gen_req;
+        auto lease = SchedulerTestHarness::prepare_image_cache(
+            server, turn1, img_a_t1, gen_req, DiskPrefixCacheMode::Full, tools);
+        TEST_ASSERT(!lease.using_restore);
+        TEST_ASSERT(lease.snap_prepared);
+        TEST_ASSERT(lease.disk_policy.mode == DiskPrefixCacheMode::Off);
+        TEST_ASSERT(gen_req.prompt == turn1);
+        saved_slot = lease.snap.cache_slot();
+        saved_cut = lease.snap_cut;
+        TEST_ASSERT(saved_slot >= 0 && saved_cut > 7);
+
+        raw_backend.slots[saved_slot] = DiskPayloadBackend::make(saved_cut);
+        SchedulerTestHarness::finalize_image_cache(server, turn1, img_a_t1, lease);
+        TEST_ASSERT(SchedulerTestHarness::slot_tokens(server, saved_slot).empty());
+    }
+
+    // 3) Turn 2 with identical Image A hits the RAM snapshot after the image.
+    {
+        auto img_a_t2 = std::make_shared<KeyedImagePayload>();
+        img_a_t2->expected = turn2;
+        img_a_t2->span_begin = 4;
+        img_a_t2->span_end = 7;
+        img_a_t2->tag = -100;
+
+        GenerateRequest gen_req;
+        auto lease = SchedulerTestHarness::prepare_image_cache(
+            server, turn2, img_a_t2, gen_req, DiskPrefixCacheMode::Full, tools);
+        TEST_ASSERT(lease.using_restore);
+        TEST_ASSERT(lease.restore.cache_slot() == saved_slot);
+        TEST_ASSERT(lease.prefix_len == saved_cut);
+        TEST_ASSERT(lease.disk_policy.mode == DiskPrefixCacheMode::Off);
+        TEST_ASSERT(gen_req.prompt == turn2);
+        if (lease.snap_prepared) lease.snap_reservation.cancel();
+    }
+
+    // 4) Turn 2 with identical token IDs but DIFFERENT image bytes (Image B)
+    // must NOT restore the post-image snapshot from Image A.
+    {
+        auto img_b_t2 = std::make_shared<KeyedImagePayload>();
+        img_b_t2->expected = turn2;
+        img_b_t2->span_begin = 4;
+        img_b_t2->span_end = 7;
+        img_b_t2->tag = -200;
+
+        GenerateRequest gen_req;
+        auto lease = SchedulerTestHarness::prepare_image_cache(
+            server, turn2, img_b_t2, gen_req, DiskPrefixCacheMode::Full, tools);
+        TEST_ASSERT(!lease.using_restore || lease.prefix_len <= 4);
+        TEST_ASSERT(!lease.using_restore || lease.restore.cache_slot() != saved_slot);
+        if (lease.snap_prepared) lease.snap_reservation.cancel();
+    }
+
+    unlink(path.c_str());
+}
+
+TEST_CASE(ServerUnitFixture, test_sse_emitter_muse_atem_short_tool_name) {
+    const json tools = json::array({{
+        {"type", "function"},
+        {"function", {
+            {"name", "get_weather"},
+            {"description", "Get weather"},
+            {"parameters", {
+                {"type", "object"},
+                {"properties", {{"city", {{"type", "string"}}}}},
+                {"required", json::array({"city"})},
+            }},
+        }},
+    }});
+    const auto codec = make_chat_codec("muse-glimmer");
+    TEST_ASSERT(codec != nullptr);
+
+    // 1) Token-by-token streaming with a short tool name must not flush
+    //    <atem:function_calls> as prose before <atem:invoke arrives.
+    {
+        auto em = make_emitter(ApiFormat::OPENAI_CHAT, tools);
+        em.set_chat_codec(codec.get());
+        em.emit_start();
+        const char * toks[] = {
+            "Checking now.\n",
+            "<atem:function_calls>", "\n", "<atem", ":invoke",
+            " name=\"get_weather\">\n",
+            "<atem:parameter name=\"city\">Rome</atem:parameter>\n",
+            "</atem:invoke>\n</atem:function_calls>"
+        };
+        for (const char * t : toks) em.emit_token(t);
+        em.emit_finish(9);
+        TEST_ASSERT(em.accumulated_text().find("<atem:") == std::string::npos);
+        TEST_ASSERT(em.accumulated_text().find("Checking now.") != std::string::npos);
+        TEST_ASSERT(em.tool_calls().size() == 1);
+        TEST_ASSERT(em.tool_calls()[0].name == "get_weather");
+        TEST_ASSERT(em.tool_calls()[0].arguments.find("Rome") != std::string::npos);
+    }
+
+    // 2) Bare prose quoting <atem:function_calls> without <atem:invoke must
+    //    flush cleanly as prose once the 64-byte lookahead passes.
+    {
+        auto em = make_emitter(ApiFormat::OPENAI_CHAT, tools);
+        em.set_chat_codec(codec.get());
+        em.emit_start();
+        const char * toks[] = {
+            "Write ", "<atem:function_calls>",
+            " in your documentation to explain the XML wrapper format ",
+            "when no actual tool call is being emitted right now."
+        };
+        for (const char * t : toks) em.emit_token(t);
+        em.emit_finish(4);
+        TEST_ASSERT(em.tool_calls().empty());
+        TEST_ASSERT(em.accumulated_text().find("<atem:function_calls>") != std::string::npos);
+        TEST_ASSERT(em.accumulated_text().find("right now.") != std::string::npos);
+    }
 }

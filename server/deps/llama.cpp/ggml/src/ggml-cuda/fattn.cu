@@ -3264,16 +3264,19 @@ static bool ggml_cuda_ds4_flash_attn_d512_f32_supported(const ggml_tensor * dst)
     const int causal_ratio = (int) (packed_rope_flags >> 16);
     const ggml_tensor * rope_positions = dst->src[6];
     const ggml_tensor * lane_kv = dst->src[9];
+    const int lane_n_comp = n_kv - raw_rows;
     if ((rope_flags & 4) != 0) {
         // Lane rows: src[6] holds the lanes' ring rows (I32), src[9] their
-        // K/V rows. Only the split-KV decode schedule implements them.
+        // K/V rows. Only the split-KV segmented+indexed decode schedule implements them.
+        const int lane_raw_window = raw_window > 0 ? raw_window : raw_rows;
         if ((rope_flags & 3) != 0 || causal_ratio != 0 ||
             !rope_positions || !lane_kv ||
             rope_positions->type != GGML_TYPE_I32 ||
             rope_positions->ne[0] != n_tokens || rope_positions->ne[1] != 1 ||
             rope_positions->ne[2] != 1 || rope_positions->ne[3] != 1 ||
             !ggml_is_contiguous(rope_positions) ||
-            !segmented_kv || !indexer_topk || !mask ||
+            !segmented_kv || !indexer_topk || lane_n_comp <= 0 ||
+            lane_raw_window != raw_rows || !mask ||
             mask->type != GGML_TYPE_F16 || !kv_f16 || n_tokens > 8 ||
             lane_kv->type != K->type || lane_kv->ne[0] != K->ne[0] ||
             lane_kv->ne[1] != n_tokens || lane_kv->ne[2] != 1 ||
@@ -3581,7 +3584,7 @@ static bool ggml_cuda_ds4_flash_attn_d512_f32(
     // Four heads win while two blocks can remain resident in 48 KiB of LDS.
     // Beyond that point, two-head grouping trades some K/V reuse for higher
     // occupancy; larger working sets fall back to the single-head kernel.
-    if (!sparse && !indexer_topk && !contiguous_causal &&
+    if (!sparse && !indexer_topk && !contiguous_causal && !lane_rows &&
         n_heads % group4 == 0 &&
         group4_shmem <= 24 * 1024) {
         return ds4_launch_flash_attn_d512_grouped<group4>(
@@ -3714,7 +3717,7 @@ static bool ggml_cuda_ds4_flash_attn_d512_f32(
         // raw/compressed intervals, so no row-index materialization is
         // needed.  The gfx1151 profile enables it (GGML_CUDA_MLA_DENSE_WMMA);
         // =0 falls back to the scalar kernels below.
-        if (dense_wmma_enabled && !indexed_mask && !indexer_topk &&
+        if (dense_wmma_enabled && !indexed_mask && !indexer_topk && !lane_rows &&
             kv_f16 &&
             (contiguous_causal ||
              (mask && mask->type == GGML_TYPE_F16)) &&
@@ -4044,7 +4047,10 @@ static bool ggml_cuda_ds4_flash_attn_d512_f32(
                  : split_count_rt == 8  ? run_split(std::integral_constant<int, 8>{})
                                         : run_split(std::integral_constant<int, 4>{});
         }
-        // No kernel below understands the segmented layout (see above).
+        // No kernel below understands segmented KV or lane_rows substitution.
+        if (lane_rows) {
+            return false;
+        }
         GGML_ASSERT(!segmented_kv);
         if (indexed_mask) {
             if (ratio4_causal) {
@@ -4098,9 +4104,9 @@ static bool ggml_cuda_ds4_flash_attn_d512_f32(
             forward_rope_coefficients,
             compact_group4_shmem, stream);
     }
-    // Direct top-k indices are consumed only by the compact four-head path.
+    // Direct top-k indices and lane_rows are consumed only by the compact four-head path.
     // Never let an unsupported shape silently fall through to dense attention.
-    if (indexer_topk) {
+    if (indexer_topk || lane_rows) {
         return false;
     }
     // Segmented KV is handled only by the split-KV schedule inside the compact

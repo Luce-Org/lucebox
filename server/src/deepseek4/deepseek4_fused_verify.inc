@@ -458,7 +458,7 @@ static ggml_tensor * ds4_fused_weights_for_selected(
         const DeepSeek4Layer & L,
         ggml_tensor * selected,
         int n_tokens) {
-    ggml_tensor * logits = ggml_mul_mat(ctx, L.ffn_gate_inp, cur);
+    ggml_tensor * logits = lora_mul_mat(ctx, w.lora.get(), L.ffn_gate_inp, cur);
     ggml_tensor * probs = ggml_sqrt(ctx, ggml_softplus(ctx, logits));
     ggml_tensor * probs_3d = ggml_reshape_3d(
         ctx, probs, 1, w.n_expert, n_tokens);
@@ -582,7 +582,8 @@ static bool ds4_build_fused_verify_graph(
                 ? 1 : std::min(DEEPSEEK4_MAX_MOE_ROWS_PER_PART, active_rows);
         }
     }
-    const size_t graph_capacity = q > 8 ? 131072u : 65536u;
+    const size_t lora_extra = lora_extra_graph_nodes(w.lora.get()) * (size_t) std::max(2, 2 * q + 2);
+    const size_t graph_capacity = (q > 8 ? 131072u : 65536u) + lora_extra;
     std::array<ggml_backend_t, 3> sched_backends{};
     if (hybrid) {
         sched_backends = {backend, hybrid->cold_backend, hybrid->cpu_backend};
@@ -618,6 +619,7 @@ static bool ds4_build_fused_verify_graph(
     // shared expert is added to that sum.
     Ds4ClusterRuntime * cluster_rt = cache ? cache->cluster_rt : nullptr;
     const bool cluster_hybrid = hybrid && cluster_rt && cluster_rt->size() > 1;
+    const bool dense_split = cluster_hybrid && ds4_cluster_dense_mode(*cluster_rt);
     std::vector<ggml_tensor *> cluster_nodes;
     // Attention head parallelism: this rank's query heads, in
     // whole output groups; 0 = attention replicated.
@@ -629,7 +631,9 @@ static bool ds4_build_fused_verify_graph(
     // metadata.  Keeping 32 MiB leaves nearly 5x headroom while avoiding the
     // cost (and retained UMA footprint) of zero-filling 256 MiB for every
     // compressor-boundary shape in the cache.
-    const size_t arena_size = 32u * 1024 * 1024;
+    const size_t arena_size = 32u * 1024 * 1024 +
+                              lora_extra * ggml_tensor_overhead() * 4 +
+                              (lora_extra > 0 ? ggml_graph_overhead_custom(lora_extra, false) : 0);
     if (fg.sg.meta_arena.size() < arena_size) fg.sg.meta_arena.resize(arena_size);
     const auto arena_t1 = Ds4TimingClock::now();
     ggml_init_params params{};
@@ -659,7 +663,7 @@ static bool ds4_build_fused_verify_graph(
     // Split verify nodes the scheduler keeps on the target: the keys upload and
     // the Engram projection chunks.
     std::vector<ggml_tensor *> target_nodes;
-    if (cluster_hybrid && engram_keys_all) {
+    if (cluster_hybrid && !dense_split && engram_keys_all) {
         engram_keys_all = ds4_cluster_broadcast_node(ctx, ex.engram_keys, *cluster_rt);
         if (!engram_keys_all) return false;
         cluster_nodes.push_back(engram_keys_all);
@@ -870,6 +874,7 @@ static bool ds4_build_fused_verify_graph(
         for (int e = 0; e < engram->n_layers(); ++e) {
             const int il_e = engram->layer_id(e);
             const DeepSeek4Layer & Le = w.layers[(size_t) il_e];
+            if (w.lora && w.lora->has(Le.engram_wkv)) continue;
             const int64_t rows = Le.engram_wkv ? Le.engram_wkv->ne[1] : 0;
             const int n_chunks = (int) ((rows + chunk_rows - 1) / chunk_rows);
             // Chunks fill the layers just before il_e, the last chunk last.
@@ -927,7 +932,7 @@ static bool ds4_build_fused_verify_graph(
                 }
             }
             ggml_tensor * updated = deepseek4_build_engram_apply(ctx, h3, keys, L, n_embd, n_hc, w.rms_eps,
-                                                                 nullptr, kv_pre);
+                                                                 nullptr, kv_pre, nullptr, w.lora.get());
             if (!updated) return false;
             hc_cur = ggml_reshape_2d(ctx, updated, (int64_t) n_embd * n_hc, q);
         }
@@ -973,9 +978,9 @@ static bool ds4_build_fused_verify_graph(
                 L.attn_compressor_kv->type == GGML_TYPE_Q4_0_ROCMFP4_FAST &&
                 L.attn_compressor_gate->type == GGML_TYPE_Q4_0_ROCMFP4_FAST) {
                 batched_proj.compressor_kv = ds4_mul_mat_columns(
-                    ctx, L.attn_compressor_kv, attn_normed, projection_columns);
+                    ctx, L.attn_compressor_kv, attn_normed, projection_columns, w.lora.get());
                 batched_proj.compressor_score = ds4_mul_mat_columns(
-                    ctx, L.attn_compressor_gate, attn_normed, projection_columns);
+                    ctx, L.attn_compressor_gate, attn_normed, projection_columns, w.lora.get());
             }
             build_mla_qkv_rope(
                 ctx, batched_proj, w, ds4_rope_params(w, ratio), q,
@@ -1344,8 +1349,8 @@ static bool ds4_build_fused_verify_graph(
             L.attn_compressor_kv->type == GGML_TYPE_F16 &&
             L.attn_compressor_gate->type == GGML_TYPE_F16 &&
             deepseek4_is_kv_source(w, il) && !batched_lanes.compressor_kv) {
-            batched_lanes.compressor_kv = ggml_mul_mat(ctx, L.attn_compressor_kv, normed_all);
-            batched_lanes.compressor_score = ggml_mul_mat(ctx, L.attn_compressor_gate, normed_all);
+            batched_lanes.compressor_kv = lora_mul_mat(ctx, w.lora.get(), L.attn_compressor_kv, normed_all);
+            batched_lanes.compressor_score = lora_mul_mat(ctx, w.lora.get(), L.attn_compressor_gate, normed_all);
         }
         if (lane_batch && ratio == 1 && ex.pos_rows && attn_lane_q == 1 &&
             L.attn_compressor_kv && deepseek4_is_kv_source(w, il)) {
@@ -1369,7 +1374,8 @@ static bool ds4_build_fused_verify_graph(
                                   bi64, bi32, &batched_comp_source, nullptr,
                                   normed_all, q, kv_start, false, nullptr, false,
                                   nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,
-                                  latent_index, b0.index_comp_kv, &batched_index_source);
+                                  latent_index, b0.index_comp_kv, &batched_index_source,
+                                  w.lora.get());
             if (!bi32.empty() || !bi64.empty()) {
                 std::fprintf(stderr,
                     "[ds4-fused-verify] layer %d: lane batch compressor took dynamic inputs\n", il);
@@ -1678,6 +1684,21 @@ static bool ds4_build_fused_verify_graph(
             route.weights = router_weights;
             fg.authoritative_routes.push_back(route);
         }
+        if (dense_split) {
+            // Rank 1's row, as ds4_cluster_broadcast_ffn_input lays it out. This
+            // rank's experts read their input back from it, so every layer's sum
+            // follows its broadcast.
+            ggml_build_forward_expand(gf, router_weights);   // select and weights stay one launch
+            const int64_t n_routes = ggml_nelements(selected);
+            ggml_tensor * routes = ggml_concat(ctx,
+                ggml_reshape_1d(ctx, ggml_cast(ctx, selected, GGML_TYPE_F32), n_routes),
+                ggml_reshape_1d(ctx, router_weights, n_routes), 0);
+            ggml_tensor * row = ds4_cluster_broadcast_exact_node(ctx, ggml_concat(ctx,
+                ggml_reshape_1d(ctx, ffn_normed, ggml_nelements(ffn_normed)), routes, 0), *cluster_rt, /*inplace=*/true);
+            if (!row) return false;
+            cluster_nodes.push_back(row);
+            ffn_normed = ggml_view_2d(ctx, row, n_embd, lane_q, sizeof(float) * (size_t) n_embd, 0);
+        }
 
         if (hybrid) {
             const Ds4MixedMoePolicy & mixed_policy =
@@ -1777,7 +1798,7 @@ static bool ds4_build_fused_verify_graph(
             inputs.prefetch_next.clear();
             inputs.prefetch_bytes = 0;
             inputs.wait_work.clear();
-            if (same_gpu_runtime && !cluster_hybrid && !streamed) {
+            if (same_gpu_runtime && (!cluster_hybrid || dense_split) && !streamed) {
                 inputs.prefetch_next = ds4_split_prefetch_weights(w, il, backend);
                 inputs.prefetch_bytes = kDs4SplitPrefetchBytes;
                 // The next rows of an upcoming Engram projection, joined to
@@ -1887,7 +1908,7 @@ static bool ds4_build_fused_verify_graph(
                         hybrid_cfg, desc,
                         hybrid->layers[(size_t) il],
                         ffn_normed, selected, router_weights,
-                        lane_q, inputs, /*include_shared=*/!cluster_hybrid,
+                        lane_q, inputs, /*include_shared=*/!cluster_hybrid || dense_split,
                         allow_fused_combine,
                         join_mode,
                         (streamed || cluster_hybrid || paged_mode)
@@ -1970,7 +1991,7 @@ static bool ds4_build_fused_verify_graph(
                 ffn_out = ds4_cluster_allreduce_node(ctx, ggml_cont(ctx, ffn_out), *cluster_rt, /*inplace=*/true);
                 if (!ffn_out) return false;
                 cluster_nodes.push_back(ffn_out);
-                if (have_shexp) {
+                if (have_shexp && !dense_split) {   // a dense owner's partial holds it
                     ggml_tensor * shared = build_shared_ffn(ctx, ffn_normed, w, L);
                     if (!shared) return false;
                     ffn_out = ggml_add(ctx, ffn_out, shared);
@@ -2044,7 +2065,7 @@ static bool ds4_build_fused_verify_graph(
         ggml_set_output(ex.argmax);
         ggml_build_forward_expand(gf, ex.argmax);
     } else {
-        fg.logits = ds4_mul_mat_columns(ctx, w.output, out_normed, projection_columns);   // [n_vocab, q]
+        fg.logits = ds4_mul_mat_columns(ctx, w.output, out_normed, projection_columns, w.lora.get());   // [n_vocab, q]
         ggml_set_output(fg.logits);
         ggml_build_forward_expand(gf, fg.logits);
     }
@@ -2423,6 +2444,33 @@ static size_t ds4_fused_stage_bytes(const DeepSeek4Weights & w,
     return std::max(up, down) + up / 4;
 }
 
+int deepseek4_fused_verify_max_tokens(
+        const DeepSeek4Weights & w,
+        const MoeHybridStorage * hybrid) {
+    if (!w.hc_staggered_pre) return GGML_CUDA_DS4_MIX_MMV_MAX_TOKENS;
+    auto is_mix_qtype = [](const ggml_tensor * t) {
+        return t && (t->type == GGML_TYPE_Q2_1_ROCMFP2_MIX ||
+                     t->type == GGML_TYPE_Q3_1_ROCMFP3_MIX);
+    };
+    for (int il = 0; il < w.n_layer; ++il) {
+        const DeepSeek4Layer & L = w.layers[(size_t) il];
+        if (is_mix_qtype(L.ffn_gate_exps) || is_mix_qtype(L.ffn_up_exps) ||
+            is_mix_qtype(L.ffn_down_exps)) {
+            return GGML_CUDA_DS4_MIX_MMV_MAX_TOKENS;
+        }
+        if (hybrid && (size_t) il < hybrid->layers.size()) {
+            const MoeHybridLayerStorage & hl = hybrid->layers[(size_t) il];
+            if (is_mix_qtype(hl.gate_hot) || is_mix_qtype(hl.up_hot) ||
+                is_mix_qtype(hl.down_hot) || is_mix_qtype(hl.gate_up_hot) ||
+                is_mix_qtype(hl.gate_cold) || is_mix_qtype(hl.up_cold) ||
+                is_mix_qtype(hl.down_cold) || is_mix_qtype(hl.gate_up_cold)) {
+                return GGML_CUDA_DS4_MIX_MMV_MAX_TOKENS;
+            }
+        }
+    }
+    return DS4_TOKENWISE_VERIFY_MAX_TOKENS;
+}
+
 static int ds4_try_fused_verify_step(
         Ds4FusedVerifyCache & vc,
         bool capture_cache,
@@ -2446,7 +2494,7 @@ static int ds4_try_fused_verify_step(
     if (vc.disabled || mc.disabled) return 0;
     if (!hooks || !hooks->capture_layer_ids) return 0;
     if (n_tokens < 1 ||
-        n_tokens > GGML_CUDA_DS4_MIX_MMV_MAX_TOKENS) return 0;
+        n_tokens > deepseek4_fused_verify_max_tokens(w, hybrid)) return 0;
     if (!w.hc_staggered_pre &&
         (!hc_out_weights.loaded || hc_out_weights.scale_data.empty() ||
          !w.output_hc_fn || !w.output_hc_base)) { vc.disabled = true; return 0; }
@@ -2489,8 +2537,9 @@ static int ds4_try_fused_verify_step(
     for (int layer : *hooks->capture_layer_ids) key.push_back(layer);
     static const bool vocab_split_env = ds4_env_flag("LUCE_CLUSTER_VOCAB_SPLIT") &&
                                         ds4_env_flag("LUCE_DS4_GPU_ARGMAX_VERIFY");
+    const bool dense_split = cache.cluster_rt && ds4_cluster_dense_mode(*cache.cluster_rt);
     const bool vocab_split = vocab_split_env && hybrid && hooks->prefer_argmax_only && hooks->argmax_out &&
-                             cache.cluster_rt && cache.cluster_rt->size() == 2;
+                             cache.cluster_rt && cache.cluster_rt->size() == 2 && !dense_split;
     key.push_back(vocab_split ? 1 : 0);
     const int n_lanes = ds4_fused_attention_lanes(w, q);
     const int attn_lane_q = q / n_lanes;
@@ -2542,7 +2591,7 @@ static int ds4_try_fused_verify_step(
     }
     // A split verify on one box uploads the Engram keys from an in-graph node
     // (Ds4EngramAsync::upload_node); the cluster sends them with its broadcast.
-    Ds4ClusterRuntime * engram_rt = hybrid && cache.cluster_rt && cache.cluster_rt->size() > 1
+    Ds4ClusterRuntime * engram_rt = hybrid && cache.cluster_rt && cache.cluster_rt->size() > 1 && !dense_split
         ? cache.cluster_rt : nullptr;
     Ds4EngramAsync * engram_upload = nullptr;
     if (hybrid && !engram_rt && w.engram_runtime) {

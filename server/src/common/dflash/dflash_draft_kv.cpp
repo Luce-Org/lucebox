@@ -43,14 +43,15 @@ static bool draft_kv_init_impl(DraftKvState & st,
                                ggml_backend_t backend,
                                int cap,
                                ggml_tensor * lm_head,
-                               bool batched) {
+                               bool batched,
+                               int a_step_override = 0) {
     if (cap <= 0 || dw.block_size <= 0) return false;
     static const bool disable_swa =
         std::getenv("LUCE_DISABLE_DRAFT_SWA") != nullptr;
 
     st.cap        = cap;
     st.q_len      = dw.block_size;
-    st.a_step     = 2 * dw.block_size + 2;
+    st.a_step     = (a_step_override > 0) ? a_step_override : (2 * dw.block_size + 2);
     st.trash_slot = cap + dw.block_size;
     st.kv_total   = mask_align_up(cap + dw.block_size + 1, MASK_KV_PAD);
     st.fc_in      = dw.n_target_layers * dw.n_embd;
@@ -168,8 +169,9 @@ bool draft_kv_init(DraftKvState & st,
                    const DraftWeights & dw,
                    ggml_backend_t backend,
                    int cap,
-                   ggml_tensor * lm_head) {
-    return draft_kv_init_impl(st, dw, backend, cap, lm_head, false);
+                   ggml_tensor * lm_head,
+                   int a_step_override) {
+    return draft_kv_init_impl(st, dw, backend, cap, lm_head, false, a_step_override);
 }
 
 bool draft_kv_init_batched(DraftKvState & st,
@@ -497,7 +499,13 @@ bool draft_kv_begin_step(DraftKvState & st,
             for (int q = 0; q < noise_width; ++q) {
                 uint16_t * row = dst + (size_t)q * (size_t)st.kv_total;
                 std::memcpy(row, st.mask_swa_row0.data(), row_bytes);
-                for (int j = 0; j <= q; ++j) row[st.cap + j] = F16_ZERO;
+                if (dw.attn_causal) {
+                    for (int j = 0; j <= q; ++j) row[st.cap + j] = F16_ZERO;
+                } else {
+                    // DFlash2 block-diffusion drafters are non-causal: every
+                    // noise query sees the whole noise block.
+                    for (int j = 0; j < noise_width; ++j) row[st.cap + j] = F16_ZERO;
+                }
             }
             if (pinned) {
                 ggml_backend_tensor_set_async(backend, st.mask_swa, pinned, 0, mask_bytes);

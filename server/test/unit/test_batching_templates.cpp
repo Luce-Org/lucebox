@@ -291,6 +291,22 @@ void test_moe_spec_policies() {
         CHECK(MoeSpecBufferPolicy::slot_mtp_draft_cap(s, 10, 7, 4) == 0);
     }
 
+    // High-VRAM all-slot MTP ceiling & batched-verify workspace cache sizing.
+    const uint64_t vram_16g = uint64_t(16) << 30;
+    const uint64_t vram_32g = uint64_t(32) << 30;
+    const uint64_t vram_80g = uint64_t(80) << 30;
+    CHECK(MoeSpecBufferPolicy::all_slot_mtp_ceiling(vram_32g, 10) == 4);
+    CHECK(MoeSpecBufferPolicy::all_slot_mtp_ceiling(vram_80g, 10) == 10);
+    for (int s = 0; s < 6; ++s) {
+        CHECK(MoeSpecBufferPolicy::slot_keeps_mtp(
+            s, 6, MoeSpecBufferPolicy::all_slot_mtp_ceiling(vram_80g, 10)));
+    }
+    CHECK(MoeSpecBufferPolicy::verify_workspace_cache_cap(vram_16g, 4) == 1);
+    CHECK(MoeSpecBufferPolicy::verify_workspace_cache_cap(vram_32g, 4) == 4);
+    CHECK(MoeSpecBufferPolicy::verify_workspace_cache_cap(vram_80g, 6) == 4);
+    CHECK(MoeSpecBufferPolicy::verify_workspace_cache_cap(vram_80g, 2) == 2);
+    CHECK(MoeSpecBufferPolicy::verify_workspace_cache_cap(vram_80g, 1) == 1);
+
     // EWMA verify-vs-plain throughput arbiter.
     MoeBatchedSpecArbiter arbiter(/*max_slots=*/4, /*decay=*/0.9, /*explore=*/8, /*verify_first=*/2);
     // First 2 steps probe verify.

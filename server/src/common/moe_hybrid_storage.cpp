@@ -50,6 +50,8 @@ void unregister_mix_tensor(ggml_tensor * tensor) {
         ggml_cuda_rocmfp3_mix_unregister(tensor->data);
     } else if (tensor->type == GGML_TYPE_Q2_1_ROCMFP2_MIX) {
         ggml_cuda_rocmfp2_mix_unregister(tensor->data);
+    } else if (tensor->type == GGML_TYPE_LUCE_LUTVQ) {
+        ggml_cuda_lutvq_unregister(tensor->data);
     }
 }
 

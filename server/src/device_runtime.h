@@ -17,8 +17,7 @@ using __nv_bfloat16 = __hip_bfloat16;
 //   1. Width: the result must be stored in a 64-bit sink on wave64 archs, or
 //      lanes 32..63 are truncated away. We cast to unsigned long long so the
 //      full width is explicit at the shim boundary; call sites that assign to a
-//      32-bit type still truncate and are only correct on wave32 (e.g. the
-//      rocWMMA flashprefill kernel, which is gated wave32-only).
+//      32-bit type still truncate and are only correct on wave32.
 //   2. Mask: the CUDA active-lane mask is dropped. That is only equivalent when
 //      every lane in `mask` is active, which holds at all current call sites
 //      (they pass a full 0xffffffff mask).

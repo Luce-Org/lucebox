@@ -168,8 +168,9 @@ static void load_qwen4exp_read_ahead(Qwen4ExpWeights & w) {
 static constexpr int kLmHeadTailPercent = 20;
 
 static void load_qwen4exp_output_tail(Qwen4ExpWeights & w, ggml_backend_t target) {
-    // Already resident on the expert device across target-only release/reinstate.
-    if (w.output_tail) return;
+    // Already resident on the expert device across target-only release/reinstate,
+    // or unused when an active LoRA adapts output.weight on the target GPU.
+    if (w.output_tail || (w.lora && w.lora->has(w.output))) return;
     const ggml_tensor * out = w.output;
     const bool type_ok = out && (out->type == GGML_TYPE_Q8_0 || (w.replica_split && out->type == GGML_TYPE_Q6_K));
     if (!w.expert_backend || (!w.experts_offloaded() && !w.replica_split) || !type_ok || !ggml_is_contiguous(out) ||
@@ -297,7 +298,11 @@ int qwen4exp_select_chunk(ggml_backend_t backend, const Qwen4ExpWeights & w,
     for (const ggml_tensor * t : cache.spec_conv) rollback += ggml_nbytes(t);
     const size_t mtp_state = draft_kv + rollback;
     const bool mtp = qwen4exp_verify_supported(cache);
-    const bool slot_mtp = mtp && MoeSpecBufferPolicy::slot_keeps_mtp(1, slots);
+    size_t dev_free = 0, dev_total = 0;
+    ggml_backend_dev_memory(ggml_backend_get_device(backend), &dev_free, &dev_total);
+    const int max_all_slot_mtp = MoeSpecBufferPolicy::all_slot_mtp_ceiling(
+        dev_total, kQwen4ExpMaxBatchedSlots);
+    const bool slot_mtp = mtp && MoeSpecBufferPolicy::slot_keeps_mtp(1, slots, max_all_slot_mtp);
     const int verify_rows = std::min(kQwen4ExpBatchedVerifyRows, cache.mtp_draft + 1);
     const size_t slot_state = (state > mtp_state ? state - mtp_state : 0) +
         (slot_mtp ? draft_kv + rollback / (size_t) (cache.mtp_draft + 1) * (size_t) verify_rows : 0);
@@ -369,7 +374,8 @@ int qwen4exp_select_chunk(ggml_backend_t backend, const Qwen4ExpWeights & w,
             if (!retain(m, resident)) return 0;
             batched_verify = std::max(batched_verify, resident);
         }
-        batched += batched_verify;
+        const int verify_ws_cap = MoeSpecBufferPolicy::verify_workspace_cache_cap(dev_total, slots);
+        batched += (size_t) verify_ws_cap * batched_verify;
         // And the batched draft's later ranks (qwen4exp_mtp_draft_slots: ranks 1 .. verify_rows - 2), each a graph of
         // every slot's row, attending over the widest draft K/V span.
         if (slot_mtp && verify_rows > 2) {
@@ -553,16 +559,27 @@ bool Qwen4ExpBackend::load_target() {
     const int ctx_hint = cfg_.device.fit_ctx
         ? std::min<int>(cfg_.device.max_ctx, (int) kQwen4ExpStableQsaMaxCtx)
         : cfg_.device.max_ctx;
+    const size_t lora_reserve_bytes = (size_t) estimate_lora_adapters_bytes(cfg_.loras, backend_);
     if (!load_qwen4exp_gguf(cfg_.model_path, backend_, weights_,
                            cfg_.verify_width == 1 ? "0" : cfg_.draft_path.value_or(""),
                            QWEN4EXP_MTP_VOCAB, cfg_.ple_path.value_or(""),
-                           cfg_.max_concurrency, ctx_hint, kv_type_)) {
+                           cfg_.max_concurrency, ctx_hint, kv_type_,
+                           Qwen4ExpExpertLayout::Auto, lora_reserve_bytes)) {
         std::fprintf(stderr, "[qwen4exp] model load failed: %s\n",
                      luce_last_error());
         return false;
     }
     if (!load_vision()) {
         return false;
+    }
+    if (!cfg_.loras.empty()) {
+        std::string lora_err;
+        const auto target_map = build_qwen4exp_lora_target_map(weights_);
+        if (!load_or_reload_lora_adapters(cfg_.loras, "qwen4exp", target_map, backend_,
+                                          weights_.lora, lora_digests_, lora_err)) {
+            std::fprintf(stderr, "[qwen4exp] %s\n", lora_err.c_str());
+            return false;
+        }
     }
     expert_layout_ = weights_.replica_split       ? Qwen4ExpExpertLayout::ReplicaSplit
                    : weights_.experts_offloaded() ? Qwen4ExpExpertLayout::ExpertOffload
@@ -611,7 +628,8 @@ bool Qwen4ExpBackend::load_target() {
                     cfg_.device.max_ctx = cap;
                 }
             }
-        } else if (kvflash_pool_ == 0 && remote_layers_ == 0 && layer_per_tok > 0) {
+        } else if (kvflash_pool_ == 0 && remote_layers_ == 0 && layer_per_tok > 0 &&
+                   !qwen4exp_has_full_attn_lora(weights_)) {
             // Pre-size remote full-attention layers on the expert device when GPU 0 cannot hold all slots' KV + headroom.
             const size_t per_layer_all_slots = (size_t) cfg_.max_concurrency * (size_t) cfg_.device.max_ctx * layer_per_tok;
             const size_t mtp_kv = weights_.mtp_eh_proj
@@ -649,7 +667,8 @@ bool Qwen4ExpBackend::load_target() {
     // expert device also overflows full-attention layers when GPU 0 needs room.
     for (;;) {
         const bool can_overflow = weights_.expert_backend && kvflash_pool_ == 0 &&
-            remote_layers_ < (int) cache_.full_layer_ids.size();
+            remote_layers_ < (int) cache_.full_layer_ids.size() &&
+            !qwen4exp_has_full_attn_lora(weights_);
         const bool need_plan = cfg_.device.fit_ctx || can_overflow;
         Qwen4ExpChunkPlan plan;
         chunk_ = plan_chunk(need_plan ? &plan : nullptr);
@@ -1101,15 +1120,20 @@ int Qwen4ExpBackend::remote_layers_for(const Qwen4ExpChunkPlan & plan, size_t mi
 bool Qwen4ExpBackend::create_seq_caches() {
     seq_caches_.resize((size_t)cfg_.max_concurrency - 1);
     int state_slot = 1;
+    size_t dev_free = 0, dev_total = 0;
+    if (backend_) ggml_backend_dev_memory(ggml_backend_get_device(backend_), &dev_free, &dev_total);
+    const int max_all_slot_mtp = MoeSpecBufferPolicy::all_slot_mtp_ceiling(
+        dev_total, kQwen4ExpMaxBatchedSlots);
     for (Qwen4ExpCache & cache : seq_caches_) {
         const int slot = state_slot++;
-        // With MTP, each slot drafts and verifies up to 4 slots; above 4 slots, slot 0 keeps solo MTP
-        // while secondary slots decode cleanly in the batched graph to save ~8+ GiB of target VRAM.
-        const bool mtp = MoeSpecBufferPolicy::slot_keeps_mtp(slot, cfg_.max_concurrency) &&
+        // With MTP, each slot drafts and verifies up to max_all_slot_mtp slots; above that ceiling
+        // on smaller VRAM GPUs, slot 0 keeps solo MTP while secondary slots decode cleanly.
+        const bool mtp = MoeSpecBufferPolicy::slot_keeps_mtp(slot, cfg_.max_concurrency, max_all_slot_mtp) &&
                          cfg_.verify_width != 1 && qwen4exp_verify_supported(cache_);
         const int draft_cap = mtp
             ? std::max(1, MoeSpecBufferPolicy::slot_mtp_draft_cap(
-                              slot, cfg_.max_concurrency, cache_.mtp_draft, kQwen4ExpBatchedVerifyRows))
+                              slot, cfg_.max_concurrency, cache_.mtp_draft, kQwen4ExpBatchedVerifyRows,
+                              max_all_slot_mtp))
             : 1;
         if (!create_qwen4exp_cache(backend_, weights_, cfg_.device.max_ctx, cache, mtp,
                                    draft_cap,
@@ -1219,6 +1243,7 @@ ModelBackend::Residency Qwen4ExpBackend::residency() const {
     size_t target = 0, expert = 0;
     if (held_ == Held::all) {
         target += size(weights_.buf) + size(weights_.mtp_vocab_buf) + size(slot_states_.buf);
+        if (weights_.lora) target += weights_.lora->buffer_bytes();
         if (vision_) target += vision_->weight_bytes();
         target += size(cache_.buf);
         expert += size(cache_.remote_buf);
@@ -1346,11 +1371,12 @@ bool Qwen4ExpBackend::reinstate(std::string & error) {
         stages.emplace_back(name, std::chrono::duration<double>(now - t).count());
         t = now;
     };
+    const size_t lora_reserve_bytes = (size_t) estimate_lora_adapters_bytes(cfg_.loras, backend_);
     if (!load_qwen4exp_gguf(cfg_.model_path, backend_, weights_,
                             cfg_.verify_width == 1 ? "0" : cfg_.draft_path.value_or(""),
                             QWEN4EXP_MTP_VOCAB, cfg_.ple_path.value_or(""),
                             cfg_.max_concurrency, cfg_.device.max_ctx, kv_type_,
-                            expert_layout_)) {
+                            expert_layout_, lora_reserve_bytes)) {
         return fail(std::string("model load failed: ") + luce_last_error());
     }
     lap("load");
@@ -1358,6 +1384,15 @@ bool Qwen4ExpBackend::reinstate(std::string & error) {
         return fail("vision projector load failed");
     }
     lap("vision");
+    if (!cfg_.loras.empty()) {
+        std::string lora_err;
+        const auto target_map = build_qwen4exp_lora_target_map(weights_);
+        if (!load_or_reload_lora_adapters(cfg_.loras, "qwen4exp", target_map, backend_,
+                                          weights_.lora, lora_digests_, lora_err)) {
+            return fail(lora_err);
+        }
+        lap("lora");
+    }
     load_qwen4exp_output_tail(weights_, backend_);
     lap("tail");
     // The context, the slots and the attention layers on the expert device are the ones found at first load.

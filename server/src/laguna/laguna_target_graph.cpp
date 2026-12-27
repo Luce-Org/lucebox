@@ -574,86 +574,6 @@ static ggml_tensor * build_laguna_moe_block_hybrid(ggml_context * ctx, ggml_cgra
     return ggml_add(ctx, routed, shared);
 }
 
-static ggml_tensor * build_laguna_moe_block_legacy(ggml_context * ctx, ggml_tensor * cur,
-                                                    const LagunaTargetWeights & w,
-                                                    const LagunaTargetLayer & L) {
-    // ggml_build_moe is the standard helper used by deepseek/qwen3 MoE in
-    // llama.cpp. We need an equivalent. ggml's ggml_mul_mat_id implements the
-    // grouped per-expert matmul; the router/topk logic must be done via op
-    // composition. Match llama.cpp's build_moe_ffn semantics.
-    //
-    //   logits = ffn_gate_inp @ x                    # [n_expert, n_tokens]
-    //   probs  = sigmoid(logits)                     # SIGMOID gating
-    //   sel_scores = probs + exp_probs_b             # bias-corrected for SELECTION
-    //   topk = argtopk(sel_scores, n_expert_used)    # indices [topk, n_tokens]
-    //   weights = gather(probs, topk)                # ORIGINAL probs (no bias) for combine
-    //   weights = weights / sum(weights, axis=-2, keepdim=True)
-    //   y_routed = sum_e weights[e] * down_e(silu(gate_e(x)) * up_e(x))
-    //   y_routed = y_routed * scale
-    //   y_shared = down_sh(silu(gate_sh(x)) * up_sh(x))
-    //   return y_routed + y_shared
-    //
-    // ggml provides this composition via ggml_top_k + ggml_mul_mat_id. To keep
-    // the file self-contained and avoid extending ggml here, route through
-    // existing ops:
-
-    // Router logits: [n_expert, n_tokens]
-    ggml_tensor * router_logits = ggml_mul_mat(ctx, L.ffn_gate_inp, cur);
-    // Sigmoid (Laguna router uses sigmoid, not softmax)
-    ggml_tensor * probs = ggml_sigmoid(ctx, router_logits);
-
-    // For selection only, add the score-correction bias. Don't use bias-added
-    // values for the combine weights.
-    //   bias is [n_expert]; broadcast over n_tokens.
-    ggml_tensor * scores_for_sel = ggml_add(ctx, probs, L.ffn_exp_probs_b);
-
-    // Top-k indices: [n_expert_used, n_tokens] i32.
-    // ggml_top_k returns argmax indices into the n_expert axis.
-    ggml_tensor * selected = ggml_top_k(ctx, scores_for_sel, w.n_expert_used);
-
-    // Gather the ORIGINAL probs at the selected indices for combine weights.
-    // ggml_get_rows would treat probs's first dim as rows; here we want to
-    // index into the n_expert axis per-token, which matches the standard MoE
-    // pattern in llama.cpp's build_moe_ffn (see deepseek path).
-    ggml_tensor * weights = ggml_get_rows(ctx, probs, selected);
-    // Reshape to [n_expert_used, n_tokens] (ggml_get_rows yields [..., 1]; squeeze).
-    weights = ggml_reshape_2d(ctx, weights, w.n_expert_used, ggml_nelements(weights) / w.n_expert_used);
-
-    // Sum-normalize selected weights along expert axis.
-    ggml_tensor * w_sum = ggml_sum_rows(ctx, weights);  // [1, n_tokens]
-    weights = ggml_div(ctx, weights, w_sum);
-
-    // Apply the routed scaling factor.
-    if (w.expert_weights_scale != 1.0f) {
-        weights = ggml_scale(ctx, weights, w.expert_weights_scale);
-    }
-
-    // Routed expert gate+up (fused SwiGLU): use mul_mat_id to dispatch.
-    //   ffn_gate_exps: [n_embd, n_ff_exp, n_expert]
-    //   ffn_up_exps:   [n_embd, n_ff_exp, n_expert]
-    //   ffn_down_exps: [n_ff_exp, n_embd, n_expert]
-    // ggml_mul_mat_id expects ids tensor [n_expert_used, n_tokens] (we have it).
-    ggml_tensor * gate_e = ggml_mul_mat_id(ctx, L.ffn_gate_exps, cur, selected);
-    ggml_tensor * up_e   = ggml_mul_mat_id(ctx, L.ffn_up_exps,   cur, selected);
-    ggml_tensor * gu     = ggml_swiglu_split(ctx, gate_e, up_e);
-    ggml_tensor * routed = ggml_mul_mat_id(ctx, L.ffn_down_exps, gu, selected);
-
-    // Multiply per-expert outputs by their routing weights and combine.
-    // mul_mat_id gives [n_embd, n_expert_used, n_tokens]. Broadcast multiply
-    // by weights [n_expert_used, n_tokens] -> need shape match. Reshape weights
-    // to [1, n_expert_used, n_tokens] via view.
-    ggml_tensor * w_view = ggml_reshape_3d(ctx, weights, 1, w.n_expert_used,
-                                            ggml_nelements(weights) / w.n_expert_used);
-    routed = ggml_mul(ctx, routed, w_view);
-    routed = ggml_sum_rows(ctx, ggml_cont(ctx, ggml_permute(ctx, routed, 0, 2, 1, 3)));
-    // Now [n_embd, n_tokens, 1]. Reshape to [n_embd, n_tokens].
-    routed = ggml_reshape_2d(ctx, routed, w.n_embd, ggml_nelements(routed) / w.n_embd);
-
-    // Shared expert (always on).
-    ggml_tensor * shared  = laguna_shexp_ffn(ctx, L, cur);
-
-    return ggml_add(ctx, routed, shared);
-}
 
 // Attention block. Handles BOTH full and SWA layers; the only differences are
 //   - n_head[il] (per-layer)
@@ -1128,17 +1048,6 @@ bool compute_laguna_split_projection(
     ggml_gallocr_free(alloc);
     ggml_free(ctx);
     return true;
-}
-
-bool compute_laguna_split_argmax(
-    ggml_backend_t backend,
-    const LagunaTargetWeights & w,
-    ggml_tensor * act,
-    int token_offset,
-    int n_tokens,
-    std::vector<int32_t> & out_argmax) {
-    return compute_laguna_split_projection(
-        backend, w, act, token_offset, n_tokens, &out_argmax, nullptr);
 }
 
 LagunaGraphOutputs build_laguna_graph(

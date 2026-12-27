@@ -125,8 +125,10 @@ static __device__ __forceinline__ void multi_vec_dot_kq_f16(
 #endif
         float (&sum)[nbh]) {
     const half2 * K_h2 = (const half2 *) K_c;
-    constexpr int cpy_nb = ggml_cuda_get_max_cpy_bytes();
-    constexpr int cpy_ne = cpy_nb / 4;
+    constexpr int max_cpy_nb = ggml_cuda_get_max_cpy_bytes();
+    constexpr int lane_nb = ((D / 2) / WARP_SIZE) * (int) sizeof(half2);
+    constexpr int cpy_nb = max_cpy_nb < lane_nb ? max_cpy_nb : lane_nb;
+    constexpr int cpy_ne = cpy_nb / (int) sizeof(half2);
 
 #pragma unroll
     for (int k0 = 0; k0 < D/2; k0 += WARP_SIZE*cpy_ne) {
@@ -378,6 +380,7 @@ static __global__ void paged_attn_decode(
         int32_t tree_row_offset,
         int32_t tree_scratch_base,
         int32_t tree_scratch_stride,
+        int32_t swa_window,
         float scale) {
     constexpr int nthreads = WARP_SIZE;
     constexpr int values_per_load = 4;
@@ -443,9 +446,29 @@ static __global__ void paged_attn_decode(
         (int64_t) max_blocks * block_size;
     const int32_t kv_seq_len = kv_seq_len_raw <= 0
         ? 0
-        : (kv_seq_len_raw < table_capacity
+        : (swa_window > 0
             ? kv_seq_len_raw
-            : (int32_t) table_capacity);
+            : (kv_seq_len_raw < table_capacity
+                ? kv_seq_len_raw
+                : (int32_t) table_capacity));
+    int32_t tree_depth = 0;
+    if (valid_query && tree_query && swa_window > 0) {
+        int32_t cur = query_node;
+        for (int32_t d = 0; d < tree_size; ++d) {
+            const int32_t par = *(const int32_t *) (
+                parent_ids + (int64_t) cur * parent_nb0 +
+                (int64_t) tree_seq * parent_nb1);
+            if (par < 0 || par >= cur) {
+                break;
+            }
+            cur = par;
+            ++tree_depth;
+        }
+    }
+    const int32_t eff_pos = tree_query ? (kv_seq_len + tree_depth) : (kv_seq_len - 1);
+    const int32_t win_start_tok = (swa_window > 0 && eff_pos >= swa_window)
+        ? (eff_pos - swa_window + 1) : 0;
+    const int32_t win_start_block = win_start_tok / block_size;
     // Treat the candidate slab as a virtual tail of tree_width tokens. The
     // normal partition split then covers prefix and tree candidates in one
     // stable softmax; invisible siblings/padding resolve to no physical row.
@@ -454,8 +477,10 @@ static __global__ void paged_attn_decode(
         : 0;
     const int32_t n_logical_blocks =
         paged_attn_ceil_div(virtual_tokens, block_size);
+    const int32_t n_active_blocks =
+        n_logical_blocks > win_start_block ? (n_logical_blocks - win_start_block) : 0;
     const int32_t active_partitions =
-        paged_attn_partitions(n_logical_blocks, min_partitions, n_partitions);
+        paged_attn_partitions(n_active_blocks, min_partitions, n_partitions);
 
     if (partition >= active_partitions) {
 #pragma unroll
@@ -480,9 +505,9 @@ static __global__ void paged_attn_decode(
     }
 
     const int32_t logical_block_begin =
-        ((int64_t) n_logical_blocks * partition) / active_partitions;
+        win_start_block + ((int64_t) n_active_blocks * partition) / active_partitions;
     const int32_t logical_block_end =
-        ((int64_t) n_logical_blocks * (partition + 1)) /
+        win_start_block + ((int64_t) n_active_blocks * (partition + 1)) /
         active_partitions;
     const int32_t token_begin = logical_block_begin * block_size;
     const int32_t token_end_blocks = logical_block_end * block_size;
@@ -517,8 +542,13 @@ static __global__ void paged_attn_decode(
             }
         }
     } else {
-        constexpr int cpy_nb = ggml_cuda_get_max_cpy_bytes();
-        constexpr int cpy_ne = cpy_nb / sizeof(float);
+        constexpr int max_cpy_nb = ggml_cuda_get_max_cpy_bytes();
+        constexpr int lane_f2 = (D / 2) / nthreads;
+        constexpr int max_f2 = max_cpy_nb / (int) sizeof(float);
+        constexpr int cpy_ne = max_f2 < lane_f2 ? max_f2 : lane_f2;
+        constexpr int total_bytes = cpy_ne * (int) sizeof(float2);
+        constexpr int chunk_nb = max_cpy_nb < total_bytes ? max_cpy_nb : total_bytes;
+        constexpr int chunk_ne = chunk_nb / (int) sizeof(float2);
         // Fold log2(e) into the same prescale that carries the attention
         // scale so the softmax below can use exp2f throughout.
         const float scale_log2 = scale * PAGED_ATTN_LOG2E;
@@ -531,10 +561,10 @@ static __global__ void paged_attn_decode(
             for (int i0 = 0; i0 < D / 2; i0 += nthreads * cpy_ne) {
                 const int i = i0 + lane * cpy_ne;
                 __align__(16) float2 tmp[cpy_ne];
-                ggml_cuda_memcpy_1<cpy_nb>(
-                    tmp, q_f2 + i);
-                ggml_cuda_memcpy_1<cpy_nb>(
-                    tmp + cpy_ne / 2, q_f2 + i + cpy_ne / 2);
+#pragma unroll
+                for (int c = 0; c < cpy_ne; c += chunk_ne) {
+                    ggml_cuda_memcpy_1<chunk_nb>(tmp + c, q_f2 + i + c);
+                }
 #pragma unroll
                 for (int j = 0; j < cpy_ne; ++j) {
 #ifdef V_DOT2_F32_F16_AVAILABLE
@@ -592,17 +622,18 @@ static __global__ void paged_attn_decode(
         // read; their tokens contribute nothing, mirroring the CPU reference.
         int32_t phys_mine = -1;
         const int32_t my_token = tile_begin + lane;
-        if (my_token < token_end && my_token < kv_seq_len) {
+        if (my_token >= win_start_tok && my_token < token_end && my_token < kv_seq_len) {
             const int32_t logical_block = my_token / block_size;
+            const int32_t bt_col = swa_window > 0 ? (logical_block % max_blocks) : logical_block;
             const int32_t physical_block =
                 *(const int32_t *) (block_table +
-                    (int64_t) logical_block * bt_nb0 +
+                    (int64_t) bt_col * bt_nb0 +
                     (int64_t) physical_seq * bt_nb1);
             if (physical_block >= 0 && physical_block < n_physical_blocks) {
                 phys_mine =
                     physical_block * block_size + my_token % block_size;
             }
-        } else if (tree_query && my_token < token_end) {
+        } else if (tree_query && my_token >= win_start_tok && my_token < token_end) {
             const int32_t candidate = my_token - kv_seq_len;
             if (paged_attn_tree_visible(
                     parent_ids, parent_nb0, parent_nb1,
@@ -959,7 +990,7 @@ bool ggml_cuda_paged_attn_supported(const ggml_tensor * dst) {
         return false;
     }
 
-    if (q->ne[0] != PAGED_ATTN_HEAD_DIM ||
+    if ((q->ne[0] != 128 && q->ne[0] != PAGED_ATTN_HEAD_DIM) ||
         q->ne[0] != k->ne[0] ||
         q->ne[0] != v->ne[0] ||
         k->ne[1] <= 0 ||
@@ -1006,8 +1037,10 @@ bool ggml_cuda_paged_attn_supported(const ggml_tensor * dst) {
     const int32_t tree_width = ggml_get_op_params_i32(dst, 3);
     const int32_t tree_scratch_base = ggml_get_op_params_i32(dst, 4);
     const int32_t tree_scratch_stride = ggml_get_op_params_i32(dst, 5);
+    const int32_t swa_window = ggml_get_op_params_i32(dst, 6);
     if (block_size <= 0 ||
         max_kv_seq_len <= 0 ||
+        swa_window < 0 ||
         (int64_t) max_kv_seq_len + tree_width > INT32_MAX ||
         k->ne[1] % block_size != 0) {
         return false;
@@ -1054,7 +1087,7 @@ bool ggml_cuda_paged_attn_supported(const ggml_tensor * dst) {
 // partition count for that variant. The direct variant launches solely when
 // the count collapses to one, where occupancy no longer influences the
 // topology.
-template<ggml_type type_K, ggml_type type_V, int n_batch_heads>
+template<int D, ggml_type type_K, ggml_type type_V, int n_batch_heads>
 static int paged_attn_cached_occupancy(int device, int warps_per_block) {
     // 0 means "not queried yet"; UNLAUNCHABLE records a block size this
     // device rejects, so the caller's fallback is decided once rather than
@@ -1071,7 +1104,7 @@ static int paged_attn_cached_occupancy(int device, int warps_per_block) {
         const cudaError_t err =
             cudaOccupancyMaxActiveBlocksPerMultiprocessor(
                 &probe,
-                paged_attn_decode<PAGED_ATTN_HEAD_DIM, type_K, type_V,
+                paged_attn_decode<D, type_K, type_V,
                                   n_batch_heads, true>,
                 WARP_SIZE * warps_per_block, 0);
         if (err != cudaSuccess) {
@@ -1090,14 +1123,13 @@ static int paged_attn_cached_occupancy(int device, int warps_per_block) {
 // when this width cannot reach a viable occupancy on the device (register
 // pressure grows with the head batch), so the caller can fall back to a
 // narrower instantiation.
-template<ggml_type type_K, ggml_type type_V, int n_batch_heads>
+template<int D, ggml_type type_K, ggml_type type_V, int n_batch_heads>
 static bool try_launch_paged_attn(
         ggml_backend_cuda_context & ctx,
         ggml_tensor * dst,
         float scale,
         int32_t block_size,
         int32_t max_kv_seq_len) {
-    constexpr int D = PAGED_ATTN_HEAD_DIM;
     const ggml_tensor * q            = dst->src[0];
     const ggml_tensor * k            = dst->src[1];
     const ggml_tensor * v            = dst->src[2];
@@ -1111,6 +1143,7 @@ static bool try_launch_paged_attn(
     const int32_t tree_width = ggml_get_op_params_i32(dst, 3);
     const int32_t tree_scratch_base = ggml_get_op_params_i32(dst, 4);
     const int32_t tree_scratch_stride = ggml_get_op_params_i32(dst, 5);
+    const int32_t swa_window = ggml_get_op_params_i32(dst, 6);
 
     const int32_t n_head    = (int32_t) q->ne[2];
     const int32_t n_head_kv = (int32_t) k->ne[2];
@@ -1141,7 +1174,7 @@ static bool try_launch_paged_attn(
             return false;
         }
         max_blocks_per_sm =
-            paged_attn_cached_occupancy<type_K, type_V, n_batch_heads>(
+            paged_attn_cached_occupancy<D, type_K, type_V, n_batch_heads>(
                 ctx.device, warps_per_block);
         if (max_blocks_per_sm > 0 || kv_heads_per_block == 1) {
             break;
@@ -1198,8 +1231,11 @@ static bool try_launch_paged_attn(
     // Size the launch from the live maximum committed prefix plus the virtual
     // tree tail. Ragged/tree rows still clamp their own active partition count
     // from device metadata.
-    const int64_t live_tokens =
+    const int64_t live_tokens_raw =
         (int64_t) max_kv_seq_len + (parent_ids ? tree_width : 0);
+    const int64_t live_tokens = swa_window > 0
+        ? std::min<int64_t>(live_tokens_raw, (int64_t) swa_window + block_size + (parent_ids ? tree_width : 0))
+        : live_tokens_raw;
     const int32_t live_blocks =
         paged_attn_ceil_div(live_tokens, block_size);
     int32_t n_partitions = paged_attn_partitions(
@@ -1299,6 +1335,7 @@ static bool try_launch_paged_attn(
             : 0,
         tree_scratch_base,
         tree_scratch_stride,
+        swa_window,
         scale);
 
     if (n_partitions > 1) {
@@ -1318,7 +1355,7 @@ static bool try_launch_paged_attn(
     return true;
 }
 
-template<ggml_type type_K, ggml_type type_V>
+template<int D, ggml_type type_K, ggml_type type_V>
 static void launch_paged_attn(
         ggml_backend_cuda_context & ctx,
         ggml_tensor * dst,
@@ -1328,27 +1365,41 @@ static void launch_paged_attn(
     const int32_t gqa_ratio =
         (int32_t) (dst->src[0]->ne[2] / dst->src[1]->ne[2]);
 
-    // Widest head batch first: register pressure can make a wide batch
-    // unlaunchable on some devices, so each width falls back to the next.
-    if (paged_attn_batch_heads_viable(gqa_ratio, PAGED_ATTN_BATCH_HEADS[0]) &&
-        try_launch_paged_attn<type_K, type_V, PAGED_ATTN_BATCH_HEADS[0]>(
-            ctx, dst, scale, block_size, max_kv_seq_len)) {
-        return;
+    if constexpr (D == 128) {
+        if (paged_attn_batch_heads_viable(gqa_ratio, 4) &&
+            try_launch_paged_attn<128, type_K, type_V, 4>(
+                ctx, dst, scale, block_size, max_kv_seq_len)) {
+            return;
+        }
+        if (paged_attn_batch_heads_viable(gqa_ratio, 1) &&
+            try_launch_paged_attn<128, type_K, type_V, 1>(
+                ctx, dst, scale, block_size, max_kv_seq_len)) {
+            return;
+        }
+        GGML_ABORT("paged attention D=128 kernel has zero occupancy");
+    } else {
+        // Widest head batch first: register pressure can make a wide batch
+        // unlaunchable on some devices, so each width falls back to the next.
+        if (paged_attn_batch_heads_viable(gqa_ratio, PAGED_ATTN_BATCH_HEADS[0]) &&
+            try_launch_paged_attn<D, type_K, type_V, PAGED_ATTN_BATCH_HEADS[0]>(
+                ctx, dst, scale, block_size, max_kv_seq_len)) {
+            return;
+        }
+        if (paged_attn_batch_heads_viable(gqa_ratio, PAGED_ATTN_BATCH_HEADS[1]) &&
+            try_launch_paged_attn<D, type_K, type_V, PAGED_ATTN_BATCH_HEADS[1]>(
+                ctx, dst, scale, block_size, max_kv_seq_len)) {
+            return;
+        }
+        if (paged_attn_batch_heads_viable(gqa_ratio, PAGED_ATTN_BATCH_HEADS[2]) &&
+            try_launch_paged_attn<D, type_K, type_V, PAGED_ATTN_BATCH_HEADS[2]>(
+                ctx, dst, scale, block_size, max_kv_seq_len)) {
+            return;
+        }
+        GGML_ABORT("paged attention kernel has zero occupancy");
     }
-    if (paged_attn_batch_heads_viable(gqa_ratio, PAGED_ATTN_BATCH_HEADS[1]) &&
-        try_launch_paged_attn<type_K, type_V, PAGED_ATTN_BATCH_HEADS[1]>(
-            ctx, dst, scale, block_size, max_kv_seq_len)) {
-        return;
-    }
-    if (paged_attn_batch_heads_viable(gqa_ratio, PAGED_ATTN_BATCH_HEADS[2]) &&
-        try_launch_paged_attn<type_K, type_V, PAGED_ATTN_BATCH_HEADS[2]>(
-            ctx, dst, scale, block_size, max_kv_seq_len)) {
-        return;
-    }
-    GGML_ABORT("paged attention kernel has zero occupancy");
 }
 
-template<ggml_type type_K>
+template<int D, ggml_type type_K>
 static void launch_paged_attn_v(
         ggml_backend_cuda_context & ctx,
         ggml_tensor * dst,
@@ -1357,15 +1408,15 @@ static void launch_paged_attn_v(
         int32_t max_kv_seq_len) {
     switch (dst->src[2]->type) {
         case GGML_TYPE_F16:
-            launch_paged_attn<type_K, GGML_TYPE_F16>(
+            launch_paged_attn<D, type_K, GGML_TYPE_F16>(
                 ctx, dst, scale, block_size, max_kv_seq_len);
             break;
         case GGML_TYPE_Q4_0:
-            launch_paged_attn<type_K, GGML_TYPE_Q4_0>(
+            launch_paged_attn<D, type_K, GGML_TYPE_Q4_0>(
                 ctx, dst, scale, block_size, max_kv_seq_len);
             break;
         case GGML_TYPE_Q8_0:
-            launch_paged_attn<type_K, GGML_TYPE_Q8_0>(
+            launch_paged_attn<D, type_K, GGML_TYPE_Q8_0>(
                 ctx, dst, scale, block_size, max_kv_seq_len);
             break;
         default:
@@ -2330,8 +2381,11 @@ static bool try_launch_paged_attn_wmma(ggml_backend_cuda_context & ctx, ggml_ten
     const ggml_tensor * active_slot_ids = dst->src[5];
     const ggml_tensor * query_positions = dst->src[6];
 
-    // Stage-1 gates: RDNA4 only, non-tree, F16/Q8_0/Q4_0 KV, GQA ratio that
+    // Stage-1 gates: RDNA4 only, D=256, non-SWA, non-tree, F16/Q8_0/Q4_0 KV, GQA ratio that
     // fits the 8 head slots (ncols2), 16-token blocks.
+    if (q->ne[0] != 256 || ggml_get_op_params_i32(dst, 6) != 0) {
+        return false;
+    }
     if (dst->src[7] != nullptr || dst->src[8] != nullptr) {
         return false;
     }
@@ -2493,23 +2547,32 @@ void ggml_cuda_paged_attn(
     memcpy(&scale, dst->op_params, sizeof(scale));
     const int32_t block_size = ggml_get_op_params_i32(dst, 1);
     const int32_t max_kv_seq_len = ggml_get_op_params_i32(dst, 2);
+    const int64_t head_dim = dst->src[0]->ne[0];
 
-    switch (dst->src[1]->type) {
-        case GGML_TYPE_F16:
-            launch_paged_attn_v<GGML_TYPE_F16>(
-                ctx, dst, scale, block_size, max_kv_seq_len);
-            break;
-        case GGML_TYPE_Q4_0:
-            launch_paged_attn_v<GGML_TYPE_Q4_0>(
-                ctx, dst, scale, block_size, max_kv_seq_len);
-            break;
-        case GGML_TYPE_Q8_0:
-            launch_paged_attn_v<GGML_TYPE_Q8_0>(
-                ctx, dst, scale, block_size, max_kv_seq_len);
-            break;
-        default:
-            GGML_ABORT("unsupported paged-attention K type: %s",
-                       ggml_type_name(dst->src[1]->type));
+    auto launch_d = [&](auto d_tag) {
+        constexpr int D = decltype(d_tag)::value;
+        switch (dst->src[1]->type) {
+            case GGML_TYPE_F16:
+                launch_paged_attn_v<D, GGML_TYPE_F16>(
+                    ctx, dst, scale, block_size, max_kv_seq_len);
+                break;
+            case GGML_TYPE_Q4_0:
+                launch_paged_attn_v<D, GGML_TYPE_Q4_0>(
+                    ctx, dst, scale, block_size, max_kv_seq_len);
+                break;
+            case GGML_TYPE_Q8_0:
+                launch_paged_attn_v<D, GGML_TYPE_Q8_0>(
+                    ctx, dst, scale, block_size, max_kv_seq_len);
+                break;
+            default:
+                GGML_ABORT("unsupported paged-attention K type: %s",
+                           ggml_type_name(dst->src[1]->type));
+        }
+    };
+    if (head_dim == 128) {
+        launch_d(std::integral_constant<int, 128>{});
+    } else {
+        launch_d(std::integral_constant<int, 256>{});
     }
     CUDA_CHECK(cudaGetLastError());
 }

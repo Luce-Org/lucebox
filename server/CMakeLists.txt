@@ -317,13 +317,16 @@ if(LUCE_CLUSTER)
     unset(_luce_build_sha)
 endif()
 
-# HIP Phase 2 — opt-in rocWMMA flashprefill kernels (Strix Halo / gfx1151).
-# Default OFF (Phase 1 = ggml q8 fallback). Set ON for the 1.7-2.7× compress
-# speedup at 8K-32K context. Requires rocwmma headers installed under
-# ${ROCM_PATH}/include (e.g. `sudo apt install rocwmma`).
-option(LUCE_HIP_SM80_EQUIV
-    "HIP: build the rocWMMA flashprefill kernels (Phase 2). Requires rocwmma."
-    OFF)
+# Legacy no-op cache options kept so existing build scripts passing
+# -DLUCE_ENABLE_BSA=OFF or -DLUCE_HIP_SM80_EQUIV=OFF do not warn.
+option(LUCE_HIP_SM80_EQUIV "Deprecated no-op (FlashPrefill/BSA retired)" OFF)
+option(LUCE_ENABLE_BSA "Deprecated no-op (FlashPrefill/BSA retired)" OFF)
+if(LUCE_ENABLE_BSA)
+    message(WARNING "LUCE_ENABLE_BSA=ON is deprecated and ignored (FlashPrefill/BSA has been retired)")
+endif()
+if(LUCE_HIP_SM80_EQUIV)
+    message(WARNING "LUCE_HIP_SM80_EQUIV=ON is deprecated and ignored (FlashPrefill/BSA has been retired)")
+endif()
 
 # Resolve the CUDA architecture list up-front so downstream logic (notably
 # the consumer-Blackwell ggml workaround below) can inspect the actual arches
@@ -568,8 +571,10 @@ set(LUCE_SRC_INCLUDE_DIRS
     ${CMAKE_CURRENT_SOURCE_DIR}/src/qwen35moe
     ${CMAKE_CURRENT_SOURCE_DIR}/src/bailingmoe3
     ${CMAKE_CURRENT_SOURCE_DIR}/src/qwen4exp
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/nemochonk
     ${CMAKE_CURRENT_SOURCE_DIR}/src/laguna
     ${CMAKE_CURRENT_SOURCE_DIR}/src/qwen3
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/muse_glimmer
     ${CMAKE_CURRENT_SOURCE_DIR}/src/pflash
     ${CMAKE_CURRENT_SOURCE_DIR}/src/gemma4
     ${CMAKE_CURRENT_SOURCE_DIR}/src/deepseek4
@@ -592,6 +597,15 @@ add_library(luce_common STATIC
     src/qwen4exp/qwen4exp_backend.cpp
     src/qwen4exp/qwen4exp_backend_images.cpp
     src/qwen4exp/qwen4exp_hot.cpp
+    src/nemochonk/nemochonk_loader.cpp
+    src/nemochonk/nemochonk_hot.cpp
+    src/nemochonk/nemochonk_cache.cpp
+    src/nemochonk/nemochonk_graph.cpp
+    src/nemochonk/nemochonk_vision.cpp
+    src/nemochonk/nemochonk_image_prompt.cpp
+    src/nemochonk/nemochonk_backend.cpp
+    src/nemochonk/nemochonk_batch_engine.cpp
+    src/nemochonk/nemochonk_backend_images.cpp
     src/inkling2/inkling2_loader.cpp
     src/inkling2/inkling2_cache.cpp
     src/inkling2/inkling2_graph.cpp
@@ -620,6 +634,13 @@ add_library(luce_common STATIC
     src/qwen3/qwen3_loader.cpp
     src/qwen3/qwen3_backend.cpp
     src/qwen3/qwen3_daemon.cpp
+    src/muse_glimmer/muse_glimmer_loader.cpp
+    src/muse_glimmer/muse_glimmer_vision.cpp
+    src/muse_glimmer/muse_glimmer_image_prompt.cpp
+    src/muse_glimmer/muse_glimmer_backend.cpp
+    src/muse_glimmer/muse_glimmer_backend_images.cpp
+    src/muse_glimmer/muse_glimmer_batch_engine.cpp
+    src/muse_glimmer/muse_glimmer_dflash_target.cpp
     src/gemma4/gemma4_loader.cpp
     src/gemma4/gemma4_graph.cpp
     src/gemma4/gemma4_backend.cpp
@@ -637,7 +658,6 @@ add_library(luce_common STATIC
     src/deepseek4/deepseek4_paged_cache.cpp
     src/deepseek4/deepseek4_batch_engine.cpp
     src/deepseek4/deepseek4_backend.cpp
-    src/deepseek4/deepseek4_daemon.cpp
     src/deepseek4/deepseek4_layer_split_adapter.cpp
     src/deepseek4/deepseek4_target_shard_ipc_daemon.cpp
     src/deepseek4/deepseek4_dspark.cpp
@@ -655,7 +675,6 @@ add_library(luce_common STATIC
     src/deepseek4/deepseek4_image_admission.cpp
     src/deepseek4/deepseek4_image_policy.cpp
     src/server/image_input.cpp
-    src/flashprefill_q8.cpp
     src/kv_quant.cpp
     src/delta_net_chunked.cpp
     src/delta_net_specla.cpp
@@ -730,6 +749,7 @@ add_library(luce_common STATIC
     src/common/backend_precision.cpp
     src/common/daemon_loop.cpp
     src/common/gguf_inspect.cpp
+    src/common/lora.cpp
     src/common/backend_plan.cpp
     src/common/backend_factory.cpp
     src/common/feature_gate.cpp
@@ -787,21 +807,6 @@ add_library(luce_common STATIC
     deps/llama.cpp/common/jinja/caps.cpp
     deps/llama.cpp/common/unicode.cpp
 )
-# BSA (Block-Sparse Attention) backs the speculative-prefill drafter scoring
-# path. Default ON so prefill is fast out of the box. Turn OFF if you don't
-# run the spec-prefill stack or are building without CUDA BF16 WMMA support
-# (cutlass BSA kernels need sm_80+; the auto-detect below also disables BSA on
-# legacy CUDA arches).
-if(NOT DEFINED LUCE_ENABLE_BSA)
-    set(LUCE_ENABLE_BSA ON)
-endif()
-if(LUCE_GPU_BACKEND STREQUAL "hip" AND LUCE_ENABLE_BSA AND NOT LUCE_HIP_SM80_EQUIV)
-    message(STATUS
-        "BSA on HIP is backed by the rocWMMA sparse-FA kernel (Phase 2). "
-        "Build with -DLUCE_HIP_SM80_EQUIV=ON to enable; disabling BSA for this Phase 1 HIP build.")
-    set(LUCE_ENABLE_BSA OFF)
-endif()
-
 # Apply the arch list to local sources. HIP builds pass CMAKE_HIP_ARCHITECTURES
 # through to the HIP toolchain/ggml backend and optionally build rocWMMA kernels.
 if(LUCE_GPU_BACKEND STREQUAL "cuda")
@@ -832,8 +837,8 @@ elseif(LUCE_GPU_BACKEND STREQUAL "hip")
         target_compile_definitions(luce_common PRIVATE
             LUCE_BACKEND_MIXED=1)
     endif()
-    # hip_compat shim is needed by ALL luce_common sources (peer_access.cpp,
-    # dflash_feature_ring.cpp, flashprefill.cpp), not just the SM80_EQUIV path.
+    # hip_compat shim is needed by luce_common sources (peer_access.cpp,
+    # dflash_feature_ring.cpp, shared GPU kernels).
     target_include_directories(luce_common PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/hip_compat)
     if(LUCE_CLUSTER)
         # RCCL communicator plus the f32<->bf16 kernels behind
@@ -856,14 +861,7 @@ elseif(LUCE_GPU_BACKEND STREQUAL "hip")
     target_link_libraries(luce_common PUBLIC hip::host)
 endif()
 
-# FlashPrefill custom kernels.
-#   - CUDA sm_80+: BF16 WMMA (m16n16k16) + cp.async — flashprefill_kernels.cu
-#   - CUDA sm_70–sm_79 (Volta/Turing): F16 WMMA (m16n8k16), cooperative loads — flashprefill_f16.cu
-#   - CUDA sm_60–sm_69 (Pascal): scalar F16, no tensor cores — flashprefill_scalar.cu
-#   - HIP Phase 1 (default): ggml q8 fallback, no custom kernels.
-#   - HIP Phase 2 (LUCE_HIP_SM80_EQUIV=ON): rocWMMA-native kernels.
-# The dispatch in flashprefill.h checks buffer type at runtime:
-#   BF16 buffers → bf16 WMMA kernel; F16 buffers → f16 WMMA kernel; else → ggml FA.
+# Shared GPU custom kernels (DFlash top-K, SpecLA, KVFlash, PFlash, sampler).
 if(LUCE_GPU_BACKEND STREQUAL "hip")
     # rms_norm_hip.cu is needed by the HIP chunk-B graph path regardless of SM80_EQUIV.
     target_sources(luce_common PRIVATE src/rms_norm_hip.cu)
@@ -882,9 +880,17 @@ if(LUCE_GPU_BACKEND STREQUAL "hip")
     target_sources(luce_common PRIVATE src/common/specla_commit_cuda.cu)
     set_source_files_properties(src/common/specla_commit_cuda.cu
         PROPERTIES LANGUAGE HIP)
+    target_sources(luce_common PRIVATE src/common/muse_kv_compact_cuda.cu)
+    set_source_files_properties(src/common/muse_kv_compact_cuda.cu
+        PROPERTIES LANGUAGE HIP)
     # Fused exact chunk-mass kernel for the KVFlash GPU scorer (Amendment 10); same shared-.cu pattern.
-    target_sources(luce_common PRIVATE src/common/kvflash_fused_mass_cuda.cu)
-    set_source_files_properties(src/common/kvflash_fused_mass_cuda.cu PROPERTIES LANGUAGE HIP)
+    target_sources(luce_common PRIVATE
+        src/common/kvflash_fused_mass_cuda.cu
+        src/common/kvflash_paged_transfer_cuda.cu)
+    set_source_files_properties(
+        src/common/kvflash_fused_mass_cuda.cu
+        src/common/kvflash_paged_transfer_cuda.cu
+        PROPERTIES LANGUAGE HIP)
     # Segment mean-key and adjacent-cosine kernel for the PFlash segment reranker.
     target_sources(luce_common PRIVATE src/pflash/pflash_seg_kcos_cuda.cu)
     set_source_files_properties(src/pflash/pflash_seg_kcos_cuda.cu PROPERTIES LANGUAGE HIP)
@@ -893,40 +899,20 @@ if(LUCE_GPU_BACKEND STREQUAL "hip")
     target_compile_definitions(luce_common PUBLIC LUCE_HAVE_DRAFT_TOPK=1)
     target_compile_definitions(luce_common PUBLIC LUCE_HAVE_KVFLASH_FUSED_MASS=1)
     target_compile_definitions(luce_common PUBLIC LUCE_HAVE_PFLASH_SEG_KCOS=1)
-    if(LUCE_HIP_SM80_EQUIV)
-        find_path(LUCE_ROCWMMA_INCLUDE_DIR rocwmma/rocwmma.hpp
-            HINTS "${_luce_rocm_root}/include" /opt/rocm/include
-            NO_DEFAULT_PATH)
-        if(NOT LUCE_ROCWMMA_INCLUDE_DIR)
-            message(FATAL_ERROR
-                "LUCE_HIP_SM80_EQUIV=ON but rocwmma/rocwmma.hpp not found. "
-                "Install rocwmma (e.g. `sudo apt install rocwmma` on Debian/Ubuntu, "
-                "or fetch headers from https://github.com/ROCm/rocWMMA), or rebuild "
-                "with -DLUCE_HIP_SM80_EQUIV=OFF (uses the slower q8 fallback).")
-        endif()
-        target_sources(luce_common PRIVATE
-            src/flashprefill_kernels.hip.cu
-            src/flashprefill_select.cpp
-            src/flashprefill.cpp)
-        set_source_files_properties(src/flashprefill_kernels.hip.cu
+    option(LUCE_GPU_SAMPLER "Build the GPU sample_logits path" ON)
+    if(LUCE_GPU_SAMPLER)
+        target_sources(luce_common PRIVATE src/common/geometric_sampler_cuda.cu)
+        set_source_files_properties(src/common/geometric_sampler_cuda.cu
             PROPERTIES LANGUAGE HIP)
-        target_include_directories(luce_common PRIVATE
-            ${LUCE_ROCWMMA_INCLUDE_DIR}
-            ${CMAKE_CURRENT_SOURCE_DIR}/hip_compat)
-        target_compile_definitions(luce_common PRIVATE
-            LUCE_HAVE_FLASHPREFILL=1
-            LUCE_CUDA_MIN_SM=80)
-        message(STATUS "luce: HIP Phase 2 - rocWMMA flashprefill kernels enabled")
-    else()
-        message(STATUS "luce: HIP Phase 1 - ggml q8 fallback for flashprefill")
+        target_compile_definitions(luce_common PUBLIC LUCE_HAVE_GPU_SAMPLER=1)
     endif()
 elseif(LUCE_GPU_BACKEND STREQUAL "cuda")
     target_sources(luce_common PRIVATE
-        src/flashprefill_select.cpp
-        src/flashprefill.cpp
         src/common/geometric_draft_topk_cuda.cu
         src/common/specla_commit_cuda.cu
+        src/common/muse_kv_compact_cuda.cu
         src/common/kvflash_fused_mass_cuda.cu
+        src/common/kvflash_paged_transfer_cuda.cu
         src/pflash/pflash_seg_kcos_cuda.cu)
     # PUBLIC so consumers (e.g. the test_dflash executable) also see the macro
     # and take the GPU draft top-K path instead of the CPU fallback. Same macro
@@ -944,109 +930,6 @@ elseif(LUCE_GPU_BACKEND STREQUAL "cuda")
         # also compile their GPU dispatch branch.
         target_compile_definitions(luce_common PUBLIC LUCE_HAVE_GPU_SAMPLER=1)
     endif()
-    # Multi-arch: scan all resolved arches and compile every applicable
-    # flashprefill kernel variant.  This lets a single binary run on mixed
-    # GPUs (e.g. Volta sm_70 + Pascal sm_61) without "no kernel image" errors.
-    set(_luce_has_sm80 OFF)
-    set(_luce_has_sm70 OFF)
-    set(_luce_has_sm60 OFF)
-    foreach(_arch IN LISTS _luce_archs)
-        string(REGEX REPLACE "[^0-9]" "" _arch_num "${_arch}")
-        if(_arch_num GREATER_EQUAL 80)
-            set(_luce_has_sm80 ON)
-        endif()
-        if(_arch_num GREATER_EQUAL 70 AND _arch_num LESS 80)
-            set(_luce_has_sm70 ON)
-        endif()
-        if(_arch_num GREATER_EQUAL 60 AND _arch_num LESS 70)
-            set(_luce_has_sm60 ON)
-        endif()
-    endforeach()
-    # Also honour the single-arch path (min_sm) so non-multi builds keep
-    # their existing behaviour when only one tier matches.
-    if(_luce_cuda_min_sm GREATER_EQUAL 80)
-        set(_luce_has_sm80 ON)
-    elseif(_luce_cuda_min_sm GREATER_EQUAL 70)
-        set(_luce_has_sm70 ON)
-    elseif(_luce_cuda_min_sm GREATER_EQUAL 60)
-        set(_luce_has_sm60 ON)
-    endif()
-
-    if(_luce_has_sm80)
-        target_sources(luce_common PRIVATE
-            src/flashprefill_kernels.cu)
-        target_compile_definitions(luce_common PRIVATE
-            LUCE_HAVE_CUDA_WMMA_FLASHPREFILL=1
-            LUCE_HAVE_SM80_FLASHPREFILL=1)
-        # BF16 WMMA kernels require sm_80+.  Restrict compilation to those
-        # arches so nvcc never instantiates m16n16k16 BF16 WMMA on Volta/Pascal.
-        set_source_files_properties(src/flashprefill_kernels.cu PROPERTIES
-            CUDA_ARCHITECTURES "80;86;90;100;110;120;121")
-    endif()
-    if(_luce_has_sm70)
-        target_sources(luce_common PRIVATE src/flashprefill_f16.cu)
-        target_compile_definitions(luce_common PRIVATE
-            LUCE_HAVE_CUDA_WMMA_FLASHPREFILL=1
-            LUCE_HAVE_VOLTA_FLASHPREFILL=1)
-        # F16 WMMA kernels require sm_70+.  Restrict compilation to Volta/Turing
-        # so nvcuda::wmma is never instantiated for Pascal (sm_60-69).
-        set_source_files_properties(src/flashprefill_f16.cu PROPERTIES
-            CUDA_ARCHITECTURES "70;75")
-    endif()
-    if(_luce_has_sm60)
-        target_sources(luce_common PRIVATE src/flashprefill_scalar.cu)
-        target_compile_definitions(luce_common PRIVATE
-            LUCE_HAVE_CUDA_SCALAR_FLASHPREFILL=1
-            LUCE_HAVE_PASCAL_FLASHPREFILL=1)
-        # Best-effort narrowing for CMake versions/toolchains that honor
-        # per-source CUDA_ARCHITECTURES; flashprefill_scalar.cu also keeps
-        # its kernels visible in newer arch passes so default fatbinary builds
-        # do not end up with host launchers but missing device symbols.
-        set_source_files_properties(src/flashprefill_scalar.cu PROPERTIES
-            CUDA_ARCHITECTURES "60;61;62")
-    endif()
-endif()
-
-# BSA needs sm_80+ (FA-2 derived kernel uses BF16 tensor cores). Auto-disable
-# on legacy arches with a clear message instead of failing the link.
-if(LUCE_GPU_BACKEND STREQUAL "hip" AND LUCE_ENABLE_BSA AND NOT LUCE_HIP_SM80_EQUIV)
-    message(WARNING
-        "LUCE_ENABLE_BSA=ON requested with LUCE_GPU_BACKEND=hip; "
-        "disabling BSA because the bundled implementation is CUDA/CUTLASS-only. "
-        "Build with -DLUCE_HIP_SM80_EQUIV=ON to enable the rocWMMA HIP BSA path.")
-    set(LUCE_ENABLE_BSA OFF)
-endif()
-if(LUCE_ENABLE_BSA)
-    foreach(_arch IN LISTS _luce_archs)
-        if(_arch LESS 80)
-            message(WARNING
-                "LUCE_ENABLE_BSA=ON requested but CUDA_ARCHITECTURES contains '${_arch}' (<80); "
-                "disabling BSA (the spec-prefill path will fall back to the WMMA kernel).")
-            set(LUCE_ENABLE_BSA OFF)
-            break()
-        endif()
-    endforeach()
-endif()
-# BSA on CUDA also requires the Block-Sparse-Attention submodule (with bundled cutlass).
-# Existing users who `git pull` without `--recurse-submodules` would otherwise
-# hit a missing-header compile error — auto-disable here with a clear message.
-if(LUCE_ENABLE_BSA AND LUCE_GPU_BACKEND STREQUAL "cuda" AND NOT EXISTS
-   "${CMAKE_CURRENT_SOURCE_DIR}/deps/Block-Sparse-Attention/csrc/cutlass/include/cutlass/numeric_types.h")
-    message(WARNING
-        "LUCE_ENABLE_BSA=ON requested but the Block-Sparse-Attention submodule "
-        "is missing or its bundled cutlass is not initialized. Run "
-        "`git submodule update --init --recursive` to enable the BSA spec-prefill "
-        "path. Disabling BSA for this build.")
-    set(LUCE_ENABLE_BSA OFF)
-endif()
-if(LUCE_ENABLE_BSA)
-    if(LUCE_GPU_BACKEND STREQUAL "hip")
-        # HIP BSA: backed by our rocWMMA sparse-FA kernel; no CUTLASS needed.
-        target_sources(luce_common PRIVATE src/bsa_launcher_hip.cu)
-        set_source_files_properties(src/bsa_launcher_hip.cu PROPERTIES LANGUAGE HIP)
-    else()
-        target_sources(luce_common PRIVATE src/bsa_fwd_inst.cu src/bsa_launcher.cu)
-    endif()
 endif()
 
 target_include_directories(luce_common
@@ -1062,26 +945,6 @@ target_include_directories(luce_common
 )
 if(LUCE_GPU_BACKEND STREQUAL "cuda")
     target_include_directories(luce_common PRIVATE ${CUDAToolkit_INCLUDE_DIRS})
-endif()
-if(LUCE_ENABLE_BSA)
-    if(LUCE_GPU_BACKEND STREQUAL "hip")
-        # HIP path: bsa_launcher_hip.cu only needs LUCE_HAVE_BSA + the
-        # hip_compat shim (which the Phase 2 block above already adds).
-        target_compile_definitions(luce_common PRIVATE LUCE_HAVE_BSA=1)
-    else()
-        target_include_directories(luce_common PRIVATE
-            ${CMAKE_CURRENT_SOURCE_DIR}/deps/bsa_stubs
-            ${CMAKE_CURRENT_SOURCE_DIR}/deps/Block-Sparse-Attention/csrc/cutlass/include
-            ${CMAKE_CURRENT_SOURCE_DIR}/deps/Block-Sparse-Attention/csrc/block_sparse_attn/src)
-        target_compile_options(luce_common PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:--expt-relaxed-constexpr>)
-        target_compile_definitions(luce_common PRIVATE FLASHATTENTION_DISABLE_DROPOUT FLASH_NAMESPACE=flash LUCE_HAVE_BSA=1)
-        # MSVC's <cmath> hides POSIX M_* macros (M_LOG2E etc.) unless _USE_MATH_DEFINES
-        # is set before any cmath include. BSA's softmax.h relies on M_LOG2E; define
-        # globally on the target so it precedes every TU's first <cmath> include.
-        if(WIN32)
-            target_compile_definitions(luce_common PRIVATE _USE_MATH_DEFINES)
-        endif()
-    endif()
 endif()
 
 # JPEG and PNG decoders for image input (common/vision/image_decode). They are
@@ -1194,7 +1057,8 @@ if(LUCE_TESTS)
         test_ds4_mix_converter
         test_deepseek4_roctx
         test_qwen35_roctx
-        test_qwen35_image)
+        test_qwen35_image
+        test_nemochonk_image)
     set(_luce_cpu_cppunit_targets
         test_feature_gate
         test_cluster_unit
@@ -1211,6 +1075,7 @@ if(LUCE_TESTS)
         test_glue_fusions
         test_ds4_engram
         test_ds4_dmix_entry_validation
+        test_luce_lutvq_host
         test_recurrent_snapshot
         test_qwen35_split_tree_guard)
 
@@ -1261,6 +1126,13 @@ if(LUCE_TESTS)
         ${CMAKE_CURRENT_SOURCE_DIR}/src
         ${CMAKE_CURRENT_SOURCE_DIR}/deps/llama.cpp/ggml/include)
     target_link_libraries(test_glue_fusions PRIVATE ggml-base)
+
+    # Lucechip LUT-VQ (GGML_TYPE_LUCE_LUTVQ = 108) host binary contract, FP16
+    # boundary/UBSan coverage, FWHT256, and 9-mode reference parity (no GPU).
+    add_executable(test_luce_lutvq_host test/unit/test_luce_lutvq_host.cpp)
+    target_include_directories(test_luce_lutvq_host PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/deps/llama.cpp/ggml/include)
+    target_link_libraries(test_luce_lutvq_host PRIVATE ggml-cpu ggml-base)
 
     # Header-only platform shims must remain independently buildable and
     # runnable on hosted Windows workers without a GPU.
@@ -1702,27 +1574,6 @@ if(LUCE_TESTS)
     target_compile_definitions(test_rope_tail PRIVATE LUCE_ROPE_TEST_GPU=1)
     target_link_libraries(test_rope_tail PRIVATE ggml ggml-base ggml-cpu ${LUCE_GGML_BACKEND_TARGET})
 
-    if(LUCE_GPU_BACKEND STREQUAL "cuda" AND _luce_cuda_min_sm GREATER_EQUAL 80 AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/test/unit/test_flashprefill_kernels.cpp")
-        add_executable(test_flashprefill_kernels test/unit/test_flashprefill_kernels.cpp)
-        set_target_properties(test_flashprefill_kernels PROPERTIES CUDA_ARCHITECTURES "${_luce_archs}")
-        target_include_directories(test_flashprefill_kernels PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
-        target_link_libraries(test_flashprefill_kernels PRIVATE luce_common CUDA::cudart)
-    elseif(LUCE_GPU_BACKEND STREQUAL "hip" AND LUCE_HIP_SM80_EQUIV AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/test/unit/test_flashprefill_kernels.cpp")
-        # HIP build of the rocWMMA flashprefill numerics test. The test source is
-        # written in CUDA spellings; the hip_compat/ shim maps cuda_runtime.h /
-        # cuda_bf16.h and the cuda* APIs onto HIP, exactly as the kernel sources
-        # do. Only meaningful when Phase 2 (rocWMMA) is enabled, since that is
-        # what provides the launch_*_bf16 symbols in luce_common. Lets the
-        # rocWMMA path be validated on AMD (gfx1100 / gfx1151 / gfx12xx incl.
-        # the R9700) instead of CUDA-only.
-        add_executable(test_flashprefill_kernels test/unit/test_flashprefill_kernels.cpp)
-        set_source_files_properties(test/unit/test_flashprefill_kernels.cpp PROPERTIES LANGUAGE HIP)
-        set_target_properties(test_flashprefill_kernels PROPERTIES HIP_ARCHITECTURES "${_luce_archs}")
-        target_include_directories(test_flashprefill_kernels PRIVATE
-            ${CMAKE_CURRENT_SOURCE_DIR}/src
-            ${CMAKE_CURRENT_SOURCE_DIR}/hip_compat)
-        target_link_libraries(test_flashprefill_kernels PRIVATE luce_common ${LUCE_GGML_BACKEND_TARGET})
-    endif()
     # RMSNorm HIP kernel vs CPU reference. HIP only, and on ANY HIP build:
     # rms_norm_hip.cu is compiled into luce_common regardless of SM80_EQUIV
     # (it feeds the HIP chunk-B graph path). Validates the wavefront-generalized
@@ -1947,6 +1798,10 @@ if(LUCE_TESTS)
             target_compile_definitions(test_deepseek4_unit PRIVATE
                 LUCE_BACKEND_CUDA=1
                 LUCE_CUDA_MIN_SM=${_luce_cuda_min_sm})
+        endif()
+        if((LUCE_GPU_BACKEND STREQUAL "cuda" AND GGML_CUDA_GRAPHS) OR
+           (LUCE_GPU_BACKEND STREQUAL "hip" AND GGML_HIP_GRAPHS))
+            target_compile_definitions(test_deepseek4_unit PRIVATE GGML_TEST_GRAPHS_ENABLED=1)
         endif()
         target_link_libraries(test_deepseek4_unit PRIVATE luce_common ggml ggml-cpu ${LUCE_GGML_BACKEND_TARGET} ggml-base)
         if(LUCE_GPU_BACKEND STREQUAL "cuda")
@@ -2177,6 +2032,35 @@ if(LUCE_TESTS)
             target_link_libraries(test_rocmfp_mix_gateup_glu PRIVATE hip::host)
         endif()
         list(APPEND _raw_unit_test_targets test_rocmfp_mix_gateup_glu)
+    endif()
+    if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/test/unit/test_luce_lutvq_gpu.cpp")
+        add_executable(test_luce_lutvq_gpu test/unit/test_luce_lutvq_gpu.cpp)
+        if(LUCE_GPU_BACKEND STREQUAL "hip")
+            set_source_files_properties(test/unit/test_luce_lutvq_gpu.cpp PROPERTIES LANGUAGE HIP)
+            set_target_properties(test_luce_lutvq_gpu PROPERTIES HIP_ARCHITECTURES "${_luce_archs}")
+            target_compile_definitions(test_luce_lutvq_gpu PRIVATE GGML_USE_HIP)
+        else()
+            set_source_files_properties(test/unit/test_luce_lutvq_gpu.cpp PROPERTIES LANGUAGE CUDA)
+            set_target_properties(test_luce_lutvq_gpu PROPERTIES CUDA_ARCHITECTURES "${_luce_archs}")
+        endif()
+        if((LUCE_GPU_BACKEND STREQUAL "cuda" AND GGML_CUDA_GRAPHS) OR
+           (LUCE_GPU_BACKEND STREQUAL "hip" AND GGML_HIP_GRAPHS))
+            target_compile_definitions(test_luce_lutvq_gpu PRIVATE GGML_TEST_GRAPHS_ENABLED=1)
+        endif()
+        target_include_directories(test_luce_lutvq_gpu PRIVATE
+            ${LUCE_SRC_INCLUDE_DIRS}
+            ${CMAKE_CURRENT_SOURCE_DIR}/deps/llama.cpp/ggml/include
+            ${CMAKE_CURRENT_SOURCE_DIR}/deps/llama.cpp/ggml/src
+            ${CMAKE_CURRENT_SOURCE_DIR}/deps/llama.cpp/ggml/src/ggml-cuda)
+        target_link_libraries(test_luce_lutvq_gpu PRIVATE
+            ggml ggml-base ${LUCE_GGML_BACKEND_TARGET})
+        if(LUCE_GPU_BACKEND STREQUAL "cuda")
+            find_package(CUDAToolkit REQUIRED)
+            target_link_libraries(test_luce_lutvq_gpu PRIVATE CUDA::cudart)
+        else()
+            target_link_libraries(test_luce_lutvq_gpu PRIVATE hip::host)
+        endif()
+        list(APPEND _raw_unit_test_targets test_luce_lutvq_gpu)
     endif()
     if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/test/unit/test_rocmfp_mix_glu_fusable.cpp")
         # Pure admission logic on tensor metadata -- no device work, no kernels. Deliberately
@@ -2662,8 +2546,18 @@ if(LUCE_TESTS)
         src/common/vision/mmproj_file.cpp src/common/vision/image_resize.cpp)
     target_include_directories(test_qwen35_image PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
     target_link_libraries(test_qwen35_image PRIVATE ggml ggml-base)
+    add_executable(test_nemochonk_image test/unit/test_nemochonk_image.cpp
+        src/nemochonk/nemochonk_image_prompt.cpp src/nemochonk/nemochonk_vision.cpp
+        src/common/vision/mmproj_file.cpp src/common/vision/image_resize.cpp)
+    target_include_directories(test_nemochonk_image PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
+    target_link_libraries(test_nemochonk_image PRIVATE ggml ggml-base)
+    add_executable(test_muse_glimmer_image test/unit/test_muse_glimmer_image.cpp
+        src/muse_glimmer/muse_glimmer_image_prompt.cpp src/muse_glimmer/muse_glimmer_vision.cpp
+        src/common/vision/image_resize.cpp src/common/vision/mmproj_file.cpp)
+    target_include_directories(test_muse_glimmer_image PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
+    target_link_libraries(test_muse_glimmer_image PRIVATE ggml ggml-base)
     list(APPEND _raw_unit_test_targets test_image_input test_image_resize test_gpu_page_pool
-        test_qwen35_image)
+        test_qwen35_image test_nemochonk_image)
 
     # DS4V image units: each test builds only the unit it covers.
     foreach(_ds4v_unit assembly integration policy prompt)
@@ -2879,6 +2773,7 @@ if(LUCE_TESTS)
             test/unit/test_moe_hybrid_storage.cpp
             test/unit/test_meta_buffer_oom.cpp
             test/unit/test_tensor_file_reader.cpp
+            test/unit/test_lora.cpp
             test/unit/test_context_prune.cpp)
         # Swap groups are POSIX only (flock, kill, sockets).
         if(NOT WIN32)
@@ -3123,7 +3018,6 @@ if(LUCE_TESTS)
         test_cluster_unit
         test_qwen35_tensor_parallel
         test_capture_safe_copies
-        test_flashprefill_kernels
         test_cuda_comm_api
         test_mmq_streamk_iq4_xs
         test_rms_norm_hip
@@ -3135,6 +3029,8 @@ if(LUCE_TESTS)
         test_rocmfp3_mix_registry
         test_rocmfp_mix_slice_matvec
         test_rocmfp_mix_gateup_glu
+        test_luce_lutvq_host
+        test_luce_lutvq_gpu
         test_rocmfp_mix_glu_fusable
         test_cuda_copy_batch
         test_qn_split_fusions

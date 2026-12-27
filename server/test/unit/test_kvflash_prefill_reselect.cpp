@@ -20,21 +20,21 @@ std::vector<float> ramp(int n) { std::vector<float> s((size_t)n); for (int i = 0
 TEST_CASE(KvflashPrefillReselectFixture, modes_one_to_three_are_off) {
     std::string why;
     for (int m : {1, 2, 3, 6, -1, 100}) {
-        CHECK(kvflash_reselect_mode(m, true, "exact", &why) == 0);
-        CHECK(kvflash_reselect_mode(m, true, "pflash2", &why) == 0);
+        CHECK(kvflash_reselect_mode(m, true, &why) == 0);
+        CHECK(kvflash_reselect_mode(m, true, &why) == 0);
     }
-    CHECK(kvflash_reselect_mode(0, true, "exact", &why) == 0);
-    CHECK(kvflash_reselect_mode(5, true, nullptr, &why) == 5);
+    CHECK(kvflash_reselect_mode(0, true, &why) == 0);
+    CHECK(kvflash_reselect_mode(5, true, &why) == 5);
     CHECK(why.empty());
-    CHECK(kvflash_reselect_mode(5, false, nullptr, &why) == 0);
+    CHECK(kvflash_reselect_mode(5, false, &why) == 0);
 }
 TEST_CASE(KvflashPrefillReselectFixture, mode_four_is_retired_and_mode_five_active) {
     std::string why;
-    CHECK(kvflash_reselect_mode(4, true, "exact", &why) == 0);
+    CHECK(kvflash_reselect_mode(4, true, &why) == 0);
     CHECK(!why.empty());
-    CHECK(kvflash_reselect_mode(4, false, "exact", &why) == 0);
+    CHECK(kvflash_reselect_mode(4, false, &why) == 0);
     CHECK(why.empty());
-    CHECK(kvflash_reselect_mode(5, true, nullptr, &why) == 5);
+    CHECK(kvflash_reselect_mode(5, true, &why) == 5);
     CHECK(why.empty());
 }
 

@@ -16,6 +16,7 @@
 #include "socket_handle.h"
 #include "client_send_buffer.h"
 #include "common/model_backend.h"
+#include "common/lora_spec.h"
 #include "common/batching/paged_kv_offload.h"
 #include "common/output_constraint.h"
 #include "common/spec_acceptance.h"
@@ -224,6 +225,10 @@ struct ServerConfig {
     // The bare end-of-thinking marker, used as BudgetHook.marker_token_ids
     // so the hook stops once the model closes thinking on its own.
     std::vector<int32_t> think_marker_token_ids;
+    // The opening thinking marker (e.g. `[THINK]` for NemoChonk), forwarded
+    // into BudgetHook.open_token_ids when the prompt did not start inside an
+    // open thinking block.
+    std::vector<int32_t> think_open_token_ids;
 
     // Phase-1 budgets per `reasoning.effort` tier (spec §4.2). Selected
     // by the request parser when `reasoning.effort` is present. Each
@@ -282,7 +287,13 @@ struct ServerConfig {
     std::string arch;                  // detected model arch (qwen35/36, laguna, gemma4, ...)
     std::string model_path;            // bargs.model_path
     std::string draft_path;            // bargs.draft_path (empty if no draft)
+    std::vector<LoraAdapterSpec> loras; // active --lora adapters (empty if none)
+    std::vector<std::array<uint8_t, 20>> lora_digests; // startup SHA-1 digests from backend
     std::string ple_path;              // bargs.ple_path (empty if embedded in model shards)
+    std::string ds4_router_bias_path;       // effective --ds4-router-bias path (affects KV state)
+    std::string ds4_protected_experts_path; // effective --ds4-protected-experts path (affects KV state)
+    // Backend-pinned canonical SHA-1 digest of immutable DS4 routing adjustments.
+    std::optional<std::array<uint8_t, 20>> ds4_routing_digest;
     std::string tokenizer_id;          // tokenizer name from GGUF metadata (best-effort)
     std::string kv_cache_k;            // effective KV K type ("q4_0", "tq3_0", "f16", ...)
     std::string kv_cache_v;            // effective KV V type
@@ -291,7 +302,8 @@ struct ServerConfig {
     int         ddtree_budget       = 0;
     bool        speculative_enabled = false;
     bool        image_input_enabled = false;
-    size_t      max_request_images = MAX_REQUEST_IMAGES;
+    // Maximum images accepted in one request (--max-request-images; 0 = unlimited).
+    size_t      max_request_images  = MAX_REQUEST_IMAGES;
     bool        target_sharding     = false;
     // Prefill chunk size (bargs.chunk). Exposed at /props.runtime.chunk so
     // bench/snapshot tooling can capture the full server config — needed
@@ -317,10 +329,16 @@ struct ServerConfig {
     // this many times is going round in circles (BudgetHook::loop_repeats)
     // and is closed like an exhausted thinking budget: greedy decoding
     // otherwise rewrites the same draft until the budget runs out. The
-    // single-slot decoders do not read it. Off (zero) by default: like vLLM
+    // continuous-batching scheduler sets it on the hook; single-slot
+    // decoders that build a ThinkingBudget from the request budget_hook
+    // (e.g. Muse Glimmer) read it too. Off (zero) by default: like vLLM
     // and SGLang, the server does not rewrite what the model generates
     // unless asked to.
     int thinking_loop_repeats = 0;
+    // Thermal hint for the box fan controller: GET /v1/lucebox/thermal is
+    // always served; the file writer runs only when a path is set.
+    std::string thermal_hint_file;
+    int thermal_hint_interval_ms = 1000;
     // Auto resolves after all models load, before workers start. Zero disables.
     size_t decode_kv_offload_bytes = luce::common::kAutoKvOffloadBytes;
 
@@ -671,6 +689,10 @@ struct ParsedRequest {
     // overrides. Bare chat-template toggles remain renderer-only. When true,
     // the response includes a `finish_details` block.
     bool                      thinking_opt_in = false;
+    // True when thinking was disabled on a native codec that cannot suppress
+    // thinking (e.g. NemoChonk): keeps the force-close guard active without
+    // capping total output below max_output.
+    bool                      thinking_unbounded_total = false;
     // True when apply_request_reasoning applied config.default_reasoning_effort.
     bool                      default_reasoning_applied = false;
     // Per-request thinking-budget envelope (spec §4). Populated from
@@ -729,9 +751,14 @@ inline int usage_prompt_tokens(const ParsedRequest & req) {
 // mode, else --prefix-cache-max-mib, with auto sized from the backend's
 // snapshot at full context.
 struct PrefixCacheBudget {
-    size_t bytes = 0;         // 0 = unlimited
+    size_t bytes = 0;         // 0 with bounded=false => unlimited; 0 with bounded=true => strictly 0 bytes
     bool automatic = false;   // sized by auto
     bool sized = true;        // false: the backend cannot size snapshots
+    bool bounded = false;     // true when a finite resident limit (including 0) applies
+    // Pre-allowance configured or auto ceiling so reinstatement can recover
+    // up to the user/auto budget when backend allowance later increases.
+    size_t uncapped_bytes = 0;
+    bool uncapped_bounded = false;
     std::string error;        // set when an explicit limit cannot apply;
                               // startup rejects that configuration
 };
@@ -771,8 +798,10 @@ void apply_no_thinking_sampler_defaults(const json & body,
 // that into a 400.
 json require_messages_array(const json & body);
 
-// Resolve the supported output-token aliases in precedence order. Only the
-// selected field is parsed, so malformed lower-priority aliases are ignored.
+// Resolve the supported output-token aliases in precedence order. Explicit null
+// fields are treated as unset and fall through to lower-priority aliases or the
+// default. Only the selected non-null field is parsed, so malformed lower-priority
+// aliases are ignored.
 int resolve_max_output_tokens(const json & body, int default_max_tokens);
 int resolve_max_output_tokens_ceiling(
     int default_max_tokens, int complex_problem_max_tokens,
@@ -821,6 +850,11 @@ AgentTurnCacheChoice resolve_agent_turn_cache(
 const std::vector<int32_t> & ppp_tool_prefix_source(
     bool compressed, const std::vector<int32_t> & request_tokens,
     const std::vector<int32_t> & served_tokens);
+
+// Draft prefix for a stalled tool call. A JSON null or non-string function
+// name must not throw; recovery stays on the unnamed "\n<function=" stem so
+// the request can continue. Exposed so unit tests can call it directly.
+std::string build_stall_tool_prefix(const json & tools, const json & tool_choice);
 
 // Build the /props response body. Exposed (non-static) so unit tests
 // can assert on its shape without spinning up a real socket. See
@@ -1081,6 +1115,14 @@ private:
     // Automatic concurrent prefix budget for `slots` checkpoints of `per_checkpoint` bytes.
     size_t concurrent_prefix_budget(size_t per_checkpoint, int slots) const;
 
+    // Thermal hint (seconds of full-power work ahead) from the live status and
+    // the request queue (aggregated across routed models when models_ is
+    // non-empty); served at GET /v1/lucebox/thermal and, with
+    // --thermal-hint-file, written atomically every thermal_hint_interval_ms.
+    ServerStatus::ThermalHint thermal_hint_single();
+    json thermal_hint_json();
+    void thermal_hint_writer_loop();
+
     // Non-blocking dequeue used for admission polling between decode steps.
     ServerJob * try_dequeue();
     // Bounded prefix-aware dequeue: scans up to `max_scan` queued jobs when at
@@ -1116,6 +1158,7 @@ private:
 
     std::unique_ptr<SseEmitter> make_sse_emitter(
         const ParsedRequest & req, int prompt_tokens);
+    std::vector<int32_t> resolve_think_open_token_ids() const;
 
     // Concurrent-scheduler token delivery and shared response construction.
     // A send buffer keeps slow clients off the shared decode loop.
@@ -1339,6 +1382,7 @@ private:
     std::map<std::string, uint64_t> pflash_unified_counts_;
     nlohmann::json pflash_failure_counters_json() const;
     nlohmann::json pflash_unified_json() const;
+    std::thread                     thermal_hint_thread_;
 
     // ── Residency: releasing and reinstating the model's GPUs (residency.cpp) ──
     // An operation queued by a client thread and run by the serving thread
@@ -1377,12 +1421,13 @@ private:
         return residency_head_ != nullptr || residency_released_.load(std::memory_order_acquire);
     }
     void fail_unstarted_job(ServerJob * job, const std::string & message);
-    // In a swap group, the automatic RAM prefix budget follows the memory
-    // available now (peers on an integrated GPU take system memory after this
-    // server sized its budget at start-up); never above its start-up size.
+    // Keep the RAM prefix budget within both swap-group memory availability and
+    // any finite backend snapshot allowance (even in standalone serving).
     void rebudget_prefix_cache();
-    size_t prefix_budget_cap_ = 0;       // the budget as sized without the group (start-up, or the scheduler's)
+    size_t prefix_budget_cap_ = 0;       // the budget as sized without the group / allowance (start-up, or the scheduler's)
+    bool prefix_budget_cap_bounded_ = false;
     size_t prefix_budget_applied_ = 0;   // the last budget rebudget_prefix_cache() set
+    bool prefix_budget_applied_bounded_ = false;
 
     // Active client thread tracking.
     std::atomic<int>                active_clients_{0};

@@ -268,6 +268,30 @@ struct MoeSpecBufferPolicy {
     // rollback buffers. Above that ceiling, only Slot 0 retains full solo MTP
     // (saving ~8-9 GiB of discrete VRAM at 256K x 10 slots).
     static constexpr int kDefaultMaxAllSlotMtp = 4;
+    static constexpr uint64_t kHighVramAllSlotMtpBytes = uint64_t(64) << 30;
+    static constexpr uint64_t kVerifyWsCacheMinVramBytes = uint64_t(24) << 30;
+    static constexpr int kDefaultVerifyWsCache = 4;
+
+    static int all_slot_mtp_ceiling(uint64_t dev_total_bytes,
+                                    int max_batched_slots) {
+        const int cap = std::max(1, max_batched_slots);
+        if (dev_total_bytes >= kHighVramAllSlotMtpBytes) return cap;
+        return std::min(kDefaultMaxAllSlotMtp, cap);
+    }
+
+    // Number of retained batched-verify workspaces to keep hot (LRU across
+    // active concurrency shapes so fluctuating B=4<->3<->2<->1 avoids graph
+    // rebuild + HIP/CUDA graph recapture stalls). Defaults to 1 on <24 GiB
+    // devices to preserve VRAM fit, and up to 4 on >=24 GiB GPUs (R9700 32G,
+    // Strix Halo UMA, H100/H200).
+    static int verify_workspace_cache_cap(uint64_t dev_total_bytes,
+                                          int max_slots) {
+        if (max_slots <= 1) return 1;
+        if (dev_total_bytes >= kVerifyWsCacheMinVramBytes) {
+            return std::min(kDefaultVerifyWsCache, std::max(1, max_slots));
+        }
+        return 1;
+    }
 
     static bool slot_keeps_mtp(int slot,
                                int max_concurrency,

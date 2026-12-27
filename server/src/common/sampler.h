@@ -26,6 +26,7 @@ struct SamplerCfg {
     float    temp       = 0.0f;
     float    top_p      = 1.0f;
     int      top_k      = 0;
+    float    min_p      = 0.0f;     // min-p relative probability floor (0 disables)
     float    rep_pen    = 1.0f;     // multiplicative repetition penalty (HF-style)
     int      rep_window = 256;
     uint64_t seed       = 0;
@@ -53,8 +54,8 @@ struct SamplerCfg {
     // or a grammar). Backends should use CPU sample_logits() path when this
     // returns true.
     bool needs_logit_processing() const {
-        return temp > 0.0f || rep_pen > 1.0f || freq_pen != 0.0f || pres_pen != 0.0f ||
-               constraint != nullptr;
+        return temp > 0.0f || rep_pen > 1.0f || freq_pen != 0.0f ||
+               pres_pen != 0.0f || constraint != nullptr;
     }
 
     // Greedy decoding whose only logit processing is a grammar: the token at

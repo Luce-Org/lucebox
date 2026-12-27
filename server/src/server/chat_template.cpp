@@ -19,6 +19,12 @@
 
 namespace luce::common {
 
+// Chat Completions' "developer" is the system role under its newer name. The
+// chat codecs and the Jinja path read it that way; so do the renderers here.
+static bool is_system_role(const std::string & role) {
+    return role == "system" || role == "developer";
+}
+
 // Appends "<available_tools>\n{tool}\n...</available_tools>\n\n" to result.
 // Each tool is pretty-printed as compact JSON; falls back to the raw
 // tools_json string if parsing fails.
@@ -42,6 +48,10 @@ nlohmann::ordered_json openai_tool_definitions(nlohmann::ordered_json tools) {
     if (!tools.is_array()) return tools;
     for (auto & tool : tools) {
         if (!tool.is_object()) continue;
+        // Namespaces group member functions under `tools`; normalizing them
+        // into a single `function` entry would hide the members from
+        // renderers that expand namespaces (e.g. Muse Glimmer).
+        if (tool.value("type", std::string()) == "namespace") continue;
         if (!tool.contains("function") && tool.contains("name")) {
             auto function = std::move(tool);
             function.erase("type");
@@ -68,6 +78,14 @@ nlohmann::ordered_json openai_tool_definitions(nlohmann::ordered_json tools) {
 std::string qwen4exp_template_effort(const std::string & effort) {
     if (effort.empty() || effort == "low" || effort == "medium") return effort;
     return "xhigh";
+}
+
+std::string nemochonk_template_effort(const std::string & effort) {
+    if (effort == "high") return "high";
+    if (effort == "max" || effort == "x-high" || effort == "xhigh") return "max";
+    if (effort.empty()) return "high";  // upstream model card default is high
+    // low, minimal, medium -> low
+    return "low";
 }
 
 // Python's repr(float), which json.dumps writes: the shortest digits that
@@ -273,10 +291,19 @@ static void append_gemma_schema(std::string & out, const nlohmann::json & schema
 
 static void append_gemma_tools(std::string & out, const std::string & tools_json) {
     const auto tools = nlohmann::json::parse(tools_json);
+    if (!tools.is_array()) return;
     for (const auto & tool : tools) {
-        const auto & function = tool.contains("function") ? tool["function"] : tool;
+        if (!tool.is_object()) continue;
+        const auto fn_it = tool.find("function");
+        const auto & function = fn_it != tool.end() ? *fn_it : tool;
+        if (!function.is_object()) continue;
+        const auto name_it = function.find("name");
+        if (name_it == function.end() || !name_it->is_string() ||
+            name_it->get_ref<const std::string &>().empty()) {
+            continue;
+        }
         out += "<|tool>declaration:";
-        out += function.at("name").get_ref<const std::string &>();
+        out += name_it->get_ref<const std::string &>();
         out += "{description:";
         const auto description = function.find("description");
         if (description != function.end() && description->is_string()) {
@@ -334,7 +361,7 @@ std::string render_chat_template(
         // AntLing's shipped Bailing V3 template. The system turn is always
         // present because it carries the model's thinking-mode directive.
         const bool has_system =
-            !messages.empty() && messages[0].role == "system";
+            !messages.empty() && is_system_role(messages[0].role);
         const std::string system_content = has_system
             ? messages[0].content : std::string();
         const char * thinking_option = enable_thinking ? "on" : "off";
@@ -398,7 +425,7 @@ std::string render_chat_template(
                 result += "<role>HUMAN</role>";
                 result += msg.content;
                 result += "<|role_end|>";
-            } else if (msg.role == "system") {
+            } else if (is_system_role(msg.role)) {
                 result += "<role>SYSTEM</role>";
                 result += msg.content;
                 result += "<|role_end|>";
@@ -468,7 +495,7 @@ std::string render_chat_template(
         result = "〈|EOS|〉";
 
         const bool has_system =
-            !messages.empty() && messages[0].role == "system";
+            !messages.empty() && is_system_role(messages[0].role);
         const std::string system_content = has_system
             ? messages[0].content
             : DEFAULT_SYSTEM;
@@ -531,7 +558,7 @@ std::string render_chat_template(
                 result += "<tool_response>\n";
                 result += msg.content;
                 result += "\n</tool_response>\n";
-            } else if (msg.role == "system") {
+            } else if (is_system_role(msg.role)) {
                 // Additional system messages beyond the first
                 result += "<system>\n";
                 result += msg.content;

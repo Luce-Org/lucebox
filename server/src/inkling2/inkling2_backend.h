@@ -12,6 +12,7 @@
 #pragma once
 
 #include "common/adaptive_spec_width.h"
+#include "common/lora_spec.h"
 #include "common/model_backend.h"
 #include "pflash/pflash_drafter.h"
 #include "placement/placement_config.h"
@@ -43,6 +44,7 @@ struct Inkling2BackendConfig {
     int                         pflash_gpu = -1;
     size_t                      pflash_bytes = 0;
     size_t                      pflash_bytes_per_token = 0;
+    std::vector<LoraAdapterSpec> loras;
 };
 
 struct Inkling2Snapshot {
@@ -72,6 +74,9 @@ public:
 
     // ModelBackend interface
     void print_ready_banner() const override;
+    std::vector<std::array<uint8_t, 20>> lora_content_digests() const override {
+        return lora_digests_;
+    }
     int prefill_chunk_size() const override { return chunk_; }
     int context_limit() const override { return cache_.max_ctx; }
 
@@ -123,6 +128,7 @@ private:
     ggml_backend_t        expert_backend_ = nullptr;
     ggml_backend_t        snap_backend_   = nullptr;
     Inkling2Weights       weights_;
+    std::vector<std::array<uint8_t, 20>> lora_digests_;
     Inkling2Cache         cache_;
     std::unique_ptr<BatchEngine> seq_engine_;
     int                   chunk_          = 512;

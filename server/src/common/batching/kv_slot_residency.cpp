@@ -1,4 +1,5 @@
 #include "common/batching/kv_slot_residency.h"
+#include "common/kvflash_paged_transfer_cuda.h"
 
 #include <algorithm>
 #include <cstdio>
@@ -275,6 +276,8 @@ bool KvSlotResidency::transfer_chunks(
         return true;
     }
     if (!fallback) return false;
+    // PinnedTransfer d2h/h2d return void: ggml aborts on a failed copy, so there
+    // is no per-chunk result to check and no silent-corruption path here.
     auto xfer = transfer_.scope(backend_);
     const size_t bpc = (size_t)blocks_per_chunk_;
     for (size_t c = 0; c < host_chunks.size(); ++c) {
@@ -400,12 +403,16 @@ void KvSlotResidency::clear(int slot) {
     slots_[(size_t)slot] = SlotState{};
 }
 
-void KvSlotResidency::detach_tensors() {
+bool KvSlotResidency::detach_tensors() {
     for (int s = 0; s < (int)slots_.size(); ++s) clear(s);
     free_k2_device();
+    if (k2_ws_poisoned_) {
+        return false;
+    }
     tensors_.clear();
     backend_ = nullptr;
     chunk_bytes_ = 0;
+    return true;
 }
 
 void KvSlotResidency::rebind_tensors(

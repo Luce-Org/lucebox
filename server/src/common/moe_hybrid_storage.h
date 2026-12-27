@@ -111,6 +111,11 @@ struct MoeHybridLayerStorage {
     // before the owners run, which the evaluators then skip.
     std::vector<uint8_t> foreign_by_global;
     bool foreign_routes = false;
+    // Small batches (decode, verify) send -1 for the routes an owner does not
+    // hold, which the GPU kernels skip, instead of running another expert at
+    // weight 0. Set on the ranks of a dense-owner cluster, whose owners are
+    // all GPUs: without it every owner pays for every token's whole route set.
+    bool skip_unowned_routes = false;
     bool is_streamed(int global_expert) const {
         if (global_expert < 0 || (size_t) global_expert >= hot_local_by_global.size() ||
             hot_local_by_global[(size_t) global_expert] >= 0) {

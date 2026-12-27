@@ -70,4 +70,30 @@ bool geometric_select_dflash2_chains_cuda(
     int32_t * out_draft_tokens,
     void * stream = nullptr);
 
+
+// Device-side DFlash2 conditional tree-score extraction for DDTree (1 lane).
+// Runs top-K on d_logits [n_cand, vocab] F32, then computes normalized log-probs:
+//   out_root_lp[K]                   for pos=0 conditioned on last_tok
+//   out_cond_lp[(n_cand-1)*K*K]      for pos=1..n_cand-1 conditioned on d_ids[pos-1, p]
+// Copies back only ~16 KB in one async D2H + sync.
+bool geometric_extract_dflash2_tree_scores_cuda(
+    const void * d_logits,
+    const void * d_hproj,
+    const void * d_pred_cb,
+    const void * d_succ_cb,
+    DFlash2CodebookDtype pred_dtype,
+    DFlash2CodebookDtype succ_dtype,
+    int q_len,
+    int vocab,
+    int codebook_vocab,
+    int rank,
+    int K,
+    int32_t last_tok,
+    float logit_temp,
+    float score_temp,
+    int32_t * out_ids,
+    float * out_root_lp,
+    float * out_cond_lp,
+    void * stream = nullptr);
+
 }  // namespace luce::common

@@ -6,6 +6,7 @@
 #include "paged_attention_config.h"
 
 #include <climits>
+#include <cmath>
 
 namespace luce::common {
 
@@ -80,27 +81,69 @@ std::string check_feature_compatibility(
     // path; Qwen3.5/3.8 and Qwen4Exp share the Qwen3VL vision tower.
     const bool deepseek_vision = arch_is_deepseek4_family(arch);
     const bool qwen_vision = (arch == "qwen35" || arch == "qwen4exp");
+    const bool nemochonk_vision = arch == "nemochonk";
+    const bool muse_glimmer_vision = (arch == "muse_glimmer" || arch == "muse-glimmer");
     if (args.mmproj_path.has_value()) {
-        if ((!deepseek_vision && !qwen_vision) || args.device.is_layer_split() ||
+        if ((!deepseek_vision && !qwen_vision && !nemochonk_vision && !muse_glimmer_vision) ||
+            args.device.is_layer_split() ||
             args.device.is_tensor_parallel() || args.remote_target_shard.enabled() ||
             (deepseek_vision && args.max_concurrency != 1 && !args.paged_attention)) {
-            return "--mmproj requires a local DeepSeek4, Qwen3.5, or Qwen4Exp backend that is not split "
-                   "across GPUs by layer or tensor (DeepSeek4 batching needs --paged-attention)";
+            return "--mmproj requires a local DeepSeek4, Qwen3.5, Qwen4Exp, NemoChonk or MuseGlimmer backend that is not "
+                   "split across GPUs by layer or tensor (DeepSeek4 batching needs --paged-attention)";
         }
         if (deepseek_vision && target_backend != PlacementBackend::Hip) {
             return "--mmproj with DeepSeek4 requires a HIP backend";
         }
+        // qwen4exp's concurrent engine routes image requests through their
+        // own cold AR slot path (no batched image payload), so any supported
+        // slot count is accepted here; --mmproj-device stays DeepSeek/NemoChonk.
     }
     if (args.mmproj_device.has_value()) {
-        if (!args.mmproj_path.has_value() || !deepseek_vision ||
+        if (!args.mmproj_path.has_value() ||
+            (!deepseek_vision && !nemochonk_vision && !muse_glimmer_vision) ||
             args.mmproj_device->backend != PlacementBackend::Hip ||
             args.mmproj_device->gpu == args.device.gpu) {
-            return "--mmproj-device needs --mmproj, a DeepSeek4 target, and a HIP GPU "
+            return "--mmproj-device needs --mmproj, a DeepSeek4, NemoChonk or MuseGlimmer target, and a HIP GPU "
                    "other than the target's";
         }
     }
     if (args.ple_path.has_value() && arch != "qwen4exp") {
         return "--ple is only supported for qwen4exp models";
+    }
+
+    // ── LoRA adapters × architecture / placement
+    // Failing fast ensures an operator-requested --lora adapter is never
+    // silently dropped on an unsupported architecture or split placement.
+    if (!args.loras.empty()) {
+        for (const LoraAdapterSpec & spec : args.loras) {
+            if (spec.path.empty()) {
+                return "--lora requires a non-empty adapter path";
+            }
+            if (!std::isfinite(spec.scale)) {
+                return "--lora-scale requires a finite float value";
+            }
+        }
+        if (!arch_supports_lora(arch, /*is_layer_split=*/false)) {
+            std::string supported;
+            for (const ArchCapabilities & caps : kArchCapabilities) {
+                if (caps.lora == FeatureSupport::Never) continue;
+                if (!supported.empty()) supported += ", ";
+                supported += caps.arch;
+            }
+            return "--lora is not supported on architecture '" + arch +
+                   "' (supported: " + supported + ")";
+        }
+        if (args.device.is_tensor_parallel() ||
+            args.remote_target_shard.enabled() ||
+            args.cluster.enabled()) {
+            return "--lora is not supported with tensor-parallel, "
+                   "remote target shard, or cluster placement";
+        }
+        if (args.device.is_layer_split() &&
+            !arch_supports_lora(arch, /*is_layer_split=*/true)) {
+            return "--lora with layer-split placement is not supported on architecture '" +
+                   arch + "'";
+        }
     }
 
     // ── PFlash enablement × drafter model
@@ -235,7 +278,8 @@ std::string check_feature_compatibility(
     }
 
     const bool concurrent_local_chain =
-        arch == "qwen35" && args.paged_attention &&
+        (arch == "qwen35" || arch == "muse_glimmer" || arch == "muse-glimmer") &&
+        args.paged_attention &&
         args.max_concurrency > 1 && args.draft_path.has_value() &&
         !args.ddtree_mode && !args.remote_draft.enabled() &&
         !args.device.is_layer_split() &&
@@ -258,8 +302,8 @@ std::string check_feature_compatibility(
     // instead would hide the memory behavior the flag was chosen for.
     if (args.paged_attention) {
         if (!arch_supports_paged_attention(arch, /*is_layer_split=*/false)) {
-            return "--paged-attention requires a dense Qwen3.5/Qwen3.6 or "
-                   "DeepSeek4 target (architecture '" + arch +
+            return "--paged-attention requires a dense Qwen3.5/Qwen3.6, "
+                   "DeepSeek4, or MuseGlimmer target (architecture '" + arch +
                    "' has no paged decode path)";
         }
         // No rule for "requires a CUDA or HIP build": those are the only two

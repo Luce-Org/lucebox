@@ -146,6 +146,23 @@ LUCE_TARGET=models/Qwen3.6-27B-Q4_K_M.gguf python3 scripts/run.py --prompt "def 
 
 The default draft path is discovered under `models/draft/`. Scripts prefer `dflash-draft-*.gguf`, then any `.gguf`, then `model.safetensors`. Explicit `.gguf` and safetensors drafts still work via `LUCE_DRAFT` / `--draft`; qwen35-compatible targets remain swappable via `LUCE_TARGET` / `--target`.
 
+## Mistral 5 Nano 95B-A7B (NemoChonk)
+
+Mistral 5 Nano (`general.architecture = nemochonk`) runs natively on `luce_server` with auto-discovered `MTP/` speculative decoding, dual-GPU tensor/expert parallelism on an R9700 + Ryzen AI MAX+, 2-slot concurrent serving, and Pixtral vision via `--mmproj`. Official GGUF weights, MTP drafter, and Q8_0 vision projector are hosted at [Lucebox/NemoChonk-Nano-95B-A7B-Preview-GGUF](https://huggingface.co/Lucebox/NemoChonk-Nano-95B-A7B-Preview-GGUF).
+
+```bash
+hf download Lucebox/NemoChonk-Nano-95B-A7B-Preview-GGUF \
+  NemoChonk-Nano-95B-A7B-Preview-MXFP4.gguf \
+  MTP/mtp-NemoChonk-Nano-95B-A7B-Preview-MXFP4.gguf \
+  mmproj-NemoChonk-Nano-95B-A7B-Preview-Q8_0.gguf \
+  --local-dir models/nemochonk
+
+./build/luce_server models/nemochonk/NemoChonk-Nano-95B-A7B-Preview-MXFP4.gguf \
+  --mmproj models/nemochonk/mmproj-NemoChonk-Nano-95B-A7B-Preview-Q8_0.gguf
+```
+
+On a Lucebox (R9700 + Strix Halo) the model card (`share/model_cards/nemochonk-nano-95b-a7b-preview.json`) automatically applies `nemochonk-r9700-strix` (`--target-device hip:0 --expert-device hip:1 --max-ctx 65536`), and `nemochonk-strix` on a Strix Halo-only host. Pass `--profile nemochonk-halo` on a Lucebox to keep the R9700 free.
+
 ## Native C++ HTTP server
 
 `luce_server` serves the same client-facing local API surface used by the
@@ -232,11 +249,11 @@ The command shape is `luce_server <model.gguf> [options]`. The first positional 
 
 Placement order:
 1. A discrete GPU that holds the model alone.
-2. The model's supported multi-GPU technique when the available devices together hold it: DeepSeek V4/V4.1 expert parallel with `--expert-device`, or layer splitting with `--target-devices` for families with a layer-split adapter.
+2. The model's supported multi-GPU technique when the available devices together hold it: expert parallel (`--expert-device`) for DeepSeek V4/V4.1 (streaming overflow experts from storage when needed), Qwen3.8-Flash-Next / Qwen4 (`qwen4exp`), Inkling 2 (`inkling2`/`inkling2_loop`), and Mistral 5 Nano (`nemochonk`), or layer splitting (`--target-devices`) for families with a layer-split adapter.
 3. One available GPU that holds it, discrete first.
 4. For backends with expert offload, the roomiest available GPU.
 
-Otherwise auto stops before loading. It preserves requested single-device features: for example, Qwen paged attention or a vision projector, and Gemma/Laguna speculative decoding, prevent automatic layer splitting. A separately placed DeepSeek vision encoder (`--mmproj-device`) prevents automatic expert parallelism. DeepSeek paged expert parallelism requires a HIP `gfx1201` primary and `gfx1151` secondary. With `--profile`, auto chooses only the device, because a profile is qualified for one topology. On an R9700 + Strix Halo machine, the 91.5 GiB DeepSeek V4 model therefore loads expert parallel on both when both are free, on Strix Halo alone when the R9700 is busy, and not at all when Strix Halo is busy. The expert-parallel choice uses no tuning profile; `--profile ds4-r9700-strix` remains the qualified recipe for that topology.
+Otherwise auto stops before loading. It preserves requested single-device features: for example, Qwen paged attention or a vision projector, and Gemma/Laguna speculative decoding, prevent automatic layer splitting. A separately placed DeepSeek vision encoder (`--mmproj-device`) prevents automatic expert parallelism. DeepSeek paged expert parallelism requires a HIP `gfx1201` primary and `gfx1151` secondary. With an explicit `--profile`, auto chooses only the device, because the profile is qualified for one topology; with an auto-applied default profile, `--target-device auto` leaves out the profile's fixed `--target-device`, `--expert-device`, and `--draft-device` and selects single- or multi-GPU placement from live availability. On an R9700 + Strix Halo machine, the 91.5 GiB DeepSeek V4 model therefore loads expert parallel on both when both are free, on Strix Halo alone when the R9700 is busy, and not at all when Strix Halo is busy. The expert-parallel choice uses no tuning profile unless a default profile applies; `--profile ds4-r9700-strix` remains the qualified recipe for that topology.
 
 With `--target-device auto`, `--draft` and no `--draft-device`, the drafter is loaded on the target's GPU. For a `qwen35` target that auto placed on one GPU, auto first checks that this GPU has enough memory for the model, the drafter and the rollback checkpoints (allocated at the first speculative request). When it does not, and another available GPU has enough memory for the drafter, the drafter is loaded on that GPU and the log reports the choice. This check does not run with `--profile`, a remote drafter, `--paged-attention`, `--pflash` or `--max-concurrency` above 1: there the drafter is loaded on the target's GPU, as before.
 
@@ -244,7 +261,7 @@ Availability is a startup snapshot, not a GPU reservation: near-simultaneous lau
 
 DeepSeek's hybrid hot-expert budget reserves the same headroom floor as its post-load check (1.5 GiB on a discrete primary, 4 GiB on an integrated primary). KV memory remains charged to the primary even when all routed experts run on the secondary. All-cold placement does not require room for a hot expert round.
 
-`--profile <name>` applies a qualified hardware and model configuration. The profiles live in the model cards (`share/model_cards/<model>.json`, field `profiles`): `qwen38-r9700` (Qwen 3.8 27B on an R9700), `qwen38-halo` (Qwen 3.8 27B on the Lucebox's Strix Halo, leaving the R9700 free), `ds4-strix` (DeepSeek V4 on Strix Halo), `ds4-r9700-strix` (DeepSeek V4 with experts split between an R9700 and Strix Halo), `ds41-halo` (DeepSeek V4.1 on an R9700, Strix Halo and an SSD), `ds41-r9700-gorgon` (DeepSeek V4.1 on an R9700 beside a 192 GB Ryzen AI Max+ PRO 495, every expert resident), `ds41-gorgon` (DeepSeek V4.1 fully resident on the 192 GB Ryzen AI Max+ PRO 495 alone; not yet measured on one) and `qwen-next-r9700-strix` (Qwen 3.8 Flash-Next split between an R9700 and Strix Halo). A model served alone gets the first of its card's default profiles whose qualified GPUs come first in device order, with the memory the profile needs: `qwen38-r9700` with an R9700 as `hip:0`; for DeepSeek V4.1, `ds41-r9700-gorgon` with an R9700 as `hip:0` and an iGPU with at least 160 GiB (KFD's figure, the GTT) as `hip:1`, `ds41-gorgon` with such an iGPU as `hip:0`, else `ds41-halo` with an R9700 and Strix Halo. `--profile none` turns that off. Flags on the command line replace the profile's value, `--no-<flag>` leaves a profile flag out (for example `--no-peer-access`), and environment variables that are already set keep theirs. The startup log lists what the profile applied, and `luce_server --list-devices <model.gguf>` names the default profile that would apply.
+`--profile <name>` applies a qualified hardware and model configuration. The profiles live in the model cards (`share/model_cards/<model>.json`, field `profiles`): `qwen38-r9700` (Qwen 3.8 27B on an R9700), `qwen38-halo` (Qwen 3.8 27B on the Lucebox's Strix Halo, leaving the R9700 free), `ds4-strix` (DeepSeek V4 on Strix Halo), `ds4-r9700-strix` (DeepSeek V4 with experts split between an R9700 and Strix Halo), `ds41-halo` (DeepSeek V4.1 on an R9700, Strix Halo and an SSD), `ds41-r9700-gorgon` (DeepSeek V4.1 on an R9700 beside a 192 GB Ryzen AI Max+ PRO 495, every expert resident), `ds41-gorgon` (DeepSeek V4.1 fully resident on the 192 GB Ryzen AI Max+ PRO 495 alone; not yet measured on one) and `qwen-next-r9700-strix` (Qwen 3.8 Flash-Next split between an R9700 and Strix Halo), plus `nemochonk-r9700-strix`, `nemochonk-strix`, and `nemochonk-halo` (Mistral 5 Nano 95B-A7B on an R9700 + Strix Halo or Strix Halo alone). A model served alone gets the first of its card's default profiles whose qualified GPUs come first in device order, with the memory the profile needs: `qwen38-r9700` with an R9700 as `hip:0`; for DeepSeek V4.1, `ds41-r9700-gorgon` with an R9700 as `hip:0` and an iGPU with at least 160 GiB (KFD's figure, the GTT) as `hip:1`, `ds41-gorgon` with such an iGPU as `hip:0`, else `ds41-halo` with an R9700 and Strix Halo. `--profile none` turns that off. Flags on the command line replace the profile's value, `--no-<flag>` leaves a profile flag out (for example `--no-peer-access`), and environment variables that are already set keep theirs. The startup log lists what the profile applied, and `luce_server --list-devices <model.gguf>` names the default profile that would apply.
 
 ### Core server
 
@@ -258,8 +275,10 @@ DeepSeek's hybrid hot-expert budget reserves the same headroom floor as its post
 | `--default-max-tokens <N>` | model card or `16000` | Output cap when a request omits a token limit. |
 | `--model-name <name>` | `luce` | API alias returned by `/v1/models` and responses. It does not change the loaded weights. |
 | `--chat-template-file <path>` | model default | Jinja chat-template override. |
-| `--chat-codec <name>` | the model card's codec, else the arch's | Renders the model's official chat template to tokens: `qwen3.8` (Qwen3.8 27B and Flash-Next), `qwen3.6` (Qwen3.6 27B and 35B-A3B), `qwen3.5` (Qwen3.5 27B and 35B-A3B, the `qwen35`/`qwen35moe` default without a card), `deepseek4.1` (DeepSeek V4.1 Flash), `deepseek4` (DeepSeek V4 Flash). `test/chat_golden` checks them against the official templates and lists the deliberate differences: control-token text in a message stays text, and Qwen3.5 keeps earlier thinking unless the request sets `preserve_thinking: false`. `none` uses the arch's built-in renderer, which only Gemma 4, Laguna and BailingMoE3 have; the Qwen and DeepSeek archs render with a codec or `--chat-template-file`. |
+| `--chat-codec <name>` | the model card's codec, else the arch's | Renders the model's official chat template to tokens: `qwen4` (Qwen4-35B-A3B), `qwen3.8` (Qwen3.8 27B and Flash-Next), `qwen3.6` (Qwen3.6 27B and 35B-A3B), `qwen3.5` (Qwen3.5 27B and 35B-A3B, the `qwen35`/`qwen35moe` default without a card), `deepseek4.1` (DeepSeek V4.1 Flash), `deepseek4` (DeepSeek V4 Flash), `inkling2` (Inkling 2), `nemochonk` (Mistral 5 Nano / NemoChonk). `test/chat_golden` checks them against the official templates and lists the deliberate differences: control-token text in a message stays text, and Qwen3.5 keeps earlier thinking unless the request sets `preserve_thinking: false`. `none` uses the arch's built-in renderer, which only Gemma 4, Laguna and BailingMoE3 have; the other archs render with a codec or `--chat-template-file`. |
 | `--no-cors` | CORS enabled | Disable CORS headers. |
+| `--thermal-hint-file <path>` | off | Write the engine's thermal hint (seconds of full-power work ahead, phase, queue, rates) to `<path>` for the box fan controller. Also served at `GET /v1/lucebox/thermal`. |
+| `--thermal-hint-interval-ms <N>` | `1000` | Thermal hint write period, 100 through 10000 ms. |
 
 ### Speculative decode
 
@@ -286,7 +305,7 @@ DeepSeek's hybrid hot-expert budget reserves the same headroom floor as its post
 |---|---|---|
 | `--target-device <backend:gpu\|auto>` | `auto:0` or `LUCE_TARGET_DEVICE` | Place the target on a CUDA or HIP device. `auto` uses available free memory and the model's supported topology, preserving requested features; see the placement policy above. |
 | `--draft-device <backend:gpu>` | `auto:0` | Place the draft on a CUDA or HIP device. DeepSeek V4 and `--target-device auto` default to the target GPU; auto chooses another GPU for the drafter when the target GPU does not have enough memory (see above). |
-| `--expert-device <backend:gpu>` | none | DeepSeek V4: keep dense work and hot experts on the target and run the remaining routed experts on this GPU in the same process. |
+| `--expert-device <backend:gpu>` | none | DeepSeek V4/V4.1, Qwen3.8-Flash-Next / Qwen4 (`qwen4exp`), Inkling 2, and NemoChonk (`nemochonk`): keep dense work on the target and run routed experts (and overflow KV cache where supported) on this GPU in the same process. |
 | `--target-devices <list>` | one device | Select multiple target devices, such as `cuda:0,cuda:1`. |
 | `--target-split-mode layer\|tensor` | `layer` | Select the multi-GPU target strategy. |
 | `--target-layer-split <weights>` | none | Optional layer-split weights. |
@@ -462,8 +481,7 @@ With a Qwen3.5-0.8B drafter, PFlash runs blocks 0–15 with F16 drafter KV and
 scores the context with block 15's NoPE Q/K projections through the trained
 head (`PFLASH_SCORING_HEAD_GGUF`, schema `qwen3_5_0_8b_nope_qk_mass_v1`). Its
 262K native context covers very long inputs. The Qwen3.5 attention runs dense
-(`ggml_flash_attn_ext`); the block-sparse FlashPrefill kernels still dispatch
-head dimension 128 only.
+(`ggml_flash_attn_ext`).
 
 The scorer query of a chat is the prompt's last token: the end of the
 generation prompt, where the model starts answering, having read the whole
@@ -846,19 +864,18 @@ tokens) is the path to bring code recall to the same ratio as prose.
 git clone --recurse-submodules https://github.com/Luce-Org/lucebox.git
 cd lucebox/server
 
-# Build (CUDA 12+, CMake 3.21+, sm_60+ GPU including Pascal; CUDA 13+ required for Jetson AGX Thor sm_110)
+# Build (CUDA 12+, CMake 3.21+, sm_70+ GPU; CUDA 13+ required for Jetson AGX Thor sm_110)
 # Pass -DCMAKE_CUDA_ARCHITECTURES matching your GPU. Common values:
-#   60;61 = Pascal P100/P40 (scalar flashprefill fallback, no WMMA)
-#   70 = V100 (F16 WMMA kernels, BF16 draft → FP16 at load)
-#   75 = 2080 Ti (F16 WMMA kernels, auto-converts BF16 draft → FP16 at load)
-#   86 = RTX 3090 / A40 (native BF16 WMMA)
+#   60;61 = Pascal P100/P40 (no WMMA; pass explicitly via -DLUCE_USER_CUDA_ARCHITECTURES)
+#   70 = V100 (BF16 draft → FP16 at load)
+#   75 = 2080 Ti (auto-converts BF16 draft → FP16 at load)
+#   86 = RTX 3090 / A40 (native BF16)
 #   89 = RTX 4090
 #   90 = H100
 #   120 = Blackwell / DGX Spark
 #   110 = Jetson AGX Thor (CUDA 13+)
-# Omitting the flag falls back to the CMake-set default ("60;61;62;70;75;86"),
-# which compiles Pascal (scalar), Volta/Turing (F16 WMMA), and Ampere+ (BF16 WMMA)
-# flashprefill paths.
+# Omitting the flag falls back to the CMake-set default ("70;75;86", plus
+# 120/121/110 when supported by nvcc).
 cmake -B build -S . -DCMAKE_BUILD_TYPE=Release -DCMAKE_CUDA_ARCHITECTURES=86
 cmake --build build --target test_dflash luce_server -j
 
@@ -889,7 +906,7 @@ LUCE_KV_TQ3=1 LUCE_PREFILL_UBATCH=16 \
   --fast-rollback --ddtree --ddtree-budget=16 --max-ctx=4096   # align_up(prompt + n_gen + 64, 256); raise up to 262144 for long prompts
 ```
 
-**Requirements:** NVIDIA sm_60+ GPU (Pascal P40 24GB, V100 32GB, 2080 Ti, 3090, A10, A40, 4090) or Jetson AGX Thor sm_110, CUDA 12+ (CUDA 13+ required for Thor), 22+ GB VRAM, ~80 GB disk. Pascal GPUs use the scalar flashprefill fallback (no WMMA); P100 (12/16 GB) cannot fit the 27B target + draft under the 22 GB minimum. On Volta (SM 7.0) and Turing (SM 7.5), BF16 draft weights are auto-converted to FP16 at load time for tensor core acceleration.
+**Requirements:** NVIDIA sm_60+ GPU (Pascal P40 24GB, V100 32GB, 2080 Ti, 3090, A10, A40, 4090) or Jetson AGX Thor sm_110, CUDA 12+ (CUDA 13+ required for Thor), 22+ GB VRAM, ~80 GB disk. P100 (12/16 GB) cannot fit the 27B target + draft under the 22 GB minimum. On Volta (SM 7.0) and Turing (SM 7.5), BF16 draft weights are auto-converted to FP16 at load time for tensor core acceleration.
 
 ### Verify your target
 
@@ -961,12 +978,9 @@ sudo apt-get install hipblas-dev hipcub-dev rocblas-dev rocprim-dev rocwmma-dev
 cmake -B build -S . \
   -DCMAKE_BUILD_TYPE=Release \
   -DLUCE_GPU_BACKEND=hip \
-  -DLUCE_HIP_ARCHITECTURES=gfx1151 \
-  -DLUCE_HIP_SM80_EQUIV=ON
+  -DLUCE_HIP_ARCHITECTURES=gfx1151
 cmake --build build --target test_dflash -j
 ```
-
-`LUCE_HIP_SM80_EQUIV=ON` enables the rocWMMA Phase 2 flashprefill kernels (path that delivers the prefill speedup). `OFF` falls back to ggml's `flash_attn_ext` (slower but no rocwmma headers needed). With `SM80_EQUIV=ON` the build also produces `test_flashprefill_kernels` (HIP) — run it on your card to validate the rocWMMA kernels numerically (`HIP_VISIBLE_DEVICES=<gpu> ./build/test_flashprefill_kernels`).
 
 **Per-arch DDTree tuning:** `gfx1151` (Strix Halo iGPU, bandwidth-bound on LPDDR5X) peaks at `--ddtree-budget=22`. `gfx1100` (7900 XTX, GDDR6) prefers `budget=8` per the [PR #156 cross-arch perf plan](https://github.com/Luce-Org/lucebox-hub/pull/156). `gfx1201` (RDNA4 / R9700, GDDR6) prefers `budget=22` (`budget=8` is a ~9% regression). Run `scripts/bench_he.py --ddtree-budget N` to verify on your card.
 
@@ -974,7 +988,7 @@ cmake --build build --target test_dflash -j
 
 **Drafter recipe for max decode:** target = Qwen3.5-27B Q4_K_M, drafter = same gen quantized to Q8_0 via `server/scripts/quantize_draft_q8.py`. For the unsloth Qwen3.6 target, pass `--qwen36-swa` when creating the Q8_0 draft so its GGUF embeds the required 2048-token, 4-of-5-layer sliding-window configuration. Older Qwen3.6 drafts without that metadata still need `LUCE_DRAFT_SWA=2048` at runtime.
 
-See also: [`docs/HIP_PERF_PLAN.md`](docs/HIP_PERF_PLAN.md) (perf sweeps), [`docs/MIXED_BACKEND.md`](docs/MIXED_BACKEND.md) (mixed CUDA+HIP runs).
+See also: [`docs/MIXED_BACKEND.md`](docs/MIXED_BACKEND.md) (mixed CUDA+HIP runs).
 
 ## How it works
 

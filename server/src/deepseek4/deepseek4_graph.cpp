@@ -144,31 +144,58 @@ static int ds4_effective_expert_count(const DeepSeek4Weights & w) {
     return effective;
 }
 
-static size_t ds4_attn_step_meta_size(int n_tokens) {
+static size_t ds4_attn_step_meta_size(int n_tokens, size_t lora_extra_nodes = 0) {
     size_t arena_size = 48 * 1024 * 1024;
     if (n_tokens >= 512) {
         arena_size += (size_t)n_tokens * 32 * 1024;
     }
+    if (lora_extra_nodes > 0) {
+        arena_size += lora_extra_nodes * ggml_tensor_overhead() * 4 +
+                      ggml_graph_overhead_custom(lora_extra_nodes, false);
+    }
     return arena_size;
 }
 
-static size_t ds4_attn_step_graph_size(int n_tokens) {
+static size_t ds4_attn_step_graph_size(int n_tokens, size_t lora_extra_nodes = 0) {
+    size_t base = 1048576;
     if (n_tokens <= 1) {
-        return 2048;
+        base = 2048;
+    } else if (n_tokens <= 512) {
+        base = 32768;
+    } else if (n_tokens <= 1024) {
+        base = 131072;
+    } else if (n_tokens <= 2048) {
+        base = 262144;
+    } else if (n_tokens <= 4096) {
+        base = 524288;
     }
-    if (n_tokens <= 512) {
-        return 32768;
-    }
-    if (n_tokens <= 1024) {
-        return 131072;
-    }
-    if (n_tokens <= 2048) {
-        return 262144;
-    }
-    if (n_tokens <= 4096) {
-        return 524288;
-    }
-    return 1048576;
+    return base + lora_extra_nodes;
+}
+
+static size_t ds4_lora_extra_nodes_layer(const DeepSeek4Weights & w,
+                                         const DeepSeek4Layer & L) {
+    const LoraWeights * lora = w.lora.get();
+    if (!lora || lora->empty()) return 0;
+    return lora_extra_graph_nodes_for(lora, L.attn_q_a) +
+           lora_extra_graph_nodes_for(lora, L.attn_q_b) +
+           lora_extra_graph_nodes_for(lora, L.attn_kv) +
+           lora_extra_graph_nodes_for(lora, L.attn_output_a) * 2 +
+           lora_extra_graph_nodes_for(lora, L.attn_output_b) +
+           lora_extra_graph_nodes_for(lora, L.attn_compressor_kv) +
+           lora_extra_graph_nodes_for(lora, L.attn_compressor_gate) +
+           lora_extra_graph_nodes_for(lora, L.indexer_attn_q_b) +
+           lora_extra_graph_nodes_for(lora, L.indexer_proj) +
+           lora_extra_graph_nodes_for(lora, L.indexer_compressor_kv) +
+           lora_extra_graph_nodes_for(lora, L.indexer_compressor_gate) +
+           lora_extra_graph_nodes_for(lora, L.indexer_k) +
+           lora_extra_graph_nodes_for(lora, L.engram_wkv) +
+           lora_extra_graph_nodes_for(lora, L.ffn_gate_inp) +
+           lora_extra_graph_nodes_for(lora, L.ffn_gate_shexp) +
+           lora_extra_graph_nodes_for(lora, L.ffn_up_shexp) +
+           lora_extra_graph_nodes_for(lora, L.ffn_down_shexp) +
+           lora_extra_graph_nodes_for(lora, L.ffn_gate_exps) +
+           lora_extra_graph_nodes_for(lora, L.ffn_up_exps) +
+           lora_extra_graph_nodes_for(lora, L.ffn_down_exps);
 }
 
 template <typename Fn>
@@ -599,7 +626,8 @@ static bool build_cached_decode_ffn_graph(
         bool hash_routed) {
     out.free();
 
-    const size_t ctx_size = 16 * 1024 * 1024;
+    const size_t lora_extra = ds4_lora_extra_nodes_layer(w, L);
+    const size_t ctx_size = 16 * 1024 * 1024 + lora_extra * ggml_tensor_overhead() * 4;
     ggml_init_params params{};
     params.mem_size = ctx_size;
     params.mem_buffer = nullptr;
@@ -611,7 +639,7 @@ static bool build_cached_decode_ffn_graph(
 
     out.sg.inp_embed = ggml_new_tensor_2d(out.sg.ctx, GGML_TYPE_F32, w.n_embd, n_tokens);
     ggml_set_input(out.sg.inp_embed);
-    out.sg.gf = ggml_new_graph_custom(out.sg.ctx, 2048, false);
+    out.sg.gf = ggml_new_graph_custom(out.sg.ctx, 2048 + lora_extra, false);
 
     ggml_tensor * ffn_normed = build_rms_norm(out.sg.ctx, out.sg.inp_embed, L.ffn_norm, w.rms_eps);
     ggml_tensor * ffn_out = nullptr;
@@ -621,7 +649,7 @@ static bool build_cached_decode_ffn_graph(
         ggml_set_input(out.hash_ids);
 
         ggml_tensor * shared_out = build_shared_ffn(out.sg.ctx, ffn_normed, w, L);
-        ggml_tensor * logits = ggml_mul_mat(out.sg.ctx, L.ffn_gate_inp, ffn_normed);
+        ggml_tensor * logits = lora_mul_mat(out.sg.ctx, w.lora.get(), L.ffn_gate_inp, ffn_normed);
         ggml_tensor * probs = ggml_sqrt(out.sg.ctx, ggml_softplus(out.sg.ctx, logits));
 
         const int n_ff_exp = w.n_ff_exp;
@@ -630,11 +658,14 @@ static bool build_cached_decode_ffn_graph(
         ggml_tensor * up_e = ggml_mul_mat_id(out.sg.ctx, L.ffn_up_exps, cur_3d, out.hash_ids);
         ggml_mul_mat_set_mixed_mmq(gate_e, w.mixed_mmq_policy);
         ggml_mul_mat_set_mixed_mmq(up_e, w.mixed_mmq_policy);
+        gate_e = lora_apply_id(out.sg.ctx, w.lora.get(), L.ffn_gate_exps, cur_3d, out.hash_ids, gate_e);
+        up_e = lora_apply_id(out.sg.ctx, w.lora.get(), L.ffn_up_exps, cur_3d, out.hash_ids, up_e);
         gate_e = ggml_reshape_3d(out.sg.ctx, gate_e, n_ff_exp, n_used, n_tokens);
         up_e = ggml_reshape_3d(out.sg.ctx, up_e, n_ff_exp, n_used, n_tokens);
         ggml_tensor * mid_e = build_clamped_swiglu(out.sg.ctx, gate_e, up_e, w.swiglu_clamp_exp);
         ggml_tensor * down_e = ggml_mul_mat_id(out.sg.ctx, L.ffn_down_exps, mid_e, out.hash_ids);
         ggml_mul_mat_set_mixed_mmq(down_e, w.mixed_mmq_policy);
+        down_e = lora_apply_id(out.sg.ctx, w.lora.get(), L.ffn_down_exps, mid_e, out.hash_ids, down_e);
         down_e = ggml_reshape_3d(out.sg.ctx, down_e, w.n_embd, n_used, n_tokens);
 
         ggml_tensor * probs_3d = ggml_reshape_3d(out.sg.ctx, probs, 1, w.n_expert, n_tokens);
@@ -694,7 +725,8 @@ static bool build_cached_decode_output_graph(
         int n_tokens) {
     out.free();
 
-    const size_t ctx_size = 16 * 1024 * 1024;
+    const size_t lora_extra = lora_extra_graph_nodes_for(w.lora.get(), w.output);
+    const size_t ctx_size = 16 * 1024 * 1024 + lora_extra * ggml_tensor_overhead() * 4;
     ggml_init_params params{};
     params.mem_size = ctx_size;
     params.mem_buffer = nullptr;
@@ -707,9 +739,9 @@ static bool build_cached_decode_output_graph(
     out.sg.hidden_input = ggml_new_tensor_2d(out.sg.ctx, GGML_TYPE_F32, w.n_embd, n_tokens);
     ggml_set_input(out.sg.hidden_input);
     ggml_tensor * normed = build_rms_norm(out.sg.ctx, out.sg.hidden_input, w.out_norm, w.rms_eps);
-    out.sg.logits = ggml_mul_mat(out.sg.ctx, w.output, normed);
+    out.sg.logits = lora_mul_mat(out.sg.ctx, w.lora.get(), w.output, normed);
     ggml_set_output(out.sg.logits);
-    out.sg.gf = ggml_new_graph_custom(out.sg.ctx, 1024, false);
+    out.sg.gf = ggml_new_graph_custom(out.sg.ctx, 1024 + lora_extra, false);
     ggml_build_forward_expand(out.sg.gf, out.sg.logits);
 
     out.sg.alloc = ggml_gallocr_new(ggml_backend_get_default_buffer_type(backend));
@@ -889,7 +921,8 @@ static bool build_compressor_prefill(
         bool indexer_qat,
         const DeepSeek4Layer * latent_index = nullptr,
         ggml_tensor * index_cache = nullptr,
-        ggml_tensor ** index_cache_source_out = nullptr) {
+        ggml_tensor ** index_cache_source_out = nullptr,
+        const LoraWeights * lora = nullptr) {
     if (!cur_all || n_tokens <= 1 ||
         n_tokens > DS4_MAX_LAYER_MAJOR_PREFILL_TOKENS ||
         ratio < 2 || (ratio == 4 && !ape)) {
@@ -949,8 +982,8 @@ static bool build_compressor_prefill(
 
     // Project the entire chunk once and add the position-addressed APE score.
     Pair projected;
-    projected.kv = ggml_mul_mat(ctx, kv_proj, cur_all);
-    projected.score = ggml_mul_mat(ctx, gate_proj, cur_all);
+    projected.kv = lora_mul_mat(ctx, lora, kv_proj, cur_all);
+    projected.score = lora_mul_mat(ctx, lora, gate_proj, cur_all);
     if (ape) {
         ggml_tensor * ape_rows = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, n_tokens);
         ggml_set_input(ape_rows);
@@ -1159,7 +1192,7 @@ static bool build_compressor_prefill(
         if (latent_index && latent_index->indexer_k &&
             latent_index->indexer_k_norm && index_cache) {
             const int index_dim = (int) index_cache->ne[0];
-            index_key = ggml_mul_mat(ctx, latent_index->indexer_k, pooled);
+            index_key = lora_mul_mat(ctx, lora, latent_index->indexer_k, pooled);
             index_key = build_rms_norm(ctx, index_key,
                                        latent_index->indexer_k_norm, rms_eps);
             index_key = build_tail_rope_2d(ctx, index_key, comp_pos, n_rot,
@@ -1240,7 +1273,8 @@ static void build_compressor_step(
         ggml_tensor ** first_prev_score_dst_out = nullptr,
         const DeepSeek4Layer * latent_index = nullptr,   // index keys from the pre-RoPE latent (V4.1)
         ggml_tensor * index_cache = nullptr,             // ... written here, one row per compressed row
-        ggml_tensor ** index_cache_source_out = nullptr) {
+        ggml_tensor ** index_cache_source_out = nullptr,
+        const LoraWeights * lora = nullptr) {
     if (!gf || !cur_last || !kv_proj || !norm_weight || !comp_cache || ratio <= 0) {
         return;
     }
@@ -1256,7 +1290,7 @@ static void build_compressor_step(
         // index key is taken from the latent before RoPE (Indexer.forward).
         const bool multi = cur_all != nullptr && n_tokens_all > 1 && kv_start_all >= 0;
         const int n_emit = multi ? n_tokens_all : 1;
-        ggml_tensor * latent = ggml_mul_mat(ctx, kv_proj, multi ? cur_all : cur_last);   // [head_dim, n_emit]
+        ggml_tensor * latent = lora_mul_mat(ctx, lora, kv_proj, multi ? cur_all : cur_last);   // [head_dim, n_emit]
         latent = build_rms_norm(ctx, latent, norm_weight, rms_eps);
         ggml_tensor * pos = comp_pos_inp;
         if (pos && ggml_nelements(pos) > n_emit) pos = ggml_view_1d(ctx, pos, n_emit, 0);
@@ -1273,7 +1307,7 @@ static void build_compressor_step(
         ggml_tensor * index_key = nullptr;
         if (latent_index && latent_index->indexer_k && latent_index->indexer_k_norm && index_cache) {
             const int index_dim = (int) index_cache->ne[0];
-            index_key = ggml_mul_mat(ctx, latent_index->indexer_k, latent);
+            index_key = lora_mul_mat(ctx, lora, latent_index->indexer_k, latent);
             index_key = build_rms_norm(ctx, index_key, latent_index->indexer_k_norm, rms_eps);
             index_key = build_tail_rope_2d(ctx, index_key, pos, n_rot, index_dim, n_emit,
                                            compress_rope_freq_base, r1_rope_scale, 1.0f, r1_rope_attn,
@@ -1321,7 +1355,7 @@ static void build_compressor_step(
                                  rope_orig_ctx, i64_array_inputs,
                                  i32_array_inputs, comp_cache_source_out,
                                  indexer_qat, latent_index, index_cache,
-                                 index_cache_source_out)) {
+                                 index_cache_source_out, lora)) {
         return;
     }
 
@@ -1334,8 +1368,8 @@ static void build_compressor_step(
 
     // Gathered lanes may share the token-independent projections. State
     // writes, pooling and rotation below still execute in lane order.
-    ggml_tensor * kv_cur = prepared_kv ? prepared_kv : ggml_mul_mat(ctx, kv_proj, cur_last);
-    ggml_tensor * sc_cur = prepared_score ? prepared_score : ggml_mul_mat(ctx, gate_proj, cur_last);
+    ggml_tensor * kv_cur = prepared_kv ? prepared_kv : lora_mul_mat(ctx, lora, kv_proj, cur_last);
+    ggml_tensor * sc_cur = prepared_score ? prepared_score : lora_mul_mat(ctx, lora, gate_proj, cur_last);
     ggml_tensor * state_kv_source = state.state_kv;
     ggml_tensor * state_score_source = state.state_score;
     ggml_tensor * comp_cache_source = comp_cache;
@@ -1347,8 +1381,8 @@ static void build_compressor_step(
     const bool batched_state = (cur_all != nullptr && n_tokens_all > 1 &&
                                 !state_rows_inp && kv_start_all >= 0);
     if (batched_state) {
-        ggml_tensor * kv_all = ggml_mul_mat(ctx, kv_proj, cur_all);
-        ggml_tensor * sc_all = ggml_mul_mat(ctx, gate_proj, cur_all);
+        ggml_tensor * kv_all = lora_mul_mat(ctx, lora, kv_proj, cur_all);
+        ggml_tensor * sc_all = lora_mul_mat(ctx, lora, gate_proj, cur_all);
         for (int ti = 0; ti < n_tokens_all; ti++) {
             const int pm_ti  = (kv_start_all + ti) % ratio;
             const int row_ti = (ratio == 4) ? (ratio + pm_ti) : pm_ti;
@@ -1399,8 +1433,8 @@ static void build_compressor_step(
         // writes[0..b] -> pool(boundary, reads through span A) -> rotate
         // cur->prev (ratio-4) -> writes[b+1..]. The pooling and rotation code
         // below read state_*_source, which span A set.
-        ggml_tensor * kv_all = ggml_mul_mat(ctx, kv_proj, cur_all);
-        ggml_tensor * sc_all = ggml_mul_mat(ctx, gate_proj, cur_all);
+        ggml_tensor * kv_all = lora_mul_mat(ctx, lora, kv_proj, cur_all);
+        ggml_tensor * sc_all = lora_mul_mat(ctx, lora, gate_proj, cur_all);
         if (ape) {
             ggml_tensor * ape_cols = ggml_get_rows(ctx, ape, ape_row_inp);   // [comp_width, q]
             sc_all = ggml_add(ctx, sc_all, ape_cols);
@@ -1522,7 +1556,7 @@ static void build_compressor_step(
     ggml_tensor * index_cache_source = index_cache;
     if (latent_index && latent_index->indexer_k && latent_index->indexer_k_norm && index_cache) {
         const int index_dim = (int) index_cache->ne[0];
-        index_key = ggml_mul_mat(ctx, latent_index->indexer_k, pooled);
+        index_key = lora_mul_mat(ctx, lora, latent_index->indexer_k, pooled);
         index_key = build_rms_norm(ctx, index_key, latent_index->indexer_k_norm, rms_eps);
         index_key = build_tail_rope_2d(ctx, index_key, comp_pos, n_rot, index_dim, 1,
                                        compress_rope_freq_base, rope_scale, 1.0f, rope_attn,
@@ -1869,7 +1903,11 @@ static void build_indexer_compressor_step(
                           checkpoint ? &checkpoint->index_kv_src : nullptr,
                           checkpoint ? &checkpoint->index_kv_dst : nullptr,
                           checkpoint ? &checkpoint->index_score_src : nullptr,
-                          checkpoint ? &checkpoint->index_score_dst : nullptr);
+                          checkpoint ? &checkpoint->index_score_dst : nullptr,
+                          /*latent_index=*/nullptr,
+                          /*index_cache=*/nullptr,
+                          /*index_cache_source_out=*/nullptr,
+                          w.lora.get());
 }
 
 static int ds4_comp_rows_used(const ggml_tensor * comp_cache, int n_cached, int ratio, int token_pos) {
@@ -2011,7 +2049,7 @@ ggml_tensor * deepseek4_build_indexer_topk(
     // FP4 QAT (after a Hadamard rotation where w.indexer_rotate), per-head
     // scalar projection, ReLU dot products, weighted head reduction and top-k
     // selection for every query token.
-    ggml_tensor * index_q = ggml_mul_mat(ctx, L.indexer_attn_q_b, qr_norm);
+    ggml_tensor * index_q = lora_mul_mat(ctx, w.lora.get(), L.indexer_attn_q_b, qr_norm);
     index_q = ggml_reshape_3d(
         ctx, index_q, head_dim, n_indexer_head, n_scored);
 
@@ -2040,7 +2078,7 @@ ggml_tensor * deepseek4_build_indexer_topk(
         index_q = ggml_cast(ctx, index_q, GGML_TYPE_F16);
     }
 
-    ggml_tensor * head_weights = ggml_mul_mat(ctx, L.indexer_proj, cur);
+    ggml_tensor * head_weights = lora_mul_mat(ctx, w.lora.get(), L.indexer_proj, cur);
     head_weights = ggml_scale(ctx, head_weights,
                               1.0f / std::sqrt((float) head_dim * (float) n_indexer_head));
 
@@ -2222,10 +2260,8 @@ static int ds4_projection_part_columns(const ggml_tensor * weights, int columns)
     return columns;
 }
 
-static ggml_tensor * ds4_mul_mat_columns(
-        ggml_context * ctx, ggml_tensor * weights, ggml_tensor * input,
-        int columns) {
-    columns = ds4_projection_part_columns(weights, columns);
+static ggml_tensor * ds4_mul_mat_fixed_columns(
+        ggml_context * ctx, ggml_tensor * weights, ggml_tensor * input, int columns) {
     if (columns <= 0 || input->ne[1] <= columns) {
         return ggml_mul_mat(ctx, weights, input);
     }
@@ -2242,6 +2278,63 @@ static ggml_tensor * ds4_mul_mat_columns(
     return result;
 }
 
+static ggml_tensor * ds4_mul_mat_columns(
+        ggml_context * ctx, ggml_tensor * weights, ggml_tensor * input,
+        int columns, const LoraWeights * lora = nullptr) {
+    const int base_cols = ds4_projection_part_columns(weights, columns);
+    ggml_tensor * result = ds4_mul_mat_fixed_columns(ctx, weights, input, base_cols);
+    if (!lora || lora->by_tensor.empty() || !weights) return result;
+    if (columns <= 0) {
+        return lora_apply(ctx, lora, weights, input, result);
+    }
+    auto it = lora->by_tensor.find(weights);
+    if (it == lora->by_tensor.end()) return result;
+    ggml_tensor * lora_in = (input->type == GGML_TYPE_F32)
+        ? input
+        : ggml_cast(ctx, input, GGML_TYPE_F32);
+    for (const LoraWeightEntry & e : it->second) {
+        if (e.scale == 0.0f) continue;
+        // Partition both LoRA factors strictly at `columns` so exact packed/paged
+        // execution stays on single-column dispatch for F32/F16/BF16 adapters
+        // regardless of rank parity or RDNA 3.5 width-5 F16 block-size tuning.
+        ggml_tensor * cur = ds4_mul_mat_fixed_columns(ctx, e.a, lora_in, columns);
+        cur = ds4_mul_mat_fixed_columns(ctx, e.b, cur, columns);
+        if (e.scale != 1.0f) {
+            cur = ggml_scale(ctx, cur, e.scale);
+        }
+        result = ggml_add(ctx, result, cur);
+    }
+    return result;
+}
+
+static ggml_tensor * ds4_apply_output_a_lora(
+        ggml_context * ctx,
+        const LoraWeights * lora,
+        const ggml_tensor * base_weight,
+        ggml_tensor * attn_out,
+        ggml_tensor * attn_low,
+        int n_lora_o,
+        int stored_groups,
+        int projection_columns) {
+    if (!lora || !base_weight) return attn_low;
+    auto it = lora->by_tensor.find(base_weight);
+    if (it == lora->by_tensor.end()) return attn_low;
+    for (const LoraWeightEntry & e : it->second) {
+        if (e.scale == 0.0f) continue;
+        // attn_out: [group_dim, n_tokens, stored_groups]
+        // e.a:      [group_dim, rank] (broadcasts across stored_groups)
+        // e.b:      [rank, n_lora_o * stored_groups] -> [rank, n_lora_o, stored_groups]
+        ggml_tensor * cur = ds4_mul_mat_fixed_columns(ctx, e.a, attn_out, projection_columns);
+        ggml_tensor * b_3d = ggml_reshape_3d(ctx, e.b, e.b->ne[0], n_lora_o, stored_groups);
+        cur = ds4_mul_mat_fixed_columns(ctx, b_3d, cur, projection_columns);
+        if (e.scale != 1.0f) {
+            cur = ggml_scale(ctx, cur, e.scale);
+        }
+        attn_low = ggml_add(ctx, attn_low, cur);
+    }
+    return attn_low;
+}
+
 // Q/KV projections and their tail RoPE are independent per token. A paged
 // caller can evaluate them once at width q and hand each lane a column view,
 // avoiding one reread of all three projection weights per active lane.
@@ -2253,7 +2346,7 @@ static DeepSeek4PreparedProjectedLane build_mla_qkv_projection(
         int n_tokens, int projection_columns = 0,
         int head_begin = 0, int head_count = 0) {
     DeepSeek4PreparedProjectedLane out;
-    ggml_tensor * qr = ds4_mul_mat_columns(ctx, L.attn_q_a, cur, projection_columns);
+    ggml_tensor * qr = ds4_mul_mat_columns(ctx, L.attn_q_a, cur, projection_columns, w.lora.get());
     qr = build_rms_norm(ctx, qr, L.attn_q_a_norm, w.rms_eps);
     // Head split: a contiguous range of q_b output rows, so the view stays
     // contiguous and a codebook registry keyed by pointer still resolves it.
@@ -2266,7 +2359,8 @@ static DeepSeek4PreparedProjectedLane build_mla_qkv_projection(
         ? ggml_view_2d(ctx, L.attn_q_b, L.attn_q_b->ne[0], (int64_t) n_head * w.head_dim,
                        L.attn_q_b->nb[1], (size_t) head_begin * w.head_dim * L.attn_q_b->nb[1])
         : L.attn_q_b;
-    ggml_tensor * q = ds4_mul_mat_columns(ctx, q_b_w, qr, projection_columns);
+    ggml_tensor * q = ds4_mul_mat_columns(
+        ctx, q_b_w, qr, projection_columns, head_count > 0 ? nullptr : w.lora.get());
     q = ggml_reshape_3d(ctx, q, w.head_dim, n_head, n_tokens);
     // V4 normalizes every query head to unit RMS after wq_b (model.py:
     // q *= rsqrt(mean(q^2) + eps)); V4.1 dropped that step.
@@ -2274,7 +2368,7 @@ static DeepSeek4PreparedProjectedLane build_mla_qkv_projection(
         q = ggml_rms_norm(ctx, q, w.rms_eps);
     }
 
-    ggml_tensor * kv = ds4_mul_mat_columns(ctx, L.attn_kv, cur, projection_columns);
+    ggml_tensor * kv = ds4_mul_mat_columns(ctx, L.attn_kv, cur, projection_columns, w.lora.get());
     kv = build_rms_norm(ctx, kv, L.attn_kv_a_norm, w.rms_eps);
 
     out.normalized_q_lora = qr;
@@ -2325,7 +2419,8 @@ static ggml_tensor * build_mla_output_projection(
     attn_out = ggml_reshape_3d(
         ctx, attn_out, group_dim, n_groups, n_tokens);
     attn_out = ggml_permute(ctx, attn_out, 0, 2, 1, 3);
-    if (n_tokens == 1) {
+    const bool has_out_a_lora = !head_split && w.lora && w.lora->has(L.attn_output_a);
+    if (n_tokens == 1 || has_out_a_lora) {
         attn_out = ggml_cont(ctx, attn_out);
     }
     // A cluster rank may hold only its own groups (TargetLoadPlan slices).
@@ -2339,6 +2434,11 @@ static ggml_tensor * build_mla_output_projection(
                                 (size_t) group_first * out_a_3d->nb[2]);
     }
     ggml_tensor * attn_low = ds4_mul_mat_columns(ctx, out_a_3d, attn_out, projection_columns);
+    if (has_out_a_lora) {
+        attn_low = ds4_apply_output_a_lora(
+            ctx, w.lora.get(), L.attn_output_a, attn_out, attn_low,
+            w.n_lora_o, stored_groups, projection_columns);
+    }
     // attn_low is group-major over ne[0] (n_lora_o is the fast axis), so a
     // contiguous group range is a contiguous column range of wo_b; a sliced
     // load already holds just these columns.
@@ -2352,8 +2452,10 @@ static ggml_tensor * build_mla_output_projection(
     // nothing else, so a projection stored unquantized (BF16 attention from a
     // converter that leaves dense tensors alone) takes the plain path.
     // MXFP8 (native FP8 dense) has no MMQ, so it also takes the plain path.
+    const bool has_out_b_lora = !head_split && w.lora && w.lora->has(L.attn_output_b);
     const bool grouped_output_projection =
-        allow_grouped && !head_split && n_tokens > 1 && ggml_is_quantized(L.attn_output_b->type) &&
+        allow_grouped && !head_split && !has_out_b_lora && n_tokens > 1 &&
+        ggml_is_quantized(L.attn_output_b->type) &&
         L.attn_output_b->type != GGML_TYPE_MXFP8 &&
         !ds4_env_flag("LUCE_DS4_DISABLE_GROUPED_OUTPUT_PROJECTION");
     if (grouped_output_projection) {
@@ -2362,7 +2464,8 @@ static ggml_tensor * build_mla_output_projection(
     attn_low = ggml_cont(ctx, ggml_permute(ctx, attn_low, 0, 2, 1, 3));
     attn_low = ggml_reshape_2d(
         ctx, attn_low, (int64_t) w.n_lora_o * n_groups, n_tokens);
-    return ds4_mul_mat_columns(ctx, out_b_w, attn_low, projection_columns);
+    return ds4_mul_mat_columns(
+        ctx, out_b_w, attn_low, projection_columns, head_split ? nullptr : w.lora.get());
 }
 
 // One lane's column of a batched prologue. These are views only.
@@ -2751,7 +2854,8 @@ static ggml_tensor * build_mla_attention_lane_core(
                                   ? &boundary_checkpoint->attn_score_src : nullptr,
                               boundary_checkpoint
                                   ? &boundary_checkpoint->attn_score_dst : nullptr,
-                              latent_index, lane.index_comp_kv, &index_comp_kv_source);
+                              latent_index, lane.index_comp_kv, &index_comp_kv_source,
+                              w.lora.get());
     }
 
     // Gathered paged concurrency always uses Explicit attention, whose
@@ -4309,7 +4413,8 @@ static bool build_cached_decode_attn_graph(
         const Ds4IndexSelectionStore * selection = nullptr) {
     out.free();
 
-    const size_t ctx_size = 48 * 1024 * 1024;
+    const size_t lora_extra = ds4_lora_extra_nodes_layer(w, L);
+    const size_t ctx_size = 48 * 1024 * 1024 + lora_extra * ggml_tensor_overhead() * 4;
     ggml_init_params params{};
     params.mem_size = ctx_size;
     params.mem_buffer = nullptr;
@@ -4331,7 +4436,7 @@ static bool build_cached_decode_attn_graph(
 
     out.sg.inp_embed = ggml_new_tensor_2d(out.sg.ctx, GGML_TYPE_F32, w.n_embd, 1);
     ggml_set_input(out.sg.inp_embed);
-    out.sg.gf = ggml_new_graph_custom(out.sg.ctx, 2048, false);
+    out.sg.gf = ggml_new_graph_custom(out.sg.ctx, 2048 + lora_extra, false);
 
     const int shared_slot = shared ? shared->slot(ratio) : -1;
     if (shared_slot >= 0) {
@@ -4714,10 +4819,10 @@ static ggml_tensor * build_shared_ffn(
         ggml_tensor * cur,
         const DeepSeek4Weights & w,
         const DeepSeek4Layer & L) {
-    ggml_tensor * gate_sh = ggml_mul_mat(ctx, L.ffn_gate_shexp, cur);
-    ggml_tensor * up_sh = ggml_mul_mat(ctx, L.ffn_up_shexp, cur);
+    ggml_tensor * gate_sh = lora_mul_mat(ctx, w.lora.get(), L.ffn_gate_shexp, cur);
+    ggml_tensor * up_sh = lora_mul_mat(ctx, w.lora.get(), L.ffn_up_shexp, cur);
     ggml_tensor * mid_sh = build_clamped_swiglu(ctx, gate_sh, up_sh, w.swiglu_clamp_exp);
-    return ggml_mul_mat(ctx, L.ffn_down_shexp, mid_sh);
+    return lora_mul_mat(ctx, w.lora.get(), L.ffn_down_shexp, mid_sh);
 }
 
 // Cluster shared-expert sharding: build only the intermediate range
@@ -4840,7 +4945,8 @@ static ggml_tensor * build_ds4_next_layer_router(
     for (int i = 0; i < ggml_graph_n_nodes(gf); ++i) ggml_set_output(ggml_graph_node(gf, i));
     const DeepSeek4Layer & N = w.layers[(size_t) next];
     ggml_tensor * normed = build_rms_norm(ctx, ffn_inp, N.ffn_norm, w.rms_eps);
-    ggml_tensor * next_probs = ggml_sqrt(ctx, ggml_softplus(ctx, ggml_mul_mat(ctx, N.ffn_gate_inp, normed)));
+    ggml_tensor * next_logits = lora_mul_mat(ctx, w.lora.get(), N.ffn_gate_inp, normed);
+    ggml_tensor * next_probs = ggml_sqrt(ctx, ggml_softplus(ctx, next_logits));
     ggml_tensor * pair = ggml_concat(ctx, probs, next_probs, 0);
     ggml_set_output(pair);
     ggml_build_forward_expand(gf, pair);
@@ -5179,6 +5285,20 @@ static Ds4MoeRouting build_moe_routing(
         return tensor;
     };
     ggml_tensor * logits = track(ggml_mul_mat(ctx, L.ffn_gate_inp, cur));
+    if (w.lora) {
+        auto it = w.lora->by_tensor.find(L.ffn_gate_inp);
+        if (it != w.lora->by_tensor.end()) {
+            for (const LoraWeightEntry & e : it->second) {
+                if (e.scale == 0.0f) continue;
+                ggml_tensor * delta = track(ggml_mul_mat(ctx, e.a, cur));
+                delta = track(ggml_mul_mat(ctx, e.b, delta));
+                if (e.scale != 1.0f) {
+                    delta = track(ggml_scale(ctx, delta, e.scale));
+                }
+                logits = track(ggml_add(ctx, logits, delta));
+            }
+        }
+    }
 
     static const bool fuse_router = ds4_env_flag("LUCE_DS4_FUSE_ROUTER");
     const int k_fused = ds4_effective_expert_count(w);
@@ -5254,6 +5374,8 @@ static ggml_tensor * build_moe_ffn(
         ggml_tensor * up_e = ggml_mul_mat_id(ctx, L.ffn_up_exps, cur_3d, routing.selected);
         ggml_mul_mat_set_mixed_mmq(gate_e, w.mixed_mmq_policy);
         ggml_mul_mat_set_mixed_mmq(up_e, w.mixed_mmq_policy);
+        gate_e = lora_apply_id(ctx, w.lora.get(), L.ffn_gate_exps, cur_3d, routing.selected, gate_e);
+        up_e = lora_apply_id(ctx, w.lora.get(), L.ffn_up_exps, cur_3d, routing.selected, up_e);
 
         gate_e = ggml_reshape_3d(ctx, gate_e, n_ff_exp, n_used, n_tokens);
         up_e = ggml_reshape_3d(ctx, up_e, n_ff_exp, n_used, n_tokens);
@@ -5261,6 +5383,7 @@ static ggml_tensor * build_moe_ffn(
 
         ggml_tensor * down_e = ggml_mul_mat_id(ctx, L.ffn_down_exps, mid_e, routing.selected);
         ggml_mul_mat_set_mixed_mmq(down_e, w.mixed_mmq_policy);
+        down_e = lora_apply_id(ctx, w.lora.get(), L.ffn_down_exps, mid_e, routing.selected, down_e);
         down_e = ggml_reshape_3d(ctx, down_e, n_embd, n_used, n_tokens);
 
         if (ds4_moe_fused_combine_enabled()) {
@@ -6120,7 +6243,8 @@ static bool deepseek4_step_hybrid(
 
         // ── Build attention graph ───────────────────────────────────
         const auto attn_build_t0 = Ds4TimingClock::now();
-        const size_t ctx_size = 48 * 1024 * 1024;
+        const size_t lora_extra = ds4_lora_extra_nodes_layer(w, L);
+        const size_t ctx_size = 48 * 1024 * 1024 + lora_extra * ggml_tensor_overhead() * 4;
         ggml_init_params params{};
         params.mem_size = ctx_size;
         params.mem_buffer = nullptr;
@@ -6137,7 +6261,7 @@ static bool deepseek4_step_hybrid(
         std::vector<DeepSeek4I32InputBinding> i32_inputs;
         std::vector<DeepSeek4I32ArrayBinding> i32_array_inputs;
         std::vector<DeepSeek4I64ArrayBinding> i64_array_inputs;
-        ggml_cgraph * gf = ggml_new_graph(ctx);
+        ggml_cgraph * gf = ggml_new_graph_custom(ctx, GGML_DEFAULT_GRAPH_SIZE + lora_extra, false);
 
         ggml_tensor * normed = build_rms_norm(ctx, inp, L.attn_norm, w.rms_eps);
         ggml_tensor * store_view = runtime.index_selection.view(ctx, 0, n_tokens);
@@ -6233,9 +6357,10 @@ static bool deepseek4_step_hybrid(
                 if (cold_alloc) ggml_gallocr_free(cold_alloc);
                 return false;
             }
+            const size_t route_lora_extra = lora_extra_graph_nodes_for(w.lora.get(), L.ffn_gate_inp);
             ggml_init_params ffn_params{};
             const auto route_build_t0 = Ds4TimingClock::now();
-            ffn_params.mem_size = 16 * 1024 * 1024;
+            ffn_params.mem_size = 16 * 1024 * 1024 + route_lora_extra * ggml_tensor_overhead() * 4;
             ffn_params.mem_buffer = nullptr;
             ffn_params.no_alloc = true;
             ggml_context * ffn_ctx = ggml_init(ffn_params);
@@ -6247,9 +6372,10 @@ static bool deepseek4_step_hybrid(
             ggml_tensor * ffn_inp = ggml_new_tensor_2d(ffn_ctx, GGML_TYPE_F32, n_embd, n_tokens);
             ggml_set_input(ffn_inp);
             ggml_tensor * ffn_normed = build_rms_norm(ffn_ctx, ffn_inp, L.ffn_norm, w.rms_eps);
-            ggml_tensor * router_logits = ggml_mul_mat(ffn_ctx, L.ffn_gate_inp, ffn_normed);
+            ggml_tensor * router_logits = lora_mul_mat(ffn_ctx, w.lora.get(), L.ffn_gate_inp, ffn_normed);
             ggml_tensor * router_probs = ggml_sqrt(ffn_ctx, ggml_softplus(ffn_ctx, router_logits));
-            ggml_cgraph * ffn_gf = ggml_new_graph(ffn_ctx);
+            ggml_cgraph * ffn_gf = ggml_new_graph_custom(
+                ffn_ctx, GGML_DEFAULT_GRAPH_SIZE + route_lora_extra, false);
             ggml_build_forward_expand(ffn_gf, ffn_normed);
             ggml_build_forward_expand(ffn_gf, router_probs);
             ggml_gallocr_t ffn_alloc = ggml_gallocr_new(ggml_backend_get_default_buffer_type(backend));
@@ -6341,8 +6467,13 @@ static bool deepseek4_step_hybrid(
         } else {
             // MoE layers: compute routing on GPU, experts via hybrid
             const auto route_build_t0 = Ds4TimingClock::now();
+            const size_t next_route_extra = (il + 1 < w.n_layer)
+                ? lora_extra_graph_nodes_for(w.lora.get(), w.layers[(size_t) (il + 1)].ffn_gate_inp)
+                : 0;
+            const size_t route_lora_extra =
+                lora_extra_graph_nodes_for(w.lora.get(), L.ffn_gate_inp) + next_route_extra;
             ggml_init_params ffn_params{};
-            ffn_params.mem_size = 16 * 1024 * 1024;
+            ffn_params.mem_size = 16 * 1024 * 1024 + route_lora_extra * ggml_tensor_overhead() * 4;
             ffn_params.mem_buffer = nullptr;
             ffn_params.no_alloc = true;
             ggml_context * ffn_ctx = ggml_init(ffn_params);
@@ -6354,9 +6485,10 @@ static bool deepseek4_step_hybrid(
             ggml_tensor * ffn_inp = ggml_new_tensor_2d(ffn_ctx, GGML_TYPE_F32, n_embd, n_tokens);
             ggml_set_input(ffn_inp);
             ggml_tensor * ffn_normed = build_rms_norm(ffn_ctx, ffn_inp, L.ffn_norm, w.rms_eps);
-            ggml_tensor * router_logits = ggml_mul_mat(ffn_ctx, L.ffn_gate_inp, ffn_normed);
+            ggml_tensor * router_logits = lora_mul_mat(ffn_ctx, w.lora.get(), L.ffn_gate_inp, ffn_normed);
             ggml_tensor * router_probs = ggml_sqrt(ffn_ctx, ggml_softplus(ffn_ctx, router_logits));
-            ggml_cgraph * ffn_gf = ggml_new_graph(ffn_ctx);
+            ggml_cgraph * ffn_gf = ggml_new_graph_custom(
+                ffn_ctx, GGML_DEFAULT_GRAPH_SIZE + route_lora_extra, false);
             ggml_build_forward_expand(ffn_gf, ffn_normed);
             ggml_build_forward_expand(ffn_gf, router_probs);
             ggml_tensor * probs_pair = build_ds4_next_layer_router(
@@ -6503,7 +6635,8 @@ static bool deepseek4_step_hybrid(
         memcpy(final_embd.data(), hc_state.data(), (size_t)n_embd * (size_t)n_tokens * sizeof(float));
     }
 
-    const size_t final_ctx_size = 16 * 1024 * 1024;
+    const size_t out_lora_extra = lora_extra_graph_nodes_for(w.lora.get(), w.output);
+    const size_t final_ctx_size = 16 * 1024 * 1024 + out_lora_extra * ggml_tensor_overhead() * 4;
     ggml_init_params params2{};
     params2.mem_size = final_ctx_size;
     params2.mem_buffer = nullptr;
@@ -6514,8 +6647,9 @@ static bool deepseek4_step_hybrid(
     ggml_tensor * final_inp = ggml_new_tensor_2d(ctx2, GGML_TYPE_F32, n_embd, n_tokens);
     ggml_set_input(final_inp);
     ggml_tensor * normed_out = build_rms_norm(ctx2, final_inp, w.out_norm, w.rms_eps);
-    ggml_tensor * logits = ggml_mul_mat(ctx2, w.output, normed_out);
-    ggml_cgraph * final_gf = ggml_new_graph(ctx2);
+    ggml_tensor * logits = lora_mul_mat(ctx2, w.lora.get(), w.output, normed_out);
+    ggml_cgraph * final_gf = ggml_new_graph_custom(
+        ctx2, GGML_DEFAULT_GRAPH_SIZE + out_lora_extra, false);
     ggml_build_forward_expand(final_gf, logits);
     ggml_gallocr_t final_alloc = ggml_gallocr_new(ggml_backend_get_default_buffer_type(backend));
     if (!ggml_gallocr_alloc_graph(final_alloc, final_gf)) {
@@ -7361,7 +7495,7 @@ static ggml_tensor * ds4_build_hash_routed_ffn(
         ggml_tensor * hash_ids,
         int n_tokens) {
     ggml_tensor * shared_out = build_shared_ffn(ctx, ffn_normed, w, L);
-    ggml_tensor * logits = ggml_mul_mat(ctx, L.ffn_gate_inp, ffn_normed);
+    ggml_tensor * logits = lora_mul_mat(ctx, w.lora.get(), L.ffn_gate_inp, ffn_normed);
     ggml_tensor * probs = ggml_sqrt(ctx, ggml_softplus(ctx, logits));
 
     const int n_used = (int) hash_ids->ne[0];
@@ -7373,11 +7507,14 @@ static ggml_tensor * ds4_build_hash_routed_ffn(
     ggml_tensor * up_e = ggml_mul_mat_id(ctx, L.ffn_up_exps, cur_3d, hash_ids);
     ggml_mul_mat_set_mixed_mmq(gate_e, w.mixed_mmq_policy);
     ggml_mul_mat_set_mixed_mmq(up_e, w.mixed_mmq_policy);
+    gate_e = lora_apply_id(ctx, w.lora.get(), L.ffn_gate_exps, cur_3d, hash_ids, gate_e);
+    up_e = lora_apply_id(ctx, w.lora.get(), L.ffn_up_exps, cur_3d, hash_ids, up_e);
     gate_e = ggml_reshape_3d(ctx, gate_e, n_ff_exp, n_used, n_tokens);
     up_e = ggml_reshape_3d(ctx, up_e, n_ff_exp, n_used, n_tokens);
     ggml_tensor * mid_e = build_clamped_swiglu(ctx, gate_e, up_e, w.swiglu_clamp_exp);
     ggml_tensor * down_e = ggml_mul_mat_id(ctx, L.ffn_down_exps, mid_e, hash_ids);
     ggml_mul_mat_set_mixed_mmq(down_e, w.mixed_mmq_policy);
+    down_e = lora_apply_id(ctx, w.lora.get(), L.ffn_down_exps, mid_e, hash_ids, down_e);
     down_e = ggml_reshape_3d(ctx, down_e, w.n_embd, n_used, n_tokens);
 
     ggml_tensor * probs_3d = ggml_reshape_3d(
@@ -7666,7 +7803,10 @@ static bool ds4_build_fused_decode_graph(
     // The q=1 graph is smaller than the q<=5 fused verifier (which peaks near
     // 6.5 MiB on the 43-layer model).  Avoid zero-filling and retaining a
     // 192 MiB metadata vector for every compressor-boundary cache shape.
-    const size_t arena_size = 32u * 1024 * 1024;
+    const size_t lora_extra = lora_extra_graph_nodes(w.lora.get()) * 2;
+    const size_t arena_size = 32u * 1024 * 1024 +
+                              lora_extra * ggml_tensor_overhead() * 4 +
+                              (lora_extra > 0 ? ggml_graph_overhead_custom(lora_extra, false) : 0);
     if (fg.sg.meta_arena.size() < arena_size) {
         fg.sg.meta_arena.resize(arena_size);
     }
@@ -7677,7 +7817,7 @@ static bool ds4_build_fused_decode_graph(
     fg.sg.ctx = ggml_init(params);
     if (!fg.sg.ctx) return false;
     ggml_context * ctx = fg.sg.ctx;
-    fg.sg.gf = ggml_new_graph_custom(ctx, 32768, false);
+    fg.sg.gf = ggml_new_graph_custom(ctx, 32768 + lora_extra, false);
     ggml_cgraph * gf = fg.sg.gf;
 
     fg.inp_embed = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n_embd, 1);
@@ -7832,7 +7972,7 @@ static bool ds4_build_fused_decode_graph(
                                                hc_out_weights.scale_data[0]);
     ggml_tensor * final_2d = ggml_reshape_2d(ctx, final_embd, n_embd, 1);
     ggml_tensor * out_normed = build_rms_norm(ctx, final_2d, w.out_norm, w.rms_eps);
-    fg.logits = ggml_mul_mat(ctx, w.output, out_normed);
+    fg.logits = lora_mul_mat(ctx, w.lora.get(), w.output, out_normed);
     ggml_set_output(fg.logits);
     ggml_build_forward_expand(gf, fg.logits);
 
@@ -8048,6 +8188,26 @@ static int ds4_try_fused_decode_step(
     return 1;
 }
 
+bool deepseek4_ffn_device_join_possible(
+        bool device_input_enabled,
+        int n_streamed,
+        bool expert_major_enabled,
+        bool cold_on_gpu,
+        bool has_distinct_cold_backend,
+        int n_hot_stack,
+        int n_cold_stack,
+        int n_expert,
+        bool split_owner_device_join) {
+    return device_input_enabled &&
+           n_streamed == 0 &&
+           expert_major_enabled &&
+           cold_on_gpu &&
+           has_distinct_cold_backend &&
+           n_hot_stack > 0 &&
+           n_cold_stack > 0 &&
+           (n_cold_stack == n_expert || split_owner_device_join);
+}
+
 static bool eval_ds4_layer_range_hybrid_ffn(
         ggml_backend_t backend,
         const DeepSeek4Weights & w,
@@ -8068,7 +8228,10 @@ static bool eval_ds4_layer_range_hybrid_ffn(
         // Cluster expert-parallel (per-layer path): mask routes to experts this rank
         // does not evaluate, all-reduce the routed partial across ranks, then
         // add the locally computed shared expert. nullptr = single box.
-        Ds4ClusterRuntime * cluster_rt = nullptr) {
+        Ds4ClusterRuntime * cluster_rt = nullptr,
+        // Dense-owner split: when given, the sum stays in the runtime's device
+        // scratch and *sum_on_device says so.
+        bool * sum_on_device = nullptr) {
     const bool trace_prefill = ds4_env_flag("LUCE_DS4_PREFILL_TRACE");
     if (trace_prefill) {
         std::fprintf(stderr,
@@ -8100,8 +8263,12 @@ static bool eval_ds4_layer_range_hybrid_ffn(
     // With the device join the reduction is a graph node in HC-post instead.
     const bool cluster_device_join =
         cluster_rt && cluster_rt->size() > 1 && device_outputs && device_outputs->valid();
+    // Dense-owner split (--cluster-dense-rank): rank 0, whose hot owner carries
+    // the whole shared expert. The other rank takes ds4_expert_only_step.
+    const bool dense_owner = cluster_rt && ds4_cluster_is_dense_owner(*cluster_rt);
     const bool device_ffn_input =
-        (!cluster_rt || cluster_device_join) && device_input_enabled && layer_storage.n_streamed == 0 &&
+        (!cluster_rt || cluster_device_join || dense_owner) &&
+        device_input_enabled && layer_storage.n_streamed == 0 &&
         !expert_compute && moe_expert_major_prefill_enabled(n_tokens) &&
         layer_storage.cold_backend_kind == MoeHybridColdBackend::Gpu &&
         layer_storage.cold_backend && layer_storage.cold_backend != backend &&
@@ -8131,8 +8298,13 @@ static bool eval_ds4_layer_range_hybrid_ffn(
     }
 
     const auto route_build_t0 = Ds4TimingClock::now();
+    const size_t next_route_extra = (layer + 1 < w.n_layer)
+        ? lora_extra_graph_nodes_for(w.lora.get(), w.layers[(size_t) (layer + 1)].ffn_gate_inp)
+        : 0;
+    const size_t route_lora_extra =
+        lora_extra_graph_nodes_for(w.lora.get(), L.ffn_gate_inp) + next_route_extra;
     ggml_init_params params{};
-    params.mem_size = 16 * 1024 * 1024;
+    params.mem_size = 16 * 1024 * 1024 + route_lora_extra * ggml_tensor_overhead() * 4;
     params.mem_buffer = nullptr;
     params.no_alloc = true;
     ggml_context * ctx = ggml_init(params);
@@ -8140,9 +8312,10 @@ static bool eval_ds4_layer_range_hybrid_ffn(
     ggml_tensor * inp = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n_embd, n_tokens);
     ggml_set_input(inp);
     ggml_tensor * normed = build_rms_norm(ctx, inp, L.ffn_norm, w.rms_eps);
-    ggml_tensor * logits = ggml_mul_mat(ctx, L.ffn_gate_inp, normed);
+    ggml_tensor * logits = lora_mul_mat(ctx, w.lora.get(), L.ffn_gate_inp, normed);
     ggml_tensor * probs = ggml_sqrt(ctx, ggml_softplus(ctx, logits));
-    ggml_cgraph * gf = ggml_new_graph(ctx);
+    ggml_cgraph * gf = ggml_new_graph_custom(
+        ctx, GGML_DEFAULT_GRAPH_SIZE + route_lora_extra, false);
     ggml_build_forward_expand(gf, normed);
     ggml_build_forward_expand(gf, probs);
     ggml_tensor * probs_pair = build_ds4_next_layer_router(ctx, gf, inp, probs, w, hybrid, layer);
@@ -8281,7 +8454,7 @@ static bool eval_ds4_layer_range_hybrid_ffn(
         }
     }
     if (!device_ffn_input) {
-        route_graph.reset();
+        if (!dense_owner) route_graph.reset();   // the dense owner sends `normed` first
     } else {
         static bool logged_device_input = false;
         if (!logged_device_input) {
@@ -8405,6 +8578,20 @@ static bool eval_ds4_layer_range_hybrid_ffn(
         telemetry->route_select_us +=
             ds4_elapsed_us(route_select_t0, Ds4TimingClock::now());
     }
+    if (dense_owner) {
+        // This rank's experts need not wait for a large one to be out, where
+        // the routing arena, which holds it, persists.
+        std::string send_err;
+        if (!ds4_cluster_broadcast_ffn_input(*cluster_rt, backend, normed_host, normed,
+                                             (size_t) n_embd * (size_t) n_tokens,
+                                             selected, weights, &send_err,
+                                             /*aside=*/persistent_owner_alloc)) {
+            std::fprintf(stderr, "[deepseek4-cluster] layer %d FFN input broadcast failed: %s\n",
+                         layer, send_err.c_str());
+            return false;
+        }
+        if (!device_ffn_input) route_graph.reset();
+    }
 
     MoeHybridConfig cfg = make_ds4_moe_hybrid_config(w);
     cfg.n_expert_used = route_width;
@@ -8420,11 +8607,11 @@ static bool eval_ds4_layer_range_hybrid_ffn(
     if (cluster_rt) {
         ds4_cluster_mask_routes(*cluster_rt, layer, selected.data(), weights.data(),
                                 route_width, n_tokens);
-        // Device join: rank 0's hot owner carries the shared expert, so the
-        // in-graph reduction counts it exactly once.
+        // Device join, or the dense owner: rank 0's hot owner carries the
+        // shared expert, so the reduction counts it exactly once.
         // A sliced shared expert is a partial on every rank instead.
-        if (!(cluster_device_join &&
-              (cluster_rt->rank() == 0 || w.cluster_shexp_ff_local > 0))) {
+        if (!(dense_owner || (cluster_device_join &&
+              (cluster_rt->rank() == 0 || w.cluster_shexp_ff_local > 0)))) {
             if (w.cluster_shexp_ff_local > 0) {
                 std::fprintf(stderr, "[deepseek4-cluster] layer %d: a sliced shared expert "
                              "needs the device join\n", layer);
@@ -8449,7 +8636,8 @@ static bool eval_ds4_layer_range_hybrid_ffn(
     // Cluster: a rank can end up with no active route in a layer (every one
     // of the 6 routes owned elsewhere). No evaluator is entered then; the
     // partial is zero and only the all-reduce and the shared expert below
-    // contribute.
+    // contribute. The dense owner still runs it for the shared expert its
+    // descriptor carries.
     int cluster_active_routes = -1;
     if (cluster_rt) {
         cluster_active_routes = 0;
@@ -8457,7 +8645,8 @@ static bool eval_ds4_layer_range_hybrid_ffn(
             if (id >= 0) ++cluster_active_routes;
         }
     }
-    const bool skip_local_experts = cluster_rt && !cluster_device_join && cluster_active_routes == 0;
+    const bool skip_local_experts = cluster_rt && !cluster_device_join && cluster_active_routes == 0 &&
+        !(dense_owner && desc.has_shared_expert());
     if (skip_local_experts) {
         out.assign((size_t)n_embd * (size_t)n_tokens, 0.0f);
     }
@@ -8483,8 +8672,8 @@ static bool eval_ds4_layer_range_hybrid_ffn(
 
     // ── Cluster (per-layer path): reduce the routed partial, then add the shared expert ──
     // `out` is the host copy of this rank's routed partial [n_embd, n_tokens]
-    // (a cluster rank never takes the device_ffn_input / device-join
-    // branches). The all-reduce stages it through the runtime's device
+    // (a cluster rank without the device join never leaves it on the device).
+    // The all-reduce stages it through the runtime's device
     // scratch on the backend stream and waits, so the sum is identical on
     // every rank before HC-post consumes it.
     if (out.size() != (size_t) n_embd * (size_t) n_tokens) {
@@ -8494,14 +8683,17 @@ static bool eval_ds4_layer_range_hybrid_ffn(
         return false;
     }
     std::string cluster_err;
+    const bool keep_sum = dense_owner && sum_on_device;
     if (!ds4_cluster_allreduce_layer_host(
             *cluster_rt, backend, out.data(),
-            n_embd, n_tokens, layer, telemetry, &cluster_err)) {
+            n_embd, n_tokens, layer, telemetry, &cluster_err, /*read_back=*/!keep_sum)) {
         std::fprintf(stderr, "[deepseek4-cluster] layer %d all-reduce failed: %s\n",
                      layer, cluster_err.c_str());
         return false;
     }
-    if (shared_desc.has_shared_expert()) {
+    if (keep_sum) *sum_on_device = true;
+    // The dense owner's partial already carried it.
+    if (shared_desc.has_shared_expert() && !dense_owner) {
         if (normed_host.empty()) {
             std::fprintf(stderr,
                          "[deepseek4-cluster] layer %d: shared expert needs the host "
@@ -8547,10 +8739,11 @@ static bool ds4_run_exact_tokenwise_prefill_attention(
     if (!backend || !cur || n_tokens <= 1 || kv_start < 0) return false;
 
     const int n_embd = w.n_embd;
+    const size_t lora_extra = ds4_lora_extra_nodes_layer(w, L);
     for (int ti = 0; ti < n_tokens; ++ti) {
         const auto build_t0 = Ds4TimingClock::now();
         ggml_init_params params{};
-        params.mem_size = ds4_attn_step_meta_size(1);
+        params.mem_size = ds4_attn_step_meta_size(1, lora_extra);
         params.mem_buffer = nullptr;
         params.no_alloc = true;
         ggml_context * ctx = ggml_init(params);
@@ -8563,7 +8756,7 @@ static bool ds4_run_exact_tokenwise_prefill_attention(
         std::vector<DeepSeek4I64ArrayBinding> i64_array_inputs;
         std::vector<DeepSeek4F32ArrayBinding> f32_array_inputs;
         ggml_cgraph * gf = ggml_new_graph_custom(
-            ctx, ds4_attn_step_graph_size(1), false);
+            ctx, ds4_attn_step_graph_size(1, lora_extra), false);
         ggml_tensor * normed = build_rms_norm(ctx, inp, L.attn_norm, w.rms_eps);
         ggml_tensor * store_view = selection.view(ctx, ti, 1);
         ggml_tensor * index_selection = store_view;
@@ -8669,13 +8862,14 @@ static bool ds4_run_verify_attention(
     const auto build_t0 = Ds4TimingClock::now();
     const int n_embd = w.n_embd;
     const int ratio = (int) w.compress_ratios[(size_t) il];
+    const size_t lora_extra = ds4_lora_extra_nodes_layer(w, L);
     ggml_init_params params{};
-    params.mem_size = ds4_attn_step_meta_size(1) * (size_t) n_tokens;
+    params.mem_size = ds4_attn_step_meta_size(1, lora_extra) * (size_t) n_tokens;
     params.no_alloc = true;
     ggml_context * ctx = ggml_init(params);
     if (!ctx) return false;
     ggml_cgraph * gf = ggml_new_graph_custom(
-        ctx, ds4_attn_step_graph_size(1) * (size_t) n_tokens, false);
+        ctx, ds4_attn_step_graph_size(1, lora_extra) * (size_t) n_tokens, false);
 
     std::vector<DeepSeek4I32InputBinding> i32_inputs;
     std::vector<DeepSeek4I32ArrayBinding> i32_array_inputs;
@@ -9252,7 +9446,9 @@ static int ds4_try_layer_major_prefill(
         }
         return -1;
     }
-    const size_t meta_bytes = 160u * 1024 * 1024;
+    const size_t lora_extra_all = lora_extra_graph_nodes(w.lora.get()) * 2;
+    const size_t meta_bytes = 160u * 1024 * 1024 +
+                              lora_extra_all * ggml_tensor_overhead() * 4;
     if (ds4_layer_major_meta_owner != w.ctx) {
         ds4_layer_major_meta_arena.clear();
         ds4_layer_major_meta_arena.shrink_to_fit();
@@ -9367,7 +9563,11 @@ static int ds4_try_layer_major_prefill(
         ggml_context * ctx = ggml_init(params);
         if (!ctx) return fail("metadata allocation failed", il);
         if (cached_layer) cached_layer->ctx = ctx;
-        ggml_cgraph * gf = ggml_new_graph_custom(ctx, 65536, false);
+        const size_t layer_lora_extra =
+            ds4_lora_extra_nodes_layer(w, w.layers[(size_t) il]) +
+            ((out_logits && il + 1 == w.n_layer)
+                ? lora_extra_graph_nodes_for(w.lora.get(), w.output) : 0);
+        ggml_cgraph * gf = ggml_new_graph_custom(ctx, 65536 + layer_lora_extra, false);
         if (!gf) {
             if (!cached_layer) ggml_free(ctx);
             return fail("graph allocation failed", il);
@@ -9490,7 +9690,7 @@ static int ds4_try_layer_major_prefill(
                                                      n_embd, 1);
             ggml_tensor * out_normed = build_rms_norm(ctx, final_2d,
                                                        w.out_norm, w.rms_eps);
-            logits = ggml_mul_mat(ctx, w.output, out_normed);
+            logits = lora_mul_mat(ctx, w.lora.get(), w.output, out_normed);
             ggml_set_output(logits);
             ggml_build_forward_expand(gf, logits);
         }
@@ -9741,7 +9941,9 @@ bool DeepSeek4PrefillPass::run_layers(int count, std::string & error) {
     const int64_t mix_dim = 2 * (int64_t) n_hc + (int64_t) n_hc * n_hc;
 
     ggml_gallocr_t alloc = ds4_layer_major_get_shared_alloc(w, backend);
-    const size_t meta_bytes = 160u * 1024 * 1024;
+    const size_t lora_extra_all = lora_extra_graph_nodes(w.lora.get()) * 2;
+    const size_t meta_bytes = 160u * 1024 * 1024 +
+                              lora_extra_all * ggml_tensor_overhead() * 4;
     if (ds4_layer_major_meta_owner != w.ctx) {
         ds4_layer_major_meta_arena.clear();
         ds4_layer_major_meta_arena.shrink_to_fit();
@@ -9767,8 +9969,10 @@ bool DeepSeek4PrefillPass::run_layers(int count, std::string & error) {
         params.no_alloc = true;
         ggml_context * ctx = ggml_init(params);
         if (!ctx) return fail("metadata allocation failed", il);
-        ggml_cgraph * gf = ggml_new_graph_custom(ctx, 65536, false);
         const DeepSeek4Layer & L = w.layers[(size_t) il];
+        const size_t layer_lora_extra =
+            ds4_lora_extra_nodes_layer(w, L) * std::max<size_t>(1, seqs_.size());
+        ggml_cgraph * gf = ggml_new_graph_custom(ctx, 65536 + layer_lora_extra, false);
         const HcLayerWeightsCpu & hlw = hc_weights[(size_t) il];
 
         // HC pre over every row of every sequence.
@@ -9999,6 +10203,7 @@ bool deepseek4_validate_image_batch(
     const auto fail = [&](const char * message) { error = message; return false; };
     if (count <= 0 || position < 0 || int64_t(position) + count > cache.max_ctx ||
         !vision::valid_image_spans(spans, uint64_t(std::max(0, cache.max_ctx)),
+                                   cache.max_request_images,
                                    vision::max_image_block_tokens(deepseek4_is_v41(w))))
         return fail("invalid image batch bounds");
     const uint64_t end = uint64_t(position) + uint64_t(count);
@@ -10679,14 +10884,16 @@ struct Ds4PrefillPipelineSlot {
 
 struct Ds4PrefillPipeline {
     Ds4PrefillPipelineSlot slots[2];
-    // Per slot: the staging input on the cold device and the event its cold
-    // owner records after copying the partial back.
+    // Per slot: the staging input on the cold device, the primary-device event
+    // recorded after its side-stream input copy, and the cold-device event its
+    // cold owner records after copying the partial back.
     ggml_context * ctx = nullptr;
     ggml_backend_buffer_t buf = nullptr;
+    ggml_backend_event_t input_events[2] = {nullptr, nullptr};
     ggml_backend_event_t events[2] = {nullptr, nullptr};
     unsigned launches = 0;
 
-    bool init(ggml_backend_t cold_backend, int n_embd, int max_rows) {
+    bool init(ggml_backend_t primary_backend, ggml_backend_t cold_backend, int n_embd, int max_rows) {
         ggml_init_params p{};
         p.mem_size = 3 * ggml_tensor_overhead();
         p.no_alloc = true;
@@ -10698,13 +10905,16 @@ struct Ds4PrefillPipeline {
         buf = ggml_backend_alloc_ctx_tensors(ctx, cold_backend);
         if (!buf) return false;
         for (int i = 0; i < 2; ++i) {
+            input_events[i] = ggml_backend_event_new(ggml_backend_get_device(primary_backend));
             events[i] = ggml_backend_event_new(ggml_backend_get_device(cold_backend));
-            if (!events[i]) return false;
+            if (!input_events[i] || !events[i]) return false;
+            slots[i].cold.input_ready = input_events[i];
             slots[i].cold.done = events[i];
         }
         return true;
     }
     ~Ds4PrefillPipeline() {
+        for (ggml_backend_event_t e : input_events) if (e) ggml_backend_event_free(e);
         for (ggml_backend_event_t e : events) if (e) ggml_backend_event_free(e);
         if (buf) ggml_backend_buffer_free(buf);
         if (ctx) ggml_free(ctx);
@@ -10828,6 +11038,110 @@ struct Ds4EngramReadAhead {
     }
 };
 
+// Dense-owner split, expert-only rank: one layer. Rank 0's FFN input and routes
+// arrive, this rank's experts run on them, and the two ranks' outputs are
+// summed, for rank 0 alone to use.
+static bool ds4_expert_only_ffn(
+        ggml_backend_t backend,
+        const DeepSeek4Weights & w,
+        int layer,
+        int n_tokens,
+        MoeHybridStorage & hybrid,
+        Ds4ClusterRuntime & rt,
+        DeepSeek4StepTelemetry * telemetry) {
+    const int n_embd = w.n_embd;
+    const int route_width = ds4_effective_expert_count(w);
+    const size_t n_normed = (size_t) n_embd * (size_t) n_tokens;
+    std::vector<float> normed, out;
+    std::vector<int32_t> selected((size_t) route_width * (size_t) n_tokens);
+    std::vector<float> weights(selected.size());
+    std::string err;
+    if (!ds4_cluster_broadcast_ffn_input(rt, backend, normed, nullptr, n_normed,
+                                         selected, weights, &err)) {
+        std::fprintf(stderr, "[deepseek4-cluster] layer %d FFN input broadcast failed: %s\n",
+                     layer, err.c_str());
+        return false;
+    }
+    ds4_cluster_mask_routes(rt, layer, selected.data(), weights.data(), route_width, n_tokens);
+
+    if (std::all_of(selected.begin(), selected.end(), [](int32_t id) { return id < 0; })) {
+        out.assign(n_normed, 0.0f);
+    } else {
+        // A large input arrived on the device (rt.scratch_f32). The packed
+        // expert batch reads it there; the token sub-batches need it on the host.
+        ggml_context * view_ctx = nullptr;
+        ggml_tensor * normed_dev = nullptr;
+        if (normed.empty() && rt.scratch_f32) {
+            if (moe_expert_major_prefill_enabled(n_tokens)) {
+                view_ctx = ds4_band_view_ctx();
+                normed_dev = view_ctx ? ggml_view_2d(view_ctx, rt.scratch_f32, n_embd, n_tokens,
+                                                     sizeof(float) * (size_t) n_embd, 0) : nullptr;
+                if (normed_dev && ggml_backend_view_init(normed_dev) != GGML_STATUS_SUCCESS) normed_dev = nullptr;
+            }
+            if (!normed_dev) {
+                normed.resize(n_normed);
+                ggml_backend_tensor_get(rt.scratch_f32, normed.data(), 0, sizeof(float) * n_normed);
+            }
+        }
+        MoeHybridConfig cfg = make_ds4_moe_hybrid_config(w);
+        cfg.n_expert_used = route_width;
+        // This rank loaded no shared expert, so the descriptor holds none.
+        const MoeLayerDesc desc = make_ds4_moe_layer_desc(w.layers[(size_t) layer]);
+        ggml_gallocr_t * alloc = n_tokens >= 512 ? &hybrid.prefill_hot_alloc : nullptr;
+        const bool ok = eval_ds4_hybrid(
+            backend, hybrid.cpu_backend, cfg, desc, &hybrid, hybrid.layers[(size_t) layer], nullptr,
+            layer, n_embd, route_width, normed_dev ? nullptr : normed.data(),
+            selected.data(), weights.data(), n_tokens, out, alloc, nullptr,
+            nullptr, nullptr, telemetry, normed_dev);
+        if (view_ctx) ggml_free(view_ctx);
+        if (!ok) return false;
+    }
+    if (out.size() != n_normed ||
+        !ds4_cluster_allreduce_layer_host(rt, backend, out.data(), n_embd, n_tokens, layer,
+                                          telemetry, &err, /*read_back=*/false)) {
+        std::fprintf(stderr, "[deepseek4-cluster] layer %d all-reduce failed: %s\n",
+                     layer, err.c_str());
+        return false;
+    }
+    return true;
+}
+
+// Dense-owner split, expert-only rank: the forward. Attention, the residual,
+// Engram and the output head are rank 0's; this rank adds its experts to each
+// layer, in the same order.
+static bool ds4_expert_only_step(
+        ggml_backend_t backend,
+        const DeepSeek4Weights & w,
+        DeepSeek4Cache & cache,
+        MoeHybridStorage * moe_hybrid,
+        int n_tokens,
+        int kv_start,
+        int layer_begin,
+        int layer_end,
+        std::vector<float> * out_logits,
+        Ds4VerifyHooks * verify_hooks,
+        DeepSeek4StepTelemetry * telemetry) {
+    if (!moe_hybrid) return false;
+    for (int il = layer_begin; il < layer_end; ++il) {
+        if (!ds4_expert_only_ffn(backend, w, il, n_tokens, *moe_hybrid, *cache.cluster_rt, telemetry)) {
+            return false;
+        }
+    }
+    // It adopts every token rank 0 picks: callers get scores of the usual
+    // size, all zero, and no captured features.
+    if (out_logits && layer_end >= w.n_layer) {
+        out_logits->assign((size_t) w.n_vocab, 0.0f);
+        if (verify_hooks && verify_hooks->all_logits_out) {
+            verify_hooks->all_logits_out->assign((size_t) w.n_vocab * (size_t) n_tokens, 0.0f);
+        }
+    }
+    for (int il = layer_begin; il < layer_end; ++il) {
+        ds4_advance_comp_counters(w, cache, il, kv_start + n_tokens);
+    }
+    cache.cur_pos = kv_start + n_tokens;
+    return true;
+}
+
 bool deepseek4_step_layer_range(
         ggml_backend_t backend,
         int device,
@@ -10889,6 +11203,10 @@ bool deepseek4_step_layer_range(
     // carries one in-graph all-reduce per MoE layer once the communicator is
     // attached; otherwise the per-layer loop below reduces host-side.
     const bool cluster_mode = cache.cluster_rt != nullptr;
+    // Dense-owner split (--cluster-dense-rank): rank 0 runs the layers as a
+    // single box does and sends each one's FFN input; the expert-only rank
+    // keeps no residual of its own.
+    const bool dense_split = cluster_mode && ds4_cluster_dense_mode(*cache.cluster_rt);
     const bool cluster_fused_ok =
         !cluster_mode || ds4_cluster_fused_graph_available(cache.cluster_rt);
     const bool fused_hybrid_ready =
@@ -10907,21 +11225,26 @@ bool deepseek4_step_layer_range(
     // the batched prefill below.
     const bool verify_batch = verify_hooks &&
         (verify_hooks->all_logits_out || verify_hooks->argmax_out);
+    const int fused_verify_max = deepseek4_fused_verify_max_tokens(w, moe_hybrid);
     const bool fused_verify_width_ok =
         n_tokens <= DS4_CONSERVATIVE_VERIFY_MAX_TOKENS || wide_verify_candidate ||
-        (w.hc_staggered_pre && verify_batch);
+        (w.hc_staggered_pre && verify_batch && n_tokens <= fused_verify_max);
     const bool fused_verify_candidate =
         (!moe_hybrid || fused_hybrid_ready) &&
         n_tokens >= 2 && fused_verify_width_ok && verify_hooks &&
         layer_begin == 0 && is_last_shard && out_logits &&
-        ds4_backend_is_gpu(backend) && ds4_fused_verify_enabled();
+        ds4_backend_is_gpu(backend) && ds4_fused_verify_enabled() &&
+        // Both ranks of a dense-owner split run the same chunks, and one has
+        // this graph: it decides none, only runs a verify batch that neither
+        // rank splits (decode_tokenwise_verify).
+        (!dense_split || (w.hc_staggered_pre && verify_hooks->all_logits_out && allow_decode_graph_reuse));
     // Fused verify has many preconditions and declining any of them is
     // invisible: the request still decodes, still reports a healthy acceptance
     // rate, and only the throughput differs. Name the failed condition once so
     // a slow DSpark run can be attributed from the log instead of guessed at.
     // (No run has yet tripped this on gfx1151 — it is here so that the next
     // "spec decode is slow" report starts from evidence.)
-    if (ds4_fused_verify_enabled() && !fused_verify_candidate &&
+    if (ds4_fused_verify_enabled() && !fused_verify_candidate && !dense_split &&
         n_tokens >= 2 && layer_begin == 0 && is_last_shard) {
         static bool warned = false;
         if (!warned) {
@@ -10933,7 +11256,7 @@ bool deepseek4_step_layer_range(
                 "materialized_cold=%d cold_backend_kind_gpu=%d "
                 "cold_backend_distinct=%d; verify falls back to the dense "
                 "full-expert path\n",
-                n_tokens, GGML_CUDA_DS4_MIX_MMV_MAX_TOKENS,
+                n_tokens, fused_verify_max,
                 verify_hooks ? 1 : 0, out_logits ? 1 : 0,
                 ds4_backend_is_gpu(backend) ? 1 : 0,
                 moe_hybrid ? 1 : 0, expert_runtime ? 1 : 0,
@@ -10947,9 +11270,10 @@ bool deepseek4_step_layer_range(
     // Mixed-owner (hybrid) batched prefill: host hyper-connections per token,
     // one attention graph and one routed-expert pass per layer for the batch.
     // Sparse prefill uses the indexer's top-k on ratio-4 layers; dense prefill
-    // attends to every visible compressed row.
+    // attends to every visible compressed row. A verify batch without the fused
+    // graph (a dense-owner split) is not one: it runs token by token (below).
     const bool heterogeneous_batched_prefill =
-        !fused_verify_candidate && moe_hybrid &&
+        !fused_verify_candidate && !(dense_split && w.hc_staggered_pre && verify_batch) && moe_hybrid &&
         cache.prefill_mode != PrefillAttentionMode::Exact &&
         n_tokens > 4 && n_tokens <= DS4_MAX_LAYER_MAJOR_PREFILL_TOKENS &&
         ((layer_begin == 0 && is_last_shard) || cache.layer_major_band) &&
@@ -11104,6 +11428,11 @@ bool deepseek4_step_layer_range(
     const DeepSeek4RoctxRange roctx_range(
         "ds4.layer_range",
         {roctx_phase, n_tokens, layer_begin, layer_end, device});
+
+    if (dense_split && ds4_cluster_is_expert_only_rank(*cache.cluster_rt)) {
+        return ds4_expert_only_step(backend, w, cache, moe_hybrid, n_tokens, kv_start,
+                                    layer_begin, layer_end, out_logits, verify_hooks, telemetry);
+    }
 
     // Initialize HC state.
     // First shard (layer_begin=0): embed is token embeddings [n_embd × n_tokens],
@@ -11304,6 +11633,15 @@ bool deepseek4_step_layer_range(
             scratch.hash_expert_ids, embed, n_tokens, kv_start, *out_logits, token_ids,
             fused_graph_hooks, telemetry, fused_hybrid_ready ? moe_hybrid : nullptr,
             routing_stats);
+        if (dense_split && cache.cluster_rt->fast && cache.cluster_rt->fast->failed()) {
+            cache.cluster_rt->node_error = "fast reduce stalled";   // no sum came back
+        }
+        static bool path_told[2] = {};
+        if (dense_split && vrc >= 0 && !path_told[vrc > 0]) {
+            path_told[vrc > 0] = true;
+            std::fprintf(stderr, "[deepseek4-cluster] rank 0 decodes %s\n", vrc > 0
+                ? "through the fused graph" : "layer by layer: the fused graph could not be built");
+        }
         if (cluster_mode && !cache.cluster_rt->node_error.empty()) {
             std::fprintf(stderr, "[deepseek4-cluster] in-graph collective failed: %s\n",
                          cache.cluster_rt->node_error.c_str());
@@ -11325,8 +11663,9 @@ bool deepseek4_step_layer_range(
         // above because the fused graph models that boundary explicitly. If
         // graph construction was unavailable, fail closed instead of running
         // an unsafe dynamic batch or silently degrading into q=3 + q=1.
-        if ((first_chunk > 0 && first_chunk < n_tokens) ||
-            n_tokens > DS4_CONSERVATIVE_VERIFY_MAX_TOKENS) {
+        // (A dense-owner split's chunks are all safe on the per-layer path.)
+        if (!dense_split && ((first_chunk > 0 && first_chunk < n_tokens) ||
+                             n_tokens > DS4_CONSERVATIVE_VERIFY_MAX_TOKENS)) {
             std::fprintf(stderr,
                          "[ds4-fused-verify] safe graph unavailable for q=%d\n",
                          n_tokens);
@@ -11397,8 +11736,9 @@ bool deepseek4_step_layer_range(
     // The band's keys hold every Engram layer's rows: one broadcast per band.
     uint8_t * keys_shared = band_engram_keys && range_has_engram && layer_major_band
         ? layer_major_band->engram_keys_shared : nullptr;
-    if (cache.cluster_rt && range_has_engram && !(keys_shared && *keys_shared)) {
+    if (cache.cluster_rt && !dense_split && range_has_engram && !(keys_shared && *keys_shared)) {
         // Engram tables live on rank 0: its rows replace every other rank's.
+        // (A dense-owner split's expert-only rank has no use for them.)
         const auto bcast_t0 = Ds4TimingClock::now();
         std::string bcast_err;
         if (!ds4_cluster_broadcast_host(*cache.cluster_rt, backend, engram_keys_mut.data(),
@@ -11492,7 +11832,8 @@ bool deepseek4_step_layer_range(
                 hc_layer_weights_range, hc_output_weights_range) ||
             !build_prefill_hc_post_graph(
                 prefill_hc_post_graph, backend, w, n_tokens) ||
-            (moe_hybrid && !build_prefill_hc_post_graph(
+            // A dense-owner split sums the owners in host memory (below).
+            (moe_hybrid && !dense_split && !build_prefill_hc_post_graph(
                 prefill_moe_hc_post_graph, backend, w, n_tokens,
                 /*owner_join=*/true, cache.cluster_rt))) {
             std::fprintf(stderr,
@@ -11917,7 +12258,8 @@ bool deepseek4_step_layer_range(
                 }
             } else {
                 const auto attn_build_t0 = Ds4TimingClock::now();
-                const size_t ctx_size = ds4_attn_step_meta_size(n_tokens);
+                const size_t attn_lora_extra = ds4_lora_extra_nodes_layer(w, L);
+                const size_t ctx_size = ds4_attn_step_meta_size(n_tokens, attn_lora_extra);
                 ggml_init_params params{};
                 params.mem_size = ctx_size;
                 params.mem_buffer = nullptr;
@@ -11931,7 +12273,7 @@ bool deepseek4_step_layer_range(
                 std::vector<DeepSeek4I32ArrayBinding> i32_array_inputs;
                 std::vector<DeepSeek4I64ArrayBinding> i64_array_inputs;
                 std::vector<DeepSeek4F32ArrayBinding> f32_array_inputs;
-                const size_t graph_size = ds4_attn_step_graph_size(n_tokens);
+                const size_t graph_size = ds4_attn_step_graph_size(n_tokens, attn_lora_extra);
                 gf = ggml_new_graph_custom(ctx, graph_size, false);
 
                 ggml_tensor * normed = build_rms_norm(ctx, inp, L.attn_norm, w.rms_eps);
@@ -12025,6 +12367,12 @@ bool deepseek4_step_layer_range(
                     ggml_gallocr_free(sizing);
 
                     if (required_bytes > attn_bytes_before) {
+                        Ds4PrefillPipeline * growth_pipe =
+                            cache.layer_major_band ? cache.layer_major_band->pipeline : nullptr;
+                        if (growth_pipe && !ds4_pipeline_finish_all(*growth_pipe, backend, true)) {
+                            ggml_free(ctx);
+                            return false;
+                        }
                         size_t free_bytes = 0;
                         size_t total_bytes = 0;
                         ggml_backend_cuda_get_device_memory(
@@ -12126,6 +12474,12 @@ bool deepseek4_step_layer_range(
                 bool attn_allocated = attn_alloc.alloc &&
                     ggml_gallocr_alloc_graph(attn_alloc.alloc, gf);
                 if (!attn_allocated && shared_layer_major_prefill && single_chunk_arena) {
+                    Ds4PrefillPipeline * recovery_pipe =
+                        cache.layer_major_band ? cache.layer_major_band->pipeline : nullptr;
+                    if (recovery_pipe && !ds4_pipeline_finish_all(*recovery_pipe, backend, true)) {
+                        ggml_free(ctx);
+                        return false;
+                    }
                     ggml_backend_synchronize(backend);
                     if (moe_hybrid && moe_hybrid->cold_backend &&
                         moe_hybrid->cold_backend != backend) {
@@ -12423,6 +12777,7 @@ bool deepseek4_step_layer_range(
                 hash_routing_tables_range[(size_t)il].loaded;
             ggml_tensor * ffn_out = nullptr;
             bool ffn_device_join = false;
+            bool ffn_sum_on_device = false;
             MoeHybridDeviceOutputs owner_outputs;
             if (moe_hybrid) {
                 const MoeHybridLayerStorage & layer_storage =
@@ -12448,24 +12803,23 @@ bool deepseek4_step_layer_range(
                     !device_input_env || !*device_input_env ||
                     std::strcmp(device_input_env, "0") != 0;
                 const bool ffn_device_join_possible =
-                    device_input_enabled &&
-                    moe_expert_major_prefill_enabled(n_tokens) &&
-                    layer_storage.cold_backend_kind ==
-                        MoeHybridColdBackend::Gpu &&
-                    layer_storage.cold_backend &&
-                    layer_storage.cold_backend != backend &&
-                    hot_stack && hot_stack->ne[2] > 0 &&
-                    // Only the full-secondary owner path publishes hot/cold
-                    // results into the device join tensors. A genuine split
-                    // uses the expert-major host-combine path; treating it as
-                    // device-resident makes HC-post read stale tensors.
-                    cold_stack &&
-                    (cold_stack->ne[2] == w.n_expert ||
-                     (moe_split_owner_device_join_enabled() &&
-                      cold_stack->ne[2] > 0));
+                    deepseek4_ffn_device_join_possible(
+                        device_input_enabled,
+                        layer_storage.n_streamed,
+                        moe_expert_major_prefill_enabled(n_tokens),
+                        layer_storage.cold_backend_kind ==
+                            MoeHybridColdBackend::Gpu,
+                        layer_storage.cold_backend &&
+                            layer_storage.cold_backend != backend,
+                        hot_stack ? (int) hot_stack->ne[2] : 0,
+                        cold_stack ? (int) cold_stack->ne[2] : 0,
+                        w.n_expert,
+                        moe_split_owner_device_join_enabled());
+                // Dense-owner split: rank 0 has no device join of its owners
+                // and the other rank's partial; it sums them from host memory.
                 ffn_device_join =
                     use_backend_prefill_hc && ffn_in_backend &&
-                    local_expert_runtime &&
+                    local_expert_runtime && !dense_split &&
                     prefill_moe_hc_post_graph.valid() &&
                     ffn_device_join_possible;
                 if (ffn_device_join) {
@@ -12503,7 +12857,8 @@ bool deepseek4_step_layer_range(
                         ffn_out_host, telemetry,
                         ffn_device_join ? &owner_outputs : nullptr,
                         kv_start, image_batch ? image_spans : vision::ImageSpanView{},
-                        cache.cluster_rt);
+                        cache.cluster_rt,
+                        dense_split && use_backend_prefill_hc ? &ffn_sum_on_device : nullptr);
                 if (!ffn_eval_ok) {
                     if (pipe) ds4_pipeline_finish_all(*pipe, backend, false);
                     std::fprintf(stderr,
@@ -12591,7 +12946,12 @@ bool deepseek4_step_layer_range(
                     ggml_backend_tensor_copy(
                         hc_state_backend, hc_post_graph.residual_hc);
                 }
-                if (!ffn_device_join) {
+                if (ffn_sum_on_device) {
+                    if (!ds4_cluster_copy_scratch(*cache.cluster_rt, hc_post_graph.block_out)) {
+                        std::fprintf(stderr, "[deepseek4-cluster] layer %d FFN sum copy failed\n", il);
+                        return false;
+                    }
+                } else if (!ffn_device_join) {
                     ggml_backend_tensor_set(
                         hc_post_graph.block_out,
                         ffn_out_host.data(), 0,
@@ -12755,7 +13115,8 @@ bool deepseek4_step_layer_range(
                 *verify_hooks->all_logits_out = *out_logits;
             }
         } else {
-            const size_t ctx_size = 16 * 1024 * 1024;
+            const size_t out_lora_extra = lora_extra_graph_nodes_for(w.lora.get(), w.output);
+            const size_t ctx_size = 16 * 1024 * 1024 + out_lora_extra * ggml_tensor_overhead() * 4;
             ggml_init_params params{};
             params.mem_size = ctx_size;
             params.mem_buffer = nullptr;
@@ -12771,9 +13132,9 @@ bool deepseek4_step_layer_range(
                 ctx, GGML_TYPE_F32, n_embd, output_tokens);
             ggml_set_input(inp);
             ggml_tensor * normed = build_rms_norm(ctx, inp, w.out_norm, w.rms_eps);
-            ggml_tensor * logits = ggml_mul_mat(ctx, w.output, normed);
+            ggml_tensor * logits = lora_mul_mat(ctx, w.lora.get(), w.output, normed);
             ggml_set_output(logits);
-            ggml_cgraph * gf = ggml_new_graph_custom(ctx, 1024, false);
+            ggml_cgraph * gf = ggml_new_graph_custom(ctx, 1024 + out_lora_extra, false);
             ggml_build_forward_expand(gf, logits);
 
             if (!cached_dynamic_output_alloc.valid() ||
@@ -12891,10 +13252,24 @@ bool deepseek4_prefill_layer_major(
     ggml_context * resid_ctx = nullptr;
     ggml_backend_buffer_t resid_buf = nullptr;
     ggml_tensor * device_residual = nullptr;
-    if (ds4_layer_major_device_residual_requested() && device >= 0) {
+    // A dense-owner split's expert-only rank runs the same bands without a
+    // residual or Engram rows (ds4_expert_only_step).
+    const bool expert_only = cache.cluster_rt && ds4_cluster_is_expert_only_rank(*cache.cluster_rt);
+    if (ds4_layer_major_device_residual_requested() && device >= 0 && !expert_only) {
         const size_t bytes = (size_t) n_tokens * hc_dim * sizeof(float);
         size_t free_b = 0, total_b = 0;
         ggml_backend_cuda_get_device_memory(device, &free_b, &total_b);
+        if ((size_t) n_tokens > deepseek4_layer_major_residual_rows(free_b, hc_dim * sizeof(float))) {
+            // Cached pool blocks count as used: release them and look again
+            // before falling back to the host residual.
+            ggml_backend_synchronize(backend);
+            ggml_backend_cuda_trim_pool(backend);
+            if (moe_hybrid->cold_backend && moe_hybrid->cold_backend != backend) {
+                ggml_backend_synchronize(moe_hybrid->cold_backend);
+                ggml_backend_cuda_trim_pool(moe_hybrid->cold_backend);
+            }
+            ggml_backend_cuda_get_device_memory(device, &free_b, &total_b);
+        }
         if ((size_t) n_tokens <= deepseek4_layer_major_residual_rows(free_b, hc_dim * sizeof(float))) {
             ggml_init_params p{};
             p.mem_size = 2 * ggml_tensor_overhead();
@@ -12918,7 +13293,7 @@ bool deepseek4_prefill_layer_major(
         ggml_context * ctx; ggml_backend_buffer_t buf;
         ~ResidualRelease() { if (buf) ggml_backend_buffer_free(buf); if (ctx) ggml_free(ctx); }
     } residual_release{resid_ctx, resid_buf};
-    std::vector<float> residual(device_residual ? 0 : (size_t) n_tokens * hc_dim);
+    std::vector<float> residual(device_residual || expert_only ? 0 : (size_t) n_tokens * hc_dim);
     std::vector<float> pre((size_t) n_tokens * (size_t) n_hc, 0.0f);
     for (int t = 0; t < n_tokens; ++t) pre[(size_t) t * n_hc] = 1.0f;
     // Each band hashes its Engram rows from the tokens before it, whatever
@@ -12947,7 +13322,10 @@ bool deepseek4_prefill_layer_major(
         ? deepseek4_pipeline_parts(bands, pipeline_bands)
         : bands;
     Ds4PrefillPipeline pipeline_state;
-    bool pipelined = pipeline_requested && cluster_pipeline && device_residual && !cache.pipeline_off;
+    // Dense-owner split: the pipeline defers the cold owner behind the device
+    // owner join, which rank 0 does not run there: every rank reports 0 below.
+    bool pipelined = pipeline_requested && cluster_pipeline && device_residual && !cache.pipeline_off &&
+        !(cache.cluster_rt && ds4_cluster_dense_mode(*cache.cluster_rt));
     if (cluster_multi && pipeline_requested && cluster_pipeline) {
         std::vector<int32_t> flags;
         std::string agree_err;
@@ -12966,6 +13344,8 @@ bool deepseek4_prefill_layer_major(
                          pipelined ? "active"
                          : !cluster_pipeline ? "inactive (cluster bands too short)"
                          : !device_residual ? "inactive (needs the device residual)"
+                         : cache.cluster_rt && ds4_cluster_dense_mode(*cache.cluster_rt)
+                                            ? "inactive (not with --cluster-dense-rank 0)"
                                             : "inactive (off after a failed prefill)",
                          run_bands.size());
         }
@@ -12977,7 +13357,7 @@ bool deepseek4_prefill_layer_major(
     if (pipelined && run_bands.size() >= 2) {
         int max_rows = 0;
         for (int c : run_bands) max_rows = std::max(max_rows, c);
-        if (pipeline_state.init(moe_hybrid->cold_backend, n_embd, max_rows)) {
+        if (pipeline_state.init(backend, moe_hybrid->cold_backend, n_embd, max_rows)) {
             band.pipeline = &pipeline_state;
         } else {
             std::fprintf(stderr, "[deepseek4] pipeline staging allocation failed; bands run in turn\n");
@@ -12989,7 +13369,7 @@ bool deepseek4_prefill_layer_major(
     Ds4EngramReadAhead engram_ahead;
     std::vector<std::vector<float>> & band_keys = engram_ahead.keys;
     std::vector<uint8_t> band_keys_shared(run_bands.size(), 0);
-    if (ds4_engram_on_device() && w.engram_runtime && token_ids) {
+    if (ds4_engram_on_device() && w.engram_runtime && token_ids && !expert_only) {
         engram_ahead.start(w, context_before, token_ids, kv_start, run_bands);
     }
     std::vector<float> band_pre, band_out;
@@ -13017,20 +13397,28 @@ bool deepseek4_prefill_layer_major(
             band.engram_keys_shared = band_keys.empty() ? nullptr : &band_keys_shared[bi];
             cache.layer_major_band = &band;
             const float * input = il == 0 ? embed + (size_t) first * n_embd
-                                : device_residual ? nullptr
+                                : device_residual || expert_only ? nullptr
                                                   : residual.data() + (size_t) first * hc_dim;
+            if (!device_residual && !expert_only) {
+                // Host residual: ensure prior band copies/graphs finish before
+                // this band's graph capture begins.
+                ggml_backend_synchronize(backend);
+                if (moe_hybrid->cold_backend && moe_hybrid->cold_backend != backend) {
+                    ggml_backend_synchronize(moe_hybrid->cold_backend);
+                }
+            }
             ok = deepseek4_step_layer_range(
                 backend, device, w, cache, band_out, input, count, pos, il, il + 1,
                 /*out_logits=*/nullptr, token_ids + first, telemetry,
                 /*allow_decode_graph_reuse=*/true, /*verify_hooks=*/nullptr,
                 moe_hybrid, expert_runtime, routing_stats);
             cache.layer_major_band = nullptr;
-            if (!ok || band_out.size() != (size_t) count * hc_dim) {
+            if (!ok || (!expert_only && band_out.size() != (size_t) count * hc_dim)) {
                 std::fprintf(stderr, "[deepseek4] layer-major prefill failed at layer %d pos %d\n", il, pos);
                 ok = false;
                 break;
             }
-            if (!device_residual) {
+            if (!device_residual && !expert_only) {
                 std::memcpy(residual.data() + (size_t) first * hc_dim, band_out.data(),
                             band_out.size() * sizeof(float));
             }
@@ -13051,7 +13439,7 @@ bool deepseek4_prefill_layer_major(
         if (device_residual) {
             ok = ds4_residual_rows_copy(device_residual, first, rows, tail->residual.data(),
                                         /*to_device=*/false);
-        } else {
+        } else if (!expert_only) {
             std::memcpy(tail->residual.data(), residual.data() + (size_t) first * hc_dim,
                         sizeof(float) * tail->residual.size());
         }

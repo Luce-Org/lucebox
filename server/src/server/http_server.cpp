@@ -35,6 +35,7 @@
 #include "json_schema_grammar.h"
 #include "pin_friendly_prompt.h"
 #include "common/kv_rotation.h"
+#include "common/lora.h"
 #include "common/sha1.h"
 #include "pflash/pflash_drafter.h"
 #include "pflash/pflash_selection.h"
@@ -55,6 +56,7 @@
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
+#include <filesystem>
 #include <system_error>
 #include <cstdlib>
 #include <cstring>
@@ -780,17 +782,24 @@ static std::string context_overflow_message(int max_ctx, int prompt_tokens, int 
            " in the completion). Please reduce the length of the messages or completion.";
 }
 
-static bool prompt_ends_in_open_think(const std::string & prompt) {
+static bool prompt_ends_in_open_think(const std::string & prompt,
+                                      const std::string & arch = {}) {
     static constexpr const char * kThinkOpen = "<think>";
     static constexpr size_t kThinkOpenLen = 7;
+    static constexpr const char * kNemoThinkOpen = "[THINK]";
+    static constexpr size_t kNemoThinkOpenLen = 7;
     size_t end = prompt.size();
     while (end > 0) {
         char c = prompt[end - 1];
         if (c != ' ' && c != '\n' && c != '\r' && c != '\t') break;
         --end;
     }
-    return end >= kThinkOpenLen &&
-           prompt.compare(end - kThinkOpenLen, kThinkOpenLen, kThinkOpen) == 0;
+    if (end >= kThinkOpenLen &&
+        prompt.compare(end - kThinkOpenLen, kThinkOpenLen, kThinkOpen) == 0) {
+        return true;
+    }
+    return arch == "nemochonk" && end >= kNemoThinkOpenLen &&
+           prompt.compare(end - kNemoThinkOpenLen, kNemoThinkOpenLen, kNemoThinkOpen) == 0;
 }
 
 // ─── piecewise keep-ratio curve ─────────────────────────────────────────
@@ -1155,18 +1164,52 @@ int resolve_max_output_tokens(const json & body, int default_max_tokens) {
     // max_completion_tokens: -1 to mean "no explicit limit"; 0 is also
     // invalid as a budget. Treat non-positive values as unset so they
     // fall back to the server default instead of yielding zero tokens.
-    auto field_or_default = [&](const char * key) {
-        const int value = body.at(key).get<int>();
-        return value > 0 ? value : default_max_tokens;
-    };
-    if (body.contains("max_tokens")) {
-        return field_or_default("max_tokens");
-    }
-    if (body.contains("max_output_tokens")) {
-        return field_or_default("max_output_tokens");
-    }
-    if (body.contains("max_completion_tokens")) {
-        return field_or_default("max_completion_tokens");
+    //
+    // Explicit JSON nulls represent unset optional fields (the OpenAI API
+    // default) and continue to lower-priority aliases or default_max_tokens.
+    // Malformed non-null types on the selected alias throw json::type_error
+    // so route_request can reject them with a 400.
+    for (const char * key : {"max_tokens", "max_output_tokens", "max_completion_tokens"}) {
+        const auto it = body.find(key);
+        if (it == body.end() || it->is_null()) {
+            continue;
+        }
+        if (it->is_number_unsigned()) {
+            const uint64_t uval = it->get<uint64_t>();
+            if (uval > static_cast<uint64_t>(std::numeric_limits<int>::max())) {
+                return std::numeric_limits<int>::max();
+            }
+            if (uval == 0) {
+                return default_max_tokens;
+            }
+            return static_cast<int>(uval);
+        } else if (it->is_number_float()) {
+            const double fval = it->get<double>();
+            if (!std::isfinite(fval)) {
+                throw json::type_error::create(
+                    302, "type must be finite number, but is non-finite", &(*it));
+            }
+            if (fval <= 0.0) {
+                return default_max_tokens;
+            }
+            if (fval > static_cast<double>(std::numeric_limits<int>::max())) {
+                return std::numeric_limits<int>::max();
+            }
+            if (std::floor(fval) != fval) {
+                throw json::type_error::create(
+                    302, "type must be integer, but is fractional number", &(*it));
+            }
+            return static_cast<int>(fval);
+        } else {
+            const int64_t raw_value = it->get<int64_t>();
+            if (raw_value <= 0) {
+                return default_max_tokens;
+            }
+            if (raw_value > std::numeric_limits<int>::max()) {
+                return std::numeric_limits<int>::max();
+            }
+            return static_cast<int>(raw_value);
+        }
     }
     return default_max_tokens;
 }
@@ -1209,6 +1252,10 @@ SamplerCfg parse_request_sampler(const json & body,
         const auto * value = non_null_request_field(body, name);
         return value ? value->get<float>() : fallback;
     };
+    const auto nullable_int = [&body](const char * name, int fallback) {
+        const auto * value = non_null_request_field(body, name);
+        return value ? value->get<int>() : fallback;
+    };
     SamplerCfg sampler;
     sampler.temp = nullable_float(
         "temperature",
@@ -1216,8 +1263,15 @@ SamplerCfg parse_request_sampler(const json & body,
     const bool card = !defaults.greedy || sampler.temp > 0.0f;
     sampler.top_p = nullable_float(
         "top_p", card && defaults.has_top_p ? defaults.top_p : 1.0f);
-    sampler.top_k = body.value(
+    sampler.top_k = nullable_int(
         "top_k", card && defaults.has_top_k ? defaults.top_k : 0);
+    const json * min_p_field = non_null_request_field(body, "min_p");
+    if (!min_p_field && body.contains("extra_body") && body["extra_body"].is_object()) {
+        min_p_field = non_null_request_field(body["extra_body"], "min_p");
+    }
+    sampler.min_p = std::max(0.0f, min_p_field
+        ? min_p_field->get<float>()
+        : (card && defaults.has_min_p ? defaults.min_p : 0.0f));
     if (const auto * seed = non_null_request_field(body, "seed")) {
         sampler.seed = seed->get<uint64_t>();
         sampler.has_seed = true;
@@ -1231,14 +1285,15 @@ SamplerCfg parse_request_sampler(const json & body,
     // HuggingFace-style multiplicative repetition penalty (also used by
     // vLLM, llama.cpp, etc.). Accepts both "repetition_penalty" and the
     // shorter "rep_pen" for daemon compatibility.
-    sampler.rep_pen = body.value(
-        "repetition_penalty",
-        body.value("rep_pen",
-                   card && defaults.has_repetition_penalty
-                       ? defaults.repetition_penalty
-                       : 1.0f));
-    if (body.contains("rep_window")) {
-        sampler.rep_window = body["rep_window"].get<int>();
+    const json * rep_pen = non_null_request_field(body, "repetition_penalty");
+    if (!rep_pen) rep_pen = non_null_request_field(body, "rep_pen");
+    sampler.rep_pen = rep_pen
+        ? rep_pen->get<float>()
+        : (card && defaults.has_repetition_penalty
+               ? defaults.repetition_penalty
+               : 1.0f);
+    if (const auto * window = non_null_request_field(body, "rep_window")) {
+        sampler.rep_window = window->get<int>();
     }
     return sampler;
 }
@@ -1257,15 +1312,22 @@ void apply_no_thinking_sampler_defaults(const json & body,
     if (no_thinking.has_top_p && !non_null_request_field(body, "top_p")) {
         sampler.top_p = no_thinking.top_p;
     }
-    if (no_thinking.has_top_k && !body.contains("top_k")) {
+    if (no_thinking.has_top_k && !non_null_request_field(body, "top_k")) {
         sampler.top_k = no_thinking.top_k;
+    }
+    if (no_thinking.has_min_p) {
+        const bool min_p_set = non_null_request_field(body, "min_p") != nullptr ||
+            (body.contains("extra_body") && body["extra_body"].is_object() &&
+             non_null_request_field(body["extra_body"], "min_p") != nullptr);
+        if (!min_p_set) sampler.min_p = (std::max)(0.0f, no_thinking.min_p);
     }
     if (no_thinking.has_presence_penalty &&
         !non_null_request_field(body, "presence_penalty")) {
         sampler.pres_pen = no_thinking.presence_penalty;
     }
     if (no_thinking.has_repetition_penalty &&
-        !body.contains("repetition_penalty") && !body.contains("rep_pen")) {
+        !non_null_request_field(body, "repetition_penalty") &&
+        !non_null_request_field(body, "rep_pen")) {
         sampler.rep_pen = no_thinking.repetition_penalty;
     }
 }
@@ -1283,17 +1345,18 @@ static const json * find_tool_function(const json & tools,
                                        const std::string & name) {
     if (!tools.is_array() || name.empty()) return nullptr;
     for (const auto & tool : tools) {
-        if (!tool.contains("function") || !tool["function"].is_object()) {
-            continue;
-        }
-        const json & fn = tool["function"];
-        if (fn.value("name", "") == name) return &fn;
+        const json * fn = tool_function_object(tool);
+        if (fn && tool_json_string(*fn, "name") == name) return fn;
     }
     return nullptr;
 }
 
 static std::string first_tool_parameter_name(const json & function_def) {
-    const auto & params = function_def.value("parameters", json::object());
+    json params = json::object();
+    if (function_def.is_object()) {
+        const auto it = function_def.find("parameters");
+        if (it != function_def.end() && it->is_object()) params = *it;
+    }
     if (params.contains("required") && params["required"].is_array()) {
         for (const auto & name : params["required"]) {
             if (name.is_string()) return name.get<std::string>();
@@ -1307,6 +1370,21 @@ static std::string first_tool_parameter_name(const json & function_def) {
     return "";
 }
 
+// The unique tool in `tools` whose function name is a non-empty string,
+// ignoring null/malformed entries. Returns nullptr when zero or >1 valid
+// tools exist.
+static const json * named_singleton_function(const json & tools) {
+    if (!tools.is_array()) return nullptr;
+    const json * only = nullptr;
+    for (const auto & tool : tools) {
+        const json * fn = tool_function_object(tool);
+        if (!fn || tool_json_string(*fn, "name").empty()) continue;
+        if (only) return nullptr;
+        only = fn;
+    }
+    return only;
+}
+
 static const json * select_stall_recovery_function(const json & tools,
                                                    const json & tool_choice) {
     if (!tools.is_array() || tools.empty()) return nullptr;
@@ -1314,35 +1392,29 @@ static const json * select_stall_recovery_function(const json & tools,
     if (tool_choice.is_object() && tool_choice.contains("function") &&
         tool_choice["function"].is_object()) {
         const std::string forced_name =
-            tool_choice["function"].value("name", "");
+            tool_json_string(tool_choice["function"], "name");
         // If the request forced a concrete function, recovery must honor it;
         // falling back to terminal here would synthesize invalid tool XML.
         return find_tool_function(tools, forced_name);
     }
 
-    if (tool_choice.is_string() && tool_choice.get<std::string>() == "required" &&
-        tools.size() == 1 && tools[0].contains("function") &&
-        tools[0]["function"].is_object()) {
-        return &tools[0]["function"];
+    if (tool_choice.is_string() && tool_choice.get<std::string>() == "required") {
+        if (const json * only = named_singleton_function(tools)) return only;
     }
 
     if (const json * terminal = find_tool_function(tools, "terminal")) {
         return terminal;
     }
-    if (tools.size() == 1 && tools[0].contains("function") &&
-        tools[0]["function"].is_object()) {
-        return &tools[0]["function"];
-    }
-    return nullptr;
+    return named_singleton_function(tools);
 }
 
-static std::string build_stall_tool_prefix(const json & tools,
-                                           const json & tool_choice) {
+std::string build_stall_tool_prefix(const json & tools,
+                                    const json & tool_choice) {
     const json * function_def =
         select_stall_recovery_function(tools, tool_choice);
     if (!function_def) return "\n<function=";
 
-    const std::string name = function_def->value("name", "");
+    const std::string name = tool_json_string(*function_def, "name");
     if (name.empty()) return "\n<function=";
 
     std::string prefix = "\n<function=" + name + ">\n";
@@ -1477,10 +1549,21 @@ json build_props_body(const ServerConfig & config,
                 {"shared_prefix_wait_min_tokens", config.shared_prefix_wait_min_tokens},
                 {"decode_kv_offload_bytes", config.decode_kv_offload_bytes},
             }},
+            {"thermal_hint", {
+                {"file", config.thermal_hint_file},
+                {"interval_ms", config.thermal_hint_interval_ms},
+            }},
             // Device placement strings (e.g. "auto:0", "cuda:0"). Empty
             // string when no draft model is loaded.
             {"target_device",   config.target_device},
             {"draft_device",    config.draft_device.empty() ? json(nullptr) : json(config.draft_device)},
+            {"loras", [&]() {
+                json arr = json::array();
+                for (const LoraAdapterSpec & spec : config.loras) {
+                    arr.push_back({{"path", spec.path}, {"scale", spec.scale}});
+                }
+                return arr;
+            }()},
         }},
         {"reasoning", {
             {"supported",         reasoning_supported},
@@ -1646,6 +1729,37 @@ static void append_file_identity(std::vector<uint8_t> & buf,
     buf.insert(buf.end(), digest, digest + 20);
 }
 
+// Hashes full file contents (up to 64 MiB) plus path/size/mtime so small
+// configuration/routing assets (even padded > 2 MiB) have zero middle blind spots.
+static void append_full_file_identity(std::vector<uint8_t> & buf, const std::string & path) {
+    uint32_t plen = (uint32_t)path.size();
+    buf.insert(buf.end(), (uint8_t *)&plen, (uint8_t *)&plen + 4);
+    buf.insert(buf.end(), path.begin(), path.end());
+    if (path.empty()) return;
+    struct stat st{};
+    int64_t file_size = 0, file_mtime = 0;
+    if (::stat(path.c_str(), &st) == 0) {
+        file_size  = (int64_t)st.st_size;
+        file_mtime = (int64_t)st.st_mtime;
+    }
+    buf.insert(buf.end(), (uint8_t *)&file_size,  (uint8_t *)&file_size  + 8);
+    buf.insert(buf.end(), (uint8_t *)&file_mtime, (uint8_t *)&file_mtime + 8);
+    constexpr int64_t kMaxFullHashBytes = 64LL << 20;
+    if (file_size > kMaxFullHashBytes) {
+        append_file_identity(buf, path, /*content=*/true);
+        return;
+    }
+    uint8_t digest[20] = {};
+    std::ifstream in(path, std::ios::binary);
+    if (in && file_size > 0) {
+        std::vector<uint8_t> data((size_t)file_size);
+        in.read(reinterpret_cast<char *>(data.data()), (std::streamsize)file_size);
+        data.resize((size_t)std::max<std::streamsize>(0, in.gcount()));
+        sha1_hash(data.data(), data.size(), digest);
+    }
+    buf.insert(buf.end(), digest, digest + 20);
+}
+
 static uint64_t disk_cache_ttl_seconds(double hours) {
     if (!(hours > 0.0)) return 0;  // 0 (or invalid) = never expire
     const double secs = hours * 3600.0;
@@ -1721,6 +1835,49 @@ static std::array<uint8_t, 16> compute_disk_cache_salt(const ServerConfig & cfg)
     append_file_identity(buf, cfg.draft_path, /*content=*/false);
     if (!cfg.ple_path.empty()) {
         append_file_identity(buf, cfg.ple_path, /*content=*/true);
+    }
+    if (cfg.ds4_routing_digest.has_value()) {
+        static constexpr char kRoutingDigestTag[] = "ds4-routing-digest";
+        buf.insert(buf.end(), std::begin(kRoutingDigestTag), std::end(kRoutingDigestTag));
+        buf.insert(buf.end(), cfg.ds4_routing_digest->begin(), cfg.ds4_routing_digest->end());
+    } else {
+        if (!cfg.ds4_router_bias_path.empty()) {
+            static constexpr char kRouterBiasTag[] = "ds4-router-bias";
+            buf.insert(buf.end(), std::begin(kRouterBiasTag), std::end(kRouterBiasTag));
+            append_full_file_identity(buf, cfg.ds4_router_bias_path);
+        }
+        if (!cfg.ds4_protected_experts_path.empty()) {
+            static constexpr char kProtectedExpertsTag[] = "ds4-protected-experts";
+            buf.insert(buf.end(), std::begin(kProtectedExpertsTag), std::end(kProtectedExpertsTag));
+            append_full_file_identity(buf, cfg.ds4_protected_experts_path);
+        }
+    }
+    if (!cfg.loras.empty()) {
+        static constexpr char kLoraTag[] = "lora";
+        buf.insert(buf.end(), std::begin(kLoraTag), std::end(kLoraTag));
+        const bool have_pinned = (cfg.lora_digests.size() == cfg.loras.size());
+        for (size_t i = 0; i < cfg.loras.size(); ++i) {
+            const LoraAdapterSpec & spec = cfg.loras[i];
+            if (have_pinned) {
+                buf.insert(buf.end(),
+                           cfg.lora_digests[i].begin(), cfg.lora_digests[i].end());
+            } else {
+                uint8_t lora_digest[20] = {};
+                std::string sha_err;
+                if (luce::common::compute_lora_file_sha1(spec.path, lora_digest, sha_err)) {
+                    buf.insert(buf.end(), std::begin(lora_digest), std::end(lora_digest));
+                } else {
+                    append_file_identity(buf, spec.path, /*content=*/true);
+                }
+            }
+            const float norm_scale = (spec.scale == 0.0f) ? 0.0f : spec.scale;
+            uint32_t scale_bits = 0;
+            static_assert(sizeof(scale_bits) == sizeof(norm_scale));
+            std::memcpy(&scale_bits, &norm_scale, sizeof(scale_bits));
+            buf.insert(buf.end(),
+                       reinterpret_cast<const uint8_t *>(&scale_bits),
+                       reinterpret_cast<const uint8_t *>(&scale_bits) + sizeof(scale_bits));
+        }
     }
 
     uint8_t digest[20];
@@ -1824,17 +1981,30 @@ size_t HttpServer::concurrent_prefix_budget(size_t per_checkpoint, int slots) co
 PrefixCacheBudget resolve_prefix_cache_budget(const ServerConfig & config,
                                               const ModelBackend & backend) {
     PrefixCacheBudget out;
-    // No prefix cache, nothing to bound (e.g. single-sequence paged serving).
-    if (config.prefix_cache_cap <= 0) return out;
+    const size_t allowance = backend.snapshot_allowance_bytes();
+    // Neither inline nor full-prompt prefix caching enabled: still expose any
+    // finite backend allowance (including 0) so disk staging stays bounded.
+    if (config.prefix_cache_cap <= 0 && config.prefill_cache_cap <= 0) {
+        if (allowance != SIZE_MAX) {
+            out.bytes = allowance;
+            out.bounded = true;
+        }
+        return out;
+    }
     if (config.concurrent_prefix_cache) {
         out.automatic = config.concurrent_prefix_cache_max_bytes ==
             ServerConfig::kPrefixCacheBudgetAuto;
         // Auto starts at the old 4 GiB default; the scheduler resizes it once
         // the batch engine, which owns paged checkpoints, can size one
         // (concurrent_prefix_budget below).
-        out.bytes = out.automatic ? ServerConfig::kConcurrentPrefixBudgetFloor
-                                  : config.concurrent_prefix_cache_max_bytes;
-        out.bytes = std::min(out.bytes, backend.snapshot_allowance_bytes());
+        const size_t base = out.automatic ? ServerConfig::kConcurrentPrefixBudgetFloor
+                                          : config.concurrent_prefix_cache_max_bytes;
+        out.uncapped_bytes = base;
+        out.uncapped_bounded = (base > 0);
+        out.bytes = out.uncapped_bounded
+            ? std::min(base, allowance)
+            : (allowance != SIZE_MAX ? allowance : 0);
+        out.bounded = out.uncapped_bounded || (allowance != SIZE_MAX);
         return out;
     }
     out.automatic =
@@ -1844,28 +2014,47 @@ PrefixCacheBudget resolve_prefix_cache_budget(const ServerConfig & config,
     out.sized = full_context_bytes > 0;
     if (!out.sized) {
         // The cache cannot check a capture it cannot size, so a requested
-        // limit would never apply. Auto stays unlimited, as before.
+        // limit would never apply. Auto stays unlimited unless the backend
+        // reports zero allowance (no snapshots permitted).
         if (!out.automatic && config.prefix_cache_max_bytes != 0) {
             out.error = "--prefix-cache-max-mib needs a backend that can size "
                         "prefix snapshots (Qwen or DeepSeek4 single-sequence "
                         "serving); this one cannot. Use --prefix-cache-slots "
                         "to bound memory.";
+        } else if (allowance == 0) {
+            out.bytes = 0;
+            out.bounded = true;
         }
         return out;
     }
     if (!out.automatic) {
-        out.bytes = config.prefix_cache_max_bytes;
+        if (config.prefix_cache_max_bytes == 0) {
+            out.uncapped_bytes = 0;
+            out.uncapped_bounded = false;
+            if (allowance != SIZE_MAX) {
+                out.bytes = allowance;
+                out.bounded = true;
+            }
+        } else {
+            out.uncapped_bytes = config.prefix_cache_max_bytes;
+            out.uncapped_bounded = true;
+            out.bytes = std::min(config.prefix_cache_max_bytes, allowance);
+            out.bounded = true;
+        }
         return out;
     }
     // Room for three snapshots at the backend's full context: the
     // system/tools head, the conversation's restore point, and the capture
     // in flight. Never more than a quarter of the memory available.
-    out.bytes = full_context_bytes * 3;
+    size_t base = full_context_bytes * 3;
     const size_t memory = budgetable_memory_bytes();
-    if (memory > 0) out.bytes = std::min(out.bytes, memory / 4);
-    // A backend that sized its snapshot allowance against device memory (a
-    // split model's smaller target GPU) refuses captures past it; evict first.
-    out.bytes = std::min(out.bytes, backend.snapshot_allowance_bytes());
+    if (memory > 0) base = std::min(base, memory / 4);
+    out.uncapped_bytes = base;
+    out.uncapped_bounded = true;
+    // A backend that sized its snapshot allowance against device/shared memory
+    // refuses captures past it; enforce even when allowance is 0.
+    out.bytes = std::min(base, allowance);
+    out.bounded = true;
     return out;
 }
 
@@ -1912,6 +2101,20 @@ HttpServer::HttpServer(luce::engine::LuceEngine & engine,
     #ifdef LUCE_HAS_CURL
     curl_global_init(CURL_GLOBAL_DEFAULT);
     #endif
+    {
+        const PrefixCacheBudget init_budget = resolve_prefix_cache_budget(config_, backend_);
+        // Apply resident and peak bounds unconditionally: full-prompt caching
+        // (--prefill-cache-slots) and disk staging remain active even when
+        // inline prefix caching (--prefix-cache-slots 0) is disabled.
+        prefix_cache_.set_resident_budget(init_budget.bytes, init_budget.bounded);
+        // Preserve the pre-allowance ceiling separately from the applied budget so
+        // rebudget_prefix_cache() can recover up to the configured/auto limit if
+        // backend allowance increases after reinstatement.
+        prefix_budget_cap_ = init_budget.uncapped_bytes;
+        prefix_budget_cap_bounded_ = init_budget.uncapped_bounded;
+        prefix_budget_applied_ = init_budget.bytes;
+        prefix_budget_applied_bounded_ = init_budget.bounded;
+    }
     prefix_cache_.init_full_cache(config.prefill_cache_cap);
     // Commits prune the snapshots they supersede: single-sequence serving in
     // KvCache::trim_after_commit, the concurrent scheduler as each capture lands.
@@ -2262,6 +2465,7 @@ void HttpServer::shutdown() {
     }
     engine_.stop_serving();
     cancel_queued_residency_ops();
+    if (thermal_hint_thread_.joinable()) thermal_hint_thread_.join();
 
     // Close SSE client connections.
     {
@@ -2454,6 +2658,9 @@ int HttpServer::run(const std::vector<HttpServer *> & models) {
             }
         }
     }
+    if (!config_.thermal_hint_file.empty()) {
+        thermal_hint_thread_ = std::thread([this]() { thermal_hint_writer_loop(); });
+    }
 
     // Accept loop.
     while (!stopping_.load()) {
@@ -2531,6 +2738,7 @@ int HttpServer::run(const std::vector<HttpServer *> & models) {
     for (auto & model : models_) stop_worker(model.server);
     engine_.stop_serving();
     for (auto & model : models_) model.server->engine_.stop_serving();
+    if (thermal_hint_thread_.joinable()) thermal_hint_thread_.join();
     // The serving thread is gone: residency operations still queued never run.
     cancel_queued_residency_ops();
 
@@ -2582,6 +2790,13 @@ void HttpServer::handle_client(SocketHandle fd) {
     // reinstating them (residency.cpp, docs/specs/model-swap.md).
     if (hr.path == "/v1/residency" && (hr.method == "GET" || hr.method == "POST")) {
         handle_residency_request(fd, hr.method, hr.body);
+        socket_close(fd);
+        return;
+    }
+
+    // Thermal hint for the box fan controller (see ServerStatus::thermal_hint).
+    if (hr.method == "GET" && hr.path == "/v1/lucebox/thermal") {
+        send_response(fd, 200, "application/json", thermal_hint_json().dump() + "\n");
         socket_close(fd);
         return;
     }
@@ -3082,7 +3297,7 @@ bool HttpServer::attach_output_constraint(SocketHandle fd, ParsedRequest & req) 
     }
 
     const bool tools_off = tool_checks::tool_choice_is_none(req.tool_choice);
-    const bool has_tools = req.tools.is_array() && !req.tools.empty() && !tools_off;
+    const bool has_tools = has_declared_tool(req.tools) && !tools_off;
     const bool must_call = has_tools && http_detail::tool_choice_requires_call(req.tool_choice);
 
     if (has_custom && must_call) {
@@ -3118,10 +3333,23 @@ bool HttpServer::attach_output_constraint(SocketHandle fd, ParsedRequest & req) 
     }
     OutputConstraint::Options options;
     if (req.started_in_thinking) {
+        const bool is_nemochonk = config_.arch == "nemochonk" ||
+            (chat_codec_ && chat_codec_->id().rfind("nemochonk/", 0) == 0);
         options.wait_for = config_.think_marker_token_ids.empty()
-            ? std::string("</think>")
+            ? std::string(is_nemochonk ? "[/THINK]" : "</think>")
             : tokenizer_.decode(config_.think_marker_token_ids);
-        if (think_tags_are_tokens()) options.wait_for_token = think_close_token(tokenizer_);
+        if (think_tags_are_tokens()) {
+            if (config_.think_marker_token_ids.size() == 1) {
+                options.wait_for_token = config_.think_marker_token_ids.front();
+            } else if (is_nemochonk) {
+                const int32_t close_id = tokenizer_.token_to_id("[/THINK]");
+                if (close_id >= 0 && tokenizer_.is_added_token(close_id)) {
+                    options.wait_for_token = close_id;
+                }
+            } else {
+                options.wait_for_token = think_close_token(tokenizer_);
+            }
+        }
     }
     options.release_prefixes = std::move(openers);
     options.calls_only = must_call;
@@ -3149,7 +3377,12 @@ bool HttpServer::parse_common_request_fields(
     resolve_request_max_output(body, config_, req);
 
     req.sampler = parse_request_sampler(body, config_.sampler_defaults);
-    if (body.contains("tools")) req.tools = body["tools"];
+    if (body.contains("tools")) {
+        req.tools = sanitize_tool_definitions(body["tools"]);
+    }
+    if (!req.ordered_tools.is_null()) {
+        req.ordered_tools = sanitize_tool_definitions(req.ordered_tools);
+    }
     // Tool choice constraint for hint generation.
     if (body.contains("tool_choice")) req.tool_choice = body["tool_choice"];
 
@@ -3257,9 +3490,10 @@ void apply_request_reasoning(
     // Explicit thinking budgets override reasoning-effort tiers. Template
     // kwargs can still override whether the rendered prompt enables thinking.
     // Default: thinking OFF (Qwen3.6 thinking wrecks DFlash acceptance
-    // rates; clients opt in explicitly). Qwen3.8-Flash-Next's own template
-    // thinks by default, so it keeps the budget envelope on unless disabled.
-    bool enable_thinking = config.arch == "qwen4exp";
+    // rates; clients opt in explicitly). Qwen3.8-Flash-Next's and NemoChonk's
+    // own templates think by default, so they keep the budget envelope on
+    // unless disabled.
+    bool enable_thinking = config.arch == "qwen4exp" || config.arch == "nemochonk";
     int request_budget_tokens = -1;
     int request_reply_budget = -1;
     int effort_phase1_cap = -1;
@@ -3269,6 +3503,7 @@ void apply_request_reasoning(
     std::string normalized_effort;
 
     req.thinking_opt_in = enable_thinking;
+    req.thinking_unbounded_total = false;
     req.per_req_phase1_cap = -1;
     req.per_req_reply_budget = -1;
     req.preserve_thinking = -1;
@@ -3334,6 +3569,7 @@ void apply_request_reasoning(
     }
     if (body.contains("thinking") && body["thinking"].is_object()) {
         const auto & thinking = body["thinking"];
+        bool thinking_disabled = false;
         // "adaptive" (Claude Code's default) leaves thinking to the model: the
         // same as no thinking field.
         if (thinking.contains("type") && thinking.value("type", "") != "adaptive") {
@@ -3341,13 +3577,17 @@ void apply_request_reasoning(
             const bool enabled = thinking.value("type", "") == "enabled";
             enable_thinking = enabled;
             req.thinking_opt_in = enabled;
+            thinking_disabled = !enabled;
         }
-        if (thinking.contains("budget_tokens") &&
+        // Ignore budget_tokens / reply_budget on an explicitly disabled
+        // thinking object so a later enable_thinking=true kwarg cannot
+        // resurrect tiny budgets from a disabled block.
+        if (!thinking_disabled && thinking.contains("budget_tokens") &&
             thinking["budget_tokens"].is_number_integer()) {
             client_chose_thinking = true;
             request_budget_tokens = thinking["budget_tokens"].get<int>();
         }
-        if (thinking.contains("reply_budget") &&
+        if (!thinking_disabled && thinking.contains("reply_budget") &&
             thinking["reply_budget"].is_number_integer()) {
             const int reply_budget = thinking["reply_budget"].get<int>();
             if (reply_budget >= 0) {
@@ -3370,7 +3610,8 @@ void apply_request_reasoning(
             client_chose_thinking = true;
             enable_thinking = kwargs["thinking"].get<bool>();
         }
-        if (kwargs.contains("enable_thinking")) {
+        if (kwargs.contains("enable_thinking") &&
+            kwargs["enable_thinking"].is_boolean()) {
             client_chose_thinking = true;
             enable_thinking = kwargs["enable_thinking"].get<bool>();
         }
@@ -3391,6 +3632,18 @@ void apply_request_reasoning(
     if (req.default_reasoning_applied) {
         apply_reasoning_effort(config.default_reasoning_effort);
     }
+    // Native codecs whose template cannot disable thinking (e.g. Mistral 5 /
+    // NemoChonk, whose [MODEL_SETTINGS] only accepts low/high/max) still emit
+    // [THINK] when thinking is disabled. Keep the budget force-close hook
+    // armed whenever the native codec renders the prompt, without mutating
+    // enable_thinking (custom --chat-template-file stays untouched) and
+    // without shrinking the client's total max_tokens allowance.
+    const bool native_cannot_disable =
+        codec && !codec->supports_disabling_thinking() &&
+        config.chat_template_src.empty() && config.chat_codec != "none";
+    if (native_cannot_disable) {
+        req.thinking_opt_in = true;
+    }
     // The template's effort when thinking is on without one (DeepSeek: high).
     // Only API-style thinking.type="enabled" also selects the high budget
     // tier; bare template toggles affect rendering alone.
@@ -3404,15 +3657,21 @@ void apply_request_reasoning(
     }
     if (!enable_thinking) {
         normalized_effort.clear();
-        req.thinking_opt_in = false;
+        if (native_cannot_disable) {
+            req.thinking_unbounded_total = true;
+        } else {
+            req.thinking_opt_in = false;
+        }
     }
     req.thinking_enabled = enable_thinking;
     req.reasoning_effort = normalized_effort;
 
     // Spec §4.3 combined precedence + §4.4 clamping: thinking.budget_tokens
     // (if set) wins over reasoning.effort for the phase-1 cap; either is
-    // clamped to the server ceilings.
-    if (req.thinking_opt_in && request_budget_tokens >= 0) {
+    // clamped to the server ceilings. When thinking was disabled on a native
+    // codec that cannot disable it, keep per_req_phase1_cap / reply_budget
+    // unset so the force-close guard preserves the client's max_tokens.
+    if (req.thinking_enabled && req.thinking_opt_in && request_budget_tokens >= 0) {
         req.per_req_phase1_cap =
             (std::min)(request_budget_tokens, config.think_max_tokens);
         if (request_budget_tokens > config.think_max_tokens) {
@@ -3421,7 +3680,7 @@ void apply_request_reasoning(
                 "think_max_tokens=%d\n",
                 request_budget_tokens, config.think_max_tokens);
         }
-    } else if (req.thinking_opt_in && effort_set) {
+    } else if (req.thinking_enabled && req.thinking_opt_in && effort_set) {
         // Spec §4.4: when the client omitted max_tokens (leaving req.max_output
         // at default_max_tokens) and selected a complex tier ("x-high"/"max")
         // backed by a higher card ceiling (complex_problem_max_tokens), expand
@@ -3457,7 +3716,7 @@ void apply_request_reasoning(
                 req.max_output, reply_reserve);
         }
     }
-    if (req.thinking_opt_in && request_reply_budget >= 0) {
+    if (req.thinking_enabled && req.thinking_opt_in && request_reply_budget >= 0) {
         req.per_req_reply_budget =
             (std::min)(request_reply_budget, config.hard_limit_reply_budget);
         if (request_reply_budget > config.hard_limit_reply_budget) {
@@ -3557,12 +3816,20 @@ bool HttpServer::render_messages_to_text(
         const std::string & eos = tokenizer_.eos_id() >= 0
             ? tokenizer_.raw_token(tokenizer_.eos_id())
             : std::string();
+        std::string template_effort;
+        if (config_.arch == "qwen4exp") {
+            template_effort = qwen4exp_template_effort(req.reasoning_effort);
+        } else if (config_.arch == "nemochonk") {
+            template_effort = req.thinking_enabled
+                ? nemochonk_template_effort(req.reasoning_effort)
+                : std::string("low");
+        }
         try {
             rendered = render_chat_template_jinja(
                 config_.chat_template_src, chat_messages, bos, eos,
                 add_generation_prompt,
                 req.thinking_enabled, tools_json,
-                config_.arch == "qwen4exp" ? qwen4exp_template_effort(req.reasoning_effort) : std::string(),
+                template_effort,
                 req.preserve_thinking);
         } catch (const std::exception & e) {
             error = std::string("chat template (jinja) render failed: ") + e.what();
@@ -3594,7 +3861,7 @@ bool HttpServer::render_and_tokenize_request(
         send_error(fd, 400, error);
         return false;
     }
-    req.started_in_thinking = prompt_ends_in_open_think(req.rendered_prompt);
+    req.started_in_thinking = prompt_ends_in_open_think(req.rendered_prompt, config_.arch);
     return true;
 }
 
@@ -3791,10 +4058,10 @@ bool HttpServer::handle_model_request(SocketHandle fd, ParsedRequest & req,
                 config_.image_input_enabled,
                 backend_.image_placeholder(),
                 backend_.image_part_separator()};
-            ImageInputLimits limits;
-            limits.image_count = config_.max_request_images;
+            ImageInputLimits image_limits;
+            image_limits.image_count = config_.max_request_images;
             if (!prepare_request_images(req.messages, image_policy, normalized,
-                                        encoded_images, extraction_error, limits)) {
+                                        encoded_images, extraction_error, image_limits)) {
                 send_error(fd, 400, extraction_error);
                 return true;
             }
@@ -3891,7 +4158,7 @@ bool HttpServer::handle_model_request(SocketHandle fd, ParsedRequest & req,
                     req.rendered_prompt = std::move(best_rendered);
                     req.prompt_tokens = std::move(best_tokens);
                     req.prompt_context = std::move(best_ctx);
-                    req.started_in_thinking = prompt_ends_in_open_think(req.rendered_prompt);
+                    req.started_in_thinking = prompt_ends_in_open_think(req.rendered_prompt, config_.arch);
                     req.context_pruned = true;
                     std::fprintf(stderr,
                         "[server] context-prune %s: %d -> %d tokens (max_prompt=%d, "
@@ -3907,7 +4174,7 @@ bool HttpServer::handle_model_request(SocketHandle fd, ParsedRequest & req,
                 req.prompt_tokens, std::move(encoded_images),
                 uint64_t(std::max(0, config_.max_ctx)),
                 uint64_t(image_output_reserve(req.max_output, config_.hard_limit_reply_budget)),
-                req.images, image_error, config_.max_request_images);
+                req.images, image_error);
         if (image_status != ImagePrepareStatus::ok) {
             // A full image gate is capacity, not a bad request: clients retry 503.
             send_error(fd, image_status == ImagePrepareStatus::busy ? 503 : 400, image_error);
@@ -7168,15 +7435,23 @@ KvLease HttpServer::prepare_generation_cache(
         const ParsedRequest & req, PreparedPrompt & prepared,
         GenerateRequest & generate_request) {
     request_session_slots_.clear();
-    if (req.images) return {};
-    auto & effective_prompt = prepared.tokens;
+    // An image prompt is keyed by its image-aware ids (RAM only): the
+    // backend still serves prepared.tokens.
+    std::vector<int32_t> image_key;
+    if (req.images) {
+        image_key = req.images->cache_key(prepared.tokens);
+        if (image_key.empty()) return {};
+    }
+    auto & effective_prompt = req.images ? image_key : prepared.tokens;
+    const auto & client_key = req.images ? image_key : req.prompt_tokens;
     // Tool-heavy requests capture inline even on a miss.
     const bool prefer_inline_snap = !req.tools.empty();
     const auto boundaries = find_all_boundaries(
         effective_prompt, prefix_cache_.chat_markers());
     // A request with tools or a long enough prefix before its first user
-    // turn captures that head first (shared_prefixes_).
-    const bool prefer_tools_boundary =
+    // turn captures that head first (shared_prefixes_). Image prompts take
+    // no part in the shared-prefix ring or its token rewrite.
+    const bool prefer_tools_boundary = !req.images &&
         shared_prefixes_.prefers_head(boundaries, prefer_inline_snap);
     int forced_cut = req.pin_end_token;
     if (forced_cut <= 0) forced_cut = prepared.snapshot_cut;
@@ -7228,16 +7503,16 @@ KvLease HttpServer::prepare_generation_cache(
 
     // A compressed prompt is not raw history: only a Full-scope policy keeps its disk entry.
     DiskPrefixCachePolicy disk_policy = req.disk_cache_policy;
-    if (prepared.compressed && disk_policy.mode != DiskPrefixCacheMode::Full) {
+    if ((prepared.compressed && disk_policy.mode != DiskPrefixCacheMode::Full) || req.images) {
         disk_policy.mode = DiskPrefixCacheMode::Off;
     }
 
     KvMatchQuery match;
     match.prompt = &effective_prompt;
-    match.client_prompt = &req.prompt_tokens;
+    match.client_prompt = &client_key;
     // A compressed prompt is keyed by the tokens it serves: the same messages can be served differently (a reset,
     // a new required span), and an entry keyed by the client's tokens would restore another view's KV.
-    match.key_by_served = ppp_rewrote || prepared.compressed;
+    match.key_by_served = ppp_rewrote || prepared.compressed || req.images;
     match.disk_policy = disk_policy;
     match.compressed = prepared.compressed;
     match.unified_view = prepared.unified_view;
@@ -7252,7 +7527,7 @@ KvLease HttpServer::prepare_generation_cache(
     admit.learned_cut = learned_cut;
     admit.keep_checkpoints = !req.tool_checks_note;
     admit.agent_step = !req.tool_checks_pass && req.ends_with_tool_result;
-    kv_cache_.admit(cache, effective_prompt, req.prompt_tokens, admit, generate_request);
+    kv_cache_.admit(cache, effective_prompt, client_key, admit, generate_request);
 
     if (cache.using_restore && disk_cache_digest_enabled()) {
         checkpoints_.flush_deferred();
@@ -7290,6 +7565,8 @@ KvLease HttpServer::prepare_generation_cache(
     status_.set_flags(
         cache.using_restore, prepared.compressed,
         !config_.draft_path.empty());
+    status_.set_prefill_tokens((int)effective_prompt.size() -
+                               (cache.using_restore ? cache.prefix_len : 0));
     broadcast_status();
     return cache;
 }
@@ -7299,14 +7576,19 @@ void HttpServer::finalize_generation_cache(
         KvLease & cache, const GenerateResult & result,
         int completion_tokens, bool visible_output_seen,
         bool client_disconnected) {
-    if (req.images) return;
+    std::vector<int32_t> image_key;
+    if (req.images) {
+        image_key = req.images->cache_key(prepared.tokens);
+        if (image_key.empty()) return;
+    }
     const bool generation_produced_output = result.ok() &&
         completion_tokens > 0 && visible_output_seen && !client_disconnected;
     // A compressed prompt gets no disk key, except one served from a
-    // unified view (kept on disk too).
+    // unified view (kept on disk too); an image prompt gets none.
     const Checkpoint keyed = kv_cache_.release(
-        cache, prepared.tokens, req.prompt_tokens, generation_produced_output,
-        !prepared.compressed || prepared.unified_view);
+        cache, req.images ? image_key : prepared.tokens,
+        req.images ? image_key : req.prompt_tokens, generation_produced_output,
+        !req.images && (!prepared.compressed || prepared.unified_view));
     note_session_slot(keyed.cache_slot());
 }
 
@@ -7511,8 +7793,13 @@ json HttpServer::memory_json() const {
 }
 
 bool HttpServer::think_tags_are_tokens() const {
-    return chat_codec_ &&
-        (think_close_token(tokenizer_) >= 0 || chat_codec_->id().rfind("inkling2/", 0) == 0);
+    // NemoChonk uses [THINK]/[/THINK] control tokens as thinking boundaries
+    // (think_close_token checks "</think>", so arch/codec match explicitly).
+    return config_.arch == "nemochonk" ||
+        (chat_codec_ &&
+         (think_close_token(tokenizer_) >= 0 ||
+          chat_codec_->id().rfind("inkling2/", 0) == 0 ||
+          chat_codec_->id().rfind("nemochonk/", 0) == 0));
 }
 
 bool HttpServer::save_generated_turn(
@@ -7678,6 +7965,9 @@ void HttpServer::remember_agent_turn(
         const SseEmitter & emitter, int completion_tokens,
         bool visible_output_seen, bool client_disconnected,
         bool replay_cache) {
+    // A stop may split a token. The generated IDs would replay text the
+    // client never received, and a cancelled backend may not have kept it.
+    if (emitter.stop_hit()) return;
     ChatMessage codec_turn;
     const bool codec_turn_read = chat_codec_ && result.ok() && !client_disconnected &&
         remember_codec_turn(req, result.tokens, replay_cache ? nullptr : &turn_memory_, codec_turn);
@@ -7836,7 +8126,9 @@ void HttpServer::prepare_generation_inputs(
         req.per_req_reply_budget >= 0 ? req.per_req_reply_budget
                                       : config_.hard_limit_reply_budget,
         max_output);
-    inputs.generation_cap = budget_active
+    // When thinking was disabled on an always-thinking codec, keep the
+    // force-close guard active without capping total output below max_output.
+    inputs.generation_cap = (budget_active && !req.thinking_unbounded_total)
         ? (std::min)(thinking_ceiling + reply_budget, max_output)
         : max_output;
 
@@ -7865,7 +8157,12 @@ void HttpServer::prepare_generation_inputs(
             config_.think_close_token_ids;
         inputs.request.budget_hook.marker_token_ids =
             config_.think_marker_token_ids;
+        if (!req.started_in_thinking) {
+            inputs.request.budget_hook.open_token_ids =
+                resolve_think_open_token_ids();
+        }
         inputs.request.budget_hook.hard_limit_remaining = reply_budget;
+        inputs.request.budget_hook.loop_repeats = config_.thinking_loop_repeats;
     }
 
     if (!req.tools.empty() && !req.tool_choice.is_null()) {
@@ -7955,18 +8252,35 @@ void HttpServer::configure_generation_io(
             output.visible_output_seen = true;
             broadcast_token(text);
         }
-        if (!req.stream) return true;
+        // Even without a stream the backend needs to stop on the matching
+        // token. Use the emitter's UTF-8, thinking and tool state for both.
+        if (!req.stream && req.stop_sequences.empty()) return true;
 
-        for (const auto & chunk : emitter.emit_token(text, delivery == TokenDelivery::kThinkTag)) {
-            if (!send_job_bytes(job, chunk.data(), chunk.size())) {
-                output.client_disconnected = true;
-                return false;
+        const auto chunks = emitter.emit_token(text, delivery == TokenDelivery::kThinkTag);
+        if (req.stream) {
+            for (const auto & chunk : chunks) {
+                if (!send_job_bytes(job, chunk.data(), chunk.size())) {
+                    output.client_disconnected = true;
+                    return false;
+                }
             }
         }
         // Only ordinary text is checked against stop sequences — think-tag
         // markers never terminate generation.
         return delivery == TokenDelivery::kThinkTag || !emitter.stop_hit();
     };
+}
+
+std::vector<int32_t> HttpServer::resolve_think_open_token_ids() const {
+    if (!config_.think_open_token_ids.empty()) {
+        return config_.think_open_token_ids;
+    }
+    const bool is_nemochonk = config_.arch == "nemochonk" ||
+        (chat_codec_ && chat_codec_->id().rfind("nemochonk/", 0) == 0);
+    if (!is_nemochonk) return {};
+    const int32_t open_id = tokenizer_.token_to_id("[THINK]");
+    if (open_id >= 0) return {open_id};
+    return tokenizer_.encode("[THINK]");
 }
 
 std::unique_ptr<SseEmitter> HttpServer::make_sse_emitter(
@@ -7979,7 +8293,13 @@ std::unique_ptr<SseEmitter> HttpServer::make_sse_emitter(
         req.started_in_thinking,
         tool_checks::tool_calls_allowed(req.tool_choice, req.tool_checks_pass));
     emitter->set_chat_codec(chat_codec_.get());
+    if (config_.arch == "nemochonk") {
+        // Mistral/NemoChonk reasoning boundaries are control tokens, not
+        // the generic </think> text.
+        emitter->set_think_token_markers("[THINK]", "[/THINK]");
+    }
     emitter->set_think_tags_are_tokens(think_tags_are_tokens());
+    emitter->set_bare_tool_name_call(config_.arch == "laguna");
     emitter->set_thinking_opt_in(req.thinking_opt_in);
     if (req.stream) {
         emitter->set_openai_stream_usage(openai_stream_include_usage(req.raw_body));
@@ -8106,6 +8426,7 @@ void HttpServer::process_job(ServerJob * job) {
         info.top_p = req.sampler.top_p;
         info.top_k = req.sampler.top_k;
         info.thinking_enabled = req.thinking_enabled;
+        info.has_tools = req.tools.is_array() && !req.tools.empty();
         status_.set_running(prompt_excerpt, (int)req.prompt_tokens.size(), req.stream, info);
     }
     // Store messages JSON for request inspection (truncate to avoid huge payloads).
@@ -8277,7 +8598,7 @@ void HttpServer::process_job(ServerJob * job) {
         client_disconnected = true;
     }
 
-    // Release oversized scratch buffers (gallocr, BSA cache) so VRAM
+    // Release oversized scratch buffers (gallocr) so VRAM
     // doesn't grow monotonically across requests with different sizes.
     backend_.release_scratch();
 
@@ -8305,6 +8626,13 @@ void HttpServer::process_job(ServerJob * job) {
         req, prepared, cache, result, completion_tokens,
         visible_output_seen, client_disconnected);
 
+    // Some backends report Cancelled when on_token returns false. Keep
+    // that result for cache cleanup, but a requested stop is HTTP success.
+    if (emitter.stop_hit() && !client_disconnected && result.error &&
+        result.error->code == GenerateErrorCode::Cancelled) {
+        result.succeed();
+    }
+
     auto log_done = [&]() {
         const auto done_at = std::chrono::steady_clock::now();
         const double elapsed_s =
@@ -8317,6 +8645,9 @@ void HttpServer::process_job(ServerJob * job) {
         const std::string finish = client_disconnected
             ? "client_disconnect"
             : (result.ok() ? emitter.finish_reason() : "error");
+        status_.note_request_end(req.tools.is_array() && !req.tools.empty(),
+                                 finish == "tool_calls" || !emitter.tool_calls().empty(),
+                                 client_disconnected);
 
         std::fprintf(stderr,
             "[server] chat DONE %s ok=%s in=%zu effective_in=%zu out=%d "
@@ -8411,6 +8742,9 @@ void HttpServer::process_job(ServerJob * job) {
     perf.pflash = pflash_compressed;
     perf.spec_decode = result.spec_decode_ran;
     perf.timestamp = std::chrono::steady_clock::now();
+    perf.thinking_enabled = req.thinking_enabled;
+    perf.max_output = req.max_output;
+    perf.has_tools = req.tools.is_array() && !req.tools.empty();
     status_.record_perf(perf);
     status_.update_completion_tokens(completion_tokens);
     broadcast_status();
@@ -8450,8 +8784,18 @@ void HttpServer::process_job(ServerJob * job) {
             }
         }
     } else if (!req.stream && !client_disconnected) {
-        const json response = build_non_streaming_response(
-            req, result, n_gen_cap, gen_timings, tokenizer_, emitter);
+        json response;
+        if (emitter.emit_token_count() > 0) {
+            // Stop detection already consumed the pieces. Count through the
+            // match even if the backend collected a different speculative tail.
+            const int total = emitter.stop_hit() ? completion_tokens : (int) result.tokens.size();
+            emitter.emit_finish(total, nullptr, n_gen_cap, is_eos);
+            response = build_non_streaming_response(
+                req, result, n_gen_cap, gen_timings, emitter_token_counts(emitter, total), emitter, &tokenizer_);
+        } else {
+            response = build_non_streaming_response(
+                req, result, n_gen_cap, gen_timings, tokenizer_, emitter);
+        }
         // The tool buffer is parsed while the response is built, so the flag is
         // only readable now.
         if (req.dropped_tool_call_out && emitter.dropped_tool_call()) {
@@ -8500,6 +8844,117 @@ void HttpServer::release_serial_slot(ServerJob * job) {
 }
 
 // ─── Job queue ──────────────────────────────────────────────────────────
+
+ServerStatus::ThermalHint HttpServer::thermal_hint_single() {
+    int queued = 0, queued_prompt_tokens = 0;
+    double queued_completion_tokens = 0.0;
+    {
+        std::lock_guard<std::mutex> lk(queue_mu_);
+        for (ServerJob * j = queue_head_; j; j = j->next) {
+            ++queued;
+            queued_prompt_tokens += (int)j->req.prompt_tokens.size();
+            queued_completion_tokens += status_.expected_completion_len(
+                j->req.thinking_enabled, j->req.max_output);
+        }
+    }
+    int sched_wait = 0, sched_prompt = 0;
+    double sched_comp = 0.0;
+    status_.scheduler_waiting_snapshot(sched_wait, sched_prompt, sched_comp);
+    queued += sched_wait;
+    queued_prompt_tokens += sched_prompt;
+    queued_completion_tokens += sched_comp;
+    return status_.thermal_hint(queued, queued_prompt_tokens, queued_completion_tokens);
+}
+
+json HttpServer::thermal_hint_json() {
+    if (models_.empty()) {
+        return ServerStatus::thermal_hint_to_json(thermal_hint_single());
+    }
+    // Multi-model routing mode: aggregate across every routed model plus
+    // requests waiting at the routing gate.
+    ServerStatus::ThermalHint agg;
+    bool saw_prefill = false, saw_decode = false, saw_mixed = false;
+    bool all_session_over = true;
+    double sum_prefill_tps = 0.0;
+    double sum_decode_tps = 0.0;
+    double max_comp_len = 0.0;
+    for (const auto & m : models_) {
+        const ServerStatus::ThermalHint h = m.server->thermal_hint_single();
+        agg.active += h.active;
+        agg.queued += h.queued;
+        agg.queued_prompt_tokens += h.queued_prompt_tokens;
+        if (h.known_s > agg.known_s) agg.known_s = h.known_s;
+        if (h.duty_60s > agg.duty_60s) agg.duty_60s = h.duty_60s;
+        if (h.agent_prior > agg.agent_prior) agg.agent_prior = h.agent_prior;
+        if (h.elapsed_s > agg.elapsed_s) agg.elapsed_s = h.elapsed_s;
+        sum_prefill_tps += h.prefill_tok_s;
+        sum_decode_tps += h.decode_tok_s;
+        if (h.completion_len > max_comp_len) max_comp_len = h.completion_len;
+        if (!h.session_over) all_session_over = false;
+        if (std::strcmp(h.phase, "mixed") == 0) saw_mixed = true;
+        else if (std::strcmp(h.phase, "prefill") == 0) saw_prefill = true;
+        else if (std::strcmp(h.phase, "decode") == 0) saw_decode = true;
+    }
+    int routing_waiters = 0;
+    {
+        std::lock_guard<std::mutex> lk(routing_mu_);
+        routing_waiters = routing_waiters_;
+    }
+    agg.queued += routing_waiters;
+    agg.prefill_tok_s = sum_prefill_tps > 0.0 ? sum_prefill_tps : ServerStatus::kDefaultPrefillTokS;
+    agg.decode_tok_s = sum_decode_tps > 0.0 ? sum_decode_tps : ServerStatus::kDefaultDecodeTokS;
+    agg.completion_len = max_comp_len > 0.0 ? max_comp_len : ServerStatus::kDefaultCompletionLen;
+    if (routing_waiters > 0) {
+        agg.known_s += (double)routing_waiters * agg.completion_len / agg.decode_tok_s;
+    }
+    if (saw_mixed || (saw_prefill && saw_decode)) agg.phase = "mixed";
+    else if (saw_prefill) agg.phase = "prefill";
+    else if (saw_decode) agg.phase = "decode";
+    else agg.phase = "idle";
+    agg.session_over = all_session_over && agg.active == 0 && routing_waiters == 0;
+    const double duty = agg.session_over
+        ? 0.0 : (agg.duty_60s > agg.agent_prior ? agg.duty_60s : agg.agent_prior);
+    agg.continuation_s = duty * (ServerStatus::kLookaheadS - agg.known_s > 0.0
+                                     ? ServerStatus::kLookaheadS - agg.known_s : 0.0);
+    agg.busy_s_ahead = agg.known_s + agg.continuation_s;
+    return ServerStatus::thermal_hint_to_json(agg);
+}
+
+void HttpServer::thermal_hint_writer_loop() {
+    // Write-then-rename so a reader never sees a partial file; a failed write
+    // is logged once and retried on the next tick. std::filesystem::rename
+    // uses MoveFileExW(..., MOVEFILE_REPLACE_EXISTING) on Windows and atomic
+    // rename(2) on POSIX.
+    const std::filesystem::path dst(config_.thermal_hint_file);
+    const std::filesystem::path tmp(config_.thermal_hint_file + ".tmp");
+    bool warned = false;
+    while (!stopping_.load()) {
+        const std::string body = thermal_hint_json().dump() + "\n";
+        bool ok = false;
+        {
+            std::ofstream ofs(tmp, std::ios::binary | std::ios::trunc);
+            ofs << body;
+            ofs.flush();
+            ofs.close();
+            ok = !ofs.fail();
+        }
+        std::error_code ec;
+        if (ok) {
+            std::filesystem::rename(tmp, dst, ec);
+            ok = !ec;
+        }
+        if (!ok && !warned) {
+            std::fprintf(stderr, "[server] thermal hint: cannot write %s%s%s\n",
+                         config_.thermal_hint_file.c_str(),
+                         ec ? ": " : "",
+                         ec ? ec.message().c_str() : "");
+            warned = true;
+        }
+        for (int waited = 0; waited < config_.thermal_hint_interval_ms && !stopping_.load(); waited += 50) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(50));
+        }
+    }
+}
 
 void HttpServer::enqueue(ServerJob * job) {
     job->arrived_at = std::chrono::steady_clock::now();

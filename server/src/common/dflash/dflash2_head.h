@@ -61,6 +61,8 @@ bool dflash2_select_chain(const DraftWeights & dw,
 // top-K runs once, and selector projections/readback are shared. Reads rows
 // 1..q_len-1 of each lane's on-device [n_embd, q_len] f32 hidden_states
 // tensor via async D2D copies. Graphs and staging live in `cache`.
+struct LoraWeights;
+
 bool dflash2_select_chains_batched_device(
     DFlash2BatchSelectorCache & cache,
     const DraftWeights & dw,
@@ -69,7 +71,10 @@ bool dflash2_select_chains_batched_device(
     const std::vector<ggml_tensor *> & hidden_by_lane,
     int q_len,
     const std::vector<int32_t> & last_tokens,
-    std::vector<std::vector<int32_t>> & draft_tokens);
+    std::vector<std::vector<int32_t>> & draft_tokens,
+    const LoraWeights * lora = nullptr,
+    float logit_scale = 1.0f,
+    float softcap = 0.0f);
 
 // Single-lane variant keeping `draft_hidden` ([n_embd, q_len] f32) on-device
 // into the cached projection + selector graphs (no D2H/H2D round-trip).
@@ -81,7 +86,10 @@ bool dflash2_select_chain_device(
     ggml_tensor * draft_hidden,
     int q_len,
     int32_t last_tok,
-    std::vector<int32_t> & draft_tok);
+    std::vector<int32_t> & draft_tok,
+    const LoraWeights * lora = nullptr,
+    float logit_scale = 1.0f,
+    float softcap = 0.0f);
 
 // Selector-scored candidates for DDTree construction (DARTree-style): the
 // same per-position top-k + selector projections as the chain path, kept on
@@ -109,5 +117,25 @@ bool dflash2_score_candidates(const DraftWeights & dw,
                               int32_t last_tok,
                               float temperature,
                               Dflash2TreeScores & out);
+
+
+struct DDTree;
+bool dflash2_build_tree_device(
+    DFlash2BatchSelectorCache & cache,
+    const DraftWeights & dw,
+    ggml_backend_t backend,
+    ggml_tensor * lm_head,
+    ggml_tensor * draft_hidden,
+    int q_len,
+    int32_t last_tok,
+    int budget,
+    bool chain_seed,
+    float score_temp,
+    DDTree & out_tree,
+    const LoraWeights * lora = nullptr,
+    float logit_scale = 1.0f,
+    float softcap = 0.0f,
+    const std::vector<int32_t> * suffix_chain = nullptr,
+    int suffix_match_len = 0);
 
 }  // namespace luce::common

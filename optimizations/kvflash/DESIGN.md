@@ -16,7 +16,6 @@ pflash and the pager own different resources and compose cleanly:
 |---|---|
 | which prompt chunks the target ever elaborates | pflash (drafter scores, evict at prefill) |
 | which elaborated chunks occupy GPU slots | KvFlashPager (this module) |
-| prefill compute sparsity | pflash BSA kernels |
 | decode-time KV growth (generated tokens) | KvFlashPager (page out cold generated chunks) |
 
 pflash keeps the target from reading the huge context; the pager keeps

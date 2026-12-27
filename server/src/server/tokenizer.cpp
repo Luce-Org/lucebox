@@ -5,6 +5,7 @@
 // regex pattern without pulling in a regex library.
 
 #include "tokenizer.h"
+#include "unicode_tables.h"
 
 #include "gguf.h"
 
@@ -138,6 +139,220 @@ static bool is_newline(uint32_t cp) {
     return cp == '\n' || cp == '\r';
 }
 
+// Defined below, with the full Unicode \p{N} range table.
+static bool is_unicode_number(uint32_t cp);
+
+// ─── TEKKEN pre-tokenizer ───────────────────────────────────────────────
+// Mistral Tekken (`tokenizer.ggml.pre` = "tekken"/"pixtral"/"tekken-num3"),
+// matching llama.cpp's LLAMA_VOCAB_PRE_TYPE_TEKKEN / TEKKEN_NUM3 regex:
+//
+//   [^\r\n\p{L}\p{N}]? U* L+ |
+//   [^\r\n\p{L}\p{N}]? U+ L* |
+//   (num3: \p{N}{1,3}(?=(?:\p{N}{3})*(?!\p{N})) | \p{N}{1,2} ) |
+//   ' ?'[^\s\p{L}\p{N}]+[\r\n/]* |
+//   \s*[\r\n]+ | \s+(?!\S) | \s+
+//
+// where llama.cpp's adapted pattern uses
+//   U = (?=[\p{L}\p{M}])([^a-z])  (letter/mark not ASCII lowercase)
+//   L = (?=[\p{L}\p{M}])([^A-Z])  (letter/mark not ASCII uppercase)
+// so non-ASCII letters/marks match both classes. Plain TEKKEN has no digit
+// alternative in that regex and runs a second Split(\p{N}) pass, putting the
+// digits left in the gaps one character per piece; TEKKEN_NUM3 groups digit
+// runs right-aligned in threes.
+std::vector<std::string> Tokenizer::pre_tokenize_tekken(const std::string & text, bool num3) {
+    std::vector<std::string> pieces;
+    const char * s = text.data();
+    const size_t len = text.size();
+    size_t pos = 0;
+
+    auto decode_at = [&](size_t p, int * cl) -> uint32_t {
+        if (p >= len) { *cl = 0; return 0; }
+        return utf8_decode(s + p, len - p, cl);
+    };
+    auto is_lm = [](uint32_t c) {
+        // Exact Unicode \p{L} and \p{M} property tables (Unicode 16.0),
+        // matching llama.cpp's Unicode flags and Hugging Face tokenizers.
+        return is_unicode_letter(c) || is_unicode_mark(c);
+    };
+    auto is_upperish = [&](uint32_t c) {
+        return is_lm(c) && !(c >= 'a' && c <= 'z');
+    };
+    auto is_lowerish = [&](uint32_t c) {
+        return is_lm(c) && !(c >= 'A' && c <= 'Z');
+    };
+    // [^\r\n\p{L}\p{N}]: marks are allowed as the one-char prefix.
+    auto is_prefix = [](uint32_t c) {
+        return c != '\r' && c != '\n' &&
+               !is_unicode_letter(c) && !is_unicode_number(c);
+    };
+
+    // Match U* L+ (alt 1) or U+ L* (alt 2) at q, which must begin a
+    // letter/mark codepoint. Returns the byte offset just past the match, or
+    // q when neither matches. Alt 1 is tried first and wins whenever it
+    // matches, as in the regex alternation.
+    auto match_letters = [&](size_t q) -> size_t {
+        if (q >= len) return q;
+        int l = 0;
+        if (!is_lm(decode_at(q, &l))) return q;
+        size_t p = q;
+        size_t last_lower_end = 0;  // end of last L-matching char in U* run
+        while (p < len) {
+            int cl = 0;
+            const uint32_t c = decode_at(p, &cl);
+            if (!is_upperish(c)) break;
+            p += cl;
+            if (is_lowerish(c)) last_lower_end = p;
+        }
+        // If the run continues with an L-only char (ASCII lowercase), alt 1
+        // takes U* up to here and L+ from here. (Every letter/mark that is
+        // not upperish is ASCII lowercase, hence lowerish.)
+        if (p < len) {
+            int cl = 0;
+            const uint32_t c = decode_at(p, &cl);
+            if (is_lm(c) && is_lowerish(c)) {
+                size_t e = p;
+                while (e < len) {
+                    int el = 0;
+                    const uint32_t ec = decode_at(e, &el);
+                    if (!is_lowerish(ec)) break;
+                    e += el;
+                }
+                return e;
+            }
+        }
+        // Alt 1 backtracking: U* ends at the last lowerish char it took.
+        if (last_lower_end > 0) return last_lower_end;
+        // Alt 1 failed; alt 2 (U+ L*) needs at least one upperish char.
+        // Note: any following L-matching char was already handled by alt 1 above.
+        return p;
+    };
+
+    while (pos < len) {
+        int cl = 0;
+        const uint32_t cp = decode_at(pos, &cl);
+        if (cl <= 0) cl = 1;
+
+        // Alt 1/2 on a letter or mark at pos.
+        if (is_lm(cp)) {
+            const size_t e = match_letters(pos);
+            if (e > pos) {
+                pieces.push_back(text.substr(pos, e - pos));
+                pos = e;
+                continue;
+            }
+        }
+
+        // Alt 1/2 with the optional one-char prefix before a letter/mark.
+        if (is_prefix(cp) && pos + cl < len) {
+            int nl = 0;
+            const uint32_t nc = decode_at(pos + cl, &nl);
+            if (is_lm(nc)) {
+                const size_t e = match_letters(pos + cl);
+                if (e > pos + cl) {
+                    pieces.push_back(text.substr(pos, e - pos));
+                    pos = e;
+                    continue;
+                }
+            }
+        }
+
+        // Digit alternative (TEKKEN_NUM3 groups by three from the right;
+        // plain TEKKEN's Split(\p{N}) puts each number char on its own).
+        if (is_unicode_number(cp)) {
+            if (!num3) {
+                pieces.push_back(text.substr(pos, cl));
+                pos += cl;
+                continue;
+            }
+            size_t p = pos;
+            std::vector<size_t> ends;
+            while (p < len) {
+                int dl = 0;
+                const uint32_t dc = decode_at(p, &dl);
+                if (!is_unicode_number(dc)) break;
+                p += dl;
+                ends.push_back(p);
+            }
+            const size_t n = ends.size();
+            size_t i = 0;
+            size_t group = n % 3;
+            if (group == 0) group = 3;
+            size_t start_byte = pos;
+            while (i < n) {
+                const size_t j = i + group;
+                pieces.push_back(text.substr(start_byte, ends[j - 1] - start_byte));
+                start_byte = ends[j - 1];
+                i = j;
+                group = 3;
+            }
+            pos = p;
+            continue;
+        }
+
+        // ' ?[^\s\p{L}\p{N}]+[\r\n/]*'
+        {
+            size_t q = pos;
+            int ql = 0;
+            uint32_t qc = decode_at(q, &ql);
+            if (qc == ' ') {
+                q += ql;
+                qc = decode_at(q, &ql);
+            }
+            const size_t punc_start = q;
+            while (q < len && !is_whitespace(qc) && !is_unicode_letter(qc) &&
+                   !is_unicode_number(qc)) {
+                q += ql;
+                qc = decode_at(q, &ql);
+            }
+            if (q > punc_start) {
+                while (q < len && (qc == '\r' || qc == '\n' || qc == '/')) {
+                    q += ql;
+                    qc = decode_at(q, &ql);
+                }
+                pieces.push_back(text.substr(pos, q - pos));
+                pos = q;
+                continue;
+            }
+        }
+
+        // '\s*[\r\n]+' | '\s+(?!\S)' | '\s+'
+        if (is_whitespace(cp)) {
+            size_t p = pos;
+            size_t prev_p = pos;
+            size_t nl_end = pos;
+            while (p < len) {
+                int wl = 0;
+                const uint32_t wc = decode_at(p, &wl);
+                if (!is_whitespace(wc)) break;
+                prev_p = p;
+                p += wl;
+                if (is_newline(wc)) nl_end = p;
+            }
+            if (nl_end > pos) {
+                // Greedy \s* backtracks so [\r\n]+ ends at the last newline.
+                pieces.push_back(text.substr(pos, nl_end - pos));
+                pos = nl_end;
+                continue;
+            }
+            if (p < len && prev_p > pos) {
+                // \s+(?!\S): leave the last whitespace char for the next match.
+                pieces.push_back(text.substr(pos, prev_p - pos));
+                pos = prev_p;
+                continue;
+            }
+            // \s+ (single whitespace before non-whitespace, or at end of text).
+            pieces.push_back(text.substr(pos, p - pos));
+            pos = p;
+            continue;
+        }
+
+        // Fallback: single character.
+        pieces.push_back(text.substr(pos, cl));
+        pos += cl;
+    }
+    return pieces;
+}
+
 // ─── Pre-tokenizer ─────────────────────────────────────────────────────
 // Matches the Qwen/DeepSeek pattern:
 //   (?:'[sStTmMdD]|...) |
@@ -149,6 +364,10 @@ static bool is_newline(uint32_t cp) {
 //   \s+
 
 std::vector<std::string> Tokenizer::pre_tokenize(const std::string & text) const {
+    if (pre_type_ == PreTokenizer::TEKKEN ||
+        pre_type_ == PreTokenizer::TEKKEN_NUM3) {
+        return pre_tokenize_tekken(text, pre_type_ == PreTokenizer::TEKKEN_NUM3);
+    }
     std::vector<std::string> pieces;
     const char * s = text.c_str();
     const size_t len = text.size();
@@ -477,6 +696,83 @@ static std::string encode_gpt2_bpe(const std::string & text) {
     return out;
 }
 
+// Apply the merge table to one piece's symbols: join the adjacent pair with
+// the lowest rank, the leftmost one first among equals, until no listed pair
+// is left.
+//
+// A piece has no length limit (a line of base64, a run of dashes), so the
+// pair is not found by rescanning the piece after every merge. The symbols
+// are a linked list, every listed pair waits in a heap ordered by rank and
+// then position, and a merge only looks at the two pairs it creates. An
+// entry whose symbols have changed since it was pushed is skipped when it
+// comes up.
+static void bpe_merge_symbols(std::vector<std::string> & symbols,
+                              const std::unordered_map<std::string, int> & merge_rank) {
+    if (symbols.size() < 2) return;
+    const uint32_t n = static_cast<uint32_t>(symbols.size());
+    const uint32_t none = std::numeric_limits<uint32_t>::max();
+
+    struct Pair {
+        int rank;
+        uint32_t left;           // index of the left symbol
+        uint32_t left_version;   // the two symbols as they were when pushed
+        uint32_t right_version;
+    };
+    const auto later = [](const Pair & a, const Pair & b) {
+        return a.rank != b.rank ? a.rank > b.rank : a.left > b.left;
+    };
+    std::vector<Pair> heap;
+    heap.reserve(n);
+
+    // A symbol keeps the index it started at; a merge grows the left symbol
+    // and unlinks the right one, and both get a new version.
+    std::vector<uint32_t> prev(n), next(n), version(n, 0);
+    for (uint32_t i = 0; i < n; i++) {
+        prev[i] = i == 0 ? none : i - 1;
+        next[i] = i + 1 == n ? none : i + 1;
+    }
+
+    std::string key;
+    const auto push_pair = [&](uint32_t left) {
+        const uint32_t right = next[left];
+        if (right == none) return;
+        key.assign(symbols[left]);
+        key += ' ';
+        key += symbols[right];
+        const auto it = merge_rank.find(key);
+        if (it == merge_rank.end()) return;
+        heap.push_back({ it->second, left, version[left], version[right] });
+        std::push_heap(heap.begin(), heap.end(), later);
+    };
+    for (uint32_t i = 0; i + 1 < n; i++) push_pair(i);
+
+    while (!heap.empty()) {
+        std::pop_heap(heap.begin(), heap.end(), later);
+        const Pair best = heap.back();
+        heap.pop_back();
+        if (version[best.left] != best.left_version) continue;
+        const uint32_t right = next[best.left];
+        if (right == none || version[right] != best.right_version) continue;
+
+        symbols[best.left] += symbols[right];
+        std::string().swap(symbols[right]);
+        ++version[best.left];
+        ++version[right];
+        next[best.left] = next[right];
+        if (next[right] != none) prev[next[right]] = best.left;
+        if (prev[best.left] != none) push_pair(prev[best.left]);
+        push_pair(best.left);
+    }
+
+    // Close the gaps the unlinked symbols left.
+    uint32_t kept = 0;
+    for (uint32_t i = 0; i != none; i = next[i]) {
+        if (kept != i) symbols[kept] = std::move(symbols[i]);
+        ++kept;
+    }
+    symbols.resize(kept);
+}
+
 // Encode a single pre-tokenized piece using BPE merges.
 std::vector<int32_t> Tokenizer::bpe_encode_piece(const std::string & piece) const {
     if (piece.empty()) return {};
@@ -563,26 +859,8 @@ std::vector<int32_t> Tokenizer::bpe_encode_piece(const std::string & piece) cons
         return {};  // unknown token
     }
 
-    // Iteratively merge the highest-priority pair until no more merges apply.
-    while (symbols.size() > 1) {
-        int best_rank = std::numeric_limits<int>::max();
-        size_t best_pos = SIZE_MAX;
-
-        for (size_t i = 0; i + 1 < symbols.size(); i++) {
-            std::string pair = symbols[i] + " " + symbols[i + 1];
-            auto mit = merge_rank_.find(pair);
-            if (mit != merge_rank_.end() && mit->second < best_rank) {
-                best_rank = mit->second;
-                best_pos = i;
-            }
-        }
-
-        if (best_pos == SIZE_MAX) break;  // no more merges
-
-        // Merge the best pair.
-        symbols[best_pos] = symbols[best_pos] + symbols[best_pos + 1];
-        symbols.erase(symbols.begin() + best_pos + 1);
-    }
+    // Merge the highest-priority pair until no more merges apply.
+    bpe_merge_symbols(symbols, merge_rank_);
 
     // Convert merged symbols to token IDs.
     std::vector<int32_t> ids;
@@ -647,6 +925,7 @@ bool Tokenizer::load_from_gguf(const char * model_path) {
     user_added_tokens_.clear();
     control_ids_.clear();
     bos_id_ = eos_id_ = eos_chat_id_ = -1;
+    chat_template_.clear();
     pre_type_ = PreTokenizer::QWEN35;
     is_sentencepiece_ = false;
 
@@ -795,9 +1074,22 @@ bool Tokenizer::load_from_gguf(const char * model_path) {
                    std::strcmp(pre, "joyai-llm") == 0) {
             // llama.cpp's DEEPSEEK3_LLM / JOYAI_LLM pre types.
             pre_type_ = PreTokenizer::DEEPSEEK3;
+        } else if (std::strcmp(pre, "tekken") == 0 ||
+                   std::strcmp(pre, "pixtral") == 0) {
+            pre_type_ = PreTokenizer::TEKKEN;
+        } else if (std::strcmp(pre, "tekken-num3") == 0) {
+            pre_type_ = PreTokenizer::TEKKEN_NUM3;
         } else {
             pre_type_ = PreTokenizer::QWEN2;
         }
+    }
+
+    // Expose the embedded chat template, if the GGUF carries one.
+    int template_key = gguf_find_key(gctx, "tokenizer.chat_template");
+    if (template_key >= 0 &&
+        gguf_get_kv_type(gctx, template_key) == GGUF_TYPE_STRING) {
+        const char * tmpl = gguf_get_val_str(gctx, template_key);
+        if (tmpl) chat_template_ = tmpl;
     }
 
     // Load special token IDs.
@@ -844,6 +1136,8 @@ bool Tokenizer::load_from_gguf(const char * model_path) {
                  pre_type_ == PreTokenizer::QWEN4         ? "qwen4"
                  : pre_type_ == PreTokenizer::QWEN35      ? "qwen35"
                  : pre_type_ == PreTokenizer::DEEPSEEK3   ? "deepseek3"
+                 : pre_type_ == PreTokenizer::TEKKEN      ? "tekken"
+                 : pre_type_ == PreTokenizer::TEKKEN_NUM3 ? "tekken-num3"
                                                           : "qwen2",
                  is_sentencepiece_ ? "yes" : "no");
     return true;

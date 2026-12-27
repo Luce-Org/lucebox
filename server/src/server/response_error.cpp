@@ -34,6 +34,14 @@ const char * fallback_message(GenerateErrorCode code) {
         return "generation snapshot is unavailable";
     case GenerateErrorCode::ModelParked:
         return "model is unavailable";
+    case GenerateErrorCode::Cancelled:
+        return "generation was cancelled";
+    case GenerateErrorCode::OutputBackpressure:
+        return "generation output is temporarily unavailable";
+    case GenerateErrorCode::Overloaded:
+        return "server is overloaded";
+    case GenerateErrorCode::ShuttingDown:
+        return "server is shutting down";
     case GenerateErrorCode::BackendSpecific:
         return "generation failed";
     }
@@ -89,8 +97,12 @@ ResponseError to_response_error(const GenerateError & error) {
     case GenerateErrorCode::AdapterUnavailable:
     case GenerateErrorCode::ResourceExhausted:
     case GenerateErrorCode::ModelParked:
+    case GenerateErrorCode::OutputBackpressure:
+    case GenerateErrorCode::Overloaded:
+    case GenerateErrorCode::ShuttingDown:
         return ResponseError::unavailable(code, message);
     case GenerateErrorCode::Incomplete:
+    case GenerateErrorCode::Cancelled:
     case GenerateErrorCode::PrefillFailed:
     case GenerateErrorCode::DecodeSeedMissing:
     case GenerateErrorCode::DecodeFailed:

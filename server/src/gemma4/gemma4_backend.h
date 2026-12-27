@@ -6,6 +6,7 @@
 #pragma once
 
 #include "common/model_backend.h"
+#include "common/lora_spec.h"
 #include "common/thinking_budget.h"
 #include "placement/placement_config.h"
 #include "common/dflash/dflash_feature_ring.h"
@@ -30,6 +31,7 @@ namespace luce::common {
 struct Gemma4BackendConfig {
     std::string     model_path;
     std::optional<std::string> draft_path;
+    std::vector<LoraAdapterSpec> loras;
     int             draft_gpu  = -1;       // GPU for draft model (-1 = same as target)
     int             draft_ctx_max = 2048;  // max context for draft feature mirror
     DevicePlacement device;
@@ -50,6 +52,9 @@ public:
 
     // ModelBackend interface
     void print_ready_banner() const override;
+    std::vector<std::array<uint8_t, 20>> lora_content_digests() const override {
+        return lora_digests_;
+    }
 
     bool park(ParkTarget target) override;
     bool unpark(ParkTarget target) override;
@@ -144,6 +149,9 @@ private:
 
     bool load_decode_draft();
     void free_decode_draft();
+    bool load_loras(Gemma4Weights & w);
+
+    std::vector<std::array<uint8_t, 20>> lora_digests_;
 };
 
 }  // namespace luce::common

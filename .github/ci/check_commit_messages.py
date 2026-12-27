@@ -39,8 +39,8 @@ MAX_SUBJECT = 300
 
 
 def problems(message: str) -> list[str]:
-    lines = message.rstrip("\n").split("\n")
-    subject = lines[0]
+    lines = [line.rstrip("\r") for line in message.rstrip("\r\n").split("\n")]
+    subject = lines[0] if lines else ""
     if GITHUB_REVERT.match(subject):
         return []
     found = []

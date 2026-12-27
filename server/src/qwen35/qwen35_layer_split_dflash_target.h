@@ -95,7 +95,6 @@ private:
     bool             split_capture_validated_ = false;
     bool             last_rollback_context_fatal_ = false;
     bool             rollback_poisoned_ = false;
-    mutable int      required_tree_slots_ = 1;
 };
 
 }  // namespace luce::common

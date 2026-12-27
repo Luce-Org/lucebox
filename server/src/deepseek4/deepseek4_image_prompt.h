@@ -23,7 +23,7 @@ struct ImagePromptLimits {
     std::uint64_t context_capacity = 131072;
     std::uint64_t output_reserve = 4096;
     std::uint64_t max_expanded_tokens = 131072;
-    size_t max_images = common::MAX_REQUEST_IMAGES;
+    std::size_t max_images = common::MAX_REQUEST_IMAGES; // 0 = unlimited
 };
 constexpr std::uint64_t MAX_PREPARED_PROMPT_TOKENS = 1048576;
 enum class ImagePromptError {

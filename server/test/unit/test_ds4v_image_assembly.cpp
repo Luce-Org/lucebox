@@ -1,5 +1,4 @@
 #include "deepseek4/deepseek4_image_assembly.h"
-#include <algorithm>
 #include <iostream>
 #include <limits>
 #include <stdexcept>
@@ -109,20 +108,6 @@ int main() {
               "mixed embedding order or offsets are wrong");
         check(embed_image_prompt_chunk(prompt,result,100,2,1,10,{},output,error) && output == expected,
               "exact image block slice failed");
-        PreparedImagePrompt many;
-        for (size_t i = 0; i < 17; ++i) {
-            many.images.push_back(fixture(many.tokens.size()));
-            for (auto type : many.images.back().layout.types) many.tokens.push_back(100 + int32_t(type));
-        }
-        ImageRows many_rows;
-        check(materialize_image_rows(many.images,sentinels,2,good,{},many_rows,error), "17 images failed to encode");
-        check(embed_image_prompt_chunk(many,many_rows,100,2,0,many.tokens.size(),{},output,error),
-              "17 images failed to embed");
-        check(output.size() == many.tokens.size() * 2, "17-image embedding length changed");
-        const size_t last_offset = many.images.back().layout.span.block_begin * 2;
-        check(std::equal(many_rows.back().begin(), many_rows.back().end(),
-                         output.begin() + last_offset, output.end()),
-              "last image rows misplaced or truncated");
         auto reject_chunk = [&](const PreparedImagePrompt & p, size_t start, size_t count) {
             output = {999}; text_calls = 0;
             check(!embed_image_prompt_chunk(p,result,100,2,start,count,embed,output,error) &&
@@ -137,6 +122,40 @@ int main() {
         check(!embed_image_prompt_chunk(prompt,result,100,2,0,23,
               [](const int32_t *,size_t,float *) { return false; },output,error) &&
               output == std::vector<float>{999}, "text callback failure changed output");
+
+        // Configurable and unlimited (0) per-request image limits in assembly/embedding.
+        const size_t many_count = luce::common::MAX_REQUEST_IMAGES + 2;
+        std::vector<PromptImage> many_images;
+        many_images.reserve(many_count);
+        for (size_t i = 0; i < many_count; ++i) many_images.push_back(fixture(1 + uint64_t(i) * 11));
+        ImageRows many_rows;
+        calls = 0;
+        check(!materialize_image_rows(many_images, sentinels, 2, good, {}, many_rows, error) && calls == 0,
+              "default cap did not reject >16 images in materialize_image_rows");
+        calls = 0;
+        check(materialize_image_rows(many_images, sentinels, 2, good, {}, many_rows, error, many_count) &&
+              calls == int(many_count) && many_rows.size() == many_count,
+              "raised cap rejected valid images in materialize_image_rows");
+        calls = 0;
+        check(materialize_image_rows(many_images, sentinels, 2, good, {}, many_rows, error, /*max_images=*/0) &&
+              calls == int(many_count) && many_rows.size() == many_count,
+              "unlimited cap (0) rejected valid images in materialize_image_rows");
+        PreparedImagePrompt many_prompt;
+        many_prompt.images = many_images;
+        const size_t many_tokens = 1 + many_count * 11;
+        many_prompt.tokens.assign(many_tokens, 7);
+        for (const auto & image : many_images) {
+            for (size_t r = 0; r < image.layout.types.size(); ++r)
+                many_prompt.tokens[size_t(image.layout.span.block_begin) + r] = 100 + int32_t(image.layout.types[r]);
+        }
+        check(!embed_image_prompt_chunk(many_prompt, many_rows, 100, 2, 0, many_tokens, embed, output, error),
+              "default cap did not reject >16 images in embed_image_prompt_chunk");
+        check(embed_image_prompt_chunk(many_prompt, many_rows, 100, 2, 0, many_tokens, embed, output, error, many_count) &&
+              output.size() == many_tokens * 2,
+              "raised cap rejected valid images in embed_image_prompt_chunk");
+        check(embed_image_prompt_chunk(many_prompt, many_rows, 100, 2, 0, many_tokens, embed, output, error, /*max_images=*/0) &&
+              output.size() == many_tokens * 2,
+              "unlimited cap (0) rejected valid images in embed_image_prompt_chunk");
         std::cout << "PASS image assembly identities/permutation, atomic materialization/cancellation, mixed embedding boundaries\n";
         return 0;
     } catch (const std::exception & e) {

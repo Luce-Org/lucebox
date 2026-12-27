@@ -62,14 +62,13 @@ cmake -B build -S . -DCMAKE_BUILD_TYPE=Release -DCMAKE_CUDA_ARCHITECTURES=61
 cmake --build build --target test_dflash -j
 ```
 
-On Pascal, the FlashPrefill drafter path falls back to `flashprefill_scalar.cu` (scalar F16, no tensor cores). BSA (Block-Sparse Attention) is auto-disabled — the build will warn about it. The drafter scoring will use the WMMA-free scalar kernel.
+On Pascal, `test_dflash` runs attention via ggml's CUDA backend without tensor-core WMMA.
 
 ## Limitations
 
 - **No tensor cores:** All GEMM-equivalent work (matvec, attention QK/PV) uses scalar F16×F16→F32. Expect 5–10× lower throughput than RTX 3090.
 - **No async copy:** All shared-memory loads are synchronous cooperative loads. This eliminates the load-latency-hiding pipeline that Ampere+ kernels use.
 - **No BF16:** Weights and activations use FP16. All math is done in F32 accumulators, so precision is equivalent.
-- **No BSA:** Block-Sparse Attention requires CUTLASS tensor-core kernels (sm_80+). PFlash speculative prefill falls back to the scalar attention kernel on Pascal.
 - **No WMMA prefill:** The prefill chunk-parallel DeltaNet uses scalar math only. The WMMA phase2 path is excluded by `TARGET_SM >= 80`.
 - **Smaller block counts:** Pascal GPUs have 16–28 SMs vs 82 on RTX 3090. Block counts are scaled down accordingly (28 decode blocks, 256 LM blocks).
 

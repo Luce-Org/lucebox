@@ -68,8 +68,7 @@ bool Qwen35ImagePrompt::prepare(std::vector<int32_t> & tokens, int32_t image_pad
 
 ImagePrepareStatus Qwen35Backend::prepare_images(std::vector<int32_t> & tokens, std::vector<EncodedImage> images,
                                    uint64_t context_capacity, uint64_t output_reserve,
-                                   ImagePromptHandle & payload, std::string & error,
-                                   size_t max_request_images) const {
+                                   ImagePromptHandle & payload, std::string & error) const {
     payload.reset();
     if (images.empty()) {
         // A pad typed into a text prompt would be embedded as an ordinary
@@ -81,7 +80,7 @@ ImagePrepareStatus Qwen35Backend::prepare_images(std::vector<int32_t> & tokens, 
         return ImagePrepareStatus::ok;
     }
     if (!image_input_) { error = "this model was started without --mmproj"; return ImagePrepareStatus::invalid; }
-    if (!image_count_allowed(images.size(), max_request_images)) { error = "too many images in request"; return ImagePrepareStatus::invalid; }
+    if (exceeds_request_image_limit(images.size(), cfg_.max_request_images)) { error = "too many images in request"; return ImagePrepareStatus::invalid; }
     try {
         auto prompt = std::make_shared<Qwen35ImagePrompt>();
         prompt->owner = this;

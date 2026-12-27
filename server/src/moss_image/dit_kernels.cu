@@ -260,18 +260,6 @@ void launch_convrot(const float * x, const int64_t rows, const int64_t k, const 
 // (cos, sin) of the 64 pairs (i, i + 64), out is contiguous. The multiplies and adds stay separate, as in the unfused
 // ops. The sum of squares takes the order of the ggml kernel the row stands for.
 
-// ggml's fused rms_norm_mul_rope row (the DiT): lane l adds elements l, l + 32, ... in order, then the wave sum.
-template <typename Load>
-__device__ __forceinline__ float rms_scale_wave(const Load & load, const float eps) {
-    const int lane = threadIdx.x % 32;
-    float sumsq = 0.0f;
-    for (int i = lane; i < 128; i += 32) {
-        const float v = load(i);
-        sumsq += v * v;
-    }
-    sumsq = wave_sum(sumsq);
-    return rsqrtf(sumsq / 128 + eps);
-}
 
 // ggml's rms_norm in 256-thread blocks (the text blocks, whose head norms are not fused): warp w holds element
 // 32 w + lane, then lanes 0..7 of one warp add the 8 warp sums, of which 4..7 are 0.
@@ -658,7 +646,7 @@ __global__ void __launch_bounds__(gemm_i8::NT) gemm_i8_qkv_attention_kernel(
                 x[i][e] = dequant(acc[i][j][e], act, wsv[e]);
             }
         }
-        // rms_scale_wave: each row-kernel lane's sum in its order, then the wave sum
+        // Match ggml's fused rms_norm_mul_rope row: each lane's sum in its order, then the wave sum
         float part_sum[2][8];
 #pragma unroll
         for (int i0 = 0; i0 < 2; ++i0) {

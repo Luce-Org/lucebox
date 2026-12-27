@@ -157,7 +157,10 @@ public:
 
     bool truncate(int slot, int new_pos);
     void clear(int slot);
-    void detach_tensors();
+    // Detach bound device tensors after draining the K2 workspace. Returns false
+    // if K2 drain fails and the workspace remains poisoned, so callers must not
+    // free the underlying target KV cache while GPU work may still reference it.
+    bool detach_tensors();
     void rebind_tensors(ggml_backend_t backend, std::vector<PagedKvTensor> tensors);
 
     uint64_t epoch(int slot) const;
@@ -242,6 +245,8 @@ private:
     std::vector<const uint8_t *> k2_pool_ptrs_;
     std::vector<int32_t> k2_free_slots_;
     bool k2_init_failed_ = false;
+    // Fail closed: a stream that did not drain may still write pinned pages, and CUDA
+    // errors are sticky, so every later step errors until the process restarts.
     bool k2_ws_poisoned_ = false;  // set if K2 GPU quant/scoring stream drain fails
     std::vector<std::vector<uint32_t>> quarantined_pool_pins_;  // pages pinned after failed stream drain
     // Exact physical host bytes across all live slots AND CoW snapshots:

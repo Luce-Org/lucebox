@@ -7,7 +7,7 @@
 // on the device's actual wavefront width, so it validates whichever mode the
 // runner's card uses (gfx1100 / gfx1151 are wave32; a wave64 card exercises the
 // generalized path). Written in CUDA spellings; the hip_compat/ shim maps them
-// onto HIP exactly as the kernel and the flashprefill test do.
+// onto HIP exactly as the kernel source does.
 //
 // Pass criterion: max |gpu - cpu| within a tight fp32 tolerance (the kernel
 // accumulates in fp32, so the only slack is reduction ordering).

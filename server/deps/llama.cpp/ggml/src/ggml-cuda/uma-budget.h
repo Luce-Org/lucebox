@@ -9,6 +9,7 @@
 #if defined(__linux__)
 #include <dirent.h>
 #include <fstream>
+#include <unistd.h>
 #endif
 
 // RAM check for managed (unified) allocations on integrated GPUs (Linux), shared
@@ -91,14 +92,98 @@ static inline bool ggml_cuda_uma_huge_pages_configured(const char * meminfo_text
     return false;
 }
 
-// RAM a managed allocation can take now: MemAvailable plus the driver's page
-// pool, which is credited only when the live GPU buffers are known
-// (live_gpu_host_bytes not null), at most the room under the cgroup limits
+// System page size in bytes (4096 fallback when unknown or non-Linux).
+static inline uint64_t ggml_cuda_uma_page_size_bytes() {
+#if defined(__linux__)
+    const long sz = sysconf(_SC_PAGESIZE);
+    return sz > 0 ? (uint64_t) sz : 4096ULL;
+#else
+    return 4096ULL;
+#endif
+}
+
+// Total MIGRATE_CMA bytes reported across all zones in /proc/zoneinfo (`cma <pages>`).
+// On Linux 7.0 kernels without a boot-time `cma=` reservation, /proc/meminfo can
+// report `CmaTotal: 0 kB` while /proc/zoneinfo still carries GiB of MIGRATE_CMA
+// pageblocks (`zone->cma_pages`) that unmovable allocations (locked host memory,
+// GPU GTT buffers, kernel pages) cannot use.
+static inline uint64_t ggml_cuda_uma_zoneinfo_cma_bytes(const char * zoneinfo_text,
+                                                        uint64_t page_size = 0) {
+    if (!zoneinfo_text) return 0;
+    const uint64_t ps = page_size > 0 ? page_size : ggml_cuda_uma_page_size_bytes();
+    uint64_t total_pages = 0;
+    std::istringstream lines(zoneinfo_text);
+    std::string line;
+    while (std::getline(lines, line)) {
+        std::istringstream fields(line);
+        std::string key;
+        uint64_t pages = 0;
+        if ((fields >> key >> pages) && key == "cma") {
+            if (pages > UINT64_MAX - total_pages) return UINT64_MAX;
+            total_pages += pages;
+        }
+    }
+    return total_pages > UINT64_MAX / ps ? UINT64_MAX : total_pages * ps;
+}
+
+// Portion of Linux MemAvailable trapped in MIGRATE_CMA pageblocks and therefore
+// unusable by unmovable allocations (mlock'd host buffers, GPU GTT/managed
+// allocations, kernel pages):
+// - Free CMA pages (`CmaFree`) are counted in MemAvailable (via MemFree) and
+//   cannot serve unmovable allocations (on lucebox5, kernel OOM triggered with
+//   6.4 GiB MemAvailable, 6.36 GiB of it CmaFree).
+// - When movable page cache (e.g. from loading a multi-hundred-GiB GGUF) fills
+//   MIGRATE_CMA pageblocks, `CmaFree` temporarily drops while MemAvailable still
+//   counts those reclaimable file pages. Reclaiming them only turns them back
+//   into `CmaFree`, giving unmovable allocations nothing. Bound the occupied CMA
+//   portion by reclaimable file cache (`Active(file) + Inactive(file)`, falling
+//   back to `Cached + Buffers`) so anonymous pages sitting in CMA (which are not
+//   in MemAvailable) are never double-subtracted.
+static inline uint64_t ggml_cuda_uma_cma_unusable_bytes(const char * meminfo_text,
+                                                        const char * zoneinfo_text = nullptr,
+                                                        uint64_t page_size = 0) {
+    if (!meminfo_text) return 0;
+    uint64_t cma_total_kb = 0, cma_free_kb = 0;
+    uint64_t active_file_kb = 0, inactive_file_kb = 0;
+    uint64_t cached_kb = 0, buffers_kb = 0;
+    bool has_file_lru = false;
+    std::istringstream lines(meminfo_text);
+    std::string line;
+    while (std::getline(lines, line)) {
+        const size_t colon = line.find(':');
+        if (colon == std::string::npos) continue;
+        const std::string key = line.substr(0, colon);
+        const uint64_t val = std::strtoull(line.c_str() + colon + 1, nullptr, 10);
+        if (key == "CmaTotal") cma_total_kb = val;
+        else if (key == "CmaFree") cma_free_kb = val;
+        else if (key == "Active(file)") { active_file_kb = val; has_file_lru = true; }
+        else if (key == "Inactive(file)") { inactive_file_kb = val; has_file_lru = true; }
+        else if (key == "Cached") cached_kb = val;
+        else if (key == "Buffers") buffers_kb = val;
+    }
+    const uint64_t cma_free = cma_free_kb > UINT64_MAX / 1024 ? UINT64_MAX : cma_free_kb * 1024;
+    const uint64_t cma_total_mi = cma_total_kb > UINT64_MAX / 1024 ? UINT64_MAX : cma_total_kb * 1024;
+    const uint64_t zone_cma = ggml_cuda_uma_zoneinfo_cma_bytes(zoneinfo_text, page_size);
+    const uint64_t cma_total = cma_total_mi > zone_cma ? cma_total_mi : zone_cma;
+    if (cma_total <= cma_free) return cma_free;
+    const uint64_t occupied_cma = cma_total - cma_free;
+    const uint64_t file_kb = has_file_lru ? (active_file_kb + inactive_file_kb) : (cached_kb + buffers_kb);
+    const uint64_t reclaimable_file = file_kb > UINT64_MAX / 1024 ? UINT64_MAX : file_kb * 1024;
+    const uint64_t file_in_cma = occupied_cma < reclaimable_file ? occupied_cma : reclaimable_file;
+    return file_in_cma > UINT64_MAX - cma_free ? UINT64_MAX : cma_free + file_in_cma;
+}
+
+// RAM a managed or pinned allocation can take now: MemAvailable less pages
+// trapped in MIGRATE_CMA (unusable by unmovable/GPU allocations), plus the
+// driver's page pool (credited only when the live GPU buffers are known, i.e.
+// live_gpu_host_bytes not null), at most the room under the cgroup limits
 // (cgroup_room, null without a limit). A MemAvailable of 0 is a reading like
 // any other. False when MemAvailable is missing: the caller cannot tell, which
 // is not the same as no RAM.
 static inline bool ggml_cuda_uma_available_bytes(const char * meminfo_text, const uint64_t * live_gpu_host_bytes,
-                                                 const uint64_t * cgroup_room, uint64_t * available) {
+                                                 const uint64_t * cgroup_room, uint64_t * available,
+                                                 const char * zoneinfo_text = nullptr,
+                                                 uint64_t page_size = 0) {
     if (!meminfo_text) return false;
     std::istringstream lines(meminfo_text);
     std::string line;
@@ -107,7 +192,9 @@ static inline bool ggml_cuda_uma_available_bytes(const char * meminfo_text, cons
         char * end = nullptr;
         const uint64_t kb = std::strtoull(line.c_str() + 13, &end, 10);
         if (end == line.c_str() + 13) return false;
-        *available = kb * 1024;
+        const uint64_t mem_avail = kb > UINT64_MAX / 1024 ? UINT64_MAX : kb * 1024;
+        const uint64_t cma_unusable = ggml_cuda_uma_cma_unusable_bytes(meminfo_text, zoneinfo_text, page_size);
+        *available = mem_avail > cma_unusable ? mem_avail - cma_unusable : 0;
         if (live_gpu_host_bytes) *available += ggml_cuda_uma_page_pool_bytes(meminfo_text, *live_gpu_host_bytes);
         if (cgroup_room && *cgroup_room < *available) *available = *cgroup_room;
         return true;
@@ -192,6 +279,15 @@ static inline size_t ggml_cuda_uma_shared_free_bytes(size_t runtime_free, uint64
 #if defined(__linux__)
 static inline bool ggml_cuda_uma_read_meminfo(std::string * text) {
     std::ifstream input("/proc/meminfo");
+    if (!input) return false;
+    std::stringstream buffer;
+    buffer << input.rdbuf();
+    *text = buffer.str();
+    return !text->empty();
+}
+
+static inline bool ggml_cuda_uma_read_zoneinfo(std::string * text) {
+    std::ifstream input("/proc/zoneinfo");
     if (!input) return false;
     std::stringstream buffer;
     buffer << input.rdbuf();

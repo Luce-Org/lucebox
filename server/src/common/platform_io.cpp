@@ -162,6 +162,15 @@ uint64_t host_available_bytes() {
     return query_host_available_bytes(out) ? out : 0;
 }
 
+bool query_host_available_bytes_with_gpu_pool(uint64_t & out) {
+    return query_host_available_bytes(out);
+}
+
+uint64_t host_available_bytes_with_gpu_pool() {
+    uint64_t out = 0;
+    return query_host_available_bytes_with_gpu_pool(out) ? out : 0;
+}
+
 void * alloc_direct_anon_pages(size_t, size_t * out_mapped_size, bool, std::string * err) {
     if (out_mapped_size) *out_mapped_size = 0;
     if (err) *err = "anonymous direct pages are not supported on this platform";
@@ -334,38 +343,55 @@ bool query_file_identity(const std::string & path, FileIdentity & out) {
     return true;
 }
 
-bool query_host_available_bytes(uint64_t & out) {
+static bool query_host_available_bytes_impl(uint64_t & out, bool include_gpu_pool) {
     out = 0;
 #if defined(__linux__)
-    bool found = false;
-    uint64_t bytes = 0;
-    if (FILE * f = std::fopen("/proc/meminfo", "r")) {
-        char line[256];
-        unsigned long long kb = 0;
-        while (std::fgets(line, sizeof(line), f)) {
-            if (std::sscanf(line, "MemAvailable: %llu kB", &kb) == 1) {
-                bytes = (uint64_t) kb << 10;
-                found = true;
-                break;
-            }
-        }
-        std::fclose(f);
-    }
     uint64_t room = 0;
-    if (ggml_cuda_uma_cgroup_room_bytes(&room)) {
-        bytes = found ? std::min(bytes, room) : room;
-        found = true;
+    const bool limited = ggml_cuda_uma_cgroup_room_bytes(&room);
+    std::string meminfo;
+    if (ggml_cuda_uma_read_meminfo(&meminfo)) {
+        std::string zoneinfo;
+        (void) ggml_cuda_uma_read_zoneinfo(&zoneinfo);
+        uint64_t live_gpu_host = 0;
+        const bool live_known = include_gpu_pool && ggml_cuda_uma_live_gpu_host_bytes(&live_gpu_host);
+        // Subtract pages trapped in MIGRATE_CMA (unusable by mlock/pinned host
+        // tiers and GPU GTT allocations), matching lucebox-memory-guard.
+        // Only credit the reclaimable amdgpu TTM page pool when explicitly
+        // requested by callers that enforce an aggregate UMA budget.
+        if (ggml_cuda_uma_available_bytes(
+                meminfo.c_str(), live_known ? &live_gpu_host : nullptr,
+                limited ? &room : nullptr, &out,
+                zoneinfo.empty() ? nullptr : zoneinfo.c_str())) {
+            return true;
+        }
     }
-    out = bytes;
-    return found;
+    if (limited) {
+        out = room;
+        return true;
+    }
+    return false;
 #else
+    (void) include_gpu_pool;
     return false;
 #endif
+}
+
+bool query_host_available_bytes(uint64_t & out) {
+    return query_host_available_bytes_impl(out, /*include_gpu_pool=*/false);
 }
 
 uint64_t host_available_bytes() {
     uint64_t out = 0;
     return query_host_available_bytes(out) ? out : 0;
+}
+
+bool query_host_available_bytes_with_gpu_pool(uint64_t & out) {
+    return query_host_available_bytes_impl(out, /*include_gpu_pool=*/true);
+}
+
+uint64_t host_available_bytes_with_gpu_pool() {
+    uint64_t out = 0;
+    return query_host_available_bytes_with_gpu_pool(out) ? out : 0;
 }
 
 void * alloc_direct_anon_pages(size_t size, size_t * out_mapped_size, bool hugepage, std::string * err) {

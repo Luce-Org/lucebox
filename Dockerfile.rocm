@@ -127,7 +127,7 @@ RUN --mount=type=cache,id=lucebox-ccache-rocm,target=/root/.ccache \
 # ($ORIGIN/deps/...) looks up.
 RUN cd /src/server/build \
     && find . -mindepth 1 -maxdepth 1 \
-            ! -name test_dflash ! -name luce_server ! -name test_server_unit ! -name deps -exec rm -rf {} + \
+            ! -name test_dflash ! -name luce_server ! -name test_server_unit ! -name deps ! -name share -exec rm -rf {} + \
     && find deps -mindepth 1 -type f ! -name 'lib*.so*' -delete \
     && find deps -depth -type d -empty -delete
 
@@ -202,6 +202,10 @@ RUN test -x /opt/lucebox-hub/server/build/test_dflash \
     && test -x /opt/lucebox-hub/server/build/luce_server \
     && test -x /opt/lucebox-hub/server/build/test_server_unit \
     && test -f /opt/lucebox-hub/server/share/model_cards/qwen3.6-27b.json \
+    && test -f /opt/lucebox-hub/server/build/share/deepseek41/placement_luceds41_128g.json \
+    && test -f /opt/lucebox-hub/server/build/share/deepseek41/router_bias_luceds41_128g_40x384_f32.bin \
+    && test -f /opt/lucebox-hub/server/build/share/deepseek41/massive_experts_luceds41_128g.json \
+    && test -f /opt/lucebox-hub/server/build/share/deepseek41/router_bias_lucebox_40x384_f32.bin \
     && chmod +x /opt/lucebox-hub/server/scripts/entrypoint.sh
 
 RUN printf '%s\n%s\n%s\n' "$GIT_SHA" "$IMAGE_TAG" "$BUILD_TIME" \

@@ -190,14 +190,15 @@ public:
                                   std::vector<float> & logits_out) override {
         if (n_tokens <= 0) return false;
         ggml_init_params ip{};
-        ip.mem_size = 32u * 1024 * 1024;
+        const size_t lora_extra = lora_extra_graph_nodes_for(w_.lora.get(), w_.output);
+        ip.mem_size = 32u * 1024 * 1024 + ggml_tensor_overhead() * lora_extra;
         ip.no_alloc = true;
         ggml_context * ctx = ggml_init(ip);
         if (!ctx) return false;
-        ggml_cgraph * gf = ggml_new_graph(ctx);
+        ggml_cgraph * gf = ggml_new_graph_custom(ctx, 2048 + lora_extra, false);
         ggml_tensor * h = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, w_.n_embd, n_tokens);
         ggml_set_input(h);
-        ggml_tensor * logits = ggml_mul_mat(ctx, w_.output, h);   // [n_vocab, n_tokens]
+        ggml_tensor * logits = lora_mul_mat(ctx, w_.lora.get(), w_.output, h);   // [n_vocab, n_tokens]
         ggml_set_output(logits);
         ggml_build_forward_expand(gf, logits);
         ggml_gallocr_t alloc = ggml_gallocr_new(ggml_backend_get_default_buffer_type(backend_));
@@ -217,6 +218,7 @@ public:
     }
 
     ggml_tensor * lm_head_tensor() override { return w_.output; }
+    bool lm_head_has_lora() const { return w_.lora && w_.lora->has(w_.output); }
     int hidden_size() const override { return w_.n_embd; }
     int mask_token_id() const override { return mask_tok_; }
     const std::vector<int> & capture_layer_ids() const override { return capture_ids_; }
@@ -346,8 +348,8 @@ constexpr int kDs4AdaptiveMinWidth = 2;
 // score is shown calibrated (see the per-depth calibration line under
 // LUCE_DS4_TIMING).
 constexpr int kDs4ConfidenceDepths = 3;
-constexpr float kDs4VerifyWidthCostMs[DS4_Q5_VERIFY_TOKENS + 1] = {
-    0.0f, 0.0f, 75.0f, 100.0f, 122.0f, 123.0f};
+constexpr float kDs4VerifyWidthCostMs[DS4_TOKENWISE_VERIFY_MAX_TOKENS + 1] = {
+    0.0f, 0.0f, 75.0f, 100.0f, 122.0f, 123.0f, 130.0f};
 
 // ── Light rollback state ────────────────────────────────────────────────
 // Save the ratio-4 rolling state, HC state, and the ring rows a speculative
@@ -1077,8 +1079,10 @@ bool run_deepseek4_dspark_spec_decode(
     // (half the heads and experts each, all-reduces in its graph), so every
     // rank runs it every step, in the same place in the collective order.
     const bool draft_split = cluster_spec && drafter.split_size > 1;
+    // Dense-owner mode: the expert-only rank loads the drafter whole (never
+    // split, see load_spec_drafter) and never runs it.
     const bool worker_skips_draft = cluster_spec && !cluster_spec_head && !draft_split &&
-        spec_env_flag("LUCE_CLUSTER_WORKER_SKIP_DRAFT");
+        ds4_cluster_worker_skips_draft(target_cache.cluster_rt);
     const uint64_t cluster_req = cluster_hooks ? cluster_hooks->current_request() : 0;
     // A cluster request that drafts carries no thinking budget (the head
     // decodes budgeted requests AR) and the head alone stops early (an empty
@@ -1170,8 +1174,9 @@ bool run_deepseek4_dspark_spec_decode(
     // (LUCE_DS4_SPEC_Q up to six); the default width measured best on the
     // R9700 + Strix Halo hybrid tier.
     const bool tokenwise_verify = target_w.hc_staggered_pre;
+    const int fused_max = deepseek4_fused_verify_max_tokens(target_w, moe_hybrid);
     const int fast_cap = tokenwise_verify
-        ? std::min(block + 1, kRollbackMaxTokens)
+        ? std::min({block + 1, kRollbackMaxTokens, fused_max})
         : std::min(block + 1,
                    q5_verify ? DS4_Q5_VERIFY_TOKENS
                              : DS4_CONSERVATIVE_VERIFY_MAX_TOKENS);
@@ -1198,7 +1203,7 @@ bool run_deepseek4_dspark_spec_decode(
         q_cap, kDs4AdaptiveMinWidth, adaptive_width && !seq_verify_mode);
     std::vector<float> width_cost_ms((size_t) q_cap + 1, 0.0f);
     for (int width = kDs4AdaptiveMinWidth;
-         width <= std::min(q_cap, DS4_Q5_VERIFY_TOKENS); ++width) {
+         width <= std::min(q_cap, DS4_TOKENWISE_VERIFY_MAX_TOKENS); ++width) {
         width_cost_ms[(size_t) width] = kDs4VerifyWidthCostMs[width];
     }
     // The table is one machine's curve: a shape that prices the widths this
@@ -1313,7 +1318,7 @@ bool run_deepseek4_dspark_spec_decode(
     Ds4ClusterRuntime * split_rt = target_cache.cluster_rt;
     const bool draft_vocab_split = cluster_spec && split_rt && split_rt->size() == 2 &&
         split_rt->fast && split_rt->fast->ok() && q_cap >= 2 &&
-        spec_env_flag("LUCE_CLUSTER_DRAFT_VOCAB_SPLIT");
+        ds4_cluster_split_draft_vocab(split_rt);
     DsparkVocabSplit vocab_split;
     if (draft_vocab_split) {
         const int split_rank = split_rt->rank();
@@ -1497,7 +1502,7 @@ bool run_deepseek4_dspark_spec_decode(
                 if ((int) draft_confidence.size() > q_step_cap - 1) {
                     draft_confidence.resize((size_t) std::max(0, q_step_cap - 1));
                 }
-            } else {
+            } else if (!target.lm_head_has_lora()) {
                 // The head projects every candidate column through the
                 // vocabulary rows; batch-invariant products read those rows
                 // once for all columns on the single-column kernel (the RDNA4
@@ -1513,6 +1518,8 @@ bool run_deepseek4_dspark_spec_decode(
                             use_confidence_width
                                 ? padded_confidence_hidden.data() : nullptr,
                             nullptr);
+            } else {
+                ds_ok = false;
             }
             if (!ds_ok) {
                 ds_ok = dspark_markov_correct_greedy_chain(dw, backend, target,

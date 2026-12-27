@@ -190,6 +190,10 @@ public:
     virtual bool drop_thinking_kwarg() const { return false; }
     // Whether reasoning_effort="off" disables thinking (as Qwen4's template spells it).
     virtual bool off_disables_thinking() const { return false; }
+    // Whether the codec can render a direct non-thinking turn. False for
+    // Mistral 5 / NemoChonk, whose [MODEL_SETTINGS] only accepts low/high/max
+    // and therefore still opens [THINK] when thinking is disabled.
+    virtual bool supports_disabling_thinking() const { return true; }
     // Whether Qwen XML parameter values also recognize Python literals
     // (True, False, None), as Qwen3.5's template renders them.
     virtual bool qwen_python_literals() const { return false; }
@@ -231,14 +235,14 @@ std::string lucebox_effort_tier(const std::string & word);
 // message as text, and the emitter and turn memory split at the token.
 int32_t think_close_token(const Tokenizer & tokenizer);
 
-// The codec named `name` ("qwen4", "qwen3.8", "qwen3.6", "qwen3.5", "deepseek4.1", "deepseek4"), or null for an
-// unknown name.
+// The codec named `name` ("qwen4", "qwen3.8", "qwen3.6", "qwen3.5", "deepseek4.1", "deepseek4", "inkling2", "nemochonk"),
+// or null for an unknown name.
 std::unique_ptr<ChatCodec> make_chat_codec(const std::string & name);
 const std::vector<std::string> & chat_codec_names();
 // The codec an architecture renders with when neither the model card nor a
 // flag names one ("deepseek41": "deepseek4.1", "deepseek4": "deepseek4",
-// "qwen4exp": "qwen3.8", "qwen35" and "qwen35moe": "qwen3.5"); empty for the
-// others, which keep their built-in renderer.
+// "qwen4exp": "qwen3.8", "qwen35" and "qwen35moe": "qwen3.5",
+// "nemochonk": "nemochonk"); empty for the others, which keep their built-in renderer.
 std::string default_chat_codec_for_arch(const std::string & arch);
 
 // Python's str.strip(): Jinja's |trim in the Hugging Face templates.

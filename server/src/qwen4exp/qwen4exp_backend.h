@@ -36,6 +36,7 @@ struct Qwen4ExpBackendConfig {
     std::optional<std::string> draft_path; // MTP sidecar; absent = auto-discover
     std::optional<std::string> ple_path;   // standalone PLE (engram) table GGUF; absent = from model shards
     std::string     mmproj_path;           // vision projector GGUF; empty = text-only
+    size_t          max_request_images = MAX_REQUEST_IMAGES; // 0 = unlimited
     int             verify_width = 0;     // 0 = adaptive, 1 = off, 2..8 = fixed
     DevicePlacement device;
     // Split mode: routed experts on this device; dense work, KV and the hot
@@ -52,6 +53,7 @@ struct Qwen4ExpBackendConfig {
     int             pflash_gpu = -1;
     size_t          pflash_bytes = 0;
     size_t          pflash_bytes_per_token = 0;
+    std::vector<LoraAdapterSpec> loras;
 };
 
 class Qwen4ExpBackend final : public ModelBackend {
@@ -69,9 +71,11 @@ public:
     std::string image_placeholder() const override;
     ImagePrepareStatus prepare_images(std::vector<int32_t> & tokens, std::vector<EncodedImage> images,
                                       uint64_t context_capacity, uint64_t output_reserve,
-                                      ImagePromptHandle & payload, std::string & error,
-                                      size_t max_request_images = MAX_REQUEST_IMAGES) const override;
+                                      ImagePromptHandle & payload, std::string & error) const override;
     void print_ready_banner() const override;
+    std::vector<std::array<uint8_t, 20>> lora_content_digests() const override {
+        return lora_digests_;
+    }
     int prefill_chunk_size() const override { return chunk_; }
     std::string effective_ple_path() const override { return weights_.ple_source_path; }
     int context_limit() const override { return cache_.max_ctx; }
@@ -207,6 +211,7 @@ private:
     Qwen4ExpBackendConfig cfg_;
     ggml_backend_t        backend_ = nullptr;
     Qwen4ExpWeights       weights_;
+    std::vector<std::array<uint8_t, 20>> lora_digests_;
     Qwen4ExpCache         cache_;
     Qwen4ExpSlotStates    slot_states_;   // --max-concurrency > 1: every slot's recurrent state
     int                   chunk_                 = 0;

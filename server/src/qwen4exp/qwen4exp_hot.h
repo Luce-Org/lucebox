@@ -82,7 +82,6 @@ private:
 
     const Qwen4ExpWeights * w_ = nullptr;
     ggml_backend_buffer_t staging_buf_ = nullptr;
-    size_t staging_bytes_ = 0;
     std::thread thread_;
     std::mutex mu_;
     std::condition_variable cv_;

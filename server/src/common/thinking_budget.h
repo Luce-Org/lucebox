@@ -21,6 +21,12 @@ struct BudgetHook {
     // whenever a hint carries a lead-in or a trailing transition. Empty
     // disables natural-close detection.
     std::vector<int32_t> marker_token_ids;
+    // When non-empty, generation did not start inside an open thinking block
+    // (e.g. NemoChonk prompts end at `[/INST]` and open thinking with
+    // `[THINK]`). The hook arms only if generation opens with this prefix; if
+    // generation starts with anything else (direct content, constrained JSON,
+    // or a tool call), the hook disarms without injecting close_token_ids.
+    std::vector<int32_t> open_token_ids;
     int hard_limit_remaining = 0;
     // Thinking that goes round in circles (greedy decoding's failure: the
     // same draft rewritten again and again, or an exact loop): once one span
@@ -63,6 +69,10 @@ public:
     ThinkingBudget(const BudgetHook * hook, int n_gen)
         : hook_(hook), remaining_(n_gen) {
         if (hook_ && !hook_->close_token_ids.empty() &&
+            !hook_->open_token_ids.empty()) {
+            opened_ = false;
+        }
+        if (hook_ && !hook_->close_token_ids.empty() &&
             hook_->marker_token_ids.size() > 1) {
             marker_tail_.reserve(hook_->marker_token_ids.size() - 1);
         }
@@ -82,9 +92,13 @@ public:
         return forced_ && inject_pos_ < hook_->close_token_ids.size();
     }
     bool settled() const {
-        return !hook_ || hook_->close_token_ids.empty() || closed_ ||
-               (forced_ && !injecting());
+        return suspended_ || !hook_ || hook_->close_token_ids.empty() || closed_ ||
+               never_opened_ || (forced_ && !injecting());
     }
+
+    // Once generation has entered a tool call, thinking-budget close
+    // injection and loop detection must not touch the tool payload.
+    void disarm() { suspended_ = true; }
 
     // Decoders that cannot replace a token inside a verified block hand off
     // to AR before such a block could reach the boundary. The same controller
@@ -121,6 +135,10 @@ public:
     void arm_loop_close() {
         if (looping()) loop_armed_ = true;
     }
+    // A backend's own repetition watchdog can also request the close sequence.
+    void request_loop_close() {
+        if (!settled()) { looping_ = true; loop_armed_ = true; }
+    }
 
     std::size_t pending_close_tokens() const {
         return injecting() ? hook_->close_token_ids.size() - inject_pos_ : 0;
@@ -137,6 +155,16 @@ public:
     Decision apply(int32_t candidate) {
         const int remaining = remaining_--;
         if (settled()) return {candidate, false};
+        if (!opened_) {
+            if (candidate == hook_->open_token_ids[open_matched_]) {
+                if (++open_matched_ == hook_->open_token_ids.size()) {
+                    opened_ = true;
+                }
+                return {candidate, false};
+            }
+            never_opened_ = true;
+            return {candidate, false};
+        }
         if (forced_) {
             const int32_t token = hook_->close_token_ids[inject_pos_++];
             return {token, token != candidate};
@@ -210,8 +238,12 @@ private:
 
     const BudgetHook * hook_ = nullptr;
     int remaining_ = 0;
+    bool opened_ = true;
+    bool never_opened_ = false;
+    std::size_t open_matched_ = 0;
     bool closed_ = false;
     bool forced_ = false;
+    bool suspended_ = false;
     std::size_t inject_pos_ = 0;
     std::vector<int32_t> marker_tail_;
     static constexpr uint64_t kLoopBase = 0x9E3779B97F4A7C15ull;

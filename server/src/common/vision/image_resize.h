@@ -20,4 +20,9 @@ bool resize_rgb_bicubic(const std::vector<std::uint8_t> & input, int input_width
                         int output_width, int output_height,
                         std::vector<std::uint8_t> & output, std::string & error);
 
+// Lanczos-3 resize of 8-bit RGB matching Pillow's Image.resize(LANCZOS).
+bool resize_rgb_lanczos(const std::vector<std::uint8_t> & input, int input_width, int input_height,
+                        int output_width, int output_height,
+                        std::vector<std::uint8_t> & output, std::string & error);
+
 }  // namespace luce::vision
