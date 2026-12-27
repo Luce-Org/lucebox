@@ -980,6 +980,45 @@ public:
         return format_literal(value.dump());
     }
 
+    bool _read_array_bounds(const json & schema, int & min_items, int & max_items) {
+        min_items = 0;
+        max_items = std::numeric_limits<int>::max();
+        auto read_nonneg_bound = [&](const char * key, int & out, bool allow_null) -> bool {
+            if (!schema.contains(key)) return true;
+            const json & val = schema[key];
+            if (allow_null && val.is_null()) return true;
+            if (!val.is_number_integer()) {
+                _errors.push_back(std::string(key) + " must be a non-negative integer: " + schema.dump());
+                return false;
+            }
+            if (val.is_number_unsigned()) {
+                const uint64_t u = val.get<uint64_t>();
+                out = u >= static_cast<uint64_t>(std::numeric_limits<int>::max())
+                    ? std::numeric_limits<int>::max()
+                    : static_cast<int>(u);
+                return true;
+            }
+            const int64_t s = val.get<int64_t>();
+            if (s < 0) {
+                _errors.push_back(std::string(key) + " must be non-negative: " + schema.dump());
+                return false;
+            }
+            out = s >= static_cast<int64_t>(std::numeric_limits<int>::max())
+                ? std::numeric_limits<int>::max()
+                : static_cast<int>(s);
+            return true;
+        };
+        if (!read_nonneg_bound("minItems", min_items, false) ||
+            !read_nonneg_bound("maxItems", max_items, true)) {
+            return false;
+        }
+        if (min_items > max_items) {
+            _errors.push_back("Unsatisfiable array schema: " + schema.dump());
+            return false;
+        }
+        return true;
+    }
+
     // Array made of the `prefixItems` elements (all required, like a plain tuple)
     // followed by elements matching `items`, where true is any value and false none.
     std::string _generate_rest_array_rule(const json & schema, const std::string & name) {
@@ -989,11 +1028,13 @@ public:
             ? schema["prefixItems"] : json::array();
         const int prefix_len = static_cast<int>(prefix.size());
 
-        const int min_items = schema.contains("minItems") ? schema["minItems"].get<int>() : 0;
-        int max_items = schema.contains("maxItems") && schema["maxItems"].is_number_integer()
-            ? schema["maxItems"].get<int>() : std::numeric_limits<int>::max();
+        int min_items = 0;
+        int max_items = std::numeric_limits<int>::max();
+        if (!_read_array_bounds(schema, min_items, max_items)) {
+            return "";
+        }
         const bool closed = items.is_boolean() && !items.get<bool>();
-        if (min_items > max_items || (closed && min_items > prefix_len)) {
+        if (closed && min_items > prefix_len) {
             _errors.push_back("Unsatisfiable array schema: " + schema.dump());
             return "";
         }
@@ -1141,19 +1182,23 @@ public:
                 rule += " \"]\" space";
                 return _add_rule(rule_name, rule);
             } else {
+                int min_items = 0;
+                int max_items = std::numeric_limits<int>::max();
+                if (!_read_array_bounds(schema, min_items, max_items)) {
+                    return "";
+                }
                 std::string item_rule_name = visit(items, name + (name.empty() ? "" : "-") + "item");
-                int min_items = schema.contains("minItems") ? schema["minItems"].get<int>() : 0;
-                json max_items_json = schema.contains("maxItems") ? schema["maxItems"] : json();
-                int max_items = max_items_json.is_number_integer() ? max_items_json.get<int>() : std::numeric_limits<int>::max();
 
                 return _add_rule(rule_name, "\"[\" space " + build_repetition(item_rule_name, min_items, max_items, "\",\" space") + " \"]\" space");
             }
         } else if (schema_type == "array" && (schema.contains("minItems") || schema.contains("maxItems"))) {
             // Without `items` the elements can be any value; the length bounds still apply.
+            int min_items = 0;
+            int max_items = std::numeric_limits<int>::max();
+            if (!_read_array_bounds(schema, min_items, max_items)) {
+                return "";
+            }
             const std::string value_rule = _add_primitive("value", PRIMITIVE_RULES.at("value"));
-            int min_items = schema.contains("minItems") ? schema["minItems"].get<int>() : 0;
-            json max_items_json = schema.contains("maxItems") ? schema["maxItems"] : json();
-            int max_items = max_items_json.is_number_integer() ? max_items_json.get<int>() : std::numeric_limits<int>::max();
 
             return _add_rule(rule_name, "\"[\" space " + build_repetition(value_rule, min_items, max_items, "\",\" space") + " \"]\" space");
         } else if ((schema_type.is_null() || schema_type == "string") && schema.contains("pattern")) {

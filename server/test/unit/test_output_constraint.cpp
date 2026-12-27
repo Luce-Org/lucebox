@@ -383,6 +383,18 @@ TEST_CASE(OutputConstraintFixture, schema_grammar_applies_array_bounds_without_i
     const auto unbounded = grammar(R"({"type":"array"})");
     CHECK(matches(unbounded, "[]"));
     CHECK(matches(unbounded, "[1,2,3]"));
+
+    // Negative or inverted bounds must fail conversion instead of recursing in build_repetition.
+    for (const char * bad : {
+             R"({"type":"array","maxItems":-1})",
+             R"({"type":"array","minItems":-1})",
+             R"({"type":"array","minItems":3,"maxItems":1})",
+             R"({"type":"array","items":{"type":"string"},"maxItems":-1})",
+             R"({"type":"array","items":{"type":"string"},"minItems":2,"maxItems":1})",
+             R"({"type":"array","items":true,"minItems":-1,"maxItems":-1})",
+         }) {
+        CHECK_THROW(std::runtime_error, grammar(bad));
+    }
 }
 
 TEST_CASE(OutputConstraintFixture, sampler_redraws_a_rejected_token_from_the_allowed_ones) {
