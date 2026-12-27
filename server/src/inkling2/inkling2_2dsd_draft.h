@@ -23,6 +23,7 @@ struct Inkling2TwoDSDDraftReq {
 
 struct Inkling2TwoDSDDraftOut {
     std::vector<int32_t> tokens;     // size = block_size - 1 (7)
+    std::vector<int32_t> alt_tokens; // optional 2nd-best Markov token per slot (for confidence-guided branching)
     std::vector<float>   confidence; // size = block_size - 1 (7), probabilities in [0, 1]
 };
 
@@ -40,7 +41,8 @@ void inkling2_2dsd_append_prefix_kv_graph(
     ggml_tensor * write_pos);
 
 // Commit accepted tree slots [0 .. n_commit - 1] (loop-R features gathered directly on GPU
-// from `cache.tree.node_features[2, slot]`) into the 5-layer drafter prefix KV cache.
+// from `cache.tree.node_features[2, slot]`, or `-(slot+1)` for d2 early exits from
+// `node_features[1, slot]`) into the 5-layer drafter prefix KV cache.
 bool inkling2_2dsd_commit_prefix_kv_from_slots(
     ggml_backend_t target_backend,
     const Inkling2Weights & w,
@@ -49,7 +51,8 @@ bool inkling2_2dsd_commit_prefix_kv_from_slots(
     int n_commit,
     int pos0);
 
-// Draft `requests.size()` blocks in ONE batched multi-leaf HIP/CUDA graph call.
+// Draft `requests.size()` blocks in batched multi-leaf HIP/CUDA graph calls
+// (splitting batches larger than 8 requests into chunks of 8).
 // Returns `block_size - 1` (7) drafted tokens and confidence scores per request.
 bool inkling2_2dsd_draft_batch(
     ggml_backend_t target_backend,
