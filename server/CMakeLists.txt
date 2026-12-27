@@ -1068,6 +1068,7 @@ if(LUCE_TESTS)
         test_blocking_row_pool
         test_rope_tail
         test_kernel_qualification_core
+        test_gdn_decode_support
         test_cuda_copy_batch
         test_uma_budget
         test_mmq_tile_twin_gate
@@ -1104,6 +1105,9 @@ if(LUCE_TESTS)
     # Header-only RAM check for managed allocations on integrated GPUs
     # (ggml-cuda/uma-budget.h); it needs no GPU toolkit to build or run.
     add_executable(test_uma_budget test/unit/test_uma_budget.cpp)
+
+    # Benchmark CLI and exact-byte artifact validation need no GPU runtime.
+    add_executable(test_gdn_decode_support test/unit/test_gdn_decode_support.cpp)
 
     # RDNA4 MMQ tile-twin gate (ggml-cuda/mmq-tile-twin-gate.h): header-only,
     # no GPU.
@@ -3006,6 +3010,7 @@ if(LUCE_TESTS)
     set(_new_cppunit_test_targets
         test_blocking_row_pool
         test_kernel_qualification_core
+        test_gdn_decode_support
         test_platform_compat
         test_draft_swa
         test_feature_gate
@@ -3250,6 +3255,55 @@ if(LUCE_TESTS)
             target_link_libraries(${_t} PRIVATE CUDA::cudart)
         endif()
     endforeach()
+    endif()
+
+    # Shared baseline/candidate harness. Keep the benchmark source identical
+    # across A/B builds; the source revision and dirty state are configure-time
+    # provenance, not a claim of verified GPU geometry.
+    if(LUCE_GPU_BACKEND STREQUAL "hip")
+        luce_add_ggml_gpu_executable(
+            bench_gdn_decode test/bench/bench_gdn_decode.cpp)
+        target_link_libraries(bench_gdn_decode PRIVATE ggml-cpu)
+        execute_process(COMMAND git rev-parse HEAD
+            WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
+            OUTPUT_VARIABLE _gdn_bench_revision
+            OUTPUT_STRIP_TRAILING_WHITESPACE ERROR_QUIET)
+        if(NOT _gdn_bench_revision)
+            set(_gdn_bench_revision "unknown")
+        endif()
+        execute_process(COMMAND git status --porcelain=v1
+            WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
+            RESULT_VARIABLE _gdn_bench_status_result
+            OUTPUT_VARIABLE _gdn_bench_status ERROR_QUIET)
+        set(_gdn_bench_dirty "unknown")
+        if(_gdn_bench_status_result EQUAL 0)
+            if(_gdn_bench_status STREQUAL "")
+                set(_gdn_bench_dirty "false")
+            else()
+                set(_gdn_bench_dirty "true")
+            endif()
+        endif()
+        target_compile_definitions(bench_gdn_decode PRIVATE
+            LUCE_GDN_BENCH_REVISION="${_gdn_bench_revision}"
+            LUCE_GDN_BENCH_DIRTY="${_gdn_bench_dirty}")
+        foreach(_gdn_gate_mode plain raw)
+            add_test(NAME gdn_decode_smoke_${_gdn_gate_mode}
+                COMMAND bench_gdn_decode --heads 4 --key-heads 4
+                    --sequences 2 --state-mode mapped_inplace
+                    --gates ${_gdn_gate_mode} --check-only)
+            set_tests_properties(gdn_decode_smoke_${_gdn_gate_mode}
+                PROPERTIES LABELS gpu SKIP_RETURN_CODE 77)
+        endforeach()
+        add_test(NAME gdn_decode_smoke_shared
+            COMMAND bench_gdn_decode --heads 4 --key-heads 4
+                --sequences 2 --state-mode mapped_inplace
+                --gates raw --shared-gates --padding --check-only)
+        set_tests_properties(gdn_decode_smoke_shared
+            PROPERTIES LABELS gpu SKIP_RETURN_CODE 77)
+        unset(_gdn_bench_revision)
+        unset(_gdn_bench_dirty)
+        unset(_gdn_bench_status)
+        unset(_gdn_bench_status_result)
     endif()
 
     if((LUCE_GPU_BACKEND STREQUAL "cuda" OR
