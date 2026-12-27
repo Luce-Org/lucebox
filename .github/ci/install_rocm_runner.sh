@@ -49,9 +49,9 @@ install_runner_memlock_dropin() {
   local runner_unit=$1
   validate_unit_name "$runner_unit"
   install -d -m 0755 "/etc/systemd/system/${runner_unit}.d"
-  # Bound mlock to 112 GiB (LuceDS41-128G uses ~107 GiB of Strix Halo experts),
-  # leaving >= 12 GiB un-lockable for the kernel, SSH, and memory guard on a
-  # 128 GB box rather than allowing an unbounded `infinity` lock.
+  # Bound mlock to 112 GiB so DeepSeek V4.1 Flash's Strix Halo locked host tier
+  # fits in RAM while leaving >= 12 GiB un-lockable for the kernel, SSH, and
+  # memory guard on a 128 GB box rather than allowing an unbounded `infinity` lock.
   cat > "/etc/systemd/system/${runner_unit}.d/memlock.conf" <<'EOF'
 [Service]
 LimitMEMLOCK=112G
@@ -105,12 +105,12 @@ check_rocm_host() {
 
   local required=(
     "/opt/models/Qwen3.8-27B-UD-IQ4_XS.gguf"
-    "/opt/models/DeepSeek-V4.1-Flash-1214-DSpark-draft-Q2K-Q4K.gguf"
+    "/opt/models/DeepSeek-V4.1-Flash-1214-DSpark-draft-MXFP4-Q8.gguf"
   )
   if [[ "$with_serve" == "1" ]]; then
     required+=(
       "/opt/models/Qwen3.8-27B-DFlash2-Q8_0.gguf"
-      "/opt/models/DeepSeek-V4.1-Flash-1214-LuceDS41-128G.gguf"
+      "/opt/models/DeepSeek-V4.1-Flash-1214-Fast-ROCMFP2S-MIX10-IM1214.gguf"
     )
   fi
   local m
@@ -173,13 +173,13 @@ cmd_install_runner() {
   # Verify the isolated user can actually read the required models.
   runuser -u "$RUNNER_USER" -- test -r /opt/models/Qwen3.8-27B-UD-IQ4_XS.gguf \
     || die "${RUNNER_USER} cannot read /opt/models/Qwen3.8-27B-UD-IQ4_XS.gguf (check permissions)"
-  runuser -u "$RUNNER_USER" -- test -r /opt/models/DeepSeek-V4.1-Flash-1214-DSpark-draft-Q2K-Q4K.gguf \
-    || die "${RUNNER_USER} cannot read /opt/models/DeepSeek-V4.1-Flash-1214-DSpark-draft-Q2K-Q4K.gguf (check permissions)"
+  runuser -u "$RUNNER_USER" -- test -r /opt/models/DeepSeek-V4.1-Flash-1214-DSpark-draft-MXFP4-Q8.gguf \
+    || die "${RUNNER_USER} cannot read /opt/models/DeepSeek-V4.1-Flash-1214-DSpark-draft-MXFP4-Q8.gguf (check permissions)"
   if [[ "$with_serve" == "1" ]]; then
     runuser -u "$RUNNER_USER" -- test -r /opt/models/Qwen3.8-27B-DFlash2-Q8_0.gguf \
       || die "${RUNNER_USER} cannot read /opt/models/Qwen3.8-27B-DFlash2-Q8_0.gguf"
-    runuser -u "$RUNNER_USER" -- test -r /opt/models/DeepSeek-V4.1-Flash-1214-LuceDS41-128G.gguf \
-      || die "${RUNNER_USER} cannot read /opt/models/DeepSeek-V4.1-Flash-1214-LuceDS41-128G.gguf"
+    runuser -u "$RUNNER_USER" -- test -r /opt/models/DeepSeek-V4.1-Flash-1214-Fast-ROCMFP2S-MIX10-IM1214.gguf \
+      || die "${RUNNER_USER} cannot read /opt/models/DeepSeek-V4.1-Flash-1214-Fast-ROCMFP2S-MIX10-IM1214.gguf"
   fi
 
   local runner_dir="/home/${RUNNER_USER}/actions-runner"

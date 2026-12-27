@@ -69,7 +69,7 @@ RULES = [
     ("server/src/qwen35/gguf_target_loader.cpp", CPP_ALL, "code both models link"),
     ("server/src/qwen35/", CPP_QWEN38, "Qwen 3.8 27B's code"),
     ("server/src/deepseek4/", CPP_DS41, "DeepSeek V4.1's code"),
-    ("server/share/deepseek41/", DS41_PROFILE, "the DS4.1 profile files"),
+    ("server/share/deepseek41/", DS41_PROFILE, "the ds41-halo profile's files"),
     # The model cards: sampler defaults and launch profiles. Only the served
     # models' cards change what the serve checks run.
     ("share/model_cards/README.md", NONE, "documentation"),
