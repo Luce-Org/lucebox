@@ -1069,6 +1069,7 @@ if(LUCE_TESTS)
         test_rope_tail
         test_kernel_qualification_core
         test_gdn_decode_support
+        test_gdn_decode_launch
         test_cuda_copy_batch
         test_uma_budget
         test_mmq_tile_twin_gate
@@ -1108,6 +1109,11 @@ if(LUCE_TESTS)
 
     # Benchmark CLI and exact-byte artifact validation need no GPU runtime.
     add_executable(test_gdn_decode_support test/unit/test_gdn_decode_support.cpp)
+
+    # Private decode launch policy and state ownership: standard C++ only.
+    add_executable(test_gdn_decode_launch test/unit/test_gdn_decode_launch.cpp)
+    target_include_directories(test_gdn_decode_launch PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/deps/llama.cpp/ggml/src)
 
     # RDNA4 MMQ tile-twin gate (ggml-cuda/mmq-tile-twin-gate.h): header-only,
     # no GPU.
@@ -3011,6 +3017,7 @@ if(LUCE_TESTS)
         test_blocking_row_pool
         test_kernel_qualification_core
         test_gdn_decode_support
+        test_gdn_decode_launch
         test_platform_compat
         test_draft_swa
         test_feature_gate
