@@ -90,7 +90,6 @@ foreach(entry
             if(have STREQUAL hash)
                 break()
             endif()
-            file(REMOVE "${target}")
             set(have "")
         endif()
         if(backoff_sec GREATER 0)
