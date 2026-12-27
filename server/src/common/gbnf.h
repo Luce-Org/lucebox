@@ -63,6 +63,8 @@ struct Parser {
     void print(FILE * file) const;
 
 private:
+    size_t repetition_elements = 0;
+
     uint32_t get_symbol_id(const char * src, size_t len);
     uint32_t generate_symbol_id(const std::string & base_name);
     void add_rule(uint32_t rule_id, const Rule & rule);

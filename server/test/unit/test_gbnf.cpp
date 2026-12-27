@@ -312,4 +312,17 @@ TEST_CASE(GbnfUtf8Fixture, gbnf_repetition_counts_are_bounded) {
     // A schema's own limits go the same way.
     const auto schema = nlohmann::ordered_json::parse(R"({"type": "string", "maxLength": 2000000000})");
     CHECK(compile(json_schema_to_grammar(schema))->rules().size() < 64);
+    // Counts above UINT32_MAX must saturate above kMaxRepetitions instead of wrapping.
+    error.clear();
+    CHECK(!gbnf::Matcher::compile("root ::= \"a\"{4294967297}\n", "root", error));
+    CHECK(error.find("repetition count") != std::string::npos);
+    auto wrapped_max = fed("root ::= \"a\"{3,4294967298}\n", { "aaaa" });
+    CHECK(!wrapped_max->dead() && wrapped_max->can_end());
+    // Multiplicative expansions and long-literal repetitions hit the grammar-wide budget.
+    error.clear();
+    CHECK(!gbnf::Matcher::compile("root ::= \"a\"{2000}{2000}\n", "root", error));
+    CHECK(error.find("repetition expansion") != std::string::npos);
+    error.clear();
+    CHECK(!gbnf::Matcher::compile("root ::= \"" + std::string(4000, 'a') + "\"{2000}\n", "root", error));
+    CHECK(error.find("repetition expansion") != std::string::npos);
 }
