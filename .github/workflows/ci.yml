@@ -150,6 +150,12 @@ jobs:
             echo "LD_LIBRARY_PATH=$RUNNER_TEMP/cuda-stubs:/usr/local/cuda-12.8/targets/x86_64-linux/lib/stubs:/usr/local/cuda-12.8/lib64"
           } >> "$GITHUB_ENV"
 
+      - name: Cache image codec sources
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/image-codecs-cache
+          key: image-codecs-${{ runner.os }}-${{ hashFiles('server/cmake/ImageCodecs.cmake') }}
+
       - name: Build luce (smoke + server)
         run: |
           cd server
@@ -160,6 +166,7 @@ jobs:
             -DLUCE_ENABLE_BSA=OFF \
             -DLUCE_FA_ALL_QUANTS=OFF \
             -DGGML_CCACHE=OFF \
+            -DLUCE_IMAGE_CODECS_CACHE_DIR="$RUNNER_TEMP/image-codecs-cache" \
             -DCMAKE_C_COMPILER_LAUNCHER=sccache \
             -DCMAKE_CXX_COMPILER_LAUNCHER=sccache \
             -DCMAKE_CUDA_COMPILER_LAUNCHER=sccache \
@@ -916,16 +923,24 @@ jobs:
           # packages used by the hosted Ubuntu job above.
           sub-packages: '["nvcc", "cudart", "cublas", "cublas_dev", "thrust"]'
 
+      - name: Cache image codec sources
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/image-codecs-cache
+          key: image-codecs-${{ runner.os }}-${{ hashFiles('server/cmake/ImageCodecs.cmake') }}
+
       - name: Configure (cmake)
         working-directory: server
         shell: cmd
         run: |
+          set "CODECS_CACHE=%RUNNER_TEMP:\=/%/image-codecs-cache"
           cmake -B build -G Ninja ^
             -DCMAKE_BUILD_TYPE=Release ^
             -DCMAKE_CUDA_ARCHITECTURES="75" ^
             -DLUCE_ENABLE_BSA=OFF ^
             -DLUCE_FA_ALL_QUANTS=OFF ^
             -DGGML_CCACHE=OFF ^
+            -DLUCE_IMAGE_CODECS_CACHE_DIR="%CODECS_CACHE%" ^
             -DCMAKE_C_COMPILER_LAUNCHER=sccache ^
             -DCMAKE_CXX_COMPILER_LAUNCHER=sccache ^
             -DCMAKE_CUDA_COMPILER_LAUNCHER=sccache ^
@@ -1028,6 +1043,12 @@ jobs:
           (Join-Path $root "bin") >> $env:GITHUB_PATH
           "$llvm\bin" >> $env:GITHUB_PATH
 
+      - name: Cache image codec sources
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/image-codecs-cache
+          key: image-codecs-${{ runner.os }}-${{ hashFiles('server/cmake/ImageCodecs.cmake') }}
+
       - name: Configure (cmake)
         # On Windows ggml compiles its HIP sources as C++ through hip::device, which
         # takes its --offload-arch from GPU_TARGETS; unset, it falls back to gfx906.
@@ -1038,6 +1059,7 @@ jobs:
         run: |
           $clang = "$env:LLVM_BIN\clang.exe" -replace '\\', '/'
           $clangxx = "$env:LLVM_BIN\clang++.exe" -replace '\\', '/'
+          $codecsCache = "$env:RUNNER_TEMP/image-codecs-cache" -replace '\\', '/'
           cmake -S server -B build -G Ninja `
             -DCMAKE_BUILD_TYPE=Release `
             -DLUCE_GPU_BACKEND=hip `
@@ -1045,6 +1067,7 @@ jobs:
             -DGPU_TARGETS="$env:HIP_ARCH" `
             -DLUCE_FA_ALL_QUANTS=OFF `
             -DGGML_CCACHE=OFF `
+            -DLUCE_IMAGE_CODECS_CACHE_DIR="$codecsCache" `
             -DCMAKE_C_COMPILER_LAUNCHER=sccache `
             -DCMAKE_CXX_COMPILER_LAUNCHER=sccache `
             -DCMAKE_HIP_COMPILER_LAUNCHER=sccache `
