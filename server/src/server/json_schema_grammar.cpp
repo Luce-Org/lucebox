@@ -12,8 +12,10 @@
 #include <nlohmann/json.hpp>
 
 #include <algorithm>
+#include <cctype>
 #include <cmath>
 #include <cstdint>
+#include <cstdio>
 #include <limits>
 #include <map>
 #include <regex>
@@ -276,7 +278,161 @@ std::unordered_map<char, std::string> GRAMMAR_LITERAL_ESCAPES = {
 };
 
 std::unordered_set<char> NON_LITERAL_SET = {'|', '.', '(', ')', '[', ']', '{', '}', '*', '+', '?'};
-std::unordered_set<char> ESCAPED_IN_REGEXPS_BUT_NOT_IN_LITERALS = {'^', '$', '.', '[', ']', '(', ')', '|', '{', '}', '*', '+', '?'};
+
+using CodePointRanges = std::vector<std::pair<uint32_t, uint32_t>>;
+
+// Reads one pattern character at `pos`, plain or escaped, as a code point and
+// moves past it. Returns false on an escape that is not a single character
+// (such as \d) or on malformed UTF-8.
+bool read_pattern_char(const std::string & pattern, size_t & pos, uint32_t & code_point, bool in_class) {
+    const auto byte = [&](size_t i) -> uint32_t {
+        return i < pattern.size() ? static_cast<unsigned char>(pattern[i]) : 0;
+    };
+    const auto read_hex = [&](size_t digits, uint32_t & value) {
+        value = 0;
+        for (size_t i = 0; i < digits; ++i) {
+            const char digit = static_cast<char>(byte(pos++));
+            if (!std::isxdigit(static_cast<unsigned char>(digit))) return false;
+            value = value * 16 + std::stoi(std::string(1, digit), nullptr, 16);
+        }
+        return true;
+    };
+    uint32_t c = byte(pos++);
+    if (c == '\\' && pos < pattern.size()) {
+        c = byte(pos++);
+        switch (c) {
+            case 'f': code_point = '\f'; return true;
+            case 'n': code_point = '\n'; return true;
+            case 'r': code_point = '\r'; return true;
+            case 't': code_point = '\t'; return true;
+            case 'x': return read_hex(2, code_point);
+            case 'u': {
+                if (!read_hex(4, code_point)) return false;
+                // A high and a low surrogate in a row spell one character above U+FFFF.
+                if (code_point < 0xD800 || code_point > 0xDBFF) return true;
+                if (byte(pos) != '\\' || byte(pos + 1) != 'u') return true;
+                const size_t after_high = pos;
+                uint32_t low = 0;
+                pos += 2;
+                if (read_hex(4, low) && low >= 0xDC00 && low <= 0xDFFF) {
+                    code_point = 0x10000 + ((code_point - 0xD800) << 10) + (low - 0xDC00);
+                } else {
+                    pos = after_high;
+                }
+                return true;
+            }
+            case 'b':
+                // Backspace in a character class, a word boundary outside one.
+                code_point = '\b';
+                return in_class;
+            default: break;
+        }
+        if (std::isalnum(static_cast<int>(c))) return false;
+    }
+    const int n_continuation = c < 0x80 ? 0 : (c & 0xE0) == 0xC0 ? 1 : (c & 0xF0) == 0xE0 ? 2
+                             : (c & 0xF8) == 0xF0 ? 3 : -1;
+    if (n_continuation < 0) return false;
+    code_point = n_continuation == 0 ? c : c & (0x3F >> n_continuation);
+    for (int i = 0; i < n_continuation; ++i) {
+        const uint32_t next = byte(pos++);
+        if ((next & 0xC0) != 0x80) return false;
+        code_point = (code_point << 6) | (next & 0x3F);
+    }
+    return true;
+}
+
+// The code point as it is written in a grammar literal or character class.
+std::string grammar_char(uint32_t code_point) {
+    if (code_point < 0x80 && std::isalnum(static_cast<int>(code_point))) {
+        return std::string(1, static_cast<char>(code_point));
+    }
+    char buffer[16];
+    std::snprintf(buffer, sizeof(buffer),
+                  code_point <= 0xFF ? "\\x%02X" : code_point <= 0xFFFF ? "\\u%04X" : "\\U%08X", code_point);
+    return buffer;
+}
+
+// Characters a JSON string must escape, with the letter that follows the backslash.
+const std::vector<std::pair<uint32_t, char>> JSON_SHORT_ESCAPES = {
+    {'"', '"'}, {'\\', '\\'}, {'\b', 'b'}, {'\f', 'f'}, {'\n', 'n'}, {'\r', 'r'}, {'\t', 't'},
+};
+
+// The grammar literal (without its quotes) for a character inside a JSON string.
+std::string json_string_literal(uint32_t code_point) {
+    for (const auto & [escaped, letter] : JSON_SHORT_ESCAPES) {
+        if (code_point == escaped) return "\\\\" + grammar_char(static_cast<unsigned char>(letter));
+    }
+    if (code_point < 0x20) {
+        char buffer[16];
+        std::snprintf(buffer, sizeof(buffer), "\\\\u%04X", code_point);
+        return buffer;
+    }
+    return grammar_char(code_point);
+}
+
+// A grammar expression for one character of a JSON string that is inside
+// `ranges` (outside them when `negated`). Quotes, backslashes and control
+// characters only match in their escaped form, so the string stays valid JSON.
+// Empty when no character can match.
+std::string json_string_char_class(CodePointRanges ranges, bool negated) {
+    std::sort(ranges.begin(), ranges.end());
+    if (negated) {
+        CodePointRanges complement;
+        uint32_t next = 0;
+        for (const auto & [first, last] : ranges) {
+            if (first > next) complement.emplace_back(next, first - 1);
+            next = std::max(next, last + 1);
+        }
+        if (next <= 0x10FFFF) complement.emplace_back(next, 0x10FFFF);
+        ranges = std::move(complement);
+    }
+
+    const auto in_ranges = [&](uint32_t code_point) {
+        return std::any_of(ranges.begin(), ranges.end(), [&](const auto & range) {
+            return range.first <= code_point && code_point <= range.second;
+        });
+    };
+    std::vector<std::string> alternatives;
+    std::string escapes;
+    for (const auto & [escaped, letter] : JSON_SHORT_ESCAPES) {
+        if (in_ranges(escaped)) escapes += grammar_char(static_cast<unsigned char>(letter));
+    }
+    // The other control characters are written \u0000 to \u001F.
+    std::string unicode_escapes[2];
+    for (uint32_t control = 0; control < 0x20; ++control) {
+        const bool has_short_escape = std::any_of(JSON_SHORT_ESCAPES.begin(), JSON_SHORT_ESCAPES.end(),
+                                                  [&](const auto & escape) { return escape.first == control; });
+        if (!has_short_escape && in_ranges(control)) {
+            unicode_escapes[control / 16] += "0123456789ABCDEF"[control % 16];
+        }
+    }
+
+    std::string plain;
+    const CodePointRanges allowed = {{0x20, '"' - 1}, {'"' + 1, '\\' - 1}, {'\\' + 1, 0x10FFFF}};
+    for (const auto & [first, last] : ranges) {
+        for (const auto & [allowed_first, allowed_last] : allowed) {
+            const uint32_t low = std::max(first, allowed_first);
+            const uint32_t high = std::min(last, allowed_last);
+            if (low > high) continue;
+            plain += grammar_char(low);
+            if (low < high) plain += "-" + grammar_char(high);
+        }
+    }
+
+    if (!plain.empty()) alternatives.push_back("[" + plain + "]");
+    if (!escapes.empty()) alternatives.push_back("\"\\\\\" [" + escapes + "]");
+    for (int i = 0; i < 2; ++i) {
+        if (unicode_escapes[i].empty()) continue;
+        alternatives.push_back("\"\\\\u00" + std::to_string(i) + "\" [" + unicode_escapes[i] + "]");
+    }
+    if (alternatives.empty()) return "";
+    if (alternatives.size() == 1 && !plain.empty()) return alternatives[0];
+    std::string joined;
+    for (const auto & alternative : alternatives) {
+        joined += (joined.empty() ? "" : " | ") + alternative;
+    }
+    return "(" + joined + ")";
+}
 
 static std::string replacePattern(const std::string & input, const std::regex & regex, const std::function<std::string(const std::smatch  &)> & replacement) {
     std::smatch match;
@@ -360,13 +516,9 @@ public:
             std::vector<literal_or_rule> seq;
 
             auto get_dot = [&]() {
-                std::string rule;
-                if (_dotall) {
-                    rule = "[\\U00000000-\\U0010FFFF]";
-                } else {
-                    rule = "[^\\x0A\\x0D]";
-                }
-                return _add_rule("dot", rule);
+                CodePointRanges excluded;
+                if (!_dotall) excluded = {{'\n', '\n'}, {'\r', '\r'}};
+                return _add_rule("dot", json_string_char_class(excluded, true));
             };
 
             // Joins the sequence, merging consecutive literals together.
@@ -421,23 +573,33 @@ public:
                     }
                     return join_seq();
                 } else if (c == '[') {
-                    std::string square_brackets = std::string(1, c);
                     i++;
+                    const bool negated = i < length && sub_pattern[i] == '^';
+                    if (negated) i++;
+                    CodePointRanges ranges;
                     while (i < length && sub_pattern[i] != ']') {
-                        if (sub_pattern[i] == '\\') {
-                            square_brackets += sub_pattern.substr(i, 2);
-                            i += 2;
-                        } else {
-                            square_brackets += sub_pattern[i];
+                        uint32_t first = 0;
+                        bool ok = read_pattern_char(sub_pattern, i, first, true);
+                        uint32_t last = first;
+                        if (ok && i + 1 < length && sub_pattern[i] == '-' && sub_pattern[i + 1] != ']') {
                             i++;
+                            ok = read_pattern_char(sub_pattern, i, last, true);
                         }
+                        if (!ok || last < first) {
+                            _errors.push_back("Unsupported character class in pattern");
+                            return std::make_pair("", false);
+                        }
+                        ranges.emplace_back(first, last);
                     }
                     if (i >= length) {
                         _errors.push_back("Unbalanced square brackets");
                     }
-                    square_brackets += ']';
                     i++;
-                    seq.emplace_back(square_brackets, false);
+                    const std::string char_class = json_string_char_class(ranges, negated);
+                    if (char_class.empty()) {
+                        _errors.push_back("Character class in pattern matches nothing");
+                    }
+                    seq.emplace_back(char_class, false);
                 } else if (c == '|') {
                     seq.emplace_back("|", false);
                     i++;
@@ -499,27 +661,21 @@ public:
                     auto is_non_literal = [&](char c) {
                         return NON_LITERAL_SET.find(c) != NON_LITERAL_SET.end();
                     };
-                    while (i < length) {
-                        if (sub_pattern[i] == '\\' && i < length - 1) {
-                            char next = sub_pattern[i + 1];
-                            if (ESCAPED_IN_REGEXPS_BUT_NOT_IN_LITERALS.find(next) != ESCAPED_IN_REGEXPS_BUT_NOT_IN_LITERALS.end()) {
-                                i++;
-                                literal += sub_pattern[i];
-                                i++;
-                            } else {
-                                literal += sub_pattern.substr(i, 2);
-                                i += 2;
-                            }
-                        } else if (sub_pattern[i] == '"') {
-                            literal += "\\\"";
-                            i++;
-                        } else if (!is_non_literal(sub_pattern[i]) &&
-                                (i == length - 1 || literal.empty() || sub_pattern[i + 1] == '.' || !is_non_literal(sub_pattern[i + 1]))) {
-                            literal += sub_pattern[i];
-                            i++;
-                        } else {
-                            break;
+                    while (i < length && !is_non_literal(sub_pattern[i])) {
+                        size_t next = i;
+                        uint32_t code_point = 0;
+                        if (!read_pattern_char(sub_pattern, next, code_point, false)) {
+                            _errors.push_back("Unsupported escape sequence in pattern");
+                            return std::make_pair("", false);
                         }
+                        // A quantifier applies to the last character only, so
+                        // that character becomes a literal of its own.
+                        const bool quantified = next < length &&
+                            std::string_view("*+?{").find(sub_pattern[next]) != std::string_view::npos;
+                        if (quantified && !literal.empty()) break;
+                        literal += json_string_literal(code_point);
+                        i = next;
+                        if (quantified) break;
                     }
                     if (!literal.empty()) {
                         seq.emplace_back(literal, true);
