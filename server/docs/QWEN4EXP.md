@@ -33,14 +33,16 @@ model cards (`share/model_cards/qwen3.8-flash-next.json`, and
 No environment variables are needed: on gfx1151 the backend sets up its
 measured kernel profile through scoped code settings during loading and forward
 evaluation. Device support is resolved once at load; forward scopes only exchange
-the calling thread's profile flag. It does not read qwen4exp environment variables or change the process
+the calling thread's profile flag. Kernel selection does not read qwen4exp environment variables or change the process
 environment; other models retain their own dispatch. Without `--chunk`, the
 prefill chunk is the largest 256-row multiple that fits the memory left after
 weights, caches and (with MTP) the draft and verify graphs, keeping 10% free:
 UD at 262K context gets 7424 rows without the sidecar and 4864 with MTP. The
 banner and `/props` report it. Prompt attention accumulates in F32: on UD an 18K
 prompt prefilled in 2048- or 7424-row chunks gives logits bitwise equal to one
-pass. Verify rows keep the T=1 attention path, so MTP output equals MTP off.
+pass. Verify rows keep the T=1 attention path, so standard MTP output equals MTP off.
+The experimental [confidence gate](QWEN4EXP_SKIP.md) allows approximate
+greedy decoding with a fixed verify width. It is off by default.
 
 Build:
 
@@ -237,7 +239,9 @@ MTP uses the same scoped profile for drafting, verification, rollback and the
 K/V fill inside trunk prefill. `--draft PATH` selects a sidecar explicitly;
 without a sidecar the server decodes autoregressively. No MTP environment
 variables are required. The existing global adaptive-width override remains
-readable, but adaptive MTP is enabled by default without it.
+readable, but adaptive MTP is enabled by default without it. See the
+[verifier skipping experiment](QWEN4EXP_SKIP.md) for the opt-in policy,
+cache replay check and remote benchmark protocol.
 
 ```bash
 server/build-hip/smoke_qwen4exp_forward MODEL.gguf 2200 --mtp 128 --mtp-all --chunk 2048
