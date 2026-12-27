@@ -49,19 +49,16 @@ static void test_reset_qwen4exp_mtp_fields() {
 
 static void test_mtp_skip() {
     using Skip = Qwen4ExpMtpSkip;
-    CHECK(!Skip::parse(nullptr, "2", 4, 1).limit);
-    for (const char * bad : {"", "0", "-0.2", "0.95x", "nan", "inf", "1.01", "99"}) {
-        CHECK(!Skip::parse(bad, "1", 4, 1).limit);
+    for (float bad : {0.0f, -0.2f, NAN, INFINITY, 1.01f, 99.0f}) {
+        CHECK(!Skip::resolve(bad, 1, 4, 1).limit);
     }
-    for (const char * bad : {"", "0", "-1", "2.5", "1x", "99999999999"}) {
-        CHECK(!Skip::parse(".99", bad, 4, 1).limit);
-    }
-    for (int w : {0, 1, 8, 9}) CHECK(!Skip::parse("1", "2", w, 1).limit);
-    CHECK(!Skip::parse("1", "2", 4, 2).limit);
-    CHECK(Skip::parse("1", nullptr, 4, 1).limit == 2);
-    CHECK(Skip::parse(".99", "7", 7, 1).limit == 1);
-    CHECK(Skip::parse(".99", "7", 2, 1).limit == 1);
-    const auto policy = Skip::parse("0.95", "3", 4, 1);
+    for (int cap : {-1, 0}) CHECK(!Skip::resolve(0.99f, cap, 4, 1).limit);
+    for (int w : {0, 1, 8, 9}) CHECK(!Skip::resolve(1, 2, w, 1).limit);
+    CHECK(!Skip::resolve(1, 2, 4, 2).limit);
+    CHECK(Skip::resolve(1, 2, 4, 1).limit == 2);
+    CHECK(Skip::resolve(0.99f, 7, 7, 1).limit == 1);
+    CHECK(Skip::resolve(0.99f, 7, 2, 1).limit == 1);
+    const auto policy = Skip::resolve(0.95f, 3, 4, 1);
     std::vector<bool> controls(20);
     controls[9] = true;
     const std::vector<int32_t> drafts{1, 2, 3};

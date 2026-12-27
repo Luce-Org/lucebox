@@ -131,6 +131,30 @@ void test_qwen4exp_defaults_to_auto_chunks() {
     CHECK(std::get<BackendPlan>(explicit_chunk).execution().chunk == 512);
 }
 
+void test_qwen4exp_mtp_skip_options() {
+    BackendArgs args = plain_args();
+    args.verify_width = 4;
+    const auto exact = resolve(args, "qwen4exp");
+    CHECK(std::get<BackendPlan>(exact).speculation().mtp_skip_threshold == 0);
+    args.mtp_skip_max = 1;
+    CHECK(std::holds_alternative<BackendPreparationFailure>(resolve(args, "qwen4exp")));
+    for (float p : {0.0f, -1.0f, NAN, INFINITY, 1.1f}) {
+        args.mtp_skip_threshold = p;
+        CHECK(std::holds_alternative<BackendPreparationFailure>(resolve(args, "qwen4exp")));
+    }
+    args.mtp_skip_threshold = 0.99f;
+    const auto approximate = resolve(args, "qwen4exp");
+    const auto & spec = std::get<BackendPlan>(approximate).speculation();
+    CHECK(spec.mtp_skip_threshold == 0.99f);
+    CHECK(spec.mtp_skip_max == 1);
+    CHECK(std::holds_alternative<BackendPreparationFailure>(resolve(args, "qwen35")));
+    args.mtp_skip_max = 0;
+    CHECK(std::holds_alternative<BackendPreparationFailure>(resolve(args, "qwen4exp")));
+    args.mtp_skip_max.reset();
+    const auto default_cap = resolve(args, "qwen4exp");
+    CHECK(std::get<BackendPlan>(default_cap).speculation().mtp_skip_max == 2);
+}
+
 void test_qwen4exp_split_placement_lands_in_placement() {
     BackendArgs args = plain_args();
     DevicePlacement expert;
@@ -316,6 +340,7 @@ TEST_CASE(BackendPlanFixture, backend_plan_suite) {
     test_plan_owns_the_effective_request();
     test_deepseek_options_land_in_execution();
     test_qwen4exp_defaults_to_auto_chunks();
+    test_qwen4exp_mtp_skip_options();
     test_qwen4exp_split_placement_lands_in_placement();
     test_specla_without_fast_rollback_falls_back();
     test_supported_specla_selects_ddtree();

@@ -5,11 +5,8 @@
 #include <algorithm>
 #include <array>
 #include <cassert>
-#include <charconv>
 #include <cstdint>
 #include <cmath>
-#include <cstdlib>
-#include <cstring>
 #include <vector>
 
 namespace luce::common {
@@ -23,18 +20,9 @@ struct Qwen4ExpMtpSkip {
     float threshold = 0;
     int limit = 0;
 
-    static Qwen4ExpMtpSkip parse(const char * threshold, const char * cap, int width, int slots) {
-        if (!threshold || slots != 1 || width < 2 || width >= QWEN4EXP_MTP_MAX_VERIFY) return {};
-        char * end = nullptr;
-        const float p = std::strtof(threshold, &end);
-        if (*end || !(p > 0 && p <= 1)) return {};
-        int n = 2;
-        if (cap) {
-            const char * last = cap + std::strlen(cap);
-            const auto r = std::from_chars(cap, last, n);
-            if (r.ec != std::errc{} || r.ptr != last || n <= 0) return {};
-        }
-        return {p, std::min({n, width - 1, QWEN4EXP_MTP_MAX_VERIFY - width})};
+    static Qwen4ExpMtpSkip resolve(float p, int cap, int width, int slots) {
+        if (!(p > 0 && p <= 1) || cap <= 0 || slots != 1 || width < 2 || width >= QWEN4EXP_MTP_MAX_VERIFY) return {};
+        return {p, std::min({cap, width - 1, QWEN4EXP_MTP_MAX_VERIFY - width})};
     }
 
     // Scores are top-1 probabilities over the MTP subset, not estimates of

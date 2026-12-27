@@ -170,6 +170,8 @@ BackendPreparation BackendPlanBuilder::resolve(
     plan.speculation_.ddtree_chain_seed = args.ddtree_chain_seed;
     plan.speculation_.ddtree_tau = args.ddtree_tau;
     plan.speculation_.verify_width = args.verify_width;
+    plan.speculation_.mtp_skip_threshold = args.mtp_skip_threshold.value_or(0.0f);
+    if (args.mtp_skip_max) plan.speculation_.mtp_skip_max = *args.mtp_skip_max;
     plan.speculation_.use_feature_mirror = args.use_feature_mirror;
 
     plan.execution_.stream_fd = args.stream_fd;

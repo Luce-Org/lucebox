@@ -81,6 +81,8 @@ public:
         bool ddtree_chain_seed = true;
         float ddtree_tau = std::numeric_limits<float>::infinity();
         int verify_width = 0;
+        float mtp_skip_threshold = 0;
+        int mtp_skip_max = 2;
         bool use_feature_mirror = false;
     };
 

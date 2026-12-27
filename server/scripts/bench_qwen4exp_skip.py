@@ -87,22 +87,7 @@ def parse_stats(log, width, threshold, cap, profile):
     return stats
 
 
-@contextmanager
-def server(args, name, width, threshold):
-    env = os.environ.copy()
-    env.pop("LUCE_QWEN4EXP_SKIP_THRESHOLD", None)
-    env.pop("LUCE_QWEN4EXP_SKIP_MAX", None)
-    if args.base_server:
-        env.pop("LUCE_QWEN4EXP_MTP_STATS", None)
-    else:
-        env["LUCE_QWEN4EXP_MTP_STATS"] = "2" if args.profile_sync else "1"
-    if threshold:
-        env["LUCE_QWEN4EXP_SKIP_THRESHOLD"] = str(threshold)
-        env["LUCE_QWEN4EXP_SKIP_MAX"] = str(args.cap)
-    with socket.socket() as sock:
-        sock.bind(("127.0.0.1", 0))
-        port = sock.getsockname()[1]
-    url = f"http://127.0.0.1:{port}"
+def server_command(args, name, width, threshold, port):
     cmd = [
         args.base_server if name == "base" else args.server,
         args.model,
@@ -129,6 +114,23 @@ def server(args, name, width, threshold):
         "--disk-prefix-cache",
         "off",
     ]
+    if threshold:
+        cmd.extend(["--mtp-skip-threshold", str(threshold), "--mtp-skip-max", str(args.cap)])
+    return cmd
+
+
+@contextmanager
+def server(args, name, width, threshold):
+    env = os.environ.copy()
+    if args.base_server:
+        env.pop("LUCE_QWEN4EXP_MTP_STATS", None)
+    else:
+        env["LUCE_QWEN4EXP_MTP_STATS"] = "2" if args.profile_sync else "1"
+    with socket.socket() as sock:
+        sock.bind(("127.0.0.1", 0))
+        port = sock.getsockname()[1]
+    url = f"http://127.0.0.1:{port}"
+    cmd = server_command(args, name, width, threshold, port)
     path = args.output / f"{name}.log"
     with path.open("wb") as stream, path.open(errors="replace") as log:
         proc = subprocess.Popen(cmd, env=env, stdout=stream, stderr=subprocess.STDOUT)

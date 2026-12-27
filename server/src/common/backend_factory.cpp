@@ -310,6 +310,8 @@ std::unique_ptr<ModelBackend> construct_backend(
         cfg.mmproj_path = model.mmproj_path.value_or("");
         cfg.max_request_images = model.max_request_images;
         cfg.verify_width = speculation.verify_width;
+        cfg.mtp_skip_threshold = speculation.mtp_skip_threshold;
+        cfg.mtp_skip_max = speculation.mtp_skip_max;
         cfg.device = placement.target;
         cfg.expert_device = placement.expert;
         cfg.expert_placement_path = execution.expert_placement;

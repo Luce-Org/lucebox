@@ -4,10 +4,26 @@ import io
 import json
 import sys
 from contextlib import contextmanager
+from types import SimpleNamespace
 
 import pytest
 
 from server.scripts import bench_qwen4exp_skip as bench
+
+
+def test_only_approximate_runs_pass_skip_options():
+    args = SimpleNamespace(
+        server="new", base_server="old", model="model", draft="mtp", context=8192, chunk=1024, cap=2
+    )
+    for name, width, threshold in [("base", 0, 0), *bench.policies(4, args.cap)]:
+        cmd = bench.server_command(args, name, width, threshold, 1234)
+        assert cmd[0] == ("old" if name == "base" else "new")
+        assert cmd[cmd.index("--verify-width") + 1] == str(width)
+        if threshold:
+            assert cmd[cmd.index("--mtp-skip-threshold") + 1] == str(threshold)
+            assert cmd[cmd.index("--mtp-skip-max") + 1] == "2"
+        else:
+            assert "--mtp-skip-threshold" not in cmd and "--mtp-skip-max" not in cmd
 
 
 @pytest.mark.parametrize(

@@ -38,6 +38,8 @@ struct Qwen4ExpBackendConfig {
     std::string     mmproj_path;           // vision projector GGUF; empty = text-only
     size_t          max_request_images = MAX_REQUEST_IMAGES; // 0 = unlimited
     int             verify_width = 0;     // 0 = adaptive, 1 = off, 2..8 = fixed
+    float           mtp_skip_threshold = 0;
+    int             mtp_skip_max = 2;
     DevicePlacement device;
     // Split mode: routed experts on this device; dense work, KV and the hot
     // experts stay on `device`.

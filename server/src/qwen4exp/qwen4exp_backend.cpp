@@ -995,12 +995,11 @@ void Qwen4ExpBackend::release_target() {
 // Slot 0 of the concurrency engine; with concurrent slots its recurrent state is
 // the first slab of the slot states the multi-slot decode graph batches over.
 bool Qwen4ExpBackend::create_main_cache() {
-    const char * threshold = std::getenv("LUCE_QWEN4EXP_SKIP_THRESHOLD");
     // Recall may pin an adaptive request to a fixed width internally.
     const int requested_width = recall_pinned_width_from_ >= 0 ? recall_pinned_width_from_ : cfg_.verify_width;
-    const auto skip = Qwen4ExpMtpSkip::parse(threshold, std::getenv("LUCE_QWEN4EXP_SKIP_MAX"),
-                                             requested_width, cfg_.max_concurrency);
-    if (threshold) {
+    const auto skip = Qwen4ExpMtpSkip::resolve(cfg_.mtp_skip_threshold, cfg_.mtp_skip_max,
+                                               requested_width, cfg_.max_concurrency);
+    if (cfg_.mtp_skip_threshold > 0) {
         if (skip.limit) {
             std::fprintf(stderr, "[qwen4exp-mtp] approximate greedy decoding enabled: threshold=%g max=%d\n",
                          skip.threshold, skip.limit);
