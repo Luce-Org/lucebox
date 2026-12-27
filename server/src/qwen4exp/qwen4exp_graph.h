@@ -220,9 +220,10 @@ bool qwen4exp_mtp_forward(ggml_backend_t backend, const Qwen4ExpWeights & w, Qwe
                           const float * emb_override = nullptr);
 
 // Catch up pending trunk pairs, then chain k predictions with the MTP residual.
+// With extra_room, append one rank per directly accepted leading prediction.
 bool qwen4exp_mtp_draft(ggml_backend_t backend, const Qwen4ExpWeights & w, Qwen4ExpCache & cache,
                         const int32_t * tokens, const float * hidden, int n, int pos0, int k,
-                        std::vector<int32_t> & drafts);
+                        std::vector<int32_t> & drafts, int extra_room = 0);
 // qwen4exp_mtp_draft for several slots (slot s: tokens[s], hidden[s], n[s] pending pairs from pos0[s]): each slot's
 // first rank on its own, then every later rank once for all slots (the draft layer's weights read once for a row per
 // slot, each slot attending over its own draft K/V), and one wait for every slot's k drafts. ranks[r] keeps rank r's
@@ -266,7 +267,9 @@ struct Qwen4ExpRow {
 };
 
 struct Qwen4ExpMtpStep {
-    int k = 0;                        // drafts verified
+    int k = 0;                        // drafts proposed, including any skipped prefix
+    int skipped = 0;
+    bool skip_eligible = false;       // gate evaluated, even if every score was low
     Qwen4ExpMtpAcceptance decision;   // emitted[n_emitted - 1] is the next input
     bool more = true;                 // sample_row's last answer
     double draft_s = 0.0, verify_s = 0.0;
@@ -291,7 +294,8 @@ bool qwen4exp_mtp_step(ggml_backend_t backend, const Qwen4ExpWeights & w, Qwen4E
                        std::vector<float> & logits, Qwen4ExpMtpStep & step,
                        const std::function<void(std::vector<int32_t> &)> & on_drafts = {},
                        const int32_t * lookup_drafts = nullptr, int n_lookup = 0,
-                       Qwen4ExpRows rows = Qwen4ExpRows::all, int top_n = 0);
+                       Qwen4ExpRows rows = Qwen4ExpRows::all, int top_n = 0,
+                       bool allow_skip = false, double * sync_s = nullptr);
 
 // Decode one next token for each independent slot. `caches[s]` owns that
 // sequence's KV and recurrent state; `tokens[s]` and `positions[s]` are never

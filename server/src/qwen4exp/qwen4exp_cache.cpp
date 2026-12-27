@@ -60,7 +60,7 @@ bool create_qwen4exp_cache(ggml_backend_t backend, const Qwen4ExpWeights & w,
                            int max_ctx, Qwen4ExpCache & out, bool mtp, int mtp_draft,
                            const Qwen4ExpSlotStates * slot_states, int state_slot, int remote_layers,
                            int kvflash_pool, ggml_backend_buffer_t reuse_remote_buf, int recall_queries,
-                           ggml_type kv_type) {
+                           ggml_type kv_type, Qwen4ExpMtpSkip skip) {
     const Qwen4ExpCudaScope profile(w.graph_fusions());
     // The QSA cell-id kernel is exact for positions below 2^24.
     if (max_ctx <= 0 || max_ctx >= (1 << 24)) {
@@ -68,7 +68,8 @@ bool create_qwen4exp_cache(ggml_backend_t backend, const Qwen4ExpWeights & w,
                      max_ctx, (1 << 24) - 1);
         return false;
     }
-    if (mtp_draft < 1 || mtp_draft > QWEN4EXP_MTP_MAX_DRAFT) return false;
+    if (mtp_draft < 1 || mtp_draft > QWEN4EXP_MTP_MAX_DRAFT ||
+        skip.limit < 0 || skip.limit > std::min(mtp_draft, QWEN4EXP_MTP_MAX_DRAFT - mtp_draft)) return false;
     if (slot_states && (state_slot < 0 || state_slot >= slot_states->n_slots)) return false;
     // The pager pages one device's rows: a pooled cache keeps every full-attention layer's on the target.
     if (kvflash_pool < 0 || (kvflash_pool > 0 && (kvflash_pool >= max_ctx || remote_layers > 0))) {
@@ -201,7 +202,8 @@ bool create_qwen4exp_cache(ggml_backend_t backend, const Qwen4ExpWeights & w,
     out.spec_conv.clear(); out.spec_conv_rows.clear();
     out.spec_slot0 = nullptr; out.spec_log.clear();
     out.spec_ple_rows = {};
-    out.mtp_draft = mtp_draft;
+    out.mtp_skip = skip;
+    out.mtp_draft = mtp_draft + skip.limit;
     out.spec_ple = nullptr;
     if (mtp && w.mtp_eh_proj) {   // the MTP draft layer's own K/V (dense attention, no indexer) and the verify rollback
         out.mtp_k = ggml_new_tensor_3d(out.ctx, kv_type, w.n_embd_head_k, kv_capacity, w.n_head_kv);
@@ -209,6 +211,7 @@ bool create_qwen4exp_cache(ggml_backend_t backend, const Qwen4ExpWeights & w,
         out.mtp_prev_hidden = ggml_new_tensor_2d(out.ctx, GGML_TYPE_F32, hc_dim, 1);
         out.mtp_chain_hidden = ggml_new_tensor_2d(out.ctx, GGML_TYPE_F32, hc_dim, 1);
         out.mtp_chain_ids = ggml_new_tensor_1d(out.ctx, GGML_TYPE_I32, out.mtp_draft);
+        if (skip.limit) out.mtp_confidence = ggml_new_tensor_1d(out.ctx, GGML_TYPE_F32, skip.limit);
         const int count = out.mtp_draft + 1;
         // Rollback replays the verify's log with the grouped-cols GDN kernel's update; on a device whose verify takes
         // another kernel the replay would not be bitwise, so the cache does not verify (qwen4exp_verify_supported).
@@ -389,6 +392,8 @@ void free_qwen4exp_cache(Qwen4ExpCache & c) {
     c.mtp_k = c.mtp_v = nullptr;
     c.mtp_prev_hidden = nullptr;
     c.mtp_chain_hidden = c.mtp_chain_ids = nullptr;
+    c.mtp_confidence = nullptr;
+    c.mtp_skip = {};
     if (c.mtp_ids_host) { ggml_backend_buffer_free(c.mtp_ids_host); c.mtp_ids_host = nullptr; }
     c.mtp_prev_pos = -1;
     c.spec_slot0 = nullptr;

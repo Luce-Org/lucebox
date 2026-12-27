@@ -1933,6 +1933,8 @@ bool load_qwen4exp_gguf(const std::string & path, ggml_backend_t backend,
             }
         }
         const std::vector<int32_t> vocab_ids = qwen4exp_mtp_vocab_ids(out.n_vocab, mtp_vocab, required);
+        out.mtp_controls.assign(out.n_vocab, false);
+        for (int id : required) if (id >= 0 && id < out.n_vocab) out.mtp_controls[id] = true;
         MtpOutputSource output_src;
         for (const auto & a : allocations) if (a.tensor == out.output) {
             output_src.bytes = static_cast<const uint8_t *>(mmaps[a.shard].data()) + a.file_offset;
