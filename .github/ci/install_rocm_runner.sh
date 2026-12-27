@@ -91,12 +91,12 @@ check_rocm_host() {
 
   local required=(
     "/opt/models/Qwen3.8-27B-UD-IQ4_XS.gguf"
-    "/opt/models/DeepSeek-V4.1-Flash-1017-DSpark-draft-MXFP4-Q8.gguf"
+    "/opt/models/DeepSeek-V4.1-Flash-1214-DSpark-draft-Q2K-Q4K.gguf"
   )
   if [[ "$with_serve" == "1" ]]; then
     required+=(
       "/opt/models/Qwen3.8-27B-DFlash2-Q8_0.gguf"
-      "/opt/models/DeepSeek-V4.1-Flash-1017-ROCMFP2S-IM1017.gguf"
+      "/opt/models/DeepSeek-V4.1-Flash-1214-LuceDS41-128G.gguf"
     )
   fi
   local m
@@ -159,13 +159,13 @@ cmd_install_runner() {
   # Verify the isolated user can actually read the required models.
   runuser -u "$RUNNER_USER" -- test -r /opt/models/Qwen3.8-27B-UD-IQ4_XS.gguf \
     || die "${RUNNER_USER} cannot read /opt/models/Qwen3.8-27B-UD-IQ4_XS.gguf (check permissions)"
-  runuser -u "$RUNNER_USER" -- test -r /opt/models/DeepSeek-V4.1-Flash-1017-DSpark-draft-MXFP4-Q8.gguf \
-    || die "${RUNNER_USER} cannot read /opt/models/DeepSeek-V4.1-Flash-1017-DSpark-draft-MXFP4-Q8.gguf (check permissions)"
+  runuser -u "$RUNNER_USER" -- test -r /opt/models/DeepSeek-V4.1-Flash-1214-DSpark-draft-Q2K-Q4K.gguf \
+    || die "${RUNNER_USER} cannot read /opt/models/DeepSeek-V4.1-Flash-1214-DSpark-draft-Q2K-Q4K.gguf (check permissions)"
   if [[ "$with_serve" == "1" ]]; then
     runuser -u "$RUNNER_USER" -- test -r /opt/models/Qwen3.8-27B-DFlash2-Q8_0.gguf \
       || die "${RUNNER_USER} cannot read /opt/models/Qwen3.8-27B-DFlash2-Q8_0.gguf"
-    runuser -u "$RUNNER_USER" -- test -r /opt/models/DeepSeek-V4.1-Flash-1017-ROCMFP2S-IM1017.gguf \
-      || die "${RUNNER_USER} cannot read /opt/models/DeepSeek-V4.1-Flash-1017-ROCMFP2S-IM1017.gguf"
+    runuser -u "$RUNNER_USER" -- test -r /opt/models/DeepSeek-V4.1-Flash-1214-LuceDS41-128G.gguf \
+      || die "${RUNNER_USER} cannot read /opt/models/DeepSeek-V4.1-Flash-1214-LuceDS41-128G.gguf"
   fi
 
   local runner_dir="/home/${RUNNER_USER}/actions-runner"
@@ -230,6 +230,8 @@ Restart=always
 RestartSec=30
 # Yield CPU scheduling to interactive developer workloads.
 Nice=10
+# Allow locked host memory for resident LuceDS41-128G Strix Halo experts.
+LimitMEMLOCK=infinity
 # Defense-in-depth sandboxing for public-repo CI (paired with
 # approval_policy=all_external_contributors and isolated video,render-only UID).
 NoNewPrivileges=yes

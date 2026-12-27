@@ -481,10 +481,10 @@ jobs:
       CCACHE_NOHASHDIR: "true"
       CCACHE_SLOPPINESS: time_macros,include_file_mtime
       # The models this box serves: Qwen 3.8 27B (qwen35 architecture, as the target
-      # loader expects) and DeepSeek V4.1 Flash's DSpark drafter (the 383 GB model
-      # itself runs only across both GPUs; serve-smoke-amd below serves it).
+      # loader expects) and DeepSeek V4.1 Flash 1214's Q2K-Q4K DSpark drafter (the
+      # 316 GiB LuceDS41-128G model runs across both GPUs in serve-smoke-amd below).
       LUCE_TEST_MODEL_QWEN35: /opt/models/Qwen3.8-27B-UD-IQ4_XS.gguf
-      LUCE_TEST_MODEL_DEEPSEEK41_DRAFT: /opt/models/DeepSeek-V4.1-Flash-1017-DSpark-draft-MXFP4-Q8.gguf
+      LUCE_TEST_MODEL_DEEPSEEK41_DRAFT: /opt/models/DeepSeek-V4.1-Flash-1214-DSpark-draft-Q2K-Q4K.gguf
     # Collapse queued main pushes per arch (at most one active + one pending) so
     # rapid merges don't pile redundant ROCm builds, while keeping each PR run
     # in its own group so PRs never cancel one another across the ROCm CI pool.
@@ -754,14 +754,13 @@ jobs:
     name: Serve Qwen 3.8 27B and DeepSeek V4.1 Flash (ROCm)
     # The two models a ROCm CI box serves, started as Lucebox Manage starts them, each
     # asked to count to 30 with its drafter's drafts accepted (.github/ci/serve_smoke.sh).
-    # Qwen 3.8 27B runs on the R9700 with the DFlash2 drafter, eight at once. DeepSeek
-    # V4.1 Flash is 383 GB, so it runs only across both GPUs and the SSD (the
-    # ds41-halo profile), with the DSpark drafter; it replaces the V4 the per-device
-    # job loaded for ds4_load_transactional, a qtype-105 load V4.1 files (qtype 107)
-    # cannot run. Uses the `lucebox-rocm-serve` capability label so only boxes with
-    # the full 383 GB DS4.1 weights staged accept this job. Runs after gpu-tests-amd
-    # so a kernel failure stops it before the model loads. Each model's step runs
-    # when plan says the change can affect it.
+    # Qwen 3.8 27B runs on the R9700 with the DFlash2 drafter, eight at once.
+    # LuceDS41-128G (DeepSeek-V4.1-Flash-1214 LuceQuant LUT-VQ, 316 GiB) runs across
+    # both GPUs with all 384 experts resident (the luceds41-128g profile) and the
+    # 1214 Q2K-Q4K DSpark drafter. Uses the `lucebox-rocm-serve` capability label so
+    # only boxes with the full LuceDS41-128G weights staged accept this job. Runs
+    # after gpu-tests-amd so a kernel failure stops it before the model loads. Each
+    # model's step runs when plan says the change can affect it.
     needs: [gpu-tests-amd, plan]
     if: >-
       ${{ !cancelled() && needs.gpu-tests-amd.result == 'success' &&
@@ -779,8 +778,8 @@ jobs:
       CCACHE_SLOPPINESS: time_macros,include_file_mtime
       LUCE_TEST_MODEL_QWEN38: /opt/models/Qwen3.8-27B-UD-IQ4_XS.gguf
       LUCE_TEST_MODEL_QWEN38_DRAFT: /opt/models/Qwen3.8-27B-DFlash2-Q8_0.gguf
-      LUCE_TEST_MODEL_DEEPSEEK41: /opt/models/DeepSeek-V4.1-Flash-1017-ROCMFP2S-IM1017.gguf
-      LUCE_TEST_MODEL_DEEPSEEK41_DRAFT: /opt/models/DeepSeek-V4.1-Flash-1017-DSpark-draft-MXFP4-Q8.gguf
+      LUCE_TEST_MODEL_DEEPSEEK41: /opt/models/DeepSeek-V4.1-Flash-1214-LuceDS41-128G.gguf
+      LUCE_TEST_MODEL_DEEPSEEK41_DRAFT: /opt/models/DeepSeek-V4.1-Flash-1214-DSpark-draft-Q2K-Q4K.gguf
     # No job concurrency group, as in gpu-tests: each runner executes one job at a
     # time (and gpu-tests-amd above already collapses queued main pushes).
     steps:
@@ -878,15 +877,15 @@ jobs:
             "$LUCE_TEST_MODEL_QWEN38" --draft "$LUCE_TEST_MODEL_QWEN38_DRAFT" \
             --paged-attention --max-concurrency 8 --kv-pool-tokens 204800
 
-      - name: Serve DeepSeek V4.1 Flash with DSpark
-        # The model card's default profile on the Lucebox (ds41-halo).
+      - name: Serve LuceDS41-128G (DeepSeek V4.1 Flash 1214) with DSpark
+        # The resident 128 GB LuceQuant profile (luceds41-128g) for the 1214 build.
         if: needs.plan.outputs.ds41 != 'false'
         shell: bash .github/ci/box_step.sh {0}
         env:
-          SERVE_SMOKE_PROFILE: ds41-halo
+          SERVE_SMOKE_PROFILE: luceds41-128g
         run: |
           .github/ci/serve_smoke.sh deepseek-v4.1-flash 1 "$RUNNER_TEMP/serve-build/luce_server" \
-            "$LUCE_TEST_MODEL_DEEPSEEK41" --draft "$LUCE_TEST_MODEL_DEEPSEEK41_DRAFT"
+            "$LUCE_TEST_MODEL_DEEPSEEK41" --profile luceds41-128g --draft "$LUCE_TEST_MODEL_DEEPSEEK41_DRAFT"
 
   build-windows:
     name: Build Windows (MSVC + CUDA, library + server targets)
