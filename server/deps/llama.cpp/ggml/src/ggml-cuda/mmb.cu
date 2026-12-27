@@ -1195,25 +1195,29 @@ void ggml_cuda_mmb_begin_graph() {
     if (!mmb_enabled() && mmb_graph_state_empty(s)) return;
     mmb_clear_graph_state(s);
 }
-void ggml_cuda_mmb_release_all() {
-    const int previous_device = ggml_cuda_get_device();
-    for (int device = 0; device < GGML_CUDA_MAX_DEVICES; ++device) {
-        mmb_dev_state & s = g_mmb_dev[device];
-        std::lock_guard<std::mutex> lock(s.mu);
-        if (mmb_graph_state_empty(s) && mmb_buffers_empty(s)) continue;
-        mmb_clear_graph_state(s);
-        delete s.q8_buf; s.q8_buf = nullptr; s.q8_cap = 0;
-        for (int i = 0; i < 4; ++i) { if (s.slots[i].buf) delete s.slots[i].buf; s.slots[i].buf = nullptr; s.slot_cap[i] = 0; }
-        // Shadow weights are raw cudaMalloc keyed by data pointer: freed here (backend free or pool trim).
-        if (!s.shadow.empty()) {
-            ggml_cuda_set_device(device);
-            for (auto & e : s.shadow) { if (e.second) CUDA_CHECK(cudaFree(e.second)); }
-        }
-        s.shadow.clear();
-        g_mmb_shadow_total -= s.shadow_bytes;
-        s.shadow_bytes = 0;
+void ggml_cuda_mmb_release_device(int device) {
+    if (device < 0 || device >= GGML_CUDA_MAX_DEVICES) return;
+    mmb_dev_state & s = g_mmb_dev[device];
+    std::lock_guard<std::mutex> lock(s.mu);
+    if (mmb_graph_state_empty(s) && mmb_buffers_empty(s)) return;
+    mmb_clear_graph_state(s);
+    delete s.q8_buf; s.q8_buf = nullptr; s.q8_cap = 0;
+    for (int i = 0; i < 4; ++i) { if (s.slots[i].buf) delete s.slots[i].buf; s.slots[i].buf = nullptr; s.slot_cap[i] = 0; }
+    // Shadow weights are raw cudaMalloc keyed by data pointer: freed here (backend free or pool trim).
+    if (!s.shadow.empty()) {
+        const int previous_device = ggml_cuda_get_device();
+        if (previous_device != device) ggml_cuda_set_device(device);
+        for (auto & e : s.shadow) { if (e.second) CUDA_CHECK(cudaFree(e.second)); }
+        if (previous_device != device) ggml_cuda_set_device(previous_device);
     }
-    ggml_cuda_set_device(previous_device);
+    s.shadow.clear();
+    g_mmb_shadow_total.fetch_sub(s.shadow_bytes, std::memory_order_relaxed);
+    s.shadow_bytes = 0;
+}
+void ggml_cuda_mmb_release_all() {
+    for (int device = 0; device < GGML_CUDA_MAX_DEVICES; ++device) {
+        ggml_cuda_mmb_release_device(device);
+    }
 }
 
 // True when a MUL_MAT with weight w and n_tokens rows would take the Q8_0 -> F16 route and can read an F16 activation.
@@ -1541,6 +1545,19 @@ void ggml_cuda_mul_mat_mmb_dense_glu(ggml_backend_cuda_context & ctx, const uint
     CUDA_CHECK(cudaGetLastError());
 }
 
+static bool mmb_shadow_try_reserve(size_t bytes, size_t * seen_total = nullptr) {
+    size_t cur = g_mmb_shadow_total.load(std::memory_order_relaxed);
+    while (true) {
+        if (bytes > MMB_SHADOW_CAP || cur > MMB_SHADOW_CAP - bytes) {
+            if (seen_total) *seen_total = cur;
+            return false;
+        }
+        if (g_mmb_shadow_total.compare_exchange_weak(cur, cur + bytes, std::memory_order_relaxed)) {
+            return true;
+        }
+    }
+}
+
 // Called from graph_optimize (outside stream capture): create the shadow for an eligible IQ4_NL dense weight.
 void ggml_cuda_mmb_shadow_prepare(ggml_backend_cuda_context & ctx, const ggml_tensor * w) {
     if (!w || !mmb_enabled()) return;
@@ -1550,48 +1567,60 @@ void ggml_cuda_mmb_shadow_prepare(ggml_backend_cuda_context & ctx, const ggml_te
     if (mmb_is_resident_q6k(w)) {
         if (s.shadow.count(w->data) > 0) return;
         const size_t n = (size_t) w->ne[0] * w->ne[1], bytes = n * 2;
-        if (g_mmb_shadow_total.load() + bytes > MMB_SHADOW_CAP) { GGML_LOG_INFO("MMB_SHADOW cap reached; %s stays Q6_K\n", w->name); return; }
+        if (!mmb_shadow_try_reserve(bytes)) { GGML_LOG_INFO("MMB_SHADOW cap reached; %s stays Q6_K\n", w->name); return; }
         uint16_t * buf = nullptr;
-        if (cudaMalloc((void **) &buf, bytes) != cudaSuccess) { GGML_LOG_WARN("MMB_SHADOW alloc failed (%zu bytes)\n", bytes); return; }
+        if (cudaMalloc((void **) &buf, bytes) != cudaSuccess) {
+            g_mmb_shadow_total.fetch_sub(bytes, std::memory_order_relaxed);
+            GGML_LOG_WARN("MMB_SHADOW alloc failed (%zu bytes)\n", bytes);
+            return;
+        }
         mmb_dq_q6k_bf16_kernel<<<(unsigned) ((n / 256 + 255) / 256), 256, 0, ctx.stream()>>>((const uint8_t *) w->data, buf, n / 256);
         CUDA_CHECK(cudaGetLastError());
-        s.shadow[w->data] = buf; s.shadow_bytes += bytes; g_mmb_shadow_total += bytes;
+        s.shadow[w->data] = buf; s.shadow_bytes += bytes;
         return;
     }
     if (mmb_is_resident_q5k(w)) {
         if (s.shadow.count(w->data) > 0) return;
         const size_t n = (size_t) w->ne[0] * w->ne[1], bytes = n * 2;
-        if (g_mmb_shadow_total.load() + bytes > MMB_SHADOW_CAP) { GGML_LOG_INFO("MMB_SHADOW cap reached; %s stays Q5_K\n", w->name); return; }
         // No Q5_K->bf16 dequant; go via F16 (dequantize_row_q5_K) then F16->bf16.
         const to_fp16_cuda_t to_f16  = ggml_get_to_fp16_cuda(GGML_TYPE_Q5_K);
         const to_bf16_cuda_t to_bf16 = ggml_get_to_bf16_cuda(GGML_TYPE_F16);
         if (!to_f16 || !to_bf16) return;
+        if (!mmb_shadow_try_reserve(bytes)) { GGML_LOG_INFO("MMB_SHADOW cap reached; %s stays Q5_K\n", w->name); return; }
         uint16_t * buf = nullptr;
         half * tmp = nullptr;
-        if (cudaMalloc((void **) &buf, bytes) != cudaSuccess) { GGML_LOG_WARN("MMB_SHADOW alloc failed (%zu bytes)\n", bytes); return; }
+        if (cudaMalloc((void **) &buf, bytes) != cudaSuccess) {
+            g_mmb_shadow_total.fetch_sub(bytes, std::memory_order_relaxed);
+            GGML_LOG_WARN("MMB_SHADOW alloc failed (%zu bytes)\n", bytes);
+            return;
+        }
         if (cudaMalloc((void **) &tmp, bytes) != cudaSuccess) {
             CUDA_CHECK(cudaFree(buf));
+            g_mmb_shadow_total.fetch_sub(bytes, std::memory_order_relaxed);
             return;
         }
         to_f16((const void *) w->data, (half *) tmp, (int64_t) n, ctx.stream());
         to_bf16((const void *) tmp, (nv_bfloat16 *) buf, (int64_t) n, ctx.stream());
         CUDA_CHECK(cudaFree(tmp));
         CUDA_CHECK(cudaGetLastError());
-        s.shadow[w->data] = buf; s.shadow_bytes += bytes; g_mmb_shadow_total += bytes;
+        s.shadow[w->data] = buf; s.shadow_bytes += bytes;
         return;
     }
     if (!mmb_is_resident_iq4(w) || s.shadow.count(w->data) > 0) return;
     const size_t n = (size_t) w->ne[0] * w->ne[1];
     const size_t bytes = n * 2;
-    const size_t total = g_mmb_shadow_total.load();
-    if (total + bytes > MMB_SHADOW_CAP) { static std::atomic<bool> warned{false}; if (!warned.exchange(true)) { GGML_LOG_INFO("MMB_SHADOW cap reached at %.1f MB; further weights stay IQ4_NL\n", total / 1048576.0); } return; }
+    size_t total = 0;
+    if (!mmb_shadow_try_reserve(bytes, &total)) { static std::atomic<bool> warned{false}; if (!warned.exchange(true)) { GGML_LOG_INFO("MMB_SHADOW cap reached at %.1f MB; further weights stay IQ4_NL\n", total / 1048576.0); } return; }
     uint16_t * buf = nullptr;
-    if (cudaMalloc((void **) &buf, bytes) != cudaSuccess) { GGML_LOG_WARN("MMB_SHADOW alloc failed (%zu bytes)\n", bytes); return; }
+    if (cudaMalloc((void **) &buf, bytes) != cudaSuccess) {
+        g_mmb_shadow_total.fetch_sub(bytes, std::memory_order_relaxed);
+        GGML_LOG_WARN("MMB_SHADOW alloc failed (%zu bytes)\n", bytes);
+        return;
+    }
     mmb_dq_iq4nl_bf16_kernel<<<(unsigned) ((n / 32 + 255) / 256), 256, 0, ctx.stream()>>>((const uint8_t *) w->data, buf, n / 32);
     s.shadow[w->data] = buf;
     CUDA_CHECK(cudaGetLastError());
     s.shadow_bytes += bytes;
-    g_mmb_shadow_total += bytes;
 }
 
 #else
@@ -1619,6 +1648,7 @@ void ggml_cuda_mul_mat_id_mmb_glu(ggml_backend_cuda_context &, const ggml_tensor
 bool ggml_cuda_mmb_supported_dense_glu(const ggml_tensor *, const ggml_tensor *, const ggml_tensor *, const ggml_tensor *) { return false; }
 void ggml_cuda_mul_mat_mmb_dense_glu(ggml_backend_cuda_context &, const uint8_t *, const uint8_t *, ggml_type, const ggml_tensor *, ggml_tensor *, int, int, int) {}
 void ggml_cuda_mmb_shadow_prepare(ggml_backend_cuda_context &, const ggml_tensor *) {}
+void ggml_cuda_mmb_release_device(int) {}
 void ggml_cuda_mmb_release_all() {}
 void ggml_cuda_mmb_mark_f16_only(const ggml_tensor *) {}
 bool ggml_cuda_mmb_is_f16_only(const ggml_tensor *) { return false; }

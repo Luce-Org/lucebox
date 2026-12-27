@@ -1,4 +1,5 @@
 #include <atomic>
+#include <mutex>
 #include "convert.cuh"
 #include "ggml-cuda/common.cuh"
 #include "ggml.h"
@@ -747,8 +748,13 @@ struct rope_table_entry {
     size_t         cap = 0;   // float2 elements
 };
 
-static rope_table_entry g_rope_tab[2];   // main + pooled positions; grow when a model needs more
-static int              g_rope_tab_next = 0;
+struct rope_dev_state {
+    std::mutex       mu;
+    rope_table_entry tab[2];   // main + pooled positions; grow when a model needs more
+    int              next = 0;
+};
+
+static rope_dev_state        g_rope_dev[GGML_CUDA_MAX_DEVICES];
 // Bumped at every graph start, possibly by two threads at once.
 static std::atomic<uint64_t> g_rope_gen{1};
 
@@ -763,24 +769,29 @@ static const float2 * rope_multi_table_get(const void * pos_node, const int32_t 
     if (!enabled || pos_node == nullptr) {
         return nullptr;
     }
+    const int dev = ggml_cuda_get_device();
+    if (dev < 0 || dev >= GGML_CUDA_MAX_DEVICES) {
+        return nullptr;
+    }
     rope_table_key key{};
-    key.node = pos_node; key.pos = pos; key.freq_factors = freq_factors; key.gen = g_rope_gen;
-    key.device = ggml_cuda_get_device(); key.ne02 = ne02; key.n_dims = n_dims;
+    key.node = pos_node; key.pos = pos; key.freq_factors = freq_factors; key.gen = g_rope_gen.load(std::memory_order_relaxed);
+    key.device = dev; key.ne02 = ne02; key.n_dims = n_dims;
     key.freq_scale = freq_scale; key.ext_factor = ext_factor; key.attn_factor = attn_factor; key.theta_scale = theta_scale;
     key.corr_dims = corr_dims; key.sections = sections; key.is_imrope = is_imrope; key.forward = forward;
-    for (const rope_table_entry & e : g_rope_tab) {
+
+    rope_dev_state & state = g_rope_dev[dev];
+    std::lock_guard<std::mutex> lock(state.mu);
+    for (const rope_table_entry & e : state.tab) {
         if (e.tab && memcmp(&e.key, &key, sizeof key) == 0) {
             return e.tab;
         }
     }
-    rope_table_entry & e = g_rope_tab[g_rope_tab_next];
-    g_rope_tab_next = (g_rope_tab_next + 1) % 2;
+    rope_table_entry & e = state.tab[state.next];
+    state.next = (state.next + 1) % 2;
     const size_t need = (size_t) ne02 * (n_dims / 2);
-    if (e.cap < need || (e.tab && e.key.device != key.device)) {
+    if (e.cap < need) {
         if (e.tab) {
-            ggml_cuda_set_device(e.key.device);
             CUDA_CHECK(cudaFree(e.tab));
-            ggml_cuda_set_device(key.device);
         }
         CUDA_CHECK(cudaMalloc(&e.tab, need * sizeof(float2)));
         e.cap = need;

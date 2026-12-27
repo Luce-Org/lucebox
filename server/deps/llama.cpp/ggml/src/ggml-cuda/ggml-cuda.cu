@@ -5657,7 +5657,7 @@ static void ggml_backend_cuda_free(ggml_backend_t backend) {
 #if defined(GGML_USE_HIP)
     ggml_cuda_flush_peer_copies_of(cuda_ctx);
     // release cached BF16 conversions before the pool is destroyed (pool leak assert)
-    ggml_cuda_mmb_release_all();
+    ggml_cuda_mmb_release_device(cuda_ctx->device);
 #endif
 
     delete cuda_ctx;
@@ -10416,7 +10416,7 @@ extern "C" size_t ggml_backend_cuda_trim_pool(ggml_backend_t backend) {
     }
     ggml_cuda_glue_q8_memo_clear(*cuda_ctx);
 #if defined(GGML_USE_HIP)
-    ggml_cuda_mmb_release_all(); // MMB caches and the bf16 weight shadows keyed by weight address
+    ggml_cuda_mmb_release_device(cuda_ctx->device); // MMB caches and the bf16 weight shadows keyed by weight address
 #endif
 
     size_t freed = 0;
