@@ -320,6 +320,72 @@ bool same_cache(const Qwen4ExpCache & a, const Qwen4ExpCache & b, int tokens, bo
         tensors_equal(a.ple_conv_state, b.ple_conv_state, -1);
 }
 
+// Teacher-force the actual approximate trajectory through an independent
+// T=1 cache. Every projected pick and every retained trunk row must agree,
+// even after a skipped draft diverges from the reference argmax.
+int run_mtp_skip_check(ggml_backend_t backend, const Qwen4ExpWeights & w,
+                       const std::vector<int32_t> & prompt) {
+    Qwen4ExpCache cache, reference;
+    int pos = (int) prompt.size();
+    const int capacity = pos + 128;
+    const size_t hd = (size_t) w.n_embd * w.n_hc;
+    Qwen4ExpMtpPending pending;
+    std::vector<float> logits, expected, hidden;
+    bool ok = pos > 1 && create_qwen4exp_cache(backend, w, capacity, cache, true, 3,
+                  nullptr, -1, 0, 0, nullptr, 0, GGML_TYPE_F16, {1e-6f, 2}) &&
+              qwen4exp_verify_supported(cache) && !w.mtp_vocab_ids.empty() &&
+              create_qwen4exp_cache(backend, w, capacity, reference, true, 3) &&
+              qwen4exp_forward(backend, w, cache, prompt.data(), pos, 0, logits, &pending.h, false, true).ok &&
+              qwen4exp_forward(backend, w, reference, prompt.data(), pos, 0, expected, &hidden, false, true).ok &&
+              pending.h.size() == hd && same_bits(logits, expected);
+    pending.pos = pos - 1;
+    pending.tok.push_back(ok ? argmax(logits) : 0);
+    int skipped = 0;
+    for (int round = 0; ok && round < 12; ++round) {
+        int32_t fed = pending.tok.back();
+        const int start = pending.pos, pairs = (int) pending.tok.size();
+        // Independently refresh the draft cache with the retained target
+        // pairs and normalize the full head over the device's subset.
+        if (!qwen4exp_mtp_forward(backend, w, reference, pending.tok.data(), pending.h.data(),
+                                   pairs, start, expected, nullptr, false, true)) {
+            ok = false;
+            break;
+        }
+        float peak = expected[w.mtp_vocab_ids.front()];
+        for (int id : w.mtp_vocab_ids) peak = std::max(peak, expected[id]);
+        double mass = 0;
+        for (int id : w.mtp_vocab_ids) mass += std::exp((double) expected[id] - peak);
+        Qwen4ExpMtpStep step;
+        const bool allow = round % 3 != 2;
+        const auto greedy = [](int32_t, const Qwen4ExpRow & row, int32_t &) { return row.picked; };
+        ok = qwen4exp_mtp_step(backend, w, cache, pos, fed, 7, nullptr, &pending, greedy,
+                                logits, step, {}, nullptr, 0, Qwen4ExpRows::greedy, 0, allow);
+        float score = 0;
+        if (ok) ggml_backend_tensor_get(cache.mtp_confidence, &score, 0, sizeof(score));
+        ok = ok && std::abs(score - 1.0 / mass) < 1e-4 &&
+             mtp_kv_bytes(cache, start, pairs) == mtp_kv_bytes(reference, start, pairs);
+        const int n = step.decision.n_emitted;
+        ok = ok && step.more && step.skip_eligible == allow && step.skipped <= (allow ? 2 : 0) &&
+             step.k == 3 + step.skipped &&
+             n > step.skipped && pending.pos == pos && (int) pending.tok.size() == n && pending.h.size() == n * hd;
+        for (int i = 0; ok && i < n; ++i) {
+            ok = qwen4exp_forward(backend, w, reference, &fed, 1, pos + i, expected, &hidden).ok &&
+                 hidden.size() == hd && !std::memcmp(hidden.data(), pending.h.data() + i * hd, hd * sizeof(float));
+            fed = step.decision.emitted[i];
+            ok = ok && fed == pending.tok[i] && (i < step.skipped || fed == argmax(expected));
+        }
+        pos += n;
+        skipped += step.skipped;
+        ok = ok && cache.cur_pos == pos &&
+             (cache.indexer_blocks == reference.indexer_blocks || reference.indexer_blocks == 0) &&
+             same_cache(cache, reference, pos, false);
+    }
+    std::printf("[smoke] mtp skip tokens=%d cache_and_suffix_identical=%d\n", skipped, (int) ok);
+    free_qwen4exp_cache(cache);
+    free_qwen4exp_cache(reference);
+    return ok && skipped > 0 ? 0 : 1;
+}
+
 // Exercise every retained prefix and every block alignment, independent of the
 // model's natural acceptance rate. After truncation replace the first rejected
 // input and finish its block; compare authoritative state and logits with AR.
@@ -399,7 +465,7 @@ int run_mtp_rollback_check(ggml_backend_t backend, const Qwen4ExpWeights & w,
 
 int main(int argc, char ** argv) {
     if (argc < 2) {
-        std::fprintf(stderr, "usage: %s <shard1.gguf> [seq_len=16] [--token-file FILE] [--split N[:chunk]] [--draft PATH|0] [--mtp N] [--mtp-draft 1..7] [--mtp-vocab 40000|64000|106000] [--mtp-window 32768] [--mtp-all] [--chunk N] [--tg N] [--stable N] [--compare-chunk N] [--expert-gpu N]\n", argv[0]);
+        std::fprintf(stderr, "usage: %s <shard1.gguf> [seq_len=16] [--token-file FILE] [--split N[:chunk]] [--draft PATH|0] [--mtp N] [--mtp-draft 1..7] [--mtp-vocab 40000|64000|106000] [--mtp-window 32768] [--mtp-all] [--mtp-skip-check] [--chunk N] [--tg N] [--stable N] [--compare-chunk N] [--expert-gpu N]\n", argv[0]);
         return 2;
     }
     const std::string path = argv[1];
@@ -407,7 +473,7 @@ int main(int argc, char ** argv) {
     int n_gen = 1, mtp_gen = 0, mtp_draft = 1, chunk = 0, stable = 0;
     int mtp_vocab = QWEN4EXP_MTP_VOCAB, mtp_window = 0;
     int compare_chunk = 0;
-    bool mtp_all = false;
+    bool mtp_all = false, mtp_skip_check = false;
     std::string draft;
     std::string ple;
     const char * token_file = nullptr;
@@ -424,6 +490,7 @@ int main(int argc, char ** argv) {
     for (; arg < argc; ++arg) {
         const std::string opt = argv[arg];
         if (opt == "--mtp-all") mtp_all = true;
+        else if (opt == "--mtp-skip-check") mtp_skip_check = true;
         else if ((opt == "--mtp-vocab" || opt == "--mtp-window") && arg + 1 < argc) {
             const char * val = argv[++arg];
             int & value = opt == "--mtp-vocab" ? mtp_vocab : mtp_window;
@@ -692,6 +759,7 @@ int main(int argc, char ** argv) {
         if (!ok || argmax(full) != argmax(split)) rc = 1;
     }
 
+    if (rc == 0 && mtp_skip_check) rc = run_mtp_skip_check(backend, w, tokens);
     if (rc == 0 && mtp_gen > 0) {
         // Load the model once for all widths and both depths.
         for (int n : mtp_all ? std::vector<int>{16, S} : std::vector<int>{S}) {
