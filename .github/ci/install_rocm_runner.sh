@@ -45,6 +45,20 @@ validate_quiet_seconds() {
   [[ "$1" =~ ^[0-9]+$ ]] || die "quiet-seconds must be a non-negative integer: $1"
 }
 
+install_runner_memlock_dropin() {
+  local runner_unit=$1
+  validate_unit_name "$runner_unit"
+  install -d -m 0755 "/etc/systemd/system/${runner_unit}.d"
+  # Bound mlock to 112 GiB (LuceDS41-128G uses ~107 GiB of Strix Halo experts),
+  # leaving >= 12 GiB un-lockable for the kernel, SSH, and memory guard on a
+  # 128 GB box rather than allowing an unbounded `infinity` lock.
+  cat > "/etc/systemd/system/${runner_unit}.d/memlock.conf" <<'EOF'
+[Service]
+LimitMEMLOCK=112G
+EOF
+  chmod 0644 "/etc/systemd/system/${runner_unit}.d/memlock.conf"
+}
+
 install_gate_unit() {
   local runner_unit=$1 quiet_seconds=$2
   validate_unit_name "$runner_unit"
@@ -230,8 +244,6 @@ Restart=always
 RestartSec=30
 # Yield CPU scheduling to interactive developer workloads.
 Nice=10
-# Allow locked host memory for resident LuceDS41-128G Strix Halo experts.
-LimitMEMLOCK=infinity
 # Defense-in-depth sandboxing for public-repo CI (paired with
 # approval_policy=all_external_contributors and isolated video,render-only UID).
 NoNewPrivileges=yes
@@ -243,6 +255,7 @@ ProtectControlGroups=yes
 PrivateTmp=yes
 UMask=0077
 EOF
+  install_runner_memlock_dropin "$runner_unit"
   # Let lucebox-ci-gate.service own starting/stopping the runner so a reboot or
   # install never starts CI on top of an active developer workload.
   systemctl daemon-reload
@@ -266,6 +279,7 @@ cmd_install_gate() {
   validate_quiet_seconds "$quiet_seconds"
   need_root
   systemctl cat "$runner_unit" >/dev/null 2>&1 || die "systemd unit not found: $runner_unit"
+  install_runner_memlock_dropin "$runner_unit"
   # Remove the runner's own boot auto-start symlink without stopping a running
   # job, so after a reboot lucebox-ci-gate.service controls when it starts.
   systemctl disable "$runner_unit" >/dev/null 2>&1 || true
