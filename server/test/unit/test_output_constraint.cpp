@@ -518,6 +518,46 @@ TEST_CASE(OutputConstraintFixture, schema_grammar_refuses_a_recursive_allof_merg
     })"));
 }
 
+TEST_CASE(OutputConstraintFixture, schema_grammar_accepts_any_value_without_constraints) {
+    const auto grammar = [](const std::string & schema) {
+        return json_schema_to_grammar(nlohmann::ordered_json::parse(schema));
+    };
+
+    for (const char * any : {"{}", "true", R"({"title":"Value"})", R"({"description":"d","default":null})",
+                             R"({"$anchor":"root"})", R"({"nullable":true})", R"({"allOf":[{"title":"T"},{}]})"}) {
+        const auto alone = grammar(any);
+        for (const char * value : {"1", "\"a\"", "null", "true", "[1, \"a\"]", "{\"b\": 1}"}) {
+            CHECK(matches(alone, value));
+        }
+        CHECK(!matches(alone, "nope"));
+
+        const std::string schema = any;
+        const auto property = grammar(R"({"type":"object","properties":{"value":)" + schema + R"(},"required":["value"]})");
+        CHECK(matches(property, R"({"value": 1})"));
+        CHECK(matches(property, R"({"value": {"b": [null]}})"));
+        CHECK(!matches(property, "{}"));
+
+        const auto items = grammar(R"({"type":"array","maxItems":2,"items":)" + schema + "}");
+        CHECK(matches(items, "[1, \"a\"]"));
+        CHECK(!matches(items, "[1, 2, 3]"));
+
+        const auto additional = grammar(R"({"type":"object","additionalProperties":)" + schema + "}");
+        CHECK(matches(additional, R"({"a": 1, "b": "c"})"));
+
+        const auto optional = grammar(R"({"anyOf":[)" + schema + R"(,{"type":"null"}]})");
+        CHECK(matches(optional, "1"));
+        CHECK(matches(optional, "null"));
+    }
+
+    CHECK(!matches(grammar(R"({"type":"object","title":"T"})"), "1"));
+    CHECK(!matches(grammar(R"({"allOf":[{"title":"T"},{"properties":{"a":{"type":"integer"}}}]})"), "1"));
+    // A constraint the converter cannot apply is an error, not any value.
+    for (const char * unsupported : {"false", R"({"minimum":1})", R"({"title":"T","not":{"type":"null"}})",
+                                     R"({"nullable":true,"minimum":1})"}) {
+        CHECK_THROW(std::runtime_error, grammar(unsupported));
+    }
+}
+
 TEST_CASE(OutputConstraintFixture, sampler_redraws_a_rejected_token_from_the_allowed_ones) {
     auto constraint = schema_constraint();
     SamplerCfg cfg;

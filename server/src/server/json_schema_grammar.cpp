@@ -55,6 +55,29 @@ std::vector<std::string> string_split(const std::string & str, const std::string
     return parts;
 }
 
+// True for `true`, `{}` and schemas whose keywords only describe the value, such
+// as the {"title": ...} Pydantic writes for `Any`. Other keywords may constrain it.
+static bool allows_any_value(const json & schema) {
+    // OpenAPI's `nullable` only has an effect next to a `type`.
+    static const std::unordered_set<std::string> annotations = {
+        "$anchor", "$comment", "$defs", "$dynamicAnchor", "$id", "$schema", "$vocabulary",
+        "default", "definitions", "deprecated", "description", "example", "examples",
+        "nullable", "readOnly", "title", "writeOnly",
+    };
+    if (schema.is_boolean()) return schema.get<bool>();
+    if (!schema.is_object()) return false;
+    for (const auto & member : schema.items()) {
+        if (member.key() == "allOf") {
+            const json & parts = member.value();
+            if (!parts.is_array() || parts.empty() ||
+                !std::all_of(parts.begin(), parts.end(), allows_any_value)) return false;
+        } else if (annotations.count(member.key()) == 0) {
+            return false;
+        }
+    }
+    return true;
+}
+
 static std::string build_repetition(const std::string & item_rule, int min_items, int max_items, const std::string & separator_rule = "") {
     auto has_max = max_items != std::numeric_limits<int>::max();
 
@@ -1094,6 +1117,8 @@ public:
 
         if (schema.contains("$ref")) {
             return _add_rule(rule_name, _resolve_ref(schema["$ref"]));
+        } else if (allows_any_value(schema)) {
+            return _add_rule(rule_name, _add_primitive("value", PRIMITIVE_RULES.at("value")));
         } else if (schema.contains("oneOf") || schema.contains("anyOf")) {
             std::vector<json> alt_schemas = schema.contains("oneOf") ? schema["oneOf"].get<std::vector<json>>() : schema["anyOf"].get<std::vector<json>>();
             return _add_rule(rule_name, _generate_union_rule(name, alt_schemas));
@@ -1331,7 +1356,7 @@ public:
             return _add_rule(rule_name, "\"\\\"\" " + build_repetition(char_rule, min_len, max_len) + " \"\\\"\" space");
         } else if (schema_type == "integer" && (schema.contains("minimum") || schema.contains("exclusiveMinimum") || schema.contains("maximum") || schema.contains("exclusiveMaximum"))) {
             return _add_rule(rule_name, bounded_integer_rule(schema));
-        } else if (schema.empty() || schema_type == "object") {
+        } else if (schema_type == "object") {
             return _add_rule(rule_name, _add_primitive("object", PRIMITIVE_RULES.at("object")));
         } else {
             if (!schema_type.is_string() || PRIMITIVE_RULES.find(schema_type.get<std::string>()) == PRIMITIVE_RULES.end()) {
