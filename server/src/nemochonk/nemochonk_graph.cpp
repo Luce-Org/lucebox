@@ -1466,13 +1466,14 @@ bool nemochonk_graph_forward_ex(ggml_backend_t target_backend,
         w.hot->tick(target_backend, w, stable ? 0 : n_tokens);
     }
 
-    // Ephemeral prefill graphs are freed right after compute, so keep them
-    // out of the backend CUDA/HIP graph cache. Stable reused graphs have
+    // Ephemeral prefill/un-cached graphs are freed right after compute, so keep
+    // them out of the backend CUDA/HIP graph cache. Stable cached graphs have
     // immutable tensor layouts and non-zero split/graph UIDs, so skip
     // per-node property re-validation on replay.
+    const bool graph_safe = direct || split_cached;
     const ScopedCudaGraphOverrides graph_overrides(
-        /*disable_graphs=*/!stable, /*mmvq_max_ncols=*/0,
-        /*skip_property_check=*/stable && reuse);
+        /*disable_graphs=*/!graph_safe, /*mmvq_max_ncols=*/0,
+        /*skip_property_check=*/graph_safe && reuse);
     const bool prev_invariant = ggml_backend_cuda_set_mmvq_batch_invariant(verify);
     ggml_status status = GGML_STATUS_FAILED;
     const void * pinned_logits = nullptr;
@@ -1986,8 +1987,10 @@ bool nemochonk_graph_verify_batch2(ggml_backend_t target_backend,
         ggml_backend_tensor_set(pos_idx1, p1_arr, 0, pos_b);
     }
 
+    const bool graph_safe = direct || split_cached;
     const ScopedCudaGraphOverrides graph_overrides(
-        /*disable_graphs=*/false, /*mmvq_max_ncols=*/0, /*skip_property_check=*/reuse,
+        /*disable_graphs=*/!graph_safe, /*mmvq_max_ncols=*/0,
+        /*skip_property_check=*/graph_safe && reuse,
         /*ds4_mix_mmv_max_tokens=*/0, /*mmvq_batch_invariant=*/true,
         /*mmvq_invariant_max_ncols=*/std::max(8, T));
     ggml_status status = GGML_STATUS_FAILED;
@@ -2460,7 +2463,7 @@ bool nemochonk_mtp_draft(ggml_backend_t target_backend,
     const void * pinned_top_vals = nullptr;
     {
         const ScopedCudaGraphOverrides draft_overrides(
-            /*disable_graphs=*/false, /*mmvq_max_ncols=*/0, /*skip_property_check=*/direct && reuse);
+            /*disable_graphs=*/!direct, /*mmvq_max_ncols=*/0, /*skip_property_check=*/direct && reuse);
         if (use_pinned) {
             cache.io_stage.reset();
             cache.io_stage.set(target_backend, in_all, all_in.data(), 0, in_bytes);

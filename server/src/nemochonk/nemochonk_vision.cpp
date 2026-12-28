@@ -1,5 +1,6 @@
 #include "nemochonk_vision.h"
 
+#include "../common/cuda_graph_overrides.h"
 #include "../common/vision/image_resize.h"
 #include "../common/vision/mmproj_file.h"
 
@@ -482,9 +483,12 @@ bool PixtralVisionTower::encode(const PixtralPixels & pixels, std::vector<float>
     ggml_backend_tensor_set(pos_h, positions_h.data(), 0, ggml_nbytes(pos_h));
     ggml_backend_tensor_set(pos_w, positions_w.data(), 0, ggml_nbytes(pos_w));
 
-    if (ggml_backend_graph_compute(m.backend, graph) != GGML_STATUS_SUCCESS) {
-        error = "vision tower compute failed";
-        return false;
+    {
+        luce::common::ScopedCudaGraphOverrides graph_overrides(/*disable_graphs=*/true);
+        if (ggml_backend_graph_compute(m.backend, graph) != GGML_STATUS_SUCCESS) {
+            error = "vision tower compute failed";
+            return false;
+        }
     }
     rows.resize((size_t) tokens * language_dim);
     ggml_backend_tensor_get(x, rows.data(), 0, ggml_nbytes(x));

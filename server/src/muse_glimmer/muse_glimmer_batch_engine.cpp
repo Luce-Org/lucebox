@@ -146,29 +146,10 @@ MuseGlimmerBatchEngine::MuseGlimmerBatchEngine(
     limits_cfg_.time_share_prompt_tokens = 8192;
     sampled_verify_on_ = sampled_verify_switch(/*default_on=*/true);
 
-    for (int il = 0; il < b_.w_.n_layer; ++il) {
-        if (!pc.k[il] || !pc.v[il]) continue;
-        const bool is_swa = b_.w_.layers[il].is_swa;
-        auto & dst = is_swa ? swa_planes_ : full_planes_;
-        (is_swa ? swa_plane_rb_ : full_plane_rb_) = pc.k[il]->nb[1];
-        for (int h = 0; h < b_.w_.n_head_kv; ++h) {
-            dst.push_back(static_cast<char *>(pc.k[il]->data) + (size_t)h * pc.k[il]->nb[2]);
-            dst.push_back(static_cast<char *>(pc.v[il]->data) + (size_t)h * pc.v[il]->nb[2]);
-        }
-    }
+    rebuild_kv_planes();
 
     if (spec_enabled()) {
-        for (int s = 0; s < n_slots; ++s) (void)ensure_slot_draft_kv(s);
-        int max_dummies = 0;
-        for (int k = 1; k <= n_slots; ++k) max_dummies = std::max(max_dummies, chain_draft_bucket_width(k) - k);
-        for (int d = 0; d < max_dummies; ++d) {
-            auto dummy = std::make_unique<DraftKvState>();
-            if (!draft_kv_init_batched(*dummy, b_.dw_, b_.draft_backend_, 1)) { draft_kv_free(*dummy); break; }
-            dummy_draft_kv_.push_back(std::move(dummy));
-        }
-        mask_embed_.resize((size_t)b_.w_.n_embd);
-        const int32_t mid = b_.dw_.mask_token_id;
-        mask_embed_ready_ = b_.w_.embedder.embed(&mid, 1, mask_embed_.data());
+        (void)init_spec_device_state();
     }
 }
 
@@ -178,20 +159,147 @@ MuseGlimmerBatchEngine::~MuseGlimmerBatchEngine() {
     release_target_graphs();
 }
 
+bool MuseGlimmerBatchEngine::init_spec_device_state() {
+    const int n_slots = slots_.slot_count();
+    for (int s = 0; s < n_slots; ++s) (void)ensure_slot_draft_kv(s);
+    int max_dummies = 0;
+    for (int k = 1; k <= n_slots; ++k) {
+        max_dummies = std::max(max_dummies, chain_draft_bucket_width(k) - k);
+    }
+    while ((int)dummy_draft_kv_.size() < max_dummies) {
+        auto dummy = std::make_unique<DraftKvState>();
+        if (!draft_kv_init_batched(*dummy, b_.dw_, b_.draft_backend_, 1)) {
+            draft_kv_free(*dummy);
+            break;
+        }
+        dummy_draft_kv_.push_back(std::move(dummy));
+    }
+    mask_embed_.resize((size_t)b_.w_.n_embd);
+    const int32_t mid = b_.dw_.mask_token_id;
+    mask_embed_ready_ = b_.w_.embedder.embed(&mid, 1, mask_embed_.data());
+    return mask_embed_ready_;
+}
+
+void MuseGlimmerBatchEngine::rebuild_kv_planes() {
+    full_planes_.clear();
+    swa_planes_.clear();
+    full_plane_rb_ = 0;
+    swa_plane_rb_ = 0;
+    const auto & pc = b_.paged_cache_;
+    const int n_layer = pc.n_layer;
+    const int Hk = b_.w_.n_head_kv > 0 ? b_.w_.n_head_kv : b_.frozen_.n_head_kv;
+    for (int il = 0; il < n_layer; ++il) {
+        if (il >= (int)pc.k.size() || il >= (int)pc.v.size() || !pc.k[il] || !pc.v[il]) continue;
+        const bool is_swa = (il < (int)b_.w_.layers.size())
+            ? b_.w_.layers[il].is_swa
+            : ((il < (int)b_.frozen_.layer_is_swa.size())
+                ? (b_.frozen_.layer_is_swa[(size_t)il] != 0)
+                : (il % 4 != 3));
+        auto & dst = is_swa ? swa_planes_ : full_planes_;
+        (is_swa ? swa_plane_rb_ : full_plane_rb_) = pc.k[il]->nb[1];
+        for (int h = 0; h < Hk; ++h) {
+            dst.push_back(static_cast<char *>(pc.k[il]->data) + (size_t)h * pc.k[il]->nb[2]);
+            dst.push_back(static_cast<char *>(pc.v[il]->data) + (size_t)h * pc.v[il]->nb[2]);
+        }
+    }
+}
+
+bool MuseGlimmerBatchEngine::release_device_state(std::string & error) {
+    for (int s = 0; s < slots_.slot_count(); ++s) {
+        if (slots_.is_active(s)) {
+            error = "muse-glimmer: cannot release device state while concurrent slots are active";
+            return false;
+        }
+    }
+    if (b_.backend_) ggml_backend_synchronize(b_.backend_);
+    if (b_.draft_backend_ && b_.draft_backend_ != b_.backend_) {
+        ggml_backend_synchronize(b_.draft_backend_);
+    }
+    unpin_all_gpu_prefixes();
+    release_target_graphs();
+    release_draft_graphs();
+    offload_.detach_tensors();
+    full_planes_.clear();
+    swa_planes_.clear();
+    full_plane_rb_ = 0;
+    swa_plane_rb_ = 0;
+    std::fill(host_kv_lens_.begin(), host_kv_lens_.end(), 0);
+    std::fill(host_full_bt_.begin(), host_full_bt_.end(), -1);
+    for (int s = 0; s < slots_.slot_count(); ++s) {
+        slot_images_[(size_t)s] = SlotImages{};
+        slot_has_images_[(size_t)s] = 0;
+        slot_suffix_[(size_t)s].reset();
+    }
+    mask_embed_ready_ = false;
+    return true;
+}
+
+bool MuseGlimmerBatchEngine::reinstate_device_state(std::string & error) {
+    const auto & pc = b_.paged_cache_;
+    if (!pc.active) {
+        error = "muse-glimmer: paged cache is not active on reinstate";
+        return false;
+    }
+    const int expected_tokens = (int)(pool_.physical_block_count() * pool_.block_size());
+    if (pc.pool_tokens != expected_tokens) {
+        error = "muse-glimmer: paged pool token count changed on reinstate";
+        return false;
+    }
+    rebuild_kv_planes();
+    offload_.rebind_tensors(b_.backend_, b_.build_paged_offload_tensors());
+    std::fill(host_kv_lens_.begin(), host_kv_lens_.end(), 0);
+    std::fill(host_full_bt_.begin(), host_full_bt_.end(), -1);
+    if (spec_enabled()) {
+        if (!init_spec_device_state()) {
+            error = "muse-glimmer: failed to embed draft mask token on reinstate";
+            return false;
+        }
+    } else if (b_.frozen_.paged_has_spec) {
+        error = "muse-glimmer: paged spec decode unavailable on reinstate";
+        return false;
+    }
+    return true;
+}
+
+uint64_t MuseGlimmerBatchEngine::draft_kv_device_bytes() const {
+    uint64_t total = 0;
+    for (const auto & st : slot_draft_kv_) {
+        if (st) total += st->device_bytes();
+    }
+    for (const auto & st : dummy_draft_kv_) {
+        if (st) total += st->device_bytes();
+    }
+    return total;
+}
+
+void MuseGlimmerBatchEngine::append_prefix_snapshot_reports(
+        std::vector<PrefixSnapshotReport> & out) const {
+    for (size_t i = 0; i < prefix_snaps_.size(); ++i) {
+        const auto & snap = prefix_snaps_[i];
+        if (!snap.valid) continue;
+        out.push_back({(int)i, snap.cur_pos, (uint64_t)snap.payload_bytes, /*host=*/true});
+    }
+}
+
 void MuseGlimmerBatchEngine::release_target_graphs() {
     active_graph_ = nullptr;
     paged_graphs_.clear();
     if (shared_alloc_) { ggml_gallocr_free(shared_alloc_); shared_alloc_ = nullptr; }
     step_io_stage_.release();
+    dflash2_selector_cache_.release();
+}
+
+void MuseGlimmerBatchEngine::release_draft_scratch() {
+    batch_draft_graph_cache_.release_all();
+    dflash2_selector_cache_.release();
+    draft_io_stage_.release();
 }
 
 void MuseGlimmerBatchEngine::release_draft_graphs() {
-    batch_draft_graph_cache_.release_all();
-    dflash2_selector_cache_.release();
+    release_draft_scratch();
     for (auto & st : slot_draft_kv_) { if (st) draft_kv_free(*st); st.reset(); }
     for (auto & st : dummy_draft_kv_) { if (st) draft_kv_free(*st); }
     dummy_draft_kv_.clear();
-    draft_io_stage_.release();
 }
 
 bool MuseGlimmerBatchEngine::spec_enabled() const {
@@ -282,7 +390,31 @@ size_t MuseGlimmerBatchEngine::estimate_prefix_store_bytes(int tokens) const {
     if (tokens <= 0) return 0;
     const auto & pc = b_.paged_cache_;
     const auto & w = b_.w_;
-    if (!pc.active || pc.n_layer <= 0) return 0;
+    const auto & f = b_.frozen_;
+    if (!pc.active || pc.n_layer <= 0 || w.layers.empty()) {
+        if (!f.valid || !f.paged || f.n_layer <= 0) return 0;
+        int n_full = 0, n_swa = 0;
+        for (int il = 0; il < f.n_layer; ++il) {
+            const bool is_swa = (il < (int)f.layer_is_swa.size())
+                ? (f.layer_is_swa[(size_t)il] != 0) : (il % 4 != 3);
+            if (is_swa) ++n_swa;
+            else ++n_full;
+        }
+        const size_t Hk = (size_t)f.n_head_kv;
+        const size_t full_rb = (size_t)ggml_row_size(f.paged_type_full, f.head_dim);
+        const size_t swa_rb  = (size_t)ggml_row_size(f.paged_type_swa, f.head_dim);
+        const int keep_cap = std::min(f.paged_swa_ring_tokens,
+                                      f.swa_window + (int)PAGED_BLOCK_SIZE);
+        const size_t swa_rows = (size_t)std::min(tokens, keep_cap);
+        size_t bytes = (size_t)n_full * 2 * Hk * (size_t)tokens * full_rb +
+                       (size_t)n_swa * 2 * Hk * swa_rows * swa_rb;
+        if (f.paged_has_spec && f.paged_feat_cap > 0 && f.n_capture_layers > 0) {
+            const size_t feat_rb = (size_t)ggml_row_size(
+                f.feat_type, (int64_t)f.n_capture_layers * f.n_embd);
+            bytes += (size_t)std::min(tokens, f.paged_feat_cap) * feat_rb;
+        }
+        return bytes;
+    }
     int n_full = 0, n_swa = 0;
     for (int il = 0; il < w.n_layer; ++il) {
         if (w.layers[il].is_swa) ++n_swa;
@@ -658,6 +790,12 @@ BatchEngine::AdmitResult MuseGlimmerBatchEngine::admit_impl(
         uint64_t request_id, const std::vector<int32_t> & prompt, const SamplerCfg & sampler,
         const PrefixStorePlan * plan, const MuseGlimmerImagePrompt * img_payload,
         const ImagePromptHandle * img_handle) {
+    if (b_.released_ || !b_.paged_cache_.active) {
+        AdmitResult res;
+        res.status = AdmitResult::Status::failed;
+        res.error = "muse-glimmer: backend is released";
+        return res;
+    }
     const uint32_t block_sz = pool_.block_size();
     int restore_index = -1, pin_src_idx = -1;
     uint32_t pre_shared_blocks = 0;
@@ -1092,6 +1230,11 @@ bool MuseGlimmerBatchEngine::promote_accepted_kv(
 
 BatchEngine::StepResult MuseGlimmerBatchEngine::step(const StepPlan & plan) {
     StepResult result;
+    if (b_.released_ || !b_.paged_cache_.active) {
+        result.error = "muse-glimmer: backend is released";
+        result.state_clean = true;
+        return result;
+    }
     int planned_prefill = 0;
     if (const char * err = validate_step_plan(plan, slots_, step_plan_limits((int)plan.decode.size()),
                                               b_.w_.n_vocab, step_scratch_, &planned_prefill)) {

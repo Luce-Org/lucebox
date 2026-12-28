@@ -82,13 +82,86 @@ void NemochonkBatchEngine::append_checkpoint_memory(
     }
 }
 
+bool NemochonkBatchEngine::has_active_slots() const {
+    for (const Slot & s : slots_) {
+        if (s.occupied) return true;
+    }
+    return false;
+}
+
+size_t NemochonkBatchEngine::cache1_bytes() const {
+    return cache1_ready_ && cache1_.buf ? ggml_backend_buffer_get_size(cache1_.buf) : 0;
+}
+
+bool NemochonkBatchEngine::release_device_state(std::string & error) {
+    if (has_active_slots()) {
+        error = "nemochonk: cannot release while concurrent slots are active";
+        return false;
+    }
+    if (cache1_ready_) {
+        clear_nemochonk_stable_graphs(cache1_, owner_.backend_, owner_.expert_backend_);
+        free_nemochonk_cache(cache1_, owner_.expert_backend_);
+        cache1_ready_ = false;
+    }
+    for (Slot & s : slots_) {
+        s.request_id = 0;
+        s.prompt.clear();
+        s.prefill_pos = 0;
+        s.history.clear();
+        s.pending = -1;
+        s.pending_h.clear();
+        s.mtp_ok = false;
+        s.image_handle.reset();
+        s.image_rows = NemochonkImageRows{};
+        s.has_images = false;
+        s.first_image_begin = -1;
+        s.prefill_cuts.clear();
+        s.pending_capture = {};
+    }
+    return true;
+}
+
+bool NemochonkBatchEngine::reinstate_device_state() {
+    if (cache1_ready_) return true;
+    const int max_ctx = owner_.context_limit();
+    if (!create_nemochonk_cache(owner_.backend_, owner_.w_, max_ctx, cache1_)) {
+        std::fprintf(stderr, "[nemochonk] second slot cache reinstate failed (max_ctx=%d)\n", max_ctx);
+        return false;
+    }
+    cache1_ready_ = true;
+    return true;
+}
+
 bool NemochonkBatchEngine::init() {
-    const int max_ctx = owner_.cache_.max_ctx;
+    const int max_ctx = owner_.context_limit();
     if (!create_nemochonk_cache(owner_.backend_, owner_.w_, max_ctx, cache1_)) {
         std::fprintf(stderr, "[nemochonk] second slot cache allocation failed (max_ctx=%d)\n", max_ctx);
         return false;
     }
     cache1_ready_ = true;
+    prefix_max_ctx_ = cache1_.max_ctx;
+    prefix_mtp_max_ctx_ = cache1_.mtp_max_ctx;
+    prefix_n_layer_ = cache1_.n_layer;
+    prefix_per_token_bytes_ = 0;
+    prefix_mtp_per_token_bytes_ = 0;
+    prefix_fixed_bytes_ = 0;
+    for (int il = 0; il < cache1_.n_layer; ++il) {
+        if (cache1_.k[il]) {
+            prefix_per_token_bytes_ += (size_t) cache1_.k[il]->nb[1];
+            prefix_per_token_bytes_ += (size_t) cache1_.v[il]->nb[1];
+            prefix_per_token_bytes_ += (size_t) cache1_.indexer_k[il]->nb[1];
+        } else if (cache1_.state[il]) {
+            prefix_fixed_bytes_ += ggml_nbytes(cache1_.state[il]);
+            prefix_fixed_bytes_ += ggml_nbytes(cache1_.conv[il]);
+        }
+    }
+    if (cache1_.mtp_k && cache1_.mtp_v && cache1_.mtp_indexer_k && cache1_.mtp_max_ctx > 0) {
+        prefix_mtp_per_token_bytes_ += (size_t) cache1_.mtp_k->nb[1];
+        prefix_mtp_per_token_bytes_ += (size_t) cache1_.mtp_v->nb[1];
+        prefix_mtp_per_token_bytes_ += (size_t) cache1_.mtp_indexer_k->nb[1];
+    }
+    prefix_fixed_bytes_ += (size_t) owner_.w_.n_embd * sizeof(float);
+    prefix_fixed_bytes_ += (size_t) cache1_.n_layer * 32;
     return true;
 }
 
@@ -115,30 +188,13 @@ bool NemochonkBatchEngine::supports_prefix_store() const {
 
 size_t NemochonkBatchEngine::estimate_prefix_store_bytes(int tokens) const {
     if (!supports_prefix_store() || tokens <= 0) return 0;
-    const NemochonkCache & cache = cache_of(0);
-    if (cache.n_layer <= 0 || tokens > cache.max_ctx) return 0;
+    if (prefix_n_layer_ <= 0 || tokens > prefix_max_ctx_) return 0;
     const size_t rows = (size_t) tokens;
-    size_t bytes = 0;
-    for (int il = 0; il < cache.n_layer; ++il) {
-        if (cache.k[il]) {
-            bytes += rows * (size_t) cache.k[il]->nb[1];
-            bytes += rows * (size_t) cache.v[il]->nb[1];
-            bytes += rows * (size_t) cache.indexer_k[il]->nb[1];
-        } else if (cache.state[il]) {
-            bytes += ggml_nbytes(cache.state[il]);
-            bytes += ggml_nbytes(cache.conv[il]);
-        }
-    }
-    if (cache.mtp_k && cache.mtp_v && cache.mtp_indexer_k && cache.mtp_max_ctx > 0) {
-        const size_t mtp_rows = std::min(rows, (size_t) cache.mtp_max_ctx);
-        bytes += mtp_rows * (size_t) cache.mtp_k->nb[1];
-        bytes += mtp_rows * (size_t) cache.mtp_v->nb[1];
-        bytes += mtp_rows * (size_t) cache.mtp_indexer_k->nb[1];
-    }
-    bytes += (size_t) owner_.w_.n_embd * sizeof(float);
-    bytes += rows * sizeof(int32_t);
-    bytes += (size_t) cache.n_layer * 32;
-    return bytes;
+    const size_t mtp_rows = prefix_mtp_max_ctx_ > 0
+        ? std::min(rows, (size_t) prefix_mtp_max_ctx_) : 0;
+    return prefix_fixed_bytes_ +
+           rows * (prefix_per_token_bytes_ + sizeof(int32_t)) +
+           mtp_rows * prefix_mtp_per_token_bytes_;
 }
 
 bool NemochonkBatchEngine::prefix_checkpoint_restorable(PrefixStoreRef checkpoint) const {
@@ -163,7 +219,7 @@ bool NemochonkBatchEngine::save_checkpoint(int slot, Checkpoint & destination,
     (void) logits;
     NemochonkCache & cache = cache_of(slot);
     const Slot & s = slots_[slot];
-    if (!owner_.snap_backend_ || tokens < 0 || tokens != cache.cur_pos ||
+    if (!owner_.snap_backend_ || !cache.buf || tokens < 0 || tokens != cache.cur_pos ||
         tokens > cache.max_ctx) return false;
     Checkpoint tmp;
     tmp.cur_pos = tokens;
@@ -226,7 +282,7 @@ bool NemochonkBatchEngine::save_checkpoint(int slot, Checkpoint & destination,
 bool NemochonkBatchEngine::restore_checkpoint(int slot, const Checkpoint & checkpoint) {
     NemochonkCache & cache = cache_of(slot);
     Slot & s = slots_[slot];
-    if (checkpoint.cur_pos < 0 || checkpoint.cur_pos > cache.max_ctx ||
+    if (!cache.buf || checkpoint.cur_pos < 0 || checkpoint.cur_pos > cache.max_ctx ||
         checkpoint.cur_pos <= 0 || checkpoint.tokens.size() != (size_t) checkpoint.cur_pos ||
         (int) checkpoint.k.size() != cache.n_layer) return false;
     const size_t rows = (size_t) checkpoint.cur_pos;
@@ -460,11 +516,11 @@ PrefixStoreEvent NemochonkBatchEngine::capture_slot_prefix(
 }
 
 int NemochonkBatchEngine::max_context() const {
-    return owner_.cache_.max_ctx;
+    return owner_.context_limit();
 }
 
 bool NemochonkBatchEngine::supports_images() const {
-    return owner_.image_input_ && owner_.vision_ != nullptr;
+    return owner_.image_input_;
 }
 
 bool NemochonkBatchEngine::token_is_eos(int32_t token) const {
@@ -496,7 +552,7 @@ void NemochonkBatchEngine::reset_slot_state(int slot) {
     if (cache.backend) {
         ggml_backend_synchronize(cache.backend);
     }
-    ggml_backend_buffer_clear(cache.buf, 0);
+    if (cache.buf) ggml_backend_buffer_clear(cache.buf, 0);
     if (cache.spec_slot0) {
         const int32_t slab = 0;
         ggml_backend_tensor_set(cache.spec_slot0, &slab, 0, sizeof slab);
@@ -563,6 +619,11 @@ BatchEngine::AdmitResult NemochonkBatchEngine::admit_impl(
         uint64_t request_id, const std::vector<int32_t> & prompt,
         const SamplerCfg & sampler) {
     AdmitResult result;
+    if (owner_.held_ != NemochonkBackend::Held::all || !cache1_ready_ || !owner_.cache_.buf) {
+        result.status = AdmitResult::Status::failed;
+        result.error = "nemochonk model is released";
+        return result;
+    }
     int slot = -1;
     for (int i = 0; i < kSlots; ++i) {
         if (!slots_[i].occupied) { slot = i; break; }

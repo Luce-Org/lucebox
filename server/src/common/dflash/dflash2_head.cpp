@@ -1,6 +1,7 @@
 #include "dflash2_head.h"
 
 #include "dflash2_selector_validation.h"
+#include "step_graph.h"
 #include "ggml-alloc.h"
 
 #include <algorithm>
@@ -42,6 +43,10 @@ struct SelectorGraph {
     ~SelectorGraph() {
         if (galloc) { ggml_gallocr_free(galloc); galloc = nullptr; }
         if (ctx)    { ggml_free(ctx); ctx = nullptr; }
+        arena.clear();
+        gf = nullptr;
+        dw = nullptr;
+        backend = nullptr;
     }
 };
 
@@ -50,11 +55,17 @@ SelectorGraph & selector_graph() {
     return g;
 }
 
-void selector_graph_free(SelectorGraph & g) {
+void selector_graph_free(SelectorGraph & g, ggml_backend_t live_backend = nullptr) {
+    if (live_backend && g.backend == live_backend) {
+        retire_cuda_graph_arena(live_backend, g.ctx, g.arena);
+    }
     if (g.galloc) { ggml_gallocr_free(g.galloc); g.galloc = nullptr; }
     if (g.ctx)    { ggml_free(g.ctx); g.ctx = nullptr; }
+    g.arena.clear();
+    g.arena.shrink_to_fit();
     g.gf = nullptr;
     g.dw = nullptr;
+    g.backend = nullptr;
     g.n_cand = 0;
     g.K = 0;
 }
@@ -63,6 +74,11 @@ void selector_graph_free(SelectorGraph & g) {
 
 void dflash2_selector_graph_invalidate() {
     s_selector_generation.fetch_add(1, std::memory_order_relaxed);
+}
+
+void dflash2_selector_graph_release(ggml_backend_t live_backend) {
+    dflash2_selector_graph_invalidate();
+    selector_graph_free(selector_graph(), live_backend);
 }
 
 uint64_t dflash2_selector_graph_generation() {
@@ -138,7 +154,7 @@ bool dflash2_score_candidates(const DraftWeights & dw,
     const uint64_t cur_gen = dflash2_selector_graph_generation();
     if (!g.ctx || g.dw != &dw || g.backend != backend || g.n_cand != n_cand ||
         g.K != K || g.gen != cur_gen) {
-        selector_graph_free(g);
+        selector_graph_free(g, backend);
         const size_t arena_size = ggml_tensor_overhead() * 32 + ggml_graph_overhead() + 4096;
         g.arena.assign(arena_size, 0);
         ggml_init_params ip{};

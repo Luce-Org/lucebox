@@ -27,8 +27,10 @@
 namespace luce::common {
 
 class MuseGlimmerBackend;
+struct MuseGlimmerResidencyTestAccess;
 
 class MuseGlimmerBatchEngine final : public BatchEngine {
+    friend struct MuseGlimmerResidencyTestAccess;
 public:
     MuseGlimmerBatchEngine(MuseGlimmerBackend & backend, PagedKvPool & pool, int max_ctx,
                            std::vector<PagedKvTensor> offload_tensors, bool target_is_uma = false);
@@ -38,8 +40,19 @@ public:
     MuseGlimmerBatchEngine & operator=(const MuseGlimmerBatchEngine &) = delete;
 
     void release_target_graphs();
+    void release_draft_scratch();
     void release_draft_graphs();
     void unpin_all_gpu_prefixes();
+    bool release_device_state(std::string & error);
+    bool reinstate_device_state(std::string & error);
+    uint64_t draft_kv_device_bytes() const;
+    struct PrefixSnapshotReport {
+        int slot = -1;
+        int tokens = 0;
+        uint64_t bytes = 0;
+        bool host = true;
+    };
+    void append_prefix_snapshot_reports(std::vector<PrefixSnapshotReport> & out) const;
     void detach_offload_tensors() { offload_.detach_tensors(); }
     void rebind_offload_tensors(ggml_backend_t backend, std::vector<PagedKvTensor> tensors) {
         offload_.rebind_tensors(backend, std::move(tensors));
@@ -148,6 +161,8 @@ private:
                            const ImagePromptHandle * img_handle);
 
     DraftKvState * ensure_slot_draft_kv(int slot);
+    void rebuild_kv_planes();
+    bool init_spec_device_state();
     void reset_slot_state(int slot);
     bool upload_block_table(int slot, int first_block, const int32_t * blocks, int count);
     bool embed_tokens_for_slot(int slot, const int32_t * tokens, int first_pos, int count, float * dst);

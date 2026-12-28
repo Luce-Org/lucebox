@@ -35,6 +35,10 @@ public:
     // before park() frees weight buffers).
     void clear_stable_graphs();
     bool has_cache1() const { return cache1_ready_ && cache1_.buf != nullptr; }
+    bool has_active_slots() const;
+    size_t cache1_bytes() const;
+    bool release_device_state(std::string & error);
+    bool reinstate_device_state();
     const NemochonkCache & cache1() const { return cache1_; }
     uint64_t host_state_bytes() const;
     void append_checkpoint_memory(
@@ -79,6 +83,7 @@ public:
     int max_decode_tokens() const override;
 
 private:
+    friend struct NemochonkResidencyTestAccess;
     struct Slot {
         bool occupied = false;
         uint64_t request_id = 0;
@@ -120,6 +125,12 @@ private:
     NemochonkBackend & owner_;
     NemochonkCache cache1_;
     bool cache1_ready_ = false;
+    int    prefix_max_ctx_ = 0;
+    int    prefix_mtp_max_ctx_ = 0;
+    int    prefix_n_layer_ = 0;
+    size_t prefix_per_token_bytes_ = 0;
+    size_t prefix_mtp_per_token_bytes_ = 0;
+    size_t prefix_fixed_bytes_ = 0;
     Slot slots_[kSlots];
 
     NemochonkCache & cache_of(int slot);
