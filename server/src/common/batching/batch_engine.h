@@ -268,6 +268,10 @@ public:
     // Optional prefix-checkpoint admission. Unsupported engines remain on
     // cold admission and never receive a plan from the scheduler.
     virtual bool supports_prefix_store() const { return false; }
+    // True when the engine accepts image-aware cache_key() token sequences in
+    // scheduler prefix planning/capture/restore (RAM-only, no disk persistence)
+    // instead of capping image requests at first_image_begin().
+    virtual bool supports_image_prefix_keys() const { return false; }
     // True when checkpoint id N lives in the backend's snapshot slot N-1
     // (ModelBackend::snapshot_detach/snapshot_adopt reach it), which the
     // disk session cache needs.

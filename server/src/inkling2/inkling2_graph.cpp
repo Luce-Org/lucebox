@@ -12,8 +12,10 @@
 //     transformer + exact-n_spec fused F16 RNN Markov chain + on-device masks in ONE HIP graph!
 
 #include "inkling2_graph.h"
+#include "inkling2_top_cands.h"
 
 #include "common/cuda_graph_overrides.h"
+#include "common/sampled_verify.h"
 #include "common/step_graph.h"
 #include "ggml-cuda.h"
 
@@ -174,6 +176,25 @@ static ggml_tensor * inkling2_dspark_markov_rnn_step(
     res->src[3] = rnn_proj_step;
     res->src[4] = rnn_ctx_s;
     set_op_i32(res, 0, 29);
+    return res;
+}
+
+// Fused DSpark Markov Logits + Softcap + Top-Candidates [516] in 1 subop (subop 46)!
+static ggml_tensor * inkling2_dspark_markov_top_cands(
+        ggml_context * c,
+        ggml_tensor * base_row, ggml_tensor * latent,
+        ggml_tensor * fold_weight, ggml_tensor * fold_bias,
+        int n_vocab, float softcap, float temp) {
+    ggml_tensor * res = ggml_new_tensor_1d(c, GGML_TYPE_I32, kInkling2TopCandsRow);
+    res->op = GGML_OP_INKLING2_OP;
+    res->src[0] = base_row;
+    res->src[1] = latent;
+    res->src[2] = fold_weight;
+    res->src[3] = fold_bias;
+    set_op_i32(res, 0, 46);
+    set_op_i32(res, 1, n_vocab);
+    set_op_f32(res, 2, softcap);
+    set_op_f32(res, 3, temp);
     return res;
 }
 
@@ -2134,6 +2155,269 @@ bool inkling2_dspark_draft(
     int32_t all_ids[8] = {};
     ggml_backend_tensor_get(ws.draft_out_all, all_ids, 0, (size_t) ws.draft_n_spec * sizeof(int32_t));
     out_draft_tokens.assign(all_ids, all_ids + n_spec);
+    return true;
+}
+
+static void free_dspark_stoch_slot(Inkling2DSparkStochDraftSlot & ss, ggml_backend_t target_backend) {
+    for (auto & sg : ss.steps) {
+        if (sg.alloc) { ggml_gallocr_free(sg.alloc); sg.alloc = nullptr; }
+        if (sg.ctx)   { retire_cuda_graph_arena(target_backend, sg.ctx, nullptr, 0); ggml_free(sg.ctx); sg.ctx = nullptr; }
+        sg.gf = nullptr; sg.prev_tok = nullptr; sg.base_ref = nullptr; sg.ctx_ref = nullptr; sg.cands = nullptr;
+    }
+    if (ss.buf_state) { ggml_backend_buffer_free(ss.buf_state); ss.buf_state = nullptr; }
+    if (ss.ctx_state) { ggml_free(ss.ctx_state); ss.ctx_state = nullptr; }
+    ss.state_buf[0] = nullptr; ss.state_buf[1] = nullptr;
+    if (ss.alloc_pref) { ggml_gallocr_free(ss.alloc_pref); ss.alloc_pref = nullptr; }
+    if (ss.ctx_pref)   { retire_cuda_graph_arena(target_backend, ss.ctx_pref, nullptr, 0); ggml_free(ss.ctx_pref); ss.ctx_pref = nullptr; }
+    ss.gf_pref = nullptr; ss.base_logits = nullptr; ss.rnn_ctx = nullptr;
+    ss.kv_span = 0; ss.n_spec = 0; ss.temp = 0.0f; ss.built = false;
+}
+
+bool inkling2_dspark_draft_stochastic(
+        ggml_backend_t target_backend,
+        const Inkling2Weights & w,
+        Inkling2Cache & cache,
+        int32_t anchor_token,
+        int anchor_pos,
+        int n_draft,
+        const SamplerCfg & sampler,
+        std::mt19937_64 & rng,
+        std::vector<int32_t> & out_draft_tokens,
+        std::vector<std::vector<std::pair<float, int>>> & out_draft_dists,
+        int max_draft) {
+    out_draft_tokens.clear();
+    out_draft_dists.clear();
+    if (!w.dspark.loaded || n_draft <= 0 || w.dspark.block_size != 8 ||
+        w.dspark.markov_rank != 256 || sampler.temp <= 0.0f) {
+        return false;
+    }
+    const auto & ds = w.dspark;
+    const int B = ds.block_size; // 8 (1 anchor + 7 masks)
+    const int n_spec = std::min(n_draft, B - 1);
+    const int build_n_spec = (max_draft > n_spec) ? std::min(max_draft, B - 1) : n_spec;
+    if (anchor_pos + B > cache.max_ctx + B) return false;
+
+    const int kv_total = anchor_pos + B;
+    const int64_t kv_bucket = kv_total <= 2048 ? ((kv_total + 511) / 512) * 512
+                            : kv_total <= 16384 ? ((kv_total + 2047) / 2048) * 2048
+                            : ((kv_total + 8191) / 8192) * 8192;
+    const int64_t kv_span = std::min<int64_t>(cache.dspark_k[0]->ne[1], std::max<int64_t>(512, kv_bucket));
+    const float sample_temp = std::max(sampler.temp, 1e-3f);
+
+    const int dslot = (build_n_spec <= 1) ? 0 : ((build_n_spec <= 3) ? 1 : 2);
+    auto & ws = cache.dspark_ws.stoch_slots[dslot];
+    if (!ws.built || ws.kv_span != kv_span || ws.n_spec != build_n_spec || ws.temp != sample_temp) {
+        free_dspark_stoch_slot(ws, target_backend);
+
+        // 1. Prefix graph: 3-layer DSpark bidirectional transformer + base_logits + rnn_ctx.
+        const size_t max_nodes =
+            1536 + (size_t) lora_extra_graph_nodes_for(w.lora.get(), w.output);
+        struct ggml_init_params gp = { max_nodes * ggml_tensor_overhead() + ggml_graph_overhead_custom(max_nodes, false) + (2 << 20), nullptr, true };
+        ws.ctx_pref = ggml_init(gp);
+        ws.gf_pref  = ggml_new_graph_custom(ws.ctx_pref, max_nodes, false);
+        ggml_context * c = ws.ctx_pref;
+
+        ws.anchor = ggml_new_tensor_1d(c, GGML_TYPE_I32, 1);
+        ws.pos    = ggml_new_tensor_1d(c, GGML_TYPE_I32, B);
+        ggml_set_input(ws.anchor);
+        ggml_set_input(ws.pos);
+
+        ggml_tensor * masks_both = inkling2_dspark_build_masks(c, ws.pos, kv_span, B, ds.swa_window);
+        ws.mask       = ggml_view_2d(c, masks_both, kv_span, B, masks_both->nb[1], 0);
+        ws.mask_local = ggml_view_2d(c, masks_both, kv_span, B, masks_both->nb[1], masks_both->nb[2]);
+
+        ggml_tensor * anch = rms_norm_w(c, ggml_get_rows(c, w.tok_embd, ws.anchor), w.tok_norm, w.rms_eps);
+        ggml_tensor * masks = ggml_repeat_4d(c, ggml_reshape_2d(c, ds.mask_embed, ds.n_embd, 1),
+                                             ds.n_embd, B - 1, 1, 1);
+        ggml_tensor * x = ggml_concat(c, anch, masks, 1);
+
+        const int q_sz  = ds.n_head * ds.head_dim;
+        const int kv_sz = ds.n_head_kv * ds.head_dim;
+        const float attn_scale = 1.0f / std::sqrt((float) ds.head_dim);
+
+        for (int i = 0; i < ds.n_layer; ++i) {
+            const auto & L = ds.layers[i];
+            ggml_tensor * xn = rms_norm_w(c, x, L.inp_norm, ds.rms_eps);
+            ggml_tensor * qkv = ggml_mul_mat(c, L.wqkv, xn);
+            ggml_tensor * q3 = ggml_reshape_3d(c, ggml_cont(c, row_view_2d(c, qkv, 0, q_sz)), ds.head_dim, ds.n_head, B);
+            ggml_tensor * k3 = ggml_reshape_3d(c, ggml_cont(c, row_view_2d(c, qkv, q_sz, kv_sz)), ds.head_dim, ds.n_head_kv, B);
+            ggml_tensor * v3 = ggml_reshape_3d(c, ggml_cont(c, row_view_2d(c, qkv, q_sz + kv_sz, kv_sz)), ds.head_dim, ds.n_head_kv, B);
+
+            q3 = ggml_mul(c, ggml_rms_norm(c, q3, ds.rms_eps), L.q_norm);
+            k3 = ggml_mul(c, ggml_rms_norm(c, k3, ds.rms_eps), L.k_norm);
+            q3 = ggml_rope_ext(c, q3, ws.pos, nullptr, ds.head_dim, GGML_ROPE_TYPE_NEOX, 0, ds.rope_theta, 1.0f, 0.0f, 1.0f, 0.0f, 0.0f);
+            k3 = ggml_rope_ext(c, k3, ws.pos, nullptr, ds.head_dim, GGML_ROPE_TYPE_NEOX, 0, ds.rope_theta, 1.0f, 0.0f, 1.0f, 0.0f, 0.0f);
+
+            ggml_tensor * kp = ggml_permute(c, k3, 0, 2, 1, 3);
+            ggml_tensor * vp = ggml_permute(c, v3, 0, 2, 1, 3);
+            ggml_tensor * k_upd = ggml_set_rows(c, cache.dspark_k[i], kp, ws.pos);
+            ggml_tensor * v_upd = ggml_set_rows(c, cache.dspark_v[i], vp, ws.pos);
+
+            ggml_tensor * k_view = ggml_view_3d(c, k_upd, ds.head_dim, kv_span, ds.n_head_kv, k_upd->nb[1], k_upd->nb[2], 0);
+            ggml_tensor * v_view = ggml_view_3d(c, v_upd, ds.head_dim, kv_span, ds.n_head_kv, v_upd->nb[1], v_upd->nb[2], 0);
+            ggml_tensor * qp = ggml_permute(c, q3, 0, 2, 1, 3);
+            ggml_tensor * mask_i = L.is_local ? ws.mask_local : ws.mask;
+            ggml_tensor * attn = ggml_flash_attn_ext(c, qp, k_view, v_view, mask_i, attn_scale, 0.0f, 0.0f);
+            ggml_flash_attn_ext_set_prec(attn, GGML_PREC_F32);
+            attn = ggml_reshape_2d(c, attn, q_sz, B);
+
+            x = ggml_add(c, x, ggml_mul_mat(c, L.wo, attn));
+            ggml_tensor * mn = rms_norm_w(c, x, L.post_norm, ds.rms_eps);
+            ggml_tensor * gu = ggml_mul_mat(c, L.w_gate_up, mn);
+            ggml_tensor * ffn = ggml_mul_mat(c, L.w_down, ggml_swiglu(c, gu));
+            x = ggml_add(c, x, ffn);
+        }
+
+        ggml_tensor * h_all = rms_norm_w(c, x, ds.norm, ds.rms_eps);
+        ggml_tensor * h_spec = ggml_cont(c, ggml_view_2d(c, h_all, ds.n_embd, build_n_spec, h_all->nb[1], h_all->nb[1]));
+
+        ggml_tensor * draft_lm = ds.lm_head_q4 ? ds.lm_head_q4 : w.output;
+        ws.base_logits = lora_apply(
+            c, w.lora.get(), w.output, h_spec, ggml_mul_mat(c, draft_lm, h_spec));
+
+        ggml_tensor * f_rnn = ggml_inkling2_dspark_mix_norm(
+            c, cache.last_taps_dev, ds.fuse_alpha[3], ds.markov_dflare_norm, ds.rms_eps);
+        ggml_tensor * f_rep = (build_n_spec > 1)
+            ? ggml_repeat_4d(c, f_rnn, ds.n_embd, build_n_spec, 1, 1)
+            : f_rnn;
+        ggml_tensor * ctx_in = ggml_concat(c, h_spec, f_rep, 0);
+        ws.rnn_ctx = ggml_add(c, ggml_mul_mat(c, ds.rnn_proj_ctx, ctx_in), ds.rnn_bias);
+
+        ggml_set_output(ws.base_logits);
+        ggml_set_output(ws.rnn_ctx);
+        ggml_build_forward_expand(ws.gf_pref, ws.base_logits);
+        ggml_build_forward_expand(ws.gf_pref, ws.rnn_ctx);
+
+        ws.alloc_pref = ggml_gallocr_new(ggml_backend_get_default_buffer_type(target_backend));
+        if (!ws.alloc_pref || !ggml_gallocr_alloc_graph(ws.alloc_pref, ws.gf_pref)) {
+            free_dspark_stoch_slot(ws, target_backend);
+            return false;
+        }
+
+        // 2. Persistent ping-pong RNN state buffers [R, 1] x 2.
+        struct ggml_init_params stp = { 8 * ggml_tensor_overhead() + 4096, nullptr, true };
+        ws.ctx_state = ggml_init(stp);
+        ws.state_buf[0] = ggml_new_tensor_2d(ws.ctx_state, GGML_TYPE_F32, ds.markov_rank, 1);
+        ws.state_buf[1] = ggml_new_tensor_2d(ws.ctx_state, GGML_TYPE_F32, ds.markov_rank, 1);
+        ws.buf_state = ggml_backend_alloc_ctx_tensors(ws.ctx_state, target_backend);
+        if (!ws.buf_state) {
+            free_dspark_stoch_slot(ws, target_backend);
+            return false;
+        }
+
+        // 3. Per-step fused Markov RNN + top_cands (subop 46) tiny cached HIP graphs.
+        for (int step = 0; step < build_n_spec; ++step) {
+            auto & sg = ws.steps[(size_t) step];
+            struct ggml_init_params sgp = { 32 * ggml_tensor_overhead() + ggml_graph_overhead_custom(32, false) + 4096, nullptr, true };
+            sg.ctx = ggml_init(sgp);
+            sg.gf  = ggml_new_graph_custom(sg.ctx, 32, false);
+            ggml_context * sc = sg.ctx;
+
+            sg.prev_tok = ggml_new_tensor_1d(sc, GGML_TYPE_I32, 1);
+            ggml_set_input(sg.prev_tok);
+
+            sg.base_ref = ggml_new_tensor_2d(sc, GGML_TYPE_F32, w.n_vocab_padded, 1);
+            sg.base_ref->data   = (char *) ws.base_logits->data + (size_t) step * ws.base_logits->nb[1];
+            sg.base_ref->buffer = ws.base_logits->buffer;
+
+            sg.ctx_ref = ggml_new_tensor_2d(sc, GGML_TYPE_F32, 3 * ds.markov_rank, 1);
+            sg.ctx_ref->data   = (char *) ws.rnn_ctx->data + (size_t) step * ws.rnn_ctx->nb[1];
+            sg.ctx_ref->buffer = ws.rnn_ctx->buffer;
+
+            ggml_tensor * state_in  = ws.state_buf[step & 1];
+            ggml_tensor * state_out = ws.state_buf[(step + 1) & 1];
+            ggml_tensor * st_lat = inkling2_dspark_markov_rnn_step(
+                sc, sg.prev_tok, state_in, ds.markov_w1, ds.rnn_proj_step, sg.ctx_ref);
+            ggml_tensor * next_st = ggml_view_2d(sc, st_lat, ds.markov_rank, 1, st_lat->nb[1], 0);
+            ggml_tensor * latent  = ggml_view_2d(sc, st_lat, ds.markov_rank, 1, st_lat->nb[1],
+                                                 (size_t) ds.markov_rank * sizeof(float));
+            ggml_tensor * st_cpy = ggml_cpy(sc, next_st, state_out);
+            sg.cands = inkling2_dspark_markov_top_cands(
+                sc, sg.base_ref, latent, ds.fold_weight, ds.fold_bias,
+                w.n_vocab_unpadded, w.logit_softcap, sample_temp);
+            ggml_set_output(sg.cands);
+            ggml_build_forward_expand(sg.gf, st_cpy);
+            ggml_build_forward_expand(sg.gf, sg.cands);
+
+            sg.alloc = ggml_gallocr_new(ggml_backend_get_default_buffer_type(target_backend));
+            if (!sg.alloc || !ggml_gallocr_alloc_graph(sg.alloc, sg.gf)) {
+                free_dspark_stoch_slot(ws, target_backend);
+                return false;
+            }
+        }
+
+        ws.kv_span = kv_span;
+        ws.n_spec  = build_n_spec;
+        ws.temp    = sample_temp;
+        ws.built   = true;
+    }
+
+    int32_t pos_arr[8];
+    for (int i = 0; i < B; ++i) pos_arr[i] = anchor_pos + i;
+    ggml_backend_tensor_set(ws.anchor, &anchor_token, 0, sizeof(anchor_token));
+    ggml_backend_tensor_set(ws.pos, pos_arr, 0, sizeof(pos_arr));
+    if (ggml_backend_graph_compute(target_backend, ws.gf_pref) != GGML_STATUS_SUCCESS) {
+        return false;
+    }
+
+    ggml_backend_tensor_memset(ws.state_buf[0], 0, 0, ggml_nbytes(ws.state_buf[0]));
+
+    out_draft_tokens.resize((size_t) n_spec);
+    out_draft_dists.resize((size_t) n_spec);
+    std::vector<std::pair<double, int32_t>> cand_weights;
+    std::vector<float> raw_vals;
+    std::vector<int32_t> raw_ids;
+    std::uniform_real_distribution<double> unif(0.0, 1.0);
+    int32_t prev_tok = anchor_token;
+    int32_t cands_buf[kInkling2TopCandsRow];
+
+    for (int step = 0; step < n_spec; ++step) {
+        auto & sg = ws.steps[(size_t) step];
+        ggml_backend_tensor_set(sg.prev_tok, &prev_tok, 0, sizeof(prev_tok));
+        if (ggml_backend_graph_compute(target_backend, sg.gf) != GGML_STATUS_SUCCESS) {
+            return false;
+        }
+        ggml_backend_tensor_get(sg.cands, cands_buf, 0, sizeof(cands_buf));
+
+        auto & q_dist = out_draft_dists[(size_t) step];
+        q_dist.clear();
+        bool ok_q = false;
+        const bool tightened = (cands_buf[3] != 0);
+        if (!tightened && sampler.min_p <= 0.0f &&
+            inkling2_top_cands_weights(cands_buf, w.n_vocab_unpadded, sampler, cand_weights) &&
+            !cand_weights.empty()) {
+            double Z = 0.0;
+            for (const auto & cw : cand_weights) Z += cw.first;
+            if (Z > 0.0 && std::isfinite(Z)) {
+                q_dist.reserve(cand_weights.size());
+                for (const auto & cw : cand_weights) {
+                    q_dist.push_back({(float) (cw.first / Z), (int) cw.second});
+                }
+                ok_q = true;
+            }
+        }
+        if (!ok_q) {
+            // Tightened exact top-k cut (cands_buf[3] == 1) or min_p: every top candidate
+            // down to the adaptive cutoff is present without atomic overflow.
+            const int cnt = std::min(cands_buf[0], kInkling2TopCandsMax);
+            if (cnt > 0) {
+                raw_vals.resize((size_t) cnt);
+                raw_ids.resize((size_t) cnt);
+                for (int j = 0; j < cnt; ++j) {
+                    std::memcpy(&raw_vals[(size_t) j], &cands_buf[4 + 2 * j], sizeof(float));
+                    raw_ids[(size_t) j] = cands_buf[4 + 2 * j + 1];
+                }
+                ok_q = topk_sampler_distribution(raw_vals.data(), raw_ids.data(), cnt, cnt, false,
+                                                 w.n_vocab_unpadded, sampler, /*require_exact=*/false, q_dist);
+            }
+        }
+        if (!ok_q || q_dist.empty()) {
+            return false;
+        }
+        const int32_t chosen = sampler_draw(q_dist, unif(rng));
+        out_draft_tokens[(size_t) step] = chosen;
+        prev_tok = chosen;
+    }
     return true;
 }
 

@@ -888,6 +888,10 @@ void KvCache::consider_pin(int slot, const std::vector<int32_t> & prompt,
         return;
     }
     PrefixCache::Evicted entry = index_.entry(slot);
+    if (std::any_of(entry.ids.begin(), entry.ids.end(),
+                    [](int32_t t) { return t < 0; })) {
+        return;  // synthetic image-key entry is RAM-only, never pinned/warmed as text
+    }
     if (!files) {
         entry.disk_key.clear();
     } else if (entry.disk_key.empty()) {

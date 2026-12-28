@@ -5,6 +5,7 @@
 
 #include "common/peer_access.h"
 #include "common/platform_env.h"
+#include "common/sampled_verify.h"
 #include "common/sampler.h"
 #include "common/snapshot_backend.h"
 
@@ -543,6 +544,21 @@ bool NemochonkBackend::decode_loop(const GenerateRequest & req, const DaemonIO &
     const bool spec_allowed = req.n_gen > 2 && !req.force_ar_decode && mtp_spec_ok_ &&
                               w_.mtp.present && cache_.mtp_k && cache_.verify_rollback_ok &&
                               mtp_depth_ > 0;
+    const bool use_stochastic_spec =
+        spec_allowed && !mtp_debug && stochastic_spec_eligible(sampler_);
+    constexpr int kSpecTopK = 64;
+    const bool no_penalties = (sampler_.rep_pen <= 1.0f && sampler_.freq_pen == 0.0f && sampler_.pres_pen == 0.0f);
+    const bool gpu_cand_ok = gpu_argmax_enabled();
+    const bool draft_use_topk =
+        use_stochastic_spec && no_penalties && gpu_cand_ok && vocab > kSpecTopK &&
+        w_.mtp.layer.expert_on_target;
+    const bool target_topk_eligible =
+        (sampler_.min_p > 0.0f) || (sampler_.top_k > 0 && sampler_.top_k < kSpecTopK);
+    const bool target_use_topk =
+        use_stochastic_spec && no_penalties && gpu_cand_ok && target_topk_eligible &&
+        vocab > kSpecTopK &&
+        (!w_.output_expert || (w_.vocab_target > kSpecTopK && w_.vocab_expert > kSpecTopK));
+    std::uniform_real_distribution<double> unif(0.0, 1.0);
     if (cont && spec_allowed) {
         while (cont) {
             const int remaining = req.n_gen - (int) result.tokens.size();
@@ -556,6 +572,18 @@ bool NemochonkBackend::decode_loop(const GenerateRequest & req, const DaemonIO &
             // Draft k tokens by chaining the MTP layer.
             const auto td0 = std::chrono::steady_clock::now();
             std::vector<int32_t> dr((size_t) k);
+            std::vector<std::vector<std::pair<float, int>>> draft_dists;
+            std::vector<int32_t> draft_top_ids;
+            std::vector<float> draft_top_vals;
+            std::vector<int32_t> draft_hist;
+            if (use_stochastic_spec) {
+                draft_dists.resize((size_t) k);
+                if (!no_penalties) {
+                    const size_t keep = (size_t) std::max(0, sampler_.rep_window);
+                    const size_t from = result.tokens.size() > keep ? result.tokens.size() - keep : 0;
+                    draft_hist.assign(result.tokens.begin() + (std::ptrdiff_t) from, result.tokens.end());
+                }
+            }
             std::vector<float> cur_hidden = pending_h_;
             std::vector<float> cur_embed((size_t) w_.n_embd), d_hidden, d_logits;
             int32_t feed = next_tok;
@@ -565,7 +593,11 @@ bool NemochonkBackend::decode_loop(const GenerateRequest & req, const DaemonIO &
                 if (!w_.embedder.embed(&feed, 1, cur_embed.data()) ||
                     !nemochonk_mtp_draft(backend_, expert_backend_, draft_sched_, w_, cache_,
                                          pos + i, cur_embed.data(), cur_hidden.data(),
-                                         best_tok, d_hidden, mtp_debug ? &d_logits : nullptr)) {
+                                         best_tok, d_hidden,
+                                         (mtp_debug || (use_stochastic_spec && !draft_use_topk)) ? &d_logits : nullptr,
+                                         draft_use_topk ? kSpecTopK : 0,
+                                         draft_use_topk ? &draft_top_ids : nullptr,
+                                         draft_use_topk ? &draft_top_vals : nullptr)) {
                     draft_ok = false;
                     break;
                 }
@@ -581,8 +613,26 @@ bool NemochonkBackend::decode_loop(const GenerateRequest & req, const DaemonIO &
                     std::fprintf(stderr, "[mtp-debug] draft i=0 argmax=%d best=%.3f lo=%.3f hi=%.3f bad=%zu h0=%.4f h1=%.4f\n",
                                  best_tok, d_logits[(size_t) best_tok], lo, hi, bad, d_hidden[0], d_hidden[1]);
                 }
-                dr[(size_t) i] = best_tok;
-                feed = best_tok;
+                if (use_stochastic_spec) {
+                    auto & q_dist = draft_dists[(size_t) i];
+                    bool ok_q = false;
+                    if (draft_use_topk && !draft_top_ids.empty()) {
+                        ok_q = topk_sampler_distribution(draft_top_vals.data(), draft_top_ids.data(),
+                                                         (int) draft_top_ids.size(), kSpecTopK, false,
+                                                         vocab, sampler_, /*require_exact=*/false, q_dist);
+                    } else if ((int) d_logits.size() == vocab) {
+                        sampler_distribution(d_logits.data(), vocab, sampler_, draft_hist, q_dist);
+                        ok_q = !q_dist.empty();
+                    }
+                    const int32_t chosen = ok_q ? sampler_draw(q_dist, unif(sampler_rng_)) : best_tok;
+                    if (!ok_q) { q_dist.clear(); q_dist.push_back({1.0f, chosen}); }
+                    dr[(size_t) i] = chosen;
+                    feed = chosen;
+                    if (!no_penalties) draft_hist.push_back(chosen);
+                } else {
+                    dr[(size_t) i] = best_tok;
+                    feed = best_tok;
+                }
                 cur_hidden.swap(d_hidden);
             }
             draft_s += seconds_since(td0);
@@ -601,11 +651,19 @@ bool NemochonkBackend::decode_loop(const GenerateRequest & req, const DaemonIO &
                 return fail_decode(GenerateErrorCode::DecodeFailed, "embedding failed");
             }
             std::vector<float> v_logits, v_hidden;
+            std::vector<int32_t> target_top_ids;
+            std::vector<float> target_top_vals;
             ggml_tensor * logits_t = nullptr;
+            ggml_tensor * logits_e_t = nullptr;
             const auto tvf0 = std::chrono::steady_clock::now();
             if (!nemochonk_graph_forward_ex(backend_, expert_backend_, sched_, w_, cache_,
                                             pos, T, v_embed.data(), true, true, true,
-                                            v_logits, v_hidden, !mtp_debug, &logits_t)) {
+                                            v_logits, v_hidden,
+                                            !mtp_debug && !target_use_topk,
+                                            &logits_t, nullptr, &logits_e_t,
+                                            target_use_topk ? kSpecTopK : 0,
+                                            target_use_topk ? &target_top_ids : nullptr,
+                                            target_use_topk ? &target_top_vals : nullptr)) {
                 return fail_decode(GenerateErrorCode::DecodeFailed, luce_last_error());
             }
             verify_s += seconds_since(tvf0);
@@ -633,56 +691,127 @@ bool NemochonkBackend::decode_loop(const GenerateRequest & req, const DaemonIO &
             bool broke_early = false;
             std::vector<float> lazy_row;
             const float * last_row_ptr = nullptr;
+            int last_row_idx = -1;
             auto fetch_row = [&](int r) -> const float * {
+                last_row_idx = r;
                 if (logits_t) {
                     lazy_row.resize((size_t) vocab);
-                    ggml_backend_tensor_get(logits_t, lazy_row.data(),
-                        (size_t) r * (size_t) vocab * sizeof(float),
-                        (size_t) vocab * sizeof(float));
-                    return lazy_row.data();
+                    if (logits_e_t) {
+                        const size_t vt_n = (size_t) w_.vocab_target;
+                        const size_t ve_n = (size_t) w_.vocab_expert;
+                        ggml_backend_tensor_get(logits_t, lazy_row.data(),
+                            (size_t) r * vt_n * sizeof(float), vt_n * sizeof(float));
+                        ggml_backend_tensor_get(logits_e_t, lazy_row.data() + vt_n,
+                            (size_t) r * ve_n * sizeof(float), ve_n * sizeof(float));
+                    } else {
+                        ggml_backend_tensor_get(logits_t, lazy_row.data(),
+                            (size_t) r * (size_t) vocab * sizeof(float),
+                            (size_t) vocab * sizeof(float));
+                    }
+                    last_row_ptr = lazy_row.data();
+                    return last_row_ptr;
                 }
-                return v_logits.data() + (size_t) r * vocab;
+                last_row_ptr = v_logits.data() + (size_t) r * vocab;
+                return last_row_ptr;
             };
-            for (int i = 0; i < k; ++i) {
-                const float * row = fetch_row(i);
-                last_row_ptr = row;
-                const auto ts0 = std::chrono::steady_clock::now();
-                int32_t s = sample_logits(row, vocab, sampler_, result.tokens, sampler_rng_);
-                s = budget.apply(s).token;
-                if (prof) sample_ms += seconds_since(ts0) * 1e3;
-                if (mtp_debug && debug_rounds <= 6) {
-                    std::fprintf(stderr, "[mtp-debug]   i=%d draft=%d sample=%d\n",
-                                 i, dr[(size_t) i], s);
-                }
-                if (s == dr[(size_t) i]) {
+            if (use_stochastic_spec) {
+                const bool has_target_top = target_use_topk && !target_top_ids.empty();
+                const bool has_exp_top = has_target_top && (logits_e_t != nullptr);
+                const int target_top_stride = has_exp_top ? 2 * kSpecTopK : kSpecTopK;
+                std::vector<std::pair<float, int>> p_dist;
+                auto build_target_dist = [&](int r) {
+                    if (has_target_top &&
+                        topk_sampler_distribution(
+                            target_top_vals.data() + (size_t) r * (size_t) target_top_stride,
+                            target_top_ids.data() + (size_t) r * (size_t) target_top_stride,
+                            target_top_stride, kSpecTopK, has_exp_top,
+                            vocab, sampler_, /*require_exact=*/true, p_dist)) {
+                        return;
+                    }
+                    const float * row = fetch_row(r);
+                    sampler_distribution(row, vocab, sampler_, result.tokens, p_dist);
+                };
+                for (int i = 0; i < k; ++i) {
+                    const auto ts0 = std::chrono::steady_clock::now();
+                    build_target_dist(i);
+                    int32_t s = -1;
+                    const bool keep = !p_dist.empty() &&
+                        stochastic_spec_accept_or_residual(
+                            dr[(size_t) i], p_dist, draft_dists[(size_t) i], vocab, sampler_rng_, s);
+                    if (s < 0) {
+                        s = sample_logits(fetch_row(i), vocab, sampler_, result.tokens, sampler_rng_);
+                    }
+                    s = budget.apply(s).token;
+                    if (prof) sample_ms += seconds_since(ts0) * 1e3;
                     final_tok = s;
                     j = i;
-                    ++acc_this;
+                    if (keep && s == dr[(size_t) i]) {
+                        ++acc_this;
+                        const bool c = emit_commit(s);
+                        if (cancelled) return fail_decode(GenerateErrorCode::Cancelled, "cancelled during decode");
+                        if (!c) { cont = false; broke_early = true; break; }
+                        continue;
+                    }
                     const bool c = emit_commit(s);
                     if (cancelled) return fail_decode(GenerateErrorCode::Cancelled, "cancelled during decode");
-                    if (!c) { cont = false; broke_early = true; break; }
-                    continue;
+                    cont = c;
+                    broke_early = true;
+                    break;
                 }
-                final_tok = s;
-                j = i;
-                const bool c = emit_commit(s);
-                if (cancelled) return fail_decode(GenerateErrorCode::Cancelled, "cancelled during decode");
-                cont = c;
-                broke_early = true;
-                break;
-            }
-            if (!broke_early) {
-                const float * row = fetch_row(k);
-                last_row_ptr = row;
-                const auto ts0 = std::chrono::steady_clock::now();
-                int32_t s = sample_logits(row, vocab, sampler_, result.tokens, sampler_rng_);
-                s = budget.apply(s).token;
-                if (prof) sample_ms += seconds_since(ts0) * 1e3;
-                final_tok = s;
-                j = k;
-                const bool c = emit_commit(s);
-                if (cancelled) return fail_decode(GenerateErrorCode::Cancelled, "cancelled during decode");
-                cont = c;
+                if (!broke_early) {
+                    const auto ts0 = std::chrono::steady_clock::now();
+                    build_target_dist(k);
+                    int32_t s = !p_dist.empty()
+                        ? sampler_draw(p_dist, unif(sampler_rng_))
+                        : sample_logits(fetch_row(k), vocab, sampler_, result.tokens, sampler_rng_);
+                    s = budget.apply(s).token;
+                    if (prof) sample_ms += seconds_since(ts0) * 1e3;
+                    final_tok = s;
+                    j = k;
+                    const bool c = emit_commit(s);
+                    if (cancelled) return fail_decode(GenerateErrorCode::Cancelled, "cancelled during decode");
+                    cont = c;
+                }
+            } else {
+                for (int i = 0; i < k; ++i) {
+                    const float * row = fetch_row(i);
+                    const auto ts0 = std::chrono::steady_clock::now();
+                    int32_t s = sample_logits(row, vocab, sampler_, result.tokens, sampler_rng_);
+                    s = budget.apply(s).token;
+                    if (prof) sample_ms += seconds_since(ts0) * 1e3;
+                    if (mtp_debug && debug_rounds <= 6) {
+                        std::fprintf(stderr, "[mtp-debug]   i=%d draft=%d sample=%d\n",
+                                     i, dr[(size_t) i], s);
+                    }
+                    if (s == dr[(size_t) i]) {
+                        final_tok = s;
+                        j = i;
+                        ++acc_this;
+                        const bool c = emit_commit(s);
+                        if (cancelled) return fail_decode(GenerateErrorCode::Cancelled, "cancelled during decode");
+                        if (!c) { cont = false; broke_early = true; break; }
+                        continue;
+                    }
+                    final_tok = s;
+                    j = i;
+                    const bool c = emit_commit(s);
+                    if (cancelled) return fail_decode(GenerateErrorCode::Cancelled, "cancelled during decode");
+                    cont = c;
+                    broke_early = true;
+                    break;
+                }
+                if (!broke_early) {
+                    const float * row = fetch_row(k);
+                    const auto ts0 = std::chrono::steady_clock::now();
+                    int32_t s = sample_logits(row, vocab, sampler_, result.tokens, sampler_rng_);
+                    s = budget.apply(s).token;
+                    if (prof) sample_ms += seconds_since(ts0) * 1e3;
+                    final_tok = s;
+                    j = k;
+                    const bool c = emit_commit(s);
+                    if (cancelled) return fail_decode(GenerateErrorCode::Cancelled, "cancelled during decode");
+                    cont = c;
+                }
             }
             accepted_total += acc_this;
             accept_s += seconds_since(tacc0);
@@ -714,7 +843,12 @@ bool NemochonkBackend::decode_loop(const GenerateRequest & req, const DaemonIO &
             catchup_s += seconds_since(tcatch0);
 
             cache_.cur_pos = pos + retained;
-            last_logits_.assign(last_row_ptr, last_row_ptr + vocab);
+            if (!cont && last_row_idx != j) {
+                fetch_row(j);
+            }
+            if (last_row_ptr && last_row_idx == j) {
+                last_logits_.assign(last_row_ptr, last_row_ptr + vocab);
+            }
             pending_h_.assign(v_hidden.begin() + (size_t) j * w_.n_embd,
                               v_hidden.begin() + (size_t) (j + 1) * w_.n_embd);
             last_tok_ = vt[(size_t) j];

@@ -610,3 +610,197 @@ TEST_CASE(SampledVerifyFixture, constrained_greedy_matches_constrained_ar) {
                            /*walk_grammar_off_by_one=*/true) !=
            generate_greedy_ar(target, sampler, prompt, kTokens)));
 }
+
+TEST_CASE(SampledVerifyFixture, topk_sampler_distribution_matches_exact_sampler_distribution) {
+    constexpr int V = 128;
+    constexpr int KTop = 32;
+    std::mt19937_64 rng(99);
+    std::normal_distribution<float> norm(0.0f, 3.0f);
+
+    auto compare_dist = [](const std::vector<std::pair<float, int>> & a,
+                           const std::vector<std::pair<float, int>> & b) {
+        std::vector<float> pa(V, 0.0f), pb(V, 0.0f);
+        for (const auto & e : a) pa[(size_t) e.second] += e.first;
+        for (const auto & e : b) pb[(size_t) e.second] += e.first;
+        float max_diff = 0.0f;
+        for (int i = 0; i < V; ++i) {
+            max_diff = std::max(max_diff, std::fabs(pa[(size_t) i] - pb[(size_t) i]));
+        }
+        return max_diff;
+    };
+
+    for (int trial = 0; trial < 20; ++trial) {
+        std::vector<float> logits(V);
+        for (float & x : logits) x = norm(rng);
+        // Extract exact top-KTop in shuffled order (simulating unsorted GPU top_k).
+        std::vector<std::pair<float, int32_t>> ranked(V);
+        for (int i = 0; i < V; ++i) ranked[(size_t) i] = {logits[(size_t) i], i};
+        std::partial_sort(ranked.begin(), ranked.begin() + KTop, ranked.end(),
+                          [](const auto & a, const auto & b) {
+                              return a.first > b.first || (a.first == b.first && a.second < b.second);
+                          });
+        std::vector<float> vals(KTop);
+        std::vector<int32_t> ids(KTop);
+        for (int i = 0; i < KTop; ++i) {
+            const int idx = (i * 7 + trial) % KTop;
+            vals[(size_t) idx] = ranked[(size_t) i].first;
+            ids[(size_t) idx]  = ranked[(size_t) i].second;
+        }
+
+        // Case 1: top_k + top_p exact match.
+        {
+            SamplerCfg cfg;
+            cfg.temp = 0.8f;
+            cfg.top_k = 20;
+            cfg.top_p = 0.9f;
+            std::vector<std::pair<float, int>> exact_d, fast_d;
+            sampler_distribution(logits.data(), V, cfg, nullptr, 0, exact_d);
+            CHECK(topk_sampler_distribution(vals.data(), ids.data(), KTop, KTop, false,
+                                            V, cfg, /*require_exact=*/true, fast_d));
+            CHECK(compare_dist(exact_d, fast_d) < 1e-5f);
+        }
+
+        // Case 2: min_p only (boost top logit so min_p threshold clears floor).
+        {
+            std::vector<float> peaked = logits;
+            peaked[(size_t) ranked[0].second] = 20.0f;
+            std::vector<float> pvals = vals;
+            for (int i = 0; i < KTop; ++i) {
+                if (ids[(size_t) i] == ranked[0].second) pvals[(size_t) i] = 20.0f;
+            }
+            SamplerCfg cfg;
+            cfg.temp = 1.0f;
+            cfg.min_p = 0.05f;
+            std::vector<std::pair<float, int>> exact_d, fast_d;
+            sampler_distribution(peaked.data(), V, cfg, nullptr, 0, exact_d);
+            CHECK(topk_sampler_distribution(pvals.data(), ids.data(), KTop, KTop, false,
+                                            V, cfg, /*require_exact=*/true, fast_d));
+            CHECK(compare_dist(exact_d, fast_d) < 1e-5f);
+        }
+
+        // Case 3: split target+expert top-k (2 shards of KTop/2 each).
+        {
+            constexpr int Half = V / 2;
+            constexpr int KS = 16;
+            std::vector<std::pair<float, int32_t>> r0(Half), r1(Half);
+            for (int i = 0; i < Half; ++i) {
+                r0[(size_t) i] = {logits[(size_t) i], i};
+                r1[(size_t) i] = {logits[(size_t) (Half + i)], Half + i};
+            }
+            auto cmp = [](const auto & a, const auto & b) {
+                return a.first > b.first || (a.first == b.first && a.second < b.second);
+            };
+            std::partial_sort(r0.begin(), r0.begin() + KS, r0.end(), cmp);
+            std::partial_sort(r1.begin(), r1.begin() + KS, r1.end(), cmp);
+            std::vector<float> svals(2 * KS);
+            std::vector<int32_t> sids(2 * KS);
+            for (int i = 0; i < KS; ++i) {
+                svals[(size_t) i]      = r0[(size_t) i].first;
+                sids[(size_t) i]       = r0[(size_t) i].second;
+                svals[(size_t) (KS+i)] = r1[(size_t) i].first;
+                sids[(size_t) (KS+i)]  = r1[(size_t) i].second;
+            }
+            SamplerCfg cfg;
+            cfg.temp = 1.0f;
+            cfg.top_k = 10;
+            cfg.top_p = 0.95f;
+            std::vector<std::pair<float, int>> exact_d, fast_d;
+            sampler_distribution(logits.data(), V, cfg, nullptr, 0, exact_d);
+            if (topk_sampler_distribution(svals.data(), sids.data(), 2 * KS, KS, true,
+                                          V, cfg, /*require_exact=*/true, fast_d)) {
+                CHECK(compare_dist(exact_d, fast_d) < 1e-5f);
+            }
+        }
+    }
+
+    // Boundary safety checks: tie at floor, duplicate id, and top_k >= n_cand must return false when require_exact.
+    {
+        float vals[4] = {5.0f, 3.0f, 1.0f, 1.0f};
+        int32_t ids[4] = {0, 1, 2, 3};
+        SamplerCfg cfg;
+        cfg.temp = 1.0f;
+        cfg.top_k = 3; // 3rd entry equals floor (1.0f) -> unsafe tie!
+        std::vector<std::pair<float, int>> out;
+        CHECK(!topk_sampler_distribution(vals, ids, 4, 4, false, V, cfg, true, out));
+        cfg.top_k = 2; // 2nd entry (3.0f) > floor (1.0f) -> safe!
+        CHECK(topk_sampler_distribution(vals, ids, 4, 4, false, V, cfg, true, out));
+        // Duplicate ID must be rejected even when require_exact is false.
+        int32_t dup_ids[4] = {0, 1, 1, 3};
+        CHECK(!topk_sampler_distribution(vals, dup_ids, 4, 4, false, V, cfg, false, out));
+    }
+}
+
+TEST_CASE(SampledVerifyFixture, stochastic_spec_coupling_preserves_exact_target_marginal) {
+    // Verify Leviathan/Chen accept-or-residual reproduces target distribution p
+    // identically across matched, mismatched, temperature-skewed, and disjoint-support q,
+    // and strictly raises acceptance over 1-hot greedy drafting.
+    const std::vector<std::pair<float, int>> p = {
+        {0.40f, 0}, {0.25f, 1}, {0.15f, 2}, {0.10f, 3}, {0.06f, 4}, {0.04f, 5}
+    };
+    const std::vector<std::vector<std::pair<float, int>>> qs = {
+        // 1. Exact match q == p (acceptance should be 100%)
+        p,
+        // 2. Realistic slightly off drafter
+        {{0.32f, 0}, {0.30f, 1}, {0.12f, 2}, {0.14f, 3}, {0.08f, 4}, {0.04f, 5}},
+        // 3. Truncated / support-mismatched drafter (includes token 6 outside p, omits token 5)
+        {{0.50f, 0}, {0.20f, 1}, {0.10f, 2}, {0.20f, 6}},
+        // 4. 1-hot greedy drafter (argmax = token 0 -> acceptance = p(0) = 0.40)
+        {{1.0f, 0}},
+    };
+
+    constexpr int kVocabTest = 8;
+    constexpr int kDraws = 250000;
+    std::mt19937_64 rng(20261227);
+    std::uniform_real_distribution<double> u01(0.0, 1.0);
+
+    double acc_rates[4] = {};
+    for (size_t qi = 0; qi < qs.size(); ++qi) {
+        const auto & q = qs[qi];
+        std::vector<int> counts(kVocabTest, 0);
+        int accepted = 0;
+        for (int n = 0; n < kDraws; ++n) {
+            const int32_t d = sampler_draw(q, u01(rng));
+            int32_t tok = -1;
+            if (stochastic_spec_accept_or_residual(d, p, q, kVocabTest, rng, tok)) {
+                ++accepted;
+            }
+            CHECK(tok >= 0 && tok < kVocabTest);
+            ++counts[(size_t) tok];
+        }
+        acc_rates[qi] = (double) accepted / (double) kDraws;
+        std::vector<double> p_ref(kVocabTest, 0.0);
+        for (const auto & e : p) p_ref[(size_t) e.second] = e.first;
+        double tv = 0.0;
+        for (int v = 0; v < kVocabTest; ++v) {
+            const double emp = (double) counts[(size_t) v] / (double) kDraws;
+            tv += 0.5 * std::fabs(emp - p_ref[(size_t) v]);
+        }
+        CHECK(tv < 0.005);
+        // Token 6 has p(6) == 0 -> must NEVER be emitted even when q(6) == 0.20!
+        CHECK(counts[6] == 0);
+    }
+    CHECK(acc_rates[0] > 0.999);
+    CHECK(acc_rates[1] > acc_rates[3] + 0.40); // realistic q beats 1-hot greedy (0.40) by > +40pp
+    CHECK(std::fabs(acc_rates[3] - 0.40) < 0.01);
+
+    // Eligibility guard: unseeded temp > 0 without grammar or effective greedy.
+    {
+        SamplerCfg cfg;
+        cfg.temp = 0.8f;
+        CHECK(stochastic_spec_eligible(cfg));
+        cfg.seed = 42;
+        CHECK(!stochastic_spec_eligible(cfg));
+        cfg.seed = 0;
+        cfg.has_seed = true;
+        CHECK(!stochastic_spec_eligible(cfg));
+        cfg.has_seed = false;
+        cfg.temp = 0.0f;
+        CHECK(!stochastic_spec_eligible(cfg));
+        cfg.temp = 0.8f;
+        cfg.top_k = 1;
+        CHECK(!stochastic_spec_eligible(cfg));
+        cfg.top_k = 20;
+        cfg.constraint = alternating_grammar();
+        CHECK(!stochastic_spec_eligible(cfg));
+    }
+}

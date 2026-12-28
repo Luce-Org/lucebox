@@ -940,7 +940,10 @@ bool MuseGlimmerBackend::park(ParkTarget target) {
         if (!parked_) {
             snapshot_flush_deferred();
             clear_step_graphs();
-            if (batch_engine_) batch_engine_->release_target_graphs();
+            if (batch_engine_) {
+                batch_engine_->unpin_all_gpu_prefixes();
+                batch_engine_->release_target_graphs();
+            }
             vision_.reset();
             for (ggml_backend_buffer_t & b : w_.shard_bufs) {
                 if (b) {

@@ -55,6 +55,20 @@ static void free_dspark_workspace(Inkling2DSparkWorkspace & ws, ggml_backend_t t
         ds.gf_draft = nullptr;
         ds.draft_built = false;
     }
+    for (auto & ss : ws.stoch_slots) {
+        for (auto & sg : ss.steps) {
+            if (sg.alloc) { ggml_gallocr_free(sg.alloc); sg.alloc = nullptr; }
+            if (sg.ctx)   { retire_cuda_graph_arena(target_backend, sg.ctx, nullptr, 0); ggml_free(sg.ctx); sg.ctx = nullptr; }
+            sg.gf = nullptr; sg.prev_tok = nullptr; sg.base_ref = nullptr; sg.ctx_ref = nullptr; sg.cands = nullptr;
+        }
+        if (ss.buf_state) { ggml_backend_buffer_free(ss.buf_state); ss.buf_state = nullptr; }
+        if (ss.ctx_state) { ggml_free(ss.ctx_state); ss.ctx_state = nullptr; }
+        ss.state_buf[0] = nullptr; ss.state_buf[1] = nullptr;
+        if (ss.alloc_pref) { ggml_gallocr_free(ss.alloc_pref); ss.alloc_pref = nullptr; }
+        if (ss.ctx_pref)   { retire_cuda_graph_arena(target_backend, ss.ctx_pref, nullptr, 0); ggml_free(ss.ctx_pref); ss.ctx_pref = nullptr; }
+        ss.gf_pref = nullptr; ss.base_logits = nullptr; ss.rnn_ctx = nullptr;
+        ss.kv_span = 0; ss.n_spec = 0; ss.temp = 0.0f; ss.built = false;
+    }
     if (ws.alloc_rb)    { ggml_gallocr_free(ws.alloc_rb); ws.alloc_rb = nullptr; }
     if (ws.ctx_rb)      { retire_cuda_graph_arena(target_backend, ws.ctx_rb, nullptr, 0); ggml_free(ws.ctx_rb); ws.ctx_rb = nullptr; }
     ws.gf_rb = nullptr;

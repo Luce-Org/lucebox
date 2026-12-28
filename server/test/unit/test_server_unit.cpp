@@ -8,6 +8,7 @@
 
 #include "CppUnitTestFramework.hpp"
 #include "scoped_env.h"
+#include <cstdint>
 #include <fstream>
 
 #include "server/admit_timing.h"
@@ -1097,7 +1098,8 @@ static std::string write_pflash_bpe_tokenizer_fixture(
         const std::vector<std::string> & control_tokens =
             {"<|im_start|>", "<|im_end|>"},
         const std::vector<std::string> & user_defined_tokens = {},
-        const char * pre = "qwen35") {
+        const char * pre = "qwen35",
+        const std::vector<std::string> & merges = {}) {
     std::vector<std::string> tokens = control_tokens;
     std::vector<uint32_t> types(tokens.size(), 3);
     tokens.insert(tokens.end(), user_defined_tokens.begin(), user_defined_tokens.end());
@@ -1122,6 +1124,12 @@ static std::string write_pflash_bpe_tokenizer_fixture(
     gguf_set_val_str(g, "tokenizer.ggml.pre", pre);
     gguf_set_val_u32(g, "tokenizer.ggml.bos_token_id", 0);
     gguf_set_val_u32(g, "tokenizer.ggml.eos_token_id", 1);
+    std::vector<const char *> merge_ptrs;
+    for (const auto & merge : merges) merge_ptrs.push_back(merge.c_str());
+    if (!merges.empty()) {
+        gguf_set_arr_str(g, "tokenizer.ggml.merges", merge_ptrs.data(),
+                         (int32_t) merge_ptrs.size());
+    }
     // A case may build several (test_tmp_path is per process).
     static int fixture_serial = 0;
     const std::string path = test_tmp_path((
@@ -1178,6 +1186,98 @@ static std::string write_muse_marker_tokenizer_fixture() {
     gguf_write_to_file(g, path.c_str(), /*only_meta=*/false);
     gguf_free(g);
     return path;
+}
+
+// BPE joins the adjacent pair with the lowest merge rank, the leftmost one
+// first among equals, until no listed pair is left. The encoder has to give
+// exactly that for every input, however it finds the pair.
+TEST_CASE(ServerUnitFixture, test_tokenizer_bpe_merges_lowest_rank_leftmost_first) {
+    // Ranks chosen so merges compete: "b c" outranks "a b" inside "a b c",
+    // and "aa a" and "a aa" overlap in a run of a.
+    const std::vector<std::string> merges = {
+        "a a", "b c", "a b", "aa a", "c a", "bc bc", "ab c", "a aa", "ca b",
+        "aaa aa", "c c", "cc ab", "bcbc a", "b b", "aa bb", "c bb", "ab ab",
+    };
+    std::vector<std::string> vocab;
+    for (const auto & merge : merges) {
+        vocab.push_back(merge.substr(0, merge.find(' ')) + merge.substr(merge.find(' ') + 1));
+    }
+    const std::string path = write_pflash_bpe_tokenizer_fixture(
+        vocab, "abc", {"<|im_start|>", "<|im_end|>"}, {}, "qwen35", merges);
+    Tokenizer tok;
+    TEST_ASSERT(tok.load_from_gguf(path.c_str()));
+    unlink(path.c_str());
+
+    std::unordered_map<std::string, int> rank;
+    for (size_t i = 0; i < merges.size(); ++i) rank[merges[i]] = (int) i;
+    const auto reference = [&](const std::string & text) {
+        std::vector<std::string> symbols;
+        for (char ch : text) symbols.push_back(std::string(1, ch));
+        for (;;) {
+            int best = INT_MAX;
+            size_t at = SIZE_MAX;
+            for (size_t i = 0; i + 1 < symbols.size(); ++i) {
+                const auto it = rank.find(symbols[i] + " " + symbols[i + 1]);
+                if (it != rank.end() && it->second < best) {
+                    best = it->second;
+                    at = i;
+                }
+            }
+            if (at == SIZE_MAX) return symbols;
+            symbols[at] += symbols[at + 1];
+            symbols.erase(symbols.begin() + (long) at + 1);
+        }
+    };
+    const auto encoded = [&](const std::string & text) {
+        std::vector<std::string> pieces;
+        for (int32_t id : tok.encode(text)) pieces.push_back(tok.decode({id}));
+        return pieces;
+    };
+
+    TEST_ASSERT((encoded("abcabc") == std::vector<std::string>{"a", "bc", "a", "bc"}));
+    TEST_ASSERT((encoded("aaaaaaa") == std::vector<std::string>{"aa", "aa", "aaa"}));
+    uint32_t state = 12345;
+    const auto next = [&]() {
+        state = state * 1664525u + 1013904223u;
+        return state >> 8;
+    };
+    for (int round = 0; round < 4000; ++round) {
+        // Two letters often, so long runs of one pair show up as well.
+        const uint32_t letters = round % 3 == 0 ? 2 : 3;
+        std::string text(6 + next() % 60, 'a');
+        for (char & ch : text) ch = (char) ('a' + next() % letters);
+        if (encoded(text) != reference(text)) {
+            TEST_ASSERT_MSG(false, ("BPE merge order differs for " + text).c_str());
+        }
+    }
+}
+
+// One piece has no length limit: a line of base64, a sequence of bases or a
+// ruler of dashes is a single run for the pre-tokenizer. Rescanning the
+// piece after each merge made that quadratic, minutes for 100 KB.
+TEST_CASE(ServerUnitFixture, test_tokenizer_bpe_long_piece_is_not_quadratic) {
+    const std::string path = write_pflash_bpe_tokenizer_fixture(
+        {"aa", "aaaa", "aaaaaaaa", "ac", "gt", "acgt"}, "acgt",
+        {"<|im_start|>", "<|im_end|>"}, {}, "qwen35",
+        {"a a", "aa aa", "aaaa aaaa", "a c", "g t", "ac gt"});
+    Tokenizer tok;
+    TEST_ASSERT(tok.load_from_gguf(path.c_str()));
+    unlink(path.c_str());
+    const int32_t a8 = tok.encode("aaaaaaaa").at(0);
+    const int32_t acgt = tok.encode("acgt").at(0);
+
+    const size_t n = 400000;
+    std::string bases;
+    for (size_t i = 0; i < n / 4; ++i) bases += "acgt";
+    const auto started = std::chrono::steady_clock::now();
+    const auto run = tok.encode(std::string(n, 'a'));
+    const auto sequence = tok.encode(bases);
+    const auto elapsed = std::chrono::steady_clock::now() - started;
+
+    TEST_ASSERT(run == std::vector<int32_t>(n / 8, a8));
+    TEST_ASSERT(sequence == std::vector<int32_t>(n / 4, acgt));
+    TEST_ASSERT_MSG(elapsed < std::chrono::seconds(60),
+                    "encoding one 400 KB piece took over a minute");
 }
 
 // \s*[\r\n]+ backtracks to the last newline of a whitespace run, so HF splits
@@ -8128,6 +8228,17 @@ TEST_CASE(ServerUnitFixture, test_sampler_defaults_no_thinking_applied_when_thin
     TEST_ASSERT(std::fabs(sampler.rep_pen - 1.0f) < 0.001f);
 }
 
+TEST_CASE(ServerUnitFixture, test_non_boolean_enable_thinking_ignored) {
+    const ServerConfig config = qwen4exp_dual_sampling_config();
+    for (const json & bad : {json("yes"), json(nullptr), json(1)}) {
+        const json body = {
+            {"chat_template_kwargs", {{"enable_thinking", bad}}},
+        };
+        const SamplerCfg sampler = resolve_request_sampler(body, config);
+        TEST_ASSERT(std::fabs(sampler.temp - 1.0f) < 0.001f);
+    }
+}
+
 TEST_CASE(ServerUnitFixture, test_null_sampler_fields_use_thinking_mode_defaults) {
     const ServerConfig config = qwen4exp_dual_sampling_config();
     const json body = {
@@ -8294,6 +8405,45 @@ TEST_CASE(ServerUnitFixture, test_max_output_alias_precedence_ignores_shadowed_i
     TEST_ASSERT(
         resolve_max_output_tokens({{"max_output_tokens", 200}}, 400) == 200);
     TEST_ASSERT(resolve_max_output_tokens(json::object(), 400) == 400);
+
+    // Explicit null fields represent unset optional fields (the OpenAI API
+    // default) and must fall back to the default or lower-priority aliases.
+    TEST_ASSERT(
+        resolve_max_output_tokens({{"max_tokens", nullptr}}, 400) == 400);
+    TEST_ASSERT(
+        resolve_max_output_tokens({{"max_output_tokens", nullptr}}, 400) == 400);
+    TEST_ASSERT(
+        resolve_max_output_tokens({{"max_completion_tokens", nullptr}}, 400) == 400);
+    TEST_ASSERT(
+        resolve_max_output_tokens({{"max_tokens", nullptr},
+                                   {"max_output_tokens", nullptr},
+                                   {"max_completion_tokens", nullptr}}, 400) == 400);
+    TEST_ASSERT(
+        resolve_max_output_tokens({{"max_tokens", nullptr},
+                                   {"max_completion_tokens", 256}}, 400) == 256);
+    TEST_ASSERT(
+        resolve_max_output_tokens({{"max_tokens", nullptr},
+                                   {"max_output_tokens", 250},
+                                   {"max_completion_tokens", 500}}, 400) == 250);
+
+    // Unshadowed invalid types on selected aliases must throw json::type_error.
+    bool threw = false;
+    try {
+        resolve_max_output_tokens({{"max_tokens", "invalid"}}, 400);
+    } catch (const json::type_error &) {
+        threw = true;
+    }
+    TEST_ASSERT(threw);
+
+    threw = false;
+    try {
+        resolve_max_output_tokens({{"max_tokens", nullptr},
+                                   {"max_completion_tokens", "invalid"}}, 400);
+    } catch (const json::type_error &) {
+        threw = true;
+    }
+    TEST_ASSERT(threw);
+
     // "Unlimited" sentinels from clients such as PocketPal must fall back
     // to the default rather than yielding a zero-token budget.
     TEST_ASSERT(
@@ -8306,6 +8456,52 @@ TEST_CASE(ServerUnitFixture, test_max_output_alias_precedence_ignores_shadowed_i
         resolve_max_output_tokens({{"max_output_tokens", -1}}, 400) == 400);
     TEST_ASSERT(
         resolve_max_output_tokens({{"max_completion_tokens", 8}}, 400) == 8);
+
+    // Boundary checks: INT_MAX, signed and unsigned values exceeding INT_MAX clamp safely.
+    TEST_ASSERT(
+        resolve_max_output_tokens({{"max_tokens", std::numeric_limits<int>::max()}}, 400) ==
+        std::numeric_limits<int>::max());
+    TEST_ASSERT(
+        resolve_max_output_tokens({{"max_tokens", 3000000000LL}}, 400) ==
+        std::numeric_limits<int>::max());
+    TEST_ASSERT(
+        resolve_max_output_tokens(
+            {{"max_tokens", static_cast<std::uint64_t>(std::numeric_limits<int>::max()) + 1ULL}}, 400) ==
+        std::numeric_limits<int>::max());
+
+    // Floating-point inputs: integral values within range convert safely,
+    // values exceeding INT_MAX clamp without overflow, non-positive values fall back
+    // to default, and positive fractional or non-finite values throw json::type_error.
+    TEST_ASSERT(
+        resolve_max_output_tokens({{"max_tokens", 1e100}}, 400) ==
+        std::numeric_limits<int>::max());
+    TEST_ASSERT(
+        resolve_max_output_tokens({{"max_tokens", 3000000000.0}}, 400) ==
+        std::numeric_limits<int>::max());
+    TEST_ASSERT(
+        resolve_max_output_tokens({{"max_tokens", 2048.0}}, 400) == 2048);
+    TEST_ASSERT(
+        resolve_max_output_tokens({{"max_tokens", 0.0}}, 400) == 400);
+    TEST_ASSERT(
+        resolve_max_output_tokens({{"max_tokens", -1.0}}, 400) == 400);
+
+    threw = false;
+    try {
+        resolve_max_output_tokens({{"max_tokens", 1.5}}, 400);
+    } catch (const json::type_error &) {
+        threw = true;
+    }
+    TEST_ASSERT(threw);
+
+    threw = false;
+    try {
+        json j;
+        j["max_tokens"] = std::numeric_limits<double>::infinity();
+        resolve_max_output_tokens(j, 400);
+    } catch (const json::type_error &) {
+        threw = true;
+    }
+    TEST_ASSERT(threw);
 }
 
 TEST_CASE(ServerUnitFixture, test_complex_max_tokens_ceiling_and_effort_tier_headroom) {
@@ -9273,6 +9469,41 @@ TEST_CASE(ServerUnitFixture, test_bailingmoe3_render_official_role_format) {
         "<role>SYSTEM</role>detailed thinking off<|role_end|>"
         "<role>HUMAN</role>Hello<|role_end|>"
         "<role>ASSISTANT</role>\n<think></think>");
+}
+
+// Chat Completions' "developer" role is the system role: the instructions a
+// client sends under it reach the model, first in the conversation or later.
+TEST_CASE(ServerUnitFixture, test_builtin_templates_render_developer_as_system) {
+    const std::string tools =
+        R"([{"type":"function","function":{"name":"weather","parameters":{"type":"object"}}}])";
+    for (ChatFormat format : {ChatFormat::LAGUNA, ChatFormat::BAILINGMOE3}) {
+        for (const std::string & tools_json : {std::string(), tools}) {
+            for (bool thinking : {false, true}) {
+                const auto render = [&](const char * role) {
+                    const std::vector<ChatMessage> msgs = {
+                        {role, "Answer only in French.", ""},
+                        {"user", "hi", ""},
+                        {"assistant", "Bonjour.", ""},
+                        {role, "From now on, answer in German.", ""},
+                        {"user", "and now?", ""},
+                    };
+                    return render_chat_template(msgs, format, /*add_generation_prompt=*/true,
+                                                thinking, tools_json);
+                };
+                const std::string as_developer = render("developer");
+                TEST_ASSERT_MSG(as_developer.find("Answer only in French.") != std::string::npos,
+                                as_developer.c_str());
+                TEST_ASSERT_MSG(as_developer.find("From now on, answer in German.") != std::string::npos,
+                                as_developer.c_str());
+                TEST_ASSERT_MSG(as_developer == render("system"), as_developer.c_str());
+            }
+        }
+    }
+    // Laguna has a default system prompt, which the client's replaces.
+    const std::string laguna = render_chat_template(
+        {{"developer", "Answer only in French.", ""}, {"user", "hi", ""}}, ChatFormat::LAGUNA,
+        /*add_generation_prompt=*/true, /*enable_thinking=*/false, "");
+    TEST_ASSERT_MSG(laguna.find("made by Poolside") == std::string::npos, laguna.c_str());
 }
 
 TEST_CASE(ServerUnitFixture, test_bailingmoe3_render_thinking_and_tools) {
@@ -10585,6 +10816,16 @@ TEST_CASE(ServerUnitFixture, test_validate_layer_split_weights_shape) {
     TEST_ASSERT(!validate_device_placement(placement, -1).empty());
 
     placement.layer_split_weights = {1.0, 2.0};
+    TEST_ASSERT(validate_device_placement(placement, -1).empty());
+
+    // Weights set before the device flag must be preserved, not cleared.
+    TEST_ASSERT(parse_placement_device_list("cuda:0,hip:0", placement));
+    TEST_ASSERT(placement.layer_split_weights.size() == 2);
+    TEST_ASSERT(placement.layer_split_weights[0] == 1.0);
+    TEST_ASSERT(placement.layer_split_weights[1] == 2.0);
+
+    TEST_ASSERT(parse_placement_device("cuda:0", placement));
+    TEST_ASSERT(placement.layer_split_weights.size() == 2);
     TEST_ASSERT(validate_device_placement(placement, -1).empty());
 }
 
@@ -28593,6 +28834,8 @@ TEST_CASE(ServerUnitFixture, test_scheduler_ready_waiter_wave_coalescing) {
 
 struct PrefixSnapshotEngine final : BatchEngine {
     int max_restorable_tokens = 0;
+    bool image_prefix_keys = false;
+    bool supports_image_prefix_keys() const override { return image_prefix_keys; }
     bool prefix_checkpoint_restorable(PrefixStoreRef ref) const override {
         return max_restorable_tokens <= 0 || ref.tokens <= max_restorable_tokens;
     }
@@ -28682,6 +28925,108 @@ TEST_CASE(ServerUnitFixture, test_vision_text_head_prefix_bound) {
         TEST_ASSERT(!vp2.plan.capture.valid());
     }
 
+    unlink(path.c_str());
+}
+
+TEST_CASE(ServerUnitFixture, test_image_prefix_key_cache_isolation_and_no_pin) {
+    const std::string path = write_deepseek_marker_tokenizer_fixture();
+    Tokenizer tokenizer;
+    TEST_ASSERT(tokenizer.load_from_gguf(path.c_str()));
+    const std::string dir = test_tmp_path("luce_test_image_prefix_key_cache").string();
+    rm_rf(dir);
+
+    auto backend = std::make_unique<DiskPayloadBackend>();
+    DiskPayloadBackend & raw_backend = *backend;
+    PrefixSnapshotEngine batch_engine;
+    batch_engine.image_prefix_keys = true;
+    TEST_ASSERT(batch_engine.supports_image_prefix_keys());
+
+    LuceEngine engine(std::move(backend));
+    ServerConfig cfg;
+    cfg.concurrent_prefix_cache = true;
+    cfg.disk_cache_dir = dir;
+    cfg.disk_cache_min_tokens = 1;
+    cfg.prefix_cache_cap = 8;
+    cfg.prefix_cache_max_bytes = 0;
+    HttpServer server(engine, tokenizer, cfg);
+    BackendCheckpoints checkpoints(raw_backend);
+    EngineCheckpoints engine_checkpoints(batch_engine, checkpoints);
+    KvCache & kv = SchedulerTestHarness::kv_cache(server);
+    kv.attach_engine(engine_checkpoints);
+    PrefixCache & pc = SchedulerTestHarness::prefix_cache(server);
+
+    // Shared text head (ends with the user marker, token 3: a boundary).
+    std::vector<int32_t> head(120, 10);
+    head.front() = 1;
+    head.back() = 3;
+    // Image keys end with the assistant marker (token 4: a boundary at the
+    // cut), so consider_pin reaches the synthetic-ID check on them.
+    std::vector<int32_t> key_a = head;
+    for (int i = 0; i < 8; ++i) key_a.push_back(-1001 - i);
+    key_a.push_back(42);
+    key_a.push_back(43);
+    key_a.push_back(4);
+    std::vector<int32_t> key_b = head;
+    for (int i = 0; i < 8; ++i) key_b.push_back(-2001 - i);
+    key_b.push_back(42);
+    key_b.push_back(43);
+    key_b.push_back(4);
+    // Pure-text control: identical shape, no negative IDs.
+    std::vector<int32_t> text_key = head;
+    text_key.push_back(42);
+    text_key.push_back(43);
+    text_key.push_back(4);
+
+    // Seed protected entries from a longer capturing prompt, so each entry
+    // has capture_len past its cut and a disk key: the setup consider_pin
+    // needs before the synthetic-ID check can matter.
+    auto seed = [&](int slot, const std::vector<int32_t> & key) {
+        std::vector<int32_t> full = key;
+        full.push_back(20);
+        full.push_back(4);
+        raw_backend.slots[slot] = DiskPayloadBackend::make((int)key.size());
+        pc.confirm_inline_snap(slot, (int)key.size(), full, /*protect=*/true,
+                               (int)key.size() * 16);
+        pc.set_disk_key(slot, (int)key.size());
+    };
+    seed(0, head);
+    seed(1, key_a);
+    seed(2, text_key);
+
+    // 1) Follow-up turn for image A gets full post-image hit.
+    std::vector<int32_t> next_a = key_a;
+    next_a.push_back(99);
+    TEST_ASSERT(pc.fast_cached_prefix_len(next_a) == (int)key_a.size());
+
+    // 2) Same-length prompt with image B ONLY matches the shared text head.
+    std::vector<int32_t> next_b = key_b;
+    next_b.push_back(99);
+    TEST_ASSERT(pc.fast_cached_prefix_len(next_b) == (int)head.size());
+
+    // 3) Synthetic negative-ID entries are RAM-only and never pinned. Plan
+    // the real restore, then report it through kv.restored() (consider_pin),
+    // for the synthetic entry and for the pure-text control.
+    auto restore_and_pin = [&](const std::vector<int32_t> & prompt, int expected_slot) {
+        KvPlanQuery q;
+        q.prompt = &prompt;
+        q.request_id = "image-key-test";
+        KvPlan plan;
+        TEST_ASSERT(kv.plan(q, plan) == KvCache::PlanStatus::ready);
+        TEST_ASSERT(plan.restore_slot == expected_slot);
+        TEST_ASSERT(plan.plan.restore.valid());
+        PrefixStoreAdmission adm;
+        adm.restored = plan.plan.restore;
+        kv.restored(plan, adm, prompt, "test-client");
+        plan.capture.cancel();
+    };
+    restore_and_pin(next_a, 1);
+    TEST_ASSERT(!pc.pinned(1));
+    std::vector<int32_t> next_text = text_key;
+    next_text.push_back(99);
+    restore_and_pin(next_text, 2);
+    TEST_ASSERT(pc.pinned(2));
+
+    rm_rf(dir);
     unlink(path.c_str());
 }
 
