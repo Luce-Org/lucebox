@@ -25,16 +25,19 @@ ENV ROCM_PATH=/opt/rocm
 ENV PATH=/opt/rocm/bin:/opt/rocm/lib/llvm/bin:${PATH}
 
 # Snapshot the exact ROCm apt repository config and signing keys from the base
-# image so the slim Ubuntu runtime stage installs matching ROCM_VERSION runtime
-# libraries without hardcoding repository URLs.
+# image (including legacy /etc/apt/trusted.gpg used by rocm/dev-ubuntu images)
+# so the slim Ubuntu runtime stage installs matching ROCM_VERSION runtime libs
+# without hardcoding repository URLs.
 RUN mkdir -p /tmp/rocm-apt/sources /tmp/rocm-apt/keyrings /tmp/rocm-apt/trusted /tmp/rocm-apt/prefs /tmp/rocm-apt/share-keyrings \
     && for f in /etc/apt/sources.list.d/*; do \
-           [ -f "$f" ] && grep -qi 'radeon\.com\|rocm\|amdgpu' "$f" && cp -a "$f" /tmp/rocm-apt/sources/ || true; \
+           [ -f "$f" ] && grep -qi 'radeon\.com\|rocm\|amdgpu' "$f" && cp -aL "$f" /tmp/rocm-apt/sources/ || true; \
        done \
-    && cp -a /etc/apt/keyrings/* /tmp/rocm-apt/keyrings/ 2>/dev/null || true \
-    && cp -a /etc/apt/trusted.gpg.d/* /tmp/rocm-apt/trusted/ 2>/dev/null || true \
-    && cp -a /etc/apt/preferences.d/* /tmp/rocm-apt/prefs/ 2>/dev/null || true \
-    && cp -a /usr/share/keyrings/*rocm* /usr/share/keyrings/*amdgpu* /tmp/rocm-apt/share-keyrings/ 2>/dev/null || true
+    && { [ ! -f /etc/apt/trusted.gpg ] || cp -aL /etc/apt/trusted.gpg /tmp/rocm-apt/trusted/rocm-builder.gpg; } \
+    && cp -aL /etc/apt/keyrings/* /tmp/rocm-apt/keyrings/ 2>/dev/null || true \
+    && cp -aL /etc/apt/trusted.gpg.d/* /tmp/rocm-apt/trusted/ 2>/dev/null || true \
+    && cp -aL /etc/apt/preferences.d/* /tmp/rocm-apt/prefs/ 2>/dev/null || true \
+    && cp -aL /usr/share/keyrings/*rocm* /usr/share/keyrings/*amdgpu* /tmp/rocm-apt/share-keyrings/ 2>/dev/null || true \
+    && chmod -R a+rX /tmp/rocm-apt
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
         build-essential \
