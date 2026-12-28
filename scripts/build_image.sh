@@ -7,7 +7,7 @@
 #
 # Usage:
 #   scripts/build_image.sh --load               # auto-detect GPU & arch, load locally
-#   scripts/build_image.sh --fast --load        # server-only (skip tests / MOSS-Image)
+#   scripts/build_image.sh --rocm --fast --load # ROCm LLM-only (skips MOSS-Image)
 #   scripts/build_image.sh --rocm --load        # force ROCm image (auto-detects gfx*)
 #   scripts/build_image.sh --cuda --all-arches  # full multi-arch CUDA fat binary
 #   scripts/build_image.sh --push               # push to $REGISTRY (must end in /)
@@ -32,11 +32,15 @@ while [ $# -gt 0 ]; do
     case "$1" in
         --cuda|--cuda12) VARIANT="cuda12" ;;
         --rocm|--hip)    VARIANT="rocm" ;;
-        --fast|--server-only) FAST=1 ;;
-        --all-arches|--fat)   ALL_ARCHES=1 ;;
+        --fast|--llm-only)  FAST=1 ;;
+        --all-arches|--fat) ALL_ARCHES=1 ;;
         --jobs|-j)
+            if [ $# -lt 2 ] || ! printf '%s' "$2" | grep -Eq '^[1-9][0-9]*$'; then
+                echo "[build_image] ERROR: $1 requires a positive integer (got '${2:-}')" >&2
+                exit 2
+            fi
             shift
-            export LUCE_BUILD_JOBS="${1:?--jobs requires a number}" ;;
+            export LUCE_BUILD_JOBS="$1" ;;
         -h|--help)
             sed -n '2,20p' "$0" | sed 's/^# \{0,1\}//'
             exit 0 ;;
@@ -76,7 +80,7 @@ if [ -z "$VARIANT" ]; then
         VARIANT="cuda12"
     elif command -v nvidia-smi >/dev/null 2>&1 && nvidia-smi -L >/dev/null 2>&1; then
         VARIANT="cuda12"
-    elif [ -e /dev/kfd ] || command -v rocminfo >/dev/null 2>&1; then
+    elif [ -e /dev/kfd ] || command -v rocm_agent_enumerator >/dev/null 2>&1 || command -v rocminfo >/dev/null 2>&1; then
         VARIANT="rocm"
     else
         VARIANT="cuda12"
@@ -86,10 +90,17 @@ fi
 if [ "$VARIANT" = "rocm" ]; then
     if [ -z "${LUCE_HIP_ARCHES:-}" ]; then
         if [ "$ALL_ARCHES" = 1 ]; then
+            # Consumer RDNA set matching .github/workflows/docker.yml;
+            # pass LUCE_HIP_ARCHES explicitly to include CDNA (gfx90a;gfx942).
             LUCE_HIP_ARCHES="gfx1151;gfx1100;gfx1200;gfx1201"
         else
             detected="$(detect_hip_arches || true)"
-            LUCE_HIP_ARCHES="${detected:-gfx1151}"
+            if [ -z "$detected" ]; then
+                echo "[build_image] ERROR: could not detect a supported AMD GPU via rocm_agent_enumerator/rocminfo." >&2
+                echo "[build_image] Set LUCE_HIP_ARCHES=<gfx...> (e.g. gfx1201;gfx1151) or pass --all-arches." >&2
+                exit 1
+            fi
+            LUCE_HIP_ARCHES="$detected"
         fi
     fi
     export LUCE_HIP_ARCHES
@@ -124,8 +135,8 @@ export BUILD_TIME="${BUILD_TIME:-$(date -u +%Y-%m-%dT%H:%M:%SZ)}"
 export IMAGE_TAG="${IMAGE_TAG:-${VERSION:+${VERSION}-}${VARIANT}}"
 
 TARGET="${VARIANT}-local"
-if [ "$FAST" = 1 ]; then
-    TARGET="${VARIANT}-fast"
+if [ "$FAST" = 1 ] && [ "$VARIANT" = "rocm" ]; then
+    TARGET="rocm-fast"
 fi
 
 echo "[build_image] target=${TARGET} ${ARCH_SUMMARY} version=${VERSION:-untagged}"

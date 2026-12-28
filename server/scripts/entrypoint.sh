@@ -179,16 +179,28 @@ resolve_draft() {  # sets DRAFT_ARG
         muse_glimmer|muse-glimmer)
             family=('*muse*draft*.gguf' '*muse*dspark*.gguf') ;;
         gemma4)
+            # Only fall back to the broad Gemma pattern when the target name
+            # does not pin 26B or 31B, so a 26B target never loads a 31B draft.
             case "$target_name" in
                 *gemma-4-26b*|*gemma4-26b*) family=('*gemma*4*26b*dflash*.gguf' '*dflash*gemma*4*26b*.gguf') ;;
                 *gemma-4-31b*|*gemma4-31b*) family=('*gemma*4*31b*dflash*.gguf' '*dflash*gemma*4*31b*.gguf') ;;
+                *)                          family=('*gemma*4*dflash*.gguf' '*dflash*gemma*4*.gguf') ;;
             esac
-            family+=('*gemma*4*dflash*.gguf' '*dflash*gemma*4*.gguf')
             exclude+=(-not -iname '*dspark*' -not -iname '*mtp*') ;;
         laguna)
             family=('*laguna*dflash*.gguf' '*dflash*laguna*.gguf')
             exclude+=(-not -iname '*dspark*' -not -iname '*mtp*') ;;
-        qwen35|qwen35moe|"")
+        qwen35|qwen35moe)
+            # Keep generic fallback only for unversioned target filenames so a
+            # recognized Qwen3.8/3.6/3.5 target never falls back to another version's draft.
+            case "$target_name" in
+                *qwen3.8*|*qwen-3.8*|*qwen38*) family=('*qwen*3.8*dflash*.gguf' '*dflash*3.8*.gguf') ;;
+                *qwen3.6*|*qwen-3.6*|*qwen36*) family=('dflash-draft-3.6-*.gguf' '*qwen*3.6*dflash*.gguf') ;;
+                *qwen3.5*|*qwen-3.5*|*qwen35*) family=('*qwen*3.5*dflash*.gguf' '*dflash*3.5*.gguf') ;;
+                *)                             generic=('dflash-draft-*.gguf' '*dflash*.gguf' '*.gguf' 'model.safetensors' '*.safetensors') ;;
+            esac
+            exclude+=(-not -iname '*dspark*' -not -iname '*mtp*' -not -iname '*gemma*' -not -iname '*laguna*') ;;
+        "")
             case "$target_name" in
                 *qwen3.8*|*qwen-3.8*|*qwen38*) family=('*qwen*3.8*dflash*.gguf' '*dflash*3.8*.gguf') ;;
                 *qwen3.6*|*qwen-3.6*|*qwen36*) family=('dflash-draft-3.6-*.gguf' '*qwen*3.6*dflash*.gguf') ;;
@@ -196,9 +208,9 @@ resolve_draft() {  # sets DRAFT_ARG
                 *gemma-4-26b*|*gemma4-26b*)    family=('*gemma*4*26b*dflash*.gguf' '*dflash*gemma*4*26b*.gguf') ;;
                 *gemma-4-31b*|*gemma4-31b*)    family=('*gemma*4*31b*dflash*.gguf' '*dflash*gemma*4*31b*.gguf') ;;
                 *gemma-4*|*gemma4*)            family=('*gemma*4*dflash*.gguf' '*dflash*gemma*4*.gguf') ;;
+                *)                             generic=('dflash-draft-*.gguf' '*dflash*.gguf' '*.gguf' 'model.safetensors' '*.safetensors') ;;
             esac
-            generic=('dflash-draft-*.gguf' '*dflash*.gguf' '*.gguf' 'model.safetensors' '*.safetensors')
-            exclude+=(-not -iname '*dspark*' -not -iname '*mtp*' -not -iname '*gemma*' -not -iname '*laguna*') ;;
+            exclude+=(-not -iname '*dspark*' -not -iname '*mtp*') ;;
         *)
             generic=('dflash-draft-*.gguf' '*dflash*.gguf')
             exclude+=(-not -iname '*dspark*' -not -iname '*mtp*') ;;

@@ -288,21 +288,37 @@ touch "$QWEN38_TARGET" "$GEMMA4_TARGET" \
       "$TMP_DIR/drafts/luceloop-mtp.safetensors"
 
 out="$(run_entrypoint FAKE_PROBE="$DUAL_AMD_QWEN" LUCE_TARGET="$QWEN38_TARGET" LUCE_DRAFT="$TMP_DIR/drafts" --)"
+[ "$(grep -Fxc 'SERVER_ARG=--draft' <<<"$out")" = 1 ] || fail "Qwen3.8 emitted wrong --draft count"
 [ "$(last_value "$out" --draft)" = "$TMP_DIR/drafts/Qwen3.8-27B-DFlash2-Q8_0.gguf" ] ||
     fail "Qwen3.8 did not prefer Qwen3.8 DFlash2 over Qwen3.6 DFlash"
 has_flag "$out" --ddtree || fail "Qwen3.8 lost --ddtree"
 
+# Missing Qwen3.8 draft must NOT fall back to Qwen3.6 DFlash.
+rm "$TMP_DIR/drafts/Qwen3.8-27B-DFlash2-Q8_0.gguf"
+out="$(run_entrypoint FAKE_PROBE="$DUAL_AMD_QWEN" LUCE_TARGET="$QWEN38_TARGET" LUCE_DRAFT="$TMP_DIR/drafts" --)"
+has_flag "$out" --draft && fail "Qwen3.8 fell back to incompatible Qwen3.6 draft"
+
 out="$(run_entrypoint FAKE_PROBE="$DUAL_AMD_GEMMA4" LUCE_TARGET="$GEMMA4_TARGET" LUCE_DRAFT="$TMP_DIR/drafts" --)"
+[ "$(grep -Fxc 'SERVER_ARG=--draft' <<<"$out")" = 1 ] || fail "Gemma4 emitted wrong --draft count"
 [ "$(last_value "$out" --draft)" = "$TMP_DIR/drafts/gemma-4-26b-dflash-q8_0.gguf" ] ||
     fail "Gemma4 did not pick its own DFlash draft"
 has_flag "$out" --ddtree && fail "DDTree wrongly requested for Gemma4"
 
+# Missing Gemma-4-26B draft must NOT fall back to a 31B Gemma draft.
+rm "$TMP_DIR/drafts/gemma-4-26b-dflash-q8_0.gguf"
+touch "$TMP_DIR/drafts/gemma-4-31b-dflash-q8_0.gguf"
+out="$(run_entrypoint FAKE_PROBE="$DUAL_AMD_GEMMA4" LUCE_TARGET="$GEMMA4_TARGET" LUCE_DRAFT="$TMP_DIR/drafts" --)"
+has_flag "$out" --draft && fail "Gemma-4-26B fell back to incompatible 31B draft"
+rm "$TMP_DIR/drafts/gemma-4-31b-dflash-q8_0.gguf"
+
 out="$(run_entrypoint FAKE_PROBE="$DUAL_AMD_QWEN4" LUCE_DRAFT="$TMP_DIR/drafts" --)"
+[ "$(grep -Fxc 'SERVER_ARG=--draft' <<<"$out")" = 1 ] || fail "Qwen4Exp emitted wrong --draft count"
 [ "$(last_value "$out" --draft)" = "$TMP_DIR/drafts/qwen4-mtp-q8_0.gguf" ] ||
     fail "Qwen4Exp did not pick its MTP draft over DFlash"
 has_flag "$out" --ddtree && fail "DDTree wrongly requested for Qwen4Exp MTP"
 
 out="$(run_entrypoint FAKE_PROBE="$DUAL_AMD_INKLING2" LUCE_DRAFT="$TMP_DIR/drafts" --)"
+[ "$(grep -Fxc 'SERVER_ARG=--draft' <<<"$out")" = 1 ] || fail "Inkling2 emitted wrong --draft count"
 [ "$(last_value "$out" --draft)" = "$TMP_DIR/drafts/luceloop-mtp.safetensors" ] ||
     fail "Inkling2 did not pick its safetensors MTP draft over DFlash"
 has_flag "$out" --ddtree && fail "DDTree wrongly requested for Inkling2"
@@ -312,8 +328,6 @@ has_flag "$out" --draft && fail "NemoChonk (decode_draft=Never) wrongly picked a
 has_flag "$out" --ddtree && fail "DDTree wrongly requested for NemoChonk"
 
 rm "$TMP_DIR/drafts/dflash-draft-3.6-q8_0.gguf" \
-   "$TMP_DIR/drafts/Qwen3.8-27B-DFlash2-Q8_0.gguf" \
-   "$TMP_DIR/drafts/gemma-4-26b-dflash-q8_0.gguf" \
    "$TMP_DIR/drafts/qwen4-mtp-q8_0.gguf" \
    "$TMP_DIR/drafts/luceloop-mtp.safetensors"
 

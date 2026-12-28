@@ -1,65 +1,41 @@
 # syntax=docker/dockerfile:1.7
 
 # ─── Stage 1: builder ───────────────────────────────────────────────────────
-# ROCm/HIP sibling of the CUDA Dockerfile. ROCM_VERSION / UBUNTU_VERSION /
-# LUCE_HIP_ARCHES are build args so the same Dockerfile can be repinned.
-#   • lucebox-hub:rocm  — ROCm 7.2.4, gfx1151 (+ optional fat gfx list)
-# See docker-bake.hcl for the canonical invocation.
-#
-# NOTE: ROCm 7.2.4 is the stack the engine is built and tested on (the
-# Lucebox boxes and the AMD CI runner); the engine no longer builds on 6.x.
-# Keep the base's major version aligned with the host driver: a 6.4.x
-# userspace segfaults at model load against a ROCm 7.x host driver (seen on
-# gfx1151 + host ROCm 7.2.2: SIGSEGV in backend creation, bogus 1.28 TB VRAM
-# report). Ubuntu 24.04: ROCm 7.2's CMake package files need CMake >= 3.25,
-# and 22.04 ships 3.22.
+# Lean native ROCm 7.2.4 serving image for luce_server (zero Python / PyTorch,
+# slim runtime stage without compiler/LLVM SDK or unreachable GPU Tensile blobs).
+#   • lucebox-hub:rocm  — ROCm 7.2.4, gfx1151 (+ optional multi-arch RDNA list)
+# See docker-bake.hcl and scripts/build_image.sh for canonical invocations.
 ARG ROCM_VERSION=7.2.4
 ARG UBUNTU_VERSION=24.04
 FROM rocm/dev-ubuntu-${UBUNTU_VERSION}:${ROCM_VERSION} AS builder
 
 ARG DEBIAN_FRONTEND=noninteractive
 
-# Fat-binary HIP arch list, semicolon-separated. Each gfx target adds build
-# time + kernel code the same way CUDA arches do, so narrow this to your host
-# for fast local builds:  LUCE_HIP_ARCHES=gfx1151 docker buildx bake rocm-local
-# dflash-supported gfx targets (all have the sm_75+ equivalent features dflash
-# assumes; pre-RDNA/CDNA1 parts are excluded):
-#   gfx1151  Strix Halo / Ryzen AI MAX+ 395  (the lucebox appliance iGPU)
-#   gfx1100  RDNA3        RX 7900 XTX / W7900
-#   gfx1200  RDNA4        RX 9060 (Navi 44)
-#   gfx1201  RDNA4        RX 9070 / Radeon AI PRO R9700 (Navi 48)
-#   gfx942   CDNA3        MI300X / MI300A
-# NB: gfx1200 and gfx1201 are NOT code-object compatible; the R9700 needs gfx1201.
-#   gfx90a   CDNA2        MI200 / MI250
+# Semicolon-separated HIP gfx targets. Note: gfx1200 and gfx1201 are NOT
+# code-object compatible (R9700 / RX 9070 needs gfx1201 explicitly).
 ARG LUCE_HIP_ARCHES="gfx1151"
-# Set to OFF for fast local server-only builds (skips test_dflash + test_server_unit).
-ARG LUCE_BUILD_TESTS=ON
 # Set to OFF to skip the MOSS-Image text-to-image engine for faster LLM-only builds.
 ARG LUCE_MOSS_IMAGE=ON
-# Ninja concurrency (0 = auto: min(nproc, max(1, ram_gib / 3)) to avoid hipcc OOM).
+# Ninja concurrency (0 = auto: min(nproc, max(1, cgroup_or_host_ram_gib / 3))).
 ARG LUCE_BUILD_JOBS=0
 # Multi-arch HIP fat-binary .o trees exceed 2 GB; 4G prevents mid-build eviction.
 ARG LUCE_CCACHE_MAXSIZE=4G
 
-# ROCm toolchain on PATH (hipcc + amdclang). The rocm/dev-ubuntu base installs
-# ROCm at /opt/rocm; ROCM_PATH lets server/CMakeLists.txt resolve the HIP rpath
-# and rocwmma header roots (server/CMakeLists.txt:33-41).
 ENV ROCM_PATH=/opt/rocm
 ENV PATH=/opt/rocm/bin:/opt/rocm/lib/llvm/bin:${PATH}
 
-# Unlike the CUDA image there is NO driver-stub symlink step: the ROCm base
-# ships the real HIP runtime libs (libamdhip64.so etc.) and the host kernel
-# driver (/dev/kfd, /dev/dri) is wired in at run time via --device.
-# hipblas/rocblas: ggml's HIP backend hard-requires them.
-# hipCUB/rocPRIM: ggml's ROCm argsort/top-k kernels use their headers for the
-# large-N device-sort path. rocWMMA is also required by the DS4 indexed
-# prefill kernel. The ROCm apt repository ships these headers separately from
-# the base HIP toolchain. hipBLASLt is optional for ggml-hip: with its -dev
-# package present the DS4V vision ops are built, without it --mmproj is refused.
-# (deps/llama.cpp/ggml/src/ggml-hip/CMakeLists.txt does find_package(hipblas)
-# for its BLAS matmul path). The rocm/dev-ubuntu base ships the HIP toolchain
-# but NOT the math libs, so they are installed explicitly from the ROCm apt
-# repo the base image already configures.
+# Snapshot the exact ROCm apt repository config and signing keys from the base
+# image so the slim Ubuntu runtime stage installs matching ROCM_VERSION runtime
+# libraries without hardcoding repository URLs.
+RUN mkdir -p /tmp/rocm-apt/sources /tmp/rocm-apt/keyrings /tmp/rocm-apt/trusted /tmp/rocm-apt/prefs /tmp/rocm-apt/share-keyrings \
+    && for f in /etc/apt/sources.list.d/*; do \
+           [ -f "$f" ] && grep -qi 'radeon\.com\|rocm\|amdgpu' "$f" && cp -a "$f" /tmp/rocm-apt/sources/ || true; \
+       done \
+    && cp -a /etc/apt/keyrings/* /tmp/rocm-apt/keyrings/ 2>/dev/null || true \
+    && cp -a /etc/apt/trusted.gpg.d/* /tmp/rocm-apt/trusted/ 2>/dev/null || true \
+    && cp -a /etc/apt/preferences.d/* /tmp/rocm-apt/prefs/ 2>/dev/null || true \
+    && cp -a /usr/share/keyrings/*rocm* /usr/share/keyrings/*amdgpu* /tmp/rocm-apt/share-keyrings/ 2>/dev/null || true
+
 RUN apt-get update && apt-get install -y --no-install-recommends \
         build-essential \
         ca-certificates \
@@ -74,7 +50,6 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
         libcurl4-openssl-dev \
         ninja-build \
         pkg-config \
-        python3 \
         rocblas-dev \
         rocprim-dev \
         rocwmma-dev \
@@ -82,33 +57,22 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 
 WORKDIR /src
 
-# COPY ordering mirrors the CUDA Dockerfile: C++ build inputs first so the
-# (slow) HIP build layer stays cached across Python-only edits.
+# Copy only C++ build inputs needed for luce_server (no server/test or Python
+# sources, so unit-test and script edits never invalidate the HIP build layer).
 COPY server/CMakeLists.txt /src/server/CMakeLists.txt
 COPY server/cmake /src/server/cmake
 COPY server/include /src/server/include
 COPY server/src /src/server/src
-COPY server/test /src/server/test
 COPY server/hip_compat /src/server/hip_compat
 COPY server/deps /src/server/deps
-# status.html: luce_server's POST_BUILD copies server/share/status.html into
-# build/share/. Without this COPY the build links then dies on the missing file.
 COPY server/share /src/server/share
 
-# Vendored ggml sources must already be present on the host before
-# `docker build` (.git/ is .dockerignore'd so submodules cannot be fetched
-# inside the image).
 RUN test -f /src/server/deps/llama.cpp/ggml/CMakeLists.txt \
     || (echo "ERROR: missing vendored ggml sources at server/deps/llama.cpp/ggml in the docker build context." >&2 \
         && exit 1)
 
-# Configure + build for HIP. LUCE_GPU_BACKEND=hip selects the ggml-hip
-# backend (server/CMakeLists.txt:70-78); LUCE_HIP_ARCHITECTURES pins the
-# gfx list. Block-Sparse-Attention is a CUDA-only kernel set, so BSA is OFF for
-# HIP; FA_ALL_QUANTS OFF keeps the fattn build tractable (matches the lucebox
-# native HIP build). CMAKE_BUILD_WITH_INSTALL_RPATH bakes the $ORIGIN-relative
-# rpath (incl. ggml-hip + ROCm lib) so the binaries find their .so files after
-# the COPY into the runtime stage.
+# Build only luce_server (unit tests run natively in CI). Memory-aware auto
+# concurrency respects container cgroup limits before falling back to /proc/meminfo.
 RUN --mount=type=cache,id=lucebox-ccache-rocm,target=/root/.ccache \
     export CCACHE_DIR=/root/.ccache \
            CCACHE_MAXSIZE="${LUCE_CCACHE_MAXSIZE:-4G}" \
@@ -118,21 +82,30 @@ RUN --mount=type=cache,id=lucebox-ccache-rocm,target=/root/.ccache \
     && jobs="${LUCE_BUILD_JOBS:-0}" \
     && if ! [ "$jobs" -gt 0 ] 2>/dev/null; then \
            cpus=$(nproc); \
-           mem_kb=$(awk '/MemTotal:/ {print $2; exit}' /proc/meminfo 2>/dev/null || echo 0); \
+           host_kb=$(awk '/MemTotal:/ {print $2; exit}' /proc/meminfo 2>/dev/null || echo 0); \
+           cg_bytes=""; \
+           if [ -r /sys/fs/cgroup/memory.max ]; then \
+               cg_bytes=$(cat /sys/fs/cgroup/memory.max 2>/dev/null || true); \
+           elif [ -r /sys/fs/cgroup/memory/memory.limit_in_bytes ]; then \
+               cg_bytes=$(cat /sys/fs/cgroup/memory/memory.limit_in_bytes 2>/dev/null || true); \
+           fi; \
+           mem_kb="$host_kb"; \
+           case "$cg_bytes" in \
+               ''|*[!0-9]*) ;; \
+               *) cg_kb=$(( cg_bytes / 1024 )); \
+                  if [ "$cg_kb" -gt 0 ] && [ "$cg_kb" -lt "$mem_kb" ]; then mem_kb="$cg_kb"; fi ;; \
+           esac; \
            mem_jobs=$(( mem_kb / 3145728 )); \
            if [ "$mem_jobs" -lt 1 ]; then mem_jobs=1; fi; \
            jobs=$(( cpus < mem_jobs ? cpus : mem_jobs )); \
-       fi \
-    && targets="luce_server" \
-    && if [ "${LUCE_BUILD_TESTS}" = "ON" ]; then \
-           targets="test_dflash luce_server test_server_unit"; \
        fi \
     && cmake -S /src/server -B /src/server/build \
         -G Ninja \
         -DCMAKE_BUILD_TYPE=Release \
         -DCMAKE_BUILD_WITH_INSTALL_RPATH=ON \
         -DGGML_CCACHE=OFF \
-        -DLUCE_TESTS="${LUCE_BUILD_TESTS}" \
+        -DLUCE_TESTS=OFF \
+        -DLUCE_SERVER=ON \
         -DLUCE_MOSS_IMAGE="${LUCE_MOSS_IMAGE}" \
         -DCMAKE_C_COMPILER_LAUNCHER=ccache \
         -DCMAKE_CXX_COMPILER_LAUNCHER=ccache \
@@ -141,84 +114,86 @@ RUN --mount=type=cache,id=lucebox-ccache-rocm,target=/root/.ccache \
         -DLUCE_HIP_ARCHITECTURES="${LUCE_HIP_ARCHES}" \
         -DLUCE_FA_ALL_QUANTS=OFF \
         -DLUCE_ENABLE_BSA=OFF \
-    && cmake --build /src/server/build --target $targets -j "$jobs" \
+    && cmake --build /src/server/build --target luce_server -j "$jobs" \
     && ccache -s
 
-# Prune the build tree to only what the runtime stage needs: the native server,
-# optional test binaries, and the ggml shared libs their embedded rpath
-# ($ORIGIN/deps/...) looks up.
+# Keep only luce_server, runtime ggml shared libs, and server/share assets.
 RUN cd /src/server/build \
     && find . -mindepth 1 -maxdepth 1 \
-            ! -name test_dflash ! -name luce_server ! -name test_server_unit ! -name deps ! -name share -exec rm -rf {} + \
+            ! -name luce_server ! -name deps ! -name share -exec rm -rf {} + \
     && find deps -mindepth 1 -type f ! -name 'lib*.so*' -delete \
     && find deps -depth -type d -empty -delete
 
 # ─── Stage 2: runtime ───────────────────────────────────────────────────────
-# Runtime reuses the ROCm base so the HIP runtime libs (libamdhip64,
-# libhsa-runtime64, librocm-core, …) the binaries link against are present and
-# version-matched to the builder.
-FROM rocm/dev-ubuntu-${UBUNTU_VERSION}:${ROCM_VERSION} AS runtime
+# Slim Ubuntu runtime with ONLY the matched ROCm runtime libraries + Tensile
+# kernels for LUCE_HIP_ARCHES (drops ~8+ GB of LLVM/hipcc SDK, ~4 GB of PyTorch,
+# and ~3-4 GB of unreachable Tensile GPU blobs).
+FROM ubuntu:${UBUNTU_VERSION} AS runtime
 
 ARG DEBIAN_FRONTEND=noninteractive
-ARG LUCE_BUILD_TESTS=ON
+ARG LUCE_HIP_ARCHES="gfx1151"
 
 ENV ROCM_PATH=/opt/rocm
 ENV PATH=/opt/rocm/bin:${PATH}
 
-# hipblas/rocblas runtime libs: the binaries link ggml-hip against them.
+# Install base OS deps + ca-certificates first so apt can fetch the HTTPS ROCm repo.
 RUN apt-get update && apt-get install -y --no-install-recommends \
         ca-certificates \
         curl \
-        hipblas \
-        hipblaslt \
         libgomp1 \
         pciutils \
-        rocblas \
     && rm -rf /var/lib/apt/lists/*
 
-# uv (pinned) manages Python 3.12 + resolves the luce workspace.
-COPY --from=ghcr.io/astral-sh/uv:0.11.2 /uv /uvx /usr/local/bin/
+COPY --from=builder /tmp/rocm-apt/sources/ /etc/apt/sources.list.d/
+COPY --from=builder /tmp/rocm-apt/keyrings/ /etc/apt/keyrings/
+COPY --from=builder /tmp/rocm-apt/trusted/ /etc/apt/trusted.gpg.d/
+COPY --from=builder /tmp/rocm-apt/prefs/ /etc/apt/preferences.d/
+COPY --from=builder /tmp/rocm-apt/share-keyrings/ /usr/share/keyrings/
 
-# Ubuntu 24.04 ships a Python 3.12 of its own; take uv's managed build anyway,
-# as the CUDA image does, so the interpreter lives under /opt/uv.
-ENV UV_PYTHON_INSTALL_DIR=/opt/uv/python \
-    UV_TOOL_DIR=/opt/uv/tools \
-    UV_PYTHON_PREFERENCE=only-managed \
-    UV_LINK_MODE=hardlink \
-    UV_NO_CACHE=1
+# Install only ROCm runtime shared libraries (no compilers/headers/MIOpen/Python),
+# then prune Tensile GPU blobs for architectures not compiled into this image.
+RUN apt-get update && apt-get install -y --no-install-recommends \
+        hip-runtime-amd \
+        hipblas \
+        hipblaslt \
+        rocblas \
+    && rm -rf /var/lib/apt/lists/* \
+    && keep_arches=";${LUCE_HIP_ARCHES};" \
+    && for libdir in /opt/rocm/lib/hipblaslt/library /opt/rocm/lib/rocblas/library; do \
+           [ -d "$libdir" ] || continue; \
+           for f in "$libdir"/*; do \
+               [ -f "$f" ] || continue; \
+               base=$(basename "$f"); \
+               arch=$(printf '%s' "$base" | sed -n 's/.*\(gfx[0-9a-f][0-9a-f]*\).*/\1/p'); \
+               [ -n "$arch" ] || continue; \
+               case "$keep_arches" in \
+                   *";${arch};"*) ;; \
+                   *) rm -f "$f" ;; \
+               esac; \
+           done; \
+       done
 
 WORKDIR /opt/lucebox-hub
-
-# Workspace manifests copied directly from build context BEFORE C++ binaries and
-# build-metadata ARGs so BuildKit runs `uv sync` in parallel with cmake on cold
-# builds and reuses the multi-GB `.venv` layer across every C++/script/card edit.
-COPY pyproject.toml uv.lock README.md /opt/lucebox-hub/
-COPY optimizations/megakernel/pyproject.toml \
-     optimizations/megakernel/README.md \
-     /opt/lucebox-hub/optimizations/megakernel/
-COPY server/pyproject.toml server/README.md /opt/lucebox-hub/server/
-
-RUN (uv sync --no-dev --frozen --no-editable 2>/dev/null \
-     || uv sync --no-dev --frozen --no-editable) \
-    && chmod -R a+rX /opt/lucebox-hub/.venv /opt/uv
 
 COPY share/model_cards /opt/lucebox-hub/share/model_cards
 RUN mkdir -p /opt/lucebox-hub/server/share \
     && ln -s /opt/lucebox-hub/share/model_cards \
              /opt/lucebox-hub/server/share/model_cards
 
-COPY server/scripts /opt/lucebox-hub/server/scripts
+COPY server/scripts/entrypoint.sh /opt/lucebox-hub/server/scripts/entrypoint.sh
 COPY --from=builder /src/server/build /opt/lucebox-hub/server/build
 
-# Register the ggml lib dirs with ld.so.
-RUN printf '%s\n%s\n' \
+# Register ggml and ROCm lib dirs with ld.so.
+RUN printf '%s\n%s\n%s\n' \
         /opt/lucebox-hub/server/build/deps/llama.cpp/ggml/src \
         /opt/lucebox-hub/server/build/deps/llama.cpp/ggml/src/ggml-hip \
+        /opt/rocm/lib \
         > /etc/ld.so.conf.d/lucebox-ggml.conf \
     && ldconfig
 
+# Verify server binary, every shared library resolves cleanly, and model assets exist.
 RUN test -x /opt/lucebox-hub/server/build/luce_server \
-    && { [ "${LUCE_BUILD_TESTS}" != "ON" ] || (test -x /opt/lucebox-hub/server/build/test_dflash && test -x /opt/lucebox-hub/server/build/test_server_unit); } \
+    && ! ldd /opt/lucebox-hub/server/build/luce_server | grep -q "not found" \
     && test -f /opt/lucebox-hub/server/share/model_cards/qwen3.6-27b.json \
     && test -f /opt/lucebox-hub/server/build/share/deepseek41/placement_luceds41_128g.json \
     && test -f /opt/lucebox-hub/server/build/share/deepseek41/router_bias_luceds41_128g_40x384_f32.bin \
@@ -227,16 +202,16 @@ RUN test -x /opt/lucebox-hub/server/build/luce_server \
     && chmod +x /opt/lucebox-hub/server/scripts/entrypoint.sh
 
 # Image identity for /props.build placed last so changing GIT_SHA / BUILD_TIME
-# never invalidates the .venv or binary layers above.
+# never invalidates any layer above.
 ARG GIT_SHA=""
 ARG IMAGE_TAG=""
 ARG BUILD_TIME=""
 RUN printf '%s\n%s\n%s\n' "$GIT_SHA" "$IMAGE_TAG" "$BUILD_TIME" \
         > /opt/lucebox-hub/IMAGE_INFO \
-    && chmod -R a+rX /opt/lucebox-hub/server /opt/lucebox-hub/share /opt/lucebox-hub/IMAGE_INFO
+    && chmod -R a+rX /opt/lucebox-hub
 
 # Models live in server/models/ — bind-mount or volume them in.
-# ROCm run example (note: AMD uses --device, not --gpus):
+# ROCm run example:
 #   docker run --rm --device /dev/kfd --device /dev/dri \
 #       --group-add video --group-add render \
 #       --security-opt seccomp=unconfined -p 8080:8080 \
@@ -246,7 +221,6 @@ VOLUME ["/opt/lucebox-hub/server/models"]
 
 ENV LUCE_HOST=0.0.0.0 \
     LUCE_PORT=8080 \
-    LUCE_BIN=/opt/lucebox-hub/server/build/test_dflash \
     LUCE_SERVER_BIN=/opt/lucebox-hub/server/build/luce_server
 
 EXPOSE 8080
