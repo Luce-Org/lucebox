@@ -552,6 +552,128 @@ static bool test_dspark_markov_argmax(ggml_backend_t backend) {
     return ok;
 }
 
+static bool test_dspark_markov_top_cands(ggml_backend_t backend, bool use_q8, bool flat_tail = false) {
+    const int V = 16384, R = 256;
+    const float softcap = 30.0f;
+    const float temp = 1.0f;
+    std::mt19937 rng(use_q8 ? (flat_tail ? 54321 : 31415) : 27183);
+    std::uniform_real_distribution<float> dist(flat_tail ? -2.0f : -6.0f, flat_tail ? 4.0f : 0.0f);
+    std::vector<float> base(V), latent(R), fold_b(V), fold_w_f32((size_t) R * V);
+    for (float & v : base) v = dist(rng);
+    for (float & v : latent) v = dist(rng) * 0.10f;
+    for (float & v : fold_b) v = dist(rng) * 0.05f;
+    for (float & v : fold_w_f32) v = dist(rng) * 0.02f;
+    // Plant 4 peaks: when flat_tail==true, >4000 background tokens sit within gmax - 12*temp
+    // so adaptive histogram tightening must keep cnt <= 256 AND capture all 4 peaks.
+    const int peaks[4] = {17, 4096, 9999, 16001};
+    const float boost[4] = {flat_tail ? 11.0f : 15.0f,
+                            flat_tail ? 10.4f : 13.5f,
+                            flat_tail ? 9.9f  : 12.2f,
+                            flat_tail ? 9.5f  : 11.1f};
+    for (int p = 0; p < 4; ++p) base[(size_t) peaks[p]] = boost[p];
+
+    const ggml_type fw_type = use_q8 ? GGML_TYPE_Q8_0 : GGML_TYPE_F16;
+    const size_t fw_row = ggml_row_size(fw_type, R);
+    std::vector<uint8_t> fw_bytes((size_t) V * fw_row);
+    std::vector<float> fw_deq((size_t) R * V);
+    if (use_q8) {
+        ggml_quantize_chunk(GGML_TYPE_Q8_0, fold_w_f32.data(), fw_bytes.data(), 0, V, R, nullptr);
+        ggml_get_type_traits(GGML_TYPE_Q8_0)->to_float(fw_bytes.data(), fw_deq.data(), (int64_t) V * R);
+    } else {
+        auto * f16_ptr = reinterpret_cast<ggml_fp16_t *>(fw_bytes.data());
+        for (size_t i = 0; i < fw_deq.size(); ++i) {
+            f16_ptr[i] = ggml_fp32_to_fp16(fold_w_f32[i]);
+            fw_deq[i]  = ggml_fp16_to_fp32(f16_ptr[i]);
+        }
+    }
+
+    auto round_bf16 = [](float x) {
+        uint32_t bits = 0;
+        std::memcpy(&bits, &x, sizeof(bits));
+        bits = (bits + 0x7FFFu + ((bits >> 16) & 1u)) & 0xFFFF0000u;
+        float out = 0.0f;
+        std::memcpy(&out, &bits, sizeof(out));
+        return out;
+    };
+    std::vector<float> ref_logits(V);
+    float ref_max = -INFINITY;
+    for (int v = 0; v < V; ++v) {
+        double dot = 0.0;
+        for (int r = 0; r < R; ++r) dot += (double) fw_deq[(size_t) v * R + r] * (double) latent[r];
+        float sc = round_bf16(base[(size_t) v] + (float) dot + fold_b[(size_t) v]);
+        if (softcap > 0.0f) sc = softcap * std::tanh(sc / softcap);
+        ref_logits[(size_t) v] = sc;
+        if (sc > ref_max) ref_max = sc;
+    }
+    double ref_Z = 0.0;
+    for (int v = 0; v < V; ++v) {
+        const float scaled = (ref_logits[(size_t) v] - ref_max) / temp;
+        if (scaled > -40.0f) ref_Z += std::exp((double) scaled);
+    }
+
+    struct ggml_init_params gp = { 64 * ggml_tensor_overhead() + ggml_graph_overhead() + 4096, nullptr, true };
+    ggml_context * ctx = ggml_init(gp);
+    ggml_tensor * t_base = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, V, 1);
+    ggml_tensor * t_lat  = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, R, 1);
+    ggml_tensor * t_fw   = ggml_new_tensor_2d(ctx, fw_type, R, V);
+    ggml_tensor * t_fb   = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, V);
+    ggml_set_input(t_base); ggml_set_input(t_lat); ggml_set_input(t_fw); ggml_set_input(t_fb);
+
+    ggml_tensor * out = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, 516);
+    out->op = GGML_OP_INKLING2_OP;
+    out->src[0] = t_base;
+    out->src[1] = t_lat;
+    out->src[2] = t_fw;
+    out->src[3] = t_fb;
+    out->op_params[0] = 46;
+    out->op_params[1] = V;
+    std::memcpy(&out->op_params[2], &softcap, sizeof(float));
+    std::memcpy(&out->op_params[3], &temp, sizeof(float));
+    ggml_set_output(out);
+
+    ggml_cgraph * gf = ggml_new_graph(ctx);
+    ggml_build_forward_expand(gf, out);
+    ggml_gallocr_t ga = ggml_gallocr_new(ggml_backend_get_default_buffer_type(backend));
+    ggml_gallocr_alloc_graph(ga, gf);
+    ggml_backend_tensor_set(t_base, base.data(), 0, base.size() * sizeof(float));
+    ggml_backend_tensor_set(t_lat, latent.data(), 0, latent.size() * sizeof(float));
+    ggml_backend_tensor_set(t_fw, fw_bytes.data(), 0, fw_bytes.size());
+    ggml_backend_tensor_set(t_fb, fold_b.data(), 0, fold_b.size() * sizeof(float));
+    ggml_backend_graph_compute(backend, gf);
+
+    int32_t rc[516] = {};
+    ggml_backend_tensor_get(out, rc, 0, sizeof(rc));
+    ggml_gallocr_free(ga);
+    ggml_free(ctx);
+
+    const int cnt = rc[0];
+    float gmax = 0.0f, got_Z = 0.0f;
+    std::memcpy(&gmax, &rc[1], sizeof(float));
+    std::memcpy(&got_Z, &rc[2], sizeof(float));
+    float max_logit_err = std::fabs(gmax - ref_max);
+    int found_peaks = 0;
+    const int n_check = std::min(cnt, 256);
+    for (int j = 0; j < n_check; ++j) {
+        float lv = 0.0f;
+        std::memcpy(&lv, &rc[4 + 2 * j], sizeof(float));
+        const int32_t id = rc[4 + 2 * j + 1];
+        if (id >= 0 && id < V) {
+            max_logit_err = std::max(max_logit_err, std::fabs(lv - ref_logits[(size_t) id]));
+            for (int p : peaks) if (id == p) ++found_peaks;
+        } else {
+            max_logit_err = 999.0f;
+        }
+    }
+    const double z_rel_err = std::fabs((double) got_Z - ref_Z) / std::max(1e-6, ref_Z);
+    const bool tight_ok = flat_tail ? (rc[3] == 1) : (rc[3] == 0);
+    const bool ok = (cnt >= 4 && cnt <= 256 && found_peaks == 4 && tight_ok &&
+                     max_logit_err < 2e-2f && z_rel_err < 2e-2);
+    std::printf("[test_inkling2_ops] dspark_markov_top_cands(%s%s) cnt=%d tight=%d peaks=%d/4 logit_err=%.3e z_rel=%.3e (%s)\n",
+                use_q8 ? "Q8_0" : "F16", flat_tail ? ",flat" : "",
+                cnt, rc[3], found_peaks, max_logit_err, z_rel_err, ok ? "PASS" : "FAIL");
+    return ok;
+}
+
 static bool test_moe_masked_sum(ggml_backend_t backend) {
     const int H = 2304, K = 8, T = 6;
     std::mt19937 rng(4242);
@@ -2453,6 +2575,9 @@ int main(int argc, char ** argv) {
     ok &= test_dynamic_split_lut(backend);
     ok &= test_dspark_topk(backend);
     ok &= test_dspark_markov_argmax(backend);
+    ok &= test_dspark_markov_top_cands(backend, true, false);
+    ok &= test_dspark_markov_top_cands(backend, true, true);
+    ok &= test_dspark_markov_top_cands(backend, false, false);
     ok &= test_moe_masked_sum(backend);
     ok &= test_sconv_kv_write_and_clip_r(backend);
     ok &= test_2dsd_tree_ops(backend, false);

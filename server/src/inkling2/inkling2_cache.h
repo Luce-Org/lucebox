@@ -84,12 +84,51 @@ struct Inkling2DSparkDraftSlot {
     bool           draft_built   = false;
 };
 
+struct Inkling2DSparkStochDraftSlot {
+    // Prefix graph: 3-layer DSpark transformer + base_logits [V_pad, n_spec] + rnn_ctx [3*R, n_spec]
+    ggml_context * ctx_pref    = nullptr;
+    ggml_gallocr_t alloc_pref  = nullptr;
+    ggml_cgraph *  gf_pref     = nullptr;
+    ggml_tensor *  anchor      = nullptr; // I32 [1]
+    ggml_tensor *  pos         = nullptr; // I32 [8]
+    ggml_tensor *  mask        = nullptr; // F16 [kv_span, 8]
+    ggml_tensor *  mask_local  = nullptr; // F16 [kv_span, 8]
+    ggml_tensor *  base_logits = nullptr; // F32 [V_pad, n_spec]
+    ggml_tensor *  rnn_ctx     = nullptr; // F32 [3*R, n_spec]
+
+    // Ping-pong recurrent state buffer [R, 1] x 2 owned across step graphs.
+    ggml_context *        ctx_state    = nullptr;
+    ggml_backend_buffer_t buf_state    = nullptr;
+    ggml_tensor *         state_buf[2] = {};
+
+    // Per-step tiny Markov graphs (0..n_spec-1):
+    // reads prev_tok [1] + state_buf[s & 1], writes state_buf[(s+1) & 1] + cands [516] (subop 46).
+    struct StepGraph {
+        ggml_context * ctx      = nullptr;
+        ggml_gallocr_t alloc    = nullptr;
+        ggml_cgraph *  gf       = nullptr;
+        ggml_tensor *  prev_tok = nullptr; // I32 [1]
+        ggml_tensor *  base_ref = nullptr; // leaf alias into base_logits row s
+        ggml_tensor *  ctx_ref  = nullptr; // leaf alias into rnn_ctx row s
+        ggml_tensor *  cands    = nullptr; // I32 [516]
+    };
+    std::array<StepGraph, 7> steps;
+
+    int64_t kv_span = 0;
+    int     n_spec  = 0;
+    float   temp    = 0.0f;
+    bool    built   = false;
+};
+
 struct Inkling2DSparkWorkspace {
     // Per-retained-count context-store graphs (1..8) -> ZERO graph rebuilds & ZERO HIP graph churn!
     std::array<Inkling2DSparkStoreSlot, kInkling2MaxVerify + 1> store;
 
     // 3 persistent draft graph slots keyed by bucket {1, 3, 7} -> fast vw=2..4 & zero rebuild churn!
     std::array<Inkling2DSparkDraftSlot, 3> draft_slots;
+
+    // 3 persistent stochastic draft slots keyed by bucket {1, 3, 7} (separate from greedy slots).
+    std::array<Inkling2DSparkStochDraftSlot, 3> stoch_slots;
 
     // Conv-state rollback graph (1 launch restores all 48 slots from verify ring!)
     ggml_context * ctx_rb      = nullptr;
