@@ -467,8 +467,27 @@ public:
     std::map<std::string, std::string> _rules;
     std::unordered_map<std::string, json> _refs;
     std::unordered_set<std::string> _refs_being_resolved;
+    std::unordered_set<std::string> _allof_being_merged;
     std::vector<std::string> _errors;
     std::vector<std::string> _warnings;
+
+    static bool is_allof_annotation_key(const std::string & key) {
+        static const std::unordered_set<std::string> annotations = {
+            "$anchor", "$comment", "$defs", "$dynamicAnchor", "$id", "$schema", "$vocabulary",
+            "default", "definitions", "deprecated", "description", "example", "examples",
+            "readOnly", "title", "writeOnly",
+        };
+        return annotations.count(key) > 0;
+    }
+
+    static bool allof_wrapper_has_only_annotations(const json & schema) {
+        for (const auto & member : schema.items()) {
+            if (member.key() != "allOf" && !is_allof_annotation_key(member.key())) {
+                return false;
+            }
+        }
+        return true;
+    }
 
     std::string _add_rule(const std::string & name, const std::string & rule) {
         std::string esc_name = regex_replace(name, INVALID_RULE_CHARS_RE, "-");
@@ -1116,30 +1135,108 @@ public:
                     properties, required, name,
                     schema.contains("additionalProperties") ? schema["additionalProperties"] : json()));
         } else if ((schema_type.is_null() || schema_type == "object" || schema_type == "string") && schema.contains("allOf")) {
+            // One component is that component when the wrapper only adds
+            // annotations (description, default, title, ...). Visiting it keeps
+            // the target's own type and required list, and a recursive model
+            // goes through _resolve_ref instead of being copied in forever.
+            if (schema["allOf"].is_array() && schema["allOf"].size() == 1 &&
+                allof_wrapper_has_only_annotations(schema)) {
+                return visit(schema["allOf"][0], name);
+            }
+            for (const auto & member : schema.items()) {
+                const auto & k = member.key();
+                if (k != "allOf" && k != "type" && k != "required" && !is_allof_annotation_key(k)) {
+                    _errors.push_back("Unsupported sibling keyword with allOf: " + k);
+                    return "";
+                }
+            }
+            // A merge copies the referenced properties in, so a model that
+            // reaches this same allOf again would never finish.
+            const std::string merge_key = schema.dump();
+            if (!_allof_being_merged.insert(merge_key).second) {
+                _errors.push_back("Recursive allOf is not supported: " + merge_key);
+                return "";
+            }
+            struct MergeGuard {
+                std::unordered_set<std::string> & set;
+                const std::string & key;
+                ~MergeGuard() { set.erase(key); }
+            } merge_guard{_allof_being_merged, merge_key};
             std::unordered_set<std::string> required;
+            std::unordered_set<std::string> wrapper_required;
+            if (schema.contains("required") && schema["required"].is_array()) {
+                for (const auto & item : schema["required"]) {
+                    if (item.is_string()) {
+                        const auto req_key = item.get<std::string>();
+                        required.insert(req_key);
+                        wrapper_required.insert(req_key);
+                    }
+                }
+            }
             std::vector<std::pair<std::string, json>> properties;
             std::map<std::string, size_t> enum_values;
             std::string hybrid_name = name;
+            std::unordered_set<std::string> ref_chain;
             std::function<void(const json &, bool)> add_component = [&](const json & comp_schema, bool is_required) {
                 if (comp_schema.contains("$ref")) {
-                    add_component(_refs[comp_schema["$ref"]], is_required);
-                } else if (comp_schema.contains("properties")) {
-                    for (const auto & prop : comp_schema["properties"].items()) {
-                        properties.emplace_back(prop.key(), prop.value());
-                        if (is_required) {
-                            required.insert(prop.key());
-                        }
+                    if (!comp_schema["$ref"].is_string()) {
+                        _errors.push_back("Invalid $ref in allOf");
+                        return;
                     }
-                } else if (comp_schema.contains("enum")) {
-                    for (const auto & v : comp_schema["enum"]) {
-                        const auto rule = _generate_constant_rule(v);
-                        if (enum_values.find(rule) == enum_values.end()) {
-                            enum_values[rule] = 0;
-                        }
-                        enum_values[rule] += 1;
+                    const std::string ref = comp_schema["$ref"];
+                    if (_refs.find(ref) == _refs.end()) {
+                        _errors.push_back("Unresolved $ref in allOf: " + ref);
+                        return;
                     }
+                    if (!ref_chain.insert(ref).second) {
+                        _errors.push_back("Circular $ref in allOf: " + ref);
+                        return;
+                    }
+                    add_component(_refs[ref], is_required);
+                    ref_chain.erase(ref);
                 } else {
-                  // todo warning
+                    if (schema_type.is_string()) {
+                        if (comp_schema.contains("type") && comp_schema["type"].is_string() &&
+                            comp_schema["type"] != schema_type) {
+                            _errors.push_back("Conflicting type in allOf: " +
+                                schema_type.get<std::string>() + " vs " +
+                                comp_schema["type"].get<std::string>());
+                            return;
+                        }
+                        if (schema_type == "string" && comp_schema.contains("properties")) {
+                            _errors.push_back("Conflicting type in allOf: string wrapper with object properties");
+                            return;
+                        }
+                    }
+                    if (comp_schema.contains("properties")) {
+                        const bool has_explicit_required =
+                            comp_schema.contains("required") && comp_schema["required"].is_array();
+                        if (has_explicit_required) {
+                            for (const auto & item : comp_schema["required"]) {
+                                if (item.is_string()) {
+                                    required.insert(item.get<std::string>());
+                                }
+                            }
+                        }
+                        for (const auto & prop : comp_schema["properties"].items()) {
+                            properties.emplace_back(prop.key(), prop.value());
+                            if (is_required && !has_explicit_required) {
+                                required.insert(prop.key());
+                            }
+                        }
+                    } else if (comp_schema.contains("enum")) {
+                        for (const auto & v : comp_schema["enum"]) {
+                            const auto rule = _generate_constant_rule(v);
+                            if (enum_values.find(rule) == enum_values.end()) {
+                                enum_values[rule] = 0;
+                            }
+                            enum_values[rule] += 1;
+                        }
+                    } else if (schema["allOf"].is_array() && schema["allOf"].size() == 1) {
+                        _errors.push_back("Unsupported allOf component with sibling constraints");
+                    } else {
+                      // todo warning
+                    }
                 }
             };
             for (auto & t : schema["allOf"]) {
@@ -1151,6 +1248,18 @@ public:
                     add_component(t, true);
                 }
             }
+            if (!_errors.empty()) {
+                return "";
+            }
+            for (const auto & req_key : wrapper_required) {
+                const bool found = std::any_of(properties.begin(), properties.end(),
+                    [&](const auto & kv) { return kv.first == req_key; });
+                if (!found) {
+                    _errors.push_back("Required property not declared in allOf properties: " + req_key);
+                    return "";
+                }
+            }
+            std::string merged_rule;
             if (!enum_values.empty()) {
                 std::vector<std::string> enum_intersection;
                 for (const auto & p : enum_values) {
@@ -1159,10 +1268,17 @@ public:
                     }
                 }
                 if (!enum_intersection.empty()) {
-                    return _add_rule(rule_name, "(" + string_join(enum_intersection, " | ") + ") space");
+                    merged_rule = "(" + string_join(enum_intersection, " | ") + ") space";
                 }
             }
-            return _add_rule(rule_name, _build_object_rule(properties, required, hybrid_name, json()));
+            if (merged_rule.empty()) {
+                if (schema_type == "string") {
+                    _errors.push_back("Unsupported string allOf without enum intersection");
+                    return "";
+                }
+                merged_rule = _build_object_rule(properties, required, hybrid_name, json());
+            }
+            return _add_rule(rule_name, merged_rule);
         } else if ((schema_type.is_null() || schema_type == "array") && (schema.contains("items") || schema.contains("prefixItems"))) {
             const bool has_prefix = schema.contains("prefixItems") && schema["prefixItems"].is_array();
             // `items` next to `prefixItems`, or a boolean `items`, only describes the
