@@ -447,6 +447,11 @@ bool KvCache::plans_text_head(int first_image_begin) const {
 KvCache::PlanStatus KvCache::plan(const KvPlanQuery & query, KvPlan & out) {
     const std::vector<int32_t> & prompt = *query.prompt;
     EngineCheckpoints & engine = *engine_;
+    std::vector<int> invalidated_slots;
+    engine.drain_invalidated(invalidated_slots);
+    for (int slot : invalidated_slots) {
+        index_.invalidate_inline_snap(slot);
+    }
     PrefixStorePlan & plan = out.plan;
     const bool capped = query.max_prefix_tokens >= 0;
     const int max_cut = capped

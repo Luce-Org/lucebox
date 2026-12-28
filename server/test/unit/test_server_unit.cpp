@@ -21733,6 +21733,14 @@ TEST_CASE(ServerUnitFixture, test_props_kvflash_reports_pool_and_recall) {
     TEST_ASSERT(body["kvflash"]["enabled"].get<bool>());
     TEST_ASSERT(body["kvflash"]["pool_tokens"].get<int>() == 16384);
     TEST_ASSERT(body["kvflash"]["mode"].get<std::string>() == "prefill-reselect=5");
+
+    ModelBackend::KvFlashStatus ks;
+    TEST_ASSERT(ks.mode_string().empty());
+    ks.mode = 5;
+    TEST_ASSERT(ks.mode_string() == "prefill-reselect=5");
+    ks.mode = 0;
+    ks.mode_label = "dsa-indexer";
+    TEST_ASSERT(ks.mode_string() == "dsa-indexer");
 }
 
 TEST_CASE(ServerUnitFixture, test_props_model_card_null_on_family_fallback) {

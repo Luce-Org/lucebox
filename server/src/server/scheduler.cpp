@@ -510,6 +510,7 @@ private:
         if (prepared.max_output > 0) {
             job->req.max_output = prepared.max_output;
         }
+        job->req.pflash_chunk_scores = std::move(prepared.pflash_chunk_scores);
         if (prepared.compressed) {
             job->req.client_prompt_tokens = raw_tokens;
             job->req.prompt_tokens = std::move(prepared.tokens);
@@ -1362,12 +1363,17 @@ private:
         // discarded units in ViewStore), skip Mode 5's duplicate 0.8B drafter
         // forward on hip:1 and manage KVFlash's pool via GPU-K2 TF-Rewind.
         cache_plan.plan.skip_mode5_drafter = (req.client_prompt_tokens >= 0);
+        cache_plan.plan.pflash_chunk_scores = req.pflash_chunk_scores;
+        const bool pass_plan = prefix_supported ||
+            (engine_.supports_coop_kvflash_scores() &&
+             (cache_plan.plan.skip_mode5_drafter ||
+              !cache_plan.plan.pflash_chunk_scores.empty()));
         const PrefixStorePlan & requested_plan = cache_plan.plan;
         auto ar = req.images
             ? engine_.admit_images(
                   next_request_id_, req.prompt_tokens, req.sampler, req.images,
-                  prefix_supported ? &requested_plan : nullptr)
-            : prefix_supported
+                  pass_plan ? &requested_plan : nullptr)
+            : pass_plan
             ? engine_.admit_with_prefix(
                   next_request_id_, req.prompt_tokens, req.sampler,
                   requested_plan)
