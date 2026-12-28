@@ -51,6 +51,9 @@ bool ds4_cluster_has_mix_experts(const DeepSeek4Weights & w, std::string * what)
             { L.ffn_gate_exps, GGML_TYPE_Q2_1_ROCMFP2_MIX, "qtype-106 (mixed ROCmFP2) gate" },
             { L.ffn_up_exps,   GGML_TYPE_Q2_1_ROCMFP2_MIX, "qtype-106 (mixed ROCmFP2) up"   },
             { L.ffn_down_exps, GGML_TYPE_Q2_1_ROCMFP2_MIX, "qtype-106 (mixed ROCmFP2) down" },
+            { L.ffn_gate_exps, GGML_TYPE_LUCE_LUTVQ,       "qtype-108 (Lucechip LUT-VQ) gate" },
+            { L.ffn_up_exps,   GGML_TYPE_LUCE_LUTVQ,       "qtype-108 (Lucechip LUT-VQ) up"   },
+            { L.ffn_down_exps, GGML_TYPE_LUCE_LUTVQ,       "qtype-108 (Lucechip LUT-VQ) down" },
         };
         for (const auto & m : mix) {
             if (m.t && m.t->type == m.qtype) {

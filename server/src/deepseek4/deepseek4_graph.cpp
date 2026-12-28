@@ -11209,12 +11209,17 @@ bool deepseek4_step_layer_range(
     const bool dense_split = cluster_mode && ds4_cluster_dense_mode(*cache.cluster_rt);
     const bool cluster_fused_ok =
         !cluster_mode || ds4_cluster_fused_graph_available(cache.cluster_rt);
+    const bool single_gpu_cluster_hybrid =
+        moe_hybrid && !expert_runtime && cluster_mode &&
+        moe_hybrid->cold_backend_kind == MoeHybridColdBackend::None &&
+        !moe_hybrid->cold_backend && cluster_fused_ok;
     const bool fused_hybrid_ready =
-        moe_hybrid && !expert_runtime &&
-        moe_hybrid->materialized_cold_experts &&
-        moe_hybrid->cold_backend_kind == MoeHybridColdBackend::Gpu &&
-        moe_hybrid->cold_backend && moe_hybrid->cold_backend != backend &&
-        cluster_fused_ok;
+        single_gpu_cluster_hybrid ||
+        (moe_hybrid && !expert_runtime &&
+         moe_hybrid->materialized_cold_experts &&
+         moe_hybrid->cold_backend_kind == MoeHybridColdBackend::Gpu &&
+         moe_hybrid->cold_backend && moe_hybrid->cold_backend != backend &&
+         cluster_fused_ok);
     const bool wide_verify_candidate =
         n_tokens == DS4_Q5_VERIFY_TOKENS &&
         ds4_env_flag("LUCE_DS4_Q5_VERIFY");
