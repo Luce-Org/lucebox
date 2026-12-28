@@ -168,6 +168,56 @@ TEST_CASE(OutputConstraintFixture, integer_bounds_reject_empty_intervals_before_
     CHECK_THROW(std::runtime_error, http_detail::output_constraint_grammar(nested, {}));
 }
 
+TEST_CASE(OutputConstraintFixture, number_bounds_limit_whole_part_and_decimals) {
+    using Schema = nlohmann::ordered_json;
+    struct Range {
+        const char * bounds;
+        std::vector<std::string> valid, invalid;
+    };
+    const Range ranges[] = {
+        {R"({"minimum":0,"maximum":1})", {"0", "-0.0", "0.5", "1", "1.000", "1e-5"},
+         {"-0.1", "1.0000000000000001", "1.5", "2", "1e3", "00.5", "1."}},
+        {R"({"minimum":0.25})", {"0.25", "0.250", "0.3", "7", "10.01"}, {"0", "0.2", "0.249", "-1"}},
+        {R"({"minimum":-1.5,"maximum":2.5})", {"-1.5", "-0.3", "0", "2.50"}, {"-1.51", "-2", "2.51", "3"}},
+        {R"({"minimum":99.5,"maximum":105.25})", {"99.5", "100", "104.99", "105.25"}, {"99.4", "9.9", "105.26", "106"}},
+        {R"({"minimum":0.5,"maximum":0.5})", {"0.5", "0.50"}, {"0", "0.4", "0.51", "1"}},
+        {R"({"exclusiveMinimum":0,"exclusiveMaximum":1})", {"0.0000000000000001", "0.9999999999999999"},
+         {"0", "0.0", "-0", "-0.0", "1", "1.0"}},
+        {R"({"exclusiveMinimum":1e-20,"maximum":1})", {"0.0000000000000001"}, {"0", "0.0"}},
+        {R"({"minimum":1,"exclusiveMinimum":2,"maximum":9,"exclusiveMaximum":3})", {"2.1", "2.9"}, {"1", "2", "3", "9"}},
+        {R"({"maximum":-100.1})", {"-100.1", "-101", "-2000.5"}, {"-100", "-100.09", "0", "101"}},
+        {R"({"maximum":-0.09656})", {"-0.09656", "-0.1"}, {"-0.09655"}},
+        // An exponent is allowed only where it cannot cross a bound.
+        {R"({"minimum":10})", {"10e2", "12.5E+3"}, {"10e-2", "1e5"}},
+        {R"({"minimum":1,"maximum":10})", {"2"}, {"2e0", "2e-1", "2e1"}},
+        {R"({"minimum":0})", {"0", "1e-5", "2.5E+3"}, {"-1", "-1e-5"}},
+        {R"({"exclusiveMinimum":0})", {"1e-5", "0.1"}, {"0", "0e5", "-1"}},
+    };
+    for (const auto & range : ranges) {
+        auto schema = Schema::parse(range.bounds);
+        schema["type"] = "number";
+        const auto root = compile(json_schema_to_grammar(schema));
+        REQUIRE(root != nullptr);
+        const auto accepts = [&](const std::string & text) {
+            auto matcher = *root;
+            matcher.accept_bytes(text);
+            return !matcher.dead() && matcher.can_end();
+        };
+        for (const auto & text : range.valid) CHECK(accepts(text));
+        for (const auto & text : range.invalid) CHECK(!accepts(text));
+    }
+    const std::string nullable = json_schema_to_grammar(Schema::parse(R"({"type":["number","null"],"maximum":1})"));
+    CHECK(matches(nullable, "null"));
+    CHECK(matches(nullable, "0.5"));
+    CHECK(!matches(nullable, "1.5"));
+    for (const char * bounds : {R"({"type":"number","minimum":2,"maximum":1})",
+                                R"({"type":"number","exclusiveMinimum":1,"maximum":1})",
+                                R"({"type":"number","minimum":1e16})",
+                                R"({"type":"number","minimum":0,"exclusiveMinimum":true})"}) {
+        CHECK_THROW(std::runtime_error, json_schema_to_grammar(Schema::parse(bounds)));
+    }
+}
+
 TEST_CASE(OutputConstraintFixture, schema_grammar_applies_items_after_prefix_items) {
     const auto grammar = [](const char * schema) {
         return json_schema_to_grammar(nlohmann::ordered_json::parse(schema));
