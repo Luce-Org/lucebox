@@ -429,6 +429,26 @@ bool tool_choice_requires_call(const json & tool_choice);
 // of `tool_openers` (when given). Throws on a schema it cannot convert.
 std::string output_constraint_grammar(const nlohmann::ordered_json & schema,
                                       const std::vector<std::string> & tool_openers);
+// Natural thinking-close marker text for `arch`, honoring a model-card override.
+std::string default_thinking_marker(const std::string & arch,
+                                    const std::string & card_marker = {});
+// Resolve thinking-marker token IDs unconditionally (for output constraints and
+// hooks), and level-2 force-close token IDs when hard_limit_reply_budget > 0.
+// Returns the close text that was encoded when force-close is active.
+std::string configure_thinking_markers(ServerConfig & config,
+                                       const Tokenizer & tokenizer,
+                                       const std::string & card_marker = {},
+                                       const std::string & card_hint = {});
+// True when the model's thinking boundary is represented by added/control tokens
+// in `tokenizer` rather than ordinary BPE text pieces.
+bool thinking_tags_are_tokens(const ServerConfig & config,
+                              const Tokenizer & tokenizer,
+                              const std::string & chat_codec_id = {});
+// Populate OutputConstraint thinking-wait options for a request starting in thinking.
+void configure_thinking_wait(OutputConstraint::Options & options,
+                             const ServerConfig & config,
+                             const Tokenizer & tokenizer,
+                             const std::string & chat_codec_id = {});
 bool canonical_turn_matches_checkpoint(
     const std::vector<int32_t> & prompt,
     const std::vector<int32_t> & completed_turn,

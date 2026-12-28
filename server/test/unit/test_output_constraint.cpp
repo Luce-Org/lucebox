@@ -5,11 +5,15 @@
 #include "common/gbnf.h"
 #include "common/output_constraint.h"
 #include "common/sampler.h"
+#include "gguf.h"
 #include "server/http_server.h"
 #include "server/json_schema_grammar.h"
+#include "server/tokenizer.h"
 #include "server/tool_parser.h"
 
+#include <algorithm>
 #include <cmath>
+#include <filesystem>
 #include <random>
 #include <stdexcept>
 #include <string>
@@ -755,4 +759,377 @@ TEST_CASE(OutputConstraintFixture, custom_grammar_constrains_tokens) {
     CHECK(constraint.allows(END));
     CHECK(!constraint.allows(YES));
     CHECK(!constraint.allows(NO));
+}
+
+namespace {
+
+// Minimal GGUF v3 fixture for testing production thinking-marker resolution with
+// real Tokenizer control vs. ordinary BPE tokens.
+struct ThinkingMarkerTokenizerFixture {
+    Tokenizer tokenizer;
+    std::filesystem::path path;
+
+    ThinkingMarkerTokenizerFixture(const std::vector<std::string> & control_tokens,
+                                   const std::vector<std::string> & normal_tokens) {
+        std::vector<std::string> tokens;
+        std::vector<uint32_t> types;
+        const auto add = [&](const std::string & tok, uint32_t type) {
+            if (std::find(tokens.begin(), tokens.end(), tok) == tokens.end()) {
+                tokens.push_back(tok);
+                types.push_back(type);
+            }
+        };
+        add("<bos>", 3);
+        add("<eos>", 3);
+        for (const auto & tok : control_tokens) add(tok, 3);
+        for (const auto & tok : normal_tokens) add(tok, 1);
+        // Ensure printable ASCII single-byte tokens exist so encode() always succeeds.
+        for (int ch = 32; ch < 127; ++ch) {
+            add(std::string(1, static_cast<char>(ch)), 1);
+        }
+
+        std::vector<const char *> ptrs;
+        ptrs.reserve(tokens.size());
+        for (const auto & t : tokens) ptrs.push_back(t.c_str());
+
+        gguf_context * g = gguf_init_empty();
+        gguf_set_arr_str(g, "tokenizer.ggml.tokens", ptrs.data(), (int32_t) ptrs.size());
+        gguf_set_arr_data(g, "tokenizer.ggml.token_type", GGUF_TYPE_UINT32,
+                          types.data(), (int32_t) types.size());
+        gguf_set_val_str(g, "tokenizer.ggml.model", "gpt2");
+        gguf_set_val_str(g, "tokenizer.ggml.pre", "qwen35");
+        gguf_set_val_u32(g, "tokenizer.ggml.bos_token_id", 0);
+        gguf_set_val_u32(g, "tokenizer.ggml.eos_token_id", 1);
+
+        static int serial = 0;
+        path = std::filesystem::temp_directory_path() /
+            ("luce_test_think_marker_" + std::to_string(++serial) + ".gguf");
+        gguf_write_to_file(g, path.string().c_str(), /*only_meta=*/false);
+        gguf_free(g);
+
+        if (!tokenizer.load_from_gguf(path.string().c_str())) {
+            throw std::runtime_error("failed to load tokenizer fixture: " + path.string());
+        }
+    }
+
+    ~ThinkingMarkerTokenizerFixture() {
+        std::error_code ec;
+        std::filesystem::remove(path, ec);
+    }
+
+    std::shared_ptr<const ConstraintVocab> constraint_vocab() const {
+        std::vector<std::string> pieces((size_t) tokenizer.vocab_size());
+        for (int32_t id = 0; id < tokenizer.vocab_size(); ++id) {
+            pieces[(size_t) id] = tokenizer.token_text(id);
+        }
+        return ConstraintVocab::build(std::move(pieces), {tokenizer.eos_id()});
+    }
+};
+
+}  // namespace
+
+TEST_CASE(OutputConstraintFixture, configures_thinking_boundaries_through_production_path) {
+    // 1. NemoChonk with [/THINK] as an added control token and reply budget disabled (0):
+    //    think_marker_token_ids is still populated, think_close_token_ids stays empty,
+    //    and OutputConstraint matches only the control token (ignoring ordinary text).
+    {
+        ThinkingMarkerTokenizerFixture fx({"[THINK]", "[/THINK]"}, {"[/", "THINK]", "Sure"});
+        ServerConfig cfg;
+        cfg.arch = "nemochonk";
+        cfg.hard_limit_reply_budget = 0;
+        http_detail::configure_thinking_markers(cfg, fx.tokenizer);
+
+        const int32_t close_id = fx.tokenizer.token_to_id("[/THINK]");
+        CHECK(close_id >= 0);
+        CHECK(cfg.think_marker_token_ids == std::vector<int32_t>{close_id});
+        CHECK(cfg.think_close_token_ids.empty());
+        CHECK(http_detail::thinking_tags_are_tokens(cfg, fx.tokenizer, "nemochonk/1"));
+
+        OutputConstraint::Options opts;
+        http_detail::configure_thinking_wait(opts, cfg, fx.tokenizer, "nemochonk/1");
+        CHECK(opts.wait_for == "[/THINK]");
+        CHECK(opts.wait_for_token == close_id);
+        CHECK(opts.wait_for_tokens == std::vector<int32_t>{close_id});
+
+        OutputConstraint c(fx.constraint_vocab(),
+            compile(json_schema_to_grammar(nlohmann::ordered_json::parse(kSchemaA))), opts);
+        CHECK(!c.engaged());
+        c.accept(fx.tokenizer.token_to_id("[/"));
+        c.accept(fx.tokenizer.token_to_id("THINK]"));
+        CHECK(!c.engaged());
+        c.accept(close_id);
+        CHECK(c.engaged());
+    }
+
+    // 2. NemoChonk tokenizer where "[/THINK]" is NOT an added/control token (only BPE pieces):
+    //    must NOT promote ordinary BPE pieces to wait_for_tokens; retains text matching.
+    {
+        ThinkingMarkerTokenizerFixture fx({}, {"[/", "THINK]", "Sure"});
+        ServerConfig cfg;
+        cfg.arch = "nemochonk";
+        cfg.hard_limit_reply_budget = 0;
+        http_detail::configure_thinking_markers(cfg, fx.tokenizer);
+
+        CHECK(!cfg.think_marker_token_ids.empty());
+        CHECK(!http_detail::thinking_tags_are_tokens(cfg, fx.tokenizer, "nemochonk/1"));
+
+        OutputConstraint::Options opts;
+        http_detail::configure_thinking_wait(opts, cfg, fx.tokenizer, "nemochonk/1");
+        CHECK(opts.wait_for == "[/THINK]");
+        CHECK(opts.wait_for_token == -1);
+        CHECK(opts.wait_for_tokens.empty());
+    }
+
+    // 3. Inkling2 (<|end_message|>) with hard_limit_reply_budget == 0.
+    {
+        ThinkingMarkerTokenizerFixture fx({"<|end_message|>"}, {"<|end_", "message|>", "Sure"});
+        ServerConfig cfg;
+        cfg.arch = "inkling2_loop";
+        cfg.hard_limit_reply_budget = 0;
+        http_detail::configure_thinking_markers(cfg, fx.tokenizer);
+
+        const int32_t end_id = fx.tokenizer.token_to_id("<|end_message|>");
+        CHECK(end_id >= 0);
+        CHECK(cfg.think_marker_token_ids == std::vector<int32_t>{end_id});
+        CHECK(cfg.think_close_token_ids.empty());
+        CHECK(http_detail::thinking_tags_are_tokens(cfg, fx.tokenizer, "inkling2/1"));
+
+        OutputConstraint::Options opts;
+        http_detail::configure_thinking_wait(opts, cfg, fx.tokenizer, "inkling2/1");
+        CHECK(opts.wait_for == "<|end_message|>");
+        CHECK(opts.wait_for_token == end_id);
+        CHECK(opts.wait_for_tokens == std::vector<int32_t>{end_id});
+
+        OutputConstraint c(fx.constraint_vocab(),
+            compile(json_schema_to_grammar(nlohmann::ordered_json::parse(kSchemaA))), opts);
+        c.accept(fx.tokenizer.token_to_id("<|end_"));
+        c.accept(fx.tokenizer.token_to_id("message|>"));
+        CHECK(!c.engaged());
+        c.accept(end_id);
+        CHECK(c.engaged());
+    }
+
+    // 4. Gemma4 (<channel|>) with hard_limit_reply_budget == 0 and no chat codec.
+    {
+        ThinkingMarkerTokenizerFixture fx({"<channel|>"}, {"<channel", "|>", "Sure"});
+        ServerConfig cfg;
+        cfg.arch = "gemma4";
+        cfg.hard_limit_reply_budget = 0;
+        http_detail::configure_thinking_markers(cfg, fx.tokenizer);
+
+        const int32_t ch_id = fx.tokenizer.token_to_id("<channel|>");
+        CHECK(ch_id >= 0);
+        CHECK(cfg.think_marker_token_ids == std::vector<int32_t>{ch_id});
+        CHECK(cfg.think_close_token_ids.empty());
+        CHECK(http_detail::thinking_tags_are_tokens(cfg, fx.tokenizer, ""));
+
+        OutputConstraint::Options opts;
+        http_detail::configure_thinking_wait(opts, cfg, fx.tokenizer, "");
+        CHECK(opts.wait_for == "<channel|>");
+        CHECK(opts.wait_for_token == ch_id);
+        CHECK(opts.wait_for_tokens == std::vector<int32_t>{ch_id});
+
+        OutputConstraint c(fx.constraint_vocab(),
+            compile(json_schema_to_grammar(nlohmann::ordered_json::parse(kSchemaA))), opts);
+        c.accept(fx.tokenizer.token_to_id("<channel"));
+        c.accept(fx.tokenizer.token_to_id("|>"));
+        CHECK(!c.engaged());
+        c.accept(ch_id);
+        CHECK(c.engaged());
+    }
+
+    // 5. Canonical reasoning architecture (</think>): works with budget=0 and keeps
+    //    force-close independently controlled by hard_limit_reply_budget > 0.
+    {
+        ThinkingMarkerTokenizerFixture fx({"<think>", "</think>"}, {"</", "think>", "Sure"});
+        ServerConfig cfg;
+        cfg.arch = "qwen35";
+        cfg.hard_limit_reply_budget = 0;
+        http_detail::configure_thinking_markers(cfg, fx.tokenizer);
+
+        const int32_t close_id = fx.tokenizer.token_to_id("</think>");
+        CHECK(close_id >= 0);
+        CHECK(cfg.think_marker_token_ids == std::vector<int32_t>{close_id});
+        CHECK(cfg.think_close_token_ids.empty());
+
+        OutputConstraint::Options opts;
+        http_detail::configure_thinking_wait(opts, cfg, fx.tokenizer, "qwen35/1");
+        CHECK(opts.wait_for == "</think>");
+        CHECK(opts.wait_for_token == close_id);
+        CHECK(opts.wait_for_tokens == std::vector<int32_t>{close_id});
+
+        // Enabling hard_limit_reply_budget populates think_close_token_ids without
+        // disturbing the resolved marker token IDs.
+        cfg.hard_limit_reply_budget = 512;
+        http_detail::configure_thinking_markers(cfg, fx.tokenizer);
+        CHECK(cfg.think_marker_token_ids == std::vector<int32_t>{close_id});
+        CHECK(cfg.think_close_token_ids == std::vector<int32_t>{close_id});
+    }
+}
+
+TEST_CASE(OutputConstraintFixture, waits_for_architecture_thinking_token_not_literal_text) {
+    enum ArchTok : int32_t {
+        A_OBJ_OPEN, A_OBJ_CLOSE, A_KEY_A, A_COLON, A_ONE, A_PROSE,
+        A_BRACKET_SLASH, A_THINK_WORD, A_NEMOCHONK_CLOSE, A_END, A_N_TOK,
+    };
+    std::vector<std::string> pieces(A_N_TOK);
+    pieces[A_OBJ_OPEN] = "{";
+    pieces[A_OBJ_CLOSE] = "}";
+    pieces[A_KEY_A] = "\"a\"";
+    pieces[A_COLON] = ":";
+    pieces[A_ONE] = "1";
+    pieces[A_PROSE] = "Sure";
+    pieces[A_BRACKET_SLASH] = "[/";
+    pieces[A_THINK_WORD] = "THINK]";
+    pieces[A_NEMOCHONK_CLOSE] = "[/THINK]";
+    pieces[A_END] = "</s>";
+    auto vocab = ConstraintVocab::build(std::move(pieces), {A_END});
+
+    // NemoChonk with natural marker resolved (even when hard_limit_reply_budget == 0
+    // or default): wait_for="[/THINK]" and wait_for_tokens={A_NEMOCHONK_CLOSE}.
+    OutputConstraint::Options options;
+    options.wait_for = "[/THINK]";
+    options.wait_for_token = A_NEMOCHONK_CLOSE;
+    options.wait_for_tokens = {A_NEMOCHONK_CLOSE};
+    OutputConstraint constraint(vocab, compile(json_schema_to_grammar(nlohmann::ordered_json::parse(kSchemaA))), options);
+
+    CHECK(!constraint.engaged());
+    CHECK(constraint.allows(A_PROSE));
+
+    // Ordinary text pieces spelling "[/THINK]" must not engage the grammar.
+    constraint.accept(A_PROSE);
+    constraint.accept(A_BRACKET_SLASH);
+    constraint.accept(A_THINK_WORD);
+    CHECK(!constraint.engaged());
+    CHECK(constraint.allows(A_PROSE));
+
+    // The actual [/THINK] control token engages the JSON grammar.
+    constraint.accept(A_NEMOCHONK_CLOSE);
+    CHECK(constraint.engaged());
+    CHECK(!constraint.allows(A_PROSE));
+    CHECK(constraint.allows(A_OBJ_OPEN));
+
+    // Gemma4 <channel|> control token vs. literal "<channel|>" text pieces.
+    enum GemmaTok : int32_t {
+        G_OBJ_OPEN, G_PROSE, G_CH_PREFIX, G_CH_SUFFIX, G_CH_CLOSE, G_END, G_N_TOK,
+    };
+    std::vector<std::string> g_pieces(G_N_TOK);
+    g_pieces[G_OBJ_OPEN] = "{";
+    g_pieces[G_PROSE] = "Sure";
+    g_pieces[G_CH_PREFIX] = "<channel";
+    g_pieces[G_CH_SUFFIX] = "|>";
+    g_pieces[G_CH_CLOSE] = "<channel|>";
+    g_pieces[G_END] = "<eos>";
+    auto g_vocab = ConstraintVocab::build(std::move(g_pieces), {G_END});
+
+    OutputConstraint::Options g_opts;
+    g_opts.wait_for = "<channel|>";
+    g_opts.wait_for_token = G_CH_CLOSE;
+    g_opts.wait_for_tokens = {G_CH_CLOSE};
+    OutputConstraint g_constraint(g_vocab, compile(json_schema_to_grammar(nlohmann::ordered_json::parse(kSchemaA))), g_opts);
+    g_constraint.accept(G_CH_PREFIX);
+    g_constraint.accept(G_CH_SUFFIX);
+    CHECK(!g_constraint.engaged());
+    CHECK(g_constraint.allows(G_PROSE));
+    g_constraint.accept(G_CH_CLOSE);
+    CHECK(g_constraint.engaged());
+    CHECK(!g_constraint.allows(G_PROSE));
+    CHECK(g_constraint.allows(G_OBJ_OPEN));
+}
+
+TEST_CASE(OutputConstraintFixture, waits_for_multi_token_thinking_sequence_with_overlap) {
+    enum SeqTok : int32_t {
+        S_OBJ_OPEN, S_OBJ_CLOSE, S_KEY_A, S_COLON, S_ONE, S_PROSE,
+        S_TOK_A, S_TOK_B, S_TEXT_AB, S_END, S_N_TOK,
+    };
+    std::vector<std::string> pieces(S_N_TOK);
+    pieces[S_OBJ_OPEN] = "{";
+    pieces[S_OBJ_CLOSE] = "}";
+    pieces[S_KEY_A] = "\"a\"";
+    pieces[S_COLON] = ":";
+    pieces[S_ONE] = "1";
+    pieces[S_PROSE] = "Sure";
+    pieces[S_TOK_A] = "<t1>";
+    pieces[S_TOK_B] = "<t2>";
+    pieces[S_TEXT_AB] = "<t1><t1><t2>";
+    pieces[S_END] = "</s>";
+    auto vocab = ConstraintVocab::build(std::move(pieces), {S_END});
+
+    OutputConstraint::Options options;
+    options.wait_for = "<t1><t1><t2>";
+    options.wait_for_tokens = {S_TOK_A, S_TOK_A, S_TOK_B};
+    OutputConstraint constraint(vocab, compile(json_schema_to_grammar(nlohmann::ordered_json::parse(kSchemaA))), options);
+
+    // Ordinary text token with identical spelling must not engage.
+    constraint.accept(S_TEXT_AB);
+    CHECK(!constraint.engaged());
+
+    // Overlapping prefix: <t1>, <t1>, <t1>, <t2> must match at the last three tokens.
+    constraint.accept(S_TOK_A);
+    constraint.accept(S_TOK_A);
+    CHECK(!constraint.engaged());
+    constraint.accept(S_TOK_A);
+    CHECK(!constraint.engaged());
+    constraint.accept(S_TOK_B);
+    CHECK(constraint.engaged());
+    CHECK(!constraint.allows(S_PROSE));
+    CHECK(constraint.allows(S_OBJ_OPEN));
+}
+
+TEST_CASE(OutputConstraintFixture, multi_token_thinking_sequence_snapshot_and_reset) {
+    enum SeqTok : int32_t {
+        S_OBJ_OPEN, S_OBJ_CLOSE, S_KEY_A, S_COLON, S_ONE, S_PROSE,
+        S_TOK_A, S_TOK_B, S_END, S_N_TOK,
+    };
+    std::vector<std::string> pieces(S_N_TOK);
+    pieces[S_OBJ_OPEN] = "{";
+    pieces[S_OBJ_CLOSE] = "}";
+    pieces[S_KEY_A] = "\"a\"";
+    pieces[S_COLON] = ":";
+    pieces[S_ONE] = "1";
+    pieces[S_PROSE] = "Sure";
+    pieces[S_TOK_A] = "<t1>";
+    pieces[S_TOK_B] = "<t2>";
+    pieces[S_END] = "</s>";
+    auto vocab = ConstraintVocab::build(std::move(pieces), {S_END});
+
+    OutputConstraint::Options options;
+    options.wait_for = "<t1><t1><t2>";
+    options.wait_for_tokens = {S_TOK_A, S_TOK_A, S_TOK_B};
+    OutputConstraint constraint(vocab, compile(json_schema_to_grammar(nlohmann::ordered_json::parse(kSchemaA))), options);
+
+    // Feed first token of multi-token marker, then snapshot while token_match_len_ > 0.
+    constraint.accept(S_TOK_A);
+    CHECK(!constraint.engaged());
+    auto snap = constraint.snapshot();
+    CHECK(!snap->engaged());
+
+    // Snapshot preserves partial match: second <t1> does not engage yet, <t2> engages.
+    snap->accept(S_TOK_A);
+    CHECK(!snap->engaged());
+    snap->accept(S_TOK_B);
+    CHECK(snap->engaged());
+    CHECK(!snap->allows(S_PROSE));
+    CHECK(snap->allows(S_OBJ_OPEN));
+
+    // Original constraint remains independent and still waiting.
+    CHECK(!constraint.engaged());
+    CHECK(constraint.allows(S_PROSE));
+
+    // Advance original to 2/3 matched, then reset() and verify old partial match is cleared.
+    constraint.accept(S_TOK_A);
+    CHECK(!constraint.engaged());
+    constraint.reset();
+    CHECK(!constraint.engaged());
+    constraint.accept(S_TOK_B);
+    CHECK(!constraint.engaged());  // Must not combine pre-reset <t1><t1> with post-reset <t2>.
+
+    // A complete new marker after reset engages cleanly.
+    constraint.accept(S_TOK_A);
+    constraint.accept(S_TOK_A);
+    CHECK(!constraint.engaged());
+    constraint.accept(S_TOK_B);
+    CHECK(constraint.engaged());
+    CHECK(!constraint.allows(S_PROSE));
+    CHECK(constraint.allows(S_OBJ_OPEN));
 }
