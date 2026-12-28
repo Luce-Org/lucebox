@@ -16,6 +16,7 @@
 #include "socket_handle.h"
 #include "client_send_buffer.h"
 #include "common/model_backend.h"
+#include "common/model_capabilities.h"
 #include "common/lora_spec.h"
 #include "common/batching/paged_kv_offload.h"
 #include "common/output_constraint.h"
@@ -533,6 +534,7 @@ struct PflashChatTurn {
     int content_end = -1;
     int turn_end = -1;
     std::string role;       // "user", "assistant", "system", "tool", ...
+    bool headerless = false; // implicit turn with no opening role marker (Mistral 5 assistant)
 };
 
 struct PflashChatTurnSpan {
@@ -541,6 +543,10 @@ struct PflashChatTurnSpan {
     int content_end = -1;
     int turn_end = -1;
     int generation_begin = -1;
+    // Byte offset of the generation prompt start in the decoded prompt text,
+    // or npos when unset. Lets apply_unified_view resolve the target tail
+    // exactly even when a drafter merges "|><|" across "<|eot|><|start|>".
+    size_t generation_byte = std::string::npos;
     bool later_turns = false;
     // Every turn before the generation prompt, in order; ``query_turn``
     // indexes the one above. Tool output wrapped in a user turn has role
@@ -1014,11 +1020,14 @@ private:
     }
     // Prompt preparation keeps PFlash out of the decode path.
     PreparedPrompt prepare_prompt(const ParsedRequest & req);
-    // Concurrent dense Qwen3.5 serving compresses on the scheduler's PFlash
-    // thread (scheduler.cpp), for prompts up to --max-ctx; other engines keep
-    // their paths.
+    // Concurrent dense Qwen3.5, Muse Glimmer, and NemoChonk serving compress
+    // on the scheduler's PFlash thread (scheduler.cpp), for prompts up to
+    // --max-ctx; other engines keep their paths.
     bool pflash_concurrent_serving() {
-        return backend_.batch_engine() != nullptr && config_.arch == "qwen35" &&
+        return backend_.batch_engine() != nullptr &&
+               (config_.arch == "qwen35" ||
+                luce::common::arch_is_muse_glimmer_family(config_.arch) ||
+                config_.arch == "nemochonk") &&
                http_pflash_active();
     }
     std::string apply_pflash_compression(const ParsedRequest & req,

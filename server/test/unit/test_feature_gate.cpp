@@ -794,17 +794,17 @@ void test_model_capability_tables() {
     // arch_is_supported() must match create_backend()'s dispatch chain.
     for (const char * arch : {"qwen35", "qwen35moe", "qwen4exp", "laguna",
                               "qwen3", "gemma4", "deepseek4", "muse_glimmer",
-                              "muse-glimmer"}) {
+                              "muse-glimmer", "nemochonk"}) {
         CHECK(arch_is_supported(arch));
     }
     CHECK(!arch_is_supported(""));
     CHECK(!arch_is_supported("qwen36"));  // model_card has a branch; the factory does not
     CHECK(!arch_is_supported("llama"));
 
-    CHECK(arch_supports_pflash_compression("deepseek4"));
     // The drafter scores for any target: every model Lucebox serves compresses.
     for (const char * arch : {"qwen35", "qwen3", "qwen4exp", "deepseek4", "deepseek41",
-                              "inkling2_loop", "inkling2"}) {
+                              "inkling2_loop", "inkling2", "muse_glimmer", "muse-glimmer",
+                              "nemochonk"}) {
         CHECK(arch_supports_pflash_compression(arch));
     }
 
@@ -815,7 +815,6 @@ void test_model_capability_tables() {
 
     CHECK(!arch_supports_layer_split("qwen4exp"));
     CHECK(!arch_supports_remote_draft("qwen4exp"));
-    CHECK(arch_supports_pflash_compression("qwen4exp"));
 
     // Muse Glimmer rows: supports layer splitting and decode_draft in both
     // placements; paged attention is monolithic-only.
@@ -1025,6 +1024,56 @@ void test_feature_gate_ple_requires_qwen4exp() {
     CHECK(!gate_result(args, "deepseek41", PlacementBackend::Hip).empty());
 }
 
+void test_feature_gate_muse_glimmer_and_nemochonk_pflash_and_concurrency() {
+    BackendAdmissionContext pflash;
+    pflash.pflash_enabled = true;
+    pflash.pflash_drafter_configured = true;
+
+    // Muse Glimmer: PFlash + --paged-attention + --max-concurrency > 1 OK;
+    // paged C=1 + PFlash rejected.
+    for (const char * arch : {"muse_glimmer", "muse-glimmer"}) {
+        BackendArgs conc;
+        conc.model_path = "/nonexistent/muse.gguf";
+        conc.device.backend = PlacementBackend::Hip;
+        conc.device.gpu = 0;
+        conc.paged_attention = true;
+        conc.max_concurrency = 4;
+        CHECK(gate_result(conc, arch, PlacementBackend::Hip, pflash).empty());
+        BackendArgs cuda_conc = conc;
+        cuda_conc.device.backend = PlacementBackend::Cuda;
+        CHECK(gate_result(cuda_conc, arch, PlacementBackend::Cuda, pflash).empty());
+
+        BackendArgs paged_c1 = conc;
+        paged_c1.max_concurrency = 1;
+        CHECK(gate_result(paged_c1, arch, PlacementBackend::Hip, pflash)
+                  .find("--max-concurrency > 1") != std::string::npos);
+    }
+
+    // NemoChonk: non-paged --max-concurrency 2 (with/without PFlash) OK,
+    // --max-concurrency 3 rejected, --paged-attention rejected.
+    BackendArgs nemo;
+    nemo.model_path = "/nonexistent/nemochonk.gguf";
+    nemo.device.backend = PlacementBackend::Hip;
+    nemo.device.gpu = 0;
+    nemo.device.max_ctx = 32768;
+
+    BackendArgs nemo_c2 = nemo;
+    nemo_c2.max_concurrency = 2;
+    CHECK(gate_result(nemo_c2, "nemochonk", PlacementBackend::Hip).empty());
+    CHECK(gate_result(nemo_c2, "nemochonk", PlacementBackend::Hip, pflash).empty());
+
+    BackendArgs nemo_c3 = nemo;
+    nemo_c3.max_concurrency = 3;
+    CHECK(gate_result(nemo_c3, "nemochonk", PlacementBackend::Hip)
+              .find("1..2") != std::string::npos);
+
+    BackendArgs nemo_paged = nemo;
+    nemo_paged.paged_attention = true;
+    CHECK(!gate_result(nemo_paged, "nemochonk", PlacementBackend::Hip).empty());
+    nemo_paged.max_concurrency = 2;
+    CHECK(!gate_result(nemo_paged, "nemochonk", PlacementBackend::Hip).empty());
+}
+
 void test_feature_gate_lora_by_architecture_and_placement() {
     CHECK(arch_supports_lora("qwen35", false));
     CHECK(arch_supports_lora("qwen35", true));
@@ -1158,5 +1207,6 @@ TEST_CASE(FeatureGateFixture, feature_gate_suite) {
     test_inkling2_hip_only_and_verify_width();
     test_paged_kv_auto_pool_sizing();
     test_feature_gate_ple_requires_qwen4exp();
+    test_feature_gate_muse_glimmer_and_nemochonk_pflash_and_concurrency();
     test_feature_gate_lora_by_architecture_and_placement();
 }

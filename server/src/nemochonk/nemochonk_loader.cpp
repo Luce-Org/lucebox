@@ -337,7 +337,10 @@ bool load_nemochonk_model(const std::string & path,
                           ggml_backend_t expert_backend,
                           int max_ctx,
                           NemoChonkWeights & out,
-                          bool caches_already_allocated) {
+                          bool caches_already_allocated,
+                          int num_slots,
+                          size_t target_pflash_reserve_bytes,
+                          size_t expert_pflash_reserve_bytes) {
     const auto t_load_begin = std::chrono::steady_clock::now();
     free_nemochonk_weights(out);
     out.backend = backend;
@@ -984,10 +987,11 @@ bool load_nemochonk_model(const std::string & path,
             ? (size_t) (2 * (int) head_k + (int) idx_dim) * mtp_cache_tokens * 2
             : 0) +
         rollback_bytes_one;
-    // Two concurrent serving slots each own a cache. When reloading during
+    const int slots = std::clamp(num_slots, 1, 2);
+    // Each concurrent serving slot owns a cache. When reloading during
     // unpark(), those caches are already allocated on `backend` so target_free
     // already reflects them.
-    const size_t cache_bytes = caches_already_allocated ? 0 : cache_bytes_one * 2;
+    const size_t cache_bytes = caches_already_allocated ? 0 : cache_bytes_one * (size_t) slots;
     // Placement knobs (defaults are the fast/safe automatic config):
     //   NEMOCHONK_TARGET_EXPERT_LAYERS=N  place the first N MoE layers' routed
     //                                    expert stacks on the target (0 = none)
@@ -1003,6 +1007,7 @@ bool load_nemochonk_model(const std::string & path,
             if (end != r && *end == '\0' && v >= 0) reserve_bytes = (size_t) v << 20;
         }
     }
+    reserve_bytes += target_pflash_reserve_bytes;
     size_t target_free = 0, target_total = 0;
     if (ggml_backend_dev_t target_dev = ggml_backend_get_device(backend)) {
         ggml_backend_dev_memory(target_dev, &target_free, &target_total);
@@ -1305,7 +1310,7 @@ bool load_nemochonk_model(const std::string & path,
         constexpr size_t kTargetPrefillHeadroom = (size_t) 5500 << 20;
         constexpr size_t kExpertPrefillHeadroom = (size_t) 8 << 30;
         const long long avail_target = target_budget - (long long) decode_tp_target_bytes - (long long) kTargetPrefillHeadroom;
-        const long long avail_expert = (long long) expert_free - (long long) expert_decode_bytes - (long long) kExpertPrefillHeadroom;
+        const long long avail_expert = (long long) expert_free - (long long) expert_decode_bytes - (long long) kExpertPrefillHeadroom - (long long) expert_pflash_reserve_bytes;
         if (!pure_expert_layers.empty() && avail_target > 0 && avail_expert > 0) {
             const int want_ff = parse_env_int_or("NEMOCHONK_PREFILL_TP_FF", 2560);
             int chosen_ff = 0;
@@ -1422,7 +1427,7 @@ bool load_nemochonk_model(const std::string & path,
         const size_t lm_exp_est = ve_est > 0
             ? ggml_row_size(out.output->type, out.output->ne[0]) * (size_t) ve_est : 0;
         if (exp_free_chk == 0 ||
-            (long long) exp_free_chk < (long long) (exp_committed_est + lm_exp_est + ((size_t) 1 << 30))) {
+            (long long) exp_free_chk < (long long) (exp_committed_est + lm_exp_est + expert_pflash_reserve_bytes + ((size_t) 1 << 30))) {
             lmhead_tp_pct = 0;
         }
     }
@@ -1713,21 +1718,50 @@ bool load_nemochonk_model(const std::string & path,
         out.extra_meta_ctxs.push_back(shards[s].meta);
     }
 
-    out.buf = ggml_backend_alloc_buffer(backend, allocation_size);
-    if (!out.buf && out.tok_embd_gpu) {
-        std::fprintf(stderr, "[nemochonk] target buffer OOM; retrying without optional token_embd.gpu\n");
+    auto drop_tok_embd_gpu = [&]() {
         out.tok_embd_gpu = nullptr;
         fused_allocs.resize(fused_before_emb);
         allocation_size = alloc_before_emb;
         dense_alloc_size = dense_before_emb;
-        out.buf = ggml_backend_alloc_buffer(backend, allocation_size);
-    }
-    if (!out.buf && synth_draft_q4 && out.mtp.draft_output && out.output_target == nullptr) {
-        std::fprintf(stderr, "[nemochonk] target buffer OOM; retrying without optional q4_0 draft_output\n");
+    };
+    auto drop_synth_draft_q4 = [&]() {
         out.mtp.draft_output = nullptr;
         fused_allocs.resize(fused_before_draft);
         allocation_size = alloc_before_draft;
         dense_alloc_size = dense_before_draft;
+    };
+    const auto target_exceeds_free = [&]() -> bool {
+        return allocation_size > target_free ||
+               cache_bytes > target_free - allocation_size ||
+               reserve_bytes > target_free - allocation_size - cache_bytes;
+    };
+    if (target_pflash_reserve_bytes > 0 && target_free > 0 && target_exceeds_free()) {
+        if (out.tok_embd_gpu) {
+            std::fprintf(stderr, "[nemochonk] target PFlash reserve tight; dropping optional token_embd.gpu\n");
+            drop_tok_embd_gpu();
+        }
+        if (target_exceeds_free() && synth_draft_q4 && out.mtp.draft_output && out.output_target == nullptr) {
+            std::fprintf(stderr, "[nemochonk] target PFlash reserve tight; dropping optional q4_0 draft_output\n");
+            drop_synth_draft_q4();
+        }
+        if (target_exceeds_free()) {
+            return fail("target weights (" + std::to_string(allocation_size) +
+                        " bytes) + caches (" + std::to_string(cache_bytes) +
+                        " bytes) + reserve including PFlash (" + std::to_string(reserve_bytes) +
+                        " bytes, pflash=" + std::to_string(target_pflash_reserve_bytes) +
+                        " bytes) exceed free target VRAM (" + std::to_string(target_free) + " bytes)");
+        }
+    }
+
+    out.buf = ggml_backend_alloc_buffer(backend, allocation_size);
+    if (!out.buf && out.tok_embd_gpu) {
+        std::fprintf(stderr, "[nemochonk] target buffer OOM; retrying without optional token_embd.gpu\n");
+        drop_tok_embd_gpu();
+        out.buf = ggml_backend_alloc_buffer(backend, allocation_size);
+    }
+    if (!out.buf && synth_draft_q4 && out.mtp.draft_output && out.output_target == nullptr) {
+        std::fprintf(stderr, "[nemochonk] target buffer OOM; retrying without optional q4_0 draft_output\n");
+        drop_synth_draft_q4();
         out.buf = ggml_backend_alloc_buffer(backend, allocation_size);
     }
     if (!out.buf) return fail("target weight buffer allocation failed (" +
@@ -1735,6 +1769,20 @@ bool load_nemochonk_model(const std::string & path,
     ggml_backend_buffer_set_usage(out.buf, GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
 
     if (expert_size > 0) {
+        if (expert_pflash_reserve_bytes > 0 && expert_backend != nullptr) {
+            size_t exp_free = 0, exp_total = 0;
+            if (ggml_backend_dev_t exp_dev = ggml_backend_get_device(expert_backend)) {
+                ggml_backend_dev_memory(exp_dev, &exp_free, &exp_total);
+            }
+            if (exp_free > 0 &&
+                (expert_size > exp_free || expert_pflash_reserve_bytes > exp_free - expert_size)) {
+                return fail("expert weights (" + std::to_string(expert_size) +
+                            " bytes) + PFlash reserve (" +
+                            std::to_string(expert_pflash_reserve_bytes) +
+                            " bytes) exceed free expert VRAM (" +
+                            std::to_string(exp_free) + " bytes)");
+            }
+        }
         out.expert_buf = ggml_backend_alloc_buffer(expert_backend, expert_size);
         if (!out.expert_buf) {
             return fail("expert weight buffer allocation failed (" +

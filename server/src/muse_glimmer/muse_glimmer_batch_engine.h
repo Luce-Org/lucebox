@@ -58,6 +58,7 @@ public:
 
     bool supports_prefix_store() const override { return true; }
     bool supports_image_prefix_keys() const override { return true; }
+    bool prefix_checkpoint_restorable(PrefixStoreRef checkpoint) const override;
     size_t estimate_prefix_store_bytes(int tokens) const override;
     void discard_prefix_store(PrefixStoreRef checkpoint) override;
     bool arm_followup_capture(int slot, PrefixCaptureTicket ticket,

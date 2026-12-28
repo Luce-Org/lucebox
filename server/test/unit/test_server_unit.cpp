@@ -219,6 +219,17 @@ struct SchedulerTestHarness {
         return server.ram_restorable_prefix_tokens(prompt);
     }
 
+    static http_detail::PflashRestorablePrefix restorable_prefix_tokens(
+            HttpServer & server, const std::vector<int32_t> & prompt,
+            const DiskPrefixCachePolicy & disk_policy) {
+        return server.restorable_prefix_tokens(prompt, disk_policy);
+    }
+
+    static void attach_engine_checkpoints(
+            HttpServer & server, BatchEngine & engine) {
+        server.engine_checkpoints_.emplace(engine, server.checkpoints_);
+    }
+
     static void enqueue(HttpServer & server, ServerJob * job) {
         server.enqueue(job);
     }
@@ -2136,76 +2147,105 @@ TEST_CASE(ServerUnitFixture,
     TEST_ASSERT_MSG(inkling2.generation.empty(), inkling2.generation);
 }
 
-// Request probe: the human user messages' content spans, by message ROLE,
-// latest first, as the server maps them from the codec's render (Qwen3.5).
-static std::vector<std::string> pflash_human_contents(const std::vector<ChatMessage> & messages) {
-    const RenderedPrompt prompt = codec_layout("qwen3.5", messages);
-    std::vector<std::string> out;
-    for (size_t index = messages.size(); index-- > 0 && out.size() < 2;) {
-        if (messages[index].role != "user") continue;
-        const PromptSpan & span = prompt.messages[index].content;
-        out.push_back(span.valid() ? span_text(prompt, span) : std::string());
+TEST_CASE(ServerUnitFixture,
+        test_pflash_chat_query_turn_muse_and_straddling_drafter_merge) {
+    const std::string rendered =
+        "<|start|>system<|message|>sys<|eot|>"
+        "<|start|>user<|message|>q1<|eot|>"
+        "<|start|>assistant to=user<|message|>a1<|eot|>"
+        "<|start|>tool bash<|message|><tool_output>out</tool_output><|eot|>"
+        "<|start|>user<|message|>latest<|eot|>"
+        "<|start|>assistant";
+    const std::string target_path = write_pflash_bpe_tokenizer_fixture(
+        {"sys", "q1", "a1", "out", "latest", "system", "user", "assistant",
+         "tool", " to", "=user", " bash", "<tool_output>", "</tool_output>"},
+        rendered,
+        {"<|start|>", "<|message|>", "<|eot|>", "<|eom|>"});
+    // Drafter lacks Muse control tokens and merges "|>" + "<|" into "|><|"
+    // across "<|eot|><|start|>".
+    const std::string drafter_path = write_pflash_bpe_tokenizer_fixture(
+        {"sys", "q1", "a1", "out", "latest", "system", "user", "assistant",
+         "tool", " to", "=user", " bash"},
+        rendered,
+        {"<|im_start|>", "<|im_end|>"},
+        {"|><|"});
+    Tokenizer target_tok, drafter_tok;
+    TEST_ASSERT(target_tok.load_from_gguf(target_path.c_str()));
+    TEST_ASSERT(drafter_tok.load_from_gguf(drafter_path.c_str()));
+    unlink(target_path.c_str());
+    unlink(drafter_path.c_str());
+
+    ChatMarkers markers;
+    TEST_ASSERT(resolve_chat_markers(target_tok, markers));
+    TEST_ASSERT(markers.family == "muse");
+
+    const auto drafter_ids = drafter_tok.encode(rendered);
+    bool saw_merge = false;
+    for (int32_t id : drafter_ids) {
+        if (drafter_tok.token_text(id) == "|><|") saw_merge = true;
     }
-    return out;
+    TEST_ASSERT_MSG(saw_merge, "expected drafter fixture to emit |><| merge");
+
+    const auto turn = http_detail::pflash_chat_query_turn(
+        target_tok, markers, drafter_tok, drafter_ids);
+    TEST_ASSERT(turn.valid());
+    const size_t expected_gen_byte = rendered.rfind("<|start|>assistant");
+    TEST_ASSERT(expected_gen_byte != std::string::npos);
+    TEST_ASSERT_MSG(turn.generation_byte == expected_gen_byte,
+                    "generation_byte=" + std::to_string(turn.generation_byte) +
+                        " expected=" + std::to_string(expected_gen_byte));
+    TEST_ASSERT(!turn.later_turns);
+    TEST_ASSERT(turn.query_turn == 4);
+    std::vector<std::string> roles;
+    for (const auto & t : turn.turns) roles.push_back(t.role);
+    TEST_ASSERT(roles == std::vector<std::string>({"system", "user", "assistant", "tool", "user"}));
+    TEST_ASSERT_MSG(
+        drafter_tok.decode({drafter_ids.begin() + turn.content_begin,
+                            drafter_ids.begin() + turn.content_end}) == "latest",
+        drafter_tok.decode({drafter_ids.begin() + turn.content_begin,
+                            drafter_ids.begin() + turn.content_end}));
+    // Confirm generation_begin itself lands on the straddling "|><|" token
+    // while generation_byte points cleanly to "<|start|>assistant".
+    TEST_ASSERT(turn.generation_begin >= 0 && turn.generation_begin < (int) drafter_ids.size());
+    TEST_ASSERT(drafter_tok.token_text(drafter_ids[(size_t) turn.generation_begin]) == "|><|");
 }
 
 TEST_CASE(ServerUnitFixture,
-        test_pflash_request_probe_human_messages_skip_tool_results) {
-    // Qwen renders the tool result inside a user turn; by role it is not
-    // human, so the previous human message is the first question.
-    const auto contents = pflash_human_contents({
-        {"user", "first question", ""},
-        {"assistant", "Sure.", ""},
-        {"tool", "tool output", "call-1"},
-        {"user", "What is the answer?", ""},
-    });
-    TEST_ASSERT(contents == std::vector<std::string>({"What is the answer?", "first question"}));
-    // An agent step after the human turn: still the human message.
-    const auto agent = pflash_human_contents({
-        {"user", "What is the answer?", ""},
-        {"assistant", "Sure.", ""},
-        {"tool", "tool output", "call-1"},
-    });
-    TEST_ASSERT(agent == std::vector<std::string>({"What is the answer?"}));
-    // A tool result whose text equals a human message does not count.
-    const auto same_text = pflash_human_contents({
-        {"user", "first question", ""},
-        {"assistant", "Sure.", ""},
-        {"tool", "What is the answer?", "call-1"},
-        {"user", "What is the answer?", ""},
-    });
-    TEST_ASSERT(same_text.size() == 2);
-    TEST_ASSERT(same_text[1] == "first question");
-}
+        test_pflash_chat_query_turn_mistral_implicit_assistant_and_closed_tail) {
+    const std::string rendered =
+        "[SYSTEM_PROMPT]sys[/SYSTEM_PROMPT]"
+        "[INST]q1[/INST]a1</s>"
+        "[TOOL_RESULTS]t1[/TOOL_RESULTS]"
+        "[INST]q2[/INST]";
+    const std::string path = write_pflash_bpe_tokenizer_fixture(
+        {"sys", "q1", "a1", "t1", "q2"},
+        rendered,
+        {"[SYSTEM_PROMPT]", "[/SYSTEM_PROMPT]", "[INST]", "[/INST]",
+         "</s>", "[TOOL_RESULTS]", "[/TOOL_RESULTS]"});
+    Tokenizer tok;
+    TEST_ASSERT(tok.load_from_gguf(path.c_str()));
+    unlink(path.c_str());
 
-TEST_CASE(ServerUnitFixture,
-        test_pflash_request_probe_human_messages_repeat_and_empty) {
-    // Equal human contents map in order: the latest to the last turn.
-    const std::vector<ChatMessage> repeated{
-        {"user", "What is the answer?", ""},
-        {"assistant", "Sure.", ""},
-        {"user", "What is the answer?", ""},
-    };
-    const auto contents = pflash_human_contents(repeated);
-    TEST_ASSERT(contents == std::vector<std::string>({"What is the answer?", "What is the answer?"}));
-    const RenderedPrompt prompt = codec_layout("qwen3.5", repeated);
-    TEST_ASSERT(prompt.messages[2].content.begin > prompt.messages[0].content.begin);
-    // An empty human message maps to the empty span.
-    const auto empty = pflash_human_contents({
-        {"user", "first question", ""},
-        {"assistant", "Sure.", ""},
-        {"user", "", ""},
-    });
-    TEST_ASSERT(empty.size() == 2 && empty[0].empty() && empty[1] == "first question");
-    // A message ending in a newline maps to the content the prompt holds
-    // (Qwen strips it, as the official template does).
-    const auto newline = pflash_human_contents({
-        {"user", "first question\n", ""},
-        {"assistant", "Sure.", ""},
-        {"user", "What is the answer?", ""},
-    });
-    TEST_ASSERT_MSG(newline.size() == 2 && newline[1] == "first question",
-                    newline.empty() ? std::string("<empty>") : newline.back());
+    ChatMarkers markers;
+    TEST_ASSERT(resolve_chat_markers(tok, markers));
+    TEST_ASSERT(markers.family == "mistral");
+
+    const auto prompt = tok.encode(rendered);
+    const auto turn = http_detail::pflash_chat_query_turn(
+        tok, markers, tok, prompt);
+    TEST_ASSERT(turn.valid());
+    TEST_ASSERT(!turn.later_turns);
+    std::vector<std::string> roles;
+    for (const auto & t : turn.turns) roles.push_back(t.role);
+    TEST_ASSERT(roles == std::vector<std::string>({"system", "user", "assistant", "tool", "user"}));
+    TEST_ASSERT(turn.query_turn == 4);
+    TEST_ASSERT(tok.decode({prompt.begin() + turn.content_begin,
+                            prompt.begin() + turn.content_end}) == "q2");
+    TEST_ASSERT(tok.decode({prompt.begin() + turn.turns[2].content_begin,
+                            prompt.begin() + turn.turns[2].content_end}) == "a1");
+    TEST_ASSERT(turn.generation_begin == (int) prompt.size());
+    TEST_ASSERT(turn.generation_byte == rendered.size());
+    TEST_ASSERT(turn.ends_at_closed_turn((int) prompt.size()));
 }
 
 TEST_CASE(ServerUnitFixture,
@@ -15911,6 +15951,68 @@ TEST_CASE(ServerUnitFixture,
 }
 
 TEST_CASE(ServerUnitFixture,
+        test_pflash_strict_multi_turn_mistral_anchors_history_query_on_inst_close) {
+    // Include a leading newline in the assistant reply to verify headerless
+    // Mistral replies still anchor on [/INST] rather than whitespace tokens.
+    const std::vector<ChatMessage> messages{
+        {"user", "q1", ""},
+        {"assistant", "\na1", ""},
+        {"user", "q2", ""},
+    };
+    const std::string rendered = codec_text("nemochonk", messages, /*add_generation_prompt=*/true,
+                                            /*enable_thinking=*/true);
+    const std::string path = write_pflash_bpe_tokenizer_fixture(
+        {"q1", "\n", "a1", "q2"},
+        rendered,
+        {"<s>", "[SYSTEM_PROMPT]", "[/SYSTEM_PROMPT]", "[MODEL_SETTINGS]", "[/MODEL_SETTINGS]",
+         "[INST]", "[/INST]", "</s>", "[TOOL_RESULTS]", "[/TOOL_RESULTS]"});
+    Tokenizer tokenizer;
+    TEST_ASSERT(tokenizer.load_from_gguf(path.c_str()));
+
+    auto backend_owner = std::make_unique<MockPflashCompressBackend>();
+    MockPflashCompressBackend & backend = *backend_owner;
+    LuceEngine engine(std::move(backend_owner));
+    ServerConfig config;
+    config.arch = "nemochonk";
+    config.card_chat_codec = "nemochonk";
+    config.pflash = true;
+    config.pflash_keep_ratio = 1.0f;
+    config.prefix_cache_cap = 0;
+    config.prefill_cache_cap = 0;
+    config.pflash_threshold = 0;
+    {
+        HttpServer server(engine, tokenizer, config);
+        server.set_drafter_tokenizer(&tokenizer);
+        ParsedRequest request;
+        request.format = ApiFormat::OPENAI_CHAT;
+        json wire = json::array();
+        for (const auto & message : messages) {
+            wire.push_back({{"role", message.role}, {"content", message.content}});
+        }
+        request.messages = wire;
+        request.prompt_tokens = tokenizer.encode(rendered);
+        const std::string error =
+            HttpServerTestAccess::apply_pflash_compression(server, request);
+        TEST_ASSERT_MSG(error.empty(), error);
+    }
+    TEST_ASSERT(backend.compress_calls == 1);
+    const auto & request = backend.last_request;
+    const auto & ids = request.input_ids;
+    const auto text_of = [&] (const PFlashTokenSpan & span) {
+        return tokenizer.decode({ids.begin() + span.begin, ids.begin() + span.end});
+    };
+    TEST_ASSERT(request.history_query_spans.size() == 1);
+    const auto history = request.history_query_spans[0];
+    TEST_ASSERT(history.end - history.begin == 1);
+    TEST_ASSERT_MSG(text_of(history) == "[/INST]", text_of(history));
+    TEST_ASSERT_MSG(tokenizer.decode({ids.begin() + history.end, ids.end()})
+                        .rfind("\na1", 0) == 0,
+                    tokenizer.decode({ids.begin() + history.end, ids.end()}));
+    TEST_ASSERT(request.keep_query_spans.empty());
+    unlink(path.c_str());
+}
+
+TEST_CASE(ServerUnitFixture,
         test_pflash_strict_selection_owns_chat_continuations) {
     const std::string rendered = codec_text("qwen3.5",
         {{"user", "first", ""},
@@ -17163,6 +17265,79 @@ int commit_turn(HttpServer & server, DiskPayloadBackend & backend,
         server, prompt, std::move(reservation), slot, (int)prompt.size(),
         restore_slot, compressed);
     return slot;
+}
+
+TEST_CASE(ServerUnitFixture,
+        test_engine_private_restorable_prefix_tokens_skips_full_unrestorable_and_disk) {
+    struct PrivateCheckpointEngine final : BatchEngine {
+        bool full_restorable = true;
+        bool short_restorable = true;
+
+        int slot_count() const override { return 1; }
+        int max_context() const override { return 64; }
+        bool supports_prefix_store() const override { return true; }
+        bool prefix_store_in_backend_snapshots() const override { return false; }
+        bool prefix_checkpoint_restorable(PrefixStoreRef ref) const override {
+            if (ref.id == 1 && ref.tokens == 4) return full_restorable;
+            if (ref.id == 3 && ref.tokens == 2) return short_restorable;
+            return false;
+        }
+        bool token_is_eos(int32_t token) const override { return token == 2; }
+        StepPlanLimits step_plan_limits(int) const override { return {1, 1, 1, 1}; }
+        AdmitResult admit(uint64_t, const std::vector<int32_t> &, const SamplerCfg &) override {
+            return {};
+        }
+        StepResult step(const StepPlan &) override { return {}; }
+        void retire(int) override {}
+    };
+
+    const std::string path = write_deepseek_marker_tokenizer_fixture();
+    Tokenizer tokenizer;
+    TEST_ASSERT(tokenizer.load_from_gguf(path.c_str()));
+    const std::string dir = test_tmp_path("luce_test_private_prefix_disk").string();
+    rm_rf(dir);
+
+    auto owner = std::make_unique<DiskPayloadBackend>();
+    auto & backend = *owner;
+    LuceEngine engine(std::move(owner));
+    ServerConfig config = disk_session_config(dir);
+    HttpServer server(engine, tokenizer, config);
+    const std::vector<int32_t> prompt = {1, 100, 3, 101};
+
+    // Seed a full-prompt disk cache entry first; an engine-private BatchEngine
+    // must skip probing it in restorable_prefix_tokens().
+    TEST_ASSERT(commit_turn(server, backend, prompt) >= 0);
+    SchedulerTestHarness::flush_sessions(server);
+    TEST_ASSERT(SchedulerTestHarness::disk_cache(server).longest_prefix(prompt).len == 4);
+
+    PrefixCache & cache = SchedulerTestHarness::prefix_cache(server);
+    cache.confirm_inline_snap(/*slot=*/0, /*target_cut=*/4, prompt);  // full prompt (restorable): must still be skipped
+    cache.confirm_inline_snap(/*slot=*/1, /*target_cut=*/3, prompt);  // unrestorable: must be skipped
+    cache.confirm_inline_snap(/*slot=*/2, /*target_cut=*/2, prompt);  // strictly shorter & restorable
+
+    PrivateCheckpointEngine priv;
+    SchedulerTestHarness::attach_engine_checkpoints(server, priv);
+
+    // Even with slot 0 (full prompt) marked restorable, probe must skip it and
+    // skip unrestorable slot 1 to return slot 2 (len 2).
+    TEST_ASSERT(SchedulerTestHarness::ram_restorable_prefix_tokens(server, prompt) == 2);
+
+    DiskPrefixCachePolicy full_policy;
+    full_policy.mode = DiskPrefixCacheMode::Full;
+    const auto restorable =
+        SchedulerTestHarness::restorable_prefix_tokens(server, prompt, full_policy);
+    TEST_ASSERT(restorable.tokens == 2);
+    TEST_ASSERT(std::strcmp(restorable.source, "ram") == 0);
+
+    // Without the shorter restorable entry, full-prompt RAM and disk must both be skipped.
+    priv.short_restorable = false;
+    const auto none =
+        SchedulerTestHarness::restorable_prefix_tokens(server, prompt, full_policy);
+    TEST_ASSERT(none.tokens == 0);
+    TEST_ASSERT(std::strcmp(none.source, "none") == 0);
+
+    rm_rf(dir);
+    unlink(path.c_str());
 }
 
 }  // namespace

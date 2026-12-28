@@ -29,8 +29,8 @@ bool is_gpu_greedy_sampler(const SamplerCfg & cfg) {
 
 }  // namespace
 
-NemochonkBatchEngine::NemochonkBatchEngine(NemochonkBackend & backend)
-    : owner_(backend) {}
+NemochonkBatchEngine::NemochonkBatchEngine(NemochonkBackend & backend, int max_slots)
+    : owner_(backend), slot_count_(std::clamp(max_slots, 1, kSlots)) {}
 
 NemochonkBatchEngine::~NemochonkBatchEngine() {
     clear_nemochonk_stable_graphs(owner_.cache_, owner_.backend_, owner_.expert_backend_);
@@ -83,6 +83,9 @@ void NemochonkBatchEngine::append_checkpoint_memory(
 }
 
 bool NemochonkBatchEngine::init() {
+    if (slot_count_ < 2) {
+        return true;
+    }
     const int max_ctx = owner_.cache_.max_ctx;
     if (!create_nemochonk_cache(owner_.backend_, owner_.w_, max_ctx, cache1_)) {
         std::fprintf(stderr, "[nemochonk] second slot cache allocation failed (max_ctx=%d)\n", max_ctx);
@@ -293,7 +296,7 @@ PrefixStoreEvent NemochonkBatchEngine::capture_inline_prefix(
             std::chrono::steady_clock::now() - started).count();
     };
     const int index = checkpoint_index(ticket.checkpoint);
-    if (!ticket.valid() || index < 0 || slot < 0 || slot >= kSlots ||
+    if (!ticket.valid() || index < 0 || slot < 0 || slot >= slot_count_ ||
         !slots_[slot].occupied) {
         event.error = "invalid prefix capture boundary";
         event.elapsed_us = elapsed_us();
@@ -335,7 +338,7 @@ PrefixStoreEvent NemochonkBatchEngine::capture_inline_prefix(
 
 bool NemochonkBatchEngine::arm_followup_capture(
         int slot, PrefixCaptureTicket ticket, int restored_tokens) {
-    if (slot < 0 || slot >= kSlots || !slots_[slot].occupied) return false;
+    if (slot < 0 || slot >= slot_count_ || !slots_[slot].occupied) return false;
     if (!ticket.valid() || checkpoint_index(ticket.checkpoint) < 0) return false;
     Slot & s = slots_[slot];
     if (s.has_images && (s.first_image_begin <= 0 ||
@@ -404,7 +407,7 @@ BatchEngine::AdmitResult NemochonkBatchEngine::admit_with_prefix(
 
 bool NemochonkBatchEngine::slot_committed_history(
         int slot, std::vector<int32_t> & out) const {
-    if (slot < 0 || slot >= kSlots || !slots_[slot].occupied) return false;
+    if (slot < 0 || slot >= slot_count_ || !slots_[slot].occupied) return false;
     const Slot & s = slots_[slot];
     if (s.has_images) return false;
     const size_t committed_gen = s.history.empty() ? 0 : s.history.size() - 1;
@@ -428,7 +431,7 @@ PrefixStoreEvent NemochonkBatchEngine::capture_slot_prefix(
             std::chrono::steady_clock::now() - started).count();
     };
     const int index = checkpoint_index(ticket.checkpoint);
-    if (!ticket.valid() || index < 0 || slot < 0 || slot >= kSlots ||
+    if (!ticket.valid() || index < 0 || slot < 0 || slot >= slot_count_ ||
         !slots_[slot].occupied) {
         event.error = "invalid prefix capture";
         event.elapsed_us = elapsed_us();
@@ -564,12 +567,12 @@ BatchEngine::AdmitResult NemochonkBatchEngine::admit_impl(
         const SamplerCfg & sampler) {
     AdmitResult result;
     int slot = -1;
-    for (int i = 0; i < kSlots; ++i) {
+    for (int i = 0; i < slot_count_; ++i) {
         if (!slots_[i].occupied) { slot = i; break; }
     }
     if (slot < 0) {
         result.status = AdmitResult::Status::busy;
-        result.error = "both NemoChonk slots are busy";
+        result.error = slot_count_ == 1 ? "the NemoChonk slot is busy" : "both NemoChonk slots are busy";
         return result;
     }
     if (prompt.empty()) {
@@ -600,7 +603,7 @@ BatchEngine::AdmitResult NemochonkBatchEngine::admit_impl(
 }
 
 void NemochonkBatchEngine::retire(int slot) {
-    if (slot < 0 || slot >= kSlots) return;
+    if (slot < 0 || slot >= slot_count_) return;
     slots_[slot].occupied = false;
     slots_[slot].image_handle.reset();
     slots_[slot].image_rows = NemochonkImageRows{};
@@ -612,7 +615,7 @@ void NemochonkBatchEngine::retire(int slot) {
 
 StepPlanLimits NemochonkBatchEngine::step_plan_limits(int decode_rows) const {
     const int granule = std::max(1, owner_.chunk_);
-    const int prefill_slots = kSlots - std::clamp(decode_rows, 0, kSlots);
+    const int prefill_slots = slot_count_ - std::clamp(decode_rows, 0, slot_count_);
     if (decode_rows > 0) {
         const int sequences = std::min(prefill_slots, 1);
         return {sequences, granule, sequences * granule, granule, 0.5, 2048};
@@ -679,7 +682,7 @@ bool NemochonkBatchEngine::rollback_slot(int slot, int total_rows, int retained_
 BatchEngine::PrefillOutput NemochonkBatchEngine::prefill_slot(int slot, int max_tokens) {
     PrefillOutput out;
     out.slot = slot;
-    if (slot < 0 || slot >= kSlots || !slots_[slot].occupied) {
+    if (slot < 0 || slot >= slot_count_ || !slots_[slot].occupied) {
         out.status = PrefillOutput::Status::failed;
         out.error = "invalid prefill slot";
         return out;
@@ -1158,7 +1161,7 @@ BatchEngine::DecodeOutput NemochonkBatchEngine::decode_slot(
         int slot, int32_t input_token, bool allow_spec) {
     DecodeOutput out;
     out.slot = slot;
-    if (slot < 0 || slot >= kSlots || !slots_[slot].occupied) {
+    if (slot < 0 || slot >= slot_count_ || !slots_[slot].occupied) {
         out.failed = true;
         out.error = "invalid decode slot";
         return out;
@@ -1193,8 +1196,8 @@ NemochonkBatchEngine::PairStatus NemochonkBatchEngine::decode_mtp_pair(
     const int R = k + 1;
     // Keep batched 2-slot verify within the 8-column batch-invariant ceiling (T = 2*R <= 8).
     if (k <= 0 || R > 4 || !in0.allow_speculation || !in1.allow_speculation) return PairStatus::Ineligible;
-    if (in0.slot == in1.slot || in0.slot < 0 || in0.slot >= kSlots ||
-        in1.slot < 0 || in1.slot >= kSlots) return PairStatus::Ineligible;
+    if (in0.slot == in1.slot || in0.slot < 0 || in0.slot >= slot_count_ ||
+        in1.slot < 0 || in1.slot >= slot_count_) return PairStatus::Ineligible;
     for (const NemoChonkLayer & L : owner_.w_.layers) {
         if (L.attn_kind == NemoChonkAttnKind::Recr && !L.fused_gdn) return PairStatus::Ineligible;
     }

@@ -487,12 +487,12 @@ PflashChatTurnSpan pflash_chat_query_turn(
               [] (const Mark & a, const Mark & b) { return a.at < b.at; });
 
     // Families whose markers name the role (DeepSeek "<｜User｜>", Laguna
-    // "<user>", Inkling 2 "<|message_user|>") carry the role in the marker;
-    // generic markers (Qwen "<|im_start|>", Gemma "<|turn>") are followed by
-    // a "name\n" line.
+    // "<user>", Inkling 2 "<|message_user|>", Mistral "[INST]") carry the role
+    // in the marker; generic markers (Qwen "<|im_start|>", Gemma "<|turn>",
+    // Muse "<|start|>") are followed by a role name.
     const bool marker_carries_role =
         markers.role_starts_delimit || markers.family == "laguna" ||
-        markers.family == "inkling2";
+        markers.family == "inkling2" || markers.family == "mistral";
     const auto role_from_marker = [] (const std::string & marker) {
         std::string role;
         for (const char c : marker) {
@@ -516,19 +516,58 @@ PflashChatTurnSpan pflash_chat_query_turn(
         size_t close_end = 0;   // past the closing marker, if any
         std::string role;
         bool closed = false;
+        bool headerless = false;
     };
     std::vector<Turn> turns;
     for (size_t index = 0; index < marks.size(); ++index) {
         const Mark & mark = marks[index];
-        if (!mark.role) continue;
+        if (!mark.role) {
+            // In Mistral 5 (NemochonkCodec), assistant turns have no opening
+            // marker: they sit between a closing [/INST] or [/TOOL_RESULTS]
+            // and the following </s>.
+            if (markers.family == "mistral" &&
+                (mark.text == "[/INST]" || mark.text == "[/TOOL_RESULTS]") &&
+                index + 1 < marks.size() && marks[index + 1].text == "</s>") {
+                const Mark & next = marks[index + 1];
+                size_t content_at = mark.at + mark.len;
+                size_t content_end = next.at;
+                while (content_at < content_end && is_space(text[content_at])) {
+                    ++content_at;
+                }
+                while (content_end > content_at && is_space(text[content_end - 1])) {
+                    --content_end;
+                }
+                if (content_end > content_at) {
+                    Turn turn;
+                    turn.role = "assistant";
+                    turn.role_at = mark.at + mark.len;
+                    turn.content_at = content_at;
+                    turn.content_end = content_end;
+                    turn.close_end = next.at + next.len;
+                    turn.closed = true;
+                    turn.headerless = true;
+                    turns.push_back(std::move(turn));
+                }
+            }
+            continue;
+        }
         Turn turn;
         turn.role_at = mark.at;
         size_t content_at = mark.at + mark.len;
         if (marker_carries_role) {
-            turn.role = role_from_marker(mark.text);
-            if (markers.family == "inkling2" &&
-                turn.role.rfind("message", 0) == 0) {
-                turn.role.erase(0, 7);
+            if (markers.family == "mistral") {
+                if (mark.text == "[INST]") turn.role = "user";
+                else if (mark.text == "[SYSTEM_PROMPT]" ||
+                         mark.text == "[MODEL_SETTINGS]") turn.role = "system";
+                else if (mark.text == "[TOOL_RESULTS]") turn.role = "tool";
+                else if (mark.text == "[AVAILABLE_TOOLS]") turn.role = "tools";
+                else turn.role = role_from_marker(mark.text);
+            } else {
+                turn.role = role_from_marker(mark.text);
+                if (markers.family == "inkling2" &&
+                    turn.role.rfind("message", 0) == 0) {
+                    turn.role.erase(0, 7);
+                }
             }
         } else {
             size_t name_end = content_at;
@@ -564,6 +603,13 @@ PflashChatTurnSpan pflash_chat_query_turn(
                 if (tag_end != std::string::npos && tag_end + 2 <= content_end) {
                     content_at = tag_end + 2;
                 }
+            }
+        } else if (markers.family == "muse") {
+            const size_t tag = text.find("<|message|>", content_at);
+            if (tag != std::string::npos && tag < content_end &&
+                tag - content_at <= 128 &&
+                text.find('\n', content_at) >= tag) {
+                content_at = tag + 11;
             }
         }
         // Content ignores the whitespace the template wraps it in.
@@ -618,6 +664,9 @@ PflashChatTurnSpan pflash_chat_query_turn(
     chosen.generation_begin = usable < turns.size()
         ? token_at_offset(decoded, turns.back().role_at)
         : (int) prompt.size();
+    chosen.generation_byte = usable < turns.size()
+        ? turns.back().role_at
+        : text.size();
     chosen.later_turns = query_index + 1 < usable;
     if (chosen.role_begin > chosen.content_begin) {
         chosen.role_begin = chosen.content_begin;
@@ -631,6 +680,7 @@ PflashChatTurnSpan pflash_chat_query_turn(
         out.turn_end = token_from(turn.close_end);
         out.role_begin = (std::min)(out.role_begin, out.content_begin);
         out.role = turn.role;
+        out.headerless = turn.headerless;
         chosen.turns.push_back(std::move(out));
     }
     chosen.query_turn = (int) query_index;
@@ -5507,6 +5557,21 @@ std::string HttpServer::apply_pflash_compression(
                                 {turn.role_begin, turn.turn_end});
                         }
                     }
+                    const auto reply_query_end = [&](
+                            const http_detail::PflashChatTurn & user_turn,
+                            const http_detail::PflashChatTurn & reply_turn) -> int {
+                        // Headerless reply (Mistral 5 [/INST]<reply>): anchor on the
+                        // closing delimiter of the preceding user turn even if the
+                        // reply begins with leading whitespace/newline tokens.
+                        if (reply_turn.headerless) {
+                            return user_turn.turn_end > user_turn.content_end
+                                ? user_turn.turn_end : -1;
+                        }
+                        if (reply_turn.content_begin > reply_turn.role_begin) {
+                            return reply_turn.content_begin;
+                        }
+                        return -1;
+                    };
                     constexpr size_t history_queries = 3;
                     for (int index = chat_turn.query_turn - 1;
                          index >= 0 &&
@@ -5520,11 +5585,11 @@ std::string HttpServer::apply_pflash_compression(
                             // header of the reply that followed it.
                             const size_t reply = (size_t) index + 1;
                             if (reply < chat_turn.turns.size() &&
-                                chat_turn.turns[reply].role != "user" &&
-                                chat_turn.turns[reply].content_begin >
-                                    chat_turn.turns[reply].role_begin) {
-                                const int end = chat_turn.turns[reply].content_begin;
-                                history_query_spans.push_back({end - 1, end});
+                                chat_turn.turns[reply].role != "user") {
+                                const int end = reply_query_end(turn, chat_turn.turns[reply]);
+                                if (end > 0) {
+                                    history_query_spans.push_back({end - 1, end});
+                                }
                             }
                             continue;
                         }
@@ -5546,11 +5611,13 @@ std::string HttpServer::apply_pflash_compression(
                     if (prompt_end_query && history_queries > 0 &&
                         chat_turn.query_turn >= 0 &&
                         reply < chat_turn.turns.size() &&
-                        chat_turn.turns[reply].role != "user" &&
-                        chat_turn.turns[reply].content_begin >
-                            chat_turn.turns[reply].role_begin) {
-                        const int end = chat_turn.turns[reply].content_begin;
-                        keep_query_spans.push_back({end - 1, end});
+                        chat_turn.turns[reply].role != "user") {
+                        const int end = reply_query_end(
+                            chat_turn.turns[(size_t) chat_turn.query_turn],
+                            chat_turn.turns[reply]);
+                        if (end > 0) {
+                            keep_query_spans.push_back({end - 1, end});
+                        }
                     }
                 }
                 // The content spans of the latest ``count`` human messages
@@ -5799,9 +5866,13 @@ http_detail::PflashRestorablePrefix HttpServer::restorable_prefix_tokens(
         const std::vector<int32_t> & prompt,
         const DiskPrefixCachePolicy & disk_policy) {
     const int ram = ram_restorable_prefix_tokens(prompt);
+    const bool engine_private =
+        engine_checkpoints_.has_value() && engine_checkpoints_->supported() &&
+        !engine_checkpoints_->in_backend_slots();
     // The generation path looks the whole prompt up on disk only in Full
-    // scope; its probe is index-only, so is this one.
-    const bool disk_enabled = !disk_cache_.disabled() &&
+    // scope; its probe is index-only, so is this one. Engines with private
+    // concurrent checkpoints do not use the concurrent disk cache.
+    const bool disk_enabled = !engine_private && !disk_cache_.disabled() &&
         disk_policy.mode == DiskPrefixCacheMode::Full;
     int disk = 0;
     if (disk_enabled) {
@@ -5813,18 +5884,30 @@ http_detail::PflashRestorablePrefix HttpServer::restorable_prefix_tokens(
 
 int HttpServer::ram_restorable_prefix_tokens(
         const std::vector<int32_t> & prompt) {
+    // Engines whose concurrent checkpoints live privately in the BatchEngine
+    // (MuseGlimmerBatchEngine, NemochonkBatchEngine) do not populate
+    // BackendCheckpoints::used(). Probe them directly via engine_checkpoints_.
+    const bool engine_private =
+        engine_checkpoints_.has_value() && engine_checkpoints_->supported() &&
+        !engine_checkpoints_->in_backend_slots();
     // The snapshot the generation path would restore, if any; the backend then
     // says what a restore really skips (a KVFlash live session can cover more,
     // or a pooled snapshot less, than the snapshot itself holds).
     Checkpoint snapshot;
     int snapshot_tokens = 0;
-    int limit = prefix_cache_.disabled() ? 0 : (int) prompt.size();
+    int limit = prefix_cache_.disabled()
+        ? 0
+        : (engine_private ? (int) prompt.size() - 1 : (int) prompt.size());
     while (limit > 0) {
         const auto [slot, length] =
             prefix_cache_.lookup_candidate(prompt, limit);
         if (slot < 0 || length <= 0) break;
         const Checkpoint candidate = checkpoint_of(slot);
-        if (checkpoints_.used(candidate)) {
+        if (engine_private) {
+            if (engine_checkpoints_->restorable(candidate, length)) {
+                return length;
+            }
+        } else if (checkpoints_.used(candidate)) {
             const int position = checkpoints_.position(candidate);
             if (position > 0) {
                 snapshot = candidate;
@@ -5836,6 +5919,7 @@ int HttpServer::ram_restorable_prefix_tokens(
         // generation path invalidates it when it gets there.
         limit = length - 1;
     }
+    if (engine_private) return 0;
     return checkpoints_.restorable_prefix(prompt, snapshot, snapshot_tokens);
 }
 
@@ -6031,17 +6115,6 @@ std::string HttpServer::apply_unified_view(
         (turn.generation_begin >= input && !empty_generation_prompt)) {
         return serve_raw("no_generation_prompt");
     }
-    // The generation prompt, in target tokens: the raw prompt and every served prompt end with it.
-    const std::vector<int32_t> generation = empty_generation_prompt
-        ? std::vector<int32_t>{}
-        : pflash_generation_tokens(drafter_ids, turn.generation_begin);
-    if (!empty_generation_prompt &&
-        (generation.empty() || generation.size() >= raw.size() ||
-         !std::equal(generation.begin(), generation.end(), raw.end() - (long) generation.size()))) {
-        return serve_raw("generation_mismatch");
-    }
-    const int raw_gen_begin = prompt_tokens - (int) generation.size();
-
     // Both tokenisations decode to one text; units are cut where both start a token.
     const auto td = http_detail::decode_prompt_with_offsets(tokenizer_, raw);
     const auto dd = http_detail::decode_prompt_with_offsets(*drafter_tokenizer_, drafter_ids);
@@ -6055,6 +6128,27 @@ std::string HttpServer::apply_unified_view(
         }
         return *it == at ? (int) (it - decoded.token_begin.begin()) : -1;
     };
+    // The generation prompt, in target tokens: the raw prompt and every served prompt end with it.
+    // Prefer byte-exact lookup in the target tokenisation so a drafter merge across the boundary
+    // (e.g. "|><|" spanning "<|eot|><|start|>") does not corrupt the generation tail.
+    std::vector<int32_t> generation;
+    if (!empty_generation_prompt) {
+        if (turn.generation_byte != std::string::npos && turn.generation_byte < td.text.size()) {
+            const int gen_tok = token_at(td, turn.generation_byte);
+            if (gen_tok > 0 && gen_tok < prompt_tokens) {
+                generation.assign(raw.begin() + gen_tok, raw.end());
+            }
+        }
+        if (generation.empty()) {
+            generation = pflash_generation_tokens(drafter_ids, turn.generation_begin);
+        }
+    }
+    if (!empty_generation_prompt &&
+        (generation.empty() || generation.size() >= raw.size() ||
+         !std::equal(generation.begin(), generation.end(), raw.end() - (long) generation.size()))) {
+        return serve_raw("generation_mismatch");
+    }
+    const int raw_gen_begin = prompt_tokens - (int) generation.size();
     // The first token starting at or after ``at``.
     const auto token_from = [] (const http_detail::DecodedPrompt & decoded, size_t at) {
         return (int) (std::lower_bound(decoded.token_begin.begin(), decoded.token_begin.end(), at) -
@@ -6466,7 +6560,8 @@ std::string HttpServer::apply_unified_view(
                     : text.size();
                 size_t insert_byte = last_cand.ce;
                 if (turn_end > last_cand.ce) {
-                    for (const char * tag : {"</tool_response>", "</tool_result>"}) {
+                    for (const char * tag : {"</tool_response>", "</tool_result>",
+                                             "</tool_output>"}) {
                         const size_t tag_len = std::strlen(tag);
                         const size_t pos = text.find(tag, last_cand.ce);
                         if (pos != std::string::npos && pos + tag_len <= turn_end) {

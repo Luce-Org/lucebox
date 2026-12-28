@@ -8,6 +8,7 @@
 #include "common/sampled_verify.h"
 #include "common/sampler.h"
 #include "common/snapshot_backend.h"
+#include "pflash/pflash_window.h"
 
 #include "ggml-cuda.h"
 #include "ggml-cuda-gdn-chain.h"
@@ -41,6 +42,19 @@ bool prompt_overflows(const GenerateRequest & req, int max_ctx) {
     const int64_t prompt = (int64_t) req.prompt.size();
     const int64_t tail = req.n_gen > 1 ? (int64_t) req.n_gen - 1 : 0;
     return prompt > (int64_t) max_ctx || prompt + tail > (int64_t) max_ctx;
+}
+
+void compute_pflash_reserves(const NemochonkBackendConfig & cfg, int max_ctx,
+                             size_t & target_reserve, size_t & expert_reserve,
+                             bool drafter_already_resident = false) {
+    const size_t weights_bytes = drafter_already_resident ? 0 : cfg.pflash_bytes;
+    const size_t pflash_total = weights_bytes +
+                                cfg.pflash_bytes_per_token * (size_t) std::max(0, max_ctx);
+    target_reserve = (cfg.pflash_gpu >= 0 && cfg.pflash_gpu == cfg.device.gpu && pflash_total > 0)
+        ? pflash_total : 0;
+    expert_reserve = (cfg.pflash_gpu >= 0 && cfg.expert_device &&
+                      cfg.pflash_gpu == cfg.expert_device->gpu && pflash_total > 0)
+        ? pflash_total : 0;
 }
 
 }  // namespace
@@ -127,7 +141,12 @@ bool NemochonkBackend::init() {
     }
 
     const int max_ctx = cfg_.device.max_ctx > 0 ? cfg_.device.max_ctx : 8192;
-    if (!load_nemochonk_model(cfg_.model_path, backend_, expert_backend_, max_ctx, w_)) {
+    const int active_slots = std::clamp(cfg_.max_concurrency, 1, NemochonkBatchEngine::kSlots);
+    size_t target_pflash_reserve = 0, expert_pflash_reserve = 0;
+    compute_pflash_reserves(cfg_, max_ctx, target_pflash_reserve, expert_pflash_reserve);
+    if (!load_nemochonk_model(cfg_.model_path, backend_, expert_backend_, max_ctx, w_,
+                              /*caches_already_allocated=*/false, active_slots,
+                              target_pflash_reserve, expert_pflash_reserve)) {
         std::fprintf(stderr, "[nemochonk] model load failed: %s\n", luce_last_error());
         return false;
     }
@@ -185,15 +204,16 @@ bool NemochonkBackend::init() {
         return false;
     }
     warmup_mtp_graphs();
-    // Two-slot concurrent serving engine (each slot owns a cache and MTP state).
+    // Concurrent serving engine (each slot owns a cache and MTP state).
     {
-        auto engine = std::make_unique<NemochonkBatchEngine>(*this);
+        auto engine = std::make_unique<NemochonkBatchEngine>(*this, active_slots);
         if (!engine->init()) {
             std::fprintf(stderr, "[nemochonk] concurrent batch engine init failed\n");
             return false;
         }
         batch_engine_ = std::move(engine);
-        std::printf("[nemochonk] concurrent serving: 2 slots, max_ctx=%d\n", cache_.max_ctx);
+        std::printf("[nemochonk] concurrent serving: %d slot%s, max_ctx=%d\n",
+                    active_slots, active_slots == 1 ? "" : "s", cache_.max_ctx);
         std::fflush(stdout);
     }
     std::printf("[nemochonk] loaded %s (%d layers, hidden=%d, vocab=%d, max_ctx=%d, chunk=%d, "
@@ -266,6 +286,10 @@ void NemochonkBackend::warmup_mtp_graphs() {
 bool NemochonkBackend::park(ParkTarget target) {
     if (target == ParkTarget::TargetModel || target == ParkTarget::All) {
         if (!parked_) {
+            // Wait for any in-flight GPU work before destroying stable graphs
+            // and freeing weight buffers.
+            if (backend_) ggml_backend_synchronize(backend_);
+            if (expert_backend_) ggml_backend_synchronize(expert_backend_);
             // Invalidate and drop every cached stable graph (serial and batch
             // slot) before freeing weight descriptors and device buffers; the
             // graphs reference w_'s ggml_tensor nodes and buffer pointers.
@@ -301,8 +325,16 @@ bool NemochonkBackend::unpark(ParkTarget target) {
                 return false;
             }
             const int max_ctx = cfg_.device.max_ctx > 0 ? cfg_.device.max_ctx : 8192;
+            const int active_slots = std::clamp(cfg_.max_concurrency, 1, NemochonkBatchEngine::kSlots);
+            const bool drafter_resident =
+                pflash_drafter_loaded_ && cfg_.pflash_gpu >= 0 &&
+                pflash_drafter_ctx_.gpu == cfg_.pflash_gpu;
+            size_t target_pflash_reserve = 0, expert_pflash_reserve = 0;
+            compute_pflash_reserves(cfg_, max_ctx, target_pflash_reserve, expert_pflash_reserve,
+                                    drafter_resident);
             if (!load_nemochonk_model(cfg_.model_path, backend_, expert_backend_, max_ctx, w_,
-                                      /*caches_already_allocated=*/true)) {
+                                      /*caches_already_allocated=*/true, active_slots,
+                                      target_pflash_reserve, expert_pflash_reserve)) {
                 std::fprintf(stderr, "[nemochonk] unpark reload failed: %s\n", luce_last_error());
                 return false;
             }
@@ -1200,7 +1232,7 @@ ModelBackend::MemoryReport NemochonkBackend::memory_report() const {
         report.available = true;
         report.cache.host = ggml_backend_buffer_is_host(cache_.buf);
         report.cache.capacity_tokens = cache_.max_ctx;
-        report.cache.live_tokens = batch_engine_ ? -1 : cache_.cur_pos;
+        report.cache.live_tokens = (batch_engine_ && batch_engine_->slot_count() > 1) ? -1 : cache_.cur_pos;
         add_nemochonk_cache_memory(cache_, w_.n_layer, report.cache);
         if (batch_engine_ && batch_engine_->has_cache1()) {
             add_nemochonk_cache_memory(batch_engine_->cache1(), w_.n_layer, report.cache);
@@ -1235,15 +1267,62 @@ ModelBackend::MemoryReport NemochonkBackend::memory_report() const {
     return report;
 }
 
-bool NemochonkBackend::handle_compress(const std::string & line, const DaemonIO & io) {
-    (void) line;
-    io.emit(-1);
-    return false;
+ModelBackend::CompressResult NemochonkBackend::compress(const CompressRequest & req) {
+    const auto results = compress_batch({req});
+    return results.empty() ? CompressResult{} : results.front();
 }
 
-void NemochonkBackend::free_drafter() {}
+std::vector<ModelBackend::CompressResult> NemochonkBackend::compress_batch(
+        const std::vector<CompressRequest> & requests) {
+    std::lock_guard<std::mutex> lk(pflash_drafter_mu_);
+    bool was_parked = false;
+    PFlashWindow window;
+    window.tag = "nemochonk-pflash";
+    window.drain = [this] {
+        if (backend_) ggml_backend_synchronize(backend_);
+        if (expert_backend_) ggml_backend_synchronize(expert_backend_);
+    };
+    window.park = [&] {
+        was_parked = parked_;
+        return parked_ || park(ParkTarget::TargetModel);
+    };
+    window.unpark = [&] { return was_parked || unpark(ParkTarget::TargetModel); };
+    window.release = [this] { free_pflash_drafter_locked(); };
+    window.shared_backends = {backend_};
+    if (expert_backend_) window.shared_backends.push_back(expert_backend_);
+    window.engine_max_ctx = cache_.max_ctx;
+    window.engine_concurrency = batch_engine_ ? batch_engine_->slot_count() : 1;
+    return pflash_compress_batch(pflash_drafter_ctx_, pflash_drafter_loaded_, requests, window);
+}
+
+bool NemochonkBackend::handle_compress(const std::string & line, const DaemonIO & io) {
+    CompressRequest req;
+    if (!pflash_parse_compress_line(line, req) || req.drafter_path.empty()) {
+        std::fprintf(stderr, "[nemochonk-pflash] bad compress arguments\n");
+        io.emit(-1);
+        return false;
+    }
+    const CompressResult result = compress(req);
+    for (int32_t token : result.compressed_ids) io.emit(token);
+    io.emit(-1);
+    return result.ok;
+}
+
+void NemochonkBackend::free_pflash_drafter_locked() {
+    if (!pflash_drafter_loaded_ && !pflash_drafter_ctx_.backend) return;
+    luce::common::free_drafter(pflash_drafter_ctx_);
+    pflash_drafter_loaded_ = false;
+    std::printf("[nemochonk-pflash] drafter freed\n");
+    std::fflush(stdout);
+}
+
+void NemochonkBackend::free_drafter() {
+    std::lock_guard<std::mutex> lk(pflash_drafter_mu_);
+    free_pflash_drafter_locked();
+}
 
 void NemochonkBackend::shutdown() {
+    free_drafter();
     batch_engine_.reset();
     vision_.reset();  // its projector buffer lives on vision_backend_
     if (vision_backend_owned_ && vision_backend_) {

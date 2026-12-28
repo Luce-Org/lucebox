@@ -23,13 +23,13 @@ class NemochonkBatchEngine final : public BatchEngine {
 public:
     static constexpr int kSlots = 2;
 
-    explicit NemochonkBatchEngine(NemochonkBackend & backend);
+    explicit NemochonkBatchEngine(NemochonkBackend & backend, int max_slots = kSlots);
     ~NemochonkBatchEngine() override;
 
     NemochonkBatchEngine(const NemochonkBatchEngine &) = delete;
     NemochonkBatchEngine & operator=(const NemochonkBatchEngine &) = delete;
 
-    // Allocates the second cache. Returns false if the device is out of memory.
+    // Allocates the second cache when slot_count_ >= 2. Returns false if the device is out of memory.
     bool init();
     // Invalidates and frees cached stable graphs held on slot 1's cache (e.g.
     // before park() frees weight buffers).
@@ -40,7 +40,7 @@ public:
     void append_checkpoint_memory(
         std::vector<ModelBackend::MemoryReport::Snapshot> & out) const;
 
-    int slot_count() const override { return kSlots; }
+    int slot_count() const override { return slot_count_; }
     int max_context() const override;
 
     AdmitResult admit(uint64_t request_id,
@@ -118,6 +118,7 @@ private:
     std::array<Checkpoint, kPrefixCheckpoints> checkpoints_{};
 
     NemochonkBackend & owner_;
+    int slot_count_ = kSlots;
     NemochonkCache cache1_;
     bool cache1_ready_ = false;
     Slot slots_[kSlots];

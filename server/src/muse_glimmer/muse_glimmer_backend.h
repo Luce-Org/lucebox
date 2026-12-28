@@ -23,8 +23,10 @@
 #include "common/suffix_match.h"
 #include "common/pinned_transfer.h"
 #include "common/pinned_stage.h"
+#include "pflash/pflash_drafter.h"
 #include <list>
 #include <memory>
+#include <mutex>
 #include <unordered_map>
 
 #include "ggml.h"
@@ -245,6 +247,10 @@ public:
     size_t snapshot_bytes_estimate(int tokens) const override;
     MemoryReport memory_report() const override;
 
+    bool pflash_gives_candidate_scores() const override { return true; }
+    CompressResult compress(const CompressRequest & req) override;
+    std::vector<CompressResult> compress_batch(
+        const std::vector<CompressRequest> & requests);
     void free_drafter() override;
 
     bool handle_compress(const std::string & line,
@@ -288,6 +294,7 @@ private:
     MuseGlimmerWeights    w_;
     MuseGlimmerCache      cache_;
     bool                  parked_ = false;
+    bool                  unpark_pending_ = false;
 
     std::unique_ptr<vision::MuseGlimmerVisionTower> vision_;
     vision::MuseGlimmerVisionConfig vision_config_;
@@ -325,6 +332,14 @@ private:
     DFlash2BatchSelectorCache dflash2_selector_cache_;
     MuseGlimmerDFlashTarget * dflash_target_ = nullptr;
     bool                  draft_parked_ = false;
+    bool                  draft_unpark_pending_ = false;
+    void retry_pending_unpark();
+
+    // PFlash drafter state (separate from DFlash2 decode drafter)
+    DrafterContext        pflash_drafter_ctx_;
+    bool                  pflash_drafter_loaded_ = false;
+    std::mutex            pflash_drafter_mu_;
+    void free_pflash_drafter_locked();
 
     SamplerCfg            sampler_;
     std::mt19937_64       sampler_rng_{std::random_device{}()};

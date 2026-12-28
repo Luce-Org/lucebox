@@ -324,13 +324,14 @@ std::string check_feature_compatibility(
         if (args.fa_window != 0) {
             return "--paged-attention requires full attention (--fa-window 0)";
         }
-        // Only concurrent dense Qwen3.5 serving compresses beside paged
-        // decode: its drafter scores on a thread of its own while the slots
-        // keep decoding, in memory the KV pool leaves free for it.
+        // Only concurrent dense Qwen3.5 and Muse Glimmer serving compress beside
+        // paged decode: their drafter scores on a thread of its own while the
+        // slots keep decoding, in memory the KV pool leaves free for it.
         if (admission.pflash_enabled &&
-            (args.max_concurrency <= 1 || arch != "qwen35")) {
+            (args.max_concurrency <= 1 ||
+             (arch != "qwen35" && !arch_is_muse_glimmer_family(arch)))) {
             return "--paged-attention combines with PFlash prefill compression "
-                   "only for concurrent dense Qwen3.5 serving "
+                   "only for concurrent dense Qwen3.5 or Muse Glimmer serving "
                    "(--max-concurrency > 1)";
         }
         if (admission.fixed_kvflash_requested() &&
@@ -378,16 +379,22 @@ std::string check_feature_compatibility(
     }
     if (args.max_concurrency > 1) {
         // Concurrent serving compresses on the scheduler's PFlash thread,
-        // which only dense Qwen3.5 has; any other model would serve every
-        // prompt uncompressed.
-        if (admission.pflash_enabled && arch != "qwen35") {
+        // which only dense Qwen3.5, Muse Glimmer, and NemoChonk have; any other
+        // model would serve every prompt uncompressed.
+        if (admission.pflash_enabled &&
+            arch != "qwen35" && !arch_is_muse_glimmer_family(arch) &&
+            arch != "nemochonk") {
             return "PFlash prefill compression with --max-concurrency > 1 is "
-                   "supported only for dense Qwen3.5 (use --max-concurrency 1)";
+                   "supported only for dense Qwen3.5, Muse Glimmer, and "
+                   "NemoChonk (use --max-concurrency 1)";
         }
         if (!args.paged_attention) {
             const bool is_inkling2 = arch_is_inkling2_family(arch);
-            if (arch != "qwen4exp" && !is_inkling2)
+            if (arch != "qwen4exp" && arch != "nemochonk" && !is_inkling2)
                 return "--max-concurrency requires --paged-attention";
+            if (arch == "nemochonk" && args.max_concurrency > 2)
+                return "nemochonk full-cache concurrency supports at most 2 slots "
+                       "(--max-concurrency 1..2)";
             if (is_inkling2 && !args.draft_path.has_value())
                 return "inkling2 concurrent serving requires a 2DSD --draft";
             if (args.kv_pool_tokens != 0)

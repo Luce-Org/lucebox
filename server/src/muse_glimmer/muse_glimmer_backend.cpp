@@ -6,6 +6,7 @@
 // Optional DFlash2 speculative decode (fork of the gemma4 loop).
 
 #include "muse_glimmer_backend.h"
+#include "pflash/pflash_window.h"
 #include "muse_glimmer_batch_engine.h"
 #include "common/layer_split_utils.h"
 #include "common/paged_attention_config.h"
@@ -21,7 +22,9 @@
 #include "common/geometric_sampler_cuda.h"
 #include "common/io_utils.h"
 #include "common/cuda_graph_overrides.h"
+#include "common/gpu_runtime_compat.h"
 #include "common/sampled_verify.h"
+#include "placement/skip_park_guard.h"
 #include "step_graph.h"
 
 #include "ggml-cuda.h"
@@ -286,7 +289,7 @@ int32_t mg_sample_or_argmax_row(
         std::mt19937_64 & rng, std::vector<float> & host_row) {
     if (!logits_t || row < 0 || row >= (int)logits_t->ne[1]) return -1;
 #ifdef LUCE_HAVE_GPU_SAMPLER
-    if (gpu_sampler_enabled() && logits_t->data && ggml_backend_is_cuda(backend)) {
+    if (gpu_sampler_enabled() && !cfg.constraint && logits_t->data && ggml_backend_is_cuda(backend)) {
         const float * d_row = static_cast<const float *>(logits_t->data) + (size_t)row * (size_t)vocab;
         std::vector<int32_t> pen_hist;
         const bool has_pen = cfg.rep_pen > 1.0f || cfg.freq_pen != 0.0f || cfg.pres_pen != 0.0f;
@@ -683,12 +686,12 @@ bool MuseGlimmerBackend::init() {
         if (cfg_.draft_path && !load_decode_draft()) {
             std::fprintf(stderr, "[muse-glimmer] draft unavailable; AR only\n");
         }
-        if (!init_paged_cache_and_engine()) {
-            std::fprintf(stderr, "[muse-glimmer] paged cache / batch engine init failed\n");
-            return false;
-        }
         if (!load_vision()) {
             std::fprintf(stderr, "[muse-glimmer] vision projector load failed\n");
+            return false;
+        }
+        if (!init_paged_cache_and_engine()) {
+            std::fprintf(stderr, "[muse-glimmer] paged cache / batch engine init failed\n");
             return false;
         }
         std::fflush(stdout);
@@ -842,22 +845,48 @@ bool MuseGlimmerBackend::init_paged_cache_and_engine() {
                      + (int64_t)n_slots * (24ll << 20);
     }
 
+    size_t free_b = 0, total_b = 0;
+    ggml_backend_cuda_get_device_memory(cfg_.device.gpu, &free_b, &total_b);
+    const int64_t reserve_bytes = (2048ll << 20) + (int64_t)cfg_.kv_pool_reserve_bytes;
+    PagedKvAutoBudget budget{(int64_t)free_b, fixed_bytes, reserve_bytes,
+                             std::max<int64_t>(1, full_bytes_per_tok)};
     int64_t pool_tokens = cfg_.kv_pool_tokens;
     if (pool_tokens <= 0) {
-        size_t free_b = 0, total_b = 0;
-        ggml_backend_cuda_get_device_memory(cfg_.device.gpu, &free_b, &total_b);
-        PagedKvAutoBudget budget{(int64_t)free_b, fixed_bytes,
-            cfg_.kv_pool_reserve_bytes > 0 ? (int64_t)cfg_.kv_pool_reserve_bytes : (int64_t)(2048ll << 20),
-            std::max<int64_t>(1, full_bytes_per_tok)};
         pool_tokens = paged_kv_auto_pool_tokens(max_ctx, n_slots, budget);
-        if (pool_tokens < paged_token_capacity(std::min(max_ctx, 2048)))
-            pool_tokens = std::max<int64_t>(pool_tokens, paged_token_capacity(max_ctx));
+        if (pool_tokens < PAGED_BLOCK_SIZE) {
+            std::fprintf(stderr,
+                "[muse-glimmer] insufficient VRAM for paged KV pool "
+                "(free %.2f GiB - fixed %.2f GiB - reserve %.2f GiB, %.2f KiB/token)\n",
+                (double)free_b / 1073741824.0,
+                (double)fixed_bytes / 1073741824.0,
+                (double)reserve_bytes / 1073741824.0,
+                (double)budget.bytes_per_token / 1024.0);
+            set_last_error("insufficient VRAM for paged KV pool");
+            return false;
+        }
     } else {
         pool_tokens = (pool_tokens / PAGED_BLOCK_SIZE) * PAGED_BLOCK_SIZE;
-    }
-    if (pool_tokens < PAGED_BLOCK_SIZE) {
-        std::fprintf(stderr, "[muse-glimmer] insufficient VRAM for paged KV pool\n");
-        return false;
+        if (cfg_.kv_pool_reserve_bytes > 0 && free_b > 0 && budget.bytes_per_token > 0) {
+            const int64_t fit = std::max<int64_t>(
+                0, budget.free_bytes - budget.fixed_cache_bytes - budget.reserve_bytes)
+                / budget.bytes_per_token;
+            if (pool_tokens > fit) {
+                set_last_error(
+                    "--kv-pool-tokens " + std::to_string(pool_tokens) +
+                    " leaves less than the " +
+                    std::to_string(cfg_.kv_pool_reserve_bytes >> 20) +
+                    " MiB reserved for the PFlash drafter; at most " +
+                    std::to_string((fit / PAGED_BLOCK_SIZE) * PAGED_BLOCK_SIZE) +
+                    " tokens fit");
+                std::fprintf(stderr, "[muse-glimmer] %s\n", luce_last_error());
+                return false;
+            }
+        }
+        if (pool_tokens < PAGED_BLOCK_SIZE) {
+            std::fprintf(stderr, "[muse-glimmer] insufficient VRAM for paged KV pool\n");
+            set_last_error("insufficient VRAM for paged KV pool");
+            return false;
+        }
     }
 
     const int64_t full_total_rows = pool_tokens + (int64_t)n_slots * tree_stride + PAGED_BLOCK_SIZE;
@@ -913,7 +942,16 @@ bool MuseGlimmerBackend::init_paged_cache_and_engine() {
             offload_tensors.push_back({paged_cache_.v[il], (size_t)h * paged_cache_.v[il]->nb[2], block_bytes});
         }
     }
-    batch_engine_ = std::make_unique<MuseGlimmerBatchEngine>(*this, *paged_pool_, max_ctx, std::move(offload_tensors), false);
+    bool target_is_uma = false;
+    if (cfg_.device.gpu >= 0) {
+        cudaDeviceProp prop{};
+        if (cudaGetDeviceProperties(&prop, cfg_.device.gpu) == cudaSuccess) {
+            target_is_uma = (prop.integrated != 0);
+        } else {
+            (void)cudaGetLastError();
+        }
+    }
+    batch_engine_ = std::make_unique<MuseGlimmerBatchEngine>(*this, *paged_pool_, max_ctx, std::move(offload_tensors), target_is_uma);
     std::printf("[muse-glimmer] paged engine ready: slots=%d max_ctx=%d full_pool=%d tok (%s, %.2f GiB) "
                 "swa_ring=%d tok/slot (%s, %.2f GiB) spec=%d\n",
                 n_slots, max_ctx, (int)pool_tokens, ggml_type_name(full_type),
@@ -936,52 +974,96 @@ void MuseGlimmerBackend::print_ready_banner() const {
 // ── Park / unpark ──────────────────────────────────────────────────────
 
 bool MuseGlimmerBackend::park(ParkTarget target) {
-    if (target == ParkTarget::TargetModel || target == ParkTarget::All) {
-        if (!parked_) {
-            snapshot_flush_deferred();
-            clear_step_graphs();
-            if (batch_engine_) {
-                batch_engine_->unpin_all_gpu_prefixes();
-                batch_engine_->release_target_graphs();
+    const bool want_target = park_target_includes_target_model(target);
+    const bool want_draft  = park_target_includes_draft_model(target);
+    if (!want_target && !want_draft) return false;
+
+    if (want_draft && cfg_.draft_path && !draft_parked_) {
+        snapshot_flush_deferred();
+        if (draft_backend_) ggml_backend_synchronize(draft_backend_);
+        for (const auto & sh : shards_) {
+            if (sh && sh->backend && sh->backend != draft_backend_) {
+                ggml_backend_synchronize(sh->backend);
             }
-            vision_.reset();
-            for (ggml_backend_buffer_t & b : w_.shard_bufs) {
-                if (b) {
-                    ggml_backend_buffer_free(b);
-                    b = nullptr;
-                }
-            }
-            w_.buf = nullptr;
-            parked_ = true;
-            std::printf("[muse-glimmer] target parked\n");
-            std::fflush(stdout);
         }
-        return true;
+        ggml_backend_t trim_draft_owner = (!owns_draft_backend_) ? draft_backend_ : nullptr;
+        free_decode_draft();
+        if (trim_draft_owner) {
+            ggml_backend_cuda_trim_pool(trim_draft_owner);
+        }
+        draft_parked_ = true;
+        std::printf("[muse-glimmer] draft parked\n");
+        std::fflush(stdout);
     }
-    return false;
+    if (want_target && !parked_) {
+        snapshot_flush_deferred();
+        for (const auto & sh : shards_) {
+            if (sh && sh->backend) ggml_backend_synchronize(sh->backend);
+        }
+        clear_step_graphs();
+        if (batch_engine_) {
+            batch_engine_->unpin_all_gpu_prefixes();
+            batch_engine_->release_target_graphs();
+        }
+        vision_.reset();
+        for (ggml_backend_buffer_t & b : w_.shard_bufs) {
+            if (b) {
+                ggml_backend_buffer_free(b);
+                b = nullptr;
+            }
+        }
+        w_.buf = nullptr;
+        for (const auto & sh : shards_) {
+            if (sh && sh->backend) ggml_backend_cuda_trim_pool(sh->backend);
+        }
+        parked_ = true;
+        std::printf("[muse-glimmer] target parked\n");
+        std::fflush(stdout);
+    }
+    return true;
 }
 
 bool MuseGlimmerBackend::unpark(ParkTarget target) {
-    if (target == ParkTarget::TargetModel || target == ParkTarget::All) {
-        if (parked_) {
-            MuseGlimmerWeights w_new;
-            if (!load_muse_glimmer_model_sharded(cfg_.model_path, shard_specs(), w_new)) {
-                std::fprintf(stderr, "[muse-glimmer] unpark reload failed\n");
-                return false;
-            }
-            free_muse_glimmer_model(w_);
-            w_ = std::move(w_new);
-            if (!load_vision()) {
-                std::fprintf(stderr, "[muse-glimmer] unpark vision reload failed\n");
-                return false;
-            }
-            parked_ = false;
-            std::printf("[muse-glimmer] target unparked\n");
-            std::fflush(stdout);
+    const bool want_target = park_target_includes_target_model(target);
+    const bool want_draft  = park_target_includes_draft_model(target);
+    if (!want_target && !want_draft) return false;
+
+    if (want_target && parked_) {
+        const ggml_type prev_compute = w_.compute_type;
+        MuseGlimmerWeights w_new;
+        if (!load_muse_glimmer_model_sharded(cfg_.model_path, shard_specs(), w_new)) {
+            std::fprintf(stderr, "[muse-glimmer] unpark reload failed\n");
+            return false;
         }
-        return true;
+        free_muse_glimmer_model(w_);
+        w_ = std::move(w_new);
+        w_.compute_type = prev_compute;
+        if (!load_vision()) {
+            std::fprintf(stderr, "[muse-glimmer] unpark vision reload failed\n");
+            free_muse_glimmer_model(w_);
+            return false;
+        }
+        parked_ = false;
+        unpark_pending_ = false;
+        std::printf("[muse-glimmer] target unparked\n");
+        std::fflush(stdout);
     }
-    return false;
+    if (want_draft && cfg_.draft_path && draft_parked_) {
+        if (!load_decode_draft()) {
+            std::fprintf(stderr, "[muse-glimmer] unpark draft reload failed\n");
+            return false;
+        }
+        if (cfg_.paged_attention && paged_cache_.active && !alloc_paged_target_feat()) {
+            std::fprintf(stderr, "[muse-glimmer] unpark paged target_feat alloc failed\n");
+            free_decode_draft();
+            return false;
+        }
+        draft_parked_ = false;
+        draft_unpark_pending_ = false;
+        std::printf("[muse-glimmer] draft unparked\n");
+        std::fflush(stdout);
+    }
+    return true;
 }
 
 // ── Draft load / free ──────────────────────────────────────────────────
@@ -1019,6 +1101,7 @@ bool MuseGlimmerBackend::load_decode_draft() {
     if (!load_draft_gguf(*cfg_.draft_path, draft_backend_, dw_, nullptr)) {
         std::fprintf(stderr, "[muse-glimmer] draft load failed: %s\n",
                      luce_last_error());
+        free_draft_weights(dw_);
         if (owns_draft_backend_) {
             ggml_backend_free(draft_backend_);
         }
@@ -1158,7 +1241,18 @@ void MuseGlimmerBackend::free_decode_draft() {
     }
 }
 
-void MuseGlimmerBackend::free_drafter() { free_decode_draft(); }
+void MuseGlimmerBackend::free_pflash_drafter_locked() {
+    if (!pflash_drafter_loaded_ && !pflash_drafter_ctx_.backend) return;
+    luce::common::free_drafter(pflash_drafter_ctx_);
+    pflash_drafter_loaded_ = false;
+    std::printf("[muse-glimmer] pflash drafter freed\n");
+    std::fflush(stdout);
+}
+
+void MuseGlimmerBackend::free_drafter() {
+    std::lock_guard<std::mutex> lk(pflash_drafter_mu_);
+    free_pflash_drafter_locked();
+}
 
 // ── Step forward ───────────────────────────────────────────────────────
 
@@ -2214,9 +2308,18 @@ bool MuseGlimmerBackend::finish_decode(int committed, int32_t prompt_back,
 
 // ── Generate ───────────────────────────────────────────────────────────
 
+void MuseGlimmerBackend::retry_pending_unpark() {
+    if ((parked_ && unpark_pending_) || (draft_parked_ && draft_unpark_pending_)) {
+        free_drafter();
+        if (parked_ && unpark_pending_) (void)unpark(ParkTarget::TargetModel);
+        if (draft_parked_ && draft_unpark_pending_ && !parked_) (void)unpark(ParkTarget::DraftModel);
+    }
+}
+
 GenerateResult MuseGlimmerBackend::generate_impl(const GenerateRequest & req,
                                                   const DaemonIO & io) {
     GenerateResult result;
+    retry_pending_unpark();
     if (parked_) { result.fail(GenerateErrorCode::ModelParked); return result; }
 
     DaemonIO out_io = io.with_token_callback(req.on_token);
@@ -2269,6 +2372,7 @@ GenerateResult MuseGlimmerBackend::generate_impl(const GenerateRequest & req,
 GenerateResult MuseGlimmerBackend::restore_and_generate_impl(
         int slot, const GenerateRequest & req, const DaemonIO & io) {
     GenerateResult result;
+    retry_pending_unpark();
     if (parked_) {
         result.fail(GenerateErrorCode::ModelParked, "muse-glimmer target is parked");
         return result;
@@ -2630,12 +2734,120 @@ bool MuseGlimmerBackend::snapshot_adopt(int slot, ggml_context * ctx,
     return true;
 }
 
-// ── Misc interface ─────────────────────────────────────────────────────
+// ── Compress (PFlash) ──────────────────────────────────────────────────
+
+ModelBackend::CompressResult MuseGlimmerBackend::compress(const CompressRequest & req) {
+    const auto results = compress_batch({req});
+    return results.empty() ? CompressResult{} : results.front();
+}
+
+std::vector<ModelBackend::CompressResult> MuseGlimmerBackend::compress_batch(
+        const std::vector<CompressRequest> & requests) {
+    std::lock_guard<std::mutex> lk(pflash_drafter_mu_);
+    bool was_target_parked = false;
+    bool parked_live_draft = false;
+    PFlashWindow window;
+    window.tag = "muse-glimmer-pflash";
+    window.park = [&] {
+        was_target_parked = parked_ && !unpark_pending_;
+        parked_live_draft = false;
+        if (!parked_) park(ParkTarget::TargetModel);
+        if (draft_unpark_pending_) {
+            parked_live_draft = true;
+        } else if (cfg_.draft_path && !draft_parked_ && draft_backend_ != nullptr) {
+            if (park(ParkTarget::DraftModel)) parked_live_draft = true;
+        }
+        return true;
+    };
+    window.unpark = [&] {
+        bool target_ok = true;
+        if (!was_target_parked) {
+            target_ok = unpark(ParkTarget::TargetModel);
+            unpark_pending_ = !target_ok;
+        }
+        bool draft_ok = true;
+        if (parked_live_draft) {
+            if (!target_ok) {
+                draft_ok = false;
+                draft_unpark_pending_ = true;
+            } else {
+                draft_ok = unpark(ParkTarget::DraftModel);
+                draft_unpark_pending_ = !draft_ok;
+            }
+        }
+        return target_ok && draft_ok;
+    };
+    window.release = [this] { free_pflash_drafter_locked(); };
+    for (const auto & sh : shards_) {
+        if (sh && sh->backend &&
+            std::find(window.shared_backends.begin(), window.shared_backends.end(),
+                      sh->backend) == window.shared_backends.end()) {
+            window.shared_backends.push_back(sh->backend);
+        }
+    }
+    window.engine_max_ctx = cfg_.device.max_ctx;
+    window.engine_concurrency = paged_cache_.active ? paged_cache_.n_slots : 1;
+    // Apply the single-slot VMM VA-fragmentation guard on every compress_batch
+    // entry point (both HTTP and legacy daemon); concurrent paged serving must
+    // keep skip_park=true because slots decode concurrently on the target GPU.
+    std::vector<CompressRequest> effective_requests;
+    const std::vector<CompressRequest> * dispatch_requests = &requests;
+    if (!paged_cache_.active) {
+        effective_requests = requests;
+        for (CompressRequest & req : effective_requests) {
+            if (!req.skip_park) continue;
+            bool shares_target_gpu = (req.drafter_gpu == cfg_.device.gpu);
+            for (const auto & sh : shards_) {
+                if (sh && sh->gpu == req.drafter_gpu) {
+                    shares_target_gpu = true;
+                    break;
+                }
+            }
+            const bool shares_draft_gpu =
+                draft_backend_ != nullptr &&
+                req.drafter_gpu == (cfg_.draft_gpu >= 0 ? cfg_.draft_gpu : cfg_.device.gpu);
+            if (shares_target_gpu || shares_draft_gpu) {
+                size_t total_vram = 0;
+                cudaDeviceProp prop{};
+                if (cudaGetDeviceProperties(&prop, req.drafter_gpu) == cudaSuccess) {
+                    total_vram = prop.totalGlobalMem;
+                } else {
+                    (void)cudaGetLastError();
+                }
+                const bool allowed = luce::common::skip_park_allowed(
+                    req.skip_park, total_vram, cfg_.device.max_ctx);
+                if (!allowed) {
+                    std::fprintf(stderr,
+                        "[server] --prefill-skip-park downgraded: <30 GiB usable VRAM with "
+                        "max_ctx>65536 (VMM VA-fragmentation guard)\n");
+                }
+                req.skip_park = allowed;
+            }
+        }
+        dispatch_requests = &effective_requests;
+    } else {
+        effective_requests = requests;
+        for (CompressRequest & req : effective_requests) req.skip_park = true;
+        dispatch_requests = &effective_requests;
+    }
+    return pflash_compress_batch(pflash_drafter_ctx_, pflash_drafter_loaded_,
+                                 *dispatch_requests, window);
+}
 
 bool MuseGlimmerBackend::handle_compress(const std::string & line,
-                                          const DaemonIO & io) {
-    (void)line; (void)io;
-    return false;  // PFlash not wired for Muse Glimmer
+                                         const DaemonIO & io) {
+    snapshot_flush_deferred();
+    CompressRequest req;
+    if (!pflash_parse_compress_line(line, req) || req.drafter_path.empty()) {
+        std::fprintf(stderr, "[muse-glimmer-pflash] bad compress arguments\n");
+        io.emit(-1);
+        return false;
+    }
+
+    const CompressResult result = compress(req);
+    for (int32_t t : result.compressed_ids) io.emit(t);
+    io.emit(-1);
+    return result.ok;
 }
 
 void MuseGlimmerBackend::shutdown() {
@@ -2656,6 +2868,7 @@ void MuseGlimmerBackend::shutdown() {
     }
     vision_backend_ = nullptr;
     vision_backend_owned_ = false;
+    free_drafter();
     free_decode_draft();
     for (int i = 0; i < PREFIX_SLOTS; ++i) snapshot_free(i);
     free_muse_glimmer_cache(cache_);

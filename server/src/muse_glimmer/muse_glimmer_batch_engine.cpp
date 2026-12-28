@@ -278,6 +278,13 @@ int MuseGlimmerBatchEngine::checkpoint_index(PrefixStoreRef ref) const {
     return (int)ref.id - 1;
 }
 
+bool MuseGlimmerBatchEngine::prefix_checkpoint_restorable(PrefixStoreRef checkpoint) const {
+    const int idx = checkpoint_index(checkpoint);
+    if (idx < 0 || (size_t) idx >= prefix_snaps_.size()) return false;
+    const auto & snap = prefix_snaps_[(size_t) idx];
+    return snap.valid && snap.cur_pos > 0 && snap.cur_pos == checkpoint.tokens;
+}
+
 size_t MuseGlimmerBatchEngine::estimate_prefix_store_bytes(int tokens) const {
     if (tokens <= 0) return 0;
     const auto & pc = b_.paged_cache_;
