@@ -472,6 +472,46 @@ TEST_CASE(OutputConstraintFixture, schema_grammar_refuses_a_recursive_allof_merg
         "$defs": {"A": {"type": "object", "properties": {"a": {"type": "integer"}}}}
     })"));
     CHECK(matches(merged, R"({"a": 1, "b": 2})"));
+
+    // Sibling validation constraints next to a 1-item allOf must not be discarded:
+    // wrapper `required` intersects with the target, and conflicting/unsupported
+    // sibling keywords fail conversion instead of accepting invalid instances.
+    const std::string tightened = json_schema_to_grammar(nlohmann::ordered_json::parse(R"({
+        "type": "object",
+        "required": ["zip"],
+        "allOf": [{"$ref": "#/$defs/Address"}],
+        "$defs": {
+            "Address": {
+                "type": "object",
+                "properties": {
+                    "city": {"type": "string"},
+                    "zip": {"type": "string"},
+                    "note": {"type": "string"}
+                },
+                "required": ["city"]
+            }
+        }
+    })"));
+    CHECK(matches(tightened, R"({"city": "x", "zip": "1"})"));
+    CHECK(matches(tightened, R"({"city": "x", "zip": "1", "note": "ok"})"));
+    CHECK(!matches(tightened, R"({"city": "x"})"));
+    CHECK(!matches(tightened, R"({"zip": "1"})"));
+
+    CHECK(throws(R"({
+        "type": "string",
+        "allOf": [{"$ref": "#/$defs/Address"}],
+        "$defs": {"Address": {"type": "object", "properties": {"city": {"type": "string"}}}}
+    })"));
+    CHECK(throws(R"({
+        "type": "object",
+        "allOf": [{"$ref": "#/$defs/Tags"}],
+        "$defs": {"Tags": {"type": "array", "items": {"type": "string"}}}
+    })"));
+    CHECK(throws(R"({
+        "minLength": 5,
+        "allOf": [{"$ref": "#/$defs/Name"}],
+        "$defs": {"Name": {"type": "string"}}
+    })"));
 }
 
 TEST_CASE(OutputConstraintFixture, sampler_redraws_a_rejected_token_from_the_allowed_ones) {
