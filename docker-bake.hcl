@@ -46,10 +46,11 @@ variable "LUCE_CUDA_ARCHES" { default = "75;80;86;89;90;120" }
 
 # Fat-binary HIP/gfx arch list for the rocm variant (semicolon-separated).
 # Default is gfx1151 (Strix Halo, the lucebox appliance iGPU) only, to keep the
-# build tractable. Widen for a broadly-runnable released image, e.g.:
-#   LUCE_HIP_ARCHES="gfx1151;gfx1100;gfx1200;gfx1201;gfx942;gfx90a" docker buildx bake rocm
-# (gfx1151 Strix Halo, gfx1100 RX7900/RDNA3, gfx1200 RDNA4 RX9060,
-# gfx1201 RDNA4 RX9070/Radeon AI PRO R9700, gfx942 MI300, gfx90a MI200.)
+# build tractable. Widen for consumer RDNA release coverage (matching docker.yml):
+#   LUCE_HIP_ARCHES="gfx1151;gfx1100;gfx1200;gfx1201" docker buildx bake rocm
+# (gfx1151 Strix Halo, gfx1100 RX 7900/RDNA3, gfx1200 RDNA4 RX 9060,
+# gfx1201 RDNA4 RX 9070 / Radeon AI PRO R9700. CDNA parts gfx90a/gfx942 can
+# be added explicitly via LUCE_HIP_ARCHES when targeting MI200/MI300.)
 # Note: gfx1200 and gfx1201 are NOT code-object compatible — the R9700 needs
 # gfx1201 explicitly.
 variable "LUCE_HIP_ARCHES" { default = "gfx1151" }
@@ -58,6 +59,12 @@ variable "LUCE_HIP_ARCHES" { default = "gfx1151" }
 # built and tested on. Keep it aligned with the host driver's major version
 # (see Dockerfile.rocm).
 variable "ROCM_VERSION" { default = "7.2.4" }
+
+# Build tuning overrides.
+variable "LUCE_BUILD_JOBS"     { default = "0" }
+variable "LUCE_NVCC_THREADS"   { default = "2" }
+variable "LUCE_MOSS_IMAGE"     { default = "ON" }
+variable "LUCE_CCACHE_MAXSIZE" { default = "" }
 
 # Image identity stamped into /opt/lucebox-hub/IMAGE_INFO at build time and
 # surfaced under /props.build at runtime (git_sha, image_tag, build_time).
@@ -111,7 +118,10 @@ target "_cuda12-base" {
     args = {
         CUDA_VERSION        = "12.8.1"
         UBUNTU_VERSION      = "22.04"
-        LUCE_CUDA_ARCHES  = LUCE_CUDA_ARCHES
+        LUCE_CUDA_ARCHES    = LUCE_CUDA_ARCHES
+        LUCE_NVCC_THREADS   = LUCE_NVCC_THREADS
+        LUCE_BUILD_JOBS     = LUCE_BUILD_JOBS
+        LUCE_CCACHE_MAXSIZE = LUCE_CCACHE_MAXSIZE
         # /props.build identity. CI passes these as env vars from the
         # workflow context; local builds rely on the variables' defaults
         # (empty strings → JSON null at /props.build.*).
@@ -138,12 +148,15 @@ target "_rocm-base" {
     context    = "."
     dockerfile = "Dockerfile.rocm"
     args = {
-        ROCM_VERSION      = ROCM_VERSION
-        UBUNTU_VERSION    = "24.04"
-        LUCE_HIP_ARCHES = LUCE_HIP_ARCHES
-        GIT_SHA           = GIT_SHA
-        IMAGE_TAG         = IMAGE_TAG
-        BUILD_TIME        = BUILD_TIME
+        ROCM_VERSION        = ROCM_VERSION
+        UBUNTU_VERSION      = "24.04"
+        LUCE_HIP_ARCHES     = LUCE_HIP_ARCHES
+        LUCE_BUILD_JOBS     = LUCE_BUILD_JOBS
+        LUCE_MOSS_IMAGE     = LUCE_MOSS_IMAGE
+        LUCE_CCACHE_MAXSIZE = LUCE_CCACHE_MAXSIZE
+        GIT_SHA             = GIT_SHA
+        IMAGE_TAG           = IMAGE_TAG
+        BUILD_TIME          = BUILD_TIME
     }
 }
 
@@ -154,4 +167,12 @@ target "rocm" {
 target "rocm-local" {
     inherits = ["_rocm-base"]
     tags = image_tags("rocm")
+}
+
+# Fast LLM-only ROCm target (skips the MOSS-Image text-to-image engine).
+target "rocm-fast" {
+    inherits = ["rocm-local"]
+    args = {
+        LUCE_MOSS_IMAGE = "OFF"
+    }
 }

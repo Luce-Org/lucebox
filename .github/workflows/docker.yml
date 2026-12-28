@@ -30,13 +30,12 @@ on:
       - server/CMakeLists.txt
       - server/cmake/**
       - server/src/**
-      - server/test/**
       - server/include/**
-      - server/scripts/**
+      - server/hip_compat/**
+      - server/scripts/entrypoint.sh
+      - server/share/**
       - server/deps/**
-      - server/pyproject.toml
-      - pyproject.toml
-      - uv.lock
+      - share/model_cards/**
   # Build-only CI guard on PRs that touch the docker surface. We never push
   # from a PR — even if we wanted to, GITHUB_TOKEN on PRs from forks lacks
   # `packages:write`. The point is to catch Dockerfile / bake-file / arch-
