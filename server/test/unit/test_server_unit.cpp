@@ -8,6 +8,7 @@
 
 #include "CppUnitTestFramework.hpp"
 #include "scoped_env.h"
+#include <cstdint>
 #include <fstream>
 
 #include "server/admit_timing.h"
@@ -8227,6 +8228,17 @@ TEST_CASE(ServerUnitFixture, test_sampler_defaults_no_thinking_applied_when_thin
     TEST_ASSERT(std::fabs(sampler.rep_pen - 1.0f) < 0.001f);
 }
 
+TEST_CASE(ServerUnitFixture, test_non_boolean_enable_thinking_ignored) {
+    const ServerConfig config = qwen4exp_dual_sampling_config();
+    for (const json & bad : {json("yes"), json(nullptr), json(1)}) {
+        const json body = {
+            {"chat_template_kwargs", {{"enable_thinking", bad}}},
+        };
+        const SamplerCfg sampler = resolve_request_sampler(body, config);
+        TEST_ASSERT(std::fabs(sampler.temp - 1.0f) < 0.001f);
+    }
+}
+
 TEST_CASE(ServerUnitFixture, test_null_sampler_fields_use_thinking_mode_defaults) {
     const ServerConfig config = qwen4exp_dual_sampling_config();
     const json body = {
@@ -8393,6 +8405,45 @@ TEST_CASE(ServerUnitFixture, test_max_output_alias_precedence_ignores_shadowed_i
     TEST_ASSERT(
         resolve_max_output_tokens({{"max_output_tokens", 200}}, 400) == 200);
     TEST_ASSERT(resolve_max_output_tokens(json::object(), 400) == 400);
+
+    // Explicit null fields represent unset optional fields (the OpenAI API
+    // default) and must fall back to the default or lower-priority aliases.
+    TEST_ASSERT(
+        resolve_max_output_tokens({{"max_tokens", nullptr}}, 400) == 400);
+    TEST_ASSERT(
+        resolve_max_output_tokens({{"max_output_tokens", nullptr}}, 400) == 400);
+    TEST_ASSERT(
+        resolve_max_output_tokens({{"max_completion_tokens", nullptr}}, 400) == 400);
+    TEST_ASSERT(
+        resolve_max_output_tokens({{"max_tokens", nullptr},
+                                   {"max_output_tokens", nullptr},
+                                   {"max_completion_tokens", nullptr}}, 400) == 400);
+    TEST_ASSERT(
+        resolve_max_output_tokens({{"max_tokens", nullptr},
+                                   {"max_completion_tokens", 256}}, 400) == 256);
+    TEST_ASSERT(
+        resolve_max_output_tokens({{"max_tokens", nullptr},
+                                   {"max_output_tokens", 250},
+                                   {"max_completion_tokens", 500}}, 400) == 250);
+
+    // Unshadowed invalid types on selected aliases must throw json::type_error.
+    bool threw = false;
+    try {
+        resolve_max_output_tokens({{"max_tokens", "invalid"}}, 400);
+    } catch (const json::type_error &) {
+        threw = true;
+    }
+    TEST_ASSERT(threw);
+
+    threw = false;
+    try {
+        resolve_max_output_tokens({{"max_tokens", nullptr},
+                                   {"max_completion_tokens", "invalid"}}, 400);
+    } catch (const json::type_error &) {
+        threw = true;
+    }
+    TEST_ASSERT(threw);
+
     // "Unlimited" sentinels from clients such as PocketPal must fall back
     // to the default rather than yielding a zero-token budget.
     TEST_ASSERT(
@@ -8405,6 +8456,52 @@ TEST_CASE(ServerUnitFixture, test_max_output_alias_precedence_ignores_shadowed_i
         resolve_max_output_tokens({{"max_output_tokens", -1}}, 400) == 400);
     TEST_ASSERT(
         resolve_max_output_tokens({{"max_completion_tokens", 8}}, 400) == 8);
+
+    // Boundary checks: INT_MAX, signed and unsigned values exceeding INT_MAX clamp safely.
+    TEST_ASSERT(
+        resolve_max_output_tokens({{"max_tokens", std::numeric_limits<int>::max()}}, 400) ==
+        std::numeric_limits<int>::max());
+    TEST_ASSERT(
+        resolve_max_output_tokens({{"max_tokens", 3000000000LL}}, 400) ==
+        std::numeric_limits<int>::max());
+    TEST_ASSERT(
+        resolve_max_output_tokens(
+            {{"max_tokens", static_cast<std::uint64_t>(std::numeric_limits<int>::max()) + 1ULL}}, 400) ==
+        std::numeric_limits<int>::max());
+
+    // Floating-point inputs: integral values within range convert safely,
+    // values exceeding INT_MAX clamp without overflow, non-positive values fall back
+    // to default, and positive fractional or non-finite values throw json::type_error.
+    TEST_ASSERT(
+        resolve_max_output_tokens({{"max_tokens", 1e100}}, 400) ==
+        std::numeric_limits<int>::max());
+    TEST_ASSERT(
+        resolve_max_output_tokens({{"max_tokens", 3000000000.0}}, 400) ==
+        std::numeric_limits<int>::max());
+    TEST_ASSERT(
+        resolve_max_output_tokens({{"max_tokens", 2048.0}}, 400) == 2048);
+    TEST_ASSERT(
+        resolve_max_output_tokens({{"max_tokens", 0.0}}, 400) == 400);
+    TEST_ASSERT(
+        resolve_max_output_tokens({{"max_tokens", -1.0}}, 400) == 400);
+
+    threw = false;
+    try {
+        resolve_max_output_tokens({{"max_tokens", 1.5}}, 400);
+    } catch (const json::type_error &) {
+        threw = true;
+    }
+    TEST_ASSERT(threw);
+
+    threw = false;
+    try {
+        json j;
+        j["max_tokens"] = std::numeric_limits<double>::infinity();
+        resolve_max_output_tokens(j, 400);
+    } catch (const json::type_error &) {
+        threw = true;
+    }
+    TEST_ASSERT(threw);
 }
 
 TEST_CASE(ServerUnitFixture, test_complex_max_tokens_ceiling_and_effort_tier_headroom) {
@@ -9372,6 +9469,41 @@ TEST_CASE(ServerUnitFixture, test_bailingmoe3_render_official_role_format) {
         "<role>SYSTEM</role>detailed thinking off<|role_end|>"
         "<role>HUMAN</role>Hello<|role_end|>"
         "<role>ASSISTANT</role>\n<think></think>");
+}
+
+// Chat Completions' "developer" role is the system role: the instructions a
+// client sends under it reach the model, first in the conversation or later.
+TEST_CASE(ServerUnitFixture, test_builtin_templates_render_developer_as_system) {
+    const std::string tools =
+        R"([{"type":"function","function":{"name":"weather","parameters":{"type":"object"}}}])";
+    for (ChatFormat format : {ChatFormat::LAGUNA, ChatFormat::BAILINGMOE3}) {
+        for (const std::string & tools_json : {std::string(), tools}) {
+            for (bool thinking : {false, true}) {
+                const auto render = [&](const char * role) {
+                    const std::vector<ChatMessage> msgs = {
+                        {role, "Answer only in French.", ""},
+                        {"user", "hi", ""},
+                        {"assistant", "Bonjour.", ""},
+                        {role, "From now on, answer in German.", ""},
+                        {"user", "and now?", ""},
+                    };
+                    return render_chat_template(msgs, format, /*add_generation_prompt=*/true,
+                                                thinking, tools_json);
+                };
+                const std::string as_developer = render("developer");
+                TEST_ASSERT_MSG(as_developer.find("Answer only in French.") != std::string::npos,
+                                as_developer.c_str());
+                TEST_ASSERT_MSG(as_developer.find("From now on, answer in German.") != std::string::npos,
+                                as_developer.c_str());
+                TEST_ASSERT_MSG(as_developer == render("system"), as_developer.c_str());
+            }
+        }
+    }
+    // Laguna has a default system prompt, which the client's replaces.
+    const std::string laguna = render_chat_template(
+        {{"developer", "Answer only in French.", ""}, {"user", "hi", ""}}, ChatFormat::LAGUNA,
+        /*add_generation_prompt=*/true, /*enable_thinking=*/false, "");
+    TEST_ASSERT_MSG(laguna.find("made by Poolside") == std::string::npos, laguna.c_str());
 }
 
 TEST_CASE(ServerUnitFixture, test_bailingmoe3_render_thinking_and_tools) {
@@ -10684,6 +10816,16 @@ TEST_CASE(ServerUnitFixture, test_validate_layer_split_weights_shape) {
     TEST_ASSERT(!validate_device_placement(placement, -1).empty());
 
     placement.layer_split_weights = {1.0, 2.0};
+    TEST_ASSERT(validate_device_placement(placement, -1).empty());
+
+    // Weights set before the device flag must be preserved, not cleared.
+    TEST_ASSERT(parse_placement_device_list("cuda:0,hip:0", placement));
+    TEST_ASSERT(placement.layer_split_weights.size() == 2);
+    TEST_ASSERT(placement.layer_split_weights[0] == 1.0);
+    TEST_ASSERT(placement.layer_split_weights[1] == 2.0);
+
+    TEST_ASSERT(parse_placement_device("cuda:0", placement));
+    TEST_ASSERT(placement.layer_split_weights.size() == 2);
     TEST_ASSERT(validate_device_placement(placement, -1).empty());
 }
 

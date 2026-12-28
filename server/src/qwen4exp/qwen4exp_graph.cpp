@@ -3263,6 +3263,7 @@ static Qwen4ExpForwardResult forward_impl(ggml_backend_t backend,
         stable_ws.next_pos = (int) kv_len;
         cache.cur_pos = (int) kv_len;
         ++stable_ws.replays;
+        ++stable_ws.since_build_replays;
         if (stable_qsa) cache.indexer_blocks = (int) (kv_len / 4);
         if (verify) { cache.spec_pos = pos0; cache.spec_tokens = n_tokens; cache.spec_log = stable_ws.spec_log; }
         cache.ple_prev = inputs->ple_prev;
@@ -3508,6 +3509,7 @@ static Qwen4ExpForwardResult forward_impl(ggml_backend_t backend,
         stable_ws.row_inputs.clear();
         for (const Qwen4ExpAttnRow & row : rows) stable_ws.row_inputs.push_back(row.span > 0 ? row.mask : row.positions);
         ++stable_ws.builds;
+        stable_ws.since_build_replays = 0;
         stable_ws.qsa_budget = stable_qsa ? w.indexer_top_k / 4 : 0;
         stable_ws.next_pos = (int) kv_len;
     }
@@ -3683,7 +3685,7 @@ bool mtp_forward_batch(ggml_backend_t backend, const Qwen4ExpWeights & w, Qwen4E
                        const int32_t * tokens, const float * hidden, int n, int pos0,
                        std::vector<float> & out_logits, std::vector<float> * out_hidden, bool kv_only,
                        bool last_only = false, int draft_rank = -1, Qwen4ExpGraphMemory * measure = nullptr,
-                       const float * emb_override = nullptr) {
+                       const float * emb_override = nullptr, int draft_top_n = 0) {
     // As the trunk forward: in split mode the draft runs on the target (an R9700) with the qwen4exp fusions too.
     const Qwen4ExpCudaScope profile(w.graph_fusions());
     const int64_t H = w.n_embd, hc = w.n_hc, T = n, kv_len = pos0 + n;
@@ -3749,9 +3751,11 @@ bool mtp_forward_batch(ggml_backend_t backend, const Qwen4ExpWeights & w, Qwen4E
         return stable ? ggml_backend_graph_compute_async(backend, ws.gf) == GGML_STATUS_SUCCESS
                       : ggml_backend_graph_compute(backend, ws.gf) == GGML_STATUS_SUCCESS;
     };
-    if (stable && !measure && ws.gf && ws.kv_bucket == span) {
+    const int want_top_n = (device_draft && draft_top_n > 0) ? draft_top_n : 0;
+    if (stable && !measure && ws.gf && ws.kv_bucket == span && ws.top_n == want_top_n) {
         if (!run()) { clear_qwen4exp_decode_workspace(ws); return false; }
         ++ws.replays;
+        ++ws.since_build_replays;
         return true;
     }
 
@@ -3764,11 +3768,19 @@ bool mtp_forward_batch(ggml_backend_t backend, const Qwen4ExpWeights & w, Qwen4E
         if (!ws.ctx) return false;
     } else {
         // A draft rank rebuilds the same topology at the same addresses for a new
-        // bucket: its captures stay and are updated at the next capture.
-        if (!stable) ggml_backend_cuda_graph_invalidate_range(backend, ggml_get_mem_buffer(ws.ctx), ggml_get_mem_size(ws.ctx));
+        // bucket: its captures stay and are updated at the next capture. When
+        // switching between argmax (top_n=0) and stochastic top-k (top_n>0), the
+        // graph topology changes, so retire native captures and re-plan gallocr.
+        if (!stable || ws.top_n != want_top_n) {
+            ggml_backend_cuda_graph_invalidate_range(backend, ggml_get_mem_buffer(ws.ctx), ggml_get_mem_size(ws.ctx));
+            ws.planned = false;
+        }
         ggml_reset(ws.ctx);
     }
     ws.gf = nullptr;
+    ws.top_ids = nullptr;
+    ws.top_vals = nullptr;
+    ws.top_n = 0;
     ws.backend = backend;
     ws.model = &w;
     ws.max_ctx = cache.max_ctx;
@@ -3832,7 +3844,18 @@ bool mtp_forward_batch(ggml_backend_t backend, const Qwen4ExpWeights & w, Qwen4E
         logits = device_draft
             ? mtp_subset_logits(ctx, w, head)
             : lora_mul_mat(ctx, w.lora.get(), w.output, head);
-        if (device_draft) {
+        if (device_draft && want_top_n > 0) {
+            ws.top_ids = ggml_top_k(ctx, logits, want_top_n);
+            ws.top_vals = ggml_get_rows(ctx, ggml_reshape_3d(ctx, logits, 1, logits->ne[0], logits->ne[1]),
+                                        ws.top_ids);
+            ws.top_n = want_top_n;
+            for (ggml_tensor * t : {ws.top_ids, ws.top_vals}) {
+                ggml_set_output(t);
+                ggml_build_forward_expand(gf, t);
+            }
+            // All readers of the preceding rank's residual precede this copy.
+            ggml_build_forward_expand(gf, ggml_cpy(ctx, ggml_reshape_2d(ctx, last, H * hc, 1), cache.mtp_chain_hidden));
+        } else if (device_draft) {
             ggml_tensor * best = ggml_argmax(ctx, logits);
             ggml_build_forward_expand(gf, ggml_cpy(ctx, best,
                 ggml_view_1d(ctx, cache.mtp_chain_ids, 1, draft_rank * sizeof(int32_t))));
@@ -3866,7 +3889,10 @@ bool mtp_forward_batch(ggml_backend_t backend, const Qwen4ExpWeights & w, Qwen4E
     ws.kv_bucket = span;
     ok = ok && run();
     if (ok) {
-        if (stable) ++ws.builds;
+        if (stable) {
+            ++ws.builds;
+            ws.since_build_replays = 0;
+        }
         out_logits.resize(kv_only || device_draft ? 0 : (size_t) w.n_vocab);
         if (logits && !device_draft) ggml_backend_tensor_get(logits, out_logits.data(), 0, sizeof(float) * w.n_vocab);
         if (out_hidden) {
@@ -4223,13 +4249,126 @@ bool qwen4exp_mtp_catch_up(ggml_backend_t backend, const Qwen4ExpWeights & w, Qw
     return true;
 }
 
+// Stochastic MTP drafting via cached GPU top-k (32 candidates, 256 B D2H per rank):
+// each rank runs its retained draft graph with top_n=32, samples a subset token from
+// q_rank on the host, uploads the 4 B subset index to cache.mtp_chain_ids[rank] for
+// the next rank, and returns both full-vocab draft IDs and normalized draft distributions.
+bool mtp_draft_stochastic(ggml_backend_t backend, const Qwen4ExpWeights & w, Qwen4ExpCache & cache,
+                          const int32_t * tokens, const float * hidden, int n, int pos0, int k,
+                          const SamplerCfg & sampler, std::mt19937_64 & rng,
+                          std::vector<int32_t> & drafts,
+                          std::vector<std::vector<std::pair<float, int>>> & draft_dists) {
+    drafts.clear();
+    draft_dists.clear();
+    if (!mtp_draft_args_ok(w, cache, tokens, hidden, n, pos0, k)) return false;
+    const int mtp_vocab = (int) w.mtp_vocab_ids.size();
+    const int draft_top_n = std::min(32, mtp_vocab - 1);
+    if (draft_top_n < 2) return false;
+    if (pos0 + n + k > cache.kv_dirty_rows) cache.kv_dirty_rows = pos0 + n + k;
+
+    drafts.resize((size_t) k);
+    draft_dists.resize((size_t) k);
+    std::vector<float> unused;
+    std::vector<float> top_vals((size_t) draft_top_n);
+    std::vector<int32_t> top_ids((size_t) draft_top_n);
+    std::vector<std::pair<float, int>> q_sub;
+    std::uniform_real_distribution<double> unif(0.0, 1.0);
+
+    const ggml_backend_buffer_type_t device_buft = ggml_backend_get_default_buffer_type(backend);
+    const ggml_tensor * chain = cache.mtp_chain_ids;
+    const ggml_backend_buffer_t chain_buf = chain->view_src ? chain->view_src->buffer : chain->buffer;
+    int32_t * pinned_ids = (chain_buf && ggml_backend_buffer_get_type(chain_buf) == device_buft)
+        ? (int32_t *) qwen4exp_pinned(backend, cache.mtp_ids_host, sizeof(int32_t) * (size_t) cache.mtp_draft)
+        : nullptr;
+
+    const MtpSideOverlap overlap(backend);
+    const bool stable = (cache.mtp_window == 0);
+    const size_t vals_bytes = (size_t) draft_top_n * sizeof(float);
+    const size_t ids_bytes = (size_t) draft_top_n * sizeof(int32_t);
+    const size_t out_stage_bytes = qwen4exp_stage_bytes(vals_bytes) + qwen4exp_stage_bytes(ids_bytes);
+
+    for (int rank = 0; rank < k; ++rank) {
+        if (!mtp_forward_batch(backend, w, cache, tokens, hidden, rank ? 1 : n,
+                               rank ? pos0 + n + rank - 1 : pos0, unused, nullptr,
+                               false, true, rank, nullptr, nullptr, draft_top_n)) {
+            return false;
+        }
+        Qwen4ExpDecodeWorkspace & ws = !stable ? cache.mtp_workspace
+            : rank > 0 ? cache.mtp_rank_workspace[rank] : cache.mtp_catchup_workspace[n];
+        if (!ws.top_vals || !ws.top_ids || ws.top_n != draft_top_n) return false;
+
+        if (!cache.mtp_draft_ev) {
+            cache.mtp_draft_ev = ggml_backend_event_new(ggml_backend_get_device(backend));
+        }
+        char * out_stage = stable ? qwen4exp_pinned(backend, ws.host_out, out_stage_bytes) : nullptr;
+        if (out_stage && ws.top_vals->buffer && ws.top_ids->buffer &&
+            ggml_backend_buffer_get_type(ws.top_vals->buffer) == device_buft &&
+            ggml_backend_buffer_get_type(ws.top_ids->buffer) == device_buft) {
+            char * p_vals = out_stage;
+            char * p_ids = out_stage + qwen4exp_stage_bytes(vals_bytes);
+            ggml_backend_tensor_get_async(backend, ws.top_vals, p_vals, 0, vals_bytes);
+            ggml_backend_tensor_get_async(backend, ws.top_ids, p_ids, 0, ids_bytes);
+            if (cache.mtp_draft_ev) {
+                ggml_backend_event_record(cache.mtp_draft_ev, backend);
+                ggml_backend_event_synchronize(cache.mtp_draft_ev);
+            } else {
+                ggml_backend_synchronize(backend);
+            }
+            std::memcpy(top_vals.data(), p_vals, vals_bytes);
+            std::memcpy(top_ids.data(), p_ids, ids_bytes);
+        } else {
+            ggml_backend_tensor_get(ws.top_vals, top_vals.data(), 0, vals_bytes);
+            ggml_backend_tensor_get(ws.top_ids, top_ids.data(), 0, ids_bytes);
+        }
+
+        int32_t chosen_sub = -1;
+        auto & q_dist = draft_dists[(size_t) rank];
+        q_dist.clear();
+        if (topk_sampler_distribution(top_vals.data(), top_ids.data(), draft_top_n, draft_top_n, false,
+                                      mtp_vocab, sampler, /*require_exact=*/false, q_sub) && !q_sub.empty()) {
+            chosen_sub = sampler_draw(q_sub, unif(rng));
+            q_dist.reserve(q_sub.size());
+            for (const auto & e : q_sub) {
+                q_dist.push_back({e.first, (int) w.mtp_vocab_ids[(size_t) e.second]});
+            }
+        } else {
+            float best_v = -INFINITY;
+            int32_t best_id = 0;
+            for (int j = 0; j < draft_top_n; ++j) {
+                if (top_ids[(size_t) j] >= 0 && top_ids[(size_t) j] < mtp_vocab &&
+                    std::isfinite(top_vals[(size_t) j]) &&
+                    (top_vals[(size_t) j] > best_v || (top_vals[(size_t) j] == best_v && top_ids[(size_t) j] < best_id))) {
+                    best_v = top_vals[(size_t) j];
+                    best_id = top_ids[(size_t) j];
+                }
+            }
+            chosen_sub = best_id;
+            q_dist.push_back({1.0f, (int) w.mtp_vocab_ids[(size_t) chosen_sub]});
+        }
+        if (chosen_sub < 0 || chosen_sub >= mtp_vocab) return false;
+        drafts[(size_t) rank] = w.mtp_vocab_ids[(size_t) chosen_sub];
+
+        if (rank + 1 < k) {
+            if (pinned_ids) {
+                pinned_ids[rank] = chosen_sub;
+                ggml_backend_tensor_set_async(backend, cache.mtp_chain_ids, pinned_ids + rank,
+                                              (size_t) rank * sizeof(int32_t), sizeof(int32_t));
+            } else {
+                ggml_backend_tensor_set(cache.mtp_chain_ids, &chosen_sub,
+                                        (size_t) rank * sizeof(int32_t), sizeof(int32_t));
+            }
+        }
+    }
+    return true;
+}
+
 bool qwen4exp_mtp_step(ggml_backend_t backend, const Qwen4ExpWeights & w, Qwen4ExpCache & cache, int pos,
                        int32_t token, int max_k, AdaptiveSpecWidth * width, Qwen4ExpMtpPending * pending,
                        const std::function<bool(int32_t, const Qwen4ExpRow &, int32_t &)> & sample_row,
                        std::vector<float> & logits, Qwen4ExpMtpStep & step,
                        const std::function<void(std::vector<int32_t> &)> & on_drafts,
                        const int32_t * lookup_drafts, int n_lookup, Qwen4ExpRows rows, int top_n,
-                       bool allow_skip, double * sync_s) {
+                       const Qwen4ExpStochasticSpec * stochastic, bool allow_skip, double * sync_s) {
     step = {};
     const bool lookup = pending != nullptr && lookup_drafts != nullptr && n_lookup > 0;
     const size_t hd = (size_t) w.n_embd * w.n_hc;
@@ -4238,6 +4377,13 @@ bool qwen4exp_mtp_step(ggml_backend_t backend, const Qwen4ExpWeights & w, Qwen4E
         for (const auto & ws : cache.verify_workspace) n += ws.builds;
         for (const auto & ws : cache.mtp_catchup_workspace) n += ws.builds;
         for (const auto & ws : cache.mtp_rank_workspace) n += ws.builds;
+        return n;
+    };
+    auto graph_warmups = [&cache] {
+        uint64_t n = 0;
+        for (const auto & ws : cache.verify_workspace) n += std::min<uint64_t>(ws.since_build_replays, 2);
+        for (const auto & ws : cache.mtp_catchup_workspace) n += std::min<uint64_t>(ws.since_build_replays, 2);
+        for (const auto & ws : cache.mtp_rank_workspace) n += std::min<uint64_t>(ws.since_build_replays, 2);
         return n;
     };
     // Lookup drafts set the width themselves; otherwise the adaptive controller picks it from the acceptance and step
@@ -4249,9 +4395,15 @@ bool qwen4exp_mtp_step(ggml_backend_t backend, const Qwen4ExpWeights & w, Qwen4E
                               : cache.mtp_draft + 1 - cache.mtp_skip.limit;
     int k = pending ? std::max(0, std::min(n_width - 1, max_k)) : 0;
     const bool verify = k > 0;
+    bool use_stochastic = verify && !lookup && stochastic != nullptr &&
+        stochastic->sampler != nullptr && stochastic->history != nullptr &&
+        stochastic->rng != nullptr && stochastic->on_token &&
+        stochastic_spec_eligible(*stochastic->sampler);
     const auto t0 = std::chrono::steady_clock::now();
     const uint64_t builds0 = verify ? graph_builds() : 0;
+    const uint64_t warmups0 = verify ? graph_warmups() : 0;
     std::vector<int32_t> drafts;
+    std::vector<std::vector<std::pair<float, int>>> draft_dists;
     if (verify && lookup) {
         drafts.assign(lookup_drafts, lookup_drafts + k);
     } else if (verify) {
@@ -4260,15 +4412,28 @@ bool qwen4exp_mtp_step(ggml_backend_t backend, const Qwen4ExpWeights & w, Qwen4E
             step.error = "qwen4exp MTP catch-up failed";
             return false;
         }
-        const int room = allow_skip && !width && !on_drafts && rows == Qwen4ExpRows::greedy ? max_k - k : 0;
-        step.skip_eligible = room > 0 && cache.mtp_confidence && k < cache.mtp_draft;
-        if (!qwen4exp_mtp_draft(backend, w, cache, pending->tok.data(), pending->h.data(), (int) pending->tok.size(),
-                                pending->pos, k, drafts, room)) {
-            step.error = "qwen4exp MTP draft failed";
-            return false;
+        if (use_stochastic) {
+            if (!mtp_draft_stochastic(backend, w, cache, pending->tok.data(), pending->h.data(),
+                                      (int) pending->tok.size(), pending->pos, k,
+                                      *stochastic->sampler, *stochastic->rng, drafts, draft_dists)) {
+                use_stochastic = false;
+                if (!qwen4exp_mtp_draft(backend, w, cache, pending->tok.data(), pending->h.data(),
+                                        (int) pending->tok.size(), pending->pos, k, drafts)) {
+                    step.error = "qwen4exp MTP draft failed";
+                    return false;
+                }
+            }
+        } else {
+            const int room = allow_skip && !width && !on_drafts && rows == Qwen4ExpRows::greedy ? max_k - k : 0;
+            step.skip_eligible = room > 0 && cache.mtp_confidence && k < cache.mtp_draft;
+            if (!qwen4exp_mtp_draft(backend, w, cache, pending->tok.data(), pending->h.data(),
+                                    (int) pending->tok.size(), pending->pos, k, drafts, room)) {
+                step.error = "qwen4exp MTP draft failed";
+                return false;
+            }
+            step.skipped = (int) drafts.size() - k;
+            k += step.skipped;
         }
-        step.skipped = (int) drafts.size() - k;
-        k += step.skipped;
         if (on_drafts) on_drafts(drafts);
     }
     step.k = k;
@@ -4279,6 +4444,13 @@ bool qwen4exp_mtp_step(ggml_backend_t backend, const Qwen4ExpWeights & w, Qwen4E
     std::vector<float> hidden;
     Qwen4ExpRowOutputs out;
     out.top_n = rows == Qwen4ExpRows::lazy ? top_n : 0;
+    if (use_stochastic && rows == Qwen4ExpRows::lazy && out.top_n == 0) {
+        const SamplerCfg & scfg = *stochastic->sampler;
+        const bool no_pen = (scfg.rep_pen <= 1.0f && scfg.freq_pen == 0.0f && scfg.pres_pen == 0.0f);
+        if (no_pen && scfg.min_p > 0.0f && w.n_vocab > 64) {
+            out.top_n = 64;
+        }
+    }
     const Qwen4ExpForwardResult forward = forward_impl(backend, w, cache, in.data(), k + 1, pos, logits,
         pending ? &hidden : nullptr, verify, false, nullptr, nullptr,
         rows != Qwen4ExpRows::all ? &out : nullptr, step.skipped);
@@ -4298,35 +4470,83 @@ bool qwen4exp_mtp_step(ggml_backend_t backend, const Qwen4ExpWeights & w, Qwen4E
     };
     step.draft_s = std::chrono::duration<double>(t_draft - t0).count();
     step.verify_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_draft).count();
-    const bool picked = out.on_device && rows == Qwen4ExpRows::greedy;
-    if (picked && !qwen4exp_mtp_greedy_samples(drafts, step.skipped, out.greedy, samples)) {
-        step.error = "qwen4exp unexpected greedy row count";
-        return false;
-    }
     // Rows are sampled lazily, each after its own fed token: no draws for rows past a rejection.
     Qwen4ExpMtpAcceptance & decision = step.decision;
-    for (int i = 0; i <= k; ++i) {
-        Qwen4ExpRow row;
-        const int projected = i - step.skipped;
-        if (picked) {
-            row.picked = true;
-        } else if (projected < 0) {
-            // Still run the caller's ordinary history, emission and stop hooks.
-            row.picked = true;
-            samples[(size_t) i] = drafts[(size_t) i];
-        } else if (!out.on_device) {
-            row.read = [&logits, &w, projected] { return (const float *) logits.data() + (size_t) projected * w.n_vocab; };
-        } else {
-            row.read = [&read_row, i] { return read_row(i); };
-            if (out.top_n > 0) {
-                row.top_n = out.top_n;
-                row.top_vals = out.top_vals.data() + (size_t) i * out.top_n;
-                row.top_ids = out.top_ids.data() + (size_t) i * out.top_n;
+    if (use_stochastic) {
+        const SamplerCfg & scfg = *stochastic->sampler;
+        const bool no_pen = (scfg.rep_pen <= 1.0f && scfg.freq_pen == 0.0f && scfg.pres_pen == 0.0f);
+        std::vector<std::pair<float, int>> p_dist;
+        std::uniform_real_distribution<double> u01(0.0, 1.0);
+        for (int i = 0; i <= k; ++i) {
+            stochastic->history->push_back(in[(size_t) i]);
+            bool p_ok = false;
+            if (out.on_device && out.top_n > 0 && no_pen) {
+                p_ok = topk_sampler_distribution(
+                    out.top_vals.data() + (size_t) i * (size_t) out.top_n,
+                    out.top_ids.data() + (size_t) i * (size_t) out.top_n,
+                    out.top_n, out.top_n, false, w.n_vocab, scfg, /*require_exact=*/true, p_dist);
+            }
+            if (!p_ok) {
+                const float * row_ptr = out.on_device
+                    ? read_row(i)
+                    : ((const float *) logits.data() + (size_t) i * (size_t) w.n_vocab);
+                sampler_distribution(row_ptr, w.n_vocab, scfg, *stochastic->history, p_dist);
+            }
+            if (i < k) {
+                int32_t tok = -1;
+                const bool acc = stochastic_spec_accept_or_residual(
+                    drafts[(size_t) i], p_dist, draft_dists[(size_t) i], w.n_vocab, *stochastic->rng, tok);
+                if (tok < 0) {
+                    step.error = "qwen4exp empty target sampling distribution";
+                    return false;
+                }
+                step.more = stochastic->on_token(tok);
+                decision.emitted[(size_t) decision.n_emitted++] = tok;
+                if (acc && tok == drafts[(size_t) i]) {
+                    ++decision.n_accepted;
+                    if (!step.more) break;
+                    continue;
+                }
+                break;
+            } else {
+                int32_t tok = !p_dist.empty()
+                    ? sampler_draw(p_dist, u01(*stochastic->rng))
+                    : (int32_t) sample_logits(out.on_device ? read_row(i)
+                        : ((const float *) logits.data() + (size_t) i * (size_t) w.n_vocab),
+                        w.n_vocab, scfg, *stochastic->history, *stochastic->rng);
+                step.more = stochastic->on_token(tok);
+                decision.emitted[(size_t) decision.n_emitted++] = tok;
             }
         }
-        step.more = sample_row(in[(size_t) i], row, samples[(size_t) i]);
-        decision = qwen4exp_mtp_accept(drafts.data(), k, samples.data(), i + 1);
-        if (!step.more || decision.n_accepted != i + 1) break;
+    } else {
+        const bool picked = out.on_device && rows == Qwen4ExpRows::greedy;
+        if (picked && !qwen4exp_mtp_greedy_samples(drafts, step.skipped, out.greedy, samples)) {
+            step.error = "qwen4exp unexpected greedy row count";
+            return false;
+        }
+        for (int i = 0; i <= k; ++i) {
+            Qwen4ExpRow row;
+            const int projected = i - step.skipped;
+            if (picked) {
+                row.picked = true;
+            } else if (projected < 0) {
+                // Still run the caller's ordinary history, emission and stop hooks.
+                row.picked = true;
+                samples[(size_t) i] = drafts[(size_t) i];
+            } else if (!out.on_device) {
+                row.read = [&logits, &w, projected] { return (const float *) logits.data() + (size_t) projected * w.n_vocab; };
+            } else {
+                row.read = [&read_row, i] { return read_row(i); };
+                if (out.top_n > 0) {
+                    row.top_n = out.top_n;
+                    row.top_vals = out.top_vals.data() + (size_t) i * out.top_n;
+                    row.top_ids = out.top_ids.data() + (size_t) i * out.top_n;
+                }
+            }
+            step.more = sample_row(in[(size_t) i], row, samples[(size_t) i]);
+            decision = qwen4exp_mtp_accept(drafts.data(), k, samples.data(), i + 1);
+            if (!step.more || decision.n_accepted != i + 1) break;
+        }
     }
     const int retained = decision.n_emitted;
     // A stop inside the skipped prefix can only be cancellation. No logits
@@ -4371,7 +4591,7 @@ bool qwen4exp_mtp_step(ggml_backend_t backend, const Qwen4ExpWeights & w, Qwen4E
     // that built a graph is slower and counts for acceptance alone.
     step.lookup = verify && lookup;
     if (verify) {
-        step.round_ms = graph_builds() != builds0 ? -1.0
+        step.round_ms = (graph_builds() != builds0 || graph_warmups() != warmups0) ? -1.0
             : std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
     }
     if (verify && width && !step.lookup) width->observe(decision.n_accepted + 1, k + 1, (float) step.round_ms);

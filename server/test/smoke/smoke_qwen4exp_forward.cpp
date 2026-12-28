@@ -359,7 +359,7 @@ int run_mtp_skip_check(ggml_backend_t backend, const Qwen4ExpWeights & w,
         const bool allow = round % 3 != 2;
         const auto greedy = [](int32_t, const Qwen4ExpRow & row, int32_t &) { return row.picked; };
         ok = qwen4exp_mtp_step(backend, w, cache, pos, fed, 7, nullptr, &pending, greedy,
-                                logits, step, {}, nullptr, 0, Qwen4ExpRows::greedy, 0, allow);
+                                logits, step, {}, nullptr, 0, Qwen4ExpRows::greedy, 0, nullptr, allow);
         float score = 0;
         if (ok) ggml_backend_tensor_get(cache.mtp_confidence, &score, 0, sizeof(score));
         ok = ok && std::abs(score - 1.0 / mass) < 1e-4 &&

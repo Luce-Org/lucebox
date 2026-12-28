@@ -19,6 +19,7 @@
 #include "qwen4exp_internal.h"
 #include "qwen4exp_cache.h"
 #include "common/paged_attention_config.h"
+#include "common/sampled_verify.h"
 #include "common/sampler.h"
 
 #include "ggml.h"
@@ -278,6 +279,17 @@ struct Qwen4ExpMtpStep {
     const char * error = nullptr;
 };
 
+// Optional lossless stochastic speculative sampling context for qwen4exp_mtp_step().
+// When provided and eligible (unseeded temp > 0, no grammar, non-lookup MTP round),
+// drafting samples from cached GPU top-k distributions and verifies with exact
+// Leviathan/Chen acceptance + residual sampling (common/sampled_verify.h).
+struct Qwen4ExpStochasticSpec {
+    const SamplerCfg * sampler = nullptr;
+    std::vector<int32_t> * history = nullptr;
+    std::mt19937_64 * rng = nullptr;
+    std::function<bool(int32_t &)> on_token;
+};
+
 // One decode step at `pos` feeding `token`: draft k tokens (the width controller's choice, or the cache's fixed
 // draft count without one, capped at max_k), verify them with the token in one forward, sample each row with
 // sample_row (fed token, the row, sample out; false ends generation) until a draft is rejected, roll the cache
@@ -287,7 +299,8 @@ struct Qwen4ExpMtpStep {
 // the MTP's: the draft layer does not run, its pending pairs stay and gain the retained ones, and the width
 // controller does not observe the round (common/prompt_lookup.h prices it).
 // `rows` says how the verified rows reach sample_row (Qwen4ExpRows); with Qwen4ExpRows::lazy, top_n > 0 hands each
-// row's top_n candidates first.
+// row's top_n candidates first. Only greedy MTP can use allow_skip. Stochastic
+// verification and its fallback must see all target rows.
 bool qwen4exp_mtp_step(ggml_backend_t backend, const Qwen4ExpWeights & w, Qwen4ExpCache & cache, int pos,
                        int32_t token, int max_k, AdaptiveSpecWidth * width, Qwen4ExpMtpPending * pending,
                        const std::function<bool(int32_t, const Qwen4ExpRow &, int32_t &)> & sample_row,
@@ -295,6 +308,7 @@ bool qwen4exp_mtp_step(ggml_backend_t backend, const Qwen4ExpWeights & w, Qwen4E
                        const std::function<void(std::vector<int32_t> &)> & on_drafts = {},
                        const int32_t * lookup_drafts = nullptr, int n_lookup = 0,
                        Qwen4ExpRows rows = Qwen4ExpRows::all, int top_n = 0,
+                       const Qwen4ExpStochasticSpec * stochastic = nullptr,
                        bool allow_skip = false, double * sync_s = nullptr);
 
 // Decode one next token for each independent slot. `caches[s]` owns that

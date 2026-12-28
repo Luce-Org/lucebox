@@ -395,6 +395,7 @@ void free_qwen4exp_cache(Qwen4ExpCache & c) {
     c.mtp_confidence = nullptr;
     c.mtp_skip = {};
     if (c.mtp_ids_host) { ggml_backend_buffer_free(c.mtp_ids_host); c.mtp_ids_host = nullptr; }
+    if (c.mtp_draft_ev) { ggml_backend_event_free(c.mtp_draft_ev); c.mtp_draft_ev = nullptr; }
     c.mtp_prev_pos = -1;
     c.spec_slot0 = nullptr;
     c.spec_log.clear();

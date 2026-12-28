@@ -88,6 +88,7 @@ struct Qwen4ExpDecodeWorkspace {
     std::vector<ggml_tensor *> spec_log;
     uint64_t builds = 0;      // smoke-test evidence: metadata addresses can be recycled
     uint64_t replays = 0;
+    uint64_t since_build_replays = 0;  // replays since last build (<= 2 may capture HIP/CUDA graphs)
     int qsa_budget = 0;
     int next_pos = -1;
     int max_ctx = 0;
@@ -236,6 +237,7 @@ struct Qwen4ExpCache {
     ggml_tensor * mtp_confidence = nullptr;   // optional top-1 score per skippable rank
     Qwen4ExpMtpSkip mtp_skip;
     ggml_backend_buffer_t mtp_ids_host = nullptr;   // pinned destination of that readback
+    ggml_backend_event_t  mtp_draft_ev = nullptr;   // stream-only sync for stochastic draft ranks (keeps MtpSideOverlap)
     int mtp_window = 0;                      // smoke/session-only draft attention window; 0=full
 
     // QSA indexer. indexer_raw holds every token's raw (pre-pool) key, [indexer_head_size, max_ctx] f32;

@@ -4,8 +4,11 @@
 
 #include "inkling2_cache.h"
 #include "inkling2_internal.h"
+#include "common/sampler.h"
 
 #include <cstdint>
+#include <random>
+#include <utility>
 #include <vector>
 
 namespace luce::common {
@@ -86,6 +89,23 @@ bool inkling2_dspark_draft(
     int anchor_pos,
     int n_draft, // 1..7 (default 7)
     std::vector<int32_t> & out_draft_tokens,
+    int max_draft = 0);
+
+// Stochastic DSpark drafting for lossless Leviathan/Chen speculative sampling:
+// runs the cached 3-layer DSpark prefix graph once, then executes `n_draft` tiny
+// fused Markov RNN + top_cands (subop 46) graphs, sampling each draft token from
+// its top-candidate distribution q_i and feeding it into step i+1.
+bool inkling2_dspark_draft_stochastic(
+    ggml_backend_t target_backend,
+    const Inkling2Weights & w,
+    Inkling2Cache & cache,
+    int32_t anchor_token,
+    int anchor_pos,
+    int n_draft,
+    const SamplerCfg & sampler,
+    std::mt19937_64 & rng,
+    std::vector<int32_t> & out_draft_tokens,
+    std::vector<std::vector<std::pair<float, int>>> & out_draft_dists,
     int max_draft = 0);
 
 } // namespace luce::common

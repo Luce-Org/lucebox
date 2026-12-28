@@ -116,7 +116,7 @@ __device__ __forceinline__ void block_reduce_argmax(float & val, int & idx,
     if (lane == 0) { val_scratch[wid] = val; idx_scratch[wid] = idx; }
     __syncthreads();
     if (threadIdx.x < nwarps) { val = val_scratch[threadIdx.x]; idx = idx_scratch[threadIdx.x]; }
-    else                      { val = -FLT_MAX; idx = INT_MAX; }
+    else                      { val = -INFINITY; idx = INT_MAX; }
     if (wid == 0) warp_reduce_argmax(val, idx);
     if (threadIdx.x == 0) { val_scratch[0] = val; idx_scratch[0] = idx; }
     __syncthreads();
@@ -267,8 +267,8 @@ __global__ void geometric_sample_kernel(float * __restrict__ work, int vocab,
     // an int alongside the float is negligible next to the O(vocab) scan
     // above it, and keeping one shared pass 1 avoids a second reduction
     // helper just to drop the index).
-    float lmax    = -FLT_MAX;
-    int   largmax = vocab;  // sentinel so a real id always wins
+    float lmax    = -INFINITY;
+    int   largmax = vocab;
     for (int v = t; v < nvec; v += nthreads) {
         const float4 f    = w4[v];
         const int    base = v << 2;
@@ -283,7 +283,7 @@ __global__ void geometric_sample_kernel(float * __restrict__ work, int vocab,
     }
     block_reduce_argmax(lmax, largmax, s_val_scratch, s_idx_scratch);
     const float xmax   = lmax * inv_t;
-    const int   argmax = largmax;
+    const int   argmax = largmax < vocab ? largmax : 0;
     // Min-p is a threshold on raw (pre-temperature) logits: keep tokens with
     // p >= min_p * p_max, i.e. logit >= max_logit + log(min_p). Matches vLLM's
     // min_p kernel and llama.cpp's min_p sampler.
@@ -313,6 +313,12 @@ __global__ void geometric_sample_kernel(float * __restrict__ work, int vocab,
 
     if (mode == kModeEmitProbs) {
         float4 * __restrict__ o4 = reinterpret_cast<float4 *>(out_probs);
+        // The CPU sampler puts all mass on token 0 when the row is fully masked.
+        if (!(Z > 0.0f) || !isfinite(Z)) {
+            for (int i = t; i < vocab; i += nthreads)
+                out_probs[i] = i == 0 ? 1.0f : 0.0f;
+            return;
+        }
         const float inv_z = 1.0f / Z;
         for (int v = t; v < nvec; v += nthreads) {
             const float4 f = w4[v];
@@ -659,7 +665,7 @@ __global__ void dev_pass1_stats_kernel(const float * __restrict__ src,
     const int v1 = min(nvec, v0 + vec_per_split);
     const float4 * __restrict__ s4 = reinterpret_cast<const float4 *>(src);
 
-    float   max_raw = -FLT_MAX;
+    float   max_raw = -INFINITY;
     int32_t argmax  = vocab;
     float   lmax    = -FLT_MAX;
     float   lsum    = 0.0f;
@@ -704,7 +710,7 @@ __global__ void dev_combine_stats_kernel(const SplitStat * __restrict__ stats,
                                          CandHeader * __restrict__ out_hdr,
                                          float * __restrict__ out_cutoff) {
     const int t = threadIdx.x;
-    float   mx = -FLT_MAX;
+    float   mx = -INFINITY;
     int32_t am = INT_MAX;
     float   lm = -FLT_MAX;
     if (t < kDevSplits) {

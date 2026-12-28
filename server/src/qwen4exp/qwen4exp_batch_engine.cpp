@@ -585,10 +585,15 @@ BatchEngine::StepResult Qwen4ExpBatchEngine::mtp_step(const StepInput & input) {
     m.pending.tok.push_back(input.token);
     std::vector<float> logits;
     Qwen4ExpMtpStep step;
+    Qwen4ExpStochasticSpec stoch;
+    stoch.sampler = &slot.sampler;
+    stoch.history = &slot.sample_history;
+    stoch.rng = &slot.rng;
+    stoch.on_token = [&](int32_t & tok) { return !token_is_eos(tok); };
     const bool ok = qwen4exp_mtp_step(backend_, weights_, cache, pos, input.token, max_k,
                                       verify_width_ == 0 ? mtp_width_ : nullptr, &m.pending, sample_row,
                                       logits, step, {}, pick.lookup ? look.data() : nullptr,
-                                      pick.lookup ? pick.width - 1 : 0, rows, top_n);
+                                      pick.lookup ? pick.width - 1 : 0, rows, top_n, &stoch);
     slot.sample_history.resize(history0);
     if (!ok) {
         result.error = step.error;

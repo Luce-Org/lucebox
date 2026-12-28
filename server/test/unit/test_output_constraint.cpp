@@ -164,6 +164,34 @@ TEST_CASE(OutputConstraintFixture, integer_bounds_reject_empty_intervals_before_
     CHECK_THROW(std::runtime_error, http_detail::output_constraint_grammar(nested, {}));
 }
 
+TEST_CASE(OutputConstraintFixture, schema_grammar_applies_items_after_prefix_items) {
+    const auto grammar = [](const char * schema) {
+        return json_schema_to_grammar(nlohmann::ordered_json::parse(schema));
+    };
+
+    const auto typed = grammar(R"({"type":"array","prefixItems":[{"type":"integer"}],"items":{"type":"string"}})");
+    CHECK(matches(typed, "[1]"));
+    CHECK(matches(typed, "[1,\"a\",\"b\"]"));
+    CHECK(!matches(typed, "[\"a\"]"));
+    CHECK(!matches(typed, "[1,2]"));
+
+    const auto closed = grammar(R"({"type":"array","prefixItems":[{"type":"integer"}],"items":false})");
+    CHECK(matches(closed, "[1]"));
+    CHECK(!matches(closed, "[1,2]"));
+
+    const auto open = grammar(R"({"type":"array","prefixItems":[{"type":"integer"}],"items":true,"maxItems":2})");
+    CHECK(matches(open, "[1,\"a\"]"));
+    CHECK(!matches(open, "[1,2,3]"));
+
+    const auto any = grammar(R"({"type":"array","items":true,"minItems":1})");
+    CHECK(matches(any, "[1,\"a\",null]"));
+    CHECK(!matches(any, "[]"));
+
+    const auto none = grammar(R"({"type":"array","items":false})");
+    CHECK(matches(none, "[]"));
+    CHECK(!matches(none, "[1]"));
+}
+
 TEST_CASE(OutputConstraintFixture, schema_grammar_keeps_property_order_and_enums) {
     const auto schema = nlohmann::ordered_json::parse(R"({
         "type": "object",
@@ -203,6 +231,170 @@ TEST_CASE(OutputConstraintFixture, schema_grammar_escapes_backslashes_in_literal
         R"({"type": "object", "properties": {"a\\b": {"type": "integer"}}, "required": ["a\\b"]})"));
     CHECK(matches(slash_key, R"({"a\\b": 1})"));
     CHECK(!matches(slash_key, R"({"a\b": 1})"));
+}
+
+namespace {
+
+std::string pattern_grammar(const std::string & pattern) {
+    return json_schema_to_grammar({{"type", "string"}, {"pattern", pattern}});
+}
+
+}  // namespace
+
+TEST_CASE(OutputConstraintFixture, schema_pattern_keeps_the_string_valid_json) {
+    // '.' and a negated class match a quote, a backslash or a tab, but JSON
+    // only allows them escaped.
+    for (const char * pattern : {"^.+$", "^[^,]+$"}) {
+        const auto grammar = pattern_grammar(pattern);
+        CHECK(matches(grammar, R"("plain é 😀")"));
+        CHECK(matches(grammar, R"("he\"llo")"));
+        CHECK(matches(grammar, R"("C:\\tmp")"));
+        CHECK(matches(grammar, R"("a\tb")"));
+        CHECK(!matches(grammar, R"("he"llo")"));
+        CHECK(!matches(grammar, R"("C:\")"));
+        CHECK(!matches(grammar, R"("C:\qmp")"));
+        CHECK(!matches(grammar, "\"a\tb\""));
+    }
+    CHECK(!matches(pattern_grammar("^.+$"), R"("a\nb")"));  // '.' excludes line breaks
+    CHECK(!matches(pattern_grammar("^[^,]+$"), R"("a,b")"));
+    CHECK(!matches(pattern_grammar("^[^\"]+$"), R"("a\"b")"));  // excluded, escaped or not
+}
+
+TEST_CASE(OutputConstraintFixture, schema_pattern_escapes_json_specials_in_literals) {
+    const auto quoted = pattern_grammar("^a\"b$");
+    CHECK(matches(quoted, R"("a\"b")"));
+    CHECK(!matches(quoted, R"("a"b")"));
+
+    const auto path = pattern_grammar(R"(^C:\\[a-z]+$)");
+    CHECK(matches(path, R"("C:\\tmp")"));
+    CHECK(!matches(path, R"("C:\tmp")"));
+
+    const auto newline = pattern_grammar(R"(^a\nb$)");
+    CHECK(matches(newline, R"("a\nb")"));
+    CHECK(!matches(newline, "\"a\nb\""));
+}
+
+TEST_CASE(OutputConstraintFixture, schema_pattern_reads_escaped_characters) {
+    // Two \u escapes spell one emoji.
+    for (const char * pattern : {R"(^\uD83D\uDE00+$)", R"(^[\uD83D\uDE00]+$)"}) {
+        CHECK(matches(pattern_grammar(pattern), "\"\xF0\x9F\x98\x80\xF0\x9F\x98\x80\""));
+    }
+
+    const auto backspace = pattern_grammar(R"(^[\b]$)");
+    CHECK(matches(backspace, R"("\b")"));
+    CHECK(!matches(backspace, R"("b")"));
+
+    // Control characters without a short escape are written as \u00XX.
+    for (const char * pattern : {"^.$", R"(^[\x01]$)", R"(^[^a]$)"}) {
+        CHECK(matches(pattern_grammar(pattern), R"("\u0001")"));
+    }
+    CHECK(matches(pattern_grammar(R"(^[\x10-\x1F]$)"), R"("\u001F")"));
+    CHECK(!matches(pattern_grammar(R"(^[^\x01]$)"), R"("\u0001")"));
+}
+
+TEST_CASE(OutputConstraintFixture, schema_pattern_quantifies_one_character) {
+    const auto dots = pattern_grammar(R"(^a\.+$)");
+    CHECK(matches(dots, R"("a...")"));
+    CHECK(!matches(dots, R"("a.a.")"));
+
+    const auto accents = pattern_grammar("^caf\xC3\xA9+$");
+    CHECK(matches(accents, "\"caf\xC3\xA9\xC3\xA9\""));
+
+    const auto hex = pattern_grammar(R"(^\x41+[\-\]]$)");
+    CHECK(matches(hex, R"("AA-")"));
+    CHECK(matches(hex, R"("A]")"));
+}
+
+TEST_CASE(OutputConstraintFixture, schema_pattern_rejects_malformed_quantifiers_without_crashing) {
+    using Schema = nlohmann::ordered_json;
+    for (const char * text : {
+             R"({"type":"string","pattern":"^*$"})",
+             R"({"type":"string","pattern":"^+$"})",
+             R"({"type":"string","pattern":"^?$"})",
+             R"({"type":"string","pattern":"^{2}$"})",
+             R"({"type":"string","pattern":"^a|*$"})",
+             R"({"type":"string","pattern":"^(a$"})",
+         }) {
+        const auto schema = Schema::parse(text);
+        CHECK_THROW(std::runtime_error, json_schema_to_grammar(schema));
+    }
+}
+
+TEST_CASE(OutputConstraintFixture, schema_pattern_handles_empty_and_non_capturing_groups) {
+    using Schema = nlohmann::ordered_json;
+    const auto any = json_schema_to_grammar(Schema::parse(R"({"type":"string","pattern":""})"));
+    CHECK(matches(any, "\"\""));
+    CHECK(matches(any, "\"anything\""));
+    CHECK(!matches(any, "123"));
+
+    const auto empty = json_schema_to_grammar(Schema::parse(R"({"type":"string","pattern":"^$"})"));
+    CHECK(matches(empty, "\"\""));
+    CHECK(!matches(empty, "\"a\""));
+
+    const auto group = json_schema_to_grammar(Schema::parse(R"({"type":"string","pattern":"^(?:a|b)$"})"));
+    CHECK(matches(group, "\"a\""));
+    CHECK(matches(group, "\"b\""));
+    CHECK(!matches(group, "\"c\""));
+
+    // An escaped literal pipe is an expression, not the alternation operator.
+    const auto escaped_pipe = json_schema_to_grammar(
+        Schema::parse(R"({"type":"string","pattern":"^\\|*$"})"));
+    CHECK(matches(escaped_pipe, "\"\""));
+    CHECK(matches(escaped_pipe, "\"||\""));
+    CHECK(!matches(escaped_pipe, "\"a\""));
+}
+
+TEST_CASE(OutputConstraintFixture, schema_grammar_applies_array_bounds_without_items) {
+    const auto grammar = [](const char * schema) {
+        return json_schema_to_grammar(nlohmann::ordered_json::parse(schema));
+    };
+
+    const auto at_most_one = grammar(R"({"type":"array","maxItems":1})");
+    CHECK(matches(at_most_one, "[]"));
+    CHECK(matches(at_most_one, "[1]"));
+    CHECK(matches(at_most_one, "[[1,2,3]]"));  // only the outer array is bounded
+    CHECK(!matches(at_most_one, "[1,2]"));
+
+    const auto at_least_one = grammar(R"({"type":"array","minItems":1})");
+    CHECK(matches(at_least_one, "[1]"));
+    CHECK(matches(at_least_one, "[1,2,3]"));
+    CHECK(!matches(at_least_one, "[]"));
+
+    const auto mixed = grammar(R"({"type":"array","minItems":2,"maxItems":3})");
+    CHECK(matches(mixed, R"([{"a": 1}, "b"])"));
+    CHECK(matches(mixed, "[1.5, true, null]"));
+    CHECK(!matches(mixed, "[1]"));
+    CHECK(!matches(mixed, "[1,2,3,4]"));
+
+    const auto empty = grammar(R"({"type":"array","maxItems":0})");
+    CHECK(matches(empty, "[]"));
+    CHECK(!matches(empty, "[1]"));
+
+    const auto property = grammar(
+        R"({"type":"object","properties":{"tags":{"type":"array","maxItems":1}},"required":["tags"]})");
+    CHECK(matches(property, R"({"tags": ["a"]})"));
+    CHECK(!matches(property, R"({"tags": ["a", "b"]})"));
+
+    const auto nullable = grammar(R"({"type":["array","null"],"minItems":1})");
+    CHECK(matches(nullable, "null"));
+    CHECK(matches(nullable, "[1]"));
+    CHECK(!matches(nullable, "[]"));
+
+    const auto unbounded = grammar(R"({"type":"array"})");
+    CHECK(matches(unbounded, "[]"));
+    CHECK(matches(unbounded, "[1,2,3]"));
+
+    // Negative or inverted bounds must fail conversion instead of recursing in build_repetition.
+    for (const char * bad : {
+             R"({"type":"array","maxItems":-1})",
+             R"({"type":"array","minItems":-1})",
+             R"({"type":"array","minItems":3,"maxItems":1})",
+             R"({"type":"array","items":{"type":"string"},"maxItems":-1})",
+             R"({"type":"array","items":{"type":"string"},"minItems":2,"maxItems":1})",
+             R"({"type":"array","items":true,"minItems":-1,"maxItems":-1})",
+         }) {
+        CHECK_THROW(std::runtime_error, grammar(bad));
+    }
 }
 
 TEST_CASE(OutputConstraintFixture, sampler_redraws_a_rejected_token_from_the_allowed_ones) {
