@@ -78,6 +78,21 @@ struct DraftFeatureMirror {
     int n_target_layers = 0;
     int hidden_size = 0;
     ggml_type storage_type = GGML_TYPE_F32;
+
+    void add_memory_bytes(uint64_t & draft_feature_bytes,
+                          uint64_t & other_device_bytes,
+                          uint64_t & host_state_bytes) const {
+        other_device_bytes += static_cast<uint64_t>(staging_bytes);
+        if (!buf) return;
+        const uint64_t mb = static_cast<uint64_t>(ggml_backend_buffer_get_size(buf));
+        if (ggml_backend_buffer_is_host(buf)) {
+            host_state_bytes += mb;
+        } else {
+            const uint64_t fb = target_feat ? static_cast<uint64_t>(ggml_nbytes(target_feat)) : 0;
+            draft_feature_bytes += fb;
+            other_device_bytes += mb > fb ? mb - fb : 0;
+        }
+    }
 };
 
 void draft_feature_mirror_free(DraftFeatureMirror & mirror);

@@ -86,6 +86,7 @@ public:
     int snapshot_cur_pos(int slot) const override;
     bool snapshot_restore(int slot) override;
     ModelBackend::SnapshotRef snapshot_ref(int slot) const override;
+    ModelBackend::MemoryReport memory_report() const override;
     bool snapshot_adopt(int slot, ggml_context * ctx,
                         ggml_backend_buffer_t buf, int cur_pos,
                         int32_t last_tok) override;

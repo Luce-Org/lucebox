@@ -92,6 +92,16 @@ public:
     int slot_count() const override { return slots_.slot_count(); }
     int max_context() const override { return slots_.max_context(); }
     KvPoolTokens kv_pool_tokens() const override { return slots_.kv_pool_tokens(); }
+    uint64_t dynamic_memory_bytes() const override {
+        uint64_t total = 0;
+        for (const Qwen4ExpCache * c : caches_) {
+            if (c && c->kvflash) {
+                const int64_t hb = c->kvflash->stats().host_bytes;
+                if (hb > 0) total += static_cast<uint64_t>(hb);
+            }
+        }
+        return total;
+    }
     AdmitResult admit(uint64_t request_id, const std::vector<int32_t> & prompt,
                       const SamplerCfg & sampler) override;
     bool supports_images() const override { return image_owner_ != nullptr && static_cast<bool>(encode_images_); }

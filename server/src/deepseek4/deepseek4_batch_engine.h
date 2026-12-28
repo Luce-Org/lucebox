@@ -4,6 +4,7 @@
 #include "common/batching/batch_engine.h"
 #include "common/batching/paged_kv_offload.h"
 #include "common/batching/batch_slot_manager.h"
+#include "common/model_backend.h"
 #include "deepseek4_internal.h"
 
 #include <algorithm>
@@ -85,6 +86,9 @@ public:
     size_t estimate_prefix_state_bytes(int tokens) const override;
     bool drop_prefix_kv(PrefixStoreRef checkpoint) override;
     size_t checkpoint_resident_bytes() const;
+    size_t offload_host_bytes() const;
+    void append_checkpoint_memory(
+        std::vector<ModelBackend::MemoryReport::Snapshot> & out) const;
 
 private:
     AdmitResult admit_slot(uint64_t request_id, const std::vector<int32_t> & prompt,

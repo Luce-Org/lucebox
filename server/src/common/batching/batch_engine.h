@@ -204,6 +204,12 @@ public:
     };
     virtual KvPoolTokens kv_pool_tokens() const { return {}; }
 
+    // Lightweight byte total of dynamic engine-owned allocations that can
+    // change during ordinary step() calls (e.g. KVFlash live host chunks and
+    // K2 device buffers). A change across step() triggers a /props -> memory
+    // refresh in the scheduler.
+    virtual uint64_t dynamic_memory_bytes() const { return 0; }
+
     struct AdmitResult {
         enum class Status {
             admitted,

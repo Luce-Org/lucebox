@@ -5,6 +5,7 @@
 #pragma once
 
 #include "common/batching/batch_engine.h"
+#include "common/model_backend.h"
 #include "nemochonk_cache.h"
 #include "nemochonk_image_prompt.h"
 
@@ -33,6 +34,11 @@ public:
     // Invalidates and frees cached stable graphs held on slot 1's cache (e.g.
     // before park() frees weight buffers).
     void clear_stable_graphs();
+    bool has_cache1() const { return cache1_ready_ && cache1_.buf != nullptr; }
+    const NemochonkCache & cache1() const { return cache1_; }
+    uint64_t host_state_bytes() const;
+    void append_checkpoint_memory(
+        std::vector<ModelBackend::MemoryReport::Snapshot> & out) const;
 
     int slot_count() const override { return kSlots; }
     int max_context() const override;

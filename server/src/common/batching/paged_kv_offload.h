@@ -45,6 +45,7 @@ public:
     PagedKvOffload(BatchSlotManager & slots, PagedKvPool & pool,
                    ggml_backend_t backend, std::vector<PagedKvTensor> tensors);
     size_t capacity() const;
+    uint64_t pinned_transfer_bytes() const { return transfer_.allocated_bytes(); }
     BatchEngine::KvOffloadState state(int slot) const;
     bool suspend(int slot, size_t available_bytes, std::string & error);
     bool restore(int slot, std::vector<int32_t> & blocks, std::string & error);

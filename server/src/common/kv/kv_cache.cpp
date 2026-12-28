@@ -423,6 +423,7 @@ void KvCache::attach_engine(EngineCheckpoints & engine) {
     // (Qwen paged) take part.
     concurrent_disk_ = !disk_.disabled() && engine.supported() &&
         !index_.disabled() && engine.in_backend_slots();
+    disk_disabled_by_engine_.store(!concurrent_disk_, std::memory_order_release);
     if (!disk_.disabled() && !concurrent_disk_) {
         std::fprintf(stderr,
             "[disk-cache] off for concurrent serving: this engine keeps no "

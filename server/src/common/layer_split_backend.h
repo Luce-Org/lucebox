@@ -84,6 +84,7 @@ public:
         return false;
     }
     virtual int current_last_token() const { return -1; }
+    virtual ModelBackend::MemoryReport memory_report() const { return {}; }
 
     virtual void shutdown() = 0;
 };
@@ -115,6 +116,7 @@ public:
     bool snapshot_adopt(int slot, ggml_context * ctx,
                         ggml_backend_buffer_t buf, int cur_pos,
                         int32_t last_tok = -1) override;
+    MemoryReport memory_report() const override;
     GenerateResult restore_and_generate_impl(int slot,
                                              const GenerateRequest & req,
                                              const DaemonIO & io) override;

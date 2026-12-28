@@ -96,6 +96,10 @@ public:
     bool snapshot_used(int slot) const override;
     int  snapshot_cur_pos(int slot) const override;
     size_t snapshot_bytes_estimate(int tokens) const override;
+    MemoryReport memory_report() const override;
+    static MemoryReport memory_report_for(const Inkling2Cache & cache,
+                                            const Inkling2Snapshot * snapshots,
+                                            int n_snapshots);
 
     GenerateResult restore_and_generate_impl(int slot,
                                              const GenerateRequest & req,

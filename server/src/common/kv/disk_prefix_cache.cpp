@@ -215,6 +215,55 @@ size_t DiskPrefixCache::total_bytes() const { return disk_ ? disk_->total_bytes(
 size_t DiskPrefixCache::entry_count() const { return disk_ ? disk_->entry_count() : 0; }
 DiskCacheStats DiskPrefixCache::stats() const { return disk_ ? disk_->stats() : DiskCacheStats{}; }
 
+DiskPrefixCache::DiskMemorySummary DiskPrefixCache::memory_summary(size_t max_entries) const {
+    DiskMemorySummary out;
+    if (off()) return out;
+    // Comparator for a min-heap keeping the newest max_entries (oldest / smallest
+    // token count at the top so we evict it first).
+    const auto newer_than = [](const DiskMemoryEntry & a, const DiskMemoryEntry & b) {
+        if (a.last_used_s != b.last_used_s) {
+            return a.last_used_s > b.last_used_s;
+        }
+        return a.tokens > b.tokens;
+    };
+    {
+        std::lock_guard<std::mutex> lock(disk_->mu_);
+        out.enabled = true;
+        out.budget_bytes = disk_->effective_budget_;
+        if (max_entries > 0) {
+            out.entries.reserve(std::min(max_entries, disk_->entries_.size()));
+        }
+        const uint64_t now = disk_->now();
+        for (const auto & e : disk_->entries_) {
+            if (e.salt != identity_salt_ || (layout_known_ && e.layout_id != layout_id_)) {
+                continue;
+            }
+            // Exclude RAM-resident pending writes (not yet on SSD) and idle
+            // expired entries that lookup would reject.
+            if (e.pending) continue;
+            if (disk_->expired(e, now) && !disk_->pinned_locked(e)) continue;
+            const uint64_t sz = e.file_size > 0 ? e.file_size : e.payload_bytes;
+            const uint32_t tok = e.cur_pos > 0 ? e.cur_pos : e.token_count;
+            out.count++;
+            out.bytes += sz;
+            if (max_entries == 0) continue;
+            const DiskMemoryEntry item{tok, sz, e.last_used};
+            if (out.entries.size() < max_entries) {
+                out.entries.push_back(item);
+                if (out.entries.size() == max_entries) {
+                    std::make_heap(out.entries.begin(), out.entries.end(), newer_than);
+                }
+            } else if (newer_than(item, out.entries.front())) {
+                std::pop_heap(out.entries.begin(), out.entries.end(), newer_than);
+                out.entries.back() = item;
+                std::push_heap(out.entries.begin(), out.entries.end(), newer_than);
+            }
+        }
+    }
+    std::stable_sort(out.entries.begin(), out.entries.end(), newer_than);
+    return out;
+}
+
 void DiskPrefixCache::set_clock(std::function<uint64_t()> clock) {
     clock_ = clock;
     if (disk_) disk_->clock_ = std::move(clock);
@@ -292,7 +341,7 @@ void DiskPrefixCache::learn_layout(Checkpoint checkpoint) {
     auto ref = store_.ref(checkpoint);
     if (!ref.ctx) {
         if (store_.used(checkpoint) && !store_.exports()) {
-            backend_snapshot_unsupported_ = true;
+            backend_snapshot_unsupported_.store(true, std::memory_order_release);
             std::fprintf(stderr,
                          "[disk-cache] disabled: backend snapshots are "
                          "memory-only\n");

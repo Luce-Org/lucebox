@@ -886,6 +886,7 @@ inline bool deepseek4_plan_primary_kv_bytes(const DeepSeek4Weights & w,
 }
 
 void free_deepseek4_cache(DeepSeek4Cache & c);
+uint64_t deepseek4_cache_index_selection_bytes(const DeepSeek4Cache & c);
 bool create_deepseek4_paged_cache(ggml_backend_t backend,
                                   const DeepSeek4Weights & w,
                                   uint32_t slots, uint32_t max_ctx,

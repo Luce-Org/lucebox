@@ -926,6 +926,57 @@ bool DeepSeek4LayerSplitAdapter::snapshot_save(int slot) {
     return true;
 }
 
+ModelBackend::MemoryReport DeepSeek4LayerSplitAdapter::memory_report() const {
+    ModelBackend::MemoryReport report;
+    const auto bytes = [](const ggml_tensor * t) {
+        return t ? static_cast<uint64_t>(ggml_nbytes(t)) : static_cast<uint64_t>(0);
+    };
+    ggml_backend_buffer_t first_buf = nullptr;
+    for (const auto & shard : shards_) {
+        const auto & cache = shard.cache;
+        if (!cache.buf) continue;
+        if (!first_buf) first_buf = cache.buf;
+        uint64_t kv = 0;
+        uint64_t recurrent = bytes(cache.hc_state);
+        for (const auto & layer : cache.layers) {
+            kv += bytes(layer.raw_kv) + bytes(layer.comp_kv) + bytes(layer.index_comp_kv);
+            recurrent += bytes(layer.attn_compressor.state_kv) +
+                         bytes(layer.attn_compressor.state_score) +
+                         bytes(layer.indexer_compressor.state_kv) +
+                         bytes(layer.indexer_compressor.state_score);
+        }
+        const uint64_t allocated = static_cast<uint64_t>(ggml_backend_buffer_get_size(cache.buf));
+        report.cache.kv_bytes += kv;
+        report.cache.recurrent_bytes += recurrent;
+        report.cache.other_bytes +=
+            (allocated > kv + recurrent ? allocated - kv - recurrent : 0) +
+            deepseek4_cache_index_selection_bytes(cache);
+    }
+    if (first_buf) {
+        report.available = true;
+        report.cache.host = ggml_backend_buffer_is_host(first_buf);
+        report.cache.capacity_tokens = shards_.front().cache.max_ctx;
+        report.cache.live_tokens = cur_pos_;
+        report.cache.host_state_bytes =
+            (hc_state_.capacity() + prefill_last_logits_.capacity()) * sizeof(float) +
+            live_tokens_.capacity() * sizeof(int32_t);
+    }
+    for (size_t slot = 0; slot < snapshots_.size(); ++slot) {
+        const auto & snap = snapshots_[slot];
+        if (!snap.used || !snap.ctx || !snap.buf) continue;
+        // Every shard snapshot in snap.shards aliases the single merged CPU
+        // buffer snap.buf; count snap.buf once.
+        const uint64_t host_copy =
+            (snap.hc_state.capacity() + snap.prefill_last_logits.capacity()) * sizeof(float) +
+            snap.tokens.capacity() * sizeof(int32_t);
+        report.snapshots.push_back({static_cast<int>(slot), snap.cur_pos,
+                                    static_cast<uint64_t>(ggml_backend_buffer_get_size(snap.buf)),
+                                    ggml_backend_buffer_is_host(snap.buf),
+                                    host_copy});
+    }
+    return report;
+}
+
 ModelBackend::SnapshotRef DeepSeek4LayerSplitAdapter::snapshot_ref(int slot) const {
     ModelBackend::SnapshotRef ref;
     // Remote (IPC) shards are not part of the merged context: memory-only.
@@ -1028,9 +1079,9 @@ void DeepSeek4LayerSplitAdapter::snapshot_free(int slot) {
     if (snap.ctx) { ggml_free(snap.ctx); snap.ctx = nullptr; }
     snap.cur_pos = 0;
     snap.last_tok = -1;
-    snap.hc_state.clear();
-    snap.prefill_last_logits.clear();
-    snap.tokens.clear();
+    std::vector<float>{}.swap(snap.hc_state);
+    std::vector<float>{}.swap(snap.prefill_last_logits);
+    std::vector<int32_t>{}.swap(snap.tokens);
     snap.has_tokens = false;
     snap.gen = 0;
     snap.used = false;

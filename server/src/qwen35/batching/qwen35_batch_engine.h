@@ -48,6 +48,7 @@
 #include <mutex>
 #include <optional>
 #include <thread>
+#include <unordered_set>
 #include <vector>
 
 namespace luce::common {
@@ -100,6 +101,75 @@ public:
     int  kvflash_think_rewind_tokens() const { return kvflash_think_rewind_n_; }
     size_t kvflash_k2_device_bytes() const {
         return kvflash_ ? kvflash_->k2_device_bytes_allocated() : 0;
+    }
+    size_t kvflash_live_host_bytes() const {
+        return kvflash_ ? kvflash_->live_only_host_bytes() +
+                          static_cast<size_t>(kvflash_->pinned_transfer_bytes())
+                        : 0;
+    }
+    size_t kvflash_prefix_snapshot_bytes(
+            int slot, uint64_t expected_gen,
+            std::unordered_set<const KvSlotResidency::HostChunkBuf *> & seen) const {
+        if (slot < 0 || static_cast<size_t>(slot) >= kvflash_prefix_snapshots_.size()) {
+            return 0;
+        }
+        const auto & ksnap = kvflash_prefix_snapshots_[static_cast<size_t>(slot)];
+        if (!ksnap.valid() || ksnap.generation != expected_gen) return 0;
+        size_t total = 0;
+        for (const auto & p : ksnap.chunks) {
+            if (p && seen.insert(p.get()).second) {
+                total += p->size();
+            }
+        }
+        return total;
+    }
+    size_t offload_host_bytes() const {
+        size_t total = static_cast<size_t>(offload_.pinned_transfer_bytes());
+        for (int s = 0; s < slots_.slot_count(); ++s) {
+            total += offload_.state(s).bytes;
+        }
+        return total;
+    }
+    void draft_kv_memory_bytes(uint64_t & host_bytes,
+                               uint64_t & device_bytes) const {
+        host_bytes = 0;
+        device_bytes = 0;
+        for (const auto & st : slot_draft_kv_) {
+            if (!st) continue;
+            host_bytes += st->host_bytes();
+            device_bytes += st->device_bytes();
+        }
+        for (const auto & st : dummy_draft_kv_) {
+            if (!st) continue;
+            host_bytes += st->host_bytes();
+            device_bytes += st->device_bytes();
+        }
+    }
+    void think_rewind_memory_bytes(uint64_t & host_bytes,
+                                   uint64_t & device_bytes) const {
+        host_bytes = 0;
+        device_bytes = 0;
+        for (const auto & tr : kvflash_tr_slots_) {
+            if (tr.r_snap.buf) {
+                const uint64_t sz = static_cast<uint64_t>(
+                    ggml_backend_buffer_get_size(tr.r_snap.buf));
+                if (ggml_backend_buffer_is_host(tr.r_snap.buf)) host_bytes += sz;
+                else device_bytes += sz;
+            }
+            host_bytes +=
+                static_cast<uint64_t>(tr.r_snap.kvflash_blob.capacity() +
+                                      tr.r_snap.tokens.capacity() * sizeof(int32_t) +
+                                      tr.m5_picked.capacity() * sizeof(int) +
+                                      tr.q_buf.capacity() * sizeof(float) +
+                                      tr.committed_toks.capacity() * sizeof(int32_t));
+        }
+    }
+    uint64_t dynamic_memory_bytes() const override {
+        uint64_t tr_host = 0, tr_dev = 0;
+        think_rewind_memory_bytes(tr_host, tr_dev);
+        return static_cast<uint64_t>(kvflash_k2_device_bytes()) +
+               (kvflash_ ? static_cast<uint64_t>(kvflash_->host_bytes_used()) : 0) +
+               tr_host + tr_dev;
     }
 
     int slot_count() const override { return slots_.slot_count(); }
@@ -310,6 +380,7 @@ private:
     bool kvflash_sync_slot_table(int slot, int cur_pos, int chunk_start_pos,
                                  int & out_res_tokens, int & out_prefix_res_tokens);
     void kvflash_clear_slot(int slot);
+    void rollback_deferred_capture(PrefixStoreRef checkpoint);
     void kvflash_enqueue_score(int slot, const std::vector<int32_t> & prompt);
     bool kvflash_score_pending(int slot);
     bool kvflash_take_score(int slot, std::vector<float> & out_scores,
