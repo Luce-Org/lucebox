@@ -297,7 +297,7 @@ std::vector<std::string> Tokenizer::pre_tokenize_tekken(const std::string & text
 // like punctuation and ends the word. INKLING2 (Inkling 2, Muse Glimmer) has
 // \p{M} in its words, but its punctuation run is [^\s\p{L}\p{N}]+, so an emoji
 // keeps its variation selector (a mark). Gemma's tokenizer does not split words;
-// is_sentencepiece_ keeps its emoji whole the same way.
+// is_sentencepiece_ keeps its accented letters and emoji whole on any pre type.
 
 std::vector<std::string> Tokenizer::pre_tokenize(const std::string & text) const {
     if (pre_type_ == PreTokenizer::TEKKEN ||
@@ -309,7 +309,7 @@ std::vector<std::string> Tokenizer::pre_tokenize(const std::string & text) const
     const size_t len = text.size();
     size_t pos = 0;
 
-    const bool marks_join = pre_type_ != PreTokenizer::QWEN2;
+    const bool marks_join = pre_type_ != PreTokenizer::QWEN2 || is_sentencepiece_;
     const bool marks_end_punct = marks_join && pre_type_ != PreTokenizer::INKLING2 &&
                                  !is_sentencepiece_;
     const auto is_word = [&](uint32_t c) {

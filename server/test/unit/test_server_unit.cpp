@@ -1300,7 +1300,7 @@ TEST_CASE(ServerUnitFixture, test_tokenizer_whitespace_run_ends_at_last_newline)
 TEST_CASE(ServerUnitFixture, test_tokenizer_splits_words_by_unicode_category) {
     const std::string viet = "Tiếng Việt", thai = "เก่าไม่", arabic = "حالك؟", bengali = "বাংলা";
     const std::vector<std::string> vocab = {
-        "Tiếng", " Việt", thai, "حالك", "؟", arabic, bengali, "ব", "া", "াং", "ংল", "ল", " ❤\uFE0F", " ❤"};
+        "Tiếng", " Việt", thai, "حالك", "؟", arabic, bengali, "ব", "া", "াং", "ংল", "ল", " ❤\uFE0F", " ❤", "\uFE0F"};
     for (const char * pre : {"qwen35", "deepseek-v3", "inkling2", "qwen2"}) {
         const std::string path = write_pflash_bpe_tokenizer_fixture(
             vocab, viet + thai + arabic + bengali + "❤\uFE0F", {}, {}, pre);
@@ -1319,7 +1319,7 @@ TEST_CASE(ServerUnitFixture, test_tokenizer_splits_words_by_unicode_category) {
         if (std::strcmp(pre, "inkling2") == 0 || std::strcmp(pre, "qwen2") == 0) {
             TEST_ASSERT(tok.encode(" ❤\uFE0F") == ids({" ❤\uFE0F"}));
         } else {
-            TEST_ASSERT(tok.encode(" ❤\uFE0F").front() == ids({" ❤"}).front());
+            TEST_ASSERT(tok.encode(" ❤\uFE0F") == ids({" ❤", "\uFE0F"}));
         }
         if (std::strcmp(pre, "qwen2") == 0) {
             TEST_ASSERT(tok.encode(bengali) == ids({"ব", "াং", "ল", "া"}));
@@ -1374,8 +1374,8 @@ TEST_CASE(ServerUnitFixture, test_tokenizer_deepseek_isolates_digits_and_cjk) {
 // (no-break space) is a | <0xC2> | <0xA0> | b. The engine wrote the first byte only.
 TEST_CASE(ServerUnitFixture, test_tokenizer_sentencepiece_byte_fallback_writes_every_byte) {
     std::vector<std::string> tokens = {"<pad>", "<eos>", "<bos>", "a", "b", "\xE2\x96\x81",
-                                       "▁❤\uFE0F", "❤\uFE0F❤\uFE0F"};
-    std::vector<uint32_t> types = {3, 3, 3, 1, 1, 1, 1, 1};
+                                       "▁❤\uFE0F", "❤\uFE0F❤\uFE0F", "a\u0301"};
+    std::vector<uint32_t> types = {3, 3, 3, 1, 1, 1, 1, 1, 1};
     for (int byte = 0; byte < 256; ++byte) {
         char buf[8];
         std::snprintf(buf, sizeof(buf), "<0x%02X>", byte);
@@ -1393,6 +1393,10 @@ TEST_CASE(ServerUnitFixture, test_tokenizer_sentencepiece_byte_fallback_writes_e
     gguf_set_val_u32(g, "tokenizer.ggml.eos_token_id", 1);
     const std::string path = test_tmp_path("luce_test_sentencepiece_bytes.gguf").string();
     gguf_write_to_file(g, path.c_str(), /*only_meta=*/false);
+    // "default" is not a pre type the engine knows.
+    gguf_set_val_str(g, "tokenizer.ggml.pre", "default");
+    const std::string default_path = test_tmp_path("luce_test_sentencepiece_default.gguf").string();
+    gguf_write_to_file(g, default_path.c_str(), /*only_meta=*/false);
     gguf_free(g);
 
     Tokenizer tok;
@@ -1410,9 +1414,16 @@ TEST_CASE(ServerUnitFixture, test_tokenizer_sentencepiece_byte_fallback_writes_e
     for (const std::string text : {"a\xC2\xA0" "b", "a\xE3\x80\x80" "b", "\xF0\x9F\x98\x80"}) {
         TEST_ASSERT(tok.decode(tok.encode(text)) == text);
     }
-    // U+FE0F is a mark, but Gemma's tokenizer does not split it from its emoji.
-    TEST_ASSERT(tok.encode(" ❤\uFE0F") == ids({"▁❤\uFE0F"}));
-    TEST_ASSERT(tok.encode("❤\uFE0F❤\uFE0F") == ids({"❤\uFE0F❤\uFE0F"}));
+    // U+0301 and U+FE0F are marks. Gemma's tokenizer splits neither from its
+    // letter or emoji, whatever the pre type.
+    Tokenizer default_tok;
+    TEST_ASSERT(default_tok.load_from_gguf(default_path.c_str()));
+    unlink(default_path.c_str());
+    for (const Tokenizer * t : {&tok, &default_tok}) {
+        TEST_ASSERT(t->encode("a\u0301") == ids({"a\u0301"}));
+        TEST_ASSERT(t->encode(" ❤\uFE0F") == ids({"▁❤\uFE0F"}));
+        TEST_ASSERT(t->encode("❤\uFE0F❤\uFE0F") == ids({"❤\uFE0F❤\uFE0F"}));
+    }
 }
 
 TEST_CASE(ServerUnitFixture,
