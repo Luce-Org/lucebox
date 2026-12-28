@@ -1,12 +1,14 @@
 // Inkling2SeqEngine — Concurrent N-slot batched 2DSD SeqEngine for Inkling 2 Mini.
 
 #include "inkling2_seq_engine.h"
+#include "inkling2_backend.h"
 #include "inkling2_2dsd_draft.h"
 #include "inkling2_2dsd_graph.h"
 
 #include "common/sampler.h"
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -111,6 +113,14 @@ struct Inkling2SeqEngine::SlotState {
     Inkling2TwoDSDStats stats;
     long long last_reported_draft_slots = 0;
 
+    // L1 residency state retained across retire() for in-VRAM reuse.
+    std::vector<int32_t> last_committed_tokens;
+    uint64_t last_used_seq = 0;
+    bool live_dirty = false;
+    bool draft_window_rebased = false;
+    int deferred_checkpoint = -1;
+    int swa_valid_start = 0;
+
     // Transient per-micro-step sampling bridge (valid only during apply_step_and_verify)
     const Inkling2TwoDSDAdvanceSampleOut * cur_batch_sample = nullptr;
     const std::vector<int> * cur_global_readout_idx = nullptr;
@@ -120,19 +130,30 @@ struct Inkling2SeqEngine::SlotState {
     Inkling2TwoDSDSamplerHooks hooks;
 };
 
+int Inkling2SeqEngine::pick_slot(const std::vector<int32_t> & prompt,
+                                 int restore_tokens) const {
+    std::vector<IdleSlotCandidate> candidates((size_t) n_slots_);
+    for (int i = 0; i < n_slots_; ++i) {
+        candidates[(size_t) i].occupied = slots_.slot(i).active();
+        candidates[(size_t) i].committed_tokens =
+            slot_state_[(size_t) i]->live_dirty ? nullptr : &slot_state_[(size_t) i]->last_committed_tokens;
+        candidates[(size_t) i].last_used_seq = slot_state_[(size_t) i]->last_used_seq;
+    }
+    return select_idle_slot(candidates.data(), n_slots_, prompt, restore_tokens);
+}
+
 Inkling2SeqEngine::Inkling2SeqEngine(
-        ggml_backend_t target_backend,
-        const Inkling2Weights & weights,
-        Inkling2Cache & multi_cache,
+        Inkling2Backend & owner,
         int max_concurrency,
         int prefill_chunk)
-    : backend_(target_backend),
-      weights_(weights),
-      multi_cache_(multi_cache),
-      n_slots_(std::max(1, std::min(max_concurrency, multi_cache.tree.n_seq_slots))),
+    : owner_(owner),
+      backend_(owner.backend_),
+      weights_(owner.weights_),
+      multi_cache_(owner.cache_),
+      n_slots_(std::max(1, std::min(max_concurrency, owner.cache_.tree.n_seq_slots))),
       prefill_chunk_(std::max(64, prefill_chunk)),
-      pool_(compute_pool_blocks(multi_cache.max_ctx, n_slots_), (uint32_t) n_slots_, 256),
-      slots_(pool_, multi_cache.max_ctx),
+      pool_(compute_pool_blocks(owner.cache_.max_ctx, n_slots_), (uint32_t) n_slots_, 256),
+      slots_(pool_, owner.cache_.max_ctx),
       slot_caches_((size_t) n_slots_),
       slot_state_((size_t) n_slots_) {
     for (int s = 0; s < n_slots_; ++s) {
@@ -142,6 +163,13 @@ Inkling2SeqEngine::Inkling2SeqEngine(
 }
 
 Inkling2SeqEngine::~Inkling2SeqEngine() {
+    transfer_.release();
+    for (int i = 0; i < kPrefixCheckpoints; ++i) {
+        Inkling2Snapshot & snap = owner_.snapshots_[i];
+        if (snap.deferred && !snap.ctx) {
+            free_inkling2_snapshot(snap);
+        }
+    }
     release_device_state();
 }
 
@@ -183,10 +211,391 @@ void Inkling2SeqEngine::reset_slot_session(int slot) {
     st.cur_penalty_hist.clear();
 }
 
+bool Inkling2SeqEngine::checkpoint_active(const Inkling2Snapshot & s) const {
+    return (s.ctx != nullptr && s.buf != nullptr) || s.deferred;
+}
+
+int Inkling2SeqEngine::checkpoint_index(PrefixStoreRef checkpoint) const {
+    if (!checkpoint.valid() || checkpoint.id > (uint64_t) kPrefixCheckpoints) return -1;
+    return (int) checkpoint.id - 1;
+}
+
+void Inkling2SeqEngine::clear_deferred_checkpoint_ref(int cp_idx) {
+    if (cp_idx < 0 || cp_idx >= kPrefixCheckpoints) return;
+    for (int i = 0; i < n_slots_; ++i) {
+        if (slot_state_[(size_t) i]->deferred_checkpoint == cp_idx) {
+            slot_state_[(size_t) i]->deferred_checkpoint = -1;
+        }
+    }
+}
+
+void Inkling2SeqEngine::invalidate_slot_live_state(int slot) {
+    if (slot < 0 || slot >= n_slots_) return;
+    SlotState & st = *slot_state_[(size_t) slot];
+    if (st.deferred_checkpoint >= 0 && st.deferred_checkpoint < kPrefixCheckpoints) {
+        const int cp_idx = st.deferred_checkpoint;
+        st.deferred_checkpoint = -1;
+        free_inkling2_snapshot(owner_.snapshots_[cp_idx]);
+    }
+    st.last_committed_tokens.clear();
+    st.live_dirty = true;
+    st.swa_valid_start = 0;
+    slot_caches_[(size_t) slot].tree.prefix_len = 0;
+    slot_caches_[(size_t) slot].cur_pos = 0;
+    slot_caches_[(size_t) slot].dspark_ctx_pos = 0;
+}
+
+bool Inkling2SeqEngine::flush_deferred_slot(int slot) {
+    if (slot < 0 || slot >= n_slots_) return true;
+    SlotState & st = *slot_state_[(size_t) slot];
+    const int index = st.deferred_checkpoint;
+    if (index < 0) return true;
+    st.deferred_checkpoint = -1;
+    if (index >= kPrefixCheckpoints) return false;
+    Inkling2Snapshot & snap = owner_.snapshots_[index];
+    if (!snap.deferred || snap.live_slot != slot) return true;
+    const int tokens = snap.cur_pos;
+    std::vector<int32_t> saved_tokens = std::move(snap.tokens);
+    snap.live_slot = -1;
+    snap.deferred = false;
+    Inkling2Snapshot tmp;
+    if (!save_checkpoint(slot, index, tmp, tokens, saved_tokens,
+                         /*logits=*/nullptr, /*n_vocab=*/0, /*state_only=*/false)) {
+        free_inkling2_snapshot(snap);
+        return false;
+    }
+    free_inkling2_snapshot(snap);
+    std::swap(snap, tmp);
+    snap.used = true;
+    snap.tokens = std::move(saved_tokens);
+    snap.has_tokens = true;
+    snap.deferred = false;
+    snap.state_only = false;
+    snap.live_slot = -1;
+    snap.stored_bytes = snap.buf ? ggml_backend_buffer_get_size(snap.buf) : 0;
+    std::fprintf(stderr,
+        "[inkling2-pc] flushed deferred checkpoint=%d slot=%d tokens=%d bytes=%zu\n",
+        index + 1, slot, tokens, snap.stored_bytes);
+    return true;
+}
+
+void Inkling2SeqEngine::flush_all_deferred_slots() {
+    for (int i = 0; i < n_slots_; ++i) {
+        flush_deferred_slot(i);
+    }
+}
+
+void Inkling2SeqEngine::invalidate_live_slots() {
+    for (int i = 0; i < n_slots_; ++i) {
+        flush_deferred_slot(i);
+        SlotState & st = *slot_state_[(size_t) i];
+        st.last_committed_tokens.clear();
+        st.live_dirty = false;
+        slot_caches_[(size_t) i].tree.prefix_len = 0;
+        slot_caches_[(size_t) i].tree.draft_pref_start = 0;
+        slot_caches_[(size_t) i].cur_pos = 0;
+        slot_caches_[(size_t) i].dspark_ctx_pos = 0;
+    }
+}
+
+uint64_t Inkling2SeqEngine::host_state_bytes() const {
+    uint64_t total = transfer_.allocated_bytes();
+    for (int i = 0; i < n_slots_; ++i) {
+        const SlotState & st = *slot_state_[(size_t) i];
+        total += static_cast<uint64_t>(st.last_committed_tokens.capacity() * sizeof(int32_t));
+    }
+    return total;
+}
+
+void Inkling2SeqEngine::append_live_slots(
+        std::vector<ModelBackend::MemoryReport::LiveSlot> & out) const {
+    for (int i = 0; i < n_slots_; ++i) {
+        const Inkling2Cache & sc = slot_caches_[(size_t) i];
+        if (!sc.tree.active) continue;
+        ModelBackend::MemoryReport::LiveSlot ls;
+        ls.slot = i;
+        ls.busy = slots_.slot(i).active();
+        ls.tokens = sc.tree.prefix_len;
+        ls.capacity_tokens = sc.max_ctx;
+        out.push_back(ls);
+    }
+}
+
+bool Inkling2SeqEngine::supports_prefix_store() const {
+    return owner_.snap_backend_ != nullptr;
+}
+
+size_t Inkling2SeqEngine::estimate_prefix_store_bytes(int tokens) const {
+    if (!supports_prefix_store() || tokens <= 0 || n_slots_ <= 0) return 0;
+    const Inkling2Cache & ref = slot_caches_[0].tree.active ? slot_caches_[0] : multi_cache_;
+    const size_t base = inkling2_snapshot_bytes_estimate(weights_, ref, tokens, /*state_only=*/false);
+    return base > 0 ? base + (size_t) tokens * sizeof(int32_t) : 0;
+}
+
+size_t Inkling2SeqEngine::estimate_prefix_state_bytes(int tokens) const {
+    if (!supports_prefix_store() || tokens <= 0 || n_slots_ <= 0) return 0;
+    const Inkling2Cache & ref = slot_caches_[0].tree.active ? slot_caches_[0] : multi_cache_;
+    const size_t base = inkling2_snapshot_bytes_estimate(weights_, ref, tokens, /*state_only=*/true);
+    return base > 0 ? base + (size_t) tokens * sizeof(int32_t) : 0;
+}
+
+bool Inkling2SeqEngine::drop_prefix_kv(PrefixStoreRef checkpoint) {
+    const int index = checkpoint_index(checkpoint);
+    if (index < 0 || !estimate_prefix_state_bytes(checkpoint.tokens)) return false;
+    Inkling2Snapshot & snap = owner_.snapshots_[index];
+    if (snap.cur_pos != checkpoint.tokens || snap.cur_pos <= 0) return false;
+    if (snap.deferred && snap.live_slot >= 0) {
+        if (!flush_deferred_slot(snap.live_slot)) return false;
+    }
+    return drop_inkling2_snapshot_kv(snap, weights_);
+}
+
+bool Inkling2SeqEngine::prefix_checkpoint_restorable(PrefixStoreRef checkpoint) const {
+    const int index = checkpoint_index(checkpoint);
+    if (index < 0) return false;
+    const Inkling2Snapshot & snap = owner_.snapshots_[index];
+    if (snap.cur_pos != checkpoint.tokens || snap.cur_pos <= 0) return false;
+    if (snap.has_tokens && snap.tokens.size() != (size_t) checkpoint.tokens) return false;
+    if (snap.deferred) {
+        if (snap.live_slot < 0 || snap.live_slot >= n_slots_) return false;
+        return slot_state_[(size_t) snap.live_slot]->deferred_checkpoint == index &&
+               slot_caches_[(size_t) snap.live_slot].tree.prefix_len == snap.cur_pos;
+    }
+    return snap.ctx != nullptr && snap.buf != nullptr;
+}
+
+void Inkling2SeqEngine::discard_prefix_store(PrefixStoreRef checkpoint) {
+    const int index = checkpoint_index(checkpoint);
+    if (index < 0) return;
+    Inkling2Snapshot & snap = owner_.snapshots_[index];
+    if (!checkpoint_active(snap)) {
+        clear_deferred_checkpoint_ref(index);
+        free_inkling2_snapshot(snap);
+        return;
+    }
+    if (snap.cur_pos == checkpoint.tokens) {
+        clear_deferred_checkpoint_ref(index);
+        free_inkling2_snapshot(snap);
+    }
+}
+
+bool Inkling2SeqEngine::save_checkpoint(int slot, int cp_idx,
+                                        Inkling2Snapshot & destination,
+                                        int tokens,
+                                        const std::vector<int32_t> & token_ids,
+                                        const float * logits, int n_vocab,
+                                        bool state_only) {
+    if (slot < 0 || slot >= n_slots_) return false;
+    const Inkling2Cache & sc = slot_caches_[(size_t) slot];
+    if (!owner_.snap_backend_ || !sc.tree.active || tokens <= 0 ||
+        tokens != sc.tree.prefix_len || tokens > sc.max_ctx ||
+        (int) token_ids.size() != tokens) {
+        return false;
+    }
+
+    const Inkling2Snapshot * anc = nullptr;
+    if (!state_only) {
+        for (int i = 0; i < kPrefixCheckpoints; ++i) {
+            if (i == cp_idx || i == ModelBackend::kMaxSlots - 1) continue;
+            const Inkling2Snapshot & cand = owner_.snapshots_[i];
+            if (&cand == &destination || cand.deferred || cand.state_only ||
+                cand.layout_kind != 1 || !cand.ctx || !cand.buf ||
+                !ggml_backend_buffer_is_host(cand.buf) || !cand.has_tokens) {
+                continue;
+            }
+            if (cand.cur_pos <= 0 || cand.cur_pos > tokens ||
+                cand.tokens.size() != (size_t) cand.cur_pos) {
+                continue;
+            }
+            if (anc && cand.cur_pos <= anc->cur_pos) continue;
+            if (std::equal(cand.tokens.begin(), cand.tokens.end(), token_ids.begin())) {
+                anc = &cand;
+            }
+        }
+    }
+
+    const int32_t last_tok = token_ids.empty() ? -1 : token_ids.back();
+    return save_inkling2_snapshot(weights_, sc, owner_.snap_backend_, destination,
+                                  logits, n_vocab, last_tok, anc, &transfer_, state_only);
+}
+
+PrefixStoreEvent Inkling2SeqEngine::capture_inline_prefix(
+        int slot, PrefixCaptureTicket ticket, const std::vector<float> & logits) {
+    PrefixStoreEvent event;
+    event.ticket = ticket;
+    event.status = PrefixStoreEvent::Status::failed;
+    const auto started = std::chrono::steady_clock::now();
+    auto elapsed_us = [&started] {
+        return (uint64_t) std::chrono::duration_cast<std::chrono::microseconds>(
+            std::chrono::steady_clock::now() - started).count();
+    };
+    const int index = checkpoint_index(ticket.checkpoint);
+    if (!ticket.valid() || index < 0 || slot < 0 || slot >= n_slots_ ||
+        !slots_.slot(slot).active()) {
+        event.error = "invalid prefix capture boundary";
+        event.elapsed_us = elapsed_us();
+        return event;
+    }
+    SlotState & st = *slot_state_[(size_t) slot];
+    Inkling2Cache & sc = slot_caches_[(size_t) slot];
+    if (sc.tree.prefix_len != ticket.checkpoint.tokens ||
+        st.prefill_pos != ticket.checkpoint.tokens ||
+        ticket.checkpoint.tokens <= 0 ||
+        ticket.checkpoint.tokens > (int) st.prompt.size()) {
+        event.error = "prefix capture is not at a prefill boundary";
+        event.elapsed_us = elapsed_us();
+        return event;
+    }
+    Inkling2Snapshot & destination = owner_.snapshots_[index];
+    if (destination.deferred && destination.live_slot >= 0 &&
+        destination.live_slot != slot) {
+        flush_deferred_slot(destination.live_slot);
+    }
+    std::vector<int32_t> tokens(st.prompt.begin(), st.prompt.begin() + ticket.checkpoint.tokens);
+    const float * lp = logits.empty() ? nullptr : logits.data();
+    const int n_vocab = logits.empty() ? 0 : (int) logits.size();
+    Inkling2Snapshot tmp;
+    if (!save_checkpoint(slot, index, tmp, ticket.checkpoint.tokens, tokens,
+                         lp, n_vocab, /*state_only=*/false)) {
+        event.error = "inkling2 prefix capture failed";
+        event.elapsed_us = elapsed_us();
+        return event;
+    }
+    free_inkling2_snapshot(owner_.displaced_snapshots_[index]);
+    if (destination.ctx != nullptr) {
+        std::swap(owner_.displaced_snapshots_[index], destination);
+    }
+    clear_deferred_checkpoint_ref(index);
+    free_inkling2_snapshot(destination);
+    std::swap(destination, tmp);
+    destination.used = true;
+    destination.tokens = std::move(tokens);
+    destination.has_tokens = true;
+    destination.deferred = false;
+    destination.state_only = false;
+    destination.live_slot = -1;
+    destination.stored_bytes = destination.buf ? ggml_backend_buffer_get_size(destination.buf) : 0;
+
+    event.status = PrefixStoreEvent::Status::saved;
+    event.bytes = estimate_prefix_store_bytes(ticket.checkpoint.tokens);
+    event.elapsed_us = elapsed_us();
+    std::fprintf(stderr,
+        "[inkling2-pc] saved checkpoint=%llu slot=%d tokens=%d bytes=%zu time_ms=%.1f\n",
+        (unsigned long long) ticket.checkpoint.id, slot, ticket.checkpoint.tokens,
+        event.bytes, (double) event.elapsed_us / 1000.0);
+    return event;
+}
+
+bool Inkling2SeqEngine::arm_followup_capture(
+        int slot, PrefixCaptureTicket ticket, int restored_tokens) {
+    if (slot < 0 || slot >= n_slots_ || !slots_.slot(slot).active()) return false;
+    if (!ticket.valid() || checkpoint_index(ticket.checkpoint) < 0) return false;
+    BatchSlot & sl = slots_.slot(slot);
+    SlotState & st = *slot_state_[(size_t) slot];
+    if (ticket.checkpoint.tokens <= restored_tokens ||
+        ticket.checkpoint.tokens <= st.prefill_pos ||
+        ticket.checkpoint.tokens > sl.prompt_len) {
+        return false;
+    }
+    sl.pending_capture = ticket;
+    return true;
+}
+
+bool Inkling2SeqEngine::slot_committed_history(
+        int slot, std::vector<int32_t> & out) const {
+    if (slot < 0 || slot >= n_slots_ || !slots_.slot(slot).decoding()) return false;
+    const BatchSlot & sl = slots_.slot(slot);
+    const Inkling2Cache & sc = slot_caches_[(size_t) slot];
+    const int pos = sc.tree.prefix_len;
+    if (pos <= 0 || pos != sl.cur_pos || (int) sl.sample_history.size() != pos) return false;
+    out = sl.sample_history;
+    return true;
+}
+
+PrefixStoreEvent Inkling2SeqEngine::capture_slot_prefix(
+        int slot, PrefixCaptureTicket ticket) {
+    PrefixStoreEvent event;
+    event.ticket = ticket;
+    event.status = PrefixStoreEvent::Status::failed;
+    const auto started = std::chrono::steady_clock::now();
+    auto elapsed_us = [&started] {
+        return (uint64_t) std::chrono::duration_cast<std::chrono::microseconds>(
+            std::chrono::steady_clock::now() - started).count();
+    };
+    const int index = checkpoint_index(ticket.checkpoint);
+    if (!ticket.valid() || index < 0 || slot < 0 || slot >= n_slots_ ||
+        !slots_.slot(slot).active()) {
+        event.error = "invalid prefix capture";
+        event.elapsed_us = elapsed_us();
+        return event;
+    }
+    SlotState & st = *slot_state_[(size_t) slot];
+    if (st.live_dirty) {
+        event.error = "slot state is invalid";
+        event.elapsed_us = elapsed_us();
+        return event;
+    }
+    std::vector<int32_t> tokens;
+    if (!slot_committed_history(slot, tokens) ||
+        slot_caches_[(size_t) slot].tree.prefix_len != ticket.checkpoint.tokens ||
+        tokens.size() != (size_t) ticket.checkpoint.tokens || tokens.empty()) {
+        event.error = "prefix capture does not match the committed history";
+        event.elapsed_us = elapsed_us();
+        return event;
+    }
+    if (st.deferred_checkpoint >= 0 && st.deferred_checkpoint != index) {
+        flush_deferred_slot(slot);
+    }
+    Inkling2Snapshot & destination = owner_.snapshots_[index];
+    if (destination.deferred && destination.live_slot >= 0 &&
+        destination.live_slot != slot) {
+        flush_deferred_slot(destination.live_slot);
+    }
+    free_inkling2_snapshot(owner_.displaced_snapshots_[index]);
+    if (destination.ctx != nullptr) {
+        std::swap(owner_.displaced_snapshots_[index], destination);
+    }
+    clear_deferred_checkpoint_ref(index);
+    free_inkling2_snapshot(destination);
+    destination.used = true;
+    destination.layout_kind = 1;
+    destination.cur_pos = (int) tokens.size();
+    destination.swa_rows = std::min(destination.cur_pos, weights_.swa_window);
+    destination.draft_pref_start = slot_caches_[(size_t) slot].tree.draft_pref_start;
+    destination.draft_rows = std::min(std::max(0, destination.cur_pos - destination.draft_pref_start), 2048);
+    destination.dspark_ctx_pos = 0;
+    destination.last_tok = tokens.back();
+    destination.tokens = std::move(tokens);
+    destination.has_tokens = true;
+    destination.deferred = true;
+    destination.state_only = false;
+    destination.live_slot = slot;
+    destination.stored_bytes = estimate_prefix_store_bytes(destination.cur_pos);
+    st.deferred_checkpoint = index;
+
+    event.status = PrefixStoreEvent::Status::saved;
+    event.bytes = destination.stored_bytes;
+    event.elapsed_us = elapsed_us();
+    std::fprintf(stderr,
+        "[inkling2-pc] deferred checkpoint=%llu slot=%d tokens=%d bytes=%zu time_ms=%.1f\n",
+        (unsigned long long) ticket.checkpoint.id, slot, ticket.checkpoint.tokens,
+        event.bytes, (double) event.elapsed_us / 1000.0);
+    return event;
+}
+
 BatchEngine::AdmitResult Inkling2SeqEngine::admit(
         uint64_t request_id,
         const std::vector<int32_t> & prompt,
         const SamplerCfg & sampler) {
+    PrefixStorePlan empty_plan;
+    return admit_with_prefix(request_id, prompt, sampler, empty_plan);
+}
+
+BatchEngine::AdmitResult Inkling2SeqEngine::admit_with_prefix(
+        uint64_t request_id,
+        const std::vector<int32_t> & prompt,
+        const SamplerCfg & sampler,
+        const PrefixStorePlan & plan) {
     for (int32_t tok : prompt) {
         if (tok < 0 || tok >= weights_.n_vocab_unpadded) {
             AdmitResult inv;
@@ -195,7 +604,23 @@ BatchEngine::AdmitResult Inkling2SeqEngine::admit(
             return inv;
         }
     }
-    AdmitResult res = slots_.admit(request_id, prompt, sampler);
+    const int index = plan.restore.valid() ? checkpoint_index(plan.restore) : -1;
+    const int R = plan.restore.tokens;
+    const bool prefix_ok = index >= 0 && R > 0 && R < (int) prompt.size() &&
+        prefix_checkpoint_restorable(plan.restore) &&
+        (!owner_.snapshots_[index].has_tokens ||
+         (owner_.snapshots_[index].tokens.size() == (size_t) R &&
+          std::equal(owner_.snapshots_[index].tokens.begin(),
+                     owner_.snapshots_[index].tokens.end(), prompt.begin())));
+    const int restore_tokens = prefix_ok ? R : 0;
+    const int preferred = pick_slot(prompt, restore_tokens);
+    if (preferred < 0) {
+        AdmitResult busy;
+        busy.status = AdmitResult::Status::busy;
+        busy.error = "all inkling2 slots are busy";
+        return busy;
+    }
+    AdmitResult res = slots_.admit(request_id, prompt, sampler, 0, preferred);
     if (res.status != AdmitResult::Status::admitted) return res;
     if (res.slot < 0 || res.slot >= n_slots_ || !slot_caches_[(size_t) res.slot].tree.active) {
         slots_.retire(res.slot);
@@ -210,13 +635,180 @@ BatchEngine::AdmitResult Inkling2SeqEngine::admit(
         return res;
     }
 
-    reset_inkling2_cache(slot_caches_[(size_t) res.slot]);
-    auto & st = *slot_state_[(size_t) res.slot];
-    reset_slot_session(res.slot);
+    const int slot = res.slot;
+    SlotState & st = *slot_state_[(size_t) slot];
+    Inkling2Cache & sc = slot_caches_[(size_t) slot];
+    reset_slot_session(slot);
     st.prompt = prompt;
     st.prefill_pos = 0;
+    st.draft_window_rebased = false;
     st.stats = {};
     st.last_reported_draft_slots = 0;
+    st.last_used_seq = ++use_seq_;
+    slots_.slot(slot).pending_capture = {};
+
+    if (!plan.restore.valid()) {
+        flush_deferred_slot(slot);
+        reset_inkling2_cache(sc);
+        st.last_committed_tokens.clear();
+        st.live_dirty = false;
+        st.swa_valid_start = 0;
+        if (arm_followup_capture(slot, plan.capture, 0)) {
+            res.prefix_store.capture = plan.capture;
+        }
+        return res;
+    }
+
+    const auto started = std::chrono::steady_clock::now();
+    auto elapsed_us = [&started] {
+        return (uint64_t) std::chrono::duration_cast<std::chrono::microseconds>(
+            std::chrono::steady_clock::now() - started).count();
+    };
+
+    const int cur_live = sc.tree.prefix_len;
+    const bool live_match = prefix_ok && !st.live_dirty &&
+        cur_live >= R &&
+        (int) st.last_committed_tokens.size() >= R &&
+        std::equal(prompt.begin(), prompt.begin() + R, st.last_committed_tokens.begin());
+    const bool fast_a = live_match && cur_live == R &&
+        (int) st.last_committed_tokens.size() == R;
+    const bool fast_b = live_match && !fast_a;
+
+    bool restored = false;
+    if (fast_a) {
+        if (st.deferred_checkpoint == index) {
+            st.deferred_checkpoint = -1;
+            free_inkling2_snapshot(owner_.snapshots_[index]);
+        } else if (st.deferred_checkpoint >= 0) {
+            flush_deferred_slot(slot);
+        }
+        auto seed = slots_.seed_restored_prefix(slot, R);
+        if (seed.ok) {
+            reset_inkling2_tree_scratch(sc);
+            sc.tree.prefix_len = R;
+            sc.cur_pos = R;
+            sc.dspark_ctx_pos = R;
+            st.prefill_pos = R;
+            st.live_dirty = false;
+            restored = true;
+            res.prefix_store.restored = plan.restore;
+            std::fprintf(stderr,
+                "[inkling2-pc] l1-hit (0ms) checkpoint=%llu slot=%d tokens=%d\n",
+                (unsigned long long) plan.restore.id, slot, R);
+        }
+    } else if (fast_b) {
+        if (st.deferred_checkpoint >= 0 && st.deferred_checkpoint != index) {
+            flush_deferred_slot(slot);
+        }
+        Inkling2Snapshot & cp = owner_.snapshots_[index];
+        bool donor_ok = true;
+        if (cp.deferred) {
+            donor_ok = cp.live_slot >= 0 && cp.live_slot < n_slots_ &&
+                       flush_deferred_slot(cp.live_slot);
+        }
+        if (donor_ok && !cp.deferred) {
+            const bool skip_global_kv = true;
+            const int swa_min_need = std::max(0, R - weights_.swa_window);
+            const int effective_swa_start = std::max(st.swa_valid_start, cur_live - sc.swa_cap);
+            const bool skip_swa_kv = (swa_min_need >= effective_swa_start);
+            const bool skip_draft_kv = (sc.tree.draft_pref_start <= R);
+            if (restore_inkling2_snapshot(weights_, cp, sc, /*kv_source=*/nullptr,
+                                          skip_global_kv, skip_swa_kv, skip_draft_kv,
+                                          &transfer_)) {
+                auto seed = slots_.seed_restored_prefix(slot, R);
+                if (seed.ok) {
+                    reset_inkling2_tree_scratch(sc);
+                    if ((int) st.last_committed_tokens.size() > R) {
+                        st.last_committed_tokens.resize((size_t) R);
+                    }
+                    st.swa_valid_start = skip_swa_kv
+                        ? effective_swa_start
+                        : std::max(0, R - cp.swa_rows);
+                    st.prefill_pos = R;
+                    st.live_dirty = false;
+                    restored = true;
+                    res.prefix_store.restored = plan.restore;
+                    const uint64_t us = elapsed_us();
+                    std::fprintf(stderr,
+                        "[inkling2-pc] l1-kv-skip checkpoint=%llu slot=%d tokens=%d skip_swa=%d skip_draft=%d time_ms=%.1f\n",
+                        (unsigned long long) plan.restore.id, slot, R,
+                        skip_swa_kv ? 1 : 0, skip_draft_kv ? 1 : 0,
+                        (double) us / 1000.0);
+                }
+            }
+        }
+    } else if (prefix_ok) {
+        flush_deferred_slot(slot);
+        Inkling2Snapshot & cp = owner_.snapshots_[index];
+        bool donor_ok = true;
+        if (cp.deferred) {
+            donor_ok = cp.live_slot >= 0 && cp.live_slot < n_slots_ &&
+                       flush_deferred_slot(cp.live_slot);
+        }
+        const Inkling2Snapshot * kv_source = nullptr;
+        if (donor_ok && !cp.deferred && cp.state_only) {
+            const int kv_index = checkpoint_index(plan.restore_kv);
+            if (kv_index >= 0 && kv_index != index) {
+                Inkling2Snapshot & kv_cp = owner_.snapshots_[kv_index];
+                if (kv_cp.deferred && kv_cp.live_slot >= 0 && kv_cp.live_slot < n_slots_) {
+                    flush_deferred_slot(kv_cp.live_slot);
+                }
+                const bool kv_tokens_ok = !cp.has_tokens || !kv_cp.has_tokens ||
+                    (kv_cp.tokens.size() >= (size_t) R &&
+                     std::equal(cp.tokens.begin(), cp.tokens.end(), kv_cp.tokens.begin()));
+                if (!kv_cp.deferred && !kv_cp.state_only &&
+                    kv_cp.ctx && kv_cp.buf &&
+                    kv_cp.cur_pos >= R && kv_tokens_ok) {
+                    kv_source = &kv_cp;
+                }
+            }
+        }
+        if (donor_ok && !cp.deferred && (!cp.state_only || kv_source != nullptr)) {
+            if (restore_inkling2_snapshot(weights_, cp, sc, kv_source,
+                                          /*skip_global_kv=*/false,
+                                          /*skip_swa_kv=*/false,
+                                          /*skip_draft_kv=*/false,
+                                          &transfer_)) {
+                auto seed = slots_.seed_restored_prefix(slot, R);
+                if (seed.ok) {
+                    reset_inkling2_tree_scratch(sc);
+                    if (cp.has_tokens) {
+                        st.last_committed_tokens = cp.tokens;
+                    } else {
+                        st.last_committed_tokens.assign(prompt.begin(), prompt.begin() + R);
+                    }
+                    st.swa_valid_start = std::max(0, R - cp.swa_rows);
+                    st.prefill_pos = R;
+                    st.live_dirty = false;
+                    restored = true;
+                    res.prefix_store.restored = plan.restore;
+                    const uint64_t us = elapsed_us();
+                    std::fprintf(stderr,
+                        "[inkling2-pc] restored checkpoint=%llu slot=%d tokens=%d time_ms=%.1f\n",
+                        (unsigned long long) plan.restore.id, slot, R,
+                        (double) us / 1000.0);
+                }
+            }
+        }
+    }
+
+    if (!restored) {
+        if (prefix_ok) discard_prefix_store(plan.restore);
+        flush_deferred_slot(slot);
+        reset_inkling2_cache(sc);
+        st.last_committed_tokens.clear();
+        st.live_dirty = false;
+        st.swa_valid_start = 0;
+        st.prefill_pos = 0;
+        res.prefix_store.invalidated = plan.restore;
+    }
+
+    res.prefix_store.restore_attempted = true;
+    res.prefix_store.restore_elapsed_us = elapsed_us();
+    if (!res.prefix_store.invalidated.valid() &&
+        arm_followup_capture(slot, plan.capture, res.prefix_store.restored.tokens)) {
+        res.prefix_store.capture = plan.capture;
+    }
     return res;
 }
 
@@ -245,15 +837,52 @@ bool Inkling2SeqEngine::reserve_decode(const StepPlan & plan) {
 
 void Inkling2SeqEngine::retire(int slot) {
     if (slot >= 0 && slot < n_slots_) {
+        BatchSlot & sl = slots_.slot(slot);
+        SlotState & st = *slot_state_[(size_t) slot];
+        Inkling2Cache & sc = slot_caches_[(size_t) slot];
+        if (sl.active()) {
+            std::vector<int32_t> committed;
+            if (!st.live_dirty && sc.tree.prefix_len > 0 && slot_committed_history(slot, committed)) {
+                st.swa_valid_start = std::max(st.swa_valid_start, sc.tree.prefix_len - sc.swa_cap);
+                st.last_committed_tokens = std::move(committed);
+            } else {
+                if (st.deferred_checkpoint >= 0 && st.deferred_checkpoint < kPrefixCheckpoints) {
+                    const int cp_idx = st.deferred_checkpoint;
+                    st.deferred_checkpoint = -1;
+                    free_inkling2_snapshot(owner_.snapshots_[cp_idx]);
+                    owner_.snapshot_drop_displaced(cp_idx);
+                }
+                st.last_committed_tokens.clear();
+                st.swa_valid_start = 0;
+                sc.tree.prefix_len = 0;
+                sc.cur_pos = 0;
+                sc.dspark_ctx_pos = 0;
+            }
+            st.last_used_seq = ++use_seq_;
+        }
         reset_slot_session(slot);
-        slot_state_[(size_t) slot]->prompt.clear();
-        slot_state_[(size_t) slot]->prefill_pos = 0;
+        st.prompt.clear();
+        st.prefill_pos = 0;
     }
     slots_.retire(slot);
 }
 
 BatchEngine::StepResult Inkling2SeqEngine::step(const StepPlan & plan) {
     StepResult result;
+    auto rollback_step_captures = [&]() {
+        for (auto it = result.prefills.rbegin(); it != result.prefills.rend(); ++it) {
+            if (it->prefix_store.status != PrefixStoreEvent::Status::saved) continue;
+            const int cp_idx = checkpoint_index(it->prefix_store.ticket.checkpoint);
+            if (cp_idx < 0) continue;
+            clear_deferred_checkpoint_ref(cp_idx);
+            free_inkling2_snapshot(owner_.snapshots_[cp_idx]);
+            if (owner_.displaced_snapshots_[cp_idx].ctx != nullptr) {
+                std::swap(owner_.snapshots_[cp_idx], owner_.displaced_snapshots_[cp_idx]);
+            }
+            free_inkling2_snapshot(owner_.displaced_snapshots_[cp_idx]);
+            it->prefix_store = {};
+        }
+    };
 
     // ── 0. Pre-mutation validation ───────────────────────────────────────
     std::vector<uint8_t> seen_dec((size_t) n_slots_, 0);
@@ -309,7 +938,10 @@ BatchEngine::StepResult Inkling2SeqEngine::step(const StepPlan & plan) {
         Inkling2Cache & sc = slot_caches_[(size_t) s];
 
         const int rem = sl.prompt_len - st.prefill_pos;
-        const int take = std::min(rem, slice.max_tokens);
+        int take = std::min(rem, slice.max_tokens);
+        if (sl.pending_capture.valid() && st.prefill_pos < sl.pending_capture.checkpoint.tokens) {
+            take = std::min(take, sl.pending_capture.checkpoint.tokens - st.prefill_pos);
+        }
         if (take <= 0) {
             PrefillOutput po;
             po.slot = s;
@@ -318,9 +950,16 @@ BatchEngine::StepResult Inkling2SeqEngine::step(const StepPlan & plan) {
             result.prefills.push_back(std::move(po));
             continue;
         }
-        if (st.prefill_pos == 0) {
-            const int win = resolve_draft_window();
-            sc.tree.draft_pref_start = (win > 0 && sl.prompt_len > win) ? (sl.prompt_len - win) : 0;
+        if (!st.draft_window_rebased) {
+            if (!rebase_inkling2_draft_window(sc, st.prefill_pos, sl.prompt_len, resolve_draft_window())) {
+                invalidate_slot_live_state(s);
+                rollback_step_captures();
+                result.decode.clear();
+                result.prefills.clear();
+                result.error = "inkling2 rebase draft window failed";
+                return result;
+            }
+            st.draft_window_rebased = true;
         }
 
         const bool is_last = (st.prefill_pos + take >= sl.prompt_len);
@@ -332,6 +971,8 @@ BatchEngine::StepResult Inkling2SeqEngine::step(const StepPlan & plan) {
             st.prompt.data() + st.prefill_pos, take, st.prefill_pos,
             is_last, first_tok, (is_last && !is_greedy) ? &last_logits : nullptr);
         if (!ok) {
+            invalidate_slot_live_state(s);
+            rollback_step_captures();
             result.decode.clear();
             result.prefills.clear();
             result.error = "inkling2 2dsd prefill chunk failed";
@@ -340,6 +981,8 @@ BatchEngine::StepResult Inkling2SeqEngine::step(const StepPlan & plan) {
 
         auto chunk_res = slots_.append_prefill(s, take);
         if (!chunk_res.ok) {
+            invalidate_slot_live_state(s);
+            rollback_step_captures();
             result.decode.clear();
             result.prefills.clear();
             result.error = "inkling2 slot manager append_prefill failed";
@@ -349,6 +992,12 @@ BatchEngine::StepResult Inkling2SeqEngine::step(const StepPlan & plan) {
 
         PrefillOutput po;
         po.slot = s;
+        if (sl.pending_capture.valid() &&
+            st.prefill_pos == sl.pending_capture.checkpoint.tokens) {
+            const PrefixCaptureTicket ticket = sl.pending_capture;
+            sl.pending_capture = {};
+            po.prefix_store = capture_inline_prefix(s, ticket, last_logits);
+        }
         if (is_last) {
             if (!is_greedy && !last_logits.empty()) {
                 auto ph = sl.penalty_history();
@@ -463,6 +1112,8 @@ BatchEngine::StepResult Inkling2SeqEngine::step(const StepPlan & plan) {
                 is_greedy ? nullptr : &st.hooks);
             std::string serr;
             if (!st.session->seed_cursor(in.token, sc.tree.prefix_len, serr)) {
+                invalidate_slot_live_state(s);
+                rollback_step_captures();
                 result.decode.clear();
                 result.prefills.clear();
                 result.error = serr;
@@ -486,6 +1137,8 @@ BatchEngine::StepResult Inkling2SeqEngine::step(const StepPlan & plan) {
                 std::vector<Inkling2TwoDSDDraftOut> outs;
                 if (!inkling2_2dsd_draft_batch(backend_, weights_, slot_caches_[(size_t) s], reqs, outs) ||
                     outs.size() != reqs.size()) {
+                    for (int p : pending_idx) invalidate_slot_live_state(plan.decode[(size_t) p].slot);
+                    rollback_step_captures();
                     result.decode.clear();
                     result.prefills.clear();
                     result.error = "inkling2 2dsd draft_batch failed";
@@ -515,6 +1168,8 @@ BatchEngine::StepResult Inkling2SeqEngine::step(const StepPlan & plan) {
             std::vector<Inkling2TwoDSDNodeDesc> descs;
             std::string cerr;
             if (!st.session->collect_active(slot_active_ids[(size_t) idx], descs, cerr)) {
+                for (int p : pending_idx) invalidate_slot_live_state(plan.decode[(size_t) p].slot);
+                rollback_step_captures();
                 result.decode.clear();
                 result.prefills.clear();
                 result.error = cerr;
@@ -553,6 +1208,8 @@ BatchEngine::StepResult Inkling2SeqEngine::step(const StepPlan & plan) {
                 prefix_lens.data(), n_slots_, combined_mask, allow_split,
                 global_readout_rows, global_readout_argmax,
                 any_stochastic ? &batch_sample : nullptr)) {
+            for (int p : pending_idx) invalidate_slot_live_state(plan.decode[(size_t) p].slot);
+            rollback_step_captures();
             result.decode.clear();
             result.prefills.clear();
             result.error = "inkling2_2dsd_advance_nodes_batched failed";
@@ -622,6 +1279,8 @@ BatchEngine::StepResult Inkling2SeqEngine::step(const StepPlan & plan) {
             st.cur_fast_gpu_active = false;
 
             if (!ok) {
+                for (int p : pending_idx) invalidate_slot_live_state(plan.decode[(size_t) p].slot);
+                rollback_step_captures();
                 result.decode.clear();
                 result.prefills.clear();
                 result.error = verr;
@@ -638,6 +1297,8 @@ BatchEngine::StepResult Inkling2SeqEngine::step(const StepPlan & plan) {
                 }
                 auto app = slots_.append_tokens(s, kv_tokens.data(), (int) kv_tokens.size());
                 if (!app.ok) {
+                    invalidate_slot_live_state(s);
+                    rollback_step_captures();
                     result.decode.clear();
                     result.prefills.clear();
                     result.error = "inkling2 slot manager append_tokens failed";
@@ -664,6 +1325,8 @@ BatchEngine::StepResult Inkling2SeqEngine::step(const StepPlan & plan) {
     }
 
     if (!pending_idx.empty()) {
+        for (int p : pending_idx) invalidate_slot_live_state(plan.decode[(size_t) p].slot);
+        rollback_step_captures();
         result.decode.clear();
         result.prefills.clear();
         result.error = "inkling2 2dsd step failed to produce output within R micro-steps";

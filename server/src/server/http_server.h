@@ -140,6 +140,10 @@ struct ServerConfig {
     // resize it as the memory available changes.
     bool        prefix_cache_budget_auto = false;
     int         prefix_cache_cap = 32;  // prefix cache slots (0 disables)
+    // Minimum tokens required before an unforced inline prefix snapshot is
+    // captured. 0 disables the floor (luce_server sets SharedPrefixes::kMinTokens
+    // = 512; LUCE_PC_MIN_CAPTURE_TOKENS overrides at runtime).
+    int         min_prefix_capture_tokens = 0;
     // Resident system-memory budget for single-sequence prefix snapshots.
     // kPrefixCacheBudgetAuto sizes it from the backend's snapshot size at
     // its full context; zero means unlimited.

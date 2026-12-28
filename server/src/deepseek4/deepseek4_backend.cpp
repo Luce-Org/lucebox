@@ -4025,12 +4025,12 @@ size_t DeepSeek4Backend::resident_snapshot_bytes() const {
         if (snapshots_[i].buf) {
             total += ggml_backend_buffer_get_size(snapshots_[i].buf);
         }
+        if (displaced_snapshots_[i].buf) {
+            total += ggml_backend_buffer_get_size(displaced_snapshots_[i].buf);
+        }
         total += (snapshot_aux_[i].last_logits.capacity() +
                   snapshot_aux_[i].spec_feat_window.capacity()) * sizeof(float);
         total += snapshot_aux_[i].tokens.capacity() * sizeof(int32_t);
-    }
-    if (batch_engine_) {
-        total += batch_engine_->checkpoint_resident_bytes();
     }
     return total;
 }
@@ -4048,28 +4048,33 @@ size_t DeepSeek4Backend::live_snapshot_spare_bytes() const {
     // secondary prefill scratch, and the OS all draw from the same unified RAM.
     // Keep serving headroom floor (headroom/2 = 2 GiB) + secondary prefill scratch + 1 GiB OS margin.
     const int max_ctx = cfg_.max_ctx > 0 ? cfg_.max_ctx : 8192;
-    const int chunk = std::max({1, hybrid_prefill_chunk_cap_, hybrid_early_context_chunk_cap_,
-                                cfg_.chunk > 0 ? cfg_.chunk : w_.n_swa});
+    const int cfg_chunk = cfg_.chunk > 0 ? cfg_.chunk : w_.n_swa;
+    const int chunk = hybrid_prefill_chunk_cap_ > 0
+        ? std::max({1, hybrid_prefill_chunk_cap_, hybrid_early_context_chunk_cap_,
+                    hybrid_short_prompt_rows_})
+        : std::max(1, cfg_chunk);
     const HybridPrefillScratch scratch = hybrid_prefill_scratch_per_token(w_, max_ctx, chunk);
     const size_t secondary_prefill_bytes = static_cast<size_t>(chunk) * scratch.second;
     const size_t min_keep =
         ds4_device_headroom_bytes(secondary_mem_device) / 2 + secondary_prefill_bytes + (1ULL << 30);
 
+    // CPU snapshots allocate from host RAM, not from the secondary GPU's GTT
+    // carve quota (`dev_free`, already sized by `size_hybrid_prefill_chunk()`).
+    // When `host_avail` (+ reclaimable GPU page pool) is known, size CPU
+    // snapshots against unified host RAM directly so a full 96 GiB GTT carve
+    // with 10+ GiB of free host RAM does not falsely clamp allowance to 0.
+    uint64_t host_avail = 0;
+    if (query_host_available_bytes_with_gpu_pool(host_avail)) {
+        return host_avail > min_keep ? static_cast<size_t>(host_avail - min_keep) : 0;
+    }
     size_t dev_free = 0, dev_total = 0;
     const bool have_dev = secondary_uses_unreserved_uma(secondary_mem_device)
         ? ggml_backend_cuda_get_device_available_room(secondary_mem_device, &dev_free, &dev_total)
         : ggml_backend_cuda_get_device_room(secondary_mem_device, &dev_free, &dev_total);
     if (have_dev) {
-        const size_t dev_spare = dev_free > min_keep ? (dev_free - min_keep) : 0;
-        uint64_t host_avail = 0;
-        if (query_host_available_bytes_with_gpu_pool(host_avail)) {
-            const size_t host_spare = host_avail > min_keep ? static_cast<size_t>(host_avail - min_keep) : 0;
-            return std::min(dev_spare, host_spare);
-        }
-        return dev_spare;
+        return dev_free > min_keep ? (dev_free - min_keep) : 0;
     }
     // Fallback when device room probe is unavailable: do not credit GPU pool.
-    uint64_t host_avail = 0;
     if (query_host_available_bytes(host_avail)) {
         return host_avail > min_keep ? static_cast<size_t>(host_avail - min_keep) : 0;
     }
@@ -4086,10 +4091,13 @@ size_t DeepSeek4Backend::snapshot_allowance_bytes() const {
         return SIZE_MAX;
     }
     // Total snapshot bytes admitted (matching ModelBackend::snapshot_allowance_bytes
-    // contract): current free memory + already-held DS4 snapshots minus min_keep.
+    // contract): current free unified RAM + already-held DS4 snapshots minus min_keep.
     const int max_ctx = cfg_.max_ctx > 0 ? cfg_.max_ctx : 8192;
-    const int chunk = std::max({1, hybrid_prefill_chunk_cap_, hybrid_early_context_chunk_cap_,
-                                cfg_.chunk > 0 ? cfg_.chunk : w_.n_swa});
+    const int cfg_chunk = cfg_.chunk > 0 ? cfg_.chunk : w_.n_swa;
+    const int chunk = hybrid_prefill_chunk_cap_ > 0
+        ? std::max({1, hybrid_prefill_chunk_cap_, hybrid_early_context_chunk_cap_,
+                    hybrid_short_prompt_rows_})
+        : std::max(1, cfg_chunk);
     const HybridPrefillScratch scratch = hybrid_prefill_scratch_per_token(w_, max_ctx, chunk);
     const size_t secondary_prefill_bytes = static_cast<size_t>(chunk) * scratch.second;
     const size_t min_keep =
@@ -4100,19 +4108,17 @@ size_t DeepSeek4Backend::snapshot_allowance_bytes() const {
         return sum > min_keep ? static_cast<size_t>(sum - min_keep) : 0;
     };
 
+    uint64_t host_avail = 0;
+    if (query_host_available_bytes_with_gpu_pool(host_avail)) {
+        return total_allowance(host_avail);
+    }
     size_t dev_free = 0, dev_total = 0;
     const bool have_dev = secondary_uses_unreserved_uma(secondary_mem_device)
         ? ggml_backend_cuda_get_device_available_room(secondary_mem_device, &dev_free, &dev_total)
         : ggml_backend_cuda_get_device_room(secondary_mem_device, &dev_free, &dev_total);
     if (have_dev) {
-        const size_t dev_allow = total_allowance(dev_free);
-        uint64_t host_avail = 0;
-        if (query_host_available_bytes_with_gpu_pool(host_avail)) {
-            return std::min(dev_allow, total_allowance(host_avail));
-        }
-        return dev_allow;
+        return total_allowance(dev_free);
     }
-    uint64_t host_avail = 0;
     if (query_host_available_bytes(host_avail)) {
         return total_allowance(host_avail);
     }
@@ -5303,6 +5309,7 @@ void DeepSeek4Backend::release_target_state(bool keep_snapshots, bool keep_exper
     if (!keep_snapshots) {
         for (int i = 0; i < PREFIX_SLOTS; ++i) {
             snapshot_free(i);
+            snapshot_drop_displaced(i);
         }
     }
     last_logits_.clear();
@@ -7041,17 +7048,26 @@ bool DeepSeek4Backend::snapshot_save(int slot) {
 
 void DeepSeek4Backend::snapshot_free(int slot) {
     if (slot < 0 || slot >= PREFIX_SLOTS) return;
+    if (batch_engine_) {
+        batch_engine_->on_snapshot_changed(slot);
+    }
     free_deepseek4_snapshot(snapshots_[slot]);
+    const uint64_t next_gen = next_snap_gen_++;
     snapshot_aux_[slot] = SnapshotAux{};
+    snapshot_aux_[slot].gen = next_gen;
 }
 
 bool DeepSeek4Backend::snapshot_used(int slot) const {
     if (slot < 0 || slot >= PREFIX_SLOTS) return false;
     const auto & snap = snapshots_[slot];
     const auto & aux = snapshot_aux_[slot];
-    return snap.ctx != nullptr && snap.buf != nullptr && snap.cur_pos > 0 &&
-           aux.used && w_.n_vocab > 0 &&
-           aux.last_logits.size() == (size_t) w_.n_vocab;
+    if (snap.ctx == nullptr || snap.buf == nullptr || snap.cur_pos <= 0 || !aux.used) {
+        return false;
+    }
+    if (cfg_.paged_attention) {
+        return true;
+    }
+    return w_.n_vocab > 0 && aux.last_logits.size() == (size_t) w_.n_vocab;
 }
 
 int DeepSeek4Backend::snapshot_cur_pos(int slot) const {
@@ -7082,15 +7098,29 @@ static size_t ds4_declared_snapshot_bytes(const DeepSeek4Cache & cache, const De
 }
 
 size_t DeepSeek4Backend::staged_checkpoint_bytes(int tokens) const {
-    if (!cfg_.paged_attention || !cache_.ctx || !snap_backend_ || tokens <= 0) return 0;
-    const size_t buf_bytes = ds4_declared_snapshot_bytes(cache_, w_, snap_backend_, tokens, nullptr);
-    const size_t clamped_tokens = static_cast<size_t>(std::min(tokens, std::max(0, cache_.max_ctx)));
+    if (!cfg_.paged_attention || !snap_backend_ || tokens <= 0) return 0;
+    static constexpr DeepSeek4SnapshotAux kPagedAux{nullptr, 0, nullptr, 0};
+    size_t buf_bytes = 0;
+    if (paged_cache_.buf) {
+        buf_bytes = deepseek4_paged_snapshot_bytes_estimate(
+            w_, paged_cache_, tokens, &kPagedAux, /*state_only=*/false);
+    } else if (cache_.ctx) {
+        buf_bytes = ds4_declared_snapshot_bytes(cache_, w_, snap_backend_, tokens, &kPagedAux);
+    }
+    const int max_ctx = paged_cache_.buf ? paged_cache_.plan.max_ctx
+                                         : (cache_.ctx ? cache_.max_ctx : 0);
+    const size_t clamped_tokens = static_cast<size_t>(std::min(tokens, std::max(0, max_ctx)));
     return buf_bytes ? (buf_bytes + clamped_tokens * sizeof(int32_t)) : 0;
 }
 
 size_t DeepSeek4Backend::staged_checkpoint_state_bytes() const {
-    if (!cfg_.paged_attention || !cache_.ctx || !snap_backend_) return 0;
-    return ds4_declared_snapshot_bytes(cache_, w_, snap_backend_, 0, nullptr);
+    if (!cfg_.paged_attention || !snap_backend_) return 0;
+    static constexpr DeepSeek4SnapshotAux kPagedAux{nullptr, 0, nullptr, 0};
+    if (paged_cache_.buf) {
+        return deepseek4_paged_snapshot_bytes_estimate(
+            w_, paged_cache_, 0, &kPagedAux, /*state_only=*/true);
+    }
+    return cache_.ctx ? ds4_declared_snapshot_bytes(cache_, w_, snap_backend_, 0, &kPagedAux) : 0;
 }
 
 size_t DeepSeek4Backend::snapshot_bytes_estimate(int tokens) const {
@@ -7204,6 +7234,13 @@ ModelBackend::MemoryReport DeepSeek4Backend::memory_report() const {
             (last_logits_.capacity() + spec_feat_window_.capacity()) * sizeof(float);
         if (batch_engine_) {
             report.cache.host_state_bytes += batch_engine_->offload_host_bytes();
+            batch_engine_->append_live_slots(report.cache.slots);
+        }
+        for (int slot = 0; slot < PREFIX_SLOTS; ++slot) {
+            if (displaced_snapshots_[slot].buf) {
+                report.cache.host_state_bytes +=
+                    ggml_backend_buffer_get_size(displaced_snapshots_[slot].buf);
+            }
         }
     }
     for (int slot = 0; slot < PREFIX_SLOTS; ++slot) {
@@ -7219,23 +7256,27 @@ ModelBackend::MemoryReport DeepSeek4Backend::memory_report() const {
                                     ggml_backend_buffer_is_host(snap.buf),
                                     host_copies});
     }
-    if (batch_engine_) {
-        std::vector<MemoryReport::Snapshot> concurrent;
-        batch_engine_->append_checkpoint_memory(concurrent);
-        for (const auto & cp : concurrent) {
-            const bool dup = std::any_of(
-                report.snapshots.begin(), report.snapshots.end(),
-                [&cp](const MemoryReport::Snapshot & s) { return s.slot == cp.slot; });
-            if (!dup) report.snapshots.push_back(cp);
-        }
-    }
     return report;
+}
+
+static OwnedSnapshot take_deepseek4_snapshot(DeepSeek4Snapshot & snap) {
+    if (!snap.ctx || !snap.buf || snap.state_only || !snap.owns_storage ||
+        !snap.meta_snap || !snap.last_logits_snap || !snap.spec_feat_snap) {
+        free_deepseek4_snapshot(snap);
+        return {};
+    }
+    // Zero-copy transfer of the host ggml context and buffer out of the slot.
+    OwnedSnapshot out(snap.ctx, snap.buf, snap.cur_pos, -1);
+    snap.ctx = nullptr;
+    snap.buf = nullptr;
+    snap.owns_storage = false;
+    snap = DeepSeek4Snapshot{};
+    return out;
 }
 
 ModelBackend::SnapshotRef DeepSeek4Backend::snapshot_ref(int slot) const {
     SnapshotRef ref;
-    // Paged concurrent serving has no monolithic cache to restore into.
-    if (cfg_.paged_attention || !snapshot_used(slot)) return ref;
+    if (!snapshot_used(slot)) return ref;
     const auto & snap = snapshots_[slot];
     // A state-only snapshot is not a whole state to write or copy.
     ref.pooled = snap.state_only;
@@ -7251,28 +7292,31 @@ ModelBackend::SnapshotRef DeepSeek4Backend::snapshot_ref(int slot) const {
 }
 
 OwnedSnapshot DeepSeek4Backend::snapshot_detach(int slot) {
-    if (cfg_.paged_attention || !snapshot_used(slot)) return {};
-    auto & snap = snapshots_[slot];
-    if (snap.state_only || !snap.owns_storage ||
-        !snap.meta_snap || !snap.last_logits_snap || !snap.spec_feat_snap) {
-        snapshot_free(slot);
-        return {};
+    if (!snapshot_used(slot)) return {};
+    if (batch_engine_) {
+        batch_engine_->on_snapshot_changed(slot);
     }
-    // Zero-copy transfer of the host ggml context and buffer out of the slot.
-    OwnedSnapshot out(snap.ctx, snap.buf, snap.cur_pos, -1);
-    snap.ctx = nullptr;
-    snap.buf = nullptr;
-    snap.owns_storage = false;
-    snap = DeepSeek4Snapshot{};
+    OwnedSnapshot out = take_deepseek4_snapshot(snapshots_[slot]);
+    const uint64_t next_gen = next_snap_gen_++;
     snapshot_aux_[slot] = SnapshotAux{};
+    snapshot_aux_[slot].gen = next_gen;
     return out;
+}
+
+OwnedSnapshot DeepSeek4Backend::snapshot_take_displaced(int slot) {
+    if (slot < 0 || slot >= PREFIX_SLOTS) return {};
+    return take_deepseek4_snapshot(displaced_snapshots_[slot]);
+}
+
+void DeepSeek4Backend::snapshot_drop_displaced(int slot) {
+    if (slot < 0 || slot >= PREFIX_SLOTS) return;
+    free_deepseek4_snapshot(displaced_snapshots_[slot]);
 }
 
 bool DeepSeek4Backend::snapshot_adopt(int slot, ggml_context * ctx,
                                       ggml_backend_buffer_t buf, int cur_pos,
                                       int32_t last_tok) {
     (void) last_tok;
-    if (cfg_.paged_attention) return false;  // see snapshot_ref()
     if (slot < 0 || slot >= PREFIX_SLOTS || !ctx || !buf || cur_pos <= 0) {
         return false;
     }
@@ -7293,10 +7337,31 @@ bool DeepSeek4Backend::snapshot_adopt(int slot, ggml_context * ctx,
         return reject("bind failed");
     }
     if (info.cur_pos != cur_pos) return reject("position mismatch");
-    if (info.n_vocab != w_.n_vocab) return reject("vocab mismatch");
+    if (cfg_.paged_attention) {
+        if (info.n_vocab != 0) return reject("paged snapshot vocab mismatch");
+        if (w_.n_vocab > 0 && snap.meta_snap) {
+            const int64_t tail_off = kDeepSeek4SnapMetaBase + 2 * (int64_t) info.n_layer;
+            if (ggml_nelements(snap.meta_snap) >= tail_off + kDeepSeek4SnapMetaTail) {
+                int32_t tail[kDeepSeek4SnapMetaTail] = {};
+                ggml_backend_tensor_get(snap.meta_snap, tail,
+                                        (size_t) tail_off * sizeof(int32_t),
+                                        sizeof(tail));
+                for (int j = 0; j < kDeepSeek4SnapMetaTail; ++j) {
+                    if (tail[j] < -1 || tail[j] >= w_.n_vocab) {
+                        return reject("engram token id out of range");
+                    }
+                }
+            }
+        }
+    } else {
+        if (info.n_vocab != w_.n_vocab) return reject("vocab mismatch");
+    }
     const bool have_cache = cache_.ctx && cache_.layers.size() == (size_t) w_.n_layer;
+    const int max_ctx_check = cfg_.paged_attention
+        ? (paged_cache_.buf ? paged_cache_.plan.max_ctx : 0)
+        : (have_cache ? cache_.max_ctx : 0);
     std::string why;
-    if (!deepseek4_snapshot_validate(w_, have_cache ? cache_.max_ctx : 0, snap, &why)) {
+    if (!deepseek4_snapshot_validate(w_, max_ctx_check, snap, &why)) {
         return reject(why);
     }
 
@@ -7306,8 +7371,10 @@ bool DeepSeek4Backend::snapshot_adopt(int slot, ggml_context * ctx,
         (snapshot_aux_[slot].last_logits.capacity() +
          snapshot_aux_[slot].spec_feat_window.capacity()) * sizeof(float) +
         snapshot_aux_[slot].tokens.capacity() * sizeof(int32_t);
-    const size_t new_aux_bytes =
-        ((size_t) info.n_vocab + (size_t) info.n_spec_feat) * sizeof(float);
+    const bool load_aux_vecs = !cfg_.paged_attention;
+    const size_t new_aux_bytes = load_aux_vecs
+        ? ((size_t) info.n_vocab + (size_t) info.n_spec_feat) * sizeof(float)
+        : 0;
     const size_t spare = live_snapshot_spare_bytes();
     if (spare != SIZE_MAX) {
         const size_t allow = snapshot_allowance_bytes();
@@ -7321,13 +7388,15 @@ bool DeepSeek4Backend::snapshot_adopt(int slot, ggml_context * ctx,
 
     SnapshotAux aux;
     try {
-        aux.last_logits.resize((size_t) info.n_vocab);
-        ggml_backend_tensor_get(snap.last_logits_snap, aux.last_logits.data(), 0,
-                                aux.last_logits.size() * sizeof(float));
-        aux.spec_feat_window.resize((size_t) info.n_spec_feat);
-        if (info.n_spec_feat > 0) {
-            ggml_backend_tensor_get(snap.spec_feat_snap, aux.spec_feat_window.data(),
-                                    0, aux.spec_feat_window.size() * sizeof(float));
+        if (load_aux_vecs) {
+            aux.last_logits.resize((size_t) info.n_vocab);
+            ggml_backend_tensor_get(snap.last_logits_snap, aux.last_logits.data(), 0,
+                                    aux.last_logits.size() * sizeof(float));
+            aux.spec_feat_window.resize((size_t) info.n_spec_feat);
+            if (info.n_spec_feat > 0) {
+                ggml_backend_tensor_get(snap.spec_feat_snap, aux.spec_feat_window.data(),
+                                        0, aux.spec_feat_window.size() * sizeof(float));
+            }
         }
         aux.gen = next_snap_gen_++;
         aux.tokens.clear();
@@ -7513,6 +7582,7 @@ void DeepSeek4Backend::shutdown() {
     free_drafter();
     for (int i = 0; i < PREFIX_SLOTS; i++) {
         snapshot_free(i);
+        snapshot_drop_displaced(i);
     }
     batch_engine_.reset();
     free_deepseek4_paged_cache(paged_cache_);

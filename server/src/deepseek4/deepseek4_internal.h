@@ -900,7 +900,24 @@ bool create_deepseek4_paged_cache(ggml_backend_t backend,
 bool import_deepseek4_paged_slot(const DeepSeek4Cache & src, int n_tokens,
                                  DeepSeek4PagedCache & dst, uint32_t slot,
                                  const int32_t * block_table, uint32_t block_table_len,
-                                 std::string & error);
+                                 std::string & error,
+                                 uint32_t skip_blocks = 0);
+bool import_deepseek4_paged_blocks(const DeepSeek4Cache & src,
+                                   uint32_t first_block, uint32_t end_block,
+                                   DeepSeek4PagedCache & dst,
+                                   const int32_t * block_table, uint32_t block_table_len,
+                                   std::string & error);
+bool export_deepseek4_paged_blocks_to_staging(const DeepSeek4PagedCache & src,
+                                              const int32_t * block_table, uint32_t block_table_len,
+                                              uint32_t first_block, uint32_t end_block,
+                                              DeepSeek4Cache & dst,
+                                              std::string & error);
+bool restore_deepseek4_paged_slot(const DeepSeek4Snapshot & snap,
+                                  const DeepSeek4Snapshot * rows_from,
+                                  DeepSeek4PagedCache & dst, uint32_t slot,
+                                  const int32_t * block_table, uint32_t block_table_len,
+                                  uint32_t shared_prefix_blocks,
+                                  std::string & error);
 void reset_deepseek4_paged_slot(DeepSeek4PagedCache & c, uint32_t slot);
 void free_deepseek4_paged_cache(DeepSeek4PagedCache & c);
 // Exact gathered-reference decode for up to DEEPSEEK4_MAX_PAGED_SEQUENCES

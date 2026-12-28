@@ -283,6 +283,7 @@ private:
     int published_parked_count_ = -1;
     size_t published_offloaded_bytes_ = 0;
     uint64_t published_dynamic_memory_bytes_ = 0;
+    std::chrono::steady_clock::time_point last_memory_report_at_{};
     size_t offload_budget_ = 0;
 
     // Hoisted per-step planning, validation, and victim-ranking scratch.
@@ -409,6 +410,7 @@ private:
     void publish_memory_report() {
         server_.publish_memory_report();
         published_dynamic_memory_bytes_ = engine_.dynamic_memory_bytes();
+        last_memory_report_at_ = std::chrono::steady_clock::now();
     }
 
     void finish_job(ServerJob * job) {
@@ -1502,6 +1504,7 @@ private:
         server_.load_.seat(job->waiting, live_slots_, engine_.kv_pool_tokens().free);
         server_.status_.note_request_start(req.tools.is_array() && !req.tools.empty());
         publish_live_count();
+        publish_memory_report();
         publish_thermal_state();
         return AdmissionDisposition::Admitted;
     }
@@ -1992,7 +1995,10 @@ private:
     BatchEngine::StepResult run_validated_step() {
         BatchEngine::StepResult result = engine_.step(step_plan_);
         const uint64_t dyn_bytes = engine_.dynamic_memory_bytes();
-        if (dyn_bytes != published_dynamic_memory_bytes_) {
+        if (dyn_bytes != published_dynamic_memory_bytes_ ||
+            (live_slots_ > 0 &&
+             std::chrono::steady_clock::now() - last_memory_report_at_ >=
+                 std::chrono::milliseconds(500))) {
             publish_memory_report();
         }
         const std::string protocol_error =

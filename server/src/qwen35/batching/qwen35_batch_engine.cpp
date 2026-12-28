@@ -915,6 +915,20 @@ int Qwen35BatchEngine::checkpoint_index(PrefixStoreRef checkpoint) const {
     return (int)checkpoint.id - 1;
 }
 
+void Qwen35BatchEngine::append_live_slots(
+        std::vector<ModelBackend::MemoryReport::LiveSlot> & out) const {
+    const int cap = max_context();
+    for (int i = 0; i < slots_.slot_count(); ++i) {
+        const bool busy = slots_.is_active(i);
+        out.push_back({i, busy, busy ? slots_.slot(i).cur_pos : 0, cap});
+    }
+}
+
+void Qwen35BatchEngine::on_snapshot_changed(int index) {
+    unpin_gpu_prefix(index);
+    invalidate_restored_kv_checkpoint(index);
+}
+
 void Qwen35BatchEngine::unpin_gpu_prefix(int index) {
     if (index < 0 || static_cast<size_t>(index) >= gpu_prefix_pins_.size()) return;
     GpuPinnedPrefix & pin = gpu_prefix_pins_[static_cast<size_t>(index)];
@@ -924,6 +938,7 @@ void Qwen35BatchEngine::unpin_gpu_prefix(int index) {
     }
     pin.tokens = 0;
     pin.last_use = 0;
+    pin.snapshot_generation = 0;
 }
 
 const Qwen35BatchEngine::GpuPinnedPrefix * Qwen35BatchEngine::live_gpu_prefix(int index) {
@@ -940,7 +955,8 @@ const Qwen35BatchEngine::GpuPinnedPrefix * Qwen35BatchEngine::live_gpu_prefix(in
 // Pin the full blocks of `slot`'s first `tokens` positions for checkpoint
 // `index`, whose payload holds those same positions now.
 bool Qwen35BatchEngine::pin_gpu_prefix(int index, int slot, int tokens) {
-    if (index < 0 || static_cast<size_t>(index) >= gpu_prefix_pins_.size()) return false;
+    if (index < 0 || index == ModelBackend::kMaxSlots - 1 ||
+        static_cast<size_t>(index) >= gpu_prefix_pins_.size()) return false;
     unpin_gpu_prefix(index);
     const uint32_t full_blocks = static_cast<uint32_t>(tokens) / pool_.block_size();
     if (full_blocks == 0) return false;

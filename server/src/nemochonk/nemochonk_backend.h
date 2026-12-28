@@ -44,8 +44,10 @@ struct NemochonkBackendConfig {
 };
 
 class NemochonkBatchEngine;
+struct NemochonkL1TestAccess;
 
 class NemochonkBackend final : public ModelBackend {
+    friend struct NemochonkL1TestAccess;
 public:
     explicit NemochonkBackend(NemochonkBackendConfig cfg);
     ~NemochonkBackend() override;
@@ -85,11 +87,18 @@ public:
     BatchEngine * batch_engine() override;
 
     bool snapshot_save(int slot) override;
+    void snapshot_flush_deferred() override;
     void snapshot_free(int slot) override;
     bool snapshot_used(int slot) const override;
     int  snapshot_cur_pos(int slot) const override;
+    size_t snapshot_state_bytes_estimate(int tokens) const override;
+    bool snapshot_drop_kv(int slot) override;
+    bool snapshot_state_only(int slot) const override;
 
     SnapshotRef snapshot_ref(int slot) const override;
+    OwnedSnapshot snapshot_detach(int slot) override;
+    OwnedSnapshot snapshot_take_displaced(int slot) override;
+    void snapshot_drop_displaced(int slot) override;
     bool snapshot_adopt(int slot, ggml_context * ctx,
                         ggml_backend_buffer_t buf, int cur_pos,
                         int32_t last_tok = -1) override;
@@ -134,6 +143,7 @@ private:
     bool                   mtp_spec_ok_ = false;
 
     NemochonkSnapshot      snapshots_[PREFIX_SLOTS];
+    NemochonkSnapshot      displaced_snapshots_[PREFIX_SLOTS];
     std::unique_ptr<NemochonkBatchEngine> batch_engine_;
 
     // PFlash drafter state (serialized under pflash_drafter_mu_).

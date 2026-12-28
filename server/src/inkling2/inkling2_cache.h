@@ -11,12 +11,15 @@
 #include "ggml-backend.h"
 
 #include <array>
+#include <cstddef>
 #include <cstdint>
 #include <map>
 #include <tuple>
 #include <vector>
 
 namespace luce::common {
+
+class PinnedTransfer;
 
 constexpr int kInkling2MaxVerify          = 8;   // 1 anchor + up to 7 DSpark drafts
 constexpr int kInkling2SplitMinT          = 512; // min T to split experts across Dual-GPU when target holds all experts
@@ -212,6 +215,7 @@ struct Inkling2TreeCache {
     int  n_depths     = 3;                       // coda planes for readout depths {1, 2, 3}
     int  prefix_len   = 0;
     int  draft_pref_start = 0;                   // tail-only drafter prefix start (0 = full prefix)
+    bool tree_synced  = true;                    // false if AR path mutated aliased cache while tree.active
 
     // Flat 4D per-physical-layer tensors (24 physical layers):
     //   planes[ip]: 1 for prelude (0..5), 3 for core (6..17), 3 for coda (18..23) -> 60 planes total
@@ -323,9 +327,103 @@ bool make_inkling2_slot_view(Inkling2Cache & multi,
                              Inkling2Cache & view_out);
 
 void reset_inkling2_cache(Inkling2Cache & cache);
+void reset_inkling2_tree_scratch(Inkling2Cache & cache);
+bool rebase_inkling2_draft_window(Inkling2Cache & cache,
+                                  int restored_pos,
+                                  int prompt_len,
+                                  int window);
 void free_inkling2_cache(Inkling2Cache & cache);
 void free_inkling2_workspace(Inkling2GraphWorkspace & ws,
                              ggml_backend_t target_backend = nullptr,
                              ggml_backend_t expert_backend = nullptr);
+
+// Unified disk-layout-invariant host snapshot for both 1D (48-visit, incl. Split-KV)
+// and 2DSD (24-phys 60-plane + 5-layer bounded drafter) Inkling2 caches.
+struct Inkling2Snapshot {
+    bool                  used             = false;
+    int                   layout_kind      = 0;  // 0 = 1D, 1 = 2DSD
+    int                   cur_pos          = 0;
+    int                   swa_rows         = 0;
+    int                   draft_pref_start = 0;
+    int                   draft_rows       = 0;
+    int                   dspark_ctx_pos   = 0;
+    int32_t               last_tok         = -1;
+
+    ggml_context *        ctx              = nullptr;
+    ggml_backend_buffer_t buf              = nullptr;
+
+    // 1D (layout_kind == 0): 48 visits + optional DSpark
+    std::vector<ggml_tensor *> k_cache;
+    std::vector<ggml_tensor *> v_cache;
+    std::vector<ggml_tensor *> conv_state;
+    std::vector<ggml_tensor *> dspark_k;
+    std::vector<ggml_tensor *> dspark_v;
+    ggml_tensor *              last_taps   = nullptr;
+
+    // 2DSD (layout_kind == 1): 24 phys layers (60 planes) + 5 draft layers
+    std::vector<ggml_tensor *> prefix_k;
+    std::vector<ggml_tensor *> prefix_v;
+    std::vector<ggml_tensor *> prefix_conv;
+    std::vector<ggml_tensor *> draft_k;
+    std::vector<ggml_tensor *> draft_v;
+
+    // Fixed metadata tensors (always declared for DiskPrefixCache::layout_of invariance)
+    ggml_tensor *         logits_snap      = nullptr; // F32 [1, max(1, logits_elems)]
+    ggml_tensor *         meta_snap        = nullptr; // I32 [10]
+
+    std::vector<float>    logits;
+    std::vector<int32_t>  tokens;
+    bool                  has_tokens       = false;
+    bool                  state_only       = false;
+    bool                  deferred         = false;
+    int                   live_slot        = -1;
+    size_t                stored_bytes     = 0;
+};
+
+void free_inkling2_snapshot(Inkling2Snapshot & snap);
+
+size_t inkling2_snapshot_bytes_estimate(const Inkling2Weights & w,
+                                        const Inkling2Cache & cache,
+                                        int tokens,
+                                        bool state_only = false);
+
+// Transactional snapshot save: validates all bounds before allocation/DMA and
+// leaves `out` untouched on failure. Supports optional ancestor host-RAM memcpy
+// for Global KV [0..base_snap->cur_pos) + D2H tail only, Split-KV stitching,
+// compact SWA ring unwrap, and bounded 2048-row 2DSD drafter KV.
+bool save_inkling2_snapshot(const Inkling2Weights & w,
+                            const Inkling2Cache & cache,
+                            ggml_backend_t snap_backend,
+                            Inkling2Snapshot & out,
+                            const float * logits = nullptr,
+                            int n_vocab = 0,
+                            int32_t last_tok = -1,
+                            const Inkling2Snapshot * base_snap = nullptr,
+                            PinnedTransfer * transfer = nullptr,
+                            bool state_only = false);
+
+bool restore_inkling2_snapshot(const Inkling2Weights & w,
+                               const Inkling2Snapshot & snap,
+                               Inkling2Cache & cache,
+                               const Inkling2Snapshot * kv_source = nullptr,
+                               bool skip_global_kv = false,
+                               bool skip_swa_kv = false,
+                               bool skip_draft_kv = false,
+                               PinnedTransfer * transfer = nullptr);
+
+// Shrinks Global KV layers (!is_swa) to 1-row zeroed placeholders while preserving
+// SWA + ShortConv + drafter KV + logits + updated snap_meta (state_only = 1).
+bool drop_inkling2_snapshot_kv(Inkling2Snapshot & snap,
+                               const Inkling2Weights & w);
+
+// Transactional adoption of a deserialized snapshot buffer into `out`.
+// Never frees caller ctx/buf or clobbers `out` on failure.
+bool adopt_inkling2_snapshot(const Inkling2Weights & w,
+                             const Inkling2Cache & ref_cache,
+                             ggml_context * ctx,
+                             ggml_backend_buffer_t buf,
+                             int cur_pos,
+                             int32_t last_tok,
+                             Inkling2Snapshot & out);
 
 } // namespace luce::common

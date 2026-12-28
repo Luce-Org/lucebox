@@ -137,6 +137,21 @@ constexpr char kSseHeartbeat[] = ": keep-alive\n\n";
 // so a caller with somewhere else to go goes now, and one without asks again
 // soon instead of backing off for long.
 constexpr int kQueueFullRetryAfterSeconds = 1;
+
+// The whole value as a non-negative int, else `fallback` (also when unset).
+int env_nonneg_int(const char * name, int fallback) {
+    const char * v = std::getenv(name);
+    if (!v || !*v) return fallback;
+    char * end = nullptr;
+    errno = 0;
+    const long n = std::strtol(v, &end, 10);
+    if (errno != 0 || *end != '\0' || n < 0 || n > INT_MAX) {
+        std::fprintf(stderr, "[pc] ignoring %s=%s (want a non-negative integer); using %d\n",
+                     name, v, fallback);
+        return fallback;
+    }
+    return (int) n;
+}
 }
 
 namespace http_detail {
@@ -2169,6 +2184,10 @@ HttpServer::HttpServer(luce::engine::LuceEngine & engine,
     // Commits prune the snapshots they supersede: single-sequence serving in
     // KvCache::trim_after_commit, the concurrent scheduler as each capture lands.
     prefix_cache_.set_prunes_superseded(true);
+    const int min_capture = env_nonneg_int(
+        "LUCE_PC_MIN_CAPTURE_TOKENS",
+        config.min_prefix_capture_tokens > 0 ? config.min_prefix_capture_tokens : 0);
+    prefix_cache_.set_min_capture_tokens(min_capture);
     // Where the backend can drop a snapshot's attention rows, the turns a
     // commit supersedes stay as state-only backups (0: it cannot, and they
     // are freed as before). Concurrent serving asks its engine instead.
@@ -7921,6 +7940,18 @@ void HttpServer::publish_memory_report() {
             {"other_bytes", report.cache.other_bytes},
             {"host_state_bytes", report.cache.host_state_bytes},
         };
+        if (!report.cache.slots.empty()) {
+            json cache_slots = json::array();
+            for (const auto & ls : report.cache.slots) {
+                cache_slots.push_back({
+                    {"slot", ls.slot},
+                    {"busy", ls.busy},
+                    {"tokens", ls.tokens},
+                    {"capacity_tokens", ls.capacity_tokens},
+                });
+            }
+            cache["slots"] = std::move(cache_slots);
+        }
     }
     // Slot ranges: inline prefix entries, then the exact-prompt cache, and
     // the last backend slot stages disk-cache hits.
@@ -7935,10 +7966,14 @@ void HttpServer::publish_memory_report() {
         // Host-side copies are system RAM wherever the buffer lives.
         (snap.host ? host_bytes : device_bytes) += snap.bytes;
         host_bytes += snap.host_copy_bytes;
-        slots.push_back({{"slot", snap.slot}, {"kind", kind},
-                         {"tokens", snap.tokens},
-                         {"bytes", snap.bytes + snap.host_copy_bytes},
-                         {"location", snap.host ? "host" : "device"}});
+        json entry = {{"slot", snap.slot}, {"kind", kind},
+                      {"tokens", snap.tokens},
+                      {"bytes", snap.bytes + snap.host_copy_bytes},
+                      {"location", snap.host ? "host" : "device"}};
+        if (snap.live_slot >= 0) {
+            entry["live_slot"] = snap.live_slot;
+        }
+        slots.push_back(std::move(entry));
     }
     json out = {
         {"cache", std::move(cache)},

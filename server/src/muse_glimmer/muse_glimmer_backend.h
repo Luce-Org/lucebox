@@ -106,9 +106,14 @@ struct MuseGlimmerSnapshot {
     int  cur_pos = 0;
     int  swa_rows = 0;
     int  feat_rows = 0;
+    bool paged_layout = false;
+    bool state_only = false;
+    bool has_tokens = false;
+    uint64_t generation = 0;
     std::vector<ggml_tensor *> k_snap;
     std::vector<ggml_tensor *> v_snap;
     ggml_tensor *         feat_snap = nullptr;
+    ggml_tensor *         meta_snap = nullptr;
     std::vector<int32_t>  tokens;
     std::vector<float>    last_logits;
     int32_t               last_tok = -1;
@@ -116,7 +121,14 @@ struct MuseGlimmerSnapshot {
     ggml_backend_buffer_t buf = nullptr;
 };
 
+constexpr int32_t kMuseSnapMetaVersion = 1;
+constexpr int     kMuseSnapMetaElems   = 6;  // {version, cur_pos, swa_rows, feat_rows, paged_layout, state_only}
+
 void free_muse_glimmer_snapshot(MuseGlimmerSnapshot & s);
+void write_muse_snap_meta(ggml_tensor * meta, int cur_pos, int swa_rows,
+                          int feat_rows, bool paged_layout, bool state_only);
+bool drop_muse_glimmer_snapshot_kv(MuseGlimmerSnapshot & snap,
+                                   const MuseGlimmerWeights & w);
 
 class MuseGlimmerDFlashTarget;
 class MuseGlimmerBatchEngine;
@@ -241,10 +253,16 @@ public:
                                              const DaemonIO & io) override;
 
     SnapshotRef snapshot_ref(int slot) const override;
+    OwnedSnapshot snapshot_detach(int slot) override;
+    OwnedSnapshot snapshot_take_displaced(int slot) override;
+    void snapshot_drop_displaced(int slot) override;
     bool snapshot_adopt(int slot, ggml_context * ctx,
                         ggml_backend_buffer_t buf, int cur_pos,
                         int32_t last_tok = -1) override;
     size_t snapshot_bytes_estimate(int tokens) const override;
+    size_t snapshot_state_bytes_estimate(int tokens) const override;
+    bool snapshot_drop_kv(int slot) override;
+    bool snapshot_state_only(int slot) const override;
     MemoryReport memory_report() const override;
 
     bool pflash_gives_candidate_scores() const override { return true; }
@@ -346,6 +364,8 @@ private:
 
     static constexpr int PREFIX_SLOTS = ModelBackend::kMaxSlots;
     MuseGlimmerSnapshot   snapshots_[PREFIX_SLOTS];
+    MuseGlimmerSnapshot   displaced_snapshots_[PREFIX_SLOTS];
+    uint64_t              next_snap_gen_ = 1;
     int                   live_slot_ = -1;
     std::vector<int32_t>  live_kv_tokens_;
     bool                  live_kv_valid_ = false;

@@ -37,6 +37,7 @@
 #include <cstdio>
 #include <csignal>
 #include <cstdlib>
+#include <cstring>
 #include <vector>
 
 namespace luce::common {
@@ -565,18 +566,138 @@ bool create_muse_glimmer_target_feat(ggml_backend_t backend, MuseGlimmerCache & 
     return true;
 }
 
+void write_muse_snap_meta(ggml_tensor * meta, int cur_pos, int swa_rows,
+                          int feat_rows, bool paged_layout, bool state_only) {
+    if (!meta) return;
+    const int32_t vals[kMuseSnapMetaElems] = {
+        kMuseSnapMetaVersion,
+        cur_pos,
+        swa_rows,
+        feat_rows,
+        paged_layout ? 1 : 0,
+        state_only ? 1 : 0,
+    };
+    const ggml_backend_buffer_t mb = meta->view_src ? meta->view_src->buffer : meta->buffer;
+    if (mb && ggml_backend_buffer_is_host(mb) && meta->data) {
+        std::memcpy(meta->data, vals, sizeof(vals));
+    } else {
+        ggml_backend_tensor_set(meta, vals, 0, sizeof(vals));
+    }
+}
+
 void free_muse_glimmer_snapshot(MuseGlimmerSnapshot & s) {
     if (s.buf) { ggml_backend_buffer_free(s.buf); s.buf = nullptr; }
     if (s.ctx) { ggml_free(s.ctx); s.ctx = nullptr; }
-    s.k_snap.clear();
-    s.v_snap.clear();
+    std::vector<ggml_tensor *>().swap(s.k_snap);
+    std::vector<ggml_tensor *>().swap(s.v_snap);
     s.feat_snap = nullptr;
+    s.meta_snap = nullptr;
     s.swa_rows = 0;
     s.feat_rows = 0;
-    s.tokens.clear();
-    s.last_logits.clear();
+    s.paged_layout = false;
+    s.state_only = false;
+    s.has_tokens = false;
+    s.generation = 0;
+    std::vector<int32_t>().swap(s.tokens);
+    std::vector<float>().swap(s.last_logits);
     s.last_tok = -1;
     s.cur_pos = 0;
+}
+
+bool drop_muse_glimmer_snapshot_kv(MuseGlimmerSnapshot & snap,
+                                   const MuseGlimmerWeights & w) {
+    if (!snap.ctx || !snap.buf || snap.cur_pos <= 0 || snap.state_only ||
+        !snap.meta_snap || (int)snap.k_snap.size() != w.n_layer ||
+        (int)snap.v_snap.size() != w.n_layer) {
+        return false;
+    }
+    const ggml_backend_buffer_type_t buft = ggml_backend_buffer_get_type(snap.buf);
+    if (!buft || !ggml_backend_buft_is_host(buft)) {
+        return false;
+    }
+    const int n_layer = w.n_layer;
+    ggml_init_params ip{};
+    ip.mem_size = ggml_tensor_overhead() * (size_t)(n_layer * 2 + 10) + 4096;
+    ip.no_alloc = true;
+    ggml_context * new_ctx = ggml_init(ip);
+    if (!new_ctx) return false;
+
+    std::vector<ggml_tensor *> new_k((size_t)n_layer, nullptr);
+    std::vector<ggml_tensor *> new_v((size_t)n_layer, nullptr);
+    for (int il = 0; il < n_layer; ++il) {
+        if (!snap.k_snap[il] || !snap.v_snap[il]) {
+            ggml_free(new_ctx);
+            return false;
+        }
+        const bool is_swa = (il < (int)w.layers.size()) ? w.layers[il].is_swa : (il % 4 != 3);
+        const int64_t rows = is_swa ? snap.k_snap[il]->ne[1] : 1;
+        if (snap.paged_layout) {
+            new_k[il] = ggml_new_tensor_3d(new_ctx, snap.k_snap[il]->type,
+                                           snap.k_snap[il]->ne[0], rows, snap.k_snap[il]->ne[2]);
+            new_v[il] = ggml_new_tensor_3d(new_ctx, snap.v_snap[il]->type,
+                                           snap.v_snap[il]->ne[0], rows, snap.v_snap[il]->ne[2]);
+        } else {
+            new_k[il] = ggml_new_tensor_2d(new_ctx, snap.k_snap[il]->type,
+                                           snap.k_snap[il]->ne[0], rows);
+            new_v[il] = ggml_new_tensor_2d(new_ctx, snap.v_snap[il]->type,
+                                           snap.v_snap[il]->ne[0], rows);
+        }
+        char name[64];
+        std::snprintf(name, sizeof(name), "snap_muse_k_%d", il);
+        ggml_set_name(new_k[il], name);
+        std::snprintf(name, sizeof(name), "snap_muse_v_%d", il);
+        ggml_set_name(new_v[il], name);
+    }
+    ggml_tensor * new_feat = nullptr;
+    if (snap.feat_snap) {
+        new_feat = ggml_new_tensor_2d(new_ctx, snap.feat_snap->type,
+                                      snap.feat_snap->ne[0], snap.feat_snap->ne[1]);
+        ggml_set_name(new_feat, "snap_muse_feat");
+    }
+    ggml_tensor * new_meta = ggml_new_tensor_1d(new_ctx, GGML_TYPE_I32, kMuseSnapMetaElems);
+    ggml_set_name(new_meta, "snap_muse_meta");
+
+    ggml_backend_buffer_t new_buf = ggml_backend_alloc_ctx_tensors_from_buft(new_ctx, buft);
+    if (!new_buf) {
+        ggml_free(new_ctx);
+        return false;
+    }
+    ggml_backend_buffer_clear(new_buf, 0);
+
+    for (int il = 0; il < n_layer; ++il) {
+        const bool is_swa = (il < (int)w.layers.size()) ? w.layers[il].is_swa : (il % 4 != 3);
+        if (!is_swa) continue;
+        std::memcpy(new_k[il]->data, snap.k_snap[il]->data, ggml_nbytes(snap.k_snap[il]));
+        std::memcpy(new_v[il]->data, snap.v_snap[il]->data, ggml_nbytes(snap.v_snap[il]));
+    }
+    if (new_feat && snap.feat_snap) {
+        std::memcpy(new_feat->data, snap.feat_snap->data, ggml_nbytes(snap.feat_snap));
+    }
+    write_muse_snap_meta(new_meta, snap.cur_pos, snap.swa_rows, snap.feat_rows,
+                         snap.paged_layout, /*state_only=*/true);
+
+    ggml_backend_buffer_free(snap.buf);
+    ggml_free(snap.ctx);
+    snap.ctx = new_ctx;
+    snap.buf = new_buf;
+    snap.k_snap = std::move(new_k);
+    snap.v_snap = std::move(new_v);
+    snap.feat_snap = new_feat;
+    snap.meta_snap = new_meta;
+    snap.state_only = true;
+    return true;
+}
+
+static OwnedSnapshot take_muse_glimmer_snapshot(MuseGlimmerSnapshot & snap) {
+    if (!snap.ctx || !snap.buf || snap.state_only || !ggml_backend_buffer_is_host(snap.buf)) {
+        free_muse_glimmer_snapshot(snap);
+        return {};
+    }
+    OwnedSnapshot out(snap.ctx, snap.buf, snap.cur_pos, snap.last_tok);
+    snap.ctx = nullptr;
+    snap.buf = nullptr;
+    free_muse_glimmer_snapshot(snap);
+    return out;
 }
 
 // ── Construction / destruction ─────────────────────────────────────────
@@ -1870,13 +1991,13 @@ bool MuseGlimmerBackend::do_decode(int committed, std::vector<int32_t> & out_tok
         next = budget.apply(next).token;
         forced_close = budget.forced_close();
         out_tokens.push_back(next);
-        if (live_kv_valid_) live_kv_tokens_.push_back(next);
         io.emit(next);
         cache_.last_tok = next;
         if (guard.observe(next, out_tokens, budget, committed, "Muse AR loop")) break;
         if (io.is_cancelled() || next == w_.eos_id || next == w_.eot_id || budget.remaining() <= 0) break;
         if (!embed_one(next, embed_buf) || !do_step(embed_buf.data(), 1, committed, logits)) return false;
         cache_.cur_pos = ++committed;
+        if (live_kv_valid_) live_kv_tokens_.push_back(next);
         last_logits_ = std::move(logits);
     }
     return true;
@@ -1982,7 +2103,6 @@ bool MuseGlimmerBackend::do_spec_decode(int committed, int32_t last_tok,
                 budget.arm_loop_close();
                 const int32_t tok = budget.apply(candidate).token;
                 out_tokens.push_back(tok);
-                if (live_kv_valid_) live_kv_tokens_.push_back(tok);
                 io.emit(tok);
                 cache_.last_tok = tok;
                 n_generated++;
@@ -1996,6 +2116,7 @@ bool MuseGlimmerBackend::do_spec_decode(int committed, int32_t last_tok,
                     draft_feature_mirror_sync_range(cache_.target_feat, cache_.target_feat_cap, feature_mirror_, committed, 1);
                 }
                 cache_.cur_pos = ++committed;
+                if (live_kv_valid_) live_kv_tokens_.push_back(tok);
                 last_logits_ = std::move(logits);
                 candidate = last_tok = sample_host_logits(last_logits_, w_.n_vocab, sampler_, out_tokens, sampler_rng_);
                 if (budget.settled()) break;
@@ -2192,7 +2313,14 @@ bool MuseGlimmerBackend::do_spec_decode(int committed, int32_t last_tok,
                 : draft_tok[(size_t)i];
             const int32_t tok = budget.apply(candidate).token;
             out_tokens.push_back(tok);
-            if (live_kv_valid_) live_kv_tokens_.push_back(tok);
+            if (live_kv_valid_) {
+                if (tok != candidate) {
+                    live_kv_valid_ = false;
+                    live_kv_tokens_.clear();
+                } else {
+                    live_kv_tokens_.push_back(tok);
+                }
+            }
             io.emit(tok);
             emitted++;
             bool closed_thinking = false;
@@ -2384,44 +2512,11 @@ GenerateResult MuseGlimmerBackend::restore_and_generate_impl(
         return result;
     }
 
-    int prefix_len = 0;
-    if (slot == live_slot_) {
-        if (cache_.cur_pos > (int)req.prompt.size()) return generate_impl(req, io);
-        live_slot_ = -1;
-        prefix_len = cache_.cur_pos;
-    } else {
-        snapshot_flush_deferred();
-        const auto & snap = snapshots_[slot];
-        if (snap.cur_pos > (int)req.prompt.size()) return generate_impl(req, io);
-        for (size_t si = 0; si < shards_.size(); ++si) {
-            const ShardState & sh = *shards_[si];
-            auto xfer = pinned_xfer_.scope(sh.backend);
-            for (int il = sh.layer_begin; il < sh.layer_end; ++il) {
-                if (!snap.k_snap[il] || !snap.v_snap[il]) continue;
-                const size_t bytes = (size_t)snap.k_snap[il]->ne[1] * cache_.k[il]->nb[1];
-                xfer.h2d(cache_.k[il], 0, snap.k_snap[il]->data, bytes);
-                xfer.h2d(cache_.v[il], 0, snap.v_snap[il]->data, bytes);
-            }
-            if (si + 1 == shards_.size() && snap.feat_snap && cache_.target_feat && snap.feat_rows > 0) {
-                transfer_feat_ring(xfer, cache_.target_feat, cache_.target_feat_cap,
-                                   snap.feat_snap->data, snap.cur_pos, snap.feat_rows, /*d2h=*/false);
-            }
-            xfer.finish();
-        }
-        draft_kv_reset(draft_kv_);
-        cache_.cur_pos = snap.cur_pos;
-        cache_.last_tok = snap.last_tok;
-        live_kv_tokens_ = snap.tokens;
-        live_kv_valid_ = ((int)live_kv_tokens_.size() == snap.cur_pos);
-        if (!snap.last_logits.empty()) last_logits_ = snap.last_logits;
-        prefix_len = snap.cur_pos;
-    }
-    result.restored_prefix_tokens = prefix_len;
-
     MuseGlimmerImageRows image_rows;
     const MuseGlimmerImageRows * images = nullptr;
     const MuseGlimmerImagePrompt * image_prompt = nullptr;
     std::vector<int32_t> image_key;
+    const int cand_prefix = (slot == live_slot_) ? cache_.cur_pos : snapshots_[slot].cur_pos;
     if (req.images) {
         image_prompt = dynamic_cast<const MuseGlimmerImagePrompt *>(req.images.get());
         if (!image_prompt || !image_prompt->matches(req.prompt)) {
@@ -2433,12 +2528,106 @@ GenerateResult MuseGlimmerBackend::restore_and_generate_impl(
             result.fail(GenerateErrorCode::BackendSpecific, "image payload cache key is empty");
             return result;
         }
-        if (image_prompt->splits_image(prefix_len) ||
-            (prefix_len == (int)req.prompt.size() && prefix_len > 0 &&
-             image_prompt->has_image_from(prefix_len - 1))) {
+        if (image_prompt->splits_image(cand_prefix) ||
+            (cand_prefix == (int)req.prompt.size() && cand_prefix > 0 &&
+             image_prompt->has_image_from(cand_prefix - 1))) {
             return generate_impl(req, io);
         }
     }
+
+    int prefix_len = 0;
+    if (slot == live_slot_) {
+        if (cache_.cur_pos > (int)req.prompt.size()) return generate_impl(req, io);
+        prefix_len = cache_.cur_pos;
+    } else {
+        snapshot_flush_deferred();
+        const auto & snap = snapshots_[slot];
+        if (snap.cur_pos > (int)req.prompt.size()) return generate_impl(req, io);
+        if (snap.paged_layout || !snap.ctx || !snap.buf) {
+            result.fail(GenerateErrorCode::InvalidSnapshotSlot);
+            out_io.emit(-1);
+            return result;
+        }
+        const MuseGlimmerSnapshot * kv_source = &snap;
+        if (snap.state_only) {
+            const int kv_slot = req.restore_kv_slot;
+            if (kv_slot < 0 || kv_slot >= PREFIX_SLOTS || kv_slot == slot || kv_slot == live_slot_) {
+                result.fail(GenerateErrorCode::InvalidSnapshotSlot,
+                            "state-only snapshot missing restore_kv_slot");
+                out_io.emit(-1);
+                return result;
+            }
+            const auto & cand = snapshots_[kv_slot];
+            if (!cand.ctx || !cand.buf || cand.paged_layout || cand.state_only ||
+                cand.cur_pos < snap.cur_pos) {
+                result.fail(GenerateErrorCode::InvalidSnapshotSlot,
+                            "state-only snapshot kv source invalid");
+                out_io.emit(-1);
+                return result;
+            }
+            kv_source = &cand;
+        }
+        const int swa_cap = cache_.swa_cap > 0 ? cache_.swa_cap : cache_.max_ctx;
+        for (int il = 0; il < cache_.n_layer; ++il) {
+            const bool is_swa = (il < (int)w_.layers.size()) ? w_.layers[il].is_swa : (il % 4 != 3);
+            const auto & src = is_swa ? snap : *kv_source;
+            const int need_rows = is_swa ? snap.swa_rows : snap.cur_pos;
+            if (il >= (int)src.k_snap.size() || il >= (int)src.v_snap.size() ||
+                !src.k_snap[il] || !src.v_snap[il] ||
+                src.k_snap[il]->type != cache_.k[il]->type ||
+                src.v_snap[il]->type != cache_.v[il]->type ||
+                src.k_snap[il]->ne[1] < need_rows ||
+                src.v_snap[il]->ne[1] < need_rows) {
+                result.fail(GenerateErrorCode::InvalidSnapshotSlot,
+                            "snapshot layer tensor mismatch");
+                out_io.emit(-1);
+                return result;
+            }
+        }
+        for (size_t si = 0; si < shards_.size(); ++si) {
+            const ShardState & sh = *shards_[si];
+            auto xfer = pinned_xfer_.scope(sh.backend);
+            for (int il = sh.layer_begin; il < sh.layer_end; ++il) {
+                const bool is_swa = (il < (int)w_.layers.size()) ? w_.layers[il].is_swa : (il % 4 != 3);
+                const size_t row_bytes = cache_.k[il]->nb[1];
+                if (is_swa) {
+                    const int swa_rows = snap.swa_rows;
+                    const int win_start = snap.cur_pos - swa_rows;
+                    int done = 0;
+                    while (done < swa_rows) {
+                        const int ring_pos = (win_start + done) % swa_cap;
+                        const int seg = std::min(swa_rows - done, swa_cap - ring_pos);
+                        const size_t dev_off = (size_t)ring_pos * row_bytes;
+                        const size_t src_off = (size_t)done * row_bytes;
+                        const size_t seg_bytes = (size_t)seg * row_bytes;
+                        xfer.h2d(cache_.k[il], dev_off,
+                                 (const uint8_t *)snap.k_snap[il]->data + src_off, seg_bytes);
+                        xfer.h2d(cache_.v[il], dev_off,
+                                 (const uint8_t *)snap.v_snap[il]->data + src_off, seg_bytes);
+                        done += seg;
+                    }
+                } else {
+                    const size_t bytes = (size_t)snap.cur_pos * row_bytes;
+                    xfer.h2d(cache_.k[il], 0, kv_source->k_snap[il]->data, bytes);
+                    xfer.h2d(cache_.v[il], 0, kv_source->v_snap[il]->data, bytes);
+                }
+            }
+            if (si + 1 == shards_.size() && snap.feat_snap && cache_.target_feat && snap.feat_rows > 0) {
+                transfer_feat_ring(xfer, cache_.target_feat, cache_.target_feat_cap,
+                                   snap.feat_snap->data, snap.cur_pos, snap.feat_rows, /*d2h=*/false);
+            }
+            xfer.finish();
+        }
+        draft_kv_reset(draft_kv_);
+        cache_.cur_pos = snap.cur_pos;
+        cache_.last_tok = snap.last_tok;
+        live_kv_tokens_ = snap.tokens;
+        live_kv_valid_ = (snap.has_tokens && (int)live_kv_tokens_.size() == snap.cur_pos);
+        if (!snap.last_logits.empty()) last_logits_ = snap.last_logits;
+        else last_logits_.clear();
+        prefix_len = snap.cur_pos;
+    }
+    result.restored_prefix_tokens = prefix_len;
 
     const int snap_slot = (image_prompt && image_prompt->splits_image(req.snap_pos)) ? -1 : req.snap_slot;
     if (snap_slot >= 0 && req.snap_pos == prefix_len && snapshot_save(snap_slot)) {
@@ -2456,6 +2645,8 @@ GenerateResult MuseGlimmerBackend::restore_and_generate_impl(
         }
         images = &image_rows;
     }
+
+    if (slot == live_slot_) live_slot_ = -1;
 
     if (prefix_len < (int)req.prompt.size()) {
         std::vector<int32_t> remaining(req.prompt.begin() + prefix_len, req.prompt.end());
@@ -2490,8 +2681,7 @@ GenerateResult MuseGlimmerBackend::restore_and_generate_impl(
 bool MuseGlimmerBackend::snapshot_save(int slot) {
     if (parked_) return false;
     if (slot < 0 || slot >= PREFIX_SLOTS) return false;
-    if (live_slot_ == slot) live_slot_ = -1;
-    else if (live_slot_ >= 0) snapshot_flush_deferred();
+    if (live_slot_ >= 0 && live_slot_ != slot) snapshot_flush_deferred();
 
     const int snap_pos = cache_.cur_pos;
     if (snap_pos <= 0 || snap_pos > cache_.max_ctx) return false;
@@ -2501,97 +2691,129 @@ bool MuseGlimmerBackend::snapshot_save(int slot) {
         for (int a = 0; a < PREFIX_SLOTS; ++a) {
             if (a == slot) continue;
             const auto & cand = snapshots_[a];
-            if (!cand.ctx || !cand.buf || cand.cur_pos <= 0 || cand.cur_pos > snap_pos) continue;
+            if (!cand.ctx || !cand.buf || cand.paged_layout || cand.state_only ||
+                !cand.has_tokens || cand.cur_pos <= 0 || cand.cur_pos > snap_pos) continue;
             if ((int)cand.tokens.size() != cand.cur_pos) continue;
             if (!std::equal(cand.tokens.begin(), cand.tokens.end(), live_kv_tokens_.begin())) continue;
             if (!anc || cand.cur_pos > anc->cur_pos) anc = &cand;
         }
     }
 
-    snapshot_free(slot);
-
-    auto & snap = snapshots_[slot];
+    MuseGlimmerSnapshot tmp;
     const int n_layer = cache_.n_layer;
     const int D = w_.head_dim;
     const int Hk = w_.n_head_kv;
 
     ggml_init_params ip{};
-    ip.mem_size = ggml_tensor_overhead() * (size_t)(n_layer * 2 + 10) + 4096;
+    ip.mem_size = ggml_tensor_overhead() * (size_t)(n_layer * 2 + 12) + 4096;
     ip.no_alloc = true;
-    snap.ctx = ggml_init(ip);
-    if (!snap.ctx) return false;
+    tmp.ctx = ggml_init(ip);
+    if (!tmp.ctx) return false;
 
     const int swa_cap = cache_.swa_cap > 0 ? cache_.swa_cap : cache_.max_ctx;
-    snap.swa_rows = std::min(snap_pos, swa_cap);
-    snap.feat_rows = cache_.target_feat ? std::min(snap_pos, cache_.target_feat_cap) : 0;
-    snap.k_snap.resize(n_layer);
-    snap.v_snap.resize(n_layer);
+    tmp.swa_rows = w_.swa_window > 0
+        ? std::min({snap_pos, w_.swa_window, swa_cap})
+        : std::min(snap_pos, swa_cap);
+    tmp.feat_rows = cache_.target_feat ? std::min(snap_pos, cache_.target_feat_cap) : 0;
+    tmp.k_snap.resize((size_t)n_layer, nullptr);
+    tmp.v_snap.resize((size_t)n_layer, nullptr);
     for (int il = 0; il < n_layer; ++il) {
         const bool is_swa = (il < (int)w_.layers.size()) ? w_.layers[il].is_swa : (il % 4 != 3);
-        const int rows = is_swa ? snap.swa_rows : snap_pos;
-        snap.k_snap[il] = ggml_new_tensor_2d(snap.ctx, cache_.k[il]->type, D * Hk, rows);
-        snap.v_snap[il] = ggml_new_tensor_2d(snap.ctx, cache_.v[il]->type, D * Hk, rows);
+        const int rows = std::max(1, is_swa ? tmp.swa_rows : snap_pos);
+        tmp.k_snap[il] = ggml_new_tensor_2d(tmp.ctx, cache_.k[il]->type, (int64_t)D * (int64_t)Hk, rows);
+        tmp.v_snap[il] = ggml_new_tensor_2d(tmp.ctx, cache_.v[il]->type, (int64_t)D * (int64_t)Hk, rows);
         char name[64];
         std::snprintf(name, sizeof(name), "snap_muse_k_%d", il);
-        ggml_set_name(snap.k_snap[il], name);
+        ggml_set_name(tmp.k_snap[il], name);
         std::snprintf(name, sizeof(name), "snap_muse_v_%d", il);
-        ggml_set_name(snap.v_snap[il], name);
+        ggml_set_name(tmp.v_snap[il], name);
     }
-    if (cache_.target_feat && snap.feat_rows > 0) {
-        snap.feat_snap = ggml_new_tensor_2d(snap.ctx, cache_.target_feat->type,
-                                            cache_.target_feat->ne[0], snap.feat_rows);
-        ggml_set_name(snap.feat_snap, "snap_muse_feat");
+    if (cache_.target_feat) {
+        tmp.feat_snap = ggml_new_tensor_2d(tmp.ctx, cache_.target_feat->type,
+                                           cache_.target_feat->ne[0],
+                                           std::max(1, tmp.feat_rows));
+        ggml_set_name(tmp.feat_snap, "snap_muse_feat");
     }
-    snap.buf = ggml_backend_alloc_ctx_tensors(snap.ctx, snap_backend_ ? snap_backend_ : backend_);
-    if (!snap.buf) {
-        ggml_free(snap.ctx);
-        snap.ctx = nullptr;
-        snap.k_snap.clear();
-        snap.v_snap.clear();
-        snap.feat_snap = nullptr;
+    tmp.meta_snap = ggml_new_tensor_1d(tmp.ctx, GGML_TYPE_I32, kMuseSnapMetaElems);
+    ggml_set_name(tmp.meta_snap, "snap_muse_meta");
+
+    tmp.buf = ggml_backend_alloc_ctx_tensors(tmp.ctx, snap_backend_ ? snap_backend_ : backend_);
+    if (!tmp.buf) {
+        free_muse_glimmer_snapshot(tmp);
         return false;
     }
+    ggml_backend_buffer_clear(tmp.buf, 0);
 
+    const bool host_dst = ggml_backend_buffer_is_host(tmp.buf);
+    const bool host_anc = anc && anc->buf && ggml_backend_buffer_is_host(anc->buf);
     for (size_t si = 0; si < shards_.size(); ++si) {
         const ShardState & sh = *shards_[si];
         const bool is_last = (si + 1 == shards_.size());
         auto xfer = pinned_xfer_.scope(sh.backend);
         for (int il = sh.layer_begin; il < sh.layer_end; ++il) {
             const bool is_swa = (il < (int)w_.layers.size()) ? w_.layers[il].is_swa : (il % 4 != 3);
-            const int rows = (int)snap.k_snap[il]->ne[1];
             const size_t row_bytes = cache_.k[il]->nb[1];
-            int anc_rows = 0;
-            if (!is_swa && anc && il < (int)anc->k_snap.size() &&
-                anc->k_snap[il] && anc->v_snap[il] &&
-                anc->k_snap[il]->type == cache_.k[il]->type &&
-                anc->cur_pos > 0 && anc->cur_pos <= rows) {
-                anc_rows = anc->cur_pos;
-                const size_t anc_bytes = (size_t)anc_rows * row_bytes;
-                std::memcpy(snap.k_snap[il]->data, anc->k_snap[il]->data, anc_bytes);
-                std::memcpy(snap.v_snap[il]->data, anc->v_snap[il]->data, anc_bytes);
-            }
-            const int delta_rows = rows - anc_rows;
-            if (delta_rows > 0) {
-                const size_t off = (size_t)anc_rows * row_bytes;
-                const size_t delta_bytes = (size_t)delta_rows * row_bytes;
-                xfer.d2h(cache_.k[il], off, (uint8_t *)snap.k_snap[il]->data + off, delta_bytes);
-                xfer.d2h(cache_.v[il], off, (uint8_t *)snap.v_snap[il]->data + off, delta_bytes);
+            if (is_swa) {
+                const int swa_rows = tmp.swa_rows;
+                const int win_start = snap_pos - swa_rows;
+                int done = 0;
+                while (done < swa_rows) {
+                    const int ring_pos = (win_start + done) % swa_cap;
+                    const int seg = std::min(swa_rows - done, swa_cap - ring_pos);
+                    const size_t dev_off = (size_t)ring_pos * row_bytes;
+                    const size_t dst_off = (size_t)done * row_bytes;
+                    const size_t seg_bytes = (size_t)seg * row_bytes;
+                    xfer.d2h(cache_.k[il], dev_off, (uint8_t *)tmp.k_snap[il]->data + dst_off, seg_bytes);
+                    xfer.d2h(cache_.v[il], dev_off, (uint8_t *)tmp.v_snap[il]->data + dst_off, seg_bytes);
+                    done += seg;
+                }
+            } else {
+                int anc_rows = 0;
+                if (host_dst && host_anc && il < (int)anc->k_snap.size() &&
+                    anc->k_snap[il] && anc->v_snap[il] &&
+                    anc->k_snap[il]->type == cache_.k[il]->type &&
+                    anc->v_snap[il]->type == cache_.v[il]->type &&
+                    anc->k_snap[il]->ne[1] >= anc->cur_pos &&
+                    anc->cur_pos > 0 && anc->cur_pos <= snap_pos) {
+                    anc_rows = anc->cur_pos;
+                    const size_t anc_bytes = (size_t)anc_rows * row_bytes;
+                    std::memcpy(tmp.k_snap[il]->data, anc->k_snap[il]->data, anc_bytes);
+                    std::memcpy(tmp.v_snap[il]->data, anc->v_snap[il]->data, anc_bytes);
+                }
+                const int delta_rows = snap_pos - anc_rows;
+                if (delta_rows > 0) {
+                    const size_t off = (size_t)anc_rows * row_bytes;
+                    const size_t delta_bytes = (size_t)delta_rows * row_bytes;
+                    xfer.d2h(cache_.k[il], off, (uint8_t *)tmp.k_snap[il]->data + off, delta_bytes);
+                    xfer.d2h(cache_.v[il], off, (uint8_t *)tmp.v_snap[il]->data + off, delta_bytes);
+                }
             }
         }
-        if (is_last && snap.feat_snap && cache_.target_feat && snap.feat_rows > 0) {
+        if (is_last && tmp.feat_snap && cache_.target_feat && tmp.feat_rows > 0) {
             transfer_feat_ring(xfer, cache_.target_feat, cache_.target_feat_cap,
-                               snap.feat_snap->data, snap_pos, snap.feat_rows, /*d2h=*/true);
+                               tmp.feat_snap->data, snap_pos, tmp.feat_rows, /*d2h=*/true);
         }
         xfer.finish();
     }
-    snap.cur_pos = snap_pos;
+    write_muse_snap_meta(tmp.meta_snap, snap_pos, tmp.swa_rows, tmp.feat_rows,
+                         /*paged_layout=*/false, /*state_only=*/false);
+    tmp.cur_pos = snap_pos;
+    tmp.paged_layout = false;
+    tmp.state_only = false;
     if (live_kv_valid_ && (int)live_kv_tokens_.size() >= snap_pos) {
-        snap.tokens.assign(live_kv_tokens_.begin(), live_kv_tokens_.begin() + snap_pos);
+        tmp.tokens.assign(live_kv_tokens_.begin(), live_kv_tokens_.begin() + snap_pos);
     }
+    tmp.has_tokens = !tmp.tokens.empty();
     if (snap_pos == cache_.cur_pos) {
-        snap.last_logits = last_logits_;
+        tmp.last_logits = last_logits_;
     }
-    snap.last_tok = cache_.last_tok;
+    tmp.last_tok = cache_.last_tok;
+    tmp.generation = ++next_snap_gen_;
+
+    if (live_slot_ == slot) live_slot_ = -1;
+    if (batch_engine_) batch_engine_->on_snapshot_changed(slot);
+    free_muse_glimmer_snapshot(snapshots_[slot]);
+    snapshots_[slot] = std::move(tmp);
     return true;
 }
 
@@ -2611,20 +2833,72 @@ void MuseGlimmerBackend::snapshot_flush_deferred() {
 }
 
 size_t MuseGlimmerBackend::snapshot_bytes_estimate(int tokens) const {
-    const int64_t clamped = std::max<int64_t>(0, std::min<int64_t>(tokens, cache_.max_ctx));
-    const int64_t swa_rows = std::min<int64_t>(clamped, cache_.swa_cap > 0 ? cache_.swa_cap : cache_.max_ctx);
-    size_t total = 0;
-    for (int il = 0; il < cache_.n_layer; ++il) {
+    const bool paged = paged_cache_.active;
+    const int max_ctx = paged ? paged_cache_.max_ctx : cache_.max_ctx;
+    const int n_layer = paged ? paged_cache_.n_layer : cache_.n_layer;
+    if (max_ctx <= 0 || n_layer <= 0 || tokens <= 0) return 0;
+    const int64_t clamped = std::max<int64_t>(0, std::min<int64_t>(tokens, max_ctx));
+    const int swa_cap = paged ? paged_cache_.swa_ring_tokens : (cache_.swa_cap > 0 ? cache_.swa_cap : max_ctx);
+    const int64_t swa_rows = w_.swa_window > 0
+        ? std::min<int64_t>(clamped, std::min(w_.swa_window, swa_cap))
+        : std::min<int64_t>(clamped, swa_cap);
+    size_t total = (size_t)kMuseSnapMetaElems * sizeof(int32_t);
+    for (int il = 0; il < n_layer; ++il) {
         const bool is_swa = (il < (int)w_.layers.size()) ? w_.layers[il].is_swa : (il % 4 != 3);
-        const ggml_type t = (!cache_.k.empty() && cache_.k[il]) ? cache_.k[il]->type : w_.compute_type;
-        const size_t row_bytes = ggml_row_size(t, (int64_t)w_.head_dim * w_.n_head_kv);
-        total += 2 * row_bytes * (size_t)(is_swa ? swa_rows : clamped);
+        const auto & kv_k = paged ? paged_cache_.k : cache_.k;
+        const auto & kv_v = paged ? paged_cache_.v : cache_.v;
+        const ggml_type tk = (il < (int)kv_k.size() && kv_k[il]) ? kv_k[il]->type : w_.compute_type;
+        const ggml_type tv = (il < (int)kv_v.size() && kv_v[il]) ? kv_v[il]->type : tk;
+        const size_t rb_k = ggml_row_size(tk, (int64_t)w_.head_dim * w_.n_head_kv);
+        const size_t rb_v = ggml_row_size(tv, (int64_t)w_.head_dim * w_.n_head_kv);
+        total += (rb_k + rb_v) * (size_t)std::max<int64_t>(1, is_swa ? swa_rows : clamped);
     }
-    if (cache_.target_feat && cache_.target_feat_cap > 0) {
-        const int64_t feat_rows = std::min<int64_t>(clamped, cache_.target_feat_cap);
+    if (!paged && cache_.target_feat && cache_.target_feat_cap > 0) {
+        const int64_t feat_rows = std::max<int64_t>(1, std::min<int64_t>(clamped, cache_.target_feat_cap));
         total += (size_t)feat_rows * cache_.target_feat->nb[1];
     }
     return total;
+}
+
+size_t MuseGlimmerBackend::snapshot_state_bytes_estimate(int tokens) const {
+    const bool paged = paged_cache_.active;
+    const int max_ctx = paged ? paged_cache_.max_ctx : cache_.max_ctx;
+    const int n_layer = paged ? paged_cache_.n_layer : cache_.n_layer;
+    if (max_ctx <= 0 || n_layer <= 0 || tokens <= 0) return 0;
+    const int64_t clamped = std::max<int64_t>(0, std::min<int64_t>(tokens, max_ctx));
+    const int swa_cap = paged ? paged_cache_.swa_ring_tokens : (cache_.swa_cap > 0 ? cache_.swa_cap : max_ctx);
+    const int64_t swa_rows = w_.swa_window > 0
+        ? std::min<int64_t>(clamped, std::min(w_.swa_window, swa_cap))
+        : std::min<int64_t>(clamped, swa_cap);
+    size_t total = (size_t)kMuseSnapMetaElems * sizeof(int32_t);
+    for (int il = 0; il < n_layer; ++il) {
+        const bool is_swa = (il < (int)w_.layers.size()) ? w_.layers[il].is_swa : (il % 4 != 3);
+        const auto & kv_k = paged ? paged_cache_.k : cache_.k;
+        const auto & kv_v = paged ? paged_cache_.v : cache_.v;
+        const ggml_type tk = (il < (int)kv_k.size() && kv_k[il]) ? kv_k[il]->type : w_.compute_type;
+        const ggml_type tv = (il < (int)kv_v.size() && kv_v[il]) ? kv_v[il]->type : tk;
+        const size_t rb_k = ggml_row_size(tk, (int64_t)w_.head_dim * w_.n_head_kv);
+        const size_t rb_v = ggml_row_size(tv, (int64_t)w_.head_dim * w_.n_head_kv);
+        total += (rb_k + rb_v) * (size_t)std::max<int64_t>(1, is_swa ? swa_rows : 1);
+    }
+    if (!paged && cache_.target_feat && cache_.target_feat_cap > 0) {
+        const int64_t feat_rows = std::max<int64_t>(1, std::min<int64_t>(clamped, cache_.target_feat_cap));
+        total += (size_t)feat_rows * cache_.target_feat->nb[1];
+    }
+    return total;
+}
+
+bool MuseGlimmerBackend::snapshot_drop_kv(int slot) {
+    if (slot < 0 || slot >= PREFIX_SLOTS) return false;
+    if (slot == live_slot_) snapshot_flush_deferred();
+    if (!drop_muse_glimmer_snapshot_kv(snapshots_[slot], w_)) return false;
+    if (batch_engine_) batch_engine_->on_snapshot_changed(slot);
+    return true;
+}
+
+bool MuseGlimmerBackend::snapshot_state_only(int slot) const {
+    return slot >= 0 && slot < PREFIX_SLOTS && slot != live_slot_ &&
+           snapshots_[slot].ctx != nullptr && snapshots_[slot].state_only;
 }
 
 ModelBackend::MemoryReport MuseGlimmerBackend::memory_report() const {
@@ -2666,6 +2940,16 @@ ModelBackend::MemoryReport MuseGlimmerBackend::memory_report() const {
         report.cache.other_bytes = allocated > named ? allocated - named : 0;
         if (paged_cache_.active && batch_engine_) {
             report.cache.host_state_bytes += batch_engine_->offload_host_bytes();
+            batch_engine_->append_live_slots(report.cache.slots);
+        }
+        for (int slot = 0; slot < PREFIX_SLOTS; ++slot) {
+            const auto & d = displaced_snapshots_[slot];
+            if (d.buf) {
+                report.cache.host_state_bytes += ggml_backend_buffer_get_size(d.buf);
+            }
+            report.cache.host_state_bytes +=
+                (uint64_t)(d.tokens.capacity() * sizeof(int32_t)) +
+                (uint64_t)(d.last_logits.capacity() * sizeof(float));
         }
         report.cache.host_state_bytes +=
             pinned_xfer_.allocated_bytes() +
@@ -2674,7 +2958,12 @@ ModelBackend::MemoryReport MuseGlimmerBackend::memory_report() const {
     }
 
     for (int slot = 0; slot < PREFIX_SLOTS; ++slot) {
-        if (slot == live_slot_) continue;
+        if (slot == live_slot_) {
+            if (!paged_cache_.active) {
+                report.snapshots.push_back({slot, cache_.cur_pos, 0, false, 0, 0});
+            }
+            continue;
+        }
         const auto & snap = snapshots_[slot];
         if (!snap.ctx || !snap.buf) continue;
         const uint64_t host_copy_bytes =
@@ -2683,13 +2972,14 @@ ModelBackend::MemoryReport MuseGlimmerBackend::memory_report() const {
         report.snapshots.push_back({slot, snap.cur_pos,
                                     ggml_backend_buffer_get_size(snap.buf),
                                     ggml_backend_buffer_is_host(snap.buf),
-                                    host_copy_bytes});
+                                    host_copy_bytes, -1});
     }
     return report;
 }
 
 void MuseGlimmerBackend::snapshot_free(int slot) {
     if (slot < 0 || slot >= PREFIX_SLOTS) return;
+    if (batch_engine_) batch_engine_->on_snapshot_changed(slot);
     if (slot == live_slot_) live_slot_ = -1;
     free_muse_glimmer_snapshot(snapshots_[slot]);
 }
@@ -2707,30 +2997,162 @@ int MuseGlimmerBackend::snapshot_cur_pos(int slot) const {
 
 ModelBackend::SnapshotRef MuseGlimmerBackend::snapshot_ref(int slot) const {
     ModelBackend::SnapshotRef ref;
-    if (slot < 0 || slot >= PREFIX_SLOTS || slot == live_slot_ || !snapshots_[slot].ctx) return ref;
-    ref.ctx = snapshots_[slot].ctx;
-    ref.buf = snapshots_[slot].buf;
-    ref.cur_pos = snapshots_[slot].cur_pos;
+    if (slot < 0 || slot >= PREFIX_SLOTS || slot == live_slot_) return ref;
+    const auto & snap = snapshots_[slot];
+    if (!snap.ctx || !snap.buf) return ref;
+    ref.ctx = snap.ctx;
+    ref.buf = snap.buf;
+    ref.cur_pos = snap.cur_pos;
+    ref.last_tok = snap.last_tok;
+    ref.pooled = snap.state_only;
     return ref;
+}
+
+OwnedSnapshot MuseGlimmerBackend::snapshot_detach(int slot) {
+    if (slot < 0 || slot >= PREFIX_SLOTS) return {};
+    if (slot == live_slot_) snapshot_flush_deferred();
+    auto & snap = snapshots_[slot];
+    if (!snap.ctx || !snap.buf || snap.state_only) {
+        snapshot_free(slot);
+        return {};
+    }
+    if (ggml_backend_buffer_is_host(snap.buf)) {
+        OwnedSnapshot out(snap.ctx, snap.buf, snap.cur_pos, snap.last_tok);
+        snap.ctx = nullptr;
+        snap.buf = nullptr;
+        snapshot_free(slot);
+        return out;
+    }
+    return ModelBackend::snapshot_detach(slot);
+}
+
+OwnedSnapshot MuseGlimmerBackend::snapshot_take_displaced(int slot) {
+    if (slot < 0 || slot >= PREFIX_SLOTS) return {};
+    return take_muse_glimmer_snapshot(displaced_snapshots_[slot]);
+}
+
+void MuseGlimmerBackend::snapshot_drop_displaced(int slot) {
+    if (slot < 0 || slot >= PREFIX_SLOTS) return;
+    free_muse_glimmer_snapshot(displaced_snapshots_[slot]);
 }
 
 bool MuseGlimmerBackend::snapshot_adopt(int slot, ggml_context * ctx,
                                          ggml_backend_buffer_t buf, int cur_pos,
                                          int32_t last_tok) {
-    if (slot < 0 || slot >= PREFIX_SLOTS) return false;
-    free_muse_glimmer_snapshot(snapshots_[slot]);
-    auto & snap = snapshots_[slot];
-    snap.ctx = ctx;
-    snap.buf = buf;
-    snap.cur_pos = cur_pos;
-    const int n_layer = cache_.n_layer;
-    snap.k_snap.resize(n_layer);
-    snap.v_snap.resize(n_layer);
-    for (int il = 0; il < n_layer; ++il) {
-        snap.k_snap[il] = nullptr;
-        snap.v_snap[il] = nullptr;
+    if (slot < 0 || slot >= PREFIX_SLOTS || !ctx || !buf ||
+        !ggml_backend_buffer_is_host(buf) || cur_pos <= 0) return false;
+    const bool paged = paged_cache_.active;
+    const int active_max_ctx = paged ? paged_cache_.max_ctx : cache_.max_ctx;
+    const int active_n_layer = paged ? paged_cache_.n_layer : cache_.n_layer;
+    if (active_max_ctx <= 0 || active_n_layer <= 0 || cur_pos > active_max_ctx) return false;
+
+    const int expected_tensors = 1 + active_n_layer * 2 +
+        (!paged && cache_.target_feat != nullptr ? 1 : 0);
+    int actual_tensors = 0;
+    for (ggml_tensor * t = ggml_get_first_tensor(ctx); t; t = ggml_get_next_tensor(ctx, t)) {
+        if (!t->data || !t->buffer || !ggml_is_contiguous(t)) return false;
+        ++actual_tensors;
     }
-    cache_.last_tok = last_tok;
+    if (actual_tensors != expected_tensors) return false;
+
+    ggml_tensor * meta = ggml_get_tensor(ctx, "snap_muse_meta");
+    if (!meta || meta->type != GGML_TYPE_I32 ||
+        meta->ne[0] != kMuseSnapMetaElems || meta->ne[1] != 1 ||
+        meta->ne[2] != 1 || meta->ne[3] != 1 ||
+        !meta->data || !meta->buffer || !ggml_is_contiguous(meta)) {
+        return false;
+    }
+    int32_t meta_vals[kMuseSnapMetaElems] = {};
+    ggml_backend_tensor_get(meta, meta_vals, 0, sizeof(meta_vals));
+    const int32_t version      = meta_vals[0];
+    const int32_t meta_cur_pos = meta_vals[1];
+    const int32_t meta_swa     = meta_vals[2];
+    const int32_t meta_feat    = meta_vals[3];
+    const int32_t meta_paged   = meta_vals[4];
+    const int32_t meta_state   = meta_vals[5];
+
+    const int swa_cap = paged ? paged_cache_.swa_ring_tokens : (cache_.swa_cap > 0 ? cache_.swa_cap : cache_.max_ctx);
+    const int expected_swa = w_.swa_window > 0
+        ? std::min({cur_pos, w_.swa_window, swa_cap})
+        : std::min(cur_pos, swa_cap);
+    if (version != kMuseSnapMetaVersion ||
+        meta_cur_pos != cur_pos ||
+        meta_swa != expected_swa ||
+        meta_paged != (paged ? 1 : 0) ||
+        meta_state != 0) {
+        return false;
+    }
+    if (paged) {
+        if (meta_feat != 0) return false;
+    } else if (cache_.target_feat != nullptr) {
+        const int max_feat = std::min(cur_pos, cache_.target_feat_cap);
+        if (meta_feat != max_feat) return false;
+    } else if (meta_feat != 0) {
+        return false;
+    }
+
+    const int D = w_.head_dim;
+    const int Hk = w_.n_head_kv;
+    const auto & kv_k = paged ? paged_cache_.k : cache_.k;
+    const auto & kv_v = paged ? paged_cache_.v : cache_.v;
+
+    MuseGlimmerSnapshot adopted;
+    adopted.k_snap.assign((size_t)active_n_layer, nullptr);
+    adopted.v_snap.assign((size_t)active_n_layer, nullptr);
+    for (int il = 0; il < active_n_layer; ++il) {
+        if (il >= (int)kv_k.size() || il >= (int)kv_v.size() || !kv_k[il] || !kv_v[il]) {
+            return false;
+        }
+        char name_k[64], name_v[64];
+        std::snprintf(name_k, sizeof(name_k), "snap_muse_k_%d", il);
+        std::snprintf(name_v, sizeof(name_v), "snap_muse_v_%d", il);
+        ggml_tensor * tk = ggml_get_tensor(ctx, name_k);
+        ggml_tensor * tv = ggml_get_tensor(ctx, name_v);
+        if (!tk || !tv || !tk->data || !tv->data ||
+            tk->type != kv_k[il]->type || tv->type != kv_v[il]->type ||
+            !ggml_is_contiguous(tk) || !ggml_is_contiguous(tv)) {
+            return false;
+        }
+        const bool is_swa = (il < (int)w_.layers.size()) ? w_.layers[il].is_swa : (il % 4 != 3);
+        const int64_t expected_rows = std::max(1, is_swa ? meta_swa : cur_pos);
+        const int64_t expected_ne0 = paged ? (int64_t)D : (int64_t)D * Hk;
+        const int64_t expected_ne2 = paged ? (int64_t)Hk : 1;
+        if (tk->ne[0] != expected_ne0 || tk->ne[1] != expected_rows ||
+            tk->ne[2] != expected_ne2 || tk->ne[3] != 1 ||
+            tv->ne[0] != expected_ne0 || tv->ne[1] != expected_rows ||
+            tv->ne[2] != expected_ne2 || tv->ne[3] != 1) {
+            return false;
+        }
+        adopted.k_snap[il] = tk;
+        adopted.v_snap[il] = tv;
+    }
+    if (!paged && cache_.target_feat != nullptr) {
+        ggml_tensor * tf = ggml_get_tensor(ctx, "snap_muse_feat");
+        if (!tf || !tf->data || tf->type != cache_.target_feat->type ||
+            !ggml_is_contiguous(tf) ||
+            tf->ne[0] != cache_.target_feat->ne[0] ||
+            tf->ne[1] != std::max(1, meta_feat) ||
+            tf->ne[2] != 1 || tf->ne[3] != 1) {
+            return false;
+        }
+        adopted.feat_snap = tf;
+    }
+    adopted.ctx = ctx;
+    adopted.buf = buf;
+    adopted.meta_snap = meta;
+    adopted.cur_pos = cur_pos;
+    adopted.swa_rows = meta_swa;
+    adopted.feat_rows = meta_feat;
+    adopted.paged_layout = paged;
+    adopted.state_only = false;
+    adopted.last_tok = last_tok;
+    adopted.has_tokens = false;
+    adopted.generation = ++next_snap_gen_;
+
+    if (slot == live_slot_) live_slot_ = -1;
+    if (batch_engine_) batch_engine_->on_snapshot_changed(slot);
+    free_muse_glimmer_snapshot(snapshots_[slot]);
+    snapshots_[slot] = std::move(adopted);
     return true;
 }
 
@@ -2870,7 +3292,10 @@ void MuseGlimmerBackend::shutdown() {
     vision_backend_owned_ = false;
     free_drafter();
     free_decode_draft();
-    for (int i = 0; i < PREFIX_SLOTS; ++i) snapshot_free(i);
+    for (int i = 0; i < PREFIX_SLOTS; ++i) {
+        snapshot_free(i);
+        snapshot_drop_displaced(i);
+    }
     free_muse_glimmer_cache(cache_);
     free_muse_glimmer_model(w_);
     free_snapshot_backend(snap_backend_, backend_);

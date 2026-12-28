@@ -492,6 +492,9 @@ struct LoadedModel {
 struct ModelOptions {
     BackendArgs bargs;
     ServerConfig sconfig;
+    ModelOptions() {
+        sconfig.min_prefix_capture_tokens = SharedPrefixes::kMinTokens;
+    }
     bool   spark_autotune = false; // --spark: self-tuning hot/cold MoE residency
     int    spark_slots = -1;       // --spark-slots: explicit cache slots/layer (-1=auto)
     double spark_vram_gib = 0.0;   // --spark-vram: total VRAM target in GiB (0=use card)

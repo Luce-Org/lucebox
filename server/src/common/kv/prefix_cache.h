@@ -173,6 +173,8 @@ public:
     size_t max_resident_bytes() const { return max_resident_bytes_; }
     bool resident_budget_bounded() const { return resident_budget_bounded_; }
     size_t resident_bytes() const { return resident_bytes_; }
+    void set_min_capture_tokens(int tokens) { min_capture_tokens_ = tokens > 0 ? tokens : 0; }
+    int min_capture_tokens() const { return min_capture_tokens_; }
 
     // Select a boundary, destination, and optional budget victim as one owned
     // operation. Each prefilling request can hold one; a live reservation's
@@ -483,6 +485,7 @@ private:
     uint64_t next_inline_reservation_ = 1;
     size_t max_resident_bytes_ = 0;
     bool resident_budget_bounded_ = false;
+    int min_capture_tokens_ = 0;
     size_t state_backup_bytes_ = 0;
     // The reservation being planned restores with this slot's rows.
     int planning_kv_slot_ = -1;

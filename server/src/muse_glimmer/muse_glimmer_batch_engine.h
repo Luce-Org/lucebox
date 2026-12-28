@@ -11,6 +11,7 @@
 #include "common/batching/paged_kv_pool.h"
 #include "common/dflash/dflash2_head.h"
 #include "common/dflash/dflash_draft_kv.h"
+#include "common/model_backend.h"
 #include "common/pinned_stage.h"
 #include "common/suffix_match.h"
 #include "muse_glimmer_image_prompt.h"
@@ -27,6 +28,7 @@
 namespace luce::common {
 
 class MuseGlimmerBackend;
+struct MuseGlimmerSnapshot;
 
 class MuseGlimmerBatchEngine final : public BatchEngine {
 public:
@@ -56,19 +58,22 @@ public:
                              const SamplerCfg & sampler, const ImagePromptHandle & images,
                              const PrefixStorePlan * prefix = nullptr) override;
 
-    bool supports_prefix_store() const override { return true; }
+    // Unified L1 (GPU block pins) + L2 (host snapshots) + L3 (disk via snapshot slots).
+    bool supports_prefix_store() const override;
     bool supports_image_prefix_keys() const override { return true; }
-    bool prefix_checkpoint_restorable(PrefixStoreRef checkpoint) const override;
+    bool prefix_store_in_backend_snapshots() const override { return true; }
     size_t estimate_prefix_store_bytes(int tokens) const override;
-    void discard_prefix_store(PrefixStoreRef checkpoint) override;
-    bool arm_followup_capture(int slot, PrefixCaptureTicket ticket,
-                              int restored_tokens) override;
+    size_t estimate_prefix_state_bytes(int tokens) const override;
+    bool prefix_checkpoint_restorable(PrefixStoreRef ref) const override;
+    AdmitResult admit_with_prefix(uint64_t request_id, const std::vector<int32_t> & prompt,
+                                  const SamplerCfg & sampler, const PrefixStorePlan & plan) override;
+    bool arm_followup_capture(int slot, PrefixCaptureTicket ticket, int restored_tokens) override;
     bool slot_committed_history(int slot, std::vector<int32_t> & out) const override;
     PrefixStoreEvent capture_slot_prefix(int slot, PrefixCaptureTicket ticket) override;
-    AdmitResult admit_with_prefix(uint64_t request_id,
-                                  const std::vector<int32_t> & prompt,
-                                  const SamplerCfg & sampler,
-                                  const PrefixStorePlan & plan) override;
+    bool drop_prefix_kv(PrefixStoreRef ref) override;
+    void discard_prefix_store(PrefixStoreRef ref) override;
+    void on_snapshot_changed(int index);
+    void append_live_slots(std::vector<ModelBackend::MemoryReport::LiveSlot> & out) const;
 
     StepPlanLimits step_plan_limits(int decode_rows) const override;
     StepResult step(const StepPlan & plan) override;
@@ -100,23 +105,6 @@ private:
         MuseGlimmerImageRows rows;
         std::vector<int32_t> cache_key;
     };
-
-    struct PagedPrefixSnapshot {
-        int cur_pos = 0;
-        int swa_start = 0;
-        int swa_rows = 0;
-        int feat_start = 0;
-        int feat_rows = 0;
-        size_t payload_bytes = 0;
-        uint64_t generation = 0;
-        std::vector<uint8_t> full_k;
-        std::vector<uint8_t> full_v;
-        std::vector<uint8_t> swa_k;
-        std::vector<uint8_t> swa_v;
-        std::vector<uint8_t> target_feat;
-        bool valid = false;
-    };
-
     struct GpuPinnedPrefix {
         std::vector<uint32_t> blocks;
         int tokens = 0;
@@ -126,21 +114,24 @@ private:
     enum class PagedOutMode : uint8_t { None = 0, GatherArgmax, GatherLogits, AllArgmax, AllLogits };
     struct PagedStepGraph;
 
+    int  checkpoint_index(PrefixStoreRef ref) const;
+    void unpin_gpu_prefix(int index);
+    const GpuPinnedPrefix * live_gpu_prefix(int index);
+    bool pin_gpu_prefix(int index, int slot, int tokens);
+    bool evict_one_gpu_prefix(int exclude_index = -1);
+    bool short_of_blocks(const AdmitResult & result) const;
+    void invalidate_restored_kv_checkpoint(int checkpoint, int also_slot = -1);
+    const MuseGlimmerSnapshot * active_restored_base_snap(int slot, int target_tokens) const;
+    bool save_paged_snapshot(int slot, int cur_pos, const MuseGlimmerSnapshot * base_snap,
+                             MuseGlimmerSnapshot & out) const;
+    bool restore_paged_snapshot(int slot, const MuseGlimmerSnapshot & snap,
+                                const MuseGlimmerSnapshot * kv_from,
+                                uint32_t shared_prefix_blocks) const;
+
     bool spec_enabled() const;
     int  solo_tree_budget() const;
     int  batched_chain_width(int n_lanes) const;
 
-    int swa_keep_cap() const;
-    int checkpoint_index(PrefixStoreRef ref) const;
-    void unpin_gpu_prefix(int index);
-    const GpuPinnedPrefix * live_gpu_prefix(int index);
-    bool pin_gpu_prefix(int index, int slot, int tokens);
-    bool evict_one_gpu_prefix(int skip_index = -1);
-    bool short_of_blocks(const AdmitResult & result) const;
-    PrefixStoreEvent capture_prefix(int slot, PrefixCaptureTicket ticket);
-    bool restore_prefix_to_slot(const PagedPrefixSnapshot & snap, int slot,
-                                const std::vector<uint32_t> & block_table,
-                                size_t shared_blocks);
     AdmitResult admit_impl(uint64_t request_id,
                            const std::vector<int32_t> & prompt,
                            const SamplerCfg & sampler,
@@ -180,11 +171,12 @@ private:
     std::vector<SlotImages> slot_images_;
     std::vector<uint8_t> slot_has_images_;
     std::vector<SuffixMatchIndex> slot_suffix_;
-
-    std::vector<PagedPrefixSnapshot> prefix_snaps_;
     std::vector<GpuPinnedPrefix> gpu_prefix_pins_;
-    uint64_t prefix_gen_clock_ = 0;
     uint64_t gpu_prefix_clock_ = 0;
+    std::vector<int> restored_kv_checkpoint_;
+    std::vector<int> restored_kv_tokens_;
+    std::vector<uint64_t> restored_kv_generation_;
+    std::vector<int> slot_feature_valid_from_;
 
     std::vector<std::unique_ptr<DraftKvState>> slot_draft_kv_, dummy_draft_kv_;
     DraftKvBatchGraphCache batch_draft_graph_cache_;

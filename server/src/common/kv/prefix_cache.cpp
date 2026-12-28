@@ -810,14 +810,16 @@ PrefixCache::InlineReservation PrefixCache::reserve_inline_snap(
     }
     int target_cut = 0;
     bool forced = false;
+    const int floor = std::max(reachable_from, min_capture_tokens_);
+    const int force_floor = forced_cut_learned ? floor : reachable_from;
     if (should_force_inline_snapshot_boundary(
             candidates, (int)prompt_ids.size(), restored_prefix_len,
-            prefer_tools_boundary, forced_cut, reachable_from)) {
+            prefer_tools_boundary, forced_cut, force_floor)) {
         target_cut = forced_cut;
         forced = true;
     } else {
         target_cut = select_inline_snapshot_boundary(
-            candidates, restored_prefix_len, prefer_head, reachable_from);
+            candidates, restored_prefix_len, prefer_head, floor);
     }
     if (restore_point_spacing > 0 && target_cut > 0 &&
         target_cut != candidates.back()) {
@@ -843,6 +845,10 @@ PrefixCache::InlineReservation PrefixCache::reserve_inline_snap(
         }
         return {};
     }
+    if (min_capture_tokens_ > 0 && target_cut < min_capture_tokens_ &&
+        (!forced || forced_cut_learned)) {
+        return {};
+    }
 
     auto already_present = [&](const PrefixHash & h) {
         if (find_entry(h) >= 0) return true;
@@ -858,7 +864,7 @@ PrefixCache::InlineReservation PrefixCache::reserve_inline_snap(
         // fall back to this conversation's deeper boundary so its next turn hits.
         const int deep_cut = select_inline_snapshot_boundary(
             candidates, std::max(restored_prefix_len, target_cut),
-            /*prefer_head=*/false, reachable_from);
+            /*prefer_head=*/false, floor);
         if (deep_cut <= target_cut) return {};
         target_cut = deep_cut;
         forced = false;

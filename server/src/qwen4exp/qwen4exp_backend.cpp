@@ -2031,7 +2031,14 @@ ModelBackend::MemoryReport Qwen4ExpBackend::memory_report() const {
         cache_, seq_caches_, slot_states_, snapshots_.data(), kMaxSlots,
         live_slot_, displaced_.data(), &kept_remote_bufs_);
     if (report.available) {
-        if (batch_engine_) report.cache.live_tokens = -1;
+        if (batch_engine_) {
+            report.cache.live_tokens = -1;
+            batch_engine_->append_live_slots(report.cache.slots);
+        } else if (cache_.buf && live_slot_ >= 0 && live_slot_ < kMaxSlots) {
+            report.snapshots.push_back(
+                {live_slot_, cache_.cur_pos, /*bytes=*/0,
+                 /*host=*/false, /*host_copy_bytes=*/0, /*live_slot=*/0});
+        }
         report.cache.host_state_bytes +=
             (uint64_t) (tokens_.capacity() * sizeof(int32_t)) +
             (uint64_t) (logits_.capacity() * sizeof(float));
@@ -2250,12 +2257,15 @@ GenerateResult Qwen4ExpBackend::restore_and_generate_impl(
         // ponytail: otherwise cold; falling back to the deepest whole snapshot needs the server to know, add if
         // interleaved sessions on a pooled cache matter.
         const auto & snap = snapshots_[slot];
-        if (snap.rows_in_pager && (tokens_.size() < snap.tokens.size() ||
+        const bool live_text_ok = !cache_.rope.has_images() ||
+            (cache_.rope.first_image_begin > 0 && snap.cur_pos <= cache_.rope.first_image_begin);
+        if (snap.rows_in_pager && (!live_text_ok ||
+                                   tokens_.size() < snap.tokens.size() ||
                                    !std::equal(snap.tokens.begin(), snap.tokens.end(), tokens_.begin()))) {
             return generate_impl(req, io);
         }
         const bool live_kv_prefix =
-            !snap.rows_in_pager && !cache_.kvflash &&
+            live_text_ok && !snap.rows_in_pager && !cache_.kvflash &&
             cache_.cur_pos >= snap.cur_pos &&
             tokens_.size() >= snap.tokens.size() &&
             snap.tokens.size() == (size_t) snap.cur_pos &&
