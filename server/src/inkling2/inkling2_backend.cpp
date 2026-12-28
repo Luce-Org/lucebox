@@ -8,6 +8,7 @@
 #include "inkling2_seq_engine.h"
 
 #include "common/peer_access.h"
+#include "common/sampled_verify.h"
 #include "common/sampler.h"
 #include "pflash/pflash_window.h"
 #include "ggml-cpu.h"
@@ -983,10 +984,14 @@ GenerateResult Inkling2Backend::run(const GenerateRequest & req, const DaemonIO 
     // Exact GPU top-candidate fast path for standard stochastic sampling (temp > 0, no penalties/grammar):
     // Extracts <=256 candidates + exact full-vocab Z on GPU in ~20 us (cuts non-greedy CPU stall from 17 ms -> 0.02 ms!).
     const bool use_fast_gpu_sample = !is_greedy && req.sampler.temp > 0.0f &&
+        req.sampler.min_p <= 0.0f &&
         req.sampler.rep_pen <= 1.0f && req.sampler.freq_pen == 0.0f &&
         req.sampler.pres_pen == 0.0f && req.sampler.constraint == nullptr;
     const float fast_temp = use_fast_gpu_sample ? req.sampler.temp : 0.0f;
     const int n_vocab = weights_.n_vocab_unpadded;
+    const bool use_stochastic_dspark = use_dspark &&
+        weights_.dspark.markov_rank == 256 &&
+        stochastic_spec_eligible(req.sampler);
 
     int pos = restored;
     std::vector<float> logits = last_logits_;
@@ -1186,14 +1191,26 @@ GenerateResult Inkling2Backend::run(const GenerateRequest & req, const DaemonIO 
         const int k_draft = (use_dspark && cur_vw >= 2) ? (cur_vw - 1) : 0;
 
         if (k_draft >= 1) {
-            // 1. Draft k_draft speculative tokens with DSpark in ONE HIP graph!
+            // 1. Draft k_draft speculative tokens with DSpark (stochastic Leviathan or greedy HIP graph).
             const auto tstep0 = std::chrono::steady_clock::now();
             const auto td0 = tstep0;
             std::vector<int32_t> drafts;
+            std::vector<std::vector<std::pair<float, int>>> draft_dists;
             // 3 persistent draft graph slots {1, 3, 7}: fast vw=2..4 with zero rebuild churn!
             const int draft_bucket = adaptive_vw ? ((k_draft <= 1) ? 1 : ((k_draft <= 3) ? 3 : (max_vw - 1))) : 0;
-            const bool draft_ok = inkling2_dspark_draft(
-                backend_, weights_, cache_, next_tok, pos, k_draft, drafts, draft_bucket);
+            bool step_stochastic = false;
+            bool draft_ok = false;
+            if (use_stochastic_dspark) {
+                draft_ok = inkling2_dspark_draft_stochastic(
+                    backend_, weights_, cache_, next_tok, pos, k_draft,
+                    req.sampler, rng, drafts, draft_dists, draft_bucket);
+                step_stochastic = draft_ok && draft_dists.size() == drafts.size();
+            }
+            if (!draft_ok) {
+                step_stochastic = false;
+                draft_ok = inkling2_dspark_draft(
+                    backend_, weights_, cache_, next_tok, pos, k_draft, drafts, draft_bucket);
+            }
             const auto td1 = std::chrono::steady_clock::now();
             draft_s_total += std::chrono::duration<double>(td1 - td0).count();
 
@@ -1216,33 +1233,99 @@ GenerateResult Inkling2Backend::run(const GenerateRequest & req, const DaemonIO 
                     return result;
                 }
 
-                // 3. Exact rejection / acceptance check (greedy fast-path or GPU top-cand / full sampling)
+                // 3. Exact rejection / acceptance check (lossless Leviathan stochastic or greedy/sampled)
                 int n_accepted = 0;
                 int32_t bonus_tok = -1;
-                for (int i = 0; i <= n_d; ++i) {
-                    int32_t target_tok = is_greedy
-                        ? vr.greedy[i]
-                        : sample_row_fast(vr, i);
-                    if (i < n_d) {
-                        int32_t emit_tok = target_tok;
-                        more = commit(emit_tok);
-                        if (!more) {
-                            bonus_tok = emit_tok;
-                            n_accepted = i; // committed through verify_ids[i]
-                            break;
+                if (step_stochastic) {
+                    std::vector<std::pair<float, int>> p_dist;
+                    std::uniform_real_distribution<double> u01(0.0, 1.0);
+                    auto build_target_dist = [&](int row_idx) {
+                        p_dist.clear();
+                        if (!vr.top_cands.empty() && use_fast_gpu_sample) {
+                            const int32_t * rc = vr.top_cands.data() + (size_t) row_idx * kInkling2TopCandsRow;
+                            if (inkling2_top_cands_weights(rc, n_vocab, req.sampler, fast_cands) &&
+                                !fast_cands.empty()) {
+                                double Z = 0.0;
+                                for (const auto & c : fast_cands) Z += c.first;
+                                if (Z > 0.0 && std::isfinite(Z)) {
+                                    p_dist.reserve(fast_cands.size());
+                                    for (const auto & c : fast_cands) {
+                                        p_dist.push_back({(float) (c.first / Z), (int) c.second});
+                                    }
+                                    return;
+                                }
+                            }
                         }
-                        if (emit_tok == drafts[i]) {
-                            ++n_accepted;
-                            continue;
+                        const float * row_ptr = nullptr;
+                        if (!vr.top_cands.empty() && vr.logits_dev) {
+                            fallback_row.resize((size_t) n_vocab);
+                            ggml_backend_tensor_get(vr.logits_dev, fallback_row.data(),
+                                (size_t) row_idx * n_vocab * sizeof(float), (size_t) n_vocab * sizeof(float));
+                            row_ptr = fallback_row.data();
+                        } else if (!vr.logits.empty()) {
+                            row_ptr = vr.logits.data() + (size_t) row_idx * n_vocab;
+                        }
+                        if (row_ptr) {
+                            sampler_distribution(row_ptr, n_vocab, req.sampler, history, p_dist);
+                        }
+                    };
+                    for (int i = 0; i <= n_d; ++i) {
+                        build_target_dist(i);
+                        if (i < n_d) {
+                            int32_t target_tok = -1;
+                            const bool acc = !p_dist.empty() &&
+                                stochastic_spec_accept_or_residual(
+                                    drafts[i], p_dist, draft_dists[(size_t) i], n_vocab, rng, target_tok);
+                            if (target_tok < 0) {
+                                target_tok = sample_row_fast(vr, i);
+                            }
+                            int32_t emit_tok = target_tok;
+                            more = commit(emit_tok);
+                            if (!more) {
+                                bonus_tok = emit_tok;
+                                n_accepted = i;
+                                break;
+                            }
+                            if (acc && emit_tok == drafts[i]) {
+                                ++n_accepted;
+                                continue;
+                            }
+                            bonus_tok = emit_tok;
+                            break;
                         } else {
+                            int32_t emit_tok = !p_dist.empty()
+                                ? sampler_draw(p_dist, u01(rng))
+                                : sample_row_fast(vr, i);
+                            more = commit(emit_tok);
                             bonus_tok = emit_tok;
-                            break;
                         }
-                    } else {
-                        // All n_d drafts accepted -> emit the bonus token at row n_d!
-                        int32_t emit_tok = target_tok;
-                        more = commit(emit_tok);
-                        bonus_tok = emit_tok;
+                    }
+                } else {
+                    for (int i = 0; i <= n_d; ++i) {
+                        int32_t target_tok = is_greedy
+                            ? vr.greedy[i]
+                            : sample_row_fast(vr, i);
+                        if (i < n_d) {
+                            int32_t emit_tok = target_tok;
+                            more = commit(emit_tok);
+                            if (!more) {
+                                bonus_tok = emit_tok;
+                                n_accepted = i; // committed through verify_ids[i]
+                                break;
+                            }
+                            if (emit_tok == drafts[i]) {
+                                ++n_accepted;
+                                continue;
+                            } else {
+                                bonus_tok = emit_tok;
+                                break;
+                            }
+                        } else {
+                            // All n_d drafts accepted -> emit the bonus token at row n_d!
+                            int32_t emit_tok = target_tok;
+                            more = commit(emit_tok);
+                            bonus_tok = emit_tok;
+                        }
                     }
                 }
 
