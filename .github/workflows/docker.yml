@@ -33,8 +33,10 @@ on:
       - server/test/**
       - server/include/**
       - server/scripts/**
+      - server/share/**
       - server/deps/**
       - server/pyproject.toml
+      - share/model_cards/**
       - pyproject.toml
       - uv.lock
   # Build-only CI guard on PRs that touch the docker surface. We never push

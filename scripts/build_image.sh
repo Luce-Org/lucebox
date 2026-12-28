@@ -1,74 +1,132 @@
 #!/usr/bin/env bash
-# scripts/build_image.sh — Build the cuda12 lucebox-hub image with a
-# git-derived version tag matching the Python packages' hatch-vcs scheme.
+# scripts/build_image.sh — Fast, one-command local Docker build for CUDA or ROCm.
 #
-# Tagging:
-#   * Untagged tree    → lucebox-hub:cuda12 (moving)
-#                      → lucebox-hub:<short-sha>-cuda12   (pinned, from
-#                        `git describe --always`)
-#   * Tagged `lucebox-v0.3.0` (clean checkout):
-#                      → lucebox-hub:cuda12
-#                      → lucebox-hub:0.3.0-cuda12
-#   * Post-tag dev commit / dirty:
-#                      → lucebox-hub:cuda12
-#                      → lucebox-hub:0.3.0-3-gabc1234-cuda12   (-dirty suffix
-#                        appended when working tree is dirty)
-#
-# Single source of truth is the `lucebox-v*` git tag — same regex hatch-vcs
-# uses for the Python wheel version, so the image version always matches.
+# Auto-detects the host GPU backend (NVIDIA CUDA vs AMD ROCm) and exact local GPU
+# architecture(s) so compiling locally targets only your card(s) instead of a
+# multi-arch fat binary (5-6x faster). Pass --all-arches for release fat binaries.
 #
 # Usage:
-#   scripts/build_image.sh                # build, no load (cache-fill)
-#   scripts/build_image.sh --load         # load into local docker
-#   scripts/build_image.sh --push         # push to $REGISTRY (must end in /)
+#   scripts/build_image.sh --load               # auto-detect GPU & arch, load locally
+#   scripts/build_image.sh --fast --load        # server-only (skip tests / MOSS-Image)
+#   scripts/build_image.sh --rocm --load        # force ROCm image (auto-detects gfx*)
+#   scripts/build_image.sh --cuda --all-arches  # full multi-arch CUDA fat binary
+#   scripts/build_image.sh --push               # push to $REGISTRY (must end in /)
 #
 # Env overrides:
+#   LUCE_VARIANT=cuda12|rocm     override backend auto-detection
 #   REGISTRY=ghcr.io/luce-org/   override image registry prefix
-#   LUCE_CUDA_ARCHES=120       narrow arch list (skip the multi-arch compile)
+#   LUCE_CUDA_ARCHES=120         explicit CUDA arch list (semicolon-separated)
+#   LUCE_HIP_ARCHES=gfx1201;gfx1151  explicit HIP arch list (semicolon-separated)
+#   LUCE_BUILD_JOBS=8            override ninja parallelism (0 = auto)
 
 set -euo pipefail
 
-# Resolve to the repo root: prefer git's view (works from any subdir), else
-# fall back to one level up from this script (scripts/build_image.sh →
-# repo root).
 cd "$(git rev-parse --show-toplevel 2>/dev/null || (cd "$(dirname "$0")/.." && pwd))"
 
-# Derive the version. `git describe --match 'lucebox-v*'` finds the nearest
-# matching annotated tag and appends commits-past + sha if not on the tag
-# itself. `--always` keeps it from failing on a brand-new clone with no
-# tags. `--dirty` appends `-dirty` when the working tree differs from HEAD.
-raw=$(git describe --tags --match 'lucebox-v*' --always --dirty 2>/dev/null || true)
-# Strip the `lucebox-v` prefix when present (clean releases). On a fresh
-# tree with no matching tags, `git describe --always` returns the short
-# sha — keep it as-is so the image still gets a sensible pinned tag.
-VERSION="${raw#lucebox-v}"
+VARIANT="${LUCE_VARIANT:-}"
+FAST=0
+ALL_ARCHES=0
+BAKE_ARGS=()
 
-if [ -z "$VERSION" ]; then
-    echo "[build_image] no git description available — tagging :cuda12 only"
-else
-    echo "[build_image] version=$VERSION (from git describe)"
+while [ $# -gt 0 ]; do
+    case "$1" in
+        --cuda|--cuda12) VARIANT="cuda12" ;;
+        --rocm|--hip)    VARIANT="rocm" ;;
+        --fast|--server-only) FAST=1 ;;
+        --all-arches|--fat)   ALL_ARCHES=1 ;;
+        --jobs|-j)
+            shift
+            export LUCE_BUILD_JOBS="${1:?--jobs requires a number}" ;;
+        -h|--help)
+            sed -n '2,20p' "$0" | sed 's/^# \{0,1\}//'
+            exit 0 ;;
+        *) BAKE_ARGS+=("$1") ;;
+    esac
+    shift
+done
+
+detect_cuda_arches() {
+    command -v nvidia-smi >/dev/null 2>&1 || return 1
+    nvidia-smi --query-gpu=compute_cap --format=csv,noheader 2>/dev/null \
+        | awk -F. 'NF == 2 { cap = $1 * 10 + $2; if (cap >= 75 && !seen[cap]++) out = (out ? out ";" : "") cap } END { if (out) print out }'
+}
+
+detect_hip_arches() {
+    local raw=""
+    if command -v rocm_agent_enumerator >/dev/null 2>&1; then
+        raw="$(rocm_agent_enumerator 2>/dev/null || true)"
+    elif [ -x /opt/rocm/bin/rocm_agent_enumerator ]; then
+        raw="$(/opt/rocm/bin/rocm_agent_enumerator 2>/dev/null || true)"
+    elif command -v rocminfo >/dev/null 2>&1; then
+        raw="$(rocminfo 2>/dev/null | awk '/Name:[[:space:]]+gfx[0-9a-f]+/ { print $2 }' || true)"
+    elif [ -x /opt/rocm/bin/rocminfo ]; then
+        raw="$(/opt/rocm/bin/rocminfo 2>/dev/null | awk '/Name:[[:space:]]+gfx[0-9a-f]+/ { print $2 }' || true)"
+    fi
+    printf '%s\n' "$raw" | awk '
+        /^gfx(90a|942|1100|1151|1200|1201)$/ && !seen[$0]++ {
+            out = (out ? out ";" : "") $0
+        }
+        END { if (out) print out }'
+}
+
+if [ -z "$VARIANT" ]; then
+    if [ -n "${LUCE_HIP_ARCHES:-}" ] && [ -z "${LUCE_CUDA_ARCHES:-}" ]; then
+        VARIANT="rocm"
+    elif [ -n "${LUCE_CUDA_ARCHES:-}" ]; then
+        VARIANT="cuda12"
+    elif command -v nvidia-smi >/dev/null 2>&1 && nvidia-smi -L >/dev/null 2>&1; then
+        VARIANT="cuda12"
+    elif [ -e /dev/kfd ] || command -v rocminfo >/dev/null 2>&1; then
+        VARIANT="rocm"
+    else
+        VARIANT="cuda12"
+    fi
 fi
 
+if [ "$VARIANT" = "rocm" ]; then
+    if [ -z "${LUCE_HIP_ARCHES:-}" ]; then
+        if [ "$ALL_ARCHES" = 1 ]; then
+            LUCE_HIP_ARCHES="gfx1151;gfx1100;gfx1200;gfx1201"
+        else
+            detected="$(detect_hip_arches || true)"
+            LUCE_HIP_ARCHES="${detected:-gfx1151}"
+        fi
+    fi
+    export LUCE_HIP_ARCHES
+    ARCH_SUMMARY="hip=${LUCE_HIP_ARCHES}"
+else
+    VARIANT="cuda12"
+    if [ -z "${LUCE_CUDA_ARCHES:-}" ]; then
+        if [ "$ALL_ARCHES" = 1 ]; then
+            LUCE_CUDA_ARCHES="75;80;86;89;90;120"
+        else
+            detected="$(detect_cuda_arches || true)"
+            LUCE_CUDA_ARCHES="${detected:-75;80;86;89;90;120}"
+        fi
+    fi
+    export LUCE_CUDA_ARCHES
+    ARCH_SUMMARY="cuda=${LUCE_CUDA_ARCHES}"
+fi
+
+# Derive git version tag matching hatch-vcs (`lucebox-v*` tags).
+raw=$(git describe --tags --match 'lucebox-v*' --always --dirty 2>/dev/null || true)
+VERSION="${raw#lucebox-v}"
 export VERSION
-# `REGISTRY` composes into the bake tag as `${REGISTRY}lucebox-hub:…`, so
-# the value MUST end with `/` (e.g. `ghcr.io/luce-org/`). Normalize a
-# trailing slash so callers that forget it (`REGISTRY=ghcr.io/luce-org`)
-# get the right image name rather than `ghcr.io/luce-orglucebox-hub:…`.
+
 REGISTRY="${REGISTRY:-}"
 if [ -n "$REGISTRY" ] && [ "${REGISTRY: -1}" != "/" ]; then
     REGISTRY="${REGISTRY}/"
 fi
 export REGISTRY
-export LUCE_CUDA_ARCHES="${LUCE_CUDA_ARCHES:-75;80;86;89;90;120}"
 
-# /props.build identity (baked into /opt/lucebox-hub/IMAGE_INFO and surfaced
-# at /props.build). All best-effort for local builds:
-#   * GIT_SHA   — `git rev-parse HEAD` (full sha; empty on a non-git tree)
-#   * BUILD_TIME — UTC ISO 8601 timestamp
-#   * IMAGE_TAG  — falls back to "cuda12" (the moving tag) unless caller
-#     pre-exported one. CI replaces this with the metadata-action version.
 export GIT_SHA="${GIT_SHA:-$(git rev-parse HEAD 2>/dev/null || true)}"
 export BUILD_TIME="${BUILD_TIME:-$(date -u +%Y-%m-%dT%H:%M:%SZ)}"
-export IMAGE_TAG="${IMAGE_TAG:-${VERSION:+${VERSION}-}cuda12}"
+export IMAGE_TAG="${IMAGE_TAG:-${VERSION:+${VERSION}-}${VARIANT}}"
 
-exec docker buildx bake cuda12-local "$@"
+TARGET="${VARIANT}-local"
+if [ "$FAST" = 1 ]; then
+    TARGET="${VARIANT}-fast"
+fi
+
+echo "[build_image] target=${TARGET} ${ARCH_SUMMARY} version=${VERSION:-untagged}"
+exec docker buildx bake "$TARGET" "${BAKE_ARGS[@]}"

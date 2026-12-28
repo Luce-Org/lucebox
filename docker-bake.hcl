@@ -59,6 +59,13 @@ variable "LUCE_HIP_ARCHES" { default = "gfx1151" }
 # (see Dockerfile.rocm).
 variable "ROCM_VERSION" { default = "7.2.4" }
 
+# Build tuning overrides (defaults preserve full CI parity).
+variable "LUCE_BUILD_TESTS"    { default = "ON" }
+variable "LUCE_BUILD_JOBS"     { default = "0" }
+variable "LUCE_NVCC_THREADS"   { default = "2" }
+variable "LUCE_MOSS_IMAGE"     { default = "ON" }
+variable "LUCE_CCACHE_MAXSIZE" { default = "" }
+
 # Image identity stamped into /opt/lucebox-hub/IMAGE_INFO at build time and
 # surfaced under /props.build at runtime (git_sha, image_tag, build_time).
 # CI sets all three from the workflow context; local builds get a best-
@@ -111,7 +118,11 @@ target "_cuda12-base" {
     args = {
         CUDA_VERSION        = "12.8.1"
         UBUNTU_VERSION      = "22.04"
-        LUCE_CUDA_ARCHES  = LUCE_CUDA_ARCHES
+        LUCE_CUDA_ARCHES    = LUCE_CUDA_ARCHES
+        LUCE_NVCC_THREADS   = LUCE_NVCC_THREADS
+        LUCE_BUILD_JOBS     = LUCE_BUILD_JOBS
+        LUCE_BUILD_TESTS    = LUCE_BUILD_TESTS
+        LUCE_CCACHE_MAXSIZE = LUCE_CCACHE_MAXSIZE
         # /props.build identity. CI passes these as env vars from the
         # workflow context; local builds rely on the variables' defaults
         # (empty strings → JSON null at /props.build.*).
@@ -130,6 +141,14 @@ target "cuda12-local" {
     tags = image_tags("cuda12")
 }
 
+# Fast local server-only target (skips test_dflash + test_server_unit).
+target "cuda12-fast" {
+    inherits = ["cuda12-local"]
+    args = {
+        LUCE_BUILD_TESTS = "OFF"
+    }
+}
+
 # ── ROCm / HIP ───────────────────────────────────────────────────────────────
 # AMD GPU build from Dockerfile.rocm: gfx1151 (Strix Halo) by default, widen via
 # LUCE_HIP_ARCHES for a broadly-runnable image. Block-Sparse-Attention is
@@ -138,12 +157,16 @@ target "_rocm-base" {
     context    = "."
     dockerfile = "Dockerfile.rocm"
     args = {
-        ROCM_VERSION      = ROCM_VERSION
-        UBUNTU_VERSION    = "24.04"
-        LUCE_HIP_ARCHES = LUCE_HIP_ARCHES
-        GIT_SHA           = GIT_SHA
-        IMAGE_TAG         = IMAGE_TAG
-        BUILD_TIME        = BUILD_TIME
+        ROCM_VERSION        = ROCM_VERSION
+        UBUNTU_VERSION      = "24.04"
+        LUCE_HIP_ARCHES     = LUCE_HIP_ARCHES
+        LUCE_BUILD_JOBS     = LUCE_BUILD_JOBS
+        LUCE_BUILD_TESTS    = LUCE_BUILD_TESTS
+        LUCE_MOSS_IMAGE     = LUCE_MOSS_IMAGE
+        LUCE_CCACHE_MAXSIZE = LUCE_CCACHE_MAXSIZE
+        GIT_SHA             = GIT_SHA
+        IMAGE_TAG           = IMAGE_TAG
+        BUILD_TIME          = BUILD_TIME
     }
 }
 
@@ -154,4 +177,13 @@ target "rocm" {
 target "rocm-local" {
     inherits = ["_rocm-base"]
     tags = image_tags("rocm")
+}
+
+# Fast local ROCm server-only target (skips tests + MOSS-Image engine).
+target "rocm-fast" {
+    inherits = ["rocm-local"]
+    args = {
+        LUCE_BUILD_TESTS = "OFF"
+        LUCE_MOSS_IMAGE  = "OFF"
+    }
 }
