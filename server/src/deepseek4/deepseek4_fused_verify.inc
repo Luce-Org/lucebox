@@ -607,7 +607,8 @@ static bool ds4_build_fused_verify_graph(
     }
     const int n_embd = w.n_embd;
     const int n_hc = w.n_hc;
-    const BackendPairCapabilities pair_capabilities = hybrid
+    const bool has_peer = hybrid && hybrid->cold_backend && hybrid->cold_backend != backend;
+    const BackendPairCapabilities pair_capabilities = has_peer
         ? backend_pair_capabilities(backend, hybrid->cold_backend)
         : BackendPairCapabilities{true, true};
     const bool same_gpu_runtime = pair_capabilities.same_runtime;
@@ -2137,7 +2138,8 @@ static bool ds4_build_fused_verify_graph(
 
     if (hybrid) {
         ggml_backend_t peer = hybrid->cold_backend;
-        if (!peer || peer == backend) {
+        const bool single_gpu_hybrid = (!peer && hybrid->cold_backend_kind == MoeHybridColdBackend::None);
+        if (!single_gpu_hybrid && (!peer || peer == backend)) {
             std::fprintf(stderr,
                          "[ds4-fused-verify] hybrid peer backend unavailable\n");
             return false;
@@ -2166,6 +2168,11 @@ static bool ds4_build_fused_verify_graph(
             // allocation is planned afresh instead of reused by node index.
             ggml_backend_sched_reset(fg.sched);
             ggml_backend_sched_replan(fg.sched);
+        } else if (single_gpu_hybrid) {
+            ggml_backend_t backends[2] = {
+                backend, hybrid->cpu_backend};
+            fg.sched = ggml_backend_sched_new(
+                backends, nullptr, 2, graph_capacity, false, true);
         } else {
             ggml_backend_t backends[3] = {
                 backend, peer, hybrid->cpu_backend};
@@ -2211,7 +2218,7 @@ static bool ds4_build_fused_verify_graph(
             }
         };
         auto pin_peer = [&](ggml_tensor * tensor) {
-            if (tensor) {
+            if (tensor && peer) {
                 ggml_backend_sched_set_tensor_backend(fg.sched, tensor, peer);
             }
         };
