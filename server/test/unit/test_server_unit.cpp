@@ -17167,6 +17167,135 @@ int commit_turn(HttpServer & server, DiskPayloadBackend & backend,
 
 }  // namespace
 
+#if !defined(_WIN32)  // socketpair()
+// The single-request engine: generates `reply` for every request and keeps the
+// snapshots that go to the disk cache.
+struct ScriptedDiskBackend : DiskPayloadBackend {
+    std::vector<int32_t> reply;
+
+    GenerateResult generate_impl(const GenerateRequest & req, const DaemonIO & io) override {
+        if (req.snap_slot >= 0 && req.snap_pos > 0) put(req.snap_slot, req.snap_pos);
+        GenerateResult result;
+        result.succeed();
+        for (const int32_t token : reply) {
+            result.tokens.push_back(token);
+            if (io.on_token && !io.on_token(token)) break;
+        }
+        live_position = (int) (req.prompt.size() + result.tokens.size()) - 1;
+        return result;
+    }
+    GenerateResult restore_and_generate_impl(int, const GenerateRequest & req,
+                                             const DaemonIO & io) override {
+        return generate_impl(req, io);
+    }
+};
+
+// A model can leave a character unfinished: most emoji are three tokens in
+// Qwen's vocabulary, each of them sampled. The client gets U+FFFD in its place.
+// What the server keeps of the turn holds the bytes as generated, and an
+// exception over them on the serving thread ends the server for every client.
+TEST_CASE(ServerUnitFixture, test_unfinished_character_in_a_tool_call) {
+    struct Model {
+        const char * arch, * codec;
+        std::vector<std::string> control, user_defined;
+        std::string before, after;  // the call around its argument
+        std::vector<std::string> words = {};
+    };
+    const std::string qwen_open = "</think>\n\n<tool_call>\n<function=bash>\n<parameter=command>\n",
+                      qwen_close = "\n</parameter>\n</function>\n</tool_call>";
+    const Model models[] = {
+        {"qwen35", "qwen3.5", kQwenControlTokens, kQwenUserDefinedTokens, qwen_open, qwen_close},
+        {"qwen35", "qwen3.8", kQwenControlTokens, kQwenUserDefinedTokens, qwen_open, qwen_close},
+        {"deepseek41", "deepseek4.1", {"<｜begin▁of▁sentence｜>", "<｜end▁of▁sentence｜>"},
+         {"<｜User｜>", "<｜Assistant｜>", "<think>", "</think>", "｜DSML｜"},
+         "</think>\n\n<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"bash\">\n"
+         "<｜DSML｜ parameter name=\"command\" string=\"true\">",
+         "</｜DSML｜ parameter>\n</｜DSML｜ invoke>\n</｜DSML｜ calls>"},
+        {"muse_glimmer", "muse-glimmer",
+         {"<|begin_of_text|>", "<|eot|>", "<|eom|>", "<|start|>", "<|message|>"}, {},
+         " to=bash<|message|><atem:function_calls>\n<atem:invoke name=\"bash\">\n"
+         "<atem:parameter name=\"command\">",
+         "</atem:parameter>\n</atem:invoke>\n</atem:function_calls>", {" to", "assistant"}},
+        {"laguna", "", {"<pad>", "</assistant>", "<assistant>", "<user>", "</user>", "<system>", "</system>"},
+         {"<think>", "</think>", "<tool_call>", "</tool_call>", "<arg_key>", "</arg_key>",
+          "<arg_value>", "</arg_value>"},
+         "</think>\n<tool_call>bash\n<arg_key>command</arg_key>\n<arg_value>",
+         "</arg_value>\n</tool_call>"},
+    };
+    const json parameters = {{"type", "object"}, {"properties", {{"command", {{"type", "string"}}}}}};
+    const std::string dir = test_tmp_path("luce_test_unfinished_character").string();
+    std::string bytes;
+    for (int b = 0; b < 256; ++b) bytes.push_back((char) b);
+
+    for (const Model & m : models) {
+        const std::string path = write_pflash_bpe_tokenizer_fixture(m.words, bytes, m.control, m.user_defined);
+        Tokenizer tokenizer;
+        TEST_ASSERT(tokenizer.load_from_gguf(path.c_str()));
+        unlink(path.c_str());
+        const auto turn = [&](const std::string & text) {
+            std::vector<int32_t> ids = tokenizer.encode(text);
+            TEST_ASSERT(tokenizer.decode(ids) == text);
+            ids.push_back(tokenizer.eos_id());
+            return ids;
+        };
+        for (int variant = 0; variant < 4; ++variant) {
+            const bool concurrent = variant & 1, stream = variant & 2;
+            const std::string name = std::string(m.arch) + " " + m.codec +
+                (concurrent ? ", concurrent" : "") + (stream ? ", stream" : "");
+            rm_rf(dir);
+            auto single = std::make_unique<ScriptedDiskBackend>();
+            auto batch = std::make_unique<ScriptedReplySeqBackend>();
+            batch->engine.eos = tokenizer.eos_id();
+            std::vector<int32_t> & reply = concurrent ? batch->engine.reply : single->reply;
+            std::unique_ptr<ModelBackend> backend;
+            if (concurrent) backend = std::move(batch);
+            else backend = std::move(single);
+            LuceEngine engine(std::move(backend));
+            ServerConfig config = disk_session_config(dir);
+            config.arch = m.arch;
+            config.chat_codec = m.codec;
+            config.max_ctx = 4096;
+            config.admission_coalesce_ms = 0;
+            HttpServer server(engine, tokenizer, config);
+            if (const auto format = chat_format_for_arch(m.arch)) server.set_chat_format(*format);
+            TEST_ASSERT(SchedulerTestHarness::start_worker(server));
+
+            json messages = json::array({{{"role", "user"}, {"content", "Say ok."}}});
+            const auto send = [&](const std::string & generated) {
+                reply = turn(generated);
+                int sockets[2] = {-1, -1};
+                TEST_ASSERT(socketpair(AF_UNIX, SOCK_STREAM, 0, sockets) == 0);
+                TEST_ASSERT(SchedulerTestHarness::route(server, sockets[0], "/v1/chat/completions", {
+                    {"model", "test"}, {"max_tokens", 512}, {"stream", stream}, {"tool_checks", false},
+                    {"messages", messages},
+                    {"tools", json::array({{{"type", "function"},
+                                            {"function", {{"name", "bash"}, {"parameters", parameters}}}}})}}));
+                close(sockets[0]);
+                std::string wire;
+                char buf[4096];
+                for (ssize_t n; (n = read(sockets[1], buf, sizeof(buf))) > 0;) wire.append(buf, (size_t) n);
+                close(sockets[1]);
+                return wire;
+            };
+            const std::string called = send(m.before + "echo \xF0\x9F ok" + m.after);
+            const size_t id_at = called.find("\"call_") + 1;
+            TEST_ASSERT_MSG(id_at != 0 && called.find("\xEF\xBF\xBD") != std::string::npos, name + ": " + called);
+
+            // The client sends the call back as it got it, with its result.
+            const std::string id = called.substr(id_at, called.find('"', id_at) - id_at);
+            messages.push_back({{"role", "assistant"}, {"content", ""}, {"tool_calls", json::array({
+                {{"id", id}, {"type", "function"},
+                 {"function", {{"name", "bash"},
+                               {"arguments", "{\"command\": \"echo \xEF\xBF\xBD\xEF\xBF\xBD ok\"}"}}}}})}});
+            messages.push_back({{"role", "tool"}, {"tool_call_id", id}, {"content", "ok"}});
+            const std::string answered = send("Done.");
+            TEST_ASSERT_MSG(answered.find("Done.") != std::string::npos, name + ": " + answered);
+        }
+    }
+    rm_rf(dir);
+}
+#endif  // !defined(_WIN32)
+
 TEST_CASE(ServerUnitFixture, test_disk_session_compressed_snapshot_keeps_ram_reuse_without_disk_key) {
     const std::string path = write_deepseek_marker_tokenizer_fixture();
     Tokenizer tokenizer;
