@@ -123,11 +123,13 @@ private:
     // Pre-tokenizer type
     // DEEPSEEK3 (`deepseek-v3`/`joyai-llm` pre): \p{N}{1,3} and
     // [一-龥぀-ゟ゠-ヿ]+ are split off before the main pattern.
+    // INKLING2 (`inkling2` pre: Inkling 2, Muse Glimmer): QWEN35's words, but a
+    // combining mark does not end a punctuation run.
     // TEKKEN (`tekken`/`pixtral` pre): Mistral Tekken pattern with
     // case-transition splits and one character per digit.
     // TEKKEN_NUM3 (`tekken-num3` pre): same, with digit runs grouped into
     // right-aligned groups of three (1,234,567).
-    enum class PreTokenizer { QWEN2, QWEN35, QWEN4, DEEPSEEK3, TEKKEN, TEKKEN_NUM3 };
+    enum class PreTokenizer { QWEN2, QWEN35, QWEN4, DEEPSEEK3, INKLING2, TEKKEN, TEKKEN_NUM3 };
     PreTokenizer pre_type_ = PreTokenizer::QWEN35;
 
     // Decode mode: SentencePiece tokens use UTF-8 with ▁ for space;

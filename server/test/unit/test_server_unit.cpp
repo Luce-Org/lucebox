@@ -1294,6 +1294,42 @@ TEST_CASE(ServerUnitFixture, test_tokenizer_whitespace_run_ends_at_last_newline)
     TEST_ASSERT(tok.decode(tok.encode(x)) == x);
 }
 
+// \p{L}, \p{M} and \p{N} are the whole Unicode categories. The engine used short
+// range lists and cut Vietnamese and Thai words at the letters they left out.
+// Qwen2's pattern has no \p{M}, so there a mark still ends the word.
+TEST_CASE(ServerUnitFixture, test_tokenizer_splits_words_by_unicode_category) {
+    const std::string viet = "Tiếng Việt", thai = "เก่าไม่", arabic = "حالك؟", bengali = "বাংলা";
+    const std::vector<std::string> vocab = {
+        "Tiếng", " Việt", thai, "حالك", "؟", arabic, bengali, "ব", "া", "াং", "ংল", "ল", " ❤\uFE0F", " ❤"};
+    for (const char * pre : {"qwen35", "deepseek-v3", "inkling2", "qwen2"}) {
+        const std::string path = write_pflash_bpe_tokenizer_fixture(
+            vocab, viet + thai + arabic + bengali + "❤\uFE0F", {}, {}, pre);
+        Tokenizer tok;
+        TEST_ASSERT(tok.load_from_gguf(path.c_str()));
+        unlink(path.c_str());
+        const auto ids = [&](const std::vector<std::string> & raws) {
+            std::vector<int32_t> out;
+            for (const auto & raw : raws) out.push_back(tok.token_to_id(test_gpt2_encode(raw)));
+            return out;
+        };
+        TEST_ASSERT(tok.encode(viet) == ids({"Tiếng", " Việt"}));
+        // The Arabic question mark is punctuation, not a letter.
+        TEST_ASSERT(tok.encode(arabic) == ids({"حالك", "؟"}));
+        // In inkling2 and qwen2 a mark (U+FE0F) does not end a punctuation run.
+        if (std::strcmp(pre, "inkling2") == 0 || std::strcmp(pre, "qwen2") == 0) {
+            TEST_ASSERT(tok.encode(" ❤\uFE0F") == ids({" ❤\uFE0F"}));
+        } else {
+            TEST_ASSERT(tok.encode(" ❤\uFE0F").front() == ids({" ❤"}).front());
+        }
+        if (std::strcmp(pre, "qwen2") == 0) {
+            TEST_ASSERT(tok.encode(bengali) == ids({"ব", "াং", "ল", "া"}));
+        } else {
+            TEST_ASSERT(tok.encode(thai) == ids({thai}));
+            TEST_ASSERT(tok.encode(bengali) == ids({bengali}));
+        }
+    }
+}
+
 // DeepSeek V3/V4 (`deepseek-v3`, `joyai-llm` pre) isolates \p{N}{1,3} and
 // [一-龥぀-ゟ゠-ヿ]+ before its main split, so a whitespace run in front of a
 // number or CJK text ends its segment and stays one piece: HF splits "a  1" as
@@ -1337,8 +1373,9 @@ TEST_CASE(ServerUnitFixture, test_tokenizer_deepseek_isolates_digits_and_cjk) {
 // <0xNN> tokens, one per UTF-8 byte, as Hugging Face's byte_fallback does: "a b"
 // (no-break space) is a | <0xC2> | <0xA0> | b. The engine wrote the first byte only.
 TEST_CASE(ServerUnitFixture, test_tokenizer_sentencepiece_byte_fallback_writes_every_byte) {
-    std::vector<std::string> tokens = {"<pad>", "<eos>", "<bos>", "a", "b", "\xE2\x96\x81"};
-    std::vector<uint32_t> types = {3, 3, 3, 1, 1, 1};
+    std::vector<std::string> tokens = {"<pad>", "<eos>", "<bos>", "a", "b", "\xE2\x96\x81",
+                                       "▁❤\uFE0F", "❤\uFE0F❤\uFE0F"};
+    std::vector<uint32_t> types = {3, 3, 3, 1, 1, 1, 1, 1};
     for (int byte = 0; byte < 256; ++byte) {
         char buf[8];
         std::snprintf(buf, sizeof(buf), "<0x%02X>", byte);
@@ -1373,6 +1410,9 @@ TEST_CASE(ServerUnitFixture, test_tokenizer_sentencepiece_byte_fallback_writes_e
     for (const std::string text : {"a\xC2\xA0" "b", "a\xE3\x80\x80" "b", "\xF0\x9F\x98\x80"}) {
         TEST_ASSERT(tok.decode(tok.encode(text)) == text);
     }
+    // U+FE0F is a mark, but Gemma's tokenizer does not split it from its emoji.
+    TEST_ASSERT(tok.encode(" ❤\uFE0F") == ids({"▁❤\uFE0F"}));
+    TEST_ASSERT(tok.encode("❤\uFE0F❤\uFE0F") == ids({"❤\uFE0F❤\uFE0F"}));
 }
 
 TEST_CASE(ServerUnitFixture,
