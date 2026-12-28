@@ -2,6 +2,7 @@
 
 #include "nemochonk_backend.h"
 
+#include "common/sampled_verify.h"
 #include "common/sampler.h"
 #include "nemochonk_graph.h"
 
@@ -25,116 +26,6 @@ bool is_gpu_greedy_sampler(const SamplerCfg & cfg) {
              cfg.freq_pen == 0.0f && cfg.pres_pen == 0.0f &&
              cfg.constraint == nullptr));
 }
-
-// Build a sparse probability distribution directly from GPU top-k candidates.
-// When `require_exact_min_p` is true (target verify), returns false unless
-// top_k/top_p truncation are inactive, every candidate is finite and in-range
-// without duplicates, and max_logit + log(min_p) > floor (proving every omitted
-// token is pruned by min_p and keeping exact double-precision parity with
-// sampler_distribution). When false (draft distribution q), any valid finite
-// candidate distribution is exact under Leviathan/Chen rejection sampling.
-bool build_dist_from_topk(const float * vals, const int32_t * ids,
-                          int n_cand, int k_per_split, bool has_expert,
-                          int vocab, const SamplerCfg & cfg,
-                          bool require_exact_min_p,
-                          std::vector<std::pair<float, int>> & out) {
-    if (n_cand <= 0 || vocab <= 0) return false;
-    if (require_exact_min_p) {
-        const bool has_top_k = cfg.top_k > 0 && cfg.top_k < vocab;
-        const bool has_top_p = cfg.top_p > 0.0f && cfg.top_p < 1.0f;
-        if (cfg.min_p <= 0.0f || has_top_k || has_top_p) return false;
-    }
-    float max_l = -INFINITY;
-    float floor_t = INFINITY, floor_e = INFINITY;
-    for (int i = 0; i < n_cand; ++i) {
-        const float v = vals[i];
-        const int32_t id = ids[i];
-        if (!std::isfinite(v) || id < 0 || id >= vocab) return false;
-        if (v > max_l) max_l = v;
-        if (has_expert && i >= k_per_split) {
-            if (v < floor_e) floor_e = v;
-        } else {
-            if (v < floor_t) floor_t = v;
-        }
-    }
-    const float floor_all = has_expert ? std::max(floor_t, floor_e) : floor_t;
-    const float min_p_thr = (cfg.min_p > 0.0f)
-        ? (max_l + std::log(std::min(cfg.min_p, 1.0f))) : -INFINITY;
-    if (require_exact_min_p && !(min_p_thr > floor_all)) return false;
-
-    out.clear();
-    out.reserve((size_t) n_cand);
-    for (int i = 0; i < n_cand; ++i) {
-        if (vals[i] >= min_p_thr) out.push_back({vals[i], ids[i]});
-    }
-    if (out.empty()) return false;
-    // Reject duplicate candidate IDs (O(n log n) over <= 128 items).
-    std::sort(out.begin(), out.end(),
-        [](const auto & a, const auto & b) {
-            return a.second != b.second ? a.second < b.second : a.first > b.first;
-        });
-    for (size_t i = 1; i < out.size(); ++i) {
-        if (out[i].second == out[i - 1].second) return false;
-    }
-
-    if (!require_exact_min_p) {
-        if (cfg.top_k > 0 && (int) out.size() > cfg.top_k) {
-            std::partial_sort(out.begin(), out.begin() + cfg.top_k, out.end(),
-                [](const auto & a, const auto & b) {
-                    return a.first != b.first ? a.first > b.first : a.second < b.second;
-                });
-            out.resize((size_t) cfg.top_k);
-        } else if (cfg.top_p > 0.0f && cfg.top_p < 1.0f) {
-            std::sort(out.begin(), out.end(),
-                [](const auto & a, const auto & b) {
-                    return a.first != b.first ? a.first > b.first : a.second < b.second;
-                });
-        }
-    }
-
-    const float inv_t = 1.0f / std::max(1e-3f, cfg.temp);
-    const float maxv = max_l * inv_t;
-    thread_local std::vector<double> wd;
-    wd.resize(out.size());
-    double Z = 0.0;
-    for (size_t i = 0; i < out.size(); ++i) {
-        const double w = std::exp((double) out[i].first * inv_t - maxv);
-        wd[i] = w;
-        Z += w;
-    }
-    if (!std::isfinite(Z) || !(Z > 0.0)) return false;
-
-    if (!require_exact_min_p && cfg.top_p > 0.0f && cfg.top_p < 1.0f) {
-        const double target = (double) cfg.top_p * Z;
-        double cum = 0.0;
-        size_t cut = out.size();
-        for (size_t i = 0; i < out.size(); ++i) {
-            cum += wd[i];
-            if (cum >= target) { cut = i + 1; break; }
-        }
-        out.resize(cut);
-        wd.resize(cut);
-        double Zc = 0.0;
-        for (double w : wd) Zc += w;
-        if (!std::isfinite(Zc) || !(Zc > 0.0)) return false;
-        Z = Zc;
-    }
-    for (size_t i = 0; i < out.size(); ++i) {
-        out[i].first = (float) (wd[i] / Z);
-    }
-    return true;
-}
-
-struct QLutGuard {
-    std::vector<float> & lut;
-    const std::vector<std::pair<float, int>> & dist;
-    int vocab;
-    ~QLutGuard() {
-        for (const auto & e : dist) {
-            if (e.second >= 0 && e.second < vocab) lut[(size_t) e.second] = 0.0f;
-        }
-    }
-};
 
 }  // namespace
 
@@ -952,7 +843,7 @@ BatchEngine::DecodeOutput NemochonkBatchEngine::decode_mtp(
 
     const bool use_gpu_greedy = is_gpu_greedy_sampler(s.sampler);
     const bool use_stochastic_spec =
-        !use_gpu_greedy && !s.sampler.seeded() && s.sampler.temp > 0.0f && s.sampler.constraint == nullptr;
+        !use_gpu_greedy && stochastic_spec_eligible(s.sampler);
 
     constexpr int kSpecTopK = 64;
     const bool no_penalties = (s.sampler.rep_pen <= 1.0f && s.sampler.freq_pen == 0.0f && s.sampler.pres_pen == 0.0f);
@@ -960,10 +851,12 @@ BatchEngine::DecodeOutput NemochonkBatchEngine::decode_mtp(
     const bool draft_use_topk =
         use_stochastic_spec && no_penalties && gpu_cand_ok && vocab > kSpecTopK &&
         owner_.w_.mtp.layer.expert_on_target;
+    const bool target_topk_eligible =
+        (s.sampler.min_p > 0.0f) ||
+        (s.sampler.top_k > 0 && s.sampler.top_k < kSpecTopK);
     const bool target_use_topk =
         use_stochastic_spec && no_penalties && gpu_cand_ok &&
-        s.sampler.min_p > 0.0f && s.sampler.top_k <= 0 &&
-        (s.sampler.top_p <= 0.0f || s.sampler.top_p >= 1.0f) &&
+        target_topk_eligible &&
         vocab > kSpecTopK &&
         (!owner_.w_.output_expert ||
          (owner_.w_.vocab_target > kSpecTopK && owner_.w_.vocab_expert > kSpecTopK));
@@ -1034,9 +927,9 @@ BatchEngine::DecodeOutput NemochonkBatchEngine::decode_mtp(
                 auto & q_dist = draft_dists[(size_t) i];
                 bool ok_q = false;
                 if (draft_use_topk && !draft_top_ids.empty()) {
-                    ok_q = build_dist_from_topk(draft_top_vals.data(), draft_top_ids.data(),
-                                                (int) draft_top_ids.size(), kSpecTopK, false,
-                                                vocab, s.sampler, /*require_exact_min_p=*/false, q_dist);
+                    ok_q = topk_sampler_distribution(draft_top_vals.data(), draft_top_ids.data(),
+                                                     (int) draft_top_ids.size(), kSpecTopK, false,
+                                                     vocab, s.sampler, /*require_exact=*/false, q_dist);
                 } else if ((int) draft_logits.size() == vocab) {
                     sampler_distribution(draft_logits.data(), vocab, s.sampler, draft_hist, q_dist);
                     ok_q = !q_dist.empty();
@@ -1112,10 +1005,10 @@ BatchEngine::DecodeOutput NemochonkBatchEngine::decode_mtp(
     const int target_top_stride = has_exp_top ? 2 * kSpecTopK : kSpecTopK;
     auto build_target_dist = [&](int r, std::vector<std::pair<float, int>> & dist) {
         if (has_target_top &&
-            build_dist_from_topk(target_top_vals.data() + (size_t) r * (size_t) target_top_stride,
-                                 target_top_ids.data() + (size_t) r * (size_t) target_top_stride,
-                                 target_top_stride, kSpecTopK, has_exp_top,
-                                 vocab, s.sampler, /*require_exact_min_p=*/true, dist)) {
+            topk_sampler_distribution(target_top_vals.data() + (size_t) r * (size_t) target_top_stride,
+                                      target_top_ids.data() + (size_t) r * (size_t) target_top_stride,
+                                      target_top_stride, kSpecTopK, has_exp_top,
+                                      vocab, s.sampler, /*require_exact=*/true, dist)) {
             return;
         }
         sampler_distribution(fetch_row(r), vocab, s.sampler, s.history, dist);
@@ -1128,10 +1021,7 @@ BatchEngine::DecodeOutput NemochonkBatchEngine::decode_mtp(
     bool broke = false;
     int32_t final_tok = -1;
     if (use_stochastic_spec) {
-        thread_local std::vector<float> q_lut;
-        if ((int) q_lut.size() < vocab) q_lut.assign((size_t) vocab, 0.0f);
         std::vector<std::pair<float, int>> p_dist;
-        std::vector<std::pair<float, int>> res_dist;
         for (int i = 0; i < k; ++i) {
             build_target_dist(i, p_dist);
             if (p_dist.empty()) {
@@ -1139,53 +1029,26 @@ BatchEngine::DecodeOutput NemochonkBatchEngine::decode_mtp(
                 out.error = "empty target sampling distribution";
                 return out;
             }
-            const auto & q_dist = draft_dists[(size_t) i];
-            QLutGuard q_guard{q_lut, q_dist, vocab};
-            for (const auto & qe : q_dist) {
-                if (qe.second >= 0 && qe.second < vocab && std::isfinite(qe.first) && qe.first > 0.0f) {
-                    q_lut[(size_t) qe.second] = qe.first;
-                }
+            int32_t emitted_tok = -1;
+            const bool keep = stochastic_spec_accept_or_residual(
+                dr[(size_t) i], p_dist, draft_dists[(size_t) i], vocab, s.rng, emitted_tok);
+            if (emitted_tok < 0) {
+                out.failed = true;
+                out.error = "empty target sampling distribution";
+                return out;
             }
-            const int32_t cand = dr[(size_t) i];
-            const float q_d = (cand >= 0 && cand < vocab) ? q_lut[(size_t) cand] : 0.0f;
-            float p_d = 0.0f;
-            for (const auto & pe : p_dist) {
-                if (pe.second == cand) {
-                    p_d = std::isfinite(pe.first) ? pe.first : 0.0f;
-                    break;
-                }
-            }
-            const bool keep = (q_d > 0.0f && p_d > 0.0f) && (unif(s.rng) * (double) q_d < (double) p_d);
+            s.history.push_back(emitted_tok);
+            new_tokens.push_back(emitted_tok);
+            final_tok = emitted_tok;
+            j = i;
             if (keep) {
-                s.history.push_back(cand);
-                new_tokens.push_back(cand);
-                final_tok = cand;
-                j = i;
                 ++accepted;
-                if (token_is_eos(cand)) {
+                if (token_is_eos(emitted_tok)) {
                     broke = true;
                     break;
                 }
                 continue;
             }
-            // Lossless speculative residual draw: norm(max(0, p - q)).
-            res_dist.clear();
-            double rsum = 0.0;
-            for (const auto & pe : p_dist) {
-                if (pe.second < 0 || pe.second >= vocab || !std::isfinite(pe.first)) continue;
-                const float diff = pe.first - q_lut[(size_t) pe.second];
-                if (diff > 0.0f) {
-                    res_dist.push_back({diff, pe.second});
-                    rsum += (double) diff;
-                }
-            }
-            const int32_t sampled = (rsum > 0.0)
-                ? sampler_draw(res_dist, unif(s.rng))
-                : sampler_draw(p_dist, unif(s.rng));
-            s.history.push_back(sampled);
-            new_tokens.push_back(sampled);
-            final_tok = sampled;
-            j = i;
             broke = true;
             break;
         }
