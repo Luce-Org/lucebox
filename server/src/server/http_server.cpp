@@ -3242,6 +3242,125 @@ std::string output_constraint_grammar(const nlohmann::ordered_json & schema,
     });
 }
 
+std::string default_thinking_marker(const std::string & arch,
+                                    const std::string & card_marker) {
+    if (!card_marker.empty()) return card_marker;
+    if (arch == "gemma4") return "<channel|>";
+    if (arch_is_inkling2_family(arch)) return "<|end_message|>";
+    if (arch == "muse_glimmer" || arch == "muse-glimmer") return "<|eom|>";
+    if (arch == "nemochonk") return "[/THINK]";
+    return "</think>";
+}
+
+static bool thinking_marker_is_structural(const Tokenizer & tokenizer,
+                                          const std::vector<int32_t> & ids) {
+    if (ids.empty()) return false;
+    for (int32_t id : ids) {
+        if (id < 0 || !tokenizer.is_added_token(id)) return false;
+    }
+    return true;
+}
+
+std::string configure_thinking_markers(ServerConfig & config,
+                                       const Tokenizer & tokenizer,
+                                       const std::string & card_marker,
+                                       const std::string & card_hint) {
+    const std::string marker = default_thinking_marker(config.arch, card_marker);
+    const int32_t marker_id = tokenizer.token_to_id(marker);
+    if (marker_id >= 0 && tokenizer.is_added_token(marker_id)) {
+        config.think_marker_token_ids = {marker_id};
+    } else {
+        config.think_marker_token_ids = tokenizer.encode(marker);
+    }
+    if (config.arch == "nemochonk") {
+        const int32_t open_id = tokenizer.token_to_id("[THINK]");
+        config.think_open_token_ids = open_id >= 0
+            ? std::vector<int32_t>{open_id}
+            : tokenizer.encode("[THINK]");
+    }
+    config.think_close_token_ids.clear();
+    if (config.hard_limit_reply_budget <= 0) {
+        return {};
+    }
+    const bool muse = config.arch == "muse_glimmer" || config.arch == "muse-glimmer";
+    // Muse's assistant turn is recipient-envelope messages; closing
+    // thinking ends the current self message and opens a user answer.
+    const std::string muse_close = "<|eom|><|start|>assistant to=user<|message|>";
+    const std::string close_text = !card_hint.empty()
+                                       ? card_hint
+                                       : (muse ? muse_close : marker);
+    config.think_close_token_ids = tokenizer.encode(close_text);
+    return close_text;
+}
+
+bool thinking_tags_are_tokens(const ServerConfig & config,
+                              const Tokenizer & tokenizer,
+                              const std::string & chat_codec_id) {
+    const auto has_added_marker = [&](const char * text) {
+        const int32_t id = tokenizer.token_to_id(text);
+        return id >= 0 && tokenizer.is_added_token(id);
+    };
+    if (config.arch == "nemochonk" || chat_codec_id.rfind("nemochonk/", 0) == 0) {
+        return has_added_marker("[/THINK]");
+    }
+    if (config.arch == "gemma4") {
+        return has_added_marker("<channel|>");
+    }
+    if (arch_is_inkling2_family(config.arch) || chat_codec_id.rfind("inkling2/", 0) == 0) {
+        return has_added_marker("<|end_message|>") || think_close_token(tokenizer) >= 0;
+    }
+    if (!chat_codec_id.empty()) {
+        return think_close_token(tokenizer) >= 0 ||
+               thinking_marker_is_structural(tokenizer, config.think_marker_token_ids);
+    }
+    return false;
+}
+
+void configure_thinking_wait(OutputConstraint::Options & options,
+                             const ServerConfig & config,
+                             const Tokenizer & tokenizer,
+                             const std::string & chat_codec_id) {
+    const bool is_nemochonk = config.arch == "nemochonk" ||
+        chat_codec_id.rfind("nemochonk/", 0) == 0;
+    const std::string fallback_arch = is_nemochonk ? std::string("nemochonk") : config.arch;
+    options.wait_for = config.think_marker_token_ids.empty()
+        ? default_thinking_marker(fallback_arch)
+        : tokenizer.decode(config.think_marker_token_ids);
+    options.wait_for_token = -1;
+    options.wait_for_tokens.clear();
+    if (!thinking_tags_are_tokens(config, tokenizer, chat_codec_id)) {
+        return;
+    }
+    if (!config.think_marker_token_ids.empty()) {
+        // Only promote to structural token matching when every marker token is a
+        // verified added/control token; ordinary BPE pieces must stay text-matched.
+        if (thinking_marker_is_structural(tokenizer, config.think_marker_token_ids)) {
+            options.wait_for_tokens = config.think_marker_token_ids;
+            if (config.think_marker_token_ids.size() == 1) {
+                options.wait_for_token = config.think_marker_token_ids.front();
+            }
+        }
+        return;
+    }
+    int32_t close_id = -1;
+    if (is_nemochonk) {
+        const int32_t id = tokenizer.token_to_id("[/THINK]");
+        if (id >= 0 && tokenizer.is_added_token(id)) close_id = id;
+    } else if (config.arch == "gemma4") {
+        const int32_t id = tokenizer.token_to_id("<channel|>");
+        if (id >= 0 && tokenizer.is_added_token(id)) close_id = id;
+    } else if (arch_is_inkling2_family(config.arch) || chat_codec_id.rfind("inkling2/", 0) == 0) {
+        const int32_t id = tokenizer.token_to_id("<|end_message|>");
+        if (id >= 0 && tokenizer.is_added_token(id)) close_id = id;
+    } else {
+        close_id = think_close_token(tokenizer);
+    }
+    if (close_id >= 0) {
+        options.wait_for_token = close_id;
+        options.wait_for_tokens = {close_id};
+    }
+}
+
 json pflash_passthrough_body(
         const ServerConfig & config, const ParsedRequest & req,
         const std::string & upstream_model, int effective_max_output) {
@@ -3333,23 +3452,8 @@ bool HttpServer::attach_output_constraint(SocketHandle fd, ParsedRequest & req) 
     }
     OutputConstraint::Options options;
     if (req.started_in_thinking) {
-        const bool is_nemochonk = config_.arch == "nemochonk" ||
-            (chat_codec_ && chat_codec_->id().rfind("nemochonk/", 0) == 0);
-        options.wait_for = config_.think_marker_token_ids.empty()
-            ? std::string(is_nemochonk ? "[/THINK]" : "</think>")
-            : tokenizer_.decode(config_.think_marker_token_ids);
-        if (think_tags_are_tokens()) {
-            if (config_.think_marker_token_ids.size() == 1) {
-                options.wait_for_token = config_.think_marker_token_ids.front();
-            } else if (is_nemochonk) {
-                const int32_t close_id = tokenizer_.token_to_id("[/THINK]");
-                if (close_id >= 0 && tokenizer_.is_added_token(close_id)) {
-                    options.wait_for_token = close_id;
-                }
-            } else {
-                options.wait_for_token = think_close_token(tokenizer_);
-            }
-        }
+        http_detail::configure_thinking_wait(
+            options, config_, tokenizer_, chat_codec_ ? chat_codec_->id() : std::string());
     }
     options.release_prefixes = std::move(openers);
     options.calls_only = must_call;
@@ -7793,13 +7897,8 @@ json HttpServer::memory_json() const {
 }
 
 bool HttpServer::think_tags_are_tokens() const {
-    // NemoChonk uses [THINK]/[/THINK] control tokens as thinking boundaries
-    // (think_close_token checks "</think>", so arch/codec match explicitly).
-    return config_.arch == "nemochonk" ||
-        (chat_codec_ &&
-         (think_close_token(tokenizer_) >= 0 ||
-          chat_codec_->id().rfind("inkling2/", 0) == 0 ||
-          chat_codec_->id().rfind("nemochonk/", 0) == 0));
+    return http_detail::thinking_tags_are_tokens(
+        config_, tokenizer_, chat_codec_ ? chat_codec_->id() : std::string());
 }
 
 bool HttpServer::save_generated_turn(
