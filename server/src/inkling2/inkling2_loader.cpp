@@ -3,6 +3,7 @@
 
 #include "inkling2_internal.h"
 
+#include "common/cuda_graph_overrides.h"
 #include "common/gguf_kv.h"
 #include "common/gguf_mmap.h"
 #include "common/parallel_upload.h"
@@ -1555,7 +1556,11 @@ bool load_inkling2_dspark_safetensors(const std::string & path,
         }
         ggml_backend_tensor_set(t_wt, ho_wt.data(), 0, ho_wt.size() * sizeof(float));
         ggml_backend_tensor_set(t_b,  ho_b.data(),  0, ho_b.size()  * sizeof(float));
-        const ggml_status fold_status = ggml_backend_graph_compute(backend, gf);
+        ggml_status fold_status = GGML_STATUS_SUCCESS;
+        {
+            ScopedCudaGraphOverrides no_graph(/*disable_graphs=*/true);
+            fold_status = ggml_backend_graph_compute(backend, gf);
+        }
         ggml_backend_synchronize(backend);
         ggml_gallocr_free(ga);
         ggml_free(fctx);

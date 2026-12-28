@@ -3520,10 +3520,10 @@ static Qwen4ExpForwardResult forward_impl(ggml_backend_t backend,
 
     ggml_status status;
     {   // verify: every matmul column equals its single-token product (see ggml_backend_cuda_set_mmvq_batch_invariant)
-        // Split prompt chunks: no HIP graph capture (long kernels gain nothing, and
-        // capture fails on allocating kernels such as the CUB segmented sort).
+        // Transient (!pool) prefill graphs are freed right after compute without invalidating the graph cache,
+        // and split prompt chunks gain nothing from capture (allocating kernels such as CUB segmented sort fail).
         const bool batch_inv = verify && qwen4exp_batch_invariant_enabled();
-        ScopedCudaGraphOverrides invariant(split && T > kSplitShortRows, 0, false, 0, /*mmvq_batch_invariant=*/batch_inv);
+        ScopedCudaGraphOverrides invariant(!pool || (split && T > kSplitShortRows), 0, false, 0, /*mmvq_batch_invariant=*/batch_inv);
         if (split && w.hot) w.hot->tick(backend, w, T <= QWEN4EXP_MTP_MAX_VERIFY ? 0 : (int) T);
         if ((int) kv_len > cache.kv_dirty_rows) cache.kv_dirty_rows = (int) kv_len;
         if (qsa_ratio(w) > 0) {
@@ -6814,7 +6814,9 @@ bool qwen4exp_prefill_batched(ggml_backend_t backend,
 
     ggml_status status;
     {
-        ScopedCudaGraphOverrides invariant(split && total_T > kSplitShortRows, 0, false, 0,
+        // Packed prefill always allocates a one-shot arena (pool=nullptr) and
+        // frees it right after compute, so never capture a HIP/CUDA graph.
+        ScopedCudaGraphOverrides invariant(/*disable_graphs=*/true, 0, false, 0,
                                            /*mmvq_batch_invariant=*/false);
         if (split && w.hot) w.hot->tick(backend, w, (int) total_T);
         if (out_mutated) *out_mutated = true;

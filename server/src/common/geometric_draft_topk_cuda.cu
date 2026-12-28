@@ -1046,4 +1046,10 @@ bool geometric_extract_dflash2_tree_scores_cuda(
     return ok;
 }
 
+void geometric_draft_topk_release_device(int device) {
+    if (scratch.device == device) {
+        scratch.reset();
+    }
+}
+
 }  // namespace luce::common

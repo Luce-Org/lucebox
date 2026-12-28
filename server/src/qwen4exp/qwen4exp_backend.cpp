@@ -9,6 +9,9 @@
 #include "common/parallel_upload.h"
 #include "common/peer_access.h"
 #include "common/sampler.h"
+#ifdef LUCE_HAVE_GPU_SAMPLER
+#include "common/geometric_sampler_cuda.h"
+#endif
 #include "common/snapshot_backend.h"
 #include "pflash/pflash_window.h"
 
@@ -977,6 +980,14 @@ int Qwen4ExpBackend::plan_chunk(Qwen4ExpChunkPlan * plan) {
     return chosen;
 }
 
+static void release_qwen4exp_gpu_thread_scratch(int gpu) {
+    if (gpu < 0) return;
+    luce_copy_stream_release_device(gpu);
+#ifdef LUCE_HAVE_GPU_SAMPLER
+    geometric_sampler_release_device(gpu);
+#endif
+}
+
 void Qwen4ExpBackend::release_target() {
     for (int i = 0; i < kMaxSlots; ++i) {
         snapshot_free(i);
@@ -990,7 +1001,12 @@ void Qwen4ExpBackend::release_target() {
     free_qwen4exp_slot_states(slot_states_);
     vision_.reset();
     free_qwen4exp_weights(weights_);
-    ggml_backend_cuda_trim_pool(backend_); // also frees the bf16 weight shadows keyed by the freed weights' addresses
+    release_qwen4exp_gpu_thread_scratch(target_gpu());
+    ggml_backend_cuda_release_device(backend_);
+    if (weights_.expert_backend) {
+        release_qwen4exp_gpu_thread_scratch(expert_gpu());
+        ggml_backend_cuda_release_device(weights_.expert_backend);
+    }
 }
 
 // Slot 0 of the concurrency engine; with concurrent slots its recurrent state is
@@ -1306,14 +1322,19 @@ void Qwen4ExpBackend::release_device_state(bool keep_experts) {
     vision_.reset();
     free_qwen4exp_weights(weights_, keep_experts);
     const double s_weights = lap();
-    // The pools' cached blocks, retained graphs and the weight shadows keyed by the freed weights' addresses.
+    // Release the target GPU's pools, graphs, streams, BLAS handles and static scratch so a peer process
+    // takes the device cleanly with no lingering KFD queues or VRAM footprint under CWSR.
     if (backend_) {
-        ggml_backend_cuda_trim_pool(backend_); // also frees the bf16 weight shadows keyed by the freed weights' addresses
-        ggml_backend_synchronize(backend_);
+        release_qwen4exp_gpu_thread_scratch(target_gpu());
+        ggml_backend_cuda_release_device(backend_);
     }
     if (weights_.expert_backend) {
-        ggml_backend_cuda_trim_pool(weights_.expert_backend);
-        if (!keep_experts) ggml_backend_synchronize(weights_.expert_backend);
+        if (keep_experts) {
+            ggml_backend_cuda_trim_pool(weights_.expert_backend);
+        } else {
+            release_qwen4exp_gpu_thread_scratch(expert_gpu());
+            ggml_backend_cuda_release_device(weights_.expert_backend);
+        }
     }
     std::fprintf(stderr, "[qwen4exp] release stages: engine %.2f, caches %.2f, weights %.2f, pools %.2f s\n",
                  s_engine, s_caches, s_weights, lap());
@@ -1344,8 +1365,8 @@ bool Qwen4ExpBackend::release_gpus(const std::vector<int> & gpus, std::string & 
         free_qwen4exp_weights(weights_, /*keep_experts=*/false);
         free_kept_remote_bufs();
         if (weights_.expert_backend) {
-            ggml_backend_cuda_trim_pool(weights_.expert_backend);
-            ggml_backend_synchronize(weights_.expert_backend);
+            release_qwen4exp_gpu_thread_scratch(expert_gpu());
+            ggml_backend_cuda_release_device(weights_.expert_backend);
         }
     }
     held_ = want;
