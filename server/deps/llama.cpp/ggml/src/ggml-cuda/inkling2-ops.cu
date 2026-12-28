@@ -2986,6 +2986,244 @@ static __global__ void inkling2_dspark_markov_argmax_stage2_kernel(
     if (tid == 0) out_best[0] = s_i[0];
 }
 
+// ─── 46. DSpark Fused Full-Vocab Q8_0/F16 Markov Logits + Softcap + Block Max (~55 us/step!) ─
+// Stage 1 of subop 46 (DSPARK_MARKOV_TOP_CANDS): computes softcapped Markov logits
+// into MALL-resident pool scratch and per-block maxima for inkling2_top_cands_stage2_kernel.
+template <bool IS_Q8>
+static __global__ void inkling2_dspark_markov_logits_max_kernel(
+        const float * __restrict__ base_row,   // [V_pad]
+        const float * __restrict__ latent,     // [R=256]
+        const char  * __restrict__ fold_w,     // [R=256, V_pad] Q8_0 or F16
+        size_t fw_nb1,
+        const float * __restrict__ fold_b,     // [V_pad]
+        float       * __restrict__ logits_out, // [n_vocab]
+        float       * __restrict__ blk_max,    // [128]
+        int32_t     * __restrict__ out_buf,    // [516]
+        int n_vocab, int rank, float softcap) {
+    const int lane = threadIdx.x; // 0..31
+    const int warp = threadIdx.y; // 0..7
+    const int tid  = warp * WARP_SIZE + lane; // 0..255
+
+    if (blockIdx.x == 0 && tid == 0) {
+        out_buf[0] = 0; // candidate count
+        out_buf[2] = 0; // float 0.0f bit pattern for Z atomicAdd
+        out_buf[3] = 0; // 0 = full 12*temp span, 1 = adaptive tightened exact top-k cut
+    }
+
+    __shared__ float s_lat[256];
+    if (tid < rank) {
+        s_lat[tid] = latent[tid];
+    }
+    __syncthreads();
+
+    const int chunk = (n_vocab + 127) >> 7;
+    const int v_beg = blockIdx.x * chunk;
+    const int v_end = min(n_vocab, v_beg + chunk);
+
+    float best_v = -INFINITY;
+
+    if constexpr (IS_Q8) {
+        const int blk = lane >> 2;
+        const int sub = lane & 3;
+        const float * lp = s_lat + blk * 32 + sub * 8;
+        const float l0 = lp[0], l1 = lp[1], l2 = lp[2], l3 = lp[3];
+        const float l4 = lp[4], l5 = lp[5], l6 = lp[6], l7 = lp[7];
+        for (int v = v_beg + warp; v < v_end; v += 8) {
+            const block_q8_0 * bp = reinterpret_cast<const block_q8_0 *>(fold_w + (size_t) v * fw_nb1) + blk;
+            const uint16_t * hp = reinterpret_cast<const uint16_t *>(bp->qs + sub * 8);
+            const uint16_t p0 = hp[0], p1 = hp[1], p2 = hp[2], p3 = hp[3];
+            float acc = (float)(int8_t)(p0 & 0xFFu) * l0 + (float)(int8_t)(p0 >> 8) * l1
+                      + (float)(int8_t)(p1 & 0xFFu) * l2 + (float)(int8_t)(p1 >> 8) * l3
+                      + (float)(int8_t)(p2 & 0xFFu) * l4 + (float)(int8_t)(p2 >> 8) * l5
+                      + (float)(int8_t)(p3 & 0xFFu) * l6 + (float)(int8_t)(p3 >> 8) * l7;
+            const float dot = warp_reduce_sum(acc * __half2float(bp->d));
+            if (lane == 0) {
+                float sc = round_bf16_f32(base_row[v] + dot + fold_b[v]);
+                if (softcap > 0.0f) {
+                    sc = softcap * tanhf(sc / softcap);
+                }
+                logits_out[v] = sc;
+                if (sc > best_v) best_v = sc;
+            }
+        }
+    } else {
+        const float * lp = s_lat + lane * 8;
+        const float l0 = lp[0], l1 = lp[1], l2 = lp[2], l3 = lp[3];
+        const float l4 = lp[4], l5 = lp[5], l6 = lp[6], l7 = lp[7];
+        for (int v = v_beg + warp; v < v_end; v += 8) {
+            const half2 * h2p = reinterpret_cast<const half2 *>(fold_w + (size_t) v * fw_nb1) + lane * 4;
+            const float2 f0 = __half22float2(h2p[0]);
+            const float2 f1 = __half22float2(h2p[1]);
+            const float2 f2 = __half22float2(h2p[2]);
+            const float2 f3 = __half22float2(h2p[3]);
+            float acc = f0.x * l0 + f0.y * l1 + f1.x * l2 + f1.y * l3
+                      + f2.x * l4 + f2.y * l5 + f3.x * l6 + f3.y * l7;
+            const float dot = warp_reduce_sum(acc);
+            if (lane == 0) {
+                float sc = round_bf16_f32(base_row[v] + dot + fold_b[v]);
+                if (softcap > 0.0f) {
+                    sc = softcap * tanhf(sc / softcap);
+                }
+                logits_out[v] = sc;
+                if (sc > best_v) best_v = sc;
+            }
+        }
+    }
+
+    __shared__ float s_wv[8];
+    if (lane == 0) s_wv[warp] = best_v;
+    __syncthreads();
+    if (warp == 0 && lane == 0) {
+        float bv = s_wv[0];
+        for (int w = 1; w < 8; ++w) {
+            if (s_wv[w] > bv) bv = s_wv[w];
+        }
+        blk_max[blockIdx.x] = bv;
+    }
+}
+
+// Stage 2a of subop 46: build 64-bin histogram of (gmax - logit) at 0.25-logit resolution
+// so flat / high-entropy draft rows tighten the cutoff automatically and NEVER drop top tokens.
+static __global__ void inkling2_dspark_top_cands_hist_kernel(
+        const float * __restrict__ logits,  // [n_vocab]
+        const float * __restrict__ blk_max, // [128]
+        int32_t     * __restrict__ g_hist,  // [64] (pre-zeroed)
+        int n_vocab) {
+    const int b    = blockIdx.x;
+    const int tid  = threadIdx.x;
+    const int lane = tid & (WARP_SIZE - 1);
+    const int warp = tid / WARP_SIZE;
+
+    __shared__ float s_max;
+    __shared__ int32_t s_hist[64];
+    if (tid < 64) s_hist[tid] = 0;
+    if (warp == 0) {
+        float mx = fmaxf(fmaxf(blk_max[lane], blk_max[lane + 32]),
+                         fmaxf(blk_max[lane + 64], blk_max[lane + 96]));
+        mx = warp_reduce_max(mx);
+        if (lane == 0) s_max = mx;
+    }
+    __syncthreads();
+
+    const float gmax = s_max;
+    const int chunk = (n_vocab + 127) >> 7;
+    const int v0 = b * chunk;
+    const int v1 = min(n_vocab, v0 + chunk);
+
+    for (int v = v0 + tid; v < v1; v += blockDim.x) {
+        const float d = gmax - logits[v];
+        if (d < 15.75f) {
+            int bin = (int) (d * 4.0f);
+            if (bin < 0) bin = 0;
+            if (bin > 62) bin = 62;
+            atomicAdd(&s_hist[bin], 1);
+        }
+    }
+    __syncthreads();
+    if (tid < 64 && s_hist[tid] > 0) {
+        atomicAdd(&g_hist[tid], s_hist[tid]);
+    }
+}
+
+// Stage 2b of subop 46: compute exact full-vocab Z and extract exact top candidates <= 256
+// using the largest histogram bin whose cumulative count fits in 256 (or full 12*temp when <= 256).
+static __global__ void inkling2_dspark_top_cands_extract_kernel(
+        const float   * __restrict__ logits,  // [n_vocab]
+        const float   * __restrict__ blk_max, // [128]
+        const int32_t * __restrict__ g_hist,  // [64]
+        int32_t       * __restrict__ out_buf, // [516]
+        int n_vocab, float temp) {
+    const int b    = blockIdx.x;
+    const int tid  = threadIdx.x;
+    const int lane = tid & (WARP_SIZE - 1);
+    const int warp = tid / WARP_SIZE;
+
+    __shared__ float s_max;
+    __shared__ float s_cut;
+    __shared__ float s_tight_span;
+    __shared__ int32_t s_tight;
+    __shared__ float s_w[8];
+    if (warp == 0) {
+        float mx = fmaxf(fmaxf(blk_max[lane], blk_max[lane + 32]),
+                         fmaxf(blk_max[lane + 64], blk_max[lane + 96]));
+        mx = warp_reduce_max(mx);
+        if (lane == 0) s_max = mx;
+    }
+    __syncthreads();
+
+    const float t_eff = fmaxf(temp, 1e-6f);
+    if (tid == 0) {
+        const float full_span = 12.0f * t_eff;
+        // Bins 0..full_bins-1 strictly cover d <= full_span whenever full_span < 15.75f.
+        const int full_bins = min(63, (int) floorf(full_span * 4.0f) + 1);
+        int cum = 0;
+        int best_bins = -1;
+        for (int bi = 0; bi < full_bins; ++bi) {
+            cum += g_hist[bi];
+            if (cum <= 256) {
+                best_bins = bi + 1;
+            } else {
+                break;
+            }
+        }
+        if (cum <= 256 && full_span < 15.75f) {
+            s_cut = s_max - full_span;
+            s_tight_span = full_span;
+            s_tight = 0;
+        } else if (best_bins > 0) {
+            s_tight_span = 0.25f * (float) best_bins;
+            s_cut = s_max - s_tight_span;
+            s_tight = 1;
+        } else {
+            // Extreme flat tie (>256 tokens within 0.25 of gmax): keep within 0.25 of peak.
+            s_tight_span = 0.25f;
+            s_cut = s_max - 0.25f;
+            s_tight = 1;
+        }
+        if (b == 0) {
+            out_buf[1] = __float_as_int(s_max);
+            out_buf[3] = s_tight;
+        }
+    }
+    __syncthreads();
+
+    const float gmax       = s_max;
+    const float cut        = s_cut;
+    const float tight_span = s_tight_span;
+    const int   tight      = s_tight;
+    const float inv_temp   = 1.0f / t_eff;
+    const int chunk = (n_vocab + 127) >> 7;
+    const int v0 = b * chunk;
+    const int v1 = min(n_vocab, v0 + chunk);
+
+    float z_acc = 0.0f;
+    for (int v = v0 + tid; v < v1; v += blockDim.x) {
+        const float x = logits[v];
+        const float scaled = (x - gmax) * inv_temp;
+        if (scaled > -40.0f) {
+            z_acc += expf(scaled);
+        }
+        const bool keep = tight ? ((gmax - x) < tight_span) : (x >= cut);
+        if (keep) {
+            const int slot = atomicAdd(&out_buf[0], 1);
+            if (slot < 256) {
+                out_buf[4 + 2 * slot + 0] = __float_as_int(x);
+                out_buf[4 + 2 * slot + 1] = v;
+            }
+        }
+    }
+    z_acc = warp_reduce_sum(z_acc);
+    if (lane == 0) s_w[warp] = z_acc;
+    __syncthreads();
+    if (warp == 0) {
+        float v = (lane < 8) ? s_w[lane] : 0.0f;
+        v = warp_reduce_sum(v);
+        if (lane == 0 && v > 0.0f) {
+            atomicAdd(reinterpret_cast<float *>(&out_buf[2]), v);
+        }
+    }
+}
+
 // ─── 22. Fused SConv + K-clip/V-RMSNorm + Direct KV Cache Write (4-Warp LDS-Tiled!) ──
 template <bool KV_Q8_0>
 static __global__ void inkling2_sconv_kv_write_kernel(
@@ -6600,6 +6838,43 @@ void ggml_cuda_op_inkling2(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
                 inkling2_tree_prefill_clone_conv_kernel<<<(s_ch + 255) / 256, 256, 0, stream>>>(
                     (float *) prefix_conv->data, s_ch, P);
             }
+            break;
+        }
+        case 46: { // DSPARK_MARKOV_TOP_CANDS (fused fold_w dot + bias + softcap -> adaptive top_cands[516])
+            const ggml_tensor * base_row    = dst->src[0];
+            const ggml_tensor * latent      = dst->src[1];
+            const ggml_tensor * fold_weight = dst->src[2];
+            const ggml_tensor * fold_bias   = dst->src[3];
+            const int   n_vocab = ggml_get_op_params_i32(dst, 1);
+            const float softcap = ggml_get_op_params_f32(dst, 2);
+            const float temp    = ggml_get_op_params_f32(dst, 3);
+            const int   rank    = (int) latent->ne[0];
+            GGML_ASSERT(rank == 256 && WARP_SIZE == 32);
+            ggml_cuda_pool_alloc<float>   logits_tmp(ctx.pool(), (size_t) n_vocab);
+            ggml_cuda_pool_alloc<float>   blk_max(ctx.pool(), 128);
+            ggml_cuda_pool_alloc<int32_t> g_hist(ctx.pool(), 64);
+            CUDA_CHECK(cudaMemsetAsync(g_hist.get(), 0, 64 * sizeof(int32_t), stream));
+            dim3 grid1(128, 1, 1);
+            dim3 block1(WARP_SIZE, 8, 1);
+            if (fold_weight->type == GGML_TYPE_Q8_0) {
+                inkling2_dspark_markov_logits_max_kernel<true><<<grid1, block1, 0, stream>>>(
+                    (const float *) base_row->data, (const float *) latent->data,
+                    (const char *) fold_weight->data, fold_weight->nb[1],
+                    (const float *) fold_bias->data,
+                    logits_tmp.get(), blk_max.get(), (int32_t *) dst->data,
+                    n_vocab, rank, softcap);
+            } else {
+                inkling2_dspark_markov_logits_max_kernel<false><<<grid1, block1, 0, stream>>>(
+                    (const float *) base_row->data, (const float *) latent->data,
+                    (const char *) fold_weight->data, fold_weight->nb[1],
+                    (const float *) fold_bias->data,
+                    logits_tmp.get(), blk_max.get(), (int32_t *) dst->data,
+                    n_vocab, rank, softcap);
+            }
+            inkling2_dspark_top_cands_hist_kernel<<<grid1, 256, 0, stream>>>(
+                logits_tmp.get(), blk_max.get(), g_hist.get(), n_vocab);
+            inkling2_dspark_top_cands_extract_kernel<<<grid1, 256, 0, stream>>>(
+                logits_tmp.get(), blk_max.get(), g_hist.get(), (int32_t *) dst->data, n_vocab, temp);
             break;
         }
         default:

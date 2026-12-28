@@ -1793,10 +1793,15 @@ GenerateResult Qwen4ExpBackend::run(const GenerateRequest & req, const DaemonIO 
                                              look_match);
             }
         }
+        Qwen4ExpStochasticSpec stoch;
+        stoch.sampler = &req.sampler;
+        stoch.history = &history;
+        stoch.rng = &rng;
+        stoch.on_token = commit;
         if (!qwen4exp_mtp_step(backend_, weights_, cache_, pos, next, max_k, adaptive ? &mtp_width_ : nullptr,
                                mtp ? &mtp_pending : nullptr, sample_row, logits, step, on_drafts,
                                pick.lookup ? look.data() : nullptr, pick.lookup ? pick.width - 1 : 0,
-                               rows, top_n)) {
+                               rows, top_n, decode_check_ ? nullptr : &stoch)) {
             result.fail(GenerateErrorCode::DecodeFailed, step.error);
             return result;
         }

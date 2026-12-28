@@ -3111,6 +3111,11 @@ bool DeepSeek4Backend::load_model() {
         const bool two_gpu_ok = tp.in_process && tp.backend_valid &&
             tp.secondary_backend == PlacementBackend::Hip &&
             tp.secondary_gpu != cfg_.device.gpu && !tp.all_on_secondary && !force_full;
+        if (cluster_ && (ds4_cluster_is_expert_only_rank(*cluster_) || !tp.requested)) {
+            std::fprintf(stderr, "[deepseek4-cluster] --mmproj is not supported on a single-GPU "
+                                 "cluster rank without a secondary expert owner (--expert-device)\n");
+            return false;
+        }
         if (target_backend != PlacementBackend::Hip || cfg_.device.is_layer_split() ||
             (tp.requested && !two_gpu_ok) ||
             env_flag_enabled("LUCE_DS4_DENSE_TP_MASK")) {
@@ -3147,7 +3152,7 @@ bool DeepSeek4Backend::load_model() {
         return false;
     }
     const bool need_monolithic =
-        requires_monolithic_model() && !heterogeneous_tp && !expert_only_rank;
+        requires_monolithic_model() && !heterogeneous_tp && !expert_only_rank && !cluster_;
     if (target_backend == PlacementBackend::Hip &&
         (force_full || need_monolithic)) {
         // A fully resident model has no expert owners to place.
@@ -3467,7 +3472,7 @@ bool DeepSeek4Backend::bounded_replay_runs(bool images) const {
     const int cut = bounded_replay_cut();
     if (cut < 0 || cut + 1 >= w_.n_layer || images || !moe_hybrid_ ||
         !(expert_runtime_.compute || expert_backend_ ||
-          (cluster_ && ds4_cluster_is_expert_only_rank(*cluster_))) ||
+          (cluster_ && !expert_backend_ && moe_hybrid_ && moe_hybrid_->cold_backend_kind == MoeHybridColdBackend::None)) ||
         cache_.prefill_mode != PrefillAttentionMode::Dense) {
         return false;
     }
@@ -3908,7 +3913,7 @@ bool DeepSeek4Backend::init() {
     // agreed with the other ranks once the communicator is up.
     if (!setup_draft_swap()) return false;
     if (cluster_) {
-        if (!moe_hybrid_ || (!expert_backend_ && !ds4_cluster_is_expert_only_rank(*cluster_))) {
+        if (!moe_hybrid_ || (!expert_backend_ && moe_hybrid_->cold_backend_kind != MoeHybridColdBackend::None)) {
             std::fprintf(stderr, "[deepseek4-cluster] a cluster rank needs the hybrid expert "
                                  "tiers (--expert-device for the secondary owner)\n");
             return false;
@@ -4747,8 +4752,15 @@ bool DeepSeek4Backend::init_hybrid_model() {
         return false;
     }
 
+    if (cluster_ && (ds4_cluster_is_expert_only_rank(*cluster_) || !ds4_moe_tp_config(cfg_.device.gpu).requested)) {
+        if (!cfg_.mmproj_path.empty()) {
+            std::fprintf(stderr, "[deepseek4-cluster] --mmproj is not supported on a single-GPU "
+                                 "cluster rank without a secondary expert owner (--expert-device)\n");
+            return false;
+        }
+        return init_expert_only_shard();
+    }
     if (!load_vision()) return false;
-    if (cluster_ && ds4_cluster_is_expert_only_rank(*cluster_)) return init_expert_only_shard();
 
     std::string err;
     const int max_ctx = cfg_.max_ctx > 0 ? cfg_.max_ctx : 8192;
@@ -5714,7 +5726,7 @@ int DeepSeek4Backend::do_prefill(const std::vector<int32_t> & tokens,
     // every chunk the way rank 0 does.
     const bool layer_range_hybrid =
         moe_hybrid_ && (expert_runtime_.compute || expert_backend_ ||
-                        (cluster_ && ds4_cluster_is_expert_only_rank(*cluster_)));
+                        (cluster_ && moe_hybrid_->cold_backend_kind == MoeHybridColdBackend::None));
     const bool hybrid_batch_supported =
         !moe_hybrid_ || cache_.prefill_mode == PrefillAttentionMode::Sparse ||
         (cache_.prefill_mode == PrefillAttentionMode::Dense && layer_range_hybrid);
@@ -6383,7 +6395,7 @@ bool DeepSeek4Backend::do_decode(int committed, int n_gen,
 
             const int pos = std::max(0, committed + generated - 1);
             bool ok = false;
-            if (moe_hybrid_ && (expert_runtime_.compute || expert_backend_)) {
+            if (moe_hybrid_ && (expert_runtime_.compute || expert_backend_ || (cluster_ && moe_hybrid_->cold_backend_kind == MoeHybridColdBackend::None))) {
                 std::vector<float> hc_state;
                 ok = deepseek4_step_layer_range(
                     backend_, cfg_.device.gpu, w_, cache_, hc_state,
@@ -6888,7 +6900,7 @@ GenerateResult DeepSeek4Backend::generate_from_state(
                         return !spec_stopped;
                     },
                     (expert_runtime_.compute || expert_backend_ ||
-                     (cluster_ && ds4_cluster_is_expert_only_rank(*cluster_)))
+                     (cluster_ && moe_hybrid_ && moe_hybrid_->cold_backend_kind == MoeHybridColdBackend::None))
                         ? moe_hybrid_.get() : nullptr,
                     expert_runtime_.compute ? &expert_runtime_ : nullptr,
                     routing_stats_.get(),

@@ -19,6 +19,7 @@
 #include "qwen4exp_internal.h"
 #include "qwen4exp_cache.h"
 #include "common/paged_attention_config.h"
+#include "common/sampled_verify.h"
 #include "common/sampler.h"
 
 #include "ggml.h"
@@ -275,6 +276,17 @@ struct Qwen4ExpMtpStep {
     const char * error = nullptr;
 };
 
+// Optional lossless stochastic speculative sampling context for qwen4exp_mtp_step().
+// When provided and eligible (unseeded temp > 0, no grammar, non-lookup MTP round),
+// drafting samples from cached GPU top-k distributions and verifies with exact
+// Leviathan/Chen acceptance + residual sampling (common/sampled_verify.h).
+struct Qwen4ExpStochasticSpec {
+    const SamplerCfg * sampler = nullptr;
+    std::vector<int32_t> * history = nullptr;
+    std::mt19937_64 * rng = nullptr;
+    std::function<bool(int32_t &)> on_token;
+};
+
 // One decode step at `pos` feeding `token`: draft k tokens (the width controller's choice, or the cache's fixed
 // draft count without one, capped at max_k), verify them with the token in one forward, sample each row with
 // sample_row (fed token, the row, sample out; false ends generation) until a draft is rejected, roll the cache
@@ -291,7 +303,8 @@ bool qwen4exp_mtp_step(ggml_backend_t backend, const Qwen4ExpWeights & w, Qwen4E
                        std::vector<float> & logits, Qwen4ExpMtpStep & step,
                        const std::function<void(std::vector<int32_t> &)> & on_drafts = {},
                        const int32_t * lookup_drafts = nullptr, int n_lookup = 0,
-                       Qwen4ExpRows rows = Qwen4ExpRows::all, int top_n = 0);
+                       Qwen4ExpRows rows = Qwen4ExpRows::all, int top_n = 0,
+                       const Qwen4ExpStochasticSpec * stochastic = nullptr);
 
 // Decode one next token for each independent slot. `caches[s]` owns that
 // sequence's KV and recurrent state; `tokens[s]` and `positions[s]` are never
