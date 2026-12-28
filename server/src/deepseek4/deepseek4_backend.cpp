@@ -3111,6 +3111,11 @@ bool DeepSeek4Backend::load_model() {
         const bool two_gpu_ok = tp.in_process && tp.backend_valid &&
             tp.secondary_backend == PlacementBackend::Hip &&
             tp.secondary_gpu != cfg_.device.gpu && !tp.all_on_secondary && !force_full;
+        if (cluster_ && (ds4_cluster_is_expert_only_rank(*cluster_) || !tp.requested)) {
+            std::fprintf(stderr, "[deepseek4-cluster] --mmproj is not supported on a single-GPU "
+                                 "cluster rank without a secondary expert owner (--expert-device)\n");
+            return false;
+        }
         if (target_backend != PlacementBackend::Hip || cfg_.device.is_layer_split() ||
             (tp.requested && !two_gpu_ok) ||
             env_flag_enabled("LUCE_DS4_DENSE_TP_MASK")) {
@@ -4747,8 +4752,15 @@ bool DeepSeek4Backend::init_hybrid_model() {
         return false;
     }
 
+    if (cluster_ && (ds4_cluster_is_expert_only_rank(*cluster_) || !ds4_moe_tp_config(cfg_.device.gpu).requested)) {
+        if (!cfg_.mmproj_path.empty()) {
+            std::fprintf(stderr, "[deepseek4-cluster] --mmproj is not supported on a single-GPU "
+                                 "cluster rank without a secondary expert owner (--expert-device)\n");
+            return false;
+        }
+        return init_expert_only_shard();
+    }
     if (!load_vision()) return false;
-    if (cluster_ && (ds4_cluster_is_expert_only_rank(*cluster_) || !ds4_moe_tp_config(cfg_.device.gpu).requested)) return init_expert_only_shard();
 
     std::string err;
     const int max_ctx = cfg_.max_ctx > 0 ? cfg_.max_ctx : 8192;

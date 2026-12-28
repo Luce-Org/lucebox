@@ -2168,16 +2168,18 @@ static bool ds4_build_fused_verify_graph(
             // allocation is planned afresh instead of reused by node index.
             ggml_backend_sched_reset(fg.sched);
             ggml_backend_sched_replan(fg.sched);
-        } else if (single_gpu_hybrid) {
-            ggml_backend_t backends[2] = {
-                backend, hybrid->cpu_backend};
-            fg.sched = ggml_backend_sched_new(
-                backends, nullptr, 2, graph_capacity, false, true);
         } else {
-            ggml_backend_t backends[3] = {
-                backend, peer, hybrid->cpu_backend};
-            fg.sched = ggml_backend_sched_new(
-                backends, nullptr, 3, graph_capacity, false, true);
+            if (single_gpu_hybrid) {
+                ggml_backend_t backends[2] = {
+                    backend, hybrid->cpu_backend};
+                fg.sched = ggml_backend_sched_new(
+                    backends, nullptr, 2, graph_capacity, false, true);
+            } else {
+                ggml_backend_t backends[3] = {
+                    backend, peer, hybrid->cpu_backend};
+                fg.sched = ggml_backend_sched_new(
+                    backends, nullptr, 3, graph_capacity, false, true);
+            }
             if (!fg.sched) {
                 std::fprintf(stderr,
                              "[ds4-fused-verify] scheduler creation failed\n");
