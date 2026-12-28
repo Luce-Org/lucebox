@@ -924,6 +924,7 @@ bool Tokenizer::load_from_gguf(const char * model_path) {
     added_tokens_.clear();
     user_added_tokens_.clear();
     control_ids_.clear();
+    normal_tokens_.clear();
     bos_id_ = eos_id_ = eos_chat_id_ = -1;
     chat_template_.clear();
     pre_type_ = PreTokenizer::QWEN35;
@@ -997,8 +998,10 @@ bool Tokenizer::load_from_gguf(const char * model_path) {
         const size_t n_types_sz = gguf_get_arr_n(gctx, type_key);
         const int n_types = static_cast<int>(std::min<size_t>(n_types_sz, static_cast<size_t>(n_vocab)));
         const uint32_t * types = static_cast<const uint32_t *>(gguf_get_arr_data(gctx, type_key));
+        normal_tokens_.resize(n_types);
         for (int i = 0; i < n_types; i++) {
             const uint32_t ttype = types[i];
+            normal_tokens_[i] = ttype == 1;
             if (ttype == 3 || ttype == 4) {
                 const std::string & tok = id_to_token_[i];
                 if (!tok.empty()) {
@@ -1028,7 +1031,11 @@ bool Tokenizer::load_from_gguf(const char * model_path) {
                     tok.compare(0, open.size(), open) == 0 &&
                     tok.compare(tok.size() - close.size(), close.size(), close) == 0;
                 for (const char * m : kDsMarkers) marker = marker || tok == m;
-                if (marker) { added_tokens_.push_back({tok, (int32_t)i}); ++repaired; }
+                if (marker) {
+                    normal_tokens_[i] = false;
+                    added_tokens_.push_back({tok, (int32_t)i});
+                    ++repaired;
+                }
             }
             if (repaired > 0) {
                 std::fprintf(stderr, "[tokenizer] %zu DeepSeek control tokens were typed "
@@ -1101,6 +1108,19 @@ bool Tokenizer::load_from_gguf(const char * model_path) {
         if (t == GGUF_TYPE_INT32)  return gguf_get_val_i32(gctx, k);
         return -1;
     };
+
+    // The special IDs the metadata names (padding, mask, ...) are markers
+    // whatever their type says.
+    for (int64_t k = 0; k < gguf_get_n_kv(gctx); ++k) {
+        const std::string key = gguf_get_key(gctx, k);
+        static const std::string prefix = "tokenizer.ggml.", suffix = "_token_id";
+        if (key.size() <= prefix.size() + suffix.size() || key.compare(0, prefix.size(), prefix) != 0 ||
+            key.compare(key.size() - suffix.size(), suffix.size(), suffix) != 0) {
+            continue;
+        }
+        const int32_t id = get_i32(key.c_str());
+        if (id >= 0 && (size_t) id < normal_tokens_.size()) normal_tokens_[(size_t) id] = false;
+    }
 
     bos_id_ = get_i32("tokenizer.ggml.bos_token_id");
     eos_id_ = get_i32("tokenizer.ggml.eos_token_id");
@@ -1288,8 +1308,8 @@ std::string Tokenizer::token_text(int32_t id) const {
         }
     }
 
-    // Special tokens (e.g. <|im_start|>, <turn|>) — return as-is.
-    if (!tok.empty() && tok[0] == '<' && tok.back() == '>') {
+    // Keep markers literal, but decode spaces and bytes inside normal markup.
+    if (!tok.empty() && tok[0] == '<' && tok.back() == '>' && !is_normal_token(id)) {
         return tok;
     }
 
@@ -1342,6 +1362,11 @@ bool Tokenizer::is_added_token(int32_t id) const {
 
 bool Tokenizer::is_control_token(int32_t id) const {
     return std::binary_search(control_ids_.begin(), control_ids_.end(), id);
+}
+
+bool Tokenizer::is_normal_token(int32_t id) const {
+    return id >= 0 && (size_t) id < normal_tokens_.size() && normal_tokens_[(size_t) id] &&
+           id != eos_chat_id_;  // may be found by its spelling alone
 }
 
 int32_t Tokenizer::token_to_id(const std::string & token) const {
