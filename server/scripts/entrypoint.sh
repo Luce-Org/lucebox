@@ -321,7 +321,7 @@ else
     resolve_draft "$MODEL_ARCH"
 fi
 
-if is_deepseek4_family "$MODEL_ARCH" && [ -z "$APPLIED_PROFILE" ] && [ "$PAGED" = 0 ]; then
+if [ "$MODEL_ARCH" = deepseek4 ] && [ -z "$APPLIED_PROFILE" ] && [ "$PAGED" = 0 ]; then
     case "$(awk -v dev="$USED_DEVICE" '$1 == "device" && $2 == dev { print $3 }' <<<"$PROBE")" in
         arch=gfx1151) info "DeepSeek V4 on Strix Halo: add --profile ds4-strix for the qualified serving profile" ;;
     esac

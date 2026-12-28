@@ -234,15 +234,19 @@ out="$(run_entrypoint FAKE_PROBE="$DUAL_AMD_DS4" LUCE_DRAFT="$TMP_DIR/drafts" --
 has_flag "$out" --draft || fail "single-lane DeepSeek V4 lost its DSpark drafter"
 # DeepSeek V4.1 is served by the same backend and uses the same DSpark draft
 # without DDTree, including the autoregressive concurrent/paged path.
+# Recreate the DFlash fixture so this verifies DSpark wins over DFlash.
+: > "$TMP_DIR/drafts/dflash-draft-3.6-q8_0.gguf"
 out="$(run_entrypoint FAKE_PROBE="$DUAL_AMD_DS41" LUCE_DRAFT="$TMP_DIR/drafts" --)"
 [ "$(last_value "$out" --draft)" = "$TMP_DIR/drafts/DeepSeek-V4-Flash-DSpark-draft.gguf" ] ||
     fail "DeepSeek V4.1 did not get its DSpark drafter"
 has_flag "$out" --ddtree && fail "DDTree requested for a DeepSeek V4.1 DSpark drafter"
+grep -q "ds4-strix" "$TMP_DIR/stderr" && fail "DeepSeek V4.1 recommended V4-only ds4-strix profile"
 out="$(run_entrypoint FAKE_PROBE="$DUAL_AMD_DS41" LUCE_DRAFT="$TMP_DIR/drafts" -- --max-concurrency 4)"
 has_flag "$out" --draft && fail "DSpark drafter passed to concurrent DeepSeek V4.1"
 out="$(run_entrypoint FAKE_PROBE="$DUAL_AMD_DS41" LUCE_DRAFT="$TMP_DIR/drafts" \
     LUCE_ARGS="--paged-attention" --)"
 has_flag "$out" --draft && fail "DSpark drafter passed to paged DeepSeek V4.1"
+rm "$TMP_DIR/drafts/dflash-draft-3.6-q8_0.gguf"
 
 # ── retired variables are ignored with a warning ───────────────────────────
 run_entrypoint LUCE_THINK_SOFT_CLOSE_MIN_RATIO=0.5 LUCE_DEBUG_THINKING_LOGITS=1 -- >/dev/null
