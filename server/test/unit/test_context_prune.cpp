@@ -256,6 +256,24 @@ TEST_CASE(ContextPruneFixture, literal_close_think_in_visible_or_tool_arg_is_pre
     CHECK_EQUAL(std::string("OLD_REASONING</think>VISIBLE_ANSWER"), qwen36_inline.content);
 }
 
+// Gemma 4 closes its thinking with <channel|>, and a replayed turn holds it as generated.
+TEST_CASE(ContextPruneFixture, replayed_gemma_turn_loses_its_thinking) {
+    const auto stripped = [](const std::string & content) {
+        ChatMessage turn;
+        turn.role = "assistant";
+        turn.tool_calls_replayed = true;
+        turn.reasoning_sent = true;
+        turn.content = content;
+        context_prune_detail::strip_assistant_thinking(turn);
+        return turn.content;
+    };
+    const std::string call = "<|tool_call>call:run{cmd:<|\"|>echo '<channel|>'<|\"|>}<tool_call|>";
+    CHECK_EQUAL("Now: " + call, stripped("<|channel>thought\nQwen writes </think>.\n<channel|>Now: " + call));
+    CHECK_EQUAL("Now: " + call, stripped("Now: " + call));
+    const std::string qwen_call = "<tool_call>{\"cmd\":\"ls\"}</tool_call>";
+    CHECK_EQUAL(qwen_call, stripped("Gemma writes <channel|>.\n</think>\n\n" + qwen_call));
+}
+
 TEST_CASE(ContextPruneFixture, stage2b_marker_is_invariant_across_stage2a_epoch) {
     // 35 turns = 72 msgs -> coarse_tool_cut(72, 8) = 64 (before 128 epoch).
     // 36 turns = 74 msgs -> coarse_tool_cut(74, 8) = 64; compare 35 turns (cut=64)

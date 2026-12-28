@@ -23,6 +23,7 @@
 #include <cstring>
 #include <cstdlib>
 #include <string>
+#include <string_view>
 #include <vector>
 
 #if !defined(_WIN32)
@@ -176,6 +177,25 @@ struct Gemma4TensorAlloc {
 
 }  // namespace
 
+std::vector<int32_t> gemma4_end_tokens(gguf_context * gguf) {
+    std::vector<int32_t> ids{(int32_t)get_u32_or(gguf, "tokenizer.ggml.eos_token_id", 1)};
+    const uint32_t miss = 0xFFFFFFFFu;
+    const uint32_t eot = get_u32_or(gguf, "tokenizer.ggml.eot_token_id", miss);
+    if (eot != miss) ids.push_back((int32_t)eot);
+
+    const int64_t tokens = gguf_find_key(gguf, "tokenizer.ggml.tokens");
+    if (tokens < 0 || gguf_get_kv_type(gguf, tokens) != GGUF_TYPE_ARRAY ||
+        gguf_get_arr_type(gguf, tokens) != GGUF_TYPE_STRING) return ids;
+    const size_t n = gguf_get_arr_n(gguf, tokens);
+    for (size_t i = 0; i < n; ++i) {
+        const std::string_view text = gguf_get_arr_str(gguf, tokens, i);
+        if (text == "<eos>" || text == "<turn|>" || text == "<|tool_response>") {
+            ids.push_back((int32_t)i);
+        }
+    }
+    return ids;
+}
+
 bool load_gemma4_gguf(const std::string & path,
                        ggml_backend_t backend,
                        Gemma4Weights & out) {
@@ -322,11 +342,8 @@ bool load_gemma4_gguf_partial(const std::string & path,
     // Tokenizer
     const uint32_t miss = 0xFFFFFFFFu;
     out.bos_id      = (int32_t)get_u32_or(gctx, "tokenizer.ggml.bos_token_id", miss);
-    out.eos_id      = (int32_t)get_u32_or(gctx, "tokenizer.ggml.eos_token_id", miss);
-    out.eos_chat_id = (int32_t)get_u32_or(gctx, "tokenizer.ggml.eot_token_id", miss);
     if (out.bos_id == (int32_t)miss) out.bos_id = 2;
-    if (out.eos_id == (int32_t)miss) out.eos_id = 1;
-    if (out.eos_chat_id == (int32_t)miss) out.eos_chat_id = -1;
+    out.end_tokens = gemma4_end_tokens(gctx);
 
     std::printf("[gemma4-loader] n_layer=%u n_embd=%u head_dim_swa=%u head_dim_full=%u n_head=%u n_head_kv=%u\n",
                 n_layer, n_embd, head_dim_swa, head_dim_full, n_head, n_head_kv);

@@ -251,6 +251,53 @@ void SseEmitter::set_chat_codec(const ChatCodec * codec) {
     }
 }
 
+void SseEmitter::set_gemma_tool_calls(bool on, bool forced) {
+    gemma_tool_calls_ = on && tool_calls_allowed_ && has_request_tools(tools_);
+    gemma_call_forced_ = forced;
+}
+
+int SseEmitter::consume_gemma_call_token(
+        const std::string & raw_token,
+        const std::string & piece_text,
+        std::string & out_text) {
+    // 0 = not part of a call, 1 = skip, 2 = text
+    if (!gemma_tool_calls_) return 0;
+    if (raw_token == "<channel|>" && mode_ == StreamMode::TOOL_BUFFER && tool_buffer_in_reasoning_) {
+        // The end of the thinking, and of whatever call it was about.
+        gemma_call_ = gemma_string_ = false;
+    }
+    if (raw_token == "<|tool_call>" && !gemma_string_) {
+        gemma_opener_ = true;
+        return 1;
+    }
+    if (gemma_opener_) {
+        // It opens a call if "call:" follows. If not, it is a marker like any
+        // other: JSON behind it is read as without it.
+        gemma_opener_ = false;
+        const std::string call = "call:";
+        const size_t n = std::min(piece_text.size(), call.size());
+        if (piece_text.compare(0, n, call, 0, n) == 0) {
+            gemma_call_ = true;
+            codec_extra_tool_openers_ = {GEMMA_CALL_OPEN};
+            out_text = "<|tool_call>" + piece_text;
+            return 2;
+        }
+    }
+    if (!gemma_call_) return 0;
+    if (raw_token == "<|tool_response>") {
+        gemma_handed_over_ = true;
+        return 1;
+    }
+    if (raw_token == "<|\"|>") {
+        gemma_string_ = !gemma_string_;
+    } else if (raw_token != "<tool_call|>" && !gemma_string_) {
+        return 0;
+    }
+    // A string is what the model wrote, even where it spells a marker.
+    out_text = piece_text;
+    return 2;
+}
+
 bool SseEmitter::find_tool_start(const std::string & text, size_t & pos) const {
     return find_tool_syntax_start(text, tools_, pos, codec_extra_tool_openers_);
 }
@@ -2919,7 +2966,7 @@ std::vector<std::string> SseEmitter::emit_finish(int completion_tokens,
     // The thinking and the text before the calls go out now, without the blank
     // lines around that text; the calls are read from the rest. A thinking
     // followed by nothing keeps the calls it made.
-    if (mode_ == StreamMode::TOOL_BUFFER && chat_codec_ && tool_from_reasoning_) {
+    if (mode_ == StreamMode::TOOL_BUFFER && (chat_codec_ || gemma_tool_calls_) && tool_from_reasoning_) {
         // With token-boundary thinking, a real </think> token closes reasoning
         // even when thinking quoted an unclosed tool tag. Otherwise fall back
         // to the first </think> outside any tool-call block.
@@ -2942,11 +2989,21 @@ std::vector<std::string> SseEmitter::emit_finish(int completion_tokens,
             reasoning_think_close_pos_ = std::string::npos;
         }
     }
+    if (mode_ == StreamMode::TOOL_BUFFER && gemma_call_) {
+        // What stands ahead of Gemma's calls is text, also if it looks like
+        // the call of another model.
+        const size_t call = tool_buffer_.find(GEMMA_CALL_OPEN);
+        if (call != std::string::npos) {
+            emit_tool_buffer_text(out, tool_buffer_.substr(0, call));
+            tool_buffer_.erase(0, call);
+        }
+    }
     const size_t already_emitted_calls = tool_calls_.size();
     if (mode_ == StreamMode::TOOL_BUFFER && !tool_buffer_.empty()) {
         ToolParseResult parsed;
         if (!chat_codec_ || !chat_codec_->parse_tool_calls(tool_buffer_, tools_, parsed)) {
-            parsed = parse_tool_calls(tool_buffer_, tools_);
+            parsed = parse_tool_calls(tool_buffer_, tools_,
+                                      (gemma_handed_over_ || gemma_call_forced_) && !tool_from_reasoning_);
             if (chat_codec_ && (!parsed.tool_calls.empty() || parsed.undeclared_tools.empty())) {
                 std::fprintf(stderr, "[server] [tool_call] request_id=%s: not in the %s template's "
                              "format, read heuristically\n", request_id_.c_str(), chat_codec_->id().c_str());
@@ -2961,7 +3018,7 @@ std::vector<std::string> SseEmitter::emit_finish(int completion_tokens,
             }
         }
 
-        if (drop_calls) {
+        if (drop_calls || parsed.quoted) {
             emit_tool_buffer_text(out, parsed.cleaned_text);
         } else if (tool_calls_.size() > already_emitted_calls) {
             emit_tool_buffer_text(out, parsed.cleaned_text);
