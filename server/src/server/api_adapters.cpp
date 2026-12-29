@@ -406,6 +406,12 @@ TokenDelivery classify_generated_token(
     if (ink == 2) return TokenDelivery::kText;
     if (ink == 3) return TokenDelivery::kThinkTag;
 
+    // Gemma 4 tool calls. Ahead of the thinking channel: the text a call
+    // carries may hold the channel's tokens.
+    const int gemma = emitter.consume_gemma_call_token(raw, piece, text);
+    if (gemma == 1) return TokenDelivery::kSkip;
+    if (gemma == 2) return TokenDelivery::kText;
+
     // Gemma4 thinking channel (<|channel> / <channel|>) and Qwen3.6
     // thinking markers share one mapped dialect. The Qwen markers
     // <think> (id 248068) and </think> (id 248069) are SINGLE special

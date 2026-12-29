@@ -2454,7 +2454,267 @@ bool run_with_stack(size_t stack_bytes, StackJob & job) {
 
 }  // namespace
 
-ToolParseResult parse_tool_calls(const std::string & raw_text, const json & tools) {
+// ─── Gemma 4 ────────────────────────────────────────────────────────────
+//
+//   <|tool_call>call:NAME{key:<|"|>text<|"|>,n:3,list:[1,2]}<tool_call|>
+//
+// Keys are bare, and a string stands between two <|"|> tokens without escapes.
+// A text about this format holds such calls and strings too, so nothing is
+// guessed here: a call that does not read to its end is none.
+
+namespace {
+
+constexpr char GEMMA_CALL_CLOSE[] = "<tool_call|>";
+constexpr char GEMMA_QUOTE[] = "<|\"|>";
+
+class GemmaArguments {
+public:
+    GemmaArguments(const std::string & text, size_t at, const json & properties)
+        : text_(text), at_(at), properties_(properties) {}
+
+    // Reads `{key:value,...}` and leaves at() behind it. False when it is cut
+    // off or malformed.
+    bool read(json & out) { return object(out, 0); }
+    size_t at() const { return at_; }
+
+private:
+    static constexpr int kMaxDepth = 64;
+
+    size_t skip_ws(size_t at) const { return std::min(text_.find_first_not_of(" \t\r\n", at), text_.size()); }
+    bool starts(size_t at, const char * token) const { return text_.compare(at, std::strlen(token), token) == 0; }
+
+    char peek() {
+        at_ = skip_ws(at_);
+        return at_ < text_.size() ? text_[at_] : '\0';
+    }
+
+    bool take(char c) {
+        if (peek() != c) return false;
+        ++at_;
+        return true;
+    }
+
+    // The tool's parameter that `name:` at `at` gives, if any.
+    json::const_iterator parameter(size_t at) const {
+        for (auto it = properties_.begin(); it != properties_.end(); ++it) {
+            if (!starts(at, it.key().c_str())) continue;
+            const size_t colon = skip_ws(at + it.key().size());
+            if (colon < text_.size() && text_[colon] == ':') return it;
+        }
+        return properties_.end();
+    }
+
+    bool object(json & out, int depth) {
+        out = json::object();
+        if (depth > kMaxDepth || !take('{')) return false;
+        if (take('}')) return true;
+        do {
+            std::string key;
+            const char c = peek();
+            auto schema = depth == 0 ? parameter(at_) : properties_.end();
+            if (schema != properties_.end()) {
+                key = schema.key();
+                at_ += key.size();
+            } else if (at_quote(c) ? !quoted(key) : !bare(key, ":", ",{}[]<>\"'`")) {
+                return false;
+            } else if (depth == 0) {
+                schema = properties_.find(key);
+            }
+            // Twice the same key: a text without quotes was read wrong.
+            if (!take(':') || out.contains(key) || !value(out[key], depth, schema)) return false;
+        } while (take(','));
+        return take('}');
+    }
+
+    bool array(json & out, int depth) {
+        out = json::array();
+        if (depth > kMaxDepth || !take('[')) return false;
+        if (take(']')) return true;
+        do {
+            out.push_back(nullptr);
+            if (!value(out.back(), depth, properties_.end())) return false;
+        } while (take(','));
+        return take(']');
+    }
+
+    // `schema`: the parameter this is the value of, if the tool has it.
+    bool value(json & out, int depth, json::const_iterator schema) {
+        const bool known = schema != properties_.end();
+        const auto fits = [&](const json & value) { return !known || qwen_schema_accepts(*schema, value); };
+        const size_t begin = at_;
+        const char c = peek();
+        if (c == '{' && fits(json::object())) return object(out, depth + 1);
+        if (c == '[' && fits(json::array())) return array(out, depth + 1);
+        std::string text;
+        if (at_quote(c)) {
+            if (!quoted(text)) return false;
+            out = text;
+        } else if (known ? parameter_text(text, begin, *schema) : word(text)) {
+            out = json::parse(text, nullptr, false);
+            if (out.is_discarded()) out = text;
+        } else {
+            // An object or a list, but not for a parameter that takes one.
+            const size_t open = at_ = skip_ws(begin);
+            if (!(c == '{' ? object(out, depth + 1) : array(out, depth + 1))) return false;
+            text = text_.substr(open, at_ - open);
+            if (text.find(GEMMA_QUOTE) != std::string::npos) text = out.dump();
+        }
+        // As written, unless the tool wants another type.
+        if (!out.is_null() && !fits(out)) out = qwen_parameter_value(text, properties_, schema.key());
+        return true;
+    }
+
+    bool at_quote(char c) const { return c == '"' || c == '\'' || starts(at_, GEMMA_QUOTE); }
+
+    // A string in Gemma's quotes, in JSON's or in single ones. The caller takes
+    // nothing but the next key, value or bracket behind it.
+    bool quoted(std::string & out) {
+        if (text_[at_] == '"') {
+            size_t end = at_ + 1;
+            while (end < text_.size() && text_[end] != '"') end += text_[end] == '\\' ? 2 : 1;
+            const json string = json::parse(text_.substr(at_, end + 1 - at_), nullptr, false);
+            if (!string.is_string()) return false;
+            out = string.get<std::string>();
+            at_ = end + 1;
+            return true;
+        }
+        const bool single = text_[at_] == '\'';
+        const std::string quote = single ? "'" : GEMMA_QUOTE;
+        const size_t begin = at_ + quote.size();
+        const size_t end = text_.find(quote, begin);
+        if (end == std::string::npos) return false;
+        out = text_.substr(begin, end - begin);
+        at_ = end + quote.size();
+        // The model may close a single quote with both: 'text'<|"|>.
+        if (single && starts(at_, GEMMA_QUOTE)) at_ += std::strlen(GEMMA_QUOTE);
+        return true;
+    }
+
+    // Text without quotes up to one of `stops`. False if it holds one of
+    // `never`, which could hide where it ends.
+    bool bare(std::string & out, const char * stops, const char * never) {
+        const size_t end = text_.find_first_of(stops, at_);
+        if (end == std::string::npos) return false;
+        out = trim_ws(text_.substr(at_, end - at_));
+        at_ = end;
+        return !out.empty() && out.find_first_of(never) == std::string::npos;
+    }
+
+    bool word(std::string & out) { return bare(out, ",}]", " \t\r\n:{[<>\"'`"); }
+
+    // A parameter's text that the model did not quote. It runs to the tool's
+    // next parameter, or to the brace and the token that end the call. False if
+    // that is not certain, or if white space around it may be part of it.
+    bool parameter_text(std::string & out, size_t begin, const json & schema) {
+        if (word(out)) {
+            const json literal = json::parse(out, nullptr, false);
+            if (!literal.is_discarded() && qwen_schema_accepts(schema, literal)) return true;
+        }
+        int braces = 0;
+        for (at_ = begin; at_ < text_.size(); ++at_) {
+            const char c = text_[at_];
+            if (starts(at_, GEMMA_QUOTE) || starts(at_, GEMMA_CALL_CLOSE)) return false;
+            if (c == '{') ++braces;
+            if (c == '}' && braces-- == 0) {
+                if (!starts(skip_ws(at_ + 1), GEMMA_CALL_CLOSE)) return false;
+                break;
+            }
+            if (c != ',' || braces > 0) continue;
+            const size_t next = skip_ws(at_ + 1);
+            if (parameter(next) != properties_.end()) {
+                const auto even = [&](char quote) {
+                    return std::count(text_.begin() + begin, text_.begin() + at_, quote) % 2 == 0;
+                };
+                if (!even('"') || !even('\'') || !even('`')) return false;
+                break;
+            }
+            // Another key may be a parameter the tool does not have.
+            const size_t end = text_.find_first_of(" \t\r\n,:{}[]<>\"'`", next);
+            if (end != std::string::npos && text_[end] == ':') return false;
+        }
+        if (at_ >= text_.size()) return false;
+        out = text_.substr(begin, at_ - begin);
+        if (!out.empty() && out.front() == ' ') out.erase(0, 1);
+        if (!out.empty() && out.back() == ' ') out.pop_back();
+        return !out.empty() && trim_ws(out) == out;
+    }
+
+    const std::string & text_;
+    size_t at_;
+    const json & properties_;
+};
+
+enum class GemmaCall { read, broken, text };
+
+// Reads the call whose `call:` ends at `at`, and leaves `at` behind it. It is
+// `broken` when it is cut off or malformed, and text when no name follows, or
+// when text follows without the token that ends it.
+GemmaCall read_gemma_call(const std::string & text, size_t & at, const json & tools, ToolParseResult & result) {
+    const size_t brace = std::min(text.find('{', at), text.size());
+    std::string name = trim_ws(text.substr(at, brace - at));
+    // The model may qualify it: default_api:NAME.
+    if (!tool_allowed(tools, name)) name.erase(0, name.rfind(':') + 1);
+    const bool declared = tool_allowed(tools, name);
+    if (!declared && !valid_tool_name(name)) return GemmaCall::text;
+
+    const json properties = tool_parameter_properties(tools, name);
+    GemmaArguments arguments(text, brace, properties);
+    json args;
+    if (!arguments.read(args)) return GemmaCall::broken;
+    at = arguments.at();
+    const auto next_is = [&](const char * token) {
+        at = std::min(text.find_first_not_of(" \t\r\n", at), text.size());
+        return text.compare(at, std::strlen(token), token) == 0;
+    };
+    if (!next_is(GEMMA_CALL_CLOSE) && !next_is(GEMMA_CALL_OPEN) && at < text.size()) return GemmaCall::text;
+    while (next_is(GEMMA_CALL_CLOSE)) at += std::strlen(GEMMA_CALL_CLOSE);  // the model may repeat it
+    auto & undeclared = result.undeclared_tools;
+    if (declared) {
+        result.tool_calls.push_back({generate_call_id(), name, args.dump()});
+    } else if (std::find(undeclared.begin(), undeclared.end(), name) == undeclared.end()) {
+        undeclared.push_back(name);
+    }
+    return GemmaCall::read;
+}
+
+// Reads a text that opens with a call. False when it does not: the other
+// patterns may read it, but never look into the arguments of such a call.
+//
+// Gemma hands over to the application behind its calls. In a reply that does
+// not, calls are made only if no text follows them: that would be about them.
+// Behind a broken call nothing is read, as that may be text it quotes.
+bool parse_gemma_tool_calls(const std::string & text, const json & tools, bool handed_over,
+                            ToolParseResult & result) {
+    if (text.compare(0, std::strlen(GEMMA_CALL_OPEN), GEMMA_CALL_OPEN) != 0) return false;
+    std::string rest;  // the text between the calls and behind them
+    for (size_t at = 0; at != std::string::npos;) {
+        at += std::strlen(GEMMA_CALL_OPEN);
+        size_t next = std::string::npos;
+        const GemmaCall call = read_gemma_call(text, at, tools, result);
+        if (call == GemmaCall::read) {
+            next = text.find(GEMMA_CALL_OPEN, at);
+        } else if (call == GemmaCall::broken) {
+            const size_t close = text.rfind(GEMMA_CALL_CLOSE);
+            at = close == std::string::npos || close < at ? text.size() : close + std::strlen(GEMMA_CALL_CLOSE);
+        }
+        rest += text.substr(at, next - at);
+        at = next;
+    }
+    rest = trim_ws(rest);
+    if (rest == "</think>") rest.clear();  // of the thinking that made them
+
+    if (!rest.empty() && !handed_over) {
+        result = {};
+        result.quoted = true;
+        rest = trim_ws(text);
+    }
+    result.cleaned_text = rest;
+    return true;
+}
+
+}  // namespace
+
+ToolParseResult parse_tool_calls(const std::string & raw_text, const json & tools, bool handed_over) {
     // Text no stack is sized for is returned unparsed: the caller treats it
     // as a failed parse instead of the matcher overflowing the stack.
     ToolParseResult unparsed{raw_text, {}};
@@ -2467,13 +2727,16 @@ ToolParseResult parse_tool_calls(const std::string & raw_text, const json & tool
     struct Call {
         const std::string & text;
         const json & tools;
+        bool handed_over;
         ToolParseResult result;
         std::exception_ptr error;
-    } call{raw_text, tools, {}, nullptr};
+    } call{raw_text, tools, handed_over, {}, nullptr};
     StackJob job{[](void * p) {
         auto * c = static_cast<Call *>(p);
         try {
-            c->result = parse_tool_calls_on_this_stack(c->text, c->tools);
+            if (!parse_gemma_tool_calls(c->text, c->tools, c->handed_over, c->result)) {
+                c->result = parse_tool_calls_on_this_stack(c->text, c->tools);
+            }
         } catch (...) {
             c->error = std::current_exception();
         }

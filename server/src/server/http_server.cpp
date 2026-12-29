@@ -3450,6 +3450,7 @@ bool HttpServer::attach_output_constraint(SocketHandle fd, ParsedRequest & req) 
     // allows only its template's call format.
     std::vector<std::string> openers;
     if (has_tools) openers = chat_codec_ ? chat_codec_->tool_call_openers() : tool_call_openers(req.tools);
+    if (has_tools && config_.arch == "gemma4") openers.push_back(GEMMA_CALL_OPEN);
 
     const bool is_custom = has_custom && !must_call;
     std::string grammar;
@@ -8016,8 +8017,11 @@ bool HttpServer::save_generated_turn(
 std::vector<ChatMessage> HttpServer::remember_tool_turn(
         const ParsedRequest & req, const std::vector<int32_t> & tokens,
         const SseEmitter & emitter) {
+    // What the emitter remembers of an Anthropic turn has the thinking in
+    // <think> tags. Gemma 4 has its own.
     const bool supported_format = req.format == ApiFormat::OPENAI_CHAT ||
-        req.format == ApiFormat::RESPONSES;
+        req.format == ApiFormat::RESPONSES ||
+        (req.format == ApiFormat::ANTHROPIC && config_.arch == "gemma4");
     const bool tool_turn = !req.tools.empty() && !emitter.tool_calls().empty() &&
         !emitter.accumulated_raw().empty();
     // Arbitrary Jinja templates need structured calls to render their results;
@@ -8151,7 +8155,8 @@ void HttpServer::remember_agent_turn(
         }
     } else {
         std::vector<ChatMessage> messages = remember_tool_turn(req, result.tokens, emitter);
-        if (messages.empty()) return;
+        // The prefix cache keeps chat and Responses turns only.
+        if (messages.empty() || req.format == ApiFormat::ANTHROPIC) return;
 
         // A tool-checks note pass renders a conversation the client never sends
         // back (its calls' text is remembered above); a context-pruned request
@@ -8447,6 +8452,8 @@ std::unique_ptr<SseEmitter> HttpServer::make_sse_emitter(
     }
     emitter->set_think_tags_are_tokens(think_tags_are_tokens());
     emitter->set_bare_tool_name_call(config_.arch == "laguna");
+    emitter->set_gemma_tool_calls(config_.arch == "gemma4",
+                                  http_detail::tool_choice_requires_call(req.tool_choice));
     emitter->set_thinking_opt_in(req.thinking_opt_in);
     if (req.stream) {
         emitter->set_openai_stream_usage(openai_stream_include_usage(req.raw_body));
