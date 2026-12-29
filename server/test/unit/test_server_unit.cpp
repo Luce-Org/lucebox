@@ -12377,7 +12377,8 @@ struct ChatGoldenTokenizer {
     std::string fixture;
 
     ChatGoldenTokenizer(const char * env, const std::vector<std::string> & control,
-                        const std::vector<std::string> & user_defined = {}) {
+                        const std::vector<std::string> & user_defined = {},
+                        const std::vector<std::string> & words = {}) {
         const char * gguf = std::getenv(env);
         if (gguf && *gguf) {
             real = true;
@@ -12386,7 +12387,7 @@ struct ChatGoldenTokenizer {
         }
         std::string bytes;
         for (int b = 0; b < 256; ++b) bytes.push_back((char) b);
-        fixture = write_pflash_bpe_tokenizer_fixture({}, bytes, control, user_defined);
+        fixture = write_pflash_bpe_tokenizer_fixture(words, bytes, control, user_defined);
         TEST_ASSERT(tokenizer.load_from_gguf(fixture.c_str()));
     }
     ~ChatGoldenTokenizer() {
@@ -22588,6 +22589,161 @@ static std::string stop_sequence_response(HttpServer & server, int cap, bool ant
     const size_t body_at = wire.find("\r\n\r\n");
     TEST_ASSERT_MSG(body_at != std::string::npos, wire);
     return wire.substr(body_at + 4);
+}
+
+// The single-request engine: writes `reply` as far as the thinking budget lets it.
+struct BudgetedReplyBackend : MockBackend {
+    std::vector<int32_t> reply;
+    GenerateResult generate_impl(const GenerateRequest & req, const DaemonIO & io) override {
+        GenerateResult result;
+        result.succeed();
+        ThinkingBudget budget(req.budget_hook, req.n_gen);
+        for (size_t i = 0; i < reply.size() && budget.remaining() > 0; ++i) {
+            result.tokens.push_back(budget.apply(reply[i]).token);
+            if (!io.on_token(result.tokens.back())) break;
+        }
+        return result;
+    }
+};
+
+// The budget closes thinking that leaves max_tokens no room for the answer. These models decide
+// themselves whether to think: a reply that begins with its answer, a call or the JSON a grammar
+// asks for has nothing to close, and the close would land in the middle of it.
+// LUCE_CHAT_GOLDEN_<MODEL>_GGUF runs a model on its own vocabulary.
+TEST_CASE(ServerUnitFixture, test_thinking_budget_leaves_answers_and_calls_alone) {
+    struct Model {
+        const char * arch, * codec, * gguf;
+        std::vector<std::string> control;
+        const char * marker, * hint;   // the model card's
+        std::string think;             // opens its thinking
+        std::string answer, call, call_end, end;
+        std::vector<std::string> words = {};
+    };
+    const Model models[] = {
+        {"gemma4", "", "LUCE_CHAT_GOLDEN_GEMMA4_GGUF",
+         {"<bos>", "<turn|>", "<|turn>", "<|channel>", "<channel|>", "<|think|>", "<|tool_response>"},
+         "", "<channel|>\n\n", "<|channel>thought\n", "", "", "", "<turn|>"},
+        {"muse_glimmer", "muse-glimmer", "LUCE_CHAT_GOLDEN_MUSE_GGUF",
+         {"<|begin_of_text|>", "<|eot|>", "<|eom|>", "<|start|>", "<|message|>"},
+         "", "", " to=self<|message|>", " to=user<|message|>",
+         " to=bash<|message|><atem:function_calls>\n<atem:invoke name=\"bash\">\n<atem:parameter name=\"command\">",
+         "</atem:parameter>\n</atem:invoke>\n</atem:function_calls>", "<|eot|>", {" to", "assistant"}},
+        {"inkling2", "inkling2", "LUCE_CHAT_GOLDEN_INKLING2_GGUF",
+         {"<|begin_of_text|>", "<|content_model_end_sampling|>", "<|end_message|>", "<|message_model|>",
+          "<|message_user|>", "<|message_system|>", "<|message_tool|>", "<|content_text|>",
+          "<|content_thinking|>", "<|content_invoke_tool_json|>", "<|content_xml|>"},
+         "<|end_message|>", "<|end_message|><|message_model|><|content_text|>",
+         "<|message_model|><|content_thinking|>", "<|message_model|><|content_text|>",
+         "<|message_model|>bash<|content_invoke_tool_json|>{\"name\":\"bash\",\"args\":{\"command\":\"",
+         "\"}}<|end_message|>", "<|content_model_end_sampling|>"},
+    };
+    std::string text = "Line 1";
+    for (int i = 2; i < 60; ++i) text += ", line " + std::to_string(i);
+
+    const json question = {{"role", "user"}, {"content", "List the lines."}};
+    const json called = {{"role", "assistant"}, {"content", ""}, {"tool_calls", json::array({
+        {{"id", "call_1"}, {"type", "function"}, {"function", {{"name", "bash"}, {"arguments", "{}"}}}}})}};
+    const json result = {{"role", "tool"}, {"tool_call_id", "call_1"}, {"content", "ok"}};
+    const std::string quoted = json(text).dump();
+    const json string_schema = {{"type", "json_schema"}, {"json_schema", {{"name", "lines"}, {"schema", {{"type", "string"}}}}}};
+
+    std::string failures;
+    for (const Model & m : models) {
+        ChatGoldenTokenizer tok(m.gguf, m.control, {}, m.words);
+        enum Want { whole_answer, whole_call, closed };
+        struct Reply {
+            const char * name;
+            std::string text;
+            Want want;
+            json messages, format = nullptr;
+        };
+        std::vector<Reply> replies = {
+            {"answer", m.answer + text, whole_answer, json::array({question})},
+            {"JSON answer", quoted, whole_answer, json::array({question}), string_schema},
+            {"thinking", m.think + text, closed, json::array({question})},
+        };
+        if (!m.call.empty()) {
+            replies.push_back({"call", m.call + text + m.call_end, whole_call, json::array({question})});
+        } else {
+            // After a tool result Gemma's prompt has opened the thinking.
+            replies.push_back({"thinking after a tool result", text, closed, json::array({question, called, result})});
+        }
+        for (const Reply & reply : replies) for (const bool concurrent : {false, true}) {
+            const std::vector<int32_t> tokens = tok.tokenizer.encode(reply.text + m.end);
+            std::unique_ptr<ModelBackend> backend;
+            if (concurrent) {
+                auto owner = std::make_unique<ScriptedReplySeqBackend>();
+                owner->engine.eos = tokens.back();
+                owner->engine.reply = tokens;
+                backend = std::move(owner);
+            } else {
+                auto owner = std::make_unique<BudgetedReplyBackend>();
+                owner->reply = tokens;
+                backend = std::move(owner);
+            }
+            LuceEngine engine(std::move(backend));
+            ServerConfig config;
+            config.arch = m.arch;
+            config.chat_codec = m.codec;
+            config.max_ctx = 16384;
+            config.prefix_cache_cap = 0;
+            config.admission_coalesce_ms = 0;
+            config.effort_tiers.medium = 4096;
+            http_detail::configure_thinking_markers(config, tok.tokenizer, m.marker, m.hint);
+            HttpServer server(engine, tok.tokenizer, config);
+            if (const auto format = chat_format_for_arch(m.arch)) server.set_chat_format(*format);
+            TEST_ASSERT(SchedulerTestHarness::start_worker(server));
+
+            int sockets[2] = {-1, -1};
+            TEST_ASSERT(socketpair(AF_UNIX, SOCK_STREAM, 0, sockets) == 0);
+            json body = {
+                {"model", "test"}, {"messages", reply.messages}, {"reasoning_effort", "medium"},
+                {"max_tokens", tokens.size() + 8}, {"tool_checks", false},
+                {"tools", json::array({{{"type", "function"}, {"function", {{"name", "bash"}, {"parameters", {
+                    {"type", "object"}, {"properties", {{"command", {{"type", "string"}}}}}}}}}}})}};
+            if (!reply.format.is_null()) body["response_format"] = reply.format;
+            TEST_ASSERT(SchedulerTestHarness::route(server, sockets[0], "/v1/chat/completions", body));
+            close(sockets[0]);
+            std::string wire;
+            char buf[4096];
+            for (ssize_t n; (n = read(sockets[1], buf, sizeof(buf))) > 0;) wire.append(buf, (size_t) n);
+            close(sockets[1]);
+            const size_t body_at = wire.find("\r\n\r\n");
+            TEST_ASSERT_MSG(wire.rfind("HTTP/1.1 200", 0) == 0 && body_at != std::string::npos, wire);
+
+            const json message = json::parse(wire.substr(body_at + 4))["choices"][0]["message"];
+            const auto string_of = [&](const char * key) {
+                const json value = message.value(key, json());
+                return value.is_string() ? value.get<std::string>() : std::string();
+            };
+            const std::string content = string_of("content"), reasoning = string_of("reasoning_content");
+            const json calls = message.value("tool_calls", json::array());
+            bool ok = false;
+            switch (reply.want) {
+                case whole_answer:
+                    ok = content == (reply.format.is_null() ? text : quoted) && reasoning.empty() && calls.empty();
+                    break;
+                case whole_call:
+                    ok = calls.size() == 1 && content.empty() &&
+                         json::parse(calls[0]["function"]["arguments"].get<std::string>()) == json{{"command", text}};
+                    break;
+                case closed: {
+                    // Thinking up to the budget (behind the name of Gemma's channel), then the answer.
+                    const size_t at = reasoning.find("Line 1,");
+                    const std::string thought = at == std::string::npos ? "" : reasoning.substr(at);
+                    ok = !thought.empty() && text.rfind(thought, 0) == 0 && calls.empty() && !content.empty() &&
+                         thought.size() + content.size() <= text.size() &&
+                         text.compare(text.size() - content.size(), content.size(), content) == 0;
+                    break;
+                }
+            }
+            if (!ok) {
+                failures += std::string(m.arch) + ", " + reply.name + (concurrent ? ", concurrent" : "") +
+                            ": " + message.dump().substr(0, 400) + "\n";
+            }
+        }
+    }
+    TEST_ASSERT_MSG(failures.empty(), failures);
 }
 
 // A non-streamed reply that matched a stop sequence ended there, as when streamed, even at
