@@ -7722,7 +7722,7 @@ std::string HttpServer::session_replay_blob(const ParsedRequest & req,
         if (!raw.empty()) entries.push_back({{"ids", ids}, {"raw", raw}});
     }
     if (entries.empty()) return std::string();
-    return json{{"tool_memory", entries}}.dump();
+    return wire_json(json{{"tool_memory", entries}});  // the text is as generated
 }
 
 void HttpServer::restore_replay_blobs() {
@@ -8060,8 +8060,15 @@ bool HttpServer::remember_codec_turn(const ParsedRequest & req, const std::vecto
     }
     const std::vector<int32_t> reply(generated.begin(), generated.end() - 1);
     TurnMemory::Turn turn;
-    if (!chat_codec_->generated_turn(req.rendered_prompt, req.prompt_tokens, reply, tokenizer_,
-                                     req.tools, message, turn)) {
+    try {
+        if (!chat_codec_->generated_turn(req.rendered_prompt, req.prompt_tokens, reply, tokenizer_,
+                                         req.tools, message, turn)) {
+            return false;
+        }
+        for (const auto & call : message.tool_calls) (void) call.arguments.dump();
+    } catch (const json::exception &) {
+        // A call with an unfinished character has no JSON. The client got
+        // U+FFFD in its place, so this is not the turn it sends back either.
         return false;
     }
     // The turn's key: the prompt it followed. Not with images, whose markers
