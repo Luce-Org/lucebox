@@ -3371,13 +3371,16 @@ static std::string gbnf_literal(const std::string & text) {
 }
 
 std::string output_constraint_grammar(const nlohmann::ordered_json & schema,
-                                      const std::vector<std::string> & tool_openers) {
+                                      const std::vector<std::string> & tool_openers,
+                                      const std::string & header) {
     return build_grammar([&](const GrammarBuilder & builder) {
         std::string replies;
+        const std::string space = "[ \\t\\n]{0,4} ";
         if (!schema.is_null()) {
             auto resolved = schema;
             builder.resolve_refs(resolved);
             replies = builder.add_schema("reply", resolved);
+            if (!header.empty()) replies = gbnf_literal(header) + " " + space + replies;
         }
         if (!tool_openers.empty()) {
             std::string openers;
@@ -3390,7 +3393,7 @@ std::string output_constraint_grammar(const nlohmann::ordered_json & schema,
             if (!replies.empty()) replies += " | ";
             replies += builder.add_rule("tool-call", "(" + openers + ") .*");
         }
-        builder.add_rule("root", "[ \\t\\n]{0,4} (" + replies + ")");
+        builder.add_rule("root", (header.empty() ? space : "") + "(" + replies + ")");
     });
 }
 
@@ -3594,6 +3597,17 @@ bool HttpServer::attach_output_constraint(SocketHandle fd, ParsedRequest & req) 
     std::vector<std::string> openers;
     if (has_tools) openers = chat_codec_ ? chat_codec_->tool_call_openers() : tool_call_openers(req.tools);
     if (has_tools && config_.arch == "gemma4") openers.push_back(GEMMA_CALL_OPEN);
+    // Muse and Inkling 2 put a header ahead of each message.
+    std::string header = chat_codec_ ? chat_codec_->answer_header() : std::string();
+    if (has_tools && !has_custom && !header.empty()) {
+        std::vector<std::string> with_header;
+        for (const auto & tool : req.tools) {
+            const std::string name = tool_definition_name(tool);
+            if (name.empty() || tool_json_string(tool, "type") == "namespace") continue;
+            for (const auto & opener : openers) with_header.push_back(chat_codec_->call_header(name) + opener);
+        }
+        if (!with_header.empty()) openers = std::move(with_header);
+    }
 
     const bool is_custom = has_custom && !must_call;
     std::string grammar;
@@ -3602,7 +3616,7 @@ bool HttpServer::attach_output_constraint(SocketHandle fd, ParsedRequest & req) 
     } else {
         try {
             grammar = http_detail::output_constraint_grammar(
-                must_call ? nlohmann::ordered_json() : schema, openers);
+                must_call ? nlohmann::ordered_json() : schema, openers, header);
         } catch (const std::exception & e) {
             send_error(fd, 400, std::string("response_format: ") + e.what());
             return false;
@@ -3614,11 +3628,35 @@ bool HttpServer::attach_output_constraint(SocketHandle fd, ParsedRequest & req) 
         send_error(fd, 400, (is_custom ? "grammar: " : "response_format: ") + error);
         return false;
     }
+    if (is_custom && !header.empty()) {
+        // The client's grammar describes the answer's text, unless it admits
+        // what every header of the model starts with: then it has its own.
+        const std::string other = chat_codec_->call_header({});
+        const auto shared = std::mismatch(header.begin(), header.end(), other.begin(), other.end());
+        gbnf::Matcher whole(*matcher);
+        whole.accept_bytes(std::string(header.begin(), shared.first));
+        if (whole.dead()) {
+            std::string root = "message";
+            while (grammar.find(root) != std::string::npos) root += "-x";
+            auto with_header = gbnf::Matcher::compile(
+                grammar + "\n" + root + " ::= " + http_detail::gbnf_literal(header) + " root\n", root, error);
+            if (with_header) matcher = std::move(with_header);
+        }
+    }
+    if (!header.empty() && !must_call) {
+        // The client's limit is for the answer. Its header comes on top where the context has room.
+        const int with_header = req.max_output + (int) tokenizer_.encode(header).size();
+        req.max_output = std::max(req.max_output, std::min(
+            with_header, config_.max_ctx - (int) req.prompt_tokens.size()));
+    }
+    req.json_answer = !schema.is_null();
     OutputConstraint::Options options;
     if (req.started_in_thinking) {
         http_detail::configure_thinking_wait(
             options, config_, tokenizer_, chat_codec_ ? chat_codec_->id() : std::string());
     }
+    // Matched behind the output's leading white space, which Muse's header starts with.
+    for (std::string & opener : openers) opener.erase(0, opener.find_first_not_of(' '));
     options.release_prefixes = std::move(openers);
     options.calls_only = must_call;
     req.sampler.constraint = std::make_shared<OutputConstraint>(
@@ -9013,6 +9051,7 @@ std::unique_ptr<SseEmitter> HttpServer::make_sse_emitter(
     emitter->set_gemma_tool_calls(config_.arch == "gemma4",
                                   http_detail::tool_choice_requires_call(req.tool_choice));
     emitter->set_thinking_opt_in(req.thinking_opt_in);
+    emitter->set_json_answer(req.json_answer);
     if (req.stream) {
         emitter->set_openai_stream_usage(openai_stream_include_usage(req.raw_body));
     }

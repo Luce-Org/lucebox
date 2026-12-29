@@ -167,6 +167,14 @@ public:
     // How a tool call opens in the template's format: what a grammar that
     // forces a call (tool_choice "required") lets the reply start with.
     virtual std::vector<std::string> tool_call_openers() const = 0;
+    // For a format that puts a header ahead of each message: the answer's, and
+    // that of a call to `tool`, ahead of its opener. A grammar describes the
+    // text behind the header, so a constrained reply has to write it first.
+    virtual std::string answer_header() const { return {}; }
+    virtual std::string call_header(const std::string & tool) const {
+        (void) tool;
+        return {};
+    }
     // False with `error` set when the template rejects the conversation.
     virtual bool render(const ChatCodecInput & input, RenderedPrompt & out,
                         std::string & error) const = 0;

@@ -122,6 +122,16 @@ TEST_CASE(OutputConstraintFixture, schema_grammar_accepts_documents_and_rejects_
     CHECK(!matches(grammar, "```json\n{\"a\": 1}\n```"));  // fenced
 }
 
+TEST_CASE(OutputConstraintFixture, grammar_puts_the_header_ahead_of_the_json) {
+    const std::string grammar = http_detail::output_constraint_grammar(
+        nlohmann::ordered_json::parse(kSchemaA), {" to=ls<|message|>"}, " to=user<|message|>");
+    CHECK(matches(grammar, " to=user<|message|>{\"a\": 1}"));
+    CHECK(matches(grammar, " to=user<|message|>\n{\"a\": 1}"));
+    CHECK(matches(grammar, " to=ls<|message|>any text"));
+    CHECK(!matches(grammar, "\n to=user<|message|>{\"a\": 1}"));
+    CHECK(!matches(grammar, "{\"a\": 1}"));
+}
+
 TEST_CASE(OutputConstraintFixture, integer_bounds_keep_decimal_width_and_sign) {
     using Schema = nlohmann::ordered_json;
     struct Range {

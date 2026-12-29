@@ -216,6 +216,8 @@ SseEmitter::SseEmitter(ApiFormat format,
 bool SseEmitter::suppress_undeclared_tool_protocol_token(
         const std::string & raw_token) {
     if (tool_calls_allowed_ && has_request_tools(tools_)) return false;
+    // A string of the JSON that the grammar asks for may name such a token.
+    if (json_answer_ && !has_request_tools(tools_)) return false;
 
     if (raw_token == "<tool_call>") {
         suppress_undeclared_tool_protocol_ = true;
@@ -1011,6 +1013,10 @@ void SseEmitter::run_window(std::vector<std::string> & out) {
 
         if (accumulated_content_.find_first_not_of(" \t\n\r") == std::string::npos &&
             starts_with_potential_bare_json_tool(window_, tools_)) {
+            if (json_answer_) {
+                tools_ = nullptr;  // no call follows the answer either
+                continue;
+            }
             tool_buffer_ = window_;
             tool_from_reasoning_ = false;
             reasoning_think_close_pos_ = std::string::npos;

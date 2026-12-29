@@ -1540,6 +1540,8 @@ public:
     std::vector<std::string> tool_call_openers() const override {
         return {"<|content_invoke_tool_json|>"};
     }
+    std::string answer_header() const override { return "<|message_model|><|content_text|>"; }
+    std::string call_header(const std::string & tool) const override { return "<|message_model|>" + tool; }
     std::string default_effort() const override { return "high"; }
     std::string template_effort(const std::string & tier) const override {
         if (!tier.empty() && (tier[0] >= '0' && tier[0] <= '9')) return tier;
@@ -2665,6 +2667,11 @@ public:
 
     std::vector<std::string> tool_call_openers() const override {
         return {"<atem:function_calls>"};
+    }
+    // The generation prompt ends in "<|start|>assistant".
+    std::string answer_header() const override { return " to=user<|message|>"; }
+    std::string call_header(const std::string & tool) const override {
+        return " to=" + muse_esc_header(tool) + "<|message|>";
     }
 
     bool render(const ChatCodecInput & input, RenderedPrompt & out,
