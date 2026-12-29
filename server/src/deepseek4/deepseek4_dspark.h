@@ -163,8 +163,11 @@ bool deepseek4_dspark_draft_forward(ggml_backend_t backend,
 //                      nullptr when `ctx_lens[s] == 0`)
 //   ctx_lens         : [n_slots] valid context feature rows per slot (0..n_swa)
 //   committed        : [n_slots] absolute seed position per slot
-//   out_hidden       : filled with [n_embd * block_size * n_slots], slot-major
-//   confidence_hidden: optional [n_embd * block_size * n_slots], slot-major
+//   out_hidden       : when dev_out == nullptr, filled with [n_embd * block_size * n_slots],
+//                      slot-major; when dev_out != nullptr, host D2H copy is skipped
+//   confidence_hidden: optional host readback [n_embd * block_size * n_slots] (skipped when dev_out != nullptr)
+//   dev_out          : optional zero-copy device output on `backend`'s stream; valid until the
+//                      next deepseek4_dspark_draft_forward_batched call on the same drafter
 struct DsparkBatchedDeviceOut {
     const ggml_tensor * hidden = nullptr;            // F32 [n_embd, block * n_slots] on drafter backend
     const ggml_tensor * confidence_hidden = nullptr; // F32 [n_embd, block * n_slots] on drafter backend

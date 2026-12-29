@@ -128,6 +128,7 @@ private:
         struct Member {
             int slot = -1;
             ImagePromptHandle images;  // keeps the pass's image rows alive
+            DeepSeek4Cache * staging = nullptr;
             uint64_t request_id = 0;   // identifies the request (text too)
             int rows = 0;
         };
@@ -212,13 +213,6 @@ private:
     std::vector<std::vector<std::pair<float, int>>> spec_dist_rows_;
     std::vector<int32_t> spec_row_hist_;
     std::vector<float> plain_capture_out_;
-    uint64_t spec_total_steps_ = 0;
-    uint64_t spec_total_offered_ = 0;
-    uint64_t spec_total_accepted_ = 0;
-    double spec_tm_draft_ms_ = 0.0;
-    double spec_tm_head_ms_ = 0.0;
-    double spec_tm_verify_ms_ = 0.0;
-    double spec_tm_rb_ms_ = 0.0;
 
     // Reused per-step scratch buffers to avoid hot-loop heap churn.
     struct PrefillLane {

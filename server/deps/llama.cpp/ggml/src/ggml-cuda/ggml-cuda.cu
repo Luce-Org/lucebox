@@ -4196,7 +4196,7 @@ static void ggml_cuda_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tensor
         use_mul_mat_f           = use_mul_mat_f             && ggml_cuda_should_use_mmf(src0->type, cc, warp_size, src0->ne, src0->nb, src1->ne[1], /*mul_mat_id=*/false);
         use_mul_mat_vec_f       = use_mul_mat_vec_f         && ggml_cuda_should_use_mmvf(src0->type, cc, src0->ne, src0->nb, src1->ne[1]);
 #if defined(GGML_USE_HIP)
-        if (!use_mul_mat_vec_f &&
+        if (!use_mul_mat_vec_f && ggml_cuda_mmvf_narrow_f16_enabled() &&
             src0->type == GGML_TYPE_F16 && src1->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32 &&
             dst->op_params[0] == GGML_PREC_F32 &&
             !ggml_cuda_mmvq_batch_invariant() &&

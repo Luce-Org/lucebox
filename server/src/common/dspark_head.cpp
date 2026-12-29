@@ -1104,23 +1104,19 @@ bool dspark_markov_correct_greedy_chain_fused_batched(
     std::vector<int32_t> row_toks((size_t) n_slots);
     std::vector<float> row_conf(have_conf ? (size_t) n_slots : 0u);
     if (have_conf) confidence_out->assign((size_t) n_slots * (size_t) n_cand, 0.0f);
+    auto read_row = [&](const void * staged, ggml_tensor * t, void * dst, size_t bytes) {
+        if (staged) std::memcpy(dst, staged, bytes);
+        else ggml_backend_tensor_get(t, dst, 0, bytes);
+    };
     for (int d = 0; d < n_cand; ++d) {
-        if (t_src[(size_t) d]) {
-            std::memcpy(row_toks.data(), t_src[(size_t) d], sizeof(int32_t) * (size_t) n_slots);
-        } else {
-            ggml_backend_tensor_get(entry->toks[(size_t) d], row_toks.data(), 0,
-                                    sizeof(int32_t) * (size_t) n_slots);
-        }
+        read_row(t_src[(size_t) d], entry->toks[(size_t) d], row_toks.data(),
+                 sizeof(int32_t) * (size_t) n_slots);
         for (int s = 0; s < n_slots; ++s) {
             draft_tokens_out[(size_t) s * (size_t) q_len + (size_t) d + 1] = row_toks[(size_t) s];
         }
         if (have_conf && entry->confidence[(size_t) d]) {
-            if (c_src[(size_t) d]) {
-                std::memcpy(row_conf.data(), c_src[(size_t) d], sizeof(float) * (size_t) n_slots);
-            } else {
-                ggml_backend_tensor_get(entry->confidence[(size_t) d], row_conf.data(), 0,
-                                        sizeof(float) * (size_t) n_slots);
-            }
+            read_row(c_src[(size_t) d], entry->confidence[(size_t) d], row_conf.data(),
+                     sizeof(float) * (size_t) n_slots);
             for (int s = 0; s < n_slots; ++s) {
                 (*confidence_out)[(size_t) s * (size_t) n_cand + (size_t) d] = row_conf[(size_t) s];
             }

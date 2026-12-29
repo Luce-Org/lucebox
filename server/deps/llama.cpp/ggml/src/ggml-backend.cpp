@@ -3183,6 +3183,7 @@ size_t ggml_backend_sched_get_buffer_size(ggml_backend_sched_t sched, ggml_backe
 
 void ggml_backend_sched_set_shared_buffer(ggml_backend_sched_t sched, ggml_backend_t backend, ggml_backend_buffer_t buf) {
     GGML_ASSERT(sched);
+    GGML_ASSERT(!sched->is_alloc);
     int backend_index = ggml_backend_sched_backend_id(sched, backend);
     if (backend_index >= 0 && backend_index < sched->n_backends) {
         ggml_gallocr_set_external_buffer(sched->galloc, backend_index, buf);

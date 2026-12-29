@@ -1073,7 +1073,7 @@ static bool mul_mat_vec_thin_ntile_try(const ggml_tensor * src0, const ggml_tens
     const int64_t K = src0->ne[0];
     const int64_t M = src0->ne[1];
     const int64_t N = src1->ne[1];
-    if (K < 1024 || M <= 0 || M > 512 || N <= 0 || N > 64) {
+    if (K < 1024 || M <= 0 || M > 512 || N <= 8 || N > 64) {
         return false;
     }
     const int64_t vec_k = (src0->type == GGML_TYPE_F16) ? 8 : 4;
@@ -1471,12 +1471,16 @@ void ggml_cuda_op_mul_mat_vec_f(
     GGML_UNUSED_VARS(ctx, src1, dst, src1_ddq_i, src1_ncols, src1_padded_row_size);
 }
 
-static bool mmvf_narrow_f16_enabled() {
+bool ggml_cuda_mmvf_narrow_f16_enabled() {
     static const bool enabled = []() {
         const char * value = std::getenv("LUCE_CUDA_MMVF_NARROW_F16");
         return value == nullptr || value[0] == '\0' || std::atoi(value) != 0;
     }();
     return enabled;
+}
+
+static bool mmvf_narrow_f16_enabled() {
+    return ggml_cuda_mmvf_narrow_f16_enabled();
 }
 
 // LUCE_MMVF_MAX_NCOLS_F16: ceiling on ne11 at or below which an F16 mul_mat
@@ -1526,15 +1530,16 @@ bool ggml_cuda_should_use_mmvf(enum ggml_type type, int cc, const int64_t * src0
     }
 
     // On RDNA3/RDNA4, tall-skinny F16/F32 projections (small M <= 512, large K >= 1024)
-    // at small concurrent batch sizes (ne11 <= 32) severely under-occupy the GPU under
+    // at wide concurrent batch sizes (8 < ne11 <= 64) severely under-occupy the GPU under
     // rocBLAS or tiled 16x16 GEMM (launching as few as 2 workgroups for M=24, N=16).
-    // Tiled MMVF parallelizes across both M and K and preserves single-column reduction order.
+    // Tiled MMVF parallelizes across both M and K while keeping ne11 <= 8 bit-exact with
+    // the standard MMVF / fused HC boundary path.
     if ((GGML_CUDA_CC_IS_RDNA3(cc) || GGML_CUDA_CC_IS_RDNA4(cc)) &&
         !ggml_cuda_mmvq_batch_invariant() &&
         (type == GGML_TYPE_F16 || type == GGML_TYPE_F32) &&
         src0_ne[2] * src0_ne[3] == 1 &&
         src0_ne[0] >= 1024 && src0_ne[1] <= 512 &&
-        ne11 <= 64 && mmvf_narrow_f16_enabled()) {
+        ne11 > 8 && ne11 <= 64 && mmvf_narrow_f16_enabled()) {
         return true;
     }
 

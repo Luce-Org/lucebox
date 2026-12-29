@@ -8,6 +8,7 @@
 #include <cmath>
 #include <condition_variable>
 #include <cstring>
+#include <exception>
 #include <functional>
 #include <mutex>
 #include <thread>
@@ -210,9 +211,26 @@ public:
         if (!run_lock.owns_lock()) {
             std::vector<std::thread> fallback;
             fallback.reserve((size_t) (n_workers - 1));
-            for (int p = 1; p < n_workers; ++p) fallback.emplace_back([&, p] { fn(p); });
-            fn(0);
-            for (auto & t : fallback) t.join();
+            std::mutex ex_mtx;
+            std::exception_ptr first_ex;
+            auto record = [&](std::exception_ptr ep) {
+                std::lock_guard<std::mutex> g(ex_mtx);
+                if (!first_ex) first_ex = ep;
+            };
+            try {
+                for (int p = 1; p < n_workers; ++p) {
+                    fallback.emplace_back([&, p] {
+                        try { fn(p); } catch (...) { record(std::current_exception()); }
+                    });
+                }
+                fn(0);
+            } catch (...) {
+                record(std::current_exception());
+            }
+            for (auto & t : fallback) {
+                if (t.joinable()) t.join();
+            }
+            if (first_ex) std::rethrow_exception(first_ex);
             return;
         }
         const int needed = n_workers - 1;
@@ -401,14 +419,31 @@ bool DeepSeek4EngramRuntime::prepare_paged(std::vector<DeepSeek4EngramTokens> & 
 
     for (size_t lane = 0; lane < lanes; ++lane) {
         const int32_t s = slots[lane];
-        if (s < 0) continue;
-        if ((size_t) s >= slot_ctxs.size()) {
+        if (s >= 0 && (size_t) s >= slot_ctxs.size()) {
             if (err) *err = "engram: paged slot index out of range";
             return false;
         }
+    }
+
+    std::vector<std::pair<int32_t, DeepSeek4EngramTokens>> saved_ctxs;
+    auto rollback_ctxs = [&] {
+        for (const auto & kv : saved_ctxs) slot_ctxs[(size_t) kv.first] = kv.second;
+    };
+
+    for (size_t lane = 0; lane < lanes; ++lane) {
+        const int32_t s = slots[lane];
+        if (s < 0) continue;
         DeepSeek4EngramTokens & ctx = slot_ctxs[(size_t) s];
         const int pos = (int) positions[lane];
-        if (!row_ids(ctx, tokens + lane, pos, 1, lane_ids, err)) return false;
+        if (!row_ids(ctx, tokens + lane, pos, 1, lane_ids, err)) {
+            rollback_ctxs();
+            return false;
+        }
+        bool seen = false;
+        for (const auto & kv : saved_ctxs) {
+            if (kv.first == s) { seen = true; break; }
+        }
+        if (!seen) saved_ctxs.emplace_back(s, ctx);
         ctx.put(pos, tokens[lane]);
         active_lanes.push_back(lane);
         for (int l = 0; l < n_layers; ++l) {
@@ -431,26 +466,22 @@ bool DeepSeek4EngramRuntime::prepare_paged(std::vector<DeepSeek4EngramTokens> & 
         tables_[(size_t) l].prefetch(layer_ids[(size_t) l].data(), layer_ids[(size_t) l].size());
     }
 
-    if (n_active == lanes) {
-        // Common fast path: all lanes active -> decode directly into `keys`.
-        for (int l = 0; l < n_layers; ++l) {
-            if (!read_layer_rows(l, layer_ids[(size_t) l],
-                                 keys + (size_t) l * lanes * width, err)) {
-                return false;
-            }
-            if (on_layer_ready) on_layer_ready(on_layer_user, l);
-        }
-        return true;
+    const bool full = (n_active == lanes);
+    std::vector<float> tmp;
+    if (!full) {
+        std::fill_n(keys, (size_t) n_layers * lanes * width, 0.0f);
+        tmp.resize(n_active * width);
     }
-
-    std::fill_n(keys, (size_t) n_layers * lanes * width, 0.0f);
-    std::vector<float> tmp(n_active * width);
     for (int l = 0; l < n_layers; ++l) {
-        if (!read_layer_rows(l, layer_ids[(size_t) l], tmp.data(), err)) return false;
         float * layer_dst = keys + (size_t) l * lanes * width;
-        for (size_t i = 0; i < n_active; ++i) {
-            std::memcpy(layer_dst + active_lanes[i] * width,
-                        tmp.data() + i * width, width * sizeof(float));
+        if (!read_layer_rows(l, layer_ids[(size_t) l], full ? layer_dst : tmp.data(), err)) {
+            return false;
+        }
+        if (!full) {
+            for (size_t i = 0; i < n_active; ++i) {
+                std::memcpy(layer_dst + active_lanes[i] * width,
+                            tmp.data() + i * width, width * sizeof(float));
+            }
         }
         if (on_layer_ready) on_layer_ready(on_layer_user, l);
     }

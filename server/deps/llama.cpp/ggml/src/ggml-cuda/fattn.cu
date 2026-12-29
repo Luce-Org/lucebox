@@ -5365,6 +5365,13 @@ void ggml_cuda_op_ds4_mla_paged_batch(ggml_backend_cuda_context & ctx, ggml_tens
                    : capped <= 2 ? 2
                    : capped <= 4 ? 4
                    : capped <= 8 ? 8 : 16;
+        const size_t max_shmem = ggml_cuda_info().devices[ctx.device].smpb;
+        while (eff_splits < 16) {
+            const int split_stride = (active_rows + eff_splits - 1) / eff_splits;
+            const size_t req = ((size_t) 4 * split_stride + (size_t) 4 * 256) * sizeof(float);
+            if (req <= max_shmem) break;
+            eff_splits *= 2;
+        }
     }
 
     auto run_split = [&](auto split_tag) {

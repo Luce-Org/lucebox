@@ -8538,7 +8538,7 @@ void ggml_cuda_mul_mat_vec_q(
                 (tokenwise_mmid || mmid_invariant_tokenwise(src0->type, cc, ncols_dst)) ? "tokenwise" :
                 (moe_kernel || ncols_dst > MMVQ_MAX_BATCH_SIZE) ? "moe" : "generic";
             const char * reason =
-                ncols_dst > MMVQ_MAX_MOE_BATCH_SIZE ? "width_gt_16" :
+                ncols_dst > MMVQ_MAX_MOE_BATCH_SIZE ? "width_gt_32" :
                 (int) (nchannels_dst*ncols_dst) > MMID_GROUPED_MAX_PAIRS ? "pairs_gt_256" :
                 !mmid_grouped_arch_ok(cc) ? "unsupported_arch" :
                 !mmid_grouped_device_ok() ? "device_filtered" :
@@ -8560,6 +8560,20 @@ void ggml_cuda_mul_mat_vec_q(
     }
     const bool rdna4_rows = !ids && src0->type == GGML_TYPE_Q8_0 && dst->op == GGML_OP_MUL_MAT &&
                             dst->op_params[kMulMatRdna4RowsParam] == kMulMatRdna4Rows;
+    if (ids && ncols_dst > MMVQ_MAX_MOE_BATCH_SIZE) {
+        const size_t y_col_bytes = (size_t) stride_col_y * (vy_is_f32 ? sizeof(float) : sizeof(block_q8_1));
+        for (int64_t off = 0; off < ncols_dst; off += MMVQ_MAX_MOE_BATCH_SIZE) {
+            const int64_t chunk = std::min<int64_t>(MMVQ_MAX_MOE_BATCH_SIZE, ncols_dst - off);
+            mul_mat_vec_q_switch_type(
+                src0->data, src0->type,
+                (const char *) src1_q8_d + (size_t) off * y_col_bytes,
+                ids_d + off * ids_stride, fusion_local, dst_d + off * stride_col_dst, ne00,
+                ne01, chunk, s01, stride_col_y, stride_col_dst,
+                ne02, nchannels_y, nchannels_dst, s02, stride_channel_y, stride_channel_dst,
+                ne03, ne3, s03, s13, s3, ids_stride, stream, kb_off, rdna4_rows, vy_is_f32);
+        }
+        return;
+    }
     mul_mat_vec_q_switch_type(
         src0->data, src0->type, src1_q8_d, ids_d, fusion_local, dst_d, ne00,
         ne01,              ncols_dst,     s01, stride_col_y,     stride_col_dst,

@@ -81,8 +81,9 @@ GGML_API bool ggml_gallocr_alloc_graph(ggml_gallocr_t galloc, struct ggml_cgraph
 
 GGML_API size_t ggml_gallocr_get_buffer_size(ggml_gallocr_t galloc, int buffer_id);
 GGML_API int    ggml_gallocr_get_buffer_n_chunks(ggml_gallocr_t galloc, int buffer_id);
-// Bind a caller-owned shared buffer to buffer_id (non-owning; caller keeps it alive
-// while any graph allocated through galloc is in use). Pass NULL to detach.
+// Bind a caller-owned shared buffer to buffer_id (and any aliased IDs sharing
+// its buffer type; non-owning, caller keeps it alive while any graph allocated
+// through galloc is in use). Pass NULL to detach.
 GGML_API void   ggml_gallocr_set_external_buffer(ggml_gallocr_t galloc, int buffer_id, ggml_backend_buffer_t buf);
 // Planned size for buffer_id from the most recent reserve attempt (valid even if
 // an external buffer was too small and reserve returned false).

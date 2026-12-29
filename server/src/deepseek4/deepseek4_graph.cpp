@@ -6948,35 +6948,13 @@ public:
     // (`floats` floats). False: the async path is unavailable, read in line.
     bool start(ggml_backend_t backend, const DeepSeek4Weights & w, DeepSeek4EngramTokens & ctx,
                const int32_t * tokens, int first_pos, int count, size_t floats) {
-        if (!ggml_backend_is_cuda(backend) || !ggml_backend_cuda_get_stream(backend)) return false;
-        if (!flag_.ready() && !flag_.init()) return false;
-        const int n_layers = w.engram_runtime ? w.engram_runtime->n_layers() : 0;
-        for (int l = 0; l < n_layers && l < kMaxLayers; ++l) {
-            if (!layer_flags_[l].ready() && !layer_flags_[l].init()) return false;
-        }
-        if (!keys_.reserve(backend, floats * sizeof(float))) return false;
-        keys_.reset();
-        float * dst = static_cast<float *>(keys_.take(floats * sizeof(float)));
-        if (!dst) return false;
-        if (!thread_.joinable()) thread_ = std::thread([this] { run(); });
-        {
-            std::lock_guard<std::mutex> lock(mutex_);
+        return launch_job(backend, w, floats, [&](int /*n_layers*/) {
             job_paged_ = false;
-            job_w_ = &w;
             job_ctx_ = &ctx;
             job_tokens_.assign(tokens, tokens + count);
             job_first_ = first_pos;
             job_count_ = count;
-            job_dst_ = dst;
-            job_floats_ = floats;
-            job_n_layers_ = n_layers;
-            job_layer_floats_ = n_layers > 0 ? (floats / (size_t) n_layers) : 0;
-            ++seq_;
-            pending_ = true;
-            done_ = false;
-        }
-        cv_.notify_all();
-        return true;
+        });
     }
 
     // Paged multi-slot async Engram read: reads all active lanes' Engram keys
@@ -6985,37 +6963,15 @@ public:
                      std::vector<DeepSeek4EngramTokens> & slot_ctxs,
                      const int32_t * slots, const int64_t * positions,
                      const int32_t * token_ids, uint32_t lanes, size_t floats) {
-        if (!ggml_backend_is_cuda(backend) || !ggml_backend_cuda_get_stream(backend)) return false;
-        if (!flag_.ready() && !flag_.init()) return false;
-        const int n_layers = w.engram_runtime ? w.engram_runtime->n_layers() : 0;
-        for (int l = 0; l < n_layers && l < kMaxLayers; ++l) {
-            if (!layer_flags_[l].ready() && !layer_flags_[l].init()) return false;
-        }
-        if (!keys_.reserve(backend, floats * sizeof(float))) return false;
-        keys_.reset();
-        float * dst = static_cast<float *>(keys_.take(floats * sizeof(float)));
-        if (!dst) return false;
-        if (!thread_.joinable()) thread_ = std::thread([this] { run(); });
-        {
-            std::lock_guard<std::mutex> lock(mutex_);
+        return launch_job(backend, w, floats, [&](int /*n_layers*/) {
             job_paged_ = true;
-            job_w_ = &w;
             job_slot_ctxs_ = &slot_ctxs;
             job_paged_slots_.assign(slots, slots + lanes);
             job_paged_positions_.assign(positions, positions + lanes);
             if (token_ids) job_tokens_.assign(token_ids, token_ids + lanes);
             else job_tokens_.clear();
             job_count_ = (int) lanes;
-            job_dst_ = dst;
-            job_floats_ = floats;
-            job_n_layers_ = n_layers;
-            job_layer_floats_ = n_layers > 0 ? (floats / (size_t) n_layers) : 0;
-            ++seq_;
-            pending_ = true;
-            done_ = false;
-        }
-        cv_.notify_all();
-        return true;
+        });
     }
 
     // Queues the keys upload on `backend`'s stream behind the worker's word.
@@ -7099,6 +7055,35 @@ public:
     }
 
 private:
+    template <typename FillFn>
+    bool launch_job(ggml_backend_t backend, const DeepSeek4Weights & w, size_t floats, FillFn && fill) {
+        if (!ggml_backend_is_cuda(backend) || !ggml_backend_cuda_get_stream(backend)) return false;
+        if (!flag_.ready() && !flag_.init()) return false;
+        const int n_layers = w.engram_runtime ? w.engram_runtime->n_layers() : 0;
+        for (int l = 0; l < n_layers && l < kMaxLayers; ++l) {
+            if (!layer_flags_[l].ready() && !layer_flags_[l].init()) return false;
+        }
+        if (!keys_.reserve(backend, floats * sizeof(float))) return false;
+        keys_.reset();
+        float * dst = static_cast<float *>(keys_.take(floats * sizeof(float)));
+        if (!dst) return false;
+        if (!thread_.joinable()) thread_ = std::thread([this] { run(); });
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            job_w_ = &w;
+            fill(n_layers);
+            job_dst_ = dst;
+            job_floats_ = floats;
+            job_n_layers_ = n_layers;
+            job_layer_floats_ = n_layers > 0 ? (floats / (size_t) n_layers) : 0;
+            ++seq_;
+            pending_ = true;
+            done_ = false;
+        }
+        cv_.notify_all();
+        return true;
+    }
+
     void run() {
         std::unique_lock<std::mutex> lock(mutex_);
         for (;;) {
@@ -11017,20 +11002,32 @@ bool deepseek4_paged_gathered_step(
                 return (int64_t) phys * (int64_t) (DS4_PAGE_TOKENS / ratio) +
                        (int64_t) ((pos % DS4_PAGE_TOKENS) / (uint64_t) ratio);
             };
-            if (pbl.is_kv_src && pbl.ratio == 0) {
-                for (const auto & g : pbl.groups) {
-                    if (g.mask_off < 0 || g.mask_off + g.n_attn * g.len > (int64_t) mask_values.size()) {
-                        return false;
+            auto fill_group_mask = [&](const auto & g, bool include_comp) -> bool {
+                if (g.mask_off < 0 || g.mask_off + g.n_attn * g.len > (int64_t) mask_values.size()) {
+                    return false;
+                }
+                const int64_t base_valid = (int64_t) layer_rows[(size_t) g.start].compressed_history_valid;
+                for (int k = 0; k < g.len; ++k) {
+                    const int64_t pos_k = layer_rows[(size_t) (g.start + k)].position;
+                    float * col = mask_values.data() + (size_t) (g.mask_off + (int64_t) k * g.n_attn);
+                    if (pos_k < (int64_t) w.n_swa) {
+                        std::fill(col + pos_k + 1, col + w.n_swa, -1.0e30f);
                     }
-                    for (int k = 0; k < g.len; ++k) {
-                        const int64_t pos_k = layer_rows[(size_t) (g.start + k)].position;
-                        float * col = mask_values.data() + (size_t) (g.mask_off + (int64_t) k * g.n_attn);
-                        if (pos_k < (int64_t) w.n_swa) {
-                            for (int r = (int) pos_k + 1; r < w.n_swa; ++r) {
-                                col[r] = -1.0e30f;
-                            }
+                    if (!include_comp) continue;
+                    if (base_valid < g.comp_base_n) {
+                        std::fill(col + w.n_swa + base_valid, col + w.n_swa + g.comp_base_n, -1.0e30f);
+                    }
+                    for (int j = 0; j < g.len; ++j) {
+                        if (!layer_rows[(size_t) (g.start + j)].compressed_emitted || j > k) {
+                            col[w.n_swa + g.comp_base_n + j] = -1.0e30f;
                         }
                     }
+                }
+                return true;
+            };
+            if (pbl.is_kv_src && pbl.ratio == 0) {
+                for (const auto & g : pbl.groups) {
+                    if (!fill_group_mask(g, /*include_comp=*/false)) return false;
                 }
             } else if (pbl.is_kv_src) {
                 for (uint32_t lane = 0; lane < lanes; ++lane) {
@@ -11079,31 +11076,7 @@ bool deepseek4_paged_gathered_step(
                         bundle_gather[(size_t) (g.comp_gather_off + g.comp_base_n + k)] =
                             (int32_t) std::max<int64_t>(lane_comp_scatter((uint32_t) (g.start + k)), 0);
                     }
-                }
-                for (const auto & g : pbl.groups) {
-                    if (g.mask_off < 0 || g.mask_off + g.n_attn * g.len > (int64_t) mask_values.size()) {
-                        return false;
-                    }
-                    const auto & row0 = layer_rows[(size_t) g.start];
-                    const int64_t base_valid = (int64_t) row0.compressed_history_valid;
-                    for (int k = 0; k < g.len; ++k) {
-                        const int64_t pos_k = layer_rows[(size_t) (g.start + k)].position;
-                        float * col = mask_values.data() + (size_t) (g.mask_off + (int64_t) k * g.n_attn);
-                        if (pos_k < (int64_t) w.n_swa) {
-                            for (int r = (int) pos_k + 1; r < w.n_swa; ++r) {
-                                col[r] = -1.0e30f;
-                            }
-                        }
-                        for (int64_t c = base_valid; c < g.comp_base_n; ++c) {
-                            col[w.n_swa + c] = -1.0e30f;
-                        }
-                        for (int j = 0; j < g.len; ++j) {
-                            const bool j_emitted = layer_rows[(size_t) (g.start + j)].compressed_emitted;
-                            if (!j_emitted || j > k) {
-                                col[w.n_swa + g.comp_base_n + j] = -1.0e30f;
-                            }
-                        }
-                    }
+                    if (!fill_group_mask(g, /*include_comp=*/true)) return false;
                 }
             }
             pi += lanes;

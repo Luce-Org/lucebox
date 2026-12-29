@@ -964,6 +964,7 @@ static bool ggml_gallocr_reserve_n_impl(
                     return false;
                 }
                 vb->chunks[0] = galloc->external_buffers[i];
+                ggml_backend_buffer_set_usage(vb->chunks[0], GGML_BACKEND_BUFFER_USAGE_COMPUTE);
                 vb->external = true;
                 galloc->buffers[i] = vb;
             }
@@ -1189,21 +1190,29 @@ int ggml_gallocr_get_buffer_n_chunks(ggml_gallocr_t galloc, int buffer_id) {
     return n_chunks;
 }
 
-void ggml_gallocr_set_external_buffer(ggml_gallocr_t galloc, int buffer_id, ggml_backend_buffer_t buf) {
-    GGML_ASSERT(galloc != NULL && buffer_id >= 0 && buffer_id < galloc->n_buffers);
-    galloc->external_buffers[buffer_id] = buf;
-    if (galloc->buffers[buffer_id] != NULL) {
-        bool shared_internally = false;
-        for (int j = 0; j < galloc->n_buffers; j++) {
-            if (j != buffer_id && galloc->buffers[j] == galloc->buffers[buffer_id]) {
-                shared_internally = true;
-                break;
+static int ggml_gallocr_alias_root(ggml_gallocr_t galloc, int buffer_id) {
+    if (galloc->buf_tallocs != NULL && galloc->buf_tallocs[buffer_id] != NULL) {
+        for (int j = 0; j < buffer_id; j++) {
+            if (galloc->buf_tallocs[j] == galloc->buf_tallocs[buffer_id]) {
+                return j;
             }
         }
-        if (!shared_internally) {
-            ggml_vbuffer_free(galloc->buffers[buffer_id]);
+    }
+    return buffer_id;
+}
+
+void ggml_gallocr_set_external_buffer(ggml_gallocr_t galloc, int buffer_id, ggml_backend_buffer_t buf) {
+    GGML_ASSERT(galloc != NULL && buffer_id >= 0 && buffer_id < galloc->n_buffers);
+    const int root = ggml_gallocr_alias_root(galloc, buffer_id);
+    galloc->external_buffers[root] = buf;
+    struct vbuffer * old = galloc->buffers[root];
+    if (old != NULL) {
+        for (int j = 0; j < galloc->n_buffers; j++) {
+            if (galloc->buffers[j] == old) {
+                galloc->buffers[j] = NULL;
+            }
         }
-        galloc->buffers[buffer_id] = NULL;
+        ggml_vbuffer_free(old);
     }
 }
 

@@ -1531,6 +1531,21 @@ __global__ void lutvq_moe_lds_grouped_kernel(
 // ──────────────────── Phase 2A-RDNA: L0$-Shared Mode-Outer Kernels (RDNA3/RDNA4) ────────────────────
 
 #if LUTVQ_WMMA_DEVICE
+template <typename Fn>
+static __device__ __forceinline__ void lutvq_dispatch_mode(uint8_t mode, Fn && fn) {
+    switch (mode) {
+        case 1: fn(std::integral_constant<int, 1>{}); break;
+        case 2: fn(std::integral_constant<int, 2>{}); break;
+        case 3: fn(std::integral_constant<int, 3>{}); break;
+        case 4: fn(std::integral_constant<int, 4>{}); break;
+        case 5: fn(std::integral_constant<int, 5>{}); break;
+        case 6: fn(std::integral_constant<int, 6>{}); break;
+        case 7: fn(std::integral_constant<int, 7>{}); break;
+        case 8: fn(std::integral_constant<int, 8>{}); break;
+        default: fn(std::integral_constant<int, 0>{}); break;
+    }
+}
+
 // Uniform-SGPR activation supergroup base (ar[k] * n_sg), zero integer division on hot paths.
 static __device__ __forceinline__ uint32_t lutvq_act_sg_base(
         const LutVqRouteTile * __restrict__ tp, int k, uint32_t ne11, uint32_t n_sg) {
@@ -1543,60 +1558,26 @@ static __device__ __forceinline__ uint32_t lutvq_act_sg_base(
     return (tok * ne11 + sm) * n_sg;
 }
 
-// Mode-outer 1-sg-per-wave fused Up+Gate helper for singleton tiles (k_cnt == 1 && mu == mg):
-// Dedicated 2-accumulator inner loop (zero k>=2 branches, minimal VGPR pressure).
-template <int MODE>
-static __device__ __forceinline__ void lutvq_glu_1sg_same_k1(
-        const LutVqGroupedArgs & args,
-        const uint8_t * __restrict__ ecu,
-        const uint8_t * __restrict__ ecg,
-        const half * __restrict__ rsu_base,
-        const half * __restrict__ rsg_base,
-        const int8_t * __restrict__ lbu,
-        const int8_t * __restrict__ lbg,
-        int row, int sub, int sih, bool safe_row, uint32_t b0,
-        float & au0, float & ag0) {
-    constexpr uint32_t SGB = (uint32_t) LutVqModeTraits<MODE>::SG_BYTES;
-    constexpr uint32_t LB  = (uint32_t) LutVqModeTraits<MODE>::LUT_BYTES;
-    const uint32_t n_sg = (uint32_t) args.n_sg;
-    const uint32_t rs_off = (uint32_t) row * n_sg;
-    const uint32_t ro = rs_off * SGB;
-    const int8_t * x_q8_sub = args.x_q8 + sub * 32;
-    for (uint32_t sg = 0; sg < n_sg; ++sg) {
-        const bool safe = safe_row || (sg + 1u < n_sg) || (sub < 7);
-        const uint32_t sgo = ro + sg * SGB;
-        const uint4 ru = lutvq_load_mode_raw<MODE>(ecu, sgo, safe, sub);
-        const uint4 rg = lutvq_load_mode_raw<MODE>(ecg, sgo, safe, sub);
-        const uint32_t idx = b0 + sg;
-        const int8_t * xp = x_q8_sub + (idx << 8);
-        const int4 x0 = lutvq_load_aligned<int4>(xp);
-        const int4 x1 = lutvq_load_aligned<int4>(xp + 16);
-        const float axs = args.ax_s[idx];
-        const float eu = __half2float(rsu_base[rs_off + sg]) * LUCE_LUTVQ_EXP27_INV;
-        const float eg = __half2float(rsg_base[rs_off + sg]) * LUCE_LUTVQ_EXP27_INV;
-        int32_t w[8];
-        lutvq_decode_mode_from_raw<MODE>(ru, lbu + (size_t) sg * LB, sih, w);
-        au0 += lutvq_round_term_tw8(__fmul_rn((float) lutvq_dot8_i8(w, x0, x1), __fmul_rn(axs, eu)));
-        lutvq_decode_mode_from_raw<MODE>(rg, lbg + (size_t) sg * LB, sih, w);
-        ag0 += lutvq_round_term_tw8(__fmul_rn((float) lutvq_dot8_i8(w, x0, x1), __fmul_rn(axs, eg)));
-    }
+static __device__ __forceinline__ void lutvq_acc_dot8(
+        const LutVqGroupedArgs & args, const int8_t * __restrict__ x_q8_sub,
+        const int32_t w[8], float e, uint32_t sg, uint32_t b, float & acc) {
+    const uint32_t idx = b + sg;
+    const int8_t * xp = x_q8_sub + (idx << 8);
+    const int4 x0 = lutvq_load_aligned<int4>(xp);
+    const int4 x1 = lutvq_load_aligned<int4>(xp + 16);
+    acc += lutvq_round_term_tw8(__fmul_rn((float) lutvq_dot8_i8(w, x0, x1), __fmul_rn(args.ax_s[idx], e)));
 }
 
-// Mode-outer 1-sg-per-wave fused Up+Gate helper when mu == mg && k_cnt in 2..6:
-// All 4 rows in a wave32 share one supergroup LUT in L0$, issuing Up and Gate code
-// loads back-to-back while reusing one w[8] decode register file so occupancy stays
-// at 16 waves/SIMD with zero spills.
-template <int MODE>
-static __device__ __forceinline__ void lutvq_glu_1sg_same_flat(
+// Mode-outer 1-sg-per-wave fused Up+Gate helper when mu == mg (K1=true: dedicated
+// 2-accumulator singleton fast path; K1=false: flat-unrolled k_cnt in 2..6).
+template <int MODE, bool K1>
+static __device__ __forceinline__ void lutvq_glu_1sg_same(
         const LutVqGroupedArgs & args,
-        const uint8_t * __restrict__ ecu,
-        const uint8_t * __restrict__ ecg,
-        const half * __restrict__ rsu_base,
-        const half * __restrict__ rsg_base,
-        const int8_t * __restrict__ lbu,
-        const int8_t * __restrict__ lbg,
+        const uint8_t * __restrict__ ecu, const uint8_t * __restrict__ ecg,
+        const half * __restrict__ rsu_base, const half * __restrict__ rsg_base,
+        const int8_t * __restrict__ lbu, const int8_t * __restrict__ lbg,
         int row, int sub, int sih, bool safe_row, int k_cnt,
-        uint32_t b0, uint32_t b1, uint32_t b2, uint32_t b3, uint32_t b4, uint32_t b5,
+        const uint32_t b[LUTVQ_GROUP_TILE_K],
         float au[LUTVQ_GROUP_TILE_K], float ag[LUTVQ_GROUP_TILE_K]) {
     constexpr uint32_t SGB = (uint32_t) LutVqModeTraits<MODE>::SG_BYTES;
     constexpr uint32_t LB  = (uint32_t) LutVqModeTraits<MODE>::LUT_BYTES;
@@ -1609,55 +1590,41 @@ static __device__ __forceinline__ void lutvq_glu_1sg_same_flat(
         const uint32_t sgo = ro + sg * SGB;
         const uint4 ru = lutvq_load_mode_raw<MODE>(ecu, sgo, safe, sub);
         const uint4 rg = lutvq_load_mode_raw<MODE>(ecg, sgo, safe, sub);
+        const float eu = __half2float(rsu_base[rs_off + sg]) * LUCE_LUTVQ_EXP27_INV;
+        const float eg = __half2float(rsg_base[rs_off + sg]) * LUCE_LUTVQ_EXP27_INV;
         int32_t w[8];
-        {
-            const float eu = __half2float(rsu_base[rs_off + sg]) * LUCE_LUTVQ_EXP27_INV;
+        if constexpr (K1) {
+            const uint32_t idx = b[0] + sg;
+            const int8_t * xp = x_q8_sub + (idx << 8);
+            const int4 x0 = lutvq_load_aligned<int4>(xp);
+            const int4 x1 = lutvq_load_aligned<int4>(xp + 16);
+            const float axs = args.ax_s[idx];
             lutvq_decode_mode_from_raw<MODE>(ru, lbu + (size_t) sg * LB, sih, w);
-            auto step_u = [&](uint32_t b, float & acc) {
-                const uint32_t idx = b + sg;
-                const int8_t * xp = x_q8_sub + (idx << 8);
-                const int4 x0 = lutvq_load_aligned<int4>(xp);
-                const int4 x1 = lutvq_load_aligned<int4>(xp + 16);
-                acc += lutvq_round_term_tw8(__fmul_rn((float) lutvq_dot8_i8(w, x0, x1), __fmul_rn(args.ax_s[idx], eu)));
-            };
-            step_u(b0, au[0]);
-            step_u(b1, au[1]);
-            if (k_cnt >= 3) step_u(b2, au[2]);
-            if (k_cnt >= 4) step_u(b3, au[3]);
-            if (k_cnt >= 5) step_u(b4, au[4]);
-            if (k_cnt >= 6) step_u(b5, au[5]);
-        }
-        {
-            const float eg = __half2float(rsg_base[rs_off + sg]) * LUCE_LUTVQ_EXP27_INV;
+            au[0] += lutvq_round_term_tw8(__fmul_rn((float) lutvq_dot8_i8(w, x0, x1), __fmul_rn(axs, eu)));
             lutvq_decode_mode_from_raw<MODE>(rg, lbg + (size_t) sg * LB, sih, w);
-            auto step_g = [&](uint32_t b, float & acc) {
-                const uint32_t idx = b + sg;
-                const int8_t * xp = x_q8_sub + (idx << 8);
-                const int4 x0 = lutvq_load_aligned<int4>(xp);
-                const int4 x1 = lutvq_load_aligned<int4>(xp + 16);
-                acc += lutvq_round_term_tw8(__fmul_rn((float) lutvq_dot8_i8(w, x0, x1), __fmul_rn(args.ax_s[idx], eg)));
-            };
-            step_g(b0, ag[0]);
-            step_g(b1, ag[1]);
-            if (k_cnt >= 3) step_g(b2, ag[2]);
-            if (k_cnt >= 4) step_g(b3, ag[3]);
-            if (k_cnt >= 5) step_g(b4, ag[4]);
-            if (k_cnt >= 6) step_g(b5, ag[5]);
+            ag[0] += lutvq_round_term_tw8(__fmul_rn((float) lutvq_dot8_i8(w, x0, x1), __fmul_rn(axs, eg)));
+        } else {
+            lutvq_decode_mode_from_raw<MODE>(ru, lbu + (size_t) sg * LB, sih, w);
+            #pragma unroll
+            for (int k = 0; k < LUTVQ_GROUP_TILE_K; ++k) {
+                if (k < 2 || k < k_cnt) lutvq_acc_dot8(args, x_q8_sub, w, eu, sg, b[k], au[k]);
+            }
+            lutvq_decode_mode_from_raw<MODE>(rg, lbg + (size_t) sg * LB, sih, w);
+            #pragma unroll
+            for (int k = 0; k < LUTVQ_GROUP_TILE_K; ++k) {
+                if (k < 2 || k < k_cnt) lutvq_acc_dot8(args, x_q8_sub, w, eg, sg, b[k], ag[k]);
+            }
         }
     }
 }
 
-// Mode-outer 1-sg-per-wave single-matrix projection helper for mu != mg across ALL k_cnt in 1..6:
-// Precomputed uint32_t activation bases eliminate all per-supergroup divisions and global tile loads.
+// Mode-outer 1-sg-per-wave single-matrix projection helper for mu != mg (k_cnt in 1..6).
 template <int MODE>
-static __device__ __forceinline__ void lutvq_glu_1sg_proj_flat(
+static __device__ __forceinline__ void lutvq_glu_1sg_proj(
         const LutVqGroupedArgs & args,
-        const uint8_t * __restrict__ ec,
-        const half * __restrict__ rs_base,
-        const int8_t * __restrict__ lb,
+        const uint8_t * __restrict__ ec, const half * __restrict__ rs_base, const int8_t * __restrict__ lb,
         int row, int sub, int sih, bool safe_row, int k_cnt,
-        uint32_t b0, uint32_t b1, uint32_t b2, uint32_t b3, uint32_t b4, uint32_t b5,
-        float a[LUTVQ_GROUP_TILE_K]) {
+        const uint32_t b[LUTVQ_GROUP_TILE_K], float a[LUTVQ_GROUP_TILE_K]) {
     constexpr uint32_t SGB = (uint32_t) LutVqModeTraits<MODE>::SG_BYTES;
     constexpr uint32_t LB  = (uint32_t) LutVqModeTraits<MODE>::LUT_BYTES;
     const uint32_t n_sg = (uint32_t) args.n_sg;
@@ -1670,72 +1637,20 @@ static __device__ __forceinline__ void lutvq_glu_1sg_proj_flat(
         const float es = __half2float(rs_base[rs_off + sg]) * LUCE_LUTVQ_EXP27_INV;
         int32_t w[8];
         lutvq_decode_mode_from_raw<MODE>(raw, lb + (size_t) sg * LB, sih, w);
-        auto step_k = [&](uint32_t b, float & acc) {
-            const uint32_t idx = b + sg;
-            const int8_t * xp = x_q8_sub + (idx << 8);
-            const int4 x0 = lutvq_load_aligned<int4>(xp);
-            const int4 x1 = lutvq_load_aligned<int4>(xp + 16);
-            const float axs = args.ax_s[idx];
-            acc += lutvq_round_term_tw8(__fmul_rn((float) lutvq_dot8_i8(w, x0, x1), __fmul_rn(axs, es)));
-        };
-        step_k(b0, a[0]);
-        if (k_cnt >= 2) step_k(b1, a[1]);
-        if (k_cnt >= 3) step_k(b2, a[2]);
-        if (k_cnt >= 4) step_k(b3, a[3]);
-        if (k_cnt >= 5) step_k(b4, a[4]);
-        if (k_cnt >= 6) step_k(b5, a[5]);
+        #pragma unroll
+        for (int k = 0; k < LUTVQ_GROUP_TILE_K; ++k) {
+            if (k == 0 || k < k_cnt) lutvq_acc_dot8(args, x_q8_sub, w, es, sg, b[k], a[k]);
+        }
     }
 }
 
-// Mode-outer 2-row-per-8-lane Down helper for singleton tiles (k_cnt == 1):
-// Dedicated 2-accumulator loop with zero k>=2 branches and zero idiv.
-template <int MODE>
-static __device__ __forceinline__ void lutvq_down_1sg_2rows_k1(
+// Mode-outer 2-row-per-8-lane Down helper (K1=true: singleton fast path; K1=false: k_cnt in 2..6).
+template <int MODE, bool K1>
+static __device__ __forceinline__ void lutvq_down_1sg_2rows(
         const LutVqGroupedArgs & args,
-        const uint8_t * __restrict__ ec,
-        const half * __restrict__ rs0,
-        const int8_t * __restrict__ lb,
-        int row0, int sub, int sih, bool has_r1, bool safe_r1, uint32_t b0,
-        float & a0, float & a1) {
-    constexpr uint32_t SGB = (uint32_t) LutVqModeTraits<MODE>::SG_BYTES;
-    constexpr uint32_t LB  = (uint32_t) LutVqModeTraits<MODE>::LUT_BYTES;
-    const uint32_t n_sg = (uint32_t) args.n_sg;
-    const uint32_t rstr = n_sg * SGB;
-    const uint32_t ro0 = (uint32_t) row0 * rstr;
-    const uint32_t ro1 = ro0 + rstr;
-    const half * rs1 = rs0 + n_sg;
-    const int8_t * x_q8_sub = args.x_q8 + sub * 32;
-    for (uint32_t sg = 0; sg < n_sg; ++sg) {
-        const bool tail_safe = (sg + 1u < n_sg) || (sub < 7);
-        const uint4 r0 = lutvq_load_mode_raw<MODE>(ec, ro0 + sg * SGB, has_r1 || tail_safe, sub);
-        const uint4 r1 = has_r1 ? lutvq_load_mode_raw<MODE>(ec, ro1 + sg * SGB, safe_r1 || tail_safe, sub)
-                                : make_uint4(0u, 0u, 0u, 0u);
-        const uint32_t idx = b0 + sg;
-        const int8_t * xp = x_q8_sub + (idx << 8);
-        const int4 x0 = lutvq_load_aligned<int4>(xp);
-        const int4 x1 = lutvq_load_aligned<int4>(xp + 16);
-        const float axs = args.ax_s[idx];
-        const float e0 = __half2float(rs0[sg]) * LUCE_LUTVQ_EXP27_INV;
-        const float e1 = has_r1 ? (__half2float(rs1[sg]) * LUCE_LUTVQ_EXP27_INV) : 0.0f;
-        const int8_t * lsg = lb + (size_t) sg * LB;
-        int32_t w0[8], w1[8];
-        lutvq_decode_mode_from_raw<MODE>(r0, lsg, sih, w0);
-        if (has_r1) lutvq_decode_mode_from_raw<MODE>(r1, lsg, sih, w1);
-        a0 += lutvq_round_term_tw8(__fmul_rn((float) lutvq_dot8_i8(w0, x0, x1), __fmul_rn(axs, e0)));
-        if (has_r1) a1 += lutvq_round_term_tw8(__fmul_rn((float) lutvq_dot8_i8(w1, x0, x1), __fmul_rn(axs, e1)));
-    }
-}
-
-// Mode-outer 2-row-per-8-lane Down helper for grouped tiles (k_cnt in 2..6):
-// Zero integer division inside the supergroup loop, back-to-back row0+row1 loads.
-template <int MODE>
-static __device__ __forceinline__ void lutvq_down_1sg_2rows_flat(
-        const LutVqGroupedArgs & args,
-        const uint8_t * __restrict__ ec,
-        const half * __restrict__ rs0,
-        const int8_t * __restrict__ lb,
+        const uint8_t * __restrict__ ec, const half * __restrict__ rs0, const int8_t * __restrict__ lb,
         int row0, int sub, int sih, bool has_r1, bool safe_r1, int k_cnt,
-        uint32_t b0, uint32_t b1, uint32_t b2, uint32_t b3, uint32_t b4, uint32_t b5,
+        const uint32_t b[LUTVQ_GROUP_TILE_K],
         float a0[LUTVQ_GROUP_TILE_K], float a1[LUTVQ_GROUP_TILE_K]) {
     constexpr uint32_t SGB = (uint32_t) LutVqModeTraits<MODE>::SG_BYTES;
     constexpr uint32_t LB  = (uint32_t) LutVqModeTraits<MODE>::LUT_BYTES;
@@ -1756,8 +1671,8 @@ static __device__ __forceinline__ void lutvq_down_1sg_2rows_flat(
         int32_t w0[8], w1[8];
         lutvq_decode_mode_from_raw<MODE>(r0, lsg, sih, w0);
         if (has_r1) lutvq_decode_mode_from_raw<MODE>(r1, lsg, sih, w1);
-        auto step_k = [&](uint32_t b, float & acc0, float & acc1) {
-            const uint32_t idx = b + sg;
+        auto step_k = [&](uint32_t bk, float & acc0, float & acc1) {
+            const uint32_t idx = bk + sg;
             const int8_t * xp = x_q8_sub + (idx << 8);
             const int4 x0 = lutvq_load_aligned<int4>(xp);
             const int4 x1 = lutvq_load_aligned<int4>(xp + 16);
@@ -1765,12 +1680,14 @@ static __device__ __forceinline__ void lutvq_down_1sg_2rows_flat(
             acc0 += lutvq_round_term_tw8(__fmul_rn((float) lutvq_dot8_i8(w0, x0, x1), __fmul_rn(axs, e0)));
             if (has_r1) acc1 += lutvq_round_term_tw8(__fmul_rn((float) lutvq_dot8_i8(w1, x0, x1), __fmul_rn(axs, e1)));
         };
-        step_k(b0, a0[0], a1[0]);
-        step_k(b1, a0[1], a1[1]);
-        if (k_cnt >= 3) step_k(b2, a0[2], a1[2]);
-        if (k_cnt >= 4) step_k(b3, a0[3], a1[3]);
-        if (k_cnt >= 5) step_k(b4, a0[4], a1[4]);
-        if (k_cnt >= 6) step_k(b5, a0[5], a1[5]);
+        if constexpr (K1) {
+            step_k(b[0], a0[0], a1[0]);
+        } else {
+            #pragma unroll
+            for (int k = 0; k < LUTVQ_GROUP_TILE_K; ++k) {
+                if (k < 2 || k < k_cnt) step_k(b[k], a0[k], a1[k]);
+            }
+        }
     }
 }
 #endif
@@ -1817,57 +1734,39 @@ __global__ void lutvq_moe_1sg_glu_kernel(const LutVqGroupedArgs args) {
     const uint8_t mg = dg.mode;
     const uint8_t * ecu = args.up_codes_base + du.codes_offset;
     const uint8_t * ecg = args.gate_codes_base + dg.codes_offset;
-    const int n_sg = args.n_sg;
     const uint32_t ne11_u = (uint32_t) args.ne11;
-    const uint32_t n_sg_u = (uint32_t) n_sg;
+    const uint32_t n_sg_u = (uint32_t) args.n_sg;
     const half * rsu = reinterpret_cast<const half *>(args.up_scales_base + (size_t) eid * args.up_scales_stride);
     const half * rsg = reinterpret_cast<const half *>(args.gate_scales_base + (size_t) eid * args.gate_scales_stride);
     const int8_t * lbu = lutvq_select_lut(mu, args.up_lut_d8, args.up_lut_d4, args.up_lut_d2);
     const int8_t * lbg = lutvq_select_lut(mg, args.gate_lut_d8, args.gate_lut_d4, args.gate_lut_d2);
     const bool safe_row = (row + 1 < args.out);
 
-    const uint32_t b0 = lutvq_act_sg_base(tp, 0, ne11_u, n_sg_u);
+    uint32_t b[LUTVQ_GROUP_TILE_K] = { 0u };
+    #pragma unroll
+    for (int k = 0; k < LUTVQ_GROUP_TILE_K; ++k) {
+        if (k == 0 || k < k_cnt) b[k] = lutvq_act_sg_base(tp, k, ne11_u, n_sg_u);
+    }
 
     if (k_cnt == 1 && mu == mg) {
-        float au0 = 0.0f, ag0 = 0.0f;
-        switch (mu) {
-            case 1: lutvq_glu_1sg_same_k1<1>(args, ecu, ecg, rsu, rsg, lbu, lbg, row, sub, sih, safe_row, b0, au0, ag0); break;
-            case 2: lutvq_glu_1sg_same_k1<2>(args, ecu, ecg, rsu, rsg, lbu, lbg, row, sub, sih, safe_row, b0, au0, ag0); break;
-            case 3: lutvq_glu_1sg_same_k1<3>(args, ecu, ecg, rsu, rsg, lbu, lbg, row, sub, sih, safe_row, b0, au0, ag0); break;
-            case 4: lutvq_glu_1sg_same_k1<4>(args, ecu, ecg, rsu, rsg, lbu, lbg, row, sub, sih, safe_row, b0, au0, ag0); break;
-            case 5: lutvq_glu_1sg_same_k1<5>(args, ecu, ecg, rsu, rsg, lbu, lbg, row, sub, sih, safe_row, b0, au0, ag0); break;
-            case 6: lutvq_glu_1sg_same_k1<6>(args, ecu, ecg, rsu, rsg, lbu, lbg, row, sub, sih, safe_row, b0, au0, ag0); break;
-            case 7: lutvq_glu_1sg_same_k1<7>(args, ecu, ecg, rsu, rsg, lbu, lbg, row, sub, sih, safe_row, b0, au0, ag0); break;
-            case 8: lutvq_glu_1sg_same_k1<8>(args, ecu, ecg, rsu, rsg, lbu, lbg, row, sub, sih, safe_row, b0, au0, ag0); break;
-            default: lutvq_glu_1sg_same_k1<0>(args, ecu, ecg, rsu, rsg, lbu, lbg, row, sub, sih, safe_row, b0, au0, ag0); break;
-        }
+        float au1[LUTVQ_GROUP_TILE_K] = { 0.0f }, ag1[LUTVQ_GROUP_TILE_K] = { 0.0f };
+        lutvq_dispatch_mode(mu, [&](auto m) {
+            lutvq_glu_1sg_same<decltype(m)::value, true>(
+                args, ecu, ecg, rsu, rsg, lbu, lbg, row, sub, sih, safe_row, 1, b, au1, ag1);
+        });
         if (sub == 0) {
-            args.dst[load_do(0)] = ggml_cuda_op_swiglu_ds4_single(ag0, au0, args.glu_limit);
+            args.dst[load_do(0)] = ggml_cuda_op_swiglu_ds4_single(ag1[0], au1[0], args.glu_limit);
         }
         return;
     }
 
-    const uint32_t b1 = (k_cnt >= 2) ? lutvq_act_sg_base(tp, 1, ne11_u, n_sg_u) : 0u;
-    const uint32_t b2 = (k_cnt >= 3) ? lutvq_act_sg_base(tp, 2, ne11_u, n_sg_u) : 0u;
-    const uint32_t b3 = (k_cnt >= 4) ? lutvq_act_sg_base(tp, 3, ne11_u, n_sg_u) : 0u;
-    const uint32_t b4 = (k_cnt >= 5) ? lutvq_act_sg_base(tp, 4, ne11_u, n_sg_u) : 0u;
-    const uint32_t b5 = (k_cnt >= 6) ? lutvq_act_sg_base(tp, 5, ne11_u, n_sg_u) : 0u;
-
     float au[LUTVQ_GROUP_TILE_K] = { 0.0f };
     float ag[LUTVQ_GROUP_TILE_K] = { 0.0f };
-
     if (mu == mg) {
-        switch (mu) {
-            case 1: lutvq_glu_1sg_same_flat<1>(args, ecu, ecg, rsu, rsg, lbu, lbg, row, sub, sih, safe_row, k_cnt, b0, b1, b2, b3, b4, b5, au, ag); break;
-            case 2: lutvq_glu_1sg_same_flat<2>(args, ecu, ecg, rsu, rsg, lbu, lbg, row, sub, sih, safe_row, k_cnt, b0, b1, b2, b3, b4, b5, au, ag); break;
-            case 3: lutvq_glu_1sg_same_flat<3>(args, ecu, ecg, rsu, rsg, lbu, lbg, row, sub, sih, safe_row, k_cnt, b0, b1, b2, b3, b4, b5, au, ag); break;
-            case 4: lutvq_glu_1sg_same_flat<4>(args, ecu, ecg, rsu, rsg, lbu, lbg, row, sub, sih, safe_row, k_cnt, b0, b1, b2, b3, b4, b5, au, ag); break;
-            case 5: lutvq_glu_1sg_same_flat<5>(args, ecu, ecg, rsu, rsg, lbu, lbg, row, sub, sih, safe_row, k_cnt, b0, b1, b2, b3, b4, b5, au, ag); break;
-            case 6: lutvq_glu_1sg_same_flat<6>(args, ecu, ecg, rsu, rsg, lbu, lbg, row, sub, sih, safe_row, k_cnt, b0, b1, b2, b3, b4, b5, au, ag); break;
-            case 7: lutvq_glu_1sg_same_flat<7>(args, ecu, ecg, rsu, rsg, lbu, lbg, row, sub, sih, safe_row, k_cnt, b0, b1, b2, b3, b4, b5, au, ag); break;
-            case 8: lutvq_glu_1sg_same_flat<8>(args, ecu, ecg, rsu, rsg, lbu, lbg, row, sub, sih, safe_row, k_cnt, b0, b1, b2, b3, b4, b5, au, ag); break;
-            default: lutvq_glu_1sg_same_flat<0>(args, ecu, ecg, rsu, rsg, lbu, lbg, row, sub, sih, safe_row, k_cnt, b0, b1, b2, b3, b4, b5, au, ag); break;
-        }
+        lutvq_dispatch_mode(mu, [&](auto m) {
+            lutvq_glu_1sg_same<decltype(m)::value, false>(
+                args, ecu, ecg, rsu, rsg, lbu, lbg, row, sub, sih, safe_row, k_cnt, b, au, ag);
+        });
     } else {
         #pragma nounroll
         for (int pass = 0; pass < 2; ++pass) {
@@ -1876,27 +1775,20 @@ __global__ void lutvq_moe_1sg_glu_kernel(const LutVqGroupedArgs args) {
             const half    * rs = (pass == 0) ? rsu : rsg;
             const int8_t  * lb = (pass == 0) ? lbu : lbg;
             float * a = (pass == 0) ? au : ag;
-            switch (m) {
-                case 1: lutvq_glu_1sg_proj_flat<1>(args, ec, rs, lb, row, sub, sih, safe_row, k_cnt, b0, b1, b2, b3, b4, b5, a); break;
-                case 2: lutvq_glu_1sg_proj_flat<2>(args, ec, rs, lb, row, sub, sih, safe_row, k_cnt, b0, b1, b2, b3, b4, b5, a); break;
-                case 3: lutvq_glu_1sg_proj_flat<3>(args, ec, rs, lb, row, sub, sih, safe_row, k_cnt, b0, b1, b2, b3, b4, b5, a); break;
-                case 4: lutvq_glu_1sg_proj_flat<4>(args, ec, rs, lb, row, sub, sih, safe_row, k_cnt, b0, b1, b2, b3, b4, b5, a); break;
-                case 5: lutvq_glu_1sg_proj_flat<5>(args, ec, rs, lb, row, sub, sih, safe_row, k_cnt, b0, b1, b2, b3, b4, b5, a); break;
-                case 6: lutvq_glu_1sg_proj_flat<6>(args, ec, rs, lb, row, sub, sih, safe_row, k_cnt, b0, b1, b2, b3, b4, b5, a); break;
-                case 7: lutvq_glu_1sg_proj_flat<7>(args, ec, rs, lb, row, sub, sih, safe_row, k_cnt, b0, b1, b2, b3, b4, b5, a); break;
-                case 8: lutvq_glu_1sg_proj_flat<8>(args, ec, rs, lb, row, sub, sih, safe_row, k_cnt, b0, b1, b2, b3, b4, b5, a); break;
-                default: lutvq_glu_1sg_proj_flat<0>(args, ec, rs, lb, row, sub, sih, safe_row, k_cnt, b0, b1, b2, b3, b4, b5, a); break;
-            }
+            lutvq_dispatch_mode(m, [&](auto mt) {
+                lutvq_glu_1sg_proj<decltype(mt)::value>(
+                    args, ec, rs, lb, row, sub, sih, safe_row, k_cnt, b, a);
+            });
         }
     }
 
     if (sub == 0) {
-        args.dst[load_do(0)] = ggml_cuda_op_swiglu_ds4_single(ag[0], au[0], args.glu_limit);
-        if (k_cnt >= 2) args.dst[load_do(1)] = ggml_cuda_op_swiglu_ds4_single(ag[1], au[1], args.glu_limit);
-        if (k_cnt >= 3) args.dst[load_do(2)] = ggml_cuda_op_swiglu_ds4_single(ag[2], au[2], args.glu_limit);
-        if (k_cnt >= 4) args.dst[load_do(3)] = ggml_cuda_op_swiglu_ds4_single(ag[3], au[3], args.glu_limit);
-        if (k_cnt >= 5) args.dst[load_do(4)] = ggml_cuda_op_swiglu_ds4_single(ag[4], au[4], args.glu_limit);
-        if (k_cnt >= 6) args.dst[load_do(5)] = ggml_cuda_op_swiglu_ds4_single(ag[5], au[5], args.glu_limit);
+        #pragma unroll
+        for (int k = 0; k < LUTVQ_GROUP_TILE_K; ++k) {
+            if (k == 0 || k < k_cnt) {
+                args.dst[load_do(k)] = ggml_cuda_op_swiglu_ds4_single(ag[k], au[k], args.glu_limit);
+            }
+        }
     }
 #else
     GGML_UNUSED_VARS(args);
@@ -1947,68 +1839,48 @@ __global__ void lutvq_moe_1sg_2row_down_kernel(const LutVqGroupedArgs args) {
     const luce_lutvq_expert_desc d = args.up_descs[eid];
     const uint8_t mode = d.mode;
     const uint8_t * ec = args.up_codes_base + d.codes_offset;
-    const int n_sg = args.n_sg;
     const uint32_t ne11_u = (uint32_t) args.ne11;
-    const uint32_t n_sg_u = (uint32_t) n_sg;
+    const uint32_t n_sg_u = (uint32_t) args.n_sg;
     const half * rs0 = reinterpret_cast<const half *>(args.up_scales_base + (size_t) eid * args.up_scales_stride) +
-                       (size_t) row0 * (size_t) n_sg;
+                       (size_t) row0 * (size_t) args.n_sg;
     const int8_t * lb = lutvq_select_lut(mode, args.up_lut_d8, args.up_lut_d4, args.up_lut_d2);
 
-    const uint32_t b0 = lutvq_act_sg_base(tp, 0, ne11_u, n_sg_u);
+    uint32_t b[LUTVQ_GROUP_TILE_K] = { 0u };
+    #pragma unroll
+    for (int k = 0; k < LUTVQ_GROUP_TILE_K; ++k) {
+        if (k == 0 || k < k_cnt) b[k] = lutvq_act_sg_base(tp, k, ne11_u, n_sg_u);
+    }
 
     if (k_cnt == 1) {
-        float a0 = 0.0f, a1 = 0.0f;
-        switch (mode) {
-            case 1: lutvq_down_1sg_2rows_k1<1>(args, ec, rs0, lb, row0, sub, sih, has_r1, safe_r1, b0, a0, a1); break;
-            case 2: lutvq_down_1sg_2rows_k1<2>(args, ec, rs0, lb, row0, sub, sih, has_r1, safe_r1, b0, a0, a1); break;
-            case 3: lutvq_down_1sg_2rows_k1<3>(args, ec, rs0, lb, row0, sub, sih, has_r1, safe_r1, b0, a0, a1); break;
-            case 4: lutvq_down_1sg_2rows_k1<4>(args, ec, rs0, lb, row0, sub, sih, has_r1, safe_r1, b0, a0, a1); break;
-            case 5: lutvq_down_1sg_2rows_k1<5>(args, ec, rs0, lb, row0, sub, sih, has_r1, safe_r1, b0, a0, a1); break;
-            case 6: lutvq_down_1sg_2rows_k1<6>(args, ec, rs0, lb, row0, sub, sih, has_r1, safe_r1, b0, a0, a1); break;
-            case 7: lutvq_down_1sg_2rows_k1<7>(args, ec, rs0, lb, row0, sub, sih, has_r1, safe_r1, b0, a0, a1); break;
-            case 8: lutvq_down_1sg_2rows_k1<8>(args, ec, rs0, lb, row0, sub, sih, has_r1, safe_r1, b0, a0, a1); break;
-            default: lutvq_down_1sg_2rows_k1<0>(args, ec, rs0, lb, row0, sub, sih, has_r1, safe_r1, b0, a0, a1); break;
-        }
+        float a0_1[LUTVQ_GROUP_TILE_K] = { 0.0f }, a1_1[LUTVQ_GROUP_TILE_K] = { 0.0f };
+        lutvq_dispatch_mode(mode, [&](auto m) {
+            lutvq_down_1sg_2rows<decltype(m)::value, true>(
+                args, ec, rs0, lb, row0, sub, sih, has_r1, safe_r1, 1, b, a0_1, a1_1);
+        });
         if (sub == 0) {
             const int64_t bdo = load_base_do(0);
-            args.dst[bdo + row0] = a0;
-            if (has_r1) args.dst[bdo + row1] = a1;
+            args.dst[bdo + row0] = a0_1[0];
+            if (has_r1) args.dst[bdo + row1] = a1_1[0];
         }
         return;
     }
 
-    const uint32_t b1 = lutvq_act_sg_base(tp, 1, ne11_u, n_sg_u);
-    const uint32_t b2 = (k_cnt >= 3) ? lutvq_act_sg_base(tp, 2, ne11_u, n_sg_u) : 0u;
-    const uint32_t b3 = (k_cnt >= 4) ? lutvq_act_sg_base(tp, 3, ne11_u, n_sg_u) : 0u;
-    const uint32_t b4 = (k_cnt >= 5) ? lutvq_act_sg_base(tp, 4, ne11_u, n_sg_u) : 0u;
-    const uint32_t b5 = (k_cnt >= 6) ? lutvq_act_sg_base(tp, 5, ne11_u, n_sg_u) : 0u;
-
     float a0[LUTVQ_GROUP_TILE_K] = { 0.0f };
     float a1[LUTVQ_GROUP_TILE_K] = { 0.0f };
-    switch (mode) {
-        case 1: lutvq_down_1sg_2rows_flat<1>(args, ec, rs0, lb, row0, sub, sih, has_r1, safe_r1, k_cnt, b0, b1, b2, b3, b4, b5, a0, a1); break;
-        case 2: lutvq_down_1sg_2rows_flat<2>(args, ec, rs0, lb, row0, sub, sih, has_r1, safe_r1, k_cnt, b0, b1, b2, b3, b4, b5, a0, a1); break;
-        case 3: lutvq_down_1sg_2rows_flat<3>(args, ec, rs0, lb, row0, sub, sih, has_r1, safe_r1, k_cnt, b0, b1, b2, b3, b4, b5, a0, a1); break;
-        case 4: lutvq_down_1sg_2rows_flat<4>(args, ec, rs0, lb, row0, sub, sih, has_r1, safe_r1, k_cnt, b0, b1, b2, b3, b4, b5, a0, a1); break;
-        case 5: lutvq_down_1sg_2rows_flat<5>(args, ec, rs0, lb, row0, sub, sih, has_r1, safe_r1, k_cnt, b0, b1, b2, b3, b4, b5, a0, a1); break;
-        case 6: lutvq_down_1sg_2rows_flat<6>(args, ec, rs0, lb, row0, sub, sih, has_r1, safe_r1, k_cnt, b0, b1, b2, b3, b4, b5, a0, a1); break;
-        case 7: lutvq_down_1sg_2rows_flat<7>(args, ec, rs0, lb, row0, sub, sih, has_r1, safe_r1, k_cnt, b0, b1, b2, b3, b4, b5, a0, a1); break;
-        case 8: lutvq_down_1sg_2rows_flat<8>(args, ec, rs0, lb, row0, sub, sih, has_r1, safe_r1, k_cnt, b0, b1, b2, b3, b4, b5, a0, a1); break;
-        default: lutvq_down_1sg_2rows_flat<0>(args, ec, rs0, lb, row0, sub, sih, has_r1, safe_r1, k_cnt, b0, b1, b2, b3, b4, b5, a0, a1); break;
-    }
+    lutvq_dispatch_mode(mode, [&](auto m) {
+        lutvq_down_1sg_2rows<decltype(m)::value, false>(
+            args, ec, rs0, lb, row0, sub, sih, has_r1, safe_r1, k_cnt, b, a0, a1);
+    });
 
     if (sub == 0) {
-        auto emit_k = [&](int k, float v0, float v1) {
-            const int64_t bdo = load_base_do(k);
-            args.dst[bdo + row0] = v0;
-            if (has_r1) args.dst[bdo + row1] = v1;
-        };
-        emit_k(0, a0[0], a1[0]);
-        emit_k(1, a0[1], a1[1]);
-        if (k_cnt >= 3) emit_k(2, a0[2], a1[2]);
-        if (k_cnt >= 4) emit_k(3, a0[3], a1[3]);
-        if (k_cnt >= 5) emit_k(4, a0[4], a1[4]);
-        if (k_cnt >= 6) emit_k(5, a0[5], a1[5]);
+        #pragma unroll
+        for (int k = 0; k < LUTVQ_GROUP_TILE_K; ++k) {
+            if (k == 0 || k < k_cnt) {
+                const int64_t bdo = load_base_do(k);
+                args.dst[bdo + row0] = a0[k];
+                if (has_r1) args.dst[bdo + row1] = a1[k];
+            }
+        }
     }
 #else
     GGML_UNUSED_VARS(args);
@@ -2274,17 +2146,11 @@ static __device__ __forceinline__ void lutvq_wmma_accum_matrix(
         int wn,
         int sub,
         int hl) {
-    switch (mode) {
-        case 1: lutvq_wmma_accum_mode<BN, 1>(exp_codes, exp_scales, lut, x_sorted, ax_s_sorted, m0, r0, r_end, n_sg, k, frag_live, s_w, s_x, s_ws, s_xs, acc, tid, wm, wn, sub, hl); break;
-        case 2: lutvq_wmma_accum_mode<BN, 2>(exp_codes, exp_scales, lut, x_sorted, ax_s_sorted, m0, r0, r_end, n_sg, k, frag_live, s_w, s_x, s_ws, s_xs, acc, tid, wm, wn, sub, hl); break;
-        case 3: lutvq_wmma_accum_mode<BN, 3>(exp_codes, exp_scales, lut, x_sorted, ax_s_sorted, m0, r0, r_end, n_sg, k, frag_live, s_w, s_x, s_ws, s_xs, acc, tid, wm, wn, sub, hl); break;
-        case 4: lutvq_wmma_accum_mode<BN, 4>(exp_codes, exp_scales, lut, x_sorted, ax_s_sorted, m0, r0, r_end, n_sg, k, frag_live, s_w, s_x, s_ws, s_xs, acc, tid, wm, wn, sub, hl); break;
-        case 5: lutvq_wmma_accum_mode<BN, 5>(exp_codes, exp_scales, lut, x_sorted, ax_s_sorted, m0, r0, r_end, n_sg, k, frag_live, s_w, s_x, s_ws, s_xs, acc, tid, wm, wn, sub, hl); break;
-        case 6: lutvq_wmma_accum_mode<BN, 6>(exp_codes, exp_scales, lut, x_sorted, ax_s_sorted, m0, r0, r_end, n_sg, k, frag_live, s_w, s_x, s_ws, s_xs, acc, tid, wm, wn, sub, hl); break;
-        case 7: lutvq_wmma_accum_mode<BN, 7>(exp_codes, exp_scales, lut, x_sorted, ax_s_sorted, m0, r0, r_end, n_sg, k, frag_live, s_w, s_x, s_ws, s_xs, acc, tid, wm, wn, sub, hl); break;
-        case 8: lutvq_wmma_accum_mode<BN, 8>(exp_codes, exp_scales, lut, x_sorted, ax_s_sorted, m0, r0, r_end, n_sg, k, frag_live, s_w, s_x, s_ws, s_xs, acc, tid, wm, wn, sub, hl); break;
-        default: lutvq_wmma_accum_mode<BN, 0>(exp_codes, exp_scales, lut, x_sorted, ax_s_sorted, m0, r0, r_end, n_sg, k, frag_live, s_w, s_x, s_ws, s_xs, acc, tid, wm, wn, sub, hl); break;
-    }
+    lutvq_dispatch_mode(mode, [&](auto m) {
+        lutvq_wmma_accum_mode<BN, decltype(m)::value>(
+            exp_codes, exp_scales, lut, x_sorted, ax_s_sorted, m0, r0, r_end, n_sg, k,
+            frag_live, s_w, s_x, s_ws, s_xs, acc, tid, wm, wn, sub, hl);
+    });
 }
 #endif
 
@@ -3343,6 +3209,18 @@ bool ggml_cuda_lutvq_mul_mat(
     return true;
 }
 
+static bool lutvq_use_grouped_lds(int device, int n_tokens, int64_t n_pairs) {
+#if defined(GGML_USE_HIP)
+    const int cc = (device >= 0 && device < ggml_cuda_info().device_count)
+        ? ggml_cuda_info().devices[device].cc : 0;
+    const bool rdna34 = GGML_CUDA_CC_IS_RDNA3(cc) || GGML_CUDA_CC_IS_RDNA4(cc);
+#else
+    GGML_UNUSED(device);
+    const bool rdna34 = false;
+#endif
+    return (n_pairs <= LUTVQ_GROUP_MAX_PAIRS) && (n_tokens > 1 || rdna34);
+}
+
 bool ggml_cuda_lutvq_mul_mat_id(
         ggml_backend_cuda_context & ctx,
         const ggml_tensor * src0,
@@ -3397,14 +3275,7 @@ bool ggml_cuda_lutvq_mul_mat_id(
     }
 
     const int64_t n_pairs = (int64_t) n_tokens * (int64_t) n_expert_used;
-#if defined(GGML_USE_HIP)
-    const int dev_cc = (ctx.device >= 0 && ctx.device < ggml_cuda_info().device_count)
-        ? ggml_cuda_info().devices[ctx.device].cc : 0;
-    const bool rdna34 = GGML_CUDA_CC_IS_RDNA3(dev_cc) || GGML_CUDA_CC_IS_RDNA4(dev_cc);
-#else
-    const bool rdna34 = false;
-#endif
-    const bool use_grouped = (n_pairs <= LUTVQ_GROUP_MAX_PAIRS) && (n_tokens > 1 || rdna34);
+    const bool use_grouped = lutvq_use_grouped_lds(ctx.device, n_tokens, n_pairs);
     ggml_cuda_pool_alloc<int8_t> x_q8_buf(ctx.pool(), xq8_bytes);
     ggml_cuda_pool_alloc<float>  ax_s_buf(ctx.pool(), axs_elems);
     ggml_cuda_pool_alloc<LutVqRouteTile> tiles_buf(ctx.pool());
@@ -3514,14 +3385,7 @@ bool ggml_cuda_lutvq_mul_mat_id_glu(
     }
 
     const int64_t n_pairs = (int64_t) n_tokens * (int64_t) n_expert_used;
-#if defined(GGML_USE_HIP)
-    const int dev_cc = (ctx.device >= 0 && ctx.device < ggml_cuda_info().device_count)
-        ? ggml_cuda_info().devices[ctx.device].cc : 0;
-    const bool rdna34 = GGML_CUDA_CC_IS_RDNA3(dev_cc) || GGML_CUDA_CC_IS_RDNA4(dev_cc);
-#else
-    const bool rdna34 = false;
-#endif
-    const bool use_grouped = (n_pairs <= LUTVQ_GROUP_MAX_PAIRS) && (n_tokens > 1 || rdna34);
+    const bool use_grouped = lutvq_use_grouped_lds(ctx.device, n_tokens, n_pairs);
     ggml_cuda_pool_alloc<int8_t> x_q8_buf(ctx.pool(), xq8_bytes);
     ggml_cuda_pool_alloc<float>  ax_s_buf(ctx.pool(), axs_elems);
     ggml_cuda_pool_alloc<LutVqRouteTile> tiles_buf(ctx.pool());

@@ -116,7 +116,7 @@ switches are documented in [PFlash configuration](PFLASH_CONFIGURATION.md).
 | `LUCE_DS4_TP_TARGETED_JOIN_SPLIT` / `LUCE_MOE_TP_TARGETED_JOIN_SPLIT` | unset | BURN-IN: start a main-GPU split only at each peer-result join, avoiding an extra peer fence per MoE layer. |
 | `LUCE_DS4_COMP_PAD_STRIDE` | 16, 128 on `gfx1151` DSpark | BURN-IN: compressed-KV padding bucket (`16`, `32`, `64`, or `128`); wider exact-masked buckets reduce verifier graph recapture churn. |
 | `LUCE_DS4_DECODE_ATTN_CACHE_MB` | a quarter of the target GPU's free memory when the first decode attention graph is cached, 256 MiB floor | Byte budget of the per-layer decode attention graph cache (heterogeneous and token-wise paths); least recently used shapes are evicted across layers before a new one is built. A positive value is used as given. |
-| `GGML_CUDA_GRAPH_MAX_KEYS` | 4096 | Cap on captured CUDA/HIP graph executables kept per backend context, keyed by graph node address; least recently used entries are retired in batches. It must exceed the number of live graphs (the heterogeneous DeepSeek4 verifier keeps up to 24 scheduler graphs of ~130 splits) or warm graphs stop replaying. `0` disables the cap. |
+| `GGML_CUDA_GRAPH_MAX_KEYS` | 8192 | Cap on captured CUDA/HIP graph executables kept per backend context, keyed by graph node address; least recently used entries are retired in batches. It must exceed the number of live graphs (the heterogeneous DeepSeek4 verifier keeps up to 48 scheduler graphs of ~130 splits) or warm graphs stop replaying. `0` disables the cap. |
 | `LUCE_DS4_MIX_MMQ_PREFILL` | enabled for DS4 approximate prefill on gfx1151 | BURN-IN KILL SWITCH: =0 disables registry-aware mixed ROCmFP MMQ; =1 explicitly enables it on supported HIP devices. Automatic selection is model/graph-local and never writes the process environment. Exact prefill retains its existing dispatch defaults, including the specialized paired FP2 path. |
 | `LUCE_DS4_INCREMENTAL_VERIFY_MASK` | 1 for masks at least 4 MiB | BURN-IN KILL SWITCH: =0 rebuilds and transfers the complete fused-verifier attention mask from the host on every step. |
 | `LUCE_DS4_INCREMENTAL_VERIFY_MASK_MIN_BYTES` | 4194304 | DEBUG/A-B: minimum fused-verifier mask size for GPU zeroing plus negative-range updates. |
@@ -248,6 +248,8 @@ switches are documented in [PFlash configuration](PFLASH_CONFIGURATION.md).
 - `LUCE_MIX_WMMA_BN` - ggml-cuda/mix-wmma-moe.cu
 - `LUCE_MIX_WMMA_GLU` - ggml-cuda/ggml-cuda.cu
 - `LUCE_LUTVQ_WMMA_PREFILL` - ggml-cuda/lutvq.cu
+- `LUCE_DS4_PAGED_ASYNC_ENGRAM` - deepseek4/deepseek4_graph.cpp
+- `LUCE_DS4_PAGED_WIDE_INVARIANT` - deepseek4/deepseek4_graph.cpp
 - `LUCE_HIP_UMA_NO_RAM_CHECK` - ggml-cuda/ggml-cuda.cu (KILL SWITCH: set to any value to skip the RAM check of managed buffers on integrated GPUs and the RAM bound of their free memory)
 - `LUCE_HC_BOUNDARY` - qwen4exp/qwen4exp_graph.cpp (fused `GGML_OP_HC_BOUNDARY` single-GPU decode/verify; default on for `gfx1151` and `gfx1201`, `=0` off, `=1` force on CUDA/HIP)
 - `LUCE_CUDA_MMVQ_FP4_X4` - deepseek4_backend.cpp, mmvq.cu

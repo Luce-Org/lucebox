@@ -495,6 +495,10 @@ void test_feature_gate_paged_attention_allows_fixed_local_chains() {
         CHECK(parse_placement_device_list("hip:0,hip:1", ds41_split.device));
         CHECK(!gate_result(ds41_split, "deepseek41", PlacementBackend::Hip).empty());
 
+        BackendArgs ds41_tp = ds41_split;
+        ds41_tp.device.split_mode = TargetSplitMode::Tensor;
+        CHECK(!gate_result(ds41_tp, "deepseek41", PlacementBackend::Hip).empty());
+
         BackendArgs ds41_win = ds41_dspark;
         ds41_win.fa_window = 4096;
         CHECK(!gate_result(ds41_win, "deepseek41", PlacementBackend::Hip).empty());

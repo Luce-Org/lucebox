@@ -619,7 +619,7 @@ void DeepSeek4BatchEngine::advance_pending_images(bool decoding, bool idle) {
                                         staged->pass, rows)) {
             for (size_t k = 0; k < items.size(); ++k) {
                 if (rows[k] > 0) staged->members.push_back(
-                    {slots[k], items[k]->images, items[k]->request_id, rows[k]});
+                    {slots[k], items[k]->images, items[k]->staging, items[k]->request_id, rows[k]});
             }
             staged->started = std::chrono::steady_clock::now();
             staged_pass_ = std::move(staged);
@@ -643,8 +643,13 @@ void DeepSeek4BatchEngine::advance_pending_images(bool decoding, bool idle) {
                 rows += member.rows;
                 PendingImage * pending = pending_image(member.slot);
                 // A member that retired (or whose slot now holds another
-                // request) is skipped.
-                if (!pending || pending->staged.request_id != member.request_id) continue;
+                // request) is skipped, and its deferred shared staging scratch is released now.
+                if (!pending || pending->staged.request_id != member.request_id) {
+                    if (member.staging && b_.shared_text_staging()) {
+                        b_.release_staged_prefill_scratch(*member.staging);
+                    }
+                    continue;
+                }
                 if (ok) pending->staged.done += member.rows;
                 else pending->staged.error = error.empty() ? "staged prefill failed" : error;
             }
@@ -1315,6 +1320,7 @@ BatchEngine::StepResult DeepSeek4BatchEngine::batched_dspark_step(
     lane_slots_.reserve((size_t) n * (size_t) q);
 
     bool stage_ok = true;
+    int staged_count = 0;
     for (int s = 0; s < n; ++s) {
         const int sid = spec_slot_ids_[(size_t) s];
         const int32_t * dtok = spec_draft_tokens_.data() + (size_t) s * (size_t) q;
@@ -1329,12 +1335,13 @@ BatchEngine::StepResult DeepSeek4BatchEngine::batched_dspark_step(
         }
         if (!blocks_ok) {
             slots_.rollback_step(sid);
-            clear_trailing_blocks(sid, slots_.slot(sid).cur_pos);
+            clear_trailing_blocks(sid, app.position);
             stage_ok = false;
             break;
         }
         staged_rollback.decode(sid);
         spec_verify_pos_[(size_t) s] = app.position;
+        ++staged_count;
         spec_lane_base_[(size_t) s] = (int) lane_tokens_.size();
         for (int k = 0; k < q; ++k) {
             lane_tokens_.push_back(dtok[k]);
@@ -1344,9 +1351,8 @@ BatchEngine::StepResult DeepSeek4BatchEngine::batched_dspark_step(
     }
     if (!stage_ok) {
         // StagedAppends rolls back slots_; restore host_tables_ trailing blocks too.
-        for (int s = 0; s < n; ++s) {
-            const int sid = spec_slot_ids_[(size_t) s];
-            clear_trailing_blocks(sid, slots_.slot(sid).cur_pos);
+        for (int s = 0; s < staged_count; ++s) {
+            clear_trailing_blocks(spec_slot_ids_[(size_t) s], spec_verify_pos_[(size_t) s]);
         }
         return result;  // fallback cleanly to q=1
     }
@@ -1372,7 +1378,7 @@ BatchEngine::StepResult DeepSeek4BatchEngine::batched_dspark_step(
     step_embeddings_.resize((size_t) n_embd * total_lanes);
     if (!b_.w_.embedder.embed(lane_tokens_.data(), (int) total_lanes, step_embeddings_.data())) {
         for (int s = 0; s < n; ++s) {
-            clear_trailing_blocks(spec_slot_ids_[(size_t) s], slots_.slot(spec_slot_ids_[(size_t) s]).cur_pos);
+            clear_trailing_blocks(spec_slot_ids_[(size_t) s], spec_verify_pos_[(size_t) s]);
         }
         result.error = "DeepSeek4 batched verify embedding failed";
         result.state_clean = true;
@@ -1406,9 +1412,10 @@ BatchEngine::StepResult DeepSeek4BatchEngine::batched_dspark_step(
             b_.moe_hybrid_.get(), b_.routing_stats_.get(),
             timing ? &telemetry : nullptr, &hooks)) {
         for (int s = 0; s < n; ++s) {
-            clear_trailing_blocks(spec_slot_ids_[(size_t) s], slots_.slot(spec_slot_ids_[(size_t) s]).cur_pos);
+            clear_trailing_blocks(spec_slot_ids_[(size_t) s], spec_verify_pos_[(size_t) s]);
         }
         result.error = "DeepSeek4 batched DSpark verify graph failed";
+        result.state_clean = false;
         return result;
     }
     const auto t_verify1 = Clock::now();
@@ -1526,19 +1533,12 @@ BatchEngine::StepResult DeepSeek4BatchEngine::batched_dspark_step(
         ggml_backend_cuda_copy_batch_async(b_.backend_, rb_copies.data(), (int) rb_copies.size());
     }
     const auto t_end = Clock::now();
-    const double draft_ms = std::chrono::duration<double, std::milli>(t_draft1 - t_draft0).count();
-    const double head_ms = std::chrono::duration<double, std::milli>(t_head1 - t_draft1).count();
-    const double verify_ms = std::chrono::duration<double, std::milli>(t_verify1 - t_verify0).count();
-    const double rb_ms = std::chrono::duration<double, std::milli>(t_end - t_verify1).count();
-    const double step_ms = std::chrono::duration<double, std::milli>(t_end - step_t0).count();
-    ++spec_total_steps_;
-    spec_total_offered_ += (uint64_t) n * (uint64_t) (q - 1);
-    spec_total_accepted_ += (uint64_t) total_matched;
-    spec_tm_draft_ms_ += draft_ms;
-    spec_tm_head_ms_ += head_ms;
-    spec_tm_verify_ms_ += verify_ms;
-    spec_tm_rb_ms_ += rb_ms;
     if (timing) {
+        const double draft_ms = std::chrono::duration<double, std::milli>(t_draft1 - t_draft0).count();
+        const double head_ms = std::chrono::duration<double, std::milli>(t_head1 - t_draft1).count();
+        const double verify_ms = std::chrono::duration<double, std::milli>(t_verify1 - t_verify0).count();
+        const double rb_ms = std::chrono::duration<double, std::milli>(t_end - t_verify1).count();
+        const double step_ms = std::chrono::duration<double, std::milli>(t_end - step_t0).count();
         const double agg_tps = step_ms > 0.0 ? (1000.0 * (double) total_emitted / step_ms) : 0.0;
         std::fprintf(stderr,
             "[ds4-paged-spec] slots=%d q=%d emitted=%d acc=%d/%d (%.0f%%) | "
@@ -1614,7 +1614,7 @@ void DeepSeek4BatchEngine::retire(int slot) {
         if (pending.slot != slot) continue;
         // Stop its encode before its payload may go away.
         if (const auto * images = pending.staged.images.get()) b_.cancel_image_encode(*images);
-        if (pending.staged.staging && b_.shared_text_staging()) {
+        if (pending.staged.staging && b_.shared_text_staging() && !staging_in_flight(slot)) {
             b_.release_staged_prefill_scratch(*pending.staged.staging);
         }
     }

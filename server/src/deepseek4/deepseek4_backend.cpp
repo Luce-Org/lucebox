@@ -2076,12 +2076,13 @@ bool DeepSeek4Backend::run_staged_chunk(StagedPrefill & item, int max_rows,
     }
     Ds4VerifyHooks chunk_hooks;
     std::vector<float> chunk_cap;
-    const bool want_chunk_cap = spec_enabled_ && spec_drafter_ &&
-                                item.done + n == item.prefix;
+    const int tail_start = std::max(0, item.prefix - w_.n_swa);
+    const int cap_begin = std::max(0, tail_start - item.done);
+    const bool want_chunk_cap = spec_enabled_ && spec_drafter_ && cap_begin < n;
     if (want_chunk_cap) {
         chunk_hooks.capture_layer_ids = &spec_drafter_->capture_layer_ids;
         chunk_hooks.capture_out = &chunk_cap;
-        chunk_hooks.capture_token_begin = std::max(0, n - w_.n_swa);
+        chunk_hooks.capture_token_begin = cap_begin;
         chunk_hooks.capture_token_end = n;
     }
     std::vector<float> hc_state;
@@ -2097,7 +2098,15 @@ bool DeepSeek4Backend::run_staged_chunk(StagedPrefill & item, int max_rows,
         return false;
     }
     if (want_chunk_cap && !chunk_cap.empty()) {
-        item.captured_features = std::move(chunk_cap);
+        item.captured_features.insert(item.captured_features.end(),
+                                      chunk_cap.begin(), chunk_cap.end());
+        const size_t max_floats = (size_t) w_.n_swa *
+                                  (size_t) spec_drafter_->n_target_layers * (size_t) w_.n_embd;
+        if (max_floats > 0 && item.captured_features.size() > max_floats) {
+            item.captured_features.erase(
+                item.captured_features.begin(),
+                item.captured_features.end() - (ptrdiff_t) max_floats);
+        }
     }
     item.done += n;
     return true;
@@ -3943,7 +3952,11 @@ bool DeepSeek4Backend::init() {
                                  "DSpark drafter\n", cfg_.draft_path.c_str());
             return false;
         }
-    } else if (spec_requested_ && paged_dspark_allowed) {
+    } else if (spec_requested_) {
+        if (!paged_dspark_allowed) {
+            std::fprintf(stderr, "[deepseek4] paged LUCE_DS4_SPEC requires resident DeepSeek V4.1\n");
+            return false;
+        }
         const char * dp = std::getenv("LUCE_DS4_DRAFT");
         if (dp && *dp) {
             spec_draft_path_ = dp;

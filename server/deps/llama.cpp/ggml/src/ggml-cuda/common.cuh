@@ -1610,10 +1610,10 @@ struct ggml_backend_cuda_context {
     // captured executable on the device. Bound the map: when a new key
     // arrives past the cap, retire the least recently used entries first.
     // The cap has to hold the live set: the heterogeneous DeepSeek4 verifier
-    // keeps up to 24 resident scheduler graphs of ~130 splits each (~3,100
+    // keeps up to 48 resident scheduler graphs of ~130 splits each (~6,240
     // keys), and evicting a live split turns its next replay into a capture.
     // It also bounds the stale entries a process can retain, so it should
-    // not be far above the live set: 4096 holds the verifier with headroom.
+    // not be far above the live set: 8192 holds the verifier with headroom.
     // GGML_CUDA_GRAPH_MAX_KEYS overrides the cap (0 disables it).
     static size_t cuda_graph_max_keys() {
         static const size_t cap = [] {
