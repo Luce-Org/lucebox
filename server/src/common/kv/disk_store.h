@@ -226,7 +226,7 @@ public:
     // cannot flip the pinned bit between delete_matching()'s scan and unlink.
     bool set_pinned(const std::array<uint8_t, 16> & layout_id,
                     const PrefixHash & hash, bool on);
-    void unpin_file(const std::string & rel_path);
+    bool unpin_file(const std::string & rel_path);
 
     // A snapshot waiting for the writer. Shared with the index entry so a
     // lookup can copy it while the writer is busy with it.

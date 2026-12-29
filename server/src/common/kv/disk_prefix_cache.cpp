@@ -709,9 +709,9 @@ std::vector<std::string> DiskPrefixCache::pinned_files() {
     return out;
 }
 
-void DiskPrefixCache::unpin_file(const std::string & relative) {
-    if (off() || relative.empty()) return;
-    disk_->unpin_file(relative);
+bool DiskPrefixCache::unpin_file(const std::string & relative) {
+    if (off() || relative.empty()) return true;
+    return disk_->unpin_file(relative);
 }
 
 std::string DiskPrefixCache::layout_name() const {

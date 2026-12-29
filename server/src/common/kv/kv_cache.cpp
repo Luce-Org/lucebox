@@ -922,8 +922,12 @@ void KvCache::consider_pin(int slot, const std::vector<int32_t> & prompt,
     pending_pins_.push_back({slot, entry.ids, entry.disk_key, entry.aux, client});
 }
 
-void KvCache::unpin_files(const SharedPrefixPin & pin) {
-    for (const auto & file : pin.files) disk_.unpin_file(file.path);
+bool KvCache::unpin_files(const SharedPrefixPin & pin) {
+    bool ok = true;
+    for (const auto & file : pin.files) {
+        if (!disk_.unpin_file(file.path)) ok = false;
+    }
+    return ok;
 }
 
 void KvCache::drop_pinned(const SharedPrefixPin & dropped) {
@@ -998,9 +1002,13 @@ void KvCache::flush_pins(bool force) {
 
 bool KvCache::unpin(const std::string & id) {
     if (!pins_) return false;
+    const auto existing = pins_->list();
+    auto it = std::find_if(existing.begin(), existing.end(),
+                           [&](const SharedPrefixPin & p) { return p.id == id; });
+    if (it == existing.end()) return false;
+    if (!unpin_files(*it)) return false;
     const auto pin = pins_->remove(id);
     if (!pin) return false;
-    unpin_files(*pin);
     pins_->save(true);
     std::fprintf(stderr, "[shared-prefix] unpinned %s on request\n", id.c_str());
     return true;
@@ -1088,8 +1096,7 @@ void KvCache::load_pins(size_t ram_cap, int max_ctx) {
                 return f && f->path == path;
             });
             if (!listed) {
-                disk_.unpin_file(path);
-                ++cleared;
+                if (disk_.unpin_file(path)) ++cleared;
             }
         }
     }

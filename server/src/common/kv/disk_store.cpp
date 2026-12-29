@@ -980,15 +980,15 @@ bool DiskStore::set_pinned(const std::array<uint8_t, 16> & layout_id,
     return false;
 }
 
-void DiskStore::unpin_file(const std::string & rel_path) {
-    if (rel_path.empty()) return;
+bool DiskStore::unpin_file(const std::string & rel_path) {
+    if (rel_path.empty()) return true;
     const fs::path rel(rel_path);
     const std::string layout = rel.parent_path().filename().string();
     const std::string name = rel.filename().string();
     IndexLock index_lock(*this);
     if (!index_lock.locked()) {
         std::fprintf(stderr, "[disk-cache] unpin_file aborted: cannot acquire .index.lock\n");
-        return;
+        return false;
     }
     std::lock_guard<std::mutex> lock(mu_);
     for (auto & e : entries_) {
@@ -997,6 +997,7 @@ void DiskStore::unpin_file(const std::string & rel_path) {
             set_pinned_locked(e, false);
         }
     }
+    return true;
 }
 
 bool DiskStore::remove_entry(size_t idx, const char * why) {

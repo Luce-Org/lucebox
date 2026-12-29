@@ -409,7 +409,7 @@ private:
     std::vector<PendingPin> pending_pins_;
     std::vector<std::string> to_warm_;  // pin ids, most recently hit first
     size_t pin_ram_cap_ = 0;            // load_pins' allowance for warmed pins
-    void unpin_files(const SharedPrefixPin & pin);
+    bool unpin_files(const SharedPrefixPin & pin);
     // A pin (or some of its files) dropped at the caps or by age.
     void drop_pinned(const SharedPrefixPin & dropped);
     // This layout's file keyed by `key`, for a pin; its path is empty when

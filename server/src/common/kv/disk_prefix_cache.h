@@ -151,7 +151,7 @@ public:
     // The path pin() returns, the file left as it is.
     std::string file_path(const std::vector<int32_t> & tokens);
     // Unpin the file at `relative` (a pin's file of any model's layout).
-    void unpin_file(const std::string & relative);
+    bool unpin_file(const std::string & relative);
     // This layout's pinned files, as pin() names them.
     std::vector<std::string> pinned_files();
     // This model's layout, as its directory name; empty when not known.
