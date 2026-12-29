@@ -1374,6 +1374,83 @@ TEST_CASE(ServerUnitFixture, test_tokenizer_sentencepiece_byte_fallback_writes_e
     TEST_ASSERT(tok.encode("\xF0\x9F\x98\x80") == ids({"<0xF0>", "<0x9F>", "<0x98>", "<0x80>"}));
     for (const std::string text : {"a\xC2\xA0" "b", "a\xE3\x80\x80" "b", "\xF0\x9F\x98\x80"}) {
         TEST_ASSERT(tok.decode(tok.encode(text)) == text);
+        SseEmitter em(ApiFormat::OPENAI_CHAT, "bytes", "test", 1, json::array(), nullptr);
+        feed_non_streaming_tokens(tok.encode(text), tok, em, 16, false);
+        TEST_ASSERT(em.accumulated_text() == text);
+    }
+}
+
+TEST_CASE(ServerUnitFixture, test_generated_angle_brackets_preserve_normal_vocabulary_pieces) {
+    const std::vector<std::string> pieces = {"<div>", "a", "<>", "b", "</div>", "<|", "<x y>"};
+    const std::string path = write_pflash_bpe_tokenizer_fixture(
+        pieces, "", {"<|im_start|>", "<|im_end|>", "<pad>"}, {"<reserved>"});
+    Tokenizer tok;
+    TEST_ASSERT(tok.load_from_gguf(path.c_str()));
+    unlink(path.c_str());
+    std::vector<int32_t> ids = {tok.bos_id(), tok.token_to_id("<pad>")};
+    for (const auto & piece : pieces) ids.push_back(tok.token_to_id(test_gpt2_encode(piece)));
+    ids.push_back(tok.token_to_id("<reserved>"));
+    ids.push_back(tok.eos_id());
+
+    for (auto format : {ApiFormat::OPENAI_CHAT, ApiFormat::ANTHROPIC, ApiFormat::RESPONSES}) {
+        SseEmitter em(format, "markup", "test", 1, json::array(), nullptr);
+        const auto counts = feed_non_streaming_tokens(ids, tok, em, 32, false);
+        TEST_ASSERT_MSG(em.accumulated_text() == "<div>a<>b</div><|<x y>", em.accumulated_text());
+        TEST_ASSERT(counts.content == (int) pieces.size());
+    }
+
+    // A stop can span the operator and the following token in a live reply.
+    SseEmitter stream(ApiFormat::OPENAI_CHAT, "stop", "test", 1, json::array(), nullptr, {"<>b"});
+    stream.emit_start();
+    for (int32_t id : ids) {
+        std::string piece;
+        if (classify_generated_token(tok, stream, id, piece) == TokenDelivery::kSkip) continue;
+        stream.emit_token(piece);
+        if (stream.stop_hit()) break;
+    }
+    TEST_ASSERT(stream.stop_hit());
+    TEST_ASSERT(stream.accumulated_text() == "<div>a");
+}
+
+// `<>`, `<?>` and `<()>` are single tokens in the Qwen, Muse, Laguna and NemoChonk
+// vocabularies: without them a file a coding agent writes is another program.
+TEST_CASE(ServerUnitFixture, test_generated_tool_call_arguments_keep_bracketed_operators) {
+    std::string bytes = "\n";
+    for (char c = ' '; c <= '~'; ++c) bytes += c;
+    const std::vector<std::string> operators = {"<>", "<?>", "<()>"};
+    const std::string path = write_pflash_bpe_tokenizer_fixture(
+        operators, bytes, {"<|im_start|>", "<|im_end|>"}, {"<tool_call>", "</tool_call>"});
+    Tokenizer tok;
+    TEST_ASSERT(tok.load_from_gguf(path.c_str()));
+    unlink(path.c_str());
+
+    const std::string source = "fn main() -> Result<()> {}\nSELECT a<>b\nClass<?> c;";
+    std::vector<int32_t> ids = tok.encode(
+        "<tool_call>\n<function=write>\n<parameter=content>\n" + source +
+        "\n</parameter>\n</function>\n</tool_call>");
+    for (const auto & op : operators) {
+        TEST_ASSERT(std::count(ids.begin(), ids.end(), tok.token_to_id(op)) == 1);
+    }
+    ids.push_back(tok.eos_id());
+
+    const json tools = json::array({{{"type", "function"}, {"function", {
+        {"name", "write"}, {"parameters", {{"type", "object"},
+            {"properties", {{"content", {{"type", "string"}}}}}}}}}}});
+    for (const bool stream : {false, true}) {
+        SseEmitter em(ApiFormat::OPENAI_CHAT, "write", "test", 1, tools, nullptr);
+        if (stream) {
+            for (int32_t id : ids) {
+                std::string piece;
+                const TokenDelivery delivery = classify_generated_token(tok, em, id, piece);
+                if (delivery != TokenDelivery::kSkip) em.emit_token(piece, delivery == TokenDelivery::kThinkTag);
+            }
+            em.emit_finish((int) ids.size(), nullptr, 512, true);
+        } else {
+            feed_non_streaming_tokens(ids, tok, em, 512, false);
+        }
+        TEST_ASSERT(em.tool_calls().size() == 1);
+        const json arguments = json::parse(em.tool_calls().at(0).arguments);
+        TEST_ASSERT_MSG(arguments.at("content") == source, arguments.dump());
     }
 }
 
