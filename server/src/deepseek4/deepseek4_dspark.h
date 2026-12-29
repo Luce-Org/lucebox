@@ -150,6 +150,44 @@ bool deepseek4_dspark_draft_forward(ggml_backend_t backend,
                                     std::vector<float> & out_hidden,
                                     std::vector<float> * confidence_hidden = nullptr);
 
+// Multi-slot batched drafter forward for paged concurrent speculative decoding.
+// Runs ONE shared 3-layer drafter graph over all `n_slots * block_size` noise
+// embeddings (reading dense and MoE weights ONCE across all slots) with a
+// per-slot incremental device context-KV cache (`slot_ids[s]` identifies the
+// persistent paged slot for each active entry `s` in `0..n_slots-1`).
+//   noise_embed      : [n_embd * block_size * n_slots], slot-major:
+//                      slot `s`, block position `b` is at `(s * block_size + b) * n_embd`
+//   slot_ids         : [n_slots] persistent paged slot index per active entry
+//   ctx_features     : [n_slots] pointers to each slot's oldest..newest feature
+//                      window `[n_target_layers * n_embd * ctx_lens[s]]` (may be
+//                      nullptr when `ctx_lens[s] == 0`)
+//   ctx_lens         : [n_slots] valid context feature rows per slot (0..n_swa)
+//   committed        : [n_slots] absolute seed position per slot
+//   out_hidden       : filled with [n_embd * block_size * n_slots], slot-major
+//   confidence_hidden: optional [n_embd * block_size * n_slots], slot-major
+struct DsparkBatchedDeviceOut {
+    const ggml_tensor * hidden = nullptr;            // F32 [n_embd, block * n_slots] on drafter backend
+    const ggml_tensor * confidence_hidden = nullptr; // F32 [n_embd, block * n_slots] on drafter backend
+    int block_size = 0;
+};
+
+bool deepseek4_dspark_draft_forward_batched(
+    ggml_backend_t backend,
+    const DSparkDrafter & d,
+    int n_slots,
+    const int32_t * slot_ids,
+    const float * noise_embed,
+    const float * const * ctx_features,
+    const int * ctx_lens,
+    const int * committed,
+    std::vector<float> & out_hidden,
+    std::vector<float> * confidence_hidden = nullptr,
+    DsparkBatchedDeviceOut * dev_out = nullptr);
+
+// Reset the batched drafter's per-slot device context-KV cache entry (called
+// when a paged slot is retired, reset, or restored from offload).
+void deepseek4_dspark_reset_batched_slot(int slot_id);
+
 // Submit the same cached drafter graph without synchronizing the backend.
 // The caller must use a backend/stream that is independent from target
 // verification and call deepseek4_dspark_draft_wait() before reusing inputs.

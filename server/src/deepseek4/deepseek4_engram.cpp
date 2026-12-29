@@ -6,7 +6,10 @@
 #include <algorithm>
 #include <cerrno>
 #include <cmath>
+#include <condition_variable>
 #include <cstring>
+#include <functional>
+#include <mutex>
 #include <thread>
 
 namespace luce::common {
@@ -144,13 +147,125 @@ void DeepSeek4EngramTable::close() {
 namespace {
 struct RowRequest { uint32_t row, slot; };
 
+// Precomputed BF16 decode LUT [scale][code] generated directly from
+// deepseek4_engram_decode_value (100% bit-identical, zero runtime std::ldexp).
+const uint16_t (&engram_decode_lut())[256][256] {
+    static uint16_t lut[256][256];
+    static const bool init = [] {
+        for (int scale = 0; scale < 255; ++scale) {
+            for (int code = 0; code < 256; ++code) {
+                if ((code & 127) == 127) {
+                    lut[scale][code] = 0;
+                    continue;
+                }
+                const float v = deepseek4_engram_decode_value((uint8_t) code, (uint8_t) scale);
+                uint32_t bits = 0;
+                std::memcpy(&bits, &v, sizeof(bits));
+                lut[scale][code] = (uint16_t) (bits >> 16);
+            }
+        }
+        return true;
+    }();
+    (void) init;
+    return lut;
+}
+
 bool decode_row(const uint8_t * raw, float * out) {
-    for (int j = 0; j < DeepSeek4EngramTable::kDim; ++j) {
-        const uint8_t code = raw[j], scale = raw[DeepSeek4EngramTable::kDim + j / 32];
-        if ((code & 127) == 127 || scale == 255) { errno = EDOM; return false; }   // NaN codes
-        out[j] = deepseek4_engram_decode_value(code, scale);
+    const auto & lut = engram_decode_lut();
+    uint32_t * out_u32 = reinterpret_cast<uint32_t *>(out);
+    for (int g = 0; g < DeepSeek4EngramTable::kDim / 32; ++g) {
+        const uint8_t scale = raw[DeepSeek4EngramTable::kDim + g];
+        if (scale == 255) { errno = EDOM; return false; }   // NaN scale
+        const uint16_t * row_lut = lut[scale];
+        const uint8_t * src = raw + g * 32;
+        uint32_t * dst = out_u32 + g * 32;
+        for (int j = 0; j < 32; ++j) {
+            const uint8_t code = src[j];
+            if ((code & 127) == 127) { errno = EDOM; return false; }   // NaN code
+            dst[j] = (uint32_t) row_lut[code] << 16;
+        }
     }
     return true;
+}
+class EngramReadPool {
+public:
+    ~EngramReadPool() {
+        {
+            std::lock_guard<std::mutex> lock(mtx_);
+            stop_ = true;
+        }
+        cv_.notify_all();
+        for (auto & t : workers_) {
+            if (t.joinable()) t.join();
+        }
+    }
+
+    template <typename Fn>
+    void run(int n_workers, Fn && fn) {
+        if (n_workers <= 1) {
+            fn(0);
+            return;
+        }
+        std::unique_lock<std::mutex> run_lock(run_mtx_, std::try_to_lock);
+        if (!run_lock.owns_lock()) {
+            std::vector<std::thread> fallback;
+            fallback.reserve((size_t) (n_workers - 1));
+            for (int p = 1; p < n_workers; ++p) fallback.emplace_back([&, p] { fn(p); });
+            fn(0);
+            for (auto & t : fallback) t.join();
+            return;
+        }
+        const int needed = n_workers - 1;
+        {
+            std::lock_guard<std::mutex> lock(mtx_);
+            while ((int) workers_.size() < needed) {
+                const int wid = (int) workers_.size() + 1;
+                workers_.emplace_back([this, wid] { worker_loop(wid); });
+            }
+            task_fn_ = [&](int p) { fn(p); };
+            active_workers_ = needed;
+            remaining_ = needed;
+            ++gen_;
+        }
+        cv_.notify_all();
+        fn(0);
+        std::unique_lock<std::mutex> lock(mtx_);
+        done_cv_.wait(lock, [this] { return remaining_ == 0; });
+        task_fn_ = nullptr;
+    }
+
+private:
+    void worker_loop(int wid) {
+        uint64_t seen = 0;
+        std::unique_lock<std::mutex> lock(mtx_);
+        for (;;) {
+            cv_.wait(lock, [this, seen] { return stop_ || gen_ != seen; });
+            if (stop_) return;
+            seen = gen_;
+            if (wid > active_workers_) continue;
+            auto fn = task_fn_;
+            lock.unlock();
+            fn(wid);
+            lock.lock();
+            if (--remaining_ == 0) done_cv_.notify_one();
+        }
+    }
+
+    std::mutex run_mtx_;
+    std::mutex mtx_;
+    std::condition_variable cv_;
+    std::condition_variable done_cv_;
+    std::vector<std::thread> workers_;
+    std::function<void(int)> task_fn_;
+    int active_workers_ = 0;
+    int remaining_ = 0;
+    uint64_t gen_ = 0;
+    bool stop_ = false;
+};
+
+EngramReadPool & engram_read_pool() {
+    static EngramReadPool pool;
+    return pool;
 }
 }  // namespace
 
@@ -164,7 +279,7 @@ bool DeepSeek4EngramTable::read(const uint32_t * row_ids, size_t count, float * 
     for (size_t i = 0; i < count; ++i) req[i] = { row_ids[i], (uint32_t) i };
     std::sort(req.begin(), req.end(), [](const RowRequest & a, const RowRequest & b) { return a.row < b.row; });
 
-    const int n_workers = count >= 256 ? std::max(1, threads) : 1;
+    const int n_workers = count >= 48 ? std::min<int>(std::max(1, threads), (int) (count / 16)) : 1;
     std::vector<int> errs((size_t) n_workers, 0);
     auto part = [&](int p) {
         const size_t begin = count * (size_t) p / (size_t) n_workers;
@@ -185,14 +300,7 @@ bool DeepSeek4EngramTable::read(const uint32_t * row_ids, size_t count, float * 
             }
         }
     };
-    if (n_workers == 1) {
-        part(0);
-    } else {
-        std::vector<std::thread> pool;
-        for (int p = 1; p < n_workers; ++p) pool.emplace_back(part, p);
-        part(0);
-        for (auto & t : pool) t.join();
-    }
+    engram_read_pool().run(n_workers, part);
     for (int e : errs) if (e) { errno = e; return false; }
     return true;
 }
@@ -248,7 +356,8 @@ void DeepSeek4EngramRuntime::prefetch(const DeepSeek4EngramTokens & ctx, const i
 }
 
 bool DeepSeek4EngramRuntime::prepare(DeepSeek4EngramTokens & ctx, const int32_t * tokens, int first_pos,
-                                     size_t count, float * keys, std::string * err) const {
+                                     size_t count, float * keys, std::string * err,
+                                     void (*on_layer_ready)(void *, int), void * on_layer_user) const {
     const int n_layers = hasher_.n_layers();
     const size_t cols = (size_t) hasher_.cols();
     std::vector<uint32_t> ids;
@@ -265,6 +374,85 @@ bool DeepSeek4EngramRuntime::prepare(DeepSeek4EngramTokens & ctx, const int32_t 
         if (!read_layer_rows(l, layer_ids[(size_t) l], keys + (size_t) l * count * key_floats(), err)) {
             return false;
         }
+        if (on_layer_ready) on_layer_ready(on_layer_user, l);
+    }
+    return true;
+}
+
+bool DeepSeek4EngramRuntime::prepare_paged(std::vector<DeepSeek4EngramTokens> & slot_ctxs,
+                                           const int32_t * slots, const int64_t * positions,
+                                           const int32_t * tokens, size_t lanes,
+                                           float * keys, std::string * err,
+                                           void (*on_layer_ready)(void *, int), void * on_layer_user) const {
+    const int n_layers = hasher_.n_layers();
+    const size_t cols = (size_t) hasher_.cols();
+    const size_t width = key_floats();
+    if (n_layers == 0 || lanes == 0) return true;
+    if (!slots || !positions || !tokens || !keys) {
+        if (err) *err = "engram: null paged prepare arguments";
+        return false;
+    }
+
+    std::vector<size_t> active_lanes;
+    active_lanes.reserve(lanes);
+    std::vector<std::vector<uint32_t>> layer_ids((size_t) n_layers);
+    for (int l = 0; l < n_layers; ++l) layer_ids[(size_t) l].reserve(lanes * cols);
+    std::vector<uint32_t> lane_ids;
+
+    for (size_t lane = 0; lane < lanes; ++lane) {
+        const int32_t s = slots[lane];
+        if (s < 0) continue;
+        if ((size_t) s >= slot_ctxs.size()) {
+            if (err) *err = "engram: paged slot index out of range";
+            return false;
+        }
+        DeepSeek4EngramTokens & ctx = slot_ctxs[(size_t) s];
+        const int pos = (int) positions[lane];
+        if (!row_ids(ctx, tokens + lane, pos, 1, lane_ids, err)) return false;
+        ctx.put(pos, tokens[lane]);
+        active_lanes.push_back(lane);
+        for (int l = 0; l < n_layers; ++l) {
+            const uint32_t * src = lane_ids.data() + (size_t) l * cols;
+            layer_ids[(size_t) l].insert(layer_ids[(size_t) l].end(), src, src + cols);
+        }
+    }
+
+    const size_t n_active = active_lanes.size();
+    if (n_active == 0) {
+        std::fill_n(keys, (size_t) n_layers * lanes * width, 0.0f);
+        if (on_layer_ready) {
+            for (int l = 0; l < n_layers; ++l) on_layer_ready(on_layer_user, l);
+        }
+        return true;
+    }
+
+    // Prefetch every layer's rows across all lanes before waiting on any read.
+    for (int l = 0; l < n_layers; ++l) {
+        tables_[(size_t) l].prefetch(layer_ids[(size_t) l].data(), layer_ids[(size_t) l].size());
+    }
+
+    if (n_active == lanes) {
+        // Common fast path: all lanes active -> decode directly into `keys`.
+        for (int l = 0; l < n_layers; ++l) {
+            if (!read_layer_rows(l, layer_ids[(size_t) l],
+                                 keys + (size_t) l * lanes * width, err)) {
+                return false;
+            }
+            if (on_layer_ready) on_layer_ready(on_layer_user, l);
+        }
+        return true;
+    }
+
+    std::fill_n(keys, (size_t) n_layers * lanes * width, 0.0f);
+    std::vector<float> tmp(n_active * width);
+    for (int l = 0; l < n_layers; ++l) {
+        if (!read_layer_rows(l, layer_ids[(size_t) l], tmp.data(), err)) return false;
+        float * layer_dst = keys + (size_t) l * lanes * width;
+        for (size_t i = 0; i < n_active; ++i) {
+            std::memcpy(layer_dst + active_lanes[i] * width,
+                        tmp.data() + i * width, width * sizeof(float));
+        }
+        if (on_layer_ready) on_layer_ready(on_layer_user, l);
     }
     return true;
 }
