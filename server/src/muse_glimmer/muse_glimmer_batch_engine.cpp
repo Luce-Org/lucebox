@@ -461,20 +461,14 @@ void MuseGlimmerBatchEngine::kvflash_arm_mode5_slot(
         int pre_end = 0, r_raw = -1, terminal_cut = (int)prompt.size();
         b_.kvflash_find_chat_bounds(prompt, pre_end, r_raw, &terminal_cut);
         kvflash_terminal_cut_[(size_t)slot] = terminal_cut;
-        const int ct = kvflash_->chunk_tokens();
-        const int pin_res = kvflash_->effective_pin_reserve_chunks(slot);
-        const int max_turn = kvflash_max_turn_tokens(
-            ct, kvflash_->budget_chunks(), pin_res, kvflash_->config().recall_chunks);
-        const int end_tok = (int)prompt.size();
-        int r_pos = r_raw >= 0 ? r_raw : 0;
-        if (max_turn > 0 && end_tok - r_pos > max_turn) r_pos = end_tok - max_turn;
-        if (r_pos > 0 && r_pos < end_tok) {
-            r_pos = std::max(r_pos, min_r_pos);
-            kvflash_slot_r_[(size_t)slot] = r_pos;
-            const KvFlashRecallGate gate = kvflash_recall_gate(
-                /*turn_found=*/true, r_pos, end_tok, ct,
-                kvflash_->budget_chunks(), pin_res, kvflash_->config().recall_chunks);
-            if (!have_coop && gate.skip == KvFlashRecallSkip::None && kvflash_scorer_.enabled()) {
+        const MuseMode5ArmDecision decision = muse_plan_mode5_arm(
+            b_.kvflash_prefill_reselect_, have_coop, !b_.kvflash_drafter_path_.empty(),
+            kvflash_scorer_.enabled(), (int)prompt.size(), min_r_pos, r_raw,
+            kvflash_->chunk_tokens(), kvflash_->budget_chunks(),
+            kvflash_->effective_pin_reserve_chunks(slot), kvflash_->config().recall_chunks);
+        if (decision.r_pos > 0) {
+            kvflash_slot_r_[(size_t)slot] = decision.r_pos;
+            if (decision.enqueue_scorer) {
                 kvflash_enqueue_score(slot, prompt);
             }
         }
@@ -1564,22 +1558,75 @@ StepPlanLimits MuseGlimmerBatchEngine::step_plan_limits(int decode_rows) const {
                                   active_prefills);
 }
 
+bool muse_tree_enabled() {
+    static const bool on = [] {
+        const char * e = std::getenv("LUCE_MUSE_TREE");
+        return !(e && e[0] == '0' && e[1] == '\0');
+    }();
+    return on;
+}
+
 bool MuseGlimmerBatchEngine::reserve_decode(const StepPlan & plan) {
     const StepPlanLimits limits = step_plan_limits((int)plan.decode.size());
-    const bool pure_decode = plan.prefills.empty() && spec_enabled();
-    int n_elig = 0;
-    if (pure_decode) {
-        for (const StepInput & in : plan.decode)
-            if (in.slot >= 0 && in.slot < slots_.slot_count() && in.allow_speculation &&
-                chain_sampler_spec_capable(slots_.slot(in.slot).sampler, sampled_verify_on_)) ++n_elig;
+    if (validate_step_plan(plan, slots_, limits, b_.w_.n_vocab, step_scratch_) != nullptr) {
+        return false;
     }
-    const int spec_w = (n_elig == 1 && plan.decode.size() == 1)
-        ? (1 + solo_tree_budget()) : (n_elig >= 1 ? batched_chain_width(n_elig) : 1);
+    const bool pure_decode = plan.prefills.empty() && spec_enabled() && mask_embed_ready_;
+    const bool use_solo_tree = (plan.decode.size() == 1 && muse_tree_enabled());
+    auto is_elig = [&](const StepInput & in) -> bool {
+        if (!pure_decode || !in.allow_speculation) return false;
+        const BatchSlot & s = slots_.slot(in.slot);
+        if (!chain_sampler_spec_capable(s.sampler, sampled_verify_on_)) return false;
+        if (s.cur_pos <= slot_feature_valid_from_[(size_t)in.slot] || s.cur_pos <= 0) return false;
+        return use_solo_tree
+            ? (s.cur_pos + 1 < b_.cfg_.device.max_ctx &&
+               b_.paged_cache_.tree_scratch_stride > 1 &&
+               b_.dw_.block_size >= 2)
+            : (s.cur_pos + 2 < b_.cfg_.device.max_ctx);
+    };
+    int n_elig = 0;
+    for (const StepInput & in : plan.decode) {
+        if (is_elig(in)) ++n_elig;
+    }
+    int spec_w = 1;
+    if (n_elig > 0) {
+        if (use_solo_tree) {
+            const StepInput & in = plan.decode[0];
+            const BatchSlot & s = slots_.slot(in.slot);
+            int max_budget = std::min({solo_tree_budget(),
+                                       b_.cfg_.device.max_ctx - s.cur_pos - 1,
+                                       b_.paged_cache_.tree_scratch_stride - 1});
+            if (kvflash_ && max_budget >= 1) {
+                max_budget = std::min(max_budget,
+                    kvflash_->max_no_evict_tokens(in.slot, s.cur_pos, 1 + max_budget) - 1);
+            }
+            spec_w = max_budget >= 1 ? (1 + max_budget) : 1;
+        } else {
+            spec_w = batched_chain_width(n_elig);
+            for (const StepInput & in : plan.decode) {
+                if (is_elig(in)) {
+                    spec_w = std::min(spec_w,
+                        b_.cfg_.device.max_ctx - slots_.slot(in.slot).cur_pos);
+                }
+            }
+            if (kvflash_) {
+                for (const StepInput & in : plan.decode) {
+                    const BatchSlot & s = slots_.slot(in.slot);
+                    if (is_elig(in)) {
+                        spec_w = std::min(spec_w,
+                            kvflash_->max_no_evict_tokens(in.slot, s.cur_pos, spec_w));
+                    } else if (kvflash_->would_evict(in.slot, s.cur_pos, 1)) {
+                        spec_w = 1;
+                        break;
+                    }
+                }
+            }
+            if (spec_w < 2) spec_w = 1;
+        }
+    }
     if (!build_decode_reserve_growth(plan, slots_, limits, b_.w_.n_vocab, step_scratch_,
             [&](size_t, const StepInput & in) {
-                return (pure_decode && in.allow_speculation &&
-                        chain_sampler_spec_capable(slots_.slot(in.slot).sampler, sampled_verify_on_))
-                    ? spec_w : 1;
+                return is_elig(in) ? spec_w : 1;
             })) return false;
     bool ok = slots_.reserve_decode(step_scratch_.reserve_growth);
     while (!ok && evict_one_gpu_prefix()) {
@@ -1883,8 +1930,7 @@ BatchEngine::StepResult MuseGlimmerBatchEngine::step(const StepPlan & plan) {
     }
 
     if (plan.prefills.empty() && !plan.decode.empty() && spec_enabled()) {
-        static const bool tree_on = [] { const char * e = std::getenv("LUCE_MUSE_TREE"); return !(e && e[0] == '0' && e[1] == '\0'); }();
-        const bool ok = (plan.decode.size() == 1 && tree_on)
+        const bool ok = (plan.decode.size() == 1 && muse_tree_enabled())
             ? run_solo_tree_step(plan.decode[0], result)
             : run_batched_chain_step(plan, result);
         if (ok) return result;
@@ -2275,10 +2321,13 @@ bool MuseGlimmerBatchEngine::run_solo_tree_step(const StepInput & in, StepResult
     const auto & dw = b_.dw_;
     const auto & pc = b_.paged_cache_;
     const int hidden = w.n_embd, vocab = w.n_vocab, q_len = dw.block_size;
-    const int max_budget = std::min({solo_tree_budget(), b_.cfg_.device.max_ctx - s.cur_pos - 1, pc.tree_scratch_stride - 1});
+    int max_budget = std::min({solo_tree_budget(), b_.cfg_.device.max_ctx - s.cur_pos - 1, pc.tree_scratch_stride - 1});
+    if (kvflash_) {
+        const int safe_total = kvflash_->max_no_evict_tokens(slot, s.cur_pos, 1 + max_budget);
+        max_budget = std::min(max_budget, safe_total - 1);
+    }
     if (s.cur_pos <= slot_feature_valid_from_[(size_t)slot] ||
         s.cur_pos <= 0 || max_budget < 1 || q_len < 2) return false;
-    if (kvflash_ && kvflash_->would_evict(slot, s.cur_pos, 1 + max_budget)) return false;
     DraftKvState * dk = ensure_slot_draft_kv(slot);
     if (!dk) return false;
 
@@ -2430,7 +2479,11 @@ bool MuseGlimmerBatchEngine::run_solo_tree_step(const StepInput & in, StepResult
     if (kvflash_) {
         kvflash_->on_tokens_written(slot, base_pos, s.cur_pos);
         int res_toks = 0, pre_toks = 0;
-        (void)kvflash_sync_slot_table(slot, s.cur_pos, -1, res_toks, pre_toks);
+        if (!kvflash_sync_slot_table(slot, s.cur_pos, -1, res_toks, pre_toks)) {
+            result.error = "solo tree kvflash slot table sync failed";
+            result.state_clean = false;
+            return false;
+        }
     } else {
         host_full_kv_lens_[(size_t)slot] = s.cur_pos;
     }
@@ -2475,10 +2528,15 @@ bool MuseGlimmerBatchEngine::run_batched_chain_step(const StepPlan & plan, StepR
     if (kvflash_) {
         for (int ts = 0; ts < B; ++ts) {
             const auto & in = plan.decode[(size_t)ts];
-            const int need = elig_map[(size_t)ts] >= 0 ? W : 1;
-            if (kvflash_->would_evict(in.slot, slots_.slot(in.slot).cur_pos, need)) return false;
+            const BatchSlot & s = slots_.slot(in.slot);
+            if (elig_map[(size_t)ts] >= 0) {
+                W = std::min(W, kvflash_->max_no_evict_tokens(in.slot, s.cur_pos, W));
+            } else if (kvflash_->would_evict(in.slot, s.cur_pos, 1)) {
+                return false;
+            }
         }
     }
+    if (W < 2) return false;
 
     // 1. Batched draft pass (padded to bucket width with cap=1 dummy states)
     const int draft_bucket = chain_draft_bucket_width(n_elig), dummy_count = draft_bucket - n_elig, a_step = dw.block_size;
@@ -2662,7 +2720,11 @@ bool MuseGlimmerBatchEngine::run_batched_chain_step(const StepPlan & plan, StepR
         if (kvflash_) {
             kvflash_->on_tokens_written(lo.slot, lo.base_pos, slots_.slot(lo.slot).cur_pos);
             int res_toks = 0, pre_toks = 0;
-            (void)kvflash_sync_slot_table(lo.slot, slots_.slot(lo.slot).cur_pos, -1, res_toks, pre_toks);
+            if (!kvflash_sync_slot_table(lo.slot, slots_.slot(lo.slot).cur_pos, -1, res_toks, pre_toks)) {
+                result.error = "batched chain kvflash slot table sync failed";
+                result.state_clean = false;
+                return false;
+            }
         } else {
             host_full_kv_lens_[(size_t)lo.slot] = slots_.slot(lo.slot).cur_pos;
         }

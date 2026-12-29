@@ -20,12 +20,12 @@ struct PFlashScoringResumeFixture : CppUnitTestFramework::CommonFixture {
 
 TEST_CASE(PFlashScoringResumeFixture, checkpoint_is_the_last_grid_point_before_the_cut) {
     CHECK(pflash_scoring_checkpoint(0) == 0);
-    CHECK(pflash_scoring_checkpoint(8192) == 0);                 // cut 8128 < 8192
-    CHECK(pflash_scoring_checkpoint(8192 + 64) == 8192);
-    CHECK(pflash_scoring_checkpoint(8192 + 63) == 0);
-    CHECK(pflash_scoring_checkpoint(63565) == 57344);
+    CHECK(pflash_scoring_checkpoint(1024) == 0);                 // cut 960 < 1024
+    CHECK(pflash_scoring_checkpoint(1024 + 64) == 1024);
+    CHECK(pflash_scoring_checkpoint(1024 + 63) == 0);
+    CHECK(pflash_scoring_checkpoint(63565) == 63488);
     CHECK(pflash_scoring_checkpoint(65600) == 65536);
-    CHECK(pflash_scoring_checkpoint(65599) == 57344);
+    CHECK(pflash_scoring_checkpoint(65599) == 64512);
 }
 
 TEST_CASE(PFlashScoringResumeFixture, exact_rows_end_is_the_last_full_ubatch_before_the_cut) {
@@ -41,6 +41,7 @@ TEST_CASE(PFlashScoringResumeFixture, exact_rows_end_is_the_last_full_ubatch_bef
 TEST_CASE(PFlashScoringResumeFixture, resume_only_at_a_grid_checkpoint_inside_the_shared_prefix) {
     // A follow-up: the previous prompt's checkpoint, all of it shared.
     CHECK(pflash_scoring_resume(57344, 63560, 63790, 1 << 30) == 57344);
+    CHECK(pflash_scoring_resume(63488, 63560, 63790, 1 << 30) == 63488);
     // Diverged before the checkpoint (an edit): fresh.
     CHECK(pflash_scoring_resume(57344, 57343, 63790, 1 << 30) == 0);
     // The checkpoint itself shared is enough.
@@ -118,4 +119,14 @@ TEST_CASE(PFlashScoringResumeFixture, session_ctx_limit_is_the_smaller_known_con
     CHECK(pflash_session_ctx_limit(0, 139264) == 139264);
     CHECK(pflash_session_ctx_limit(0, 0) == 0);
     CHECK(pflash_session_ctx_limit(-1, 8192) == 8192);
+}
+
+TEST_CASE(PFlashScoringResumeFixture, key_graph_nodes_scales_past_4096_for_long_prompts) {
+    using luce::pflash::pflash_key_graph_nodes;
+    CHECK(pflash_key_graph_nodes(0, kScoringResumeGrid, true) >= 4096u);
+    CHECK(pflash_key_graph_nodes(1024, kScoringResumeGrid, true) >= 4096u);
+    CHECK(pflash_key_graph_nodes(32768, kScoringResumeGrid, true) >= 4096u);
+    CHECK(pflash_key_graph_nodes(133842, kScoringResumeGrid, true) > 41u * 131u);
+    CHECK(pflash_key_graph_nodes(262144, kScoringResumeGrid, true) > 41u * 256u);
+    CHECK(pflash_key_graph_nodes(133842, kScoringResumeGrid, false) > 30u * 131u);
 }

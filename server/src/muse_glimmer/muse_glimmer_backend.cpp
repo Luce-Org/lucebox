@@ -48,6 +48,7 @@
 #include <cstdio>
 #include <csignal>
 #include <cstdlib>
+#include <filesystem>
 #include <cstring>
 #include <vector>
 
@@ -1134,101 +1135,89 @@ bool MuseGlimmerBackend::allocate_paged_cache(bool reinstate_mode) {
                     kvflash_prefill_reselect_ = 0;
                 }
             }
+            if (kvf_requested && kvflash_prefill_reselect_ == 5) {
+                const int req_pool = std::strcmp(kvf_env, "auto") == 0 ? -1 : std::atoi(kvf_env);
+                if (!muse_kvflash_pool_may_support_mode5(
+                        req_pool, max_ctx, kvflash_recall_blocks_, kvflash_select_unit_,
+                        cfg_.kv_pool_tokens, n_slots)) {
+                    std::fprintf(stderr,
+                        "[muse-glimmer][kvflash] Mode 5 disabled (requested pool=%d tok cannot support recall unit=%d); using recency residency\n",
+                        req_pool, kvflash_select_unit_);
+                    kvflash_prefill_reselect_ = 0;
+                    kvflash_drafter_path_.clear();
+                }
+            }
             scorer_expected = kvf_requested && kvflash_prefill_reselect_ == 5 &&
                 !kvflash_drafter_path_.empty() && kvflash_drafter_gpu() == cfg_.device.gpu;
         }
 
         size_t free_b = 0, total_b = 0;
         ggml_backend_cuda_get_device_memory(cfg_.device.gpu, &free_b, &total_b);
-        const int64_t kvf_scorer_reserve =
-            (scorer_expected && cfg_.kv_pool_reserve_bytes == 0) ? (2048ll << 20) : 0;
-        const int64_t eff_drafter_reserve = (int64_t)cfg_.kv_pool_reserve_bytes + kvf_scorer_reserve;
-        const int64_t reserve_bytes = (2048ll << 20) + eff_drafter_reserve;
-        PagedKvAutoBudget budget{(int64_t)free_b, fixed_bytes, reserve_bytes,
-                                 std::max<int64_t>(1, full_bytes_per_tok)};
-        pool_tokens = cfg_.kv_pool_tokens;
-        if (pool_tokens <= 0) {
-            pool_tokens = paged_kv_auto_pool_tokens(max_ctx, n_slots, budget);
-            if (pool_tokens < PAGED_BLOCK_SIZE) {
-                std::fprintf(stderr,
-                    "[muse-glimmer] insufficient VRAM for paged KV pool "
-                    "(free %.2f GiB - fixed %.2f GiB - reserve %.2f GiB, %.2f KiB/token)\n",
-                    (double)free_b / 1073741824.0,
-                    (double)fixed_bytes / 1073741824.0,
-                    (double)reserve_bytes / 1073741824.0,
-                    (double)budget.bytes_per_token / 1024.0);
-                set_last_error("insufficient VRAM for paged KV pool");
-                return false;
-            }
-        } else {
-            pool_tokens = (pool_tokens / PAGED_BLOCK_SIZE) * PAGED_BLOCK_SIZE;
-            if (pool_tokens < PAGED_BLOCK_SIZE) {
-                std::fprintf(stderr, "[muse-glimmer] insufficient VRAM for paged KV pool\n");
-                set_last_error("insufficient VRAM for paged KV pool");
-                return false;
-            }
+        int64_t kvf_scorer_reserve = 0;
+        if (scorer_expected && cfg_.kv_pool_reserve_bytes == 0) {
+            std::error_code sz_err;
+            const auto drafter_bytes = std::filesystem::file_size(kvflash_drafter_path_, sz_err);
+            kvf_scorer_reserve = muse_kvflash_scorer_reserve_bytes(
+                sz_err ? 0 : (long long)drafter_bytes, max_ctx);
         }
-
-        if (kvf_requested) {
-            KvFlashAutoBudget kvf_budget;
-            kvf_budget.free_bytes = (int64_t)free_b;
-            kvf_budget.reserve_bytes = fixed_bytes + reserve_bytes;
-            kvf_budget.bytes_per_token = std::max<int64_t>(1, full_bytes_per_tok) * n_slots;
-            if (pool_tokens > 0 && pool_tokens < (int64_t)n_slots * max_ctx) {
-                kvf_budget.max_pool_tokens = (int)std::max<int64_t>(
-                    1, std::min<int64_t>(max_ctx, (pool_tokens / n_slots / 64) * 64));
-            }
-            const int req_pool = std::strcmp(kvf_env, "auto") == 0 ? -1 : std::atoi(kvf_env);
-            int per_slot = muse_effective_kvflash_pool(max_ctx, req_pool, kvf_budget);
-            if (per_slot > 0) {
-                const int64_t needed = (int64_t)n_slots * per_slot;
-                if (pool_tokens < needed) {
-                    const int64_t fit_per_slot = ((pool_tokens / n_slots) / 64) * 64;
-                    if (fit_per_slot < 512) {
-                        set_last_error("KVFlash pool too small for requested concurrency");
-                        return false;
-                    }
-                    per_slot = (int)fit_per_slot;
-                }
-                if (per_slot >= 512 && per_slot < max_ctx) {
-                    kvflash_tokens_ = per_slot;
-                    pool_tokens = std::min<int64_t>(pool_tokens, (int64_t)n_slots * kvflash_tokens_);
-                    pool_tokens = (pool_tokens / PAGED_BLOCK_SIZE) * PAGED_BLOCK_SIZE;
-                    const int pre_rows = kvflash_preamble_rows_from_env();
-                    kvflash_preamble_reserve_ = kvflash_preamble_reserve_in_pool(
-                        kvflash_tokens_, pre_rows, KvFlashConfig{}.chunk_tokens);
-                    const int eff_recall_chunks = muse_kvflash_recall_chunks(
-                        kvflash_tokens_, kvflash_recall_blocks_,
-                        KvFlashConfig{}.chunk_tokens, kKvFlashRecallUnit);
-                    if (kvflash_prefill_reselect_ == 5 && eff_recall_chunks < kvflash_select_unit_) {
-                        std::fprintf(stderr,
-                            "[muse-glimmer][kvflash] Mode 5 disabled (pool=%d tok leaves %d recall chunks < unit=%d); using recency residency\n",
-                            kvflash_tokens_, eff_recall_chunks, kvflash_select_unit_);
-                        kvflash_prefill_reselect_ = 0;
-                        kvflash_drafter_path_.clear();
-                    }
-                }
-            }
+        MusePagedKvPlanInput plan_in;
+        plan_in.max_ctx = max_ctx;
+        plan_in.n_slots = n_slots;
+        plan_in.free_bytes = (int64_t)free_b;
+        plan_in.fixed_cache_bytes = fixed_bytes;
+        plan_in.base_reserve_bytes = 2048ll << 20;
+        plan_in.pflash_reserve_bytes = (int64_t)cfg_.kv_pool_reserve_bytes;
+        plan_in.standalone_scorer_reserve = kvf_scorer_reserve;
+        plan_in.bytes_per_token = std::max<int64_t>(1, full_bytes_per_tok);
+        plan_in.requested_kv_pool_tokens = cfg_.kv_pool_tokens;
+        plan_in.requested_kvflash_tokens = kvf_requested
+            ? (std::strcmp(kvf_env, "auto") == 0 ? -1 : std::atoi(kvf_env))
+            : 0;
+        plan_in.prefill_reselect_mode = kvflash_prefill_reselect_;
+        plan_in.recall_blocks = kvflash_recall_blocks_;
+        plan_in.select_unit = kvflash_select_unit_;
+        const MusePagedKvPlanResult plan = muse_plan_paged_kv(plan_in);
+        if (plan.dropped_mode5) {
+            std::fprintf(stderr,
+                "[muse-glimmer][kvflash] Mode 5 disabled (%s); using recency residency\n",
+                plan.drop_reason.c_str());
+            kvflash_prefill_reselect_ = 0;
+            kvflash_drafter_path_.clear();
         }
-
-        if (cfg_.kv_pool_tokens > 0 && eff_drafter_reserve > 0 &&
-            free_b > 0 && budget.bytes_per_token > 0) {
-            const int64_t fit = std::max<int64_t>(
-                0, budget.free_bytes - budget.fixed_cache_bytes - budget.reserve_bytes)
-                / budget.bytes_per_token;
-            if (pool_tokens > fit) {
+        if (!plan.ok) {
+            if (plan.explicit_reserve_exceeded) {
                 set_last_error(
-                    "--kv-pool-tokens " + std::to_string(pool_tokens) +
+                    "--kv-pool-tokens " + std::to_string(plan.pool_tokens) +
                     " leaves less than the " +
-                    std::to_string(eff_drafter_reserve >> 20) +
-                    " MiB reserved for the " +
-                    (cfg_.kv_pool_reserve_bytes > 0 ? "PFlash drafter" : "KVFlash Mode 5 scorer") +
-                    "; at most " +
-                    std::to_string((fit / PAGED_BLOCK_SIZE) * PAGED_BLOCK_SIZE) +
+                    std::to_string(cfg_.kv_pool_reserve_bytes >> 20) +
+                    " MiB reserved for the PFlash drafter; at most " +
+                    std::to_string(plan.explicit_fit_tokens) +
                     " tokens fit");
                 std::fprintf(stderr, "[muse-glimmer] %s\n", luce_last_error());
-                return false;
+            } else if (plan.error == "insufficient VRAM for paged KV pool") {
+                if (cfg_.kv_pool_tokens <= 0) {
+                    std::fprintf(stderr,
+                        "[muse-glimmer] insufficient VRAM for paged KV pool "
+                        "(free %.2f GiB - fixed %.2f GiB - reserve %.2f GiB, %.2f KiB/token)\n",
+                        (double)free_b / 1073741824.0,
+                        (double)fixed_bytes / 1073741824.0,
+                        (double)plan.effective_reserve_bytes / 1073741824.0,
+                        (double)plan_in.bytes_per_token / 1024.0);
+                } else {
+                    std::fprintf(stderr, "[muse-glimmer] insufficient VRAM for paged KV pool\n");
+                }
+                set_last_error(plan.error);
+            } else {
+                set_last_error(plan.error);
             }
+            return false;
+        }
+        pool_tokens = plan.pool_tokens;
+        if (plan.kvflash_tokens > 0) {
+            kvflash_tokens_ = plan.kvflash_tokens;
+            const int pre_rows = kvflash_preamble_rows_from_env();
+            kvflash_preamble_reserve_ = kvflash_preamble_reserve_in_pool(
+                kvflash_tokens_, pre_rows, KvFlashConfig{}.chunk_tokens);
         }
     }
 
@@ -2119,7 +2108,7 @@ bool MuseGlimmerBackend::kvflash_load_drafter_locked() {
         return false;
     }
     pflash_drafter_loaded_ = true;
-    pflash_drafter_ctx_.engine_max_ctx = cfg_.device.max_ctx;
+    pflash_drafter_ctx_.engine_max_ctx = muse_pflash_engine_max_ctx(cfg_.device.max_ctx);
     pflash_drafter_ctx_.engine_concurrency = paged_cache_.active ? paged_cache_.n_slots : 1;
     return true;
 }
@@ -4119,7 +4108,7 @@ std::vector<ModelBackend::CompressResult> MuseGlimmerBackend::compress_batch(
             window.shared_backends.push_back(sh->backend);
         }
     }
-    window.engine_max_ctx = cfg_.device.max_ctx;
+    window.engine_max_ctx = muse_pflash_engine_max_ctx(cfg_.device.max_ctx);
     window.engine_concurrency = paged_cache_.active ? paged_cache_.n_slots : 1;
     // Apply the single-slot VMM VA-fragmentation guard on every compress_batch
     // entry point (both HTTP and legacy daemon); concurrent paged serving must

@@ -283,10 +283,31 @@ inline MultiGpuTechnique auto_multi_gpu_technique(
     return technique;
 }
 
+// Concurrent paged DFlash2 requires the target and local decode drafter on
+// the same GPU (feature_gate.cpp). When `--draft-device` pins a local GPU,
+// `--target-device auto` must stay on that GPU rather than picking another
+// device that feature admission will reject.
+inline int auto_required_target_gpu(const std::string & arch,
+                                    const BackendArgs & args,
+                                    bool draft_device_set) {
+    const bool same_backend =
+        args.draft_device.backend == PlacementBackend::Auto ||
+        args.draft_device.backend == compiled_placement_backend();
+    if ((arch == "qwen35" || arch_is_muse_glimmer_family(arch)) &&
+        args.paged_attention && args.max_concurrency > 1 &&
+        args.draft_path.has_value() && !args.ddtree_mode &&
+        !args.remote_draft.enabled() && args.fa_window == 0 &&
+        draft_device_set && args.draft_device.gpu >= 0 && same_backend) {
+        return args.draft_device.gpu;
+    }
+    return -1;
+}
+
 struct AutoPlacementRequest {
     uint64_t model_bytes = 0;
     uint64_t kv_bytes = 0;
     MultiGpuTechnique technique = MultiGpuTechnique::None;
+    int required_gpu = -1;
     // The backend runs a model larger than its device (expert offload), so
     // the roomiest available device is still worth trying when none fits.
     bool can_offload = false;
@@ -379,6 +400,7 @@ inline AutoPlacement choose_auto_placement(
     std::vector<GpuDeviceInfo> available;
     std::string busy;
     for (const GpuDeviceInfo & device : devices) {
+        if (request.required_gpu >= 0 && device.index != request.required_gpu) continue;
         if (device.busy) {
             busy += (busy.empty() ? "" : ", ") + std::to_string(device.index) + " (" +
                     (device.busy_by.empty() ? "another process" : device.busy_by) + ")";
@@ -535,6 +557,40 @@ inline AutoPlacement choose_auto_placement(
     placement.reason = (single.fits ? single.reason
                                     : "no available GPU holds the model; using the roomiest") +
                        busy_note;
+    return placement;
+}
+
+inline AutoPlacement choose_auto_placement_with_reserve(
+    const std::vector<GpuDeviceInfo> & devices,
+    AutoPlacementRequest request,
+    uint64_t reserve_bytes,
+    int reserve_explicit_gpu,
+    bool reserve_optional,
+    uint64_t * effective_kv_bytes = nullptr,
+    bool * dropped_optional_reserve = nullptr)
+{
+    auto try_once = [&](uint64_t reserve) -> AutoPlacement {
+        std::vector<GpuDeviceInfo> view = devices;
+        if (reserve_explicit_gpu >= 0 && reserve > 0) {
+            for (GpuDeviceInfo & d : view) {
+                if (d.index == reserve_explicit_gpu) {
+                    d.free_bytes = d.free_bytes > reserve ? (d.free_bytes - reserve) : 0;
+                }
+            }
+        }
+        AutoPlacementRequest req = request;
+        req.kv_bytes = sat_add_u64(
+            request.kv_bytes, reserve_explicit_gpu >= 0 ? 0 : reserve);
+        if (effective_kv_bytes) *effective_kv_bytes = req.kv_bytes;
+        return choose_auto_placement(view, req);
+    };
+
+    if (dropped_optional_reserve) *dropped_optional_reserve = false;
+    AutoPlacement placement = try_once(reserve_bytes);
+    if (placement.gpus.empty() && reserve_optional && reserve_bytes > 0) {
+        if (dropped_optional_reserve) *dropped_optional_reserve = true;
+        placement = try_once(0);
+    }
     return placement;
 }
 

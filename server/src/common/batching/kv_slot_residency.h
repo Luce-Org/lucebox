@@ -101,6 +101,7 @@ public:
     void on_tokens_written(int slot, int old_pos, int new_pos);
 
     bool would_evict(int slot, int cur_pos, int add_tokens) const;
+    int  max_no_evict_tokens(int slot, int cur_pos, int max_add) const;
 
     bool ensure_capacity(int slot, int cur_pos, int add_tokens,
                          std::string & error, int decode_start_pos = -1,

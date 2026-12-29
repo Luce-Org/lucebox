@@ -1621,13 +1621,20 @@ static AutoPlacement plan_auto_placement(const std::vector<GpuDeviceInfo> & devi
                                          bool allow_multi_gpu,
                                          uint64_t draft_bytes = 0,
                                          uint64_t rollback_bytes = 0,
-                                         int qwen4_kvflash_pool = 0) {
+                                         int qwen4_kvflash_pool = 0,
+                                         uint64_t reserve_bytes = 0,
+                                         int reserve_explicit_gpu = -1,
+                                         bool reserve_optional = false,
+                                         uint64_t * effective_kv_bytes = nullptr,
+                                         bool * dropped_optional_reserve = nullptr,
+                                         bool draft_device_set = false) {
     const std::string arch = inspect_gguf_model_info(args.model_path.c_str()).arch;
     AutoPlacementRequest request;
     request.model_bytes = mem.total_bytes;
     request.kv_bytes = kv_bytes;
     request.draft_bytes = draft_bytes;
     request.rollback_bytes = rollback_bytes;
+    request.required_gpu = auto_required_target_gpu(arch, args, draft_device_set);
     if (mem.has_expert_split) {
         request.target_min_bytes =
             arch_is_inkling2_family(arch) ? mem.total_bytes : mem.dense_bytes;
@@ -1649,7 +1656,9 @@ static AutoPlacement plan_auto_placement(const std::vector<GpuDeviceInfo> & devi
                                         : MultiGpuTechnique::None;
     request.can_offload = arch_has_expert_offload(arch);
     request.paged_expert_parallel = arch_is_deepseek4_family(arch) && args.paged_attention;
-    return choose_auto_placement(devices, request);
+    return choose_auto_placement_with_reserve(
+        devices, request, reserve_bytes, reserve_explicit_gpu, reserve_optional,
+        effective_kv_bytes, dropped_optional_reserve);
 }
 
 static std::string auto_placement_devices(const AutoPlacement & placement) {
@@ -1727,41 +1736,92 @@ static bool resolve_auto_target_device(ModelOptions & model) {
     // with --draft-device is resolved immediately after auto placement).
     uint64_t pflash_reserve_bytes = (uint64_t) model.bargs.kv_pool_reserve_bytes;
     int pflash_explicit_gpu = -1;
-    if (pflash_reserve_bytes == 0 && model.sconfig.pflash) {
+    bool reserve_is_standalone_kvflash = false;
+    if (pflash_reserve_bytes == 0) {
         const std::string auto_arch =
             inspect_gguf_model_info(model.bargs.model_path.c_str()).arch;
-        const bool needs_resident_pflash =
-            auto_arch == "nemochonk" ||
-            (model.bargs.max_concurrency > 1 &&
-             (auto_arch == "qwen35" ||
-              luce::common::arch_is_muse_glimmer_family(auto_arch)));
-        const bool local_drafter =
-            !model.draft_device_set ||
-            resolved_placement_backend(model.bargs.draft_device.backend) ==
-                compiled_placement_backend();
-        if (needs_resident_pflash && local_drafter) {
-            std::error_code size_error;
-            const auto drafter_bytes =
-                std::filesystem::file_size(model.sconfig.pflash_drafter_path, size_error);
-            pflash_reserve_bytes = (uint64_t) pflash_concurrent_reserve_bytes(
-                size_error ? 0 : (long long) drafter_bytes, model.bargs.device.max_ctx);
-            if (model.draft_device_set && model.bargs.draft_device.gpu >= 0) {
-                pflash_explicit_gpu = model.bargs.draft_device.gpu;
+        if (model.sconfig.pflash) {
+            const bool needs_resident_pflash =
+                auto_arch == "nemochonk" ||
+                (model.bargs.max_concurrency > 1 &&
+                 (auto_arch == "qwen35" ||
+                  luce::common::arch_is_muse_glimmer_family(auto_arch)));
+            const bool has_explicit_drafter_dev =
+                model.pflash_drafter_device.has_value() || model.draft_device_set;
+            const DevicePlacement eff_drafter =
+                pflash_drafter_device(model.bargs.draft_device, model.pflash_drafter_device);
+            const bool local_drafter = !has_explicit_drafter_dev ||
+                resolved_placement_backend(eff_drafter.backend) == compiled_placement_backend();
+            if (needs_resident_pflash && local_drafter) {
+                std::error_code size_error;
+                const auto drafter_bytes =
+                    std::filesystem::file_size(model.sconfig.pflash_drafter_path, size_error);
+                const int pflash_ctx =
+                    luce::common::arch_is_muse_glimmer_family(auto_arch)
+                        ? luce::common::muse_pflash_engine_max_ctx(model.bargs.device.max_ctx)
+                        : model.bargs.device.max_ctx;
+                pflash_reserve_bytes = (uint64_t) pflash_concurrent_reserve_bytes(
+                    size_error ? 0 : (long long) drafter_bytes, pflash_ctx);
+                if (has_explicit_drafter_dev && eff_drafter.gpu >= 0) {
+                    pflash_explicit_gpu = eff_drafter.gpu;
+                }
+            }
+        }
+        // Also cover standalone KVFlash Mode 5 on Muse Glimmer — including when
+        // --pflash auto is still provisionally on (e.g. max_concurrency == 1)
+        // and admission later falls back to PFlash off.
+        if (pflash_reserve_bytes == 0 &&
+            model.bargs.paged_attention &&
+            model.sconfig.kvflash_enabled &&
+            model.sconfig.kvflash_recall_mode == "prefill-reselect=5" &&
+            luce::common::arch_is_muse_glimmer_family(auto_arch) &&
+            model.pflash_comps.complete()) {
+            auto env_i = [](const char * k, int def) {
+                const char * v = std::getenv(k);
+                return (v && *v) ? std::atoi(v) : def;
+            };
+            const int recall_blocks = std::clamp(env_i("LUCE_KVFLASH_RECALL_BLOCKS", 0), 0, 1024);
+            const int select_unit = std::clamp(
+                env_i("LUCE_KVFLASH_SELECT_UNIT", luce::common::kKvFlashRecallUnit), 1, 1024);
+            const bool pool_ok = luce::common::muse_kvflash_pool_may_support_mode5(
+                model.sconfig.kvflash_pool_tokens, model.bargs.device.max_ctx,
+                recall_blocks, select_unit,
+                model.bargs.kv_pool_tokens, model.bargs.max_concurrency);
+            const std::string drafter_path = !model.sconfig.pflash_drafter_path.empty()
+                ? model.sconfig.pflash_drafter_path
+                : luce::common::kvflash_find_drafter(model.bargs.model_path.c_str());
+            std::string gguf_err;
+            if (pool_ok && !drafter_path.empty() &&
+                luce::common::validate_pflash_component_ggufs(
+                    drafter_path, model.pflash_comps.scoring_head,
+                    model.pflash_comps.segment_probe, model.pflash_comps.request_probe,
+                    model.pflash_comps.seg_reranker, gguf_err)) {
+                // Mirror backend placement: an explicit cross-backend --draft-device
+                // leaves kvflash_drafter_gpu == -1, which defaults to the target GPU.
+                int scorer_gpu = model.bargs.kvflash_drafter_gpu;
+                if (scorer_gpu < 0 && !model.sconfig.pflash_drafter_path.empty()) {
+                    const DevicePlacement eff_drafter =
+                        pflash_drafter_device(model.bargs.draft_device, model.pflash_drafter_device);
+                    const bool explicit_same_backend =
+                        (model.pflash_drafter_device.has_value() || model.draft_device_set) &&
+                        resolved_placement_backend(eff_drafter.backend) == compiled_placement_backend();
+                    if (explicit_same_backend && eff_drafter.gpu >= 0) {
+                        scorer_gpu = eff_drafter.gpu;
+                    }
+                }
+                std::error_code size_error;
+                const auto drafter_bytes =
+                    std::filesystem::file_size(drafter_path, size_error);
+                pflash_reserve_bytes = (uint64_t) luce::common::muse_kvflash_scorer_reserve_bytes(
+                    size_error ? 0 : (long long) drafter_bytes, model.bargs.device.max_ctx);
+                pflash_explicit_gpu = scorer_gpu;
+                reserve_is_standalone_kvflash = true;
             }
         }
     }
-    std::vector<GpuDeviceInfo> placement_devices = devices;
-    if (pflash_explicit_gpu >= 0 && pflash_reserve_bytes > 0) {
-        for (GpuDeviceInfo & d : placement_devices) {
-            if (d.index == pflash_explicit_gpu) {
-                d.free_bytes = d.free_bytes > pflash_reserve_bytes
-                    ? (d.free_bytes - pflash_reserve_bytes) : 0;
-            }
-        }
-    }
-    const uint64_t kv_bytes = sat_add_u64(
-        model_kv_cache_bytes(model),
-        pflash_explicit_gpu >= 0 ? 0 : pflash_reserve_bytes);
+    const uint64_t base_kv_bytes = model_kv_cache_bytes(model);
+    uint64_t kv_bytes = base_kv_bytes;
+    bool dropped_standalone_reserve = false;
     for (const GpuDeviceInfo & device : devices) {
         std::fprintf(stderr,
             "[server] --target-device auto: %s:%d (%s, %s) %.1f GiB free%s%s\n",
@@ -1773,8 +1833,16 @@ static bool resolve_auto_target_device(ModelOptions & model) {
     auto_drafter_bytes(model, draft_bytes, rollback_bytes);
     const bool allow_multi_gpu = !model.profile || model.profile_by_default;
     const AutoPlacement placement = plan_auto_placement(
-        placement_devices, model.bargs, mem, kv_bytes,
-        allow_multi_gpu, draft_bytes, rollback_bytes, qwen4exp_kvflash_pool(model));
+        devices, model.bargs, mem, base_kv_bytes,
+        allow_multi_gpu, draft_bytes, rollback_bytes, qwen4exp_kvflash_pool(model),
+        pflash_reserve_bytes, pflash_explicit_gpu, reserve_is_standalone_kvflash,
+        &kv_bytes, &dropped_standalone_reserve, model.draft_device_set);
+    if (!placement.gpus.empty() && dropped_standalone_reserve) {
+        std::fprintf(stderr,
+            "[server] --target-device auto: no GPU fits standalone KVFlash Mode 5 scorer reserve "
+            "(%.1f GiB); falling back to recency residency\n",
+            bytes_to_gib(pflash_reserve_bytes));
+    }
     if (placement.gpus.empty()) {
         if (mem.has_expert_split) {
             std::fprintf(stderr,
@@ -2061,19 +2129,25 @@ static int load_model(ModelOptions & model, LoadedModel & loaded, bool multi_mod
         std::fprintf(stderr, "[server] --prefill-drafter-device %s\n", refusal);
         return 2;
     }
-    if (!sconfig.pflash && sconfig.kvflash_enabled && !sconfig.pflash_drafter_path.empty() &&
+    const std::string kvf_drafter_path = !sconfig.pflash_drafter_path.empty()
+        ? sconfig.pflash_drafter_path
+        : (sconfig.kvflash_enabled
+            ? luce::common::kvflash_find_drafter(bargs.model_path.c_str())
+            : std::string());
+    if (!sconfig.pflash && sconfig.kvflash_enabled && !kvf_drafter_path.empty() &&
         model.pflash_comps.complete()) {
         // KVFlash Mode 5 can use the four PFlash v3 assets even when prefill compression is off.
         std::string gguf_err;
         if (luce::common::validate_pflash_component_ggufs(
-                sconfig.pflash_drafter_path, model.pflash_comps.scoring_head,
+                kvf_drafter_path, model.pflash_comps.scoring_head,
                 model.pflash_comps.segment_probe, model.pflash_comps.request_probe,
                 model.pflash_comps.seg_reranker, gguf_err)) {
             const auto release_env = luce::server::pflash_release_env(model.pflash_comps);
             if (!release_env.empty()) {
                 apply_env_defaults("KVFlash PFlash assets", release_env);
             }
-        } else if (sconfig.kvflash_recall_mode == "prefill-reselect=5") {
+        } else if (sconfig.kvflash_recall_mode == "prefill-reselect=5" &&
+                   !sconfig.pflash_drafter_path.empty()) {
             std::fprintf(stderr,
                 "[server] KVFlash mode 5: PFlash GGUF contract check failed (%s)\n",
                 gguf_err.c_str());
@@ -2224,13 +2298,17 @@ static int load_model(ModelOptions & model, LoadedModel & loaded, bool multi_mod
             std::error_code size_error;
             const auto drafter_bytes =
                 std::filesystem::file_size(sconfig.pflash_drafter_path, size_error);
+            const int pflash_ctx =
+                luce::common::arch_is_muse_glimmer_family(pflash_arch)
+                    ? luce::common::muse_pflash_engine_max_ctx(bargs.device.max_ctx)
+                    : bargs.device.max_ctx;
             bargs.kv_pool_reserve_bytes = pflash_concurrent_reserve_bytes(
-                size_error ? 0 : (long long) drafter_bytes, bargs.device.max_ctx);
+                size_error ? 0 : (long long) drafter_bytes, pflash_ctx);
             std::fprintf(stderr,
                 "[server] PFlash with --max-concurrency %d: %.2f GiB of device memory "
                 "reserved for the drafter, for prompts up to %d tokens\n",
                 bargs.max_concurrency, bargs.kv_pool_reserve_bytes / 1073741824.0,
-                bargs.device.max_ctx);
+                pflash_ctx);
         }
         // On a GPU of its own (apart from every target shard) the drafter needs
         // no room on the target's: the paged pool keeps all of it, and a single

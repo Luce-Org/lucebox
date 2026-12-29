@@ -9,6 +9,7 @@
 #include "common/batching/dense_batch_policy.h"
 #include "common/batching/kvflash_async_scorer.h"
 #include "common/batching/kv_slot_residency.h"
+#include "common/kvflash_prefill_reselect.h"
 #include "common/batching/paged_kv_offload.h"
 #include "common/batching/paged_kv_pool.h"
 #include "common/dflash/dflash2_head.h"
@@ -32,6 +33,37 @@ namespace luce::common {
 inline bool muse_kvflash_midtail_capture_excluded(
         int checkpoint_tokens, int r_pos, int terminal_cut) {
     return r_pos > 0 && checkpoint_tokens > r_pos && checkpoint_tokens < terminal_cut;
+}
+
+struct MuseMode5ArmDecision {
+    int r_pos = -1;
+    bool enqueue_scorer = false;
+};
+
+inline MuseMode5ArmDecision muse_plan_mode5_arm(
+        int prefill_reselect_mode, bool have_coop_scores, bool have_drafter_path,
+        bool async_scorer_enabled, int prompt_len, int min_r_pos, int r_raw,
+        int chunk_tokens, int budget_chunks, int pin_reserve_chunks, int recall_chunks) {
+    MuseMode5ArmDecision out;
+    if (prefill_reselect_mode != 5 || (!have_coop_scores && !have_drafter_path) ||
+        recall_chunks <= 0 || prompt_len <= min_r_pos) {
+        return out;
+    }
+    const int max_turn = kvflash_max_turn_tokens(
+        chunk_tokens, budget_chunks, pin_reserve_chunks, recall_chunks);
+    int r_pos = r_raw >= 0 ? r_raw : 0;
+    if (max_turn > 0 && prompt_len - r_pos > max_turn) r_pos = prompt_len - max_turn;
+    if (r_pos > 0 && r_pos < prompt_len) {
+        r_pos = std::max(r_pos, min_r_pos);
+        out.r_pos = r_pos;
+        const KvFlashRecallGate gate = kvflash_recall_gate(
+            /*turn_found=*/true, r_pos, prompt_len, chunk_tokens,
+            budget_chunks, pin_reserve_chunks, recall_chunks);
+        out.enqueue_scorer = !have_coop_scores &&
+                             gate.skip == KvFlashRecallSkip::None &&
+                             async_scorer_enabled;
+    }
+    return out;
 }
 
 class MuseGlimmerBackend;
