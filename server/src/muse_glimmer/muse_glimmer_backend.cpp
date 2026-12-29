@@ -1371,6 +1371,7 @@ void MuseGlimmerBackend::free_pflash_drafter_locked() {
 }
 
 void MuseGlimmerBackend::free_drafter() {
+    free_decode_draft();
     std::lock_guard<std::mutex> lk(pflash_drafter_mu_);
     free_pflash_drafter_locked();
 }

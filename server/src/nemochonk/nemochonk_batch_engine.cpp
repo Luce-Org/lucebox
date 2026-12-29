@@ -651,7 +651,7 @@ BatchEngine::AdmitResult NemochonkBatchEngine::admit_with_prefix(
     }
 
     if (!restored) {
-        if (prefix_ok) discard_prefix_store(plan.restore);
+        if (plan.restore.valid()) discard_prefix_store(plan.restore);
         flush_deferred_slot(slot);
         reset_recurrent_only(slot);
         init_slot(slot);
