@@ -376,6 +376,14 @@ completion, including exactly at the threshold, disarms forcing for
 the rest of the generation. A long answer is therefore neither
 overwritten nor reported as a forced close.
 
+Gemma4, Inkling 2, Muse Glimmer and NemoChonk decide themselves whether to
+think: their prompts end before the opening tag. For these,
+`BudgetHook::open_token_ids` holds what opens their thinking, and a
+generation that begins with anything else (its answer, a tool call,
+constrained JSON) disarms the budget as soon as it differs. When the
+prompt itself opened the thinking, as Gemma4's does after a tool result,
+the budget is armed from the start.
+
 The same controller follows every speculative-to-AR handoff. Qwen3.5
 dense repairs a forced-cut block and leaves the replacement pending for
 its AR tail. DeepSeek4 DSpark, hybrid MoE, and shared layer-split DFlash

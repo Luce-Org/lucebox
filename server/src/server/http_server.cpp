@@ -798,6 +798,15 @@ static bool prompt_ends_in_open_think(const std::string & prompt,
         prompt.compare(end - kThinkOpenLen, kThinkOpenLen, kThinkOpen) == 0) {
         return true;
     }
+    // Gemma 4 names its thinking channel. The prompt leaves it open after a
+    // tool result; the closed one of a turn without thinking ends in
+    // <channel|>.
+    static constexpr char kGemmaThinkOpen[] = "<|channel>thought";
+    static constexpr size_t kGemmaThinkOpenLen = sizeof(kGemmaThinkOpen) - 1;
+    if (arch == "gemma4" && end >= kGemmaThinkOpenLen &&
+        prompt.compare(end - kGemmaThinkOpenLen, kGemmaThinkOpenLen, kGemmaThinkOpen) == 0) {
+        return true;
+    }
     return arch == "nemochonk" && end >= kNemoThinkOpenLen &&
            prompt.compare(end - kNemoThinkOpenLen, kNemoThinkOpenLen, kNemoThinkOpen) == 0;
 }
@@ -3252,6 +3261,16 @@ std::string default_thinking_marker(const std::string & arch,
     return "</think>";
 }
 
+// What a model that decides itself whether to think opens its thinking with.
+// Empty for one whose prompt opens it.
+static std::string default_thinking_open(const std::string & arch) {
+    if (arch == "gemma4") return "<|channel>";
+    if (arch_is_inkling2_family(arch)) return "<|message_model|><|content_thinking|>";
+    if (arch == "muse_glimmer" || arch == "muse-glimmer") return " to=self<|message|>";
+    if (arch == "nemochonk") return "[THINK]";
+    return {};
+}
+
 static bool thinking_marker_is_structural(const Tokenizer & tokenizer,
                                           const std::vector<int32_t> & ids) {
     if (ids.empty()) return false;
@@ -3272,11 +3291,12 @@ std::string configure_thinking_markers(ServerConfig & config,
     } else {
         config.think_marker_token_ids = tokenizer.encode(marker);
     }
-    if (config.arch == "nemochonk") {
-        const int32_t open_id = tokenizer.token_to_id("[THINK]");
+    const std::string open = default_thinking_open(config.arch);
+    if (!open.empty()) {
+        const int32_t open_id = tokenizer.token_to_id(open);
         config.think_open_token_ids = open_id >= 0
             ? std::vector<int32_t>{open_id}
-            : tokenizer.encode("[THINK]");
+            : tokenizer.encode(open);
     }
     config.think_close_token_ids.clear();
     if (config.hard_limit_reply_budget <= 0) {
