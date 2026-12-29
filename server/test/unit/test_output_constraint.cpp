@@ -446,6 +446,24 @@ TEST_CASE(OutputConstraintFixture, schema_grammar_follows_a_ref_wrapped_in_allof
     CHECK(!matches(grammar, R"({"home": {"city": "x"}, "tags": {}})"));
 }
 
+// Pydantic writes a recursive model as a $ref next to its $defs, so the
+// references inside those definitions have to be resolved too.
+TEST_CASE(OutputConstraintFixture, schema_grammar_resolves_refs_in_defs_beside_a_root_ref) {
+    const std::string grammar = json_schema_to_grammar(nlohmann::ordered_json::parse(R"({
+        "$defs": {
+            "Point": {"type": "object", "properties": {"x": {"type": "integer"}}, "required": ["x"]},
+            "Shape": {"type": "object",
+                      "properties": {"center": {"$ref": "#/$defs/Point"},
+                                     "children": {"type": "array", "items": {"$ref": "#/$defs/Shape"}}},
+                      "required": ["center"]}
+        },
+        "$ref": "#/$defs/Shape"
+    })"));
+    CHECK(matches(grammar, R"({"center": {"x": 1}, "children": [{"center": {"x": 2}}]})"));
+    CHECK(!matches(grammar, R"({"center": {}})"));
+    CHECK(!matches(grammar, R"({"center": {"x": 1}, "children": [{"x": 2}]})"));
+}
+
 // Merging several components copies the referenced properties in, so a model
 // that reaches the same allOf again has no finite grammar: refuse it.
 TEST_CASE(OutputConstraintFixture, schema_grammar_refuses_a_recursive_allof_merge) {
